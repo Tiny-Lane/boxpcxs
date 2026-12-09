@@ -301,7 +301,8 @@ bool TryRefreshTableUmaBuffersFromSummary(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     const TableResourceAccessSummary* summary,
     UINT refreshCount,
-    UINT* outSyncedCount) noexcept
+    UINT* outSyncedCount,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
 {
     if (outSyncedCount) {
         *outSyncedCount = 0u;
@@ -309,56 +310,52 @@ bool TryRefreshTableUmaBuffersFromSummary(
     if (!UmaBufferRefreshEnabled() || ctx.isInPlace || refreshCount == 0u) {
         return true;
     }
-    if (!summary || !descriptors || !ctx.resourceRegistry || ctx.forceRescan ||
-        summary->summaryId == 0ull || summary->hasDynamicOrUnresolvedSlot) {
-        if (summary != nullptr) {
-            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-        }
+    const auto noteFallback = [](std::atomic<UINT64>& subCounter) noexcept -> bool {
+        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
+        subCounter.fetch_add(1ull, std::memory_order_relaxed);
         return false;
+    };
+    if (!summary) {
+        return false;
+    }
+    if (!descriptors || !ctx.resourceRegistry || ctx.forceRescan) {
+        return noteFallback(g_stats.summaryFbForcedRescan);
+    }
+    if (summary->summaryId == 0ull || summary->hasUnresolvedBufferSrv) {
+        return noteFallback(g_stats.summaryFbUnresolvedBufSrv);
     }
     const UINT requiredSpan = UmaTableScanLimit(refreshCount);
     if (summary->coveredSlotCount < requiredSpan) {
-        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
+        return noteFallback(g_stats.summaryFbRangeShort);
     }
     const UINT64 curRegEpoch = ctx.resourceRegistry->BufferMutationEpoch();
     if ((curRegEpoch & 1ull) != 0ull) {
-        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
+        return noteFallback(g_stats.summaryFbRegEpoch);
     }
-    if (summary->registryBufferMutationEpoch != 0ull &&
-        summary->registryBufferMutationEpoch != curRegEpoch) {
-        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
-    }
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    const auto matchesMirror = [&](const Bridge::MirrorMetadataVersion& v) noexcept -> bool {
-        if (v.topology != summary->mirrorTopologyVersion ||
-            v.records != summary->mirrorRecordsVersion) {
-            return false;
-        }
-        if (summary->vaInvalidationEpoch != 0ull && v.topology != summary->vaInvalidationEpoch) {
-            return false;
-        }
-        if (summary->recordEvictEpoch != 0ull && v.records != summary->recordEvictEpoch) {
-            return false;
-        }
-        if (summary->hasPendingRaw && v.history != summary->mirrorHistoryVersion) {
-            return false;
-        }
-        return true;
-    };
+    const bool regEpochMatchesCapture =
+        summary->registryBufferMutationEpoch != 0ull &&
+        summary->registryBufferMutationEpoch == curRegEpoch;
+
     const auto curMirrorVer = descriptors->ReadMirrorMetadataVersion();
-    if (!matchesMirror(curMirrorVer)) {
-        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
+    if (!descriptors->IsAccessSummaryMirrorCurrent(lease, *summary)) {
+        return noteFallback(g_stats.summaryFbMirrorEpoch);
     }
+    const auto isMirrorStillCurrent = [&]() noexcept -> bool {
+        const auto nowVer = descriptors->ReadMirrorMetadataVersion();
+        if (nowVer.topology == curMirrorVer.topology &&
+            nowVer.records == curMirrorVer.records &&
+            (!summary->hasPendingRaw || nowVer.history == curMirrorVer.history)) {
+            return true;
+        }
+        return descriptors->IsAccessSummaryMirrorCurrent(lease, *summary);
+    };
 
     if (!summary->HasBufferReads()) {
-        if (!matchesMirror(descriptors->ReadMirrorMetadataVersion()) ||
-            ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
-            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-            return false;
+        if (!isMirrorStillCurrent()) {
+            return noteFallback(g_stats.summaryFbMirrorEpoch);
+        }
+        if (ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
+            return noteFallback(g_stats.summaryFbRegEpoch);
         }
         g_stats.summaryZeroReadSkips.fetch_add(1ull, std::memory_order_relaxed);
         return true;
@@ -367,8 +364,7 @@ bool TryRefreshTableUmaBuffersFromSummary(
     EnsureDirectStorageNotifyConnected();
     ThreadLocalScratch* const tlsPtr = TryGetTlsScratch();
     if (!tlsPtr) {
-        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
+        return noteFallback(g_stats.summaryFbTlsCache);
     }
     auto& tls = *tlsPtr;
 
@@ -395,20 +391,20 @@ bool TryRefreshTableUmaBuffersFromSummary(
             sd.listGen == ctx.listGeneration &&
             sd.coveredLimit >= requiredSpan &&
             sd.registryInstanceGen == curRegInstGen &&
-            sd.registryEpoch == curRegEpoch &&
-            sd.mirrorTopologyVersion == curMirrorVer.topology &&
-            sd.mirrorRecordsVersion == curMirrorVer.records &&
-            (!sd.hasPendingRaw || sd.mirrorHistoryVersion == curMirrorVer.history)) {
-            if (matchesMirror(descriptors->ReadMirrorMetadataVersion()) &&
-                ctx.resourceRegistry->BufferMutationEpoch() == curRegEpoch &&
-                g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEpoch &&
-                g_resetEpoch.load(std::memory_order_acquire) == curResetEpoch) {
-                g_stats.summaryDedupHits.fetch_add(1ull, std::memory_order_relaxed);
-                g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
-                return true;
+            sd.registryEpoch == curRegEpoch) {
+            if (!isMirrorStillCurrent()) {
+                return noteFallback(g_stats.summaryFbMirrorEpoch);
             }
-            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-            return false;
+            if (ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
+                return noteFallback(g_stats.summaryFbRegEpoch);
+            }
+            if (g_listForgetEpoch.load(std::memory_order_acquire) != curForgetEpoch ||
+                g_resetEpoch.load(std::memory_order_acquire) != curResetEpoch) {
+                return noteFallback(g_stats.summaryFbTlsCache);
+            }
+            g_stats.summaryDedupHits.fetch_add(1ull, std::memory_order_relaxed);
+            g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
+            return true;
         }
     }
 
@@ -426,46 +422,23 @@ bool TryRefreshTableUmaBuffersFromSummary(
             for (const auto& wk : summary->backingLifetimes) {
                 auto sp = wk.lock();
                 if (!sp) {
-                    g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-                    return false;
+                    return noteFallback(g_stats.summaryFbMirrorEpoch);
                 }
                 tls.tablePinnedLifetimes.push_back(std::move(sp));
             }
         } catch (...) {
-            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-            return false;
+            return noteFallback(g_stats.summaryFbTlsCache);
         }
     }
-    if (!matchesMirror(descriptors->ReadMirrorMetadataVersion()) ||
-        ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
-        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
+    if (!isMirrorStillCurrent()) {
+        return noteFallback(g_stats.summaryFbMirrorEpoch);
+    }
+    if (ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
+        return noteFallback(g_stats.summaryFbRegEpoch);
     }
 
-    // Cross-list per-thread resolved plan cache keyed by monotonic summaryId + epochs.
-    struct SummaryBridgeTracker {
-        const Bridge* bridge = nullptr;
-        const ScarlettResourceAddressRegistry* registry = nullptr;
-        UINT64 topologyVersion = 0ull;
-        UINT64 recordsVersion = 0ull;
-        std::weak_ptr<const ScarlettResourceAddressRegistry> registryLifetime;
-        UINT64 bridgeGen = 0ull;
-    };
-    static thread_local SummaryBridgeTracker s_sumBridgeTracker{};
-    if (s_sumBridgeTracker.bridge != descriptors ||
-        s_sumBridgeTracker.registry != ctx.resourceRegistry ||
-        s_sumBridgeTracker.topologyVersion != curMirrorVer.topology ||
-        s_sumBridgeTracker.recordsVersion != curMirrorVer.records ||
-        s_sumBridgeTracker.registryLifetime.expired()) {
-        s_sumBridgeTracker.bridge = descriptors;
-        s_sumBridgeTracker.registry = ctx.resourceRegistry;
-        s_sumBridgeTracker.topologyVersion = curMirrorVer.topology;
-        s_sumBridgeTracker.recordsVersion = curMirrorVer.records;
-        s_sumBridgeTracker.registryLifetime = ctx.resourceRegistry->weak_from_this();
-        ++s_sumBridgeTracker.bridgeGen;
-    }
-    const UINT64 curBridgeGen = s_sumBridgeTracker.bridgeGen;
-
+    // Cross-list per-thread resolved plan cache keyed by monotonic immutable summaryId +
+    // current quiescent registry buffer epoch (re-peeks once on BufferMutationEpoch bump).
     uint64_t ph = summary->summaryId ^ (static_cast<uint64_t>(requiredSpan) << 32u);
     ph ^= ph >> 33u;
     ph *= 0xFF51AFD7ED558CCDull;
@@ -483,9 +456,7 @@ bool TryRefreshTableUmaBuffersFromSummary(
             cand.coveredLimit == requiredSpan &&
             cand.resetEpoch == curResetEpoch &&
             cand.registryInstanceGen == curRegInstGen &&
-            cand.registryEpoch == curRegEpoch &&
-            cand.bridgeGeneration == curBridgeGen &&
-            (!cand.hasPendingRaw || cand.pendingHistoryEpoch == curMirrorVer.history)) {
+            cand.registryEpoch == curRegEpoch) {
             hitWay = w;
             break;
         }
@@ -511,11 +482,17 @@ bool TryRefreshTableUmaBuffersFromSummary(
                 }
                 const bool isProjected =
                     HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ProjectedBuffer);
-                const bool isResolved =
+                const bool isResolvedAtCapture =
                     HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ResolvedBacking);
+                const bool isUnregisteredAtCapture =
+                    HasResourceAccessFlag(entry.flags, ResourceAccessFlags::UnregisteredAtCapture);
                 const bool isUnbounded =
                     HasResourceAccessFlag(entry.flags, ResourceAccessFlags::UnboundedSpan) ||
                     entry.byteLength == 0ull;
+
+                if (regEpochMatchesCapture && isUnregisteredAtCapture) {
+                    continue;
+                }
 
                 UINT64 baseAddr = 0ull;
                 UINT64 backingBytes = 0ull;
@@ -524,14 +501,12 @@ bool TryRefreshTableUmaBuffersFromSummary(
                 UINT64 spanBegin = 0ull;
                 UINT64 spanEnd = 0ull;
 
-                if (isResolved) {
-                    if (summary->registryBufferMutationEpoch == 0ull ||
-                        entry.titleBaseAddr < 0x10000ull ||
+                if (regEpochMatchesCapture && isResolvedAtCapture) {
+                    if (entry.titleBaseAddr < 0x10000ull ||
                         entry.backingBytes == 0ull ||
                         (isProjected && entry.bindingToken == 0ull) ||
                         entry.byteOffset >= entry.backingBytes) {
-                        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-                        return false;
+                        return noteFallback(g_stats.summaryFbRegEpoch);
                     }
                     baseAddr = entry.titleBaseAddr;
                     backingBytes = entry.backingBytes;
@@ -541,14 +516,19 @@ bool TryRefreshTableUmaBuffersFromSummary(
                         ? backingBytes
                         : (spanBegin + (std::min)(entry.byteLength, avail));
                 } else if (isProjected) {
-                    ScarlettResourceAddressRegistry::SpanMetadata meta{};
                     if (entry.bindingToken == 0ull || entry.titleBaseAddr < 0x10000ull ||
-                        !ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(
-                            entry.nativeBuffer, entry.titleBaseAddr, meta, entry.bindingToken) ||
+                        (isResolvedAtCapture && entry.byteOffset > UINT64_MAX - entry.titleBaseAddr)) {
+                        return noteFallback(g_stats.summaryFbRegEpoch);
+                    }
+                    const UINT64 lookupVa = isResolvedAtCapture
+                        ? (entry.titleBaseAddr + entry.byteOffset)
+                        : entry.titleBaseAddr;
+                    ScarlettResourceAddressRegistry::SpanMetadata meta{};
+                    if (!ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(
+                            entry.nativeBuffer, lookupVa, meta, entry.bindingToken) ||
                         !meta.isProjectedBuffer || meta.baseAddress == 0ull ||
                         meta.backingBytes == 0ull || meta.offset >= meta.backingBytes) {
-                        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-                        return false;
+                        return noteFallback(g_stats.summaryFbRegEpoch);
                     }
                     baseAddr = meta.baseAddress;
                     backingBytes = meta.backingBytes;
@@ -557,8 +537,7 @@ bool TryRefreshTableUmaBuffersFromSummary(
                     spanBegin = meta.offset;
                     const UINT64 avail = backingBytes - spanBegin;
                     if (!isUnbounded && entry.byteLength > avail) {
-                        g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-                        return false;
+                        return noteFallback(g_stats.summaryFbRegEpoch);
                     }
                     spanEnd = isUnbounded ? backingBytes : (spanBegin + entry.byteLength);
                 } else {
@@ -616,13 +595,13 @@ bool TryRefreshTableUmaBuffersFromSummary(
                 prevBegin = spanBegin;
             }
         } catch (...) {
-            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-            return false;
+            return noteFallback(g_stats.summaryFbTlsCache);
         }
-        if (!matchesMirror(descriptors->ReadMirrorMetadataVersion()) ||
-            ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
-            g_stats.summaryFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-            return false;
+        if (!isMirrorStillCurrent()) {
+            return noteFallback(g_stats.summaryFbMirrorEpoch);
+        }
+        if (ctx.resourceRegistry->BufferMutationEpoch() != curRegEpoch) {
+            return noteFallback(g_stats.summaryFbRegEpoch);
         }
         if (needsSpanSort && tls.tableSpans.size() > 1u) {
             static_cast<void>(CoalesceBufferSpansInPlace(tls.tableSpans, true));
@@ -638,7 +617,7 @@ bool TryRefreshTableUmaBuffersFromSummary(
             dstPlan.resetEpoch = curResetEpoch;
             dstPlan.registryInstanceGen = curRegInstGen;
             dstPlan.registryEpoch = curRegEpoch;
-            dstPlan.bridgeGeneration = curBridgeGen;
+            dstPlan.bridgeGeneration = 0ull;
             dstPlan.pendingHistoryEpoch = curMirrorVer.history;
             dstPlan.hasPendingRaw = summary->hasPendingRaw;
             dstPlan.valid = true;
@@ -663,7 +642,7 @@ bool TryRefreshTableUmaBuffersFromSummary(
         }
     }
     if (allRecordedOk && listSlot != nullptr &&
-        matchesMirror(descriptors->ReadMirrorMetadataVersion()) &&
+        isMirrorStillCurrent() &&
         ctx.resourceRegistry->BufferMutationEpoch() == curRegEpoch &&
         g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEpoch &&
         g_resetEpoch.load(std::memory_order_acquire) == curResetEpoch) {
@@ -693,7 +672,8 @@ UINT RefreshTranslatedTableUmaBuffers(
     UINT tableCount,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
     const PreScannedTableUmaHint* preScannedHint,
-    const TableResourceAccessSummary* accessSummary) noexcept
+    const TableResourceAccessSummary* accessSummary,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
 {
     if (!UmaBufferRefreshEnabled() || !descriptors || !ctx.resourceRegistry ||
         !descriptors->CpuCopyMirrorEnabled() || titleHandle < 0x10000ull || tableCount == 0u || ctx.isInPlace) {
@@ -702,7 +682,7 @@ UINT RefreshTranslatedTableUmaBuffers(
     if (accessSummary != nullptr) {
         UINT syncedCount = 0u;
         if (TryRefreshTableUmaBuffersFromSummary(
-                ctx, descriptors, accessSummary, tableCount, &syncedCount)) {
+                ctx, descriptors, accessSummary, tableCount, &syncedCount, lease)) {
             return syncedCount;
         }
     }

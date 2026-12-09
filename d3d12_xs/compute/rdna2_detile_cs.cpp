@@ -1595,7 +1595,6 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
     fence_ = std::move(fence);
     detiler_ = std::move(detiler);
     ring_ = std::move(ring);
-    queueType_ = chosenType;
     nextSlotCursor_ = 0u;
     nextFenceValue_ = 1ull;
     lastSubmittedFence_.store(0ull, std::memory_order_release);
@@ -1631,50 +1630,49 @@ UINT64 Rdna2AsyncTextureUploader::GetCompletedFenceValue() const noexcept
     return (val != UINT64_MAX) ? val : lastCompletedFence_.load(std::memory_order_acquire);
 }
 
-UINT64 Rdna2AsyncTextureUploader::GetLastSubmittedFenceValue() const noexcept
+size_t Rdna2AsyncTextureUploader::CollectCompletedLocked(
+    UINT64 completedFence, bool deviceRemoved, CompletedCallbacks& outCallbacks) noexcept
 {
-    return lastSubmittedFence_.load(std::memory_order_acquire);
-}
-
-void Rdna2AsyncTextureUploader::CollectCompletedLocked(
-    UINT64 completedFence, bool deviceRemoved, std::vector<CompletedCallbackItem>& outCallbacks) noexcept
-{
-    std::vector<size_t> done;
+    std::array<size_t, kMaxRingSize> done{};
+    size_t doneCount = 0u;
     for (size_t i = 0u; i < ring_.size(); ++i) {
         if (ring_[i].inFlight && (deviceRemoved || ring_[i].fenceValue <= completedFence)) {
-            try { done.push_back(i); } catch (...) { break; }
+            done[doneCount++] = i;
         }
     }
-    std::sort(done.begin(), done.end(),
+    std::sort(done.begin(), done.begin() + doneCount,
         [this](size_t a, size_t b) noexcept { return ring_[a].fenceValue < ring_[b].fenceValue; });
     UINT64 maxCompleted = lastCompletedFence_.load(std::memory_order_relaxed);
-    for (size_t idx : done) {
-        auto& slot = ring_[idx];
+    for (size_t i = 0u; i < doneCount; ++i) {
+        auto& slot = ring_[done[i]];
         if (!deviceRemoved && slot.fenceValue > maxCompleted) maxCompleted = slot.fenceValue;
-        for (auto& cb : slot.completedCallbacks) {
+        auto& cb = slot.completedCallback;
+        if (cb.callback) {
             if (deviceRemoved) cb.completion.batchResult = DXGI_ERROR_DEVICE_REMOVED;
-            if (cb.callback) { try { outCallbacks.push_back(std::move(cb)); } catch (...) {} }
+            outCallbacks.items[outCallbacks.count++] = std::move(cb);
         }
-        slot.completedCallbacks.clear();
+        cb = {};
         slot.retainedResources.clear();
         slot.fenceValue = 0ull;
         slot.inFlight = false;
-        batchesCompleted_.fetch_add(1u, std::memory_order_relaxed);
     }
     if (!deviceRemoved) lastCompletedFence_.store((std::max)(maxCompleted, completedFence), std::memory_order_release);
+    return doneCount;
 }
 
-void Rdna2AsyncTextureUploader::DispatchCompletedCallbacks(std::vector<CompletedCallbackItem>& callbacks) noexcept
+void Rdna2AsyncTextureUploader::DispatchCompletedCallbacks(CompletedCallbacks& callbacks) noexcept
 {
-    for (auto& item : callbacks) {
+    for (size_t i = 0u; i < callbacks.count; ++i) {
+        auto& item = callbacks.items[i];
         if (item.callback) { try { item.callback(item.completion); } catch (...) {} }
+        item = {};
     }
-    callbacks.clear();
+    callbacks.count = 0u;
 }
 
 size_t Rdna2AsyncTextureUploader::PollCompleted() noexcept
 {
-    std::vector<CompletedCallbackItem> callbacks;
+    CompletedCallbacks callbacks{};
     std::shared_ptr<Rdna2DetileCs> idleDetiler;
     size_t completedCount = 0u;
     {
@@ -1682,9 +1680,7 @@ size_t Rdna2AsyncTextureUploader::PollCompleted() noexcept
         if (!fence_ || ring_.empty()) return 0u;
         const UINT64 raw = fence_->GetCompletedValue();
         const bool removed = (raw == UINT64_MAX);
-        const UINT64 before = batchesCompleted_.load(std::memory_order_relaxed);
-        CollectCompletedLocked(removed ? 0ull : raw, removed, callbacks);
-        completedCount = static_cast<size_t>(batchesCompleted_.load(std::memory_order_relaxed) - before);
+        completedCount = CollectCompletedLocked(removed ? 0ull : raw, removed, callbacks);
         const bool anyInFlight = std::any_of(ring_.begin(), ring_.end(),
             [](const RingSlot& s) noexcept { return s.inFlight; });
         if (!anyInFlight && detiler_) idleDetiler = detiler_;
@@ -1752,11 +1748,6 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWait(ID3D12CommandQueue* consumerQueu
         /*strictDeviceMismatch=*/(targetFenceValue != 0ull));
 }
 
-void Rdna2AsyncTextureUploader::SetUnpacedLoadingMode(bool unpaced) noexcept
-{
-    unpacedLoadingMode_.store(unpaced, std::memory_order_release);
-}
-
 HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
     std::span<const TextureUploadJob> jobs, CompletionCallback completionCallback,
     UINT64* outFenceValue, std::vector<HRESULT>* outJobResults, bool* outDependencyWaitFailed) noexcept
@@ -1778,28 +1769,23 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
 
     std::vector<Rdna2DetileCs::DetileUploadRequest> reqs;
     std::vector<HRESULT> jobResults;
-    std::vector<Rdna2DetileCs::DetileRejectReason> rejectReasons;
-    std::vector<uint64_t> userTags;
     try {
         reqs.resize(jobs.size());
         jobResults.assign(jobs.size(), E_FAIL);
-        rejectReasons.assign(jobs.size(), Rdna2DetileCs::DetileRejectReason::NotReady);
-        userTags.resize(jobs.size());
     } catch (...) {
         return E_OUTOFMEMORY;
     }
     for (size_t i = 0u; i < jobs.size(); ++i) {
         const auto& j = jobs[i];
-        userTags[i] = j.userTag;
         reqs[i] = Rdna2DetileCs::DetileUploadRequest{
             j.destTexture, j.scarlettDesc, j.cpuSrc, j.currentState,
             j.firstSubresource, j.subresourceCount, j.skipRangeValidation, j.precomputedLayout,
-            j.minBytesThreshold, j.precomputedNativeDesc, &rejectReasons[i]};
+            j.minBytesThreshold, j.precomputedNativeDesc, nullptr};
     }
 
     constexpr DWORD kAcquireBudgetMs = 250u;
     const UINT64 acquireStarted = GetTickCount64();
-    std::vector<CompletedCallbackItem> completedToDispatch;
+    CompletedCallbacks completedToDispatch{};
     HRESULT result = E_FAIL;
     UINT64 signaledFence = 0ull;
 
@@ -1848,7 +1834,7 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                 } else {
                     auto& slot = ring_[slotIdx];
                     slot.retainedResources.clear();
-                    slot.completedCallbacks.clear();
+                    slot.completedCallback = {};
                     HRESULT hr = slot.allocator->Reset();
                     if (FAILED(hr) || FAILED(hr = slot.list->Reset(slot.allocator.Get(), nullptr))) {
                         result = hr;
@@ -1858,11 +1844,9 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                         *slot.list.Get(), reqs.data(), reqs.size(), slot.retainedResources, jobResults.data());
                     size_t okCount = 0u;
                     for (HRESULT jhr : jobResults) { if (SUCCEEDED(jhr)) ++okCount; }
-                    jobsSubmitted_.fetch_add(static_cast<UINT64>(jobs.size()), std::memory_order_relaxed);
                     if (FAILED(recHr) || okCount == 0u) {
                         (void)slot.list->Close();
                         slot.retainedResources.clear();
-                        jobsRejected_.fetch_add(static_cast<UINT64>(jobs.size()), std::memory_order_relaxed);
                         result = FAILED(recHr) ? recHr : DXGI_ERROR_UNSUPPORTED;
                         break;
                     }
@@ -1903,19 +1887,13 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                         break;
                     }
                     if (completionCallback) {
-                        try {
-                            BatchCompletion comp{fenceVal, S_OK, jobResults, std::move(rejectReasons),
-                                                 std::move(userTags), okCount};
-                            slot.completedCallbacks.push_back(CompletedCallbackItem{std::move(completionCallback), std::move(comp)});
-                        } catch (...) {}
+                        slot.completedCallback = CompletedCallbackItem{
+                            std::move(completionCallback), BatchCompletion{fenceVal, S_OK, okCount}};
                     }
                     slot.fenceValue = fenceVal;
                     slot.inFlight = true;
                     nextSlotCursor_ = (slotIdx + 1u) % ring_.size();
                     executeCalls_.fetch_add(1u, std::memory_order_relaxed);
-                    batchesSubmitted_.fetch_add(1u, std::memory_order_relaxed);
-                    jobsSucceeded_.fetch_add(static_cast<UINT64>(okCount), std::memory_order_relaxed);
-                    jobsRejected_.fetch_add(static_cast<UINT64>(jobs.size() - okCount), std::memory_order_relaxed);
                     lastSubmittedFence_.store(fenceVal, std::memory_order_release);
                     lastSubmitTickMs_.store(GetTickCount64(), std::memory_order_release);
                     signaledFence = fenceVal;
@@ -1970,7 +1948,7 @@ void Rdna2AsyncTextureUploader::Shutdown() noexcept
         nextSlotCursor_ = 0u;
     }
     for (auto& slot : droppedRing) {
-        slot.completedCallbacks.clear();
+        slot.completedCallback = {};
         slot.retainedResources.clear();
         slot.list.Reset();
         slot.allocator.Reset();
@@ -1979,19 +1957,9 @@ void Rdna2AsyncTextureUploader::Shutdown() noexcept
 
 Rdna2AsyncTextureUploader::Stats Rdna2AsyncTextureUploader::SnapshotStats() const noexcept
 {
-    Stats s{};
-    s.batchesSubmitted = batchesSubmitted_.load(std::memory_order_relaxed);
-    s.batchesCompleted = batchesCompleted_.load(std::memory_order_relaxed);
-    s.jobsSubmitted = jobsSubmitted_.load(std::memory_order_relaxed);
-    s.jobsSucceeded = jobsSucceeded_.load(std::memory_order_relaxed);
-    s.jobsRejected = jobsRejected_.load(std::memory_order_relaxed);
-    s.ringStalls = ringStalls_.load(std::memory_order_relaxed);
-    s.lastSubmittedFence = lastSubmittedFence_.load(std::memory_order_acquire);
-    s.lastCompletedFence = lastCompletedFence_.load(std::memory_order_acquire);
-    s.executeCalls = executeCalls_.load(std::memory_order_relaxed);
-    s.unpacedLoadingMode = unpacedLoadingMode_.load(std::memory_order_acquire);
-    { std::lock_guard<std::mutex> lock(mutex_); s.activeQueueType = queueType_; }
-    return s;
+    return Stats{
+        ringStalls_.load(std::memory_order_relaxed),
+        executeCalls_.load(std::memory_order_relaxed)};
 }
 
 } // namespace pc_compat

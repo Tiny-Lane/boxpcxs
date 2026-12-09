@@ -3945,6 +3945,12 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.summaryFirstBinds = g_stats.summaryFirstBinds.load(std::memory_order_relaxed);
     s.summaryZeroReadSkips = g_stats.summaryZeroReadSkips.load(std::memory_order_relaxed);
     s.summaryFallbacks = g_stats.summaryFallbacks.load(std::memory_order_relaxed);
+    s.summaryFbUnresolvedBufSrv = g_stats.summaryFbUnresolvedBufSrv.load(std::memory_order_relaxed);
+    s.summaryFbForcedRescan = g_stats.summaryFbForcedRescan.load(std::memory_order_relaxed);
+    s.summaryFbRangeShort = g_stats.summaryFbRangeShort.load(std::memory_order_relaxed);
+    s.summaryFbRegEpoch = g_stats.summaryFbRegEpoch.load(std::memory_order_relaxed);
+    s.summaryFbMirrorEpoch = g_stats.summaryFbMirrorEpoch.load(std::memory_order_relaxed);
+    s.summaryFbTlsCache = g_stats.summaryFbTlsCache.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -3961,7 +3967,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "skip(ww=%llu wwDirty=%llu gpuOnly=%llu roClean=%llu roFault=%llu hash=%llu memo=%llu lCache=%llu gpuWr=%llu zero=%llu) "
         "opt(lazy=%llu/%llu radixKB=%.1f) "
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
-        "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu fb=%llu)",
+        "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu])",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -3992,7 +3998,13 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.summaryDedupHits),
         static_cast<unsigned long long>(s.summaryFirstBinds),
         static_cast<unsigned long long>(s.summaryZeroReadSkips),
-        static_cast<unsigned long long>(s.summaryFallbacks));
+        static_cast<unsigned long long>(s.summaryFallbacks),
+        static_cast<unsigned long long>(s.summaryFbUnresolvedBufSrv),
+        static_cast<unsigned long long>(s.summaryFbForcedRescan),
+        static_cast<unsigned long long>(s.summaryFbRangeShort),
+        static_cast<unsigned long long>(s.summaryFbRegEpoch),
+        static_cast<unsigned long long>(s.summaryFbMirrorEpoch),
+        static_cast<unsigned long long>(s.summaryFbTlsCache));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;

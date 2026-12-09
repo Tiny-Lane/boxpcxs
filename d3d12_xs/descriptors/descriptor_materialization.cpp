@@ -2184,6 +2184,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         rememberPendingPublication(srvDesc, TryComputeRawTwinBufferSrvRange);
         if (outOverflowMeta) {
             outOverflowMeta->resolvedKind = kCpuMirrorKindSrv;
+            outOverflowMeta->resolvedRecordId = effectiveTok.view.recordId;
+            outOverflowMeta->resolvedKindAndGen = effectiveTok.kindAndGen;
             outOverflowMeta->umaFallbackTitleVa = rec->umaFallbackBufTitleVa.load(std::memory_order_acquire);
             // Never pin transient unaligned raw buffer shadows in the 65K-slot
             // OverflowDescriptorCache; UnalignedRawBufferShadowPool already caches active

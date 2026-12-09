@@ -579,7 +579,10 @@ void CaptureReadbackPublicationIdentity(ReadbackPublicationTargetSnapshot& snaps
 {
     snapshot.capturedMappingGen = mapped_identity::MappingGeneration();
     snapshot.capturedPfn = 0ull;
+    snapshot.capturedResolvedCpu = 0ull;
+    snapshot.capturedUmaRangeState = 0u;
     snapshot.hasCapturedPfn = false;
+    snapshot.capturedPrivateNonMapped = false;
     if (snapshot.titleBuffer && snapshot.expectedToken == 0ull) {
         if (const auto* proxy = ScarlettResource::TryFromResource(snapshot.titleBuffer)) {
             snapshot.expectedToken = proxy->TitleRegistrationToken();
@@ -594,13 +597,22 @@ void CaptureReadbackPublicationIdentity(ReadbackPublicationTargetSnapshot& snaps
         return;
     }
     const UINT64 rawStart = baseVa + snapshot.destinationOffset;
+    const UINT64 bytesToPageEnd = 4096ull - (rawStart & 4095ull);
+    const SIZE_T probeBytes = static_cast<SIZE_T>((std::min<UINT64>)(snapshot.spanBytes, bytesToPageEnd));
     const auto api = mapped_identity::Resolve();
+    UINT64 resolvedCpu = rawStart;
+    if (api.queryUmaRange) {
+        snapshot.capturedUmaRangeState = api.queryUmaRange(rawStart, probeBytes, &resolvedCpu);
+    }
+    snapshot.capturedResolvedCpu = resolvedCpu;
     if (api.query) {
-        const SIZE_T probeBytes = static_cast<SIZE_T>((std::min<UINT64>)(snapshot.spanBytes, 4096ull));
         UINT64 pfn = 0ull;
-        if (api.query(rawStart, rawStart, probeBytes, &pfn) == 1 && pfn != 0ull) {
+        const int qRes = api.query(rawStart, resolvedCpu, probeBytes, &pfn);
+        if (qRes == 1 && pfn != 0ull) {
             snapshot.capturedPfn = pfn;
             snapshot.hasCapturedPfn = true;
+        } else if (qRes == 0) {
+            snapshot.capturedPrivateNonMapped = true;
         }
     }
 }
@@ -618,47 +630,67 @@ ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
             const void* const curCpu = proxy->ActiveCpuAddress();
             if (snapshot.expectedNative) {
                 if (!proxy->IsMaterialized()) {
+                    res.rejectKind = ReadbackRejectKind::Native;
                     res.rejectReason = "proxy-not-materialized";
                     return res;
                 }
                 ID3D12Resource* const curNative =
                     ScarlettResource::UnwrapIfMaterialized(snapshot.titleBuffer);
                 if (curNative != snapshot.expectedNative) {
+                    res.rejectKind = ReadbackRejectKind::Native;
                     res.rejectReason = "native-backing-changed";
                     return res;
                 }
             }
             if (snapshot.expectedToken != 0ull && res.observedToken != snapshot.expectedToken) {
+                res.rejectKind = ReadbackRejectKind::Token;
                 res.rejectReason = "stale-binding-token";
                 return res;
             }
             if (snapshot.expectedTitleBacking && curCpu != snapshot.expectedTitleBacking) {
+                res.rejectKind = ReadbackRejectKind::Va;
                 res.rejectReason = "stale-title-backing-va";
                 return res;
             }
         }
     }
 
+    if (snapshot.hasLeasedPhysicalLayout) {
+        // Leased physical-layout readbacks write directly to pinned physical sections
+        // via XMemCompatWriteLeasedPhysical inside PlacedBufferReadback::Publish(),
+        // validating PFN liveness atomically even if the title VA was reused.
+        res.valid = true;
+        return res;
+    }
+
     if (snapshot.expectedTitleBacking && snapshot.spanBytes > 0ull) {
         const UINT64 baseVa = static_cast<UINT64>(reinterpret_cast<uintptr_t>(snapshot.expectedTitleBacking));
         const UINT64 maxVa = static_cast<UINT64>((std::numeric_limits<UINT_PTR>::max)());
         if (snapshot.destinationOffset > maxVa - baseVa) {
+            res.rejectKind = ReadbackRejectKind::Va;
             res.rejectReason = "va-offset-overflow";
             return res;
         }
         const UINT64 rawStart = baseVa + snapshot.destinationOffset;
         if (snapshot.spanBytes > (maxVa - rawStart) + 1ull) {
+            res.rejectKind = ReadbackRejectKind::Va;
             res.rejectReason = "va-span-overflow";
             return res;
         }
-        const SIZE_T probeBytes = static_cast<SIZE_T>((std::min<UINT64>)(snapshot.spanBytes, 4096ull));
+        const UINT64 bytesToPageEnd = 4096ull - (rawStart & 4095ull);
+        const SIZE_T probeBytes = static_cast<SIZE_T>((std::min<UINT64>)(snapshot.spanBytes, bytesToPageEnd));
         const auto api = mapped_identity::Resolve();
         if (snapshot.hasCapturedPfn && snapshot.capturedPfn != 0ull) {
             if (res.observedMappingGen != snapshot.capturedMappingGen) {
+                UINT64 curResolvedCpu = rawStart;
+                if (api.queryUmaRange) {
+                    (void)api.queryUmaRange(rawStart, probeBytes, &curResolvedCpu);
+                }
                 UINT64 curPfn = 0ull;
-                if (!api.query || api.query(rawStart, rawStart, probeBytes, &curPfn) != 1 ||
+                if (!api.query || api.query(rawStart, curResolvedCpu, probeBytes, &curPfn) != 1 ||
                     curPfn != snapshot.capturedPfn) {
                     res.observedPfn = curPfn;
+                    res.rejectKind = ReadbackRejectKind::Pfn;
                     res.rejectReason = "stale-pfn-remap";
                     return res;
                 }
@@ -666,12 +698,39 @@ ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
             } else {
                 res.observedPfn = snapshot.capturedPfn;
             }
-        } else if (snapshot.capturedMappingGen != 0ull &&
+        } else if (snapshot.capturedUmaRangeState == MEM_COMMIT) {
+            if (snapshot.capturedMappingGen != 0ull &&
+                res.observedMappingGen != snapshot.capturedMappingGen &&
+                api.queryUmaRange) {
+                UINT64 curResolvedCpu = rawStart;
+                const DWORD state = api.queryUmaRange(rawStart, probeBytes, &curResolvedCpu);
+                if (state != MEM_COMMIT || curResolvedCpu != snapshot.capturedResolvedCpu) {
+                    res.rejectKind = ReadbackRejectKind::MappingGen;
+                    res.rejectReason = "stale-mapping-generation";
+                    return res;
+                }
+            }
+        } else if (snapshot.capturedPrivateNonMapped &&
+                   snapshot.capturedMappingGen != 0ull &&
                    res.observedMappingGen != snapshot.capturedMappingGen) {
+            // Unrelated XMem streaming MappingGeneration bumps do NOT invalidate live
+            // MEM_PRIVATE allocations (where QueryUmaRange returns 0 because the VA is
+            // not in a placeholder pool). Only reject if XMem mapped a physical section
+            // or placeholder pool over this formerly-private VA.
+            if (api.query) {
+                UINT64 curPfn = 0ull;
+                if (api.query(rawStart, rawStart, probeBytes, &curPfn) == 1) {
+                    res.observedPfn = curPfn;
+                    res.rejectKind = ReadbackRejectKind::Pfn;
+                    res.rejectReason = "stale-pfn-remap";
+                    return res;
+                }
+            }
             if (api.queryUmaRange) {
-                UINT64 resolvedCpu = rawStart;
-                const DWORD state = api.queryUmaRange(rawStart, probeBytes, &resolvedCpu);
-                if (state != MEM_COMMIT || resolvedCpu != rawStart) {
+                UINT64 curResolvedCpu = rawStart;
+                const DWORD state = api.queryUmaRange(rawStart, probeBytes, &curResolvedCpu);
+                if (state == MEM_COMMIT || state == MEM_RESERVE) {
+                    res.rejectKind = ReadbackRejectKind::MappingGen;
                     res.rejectReason = "stale-mapping-generation";
                     return res;
                 }
@@ -680,7 +739,9 @@ ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
 
         // Re-verify live OS virtual memory protection (detecting external VirtualProtect /
         // unmap / remap) and reconcile ScarlettReadOnlyPageGuard when protection changed
-        // without triggering VEH.
+        // without triggering VEH. For differential readbacks, defer per-page PAGE_READONLY
+        // checks to PlacedBufferReadback::Publish() so untouched read-only neighbors do
+        // not suppress writable-prefix publication or mask ERROR_NOACCESS on written pages.
         UINT64 cursor = rawStart;
         UINT64 remaining = snapshot.spanBytes;
         auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
@@ -688,17 +749,10 @@ ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
             MEMORY_BASIC_INFORMATION mbi{};
             if (!::VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cursor)),
                                 &mbi, sizeof(mbi))) {
+                res.rejectKind = ReadbackRejectKind::Protect;
                 res.rejectReason = "virtual-query-failed";
                 return res;
             }
-            if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-                roGuard.DisarmRange(cursor & ~65535ull, 65536ull);
-                res.rejectReason = "page-unmapped-or-noaccess";
-                return res;
-            }
-            const DWORD baseProtect = mbi.Protect & 0xFFu;
-            const bool isWritableNow =
-                (baseProtect == PAGE_READWRITE || baseProtect == PAGE_EXECUTE_READWRITE);
             const UINT64 segBase = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(mbi.BaseAddress));
             const UINT64 segEnd = segBase + mbi.RegionSize;
             const UINT64 granuleBase = cursor & ~65535ull;
@@ -706,10 +760,20 @@ ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
                 ? (granuleBase + 65536ull) : (std::numeric_limits<UINT64>::max)();
             const UINT64 boundEnd = (std::min)(segEnd, granuleEnd);
             if (boundEnd <= cursor) {
+                res.rejectKind = ReadbackRejectKind::Protect;
                 res.rejectReason = "virtual-query-empty-region";
                 return res;
             }
             const UINT64 step = (std::min<UINT64>)(remaining, boundEnd - cursor);
+            if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+                roGuard.DisarmRange(granuleBase, 65536ull);
+                res.rejectKind = ReadbackRejectKind::Protect;
+                res.rejectReason = "page-unmapped-or-noaccess";
+                return res;
+            }
+            const DWORD baseProtect = mbi.Protect & 0xFFu;
+            const bool isWritableNow =
+                (baseProtect == PAGE_READWRITE || baseProtect == PAGE_EXECUTE_READWRITE);
             const auto roState = roGuard.QueryPageState(granuleBase);
             if (roState.armed && isWritableNow) {
                 roGuard.DisarmRange(cursor, step);
@@ -734,6 +798,7 @@ ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
                         (!HasWritableBufferBackingLayouts() || !snapshot.expectedNative ||
                             !GetWritableBufferBackingLayout(*snapshot.expectedNative));
                     if (!canDefer) {
+                        res.rejectKind = ReadbackRejectKind::Protect;
                         res.rejectReason = "protection-not-writable";
                         return res;
                     }

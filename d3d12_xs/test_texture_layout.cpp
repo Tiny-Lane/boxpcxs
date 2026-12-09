@@ -414,9 +414,11 @@ static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
     job.precomputedLayout = &first.layout;
     job.minBytesThreshold = 0;
     UINT callbacks = 0;
+    std::array<UINT64, 3> callbackFences{};
     const auto callback = [&](const Rdna2AsyncTextureUploader::BatchCompletion& completion) {
         CHECK(completion.batchResult == S_OK && completion.succeededJobs == 1);
-        ++callbacks;
+        CHECK(callbacks < callbackFences.size());
+        callbackFences[callbacks++] = completion.fenceValue;
     };
     const auto jobs = std::span<const Rdna2AsyncTextureUploader::TextureUploadJob>(&job, 1);
     auto& auxReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
@@ -445,11 +447,11 @@ static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
     CHECK(rejectedResults.size() == 1 && rejectedResults[0] == E_PENDING);
     CHECK(elapsed < 3000 && async->SnapshotStats().ringStalls > 0);
     CHECK(async->WaitForFence(secondFence, 30000) == S_OK);
-    CHECK(callbacks == 2);
+    CHECK(callbacks == 2 && callbackFences[0] == firstFence && callbackFences[1] == secondFence);
     UINT64 resumedFence = 0;
     CHECK(async->SubmitBatch(jobs, callback, &resumedFence) == S_OK);
     CHECK(resumedFence > secondFence && async->WaitForFence(resumedFence, 30000) == S_OK);
-    CHECK(callbacks == 3);
+    CHECK(callbacks == 3 && callbackFences[2] == resumedFence);
     async->Shutdown();
     std::printf("PASS: saturated detile ring returned E_PENDING in %llu ms, drained and reused slots.\n",
         static_cast<unsigned long long>(elapsed));

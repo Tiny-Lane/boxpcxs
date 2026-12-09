@@ -1,10 +1,10 @@
 # BoxPCXS D3D12 深度冗余清理计划（仅未完成项）
 
-> 2026-12-09；审计基线本地 main `8245323`，包含仍在进行的并行工作区改动。仅保留未完成任务；完成后直接从本文删除，不另设已完成列表。优先处理 D3D12，音频待办延期。
+> 2026-12-09；本轮复核基线本地 main `475f143`，包含其他代理尚未提交的工作区改动。上轮基线 `da235b4` → `475f143`。仅保留未完成任务；完成后直接从本文删除，不另设已完成列表。优先 D3D12，音频待办延期。
 
 ## 1. 当前范围
 
-活跃待办 **10 项 D3D12**，延期音频 4 项，合计 14 项；另有独立正确性问题，不计入冗余数量。各项 ID 保持稳定。仅保留仍缺代码收口或专项验证的项目。
+活跃待办 **23 项 D3D12**，延期音频 4 项，合计 27 项；另有独立正确性问题，不计入冗余数量。各项 ID 保持稳定。仅保留仍缺代码收口或专项验证的项目。
 
 跨 BoxPCXS、ViceBox、BoxPCXS Runner、Xbox Voxel Demo、Demo Runner 检索 C/C++/INL 等源码与正式调用；排除 build、third_party、历史文档。读取定义、直接与间接消费者、状态读写、替代入口。当前结论为静态审计；动态分派、导出 ABI、外部消费者与错误路径仍须在执行前核对。禁止以测试专用为由直接删除正确性契约。优先消除热路径查询/原子/锁/分配和完整旧子系统，轻量测试探针迁移排后。行号随并行提交变化，按符号定位。
 
@@ -19,32 +19,64 @@
 | R34 | P1 | 入口已收口，故障注入待做 | UMA PageEpochRadix | 删除仅测试调用的 AdvanceEpoch/StampPage/StampRange，改由现役 ScopedStamp、批量及 no-alloc 写路径验证；正常并发、跨 leaf、超限及无分配回退通过。 | 不再恢复旧入口；仅保留真实批量分配失败注入的验收。 | 未专门制造进程内分配失败。 |
 | R36 | P1 | 迁移 | CPU completion 地址保护：测试专用完整扫描路径 | `core/d3d12_xs_internal.h:655–720` 的 `VerifyAndReconcileCpuPageProtection` 仅在 `tests/submission/c01_c06_p03_queue_oracles.h:415` 被直接调用；生产 `FastQueryWritableCompletionQword` 与 `queue_exec_present.cpp` 已包含外部 VirtualProtect 与 RO guard reconciliation，实际 telemetry 也由现役路径写入。 | 先将测试改为实际 completion write/queue 提交流程而非手工调用 full-scan；对比多个 64 KiB 范围、跨 VAD、PAGE_NOACCESS/READONLY、writable allocation、外部保护改变的行为后，移除重复扫描 helper。若生产缺失范围检查，先修复再删除。 | 高；外部保护变化、跨页写、guard stale、XMem remap、原地址缓存及错误码。 |
 | R37 | P1 | 归并 | Graphics UAV 访问分类重复遍历 | `translated/graphics_resource_access.h:24–96` 的各 bool wrapper 每次都重新 ClassifyGraphicsUavAccess；`core/d3d12_xs_cmdlist_translated_gfx.cpp:3507–3666` 同一 plan 反复调用 buffer/texture/unknown helper。`HasOpaqueGraphicsUavAccess`、`HasUnknownGraphicsUavWrites`、`HasOpaqueGraphicsTextureUavAccess` 当前主要是测试调用。 | 在不可变 plan 的同一消费段一次分类，传递 GraphicsUavAccess；unknown 仍按各自 incompleteTableAccess 计算。测试直接核对分类结果/生产派生策略，删除无必要的包装。记录一次 Draw/Indirect 的分类次数再判断实际收益；不要缓存随绑定变化的 incomplete 状态。 | 中；VS/MS/PS、opaque buffer/texture、root UAV、动态/不完整表、indirect batch invalidation 与 GPU ownership。 |
-| R38 | P1 | 核验后删除 | Alias Pool：孤立的手动 NotifyPoolReset 入口 | `memory/scarlett_alias_pool_heap.h:286–311` 的 `NotifyPoolReset` 跨五项目无调用；生产候选注册遇新 reservation 与 PFN remap 分别有独立 placementGen/DropObsoleteLayoutsLocked 路径。该手动入口会重新设置同范围 candidate generation。 | 核对同 VA reservation 重建、ABA remap 和真实 unmap 事件是否覆盖该职责；若实际已由两个入口完整承担，删除手动包装，并提取共用 generation/obsolete-layout 更新。缺少实际 reset 事件时先补正确性，不因零调用删除必要语义。 | 高；同地址新 reservation、PFN remap、旧 heap COM pin、Tier1/2、拒绝重复布局。 |
+| R38 | P1 | 孤立包装已静态移除，原生回归待验 | Alias Pool：原手动 NotifyPoolReset 及正常 reset 语义 | 五仓无调用/导出，只移除孤立内部包装。原生产 new-range / same-range PFN remap 及层级、候选 generation、父 heap COM 保持，未重构。 | 仍需核真实同 VA reservation 重建/ABA，不能从孤立入口原先未调用推断所有事件已完整覆盖。 | 合法 native heap 的不同 reservation、同 VA/PFN remap及实际末份 COM；本轮未测试。 |
 | R39 | P1 | 归并 | Page Directory：两套 staging chunk 切分/提交循环 | `memory/scarlett_arena_transfer.cpp` 的 `RecordUploadSnapshotToCommandList` 先定义 `flushStageChunk`，随后 directoryRuns（约270–315）与 arenaSpans（约342–395）各实现相同的 8 MiB 容量切片、payload offset 连续性、flush 与 ChunkCopyOp vector。差异仅 destination resource 选择及外围 barrier。 | 抽取共享的连续 payload chunk recorder/小型状态对象，复用容量、flush、偏移和资源 lease；directory 与 arena 的 barrier、resource lookup、delta 内容及顺序保持独立。不额外构造中间完整 span 列表，保持现有 CPU snapshot prefix decommit。 | 中；8 MiB 边界、多 arena、非连续 spans、directory+arena 混合、失败分配、真实 GPU readback 与 lease。 |
 | R64 | P1 | 源码已收口，专项回归待补 | Mip overlap Copy | 仅保留唯一生产使用的 resolver 异步入口；只有 S_OK 认定已提交，S_FALSE 改走原完整上传。正常流送升级和 NeutralGray GPU 测试通过。 | 精确验证实际 overlap 命中，以及未提交 S_FALSE 时旧 backing/粗细 mip 回读；Execute 后 Signal 失败独立处理。 | 原生 shrink、array/volume 和故障注入尚未完成。 |
+| R40 | P1 | 死统计已静态收口，保留活查询 | Streamed texture：五个无人读计数的预算调用边界 | 已删除五个只写/抄出的 streamed placement 计数。真实 `MayGrowStreamedHeaps(0)` 仍在成功新 parent heap 有 budget 的同一点；本身有 DXGI refresh/cadence 等真实副作用，不能按死调用移除。 | 不重复删已处理字段；继续区分真实 budget poll、准入、native heap tag 与记录展示。 | 后续实际正常置位/复用/独立分配、telemetry 与 DXGI 刷新验收；本轮未跑。 |
+| R41 | P1 | 局部收口，剩诊断用途待核 | UMA Texture Dedup：partial / queue wait / guard / invalidation | 三个无读者 plansEvaluated、subresourcesChecked、trackedTextures 已静态收口；其余 partial/guard/queue/invalidation 需要先核是否接到 opt-in 的真实诊断。 | 保现有输出、锁、sidecar、dedup 与生命周期，不重复清已删字段。 | 普通上传、部分同步、dirty mip、queue 与日志；当前不运行。 |
+| R44 | P1 | 直删候选 | Descriptor Access Summary：逐 BufferEntry 重复保存 registry epoch | `core/uma/uma_access_summary.h:65` BufferAccessEntry::recordOrMappingGen 唯一写入 `descriptors/descriptor_tables.cpp:486`，无消费者。AppendSlotAccessToSummary 的 regBufEpoch 形参仅用于这次赋值，当前四处调用。TableResourceAccessSummary 另存真实 registryBufferMutationEpoch，且有 bindingToken/guards。 | 删每 entry 的 8 字节逻辑字段及仅用于此赋值的参数和调用实参；保留所有实际 epoch 捕获、regQuiescent、bindingToken、resolved backing、guard 和 flags。编译后测 sizeof(BufferAccessEntry) 与大表内存，不承诺实际结构体节省。 | 低中；P02/R09 access summary、projected buffer、same-VA remap、pending raw、wide table、root/descriptor GPU ownership。 |
+| R45 | P1 | 直删候选 | UMA Table Span TLS：registryMiss 的冗余状态 | `core/uma/uma_buffer_refresh_internal.h:737` 字段；`uma_buffer_refresh_state.cpp:2283` 清零，`uma_buffer_refresh_tables.cpp:1049,1158` 写入 false/!found，未见读取。相邻 valid 字段与实际 base/token 供正常逻辑判断。 | 删除字段和三处写入，只在确认有效状态含义后调整结构体 padding。不得把 valid=0、未注册、未找到 title VA、token 失效当成可跳过上传的同一状态。 | 低；UMA memo、registry mutation、projected/non-projected、no mapping、重复 SRV table refresh。 |
+| R54 | P1 | 直删候选 | External Pass snapshot：无读取标志及恒 false split 恢复分支 | `core/cmdlist/cmdlist_barriers_state.h:735,738` emittedPreTransition/statefulPriorSplitInFlight；`cmdlist_barriers_queries.cpp:4620–4621,4657` 仅赋值 emittedPreTransition。Acquire 检测 splitInFlight 时返回错误后才把 prior split 设 false（4635–4640）；Restore 4890–4892 仍按此字段选择 BEGIN_ONLY/NONE。 | 确认所有 snapshot 仅由 Acquire 填充且无其他聚合赋值，删无人读 flag、恒 false 字段及不可达 BEGIN_ONLY 选择；保留 split-in-flight 拒绝、savedSubresourceStates、stateBefore/stateDuring、实际 barrier 与 stateful tracker restore。 | 中；C03 external pass clobber/restore、mixed depth、Upload/Readback fixed heap、split barrier pending reject 和无额外状态转换。 |
+| R62 | P1 | 可满足性简化，重试迁移待做 | DynamicTablePool | 压力回调的私有 CanSatisfyLocked 只保留已在使用的“不跨预留区”语义，实际分配的 spill 策略不变。 | 将内层测试重试的断言迁到真实 Bridge 外层压力处理，再考虑移除；不得锁内 drain。 | 现有 allocator/宽区测试覆盖本次改动，不代表完整压力重试迁移。 |
+| R64 | P1 | 源码已收口，专项回归待补 | Mip overlap Copy | 仅保留唯一生产使用的 resolver 异步入口；只有 S_OK 认定已提交，S_FALSE 改走原完整上传。正常流送升级和 NeutralGray GPU 测试通过。 | 精确验证实际 overlap 命中，以及未提交 S_FALSE 时旧 backing/粗细 mip 回读；Execute 后 Signal 失败独立处理。 | 原生 shrink、array/volume 和故障注入尚未完成。 |
+| R66 | P1 | 固定模式已删，WB 真机已验 | Projected UMA 页合并 | `e951979` 已移除 includeNonGpuRanges；现有原生 GPU 用例证明写回一个 GPU-owned word 后保留未改 sibling。 | 不重复删除；剩跨 XMem、未对齐、无 baseline 与极端 ownership 组合。 | 保留 pendingGpuClears 与实际数据边界。 |
+| R67 | P2 | 固定参数已删，专项覆盖待补 | UMA CPU span 分类 | `e951979` 已移除 allowReserveHoles；上一轮真实自有 WB/WC 页与 reserve/commit/RO metadata 对照通过。 | 不重复改分类；剩 MEM_MAPPED/XMem 与长 span 组合。 | 保留 MEM_FREE、VirtualQuery 失败等现有拒绝边界。 |
+| R71 | P1 | 固定参数已删，专项覆盖待补 | VRAM Kept Cache | `f50f62c` 已移除包装层固定参数；CPU 预算与正常 trim 选择已经验证。 | 只补原生压力边界，保留真实强制刷新和保留策略，不重复删固定参数。 | 未制造实际系统显存压线。 |
+| R72 | P1 | 源码已收口，专项验收待办 | SRV Geometry Slab：静态 retire / 原生持有回归 | 无读者的旧聚合已删除并由真实生产重链验证；保留 RetireStaticPieceLocked、xmemReclaimed/mutatedRetired 以及真实 fence。 | 不重复删计数，等后续普通 geometry lease 与原生释放专项。 | 正常 content reuse、真实现有统计、最后资源引用；本轮未执行。 |
+| R73 | P1 | 核验后删或按需采样 | Sparse Copy Queue：九条未输出的运行统计 | `memory/scarlett_sparse_buffer_pool.h:1285–1301,1769–1786,2423–2435`：tileMapOps、copyOpsSubmitted、copyBytesSubmitted、ownedUploadsCreated、cpuRingStalls、deferredUnmapsQueued/Promoted、coalescedTileMapRegions 各仅写入/聚合。生产 `srv_backing_decode.cpp:1508–1511` 只消费 uploadRingBytes/deferredUnmapsPending/immediateRemapConsumerWaits；C04 测试还消费 copyBatchesSubmitted/tileUnmapOps/coalescedCopyOps。 | 针对近期 sparse publication 诊断确认哪些指标应保留并实际输出；其余删除存储、聚合与独占更新（queueGpuWaitsIssued 已单独移除并验收）。不删 recordedOps/batchBytes 等仍影响实际控制流的数据，不删 map/unmap、flush、等待、publication、队列容量与 error handling。 | 中；C04 cross-queue sparse GPU readback、Q6 全批 publication、pending unmap/remap、coalesce、失败回滚；保留上述六个实际使用的指标。 |
+| R74 | P1 | 观测冗余已静态收口，原生验证待办 | AS Slab/HWRT：无人读 snapshot 输出 | AS slab 三统计此前已收口；本批再删无人读的 asSlabCount/asStandaloneBytes/asStandaloneCount/tlasRemapCacheRebuilds 副本及后者独占计数。真实 native pool/use 数值、cache rebuild/hit/drop、owner 与 memory.blas 保持。 | 不重复删已经移除的字段，待运行验证真实 HWRT 格式、原生分配/释放和寿命。 | 正常 BLAS/TLAS、owner、记账及生命周期；本批仅静态，未构建或测试。 |
+
+### 本轮新增任务的证据边界
+
+- R61–R77 为补漏审计：不只统计零引用符号，另检查 C++/INL 调用处的固定 bool/零/null 参数和多级字段转抄；文本扫描先产生候选，再通过五仓精确搜索和函数体复核。跨项目验证揭示 `missingInInspect` 有 Runner 消费者、`isUmaPoolBacked` 有 Compute/CBV 消费者、AsSlabPoolStats::standaloneCount/Bytes 有 HWRT 与测试消费者，均保留。模板/inline 固定参数的编译期开销可能已经消失，以减少错误模式/API 为主要收益。
+- R61 旧 restage 模式与 R62 两套 descriptor 压力编排优先关注热路径；R64 的固定异步模式仍是独立待办。R69 只收口 LargeStaticSpan，不改变实际 dynamic UploadedSpan。R73/R74 的未消费统计应和当前 sparse/HWRT 正确性取证需求协调，不能在仍需该诊断的情况下删除。
+- 第一轮宽字段检索因超时未完成，改用逐文件 token 交集及精确 rg 复核。参数扫描只是候选生成（不处理所有 C++ 模板/重载、回调及动态分派），发现的误判未列入表；正式清理前必须核对最新源码、完整参数列表、实际 consumer 和聚合布局。本轮仅修改文档，未构建/运行测试或提交。
+
+- R40–R59 为静态审计新增项，未执行删除、重构或独立编译。`直删候选` 指已核对精确符号读写、当前五项目源码无现役读者，执行前仍须确认最新提交、aggregate/ABI、raw-byte/hash/序列化及实际 telemetry schema。`核验后删或按需采样` 保留真实取证价值；`迁移` 必须先让现有 oracle 检查现役生产契约。
+- R40 为多层调用候选；其真实 DXGI 刷新副作用需先核对，不能只看返回字段无人读取。R41 是默认运行的未输出统计，需与正在处理的 partial texture / guard / device error 证据协调，不为清理而消除所需诊断。R42 的 globalWriteEpoch_ 仍作为真实写入序列，绝不和 aliasWriteEpoch_ 一并删。R44/R45/R46/R47/R48 均涉及正在修改的 Descriptor/UMA 文件，独立 diff 归属并按实际 generation、token、scope 验证。
+- 静态扫描排除游戏资源、third_party、构建产物；含 `.inl/.inc`，避免把被内联实现调用的接口误判为零引用。显式 padding（如 DedupShard::pad0_ 的 64-byte cache-line 约束）、导出 vtable/ABI、真实回调注册和 PCSH 字节布局不列为死字段。
+- 审计范围纠正：`da235b4` 已删除旧 VRAM forwarding API，R18 的 residency override 仍存在；`1d2a941` 的旧 RecordSync 已收口，R11 不重新打开。当前 R01/R02 仍有 Copy jobResults/vector completion；Detile 固定容量收口已在工作区，现有隔离 SDK 纹理 oracle 不覆盖修改后的异步回调和满环。执行前以运行审计中的对应 receipt 为准。
 
 ## 3. 独立正确性问题（不计入冗余任务）
 
 | ID | 问题 | 证据与执行约束 |
 |---|---|---|
 | C01 | Execute 后 Signal 失败的资源生命周期 | `core/uma/uma_texture_ahead.cpp` SubmitCopyBatch 与 `compute/rdna2_detile_cs.cpp` SubmitBatch：ExecuteCommandLists 后 Signal 失败分支清除保活资源。先检查并行修复是否已覆盖并有失败注入证据，再统一完成队列 R01/R02；禁止把 Signal 失败当作 Execute 未发生。 |
-| C02 | HDR Twin 来源解绑与缓存退休 | `CrossFormatAliasTwinRegistry::OnSourceDestroyed` 直接调用仍集中在测试，释放 cached ownership 的真实生产入口须沿 GetOrCreateTwin/sourceToTwins_/TwinLifetimeTag/OnTwinDestroyed 核对。验证 alias source teardown 与 in-flight pin；abandoned-list journal 清理和 source ownership 退休分别验收。不可作为普通死函数删除。 |
+| C02 | HDR Twin 来源解绑与缓存退休 | `CrossFormatAliasTwinRegistry::OnSourceDestroyed` 直接调用仍集中在测试，释放 cached ownership 的真实生产入口须沿 GetOrCreateTwin/sourceToTwins_/TwinLifetimeTag/OnTwinDestroyed 核对。对应 [运行时缺陷 L5](D3D12_RUNTIME_REWORK_20261208.md)：最后 title owner 的解绑待验证；保留 in-flight pin、native-only 互操作及 abandoned-list journal 清理边界。不可作为普通死函数删除。 |
+
+此处 C01/C02 为本清理计划局部编号；运行时审计的 C01 Device Hung 是独立实机故障，不据上传 Signal 失败源码推导故障原因。
 
 ## 4. 推荐执行顺序
 
 | 批次 | 任务 | 验收要求 |
 |---|---|---|
-| A | R02、R30、R39 | 上传生命周期正确性优先；按队列类型保留真实录制策略，GPU completion、Fence 顺序、部分成功、满环、shutdown、错误路径与 GPU bytes。 |
-| B | R29、R34、R36、R38 | 生产资源预算、页代次与 alias 生命周期收口；真实物理账目、PFN/ABA、RO guard、keepAlive，不能用只读 CPU shadow 代替真实回读。 |
-| C | R37、R33 | 以实际热路径调用次数与一致的启动配置为依据；保留两态/三态环境契约和 PSO/descriptor/GPU ownership 验收。 |
-| D | R73 剩余统计 | 仅迁移测试入口，优先直接使用真实 PrepareForDispatch/PrepareSubmissionUpload、Detailed query；必须保留所有边界断言。 |
+| A | R40 | 复查 MayGrowStreamedHeaps 调用和预算刷新 cadence，保留实际准入、trim 和物理记账；未证明副作用等价前不删。 |
+| B | R44、R45 | 小批次直删候选；每项核对实际读者与结构布局，binding/UMA、placement、allocator、PCSH、barrier、SDK ABI 专项并保留输出。 |
+| C | R02、R30、R39 | 上传生命周期正确性优先；先处理 C01，按队列类型保留真实录制策略，GPU completion、Fence 顺序、部分成功、满环、shutdown、错误路径与 GPU bytes。 |
+| D | R29、R34、R36、R38、R54 | 资源预算、页代次、alias 生命周期和外部 pass/统计契约收口；真实物理账目、PFN/ABA、RO guard、keepAlive；不能用只读 CPU shadow 代替真实回读。R48 先核对正在开发的 probe。 |
+| E | R37、R33、R41 | 热路径分类及配置/诊断收口；统一真实启动配置，保留两态/三态环境契约、PSO/descriptor/GPU ownership；R41 先确认诊断采样需求。 |
+| F | R73 剩余统计 | 仅迁移测试入口，优先直接使用真实 PrepareForDispatch/PrepareSubmissionUpload、Detailed query；必须保留所有边界断言。 |
+| G | R66、R67、R71、R72 | 本轮固定参数/无人读状态专项；分 descriptor、UMA、PSO、placement、indirect、ABI 小批次构建；C++ 模板固定分支以维护收益为主。 |
+| H | R62、R64、R73、R74 | 必须先完成真实 GPU 资源、fence、映射和 telemetry 证据核对。压力重试迁移不得削弱 allocator oracle；Signal/owner 边界优先于统一 uploader；Sparse/HWRT 统计先确认取证需求。 |
 
 ## 5. 尚需核验的结构性问题（不计入任务数）
 
 - Descriptor Stable Binding Plan / Active Table Sharing / Token Snapshot / Mutation Stamp / CBV Fast Check：不同失效域需要各自证明。测量 lookup、hash、hit/miss、lease size 和失效组合后，才选择进一步收口。
 - Page Directory::UnregisterHeap 与 FastHeapCache：直接调用集中在测试，必须核对实际 heap release、地址复用与真实 unregister 回调。
 - PSO IdleTrimHook / 辅助队列 wait registry：真实生产回调仍存在，测试 unregister 负责生命周期契约；不可按测试调用数量删除。
-- 通用 fixture：统一同语义的 buffer/readback/queue fixture，保留真实 GPU、XMem、独立 SDK/ABI 和失败注入证据。尚未完成的旧审计 S04/S05/S06/S09、D01–D09 需按当前 case/行为重新核验，验收完成后直接删除旧待办。
+- 通用 fixture：统一同语义的 buffer/readback/queue fixture，保留真实 GPU、XMem、独立 SDK/ABI 和失败注入证据。`bcec869` 已迁移 indirect_payload 三个局部包装至共用 helper，不重复计数。尚未完成的旧审计 S04/S05/S06/S09、D01–D09 需按当前 case/行为重新核验，验收完成后直接删除旧待办。
+- `ScarlettPlacementDecision::shouldReclaimL1` 与 `placement.deferGpuLanding` 当前主要由测试读取，不能直接当写后无读字段；先检查生产真正回收和延迟落地是否已用其他权威决策，并迁移相应 oracle。不与已收口的 staging 推荐值混作同项。
+- 预算与诊断字段裁剪不改变正式 ABI、已有日志结构和必要观测。对于 telemetry 仍需增强的实机缺陷，应让统计产生实际消费或仅在诊断开启时采集；不因静态未读而盲删有价值的取证链。
 
 ## 6. 延期音频任务
 

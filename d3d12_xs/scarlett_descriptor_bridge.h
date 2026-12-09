@@ -690,11 +690,13 @@ public:
         UINT64 bgTexUpgradeDrains = 0;
         UINT64 fastReuseAttempts = 0;
         UINT64 fastReuseCbvHits = 0;
+        UINT64 fastReuseTokenCmpHits = 0;
         UINT64 fastReuseMissNoSrcWay = 0;
         UINT64 fastReuseMissNotEligible = 0;
         UINT64 fastReuseMissHasTitleCbv = 0;
         UINT64 fastReuseMissCbvChanged = 0;
         UINT64 fastReuseMissMutGen = 0;
+        UINT64 fastReuseMissTokenMismatch = 0;
         UINT64 fastReuseMissRoUnarmed = 0;
         UINT64 fastReuseMissRoGeom = 0;
         UINT64 fastReuseMissRoBlockVer = 0;
@@ -706,6 +708,7 @@ public:
         UINT64 fastReusePublishRoUnarmed = 0;
         UINT64 fastReusePublishHasTitleCbv = 0;
         UINT64 fastReuseBackfillUpgrades = 0;
+        UINT64 fastReuseSelfTicks = 0;
         UINT64 bindingPlanHits = 0;
         UINT64 bindingPlanCbvPatchHits = 0;
         UINT64 bindingPlanMisses = 0;
@@ -852,6 +855,7 @@ public:
             bool hasHalfView = false;
             bool hasTitleBackedCbv = false;
             bool fastReuseEligible = false;
+            bool fastReuseUsesTokenCmp = false;
         };
 
         struct ActiveRootViewWay {
@@ -1316,6 +1320,7 @@ public:
         std::vector<PublishedUavBinding> publishedUavBindings_;
         d3d12_internal::TableResourceAccessSummaryPtr resourceAccessSummary_;
         std::vector<DynamicTablePool::ActiveSlotKey> activeSlotKeys_;
+        std::vector<CpuMirrorToken> activeTokenSnapshot_;
         struct PendingRawPublication {
             ID3D12Resource* resource = nullptr; // Retained by this lease.
             uint64_t vaEpoch = 0ull;
@@ -1344,6 +1349,7 @@ public:
         std::atomic<int32_t> activeRootSlot_{-1};
         mutable std::atomic<uint64_t> verifiedRecordEvictEpoch_{0ull};
         mutable std::atomic<uint64_t> verifiedPendingEvictEpoch_{0ull};
+        mutable std::atomic<uint64_t> verifiedDirectMirrorEpoch_{0ull};
         UINT base_ = 0;
         UINT count_ = 0;
         UINT maxUavShadowRelSlot_ = 0u;
@@ -2422,6 +2428,16 @@ public:
                 descriptor_bridge_detail::HeapGeneration()};
     }
 
+    // Per-shard validation helpers for P02-B TableResourceAccessSummary consumption
+    // (avoids global vaInvalidationEpoch / recordEvictEpoch / mirrorHistoryVersion cliffs).
+    bool AreLeasePendingVaShardsCurrent(
+        const DynamicTableLease& lease,
+        UINT expectedPendingRawCount) const noexcept;
+
+    [[nodiscard]] bool IsAccessSummaryMirrorCurrent(
+        const DynamicTableLease* lease,
+        const d3d12_internal::TableResourceAccessSummary& summary) const noexcept;
+
     void SetCbvRestageCallback(CbvRestageFn fn, void* context) noexcept
     {
         std::unique_lock lock(cbvRestageLock_);
@@ -3045,10 +3061,6 @@ private:
         bool allowCreate,
         LONGLONG* outDefDrainTicks = nullptr) const noexcept;
 
-    bool AreLeasePendingVaShardsCurrent(
-        const DynamicTableLease& lease,
-        UINT expectedPendingRawCount) const noexcept;
-
     static bool ValidType(D3D12_DESCRIPTOR_HEAP_TYPE type)
     {
         return static_cast<UINT>(type) < D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES;
@@ -3471,11 +3483,13 @@ private:
         std::atomic<UINT64> bgTexUpgradeDrains{0ull};
         std::atomic<UINT64> fastReuseAttempts{0ull};
         std::atomic<UINT64> fastReuseCbvHits{0ull};
+        std::atomic<UINT64> fastReuseTokenCmpHits{0ull};
         std::atomic<UINT64> fastReuseMissNoSrcWay{0ull};
         std::atomic<UINT64> fastReuseMissNotEligible{0ull};
         std::atomic<UINT64> fastReuseMissHasTitleCbv{0ull};
         std::atomic<UINT64> fastReuseMissCbvChanged{0ull};
         std::atomic<UINT64> fastReuseMissMutGen{0ull};
+        std::atomic<UINT64> fastReuseMissTokenMismatch{0ull};
         std::atomic<UINT64> fastReuseMissRoUnarmed{0ull};
         std::atomic<UINT64> fastReuseMissRoGeom{0ull};
         std::atomic<UINT64> fastReuseMissRoBlockVer{0ull};
@@ -3487,6 +3501,7 @@ private:
         std::atomic<UINT64> fastReusePublishRoUnarmed{0ull};
         std::atomic<UINT64> fastReusePublishHasTitleCbv{0ull};
         std::atomic<UINT64> fastReuseBackfillUpgrades{0ull};
+        std::atomic<UINT64> fastReuseSelfTicks{0ull};
         std::atomic<UINT64> bindingPlanHits{0ull};
         std::atomic<UINT64> bindingPlanCbvPatchHits{0ull};
         std::atomic<UINT64> bindingPlanMisses{0ull};
@@ -4289,6 +4304,8 @@ private:
         // without a mutable binding or a fallible shadow.
         uint32_t pendingPublicationRecordId = 0u;
         uint32_t pendingPublicationKindAndGen = 0u;
+        uint32_t resolvedRecordId = 0u;
+        uint32_t resolvedKindAndGen = 0u;
         uint64_t uavMarkBegin = 0ull;
         uint64_t uavMarkEnd = 0ull;
         uint64_t umaFallbackTitleVa = 0ull;
@@ -5573,6 +5590,8 @@ private:
             uint16_t invVaShard = kPendingRawVaShardGlobal;
             uint32_t pendingPublicationRecordId = 0u;
             uint32_t pendingPublicationKindAndGen = 0u;
+            uint32_t resolvedRecordId = 0u;
+            uint32_t resolvedKindAndGen = 0u;
             ComPtr<ID3D12Resource> retainedRes;
             ComPtr<ID3D12Resource> retainedCounter;
             D3D12_UNORDERED_ACCESS_VIEW_DESC publishedUavDesc{};
@@ -5824,7 +5843,7 @@ private:
     // Uses the exact same lock-striped Bloom + recentPurged linearizable protocol
     // as OverflowDescriptorCache and is purged at every resource-destroy / remap hook.
     struct DescriptorBindingPlanCache final {
-        static constexpr uint32_t kSetCount = 256u;
+        static constexpr uint32_t kSetCount = 512u;
         static constexpr uint32_t kWays = 4u;
         static constexpr uint32_t kPlanCount = kSetCount * kWays;
         static constexpr uint32_t kMaxPlanSlots = 64u;
@@ -5837,7 +5856,7 @@ private:
         static_assert((kWays & (kWays - 1u)) == 0u);
         static_assert((kStripeCount & (kStripeCount - 1u)) == 0u);
         static_assert(kStripeCount == 64u);
-        static_assert(kSetsPerStripe == 4u);
+        static_assert(kSetsPerStripe == 8u);
         static_assert((kPurgeRingSize & (kPurgeRingSize - 1u)) == 0u);
 
         static constexpr uint8_t kFlagValid             = 1u << 0u;
@@ -5879,6 +5898,7 @@ private:
             std::vector<uint32_t> strides;
             std::vector<uint64_t> viewAddrs;
             std::vector<ComPtr<ID3D12Resource>> retainedResources;
+            std::vector<std::shared_ptr<const NativeView>> retainedViews;
             std::vector<DynamicTableLease::PublishedUavBinding> publishedUavBindings;
             std::vector<DynamicTableLease::PendingRawPublication> pendingRawPublications;
             std::vector<TexUavMark> texUavMarks;
@@ -5891,7 +5911,7 @@ private:
             uintptr_t ptr1 = 0u;
         };
 
-        static constexpr uint32_t StripeForSet(uint32_t setIdx) noexcept { return setIdx >> 2u; }
+        static constexpr uint32_t StripeForSet(uint32_t setIdx) noexcept { return setIdx >> 3u; }
 
         static void ComputeBloomBits(
             const ID3D12Resource* res, uint32_t& w0, uint64_t& m0, uint32_t& w1, uint64_t& m1) noexcept

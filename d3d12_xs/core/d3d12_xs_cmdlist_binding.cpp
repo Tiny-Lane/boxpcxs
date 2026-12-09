@@ -534,7 +534,8 @@ bool TryRecordTranslatedComputeOptimized(
                                     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {},
                                     bool mayAccessBufSrv = true,
                                     bool mayAccessTexSrv = true,
-                                    const pc_compat::d3d12_internal::TableResourceAccessSummary* accessSummary = nullptr) noexcept {
+                                    const pc_compat::d3d12_internal::TableResourceAccessSummary* accessSummary = nullptr,
+                                    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* accessLease = nullptr) noexcept {
         if (!tableRefreshCtx.resourceRegistry || !descriptors) {
             return;
         }
@@ -543,13 +544,9 @@ bool TryRecordTranslatedComputeOptimized(
             accessSummary->summaryId != 0ull &&
             !accessSummary->hasDynamicOrUnresolvedSlot &&
             accessSummary->coveredSlotCount >= resolvedCount &&
-            !accessSummary->hasTextureSrvOrUav) {
-            const auto mirrorVer = descriptors->ReadMirrorMetadataVersion();
-            if (mirrorVer.topology == accessSummary->mirrorTopologyVersion &&
-                mirrorVer.records == accessSummary->mirrorRecordsVersion &&
-                mirrorVer.history == accessSummary->mirrorHistoryVersion) {
-                summaryNoTex = true;
-            }
+            !accessSummary->hasTextureSrvOrUav &&
+            descriptors->IsAccessSummaryMirrorCurrent(accessLease, *accessSummary)) {
+            summaryNoTex = true;
         }
         const bool runTexSync = mayAccessTexSrv && !summaryNoTex &&
             (!scan || !scan->valid || scan->scannedCount < resolvedCount ||
@@ -593,7 +590,7 @@ bool TryRecordTranslatedComputeOptimized(
             return;
         }
         (void)RefreshScannedTableUmaBuffers(
-            tableRefreshCtx, descriptors, titleHandle, refreshCount, scan, preScanned, accessSummary);
+            tableRefreshCtx, descriptors, titleHandle, refreshCount, scan, preScanned, accessSummary, accessLease);
         if (profTblUma) {
             LARGE_INTEGER t2{};
             QueryPerformanceCounter(&t2);
@@ -1333,7 +1330,7 @@ bool TryRecordTranslatedComputeOptimized(
                         : nullptr;
                 maybeRefreshTableUma(
                     titleHandle, resolvedCount, scan.valid ? &scan : nullptr, preScannedTokens,
-                    tableMayAccessBufferSrv, tableMayAccessTextureSrv, tableAccessSummary);
+                    tableMayAccessBufferSrv, tableMayAccessTextureSrv, tableAccessSummary, storedLeasePtr);
             }
             return commitResolvedTable(
                 heapIdx, isSampler, resolvedCount, cbvVerified, true);

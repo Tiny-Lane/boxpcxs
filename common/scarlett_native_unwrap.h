@@ -27,6 +27,10 @@ namespace pc_compat {
 //       native PC ID3D12Resource* in *out (or E_FAIL if materialization fails).
 //   - QueryInterface(kScarlettExternalPassNotifierIid, out):
 //       Returns AddRef'd IScarlettExternalPassNotifier* in *out.
+//   - QueryInterface(kScarlettExternalPassResourceScopeIid, out):
+//       Returns AddRef'd IScarlettExternalPassResourceScope* in *out so
+//       external passes transition and restore only their active resources
+//       strictly from d3d12_xs's true per-resource host state (C03).
 
 // {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F01}
 inline constexpr GUID kScarlettNativeDeviceUnwrapIid = {
@@ -52,6 +56,12 @@ inline constexpr GUID kScarlettExternalPassNotifierIid = {
     {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x04u},
 };
 
+// {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F05}
+inline constexpr GUID kScarlettExternalPassResourceScopeIid = {
+    0x7E3B9A14u, 0x2C81u, 0x4D5Au,
+    {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x05u},
+};
+
 // Optional notification interface queried from ScarlettCommandList via
 // kScarlettExternalPassNotifierIid so d3d12_xs can flush deferred passes before
 // an external native SDK (such as PC amd_fidelityfx_dx12.dll) records compute
@@ -71,6 +81,30 @@ struct __declspec(novtable) IScarlettExternalPassNotifier : public IUnknown {
         UINT outW,
         UINT outH,
         ID3D12Resource* keepAliveScratch) noexcept = 0;
+};
+
+struct ExternalPassResourceBinding {
+    ID3D12Resource* resource = nullptr;
+    UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    D3D12_RESOURCE_STATES requiredState = D3D12_RESOURCE_STATE_COMMON;
+    D3D12_RESOURCE_STATES callerDeclaredState = D3D12_RESOURCE_STATE_COMMON;
+    BOOL isWrite = FALSE;
+};
+
+// Optional COM extension queried via kScarlettExternalPassResourceScopeIid.
+// Delegates per-resource state query, transition, and exact restoration to
+// d3d12_xs's C03 command-list state tracker without disturbing unrelated
+// tracked textures on the command list.
+struct __declspec(novtable) IScarlettExternalPassResourceScope : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE QueryResourceHostState(
+        ID3D12Resource* resource,
+        UINT subresource,
+        D3D12_RESOURCE_STATES callerDeclaredState,
+        D3D12_RESOURCE_STATES* outHostState) const noexcept = 0;
+    virtual HRESULT STDMETHODCALLTYPE BeginExternalPassResources(
+        UINT count,
+        const ExternalPassResourceBinding* bindings) noexcept = 0;
+    virtual HRESULT STDMETHODCALLTYPE EndExternalPassResources() noexcept = 0;
 };
 
 namespace detail {
@@ -161,6 +195,24 @@ inline bool QueryScarlettExternalPassNotifier(
         kScarlettExternalPassNotifierIid, &raw);
     if (SUCCEEDED(hr) && raw != nullptr) {
         outNotifier.Attach(static_cast<IScarlettExternalPassNotifier*>(raw));
+        return true;
+    }
+    return false;
+}
+
+inline bool QueryScarlettExternalPassResourceScope(
+    void* maybeWrapped,
+    Microsoft::WRL::ComPtr<IScarlettExternalPassResourceScope>& outScope) noexcept
+{
+    outScope.Reset();
+    if (!maybeWrapped) {
+        return false;
+    }
+    void* raw = nullptr;
+    const HRESULT hr = static_cast<IUnknown*>(maybeWrapped)->QueryInterface(
+        kScarlettExternalPassResourceScopeIid, &raw);
+    if (SUCCEEDED(hr) && raw != nullptr) {
+        outScope.Attach(static_cast<IScarlettExternalPassResourceScope*>(raw));
         return true;
     }
     return false;

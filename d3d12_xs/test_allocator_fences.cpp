@@ -12,6 +12,7 @@
 #include "tests/fixtures/device_fixture.h"
 #include "tests/fixtures/environment_process_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>

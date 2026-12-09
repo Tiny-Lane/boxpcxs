@@ -445,21 +445,36 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             return s;
         };
 
-        auto checkFallback = [&](const TableResourceAccessSummary& s, UINT reqCount, const char* label) -> bool {
+        auto checkFallback = [&](const TableResourceAccessSummary& s, UINT reqCount,
+                                 const char* label,
+                                 UINT64 UmaBufferRefreshStats::*bucketField) -> bool {
             const auto b = SnapshotUmaBufferRefreshStats();
             const bool handled = TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &s, reqCount);
             const auto a = SnapshotUmaBufferRefreshStats();
-            return !handled && (a.summaryFallbacks > b.summaryFallbacks) && label != nullptr;
+            return !handled && (a.summaryFallbacks > b.summaryFallbacks) &&
+                   (a.*bucketField > b.*bucketField) && label != nullptr;
         };
 
+        // P02-B: non-buffer unresolved slots (hasDynamicOrUnresolvedSlot) must NOT poison
+        // buffer-SRV refresh when hasUnresolvedBufferSrv is false; only hasUnresolvedBufferSrv
+        // fails closed into summaryFbUnresolvedBufSrv.
         auto sDyn = makeValidSummary();
         sDyn.hasDynamicOrUnresolvedSlot = true;
-        if (!checkFallback(sDyn, 4u, "dynamic")) {
-            return CaseResult::Fail("hasDynamicOrUnresolvedSlot did not fail closed");
+        sDyn.hasUnresolvedBufferSrv = false;
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &sDyn, 4u)) {
+            return CaseResult::Fail("Non-buffer hasDynamicOrUnresolvedSlot unexpectedly poisoned buffer-SRV refresh");
+        }
+
+        auto sUnresBuf = makeValidSummary();
+        sUnresBuf.hasUnresolvedBufferSrv = true;
+        if (!checkFallback(sUnresBuf, 4u, "unresolved-buf-srv",
+                           &UmaBufferRefreshStats::summaryFbUnresolvedBufSrv)) {
+            return CaseResult::Fail("hasUnresolvedBufferSrv did not fail closed into summaryFbUnresolvedBufSrv");
         }
 
         auto sShort = makeValidSummary();
-        if (!checkFallback(sShort, 8u, "coveredSlotCount")) {
+        if (!checkFallback(sShort, 8u, "coveredSlotCount",
+                           &UmaBufferRefreshStats::summaryFbRangeShort)) {
             return CaseResult::Fail("Insufficient coveredSlotCount did not fail closed");
         }
 
@@ -468,23 +483,43 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             auto doomed = std::make_shared<int>(7);
             sExpired.backingLifetimes.push_back(doomed);
         }
-        if (!checkFallback(sExpired, 4u, "expired-weak")) {
+        if (!checkFallback(sExpired, 4u, "expired-weak",
+                           &UmaBufferRefreshStats::summaryFbMirrorEpoch)) {
             return CaseResult::Fail("Expired backingLifetimes weak_ptr did not fail closed");
         }
 
         auto sStaleMirror = makeValidSummary();
         sStaleMirror.mirrorRecordsVersion = mirrorVer.records + 1ull;
-        if (!checkFallback(sStaleMirror, 4u, "stale-mirror")) {
+        if (!checkFallback(sStaleMirror, 4u, "stale-mirror",
+                           &UmaBufferRefreshStats::summaryFbMirrorEpoch)) {
             return CaseResult::Fail("Stale mirrorRecordsVersion did not fail closed");
         }
 
+        // P02-B: advancing BufferMutationEpoch via an unrelated buffer registration must
+        // re-peek bufA live and succeed with zero fallback, while a stale/bogus projected
+        // bindingToken fails closed into summaryFbRegEpoch.
         auto sStaleReg = makeValidSummary();
         auto regExtra = registry->Register(memExtra.Address(), kBufBytes, bufExtra.Get());
         if (!regExtra.Valid()) {
             return CaseResult::Fail("Extra buffer registration failed");
         }
-        if (!checkFallback(sStaleReg, 4u, "stale-reg-epoch")) {
-            return CaseResult::Fail("Stale registryBufferMutationEpoch did not fail closed");
+        {
+            const auto b = SnapshotUmaBufferRefreshStats();
+            const bool handled = TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &sStaleReg, 4u);
+            const auto a = SnapshotUmaBufferRefreshStats();
+            if (!handled || a.summaryFallbacks != b.summaryFallbacks) {
+                return CaseResult::Fail("Valid buffer under advanced BufferMutationEpoch failed to re-peek live");
+            }
+        }
+        auto sBogusProj = makeValidSummary();
+        sBogusProj.bufferEntries[0].bindingToken = 0xDEADBEEFull;
+        sBogusProj.bufferEntries[0].flags = static_cast<uint16_t>(
+            ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
+            ResourceAccessFlagBits(ResourceAccessFlags::ProjectedBuffer) |
+            ResourceAccessFlagBits(ResourceAccessFlags::ResolvedBacking));
+        if (!checkFallback(sBogusProj, 4u, "stale-proj-token",
+                           &UmaBufferRefreshStats::summaryFbRegEpoch)) {
+            return CaseResult::Fail("Stale projected bindingToken under advanced BufferMutationEpoch did not fail closed");
         }
     }
 
@@ -763,7 +798,7 @@ inline pc_compat::test_runner::CaseResult RunP04ComputeRootBufferEpochOracle(ID3
         ~ExitGuard() noexcept { fn(); }
     } exitGuard{cleanupBuffers};
 
-    ComputeRootVaResolveContext ctx{};
+    binding_detail::ComputeRootVaResolveContext ctx{};
     ctx.registry = registry.get();
     ctx.desktopDevice = device;
     ctx.registryEpoch = registry->BufferMutationEpoch();

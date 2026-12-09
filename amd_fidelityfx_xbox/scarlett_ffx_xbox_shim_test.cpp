@@ -343,6 +343,252 @@ private:
     BOOL commonResting_ = TRUE;
 };
 
+class MockScopedScarlettCommandList final
+    : public pc_compat::IScarlettExternalPassNotifier
+    , public pc_compat::IScarlettExternalPassResourceScope {
+public:
+    MockScopedScarlettCommandList(ID3D12GraphicsCommandList* native, BOOL commonResting)
+        : native_(native), commonResting_(commonResting) {}
+
+    void RegisterMixedMipStates(ID3D12Resource* res, std::vector<D3D12_RESOURCE_STATES> states)
+    {
+        for (auto& t : tracked_) {
+            if (t.res == res) {
+                t.subStates = std::move(states);
+                return;
+            }
+        }
+        tracked_.push_back(TrackedResource{res, std::move(states)});
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (IsEqualIID(iid, pc_compat::kScarlettNativeCommandListUnwrapIid)) {
+            ++unwrapCount;
+            *out = native_.Get();
+            native_->AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(iid, pc_compat::kScarlettExternalPassNotifierIid)) {
+            *out = static_cast<pc_compat::IScarlettExternalPassNotifier*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid)) {
+            *out = static_cast<pc_compat::IScarlettExternalPassResourceScope*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(iid, __uuidof(IUnknown))) {
+            *out = static_cast<pc_compat::IScarlettExternalPassNotifier*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1u) + 1u; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG r = refs_.fetch_sub(1u) - 1u;
+        if (r == 0u) delete this;
+        return r;
+    }
+
+    void STDMETHODCALLTYPE OnBeforeExternalNativeCompute() noexcept override
+    {
+        inComputePass.store(true, std::memory_order_relaxed);
+        ++beforeCount;
+    }
+    void STDMETHODCALLTYPE OnAfterExternalNativeCompute() noexcept override
+    {
+        inComputePass.store(false, std::memory_order_relaxed);
+        ++afterCount;
+    }
+    BOOL STDMETHODCALLTYPE UsesCommonRestingResourceState() const noexcept override { return commonResting_; }
+    void STDMETHODCALLTYPE OnExternalUpscaleOutput(
+        ID3D12Resource*,
+        ID3D12Resource*,
+        DXGI_FORMAT,
+        UINT,
+        UINT,
+        ID3D12Resource*) noexcept override
+    {
+        ++upscaleOutputCount;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryResourceHostState(
+        ID3D12Resource* resource,
+        UINT subresource,
+        D3D12_RESOURCE_STATES callerDeclaredState,
+        D3D12_RESOURCE_STATES* outHostState) const noexcept override
+    {
+        if (!resource || !outHostState) return E_INVALIDARG;
+        for (const auto& t : tracked_) {
+            if (t.res == resource && !t.subStates.empty()) {
+                const UINT idx = (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ? 0u : subresource;
+                *outHostState = (idx < t.subStates.size()) ? t.subStates[idx] : t.subStates[0];
+                return S_OK;
+            }
+        }
+        *outHostState = callerDeclaredState;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE BeginExternalPassResources(
+        UINT count,
+        const pc_compat::ExternalPassResourceBinding* bindings) noexcept override
+    {
+        const uint32_t callIdx = beginCount.fetch_add(1u) + 1u;
+        if (failBeginOnCall > 0u && callIdx == failBeginOnCall) {
+            listPoisoned.store(true, std::memory_order_relaxed);
+            return injectedBeginError;
+        }
+        if (count > 0u && !bindings) {
+            return E_INVALIDARG;
+        }
+        activeScope_.clear();
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+        for (UINT i = 0u; i < count; ++i) {
+            const auto& b = bindings[i];
+            if (!b.resource) continue;
+            bool dup = false;
+            for (auto& existing : activeScope_) {
+                if (existing.res == b.resource) {
+                    existing.isWrite = existing.isWrite || (b.isWrite != FALSE);
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            ScopeEntry entry{};
+            entry.res = b.resource;
+            entry.stateDuring = b.requiredState;
+            entry.uniformBefore = b.callerDeclaredState;
+            entry.isWrite = (b.isWrite != FALSE);
+
+            TrackedResource* tr = FindTracked(b.resource);
+            if (tr && !tr->subStates.empty()) {
+                entry.hadMixedSubs = true;
+                entry.savedSubStates = tr->subStates;
+                for (UINT sub = 0u; sub < static_cast<UINT>(tr->subStates.size()); ++sub) {
+                    if (tr->subStates[sub] != b.requiredState) {
+                        D3D12_RESOURCE_BARRIER tb{};
+                        tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        tb.Transition = {b.resource, sub, tr->subStates[sub], b.requiredState};
+                        barriers.push_back(tb);
+                        tr->subStates[sub] = b.requiredState;
+                    }
+                }
+            } else if (b.callerDeclaredState != b.requiredState) {
+                D3D12_RESOURCE_BARRIER tb{};
+                tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                tb.Transition = {b.resource, b.subresource, b.callerDeclaredState, b.requiredState};
+                barriers.push_back(tb);
+            }
+            activeScope_.push_back(std::move(entry));
+        }
+        if (!barriers.empty() && native_) {
+            native_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE EndExternalPassResources() noexcept override
+    {
+        if (activeScope_.empty()) {
+            return S_OK;
+        }
+        const uint32_t callIdx = endCount.fetch_add(1u) + 1u;
+        if (failEndOnCall > 0u && callIdx == failEndOnCall) {
+            ++failedEndCount;
+            listPoisoned.store(true, std::memory_order_relaxed);
+            activeScope_.clear();
+            return injectedEndError;
+        }
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+        for (size_t i = activeScope_.size(); i > 0u; --i) {
+            const auto& entry = activeScope_[i - 1u];
+            if (entry.isWrite && entry.stateDuring == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                D3D12_RESOURCE_BARRIER uav{};
+                uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uav.UAV.pResource = entry.res;
+                barriers.push_back(uav);
+            }
+            if (entry.hadMixedSubs) {
+                TrackedResource* tr = FindTracked(entry.res);
+                for (UINT sub = 0u; sub < static_cast<UINT>(entry.savedSubStates.size()); ++sub) {
+                    if (entry.stateDuring != entry.savedSubStates[sub]) {
+                        D3D12_RESOURCE_BARRIER tb{};
+                        tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        tb.Transition = {entry.res, sub, entry.stateDuring, entry.savedSubStates[sub]};
+                        barriers.push_back(tb);
+                    }
+                }
+                if (tr) {
+                    tr->subStates = entry.savedSubStates;
+                }
+            } else if (entry.stateDuring != entry.uniformBefore) {
+                D3D12_RESOURCE_BARRIER tb{};
+                tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                tb.Transition = {entry.res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 entry.stateDuring, entry.uniformBefore};
+                barriers.push_back(tb);
+            }
+        }
+        if (!barriers.empty() && native_) {
+            native_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        }
+        activeScope_.clear();
+        return S_OK;
+    }
+
+    uint32_t failBeginOnCall = 0u;
+    uint32_t failEndOnCall = 0u;
+    HRESULT injectedBeginError = E_FAIL;
+    HRESULT injectedEndError = E_OUTOFMEMORY;
+
+    std::atomic<uint32_t> unwrapCount{0u};
+    std::atomic<uint32_t> beforeCount{0u};
+    std::atomic<uint32_t> afterCount{0u};
+    std::atomic<uint32_t> beginCount{0u};
+    std::atomic<uint32_t> endCount{0u};
+    std::atomic<uint32_t> failedEndCount{0u};
+    std::atomic<uint32_t> upscaleOutputCount{0u};
+    std::atomic<bool> inComputePass{false};
+    std::atomic<bool> listPoisoned{false};
+
+private:
+    struct TrackedResource {
+        ID3D12Resource* res = nullptr;
+        std::vector<D3D12_RESOURCE_STATES> subStates;
+    };
+    struct ScopeEntry {
+        ID3D12Resource* res = nullptr;
+        D3D12_RESOURCE_STATES stateDuring = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES uniformBefore = D3D12_RESOURCE_STATE_COMMON;
+        bool hadMixedSubs = false;
+        bool isWrite = false;
+        std::vector<D3D12_RESOURCE_STATES> savedSubStates;
+    };
+
+    TrackedResource* FindTracked(ID3D12Resource* res) noexcept
+    {
+        for (auto& t : tracked_) {
+            if (t.res == res) return &t;
+        }
+        return nullptr;
+    }
+
+    std::atomic<ULONG> refs_{1u};
+    ComPtr<ID3D12GraphicsCommandList> native_;
+    BOOL commonResting_ = FALSE;
+    std::vector<TrackedResource> tracked_;
+    std::vector<ScopeEntry> activeScope_;
+};
+
 // ---------------------------------------------------------------------------
 // FP16 Helpers & D3D12 Test Harness
 // ---------------------------------------------------------------------------
@@ -507,8 +753,8 @@ struct D3D12Harness {
         return errCount;
     }
 
-    ComPtr<ID3D12Resource> CreateTex2D(
-        uint32_t w, uint32_t h, DXGI_FORMAT fmt,
+    ComPtr<ID3D12Resource> CreateTex2DMips(
+        uint32_t w, uint32_t h, uint16_t mipLevels, DXGI_FORMAT fmt,
         D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState)
     {
         D3D12_HEAP_PROPERTIES hp{};
@@ -518,7 +764,7 @@ struct D3D12Harness {
         rd.Width = w;
         rd.Height = h;
         rd.DepthOrArraySize = 1u;
-        rd.MipLevels = 1u;
+        rd.MipLevels = mipLevels;
         rd.Format = fmt;
         rd.SampleDesc.Count = 1u;
         rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -530,8 +776,16 @@ struct D3D12Harness {
         return res;
     }
 
-    void UploadTex2D(
+    ComPtr<ID3D12Resource> CreateTex2D(
+        uint32_t w, uint32_t h, DXGI_FORMAT fmt,
+        D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState)
+    {
+        return CreateTex2DMips(w, h, 1u, fmt, flags, initialState);
+    }
+
+    void UploadTex2DSubresource(
         ID3D12Resource* dstTex,
+        UINT subresource,
         D3D12_RESOURCE_STATES restingState,
         const void* srcData,
         uint32_t srcRowPitch,
@@ -542,7 +796,7 @@ struct D3D12Harness {
         UINT numRows = 0u;
         UINT64 rowSize = 0u;
         UINT64 totalBytes = 0u;
-        device->GetCopyableFootprints(&dstDesc, 0u, 1u, 0u, &footprint, &numRows, &rowSize, &totalBytes);
+        device->GetCopyableFootprints(&dstDesc, subresource, 1u, 0u, &footprint, &numRows, &rowSize, &totalBytes);
 
         D3D12_HEAP_PROPERTIES upHeap{};
         upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -574,12 +828,13 @@ struct D3D12Harness {
         if (restingState != D3D12_RESOURCE_STATE_COPY_DEST) {
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition = {dstTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, restingState, D3D12_RESOURCE_STATE_COPY_DEST};
+            b.Transition = {dstTex, subresource, restingState, D3D12_RESOURCE_STATE_COPY_DEST};
             cmdList->ResourceBarrier(1u, &b);
         }
         D3D12_TEXTURE_COPY_LOCATION dstLoc{};
         dstLoc.pResource = dstTex;
         dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dstLoc.SubresourceIndex = subresource;
         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
         srcLoc.pResource = uploadBuf.Get();
         srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -588,20 +843,31 @@ struct D3D12Harness {
         if (restingState != D3D12_RESOURCE_STATE_COPY_DEST) {
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition = {dstTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, restingState};
+            b.Transition = {dstTex, subresource, D3D12_RESOURCE_STATE_COPY_DEST, restingState};
             cmdList->ResourceBarrier(1u, &b);
         }
         ExecuteAndWait();
     }
 
-    std::vector<float> ReadbackRgba16f(ID3D12Resource* tex, D3D12_RESOURCE_STATES restingState, uint32_t w, uint32_t h)
+    void UploadTex2D(
+        ID3D12Resource* dstTex,
+        D3D12_RESOURCE_STATES restingState,
+        const void* srcData,
+        uint32_t srcRowPitch,
+        uint32_t height)
+    {
+        UploadTex2DSubresource(dstTex, 0u, restingState, srcData, srcRowPitch, height);
+    }
+
+    std::vector<float> ReadbackRgba16fSubresource(
+        ID3D12Resource* tex, UINT subresource, D3D12_RESOURCE_STATES restingState, uint32_t w, uint32_t h)
     {
         const D3D12_RESOURCE_DESC desc = tex->GetDesc();
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT numRows = 0u;
         UINT64 rowSize = 0u;
         UINT64 totalBytes = 0u;
-        device->GetCopyableFootprints(&desc, 0u, 1u, 0u, &fp, &numRows, &rowSize, &totalBytes);
+        device->GetCopyableFootprints(&desc, subresource, 1u, 0u, &fp, &numRows, &rowSize, &totalBytes);
 
         D3D12_HEAP_PROPERTIES rbHeap{};
         rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -623,7 +889,7 @@ struct D3D12Harness {
         if (restingState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition = {tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, restingState, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            b.Transition = {tex, subresource, restingState, D3D12_RESOURCE_STATE_COPY_SOURCE};
             cmdList->ResourceBarrier(1u, &b);
         }
         D3D12_TEXTURE_COPY_LOCATION dstLoc{};
@@ -633,11 +899,12 @@ struct D3D12Harness {
         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
         srcLoc.pResource = tex;
         srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = subresource;
         cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
         if (restingState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition = {tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, restingState};
+            b.Transition = {tex, subresource, D3D12_RESOURCE_STATE_COPY_SOURCE, restingState};
             cmdList->ResourceBarrier(1u, &b);
         }
         ExecuteAndWait();
@@ -657,6 +924,11 @@ struct D3D12Harness {
         }
         rbBuf->Unmap(0u, nullptr);
         return rgba;
+    }
+
+    std::vector<float> ReadbackRgba16f(ID3D12Resource* tex, D3D12_RESOURCE_STATES restingState, uint32_t w, uint32_t h)
+    {
+        return ReadbackRgba16fSubresource(tex, 0u, restingState, w, h);
     }
 };
 
@@ -1901,6 +2173,435 @@ void RunFsrVsBypassPixelParityAndProbeLogTest(
     CHECK(dbgErrors == 0u);
 }
 
+void RunRestoreFailureFailClosedTest(
+    const char* label,
+    const LoadedShim& shim,
+    D3D12Harness& hwGpu,
+    const std::filesystem::path& telSiblingFile)
+{
+    std::printf("[TEST %s] injected EndExternalPassResources failure propagates fail-closed...\n", label);
+    constexpr uint32_t kRenderW = 320u;
+    constexpr uint32_t kRenderH = 180u;
+    constexpr uint32_t kDisplayW = 480u;
+    constexpr uint32_t kDisplayH = 270u;
+
+    ComPtr<MockScarlettDevice> mockDev;
+    mockDev.Attach(new MockScarlettDevice(hwGpu.device.Get()));
+
+    ffxCreateBackendDX12Desc xboxBackend{};
+    xboxBackend.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeBackendDx12Xbox;
+    xboxBackend.device = static_cast<ID3D12Device*>(static_cast<void*>(mockDev.Get()));
+
+    ffxCreateContextDescUpscale createDesc{};
+    createDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    createDesc.header.pNext = &xboxBackend.header;
+    createDesc.flags =
+        FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
+        FFX_UPSCALE_ENABLE_DEPTH_INVERTED |
+        FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
+    createDesc.maxRenderSize = {kRenderW, kRenderH};
+    createDesc.maxUpscaleSize = {kDisplayW, kDisplayH};
+
+    ffxContext ctx = nullptr;
+    CHECK(shim.CreateContext(&ctx, &createDesc.header, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx != nullptr);
+
+    auto texColor = hwGpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                      D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+    auto texDepth = hwGpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R32_FLOAT,
+                                      D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto texMv = hwGpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R16G16_FLOAT,
+                                   D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto texReact = hwGpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R8_UNORM,
+                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    auto texOutUav = hwGpu.CreateTex2D(kDisplayW, kDisplayH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    auto texOutRt = hwGpu.CreateTex2D(kDisplayW, kDisplayH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                      D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+
+    ComPtr<MockScarlettResource> mColor, mDepth, mMv, mReact, mOutUav, mOutRt;
+    mColor.Attach(new MockScarlettResource(texColor.Get()));
+    mDepth.Attach(new MockScarlettResource(texDepth.Get()));
+    mMv.Attach(new MockScarlettResource(texMv.Get()));
+    mReact.Attach(new MockScarlettResource(texReact.Get()));
+    mOutUav.Attach(new MockScarlettResource(texOutUav.Get()));
+    mOutRt.Attach(new MockScarlettResource(texOutRt.Get()));
+
+    auto readCounter = [&](const char* key) -> uint64_t {
+        const std::string val = ExtractTelemetryValue(ReadTextFile(telSiblingFile), key);
+        return val.empty() ? 0ull : std::stoull(val);
+    };
+    auto discardPoisonedList = [&]() {
+        CHECK(SUCCEEDED(hwGpu.cmdList->Close()));
+    };
+
+    // Subcase A: PC FSR 3.1.4 direct UAV output restore failure
+    {
+        const uint64_t sdkBefore = readCounter("dispatch_sdk_ok");
+        const uint64_t failBefore = readCounter("dispatch_fail");
+        ComPtr<MockScopedScarlettCommandList> mCmd;
+        mCmd.Attach(new MockScopedScarlettCommandList(hwGpu.cmdList.Get(), TRUE));
+        mCmd->failEndOnCall = 1u;
+
+        hwGpu.ResetList();
+        ffxDispatchDescUpscale disp{};
+        disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        disp.commandList = mCmd.Get();
+        disp.color.resource = mColor.Get();
+        disp.color.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        disp.depth.resource = mDepth.Get();
+        disp.depth.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        disp.motionVectors.resource = mMv.Get();
+        disp.motionVectors.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        disp.output.resource = mOutUav.Get();
+        disp.output.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+        disp.renderSize = {kRenderW, kRenderH};
+        disp.upscaleSize = {kDisplayW, kDisplayH};
+        disp.frameTimeDelta = 16.6667f;
+        disp.preExposure = 1.0f;
+        disp.reset = true;
+        disp.cameraNear = 10000.0f;
+        disp.cameraFar = 0.15f;
+        disp.cameraFovAngleVertical = 1.0471976f;
+
+        CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_ERROR_RUNTIME_ERROR);
+        CHECK(mCmd->endCount.load() == 1u);
+        CHECK(mCmd->failedEndCount.load() == 1u);
+        CHECK(mCmd->listPoisoned.load());
+        CHECK(mCmd->upscaleOutputCount.load() == 0u);
+        discardPoisonedList();
+
+        const std::string tel = ReadTextFile(telSiblingFile);
+        CHECK(readCounter("dispatch_sdk_ok") == sdkBefore);
+        CHECK(readCounter("dispatch_fail") == failBefore + 1u);
+        CHECK(ExtractTelemetryValue(tel, "last_fail_stage") == "dispatch_pc_sdk_scope_restore");
+    }
+
+    // Subcase B: PC FSR 3.1.4 non-UAV scratch copy restore failure (end call #2)
+    {
+        const uint64_t sdkBefore = readCounter("dispatch_sdk_ok");
+        const uint64_t failBefore = readCounter("dispatch_fail");
+        ComPtr<MockScopedScarlettCommandList> mCmd;
+        mCmd.Attach(new MockScopedScarlettCommandList(hwGpu.cmdList.Get(), TRUE));
+        mCmd->failEndOnCall = 2u;
+
+        hwGpu.ResetList();
+        ffxDispatchDescUpscale disp{};
+        disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        disp.commandList = mCmd.Get();
+        disp.color.resource = mColor.Get();
+        disp.color.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        disp.depth.resource = mDepth.Get();
+        disp.depth.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        disp.motionVectors.resource = mMv.Get();
+        disp.motionVectors.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        disp.output.resource = mOutRt.Get();
+        disp.output.state = FFX_API_RESOURCE_STATE_RENDER_TARGET;
+        disp.renderSize = {kRenderW, kRenderH};
+        disp.upscaleSize = {kDisplayW, kDisplayH};
+        disp.frameTimeDelta = 16.6667f;
+        disp.preExposure = 1.0f;
+        disp.reset = true;
+        disp.cameraNear = 10000.0f;
+        disp.cameraFar = 0.15f;
+        disp.cameraFovAngleVertical = 1.0471976f;
+
+        CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_ERROR_RUNTIME_ERROR);
+        CHECK(mCmd->beginCount.load() == 2u);
+        CHECK(mCmd->endCount.load() == 2u);
+        CHECK(mCmd->failedEndCount.load() == 1u);
+        CHECK(mCmd->listPoisoned.load());
+        CHECK(mCmd->upscaleOutputCount.load() == 0u);
+        discardPoisonedList();
+
+        const std::string tel = ReadTextFile(telSiblingFile);
+        CHECK(readCounter("dispatch_sdk_ok") == sdkBefore);
+        CHECK(readCounter("dispatch_fail") == failBefore + 1u);
+        CHECK(ExtractTelemetryValue(tel, "last_fail_stage") == "scratch_copy_scope_restore");
+    }
+
+    // Subcase C: GenerateReactiveMask restore failure
+    {
+        const uint64_t reactBefore = readCounter("dispatch_react_ok");
+        const uint64_t failBefore = readCounter("dispatch_fail");
+        ComPtr<MockScopedScarlettCommandList> mCmd;
+        mCmd.Attach(new MockScopedScarlettCommandList(hwGpu.cmdList.Get(), TRUE));
+        mCmd->failEndOnCall = 1u;
+
+        hwGpu.ResetList();
+        ffxDispatchDescUpscaleGenerateReactiveMask reactDesc{};
+        reactDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK;
+        reactDesc.commandList = mCmd.Get();
+        reactDesc.colorOpaqueOnly.resource = mColor.Get();
+        reactDesc.colorOpaqueOnly.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        reactDesc.colorPreUpscale.resource = mColor.Get();
+        reactDesc.colorPreUpscale.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        reactDesc.outReactive.resource = mReact.Get();
+        reactDesc.outReactive.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+        reactDesc.renderSize = {kRenderW, kRenderH};
+        reactDesc.scale = 1.0f;
+        reactDesc.cutoffThreshold = 0.2f;
+        reactDesc.binaryValue = 0.9f;
+
+        CHECK(shim.Dispatch(&ctx, &reactDesc.header) == FFX_API_RETURN_ERROR_RUNTIME_ERROR);
+        CHECK(mCmd->failedEndCount.load() == 1u);
+        CHECK(mCmd->listPoisoned.load());
+        discardPoisonedList();
+
+        const std::string tel = ReadTextFile(telSiblingFile);
+        CHECK(readCounter("dispatch_react_ok") == reactBefore);
+        CHECK(readCounter("dispatch_fail") == failBefore + 1u);
+        CHECK(ExtractTelemetryValue(tel, "last_fail_stage") == "reactive_scope_restore");
+    }
+
+    // Subcase D: Bypass / Fallback path restore failure
+    {
+        pc_compat::ffx_xbox::FfxConfigureDescPcCompatControl setBypass{};
+        setBypass.header.type = pc_compat::ffx_xbox::kFfxApiConfigureDescTypePcCompatControl;
+        setBypass.structSize = sizeof(setBypass);
+        setBypass.updateMask = pc_compat::ffx_xbox::kFsrControlUpdateMode;
+        setBypass.mode = static_cast<uint32_t>(pc_compat::ffx_xbox::FsrControlMode::Bypass);
+        CHECK(shim.Configure(nullptr, &setBypass.header) == FFX_API_RETURN_OK);
+
+        const uint64_t bypassBefore = readCounter("dispatch_bypass_ok");
+        const uint64_t failBefore = readCounter("dispatch_fail");
+        ComPtr<MockScopedScarlettCommandList> mCmd;
+        mCmd.Attach(new MockScopedScarlettCommandList(hwGpu.cmdList.Get(), TRUE));
+        mCmd->failEndOnCall = 1u;
+
+        hwGpu.ResetList();
+        ffxDispatchDescUpscale disp{};
+        disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        disp.commandList = mCmd.Get();
+        disp.color.resource = mColor.Get();
+        disp.color.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        disp.output.resource = mOutUav.Get();
+        disp.output.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+        disp.renderSize = {kRenderW, kRenderH};
+        disp.upscaleSize = {kDisplayW, kDisplayH};
+        disp.frameTimeDelta = 16.6667f;
+        disp.preExposure = 1.0f;
+        disp.reset = true;
+
+        CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_ERROR_RUNTIME_ERROR);
+        CHECK(mCmd->failedEndCount.load() == 1u);
+        CHECK(mCmd->listPoisoned.load());
+        CHECK(mCmd->upscaleOutputCount.load() == 0u);
+        discardPoisonedList();
+
+        const std::string tel = ReadTextFile(telSiblingFile);
+        CHECK(readCounter("dispatch_bypass_ok") == bypassBefore);
+        CHECK(readCounter("dispatch_fail") == failBefore + 1u);
+        CHECK(ExtractTelemetryValue(tel, "last_fail_stage") == "dispatch_fallback_scope_restore");
+
+        setBypass.mode = static_cast<uint32_t>(pc_compat::ffx_xbox::FsrControlMode::Fsr);
+        CHECK(shim.Configure(nullptr, &setBypass.header) == FFX_API_RETURN_OK);
+    }
+
+    CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx == nullptr);
+    const uint32_t dbgErrors = hwGpu.DrainDebugErrors(label);
+    std::printf("  D3D12 Debug Layer errors: %u\n", dbgErrors);
+    CHECK(dbgErrors == 0u);
+}
+
+void RunMixedMipStateRestoreReadbackTest(
+    const char* label,
+    const LoadedShim& shim,
+    D3D12Harness& hwGpu)
+{
+    std::printf("[TEST %s] mixed-mip state transitions, exact per-mip restore & GPU pixel readback...\n", label);
+    constexpr uint32_t kRenderW = 320u;
+    constexpr uint32_t kRenderH = 180u;
+    constexpr uint32_t kDisplayW = 480u;
+    constexpr uint32_t kDisplayH = 270u;
+
+    ComPtr<MockScarlettDevice> mockDev;
+    mockDev.Attach(new MockScarlettDevice(hwGpu.device.Get()));
+
+    ffxCreateBackendDX12Desc xboxBackend{};
+    xboxBackend.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeBackendDx12Xbox;
+    xboxBackend.device = static_cast<ID3D12Device*>(static_cast<void*>(mockDev.Get()));
+
+    ffxCreateContextDescUpscale createDesc{};
+    createDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    createDesc.header.pNext = &xboxBackend.header;
+    createDesc.flags =
+        FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
+        FFX_UPSCALE_ENABLE_DEPTH_INVERTED |
+        FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
+    createDesc.maxRenderSize = {kRenderW, kRenderH};
+    createDesc.maxUpscaleSize = {kDisplayW, kDisplayH};
+
+    ffxContext ctx = nullptr;
+    CHECK(shim.CreateContext(&ctx, &createDesc.header, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx != nullptr);
+
+    auto texColor = hwGpu.CreateTex2DMips(
+        kRenderW, kRenderH, 3u, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+    auto texDepth = hwGpu.CreateTex2D(
+        kRenderW, kRenderH, DXGI_FORMAT_R32_FLOAT,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto texMv = hwGpu.CreateTex2D(
+        kRenderW, kRenderH, DXGI_FORMAT_R16G16_FLOAT,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto texOutput = hwGpu.CreateTex2DMips(
+        kDisplayW, kDisplayH, 3u, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+    auto makeUniformHalf4 = [](uint32_t w, uint32_t h, float r, float g, float b, float a) {
+        std::vector<uint16_t> out(static_cast<size_t>(w) * h * 4u, 0u);
+        const uint16_t hr = FloatToHalf(r), hg = FloatToHalf(g), hb = FloatToHalf(b), ha = FloatToHalf(a);
+        for (size_t i = 0u; i < out.size(); i += 4u) {
+            out[i + 0u] = hr;
+            out[i + 1u] = hg;
+            out[i + 2u] = hb;
+            out[i + 3u] = ha;
+        }
+        return out;
+    };
+
+    std::vector<uint16_t> hdrData, mvData;
+    std::vector<float> depthData;
+    std::vector<uint8_t> reactData;
+    BuildTestPatternData(kRenderW, kRenderH, hdrData, depthData, mvData, reactData);
+
+    const auto colorMip1Data = makeUniformHalf4(kRenderW / 2u, kRenderH / 2u, 2.0f, 0.5f, 0.25f, 1.0f);
+    const auto colorMip2Data = makeUniformHalf4(kRenderW / 4u, kRenderH / 4u, 0.25f, 1.5f, 3.0f, 1.0f);
+    const auto outMip1Data = makeUniformHalf4(kDisplayW / 2u, kDisplayH / 2u, 0.75f, 0.25f, 1.25f, 1.0f);
+
+    hwGpu.UploadTex2DSubresource(texColor.Get(), 0u, D3D12_RESOURCE_STATE_COMMON, hdrData.data(), kRenderW * 8u, kRenderH);
+    hwGpu.UploadTex2DSubresource(texColor.Get(), 1u, D3D12_RESOURCE_STATE_COMMON, colorMip1Data.data(), (kRenderW / 2u) * 8u, kRenderH / 2u);
+    hwGpu.UploadTex2DSubresource(texColor.Get(), 2u, D3D12_RESOURCE_STATE_COMMON, colorMip2Data.data(), (kRenderW / 4u) * 8u, kRenderH / 4u);
+    hwGpu.UploadTex2D(texDepth.Get(), D3D12_RESOURCE_STATE_COMMON, depthData.data(), kRenderW * 4u, kRenderH);
+    hwGpu.UploadTex2D(texMv.Get(), D3D12_RESOURCE_STATE_COMMON, mvData.data(), kRenderW * 4u, kRenderH);
+    hwGpu.UploadTex2DSubresource(texOutput.Get(), 1u, D3D12_RESOURCE_STATE_COMMON, outMip1Data.data(), (kDisplayW / 2u) * 8u, kDisplayH / 2u);
+
+    // Put each mip of texColor and texOutput into a distinct non-COMMON resting state!
+    const std::vector<D3D12_RESOURCE_STATES> colorMips = {
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    };
+    const std::vector<D3D12_RESOURCE_STATES> outMips = {
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    };
+    {
+        hwGpu.ResetList();
+        D3D12_RESOURCE_BARRIER initB[6]{};
+        for (UINT sub = 0u; sub < 3u; ++sub) {
+            initB[sub].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            initB[sub].Transition = {texColor.Get(), sub, D3D12_RESOURCE_STATE_COMMON, colorMips[sub]};
+            initB[3u + sub].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            initB[3u + sub].Transition = {texOutput.Get(), sub, D3D12_RESOURCE_STATE_COMMON, outMips[sub]};
+        }
+        hwGpu.cmdList->ResourceBarrier(6u, initB);
+        hwGpu.ExecuteAndWait();
+    }
+
+    ComPtr<MockScarlettResource> mColor, mDepth, mMv, mOutput;
+    mColor.Attach(new MockScarlettResource(texColor.Get()));
+    mDepth.Attach(new MockScarlettResource(texDepth.Get()));
+    mMv.Attach(new MockScarlettResource(texMv.Get()));
+    mOutput.Attach(new MockScarlettResource(texOutput.Get()));
+
+    ComPtr<MockScopedScarlettCommandList> mCmd;
+    mCmd.Attach(new MockScopedScarlettCommandList(hwGpu.cmdList.Get(), FALSE));
+    mCmd->RegisterMixedMipStates(texColor.Get(), colorMips);
+    mCmd->RegisterMixedMipStates(texOutput.Get(), outMips);
+
+    for (uint32_t f = 0u; f < 2u; ++f) {
+        hwGpu.ResetList();
+        ffxDispatchDescUpscale disp{};
+        disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        disp.commandList = mCmd.Get();
+        disp.color.resource = mColor.Get();
+        disp.color.state = FFX_API_RESOURCE_STATE_RENDER_TARGET;
+        disp.depth.resource = mDepth.Get();
+        disp.depth.state = FFX_API_RESOURCE_STATE_COMMON;
+        disp.motionVectors.resource = mMv.Get();
+        disp.motionVectors.state = FFX_API_RESOURCE_STATE_COMMON;
+        disp.output.resource = mOutput.Get();
+        disp.output.state = FFX_API_RESOURCE_STATE_PIXEL_READ;
+        disp.jitterOffset = {0.0f, 0.0f};
+        disp.motionVectorScale = {static_cast<float>(kRenderW), static_cast<float>(kRenderH)};
+        disp.renderSize = {kRenderW, kRenderH};
+        disp.upscaleSize = {kDisplayW, kDisplayH};
+        disp.frameTimeDelta = 16.6667f;
+        disp.preExposure = 1.0f;
+        disp.reset = (f == 0u);
+        disp.cameraNear = 10000.0f;
+        disp.cameraFar = 0.15f;
+        disp.cameraFovAngleVertical = 1.0471976f;
+        CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_OK);
+        hwGpu.ExecuteAndWait();
+    }
+    CHECK(mCmd->beginCount.load() == 2u);
+    CHECK(mCmd->endCount.load() == 2u);
+    CHECK(mCmd->failedEndCount.load() == 0u);
+
+    // Probe every non-COPY_SOURCE subresource transition under active D3D12 Debug Layer.
+    {
+        hwGpu.ResetList();
+        D3D12_RESOURCE_BARRIER probeB[4]{};
+        probeB[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        probeB[0].Transition = {texColor.Get(), 0u, colorMips[0], D3D12_RESOURCE_STATE_COPY_SOURCE};
+        probeB[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        probeB[1].Transition = {texColor.Get(), 1u, colorMips[1], D3D12_RESOURCE_STATE_COPY_SOURCE};
+        probeB[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        probeB[2].Transition = {texOutput.Get(), 0u, outMips[0], D3D12_RESOURCE_STATE_COPY_SOURCE};
+        probeB[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        probeB[3].Transition = {texOutput.Get(), 2u, outMips[2], D3D12_RESOURCE_STATE_COPY_SOURCE};
+        hwGpu.cmdList->ResourceBarrier(4u, probeB);
+        for (auto& b : probeB) {
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        }
+        hwGpu.cmdList->ResourceBarrier(4u, probeB);
+        hwGpu.ExecuteAndWait();
+    }
+
+    auto verifyUniformRgb = [](const std::vector<float>& rgba, float er, float eg, float eb) {
+        CHECK(!rgba.empty());
+        float maxDiff = 0.0f;
+        for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+            maxDiff = std::max(maxDiff, std::fabs(rgba[i + 0u] - er));
+            maxDiff = std::max(maxDiff, std::fabs(rgba[i + 1u] - eg));
+            maxDiff = std::max(maxDiff, std::fabs(rgba[i + 2u] - eb));
+        }
+        CHECK(maxDiff < 0.02f);
+    };
+
+    const ImageStats out0Stats = AnalyzeCheckerboardOutput(
+        hwGpu.ReadbackRgba16fSubresource(texOutput.Get(), 0u, outMips[0], kDisplayW, kDisplayH),
+        kDisplayW, kDisplayH);
+    std::printf("  Mixed-mip output0 stats: nonFinite=%u brightMean=%.3f darkMean=%.3f\n",
+                out0Stats.nonFiniteCount, out0Stats.brightMean, out0Stats.darkMean);
+    CHECK(out0Stats.nonFiniteCount == 0u);
+    CHECK(out0Stats.brightMean > 1.0f);
+    CHECK(out0Stats.darkMean < 0.30f);
+    CHECK(out0Stats.brightMean > out0Stats.darkMean * 5.0f);
+
+    // Mip 1 of output & Mip 1/2 of color must retain exact sentinel content & restored states!
+    verifyUniformRgb(
+        hwGpu.ReadbackRgba16fSubresource(texOutput.Get(), 1u, outMips[1], kDisplayW / 2u, kDisplayH / 2u),
+        0.75f, 0.25f, 1.25f);
+    verifyUniformRgb(
+        hwGpu.ReadbackRgba16fSubresource(texColor.Get(), 1u, colorMips[1], kRenderW / 2u, kRenderH / 2u),
+        2.0f, 0.5f, 0.25f);
+    verifyUniformRgb(
+        hwGpu.ReadbackRgba16fSubresource(texColor.Get(), 2u, colorMips[2], kRenderW / 4u, kRenderH / 4u),
+        0.25f, 1.5f, 3.0f);
+
+    CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx == nullptr);
+    const uint32_t dbgErrors = hwGpu.DrainDebugErrors(label);
+    std::printf("  D3D12 Debug Layer errors: %u\n", dbgErrors);
+    CHECK(dbgErrors == 0u);
+}
+
 } // namespace
 
 int main()
@@ -2034,6 +2735,8 @@ int main()
     if (hasHw) {
         RunNonCommonInputStateAndReactiveMaskTest("9A_HW_NON_COMMON_STATES_AND_REACTIVE", loaderShim, hwGpu);
         RunFsrVsBypassPixelParityAndProbeLogTest("9B_HW_FSR_VS_BYPASS_PARITY_AND_PROBE", loaderShim, hwGpu, telDir);
+        RunRestoreFailureFailClosedTest("9C_HW_RESTORE_FAILURE_FAIL_CLOSED", loaderShim, hwGpu, telSiblingFile);
+        RunMixedMipStateRestoreReadbackTest("9D_HW_MIXED_MIP_STATE_RESTORE_AND_READBACK", loaderShim, hwGpu);
     }
 
     RunDescriptorValidationTest(loaderShim);

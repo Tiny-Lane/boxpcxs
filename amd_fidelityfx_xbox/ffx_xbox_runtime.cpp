@@ -2673,8 +2673,10 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
     }
 
     ComPtr<pc_compat::IScarlettExternalPassNotifier> notifier;
+    ComPtr<pc_compat::IScarlettExternalPassResourceScope> resourceScope;
     if (wrappedCmd) {
         pc_compat::QueryScarlettExternalPassNotifier(src->commandList, notifier);
+        pc_compat::QueryScarlettExternalPassResourceScope(src->commandList, resourceScope);
     }
     pc_compat::ScopedExternalNativeComputePass passScope(notifier.Get());
     const bool forceCommon = (notifier && notifier->UsesCommonRestingResourceState() != FALSE);
@@ -2706,33 +2708,88 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
         : (src->outReactive.state ? src->outReactive.state : FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
 
     ffxReturnCode_t rc = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+    const char* failStage = "reactive_pc_sdk";
     uint32_t effOpaqueState = opaqueState;
     uint32_t effPreState = preState;
     uint32_t effOutState = outState;
     const uint64_t probeStartTicks = ctx->passProbeEnabled ? QueryQpcNow() : 0ull;
     {
         std::lock_guard<std::mutex> ctxLock(ctx->mutex);
-        ScopedFfxResourceStates stateGuard;
-        effOpaqueState = stateGuard.PrepareInput(nativeOpaque.Get(), opaqueState);
-        effPreState = stateGuard.PrepareInput(nativePre.Get(), preState);
-        effOutState = stateGuard.PrepareUavOutput(nativeOut.Get(), outState, true);
-
-        ffxDispatchDescUpscaleGenerateReactiveMask pcDesc = *src;
-        pcDesc.header.pNext = nullptr;
-        pcDesc.commandList = nativeCmdList.Get();
-        pcDesc.colorOpaqueOnly = BuildRefreshedFfxResource(
-            nativeOpaque.Get(), effOpaqueState, false, false, src->colorOpaqueOnly.description.format);
-        pcDesc.colorPreUpscale = BuildRefreshedFfxResource(
-            nativePre.Get(), effPreState, false, false, src->colorPreUpscale.description.format);
-        pcDesc.outReactive = BuildRefreshedFfxResource(
-            nativeOut.Get(), effOutState, false, true, src->outReactive.description.format);
-
-        stateGuard.Enter(nativeCmdList.Get());
-        rc = ctx->runtime->ffx.Dispatch(&ctx->pcContext, &pcDesc.header);
-        if (rc == FFX_API_RETURN_OK) {
-            stateGuard.EmitTrailingUavIfNeeded(nativeCmdList.Get());
+        std::array<pc_compat::ExternalPassResourceBinding, 3u> hostBindings{};
+        hostBindings[0] = {
+            nativeOpaque.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            FfxStateToD3D12State(opaqueState), FALSE,
+        };
+        hostBindings[1] = {
+            nativePre.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            FfxStateToD3D12State(preState), FALSE,
+        };
+        hostBindings[2] = {
+            nativeOut.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            FfxStateToD3D12State(outState), TRUE,
+        };
+        bool usingHostScope = false;
+        bool scopeBeginFailed = false;
+        if (resourceScope) {
+            const HRESULT beginHr = resourceScope->BeginExternalPassResources(
+                static_cast<UINT>(hostBindings.size()), hostBindings.data());
+            if (SUCCEEDED(beginHr)) {
+                usingHostScope = true;
+            } else {
+                scopeBeginFailed = true;
+                rc = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                failStage = "reactive_scope_begin";
+                TracePrintf("[pc_compat][ffx_xbox] reactive BeginExternalPassResources failed hr=0x%08X.\n",
+                            static_cast<unsigned>(beginHr));
+            }
         }
-        stateGuard.Exit();
+
+        if (!scopeBeginFailed) {
+            ScopedFfxResourceStates stateGuard;
+            if (usingHostScope) {
+                effOpaqueState = FFX_API_RESOURCE_STATE_COMPUTE_READ;
+                effPreState = FFX_API_RESOURCE_STATE_COMPUTE_READ;
+                effOutState = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+            } else {
+                effOpaqueState = stateGuard.PrepareInput(nativeOpaque.Get(), opaqueState);
+                effPreState = stateGuard.PrepareInput(nativePre.Get(), preState);
+                effOutState = stateGuard.PrepareUavOutput(nativeOut.Get(), outState, true);
+            }
+
+            ffxDispatchDescUpscaleGenerateReactiveMask pcDesc = *src;
+            pcDesc.header.pNext = nullptr;
+            pcDesc.commandList = nativeCmdList.Get();
+            pcDesc.colorOpaqueOnly = BuildRefreshedFfxResource(
+                nativeOpaque.Get(), effOpaqueState, false, false, src->colorOpaqueOnly.description.format);
+            pcDesc.colorPreUpscale = BuildRefreshedFfxResource(
+                nativePre.Get(), effPreState, false, false, src->colorPreUpscale.description.format);
+            pcDesc.outReactive = BuildRefreshedFfxResource(
+                nativeOut.Get(), effOutState, false, true, src->outReactive.description.format);
+
+            if (!usingHostScope) {
+                stateGuard.Enter(nativeCmdList.Get());
+            }
+            rc = ctx->runtime->ffx.Dispatch(&ctx->pcContext, &pcDesc.header);
+            if (usingHostScope) {
+                const HRESULT endHr = resourceScope->EndExternalPassResources();
+                if (FAILED(endHr)) {
+                    TracePrintf("[pc_compat][ffx_xbox] reactive EndExternalPassResources failed hr=0x%08X.\n",
+                                static_cast<unsigned>(endHr));
+                    if (rc == FFX_API_RETURN_OK) {
+                        rc = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                        failStage = "reactive_scope_restore";
+                    }
+                }
+            } else {
+                if (rc == FFX_API_RETURN_OK) {
+                    stateGuard.EmitTrailingUavIfNeeded(nativeCmdList.Get());
+                }
+                stateGuard.Exit();
+            }
+        }
     }
     if (ctx->passProbeEnabled) {
         const uint64_t seq = ctx->passProbeSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -2761,7 +2818,7 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
         g_telemetry.dispatchReactiveOk.fetch_add(1u, std::memory_order_relaxed);
     } else {
         g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
-        RecordTelemetryError(rc, "reactive_pc_sdk");
+        RecordTelemetryError(rc, failStage);
     }
     FlushAfterDispatch(rc != FFX_API_RETURN_OK);
     return rc;
@@ -2809,8 +2866,10 @@ ffxReturnCode_t ShimFfxDispatch(
     }
 
     ComPtr<pc_compat::IScarlettExternalPassNotifier> notifier;
+    ComPtr<pc_compat::IScarlettExternalPassResourceScope> resourceScope;
     if (wrappedCmd) {
         pc_compat::QueryScarlettExternalPassNotifier(src->commandList, notifier);
+        pc_compat::QueryScarlettExternalPassResourceScope(src->commandList, resourceScope);
     }
     pc_compat::ScopedExternalNativeComputePass passScope(notifier.Get());
     const bool forceCommon = (notifier && notifier->UsesCommonRestingResourceState() != FALSE);
@@ -2985,11 +3044,47 @@ ffxReturnCode_t ShimFfxDispatch(
             usingScratchOutput = true;
         }
 
-        auto finishScratchCopyIfNeeded = [&]() noexcept {
+        auto finishScratchCopyIfNeeded = [&](HRESULT& outErrorHr, const char*& outFailStage) noexcept -> bool {
+            outErrorHr = S_OK;
+            outFailStage = nullptr;
             if (!usingScratchOutput) {
-                return;
+                return true;
             }
             const D3D12_RESOURCE_STATES outRestState = FfxStateToD3D12State(outputFfxState);
+            if (resourceScope) {
+                pc_compat::ExternalPassResourceBinding dstBind{
+                    nativeOutput.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COPY_DEST, outRestState, TRUE,
+                };
+                const HRESULT beginHr = resourceScope->BeginExternalPassResources(1u, &dstBind);
+                if (FAILED(beginHr)) {
+                    outErrorHr = beginHr;
+                    outFailStage = "scratch_copy_scope_begin";
+                    TracePrintf("[pc_compat][ffx_xbox] scratch copy BeginExternalPassResources failed hr=0x%08X.\n",
+                                static_cast<unsigned>(beginHr));
+                    return false;
+                }
+                D3D12_RESOURCE_BARRIER scratchBarrier{};
+                scratchBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                scratchBarrier.Transition = {
+                    uavTarget, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                };
+                nativeCmdList->ResourceBarrier(1u, &scratchBarrier);
+                nativeCmdList->CopyResource(nativeOutput.Get(), uavTarget);
+                std::swap(scratchBarrier.Transition.StateBefore, scratchBarrier.Transition.StateAfter);
+                nativeCmdList->ResourceBarrier(1u, &scratchBarrier);
+                const HRESULT endHr = resourceScope->EndExternalPassResources();
+                if (FAILED(endHr)) {
+                    outErrorHr = endHr;
+                    outFailStage = "scratch_copy_scope_restore";
+                    TracePrintf("[pc_compat][ffx_xbox] scratch copy EndExternalPassResources failed hr=0x%08X.\n",
+                                static_cast<unsigned>(endHr));
+                    return false;
+                }
+                g_telemetry.scratchOutputCopies.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
             std::array<D3D12_RESOURCE_BARRIER, 2> preCopy{};
             UINT preCount = 0u;
             preCopy[preCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -3013,6 +3108,7 @@ ffxReturnCode_t ShimFfxDispatch(
             }
             nativeCmdList->ResourceBarrier(preCount, preCopy.data());
             g_telemetry.scratchOutputCopies.fetch_add(1u, std::memory_order_relaxed);
+            return true;
         };
 
         const FsrRuntimeConfigSnapshot rtCfg = GetFsrRuntimeConfigSnapshot();
@@ -3035,6 +3131,7 @@ ffxReturnCode_t ShimFfxDispatch(
 
         const bool fallbackAllowedForDispatch =
             runtimeForceFallback || ctx->fallbackMode || ctx->fallbackAllowed;
+        bool scopeStateFailed = false;
 
         if (!bypassRequested && !runtimeForceFallback && !ctx->fallbackMode) {
             if (ctx->pcContext != nullptr &&
@@ -3042,21 +3139,65 @@ ffxReturnCode_t ShimFfxDispatch(
                 nativeDepth != nullptr && nativeMv != nullptr &&
                 colorDesc.SampleDesc.Count <= 1u && depthDesc.SampleDesc.Count <= 1u) {
 
+                std::array<pc_compat::ExternalPassResourceBinding, 8u> hostBindings{};
+                UINT hostBindCount = 0u;
+                auto addHostBinding = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES req, uint32_t ffxRest, bool isWrite) noexcept {
+                    if (r && hostBindCount < hostBindings.size()) {
+                        hostBindings[hostBindCount++] = {
+                            r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            req, FfxStateToD3D12State(ffxRest), isWrite ? TRUE : FALSE,
+                        };
+                    }
+                };
+                addHostBinding(nativeColor.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, colorFfxState, false);
+                addHostBinding(nativeDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthFfxState, false);
+                addHostBinding(nativeMv.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvFfxState, false);
+                addHostBinding(nativeExposure.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, exposureFfxState, false);
+                addHostBinding(nativeReactive.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, reactiveFfxState, false);
+                addHostBinding(nativeTc.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, tcFfxState, false);
+                if (!usingScratchOutput) {
+                    addHostBinding(uavTarget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uavTargetFfxState, true);
+                }
+                bool usingHostScope = false;
+                if (resourceScope) {
+                    const HRESULT beginHr = resourceScope->BeginExternalPassResources(hostBindCount, hostBindings.data());
+                    if (SUCCEEDED(beginHr)) {
+                        usingHostScope = true;
+                    } else {
+                        scopeStateFailed = true;
+                        dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                        dispatchFailStage = "dispatch_pc_sdk_scope_begin";
+                        TracePrintf("[pc_compat][ffx_xbox] PC ffxDispatch BeginExternalPassResources failed hr=0x%08X.\n",
+                                    static_cast<unsigned>(beginHr));
+                    }
+                }
+
+                if (!scopeStateFailed) {
                 ScopedFfxResourceStates stateGuard;
-                const uint32_t effColorState = stateGuard.PrepareInput(nativeColor.Get(), colorFfxState);
-                const uint32_t effDepthState = stateGuard.PrepareInput(nativeDepth.Get(), depthFfxState);
-                const uint32_t effMvState = stateGuard.PrepareInput(nativeMv.Get(), mvFfxState);
+                const uint32_t effColorState = usingHostScope
+                    ? FFX_API_RESOURCE_STATE_COMPUTE_READ
+                    : stateGuard.PrepareInput(nativeColor.Get(), colorFfxState);
+                const uint32_t effDepthState = usingHostScope
+                    ? FFX_API_RESOURCE_STATE_COMPUTE_READ
+                    : stateGuard.PrepareInput(nativeDepth.Get(), depthFfxState);
+                const uint32_t effMvState = usingHostScope
+                    ? FFX_API_RESOURCE_STATE_COMPUTE_READ
+                    : stateGuard.PrepareInput(nativeMv.Get(), mvFfxState);
                 const uint32_t effExposureState = nativeExposure
-                    ? stateGuard.PrepareInput(nativeExposure.Get(), exposureFfxState)
+                    ? (usingHostScope ? FFX_API_RESOURCE_STATE_COMPUTE_READ
+                                      : stateGuard.PrepareInput(nativeExposure.Get(), exposureFfxState))
                     : exposureFfxState;
                 const uint32_t effReactiveState = nativeReactive
-                    ? stateGuard.PrepareInput(nativeReactive.Get(), reactiveFfxState)
+                    ? (usingHostScope ? FFX_API_RESOURCE_STATE_COMPUTE_READ
+                                      : stateGuard.PrepareInput(nativeReactive.Get(), reactiveFfxState))
                     : reactiveFfxState;
                 const uint32_t effTcState = nativeTc
-                    ? stateGuard.PrepareInput(nativeTc.Get(), tcFfxState)
+                    ? (usingHostScope ? FFX_API_RESOURCE_STATE_COMPUTE_READ
+                                      : stateGuard.PrepareInput(nativeTc.Get(), tcFfxState))
                     : tcFfxState;
-                const uint32_t effOutState = stateGuard.PrepareUavOutput(
-                    uavTarget, uavTargetFfxState, !usingScratchOutput);
+                const uint32_t effOutState = usingHostScope
+                    ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS
+                    : stateGuard.PrepareUavOutput(uavTarget, uavTargetFfxState, !usingScratchOutput);
                 probeEffColorState = effColorState;
                 probeEffDepthState = effDepthState;
                 probeEffMvState = effMvState;
@@ -3187,33 +3328,65 @@ ffxReturnCode_t ShimFfxDispatch(
                 probeMvScaleX = pcDispatch.motionVectorScale.x;
                 probeMvScaleY = pcDispatch.motionVectorScale.y;
 
-                stateGuard.Enter(nativeCmdList.Get());
+                if (!usingHostScope) {
+                    stateGuard.Enter(nativeCmdList.Get());
+                }
                 const ffxReturnCode_t rc = ctx->runtime->ffx.Dispatch(&ctx->pcContext, &pcDispatch.header);
                 if (rc == FFX_API_RETURN_OK) {
-                    ctx->hasDispatchedPcSdk = true;
-                    ctx->lastDispatchedRenderW = pcDispatch.renderSize.width;
-                    ctx->lastDispatchedRenderH = pcDispatch.renderSize.height;
-                    ctx->lastDispatchedUpscaleW = pcDispatch.upscaleSize.width;
-                    ctx->lastDispatchedUpscaleH = pcDispatch.upscaleSize.height;
                     // When using scratch output, finishScratchCopyIfNeeded immediately emits a
                     // UAV -> COPY_SOURCE transition barrier which already synchronizes UAV writes.
-                    // When direct UAV output rested in a non-UAV state, stateGuard.Exit() emits
-                    // UAV -> resting which also flushes UAV writes cleanly.
-                    stateGuard.EmitTrailingUavIfNeeded(nativeCmdList.Get());
-                    stateGuard.Exit();
-                    finishScratchCopyIfNeeded();
-                    dispatchSucceeded = true;
-                    usedPcSdk = true;
+                    // When direct UAV output is active, EndExternalPassResources / stateGuard.Exit
+                    // restores exact host state and guarantees trailing UAV visibility.
+                    HRESULT restoreHr = S_OK;
+                    const char* restoreStage = nullptr;
+                    if (usingHostScope) {
+                        restoreHr = resourceScope->EndExternalPassResources();
+                        if (FAILED(restoreHr)) {
+                            restoreStage = "dispatch_pc_sdk_scope_restore";
+                        }
+                    } else {
+                        stateGuard.EmitTrailingUavIfNeeded(nativeCmdList.Get());
+                        stateGuard.Exit();
+                    }
+                    if (SUCCEEDED(restoreHr)) {
+                        static_cast<void>(finishScratchCopyIfNeeded(restoreHr, restoreStage));
+                    }
+                    if (SUCCEEDED(restoreHr)) {
+                        ctx->hasDispatchedPcSdk = true;
+                        ctx->lastDispatchedRenderW = pcDispatch.renderSize.width;
+                        ctx->lastDispatchedRenderH = pcDispatch.renderSize.height;
+                        ctx->lastDispatchedUpscaleW = pcDispatch.upscaleSize.width;
+                        ctx->lastDispatchedUpscaleH = pcDispatch.upscaleSize.height;
+                        dispatchSucceeded = true;
+                        usedPcSdk = true;
+                    } else {
+                        scopeStateFailed = true;
+                        dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                        dispatchFailStage = restoreStage ? restoreStage : "dispatch_pc_sdk_scope_restore";
+                        TracePrintf("[pc_compat][ffx_xbox] PC ffxDispatch state restore failed (%s hr=0x%08X).\n",
+                                    dispatchFailStage, static_cast<unsigned>(restoreHr));
+                    }
                 } else {
-                    stateGuard.Exit();
+                    if (usingHostScope) {
+                        const HRESULT endHr = resourceScope->EndExternalPassResources();
+                        if (FAILED(endHr)) {
+                            scopeStateFailed = true;
+                            TracePrintf("[pc_compat][ffx_xbox] PC ffxDispatch error-path EndExternalPassResources failed hr=0x%08X.\n",
+                                        static_cast<unsigned>(endHr));
+                        }
+                    } else {
+                        stateGuard.Exit();
+                    }
                     dispatchErr = rc;
                     dispatchFailStage = "dispatch_pc_sdk";
                     RecordTelemetryError(rc, "dispatch_pc_sdk");
                     TracePrintf("[pc_compat][ffx_xbox] PC ffxDispatch failed rc=%u%s.\n",
                                 static_cast<unsigned>(rc),
-                                fallbackAllowedForDispatch ? "; falling back (test/WARP mode)"
-                                                           : "; fallback disabled in production");
+                                (fallbackAllowedForDispatch && !scopeStateFailed)
+                                    ? "; falling back (test/WARP mode)"
+                                    : "; fallback disabled");
                 }
+                } // if (!scopeStateFailed)
             } else if (!fallbackAllowedForDispatch) {
                 if (ctx->pcContext == nullptr || !ctx->runtime || !ctx->runtime->IsReady()) {
                     dispatchErr = FFX_API_RETURN_NO_PROVIDER;
@@ -3232,70 +3405,160 @@ ffxReturnCode_t ShimFfxDispatch(
             }
         }
 
-        if (!dispatchSucceeded && (bypassRequested || fallbackAllowedForDispatch)) {
+        if (!dispatchSucceeded && !scopeStateFailed && (bypassRequested || fallbackAllowedForDispatch)) {
             // Explicit bypass mode (UpscalerMode=Off/Bypass) or gated fallback (forceFallback / WARP / unsupported GPU)
             const D3D12_RESOURCE_STATES colorRest = FfxStateToD3D12State(colorFfxState);
             const D3D12_RESOURCE_STATES uavRest = FfxStateToD3D12State(uavTargetFfxState);
-            const bool emitTrailingUavBarrier =
-                !usingScratchOutput && (uavRest == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if (ctx->RecordFallbackUpscaleLocked(
+            std::array<pc_compat::ExternalPassResourceBinding, 2u> fbBindings{};
+            UINT fbBindCount = 0u;
+            fbBindings[fbBindCount++] = {
+                nativeColor.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, colorRest, FALSE,
+            };
+            if (!usingScratchOutput) {
+                fbBindings[fbBindCount++] = {
+                    uavTarget, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uavRest, TRUE,
+                };
+            }
+            bool fbHostScoped = false;
+            if (resourceScope) {
+                const HRESULT fbBeginHr = resourceScope->BeginExternalPassResources(fbBindCount, fbBindings.data());
+                if (SUCCEEDED(fbBeginHr)) {
+                    fbHostScoped = true;
+                } else {
+                    scopeStateFailed = true;
+                    dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                    dispatchFailStage = "dispatch_fallback_scope_begin";
+                    TracePrintf("[pc_compat][ffx_xbox] fallback BeginExternalPassResources failed hr=0x%08X.\n",
+                                static_cast<unsigned>(fbBeginHr));
+                }
+            }
+            bool fbOk = false;
+            if (!scopeStateFailed) {
+                const D3D12_RESOURCE_STATES fbColorState = fbHostScoped
+                    ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    : colorRest;
+                const D3D12_RESOURCE_STATES fbUavState = fbHostScoped
+                    ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                    : uavRest;
+                const bool emitTrailingUavBarrier =
+                    !fbHostScoped && !usingScratchOutput && (uavRest == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                fbOk = ctx->RecordFallbackUpscaleLocked(
                     nativeCmdList.Get(),
                     nativeColor.Get(),
                     colorDesc,
-                    colorRest,
+                    fbColorState,
                     uavTarget,
                     *uavTargetDesc,
-                    uavRest,
+                    fbUavState,
                     renderW,
                     renderH,
                     upscaleW,
                     upscaleH,
                     enableSharpening,
                     clampedSharpness,
-                    emitTrailingUavBarrier)) {
-                finishScratchCopyIfNeeded();
-                dispatchSucceeded = true;
-            } else if (colorDesc.Format == outputDesc.Format) {
+                    emitTrailingUavBarrier);
+                if (fbHostScoped) {
+                    const HRESULT fbEndHr = resourceScope->EndExternalPassResources();
+                    if (FAILED(fbEndHr)) {
+                        scopeStateFailed = true;
+                        dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                        dispatchFailStage = "dispatch_fallback_scope_restore";
+                        TracePrintf("[pc_compat][ffx_xbox] fallback EndExternalPassResources failed hr=0x%08X.\n",
+                                    static_cast<unsigned>(fbEndHr));
+                    }
+                }
+            }
+            if (!scopeStateFailed && fbOk) {
+                HRESULT scratchHr = S_OK;
+                const char* scratchStage = nullptr;
+                if (finishScratchCopyIfNeeded(scratchHr, scratchStage)) {
+                    dispatchSucceeded = true;
+                } else {
+                    scopeStateFailed = true;
+                    dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                    dispatchFailStage = scratchStage ? scratchStage : "scratch_copy_scope_restore";
+                }
+            } else if (!scopeStateFailed && colorDesc.Format == outputDesc.Format) {
                 // Last-resort safe copy fallback if shader compiler is unavailable
                 const D3D12_RESOURCE_STATES outRest = FfxStateToD3D12State(outputFfxState);
-                std::array<D3D12_RESOURCE_BARRIER, 2> barriers{};
-                UINT bCount = 0u;
-                if (colorRest != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-                    barriers[bCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    barriers[bCount].Transition = {
+                std::array<pc_compat::ExternalPassResourceBinding, 2u> copyBindings{
+                    pc_compat::ExternalPassResourceBinding{
                         nativeColor.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        colorRest, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    };
-                    ++bCount;
-                }
-                if (outRest != D3D12_RESOURCE_STATE_COPY_DEST) {
-                    barriers[bCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    barriers[bCount].Transition = {
+                        D3D12_RESOURCE_STATE_COPY_SOURCE, colorRest, FALSE,
+                    },
+                    pc_compat::ExternalPassResourceBinding{
                         nativeOutput.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        outRest, D3D12_RESOURCE_STATE_COPY_DEST,
-                    };
-                    ++bCount;
-                }
-                if (bCount > 0u) {
-                    nativeCmdList->ResourceBarrier(bCount, barriers.data());
-                }
-                D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-                dstLoc.pResource = nativeOutput.Get();
-                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-                srcLoc.pResource = nativeColor.Get();
-                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                D3D12_BOX box{0u, 0u, 0u, std::min(renderW, upscaleW), std::min(renderH, upscaleH), 1u};
-                nativeCmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, &box);
-                if (bCount > 0u) {
-                    for (UINT i = 0u; i < bCount; ++i) {
-                        std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+                        D3D12_RESOURCE_STATE_COPY_DEST, outRest, TRUE,
+                    },
+                };
+                bool copyHostScoped = false;
+                if (resourceScope && (nativeColor.Get() != nativeOutput.Get())) {
+                    const HRESULT copyBeginHr = resourceScope->BeginExternalPassResources(2u, copyBindings.data());
+                    if (SUCCEEDED(copyBeginHr)) {
+                        copyHostScoped = true;
+                    } else {
+                        scopeStateFailed = true;
+                        dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                        dispatchFailStage = "dispatch_copy_scope_begin";
+                        TracePrintf("[pc_compat][ffx_xbox] copy fallback BeginExternalPassResources failed hr=0x%08X.\n",
+                                    static_cast<unsigned>(copyBeginHr));
                     }
-                    nativeCmdList->ResourceBarrier(bCount, barriers.data());
                 }
-                usingScratchOutput = false;
-                scratchKeepAlive.Reset();
-                dispatchSucceeded = true;
+                if (!scopeStateFailed) {
+                    std::array<D3D12_RESOURCE_BARRIER, 2> barriers{};
+                    UINT bCount = 0u;
+                    if (!copyHostScoped) {
+                        if (colorRest != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+                            barriers[bCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            barriers[bCount].Transition = {
+                                nativeColor.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                colorRest, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            };
+                            ++bCount;
+                        }
+                        if (outRest != D3D12_RESOURCE_STATE_COPY_DEST) {
+                            barriers[bCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            barriers[bCount].Transition = {
+                                nativeOutput.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                outRest, D3D12_RESOURCE_STATE_COPY_DEST,
+                            };
+                            ++bCount;
+                        }
+                        if (bCount > 0u) {
+                            nativeCmdList->ResourceBarrier(bCount, barriers.data());
+                        }
+                    }
+                    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                    dstLoc.pResource = nativeOutput.Get();
+                    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                    srcLoc.pResource = nativeColor.Get();
+                    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    D3D12_BOX box{0u, 0u, 0u, std::min(renderW, upscaleW), std::min(renderH, upscaleH), 1u};
+                    nativeCmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, &box);
+                    if (copyHostScoped) {
+                        const HRESULT copyEndHr = resourceScope->EndExternalPassResources();
+                        if (FAILED(copyEndHr)) {
+                            scopeStateFailed = true;
+                            dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                            dispatchFailStage = "dispatch_copy_scope_restore";
+                            TracePrintf("[pc_compat][ffx_xbox] copy fallback EndExternalPassResources failed hr=0x%08X.\n",
+                                        static_cast<unsigned>(copyEndHr));
+                        }
+                    } else if (bCount > 0u) {
+                        for (UINT i = 0u; i < bCount; ++i) {
+                            std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+                        }
+                        nativeCmdList->ResourceBarrier(bCount, barriers.data());
+                    }
+                    if (!scopeStateFailed) {
+                        usingScratchOutput = false;
+                        scratchKeepAlive.Reset();
+                        dispatchSucceeded = true;
+                    }
+                }
             }
         }
     }

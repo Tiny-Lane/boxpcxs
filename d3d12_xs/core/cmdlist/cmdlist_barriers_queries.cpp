@@ -358,6 +358,96 @@ struct BarrierNormAtomics {
 BarrierNormAtomics g_barrierNormAtomics{};
 fixed_function_state::FixedFunctionDedupAtomics g_fixedFunctionDedupAtomics{};
 
+struct BarrierCoalesceProfileAtomics {
+    static constexpr size_t kExactBuckets = 65u;  // exact batch sizes 0..64
+    static constexpr size_t kCoarseBuckets = 8u;  // <=96, <=128, <=192, <=256, <=512, <=1024, <=2048, >2048
+    static constexpr size_t kTotalBuckets = kExactBuckets + kCoarseBuckets;
+
+    std::atomic<UINT64> batchCount{0ull};
+    std::atomic<UINT64> totalInputBarriers{0ull};
+    std::atomic<UINT64> totalOutputBarriers{0ull};
+    std::atomic<UINT64> totalCoalesced{0ull};
+    std::atomic<UINT64> totalComparisons{0ull};
+    std::atomic<UINT64> maxComparisons{0ull};
+    std::atomic<UINT64> totalTicks{0ull};
+    std::atomic<UINT32> maxBatchSize{0u};
+    std::array<std::atomic<UINT64>, kTotalBuckets> sizeBuckets{};
+};
+
+BarrierCoalesceProfileAtomics g_barrierCoalesceProfRb{};
+BarrierCoalesceProfileAtomics g_barrierCoalesceProfBx{};
+
+inline size_t BarrierBatchSizeToBucket(size_t count) noexcept
+{
+    if (count < BarrierCoalesceProfileAtomics::kExactBuckets) {
+        return count;
+    }
+    if (count <= 96u) return 65u;
+    if (count <= 128u) return 66u;
+    if (count <= 192u) return 67u;
+    if (count <= 256u) return 68u;
+    if (count <= 512u) return 69u;
+    if (count <= 1024u) return 70u;
+    if (count <= 2048u) return 71u;
+    return 72u;
+}
+
+inline UINT32 BarrierBucketUpperBound(size_t bucket) noexcept
+{
+    if (bucket < BarrierCoalesceProfileAtomics::kExactBuckets) {
+        return static_cast<UINT32>(bucket);
+    }
+    switch (bucket) {
+    case 65u: return 96u;
+    case 66u: return 128u;
+    case 67u: return 192u;
+    case 68u: return 256u;
+    case 69u: return 512u;
+    case 70u: return 1024u;
+    case 71u: return 2048u;
+    default:  return UINT32_MAX;
+    }
+}
+
+template <class T>
+inline void AtomicFetchMaxRelaxed(std::atomic<T>& target, T candidate) noexcept
+{
+    T current = target.load(std::memory_order_relaxed);
+    while (candidate > current &&
+           !target.compare_exchange_weak(
+               current, candidate, std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+}
+
+void RecordBarrierCoalesceHistogramSample(
+    BarrierCoalesceProfileAtomics& prof,
+    size_t inputCount,
+    size_t outputCount,
+    size_t coalescedCount,
+    size_t comparisons,
+    UINT64 ticks) noexcept
+{
+    prof.batchCount.fetch_add(1ull, std::memory_order_relaxed);
+    prof.totalInputBarriers.fetch_add(
+        static_cast<UINT64>(inputCount), std::memory_order_relaxed);
+    prof.totalOutputBarriers.fetch_add(
+        static_cast<UINT64>(outputCount), std::memory_order_relaxed);
+    if (coalescedCount != 0u) {
+        prof.totalCoalesced.fetch_add(
+            static_cast<UINT64>(coalescedCount), std::memory_order_relaxed);
+    }
+    prof.totalComparisons.fetch_add(
+        static_cast<UINT64>(comparisons), std::memory_order_relaxed);
+    prof.totalTicks.fetch_add(ticks, std::memory_order_relaxed);
+    const UINT32 clampedSize = (inputCount > static_cast<size_t>(UINT32_MAX))
+        ? UINT32_MAX
+        : static_cast<UINT32>(inputCount);
+    AtomicFetchMaxRelaxed(prof.maxBatchSize, clampedSize);
+    AtomicFetchMaxRelaxed(prof.maxComparisons, static_cast<UINT64>(comparisons));
+    prof.sizeBuckets[BarrierBatchSizeToBucket(inputCount)].fetch_add(
+        1ull, std::memory_order_relaxed);
+}
+
 void RecordNormalizedPairTelemetry(const barrier_contract::NormalizedBarrierPair& pair) noexcept
 {
     if (pair.before.widenedSyncNone || pair.after.widenedSyncNone) {
@@ -988,7 +1078,19 @@ __declspec(noinline) void ResourceBarrierSlowPath(
     }
     if (outCount > 1u) {
         size_t coalesced = 0u;
-        outCount = barrier_contract::CoalesceNativeBarrierBatch(outBuf, outCount, &coalesced);
+        if (IsPhaseProfileEnabledFast()) {
+            const size_t inputCount = outCount;
+            size_t comparisons = 0u;
+            const UINT64 t0 = QueryPerfNow();
+            outCount = barrier_contract::CoalesceNativeBarrierBatch(
+                outBuf, outCount, &coalesced, &comparisons);
+            const UINT64 t1 = QueryPerfNow();
+            RecordBarrierCoalesceHistogramSample(
+                g_barrierCoalesceProfRb,
+                inputCount, outCount, coalesced, comparisons, (t1 > t0) ? (t1 - t0) : 0ull);
+        } else {
+            outCount = barrier_contract::CoalesceNativeBarrierBatch(outBuf, outCount, &coalesced);
+        }
         if (coalesced != 0u) {
             g_barrierNormAtomics.coalescedBarriers.fetch_add(coalesced, std::memory_order_relaxed);
         }
@@ -2868,6 +2970,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
     bool needUnknownAliasInvalidation = false;
     bool needUnknownIndirectClampInvalidation = false;
     bool retainedAnyTransfer = false;
+    const bool profP04 = IsPhaseProfileEnabledFast();
+    const UINT64 bxProfT0 = profP04 ? QueryPerfNow() : 0ull;
+    size_t bxComparisons = 0u;
     std::array<ID3D12Resource*, 32u> emittedTargetedUavs{};
     uint32_t emittedTargetedUavCount = 0u;
     const auto resetTargetedUavWindow = [&]() noexcept {
@@ -2877,15 +2982,25 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
         if (!res || listType == D3D12_COMMAND_LIST_TYPE_COPY) {
             return;
         }
+        if (prepareTex && self->textureStates.IsTracked(res) &&
+            self->textureStates.Lookup(res) != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            RestoreTrackedTexture(*self, res);
+        }
         if (needGlobalUav) {
             ++intraCallCoalesced;
             return;
         }
         for (uint32_t k = 0u; k < emittedTargetedUavCount; ++k) {
             if (emittedTargetedUavs[k] == res) {
+                if (profP04) {
+                    bxComparisons += static_cast<size_t>(k) + 1u;
+                }
                 ++intraCallCoalesced;
                 return;
             }
+        }
+        if (profP04) {
+            bxComparisons += static_cast<size_t>(emittedTargetedUavCount);
         }
         RetainTransferResourceDedup(self->transferResources, res);
         retainedAnyTransfer = true;
@@ -3406,14 +3521,19 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                             continue;
                         }
                         if (!ResourceAllowsUavCached(unwrapped, side)) {
-                            // Non-UAV buffer cannot be written as native UAV; only escalate to
-                            // global ordering when a prior write (COPY_DEST / shadowed UAV / COMMON)
-                            // or split-barrier end may have produced data.
-                            const bool priorBufWrite =
+                            // Non-UAV buffer cannot take a targeted UAV barrier; escalate to
+                            // global ordering for RAW, WAW, WAR (after write/COMMON), split-end,
+                            // indirect argument, or execution-only synchronization.
+                            const bool needsGlobalBufSync =
                                 endSplit ||
                                 isWriteAccess(norm.before.access) ||
-                                norm.before.access == D3D12_BARRIER_ACCESS_COMMON;
-                            if (priorBufWrite) {
+                                isWriteAccess(norm.after.access) ||
+                                norm.before.access == D3D12_BARRIER_ACCESS_COMMON ||
+                                norm.after.access == D3D12_BARRIER_ACCESS_COMMON ||
+                                indirectAfter ||
+                                (norm.before.access == D3D12_BARRIER_ACCESS_NO_ACCESS &&
+                                 norm.after.access == D3D12_BARRIER_ACCESS_NO_ACCESS);
+                            if (needsGlobalBufSync) {
                                 needGlobalUav = true;
                                 globReasonNonUavBuf = true;
                             }
@@ -3431,6 +3551,19 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
         MarkListDirty(self, kDirtyTransfers);
     }
     flushFallbackOrdering();
+    if (profP04) {
+        const UINT64 bxProfT1 = QueryPerfNow();
+        const size_t bxInputItems =
+            static_cast<size_t>(globalCount) + static_cast<size_t>(textureCount) +
+            static_cast<size_t>(bufferCount);
+        const size_t bxOutputBarriers =
+            static_cast<size_t>(globalUavEmitted) + static_cast<size_t>(targetedUavEmitted) +
+            static_cast<size_t>(aliasedPoolBarriers) + static_cast<size_t>(legacyLayouts);
+        RecordBarrierCoalesceHistogramSample(
+            g_barrierCoalesceProfBx,
+            bxInputItems, bxOutputBarriers, static_cast<size_t>(intraCallCoalesced),
+            bxComparisons, (bxProfT1 > bxProfT0) ? (bxProfT1 - bxProfT0) : 0ull);
+    }
     if (intraCallCoalesced != 0u) {
         g_barrierNormAtomics.coalescedBarriers.fetch_add(
             intraCallCoalesced, std::memory_order_relaxed);
@@ -3882,6 +4015,38 @@ bool FormatQueryPredicationTelemetryImpl(char* outBuf, size_t outBufBytes) noexc
         load(g_fixedFunctionDedupAtomics.scissorEmitted),
         load(g_fixedFunctionDedupAtomics.depthBoundsDeduped),
         load(g_fixedFunctionDedupAtomics.depthBoundsEmitted));
+    if (n > 0 && IsPhaseProfileEnabledFast()) {
+        const auto p04Prof = barrier_contract::SnapshotBarrierCoalesceProfile();
+        const size_t used = (static_cast<size_t>(n) < outBufBytes)
+            ? static_cast<size_t>(n)
+            : (outBufBytes - 1u);
+        if (used + 1u < outBufBytes) {
+            static_cast<void>(std::snprintf(
+                outBuf + used, outBufBytes - used,
+                "\n[pc_compat][barrier_p04_prof] "
+                "bx=%llu(in=%llu out=%llu coal=%llu p95=%u p99=%u max=%u cmp=%llu/%llu %.2fms) "
+                "rb=%llu(in=%llu out=%llu p95=%u p99=%u max=%u cmp=%llu/%llu %.2fms)",
+                static_cast<unsigned long long>(p04Prof.bxBatchCount),
+                static_cast<unsigned long long>(p04Prof.bxInputBarriers),
+                static_cast<unsigned long long>(p04Prof.bxOutputBarriers),
+                static_cast<unsigned long long>(p04Prof.bxCoalesced),
+                p04Prof.bxSizeP95,
+                p04Prof.bxSizeP99,
+                p04Prof.bxSizeMax,
+                static_cast<unsigned long long>(p04Prof.bxComparisons),
+                static_cast<unsigned long long>(p04Prof.bxMaxComparisons),
+                p04Prof.bxSelfMs,
+                static_cast<unsigned long long>(p04Prof.rbBatchCount),
+                static_cast<unsigned long long>(p04Prof.rbInputBarriers),
+                static_cast<unsigned long long>(p04Prof.rbOutputBarriers),
+                p04Prof.rbSizeP95,
+                p04Prof.rbSizeP99,
+                p04Prof.rbSizeMax,
+                static_cast<unsigned long long>(p04Prof.rbComparisons),
+                static_cast<unsigned long long>(p04Prof.rbMaxComparisons),
+                p04Prof.rbSelfMs));
+        }
+    }
     return n > 0;
 }
 
@@ -4136,6 +4301,78 @@ BarrierNormalizationStats SnapshotBarrierNormalizationTelemetry() noexcept
     s.coalescedBarriers = g_barrierNormAtomics.coalescedBarriers.load(std::memory_order_relaxed);
     s.externalPassAcquires = g_barrierNormAtomics.externalPassAcquires.load(std::memory_order_relaxed);
     s.externalPassRestores = g_barrierNormAtomics.externalPassRestores.load(std::memory_order_relaxed);
+    return s;
+}
+
+BarrierCoalesceProfileStats SnapshotBarrierCoalesceProfile() noexcept
+{
+    BarrierCoalesceProfileStats s{};
+    const UINT64 freq = QueryPerfFreqCached();
+    const auto ticksToMs = [freq](UINT64 ticks) noexcept -> double {
+        return (freq > 0ull && ticks > 0ull)
+            ? (static_cast<double>(ticks) * 1000.0 / static_cast<double>(freq))
+            : 0.0;
+    };
+    const auto computeHistogramPct = [](
+        const std::array<UINT64, BarrierCoalesceProfileAtomics::kTotalBuckets>& hist,
+        UINT64 total,
+        UINT32 exactMax,
+        UINT64 pct) noexcept -> UINT32 {
+        if (total == 0ull) {
+            return 0u;
+        }
+        const UINT64 target = (total * pct + 99ull) / 100ull;
+        UINT64 running = 0ull;
+        for (size_t i = 0u; i < hist.size(); ++i) {
+            running += hist[i];
+            if (running >= target) {
+                return (std::min)(BarrierBucketUpperBound(i), exactMax);
+            }
+        }
+        return exactMax;
+    };
+
+    s.rbBatchCount = g_barrierCoalesceProfRb.batchCount.load(std::memory_order_relaxed);
+    s.rbInputBarriers = g_barrierCoalesceProfRb.totalInputBarriers.load(std::memory_order_relaxed);
+    s.rbOutputBarriers = g_barrierCoalesceProfRb.totalOutputBarriers.load(std::memory_order_relaxed);
+    s.rbComparisons = g_barrierCoalesceProfRb.totalComparisons.load(std::memory_order_relaxed);
+    s.rbMaxComparisons = g_barrierCoalesceProfRb.maxComparisons.load(std::memory_order_relaxed);
+    s.rbTicks = g_barrierCoalesceProfRb.totalTicks.load(std::memory_order_relaxed);
+    s.rbSelfMs = ticksToMs(s.rbTicks);
+    s.rbSizeMax = g_barrierCoalesceProfRb.maxBatchSize.load(std::memory_order_relaxed);
+
+    s.bxBatchCount = g_barrierCoalesceProfBx.batchCount.load(std::memory_order_relaxed);
+    s.bxInputBarriers = g_barrierCoalesceProfBx.totalInputBarriers.load(std::memory_order_relaxed);
+    s.bxOutputBarriers = g_barrierCoalesceProfBx.totalOutputBarriers.load(std::memory_order_relaxed);
+    s.bxCoalesced = g_barrierCoalesceProfBx.totalCoalesced.load(std::memory_order_relaxed);
+    s.bxComparisons = g_barrierCoalesceProfBx.totalComparisons.load(std::memory_order_relaxed);
+    s.bxMaxComparisons = g_barrierCoalesceProfBx.maxComparisons.load(std::memory_order_relaxed);
+    s.bxTicks = g_barrierCoalesceProfBx.totalTicks.load(std::memory_order_relaxed);
+    s.bxSelfMs = ticksToMs(s.bxTicks);
+    s.bxSizeMax = g_barrierCoalesceProfBx.maxBatchSize.load(std::memory_order_relaxed);
+
+    s.batchCount = s.rbBatchCount + s.bxBatchCount;
+    s.totalInputBarriers = s.rbInputBarriers + s.bxInputBarriers;
+    s.totalOutputBarriers = s.rbOutputBarriers + s.bxOutputBarriers;
+    s.totalComparisons = s.rbComparisons + s.bxComparisons;
+    s.maxComparisons = (std::max)(s.rbMaxComparisons, s.bxMaxComparisons);
+    s.totalTicks = s.rbTicks + s.bxTicks;
+    s.selfMs = ticksToMs(s.totalTicks);
+
+    std::array<UINT64, BarrierCoalesceProfileAtomics::kTotalBuckets> histRb{};
+    std::array<UINT64, BarrierCoalesceProfileAtomics::kTotalBuckets> histBx{};
+    UINT64 totalRb = 0ull;
+    UINT64 totalBx = 0ull;
+    for (size_t i = 0u; i < histRb.size(); ++i) {
+        histRb[i] = g_barrierCoalesceProfRb.sizeBuckets[i].load(std::memory_order_relaxed);
+        histBx[i] = g_barrierCoalesceProfBx.sizeBuckets[i].load(std::memory_order_relaxed);
+        totalRb += histRb[i];
+        totalBx += histBx[i];
+    }
+    s.rbSizeP95 = computeHistogramPct(histRb, totalRb, s.rbSizeMax, 95ull);
+    s.rbSizeP99 = computeHistogramPct(histRb, totalRb, s.rbSizeMax, 99ull);
+    s.bxSizeP95 = computeHistogramPct(histBx, totalBx, s.bxSizeMax, 95ull);
+    s.bxSizeP99 = computeHistogramPct(histBx, totalBx, s.bxSizeMax, 99ull);
     return s;
 }
 
@@ -4581,20 +4818,34 @@ HRESULT RestoreResourceAfterExternalPass(
             return E_POINTER;
         }
         if (snapshot.hadMixedSubresources && !snapshot.savedSubresourceStates.empty()) {
-            std::vector<CommandListTextureStates::StateRequest> restoreReqs;
-            try {
-                restoreReqs.reserve(snapshot.savedSubresourceStates.size());
-                for (UINT sub = 0u; sub < static_cast<UINT>(snapshot.savedSubresourceStates.size()); ++sub) {
-                    restoreReqs.push_back(CommandListTextureStates::StateRequest{
+            const size_t subCount = snapshot.savedSubresourceStates.size();
+            if (subCount <= 16u) {
+                std::array<CommandListTextureStates::StateRequest, 16u> stackReqs{};
+                for (size_t sub = 0u; sub < subCount; ++sub) {
+                    stackReqs[sub] = CommandListTextureStates::StateRequest{
                         snapshot.nativeResource,
-                        sub,
+                        static_cast<UINT>(sub),
                         snapshot.savedSubresourceStates[sub],
-                        D3D12_RESOURCE_STATE_COMMON});
+                        D3D12_RESOURCE_STATE_COMMON};
                 }
-            } catch (const std::bad_alloc&) {
-                return E_OUTOFMEMORY;
+                hr = list.textureStates.EnsureBatch(
+                    *list.desktop.Get(), *device, std::span(stackReqs).first(subCount));
+            } else {
+                std::vector<CommandListTextureStates::StateRequest> restoreReqs;
+                try {
+                    restoreReqs.reserve(subCount);
+                    for (UINT sub = 0u; sub < static_cast<UINT>(subCount); ++sub) {
+                        restoreReqs.push_back(CommandListTextureStates::StateRequest{
+                            snapshot.nativeResource,
+                            sub,
+                            snapshot.savedSubresourceStates[sub],
+                            D3D12_RESOURCE_STATE_COMMON});
+                    }
+                } catch (const std::bad_alloc&) {
+                    return E_OUTOFMEMORY;
+                }
+                hr = list.textureStates.EnsureBatch(*list.desktop.Get(), *device, restoreReqs);
             }
-            hr = list.textureStates.EnsureBatch(*list.desktop.Get(), *device, restoreReqs);
         } else if (!snapshot.wasTrackedInTextureStates &&
                    snapshot.uniformStateBefore == D3D12_RESOURCE_STATE_COMMON) {
             list.textureStates.RestoreResource(*list.desktop.Get(), snapshot.nativeResource);
@@ -4655,15 +4906,26 @@ HRESULT EndExternalPassResources(ExternalPassStateScope& scope) noexcept
     }
     ScarlettCommandList& list = *scope.owner;
     HRESULT firstError = S_OK;
-    if (list.recordingGeneration == scope.recordingGeneration &&
+    const bool listMatchesLiveRecording =
+        list.recordingGeneration == scope.recordingGeneration &&
         list.desktop.Get() == scope.nativeList &&
-        !list.closed) {
+        !list.closed;
+    if (listMatchesLiveRecording) {
         for (size_t i = scope.resources.size(); i > 0u; --i) {
             const HRESULT hr = RestoreResourceAfterExternalPass(list, scope.resources[i - 1u]);
             if (FAILED(hr) && SUCCEEDED(firstError)) {
                 firstError = hr;
             }
         }
+    } else if (!scope.resources.empty()) {
+        // Active resources could not be restored because the list was closed, reset,
+        // or rotated mid-scope: fail closed rather than silently reporting S_OK.
+        firstError = DXGI_ERROR_INVALID_CALL;
+    }
+    if (FAILED(firstError) && listMatchesLiveRecording) {
+        list.RecordFailure(
+            "EndExternalPassResources", 0u, _ReturnAddress(), firstError,
+            static_cast<UINT64>(scope.resources.size()));
     }
     NotifyNativeFixedFunctionStateClobbered(list);
     list.desktopGfxCache.InvalidateAll();
@@ -4674,7 +4936,9 @@ HRESULT EndExternalPassResources(ExternalPassStateScope& scope) noexcept
     scope.resources.clear();
     scope.owner = nullptr;
     scope.nativeList = nullptr;
-    g_barrierNormAtomics.externalPassRestores.fetch_add(1ull, std::memory_order_relaxed);
+    if (SUCCEEDED(firstError)) {
+        g_barrierNormAtomics.externalPassRestores.fetch_add(1ull, std::memory_order_relaxed);
+    }
     return firstError;
 }
 

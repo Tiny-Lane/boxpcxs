@@ -96,6 +96,7 @@ UINT RefreshScannedTableUmaBuffers(
     UINT refreshCount,
     const DescriptorTableScan* scan,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
-    const TableResourceAccessSummary* accessSummary = nullptr) noexcept;
+    const TableResourceAccessSummary* accessSummary = nullptr,
+    const ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr) noexcept;
 
 } // namespace pc_compat::d3d12_internal::cmdlist_binding_detail

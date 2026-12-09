@@ -99,6 +99,12 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> summaryFirstBinds{0ull};
     std::atomic<UINT64> summaryZeroReadSkips{0ull};
     std::atomic<UINT64> summaryFallbacks{0ull};
+    std::atomic<UINT64> summaryFbUnresolvedBufSrv{0ull};
+    std::atomic<UINT64> summaryFbForcedRescan{0ull};
+    std::atomic<UINT64> summaryFbRangeShort{0ull};
+    std::atomic<UINT64> summaryFbRegEpoch{0ull};
+    std::atomic<UINT64> summaryFbMirrorEpoch{0ull};
+    std::atomic<UINT64> summaryFbTlsCache{0ull};
 };
 
 [[nodiscard]] inline bool IsUmaPhaseProfileEnabled() noexcept
