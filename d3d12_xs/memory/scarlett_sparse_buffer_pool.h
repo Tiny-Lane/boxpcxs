@@ -1311,6 +1311,11 @@ public:
         nextSignalFailureForTest_ = hr;
     }
 
+    static void FailNextUnmapEnqueueForTest() noexcept
+    {
+        failNextUnmapEnqueueForTest_ = true;
+    }
+
     struct PendingTileMap {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         std::shared_ptr<CardBufferHeapPool::TileLease> tiles;
@@ -1323,6 +1328,7 @@ public:
         UINT startTile = 0u;
         UINT tileCount = 0u;
         std::vector<uma_upload::ConsumerQueueFencePoint> waitFences;
+        bool emitted = false;
     };
 
     struct DeferredTileUnmap {
@@ -1431,98 +1437,86 @@ public:
         return true;
     }
 
-    void QueueTileMap(
-        Microsoft::WRL::ComPtr<ID3D12Resource> resource,
+    bool QueueTileMap(
+        const Microsoft::WRL::ComPtr<ID3D12Resource>& resource,
         UINT startTile,
-        std::shared_ptr<CardBufferHeapPool::TileLease> tiles) noexcept
+        const std::shared_ptr<CardBufferHeapPool::TileLease>& tiles) noexcept
     {
-        if (!resource || !tiles || tiles->TileCount() == 0u || !initialized_ || pool_core::IsProcessShuttingDown()) {
-            return;
+        if (!resource || !tiles || tiles->TileCount() == 0u || pool_core::IsProcessShuttingDown()) {
+            return false;
         }
         const UINT64 mapBegin = startTile;
         const UINT64 mapEnd = mapBegin + static_cast<UINT64>(tiles->TileCount());
         std::lock_guard<std::mutex> lock(queueMutex_);
         if (!initialized_ || closing_ || FAILED(publication_.FailureLocked())) {
-            return;
+            return false;
         }
-        try {
-            // C04: If an earlier idle unmap on any overlapping tile is still waiting on
-            // in-flight Graphics/Compute consumer fences, promote that unmap immediately
-            // BEFORE this new map and attach its still-pending consumer fences so
-            // copyQueue_->Wait(consumerFence) runs strictly before unmap -> remap.
-            if (!deferredUnmaps_.empty()) {
-                size_t wp = 0u;
-                for (size_t i = 0u; i < deferredUnmaps_.size(); ++i) {
-                    auto& def = deferredUnmaps_[i];
-                    const UINT64 defBegin = def.startTile;
-                    const UINT64 defEnd = defBegin + static_cast<UINT64>(def.tileCount);
-                    const bool overlaps =
-                        (def.resource.Get() == resource.Get()) &&
-                        (defBegin < mapEnd) && (mapBegin < defEnd);
-                    if (overlaps) {
-                        PendingTileUnmap promoted{};
-                        promoted.resource = std::move(def.resource);
-                        promoted.retiredTiles = std::move(def.retiredTiles);
-                        promoted.startTile = def.startTile;
-                        promoted.tileCount = def.tileCount;
-                        if (!uma_upload::AreConsumerQueueFencesCompleted(def.consumerFences)) {
-                            promoted.waitFences = std::move(def.consumerFences);
-                        }
-                        const size_t unmapIdx = pendingUnmaps_.size();
-                        pendingUnmaps_.push_back(std::move(promoted));
-                        pendingOps_.push_back(PendingOp{PendingOp::Kind::TileUnmap, unmapIdx});
-                        publication_.MarkOutstandingLocked();
-                    } else {
-                        if (wp != i) {
-                            deferredUnmaps_[wp] = std::move(def);
-                        }
-                        ++wp;
-                    }
-                }
-                deferredUnmaps_.resize(wp);
+
+        // An earlier deferred unmap that overlaps a remap must publish first,
+        // retaining both the old lease and the consumer fences across enqueue failure.
+        const std::vector<uma_upload::ConsumerQueueFencePoint> noFences;
+        size_t write = 0u;
+        bool blocked = false;
+        for (size_t i = 0u; i < deferredUnmaps_.size(); ++i) {
+            auto& deferred = deferredUnmaps_[i];
+            const UINT64 end = static_cast<UINT64>(deferred.startTile) + deferred.tileCount;
+            const bool overlaps = deferred.resource.Get() == resource.Get() &&
+                deferred.startTile < mapEnd && mapBegin < end;
+            if (overlaps && !blocked && AppendPendingUnmapLocked(
+                    deferred.resource, deferred.startTile, deferred.tileCount, deferred.retiredTiles,
+                    uma_upload::AreConsumerQueueFencesCompleted(deferred.consumerFences) ?
+                        noFences : deferred.consumerFences)) {
+                continue;
             }
-            const size_t mapIdx = pendingMaps_.size();
-            pendingMaps_.push_back(PendingTileMap{std::move(resource), std::move(tiles), startTile});
-            pendingOps_.push_back(PendingOp{PendingOp::Kind::TileMap, mapIdx});
-            publication_.MarkOutstandingLocked();
-        } catch (...) {
+            blocked |= overlaps;
+            if (write != i) deferredUnmaps_[write] = std::move(deferred);
+            ++write;
         }
+        deferredUnmaps_.resize(write);
+        if (blocked) return false;
+
+        const size_t mapIndex = pendingMaps_.size();
+        try {
+            pendingMaps_.push_back(PendingTileMap{resource, tiles, startTile});
+            pendingOps_.push_back(PendingOp{PendingOp::Kind::TileMap, mapIndex});
+        } catch (...) {
+            pendingMaps_.resize(mapIndex);
+            return false;
+        }
+        publication_.MarkOutstandingLocked();
+        return true;
     }
 
-    void QueueTileUnmap(
-        Microsoft::WRL::ComPtr<ID3D12Resource> resource,
+    // The caller retains its lease until the queue has accepted responsibility
+    // for waiting on existing consumers and completing the native NULL mapping.
+    bool QueueTileUnmap(
+        const Microsoft::WRL::ComPtr<ID3D12Resource>& resource,
         UINT startTile,
         UINT tileCount,
-        std::shared_ptr<CardBufferHeapPool::TileLease> retiredTiles) noexcept
+        const std::shared_ptr<CardBufferHeapPool::TileLease>& retiredTiles) noexcept
     {
-        if (!resource || tileCount == 0u || !initialized_ || pool_core::IsProcessShuttingDown()) {
-            return;
+        if (!resource || tileCount == 0u || pool_core::IsProcessShuttingDown()) {
+            return false;
         }
-        // Snapshot active Graphics/Compute consumer queue fences outside queueMutex_
-        // so NULL tile unmaps and physical TileLease reuse never race live readers (C04).
         std::vector<uma_upload::ConsumerQueueFencePoint> consumerFences;
         uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().CollectActiveConsumerQueueFences(
             device_, consumerFences);
-        const bool consumersDone =
-            consumerFences.empty() || uma_upload::AreConsumerQueueFencesCompleted(consumerFences);
 
         std::lock_guard<std::mutex> lock(queueMutex_);
-        if (!initialized_) {
-            return;
+        if (!initialized_ || closing_) {
+            return false;
+        }
+        if (uma_upload::AreConsumerQueueFencesCompleted(consumerFences)) {
+            return AppendPendingUnmapLocked(resource, startTile, tileCount, retiredTiles, {});
         }
         try {
-            if (consumersDone) {
-                const size_t unmapIdx = pendingUnmaps_.size();
-                pendingUnmaps_.push_back(
-                    PendingTileUnmap{std::move(resource), std::move(retiredTiles), startTile, tileCount, {}});
-                pendingOps_.push_back(PendingOp{PendingOp::Kind::TileUnmap, unmapIdx});
-                publication_.MarkOutstandingLocked();
-            } else {
-                deferredUnmaps_.push_back(DeferredTileUnmap{
-                    std::move(resource), std::move(retiredTiles), startTile, tileCount, std::move(consumerFences)});
-            }
+            if (std::exchange(failNextUnmapEnqueueForTest_, false)) throw std::bad_alloc{};
+            deferredUnmaps_.push_back(DeferredTileUnmap{
+                resource, retiredTiles, startTile, tileCount, std::move(consumerFences)});
         } catch (...) {
+            return false;
         }
+        return true;
     }
 
     // Reserves a staging buffer slice and appends a pending CopyBufferRegion to dstResource.
@@ -1761,6 +1755,12 @@ public:
         return signaledFenceValue_.load(std::memory_order_acquire);
     }
 
+    UINT64 EmittedFenceForRetirement() const noexcept
+    {
+        SrwSharedGuard guard(stagingCopyLock_);
+        return emittedFenceValue_;
+    }
+
     UINT64 CompletedFence() const noexcept
     {
         SrwSharedGuard guard(stagingCopyLock_);
@@ -1940,39 +1940,39 @@ private:
         }
     }
 
+    bool AppendPendingUnmapLocked(
+        const Microsoft::WRL::ComPtr<ID3D12Resource>& resource,
+        UINT startTile, UINT tileCount,
+        const std::shared_ptr<CardBufferHeapPool::TileLease>& lease,
+        const std::vector<uma_upload::ConsumerQueueFencePoint>& consumerFences) noexcept
+    {
+        const size_t index = pendingUnmaps_.size();
+        try {
+            pendingUnmaps_.push_back(PendingTileUnmap{resource, lease, startTile, tileCount, consumerFences});
+            if (std::exchange(failNextUnmapEnqueueForTest_, false)) throw std::bad_alloc{};
+            pendingOps_.push_back(PendingOp{PendingOp::Kind::TileUnmap, index});
+        } catch (...) {
+            pendingUnmaps_.resize(index);
+            return false;
+        }
+        publication_.MarkOutstandingLocked();
+        return true;
+    }
+
     void PromoteCompletedDeferredUnmapsLocked() noexcept
     {
-        if (deferredUnmaps_.empty()) {
-            return;
-        }
-        size_t wp = 0u;
-        bool promotedAny = false;
+        size_t write = 0u;
         for (size_t i = 0u; i < deferredUnmaps_.size(); ++i) {
-            auto& def = deferredUnmaps_[i];
-            if (uma_upload::AreConsumerQueueFencesCompleted(def.consumerFences)) {
-                try {
-                    const size_t unmapIdx = pendingUnmaps_.size();
-                    pendingUnmaps_.push_back(PendingTileUnmap{
-                        std::move(def.resource), std::move(def.retiredTiles), def.startTile, def.tileCount, {}});
-                    pendingOps_.push_back(PendingOp{PendingOp::Kind::TileUnmap, unmapIdx});
-                    promotedAny = true;
-                } catch (...) {
-                    if (wp != i) {
-                        deferredUnmaps_[wp] = std::move(def);
-                    }
-                    ++wp;
-                }
-            } else {
-                if (wp != i) {
-                    deferredUnmaps_[wp] = std::move(def);
-                }
-                ++wp;
+            auto& deferred = deferredUnmaps_[i];
+            if (uma_upload::AreConsumerQueueFencesCompleted(deferred.consumerFences) &&
+                AppendPendingUnmapLocked(
+                    deferred.resource, deferred.startTile, deferred.tileCount, deferred.retiredTiles, {})) {
+                continue;
             }
+            if (write != i) deferredUnmaps_[write] = std::move(deferred);
+            ++write;
         }
-        deferredUnmaps_.resize(wp);
-        if (promotedAny) {
-            publication_.MarkOutstandingLocked();
-        }
+        deferredUnmaps_.resize(write);
     }
 
     HRESULT AcquireCmdSlotLocked(CmdSlot*& out) noexcept
@@ -2137,6 +2137,9 @@ private:
                                     D3D12_TILE_MAPPING_FLAG_NONE);
                                 tileUnmapOps_ += static_cast<UINT64>(coords.size());
                                 emittedAnyGpuWork = true;
+                                for (size_t i = segStart; i < segEnd; ++i) {
+                                    unmaps[ops[i].index].emitted = true;
+                                }
                             }
                             segStart = segEnd;
                         }
@@ -2351,6 +2354,11 @@ private:
         }
         closing_ = true;
         const ULONGLONG started = ::GetTickCount64();
+        const auto remainingTime = [&]() noexcept -> DWORD {
+            if (timeoutMs == INFINITE) return INFINITE;
+            const ULONGLONG elapsed = ::GetTickCount64() - started;
+            return elapsed >= timeoutMs ? 0u : timeoutMs - static_cast<DWORD>(elapsed);
+        };
         // A replacement signal only retires work already emitted on this queue.
         // The publication failure stays latched even if this marker completes.
         HRESULT hr = uma_upload::DrainSubmittedTextureUploads(
@@ -2362,10 +2370,7 @@ private:
                 for (const auto& point : unmap.*fencePoints) {
                     if (FAILED(hr)) return;
                     if (!point.fence || !point.value) continue;
-                    const ULONGLONG elapsed = ::GetTickCount64() - started;
-                    const DWORD remaining = timeoutMs == INFINITE ? INFINITE :
-                        elapsed >= timeoutMs ? 0u : timeoutMs - static_cast<DWORD>(elapsed);
-                    hr = WaitForFenceProgress(point.fence.Get(), point.value, remaining, device_);
+                    hr = WaitForFenceProgress(point.fence.Get(), point.value, remainingTime(), device_);
                 }
             }
         };
@@ -2373,6 +2378,34 @@ private:
         waitForUnmaps(abandonedUnmaps_, &PendingTileUnmap::waitFences);
         waitForUnmaps(deferredUnmaps_, &DeferredTileUnmap::consumerFences);
 
+        if (SUCCEEDED(hr) && !shutdownUnmapsEmitted_) {
+            // These accepted retirements may have never entered the native queue.
+            // Submit only the remaining NULL mappings after their readers finish.
+            bool emittedUnmap = false;
+            const auto emitUnmap = [&](const auto& unmap) noexcept {
+                if (!unmap.resource || !unmap.tileCount) return;
+                const D3D12_TILED_RESOURCE_COORDINATE coord{unmap.startTile, 0u, 0u, 0u};
+                const D3D12_TILE_REGION_SIZE size{unmap.tileCount, FALSE, 0u, 0u, 0u};
+                constexpr auto flag = D3D12_TILE_RANGE_FLAG_NULL;
+                copyQueue_->UpdateTileMappings(
+                    unmap.resource.Get(), 1u, &coord, &size, nullptr,
+                    1u, &flag, nullptr, &unmap.tileCount, D3D12_TILE_MAPPING_FLAG_NONE);
+                emittedUnmap = true;
+                ++tileUnmapOps_;
+            };
+            for (const auto& unmap : abandonedUnmaps_) {
+                if (!unmap.emitted) emitUnmap(unmap);
+            }
+            for (const auto& unmap : pendingUnmaps_) emitUnmap(unmap);
+            for (const auto& unmap : deferredUnmaps_) emitUnmap(unmap);
+            shutdownUnmapsEmitted_ = true;
+            if (emittedUnmap) {
+                emittedFenceValue_ = nextFenceValue_++;
+                hr = uma_upload::DrainSubmittedTextureUploads(
+                    copyQueue_.Get(), copyFence_.Get(), device_, emittedFenceValue_,
+                    signaledFenceValue_, remainingTime(), &SignalCopyFence);
+            }
+        }
         if (FAILED(hr) && !uma_upload::TextureUploadDeviceRemoved(copyFence_.Get(), device_)) {
             return hr;
         }
@@ -2414,6 +2447,7 @@ private:
         shutdownKeepAlive_.reset();
         initialized_ = false;
         closing_ = false;
+        shutdownUnmapsEmitted_ = false;
         cmdSlotCursor_ = 0u;
         nextFenceValue_ = 1ull;
         emittedFenceValue_ = 0ull;
@@ -2424,12 +2458,14 @@ private:
     ID3D12Device* device_ = nullptr;
     std::atomic<bool> initialized_{false};
     bool closing_ = false;
+    bool shutdownUnmapsEmitted_ = false;
     mutable SRWLOCK stagingCopyLock_ = SRWLOCK_INIT;
     std::mutex queueMutex_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> copyQueue_;
     Microsoft::WRL::ComPtr<ID3D12Fence> copyFence_;
     std::unique_ptr<ShutdownKeepAlive> shutdownKeepAlive_;
     inline static thread_local HRESULT nextSignalFailureForTest_ = S_OK;
+    inline static thread_local bool failNextUnmapEnqueueForTest_ = false;
     UINT64 nextFenceValue_ = 1ull;
     UINT64 emittedFenceValue_ = 0ull;
     std::atomic<UINT64> signaledFenceValue_{0ull};
@@ -2640,7 +2676,7 @@ public:
         auto sb = std::shared_ptr<SparseBuffer>(new (std::nothrow) SparseBuffer(
             device, std::move(copyQueue), std::move(res),
             alignedTotal, chunkBytes, budgetPool, hwFallback));
-        if (!sb) {
+        if (!sb || (!hwFallback && !sb->unmapKeepAlive_)) {
             return nullptr;
         }
         return sb;
@@ -2651,6 +2687,14 @@ public:
         if (!pool_core::IsProcessShuttingDown() && !hwFallback_ && copyQueue_ && resource_) {
             // Queue NULL unmap for any remaining mapped chunks so TileLeases retire behind fence.
             static_cast<void>(UnmapIdleChunks(::GetTickCount64(), /*forceAllUnpinned=*/true));
+        }
+        if (unmapKeepAlive_ && mappedChunkCount_ != 0u &&
+            (pool_core::IsProcessShuttingDown() || SUCCEEDED(device_->GetDeviceRemovedReason()))) {
+            // No caller can retry final destruction. Preserve any unaccepted mapped
+            // leases and the reserved resource instead of returning live physical pages.
+            auto* const holds = unmapKeepAlive_.release();
+            holds->resource = std::move(resource_);
+            holds->chunks = std::move(chunks_);
         }
         pool_core::SafeReleaseComOnTeardown(resource_);
     }
@@ -2767,6 +2811,11 @@ public:
             for (size_t i = 0u; i < missing.size(); ++i) {
                 const size_t c = missing[i];
                 if (!chunks_[c].tiles) {
+                    if (!copyQueue_->QueueTileMap(
+                            resource_, static_cast<UINT>(c) * tilesPerChunk, acquired[i])) {
+                        RollbackPinsLocked(firstChunk, lastChunk);
+                        return false;
+                    }
                     chunks_[c].tiles = std::move(acquired[i]);
                     if (chunkMappedFlags_) {
                         chunkMappedFlags_[c].store(1u, std::memory_order_release);
@@ -2775,10 +2824,6 @@ public:
                     if (mappedChunkCount_ > peakMappedChunkCount_) {
                         peakMappedChunkCount_ = mappedChunkCount_;
                     }
-                    copyQueue_->QueueTileMap(
-                        resource_,
-                        static_cast<UINT>(c) * tilesPerChunk,
-                        chunks_[c].tiles);
                 } else {
                     try {
                         excessToDrop.push_back(std::move(acquired[i]));
@@ -2835,7 +2880,11 @@ public:
             if (!matured) {
                 continue;
             }
-            auto retiredTiles = std::move(ch.tiles);
+            if (!copyQueue_->QueueTileUnmap(
+                    resource_, static_cast<UINT>(c) * tilesPerChunk, tilesPerChunk, ch.tiles)) {
+                continue;
+            }
+            ch.tiles.reset();
             if (chunkMappedFlags_) {
                 chunkMappedFlags_[c].store(0u, std::memory_order_release);
             }
@@ -2845,11 +2894,6 @@ public:
             }
             ++totalChunksUnmapped_;
             unmappedBytes += chunkBytes_;
-            copyQueue_->QueueTileUnmap(
-                resource_,
-                static_cast<UINT>(c) * tilesPerChunk,
-                tilesPerChunk,
-                std::move(retiredTiles));
         }
         return unmappedBytes;
     }
@@ -2884,6 +2928,11 @@ private:
         std::shared_ptr<CardBufferHeapPool::TileLease> tiles;
     };
 
+    struct UnmapKeepAlive {
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        std::vector<ChunkState> chunks;
+    };
+
     SparseBuffer(
         ID3D12Device* device,
         std::shared_ptr<SparseCopyQueue> copyQueue,
@@ -2899,6 +2948,7 @@ private:
           chunkBytes_(chunkBytes),
           budgetPool_(budgetPool),
           hwFallback_(hwFallback),
+          unmapKeepAlive_(hwFallback ? nullptr : new (std::nothrow) UnmapKeepAlive),
           chunks_(static_cast<size_t>(totalBytes / chunkBytes)),
           chunkMappedFlags_(new (std::nothrow) std::atomic<uint8_t>[static_cast<size_t>(totalBytes / chunkBytes)])
     {
@@ -2911,8 +2961,13 @@ private:
 
     void RollbackPins(size_t firstChunk, size_t lastChunk) noexcept
     {
-        const ULONGLONG nowMs = ::GetTickCount64();
         std::lock_guard<std::mutex> lock(mutex_);
+        RollbackPinsLocked(firstChunk, lastChunk);
+    }
+
+    void RollbackPinsLocked(size_t firstChunk, size_t lastChunk) noexcept
+    {
+        const ULONGLONG nowMs = ::GetTickCount64();
         for (size_t c = firstChunk; c <= lastChunk; ++c) {
             if (chunks_[c].pinCount > 0u) {
                 --chunks_[c].pinCount;
@@ -2931,6 +2986,7 @@ private:
     CardBufferBudgetPool budgetPool_ = CardBufferBudgetPool::Geometry;
     bool hwFallback_ = false;
     mutable std::mutex mutex_;
+    std::unique_ptr<UnmapKeepAlive> unmapKeepAlive_;
     std::vector<ChunkState> chunks_;
     std::unique_ptr<std::atomic<uint8_t>[]> chunkMappedFlags_;
     UINT64 mappedChunkCount_ = 0ull;

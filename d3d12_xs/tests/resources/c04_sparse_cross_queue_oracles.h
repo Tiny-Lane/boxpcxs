@@ -8,6 +8,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -308,7 +309,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             ::CloseHandle(waitEv);
             return fail("C04 Oracle A FAILED: Unmap reordered ahead of Copy in single batch");
         }
-        copyQueue->QueueTileUnmap(reservedBuf, 1u, 1u, std::move(leaseShared));
+        copyQueue->QueueTileUnmap(reservedBuf, 1u, 1u, leaseShared);
         if (FAILED(copyQueue->FlushAndWaitCpu())) {
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
@@ -338,7 +339,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             ::CloseHandle(waitEv);
             return fail("C04 Oracle B stage A failed");
         }
-        copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, std::move(leaseA));
+        copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, leaseA);
         copyQueue->QueueTileMap(reservedBuf, 0u, leaseB);
         if (!stagePattern(0ull, kTileBytes, 0xBBBBBBBBu)) {
             copyQueue->Shutdown();
@@ -364,7 +365,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             ::CloseHandle(waitEv);
             return fail("C04 Oracle B readback mismatch (expected 0xBBBBBBBB)");
         }
-        copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, std::move(leaseB));
+        copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, leaseB);
         static_cast<void>(copyQueue->FlushAndWaitCpu());
     }
 
@@ -524,7 +525,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         s_provider.value.store(consumerFenceIdle, std::memory_order_release);
         SparseCopyQueueStats idleBefore{};
         copyQueue->AccumulateStats(idleBefore);
-        copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, std::move(leaseNew));
+        copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, leaseNew);
         copyQueue->PollAndFlushPending();
         SparseCopyQueueStats idleMid{};
         copyQueue->AccumulateStats(idleMid);
@@ -583,8 +584,11 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         }
         s_provider.value.store(++directFenceSeq, std::memory_order_release);
         std::weak_ptr<const CardBufferHeapPool::TileLease> oldTilesHold = oldTiles;
-        retireQueue.QueueTileUnmap(reservedBuf, 0u, 1u, std::move(oldTiles));
-        retireQueue.QueueTileMap(reservedBuf, 0u, newTiles);
+        if (!retireQueue.QueueTileUnmap(reservedBuf, 0u, 1u, oldTiles) ||
+            !retireQueue.QueueTileMap(reservedBuf, 0u, newTiles)) {
+            return failRetirement("C04 Oracle F failed to queue tile-only remap");
+        }
+        oldTiles.reset();
         constexpr HRESULT kFailedSignal = HRESULT_FROM_WIN32(ERROR_RETRY);
         SparseCopyQueue::FailNextSignalForTest(kFailedSignal);
         const HRESULT flushHr = retireQueue.FlushAndWaitCpu();
@@ -592,6 +596,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         SparseCopyQueueStats retirementStats{};
         retireQueue.AccumulateStats(retirementStats);
         if (flushHr != kFailedSignal || retireQueue.LatestSignaledFence() != beforeFailedSignal ||
+            retireQueue.EmittedFenceForRetirement() != beforeFailedSignal + 1ull ||
             retirementStats.copyBatchesSubmitted != 0ull || retirementStats.tileUnmapOps != 1ull ||
             oldTilesHold.expired()) {
             return failRetirement("C04 Oracle F failed to retain submitted tile-only work");
@@ -622,7 +627,10 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         }
         // The remapped tile still belongs to this test. Remove the mapping before
         // returning its lease to a pool used by the following GPU reads.
-        retireQueue.QueueTileUnmap(reservedBuf, 0u, 1u, std::move(newTiles));
+        if (!retireQueue.QueueTileUnmap(reservedBuf, 0u, 1u, newTiles)) {
+            return failRetirement("C04 Oracle F reopened queue rejected the test tile unmap");
+        }
+        newTiles.reset();
         if (FAILED(retireQueue.FlushAndWaitCpu()) || retireQueue.LatestSignaledFence() != 1ull ||
             FAILED(retireQueue.Shutdown())) {
             return failRetirement("C04 Oracle F reopened queue failed to unmap the test tile");
@@ -668,11 +676,93 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             ::CloseHandle(waitEv);
             return fail("C04 Oracle E readback or contiguous CopyBufferRegion coalescing failed");
         }
-        copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, std::move(leaseSat));
+        copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, leaseSat);
         static_cast<void>(copyQueue->FlushAndWaitCpu());
     }
 
-    // 7. P08 HWRT telemetry & lifecycle smoke check (zero crash on UI PresentX / alias unmap).
+    // 7. RES-01: failed unmap enqueue leaves the actual mapped lease with its SparseBuffer.
+    {
+        auto& tilePool = CardBufferHeapPool::Instance();
+        const UINT64 beforeLeases = tilePool.SnapshotStats(dev).tileLeasesActive;
+        auto sparse = SparseBuffer::Create(dev, kTileBytes, SparseBufferClass::Structures, D3D12_RESOURCE_FLAG_NONE);
+        ComPtr<ID3D12Resource> readback;
+        constexpr uint32_t kRetainedPattern = 0x04687ABCu;
+        const auto failUnmap = [&](const char* message) {
+            if (sparse) {
+                auto queue = sparse->CopyQueue();
+                if (queue->Initialize()) {
+                    sparse->UnpinRange(0ull, kTileBytes);
+                    static_cast<void>(sparse->UnmapIdleChunks(::GetTickCount64(), true));
+                    static_cast<void>(queue->FlushAndWaitCpu());
+                } else {
+                    static_cast<void>(queue->Shutdown());
+                }
+            }
+            copyQueue->Shutdown();
+            ::CloseHandle(waitEv);
+            return fail(message);
+        };
+        if (!sparse || sparse->IsHardwareFallback() || !sparse->PinRange(0ull, kTileBytes) ||
+            !makeReadback(kTileBytes, readback)) {
+            return failUnmap("RES-01 sparse backing/readback creation failed");
+        }
+        const auto queue = sparse->CopyQueue();
+        {
+            SparseCopyQueue::StagingWriteGuard write;
+            if (!queue->BeginStagedCopy(sparse->ResourceComPtr(), 0ull, kTileBytes, write)) {
+                return failUnmap("RES-01 sparse staging failed");
+            }
+            std::fill_n(reinterpret_cast<uint32_t*>(write.mappedPtr),
+                        kTileBytes / sizeof(uint32_t), kRetainedPattern);
+        }
+        if (FAILED(queue->FlushAndWaitCpu()) || FAILED(queue->Shutdown())) {
+            return failUnmap("RES-01 failed to complete seeded mapping or close the copy queue");
+        }
+        sparse->UnpinRange(0ull, kTileBytes);
+        const auto retainsMapping = [&]() {
+            return sparse->IsRangeFullyMapped(0ull, kTileBytes) &&
+                sparse->TotalChunksUnmapped() == 0ull &&
+                tilePool.SnapshotStats(dev).tileLeasesActive == beforeLeases + 1ull;
+        };
+        if (sparse->UnmapIdleChunks(::GetTickCount64(), true) != 0ull || !retainsMapping() ||
+            !queue->Initialize()) {
+            return failUnmap("RES-01 closed queue released a still-mapped tile");
+        }
+
+        // Fail the pending-op insertion after creating its ownership record.
+        SparseCopyQueue::FailNextUnmapEnqueueForTest();
+        if (sparse->UnmapIdleChunks(::GetTickCount64(), true) != 0ull || !retainsMapping() ||
+            FAILED(queue->FlushAndWaitCpu()) || queue->LatestSignaledFence() != 0ull ||
+            !submitDirectCopy(sparse->Resource(), 0ull, readback.Get(), kTileBytes, ++directFenceSeq, false, 0ull) ||
+            !waitFence(directFence.Get(), directFenceSeq) ||
+            !verifyReadbackDword(readback.Get(), kTileBytes, kRetainedPattern)) {
+            return failUnmap("RES-01 failed unmap enqueue lost bytes, mapped state, or lease accounting");
+        }
+
+        SparseCopyQueueStats unmapBefore{};
+        queue->AccumulateStats(unmapBefore);
+        if (sparse->UnmapIdleChunks(::GetTickCount64(), true) != kTileBytes ||
+            sparse->IsRangeFullyMapped(0ull, kTileBytes) || sparse->TotalChunksUnmapped() != 1ull ||
+            tilePool.SnapshotStats(dev).tileLeasesActive != beforeLeases + 1ull) {
+            return failUnmap("RES-01 accepted unmap failed to transfer ownership of the physical tile");
+        }
+        SparseCopyQueue::FailNextSignalForTest(E_FAIL);
+        const HRESULT closeHr = queue->Shutdown();
+        SparseCopyQueue::FailNextSignalForTest(S_OK);
+        if (closeHr != E_FAIL || queue->EmittedFenceForRetirement() != 1ull || queue->LatestSignaledFence() != 0ull ||
+            tilePool.SnapshotStats(dev).tileLeasesActive != beforeLeases + 1ull ||
+            FAILED(queue->Shutdown()) || tilePool.SnapshotStats(dev).tileLeasesActive != beforeLeases ||
+            !queue->Initialize()) {
+            return failUnmap("RES-01 shutdown failed to retain the tile until its native NULL mapping completed");
+        }
+        SparseCopyQueueStats unmapAfter{};
+        queue->AccumulateStats(unmapAfter);
+        if (unmapAfter.tileUnmapOps != unmapBefore.tileUnmapOps + 1ull) {
+            return failUnmap("RES-01 shutdown did not emit exactly one native NULL mapping");
+        }
+    }
+
+    // 8. P08 HWRT telemetry & lifecycle smoke check (zero crash on UI PresentX / alias unmap).
     {
         pc_compat::hwrt::NotifyHwRtFramePresented(1ull);
         pc_compat::hwrt::NotifyHwRtRangeUnmapped(0x100000000ull, 65536ull);

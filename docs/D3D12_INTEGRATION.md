@@ -251,6 +251,22 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
 
 ## Resource synchronization and indirect dispatch
 
+### Sparse Copy retirement
+
+A CPU Sparse Copy flush reports the result of waiting on the last native
+submission. A timeout leaves pending work or its submitted fence available for
+retry. Once partial submission fails, consumer publication stays failed. The
+queue and static geometry retirement use the emitted tail, which includes
+native waits and tile-only mappings. If the original Signal failed, teardown
+can submit a marker on the same queue and retire references after completion.
+
+A SparseBuffer keeps its chunk mapped and its lease charged until the queue
+accepts ownership of the NULL mapping. Unmap enqueue is transactional across
+the operation and ownership records. Teardown drains accepted unmaps after
+their consumer fences and retains resources and leases while completion is
+pending. A final owner with unresolved GPU references retains them for the
+process lifetime. [Sparse queue and buffer](../d3d12_xs/memory/scarlett_sparse_buffer_pool.h) · [GPU regression](../d3d12_xs/tests/resources/c04_sparse_cross_queue_oracles.h)
+
 ### Buffer projections
 
 For a registered title window, the native offset is the projection's origin plus the requested offset from the title base. The remaining range ends at the earlier of the logical window end and the native resource end. An explicit projection still has its own logical extent when its origin is zero. Root and IA access validate the resolved GPU address. Where the translated shader uses a bounded table, its descriptor uses the logical length. A direct root descriptor carries the GPU virtual address, so native hardware bounds cannot be inferred from that root parameter. [Registry](../d3d12_xs/scarlett_resource_registry.h) · [Microsoft root descriptors](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature)
