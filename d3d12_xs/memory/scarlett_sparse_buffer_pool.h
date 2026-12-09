@@ -1283,20 +1283,12 @@ inline CardBufferHeapPool::TileLease::~TileLease() noexcept
 }
 
 struct SparseCopyQueueStats {
-    UINT64 tileMapOps = 0ull;
     UINT64 tileUnmapOps = 0ull;
     UINT64 copyBatchesSubmitted = 0ull;
-    UINT64 copyOpsSubmitted = 0ull;
-    UINT64 copyBytesSubmitted = 0ull;
     UINT64 uploadRingBytes = 0ull;
-    UINT64 ownedUploadsCreated = 0ull;
-    UINT64 cpuRingStalls = 0ull;
-    UINT64 deferredUnmapsQueued = 0ull;
-    UINT64 deferredUnmapsPromoted = 0ull;
     UINT64 deferredUnmapsPending = 0ull;
     UINT64 immediateRemapConsumerWaits = 0ull;
     UINT64 coalescedCopyOps = 0ull;
-    UINT64 coalescedTileMapRegions = 0ull;
 };
 
 // Shared per-device D3D12_COMMAND_LIST_TYPE_COPY queue executing chronologically
@@ -1459,7 +1451,6 @@ public:
                         pendingUnmaps_.push_back(std::move(promoted));
                         pendingOps_.push_back(PendingOp{PendingOp::Kind::TileUnmap, unmapIdx});
                         publication_.MarkOutstandingLocked();
-                        ++deferredUnmapsPromoted_;
                     } else {
                         if (wp != i) {
                             deferredUnmaps_[wp] = std::move(def);
@@ -1505,7 +1496,6 @@ public:
             } else {
                 deferredUnmaps_.push_back(DeferredTileUnmap{
                     std::move(resource), std::move(retiredTiles), startTile, tileCount, std::move(consumerFences)});
-                ++deferredUnmapsQueued_;
             }
         } catch (...) {
         }
@@ -1573,7 +1563,6 @@ public:
                         dstResource, dstOffset, ownBuf, 0ull, copyBytes, 0ull});
                     pendingOwnedUploads_.push_back(ownBuf);
                     pendingOps_.push_back(PendingOp{PendingOp::Kind::Copy, copyIdx});
-                    ++ownedUploadsCreated_;
                     publication_.MarkOutstandingLocked();
                     lastUploadActivityMs_ = ::GetTickCount64();
                 } catch (...) {
@@ -1652,7 +1641,6 @@ public:
                     while ((writtenMonotonic_ - retiredMonotonic_) + need > kUploadRingBytes &&
                            !inFlightBatches_.empty()) {
                         const UINT64 waitFence = inFlightBatches_.front().fenceValue;
-                        ++cpuRingStalls_;
                         WaitForFenceLocked(waitFence);
                         ReclaimCompletedLocked();
                     }
@@ -1764,20 +1752,12 @@ public:
     void AccumulateStats(SparseCopyQueueStats& out) noexcept
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
-        out.tileMapOps += tileMapOps_;
         out.tileUnmapOps += tileUnmapOps_;
         out.copyBatchesSubmitted += copyBatchesSubmitted_;
-        out.copyOpsSubmitted += copyOpsSubmitted_;
-        out.copyBytesSubmitted += copyBytesSubmitted_;
         out.uploadRingBytes += uploadRing_ ? kUploadRingBytes : 0ull;
-        out.ownedUploadsCreated += ownedUploadsCreated_;
-        out.cpuRingStalls += cpuRingStalls_;
-        out.deferredUnmapsQueued += deferredUnmapsQueued_;
-        out.deferredUnmapsPromoted += deferredUnmapsPromoted_;
         out.deferredUnmapsPending += static_cast<UINT64>(deferredUnmaps_.size());
         out.immediateRemapConsumerWaits += immediateRemapConsumerWaits_;
         out.coalescedCopyOps += coalescedCopyOps_;
-        out.coalescedTileMapRegions += coalescedTileMapRegions_;
     }
 
     void Shutdown() noexcept
@@ -1943,7 +1923,6 @@ private:
                     pendingUnmaps_.push_back(PendingTileUnmap{
                         std::move(def.resource), std::move(def.retiredTiles), def.startTile, def.tileCount, {}});
                     pendingOps_.push_back(PendingOp{PendingOp::Kind::TileUnmap, unmapIdx});
-                    ++deferredUnmapsPromoted_;
                     promotedAny = true;
                 } catch (...) {
                     if (wp != i) {
@@ -2097,7 +2076,6 @@ private:
                                     (coords.back().X + counts.back() == op.startTile)) {
                                     counts.back() += op.tileCount;
                                     sizes.back().NumTiles += op.tileCount;
-                                    ++coalescedTileMapRegions_;
                                 } else {
                                     coords.push_back(D3D12_TILED_RESOURCE_COORDINATE{op.startTile, 0u, 0u, 0u});
                                     sizes.push_back(D3D12_TILE_REGION_SIZE{op.tileCount, FALSE, 0u, 0u, 0u});
@@ -2171,7 +2149,6 @@ private:
                                     (heapOffsets.back() + counts.back() == heapTile)) {
                                     counts.back() += tc;
                                     sizes.back().NumTiles += tc;
-                                    ++coalescedTileMapRegions_;
                                 } else {
                                     coords.push_back(D3D12_TILED_RESOURCE_COORDINATE{op.startTile, 0u, 0u, 0u});
                                     sizes.push_back(D3D12_TILE_REGION_SIZE{tc, FALSE, 0u, 0u, 0u});
@@ -2195,7 +2172,6 @@ private:
                                     heapOffsets.data(),
                                     counts.data(),
                                     D3D12_TILE_MAPPING_FLAG_NONE);
-                                tileMapOps_ += static_cast<UINT64>(coords.size());
                                 emittedAnyGpuWork = true;
                             }
                             segStart = segEnd;
@@ -2214,7 +2190,6 @@ private:
                         subHr = slot.list->Reset(slot.alloc.Get(), nullptr);
                     }
                     if (SUCCEEDED(subHr)) {
-                        UINT64 batchBytes = 0ull;
                         UINT64 recordedOps = 0ull;
                         ID3D12Resource* coalescedDst = nullptr;
                         ID3D12Resource* coalescedSrc = nullptr;
@@ -2232,7 +2207,6 @@ private:
                                     coalescedSrc,
                                     coalescedSrcOff,
                                     coalescedBytes);
-                                batchBytes += coalescedBytes;
                                 ++recordedOps;
                                 coalescedDst = nullptr;
                                 coalescedSrc = nullptr;
@@ -2281,8 +2255,6 @@ private:
                             ID3D12CommandList* const lists[1]{slot.list.Get()};
                             copyQueue_->ExecuteCommandLists(1u, lists);
                             ++copyBatchesSubmitted_;
-                            copyOpsSubmitted_ += recordedOps;
-                            copyBytesSubmitted_ += batchBytes;
                             usedCmdListInSubBatch = true;
                             emittedAnyGpuWork = true;
                         }
@@ -2414,18 +2386,10 @@ private:
     std::vector<DeferredTileUnmap> deferredUnmaps_;
     std::vector<PendingCopy> pendingCopies_;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> pendingOwnedUploads_;
-    UINT64 tileMapOps_ = 0ull;
     UINT64 tileUnmapOps_ = 0ull;
     UINT64 copyBatchesSubmitted_ = 0ull;
-    UINT64 copyOpsSubmitted_ = 0ull;
-    UINT64 copyBytesSubmitted_ = 0ull;
-    UINT64 ownedUploadsCreated_ = 0ull;
-    UINT64 cpuRingStalls_ = 0ull;
-    UINT64 deferredUnmapsQueued_ = 0ull;
-    UINT64 deferredUnmapsPromoted_ = 0ull;
     UINT64 immediateRemapConsumerWaits_ = 0ull;
     UINT64 coalescedCopyOps_ = 0ull;
-    UINT64 coalescedTileMapRegions_ = 0ull;
 };
 
 // Process-wide per-device registry for SparseCopyQueue wired into UmaAuxiliaryQueueWaitRegistry.
