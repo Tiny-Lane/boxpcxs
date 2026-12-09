@@ -2961,7 +2961,7 @@ test_runner::CaseResult TestAliasPoolSameVaReservationRebuildGpu(const test_runn
         if (!ok) return false;
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-        b.Flags = D3D12_RESOURCE_FLAG_NONE;
+        b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
         b.Aliasing.pResourceBefore = nullptr;
         b.Aliasing.pResourceAfter = placed;
         cmd->ResourceBarrier(1u, &b);

@@ -395,6 +395,18 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 - **只读邻页**：旧生产基线和清理候选[同样复现](../../../vicebox/runner/build/dot_boxpcxs_cleanup_20261209_124159/protected-neighbor-baseline.log)差分读回报告成功、fence 到点，却没有更新可写前缀。最外层对整段做只读预检，早于对实际 GPU 字节差分的检查。单独修复 `be6b1d8` 仅改变确切差分写回的只读邻页预检；[GPU 定向回归](../../../vicebox/runner/build/dot_boxpcxs_cleanup_20261209_124159/protected-neighbor-final.log)既验证前缀成功写回及只读邻页不变，又验证 GPU 确实写到只读邻页时整次拒绝且不发布 fence。旧的 XMem ABA 测试缺少真实 before/after 数据，用原工作区的五行夹具补齐后 Page Directory 24/24；不改其断言。
 - **最终门禁**：[严格 CPU/GPU/XMem/GDK SDK](../../../vicebox/runner/build/dot_boxpcxs_cleanup_20261209_124159/strict-final.log) 278/278（14 个套件，0 跳过）；DLL `0CFA81262400D186D61ADD681A1A58E9AAF0727A2777D41EC8F993661C059CC9`。上述 Voxel 实测用的是只读邻页修复前的清理候选；最终 DLL 只跑严格门禁和定向 GPU 回归，未重复执行 Voxel 或启动 GTA6。未覆盖原工作区并行的 C06 改动；无部署、无推送。
 
+### 2026-12-09（北京时间）：审计简单项并行修复一批
+
+- R5：RGB9E5 不受支持时优先 FP16 替代，R11G11B10 次之，两者均不满足时保留 FP16 末位回退。MSAAQ：资源描述与 PSO 采样质量在采样数未被钳制时保留请求等级，钳制时归零，两端一致。
+- P10：scRGB 解码/编码与单平面直通改用保留符号的清洗（仅处理 NaN 与无穷值），非负定义域路径不变。P11b：SDR 回退仅在 `SetColorSpace1` 成功时更新已应用状态与请求缓存，失败保留原状态供重试。
+- C06-Lease：提交快路改读录制自身捕获的租约（新增只读谓词），不再以当前 backing 猜测。H04c：`PlacedPoolHeap::Free` 仅在空洞实际记入可重用区间后才扣减已用字节与流式账。
+- BundleOM：`ExecuteBundle` 恢复跟踪纹理时保留当前绑定的输出附件。PROBE-CloseFrameSelect：旧附件分支增加帧一致条件。L7：谓词开启时仍录制孪生拷贝但不写入清洁日志，清谓词后首笔绘制必重录。
+- PSO-StaticOrder：持久键后缀由固定 `_ss` 改为 `_ss` 加 16 位顺序摘要（按根顺序对采样器词与 primed 位置计算），旧键形式继续识别并成为安全未命中。R9：非索引 QUADLIST 改走合成索引（保留重复顶点身份），删除顶点缓冲展开路径。
+- OBS-Vram：预算快照增加本设备 `gpuUploadHeapSupported` 字段，遥测改读快照。OBS-GpuTimestamp：时长改在记录时按产生队列频率换算为纳秒累加，零频样本忽略；活动池改查本设备队列频率。
+- HWRT：`DestroyDeviceFastState` 在原生设备释放块中增加 HWRT 释放调用。间接日志解析：v2 的 64/65 不再猜测，新增 `--v2-schema`（默认 unknown 计入歧义计数）并扩展自检。
+- 验证：`d3d12_xs` DLL 以 8 任务构建通过；定向用例通过：`static_sampler_and_key_determinism`（含新增摘要断言）、`fingerprint_and_key_parity`、`placed_heap_candidate_order_cpu`（H15 补运行证据）、`gpu_hdr_alias`、`scarlett_debug_layer`、`alias-twin-last-owner-unlink`、`packed_hdr` 全部、`page_directory_refresh` 24/24、`physical_layout_submission`、placement_policy 14/15；Python 解析器自检通过。完整 quick 门禁被两处与本批无关的既有问题阻塞：其他代理测试头文件引用的信号失败注入标识未声明，以及 `alias_pool_same_va_aba_gpu` 在基线代码上同样为 6 项检查失败（已临时保存本批修改在基线复测确认）。BundleOM 输出继承像素、R9 四边形像素与双 wrapper 共设备 HWRT 释放尚无独立 GPU 对照，不据此宣称画面验收。
+- 暂缓（范围过大）：Q5 统一有序发布、Q7 视图侧区间退休、Occlusion 分段、C04 残余状态机、C06-TexState、L6、R4、HWRT Compaction、OBS-BarrierTrace、P14 系统白参考接入，以及冗余审计的 R06 与 S/D 测试重组。C03-PredLatch 因锁存语义未证且跳过镜像会使回读过期，暂缓。
+
 ## 2. 正确性任务（先于激进性能改动）
 
 | ID / 优先级 | 修改范围与参考 | 实施和验收 |

@@ -59,7 +59,7 @@ def merge_candidate(previous, current):
     )
 
 
-def analyze(rows, resource=None, legacy_mesh_events=True):
+def analyze(rows, resource=None, legacy_mesh_events=True, count_ambiguous_64_65=False):
     latest = {}
     list_writers = {}
     opaque = {}
@@ -99,6 +99,10 @@ def analyze(rows, resource=None, legacy_mesh_events=True):
             # If even the final remainder holds a largest record, it could
             # not have been rejected by the cumulative cap in this recording.
             stats["gpu_limited_samples_near_budget"] += bool(limited and cost > LIST_BUDGET - MAX_RECORD_COST)
+        elif kind in (MESH_PROBE, MESH_SAMPLE) and count_ambiguous_64_65 and not legacy_mesh_events:
+            # v2 ring without a trusted writer schema: kinds 64/65 may be
+            # legacy Mesh events or modern UmaUpload events. Never guess.
+            stats["ambiguous_v2_kind64_65_events"] += 1
         elif kind == INDIRECT_MESH_PROBE or (kind == MESH_PROBE and legacy_mesh_events):
             mesh_probes[list_key] = list_writers.get(a[:3])
         elif kind == INDIRECT_MESH_SAMPLE or (kind == MESH_SAMPLE and legacy_mesh_events):
@@ -359,6 +363,20 @@ def self_test():
     ]
     modern, _, _ = analyze(modern_rows, legacy_mesh_events=False)
     assert modern["gpu_mesh_samples"] == modern["gpu_mesh_samples_without_matching_probe"] == 1
+    # v2 unknown schema: bare 64/65 rows are ambiguous, never Mesh; the same
+    # rows under an explicit legacy schema keep the historical interpretation.
+    bare_rows = [
+        (1, MESH_PROBE, (1, 2, 0x55, 16, 0x19000, 4, 0)),
+        (2, MESH_SAMPLE, (1, 2, 13, 27, 7 | (7 << 32), 1, 1)),
+    ]
+    ambiguous, _, _ = analyze(bare_rows, legacy_mesh_events=False, count_ambiguous_64_65=True)
+    assert ambiguous["gpu_mesh_samples"] == 0
+    assert ambiguous["ambiguous_v2_kind64_65_events"] == 2
+    legacy_rows, _, _ = analyze(bare_rows, legacy_mesh_events=True)
+    assert legacy_rows["gpu_mesh_samples"] == 1
+    assert legacy_rows["ambiguous_v2_kind64_65_events"] == 0
+    modern_ambiguous, _, _ = analyze(modern_rows, legacy_mesh_events=False, count_ambiguous_64_65=True)
+    assert modern_ambiguous["ambiguous_v2_kind64_65_events"] == 0
     mesh_rows = [
         (1, MESH_INPUT_USER_DATA, (1, 4, 5, (60 << 32) | 32, (9 << 32) | 0x10000480, 0xf0000, 2)),
         (2, MESH_INPUT_TITLE_DESCRIPTOR, (1, 4, (2 << 32) | 5, 0xa, 0xb, 0xc, 0xd)),
@@ -379,6 +397,10 @@ def main():
     parser.add_argument("--recording", type=recording_key,
                         help="restrict frame output to NATIVE_ADDRESS/GENERATION")
     parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--v2-schema", choices=("unknown", "legacy-mesh", "modern-uma"),
+                        default="unknown",
+                        help="meaning of v2 kinds 64/65 when the writer build is not "
+                             "trusted; unknown never interprets them as Mesh")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -391,9 +413,25 @@ def main():
     data = args.ring.read_bytes()
     rows = list(entries(data))
     _, _, version, _ = HEADER.unpack_from(data)
-    modern_events = (66, 67, CAPTURE_LIST_SUBMIT, INDIRECT_MESH_PROBE, INDIRECT_MESH_SAMPLE)
-    legacy_mesh_events = version == 2 and not any(kind in modern_events for _, kind, _ in rows)
-    stats, consumers, pending = analyze(rows, args.resource, legacy_mesh_events)
+    # Kinds 66/67 (UMA copyback markers) and 69/70 (modern Mesh) only exist in
+    # the modern writer, so their presence settles the v2 meaning of 64/65 as
+    # UMA. Without them (or a trusted --v2-schema) 64/65 stays ambiguous.
+    modern_events = (66, 67, INDIRECT_MESH_PROBE, INDIRECT_MESH_SAMPLE)
+    has_modern = any(kind in modern_events for _, kind, _ in rows)
+    if args.v2_schema == "legacy-mesh":
+        legacy_mesh_events = version == 2
+        count_ambiguous = False
+    elif args.v2_schema == "modern-uma":
+        legacy_mesh_events = False
+        count_ambiguous = False
+    else:
+        legacy_mesh_events = False
+        count_ambiguous = version == 2 and not has_modern
+    stats, consumers, pending = analyze(
+        rows, args.resource, legacy_mesh_events, count_ambiguous)
+    if count_ambiguous and stats["ambiguous_v2_kind64_65_events"]:
+        print("warning: v2 kinds 64/65 counted as ambiguous (legacy Mesh vs modern "
+              "UMA); pass --v2-schema with the trusted writer build to interpret")
     for key, value in sorted(stats.items()):
         print(f"{key}: {value}")
     if args.frame_token is not None:
