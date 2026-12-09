@@ -269,80 +269,55 @@ int TestPhysicalBudgetStreamedAccountingCpu()
 {
     using namespace pc_compat::physical_budget;
 
-    // 1. H04 implicit reconciliation: whole placed texture heap tagged via
-    //    TagStreamedSubHeap (streamedHeapTotal_) + logical SRV texture bytes
-    //    recorded via RecordSrvTextureAlloc/Free (Pool::Streamed/Card) must
-    //    never double-count placed bytes as both Streamed usage and free heap space.
+    // The allocator spans, not the mixed logical SRV registrations, determine
+    // reusable heap slack. The legacy class/total estimate remains separate.
     {
         PhysicalMemoryAccount acct{};
+        constexpr auto pool = PhysicalMemoryPool::Streamed;
+        constexpr auto card = PhysicalMemoryPlace::Card;
         acct.RecordStreamedHeapAlloc(64ull * kMiB);
-        acct.AddPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 40ull * kMiB);
+        acct.ReserveStreamedHeapSpan(40ull * kMiB);
+        acct.AddPoolBytes(pool, card, 40ull * kMiB);
 
-        const PhysicalMemorySnapshot s1 = acct.Snapshot();
-        CHECK(s1.streamedHeapTotalBytes == 64ull * kMiB);
-        CHECK(s1.streamedHeapTakenBytes == 40ull * kMiB);
-        CHECK(s1.streamedHeapFreeBytes == 24ull * kMiB);
-        CHECK(s1.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == 40ull * kMiB);
-        CHECK(s1.TotalBytes(PhysicalMemoryPlace::Card) == 64ull * kMiB);
+        const PhysicalMemorySnapshot placed = acct.Snapshot();
+        CHECK(placed.streamedHeapTotalBytes == 64ull * kMiB);
+        CHECK(placed.streamedHeapTakenBytes == 40ull * kMiB);
+        CHECK(placed.streamedHeapFreeBytes == 24ull * kMiB);
+        CHECK(placed.PoolBytes(pool, card) == 40ull * kMiB);
+        CHECK(placed.TotalBytes(card) == 64ull * kMiB);
+        const ResourceClassBreakdown c = placed.ComputeCardClassBreakdown(placed.TotalBytes(card));
+        CHECK(c.titleDemandBytes == 40ull * kMiB);
+        CHECK(c.cacheBytes == 24ull * kMiB);
+        CHECK(c.placeableBytes == 0ull);
+        CHECK(c.requiredBytes == 0ull);
+        CHECK(c.unattributedCardBytes == 0ull);
 
-        const ResourceClassBreakdown c1 =
-            s1.ComputeCardClassBreakdown(s1.TotalBytes(PhysicalMemoryPlace::Card));
-        CHECK(c1.titleDemandBytes == 40ull * kMiB);
-        CHECK(c1.cacheBytes == 24ull * kMiB);
-        CHECK(c1.placeableBytes == 0ull);
-        CHECK(c1.requiredBytes == 0ull);
-        CHECK(c1.unattributedCardBytes == 0ull);
+        acct.AddPoolBytes(pool, card, 80ull * kMiB); // independent committed storage
+        const PhysicalMemorySnapshot mixed = acct.Snapshot();
+        CHECK(mixed.PoolBytes(pool, card) == 120ull * kMiB);
+        CHECK(mixed.streamedHeapTakenBytes == 40ull * kMiB);
+        CHECK(mixed.streamedHeapFreeBytes == 24ull * kMiB);
+        // This aggregate estimate is not a native committed lifetime ledger.
+        CHECK(mixed.TotalBytes(card) == 120ull * kMiB);
 
-        // Standalone committed overflow past placed-heap capacity never underflows free space.
-        acct.AddPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 36ull * kMiB);
-        const PhysicalMemorySnapshot s2 = acct.Snapshot();
-        CHECK(s2.streamedHeapTakenBytes == 64ull * kMiB);
-        CHECK(s2.streamedHeapFreeBytes == 0ull);
-        CHECK(s2.TotalBytes(PhysicalMemoryPlace::Card) == 76ull * kMiB);
+        acct.SubPoolBytes(pool, card, 120ull * kMiB);
+        const PhysicalMemorySnapshot unbound = acct.Snapshot();
+        CHECK(unbound.streamedHeapTakenBytes == 40ull * kMiB);
+        CHECK(unbound.streamedHeapFreeBytes == 24ull * kMiB);
+        CHECK(unbound.TotalBytes(card) == 64ull * kMiB);
 
-        // Symmetric free + OOM/underflow saturation back to exact zero.
-        acct.SubPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 76ull * kMiB);
-        const PhysicalMemorySnapshot s3 = acct.Snapshot();
-        CHECK(s3.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == 0ull);
-        CHECK(s3.streamedHeapTakenBytes == 0ull);
-        CHECK(s3.streamedHeapFreeBytes == 64ull * kMiB);
-        CHECK(s3.TotalBytes(PhysicalMemoryPlace::Card) == 64ull * kMiB);
-
+        acct.ReleaseStreamedHeapSpan(40ull * kMiB);
+        const PhysicalMemorySnapshot spare = acct.Snapshot();
+        CHECK(spare.streamedHeapTakenBytes == 0ull);
+        CHECK(spare.streamedHeapFreeBytes == 64ull * kMiB);
         acct.RecordStreamedHeapFree(64ull * kMiB);
-        acct.SubPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 16ull * kMiB);
-        acct.RecordStreamedHeapFree(16ull * kMiB);
-        const PhysicalMemorySnapshot s4 = acct.Snapshot();
-        CHECK(s4.streamedHeapTotalBytes == 0ull);
-        CHECK(s4.streamedHeapFreeBytes == 0ull);
-        CHECK(s4.TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
+        const PhysicalMemorySnapshot gone = acct.Snapshot();
+        CHECK(gone.streamedHeapTotalBytes == 0ull);
+        CHECK(gone.streamedHeapFreeBytes == 0ull);
+        CHECK(gone.TotalBytes(card) == 0ull);
     }
 
-    // 2. H04 explicit piece tracking: mixed placed pieces (RecordStreamedPieceAlloc)
-    //    and standalone committed textures (AddPoolBytes) keep exact heap-free bytes
-    //    and exact total physical Card usage (64 MiB heap + 10 MiB standalone = 74 MiB).
-    {
-        PhysicalMemoryAccount acct{};
-        acct.RecordStreamedHeapAlloc(64ull * kMiB);
-        acct.RecordStreamedPieceAlloc(40ull * kMiB);
-        acct.AddPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 10ull * kMiB);
-
-        const PhysicalMemorySnapshot s1 = acct.Snapshot();
-        CHECK(s1.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == 50ull * kMiB);
-        CHECK(s1.streamedHeapTakenBytes == 40ull * kMiB);
-        CHECK(s1.streamedHeapFreeBytes == 24ull * kMiB);
-        CHECK(s1.TotalBytes(PhysicalMemoryPlace::Card) == 74ull * kMiB);
-
-        acct.RecordStreamedPieceFree(40ull * kMiB);
-        acct.SubPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 10ull * kMiB);
-        acct.RecordStreamedHeapFree(64ull * kMiB);
-        const PhysicalMemorySnapshot s2 = acct.Snapshot();
-        CHECK(s2.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == 0ull);
-        CHECK(s2.streamedHeapTakenBytes == 0ull);
-        CHECK(s2.streamedHeapFreeBytes == 0ull);
-        CHECK(s2.TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
-    }
-
-    // 3. Kept-cache classification clamps strictly to Pool::Streamed/Card so Geometry
+    // Kept-cache classification clamps strictly to Pool::Streamed/Card so Geometry
     //    TitleDemand bytes are never misclassified as reclaimable Cache.
     {
         PhysicalMemoryAccount acct{};

@@ -5279,11 +5279,112 @@ bool RunUmaTextureGpuOwnedProtectionOracle(ID3D12Device& device)
     return true;
 }
 
+// H04a: ordinary native 64 KiB placement and committed storage have independent
+// lifetimes. Inject figures only into the budget; no commands or OS pressure.
+bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
+    using physical_budget::PhysicalMemoryPlace;
+    using physical_budget::PhysicalMemoryPool;
+    auto& pool = srv_backing::PlacedUmaTextureHeapPool::Instance();
+    const auto prior = ScarlettVramBudget::GetPrimaryInstance();
+    UINT64 sampledUsage = 0ull;
+    const auto budget = std::make_shared<ScarlettVramBudget>();
+    const auto changedPrimary = std::make_shared<ScarlettVramBudget>();
+    CHECK(budget->Account() && changedPrimary->Account());
+    ScarlettVramBudget::AdapterMemoryConfig config{};
+    config.memoryProvider = {
+        +[](void* ctx, bool, ScarlettVramBudget::DxgiVideoMemorySample& sample) noexcept {
+            sample.localValid = true;
+            sample.localBudgetBytes = 8ull * ScarlettVramBudget::kGiB;
+            sample.localUsageBytes = *static_cast<const UINT64*>(ctx);
+            return true;
+        },
+        &sampledUsage};
+    budget->Initialize(config);
+    ScarlettVramBudget::SetPrimaryInstance(budget);
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        budget->RegisterReclaimCallback(nullptr, nullptr);
+        pool.ReleaseForDevice(&device);
+        ScarlettVramBudget::SetPrimaryInstance(prior);
+    });
+
+    auto desc = test_fixtures::Texture2DDesc(16ull, 16u, DXGI_FORMAT_R8G8B8A8_UNORM);
+    desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    const auto allocation = device.GetResourceAllocationInfo(0u, 1u, &desc);
+    CHECK(allocation.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    CHECK(allocation.SizeInBytes != 0ull && allocation.SizeInBytes != UINT64_MAX);
+    ComPtr<ID3D12Resource> placed;
+    UINT64 span = 0ull;
+    CHECK(pool.TryCreatePlacedTexture(&device, desc, placed, &allocation, nullptr, &span) == S_OK);
+    CHECK(placed && span == allocation.SizeInBytes);
+    const auto placedAccount = budget->SnapshotPhysicalAccount();
+    CHECK(placedAccount.streamedHeapTotalBytes == srv_backing::kPlacedUmaPoolHeapBytes);
+    CHECK(placedAccount.streamedHeapTakenBytes == span);
+    CHECK(placedAccount.streamedHeapFreeBytes == pool.LiveHeapFreeBytes());
+
+    const D3D12_HEAP_PROPERTIES heap{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    ComPtr<ID3D12Resource> committed;
+    CHECK(SUCCEEDED(device.CreateCommittedResource(
+        &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(committed.GetAddressOf()))));
+    CHECK(committed);
+    // Feed the resolver's existing logical registration, not a second physical
+    // placed lease. The independent committed texture must not consume heap slack.
+    const auto committedDesc = committed->GetDesc();
+    const UINT64 committedBytes = device.GetResourceAllocationInfo(0u, 1u, &committedDesc).SizeInBytes;
+    CHECK(committedBytes == allocation.SizeInBytes);
+    budget->RecordSrvTextureAlloc(span);
+    budget->RecordSrvTextureAlloc(committedBytes);
+    const auto mixed = budget->SnapshotPhysicalAccount();
+    CHECK(mixed.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == span + committedBytes);
+    CHECK(mixed.streamedHeapTakenBytes == span &&
+          mixed.streamedHeapFreeBytes == placedAccount.streamedHeapFreeBytes);
+
+    const auto figures = budget->QueryCardFigures();
+    CHECK(figures.valid && figures.TargetBytes() >= figures.ReserveBytes());
+    CHECK(mixed.streamedHeapFreeBytes + committedBytes <= figures.ReserveBytes());
+    sampledUsage = figures.TargetBytes() - figures.ReserveBytes() + mixed.streamedHeapFreeBytes;
+    unsigned reclaims = 0u;
+    budget->RegisterReclaimCallback(
+        +[](void* ctx, UINT64, bool) noexcept { ++*static_cast<unsigned*>(ctx); }, &reclaims);
+    budget->SetKeptCacheBytes(committedBytes);
+    CHECK(budget->RefreshMemoryInfo(true));
+    CHECK(budget->QueryCardFigures().CacheReclaimAskBytes() == mixed.streamedHeapFreeBytes);
+    CHECK(!budget->TriggerReclaimIfNeeded(0ull) && reclaims == 0u);
+    sampledUsage += committedBytes;
+    CHECK(budget->RefreshMemoryInfo(true));
+    CHECK(budget->TriggerReclaimIfNeeded(0ull) && reclaims == 1u);
+    budget->RegisterReclaimCallback(nullptr, nullptr);
+    budget->SetKeptCacheBytes(0ull);
+
+    auto retainedNative = placed;
+    budget->RecordSrvTextureFree(span);
+    ScarlettVramBudget::SetPrimaryInstance(changedPrimary);
+    placed.Reset();
+    const auto pinned = budget->SnapshotPhysicalAccount();
+    CHECK(pinned.streamedHeapTakenBytes == span && pinned.streamedHeapFreeBytes == mixed.streamedHeapFreeBytes);
+    retainedNative.Reset();
+    const auto spare = budget->SnapshotPhysicalAccount();
+    CHECK(spare.streamedHeapTakenBytes == 0ull && spare.streamedHeapFreeBytes == spare.streamedHeapTotalBytes);
+    CHECK(spare.streamedHeapFreeBytes == placedAccount.streamedHeapTotalBytes);
+    CHECK(changedPrimary->SnapshotPhysicalAccount().streamedHeapTakenBytes == 0ull);
+    committed.Reset();
+    budget->RecordSrvTextureFree(committedBytes);
+    pool.TrimEmptySpares(&device);
+    CHECK(budget->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
+    CHECK(pool.LiveHeapCapacityBytes() == 0ull);
+    std::printf("[H04a] placed=%llu, independent committed=%llu, free=%llu; "
+                "threshold callback 0->1, final native release recovered span\n",
+                span, committedBytes, mixed.streamedHeapFreeBytes);
+    return true;
+}
+
 // Historical R24: Unified PlacedUmaTextureHeapPool 4K/64K placement & empty-spare trim.
 bool RunPlacedTextureHeapPoolOracle(ID3D12Device& device) {
     auto& pool = srv_backing::PlacedUmaTextureHeapPool::Instance();
     pool.ReleaseForDevice(&device);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
+    CHECK(RunPlacedHeapFreeCreditOracle(device));
 
     // 1. Small 16x16 RGBA8 textures: verify 4 KiB small placement into unified 16 MiB Small4K heap.
     const D3D12_RESOURCE_DESC smallDesc = test_fixtures::Texture2DDesc(
@@ -5379,6 +5480,10 @@ bool RunLosslessKeptTextureCacheOracle(ID3D12Device& device) {
         },
         nullptr);
 
+    auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+    const UINT64 touchedFrame = recency.CurrentFrame() + 4ull;
+    recency.UpdateCurrentFrame(touchedFrame);
+    std::array<ComPtr<ID3D12Resource>, kCount> textures;
     for (UINT i = 0u; i < kCount; ++i) {
         ScarlettSrvBackingResolver::DeferredUmaTextureDesc d{};
         d.isDeferred = true;
@@ -5396,22 +5501,54 @@ bool RunLosslessKeptTextureCacheOracle(ID3D12Device& device) {
         d.depthOrArray = 1u;
         d.mipLevels = 1u;
         d.srvMipLevels = 1u;
-        ComPtr<ID3D12Resource> tex;
+        auto& tex = textures[i];
         CHECK(SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(d, tex)) && tex != nullptr);
+        CHECK(recency.IsRecentlyTouched(tex.Get(), touchedFrame, 2ull));
     }
+    const auto hasBinding = [&](UINT i) {
+        ScarlettSrvBackingResolver::UmaTextureMeta entry{};
+        return resolver->ResolveUmaTextureByNative(textures[i].Get(), entry) &&
+            entry.titleAddress == allocs[i].Address();
+    };
 
-    // Trimming kept cache to 0 while all 4 VAs remain committed MUST evict 0 live textures.
+    // Neither mode drops a texture whose title pages remain committed.
     const UINT64 liveBefore = resolver->LiveUmaTextureBytes();
     CHECK(liveBefore >= kCount * kTexBytes);
-    static_cast<void>(resolver->TrimKeptTexturesToBudget(0ull, 100ull));
+    CHECK(resolver->PurgeKeptTextures(touchedFrame) == 0ull);
     CHECK(resolver->LiveUmaTextureBytes() == liveBefore);
 
-    // Free 2 VAs (MEM_FREE) -> TrimKeptTexturesToBudget detaches dead VAs & trims unreferenced kept entries.
-    allocs[0].Reset();
-    allocs[1].Reset();
-    const UINT64 trimmedDead = resolver->TrimKeptTexturesToBudget(0ull, 200ull);
+    // Keep the reservations stable, but make two recently used title textures dead.
+    CHECK(VirtualFree(allocs[0].Get(), static_cast<SIZE_T>(kTexBytes), MEM_DECOMMIT));
+    CHECK(VirtualFree(allocs[1].Get(), static_cast<SIZE_T>(kTexBytes), MEM_DECOMMIT));
+    // A normal nonzero total budget derived a zero kept cap. Do not bypass recency.
+    CHECK(resolver->TrimTextureCacheToTotalBudget(1ull) == 0ull);
+    CHECK(resolver->LiveUmaTextureBytes() == liveBefore && hasBinding(0u) && hasBinding(1u));
+    const UINT64 trimmedDead = resolver->PurgeKeptTextures(touchedFrame);
     CHECK(trimmedDead >= 2ull * kTexBytes);
     CHECK(resolver->LiveUmaTextureBytes() < liveBefore);
+    CHECK(!hasBinding(0u) && !hasBinding(1u) && hasBinding(2u) && hasBinding(3u));
+    std::puts("[H07] normal zero kept target respects recency; explicit purge detaches dead VAs, preserves live VAs");
+
+    // Run this additional control in a separate process with the real launch override.
+    wchar_t overrideValue[4]{};
+    if (GetEnvironmentVariableW(L"PC_COMPAT_KEPT_MIPS_MB", overrideValue, 4u) == 1u &&
+        overrideValue[0] == L'0') {
+        auto budget = std::make_shared<ScarlettVramBudget>();
+        ScarlettVramBudget::AdapterMemoryConfig config{};
+        config.dedicatedVideoMemoryBytes = 8ull * ScarlettVramBudget::kGiB;
+        budget->Initialize(config);
+        CHECK(budget->QueryCardFigures(false).valid && budget->ComputeKeptCacheLimitBytes(false) == 0ull);
+        resolver->SetVramBudget(budget);
+        CHECK(resolver->KeptTextureBytes() == 0ull);
+        recency.UpdateCurrentFrame(touchedFrame + 8ull);
+        CHECK(VirtualFree(allocs[2].Get(), static_cast<SIZE_T>(kTexBytes), MEM_DECOMMIT));
+        // Leave room under the total budget. The zero kept cap still controls
+        // the newly detached texture, even when no kept textures existed at entry.
+        CHECK(resolver->TrimTextureCacheToTotalBudget(liveBefore + kTexBytes) >= kTexBytes);
+        CHECK(resolver->KeptTextureBytes() == 0ull);
+        CHECK(!hasBinding(2u) && hasBinding(3u));
+        std::puts("[H07] explicit zero kept cap stays zero after a normal detach with budget headroom");
+    }
 
     std::puts("PASS: lossless kept-only texture cache & dead-VA detach oracle verified (0 forced live evictions)");
     return true;

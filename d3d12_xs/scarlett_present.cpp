@@ -357,7 +357,8 @@ HRESULT ScarlettPresenter::Present(
     }
     if (selectedDir) {
         slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, selectedFrame.scene, 2u,
-                                selectedDir, selectedFrame.present);
+                                selectedDir, selectedFrame.present,
+                                static_cast<UINT>(swapchainColorSpace_), swapchainHdrActive_);
     } else if (captureFrame) {
         slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, diagnostic3dCount_, 2u);
     }
@@ -389,6 +390,7 @@ HRESULT ScarlettPresenter::Present(
         present = swapchain_->Present(0u, 0u);
     }
     const UINT64 callEndTicks = QueryPerfCounterNow();
+    GetScarlettPresentPlaneTelemetry().RecordDxgiResult(is3dFrame, present);
     const UINT64 callTicks = (callEndTicks >= callStartTicks) ? (callEndTicks - callStartTicks) : 0ull;
     // The fence also covers DXGI's queued back-buffer work before resize or teardown.
     hr = queue->Signal(fence_.Get(), lastSignaledFenceValue_ + 1u);

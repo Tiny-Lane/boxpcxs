@@ -1781,7 +1781,7 @@ HRESULT CreateCommittedWithOomFallback(
                 budget->RefreshMemoryInfo(true);
                 if (srvBacking) {
                     // Cache-only trim on OOM (strictly unreferenced kept caches, zero live eviction).
-                    srvBacking->TrimKeptTexturesToBudget(0ull);
+                    srvBacking->PurgeKeptTextures();
                     srvBacking->DrainRetiredResources();
                 }
                 outCreated.Reset();
@@ -2124,9 +2124,14 @@ HRESULT MaterializeColdUmaBufferFamily(void* rawCtx, pc_compat::ScarlettResource
 
 // Eager and deferred DEFAULT buffers must honor the same title bandwidth class.
 bool ShouldSpillCommittedBufferToL0(
-    const pc_compat::ScarlettVramBudget& budget, UINT64 bytes,
+    const pc_compat::ScarlettVramBudget& budget, ID3D12Device& device,
+    const D3D12_RESOURCE_DESC& plannedBuffer,
     const pc_compat::ScarlettPlacementDecision& placement) noexcept
 {
+    // Reserve the independent heap footprint, not the title VA span. Ordinary buffers
+    // use the cheap 64 KiB sizing rule; unavailable driver data never grants zero bytes.
+    const UINT64 footprint = pc_compat::physical_budget::GetCommittedAllocationBytes(&device, plannedBuffer);
+    const UINT64 bytes = footprint == UINT64_MAX ? plannedBuffer.Width : (std::max)(plannedBuffer.Width, footprint);
     using Admission = pc_compat::ScarlettVramBudget::BufferL1Admission;
     const auto admission = placement.preferL1ForGpuOptimalBandwidth
         ? Admission::GpuOptimal : Admission::Placeable;
@@ -2335,7 +2340,7 @@ HRESULT MaterializeLazyUmaResource(
         result.aliasHeapOffset = 0ull;
         if (isBuffer && !ctx->isGpuOwnedAliasPool && !isRtOrDs &&
             heap.Type == D3D12_HEAP_TYPE_DEFAULT && !ctx->isUmaDevice && budget &&
-            ShouldSpillCommittedBufferToL0(*budget, estBytes, placement)) {
+            ShouldSpillCommittedBufferToL0(*budget, *ctx->desktopDevice.Get(), native, placement)) {
             heap = kSharedL0HeapProps;
             initialState = D3D12_RESOURCE_STATE_COMMON;
             spilledNonRtToL0 = true;
@@ -5003,7 +5008,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     bool spilledNonRtToL0 = false;
     if (isBuffer && !isRtOrDs && !xmemResInfo.isGpuOwnedAliasPool &&
         heap.Type == D3D12_HEAP_TYPE_DEFAULT && !self->cachedFeatures.isUma &&
-        self->vramBudget && ShouldSpillCommittedBufferToL0(*self->vramBudget, estBytes, placement)) {
+        self->vramBudget && ShouldSpillCommittedBufferToL0(*self->vramBudget, *self->desktop.Get(), native, placement)) {
         heap = kSharedL0HeapProps;
         initialState = D3D12_RESOURCE_STATE_COMMON;
         spilledNonRtToL0 = true;

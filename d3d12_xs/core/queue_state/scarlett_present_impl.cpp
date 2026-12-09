@@ -239,12 +239,11 @@ struct ScarlettPresenter::OverlayRuntime {
 
         const GpuUtilizationSnapshot gpuSnap =
             GetScarlettGpuTimestampProfile().GetUtilizationSnapshot3d();
-        if (gpuSnap.activeFrameSamples3d > 0ull || gpuSnap.activeSubmitCount3d > 0ull) {
+        if (gpuSnap.activeSubmitCount3d > 0ull) {
             data.gpuMs = gpuSnap.activeGpuMs;
-        }
-        if (gpuSnap.frameSamples3d > 0ull &&
-            (gpuSnap.activeFrameSamples3d > 0ull || gpuSnap.activeSubmitCount3d > 0ull)) {
-            data.gpuBusyPct = gpuSnap.gpuBusyPct;
+            if (gpuSnap.frameSamples3d > 0ull) {
+                data.gpuBusyPct = gpuSnap.gpuBusyPct;
+            }
         }
 
         data.dispatchCount = ext.dispatchCount;

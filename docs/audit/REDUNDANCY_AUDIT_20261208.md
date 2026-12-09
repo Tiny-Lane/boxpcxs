@@ -63,6 +63,14 @@
 - **R50/R78**：移除 IA staging 的三个无读者计数与间接 SRV 唯一固定形参，原分配/复用、range/heap/VA 验证和 DENY/READBACK 拒绝不变；[定向原生回执](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/a2-a3/a2-a3-verification/receipt.json)。不把删除计数当测得提速。
 - **R49/R55/R57**：三文件净减 12 行，删恒零全局 placeholder 值、虚拟内存配置写后不读成员、UMA 私有摘要的写后不读副本；真实 shard、active config 和锁、五项公开 UMA 数值不变。[实际源码片段 CPU A/B](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/cleanup-a3/acceptance-receipt.json) 校验空/非零/溢出 shard 和两路径的完整、截断输出；[DLL 的既有 VM ABI 用例](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/a2-a3/a2-a3-verification/receipt.json)。
 
+### 2026-12-09 10:18（北京时间）：小批 descriptor、计时和 fixture 清理
+
+- **R46/R47**：4 文件删 12 行，只移除旧 RO 失败/延期计数副本和 OverflowMeta 未读的 retry bucket 转抄；保留 actual indices、armed count、range proof、pending stamp 与真实重试。[普通合法 raw 两路读回](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/placed-heap-accounting-r76-mirror/heap-and-mirror-verification/receipt.json)。R44 与旧 access-summary hunks 同区，未动。
+- **R76**：删置位 heap 只写分类镜像，不改真实 `useSmall4k`、native alignment、pool 或 fallback；[正常置位验收](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/placed-heap-accounting-r76-mirror/heap-and-mirror-verification/receipt.json)。
+- **R53 和 FrameTiming**：[正常 CPU 情况与 DLL](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/present-and-timing-diagnostics/timing-present-link-receipt.json)，不变更真正边界及 GPU activity 已公布的数值；仅测范围见上表。
+- **D05/D06 子批**：三个资源形状初始化改用共享 fixture，原实际数组、标志、采样数和断言保持。[既有 CPU 用例](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/placement-size-and-fixtures-v2/placement-verification/b2-exact-placement-fixture-cpu.log)；父项仍开。
+- **R29 的测试独占模式**已删除，生产实际 allocator/free 路径可直接验收；按 H04a 保留逻辑/原生归属剩余，不将 R29 完整关闭。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |

@@ -699,13 +699,14 @@ struct PlacedPoolHeap {
     ID3D12Device* device = nullptr; // Non-owning identity tag.
     Microsoft::WRL::ComPtr<ID3D12Heap> heap;
     UINT64 capacity = kPlacedUmaPoolHeapBytes;
-    bool isSmall4k = false;
     SRWLOCK lock = SRWLOCK_INIT;
     UINT64 bumpOffset = 0ull;
     UINT64 highWaterOffset = 0ull;
     std::atomic<UINT64> usedBytes{0ull};
     std::atomic<UINT64> maxContiguousFreeBytes{kPlacedUmaPoolHeapBytes};
     std::vector<FreeSpan> freeSpans;
+    // Set once before publishing this heap, only if its native parent was tagged.
+    std::shared_ptr<PhysicalMemoryAccount> streamedAccount;
 
     bool CanPossiblyFit(UINT64 alignedSize) const noexcept;
     void UpdateMaxFreeBytesLocked() noexcept;

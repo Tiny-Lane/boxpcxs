@@ -161,6 +161,24 @@ class ProbeEvidence(unittest.TestCase):
         self.assertEqual(report["frame_chain"]["external_seqs"], [10])
         self.assertEqual(report["frame_chain"]["planes"], [0, 2])
         self.assertEqual(report["probes"][0]["targets"][0]["file"], "pass_f0084_p8722_s10_fsr_out.bmp")
+        old_preview = report["frame_chain"]["plane_previews"][2]
+        self.assertIsNone(old_preview["presenter_output_color_space"])
+        self.assertIsNone(old_preview["presenter_hdr_route"])
+        # The same valid BMP and RGB10 format can label either SDR or PQ.
+        # Infer neither from its 8-bit pixel values or its resource format.
+        preview = planes[1] + " format=24 preview=64x36 preview-encoding=rgb8-preview"
+        for cs, hdr in ((0, False), (12, True), (0xFFFFFFFF, False)):
+            side = (confirmed, planes[0], f"{preview} presenter-output-cs={cs} presenter-hdr-route={int(hdr)}")
+            chain = self.report((post, incoming, outgoing), side, require_external_pair=True)["frame_chain"]
+            self.assertTrue(chain["complete"], chain)
+            self.assertEqual(chain["plane_previews"][2], {
+                "size": "64x36", "encoding": "rgb8-preview", "resource_format": 24,
+                "presenter_output_color_space": None if cs == 0xFFFFFFFF else cs,
+                "presenter_hdr_route": None if cs == 0xFFFFFFFF else hdr,
+            })
+        wrong_preview = (confirmed, planes[0], preview.replace("64x36", "63x35"))
+        self.assertFalse(self.report((post, incoming, outgoing), wrong_preview,
+                                     require_external_pair=True)["frame_chain"]["complete"])
 
         for invalid in ((post, incoming),                         # not a pair
                         (post, incoming, outgoing, outgoing),     # duplicate output

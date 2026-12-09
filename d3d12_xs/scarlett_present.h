@@ -72,10 +72,26 @@ struct ScarlettPresentPlaneTelemetry {
     static constexpr uint32_t kComposeModeBlit1 = 2u;
     static constexpr uint32_t kComposeModeCompose2 = 3u;
 
+    // Plane snapshots are prepared before waiting or submitting to DXGI.
     std::atomic<uint64_t> presentCalls{0ull};
     std::atomic<uint64_t> present3dCalls{0ull};
+    std::atomic<uint64_t> dxgiResults{0ull};
+    std::atomic<uint64_t> dxgiAccepted{0ull};
+    std::atomic<uint64_t> dxgiAccepted3d{0ull};
+    std::atomic<uint32_t> latestDxgiResult{0u};
 
-    // Latest PresentX snapshot (all frames).
+    void RecordDxgiResult(bool is3dFrame, HRESULT hr) noexcept {
+        // One final result per logical Present, after any tearing retry.
+        // S_OK is DXGI acceptance, not proof of scanout or fence completion.
+        latestDxgiResult.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+        dxgiResults.fetch_add(1ull, std::memory_order_relaxed);
+        if (hr == S_OK) {
+            dxgiAccepted.fetch_add(1ull, std::memory_order_relaxed);
+            if (is3dFrame) dxgiAccepted3d.fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
+
+    // Latest prepared PresentX snapshot (all frames).
     std::atomic<uint32_t> latestPlaneCount{0u};
     std::atomic<uint32_t> latestPlane0Format{0u};
     std::atomic<uint32_t> latestPlane1Format{0u};
@@ -92,7 +108,7 @@ struct ScarlettPresentPlaneTelemetry {
     std::atomic<uint32_t> latestSubRectFlags{0u};
     std::atomic<uint32_t> latestPlane0InitialState{0u};
 
-    // Latest 3D PresentX snapshot (retained even if app exits on a UI/pause frame).
+    // Latest prepared 3D PresentX snapshot (retained during UI/pause frames).
     std::atomic<uint32_t> last3dPlaneCount{0u};
     std::atomic<uint32_t> last3dPlane0Format{0u};
     std::atomic<uint32_t> last3dPlane1Format{0u};

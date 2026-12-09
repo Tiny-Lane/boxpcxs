@@ -2241,8 +2241,6 @@ public:
         mutable std::vector<UINT> mirrorRoUnarmedIndices_;
         mutable std::vector<UINT> mirrorRoArmedFailIndices_;
         mutable std::vector<UINT> mirrorRoArmedDefIndices_;
-        mutable uint64_t mirrorRoArmedFailCount_ = 0ull;
-        mutable uint64_t mirrorRoArmedDefCount_ = 0ull;
         mutable bool mirrorRoSummaryValid_ = false;
         mutable bool mirrorRoWholeEpochFailed_ = false;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> mirrorRoForceDirtyBits_;
@@ -4312,7 +4310,6 @@ private:
         bool hasPendingVaEpoch = false;
         uint16_t pendingVaShard = kPendingRawVaShardGlobal;
         uint8_t pendingVaEpochMode = kPendingRawEpochModeTopology;
-        uint8_t pendingNullRetryBucket = 0u;
         uint64_t pendingVaEpoch = 0ull;
         // Set only when an eager PendingRaw view and its RAW twin were emitted
         // without a mutable binding or a fallible shadow.

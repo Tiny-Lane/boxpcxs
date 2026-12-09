@@ -482,6 +482,12 @@ bool PlacedPoolHeap::TryAllocate(UINT64 alignedSize, UINT64& outOffset, bool& ou
 
 bool PlacedPoolHeap::AllocateLocked(UINT64 alignedSize, UINT64& outOffset, bool& outIsRecycled) noexcept
 {
+    const auto finishReservation = [&]() noexcept {
+        usedBytes.fetch_add(alignedSize, std::memory_order_relaxed);
+        if (streamedAccount) streamedAccount->ReserveStreamedHeapSpan(alignedSize);
+        UpdateMaxFreeBytesLocked();
+        return true;
+    };
     size_t bestIdx = freeSpans.size();
     UINT64 bestSize = UINT64_MAX;
     for (size_t i = 0u; i < freeSpans.size(); ++i) {
@@ -496,18 +502,14 @@ bool PlacedPoolHeap::AllocateLocked(UINT64 alignedSize, UINT64& outOffset, bool&
         outIsRecycled = true;
         if (freeSpans[bestIdx].size == alignedSize) freeSpans.erase(freeSpans.begin() + static_cast<std::ptrdiff_t>(bestIdx));
         else { freeSpans[bestIdx].offset += alignedSize; freeSpans[bestIdx].size -= alignedSize; }
-        usedBytes.fetch_add(alignedSize, std::memory_order_relaxed);
-        UpdateMaxFreeBytesLocked();
-        return true;
+        return finishReservation();
     }
     if (bumpOffset <= capacity && alignedSize <= capacity - bumpOffset) {
         outOffset = bumpOffset;
         outIsRecycled = (outOffset < highWaterOffset);
         bumpOffset += alignedSize;
         if (bumpOffset > highWaterOffset) highWaterOffset = bumpOffset;
-        usedBytes.fetch_add(alignedSize, std::memory_order_relaxed);
-        UpdateMaxFreeBytesLocked();
-        return true;
+        return finishReservation();
     }
     UpdateMaxFreeBytesLocked();
     return false;
@@ -536,6 +538,7 @@ void PlacedPoolHeap::Free(UINT64 offset, UINT64 alignedSize) noexcept
     while (prevUsed > 0ull) {
         const UINT64 nextUsed = (prevUsed >= alignedSize) ? (prevUsed - alignedSize) : 0ull;
         if (usedBytes.compare_exchange_weak(prevUsed, nextUsed, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            if (streamedAccount) streamedAccount->ReleaseStreamedHeapSpan(prevUsed - nextUsed);
             break;
         }
     }
@@ -772,14 +775,14 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
                 }
                 return FAILED(heapHr) ? heapHr : E_FAIL;
             }
-            if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-                (void)budget->TagStreamedSubHeap(newHeap.Get(), heapBytes);
-            }
             try { chosenHeap = std::make_shared<PlacedPoolHeap>(); } catch (...) { return E_OUTOFMEMORY; }
+            if (const auto budget = ScarlettVramBudget::GetPrimaryInstance();
+                budget && SUCCEEDED(budget->TagStreamedSubHeap(newHeap.Get(), heapBytes))) {
+                chosenHeap->streamedAccount = budget->Account();
+            }
             chosenHeap->device = device;
             chosenHeap->heap = std::move(newHeap);
             chosenHeap->capacity = heapBytes;
-            chosenHeap->isSmall4k = useSmall4k;
             chosenHeap->maxContiguousFreeBytes.store(heapBytes, std::memory_order_relaxed);
             if (!chosenHeap->Allocate(alignedSize, chosenOffset, isRecycled)) return E_OUTOFMEMORY;
             if (auto* e = ensureDev()) {

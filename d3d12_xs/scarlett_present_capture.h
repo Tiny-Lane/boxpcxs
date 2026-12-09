@@ -249,6 +249,10 @@ struct ScarlettPresentCapture {
     UINT plane = 0;
     const wchar_t* outputDir = nullptr; // Process-lifetime capture configuration.
     UINT64 selectedPresent = 0ull;
+    // Output route recorded with the P2 copy, not queried after GPU retirement.
+    // This is presenter state, not proof of the display's applied color space.
+    UINT presenterOutputColorSpace = UINT_MAX;
+    bool presenterHdrRoute = false;
     bool pending = false;
 
     static const wchar_t* Directory() noexcept {
@@ -288,7 +292,8 @@ struct ScarlettPresentCapture {
     bool Record(ID3D12Device* device, ID3D12GraphicsCommandList& list,
                 ID3D12Resource* source, D3D12_RESOURCE_STATES state,
                 UINT frameIndex, UINT planeIndex,
-                const wchar_t* selectedDir = nullptr, UINT64 presentIndex = 0ull) noexcept {
+                const wchar_t* selectedDir = nullptr, UINT64 presentIndex = 0ull,
+                UINT outputColorSpace = UINT_MAX, bool hdrRoute = false) noexcept {
         if (!source || (!selectedDir && !Directory())) return false;
         const auto d = source->GetDesc();
         const auto reject = [&](const char* reason, HRESULT hr) {
@@ -347,6 +352,8 @@ struct ScarlettPresentCapture {
         plane = planeIndex;
         outputDir = selectedDir ? selectedDir : Directory();
         selectedPresent = presentIndex;
+        presenterOutputColorSpace = plane == 2u ? outputColorSpace : UINT_MAX;
+        presenterHdrRoute = presenterOutputColorSpace != UINT_MAX && hdrRoute;
         pending = true;
         return true;
     }
@@ -450,11 +457,13 @@ struct ScarlettPresentCapture {
         if (selectedPresent) {
             present_capture_detail::WriteCaptureEvent(outputDir, frame,
                 "present-readback present=%llu plane=%u size=%ux%u format=%u saved=%u max=%u,%u,%u nonFinite=%llu "
-                "expectedBytes=%llu writtenBytes=%llu actualBytes=%llu status=%s",
+                "expectedBytes=%llu writtenBytes=%llu actualBytes=%llu status=%s "
+                "preview=%ux%u preview-encoding=rgb8-preview presenter-output-cs=%u presenter-hdr-route=%u",
                 selectedPresent, plane, w, h, static_cast<UINT>(format), saved ? 1u : 0u,
                 static_cast<UINT>(maxRgb[0]), static_cast<UINT>(maxRgb[1]), static_cast<UINT>(maxRgb[2]),
                 static_cast<unsigned long long>(nonFinite),
-                artifact.expected, artifact.written, artifact.actual, artifact.status);
+                artifact.expected, artifact.written, artifact.actual, artifact.status,
+                ow, oh, presenterOutputColorSpace, presenterHdrRoute ? 1u : 0u);
         }
         const D3D12_RANGE noWrite{0, 0};
         buffer->Unmap(0, &noWrite);

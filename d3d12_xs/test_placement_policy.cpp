@@ -4,6 +4,7 @@
 #include "scarlett_resource_format_policy.h"
 #include "scarlett_resource_proxy.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/buffer_readback_fixture.h"
 
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -913,15 +914,9 @@ void TestRequestedHeapPropertiesAndUmaCoherency() noexcept {
 }
 
 void TestResourceCreationCapabilityFallback() noexcept {
-    D3D12_RESOURCE_DESC requested{};
-    requested.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    requested.Width = 256u;
-    requested.Height = 256u;
-    requested.DepthOrArraySize = 1u;
-    requested.MipLevels = 1u;
-    requested.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto requested = test_fixtures::Texture2DDesc(
+        256ull, 256u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 1u, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     requested.SampleDesc = {4u, 0u};
-    requested.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
     auto native = requested;
     CHECK(PreservesScarlettRequiredResourceCapabilities(requested, native));
@@ -951,15 +946,8 @@ void TestResourceCreationCapabilityFallback() noexcept {
 
     // Exact single-plane DS+UAV array from the title crash: the native depth
     // resource keeps DSV capability and the existing UAV twin handles writes.
-    D3D12_RESOURCE_DESC depthArray{};
-    depthArray.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    depthArray.Width = 512u;
-    depthArray.Height = 512u;
-    depthArray.DepthOrArraySize = 6u;
-    depthArray.MipLevels = 1u;
-    depthArray.Format = DXGI_FORMAT_R16_TYPELESS;
-    depthArray.SampleDesc = {1u, 0u};
-    depthArray.Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x80300006u);
+    auto depthArray = test_fixtures::Texture2DDesc(
+        512ull, 512u, DXGI_FORMAT_R16_TYPELESS, 1u, 6u, static_cast<D3D12_RESOURCE_FLAGS>(0x80300006u));
     auto depthNative = depthArray;
     depthNative.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     CHECK(PreservesScarlettRequiredResourceCapabilities(depthArray, depthNative));
@@ -996,14 +984,7 @@ void TestResourceCreationCapabilityFallback() noexcept {
     native.Flags = D3D12_RESOURCE_FLAG_NONE;
     CHECK(!PreservesScarlettRequiredResourceCapabilities(requested, native));
 
-    D3D12_RESOURCE_DESC buffer{};
-    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    buffer.Width = 256ull * 1024ull;
-    buffer.Height = 1u;
-    buffer.DepthOrArraySize = 1u;
-    buffer.MipLevels = 1u;
-    buffer.SampleDesc = {1u, 0u};
-    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const auto buffer = test_fixtures::BufferDesc(256ull * 1024ull);
     native = buffer;
     native.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const auto explicitUav = native;

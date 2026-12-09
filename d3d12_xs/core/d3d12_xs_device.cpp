@@ -1722,7 +1722,18 @@ HRESULT STDMETHODCALLTYPE CreateHeapWithOomRecovery(
         if (SUCCEEDED(static_cast<IUnknown*>(*ppvHeap)->QueryInterface(
                 IID_PPV_ARGS(heapObj.GetAddressOf()))) && heapObj) {
             const D3D12_HEAP_DESC actualDesc = heapObj->GetDesc();
-            if (actualDesc.SizeInBytes > 0ull) {
+            if (actualDesc.SizeInBytes > 0ull &&
+                actualDesc.Properties.Type == D3D12_HEAP_TYPE_DEFAULT &&
+                (actualDesc.Flags & D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS) == D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS) {
+                // The parent, not each placed buffer, owns one Copies charge.
+                // This accounting-only tag must not change native residency priority.
+                using pc_compat::PhysicalAllocationLeaseTag;
+                if (!PhysicalAllocationLeaseTag::HasLeaseTag(heapObj.Get())) {
+                    (void)PhysicalAllocationLeaseTag::TagWholeHeap(
+                        self->vramBudget->Account(), heapObj.Get(),
+                        pc_compat::PhysicalMemoryPool::Copies, pc_compat::PhysicalBackingConsumer::TitleBacking);
+                }
+            } else if (actualDesc.SizeInBytes > 0ull) {
                 const bool placedInL1 =
                     actualDesc.Properties.Type == D3D12_HEAP_TYPE_DEFAULT ||
                     actualDesc.Properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||

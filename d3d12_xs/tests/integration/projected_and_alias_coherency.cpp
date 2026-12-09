@@ -2207,7 +2207,7 @@ int RunAliasPoolWbfSkipAndProjectedCoherency()
 }
 
 // Fixed DXGI observations, not real memory pressure. Each route materializes one
-// 64 KiB title buffer and checks its actual native heap; no command list or queue.
+// ordinary title buffer and checks its actual native heap; no command list or queue.
 int RunGpuOptimalL1Admission()
 {
     using namespace pc_compat::d3d12_internal;
@@ -2245,37 +2245,49 @@ int RunGpuOptimalL1Admission()
     if (!fig.valid || target <= soft + 2u * width)
         return ReturnTestBlocked("H05: configured target leaves no ordinary/optimal observation window");
 
-    const struct { const char* name; UINT64 flags, usage; bool optimal, expectLocal; } rows[]{
+    const struct {
+        const char* name; UINT64 flags, usage; bool optimal, expectLocal;
+        UINT64 logical = 65536u; bool eager = false;
+    } rows[]{
         {"ordinary above 80%", kXMemFlagStandardBandwidthPreferred, soft + width, false, false},
         {"GPU preferred above 80%", kXMemFlagGpuOptimalBandwidthPreferred, soft + width, true, true},
         {"GPU required exact target fit", kXMemFlagGpuOptimalBandwidthRequired, target - width, true, true},
         {"GPU required target full", kXMemFlagGpuOptimalBandwidthRequired, target, true, false},
+        {"small lazy target has only 4 KiB", kXMemFlagGpuOptimalBandwidthRequired, target - 4096u, true, false, 4096u},
+        {"small lazy full footprint fits", kXMemFlagGpuOptimalBandwidthRequired, target - width, true, true, 4096u},
+        {"small eager soft has only 4 KiB", 0u, soft - 4096u, false, false, 4096u, true},
+        {"small eager full footprint fits", 0u, soft - width, false, true, 4096u, true},
     };
     UINT64 frame = 0;
     for (const auto& row : rows) {
         sample.localUsageBytes = row.usage;
         title.vramBudget->BeginFrame(++frame);
         const auto freeTitle = [](void* p) noexcept { if (p) VirtualFree(p, 0, MEM_RELEASE); };
-        const std::unique_ptr<void, decltype(freeTitle)> memory(allocate(nullptr, width,
+        const std::unique_ptr<void, decltype(freeTitle)> memory(row.eager ? nullptr : allocate(nullptr, width,
             MEM_RESERVE | MEM_COMMIT, kXMemFlagGraphics | row.flags, PAGE_READWRITE), freeTitle);
-        if (!memory) return ReturnTestBlocked("H05: 64 KiB title allocation unavailable");
-        const auto meta = QueryScarlettXMemRegionMetadata(reinterpret_cast<UINT64>(memory.get()), width);
-        if (meta.IsGpuOwnedAliasPoolReservation() || DecodeScarlettXMemSemantics(meta).isGpuOptimalBandwidth != row.optimal)
-            return ReturnTestBlocked("H05: requested non-alias XMem bandwidth classification unavailable");
-        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, width, 1, 1, 1, DXGI_FORMAT_UNKNOWN,
+        if (!row.eager) {
+            if (!memory) return ReturnTestBlocked("H05: title allocation unavailable");
+            const auto meta = QueryScarlettXMemRegionMetadata(reinterpret_cast<UINT64>(memory.get()), row.logical);
+            if (meta.IsGpuOwnedAliasPoolReservation() || DecodeScarlettXMemSemantics(meta).isGpuOptimalBandwidth != row.optimal)
+                return ReturnTestBlocked("H05: requested non-alias XMem bandwidth classification unavailable");
+        }
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, row.logical, 1, 1, 1, DXGI_FORMAT_UNKNOWN,
             {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
         ComPtr<ID3D12Resource> proxy;
         const HRESULT hr = ScarlettDevice::CreateUmaResource(&title, memory.get(), &desc,
             IID_PPV_ARGS(proxy.GetAddressOf()), "H05-L1Optimal");
         auto* wrapped = ScarlettResource::TryFromResource(proxy.Get());
-        if (FAILED(hr) || !wrapped || ScarlettResource::UnwrapIfMaterialized(proxy.Get())) return kTestRcFail;
+        if (FAILED(hr) || !wrapped ||
+            (!!ScarlettResource::UnwrapIfMaterialized(proxy.Get()) != row.eager)) return kTestRcFail;
         D3D12_HEAP_PROPERTIES props{};
         ID3D12Resource* const native = wrapped->EnsureNative();
         if (!native || FAILED(native->GetHeapProperties(&props, nullptr))) return kTestRcFail;
         const bool match = row.expectLocal ? props.Type == D3D12_HEAP_TYPE_DEFAULT : IsGpuOnlyNonLocalBufferHeap(props);
-        std::printf("[H05] %s: heap=%u pool=%u, bytes=%llu\n", row.name,
-            static_cast<UINT>(props.Type), static_cast<UINT>(props.MemoryPoolPreference), native->GetDesc().Width);
-        if (!match || native->GetDesc().Width != width) return kTestRcFail;
+        const auto actual = native->GetDesc();
+        const UINT64 physical = device->GetResourceAllocationInfo(0u, 1u, &actual).SizeInBytes;
+        std::printf("[H05] %s: heap=%u pool=%u, logical=%llu physical=%llu\n", row.name,
+            static_cast<UINT>(props.Type), static_cast<UINT>(props.MemoryPoolPreference), actual.Width, physical);
+        if (!match || actual.Width != row.logical || physical != width) return kTestRcFail;
     }
     return kTestRcPass;
 }
@@ -2288,7 +2300,7 @@ void RegisterProjectedAndAliasCoherencyCases(std::vector<pc_compat::test_runner:
 
     cases.push_back(MakeCaseSpec(
         "h05-gpu-optimal-l1-admission", "integration", "uma,budget", kGpuXmemDeps, false, false, false,
-        "Real 64 KiB lazy buffer heaps with synthetic ordinary/optimal budget windows", &RunGpuOptimalL1Admission));
+        "Ordinary committed buffer heaps and footprints with synthetic ordinary/optimal budget windows", &RunGpuOptimalL1Admission));
     cases.push_back(MakeCaseSpec(
         "projected-uma-refresh", "integration", "projected,uma", kDepGpu, true, true, false,
         "Projected UMA buffer refresh",

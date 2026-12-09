@@ -49,7 +49,7 @@ def number(row, key, base=10):
         return None
 
 
-def bitmap_ok(path, size, expected_bytes=None, strict_width=False):
+def bitmap_ok(path, size, expected_bytes=None, strict_width=False, preview_size=None):
     # These previews use WriteTopDownBmp24; verify the file, not just saved=1.
     try:
         src_w, src_h = map(int, size.split("x"))
@@ -64,6 +64,7 @@ def bitmap_ok(path, size, expected_bytes=None, strict_width=False):
                 and compression == 0 and 0 < w <= src_w and -h == max(1, src_h * w // src_w)
                 and advertised == length == 54 + ((w * 3 + 3) & ~3) * -h
                 and (expected_bytes is None or length == expected_bytes)
+                and (preview_size is None or preview_size == f"{w}x{-h}")
                 and (not strict_width or min(64, src_w) <= w <= min(3840, src_w)))
     except (ValueError, OSError):
         return False
@@ -135,6 +136,7 @@ def frame_chain(directory, scene, captures, probes, stamps, require_gbuffer=True
     except (IndexError, KeyError, ValueError):
         scene_token = 0
     gbuffer, external, planes = [], [], []
+    plane_previews = {}
     for p in probes:
         stamp = stamps.get((p["seq"], p["present"]), {})
         if (not p["present_matched"] or not present or p["present"] != present
@@ -163,14 +165,23 @@ def frame_chain(directory, scene, captures, probes, stamps, require_gbuffer=True
             if (r.get("saved") == "1" and r.get("status") == "ok" and size
                     and size == number(r, "actualBytes") == number(r, "writtenBytes")
                     and bitmap_ok(directory / f"scene_f{scene:04}_p{present}_color{plane}.bmp",
-                                  r.get("size", ""), size, strict_width=True)):
+                                  r.get("size", ""), size, strict_width=True, preview_size=r.get("preview"))):
                 planes.append(plane)
+                cs, hdr_route = number(r, "presenter-output-cs"), number(r, "presenter-hdr-route")
+                known = plane == 2 and cs is not None and cs < 0xFFFFFFFF and hdr_route in (0, 1)
+                plane_previews[plane] = {
+                    "size": r.get("preview"), "encoding": r.get("preview-encoding"),
+                    "resource_format": number(r, "format"),
+                    "presenter_output_color_space": cs if known else None,
+                    "presenter_hdr_route": bool(hdr_route) if known else None,
+                }
                 continue
         issues.append(f"missing, ambiguous or incomplete confirmed Present plane: {plane}")
     return {"complete": not issues, "present": present, "presentx_interval": present,
             "gbuffer_seqs": gbuffer, "external_seqs": external,
-            "planes": planes, "issues": issues,
-            "coverage": "Same-interval evidence, not pass order, shader dataflow, camera identity, "
+            "planes": planes, "plane_previews": plane_previews, "issues": issues,
+            "coverage": "Same-interval evidence; BMPs are previews and presenter color tags are not display calibration. "
+                        "Not pass order, shader dataflow, camera identity, "
                         "FSR mode, or GI/exposure correctness; verify those separately."}
 
 

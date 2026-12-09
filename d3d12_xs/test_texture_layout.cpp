@@ -7,6 +7,7 @@
 #include "srv_backing/srv_backing_formats.h"
 #include "srv_backing/srv_backing_xcrdapi_notify.h"
 #include "srv_backing/dead_va_sweep_cursor.h"
+#include "srv_backing/kept_trim_policy.h"
 #include "srv_backing/srv_backing_texture_store.h"
 #include "uma_upload/uma_auxiliary_queue_wait.h"
 #include "d3d12_xs_abi.h"
@@ -3152,6 +3153,17 @@ static void CheckPinningPolicyTable() {
 static void CheckDeadVaProbeAbaAndCursor() {
     using namespace pc_compat;
     using namespace pc_compat::srv_backing;
+
+    // Both dispositions can have a zero kept target. The target does not
+    // choose the scan limits, retirement age, or uploader age.
+    constexpr auto maintenance = GetKeptTrimPolicy(KeptTrimMode::BudgetMaintenance);
+    constexpr auto purge = GetKeptTrimPolicy(KeptTrimMode::ForcedPurge);
+    CHECK(!maintenance.forced && maintenance.maxScan == 4096u &&
+          maintenance.maxCandidates == 512u && maintenance.minSafeDropAgeFrames == 4ull &&
+          maintenance.minUploaderIdleMs == 5000ull);
+    CHECK(purge.forced && purge.maxScan > maintenance.maxScan && purge.maxCandidates == 2048u &&
+          purge.minSafeDropAgeFrames == 0ull && purge.minUploaderIdleMs == 0ull);
+    std::puts("[H07] budget maintenance and forced purge retain distinct safety limits");
 
     // 1. N07 Win32 full-span liveness probe: 3x64 KiB reserve with ONLY middle page committed.
     {

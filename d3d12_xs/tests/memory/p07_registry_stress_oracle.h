@@ -827,6 +827,57 @@ inline pc_compat::test_runner::CaseResult RunP07ConcurrentAbaRemapStressOracle()
         std::to_string(readerOps.load(std::memory_order_relaxed)) + " reader ops, 0 failures)");
 }
 
+inline pc_compat::test_runner::CaseResult CheckH09TitleHeapClasses(pc_compat::d3d12_internal::ScarlettDevice& title)
+{
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::d3d12_internal::ScarlettDevice;
+    using pc_compat::test_runner::CaseResult;
+    using CreateHeap = HRESULT(STDMETHODCALLTYPE*)(ScarlettDevice*, const D3D12_HEAP_DESC*, REFIID, void**);
+    using CreatePlaced = HRESULT(STDMETHODCALLTYPE*)(ScarlettDevice*, ID3D12Heap*, UINT64,
+        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    const auto createHeap = std::bit_cast<CreateHeap>(title.vtable[0xE0 / sizeof(FARPROC)]);
+    const auto placed = std::bit_cast<CreatePlaced>(title.vtable[0xE8 / sizeof(FARPROC)]);
+    for (const bool buffer : {true, false}) {
+        const auto kind = buffer ? PhysicalMemoryPool::Copies : PhysicalMemoryPool::Textures;
+        const auto other = buffer ? PhysicalMemoryPool::Textures : PhysicalMemoryPool::Copies;
+        const auto charged = [&](UINT64 bytes) {
+            const auto snap = title.vramBudget->SnapshotPhysicalAccount();
+            constexpr auto card = PhysicalMemoryPlace::Card;
+            return snap.TotalBytes(card) == bytes && snap.TotalBytes(PhysicalMemoryPlace::Pc) == 0u &&
+                   snap.PoolBytes(kind, card) == bytes && snap.PoolBytes(other, card) == 0u &&
+                   snap.ConsumerBytes(PhysicalBackingConsumer::TitleBacking, card) == bytes;
+        };
+        D3D12_HEAP_DESC hd{};
+        hd.SizeInBytes = 65536ull;
+        hd.Properties = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        hd.Flags = buffer ? D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = buffer ? D3D12_RESOURCE_DIMENSION_BUFFER : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = buffer ? 4096u : 4u;
+        rd.Height = buffer ? 1u : 4u;
+        rd.DepthOrArraySize = rd.MipLevels = 1u;
+        rd.SampleDesc.Count = 1u;
+        rd.Format = buffer ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R8G8B8A8_UNORM;
+        rd.Layout = buffer ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        ComPtr<ID3D12Heap> heap;
+        ComPtr<ID3D12Resource> child;
+        if (FAILED(createHeap(&title, &hd, IID_PPV_ARGS(heap.GetAddressOf()))) || !charged(hd.SizeInBytes) ||
+            FAILED(placed(&title, heap.Get(), 0u, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                          IID_PPV_ARGS(child.GetAddressOf()))) || !child || !charged(hd.SizeInBytes)) {
+            return CaseResult::Fail(buffer ? "buffer-only parent not charged once as Copies"
+                                           : "texture parent not charged once as Textures");
+        }
+        heap.Reset();
+        if (!charged(hd.SizeInBytes)) return CaseResult::Fail("placed child lost parent charge");
+        child.Reset();
+        if (!charged(0u)) return CaseResult::Fail("final child release retained parent charge");
+        std::printf("[H09] %s: parent=65536, +child=65536, parent-release=65536, final=0\n",
+                    buffer ? "Copies" : "Textures");
+    }
+    return CaseResult::Pass();
+}
+
 inline pc_compat::test_runner::CaseResult RunH04cCommittedBufferFootprintOracle(ID3D12Device& device)
 {
     using Microsoft::WRL::ComPtr;
@@ -845,12 +896,7 @@ inline pc_compat::test_runner::CaseResult RunH04cCommittedBufferFootprintOracle(
     using CreateCommitted = HRESULT(STDMETHODCALLTYPE*)(ScarlettDevice*, const D3D12_HEAP_PROPERTIES*,
         D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
         const D3D12_CLEAR_VALUE*, REFIID, void**);
-    using CreateHeap = HRESULT(STDMETHODCALLTYPE*)(ScarlettDevice*, const D3D12_HEAP_DESC*, REFIID, void**);
-    using CreatePlaced = HRESULT(STDMETHODCALLTYPE*)(ScarlettDevice*, ID3D12Heap*, UINT64,
-        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
     const auto committed = std::bit_cast<CreateCommitted>(title.vtable[0xD8 / sizeof(FARPROC)]);
-    const auto createHeap = std::bit_cast<CreateHeap>(title.vtable[0xE0 / sizeof(FARPROC)]);
-    const auto placed = std::bit_cast<CreatePlaced>(title.vtable[0xE8 / sizeof(FARPROC)]);
 
     const auto bufferDesc = [](UINT64 width) {
         D3D12_RESOURCE_DESC desc{};
@@ -943,29 +989,7 @@ inline pc_compat::test_runner::CaseResult RunH04cCommittedBufferFootprintOracle(
                     static_cast<unsigned long long>(allocation));
     }
 
-    // A placed resource keeps its parent heap alive but must not be charged again.
-    D3D12_HEAP_DESC heapDesc{};
-    heapDesc.SizeInBytes = 65536ull;
-    heapDesc.Properties = heapProps(D3D12_HEAP_TYPE_DEFAULT);
-    heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
-    ComPtr<ID3D12Heap> heap;
-    const auto desc = bufferDesc(4096ull);
-    ComPtr<ID3D12Resource> child;
-    if (FAILED(createHeap(&title, &heapDesc, IID_PPV_ARGS(heap.GetAddressOf()))) ||
-        !totalsAre(heapDesc.SizeInBytes, 0ull) ||
-        FAILED(placed(&title, heap.Get(), 0ull, &desc, D3D12_RESOURCE_STATE_COMMON,
-                      nullptr, IID_PPV_ARGS(child.GetAddressOf()))) || !child ||
-        !totalsAre(heapDesc.SizeInBytes, 0ull)) {
-        return CaseResult::Fail("H04c placed buffer is not charged exactly once through its heap");
-    }
-    heap.Reset();
-    if (!totalsAre(heapDesc.SizeInBytes, 0ull)) {
-        return CaseResult::Fail("H04c placed buffer lost its parent heap charge");
-    }
-    child.Reset();
-    if (!totalsAre(0ull, 0ull)) return CaseResult::Fail("H04c placed parent lease did not release");
-    std::puts("[H04c] placed 4096 B buffer charged once through parent 65536 B heap, release zero");
-    return CaseResult::Pass();
+    return CheckH09TitleHeapClasses(title);
 }
 
 // Oracle verifying M05/R08/P08 Unified Physical Heap Budget Manager contracts:

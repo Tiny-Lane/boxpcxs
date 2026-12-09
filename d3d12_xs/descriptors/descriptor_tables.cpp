@@ -6755,8 +6755,6 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                     // canUseUnarmedFastList skips all remaining clean armed blocks in O(1).
                     const auto rebuildMirrorRoSummary = [&]() noexcept {
                         uint64_t armedCnt = 0ull;
-                        uint64_t armedFailCnt = 0ull;
-                        uint64_t armedDefCnt = 0ull;
                         uint64_t minPrim = UINT64_MAX, maxPrim = 0ull;
                         uint64_t minPeer = UINT64_MAX, maxPeer = 0ull;
                         heap->mirrorRoUnarmedIndices_.clear();
@@ -6775,7 +6773,6 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                             }
                             ++armedCnt;
                             if (blk.hasFailedSubPage != 0u) {
-                                ++armedFailCnt;
                                 try {
                                     heap->mirrorRoArmedFailIndices_.push_back(bi);
                                 } catch (...) {
@@ -6783,7 +6780,6 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                                 }
                             }
                             if (blk.hasDeferredSubPage != 0u) {
-                                ++armedDefCnt;
                                 try {
                                     heap->mirrorRoArmedDefIndices_.push_back(bi);
                                 } catch (...) {
@@ -6798,8 +6794,6 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                             }
                         }
                         heap->mirrorRoArmedCount_ = armedCnt;
-                        heap->mirrorRoArmedFailCount_ = armedFailCnt;
-                        heap->mirrorRoArmedDefCount_ = armedDefCnt;
                         heap->mirrorRoSummaryValid_ = summaryOk;
                         heap->mirrorRoFirstArmedPage_ = (armedCnt != 0ull && maxPrim != 0ull) ? minPrim : 0ull;
                         heap->mirrorRoLastArmedPage_ = (armedCnt != 0ull && maxPrim != 0ull) ? maxPrim : 0ull;

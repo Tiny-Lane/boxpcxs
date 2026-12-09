@@ -38,7 +38,6 @@ void ScarlettGpuTimestampProfile::RecordFrameDelta(UINT64 freqHz, UINT64 frameTi
         frameTicksSum3d.fetch_add(frameTicks, std::memory_order_relaxed);
         AtomicUpdateMax(frameTicksMax3d, frameTicks);
         presentCopyTicksSum3d.fetch_add(presentCopyTicks, std::memory_order_relaxed);
-        AtomicUpdateMax(presentCopyTicksMax3d, presentCopyTicks);
     }
 }
 
@@ -72,27 +71,20 @@ GpuUtilizationSnapshot ScarlettGpuTimestampProfile::GetUtilizationSnapshot3d() c
     GpuUtilizationSnapshot snap{};
     const UINT64 freqHz = gpuFrequencyHz.load(std::memory_order_relaxed);
     const UINT64 samples3d = frameSamples3d.load(std::memory_order_relaxed);
-    const UINT64 activeSamples3d = activeGpuFrameSamples3d.load(std::memory_order_relaxed);
     snap.gpuFrequencyHz = freqHz;
     snap.frameSamples3d = samples3d;
-    snap.activeFrameSamples3d = activeSamples3d;
     snap.activeSubmitCount3d = activeGpuSubmitCount3d.load(std::memory_order_relaxed);
     if (freqHz == 0ull) {
         return snap;
     }
     const double msPerTick = 1000.0 / static_cast<double>(freqHz);
     if (samples3d > 0ull) {
+        const double frameCount = static_cast<double>(samples3d);
         snap.frameSpanMs = static_cast<double>(frameTicksSum3d.load(std::memory_order_relaxed)) * msPerTick /
-            static_cast<double>(samples3d);
+            frameCount;
         snap.frameSpanMaxMs = static_cast<double>(frameTicksMax3d.load(std::memory_order_relaxed)) * msPerTick;
-    }
-    const UINT64 activeDenom = (activeSamples3d > 0ull) ? activeSamples3d : samples3d;
-    if (activeDenom > 0ull) {
         snap.activeGpuMs = static_cast<double>(activeGpuTicksSum3d.load(std::memory_order_relaxed)) * msPerTick /
-            static_cast<double>(activeDenom);
-    }
-    if (activeSamples3d > 0ull) {
-        snap.activeGpuMaxMs = static_cast<double>(activeGpuTicksMax3d.load(std::memory_order_relaxed)) * msPerTick;
+            frameCount;
     }
     snap.gpuBusyPct = ComputeGpuBusyPct(snap.activeGpuMs, snap.frameSpanMs);
     return snap;

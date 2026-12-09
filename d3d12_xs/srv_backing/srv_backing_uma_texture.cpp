@@ -189,11 +189,10 @@ inline srv_backing::TextureContentKey MakeTextureContentKey(
 
 inline UINT64 ResolveKeptCapForBudget(const std::shared_ptr<ScarlettVramBudget>& budget) noexcept
 {
-    if (budget) {
-        const UINT64 cap = budget->ComputeKeptCacheLimitBytes(false);
-        if (cap > 0ull) return cap;
-    }
-    return srv_backing::TextureContentStore::kMinKeptCapBytes;
+    // Only a missing budget owner uses the compatibility default. A zero
+    // returned by the budget, including the explicit environment limit, is a cap.
+    return budget ? budget->ComputeKeptCacheLimitBytes(false)
+                  : srv_backing::TextureContentStore::kMinKeptCapBytes;
 }
 
 inline void SyncBudgetKeptCacheBytes(
@@ -1462,6 +1461,20 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
     UINT64 curFrame,
     const CacheTrimDecision* precomputedDecision) noexcept
 {
+    return TrimKeptTexturesForMode(
+        keptCapBytes, curFrame, precomputedDecision, srv_backing::KeptTrimMode::BudgetMaintenance);
+}
+
+UINT64 ScarlettSrvBackingResolver::PurgeKeptTextures(UINT64 curFrame) noexcept
+{
+    return TrimKeptTexturesForMode(0ull, curFrame, nullptr, srv_backing::KeptTrimMode::ForcedPurge);
+}
+
+UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesForMode(
+    UINT64 keptCapBytes, UINT64 curFrame,
+    const CacheTrimDecision* precomputedDecision, srv_backing::KeptTrimMode mode) noexcept
+{
+    const auto policy = srv_backing::GetKeptTrimPolicy(mode);
     TextureEvictionFn evictionFn = nullptr;
     void* evictionCtx = nullptr;
     std::shared_ptr<ScarlettVramBudget> budget = srv_backing::UmaTextureLifecycleHelper::SnapshotBudget(*this);
@@ -1516,14 +1529,11 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
                 }
             };
 
-            // The fair cursor scans every binding over successive passes; an explicit
-            // zero budget also examines recently touched bindings for dead VAs.
-            const bool forceFullSweep = (keptCapBytes == 0ull);
-            const size_t maxScan = forceFullSweep ? umaTextureLru_.size() : size_t{4096u};
-            const size_t maxCands = forceFullSweep ? 2048u : 512u;
-            deadVaSweepCursor_.Scan(umaTextureLru_, maxScan, [&](const UmaTextureKey& key) noexcept {
-                (void)tryPushCand(umaTextures_.find(key), /*ignoreRecency=*/forceFullSweep);
-                return cands.size() < maxCands;
+            // A normal budget target of zero still uses bounded, recent-aware
+            // maintenance. Only an explicit purge examines recently touched bindings.
+            deadVaSweepCursor_.Scan(umaTextureLru_, policy.maxScan, [&](const UmaTextureKey& key) noexcept {
+                (void)tryPushCand(umaTextures_.find(key), /*ignoreRecency=*/policy.forced);
+                return cands.size() < policy.maxCandidates;
             });
         }
         struct ConfirmedDeadCand {
@@ -1598,7 +1608,6 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
                     try { detached.push_back(std::move(db)); } catch (...) { break; }
                 }
             }
-            const UINT64 storeKeptCap = (keptCapBytes > 0ull) ? keptCapBytes : 0ull;
             UINT64 detachedCount = 0ull;
             for (auto& db : detached) {
                 bool becameUnref = false, enteredKept = false;
@@ -1606,7 +1615,7 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
                 UINT64 storeEvictedBytes = 0ull;
                 if (db.hosted) {
                     srv_backing::TextureContentStore::Instance().ReleaseBinding(
-                        db.hosted, effectiveFrame, storeKeptCap, /*allowKeep=*/(storeKeptCap > 0ull),
+                        db.hosted, effectiveFrame, keptCapBytes, /*allowKeep=*/(keptCapBytes > 0ull),
                         storeEvicted, storeEvictedBytes, becameUnref, enteredKept);
                 } else {
                     becameUnref = true;
@@ -1644,7 +1653,7 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
     // Step 2: Trim ONLY unreferenced kept textures (activeBindings == 0) down to the unified
     // Class::Cache budget decision (never touching any live texture).
     UINT64 targetKeptBytes = keptCapBytes;
-    bool shouldReleaseEmptySpares = (keptCapBytes == 0ull);
+    bool shouldReleaseEmptySpares = policy.forced;
     if (precomputedDecision != nullptr) {
         if (precomputedDecision->shouldTrimKept) {
             targetKeptBytes = (std::min)(targetKeptBytes, precomputedDecision->targetKeptBytes);
@@ -1659,11 +1668,9 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
         }
         shouldReleaseEmptySpares |= dec.shouldReleaseEmptySubHeaps;
     }
-    const UINT64 minSafeAge = (keptCapBytes == 0ull)
-        ? 0ull : srv_backing::TextureContentStore::kDefaultSafeImmediateDropAgeFrames;
     const size_t droppedBefore = immediateDrops.size() + retireDrops.size();
     srv_backing::TextureContentStore::Instance().TrimKeptForOwner(
-        this, targetKeptBytes, effectiveFrame, minSafeAge,
+        this, targetKeptBytes, effectiveFrame, policy.minSafeDropAgeFrames,
         immediateDrops, immediateDropBytes, retireDrops);
     const size_t keptDroppedCount = (immediateDrops.size() + retireDrops.size()) - droppedBefore;
     UINT64 keptDroppedTotalBytes = immediateDropBytes;
@@ -1689,14 +1696,14 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
         srv_backing::PlacedUmaTextureHeapPool::Instance().TrimEmptySpares(device_.Get());
     }
     srv_backing::UmaTextureLifecycleHelper::CompleteFreedResourcesAccounting(
-        device_.Get(), budget, totalFreedTexNow, droppedBufBytes, keptCapBytes == 0ull);
+        device_.Get(), budget, totalFreedTexNow, droppedBufBytes, policy.forced);
     if (budget) {
         if (keptDroppedCount > 0u) {
             budget->RecordKeptCacheDropped(static_cast<UINT64>(keptDroppedCount), keptDroppedTotalBytes);
         }
         SyncBudgetKeptCacheBytes(this, budget);
     }
-    (void)uma_upload::TrimIdleImmediateUploaders(keptCapBytes == 0ull ? 0ull : 5000ull);
+    (void)uma_upload::TrimIdleImmediateUploaders(policy.minUploaderIdleMs);
     return reclaimedTotalBytes;
 }
 
@@ -1710,10 +1717,8 @@ UINT64 ScarlettSrvBackingResolver::TrimTextureCacheToTotalBudget(UINT64 targetBy
         const UINT64 curKeptBytes = KeptTextureBytes();
         const UINT64 freeHeapBytes = srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
         const auto dec = budget->ComputeKeptCacheTrimDecision(curKeptBytes, freeHeapBytes, 0ull, false);
-        const UINT64 baseCap = (dec.keptCapBytes > 0ull)
-            ? dec.keptCapBytes : srv_backing::TextureContentStore::kMinKeptCapBytes;
         const UINT64 keptCap = (liveNow >= targetBytes) ? 0ull
-            : (std::min)(baseCap, targetBytes - liveNow);
+            : (std::min)(dec.keptCapBytes, targetBytes - liveNow);
         return TrimKeptTexturesToBudget(keptCap, 0ull, &dec);
     }
     const UINT64 keptCap = (liveNow >= targetBytes) ? 0ull
@@ -1977,7 +1982,7 @@ HRESULT ScarlettSrvBackingResolver::CreateUmaTextureWithOomRetry(
     // NEVER evict live referenced textures!
     const auto reclaimKeptForOom = [&]() noexcept -> bool {
         const UINT64 drained = DrainRetiredResources();
-        const UINT64 trimmedKept = TrimKeptTexturesToBudget(0ull);
+        const UINT64 trimmedKept = PurgeKeptTextures();
         if (trimmedKept > 0ull) (void)DrainRetiredResources();
         pool.TrimEmptySpares(device_.Get());
         return drained > 0ull || trimmedKept > 0ull;

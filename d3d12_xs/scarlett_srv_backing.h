@@ -9,6 +9,7 @@
 #include "scarlett_vram_budget.h"
 #include "../xg_xs/rdna2_tiling.h"
 #include "srv_backing/dead_va_sweep_cursor.h"
+#include "srv_backing/kept_trim_policy.h"
 #include "srv_backing/srv_backing_formats.h"
 #include "srv_backing/srv_backing_layout.h"
 
@@ -268,6 +269,8 @@ public:
         UINT64 keptCapBytes,
         UINT64 curFrame = 0ull,
         const CacheTrimDecision* precomputedDecision = nullptr) noexcept;
+    // Explicit cache purge for OOM recovery. A budgeted target of zero is not a purge.
+    UINT64 PurgeKeptTextures(UINT64 curFrame = 0ull) noexcept;
     srv_backing::TextureContentStoreStats SnapshotTextureContentStoreStats() const noexcept;
     UINT64 KeptTextureBytes() const noexcept;
     UINT64 TrimUmaBuffersTo(UINT64 targetBytes) noexcept;
@@ -551,6 +554,9 @@ private:
         const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo = nullptr,
         bool* outNeedsZeroClear = nullptr,
         UINT64* outPlacedBytes = nullptr) noexcept;
+    UINT64 TrimKeptTexturesForMode(
+        UINT64 keptCapBytes, UINT64 curFrame,
+        const CacheTrimDecision* precomputedDecision, srv_backing::KeptTrimMode mode) noexcept;
     void InsertOrReuseUmaTexture(const UmaTextureKey& key,
                                  std::shared_ptr<srv_backing::HostedUmaTexture> hosted,
                                  bool isNewlyAllocated,

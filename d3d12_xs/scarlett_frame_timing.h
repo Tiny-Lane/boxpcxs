@@ -208,10 +208,6 @@ public:
             }
             changed_.wait_until(lock, ev.nextTick < timeoutAt ? ev.nextTick : timeoutAt);
         }
-        if (timeoutMs == 0u && tokenOnTimeout) {
-            *token = NextToken();
-            return DXGI_ERROR_WAIT_TIMEOUT;
-        }
         return DXGI_ERROR_INVALID_CALL;
     }
 
@@ -285,9 +281,7 @@ private:
         if (now < phase) {
             return phase;
         }
-        if (interval_.count() <= 0) {
-            return now;
-        }
+        // All callers hold mutex_ and have established a positive interval.
         return now + interval_ - ((now - phase) % interval_);
     }
 

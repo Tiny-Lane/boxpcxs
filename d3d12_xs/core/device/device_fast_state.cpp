@@ -814,7 +814,7 @@ bool TryReclaimVramOnOom(ScarlettDevice* self) noexcept
         self->vramBudget->RefreshMemoryInfo(true);
     } catch (...) {
     }
-    self->srvBacking->TrimKeptTexturesToBudget(0ull);
+    self->srvBacking->PurgeKeptTextures();
     self->srvBacking->TrimUmaBuffersTo(16ull * 1024ull * 1024ull);
     self->srvBacking->DrainRetiredResources();
     return true;

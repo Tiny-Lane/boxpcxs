@@ -2005,7 +2005,6 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             outOverflowMeta->pendingVaShard = pendingStamp.guardShard;
             outOverflowMeta->pendingVaEpoch = pendingStamp.epoch;
             outOverflowMeta->pendingVaEpochMode = pendingStamp.epochMode;
-            outOverflowMeta->pendingNullRetryBucket = pendingStamp.nullRetryBucket;
         }
         if (!resolvedOk) {
             return false;

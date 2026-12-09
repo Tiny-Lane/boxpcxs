@@ -810,8 +810,6 @@ void ScarlettDescriptorBridge::Heap::DisarmMirrorRoGuardLocked() const noexcept
     mirrorRoUnarmedIndices_.clear();
     mirrorRoArmedFailIndices_.clear();
     mirrorRoArmedDefIndices_.clear();
-    mirrorRoArmedFailCount_ = 0ull;
-    mirrorRoArmedDefCount_ = 0ull;
     mirrorRoSummaryValid_ = false;
     mirrorRoBasePage_ = 0ull;
     mirrorRoArmedCount_ = 0ull;

@@ -4957,10 +4957,11 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             const uint32_t last3dMode = pt.last3dComposeMode.load(std::memory_order_relaxed);
             appendFmt(std::snprintf(
                 line, sizeof(line),
-                "[pc_compat][present_planes_telemetry] presents=%llu presents3d=%llu "
-                "latest(planes=%u mode=%s compose=%u p0=%ux%u(fmt=%u,cs=%u,st=0x%X) p1Fmt=%u bb=%ux%u(fmt=%u,cs=%u,hdr=%u) sub=%u) "
-                "last3d(planes=%u mode=%s compose=%u p0=%ux%u(fmt=%u,cs=%u,st=0x%X) p1Fmt=%u bbFmt=%u bbCs=%u sub=%u) "
-                "modes(copy1=%llu blit1=%llu compose2=%llu clear=%llu twoPlane=%llu)\n",
+                "[pc_compat][present_planes_telemetry] prepared=%llu prepared3d=%llu "
+                "latestPrepared(planes=%u mode=%s compose=%u p0=%ux%u(fmt=%u,cs=%u,st=0x%X) p1Fmt=%u bb=%ux%u(fmt=%u,cs=%u,hdr=%u) sub=%u) "
+                "lastPrepared3d(planes=%u mode=%s compose=%u p0=%ux%u(fmt=%u,cs=%u,st=0x%X) p1Fmt=%u bbFmt=%u bbCs=%u sub=%u) "
+                "preparedModes(copy1=%llu blit1=%llu compose2=%llu clear=%llu twoPlane=%llu) "
+                "dxgiResults=%llu dxgiAccepted=%llu dxgiAccepted3d=%llu lastDxgiHr=0x%08lX\n",
                 static_cast<unsigned long long>(presCalls),
                 static_cast<unsigned long long>(pres3dCalls),
                 pt.latestPlaneCount.load(std::memory_order_relaxed),
@@ -4994,7 +4995,11 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<unsigned long long>(pt.blit1Count.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(pt.compose2Count.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(pt.clearCount.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(pt.twoPlaneCount.load(std::memory_order_relaxed))));
+                static_cast<unsigned long long>(pt.twoPlaneCount.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.dxgiResults.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.dxgiAccepted.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(pt.dxgiAccepted3d.load(std::memory_order_relaxed)),
+                static_cast<unsigned long>(pt.latestDxgiResult.load(std::memory_order_relaxed))));
 
             appendFmt(std::snprintf(
                 line, sizeof(line),

@@ -107,7 +107,6 @@ struct HostedUmaTexture {
 class TextureContentStore final {
 public:
     static constexpr UINT64 kMinKeptCapBytes = 128ull * 1024ull * 1024ull;
-    static constexpr UINT64 kDefaultSafeImmediateDropAgeFrames = 4ull;
 
     static TextureContentStore& Instance() noexcept
     {

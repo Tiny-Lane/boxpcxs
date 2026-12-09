@@ -2773,6 +2773,22 @@ void RegisterUmaJournalAndRangesCases(std::vector<pc_compat::test_runner::CaseSp
     using pc_compat::test_runner::kDepCpu;
     using pc_compat::test_runner::kDepGpu;
 
+    cases.push_back(pc_compat::test_runner::CaseSpec{
+        "h09-title-parent-heap-class", "memory", "budget,placed", kDepGpu, false, false, false,
+        "Native 64 KiB buffer-only and texture parent charges until the final placed child releases",
+        [](const pc_compat::test_runner::CaseContext&) {
+            using namespace pc_compat::d3d12_internal;
+            Microsoft::WRL::ComPtr<ID3D12Device> device;
+            if (!CreateOracleD3D12Device(device))
+                return pc_compat::test_runner::CaseResult::Blocked("H09: D3D12 device required");
+            ScarlettDevice title{};
+            title.vtable = GetScarlettDeviceVTable();
+            title.desktop = device;
+            title.vramBudget = std::make_shared<ScarlettVramBudget>();
+            title.lifecycleState = std::make_shared<ResourceLifecycleState>();
+            title.lifecycleState->vramBudget = title.vramBudget;
+            return pc_compat::tests::memory::CheckH09TitleHeapClasses(title);
+        }});
     cases.push_back(MakeCaseSpec(
         "uma-span-coalescing", "memory", "uma,ranges", kDepCpu, true, true, false,
         "UMA buffer span accumulation and in-place coalescing CPU unit test",
