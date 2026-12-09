@@ -222,6 +222,22 @@ struct FileHandle {
     FileHandle& operator=(const FileHandle&) = delete;
 };
 
+HRESULT AcquirePipelineCacheWriter(const std::filesystem::path& directory, FileHandle& lease)
+{
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if (error) {
+        return HRESULT_FROM_WIN32(error.value());
+    }
+    // The directory-level history files are shared by every adapter. A live
+    // exclusive file handle grants one writer across processes and file aliases.
+    // Delete-on-close also releases the lease when the process terminates.
+    const auto lockPath = directory / L"pipeline_library.writer.lock";
+    lease.value = CreateFileW(lockPath.c_str(), GENERIC_WRITE | DELETE, 0u,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    return lease.value == INVALID_HANDLE_VALUE ? LastErrorHr() : S_OK;
+}
+
 struct MappedFile {
     FileHandle file;
     FileHandle mapping;
@@ -555,6 +571,7 @@ std::string ComputeUsageKey(const std::array<uint8_t, 32>& sha)
 // independently of large driver-library snapshots, including during a compile stall.
 struct WarmPipelineUsageBook {
     std::filesystem::path path;
+    bool writable = false;
     std::unordered_set<std::string> loaded; // Immutable after Open().
     std::mutex mutex;
     std::unordered_set<std::string> observed; // Protected by mutex.
@@ -631,7 +648,7 @@ struct WarmPipelineUsageBook {
     try
     {
         const std::lock_guard saveLock(saveMutex);
-        if (path.empty()) {
+        if (!writable) {
             return S_FALSE;
         }
         std::vector<std::string> lines;
@@ -719,7 +736,7 @@ struct WarmPipelineUsageBook {
             }
             ++generation;
         }
-        if (!persistNow || path.empty()) {
+        if (!persistNow || !writable) {
             return;
         }
         const std::lock_guard saveLock(saveMutex);
@@ -756,6 +773,8 @@ struct TranslatedPipelineLibrary::Impl {
 #pragma warning(pop)
 #endif
     std::filesystem::path path;
+    FileHandle writerLease;
+    HRESULT writerStatus = S_FALSE;
     PipelineCacheHeader header;
     HRESULT status = E_INVALIDARG;
     bool staticSamplerDiskCacheAllowed = false;
@@ -840,6 +859,10 @@ struct TranslatedPipelineLibrary::Impl {
         if (!device) {
             return;
         }
+        status = device->QueryInterface(IID_PPV_ARGS(device1.GetAddressOf()));
+        if (FAILED(status)) {
+            return;
+        }
         // Key both filename and PCPL v5 header on reboot-stable PCI hardware
         // IDs + UMD driver version rather than the volatile per-boot DXGI LUID.
         const LUID luid = device->GetAdapterLuid();
@@ -850,8 +873,7 @@ struct TranslatedPipelineLibrary::Impl {
         staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapter.vendorId);
         // Unknown identities must keep the native library in memory. In
         // particular, do not read history or sweep snapshots in that case.
-        if (!directory.empty() && adapter.hasHardwareIds && adapter.vendorId != 0u &&
-            effectiveDriverVersion != 0u) {
+        if (!directory.empty() && adapter.hasHardwareIds && adapter.vendorId != 0u) {
             const uint64_t stableAdapterHash = ExtractStableAdapterHash(header);
             const std::wstring name = FormatStablePipelineLibraryFileName(stableAdapterHash);
             std::error_code error;
@@ -862,19 +884,17 @@ struct TranslatedPipelineLibrary::Impl {
                 status = HRESULT_FROM_WIN32(error.value());
                 return;
             }
-            // Sweep orphaned .psolib.<dead-pid>.*.tmp snapshots left by crashed runs.
-            (void)SweepStalePipelineLibraryTempFiles(path.parent_path());
-            warmCompute.path = path.parent_path() / L"warm_compute_psos.txt";
-            slowCompute.path = path.parent_path() / L"slow_compute_psos.txt";
+            const auto root = path.parent_path();
+            writerStatus = AcquirePipelineCacheWriter(root, writerLease);
+            if (writerStatus == S_OK) {
+                (void)SweepStalePipelineLibraryTempFiles(root);
+                warmCompute.writable = slowCompute.writable = true;
+            }
+            warmCompute.path = root / L"warm_compute_psos.txt";
+            slowCompute.path = root / L"slow_compute_psos.txt";
             warmCompute.Load();
             slowCompute.Load();
         }
-        ComPtr<ID3D12Device1> queriedDevice1;
-        status = device->QueryInterface(IID_PPV_ARGS(queriedDevice1.GetAddressOf()));
-        if (FAILED(status)) {
-            return;
-        }
-        device1 = queriedDevice1;
         lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
         if (openExisting && !path.empty()) {
             status = OpenSnapshot(path, snapshot);
@@ -1474,6 +1494,13 @@ struct TranslatedPipelineLibrary::Impl {
         if (path.empty()) {
             return S_FALSE;
         }
+        if (writerStatus != S_OK) {
+            // A competing library may serve the published snapshot and make
+            // local stores. It has no authority to publish its stale view.
+            const std::shared_lock libraryLock(libraryMutex);
+            return force && (forceRewrite || generation != savedGeneration.load(std::memory_order_acquire))
+                ? writerStatus : S_FALSE;
+        }
         const auto now = Clock::now();
         if (!force && !forceRewrite && lastSaveAttempt != Clock::time_point::min() &&
             now - lastSaveAttempt < pso_internal::kDefaultLibrarySaveInterval) {
@@ -1630,6 +1657,7 @@ TranslatedPipelineLibrary::TranslatedPipelineLibrary(
 TranslatedPipelineLibrary::~TranslatedPipelineLibrary() { SaveIfDirty(true); }
 HRESULT TranslatedPipelineLibrary::Status() const noexcept { return impl_->status; }
 const std::filesystem::path& TranslatedPipelineLibrary::Path() const noexcept { return impl_->path; }
+bool TranslatedPipelineLibrary::CanPersistToDisk() const noexcept { return impl_->writerStatus == S_OK; }
 bool TranslatedPipelineLibrary::StaticSamplerDiskCacheAllowed() const noexcept { return impl_->staticSamplerDiskCacheAllowed; }
 bool TranslatedPipelineLibrary::IsWarmLibrary() const noexcept { return impl_->warmOnDisk; }
 bool TranslatedPipelineLibrary::IsWarmCacheServing() const noexcept { return impl_->IsWarmServing(); }

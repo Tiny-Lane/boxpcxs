@@ -1185,6 +1185,22 @@ bool CheckFingerprintAndKeyParity()
     return true;
 }
 
+inline constexpr wchar_t kWriterLeaseProbeDirectory[] = L"BOXPCXS_TEST_WRITER_LEASE_DIRECTORY";
+
+bool CheckCacheWriterLeaseChild(bool expectWriter)
+{
+    wchar_t directory[32768]{};
+    const DWORD len = GetEnvironmentVariableW(kWriterLeaseProbeDirectory, directory, std::size(directory));
+    ComPtr<ID3D12Device> device;
+    if (len == 0u || len >= std::size(directory) || !CreateWarpDevice(device)) {
+        return false;
+    }
+    TranslatedPipelineLibrary lib(device.Get(), directory);
+    return lib.Status() == S_OK && !lib.Path().empty() &&
+        (expectWriter ? lib.CanPersistToDisk() :
+            (!lib.CanPersistToDisk() && FAILED(lib.SaveIfDirty(/*force=*/true, /*forceRewrite=*/true))));
+}
+
 bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::vector<uint8_t>& csBytecode)
 {
     // 1. Retryable HR classifier.
@@ -1289,6 +1305,55 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
         (void)compiler->Shutdown();
         if (FAILED(lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false))) {
             std::fprintf(stderr, "FAIL: initial SaveIfDirty failed\n");
+            return false;
+        }
+    }
+
+    // A second process and a second in-process device library can read the
+    // snapshot, but only one owner may publish into a cache directory.
+    {
+        TempDirGuard directory;
+        if (directory.path.empty()) {
+            return false;
+        }
+        constexpr wchar_t firstKey[] = L"C_writer_lease_first";
+        constexpr wchar_t localKey[] = L"C_writer_lease_local";
+        constexpr wchar_t lastKey[] = L"C_writer_lease_last";
+        auto writer = std::make_unique<TranslatedPipelineLibrary>(device, directory.path);
+        if (FAILED(writer->Status()) || !writer->CanPersistToDisk() ||
+            writer->StorePipeline(firstKey, realPso.Get()) != S_OK ||
+            writer->SaveIfDirty(/*force=*/true) != S_OK) {
+            std::fprintf(stderr, "FAIL: cache writer did not publish its original snapshot\n");
+            return false;
+        }
+        TranslatedPipelineLibrary reader(device, directory.path);
+        ComPtr<ID3D12PipelineState> loaded;
+        if (FAILED(reader.Status()) || reader.CanPersistToDisk() || !reader.IsWarmLibrary() ||
+            reader.TryLoadCompute(firstKey, csDesc, IID_PPV_ARGS(loaded.GetAddressOf())) != S_OK ||
+            reader.StorePipeline(localKey, realPso.Get()) != S_OK ||
+            !FAILED(reader.SaveIfDirty(/*force=*/true, /*forceRewrite=*/true)) ||
+            !pc_compat::test_fixtures::RunSelfWithEnvironment(kWriterLeaseProbeDirectory, directory.path.c_str(),
+                L"--pso-writer-lease-blocked", 15000u)) {
+            std::fprintf(stderr, "FAIL: competing PSO instance could not read or acquired write access\n");
+            return false;
+        }
+        if (writer->StorePipeline(lastKey, realPso.Get()) != S_OK ||
+            writer->SaveIfDirty(/*force=*/true) != S_OK) {
+            return false;
+        }
+        writer.reset();
+        if (!pc_compat::test_fixtures::RunSelfWithEnvironment(kWriterLeaseProbeDirectory, directory.path.c_str(),
+                L"--pso-writer-lease-available", 15000u)) {
+            std::fprintf(stderr, "FAIL: cache writer lease survived release\n");
+            return false;
+        }
+        TranslatedPipelineLibrary successor(device, directory.path);
+        loaded.Reset();
+        if (FAILED(successor.Status()) || !successor.CanPersistToDisk() ||
+            successor.TryLoadCompute(lastKey, csDesc, IID_PPV_ARGS(loaded.GetAddressOf())) != S_OK ||
+            !loaded || SUCCEEDED(successor.TryLoadCompute(
+                localKey, csDesc, IID_PPV_ARGS(loaded.ReleaseAndGetAddressOf())))) {
+            std::fprintf(stderr, "FAIL: competing instance changed the published PSO snapshot\n");
             return false;
         }
     }
@@ -4824,6 +4889,9 @@ int main(int argc, char** argv)
         const std::string_view arg(argv[1]);
         if (arg.starts_with(kTranslatedConfigProbe)) {
             return RunTranslatedConfigTestChild(arg.substr(kTranslatedConfigProbe.size())) ? 0 : 1;
+        }
+        if (arg == "--pso-writer-lease-blocked" || arg == "--pso-writer-lease-available") {
+            return CheckCacheWriterLeaseChild(arg == "--pso-writer-lease-available") ? 0 : 1;
         }
     }
     namespace tr = pc_compat::test_runner;

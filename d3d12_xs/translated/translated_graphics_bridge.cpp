@@ -1591,7 +1591,7 @@ void RecordGraphicsWarmState(
     const GraphicsDepthStencilState& depthStencil,
     bool rect, uint64_t gsIdentity) noexcept
 {
-    if (!library || library->Path().empty()) return;
+    if (!library || !library->CanPersistToDisk()) return;
     RecordGraphicsWarmStateToCacheDir(
         library->Path().parent_path(), pack, spec, plan, desc, depthStencil, rect, gsIdentity);
 }
