@@ -4306,18 +4306,6 @@ bool CanTransitionCommonCopyResource(
     return QueryHeapTransitionClassCached(resource, side) == HeapTransitionClass::Transitionable;
 }
 
-UINT ComputeMaxTextureSubresources(const D3D12_RESOURCE_DESC& desc) noexcept
-{
-    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        return 1u;
-    }
-    const UINT mips = desc.MipLevels > 0u ? static_cast<UINT>(desc.MipLevels) : 1u;
-    const UINT slices = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-        ? 1u
-        : (desc.DepthOrArraySize > 0u ? static_cast<UINT>(desc.DepthOrArraySize) : 1u);
-    return mips * slices * 2u;
-}
-
 void RetainTransferResourceDedup(
     std::vector<ComPtr<ID3D12Resource>>& retained,
     ID3D12Resource* resource) noexcept
@@ -9455,11 +9443,6 @@ bool HasClearRestoreTag(ID3D12Resource* resource, void* side) noexcept
 bool CanTransitionCopyResource(ID3D12Resource* resource, void* side) noexcept
 {
     return CanTransitionCommonCopyResource(resource, static_cast<CommandListCoreSideState*>(side));
-}
-
-UINT MaxTextureSubresources(const D3D12_RESOURCE_DESC& desc) noexcept
-{
-    return ComputeMaxTextureSubresources(desc);
 }
 
 bool TryCopyUmaBufferFromCpu(

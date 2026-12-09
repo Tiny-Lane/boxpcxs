@@ -410,7 +410,6 @@ bool HasClearRestoreCommonTag(ID3D12Resource* resource, CommandListCoreSideState
 bool IsBufferResourceCached(ID3D12Resource* resource, CommandListCoreSideState* side) noexcept;
 bool CanTransitionCommonCopyResource(
     ID3D12Resource* resource, CommandListCoreSideState* side = nullptr) noexcept;
-UINT ComputeMaxTextureSubresources(const D3D12_RESOURCE_DESC& desc) noexcept;
 
 struct CommonCopyBarrierContext {
     D3D12_RESOURCE_BARRIER pre[2]{};

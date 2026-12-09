@@ -24,7 +24,6 @@ bool IsUploadOrReadbackHeap(ID3D12Resource* resource, void* side) noexcept;
 bool IsBufferCached(ID3D12Resource* resource, void* side) noexcept;
 bool HasClearRestoreTag(ID3D12Resource* resource, void* side) noexcept;
 bool CanTransitionCopyResource(ID3D12Resource* resource, void* side) noexcept;
-UINT MaxTextureSubresources(const D3D12_RESOURCE_DESC& desc) noexcept;
 bool TryCopyUmaBufferFromCpu(
     ScarlettCommandList* self,
     void* side,
@@ -494,6 +493,24 @@ HRESULT CheckProjectedTextureSource(
     return S_OK;
 }
 
+UINT CopySubresourceCount(const ScarlettCommandList& self, ID3D12Resource& resource,
+                          const D3D12_RESOURCE_DESC& desc) noexcept
+{
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 0u;
+    auto* device = self.cachedDesktopDevice.Get();
+    ComPtr<ID3D12Device> owner;
+    if (!device && SUCCEEDED(resource.GetDevice(IID_PPV_ARGS(owner.GetAddressOf())))) {
+        device = owner.Get();
+    }
+    if (!device) return 0u;
+
+    // The native resource description supplies the actual mip and array counts.
+    // Ask the existing format policy for the plane count before recording copies.
+    const UINT slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
+    const UINT planes = pc_compat::scarlett_format_policy_detail::QueryFormatPlaneCount(*device, desc.Format);
+    return desc.MipLevels * slices * planes;
+}
+
 // Buffer-mediated CopyTextureRegion for incompatible desktop formats that share
 // identical block/element storage size (e.g. BC3 <-> BC7, BC1 <-> BC4, BC7 <-> R32G32B32A32_UINT,
 // R32_UINT <-> R9G9B9E5_SHAREDEXP). Copies src subresource region -> transient DEFAULT
@@ -517,8 +534,8 @@ HRESULT RecordBufferMediatedTextureRegionCopy(
         dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
         srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
         dstDesc.SampleDesc.Count > 1u || srcDesc.SampleDesc.Count > 1u ||
-        dstSub >= copy_detail::MaxTextureSubresources(dstDesc) ||
-        srcSub >= copy_detail::MaxTextureSubresources(srcDesc)) {
+        dstSub >= CopySubresourceCount(*self, *dstNative, dstDesc) ||
+        srcSub >= CopySubresourceCount(*self, *srcNative, srcDesc)) {
         return DXGI_ERROR_UNSUPPORTED;
     }
     const DXGI_FORMAT dstCopyFmt = ResolveConcreteTextureCopyFormat(dstDesc.Format);
@@ -944,7 +961,7 @@ void CopyTextureRegionCommon(
                 SUCCEEDED(GetBufferBackingHeapProperties(*dstNative, &dstHeap, nullptr)) &&
                 !IsUploadHeapType(dstHeap.Type) &&
                 (dstSnap.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
-                 dstSnap.SubresourceIndex < copy_detail::MaxTextureSubresources(dstDesc));
+                 dstSnap.SubresourceIndex < CopySubresourceCount(*self, *dstNative, dstDesc));
             if (dstReady) {
                 D3D12_TEXTURE_COPY_LOCATION dstNativeLoc = dstSnap;
                 D3D12_TEXTURE_COPY_LOCATION srcNativeLoc = srcSnap;
@@ -1004,7 +1021,7 @@ void CopyTextureRegionCommon(
                         SUCCEEDED(GetBufferBackingHeapProperties(*srcNative, &srcHeap, nullptr)) &&
                         srcHeap.Type != D3D12_HEAP_TYPE_READBACK &&
                         (srcSnap.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
-                         srcSnap.SubresourceIndex < copy_detail::MaxTextureSubresources(srcDesc));
+                         srcSnap.SubresourceIndex < CopySubresourceCount(*self, *srcNative, srcDesc));
                     srcNativeLoc.pResource = srcNative;
                     if (srcReady && projectedSource) {
                         if (projection.nativeOffset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0ull ||
@@ -1187,8 +1204,11 @@ HRESULT RecordWholeTextureCopy(
     }
     void* const side = copy_detail::SideStateFor(&self);
     if (!pc_compat::native_transfer::detail::AreTextureResourceCopyFormatsCompatible(dstDesc.Format, srcDesc.Format)) {
-        const UINT subCount = copy_detail::MaxTextureSubresources(dstDesc);
-        if (dstDesc.SampleDesc.Count != 1u || subCount == 0u) return DXGI_ERROR_UNSUPPORTED;
+        const UINT subCount = CopySubresourceCount(self, dst, dstDesc);
+        if (dstDesc.SampleDesc.Count != 1u || subCount == 0u ||
+            subCount != CopySubresourceCount(self, src, srcDesc)) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
         for (UINT sub = 0u; sub < subCount; ++sub) {
             const HRESULT hr = RecordBufferMediatedTextureRegionCopy(
                 &self, side, &dst, dstDesc, sub, 0u, 0u, 0u, &src, srcDesc, sub, nullptr, /*wholeResource=*/true);
