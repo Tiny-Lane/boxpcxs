@@ -478,11 +478,6 @@ struct BudgetEventCounters {
     UINT64 overBudgetMs = 0ull;
     UINT64 keptDroppedCount = 0ull;
     UINT64 keptDroppedBytes = 0ull;
-    UINT64 streamedPastTarget = 0ull;
-    UINT64 streamedOwnHeap = 0ull;
-    UINT64 streamedPlaced = 0ull;
-    UINT64 streamedPlacedSmall4k = 0ull;
-    UINT64 streamedPlacedSmallSavedBytes = 0ull;
     UINT64 residencyPriorityApplied = 0ull;
     UINT64 residencyPriorityFailed = 0ull;
 };

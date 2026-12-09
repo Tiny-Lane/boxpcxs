@@ -634,27 +634,6 @@ void ScarlettVramBudget::RecordKeptCacheDropped(UINT64 count, UINT64 bytes) noex
     }
 }
 
-void ScarlettVramBudget::RecordStreamedPlacement(
-    bool small4k,
-    UINT64 savedBytes,
-    bool pastTarget,
-    bool ownHeap) noexcept
-{
-    streamedPlacedCount_.fetch_add(1ull, std::memory_order_relaxed);
-    if (small4k) {
-        streamedPlacedSmall4kCount_.fetch_add(1ull, std::memory_order_relaxed);
-        if (savedBytes > 0ull) {
-            streamedPlacedSmallSavedBytes_.fetch_add(savedBytes, std::memory_order_relaxed);
-        }
-    }
-    if (pastTarget) {
-        streamedPastTargetCount_.fetch_add(1ull, std::memory_order_relaxed);
-    }
-    if (ownHeap) {
-        streamedOwnHeapCount_.fetch_add(1ull, std::memory_order_relaxed);
-    }
-}
-
 PhysicalMemorySnapshot ScarlettVramBudget::SnapshotPhysicalAccount() const noexcept
 {
     return account_ ? account_->Snapshot() : PhysicalMemorySnapshot{};
@@ -674,11 +653,6 @@ BudgetEventCounters ScarlettVramBudget::SnapshotEventCounters(bool reset) const 
     out.overBudgetMs = readOrSwap(overBudgetMs_);
     out.keptDroppedCount = readOrSwap(keptDroppedCount_);
     out.keptDroppedBytes = readOrSwap(keptDroppedBytes_);
-    out.streamedPastTarget = readOrSwap(streamedPastTargetCount_);
-    out.streamedOwnHeap = readOrSwap(streamedOwnHeapCount_);
-    out.streamedPlaced = readOrSwap(streamedPlacedCount_);
-    out.streamedPlacedSmall4k = readOrSwap(streamedPlacedSmall4kCount_);
-    out.streamedPlacedSmallSavedBytes = readOrSwap(streamedPlacedSmallSavedBytes_);
     out.residencyPriorityApplied = readOrSwap(residencyPriorityApplied_);
     out.residencyPriorityFailed = readOrSwap(residencyPriorityFailed_);
     return out;

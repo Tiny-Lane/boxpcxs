@@ -66,7 +66,6 @@ static_assert(sizeof(FormatSupportHitShard) == 64u);
 
 struct UmaTextureLifecycleHelper;
 struct HostedUmaTexture;
-struct TextureContentStoreStats;
 
 } // namespace srv_backing
 
@@ -271,7 +270,6 @@ public:
         const CacheTrimDecision* precomputedDecision = nullptr) noexcept;
     // Explicit cache purge for OOM recovery. A budgeted target of zero is not a purge.
     UINT64 PurgeKeptTextures(UINT64 curFrame = 0ull) noexcept;
-    srv_backing::TextureContentStoreStats SnapshotTextureContentStoreStats() const noexcept;
     UINT64 KeptTextureBytes() const noexcept;
     UINT64 TrimUmaBuffersTo(UINT64 targetBytes) noexcept;
     UINT64 DrainRetiredResources() noexcept;

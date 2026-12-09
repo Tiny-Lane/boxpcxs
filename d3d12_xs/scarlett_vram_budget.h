@@ -306,13 +306,8 @@ public:
         UINT64 bytes) noexcept;
     void SetKeptCacheBytes(UINT64 bytes) noexcept;
 
-    // Event telemetry counters (kept drops, streamed placements, past-target heaps).
+    // Event telemetry for kept-cache drops.
     void RecordKeptCacheDropped(UINT64 count, UINT64 bytes) noexcept;
-    void RecordStreamedPlacement(
-        bool small4k,
-        UINT64 savedBytes = 0ull,
-        bool pastTarget = false,
-        bool ownHeap = false) noexcept;
 
     [[nodiscard]] PhysicalMemorySnapshot SnapshotPhysicalAccount() const noexcept;
     [[nodiscard]] BudgetEventCounters SnapshotEventCounters(bool reset = false) const noexcept;
@@ -622,7 +617,7 @@ private:
     mutable std::atomic<int8_t> aliasShareDecision_{-1};
 
     // Event telemetry counters (DXGI looks, over-target/over-budget duration,
-    // kept-cache drops, streamed placements, WDDM residency priorities).
+    // kept-cache drops, WDDM residency priorities).
     mutable std::atomic<UINT64> looksCount_{0ull};
     mutable std::atomic<UINT64> looksOverTargetCount_{0ull};
     mutable std::atomic<UINT64> looksOverBudgetCount_{0ull};
@@ -636,11 +631,6 @@ private:
     mutable std::atomic<UINT64> residencyPriorityFailed_{0ull};
     mutable std::atomic<UINT64> keptDroppedCount_{0ull};
     mutable std::atomic<UINT64> keptDroppedBytes_{0ull};
-    mutable std::atomic<UINT64> streamedPastTargetCount_{0ull};
-    mutable std::atomic<UINT64> streamedOwnHeapCount_{0ull};
-    mutable std::atomic<UINT64> streamedPlacedCount_{0ull};
-    mutable std::atomic<UINT64> streamedPlacedSmall4kCount_{0ull};
-    mutable std::atomic<UINT64> streamedPlacedSmallSavedBytes_{0ull};
 
     // Auxiliary telemetry counters not represented as physical pools.
     std::atomic<uint64_t> liveLazyDeferredUmaBytes_{0u};

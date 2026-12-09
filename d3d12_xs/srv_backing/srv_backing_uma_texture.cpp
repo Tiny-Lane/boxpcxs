@@ -1449,13 +1449,6 @@ UINT64 ScarlettSrvBackingResolver::KeptTextureBytes() const noexcept
     return srv_backing::TextureContentStore::Instance().KeptBytesForOwner(this);
 }
 
-srv_backing::TextureContentStoreStats ScarlettSrvBackingResolver::SnapshotTextureContentStoreStats() const noexcept
-{
-    const auto capacity = srv_backing::PlacedUmaTextureHeapPool::Instance().SnapshotActiveHeapCapacity();
-    return srv_backing::TextureContentStore::Instance().SnapshotStats(
-        this, capacity.small4kBytes, capacity.standard64kBytes);
-}
-
 UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(
     UINT64 keptCapBytes,
     UINT64 curFrame,
@@ -1993,9 +1986,6 @@ HRESULT ScarlettSrvBackingResolver::CreateUmaTextureWithOomRetry(
             &heap, D3D12_HEAP_FLAG_NONE, &nativeDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
             IID_PPV_ARGS(outCreated.GetAddressOf()));
         if (SUCCEEDED(hr) && outCreated) {
-            if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-                budget->RecordStreamedPlacement(false, 0ull, false, true);
-            }
             return S_OK;
         }
         if (srv_backing::IsDeviceRemovedHr(hr)) pool.MarkDeviceRemoved(device_.Get());

@@ -278,11 +278,11 @@ void MaybeRunPresentSmoothVramMaintenance(
         // Lossless P0-M2 + P1-M5 Class::Cache maintenance: compute one unified budget
         // decision (including streamed free heap slack) and forward it to
         // TrimKeptTexturesToBudget so the decision is never evaluated twice (N09).
-        const auto texStoreStats = srvBacking->SnapshotTextureContentStoreStats();
+        const UINT64 keptBytes = srvBacking->KeptTextureBytes();
         const UINT64 freeHeapBytes =
             pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
         const auto cacheDecision = budget->ComputeKeptCacheTrimDecision(
-            texStoreStats.keptBytes, freeHeapBytes);
+            keptBytes, freeHeapBytes);
         const UINT64 keptCap = cacheDecision.shouldTrimKept
             ? cacheDecision.targetKeptBytes
             : cacheDecision.keptCapBytes;

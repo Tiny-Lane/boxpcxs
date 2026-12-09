@@ -679,7 +679,6 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
         if (!deviceEntry) deviceEntry = GetOrCreateDeviceEntry(device);
         return deviceEntry.get();
     };
-    const UINT64 defaultSizeBytes = precomputedAllocInfo ? precomputedAllocInfo->SizeInBytes : 0ull;
 
     for (int attemptMode = 0; attemptMode < 2; ++attemptMode) {
         const bool allowSmall4k = (attemptMode == 0) &&
@@ -824,11 +823,11 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
         if (!lease) { created.Reset(); chosenHeap->Free(chosenOffset, alignedSize); return E_OUTOFMEMORY; }
         const HRESULT privHr = created->SetPrivateDataInterface(kPlacedUmaHeapLeaseGuid, lease.Get());
         if (FAILED(privHr)) { created.Reset(); return privHr; }
-        if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-            const UINT64 savedBytes = (useSmall4k && defaultSizeBytes > alignedSize)
-                ? (defaultSizeBytes - alignedSize) : 0ull;
-            const bool pastTarget = createdNewHeap && !budget->MayGrowStreamedHeaps(0ull);
-            budget->RecordStreamedPlacement(useSmall4k, savedBytes, pastTarget, false);
+        // Preserve the post-create DXGI refresh cadence independently of placement diagnostics.
+        if (createdNewHeap) {
+            if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+                (void)budget->MayGrowStreamedHeaps(0ull);
+            }
         }
         outCreated = std::move(created);
         if (outNeedsZeroClear) *outNeedsZeroClear = isRecycled;
