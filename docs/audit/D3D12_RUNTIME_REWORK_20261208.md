@@ -6,7 +6,7 @@
 - 状态：本文件为实施计划，所有新增任务默认 OPEN；“已有”指现行源码已具备的基础设施，不视为新任务完成。冗余删除、测试重组、历史兼容及全量门禁的既有 ID 仍由 [冗余审计](REDUNDANCY_AUDIT_20261208.md) 维护，本文件不重复编号这些工作。
 - 许可：LARP 与 Foxhound 为 GPLv3 系列许可，BoxPCXS 为 Apache-2.0。仅参考行为契约、设计和公开接口，独立实现；不直接复制参考源码。参考工程均未执行本机同场景性能测试。
 
-**当前验收分工（2026-12-09）**：性能和内存以确定性 Voxel Demo 衡量；真实游戏只验画面和运行正确性。两者均显式 FSR Off，下方旧 FSR/R34 游戏对照仅是故障历史。当前可复跑的冻结基线见 §1 的 03:10 条目。
+**当前验收分工（2026-12-09）**：性能和内存以确定性 Voxel Demo 衡量；真实游戏只验画面和运行正确性。两者均显式 FSR Off，下方旧 FSR/R34 游戏对照仅是故障历史。历史冻结基线见 §1 的 03:10 条目；当前提交的 11:51 短 Demo 完成画面检查但退出异常，不能替代历史基线。
 
 ## 1. 实机基线与当前阻塞
 
@@ -197,12 +197,13 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 ### 2026-12-09：活跃缺陷与兼容差异（不列已验收修复）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **38 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 36 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 38。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **39 项可行动缺陷/兼容差异或诊断错误**：实机复现 3 项（含独立的 Voxel Demo 退出异常）、源码定位 36 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 39。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
 | ID / 排查优先级 | 触发、代码与预期症状 | 最小独立验收 |
 | --- | --- | --- |
+| DEMO-ExitPoolSnapshot / P0 Demo 宿主收尾 | 当前冻结的 FSR Off Voxel 冷、热各完成画面并输出 `TITLE_END`，随后宿主均以 `0xC0000005` 退出。两条匹配 PID 的 Application Error 指向实际加载的同一 `d3d12_xs.dll`，PE 与链接映射定位到 `PlacedUmaTextureHeapPool::SnapshotActiveHeapCapacity`。只定位异常所在函数，尚无调用栈或对象寿命结论，不与游戏 0x141 合并。 | 保留已记录的崩溃、对应 DLL 和对象/退出所有权线索，静态核对采样与 teardown 的顺序；此轮不重跑或加故障注入，只有正常退出通过才可作为新性能基线。 |
 | Q7 / P0 稀疏解绑与视图代次 | `RetireUnmappedRanges` 按 piece 的完整跨度相交退休；`descriptor_views.cpp::PurgeUnmappedNativeViews` 按首地址建立索引，再只探 `viewVa,1`。首地址仍可读而中间页撤销时，旧视图可能保留，`uma_budget_trim.cpp` 仍确认 purge 序列。LARP `pieces.rs::released/meeting` 按实际来源区间相交淘汰整个 piece，并推动关联宿主范围换代。 | 多页视图只撤中页，确认整个承载 piece 的旧 binding token/generation 在 CPU 侧失效；相邻不相交视图保持；新映射能正确再绑定，在途对象仍由 fence 保活。不提交已经撤页的视图。区别于只撤首地址的原 N1 用例。 |
 | Occlusion / P1 内置深度同步 | `VTableBegin/EndQueryX` 直接挂原生 occlusion，D24S8 孪生深度同步的 `translated_depth_plane_blit.cpp` 在同录制中用 depth ALWAYS 画全屏三角形，会成为潜在查询样本。LARP `host.rs` 以 `query::outside` 给内部深度操作分段；[微软查询契约](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_query_type)区分普通计数与二值查询。先前 280 s 的查询 begin/end 各 4131、深度 blit 292 仅说明两类功能出现，不能证明同一查询内重叠；D24 数值等价也不验证计量。 | 合法 Begin→仅内部深度同步→End/Resolve，读回深度正确而 title 计数为 0；正常 title draw 的正对照 >0，并覆盖普通及二值。保持所有已累计的查询段，不用同一 slot 直接重开。 |
 | L5 / P1 源纹理最后一位 title owner | `cross_format_alias_twins.cpp` 的登记项强持 source 和 twin，`OnSourceDestroyed` 在当前源码只见测试调用；`OnScarlettResourceDestroyed` 的最后 binding 分支清了 `ResourceAliasManager` 的另一种 shadow twin，却没有跨格式 registry 解绑。LARP `Resource::drop` 断开 staged cache，运行中的资源另由提交保活。风险为旧缓存项/资源长留，不是已观测的游戏泄漏。 | 两个 wrapper 共原生 backing：先释放一个勿清，最后一个移除新查找；已在途 holder 仍持两端直到 fence。分开核对 native-only 互操作与未包装资源，不宣称补上最后 wrapper 入口即覆盖全局。 |
@@ -368,6 +369,13 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 - **P0 取证** `0a88d56`。[首版离线测试错误原件](../../../vicebox/runner/build/dot_sol_p0_schema2_20261209_1132/first-failed-offline.log)仍保留；修正的是测试中处理旧预览文件的引用，不是变更渲染。第二版 [10/10 离线](../../../vicebox/runner/build/dot_sol_p0_schema2_20261209_1132/passed-offline.log) 及 [实际生产 DLL、导入、导出重链](../../../vicebox/runner/build/dot_sol_p0_schema2_20261209_1132/p0-link-receipt.json)通过，独立 `2631977` + 四文件 r2，DLL `9609978B…`；没有执行 native HDR capture、游戏或部署。真实新样本仍待。
 - **R40 邻接正常验证** [真实 RTX placed pool 1/1](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/r40-placed-tex-pool.log)：4 KiB 与 64 KiB 路线分属 16/64 MiB 父堆；trim 后 active 都归零，owner 持最后一份 native COM 时仍记 64 MiB，释放后归零。测试使用进程内的预算样本，不是实际系统压力或游戏性能。它用 `2631977` + 单 R37 overlay 的档案，不是上面的 P0 DLL。
+
+### 2026-12-09 11:51（北京时间）：当前 Voxel Demo 画面通过、退出门禁失败
+
+- [窄重链](../../../vicebox/runner/build/dot_sol_voxel_exit_20261209_1151/demo-link-receipt.json)按 `fb7db48` 验证 533 份隔离源输入，实际加载的 `d3d12_xs.dll` SHA-256 为 `3520CA4DE450B89DA1A063A8056CE2618EEAFAC89AB825F9AB91240B4189D082`，冷/热均有[同 PID 模块记录](../../../vicebox/runner/build/dot_sol_voxel_exit_20261209_1151/live-module-observation.json)。一次确定性 `uma-heavy-stress` 冷/热序列，Performance、XSS、960×540、60 帧 × 4 dispatches、54 个稳态样本；沿用旧 pack、Demo 资源与其他伴随 DLL，不另跑原生 PC/游戏，不 Present。FSR 实际 Off，SDK/回退 dispatch 都为 0。
+- 两侧均完成 19,260 次 draw、1,920 次间接命令、60 次跨队列交接及十项零错误检查，冷/热末帧 518,400/518,400 像素一致，hash `042ea4ab44bdfff2`。同 PID 遥测快照各显示 3,852 次成功 translated direct，证明覆盖 R37 的正常 direct 收尾；原生 Graphics indirect chunk 为 0，不以标题层间接计数证明该分支或 P0/HDR 已验收。
+- **整轮失败，不作为性能或显存改善依据。** 两个阶段均在 `TITLE_END` 后以 `0xC0000005` 退出，无超时，Runner 返回 1。[匹配事件](../../../vicebox/runner/build/dot_sol_voxel_exit_20261209_1151/windows-event-receipt.json)确认同一私有 DLL；[符号回执](../../../vicebox/runner/build/dot_sol_voxel_exit_20261209_1151/fault-symbol-receipt.json)用精确 MAP 与 PE 的链接函数范围把异常位置对应到 `srv_backing_uma_texture_pools.cpp:919` 的 `SnapshotActiveHeapCapacity`，不推断调用方、失效对象、首个变更或此前游戏 0x141 的原因。未读取转储，未追加运行。
+- [保留的失败运行原始样本](../../../vicebox/runner/build/dot_sol_voxel_exit_20261209_1151/failed-baseline-receipt.json)：冷/热 P50、P95 为 9.896/13.460 与 9.898/14.440 ms，仅是异常前已完成的帧。进程 private/working set 样本最大值为 511/567、423/333 MiB（250 ms，10/6 样本）；DXGI local/non-local 为 85.2/109.6、82.2/105.6 MiB（各一次快照）。均不是真实内存峰值，也不与旧构建做因果比较。[证据归档校验](../../../vicebox/runner/build/dot_sol_voxel_exit_20261209_1151/sha256.json)。
 
 ## 2. 正确性任务（先于激进性能改动）
 
