@@ -601,6 +601,12 @@ inline pc_compat::test_runner::CaseResult RunR09AliasPreFilterAndBoundedCapOracl
     }
 
     auto cleanupState = [&]() noexcept {
+        // Bounded readbacks below allocate SmallReadbackStagingPool slabs in
+        // the process-wide pool keyed by the bare device pointer. Production
+        // releases them on device teardown; this raw-device oracle must do
+        // the same, otherwise a later case reusing the device address
+        // inherits nonzero staging offsets (h04b-native-readback-charge).
+        cmdlist3d::uma_internal::ReleaseCmdListStagingPoolsForDevice(device);
         ForgetUmaRefreshedBuffer(tiledBuf.Get());
         ForgetUmaRefreshedBuffer(conflictBuf.Get());
         ForgetUmaRefreshedBuffer(peerSrcBuf.Get());

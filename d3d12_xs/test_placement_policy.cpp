@@ -2904,11 +2904,19 @@ test_runner::CaseResult TestAliasPoolSameVaReservationRebuildGpu(const test_runn
         return ScarlettAliasPoolHeap::AttachPlacedMetadata(outRes.Get(), outH.Get(), outSid, outOff);
     };
 
+    // UPLOAD/READBACK buffers cannot carry ALLOW_UNORDERED_ACCESS (the placed
+    // bufDesc has it); clear it for the staging resources.
+    const D3D12_RESOURCE_DESC stagingDesc = [&]() noexcept {
+        D3D12_RESOURCE_DESC d = bufDesc;
+        d.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            d.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        return d;
+    }();
     auto createUpload = [&](uint8_t fillByte) -> Microsoft::WRL::ComPtr<ID3D12Resource> {
         const D3D12_HEAP_PROPERTIES hp = test_fixtures::HeapProps(D3D12_HEAP_TYPE_UPLOAD);
         Microsoft::WRL::ComPtr<ID3D12Resource> buf;
         if (FAILED(device->CreateCommittedResource(
-                &hp, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                &hp, D3D12_HEAP_FLAG_NONE, &stagingDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
                 nullptr, IID_PPV_ARGS(buf.GetAddressOf()))) || !buf) {
             return {};
         }
@@ -2924,7 +2932,7 @@ test_runner::CaseResult TestAliasPoolSameVaReservationRebuildGpu(const test_runn
         const D3D12_HEAP_PROPERTIES hp = test_fixtures::HeapProps(D3D12_HEAP_TYPE_READBACK);
         Microsoft::WRL::ComPtr<ID3D12Resource> buf;
         if (FAILED(device->CreateCommittedResource(
-                &hp, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COPY_DEST,
+                &hp, D3D12_HEAP_FLAG_NONE, &stagingDesc, D3D12_RESOURCE_STATE_COPY_DEST,
                 nullptr, IID_PPV_ARGS(buf.GetAddressOf()))) || !buf) {
             return {};
         }

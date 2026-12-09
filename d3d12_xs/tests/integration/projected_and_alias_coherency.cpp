@@ -2794,7 +2794,6 @@ int RunProjectedUmaCrossXmemOwnership()
     const auto reserve = std::bit_cast<XMemVirtualAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc"));
     if (!allocate || !freePages || !mapPages || !reserve) return 2;
     struct XmemBacking {
-        static constexpr UINT64 wordsPerPage = xmemPageBytes / sizeof(UINT32);
         FreeFn releasePages = nullptr;
         MapFn mapFn = nullptr;
         UINT32* title = nullptr;
@@ -2803,7 +2802,7 @@ int RunProjectedUmaCrossXmemOwnership()
         {
             if (title && mapFn) {
                 mapFn(title, 1u, nullptr);
-                mapFn(title + wordsPerPage, 1u, nullptr);
+                mapFn(title + 65536ull / sizeof(UINT32), 1u, nullptr); // xmemPageBytes above
                 VirtualFree(title, 0u, MEM_RELEASE);
             }
             if (releasePages && (pfns[0] || pfns[1])) {

@@ -120,7 +120,8 @@ inline test_runner::CaseResult RunUmaCopyPartialCompletion(const test_runner::Ca
     // later real Signal or by the Shutdown drain re-Signal. The phases below
     // verify retention with several slots in flight and sequential crossing.
     constexpr HRESULT kSignalFail = E_INVALIDARG;
-    using CopyArm = d3d12_internal::cmdlist3d::uma_internal::ArmCopyQueueSignalFailureForTest;
+    using d3d12_internal::cmdlist3d::uma_internal::ArmCopyQueueSignalFailureForTest;
+    constexpr auto& CopyArm = ArmCopyQueueSignalFailureForTest;
 
     ComPtr<ID3D12Resource> textureA;
     if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nativeDesc,
