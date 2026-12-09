@@ -1169,6 +1169,10 @@ struct NeutralGrayUploadCtx {
     {
         const bool shuttingDown = pool_core::IsProcessShuttingDown();
         if (!shuttingDown && fence && fenceVal > 0ull) {
+            // A Signal that failed after Execute left fenceVal unsignaled;
+            // re-signal it once so this bounded drain waits on a real
+            // completion point instead of expiring with GPU work in flight.
+            if (queue) (void)queue->Signal(fence.Get(), fenceVal);
             WaitFenceLocked(fenceVal, 5000u);
         }
         ClearPublishedLocked();
@@ -1468,7 +1472,15 @@ struct NeutralGrayUploadCtx {
         const UINT64 targetVal = ++fenceVal;
         hr = queue->Signal(fence.Get(), targetVal);
         if (FAILED(hr)) {
+            // Same rule as CopyOverlappingMipsLocked: the fill was already
+            // queued by ExecuteCommandLists, so keep this slot occupied
+            // with its fence value (and the destination keep-alive) until
+            // a later Signal advances the fence past targetVal, instead
+            // of leaving fenceVal == 0 where the ring chooser would reuse
+            // the allocator while GPU work is still in flight.
             slot.destKeepAlive = tex;
+            slot.fenceVal = targetVal;
+            nextRingSlot = (chosen + 1u) % kRingSlots;
             return hr;
         }
         slot.srcKeepAlive.Reset();
@@ -1592,8 +1604,17 @@ struct NeutralGrayUploadCtx {
         const UINT64 targetVal = ++fenceVal;
         hr = queue->Signal(fence.Get(), targetVal);
         if (FAILED(hr)) {
+            // ExecuteCommandLists already queued this copy, so the slot
+            // must stay occupied: assigning fenceVal prevents the ring
+            // chooser from reusing this allocator and prevents
+            // SweepCompletedSlotsLocked from dropping the keep-alive
+            // references until a later Signal advances the fence past
+            // targetVal. targetVal is not published as
+            // latestSignaledFence because no Signal was enqueued for it.
             slot.srcKeepAlive = srcTex;
             slot.destKeepAlive = dstTex;
+            slot.fenceVal = targetVal;
+            nextRingSlot = (chosen + 1u) % kRingSlots;
             return hr;
         }
         slot.srcKeepAlive = srcTex;

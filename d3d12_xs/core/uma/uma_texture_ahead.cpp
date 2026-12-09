@@ -1338,9 +1338,23 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
         targetFence = nextFenceValue_++;
         const HRESULT sigHr = queue_->Signal(fence_.Get(), targetFence);
         if (FAILED(sigHr)) {
-            slot.retainedResources.clear();
-            slot.retainedChunks.clear();
+            // ExecuteCommandLists already queued this list, so a failed
+            // Signal does not cancel the GPU work. Keep the slot occupied
+            // with its assigned fence value: CollectCompletedLocked then
+            // retires the retained resources only after a later Signal
+            // advances the fence past targetFence (or the device is
+            // removed). The unsignaled value is not published as
+            // lastSubmittedFence_; Shutdown re-signals it before draining.
+            // No callback is stored: the caller receives sigHr
+            // synchronously, as on every other failure path of this submit.
+            slot.callback = {};
+            slot.fenceValue = targetFence;
+            slot.succeededJobs = succeeded;
+            slot.inFlight = true;
             slot.recording = false;
+            if (outJobResults) {
+                *outJobResults = std::move(jobHrs);
+            }
             ringCv_.notify_all();
             return sigHr;
         }
@@ -1426,13 +1440,26 @@ void UmaTextureAheadUploader::Shutdown() noexcept
                 return true;
             });
             const UINT64 target = lastSubmittedFence_.load(std::memory_order_acquire);
+            UINT64 orphanTarget = target;
+            for (const auto& s : ring_) {
+                if (s.inFlight && s.fenceValue > orphanTarget) orphanTarget = s.fenceValue;
+            }
             ComPtr<ID3D12Fence> drainFence = fence_;
             ComPtr<ID3D12Device> drainDevice = device_;
+            ComPtr<ID3D12CommandQueue> drainQueue = queue_;
             lock.unlock();
             // Normal teardown drains submitted GPU references; unlike optional
             // acquisition it cannot discard live resources on a caller timeout.
-            if (drainFence && target) {
-                (void)WaitForFenceProgress(drainFence.Get(), target, INFINITE, drainDevice.Get());
+            // A slot whose Signal failed after Execute carries a fence value
+            // that no submission signaled; re-signal that value once so the
+            // drain wait rests on a real completion point, then wait for it.
+            UINT64 drainTarget = target;
+            if (orphanTarget > target && drainQueue && drainFence &&
+                SUCCEEDED(drainQueue->Signal(drainFence.Get(), orphanTarget))) {
+                drainTarget = orphanTarget;
+            }
+            if (drainFence && drainTarget) {
+                (void)WaitForFenceProgress(drainFence.Get(), drainTarget, INFINITE, drainDevice.Get());
             }
             lock.lock();
         }

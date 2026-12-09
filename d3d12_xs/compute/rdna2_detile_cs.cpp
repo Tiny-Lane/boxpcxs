@@ -1882,7 +1882,19 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                     queue_->ExecuteCommandLists(1u, lists);
                     const UINT64 fenceVal = nextFenceValue_++;
                     if (FAILED(hr = queue_->Signal(fence_.Get(), fenceVal))) {
-                        slot.retainedResources.clear();
+                        // ExecuteCommandLists already queued this list, so
+                        // the retained upload/destination resources must
+                        // stay in the slot. Mark it in flight with the
+                        // assigned fence value: CollectCompletedLocked
+                        // retires it only after a later Signal advances the
+                        // fence past that value (or the device is removed).
+                        // The unsignaled value is not published as
+                        // lastSubmittedFence_; Shutdown re-signals it before
+                        // draining. No completion callback is stored: the
+                        // caller receives hr synchronously, as on every
+                        // other failure path of this submit.
+                        slot.fenceValue = fenceVal;
+                        slot.inFlight = true;
                         result = hr;
                         break;
                     }
@@ -1928,7 +1940,22 @@ void Rdna2AsyncTextureUploader::Shutdown() noexcept
 {
     shutdownRequested_.store(true, std::memory_order_release);
     { std::lock_guard<std::mutex> submitLock(submitMutex_); }
-    const UINT64 pending = lastSubmittedFence_.load(std::memory_order_acquire);
+    UINT64 pending = lastSubmittedFence_.load(std::memory_order_acquire);
+    {
+        // A slot whose Signal failed after Execute carries a fence value
+        // that no submission signaled. Re-signal the highest such value
+        // once so the drain wait rests on a real completion point before
+        // the retained resources are released below.
+        std::lock_guard<std::mutex> lock(mutex_);
+        UINT64 orphanTarget = pending;
+        for (const auto& s : ring_) {
+            if (s.inFlight && s.fenceValue > orphanTarget) orphanTarget = s.fenceValue;
+        }
+        if (orphanTarget > pending && queue_ && fence_ &&
+            SUCCEEDED(queue_->Signal(fence_.Get(), orphanTarget))) {
+            pending = orphanTarget;
+        }
+    }
     if (pending > 0ull) (void)WaitForFence(pending, INFINITE);
     else (void)PollCompleted();
 
