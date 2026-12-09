@@ -8,6 +8,14 @@
 
 ## 0. 本轮收口与未验收范围
 
+### 2026-12-09 第二轮六路清理
+
+- 隔离源码 `cc5a786`，生产 DLL `AC53EB5AD9CC7619B42C564A3201299B57E6AA0B75B2810C85372ED60A89105E`；首次全量的压力事件时延用例超阈值，保留[失败原件](../../../vicebox/runner/build/dot_boxpcxs_cleanup_wave2_20261209_130057/strict-first-pressure-fail.log)，独立复跑通过；未改阈值。[构建](../../../vicebox/runner/build/dot_boxpcxs_cleanup_wave2_20261209_130057/build-first.log)、[严格门禁](../../../vicebox/runner/build/dot_boxpcxs_cleanup_wave2_20261209_130057/strict.log) 279/279（14 个套件，0 跳过）。未启动 Voxel/GTA6，也未部署。
+- 关闭 R01、R12/R13/R14、R31、R42、R61、R69。R01 与 R66 的[真实 RTX 4070 GPU 读回](../../../vicebox/runner/build/dot_boxpcxs_cleanup_wave2_20261209_130057/targeted.log)分别验证 Copy 的拒绝/部分成功/无回调，以及 WB 混合所有权。页表已迁到真实锁和 test access；Translated 以独立进程验证启动配置；真实的 per-resource alias/fence、动态 geometry 与 CBV 路径保留。
+- R02 只完成 Copy 固定槽及 fence 副本整理；Detile 共用和 C01 post-Execute Signal 失败仍未关闭。R62 只化简固定可满足性，实际 spill 及压力重试仍保留。预留给独立任务的 R18/R48/R52/R73 小项/R77 未改。
+- 本轮代码在隔离分支完成验收；原工作区的合并未完成，不将其作为已验证版本。
+
+
 本次独立清理批次已分档：已验收项从[清理计划](REDUNDANCY_CLEANUP_PLAN_20261209.md)移除；仍缺故障注入的 R34/R64 保留。Voxel 与最终严格门禁使用不同 DLL，详见[运行时验收](D3D12_RUNTIME_REWORK_20261208.md)。
 
 - `dc08527` 后，Barrier/外部状态 `4991b88`、提交与 readback `309209f`、共享 fixture `d951cb7`、绑定/UMA 行为 TU `e1aa8a6` 已进入 main。复查时合并完成；此前的冲突状态不是当前阻塞。
