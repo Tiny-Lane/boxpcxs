@@ -1706,6 +1706,8 @@ try
     bool scanFoundCbvToken = false;
     Bridge::MirrorMetadataVersion resolveScanVersion{};
     bool resolveScanVersionCaptured = false;
+    Bridge::TableMutationStamp resolveScanStamp{};
+    bool resolveScanStampCaptured = false;
     const Bridge::DynamicTableLease* refreshAccessLease = nullptr;
     auto refreshTableUmaBuffers = [&](UINT span,
                                       const cmdlist_binding_detail::DescriptorTableScan* optScan,
@@ -1731,6 +1733,10 @@ try
     const auto scanForResolve = [&]() noexcept {
         resolveScanVersion = state.list.descriptors->ReadMirrorMetadataVersion();
         resolveScanVersionCaptured = true;
+        // Sampled before the scan so bridge-side trust can reject tokens
+        // written between the scan and resolve.
+        resolveScanStampCaptured = state.list.descriptors->TrySnapshotTableMutationStamp(
+            titleHandle, tableCount, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, resolveScanStamp);
         scanTokens(tableCount);
         const bool scanned = scan.valid && !scan.hasNonTokenNonZero;
         completeTokenScan = scanned && scan.scannedCount == tableCount;
@@ -1844,7 +1850,8 @@ try
             *state.list.descriptors, titleHandle, tableCount, minimumCount,
             reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots,
             std::span<const UINT>{&populatedEnd, 1u}, native, out.heap, out.heapIndex,
-            type, lease, resolvedCount, 0u, resolveScanTokens);
+            type, lease, resolvedCount, 0u, resolveScanTokens, false,
+            resolveScanStampCaptured ? &resolveScanStamp : nullptr);
         if (SUCCEEDED(resolveHr) && hasHalfViews &&
             type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
             resolveHr = E_INVALIDARG;

@@ -150,13 +150,14 @@ HRESULT ResolveTranslatedTable(
     ComPtr<ScarlettDescriptorBridge::DynamicTableLease>& lease, UINT& resolvedCount,
     uint8_t rawUavDwordMask,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
-    bool reuseOnly) noexcept
+    bool reuseOnly,
+    const ScarlettDescriptorBridge::TableMutationStamp* initialSnapshotStamp) noexcept
 {
     const auto resolve = [&](UINT count) noexcept -> HRESULT {
         const HRESULT hr = bridge.ResolveGpuTableForTranslated(
             titleHandle, count, gpu, &heap, &index, &type, &lease,
             requireFullSpan, cbvSnapshot, halfSlots, &resolvedCount, minimumCount, rawUavDwordMask,
-            preScannedTokens, reuseOnly);
+            preScannedTokens, reuseOnly, initialSnapshotStamp);
         if (FAILED(hr)) {
             return hr;
         }

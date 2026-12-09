@@ -1220,9 +1220,16 @@ bool TryRecordTranslatedComputeOptimized(
             if (!fastResolved && !fastFailurePropagates) {
                 pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion scanVersionBefore{};
                 bool scanVersionCaptured = false;
+                pc_compat::ScarlettDescriptorBridge::TableMutationStamp scanStampBefore{};
+                bool scanStampCaptured = false;
                 if (!samplerTable && descriptors->CpuCopyMirrorEnabled()) {
                     scanVersionBefore = descriptors->ReadMirrorMetadataVersion();
                     scanVersionCaptured = true;
+                    // Sampled before the scan so bridge-side trust can reject
+                    // tokens written between the scan and resolve.
+                    scanStampCaptured = descriptors->TrySnapshotTableMutationStamp(
+                        titleHandle, tableCount,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, scanStampBefore);
                     ScanDescriptorTableTokensInto(titleHandle, tableCount, true, scanPrefix, scan);
                 } else {
                     scan.ResetPreservingCapacity();
@@ -1256,7 +1263,7 @@ bool TryRecordTranslatedComputeOptimized(
                         reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots,
                         scannedPrefix ? std::span<const UINT>{stepDownCounts} : std::span<const UINT>{},
                         gpuHandle, visibleHeap, heapIdx, heapType, lease, resolvedCount, rawUavDwordMask,
-                        resolveScanTokens);
+                        resolveScanTokens, false, scanStampCaptured ? &scanStampBefore : nullptr);
                 }
             } else {
                 scan.ResetPreservingCapacity();

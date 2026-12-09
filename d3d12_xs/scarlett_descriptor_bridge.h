@@ -2704,6 +2704,14 @@ public:
     // materialization, staging, or new allocation, and a miss returns
     // DXGI_ERROR_NOT_FOUND. Other failures keep their original propagation
     // and are not downgraded to a miss.
+    // initialSnapshotStamp, when supplied, was sampled by the caller before
+    // reading preScannedTokens; a mismatch at trust time discards the
+    // snapshot in favour of a fresh read.
+    // Samples the mutation stamp for [titleHandle, +count) before the caller
+    // scans those tokens, so writes between scan and resolve are detected.
+    [[nodiscard]] bool TrySnapshotTableMutationStamp(
+        UINT64 titleHandle, UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type,
+        TableMutationStamp& outStamp) const noexcept;
     HRESULT ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
                                          D3D12_GPU_DESCRIPTOR_HANDLE& outGpu,
                                          ID3D12DescriptorHeap** outVisibleHeap,
@@ -2715,7 +2723,8 @@ public:
                                          std::span<const uint32_t> halfViewRelSlots = {},
                                          UINT* outResolvedCount = nullptr,
                                          std::span<const CpuMirrorToken> preScannedTokens = {},
-                                         bool reuseOnly = false) const noexcept;
+                                         bool reuseOnly = false,
+                                         const TableMutationStamp* initialSnapshotStamp = nullptr) const noexcept;
 
     HRESULT ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
         D3D12_GPU_DESCRIPTOR_HANDLE& outGpu, ID3D12DescriptorHeap** outVisibleHeap,
@@ -2724,7 +2733,8 @@ public:
         std::span<const uint32_t> halfViewRelSlots, UINT* outResolvedCount,
         UINT minimumSpan, uint8_t rawUavDwordMask = 0u,
         std::span<const CpuMirrorToken> preScannedTokens = {},
-        bool reuseOnly = false) const noexcept;
+        bool reuseOnly = false,
+        const TableMutationStamp* initialSnapshotStamp = nullptr) const noexcept;
 
     // Allocate from the same non-title heap region used by translated tables.
     // The command list and its submission fence retain the returned lease.
@@ -3138,7 +3148,8 @@ private:
                                              UINT* outResolvedCount, UINT minimumSpan,
                                              uint8_t rawUavDwordMask,
                                              std::span<const CpuMirrorToken> preScannedTokens = {},
-                                             bool reuseOnly = false) const noexcept;
+                                             bool reuseOnly = false,
+                                             const TableMutationStamp* initialSnapshotStamp = nullptr) const noexcept;
 
     ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
                                                 bool fromHighEnd = false,

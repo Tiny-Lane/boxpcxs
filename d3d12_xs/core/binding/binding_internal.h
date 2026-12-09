@@ -37,7 +37,8 @@ HRESULT ResolveTranslatedTable(
     ComPtr<ScarlettDescriptorBridge::DynamicTableLease>& lease, UINT& resolvedCount,
     uint8_t rawUavDwordMask = 0u,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {},
-    bool reuseOnly = false) noexcept;
+    bool reuseOnly = false,
+    const ScarlettDescriptorBridge::TableMutationStamp* initialSnapshotStamp = nullptr) noexcept;
 
 struct BoundDescriptorHeaps {
     ID3D12DescriptorHeap* view = nullptr;
