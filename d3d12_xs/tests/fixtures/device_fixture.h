@@ -255,11 +255,13 @@ inline HRESULT CreateD3D12DeviceOnAdapter(
         return E_NOINTERFACE;
     }
     const HRESULT hr = createFn(adapter, minFeatureLevel, IID_PPV_ARGS(outDevice.GetAddressOf()));
-    ::FreeLibrary(mod);
     if (FAILED(hr) || !outDevice) {
+        ::FreeLibrary(mod);
         outDevice.Reset();
         return FAILED(hr) ? hr : E_FAIL;
     }
+    // Keep the module loaded for the lifetime of the created device. Releasing
+    // the handle here can unload d3d12.dll while the device vtable is live.
     return S_OK;
 }
 
@@ -273,6 +275,10 @@ inline bool CreateWarpD3D12Device(
     if (!AcquireSystemWarpAdapter(warp)) {
         return false;
     }
+    // AcquireSystemWarpAdapter releases its dxgi module handle before returning.
+    // Re-pin the module for the adapter lifetime during device creation; the
+    // handle is intentionally leaked for this process-lifetime test helper.
+    (void)::LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     return SUCCEEDED(CreateD3D12DeviceOnAdapter(warp.Get(), outDevice, minFeatureLevel)) &&
            outDevice != nullptr;
 }
