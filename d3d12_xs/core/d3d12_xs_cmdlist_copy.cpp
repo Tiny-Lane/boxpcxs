@@ -498,7 +498,7 @@ HRESULT CheckProjectedTextureSource(
 // identical block/element storage size (e.g. BC3 <-> BC7, BC1 <-> BC4, BC7 <-> R32G32B32A32_UINT,
 // R32_UINT <-> R9G9B9E5_SHAREDEXP). Copies src subresource region -> transient DEFAULT
 // staging buffer -> dst subresource at (dstX, dstY, dstZ).
-bool RecordBufferMediatedTextureRegionCopy(
+HRESULT RecordBufferMediatedTextureRegionCopy(
     ScarlettCommandList* self,
     void* side,
     ID3D12Resource* dstNative,
@@ -511,16 +511,15 @@ bool RecordBufferMediatedTextureRegionCopy(
     const D3D12_RESOURCE_DESC& srcDesc,
     UINT srcSub,
     const D3D12_BOX* sourceBox,
-    HRESULT& outHr) noexcept
+    bool wholeResource = false) noexcept
 {
-    outHr = DXGI_ERROR_UNSUPPORTED;
     if (!self || !self->desktop || !dstNative || !srcNative ||
         dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
         srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
         dstDesc.SampleDesc.Count > 1u || srcDesc.SampleDesc.Count > 1u ||
         dstSub >= copy_detail::MaxTextureSubresources(dstDesc) ||
         srcSub >= copy_detail::MaxTextureSubresources(srcDesc)) {
-        return false;
+        return DXGI_ERROR_UNSUPPORTED;
     }
     const DXGI_FORMAT dstCopyFmt = ResolveConcreteTextureCopyFormat(dstDesc.Format);
     const DXGI_FORMAT srcCopyFmt = ResolveConcreteTextureCopyFormat(srcDesc.Format);
@@ -539,14 +538,14 @@ bool RecordBufferMediatedTextureRegionCopy(
             dstCopyFmt, dstScarlettFmt, srcCopyFmt, srcScarlettFmt) ||
         pc_compat::srv_backing::IsIncompatibleStandInBitCopy(
             dstDesc.Format, dstScarlettFmt, srcDesc.Format, srcScarlettFmt)) {
-        return false;
+        return DXGI_ERROR_UNSUPPORTED;
     }
     UINT dstBlockBytes = 0u, dstBlockDim = 1u;
     UINT srcBlockBytes = 0u, srcBlockDim = 1u;
     if (!GetTextureCopyBlockMetrics(dstCopyFmt, dstBlockBytes, dstBlockDim) ||
         !GetTextureCopyBlockMetrics(srcCopyFmt, srcBlockBytes, srcBlockDim) ||
         dstBlockBytes != srcBlockBytes) {
-        return false;
+        return DXGI_ERROR_UNSUPPORTED;
     }
 
     UINT srcMipW = 1u, srcMipH = 1u, srcMipD = 1u;
@@ -560,11 +559,11 @@ bool RecordBufferMediatedTextureRegionCopy(
     D3D12_BOX effBox{};
     if (sourceBox) {
         effBox = *sourceBox;
-        if (effBox.left >= effBox.right || effBox.top >= effBox.bottom || effBox.front >= effBox.back) {
-            return false;
-        }
-        if ((effBox.left % srcBlockDim) != 0u || (effBox.top % srcBlockDim) != 0u) {
-            return false;
+        if (effBox.left >= effBox.right || effBox.top >= effBox.bottom || effBox.front >= effBox.back ||
+            effBox.right > alignUpU32(srcMipW, srcBlockDim) ||
+            effBox.bottom > alignUpU32(srcMipH, srcBlockDim) || effBox.back > srcMipD ||
+            (effBox.left % srcBlockDim) != 0u || (effBox.top % srcBlockDim) != 0u) {
+            return E_INVALIDARG;
         }
     } else {
         effBox = D3D12_BOX{
@@ -574,7 +573,7 @@ bool RecordBufferMediatedTextureRegionCopy(
             srcMipD};
     }
     if ((dstX % dstBlockDim) != 0u || (dstY % dstBlockDim) != 0u) {
-        return false;
+        return E_INVALIDARG;
     }
 
     const UINT srcCopyW = effBox.right - effBox.left;
@@ -586,32 +585,40 @@ bool RecordBufferMediatedTextureRegionCopy(
     const UINT dstFootprintH = blocksY * dstBlockDim;
     const UINT srcFootprintW = blocksX * srcBlockDim;
     const UINT srcFootprintH = blocksY * srcBlockDim;
-    if (blocksX == 0u || blocksY == 0u || copyD == 0u ||
-        dstX + dstFootprintW > alignUpU32(dstMipW, dstBlockDim) ||
-        dstY + dstFootprintH > alignUpU32(dstMipH, dstBlockDim) ||
-        dstZ + copyD > dstMipD) {
-        return false;
+    const UINT dstAlignedW = alignUpU32(dstMipW, dstBlockDim);
+    const UINT dstAlignedH = alignUpU32(dstMipH, dstBlockDim);
+    if (dstX > dstAlignedW || dstY > dstAlignedH || dstZ > dstMipD ||
+        dstFootprintW > dstAlignedW - dstX || dstFootprintH > dstAlignedH - dstY ||
+        copyD > dstMipD - dstZ) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    // A whole copy must fill each destination subresource in storage units.
+    // For BC/linear pairs the texel dimensions can legitimately differ.
+    if (wholeResource && (dstFootprintW != dstAlignedW || dstFootprintH != dstAlignedH || copyD != dstMipD)) {
+        return DXGI_ERROR_UNSUPPORTED;
     }
 
     const UINT64 rowBytes = UINT64{blocksX} * UINT64{dstBlockBytes};
     const UINT64 rowPitch64 = (rowBytes + 255ull) & ~255ull;
     if (rowPitch64 == 0ull || rowPitch64 > UINT_MAX) {
-        return false;
+        return DXGI_ERROR_UNSUPPORTED;
     }
     const UINT64 totalRows = UINT64{blocksY} * UINT64{copyD};
     constexpr UINT64 kMaxCrossFmtStagingBytes = 64ull * 1024ull * 1024ull;
     if (totalRows == 0ull || rowPitch64 > kMaxCrossFmtStagingBytes / totalRows) {
-        return false;
+        return DXGI_ERROR_UNSUPPORTED;
     }
     const UINT64 totalBytes = rowPitch64 * totalRows;
 
     ID3D12Device* dev = self->cachedDesktopDevice.Get();
     ComPtr<ID3D12Device> fetchedDev;
-    if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fetchedDev.GetAddressOf())))) {
+    if (!dev) {
+        const HRESULT deviceHr = self->desktop->GetDevice(IID_PPV_ARGS(fetchedDev.GetAddressOf()));
+        if (FAILED(deviceHr)) return deviceHr;
         dev = fetchedDev.Get();
     }
     if (!dev) {
-        return false;
+        return E_FAIL;
     }
 
     D3D12_HEAP_PROPERTIES defaultHeap{};
@@ -629,16 +636,12 @@ bool RecordBufferMediatedTextureRegionCopy(
     const HRESULT createHr = dev->CreateCommittedResource(
         &defaultHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
         D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(tmpBuf.GetAddressOf()));
-    if (FAILED(createHr) || !tmpBuf) {
-        outHr = createHr;
-        return false;
-    }
+    if (FAILED(createHr)) return createHr;
+    if (!tmpBuf) return E_OUTOFMEMORY;
 
     ID3D12Resource* const retainArr[3] = {dstNative, srcNative, tmpBuf.Get()};
-    if (FAILED(RetainCopyResources(self->transferResources, retainArr))) {
-        outHr = E_OUTOFMEMORY;
-        return false;
-    }
+    const HRESULT retainHr = RetainCopyResources(self->transferResources, retainArr);
+    if (FAILED(retainHr)) return retainHr;
 
     if (side) {
         copy_detail::FlushPendingBarriers(self, side);
@@ -653,8 +656,7 @@ bool RecordBufferMediatedTextureRegionCopy(
     if (barrierCtx.HasWork()) {
         const HRESULT syncHr = TrackedCopyBarrierContext::PreSync(self->desktop.Get(), nullptr, false, &barrierCtx);
         if (FAILED(syncHr)) {
-            outHr = syncHr;
-            return false;
+            return syncHr;
         }
     }
 
@@ -705,8 +707,7 @@ bool RecordBufferMediatedTextureRegionCopy(
     self->desktop->ResourceBarrier(1u, &toCommon);
     barrierCtx.Restore(self->desktop.Get());
 
-    outHr = S_OK;
-    return true;
+    return S_OK;
 }
 
 // Mirrors a completed GPU texture write on dstNative into any sibling placed textures
@@ -797,10 +798,9 @@ void PropagateCopyToPlacedTwins(
             barrierCtx.Restore(self->desktop.Get());
             return SUCCEEDED(copyHr);
         }
-        HRESULT medHr = E_FAIL;
-        return RecordBufferMediatedTextureRegionCopy(
+        return SUCCEEDED(RecordBufferMediatedTextureRegionCopy(
             self, side, sibNative, sibDesc, sibSub, x, y, z,
-            dstNative, dstDesc, srcSub, box, medHr);
+            dstNative, dstDesc, srcSub, box));
     };
 
     for (const auto& sib : siblings) {
@@ -860,7 +860,7 @@ void CopyTextureRegionCommon(
     UINT dstZ,
     const D3D12_TEXTURE_COPY_LOCATION* source,
     const D3D12_BOX* sourceBox,
-    UINT flags,
+    UINT /*flags*/,
     bool isFlagsVariant,
     void* caller)
 {
@@ -883,12 +883,17 @@ void CopyTextureRegionCommon(
     const bool srcOk = source && FastSehCopyCurrentProcessMemory(&srcSnap, source, sizeof(srcSnap));
     const bool hasBox = sourceBox != nullptr;
     const bool boxOk = !hasBox || FastSehCopyCurrentProcessMemory(&boxSnap, sourceBox, sizeof(boxSnap));
+    if (boxOk && dstOk && srcOk && dstSnap.pResource && srcSnap.pResource && hasBox &&
+        (boxSnap.left >= boxSnap.right || boxSnap.top >= boxSnap.bottom || boxSnap.front >= boxSnap.back)) {
+        // An empty source box is a no-op, independent of the entry point.
+        return;
+    }
 
     HRESULT hr = E_INVALIDARG;
     ID3D12Resource* dstNative = nullptr;
     ID3D12Resource* srcNative = nullptr;
     if (dstOk && srcOk && boxOk &&
-        (!hasBox || (boxSnap.left < boxSnap.right && boxSnap.top < boxSnap.bottom && boxSnap.front < boxSnap.back))) {
+        dstSnap.pResource && srcSnap.pResource) {
         const auto* const dstProxy = pc_compat::ScarlettResource::TryFromResource(dstSnap.pResource);
         const auto* const srcProxy = pc_compat::ScarlettResource::TryFromResource(srcSnap.pResource);
         const bool projectedDest = dstProxy && dstProxy->HasBufferProjection();
@@ -1086,13 +1091,15 @@ void CopyTextureRegionCommon(
                             return nullptr;
                         };
                         if (!pc_compat::native_transfer::detail::AreTextureRegionCopyFormatsCompatible(dstFmt, srcFmt)) {
-                            const D3D12_RESOURCE_DESC srcDesc = srcNative->GetDesc();
+                            hr = DXGI_ERROR_UNSUPPORTED;
                             if (dstNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
-                                srcNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
-                                RecordBufferMediatedTextureRegionCopy(
+                                srcNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+                                hr = RecordBufferMediatedTextureRegionCopy(
                                     self, side, dstNative, dstDesc, dstNativeLoc.SubresourceIndex,
-                                    dstX, dstY, dstZ, srcNative, srcDesc, srcNativeLoc.SubresourceIndex,
-                                    hasBox ? &boxSnap : nullptr, hr)) {
+                                    dstX, dstY, dstZ, srcNative, srcNative->GetDesc(), srcNativeLoc.SubresourceIndex,
+                                    hasBox ? &boxSnap : nullptr);
+                            }
+                            if (SUCCEEDED(hr)) {
                                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
                                 pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
                                     self->mappedTexReadbackWrites, dstNative);
@@ -1101,14 +1108,8 @@ void CopyTextureRegionCommon(
                                 PropagateCopyToPlacedTwins(
                                     self, side, dstNative, dstDesc, dstNativeLoc.SubresourceIndex,
                                     dstX, dstY, dstZ, computeDstWrittenBox(twinBox), /*wholeResource=*/false);
-                                return;
-                            }
-                            static std::atomic<UINT64> s_fmtMismatch{0};
-                            UINT64 sample = 0;
-                            if (ShouldSampleTrace(s_fmtMismatch, sample)) {
-                                pc_compat::Trace("[pc_compat] %s format guard skipped dstFmt=%u srcFmt=%u flags=0x%X (sample=%llu)",
-                                                 opName, static_cast<UINT>(dstFmt), static_cast<UINT>(srcFmt),
-                                                 flags, static_cast<unsigned long long>(sample));
+                            } else {
+                                self->RecordFailure(opName, slot, caller, hr, dstX, dstY, dstZ);
                             }
                             return;
                         }
@@ -1167,66 +1168,41 @@ void CopyTextureRegionCommon(
         }
     }
     if (FAILED(hr)) {
-        if (!isFlagsVariant) {
-            self->RecordFailure(opName, slot, caller, hr, dstX, dstY, dstZ);
-        } else {
-            static std::atomic<UINT64> s_copyTex2a8Skip{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(s_copyTex2a8Skip, sample)) {
-                const UINT_PTR rva = ResolveCallerRva(caller);
-                pc_compat::Trace("[pc_compat] Scarlett CopyTextureRegionFlagsX 0x2A8 skipped list=%p "
-                                 "rva=0x%llX dst=%p(ok=%u nat=%p) xyz=%u,%u,%u src=%p(ok=%u nat=%p) "
-                                 "box=%p flags=0x%X hr=0x%08lX (sample=%llu)",
-                                 self, static_cast<unsigned long long>(rva),
-                                 dest, dstOk ? 1u : 0u, dstNative,
-                                 dstX, dstY, dstZ,
-                                 source, srcOk ? 1u : 0u, srcNative,
-                                 sourceBox, flags, static_cast<DWORD>(hr),
-                                 static_cast<unsigned long long>(sample));
-            }
-        }
+        self->RecordFailure(opName, slot, caller, hr, dstX, dstY, dstZ);
     }
 }
 
 HRESULT RecordWholeTextureCopy(
-    ScarlettCommandList& self, ID3D12Resource& dst, ID3D12Resource& src, const char* opName, UINT flags)
+    ScarlettCommandList& self, ID3D12Resource& dst, ID3D12Resource& src)
 {
     const auto dstDesc = dst.GetDesc();
     const auto srcDesc = src.GetDesc();
     D3D12_HEAP_PROPERTIES dstHeap{}, srcHeap{};
     const bool heapsOk = SUCCEEDED(dst.GetHeapProperties(&dstHeap, nullptr)) && !IsUploadHeapType(dstHeap.Type) &&
         SUCCEEDED(src.GetHeapProperties(&srcHeap, nullptr)) && srcHeap.Type != D3D12_HEAP_TYPE_READBACK;
+    if (!heapsOk || dstDesc.Dimension != srcDesc.Dimension ||
+        dstDesc.DepthOrArraySize != srcDesc.DepthOrArraySize || dstDesc.MipLevels != srcDesc.MipLevels ||
+        dstDesc.SampleDesc.Count != srcDesc.SampleDesc.Count) {
+        return E_INVALIDARG;
+    }
     void* const side = copy_detail::SideStateFor(&self);
     if (!pc_compat::native_transfer::detail::AreTextureResourceCopyFormatsCompatible(dstDesc.Format, srcDesc.Format)) {
-        if (heapsOk && dstDesc.Dimension == srcDesc.Dimension && dstDesc.DepthOrArraySize == srcDesc.DepthOrArraySize &&
-            dstDesc.MipLevels == srcDesc.MipLevels && dstDesc.SampleDesc.Count == 1u && srcDesc.SampleDesc.Count == 1u) {
-            const UINT subCount = copy_detail::MaxTextureSubresources(dstDesc);
-            UINT sub = 0u;
-            for (; sub < subCount; ++sub) {
-                HRESULT subHr = E_FAIL;
-                if (!RecordBufferMediatedTextureRegionCopy(
-                        &self, side, &dst, dstDesc, sub, 0u, 0u, 0u, &src, srcDesc, sub, nullptr, subHr)) break;
-            }
-            if (subCount && sub == subCount) {
-                self.NotifyIndirectClampBarrierOrWrite(&dst);
-                GpuWrittenResourceTracker::Instance().MarkWritten(&dst);
-                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self.mappedTexReadbackWrites, &dst);
-                PropagateCopyToPlacedTwins(&self, side, &dst, dstDesc, 0u, 0u, 0u, 0u, nullptr, /*wholeResource=*/true);
-                return S_OK;
-            }
+        const UINT subCount = copy_detail::MaxTextureSubresources(dstDesc);
+        if (dstDesc.SampleDesc.Count != 1u || subCount == 0u) return DXGI_ERROR_UNSUPPORTED;
+        for (UINT sub = 0u; sub < subCount; ++sub) {
+            const HRESULT hr = RecordBufferMediatedTextureRegionCopy(
+                &self, side, &dst, dstDesc, sub, 0u, 0u, 0u, &src, srcDesc, sub, nullptr, /*wholeResource=*/true);
+            // Earlier subresources can already be recorded. Returning failure
+            // prevents submission of the partially recorded whole copy.
+            if (FAILED(hr)) return hr;
         }
-        static std::atomic<UINT64> s_fmtMismatch{0};
-        UINT64 sample = 0;
-        if (ShouldSampleTrace(s_fmtMismatch, sample)) {
-            pc_compat::Trace("[pc_compat] %s format guard skipped dstFmt=%u srcFmt=%u flags=0x%X (sample=%llu)",
-                             opName, static_cast<UINT>(dstDesc.Format), static_cast<UINT>(srcDesc.Format),
-                             flags, static_cast<unsigned long long>(sample));
-        }
+        self.NotifyIndirectClampBarrierOrWrite(&dst);
+        GpuWrittenResourceTracker::Instance().MarkWritten(&dst);
+        pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self.mappedTexReadbackWrites, &dst);
+        PropagateCopyToPlacedTwins(&self, side, &dst, dstDesc, 0u, 0u, 0u, 0u, nullptr, /*wholeResource=*/true);
         return S_OK;
     }
-    if (!heapsOk || dstDesc.Dimension != srcDesc.Dimension || dstDesc.Width != srcDesc.Width ||
-        dstDesc.Height != srcDesc.Height || dstDesc.DepthOrArraySize != srcDesc.DepthOrArraySize ||
-        dstDesc.MipLevels != srcDesc.MipLevels || dstDesc.SampleDesc.Count != srcDesc.SampleDesc.Count) {
+    if (dstDesc.Width != srcDesc.Width || dstDesc.Height != srcDesc.Height) {
         return E_INVALIDARG;
     }
     TrackedCopyBarrierContext barrierCtx{self};
@@ -1293,26 +1269,12 @@ void CopyResourceCommon(
                     GpuWrittenResourceTracker::Instance().MarkWritten(dstNative);
                     return;
                 }
-                hr = RecordWholeTextureCopy(*self, *dstNative, *srcNative, opName, flags);
+                hr = RecordWholeTextureCopy(*self, *dstNative, *srcNative);
             }
         }
     }
-    if (SUCCEEDED(hr)) return;
-
-    if (!isFlagsVariant || (dstProxy && dstProxy->HasBufferProjection()) ||
-        (srcProxy && srcProxy->HasBufferProjection())) {
+    if (FAILED(hr)) {
         self->RecordFailure(opName, slot, caller, hr, TraceArgValue(dest), TraceArgValue(source), flags);
-        return;
-    }
-    static std::atomic<UINT64> s_copyRes2b0Skip{0};
-    UINT64 sample = 0;
-    if (ShouldSampleTrace(s_copyRes2b0Skip, sample)) {
-        pc_compat::Trace("[pc_compat] Scarlett CopyResourceFlagsX 0x2B0 skipped list=%p "
-                         "rva=0x%llX dst=%p(nat=%p) src=%p(nat=%p) flags=0x%X hr=0x%08lX (sample=%llu)",
-                         self, static_cast<unsigned long long>(ResolveCallerRva(caller)),
-                         dest, ScarlettResource::UnwrapIfMaterialized(dest), source,
-                         ScarlettResource::UnwrapIfMaterialized(source), flags, static_cast<DWORD>(hr),
-                         static_cast<unsigned long long>(sample));
     }
 }
 

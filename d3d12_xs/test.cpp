@@ -2827,6 +2827,222 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
             break;
         }
 
+        const bool copyFailuresOk = [&]() {
+            auto desc = texDesc;
+            desc.Width = desc.Height = 8u;
+            desc.MipLevels = 2u;
+            const auto makeTexture = [&](DXGI_FORMAT format, UINT size, ComPtr<ID3D12Resource>& resource) {
+                auto requested = desc;
+                requested.Width = requested.Height = size;
+                requested.Format = format;
+                return SUCCEEDED(createCommittedX(rawScarlettDev, nullptr, 0u, &requested,
+                    static_cast<UINT>(D3D12_BARRIER_LAYOUT_COMMON), nullptr, nullptr, 0u, nullptr,
+                    IID_PPV_ARGS(resource.GetAddressOf())));
+            };
+            const auto subresource = [](ID3D12Resource* resource, UINT mip = 0u) {
+                return D3D12_TEXTURE_COPY_LOCATION{resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {mip}};
+            };
+            ComPtr<ID3D12Resource> src, badFormat, wideBc, narrowLinear;
+            if (!makeTexture(DXGI_FORMAT_BC1_UNORM, 8u, src) ||
+                !makeTexture(DXGI_FORMAT_R8_UINT, 8u, badFormat) ||
+                !makeTexture(DXGI_FORMAT_BC1_UNORM, 20u, wideBc) ||
+                !makeTexture(DXGI_FORMAT_R32G32_UINT, 5u, narrowLinear)) {
+                return false;
+            }
+
+            for (const bool flags : {false, true}) {
+                const auto copyRegion = [&](void* list, const D3D12_TEXTURE_COPY_LOCATION& dst,
+                                             const D3D12_TEXTURE_COPY_LOCATION& source,
+                                             const D3D12_BOX* box = nullptr, UINT x = 0u) {
+                    if (flags) clCopyTexFlags(list, &dst, x, 0u, 0u, &source, box, 0u);
+                    else clCopyTex(list, &dst, x, 0u, 0u, &source, box);
+                };
+                const auto copyWhole = [&](void* list, ID3D12Resource* dst, ID3D12Resource* source) {
+                    if (flags) clCopyResFlags(list, dst, source, 0u);
+                    else clCopyRes(list, dst, source);
+                };
+                const auto checkRejected = [&](const char* name, HRESULT expected, const auto& record) {
+                    ComPtr<ID3D12CommandAllocator> allocator;
+                    void* list = nullptr;
+                    if (FAILED(createAlloc(rawScarlettDev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                          IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+                        !createDirectList(allocator.Get(), list)) return false;
+                    record(list);
+                    const HRESULT actual = clClose(list);
+                    // Rejected recordings, including a valid prefix, never reach the GPU.
+                    clRelease(list);
+                    if (actual == expected) return true;
+                    std::fprintf(stderr, "FAIL: C03-CopyDrop %s flags=%u Close=0x%08lX expected=0x%08lX\n",
+                                 name, static_cast<UINT>(flags), static_cast<DWORD>(actual), static_cast<DWORD>(expected));
+                    return false;
+                };
+                if (!checkRejected("region invalid subresource", E_INVALIDARG, [&](void* list) {
+                        copyRegion(list, subresource(badFormat.Get()), subresource(src.Get(), 2u));
+                    }) ||
+                    !checkRejected("whole missing resource", E_INVALIDARG, [&](void* list) {
+                        copyWhole(list, badFormat.Get(), nullptr);
+                    }) ||
+                    !checkRejected("region incompatible formats", DXGI_ERROR_UNSUPPORTED, [&](void* list) {
+                        copyRegion(list, subresource(badFormat.Get()), subresource(src.Get()));
+                    }) ||
+                    !checkRejected("whole incompatible formats", DXGI_ERROR_UNSUPPORTED, [&](void* list) {
+                        copyWhole(list, badFormat.Get(), src.Get());
+                    }) ||
+                    !checkRejected("whole incompatible second mip", DXGI_ERROR_UNSUPPORTED, [&](void* list) {
+                        // Mip 0 fits in 5x5 elements. Mip 1 has 3x3 BC blocks versus 2x2 elements.
+                        copyWhole(list, narrowLinear.Get(), wideBc.Get());
+                    })) return false;
+
+                ComPtr<ID3D12Resource> regionDst, wholeDst;
+                if (!makeTexture(DXGI_FORMAT_BC4_UNORM, 8u, regionDst) ||
+                    !makeTexture(DXGI_FORMAT_R32G32_UINT, 2u, wholeDst)) return false;
+
+                constexpr UINT mips = 2u;
+                std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, mips> bcFootprints{}, linearFootprints{};
+                std::array<UINT, mips> rows{}, linearRows{};
+                std::array<UINT64, mips> rowBytes{}, linearRowBytes{};
+                UINT64 bcBytes = 0u, linearBytes = 0u;
+                desktopDev->GetCopyableFootprints(&desc, 0u, mips, 0u, bcFootprints.data(),
+                    rows.data(), rowBytes.data(), &bcBytes);
+                const auto linearDesc = wholeDst->GetDesc();
+                desktopDev->GetCopyableFootprints(&linearDesc, 0u, mips, 0u, linearFootprints.data(),
+                    linearRows.data(), linearRowBytes.data(), &linearBytes);
+                if (rows != linearRows || rowBytes != linearRowBytes) return false;
+                constexpr UINT64 alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+                const UINT64 secondWindow = ((std::max)(bcBytes, linearBytes) + alignment - 1u) & ~(alignment - 1u);
+                const SIZE_T bufferBytes = static_cast<SIZE_T>(2u * secondWindow);
+                auto transferDesc = bufDesc;
+                transferDesc.Width = bufferBytes;
+                ComPtr<ID3D12Resource> upload, readback;
+                if (FAILED(desktopDev->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &transferDesc,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(upload.GetAddressOf()))) ||
+                    FAILED(desktopDev->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &transferDesc,
+                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(readback.GetAddressOf())))) return false;
+                const auto sourcePattern = [](UINT mip, UINT row, UINT64 x) {
+                    return static_cast<uint8_t>(0x20u + mip * 32u + row * 16u + x);
+                };
+                constexpr uint8_t canary = 0xDAu;
+                void* mapped = nullptr;
+                if (FAILED(upload->Map(0u, &emptyRead, &mapped)) || !mapped) return false;
+                auto* bytes = static_cast<uint8_t*>(mapped);
+                std::memset(bytes, canary, bufferBytes);
+                for (UINT mip = 0u; mip < mips; ++mip) {
+                    const auto& fp = bcFootprints[mip];
+                    for (UINT row = 0u; row < rows[mip]; ++row) {
+                        for (UINT64 x = 0u; x < rowBytes[mip]; ++x) {
+                            bytes[fp.Offset + row * fp.Footprint.RowPitch + x] = sourcePattern(mip, row, x);
+                        }
+                    }
+                }
+                upload->Unmap(0u, nullptr);
+
+                const auto placed = [](ID3D12Resource* buffer, D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp,
+                                        DXGI_FORMAT format, UINT64 base = 0u) {
+                    D3D12_TEXTURE_COPY_LOCATION location{buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                    fp.Offset += base;
+                    fp.Footprint.Format = format;
+                    location.PlacedFootprint = fp;
+                    return location;
+                };
+                ComPtr<ID3D12CommandAllocator> allocator;
+                void* okList = nullptr;
+                if (FAILED(createAlloc(rawScarlettDev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                      IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+                    !createDirectList(allocator.Get(), okList)) return false;
+                const auto transition = [](ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+                                            D3D12_RESOURCE_STATES after) {
+                    D3D12_RESOURCE_BARRIER barrier{};
+                    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+                    return barrier;
+                };
+                const D3D12_RESOURCE_BARRIER initialize[]{
+                    transition(src.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(regionDst.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(wholeDst.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+                clBarrier(okList, static_cast<UINT>(std::size(initialize)), initialize);
+
+                for (UINT mip = 0u; mip < mips; ++mip) {
+                    copyRegion(okList, subresource(src.Get(), mip),
+                               placed(upload.Get(), bcFootprints[mip], DXGI_FORMAT_BC1_UNORM));
+                    copyRegion(okList, subresource(regionDst.Get(), mip),
+                               placed(upload.Get(), bcFootprints[mip], DXGI_FORMAT_BC4_UNORM, secondWindow));
+                    copyRegion(okList, subresource(wholeDst.Get(), mip),
+                               placed(upload.Get(), linearFootprints[mip], DXGI_FORMAT_R32G32_UINT, secondWindow));
+                }
+                const auto readSource = transition(src.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   D3D12_RESOURCE_STATE_COPY_SOURCE);
+                clBarrier(okList, 1u, &readSource);
+                // Copy the upper-left BC1 block to the upper-right BC4 block.
+                const D3D12_BOX firstBlock{0u, 0u, 0u, 4u, 4u, 1u};
+                copyRegion(okList, subresource(regionDst.Get()), subresource(src.Get()), &firstBlock, 4u);
+                copyWhole(okList, wholeDst.Get(), src.Get());
+                const D3D12_BOX emptyBox{0u, 0u, 0u, 0u, 4u, 1u};
+                copyRegion(okList, subresource(regionDst.Get()), subresource(src.Get()), &emptyBox);
+                copyWhole(okList, wholeDst.Get(), wholeDst.Get());
+                const D3D12_RESOURCE_BARRIER readResults[]{
+                    transition(regionDst.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(wholeDst.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+                clBarrier(okList, static_cast<UINT>(std::size(readResults)), readResults);
+                for (UINT mip = 0u; mip < mips; ++mip) {
+                    copyRegion(okList, placed(readback.Get(), bcFootprints[mip], DXGI_FORMAT_BC4_UNORM),
+                               subresource(regionDst.Get(), mip));
+                    copyRegion(okList, placed(readback.Get(), linearFootprints[mip], DXGI_FORMAT_R32G32_UINT, secondWindow),
+                               subresource(wholeDst.Get(), mip));
+                }
+                const HRESULT close = clClose(okList);
+                if (FAILED(close)) {
+                    clRelease(okList);
+                    std::fprintf(stderr, "FAIL: C03-CopyDrop valid copies flags=%u Close=0x%08lX\n",
+                                 static_cast<UINT>(flags), static_cast<DWORD>(close));
+                    return false;
+                }
+                const UINT64 completionValue = flags ? 3u : 2u;
+                HANDLE completion = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (!completion) {
+                    clRelease(okList);
+                    return false;
+                }
+                ID3D12CommandList* batch[]{static_cast<ID3D12CommandList*>(okList)};
+                execLists(queueUnk.Get(), 1u, batch);
+                const bool completed = SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), completionValue)) &&
+                    SUCCEEDED(fence->SetEventOnCompletion(completionValue, completion)) &&
+                    WaitForSingleObject(completion, 10000u) == WAIT_OBJECT_0;
+                CloseHandle(completion);
+                clRelease(okList);
+                const D3D12_RANGE range{0u, bufferBytes};
+                if (!completed || FAILED(readback->Map(0u, &range, &mapped)) || !mapped) return false;
+                bytes = static_cast<uint8_t*>(mapped);
+                bool matched = true;
+                for (UINT mip = 0u; mip < mips; ++mip) {
+                    const auto& bcFp = bcFootprints[mip];
+                    const auto& linearFp = linearFootprints[mip];
+                    for (UINT row = 0u; row < rows[mip]; ++row) {
+                        for (UINT64 x = 0u; x < rowBytes[mip]; ++x) {
+                            const uint8_t regionExpected = mip == 0u && row == 0u && x >= 8u
+                                ? sourcePattern(0u, 0u, x - 8u) : canary;
+                            const uint8_t regionActual = bytes[bcFp.Offset + row * bcFp.Footprint.RowPitch + x];
+                            const uint8_t wholeActual = bytes[secondWindow + linearFp.Offset +
+                                row * linearFp.Footprint.RowPitch + x];
+                            matched &= regionActual == regionExpected && wholeActual == sourcePattern(mip, row, x);
+                        }
+                    }
+                }
+                readback->Unmap(0u, &emptyRead);
+                if (!matched) {
+                    std::fprintf(stderr, "FAIL: C03-CopyDrop readback or region canary flags=%u\n",
+                                 static_cast<UINT>(flags));
+                    return false;
+                }
+            }
+            return true;
+        }();
+        if (!copyFailuresOk) {
+            std::fputs("FAIL: C03-CopyDrop command recording and readback\n", stderr);
+            break;
+        }
+        std::puts("PASS: C03-CopyDrop common/Flags HRESULT, all-mip readback and region canary");
+
         // Inspect D3D12 Debug Layer InfoQueue for ANY errors (especially #538 and #527).
         UINT errorCount = 0u;
         UINT err538Count = 0u;
