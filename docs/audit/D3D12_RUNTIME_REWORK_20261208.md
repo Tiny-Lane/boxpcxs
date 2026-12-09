@@ -62,6 +62,17 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 
 仍为独立静态候选，不归入此 DLL：Q6 稀疏 Copy 在最终 fence 发布前开放消费者快路；L4 弃置未 Close List 未清理 AliasTwin 录制 journal。后续分别用真实生产发布判词的短 CPU 回归与合法 native Close/Reset 后不提交的录制回归；目前不声称它们导致本局的灯光或几何现象。
 
+### 后续静态对照（未修改或运行，独立于室内闪亮）
+
+| 项 | 已对照的行为差异 | 最小验证、边界 |
+| --- | --- | --- |
+| Q6 稀疏 Copy 发布 | `scarlett_sparse_buffer_pool.h` 交换队列时先清 pending，消费者可以不加锁拿前一 fence，随后才提交、Signal；LARP `host.rs` 将相关 fence 与 copy 批次串行发布。 | 保留现有无锁快路，但只在最后成功 signal 后开放；错误不可走旧 fence。用生产判词做短 CPU 并发控制，不发 GPU 等待，不将它归因于缺模型。 |
+| R8 部分纹理合法写零 | `RefreshFullRangeUmaTextureCoherency` 的多层/多 mip partial 上传仍只筛非零；以前已发布的 CPU-owned 层写成全零会留下旧像素。LARP `texevents.rs` 复制的是就绪字节，零也是数据。 | 三层都映射可读：A 已上传红改全零、B 原绿、C 从未完成发布的零保持 neutral。只有证实已发布且仍属当前 CPU/mapping 代次的资源可重传零，保留 packed tail、不可读及 GPU 所有权保护；不能仅凭整图 dirty 判每层。 |
+| Occlusion / 内置深度同步 | `cmdlist_barriers_queries.cpp` 直接开宿主查询，而 `translated_depth_plane_blit.cpp` 的内部 D24S8 同步会画全屏三角形；LARP `query::outside` 排除内部绘制。[微软查询文档](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_query_type)说明普通/二值查询由深度与模板测试通过的样本决定。 | 合法的仅内部 depth 同步夹于查询内，深度回读应更新，title 查询应为零，并加正常 title draw 的正对照；不能直接重用同一 query slot 丢掉已累计片段。未确认游戏命中。 |
+| L4 弃置 List | 未 Close 的最后 Release 遗留 alias journal；正常 Reset 要先 Close。 | 只清对应 native+代次；合法 host Close→Reset 后首个新录制应重新记录 copy，不提交 GPU 工作。 |
+
+Q6 与 R8 作为下一批独立候选；本轮 280 秒的冻结输入未包含这些改动。旧路线的 D24 数值等价也不代表查询计量行为已经验证。
+
 ## 2. 正确性任务（先于激进性能改动）
 
 | ID / 优先级 | 修改范围与参考 | 实施和验收 |
