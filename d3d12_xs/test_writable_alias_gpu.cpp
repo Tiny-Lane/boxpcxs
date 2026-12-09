@@ -744,10 +744,8 @@ bool RunMipOverlapCopyGpuOracle(ID3D12Device& device)
     // R64(c) resolver-layer S_FALSE fallback. A tiled 256x256 RGBA8 texture is
     // first materialized with only the packed mip tail committed, so the
     // resolver allocates it mip-clamped and marks it uploaded. Committing and
-    // refilling every mip with distinct words then makes the next demand materialization run
-    // TryUpgradeClampedTexture; the one-shot seam reports S_FALSE for the
-    // overlap copy, so the upgraded texture must come from the full-upload
-    // fallback. All assertions read back GPU subresources.
+    // filling the finer mips leaves the existing tail eligible for GPU copy.
+    // The one-shot seam forces the full-upload fallback.
     {
         const auto upgradeDesc = test_fixtures::Texture2DDesc(
             256ull, 256u, DXGI_FORMAT_R8G8B8A8_UNORM, 9u, 1u,
@@ -765,9 +763,6 @@ bool RunMipOverlapCopyGpuOracle(ID3D12Device& device)
         constexpr std::array<uint32_t, 9u> kUpgradeMipWords{
             0xC0644000u, 0xC0644001u, 0xC0644002u, 0xC0644003u, 0xC0644004u,
             0xC0644005u, 0xC0644006u, 0xC0644007u, 0xC0644008u};
-        // Distinct post-commit words: if the overlap GPU copy ran instead of
-        // the forced fallback, the upgraded overlap mips would still hold the
-        // initial words below, so new-word readback proves the CPU fallback.
         constexpr std::array<uint32_t, 9u> kUpgradedMipWords{
             0xC0645000u, 0xC0645001u, 0xC0645002u, 0xC0645003u, 0xC0645004u,
             0xC0645005u, 0xC0645006u, 0xC0645007u, 0xC0645008u};
@@ -807,8 +802,6 @@ bool RunMipOverlapCopyGpuOracle(ID3D12Device& device)
         srv_backing::UmaTextureCoherencyEntry beforeUpgrade{};
         CHECK(srv_backing::UmaTextureCoherencyCache::Instance().Lookup(clampedTex.Get(), beforeUpgrade));
         const UINT initialAllocatedMip = beforeUpgrade.allocatedBaseMip;
-        // uploaded must hold for overlap-copy eligibility; later checks prove
-        // the seam path rather than the natural not-uploaded bypass.
         CHECK(beforeUpgrade.uploaded && initialAllocatedMip > 0u &&
               initialAllocatedMip < upgradeLayout.mipLevels);
         CHECK(clampedTex->GetDesc().MipLevels == upgradeLayout.mipLevels - initialAllocatedMip);
@@ -818,9 +811,10 @@ bool RunMipOverlapCopyGpuOracle(ID3D12Device& device)
 
         CHECK(::VirtualAlloc(upgradeAlloc.Bytes() + tailCommitBytes,
             upgradeAllocBytes - tailCommitBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr);
-        for (UINT mip = 0u; mip < upgradeLayout.mipLevels; ++mip) {
+        for (UINT mip = 0u; mip < initialAllocatedMip; ++mip) {
             CHECK(fillPackedMip(mip, kUpgradedMipWords[mip]));
         }
+        const auto copiesBefore = srv_backing::TextureContentStore::Instance().SnapshotStats(resolver.get()).mipCopyTransitions;
         auto& upgradeRecency = srv_backing::UmaTextureRecencyTracker::Instance();
         upgradeRecency.UpdateCurrentFrame(upgradeRecency.CurrentFrame() + 8ull);
         srv_backing::ArmNextClampedUpgradeOverlapCopyFalseForTest();
@@ -830,6 +824,7 @@ bool RunMipOverlapCopyGpuOracle(ID3D12Device& device)
         ComPtr<ID3D12Resource> upgradedTex;
         CHECK(SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(deferred, upgradedTex)) && upgradedTex);
         srv_backing::DisarmClampedUpgradeOverlapCopyFalseForTest();
+        CHECK(srv_backing::TextureContentStore::Instance().SnapshotStats(resolver.get()).mipCopyTransitions == copiesBefore);
         CHECK(upgradedTex.Get() != clampedTex.Get());
         CHECK(upgradedTex->GetDesc().MipLevels == upgradeLayout.mipLevels &&
               upgradedTex->GetDesc().Width == 256ull);
@@ -839,13 +834,14 @@ bool RunMipOverlapCopyGpuOracle(ID3D12Device& device)
         CHECK(test_fixtures::VerifyTextureSubresourceU32(
             queue, upgradedTex.Get(), 0u, kUpgradedMipWords[0], "fallback full upload fine mip 0"));
         CHECK(test_fixtures::VerifyTextureSubresourceU32(
-            queue, upgradedTex.Get(), 1u, kUpgradedMipWords[1], "fallback full upload fine mip 1"));
+            queue, upgradedTex.Get(), 1u, initialAllocatedMip > 1u ? kUpgradedMipWords[1] : kUpgradeMipWords[1],
+            "fallback full upload mip 1"));
         CHECK(test_fixtures::VerifyTextureSubresourceU32(
-            queue, upgradedTex.Get(), initialAllocatedMip, kUpgradedMipWords[initialAllocatedMip],
+            queue, upgradedTex.Get(), initialAllocatedMip, kUpgradeMipWords[initialAllocatedMip],
             "fallback full upload former overlap mip"));
         CHECK(test_fixtures::VerifyTextureSubresourceU32(
             queue, upgradedTex.Get(), upgradeLayout.mipLevels - 1u,
-            kUpgradedMipWords[upgradeLayout.mipLevels - 1u], "fallback full upload coarsest mip"));
+            kUpgradeMipWords[upgradeLayout.mipLevels - 1u], "fallback full upload coarsest mip"));
         CHECK(test_fixtures::VerifyTextureSubresourceU32(
             queue, clampedTex.Get(), 0u, kUpgradeMipWords[initialAllocatedMip],
             "old clamped backing preserved first mip"));
@@ -857,6 +853,103 @@ bool RunMipOverlapCopyGpuOracle(ID3D12Device& device)
     }
     std::puts("PASS: real-GPU mip overlap copy hit global mips [2..4), preserved coarse mip, S_FALSE queued nothing");
     std::puts("PASS: R64 shrink, array-slice, volume, and resolver S_FALSE fallback full upload verified by GPU readback");
+    return true;
+}
+
+bool RunClampedMipSourceProvenanceGpuOracle(ID3D12Device& device)
+{
+    using namespace pc_compat;
+    const auto desc = test_fixtures::Texture2DDesc(
+        256ull, 256u, DXGI_FORMAT_R8G8B8A8_UNORM, 9u, 1u,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+    ScarlettTextureLayout layout{};
+    CHECK(ComputeScarlettTextureLayout(desc, layout) == S_OK);
+    CHECK(layout.pattern2d != nullptr && layout.firstTailMip > 0u && layout.firstTailMip < layout.mipLevels);
+    const auto bytes = (layout.totalSizeBytes + 65535ull) & ~size_t{65535ull};
+    const auto tailBytes = (layout.MinResidentBytes() + 65535ull) & ~size_t{65535ull};
+    CHECK(tailBytes > 0u && tailBytes < bytes);
+    test_fixtures::ScopedVirtualAlloc a, b;
+    CHECK(a.Allocate(bytes, MEM_RESERVE, PAGE_NOACCESS) && b.Allocate(bytes, MEM_RESERVE, PAGE_NOACCESS));
+    CHECK(a.Address() != b.Address());
+    CHECK(::VirtualAlloc(a.Get(), tailBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+    CHECK(::VirtualAlloc(b.Get(), tailBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+    const auto fillMips = [&](test_fixtures::ScopedVirtualAlloc& source, UINT firstMip,
+                              UINT endMip, uint32_t prefix) {
+        for (UINT mip = firstMip; mip < endMip; ++mip) {
+            const auto& placed = layout.mips[mip];
+            const size_t mipBytes = layout.SubresourceBytes(placed);
+            std::fill_n(reinterpret_cast<uint32_t*>(source.StdBytes() + placed.offsetBytes),
+                        mipBytes / sizeof(uint32_t), prefix | mip);
+        }
+    };
+    constexpr uint32_t kIdenticalTail = 0xC0647000u;
+    constexpr uint32_t kAStreamed = 0xC0648000u;
+    constexpr uint32_t kBStreamed = 0xC0649000u;
+    fillMips(a, layout.firstTailMip, layout.mipLevels, kIdenticalTail);
+    fillMips(b, layout.firstTailMip, layout.mipLevels, kIdenticalTail);
+
+    auto uploader = ScarlettUmaUploader::Create(&device);
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, nullptr);
+    CHECK(uploader && resolver);
+    resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, uploader.get());
+    test_fixtures::CommandQueueFixture queue;
+    CHECK(SUCCEEDED(queue.Initialize(&device)));
+    ScarlettSrvBackingResolver::DeferredUmaTextureDesc deferred{};
+    deferred.isDeferred = true;
+    deferred.backingBytes = static_cast<UINT64>(layout.totalSizeBytes);
+    deferred.scarlettDesc = desc;
+    deferred.createFmt = deferred.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    deferred.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    deferred.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+    deferred.width = 256u;
+    deferred.height = 256u;
+    deferred.depthOrArray = 1u;
+    deferred.mipLevels = 9u;
+    deferred.srvMipLevels = 9u;
+    const auto materialize = [&](UINT64 titleAddr, ComPtr<ID3D12Resource>& resource) {
+        deferred.titleAddr = titleAddr;
+        return SUCCEEDED(resolver->MaterializeDeferredUmaTextureAndUpload(deferred, resource)) && resource;
+    };
+    ComPtr<ID3D12Resource> aClamped, bClamped, aFull, bFull, bWhileOnlyAResident;
+    CHECK(materialize(a.Address(), aClamped));
+    CHECK(materialize(b.Address(), bClamped));
+    const UINT clampedMips = aClamped->GetDesc().MipLevels;
+    CHECK(clampedMips > 0u && clampedMips < layout.mipLevels && bClamped->GetDesc().MipLevels == clampedMips);
+    const UINT initialBaseMip = layout.mipLevels - clampedMips;
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, bClamped.Get(), 0u, kIdenticalTail | initialBaseMip, "B initial resident mip"));
+
+    // Stream A first, including new tail bytes. Resolving B first must not use
+    // A's newly resident mips even though the two old tails were identical.
+    CHECK(::VirtualAlloc(a.Bytes() + tailBytes, bytes - tailBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+    fillMips(a, 0u, layout.mipLevels, kAStreamed);
+    auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+    recency.UpdateCurrentFrame(recency.CurrentFrame() + 8ull);
+    CHECK(materialize(b.Address(), bWhileOnlyAResident));
+    CHECK(bWhileOnlyAResident.Get() == bClamped.Get() && bWhileOnlyAResident->GetDesc().MipLevels == clampedMips);
+    CHECK(aClamped.Get() != bClamped.Get());
+    CHECK(materialize(a.Address(), aFull));
+    CHECK(aFull->GetDesc().MipLevels == layout.mipLevels && aFull.Get() != aClamped.Get());
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, aFull.Get(), 0u, kAStreamed, "A streamed fine mip"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, aFull.Get(), initialBaseMip, kAStreamed | initialBaseMip, "A changed overlap mip"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, aClamped.Get(), 0u, kIdenticalTail | initialBaseMip, "A previous backing survives growth"));
+
+    // B's tail stays byte-identical, so the overlap copy remains eligible.
+    const auto copiesBefore = srv_backing::TextureContentStore::Instance().SnapshotStats(resolver.get()).mipCopyTransitions;
+    CHECK(::VirtualAlloc(b.Bytes() + tailBytes, bytes - tailBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+    fillMips(b, 0u, initialBaseMip, kBStreamed);
+    recency.UpdateCurrentFrame(recency.CurrentFrame() + 8ull);
+    CHECK(materialize(b.Address(), bFull));
+    CHECK(bFull->GetDesc().MipLevels == layout.mipLevels && bFull.Get() != bClamped.Get() && bFull.Get() != aFull.Get());
+    CHECK(srv_backing::TextureContentStore::Instance().SnapshotStats(resolver.get()).mipCopyTransitions == copiesBefore + 1ull);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, bFull.Get(), 0u, kBStreamed, "B streamed fine mip"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(
+        queue, bFull.Get(), initialBaseMip, kIdenticalTail | initialBaseMip, "B unchanged overlap mip"));
+    resolver->Clear();
+    srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    std::puts("PASS: clamped UMA textures follow their own title storage and refresh changed overlap mips.");
     return true;
 }
 
@@ -7867,6 +7960,9 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("mip-overlap-copy",
         "Real-GPU mip overlap copy growth/shrink, array & volume slices, coarse preservation, S_FALSE guards, resolver fallback full upload",
         [](ID3D12Device& dev) { return RunMipOverlapCopyGpuOracle(dev); }, "texture-alias,gpu-readback"));
+    cases.push_back(makeGpu("clamped-mip-source-provenance",
+        "Clamped UMA source isolation, changed overlap upload and unchanged overlap copy",
+        [](ID3D12Device& dev) { return RunClampedMipSourceProvenanceGpuOracle(dev); }, "texture-alias,gpu-readback"));
     cases.push_back(makeGpu("reserved-buffer", "Reserved tiled buffer alias oracle",
         [](ID3D12Device& dev) { return RunReservedBufferAliasOracle(dev); }));
 

@@ -130,6 +130,8 @@ void UmaTextureCoherencyCache::UpdateIfPresent(
     UINT minUploadedMip, bool uploaded, UINT64 lastCheckedFrame, uint64_t xcrdapiWriteEpoch) noexcept
 {
     if (!res) return;
+    // In-place uploads invalidate the packed payload previously indexed for this resource.
+    TextureContentStore::Instance().UnindexResource(res);
     auto& shard = shards_[ShardIndex(res)];
     ExclusiveSrwLockGuard guard(shard.lock);
     const auto it = shard.entries.find(res);

@@ -180,6 +180,7 @@ inline srv_backing::TextureContentKey MakeTextureContentKey(
     DXGI_FORMAT scarlettFmt,
     D3D12_TEXTURE_LAYOUT layout,
     UINT allocatedBaseMip,
+    UINT64 titleAddr,
     uint64_t digestLo,
     uint64_t digestHi) noexcept
 {
@@ -195,7 +196,8 @@ inline srv_backing::TextureContentKey MakeTextureContentKey(
         static_cast<UINT>(layout),
         allocatedBaseMip,
         digestLo,
-        digestHi};
+        digestHi,
+        allocatedBaseMip > 0u ? titleAddr : 0ull};
 }
 
 inline UINT64 ResolveKeptCapForBudget(const std::shared_ptr<ScarlettVramBudget>& budget) noexcept
@@ -376,7 +378,8 @@ struct UmaTextureLifecycleHelper {
         ScarlettSrvBackingResolver& self, const ClampedUpgradeRequest& req) noexcept
     {
         ClampedUpgradeOutcome out{};
-        if (!self.device_ || !req.oldResource || req.newBaseMip == req.cohEntry.allocatedBaseMip ||
+        if (!self.device_ || !req.oldResource || req.lookupKey.address != req.cohEntry.titleAddr ||
+            req.newBaseMip == req.cohEntry.allocatedBaseMip ||
             req.newBaseMip >= req.effectiveMips) {
             return out;
         }
@@ -411,7 +414,8 @@ struct UmaTextureLifecycleHelper {
         const TextureContentKey newContentKey = MakeTextureContentKey(
             &self, req.expectedDim, req.resWidth, req.resHeight, req.resDepthOrArray,
             req.effectiveMips, req.createFmt, req.cohEntry.resolvedScarlettDesc.Format,
-            req.cohEntry.resolvedScarlettDesc.Layout, req.newBaseMip, newDigestLo, newDigestHi);
+            req.cohEntry.resolvedScarlettDesc.Layout, req.newBaseMip, req.cohEntry.titleAddr,
+            newDigestLo, newDigestHi);
 
         std::shared_ptr<HostedUmaTexture> newHosted;
         bool reusedFromStore = false;
@@ -457,11 +461,21 @@ struct UmaTextureLifecycleHelper {
             if (!upFn) SnapshotUploader(self, upFn, upCtx);
             const bool isProdUp =
                 (upFn == &ScarlettUmaUploader::UploadTextureCallback && upCtx != nullptr);
-            const UINT overlapStart = (std::max)(req.cohEntry.allocatedBaseMip, req.newBaseMip);
+            // The previous upload flag only records coverage. Prove that the old native
+            // payload matches the current packed bytes before copying any overlapping mips.
+            // A shrink whose superseded finer pages are unreadable uses the CPU tail upload.
+            const UINT oldBaseMip = req.cohEntry.allocatedBaseMip;
+            uint64_t oldDigestLo = 0ull, oldDigestHi = 0ull;
             const bool canGpuCopyOverlap =
-                req.cohEntry.uploaded &&
-                overlapStart < req.effectiveMips &&
-                req.cohEntry.allocatedBaseMip < req.effectiveMips;
+                req.cohEntry.uploaded && (!isGrowth || isProdUp) && hasContentDigest &&
+                HashResidentMipRange128(req.fullLayout, req.newResolvedVa, oldBaseMip,
+                                        req.effectiveMips, oldDigestLo, oldDigestHi) &&
+                TextureContentStore::Instance().HasIndexedContent(
+                    req.oldResource, MakeTextureContentKey(
+                        &self, req.expectedDim, req.resWidth, req.resHeight, req.resDepthOrArray,
+                        req.effectiveMips, req.createFmt, req.cohEntry.resolvedScarlettDesc.Format,
+                        req.cohEntry.resolvedScarlettDesc.Layout, oldBaseMip, req.cohEntry.titleAddr,
+                        oldDigestLo, oldDigestHi));
 
             HRESULT upHr = E_FAIL;
             if (canGpuCopyOverlap) {
@@ -607,6 +621,7 @@ struct UmaTextureLifecycleHelper {
         ScarlettSrvBackingResolver::TextureEvictionFn evictFn = nullptr;
         void* evictCtx = nullptr;
         std::shared_ptr<ScarlettVramBudget> upBudget;
+        const bool publishTracking = !reusedFromStore || reusedWasKept;
         const auto key = ToUmaTextureKey(req.lookupKey);
         {
             std::lock_guard<std::mutex> lock(self.mutex_);
@@ -622,13 +637,18 @@ struct UmaTextureLifecycleHelper {
                 it->second.hosted = newHosted;
                 it->second.bytes = upVramBytes;
                 it->second.bindingToken = ++self.nextTextureBindingToken_;
-                const auto upMeta = MakeUmaTextureMeta(
-                    req.cohEntry.titleAddr, static_cast<UINT64>(req.fullLayout.totalSizeBytes),
-                    req.newHeldBytes, req.newBaseMip, req.cohEntry.resolvedScarlettDesc);
-                try { self.umaTexturesByNative_[upgradedTex.Get()] = upMeta; } catch (...) {}
                 if (sidecarOk) {
                     UmaTextureShardedReadCache::Instance().Insert(req.lookupKey, upgradedTex.Get());
-                    UmaTextureMetaByNativeCache::Instance().Insert(resolverEpoch, upgradedTex.Get(), upMeta);
+                }
+                if (publishTracking) {
+                    // A live content hit keeps the existing native record and its source VA.
+                    const auto upMeta = MakeUmaTextureMeta(
+                        req.cohEntry.titleAddr, static_cast<UINT64>(req.fullLayout.totalSizeBytes),
+                        req.newHeldBytes, req.newBaseMip, req.cohEntry.resolvedScarlettDesc);
+                    try { self.umaTexturesByNative_[upgradedTex.Get()] = upMeta; } catch (...) {}
+                    if (sidecarOk) {
+                        UmaTextureMetaByNativeCache::Instance().Insert(resolverEpoch, upgradedTex.Get(), upMeta);
+                    }
                 }
                 self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotStats(&self).liveBytes;
                 self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
@@ -669,15 +689,18 @@ struct UmaTextureLifecycleHelper {
                 self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
             }
 
-            UmaTextureCoherencyCache::Instance().Upsert(
-                upgradedTex.Get(),
-                makeUpgradedCoh(!upHasZeroSubres && upUploadedOk, hasContentDigest, newDigestLo, newDigestHi));
+            if (publishTracking) {
+                UmaTextureCoherencyCache::Instance().Upsert(
+                    upgradedTex.Get(),
+                    makeUpgradedCoh(!upHasZeroSubres && upUploadedOk, hasContentDigest, newDigestLo, newDigestHi));
+            }
             UmaTextureRecencyTracker::Instance().NoteTouched(upgradedTex.Get());
             const UINT64 aliasVa = TranslateScarlettUmaAliasCached(req.cohEntry.titleAddr);
             out.distinctAliasVa = (aliasVa != 0ull && aliasVa != req.cohEntry.titleAddr) ? aliasVa : 0ull;
             const bool stillNeedsUpgrade =
                 (req.newBaseMip > req.targetBaseMip) || !upUploadedOk || upHasZeroSubres;
-            if (stillNeedsUpgrade || IsStreamingCandidateTexture(req.fullLayout, req.cohEntry.totalBytes)) {
+            if (publishTracking &&
+                (stillNeedsUpgrade || IsStreamingCandidateTexture(req.fullLayout, req.cohEntry.totalBytes))) {
                 UmaStreamingRecheckRegistry::Instance().RegisterOrUpdate(
                     MakeStreamingRecheckEntry(&self, upgradedTex.Get(), req.cohEntry.titleAddr,
                         req.cohEntry.totalBytes, req.lookupKey, req.targetBaseMip, req.newBaseMip,
@@ -1138,10 +1161,10 @@ struct UmaTextureLifecycleHelper {
             }
         }
 
-        // 1. O(1) XMem alias-VA sharing fast-path: if an alias VA already has an active
-        //    HostedUmaTexture with matching desc and mip coverage, share it with zero hashing.
+        // 1. O(1) XMem alias-VA sharing fast-path for complete backings. A page-level
+        //    alias at the base address does not identify the uncommitted mips of a clamped backing.
         const UINT64 curFrame = UmaTextureRecencyTracker::Instance().CurrentFrame();
-        if (!isReservedStreaming) {
+        if (!isReservedStreaming && allocatedBaseMip == 0u) {
             const UINT64 aliasVa = TranslateScarlettUmaAliasCached(req.titleAddr);
             if (aliasVa != 0ull && aliasVa != req.titleAddr) {
                 ScarlettSrvBackingResolver::UmaTextureKey aliasKey = req.key;
@@ -1179,7 +1202,8 @@ struct UmaTextureLifecycleHelper {
                 contentKey = MakeTextureContentKey(
                     &self, req.expectedDim, req.resWidth, req.resHeight, req.resDepthOrArray,
                     req.effectiveMips, req.createFmt, req.resolvedScarlettDesc.Format,
-                    req.resolvedScarlettDesc.Layout, allocatedBaseMip, contentDigestLo, contentDigestHi);
+                    req.resolvedScarlettDesc.Layout, allocatedBaseMip, req.titleAddr,
+                    contentDigestLo, contentDigestHi);
                 std::shared_ptr<HostedUmaTexture> reusedHosted;
                 bool wasKept = false;
                 if (TextureContentStore::Instance().AcquireByContentKey(contentKey, curFrame, reusedHosted, wasKept) &&
@@ -1189,7 +1213,7 @@ struct UmaTextureLifecycleHelper {
                         MakeUmaTextureMeta(req.titleAddr, static_cast<UINT64>(req.layout.totalSizeBytes),
                                            reusedHeld, reusedHosted->allocatedBaseMip, req.resolvedScarlettDesc), outTex);
                     if (outTex) {
-                        if (wasKept) {
+                        if (wasKept && outTex.Get() == reusedHosted->resource.Get()) {
                             PublishUploadedTextureTracking(
                                 self, req, outTex.Get(), isBcCreateFmt, isStreamingCandidate,
                                 reusedHosted->allocatedBaseMip, reusedHeld, reusedHosted->allocatedBaseMip,
@@ -1421,11 +1445,13 @@ struct UmaTextureLifecycleHelper {
         }
 
         const bool fullyUploadedClean = uploadedAny && !nonReservedHasZeroSubres && !deferredHasZeroSubres;
+        const bool exactContentUploaded =
+            hasContentDigest && fullyUploadedClean && uploadedMinMip == allocatedBaseMip;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedSuperseded;
         UINT64 droppedSupersededBytes = 0ull;
         auto newHosted = TextureContentStore::Instance().RegisterNewHosted(
             &self, self.device_.Get(), std::move(created), vramBytes, allocatedBaseMip, req.effectiveMips,
-            (hasContentDigest && fullyUploadedClean) ? &contentKey : nullptr,
+            exactContentUploaded ? &contentKey : nullptr,
             curFrame, droppedSuperseded, droppedSupersededBytes);
         if (!newHosted) return E_OUTOFMEMORY;
         if (!droppedSuperseded.empty()) {
@@ -1447,10 +1473,13 @@ struct UmaTextureLifecycleHelper {
                 SyncBudgetKeptCacheBytes(&self, supBudget);
             }
         }
+        ID3D12Resource* uploadedResource = newHosted->resource.Get();
         self.InsertOrReuseUmaTexture(req.key, std::move(newHosted), /*isNewlyAllocated=*/true, req.isPinned,
             MakeUmaTextureMeta(req.titleAddr, static_cast<UINT64>(req.layout.totalSizeBytes),
                                heldBytes, allocatedBaseMip, req.resolvedScarlettDesc), outTex);
         if (!outTex) return E_FAIL;
+        // A concurrent insertion won this VA. Its upload owns the native coherency record.
+        if (outTex.Get() != uploadedResource) return S_OK;
         PublishUploadedTextureTracking(self, req, outTex.Get(), isBcCreateFmt, isStreamingCandidate,
                                        allocatedBaseMip, heldBytes, uploadedMinMip,
                                        fullyUploadedClean,

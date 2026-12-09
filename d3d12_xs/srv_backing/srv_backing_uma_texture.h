@@ -334,6 +334,7 @@ public:
                                UINT minUploadedMip) noexcept
     {
         if (!res) return;
+        TextureContentStore::Instance().UnindexResource(res);
         auto& shard = shards_[ShardIndex(res)];
         ExclusiveSrwLockGuard guard(shard.lock);
         if (const auto it = shard.entries.find(res); it != shard.entries.end()) {
@@ -353,6 +354,7 @@ public:
                               bool uploaded) noexcept
     {
         if (!res) return;
+        TextureContentStore::Instance().UnindexResource(res);
         if (ScarlettResourceAddressRegistry::GetNativeUnregisterHook() != &EraseFromRegistryHook) {
             ScarlettResourceAddressRegistry::SetNativeUnregisterHook(&EraseFromRegistryHook);
         }
