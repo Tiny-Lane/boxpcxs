@@ -525,6 +525,71 @@ UINT64 QueryBlockRadixMax(
     return maxEp;
 }
 
+UINT64 AugmentRadixMaxWithRoSummaryEpochs(
+    const pc_compat::UmaPageEpochRadix& radix,
+    UINT64 maxEp,
+    UINT64 syncedEpoch,
+    UINT64 canonFirstPage,
+    UINT64 canonLastPage,
+    UINT64 aliasFirstPage,
+    UINT64 aliasLastPage,
+    UINT64 peerFirstPage = 0ull,
+    UINT64 peerLastPage = 0ull) noexcept
+{
+    if (maxEp <= syncedEpoch &&
+        canonFirstPage >= 0x10000ull &&
+        canonLastPage >= canonFirstPage) {
+        const UINT64 canonEp = radix.RangeMaxEpoch(
+            canonFirstPage,
+            (canonLastPage - canonFirstPage) + kTitlePageBytes);
+        if (canonEp > maxEp) {
+            maxEp = canonEp;
+        }
+    }
+    if (maxEp <= syncedEpoch &&
+        aliasFirstPage >= 0x10000ull &&
+        aliasLastPage >= aliasFirstPage) {
+        const UINT64 aliasEp = radix.RangeMaxEpoch(
+            aliasFirstPage,
+            (aliasLastPage - aliasFirstPage) + kTitlePageBytes);
+        if (aliasEp > maxEp) {
+            maxEp = aliasEp;
+        }
+    }
+    if (maxEp <= syncedEpoch &&
+        peerFirstPage >= 0x10000ull &&
+        peerLastPage >= peerFirstPage) {
+        const UINT64 peerEp = radix.RangeMaxEpoch(
+            peerFirstPage,
+            (peerLastPage - peerFirstPage) + kTitlePageBytes);
+        if (peerEp > maxEp) {
+            maxEp = peerEp;
+        }
+    }
+    return maxEp;
+}
+
+UINT64 QueryRoSubSummaryRadixMax(
+    const pc_compat::UmaPageEpochRadix& radix,
+    const BufferSyncRecord& rec) noexcept
+{
+    const UINT64 subStartPage =
+        rec.roBasePage + (static_cast<UINT64>(rec.roSubFirstBlk) << kLargePageShift);
+    const UINT64 subEndPage =
+        rec.roBasePage + (static_cast<UINT64>(rec.roSubLastBlk + 1u) << kLargePageShift);
+    const UINT64 subOff = (subStartPage > rec.titleBaseAddr)
+        ? (subStartPage - rec.titleBaseAddr) : 0ull;
+    const UINT64 subEnd = (subEndPage > rec.titleBaseAddr)
+        ? (std::min)(rec.effectiveSpan, subEndPage - rec.titleBaseAddr) : 0ull;
+    const UINT64 rangeMaxEp = (subEnd > subOff)
+        ? QueryRangeRadixMax(radix, rec.titleBaseAddr, rec.cpuBaseAddr, subOff, subEnd - subOff)
+        : 0ull;
+    return AugmentRadixMaxWithRoSummaryEpochs(
+        radix, rangeMaxEp, rec.roSubSyncedEpoch,
+        rec.roSubCanonFirstPage, rec.roSubCanonLastPage,
+        rec.roSubAliasFirstPage, rec.roSubAliasLastPage);
+}
+
 UINT64 GetBlockSyncedEpoch(const BufferSyncRecord& rec, size_t blockIdx) noexcept
 {
     if (!rec.blockSyncedEpoch.empty()) {
@@ -615,6 +680,42 @@ void ResolveBlockAliasPages(
     outCpuAliasPage = (cpuAliasRaw >= 0x10000ull)
         ? (cpuAliasRaw & ~(kTitlePageBytes - 1ull))
         : 0ull;
+}
+
+pc_compat::uma_upload::UmaRangeProbeResult ProbeBlockCpuRange(
+    const BufferSyncRecord& rec,
+    bool isStreaming,
+    UINT64 titlePage,
+    UINT64 cpuAliasPage,
+    size_t firstPage4k,
+    size_t lastPage4k) noexcept
+{
+    const UINT64 spanStartOff = static_cast<UINT64>(firstPage4k) << kSmallPageShift;
+    const UINT64 spanEndOff = (std::min)(
+        rec.effectiveSpan, static_cast<UINT64>(lastPage4k + 1u) << kSmallPageShift);
+    pc_compat::uma_upload::UmaRangeProbeResult probe{};
+    if (!isStreaming && rec.cpuBaseAddr >= 0x10000ull &&
+        spanStartOff <= UINT64_MAX - rec.cpuBaseAddr) {
+        // Direct SEH-guarded CPU VA without per-block ::VirtualQuery / XMem probes.
+        probe.state = MEM_COMMIT;
+        probe.readable = true;
+        probe.cpuVa = rec.cpuBaseAddr + spanStartOff;
+    } else if (!isStreaming && cpuAliasPage >= 0x10000ull &&
+               spanEndOff > spanStartOff &&
+               spanStartOff <= UINT64_MAX - rec.titleBaseAddr &&
+               (rec.titleBaseAddr + spanStartOff) >= titlePage &&
+               (rec.titleBaseAddr + spanEndOff) <= (titlePage + kTitlePageBytes)) {
+        probe.state = MEM_COMMIT;
+        probe.readable = true;
+        probe.cpuVa = cpuAliasPage + ((rec.titleBaseAddr + spanStartOff) - titlePage);
+    } else if (spanEndOff > spanStartOff &&
+               (spanEndOff - spanStartOff) <= kTitlePageBytes &&
+               spanStartOff <= UINT64_MAX - rec.titleBaseAddr) {
+        probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+            rec.titleBaseAddr + spanStartOff,
+            static_cast<size_t>(spanEndOff - spanStartOff));
+    }
+    return probe;
 }
 
 bool EnsureRadixLeavesPreAllocatedLocked(
@@ -1293,26 +1394,10 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             if (!radixClean) {
                                 UINT64 maxEp = QueryRangeRadixMax(
                                     radix, rec->titleBaseAddr, rec->cpuBaseAddr, 0ull, rec->effectiveSpan);
-                                if (maxEp <= rec->roSummarySyncedEpoch &&
-                                    rec->roSummaryCanonFirstPage >= 0x10000ull &&
-                                    rec->roSummaryCanonLastPage >= rec->roSummaryCanonFirstPage) {
-                                    const UINT64 canonEp = radix.RangeMaxEpoch(
-                                        rec->roSummaryCanonFirstPage,
-                                        (rec->roSummaryCanonLastPage - rec->roSummaryCanonFirstPage) + kTitlePageBytes);
-                                    if (canonEp > maxEp) {
-                                        maxEp = canonEp;
-                                    }
-                                }
-                                if (maxEp <= rec->roSummarySyncedEpoch &&
-                                    rec->roSummaryAliasFirstPage >= 0x10000ull &&
-                                    rec->roSummaryAliasLastPage >= rec->roSummaryAliasFirstPage) {
-                                    const UINT64 aliasEp = radix.RangeMaxEpoch(
-                                        rec->roSummaryAliasFirstPage,
-                                        (rec->roSummaryAliasLastPage - rec->roSummaryAliasFirstPage) + kTitlePageBytes);
-                                    if (aliasEp > maxEp) {
-                                        maxEp = aliasEp;
-                                    }
-                                }
+                                maxEp = AugmentRadixMaxWithRoSummaryEpochs(
+                                    radix, maxEp, rec->roSummarySyncedEpoch,
+                                    rec->roSummaryCanonFirstPage, rec->roSummaryCanonLastPage,
+                                    rec->roSummaryAliasFirstPage, rec->roSummaryAliasLastPage);
                                 if (maxEp <= rec->roSummarySyncedEpoch) {
                                     radixClean = true;
                                     if (batchSync && batchSync->haveQuiescentRadixEpoch &&
@@ -1358,38 +1443,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                 if (obsSeq > prevSeq) {
                                     AdvanceAtomicMax(rec->roSubFaultSeq, obsSeq);
                                 }
-                                const UINT64 subStartPage =
-                                    rec->roBasePage + (static_cast<UINT64>(rec->roSubFirstBlk) << kLargePageShift);
-                                const UINT64 subEndPage =
-                                    rec->roBasePage + (static_cast<UINT64>(rec->roSubLastBlk + 1u) << kLargePageShift);
-                                const UINT64 subOff = (subStartPage > rec->titleBaseAddr)
-                                    ? (subStartPage - rec->titleBaseAddr) : 0ull;
-                                const UINT64 subEnd = (subEndPage > rec->titleBaseAddr)
-                                    ? (std::min)(rec->effectiveSpan, subEndPage - rec->titleBaseAddr) : 0ull;
-                                UINT64 maxEp = (subEnd > subOff)
-                                    ? QueryRangeRadixMax(
-                                          radix, rec->titleBaseAddr, rec->cpuBaseAddr, subOff, subEnd - subOff)
-                                    : 0ull;
-                                if (maxEp <= rec->roSubSyncedEpoch &&
-                                    rec->roSubCanonFirstPage >= 0x10000ull &&
-                                    rec->roSubCanonLastPage >= rec->roSubCanonFirstPage) {
-                                    const UINT64 canonEp = radix.RangeMaxEpoch(
-                                        rec->roSubCanonFirstPage,
-                                        (rec->roSubCanonLastPage - rec->roSubCanonFirstPage) + kTitlePageBytes);
-                                    if (canonEp > maxEp) {
-                                        maxEp = canonEp;
-                                    }
-                                }
-                                if (maxEp <= rec->roSubSyncedEpoch &&
-                                    rec->roSubAliasFirstPage >= 0x10000ull &&
-                                    rec->roSubAliasLastPage >= rec->roSubAliasFirstPage) {
-                                    const UINT64 aliasEp = radix.RangeMaxEpoch(
-                                        rec->roSubAliasFirstPage,
-                                        (rec->roSubAliasLastPage - rec->roSubAliasFirstPage) + kTitlePageBytes);
-                                    if (aliasEp > maxEp) {
-                                        maxEp = aliasEp;
-                                    }
-                                }
+                                const UINT64 maxEp = QueryRoSubSummaryRadixMax(radix, *rec);
                                 if (maxEp <= rec->roSubSyncedEpoch) {
                                     recordRoCleanSkips(static_cast<UINT64>(reqLastBlk - reqFirstBlk + 1u));
                                     recordSharedHit();
@@ -1448,36 +1502,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                     ? QueryRangeRadixMax(
                                           radix, rec->titleBaseAddr, rec->cpuBaseAddr, subOff, subEnd - subOff)
                                     : 0ull;
-                                if (maxEp <= rec->roArmedSubsetMinEpoch &&
-                                    rec->roArmedSubsetCanonFirstPage >= 0x10000ull &&
-                                    rec->roArmedSubsetCanonLastPage >= rec->roArmedSubsetCanonFirstPage) {
-                                    const UINT64 canonEp = radix.RangeMaxEpoch(
-                                        rec->roArmedSubsetCanonFirstPage,
-                                        (rec->roArmedSubsetCanonLastPage - rec->roArmedSubsetCanonFirstPage) + kTitlePageBytes);
-                                    if (canonEp > maxEp) {
-                                        maxEp = canonEp;
-                                    }
-                                }
-                                if (maxEp <= rec->roArmedSubsetMinEpoch &&
-                                    rec->roArmedSubsetAliasFirstPage >= 0x10000ull &&
-                                    rec->roArmedSubsetAliasLastPage >= rec->roArmedSubsetAliasFirstPage) {
-                                    const UINT64 aliasEp = radix.RangeMaxEpoch(
-                                        rec->roArmedSubsetAliasFirstPage,
-                                        (rec->roArmedSubsetAliasLastPage - rec->roArmedSubsetAliasFirstPage) + kTitlePageBytes);
-                                    if (aliasEp > maxEp) {
-                                        maxEp = aliasEp;
-                                    }
-                                }
-                                if (maxEp <= rec->roArmedSubsetMinEpoch &&
-                                    rec->roArmedSubsetPeerFirstPage >= 0x10000ull &&
-                                    rec->roArmedSubsetPeerLastPage >= rec->roArmedSubsetPeerFirstPage) {
-                                    const UINT64 peerEp = radix.RangeMaxEpoch(
-                                        rec->roArmedSubsetPeerFirstPage,
-                                        (rec->roArmedSubsetPeerLastPage - rec->roArmedSubsetPeerFirstPage) + kTitlePageBytes);
-                                    if (peerEp > maxEp) {
-                                        maxEp = peerEp;
-                                    }
-                                }
+                                maxEp = AugmentRadixMaxWithRoSummaryEpochs(
+                                    radix, maxEp, rec->roArmedSubsetMinEpoch,
+                                    rec->roArmedSubsetCanonFirstPage, rec->roArmedSubsetCanonLastPage,
+                                    rec->roArmedSubsetAliasFirstPage, rec->roArmedSubsetAliasLastPage,
+                                    rec->roArmedSubsetPeerFirstPage, rec->roArmedSubsetPeerLastPage);
                                 if (maxEp <= rec->roArmedSubsetMinEpoch) {
                                     recordRoCleanSkips(static_cast<UINT64>(reqLastBlk - reqFirstBlk + 1u));
                                     recordSharedHit();
@@ -1625,26 +1654,10 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 }
                 UINT64 maxEp = QueryRangeRadixMax(
                     radix, rec->titleBaseAddr, rec->cpuBaseAddr, 0ull, rec->effectiveSpan);
-                if (maxEp <= rec->roSummarySyncedEpoch &&
-                    rec->roSummaryCanonFirstPage >= 0x10000ull &&
-                    rec->roSummaryCanonLastPage >= rec->roSummaryCanonFirstPage) {
-                    const UINT64 canonEp = radix.RangeMaxEpoch(
-                        rec->roSummaryCanonFirstPage,
-                        (rec->roSummaryCanonLastPage - rec->roSummaryCanonFirstPage) + kTitlePageBytes);
-                    if (canonEp > maxEp) {
-                        maxEp = canonEp;
-                    }
-                }
-                if (maxEp <= rec->roSummarySyncedEpoch &&
-                    rec->roSummaryAliasFirstPage >= 0x10000ull &&
-                    rec->roSummaryAliasLastPage >= rec->roSummaryAliasFirstPage) {
-                    const UINT64 aliasEp = radix.RangeMaxEpoch(
-                        rec->roSummaryAliasFirstPage,
-                        (rec->roSummaryAliasLastPage - rec->roSummaryAliasFirstPage) + kTitlePageBytes);
-                    if (aliasEp > maxEp) {
-                        maxEp = aliasEp;
-                    }
-                }
+                maxEp = AugmentRadixMaxWithRoSummaryEpochs(
+                    radix, maxEp, rec->roSummarySyncedEpoch,
+                    rec->roSummaryCanonFirstPage, rec->roSummaryCanonLastPage,
+                    rec->roSummaryAliasFirstPage, rec->roSummaryAliasLastPage);
                 if (maxEp <= rec->roSummarySyncedEpoch) {
                     recordRoCleanSkips(static_cast<UINT64>(rec->roBlocks.size()));
                     result.status = UmaBufferRefreshStatus::UpToDate;
@@ -1678,38 +1691,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     if (obsSeq > prevSeq) {
                         rec->roSubFaultSeq.store(obsSeq, std::memory_order_release);
                     }
-                    const UINT64 subStartPage =
-                        rec->roBasePage + (static_cast<UINT64>(rec->roSubFirstBlk) << kLargePageShift);
-                    const UINT64 subEndPage =
-                        rec->roBasePage + (static_cast<UINT64>(rec->roSubLastBlk + 1u) << kLargePageShift);
-                    const UINT64 subOff = (subStartPage > rec->titleBaseAddr)
-                        ? (subStartPage - rec->titleBaseAddr) : 0ull;
-                    const UINT64 subEnd = (subEndPage > rec->titleBaseAddr)
-                        ? (std::min)(rec->effectiveSpan, subEndPage - rec->titleBaseAddr) : 0ull;
-                    UINT64 maxEp = (subEnd > subOff)
-                        ? QueryRangeRadixMax(
-                              radix, rec->titleBaseAddr, rec->cpuBaseAddr, subOff, subEnd - subOff)
-                        : 0ull;
-                    if (maxEp <= rec->roSubSyncedEpoch &&
-                        rec->roSubCanonFirstPage >= 0x10000ull &&
-                        rec->roSubCanonLastPage >= rec->roSubCanonFirstPage) {
-                        const UINT64 canonEp = radix.RangeMaxEpoch(
-                            rec->roSubCanonFirstPage,
-                            (rec->roSubCanonLastPage - rec->roSubCanonFirstPage) + kTitlePageBytes);
-                        if (canonEp > maxEp) {
-                            maxEp = canonEp;
-                        }
-                    }
-                    if (maxEp <= rec->roSubSyncedEpoch &&
-                        rec->roSubAliasFirstPage >= 0x10000ull &&
-                        rec->roSubAliasLastPage >= rec->roSubAliasFirstPage) {
-                        const UINT64 aliasEp = radix.RangeMaxEpoch(
-                            rec->roSubAliasFirstPage,
-                            (rec->roSubAliasLastPage - rec->roSubAliasFirstPage) + kTitlePageBytes);
-                        if (aliasEp > maxEp) {
-                            maxEp = aliasEp;
-                        }
-                    }
+                    const UINT64 maxEp = QueryRoSubSummaryRadixMax(radix, *rec);
                     if (maxEp <= rec->roSubSyncedEpoch) {
                         recordRoCleanSkips(static_cast<UINT64>(reqLastBlk - reqFirstBlk + 1u));
                         result.status = UmaBufferRefreshStatus::UpToDate;
@@ -2951,36 +2933,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     &obsSubSeq);
             if (noArmedFault) {
                 UINT64 subsetRadixMax = spanRadixMax;
-                if (subsetRadixMax <= rec->roArmedSubsetMinEpoch &&
-                    rec->roArmedSubsetCanonFirstPage >= 0x10000ull &&
-                    rec->roArmedSubsetCanonLastPage >= rec->roArmedSubsetCanonFirstPage) {
-                    const UINT64 canonEp = radix.RangeMaxEpoch(
-                        rec->roArmedSubsetCanonFirstPage,
-                        (rec->roArmedSubsetCanonLastPage - rec->roArmedSubsetCanonFirstPage) + kTitlePageBytes);
-                    if (canonEp > subsetRadixMax) {
-                        subsetRadixMax = canonEp;
-                    }
-                }
-                if (subsetRadixMax <= rec->roArmedSubsetMinEpoch &&
-                    rec->roArmedSubsetAliasFirstPage >= 0x10000ull &&
-                    rec->roArmedSubsetAliasLastPage >= rec->roArmedSubsetAliasFirstPage) {
-                    const UINT64 aliasEp = radix.RangeMaxEpoch(
-                        rec->roArmedSubsetAliasFirstPage,
-                        (rec->roArmedSubsetAliasLastPage - rec->roArmedSubsetAliasFirstPage) + kTitlePageBytes);
-                    if (aliasEp > subsetRadixMax) {
-                        subsetRadixMax = aliasEp;
-                    }
-                }
-                if (subsetRadixMax <= rec->roArmedSubsetMinEpoch &&
-                    rec->roArmedSubsetPeerFirstPage >= 0x10000ull &&
-                    rec->roArmedSubsetPeerLastPage >= rec->roArmedSubsetPeerFirstPage) {
-                    const UINT64 peerEp = radix.RangeMaxEpoch(
-                        rec->roArmedSubsetPeerFirstPage,
-                        (rec->roArmedSubsetPeerLastPage - rec->roArmedSubsetPeerFirstPage) + kTitlePageBytes);
-                    if (peerEp > subsetRadixMax) {
-                        subsetRadixMax = peerEp;
-                    }
-                }
+                subsetRadixMax = AugmentRadixMaxWithRoSummaryEpochs(
+                    radix, subsetRadixMax, rec->roArmedSubsetMinEpoch,
+                    rec->roArmedSubsetCanonFirstPage, rec->roArmedSubsetCanonLastPage,
+                    rec->roArmedSubsetAliasFirstPage, rec->roArmedSubsetAliasLastPage,
+                    rec->roArmedSubsetPeerFirstPage, rec->roArmedSubsetPeerLastPage);
                 if (subsetRadixMax <= rec->roArmedSubsetMinEpoch) {
                     if (obsSubSeq > prevSubSeq) {
                         rec->roArmedSubsetFaultSeq.store(obsSubSeq, std::memory_order_release);
@@ -3440,30 +3397,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     }
                     if (anyMissingSeed) {
                         const UINT64 seedStartOff = static_cast<UINT64>(seedFirst) << kSmallPageShift;
-                        const UINT64 seedEndOff = (std::min)(
-                            rec->effectiveSpan, static_cast<UINT64>(seedLast + 1u) << kSmallPageShift);
                         const bool useFastWbSeed = !rec->cpuPagesWriteCombined;
-                        pc_compat::uma_upload::UmaRangeProbeResult seedProbe{};
-                        if (!isStreaming && rec->cpuBaseAddr >= 0x10000ull &&
-                            seedStartOff <= UINT64_MAX - rec->cpuBaseAddr) {
-                            seedProbe.state = MEM_COMMIT;
-                            seedProbe.readable = true;
-                            seedProbe.cpuVa = rec->cpuBaseAddr + seedStartOff;
-                        } else if (!isStreaming && cpuAliasPage >= 0x10000ull &&
-                                   seedEndOff > seedStartOff &&
-                                   seedStartOff <= UINT64_MAX - rec->titleBaseAddr &&
-                                   (rec->titleBaseAddr + seedStartOff) >= titlePage &&
-                                   (rec->titleBaseAddr + seedEndOff) <= (titlePage + kTitlePageBytes)) {
-                            seedProbe.state = MEM_COMMIT;
-                            seedProbe.readable = true;
-                            seedProbe.cpuVa = cpuAliasPage + ((rec->titleBaseAddr + seedStartOff) - titlePage);
-                        } else if (seedEndOff > seedStartOff &&
-                                   (seedEndOff - seedStartOff) <= kTitlePageBytes &&
-                                   seedStartOff <= UINT64_MAX - rec->titleBaseAddr) {
-                            seedProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-                                rec->titleBaseAddr + seedStartOff,
-                                static_cast<size_t>(seedEndOff - seedStartOff));
-                        }
+                        pc_compat::uma_upload::UmaRangeProbeResult seedProbe = ProbeBlockCpuRange(
+                            *rec, isStreaming, titlePage, cpuAliasPage, seedFirst, seedLast);
                         for (size_t p = seedFirst; p <= seedLast; ++p) {
                             if (rec->HasSubPageHash(p)) {
                                 continue;
@@ -3533,31 +3469,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             // probes, paired with zero-copy direct streaming CRC32C on already-hashed
             // pages (copying into tls.pageReadBuf ONLY when a page's hash actually changed).
             const UINT64 scanSpanStartOff = static_cast<UINT64>(pFirst) << kSmallPageShift;
-            const UINT64 scanSpanEndOff = (std::min)(
-                rec->effectiveSpan, static_cast<UINT64>(pLast + 1u) << kSmallPageShift);
             const bool useFastWbHash = !rec->cpuPagesWriteCombined;
-            pc_compat::uma_upload::UmaRangeProbeResult blockProbe{};
-            if (!isStreaming && rec->cpuBaseAddr >= 0x10000ull &&
-                scanSpanStartOff <= UINT64_MAX - rec->cpuBaseAddr) {
-                // Direct SEH-guarded CPU VA without per-block ::VirtualQuery / XMem probes.
-                blockProbe.state = MEM_COMMIT;
-                blockProbe.readable = true;
-                blockProbe.cpuVa = rec->cpuBaseAddr + scanSpanStartOff;
-            } else if (!isStreaming && cpuAliasPage >= 0x10000ull &&
-                       scanSpanEndOff > scanSpanStartOff &&
-                       scanSpanStartOff <= UINT64_MAX - rec->titleBaseAddr &&
-                       (rec->titleBaseAddr + scanSpanStartOff) >= titlePage &&
-                       (rec->titleBaseAddr + scanSpanEndOff) <= (titlePage + kTitlePageBytes)) {
-                blockProbe.state = MEM_COMMIT;
-                blockProbe.readable = true;
-                blockProbe.cpuVa = cpuAliasPage + ((rec->titleBaseAddr + scanSpanStartOff) - titlePage);
-            } else if (scanSpanEndOff > scanSpanStartOff &&
-                       (scanSpanEndOff - scanSpanStartOff) <= kTitlePageBytes &&
-                       scanSpanStartOff <= UINT64_MAX - rec->titleBaseAddr) {
-                blockProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-                    rec->titleBaseAddr + scanSpanStartOff,
-                    static_cast<size_t>(scanSpanEndOff - scanSpanStartOff));
-            }
+            pc_compat::uma_upload::UmaRangeProbeResult blockProbe = ProbeBlockCpuRange(
+                *rec, isStreaming, titlePage, cpuAliasPage, pFirst, pLast);
             UINT64 localHashSkips = 0ull;
             UINT64 localHashHotSub = 0ull;
             UINT64 localHashNonStream = 0ull;
