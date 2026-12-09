@@ -13,6 +13,7 @@
 #include "scarlett_pipeline_binding.h"
 #include "scarlett_translated_shader_cache.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/environment_process_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
 #include "translated/graphics_warm_record.h"
 #include "translated/menu_pso_prewarm.h"
@@ -504,7 +505,6 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
 
     // Phase B: Reopen warm .psolib with 2 read-only shards -> verify warm cache serving
     // lifts slow throttle automatically, disk load hits, and 128-shard dedup hits on 2nd load.
-    const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dynamicShardsEnv(true);
     struct ScopedShardsEnvRestore {
         bool hadPrior = false;
         std::wstring prior;
@@ -1639,7 +1639,6 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
         false, 0ull, false, root.Get(), true);
 
     // Ensure deterministic frame wait budget for bounded lazy-wait checks.
-    const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dynamicBudgetEnv(true);
     struct ScopedEnvRestore {
         const wchar_t* name = nullptr;
         bool hadValue = false;
@@ -2990,7 +2989,6 @@ bool CheckComputeUrgentDemand(
     // 1. Exhausted/zero per-frame compute PSO budget must NOT starve urgent demand
     //    (syncOnMiss=true waits directly on readyCv up to the wall-clock deadline).
     if (!checkTimeoutRecovery) {
-        const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dynamicComputeEnv(true);
         pc_compat::test_fixtures::ScopedEnvVar zeroComputeBudget(L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", L"0");
         NotifyPresentFrameEnd();
 
@@ -4208,24 +4206,49 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
     return true;
 }
 
+constexpr wchar_t kDynamicConfigEnv[] = L"PC_COMPAT_D3D12_DYNAMIC_CONFIG";
+constexpr std::string_view kTranslatedConfigProbe = "--translated-config-probe=";
+
+bool RunTranslatedConfigTestChild(std::string_view mode)
+{
+    const bool dynamic = mode != "cached";
+    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache() != dynamic) return false;
+    if (mode == "cached" || mode == "dynamic") {
+        // The startup switch itself is latched in both modes. The selected
+        // policy controls whether the downstream variable can then change.
+        return ::SetEnvironmentVariableW(kDynamicConfigEnv, dynamic ? L"0" : L"1") &&
+            pc_compat::translated_detail::ShouldBypassTranslatedEnvCache() == dynamic &&
+            ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1") &&
+            PreciseDirectHeapEnabledByEnv() &&
+            ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"0") &&
+            PreciseDirectHeapEnabledByEnv() != dynamic;
+    }
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateWarpDevice(device)) return false;
+    const ScopedDeviceTranslationCacheCleanup cleanup(device.Get());
+    if (mode == "graphics-four-phase") return CheckGraphicsFourPhasePipeline(device.Get());
+
+    std::vector<uint8_t> csBytecode;
+    if (!CompileMinimalCs50(csBytecode)) return false;
+    if (mode == "warm-library") return CheckDecoupledSchedulerAndWarmLibrary(device.Get(), csBytecode);
+    if (mode == "urgent-compute") return CheckComputeUrgentDemand(device.Get(), csBytecode, false);
+    return false;
+}
+
+bool RunTranslatedConfigTest(std::wstring_view childArgs, const wchar_t* envValue = L"1",
+                             DWORD timeoutMs = 120000u)
+{
+    std::wstring probe = pc_compat::test_runner::Utf8ToWide(kTranslatedConfigProbe);
+    probe.append(childArgs);
+    return pc_compat::test_fixtures::RunSelfWithEnvironment(kDynamicConfigEnv, envValue, probe, timeoutMs);
+}
+
 bool CheckPsoLruProviderLifetimeAndDynamicConfig()
 {
-    // 1. T03 contract: translated env cache bypass defaults OFF uniformly (zero exe-name branching).
-    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
-        std::fprintf(stderr, "FAIL: T03 ShouldBypassTranslatedEnvCache defaulted to true without opt-in\n");
-        return false;
-    }
-    {
-        const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dyn(true);
-        if (!pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
-            std::fprintf(stderr, "FAIL: T03 ScopedTranslatedDynamicEnvConfig(true) did not enable bypass\n");
-            return false;
-        }
-    }
-    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
-        std::fprintf(stderr, "FAIL: T03 ScopedTranslatedDynamicEnvConfig destructor did not restore cache mode\n");
-        return false;
-    }
+    // T03: default cached and startup opt-in dynamic, both in native processes.
+    if (!RunTranslatedConfigTest(L"cached", nullptr, 15000u) ||
+        !RunTranslatedConfigTest(L"dynamic", L"1", 15000u)) return false;
 
     const auto readAtomic = [](void* ctx) noexcept -> uint64_t {
         return static_cast<const std::atomic<uint64_t>*>(ctx)->load(std::memory_order_acquire);
@@ -4659,6 +4682,12 @@ bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vec
 
 int main(int argc, char** argv)
 {
+    if (argc == 2) {
+        const std::string_view arg(argv[1]);
+        if (arg.starts_with(kTranslatedConfigProbe)) {
+            return RunTranslatedConfigTestChild(arg.substr(kTranslatedConfigProbe.size())) ? 0 : 1;
+        }
+    }
     namespace tr = pc_compat::test_runner;
 
     ComPtr<ID3D12Device> device;
@@ -4702,8 +4731,7 @@ int main(int argc, char** argv)
         {"decoupled_scheduler_and_warm_library", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Decoupled PSO scheduler, warm .psolib sharding, dedup, and dormancy",
          [&](const tr::CaseContext&) {
-             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
-             return wrap(CheckDecoupledSchedulerAndWarmLibrary(device.Get(), csBytecode),
+             return wrap(RunTranslatedConfigTest(L"warm-library"),
                          "decoupled scheduler and warm library failed");
          }},
         {"four_phase_contract", "gpu", nullptr, tr::kDepGpu, true, true, false,
@@ -4721,7 +4749,7 @@ int main(int argc, char** argv)
         {"graphics_four_phase_pipeline", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Graphics four-phase lazy materializer and frame wait budgets",
          [&](const tr::CaseContext&) {
-             return wrap(CheckGraphicsFourPhasePipeline(device.Get()),
+             return wrap(RunTranslatedConfigTest(L"graphics-four-phase"),
                          "graphics four-phase pipeline failed");
          }},
         {"fingerprint_and_key_parity", "cpu", nullptr, tr::kDepCpu, true, true, false,
@@ -4746,8 +4774,7 @@ int main(int argc, char** argv)
         {"compute_urgent_demand_budget_bypass", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Urgent compute PSO demand bypasses zero frame budget",
          [&](const tr::CaseContext&) {
-             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
-             return wrap(CheckComputeUrgentDemand(device.Get(), csBytecode, false),
+             return wrap(RunTranslatedConfigTest(L"urgent-compute"),
                          "compute urgent demand budget bypass failed");
          }},
         {"compute_urgent_demand_timeout_recovery", "timeout", "slow", tr::kDepGpu, true, true, false,

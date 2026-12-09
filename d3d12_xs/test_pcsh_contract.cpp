@@ -4,6 +4,7 @@
 #include "translated/compute_resource_access.h"
 #include "translated/graphics_resource_access.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/environment_process_fixture.h"
 
 #include <dxgi1_4.h>
 #include <array>
@@ -16,6 +17,7 @@
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
+constexpr char kPreciseClassificationProbe[] = "--pcsh-precise-classification-probe";
 constexpr size_t kHeader = 48u;
 constexpr size_t kIndex = 68u;
 constexpr size_t kPayload = kHeader + 2u * kIndex;
@@ -718,31 +720,10 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
         ok = Check("valid resource-kind texture read record", validKind, Expected::Load) && ok;
     }
 
-    // Runtime classification helpers and compute/graphics UAV access.
-    // T03 contract: translated env cache bypass defaults OFF uniformly (no exe-name branching).
-    ok = !pc_compat::translated_detail::ShouldBypassTranslatedEnvCache() && ok;
-    const pc_compat::translated_detail::ScopedTranslatedDynamicEnvConfig dynamicEnv(true);
-    ok = pc_compat::translated_detail::ShouldBypassTranslatedEnvCache() && ok;
-    struct ScopedPreciseEnvRestore {
-        bool hadPrior = false;
-        std::wstring prior;
-        ScopedPreciseEnvRestore()
-        {
-            wchar_t buf[32]{};
-            const DWORD len = GetEnvironmentVariableW(
-                L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", buf, static_cast<DWORD>(std::size(buf)));
-            if (len > 0u && len < std::size(buf)) {
-                hadPrior = true;
-                prior.assign(buf, len);
-            }
-        }
-        ~ScopedPreciseEnvRestore()
-        {
-            SetEnvironmentVariableW(
-                L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", hadPrior ? prior.c_str() : nullptr);
-        }
-    } preciseEnvRestore;
-    SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1");
+    // This case is isolated with dynamic config on. Both classification branches
+    // must observe actual environment changes within this child process.
+    if (!pc_compat::translated_detail::ShouldBypassTranslatedEnvCache() ||
+        !::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1")) return false;
     const uint32_t tableOnly = kFeatDirectHeap | kFeatSlotStrides | kFeatPreciseDirectHeapClass;
     ok = !UsesDirectResourceHeap(tableOnly) && !UsesDirectResourceHeapUav(tableOnly) &&
          !UsesDirectResourceHeapBufferRead(tableOnly) && !UsesDirectResourceHeapTextureRead(tableOnly) &&
@@ -872,14 +853,13 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
          (MergeStageFeatureMasks(tableOnly, sampOnly) & kFeatPreciseDirectHeapClass) != 0u && ok;
 
     // A/B env override: PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP=0 restores legacy semantics.
-    SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"0");
+    if (!::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"0")) return false;
     ok = UsesDirectResourceHeap(tableOnly) && UsesDirectResourceHeapUav(tableOnly) &&
          UsesDirectSamplerHeap(tableOnly) && NeedsBindlessHeapUmaRefresh(tableOnly) && ok;
     tableUavPlan.featureMask = tableOnly;
     tableUavPlan.cs.featureMask = tableOnly;
     const auto legacyFallback = ClassifyComputeResourceAccess(tableUavPlan, tableUavPsv);
     ok = legacyFallback.opaqueBufferUavAccess && legacyFallback.opaqueUavOrdering && ok;
-    SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", nullptr);
 
     std::printf("%s precise direct heap classification and A/B fallback\n", ok ? "PASS" : "FAIL");
     return ok;
@@ -1277,6 +1257,9 @@ bool CheckComputeResourceAccess()
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == kPreciseClassificationProbe) {
+        return TestPreciseDirectHeapClassification(MakePack()) ? 0 : 1;
+    }
     namespace tr = pc_compat::test_runner;
 
     std::vector<uint8_t> baseline;
@@ -1345,7 +1328,9 @@ int main(int argc, char** argv)
         {"precise_direct_heap_classification", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "Precise direct-heap feature flags, T03 dynamic config contract, and A/B fallback",
          [&](const tr::CaseContext&) {
-             return wrap(TestPreciseDirectHeapClassification(ensureBaseline()),
+             return wrap(pc_compat::test_fixtures::RunSelfWithEnvironment(
+                             L"PC_COMPAT_D3D12_DYNAMIC_CONFIG", L"1",
+                             tr::Utf8ToWide(kPreciseClassificationProbe), 15000u),
                          "precise direct heap classification failed");
          }},
         {"slot_view_addresses_gpu_oracle", "gpu", nullptr, tr::kDepGpu, true, true, false,

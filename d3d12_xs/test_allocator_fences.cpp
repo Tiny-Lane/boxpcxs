@@ -10,8 +10,8 @@
 #include "core/queue_state/queue_value_index.h"
 #include "test_common_runner.h"
 #include "tests/fixtures/device_fixture.h"
+#include "tests/fixtures/environment_process_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
-#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -29,39 +29,6 @@ namespace {
 
 constexpr wchar_t kGpuPassProfileEnv[] = L"PC_COMPAT_D3D12_GPU_PASS_PROFILE";
 constexpr std::string_view kGpuPassProfileProbe = "--gpu-pass-profile-config-probe=";
-
-std::wstring MakeGpuPassProfileChildEnvironment(const wchar_t* value) {
-    const LPWCH inherited = ::GetEnvironmentStringsW();
-    if (!inherited) return {};
-    const auto freeEnvironment = pc_compat::test_fixtures::MakeScopeExit([inherited]() noexcept {
-        ::FreeEnvironmentStringsW(inherited);
-    });
-    const std::wstring prefix = std::wstring(kGpuPassProfileEnv) + L'=';
-    const std::wstring replacement = value ? prefix + value : std::wstring{};
-    std::vector<std::wstring_view> entries;
-    for (const wchar_t* entry = inherited; *entry;) {
-        const std::wstring_view item(entry);
-        entry += item.size() + 1u;
-        if (item.size() < prefix.size() ||
-            ::CompareStringOrdinal(item.data(), static_cast<int>(prefix.size()),
-                                   prefix.data(), static_cast<int>(prefix.size()), TRUE) != CSTR_EQUAL) {
-            entries.push_back(item);
-        }
-    }
-    if (value) entries.push_back(replacement);
-    std::sort(entries.begin(), entries.end(), [](std::wstring_view a, std::wstring_view b) {
-        return ::CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
-                                      b.data(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
-    });
-    std::wstring block;
-    for (const auto item : entries) {
-        block.append(item);
-        block.push_back(L'\0');
-    }
-    if (block.empty()) block.push_back(L'\0');
-    block.push_back(L'\0');
-    return block;
-}
 
 int RunGpuPassProfileConfigProbe(std::string_view mode) {
     const bool enabled = mode == "on";
@@ -82,46 +49,16 @@ int RunGpuPassProfileConfigProbe(std::string_view mode) {
 }
 
 bool TestGpuPassProfileStartupConfig() {
-    using pc_compat::test_fixtures::ScopedHandle;
-    std::wstring exe(32768u, L'\0');
-    const DWORD len = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-    if (len == 0u || len >= exe.size()) return false;
-    exe.resize(len);
-
-    // A fresh process tests each initial value without changing the parent process'
-    // environment or giving the production profiler a mutable test-only setting.
+    using pc_compat::test_fixtures::RunSelfWithEnvironment;
+    // A fresh process tests each initial value without modifying the parent.
     struct Mode {
         const char* label;
         const wchar_t* environmentValue;
     };
     for (const auto mode : {Mode{"unset", nullptr}, Mode{"off", L"0"}, Mode{"on", L"1"}}) {
-        auto environment = MakeGpuPassProfileChildEnvironment(mode.environmentValue);
-        if (environment.empty()) return false;
-        auto cmd = L"\"" + exe + L"\" " +
-            pc_compat::test_runner::Utf8ToWide(kGpuPassProfileProbe) +
+        const auto probe = pc_compat::test_runner::Utf8ToWide(kGpuPassProfileProbe) +
             pc_compat::test_runner::Utf8ToWide(mode.label);
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        PROCESS_INFORMATION child{};
-        if (!::CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment.data(), nullptr, &startup, &child)) {
-            std::printf("FAIL: cannot launch GPU pass profile probe (%s), error=%lu\n", mode.label, ::GetLastError());
-            return false;
-        }
-        const ScopedHandle process(child.hProcess);
-        const ScopedHandle thread(child.hThread);
-        const DWORD wait = ::WaitForSingleObject(process.Get(), 15000u);
-        if (wait != WAIT_OBJECT_0) {
-            ::TerminateProcess(process.Get(), 1u);
-            static_cast<void>(::WaitForSingleObject(process.Get(), 5000u));
-            std::printf("FAIL: GPU pass profile probe (%s) did not exit, wait=%lu\n", mode.label, wait);
-            return false;
-        }
-        DWORD code = 0u;
-        if (!::GetExitCodeProcess(process.Get(), &code) || code != 0u) {
-            std::printf("FAIL: GPU pass profile probe (%s), exit=%lu\n", mode.label, code);
-            return false;
-        }
+        if (!RunSelfWithEnvironment(kGpuPassProfileEnv, mode.environmentValue, probe, 15000u)) return false;
     }
     std::puts("PASS: GPU pass profile startup unset/0/1 and first-read caching");
     return true;
