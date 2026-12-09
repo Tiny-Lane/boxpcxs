@@ -4050,6 +4050,54 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
 
                 srv0.resource.Reset();
                 srv1.resource.Reset();
+                if (slabOk) {
+                    // Leave the new piece's CopyBufferRegion staged. Withdrawal
+                    // happens before a native submission can assign it a fence.
+                    resolver->Clear();
+                    const auto copyQueue = pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(&device);
+                    const UINT64 emittedBefore = copyQueue ? copyQueue->EmittedFenceForRetirement() : 0ull;
+                    const UINT64 pendingVa = geoVa0 + kGeoBufBytes * 2ull;
+                    ScarlettDescriptorBridge::NativeSrv pendingSrv{};
+                    if (FAILED(decodeSlice(pendingVa, 1024u, 0u, DXGI_FORMAT_R32_TYPELESS,
+                                           D3D12_BUFFER_SRV_FLAG_RAW, pendingSrv)) || !pendingSrv.resource) {
+                        slabOk = false;
+                    }
+                    const auto stagedQueue = pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(&device);
+                    const auto staged = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                    if (!stagedQueue || stagedQueue->EmittedFenceForRetirement() != emittedBefore ||
+                        staged.sparseLivePieces != 1ull || staged.sparseUsedBytes == 0ull) {
+                        std::fputs("FAIL: C04 oracle did not leave one sparse Copy pending\n", stderr);
+                        slabOk = false;
+                    }
+                    if (slabOk) {
+                        const std::pair<UINT64, UINT64> pendingRange{pendingVa, pendingVa + 4096ull};
+                        pc_compat::srv_backing::RetireUnmappedUmaBufferSlabRanges(&pendingRange, 1u);
+                        std::vector<std::pair<UINT64, UINT64>> purgeRanges;
+                        const UINT64 purgeSeq = pc_compat::srv_backing::DrainUmaBufferSlabDescriptorPurgeRanges(purgeRanges);
+                        pc_compat::srv_backing::AcknowledgeUmaBufferSlabDescriptorPurge(purgeSeq);
+                        clockGuard.Set(clockGuard.Now() + 2100ull);
+                        for (unsigned frame = 0u; frame < 6u; ++frame) {
+                            pc_compat::srv_backing::NotifyUmaBufferSlab3dPresent();
+                        }
+                        // Present drains matured ranges before it flushes pending Copy work.
+                        pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                        const auto protectedSlice = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                        if (purgeSeq == 0ull || protectedSlice.sparseRestingPieces != 1ull ||
+                            protectedSlice.sparseUsedBytes != staged.sparseUsedBytes) {
+                            std::fputs("FAIL: C04 arena reused a slice before its staged Copy could complete\n", stderr);
+                            slabOk = false;
+                        }
+                        if (FAILED(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device))) {
+                            slabOk = false;
+                        }
+                        pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                        const auto drained = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
+                        if (drained.sparseRestingPieces != 0ull || drained.sparseUsedBytes != 0ull) {
+                            std::fputs("FAIL: C04 staged Copy slice stayed pinned after its native fence\n", stderr);
+                            slabOk = false;
+                        }
+                    }
+                }
                 resolver->SetTextureEvictionCallback(nullptr, nullptr);
                 resolver->Clear();
                 VirtualFree(geoMem, 0u, MEM_RELEASE);

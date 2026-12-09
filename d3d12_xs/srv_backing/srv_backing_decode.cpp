@@ -1134,9 +1134,10 @@ public:
         if (!useDynamicTier) {
             // Static geometry -> P0-M3 256 MiB SparseBuffer Arena + 32 MiB staged COPY ring.
             std::shared_ptr<pc_compat::memory::SparseCopyQueue> copyQueue;
+            std::shared_ptr<pc_compat::memory::SparseCopyQueue::StagedRangeUse> uploadUse;
             if (!AllocateStaticSparsePiece(
                     device, uploadAddr, uploadBytes, allocAlignMod, allocAlignRem, curMappingGen,
-                    outBuf, allocOffset, allocSlotIdx, allocSlotGen, allocPieceId, copyQueue, outBacking)) {
+                    outBuf, allocOffset, allocSlotIdx, allocSlotGen, allocPieceId, copyQueue, uploadUse, outBacking)) {
                 if (xrayOn) {
                     const INT64 now = QueryPendDecQpcNow();
                     if (now > tAlloc0) xray.bufSlabAllocTicks.fetch_add(static_cast<UINT64>(now - tAlloc0), std::memory_order_relaxed);
@@ -1149,7 +1150,8 @@ public:
                 xray.bufSlabAllocTicks.fetch_add(static_cast<UINT64>(tCopy0 - tAlloc0), std::memory_order_relaxed);
             }
             pc_compat::memory::SparseCopyQueue::StagingWriteGuard stageGuard;
-            if (!copyQueue || !copyQueue->BeginStagedCopy(outBuf, allocOffset, uploadBytes, stageGuard) ||
+            if (outBacking.IsRetired() || !copyQueue ||
+                !copyQueue->BeginStagedCopy(outBuf, allocOffset, uploadBytes, stageGuard, uploadUse) ||
                 !stageGuard.mappedPtr) {
                 RetireStaticPieceById(allocPieceId, /*fromMutation=*/false);
                 return false;
@@ -1166,6 +1168,9 @@ public:
                 CopyUmaToSlab(uploadAddr, stageGuard.mappedPtr, uploadBytes);
             }
             stageGuard.Release();
+            if (outBacking.IsRetired()) {
+                return false;
+            }
             missStatic_.fetch_add(1ull, std::memory_order_relaxed);
             staticCopiedBytes_.fetch_add(uploadBytes, std::memory_order_relaxed);
             if (promotedCoarseStaticPage) {
@@ -1942,6 +1947,7 @@ private:
         uint64_t mappingGen = 0ull;
         bool mutatedSuperseded = false;
         std::shared_ptr<std::atomic<bool>> retired;
+        std::shared_ptr<pc_compat::memory::SparseCopyQueue::StagedRangeUse> uploadUse;
         uint64_t nextWithdrawal = 0ull; // Intrusive scratch chain under allocLock_.
     };
 
@@ -1975,6 +1981,7 @@ private:
         ULONGLONG retireTickMs = 0ull;
         uint64_t requiredPurgeSeq = 0ull;
         ConsumerFenceSnapshot retireConsumerFences;
+        std::shared_ptr<pc_compat::memory::SparseCopyQueue::StagedRangeUse> uploadUse;
     };
 
     struct UnpinWork {
@@ -2006,7 +2013,11 @@ private:
             const bool consumerReady =
                 (!rp.retireConsumerFences ||
                  pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerFences));
-            bool ready = frameReady && msReady && fenceReady && descReady && consumerReady;
+            // Registration gave the decoder a use before the piece became
+            // withdrawable. That use can only move downstream to a pending copy
+            // or a native slot. This is the last reference iff all are finished.
+            const bool uploadReady = rp.uploadUse.use_count() == 1;
+            bool ready = frameReady && msReady && fenceReady && descReady && consumerReady && uploadReady;
             if (ready) {
                 if (rp.arenaIdx < arenas_.size() && arenas_[rp.arenaIdx] &&
                     arenas_[rp.arenaIdx]->generation.load(std::memory_order_acquire) == rp.arenaGen) {
@@ -2678,7 +2689,7 @@ private:
         assert(restingPieces_.size() + livePieces_.size() <= restingPieces_.capacity());
         restingPieces_.push_back(RestingPiece{
             lp.arenaIdx, lp.arenaGen, lp.arenaOffset, lp.allocBytes,
-            retire3dFrame, retireFence, nowMs, requiredPurgeSeq, consumerFences});
+            retire3dFrame, retireFence, nowMs, requiredPurgeSeq, consumerFences, lp.uploadUse});
         if (outRetiredKey) {
             *outRetiredKey = IndexKey{lp.cpuAddr, lp.copyBytes};
         }
@@ -2815,6 +2826,7 @@ private:
         uint64_t& outArenaGen,
         uint64_t& outPieceId,
         std::shared_ptr<pc_compat::memory::SparseCopyQueue>& outCopyQueue,
+        std::shared_ptr<pc_compat::memory::SparseCopyQueue::StagedRangeUse>& outUploadUse,
         ScarlettDescriptorBridge::UmaBackingSpan& outBacking) noexcept
     {
         outRes.Reset();
@@ -2823,6 +2835,7 @@ private:
         outArenaGen = 0ull;
         outPieceId = 0ull;
         outCopyQueue.reset();
+        outUploadUse.reset();
         if (!device || uploadBytes == 0ull || uploadBytes > UINT64_MAX - uploadAddr || alignMod == 0ull) {
             return false;
         }
@@ -3044,9 +3057,10 @@ private:
                     }
                     ReserveStaticRetirementSlotLocked();
                     auto retired = std::make_shared<std::atomic<bool>>(false);
+                    auto uploadUse = std::make_shared<pc_compat::memory::SparseCopyQueue::StagedRangeUse>();
                     livePieces_.emplace(pid, LivePiece{
                         pid, chosenIdx, chosenGen, chosenOffset, allocBytes,
-                        uploadAddr, uploadBytes, curMappingGen, false, retired});
+                        uploadAddr, uploadBytes, curMappingGen, false, retired, uploadUse});
                     for (; page < pageEnd; ++page) {
                         auto& ids = pageToPieces_[page];
                         if (injectedFailure == SparsePieceRegistrationFailureForTest::MiddlePageIndex &&
@@ -3057,6 +3071,8 @@ private:
                     }
                     outBacking = ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(uploadAddr, uploadBytes);
                     outBacking.retired = std::move(retired);
+                    // Establish the writer's use before releasing allocLock_.
+                    outUploadUse = std::move(uploadUse);
                     registered = true;
                 } catch (...) {
                     // Some earlier pages may already contain the piece. The current

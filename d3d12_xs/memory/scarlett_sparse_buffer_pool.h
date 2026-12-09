@@ -1339,6 +1339,11 @@ public:
         std::vector<uma_upload::ConsumerQueueFencePoint> consumerFences;
     };
 
+    // A slice can be withdrawn while its CPU writer or pending copy still owns
+    // the arena bytes. Native slots take the same use before Execute and retain
+    // it through their existing completion and failed-Signal recovery path.
+    struct StagedRangeUse final {};
+
     struct StagingWriteGuard final {
         SRWLOCK* lock = nullptr;
         std::byte* mappedPtr = nullptr;
@@ -1527,7 +1532,8 @@ public:
         const Microsoft::WRL::ComPtr<ID3D12Resource>& dstResource,
         UINT64 dstOffset,
         UINT64 copyBytes,
-        StagingWriteGuard& outGuard) noexcept
+        StagingWriteGuard& outGuard,
+        const std::shared_ptr<StagedRangeUse>& rangeUse = {}) noexcept
     {
         outGuard.Release();
         if (!dstResource || copyBytes == 0ull || !initialized_ || pool_core::IsProcessShuttingDown()) {
@@ -1577,7 +1583,7 @@ public:
                 try {
                     const size_t copyIdx = pendingCopies_.size();
                     pendingCopies_.push_back(PendingCopy{
-                        dstResource, dstOffset, ownBuf, 0ull, copyBytes, 0ull});
+                        dstResource, dstOffset, ownBuf, 0ull, copyBytes, 0ull, rangeUse});
                     pendingOps_.push_back(PendingOp{PendingOp::Kind::Copy, copyIdx});
                     publication_.MarkOutstandingLocked();
                     lastUploadActivityMs_ = ::GetTickCount64();
@@ -1619,7 +1625,7 @@ public:
                     try {
                         const size_t copyIdx = pendingCopies_.size();
                         pendingCopies_.push_back(PendingCopy{
-                            dstResource, dstOffset, uploadRing_, sliceOffset, copyBytes, writtenMonotonic_});
+                            dstResource, dstOffset, uploadRing_, sliceOffset, copyBytes, writtenMonotonic_, rangeUse});
                         pendingOps_.push_back(PendingOp{PendingOp::Kind::Copy, copyIdx});
                         publication_.MarkOutstandingLocked();
                         lastUploadActivityMs_ = ::GetTickCount64();
@@ -1797,6 +1803,7 @@ private:
         UINT64 srcOffset = 0ull;
         UINT64 copyBytes = 0ull;
         UINT64 ringEndMonotonic = 0ull;
+        std::shared_ptr<StagedRangeUse> rangeUse;
     };
 
     struct PendingOp {
@@ -1814,6 +1821,7 @@ private:
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
         UINT64 fenceValue = 0ull;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> keepAlive;
+        std::vector<std::shared_ptr<StagedRangeUse>> rangeUses;
         std::vector<std::shared_ptr<CardBufferHeapPool::TileLease>> retiredTiles;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Fence>> retainedFences;
     };
@@ -1929,6 +1937,7 @@ private:
         for (auto& slot : cmdSlots_) {
             if (slot.fenceValue != 0ull && completed >= slot.fenceValue) {
                 slot.keepAlive.clear();
+                slot.rangeUses.clear();
                 slot.retiredTiles.clear();
                 slot.retainedFences.clear();
                 slot.fenceValue = 0ull;
@@ -2225,6 +2234,7 @@ private:
                     // Every submitted CopyBufferRegion needs a source and destination hold.
                     try {
                         slot.keepAlive.reserve(slot.keepAlive.size() + 2u * (runEnd - cursor));
+                        slot.rangeUses.reserve(slot.rangeUses.size() + (runEnd - cursor));
                     } catch (...) {
                         subHr = E_OUTOFMEMORY;
                         break;
@@ -2301,6 +2311,12 @@ private:
                                     subHr = E_OUTOFMEMORY;
                                     break;
                                 }
+                            }
+                            // Once native work can execute, its owning slot must
+                            // keep the ranges even if the following Signal fails.
+                            for (size_t i = cursor; i < runEnd; ++i) {
+                                auto& rangeUse = copies[ops[i].index].rangeUse;
+                                if (rangeUse) slot.rangeUses.push_back(std::move(rangeUse));
                             }
                             ID3D12CommandList* const lists[1]{slot.list.Get()};
                             copyQueue_->ExecuteCommandLists(1u, lists);

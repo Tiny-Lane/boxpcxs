@@ -255,9 +255,10 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         return true;
     };
 
-    auto stagePattern = [&](UINT64 dstOff, UINT64 bytes, uint32_t dwordVal) noexcept -> bool {
+    auto stagePattern = [&](UINT64 dstOff, UINT64 bytes, uint32_t dwordVal,
+                            const std::shared_ptr<SparseCopyQueue::StagedRangeUse>& rangeUse = {}) noexcept -> bool {
         SparseCopyQueue::StagingWriteGuard guard;
-        if (!copyQueue->BeginStagedCopy(reservedBuf, dstOff, bytes, guard) || !guard.mappedPtr) {
+        if (!copyQueue->BeginStagedCopy(reservedBuf, dstOff, bytes, guard, rangeUse) || !guard.mappedPtr) {
             return false;
         }
         auto* outWords = reinterpret_cast<uint32_t*>(guard.mappedPtr);
@@ -451,14 +452,15 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         SparseCopyQueueStats remapBefore{};
         copyQueue->AccumulateStats(remapBefore);
         copyQueue->QueueTileMap(reservedBuf, 0u, leaseNew);
-        if (!stagePattern(0ull, kTileBytes, 0x55667788u) ||
+        const auto rangeUse = std::make_shared<SparseCopyQueue::StagedRangeUse>();
+        if (!stagePattern(0ull, kTileBytes, 0x55667788u, rangeUse) || rangeUse.use_count() != 2 ||
             FAILED(copyQueue->FlushAndQueueGpuWait(directQueue.Get()))) {
             static_cast<void>(gateFence->Signal(1ull));
             static_cast<void>(waitFence(directFence.Get(), consumerFenceReadOld));
             unregProvider();
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
-            return fail("C04 Oracle C immediate remap flush failed");
+            return fail("C04 Oracle C pending range use or immediate remap flush failed");
         }
         SparseCopyQueueStats remapAfter{};
         copyQueue->AccumulateStats(remapAfter);
@@ -477,13 +479,13 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         if (remapFence == 0ull ||
             copyQueue->FlushAndWaitCpu(20u) != HRESULT_FROM_WIN32(ERROR_TIMEOUT) ||
             copyQueue->CompletedFence() >= remapFence ||
-            copyQueue->LatestSignaledFence() != remapFence) {
+            copyQueue->LatestSignaledFence() != remapFence || rangeUse.use_count() != 2) {
             static_cast<void>(gateFence->Signal(1ull));
             static_cast<void>(waitFence(directFence.Get(), consumerFenceReadOld));
             unregProvider();
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
-            return fail("C04 Oracle C CPU wait succeeded before gated Sparse Copy fence completion");
+            return fail("C04 Oracle C gated Sparse Copy lost its range use or reported completion");
         }
 
         // Queue second Direct read (tile 0 -> rbNew) ordered after copyQueue's new copy.
@@ -499,7 +501,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         // Release gateFence -> full DAG executes: readOld (0x11223344) -> unmap/remap/copy (0x55667788) -> readNew.
         if (FAILED(gateFence->Signal(1ull)) ||
             !waitFence(directFence.Get(), consumerFenceReadNew) ||
-            FAILED(copyQueue->FlushAndWaitCpu())) {
+            FAILED(copyQueue->FlushAndWaitCpu()) || rangeUse.use_count() != 1) {
             unregProvider();
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
