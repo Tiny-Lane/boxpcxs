@@ -154,6 +154,16 @@ pending submission that needs a heap's CPU mirror retains the title heap
 through its existing registration lease. The mirror is freed after that
 registration ends. Externally placed descriptor memory remains caller-owned.
 
+Scarlett allocation queries for single-sample RGB9E5 return the packed
+footprint when a desktop RT/UAV stand-in uses a wider format. The query still
+validates the host resource requirements. Materialization allocates and
+charges the actual host resource separately.
+
+Barrier-origin diagnostics register once per native device, including devices
+returned directly to desktop callers. The native InfoQueue owns the callback
+lifetime. The diagnostic keeps the callback's module loaded while it can be
+invoked.
+
 ## Pipeline creation
 
 Scarlett wrappers with the same native COM identity share the PSO compiler,
@@ -586,7 +596,10 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   lives in `core/queue_state/scarlett_timestamp_readback.cpp`.
   Submission history and device-removal reporting live in `queue_diagnostics.cpp`.
   Swap-chain presentation and composition start at `ScarlettPresenter::Present`
-  in `scarlett_present.cpp`.
+  in `scarlett_present.cpp`. Composition fits the logical canvas to the
+  window's current client area. Both planes use the same canvas and preserve
+  their title-specified destination rectangles. Single planes that can only
+  be copied retain the direct-copy path.
 - Translated texture uploads share staging and subresource validation in
   `core/uma/uma_texture_ahead.cpp`. Present polls that upload path and runs
   budget maintenance through `core/uma/uma_budget_trim.cpp` and
@@ -624,6 +637,13 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   require a texture layout transition on the host.
 - Buffer copies and UMA uploads restore tracked intra-list compute buffer
   states after the transfer.
+- Depth/stencil copies between a texture plane and a placed buffer footprint
+  validate the selected native subresource through `GetCopyableFootprints`.
+  Full-plane copies preserve plane-specific footprint formats and validate
+  the buffer range before recording.
+- Depth/stencil UAV colour twins use legacy UAV initialization to match the
+  barriers used by depth seed and writeback. Ordinary packed-HDR colour
+  twins retain relaxed format casting when supported.
 - Explicit placed-buffer readbacks retain the resources needed for command-list
   replay and publish the copied bytes to title memory after GPU completion.
   The command list records these copies using memory/scarlett_texture_readback.cpp.
