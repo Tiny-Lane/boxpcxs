@@ -4188,6 +4188,20 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
               hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes == oneSlice);
         CHECK(build(3u, bytesC) && serializeNow(bytesC, pC) && pC == pA);
         std::puts("PASS: delayed TLAS retained its original serialized BLAS VA and slab bytes through the fence; exact slice reused afterward");
+
+        // The preceding valid work created one BLAS and TLAS and has completed.
+        // Exercise only the host metadata revoke, not a mapping or device fault.
+        const auto beforeRevoke = hwrt::SnapshotHwRtTelemetry().memory;
+        CHECK(beforeRevoke.ownersSampled && beforeRevoke.activeAsEntries >= 2ull);
+        hwrt::NotifyHwRtRangeUnmapped(0ull, 65536ull);
+        const auto afterEmptyRange = hwrt::SnapshotHwRtTelemetry().memory;
+        CHECK(afterEmptyRange.ownersSampled &&
+              afterEmptyRange.activeAsEntries == beforeRevoke.activeAsEntries);
+        hwrt::NotifyHwRtRangeUnmapped(0ull, UINT64_MAX);
+        const auto afterRevoke = hwrt::SnapshotHwRtTelemetry();
+        CHECK(afterRevoke.memory.ownersSampled &&
+              afterRevoke.memory.activeAsEntries == 0ull && afterRevoke.deferredBlasPending == 0ull);
+        std::puts("PASS: HWRT full metadata invalidation revoked every title AS binding");
     } else {
         std::puts("SKIP: delayed TLAS slice test requires enabled DXR tier 1.1");
     }
@@ -5966,6 +5980,10 @@ std::vector<CaseSpec> BuildCaseRegistry()
 
 int main(int argc, char** argv)
 try {
+    // Lifetime assertions need owner counts. The HWRT setting is cached on first
+    // use, including from earlier cases in the full suite.
+    const pc_compat::test_fixtures::ScopedEnvVar hwrtOwnerTelemetry(
+        L"PC_COMPAT_D3D12_HWRT_MEMORY_TELEMETRY", L"1");
     SuiteFixtureState state{};
 
     // Extract value-bearing dxcompiler flags (--direct-heap <dll>, --standalone-heap <dll>,

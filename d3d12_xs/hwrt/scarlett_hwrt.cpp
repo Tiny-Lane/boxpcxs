@@ -1856,6 +1856,21 @@ public:
     void OnRangeUnmapped(uint64_t consoleVa, uint64_t byteSize) noexcept
     try
     {
+        if (consoleVa == 0ull && byteSize == UINT64_MAX) {
+            // A page-table update reached XMem, but its changed ranges could
+            // not be collected. Revoke every title address and deferred job
+            // without creating new recycle records on this recovery path.
+            // Recordings and submissions still own their immutable versions.
+            std::scoped_lock lock(asMutex_, budgetMutex_);
+            asMap_.clear();
+            retiredAs_.clear();
+            deferredBlasOrder_.clear();
+            deferredBlasMap_.clear();
+            deferredBlasPendingCount_.store(0ull, std::memory_order_relaxed);
+            // A later TLAS build must not use the old BLAS address table.
+            blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
+            return;
+        }
         if (consoleVa == 0ull || byteSize == 0ull) return;
         const uint64_t endVa = (consoleVa <= UINT64_MAX - byteSize) ? (consoleVa + byteSize) : UINT64_MAX;
         const auto inRange = [consoleVa, endVa](uint64_t va) noexcept -> bool {
