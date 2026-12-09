@@ -206,8 +206,6 @@ struct PipelineLibraryTelemetry {
     uint64_t compileMissCount = 0;
     uint64_t saveCount = 0;
     uint64_t blobBytes = 0;
-    uint64_t totalLoadUs = 0;
-    uint64_t totalCompileUs = 0;
     uint64_t lazyRegisteredCount = 0;
     uint64_t lazyMaterializedCount = 0;
     uint64_t lazyCacheHitCount = 0;

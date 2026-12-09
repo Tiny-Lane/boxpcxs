@@ -871,8 +871,6 @@ struct TranslatedPipelineLibrary::Impl {
     std::atomic<uint64_t> compileMissCount{0};
     std::atomic<uint64_t> saveCount{0};
     std::atomic<uint64_t> blobBytes{0};
-    std::atomic<uint64_t> totalLoadUs{0};
-    std::atomic<uint64_t> totalCompileUs{0};
     std::atomic<uint64_t> lazyRegisteredCount{0};
     std::atomic<uint64_t> lazyMaterializedCount{0};
     std::atomic<uint64_t> lazyCacheHitCount{0};
@@ -1380,7 +1378,6 @@ struct TranslatedPipelineLibrary::Impl {
                     if (outFromDedup) {
                         *outFromDedup = true;
                     }
-                    totalLoadUs.fetch_add(elapsed, std::memory_order_relaxed);
                     cacheLoadTiming.Record(elapsed);
                     return S_OK;
                 }
@@ -1389,7 +1386,6 @@ struct TranslatedPipelineLibrary::Impl {
         }
         if (!CanUseDiskLibraryForPsoCacheKey(key, staticSamplerDiskCacheAllowed)) {
             const uint64_t elapsed = pso_internal::ElapsedUs(start);
-            totalLoadUs.fetch_add(elapsed, std::memory_order_relaxed);
             cacheLoadTiming.Record(elapsed);
             return E_INVALIDARG;
         }
@@ -1464,7 +1460,6 @@ struct TranslatedPipelineLibrary::Impl {
             }
         }
         const uint64_t elapsed = pso_internal::ElapsedUs(start);
-        totalLoadUs.fetch_add(elapsed, std::memory_order_relaxed);
         cacheLoadTiming.Record(elapsed);
         return hr;
     }
@@ -1760,8 +1755,6 @@ PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
     t.compileMissCount = impl_->compileMissCount.load(std::memory_order_relaxed);
     t.saveCount = impl_->saveCount.load(std::memory_order_relaxed);
     t.blobBytes = impl_->blobBytes.load(std::memory_order_relaxed);
-    t.totalLoadUs = impl_->totalLoadUs.load(std::memory_order_relaxed);
-    t.totalCompileUs = impl_->totalCompileUs.load(std::memory_order_relaxed);
     t.lazyRegisteredCount = impl_->lazyRegisteredCount.load(std::memory_order_relaxed);
     t.lazyMaterializedCount = impl_->lazyMaterializedCount.load(std::memory_order_relaxed);
     t.lazyCacheHitCount = impl_->lazyCacheHitCount.load(std::memory_order_relaxed);
@@ -1985,13 +1978,12 @@ void TranslatedPipelineLibrary::NotePrewarmSubmitted() noexcept { impl_->prewarm
 void TranslatedPipelineLibrary::NotePrewarmCompleted() noexcept { impl_->prewarmCompletedCount.fetch_add(1, std::memory_order_relaxed); }
 void TranslatedPipelineLibrary::RecordQueueWaitUs(uint64_t elapsedUs) noexcept { impl_->queueWaitTiming.Record(elapsedUs); }
 void TranslatedPipelineLibrary::RecordPrepareUs(uint64_t elapsedUs) noexcept { impl_->prepareTiming.Record(elapsedUs); }
-// Single accounting entry for cold-compile time: scalar totals and the
+// Single accounting entry for cold-compile time: the miss count and the
 // stage-timing ledger advance together on both the synchronous executor
 // path (RecordColdCompileUs) and the async worker path (RecordCompileMiss).
 void TranslatedPipelineLibrary::RecordColdCompileUs(uint64_t elapsedUs) noexcept
 {
     impl_->compileMissCount.fetch_add(1, std::memory_order_relaxed);
-    impl_->totalCompileUs.fetch_add(elapsedUs, std::memory_order_relaxed);
     impl_->coldCompileTiming.Record(elapsedUs);
 }
 void TranslatedPipelineLibrary::RecordMemoryThrottleUs(uint64_t elapsedUs) noexcept { impl_->memoryThrottleTiming.Record(elapsedUs); }
