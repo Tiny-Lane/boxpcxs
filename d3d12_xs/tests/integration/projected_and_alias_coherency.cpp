@@ -1,4 +1,5 @@
 #include "uma_coherency_common.h"
+#include "../fixtures/buffer_readback_fixture.h"
 
 // Behavioral coverage: projected UMA buffer refresh, projected buffer copies,
 // projected compute readbacks (standard XMem, leased, retired page, protected
@@ -8,6 +9,129 @@
 
 namespace pc_compat::uma_coherency_test {
 namespace {
+
+int RunProjectedUmaMixedOwnershipNominal()
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::test_fixtures;
+    constexpr UINT64 pageBytes = 4096ull;
+    constexpr UINT64 nativeBase = pageBytes;
+    constexpr UINT64 wordBytes = sizeof(UINT32);
+    constexpr UINT64 sibling = nativeBase + 2ull * wordBytes;
+    using Words = std::array<UINT32, 3>;
+    constexpr Words original{0x10203040u, 0x11223344u, 0x01020304u};
+    constexpr Words gpuSeed{0xA1B2C3D4u, original[1], 0xB1C2D3E4u};
+    constexpr Words refreshed{0x56677889u, 0x20304050u, gpuSeed[2]};
+    const auto fail = [](const char* step) {
+        std::printf("FAIL: R66 projected UMA %s\n", step);
+        return kTestRcFail;
+    };
+
+    DirectQueueFixture gpu;
+    if (!gpu.Init()) return ReturnTestBlocked("native D3D12 direct queue unavailable");
+    ScopedVirtualMem title;
+    if (!title.Allocate(pageBytes)) return fail("WB allocation");
+    const auto titleVa = reinterpret_cast<UINT64>(title.ptr);
+    auto* cpuWords = static_cast<UINT32*>(title.ptr);
+    // The default refresh may arm RO protection. Never write through a guard.
+    const auto titleIsWritable = [&]() noexcept {
+        MEMORY_BASIC_INFORMATION region{};
+        return VirtualQuery(title.ptr, &region, sizeof(region)) == sizeof(region) &&
+               region.AllocationBase == title.ptr && region.BaseAddress == title.ptr &&
+               region.RegionSize >= pageBytes && region.State == MEM_COMMIT &&
+               region.Type == MEM_PRIVATE && region.Protect == PAGE_READWRITE;
+    };
+    if (!titleIsWritable()) return ReturnTestBlocked("owned WB page is not writable for baseline");
+    std::memcpy(cpuWords, original.data(), sizeof(original));
+
+    ComPtr<ID3D12Resource> native, upload, readback;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (!gpu.CreateBuffer(pageBytes + nativeBase, D3D12_HEAP_TYPE_DEFAULT,
+                          D3D12_RESOURCE_STATE_COMMON, native) ||
+        FAILED(CreateSeededUploadBuffer(gpu.device.Get(), gpuSeed.data(), sizeof(gpuSeed), upload)) ||
+        !gpu.CreateBuffer(sizeof(refreshed), D3D12_HEAP_TYPE_READBACK,
+                          D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                  IID_PPV_ARGS(&allocator))) ||
+        FAILED(gpu.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                            allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+        return fail("buffer and command-list creation");
+    }
+    ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    if (!registry) return fail("address registry creation");
+    auto view = registry->RegisterProjectedBuffer(titleVa, pageBytes, native.Get(), nativeBase);
+    ScarlettResourceAddressRegistry::SpanMetadata meta{};
+    if (!view.Valid() || !registry->TryPeekBufferMetadataAtAddress(native.Get(), titleVa, meta, view.Token()) ||
+        !meta.isProjectedBuffer || meta.backingBytes != pageBytes || meta.nativeBaseOffset != nativeBase) {
+        return fail("live projected binding");
+    }
+
+    std::vector<ComPtr<ID3D12Resource>> transfers;
+    UmaBufferRefreshContext refresh{};
+    refresh.device = gpu.device.Get();
+    refresh.cmdList = list.Get();
+    refresh.transferResources = &transfers;
+    refresh.resourceRegistry = registry.get();
+    ScarlettCommandSubmission submission(gpu.queue.Get());
+    const auto transition = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        const auto barrier = TransitionBarrier(native.Get(), before, after);
+        list->ResourceBarrier(1u, &barrier);
+    };
+    const auto readAfterSubmit = [&](const Words& expected) {
+        RecordCopyCommonBufferToReadback(list.Get(), readback.Get(), 0u, native.Get(), nativeBase, sizeof(Words));
+        std::vector<IUnknown*> keep{allocator.Get(), list.Get(), native.Get(), upload.Get(), readback.Get()};
+        for (const auto& resource : transfers) keep.push_back(resource.Get());
+        ID3D12CommandList* batch[]{list.Get()};
+        UINT64 value = 0ull;
+        if (FAILED(list->Close()) || submission.Execute(1u, batch, &value, keep) != S_OK ||
+            value == 0ull ||
+            WaitForFenceProgress(submission.ReferenceCompletionFence().Get(), value, 5000u, gpu.device.Get()) != S_OK) {
+            return false;
+        }
+        transfers.clear();
+        Words actual{};
+        if (FAILED(ReadbackBufferBytes(readback.Get(), 0ull, actual.data(), sizeof(actual)))) return false;
+        if (actual != expected) {
+            std::printf("R66 readback=%08X,%08X,%08X expected=%08X,%08X,%08X\n",
+                        actual[0], actual[1], actual[2], expected[0], expected[1], expected[2]);
+        }
+        return actual == expected;
+    };
+    const auto refreshPage = [&]() {
+        const auto result = RefreshRegisteredUmaBufferAtVa(refresh, native.Get(), titleVa, pageBytes, view.Token());
+        return result.status == UmaBufferRefreshStatus::SyncedDefaultHeap && result.recordedGpuCopy;
+    };
+
+    // Land the baseline first, then write two separated words on the same GPU queue.
+    if (!refreshPage()) return fail("initial projected upload");
+    transition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyBufferRegion(native.Get(), nativeBase, upload.Get(), 0u, wordBytes);
+    list->CopyBufferRegion(native.Get(), sibling, upload.Get(), 2ull * wordBytes, wordBytes);
+    transition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    if (!readAfterSubmit(gpuSeed) || FAILED(allocator->Reset()) ||
+        FAILED(list->Reset(allocator.Get(), nullptr))) return fail("GPU seed or list reset");
+
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    tracker.MarkWritten(native.Get(), nativeBase, nativeBase + wordBytes);
+    tracker.MarkWritten(native.Get(), sibling, sibling + wordBytes);
+    if (!tracker.IsRangeWritten(native.Get(), nativeBase, wordBytes) ||
+        tracker.IsRangeWritten(native.Get(), nativeBase + wordBytes, wordBytes) ||
+        !tracker.IsRangeWritten(native.Get(), sibling, wordBytes)) return fail("initial partial range ownership");
+
+    if (!titleIsWritable()) return ReturnTestBlocked("owned WB page is not writable after baseline");
+    cpuWords[0] = refreshed[0];
+    cpuWords[1] = refreshed[1]; // Ordinary CPU-owned gap between the two GPU-written words.
+    if (!refreshPage() || !readAfterSubmit(refreshed)) return fail("mixed-ownership projected refresh");
+    if (tracker.IsRangeWritten(native.Get(), nativeBase, wordBytes) ||
+        !tracker.IsRangeWritten(native.Get(), sibling, wordBytes)) return fail("selective ownership reclaim");
+    const LUID adapter = gpu.device->GetAdapterLuid();
+    std::printf("PASS: R66 projected WB refresh reclaimed one GPU word and preserved its sibling; adapter_luid=%08lX:%08lX\n",
+                static_cast<unsigned long>(adapter.HighPart), static_cast<unsigned long>(adapter.LowPart));
+    return kTestRcPass;
+}
 
 // Projected UMA buffer refresh oracle.
 int RunProjectedUmaRefresh()
@@ -2298,6 +2422,10 @@ void RegisterProjectedAndAliasCoherencyCases(std::vector<pc_compat::test_runner:
 {
     using pc_compat::test_runner::kDepGpu;
 
+    cases.push_back(MakeCaseSpec(
+        "r66-projected-uma-mixed-ownership", "r66-nominal", nullptr, kDepGpu, false, false, true,
+        "Projected WB: ordinary CPU writes update one GPU-owned word and preserve its sibling",
+        &RunProjectedUmaMixedOwnershipNominal));
     cases.push_back(MakeCaseSpec(
         "h05-gpu-optimal-l1-admission", "integration", "uma,budget", kGpuXmemDeps, false, false, false,
         "Ordinary committed buffer heaps and footprints with synthetic ordinary/optimal budget windows", &RunGpuOptimalL1Admission));

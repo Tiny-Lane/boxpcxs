@@ -145,7 +145,12 @@
 ### 2026-12-09 11:39（北京时间）：实际 WB/WC 元数据分类
 
 - **R67 固定参数清理通过所选 CPU 验收。** `e951979`、隔离生产档案基线 `2631977` 及当前工作副本的 `uma_buffer_refresh.cpp` 是同一 Git blob `9b97966b…`；[生产全链接回执](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/full-link-receipt.json)对应新对象。旧 A7 的 reserve/commit/RO 对照证据保留；本次 [普通自有私有 WB/WC 页 A/B](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/r67-wc-receipt.json) 前版明确传 true，与新版输出逐项一致：4 KiB WB `0x4` 都为 false，真实 WC `0x404` 都为 true。只用 VirtualQuery 元数据，不读写页；不把它视为带 512 段的 MEM_MAPPED/XMem 压力或真实 GPU 验收。用户原清理计划保留。
-- **R66/R72/R74 仍未完成其专门门槛。** R66 现有链接与 A7 scoped normal/mixed CPU 对照不代替真实 GPU 持有字；原综合 `projected-uma-refresh` 同选择器包含过期 token/错 binding，本次未执行。下一步只做自有非 XMem projected buffer 的正常两字读回独立用例，XMem 保持未证。R72/R74 的现有正向部分与较宽退休/跨队列用例共用选择器，本次未执行，也不据邻接编译闭项。
+- **R72/R74 仍未完成其专门门槛。** 现有正向部分与较宽退休/跨队列用例共用选择器，本次未执行，也不据邻接编译闭项。
+
+### 2026-12-09 11:47（北京时间）：R66 原生 GPU 混合所有权读回
+
+- **R66 非 XMem 的正常 4 KiB 私有 WB 页已通过。** 独立、默认不选中的 `r66-projected-uma-mixed-ownership` 在实际 RTX 4070 Laptop GPU 上 1/1 通过；两次正常 Direct 提交均以实际 Fence 完成后才读回。非零 native 偏移处先写入两段不相邻的 GPU 字，再改一个 CPU gap 和其中一个 GPU 已写字；第二次生产 refresh 后，两处 CPU 改动可见，未改的 GPU 字及其所有权仍原样。两次 CPU 访问前均要求同一自有已提交页仍为 `PAGE_READWRITE`；不修改保护，沿用默认 RO Guard。
+- [隔离编译和单例回执](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/r66-gate-receipt.json)使用基线 `fcb1d58`，仅叠加本回归文件 `6f24ddf…`，实际链接生产 `uma_buffer_refresh.cpp` 的 A7 blob `9b97966b…`；运行 GPU LUID 与预检一致，无 WARP、XMem、重映射或故障用例。仅验收实际混合所有权、普通 4 KiB 对齐页的这条路径；不以此关闭原计划的 XMem、整页 GPU 持有、无基线、非对齐原生边界。原综合 `projected-uma-refresh` 未执行；未启动游戏或 Demo。
 
 ## 1. 状态与优先级
 
