@@ -39,6 +39,17 @@ struct CompatSectionRun {
 
 constexpr size_t kSmallCompatRuns = 8u;
 
+bool TryReadPageNumber(const ULONG_PTR* pages, SIZE_T index, ULONG_PTR& out) noexcept {
+    __try {
+        out = pages[index];
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+                GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER
+                                                             : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
 bool CollectCompatSectionRuns(
     XMemState& state,
     const ULONG_PTR* pageArray,
@@ -48,10 +59,12 @@ bool CollectCompatSectionRuns(
     CompatSectionRun (&smallRuns)[kSmallCompatRuns],
     size_t& outSmallCount,
     std::vector<CompatSectionRun>& outHeapRuns,
+    ULONG_PTR& outFirstPfn,
     SIZE_T& outFirstPageSize,
     SIZE_T& outUsedPages) {
     outSmallCount = 0u;
     outHeapRuns.clear();
+    outFirstPfn = 0u;
     outFirstPageSize = 0u;
     outUsedPages = 0u;
     if (byteCount == 0) {
@@ -89,7 +102,11 @@ bool CollectCompatSectionRuns(
     const PhysicalAllocChunk* chunkHint = nullptr;
     SIZE_T covered = 0;
     for (SIZE_T i = 0; i < pageCount && covered < byteCount; ++i) {
-        const ULONG_PTR pfn = pageArray[i];
+        ULONG_PTR pfn = 0u;
+        // Resolve every required PFN before transferring bytes or invoking callbacks.
+        if (!TryReadPageNumber(pageArray, i, pfn)) {
+            return false;
+        }
         ULONG_PTR idx = 0;
         const PhysicalAllocChunk* chunk = FindPhysicalPageLocked(state, pfn, chunkHint, idx);
         if (!chunk || !chunk->section || !chunk->section->handle) {
@@ -111,6 +128,7 @@ bool CollectCompatSectionRuns(
             return false;
         }
         if (i == 0) {
+            outFirstPfn = pfn;
             outFirstPageSize = pSize;
         }
         const UINT64 secOff = chunk->SectionOffsetForIndex(idx) + offInPage;
@@ -146,11 +164,12 @@ BOOL TransferCompatPhysicalPages(
     CompatSectionRun smallRuns[kSmallCompatRuns]{};
     size_t smallRunCount = 0u;
     std::vector<CompatSectionRun> heapRuns;
+    ULONG_PTR firstPfn = 0u;
     SIZE_T firstPageSize = 0u;
     SIZE_T usedPages = 0u;
     if (!CollectCompatSectionRuns(
             State(), pageArray, pageCount, pageOffsetBytes, byteCount,
-            smallRuns, smallRunCount, heapRuns, firstPageSize, usedPages)) {
+            smallRuns, smallRunCount, heapRuns, firstPfn, firstPageSize, usedPages)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -241,7 +260,7 @@ BOOL TransferCompatPhysicalPages(
             RecordXMemAudit(
                 pc_compat::kXMemOpCompatWritePhys,
                 0ull,
-                static_cast<uint64_t>(pageArray[0]),
+                static_cast<uint64_t>(firstPfn),
                 first8,
                 static_cast<uint32_t>(pageOffsetBytes),
                 static_cast<uint32_t>(byteCount));
@@ -255,12 +274,11 @@ BOOL TransferCompatPhysicalPages(
                 {
                     auto& st = State();
                     SrwSharedLock g(st.mappingLock);
-                    const ULONG_PTR p0 = pageArray[0];
                     for (const auto& [addr, m] : st.activeMappings) {
                         const ULONG_PTR stride = static_cast<ULONG_PTR>(m.pageSize / kPage4KiB);
-                        if (stride > 0 && p0 >= m.pfn && p0 < m.pfn + m.pageCount * stride &&
-                            ((p0 - m.pfn) % stride) == 0) {
-                            mappedVa = addr + static_cast<uintptr_t>((p0 - m.pfn) / stride) * m.pageSize;
+                        if (stride > 0 && firstPfn >= m.pfn && firstPfn < m.pfn + m.pageCount * stride &&
+                            ((firstPfn - m.pfn) % stride) == 0) {
+                            mappedVa = addr + static_cast<uintptr_t>((firstPfn - m.pfn) / stride) * m.pageSize;
                             mappedProt = m.viewProtect;
                             break;
                         }
@@ -269,24 +287,13 @@ BOOL TransferCompatPhysicalPages(
                 pc_compat::Trace("[pc_compat][xmem] CompatWritePhysPages #%llu pages=%zu off=0x%X bytes=0x%zX pfn0=0x%llX pSize=0x%zX mappedVa=0x%llX prot=0x%lX",
                                  static_cast<unsigned long long>(idx), usedPages,
                                  static_cast<unsigned>(pageOffsetBytes), byteCount,
-                                 static_cast<unsigned long long>(pageArray[0]),
+                                 static_cast<unsigned long long>(firstPfn),
                                  firstPageSize,
                                  static_cast<unsigned long long>(mappedVa), mappedProt);
             }
         }
     }
     return TRUE;
-}
-
-bool TryReadPageNumber(const ULONG_PTR* pages, SIZE_T index, ULONG_PTR& out) noexcept {
-    __try {
-        out = pages[index];
-        return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
-                GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER
-                                                             : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
 }
 
 using namespace pc_compat::page_mapping;
@@ -384,6 +391,10 @@ std::atomic<uint64_t> g_compatBatchFrozenGen{0ull}; // stable published gen duri
 std::atomic<uint64_t> g_compatGenSuppressed{0ull};  // cumulative internal bumps absorbed
 
 bool TryObserveMappingGeneration(bool allowFrozen, UINT64& generation) noexcept {
+    const uint64_t freeSequence = allowFrozen ? 0ull : g_xmemPhysicalFreeSeq.load(std::memory_order_acquire);
+    if ((freeSequence & 1ull) != 0ull) {
+        return false;
+    }
     const uint64_t sequence = g_compatBatchSeq.load(std::memory_order_acquire);
     const bool inBatch = (sequence & 1ull) != 0ull;
     if (inBatch && !allowFrozen) {
@@ -400,7 +411,8 @@ bool TryObserveMappingGeneration(bool allowFrozen, UINT64& generation) noexcept 
     }
     // Raw and suppressed are only a coherent pair within the same batch phase.
     std::atomic_thread_fence(std::memory_order_acquire);
-    if (g_compatBatchSeq.load(std::memory_order_acquire) != sequence) {
+    if (g_compatBatchSeq.load(std::memory_order_acquire) != sequence ||
+        (!allowFrozen && g_xmemPhysicalFreeSeq.load(std::memory_order_acquire) != freeSequence)) {
         return false;
     }
     generation = observed;
@@ -1666,10 +1678,10 @@ void WINAPI XMemCompatReleasePhysicalLayoutLease(XMemCompatPhysicalLayoutLease* 
     delete lease;
 }
 
-// Captures a lock-free section-chunk map epoch token for a directly mapped XMem
+// Captures a section-chunk map epoch token for a directly mapped XMem
 // physical range [startVa, startVa + totalBytes). Succeeds ONLY when every byte
 // is directly mapped in state.activeMappings (no unmapped peer-alias indirection,
-// no pending deferred unmaps) inside a single SectionBlock spanning <= 64 x 4 MiB chunks.
+// no pending deferred unmaps) to live PFNs inside one SectionBlock of <= 64 chunks.
 BOOL WINAPI XMemCompatQuerySectionRangeEpoch(
     UINT64 startVa,
     SIZE_T totalBytes,
@@ -1689,6 +1701,9 @@ BOOL WINAPI XMemCompatQuerySectionRangeEpoch(
             static_cast<uintptr_t>(startVa), static_cast<uintptr_t>(endVa))) {
         return FALSE;
     }
+    // Free can withdraw PFNs while holding a shared mapping lock. Keep both
+    // the section epochs and the public generation in the same snapshot.
+    SrwSharedLock physical(state.physicalLock);
     const SectionBlock* section = nullptr;
     UINT64 minSecOff = UINT64_MAX;
     UINT64 maxSecEnd = 0ull;
@@ -1717,6 +1732,11 @@ BOOL WINAPI XMemCompatQuerySectionRangeEpoch(
         }
         const UINT64 secStart = view.sectionOffset + offInView;
         const UINT64 secEnd = secStart + span;
+        if (section->physicalFreeSerial != 0ull &&
+            !IsSectionPfnRangeLiveLocked(state, *section, view.pfn + offInView / kPage4KiB,
+                                       secStart, static_cast<SIZE_T>(span))) {
+            return FALSE;
+        }
         if (secStart < minSecOff) {
             minSecOff = secStart;
         }
@@ -1760,14 +1780,13 @@ BOOL WINAPI XMemCompatIsSectionRangeUnchanged(const XMemCompatSectionRangeEpoch*
         return FALSE;
     }
     UINT64 observedGen = 0ull;
-    // The public generation freezes during a mapping batch, even after a
-    // target section has changed. It cannot validate a cached section token.
+    // A mapping batch can freeze the public generation, and a physical
+    // withdrawal advances it only after updating the affected sections.
     if (!TryObserveMappingGeneration(/*allowFrozen=*/false, observedGen)) {
         return FALSE;
     }
-    if (token->mappingGen != 0ull && observedGen == token->mappingGen) {
-        return TRUE;
-    }
+    // Some ordinary map operations publish the global generation after
+    // updating a section. Only the section's epochs validate this token.
     const UINT64 curSum = ReadSectionEpochRangeSum(
         token->sectionSlotId, token->firstChunk, token->chunkCount);
     UINT64 afterGen = 0ull;
@@ -1945,22 +1964,24 @@ BOOL WINAPI XMemCompatEnumMappedRangesForPhysicalPages(
     SIZE_T ByteCount,
     XMemCompatMappedRangeCallbackFn Callback,
     void* UserContext) {
-    if (ByteCount == 0u || !Callback) {
+    if (ByteCount == 0u) {
         return TRUE;
     }
-    if (!PageArray || PageCount == 0u) {
+    if (!PageArray || PageCount == 0u || !Callback) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     CompatSectionRun smallRuns[kSmallCompatRuns]{};
     size_t smallRunCount = 0u;
     std::vector<CompatSectionRun> heapRuns;
+    ULONG_PTR firstPfn = 0u;
     SIZE_T firstPageSize = 0u;
     SIZE_T usedPages = 0u;
     auto& state = State();
     if (!CollectCompatSectionRuns(
             state, PageArray, PageCount, PageOffsetBytes, ByteCount,
-            smallRuns, smallRunCount, heapRuns, firstPageSize, usedPages)) {
+            smallRuns, smallRunCount, heapRuns, firstPfn, firstPageSize, usedPages)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     const CompatSectionRun* runs = heapRuns.empty() ? smallRuns : heapRuns.data();

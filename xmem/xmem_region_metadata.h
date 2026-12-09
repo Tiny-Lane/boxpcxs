@@ -65,9 +65,10 @@ BOOL WINAPI XMemCompatQueryRegionMetadata(
     UINT64 address,
     XMEM_COMPAT_REGION_METADATA* outMetadata);
 
-/* Observes the public mapping generation only outside an active mapping batch.
- * Returns FALSE without waiting if a batch is active or the sample crosses a
- * batch transition. On failure, stores zero when outGeneration is non-null. */
+/* Observes the public mapping generation outside active mapping batches and
+ * physical page withdrawals. Returns FALSE without waiting if either is active
+ * or transitions during sampling. On failure, stores zero when outGeneration
+ * is non-null. */
 BOOL WINAPI XMemCompatTryGetStableMappingGeneration(UINT64* outGeneration);
 
 /* Lock-free generation covering logical placeholder-pool aliases for `address`.

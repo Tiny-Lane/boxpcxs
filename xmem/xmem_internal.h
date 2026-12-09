@@ -998,6 +998,7 @@ void EnsureTitleHooksLoadedOutsideDllMain() noexcept;
 // --- xmem_state.cpp ---
 extern ActiveSplitWindow g_activeSplit;
 extern std::atomic<uint64_t> g_xmemMappingGen;
+extern std::atomic<uint64_t> g_xmemPhysicalFreeSeq;
 
 // Bounded by the 32-bit active/peer masks. Titles reserve more than 16 placeholder
 // pools; overflowing pools force every alias query onto the mappingLock slow path.

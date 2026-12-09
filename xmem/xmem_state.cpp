@@ -12,6 +12,7 @@ namespace pc_compat::xmem {
 
 ActiveSplitWindow g_activeSplit{};
 std::atomic<uint64_t> g_xmemMappingGen{1ull};
+std::atomic<uint64_t> g_xmemPhysicalFreeSeq{0ull}; // Odd while PFNs are being withdrawn.
 
 namespace {
 

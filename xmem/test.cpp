@@ -540,6 +540,38 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     const UINT64 gen0 = getGen();
     CHECK(api.XMemMapPhysicalPages(poolA, kPages, pfns) == poolA && getGen() > gen0,
           "XMemMapPhysicalPages Pool A failed");
+    CHECK(enumRanges(nullptr, 0u, 0u, 0u, nullptr, nullptr) &&
+          !enumRanges(pfns, 1u, 0u, 1u, nullptr, nullptr) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "Mapped-range enumeration requires a callback only for nonempty ranges");
+    {
+        auto* guarded = static_cast<ULONG_PTR*>(VirtualAlloc(nullptr, 2u * kPage4KiB,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        CHECK(guarded != nullptr, "PFN array boundary allocation failed");
+        auto* validPrefix = guarded + kPage4KiB / sizeof(ULONG_PTR) - 1u;
+        *validPrefix = pfns[0];
+        DWORD oldProtection = 0u;
+        CHECK(VirtualProtect(validPrefix + 1u, kPage4KiB, PAGE_NOACCESS, &oldProtection),
+              "PFN array tail protection failed");
+        const auto cb = [](UINT64, UINT64, void* ctx) { ++*static_cast<size_t*>(ctx); };
+        size_t callbacks = 0u;
+        const std::vector<uint8_t> untouched(kLen, 0xA5u);
+        dst = untouched;
+        CHECK(!rPages(validPrefix, spanCount, kOff, dst.data(), kLen) &&
+              GetLastError() == ERROR_INVALID_PARAMETER && dst == untouched,
+              "Physical read must reject the unreadable PFN before touching the output");
+        CHECK(!wPages(validPrefix, spanCount, kOff, untouched.data(), kLen) &&
+              GetLastError() == ERROR_INVALID_PARAMETER &&
+              std::memcmp(poolA + kOff, src.data(), kLen) == 0,
+              "Physical write must reject the unreadable PFN before touching the mapping");
+        CHECK(!enumRanges(validPrefix, spanCount, kOff, kLen, cb, &callbacks) &&
+              GetLastError() == ERROR_INVALID_PARAMETER && callbacks == 0u,
+              "Mapped-range enumeration must reject the unreadable PFN before callbacks");
+        constexpr SIZE_T kPrefixBytes = kPage64KiB - kOff;
+        CHECK(rPages(validPrefix, spanCount, kOff, dst.data(), kPrefixBytes) &&
+              std::memcmp(dst.data(), src.data(), kPrefixBytes) == 0,
+              "Physical read must not access PFNs beyond the requested bytes");
+        CHECK(VirtualFree(guarded, 0u, MEM_RELEASE), "PFN array boundary release failed");
+    }
     const UINT64 resolved = xlatAlias(reinterpret_cast<uintptr_t>(poolB) + kOff);
     CHECK(resolved == reinterpret_cast<uintptr_t>(poolA) + kOff &&
           std::memcmp(reinterpret_cast<const void*>(static_cast<uintptr_t>(resolved)), src.data(), kLen) == 0,
@@ -914,6 +946,15 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
 
     buf[2u * kPage4KiB + 7u] = 0x11u;
     buf[11u * kPage4KiB + 3u] = 0x22u;
+    void* nativePage = nullptr;
+    ULONG_PTR nativeCount = 1u;
+    DWORD granularity = 0u;
+    cnt = 1u;
+    CHECK(GetWriteWatch(0u, buf, 16u * kPage4KiB, &nativePage, &nativeCount, &granularity) == 0u &&
+          nativeCount == 1u && granularity == kPage4KiB &&
+          queryWw(buf, 16u * kPage4KiB, dirty, &cnt, FALSE) &&
+          cnt == nativeCount && dirty[0] == nativePage,
+          "A full write-watch buffer must preserve the OS partial success result");
     cnt = 16u;
     CHECK(queryWw(buf, 16u * kPage4KiB, dirty, &cnt, TRUE) == TRUE && cnt == 2u &&
           dirty[0] == buf + 2u * kPage4KiB && dirty[1] == buf + 11u * kPage4KiB,
@@ -921,6 +962,16 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
     cnt = 16u;
     CHECK(queryWw(buf, 16u * kPage4KiB, dirty, &cnt, FALSE) == TRUE && cnt == 0u,
           "resetAfterQuery=TRUE did not clear dirty pages");
+    buf[2u * kPage4KiB + 7u] = 0x33u;
+    buf[11u * kPage4KiB + 3u] = 0x44u;
+    cnt = 1u;
+    CHECK(queryWw(buf, 16u * kPage4KiB, dirty, &cnt, TRUE) &&
+          cnt == 1u && dirty[0] == buf + 2u * kPage4KiB,
+          "A full reset query must return the first dirty page");
+    cnt = 16u;
+    CHECK(queryWw(buf, 16u * kPage4KiB, dirty, &cnt, TRUE) &&
+          cnt == 1u && dirty[0] == buf + 11u * kPage4KiB,
+          "A later query must retain the dirty page omitted by the full reset");
     VirtualFree(buf, 0, MEM_RELEASE);
 
     auto* plain = static_cast<uint8_t*>(VirtualAlloc(nullptr, kPage4KiB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -2064,6 +2115,12 @@ bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api
           "Phase 12A section epoch must reject a changed mapping while the public generation is frozen");
     CHECK(isSecUnchanged(&tokA) == FALSE,
           "Phase 12A adding alias to baseA section chunk must invalidate tokA");
+    // Match the published generation with an older section sum, as in a
+    // snapshot assembled across a section update. The sum must still win.
+    auto inconsistentEpoch = tokA;
+    inconsistentEpoch.mappingGen = getMapGen();
+    CHECK(!isSecUnchanged(&inconsistentEpoch),
+          "Phase 12A matching global generation must not hide a stale section epoch");
 
     // Re-capture tokA after alias map, then unmap aliasA -> must invalidate again!
     CHECK(querySecEpoch(vaA, kPagesA * kPage64KiB, &tokA) == TRUE &&
@@ -2086,11 +2143,21 @@ bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api
     CHECK(querySecEpoch(vaA, kPagesA * kPage64KiB, &unmappedTok) == FALSE,
           "Phase 12A querySecEpoch must reject unmapped range");
 
+    const UINT64 vaB = reinterpret_cast<UINT64>(baseB);
+    SectionRangeEpoch tokB{};
+    CHECK(querySecEpoch(vaB, kPagesB * kPage64KiB, &tokB) &&
+          isSecUnchanged(&tokB) && api.XMemFreePhysicalPages(1u, pfnsB),
+          "Phase 12A physical withdrawal test setup failed");
+    SectionRangeEpoch liveTok{}, freedTok{};
+    CHECK(!isSecUnchanged(&tokB) && !querySecEpoch(vaB, kPage64KiB, &freedTok) &&
+          querySecEpoch(vaB + kPage64KiB, kPage64KiB, &liveTok) && isSecUnchanged(&liveTok),
+          "Phase 12A capture must reject a freed PFN even when its OS view remains mapped");
+
     CHECK(api.XMemMapPhysicalPages(baseB, kPagesB, nullptr) == baseB &&
           VirtualFree(aliasA, 0, MEM_RELEASE) &&
           VirtualFree(baseB, 0, MEM_RELEASE) &&
           VirtualFree(baseA, 0, MEM_RELEASE) &&
-          api.XMemFreePhysicalPages(kPagesB, pfnsB) &&
+          api.XMemFreePhysicalPages(1u, pfnsB + 1u) &&
           api.XMemFreePhysicalPages(kPagesA, pfnsA),
           "Phase 12A cleanup failed");
 

@@ -409,6 +409,20 @@ struct ScopedBatchGenBump {
     ScopedBatchGenBump& operator=(const ScopedBatchGenBump&) = delete;
 };
 
+// physicalLock serializes free transactions. A stable public-generation
+// reader must not treat the old generation as proof while PFNs are changing.
+struct ScopedPhysicalFreePublication {
+    ScopedPhysicalFreePublication() noexcept {
+        g_xmemPhysicalFreeSeq.fetch_add(1ull, std::memory_order_seq_cst);
+    }
+    ~ScopedPhysicalFreePublication() noexcept {
+        BumpMappingGeneration();
+        g_xmemPhysicalFreeSeq.fetch_add(1ull, std::memory_order_release);
+    }
+    ScopedPhysicalFreePublication(const ScopedPhysicalFreePublication&) = delete;
+    ScopedPhysicalFreePublication& operator=(const ScopedPhysicalFreePublication&) = delete;
+};
+
 struct VaInterval {
     uintptr_t start = 0;
     uintptr_t end = 0;
@@ -915,6 +929,7 @@ BOOL WINAPI XMemFreePhysicalPages(
             }
         }
 
+        const ScopedPhysicalFreePublication publication;
         bool anyChunkEmpty = false;
         const bool trackForDrain = state.deferredUnmap.HasPendingCount();
         hint = nullptr;
@@ -989,7 +1004,6 @@ BOOL WINAPI XMemFreePhysicalPages(
                 static_cast<uint32_t>(NumberOfPages),
                 0u);
         }
-        BumpMappingGeneration();
     }
     State().SubPhysicalBytes(freedBytes);
     if (freedGpuOptimalBytes != 0u) {

@@ -30,6 +30,8 @@ extern "C" {
 // - On TRUE return, *inOutPageCount is the number of 4 KiB page base addresses written to
 //   outDirtyPages (0 means no pages in the range were dirtied). When resetDirty is TRUE,
 //   dirty bits for the returned pages are atomically cleared by the OS.
+// - As with GetWriteWatch, a full result can omit other dirty pages. A reset query
+//   clears only the pages returned, so callers can drain the remaining pages.
 // - Returns FALSE (and sets *inOutPageCount = 0 if non-null) if the range is not
 //   write-watch-backed, crosses allocation boundaries, or has invalid arguments.
 BOOL WINAPI XMemCompatQueryWriteWatch(
