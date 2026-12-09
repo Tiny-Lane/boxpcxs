@@ -5094,12 +5094,14 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             asyncTel.enqueuedExec != 0ull ||
             asyncTel.enqueuedSignal != 0ull ||
             asyncTel.enqueuedWait != 0ull ||
-            asyncTel.syncFallback != 0ull) {
+            asyncTel.syncFallback != 0ull ||
+            asyncTel.heldExecPreCaptureRejects != 0ull) {
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][async_submit] enabled=%u maxDepth=%u enq(exec=%llu sig=%llu wait=%llu) "
                 "syncFallback=%llu drains(present=%llu list=%llu page=%llu queue=%llu fallback=%llu) "
-                "bpWaits=%llu peakDepth=%llu callerEnq=%.2fms callerWait=%.2fms workerBusy=%.2fms\n",
+                "bpWaits=%llu peakDepth=%llu callerEnq=%.2fms callerWait=%.2fms workerBusy=%.2fms "
+                "admission(pktCmp=%llu preRej=%llu postRej=%llu heldRej=%llu mutexHold=%.2fms)\n",
                 OrderedAsyncSubmitEnabled() ? 1u : 0u,
                 OrderedAsyncSubmitMaxDepth(),
                 static_cast<unsigned long long>(asyncTel.enqueuedExec),
@@ -5115,7 +5117,12 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<unsigned long long>(asyncTel.maxObservedDepth),
                 static_cast<double>(asyncTel.callerEnqueueTicks) * msPerTick,
                 static_cast<double>(asyncTel.callerWaitTicks) * msPerTick,
-                static_cast<double>(asyncTel.workerBusyTicks) * msPerTick));
+                static_cast<double>(asyncTel.workerBusyTicks) * msPerTick,
+                static_cast<unsigned long long>(asyncTel.packetReferenceComparisons),
+                static_cast<unsigned long long>(asyncTel.orderedExecPreCaptureRejects),
+                static_cast<unsigned long long>(asyncTel.orderedExecPostCaptureRejects),
+                static_cast<unsigned long long>(asyncTel.heldExecPreCaptureRejects),
+                static_cast<double>(asyncTel.orderedAdmissionMutexHoldTicks) * msPerTick));
         }
 
         std::shared_ptr<pc_compat::ScarlettVramBudget> budget =

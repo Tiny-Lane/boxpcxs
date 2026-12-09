@@ -125,6 +125,11 @@ struct OrderedAsyncSubmitTelemetry {
     uint64_t callerEnqueueTicks = 0ull;
     uint64_t callerWaitTicks = 0ull;
     uint64_t workerBusyTicks = 0ull;
+    uint64_t packetReferenceComparisons = 0ull;
+    uint64_t orderedExecPreCaptureRejects = 0ull;
+    uint64_t orderedExecPostCaptureRejects = 0ull;
+    uint64_t heldExecPreCaptureRejects = 0ull;
+    uint64_t orderedAdmissionMutexHoldTicks = 0ull;
 };
 
 OrderedAsyncSubmitTelemetry SnapshotOrderedAsyncSubmitTelemetry() noexcept;

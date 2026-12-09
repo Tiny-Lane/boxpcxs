@@ -1943,6 +1943,12 @@ queue_state_detail::OrderedAsyncSubmitTelemetry OrderedAsyncSubmitLane::Snapshot
     snap.callerEnqueueTicks = callerEnqueueTicks_.load(std::memory_order_relaxed);
     snap.callerWaitTicks = callerWaitTicks_.load(std::memory_order_relaxed);
     snap.workerBusyTicks = workerBusyTicks_.load(std::memory_order_relaxed);
+    const QueueAdmissionTelemetry admission = SnapshotQueueAdmissionTelemetry();
+    snap.packetReferenceComparisons = admission.packetReferenceComparisons;
+    snap.orderedExecPreCaptureRejects = admission.orderedExecPreCaptureRejects;
+    snap.orderedExecPostCaptureRejects = admission.orderedExecPostCaptureRejects;
+    snap.heldExecPreCaptureRejects = admission.heldExecPreCaptureRejects;
+    snap.orderedAdmissionMutexHoldTicks = admission.orderedAdmissionMutexHoldTicks;
     return snap;
 }
 
