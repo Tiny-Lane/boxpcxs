@@ -2783,6 +2783,417 @@ test_runner::CaseResult TestAliasPoolC02GpuOracles(const test_runner::CaseContex
         : test_runner::CaseResult::Fail(std::to_string(delta) + " check failure(s)");
 }
 
+test_runner::CaseResult TestAliasPoolSameVaReservationRebuildGpu(const test_runner::CaseContext& ctx) {
+    using namespace pc_compat;
+    const int before = g_failures;
+
+    auto device = TryCreateD3D12TestDevice();
+    if (!device) {
+        if (ctx.requireGpu) {
+            return test_runner::CaseResult::Fail("TryCreateD3D12TestDevice failed with --require-gpu");
+        }
+        return test_runner::CaseResult::Skip("D3D12 device unavailable");
+    }
+
+    struct ScopedHandle {
+        HANDLE h = nullptr;
+        ~ScopedHandle() {
+            if (h) ::CloseHandle(h);
+        }
+    };
+
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) && queue);
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    CHECK(SUCCEEDED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) && fence);
+    ScopedHandle fenceEvent{::CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    CHECK(fenceEvent.h != nullptr);
+    if (!queue || !fence || !fenceEvent.h) {
+        return test_runner::CaseResult::Fail("Failed to create D3D12 command queue / fence");
+    }
+
+    UINT64 fenceValue = 0ull;
+    auto waitFence = [&](UINT64 target) -> bool {
+        if (fence->GetCompletedValue() >= target) return true;
+        if (FAILED(fence->SetEventOnCompletion(target, fenceEvent.h))) return false;
+        return ::WaitForSingleObject(fenceEvent.h, 15000u) == WAIT_OBJECT_0 &&
+               fence->GetCompletedValue() >= target;
+    };
+
+    // Simulated reservation rebuild (ABA) at the same VA: the fake PFN table
+    // stands in for reservation destroy/recreate and physical remapping.
+    // D3D12 heaps, placed resources, command lists, fences and COM lifetime
+    // are real device objects in this case.
+    struct AbaFakePfn {
+        struct Entry {
+            UINT64 va = 0ull;
+            UINT64 firstPfn = 0ull;
+            UINT64 bytes = 0ull;
+        };
+        static std::vector<Entry>& Entries() noexcept {
+            static std::vector<Entry> s_entries;
+            return s_entries;
+        }
+        static std::atomic<UINT64>& Gen() noexcept {
+            static std::atomic<UINT64> s_gen{500ull};
+            return s_gen;
+        }
+        static BOOL WINAPI QueryGen(UINT64* outGen) noexcept {
+            if (!outGen) return FALSE;
+            *outGen = Gen().load(std::memory_order_acquire);
+            return TRUE;
+        }
+        static BOOL WINAPI QueryBatch(
+            const XMemCompatPhysicalAliasQuery* queries, UINT32 queryCount,
+            XMemCompatPhysicalLayoutSpan* outSpans, UINT32 maxSpans,
+            XMemCompatPhysicalAliasSlice* outSlices, UINT32* requiredCount,
+            UINT64* outMappingGen) noexcept {
+            if (!queries || !outSlices || !requiredCount || !outMappingGen) return FALSE;
+            std::vector<XMemCompatPhysicalLayoutSpan> built;
+            std::vector<XMemCompatPhysicalAliasSlice> slices(queryCount);
+            for (UINT32 i = 0u; i < queryCount; ++i) {
+                const UINT32 first = static_cast<UINT32>(built.size());
+                for (const auto& e : Entries()) {
+                    if (e.va == queries[i].startTitleVa) {
+                        XMemCompatPhysicalLayoutSpan sp{};
+                        sp.cpuVa = e.va;
+                        sp.firstPfn = e.firstPfn;
+                        sp.bytes = e.bytes;
+                        built.push_back(sp);
+                    }
+                }
+                slices[i] = {first, static_cast<UINT32>(built.size()) - first};
+            }
+            *requiredCount = static_cast<UINT32>(built.size());
+            *outMappingGen = Gen().load(std::memory_order_acquire);
+            if (!outSpans || maxSpans < built.size()) return FALSE;
+            for (size_t i = 0u; i < built.size(); ++i) outSpans[i] = built[i];
+            for (UINT32 i = 0u; i < queryCount; ++i) outSlices[i] = slices[i];
+            return TRUE;
+        }
+    };
+
+    auto makeBuf = [](UINT64 bytes) noexcept {
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = bytes;
+        d.Height = 1u;
+        d.DepthOrArraySize = 1u;
+        d.MipLevels = 1u;
+        d.Format = DXGI_FORMAT_UNKNOWN;
+        d.SampleDesc = {1u, 0u};
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        return d;
+    };
+    const D3D12_RESOURCE_DESC bufDesc = makeBuf(65536ull);
+
+    auto placePlaced = [&](ScarlettAliasPoolHeap& poolArg, uint64_t cid,
+                           Microsoft::WRL::ComPtr<ID3D12Heap>& outH, UINT64& outOff, UINT64& outOwn,
+                           uint64_t& outSid, Microsoft::WRL::ComPtr<ID3D12Resource>& outRes) -> bool {
+        if (!poolArg.TryAcquirePlacement(*device.Get(), cid, bufDesc, DXGI_FORMAT_UNKNOWN,
+                                         outH, outOff, outOwn, &outSid) || !outH) {
+            return false;
+        }
+        const HRESULT hr = device->CreatePlacedResource(
+            outH.Get(), outOff, &bufDesc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(outRes.GetAddressOf()));
+        if (FAILED(hr) || !outRes) return false;
+        return ScarlettAliasPoolHeap::AttachPlacedMetadata(outRes.Get(), outH.Get(), outSid, outOff);
+    };
+
+    auto createUpload = [&](uint8_t fillByte) -> Microsoft::WRL::ComPtr<ID3D12Resource> {
+        const D3D12_HEAP_PROPERTIES hp = test_fixtures::HeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        Microsoft::WRL::ComPtr<ID3D12Resource> buf;
+        if (FAILED(device->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                nullptr, IID_PPV_ARGS(buf.GetAddressOf()))) || !buf) {
+            return {};
+        }
+        uint8_t* mapped = nullptr;
+        D3D12_RANGE noRead{0u, 0u};
+        if (FAILED(buf->Map(0u, &noRead, reinterpret_cast<void**>(&mapped))) || !mapped) return {};
+        std::memset(mapped, fillByte, 65536u);
+        buf->Unmap(0u, nullptr);
+        return buf;
+    };
+
+    auto createReadback = [&]() -> Microsoft::WRL::ComPtr<ID3D12Resource> {
+        const D3D12_HEAP_PROPERTIES hp = test_fixtures::HeapProps(D3D12_HEAP_TYPE_READBACK);
+        Microsoft::WRL::ComPtr<ID3D12Resource> buf;
+        if (FAILED(device->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr, IID_PPV_ARGS(buf.GetAddressOf()))) || !buf) {
+            return {};
+        }
+        return buf;
+    };
+
+    auto verifyReadback = [](ID3D12Resource* rb, uint8_t expected) -> bool {
+        if (!rb) return false;
+        const uint8_t* mapped = nullptr;
+        D3D12_RANGE fullRead{0u, 65536u};
+        if (FAILED(rb->Map(0u, &fullRead, reinterpret_cast<void**>(const_cast<uint8_t**>(&mapped)))) || !mapped) {
+            return false;
+        }
+        bool ok = true;
+        for (UINT i = 0u; i < 65536u; ++i) {
+            if (mapped[i] != expected) {
+                ok = false;
+                break;
+            }
+        }
+        D3D12_RANGE noWrite{0u, 0u};
+        rb->Unmap(0u, &noWrite);
+        return ok;
+    };
+
+    auto recordCopy = [&](ID3D12Resource* placed, ID3D12Resource* upload, ID3D12Resource* readback,
+                          Microsoft::WRL::ComPtr<ID3D12CommandAllocator>& alloc,
+                          Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmd) -> bool {
+        bool ok = SUCCEEDED(device->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) && alloc;
+        ok = ok && SUCCEEDED(device->CreateCommandList(
+            0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+            IID_PPV_ARGS(cmd.GetAddressOf()))) && cmd;
+        if (!ok) return false;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        b.Flags = D3D12_RESOURCE_FLAG_NONE;
+        b.Aliasing.pResourceBefore = nullptr;
+        b.Aliasing.pResourceAfter = placed;
+        cmd->ResourceBarrier(1u, &b);
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = placed;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        cmd->ResourceBarrier(1u, &b);
+        cmd->CopyBufferRegion(placed, 0ull, upload, 0ull, 65536ull);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        cmd->ResourceBarrier(1u, &b);
+        cmd->CopyBufferRegion(readback, 0ull, placed, 0ull, 65536ull);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        cmd->ResourceBarrier(1u, &b);
+        return SUCCEEDED(cmd->Close());
+    };
+
+    constexpr UINT64 kAbaBase = 0xA00000000ull;
+    constexpr UINT64 kAbaSize = 64ull * 1024ull * 1024ull;
+    constexpr UINT64 kVaA = kAbaBase + 0x00000000ull;
+    constexpr UINT64 kVaB = kAbaBase + 0x00100000ull;
+    // A different reservation uses a separate pool instance, matching the
+    // production rule that one pool holds one active reservation at a time.
+    constexpr UINT64 kCtrlBase = 0xB00000000ull;
+    constexpr UINT64 kCtrlSize = 64ull * 1024ull * 1024ull;
+    constexpr UINT64 kVaCtrlA = kCtrlBase + 0x00000000ull;
+    constexpr UINT64 kVaCtrlB = kCtrlBase + 0x00100000ull;
+    constexpr UINT64 kVaCtrlLate = kCtrlBase + 0x00200000ull;
+
+    AbaFakePfn::Gen().store(500ull, std::memory_order_release);
+    AbaFakePfn::Entries() = {
+        {kVaA,      1000ull, 65536ull},
+        {kVaB,      1000ull, 65536ull},
+        {kVaCtrlA, 20000ull, 65536ull},
+        {kVaCtrlB, 20000ull, 65536ull},
+    };
+
+    ScarlettAliasPoolHeap::Config poolCfg{};
+    poolCfg.physicalLayoutProvider = {&AbaFakePfn::QueryBatch, &AbaFakePfn::QueryGen};
+    auto pool = std::make_shared<ScarlettAliasPoolHeap>(poolCfg);
+    auto ctrlPool = std::make_shared<ScarlettAliasPoolHeap>(poolCfg);
+
+    // Generation 1 at the ABA address: both members share PFN 1000.
+    const uint64_t idOldA = pool->RegisterCandidate(kAbaBase, kAbaSize, kVaA, 65536ull, bufDesc, DXGI_FORMAT_UNKNOWN);
+    const uint64_t idOldB = pool->RegisterCandidate(kAbaBase, kAbaSize, kVaB, 65536ull, bufDesc, DXGI_FORMAT_UNKNOWN);
+    CHECK(idOldA && idOldB);
+    Microsoft::WRL::ComPtr<ID3D12Heap> hOldA, hOldB;
+    UINT64 offOldA = 0, ownOldA = 0, offOldB = 0, ownOldB = 0;
+    uint64_t sidOldA = 0, sidOldB = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> resOldA, resOldB;
+    CHECK(placePlaced(*pool, idOldA, hOldA, offOldA, ownOldA, sidOldA, resOldA));
+    CHECK(placePlaced(*pool, idOldB, hOldB, offOldB, ownOldB, sidOldB, resOldB));
+    ID3D12Heap* const heapOldRaw = hOldA.Get();
+    CHECK(heapOldRaw != nullptr && hOldA.Get() == hOldB.Get());
+    CHECK(sidOldA != 0ull && sidOldA == sidOldB);
+    CHECK(offOldA == offOldB);
+    hOldA.Reset();
+    hOldB.Reset();
+    const auto gen1Stats = pool->SnapshotStats();
+    CHECK(gen1Stats.currentPlacementGen == 1ull && gen1Stats.poolResets == 0ull);
+    CHECK(gen1Stats.layoutsBuilt == 1ull && gen1Stats.liveHeapCount == 1ull);
+    const UINT64 oldHeapCount = gen1Stats.liveHeapCount;
+    const UINT64 oldHeapBytes = gen1Stats.liveHeapBytes;
+    CHECK(oldHeapBytes > 0ull);
+    AliasBackingTopologyInfo topoOldBefore{};
+    CHECK(ScarlettResource::TryGetNativeAliasBackingTopology(resOldA.Get(), topoOldBefore));
+    CHECK(topoOldBefore.topology == AliasBackingTopology::AliasPoolGpuOwned);
+    CHECK(topoOldBefore.physicalStorageId == sidOldA && topoOldBefore.aliasHeapOffset == offOldA);
+
+    // Control reservation at a different base, placed before the ABA rebuild.
+    const uint64_t idCtrlA = ctrlPool->RegisterCandidate(kCtrlBase, kCtrlSize, kVaCtrlA, 65536ull, bufDesc, DXGI_FORMAT_UNKNOWN);
+    const uint64_t idCtrlB = ctrlPool->RegisterCandidate(kCtrlBase, kCtrlSize, kVaCtrlB, 65536ull, bufDesc, DXGI_FORMAT_UNKNOWN);
+    CHECK(idCtrlA && idCtrlB);
+    Microsoft::WRL::ComPtr<ID3D12Heap> hCtrlA, hCtrlB;
+    UINT64 offCtrlA = 0, ownCtrlA = 0, offCtrlB = 0, ownCtrlB = 0;
+    uint64_t sidCtrlA = 0, sidCtrlB = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> resCtrlA, resCtrlB;
+    CHECK(placePlaced(*ctrlPool, idCtrlA, hCtrlA, offCtrlA, ownCtrlA, sidCtrlA, resCtrlA));
+    CHECK(placePlaced(*ctrlPool, idCtrlB, hCtrlB, offCtrlB, ownCtrlB, sidCtrlB, resCtrlB));
+    CHECK(sidCtrlA != 0ull && sidCtrlA == sidCtrlB && sidCtrlA != sidOldA);
+    CHECK(offCtrlA == offCtrlB);
+    hCtrlA.Reset();
+    hCtrlB.Reset();
+    const auto ctrlBeforeStats = ctrlPool->SnapshotStats();
+    CHECK(ctrlBeforeStats.currentPlacementGen == 1ull && ctrlBeforeStats.poolResets == 0ull);
+    CHECK(ctrlBeforeStats.layoutsBuilt == 1ull && ctrlBeforeStats.liveHeapCount == 1ull);
+
+    // Record the generation-1 copy list now; execute it only after the ABA
+    // rebuild below, while the generation-1 resources keep the old heap alive.
+    auto uploadOld = createUpload(0xA5u);
+    auto rbOld = createReadback();
+    CHECK(uploadOld && rbOld);
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocOld, allocNew;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdOld, cmdNew;
+    CHECK(recordCopy(resOldA.Get(), uploadOld.Get(), rbOld.Get(), allocOld, cmdOld));
+
+    // Simulate reservation destruction: remove only the subject PFN entries.
+    // No pool notification is sent; detection is deferred to the next
+    // placement through the mapping-generation and PFN-signature probe.
+    AbaFakePfn::Entries() = {
+        {kVaCtrlA, 20000ull, 65536ull},
+        {kVaCtrlB, 20000ull, 65536ull},
+    };
+    AbaFakePfn::Gen().store(600ull, std::memory_order_release);
+    const auto afterDestroyStats = pool->SnapshotStats();
+    CHECK(afterDestroyStats.currentPlacementGen == 1ull && afterDestroyStats.poolResets == 0ull);
+    CHECK(afterDestroyStats.layoutsBuilt == 1ull);
+    CHECK(afterDestroyStats.liveHeapCount == oldHeapCount && afterDestroyStats.liveHeapBytes == oldHeapBytes);
+
+    // Simulate recreation at the same base with the same size and the same
+    // member VAs, but with new physical pages.
+    AbaFakePfn::Entries() = {
+        {kVaCtrlA, 20000ull, 65536ull},
+        {kVaCtrlB, 20000ull, 65536ull},
+        {kVaA,      9000ull, 65536ull},
+        {kVaB,      9100ull, 65536ull},
+    };
+    const uint64_t idNewA = pool->RegisterCandidate(kAbaBase, kAbaSize, kVaA, 65536ull, bufDesc, DXGI_FORMAT_UNKNOWN);
+    const uint64_t idNewB = pool->RegisterCandidate(kAbaBase, kAbaSize, kVaB, 65536ull, bufDesc, DXGI_FORMAT_UNKNOWN);
+    CHECK(idNewA && idNewB && idNewA != idOldA && idNewB != idOldB);
+    const auto afterReregisterStats = pool->SnapshotStats();
+    // Same interval as before, so registration alone must not advance the
+    // placement generation; only the PFN probe on placement may do so.
+    CHECK(afterReregisterStats.currentPlacementGen == 1ull && afterReregisterStats.poolResets == 0ull);
+    CHECK(afterReregisterStats.liveMemberCount == 2ull);
+
+    Microsoft::WRL::ComPtr<ID3D12Heap> hNewA, hNewB;
+    UINT64 offNewA = 0, ownNewA = 0, offNewB = 0, ownNewB = 0;
+    uint64_t sidNewA = 0, sidNewB = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> resNewA, resNewB;
+    CHECK(placePlaced(*pool, idNewA, hNewA, offNewA, ownNewA, sidNewA, resNewA));
+    CHECK(placePlaced(*pool, idNewB, hNewB, offNewB, ownNewB, sidNewB, resNewB));
+    CHECK(hNewA.Get() != nullptr && hNewA.Get() != heapOldRaw);
+    CHECK(sidNewA != 0ull && sidNewA == sidNewB);
+    CHECK(sidNewA != sidOldA && sidNewB != sidOldB);
+    // New PFNs are disjoint, unlike the shared generation-1 PFNs.
+    CHECK(offNewA != offNewB);
+    hNewA.Reset();
+    hNewB.Reset();
+    const auto gen2Stats = pool->SnapshotStats();
+    CHECK(gen2Stats.currentPlacementGen == 2ull && gen2Stats.poolResets == 1ull);
+    CHECK(gen2Stats.layoutsBuilt == 2ull);
+    CHECK(gen2Stats.liveHeapCount > oldHeapCount);
+    CHECK(gen2Stats.liveHeapBytes > oldHeapBytes);
+    const UINT64 newHeapCount = gen2Stats.liveHeapCount - oldHeapCount;
+    CHECK(newHeapCount == 1ull);
+    CHECK(gen2Stats.liveMemberCount == 0ull);
+    // The in-flight generation-1 placement is unchanged by the rebuild.
+    AliasBackingTopologyInfo topoOldAfter{};
+    CHECK(ScarlettResource::TryGetNativeAliasBackingTopology(resOldA.Get(), topoOldAfter));
+    CHECK(topoOldAfter.physicalStorageId == topoOldBefore.physicalStorageId);
+    CHECK(topoOldAfter.aliasHeapOffset == topoOldBefore.aliasHeapOffset);
+
+    // A late placement in the different reservation must reuse its existing
+    // layout despite the global mapping-generation bump above.
+    AbaFakePfn::Entries().push_back({kVaCtrlLate, 20000ull, 65536ull});
+    const uint64_t idCtrlLate = ctrlPool->RegisterCandidate(kCtrlBase, kCtrlSize, kVaCtrlLate, 65536ull, bufDesc, DXGI_FORMAT_UNKNOWN);
+    CHECK(idCtrlLate != 0ull);
+    Microsoft::WRL::ComPtr<ID3D12Heap> hCtrlLate;
+    UINT64 offCtrlLate = 0, ownCtrlLate = 0;
+    uint64_t sidCtrlLate = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> resCtrlLate;
+    CHECK(placePlaced(*ctrlPool, idCtrlLate, hCtrlLate, offCtrlLate, ownCtrlLate, sidCtrlLate, resCtrlLate));
+    CHECK(sidCtrlLate == sidCtrlA && offCtrlLate == offCtrlA);
+    hCtrlLate.Reset();
+    const auto ctrlAfterStats = ctrlPool->SnapshotStats();
+    CHECK(ctrlAfterStats.currentPlacementGen == 1ull && ctrlAfterStats.poolResets == 0ull);
+    CHECK(ctrlAfterStats.layoutsBuilt == 1ull && ctrlAfterStats.latePlacedCount == 1ull);
+    CHECK(ctrlAfterStats.liveHeapCount == ctrlBeforeStats.liveHeapCount);
+    CHECK(ctrlAfterStats.liveHeapBytes == ctrlBeforeStats.liveHeapBytes);
+
+    // Execute the pre-ABA generation-1 list and a new generation-2 list.
+    auto uploadNew = createUpload(0x5Au);
+    auto rbNew = createReadback();
+    CHECK(uploadNew && rbNew);
+    CHECK(recordCopy(resNewA.Get(), uploadNew.Get(), rbNew.Get(), allocNew, cmdNew));
+    ID3D12CommandList* listOld = cmdOld.Get();
+    queue->ExecuteCommandLists(1u, &listOld);
+    const UINT64 fOld = ++fenceValue;
+    CHECK(SUCCEEDED(queue->Signal(fence.Get(), fOld)));
+    ID3D12CommandList* listNew = cmdNew.Get();
+    queue->ExecuteCommandLists(1u, &listNew);
+    const UINT64 fNew = ++fenceValue;
+    CHECK(SUCCEEDED(queue->Signal(fence.Get(), fNew)));
+    CHECK(waitFence(fNew));
+    CHECK(verifyReadback(rbOld.Get(), 0xA5u));
+    CHECK(verifyReadback(rbNew.Get(), 0x5Au));
+    cmdOld.Reset();
+    allocOld.Reset();
+    cmdNew.Reset();
+    allocNew.Reset();
+
+    // Release generation 2 first: only its heap retires.
+    resNewA.Reset();
+    resNewB.Reset();
+    const auto afterNewReleaseStats = pool->SnapshotStats();
+    CHECK(afterNewReleaseStats.liveHeapCount == oldHeapCount);
+    CHECK(afterNewReleaseStats.liveHeapBytes == oldHeapBytes);
+    AliasBackingTopologyInfo topoOldFinal{};
+    CHECK(ScarlettResource::TryGetNativeAliasBackingTopology(resOldA.Get(), topoOldFinal));
+    CHECK(topoOldFinal.physicalStorageId == sidOldA && topoOldFinal.aliasHeapOffset == offOldA);
+
+    // Release the last generation-1 resources: the retained parent heap
+    // loses its last references and the heap count returns to zero.
+    resOldA.Reset();
+    resOldB.Reset();
+    const auto afterOldReleaseStats = pool->SnapshotStats();
+    CHECK(afterOldReleaseStats.liveHeapCount == 0ull && afterOldReleaseStats.liveHeapBytes == 0ull);
+    CHECK(afterOldReleaseStats.retiredHeapCount == oldHeapCount + newHeapCount);
+    CHECK(afterOldReleaseStats.retiredHeapBytes == afterOldReleaseStats.cumulativeHeapBytes);
+
+    // Release the control reservation last and confirm its heap also drains.
+    CHECK(ctrlPool->SnapshotStats().liveHeapCount == 1ull);
+    resCtrlA.Reset();
+    resCtrlB.Reset();
+    resCtrlLate.Reset();
+    const auto ctrlEndStats = ctrlPool->SnapshotStats();
+    CHECK(ctrlEndStats.liveHeapCount == 0ull && ctrlEndStats.liveHeapBytes == 0ull);
+    CHECK(ctrlEndStats.retiredHeapCount == 1ull);
+    CHECK(ctrlEndStats.retiredHeapBytes == ctrlEndStats.cumulativeHeapBytes);
+
+    AbaFakePfn::Entries().clear();
+    std::puts("PASS: same-VA reservation rebuild ABA (PFN probe rebuild, in-flight retention, control reservation, heap drain)");
+    const int delta = g_failures - before;
+    return delta == 0
+        ? test_runner::CaseResult::Pass()
+        : test_runner::CaseResult::Fail(std::to_string(delta) + " check failure(s)");
+}
+
 template <void (*Fn)() noexcept>
 test_runner::CaseResult WrapVoidCase(const test_runner::CaseContext&) {
     const int before = g_failures;
@@ -2830,6 +3241,8 @@ int wmain(int argc, wchar_t** argv) {
          "Step 2 M1-1..M1-3 regressions (page-aligned VA, ceil PFN, direct WritableBufferFamily, global ALIASING)", &TestAliasPoolStep2Regressions},
         {"alias_pool_c02_gpu_oracles", "alias_pool", nullptr, kDepGpu, true, false, false,
          "C02 real-GPU bidirectional canary, in-flight remap retirement, Tier-1, pre-batch VA reject, zero-leak", &TestAliasPoolC02GpuOracles},
+        {"alias_pool_same_va_aba_gpu", "alias_pool", nullptr, kDepGpu, true, false, false,
+         "Same-VA reservation destroy/rebuild (ABA) via PFN probe, in-flight retention, control reservation, heap drain", &TestAliasPoolSameVaReservationRebuildGpu},
         {"live_xmem_metadata", "xmem", nullptr, kDepXmem, true, false, false,
          "Live xmem.dll metadata, remap, holes, and alias-pool reservation", &TestLiveXMemMetadata},
     };
