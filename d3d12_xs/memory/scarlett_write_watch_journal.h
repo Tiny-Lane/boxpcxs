@@ -469,6 +469,9 @@ private:
     static size_t SetIndexForPage(uint64_t pageAddr) noexcept;
     static size_t ArmLockIndexForPage(uint64_t pageAddr) noexcept;
     Slot* FindSlotLockFree(Slot* table, uint64_t pageAddr) const noexcept;
+    Slot* FindOrClaimSlotLocked(
+        Slot* table, uint64_t pageAddr, uint64_t armNowTick,
+        Slot* const* excludedSlots, size_t excludedCount) noexcept;
     static constexpr uint64_t EncodeFaultLogTag(uint64_t ticket) noexcept {
         return ((ticket >> kFaultLogBits) % kFaultLogTagModulus) + 1ull;
     }

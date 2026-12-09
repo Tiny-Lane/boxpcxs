@@ -1311,6 +1311,59 @@ ScarlettReadOnlyPageGuard::Slot* ScarlettReadOnlyPageGuard::FindSlotLockFree(
     return nullptr;
 }
 
+ScarlettReadOnlyPageGuard::Slot* ScarlettReadOnlyPageGuard::FindOrClaimSlotLocked(
+    Slot* table, uint64_t pageAddr, uint64_t armNowTick,
+    Slot* const* excludedSlots, size_t excludedCount) noexcept {
+    const size_t setIdx = SetIndexForPage(pageAddr);
+    if (!EnsureSetCommitted(table, setIdx)) {
+        return nullptr;
+    }
+    const size_t base = setIdx * kWays;
+    Slot* reusable = nullptr;
+    for (size_t w = 0u; w < kWays; ++w) {
+        Slot& s = table[base + w];
+        bool excluded = false;
+        for (size_t c = 0u; c < excludedCount; ++c) {
+            if (excludedSlots[c] == &s) {
+                excluded = true;
+                break;
+            }
+        }
+        if (excluded) {
+            continue;
+        }
+        const uint64_t existing = s.pageAddr.load(std::memory_order_acquire);
+        if (existing == pageAddr) {
+            return &s;
+        }
+        if (!reusable) {
+            const uint64_t st = RoState(s.meta.load(std::memory_order_acquire));
+            if (existing == 0ull || st == kRoStateEmpty) {
+                reusable = &s;
+            } else if (st == kRoStateFaulted &&
+                       g_roVehDisarmInFlight.load(std::memory_order_acquire) == 0u) {
+                const uint64_t rawFt = RawTickValue(s.lastFaultTick.load(std::memory_order_relaxed));
+                if (rawFt != 0ull && armNowTick >= rawFt &&
+                    (armNowTick - rawFt) >= kSlotRecycleMinAgeMs) {
+                    reusable = &s;
+                }
+            }
+        }
+    }
+    if (reusable) {
+        // Never overwrite an Armed slot; only recycle Empty/aged Faulted.
+        reusable->meta.store(kRoStateEmpty, std::memory_order_release);
+        reusable->peerPageAddr.store(0ull, std::memory_order_relaxed);
+        reusable->lastFaultTick.store(0ull, std::memory_order_relaxed);
+        reusable->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
+        reusable->xmemProofDigest.store(0ull, std::memory_order_relaxed);
+        reusable->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
+        reusable->lastVehFaultEpoch.store(0ull, std::memory_order_relaxed);
+        reusable->pageAddr.store(pageAddr, std::memory_order_release);
+    }
+    return reusable;
+}
+
 bool ScarlettReadOnlyPageGuard::EnsureInitialized() noexcept {
     if (slots_.load(std::memory_order_acquire) != nullptr) {
         return true;
@@ -1647,51 +1700,8 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
     };
 
     const uint64_t armNowTick = GetTickCount64();
-    auto findOrClaimSlot = [&](uint64_t pageAddr, const Slot* excludeSlot) noexcept -> Slot* {
-        const size_t setIdx = SetIndexForPage(pageAddr);
-        if (!EnsureSetCommitted(table, setIdx)) {
-            return nullptr;
-        }
-        const size_t base = setIdx * kWays;
-        Slot* reusable = nullptr;
-        for (size_t w = 0u; w < kWays; ++w) {
-            Slot& s = table[base + w];
-            if (&s == excludeSlot) {
-                continue;
-            }
-            const uint64_t existing = s.pageAddr.load(std::memory_order_acquire);
-            if (existing == pageAddr) {
-                return &s;
-            }
-            if (!reusable) {
-                const uint64_t st = RoState(s.meta.load(std::memory_order_acquire));
-                if (existing == 0ull || st == kRoStateEmpty) {
-                    reusable = &s;
-                } else if (st == kRoStateFaulted &&
-                           g_roVehDisarmInFlight.load(std::memory_order_acquire) == 0u) {
-                    const uint64_t rawFt = RawTickValue(s.lastFaultTick.load(std::memory_order_relaxed));
-                    if (rawFt != 0ull && armNowTick >= rawFt &&
-                        (armNowTick - rawFt) >= kSlotRecycleMinAgeMs) {
-                        reusable = &s;
-                    }
-                }
-            }
-        }
-        if (reusable) {
-            // Never overwrite an Armed slot; only recycle Empty/aged Faulted.
-            reusable->meta.store(kRoStateEmpty, std::memory_order_release);
-            reusable->peerPageAddr.store(0ull, std::memory_order_relaxed);
-            reusable->lastFaultTick.store(0ull, std::memory_order_relaxed);
-            reusable->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
-            reusable->xmemProofDigest.store(0ull, std::memory_order_relaxed);
-            reusable->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
-            reusable->lastVehFaultEpoch.store(0ull, std::memory_order_relaxed);
-            reusable->pageAddr.store(pageAddr, std::memory_order_release);
-        }
-        return reusable;
-    };
 
-    Slot* primarySlot = findOrClaimSlot(primaryPage, nullptr);
+    Slot* primarySlot = FindOrClaimSlotLocked(table, primaryPage, armNowTick, nullptr, 0u);
     if (!primarySlot) {
         releaseLocks();
         return false;
@@ -1725,7 +1735,9 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
                     releaseLocks();
                     return false;
                 }
-                Slot* newPeerSlot = findOrClaimSlot(peerPage, primarySlot);
+                Slot* const excludedPrimarySlot[] = {primarySlot};
+                Slot* newPeerSlot = FindOrClaimSlotLocked(
+                    table, peerPage, armNowTick, excludedPrimarySlot, 1u);
                 if (!newPeerSlot) {
                     DisarmSinglePageLocked(table, primaryPage, true);
                     if (existingPeer != 0ull && existingPeer != peerPage) {
@@ -1870,7 +1882,9 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
             }
         }
         if (IsPageExactlyReadWrite64K(peerPage, &peerOrigProt)) {
-            peerSlot = findOrClaimSlot(peerPage, primarySlot);
+            Slot* const excludedPrimarySlot[] = {primarySlot};
+            peerSlot = FindOrClaimSlotLocked(
+                table, peerPage, armNowTick, excludedPrimarySlot, 1u);
             if (!peerSlot) {
                 // Peer alias is CPU-writable but we cannot guard it: fail-safe by skipping arm.
                 releaseLocks();
@@ -2226,60 +2240,11 @@ bool ScarlettReadOnlyPageGuard::TryArmPagesRing(
         };
 
         const uint64_t armNowTick = GetTickCount64();
-        auto findOrClaimSlot = [&](uint64_t pageAddr, Slot* const* claimed, size_t claimedCount) noexcept -> Slot* {
-            const size_t setIdx = SetIndexForPage(pageAddr);
-            if (!EnsureSetCommitted(table, setIdx)) {
-                return nullptr;
-            }
-            const size_t base = setIdx * kWays;
-            Slot* reusable = nullptr;
-            for (size_t w = 0u; w < kWays; ++w) {
-                Slot& s = table[base + w];
-                bool excluded = false;
-                for (size_t c = 0u; c < claimedCount; ++c) {
-                    if (claimed[c] == &s) {
-                        excluded = true;
-                        break;
-                    }
-                }
-                if (excluded) {
-                    continue;
-                }
-                const uint64_t existing = s.pageAddr.load(std::memory_order_acquire);
-                if (existing == pageAddr) {
-                    return &s;
-                }
-                if (!reusable) {
-                    const uint64_t st = RoState(s.meta.load(std::memory_order_acquire));
-                    if (existing == 0ull || st == kRoStateEmpty) {
-                        reusable = &s;
-                    } else if (st == kRoStateFaulted &&
-                               g_roVehDisarmInFlight.load(std::memory_order_acquire) == 0u) {
-                        const uint64_t rawFt = RawTickValue(s.lastFaultTick.load(std::memory_order_relaxed));
-                        if (rawFt != 0ull && armNowTick >= rawFt &&
-                            (armNowTick - rawFt) >= kSlotRecycleMinAgeMs) {
-                            reusable = &s;
-                        }
-                    }
-                }
-            }
-            if (reusable) {
-                reusable->meta.store(kRoStateEmpty, std::memory_order_release);
-                reusable->peerPageAddr.store(0ull, std::memory_order_relaxed);
-                reusable->lastFaultTick.store(0ull, std::memory_order_relaxed);
-                reusable->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
-                reusable->xmemProofDigest.store(0ull, std::memory_order_relaxed);
-                reusable->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
-                reusable->lastVehFaultEpoch.store(0ull, std::memory_order_relaxed);
-                reusable->pageAddr.store(pageAddr, std::memory_order_release);
-            }
-            return reusable;
-        };
 
         Slot* claimedSlots[kMaxXmemAliases]{};
         bool claimOk = true;
         for (size_t i = 0u; i < pageCount; ++i) {
-            claimedSlots[i] = findOrClaimSlot(pages[i], claimedSlots, i);
+            claimedSlots[i] = FindOrClaimSlotLocked(table, pages[i], armNowTick, claimedSlots, i);
             if (!claimedSlots[i]) {
                 claimOk = false;
                 break;
@@ -3702,7 +3667,7 @@ void ScarlettReadOnlyPageGuard::DisarmSinglePageLocked(
                 // on active GPU readback destination pages.
                 slot->lastFaultTick.store(safeTick, std::memory_order_relaxed);
             } else {
-                // Stamp explicit-disarm tick (bit 63 set) so findOrClaimSlot never
+                // Stamp explicit-disarm tick (bit 63 set) so FindOrClaimSlotLocked never
                 // evicts this slot immediately while hardware AVs may still be in flight,
                 // without imposing any kReArmCooldownMs delay on explicit re-arming.
                 const uint64_t curTick = slot->lastFaultTick.load(std::memory_order_relaxed);
