@@ -248,21 +248,32 @@ struct MappedFile {
     }
 };
 
-std::unique_ptr<MappedFile> OpenSnapshot(const std::filesystem::path& path)
+HRESULT OpenSnapshot(const std::filesystem::path& path, std::unique_ptr<MappedFile>& snapshot)
 {
     auto mapped = std::make_unique<MappedFile>();
     // Keep this handle and the view alive together through every future rename.
     mapped->file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (mapped->file.value == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            ? S_FALSE : HRESULT_FROM_WIN32(error);
+    }
     LARGE_INTEGER length{};
-    if (mapped->file.value == INVALID_HANDLE_VALUE ||
-        !GetFileSizeEx(mapped->file.value, &length) ||
-        length.QuadPart <= static_cast<LONGLONG>(sizeof(PipelineCacheHeader)) ||
+    if (!GetFileSizeEx(mapped->file.value, &length)) {
+        return LastErrorHr();
+    }
+    if (length.QuadPart <= static_cast<LONGLONG>(sizeof(PipelineCacheHeader)) ||
         static_cast<uint64_t>(length.QuadPart) > (std::numeric_limits<size_t>::max)()) {
-        return {};
+        return S_FALSE;
     }
     mapped->size = static_cast<size_t>(length.QuadPart);
-    return SUCCEEDED(mapped->Map(false)) ? std::move(mapped) : nullptr;
+    const HRESULT hr = mapped->Map(false);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    snapshot = std::move(mapped);
+    return S_OK;
 }
 
 struct TemporaryFile {
@@ -837,7 +848,10 @@ struct TranslatedPipelineLibrary::Impl {
             driverVersion != 0u ? driverVersion : adapter.driverVersion;
         header = MakeStablePipelineCacheHeader(adapter, effectiveDriverVersion, flags);
         staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapter.vendorId);
-        if (!directory.empty()) {
+        // Unknown identities must keep the native library in memory. In
+        // particular, do not read history or sweep snapshots in that case.
+        if (!directory.empty() && adapter.hasHardwareIds && adapter.vendorId != 0u &&
+            effectiveDriverVersion != 0u) {
             const uint64_t stableAdapterHash = ExtractStableAdapterHash(header);
             const std::wstring name = FormatStablePipelineLibraryFileName(stableAdapterHash);
             std::error_code error;
@@ -863,7 +877,10 @@ struct TranslatedPipelineLibrary::Impl {
         device1 = queriedDevice1;
         lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
         if (openExisting && !path.empty()) {
-            snapshot = OpenSnapshot(path);
+            status = OpenSnapshot(path, snapshot);
+            if (FAILED(status)) {
+                return;
+            }
         }
         if (snapshot) {
             PipelineCacheHeader saved{};
@@ -1002,6 +1019,7 @@ struct TranslatedPipelineLibrary::Impl {
     // Caller must hold libraryMutex exclusively. Reopens the primary library
     // from the on-disk .psolib snapshot if it was previously released while idle.
     HRESULT EnsurePrimaryLibraryLocked() noexcept
+    try
     {
         if (library) {
             return S_OK;
@@ -1010,7 +1028,11 @@ struct TranslatedPipelineLibrary::Impl {
             return E_FAIL;
         }
         if (snapshotPublishedOnDisk.load(std::memory_order_acquire) && !path.empty()) {
-            std::unique_ptr<MappedFile> newSnap = OpenSnapshot(path);
+            std::unique_ptr<MappedFile> newSnap;
+            const HRESULT openHr = OpenSnapshot(path, newSnap);
+            if (FAILED(openHr)) {
+                return openHr;
+            }
             if (newSnap) {
                 PipelineCacheHeader saved{};
                 std::memcpy(&saved, newSnap->data, sizeof(saved));
@@ -1028,6 +1050,12 @@ struct TranslatedPipelineLibrary::Impl {
                         blobBytes.store(bytes, std::memory_order_relaxed);
                         lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
                         return S_OK;
+                    }
+                    // A validated snapshot can still be unavailable temporarily
+                    // (for example, during commit pressure). Keep its generation
+                    // and names so a later store retries the same published data.
+                    if (!IsStaleLibrary(hr)) {
+                        return FAILED(hr) ? hr : E_FAIL;
                     }
                 }
             }
@@ -1048,6 +1076,12 @@ struct TranslatedPipelineLibrary::Impl {
             lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
         }
         return hr;
+    }
+    catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    catch (...) {
+        return E_FAIL;
     }
 
     [[nodiscard]] bool IsDirtyAndIdleForDormancy() noexcept

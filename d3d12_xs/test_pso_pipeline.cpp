@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -3199,6 +3200,8 @@ public:
     }
 
     std::atomic<bool> failCreateLibrary{false};
+    bool failSnapshotCreate = false;
+    bool hideAdapterLuid = false;
     std::atomic<uint32_t> injectedFailures{0u};
     std::atomic<uint32_t> createLibraryCalls{0u};
 
@@ -3459,14 +3462,15 @@ public:
     }
     LUID STDMETHODCALLTYPE GetAdapterLuid() override
     {
-        return inner_->GetAdapterLuid();
+        return hideAdapterLuid ? LUID{MAXDWORD, -1} : inner_->GetAdapterLuid();
     }
 
     HRESULT STDMETHODCALLTYPE CreatePipelineLibrary(
         const void* pLibraryBlob, SIZE_T BlobLength, REFIID riid, void** ppPipelineLibrary) override
     {
         createLibraryCalls.fetch_add(1u, std::memory_order_relaxed);
-        if (failCreateLibrary.load(std::memory_order_acquire)) {
+        if ((BlobLength != 0u && failSnapshotCreate) ||
+            failCreateLibrary.load(std::memory_order_acquire)) {
             if (ppPipelineLibrary) {
                 *ppPipelineLibrary = nullptr;
             }
@@ -3506,6 +3510,33 @@ bool CheckDormantReopenFailureInjectionAndFallback(
 
     const wchar_t* kKeyA = L"C_reopen_fallback_key_a_0000000000000001";
     const wchar_t* kKeyB = L"C_reopen_fallback_key_b_0000000000000002";
+
+    // Missing PCI identity with an explicit cache directory still allows a
+    // real native pipeline to round-trip through the memory-only library.
+    {
+        ComPtr<ID3D12Device1> innerDev1;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(innerDev1.GetAddressOf())))) {
+            return false;
+        }
+        ComPtr<FailInjectingDevice1> unknownDevice;
+        unknownDevice.Attach(new FailInjectingDevice1(innerDev1));
+        unknownDevice->hideAdapterLuid = true;
+        TempDirGuard tempDir;
+        if (tempDir.path.empty()) {
+            return false;
+        }
+        TranslatedPipelineLibrary lib(unknownDevice.Get(), tempDir.path);
+        ComPtr<ID3D12PipelineState> loaded;
+        lib.NoteWarmCompute({}, /*persistNow=*/true);
+        if (FAILED(lib.Status()) || !lib.Path().empty() || lib.IsWarmLibrary() ||
+            lib.StorePipeline(kKeyA, realPso.Get()) != S_OK ||
+            lib.TryLoadCompute(kKeyA, csDesc, IID_PPV_ARGS(loaded.GetAddressOf())) != S_OK ||
+            !loaded || lib.SaveIfDirty(/*force=*/true) != S_FALSE ||
+            !std::filesystem::is_empty(tempDir.path)) {
+            std::fprintf(stderr, "FAIL: missing adapter identity touched the disk cache or lost memory caching\n");
+            return false;
+        }
+    }
 
     // Part 1: Disk reopen fails (corrupt .psolib) -> empty-library fallback must clear
     // names, reset snapshotPublishedOnDisk/blobBytes/generation/savedGeneration so old
@@ -3730,8 +3761,14 @@ bool CheckDormantReopenFailureInjectionAndFallback(
             return false;
         }
 
-        // Deterministic single-thread check while EnsurePrimaryLibraryLocked fails.
-        failDev->failCreateLibrary.store(true, std::memory_order_release);
+        // Reject only the otherwise valid payload. The driver can create an
+        // empty library, which must not replace the already published data.
+        const auto readSnapshot = [&]() {
+            std::ifstream file(lib->Path(), std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        };
+        const auto priorSnapshot = readSnapshot();
+        failDev->failSnapshotCreate = true;
         {
             ComPtr<ID3D12PipelineState> outPso;
             const HRESULT loadHr = lib->TryLoadCompute(kKeyA, csDesc, IID_PPV_ARGS(outPso.GetAddressOf()));
@@ -3746,7 +3783,9 @@ bool CheckDormantReopenFailureInjectionAndFallback(
                 return false;
             }
             const HRESULT storeHr = lib->StorePipeline(kKeyB, realPso.Get());
-            if (storeHr != E_OUTOFMEMORY || !lib->IsPrimaryLibraryDormant()) {
+            if (storeHr != E_OUTOFMEMORY || !lib->IsPrimaryLibraryDormant() ||
+                lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/true) != E_OUTOFMEMORY ||
+                priorSnapshot.empty() || readSnapshot() != priorSnapshot) {
                 std::fprintf(stderr,
                     "FAIL: Part 3 injected reopen failure on StorePipeline unexpected "
                     "(hr=0x%08lX dormant=%u)\n",
@@ -3755,6 +3794,8 @@ bool CheckDormantReopenFailureInjectionAndFallback(
                 return false;
             }
         }
+        failDev->failSnapshotCreate = false;
+        failDev->failCreateLibrary.store(true, std::memory_order_release);
 
         // Concurrent storm: readers hit EnsurePrimaryLibraryLocked failure path while
         // writers mutate names and toggler cycles save -> dormant -> fault-injected reopen.
@@ -3820,16 +3861,6 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         ComPtr<ID3D12PipelineState> recoveredPso;
         HRESULT recoverHr = lib->TryLoadCompute(
             kKeyA, csDesc, IID_PPV_ARGS(recoveredPso.GetAddressOf()));
-        if (FAILED(recoverHr) || !recoveredPso) {
-            // If a fault flip occurred between disk reopen and empty-library fallback,
-            // fallback reset must allow immediate re-store and reload of kKeyA.
-            if (lib->StorePipeline(kKeyA, realPso.Get()) != S_OK) {
-                std::fprintf(stderr, "FAIL: Part 3 post-storm re-store of kKeyA failed\n");
-                return false;
-            }
-            recoverHr = lib->TryLoadCompute(
-                kKeyA, csDesc, IID_PPV_ARGS(recoveredPso.GetAddressOf()));
-        }
         if (FAILED(recoverHr) || !recoveredPso || lib->IsPrimaryLibraryDormant()) {
             std::fprintf(stderr,
                 "FAIL: Part 3 recovery TryLoadCompute(kKeyA) failed after clearing fault "
