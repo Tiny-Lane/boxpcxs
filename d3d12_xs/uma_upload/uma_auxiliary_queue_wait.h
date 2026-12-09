@@ -64,13 +64,13 @@ using ConsumerQueueFenceProviderFn = void (*)(
     ID3D12Device* device,
     std::vector<ConsumerQueueFencePoint>& outFences) noexcept;
 
-// è¿”å› false è¡¨ç¤ºæœ¬æ¬¡æ”¶é›†ä¸å®Œæ•´ï¼ŒoutFences ä¸å¯ä½œä¸ºå®Œæ•´ä¾èµ–é›†åˆä½¿ç”¨ã€‚
+// ·µ»Ø false ±íÊ¾±¾´ÎÊÕ¼¯²»ÍêÕû£¬outFences ²»¿É×÷ÎªÍêÕûÒÀÀµ¼¯ºÏÊ¹ÓÃ¡£
 using ConsumerQueueFenceProviderFnEx = bool (*)(
     ID3D12Device* device,
     std::vector<ConsumerQueueFencePoint>& outFences) noexcept;
 
-// æ¶ˆè´¹è€…å›´æ å¿«ç…§å®Œæ•´æ€§ä¸‰æ€ï¼šComplete è¡¨ç¤ºæ”¶é›†å®Œæ•´ï¼ˆé›†åˆå¯ä¸ºç©ºï¼‰ï¼Œ
-// Empty è¡¨ç¤ºæ— å·²æ³¨å†Œæä¾›è€…å› è€Œæ— è¯æ˜ï¼ŒFailed è¡¨ç¤ºè®¾å¤‡ä¸ºç©ºæˆ–æ”¶é›†ä¸å®Œæ•´ã€‚
+// Ïû·ÑÕßÎ§À¸¿ìÕÕÍêÕûĞÔÈıÌ¬£ºComplete ±íÊ¾ÊÕ¼¯ÍêÕû£¨¼¯ºÏ¿ÉÎª¿Õ£©£¬
+// Empty ±íÊ¾ÎŞÒÑ×¢²áÌá¹©ÕßÒò¶øÎŞÖ¤Ã÷£¬Failed ±íÊ¾Éè±¸Îª¿Õ»òÊÕ¼¯²»ÍêÕû¡£
 enum class ConsumerFenceSnapshotStatus : uint8_t {
     Complete,
     Empty,

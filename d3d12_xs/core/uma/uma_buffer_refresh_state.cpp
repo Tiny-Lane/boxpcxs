@@ -156,11 +156,11 @@ struct ListDeferredBucket {
     const void* listKey = nullptr;
     UINT64 listIdentity = 0ull;
     UINT64 listGeneration = 0ull;
-    // ä»…å®¹é‡æ²»ç†è¯»å–ã€æ”¶é›†è·¯å¾„å†™å…¥çš„å¹´é¾„æç¤ºï¼šå†™å…¥åœ¨ bucket å…±äº«é”ä¸‹ã€è¯»å–åœ¨æ³¨å†Œè¡¨
-    // ç‹¬å é”ä¸‹ï¼Œè·¨åŒæ­¥åŸŸè®¿é—®ï¼Œæ•…ä½¿ç”¨åŸå­ relaxed è®¿é—®ï¼ˆä»…æ’åºæç¤ºï¼Œæ— é¡ºåºåŒæ­¥éœ€æ±‚ï¼‰ã€‚
+    // ½öÈİÁ¿ÖÎÀí¶ÁÈ¡¡¢ÊÕ¼¯Â·¾¶Ğ´ÈëµÄÄêÁäÌáÊ¾£ºĞ´ÈëÔÚ bucket ¹²ÏíËøÏÂ¡¢¶ÁÈ¡ÔÚ×¢²á±í
+    // ¶ÀÕ¼ËøÏÂ£¬¿çÍ¬²½Óò·ÃÎÊ£¬¹ÊÊ¹ÓÃÔ­×Ó relaxed ·ÃÎÊ£¨½öÅÅĞòÌáÊ¾£¬ÎŞË³ĞòÍ¬²½ĞèÇó£©¡£
     std::atomic<UINT64> lastTouchSeq{0ull};
-    // å®¹é‡æ²»ç†é€‰å®šå›æ”¶æ—¶åœ¨ bucket ç‹¬å é”ä¸‹ç½®ä½å¹¶ä»æ³¨å†Œè¡¨ç§»é™¤ï¼›å½•åˆ¶è·¯å¾„åœ¨ç‹¬å é”ä¸‹
-    // å¤éªŒè¯¥æ ‡å¿—ï¼Œå·² detach çš„å€™é€‰æ”¹èµ°æ³¨å†Œè¡¨é‡æ–°è§£æï¼Œé¿å…å¼•ç”¨å†™å…¥å­¤å„¿ bucketã€‚
+    // ÈİÁ¿ÖÎÀíÑ¡¶¨»ØÊÕÊ±ÔÚ bucket ¶ÀÕ¼ËøÏÂÖÃÎ»²¢´Ó×¢²á±íÒÆ³ı£»Â¼ÖÆÂ·¾¶ÔÚ¶ÀÕ¼ËøÏÂ
+    // ¸´Ñé¸Ã±êÖ¾£¬ÒÑ detach µÄºòÑ¡¸Ä×ß×¢²á±íÖØĞÂ½âÎö£¬±ÜÃâÒıÓÃĞ´Èë¹Â¶ù bucket¡£
     std::atomic<bool> detached{false};
     uint32_t indexGen = 1u;
     struct IndexSlot {
@@ -192,8 +192,8 @@ struct ListDeferredBucket {
         }
     }
 
-    // æ˜¯å¦ä»æŒæœ‰å¯é‡æ”¾çš„æƒå¨å¼•ç”¨æˆ– GPU å†™å…¥ï¼šå­˜åœ¨ä»»ä¸€æœªå¤±æ•ˆ record çš„æœ‰æ•ˆ refï¼Œ
-    // æˆ–ä»»ä¸€æœ‰æ•ˆ gpuWrite å³ä¸ºçœŸã€‚å®¹é‡æ²»ç†ä»…å¯å›æ”¶è¯¥è°“è¯ä¸ºå‡çš„ bucketã€‚
+    // ÊÇ·ñÈÔ³ÖÓĞ¿ÉÖØ·ÅµÄÈ¨ÍşÒıÓÃ»ò GPU Ğ´Èë£º´æÔÚÈÎÒ»Î´Ê§Ğ§ record µÄÓĞĞ§ ref£¬
+    // »òÈÎÒ»ÓĞĞ§ gpuWrite ¼´ÎªÕæ¡£ÈİÁ¿ÖÎÀí½ö¿É»ØÊÕ¸ÃÎ½´ÊÎª¼ÙµÄ bucket¡£
     [[nodiscard]] bool HasAuthoritativeContentLocked() const noexcept
     {
         for (const auto& r : refs) {
@@ -493,7 +493,7 @@ public:
         for (const auto& e : s_tlsCache.entries) {
             if (e.key == listKey && e.identity == listIdentity) {
                 if (auto live = e.bucket.lock()) {
-                    // å·²è¢«å®¹é‡æ²»ç† detach çš„ bucket ä¸å†ç» TLS è¿”å›ï¼Œè½å…¥æ³¨å†Œè¡¨è§£æã€‚
+                    // ÒÑ±»ÈİÁ¿ÖÎÀí detach µÄ bucket ²»ÔÙ¾­ TLS ·µ»Ø£¬ÂäÈë×¢²á±í½âÎö¡£
                     if (!live->detached.load(std::memory_order_relaxed)) {
                         return live;
                     }
@@ -525,11 +525,11 @@ public:
             AcquireSRWLockExclusive(&lock_);
             try {
                 if (buckets_.size() >= kMaxCachedLists) {
-                    // å®¹é‡æ²»ç†ä»…å›æ”¶ç¡®å®æ— ä¸»ä¸”æ— æƒå¨å†…å®¹çš„ bucketï¼šé™¤æ³¨å†Œè¡¨è‡ªèº«å¤–æ— å…¶ä»–
-                    // å¼ºå¼•ç”¨ï¼Œä¸” refs å…¨éƒ¨å¤±æ•ˆæˆ–ä¸ºç©ºã€gpuWrites æ— æœ‰æ•ˆé¡¹ã€‚ä»æŒæœ‰å¯é‡æ”¾
-                    // refs/gpuWrites çš„ bucket éš recording/list ç”Ÿå‘½å‘¨æœŸä¿ç•™ï¼Œç”±
-                    // ForgetList/ForgetDevice å›æ”¶ï¼›æ— å¯å›æ”¶é¡¹æ—¶å…è®¸æ³¨å†Œè¡¨è¶…è¿‡ä¸Šé™æ’å…¥ã€‚
-                    // é€‰å®šé¡¹å…ˆåœ¨ bucket ç‹¬å é”ä¸‹å¤éªŒå¹¶ç½® detachï¼Œå†ä»æ³¨å†Œè¡¨ç§»é™¤ã€‚
+                    // ÈİÁ¿ÖÎÀí½ö»ØÊÕÈ·ÊµÎŞÖ÷ÇÒÎŞÈ¨ÍşÄÚÈİµÄ bucket£º³ı×¢²á±í×ÔÉíÍâÎŞÆäËû
+                    // Ç¿ÒıÓÃ£¬ÇÒ refs È«²¿Ê§Ğ§»òÎª¿Õ¡¢gpuWrites ÎŞÓĞĞ§Ïî¡£ÈÔ³ÖÓĞ¿ÉÖØ·Å
+                    // refs/gpuWrites µÄ bucket Ëæ recording/list ÉúÃüÖÜÆÚ±£Áô£¬ÓÉ
+                    // ForgetList/ForgetDevice »ØÊÕ£»ÎŞ¿É»ØÊÕÏîÊ±ÔÊĞí×¢²á±í³¬¹ıÉÏÏŞ²åÈë¡£
+                    // Ñ¡¶¨ÏîÏÈÔÚ bucket ¶ÀÕ¼ËøÏÂ¸´Ñé²¢ÖÃ detach£¬ÔÙ´Ó×¢²á±íÒÆ³ı¡£
                     std::vector<std::pair<UINT64, const void*>> evictable;
                     evictable.reserve(buckets_.size());
                     for (const auto& kv : buckets_) {
@@ -590,9 +590,9 @@ public:
         return found;
     }
 
-    // è¿”å›ä»åœ¨æ³¨å†Œè¡¨ä¸­çš„ bucket ä¸”å·²æŒæœ‰å…¶ç‹¬å é”ï¼ˆè°ƒç”¨æ–¹è´Ÿè´£é‡Šæ”¾ï¼‰ï¼›å€™é€‰ bucket
-    // è‹¥å·²è¢«å®¹é‡æ²»ç† detachï¼Œé‡Šæ”¾ç‹¬å é”åç»æ³¨å†Œè¡¨é‡æ–°è§£æï¼Œç›´åˆ°å–å¾—åœ¨å†Œ bucket
-    // æˆ–è§£æå¤±è´¥è¿”å› nullptrï¼Œé¿å…å¼•ç”¨å†™å…¥å·²è„±ç¦»æ³¨å†Œè¡¨çš„å­¤å„¿ bucketã€‚
+    // ·µ»ØÈÔÔÚ×¢²á±íÖĞµÄ bucket ÇÒÒÑ³ÖÓĞÆä¶ÀÕ¼Ëø£¨µ÷ÓÃ·½¸ºÔğÊÍ·Å£©£»ºòÑ¡ bucket
+    // ÈôÒÑ±»ÈİÁ¿ÖÎÀí detach£¬ÊÍ·Å¶ÀÕ¼Ëøºó¾­×¢²á±íÖØĞÂ½âÎö£¬Ö±µ½È¡µÃÔÚ²á bucket
+    // »ò½âÎöÊ§°Ü·µ»Ø nullptr£¬±ÜÃâÒıÓÃĞ´ÈëÒÑÍÑÀë×¢²á±íµÄ¹Â¶ù bucket¡£
     std::shared_ptr<ListDeferredBucket> AcquireExclusiveBucketForRecording(
         ID3D12Device* device,
         const void* listKey,
@@ -673,7 +673,7 @@ public:
                     }
                 }
                 if (touched) {
-                    // bucket å…±äº«é”å…è®¸å¤šæ”¶é›†è€…å¹¶å‘è¿›å…¥ï¼Œæ•…ä»¥åŸå­ store æ›´æ–°å¹´é¾„æç¤ºã€‚
+                    // bucket ¹²ÏíËøÔÊĞí¶àÊÕ¼¯Õß²¢·¢½øÈë£¬¹ÊÒÔÔ­×Ó store ¸üĞÂÄêÁäÌáÊ¾¡£
                     bucket->lastTouchSeq.store(seq, std::memory_order_relaxed);
                 }
             }
@@ -773,9 +773,9 @@ public:
             }
             ListDeferredBucket* candPtr = it->second.get();
             std::shared_ptr<ListDeferredBucket> removedBucket;
-            // device åœ¨ bucket å‘å¸ƒåä»ç”±å½•åˆ¶è·¯å¾„åœ¨ bucket ç‹¬å åŒæ­¥åŸŸå†…å†™å…¥ï¼Œæ•…åœ¨
-            // bucket å…±äº«åŒæ­¥åŸŸå†…è¯»å–å¹¶å®Œæˆç§»é™¤åˆ¤å®šï¼›è·å–é¡ºåºä¸ºæ³¨å†Œè¡¨åŒæ­¥åŸŸè‡³ bucket
-            // åŒæ­¥åŸŸï¼Œä¸å®¹é‡æ²»ç†è·¯å¾„ä¸€è‡´ã€‚
+            // device ÔÚ bucket ·¢²¼ºóÈÔÓÉÂ¼ÖÆÂ·¾¶ÔÚ bucket ¶ÀÕ¼Í¬²½ÓòÄÚĞ´Èë£¬¹ÊÔÚ
+            // bucket ¹²ÏíÍ¬²½ÓòÄÚ¶ÁÈ¡²¢Íê³ÉÒÆ³ıÅĞ¶¨£»»ñÈ¡Ë³ĞòÎª×¢²á±íÍ¬²½ÓòÖÁ bucket
+            // Í¬²½Óò£¬ÓëÈİÁ¿ÖÎÀíÂ·¾¶Ò»ÖÂ¡£
             AcquireSRWLockShared(&candPtr->lock);
             if (candPtr->device == device) {
                 removedBucket = std::move(it->second);
@@ -1960,7 +1960,7 @@ void RecordListDeferredBufferRefWithBucket(
             bucket = std::move(typed);
         }
     }
-    // å–å¾—åœ¨å†Œ bucket çš„ç‹¬å é”ï¼ˆå·² detach çš„å€™é€‰åœ¨å†…éƒ¨é‡æ–°è§£æï¼‰ï¼›å¤±è´¥æ—¶æœ¬æ¬¡å¼•ç”¨ä¸ç™»è®°ã€‚
+    // È¡µÃÔÚ²á bucket µÄ¶ÀÕ¼Ëø£¨ÒÑ detach µÄºòÑ¡ÔÚÄÚ²¿ÖØĞÂ½âÎö£©£»Ê§°ÜÊ±±¾´ÎÒıÓÃ²»µÇ¼Ç¡£
     bucket = ListDeferredRefRegistry::Instance().AcquireExclusiveBucketForRecording(
         device, listKey, listIdentity, std::move(bucket));
     if (!bucket) {

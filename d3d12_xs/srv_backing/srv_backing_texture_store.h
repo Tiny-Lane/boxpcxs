@@ -437,8 +437,8 @@ public:
         return out;
     }
 
-    // çª„è¯»å–ï¼šä»…åœ¨åŒä¸€å…±äº«é”ä½œç”¨åŸŸå†…ç´¯åŠ  liveBytesï¼Œé¿å…åªè¯»è¯¥å­—æ®µçš„è°ƒç”¨æ–¹
-    // æ„é€ å®Œæ•´ SnapshotStatsã€‚
+    // Õ­¶ÁÈ¡£º½öÔÚÍ¬Ò»¹²ÏíËø×÷ÓÃÓòÄÚÀÛ¼Ó liveBytes£¬±ÜÃâÖ»¶Á¸Ã×Ö¶ÎµÄµ÷ÓÃ·½
+    // ¹¹ÔìÍêÕû SnapshotStats¡£
     UINT64 SnapshotLiveBytes(const void* ownerFilter = nullptr) const noexcept
     {
         UINT64 liveBytes = 0ull;

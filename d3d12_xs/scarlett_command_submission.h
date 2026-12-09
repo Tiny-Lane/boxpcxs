@@ -363,16 +363,16 @@ public:
         ID3D12Device* filterDevice,
         std::vector<ActiveQueueFenceSnapshot>& out) noexcept;
 
-    // è¿”å› false è¡¨ç¤ºå¿«ç…§ä¸å®Œæ•´ï¼ˆåˆ†é…å¤±è´¥æˆ–è¿›ç¨‹å…³é—­ä¸­ï¼‰ï¼Œout å†…å®¹ä¸å¯ä½œä¸º
-    // å®Œæ•´é›†åˆä½¿ç”¨ï¼Œè°ƒç”¨æ–¹å¿…é¡»æŒ‰å¤±è´¥å¤„ç†ã€‚
+    // ·µ»Ø false ±íÊ¾¿ìÕÕ²»ÍêÕû£¨·ÖÅäÊ§°Ü»ò½ø³Ì¹Ø±ÕÖĞ£©£¬out ÄÚÈİ²»¿É×÷Îª
+    // ÍêÕû¼¯ºÏÊ¹ÓÃ£¬µ÷ÓÃ·½±ØĞë°´Ê§°Ü´¦Àí¡£
     static bool TrySnapshotActiveQueueFences(
         ID3D12Device* filterDevice,
         std::vector<ActiveQueueFenceSnapshot>& out) noexcept;
 
     // Collect active Direct/Compute title queue fences for cross-subsystem
     // synchronization (e.g. sparse backing recycling). PointT carries fence and value.
-    // TryCollectActiveTitleQueueFencePoints è¿”å› false è¡¨ç¤ºé›†åˆä¸å®Œæ•´ï¼Œ
-    // outFences ä¸å¯ä½œä¸ºå®Œæ•´ä¾èµ–é›†åˆä½¿ç”¨ã€‚
+    // TryCollectActiveTitleQueueFencePoints ·µ»Ø false ±íÊ¾¼¯ºÏ²»ÍêÕû£¬
+    // outFences ²»¿É×÷ÎªÍêÕûÒÀÀµ¼¯ºÏÊ¹ÓÃ¡£
     template <typename PointT>
     static bool TryCollectActiveTitleQueueFencePoints(
         ID3D12Device* filterDevice,

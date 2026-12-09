@@ -3532,9 +3532,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     const UINT64 lastPageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - lastPageOff);
                     UINT64 blkHashes[16]{};
                     bool blkAllZero[16]{};
-                    // ç›´è¿ç‰©ç†è·¨åº¦ä»£æ¬¡åœ¨å®Œæ•´å“ˆå¸Œå‰æ•è·ã€å“ˆå¸Œåå¤éªŒï¼šä»£æ¬¡ç¨³å®šæ—¶å…¨é›¶é¡µçš„
-                    // å­—èŠ‚å·²ç”±åŒä¸€éå“ˆå¸Œè¯æ˜ï¼Œå¯çœç•¥å¤åˆ¶ä¸å¤å“ˆå¸Œå…¨é‡æ‰«æï¼›ä»£æ¬¡å˜åŒ–æˆ–
-                    // ä¸å¯ç”¨æ—¶ä¿æŒåŸæ¥çš„é€é¡µå¤åˆ¶æ‰«æè¯­ä¹‰ã€‚
+                    // Ö±Á¬ÎïÀí¿ç¶È´ú´ÎÔÚÍêÕû¹şÏ£Ç°²¶»ñ¡¢¹şÏ£ºó¸´Ñé£º´ú´ÎÎÈ¶¨Ê±È«ÁãÒ³µÄ
+                    // ×Ö½ÚÒÑÓÉÍ¬Ò»±é¹şÏ£Ö¤Ã÷£¬¿ÉÊ¡ÂÔ¸´ÖÆÓë¸´¹şÏ£È«Á¿É¨Ãè£»´ú´Î±ä»¯»ò
+                    // ²»¿ÉÓÃÊ±±£³ÖÔ­À´µÄÖğÒ³¸´ÖÆÉ¨ÃèÓïÒå¡£
                     const UINT64 directSpanGenBefore = QueryXMemMappingGenerationFast();
                     if (HashAndProbeBlockPagesGuarded(
                             blockProbe.cpuVa, blkPageCount, lastPageLen,
@@ -3559,9 +3559,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
                             const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
                             const UINT64 pageCpuVa = blockProbe.cpuVa + (pageOff - scanSpanStartOff);
-                            // ä»…å®Œæ•´å“ˆå¸Œå·²è¯æ˜æœ¬é¡µå…¨é›¶ä¸”ç›´è¿ç‰©ç†è·¨åº¦ä»£æ¬¡å¤éªŒç¨³å®šæ—¶ï¼Œ
-                            // æ‰ä»¥æœ¬åœ°é›¶é¡µä»£æ›¿ç›´è¿å¤åˆ¶ä¸å¤å“ˆå¸Œï¼›æäº¤å“ˆå¸Œå³æœ¬éå®Œæ•´å“ˆå¸Œå€¼ï¼Œ
-                            // ä¸åŸæš‚å­˜é¡µå¤å“ˆå¸Œåœ¨å…¨é›¶æ—¶é€ä½ä¸€è‡´ã€‚æ¡ä»¶ä¸æ»¡è¶³ä¿æŒåŸæ‰«æã€‚
+                            // ½öÍêÕû¹şÏ£ÒÑÖ¤Ã÷±¾Ò³È«ÁãÇÒÖ±Á¬ÎïÀí¿ç¶È´ú´Î¸´ÑéÎÈ¶¨Ê±£¬
+                            // ²ÅÒÔ±¾µØÁãÒ³´úÌæÖ±Á¬¸´ÖÆÓë¸´¹şÏ££»Ìá½»¹şÏ£¼´±¾±éÍêÕû¹şÏ£Öµ£¬
+                            // ÓëÔ­Ôİ´æÒ³¸´¹şÏ£ÔÚÈ«ÁãÊ±ÖğÎ»Ò»ÖÂ¡£Ìõ¼ş²»Âú×ã±£³ÖÔ­É¨Ãè¡£
                             const bool zeroKnown = directSpanStable && blkAllZero[i];
                             bool copiedPage = false;
                             bool stagedNz = false;
@@ -3825,9 +3825,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                 rec->GetProjectedBaselineBytes(p), gpuWhole, tls.gpuWrittenRanges,
                                 gpuSkippedPages, reclaimedAnyGpu);
                             if (reclaimedAnyGpu && rec->domain == SyncDomain::SectionOrNoWw) {
-                                // ç›¸é‚»é¡µ clear åˆå¹¶è¿›å·²æœ‰å°¾é¡¹æ—¶ size ä¸å¢ã€ä»…å°¾é¡¹ end æ‰©å±•ï¼›
-                                // æ­¤æ—¶æŠŠå°¾é¡¹ä¸€å¹¶è®¡å…¥äº¤é›†èŒƒå›´ï¼Œç”±å“ˆå¸Œå‡½æ•°æŒ‰æœ¬é¡µåŒºé—´è£å‰ªï¼Œ
-                                // é¿å…æœ¬é¡µè¢«æ¸…é™¤éƒ¨åˆ†æ¼ç®—ã€‚å°¾é¡¹æœªæ‰©å±•æ—¶ä¿æŒåŸèµ·å§‹ç´¢å¼•ã€‚
+                                // ÏàÁÚÒ³ clear ºÏ²¢½øÒÑÓĞÎ²ÏîÊ± size ²»Ôö¡¢½öÎ²Ïî end À©Õ¹£»
+                                // ´ËÊ±°ÑÎ²ÏîÒ»²¢¼ÆÈë½»¼¯·¶Î§£¬ÓÉ¹şÏ£º¯Êı°´±¾Ò³Çø¼ä²Ã¼ô£¬
+                                // ±ÜÃâ±¾Ò³±»Çå³ı²¿·ÖÂ©Ëã¡£Î²ÏîÎ´À©Õ¹Ê±±£³ÖÔ­ÆğÊ¼Ë÷Òı¡£
                                 const bool prevTailExtended = clearStartIdx > 0u &&
                                     pendingGpuClears.size() >= clearStartIdx &&
                                     pendingGpuClears[clearStartIdx - 1u].end != prevClearEnd;

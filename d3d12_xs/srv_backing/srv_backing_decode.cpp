@@ -1949,8 +1949,8 @@ private:
         uint64_t nextWithdrawal = 0ull; // Intrusive scratch chain under allocLock_.
     };
 
-    // å›´æ å¿«ç…§ä¸‰æ€ï¼šComplete çš„é›†åˆå¯ä¸ºç©ºï¼ˆæ— å¾…å®Œæˆæ¶ˆè´¹è€…ä¾èµ–ï¼‰ï¼Œ
-    // Empty/Failed æœªå½¢æˆè¯æ˜ï¼Œé€€ä¼‘ç‰‡æ®µä¸å¾—æ®æ­¤å›æ”¶ï¼Œæ’ç©ºæ—¶é‡æ–°é‡‡é›†ã€‚
+    // Î§À¸¿ìÕÕÈıÌ¬£ºComplete µÄ¼¯ºÏ¿ÉÎª¿Õ£¨ÎŞ´ıÍê³ÉÏû·ÑÕßÒÀÀµ£©£¬
+    // Empty/Failed Î´ĞÎ³ÉÖ¤Ã÷£¬ÍËĞİÆ¬¶Î²»µÃ¾İ´Ë»ØÊÕ£¬ÅÅ¿ÕÊ±ÖØĞÂ²É¼¯¡£
     struct ConsumerFenceSnapshot {
         pc_compat::uma_upload::ConsumerFenceSnapshotStatus state =
             pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Failed;
@@ -2008,8 +2008,8 @@ private:
         if (restingPieces_.empty()) {
             return 0u;
         }
-        // æœªå½¢æˆå®Œæ•´è¯æ˜çš„ç‰‡æ®µåœ¨æœ¬è½®æ’ç©ºæ—¶é‡æ–°é‡‡é›†ä¸€æ¬¡ï¼›æ–°é‡‡é›†ä»éå®Œæ•´æˆ–
-        // è®¾å¤‡ä¸ºç©ºæ—¶ä¿æŒæœªå°±ç»ªï¼Œç¦æ­¢ä»¥ç©ºé›†åˆä»£æ›¿å›´æ ä¾èµ–ã€‚
+        // Î´ĞÎ³ÉÍêÕûÖ¤Ã÷µÄÆ¬¶ÎÔÚ±¾ÂÖÅÅ¿ÕÊ±ÖØĞÂ²É¼¯Ò»´Î£»ĞÂ²É¼¯ÈÔ·ÇÍêÕû»ò
+        // Éè±¸Îª¿ÕÊ±±£³ÖÎ´¾ÍĞ÷£¬½ûÖ¹ÒÔ¿Õ¼¯ºÏ´úÌæÎ§À¸ÒÀÀµ¡£
         bool hasUnresolved = false;
         for (const auto& rp : restingPieces_) {
             if (rp.retireConsumerSnapshot.state !=

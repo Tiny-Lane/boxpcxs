@@ -988,8 +988,8 @@ UINT64 HashAndProbePageWbAvx2(const std::byte* data, size_t bytes, bool& outHasN
 UINT64 HashAndProbePageForDomain(const std::byte* data, size_t bytes, bool& outHasNonZero, bool fastWb) noexcept;
 bool HashAndProbeCpuUmaRangeGuarded(
     UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero, bool fastWb = false) noexcept;
-// å®Œæ•´å“ˆå¸ŒæˆåŠŸæ—¶åŒéç»™å‡ºæ¯é¡µå…¨é›¶æ ‡è®°ï¼›outAllZero ä¸ºå¯é€‰å‡ºå‚ï¼ˆnullptr è¡¨ç¤ºä¸éœ€è¦ï¼‰ï¼Œ
-// ä»…åœ¨è¿”å› trueï¼ˆæ•´è·¨åº¦å®Œæ•´å“ˆå¸Œï¼‰æ—¶æœ‰æ•ˆï¼Œå¤±è´¥æ—¶è°ƒç”¨æ–¹ä¸å¾—è¯»å–ã€‚
+// ÍêÕû¹şÏ£³É¹¦Ê±Í¬±é¸ø³öÃ¿Ò³È«Áã±ê¼Ç£»outAllZero Îª¿ÉÑ¡³ö²Î£¨nullptr ±íÊ¾²»ĞèÒª£©£¬
+// ½öÔÚ·µ»Ø true£¨Õû¿ç¶ÈÍêÕû¹şÏ££©Ê±ÓĞĞ§£¬Ê§°ÜÊ±µ÷ÓÃ·½²»µÃ¶ÁÈ¡¡£
 bool HashAndProbeBlockPagesGuarded(
     UINT64 baseCpuVa,
     size_t pageCount,

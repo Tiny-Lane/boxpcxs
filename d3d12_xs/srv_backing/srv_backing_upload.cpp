@@ -1456,7 +1456,7 @@ struct NeutralGrayUploadCtx {
             ? 1u : (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize));
 
         // Validate pitch bounds before touching ring slots or allocating staging.
-        // é¢„æ£€ç”Ÿæˆçš„ç´§å‡‘æ ˆè®¡åˆ’ä¾›ä¸‹æ–¹å½•åˆ¶å¤ç”¨ï¼Œä¸æå‰åˆ†é…å †å†…å­˜æˆ–æš‚å­˜èµ„æºã€‚
+        // Ô¤¼ìÉú³ÉµÄ½ô´ÕÕ»¼Æ»®¹©ÏÂ·½Â¼ÖÆ¸´ÓÃ£¬²»ÌáÇ°·ÖÅä¶ÑÄÚ´æ»òÔİ´æ×ÊÔ´¡£
         struct MipFootprintPlan {
             UINT mipD = 1u;
             UINT alignedW = 1u;
@@ -1969,8 +1969,8 @@ DXGI_FORMAT ResolveNeutralGrayCopyFormat(DXGI_FORMAT resourceFmt, DXGI_FORMAT se
     return DXGI_FORMAT_UNKNOWN;
 }
 
-// typeless + åˆæ³•å…·ä½“æ ¼å¼æç¤ºæ—¶ï¼ŒéªŒè¯é˜¶æ®µæ„é€ çš„ä¸­æ€§ç°å—ç›´æ¥ä¾›ä¸Šä¼ å¤ç”¨ï¼Œ
-// é¿å… ResolveNeutralGrayCopyFormat ä¸¢å¼ƒè¯¥å—åä¸Šä¼ å†æ„é€ ä¸€æ¬¡ã€‚
+// typeless + ºÏ·¨¾ßÌå¸ñÊ½ÌáÊ¾Ê±£¬ÑéÖ¤½×¶Î¹¹ÔìµÄÖĞĞÔ»Ò¿éÖ±½Ó¹©ÉÏ´«¸´ÓÃ£¬
+// ±ÜÃâ ResolveNeutralGrayCopyFormat ¶ªÆú¸Ã¿éºóÉÏ´«ÔÙ¹¹ÔìÒ»´Î¡£
 static bool ResolveNeutralGrayCopyPlan(
     DXGI_FORMAT resourceFmt, DXGI_FORMAT semanticHintFmt,
     DXGI_FORMAT& outFmt, std::byte outBlock[16], UINT& outBlockBytes, UINT& outBlockDim) noexcept
