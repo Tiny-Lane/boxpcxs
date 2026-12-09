@@ -69,6 +69,21 @@ constexpr GUID kUmaSubresourceDedupSidecarGuid = {
 
 std::atomic<UINT64> g_nextAsyncQueueSerial{1ull};
 
+// One-shot submit Signal failure injection. Disarmed (0) by default, so the
+// production path costs one relaxed atomic load per submit. Only the armed
+// call skips the real Signal; Shutdown re-Signals bypass this helper.
+std::atomic<int64_t> g_copySubmitSignalFailCountdown{0};
+std::atomic<LONG> g_copySubmitSignalFailHr{S_OK};
+
+HRESULT SignalCopySubmit(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) noexcept
+{
+    if (g_copySubmitSignalFailCountdown.load(std::memory_order_relaxed) > 0 &&
+        g_copySubmitSignalFailCountdown.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        return static_cast<HRESULT>(g_copySubmitSignalFailHr.load(std::memory_order_relaxed));
+    }
+    return queue->Signal(fence, value);
+}
+
 // Uncompressed CPU-updated formats (e.g. Bink2 Y/Cr/Cb/A R8 planes, font atlases,
 // dynamic UI textures) must bypass subresource dedup caching so per-frame updates
 // are never skipped on stale digests.
@@ -830,6 +845,16 @@ private:
 
 } // namespace
 
+void ArmCopyQueueSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept
+{
+    g_copySubmitSignalFailHr.store(failureHr, std::memory_order_relaxed);
+    const int64_t countdown = nthSignal == 0ull ? int64_t{0}
+        : nthSignal > static_cast<UINT64>((std::numeric_limits<int64_t>::max)())
+            ? (std::numeric_limits<int64_t>::max)()
+            : static_cast<int64_t>(nthSignal);
+    g_copySubmitSignalFailCountdown.store(countdown, std::memory_order_release);
+}
+
 SubresourceDedupStats SnapshotSubresourceDedupStats() noexcept
 {
     return UmaSubresourceDedupCache::Instance().SnapshotStats();
@@ -1336,7 +1361,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
         ID3D12CommandList* lists[] = {slot.list.Get()};
         queue_->ExecuteCommandLists(1u, lists);
         targetFence = nextFenceValue_++;
-        const HRESULT sigHr = queue_->Signal(fence_.Get(), targetFence);
+        const HRESULT sigHr = SignalCopySubmit(queue_.Get(), fence_.Get(), targetFence);
         if (FAILED(sigHr)) {
             // ExecuteCommandLists already queued this list, so a failed
             // Signal does not cancel the GPU work. Keep the slot occupied

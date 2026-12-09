@@ -15,6 +15,14 @@ namespace srv_backing {
 
 inline std::atomic<uint64_t> g_tagBufCreationEpoch{1ull};
 
+// Test-only one-shot Signal failure injection for the neutral-gray upload
+// submit paths in srv_backing_upload.cpp (UploadLocked and
+// CopyOverlappingMipsLocked). nthSignal is 1-based over submit-path Signals
+// after arming; 0 disarms. The armed call returns failureHr without issuing
+// the real Signal. All other submit Signals and the reset drain re-Signal
+// stay real.
+void ArmSrvBackingSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept;
+
 using SharedSrwLockGuard = pc_compat::SrwSharedGuard;
 using ExclusiveSrwLockGuard = pc_compat::SrwExclusiveGuard;
 

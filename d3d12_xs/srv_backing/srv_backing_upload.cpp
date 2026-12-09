@@ -6,6 +6,7 @@
 #include "../scarlett_resource_format_policy.h"
 #include "../uma_upload/upload_owner_registry.h"
 
+#include <limits>
 #include <new>
 
 namespace pc_compat {
@@ -1063,6 +1064,22 @@ constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock(uint32_t rgb7 = 64u) 
 
 std::atomic<bool> g_neutralGrayAnySubmitted{false};
 
+// One-shot submit Signal failure injection shared by UploadLocked and
+// CopyOverlappingMipsLocked. Disarmed (0) by default, so the production
+// path costs one relaxed atomic load per submit. Only the armed call skips
+// the real Signal; ResetLocked drain re-Signals bypass this helper.
+std::atomic<int64_t> g_srvBackingSubmitSignalFailCountdown{0};
+std::atomic<LONG> g_srvBackingSubmitSignalFailHr{S_OK};
+
+HRESULT SignalSrvBackingSubmit(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) noexcept
+{
+    if (g_srvBackingSubmitSignalFailCountdown.load(std::memory_order_relaxed) > 0 &&
+        g_srvBackingSubmitSignalFailCountdown.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        return static_cast<HRESULT>(g_srvBackingSubmitSignalFailHr.load(std::memory_order_relaxed));
+    }
+    return queue->Signal(fence, value);
+}
+
 const IUnknown* ResolveComIdentityPtr(IUnknown* obj) noexcept
 {
     if (!obj) return nullptr;
@@ -1470,7 +1487,7 @@ struct NeutralGrayUploadCtx {
         ID3D12CommandList* lists[] = {slot.cmdList.Get()};
         queue->ExecuteCommandLists(1u, lists);
         const UINT64 targetVal = ++fenceVal;
-        hr = queue->Signal(fence.Get(), targetVal);
+        hr = SignalSrvBackingSubmit(queue.Get(), fence.Get(), targetVal);
         if (FAILED(hr)) {
             // Same rule as CopyOverlappingMipsLocked: the fill was already
             // queued by ExecuteCommandLists, so keep this slot occupied
@@ -1602,7 +1619,7 @@ struct NeutralGrayUploadCtx {
         ID3D12CommandList* lists[] = {slot.cmdList.Get()};
         queue->ExecuteCommandLists(1u, lists);
         const UINT64 targetVal = ++fenceVal;
-        hr = queue->Signal(fence.Get(), targetVal);
+        hr = SignalSrvBackingSubmit(queue.Get(), fence.Get(), targetVal);
         if (FAILED(hr)) {
             // ExecuteCommandLists already queued this copy, so the slot
             // must stay occupied: assigning fenceVal prevents the ring
@@ -1718,6 +1735,16 @@ private:
 };
 
 } // namespace
+
+void ArmSrvBackingSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept
+{
+    g_srvBackingSubmitSignalFailHr.store(failureHr, std::memory_order_relaxed);
+    const int64_t countdown = nthSignal == 0ull ? int64_t{0}
+        : nthSignal > static_cast<UINT64>((std::numeric_limits<int64_t>::max)())
+            ? (std::numeric_limits<int64_t>::max)()
+            : static_cast<int64_t>(nthSignal);
+    g_srvBackingSubmitSignalFailCountdown.store(countdown, std::memory_order_release);
+}
 
 bool FillNeutralGrayBlockBytes(
     DXGI_FORMAT fmt, std::byte outBlock[16], UINT& outBlockBytes, UINT& outBlockDim) noexcept

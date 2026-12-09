@@ -15,6 +15,7 @@
 #include <array>
 #include <cstring>
 #include <cwchar>
+#include <limits>
 #include <new>
 #include <utility>
 #include <vector>
@@ -44,6 +45,21 @@ pool_core::PooledBufferRecycler::Config MakeUploadRecyclerConfig() noexcept
     cfg.policy.maxReuseMultiplier = 4u;
     cfg.policy.budgetKind = pool_core::PoolBudgetKind::Staging;
     return cfg;
+}
+
+// One-shot submit Signal failure injection. Disarmed (0) by default, so the
+// production path costs one relaxed atomic load per submit. Only the armed
+// call skips the real Signal; Shutdown re-Signals bypass this helper.
+std::atomic<int64_t> g_detileSubmitSignalFailCountdown{0};
+std::atomic<LONG> g_detileSubmitSignalFailHr{S_OK};
+
+HRESULT SignalDetileSubmit(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) noexcept
+{
+    if (g_detileSubmitSignalFailCountdown.load(std::memory_order_relaxed) > 0 &&
+        g_detileSubmitSignalFailCountdown.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        return static_cast<HRESULT>(g_detileSubmitSignalFailHr.load(std::memory_order_relaxed));
+    }
+    return queue->Signal(fence, value);
 }
 
 pool_core::PooledBufferRecycler::Config MakeUavRecyclerConfig() noexcept
@@ -726,6 +742,16 @@ void ReportDetileItemFailure(const Rdna2DetileCs::DetileUploadRequest* reqs, siz
 }
 
 } // namespace
+
+void ArmDetileQueueSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept
+{
+    g_detileSubmitSignalFailHr.store(failureHr, std::memory_order_relaxed);
+    const int64_t countdown = nthSignal == 0ull ? int64_t{0}
+        : nthSignal > static_cast<UINT64>((std::numeric_limits<int64_t>::max)())
+            ? (std::numeric_limits<int64_t>::max)()
+            : static_cast<int64_t>(nthSignal);
+    g_detileSubmitSignalFailCountdown.store(countdown, std::memory_order_release);
+}
 
 // ---------------------------------------------------------------------------
 // Rdna2DetileCs::SharedDevicePsoEntry
@@ -1881,7 +1907,7 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                     ID3D12CommandList* lists[] = {slot.list.Get()};
                     queue_->ExecuteCommandLists(1u, lists);
                     const UINT64 fenceVal = nextFenceValue_++;
-                    if (FAILED(hr = queue_->Signal(fence_.Get(), fenceVal))) {
+                    if (FAILED(hr = SignalDetileSubmit(queue_.Get(), fence_.Get(), fenceVal))) {
                         // ExecuteCommandLists already queued this list, so
                         // the retained upload/destination resources must
                         // stay in the slot. Mark it in flight with the

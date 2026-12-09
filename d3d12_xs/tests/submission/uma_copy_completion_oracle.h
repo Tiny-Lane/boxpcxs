@@ -1,6 +1,8 @@
 #pragma once
 
+#include "../../compute/rdna2_detile_cs.h"
 #include "../../core/uma/uma_texture_ahead.h"
+#include "../../scarlett_srv_backing.h"
 #include "../../test_common_runner.h"
 #include "../../uma_upload/uma_upload_layout.h"
 #include "../fixtures/buffer_readback_fixture.h"
@@ -112,7 +114,328 @@ inline test_runner::CaseResult RunUmaCopyPartialCompletion(const test_runner::Ca
         !VerifyTextureSubresourceU32(readback, texture.Get(), 0u, kSilentWord, "callback-free Copy")) {
         return CaseResult::Fail("Callback-free batch did not upload or changed PollCompleted callback count");
     }
-    return CaseResult::Pass("Rejected, partial and callback-free submissions; accepted texels match GPU readback");
+    // C01/R02 Signal failure injection. Fence completion is monotonic, so
+    // there is no out-of-order completion to observe: an orphan slot (fence
+    // value assigned, Signal failed after Execute) can only be passed by a
+    // later real Signal or by the Shutdown drain re-Signal. The phases below
+    // verify retention with several slots in flight and sequential crossing.
+    constexpr HRESULT kSignalFail = E_INVALIDARG;
+    using CopyArm = d3d12_internal::cmdlist3d::uma_internal::ArmCopyQueueSignalFailureForTest;
+
+    ComPtr<ID3D12Resource> textureA;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nativeDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&textureA)))) {
+        return CaseResult::Fail("Could not create the orphan-phase texture");
+    }
+    Uploader::CopyJob orphanJob = valid;
+    orphanJob.destTexture = textureA.Get();
+
+    // Phase A: gated orphan slot. The gate holds the Copy queue, so the
+    // crossing submit records its staging bytes while the orphan copy is
+    // still queued; a reused staging slice would corrupt the orphan texels.
+    constexpr uint32_t kOrphanWord = 0xA11CE001u;
+    constexpr uint32_t kCrossWord = 0xB11CE002u;
+    ComPtr<ID3D12Fence> copyGate;
+    if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copyGate))) ||
+        FAILED(uploader->GetCopyQueue()->Wait(copyGate.Get(), 1ull))) {
+        return CaseResult::Fail("Could not gate the Copy queue");
+    }
+    std::vector<UINT64> phaseACallbackFences;
+    phaseACallbackFences.reserve(4u);
+    const auto phaseACallback = [&](const Uploader::BatchCompletion& result) noexcept {
+        phaseACallbackFences.push_back(result.fenceValue);
+    };
+    std::fill(source.begin(), source.end(), kOrphanWord);
+    std::vector<HRESULT> signalResults;
+    UINT64 orphanFenceOut = 99ull;
+    CopyArm(1ull, kSignalFail);
+    const HRESULT orphanHr = uploader->SubmitCopyBatch(
+        std::span(&orphanJob, 1u), phaseACallback, &orphanFenceOut, &signalResults);
+    CopyArm(0ull, S_OK);
+    if (orphanHr != kSignalFail || orphanFenceOut != 0ull || signalResults.size() != 1u ||
+        signalResults[0] != S_OK || uploader->PollCompleted() != 0u || !phaseACallbackFences.empty()) {
+        return CaseResult::Fail("Copy Signal failure must propagate synchronously, publish no fence, and keep its slot in flight");
+    }
+    std::fill(source.begin(), source.end(), kCrossWord);
+    UINT64 crossFence = 0ull;
+    if (uploader->SubmitCopyBatch(std::span(&valid, 1u), phaseACallback, &crossFence, nullptr) != S_OK ||
+        crossFence == 0ull || uploader->PollCompleted() != 0u || !phaseACallbackFences.empty()) {
+        return CaseResult::Fail("Crossing Copy submit must succeed but stay gated behind the orphan");
+    }
+    if (FAILED(copyGate->Signal(1ull)) ||
+        FAILED(WaitForNativeFence(uploader->GetCopyFence(), crossFence, 15000u, nullptr, device)) ||
+        uploader->PollCompleted() != 1u || phaseACallbackFences.size() != 1u ||
+        phaseACallbackFences[0] != crossFence ||
+        uploader->PollCompleted() != 0u) {
+        return CaseResult::Fail("Later Signal must cross the orphan and retire only the crossing callback");
+    }
+    if (!VerifyTextureSubresourceU32(readback, textureA.Get(), 0u, kOrphanWord, "orphan Copy staging") ||
+        !VerifyTextureSubresourceU32(readback, texture.Get(), 0u, kCrossWord, "crossing Copy")) {
+        return CaseResult::Fail("Orphan staging bytes were overwritten or its executed copy was lost");
+    }
+
+    // Phase A-full: fill every Copy ring slot behind a fresh gate (the first
+    // fill is the orphan); the next submit must return E_PENDING in budget.
+    if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copyGate))) ||
+        FAILED(uploader->GetCopyQueue()->Wait(copyGate.Get(), 1ull))) {
+        return CaseResult::Fail("Could not re-gate the Copy queue for the ring fill");
+    }
+    std::vector<UINT64> ringCallbackFences;
+    ringCallbackFences.reserve(Uploader::kRingSize);
+    const auto ringCallback = [&](const Uploader::BatchCompletion& result) noexcept {
+        ringCallbackFences.push_back(result.fenceValue);
+    };
+    constexpr uint32_t kRingOrphanWord = 0xA11CE101u;
+    constexpr uint32_t kRingLastWord = 0xA11CE116u;
+    std::fill(source.begin(), source.end(), kRingOrphanWord);
+    UINT64 ringOrphanOut = 99ull;
+    CopyArm(1ull, kSignalFail);
+    const HRESULT ringOrphanHr = uploader->SubmitCopyBatch(
+        std::span(&orphanJob, 1u), ringCallback, &ringOrphanOut, nullptr);
+    CopyArm(0ull, S_OK);
+    if (ringOrphanHr != kSignalFail || ringOrphanOut != 0ull) {
+        return CaseResult::Fail("Ring-fill orphan submit must return the injected Signal failure");
+    }
+    UINT64 lastRingFence = 0ull;
+    for (size_t ringIndex = 1u; ringIndex < Uploader::kRingSize; ++ringIndex) {
+        std::fill(source.begin(), source.end(),
+            ringIndex + 1u == Uploader::kRingSize ? kRingLastWord : kCrossWord);
+        UINT64 fillFence = 0ull;
+        if (uploader->SubmitCopyBatch(std::span(&valid, 1u), ringCallback, &fillFence, nullptr) != S_OK ||
+            fillFence == 0ull) {
+            return CaseResult::Fail("Ring-fill Copy submit failed before the ring was full");
+        }
+        lastRingFence = fillFence;
+    }
+    const UINT64 ringBegin = GetTickCount64();
+    UINT64 rejectedFence = 99ull;
+    const HRESULT saturatedHr = uploader->SubmitCopyBatch(
+        std::span(&valid, 1u), ringCallback, &rejectedFence, nullptr);
+    const UINT64 ringElapsedMs = GetTickCount64() - ringBegin;
+    if (FAILED(copyGate->Signal(1ull))) {
+        return CaseResult::Fail("Could not release the Copy queue gate");
+    }
+    if (saturatedHr != E_PENDING || rejectedFence != 0ull || ringElapsedMs >= 5000ull) {
+        return CaseResult::Fail("Full Copy ring must return E_PENDING within its wait budget, without deadlock");
+    }
+    if (FAILED(WaitForNativeFence(uploader->GetCopyFence(), lastRingFence, 15000u, nullptr, device)) ||
+        uploader->PollCompleted() != Uploader::kRingSize - 1u ||
+        ringCallbackFences.size() != Uploader::kRingSize - 1u) {
+        return CaseResult::Fail("Drained Copy ring must retire every non-orphan callback exactly once");
+    }
+    for (size_t ringIndex = 1u; ringIndex < ringCallbackFences.size(); ++ringIndex) {
+        if (ringCallbackFences[ringIndex] <= ringCallbackFences[ringIndex - 1u]) {
+            return CaseResult::Fail("Copy callbacks must cross in monotonic fence order");
+        }
+    }
+    if (!VerifyTextureSubresourceU32(readback, textureA.Get(), 0u, kRingOrphanWord, "ring orphan Copy staging") ||
+        !VerifyTextureSubresourceU32(readback, texture.Get(), 0u, kRingLastWord, "last ring Copy")) {
+        return CaseResult::Fail("Ring orphan staging was overwritten by later fills or its copy was lost");
+    }
+
+    // Phase A-shutdown: Shutdown on a fresh uploader holding one orphan must
+    // re-Signal the orphan value and drain the executed copy without timing out.
+    const auto drainUploader = Uploader::Create(device);
+    if (!drainUploader) return CaseResult::Fail("Could not create the shutdown-drain Copy uploader");
+    std::fill(source.begin(), source.end(), kOrphanWord);
+    UINT64 drainOrphanOut = 99ull;
+    CopyArm(1ull, kSignalFail);
+    const HRESULT drainOrphanHr = drainUploader->SubmitCopyBatch(
+        std::span(&orphanJob, 1u), {}, &drainOrphanOut, nullptr);
+    CopyArm(0ull, S_OK);
+    if (drainOrphanHr != kSignalFail || drainOrphanOut != 0ull) {
+        return CaseResult::Fail("Shutdown-phase Copy orphan submit must return the injected Signal failure");
+    }
+    const UINT64 drainBegin = GetTickCount64();
+    drainUploader->Shutdown();
+    if (drainUploader->IsReady() || GetTickCount64() - drainBegin >= 10000ull ||
+        !VerifyTextureSubresourceU32(readback, textureA.Get(), 0u, kOrphanWord, "shutdown-drained Copy")) {
+        return CaseResult::Fail("Copy Shutdown must re-Signal the orphan value and drain its copy without timeout");
+    }
+
+    // Phase B: detile async ring of two. One orphan plus one crossing submit
+    // fill the ring behind a gate; the third submit must return E_PENDING.
+    using DetileUploader = pc_compat::Rdna2AsyncTextureUploader;
+    auto detileScarlettDesc = Texture2DDesc(129u, 129u, DXGI_FORMAT_R8_UNORM, 4u, 6u);
+    detileScarlettDesc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | 17u);
+    ScarlettTextureLayout detileLayout{};
+    if (FAILED(ComputeScarlettTextureLayout(detileScarlettDesc, detileLayout)) ||
+        detileLayout.totalSizeBytes == 0u) {
+        return CaseResult::Fail("Could not lay out the detile Signal-failure texture");
+    }
+    std::vector<std::byte> detileSource(detileLayout.totalSizeBytes);
+    uint32_t detileRng = 0x12345679u;
+    for (auto& byteValue : detileSource) {
+        detileRng ^= detileRng << 13;
+        detileRng ^= detileRng >> 17;
+        detileRng ^= detileRng << 5;
+        byteValue = static_cast<std::byte>(detileRng & 255u);
+    }
+    auto detileNativeDesc = detileScarlettDesc;
+    detileNativeDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    ComPtr<ID3D12Resource> detileTexture;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &detileNativeDesc,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(&detileTexture)))) {
+        return CaseResult::Fail("Could not create the detile Signal-failure texture");
+    }
+    DetileUploader::Options detileOptions{};
+    detileOptions.preferredQueueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    detileOptions.ringSize = 2u;
+    const auto detileUploader = DetileUploader::Create(device, detileOptions);
+    if (!detileUploader || !detileUploader->IsReady()) {
+        return CaseResult::Fail("Could not create the detile async uploader");
+    }
+    ComPtr<ID3D12Fence> detileGate;
+    if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&detileGate))) ||
+        FAILED(detileUploader->GetCommandQueue()->Wait(detileGate.Get(), 1ull))) {
+        return CaseResult::Fail("Could not gate the detile queue");
+    }
+    DetileUploader::TextureUploadJob detileJob{};
+    detileJob.destTexture = detileTexture.Get();
+    detileJob.scarlettDesc = &detileScarlettDesc;
+    detileJob.cpuSrc = detileSource.data();
+    detileJob.currentState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    detileJob.precomputedLayout = &detileLayout;
+    detileJob.minBytesThreshold = 0ull;
+    const auto detileJobs = std::span<const DetileUploader::TextureUploadJob>(&detileJob, 1u);
+    std::vector<UINT64> detileCallbackFences;
+    detileCallbackFences.reserve(4u);
+    const auto detileCallback = [&](const DetileUploader::BatchCompletion& result) noexcept {
+        detileCallbackFences.push_back(result.fenceValue);
+    };
+    const UINT64 detileExecutesBefore = detileUploader->SnapshotStats().executeCalls;
+    std::vector<HRESULT> detileResults;
+    UINT64 detileOrphanOut = 99ull;
+    pc_compat::ArmDetileQueueSignalFailureForTest(1ull, kSignalFail);
+    const HRESULT detileOrphanHr = detileUploader->SubmitBatch(
+        detileJobs, detileCallback, &detileOrphanOut, &detileResults);
+    pc_compat::ArmDetileQueueSignalFailureForTest(0ull, S_OK);
+    if (detileOrphanHr != kSignalFail || detileOrphanOut != 0ull || detileResults.size() != 1u ||
+        detileResults[0] != S_OK ||
+        detileUploader->SnapshotStats().executeCalls != detileExecutesBefore ||
+        detileUploader->PollCompleted() != 0u || !detileCallbackFences.empty()) {
+        return CaseResult::Fail("Detile Signal failure must propagate, publish no fence, and retain its slot");
+    }
+    UINT64 detileCrossFence = 0ull;
+    if (detileUploader->SubmitBatch(detileJobs, detileCallback, &detileCrossFence, nullptr) != S_OK ||
+        detileCrossFence == 0ull || detileUploader->PollCompleted() != 0u ||
+        !detileCallbackFences.empty()) {
+        return CaseResult::Fail("Crossing detile submit must succeed but stay gated behind the orphan");
+    }
+    const UINT64 detileBegin = GetTickCount64();
+    UINT64 detileRejectedFence = 99ull;
+    std::vector<HRESULT> detileRejectedResults;
+    const HRESULT detileSaturatedHr = detileUploader->SubmitBatch(
+        detileJobs, detileCallback, &detileRejectedFence, &detileRejectedResults);
+    const UINT64 detileElapsedMs = GetTickCount64() - detileBegin;
+    if (FAILED(detileGate->Signal(1ull))) {
+        return CaseResult::Fail("Could not release the detile queue gate");
+    }
+    if (detileSaturatedHr != E_PENDING || detileRejectedFence != 0ull ||
+        detileRejectedResults.size() != 1u || detileRejectedResults[0] != E_PENDING ||
+        detileElapsedMs >= 5000ull || detileUploader->SnapshotStats().ringStalls == 0u) {
+        return CaseResult::Fail("Full detile ring must return E_PENDING within its wait budget, without deadlock");
+    }
+    if (detileUploader->WaitForFence(detileCrossFence, 30000u) != S_OK ||
+        detileCallbackFences.size() != 1u || detileCallbackFences[0] != detileCrossFence) {
+        return CaseResult::Fail("Later detile Signal must cross the orphan and retire only the crossing callback");
+    }
+    UINT64 detileResumeFence = 0ull;
+    if (detileUploader->SubmitBatch(detileJobs, detileCallback, &detileResumeFence, nullptr) != S_OK ||
+        detileResumeFence <= detileCrossFence ||
+        detileUploader->WaitForFence(detileResumeFence, 30000u) != S_OK ||
+        detileCallbackFences.size() != 2u || detileCallbackFences[1] != detileResumeFence) {
+        return CaseResult::Fail("Detile ring must accept new work after the orphan slot retires");
+    }
+    detileUploader->Shutdown();
+
+    // Phase B-shutdown: detile Shutdown with a live orphan re-Signals and drains.
+    const auto detileDrainUploader = DetileUploader::Create(device, detileOptions);
+    if (!detileDrainUploader || !detileDrainUploader->IsReady()) {
+        return CaseResult::Fail("Could not create the shutdown-drain detile uploader");
+    }
+    UINT64 detileDrainOut = 99ull;
+    pc_compat::ArmDetileQueueSignalFailureForTest(1ull, kSignalFail);
+    const HRESULT detileDrainHr = detileDrainUploader->SubmitBatch(detileJobs, {}, &detileDrainOut, nullptr);
+    pc_compat::ArmDetileQueueSignalFailureForTest(0ull, S_OK);
+    if (detileDrainHr != kSignalFail || detileDrainOut != 0ull) {
+        return CaseResult::Fail("Detile shutdown-phase orphan submit must return the injected Signal failure");
+    }
+    const UINT64 detileDrainBegin = GetTickCount64();
+    detileDrainUploader->Shutdown();
+    if (GetTickCount64() - detileDrainBegin >= 10000ull) {
+        return CaseResult::Fail("Detile Shutdown must re-Signal the orphan value and drain without timeout");
+    }
+
+    // Phase D: srv_backing submit entries sharing one neutral-gray ring.
+    // CopyOverlappingTextureMips orphan, then a crossing copy; both
+    // destination mips must land and the untouched coarse mip must survive.
+    const auto srvResolver = pc_compat::ScarlettSrvBackingResolver::Create(device, nullptr);
+    if (!srvResolver) return CaseResult::Fail("Could not create the srv_backing resolver");
+    const auto srvSrcDesc = Texture2DDesc(16u, 16u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 1u);
+    const auto srvDstDesc = Texture2DDesc(64u, 64u, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, 1u);
+    ComPtr<ID3D12Resource> srvSrc, srvDstA, srvDstB;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &srvSrcDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&srvSrc))) ||
+        FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &srvDstDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&srvDstA))) ||
+        FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &srvDstDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&srvDstB)))) {
+        return CaseResult::Fail("Could not create the srv_backing overlap textures");
+    }
+    constexpr uint32_t kSrvMip2Word = 0xC0A20002u;
+    constexpr uint32_t kSrvMip3Word = 0xC0A20003u;
+    constexpr uint32_t kSrvCoarseWord = 0xC0A20001u;
+    if (!SeedTextureSubresourceU32(readback, srvSrc.Get(), 0u, kSrvMip2Word) ||
+        !SeedTextureSubresourceU32(readback, srvSrc.Get(), 1u, kSrvMip3Word) ||
+        !SeedTextureSubresourceU32(readback, srvDstA.Get(), 1u, kSrvCoarseWord)) {
+        return CaseResult::Fail("Could not seed the srv_backing overlap textures");
+    }
+    pc_compat::srv_backing::ArmSrvBackingSignalFailureForTest(1ull, kSignalFail);
+    const HRESULT srvOrphanHr = pc_compat::srv_backing::CopyOverlappingTextureMips(
+        *srvResolver, device, srvSrc.Get(), 2u, srvDstA.Get(), 0u, 4u, 1u, false);
+    pc_compat::srv_backing::ArmSrvBackingSignalFailureForTest(0ull, S_OK);
+    if (srvOrphanHr != kSignalFail) {
+        return CaseResult::Fail("srv_backing overlap Signal failure must propagate to the caller");
+    }
+    if (pc_compat::srv_backing::CopyOverlappingTextureMips(
+            *srvResolver, device, srvSrc.Get(), 2u, srvDstB.Get(), 0u, 4u, 1u, false) != S_OK) {
+        return CaseResult::Fail("Crossing srv_backing overlap copy must succeed");
+    }
+    pc_compat::srv_backing::WaitForNeutralGrayIdle(device);
+    if (!VerifyTextureSubresourceU32(readback, srvDstA.Get(), 2u, kSrvMip2Word, "srv orphan overlap mip 2") ||
+        !VerifyTextureSubresourceU32(readback, srvDstA.Get(), 3u, kSrvMip3Word, "srv orphan overlap mip 3") ||
+        !VerifyTextureSubresourceU32(readback, srvDstB.Get(), 2u, kSrvMip2Word, "srv crossing overlap mip 2") ||
+        !VerifyTextureSubresourceU32(readback, srvDstB.Get(), 3u, kSrvMip3Word, "srv crossing overlap mip 3") ||
+        !VerifyTextureSubresourceU32(readback, srvDstA.Get(), 1u, kSrvCoarseWord, "srv orphan coarse mip")) {
+        return CaseResult::Fail("srv_backing orphan copy was lost or reused its ring slot while in flight");
+    }
+    pc_compat::srv_backing::ReleaseNeutralGrayUploaderForOwner(srvResolver.get());
+
+    // Phase D-gray: UploadNeutralGrayTextureMips orphan on a fresh owner,
+    // drained by ReleaseNeutralGrayUploaderForOwner re-Signaling the value.
+    int srvOwnerToken = 0;
+    const auto srvGrayDesc = Texture2DDesc(32u, 32u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 1u);
+    ComPtr<ID3D12Resource> srvGray;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &srvGrayDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&srvGray)))) {
+        return CaseResult::Fail("Could not create the srv_backing gray texture");
+    }
+    pc_compat::srv_backing::ArmSrvBackingSignalFailureForTest(1ull, kSignalFail);
+    const HRESULT srvGrayHr = pc_compat::srv_backing::UploadNeutralGrayTextureMips(
+        &srvOwnerToken, device, srvGray.Get(), srvGrayDesc, 0u, 1u, DXGI_FORMAT_UNKNOWN);
+    pc_compat::srv_backing::ArmSrvBackingSignalFailureForTest(0ull, S_OK);
+    if (srvGrayHr != kSignalFail) {
+        return CaseResult::Fail("srv_backing gray upload Signal failure must propagate to the caller");
+    }
+    const UINT64 srvDrainBegin = GetTickCount64();
+    pc_compat::srv_backing::ReleaseNeutralGrayUploaderForOwner(&srvOwnerToken);
+    if (GetTickCount64() - srvDrainBegin >= 4000ull ||
+        !VerifyTextureSubresourceU32(readback, srvGray.Get(), 0u, 0x00808080u, "srv orphan gray upload")) {
+        return CaseResult::Fail("srv_backing owner release must re-Signal the orphan value and drain without timeout");
+    }
+
+    return CaseResult::Pass("Rejected, partial and callback-free submissions; accepted texels match GPU readback; Signal-failure orphan retention, full-ring E_PENDING and Shutdown drain verified");
 }
 
 } // namespace pc_compat::tests

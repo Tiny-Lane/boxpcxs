@@ -43,6 +43,12 @@ struct SubresourceDedupStats {
 SubresourceDedupStats SnapshotSubresourceDedupStats() noexcept;
 void InvalidateSubresourceDedupTexture(ID3D12Resource* tex) noexcept;
 
+// Test-only one-shot Signal failure injection for SubmitCopyBatch.
+// nthSignal is 1-based over submit-path Signals after arming; 0 disarms.
+// The armed call returns failureHr without issuing the real Signal. All
+// other submit Signals and the Shutdown drain re-Signal stay real.
+void ArmCopyQueueSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept;
+
 
 // Async Copy-Queue Texture Uploader:
 // - Owns a dedicated D3D12_COMMAND_LIST_TYPE_COPY queue, 16-slot command allocator/list ring,

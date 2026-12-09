@@ -158,6 +158,12 @@ private:
     std::shared_ptr<Rdna2DetileCs::SharedDevicePsoEntry> entry_;
 };
 
+// Test-only one-shot Signal failure injection for Rdna2AsyncTextureUploader::SubmitBatch.
+// nthSignal is 1-based over submit-path Signals after arming; 0 disarms.
+// The armed call returns failureHr without issuing the real Signal. All
+// other submit Signals and the Shutdown drain re-Signal stay real.
+void ArmDetileQueueSignalFailureForTest(UINT64 nthSignal, HRESULT failureHr) noexcept;
+
 class Rdna2AsyncTextureUploader final {
 public:
     static constexpr size_t kDefaultRingSize = 4u;
