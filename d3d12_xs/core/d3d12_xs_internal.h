@@ -1315,7 +1315,7 @@ struct ScarlettCommandList {
     ComPtr<ID3D12CommandAllocator> allocator;
     pc_compat::ScarlettGpuSharedMemory frameWrites;
     std::vector<ComPtr<ID3D12Resource>> frameMarkerUploads;
-    std::vector<std::pair<UINT64, UINT64>> deferredCompletionWrites;
+    std::vector<pc_compat::DeferredCompletionWrite> deferredCompletionWrites;
     // CPU scratch may be sampled by a later submission prologue. Keep it
     // alive through all segments and GPU retirement, not just wrapper Reset.
     class ScratchArenaLifetime final : public IUnknown {

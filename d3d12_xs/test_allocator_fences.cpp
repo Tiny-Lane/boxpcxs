@@ -984,6 +984,76 @@ bool TestDeferredPublicationAndPendingRetirement(
     return publicationOk && retirementOk;
 }
 
+bool TestOrderedMixedDeferredWrites(ID3D12Device* device,
+                                    pc_compat::ScarlettCommandSubmission& submission)
+{
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> visible;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            IID_PPV_ARGS(&list))) ||
+        FAILED(list->Close()) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&visible)))) {
+        return false;
+    }
+
+    constexpr UINT64 kWide = 0x1020304050607080ull;
+    constexpr UINT32 kNarrow = 0xAABBCCDDu;
+    constexpr UINT64 kReadback = 0xFEEDFACECAFEBEEFull;
+    UINT64 destination = 0;
+    const auto address = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(&destination));
+    const auto status = std::make_shared<std::atomic<HRESULT>>(S_OK);
+    IUnknown* keepAlive[]{allocator.Get()};
+    ID3D12CommandList* native[]{list.Get()};
+
+    const auto check = [&](UINT64 marker, bool narrowFirst, bool waitForCpuVisibility, bool failReadback) {
+        destination = 0;
+        status->store(S_OK, std::memory_order_release);
+        pc_compat::DeferredCompletionWrite writes[]{{address, kWide}, {address, kNarrow, true}};
+        if (narrowFirst) {
+            std::swap(writes[0], writes[1]);
+        }
+        pc_compat::DeferredCompletionOptions options{};
+        options.writes = writes;
+        options.publishWrite = +[](UINT64 addr, UINT64 value) noexcept {
+            std::memcpy(reinterpret_cast<void*>(static_cast<UINT_PTR>(addr)), &value, sizeof(value));
+            return true;
+        };
+        options.publishDword = +[](UINT64 addr, UINT32 value) noexcept {
+            std::memcpy(reinterpret_cast<void*>(static_cast<UINT_PTR>(addr)), &value, sizeof(value));
+            return true;
+        };
+        options.onGpuComplete = pc_compat::CompletionCallback::Create([&, failReadback](HRESULT hr) noexcept {
+            if (FAILED(hr)) return hr;
+            destination = kReadback;
+            return failReadback ? HRESULT_FROM_WIN32(ERROR_READ_FAULT) : S_OK;
+        });
+        options.publication = {visible, marker, status};
+        options.waitForCpuVisibility = waitForCpuVisibility;
+
+        const HRESULT hr = submission.ExecuteWithCompletion(1, native, std::move(options), nullptr, keepAlive);
+        if (!waitForCpuVisibility) {
+            pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure();
+        }
+        const HRESULT drained = submission.Drain();
+        if (failReadback) {
+            const HRESULT expected = HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+            return hr == expected && drained == S_OK && visible->GetCompletedValue() == marker - 1 &&
+                   status->load(std::memory_order_acquire) == expected && destination == kReadback;
+        }
+        const UINT64 expected = narrowFirst ? kWide : ((kWide & ~0xFFFFFFFFull) | kNarrow);
+        return hr == S_OK && drained == S_OK && visible->GetCompletedValue() == marker &&
+               status->load(std::memory_order_acquire) == S_OK && destination == expected;
+    };
+
+    const bool ok = check(1, false, false, false) && check(2, true, false, false) &&
+                    check(3, false, true, false) && check(4, true, true, false) &&
+                    check(5, false, true, true);
+    std::puts(ok ? "PASS: readback precedes ordered mixed-width writes and their publication fence"
+                 : "FAIL: mixed-width deferred write publication order");
+    return ok;
+}
+
 // Decomposed from TestAllocatorFencesAndDescriptorsSuite: DrainAllForDescriptorPoolPressure
 // releases keepAlive objects strictly outside LiveRegistry::mutex (anti-AB-BA deadlock) and
 // progressively reclaims gated batches until a contiguous descriptor slice fits.
@@ -1436,6 +1506,13 @@ int main(int argc, char** argv) {
          [&](const tr::CaseContext&) {
              return wrap(TestDeferredPublicationAndPendingRetirement(deviceFixture.Device(), sharedQueue.Get(), *submission),
                          "deferred publication or pending retirement failed");
+         }},
+        {"ordered_mixed_deferred_writes", "gpu", "submission,allocator_fences_and_descriptors",
+         tr::kDepGpu, true, true, false,
+         "Asynchronous and synchronous mixed-width deferred writes follow recording order after readback",
+         [&](const tr::CaseContext&) {
+             return wrap(TestOrderedMixedDeferredWrites(deviceFixture.Device(), *submission),
+                         "mixed-width readback / deferred writes / fence order failed");
          }},
         {"descriptor_pressure_drain_retirement", "gpu", "submission,descriptors,allocator_fences_and_descriptors",
          tr::kDepGpu, true, true, false,

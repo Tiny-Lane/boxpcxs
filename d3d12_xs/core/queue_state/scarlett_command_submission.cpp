@@ -518,6 +518,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         enqueueTurnCv_.notify_all();
     };
     InlineRetirement enqueueTurnGuard{releaseEnqueueTurn};
+    batch.publishDword = completion.publishDword;
     batch.onGpuComplete = std::move(completion.onGpuComplete);
     batch.publication = std::move(completion.publication);
     const std::size_t addedDeferredWrites = batch.deferredWrites.size();
@@ -811,6 +812,9 @@ HRESULT ScarlettCommandSubmission::AttachDeferredCompletion(UINT64 completionVal
                     if (completion.publishWrite) {
                         dst.publishWrite = completion.publishWrite;
                     }
+                    if (completion.publishDword) {
+                        dst.publishDword = completion.publishDword;
+                    }
                 }
                 if (completion.onGpuComplete) {
                     if (!dst.onGpuComplete) {
@@ -953,11 +957,11 @@ UINT64 ScarlettCommandSubmission::CancelDeferredWritesInRange(UINT64 startAddr, 
         pendingDeferredWriteCount_.load(std::memory_order_acquire) == 0ull) {
         return 0ull;
     }
-    auto overlaps = [startAddr, endAddr](UINT64 addr) noexcept -> bool {
-        if (addr > (std::numeric_limits<UINT64>::max)() - sizeof(UINT64)) {
+    auto overlaps = [startAddr, endAddr](UINT64 addr, UINT64 bytes) noexcept -> bool {
+        if (addr > (std::numeric_limits<UINT64>::max)() - bytes) {
             return addr < endAddr;
         }
-        return addr < endAddr && (addr + sizeof(UINT64)) > startAddr;
+        return addr < endAddr && (addr + bytes) > startAddr;
     };
     auto stripBatch = [&](Batch& b) noexcept -> UINT64 {
         if (b.deferredWrites.empty()) {
@@ -966,8 +970,8 @@ UINT64 ScarlettCommandSubmission::CancelDeferredWritesInRange(UINT64 startAddr, 
         const auto oldSize = b.deferredWrites.size();
         b.deferredWrites.erase(
             std::remove_if(b.deferredWrites.begin(), b.deferredWrites.end(),
-                           [&](const DeferredCompletionWrite64& w) noexcept {
-                               return overlaps(w.address);
+                           [&](const DeferredCompletionWrite& w) noexcept {
+                               return overlaps(w.address, w.isDword ? sizeof(UINT32) : sizeof(UINT64));
                            }),
             b.deferredWrites.end());
         return static_cast<UINT64>(oldSize - b.deferredWrites.size());
@@ -1255,7 +1259,7 @@ void ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(
     std::vector<QueueSnapshot> snapshots;
     std::vector<Batch> deferredBatches;
     do {
-        // Clear references and perform callbacks/releases outside reg.mutex.
+        // Release references outside reg.mutex. Completion work stays on its queue.
         // A keepAlive destructor can unregister another submission.
         snapshots.clear();
         bool harvested = false;
@@ -1275,20 +1279,19 @@ void ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(
                 snap.asyncState = instance->asyncRetire_;
                 std::lock_guard qlock(instance->mutex_);
                 if (!instance->pending_ || instance->pending_->empty()) continue;
-                const UINT64 next = instance->pending_->front().value;
+                const auto& front = instance->pending_->front();
+                // If the worker could not be started, do not spin on a completed
+                // fence. A regular queue drain can retry completion outside reg.mutex.
+                if (front.HasCompletionWork() &&
+                    (!snap.asyncState || !snap.asyncState->retireWorkerStarted.load(std::memory_order_acquire))) {
+                    continue;
+                }
+                const UINT64 next = front.value;
                 if (next != 0ull) {
                     snap.target = next;
                     snap.fence = instance->fence_;
                 }
             }
-        }
-        for (auto& batch : deferredBatches) {
-            if (batch.onGpuComplete) {
-                batch.completionStatus = batch.onGpuComplete.RunAndReset(batch.completionStatus);
-                GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.fetch_add(
-                    1ull, std::memory_order_relaxed);
-            }
-            batch.completionStatus = batch.publication.Complete(batch.completionStatus);
         }
         deferredBatches.clear();
         if (satisfied()) return;
@@ -1667,7 +1670,10 @@ void ScarlettCommandSubmission::PublishBatchDeferredWritesLocked(ScarlettCommand
         batch.publishWrite ? batch.publishWrite : &DefaultPublishDeferredWrite64;
     bool anyFailed = false;
     for (const auto& item : batch.deferredWrites) {
-        if (!publishFn(item.address, item.value)) {
+        const bool published = item.isDword
+            ? batch.publishDword && batch.publishDword(item.address, static_cast<UINT32>(item.value))
+            : publishFn(item.address, item.value);
+        if (!published) {
             anyFailed = true;
         }
     }
@@ -2095,6 +2101,7 @@ void ScarlettCommandSubmission::HarvestCompletedDeferredRelease(
         }
     }
     const std::size_t deferredBefore = outDeferredBatches.size();
+    bool needWakeWatcher = false;
     {
         std::lock_guard qlock(mutex_);
         const std::size_t pendingBefore = pending_ ? pending_->size() : 0u;
@@ -2105,16 +2112,17 @@ void ScarlettCommandSubmission::HarvestCompletedDeferredRelease(
         } catch (...) {
             return;
         }
-        static_cast<void>(CollectLocked(outDeferredBatches, /*checkDeviceRemoved=*/false));
-        static_cast<void>(SyncFenceWatcherLocked(/*isProactiveRetire=*/false));
+        // Completion can publish CPU readbacks into remappable backing and must run
+        // before any tail write. The global registry lock cannot span those callbacks.
+        // Keep the first such batch and its successors in FIFO order for the worker.
+        static_cast<void>(CollectLocked(outDeferredBatches, /*checkDeviceRemoved=*/false,
+            nullptr, nullptr, /*includeCompletionWork=*/false));
+        needWakeWatcher = SyncFenceWatcherLocked(/*isProactiveRetire=*/false);
         const std::size_t pendingAfter = pending_ ? pending_->size() : 0u;
         outHarvestedAny = pendingAfter < pendingBefore;
     }
-    // Preserve inline fallback publication while the owner is guaranteed
-    // live. The caller runs callbacks and releases COM outside reg.mutex.
-    for (std::size_t i = deferredBefore; i < outDeferredBatches.size(); ++i) {
-        std::lock_guard execLock(st->completionExecMutex);
-        PublishBatchDeferredWritesLocked(this, outDeferredBatches[i]);
+    if (needWakeWatcher) {
+        WakeFenceWatcher();
     }
 }
 
@@ -2475,7 +2483,7 @@ HRESULT ScarlettCommandSubmission::PrepareBatch(UINT count, ID3D12CommandList* c
                                                 std::span<IUnknown* const> keepAlive, Batch& batch,
                                                 bool listDevicesPrevalidated,
                                                 bool keepAliveAlreadyDeduplicated,
-                                                std::span<const DeferredCompletionWrite64> deferredWrites,
+                                                std::span<const DeferredCompletionWrite> deferredWrites,
                                                 DeferredCompletionPublishFn publishWrite,
                                                 std::span<IUnknown* const> transientLeases) const noexcept
 {
@@ -2656,7 +2664,8 @@ HRESULT ScarlettCommandSubmission::CollectLocked(
     std::vector<Batch>& inlineFallback,
     bool checkDeviceRemoved,
     SubmissionTimings* timings,
-    std::vector<Microsoft::WRL::ComPtr<IUnknown>>* immediateTransientLeases)
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>>* immediateTransientLeases,
+    bool includeCompletionWork)
 {
     // Handoff is nested in collection: account only the exclusive collection time.
     struct CollectTimer {
@@ -2694,8 +2703,11 @@ HRESULT ScarlettCommandSubmission::CollectLocked(
         inFlightLists_.clear();
         unmarkedExternalFences_ = 0u;
         if (pending_) {
+            const auto firstCompletion = includeCompletionWork ? pending_->end()
+                : std::find_if(pending_->begin(), pending_->end(),
+                    [](const Batch& batch) { return batch.HasCompletionWork(); });
             std::vector<Batch> retired;
-            MoveBatchesToRetired(*pending_, pending_->end(), retired, DXGI_ERROR_DEVICE_REMOVED);
+            MoveBatchesToRetired(*pending_, firstCompletion, retired, DXGI_ERROR_DEVICE_REMOVED);
             EnqueueRetiredInOrderLocked(
                 std::move(retired), inlineFallback, timings, immediateTransientLeases);
         }
@@ -2704,9 +2716,11 @@ HRESULT ScarlettCommandSubmission::CollectLocked(
     if (!pending_) {
         return S_OK;
     }
-    const auto firstPending = std::find_if(pending_->begin(), pending_->end(), [completed](const Batch& batch) {
-        return !batch.value || batch.value > completed;
-    });
+    const auto firstPending = std::find_if(pending_->begin(), pending_->end(),
+        [completed, includeCompletionWork](const Batch& batch) {
+            return !batch.value || batch.value > completed ||
+                   (!includeCompletionWork && batch.HasCompletionWork());
+        });
     std::vector<Batch> retired;
     if (!MoveBatchesToRetired(*pending_, firstPending, retired, S_OK)) {
         return E_OUTOFMEMORY;

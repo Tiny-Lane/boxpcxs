@@ -1121,6 +1121,19 @@ __declspec(noinline) bool TryPublishDeferredCompletionDword(UINT64 resolvedAddre
     }
 }
 
+bool PublishProfiledDeferredCompletionDword(UINT64 address, UINT32 value) noexcept
+{
+    LARGE_INTEGER begin{}, end{};
+    QueryPerformanceCounter(&begin);
+    const bool published = TryPublishDeferredCompletionDword(address, value);
+    QueryPerformanceCounter(&end);
+    if (end.QuadPart >= begin.QuadPart) {
+        NoteReadbackCompletionProfileTicks(0ull, 0ull,
+            static_cast<UINT64>(end.QuadPart - begin.QuadPart));
+    }
+    return published;
+}
+
 } // namespace
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::QueryInterface(ScarlettCommandQueue* self, REFIID iid, void** out)
@@ -1991,10 +2004,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 size_t keepAliveDedupUsed = 0u;
                 bool keepAliveDedupActive = false;
                 std::vector<pc_compat::ScarlettTimestampReadback*> timestamps;
-                std::vector<pc_compat::DeferredCompletionWrite64> deferredCompletionWrites;
+                std::vector<pc_compat::DeferredCompletionWrite> deferredCompletionWrites;
                 std::vector<pc_compat::PlacedBufferReadback> placedBufferReadbacks;
                 std::vector<ScarlettRecordedValueWrite> recordedValueWrites;
-                std::vector<ScarlettRecordedValueWrite> deferredWrites32;
                 std::vector<ID3D12Resource*> mappedTexWrites;
                 void BeginKeepAliveDedup()
                 {
@@ -2182,7 +2194,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     resetVec(deferredCompletionWrites, 512u);
                     resetVec(placedBufferReadbacks, 64u);
                     resetVec(recordedValueWrites, 256u);
-                    resetVec(deferredWrites32, 128u);
                     resetVec(mappedTexWrites, 64u);
                 }
             };
@@ -2200,7 +2211,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             auto& deferredCompletionWrites = tlExecScratch.deferredCompletionWrites;
             auto& placedBufferReadbacks = tlExecScratch.placedBufferReadbacks;
             auto& recordedValueWrites = tlExecScratch.recordedValueWrites;
-            auto& deferredWrites32 = tlExecScratch.deferredWrites32;
             native.clear();
             decayAfter.clear();
             tlExecScratch.BeginKeepAliveDedup();
@@ -2631,21 +2641,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                 }
                 if (!list->deferredCompletionWrites.empty()) {
-                    deferredCompletionWrites.reserve(
-                        deferredCompletionWrites.size() + list->deferredCompletionWrites.size());
-                    for (const auto& [addr, val] : list->deferredCompletionWrites) {
-                        deferredCompletionWrites.push_back(pc_compat::DeferredCompletionWrite64{addr, val});
-                    }
+                    deferredCompletionWrites.insert(deferredCompletionWrites.end(),
+                        list->deferredCompletionWrites.begin(), list->deferredCompletionWrites.end());
                 }
                 if (!listValueWrites.empty()) {
-                    const size_t beforeWrites = recordedValueWrites.size();
                     recordedValueWrites.insert(
                         recordedValueWrites.end(), listValueWrites.begin(), listValueWrites.end());
-                    for (size_t wi = beforeWrites; wi < recordedValueWrites.size(); ++wi) {
-                        if (recordedValueWrites[wi].needsDeferredPublish && !recordedValueWrites[wi].is64Bit) {
-                            deferredWrites32.push_back(recordedValueWrites[wi]);
-                        }
-                    }
                 }
             }
             if (phaseProfileEnabled && retainLoopStart != 0ull) {
@@ -2655,7 +2656,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
             }
             if (SUCCEEDED(result) && native.empty() &&
-                deferredCompletionWrites.empty() && deferredWrites32.empty() &&
+                deferredCompletionWrites.empty() &&
                 placedBufferReadbacks.empty() && recordedValueWrites.empty() && !slotMemory) {
                 // Every list in this submission was provably empty with zero side effects.
                 HRESULT removedCheck = S_OK;
@@ -3108,10 +3109,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const bool hasAnyAfterSnapshot =
                     hasRawArenaReadbacks || hasSelectiveUavAfter || hasMappedTexAfter;
                 const bool hasDeferredWrites = !deferredCompletionWrites.empty();
-                const bool hasDeferredWrites32 = !deferredWrites32.empty();
                 const bool hasPlacedReadbacks = !placedBufferReadbacks.empty();
                 const bool hasAsyncCompletionWork =
-                    hasDeferredWrites || hasDeferredWrites32 || hasPlacedReadbacks || predicatedCopies;
+                    hasDeferredWrites || hasPlacedReadbacks || predicatedCopies;
                 const UINT deferredWriteCount = static_cast<UINT>(deferredCompletionWrites.size());
                 const UINT64 firstDeferredAddr = hasDeferredWrites ? deferredCompletionWrites.front().address : 0ull;
                 const UINT64 firstDeferredVal = hasDeferredWrites ? deferredCompletionWrites.front().value : 0ull;
@@ -3241,8 +3241,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (!deferredCompletionWrites.empty()) {
                         completionOpts.writes = deferredCompletionWrites;
                         completionOpts.publishWrite = &TryPublishDeferredCompletionQword;
+                        completionOpts.publishDword = phaseProfileEnabled
+                            ? &PublishProfiledDeferredCompletionDword : &TryPublishDeferredCompletionDword;
                     }
-                    if (hasPlacedReadbacks || hasDeferredWrites32 || predicatedCopies) {
+                    if (hasPlacedReadbacks || predicatedCopies) {
                         // Publish placed-buffer readback bytes on GPU completion BEFORE
                         // any deferred completion marker in the same batch and BEFORE
                         // keepAlive COM references are released.
@@ -3287,14 +3289,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             }
                             readbackTargetSnapshots.push_back(snap);
                         }
-                        std::vector<ScarlettRecordedValueWrite> writes32ToPublish;
-                        writes32ToPublish.swap(deferredWrites32);
                         completionOpts.onGpuComplete = pc_compat::CompletionCallback::Create(
                             [readbacks = std::move(readbacksToPublish),
                              readbackSnapshots = std::move(readbackTargetSnapshots),
                              predicatedCopies,
                              writeEpochs = std::move(arenaWriteEpochs),
-                             writes32 = std::move(writes32ToPublish),
                              arenaDirectory = std::move(slotMemoryOwner),
                              profEnabled = phaseProfileEnabled](HRESULT status) noexcept -> HRESULT {
                                 if (predicatedCopies) {
@@ -3314,7 +3313,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 };
                                 UINT64 batchPubTicks = 0ull;
                                 UINT64 batchNotifyTicks = 0ull;
-                                UINT64 batchWrites32Ticks = 0ull;
                                 // Reuse one tight-range Map() per shared SmallReadbackStagingPool slab
                                 // that is referenced by >= 2 readbacks in this completion batch.
                                 // Holds raw non-owning pointers only (preserving IsComExclusivelyOwned
@@ -3544,24 +3542,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     if (FAILED(publishHr) && SUCCEEDED(status)) status = publishHr;
                                 }
                                 flushUmaNotify();
-                                if (FAILED(status)) {
-                                    if (profEnabled) {
-                                        NoteReadbackCompletionProfileTicks(batchPubTicks, batchNotifyTicks, 0ull);
-                                    }
-                                    return status;
-                                }
-                                const UINT64 w32Start = (profEnabled && !writes32.empty()) ? qpcNow() : 0ull;
-                                for (const auto& w32 : writes32) {
-                                    if (!TryPublishDeferredCompletionDword(
-                                        w32.resolvedAddress, static_cast<UINT32>(w32.value))) {
-                                        status = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
-                                    }
-                                }
                                 if (profEnabled) {
-                                    if (!writes32.empty()) {
-                                        batchWrites32Ticks = qpcNow() - w32Start;
-                                    }
-                                    NoteReadbackCompletionProfileTicks(batchPubTicks, batchNotifyTicks, batchWrites32Ticks);
+                                    NoteReadbackCompletionProfileTicks(batchPubTicks, batchNotifyTicks, 0ull);
                                 }
                                 MemoryBarrier();
                                 return status;

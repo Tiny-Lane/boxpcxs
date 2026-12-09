@@ -79,12 +79,17 @@ struct SubmissionTimings {
     uint64_t deferredCompletionTicks = 0;
 };
 
-struct DeferredCompletionWrite64 {
+struct DeferredCompletionWrite {
     UINT64 address = 0;
     UINT64 value = 0;
+    bool isDword = false;
+
+    bool operator==(const DeferredCompletionWrite&) const noexcept = default;
 };
 
+using DeferredCompletionWrite64 = DeferredCompletionWrite;
 using DeferredCompletionPublishFn = bool (*)(UINT64 address, UINT64 value) noexcept;
+using DeferredCompletionPublishDwordFn = bool (*)(UINT64 address, UINT32 value) noexcept;
 
 struct CompletionCallback {
     using InvokeFn = HRESULT (*)(void* state, HRESULT completionStatus) noexcept;
@@ -177,8 +182,9 @@ struct DeferredPublicationPoint {
 };
 
 struct DeferredCompletionOptions {
-    std::span<const DeferredCompletionWrite64> writes{};
+    std::span<const DeferredCompletionWrite> writes{};
     DeferredCompletionPublishFn publishWrite = nullptr;
+    DeferredCompletionPublishDwordFn publishDword = nullptr;
     CompletionCallback onGpuComplete{};
     DeferredPublicationPoint publication{};
     bool waitForCpuVisibility = false;
@@ -270,7 +276,7 @@ public:
                     std::span<IUnknown* const> transientLeases = {});
 
     // Submit translated lists with optional GPU-completion callbacks and deferred
-    // 64-bit writebacks. By default (waitForCpuVisibility == false), completion work
+    // ordered writebacks. By default (waitForCpuVisibility == false), completion work
     // runs asynchronously on the fence-completion worker in strict submission FIFO
     // order after the GPU reaches this batch's fence marker, while keepAlive COM
     // objects remain alive. Callers that require immediate CPU visibility before
@@ -291,7 +297,7 @@ public:
                                   SubmissionLayoutAdmission admission = {},
                                   std::span<IUnknown* const> transientLeases = {});
 
-    // Attaches deferred GPU-completion work (callbacks + 64-bit writebacks) to an
+    // Attaches deferred GPU-completion work (callbacks and ordered writebacks) to an
     // already-submitted batch identified by completionValue (for example after
     // ScarlettTimestampReadback::SubmitAndPublish called Execute()). Preserves strict
     // submission FIFO order and avoids blocking the CPU unless waitForCpuVisibility is set.
@@ -304,7 +310,7 @@ public:
 
     HRESULT Collect();
 
-    // Atomically cancels any queued deferred 64-bit completion writes whose
+    // Atomically cancels any queued deferred completion writes whose
     // [address, address + sizeof(UINT64)) overlaps [startAddr, endAddr) and
     // serializes against any in-progress background completion write. Call before
     // unmapping or recycling title memory ranges to uphold address lifetime safety.
@@ -438,8 +444,9 @@ private:
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> objects;
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> transientLeases;
         std::vector<std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts;
-        std::vector<DeferredCompletionWrite64> deferredWrites;
+        std::vector<DeferredCompletionWrite> deferredWrites;
         DeferredCompletionPublishFn publishWrite = nullptr;
+        DeferredCompletionPublishDwordFn publishDword = nullptr;
         CompletionCallback onGpuComplete;
         DeferredPublicationPoint publication;
 
@@ -518,7 +525,7 @@ private:
                          std::span<IUnknown* const> keepAlive, Batch& batch,
                          bool listDevicesPrevalidated,
                          bool keepAliveAlreadyDeduplicated,
-                         std::span<const DeferredCompletionWrite64> deferredWrites = {},
+                         std::span<const DeferredCompletionWrite> deferredWrites = {},
                          DeferredCompletionPublishFn publishWrite = nullptr,
                          std::span<IUnknown* const> transientLeases = {}) const noexcept;
     HRESULT EnsureFence();
@@ -532,7 +539,8 @@ private:
     HRESULT CollectLocked(std::vector<Batch>& inlineFallback,
                           bool checkDeviceRemoved = true,
                           SubmissionTimings* timings = nullptr,
-                          std::vector<Microsoft::WRL::ComPtr<IUnknown>>* immediateTransientLeases = nullptr);
+                          std::vector<Microsoft::WRL::ComPtr<IUnknown>>* immediateTransientLeases = nullptr,
+                          bool includeCompletionWork = true);
     HRESULT DrainLocked(std::unique_lock<std::mutex>& lock, std::vector<Batch>& inlineFallback,
                         DWORD timeout = INFINITE);
     std::deque<Batch>& Pending();

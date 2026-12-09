@@ -2363,9 +2363,15 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteFrameMarkerX(ScarlettCommandLis
             : (resolved != 0ull && (resolved % sizeof(UINT32)) == 0ull &&
                IsWritableCompletionQword(alignedQword));
         if (writable) {
-            needsDeferredPublish = true;
-            MarkListDirty(self, kDirtyFrameWrites);
-            hr = S_OK;
+            try {
+                // Append beside the qwords and internal completion markers in recording order.
+                self->deferredCompletionWrites.emplace_back(resolved, value, true);
+                needsDeferredPublish = true;
+                MarkListDirty(self, kDirtyFrameWrites);
+                hr = S_OK;
+            } catch (const std::bad_alloc&) {
+                hr = E_OUTOFMEMORY;
+            }
         } else {
             hr = E_INVALIDARG;
         }

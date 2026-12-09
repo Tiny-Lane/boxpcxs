@@ -2022,7 +2022,7 @@ bool TryRecordTranslatedComputeOptimized(
         execIn.mutatesRootConstants, anyUnscannedViewTable, hasUnresolvedTableUav);
     auto enqueueBvhCompletion = [&](IUnknown* ticket, UINT64 address) noexcept {
         if (ticket && address != 0ull && self->computeRecording.RetainExternalObject(ticket)) {
-            const auto marker = std::pair<UINT64, UINT64>{address, 1ull};
+            const pc_compat::DeferredCompletionWrite marker{address, 1ull};
             if (std::find(self->deferredCompletionWrites.begin(), self->deferredCompletionWrites.end(), marker) ==
                 self->deferredCompletionWrites.end()) {
                 try {
