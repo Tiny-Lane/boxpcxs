@@ -4,7 +4,6 @@
 #include "../scarlett_resource_bridge.h"
 #include "../hwrt/scarlett_hwrt.h"
 #include "../memory/scarlett_backing_budget.h"
-#include "uma/uma_buffer_refresh.h"
 #include "../../xg_xs/xg_xs_abi.h"
 
 #include <limits>
@@ -279,7 +278,6 @@ bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
 } // namespace
 
 void RegisterPrimaryDesktopDeviceForCrashForensics(ID3D12Device* device) noexcept;
-void UnregisterPrimaryDesktopDeviceForCrashForensics(ID3D12Device* device) noexcept;
 void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept;
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateFenceX(ScarlettDevice* self, UINT64 initial, D3D12_FENCE_FLAGS flags,
@@ -374,8 +372,6 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
     const ULONG remaining = self->refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
     if (remaining == 0u) {
         DrainOrderedAsyncSubmitLaneForGlobalSync();
-        UnregisterPrimaryDesktopDeviceForCrashForensics(self->desktop.Get());
-        pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ClearForDevice(self->desktop.Get());
         device_detail::DestroyDeviceFastState(self);
         if (self->vramBudget) {
             self->vramBudget->RegisterReclaimCallback(nullptr, nullptr);
@@ -402,7 +398,6 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
         if (self->rootSignatureCatalog) {
             self->rootSignatureCatalog->Clear();
         }
-        ForgetUmaBufferPrologueDevice(self->desktop.Get());
         delete self;
     }
     return remaining;

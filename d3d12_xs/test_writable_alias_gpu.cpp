@@ -1,5 +1,6 @@
 #include "core/d3d12_xs_internal.h"
 #include "core/cmdlist/cmdlist_core_internal.h"
+#include "core/device/device_internal.h"
 #include "core/queue_state/queue_state_internal.h"
 #include "core/uma/uma_buffer_refresh.h"
 #include "hwrt/scarlett_hwrt.h"
@@ -4367,6 +4368,73 @@ bool RunHwRtProjectedSlabResolveAndPostbuildGpuOracle(ID3D12Device& device) noex
     }
 }
 
+bool CreateScarlettSiblingDevices(ID3D12Device& device, ComPtr<IUnknown>& first, ComPtr<IUnknown>& second)
+{
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    const auto createFactory = Runtime().createDxgiFactory1;
+    CHECK(createFactory && SUCCEEDED(createFactory(IID_PPV_ARGS(&factory))) &&
+          SUCCEEDED(factory->EnumAdapterByLuid(device.GetAdapterLuid(), IID_PPV_ARGS(&adapter))));
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+    params.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+    auto create = [&](ComPtr<IUnknown>& wrapper) {
+        return D3D12XboxCreateDevice(adapter.Get(), &params, __uuidof(ID3D12Device11),
+            reinterpret_cast<void**>(wrapper.GetAddressOf()));
+    };
+    CHECK(SUCCEEDED(create(first)) && SUCCEEDED(create(second)) &&
+          first && second && first.Get() != second.Get());
+    auto* const firstScarlett = reinterpret_cast<ScarlettDevice*>(first.Get());
+    auto* const secondScarlett = reinterpret_cast<ScarlettDevice*>(second.Get());
+    ComPtr<IUnknown> fixtureIdentity, firstIdentity, secondIdentity;
+    CHECK(SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(&fixtureIdentity))) &&
+          SUCCEEDED(firstScarlett->desktop.As(&firstIdentity)) &&
+          SUCCEEDED(secondScarlett->desktop.As(&secondIdentity)) &&
+          fixtureIdentity.Get() == firstIdentity.Get() && firstIdentity.Get() == secondIdentity.Get() &&
+          firstScarlett->desktop.Get() == secondScarlett->desktop.Get());
+    return true;
+}
+
+bool RunSharedPsoCompilerGpuOracle(ID3D12Device& device)
+{
+    using namespace translated_shader_cache;
+    ComPtr<IUnknown> first, second;
+    CHECK(CreateScarlettSiblingDevices(device, first, second));
+    auto ensure = [](IUnknown* wrapper, std::shared_ptr<TranslatedPipelineLibrary>& library) {
+        auto* const scarlett = reinterpret_cast<ScarlettDevice*>(wrapper);
+        auto* const fastState = device_detail::GetOrCreateDeviceFastState(scarlett);
+        return fastState ? fastState->psoState->EnsureTranslatedCompiler(scarlett->desktop.Get(), &library) : nullptr;
+    };
+    std::shared_ptr<TranslatedPipelineLibrary> firstLibrary, secondLibrary;
+    const auto firstCompiler = ensure(first.Get(), firstLibrary);
+    const auto secondCompiler = ensure(second.Get(), secondLibrary);
+    CHECK(firstCompiler && firstCompiler == secondCompiler && firstLibrary && firstLibrary == secondLibrary);
+    CHECK(first.Reset() == 0u);
+
+    // Use the live compiler's native driver lane after its original wrapper
+    // retires. Retain the result in case the bounded submission wait expires.
+    auto built = std::make_shared<ComPtr<ID3D12PipelineState>>();
+    PsoBuildPhaseCallbacks phases{};
+    phases.compileAndStore = [native = ComPtr<ID3D12Device>(&device)](
+        TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+        ComPtr<ID3D12RootSignature> root;
+        return CreateOcclusionPipeline(*native.Get(), root, out) ? S_OK : E_FAIL;
+    };
+    phases.publish = [built](HRESULT hr, ComPtr<ID3D12PipelineState> pso, bool, bool) {
+        if (SUCCEEDED(hr)) {
+            *built = std::move(pso);
+        }
+    };
+    PsoBuildExecutionOptions opts{};
+    opts.waitTimeoutMs = 5000u;
+    CHECK(secondCompiler->SubmitPhased(L"shared_device_post_release_oracle", phases, opts) == S_OK && *built);
+    CHECK(second.Reset() == 0u &&
+          secondCompiler->SubmitPhased(L"shared_device_final_release_oracle", std::move(phases), opts) ==
+              HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS));
+    std::puts("PASS: shared native PSO compiler published a native PSO after sibling release and shut down on final release");
+    return true;
+}
+
 bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
     // 1. HWRT-2 RemapInstancesMain shader GPU check (T12).
     if (!RunHwRtRemapInstancesShaderGpuOracle(device)) {
@@ -4489,16 +4557,16 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
         using Info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION_DESC;
         using Header = D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER;
         constexpr UINT64 prefixBytes = sizeof(Header) + sizeof(UINT64);
-        struct ReleaseManager {
-            ID3D12Device* device;
-            ~ReleaseManager() { hwrt::ReleaseHwRtResourcesForDevice(device); }
-        } cleanup{&device};
-        hwrt::ReleaseHwRtResourcesForDevice(&device);
+        ComPtr<IUnknown> first, surviving;
+        CHECK(CreateScarlettSiblingDevices(device, first, surviving));
+        auto* const survivingScarlett = reinterpret_cast<ScarlettDevice*>(surviving.Get());
+        ID3D12Device& hwrtDevice = *survivingScarlett->desktop.Get();
+        hwrt::ReleaseHwRtResourcesForDevice(&hwrtDevice);
         PhysicalFixture physical; // only the command recording and empty registry are used.
-        FamilyFixture fixture{device, physical};
+        FamilyFixture fixture{hwrtDevice, physical};
         Queue writer, reader;
-        CHECK(writer.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
-              reader.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT));
+        CHECK(writer.Initialize(hwrtDevice, D3D12_COMMAND_LIST_TYPE_DIRECT) &&
+              reader.Initialize(hwrtDevice, D3D12_COMMAND_LIST_TYPE_DIRECT));
         const auto* const api = BoxPcXsHwRtQueryApiV1();
         CHECK(api && api->buildBatched2);
         alignas(256) std::array<std::byte, 512u> titleKeys{};
@@ -4508,7 +4576,7 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
         // existing build and readback still use the manager's real host TLAS.
         const auto ownerDesc = BufferDesc(256ull, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         ComPtr<ID3D12Resource> titleOwner;
-        CHECK(SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+        CHECK(SUCCEEDED(CreateBuffer(hwrtDevice, D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, ownerDesc, titleOwner)));
         auto scarlettOwnerDesc = ownerDesc;
         scarlettOwnerDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
@@ -4533,7 +4601,7 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
         };
         auto wait = [&](Queue& q, UINT64 value) {
             const auto fence = q.submission->ReferenceCompletionFence();
-            CHECK(fence && S_OK == WaitForFenceProgress(fence.Get(), value, 5000u, &device) &&
+            CHECK(fence && S_OK == WaitForFenceProgress(fence.Get(), value, 5000u, &hwrtDevice) &&
                   SUCCEEDED(q.submission->Wait(value)) && SUCCEEDED(q.submission->Collect()));
             return true;
         };
@@ -4543,10 +4611,10 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
             D3D12_GPU_VIRTUAL_ADDRESS host = 0ull;
             const UINT64 copy = measure ? sizeof(Info) : prefixBytes;
             CHECK(bytes >= copy && SUCCEEDED(r.list->desktop.As(&native)) &&
-                  hwrt::ResolveTlasForShaderBind(&device, tlasTitle, r.list->computeRecording, host) && host &&
-                  SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                  hwrt::ResolveTlasForShaderBind(&hwrtDevice, tlasTitle, r.list->computeRecording, host) && host &&
+                  SUCCEEDED(CreateBuffer(hwrtDevice, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         BufferDesc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), output)) &&
-                  SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                  SUCCEEDED(CreateBuffer(hwrtDevice, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
                         BufferDesc(copy), rb)) &&
                   r.list->computeRecording.RetainExternalObject(output.Get()) &&
                   r.list->computeRecording.RetainExternalObject(rb.Get()));
@@ -4619,6 +4687,16 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
 
         UINT64 bytesA = 0ull, bytesB = 0ull, bytesC = 0ull, pA = 0ull, pB = 0ull, pC = 0ull;
         CHECK(build(1u, bytesA) && serializeNow(bytesA, pA));
+
+        auto bindForSurvivor = [&](UINT64& host) {
+            scarlett_compute::ComputeCommandRecording recording;
+            return hwrt::ResolveTlasForShaderBind(survivingScarlett->desktop.Get(), tlasTitle, recording, host);
+        };
+        UINT64 beforeRelease = 0ull, afterRelease = 0ull, retainedBlas = 0ull;
+        CHECK(bindForSurvivor(beforeRelease) && beforeRelease && first.Reset() == 0u &&
+              bindForSurvivor(afterRelease) && afterRelease == beforeRelease &&
+              serializeNow(bytesA, retainedBlas) && retainedBlas == pA);
+
         const auto oneSlice = hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes;
         CHECK(oneSlice != 0ull);
         Recording delayed;
@@ -4630,7 +4708,7 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
 
         GpuGate gate;
         UINT64 delayedPoint = 0ull, observed = 0ull;
-        CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate.fence))) &&
+        CHECK(SUCCEEDED(hwrtDevice.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate.fence))) &&
               SUCCEEDED(reader.native->Wait(gate.fence.Get(), 1ull)) && submit(delayed, reader, delayedPoint));
         hwrt::NotifyHwRtFramePresented(120ull);
         CHECK(reader.submission->ReferenceCompletionFence()->GetCompletedValue() < delayedPoint &&
@@ -4671,6 +4749,8 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
         CHECK(afterRevoke.memory.ownersSampled &&
               afterRevoke.memory.activeAsEntries == 0ull && afterRevoke.deferredBlasPending == 0ull);
         std::puts("PASS: HWRT full metadata invalidation revoked every title AS binding");
+        CHECK(afterRevoke.initOk && surviving.Reset() == 0u && !hwrt::SnapshotHwRtTelemetry().initOk);
+        std::puts("PASS: TLAS and serialized BLAS survived a sibling Scarlett device release; final release retired HWRT");
     } else {
         std::puts("SKIP: delayed TLAS slice test requires enabled DXR tier 1.1");
     }
@@ -4828,6 +4908,13 @@ bool RunResourceProxyAndShadowPoolGpuOracle(ID3D12Device& device) noexcept {
     std::puts("PASS: atomic EnsureNative proxy ownership & UnalignedRawShadowCache detach-recycle verified");
     return true;
 }
+
+constexpr MappedTextureReadbackHub::SourceStateResolver kReadbackCommonSource{
+    nullptr,
+    [](const void*, ID3D12Resource*, D3D12_RESOURCE_STATES& state) noexcept {
+        state = D3D12_RESOURCE_STATE_COMMON;
+        return true;
+    }};
 
 bool RunMappedTextureReadbackOracle(ID3D12Device& device)
 {
@@ -6935,6 +7022,8 @@ std::vector<CaseSpec> BuildCaseRegistry()
         }});
     cases.push_back(makeGpu("hwrt-gpu", "T12 HWRT RemapInstances/ProjectedSlab GPU & P1-M4 AS/Card/SparsePositions",
         [](ID3D12Device& dev) { return RunHwRtGpuOracle(dev); }));
+    cases.push_back(makeGpu("shared-pso-compiler-gpu", "Native compiler lifetime across sibling Scarlett devices",
+        [](ID3D12Device& dev) { return RunSharedPsoCompilerGpuOracle(dev); }));
     cases.push_back(makeGpu("proxy-shadow-pool-gpu", "Atomic EnsureNative proxy ownership & UnalignedRawShadowCache recycle",
         [](ID3D12Device& dev) { return RunResourceProxyAndShadowPoolGpuOracle(dev); }));
     cases.push_back(makeGpu("mapped-tex-readback", "MappedTextureReadbackHub GPU readback & Forget lifecycle",

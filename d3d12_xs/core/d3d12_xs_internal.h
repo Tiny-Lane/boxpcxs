@@ -2163,6 +2163,31 @@ bool EnsureHeapRegisteredWithPageDirectory(
     pc_compat::ScarlettDescriptorBridge* descriptors,
     ID3D12DescriptorHeap* visibleHeap) noexcept;
 
+namespace device_detail {
+
+struct NativeDevicePsoState;
+
+// One lease per Scarlett wrapper (or wrapper under construction). Several
+// wrappers can share caches when D3D12 returns the same native COM identity.
+class NativeDeviceCacheLease final {
+public:
+    NativeDeviceCacheLease() noexcept = default;
+    NativeDeviceCacheLease(NativeDeviceCacheLease&& other) noexcept;
+    ~NativeDeviceCacheLease();
+
+    NativeDeviceCacheLease(const NativeDeviceCacheLease&) = delete;
+    NativeDeviceCacheLease& operator=(const NativeDeviceCacheLease&) = delete;
+
+    HRESULT Acquire(ComPtr<ID3D12Device>& device) noexcept;
+    void Reset() noexcept;
+    std::shared_ptr<NativeDevicePsoState> GetPsoState() const;
+
+private:
+    IUnknown* identity_ = nullptr;
+};
+
+} // namespace device_detail
+
 // Scarlett 0x00020004 uses the ID3D12Device11 GUID with a different vtable ABI.
 // In particular, the heap and allocation queries put the result buffer first.
 struct ScarlettDevice {
@@ -2180,6 +2205,8 @@ struct ScarlettDevice {
     UINT8 gdkxOutOfLineFlags{0x1u};
     UINT8 gdkxReservedPad[63]{};
     ComPtr<ID3D12Device> desktop;
+    // Destroy after the wrapper's members and before releasing desktop.
+    device_detail::NativeDeviceCacheLease nativeCacheLease;
     std::shared_ptr<pc_compat::ScarlettFrameTiming> frameTiming;
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
     std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;

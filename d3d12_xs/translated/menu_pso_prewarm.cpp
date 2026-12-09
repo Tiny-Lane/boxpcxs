@@ -99,10 +99,13 @@ bool ShouldSweepAllComputePackEntries(bool warmLibrary) noexcept
 }
 
 struct MenuPrewarmCoordinator::Impl {
+    // Arm and Disarm hold this across joining the old monitor. The monitor
+    // and feeder notifications use only mutex, so they can finish the join.
+    std::mutex transitionMutex;
     mutable std::mutex mutex;
     std::condition_variable cv;
 
-    const void* armedDevice = nullptr;
+    const void* armedOwner = nullptr;
     MenuPrewarmOptions options{};
     std::shared_ptr<AsyncPsoCompiler> compiler;
     ProgressReaderFn progressReader;
@@ -127,6 +130,8 @@ struct MenuPrewarmCoordinator::Impl {
 
     MenuPrewarmSnapshot cachedSnapshot{};
     std::jthread monitorThread;
+
+    void DisarmWhileLocked(const void* sessionOwner) noexcept;
 
     [[nodiscard]] MenuPrewarmSnapshot BuildSnapshotLocked(
         const MenuPrewarmRawProgress& raw,
@@ -387,14 +392,17 @@ MenuPrewarmCoordinator& MenuPrewarmCoordinator::Global() noexcept
 }
 
 bool MenuPrewarmCoordinator::Arm(
-    const void* deviceTag,
+    const void* sessionOwner,
     const MenuPrewarmOptions& options,
     std::shared_ptr<AsyncPsoCompiler> compiler,
     ProgressReaderFn progressReader,
     EndOfHoldFn onEndOfHold) noexcept
-try
 {
-    Disarm(nullptr);
+    if (!sessionOwner) {
+        return false;
+    }
+    const std::lock_guard transition(impl_->transitionMutex);
+    impl_->DisarmWhileLocked(nullptr);
 
     MenuPrewarmRawProgress base{};
     if (progressReader) {
@@ -406,7 +414,7 @@ try
     }
 
     const std::lock_guard lock(impl_->mutex);
-    impl_->armedDevice = deviceTag;
+    impl_->armedOwner = sessionOwner;
     impl_->options = options;
     impl_->compiler = std::move(compiler);
     impl_->progressReader = std::move(progressReader);
@@ -446,22 +454,25 @@ try
     impl_->stateAtomic.store(static_cast<uint8_t>(MenuPrewarmState::Armed), std::memory_order_release);
     impl_->cachedSnapshot.state = MenuPrewarmState::Armed;
     impl_->cachedSnapshot.releaseReason = MenuPrewarmReleaseReason::None;
-    impl_->monitorThread = std::jthread([impl = impl_.get()](std::stop_token stop) {
-        impl->RunMonitor(stop);
-    });
+    try {
+        impl_->monitorThread = std::jthread([impl = impl_.get()](std::stop_token stop) {
+            impl->RunMonitor(stop);
+        });
+    } catch (...) {
+        impl_->stateAtomic.store(static_cast<uint8_t>(MenuPrewarmState::Disabled), std::memory_order_release);
+        impl_->cachedSnapshot.state = MenuPrewarmState::Disabled;
+        return false;
+    }
     return true;
 }
-catch (...) {
-    impl_->holdingInput.store(false, std::memory_order_release);
-    impl_->showBanner.store(false, std::memory_order_release);
-    impl_->stateAtomic.store(static_cast<uint8_t>(MenuPrewarmState::Disabled), std::memory_order_release);
-    return false;
-}
 
-void MenuPrewarmCoordinator::NotifyFeederFinished(bool isGraphics) noexcept
+void MenuPrewarmCoordinator::NotifyFeederFinished(const void* sessionOwner, bool isGraphics) noexcept
 {
     {
         const std::lock_guard lock(impl_->mutex);
+        if (!sessionOwner || impl_->armedOwner != sessionOwner) {
+            return;
+        }
         if (isGraphics) {
             impl_->graphicsFeederDone = true;
         } else {
@@ -500,26 +511,26 @@ void MenuPrewarmCoordinator::RequestUserSkip() noexcept
     }
 }
 
-void MenuPrewarmCoordinator::Disarm(const void* deviceTag) noexcept
+void MenuPrewarmCoordinator::Impl::DisarmWhileLocked(const void* sessionOwner) noexcept
 {
     std::jthread toJoin;
     std::shared_ptr<AsyncPsoCompiler> compilerToUnboost;
     {
-        const std::lock_guard lock(impl_->mutex);
-        if (deviceTag != nullptr && impl_->armedDevice != deviceTag) {
+        const std::lock_guard lock(mutex);
+        if (sessionOwner != nullptr && armedOwner != sessionOwner) {
             return;
         }
-        impl_->teardownRequested.store(true, std::memory_order_release);
-        impl_->holdingInput.store(false, std::memory_order_release);
-        impl_->showBanner.store(false, std::memory_order_release);
-        if (impl_->boostActive) {
-            impl_->boostActive = false;
-            compilerToUnboost = impl_->compiler;
+        teardownRequested.store(true, std::memory_order_release);
+        holdingInput.store(false, std::memory_order_release);
+        showBanner.store(false, std::memory_order_release);
+        if (boostActive) {
+            boostActive = false;
+            compilerToUnboost = compiler;
         }
-        toJoin = std::move(impl_->monitorThread);
-        impl_->armedDevice = nullptr;
+        toJoin = std::move(monitorThread);
+        armedOwner = nullptr;
     }
-    impl_->cv.notify_all();
+    cv.notify_all();
     if (toJoin.joinable()) {
         toJoin.request_stop();
         toJoin.join();
@@ -528,11 +539,17 @@ void MenuPrewarmCoordinator::Disarm(const void* deviceTag) noexcept
         compilerToUnboost->SetMenuPrewarmBoost(false);
     }
     {
-        const std::lock_guard lock(impl_->mutex);
-        impl_->compiler.reset();
-        impl_->progressReader = nullptr;
-        impl_->onEndOfHold = nullptr;
+        const std::lock_guard lock(mutex);
+        compiler.reset();
+        progressReader = nullptr;
+        onEndOfHold = nullptr;
     }
+}
+
+void MenuPrewarmCoordinator::Disarm(const void* sessionOwner) noexcept
+{
+    const std::lock_guard transition(impl_->transitionMutex);
+    impl_->DisarmWhileLocked(sessionOwner);
 }
 
 bool MenuPrewarmCoordinator::IsHoldingInput() const noexcept

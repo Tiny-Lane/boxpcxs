@@ -27,7 +27,32 @@ struct RootSigFastRecord {
     std::array<uint8_t, 32> sha256{};
 };
 
+// Lazy compute handles are interned per native device. The library, compiler,
+// graphics materializer and both prewarm feeders must live as long as that key.
+struct NativeDevicePsoState {
+    ~NativeDevicePsoState();
+
+    const std::shared_ptr<pc_compat::translated_gfx::LazyGraphicsPsoMaterializer> lazyGfxMaterializer =
+        std::make_shared<pc_compat::translated_gfx::LazyGraphicsPsoMaterializer>();
+
+    std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> EnsureTranslatedCompiler(
+        ID3D12Device* desktop,
+        std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary>* outLib = nullptr) noexcept;
+    void UnregisterGraphicsIdleTrimHook(const void* tag) noexcept;
+    void Shutdown() noexcept;
+
+private:
+    std::mutex translatedCompilerMutex;
+    std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> translatedLib;
+    std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> asyncPsoCompiler;
+    ID3D12Device* translatedCompilerDevice = nullptr;
+    bool translatedCompilerInitAttempted = false;
+};
+
 struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
+    explicit DeviceFastState(std::shared_ptr<NativeDevicePsoState> nativePso)
+        : psoState(std::move(nativePso)) {}
+
     static constexpr size_t kFormatCacheSize = 256u;
     static constexpr size_t kMaxRootSigEntries = 4096u;
     static constexpr size_t kMaxSingleCpuMirrorBytes = 16u * 1024u * 1024u;
@@ -46,13 +71,7 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     mutable std::shared_mutex rootSigMutex;
     std::unordered_map<const void*, std::shared_ptr<const RootSigFastRecord>> rootSigCache;
 
-    std::mutex translatedCompilerMutex;
-    std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> translatedLib;
-    std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> asyncPsoCompiler;
-    std::shared_ptr<pc_compat::translated_gfx::LazyGraphicsPsoMaterializer> lazyGfxMaterializer =
-        std::make_shared<pc_compat::translated_gfx::LazyGraphicsPsoMaterializer>();
-    ID3D12Device* translatedCompilerDevice = nullptr;
-    bool translatedCompilerInitAttempted = false;
+    const std::shared_ptr<NativeDevicePsoState> psoState;
 
     std::mutex indirectClampMutex;
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
@@ -74,10 +93,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     bool QueryDepthBoundsTestSupportedCached(ID3D12Device* desktop) noexcept;
     bool QueryIndependentStencilMasksSupportedCached(ID3D12Device* desktop) noexcept;
     bool QueryMeshShaderSupportedCached(ID3D12Device* desktop) noexcept;
-
-    std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> EnsureTranslatedCompiler(
-        ID3D12Device* desktop,
-        std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary>* outLib = nullptr) noexcept;
 
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> EnsureIndirectClampPass(ID3D12Device* desktop) noexcept;
 

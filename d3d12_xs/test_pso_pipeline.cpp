@@ -4513,8 +4513,8 @@ bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vec
             mockProg.computeCompiled = 1u;
             mockProg.computeCached = 1u;
         }
-        coord.NotifyFeederFinished(false);
-        coord.NotifyFeederFinished(true);
+        coord.NotifyFeederFinished(device, false);
+        coord.NotifyFeederFinished(device, true);
         if (!waitUntil([&] {
                 return !coord.IsHoldingInput() &&
                     coord.Snapshot().state == MenuPrewarmState::Released &&
@@ -4708,6 +4708,81 @@ bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vec
     }
 
     coord.Disarm();
+    // Hold the old monitor in its reader while Disarm joins it. A new Arm
+    // cannot publish mutable session state until that join completes.
+    {
+        int oldOwner = 0, newOwner = 0;
+        std::atomic<unsigned> oldReads{0u};
+        std::atomic<bool> oldReaderBlocked{false}, unblockOldReader{false};
+        std::atomic<bool> armEntering{false}, armFinished{false}, newOutstanding{true};
+        MenuPrewarmOptions opts{};
+        opts.mode = pc_compat::MenuPrewarmMode::On;
+        opts.settleMs = 0ull;
+        opts.pollIntervalMs = 5ull;
+        if (!coord.Arm(&oldOwner, opts, compiler, [&] {
+                MenuPrewarmRawProgress progress{};
+                progress.computeOutstanding = 1;
+                if (++oldReads >= 3u) {
+                    oldReaderBlocked.store(true, std::memory_order_release);
+                    (void)waitUntil([&] { return unblockOldReader.load(std::memory_order_acquire); }, 5000u);
+                }
+                return progress;
+            }) || !waitUntil([&] {
+                return oldReaderBlocked.load(std::memory_order_acquire) && coord.IsHoldingInput();
+            }, 2000u)) {
+            unblockOldReader.store(true, std::memory_order_release);
+            coord.Disarm();
+            std::fprintf(stderr, "FAIL: old menu prewarm monitor did not reach the teardown gate\n");
+            return false;
+        }
+        std::jthread disarm([&] { coord.Disarm(&oldOwner); });
+        const bool retiring = waitUntil([&] { return !coord.IsHoldingInput(); }, 2000u);
+        bool newArmed = false;
+        std::jthread rearm([&] {
+            armEntering.store(true, std::memory_order_release);
+            newArmed = coord.Arm(&newOwner, opts, compiler, [&] {
+                MenuPrewarmRawProgress progress{};
+                progress.graphicsOutstanding = newOutstanding.load(std::memory_order_acquire) ? 1u : 0u;
+                return progress;
+            });
+            armFinished.store(true, std::memory_order_release);
+        });
+        const bool entering = waitUntil([&] { return armEntering.load(std::memory_order_acquire); }, 1000u);
+        const bool armedEarly = waitUntil([&] { return armFinished.load(std::memory_order_acquire); }, 60u);
+        unblockOldReader.store(true, std::memory_order_release);
+        disarm.join();
+        rearm.join();
+        if (!retiring || !entering || armedEarly || !newArmed ||
+            !waitUntil([&] { return coord.IsHoldingInput(); }, 2000u)) {
+            coord.Disarm();
+            std::fprintf(stderr, "FAIL: a racing Arm did not survive the previous monitor teardown\n");
+            return false;
+        }
+
+        // Old feeder completions cannot release the replacement session.
+        coord.Disarm(&oldOwner);
+        coord.NotifyFeederFinished(&oldOwner, false);
+        coord.NotifyFeederFinished(&oldOwner, true);
+        newOutstanding.store(false, std::memory_order_release);
+        if (!waitUntil([&] {
+                const auto snap = coord.Snapshot();
+                return snap.graphicsOutstanding == 0u;
+            }, 2000u) || !coord.IsHoldingInput()) {
+            coord.Disarm();
+            std::fprintf(stderr, "FAIL: stale menu prewarm owner released the current session\n");
+            return false;
+        }
+        coord.NotifyFeederFinished(&newOwner, false);
+        coord.NotifyFeederFinished(&newOwner, true);
+        const bool drained = waitUntil([&] {
+            return coord.Snapshot().releaseReason == MenuPrewarmReleaseReason::Drained;
+        }, 2000u);
+        coord.Disarm();
+        if (!drained) {
+            std::fprintf(stderr, "FAIL: current menu prewarm owner's feeders did not release the session\n");
+            return false;
+        }
+    }
     (void)compiler->Shutdown();
     return true;
 }

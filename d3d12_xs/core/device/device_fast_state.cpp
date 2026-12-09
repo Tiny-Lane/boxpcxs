@@ -1,6 +1,7 @@
 #include "device_internal.h"
 #include "device_resource_pools_cleanup.h"
 #include "../translated_gfx/translated_gfx_internal.h"
+#include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_native_root_cbv.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../memory/scarlett_write_watch_journal.h"
@@ -13,6 +14,7 @@
 #include "../../translated/translated_depth_plane_blit.h"
 #include "../../translated/translated_root_signature_cache.h"
 
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 
@@ -20,6 +22,7 @@ namespace pc_compat::d3d12_internal {
 
 void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexcept;
 void NoteSrvSlotInvalidatedShared(SIZE_T destination) noexcept;
+void UnregisterPrimaryDesktopDeviceForCrashForensics(ID3D12Device* device) noexcept;
 
 namespace cmdlist3d::uma_internal {
 void ReleaseCmdListStagingPoolsForDevice(ID3D12Device* device) noexcept;
@@ -68,6 +71,41 @@ DeviceFastStateRegistry& GetDeviceFastStateRegistry() noexcept
 {
     static DeviceFastStateRegistry* s_reg = new DeviceFastStateRegistry();
     return *s_reg;
+}
+
+struct NativeDeviceCacheRegistry {
+    struct Entry {
+        ComPtr<ID3D12Device> device;
+        std::shared_ptr<NativeDevicePsoState> psoState;
+        size_t owners = 0u;
+        DWORD retiringThread = 0u;
+    };
+
+    std::mutex mutex;
+    std::condition_variable retired;
+    std::unordered_map<IUnknown*, Entry> entries;
+};
+
+NativeDeviceCacheRegistry& GetNativeDeviceCacheRegistry()
+{
+    static auto* registry = new NativeDeviceCacheRegistry();
+    return *registry;
+}
+
+void ReleaseNativeDeviceCaches(ID3D12Device* device) noexcept
+{
+    UnregisterPrimaryDesktopDeviceForCrashForensics(device);
+    pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ClearForDevice(device);
+    ReleaseDeviceResourcePoolsForDevice(device);
+    pc_compat::srv_backing::UmaUploadRecyclePool::Instance().ReleaseForDevice(device);
+    translated_gfx_detail::ReleaseTranslatedIndirectCachesForDevice(device);
+    cmdlist3d::uma_internal::ReleaseCmdListStagingPoolsForDevice(device);
+    pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(device);
+    InvalidateNativeRootCbvBlocksForDevice(device);
+    pc_compat::ScarlettDepthPlaneBlitPass::ReleaseForDevice(device);
+    pc_compat::translated_shader_cache::ReleaseDeviceTranslationCaches(device);
+    pc_compat::hwrt::ReleaseHwRtResourcesForDevice(device);
+    ForgetUmaBufferPrologueDevice(device);
 }
 
 using pc_compat::view_reconcile_detail::ResolveConcreteViewSliceCount;
@@ -359,7 +397,7 @@ bool DeviceFastState::QueryMeshShaderSupportedCached(ID3D12Device* desktop) noex
     });
 }
 
-std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> DeviceFastState::EnsureTranslatedCompiler(
+std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> NativeDevicePsoState::EnsureTranslatedCompiler(
     ID3D12Device* desktop,
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary>* outLib) noexcept
 {
@@ -403,7 +441,7 @@ std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> DeviceFast
                     lazyGfxMaterializer;
                 const bool menuPrewarmArmed =
                     pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global().Arm(
-                        desktop,
+                        this,
                         menuOpts,
                         asyncPsoCompiler,
                         []() noexcept -> pc_compat::translated_shader_cache::MenuPrewarmRawProgress {
@@ -455,9 +493,9 @@ std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> DeviceFast
                     pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
                         .StartKnownComputePrewarm(
                             desktop, pack, translatedLib, asyncPsoCompiler, computeRejectMask,
-                            []() noexcept {
+                            [this]() noexcept {
                                 pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global()
-                                    .NotifyFeederFinished(/*isGraphics=*/false);
+                                    .NotifyFeederFinished(this, /*isGraphics=*/false);
                             },
                             sweepAllCompute);
                 }
@@ -465,9 +503,9 @@ std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> DeviceFast
                     lazyGfxMaterializer->StartKnownPrewarm(
                         desktop, pack, translatedLib, asyncPsoCompiler,
                         /*blobWarmMode=*/menuPrewarmArmed,
-                        []() noexcept {
+                        [this]() noexcept {
                             pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global()
-                                .NotifyFeederFinished(/*isGraphics=*/true);
+                                .NotifyFeederFinished(this, /*isGraphics=*/true);
                         });
                 }
                 const auto poolTel = asyncPsoCompiler->WorkerPoolTelemetry();
@@ -638,6 +676,56 @@ void DeviceFastState::ReleaseCpuStagingMirror(void* ptr, size_t bytes) noexcept
     }
 }
 
+NativeDevicePsoState::~NativeDevicePsoState()
+{
+    Shutdown();
+}
+
+void NativeDevicePsoState::UnregisterGraphicsIdleTrimHook(const void* tag) noexcept
+{
+    std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> library;
+    {
+        const std::lock_guard lock(translatedCompilerMutex);
+        library = translatedLib;
+    }
+    if (library) {
+        library->UnregisterIdleTrimHook(tag);
+    }
+}
+
+void NativeDevicePsoState::Shutdown() noexcept
+{
+    std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> compilerToStop;
+    std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> libToSave;
+    ID3D12Device* compilerDeviceToStop = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(translatedCompilerMutex);
+        compilerToStop = std::move(asyncPsoCompiler);
+        libToSave = std::move(translatedLib);
+        compilerDeviceToStop = translatedCompilerDevice;
+        translatedCompilerDevice = nullptr;
+    }
+    if (!compilerToStop && !libToSave) {
+        return;
+    }
+    if (compilerDeviceToStop) {
+        pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global()
+            .Disarm(this);
+        pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
+            .StopKnownComputePrewarm(compilerDeviceToStop);
+    }
+    if (lazyGfxMaterializer) lazyGfxMaterializer->StopKnownPrewarm();
+    if (compilerToStop) {
+        (void)compilerToStop->Shutdown();
+    } else if (libToSave) {
+        (void)libToSave->SaveIfDirty(true);
+    }
+    pc_compat::translated_shader_cache::ClearPrimaryPsoTelemetryIf(libToSave, compilerToStop);
+    if (lazyGfxMaterializer) {
+        lazyGfxMaterializer->ClearTemplateCache();
+    }
+}
+
 void DeviceFastState::Shutdown() noexcept
 {
     detilePsoWarmup.Shutdown();
@@ -656,32 +744,6 @@ void DeviceFastState::Shutdown() noexcept
             VirtualFree(ptr, 0u, MEM_RELEASE);
         }
     }
-    std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> compilerToStop;
-    std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> libToSave;
-    ID3D12Device* compilerDeviceToStop = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(translatedCompilerMutex);
-        compilerToStop = std::move(asyncPsoCompiler);
-        libToSave = std::move(translatedLib);
-        compilerDeviceToStop = translatedCompilerDevice;
-        translatedCompilerDevice = nullptr;
-    }
-    if (compilerDeviceToStop) {
-        pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global()
-            .Disarm(compilerDeviceToStop);
-        pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
-            .StopKnownComputePrewarm(compilerDeviceToStop);
-    }
-    if (lazyGfxMaterializer) lazyGfxMaterializer->StopKnownPrewarm();
-    if (compilerToStop) {
-        (void)compilerToStop->Shutdown();
-    } else if (libToSave) {
-        (void)libToSave->SaveIfDirty(true);
-    }
-    pc_compat::translated_shader_cache::ClearPrimaryPsoTelemetryIf(libToSave, compilerToStop);
-    if (lazyGfxMaterializer) {
-        lazyGfxMaterializer->ClearTemplateCache();
-    }
     {
         std::lock_guard<std::mutex> lock(indirectClampMutex);
         indirectClampPass.reset();
@@ -696,6 +758,111 @@ void DeviceFastState::Shutdown() noexcept
         pc_compat::ScarlettTranslatedPageDirectory::ClearPrimaryInstanceIf(pageDirToStop);
         pageDirToStop->Shutdown();
     }
+}
+
+NativeDeviceCacheLease::NativeDeviceCacheLease(NativeDeviceCacheLease&& other) noexcept
+    : identity_(std::exchange(other.identity_, nullptr))
+{
+}
+
+NativeDeviceCacheLease::~NativeDeviceCacheLease()
+{
+    Reset();
+}
+
+HRESULT NativeDeviceCacheLease::Acquire(ComPtr<ID3D12Device>& device) noexcept
+try
+{
+    if (!device || identity_) {
+        return E_INVALIDARG;
+    }
+    ComPtr<IUnknown> identity;
+    const HRESULT hr = device.As(&identity);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    auto deviceRef = device;
+    ID3D12Device* sharedDevice = nullptr;
+    auto& registry = GetNativeDeviceCacheRegistry();
+    {
+        std::unique_lock lock(registry.mutex);
+        for (;;) {
+            auto [it, inserted] = registry.entries.try_emplace(identity.Get());
+            auto& entry = it->second;
+            if (inserted) {
+                entry.device = std::move(deviceRef);
+            }
+            if (entry.retiringThread == 0u) {
+                ++entry.owners;
+                sharedDevice = entry.device.Get();
+                identity_ = identity.Get();
+                break;
+            }
+            // A cache destructor can reenter on this thread. It cannot
+            // wait on its own teardown or publish into the retiring session.
+            if (entry.retiringThread == ::GetCurrentThreadId()) {
+                return HRESULT_FROM_WIN32(ERROR_BUSY);
+            }
+            registry.retired.wait(lock);
+        }
+    }
+    // Existing caches use the raw ID3D12Device interface address as their key.
+    // The registered lease keeps this pointer live after unlocking the registry.
+    if (device.Get() != sharedDevice) {
+        device = sharedDevice;
+    }
+    return S_OK;
+}
+catch (const std::bad_alloc&)
+{
+    return E_OUTOFMEMORY;
+}
+
+std::shared_ptr<NativeDevicePsoState> NativeDeviceCacheLease::GetPsoState() const
+{
+    if (!identity_) {
+        return std::make_shared<NativeDevicePsoState>();
+    }
+    auto& registry = GetNativeDeviceCacheRegistry();
+    const std::lock_guard lock(registry.mutex);
+    auto& state = registry.entries.at(identity_).psoState;
+    if (!state) {
+        state = std::make_shared<NativeDevicePsoState>();
+    }
+    return state;
+}
+
+void NativeDeviceCacheLease::Reset() noexcept
+{
+    IUnknown* const identity = std::exchange(identity_, nullptr);
+    if (!identity) {
+        return;
+    }
+    auto& registry = GetNativeDeviceCacheRegistry();
+    ComPtr<ID3D12Device> device;
+    std::shared_ptr<NativeDevicePsoState> psoState;
+    {
+        std::lock_guard lock(registry.mutex);
+        auto& entry = registry.entries.at(identity);
+        if (--entry.owners != 0u) {
+            return;
+        }
+        entry.retiringThread = ::GetCurrentThreadId();
+        device = std::move(entry.device);
+        psoState = std::move(entry.psoState);
+    }
+    // Teardown can release COM objects and join workers. Keep only the retiring
+    // identity in the registry so same-device creation waits outside teardown.
+    if (psoState) {
+        psoState->Shutdown();
+    }
+    ReleaseNativeDeviceCaches(device.Get());
+    {
+        std::lock_guard lock(registry.mutex);
+        registry.entries.erase(identity);
+    }
+    registry.retired.notify_all();
 }
 
 // Caller must hold a live reference to self (true for all COM device methods).
@@ -713,7 +880,7 @@ std::shared_ptr<DeviceFastState> GetOrCreateDeviceFastStateShared(const Scarlett
         }
     }
     try {
-        auto created = std::make_shared<DeviceFastState>();
+        auto created = std::make_shared<DeviceFastState>(self->nativeCacheLease.GetPsoState());
         std::shared_ptr<DeviceFastState> resolved;
         {
             std::unique_lock<std::shared_mutex> lock(reg.mutex);
@@ -764,19 +931,8 @@ void DestroyDeviceFastState(const ScarlettDevice* self) noexcept
         }
     }
     if (removed) {
+        removed->psoState->UnregisterGraphicsIdleTrimHook(self->pipelineRegistry.get());
         removed->Shutdown();
-    }
-    if (self->desktop) {
-        ID3D12Device* const desktopDevice = self->desktop.Get();
-        pc_compat::d3d12_internal::ReleaseDeviceResourcePoolsForDevice(desktopDevice);
-        pc_compat::srv_backing::UmaUploadRecyclePool::Instance().ReleaseForDevice(desktopDevice);
-        pc_compat::d3d12_internal::translated_gfx_detail::ReleaseTranslatedIndirectCachesForDevice(desktopDevice);
-        pc_compat::d3d12_internal::cmdlist3d::uma_internal::ReleaseCmdListStagingPoolsForDevice(desktopDevice);
-        pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(desktopDevice);
-        pc_compat::d3d12_internal::InvalidateNativeRootCbvBlocksForDevice(desktopDevice);
-        pc_compat::ScarlettDepthPlaneBlitPass::ReleaseForDevice(desktopDevice);
-        pc_compat::translated_shader_cache::ReleaseDeviceTranslationCaches(desktopDevice);
-        pc_compat::hwrt::ReleaseHwRtResourcesForDevice(desktopDevice);
     }
 }
 

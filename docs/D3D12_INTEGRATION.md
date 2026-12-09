@@ -142,6 +142,13 @@ and is invoked after the telemetry exit flush.
 
 ## Pipeline creation
 
+Scarlett wrappers with the same native COM identity share the PSO compiler,
+pipeline library, graphics materializer, prewarm feeders, and HWRT caches.
+Releasing one wrapper leaves its siblings' native cache state usable. The
+last wrapper drains the shared state before a new owner can take over the
+same native identity. Menu prewarm completion notifications carry the
+session owner so an old feeder cannot update a newly armed session.
+
 Graphics and compute pipeline creation use desktop-compatible bytecode or a
 matching PCSH translation. A deferred translation retains the title PSO identity
 and its compile request. The recorder starts graphics compilation when a PSO

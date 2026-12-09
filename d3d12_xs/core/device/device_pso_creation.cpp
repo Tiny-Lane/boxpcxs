@@ -515,7 +515,7 @@ try
     }
     device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> lib;
-    auto compiler = fast ? fast->EnsureTranslatedCompiler(self->desktop.Get(), &lib) : nullptr;
+    auto compiler = fast ? fast->psoState->EnsureTranslatedCompiler(self->desktop.Get(), &lib) : nullptr;
     if (!compiler || !lib) {
         return S_FALSE;
     }
@@ -876,7 +876,7 @@ try
     }
 
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> lib;
-    auto compiler = fast ? fast->EnsureTranslatedCompiler(self->desktop.Get(), &lib) : nullptr;
+    auto compiler = fast ? fast->psoState->EnsureTranslatedCompiler(self->desktop.Get(), &lib) : nullptr;
     if (!compiler || !lib) {
         pack.NoteGfxSchedRejectPrep();
         return DXGI_ERROR_UNSUPPORTED;
@@ -939,7 +939,7 @@ try
     const auto& slot = binding->translatedOverlay.Slot();
     slot->SetScreenPassPriority(pc_compat::translated_gfx::IsScreenPassPriorityDesc(
         constSpec->isMesh, constSpec->inputElements.size(), constSpec->desc));
-    const auto materializer = fast ? fast->lazyGfxMaterializer : nullptr;
+    const auto materializer = fast ? fast->psoState->lazyGfxMaterializer : nullptr;
 
     if (materializer) {
         const auto makeVariantFactory = [&](auto invoke) {

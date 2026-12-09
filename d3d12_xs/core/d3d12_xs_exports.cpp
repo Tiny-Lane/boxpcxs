@@ -1268,6 +1268,11 @@ HRESULT CreateXboxDevice(
 
     if (normalizedParams.Version == D3D12XBOX_SCARLETT_CREATE_VERSION &&
         IsEqualIID(riid, __uuidof(ID3D12Device11))) {
+        device_detail::NativeDeviceCacheLease nativeCacheLease;
+        const HRESULT leaseHr = nativeCacheLease.Acquire(desktopDevice);
+        if (FAILED(leaseHr)) {
+            return leaseHr;
+        }
         std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> resourceRegistry;
         std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
         std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
@@ -1300,7 +1305,7 @@ HRESULT CreateXboxDevice(
                             desktopDevice.Get(), pack, std::filesystem::path(hostWarmManifest))
                         : E_INVALIDARG);
                 primedStaticSamplerRoots.clear();
-                pc_compat::translated_shader_cache::ReleaseDeviceTranslationCaches(desktopDevice.Get());
+                nativeCacheLease.Reset();
                 desktopDevice.Reset();
                 ExitProcess(SUCCEEDED(warmHr) ? 0u : 1u);
             }
@@ -1465,6 +1470,7 @@ HRESULT CreateXboxDevice(
             pc_compat::d3d12_internal::GetScarlettDeviceVTable(),
             0u, 1u, 0ull, 0x1u, {},
             std::move(desktopDevice),
+            std::move(nativeCacheLease),
             std::make_shared<pc_compat::ScarlettFrameTiming>(pc_compat::SelectScarlettFrameTimingMode()),
             std::move(descriptors), std::move(pipelineRegistry),
             std::move(computeRegistry), std::move(rootSignatureCatalog),
@@ -1547,7 +1553,7 @@ HRESULT CreateXboxDevice(
         // Bink2 logos, and menus well before entering 3D gameplay.
         if (pc_compat::translated_shader_cache::PackCache::DefaultInstance().IsLoaded()) {
             if (auto* fastState = device_detail::GetOrCreateDeviceFastState(view)) {
-                (void)fastState->EnsureTranslatedCompiler(view->desktop.Get(), nullptr);
+                (void)fastState->psoState->EnsureTranslatedCompiler(view->desktop.Get(), nullptr);
             }
         }
         *ppvDevice = view;

@@ -151,17 +151,17 @@ public:
 
     [[nodiscard]] static MenuPrewarmCoordinator& Global() noexcept;
 
-    // Arms menu prewarm for a device session. Stops any prior session cleanly.
+    // Arms menu prewarm for a compiler session. Stops any prior session cleanly.
     // Returns true if menu prewarm is active (Armed/Holding), false if disabled/skipped.
     bool Arm(
-        const void* deviceTag,
+        const void* sessionOwner,
         const MenuPrewarmOptions& options,
         std::shared_ptr<AsyncPsoCompiler> compiler,
         ProgressReaderFn progressReader,
         EndOfHoldFn onEndOfHold = {}) noexcept;
 
-    // Marks the compute or graphics feeder thread as finished enumerating targets.
-    void NotifyFeederFinished(bool isGraphics) noexcept;
+    // Marks the active session's compute or graphics feeder as finished.
+    void NotifyFeederFinished(const void* sessionOwner, bool isGraphics) noexcept;
 
     // Called from PresentX on every frame. Lock-free fast path when inactive or non-3D.
     // Entering 3D immediately releases any active hold as an unconditional failsafe.
@@ -170,9 +170,9 @@ public:
     // Triggered by user skip hotkey (Ctrl+Shift+S) or F1 control panel button.
     void RequestUserSkip() noexcept;
 
-    // Cleanly releases and joins the monitor thread during device teardown.
+    // Cleanly releases and joins the matching monitor thread during teardown.
     // Pass nullptr to disarm unconditionally (e.g. unit test cleanup).
-    void Disarm(const void* deviceTag = nullptr) noexcept;
+    void Disarm(const void* sessionOwner = nullptr) noexcept;
 
     // Lock-free hot query for GameInput.dll (exported via BoxPcXsIsMenuPrewarmHoldingInputV1).
     [[nodiscard]] bool IsHoldingInput() const noexcept;
