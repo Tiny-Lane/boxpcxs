@@ -687,9 +687,19 @@ ScarlettPresenter::ResolvedPlaneRects ScarlettPresenter::ResolvePresentRects(
         resolvePlaneDst(planes[1].destinationRect, res.dstRect1);
     }
     if (bbW && bbH && clientWidth && clientHeight) {
+        // PC_COMPAT_D3D12_STRETCH=1 disables aspect compensation entirely.
+        static const bool stretchDisabled = []() noexcept {
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_STRETCH", value, 2) == 1u &&
+                value[0] == L'1';
+        }();
         const UINT64 canvas = static_cast<UINT64>(bbW) * clientHeight;
         const UINT64 client = static_cast<UINT64>(clientWidth) * bbH;
-        if (canvas != client) {
+        // Sub-1% aspect differences are per-pixel sizing noise; only larger
+        // mismatches earn a compensated viewport with cleared borders.
+        const UINT64 aspectDiff = canvas > client ? canvas - client : client - canvas;
+        const UINT64 aspectMax = canvas > client ? canvas : client;
+        if (!stretchDisabled && aspectDiff != 0u && aspectDiff * 100u >= aspectMax) {
             // The HWND swapchain stretches the whole backbuffer to its client
             // area. Pre-compensate both planes together, preserving GDKX
             // destination rectangles within the same logical canvas.

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -22,14 +23,36 @@ namespace pc_compat {
 
 namespace scarlett_present_detail {
 
-inline constexpr float kFallbackSdrWhiteNits = 200.0f;
+inline constexpr float kFallbackSdrWhiteNits = 150.0f;
 inline constexpr float kScRgbReferenceNits = 80.0f;
+
+// Paper-white fallback used when display probing cannot identify a usable
+// SDR white level. PC_COMPAT_HDR_PAPER_WHITE (nits, clamped to 80..500)
+// overrides the fallback for applications that want a fixed reference
+// independent of the Windows HDR calibration slider.
+[[nodiscard]] inline float ConfiguredPaperWhiteNits() noexcept
+{
+    static const float configured = []() noexcept {
+        wchar_t buffer[16]{};
+        const DWORD length = GetEnvironmentVariableW(L"PC_COMPAT_HDR_PAPER_WHITE", buffer, 16);
+        if (length == 0u || length >= 16u) {
+            return kFallbackSdrWhiteNits;
+        }
+        const long parsed = std::wcstol(buffer, nullptr, 10);
+        if (parsed <= 0) {
+            return kFallbackSdrWhiteNits;
+        }
+        return static_cast<float>(std::clamp<long>(parsed, 80, 500));
+    }();
+    return configured;
+}
 
 // DISPLAYCONFIG_SDR_WHITE_LEVEL uses thousandths of 80 nits. Zero is not a
 // usable white reference and would be a divisor in composition.
-[[nodiscard]] constexpr float SdrWhiteNitsFromDisplayConfig(UINT level) noexcept
+[[nodiscard]] inline float SdrWhiteNitsFromDisplayConfig(UINT level) noexcept
 {
-    return level ? static_cast<float>(level) / 1000.0f * kScRgbReferenceNits : kFallbackSdrWhiteNits;
+    return level ? static_cast<float>(level) / 1000.0f * kScRgbReferenceNits
+                 : ConfiguredPaperWhiteNits();
 }
 
 [[nodiscard]] constexpr bool IsHdrSwapchainColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace) noexcept
@@ -44,9 +67,9 @@ struct PresentOutputColor {
     float sdrWhiteNits = kFallbackSdrWhiteNits;
 };
 
-[[nodiscard]] constexpr float PresentCompositionWhiteNits(bool hdrActive, PresentOutputColor output) noexcept
+[[nodiscard]] inline float PresentCompositionWhiteNits(bool hdrActive, PresentOutputColor output) noexcept
 {
-    return hdrActive ? output.sdrWhiteNits : kFallbackSdrWhiteNits;
+    return hdrActive && output.known ? output.sdrWhiteNits : ConfiguredPaperWhiteNits();
 }
 
 struct PresentOutputColorCache {
