@@ -164,7 +164,7 @@
 
 ### R138 —— 普通 Resource 保活去重
 
-**实施状态（本批，部分）：** RetainResource 与 RetainTransferResourceUnique 已改为完整唯一检查；其余直接追加点（uma_buffer_refresh_tables 等）尚未全部迁移，保留为残余。RetainTransferResourceDedup 已由最近16项收窄改为完整唯一检查，compute texture views 的直接 push_back 已迁移至该助手。
+**实施状态（本批，部分）：** RetainResource 与 RetainTransferResourceUnique 已改为完整唯一检查；其余直接追加点（uma_buffer_refresh_tables 等）尚未全部迁移，保留为残余。RetainTransferResourceDedup 与 RetainCopyResources 已由最近16项收窄改为完整唯一检查，compute texture views 与 GBuffer/pass-probe 捕获的直接追加已迁移至该助手。
 
 `core/translated_gfx/translated_gfx_caches.cpp:1840–1855` RetainResource 只检查最近 16 项，较早已持有的同一 resource 可重复追加；`core/d3d12_xs_cmdlist_translated_gfx.cpp` 的 root binding、indexed view、directory、attachment、index buffer，`translated_gfx_indirect.cpp:426–448,639,748` 皆有正式调用。`core/uma/uma_buffer_refresh_state.cpp:2274`、`cmdlist_barriers_queries.cpp:130` 等也直接追加 transferResources；`cmdlist_barriers_queries.cpp:930,1008` 和 gfx 事务仍使用 vector size checkpoint。Submission 末端已做 KeepAlive 去重，但重复引用在 recording 阶段仍产生。
 
@@ -224,6 +224,9 @@
 - NEW-7：宽高比补偿新增相对差小于 1% 时全幅的容差，并支持 PC_COMPAT_D3D12_STRETCH=1 整体退出补偿。
 - NEW-8：HDR 纸面白回退值改为 150，并支持 PC_COMPAT_HDR_PAPER_WHITE（80..500 钳制）独立于系统滑块配置；探测成功时仍跟随系统 SDR 白电平。
 - C04 残余：srv_backing_decode 的 TrimIdle 全重置与 EnsureOwner 设备切换路径已检查 FlushAndWaitCpu 返回值，等待失败时跳过强制修剪/空堆回收。
+- NEW-5：片段退休的 6 帧/2000ms 时间宽限旧路径已删除（常量、RestingPiece 字段与三处登记参数一并移除），归还仅由 copy fence、描述符清除序号、consumer fence 与 upload 引用四项在途条件决定。
+- API-06：Bundle 经队列直接提交的生产拒绝补齐回归子场景（scarlett_command_objects），断言队列依赖失败且 fence 不完成。
+- Demo Present 对照：uma-tex-tiled -Present 在清理分支与主线 DLL 上同为 descriptor_errors=236 失败，为既有问题，非本批引入；P09 本身仍以该模式外的独立 Present oracle 为验收条件。
 
 ## 5. 尚需保留的历史专项验证边界
 
