@@ -1126,8 +1126,12 @@ bool ExecuteClampedIndirectChunks(
     bool allowBatchOpen,
     const uint8_t* meshSha,
     ExecuteChunkFn&& executeChunk,
-    IndirectSkipBucket& outFailureBucket) noexcept
+    IndirectSkipBucket& outFailureBucket,
+    bool& outHasRecordedChunk) noexcept
 {
+    // A chunk is recorded only after its dispatch succeeds. If a later chunk
+    // fails, the caller poisons the list so recorded chunks do not execute.
+    outHasRecordedChunk = false;
     UINT64 remaining = totalRecords64;
     UINT64 chunkRecordBase = 0ull;
     while (remaining > 0ull) {
@@ -1167,6 +1171,7 @@ bool ExecuteClampedIndirectChunks(
                 appendedClamp, sampleMesh, outFailureBucket)) {
             return false;
         }
+        outHasRecordedChunk = true;
         remaining -= chunkCount;
         chunkRecordBase += chunkCount;
     }
@@ -1611,6 +1616,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         const bool allowBatchOpen = allInputsGpuImmutableUpload || !computeAccess.opaqueBufferUavAccess;
 
         IndirectSkipBucket computeFailBucket = IndirectSkipBucket::ExecFail;
+        bool computeHasRecordedChunk = false;
         const bool computeOk = ExecuteClampedIndirectChunks(
             *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchOpen, nullptr,
             [&](UINT chunkCount, UINT64, UINT64 chunkArgBytes, UINT64 clampedOffset,
@@ -1642,8 +1648,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 }
                 return true;
             },
-            computeFailBucket);
-        if (!computeOk) return skipIndirect(computeFailBucket);
+            computeFailBucket, computeHasRecordedChunk);
+        if (!computeOk) return skipIndirect(computeFailBucket, computeHasRecordedChunk);
         g_translatedIndirectCounters.execDispatch.fetch_add(1ull, std::memory_order_relaxed);
         return true;
     }
@@ -1744,6 +1750,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const auto batchUavAccess = gfx::ClassifyGraphicsUavAccess(plan);
     const bool allowBatchForDraw = allInputsGpuImmutableUpload || !batchUavAccess.opaque.buffer;
     IndirectSkipBucket gfxFailBucket = IndirectSkipBucket::ExecFail;
+    bool gfxHasRecordedChunk = false;
     const bool gfxOk = ExecuteClampedIndirectChunks(
         *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchForDraw, plan.primarySha256.data(),
         [&](UINT chunkCount, UINT64 chunkRecordBase, UINT64 chunkArgBytes, UINT64 clampedOffset,
@@ -1852,9 +1859,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers, batchUavAccess);
             return true;
         },
-        gfxFailBucket);
+        gfxFailBucket, gfxHasRecordedChunk);
     if (!gfxOk) {
-        return skipIndirect(gfxFailBucket);
+        return skipIndirect(gfxFailBucket, gfxHasRecordedChunk);
     }
 
     CommitTranslatedGraphicsDrawSuccess(*this, targetRoot, isMesh);
