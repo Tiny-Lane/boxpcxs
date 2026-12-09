@@ -1638,6 +1638,80 @@ bool TestScarlettDeviceAbi(const LoadedExports& api)
     std::puts(passed ? "PASS: allocation interfaces, footprints1, typed rejection outputs and SDK vtable extents"
                      : "FAIL: allocation interfaces, footprints1 or typed rejection outputs");
 
+    const auto createPlaced = std::bit_cast<HRESULT (STDMETHODCALLTYPE*)(
+        void*, D3D12_GPU_VIRTUAL_ADDRESS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+        const D3D12_CLEAR_VALUE*, REFIID, void**)>(vtable[0x160 / sizeof(FARPROC)]);
+    const auto createPlaced1 = std::bit_cast<HRESULT (STDMETHODCALLTYPE*)(
+        void*, D3D12_GPU_VIRTUAL_ADDRESS, const D3D12_RESOURCE_DESC1*, D3D12_BARRIER_LAYOUT,
+        const D3D12_CLEAR_VALUE*, REFIID, void**)>(vtable[0x428 / sizeof(FARPROC)]);
+    const auto createCommitted3 = std::bit_cast<HRESULT (STDMETHODCALLTYPE*)(
+        void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC1*,
+        D3D12_BARRIER_LAYOUT, const D3D12_CLEAR_VALUE*, ID3D12ProtectedResourceSession*, UINT,
+        const DXGI_FORMAT*, REFIID, void**)>(vtable[0x3F8 / sizeof(FARPROC)]);
+    const auto expectRejected = [&](HRESULT expectedHr, auto&& create) {
+        void* output = device;
+        const HRESULT status = create(&output);
+        const bool rejected = status == expectedHr && output == nullptr;
+        if (!rejected) {
+            std::fprintf(stderr, "FAIL: Scarlett resource rejection returned 0x%08lX, wanted 0x%08lX with null output\n",
+                static_cast<DWORD>(status), static_cast<DWORD>(expectedHr));
+            if (SUCCEEDED(status) && output && output != device) {
+                static_cast<IUnknown*>(output)->Release();
+            }
+        }
+        return rejected;
+    };
+    passed &= expectRejected(E_INVALIDARG, [&](void** out) {
+        return createPlaced(device, 0ull, &buffer, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, __uuidof(ID3D12Resource), out);
+    });
+    passed &= expectRejected(E_INVALIDARG, [&](void** out) {
+        return createPlaced1(device, 0ull, &pair1[0], D3D12_BARRIER_LAYOUT_COMMON,
+            nullptr, __uuidof(ID3D12Resource), out);
+    });
+
+    std::vector<std::byte> titleBacking(64u * 1024u);
+    const auto titleVa = static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(reinterpret_cast<UINT_PTR>(titleBacking.data()));
+    constexpr D3D12_HEAP_PROPERTIES defaultHeap{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC1 feedback{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 32ull, 32u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, {4u, 4u, 1u}};
+    // Xbox enum values differ from the desktop SDK enum in this test.
+    for (const UINT format : {187u, 188u}) {
+        feedback.Format = static_cast<DXGI_FORMAT>(format);
+        D3D12_RESOURCE_DESC feedbackLegacy{};
+        std::memcpy(&feedbackLegacy, &feedback, sizeof(feedbackLegacy));
+        passed &= expectRejected(E_NOTIMPL, [&](void** out) {
+            return createPlaced(device, titleVa, &feedbackLegacy, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, __uuidof(ID3D12Resource), out);
+        });
+        passed &= expectRejected(E_NOTIMPL, [&](void** out) {
+            return createPlaced1(device, titleVa, &feedback, D3D12_BARRIER_LAYOUT_COMMON,
+                nullptr, __uuidof(ID3D12Resource), out);
+        });
+        passed &= expectRejected(E_NOTIMPL, [&](void** out) {
+            return createCommitted3(device, &defaultHeap, D3D12_HEAP_FLAG_NONE, &feedback,
+                D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, 0u, nullptr, __uuidof(ID3D12Resource), out);
+        });
+        // A known feedback format is unsupported even without region metadata.
+        auto noRegion = feedback;
+        noRegion.SamplerFeedbackMipRegion = {};
+        D3D12_RESOURCE_ALLOCATION_INFO unsupported{};
+        passed &= allocation2(&unsupported, device, 1u, 1u, &noRegion, nullptr) == &unsupported &&
+            unsupported.SizeInBytes == UINT64_MAX;
+    }
+    feedback.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    passed &= expectRejected(E_INVALIDARG, [&](void** out) {
+        return createPlaced1(device, titleVa, &feedback, D3D12_BARRIER_LAYOUT_COMMON,
+            nullptr, __uuidof(ID3D12Resource), out);
+    });
+    passed &= expectRejected(E_INVALIDARG, [&](void** out) {
+        return createCommitted3(device, &defaultHeap, D3D12_HEAP_FLAG_NONE, &feedback,
+            D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, 0u, nullptr, __uuidof(ID3D12Resource), out);
+    });
+
     // Verify RDNA2 narrow tiled texture allocation floor.
     {
         struct TiledCase {
@@ -2411,7 +2485,7 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
     using CreateListXFn = HRESULT (STDMETHODCALLTYPE*)(
         void*, const ScarlettCommandListDesc*, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
     using CreateCommittedXFn = HRESULT (STDMETHODCALLTYPE*)(
-        void*, const D3D12_HEAP_PROPERTIES*, UINT, const D3D12_RESOURCE_DESC*,
+        void*, const D3D12_HEAP_PROPERTIES*, UINT, const D3D12_RESOURCE_DESC1*,
         UINT, const D3D12_CLEAR_VALUE*, const void*, UINT, const void*, REFIID, void**);
     using CreatePlacedXFn = HRESULT (STDMETHODCALLTYPE*)(
         void*, D3D12_GPU_VIRTUAL_ADDRESS, const D3D12_RESOURCE_DESC*,
@@ -2611,7 +2685,7 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
                                   static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(reinterpret_cast<UINT_PTR>(dummyUmaBacking.data())),
                                   &texDesc1, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr,
                                   IID_PPV_ARGS(texB.GetAddressOf()))) ||
-            FAILED(createCommittedX(rawScarlettDev, nullptr, 0u, &texDesc,
+            FAILED(createCommittedX(rawScarlettDev, nullptr, 0u, &texDesc1,
                                     static_cast<UINT>(D3D12_BARRIER_LAYOUT_COMMON), nullptr,
                                     nullptr, 0u, nullptr,
                                     IID_PPV_ARGS(texC.GetAddressOf()))) ||
@@ -2835,7 +2909,8 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
             desc.Width = desc.Height = 8u;
             desc.MipLevels = 2u;
             const auto makeTexture = [&](DXGI_FORMAT format, UINT size, ComPtr<ID3D12Resource>& resource) {
-                auto requested = desc;
+                D3D12_RESOURCE_DESC1 requested{};
+                std::memcpy(&requested, &desc, sizeof(desc));
                 requested.Width = requested.Height = size;
                 requested.Format = format;
                 return SUCCEEDED(createCommittedX(rawScarlettDev, nullptr, 0u, &requested,

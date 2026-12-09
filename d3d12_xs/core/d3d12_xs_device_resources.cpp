@@ -4548,6 +4548,9 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     if (!desc || !desc->Width) {
         return E_INVALIDARG;
     }
+    if (pc_compat::IsScarlettSamplerFeedbackFormat(desc->Format)) {
+        return E_NOTIMPL;
+    }
     const auto self = static_cast<ScarlettDevice*>(device);
     RegisterMappedTextureUnmapDevice(self);
 
@@ -5100,6 +5103,10 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
     UINT state, const D3D12_CLEAR_VALUE* clear, const void* extra1, UINT extraCount, const void* extra2,
     REFIID iid, void** out)
 {
+    if (desc && pc_compat::IsScarlettSamplerFeedbackFormat(desc->Format)) {
+        if (out) *out = nullptr;
+        return E_NOTIMPL;
+    }
     if ((flags & 8u) != 0u && desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
         if (!out) {
             return E_POINTER;

@@ -38,6 +38,13 @@ inline constexpr UINT kScarlettDxgiFormatR10G10B10_SNORM_A2_UNORM = 189u;
 inline constexpr UINT kScarlettDxgiFormatR4G4_UNORM = 190u;
 inline constexpr UINT kScarlettDxgiFormatR24G8_UNORM = 191u;
 
+inline constexpr bool IsScarlettSamplerFeedbackFormat(DXGI_FORMAT format) noexcept
+{
+    const UINT value = static_cast<UINT>(format);
+    return value == kScarlettDxgiFormatSamplerFeedbackMinMipOpaque ||
+           value == kScarlettDxgiFormatSamplerFeedbackMipRegionUsedOpaque;
+}
+
 static_assert(static_cast<UINT>(DXGI_FORMAT_B4G4R4A4_UNORM) == kScarlettDxgiFormatB4G4R4A4_UNORM);
 static_assert(static_cast<UINT>(DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE) == 189u);
 static_assert(static_cast<UINT>(DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE) == 190u);

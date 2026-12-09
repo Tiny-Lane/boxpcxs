@@ -291,6 +291,22 @@ static_assert(std::is_same_v<decltype(D3D12Device1_Function_Table::SetEventOnMul
 static_assert(D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL == 0 && D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY == 1);
 static_assert(sizeof(D3D12_RESOURCE_DESC) == 56);
 static_assert(sizeof(D3D12_RESOURCE_DESC1) == 64);
+static_assert(offsetof(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion) == 52);
+static_assert(DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE == 187);
+static_assert(DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE == 188);
+static_assert(offsetof(D3D12Device_Function_Table, CreatePlacedResourceX) == 0x160);
+static_assert(std::is_same_v<decltype(D3D12Device_Function_Table::CreatePlacedResourceX),
+    HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*, D3D12_GPU_VIRTUAL_ADDRESS,
+        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>);
+static_assert(offsetof(D3D12Device10_Function_Table, CreateCommittedResource3) == 0x3F8);
+static_assert(std::is_same_v<decltype(D3D12Device10_Function_Table::CreateCommittedResource3),
+    HRESULT (STDMETHODCALLTYPE*)(ID3D12Device10*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+        const D3D12_RESOURCE_DESC1*, D3D12_BARRIER_LAYOUT, const D3D12_CLEAR_VALUE*,
+        ID3D12ProtectedResourceSession*, UINT, DXGI_FORMAT*, REFIID, void**)>);
+static_assert(offsetof(D3D12Device11_Function_Table, CreatePlacedResourceX1) == 0x428);
+static_assert(std::is_same_v<decltype(D3D12Device11_Function_Table::CreatePlacedResourceX1),
+    HRESULT (STDMETHODCALLTYPE*)(ID3D12Device11*, D3D12_GPU_VIRTUAL_ADDRESS,
+        const D3D12_RESOURCE_DESC1*, D3D12_BARRIER_LAYOUT, const D3D12_CLEAR_VALUE*, REFIID, void**)>);
 static_assert(sizeof(D3D12_RESOURCE_ALLOCATION_INFO) == 16);
 static_assert(sizeof(D3D12_RESOURCE_ALLOCATION_INFO1) == 24);
 static_assert(offsetof(D3D12Device4_Function_Table, GetResourceAllocationInfo1) == 0x2F8);

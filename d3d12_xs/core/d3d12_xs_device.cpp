@@ -596,6 +596,7 @@ D3D12_RESOURCE_ALLOCATION_INFO* GetScarlettAllocationInfo(
         } else {
             baseDesc = descs[i];
         }
+        if (IsScarlettSamplerFeedbackFormat(baseDesc.Format)) return fail();
         const auto one = ComputeSingleScarlettAllocationInfo(self, visibleMask, baseDesc);
         if (one.SizeInBytes == UINT64_MAX) return fail();
         const UINT64 align = one.Alignment ? one.Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
@@ -1600,6 +1601,10 @@ HRESULT CreateDesktopResourceWithClearRetry(
     CreateFn&& createFn,
     ID3D12Heap* parentHeap = nullptr) noexcept
 {
+    if (pDesc && IsScarlettSamplerFeedbackFormat(pDesc->Format)) {
+        if (ppvResource) *ppvResource = nullptr;
+        return E_NOTIMPL;
+    }
     D3D12_RESOURCE_DESC sanitizedDesc{};
     const D3D12_RESOURCE_DESC* effectiveDesc = pDesc;
     D3D12_CLEAR_VALUE synthClear{};
@@ -1853,14 +1858,22 @@ void MaybeWarmupDetilePsoForUmaResource(
     }
 }
 
-// Scarlett slot 0x428 (ID3D12Device11::CreatePlacedResourceX1):
-// GDKX 261000 signature takes D3D12_GPU_VIRTUAL_ADDRESS ResourceLocation,
-// const D3D12_RESOURCE_DESC1* pDesc, D3D12_BARRIER_LAYOUT InitialLayout
-// (Enhanced Barriers layout enum, NOT legacy D3D12_RESOURCE_STATES bitmask),
-// and pOptimizedClearValue. Forward the leading D3D12_RESOURCE_DESC prefix and
-// pOptimizedClearValue into ScarlettDevice::CreateUmaResource, normalize
-// InitialLayout to desktop D3D12_BARRIER_LAYOUT / legacy D3D12_RESOURCE_STATES,
-// and record the translated initial layout on the ScarlettResource proxy.
+HRESULT ReadScarlettResourceDesc1(
+    const D3D12_RESOURCE_DESC1* source, D3D12_RESOURCE_DESC& base) noexcept
+{
+    D3D12_RESOURCE_DESC1 desc{};
+    if (!scarlett_format_policy_detail::ReadStructSafePolicy(source, desc)) return E_INVALIDARG;
+    if (IsScarlettSamplerFeedbackFormat(desc.Format)) return E_NOTIMPL;
+    const auto& region = desc.SamplerFeedbackMipRegion;
+    if (region.Width || region.Height || region.Depth) return E_INVALIDARG;
+    // The Xbox DESC1 layout is field-compatible through Flags. Its mip region
+    // starts in DESC's tail padding, so copy only the shared fields.
+    static_assert(offsetof(D3D12_RESOURCE_DESC1, Flags) == offsetof(D3D12_RESOURCE_DESC, Flags));
+    std::memcpy(&base, &desc, offsetof(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion));
+    return S_OK;
+}
+
+// Scarlett slot 0x428 uses DESC1 and an Enhanced Barriers layout.
 HRESULT STDMETHODCALLTYPE CreatePlacedResourceX1(
     void* device,
     D3D12_GPU_VIRTUAL_ADDRESS resourceLocation,
@@ -1870,27 +1883,20 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceX1(
     REFIID iid,
     void** out)
 {
-    static_assert(offsetof(D3D12_RESOURCE_DESC1, Dimension) == offsetof(D3D12_RESOURCE_DESC, Dimension));
-    static_assert(offsetof(D3D12_RESOURCE_DESC1, Alignment) == offsetof(D3D12_RESOURCE_DESC, Alignment));
-    static_assert(offsetof(D3D12_RESOURCE_DESC1, Width) == offsetof(D3D12_RESOURCE_DESC, Width));
-    static_assert(offsetof(D3D12_RESOURCE_DESC1, Height) == offsetof(D3D12_RESOURCE_DESC, Height));
-    static_assert(offsetof(D3D12_RESOURCE_DESC1, DepthOrArraySize) == offsetof(D3D12_RESOURCE_DESC, DepthOrArraySize));
-    static_assert(offsetof(D3D12_RESOURCE_DESC1, MipLevels) == offsetof(D3D12_RESOURCE_DESC, MipLevels));
-    static_assert(offsetof(D3D12_RESOURCE_DESC1, Format) == offsetof(D3D12_RESOURCE_DESC, Format));
-    static_assert(offsetof(D3D12_RESOURCE_DESC1, SampleDesc) == offsetof(D3D12_RESOURCE_DESC, SampleDesc));
-    static_assert(offsetof(D3D12_RESOURCE_DESC1, Layout) == offsetof(D3D12_RESOURCE_DESC, Layout));
-    static_assert(offsetof(D3D12_RESOURCE_DESC1, Flags) == offsetof(D3D12_RESOURCE_DESC, Flags));
-
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!resourceLocation) return E_INVALIDARG;
+    D3D12_RESOURCE_DESC baseDesc{};
+    const HRESULT descHr = ReadScarlettResourceDesc1(desc1, baseDesc);
+    if (FAILED(descHr)) return descHr;
     static_cast<void>(initialLayout);
     const auto* const titleAddress =
         reinterpret_cast<const void*>(static_cast<UINT_PTR>(resourceLocation));
-    const auto* const baseDesc =
-        desc1 ? reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc1) : nullptr;
     const HRESULT hr = ScarlettDevice::CreateUmaResource(
-        device, titleAddress, baseDesc, iid, out, "0x428", nullptr,
+        device, titleAddress, &baseDesc, iid, out, "0x428", nullptr,
         optimizedClearValue);
-    if (SUCCEEDED(hr) && baseDesc) {
-        MaybeWarmupDetilePsoForUmaResource(static_cast<ScarlettDevice*>(device), baseDesc);
+    if (SUCCEEDED(hr)) {
+        MaybeWarmupDetilePsoForUmaResource(static_cast<ScarlettDevice*>(device), &baseDesc);
     }
     return hr;
 }
@@ -1906,6 +1912,9 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceX0x160(
     REFIID iid,
     void** out)
 {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!resourceLocation) return E_INVALIDARG;
     static_cast<void>(initialState);
     const auto* const titleAddress =
         reinterpret_cast<const void*>(static_cast<UINT_PTR>(resourceLocation));
@@ -1938,6 +1947,21 @@ HRESULT STDMETHODCALLTYPE CreateCommittedResourceX0x260(
     }
     return CreateCommittedResourceWithClear(
         self, heapProperties, heapFlags, desc, initialState, optimizedClearValue, iid, out);
+}
+
+// The legacy 0x260 route supplies DESC; the Device10 ABI supplies DESC1.
+HRESULT STDMETHODCALLTYPE CreateCommittedResource3Xbox(
+    void* device, const D3D12_HEAP_PROPERTIES* properties, UINT flags,
+    const D3D12_RESOURCE_DESC1* desc1, UINT layout, const D3D12_CLEAR_VALUE* clear,
+    const void* session, UINT castableCount, const void* castableFormats, REFIID iid, void** out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    D3D12_RESOURCE_DESC desc{};
+    const HRESULT hr = ReadScarlettResourceDesc1(desc1, desc);
+    if (FAILED(hr)) return hr;
+    return ScarlettDevice::CreateCommittedResourceX(
+        device, properties, flags, &desc, layout, clear, session, castableCount, castableFormats, iid, out);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCheckFeatureSupport(
@@ -2274,7 +2298,7 @@ void STDMETHODCALLTYPE ScarlettGetCopyableFootprints1(
     ScarlettDevice* self, const D3D12_RESOURCE_DESC1* desc, UINT first, UINT count, UINT64 base,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts, UINT* rows, UINT64* rowBytes, UINT64* total)
 {
-    if (!desc || desc->SamplerFeedbackMipRegion.Width ||
+    if (!desc || IsScarlettSamplerFeedbackFormat(desc->Format) || desc->SamplerFeedbackMipRegion.Width ||
         desc->SamplerFeedbackMipRegion.Height || desc->SamplerFeedbackMipRegion.Depth) {
         if (total) *total = UINT64_MAX;
         RejectScarlettDeviceSlot<0x380, void>(self);
@@ -2360,7 +2384,7 @@ const auto kScarlettDeviceVTable = [] {
     table[0x2A0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettSetEventOnMultipleFenceCompletion);
     table[0x2B0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::CreateGraphicsStreamX);
     table[0x360 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::GetResourceAllocationInfoX);
-    table[0x3F8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::CreateCommittedResourceX);
+    table[0x3F8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&CreateCommittedResource3Xbox);
     table[0x428 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&CreatePlacedResourceX1);
     table[0x1C0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectSerializePipeline<0x1C0, 128>);
     table[0x210 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectSerializePipeline<0x210, 32>);
