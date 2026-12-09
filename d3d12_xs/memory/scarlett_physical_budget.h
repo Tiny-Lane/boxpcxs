@@ -50,6 +50,37 @@ enum class PhysicalMemoryPlace : uint8_t {
 
 static constexpr size_t kPhysicalPlaceCount = static_cast<size_t>(PhysicalMemoryPlace::Count);
 
+// Fine-grained native heap backing kind (A06 / H04b) separating CPU-visible BAR
+// GPU_UPLOAD allocations from GPU-only L1 (DEFAULT / CUSTOM L1) and host L0 heaps
+// without altering WDDM Card vs Pc segment placement.
+enum class PhysicalHeapBackingKind : uint8_t {
+    DefaultL1 = 0u,
+    CustomL1 = 1u,
+    GpuUploadBar = 2u,
+    UploadL0 = 3u,
+    ReadbackL0 = 4u,
+    CustomL0 = 5u,
+    Count = 6u,
+};
+
+// Distinct temporal read windows inside one Present maintenance envelope (A06).
+// Criteria within the same mutation-free phase may share one PhaseReadView;
+// observations across trim/poll/drain mutation boundaries MUST NOT be merged.
+enum class MaintenanceReadPhase : uint8_t {
+    PrePresentSweep = 0u,       // P0: queue_exec_present root-pool check before maintenance
+    AsyncUploadPoll = 1u,       // P1: pre/post PollTranslatedAsyncUploads staging reads
+    StreamingRecheck = 2u,      // P2: owner-scoped burst-drain gate for streaming rechecks
+    PreKeptTrim = 3u,           // P3: pre-TrimKeptTexturesToBudget owner kept + heap-free read
+    PostKeptPreStaging = 4u,    // P4: post-kept-trim / pre-staging-trim figures + cold plan
+    RetiredAndStagingTrim = 5u, // P5: retired grace drain + staging pool trims
+    PostStagingInternalL1 = 6u, // P6: post-staging-trim Bind/Card check (after BAR/detile frees)
+    PostMaintenanceReclaim = 7u,// Tail: TriggerReclaimIfNeeded after smooth maintenance
+    Count = 8u,
+};
+
+static constexpr size_t kMaintenanceReadPhaseCount =
+    static_cast<size_t>(MaintenanceReadPhase::Count);
+
 // 4-class unified VRAM policy, ordered from first-to-reclaim to never-refused.
 enum class ResourceBudgetClass : uint8_t {
     // Reclaimed first: unreferenced kept mip/texture caches + empty sub-allocator
@@ -178,6 +209,26 @@ constexpr UINT64 AlignUp64KiB(UINT64 bytes) noexcept
     return device ? device->GetResourceAllocationInfo(0u, 1u, &nativeDesc).SizeInBytes : UINT64_MAX;
 }
 
+inline PhysicalHeapBackingKind ClassifyHeapBackingKind(const D3D12_HEAP_PROPERTIES& props) noexcept
+{
+    switch (props.Type) {
+    case D3D12_HEAP_TYPE_DEFAULT:
+        return PhysicalHeapBackingKind::DefaultL1;
+    case D3D12_HEAP_TYPE_GPU_UPLOAD:
+        return PhysicalHeapBackingKind::GpuUploadBar;
+    case D3D12_HEAP_TYPE_UPLOAD:
+        return PhysicalHeapBackingKind::UploadL0;
+    case D3D12_HEAP_TYPE_READBACK:
+        return PhysicalHeapBackingKind::ReadbackL0;
+    case D3D12_HEAP_TYPE_CUSTOM:
+        return (props.MemoryPoolPreference == D3D12_MEMORY_POOL_L1)
+            ? PhysicalHeapBackingKind::CustomL1
+            : PhysicalHeapBackingKind::CustomL0;
+    default:
+        return PhysicalHeapBackingKind::CustomL0;
+    }
+}
+
 inline PhysicalMemoryPlace ClassifyHeapPlace(const D3D12_HEAP_PROPERTIES& props) noexcept
 {
     if (props.Type == D3D12_HEAP_TYPE_DEFAULT ||
@@ -286,6 +337,38 @@ struct ResourceClassBreakdown {
     UINT64 unattributedCardBytes = 0ull;
 };
 
+// Two-sided signed comparison between DXGI segment usage and internal physical
+// lease totals (A06), separating unattributed driver/cross-owner bytes, WDDM
+// demotion or residency lag, and BAR GPU_UPLOAD vs GPU-only Bind/Card bytes.
+struct DriverVsInternalDelta {
+    UINT64 trackedCardBytes = 0ull;
+    UINT64 trackedPcBytes = 0ull;
+    UINT64 unattributedDriverCardBytes = 0ull;
+    UINT64 demotedOrLagCardBytes = 0ull;
+    UINT64 unattributedDriverNonLocalBytes = 0ull;
+    UINT64 residentLagNonLocalBytes = 0ull;
+    UINT64 pooledBarUploadCardBytes = 0ull;
+    UINT64 taggedBarUploadCardBytes = 0ull;
+    UINT64 taggedBarBindCardBytes = 0ull;
+    UINT64 nonBarBindCardBytes = 0ull;
+};
+
+struct PhysicalAccountMetrics {
+    UINT64 snapshotCalls = 0ull;
+    UINT64 narrowReadCalls = 0ull;
+    UINT64 liveTaggedEntities = 0ull;
+    UINT64 peakTaggedEntities = 0ull;
+    UINT64 lastPhysicalStorageId = 0ull;
+    UINT64 peakCardTrackedBytes = 0ull;
+    UINT64 peakPcTrackedBytes = 0ull;
+    UINT64 peakLogicalSrvTextureBytes = 0ull;
+    UINT64 peakKeptCacheBytes = 0ull;
+    UINT64 peakStreamedHeapTotalBytes = 0ull;
+    UINT64 peakStreamedHeapFreeBytes = 0ull;
+    UINT64 barUploadTaggedBytes = 0ull;
+    UINT64 peakBarUploadTaggedBytes = 0ull;
+};
+
 struct PhysicalMemorySnapshot {
     std::array<std::array<UINT64, kPhysicalPlaceCount>, kPhysicalPoolCount> poolBytes{};
     std::array<std::array<UINT64, kPhysicalPlaceCount>, kPhysicalConsumerCount> consumerBytes{};
@@ -299,6 +382,9 @@ struct PhysicalMemorySnapshot {
     UINT64 logicalSrvTextureBytes = 0ull;
     UINT64 keptCacheBytes = 0ull;
     UINT64 untaggedObjects = 0ull;
+    UINT64 barUploadTaggedBytes = 0ull;
+    UINT64 barBindTaggedBytes = 0ull;
+    UINT64 liveTaggedEntities = 0ull;
 
     [[nodiscard]] UINT64 PoolBytes(
         PhysicalMemoryPool pool,
@@ -381,6 +467,29 @@ struct PhysicalMemorySnapshot {
         out.titleDemandBytes = by[static_cast<size_t>(ResourceBudgetClass::TitleDemand)];
         out.requiredBytes = by[static_cast<size_t>(ResourceBudgetClass::Required)];
         out.unattributedCardBytes = unattributed;
+        return out;
+    }
+
+    [[nodiscard]] DriverVsInternalDelta ComputeDriverVsInternalDelta(
+        UINT64 dxgiLocalUsedBytes,
+        UINT64 dxgiNonLocalUsedBytes,
+        UINT64 pooledBarUploadCardBytes = 0ull) const noexcept
+    {
+        const UINT64 cardTracked = TotalBytes(PhysicalMemoryPlace::Card);
+        const UINT64 pcTracked = TotalBytes(PhysicalMemoryPlace::Pc);
+        const UINT64 bindCard = PoolBytes(PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card);
+        const UINT64 bindBarCard = SatAddU64(pooledBarUploadCardBytes, barBindTaggedBytes);
+        DriverVsInternalDelta out{};
+        out.trackedCardBytes = cardTracked;
+        out.trackedPcBytes = pcTracked;
+        out.unattributedDriverCardBytes = SatSubU64(dxgiLocalUsedBytes, cardTracked);
+        out.demotedOrLagCardBytes = SatSubU64(cardTracked, dxgiLocalUsedBytes);
+        out.unattributedDriverNonLocalBytes = SatSubU64(dxgiNonLocalUsedBytes, pcTracked);
+        out.residentLagNonLocalBytes = SatSubU64(pcTracked, dxgiNonLocalUsedBytes);
+        out.pooledBarUploadCardBytes = pooledBarUploadCardBytes;
+        out.taggedBarUploadCardBytes = barUploadTaggedBytes;
+        out.taggedBarBindCardBytes = barBindTaggedBytes;
+        out.nonBarBindCardBytes = SatSubU64(bindCard, (std::min)(bindCard, bindBarCard));
         return out;
     }
 };
@@ -529,12 +638,29 @@ public:
         PhysicalMemoryPool pool,
         PhysicalMemoryPlace place) const noexcept
     {
+        narrowReadCalls_.fetch_add(1ull, std::memory_order_relaxed);
+        return PeekPoolBytes(pool, place);
+    }
+
+    // Non-perturbing observer read for A06 instrumentation.
+    [[nodiscard]] UINT64 PeekPoolBytes(
+        PhysicalMemoryPool pool,
+        PhysicalMemoryPlace place) const noexcept
+    {
         const size_t p = static_cast<size_t>(pool);
         const size_t pl = static_cast<size_t>(place);
         if (p >= kPhysicalPoolCount || pl >= kPhysicalPlaceCount) {
             return 0ull;
         }
         return poolBytes_[p][pl].load(std::memory_order_acquire);
+    }
+
+    // Non-perturbing observer read of owner streamed parent-heap free slack.
+    [[nodiscard]] UINT64 PeekStreamedHeapFreeBytes() const noexcept
+    {
+        const UINT64 total = streamedHeapTotal_.load(std::memory_order_relaxed);
+        const UINT64 taken = (std::min)(total, streamedHeapTaken_.load(std::memory_order_relaxed));
+        return total - taken;
     }
 
     void AddConsumerBytes(
@@ -569,6 +695,7 @@ public:
         PhysicalBackingConsumer consumer,
         PhysicalMemoryPlace place) const noexcept
     {
+        narrowReadCalls_.fetch_add(1ull, std::memory_order_relaxed);
         const size_t c = static_cast<size_t>(consumer);
         const size_t pl = static_cast<size_t>(place);
         if (c >= kPhysicalConsumerCount || pl >= kPhysicalPlaceCount) {
@@ -606,6 +733,9 @@ public:
     // TagStreamedSubHeap credits the parent ID3D12Heap through its COM lifetime.
     // The allocator reserves and releases spans on the same account. Snapshot splits
     // that capacity into occupied spans and free space using one sampled occupancy.
+    // RecordStreamedHeapAlloc/Free stay private on mainline (lease tag and
+    // PhysicalMemoryAccountTestAccess only); the A06 peak update lives in the
+    // private definitions below.
     void ReserveStreamedHeapSpan(UINT64 bytes) noexcept
     {
         if (bytes != 0ull) {
@@ -622,7 +752,11 @@ public:
 
     void AddLogicalSrvTextureBytes(UINT64 bytes) noexcept
     {
-        AtomicSatAdd(logicalSrvTextureBytes_, bytes);
+        if (bytes == 0ull) {
+            return;
+        }
+        const UINT64 cur = AtomicSatAddFetch(logicalSrvTextureBytes_, bytes);
+        AtomicMaxU64(peakLogicalSrvTextureBytes_, cur);
     }
 
     void SubLogicalSrvTextureBytes(UINT64 bytes) noexcept
@@ -632,21 +766,25 @@ public:
 
     [[nodiscard]] UINT64 LogicalSrvTextureBytes() const noexcept
     {
+        narrowReadCalls_.fetch_add(1ull, std::memory_order_relaxed);
         return logicalSrvTextureBytes_.load(std::memory_order_acquire);
     }
 
     void SetKeptCacheBytes(UINT64 bytes) noexcept
     {
         keptCacheBytes_.store(bytes, std::memory_order_release);
+        AtomicMaxU64(peakKeptCacheBytes_, bytes);
     }
 
     [[nodiscard]] UINT64 KeptCacheBytes() const noexcept
     {
+        narrowReadCalls_.fetch_add(1ull, std::memory_order_relaxed);
         return keptCacheBytes_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] UINT64 StreamedHeapTotalBytes() const noexcept
     {
+        narrowReadCalls_.fetch_add(1ull, std::memory_order_relaxed);
         return streamedHeapTotal_.load(std::memory_order_acquire);
     }
 
@@ -658,8 +796,70 @@ public:
             : committed;
     }
 
-    [[nodiscard]] PhysicalMemorySnapshot Snapshot() const noexcept
+    // RecordUntaggedObject stays private on mainline (lease tag only).
+    [[nodiscard]] UINT64 AllocatePhysicalTagId() noexcept
     {
+        return nextPhysicalStorageId_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    }
+
+    void NoteTaggedEntityCredit(
+        PhysicalMemoryPool pool,
+        PhysicalHeapBackingKind backingKind,
+        UINT64 bytes) noexcept
+    {
+        const UINT64 live = liveTaggedEntities_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+        AtomicMaxU64(peakTaggedEntities_, live);
+        if (backingKind == PhysicalHeapBackingKind::GpuUploadBar && bytes > 0ull) {
+            const UINT64 curBar = AtomicSatAddFetch(barUploadTaggedBytes_, bytes);
+            AtomicMaxU64(peakBarUploadTaggedBytes_, curBar);
+            if (pool == PhysicalMemoryPool::Bind) {
+                AtomicSatAdd(barBindTaggedBytes_, bytes);
+            }
+        }
+    }
+
+    void NoteTaggedEntityDebit(
+        PhysicalMemoryPool pool,
+        PhysicalHeapBackingKind backingKind,
+        UINT64 bytes) noexcept
+    {
+        AtomicSatSub(liveTaggedEntities_, 1ull);
+        if (backingKind == PhysicalHeapBackingKind::GpuUploadBar && bytes > 0ull) {
+            AtomicSatSub(barUploadTaggedBytes_, bytes);
+            if (pool == PhysicalMemoryPool::Bind) {
+                AtomicSatSub(barBindTaggedBytes_, bytes);
+            }
+        }
+    }
+
+    [[nodiscard]] PhysicalAccountMetrics SnapshotAccountMetrics(bool resetCallCounters = false) const noexcept
+    {
+        const auto readOrSwap = [resetCallCounters](std::atomic<UINT64>& c) noexcept -> UINT64 {
+            return resetCallCounters ? c.exchange(0ull, std::memory_order_relaxed)
+                                     : c.load(std::memory_order_relaxed);
+        };
+        PhysicalAccountMetrics out{};
+        out.snapshotCalls = readOrSwap(snapshotCalls_);
+        out.narrowReadCalls = readOrSwap(narrowReadCalls_);
+        out.liveTaggedEntities = liveTaggedEntities_.load(std::memory_order_relaxed);
+        out.peakTaggedEntities = peakTaggedEntities_.load(std::memory_order_relaxed);
+        out.lastPhysicalStorageId = nextPhysicalStorageId_.load(std::memory_order_relaxed);
+        out.peakCardTrackedBytes = peakCardTrackedBytes_.load(std::memory_order_relaxed);
+        out.peakPcTrackedBytes = peakPcTrackedBytes_.load(std::memory_order_relaxed);
+        out.peakLogicalSrvTextureBytes = peakLogicalSrvTextureBytes_.load(std::memory_order_relaxed);
+        out.peakKeptCacheBytes = peakKeptCacheBytes_.load(std::memory_order_relaxed);
+        out.peakStreamedHeapTotalBytes = peakStreamedHeapTotalBytes_.load(std::memory_order_relaxed);
+        out.peakStreamedHeapFreeBytes = peakStreamedHeapFreeBytes_.load(std::memory_order_relaxed);
+        out.barUploadTaggedBytes = barUploadTaggedBytes_.load(std::memory_order_relaxed);
+        out.peakBarUploadTaggedBytes = peakBarUploadTaggedBytes_.load(std::memory_order_relaxed);
+        return out;
+    }
+
+    [[nodiscard]] PhysicalMemorySnapshot Snapshot(bool countCall = true) const noexcept
+    {
+        if (countCall) {
+            snapshotCalls_.fetch_add(1ull, std::memory_order_relaxed);
+        }
         PhysicalMemorySnapshot out{};
         for (size_t p = 0u; p < kPhysicalPoolCount; ++p) {
             for (size_t pl = 0u; pl < kPhysicalPlaceCount; ++pl) {
@@ -693,6 +893,15 @@ public:
         out.logicalSrvTextureBytes = logicalSrvTextureBytes_.load(std::memory_order_relaxed);
         out.keptCacheBytes = keptCacheBytes_.load(std::memory_order_relaxed);
         out.untaggedObjects = untaggedObjects_.load(std::memory_order_relaxed);
+        out.barUploadTaggedBytes = barUploadTaggedBytes_.load(std::memory_order_relaxed);
+        out.barBindTaggedBytes = barBindTaggedBytes_.load(std::memory_order_relaxed);
+        out.liveTaggedEntities = liveTaggedEntities_.load(std::memory_order_relaxed);
+        AtomicMaxU64(peakCardTrackedBytes_, out.TotalBytes(PhysicalMemoryPlace::Card));
+        AtomicMaxU64(peakPcTrackedBytes_, out.TotalBytes(PhysicalMemoryPlace::Pc));
+        AtomicMaxU64(peakLogicalSrvTextureBytes_, out.logicalSrvTextureBytes);
+        AtomicMaxU64(peakKeptCacheBytes_, out.keptCacheBytes);
+        AtomicMaxU64(peakStreamedHeapTotalBytes_, out.streamedHeapTotalBytes);
+        AtomicMaxU64(peakStreamedHeapFreeBytes_, out.streamedHeapFreeBytes);
         return out;
     }
 
@@ -724,7 +933,8 @@ private:
         if (bytes == 0ull) {
             return;
         }
-        AtomicSatAdd(streamedHeapTotal_, bytes);
+        const UINT64 cur = AtomicSatAddFetch(streamedHeapTotal_, bytes);
+        AtomicMaxU64(peakStreamedHeapTotalBytes_, cur);
     }
 
     void RecordStreamedHeapFree(UINT64 bytes) noexcept
@@ -738,6 +948,27 @@ private:
     void RecordUntaggedObject() noexcept
     {
         untaggedObjects_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+
+    static UINT64 AtomicSatAddFetch(std::atomic<UINT64>& c, UINT64 delta) noexcept
+    {
+        UINT64 cur = c.load(std::memory_order_relaxed);
+        for (;;) {
+            const UINT64 next = SatAddU64(cur, delta);
+            if (c.compare_exchange_weak(
+                    cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return next;
+            }
+        }
+    }
+
+    static void AtomicMaxU64(std::atomic<UINT64>& c, UINT64 candidate) noexcept
+    {
+        UINT64 cur = c.load(std::memory_order_relaxed);
+        while (candidate > cur &&
+               !c.compare_exchange_weak(
+                   cur, candidate, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
     }
 
     static void AtomicSatAdd(std::atomic<UINT64>& c, UINT64 delta) noexcept
@@ -775,6 +1006,20 @@ private:
     std::atomic<UINT64> logicalSrvTextureBytes_{0ull};
     std::atomic<UINT64> keptCacheBytes_{0ull};
     std::atomic<UINT64> untaggedObjects_{0ull};
+    mutable std::atomic<UINT64> snapshotCalls_{0ull};
+    mutable std::atomic<UINT64> narrowReadCalls_{0ull};
+    std::atomic<UINT64> nextPhysicalStorageId_{0ull};
+    std::atomic<UINT64> liveTaggedEntities_{0ull};
+    mutable std::atomic<UINT64> peakTaggedEntities_{0ull};
+    std::atomic<UINT64> barUploadTaggedBytes_{0ull};
+    std::atomic<UINT64> barBindTaggedBytes_{0ull};
+    mutable std::atomic<UINT64> peakBarUploadTaggedBytes_{0ull};
+    mutable std::atomic<UINT64> peakCardTrackedBytes_{0ull};
+    mutable std::atomic<UINT64> peakPcTrackedBytes_{0ull};
+    mutable std::atomic<UINT64> peakLogicalSrvTextureBytes_{0ull};
+    mutable std::atomic<UINT64> peakKeptCacheBytes_{0ull};
+    mutable std::atomic<UINT64> peakStreamedHeapTotalBytes_{0ull};
+    mutable std::atomic<UINT64> peakStreamedHeapFreeBytes_{0ull};
 };
 
 // Test-only access to the streamed-heap accounting entries that have no
@@ -806,6 +1051,47 @@ public:
         GeneralSubHeap = 1u,
         StreamedSubHeap = 2u,
     };
+
+    struct LeaseTagInfo {
+        UINT64 physicalStorageId = 0ull;
+        UINT64 bytes = 0ull;
+        TagKind kind = TagKind::PoolObject;
+        PhysicalMemoryPool pool = PhysicalMemoryPool::Count;
+        PhysicalMemoryPlace place = PhysicalMemoryPlace::Card;
+        PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified;
+        PhysicalHeapBackingKind backingKind = PhysicalHeapBackingKind::DefaultL1;
+        const PhysicalMemoryAccount* account = nullptr;
+    };
+
+    [[nodiscard]] static bool TryGetLeaseTagInfo(
+        ID3D12Object* object,
+        LeaseTagInfo& outInfo) noexcept
+    {
+        outInfo = {};
+        if (!object) {
+            return false;
+        }
+        IUnknown* existing = nullptr;
+        UINT size = sizeof(existing);
+        if (FAILED(object->GetPrivateData(kLeaseTagGuid, &size, &existing)) ||
+            !existing || size != sizeof(existing)) {
+            if (existing) {
+                existing->Release();
+            }
+            return false;
+        }
+        const auto* tag = static_cast<const PhysicalAllocationLeaseTag*>(existing);
+        outInfo.physicalStorageId = tag->physicalStorageId_;
+        outInfo.bytes = tag->bytes_;
+        outInfo.kind = tag->kind_;
+        outInfo.pool = tag->pool_;
+        outInfo.place = tag->place_;
+        outInfo.consumer = tag->consumer_;
+        outInfo.backingKind = tag->backingKind_;
+        outInfo.account = tag->account_.get();
+        existing->Release();
+        return true;
+    }
 
     [[nodiscard]] static bool HasLeaseTag(ID3D12Object* object) noexcept
     {
@@ -845,7 +1131,7 @@ public:
         }
         return AttachTag(
             account, resource, TagKind::PoolObject, pool, ClassifyHeapPlace(heapProps),
-            consumer, bytes);
+            consumer, ClassifyHeapBackingKind(heapProps), bytes);
     }
 
     static HRESULT TagCommittedResource(
@@ -882,7 +1168,8 @@ public:
         }
         return AttachTag(
             account, heap, TagKind::PoolObject, pool,
-            ClassifyHeapPlace(desc.Properties), consumer, desc.SizeInBytes);
+            ClassifyHeapPlace(desc.Properties), consumer,
+            ClassifyHeapBackingKind(desc.Properties), desc.SizeInBytes);
     }
 
     static HRESULT TagSubHeap(
@@ -895,13 +1182,21 @@ public:
         if (!account || !heap) {
             return E_INVALIDARG;
         }
-        const UINT64 bytes = (knownBytes > 0ull) ? knownBytes : heap->GetDesc().SizeInBytes;
+        PhysicalHeapBackingKind backingKind = (place == PhysicalMemoryPlace::Card)
+            ? PhysicalHeapBackingKind::DefaultL1
+            : PhysicalHeapBackingKind::CustomL0;
+        UINT64 bytes = knownBytes;
+        if (bytes == 0ull) {
+            const D3D12_HEAP_DESC desc = heap->GetDesc();
+            bytes = desc.SizeInBytes;
+            backingKind = ClassifyHeapBackingKind(desc.Properties);
+        }
         if (bytes == 0ull) {
             return S_OK;
         }
         return AttachTag(
             account, heap, TagKind::GeneralSubHeap, PhysicalMemoryPool::Count, place,
-            consumer, bytes);
+            consumer, backingKind, bytes);
     }
 
     static HRESULT TagStreamedSubHeap(
@@ -919,7 +1214,8 @@ public:
         }
         return AttachTag(
             account, heap, TagKind::StreamedSubHeap,
-            PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, consumer, bytes);
+            PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, consumer,
+            PhysicalHeapBackingKind::DefaultL1, bytes);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
@@ -958,10 +1254,11 @@ private:
         PhysicalMemoryPool pool,
         PhysicalMemoryPlace place,
         PhysicalBackingConsumer consumer,
+        PhysicalHeapBackingKind backingKind,
         UINT64 bytes) noexcept
     {
         auto* rawTag = new (std::nothrow) PhysicalAllocationLeaseTag(
-            account, kind, pool, place, consumer, bytes);
+            account, kind, pool, place, consumer, backingKind, bytes);
         if (!rawTag) {
             return E_OUTOFMEMORY;
         }
@@ -985,12 +1282,14 @@ private:
         PhysicalMemoryPool pool,
         PhysicalMemoryPlace place,
         PhysicalBackingConsumer consumer,
+        PhysicalHeapBackingKind backingKind,
         UINT64 bytes) noexcept
         : account_(std::move(account))
         , kind_(kind)
         , pool_(pool)
         , place_(place)
         , consumer_(consumer)
+        , backingKind_(backingKind)
         , bytes_(bytes)
     {}
 
@@ -1013,6 +1312,7 @@ private:
         if (consumer_ != PhysicalBackingConsumer::Unspecified) {
             account_->SubConsumerBytes(consumer_, place_, bytes_);
         }
+        account_->NoteTaggedEntityDebit(pool_, backingKind_, bytes_);
     }
 
     void Credit() noexcept
@@ -1021,6 +1321,8 @@ private:
             return;
         }
         credited_ = true;
+        physicalStorageId_ = account_->AllocatePhysicalTagId();
+        account_->NoteTaggedEntityCredit(pool_, backingKind_, bytes_);
         switch (kind_) {
         case TagKind::PoolObject:
             account_->AddPoolBytes(pool_, place_, bytes_);
@@ -1043,7 +1345,9 @@ private:
     PhysicalMemoryPool pool_ = PhysicalMemoryPool::Count;
     PhysicalMemoryPlace place_ = PhysicalMemoryPlace::Card;
     PhysicalBackingConsumer consumer_ = PhysicalBackingConsumer::Unspecified;
+    PhysicalHeapBackingKind backingKind_ = PhysicalHeapBackingKind::DefaultL1;
     bool credited_ = false;
+    UINT64 physicalStorageId_ = 0ull;
     UINT64 bytes_ = 0ull;
 };
 

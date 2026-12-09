@@ -18,12 +18,17 @@ namespace pc_compat {
 using physical_budget::BudgetEventCounters;
 using physical_budget::CacheTrimDecision;
 using physical_budget::CardBudgetFigures;
+using physical_budget::ClassifyHeapBackingKind;
 using physical_budget::ClassifyHeapPlace;
 using physical_budget::ClassifyPoolBudgetClass;
+using physical_budget::DriverVsInternalDelta;
 using physical_budget::IsLiveResourceEvictionAllowed;
+using physical_budget::MaintenanceReadPhase;
+using physical_budget::PhysicalAccountMetrics;
 using physical_budget::PhysicalAllocationLeaseTag;
 using physical_budget::PhysicalBackingConsumer;
 using physical_budget::PhysicalBackingConsumerName;
+using physical_budget::PhysicalHeapBackingKind;
 using physical_budget::PhysicalMemoryAccount;
 using physical_budget::PhysicalMemoryPlace;
 using physical_budget::PhysicalMemoryPool;
@@ -311,6 +316,33 @@ public:
     // Event telemetry for kept-cache drops.
     void RecordKeptCacheDropped(UINT64 count, UINT64 bytes) noexcept;
 
+    // A06 non-invasive ledger call, mutex hold-time, entity-peak, and driver-delta
+    // instrumentation. Querying this snapshot does not perturb the observed counters.
+    // SnapshotPhysicalAccount and SnapshotEventCounters stay private on mainline
+    // (see ScarlettVramBudgetTestAccess); only this observer is public.
+    struct LedgerInstrumentationMetrics {
+        UINT64 captureTelemetryCalls = 0ull;
+        UINT64 dxgiRefreshCalls = 0ull;
+        UINT64 dxgiDriverPollCalls = 0ull;
+        UINT64 dxgiFastPathSkips = 0ull;
+        UINT64 budgetMutexLocks = 0ull;
+        UINT64 budgetMutexHoldUs = 0ull;
+        UINT64 budgetMutexMaxHoldUs = 0ull;
+        UINT64 peakUnattributedCardBytes = 0ull;
+        UINT64 peakDemotedOrLagCardBytes = 0ull;
+        UINT64 explicitZeroKeptDivergenceChecks = 0ull;
+        bool explicitZeroKeptOverrideActive = false;
+        DriverVsInternalDelta driverDelta{};
+        PhysicalAccountMetrics account{};
+    };
+
+    [[nodiscard]] LedgerInstrumentationMetrics SnapshotLedgerInstrumentation(
+        bool resetCallCounters = false) const noexcept;
+    bool FormatA06LedgerTelemetrySummary(
+        char* outBuf,
+        size_t outBufBytes,
+        bool resetCallCounters = false) const noexcept;
+
     // Clean, concise telemetry line for telemetry.txt (reports unified target,
     // dxgiLocal, 4-class breakdown, and Card vs Pc pool totals).
     bool FormatTelemetrySummary(
@@ -478,7 +510,7 @@ private:
     [[nodiscard]] bool IsResidencyPriorityActive() const noexcept;
     [[nodiscard]] PhysicalMemorySnapshot SnapshotPhysicalAccount() const noexcept;
     [[nodiscard]] BudgetEventCounters SnapshotEventCounters(bool reset = false) const noexcept;
-    TelemetrySnapshot CaptureTelemetry() const;
+    TelemetrySnapshot CaptureTelemetry(bool countInstrumentation = true) const;
     CardBudgetFigures BuildFiguresFromSnapshot(const TelemetrySnapshot& snap) const noexcept;
     UINT64 EffectiveKeptLimitOverrideBytes() const noexcept;
     UINT64 ComputeKeptCacheLimitFromFigures(const CardBudgetFigures& fig) const noexcept;
@@ -640,6 +672,18 @@ private:
     mutable std::atomic<UINT64> residencyPriorityFailed_{0ull};
     mutable std::atomic<UINT64> keptDroppedCount_{0ull};
     mutable std::atomic<UINT64> keptDroppedBytes_{0ull};
+
+    // A06 ledger call, lock-hold, and driver-delta high-water counters.
+    mutable std::atomic<UINT64> captureTelemetryCalls_{0ull};
+    mutable std::atomic<UINT64> dxgiRefreshCalls_{0ull};
+    mutable std::atomic<UINT64> dxgiDriverPollCalls_{0ull};
+    mutable std::atomic<UINT64> dxgiFastPathSkips_{0ull};
+    mutable std::atomic<UINT64> budgetMutexLocks_{0ull};
+    mutable std::atomic<UINT64> budgetMutexHoldQpcTicks_{0ull};
+    mutable std::atomic<UINT64> budgetMutexMaxHoldQpcTicks_{0ull};
+    mutable std::atomic<UINT64> peakUnattributedCardBytes_{0ull};
+    mutable std::atomic<UINT64> peakDemotedOrLagCardBytes_{0ull};
+    mutable std::atomic<UINT64> explicitZeroKeptDivergenceChecks_{0ull};
 
     // Auxiliary telemetry counters not represented as physical pools.
     std::atomic<uint64_t> liveLazyDeferredUmaBytes_{0u};

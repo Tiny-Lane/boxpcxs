@@ -43,6 +43,78 @@ INT64 NowMs() noexcept
     return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 }
 
+UINT64 QueryQpcTicks() noexcept
+{
+    LARGE_INTEGER li{};
+    ::QueryPerformanceCounter(&li);
+    return (li.QuadPart > 0) ? static_cast<UINT64>(li.QuadPart) : 0ull;
+}
+
+UINT64 QpcTicksToMicroseconds(UINT64 ticks) noexcept
+{
+    static const UINT64 kFreq = []() noexcept -> UINT64 {
+        LARGE_INTEGER freq{};
+        if (::QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            return static_cast<UINT64>(freq.QuadPart);
+        }
+        return 1000000ull;
+    }();
+    return (ticks / kFreq) * 1000000ull + ((ticks % kFreq) * 1000000ull) / kFreq;
+}
+
+void AtomicMaxRelaxed(std::atomic<UINT64>& target, UINT64 candidate) noexcept
+{
+    UINT64 cur = target.load(std::memory_order_relaxed);
+    while (candidate > cur &&
+           !target.compare_exchange_weak(
+               cur, candidate, std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+}
+
+class ScopedTimedBudgetLock final {
+public:
+    ScopedTimedBudgetLock(
+        std::mutex& mtx,
+        std::atomic<UINT64>& lockCount,
+        std::atomic<UINT64>& holdQpcTicks,
+        std::atomic<UINT64>& maxHoldQpcTicks,
+        bool recordMetrics = true) noexcept
+        : mtx_(mtx)
+        , holdQpcTicks_(holdQpcTicks)
+        , maxHoldQpcTicks_(maxHoldQpcTicks)
+        , startTicks_(recordMetrics ? QueryQpcTicks() : 0ull)
+        , recordMetrics_(recordMetrics)
+    {
+        mtx_.lock();
+        if (recordMetrics_) {
+            lockCount.fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
+
+    ~ScopedTimedBudgetLock() noexcept
+    {
+        mtx_.unlock();
+        if (recordMetrics_) {
+            const UINT64 endTicks = QueryQpcTicks();
+            if (endTicks > startTicks_) {
+                const UINT64 dt = endTicks - startTicks_;
+                holdQpcTicks_.fetch_add(dt, std::memory_order_relaxed);
+                AtomicMaxRelaxed(maxHoldQpcTicks_, dt);
+            }
+        }
+    }
+
+    ScopedTimedBudgetLock(const ScopedTimedBudgetLock&) = delete;
+    ScopedTimedBudgetLock& operator=(const ScopedTimedBudgetLock&) = delete;
+
+private:
+    std::mutex& mtx_;
+    std::atomic<UINT64>& holdQpcTicks_;
+    std::atomic<UINT64>& maxHoldQpcTicks_;
+    UINT64 startTicks_ = 0ull;
+    bool recordMetrics_ = true;
+};
+
 struct EnvU64Override {
     bool set = false;
     UINT64 bytes = 0ull;
@@ -277,6 +349,16 @@ void ScarlettVramBudget::Initialize(const AdapterMemoryConfig& config)
         looksOverBudgetCount_.store(0ull, std::memory_order_relaxed);
         overTargetMs_.store(0ull, std::memory_order_relaxed);
         overBudgetMs_.store(0ull, std::memory_order_relaxed);
+        captureTelemetryCalls_.store(0ull, std::memory_order_relaxed);
+        dxgiRefreshCalls_.store(0ull, std::memory_order_relaxed);
+        dxgiDriverPollCalls_.store(0ull, std::memory_order_relaxed);
+        dxgiFastPathSkips_.store(0ull, std::memory_order_relaxed);
+        budgetMutexLocks_.store(0ull, std::memory_order_relaxed);
+        budgetMutexHoldQpcTicks_.store(0ull, std::memory_order_relaxed);
+        budgetMutexMaxHoldQpcTicks_.store(0ull, std::memory_order_relaxed);
+        peakUnattributedCardBytes_.store(0ull, std::memory_order_relaxed);
+        peakDemotedOrLagCardBytes_.store(0ull, std::memory_order_relaxed);
+        explicitZeroKeptDivergenceChecks_.store(0ull, std::memory_order_relaxed);
         hasTelemetrySource = config_.memoryProvider.IsValid() || (config_.adapter3 != nullptr);
         canPollDxgi_.store(hasTelemetrySource, std::memory_order_release);
     }
@@ -309,6 +391,11 @@ CardBudgetFigures ScarlettVramBudget::QueryCardFigures(bool forceDxgiRefresh) co
 UINT64 ScarlettVramBudget::EffectiveKeptLimitOverrideBytes() const noexcept
 {
     const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
+    if (envOverride.set && envOverride.bytes == 0ull) {
+        // A06 instrumentation: record callers that collapse explicit PC_COMPAT_KEPT_MIPS_MB=0
+        // into 0ull (indistinguishable from unset in KeptCacheLimitBytes) prior to phase cutover.
+        explicitZeroKeptDivergenceChecks_.fetch_add(1ull, std::memory_order_relaxed);
+    }
     return envOverride.set ? envOverride.bytes : 0ull;
 }
 
@@ -648,6 +735,102 @@ BudgetEventCounters ScarlettVramBudget::SnapshotEventCounters(bool reset) const 
     out.residencyPriorityApplied = readOrSwap(residencyPriorityApplied_);
     out.residencyPriorityFailed = readOrSwap(residencyPriorityFailed_);
     return out;
+}
+
+ScarlettVramBudget::LedgerInstrumentationMetrics
+ScarlettVramBudget::SnapshotLedgerInstrumentation(bool resetCallCounters) const noexcept
+{
+    const auto readOrSwap = [resetCallCounters](std::atomic<UINT64>& c) noexcept -> UINT64 {
+        return resetCallCounters ? c.exchange(0ull, std::memory_order_relaxed)
+                                 : c.load(std::memory_order_relaxed);
+    };
+    LedgerInstrumentationMetrics out{};
+    out.captureTelemetryCalls = readOrSwap(captureTelemetryCalls_);
+    out.dxgiRefreshCalls = readOrSwap(dxgiRefreshCalls_);
+    out.dxgiDriverPollCalls = readOrSwap(dxgiDriverPollCalls_);
+    out.dxgiFastPathSkips = readOrSwap(dxgiFastPathSkips_);
+    out.budgetMutexLocks = readOrSwap(budgetMutexLocks_);
+    const UINT64 holdTicks = readOrSwap(budgetMutexHoldQpcTicks_);
+    const UINT64 maxTicks = resetCallCounters
+        ? budgetMutexMaxHoldQpcTicks_.exchange(0ull, std::memory_order_relaxed)
+        : budgetMutexMaxHoldQpcTicks_.load(std::memory_order_relaxed);
+    out.budgetMutexHoldUs = QpcTicksToMicroseconds(holdTicks);
+    out.budgetMutexMaxHoldUs = QpcTicksToMicroseconds(maxTicks);
+    out.peakUnattributedCardBytes = peakUnattributedCardBytes_.load(std::memory_order_relaxed);
+    out.peakDemotedOrLagCardBytes = peakDemotedOrLagCardBytes_.load(std::memory_order_relaxed);
+    out.explicitZeroKeptDivergenceChecks = readOrSwap(explicitZeroKeptDivergenceChecks_);
+    const EnvU64Override keptOvr = QueryEnvKeptCacheLimitOverride();
+    out.explicitZeroKeptOverrideActive = (keptOvr.set && keptOvr.bytes == 0ull);
+    if (account_) {
+        out.account = account_->SnapshotAccountMetrics(resetCallCounters);
+    }
+    const TelemetrySnapshot snap = CaptureTelemetry(/*countInstrumentation=*/false);
+    const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
+    const UINT64 pooledBar = livePooledGpuUploadBytes_.load(std::memory_order_relaxed);
+    out.driverDelta = snap.physical.ComputeDriverVsInternalDelta(
+        fig.usedBytes, fig.nonLocalUsedBytes, pooledBar);
+    return out;
+}
+
+bool ScarlettVramBudget::FormatA06LedgerTelemetrySummary(
+    char* outBuf,
+    size_t outBufBytes,
+    bool resetCallCounters) const noexcept
+{
+    if (!outBuf || outBufBytes == 0u) {
+        return false;
+    }
+    const LedgerInstrumentationMetrics m = SnapshotLedgerInstrumentation(resetCallCounters);
+    const BudgetEventCounters ev = SnapshotEventCounters(false);
+    const UINT64 reclaims = reclaimTriggers_.load(std::memory_order_relaxed);
+    const int n = std::snprintf(
+        outBuf, outBufBytes,
+        "[pc_compat][a06_budget_ledger] "
+        "calls(cap=%llu snap=%llu read=%llu ref=%llu poll=%llu skip=%llu) "
+        "lock(cnt=%llu us=%llu maxUs=%llu) "
+        "peaks(ent=%llu/%llu cardMB=%.1f pcMB=%.1f srvLogMB=%.1f keptMB=%.1f strmHeapMB=%.1f strmFreeMB=%.1f) "
+        "drvDelta(cardUnattrMB=%.1f/pk=%.1f cardLagMB=%.1f/pk=%.1f pcUnattrMB=%.1f pcLagMB=%.1f) "
+        "bar(poolMB=%.1f tagMB=%.1f/pk=%.1f nonBarBindMB=%.1f) "
+        "press(overTargetMs=%llu overBudgetMs=%llu looksOver=%llu/%llu reclaim=%llu zeroKeptOvr=%u/%llu)",
+        static_cast<unsigned long long>(m.captureTelemetryCalls),
+        static_cast<unsigned long long>(m.account.snapshotCalls),
+        static_cast<unsigned long long>(m.account.narrowReadCalls),
+        static_cast<unsigned long long>(m.dxgiRefreshCalls),
+        static_cast<unsigned long long>(m.dxgiDriverPollCalls),
+        static_cast<unsigned long long>(m.dxgiFastPathSkips),
+        static_cast<unsigned long long>(m.budgetMutexLocks),
+        static_cast<unsigned long long>(m.budgetMutexHoldUs),
+        static_cast<unsigned long long>(m.budgetMutexMaxHoldUs),
+        static_cast<unsigned long long>(m.account.liveTaggedEntities),
+        static_cast<unsigned long long>(m.account.peakTaggedEntities),
+        BytesToMiB(m.account.peakCardTrackedBytes),
+        BytesToMiB(m.account.peakPcTrackedBytes),
+        BytesToMiB(m.account.peakLogicalSrvTextureBytes),
+        BytesToMiB(m.account.peakKeptCacheBytes),
+        BytesToMiB(m.account.peakStreamedHeapTotalBytes),
+        BytesToMiB(m.account.peakStreamedHeapFreeBytes),
+        BytesToMiB(m.driverDelta.unattributedDriverCardBytes),
+        BytesToMiB(m.peakUnattributedCardBytes),
+        BytesToMiB(m.driverDelta.demotedOrLagCardBytes),
+        BytesToMiB(m.peakDemotedOrLagCardBytes),
+        BytesToMiB(m.driverDelta.unattributedDriverNonLocalBytes),
+        BytesToMiB(m.driverDelta.residentLagNonLocalBytes),
+        BytesToMiB(m.driverDelta.pooledBarUploadCardBytes),
+        BytesToMiB(m.driverDelta.taggedBarUploadCardBytes),
+        BytesToMiB(m.account.peakBarUploadTaggedBytes),
+        BytesToMiB(m.driverDelta.nonBarBindCardBytes),
+        static_cast<unsigned long long>(ev.overTargetMs),
+        static_cast<unsigned long long>(ev.overBudgetMs),
+        static_cast<unsigned long long>(ev.looksOverTarget),
+        static_cast<unsigned long long>(ev.looks),
+        static_cast<unsigned long long>(reclaims),
+        m.explicitZeroKeptOverrideActive ? 1u : 0u,
+        static_cast<unsigned long long>(m.explicitZeroKeptDivergenceChecks));
+    if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
+        outBuf[outBufBytes - 1u] = '\0';
+        return false;
+    }
+    return true;
 }
 
 bool ScarlettVramBudget::FormatTelemetrySummary(
@@ -1078,7 +1261,8 @@ UINT64 ScarlettVramBudget::LiveSrvTextureBytes() const noexcept
 
 void ScarlettVramBudget::RegisterReclaimCallback(ReclaimCallback fn, void* ctx)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    ScopedTimedBudgetLock lock(
+        mutex_, budgetMutexLocks_, budgetMutexHoldQpcTicks_, budgetMutexMaxHoldQpcTicks_);
     reclaimCallback_ = fn;
     reclaimCtx_ = (fn != nullptr) ? ctx : nullptr;
 }
@@ -1142,7 +1326,8 @@ bool ScarlettVramBudget::TriggerReclaimIfNeeded(UINT64 upcomingL1Bytes)
     ReclaimCallback fn = nullptr;
     void* ctx = nullptr;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        ScopedTimedBudgetLock lock(
+            mutex_, budgetMutexLocks_, budgetMutexHoldQpcTicks_, budgetMutexMaxHoldQpcTicks_);
         fn = reclaimCallback_;
         ctx = reclaimCtx_;
     }
@@ -1202,6 +1387,7 @@ ScarlettVramBudget::Stats ScarlettVramBudget::SnapshotStats() const
 
 bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
 {
+    dxgiRefreshCalls_.fetch_add(1ull, std::memory_order_relaxed);
     const UINT64 curFrame = currentFrameIndex_.load(std::memory_order_acquire);
     const INT64 nowMs = NowMs();
 
@@ -1211,6 +1397,7 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
         const INT64 lastMs = lastPollMs_.load(std::memory_order_relaxed);
         if (prevFrame == curFrame && nowMs >= lastMs &&
             static_cast<UINT64>(nowMs - lastMs) < kDxgiPollIntervalMs) {
+            dxgiFastPathSkips_.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
     }
@@ -1260,7 +1447,8 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
     if (!canPollDxgi_.load(std::memory_order_acquire)) {
         PressureState pressure{};
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            ScopedTimedBudgetLock lock(
+                mutex_, budgetMutexLocks_, budgetMutexHoldQpcTicks_, budgetMutexMaxHoldQpcTicks_);
             if (canPollDxgi_.load(std::memory_order_relaxed)) {
                 return false; // Initialize supplied a new source after the fast check.
             }
@@ -1269,6 +1457,7 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
                 const INT64 lastMs = lastPollMs_.load(std::memory_order_relaxed);
                 if (prevFrame == curFrame && nowMs >= lastMs &&
                     static_cast<UINT64>(nowMs - lastMs) < kDxgiPollIntervalMs) {
+                    dxgiFastPathSkips_.fetch_add(1ull, std::memory_order_relaxed);
                     return false;
                 }
             }
@@ -1304,10 +1493,12 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
     UINT64 placedAtPollStart = 0ull;
     UINT64 streamedNow = 0ull;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        ScopedTimedBudgetLock lock(
+            mutex_, budgetMutexLocks_, budgetMutexHoldQpcTicks_, budgetMutexMaxHoldQpcTicks_);
         if (inFlightDxgiPollTicket_ != 0ull) {
             // A concurrent caller can use the last published figures. Never wait
             // on the driver or invoke a second query while this sample is in flight.
+            dxgiFastPathSkips_.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
         if (!force && hasPolledDxgi_ && hasLooked_.load(std::memory_order_relaxed)) {
@@ -1315,6 +1506,7 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
             const INT64 lastMs = lastPollMs_.load(std::memory_order_relaxed);
             if (prevFrame == curFrame && nowMs >= lastMs &&
                 static_cast<UINT64>(nowMs - lastMs) < kDxgiPollIntervalMs) {
+                dxgiFastPathSkips_.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
             }
         }
@@ -1339,6 +1531,7 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
                 localStreamedAtPoll, account_->StreamedAllocationBytes(PhysicalMemoryPlace::Pc));
         }
     }
+    dxgiDriverPollCalls_.fetch_add(1ull, std::memory_order_relaxed);
     DxgiVideoMemorySample sample{};
     bool queriedOk = false;
     if (customProvider.IsValid()) {
@@ -1367,7 +1560,8 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
 
     PressureState pressure{};
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        ScopedTimedBudgetLock lock(
+            mutex_, budgetMutexLocks_, budgetMutexHoldQpcTicks_, budgetMutexMaxHoldQpcTicks_);
         if (inFlightDxgiPollTicket_ != ticket) {
             return false; // Initialize superseded the old sample, even with the same provider.
         }
@@ -1413,11 +1607,20 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
     return queriedOk;
 }
 
-ScarlettVramBudget::TelemetrySnapshot ScarlettVramBudget::CaptureTelemetry() const
+ScarlettVramBudget::TelemetrySnapshot ScarlettVramBudget::CaptureTelemetry(
+    bool countInstrumentation) const
 {
+    if (countInstrumentation) {
+        captureTelemetryCalls_.fetch_add(1ull, std::memory_order_relaxed);
+    }
     TelemetrySnapshot snap{};
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        ScopedTimedBudgetLock lock(
+            mutex_,
+            budgetMutexLocks_,
+            budgetMutexHoldQpcTicks_,
+            budgetMutexMaxHoldQpcTicks_,
+            countInstrumentation);
         snap.isUma = config_.isUma;
         snap.isCacheCoherentUma = config_.isCacheCoherentUma;
         snap.gpuUploadHeapSupported = config_.gpuUploadHeapSupported;
@@ -1432,7 +1635,12 @@ ScarlettVramBudget::TelemetrySnapshot ScarlettVramBudget::CaptureTelemetry() con
         snap.dxgiNonLocalUsage = dxgiNonLocalUsageBytes_;
         snap.streamedHeapsAtLook = streamedHeapsAtLookBytes_;
     }
-    snap.physical = SnapshotPhysicalAccount();
+    snap.physical = account_ ? account_->Snapshot(countInstrumentation) : PhysicalMemorySnapshot{};
+    if (countInstrumentation && snap.dxgiLocalBudgetKnown) {
+        const UINT64 cardTracked = snap.physical.TotalBytes(PhysicalMemoryPlace::Card);
+        AtomicMaxRelaxed(peakUnattributedCardBytes_, SatSubU64(snap.dxgiLocalUsage, cardTracked));
+        AtomicMaxRelaxed(peakDemotedOrLagCardBytes_, SatSubU64(cardTracked, snap.dxgiLocalUsage));
+    }
     const UINT64 liveAliasPoolCard =
         snap.physical.PoolBytes(PhysicalMemoryPool::AliasPool, PhysicalMemoryPlace::Card);
     snap.liveUmaL1 = SatAddU64(

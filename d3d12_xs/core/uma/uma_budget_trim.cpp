@@ -128,6 +128,60 @@ bool IsWriteWatchEnvEnabled() noexcept
     return kEnabled;
 }
 
+UINT64 QueryMaintQpcTicks() noexcept
+{
+    LARGE_INTEGER li{};
+    ::QueryPerformanceCounter(&li);
+    return (li.QuadPart > 0) ? static_cast<UINT64>(li.QuadPart) : 0ull;
+}
+
+UINT64 MaintQpcTicksToUs(UINT64 ticks) noexcept
+{
+    static const UINT64 kFreq = []() noexcept -> UINT64 {
+        LARGE_INTEGER freq{};
+        if (::QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            return static_cast<UINT64>(freq.QuadPart);
+        }
+        return 1000000ull;
+    }();
+    return (ticks / kFreq) * 1000000ull + ((ticks % kFreq) * 1000000ull) / kFreq;
+}
+
+void MaintAtomicMaxU64(std::atomic<UINT64>& dst, UINT64 candidate) noexcept
+{
+    UINT64 cur = dst.load(std::memory_order_relaxed);
+    while (candidate > cur &&
+           !dst.compare_exchange_weak(
+               cur, candidate, std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+}
+
+struct UmaMaintenancePassCounters {
+    std::atomic<UINT64> passesRun{0ull};
+    std::atomic<UINT64> passWallQpcTicks{0ull};
+    std::atomic<UINT64> passMaxWallQpcTicks{0ull};
+    std::array<std::atomic<UINT64>, 6u> phaseLedgerReads{};
+    std::atomic<UINT64> asyncPollTrimPasses{0ull};
+    std::atomic<UINT64> asyncPollReleasedBytes{0ull};
+    std::atomic<UINT64> keptTrimPasses{0ull};
+    std::atomic<UINT64> keptTrimReleasedBytes{0ull};
+    std::atomic<UINT64> retiredDrainPasses{0ull};
+    std::atomic<UINT64> retiredDrainedBytes{0ull};
+    std::atomic<UINT64> stagingTrimPasses{0ull};
+    std::atomic<UINT64> stagingTrimReleasedBytes{0ull};
+    std::atomic<UINT64> internalL1TrimPasses{0ull};
+    std::atomic<UINT64> internalL1ReleasedBytes{0ull};
+    std::atomic<UINT64> globalVsOwnerFreeMismatches{0ull};
+    std::atomic<UINT64> lastGlobalFreeHeapBytes{0ull};
+    std::atomic<UINT64> lastOwnerStreamedFreeBytes{0ull};
+};
+
+UmaMaintenancePassCounters& GlobalUmaMaintPassCounters() noexcept
+{
+    static UmaMaintenancePassCounters s_counters{};
+    return s_counters;
+}
+
 } // namespace
 
 UmaDetileTelemetry& GlobalUmaDetileTelemetry() noexcept
@@ -140,6 +194,36 @@ UmaMaterialTelemetry& GlobalUmaMaterialTelemetry() noexcept
 {
     static UmaMaterialTelemetry stats{};
     return stats;
+}
+
+UmaMaintenancePassTelemetry SnapshotUmaMaintenancePassTelemetry(bool resetCounters) noexcept
+{
+    auto& c = GlobalUmaMaintPassCounters();
+    const auto readOrSwap = [resetCounters](std::atomic<UINT64>& v) noexcept -> UINT64 {
+        return resetCounters ? v.exchange(0ull, std::memory_order_relaxed)
+                             : v.load(std::memory_order_relaxed);
+    };
+    UmaMaintenancePassTelemetry out{};
+    out.passesRun = readOrSwap(c.passesRun);
+    out.passWallUs = MaintQpcTicksToUs(readOrSwap(c.passWallQpcTicks));
+    out.passMaxWallUs = MaintQpcTicksToUs(readOrSwap(c.passMaxWallQpcTicks));
+    for (size_t i = 0u; i < out.phaseLedgerReads.size(); ++i) {
+        out.phaseLedgerReads[i] = readOrSwap(c.phaseLedgerReads[i]);
+    }
+    out.asyncPollTrimPasses = readOrSwap(c.asyncPollTrimPasses);
+    out.asyncPollReleasedBytes = readOrSwap(c.asyncPollReleasedBytes);
+    out.keptTrimPasses = readOrSwap(c.keptTrimPasses);
+    out.keptTrimReleasedBytes = readOrSwap(c.keptTrimReleasedBytes);
+    out.retiredDrainPasses = readOrSwap(c.retiredDrainPasses);
+    out.retiredDrainedBytes = readOrSwap(c.retiredDrainedBytes);
+    out.stagingTrimPasses = readOrSwap(c.stagingTrimPasses);
+    out.stagingTrimReleasedBytes = readOrSwap(c.stagingTrimReleasedBytes);
+    out.internalL1TrimPasses = readOrSwap(c.internalL1TrimPasses);
+    out.internalL1ReleasedBytes = readOrSwap(c.internalL1ReleasedBytes);
+    out.globalVsOwnerFreeMismatches = readOrSwap(c.globalVsOwnerFreeMismatches);
+    out.lastGlobalFreeHeapBytes = c.lastGlobalFreeHeapBytes.load(std::memory_order_relaxed);
+    out.lastOwnerStreamedFreeBytes = c.lastOwnerStreamedFreeBytes.load(std::memory_order_relaxed);
+    return out;
 }
 
 UINT64 QueryXMemMappingGeneration() noexcept
@@ -220,15 +304,37 @@ void MaybeRunPresentSmoothVramMaintenance(
     const UINT64 maintTick = upgrades->monotonicMaintTick.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
     const UINT64 effectiveFrame = (std::max)(curFrameIndex, maintTick);
 
+    auto& a06Maint = GlobalUmaMaintPassCounters();
+    a06Maint.passesRun.fetch_add(1ull, std::memory_order_relaxed);
+    struct ScopedMaintPassTimer {
+        UmaMaintenancePassCounters& counters;
+        UINT64 startTicks;
+        ~ScopedMaintPassTimer() noexcept
+        {
+            const UINT64 endTicks = QueryMaintQpcTicks();
+            if (endTicks > startTicks) {
+                const UINT64 dt = endTicks - startTicks;
+                counters.passWallQpcTicks.fetch_add(dt, std::memory_order_relaxed);
+                MaintAtomicMaxU64(counters.passMaxWallQpcTicks, dt);
+            }
+        }
+    } maintTimer{a06Maint, QueryMaintQpcTicks()};
+
     // Unified P1-M5 once-per-frame (50 ms during flat-frame loads) DXGI budget refresh.
     budget->BeginFrame(curFrameIndex);
 
+    // Phase P1 (AsyncUploadPoll): pre-poll and post-poll staging reads bracket PollTranslatedAsyncUploads.
     const UINT64 stagingBeforePoll = budget->StagingBytes();
+    a06Maint.phaseLedgerReads[0u].fetch_add(1ull, std::memory_order_relaxed);
     PollTranslatedAsyncUploads();
     const UINT64 stagingAfterPoll = budget->StagingBytes();
+    a06Maint.phaseLedgerReads[0u].fetch_add(1ull, std::memory_order_relaxed);
     if (stagingAfterPoll < stagingBeforePoll) {
+        const UINT64 pollReleased = stagingBeforePoll - stagingAfterPoll;
         GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
-            stagingBeforePoll - stagingAfterPoll, std::memory_order_relaxed);
+            pollReleased, std::memory_order_relaxed);
+        a06Maint.asyncPollTrimPasses.fetch_add(1ull, std::memory_order_relaxed);
+        a06Maint.asyncPollReleasedBytes.fetch_add(pollReleased, std::memory_order_relaxed);
     }
 
     auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
@@ -244,6 +350,9 @@ void MaybeRunPresentSmoothVramMaintenance(
     };
 
     if (srvBacking) {
+        // Phase P2 (StreamingRecheck): RunForOwner internally queries owner QueryCardFigures(false)
+        // and PlacedUmaTextureRecheckRegistry queries primary SnapshotStats() + IsSrvCacheUnderPressure().
+        a06Maint.phaseLedgerReads[1u].fetch_add(1ull, std::memory_order_relaxed);
         std::vector<UINT64> rebindTitleVas;
         pc_compat::srv_backing::StreamingRecheckTelemetry recheckTelemetry{};
         pc_compat::srv_backing::StreamingRecheckResolverRegistry::Instance().RunForOwner(
@@ -295,14 +404,24 @@ void MaybeRunPresentSmoothVramMaintenance(
             }
         }
 
+        // Phase P3 (PreKeptTrim): strictly pre-TrimKeptTexturesToBudget observation.
         // Lossless P0-M2 + P1-M5 Class::Cache maintenance: compute one unified budget
         // decision (including streamed free heap slack) and forward it to
         // TrimKeptTexturesToBudget so the decision is never evaluated twice (N09).
         const UINT64 keptBytes = srvBacking->KeptTextureBytes();
         const UINT64 freeHeapBytes =
             pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
+        a06Maint.lastGlobalFreeHeapBytes.store(freeHeapBytes, std::memory_order_relaxed);
+        if (const auto& ownerAcct = budget->Account()) {
+            const UINT64 ownerFreeBytes = ownerAcct->PeekStreamedHeapFreeBytes();
+            a06Maint.lastOwnerStreamedFreeBytes.store(ownerFreeBytes, std::memory_order_relaxed);
+            if (freeHeapBytes != ownerFreeBytes) {
+                a06Maint.globalVsOwnerFreeMismatches.fetch_add(1ull, std::memory_order_relaxed);
+            }
+        }
         const auto cacheDecision = budget->ComputeKeptCacheTrimDecision(
             keptBytes, freeHeapBytes);
+        a06Maint.phaseLedgerReads[2u].fetch_add(3ull, std::memory_order_relaxed);
         const UINT64 keptCap = cacheDecision.shouldTrimKept
             ? cacheDecision.targetKeptBytes
             : cacheDecision.keptCapBytes;
@@ -313,11 +432,18 @@ void MaybeRunPresentSmoothVramMaintenance(
             auto& matStats = GlobalUmaMaterialTelemetry();
             matStats.smoothColdTrims.fetch_add(1ull, std::memory_order_relaxed);
             matStats.smoothColdTrimEvictedBytes.fetch_add(trimmedKept, std::memory_order_relaxed);
+            a06Maint.keptTrimPasses.fetch_add(1ull, std::memory_order_relaxed);
+            a06Maint.keptTrimReleasedBytes.fetch_add(trimmedKept, std::memory_order_relaxed);
         }
     }
 
+    // Phase P4 (PostKeptPreStaging): mutation-free assessment window after TrimKeptTexturesToBudget
+    // and before DrainRetiredResources / staging trims. Mainline NEW-MEM-2/11 already
+    // shares one CaptureTelemetry between figures and plan via the out-parameter;
+    // keep that single capture and count only the one ledger read it performs.
     pc_compat::CardBudgetFigures figures{};
     const auto plan = budget->ComputeSmoothColdTrimPlan(figures);
+    a06Maint.phaseLedgerReads[3u].fetch_add(1ull, std::memory_order_relaxed);
     const bool vramTight = figures.IsVramTight() || figures.IsOverTarget();
 
     // Host commit check: release idle transfer storage only (never live geometry or live textures).
@@ -333,7 +459,11 @@ void MaybeRunPresentSmoothVramMaintenance(
     const bool highPrivateCommit = processPrivateBytes >= kSoftPrivateCommitTrimTriggerBytes;
 
     const UINT64 retiredBefore = srvBacking ? srvBacking->RetiredTextureBytes() : 0ull;
+    if (srvBacking) {
+        a06Maint.phaseLedgerReads[3u].fetch_add(1ull, std::memory_order_relaxed);
+    }
     const UINT64 liveStagingAtCheck = budget->StagingBytes();
+    a06Maint.phaseLedgerReads[3u].fetch_add(1ull, std::memory_order_relaxed);
     const UINT64 prevStagingSeen =
         upgrades->lastObservedStagingBytes.exchange(liveStagingAtCheck, std::memory_order_relaxed);
     if (liveStagingAtCheck > prevStagingSeen ||
@@ -347,6 +477,10 @@ void MaybeRunPresentSmoothVramMaintenance(
         effectiveFrame >= lastStagingGrowth + pc_compat::ScarlettVramBudget::kStagingIdleTrimFrames &&
         (lastIdleTrim == 0ull ||
          effectiveFrame >= lastIdleTrim + pc_compat::ScarlettVramBudget::kStagingIdleTrimFrames);
+    const bool needInternalL1Read = !criticalHostCommit && !highPrivateCommit && !vramTight;
+    if (needInternalL1Read) {
+        a06Maint.phaseLedgerReads[3u].fetch_add(1ull, std::memory_order_relaxed);
+    }
     const bool trimInternalL1 =
         criticalHostCommit ||
         highPrivateCommit ||
@@ -401,7 +535,10 @@ void MaybeRunPresentSmoothVramMaintenance(
                 if (drained > 0ull) {
                     GlobalUmaMaterialTelemetry().smoothRetiredDrainedBytes.fetch_add(
                         drained, std::memory_order_relaxed);
+                    a06Maint.retiredDrainPasses.fetch_add(1ull, std::memory_order_relaxed);
+                    a06Maint.retiredDrainedBytes.fetch_add(drained, std::memory_order_relaxed);
                 }
+                a06Maint.phaseLedgerReads[4u].fetch_add(1ull, std::memory_order_relaxed);
                 if (srvBacking->RetiredTextureBytes() == 0ull) {
                     upgrades->hasPendingRetiredDrain.store(false, std::memory_order_release);
                     upgrades->firstPendingRetiredFrame.store(0ull, std::memory_order_release);
@@ -418,6 +555,7 @@ void MaybeRunPresentSmoothVramMaintenance(
         trimForHostCommit || highPrivateCommit || plan.shouldTrimIdleStaging ||
         idleStagingAgeTrim || plan.nonLocalSpillActive || vramTight;
     if (didTrimStaging) {
+        UINT64 passStagingReleasedBytes = 0ull;
         if (idleStagingAgeTrim) {
             upgrades->lastIdleStagingAgeTrimFrame.store(effectiveFrame, std::memory_order_relaxed);
         }
@@ -432,12 +570,14 @@ void MaybeRunPresentSmoothVramMaintenance(
         if (trimmedTranslated > 0ull) {
             GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
                 trimmedTranslated, std::memory_order_relaxed);
+            passStagingReleasedBytes += trimmedTranslated;
         }
         const UINT64 trimmedImmediate = pc_compat::uma_upload::TrimIdleImmediateUploaders(
             criticalHostCommit ? 0ull : 5000ull);
         if (trimmedImmediate > 0ull) {
             GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
                 trimmedImmediate, std::memory_order_relaxed);
+            passStagingReleasedBytes += trimmedImmediate;
         }
         const UINT64 copyUploadFloor = criticalHostCommit ? 0ull
             : (tightStagingFloors ? (4ull * 1024ull * 1024ull) : (8ull * 1024ull * 1024ull));
@@ -447,6 +587,7 @@ void MaybeRunPresentSmoothVramMaintenance(
         if (trimmedCmdListPools > 0ull) {
             GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
                 trimmedCmdListPools, std::memory_order_relaxed);
+            passStagingReleasedBytes += trimmedCmdListPools;
         }
         if (descriptors) {
             const UINT64 shadowFloor = criticalHostCommit ? 0ull
@@ -455,6 +596,7 @@ void MaybeRunPresentSmoothVramMaintenance(
             if (trimmedShadows > 0ull) {
                 GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
                     trimmedShadows, std::memory_order_relaxed);
+                passStagingReleasedBytes += trimmedShadows;
             }
         }
         const UINT64 hwRtUploadFloor = criticalHostCommit ? 0ull
@@ -463,14 +605,16 @@ void MaybeRunPresentSmoothVramMaintenance(
         if (trimmedHwRtStaging > 0ull) {
             GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
                 trimmedHwRtStaging, std::memory_order_relaxed);
+            passStagingReleasedBytes += trimmedHwRtStaging;
         }
         const UINT64 nonLocalShadowTarget = criticalHostCommit ? 0ull
             : (tightStagingFloors ? (2ull * 1024ull * 1024ull) : (4ull * 1024ull * 1024ull));
-        static_cast<void>(
+        passStagingReleasedBytes +=
             pc_compat::memory::ResourceAliasManager::Instance().TrimIdleNonLocalShadows(
-                nonLocalShadowTarget, /*onlyExclusive=*/!criticalHostCommit));
+                nonLocalShadowTarget, /*onlyExclusive=*/!criticalHostCommit);
         if (srvBacking && (plan.shouldTrimIdleStaging || idleStagingAgeTrim || trimForHostCommit || plan.nonLocalSpillActive || vramTight)) {
             const UINT64 curBufBytes = srvBacking->LiveUmaBufferBytes();
+            a06Maint.phaseLedgerReads[4u].fetch_add(1ull, std::memory_order_relaxed);
             UINT64 effectiveBufTarget = criticalHostCommit ? 0ull
                 : (tightStagingFloors ? (24ull * 1024ull * 1024ull)
                                       : pc_compat::ScarlettVramBudget::kStagingTrimTargetBytes);
@@ -480,18 +624,30 @@ void MaybeRunPresentSmoothVramMaintenance(
             if (curBufBytes > effectiveBufTarget || tightStagingFloors) {
                 const UINT64 trimmedBuf = srvBacking->TrimUmaBuffersTo(effectiveBufTarget);
                 if (trimmedBuf > 0ull) {
+                    if (curBufBytes <= effectiveBufTarget) {
+                        a06Maint.phaseLedgerReads[4u].fetch_add(1ull, std::memory_order_relaxed);
+                    }
                     if (curBufBytes > effectiveBufTarget || srvBacking->RetiredTextureBytes() > 0ull) {
                         markRetiredPending();
                     }
                     GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
                         trimmedBuf, std::memory_order_relaxed);
+                    passStagingReleasedBytes += trimmedBuf;
                 }
             }
+        }
+        a06Maint.stagingTrimPasses.fetch_add(1ull, std::memory_order_relaxed);
+        if (passStagingReleasedBytes > 0ull) {
+            a06Maint.stagingTrimReleasedBytes.fetch_add(
+                passStagingReleasedBytes, std::memory_order_relaxed);
         }
     }
 
     if (trimInternalL1) {
+        // Phase P6 (PostStagingInternalL1): must remain a distinct post-staging read because
+        // TrimIdleTranslatedAsyncStaging and TrimIdleCmdListStagingPools release Bind/Card bytes.
         const UINT64 liveInternalNow = budget->LiveInternalL1Bytes();
+        a06Maint.phaseLedgerReads[5u].fetch_add(1ull, std::memory_order_relaxed);
         const bool tightInternalL1 =
             highPrivateCommit || vramTight || liveInternalNow >= (256ull * 1024ull * 1024ull);
         const bool trimActiveRootPool =
@@ -519,6 +675,16 @@ void MaybeRunPresentSmoothVramMaintenance(
                 const UINT64 shadowTarget = criticalHostCommit ? 0ull
                     : (tightInternalL1 ? (16ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull));
                 static_cast<void>(descriptors->TrimUnalignedRawBufferShadows(shadowTarget));
+            }
+        }
+        a06Maint.internalL1TrimPasses.fetch_add(1ull, std::memory_order_relaxed);
+        if (const auto& ownerAcct = budget->Account()) {
+            const UINT64 liveInternalAfter = ownerAcct->PeekPoolBytes(
+                pc_compat::PhysicalMemoryPool::Bind,
+                pc_compat::PhysicalMemoryPlace::Card);
+            if (liveInternalNow > liveInternalAfter) {
+                a06Maint.internalL1ReleasedBytes.fetch_add(
+                    liveInternalNow - liveInternalAfter, std::memory_order_relaxed);
             }
         }
     }
@@ -763,6 +929,56 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
                 if (!out.empty() && out.back() != '\n') {
                     out.push_back('\n');
                 }
+            } catch (...) {
+            }
+        }
+        char a06Buf[1024]{};
+        if (budget->FormatA06LedgerTelemetrySummary(a06Buf, sizeof(a06Buf), /*resetCallCounters=*/false)) {
+            try {
+                out.append(a06Buf);
+                if (!out.empty() && out.back() != '\n') {
+                    out.push_back('\n');
+                }
+            } catch (...) {
+            }
+        }
+    }
+    {
+        const auto mp = uma_internal::SnapshotUmaMaintenancePassTelemetry(/*resetCounters=*/false);
+        char maintBuf[768]{};
+        const int mn = std::snprintf(
+            maintBuf, sizeof(maintBuf),
+            "[pc_compat][a06_maint_pass] passes=%llu wallUs=%llu maxUs=%llu "
+            "phaseReads(p1=%llu p2=%llu p3=%llu p4=%llu p5=%llu p6=%llu) "
+            "pollTrim=%llu/%.1fMB keptTrim=%llu/%.1fMB retDrain=%llu/%.1fMB "
+            "stgTrim=%llu/%.1fMB intL1Trim=%llu/%.1fMB "
+            "freeScopeMismatch=%llu(globMB=%.1f ownMB=%.1f)\n",
+            static_cast<unsigned long long>(mp.passesRun),
+            static_cast<unsigned long long>(mp.passWallUs),
+            static_cast<unsigned long long>(mp.passMaxWallUs),
+            static_cast<unsigned long long>(mp.phaseLedgerReads[0u]),
+            static_cast<unsigned long long>(mp.phaseLedgerReads[1u]),
+            static_cast<unsigned long long>(mp.phaseLedgerReads[2u]),
+            static_cast<unsigned long long>(mp.phaseLedgerReads[3u]),
+            static_cast<unsigned long long>(mp.phaseLedgerReads[4u]),
+            static_cast<unsigned long long>(mp.phaseLedgerReads[5u]),
+            static_cast<unsigned long long>(mp.asyncPollTrimPasses),
+            static_cast<double>(mp.asyncPollReleasedBytes) * kInvMiB,
+            static_cast<unsigned long long>(mp.keptTrimPasses),
+            static_cast<double>(mp.keptTrimReleasedBytes) * kInvMiB,
+            static_cast<unsigned long long>(mp.retiredDrainPasses),
+            static_cast<double>(mp.retiredDrainedBytes) * kInvMiB,
+            static_cast<unsigned long long>(mp.stagingTrimPasses),
+            static_cast<double>(mp.stagingTrimReleasedBytes) * kInvMiB,
+            static_cast<unsigned long long>(mp.internalL1TrimPasses),
+            static_cast<double>(mp.internalL1ReleasedBytes) * kInvMiB,
+            static_cast<unsigned long long>(mp.globalVsOwnerFreeMismatches),
+            static_cast<double>(mp.lastGlobalFreeHeapBytes) * kInvMiB,
+            static_cast<double>(mp.lastOwnerStreamedFreeBytes) * kInvMiB);
+        if (mn > 0) {
+            try {
+                const size_t mlen = (std::min)(static_cast<size_t>(mn), sizeof(maintBuf) - 1u);
+                out.append(maintBuf, mlen);
             } catch (...) {
             }
         }
