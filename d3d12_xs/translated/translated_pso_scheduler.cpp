@@ -373,6 +373,40 @@ std::atomic<uint64_t> g_computeAdopted{0u};
 std::atomic<uint64_t> g_computeCached{0u};
 std::atomic<uint64_t> g_computeCompiled{0u};
 
+enum class ComputeOutcomeKind { Cached, Compiled, Cancelled, Failed };
+
+// Classification-only outcome accounting. Outstanding decrements stay at call
+// sites so each site's guard (wasInFlight / exchange result / unconditional)
+// and increment/decrement ordering are preserved exactly.
+void RecordComputeOutcome(ComputeOutcomeKind kind) noexcept
+{
+    switch (kind) {
+    case ComputeOutcomeKind::Cached:
+        g_computeReady.fetch_add(1u, std::memory_order_relaxed);
+        g_computeCached.fetch_add(1u, std::memory_order_relaxed);
+        break;
+    case ComputeOutcomeKind::Compiled:
+        g_computeReady.fetch_add(1u, std::memory_order_relaxed);
+        g_computeCompiled.fetch_add(1u, std::memory_order_relaxed);
+        break;
+    case ComputeOutcomeKind::Cancelled:
+        g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
+        break;
+    case ComputeOutcomeKind::Failed:
+        g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
+        break;
+    }
+}
+
+bool IsSlowOrHeavyColdCompute(
+    const PackIndexEntry& entry,
+    const TranslatedPipelineLibrary* library) noexcept
+{
+    return (entry.recordSize > kLargePrewarmRecordBytes) ||
+        ((entry.featureMask & kFeatBvhEmptyBranch) != 0u) ||
+        (library && library->IsSlowCompute(entry.sourceSha256));
+}
+
 enum class SlowThrottleOverride : uint8_t {
     Auto = 0u,
     ForceOff = 1u,
@@ -3117,6 +3151,20 @@ struct LazyComputePsoHandle::Impl {
     {
     }
 
+    // Caller must hold entryMutex. Returns the materialized result and reports
+    // first claim through outJustMaterialized, or nullptr when not materialized.
+    std::shared_ptr<const MaterializedComputePso> ClaimMaterializedLocked(bool* outJustMaterialized) noexcept
+    {
+        if (!materialized.load(std::memory_order_relaxed) || !result) {
+            return nullptr;
+        }
+        const bool firstClaim = !claimed.exchange(true, std::memory_order_acq_rel);
+        if (outJustMaterialized && firstClaim) {
+            *outJustMaterialized = true;
+        }
+        return result;
+    }
+
     bool PublishResult(std::shared_ptr<const MaterializedComputePso> built, HRESULT hr) noexcept
     {
         bool changed = false;
@@ -3132,18 +3180,13 @@ struct LazyComputePsoHandle::Impl {
                     result = std::move(built);
                     materialized.store(true, std::memory_order_release);
                     droppedDesc = std::move(desc);
-                    g_computeReady.fetch_add(1u, std::memory_order_relaxed);
-                    if (fromCache) {
-                        g_computeCached.fetch_add(1u, std::memory_order_relaxed);
-                    } else {
-                        g_computeCompiled.fetch_add(1u, std::memory_order_relaxed);
-                    }
+                    RecordComputeOutcome(fromCache ? ComputeOutcomeKind::Cached : ComputeOutcomeKind::Compiled);
                     changed = true;
                 } else {
                     lastHr = FAILED(hr) ? hr : E_FAIL;
                     permanentlyFailed = true;
                     droppedDesc = std::move(desc);
-                    g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
+                    RecordComputeOutcome(ComputeOutcomeKind::Failed);
                     changed = true;
                 }
             }
@@ -3161,7 +3204,7 @@ struct LazyComputePsoHandle::Impl {
         {
             const std::lock_guard lock(entryMutex);
             if (inFlight.exchange(false, std::memory_order_acq_rel)) {
-                g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
+                RecordComputeOutcome(ComputeOutcomeKind::Cancelled);
                 g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
             }
             if (FAILED(cancelHr) && !materialized.load(std::memory_order_relaxed) && !permanentlyFailed) {
@@ -3293,16 +3336,11 @@ struct LazyComputePsoHandle::Impl {
         HRESULT failHr = S_FALSE;
         {
             const std::lock_guard lock(entryMutex);
-            if (materialized.load(std::memory_order_relaxed) && result) {
-                const bool firstClaim = !claimed.exchange(true, std::memory_order_acq_rel);
-                if (outJustMaterialized && firstClaim) {
-                    *outJustMaterialized = true;
-                }
-                ready = result;
-            } else if (permanentlyFailed) {
+            ready = ClaimMaterializedLocked(outJustMaterialized);
+            if (!ready && permanentlyFailed) {
                 isFailed = true;
                 failHr = lastHr;
-            } else {
+            } else if (!ready) {
                 stillInFlight = inFlight.load(std::memory_order_relaxed);
             }
         }
@@ -3428,10 +3466,7 @@ try
     // Mark historical slow / large / BVH compute entries ONLY for Phase 2
     // cold-compile throttling (Phase 1 cache loads are never throttled, and
     // warm-serving libraries lift the Phase 2 slow limit automatically).
-    const bool isSlowOrHeavyCold =
-        (entry->recordSize > kLargePrewarmRecordBytes) ||
-        ((entry->featureMask & kFeatBvhEmptyBranch) != 0u) ||
-        (lib && lib->IsSlowCompute(entry->sourceSha256));
+    const bool isSlowOrHeavyCold = IsSlowOrHeavyColdCompute(*entry, lib.get());
 
     // Canonical 4-phase compute build submitted to the decoupled scheduler:
     //   Prepare -> TryLoad (CacheLoad lane) -> [TryLoad recheck + CompileAndStore (ColdCompile lane)] -> Publish.
@@ -3549,13 +3584,7 @@ try
         std::shared_ptr<const MaterializedComputePso> ready;
         {
             const std::lock_guard lock(impl_->entryMutex);
-            if (impl_->materialized.load(std::memory_order_relaxed) && impl_->result) {
-                const bool firstClaim = !impl_->claimed.exchange(true, std::memory_order_acq_rel);
-                if (outJustMaterialized && firstClaim) {
-                    *outJustMaterialized = true;
-                }
-                ready = impl_->result;
-            }
+            ready = impl_->ClaimMaterializedLocked(outJustMaterialized);
         }
         if (ready) {
             return ready;
@@ -3575,13 +3604,8 @@ try
         std::shared_ptr<const MaterializedComputePso> alreadyReady;
         {
             const std::lock_guard lock(impl_->entryMutex);
-            if (impl_->materialized.load(std::memory_order_relaxed) && impl_->result) {
-                const bool firstClaim = !impl_->claimed.exchange(true, std::memory_order_acq_rel);
-                if (outJustMaterialized && firstClaim) {
-                    *outJustMaterialized = true;
-                }
-                alreadyReady = impl_->result;
-            } else if (!impl_->permanentlyFailed && !impl_->inFlight.load(std::memory_order_relaxed) &&
+            alreadyReady = impl_->ClaimMaterializedLocked(outJustMaterialized);
+            if (!alreadyReady && !impl_->permanentlyFailed && !impl_->inFlight.load(std::memory_order_relaxed) &&
                 impl_->desc.library && impl_->desc.library->IsWarmCacheServing()) {
                 packPtr = impl_->desc.pack ? impl_->desc.pack : &PackCache::DefaultInstance();
                 deviceKeep = impl_->desc.device;
@@ -4027,9 +4051,7 @@ try
                     auto prepared = std::make_shared<PreparedComputePso>();
                     const PackIndexEntry* entryPtr = &entry;
                     const bool isSlowOrHeavyCold =
-                        (entry.recordSize > kLargePrewarmRecordBytes) ||
-                        ((entry.featureMask & kFeatBvhEmptyBranch) != 0u) ||
-                        library->IsSlowCompute(entry.sourceSha256);
+                        IsSlowOrHeavyColdCompute(entry, library.get());
 
                     g_computeOutstanding.fetch_add(1u, std::memory_order_release);
                     g_computeQueued.fetch_add(1u, std::memory_order_release);
@@ -4047,16 +4069,13 @@ try
                             *prepared = {};
                             g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
                             if (SUCCEEDED(hr)) {
-                                g_computeReady.fetch_add(1u, std::memory_order_relaxed);
-                                if (loadedFromCache) {
-                                    g_computeCached.fetch_add(1u, std::memory_order_relaxed);
-                                } else {
-                                    g_computeCompiled.fetch_add(1u, std::memory_order_relaxed);
-                                }
+                                RecordComputeOutcome(loadedFromCache
+                                    ? ComputeOutcomeKind::Cached
+                                    : ComputeOutcomeKind::Compiled);
                             } else if (IsRetryablePsoCompileFailure(hr)) {
-                                g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
+                                RecordComputeOutcome(ComputeOutcomeKind::Cancelled);
                             } else {
-                                g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
+                                RecordComputeOutcome(ComputeOutcomeKind::Failed);
                             }
                         });
 
@@ -4071,9 +4090,9 @@ try
                     if (FAILED(submitHr)) {
                         g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
                         if (IsRetryablePsoCompileFailure(submitHr)) {
-                            g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
+                            RecordComputeOutcome(ComputeOutcomeKind::Cancelled);
                         } else {
-                            g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
+                            RecordComputeOutcome(ComputeOutcomeKind::Failed);
                         }
                     }
                 }
