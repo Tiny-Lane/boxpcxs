@@ -95,6 +95,8 @@ uint64_t ReadClampedEnvU64(const wchar_t* name, uint64_t defaultVal, uint64_t mi
     return (std::min)((std::max)(static_cast<uint64_t>(parsed), minVal), maxVal);
 }
 
+} // namespace
+
 [[nodiscard]] StablePipelineAdapterIdentity QueryStablePipelineAdapterIdentity(
     const LUID& luid) noexcept
 {
@@ -140,6 +142,8 @@ uint64_t ReadClampedEnvU64(const wchar_t* name, uint64_t defaultVal, uint64_t mi
     }
     return identity;
 }
+
+namespace {
 
 constexpr size_t kMaxComputeHistoryEntries = 8192u;
 constexpr size_t kMaxComputeHistoryFileBytes = 2u * 1024u * 1024u;
