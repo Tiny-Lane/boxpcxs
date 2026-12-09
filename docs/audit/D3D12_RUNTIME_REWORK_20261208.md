@@ -62,6 +62,19 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 
 仍为独立静态候选，不归入此 DLL：Q6 稀疏 Copy 在最终 fence 发布前开放消费者快路；L4 弃置未 Close List 未清理 AliasTwin 录制 journal。后续分别用真实生产发布判词的短 CPU 回归与合法 native Close/Reset 后不提交的录制回归；目前不声称它们导致本局的灯光或几何现象。
 
+### 2026-12-09 08:34（北京时间）：后段室内闪烁确认，设备移除另案
+
+**画面现象已复现，根因未定位。** [定向实机回执](../../../vicebox/runner/build/dot_larp_indoor_off_20261209_0024/run/playtest_report.json)再次核对加载同一冻结 DLL `711CCE3A…`，XSS、FSR Off、game hook=0；实际 SDK/fallback dispatch 0，Off 旁路 178。释放全部输入（SEQ54，232.351 s）后，人物自然转到双层床/灰蓝门/顶灯的同一镜位。约 284.7–296.1 s 的 HUD 6701–6711 对应 11 个独立、连续的 `frame_execution` Present，[窗口逐帧亮度](../../../vicebox/runner/build/dot_larp_indoor_off_20261209_0024/dense-window-frames.json)显示灯芯奇帧 208.90–228.82、偶帧 0.59–1.91（8-bit 亮度）；五次由暗复亮。独立上窗孔 220.58–224.60、暖色墙斑 226.94–233.10，未随灯等幅变化，不支持直接归因全局曝光。逐帧排除 HUD/人物；[独立几何标记](../../../vicebox/runner/build/dot_larp_indoor_off_20261209_0024/optical-registration.json)10/10 相邻对通过，每对左右共 5–7 个锚、中心漂移不超过 2 px（960×540；交并比 ≥0.65）。宽区域 SIFT 在明暗之间受强变化未过；同亮相位 6703/6705 的 SIFT 为 13 内点。[最终配准回执](../../../vicebox/runner/build/dot_larp_indoor_off_20261209_0024/indoor-final-validation.json)还确认同室此前 HUD 6696–6700 灯芯均低于 1.4。见[室内连续样张](../../../vicebox/runner/build/dot_larp_indoor_off_20261209_0024/indoor-flicker-9frames.jpg)。已复现后段症状，不当成旧 P0 f61 暗镜头的同景复现。
+
+**没有定位到首次出错的 pass。** [原生 Present 平面](../../../vicebox/runner/build/dot_larp_indoor_off_20261209_0024/native-present-control.json)晚段诊断帧 109–181 的七组 P0/P2 像素相同、P1 为零，但诊断编号不同于 HUD，每 12 个诊断帧取一组，未抓到目标镜头相邻明/暗成对的原始平面或原生 GI/曝光；不能以稀疏的 P0=P2 排除本次最终合成，且宿主 Off 双线性在 P0 前，仍须按真实输入→输出判断。
+
+**独立 C01：设备移除，不与闪烁合并归因。** 计划 355 s，游戏 326.578 s 提前退出，195 个实际 3D Present；录制/Close 失败为 0。最后成功 Present 记录 6712（窗口最后核验 HUD 6711）；[提交时间线](../../../vicebox/runner/build/dot_larp_indoor_off_20261209_0024/run/telemetry_timeline.jsonl)在 runner 297.752 s 已看到主 Direct fence 38236/38236，下一份 314.319 s 遥测首次看到移除哨兵。最后宿主提交 seq24762 发出 fence 38237、提交前完成 38236，不能说 38237 已完成。另一原生 Direct 的 [QueueDependency 首次观测](../../../vicebox/runner/build/dot_larp_indoor_off_20261209_0024/run/device_removed_trap.txt)返回 `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)`，设备原因为 `DXGI_ERROR_DEVICE_HUNG (0x887A0006)`。事故钩子枚举 5 个原生 Direct、1 个 Copy；[DRED 记录](../../../vicebox/runner/build/dot_larp_indoor_off_20261209_0024/run/telemetry.txt.dred.txt)证明 DRED/sync diag 未启用，无有效 breadcrumb/page fault，`UINT64_MAX` 是[微软定义的移除哨兵](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue)，并非完成或零积压。这与同 DLL 前一轮 280.015 s / 161 个 3D Present 按上限正常结束不同；前一轮最后 6836 的遥测 Direct 是 38331/38330。观察点和最后提交都不等于故障命令；不据此归因于 Q6、灯光、驱动或显存压力。后续若专门重跑 C01，在创建设备前启用 [DRED](https://learn.microsoft.com/en-us/windows/win32/direct3d12/use-dred)，不与画面验证混作性能 A/B。
+
+**下一轮 C05/C06：跟踪 A/B 写入与交付，不先改曝光。** LARP `9b3d8db` 的 `copyback.rs` 说明标题曝光目标交替，Map 不等待，期望读该槽上一份已完成的写回。Box 旧 280 s 的 `tex_map` 仅见 365 个符合 1×1 RGBA32F 外形的 Map；`cp=906` 是录制复制数，`f0=0.022` 是最近任一 256 B FLOAT/UINT 映射首分量的汇总，不辨资源、A/B 或完成值，不能确认标题曝光。当前 `scarlett_texture_readback.cpp` 可以按全局未知 UAV epoch 选中已登记的任一 UAV，且选择时即提前登记复制 epoch，不代表发出或完成；这仍只是待验分界。
+
+1. 沿[已核对的原生 shader/槽身份](../../../vicebox/runner/build/dot_off_dark_evidence_20261208_232916/native-sampling-handoff.json)绑定实际 A/B（亮度直方图合成与 `PS_CalculateExposure`，现有 PCSH 不重译）。在同一室内连续明/暗 Present 取 HDR 输入、对应产出及 Off 前后与 P0/P1/P2；对实际写入资源记 token、backing/mapping 代次、写入 list/queue/fence。若 producer 输出或读取的槽先不同，查历史、局部光照输出及绑定；宿主 Off 输入正常而输出交替则独立追该路径。
+2. 对两个真实 1×1 目标记录写入来源（已知资源写与全局未分类写的区别）、真实 Copy 完成 fence、CPU Map 当时 completed fence 与精确 RGBA bits；若 GPU 写入在预期而已完成的同槽值没有交付，才沿 readback 追旧值。保持原来的非阻塞 Map，不加同步等待或全局采集。只在 FSR Off 验证本问题，不从一次局部光照采样判定整个 GI 或曝光已正确。
+
 ### 后续静态对照（未修改或运行，独立于室内闪亮）
 
 | 项 | 已对照的行为差异 | 最小验证、边界 |
