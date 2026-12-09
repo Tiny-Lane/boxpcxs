@@ -206,14 +206,11 @@ struct PipelineLibraryTelemetry {
     uint64_t compileMissCount = 0;
     uint64_t saveCount = 0;
     uint64_t blobBytes = 0;
-    uint64_t lazyRegisteredCount = 0;
     uint64_t lazyMaterializedCount = 0;
     uint64_t lazyCacheHitCount = 0;
     uint64_t lazyDedupHitCount = 0;
     uint64_t activeDedupEntries = 0;
     uint64_t inFlightCoalescedCount = 0;
-    uint64_t prewarmSubmittedCount = 0;
-    uint64_t prewarmCompletedCount = 0;
     bool warmOnDisk = false;
     bool warmCacheServing = false;
     // Materialized (currently resident) shard count. Distinct from the
@@ -289,10 +286,7 @@ public:
     [[nodiscard]] static uint64_t FingerprintStreamDesc(
         const D3D12_PIPELINE_STATE_STREAM_DESC& desc) noexcept;
 
-    void NoteLazyRegistered() noexcept;
     void NoteLazyMaterialized(bool cacheHit, bool dedupHit = false) noexcept;
-    void NotePrewarmSubmitted() noexcept;
-    void NotePrewarmCompleted() noexcept;
     void RecordQueueWaitUs(uint64_t elapsedUs) noexcept;
     void RecordPrepareUs(uint64_t elapsedUs) noexcept;
     void RecordColdCompileUs(uint64_t elapsedUs) noexcept;

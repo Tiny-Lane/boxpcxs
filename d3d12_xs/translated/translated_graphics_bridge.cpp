@@ -2575,9 +2575,6 @@ void RecordKnownGraphicsPrewarmOutcome(
     } else {
         g_gfxPrewarmFailed.fetch_add(1u, std::memory_order_relaxed);
     }
-    if (library) {
-        library->NotePrewarmCompleted();
-    }
     sync_diag::Note(sync_diag::GfxPrewarmReady, jobKey, static_cast<uint32_t>(result), hasPso);
 }
 
@@ -3369,7 +3366,6 @@ try
                 sync_diag::Note(sync_diag::GfxPrewarmSubmit, jobKey);
                 g_gfxPrewarmQueued.fetch_add(1u, std::memory_order_relaxed);
                 g_gfxPrewarmOutstanding.fetch_add(1u, std::memory_order_relaxed);
-                library->NotePrewarmSubmitted();
 
                 auto target = std::make_shared<GraphicsReplay>();
                 std::shared_ptr<GraphicsTemplateStore> pinnedTransientStore =

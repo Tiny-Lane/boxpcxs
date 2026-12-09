@@ -1128,7 +1128,6 @@ try
         return DXGI_ERROR_UNSUPPORTED;
     }
     pack.NoteLazyRegistered();
-    lib->NoteLazyRegistered();
     return S_OK;
 }
 catch (...) {

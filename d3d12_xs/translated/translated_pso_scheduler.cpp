@@ -3101,8 +3101,7 @@ struct LazyComputePsoHandle::Impl {
         bool loadedFromDedup,
         uint64_t nativeCompileUs,
         const PackCache* packPtr,
-        TranslatedPipelineLibrary* lib,
-        bool countPrewarmCompleted) noexcept
+        TranslatedPipelineLibrary* lib) noexcept
     {
         // Memory pressure / OOM or shutdown cancels in-flight so a future
         // demand can retry once memory recovers (never permanently poisons).
@@ -3137,9 +3136,6 @@ struct LazyComputePsoHandle::Impl {
                 }
                 if (lib) {
                     lib->NoteLazyMaterialized(loadedFromCache, loadedFromDedup);
-                    if (countPrewarmCompleted) {
-                        lib->NotePrewarmCompleted();
-                    }
                 }
             }
             return mat;
@@ -3395,7 +3391,7 @@ try
             (void)strong->impl_->PublishComputeOutcome(
                 hr, std::move(built), prepared->rootSignature, prepared->plan,
                 loadedFromCache, loadedFromDedup, *nativeCompileUs,
-                packPtr, lib.get(), priority == PsoCompilePriority::BackgroundPrewarm);
+                packPtr, lib.get());
         });
 
     PsoBuildExecutionOptions execOpts{};
@@ -3422,9 +3418,6 @@ try
         } else {
             (void)compilerKeep->PriorityPromoteAtLeast(jobKey, requested);
         }
-    }
-    if (lib && priority == PsoCompilePriority::BackgroundPrewarm) {
-        lib->NotePrewarmSubmitted();
     }
     return subHr;
 }
@@ -3537,7 +3530,7 @@ try
                 auto mat = impl_->PublishComputeOutcome(
                     S_OK, std::move(res.pipeline), std::move(res.rootSignature), std::move(res.plan),
                     /*loadedFromCache=*/true, res.loadedFromDedup, /*nativeCompileUs=*/0ull,
-                    packPtr, lib.get(), /*countPrewarmCompleted=*/false);
+                    packPtr, lib.get());
                 if (mat) {
                     if (outJustMaterialized && firstClaim) {
                         *outJustMaterialized = true;
@@ -3960,7 +3953,6 @@ try
 
                     g_computeOutstanding.fetch_add(1u, std::memory_order_release);
                     g_computeQueued.fetch_add(1u, std::memory_order_release);
-                    library->NotePrewarmSubmitted();
 
                     ComputePsoPhaseOptions phaseOptions{};
                     phaseOptions.fallbackLibrary = library.get();
@@ -3986,7 +3978,6 @@ try
                             } else {
                                 g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
                             }
-                            library->NotePrewarmCompleted();
                         });
 
                     PsoBuildExecutionOptions execOpts{};
@@ -4003,7 +3994,6 @@ try
                         } else {
                             g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
                         }
-                        library->NotePrewarmCompleted();
                     }
                 }
             }
@@ -4080,9 +4070,6 @@ try
         shard.handles.insert_or_assign(titlePsoKey, handle);
     }
     pack.NoteLazyRegistered();
-    if (lib) {
-        lib->NoteLazyRegistered();
-    }
     if (createdNewHandle && PrewarmComputePsoEnabled()) {
         if (warm) {
             // Keep historical compute prewarm at Normal priority (matching
