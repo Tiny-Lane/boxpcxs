@@ -2418,7 +2418,6 @@ HRESULT CompileAndStorePreparedGraphicsPso(
 void PublishLazyGraphicsOutcome(
     const PreparedGraphicsPso& prepared,
     const cache::PackCache& pack,
-    cache::TranslatedPipelineLibrary* library,
     const LazyGraphicsPsoMaterializer::PublishCallback& publish,
     HRESULT hr,
     ComPtr<ID3D12PipelineState> built,
@@ -2550,7 +2549,6 @@ bool IsStaleGraphicsReplayBindHr(HRESULT hr) noexcept
 }
 
 void RecordKnownGraphicsPrewarmOutcome(
-    cache::TranslatedPipelineLibrary* library,
     uint64_t jobKey,
     HRESULT result,
     bool hasPso,
@@ -2853,7 +2851,7 @@ try
                     return;
                 }
                 PublishLazyGraphicsOutcome(
-                    *prepared, pack, library.get(), publishCb,
+                    *prepared, pack, publishCb,
                     hr, std::move(built), loadedFromCache, loadedFromDedup);
             },
             std::move(phaseOptions));
@@ -2874,7 +2872,7 @@ try
             bool loadedFromCache, bool loadedFromDedup) {
             if (hr == S_OK && built) {
                 PublishLazyGraphicsOutcome(
-                    *prepared, pack, library.get(), publish,
+                    *prepared, pack, publish,
                     S_OK, std::move(built), loadedFromCache, loadedFromDedup);
             }
         },
@@ -2933,7 +2931,7 @@ try
             sync_diag::Note(sync_diag::GfxPublish, jobKey, static_cast<uint32_t>(hr),
                 static_cast<bool>(built));
             PublishLazyGraphicsOutcome(
-                *prepared, *packPtr, library.get(), publishCb,
+                *prepared, *packPtr, publishCb,
                 hr, std::move(built), loadedFromCache, loadedFromDedup);
         },
         std::move(asyncOptions));
@@ -3411,7 +3409,7 @@ try
                             target->prepared = {};
                         }
                         RecordKnownGraphicsPrewarmOutcome(
-                            library.get(), jobKey, result, hasPso, target->staleRecord, loadedFromCache);
+                            jobKey, result, hasPso, target->staleRecord, loadedFromCache);
                     },
                     /*elapsedMsOut=*/nullptr,
                     /*emitSyncDiag=*/true,
@@ -3425,7 +3423,7 @@ try
                 const HRESULT hr = compiler->SubmitPhased(
                     std::move(prewarmKey), std::move(phases), execOpts);
                 if (FAILED(hr)) {
-                    RecordKnownGraphicsPrewarmOutcome(library.get(), jobKey, hr, false, false, false);
+                    RecordKnownGraphicsPrewarmOutcome(jobKey, hr, false, false, false);
                 }
             }
             if (blobWarmMode && templateStore) {
