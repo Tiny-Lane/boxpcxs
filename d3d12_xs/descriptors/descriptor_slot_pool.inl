@@ -145,7 +145,7 @@ inline UINT ScarlettDescriptorBridge::DynamicTablePool::WideZoneReserveEndLocked
 }
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::CanSatisfyLocked(
-    UINT count, bool fromHighEnd, bool allowWideZoneSpill) const noexcept
+    UINT count, bool fromHighEnd) const noexcept
 {
     if (!count || count > freeCount.load(std::memory_order_relaxed)) {
         return false;
@@ -157,7 +157,7 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::CanSatisfyLocked(
         return false;
     }
     const UINT wideReserveEnd = WideZoneReserveEndLocked();
-    if (allowWideZoneSpill || !fromHighEnd || count > 128u || wideReserveEnd == 0u) {
+    if (!fromHighEnd || count > 128u || wideReserveEnd == 0u) {
         return true;
     }
     // Disjoint coalesced runs mean the globally highest-start run >= count also
@@ -194,7 +194,7 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::TriggerPressureDrain(
     const auto canSatisfy = +[](void* context) noexcept {
         const auto& req = *static_cast<const Request*>(context);
         std::lock_guard lock(req.pool->mutex);
-        return req.pool->CanSatisfyLocked(req.count, req.fromHighEnd, /*allowWideZoneSpill=*/false);
+        return req.pool->CanSatisfyLocked(req.count, req.fromHighEnd);
     };
     s_pressureDrainCount.fetch_add(1ull, std::memory_order_relaxed);
     if (targetPool) {

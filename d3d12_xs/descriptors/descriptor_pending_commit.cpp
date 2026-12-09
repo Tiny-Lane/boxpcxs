@@ -1509,7 +1509,7 @@ try
                             (effTok.magic == kCpuMirrorTokenMagic &&
                              UnpackKind(effTok.kindAndGen) == kCpuMirrorKindDeferredUmaTex);
                         if (SyncDirectMirroredSlot(
-                                *targetHeap, slot, effTok, /*allowForceCbvRestage=*/false, sig,
+                                *targetHeap, slot, effTok, sig,
                                 pendingSeq, /*rematerializeIfUninit=*/true,
                                 /*allowDeferredTexCreate=*/true,
                                 resolvedStamp.epoch, resolvedStamp.guardShard)) {

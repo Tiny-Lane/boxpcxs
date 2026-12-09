@@ -1032,10 +1032,10 @@ public:
         // Caller holds mutex. Exact largest contiguous interval, not a
         // historical failed request or a scan of the descriptor bitmap.
         UINT LargestFreeRunLocked() const noexcept;
-        bool CanSatisfyLocked(UINT count, bool fromHighEnd = false,
-                              bool allowWideZoneSpill = true) const noexcept;
 
     private:
+        // Pressure relief is sufficient only if small high-end leases fit without spilling.
+        bool CanSatisfyLocked(UINT count, bool fromHighEnd) const noexcept;
         static constexpr UINT kNone = UINT_MAX;
         static constexpr UINT kAllocated = 1u << 31u;
         static constexpr UINT kBucketShift = 8u; // 256 slots per address bucket
@@ -4387,7 +4387,6 @@ private:
     }
 
     bool SyncDirectMirroredSlot(Heap& heap, UINT slot, const CpuMirrorToken& tok,
-                                bool allowForceCbvRestage = true,
                                 uint64_t sigOverride = 0ull,
                                 uint64_t pendingSeq = 0ull,
                                 bool rematerializeIfUninit = false,

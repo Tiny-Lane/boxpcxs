@@ -1642,7 +1642,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 ++popProf.syncCalls;
                                 ++popProf.syncDirCalls;
                                 syncRan = SyncDirectMirroredSlot(*matchedHeap, srcSlot, curTokens[i],
-                                    /*allowForceCbvRestage=*/false, sig, 0ull, /*rematerializeIfUninit=*/true);
+                                    sig, 0ull, /*rematerializeIfUninit=*/true);
                                 if (udProfEnabled) {
                                     const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
                                     popProf.syncTicks += dt;
@@ -3931,7 +3931,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const UINT slot = index + relative;
             const uint64_t current = (slot < sigCount) ? sigs[slot].load(std::memory_order_acquire) : 0ull;
             if (tok.magic != kCpuMirrorTokenMagic) {
-                if (current != 0ull && SyncDirectMirroredSlot(*matchedHeap, slot, tok, false)) anySynced = true;
+                if (current != 0ull && SyncDirectMirroredSlot(*matchedHeap, slot, tok)) anySynced = true;
                 return true;
             }
             const uint64_t sig = ComputeCpuMirrorTokenSig(tok);
@@ -3948,7 +3948,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             if (IsTokenSigMatched(tok, sig, current) && (!rematerialize || slotState == Heap::kSlotStateNative)) {
                 return true;
             }
-            anySynced |= SyncDirectMirroredSlot(*matchedHeap, slot, tok, false, sig, 0ull, rematerialize);
+            anySynced |= SyncDirectMirroredSlot(*matchedHeap, slot, tok, sig, 0ull, rematerialize);
             return true;
         };
 
@@ -5672,8 +5672,7 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                                     continue;
                                 }
                                 const bool ok = SyncDirectMirroredSlot(
-                                    *heap, slot, tok, /*allowForceCbvRestage=*/false,
-                                    sig, /*pendingSeq=*/0ull, /*rematerializeIfUninit=*/true,
+                                    *heap, slot, tok, sig, /*pendingSeq=*/0ull, /*rematerializeIfUninit=*/true,
                                     /*allowDeferredTexCreate=*/false);
                                 if (ok) {
                                     ++totalSynced;
@@ -5788,7 +5787,7 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                         const bool hasSig = sigs && slot < sigCount;
                         if (tokenHandled(hasSig ? sigs[slot].load(std::memory_order_acquire) : 0ull)) continue;
                         const bool allowTexCreate = allowDeferredUmaTex && !watchTexBudgetHit;
-                        if (SyncDirectMirroredSlot(*heap, slot, tok, false, sig, 0ull, false, allowTexCreate)) {
+                        if (SyncDirectMirroredSlot(*heap, slot, tok, sig, 0ull, false, allowTexCreate)) {
                             ++totalSynced;
                             cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
                         } else {
@@ -5854,7 +5853,7 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                             const uint64_t sig = ComputeCpuMirrorTokenSig(tok);
                             if (sig == 0ull || prevSig != ComputeFailedTokenSig(sig)) return true;
                             const bool allowTexCreate = allowDeferredUmaTex && !watchTexBudgetHit;
-                            if (SyncDirectMirroredSlot(*heap, slot, tok, false, sig, 0ull, false, allowTexCreate)) {
+                            if (SyncDirectMirroredSlot(*heap, slot, tok, sig, 0ull, false, allowTexCreate)) {
                                 ++totalSynced;
                                 cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
                             } else if (!allowTexCreate && sigs[slot].load(std::memory_order_acquire) == prevSig) {
@@ -6168,7 +6167,7 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                         // Still bind immediately if the texture is already cached in VRAM,
                         // and install the 1x1 neutral gray placeholder (never raw NULL 0,0,0,0)
                         // when uncached so YCbCr/YCoCg shaders never sample neon green (0,190,0).
-                        if (SyncDirectMirroredSlot(*heap, slot, effectiveTok, false, sig, pendingSeq,
+                        if (SyncDirectMirroredSlot(*heap, slot, effectiveTok, sig, pendingSeq,
                                                    coldEvicted, /*allowDeferredTexCreate=*/false,
                                                    resolvedStamp.epoch, resolvedStamp.guardShard)) {
                             ++totalSynced;
@@ -6192,7 +6191,7 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                         return true;
                     }
                 }
-                if (SyncDirectMirroredSlot(*heap, slot, effectiveTok, false, sig, pendingSeq,
+                if (SyncDirectMirroredSlot(*heap, slot, effectiveTok, sig, pendingSeq,
                                            coldEvicted, allowColdCreate,
                                            resolvedStamp.epoch, resolvedStamp.guardShard)) {
                     ++totalSynced;

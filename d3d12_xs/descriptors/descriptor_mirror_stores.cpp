@@ -3460,7 +3460,7 @@ try
                     ? ComputeCpuMirrorTokenSig(tok) : 0ull;
                 const bool allowTexCreate = isSubmission && allowDeferredTexCreate && !rebindTexBudgetHit;
                 if (SyncDirectMirroredSlot(
-                        heap, slot, tok, /*allowForceCbvRestage=*/false, sig, 0ull,
+                        heap, slot, tok, sig, 0ull,
                         /*rematerializeIfUninit=*/true, allowTexCreate)) {
                     ++total;
                     cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);

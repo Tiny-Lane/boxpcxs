@@ -3021,7 +3021,6 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
 }
 
 bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, const CpuMirrorToken& tok,
-    bool allowForceCbvRestage,
     uint64_t sigOverride,
     uint64_t pendingSeq,
     bool rematerializeIfUninit,
@@ -3036,13 +3035,12 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     const uint64_t sig = (sigOverride != 0ull)
         ? sigOverride
         : ((tok.magic == kCpuMirrorTokenMagic) ? ComputeCpuMirrorTokenSig(tok) : 0ull);
-    const bool forceCbvRestage = allowForceCbvRestage && (sig != 0ull) && IsRestageableCbvToken(tok);
     std::atomic<uint64_t>* sigs = heap.EnsureLastSyncedTokenSigs();
     if (sigs && slot < heap.lastSyncedTokenSigCount_) {
         const bool slotStillNative =
             !rematerializeIfUninit || (sig == 0ull) ||
             heap.initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateNative;
-        if (!forceCbvRestage && slotStillNative) {
+        if (slotStillNative) {
             const uint64_t curSig = sigs[slot].load(std::memory_order_acquire);
             if (IsTokenSigMatched(tok, sig, curSig)) {
                 return false;
@@ -3285,7 +3283,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             const bool slotStillNativeLocked =
                 !rematerializeIfUninit || (sig == 0ull) ||
                 heap.initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateNative;
-            if (!forceCbvRestage && slotStillNativeLocked) {
+            if (slotStillNativeLocked) {
                 if (IsTokenSigMatched(tok, sig, lockedSig)) {
                     return false;
                 }
@@ -3414,7 +3412,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                     (void)heap.AcquireLiveStrideBuffer(device_.Get());
                 }
                 heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
-                heap.StoreLastSyncedTokenSig(slot, sig, forceCbvRestage);
+                heap.StoreLastSyncedTokenSig(slot, sig);
                 heap.ClearDeferredTexPending(slot);
                 // A direct table/mirror sync can publish the local pending write
                 // before the bindless dirty sweep reaches it. Retire that exact
@@ -3461,8 +3459,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                     std::memory_order_release);
                 // Preserve a cold marker across a failed on-demand upload. A
                 // rolling scan must not turn it into an eager topology retry.
-                heap.StoreLastSyncedTokenSig(slot, forceCbvRestage ? 0ull :
-                    (wasEvicted ? lockedSig : ComputeFailedTokenSig(sig)));
+                heap.StoreLastSyncedTokenSig(slot, wasEvicted ? lockedSig : ComputeFailedTokenSig(sig));
                 heap.ClearDeferredTexPending(slot);
                 if (noAccessDeferredRetry) {
                     heap.SetDeferredTexNoAccess(slot);
