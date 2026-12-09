@@ -323,7 +323,6 @@ public:
 
 private:
     friend class AsyncPsoCompiler;
-    void RecordCompileMiss(uint64_t elapsedUs) noexcept;
     void RecordInFlightCoalesced() noexcept;
 
     struct Impl;

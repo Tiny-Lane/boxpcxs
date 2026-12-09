@@ -1960,10 +1960,6 @@ catch (...) {
     return E_FAIL;
 }
 
-void TranslatedPipelineLibrary::RecordCompileMiss(uint64_t elapsedUs) noexcept
-{
-    RecordColdCompileUs(elapsedUs);
-}
 void TranslatedPipelineLibrary::RecordInFlightCoalesced() noexcept { impl_->inFlightCoalescedCount.fetch_add(1, std::memory_order_relaxed); }
 void TranslatedPipelineLibrary::NoteLazyRegistered() noexcept { impl_->lazyRegisteredCount.fetch_add(1, std::memory_order_relaxed); }
 void TranslatedPipelineLibrary::NoteLazyMaterialized(bool cacheHit, bool dedupHit) noexcept
@@ -1980,7 +1976,7 @@ void TranslatedPipelineLibrary::RecordQueueWaitUs(uint64_t elapsedUs) noexcept {
 void TranslatedPipelineLibrary::RecordPrepareUs(uint64_t elapsedUs) noexcept { impl_->prepareTiming.Record(elapsedUs); }
 // Single accounting entry for cold-compile time: the miss count and the
 // stage-timing ledger advance together on both the synchronous executor
-// path (RecordColdCompileUs) and the async worker path (RecordCompileMiss).
+// path and the async worker path.
 void TranslatedPipelineLibrary::RecordColdCompileUs(uint64_t elapsedUs) noexcept
 {
     impl_->compileMissCount.fetch_add(1, std::memory_order_relaxed);

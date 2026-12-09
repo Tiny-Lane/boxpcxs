@@ -1581,7 +1581,7 @@ struct AsyncPsoCompiler::Impl {
         outFromCache = outcome.resolvedFromCache;
         outFromDedup = outcome.resolvedFromDedup;
         if (library && !IsRetryablePsoCompileFailure(hr) && !outcome.resolvedFromCache) {
-            library->RecordCompileMiss(pso_internal::ElapsedUs(start));
+            library->RecordColdCompileUs(pso_internal::ElapsedUs(start));
             if (pso && outcome.storedLibrary != library.get()) {
                 (void)library->StorePipeline(key.c_str(), pso.Get());
             }
