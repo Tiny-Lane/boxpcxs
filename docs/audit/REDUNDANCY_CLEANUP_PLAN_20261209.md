@@ -120,7 +120,6 @@ R116 与 R151 已于确定批次修复并合入，正文移至 Git 历史。以�
 | 编号 | 问题 | 风险 |
 | --- | --- | --- |
 | NEW-PSO2-4 | `UnifiedComputeBuildResult` 的 cacheKey、loadedFromCache、missingInInspect、storedToLibrary 在本仓无读者，但离线预热工具 `boxpcxs-runner/pipeline/precompile_shaders/precompile_shaders.cpp:943-960` 实际读取四项做 cached/missing/compiled 分类与告警；仅仓内口径的无读者结论不成立 | 中：须先把分类改为单一结果枚举出参并同步迁移离线工具两仓后方可删字段；三个耗时字段按 §2.10 相邻项另行处理 |
-| NEW-PSO2-7 | 计算预热发布计数三处重复、慢/重判定两处逐字重复、就绪领取三处重复 | 中：新增计算侧单一登记辅助，须保持递减守卫差异 |
 | NEW-PSO2-9 | 根签名命中计数两路径不一致，`outCacheHit` 仅测试使用 | 低中：删参数并统一命中/未命中定义 |
 | NEW-PSO2-10 | 根签名与计算计划命中路径重复设备归属查询，键内已有设备与适配器标识 | 中：删命中路径接口查询，前提为销毁路径必经按设备清除 |
 | NEW-PSO2-11 | 根签名键函数公开面过大、同文件十六进制格式化三份实现、后缀长度重复计算、版本别名仅测试使用 | 低：迁入测试可见接缝并提取单一格式化辅助 |
