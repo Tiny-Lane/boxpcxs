@@ -197,7 +197,7 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 ### 2026-12-09：活跃缺陷与兼容差异（不列已验收修复）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **37 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 35 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 37。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **38 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 36 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 38。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
@@ -229,6 +229,7 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 | --- | --- | --- |
 | C01 / 实机 | 旧 `711CCE3A…` 室内在 326.578 s 报应用 `DEVICE_HUNG`（DRED 未开）；新 `24A3C47A…` 的 DRED 轮无应用 trap，但时限退出异常且 Windows 单独证实 141。不能用 Present6712/7449 或最后队列进度指认为故障指令，不把 Windows 证据与旧 trap 等同。 | 保留既有原始工件；以后有明确诊断窗口时创建设备前开启 DRED，同路线/pack/FSR Off 观察自然复现，不人为制造挂起、不把时限内没发生当作修复。 |
 | C05-Indoor / 实机 | 旧固定视角真 Present6701–6711 灯芯按奇偶明灭；新原生 ordinal184/187 的灯光差异已见于 P0，最终合成不是两帧差异的首次产生阶段。原生 GI/曝光与 Off bypass 之间仍未定位。同场设备移除是独立事件。 | 同镜头逐真实 Present 采相邻明暗、真实 A/B 资源、producer/Copy/fence 及 Off 前后和 P0/P1/P2；先定首个错误阶段，再选修复。详见上文静止灯光事件。 |
+| C04-NeutralGraySignal / 源码 | `srv_backing_upload.cpp` 的 NeutralGray 填充与重叠 mip Copy 共用同一 ring。两条都先提交 Execute 后发 `Signal`；失败只暂存目标（Copy 还暂存源）引用，`slot.fenceVal` 仍为 0，另一次正常分配仍可把该槽视为空闲并重置 allocator、覆盖保活。在原工作未完成时不满足 [Allocator::Reset 合同](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandallocator-reset)。区别于其它 uploader/Detile 的失败时直接释放：此处是引用仍在却无不可重用状态。未观察实机触发，不归因室内闪烁或 Windows 141。 | 区分未提交、已提交有完成点、已提交未确认完成；两条分支共用封存规则，不能用未知 fence 当空闲或假称完成。允许恢复验证时先用独立状态机核对失败记录的保持与正常完成退役，实际 GPU 只做正常填充、overlap、退役及像素读回，不制造原生 Signal 错误或卡死。 |
 | C06-Lease / 源码 | placed-buffer selective readback 的提交快路用当前 backing tag + token 猜布局，而实际可安全发布仅在该录制捕获 `PlacedBufferReadback::selectivePhysicalLayout_`。不是图像 readback 的 layout 问题。 | 同一自有映射的「已登记未捕获→确实捕获→重新初始化清空」CPU metadata 验证，不放行无生产 lease；验证已获得 lease 的正常路径。 |
 | C06-TexState / 源码 | `MappedTextureReadbackHub` 对普通 UAV-only、原生 UAV 状态未衰减的 DEFAULT 纹理固定发 COMMON↔COPY_SOURCE；LARP `copyback.rs` 取真实 layout。旧 1×1 统计无法证明这是当前曝光。 | CPU planner 核对真实 UAV 前后态，未跟踪与 split 延后；修后只提交合法的状态转换和小纹理回读，再查正常 UAV 使用。 |
 | C03-PredLatch / 源码 | `VTableResolveQueryDataX` 为了 CPU 镜像临时清谓词再按原地址重设；同一槽后来改写后能重新取得新值，但 [D3D12 谓词](https://learn.microsoft.com/en-us/windows/win32/direct3d12/predication)应保持游戏显式设置时锁存值。旧游戏遥测 `pred(set=0)`。 | 两次正常结束的 query 在同一合法槽写不同结果；只由 title 显式设一次 predicate，另验内部镜像不改变后续正常图块及 readback。 |

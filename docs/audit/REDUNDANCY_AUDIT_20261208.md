@@ -115,6 +115,12 @@
 - **纹理内容缓存** `90eee87`：删除未消费的 mip-copy 与 kept trim 累计字节及仅为前者计算范围的纯 helper；真实 mip-copy/trim 次数、已保留字节、容量、LRU、回收/退休、Copy 分支与日志字段不变。R64、H04a2 等实际 GPU 或物理归属不据此关闭。
 - **计划与工作区边界**：R52 的合并 barrier 直方图仅在工作区未暂存的 profiler，当前 HEAD 未有该直方图，不能当作已删；R35 的 bool 包装另有 24 个测试消费，其中包含两份现有待提交测试。此轮保持用户工作区与清理计划原样。三组均无新构建、跑测、GPU 或游戏。
 
+### 2026-12-09 11:13（北京时间）：时钟埋点与原生 buffer fixture
+
+- **CPU/Frame timestamp** `9e62784`：删除无构造者的 QPC 计时对象与其三处私有 helper，真实 `PhaseProfileEnabled` 保留；删除 frame tracker 无读 accessor、恒空输出和始终丢弃的返回，实际有效性、copy ticks、连续序号记录及 slot 退休没变。没有修改 Present、title readback 或时钟 owner 问题。
+- **B8 fixture** `0b37230`：H13 PageDir native owner、UAV-01 和并发 CBV 三个合法场景沿用真实资源创建，只复用六个同值 HeapProps/BufferDesc；原有 state、节点掩码、COM、真实同步、读回和断言不变。零节点掩码及其它 oracle 不改。H13 仍待原生验收。
+- **R64**：当前五仓唯一个 overlap mip 调用固定非空 owner/异步，真正 neutral-gray 填充仍有同步路径。此次只在运行审计记录共用环 Signal 后保活/复用风险，不用固定参数移除代替生命周期修复。全组仅静态检查，未执行构建、测试、GPU 或游戏。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |
