@@ -706,7 +706,8 @@ void ScarlettCommandList::RecordFailure(const char* opName, UINT slot, void* cal
 
 class ScarlettCommandListExternalPassNotifier final
     : public pc_compat::IScarlettExternalPassNotifier
-    , public pc_compat::IScarlettExternalPassResourceScope {
+    , public pc_compat::IScarlettExternalPassResourceScope
+    , public pc_compat::IScarlettExternalRecordingLifetime {
 public:
     explicit ScarlettCommandListExternalPassNotifier(ScarlettCommandList* owner) noexcept
         : owner_(owner)
@@ -944,6 +945,19 @@ public:
         return hr;
     }
 
+    HRESULT STDMETHODCALLTYPE RetainExternalRecordingObject(IUnknown* object) noexcept override
+    {
+        if (!object || !owner_ || !owner_->desktop || owner_->closed) {
+            return E_INVALIDARG;
+        }
+        if (FAILED(owner_->recordingStatus)) {
+            return owner_->recordingStatus;
+        }
+        // The compute recording transfers these references to sealed segments
+        // and includes them in every submission's fence-backed keep-alive.
+        return owner_->computeRecording.RetainExternalObject(object) ? S_OK : E_OUTOFMEMORY;
+    }
+
 private:
     ScarlettCommandList* owner_ = nullptr;
     cmdlist_barrier_state::ExternalPassStateScope activeScope_{};
@@ -1039,7 +1053,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID
         return S_OK;
     }
     if (IsEqualIID(iid, pc_compat::kScarlettExternalPassNotifierIid) ||
-        IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid)) {
+        IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid) ||
+        IsEqualIID(iid, pc_compat::kScarlettExternalRecordingLifetimeIid)) {
         if (!self) {
             return E_FAIL;
         }
@@ -1056,9 +1071,13 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID
         auto* const concrete =
             static_cast<ScarlettCommandListExternalPassNotifier*>(self->externalPassNotifier.get());
         AddRef(list);
-        *out = IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid)
-            ? static_cast<void*>(static_cast<pc_compat::IScarlettExternalPassResourceScope*>(concrete))
-            : static_cast<void*>(static_cast<pc_compat::IScarlettExternalPassNotifier*>(concrete));
+        if (IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid)) {
+            *out = static_cast<pc_compat::IScarlettExternalPassResourceScope*>(concrete);
+        } else if (IsEqualIID(iid, pc_compat::kScarlettExternalRecordingLifetimeIid)) {
+            *out = static_cast<pc_compat::IScarlettExternalRecordingLifetime*>(concrete);
+        } else {
+            *out = static_cast<pc_compat::IScarlettExternalPassNotifier*>(concrete);
+        }
         return S_OK;
     }
     const bool supportsIid = self->standardView

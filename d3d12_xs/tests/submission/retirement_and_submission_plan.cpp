@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "../../../common/scarlett_native_unwrap.h"
 #include "../../memory/page_directory_test_access.h"
 #include "c01_c06_p03_queue_oracles.h"
 
@@ -1389,6 +1390,105 @@ int RunCmdListResetAndAllocatorRetention()
     return kTestRcPass;
 }
 
+int RunExternalRecordingLifetime()
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::d3d12_internal::queue_state_detail;
+    using Lease = pc_compat::tests::submission::detail::TrackedLeaseObject;
+
+    // The asynchronous Release worker may hold the lease until queue teardown.
+    std::atomic<uint32_t> destroyed{0u};
+    DirectQueueFixture fx;
+    if (!fx.Init()) {
+        return ReturnTestBlocked("External recording lifetime fixture device init failed");
+    }
+    const auto check = [](bool passed, const char* stage) {
+        if (!passed) std::printf("FAIL external recording lifetime: %s\n", stage);
+        return passed;
+    };
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> nativeList;
+    ComPtr<ID3D12Fence> gate;
+    ComPtr<ID3D12Resource> upload, readback;
+    if (FAILED(fx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(fx.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            allocator.Get(), nullptr, IID_PPV_ARGS(&nativeList))) ||
+        FAILED(fx.device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))) ||
+        !fx.CreateBuffer(4ull, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload) ||
+        !fx.CreateBuffer(4ull, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback)) {
+        return kTestRcFail;
+    }
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+        new ScarlettCommandList(std::move(nativeList), allocator.Get(), false, nullptr),
+        &ScarlettCommandList::Release);
+    std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, fx.queue, {}},
+        &ScarlettCommandQueue::Release);
+    if (!list->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) {
+        return kTestRcFail;
+    }
+
+    ComPtr<Lease> lease;
+    lease.Attach(new Lease(&destroyed));
+    ComPtr<IScarlettExternalRecordingLifetime> lifetime;
+    ComPtr<IScarlettExternalPassNotifier> notifier;
+    if (!check(UnwrapScarlettNativeCommandList(list.get(), nativeList) &&
+            QueryScarlettExternalPassNotifier(list.get(), notifier) &&
+            QueryScarlettExternalRecordingLifetime(list.get(), lifetime), "unwrap and query private IIDs")) {
+        return kTestRcFail;
+    }
+    {
+        ScopedExternalNativeComputePass externalPass(notifier.Get());
+        if (!check(SUCCEEDED(lifetime->RetainExternalRecordingObject(lease.Get())),
+                   "retain recording object before native work")) {
+            return kTestRcFail;
+        }
+        nativeList->CopyBufferRegion(readback.Get(), 0u, upload.Get(), 0u, 4u);
+    }
+    lease.Reset();
+    notifier.Reset();
+    lifetime.Reset();
+    if (!check(SUCCEEDED(ScarlettCommandList::Close(list.get())) &&
+            destroyed.load(std::memory_order_acquire) == 0u, "unsubmitted closed list retains lease")) {
+        return kTestRcFail;
+    }
+
+    void* const lists[]{list.get()};
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+    DrainOrderedAsyncSubmitLaneForGlobalSync();
+    const UINT64 firstFence = queue->submission.LastSignaledValueSnapshot();
+    if (!check(firstFence > 0ull && SUCCEEDED(queue->submission.Drain()) &&
+            destroyed.load(std::memory_order_acquire) == 0u, "retirement leaves closed list replayable")) {
+        return kTestRcFail;
+    }
+
+    if (!check(SUCCEEDED(queue->submission.WaitExternalFence(gate.Get(), 1ull)), "queue gate wait")) {
+        return kTestRcFail;
+    }
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+    DrainOrderedAsyncSubmitLaneForGlobalSync();
+    const bool replaySubmitted = queue->submission.LastSignaledValueSnapshot() > firstFence;
+    list.reset();
+    const bool retainedWhileBlocked = destroyed.load(std::memory_order_acquire) == 0u;
+    // Always allow the queue to drain, including when the lifetime assertion fails.
+    const HRESULT opened = gate->Signal(1ull);
+    if (!check(SUCCEEDED(opened) && SUCCEEDED(queue->submission.Drain()), "retire the gated replay")) {
+        return kTestRcFail;
+    }
+    queue.reset();
+    const bool released = destroyed.load(std::memory_order_acquire) == 1u;
+    if (!check(replaySubmitted, "closed list is submitted again behind gate") ||
+        !check(retainedWhileBlocked, "lease survives caller list release during gated replay") ||
+        !check(released, "lease released after recording and fence retirement")) {
+        return kTestRcFail;
+    }
+    std::puts("PASS: external recording lifetime survives closed-list replay and GPU fence retirement");
+    return kTestRcPass;
+}
+
 // Historical ID: Phase B + Step 2D entry cleanup (P0-R1 unified UMA plan, P0-R2 GPU write journal, P0-R3 binding cache, P0-R5 two-sided alias fast-skip).
 int RunSubmissionPlanAndAliasFastSkip()
 {
@@ -2358,6 +2458,10 @@ void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner
         "cmdlist-reset-and-allocator-retention", "submission", "retirement", kDepGpu, true, true, false,
         "Command-list Reset (compute-only/pure-graphics) and wrapped allocator Reset retention release",
         []() { return RunCmdListResetAndAllocatorRetention(); }));
+    cases.push_back(MakeCaseSpec(
+        "external-recording-lifetime", "submission", "retirement,ffx", kDepGpu, true, true, false,
+        "External recording COM lifetime through a gated closed-list replay",
+        []() { return RunExternalRecordingLifetime(); }));
     cases.push_back(MakeCaseSpec(
         "submission-plan-journal-and-alias-fastskip", "submission", "uma,journal,alias", kDepGpu, true, true, false,
         "Unified submission UMA plan, GPU write journal, list binding cache, and two-sided alias fast-skip",

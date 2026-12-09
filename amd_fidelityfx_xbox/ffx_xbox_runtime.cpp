@@ -23,6 +23,7 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -50,7 +51,7 @@ constexpr const wchar_t* kPcFfxDx12DllName = L"amd_fidelityfx_dx12.dll";
 constexpr uint64_t kFallbackProviderVersionId = 0x000300010004FF00ull;
 constexpr const char* kFallbackProviderVersionName = "3.1.4-xbox-shim-fallback";
 constexpr uint32_t kMaxChainNodes = 64u;
-constexpr UINT kFallbackDescRingSlots = 128u; // 64 dispatches x (SRV + UAV)
+constexpr UINT kFallbackDescriptorPairs = 64u;
 
 // ---------------------------------------------------------------------------
 // Lock-Free Telemetry Counters & Compact Optional Trace Logging
@@ -1628,6 +1629,142 @@ const CompiledFallbackShader& GetFallbackUpscaleShader() noexcept
 // Wrapper Context State
 // ---------------------------------------------------------------------------
 
+struct FallbackDescriptorPage {
+    ComPtr<ID3D12DescriptorHeap> heap;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpuStart{};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuStart{};
+
+    UINT ClaimPair() noexcept
+    {
+        uint64_t used = inUse.load(std::memory_order_relaxed);
+        while (used != UINT64_MAX) {
+            const UINT pair = static_cast<UINT>(std::countr_zero(~used));
+            if (inUse.compare_exchange_weak(
+                    used, used | (1ull << pair), std::memory_order_acquire, std::memory_order_relaxed)) {
+                return pair;
+            }
+        }
+        return kFallbackDescriptorPairs;
+    }
+
+    void ReleasePair(UINT pair) noexcept
+    {
+        inUse.fetch_and(~(1ull << pair), std::memory_order_release);
+    }
+
+private:
+    static_assert(kFallbackDescriptorPairs == 64u);
+    std::atomic<uint64_t> inUse{0u};
+};
+
+// D3D12 descriptors do not own resources. Pin the slot and everything the
+// commands reference until the recording and its last submission release it.
+class FallbackDispatchBinding final : public IUnknown {
+public:
+    FallbackDispatchBinding(
+        std::shared_ptr<FallbackDescriptorPage> page, UINT pair,
+        ID3D12RootSignature* root, ID3D12PipelineState* pso,
+        ID3D12Resource* src, ID3D12Resource* dst, ID3D12Resource* finalOutput) noexcept
+        : page_(std::move(page)), pair_(pair), root_(root), pso_(pso),
+          src_(src), dst_(dst), finalOutput_(finalOutput != dst ? finalOutput : nullptr)
+    {
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (remaining == 0u) delete this;
+        return remaining;
+    }
+
+    ID3D12DescriptorHeap* Heap() const noexcept { return page_->heap.Get(); }
+    D3D12_CPU_DESCRIPTOR_HANDLE CpuStart(UINT inc) const noexcept
+    {
+        return {page_->cpuStart.ptr + static_cast<SIZE_T>(pair_) * 2u * inc};
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE GpuStart(UINT inc) const noexcept
+    {
+        return {page_->gpuStart.ptr + static_cast<UINT64>(pair_) * 2u * inc};
+    }
+
+private:
+    ~FallbackDispatchBinding() noexcept { page_->ReleasePair(pair_); }
+
+    std::atomic<ULONG> refs_{1u};
+    std::shared_ptr<FallbackDescriptorPage> page_;
+    UINT pair_;
+    ComPtr<ID3D12RootSignature> root_;
+    ComPtr<ID3D12PipelineState> pso_;
+    ComPtr<ID3D12Resource> src_;
+    ComPtr<ID3D12Resource> dst_;
+    ComPtr<ID3D12Resource> finalOutput_;
+};
+
+HRESULT PinFallbackRecordingLeaseModule() noexcept
+{
+    // A submitted or replayable Scarlett recording can release the binding
+    // after the FFX caller destroys its context and unloads the loader DLL.
+    static const HRESULT status = []() noexcept {
+        HMODULE pinned = nullptr;
+        return ::GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&PinFallbackRecordingLeaseModule), &pinned)
+            ? S_OK : HRESULT_FROM_WIN32(::GetLastError());
+    }();
+    return status;
+}
+
+HRESULT GetFallbackNativeResourceIdentity(ID3D12Resource* resource, uint64_t& identity) noexcept
+{
+    // Native lists expose neither submission nor reset to FFX. A private
+    // resource identity lets them share immutable descriptors without pinning
+    // application textures or confusing a recycled COM pointer with its predecessor.
+    struct IdentityTag {
+        GUID guid{};
+        HRESULT hr = E_FAIL;
+    };
+    static const IdentityTag tag = []() noexcept {
+        IdentityTag result{};
+        // Use a fresh tag for each DLL instance so surviving resources cannot
+        // collide with the sequence after an unload and reload.
+        const HMODULE ole32 = ::LoadLibraryExW(L"ole32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!ole32) {
+            result.hr = HRESULT_FROM_WIN32(::GetLastError());
+            return result;
+        }
+        using CreateGuid = HRESULT (WINAPI*)(GUID*);
+        const auto createGuid = std::bit_cast<CreateGuid>(::GetProcAddress(ole32, "CoCreateGuid"));
+        if (createGuid) result.hr = createGuid(&result.guid);
+        ::FreeLibrary(ole32);
+        return result;
+    }();
+    if (FAILED(tag.hr)) return tag.hr;
+
+    UINT size = sizeof(identity);
+    if (SUCCEEDED(resource->GetPrivateData(tag.guid, &size, &identity)) &&
+        size == sizeof(identity) && identity != 0ull) {
+        return S_OK;
+    }
+    static std::atomic<uint64_t> nextIdentity{1ull};
+    identity = nextIdentity.fetch_add(1ull, std::memory_order_relaxed);
+    return resource->SetPrivateData(tag.guid, sizeof(identity), &identity);
+}
+
 struct ShimUpscaleContext {
     static constexpr uint64_t kMagic = 0x58424F5846465833ull; // "XBOXFFX3"
 
@@ -1672,11 +1809,10 @@ struct ShimUpscaleContext {
     bool fallbackPipelineReady = false;
     ComPtr<ID3D12RootSignature> fallbackRootSig;
     ComPtr<ID3D12PipelineState> fallbackPso;
-    ComPtr<ID3D12DescriptorHeap> fallbackHeap;
-    D3D12_CPU_DESCRIPTOR_HANDLE fallbackCpuStart{};
-    D3D12_GPU_DESCRIPTOR_HANDLE fallbackGpuStart{};
     UINT fallbackDescInc = 0u;
-    UINT fallbackDescCursor = 0u;
+    std::vector<std::shared_ptr<FallbackDescriptorPage>> fallbackDescriptorPages;
+    std::shared_ptr<FallbackDescriptorPage> nativeFallbackLastPage;
+    std::map<std::pair<uint64_t, uint64_t>, ComPtr<FallbackDispatchBinding>> nativeFallbackBindings;
 
     bool EnsureUavScratchLocked(uint32_t width, uint32_t height, DXGI_FORMAT fmt) noexcept
     {
@@ -1784,48 +1920,92 @@ struct ShimUpscaleContext {
             return false;
         }
 
-        D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
-        heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        heapDesc.NumDescriptors = kFallbackDescRingSlots;
-        heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        if (FAILED(nativeDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&fallbackHeap)))) {
-            return false;
-        }
-        fallbackCpuStart = fallbackHeap->GetCPUDescriptorHandleForHeapStart();
-        fallbackGpuStart = fallbackHeap->GetGPUDescriptorHandleForHeapStart();
         fallbackDescInc = nativeDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        fallbackDescCursor = 0u;
         fallbackPipelineReady = true;
         return true;
     }
 
-    bool RecordFallbackUpscaleLocked(
-        ID3D12GraphicsCommandList* cmdList,
-        ID3D12Resource* srcColor,
-        const D3D12_RESOURCE_DESC& srcDesc,
-        D3D12_RESOURCE_STATES srcRestingState,
-        ID3D12Resource* dstUavTarget,
-        const D3D12_RESOURCE_DESC& dstDesc,
-        D3D12_RESOURCE_STATES dstRestingState,
-        uint32_t renderW,
-        uint32_t renderH,
-        uint32_t outputW,
-        uint32_t outputH,
-        bool enableSharpening,
-        float sharpness,
-        bool emitTrailingUavBarrier) noexcept
-    {
-        if (!cmdList || !srcColor || !dstUavTarget || !EnsureFallbackPipelineLocked()) {
-            return false;
+    HRESULT AcquireFallbackBindingLocked(
+        IScarlettExternalRecordingLifetime* recordingLifetime,
+        ID3D12Resource* srcColor, const D3D12_RESOURCE_DESC& srcDesc,
+        ID3D12Resource* dstUavTarget, const D3D12_RESOURCE_DESC& dstDesc,
+        ID3D12Resource* finalOutput,
+        ComPtr<FallbackDispatchBinding>& out) noexcept
+    try {
+        std::pair<uint64_t, uint64_t> nativeKey{};
+        if (recordingLifetime) {
+            const HRESULT hr = PinFallbackRecordingLeaseModule();
+            if (FAILED(hr)) return hr;
+        } else {
+            HRESULT hr = GetFallbackNativeResourceIdentity(srcColor, nativeKey.first);
+            if (FAILED(hr)) return hr;
+            hr = GetFallbackNativeResourceIdentity(dstUavTarget, nativeKey.second);
+            if (FAILED(hr)) return hr;
+            // The caller keeps its native resources alive through execution.
+            // Keep the descriptor pair immutable until context destruction.
+            const auto existing = nativeFallbackBindings.find(nativeKey);
+            if (existing != nativeFallbackBindings.end()) {
+                out = existing->second;
+                return S_OK;
+            }
         }
 
-        const UINT slot = fallbackDescCursor;
-        fallbackDescCursor = (fallbackDescCursor + 2u) % kFallbackDescRingSlots;
+        std::shared_ptr<FallbackDescriptorPage> page;
+        UINT pair = kFallbackDescriptorPairs;
+        if (recordingLifetime) {
+            for (const auto& existing : fallbackDescriptorPages) {
+                pair = existing->ClaimPair();
+                if (pair != kFallbackDescriptorPairs) {
+                    page = existing;
+                    break;
+                }
+            }
+        } else if (nativeFallbackLastPage) {
+            pair = nativeFallbackLastPage->ClaimPair();
+            if (pair != kFallbackDescriptorPairs) page = nativeFallbackLastPage;
+        }
+        if (!page) {
+            page = std::make_shared<FallbackDescriptorPage>();
+            D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+            heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            heapDesc.NumDescriptors = kFallbackDescriptorPairs * 2u;
+            heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            const HRESULT hr = nativeDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&page->heap));
+            if (FAILED(hr)) return hr;
+            page->cpuStart = page->heap->GetCPUDescriptorHandleForHeapStart();
+            page->gpuStart = page->heap->GetGPUDescriptorHandleForHeapStart();
+            if (recordingLifetime) {
+                fallbackDescriptorPages.push_back(page);
+            } else {
+                nativeFallbackLastPage = page;
+            }
+            pair = page->ClaimPair();
+        }
 
-        const D3D12_CPU_DESCRIPTOR_HANDLE srvCpu{fallbackCpuStart.ptr + static_cast<SIZE_T>(slot) * fallbackDescInc};
-        const D3D12_CPU_DESCRIPTOR_HANDLE uavCpu{fallbackCpuStart.ptr + static_cast<SIZE_T>(slot + 1u) * fallbackDescInc};
-        const D3D12_GPU_DESCRIPTOR_HANDLE tableGpu{fallbackGpuStart.ptr + static_cast<UINT64>(slot) * fallbackDescInc};
+        ComPtr<FallbackDispatchBinding> binding;
+        // Only wrapped recordings can outlive the shim context. The raw path
+        // owns a permanent descriptor pair and retains an internal scratch
+        // resource if present. Its application-owned textures stay unretained.
+        binding.Attach(new (std::nothrow) FallbackDispatchBinding(
+            page, pair,
+            recordingLifetime ? fallbackRootSig.Get() : nullptr,
+            recordingLifetime ? fallbackPso.Get() : nullptr,
+            recordingLifetime ? srcColor : nullptr,
+            recordingLifetime || dstUavTarget != finalOutput ? dstUavTarget : nullptr,
+            recordingLifetime ? finalOutput : nullptr));
+        if (!binding) {
+            page->ReleasePair(pair);
+            return E_OUTOFMEMORY;
+        }
+        if (recordingLifetime) {
+            const HRESULT hr = recordingLifetime->RetainExternalRecordingObject(binding.Get());
+            if (FAILED(hr)) return hr;
+        } else {
+            nativeFallbackBindings.emplace(nativeKey, binding);
+        }
 
+        const D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = binding->CpuStart(fallbackDescInc);
+        const D3D12_CPU_DESCRIPTOR_HANDLE uavCpu{srvCpu.ptr + fallbackDescInc};
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
         srvDesc.Format = ResolveSrvCompatibleFormat(srcDesc.Format);
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -1838,6 +2018,40 @@ struct ShimUpscaleContext {
         uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         uavDesc.Texture2D.MipSlice = 0u;
         nativeDevice->CreateUnorderedAccessView(dstUavTarget, nullptr, &uavDesc, uavCpu);
+        out = std::move(binding);
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_FAIL;
+    }
+
+    HRESULT RecordFallbackUpscaleLocked(
+        ID3D12GraphicsCommandList* cmdList,
+        IScarlettExternalRecordingLifetime* recordingLifetime,
+        ID3D12Resource* srcColor,
+        const D3D12_RESOURCE_DESC& srcDesc,
+        D3D12_RESOURCE_STATES srcRestingState,
+        ID3D12Resource* dstUavTarget,
+        const D3D12_RESOURCE_DESC& dstDesc,
+        D3D12_RESOURCE_STATES dstRestingState,
+        ID3D12Resource* finalOutput,
+        uint32_t renderW,
+        uint32_t renderH,
+        uint32_t outputW,
+        uint32_t outputH,
+        bool enableSharpening,
+        float sharpness,
+        bool emitTrailingUavBarrier) noexcept
+    {
+        if (!cmdList || !srcColor || !dstUavTarget || !EnsureFallbackPipelineLocked()) {
+            return E_NOTIMPL;
+        }
+
+        ComPtr<FallbackDispatchBinding> binding;
+        const HRESULT bindingHr = AcquireFallbackBindingLocked(
+            recordingLifetime, srcColor, srcDesc, dstUavTarget, dstDesc, finalOutput, binding);
+        if (FAILED(bindingHr)) return bindingHr;
 
         std::array<D3D12_RESOURCE_BARRIER, 2> enterBarriers{};
         UINT enterCount = 0u;
@@ -1875,12 +2089,12 @@ struct ShimUpscaleContext {
             srcDesc.Height,
         };
 
-        ID3D12DescriptorHeap* heaps[] = {fallbackHeap.Get()};
+        ID3D12DescriptorHeap* heaps[] = {binding->Heap()};
         cmdList->SetDescriptorHeaps(1u, heaps);
         cmdList->SetComputeRootSignature(fallbackRootSig.Get());
         cmdList->SetPipelineState(fallbackPso.Get());
         cmdList->SetComputeRoot32BitConstants(0u, 8u, consts, 0u);
-        cmdList->SetComputeRootDescriptorTable(1u, tableGpu);
+        cmdList->SetComputeRootDescriptorTable(1u, binding->GpuStart(fallbackDescInc));
         cmdList->Dispatch((outputW + 7u) / 8u, (outputH + 7u) / 8u, 1u);
 
         if (emitTrailingUavBarrier) {
@@ -1896,7 +2110,7 @@ struct ShimUpscaleContext {
             }
             cmdList->ResourceBarrier(enterCount, enterBarriers.data());
         }
-        return true;
+        return S_OK;
     }
 };
 
@@ -3407,6 +3621,10 @@ ffxReturnCode_t ShimFfxDispatch(
 
         if (!dispatchSucceeded && !scopeStateFailed && (bypassRequested || fallbackAllowedForDispatch)) {
             // Explicit bypass mode (UpscalerMode=Off/Bypass) or gated fallback (forceFallback / WARP / unsupported GPU)
+            ComPtr<IScarlettExternalRecordingLifetime> recordingLifetime;
+            if (wrappedCmd) {
+                pc_compat::QueryScarlettExternalRecordingLifetime(src->commandList, recordingLifetime);
+            }
             const D3D12_RESOURCE_STATES colorRest = FfxStateToD3D12State(colorFfxState);
             const D3D12_RESOURCE_STATES uavRest = FfxStateToD3D12State(uavTargetFfxState);
             std::array<pc_compat::ExternalPassResourceBinding, 2u> fbBindings{};
@@ -3434,7 +3652,7 @@ ffxReturnCode_t ShimFfxDispatch(
                                 static_cast<unsigned>(fbBeginHr));
                 }
             }
-            bool fbOk = false;
+            HRESULT fbHr = E_FAIL;
             if (!scopeStateFailed) {
                 const D3D12_RESOURCE_STATES fbColorState = fbHostScoped
                     ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
@@ -3444,14 +3662,16 @@ ffxReturnCode_t ShimFfxDispatch(
                     : uavRest;
                 const bool emitTrailingUavBarrier =
                     !fbHostScoped && !usingScratchOutput && (uavRest == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                fbOk = ctx->RecordFallbackUpscaleLocked(
+                fbHr = ctx->RecordFallbackUpscaleLocked(
                     nativeCmdList.Get(),
+                    recordingLifetime.Get(),
                     nativeColor.Get(),
                     colorDesc,
                     fbColorState,
                     uavTarget,
                     *uavTargetDesc,
                     fbUavState,
+                    nativeOutput.Get(),
                     renderW,
                     renderH,
                     upscaleW,
@@ -3470,7 +3690,7 @@ ffxReturnCode_t ShimFfxDispatch(
                     }
                 }
             }
-            if (!scopeStateFailed && fbOk) {
+            if (!scopeStateFailed && SUCCEEDED(fbHr)) {
                 HRESULT scratchHr = S_OK;
                 const char* scratchStage = nullptr;
                 if (finishScratchCopyIfNeeded(scratchHr, scratchStage)) {
@@ -3480,6 +3700,13 @@ ffxReturnCode_t ShimFfxDispatch(
                     dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
                     dispatchFailStage = scratchStage ? scratchStage : "scratch_copy_scope_restore";
                 }
+            } else if (!scopeStateFailed && fbHr != E_NOTIMPL) {
+                dispatchErr = fbHr == E_OUTOFMEMORY
+                    ? FFX_API_RETURN_ERROR_MEMORY
+                    : FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                dispatchFailStage = "dispatch_fallback_binding";
+                TracePrintf("[pc_compat][ffx_xbox] fallback descriptor binding failed hr=0x%08X.\n",
+                            static_cast<unsigned>(fbHr));
             } else if (!scopeStateFailed && colorDesc.Format == outputDesc.Format) {
                 // Last-resort safe copy fallback if shader compiler is unavailable
                 const D3D12_RESOURCE_STATES outRest = FfxStateToD3D12State(outputFfxState);

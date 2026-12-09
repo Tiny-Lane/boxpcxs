@@ -11,6 +11,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -345,7 +346,8 @@ private:
 
 class MockScopedScarlettCommandList final
     : public pc_compat::IScarlettExternalPassNotifier
-    , public pc_compat::IScarlettExternalPassResourceScope {
+    , public pc_compat::IScarlettExternalPassResourceScope
+    , public pc_compat::IScarlettExternalRecordingLifetime {
 public:
     MockScopedScarlettCommandList(ID3D12GraphicsCommandList* native, BOOL commonResting)
         : native_(native), commonResting_(commonResting) {}
@@ -378,6 +380,11 @@ public:
         }
         if (IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid)) {
             *out = static_cast<pc_compat::IScarlettExternalPassResourceScope*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(iid, pc_compat::kScarlettExternalRecordingLifetimeIid)) {
+            *out = static_cast<pc_compat::IScarlettExternalRecordingLifetime*>(this);
             AddRef();
             return S_OK;
         }
@@ -545,6 +552,19 @@ public:
         return S_OK;
     }
 
+    HRESULT STDMETHODCALLTYPE RetainExternalRecordingObject(IUnknown* object) noexcept override
+    {
+        if (!object) return E_INVALIDARG;
+        try {
+            retainedRecordingObjects_.emplace_back(object);
+            return S_OK;
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+    }
+
+    size_t RetainedRecordingObjectCount() const noexcept { return retainedRecordingObjects_.size(); }
+
     uint32_t failBeginOnCall = 0u;
     uint32_t failEndOnCall = 0u;
     HRESULT injectedBeginError = E_FAIL;
@@ -587,6 +607,7 @@ private:
     BOOL commonResting_ = FALSE;
     std::vector<TrackedResource> tracked_;
     std::vector<ScopeEntry> activeScope_;
+    std::vector<ComPtr<IUnknown>> retainedRecordingObjects_;
 };
 
 // ---------------------------------------------------------------------------
@@ -711,7 +732,12 @@ struct D3D12Harness {
     void ExecuteAndWait()
     {
         CHECK(SUCCEEDED(cmdList->Close()));
-        ID3D12CommandList* lists[] = {cmdList.Get()};
+        ExecuteClosedListAndWait(cmdList.Get());
+    }
+
+    void ExecuteClosedListAndWait(ID3D12GraphicsCommandList* closedList)
+    {
+        ID3D12CommandList* lists[] = {closedList};
         queue->ExecuteCommandLists(1u, lists);
         ++fenceValue;
         CHECK(SUCCEEDED(queue->Signal(fence.Get(), fenceValue)));
@@ -2602,6 +2628,130 @@ void RunMixedMipStateRestoreReadbackTest(
     CHECK(dbgErrors == 0u);
 }
 
+void RunOffDescriptorRecordingLifetimeTest(const LoadedShim& shim, D3D12Harness& gpu)
+{
+    constexpr char label[] = "9E_HW_OFF_DESCRIPTOR_RECORDING_LIFETIME";
+    std::printf("[TEST %s] 66 Off dispatches, context destruction and closed-list replay...\n", label);
+    constexpr size_t kDispatchCount = 66u;
+    constexpr uint32_t kRenderSize = 2u;
+    constexpr uint32_t kOutputSize = 4u;
+    constexpr auto kFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    constexpr auto kRestingState = D3D12_RESOURCE_STATE_COMMON;
+    constexpr std::array<float, 2u> kInputValues{0.25f, 0.5f};
+
+    std::array<ComPtr<ID3D12Resource>, kInputValues.size()> inputs{};
+    for (size_t i = 0u; i < inputs.size(); ++i) {
+        inputs[i] = gpu.CreateTex2D(kRenderSize, kRenderSize, kFormat, D3D12_RESOURCE_FLAG_NONE, kRestingState);
+        if (!inputs[i]) return;
+        std::array<uint16_t, kRenderSize * kRenderSize * 4u> pixels{};
+        pixels.fill(FloatToHalf(kInputValues[i]));
+        gpu.UploadTex2D(inputs[i].Get(), kRestingState, pixels.data(), kRenderSize * 8u, kRenderSize);
+    }
+
+    std::array<ComPtr<ID3D12Resource>, kDispatchCount> outputs{};
+    const std::array<uint16_t, kOutputSize * kOutputSize * 4u> clearPixels{};
+    auto clearOutput = [&](ID3D12Resource* output) {
+        gpu.UploadTex2D(output, kRestingState, clearPixels.data(), kOutputSize * 8u, kOutputSize);
+    };
+    for (size_t i = 0u; i < outputs.size(); ++i) {
+        // Exercise both direct UAV and scratch-to-output copy across the old wrap.
+        const auto flags = (i == 1u || i == 65u)
+            ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        outputs[i] = gpu.CreateTex2D(kOutputSize, kOutputSize, kFormat, flags, kRestingState);
+        if (!outputs[i]) return;
+        clearOutput(outputs[i].Get());
+    }
+
+    // Uploads and readbacks reset the harness list. Use a separate list and
+    // allocator for the recording so it can be replayed intact.
+    ComPtr<ID3D12CommandAllocator> recordingAllocator;
+    ComPtr<ID3D12GraphicsCommandList> recording;
+    CHECK(SUCCEEDED(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+        IID_PPV_ARGS(&recordingAllocator))));
+    if (!recordingAllocator) return;
+    CHECK(SUCCEEDED(gpu.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        recordingAllocator.Get(), nullptr, IID_PPV_ARGS(&recording))));
+    if (!recording) return;
+    ComPtr<MockScopedScarlettCommandList> wrappedRecording;
+    wrappedRecording.Attach(new MockScopedScarlettCommandList(recording.Get(), TRUE));
+
+    pc_compat::ffx_xbox::FfxConfigureDescPcCompatControl control{};
+    control.header.type = pc_compat::ffx_xbox::kFfxApiConfigureDescTypePcCompatControl;
+    control.structSize = sizeof(control);
+    control.updateMask = pc_compat::ffx_xbox::kFsrControlUpdateMode |
+                         pc_compat::ffx_xbox::kFsrControlUpdateForceFallback;
+    control.mode = static_cast<uint32_t>(pc_compat::ffx_xbox::FsrControlMode::Off);
+    // The test destroys its context before submitting the recording. Create
+    // the fallback-only context so there is no unused temporal SDK state.
+    control.forceFallback = 1u;
+    CHECK(shim.Configure(nullptr, &control.header) == FFX_API_RETURN_OK);
+
+    ffxCreateBackendDX12Desc backend{};
+    backend.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeBackendDx12Xbox;
+    backend.device = gpu.device.Get();
+    ffxCreateContextDescUpscale createDesc{};
+    createDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    createDesc.header.pNext = &backend.header;
+    createDesc.maxRenderSize = {kRenderSize, kRenderSize};
+    createDesc.maxUpscaleSize = {kOutputSize, kOutputSize};
+    ffxContext ctx = nullptr;
+    CHECK(shim.CreateContext(&ctx, &createDesc.header, nullptr) == FFX_API_RETURN_OK);
+
+    auto inputIndex = [](size_t outputIndex) { return outputIndex < 64u ? 0u : 1u; };
+    bool allRecorded = ctx != nullptr;
+    if (ctx) {
+        ffxDispatchDescUpscale disp{};
+        disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        disp.commandList = wrappedRecording.Get();
+        disp.color.state = FFX_API_RESOURCE_STATE_COMMON;
+        disp.output.state = FFX_API_RESOURCE_STATE_COMMON;
+        disp.renderSize = {kRenderSize, kRenderSize};
+        disp.upscaleSize = {kOutputSize, kOutputSize};
+        disp.preExposure = 1.0f;
+        for (size_t i = 0u; i < outputs.size(); ++i) {
+            disp.color.resource = inputs[inputIndex(i)].Get();
+            disp.output.resource = outputs[i].Get();
+            const auto rc = shim.Dispatch(&ctx, &disp.header);
+            CHECK(rc == FFX_API_RETURN_OK);
+            if (rc != FFX_API_RETURN_OK) {
+                allRecorded = false;
+                break;
+            }
+        }
+        CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    }
+    control.mode = static_cast<uint32_t>(pc_compat::ffx_xbox::FsrControlMode::Fsr);
+    control.forceFallback = 0u;
+    CHECK(shim.Configure(nullptr, &control.header) == FFX_API_RETURN_OK);
+    const HRESULT closeHr = recording->Close();
+    CHECK(SUCCEEDED(closeHr));
+    if (!allRecorded || FAILED(closeHr)) return;
+    CHECK(wrappedRecording->RetainedRecordingObjectCount() == kDispatchCount);
+
+    auto verifyOutput = [&](size_t i) {
+        const auto pixels = gpu.ReadbackRgba16f(outputs[i].Get(), kRestingState, kOutputSize, kOutputSize);
+        const float expected = kInputValues[inputIndex(i)];
+        if (pixels.empty() || !std::all_of(pixels.begin(), pixels.end(),
+                [&](float value) { return value == expected; })) {
+            std::fprintf(stderr, "Output %zu did not contain %.2f in every FP16 channel.\n", i, expected);
+            CHECK(false);
+        }
+    };
+    gpu.ExecuteClosedListAndWait(recording.Get());
+    for (size_t i = 0u; i < outputs.size(); ++i) {
+        verifyOutput(i);
+    }
+
+    // Reseed the first pair's destinations to verify that the unchanged
+    // recording accesses its original bindings on resubmission.
+    clearOutput(outputs[0].Get());
+    clearOutput(outputs[1].Get());
+    gpu.ExecuteClosedListAndWait(recording.Get());
+    verifyOutput(0u);
+    verifyOutput(1u);
+    CHECK(gpu.DrainDebugErrors(label) == 0u);
+}
+
 } // namespace
 
 int main()
@@ -2737,6 +2887,7 @@ int main()
         RunFsrVsBypassPixelParityAndProbeLogTest("9B_HW_FSR_VS_BYPASS_PARITY_AND_PROBE", loaderShim, hwGpu, telDir);
         RunRestoreFailureFailClosedTest("9C_HW_RESTORE_FAILURE_FAIL_CLOSED", loaderShim, hwGpu, telSiblingFile);
         RunMixedMipStateRestoreReadbackTest("9D_HW_MIXED_MIP_STATE_RESTORE_AND_READBACK", loaderShim, hwGpu);
+        RunOffDescriptorRecordingLifetimeTest(loaderShim, hwGpu);
     }
 
     RunDescriptorValidationTest(loaderShim);

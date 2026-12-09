@@ -31,6 +31,8 @@ namespace pc_compat {
 //       Returns AddRef'd IScarlettExternalPassResourceScope* in *out so
 //       external passes transition and restore only their active resources
 //       strictly from d3d12_xs's true per-resource host state (C03).
+//   - QueryInterface(kScarlettExternalRecordingLifetimeIid, out):
+//       Returns AddRef'd IScarlettExternalRecordingLifetime* in *out.
 
 // {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F01}
 inline constexpr GUID kScarlettNativeDeviceUnwrapIid = {
@@ -60,6 +62,12 @@ inline constexpr GUID kScarlettExternalPassNotifierIid = {
 inline constexpr GUID kScarlettExternalPassResourceScopeIid = {
     0x7E3B9A14u, 0x2C81u, 0x4D5Au,
     {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x05u},
+};
+
+// {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F06}
+inline constexpr GUID kScarlettExternalRecordingLifetimeIid = {
+    0x7E3B9A14u, 0x2C81u, 0x4D5Au,
+    {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x06u},
 };
 
 // Optional notification interface queried from ScarlettCommandList via
@@ -105,6 +113,13 @@ struct __declspec(novtable) IScarlettExternalPassResourceScope : public IUnknown
         UINT count,
         const ExternalPassResourceBinding* bindings) noexcept = 0;
     virtual HRESULT STDMETHODCALLTYPE EndExternalPassResources() noexcept = 0;
+};
+
+// A successful retain covers the current recording (including closed-list
+// replay) and every submission using it. A caller must retain before recording
+// the native commands that use an object, and handle a failure before use.
+struct __declspec(novtable) IScarlettExternalRecordingLifetime : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE RetainExternalRecordingObject(IUnknown* object) noexcept = 0;
 };
 
 namespace detail {
@@ -213,6 +228,24 @@ inline bool QueryScarlettExternalPassResourceScope(
         kScarlettExternalPassResourceScopeIid, &raw);
     if (SUCCEEDED(hr) && raw != nullptr) {
         outScope.Attach(static_cast<IScarlettExternalPassResourceScope*>(raw));
+        return true;
+    }
+    return false;
+}
+
+inline bool QueryScarlettExternalRecordingLifetime(
+    void* maybeWrapped,
+    Microsoft::WRL::ComPtr<IScarlettExternalRecordingLifetime>& outLifetime) noexcept
+{
+    outLifetime.Reset();
+    if (!maybeWrapped) {
+        return false;
+    }
+    void* raw = nullptr;
+    const HRESULT hr = static_cast<IUnknown*>(maybeWrapped)->QueryInterface(
+        kScarlettExternalRecordingLifetimeIid, &raw);
+    if (SUCCEEDED(hr) && raw != nullptr) {
+        outLifetime.Attach(static_cast<IScarlettExternalRecordingLifetime*>(raw));
         return true;
     }
     return false;
