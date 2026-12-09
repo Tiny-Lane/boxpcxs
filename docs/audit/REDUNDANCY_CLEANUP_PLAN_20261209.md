@@ -164,7 +164,7 @@
 
 ### R138 —— 普通 Resource 保活去重
 
-**实施状态（本批，部分）：** RetainResource 与 RetainTransferResourceUnique 已改为完整唯一检查；其余直接追加点（uma_buffer_refresh_tables 等）尚未全部迁移，保留为残余。
+**实施状态（本批，部分）：** RetainResource 与 RetainTransferResourceUnique 已改为完整唯一检查；其余直接追加点（uma_buffer_refresh_tables 等）尚未全部迁移，保留为残余。RetainTransferResourceDedup 已由最近16项收窄改为完整唯一检查，compute texture views 的直接 push_back 已迁移至该助手。
 
 `core/translated_gfx/translated_gfx_caches.cpp:1840–1855` RetainResource 只检查最近 16 项，较早已持有的同一 resource 可重复追加；`core/d3d12_xs_cmdlist_translated_gfx.cpp` 的 root binding、indexed view、directory、attachment、index buffer，`translated_gfx_indirect.cpp:426–448,639,748` 皆有正式调用。`core/uma/uma_buffer_refresh_state.cpp:2274`、`cmdlist_barriers_queries.cpp:130` 等也直接追加 transferResources；`cmdlist_barriers_queries.cpp:930,1008` 和 gfx 事务仍使用 vector size checkpoint。Submission 末端已做 KeepAlive 去重，但重复引用在 recording 阶段仍产生。
 
@@ -217,6 +217,13 @@
 - `core/device/device_fast_state.cpp::RegisterHeapRun` 与 `memory/scarlett_arena_residency.cpp::TryBuildFastHeapBindingLockFree` 为真实生产使用；直接 UnregisterHeap 历史只见测试，但同时维护 fast cache 失效。先搜索当前全部调用、动态入口及正常 heap/owner 退休。只有证明真正释放/同 VA 复用路径仍完成注销与失效后，才将测试独占接口收口；FastHeapCache 不作为死代码删除。
 - 历史 S04/S05/S06/S09、D01–D09 的测试结构仍需按现役调用复核，特别是 `test_writable_alias_gpu.cpp::RunR23UmaMemOracle` 的 map/unmap、格式与预算混合职责。复用现有 fixtures 的 device、fence、readback；逐项保留 CPU/GPU/XMem/SDK ABI、真实序列、像素与独立失败断言。确认同一契约重复才合并，不删功能不同但初始化相似的测试；保持 case ID、gate 依赖及 skip/fail 语义。
 - 归并测试时先记录原 manifest/用例覆盖，运行新旧定向 gate，确保失败用例仍实际执行 production path。不能为缩短代码把真实 GPU/XMem 回归变成纯 CPU helper 测试。
+
+### LARP 对照小项实施状态（本批）
+
+- NEW-3（部分）：PSO 磁盘身份门槛新增 DeviceId 非零、描述非空与 effectiveDriverVersion 非零；软件/远程适配器排除未实施——本项目测试夹具与开发环境使用软件适配器且磁盘库为正式路径，排除将使既有 PSO 持久化用例失败，故保留该差异。
+- NEW-7：宽高比补偿新增相对差小于 1% 时全幅的容差，并支持 PC_COMPAT_D3D12_STRETCH=1 整体退出补偿。
+- NEW-8：HDR 纸面白回退值改为 150，并支持 PC_COMPAT_HDR_PAPER_WHITE（80..500 钳制）独立于系统滑块配置；探测成功时仍跟随系统 SDR 白电平。
+- C04 残余：srv_backing_decode 的 TrimIdle 全重置与 EnsureOwner 设备切换路径已检查 FlushAndWaitCpu 返回值，等待失败时跳过强制修剪/空堆回收。
 
 ## 5. 尚需保留的历史专项验证边界
 
