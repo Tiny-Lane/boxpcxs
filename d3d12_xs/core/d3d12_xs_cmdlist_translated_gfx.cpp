@@ -164,7 +164,7 @@ bool RecordTextureUavShadowSync(
     }
     return descriptors.RecordUavShadowPostSync(
         list.desktop.Get(), entry, states.uniform, shadowState, &list.transferResources,
-        clobbered, states.subresources);
+        clobbered, states.subresources, entry.isDepthStencil && cmdlist_core_detail::DepthTwinSyncRequiresCopy(list));
 }
 
 bool RecordUavShadowPreSyncEntries(
@@ -1019,13 +1019,16 @@ bool FinishUavShadowPostSyncForDraw(
                         restoreCount = 0u;
                     }
                 }
-            } else if (recorded && !entry.readOnly &&
-                       RecordTextureUavShadowSync(
-                           resolvers.list, *descriptors, entry, false, &anyDepthBlitClobbered)) {
-                pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(source);
-                resolvers.list.NotifyIndirectClampBarrierOrWrite(source);
-                pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
-                copiedBack = true;
+            } else if (recorded && !entry.readOnly) {
+                if (RecordTextureUavShadowSync(
+                        resolvers.list, *descriptors, entry, false, &anyDepthBlitClobbered)) {
+                    pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(source);
+                    resolvers.list.NotifyIndirectClampBarrierOrWrite(source);
+                    pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
+                    copiedBack = true;
+                } else if (entry.isDepthStencil) {
+                    resolvers.list.RecordFailure("GraphicsDepthShadowCopyBack", 0u, nullptr, DXGI_ERROR_UNSUPPORTED);
+                }
             }
         }
         if (restoreCount != 0u) {

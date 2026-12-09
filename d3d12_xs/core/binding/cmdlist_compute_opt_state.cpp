@@ -170,9 +170,13 @@ void ScopedFallbackComputeUavShadowSync::Finish(bool recordedNative) noexcept
             auto* const source = item.entry.sourceNativeResource.Get();
             if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
                     *descriptors, desktop, item.entry, list->computeRecording.UmaPoolStateBeforeCopy(source),
-                    false, list->transferResources, &anyClobbered)) {
+                    false, list->transferResources, &anyClobbered, {},
+                    item.entry.isDepthStencil && cmdlist_core_detail::DepthTwinSyncRequiresCopy(*list))) {
                 pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
                 continue;
+            }
+            if (item.entry.isDepthStencil) {
+                list->RecordFailure("FallbackDepthShadowCopyBack", 0u, nullptr, DXGI_ERROR_UNSUPPORTED);
             }
         }
         if (item.isBufferShadow) {

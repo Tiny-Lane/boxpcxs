@@ -2149,7 +2149,8 @@ bool TryRecordTranslatedComputeOptimized(
             auto* const source = entry.sourceNativeResource.Get();
             if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
                     *descriptors, desktop, entry, self->computeRecording.UmaPoolStateBeforeCopy(source),
-                    false, self->transferResources, &anyDepthBlitClobbered)) {
+                    false, self->transferResources, &anyDepthBlitClobbered, {},
+                    entry.isDepthStencil && cmdlist_core_detail::DepthTwinSyncRequiresCopy(*self))) {
                 if (outMayMutateLiveBatchInputs && self->indirectClampScratch) {
                     copiedBackToLiveInput |= self->indirectClampScratch->LiveBatchTracksResource(source);
                 } else if (!outMayMutateLiveBatchInputs) {

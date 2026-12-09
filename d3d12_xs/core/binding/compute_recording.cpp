@@ -126,7 +126,8 @@ bool RecordComputeShadowCopy(
     bool preDispatch,
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& keepAlive,
     bool* clobberedGraphics,
-    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates) noexcept
+    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates,
+    bool avoidDepthDraw) noexcept
 {
     auto* const source = entry.sourceNativeResource.Get();
     auto* const shadow = entry.shadowResource.Get();
@@ -142,7 +143,7 @@ bool RecordComputeShadowCopy(
         }
         const bool copied = descriptors.RecordUavShadowPostSync(
             desktop, entry, sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            &keepAlive, clobberedGraphics, sourceSubresourceStates);
+            &keepAlive, clobberedGraphics, sourceSubresourceStates, avoidDepthDraw);
         if (copied) {
             GpuWrittenResourceTracker::Instance().MarkWritten(source);
         }

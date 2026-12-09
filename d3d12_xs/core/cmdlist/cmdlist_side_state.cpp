@@ -4301,6 +4301,8 @@ try
     return {};
 }
 
+constexpr UINT64 kMaxForcedDefaultReadbackBytes = 512ull * 1024ull;
+
 bool TryQueueBufferCpuReadback(
     ScarlettCommandList* self,
     CommandListCoreSideState* side,
@@ -4315,7 +4317,6 @@ bool TryQueueBufferCpuReadback(
         return false;
     }
     constexpr UINT64 kMaxSmallDefaultReadbackBytes = 256ull * 1024ull;
-    constexpr UINT64 kMaxForcedDefaultReadbackBytes = 512ull * 1024ull;
     constexpr UINT64 kMaxReadbackHeapPublishBytes = 64ull * 1024ull * 1024ull;
     const auto fail = [&](HRESULT hr) noexcept {
         if (options.predicatedCopy) {
@@ -4430,13 +4431,14 @@ bool TryQueueBufferCpuReadback(
     return true;
 }
 
-bool TryStageUploadQueryResolveReadback(
+bool TryStageQueryResolveReadback(
     ScarlettCommandList* self,
     CommandListCoreSideState* side,
     ID3D12Resource* rawDest,
     ID3D12Resource* dstNative,
     UINT64 dstOffset,
     UINT64 copyBytes,
+    QueryResolveReadbackKind kind,
     ComPtr<ID3D12Resource>& outStagingRb,
     UINT64& outStagingOffset) noexcept
 {
@@ -4446,8 +4448,12 @@ bool TryStageUploadQueryResolveReadback(
         return false;
     }
     constexpr UINT64 kMaxUploadQueryReadbackBytes = 64ull * 1024ull * 1024ull;
-    if (copyBytes > kMaxUploadQueryReadbackBytes ||
-        copyBytes > static_cast<UINT64>((std::numeric_limits<UINT>::max)())) {
+    const bool nativeMirror = kind == QueryResolveReadbackKind::NativeMirror;
+    const UINT64 maxBytes = nativeMirror ? kMaxForcedDefaultReadbackBytes : kMaxUploadQueryReadbackBytes;
+    if (copyBytes > maxBytes) {
+        if (nativeMirror && copyBytes >= 1024ull * 1024ull) {
+            pc_compat::NotePlacedBufferReadbackRejectedTooLarge();
+        }
         return false;
     }
     auto* const dstProxy = pc_compat::ScarlettResource::TryFromResource(rawDest);
@@ -4484,7 +4490,7 @@ bool TryStageUploadQueryResolveReadback(
     }
 
     pc_compat::PlacedBufferReadback rb{};
-    rb.source = stagingRb;
+    rb.source = nativeMirror ? dstNative : stagingRb.Get();
     rb.destination = dstNative;
     rb.readback = stagingRb;
     rb.titleBuffer = dstProxy;
@@ -4498,10 +4504,15 @@ bool TryStageUploadQueryResolveReadback(
     rb.hostFootprint.Footprint.Height = 1u;
     rb.hostFootprint.Footprint.Depth = 1u;
     rb.hostFootprint.Footprint.RowPitch = static_cast<UINT>(copyBytes);
-    rb.notifyUmaDirtyOnPublish = true;
+    // Only the UPLOAD path updates title RAM without writing the native destination.
+    rb.notifyUmaDirtyOnPublish = !nativeMirror;
 
     if (!rb.CaptureMappingGeneration()) {
         return false;
+    }
+    if (nativeMirror) {
+        rb.destinationWriteEpoch =
+            pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(dstNative);
     }
     try {
         activeSide->placedBufferReadbacks.push_back(std::move(rb));

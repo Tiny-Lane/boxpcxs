@@ -1510,10 +1510,7 @@ void RecordAliasedPoolActivationBarrier(
     EnqueueNativeBarrier(self, side, toDiscard, /*notifyIndirectClamp=*/false);
     FlushPendingBarriersIfAny(self);
 
-    const bool suspendPred = (side.predicationBuffer != nullptr);
-    if (suspendPred) {
-        self->desktop->SetPredication(nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    }
+    // DiscardResource is unpredicated. Rebinding would resample the title's predicate buffer.
     if (discardWhole) {
         self->desktop->DiscardResource(unwrapped, nullptr);
     } else if (range.NumMipLevels == 0u) {
@@ -1528,11 +1525,6 @@ void RecordAliasedPoolActivationBarrier(
             }
         }
     }
-    if (suspendPred) {
-        self->desktop->SetPredication(
-            side.predicationBuffer, side.predicationOffset, side.predicationOp);
-    }
-
     D3D12_RESOURCE_BARRIER toCommon = toDiscard;
     std::swap(toCommon.Transition.StateBefore, toCommon.Transition.StateAfter);
     EnqueueNativeBarrier(self, side, toCommon, /*notifyIndirectClamp=*/false);
@@ -2156,7 +2148,8 @@ void ClearUnorderedAccessViewImpl(
             bool clobbered = false;
             const bool copiedBack = self->descriptors->RecordUavShadowPostSync(
                 self->desktop.Get(), shadowEntry, D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources, &clobbered);
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources, &clobbered,
+                {}, shadowEntry.isDepthStencil && DepthTwinSyncRequiresCopy(*self));
             shadowCopiedBack = copiedBack;
             if (clobbered) {
                 cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*self);
@@ -3640,11 +3633,16 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
     ComPtr<ID3D12QueryHeap> nativeHeap;
     if (TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap)) {
         if (IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/true)) {
+            auto* const side = GetOrCreateSideState(self);
+            if (!side) {
+                self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_OUTOFMEMORY, rawType, index);
+                return;
+            }
             self->desktop->BeginQuery(nativeHeap.Get(), type, index);
-            auto* side = GetOrCreateSideState(self);
-            if (side) ++side->openNativeQueries;
+            ++side->openNativeQueries;
             RetainQueryHeapDedup(side, nativeHeap.Get());
             if (IsOcclusionQueryType(type)) {
+                ++side->openNativeOcclusionQueries;
                 g_queryPredCounters.beginOcclusion.fetch_add(1ull, std::memory_order_relaxed);
             } else {
                 g_queryPredCounters.beginOther.fetch_add(1ull, std::memory_order_relaxed);
@@ -3675,6 +3673,7 @@ void STDMETHODCALLTYPE VTableEndQueryX(
             if (side && type != D3D12_QUERY_TYPE_TIMESTAMP && side->openNativeQueries) --side->openNativeQueries;
             RetainQueryHeapDedup(side, nativeHeap.Get());
             if (IsOcclusionQueryType(type)) {
+                if (side && side->openNativeOcclusionQueries) --side->openNativeOcclusionQueries;
                 g_queryPredCounters.endOcclusion.fetch_add(1ull, std::memory_order_relaxed);
             } else if (type == D3D12_QUERY_TYPE_TIMESTAMP) {
                 g_queryPredCounters.endTimestamp.fetch_add(1ull, std::memory_order_relaxed);
@@ -3738,6 +3737,20 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
 
     FlushPendingBarriersIfAny(self);
 
+    const auto stageResolve = [&](QueryResolveReadbackKind kind) noexcept {
+        ComPtr<ID3D12Resource> stagingRb;
+        UINT64 stagingOffset = 0ull;
+        if (!TryStageQueryResolveReadback(
+                self, side, rawDstRes, dstNative, alignedDestinationBufferOffset, totalBytes,
+                kind, stagingRb, stagingOffset)) {
+            return false;
+        }
+        self->desktop->ResolveQueryData(
+            nativeHeap.Get(), type, startIndex, numQueries, stagingRb.Get(), stagingOffset);
+        RetainTransferResourceDedup(self->transferResources, stagingRb.Get());
+        return true;
+    };
+
     const bool isUploadHeap =
         (dstHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
          dstHeap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
@@ -3759,19 +3772,16 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
             dstNative, nativeOffset, nativeOffset + totalBytes);
         if (dstProxy && dstProxy->ActiveCpuAddress()) {
-            // CopyBufferRegion inside TryQueueBufferCpuReadback is predicated by D3D12;
-            // temporarily suspend active predication so query readbacks are never culled.
-            const bool suspendPred = (listType != D3D12_COMMAND_LIST_TYPE_COPY &&
-                                      side && side->predicationBuffer != nullptr);
-            if (suspendPred) {
-                self->desktop->SetPredication(nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
-            }
-            TryQueueBufferCpuReadback(
-                self, side, rawDstRes, dstNative,
-                alignedDestinationBufferOffset, nativeOffset, totalBytes, {.forceSmallDefault = true});
-            if (suspendPred) {
-                self->desktop->SetPredication(
-                    side->predicationBuffer, side->predicationOffset, side->predicationOp);
+            const bool needsPayloadCopy =
+                dstHeap.Type == D3D12_HEAP_TYPE_DEFAULT || dstHeap.Type == D3D12_HEAP_TYPE_CUSTOM;
+            if (needsPayloadCopy && side && side->predicationBuffer) {
+                // ResolveQueryData is unpredicated. Clearing and rebinding for a CopyBufferRegion
+                // would sample the title predicate again, possibly from the qword just resolved.
+                stageResolve(QueryResolveReadbackKind::NativeMirror);
+            } else {
+                TryQueueBufferCpuReadback(
+                    self, side, rawDstRes, dstNative,
+                    alignedDestinationBufferOffset, nativeOffset, totalBytes, {.forceSmallDefault = true});
             }
         }
         g_queryPredCounters.resolveDirect.fetch_add(1ull, std::memory_order_relaxed);
@@ -3781,17 +3791,8 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
     // Desktop D3D12 forbids ResolveQueryData directly into UPLOAD / GPU_UPLOAD heaps.
     // Stage through a READBACK slice (permanently COPY_DEST) and publish into title UMA RAM
     // on queue completion so CPU query reads never observe stale zeros.
-    ComPtr<ID3D12Resource> stagingRb;
-    UINT64 stagingOffset = 0ull;
-    if (TryStageUploadQueryResolveReadback(
-            self, side, rawDstRes, dstNative,
-            alignedDestinationBufferOffset, totalBytes, stagingRb, stagingOffset) &&
-        stagingRb) {
-        self->desktop->ResolveQueryData(
-            nativeHeap.Get(), type, startIndex, numQueries,
-            stagingRb.Get(), stagingOffset);
+    if (stageResolve(QueryResolveReadbackKind::UploadDestination)) {
         RetainQueryHeapDedup(side, nativeHeap.Get());
-        RetainTransferResourceDedup(self->transferResources, stagingRb.Get());
         RetainTransferResourceDedup(self->transferResources, dstNative);
         g_queryPredCounters.resolveUploadStaged.fetch_add(1ull, std::memory_order_relaxed);
     } else {
@@ -4221,15 +4222,8 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
         discardState,
     };
     self->desktop->ResourceBarrier(1u, &toDiscard);
-    const bool suspendPred = (side && side->predicationBuffer != nullptr);
-    if (suspendPred) {
-        self->desktop->SetPredication(nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    }
+    // Leave the active latch intact while discarding aliased texture metadata.
     self->desktop->DiscardResource(unwrapped, regionArg);
-    if (suspendPred) {
-        self->desktop->SetPredication(
-            side->predicationBuffer, side->predicationOffset, side->predicationOp);
-    }
     std::swap(toDiscard.Transition.StateBefore, toDiscard.Transition.StateAfter);
     self->desktop->ResourceBarrier(1u, &toDiscard);
 }

@@ -556,7 +556,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
     D3D12_RESOURCE_STATES shadowCurrentState,
     std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
     bool* outClobberedGraphicsAndHeaps,
-    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates) const noexcept
+    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates, bool avoidDepthDraw) const noexcept
 {
     if (!list || !device_ || !entry.shadowResource || !entry.sourceNativeResource) {
         return false;
@@ -706,7 +706,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             slice.shadowSubresource = entry.shadowSubresource + i * shMips;
             if (!RecordUavShadowSyncImpl(list, slice, isPreSync, sourceCurrentState,
                     shadowCurrentState, outKeepAlive, outClobberedGraphicsAndHeaps,
-                    sourceSubresourceStates)) {
+                    sourceSubresourceStates, avoidDepthDraw)) {
                 return false;
             }
         }
@@ -752,12 +752,16 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
                     entry.shadowViewFormat, sourceCurrentState, shadowCurrentState,
                     outKeepAlive, outClobberedGraphicsAndHeaps);
             }
-            // The internal DSV reads stencil while replacing depth.
+            // The graphics blit contributes samples to the title's open occlusion queries.
+            // Copy the packed plane in that case, leaving native accumulation and stencil intact.
             const auto stencilState = sourceSubresourceStates.empty() ? sourceCurrentState
                 : sourceSubresourceStates[entry.subresource + srcPlaneStride];
-            if (!blitPass->RecordBlit(
-                    list, srcRes, shadowRes, entry.subresource, entry.shadowSubresource,
-                    entry.shadowViewFormat, sourceCurrentState, shadowCurrentState, outKeepAlive, stencilState)) {
+            const bool copied = avoidDepthDraw
+                ? blitPass->RecordD24Copy(list, srcRes, shadowRes, entry.subresource, entry.shadowSubresource,
+                      entry.shadowViewFormat, sourceCurrentState, shadowCurrentState, outKeepAlive)
+                : blitPass->RecordBlit(list, srcRes, shadowRes, entry.subresource, entry.shadowSubresource,
+                      entry.shadowViewFormat, sourceCurrentState, shadowCurrentState, outKeepAlive, stencilState);
+            if (!copied) {
                 return false;
             }
             GpuWrittenResourceTracker::Instance().MarkWritten(srcRes, 0ull, UINT64_MAX);

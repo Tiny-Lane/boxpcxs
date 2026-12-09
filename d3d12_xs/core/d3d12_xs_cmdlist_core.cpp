@@ -1845,6 +1845,7 @@ HRESULT ResetCommandListWithInitialState(
         ClearVectorCapped(side->recordedValueWaits, 64u);
         ClearVectorCapped(side->recordedValueWrites, 64u);
         side->openNativeQueries = 0;
+        side->openNativeOcclusionQueries = 0;
         side->predicationBuffer = nullptr;
         side->hasShadingRate = false;
         side->dirtyFlags = 0u;

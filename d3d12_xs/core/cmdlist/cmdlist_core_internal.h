@@ -89,6 +89,7 @@ struct CommandListCoreSideState {
     std::vector<PrivateDataEntry> privateData;
     bool sealingValuePrefix = false;
     UINT openNativeQueries = 0;
+    UINT openNativeOcclusionQueries = 0;
     ID3D12Resource* predicationBuffer = nullptr;
     UINT64 predicationOffset = 0;
     D3D12_PREDICATION_OP predicationOp = D3D12_PREDICATION_OP_EQUAL_ZERO;
@@ -305,6 +306,13 @@ CommandListCoreSideState* FindSideState(const ScarlettCommandList* list) noexcep
 CommandListCoreSideState* GetOrCreateSideState(const ScarlettCommandList* list) noexcept;
 void DestroySideState(const ScarlettCommandList* list) noexcept;
 
+inline bool DepthTwinSyncRequiresCopy(const ScarlettCommandList& list) noexcept
+{
+    // Callers of an exposed native list can begin queries outside our wrappers.
+    const auto* side = FindSideState(&list);
+    return list.externalNativeUsedInRecording || (side && side->openNativeOcclusionQueries != 0u);
+}
+
 void FlushPendingBarriersLocked(ScarlettCommandList* self, CommandListCoreSideState& side) noexcept;
 void ClearPendingBarriersDiscard(CommandListCoreSideState* side) noexcept;
 
@@ -478,13 +486,18 @@ bool TryQueueBufferCpuReadback(
     UINT64 dstGpuOffset,
     UINT64 copyBytes,
     BufferReadbackOptions options = {}) noexcept;
-bool TryStageUploadQueryResolveReadback(
+enum class QueryResolveReadbackKind {
+    UploadDestination,
+    NativeMirror,
+};
+bool TryStageQueryResolveReadback(
     ScarlettCommandList* self,
     CommandListCoreSideState* side,
     ID3D12Resource* rawDest,
     ID3D12Resource* dstNative,
     UINT64 dstOffset,
     UINT64 copyBytes,
+    QueryResolveReadbackKind kind,
     ComPtr<ID3D12Resource>& outStagingRb,
     UINT64& outStagingOffset) noexcept;
 

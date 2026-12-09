@@ -123,6 +123,54 @@ void SeedFloat32(uint3 id : SV_DispatchThreadID)
 }
 )hlsl";
 
+constexpr char kD24PackHlsl[] = R"hlsl(
+Texture2DArray<float> g_srcFloat : register(t0);
+Texture2DArray<uint> g_srcU16 : register(t0);
+RWByteAddressBuffer g_footprint : register(u0);
+
+cbuffer PackConstants : register(b0)
+{
+    uint g_width;
+    uint g_height;
+    uint g_pitch;
+};
+
+uint EncodeD24(float depth)
+{
+    uint bits = asuint(saturate(depth)) & 0x7fffffffu;
+    if (bits >= 0x3f800000u)
+        return 0x00ffffffu;
+    uint exponent = bits >> 23u;
+    if (exponent < 102u)
+        return 0u;
+    uint significand = (bits & 0x007fffffu) | 0x00800000u;
+    uint shift = 126u - exponent;
+    // Multiplying by 2^24 - 1 subtracts significand / 2^24 before the shift.
+    // Keep that half-to-one correction in integer space to avoid double rounding.
+    if (shift == 0u)
+        return significand - uint(significand != 0x00800000u);
+    uint remainder = significand & ((1u << shift) - 1u);
+    return (significand >> shift) + uint(remainder > (1u << (shift - 1u)));
+}
+
+[numthreads(8, 8, 1)]
+void PackFloat(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < g_width && id.y < g_height)
+        g_footprint.Store(id.y * g_pitch + id.x * 4u, EncodeD24(g_srcFloat.Load(int4(id.xy, 0, 0))));
+}
+
+[numthreads(8, 8, 1)]
+void PackU16(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < g_width && id.y < g_height)
+    {
+        float depth = float(g_srcU16.Load(int4(id.xy, 0, 0))) * (1.0f / 65535.0f);
+        g_footprint.Store(id.y * g_pitch + id.x * 4u, EncodeD24(depth));
+    }
+}
+)hlsl";
+
 HRESULT CompileHlslShader(std::string_view source, const char* entry, const char* target,
                           std::vector<uint8_t>& outBytecode) noexcept
 {
@@ -243,6 +291,33 @@ bool HasStencilPlane(DXGI_FORMAT fmt) noexcept
     default:
         return false;
     }
+}
+
+bool GetD24TransferFootprint(ID3D12Device& device, const D3D12_RESOURCE_DESC& desc, UINT subresource,
+                             UINT64 width, UINT height, D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
+                             UINT64& totalBytes) noexcept
+{
+    device.GetCopyableFootprints(&desc, subresource, 1u, 0u, &footprint, nullptr, nullptr, &totalBytes);
+    return footprint.Offset == 0u && footprint.Footprint.Format == DXGI_FORMAT_R32_TYPELESS &&
+        footprint.Footprint.Width == width && footprint.Footprint.Height == height &&
+        footprint.Footprint.Depth == 1u && footprint.Footprint.RowPitch >= width * sizeof(UINT) &&
+        width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION && height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+        totalBytes > 0u && totalBytes <= UINT_MAX;
+}
+
+ComPtr<ID3D12Resource> CreateD24TransferBuffer(
+    ID3D12Device& device, UINT64 bytes, D3D12_RESOURCE_FLAGS flags) noexcept
+{
+    const D3D12_HEAP_PROPERTIES heapProps{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+    ComPtr<ID3D12Resource> buffer;
+    if (FAILED(device.CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(buffer.GetAddressOf())))) {
+        return {};
+    }
+    return buffer;
 }
 
 std::mutex& DeviceCacheMutex() noexcept
@@ -514,6 +589,48 @@ ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreateSeedPso(DXGI_FORMAT 
     return pso.Get();
 }
 
+ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreatePackPso(bool useU16Steps) noexcept
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& pso = packPsos_[useU16Steps ? 1u : 0u];
+    if (pso || !device_) {
+        return pso.Get();
+    }
+    if (!packRootSig_) {
+        const auto& ser = translated_detail::GetSystemD3D12Serialize();
+        if (FAILED(ser.status) || !ser.serializeV1) {
+            return nullptr;
+        }
+        const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, 0u};
+        D3D12_ROOT_PARAMETER params[3]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable = {1u, &range};
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[1].Descriptor = {0u, 0u};
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[2].Constants = {0u, 0u, 3u};
+        const D3D12_ROOT_SIGNATURE_DESC desc{3u, params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> blob;
+        if (FAILED(ser.serializeV1(&desc, D3D_ROOT_SIGNATURE_VERSION_1, blob.GetAddressOf(), nullptr)) ||
+            FAILED(device_->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(),
+                IID_PPV_ARGS(packRootSig_.GetAddressOf())))) {
+            return nullptr;
+        }
+    }
+    const char* const entry = useU16Steps ? "PackU16" : "PackFloat";
+    std::vector<uint8_t> shader;
+    if (FAILED(CompileHlslShader(kD24PackHlsl, entry, "cs_5_1", shader)) || shader.empty()) {
+        return nullptr;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = packRootSig_.Get();
+    desc.CS = {shader.data(), shader.size()};
+    if (FAILED(device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf())))) {
+        return nullptr;
+    }
+    return pso.Get();
+}
+
 ComPtr<ID3D12DescriptorHeap> ScarlettDepthPlaneBlitPass::GetOrCreateTwinViews(
     ID3D12Resource& twin, DXGI_FORMAT format, UINT mips, UINT slices, bool unorderedAccess) noexcept
 {
@@ -619,13 +736,7 @@ bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
     const UINT height = (std::max)(UINT{1}, dstDesc.Height >> dstMip);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT64 totalBytes = 0u;
-    device_->GetCopyableFootprints(&srcDesc, srcSubresource, 1u, 0u,
-                                   &footprint, nullptr, nullptr, &totalBytes);
-    if (footprint.Offset != 0u || footprint.Footprint.Format != DXGI_FORMAT_R32_TYPELESS ||
-        footprint.Footprint.Width != width || footprint.Footprint.Height != height ||
-        footprint.Footprint.Depth != 1u || footprint.Footprint.RowPitch < width * sizeof(UINT) ||
-        width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-        totalBytes == 0u || totalBytes > UINT_MAX) {
+    if (!GetD24TransferFootprint(*device_.Get(), srcDesc, srcSubresource, width, height, footprint, totalBytes)) {
         return false;
     }
 
@@ -634,20 +745,8 @@ bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
     if (!pso || !uavHeap) {
         return false;
     }
-    const D3D12_HEAP_PROPERTIES heapProps{
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-    D3D12_RESOURCE_DESC bufferDesc{};
-    bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bufferDesc.Width = totalBytes;
-    bufferDesc.Height = 1u;
-    bufferDesc.DepthOrArraySize = 1u;
-    bufferDesc.MipLevels = 1u;
-    bufferDesc.SampleDesc.Count = 1u;
-    bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    ComPtr<ID3D12Resource> staging;
-    if (FAILED(device_->CreateCommittedResource(
-            &heapProps, D3D12_HEAP_FLAG_NONE, &bufferDesc, D3D12_RESOURCE_STATE_COMMON,
-            nullptr, IID_PPV_ARGS(staging.GetAddressOf())))) {
+    auto staging = CreateD24TransferBuffer(*device_.Get(), totalBytes, D3D12_RESOURCE_FLAG_NONE);
+    if (!staging) {
         return false;
     }
     // The twin owns the descriptor heap. Retain all command resources before
@@ -706,6 +805,113 @@ bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
     }
     batch.Flush(*cmdList);
     *outClobberedComputeAndHeaps = true;
+    return true;
+}
+
+bool ScarlettDepthPlaneBlitPass::RecordD24Copy(
+    ID3D12GraphicsCommandList* cmdList,
+    ID3D12Resource* depthDst,
+    ID3D12Resource* colourTwinSrc,
+    UINT dstSubresource,
+    UINT srcSubresource,
+    DXGI_FORMAT twinUavFormat,
+    D3D12_RESOURCE_STATES dstCurrentState,
+    D3D12_RESOURCE_STATES srcCurrentState,
+    std::vector<ComPtr<ID3D12Resource>>* outKeepAlive) noexcept
+{
+    const auto fail = []() noexcept {
+        RecordBlitFailureTelemetry();
+        return false;
+    };
+    if (!cmdList || !depthDst || !colourTwinSrc || !device_ || !outKeepAlive ||
+        cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        return fail();
+    }
+    const auto srcDesc = colourTwinSrc->GetDesc();
+    const auto dstDesc = depthDst->GetDesc();
+    const auto* format = FindDepthTwinFormat(twinUavFormat);
+    if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        srcDesc.SampleDesc.Count != 1u || dstDesc.SampleDesc.Count != 1u ||
+        (dstDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0u ||
+        (dstDesc.Format != DXGI_FORMAT_R24G8_TYPELESS && dstDesc.Format != DXGI_FORMAT_D24_UNORM_S8_UINT) ||
+        !format || (srcDesc.Format != format->typed && srcDesc.Format != format->typeless)) {
+        return fail();
+    }
+
+    const UINT srcMips = (std::max)(1u, static_cast<UINT>(srcDesc.MipLevels));
+    const UINT srcSlices = (std::max)(1u, static_cast<UINT>(srcDesc.DepthOrArraySize));
+    const UINT dstMips = (std::max)(1u, static_cast<UINT>(dstDesc.MipLevels));
+    const UINT dstSlices = (std::max)(1u, static_cast<UINT>(dstDesc.DepthOrArraySize));
+    if (srcSubresource >= srcMips * srcSlices || dstSubresource >= dstMips * dstSlices) {
+        return fail();
+    }
+    const UINT srcMip = srcSubresource % srcMips;
+    const UINT64 width = (std::max)(UINT64{1}, srcDesc.Width >> srcMip);
+    const UINT height = (std::max)(1u, srcDesc.Height >> srcMip);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 totalBytes = 0u;
+    if (!GetD24TransferFootprint(*device_.Get(), dstDesc, dstSubresource, width, height, footprint, totalBytes)) {
+        return fail();
+    }
+
+    auto* const pso = GetOrCreatePackPso(twinUavFormat == DXGI_FORMAT_R16_UINT);
+    const auto heap = GetOrCreateTwinViews(*colourTwinSrc, twinUavFormat, srcMips, srcSlices, false);
+    if (!pso || !heap) {
+        return fail();
+    }
+    auto staging = CreateD24TransferBuffer(*device_.Get(), totalBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (!staging) {
+        return fail();
+    }
+    // The source owns its SRV heap. Keep all three resources alive through the copy.
+    try {
+        outKeepAlive->reserve(outKeepAlive->size() + 3u);
+        outKeepAlive->emplace_back(colourTwinSrc);
+        outKeepAlive->emplace_back(depthDst);
+        outKeepAlive->push_back(staging);
+    } catch (...) {
+        return fail();
+    }
+
+    BarrierBatch batch{};
+    batch.AddTransition(*colourTwinSrc, srcSubresource, srcCurrentState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    batch.AddTransition(*staging.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    batch.Flush(*cmdList);
+    ID3D12DescriptorHeap* heaps[]{heap.Get()};
+    auto srvGpu = heap->GetGPUDescriptorHandleForHeapStart();
+    srvGpu.ptr += static_cast<UINT64>(srcSubresource) * viewStep_;
+    const UINT constants[]{static_cast<UINT>(width), height, footprint.Footprint.RowPitch};
+    cmdList->SetDescriptorHeaps(1u, heaps);
+    cmdList->SetPipelineState(pso);
+    cmdList->SetComputeRootSignature(packRootSig_.Get());
+    cmdList->SetComputeRootDescriptorTable(0u, srvGpu);
+    cmdList->SetComputeRootUnorderedAccessView(1u, staging->GetGPUVirtualAddress());
+    cmdList->SetComputeRoot32BitConstants(2u, 3u, constants, 0u);
+    cmdList->Dispatch((constants[0] + kSeedGroupSize - 1u) / kSeedGroupSize,
+        (height + kSeedGroupSize - 1u) / kSeedGroupSize, 1u);
+
+    batch.AddTransition(*colourTwinSrc, srcSubresource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, srcCurrentState);
+    batch.AddTransition(*staging.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    batch.AddTransition(*depthDst, dstSubresource, dstCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
+    batch.Flush(*cmdList);
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = staging.Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint = footprint;
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = depthDst;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = dstSubresource;
+    // A depth copy requires the entire subresource with no source box or destination offset.
+    cmdList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+    batch.AddTransition(*depthDst, dstSubresource, D3D12_RESOURCE_STATE_COPY_DEST, dstCurrentState);
+    batch.AddTransition(*staging.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    batch.Flush(*cmdList);
+    RecordSinglePlaneCopyTelemetry();
     return true;
 }
 

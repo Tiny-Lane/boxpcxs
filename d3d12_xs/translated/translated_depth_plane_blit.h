@@ -61,6 +61,20 @@ public:
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outKeepAlive,
         bool* outClobberedComputeAndHeaps) noexcept;
 
+    // Packs the twin into an entire D24 plane and copies it without rasterizing
+    // samples into an open occlusion query. Restores resource states and never
+    // touches stencil. The caller must restore compute state, heaps and PSO.
+    [[nodiscard]] bool RecordD24Copy(
+        ID3D12GraphicsCommandList* cmdList,
+        ID3D12Resource* depthDst,
+        ID3D12Resource* colourTwinSrc,
+        UINT dstSubresource,
+        UINT srcSubresource,
+        DXGI_FORMAT twinUavFormat,
+        D3D12_RESOURCE_STATES dstCurrentState,
+        D3D12_RESOURCE_STATES srcCurrentState,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outKeepAlive) noexcept;
+
     // Records a fullscreen depth-only triangle draw from colourTwinSrc (srcSubresource)
     // into plane 0 of depthDst (dstSubresource) using the effective typed UAV format.
     // Requires a DIRECT command list.
@@ -96,6 +110,7 @@ private:
     HRESULT EnsureBaseInitialized() noexcept;
     ID3D12PipelineState* GetOrCreatePso(bool useU16Steps, DXGI_FORMAT dsvFormat) noexcept;
     ID3D12PipelineState* GetOrCreateSeedPso(DXGI_FORMAT twinUavFormat) noexcept;
+    ID3D12PipelineState* GetOrCreatePackPso(bool useU16Steps) noexcept;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> GetOrCreateTwinViews(
         ID3D12Resource& twin, DXGI_FORMAT format, UINT mips, UINT slices, bool unorderedAccess) noexcept;
 
@@ -116,6 +131,8 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> seedRootSig_;
     std::vector<CachedSeedPso> seedPsos_;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> packRootSig_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> packPsos_[2];
 };
 
 } // namespace pc_compat

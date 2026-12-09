@@ -1612,6 +1612,43 @@ bool RunPredicatedBufferCopyOracle(FamilyFixture& fixture)
     return true;
 }
 
+bool CreateOcclusionPipeline(ID3D12Device& device, ComPtr<ID3D12RootSignature>& root,
+    ComPtr<ID3D12PipelineState>& pipeline)
+{
+    constexpr char shader[] =
+        "float4 main(uint id : SV_VertexID) : SV_Position {"
+        "  float2 xy = float2((id << 1) & 2, id & 2);"
+        "  return float4(xy * float2(2, -2) + float2(-1, 1), 0.5, 1);"
+        "}";
+    static const HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    static const HMODULE runtime = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto compile = compiler ? std::bit_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
+    const auto serialize = runtime ? std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(runtime, "D3D12SerializeRootSignature")) : nullptr;
+    CHECK(compile && serialize);
+    ComPtr<ID3DBlob> bytecode, serialized;
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    CHECK(SUCCEEDED(compile(shader, sizeof(shader) - 1u, "writable_alias_gpu_query.vs", nullptr, nullptr,
+              "main", "vs_5_0", 0u, 0u, bytecode.GetAddressOf(), nullptr)) &&
+          SUCCEEDED(serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, serialized.GetAddressOf(), nullptr)) &&
+          SUCCEEDED(device.CreateRootSignature(0u, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+              IID_PPV_ARGS(root.GetAddressOf()))));
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = root.Get();
+    desc.VS = {bytecode->GetBufferPointer(), bytecode->GetBufferSize()};
+    desc.SampleMask = UINT_MAX;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.DepthStencilState.DepthEnable = TRUE;
+    desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    desc.SampleDesc = {1u, 0u};
+    return SUCCEEDED(device.CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pipeline.GetAddressOf())));
+}
+
 bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& reader)
 {
     using namespace cmdlist_core_detail;
@@ -1619,24 +1656,49 @@ bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& rea
     constexpr UINT64 origin = kWindows[kRight].nativeOrigin;
     constexpr UINT64 endOfWindow = kWindows[kRight].width;
     constexpr auto type = D3D12_QUERY_TYPE_BINARY_OCCLUSION;
-    constexpr UINT64 zero = 0ull, before = 0x6F552CC2922F7C13ull, after = 0x21AA871990E3D2B5ull;
+    constexpr UINT64 zero = 0ull, visible = 1ull, before = 0x6F552CC2922F7C13ull, after = 0x21AA871990E3D2B5ull;
     CHECK(std::memcmp(fixture.expected.data() + offset, &zero, sizeof(zero)) != 0 &&
           std::memcmp(fixture.expected.data() + origin + offset, &zero, sizeof(zero)) != 0);
     std::array<std::byte, sizeof(UINT64)> cpuNeighbor{};
     std::memcpy(cpuNeighbor.data(), fixture.physical.Data(kRight) + offset + sizeof(UINT64), cpuNeighbor.size());
 
     ComPtr<ID3D12QueryHeap> heap;
-    ComPtr<ID3D12Resource> upload, predicateResult, familyResult;
+    ComPtr<ID3D12Resource> upload, predicateResult, familyResult, depth;
+    ComPtr<ID3D12DescriptorHeap> dsvHeap;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pipeline;
+    ComPtr<ID3D12Heap> aliasHeap;
+    ComPtr<ID3D12Resource> aliasTarget;
     ComPtr<ID3D12Fence> published;
-    const D3D12_QUERY_HEAP_DESC heapDesc{D3D12_QUERY_HEAP_TYPE_OCCLUSION, 1u, 0u};
+    const D3D12_QUERY_HEAP_DESC heapDesc{D3D12_QUERY_HEAP_TYPE_OCCLUSION, 2u, 0u};
+    const D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1u};
+    constexpr UINT depthSize = 4u;
+    const auto props = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const auto depthDesc = test_fixtures::Texture2DDesc(depthSize, depthSize, DXGI_FORMAT_D32_FLOAT, 1u, 1u,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    const auto aliasDesc = test_fixtures::Texture2DDesc(4u, 4u, DXGI_FORMAT_R8G8B8A8_UNORM, 1u, 1u,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    const auto aliasAllocation = fixture.device.GetResourceAllocationInfo(0u, 1u, &aliasDesc);
+    const D3D12_HEAP_DESC aliasHeapDesc{
+        aliasAllocation.SizeInBytes, props, aliasAllocation.Alignment, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
     constexpr std::array input{before, after};
+    constexpr std::array expectedMarkers{before, after, before, before, before, after};
     CHECK(SUCCEEDED(fixture.device.CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&heap))) &&
+          CreateOcclusionPipeline(fixture.device, root, pipeline) &&
+          SUCCEEDED(fixture.device.CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap))) &&
+          SUCCEEDED(fixture.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &depthDesc,
+              D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&depth))) &&
+          SUCCEEDED(fixture.device.CreateHeap(&aliasHeapDesc, IID_PPV_ARGS(&aliasHeap))) &&
+          SUCCEEDED(fixture.device.CreatePlacedResource(aliasHeap.Get(), 0ull, &aliasDesc,
+              D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&aliasTarget))) &&
+          ScarlettResource::MarkNativeAliasedPoolResource(aliasTarget.Get()) &&
           MakeUpload(fixture.device, std::as_bytes(std::span(input)), upload) &&
           SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
-              BufferDesc(2u * sizeof(UINT64)), predicateResult)) &&
+              BufferDesc(sizeof(expectedMarkers)), predicateResult)) &&
           SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
               BufferDesc(kFamilyBytes), familyResult)) &&
           SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&published))));
+    MarkScarlettClearResource(aliasTarget.Get());
 
     Recording record;
     CHECK(record.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
@@ -1645,15 +1707,62 @@ bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& rea
     // No draws are visible to this query, so its binary occlusion result is zero.
     VTableBeginQueryX(list, heap.Get(), type, 0u);
     VTableEndQueryX(list, heap.Get(), type, 0u);
+    // A full-screen triangle with an ALWAYS depth test gives the other query a value of one.
+    const auto dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    fixture.device.CreateDepthStencilView(depth.Get(), nullptr, dsv);
+    constexpr D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<FLOAT>(depthSize), static_cast<FLOAT>(depthSize), 0.0f, 1.0f};
+    constexpr D3D12_RECT scissor{0, 0, depthSize, depthSize};
+    list->desktop->SetGraphicsRootSignature(root.Get());
+    list->desktop->SetPipelineState(pipeline.Get());
+    list->desktop->OMSetRenderTargets(0u, nullptr, FALSE, &dsv);
+    list->desktop->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0u, 0u, nullptr);
+    list->desktop->RSSetViewports(1u, &viewport);
+    list->desktop->RSSetScissorRects(1u, &scissor);
+    list->desktop->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    VTableBeginQueryX(list, heap.Get(), type, 1u);
+    list->desktop->DrawInstanced(3u, 1u, 0u, 0u);
+    VTableEndQueryX(list, heap.Get(), type, 1u);
+
     VTableResolveQueryDataX(list, heap.Get(), type, 0u, 1u, projected, offset);
     // This qword is inside the native capacity but outside the title view.
     VTableResolveQueryDataX(list, heap.Get(), type, 0u, 1u, projected, endOfWindow);
-    list->desktop->CopyBufferRegion(predicateResult.Get(), 0ull, upload.Get(), 0ull, sizeof(UINT64));
-    list->desktop->CopyBufferRegion(predicateResult.Get(), sizeof(UINT64), upload.Get(), 0ull, sizeof(UINT64));
+    for (size_t i = 0; i < expectedMarkers.size(); ++i) {
+        list->desktop->CopyBufferRegion(predicateResult.Get(), i * sizeof(UINT64), upload.Get(), 0ull, sizeof(UINT64));
+    }
     VTableSetPredicationX(list, projected, offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
     list->desktop->CopyBufferRegion(predicateResult.Get(), 0ull, upload.Get(), sizeof(UINT64), sizeof(UINT64));
     VTableSetPredicationX(list, projected, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
     list->desktop->CopyBufferRegion(predicateResult.Get(), sizeof(UINT64), upload.Get(), sizeof(UINT64), sizeof(UINT64));
+    VTableSetPredicationX(list, projected, offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    // Resolving into the predicate's own slot must leave the existing latch at zero.
+    VTableResolveQueryDataX(list, heap.Get(), type, 1u, 1u, projected, offset);
+    list->desktop->CopyBufferRegion(predicateResult.Get(), 2u * sizeof(UINT64), upload.Get(), sizeof(UINT64), sizeof(UINT64));
+
+    // Aliased RT activation discards metadata while the current latch still holds zero.
+    D3D12_TEXTURE_BARRIER activation{};
+    activation.SyncBefore = D3D12_BARRIER_SYNC_NONE;
+    activation.SyncAfter = D3D12_BARRIER_SYNC_RENDER_TARGET;
+    activation.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
+    activation.AccessAfter = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+    activation.LayoutBefore = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    activation.LayoutAfter = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+    activation.pResource = aliasTarget.Get();
+    activation.Subresources.IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    activation.Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
+    const ScarlettCommandList::ScarlettBarrierGroup group{D3D12_BARRIER_TYPE_TEXTURE, 1u, &activation};
+    ScarlettCommandList::BarrierX(list, 1u, &group);
+    FlushPendingBarriersIfAny(list);
+    list->desktop->CopyBufferRegion(predicateResult.Get(), 3u * sizeof(UINT64), upload.Get(), sizeof(UINT64), sizeof(UINT64));
+
+    // Establish the same mismatch independently for the explicit COMMON-bracketed discard.
+    VTableResolveQueryDataX(list, heap.Get(), type, 0u, 1u, projected, offset);
+    VTableSetPredicationX(list, projected, offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    VTableResolveQueryDataX(list, heap.Get(), type, 1u, 1u, projected, offset);
+    VTableDiscardResourceX(list, aliasTarget.Get(), nullptr);
+    list->desktop->CopyBufferRegion(predicateResult.Get(), 4u * sizeof(UINT64), upload.Get(), sizeof(UINT64), sizeof(UINT64));
+
+    VTableSetPredicationX(list, projected, offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    list->desktop->CopyBufferRegion(predicateResult.Get(), 5u * sizeof(UINT64), upload.Get(), sizeof(UINT64), sizeof(UINT64));
     VTableSetPredicationX(list, nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
     CHECK(record.Close());
 
@@ -1666,8 +1775,8 @@ bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& rea
     CHECK(event && SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), published.Get(), 1ull)) &&
           SUCCEEDED(published->SetEventOnCompletion(1ull, event.get())) &&
           WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0);
-    CHECK(CheckReadback(*predicateResult.Get(), std::as_bytes(std::span(input))) &&
-          std::memcmp(fixture.physical.Data(kRight) + offset, &zero, sizeof(zero)) == 0 &&
+    CHECK(CheckReadback(*predicateResult.Get(), std::as_bytes(std::span(expectedMarkers))) &&
+          std::memcmp(fixture.physical.Data(kRight) + offset, &visible, sizeof(visible)) == 0 &&
           std::memcmp(fixture.physical.Data(kRight) + offset + sizeof(UINT64), cpuNeighbor.data(), cpuNeighbor.size()) == 0);
 
     Recording verify;
@@ -1675,10 +1784,10 @@ bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& rea
     verify.Copy(familyResult.Get(), 0ull, fixture.Parent(), 0ull, kFamilyBytes);
     UINT64 fence = 0ull;
     const std::array layouts{GetWritableBufferBackingLayout(*fixture.Parent())};
-    std::memcpy(fixture.expected.data() + origin + offset, &zero, sizeof(zero));
+    std::memcpy(fixture.expected.data() + origin + offset, &visible, sizeof(visible));
     CHECK(verify.Close() && SUCCEEDED(verify.Submit(reader, layouts, fence)) && fence &&
           SUCCEEDED(reader.submission->Wait(fence)) && CheckReadback(*familyResult.Get(), fixture.expected));
-    std::puts("PASS: projected query resolves and predicates at the same qword and preserves adjacent GPU and CPU bytes");
+    std::puts("PASS: projected query readback and aliased texture Discard preserve the latched predicate and adjacent bytes");
     return true;
 }
 

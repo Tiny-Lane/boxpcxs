@@ -1281,6 +1281,8 @@ int RunDepthTwinD32S8StencilPreserve()
 int RunDepthTwinD24S8PlanesAndComputeReject()
 {
     using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::d3d12_internal::cmdlist_core_detail;
     using Microsoft::WRL::ComPtr;
 
     DepthTwinGpuFixture fx;
@@ -1381,8 +1383,18 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
         fx.device->GetCopyableFootprints(&depthDesc, 0u, 1u, 0ull, &depthFp, nullptr, nullptr, &depthBytes);
         fx.device->GetCopyableFootprints(&depthDesc, 1u, 1u, 0ull, &stencilFp, nullptr, nullptr, &stencilBytes);
 
-        ComPtr<ID3D12Resource> upload075, seedRb, depthRb, stencilRb;
-        if (!fx.CreateBuf(D3D12_HEAP_TYPE_UPLOAD, twinBytes, D3D12_RESOURCE_STATE_GENERIC_READ,
+        ComPtr<ID3D12QueryHeap> queries;
+        const D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_OCCLUSION, 4u, 0u};
+        constexpr UINT64 queryBytes = 4ull * sizeof(UINT64);
+        ComPtr<ID3D12Resource> upload075, seedRb, depthRb, stencilRb, predicatedDepthRb, queryRb, predicate;
+        if (FAILED(fx.device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries))) ||
+            !fx.CreateBuf(D3D12_HEAP_TYPE_DEFAULT, sizeof(UINT64), D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, predicate) ||
+            !fx.CreateBuf(D3D12_HEAP_TYPE_READBACK, queryBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, queryRb) ||
+            !fx.CreateBuf(D3D12_HEAP_TYPE_READBACK, depthBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, predicatedDepthRb) ||
+            !fx.CreateBuf(D3D12_HEAP_TYPE_UPLOAD, twinBytes, D3D12_RESOURCE_STATE_GENERIC_READ,
                 D3D12_RESOURCE_FLAG_NONE, upload075) ||
             !fx.CreateBuf(D3D12_HEAP_TYPE_READBACK, twinBytes, D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_FLAG_NONE, seedRb) ||
@@ -1412,6 +1424,12 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
                 nullptr, IID_PPV_ARGS(&cmd)))) {
             std::puts("BUG-D BLOCKED: D24S8 direct list creation failed");
             return 2;
+        }
+        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+            new ScarlettCommandList(ComPtr<ID3D12GraphicsCommandList>(cmd), fx.directAlloc.Get(), false, nullptr),
+            &ScarlettCommandList::Release);
+        if (!list->stream.Initialize(GetScarlettCommandListVTable(true, true, false), 64u)) {
+            return ReturnTestBlocked("D24S8 query command list initialization failed");
         }
         cmd->ClearDepthStencilView(dsvHeap->GetCPUDescriptorHandleForHeapStart(),
             D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.25f, 0xA5u, 0u, nullptr);
@@ -1444,53 +1462,132 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
         DepthTwinGpuFixture::EmitBarrier(cmd.Get(), twinTex.Get(), 0u,
             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-        // Divergent plane states: plane 0 in DEPTH_WRITE, plane 1 in COMMON.
+        // An internal depth pass must contribute zero samples to either query type.
         DepthTwinGpuFixture::EmitBarrier(cmd.Get(), depthTex.Get(), 0u,
             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-        if (!blitPass->RecordBlit(cmd.Get(), depthTex.Get(), twinTex.Get(), 0u, 0u,
-                DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, D3D12_RESOURCE_STATE_COMMON)) {
-            std::puts("FAIL: BUG-D D24S8 RecordBlit with independent plane-0/plane-1 states failed");
+        ScarlettDescriptorBridge::UavShadowEntry d24Entry{};
+        d24Entry.shadowResource = twinTex;
+        d24Entry.sourceNativeResource = depthTex;
+        d24Entry.sourceFormat = DXGI_FORMAT_R24G8_TYPELESS;
+        d24Entry.shadowFormat = DXGI_FORMAT_R32_TYPELESS;
+        d24Entry.shadowViewFormat = DXGI_FORMAT_R32_FLOAT;
+        d24Entry.arraySliceCount = 1u;
+        d24Entry.isDepthStencil = true;
+        constexpr std::array planeStates{D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON};
+        const auto postSync = [&] {
+            bool clobbered = false;
+            return fx.bridge->RecordUavShadowPostSync(cmd.Get(), d24Entry, planeStates[0],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered, planeStates,
+                DepthTwinSyncRequiresCopy(*list)) && clobbered;
+        };
+        const auto beginQueries = [&](UINT first) {
+            VTableBeginQueryX(list.get(), queries.Get(), D3D12_QUERY_TYPE_OCCLUSION, first);
+            VTableBeginQueryX(list.get(), queries.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, first + 1u);
+        };
+        const auto endQueries = [&](UINT first) {
+            VTableEndQueryX(list.get(), queries.Get(), D3D12_QUERY_TYPE_OCCLUSION, first);
+            VTableEndQueryX(list.get(), queries.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, first + 1u);
+            VTableResolveQueryDataX(list.get(), queries.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                first, 1u, queryRb.Get(), first * sizeof(UINT64));
+            VTableResolveQueryDataX(list.get(), queries.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION,
+                first + 1u, 1u, queryRb.Get(), (first + 1u) * sizeof(UINT64));
+        };
+        beginQueries(0u);
+        // The upload contains nonzero floats. NOT_EQUAL_ZERO must suppress both the pack
+        // and the plane copy, leaving initial depth at 0.25 while the queries stay open.
+        cmd->CopyBufferRegion(predicate.Get(), 0ull, upload075.Get(), 0ull, sizeof(UINT64));
+        DepthTwinGpuFixture::EmitBarrier(cmd.Get(), predicate.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
+        VTableSetPredicationX(list.get(), predicate.Get(), 0ull, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+        if (!DepthTwinSyncRequiresCopy(*list) || !postSync()) {
+            std::puts("FAIL: D24S8 predicated post-sync recording failed");
             return 1;
         }
-        // Plane 0 must be back in DEPTH_WRITE and plane 1 back in COMMON.
+        VTableSetPredicationX(list.get(), nullptr, 0ull, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
         DepthTwinGpuFixture::EmitBarrier(cmd.Get(), depthTex.Get(), 0u,
             D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const auto depthLoc = DepthTwinGpuFixture::MakeSubresLoc(depthTex.Get(), 0u);
+        const auto predicatedDepthLoc = DepthTwinGpuFixture::MakeFootprintLoc(predicatedDepthRb.Get(), depthFp);
+        cmd->CopyTextureRegion(&predicatedDepthLoc, 0u, 0u, 0u, &depthLoc, nullptr);
+        DepthTwinGpuFixture::EmitBarrier(cmd.Get(), depthTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (!postSync()) {
+            std::puts("FAIL: D24S8 query-safe post-sync recording failed");
+            return 1;
+        }
+        endQueries(0u);
+
+        // Snapshot the copy before the positive control's draws overwrite depth.
+        DepthTwinGpuFixture::EmitBarrier(cmd.Get(), depthTex.Get(), 0u,
+            planeStates[0], D3D12_RESOURCE_STATE_COPY_SOURCE);
         DepthTwinGpuFixture::EmitBarrier(cmd.Get(), depthTex.Get(), 1u,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        {
-            const auto src0 = DepthTwinGpuFixture::MakeSubresLoc(depthTex.Get(), 0u);
-            const auto dst0 = DepthTwinGpuFixture::MakeFootprintLoc(depthRb.Get(), depthFp);
-            cmd->CopyTextureRegion(&dst0, 0u, 0u, 0u, &src0, nullptr);
-            const auto src1 = DepthTwinGpuFixture::MakeSubresLoc(depthTex.Get(), 1u);
-            const auto dst1 = DepthTwinGpuFixture::MakeFootprintLoc(stencilRb.Get(), stencilFp);
-            cmd->CopyTextureRegion(&dst1, 0u, 0u, 0u, &src1, nullptr);
+            planeStates[1], D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const auto copiedDepthLoc = DepthTwinGpuFixture::MakeFootprintLoc(depthRb.Get(), depthFp);
+        cmd->CopyTextureRegion(&copiedDepthLoc, 0u, 0u, 0u, &depthLoc, nullptr);
+        const auto stencilLoc = DepthTwinGpuFixture::MakeSubresLoc(depthTex.Get(), 1u);
+        const auto copiedStencilLoc = DepthTwinGpuFixture::MakeFootprintLoc(stencilRb.Get(), stencilFp);
+        cmd->CopyTextureRegion(&copiedStencilLoc, 0u, 0u, 0u, &stencilLoc, nullptr);
+        DepthTwinGpuFixture::EmitBarrier(cmd.Get(), depthTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, planeStates[0]);
+        DepthTwinGpuFixture::EmitBarrier(cmd.Get(), depthTex.Get(), 1u,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, planeStates[1]);
+
+        // Use two real fullscreen draws as title work. The ordinary query must count
+        // both draws around a copy, and the binary query must report visible.
+        beginQueries(2u);
+        const auto titleDraw = [&] {
+            return blitPass->RecordBlit(cmd.Get(), depthTex.Get(), twinTex.Get(), 0u, 0u, DXGI_FORMAT_R32_FLOAT,
+                planeStates[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, planeStates[1]);
+        };
+        if (!titleDraw() || !postSync() || !titleDraw()) {
+            std::puts("FAIL: D24S8 positive occlusion control recording failed");
+            return 1;
+        }
+        endQueries(2u);
+        if (FAILED(list->recordingStatus) || DepthTwinSyncRequiresCopy(*list)) {
+            std::puts("FAIL: D24S8 query recording did not close both native query scopes");
+            return 1;
         }
         if (!fx.RunDirectList(cmd.Get())) {
             std::puts("BUG-D BLOCKED: D24S8 GPU execution failed");
             return 2;
         }
-        void *seedPtr = nullptr, *dPtr = nullptr, *sPtr = nullptr;
+        void *seedPtr = nullptr, *dPtr = nullptr, *sPtr = nullptr, *predicatedDepthPtr = nullptr, *queryPtr = nullptr;
         const D3D12_RANGE seedR{0u, static_cast<SIZE_T>(twinBytes)};
         const D3D12_RANGE dR{0u, static_cast<SIZE_T>(depthBytes)};
         const D3D12_RANGE sR{0u, static_cast<SIZE_T>(stencilBytes)};
+        const D3D12_RANGE qR{0u, static_cast<SIZE_T>(queryBytes)};
         if (FAILED(seedRb->Map(0u, &seedR, &seedPtr)) || !seedPtr ||
             FAILED(depthRb->Map(0u, &dR, &dPtr)) || !dPtr ||
-            FAILED(stencilRb->Map(0u, &sR, &sPtr)) || !sPtr) {
+            FAILED(stencilRb->Map(0u, &sR, &sPtr)) || !sPtr ||
+            FAILED(predicatedDepthRb->Map(0u, &dR, &predicatedDepthPtr)) || !predicatedDepthPtr ||
+            FAILED(queryRb->Map(0u, &qR, &queryPtr)) || !queryPtr) {
             std::puts("BUG-D BLOCKED: D24S8 readback map failed");
             return 2;
         }
+        constexpr UINT64 visibleSamples = 2ull * DepthTwinGpuFixture::kW * DepthTwinGpuFixture::kH;
+        const std::array<UINT64, 4u> expectedQueries{0ull, 0ull, visibleSamples, 1ull};
+        const auto* queryValues = static_cast<const UINT64*>(queryPtr);
+        const bool queryOk = std::equal(expectedQueries.begin(), expectedQueries.end(), queryValues);
+        if (!queryOk) {
+            std::printf("FAIL: D24S8 ordinary/binary samples empty=%llu/%llu, positive=%llu/%llu\n",
+                queryValues[0], queryValues[1], queryValues[2], queryValues[3]);
+        }
+        queryRb->Unmap(0u, &noRead);
         bool d24Ok = true;
         for (UINT y = 0u; y < DepthTwinGpuFixture::kH && d24Ok; ++y) {
             const auto* seedRow = reinterpret_cast<const float*>(
                 static_cast<const uint8_t*>(seedPtr) + UINT64{y} * twinFp.Footprint.RowPitch);
             const auto* dRow = reinterpret_cast<const uint32_t*>(
                 static_cast<const uint8_t*>(dPtr) + UINT64{y} * depthFp.Footprint.RowPitch);
+            const auto* predicatedDRow = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(predicatedDepthPtr) + UINT64{y} * depthFp.Footprint.RowPitch);
             const auto* sRow = static_cast<const uint8_t*>(sPtr) + UINT64{y} * stencilFp.Footprint.RowPitch;
             for (UINT x = 0u; x < DepthTwinGpuFixture::kW; ++x) {
-                const float decodedD24 = static_cast<float>(dRow[x] & 0x00FFFFFFu) / 16777215.0f;
+                const float predicatedD24 = static_cast<float>(predicatedDRow[x] & 0x00FFFFFFu) / 16777215.0f;
                 if (std::fabs(seedRow[x] - 0.25f) > 1e-4f ||
-                    std::fabs(decodedD24 - 0.75f) > 1e-4f ||
+                    (dRow[x] & 0x00FFFFFFu) != 0x00BFFFFFu ||
+                    std::fabs(predicatedD24 - 0.25f) > 1e-4f ||
                     sRow[x] != 0xA5u) {
                     d24Ok = false;
                     break;
@@ -1500,13 +1597,15 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
         seedRb->Unmap(0u, &noRead);
         depthRb->Unmap(0u, &noRead);
         stencilRb->Unmap(0u, &noRead);
+        predicatedDepthRb->Unmap(0u, &noRead);
         if (!d24Ok) {
             std::puts("FAIL: BUG-D D24_UNORM_S8_UINT independent-plane depth+stencil GPU readback mismatch");
             return 1;
         }
+        if (!queryOk) return 1;
     }
 
-    std::puts("PASS: D24_UNORM_S8_UINT compute-queue rejection telemetry and divergent-plane depth+stencil preservation verified");
+    std::puts("PASS: D24S8 copy-back preserves depth, stencil, predication and ordinary/binary occlusion samples");
     return kTestRcPass;
 }
 

@@ -2543,7 +2543,8 @@ public:
         D3D12_RESOURCE_STATES shadowCurrentState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         std::vector<ComPtr<ID3D12Resource>>* outKeepAlive = nullptr,
         bool* outClobberedGraphicsAndHeaps = nullptr,
-        std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates = {}) const noexcept;
+        std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates = {},
+        bool avoidDepthDraw = false) const noexcept;
 
     UINT RecordUavShadowPreSync(
         ID3D12GraphicsCommandList* list,
@@ -3230,7 +3231,8 @@ private:
         D3D12_RESOURCE_STATES shadowCurrentState,
         std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
         bool* outClobberedGraphicsAndHeaps = nullptr,
-        std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates = {}) const noexcept;
+        std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates = {},
+        bool avoidDepthDraw = false) const noexcept;
 
     void TrackDeferredVaSlot(UINT64 titleVa, uint64_t heapId, UINT slot, uint64_t pendingSeq,
                              uint64_t tokenSig = 0ull) const noexcept;
