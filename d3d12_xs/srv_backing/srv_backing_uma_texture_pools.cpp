@@ -917,35 +917,25 @@ void PlacedUmaTextureHeapPool::ReleaseForDevice(ID3D12Device* device) noexcept
     removed.reset();
 }
 
-UINT64 PlacedUmaTextureHeapPool::LiveHeapCapacityBytes() noexcept
+PlacedUmaTextureHeapPool::ActiveHeapCapacity PlacedUmaTextureHeapPool::SnapshotActiveHeapCapacity() noexcept
 {
-    return LivePool4kHeapBytes() + LivePool64kHeapBytes();
-}
-
-UINT64 PlacedUmaTextureHeapPool::LivePool4kHeapBytes() noexcept
-{
-    SharedSrwLockGuard lock(lock_);
-    UINT64 bytes = 0ull;
-    for (const auto& entry : devices_) {
-        if (!entry.second) continue;
-        for (const auto& w : entry.second->pools[static_cast<size_t>(PoolKind::Small4K)]) {
+    const auto capacityOf = [](const HeapList& heaps) noexcept {
+        UINT64 bytes = 0ull;
+        for (const auto& w : heaps) {
             if (const auto h = w.lock()) bytes += h->capacity;
         }
-    }
-    return bytes;
-}
+        return bytes;
+    };
 
-UINT64 PlacedUmaTextureHeapPool::LivePool64kHeapBytes() noexcept
-{
     SharedSrwLockGuard lock(lock_);
-    UINT64 bytes = 0ull;
+    ActiveHeapCapacity snapshot{};
     for (const auto& entry : devices_) {
         if (!entry.second) continue;
-        for (const auto& w : entry.second->pools[static_cast<size_t>(PoolKind::Std64K)]) {
-            if (const auto h = w.lock()) bytes += h->capacity;
-        }
+        const auto& pools = entry.second->pools;
+        snapshot.small4kBytes += capacityOf(pools[static_cast<size_t>(PoolKind::Small4K)]);
+        snapshot.standard64kBytes += capacityOf(pools[static_cast<size_t>(PoolKind::Std64K)]);
     }
-    return bytes;
+    return snapshot;
 }
 
 UINT64 PlacedUmaTextureHeapPool::LiveHeapFreeBytes() noexcept
@@ -2137,9 +2127,9 @@ bool HashResidentMipRange128(
 
 TextureContentStoreStats SnapshotGlobalTextureContentStoreStats() noexcept
 {
-    auto& pool = PlacedUmaTextureHeapPool::Instance();
+    const auto capacity = PlacedUmaTextureHeapPool::Instance().SnapshotActiveHeapCapacity();
     return TextureContentStore::Instance().SnapshotStats(
-        nullptr, pool.LivePool4kHeapBytes(), pool.LivePool64kHeapBytes());
+        nullptr, capacity.small4kBytes, capacity.standard64kBytes);
 }
 
 void AppendTex1dTelemetrySummary(std::string& out) noexcept

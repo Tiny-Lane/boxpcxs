@@ -4788,14 +4788,16 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             const auto vs = budget->GetSnapshot();
             constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
             const char* umaMode = vs.isUma ? (vs.isCacheCoherentUma ? "ccUMA" : "UMA") : "discrete";
-            const UINT64 placedTexHeapBytes =
+            // Keep the legacy process-wide active pool gauge distinct from the
+            // native heaps still charged to this budget.
+            const UINT64 processActivePlacedTexHeapBytes =
                 pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapCapacityBytes();
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][vram_snapshot] mode=%s gpuUploadHeap=%u dxgiLocalUsageMB=%.1f dxgiLocalBudgetMB=%.1f "
                 "dxgiNonLocalUsageMB=%.1f srvTexMB=%.1f umaL1MB=%.1f internalL1MB=%.1f "
                 "stagingMB=%.1f gpuUploadPoolsMB=%.1f placedTexHeapMB=%.1f inPlaceHeapMB=%.1f "
-                "reclaims=%llu avgKeepAlivePerExec=%.1f\n",
+                "reclaims=%llu avgKeepAlivePerExec=%.1f budgetPlacedTexHeapMB=%.1f\n",
                 umaMode,
                 CachedDeviceFeatures::LastQueriedGpuUploadHeapSupported() ? 1u : 0u,
                 static_cast<double>(vs.dxgiLocalUsageBytes) * kInvMiB,
@@ -4806,10 +4808,11 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<double>(vs.liveInternalL1Bytes) * kInvMiB,
                 static_cast<double>(vs.liveStagingL0Bytes) * kInvMiB,
                 static_cast<double>(vs.livePooledGpuUploadBytes) * kInvMiB,
-                static_cast<double>(placedTexHeapBytes) * kInvMiB,
+                static_cast<double>(processActivePlacedTexHeapBytes) * kInvMiB,
                 static_cast<double>(vs.liveInPlaceHeapBytes) * kInvMiB,
                 static_cast<unsigned long long>(vs.reclaimTriggers),
-                avgKeepAlive));
+                avgKeepAlive,
+                static_cast<double>(vs.budgetPlacedTexHeapBytes) * kInvMiB));
         } else {
             appendFmt(std::snprintf(
                 line, sizeof(line),

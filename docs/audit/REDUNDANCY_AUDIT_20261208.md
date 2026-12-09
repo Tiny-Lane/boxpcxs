@@ -81,6 +81,11 @@
 - **R63/R65**：13 个 neutral-gray 调用传空操作参数、两个 deferred specification 调用固定开启同两步，收口为原唯一行为。真实 Tile wait/Fence、mip 限制、BC 失败拒绝与身份检查不变。[RTX 实际应用 DLL 用例](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/native-lifetimes-and-cleanup/native-cleanup-verification/a5-committed-gray-normal-fixture.log)通过普通 committed BC/RG、显式零/MinLOD 与 8 项普通异步；保留 reserved/nonpow2/未覆盖维度的行为验收边界，不声称跑了较重组合。R64 独立保留。
 - **R58/R59**：只删除无人读取的预算 override 布尔标记和推荐 staging cap 链；保留数值 override、BAR、headroom、有效的 16/32 MiB pressure 门槛和实际 trim。独立冻结重链 B86F5F16…，[两个既有 CPU case](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/budget-projection-cleanup/budget-cleanup-verification/receipt.json) 均通过；未触发真实显存压力、未测上传回退，不以删除建议值宣称策略变更。
 
+### 2026-12-09 10:39（北京时间）：读区缓存、统计链与正向 fixture 收口
+
+- **B3 / D01 子项**：三组正常 allocator 分碎片例共享相同的两条终态谓词，保留求值顺序、每组形状、lease/释放以及真实验收条件。[既有 CPU oracle](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/alias-owners-present-geometry-and-b3/alias-present-b3-verification/b3-fragmentation-postcondition-cpu.log)。不是 D01 整组关闭。
+- **R51、R68**：[受影响生产重链及同输入 CPU A/B](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/a6-and-placed-capacity/a6-cpu-receipt.json)：仅删除无读者的 VA 区间排序/并集（保持真正 PFN/no-PFN/overlap、查询次数及旧报告字段）以及四个固定只读调用的死可写模式。CPU 持有两个已提交普通 RW/RO 页，VirtualQuery cache、跨边界和保护分类不变；真实写回、PFN/generation/guard 等判定保留，不称跑了数组压力、故障注入或时延 A/B。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |

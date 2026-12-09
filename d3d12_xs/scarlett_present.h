@@ -7,8 +7,10 @@
 #include "scarlett_timestamp_readback.h"
 #include "scarlett_present_capture.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -167,6 +169,51 @@ struct ScarlettViewRect {
 static_assert(sizeof(ScarlettViewRect) == 16u);
 static_assert(std::is_standard_layout_v<ScarlettViewRect>);
 
+namespace scarlett_present_detail {
+
+enum class PresentDestinationRectKind { Rejected, Full, SubRect };
+
+[[nodiscard]] inline PresentDestinationRectKind ResolvePresentDestinationRect(
+    const ScarlettViewRect& raw, UINT width, UINT height, float (&out)[4]) noexcept
+{
+    // The GDKX view rect uses normalized display coordinates. Rejected metadata
+    // leaves the caller's unspecified/full-screen rectangle unchanged.
+    if (width == 0u || height == 0u ||
+        !std::isfinite(raw.left) || !std::isfinite(raw.top) ||
+        !std::isfinite(raw.right) || !std::isfinite(raw.bottom) ||
+        raw.right <= raw.left || raw.bottom <= raw.top ||
+        raw.left < -1e-3f || raw.top < -1e-3f ||
+        raw.right > 1.0f + 1e-3f || raw.bottom > 1.0f + 1e-3f) {
+        return PresentDestinationRectKind::Rejected;
+    }
+
+    auto resolveAxis = [](float begin, float end, UINT extent,
+                          float& outBegin, float& outEnd) noexcept {
+        const float size = static_cast<float>(extent);
+        const LONG limit = static_cast<LONG>(extent);
+        const LONG first = std::clamp(std::lround(begin * size), 0L, limit);
+        const LONG last = std::clamp(std::lround(end * size), 0L, limit);
+        if (first == last) {
+            // A valid narrow axis may round down to no width. Keep the clipped
+            // normalized bounds so SamplePlane can test the actual coverage,
+            // including zero coverage, rather than substituting full screen.
+            outBegin = std::clamp(begin, 0.0f, 1.0f);
+            outEnd = std::clamp(end, 0.0f, 1.0f);
+            return false;
+        }
+        const float inv = 1.0f / size;
+        outBegin = static_cast<float>(first) * inv;
+        outEnd = static_cast<float>(last) * inv;
+        return first == 0 && last == limit;
+    };
+
+    const bool fullX = resolveAxis(raw.left, raw.right, width, out[0], out[2]);
+    const bool fullY = resolveAxis(raw.top, raw.bottom, height, out[1], out[3]);
+    return fullX && fullY ? PresentDestinationRectKind::Full : PresentDestinationRectKind::SubRect;
+}
+
+} // namespace scarlett_present_detail
+
 // Retail D3D12XBOX_PRESENT_PLANE_PARAMETERS layout (72-byte stride).
 struct ScarlettPresentPlane {
     uint64_t token = 0u;
@@ -320,8 +367,6 @@ private:
 
     static bool TryReadPresentRectSafe(const D3D12_RECT* ptr, D3D12_RECT& outRect) noexcept;
     static bool TryReadPresentViewRectSafe(const ScarlettViewRect* ptr, ScarlettViewRect& outRect) noexcept;
-    static bool ResolveViewRectToPixelRect(
-        const ScarlettViewRect& raw, UINT extentW, UINT extentH, D3D12_RECT& outClamped) noexcept;
     static bool ClampValidRect(const D3D12_RECT& raw, UINT extentW, UINT extentH, D3D12_RECT& outClamped) noexcept;
     static ResolvedPlaneRects ResolvePresentRects(
         const ScarlettPresentPlane* planes,

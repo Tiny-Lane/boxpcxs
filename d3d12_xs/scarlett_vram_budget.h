@@ -176,6 +176,8 @@ public:
         UINT64 dxgiNonLocalBudgetBytes = 0ull;
         UINT64 dxgiNonLocalUsageBytes = 0ull;
         UINT64 reclaimTriggers = 0ull;
+        // Tagged placed-texture parent heaps for this budget, through native release.
+        UINT64 budgetPlacedTexHeapBytes = 0ull;
     };
     using VramBudgetSnapshot = Stats;
 

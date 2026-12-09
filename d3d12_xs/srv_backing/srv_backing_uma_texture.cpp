@@ -1451,9 +1451,9 @@ UINT64 ScarlettSrvBackingResolver::KeptTextureBytes() const noexcept
 
 srv_backing::TextureContentStoreStats ScarlettSrvBackingResolver::SnapshotTextureContentStoreStats() const noexcept
 {
-    auto& pool = srv_backing::PlacedUmaTextureHeapPool::Instance();
+    const auto capacity = srv_backing::PlacedUmaTextureHeapPool::Instance().SnapshotActiveHeapCapacity();
     return srv_backing::TextureContentStore::Instance().SnapshotStats(
-        this, pool.LivePool4kHeapBytes(), pool.LivePool64kHeapBytes());
+        this, capacity.small4kBytes, capacity.standard64kBytes);
 }
 
 UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesToBudget(

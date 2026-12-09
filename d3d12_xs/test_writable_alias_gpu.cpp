@@ -5376,6 +5376,27 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     std::printf("[H04a] placed=%llu, independent committed=%llu, free=%llu; "
                 "threshold callback 0->1, final native release recovered span\n",
                 span, committedBytes, mixed.streamedHeapFreeBytes);
+
+    // The process pool can lose its active entry while this native resource
+    // still owns the heap. Only its budget's COM tag can report that capacity.
+    ScarlettVramBudget::SetPrimaryInstance(budget);
+    ComPtr<ID3D12Resource> reportPin;
+    CHECK(pool.TryCreatePlacedTexture(&device, desc, reportPin, &allocation) == S_OK && reportPin);
+    const UINT64 nativeCapacity = budget->GetSnapshot().budgetPlacedTexHeapBytes;
+    CHECK(nativeCapacity == srv_backing::kPlacedUmaPoolHeapBytes);
+    CHECK(changedPrimary->GetSnapshot().budgetPlacedTexHeapBytes == 0ull);
+    CHECK(pool.LiveHeapCapacityBytes() == nativeCapacity);
+    pool.ReleaseForDevice(&device);
+    CHECK(pool.LiveHeapCapacityBytes() == 0ull);
+    CHECK(budget->GetSnapshot().budgetPlacedTexHeapBytes == nativeCapacity);
+    std::string vramTelemetry;
+    AppendExecSubphaseAndVramTelemetryLines(vramTelemetry, 0.0);
+    CHECK(vramTelemetry.find(" placedTexHeapMB=0.0 ") != std::string::npos);
+    CHECK(vramTelemetry.find(" budgetPlacedTexHeapMB=64.0\n") != std::string::npos);
+    reportPin.Reset();
+    CHECK(budget->GetSnapshot().budgetPlacedTexHeapBytes == 0ull);
+    std::printf("[placed-budget-telemetry] active registry 0 while owner retained %llu bytes; final COM release 0\n",
+                nativeCapacity);
     return true;
 }
 
@@ -5422,6 +5443,9 @@ bool RunPlacedTextureHeapPoolOracle(ID3D12Device& device) {
     const UINT64 expectedSmallHeapBytes = hwSupports4k
         ? srv_backing::kPlacedUmaSmallPoolHeapBytes
         : srv_backing::kPlacedUmaPoolHeapBytes;
+    const auto initialCapacity = pool.SnapshotActiveHeapCapacity();
+    CHECK(initialCapacity.small4kBytes == (hwSupports4k ? expectedSmallHeapBytes : 0ull));
+    CHECK(initialCapacity.standard64kBytes == (hwSupports4k ? 0ull : expectedSmallHeapBytes));
     CHECK(pool.LiveHeapCapacityBytes() == expectedSmallHeapBytes);
 
     // 2. Standard 64 KiB pool (64 MiB heaps) for >= 256 KiB BC7 textures.
@@ -5442,14 +5466,30 @@ bool RunPlacedTextureHeapPoolOracle(ID3D12Device& device) {
     }
     const UINT64 expectedCombinedBytes =
         expectedSmallHeapBytes + (hwSupports4k ? srv_backing::kPlacedUmaPoolHeapBytes : 0ull);
+    const auto combinedCapacity = pool.SnapshotActiveHeapCapacity();
+    CHECK(combinedCapacity.small4kBytes == (hwSupports4k ? expectedSmallHeapBytes : 0ull));
+    CHECK(combinedCapacity.standard64kBytes == srv_backing::kPlacedUmaPoolHeapBytes);
+    CHECK(combinedCapacity.TotalBytes() == expectedCombinedBytes);
     CHECK(pool.LiveHeapCapacityBytes() == expectedCombinedBytes);
+    std::string registryTelemetry;
+    cmdlist3d::AppendUmaMaterialTelemetryFields(registryTelemetry);
+    char expectedPair[64]{};
+    constexpr double kBytesPerMiB = 1024.0 * 1024.0;
+    std::snprintf(expectedPair, sizeof(expectedPair), " p4k=%.1f p64k=%.1f)",
+                static_cast<double>(combinedCapacity.small4kBytes) / kBytesPerMiB,
+                static_cast<double>(combinedCapacity.standard64kBytes) / kBytesPerMiB);
+    CHECK(registryTelemetry.find(expectedPair) != std::string::npos);
 
     // Drop all textures, prune + release empty spares -> 0 live heap capacity.
     smallTexes.clear();
     largeTexes.clear();
     pool.PruneExpired(&device);
     pool.TrimEmptySpares(&device);
+    const auto emptyCapacity = pool.SnapshotActiveHeapCapacity();
+    CHECK(emptyCapacity.small4kBytes == 0ull && emptyCapacity.standard64kBytes == 0ull);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
+    std::printf("[placed-registry-capacity] 4K=%llu 64K=%llu; after trim both zero\n",
+                combinedCapacity.small4kBytes, combinedCapacity.standard64kBytes);
 
     std::printf("PASS: unified PlacedUmaTextureHeapPool oracle (hwSupports4k=%d, 4K/64K placement & spare trim) verified\n",
                 hwSupports4k ? 1 : 0);

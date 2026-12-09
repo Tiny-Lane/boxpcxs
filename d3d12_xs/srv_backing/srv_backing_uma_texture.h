@@ -767,9 +767,20 @@ public:
     void PruneExpired(ID3D12Device* device) noexcept;
     void TrimEmptySpares(ID3D12Device* device) noexcept;
     void ReleaseForDevice(ID3D12Device* device) noexcept;
-    UINT64 LiveHeapCapacityBytes() noexcept;
-    UINT64 LivePool4kHeapBytes() noexcept;
-    UINT64 LivePool64kHeapBytes() noexcept;
+
+    struct ActiveHeapCapacity {
+        UINT64 small4kBytes = 0ull;
+        UINT64 standard64kBytes = 0ull;
+        [[nodiscard]] UINT64 TotalBytes() const noexcept { return small4kBytes + standard64kBytes; }
+    };
+
+    // Process-wide allocator entries. A tagged native heap can outlive its
+    // registry entry, so this is not the physical budget's COM lifetime total.
+    [[nodiscard]] ActiveHeapCapacity SnapshotActiveHeapCapacity() noexcept;
+    [[nodiscard]] UINT64 LiveHeapCapacityBytes() noexcept
+    {
+        return SnapshotActiveHeapCapacity().TotalBytes();
+    }
     UINT64 LiveHeapFreeBytes() noexcept;
 
 private:

@@ -240,11 +240,11 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 | P09-Studio / 源码、窄实现编译通过 | 已在 typed 单平面 RGBA8_UNORM，输入 `RGB_STUDIO_G22_NONE_P709`、输出同格式 full-range SDR 时禁止直拷，编码值 16/235 按公式扩为 0/255。其它格式/覆盖层/HDR 不套此规则。并非修正 Rec.709↔sRGB 全部传递函数。 | 仍缺 RTX 上真实单平面 P0=16/235、合成 P2=0/255 的两色读回；相同 full-range 对照不变。与当前 cs=0 的室内闪烁分开。 |
 | P10-scRGB / 源码 | FP16 HDR scRGB 直接复制保留有效负分量，现有合成/输出提前 `max(x,0)`；透明黑零 alpha 层让原应不变的底图从红 -0.125 变 0。见 [Advanced Color](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range)。 | 在相同 FP16 HDR 输出下比较直拷和零 alpha 覆盖小色块，独立保留合法 >1 和负值 controls；不以 tonemap 到 SDR 的 clamp 做 oracle。 |
 | P11-OutputRefresh / 源码 | 相同尺寸/格式的窗口移至另一显示器或系统 HDR 变更，`DetermineDesiredSwapchainColorSpace` / output support 缓存依赖 swapchain 重建/resize 刷新。SDR 缓存还可能使 FP16 提前降为 8-bit。 | 未来用有能力测试机同窗口同尺寸、已控制的显示器能力切换，预期不 resize 也更新 HDR 选择；这次未更改用户 Windows 设置。 |
-| P12-NarrowPlane / 源码 | 归一化 UI 覆盖的窄矩形在输出下采样时两条边能落到同一列，`scarlett_present_impl.cpp::ResolvePresentRects` 非法值回退等同“未提供矩形”并变全屏。不同于 R3 的底图宽高比。 | 正常 3840→1920 输出中的一个白源列覆盖黑底，至多影响一列，不能变全屏；另验证确实未指定时才全屏。 |
+| P12-NarrowPlane / 几何已验，像素待验 | 归一化 UI 覆盖的窄矩形在输出下采样时两边可能取整相等，旧代码会当未指定并变全屏。现有效塌缩轴保留小数边界，正常未指定/普通量化不变；独立 CPU 正例和生产重链已验。 | 仍需独立真实像素：黑底上的合法白窄条只覆盖实际像素中心；无中心时透明、无矩形才全屏，不以 CPU 几何等同实际 shader/scanout。与底图 R3 和 P1 色彩无关。 |
 | P14-HdrWhite / 源码 | HDR10 手动合成 SDR UI 的 `kSdrWhiteNits` 固定 200；[Microsoft 的 reference white](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range#match-your-apps-reference-white-to-the-os-sdr-reference-white-level)允许跟随系统或应用提供用户值，LARP `hdr.rs/planes.rs` 有独立配置。差的是 UI 的绝对亮度，不是 HDR color-space 缓存或 Studio levels。 | 外部合规测试 fixture 分别注入两种已知 SDR 白参考，黑 HDR 底的白 SDR 覆盖应输出相应 PQ 值；不改用户现实屏幕/设置。 |
 | PROBE-ColorSpace / 源码 | `scarlett_present_capture.h` 的 P2 录制保留 DXGI 格式、不锁存实际输出色彩空间；合法 10-bit Full SDR 和 HDR10 PQ 若 RGB 码相同会生成同灰 BMP，但其物理亮度含义不同。新版 P2 元数据已锁存 presenter 当时配置的 output route、HDR 标记及预览含义，旧无字段的工件仍 unknown。室内证据仅是 SDR，不能当原生 HDR 转换验收。 | 录制时记录确切 native colorspace 和预览口径，不添加 GPU Copy；同字节分别带两种合法色彩空间，旧缺字段保持 unknown，不用当前输出猜过去。 |
-| H11-AliasFootprint / 源码 | 合法普通 committed UAV 影子 buffer 的 `GetOrCreateShadowUavTwin` 查了 `GetResourceAllocationInfo`，buffer 路却用逻辑 Width；UMA buffer 别名另将 AlignUp256 后跨度传作物理计费。4 KiB 逻辑不因实际 64 KiB 变大，不是 H08 何时释放或已修 H04c 的标准入口。 | 独立正常小别名 buffer：检查原逻辑 VA 范围和原生物理 Bind/AliasMgr 分别保持 4 KiB/64 KiB 并在真实最后引用归零；placed 父堆不可重复，未执行越界或证明游戏命中。 |
-| H12-TwinBudgetOwner / 源码 | `CrossFormatAliasTwinRegistry` 创建 twin/延迟 staging 直接记当时的全局 primary budget，释放各项又读最新 primary；正常建新 device wrapper 可替换 primary。租约可能扣减另一活跃账户，而非 L5 最后 wrapper 何时摘除或 H08 何时退账。 | 正常 A 创建合法 1×1 twin，切到带独立记账的 B，再正常释放；A 归零、B 原值不变。先绑定每笔实际记过的预算，不宣称原生/XMem 所有创建入口均已定位或归因曝光。 |
+| H13-PageDirChargeOwner / 源码 | GPU directory 的 DEFAULT 原生缓冲在 `scarlett_translated_page_directory.cpp::MaterializeLocked` 成功时记当时的 Bind/Card 和 PageDir；Shutdown 又读当前全局 budget，并在目录缓冲真正最后原生释放之前撤账。A 到 B 的正常设备切换可将退账指向 B 或漏掉 A。不等于 H04b 的上传/读回 staging。 | 用原目录原生对象留一份正常 COM、切另一个已独立记账的预算，按原生对象生命周期核对 A 保留再归零、B 不动；不人为制造 OOM、不推导游戏显存差额。 |
+| H14-PageDirDiagPrimary / 源码 | `device_fast_state.cpp` 配置后将该目录登记为全局诊断 primary，A 结束却无条件清空，可能删去随后已登记的仍活 B。唯一生产读取是 `cmdlist_telemetry.cpp`；不会据此称 B 的页表/GPU 已丢失。 | 两个正常目录用 CPU 验证先设 A，再设 B，正常停止 A 保留 B，停止当前 B 才清理；不把选诊断 owner 当资源预算、主设备线路或光照因果。 |
 | PROBE-Small / 诊断缺口 | 专项 pass probe 过滤小于 320×180、非 depth 多层/3D，未纳入部分 D24、原生 RGB9E5/R32_UINT。加 pass hash 无法读 1×1 曝光与 3D GI，不把缺采当 0。普通非数组颜色 RTV mip0/1 的 GPU 像素验收已单列，不扩张到这些形状。 | 共享已存在的小 footprint/合法深度 plane 读法，单次定向事件序号、资源代次、格式 metadata 和实际数值齐才报告；不扩展全量扫描。 |
 | P13-EncodedAlpha / 待证 | 对编码域预乘的 SDR 上层，当前先解码预乘 RGB 再合成；白底+半透明白色在某些输入契约应仍是白，实际公式约 220/255。GDK Present 标志未明确 alpha 域，目前不足以判标题的实际约定。 | 先核 title plane 1 格式/alpha，再用已声明编码预乘与线性预乘两对照；不计为本局实证或把 HDR 负值条目重复计数。 |
 
@@ -323,6 +323,15 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 - **H08-AliasCharge**：正常 UAV shadow 缓存命中、writer tracker 仍有效；移出 cache 但留另一原生 COM 引用，Bind/Card 和 AliasMgr 各保留 65,536 B，真最后释放后各归零。已修收费寿命，未改变既有字节估法；H11 所列小 buffer footprint 与 H12 跨预算 owner 仍单独保留。
 - **H10-PoolSweep**：正常两个注册池下，清第二个池不再掩盖第一个池的退休项目；RTX 4070 上已证退休 1→1→0，持有时回收 0、最后放手后回收 131,072 B；active 的同类分支亦一致。未提交渲染工作，不声称游戏多设备命中或实测 FPS 改善。
+
+### 2026-12-09 10:39（北京时间）：别名计费、窄矩形几何与独立容量诊断
+
+[首轮冻结源码和回执](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/alias-owners-present-geometry-and-b3/alias-present-b3-verification/receipt.json)为干净 `6bc1fc7` 加精确补丁，生产 DLL `0FB3F176…`。本轮没有游戏、真正窗口扫描、合成像素 A/B、FSR SDK 或压力重演；C05 闪烁和 C01/Windows 141 仍待独立定位。
+
+- **H11**：真实 4,096 B 逻辑缓冲（native Width 仍 4,096）与其普通 shadow 分别按实物 65,536 B 计费；Bind 和 AliasMgr 在两项持有、移出、一项最后释放的组合值 65536→131072→65536→0。未改变 title VA/上传范围、不外推其它 buffer 分支。
+- **H12**：让当初收到 charge 的 budget 跟随 twin 身份，延迟 staging 使用同一个账户而不再读当前 primary。RTX 两个合法 1×1 twin 的 A/B 各 65,536 B，换 primary 后保持 A 的最后 native 引用，放手才 A 归零/B 不变，最后 B 也归零。回归不提交命令、不验证真实 wrapper 当初选中了正确 ownership，也未实际触发延迟 staging；L5 的 source retirement 未收口。
+- **P12**：[8 个严格 CPU 几何用例及重链](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/alias-owners-present-geometry-and-b3/p12-cpu-receipt.json)：普通量化、横/竖塌缩轴、末列、没有像素中心的有效矩形、未指定/普通无效控制保留语义；没有真实 raster/像素，也不声称修改了 Studio、色彩空间或 HDR。
+- **置位容量诊断（不关 H04a）**：[原生 placed-tex-pool 正例与真实格式化](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/a6-and-placed-capacity/a6-capacity-verification/receipt.json)保持旧 `placedTexHeapMB` 为全进程活跃注册量，增列 `budgetPlacedTexHeapMB` 为该预算 native 持有。摘出注册后旧值 0、原生仍 64 MiB，最后引用才归 0；两个池单次共享锁快照实际 16/64 MiB，trim 后同为 0，旧分项输出保留。独立误算/归属仍见 H04a；不把新观测当容量、驱逐、回收策略或帧时变化。
 
 ## 2. 正确性任务（先于激进性能改动）
 

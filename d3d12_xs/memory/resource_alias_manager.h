@@ -668,7 +668,7 @@ public:
             : pc_compat::CreateCommittedResourcePreferPackedHdrCast(*device, heap, D3D12_HEAP_FLAG_NONE, desc,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, desc.Format, IID_PPV_ARGS(created.GetAddressOf()));
         if (FAILED(createHr) || !created ||
-            FAILED(ScarlettBackingBudgetTag::AttachAliasGpuWriteTracking(created.Get(), budget, allocBytes))) {
+            FAILED(AttachCommittedUavWriter(device, created.Get(), budget, allocBytes))) {
             return false;
         }
         if (debugName) static_cast<void>(created->SetName(debugName));
@@ -717,7 +717,7 @@ public:
             : pc_compat::CreateCommittedResourcePreferPackedHdrCast(*device, heap, D3D12_HEAP_FLAG_NONE, shadowDesc,
                 st, nullptr, shadowDesc.Format, IID_PPV_ARGS(created.GetAddressOf()));
         if (FAILED(createHr) || !created ||
-            FAILED(ScarlettBackingBudgetTag::AttachAliasGpuWriteTracking(created.Get(), budget, allocBytes))) {
+            FAILED(AttachCommittedUavWriter(device, created.Get(), budget, allocBytes))) {
             return nullptr;
         }
         static_cast<void>(created->SetName(L"Scarlett UAV colour twin"));
@@ -885,6 +885,20 @@ public:
     }
 
 private:
+    // The guest window/cache span is logical. An ordinary committed buffer
+    // consumes a whole native allocation, even if its descriptor is only 4 KiB.
+    static HRESULT AttachCommittedUavWriter(ID3D12Device* device, ID3D12Resource* resource,
+        const std::shared_ptr<ScarlettVramBudget>& budget, UINT64 knownBytes) noexcept
+    {
+        if (!budget) return ScarlettBackingBudgetTag::AttachGpuWriteTracking(resource);
+        const auto desc = resource->GetDesc();
+        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            const UINT64 actual = physical_budget::GetCommittedAllocationBytes(device, desc);
+            if (actual && actual != UINT64_MAX) knownBytes = actual;
+        }
+        return ScarlettBackingBudgetTag::AttachAliasGpuWriteTracking(resource, budget, knownBytes);
+    }
+
     struct DevAddrKey {
         ID3D12Device* device = nullptr;
         UINT64 addr = 0ull;

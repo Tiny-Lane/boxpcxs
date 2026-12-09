@@ -257,14 +257,12 @@ UINT64 ReadbackQpcNow() noexcept
 struct CachedCpuAccessRegion {
     UINT64 base = 0ull;
     UINT64 end = 0ull;
-    bool writable = false;
     bool privateNoGuard = false;
 };
 
-bool VerifyCpuRangeAccessCached(
+bool VerifyCpuRangeReadableCached(
     UINT64 cpuStart,
     UINT64 bytes,
-    bool requireWritable,
     CachedCpuAccessRegion& cache,
     bool* outAllPrivateNoGuard = nullptr) noexcept
 {
@@ -275,7 +273,7 @@ bool VerifyCpuRangeAccessCached(
         return false;
     }
     const UINT64 end = cpuStart + bytes;
-    if (cpuStart >= cache.base && end <= cache.end && (!requireWritable || cache.writable)) {
+    if (cpuStart >= cache.base && end <= cache.end) {
         if (outAllPrivateNoGuard && !cache.privateNoGuard) {
             *outAllPrivateNoGuard = false;
         }
@@ -290,8 +288,7 @@ bool VerifyCpuRangeAccessCached(
             }
             return false;
         }
-        const bool isWritable = mapped_identity::IsProtectionWritable(mbi.Protect);
-        if (requireWritable ? !isWritable : !mapped_identity::IsProtectionReadable(mbi.Protect)) {
+        if (!mapped_identity::IsProtectionReadable(mbi.Protect)) {
             if (outAllPrivateNoGuard) {
                 *outAllPrivateNoGuard = false;
             }
@@ -309,7 +306,6 @@ bool VerifyCpuRangeAccessCached(
             (mbi.Type == MEM_PRIVATE) && ((mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) == 0u);
         cache.base = base;
         cache.end = regionEnd;
-        cache.writable = isWritable;
         cache.privateNoGuard = isPrivateNoGuard;
         if (outAllPrivateNoGuard && !isPrivateNoGuard) {
             *outAllPrivateNoGuard = false;
@@ -1405,8 +1401,8 @@ try
                     if (!readable && extraApi.commitMappedRange &&
                         extraApi.commitMappedRange(resolved, static_cast<SIZE_T>(chunk)) != FALSE) {
                         accessCache = {};
-                        readable = VerifyCpuRangeAccessCached(
-                            resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
+                        readable = VerifyCpuRangeReadableCached(
+                            resolved, chunk, accessCache, &segPrivate);
                     }
                 } else {
                     // XMemCompatQueryMappedIdentityRange already proved this range is not
@@ -1419,8 +1415,8 @@ try
                         extraApi.commitMappedRange(resolved, static_cast<SIZE_T>(chunk)) != FALSE) {
                         accessCache = {};
                         segPrivate = true;
-                        readable = VerifyCpuRangeAccessCached(
-                            resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
+                        readable = VerifyCpuRangeReadableCached(
+                            resolved, chunk, accessCache, &segPrivate);
                     }
                 }
                 if (!readable) {
@@ -1542,16 +1538,16 @@ try
             return false;
         }
         bool segPrivate = true;
-        bool readable = VerifyCpuRangeAccessCached(
-            resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
+        bool readable = VerifyCpuRangeReadableCached(
+            resolved, chunk, accessCache, &segPrivate);
         if (!readable && extraApi.commitMappedRange &&
             extraApi.commitMappedRange(resolved, static_cast<SIZE_T>(chunk)) != FALSE) {
             // A freshly bulk-mapped (>= 128 MiB) SEC_RESERVE physical pool view may
             // be uncommitted before first CPU touch; commit only this readback span.
             accessCache = {};
             segPrivate = true;
-            readable = VerifyCpuRangeAccessCached(
-                resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
+            readable = VerifyCpuRangeReadableCached(
+                resolved, chunk, accessCache, &segPrivate);
         }
         UINT64 pfn = 0;
         if (!readable || !CapturePhysicalIdentityWithApi(api, cur, resolved, chunk, pfn)) {

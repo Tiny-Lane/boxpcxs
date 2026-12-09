@@ -1397,7 +1397,6 @@ struct UmaL1LiveTracker {
         uint32_t overlapCount = 0u;
         UINT64 liveBytes = 0ull;
         UINT64 pfnUniqueBytes = 0ull;
-        UINT64 vaUniqueBytes = 0ull;
         UINT64 noPfnBytes = 0ull;
     };
 
@@ -1480,15 +1479,6 @@ struct UmaL1LiveTracker {
                 total += (curE - curB);
                 return total;
             };
-
-            std::vector<std::pair<UINT64, UINT64>> vaRanges;
-            vaRanges.reserve(rts.size());
-            for (const auto& r : rts) {
-                const UINT64 b = r.titleVa & ~0xFFFFull;
-                const UINT64 e = (r.titleVa + r.spanBytes + 0xFFFFull) & ~0xFFFFull;
-                if (e > b) vaRanges.emplace_back(b, e);
-            }
-            outRtAlias.vaUniqueBytes = unionIntervals(vaRanges);
 
             using BatchFn = decltype(&XMemCompatQueryPhysicalLayoutBatch);
             static std::atomic<BatchFn> s_batchFn{nullptr};

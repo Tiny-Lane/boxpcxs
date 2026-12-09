@@ -1,5 +1,6 @@
 #include "../integration/uma_coherency_common.h"
 #include "../../memory/resource_alias_manager.h"
+#include "../../srv_backing/srv_backing_formats.h"
 
 // Behavioral coverage: shared graphics descriptor-table scan reuse, half-view
 // and cross-thread CBV active sharing, root pool concurrent retirement,
@@ -116,6 +117,114 @@ int RunCrossPoolIdleSweep()
     std::printf("%s: H10 retired=%llu/%llu/%llu freed=%llu/%llu expected=%llu "
         "activeFreed=%llu/%llu expected=%llu\n", ok ? "PASS" : "FAIL", retained, during,
         after.retiredBuffers, heldFreed, idleFreed, oldBytes, heldActiveFreed, idleActiveFreed, activeBytes);
+    return ok ? kTestRcPass : kTestRcFail;
+}
+
+int RunAliasBufferFootprint()
+{
+    using Microsoft::WRL::ComPtr;
+    constexpr UINT64 logical = 4096ull, unit = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H11 needs a D3D12 device");
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    if (!registry) return ReturnTestBlocked("H11 needs an address registry");
+    auto budget = std::make_shared<ScarlettVramBudget>();
+    const auto life = std::make_shared<int>(0);
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, logical, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    struct Block {
+        void* p;
+        ~Block() { if (p) VirtualFree(p, 0, MEM_RELEASE); }
+    } block{VirtualAlloc(nullptr, logical, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)};
+    if (!block.p) return ReturnTestBlocked("H11 title storage unavailable");
+    memory::ResourceAliasManager aliases; // Isolate the test's cache and teardown.
+    const UINT64 va = reinterpret_cast<UINT64>(block.p);
+    if (!aliases.MaterializeUmaUavBacking(device.Get(), life, budget, registry.get(), va,
+            desc.Dimension, desc, logical, nullptr, [](ID3D12Resource&) noexcept {}))
+        return kTestRcFail;
+    ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
+    if (!registry->ResolveAny(va, resolved) || !resolved.native || !resolved.exactBase)
+        return kTestRcFail;
+    const auto counts = [&]() {
+        return std::array<UINT64, 2>{budget->SnapshotPhysicalAccount().PoolBytes(
+            PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), budget->SnapshotLiveSubBreakdown().intL1AliasMgrBytes};
+    };
+    const auto nativeDesc = resolved.native->GetDesc();
+    const UINT64 actual = device->GetResourceAllocationInfo(0u, 1u, &nativeDesc).SizeInBytes;
+    const auto one = counts();
+    const UINT64 window = resolved.backingBytes;
+    auto twin = aliases.GetOrCreateShadowUavTwin(device.Get(), life, budget, resolved.native.Get(), desc);
+    if (!twin) return kTestRcFail;
+    const auto both = counts();
+    aliases.EraseShadowTwinsForSource(resolved.native.Get());
+    twin.Reset();
+    aliases.ReleaseForDevice(device.Get());
+    const auto held = counts();
+    resolved = {};
+    const auto last = counts();
+    const std::array<UINT64, 2> once{unit, unit}, twice{2 * unit, 2 * unit}, empty{};
+    const bool ok = window == logical && nativeDesc.Width == logical && actual == unit &&
+        one == once && both == twice && held == once && last == empty;
+    std::printf("%s: H11 logical=%llu native=%llu physical=%llu counts=%llu/%llu/%llu/%llu\n",
+        ok ? "PASS" : "FAIL", window, nativeDesc.Width, actual, one[0], both[0], held[0], last[0]);
+    return ok ? kTestRcPass : kTestRcFail;
+}
+
+int RunTwinAllocationOwner()
+{
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H12 needs a D3D12 device");
+    const D3D12_FEATURE_DATA_FORMAT_SUPPORT requested{DXGI_FORMAT_R9G9B9E5_SHAREDEXP};
+    auto support = requested;
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+        !(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D))
+        return ReturnTestBlocked("H12 needs a native RGB9E5 texture");
+    auto a = std::make_shared<ScarlettVramBudget>(), b = std::make_shared<ScarlettVramBudget>();
+    struct RestorePrimary {
+        std::shared_ptr<ScarlettVramBudget> prior;
+        ~RestorePrimary() { ScarlettVramBudget::SetPrimaryInstance(prior); }
+    } restore{ScarlettVramBudget::GetPrimaryInstance()};
+    auto& twins = srv_backing::CrossFormatAliasTwinRegistry::Instance();
+    struct Entry {
+        srv_backing::CrossFormatAliasTwinRegistry& twins;
+        ComPtr<ID3D12Resource> source, twin;
+        ~Entry() { if (source) twins.OnSourceDestroyed(source.Get()); }
+    } first{twins}, second{twins};
+    const D3D12_RESOURCE_DESC srcDesc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 1ull, 1u, 1u, 1u,
+        DXGI_FORMAT_R32_UINT, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const auto create = [&](const std::shared_ptr<ScarlettVramBudget>& owner, Entry& e) {
+        ScarlettVramBudget::SetPrimaryInstance(owner);
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &srcDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&e.source)))) return false;
+        D3D12_RESOURCE_DESC view{};
+        return twins.GetOrCreateTwin(device.Get(), e.source.Get(), e.source->GetDesc(),
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP, e.twin, view) && e.twin;
+    };
+    if (!create(a, first) || !create(b, second)) return kTestRcFail;
+    const auto counts = [&]() {
+        return std::array<UINT64, 2>{a->SnapshotPhysicalAccount().PoolBytes(
+            PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), b->SnapshotPhysicalAccount().PoolBytes(
+            PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card)};
+    };
+    const auto expected = first.twin->GetDesc();
+    const UINT64 nativeBytes = device->GetResourceAllocationInfo(0u, 1u, &expected).SizeInBytes;
+    const auto owners = counts();
+    twins.OnSourceDestroyed(first.source.Get());
+    const auto stillHeld = counts();
+    first.twin.Reset(); // B is still primary and owns an independent live allocation.
+    const auto firstGone = counts();
+    twins.OnSourceDestroyed(second.source.Get());
+    second.twin.Reset();
+    const auto last = counts();
+    const std::array<UINT64, 2> both{nativeBytes, nativeBytes}, onlyB{0ull, nativeBytes}, empty{};
+    const bool ok = nativeBytes && nativeBytes != UINT64_MAX && owners == both && stillHeld == both &&
+        firstGone == onlyB && last == empty;
+    std::printf("%s: H12 expected=%llu A/B=%llu/%llu held=%llu/%llu releaseA=%llu/%llu final=%llu/%llu\n",
+        ok ? "PASS" : "FAIL", nativeBytes, owners[0], owners[1], stillHeld[0], stillHeld[1],
+        firstGone[0], firstGone[1], last[0], last[1]);
     return ok ? kTestRcPass : kTestRcFail;
 }
 
@@ -2373,6 +2482,14 @@ void RegisterRootBindingAndDescriptorsCases(std::vector<pc_compat::test_runner::
         "h10-cross-pool-idle-sweep", "memory", "root,retirement", kDepGpu, false, false, false,
         "Clearing a second registered pool cannot mask retained or subsequently idle work",
         &RunCrossPoolIdleSweep));
+    cases.push_back(MakeCaseSpec(
+        "h11-alias-buffer-footprint", "memory", "alias,allocation", kDepGpu, false, false, false,
+        "Small committed UAV backing and shadow charge native allocation without widening the guest span",
+        &RunAliasBufferFootprint));
+    cases.push_back(MakeCaseSpec(
+        "h12-twin-allocation-owner", "memory", "alias,retirement", kDepGpu, false, false, false,
+        "A retained native twin debits its original budget after another allocation changes the primary",
+        &RunTwinAllocationOwner));
     cases.push_back(MakeCaseSpec(
         "descriptor-allocator-500k-wide-zone", "descriptors", "allocator", kDepCpu, true, true, false,
         "500k/294912 dynamic descriptor allocator wide-zone isolation, PressureDrain, spillover, and coalescing",

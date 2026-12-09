@@ -552,6 +552,9 @@ bool TestDescriptorPoolExhaustionCoalescingAndPressure() {
 // and parameterized wide-run remainder preference cases.
 bool TestDescriptorPoolFragmentationAndBestFit() {
     using DescriptorPool = pc_compat::ScarlettDescriptorBridge::DynamicTablePool;
+    const auto fullyCoalesced = [](const DescriptorPool& pool) noexcept {
+        return pool.freeCount.load() == pool.capacity && pool.LargestFreeRunLocked() == pool.capacity;
+    };
     bool slotsOk = true;
 
     // 1. Reproduce an uneven, nearly-full 262,144-slot descriptor pool: best fit preserves
@@ -591,8 +594,7 @@ bool TestDescriptorPoolFragmentationAndBestFit() {
         fragmented.ReleaseDynamicSlice(wide, 258u);
         for (const auto& [offset, count] : held) fragmented.ReleaseDynamicSlice(offset, count);
         fragmented.ReleaseDynamicSlice(filler, fillerCount);
-        slotsOk &= fragmented.freeCount.load() == fragmented.capacity &&
-            fragmented.LargestFreeRunLocked() == fragmented.capacity;
+        slotsOk &= fullyCoalesced(fragmented);
     }
 
     // 2. Small high-end lease chooses exact-fitting short hole over larger low-end wide hole.
@@ -619,8 +621,7 @@ bool TestDescriptorPoolFragmentationAndBestFit() {
         pressured.ReleaseDynamicSlice(dividerB, 1u);
         pressured.ReleaseDynamicSlice(largeB, 181u);
         pressured.ReleaseDynamicSlice(tail, 144u);
-        slotsOk &= pressured.freeCount.load() == pressured.capacity &&
-            pressured.LargestFreeRunLocked() == pressured.capacity;
+        slotsOk &= fullyCoalesced(pressured);
     }
 
     // 3. Parameterized low-end wide allocation (>128) remainder preference:
@@ -654,8 +655,7 @@ bool TestDescriptorPoolFragmentationAndBestFit() {
         pool.ReleaseDynamicSlice(picked, spec.requestSize);
         pool.ReleaseDynamicSlice(guardA, 16u);
         pool.ReleaseDynamicSlice(guardB, 16u);
-        slotsOk &= pool.freeCount.load() == pool.capacity &&
-            pool.LargestFreeRunLocked() == pool.capacity;
+        slotsOk &= fullyCoalesced(pool);
     }
     std::puts(slotsOk ? "PASS: descriptor pool fragmentation and parameterized best-fit remainder preference"
                       : "FAIL: descriptor pool fragmentation or best-fit allocator");

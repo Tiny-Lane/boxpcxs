@@ -511,8 +511,9 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         return false;
     }
     entry.cacheOwned = true;
-    if (auto budget = ScarlettVramBudget::GetPrimaryInstance(); budget && twinL1Bytes > 0ull) {
-        budget->RecordInternalL1Alloc(twinL1Bytes);
+    entry.chargeOwner = ScarlettVramBudget::GetPrimaryInstance();
+    if (entry.chargeOwner && twinL1Bytes > 0ull) {
+        entry.chargeOwner->RecordInternalL1Alloc(twinL1Bytes);
         entry.accountedTwinL1Bytes = twinL1Bytes;
     }
     twinBloomMask_.fetch_or(PointerBloomBits(twinResource), std::memory_order_release);
@@ -564,10 +565,8 @@ void CrossFormatAliasTwinRegistry::OnTwinDestroyed(
     const UINT64 totalTrackedL1 = entry.accountedTwinL1Bytes +
         entry.accountedStagingDirectL1Bytes.load(std::memory_order_acquire) +
         entry.accountedStagingComputeL1Bytes.load(std::memory_order_acquire);
-    if (totalTrackedL1 > 0ull) {
-        if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-            budget->RecordInternalL1Free(totalTrackedL1);
-        }
+    if (totalTrackedL1 > 0ull && entry.chargeOwner) {
+        entry.chargeOwner->RecordInternalL1Free(totalTrackedL1);
     }
     SrwExclusiveGuard guard(lock_);
     twinToEntry_.erase(twin);
@@ -835,9 +834,8 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
                             &defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
                             D3D12_RESOURCE_STATE_COMMON, nullptr,
                             IID_PPV_ARGS(stagingBuffer.GetAddressOf()))) && stagingBuffer) {
-                        if (auto budget = ScarlettVramBudget::GetPrimaryInstance();
-                            budget && entry->totalStagingBytes > 0ull) {
-                            budget->RecordInternalL1Alloc(entry->totalStagingBytes);
+                        if (entry->chargeOwner && entry->totalStagingBytes > 0ull) {
+                            entry->chargeOwner->RecordInternalL1Alloc(entry->totalStagingBytes);
                             stagingBytesAcc.store(entry->totalStagingBytes, std::memory_order_release);
                         }
                         stagingReady.store(true, std::memory_order_release);

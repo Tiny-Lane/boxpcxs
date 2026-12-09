@@ -22,6 +22,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace pc_compat { class ScarlettVramBudget; }
+
 namespace pc_compat::srv_backing {
 
 inline bool SafeSehCopyMemory(void* dest, const void* src, SIZE_T byteCount) noexcept
@@ -740,6 +742,9 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> stagingBufferCompute;
         std::atomic<bool> stagingReadyDirect{false};
         std::atomic<bool> stagingReadyCompute{false};
+        // Immutable after registration. Replacing the current primary later
+        // cannot redirect this allocation's charges or retirement to another budget.
+        std::shared_ptr<ScarlettVramBudget> chargeOwner;
         UINT64 accountedTwinL1Bytes = 0ull;
         std::atomic<UINT64> accountedStagingDirectL1Bytes{0ull};
         std::atomic<UINT64> accountedStagingComputeL1Bytes{0ull};

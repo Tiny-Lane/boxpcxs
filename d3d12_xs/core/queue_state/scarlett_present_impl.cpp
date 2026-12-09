@@ -573,35 +573,6 @@ bool ScarlettPresenter::TryReadPresentViewRectSafe(const ScarlettViewRect* ptr, 
     }
 }
 
-bool ScarlettPresenter::ResolveViewRectToPixelRect(
-    const ScarlettViewRect& raw, UINT extentW, UINT extentH, D3D12_RECT& outClamped) noexcept
-{
-    if (extentW == 0u || extentH == 0u) {
-        return false;
-    }
-    if (!std::isfinite(raw.left) || !std::isfinite(raw.top) ||
-        !std::isfinite(raw.right) || !std::isfinite(raw.bottom)) {
-        return false;
-    }
-    if (raw.right <= raw.left || raw.bottom <= raw.top) {
-        return false;
-    }
-    const float fw = static_cast<float>(extentW);
-    const float fh = static_cast<float>(extentH);
-    D3D12_RECT pixelRect{};
-    if (raw.left >= -1e-3f && raw.top >= -1e-3f &&
-        raw.right <= 1.0f + 1e-3f && raw.bottom <= 1.0f + 1e-3f) {
-        // Official GDKX D3D12XBOX_VIEW_RECT normalized [0..1] display coordinates.
-        pixelRect.left = static_cast<LONG>(std::lround(raw.left * fw));
-        pixelRect.top = static_cast<LONG>(std::lround(raw.top * fh));
-        pixelRect.right = static_cast<LONG>(std::lround(raw.right * fw));
-        pixelRect.bottom = static_cast<LONG>(std::lround(raw.bottom * fh));
-    } else {
-        return false;
-    }
-    return ClampValidRect(pixelRect, extentW, extentH, outClamped);
-}
-
 bool ScarlettPresenter::ClampValidRect(const D3D12_RECT& raw, UINT extentW, UINT extentH, D3D12_RECT& outClamped) noexcept
 {
     if (extentW == 0u || extentH == 0u || raw.right <= raw.left || raw.bottom <= raw.top) {
@@ -678,25 +649,17 @@ ScarlettPresenter::ResolvedPlaneRects ScarlettPresenter::ResolvePresentRects(
         }
         auto& planeTel = GetScarlettPresentPlaneTelemetry();
         planeTel.dstViewRectNonNullCount.fetch_add(1ull, std::memory_order_relaxed);
+        using scarlett_present_detail::PresentDestinationRectKind;
         ScarlettViewRect rawDst{};
-        D3D12_RECT clampedDst{};
-        if (TryReadPresentViewRectSafe(dstPtr, rawDst) &&
-            ResolveViewRectToPixelRect(rawDst, bbW, bbH, clampedDst)) {
-            planeTel.dstViewRectValidCount.fetch_add(1ull, std::memory_order_relaxed);
-            const float invBbW = 1.0f / static_cast<float>(bbW);
-            const float invBbH = 1.0f / static_cast<float>(bbH);
-            outDstRect[0] = static_cast<float>(clampedDst.left) * invBbW;
-            outDstRect[1] = static_cast<float>(clampedDst.top) * invBbH;
-            outDstRect[2] = static_cast<float>(clampedDst.right) * invBbW;
-            outDstRect[3] = static_cast<float>(clampedDst.bottom) * invBbH;
-            if (clampedDst.left != 0 || clampedDst.top != 0 ||
-                clampedDst.right != static_cast<LONG>(bbW) ||
-                clampedDst.bottom != static_cast<LONG>(bbH)) {
-                res.isDstSubRect = true;
-            }
-        } else {
+        const auto kind = TryReadPresentViewRectSafe(dstPtr, rawDst) ?
+            scarlett_present_detail::ResolvePresentDestinationRect(rawDst, bbW, bbH, outDstRect) :
+            PresentDestinationRectKind::Rejected;
+        if (kind == PresentDestinationRectKind::Rejected) {
             planeTel.dstViewRectRejectedCount.fetch_add(1ull, std::memory_order_relaxed);
+            return;
         }
+        planeTel.dstViewRectValidCount.fetch_add(1ull, std::memory_order_relaxed);
+        res.isDstSubRect = res.isDstSubRect || kind == PresentDestinationRectKind::SubRect;
     };
     resolvePlaneDst(planes[0].destinationRect, res.dstRect0);
     if (source1 && planeCount >= 2u) {

@@ -1219,6 +1219,7 @@ ScarlettVramBudget::Stats ScarlettVramBudget::SnapshotStats() const
     out.dxgiNonLocalBudgetBytes = snap.dxgiNonLocalBudget;
     out.dxgiNonLocalUsageBytes = snap.dxgiNonLocalUsage;
     out.reclaimTriggers = reclaimTriggers_.load(std::memory_order_relaxed);
+    out.budgetPlacedTexHeapBytes = snap.physical.streamedHeapTotalBytes;
     return out;
 }
 
