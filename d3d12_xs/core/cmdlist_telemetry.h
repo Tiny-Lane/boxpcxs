@@ -4,7 +4,9 @@
 
 #include <windows.h>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <new>
 
 struct ID3D12PipelineState;
 
@@ -16,6 +18,57 @@ struct ScarlettCommandList;
 enum class TranslatedGraphicsOperation : uint8_t;
 
 namespace cmdlist_telemetry {
+
+namespace shutdown_detail {
+
+constexpr bool IsProcessTerminationDetach(DWORD reason, const void* reserved) noexcept
+{
+    return reason == DLL_PROCESS_DETACH && reserved != nullptr;
+}
+
+template<class Action>
+void RunAutomaticTelemetryShutdownIfLive(const std::atomic_bool& processTerminating, Action action) noexcept
+{
+    if (processTerminating.load(std::memory_order_acquire)) return;
+    action();
+}
+
+// In-place construction avoids making the collector an extra allocation.
+// The byte storage has no automatic T destructor to run when the OS has
+// stopped peer threads, any of which may have been changing T.
+template<class T>
+class ProcessTerminationStorage final {
+public:
+    template<class Factory>
+    ProcessTerminationStorage(const std::atomic_bool& processTerminating, Factory factory) noexcept
+        : processTerminating_(processTerminating),
+          value_(::new (static_cast<void*>(storage_)) T(factory()))
+    {
+    }
+
+    ProcessTerminationStorage(const ProcessTerminationStorage&) = delete;
+    ProcessTerminationStorage& operator=(const ProcessTerminationStorage&) = delete;
+
+    ~ProcessTerminationStorage() noexcept
+    {
+        if (processTerminating_.load(std::memory_order_acquire)) return;
+        value_->~T();
+    }
+
+    T& Get() noexcept { return *value_; }
+    const T& Get() const noexcept { return *value_; }
+
+private:
+    alignas(T) std::byte storage_[sizeof(T)];
+    const std::atomic_bool& processTerminating_;
+    T* const value_;
+};
+
+} // namespace shutdown_detail
+
+// Called only from the real DLL's process-termination notification, before
+// its CRT on-exit callbacks and static destructors.
+void NoteProcessTermination() noexcept;
 
 struct UmaCopySyncTelemetry {
     std::atomic<UINT64> bufCpuSrc{0ull};

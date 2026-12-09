@@ -1,4 +1,5 @@
 #include "d3d12_xs_internal.h"
+#include "cmdlist_telemetry.h"
 #include "device/device_internal.h"
 #include "../../common/runtime_context.h"
 #include "translated_gfx/translated_gfx_internal.h"
@@ -1583,11 +1584,15 @@ HRESULT CreateXboxDevice(
 // DLL Entry Point
 // ---------------------------------------------------------------------------
 
-BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID /*reserved*/)
+BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID reserved)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         pc_compat::d3d12_internal::g_d3d12XsSelfModule = hInstance;
         DisableThreadLibraryCalls(hInstance);
+    } else if (pc_compat::d3d12_internal::cmdlist_telemetry::shutdown_detail::IsProcessTerminationDetach(
+                   reason, reserved)) {
+        // The CRT runs its exit table after user DllMain. Only set a marker.
+        pc_compat::d3d12_internal::cmdlist_telemetry::NoteProcessTermination();
     }
     return TRUE;
 }

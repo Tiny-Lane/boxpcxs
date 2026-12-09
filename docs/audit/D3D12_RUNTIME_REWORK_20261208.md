@@ -6,7 +6,7 @@
 - 状态：本文件为实施计划，所有新增任务默认 OPEN；“已有”指现行源码已具备的基础设施，不视为新任务完成。冗余删除、测试重组、历史兼容及全量门禁的既有 ID 仍由 [冗余审计](REDUNDANCY_AUDIT_20261208.md) 维护，本文件不重复编号这些工作。
 - 许可：LARP 与 Foxhound 为 GPLv3 系列许可，BoxPCXS 为 Apache-2.0。仅参考行为契约、设计和公开接口，独立实现；不直接复制参考源码。参考工程均未执行本机同场景性能测试。
 
-**当前验收分工（2026-12-09）**：性能和内存以确定性 Voxel Demo 衡量；真实游戏只验画面和运行正确性。两者均显式 FSR Off，下方旧 FSR/R34 游戏对照仅是故障历史。历史冻结基线见 §1 的 03:10 条目；当前提交的 11:51 短 Demo 完成画面检查但退出异常，不能替代历史基线。
+**当前验收分工（2026-12-09）**：性能和内存以确定性 Voxel Demo 衡量；真实游戏只验画面和运行正确性。两者均显式 FSR Off，下方旧 FSR/R34 游戏对照仅是故障历史。历史性能基线见 §1 的 03:10 条目；12:11 短 Demo 已通过 Windows 进程退出验收，但不是重复性能对照，不用它替换历史基线。
 
 ## 1. 实机基线与当前阻塞
 
@@ -197,13 +197,12 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 ### 2026-12-09：活跃缺陷与兼容差异（不列已验收修复）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **39 项可行动缺陷/兼容差异或诊断错误**：实机复现 3 项（含独立的 Voxel Demo 退出异常）、源码定位 36 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 39。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **38 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 36 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 38。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
 | ID / 排查优先级 | 触发、代码与预期症状 | 最小独立验收 |
 | --- | --- | --- |
-| DEMO-ExitPoolSnapshot / P0 Demo 宿主收尾 | 初版和只缓存两个诊断区块的候选，冷、热各完成 FSR Off 画面和 `TITLE_END`，均在收尾报 `0xC0000005`。[原始文本栈](../../../vicebox/runner/build/dot_sol_voxel_exit_20261209_1151/fault-stack-receipt.json)确认 CRT detach 的 `FlushSync → AppendUmaMaterialTelemetryFields → SnapshotActiveHeapCapacity`；[候选](../../../vicebox/runner/build/dot_sol_voxel_exit_fix_20261209_1158/failed-candidate-demo-receipt.json)同进程先写出退出快照，随后在同一 `FlushSync` 内的 `Enabled` 异常。仍为同一退出门禁，不重复计数或归到游戏 0x141。 | 核对全部 final 依赖，把完整已拥有输出与动态诊断/环境/pack 访问隔离；保留正常快照语义。不再逐个修改全局对象。下次先证明退出遍历不读现役资源或缓存，再批准普通环境正向验收。 |
 | Q7 / P0 稀疏解绑与视图代次 | `RetireUnmappedRanges` 按 piece 的完整跨度相交退休；`descriptor_views.cpp::PurgeUnmappedNativeViews` 按首地址建立索引，再只探 `viewVa,1`。首地址仍可读而中间页撤销时，旧视图可能保留，`uma_budget_trim.cpp` 仍确认 purge 序列。LARP `pieces.rs::released/meeting` 按实际来源区间相交淘汰整个 piece，并推动关联宿主范围换代。 | 多页视图只撤中页，确认整个承载 piece 的旧 binding token/generation 在 CPU 侧失效；相邻不相交视图保持；新映射能正确再绑定，在途对象仍由 fence 保活。不提交已经撤页的视图。区别于只撤首地址的原 N1 用例。 |
 | Occlusion / P1 内置深度同步 | `VTableBegin/EndQueryX` 直接挂原生 occlusion，D24S8 孪生深度同步的 `translated_depth_plane_blit.cpp` 在同录制中用 depth ALWAYS 画全屏三角形，会成为潜在查询样本。LARP `host.rs` 以 `query::outside` 给内部深度操作分段；[微软查询契约](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_query_type)区分普通计数与二值查询。先前 280 s 的查询 begin/end 各 4131、深度 blit 292 仅说明两类功能出现，不能证明同一查询内重叠；D24 数值等价也不验证计量。 | 合法 Begin→仅内部深度同步→End/Resolve，读回深度正确而 title 计数为 0；正常 title draw 的正对照 >0，并覆盖普通及二值。保持所有已累计的查询段，不用同一 slot 直接重开。 |
 | L5 / P1 源纹理最后一位 title owner | `cross_format_alias_twins.cpp` 的登记项强持 source 和 twin，`OnSourceDestroyed` 在当前源码只见测试调用；`OnScarlettResourceDestroyed` 的最后 binding 分支清了 `ResourceAliasManager` 的另一种 shadow twin，却没有跨格式 registry 解绑。LARP `Resource::drop` 断开 staged cache，运行中的资源另由提交保活。风险为旧缓存项/资源长留，不是已观测的游戏泄漏。 | 两个 wrapper 共原生 backing：先释放一个勿清，最后一个移除新查找；已在途 holder 仍持两端直到 fence。分开核对 native-only 互操作与未包装资源，不宣称补上最后 wrapper 入口即覆盖全局。 |
@@ -382,6 +381,12 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 - 两份[第一次留下的宿主文本栈](../../../vicebox/runner/build/dot_sol_voxel_exit_20261209_1151/fault-stack-receipt.json)补齐当时的调用方：CRT detach 的最后 flush 经 UMA material 读入 placed texture pool。静态生命周期可以解释这一现象，但未直接观察到对象析构先后；未读取转储，也未额外复现第一份构建。
 - 隔离候选只把 queue/VRAM 与 UMA material 两段以文本形式保留，final 不再调用这两个 live formatter。[普通 CPU 与旧 Runner parser](../../../vicebox/runner/build/dot_sol_voxel_exit_fix_20261209_1158/exit-cpu-receipt.json)验证正常字段不改、最终无样本不伪造、重放不再调用 provider；[生产链接与导入导出](../../../vicebox/runner/build/dot_sol_voxel_exit_fix_20261209_1158/exit-link-receipt.json)成功。实际复验加载的候选 DLL 为 `D38BB1DF09FF0D47FD5A8086868D77DDFA499811ABF2CBB1B7E9B61C17029D51`，不含主工作区未提交改动。
 - [唯一一轮同配置正常 Voxel 复验](../../../vicebox/runner/build/dot_sol_voxel_exit_fix_20261209_1158/failed-candidate-demo-receipt.json)两侧仍各完成 60 帧、54 个稳态样本、十项错误为零，末帧 hash 仍为 `042ea4ab44bdfff2`。两侧诊断日志都先成功写出 `reason=exit` 和两条 `mode=last_live`，但随后仍在退出阶段失败。匹配 PID 的 Application Error 1000 与现有文本栈把新异常定位到相同 `FlushSync` 退出链的环境标志函数 `Enabled`，并非旧 pool 读取；调用点对应主遥测写出后读取 Shader Audit 开关的缓存，并不表示 Shader Audit 当时已开启。未提交候选、未再次运行、不作为性能基线；下一步只做完整 final 依赖清单和自有快照设计。未启动游戏，FSR Off。
+
+### 2026-12-09 12:11（北京时间）：正常 Windows 进程退出回归通过
+
+- V2 只在 Windows 报告真正的进程终止时设置无锁标志，使 CRT 的退出回调和实例析构都不能采集活数据、查环境、写文件或等待 worker；保留最近一次成功发布的周期遥测原文，不伪造最终时点。[MSVC 启动代码顺序](https://learn.microsoft.com/en-us/cpp/build/run-time-library-behavior?view=msvc-170#default-dll-entry-point-_dllmaincrtstartup)与[Win32 通知参数](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain#parameters)分别确认 DLL 入口先于 CRT 卸载、进程结束与 `FreeLibrary` 可区分。普通运行、显式刷新、静态链入测试和动态卸载沿用此前路径；不声称动态卸载已验收或修复。
+- [正常 CPU、Runner 解析](../../../vicebox/runner/build/dot_sol_voxel_exit_v2_20261209_1208/v2-cpu-receipt.json)及 [96 步生产 DLL／导入／导出构建](../../../vicebox/runner/build/dot_sol_voxel_exit_v2_20261209_1208/v2-link-receipt.json)通过。CPU 仅验证独立对象的构造、普通一次析构及终止标记后不调用、不析构；真实 OS 退出由下一条另验。候选基于 `e560b3e` 仅叠三文件，未将工作区的 queryPred 诊断差异带入测试产物。
+- [同配置正常 Voxel 一轮](../../../vicebox/runner/build/dot_sol_voxel_exit_v2_20261209_1208/normal-termination-receipt.json)的冷、热两个进程实际加载同一 `FF625B56…` DLL，均退出 0。各 60 帧、54 个稳态样本、十项错误全零，末帧 BMP 与两次失败尝试逐字节相同；同 PID 保留最后 `reason=periodic`，没有 final 伪快照、同 PID Windows Application Error 或新的 UEF 文本。仅关闭 DEMO-ExitPoolSnapshot 的正常 Windows 进程退出范围。未启动游戏，FSR Off；不据此比较 FPS／内存，不涵盖游戏 0x141、HDR Present 或显式卸载。
 
 ## 2. 正确性任务（先于激进性能改动）
 

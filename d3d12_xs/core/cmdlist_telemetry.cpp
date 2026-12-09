@@ -50,7 +50,17 @@ bool FormatUmaMemoryDomainTelemetry(char* outBuf, size_t outBufBytes) noexcept;
 using namespace cmdlist_telemetry;
 using namespace cmdlist_support;
 
+namespace {
+constinit std::atomic_bool g_telemetryProcessTerminating{false};
+static_assert(std::atomic_bool::is_always_lock_free);
+} // namespace
+
 namespace cmdlist_telemetry {
+
+void NoteProcessTermination() noexcept
+{
+    g_telemetryProcessTerminating.store(true, std::memory_order_release);
+}
 
 UmaCopySyncTelemetry g_umaCopySyncTelemetry{};
 OpenListOptTelemetry g_openListOptTelemetry{};
@@ -210,8 +220,9 @@ std::wstring ReadTelemetryFilePathUncached() noexcept
 
 const std::wstring& GetTelemetryFilePathCachedRef() noexcept
 {
-    static const std::wstring s_path = ReadTelemetryFilePathUncached();
-    return s_path;
+    static const shutdown_detail::ProcessTerminationStorage<std::wstring> s_path(
+        g_telemetryProcessTerminating, []() noexcept { return ReadTelemetryFilePathUncached(); });
+    return s_path.Get();
 }
 
 const std::wstring& ResolveTelemetryFilePath(std::wstring& uncachedStorage) noexcept
@@ -1561,19 +1572,26 @@ private:
 
 InProcessTelemetryCollector& GetTelemetryCollector() noexcept
 {
-    static InProcessTelemetryCollector s_collector = []() noexcept {
-        // Construct the cached path first so it outlives final flush and collector teardown.
-        if (!ShouldBypassEnvVarCache()) {
-            static_cast<void>(GetTelemetryFilePathCachedRef());
-        }
-        return InProcessTelemetryCollector{};
-    }();
+    static shutdown_detail::ProcessTerminationStorage<InProcessTelemetryCollector> s_collector(
+        g_telemetryProcessTerminating, []() noexcept {
+            // Keep the cached path alive through ordinary collector cleanup.
+            if (!ShouldBypassEnvVarCache()) {
+                static_cast<void>(GetTelemetryFilePathCachedRef());
+            }
+            return InProcessTelemetryCollector{};
+        });
     static const bool s_atexitArmed = []() noexcept {
-        std::atexit([]() { s_collector.Flush(true); });
+        std::atexit([]() noexcept {
+            // On true process exit the loader has stopped peer threads. Do
+            // not snapshot providers, query configuration, write or join here.
+            // Leave the last successfully published normal sample intact.
+            shutdown_detail::RunAutomaticTelemetryShutdownIfLive(
+                g_telemetryProcessTerminating, []() noexcept { s_collector.Get().Flush(true); });
+        });
         return true;
     }();
     (void)s_atexitArmed;
-    return s_collector;
+    return s_collector.Get();
 }
 
 bool ShouldCollectTelemetryFileSamples() noexcept
