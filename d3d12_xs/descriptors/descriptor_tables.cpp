@@ -3744,10 +3744,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
                 const uint8_t kind = UnpackKind(token.kindAndGen);
                 if (kind == kCpuMirrorKindCbv) {
-                    if (token.cbv.titleAddr == 0ull) {
-                        slotKeys[i] = DynamicTablePool::ActiveSlotKey{0ull, 0ull, halfKeyBit};
-                        continue;
-                    }
                     const uint32_t gen = UnpackGen(token.kindAndGen);
                     if (gen == 0u || gen != CbvTokenCheck(token)) {
                         pool.shareDiag_.notShareCbvFail.fetch_add(1ull, std::memory_order_relaxed);
@@ -3755,7 +3751,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         break;
                     }
                     D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc{};
-                    if (token.cbv.titleSize != 0u) {
+                    if (token.cbv.titleAddr != 0ull && token.cbv.titleSize != 0u) {
                         hasTitleBackedCbv = true;
                         const uint64_t baseSig = ComputeCpuMirrorTokenSig(token);
                         const PreRestagedCbvSlot* pre = PreRestagedCbvView(localPreCbvs).Find(i);
@@ -4373,7 +4369,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 WriteRawTwinCbvToHandles(*matchedHeap, &pre->desc, {}, dstRawVis);
                             }
                             ++patchedCbvs;
-                        } else if (tok.cbv.titleAddr != 0ull) {
+                        } else if (tok.cbv.gpuVa != 0ull && tok.cbv.alignedSize != 0u) {
+                            // Native (non-title-backed) CBV tokens carry only gpuVa/alignedSize
+                            // with titleAddr/titleSize == 0. The captured plan slot holds the
+                            // null written by planWriteNull at capture time, so replay must
+                            // rewrite the direct descriptor; the GPU reads contents in place.
                             const D3D12_CONSTANT_BUFFER_VIEW_DESC directCbv{tok.cbv.gpuVa, tok.cbv.alignedSize};
                             device_->CreateConstantBufferView(&directCbv, dstVis);
                             if (allNeedRawTwin) {
