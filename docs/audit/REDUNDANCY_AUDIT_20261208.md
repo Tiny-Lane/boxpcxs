@@ -142,6 +142,11 @@
 
 - **R40 已验证的子范围**：此前无读取者的放置统计已去掉，现 [placed-tex-pool 1/1 与来源](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/r40-receipt.json) 重新确认正常 4K/64K 置位、独立正常 committed 对照、active 与 owner 报表以及最后 COM/空闲回收。确证是新编的 test exe `52EB6520…`，不是先前旧回执。真实 `MayGrowStreamedHeaps(0)`、DXGI 刷新/准入流程未删；本用例采样来自进程内 provider，不能证明实机 DXGI cadence、高压或 H04a2 混合 native 物理总量。保留实际验收边界与用户工作区清理计划，不重复清理过去已经移除的统计。
 
+### 2026-12-09 11:39（北京时间）：实际 WB/WC 元数据分类
+
+- **R67 固定参数清理通过所选 CPU 验收。** `e951979`、隔离生产档案基线 `2631977` 及当前工作副本的 `uma_buffer_refresh.cpp` 是同一 Git blob `9b97966b…`；[生产全链接回执](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/full-link-receipt.json)对应新对象。旧 A7 的 reserve/commit/RO 对照证据保留；本次 [普通自有私有 WB/WC 页 A/B](../../../vicebox/runner/build/dot_sol_nominal_gates_20261209_1127/r67-wc-receipt.json) 前版明确传 true，与新版输出逐项一致：4 KiB WB `0x4` 都为 false，真实 WC `0x404` 都为 true。只用 VirtualQuery 元数据，不读写页；不把它视为带 512 段的 MEM_MAPPED/XMem 压力或真实 GPU 验收。用户原清理计划保留。
+- **R66/R72/R74 仍未完成其专门门槛。** R66 现有链接与 A7 scoped normal/mixed CPU 对照不代替真实 GPU 持有字；原综合 `projected-uma-refresh` 同选择器包含过期 token/错 binding，本次未执行。下一步只做自有非 XMem projected buffer 的正常两字读回独立用例，XMem 保持未证。R72/R74 的现有正向部分与较宽退休/跨队列用例共用选择器，本次未执行，也不据邻接编译闭项。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |
