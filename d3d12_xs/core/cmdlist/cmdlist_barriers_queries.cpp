@@ -3819,6 +3819,13 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
     }
     FlushPendingBarriersIfAny(self);
 
+    // Both the clamp Dispatch and its indirect consumers use the latched
+    // predicate. Later jobs must never append to a clamp that may be skipped
+    // under the previous value, even when its source buffers are immutable.
+    if (self->indirectClampScratch) {
+        self->indirectClampScratch->CloseLiveBatch();
+    }
+
     auto clearDesktopPredication = [&]() noexcept {
         if (auto* s = FindSideState(self)) {
             s->predicationBuffer = nullptr;

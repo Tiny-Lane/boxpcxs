@@ -2239,6 +2239,172 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
 }
 
 // ---------------------------------------------------------------------------
+// Predicate changes must end an open indirect argument clamp batch.
+// ---------------------------------------------------------------------------
+inline pc_compat::test_runner::CaseResult RunPredicatedIndirectClampGpu(
+    const pc_compat::test_runner::CaseContext&)
+{
+    using namespace pc_compat::d3d12_internal;
+    using namespace detail;
+
+    DebugGpuContext gpu;
+    std::string error;
+    if (!gpu.Init(error)) return CaseResult::Blocked(error);
+
+    const char shader[] =
+        "RWByteAddressBuffer g_out : register(u0);\n"
+        "[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+        "  if (id.x < 8) g_out.Store(id.x * 4u, 0xC0DE0000u + id.x);\n"
+        "}\n";
+    std::vector<uint8_t> bytecode;
+    if (!CompileTestHlsl(shader, "predicated_indirect_clamp.hlsl", "main", "cs_5_0",
+                         bytecode, error)) {
+        return CaseResult::Blocked(error);
+    }
+
+    // Translated root signatures reserve at least one user-data DWORD at
+    // parameter zero, even when the shader has no title user data.
+    D3D12_ROOT_PARAMETER rootParams[2]{};
+    rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootParams[0].Constants = {0u, 0u, 1u};
+    rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{2u, rootParams, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pipeline;
+    ComPtr<ID3D12CommandSignature> signature;
+    ComPtr<ID3D12DescriptorHeap> viewHeap;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    D3D12_INDIRECT_ARGUMENT_DESC arg{};
+    arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    const D3D12_COMMAND_SIGNATURE_DESC sigDesc{sizeof(D3D12_DISPATCH_ARGUMENTS), 1u, &arg, 0u};
+    const D3D12_DESCRIPTOR_HEAP_DESC viewDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    if (FAILED(gpu.serializeRoot(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) ||
+        FAILED(gpu.device->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                               IID_PPV_ARGS(&root)))) {
+        return CaseResult::Blocked("predicated indirect root signature creation failed");
+    }
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {bytecode.data(), bytecode.size()};
+    if (FAILED(gpu.device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pipeline))) ||
+        FAILED(gpu.device->CreateCommandSignature(&sigDesc, nullptr, IID_PPV_ARGS(&signature))) ||
+        FAILED(gpu.device->CreateDescriptorHeap(&viewDesc, IID_PPV_ARGS(&viewHeap)))) {
+        return CaseResult::Blocked("predicated indirect pipeline creation failed");
+    }
+    RegisterCommandSignatureMeta(signature.Get(), sigDesc);
+
+    auto rootEntry = std::make_shared<pc_compat::scarlett_compute::RootSignatureCatalog::Entry>();
+    rootEntry->root = root;
+    rootEntry->params.resize(2u);
+    rootEntry->params[0].type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootEntry->params[0].num32BitValues = 1u;
+    rootEntry->params[1].type = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    auto plan = std::make_shared<pc_compat::translated_shader_cache::TranslatedComputePlan>();
+    plan->rootDescriptors.push_back({1u, 1u, D3D12_ROOT_PARAMETER_TYPE_UAV, false});
+    auto psoEntry = std::make_shared<pc_compat::scarlett_compute::ComputePipelineRegistry::Entry>();
+    psoEntry->pipeline = pipeline;
+    psoEntry->root = root;
+    psoEntry->translatedRoot = root;
+    psoEntry->translatedPlan = std::move(plan);
+
+    constexpr std::array<D3D12_DISPATCH_ARGUMENTS, 2> records{{{5u, 1u, 1u}, {1u, 1u, 1u}}};
+    constexpr std::array<UINT64, 2> predicates{0ull, 1ull};
+    constexpr std::array<UINT32, 8> initial{};
+    constexpr UINT64 predicatesOffset = 32ull;
+    constexpr UINT64 initialOffset = 64ull;
+    constexpr auto allSubresources = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    using SetPredicationFn = void(STDMETHODCALLTYPE*)(
+        ScarlettCommandList*, ID3D12Resource*, UINT64, D3D12_PREDICATION_OP);
+    const auto setPredication = std::bit_cast<SetPredicationFn>(
+        GetScarlettCommandListVTable(false, true, false)[0xF8 / sizeof(FARPROC)]);
+
+    // Exercise both a new predicate and an explicit clear after a skipped
+    // indirect. The second dispatch uses one group, so the first cannot hide
+    // behind a matching result if it mistakenly writes all five words.
+    for (const bool rebind : {false, true}) {
+        ComPtr<ID3D12Resource> upload, predicate, output, readback;
+        ResourceCleanupGuard cleanup;
+        if (FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_UPLOAD, 256u, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                   D3D12_RESOURCE_FLAG_NONE, upload, cleanup)) ||
+            FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_DEFAULT, sizeof(predicates), D3D12_RESOURCE_STATE_COPY_DEST,
+                                   D3D12_RESOURCE_FLAG_NONE, predicate, cleanup)) ||
+            FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_DEFAULT, 256u, D3D12_RESOURCE_STATE_COPY_DEST,
+                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, output, cleanup)) ||
+            FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_READBACK, sizeof(initial), D3D12_RESOURCE_STATE_COPY_DEST,
+                                   D3D12_RESOURCE_FLAG_NONE, readback, cleanup)) ||
+            !gpu.UploadBytes(upload.Get(), 0u, records.data(), sizeof(records)) ||
+            !gpu.UploadBytes(upload.Get(), predicatesOffset, predicates.data(), sizeof(predicates)) ||
+            !gpu.UploadBytes(upload.Get(), initialOffset, initial.data(), sizeof(initial))) {
+            return CaseResult::Blocked("predicated indirect buffer setup failed");
+        }
+
+        auto list = gpu.CreateScarlettList(nullptr, false, true);
+        if (!list) return CaseResult::Blocked("predicated indirect list creation failed");
+        alignas(256) std::array<uint8_t, 256> outputBacking{};
+        const auto outputVa = reinterpret_cast<UINT64>(outputBacking.data());
+        list->resourceRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
+        auto reg = list->resourceRegistry->Register(outputVa, outputBacking.size(), output.Get());
+        if (!reg.Valid()) return CaseResult::Blocked("predicated indirect output registration failed");
+        list->activeDesktopDescriptorHeaps[0] = viewHeap.Get();
+        list->activeDesktopDescriptorHeapCount = 1u;
+        list->computeRecording.BindComputeRootSignature(root.Get(), rootEntry);
+        list->computeRecording.BindComputePipeline(psoEntry, pipeline.Get());
+        list->computeRecording.StageRootUav(1u, outputVa);
+
+        auto* const native = list->desktop.Get();
+        native->CopyBufferRegion(predicate.Get(), 0ull, upload.Get(), predicatesOffset, sizeof(predicates));
+        native->CopyBufferRegion(output.Get(), 0ull, upload.Get(), initialOffset, sizeof(initial));
+        EmitNativeTransition(native, predicate.Get(), allSubresources,
+                             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
+        EmitNativeTransition(native, output.Get(), allSubresources,
+                             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+
+        constexpr auto op = D3D12_PREDICATION_OP_EQUAL_ZERO;
+        setPredication(list.get(), predicate.Get(), 0ull, op);
+        if (!list->TryRecordTranslatedExecuteIndirect(signature.Get(), 1u, upload.Get(), 0ull, nullptr, 0ull) ||
+            !list->indirectClampScratch || !list->indirectClampScratch->HasOpenLiveBatch() ||
+            !list->indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
+            return CaseResult::Fail("suppressed dispatch did not open the immutable-input clamp batch");
+        }
+        setPredication(list.get(), rebind ? predicate.Get() : nullptr, rebind ? sizeof(UINT64) : 0ull, op);
+        // In the broken implementation do not execute a list that still
+        // refers to the suppressed batch's argument bytes.
+        if (list->indirectClampScratch->HasOpenLiveBatch()) {
+            return CaseResult::Fail("SetPredicationX reused a clamp recorded under the previous predicate");
+        }
+        if (!list->TryRecordTranslatedExecuteIndirect(signature.Get(), 1u, upload.Get(),
+                                                      sizeof(records[0]), nullptr, 0ull)) {
+            return CaseResult::Fail("second indirect dispatch could not be recorded");
+        }
+        setPredication(list.get(), nullptr, 0ull, op);
+        EmitNativeTransition(native, output.Get(), allSubresources,
+                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        native->CopyBufferRegion(readback.Get(), 0ull, output.Get(), 0ull, sizeof(initial));
+        if (FAILED(ScarlettCommandList::Close(list.get()))) return CaseResult::Fail("indirect list Close failed");
+        ID3D12CommandList* const batch[]{native};
+        if (!gpu.SubmitAndWait(batch, 1u, error) || !gpu.CheckNoDebugErrors(error)) {
+            return CaseResult::Fail(error);
+        }
+        std::array<UINT32, initial.size()> actual{};
+        auto expected = initial;
+        expected[0] = 0xC0DE0000u;
+        if (!gpu.ReadbackBytes(readback.Get(), 0u, actual.data(), sizeof(actual))) {
+            return CaseResult::Fail("could not map the predicated indirect readback");
+        }
+        if (actual != expected) {
+            std::printf("predicated indirect %s: output0=%08X output4=%08X\n",
+                        rebind ? "rebind" : "clear", actual[0], actual[4]);
+            return CaseResult::Fail("predicated indirect GPU readback changed the wrong words");
+        }
+    }
+
+    return CaseResult::Pass("suppressed indirect stays suppressed and rebind/clear dispatch reads fresh arguments");
+}
+
+// ---------------------------------------------------------------------------
 // Runner Registration & Standalone Convenience Entrypoint
 // ---------------------------------------------------------------------------
 inline void RegisterC03P05BarriersStateOracleCases(
@@ -2277,6 +2443,17 @@ inline void RegisterC03P05BarriersStateOracleCases(
         false,
         "C03 GPU + Debug Layer readback for external-pass per-resource state query, transition, clobber & restore",
         &RunC03ExternalPassStateClobberRestoreGpu,
+    });
+    cases.push_back(CaseSpec{
+        "predicated_indirect_clamp_gpu",
+        "rendering",
+        "pso-indirect,predication",
+        kDepGpu,
+        true,
+        false,
+        false,
+        "GPU ExecuteIndirect readback across explicit predicate clear and rebind",
+        &RunPredicatedIndirectClampGpu,
     });
     cases.push_back(CaseSpec{
         "p05_fixed_function_dedup_boundary_replay_clobber_gpu",

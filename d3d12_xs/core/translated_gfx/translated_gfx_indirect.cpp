@@ -674,6 +674,7 @@ struct IndirectClampContext {
 void TraceIndirectExecution(
     const ScarlettCommandList& list,
     const IndirectClampContext& ctx,
+    ID3D12CommandSignature* nativeSignature,
     UINT chunkRecords,
     UINT64 offset,
     bool appendedClamp) noexcept
@@ -681,7 +682,7 @@ void TraceIndirectExecution(
     const UINT64 flags = UINT64(ctx.sig.kind) | (ctx.hasCount ? 0x100ull : 0ull) |
         (appendedClamp ? 0x200ull : 0ull) | (UINT64(list.recentOpTotal) << 32);
     sync_diag::Note(sync_diag::IndirectExecution, sync_diag::Ptr(list.desktop.Get()),
-        list.recordingGeneration, sync_diag::Ptr(ctx.sig.nativeCmdSig.Get()),
+        list.recordingGeneration, sync_diag::Ptr(nativeSignature),
         sync_diag::Ptr(list.indirectClampScratch->Arguments()), offset,
         UINT64(chunkRecords) | (UINT64(ctx.sig.sigMeta.byteStride) << 32), flags);
 }
@@ -1589,7 +1590,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     failBucket = IndirectSkipBucket::ExecFail;
                     return false;
                 }
-                TraceIndirectExecution(*this, clampCtx, chunkCount, clampedOffset, appendedClamp);
+                // Constant arguments use the signature remapped to the PC root layout.
+                TraceIndirectExecution(
+                    *this, clampCtx, effectiveComputeCmdSig, chunkCount, clampedOffset, appendedClamp);
                 GetPhaseProfileCounters().indirectComputeChunks.fetch_add(1ull);
                 if (mayMutateLiveBatchInputs && indirectClampScratch->HasOpenLiveBatch() &&
                     !indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
@@ -1802,7 +1805,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             NoteTranslatedGraphicsDecayEffects(
                 plan, batchUavAccess.writes.Any(), resolvers.recordedUmaUploads,
                 resolvers.uavShadowSyncCount > 0u);
-            TraceIndirectExecution(*this, clampCtx, chunkCount, clampedOffset, appendedClamp);
+            TraceIndirectExecution(
+                *this, clampCtx, preparedSig.nativeCmdSig.Get(), chunkCount, clampedOffset, appendedClamp);
             InvalidateIndirectBatchAfterGraphics(*this, plan, resolvers, batchUavAccess);
             MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers, batchUavAccess);
             return true;
