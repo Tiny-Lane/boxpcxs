@@ -1388,7 +1388,7 @@ public:
         const ULONGLONG nowMs = NowMs();
         ID3D12Device* const dev = ownerDevice_.load(std::memory_order_acquire);
         const auto copyQueue = dev ? pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(dev) : nullptr;
-        const UINT64 retireFence = copyQueue ? copyQueue->LatestSignaledFence() : 0ull;
+        const UINT64 retireFence = copyQueue ? copyQueue->EmittedFenceForRetirement() : 0ull;
         const uint64_t retire3dFrame =
             scene3dFrameEpoch_.load(std::memory_order_acquire) + kRetireGrace3dFrames;
         const auto consumerFences = SnapshotActiveConsumerFences(dev);
@@ -1811,7 +1811,7 @@ public:
                     ClearMetadataShardsForRanges(
                         deadRanges.data(), deadRanges.size(), &expandedDead, /*bumpMappingEpoch=*/false);
                 }
-                const UINT64 retireFence = copyQueue ? copyQueue->LatestSignaledFence() : 0ull;
+                const UINT64 retireFence = copyQueue ? copyQueue->EmittedFenceForRetirement() : 0ull;
                 const uint64_t retire3dFrame = cur3dFrame + kRetireGrace3dFrames;
                 const auto consumerFences = SnapshotActiveConsumerFences(dev);
                 std::vector<IndexKey> deadIndexKeys;
@@ -2723,7 +2723,7 @@ private:
         const ULONGLONG nowMs = NowMs();
         ID3D12Device* const dev = ownerDevice_.load(std::memory_order_acquire);
         const auto cq = dev ? pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(dev) : nullptr;
-        const UINT64 retireFence = cq ? cq->LatestSignaledFence() : 0ull;
+        const UINT64 retireFence = cq ? cq->EmittedFenceForRetirement() : 0ull;
         const uint64_t retire3dFrame =
             scene3dFrameEpoch_.load(std::memory_order_acquire) + kRetireGrace3dFrames;
         const auto consumerFences = SnapshotActiveConsumerFences(dev);
