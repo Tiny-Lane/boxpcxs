@@ -2352,12 +2352,12 @@ HRESULT TryLoadPreparedGraphicsPso(
         alignas(void*) std::array<std::byte, 1024u> storage{};
         const auto stream = BuildGraphicsPipelineStream(
             prepared.isMesh, prepared.hasPs, prepared.desc, storage, prepared.depthStencil);
-        hr = library->TryLoadPipeline(
-            prepared.cacheKey.c_str(), stream,
+        hr = library->TryLoadPipelineWithFingerprint(
+            prepared.cacheKey.c_str(), stream, prepared.descFingerprint,
             IID_PPV_ARGS(outPso.GetAddressOf()), &outFromDedup);
     } else {
-        hr = library->TryLoadGraphics(
-            prepared.cacheKey.c_str(), prepared.desc,
+        hr = library->TryLoadGraphicsWithFingerprint(
+            prepared.cacheKey.c_str(), prepared.desc, prepared.descFingerprint,
             IID_PPV_ARGS(outPso.GetAddressOf()), &outFromDedup);
     }
     if (outLoadUs) {

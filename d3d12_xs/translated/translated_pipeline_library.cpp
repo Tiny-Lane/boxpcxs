@@ -1853,10 +1853,16 @@ uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
 HRESULT TranslatedPipelineLibrary::TryLoadCompute(const wchar_t* name,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, REFIID iid, void** out,
     bool* outFromDedup) noexcept
+{
+    return TryLoadComputeWithFingerprint(name, desc, FingerprintComputeDesc(desc), iid, out, outFromDedup);
+}
+
+HRESULT TranslatedPipelineLibrary::TryLoadComputeWithFingerprint(const wchar_t* name,
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, uint64_t descFingerprint, REFIID iid, void** out,
+    bool* outFromDedup) noexcept
 try
 {
-    const uint64_t fp = FingerprintComputeDesc(desc);
-    return impl_->TryLoad(name, fp, iid, out, [&](ID3D12PipelineLibrary1* library) {
+    return impl_->TryLoad(name, descFingerprint, iid, out, [&](ID3D12PipelineLibrary1* library) {
         return library->LoadComputePipeline(name, &desc, iid, out);
     }, outFromDedup);
 }
@@ -1867,10 +1873,16 @@ catch (...) {
 HRESULT TranslatedPipelineLibrary::TryLoadGraphics(const wchar_t* name,
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, REFIID iid, void** out,
     bool* outFromDedup) noexcept
+{
+    return TryLoadGraphicsWithFingerprint(name, desc, FingerprintGraphicsDesc(desc), iid, out, outFromDedup);
+}
+
+HRESULT TranslatedPipelineLibrary::TryLoadGraphicsWithFingerprint(const wchar_t* name,
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, uint64_t descFingerprint, REFIID iid, void** out,
+    bool* outFromDedup) noexcept
 try
 {
-    const uint64_t fp = FingerprintGraphicsDesc(desc);
-    return impl_->TryLoad(name, fp, iid, out, [&](ID3D12PipelineLibrary1* library) {
+    return impl_->TryLoad(name, descFingerprint, iid, out, [&](ID3D12PipelineLibrary1* library) {
         return library->LoadGraphicsPipeline(name, &desc, iid, out);
     }, outFromDedup);
 }
@@ -1881,10 +1893,16 @@ catch (...) {
 HRESULT TranslatedPipelineLibrary::TryLoadPipeline(const wchar_t* name,
     const D3D12_PIPELINE_STATE_STREAM_DESC& desc, REFIID iid, void** out,
     bool* outFromDedup) noexcept
+{
+    return TryLoadPipelineWithFingerprint(name, desc, FingerprintStreamDesc(desc), iid, out, outFromDedup);
+}
+
+HRESULT TranslatedPipelineLibrary::TryLoadPipelineWithFingerprint(const wchar_t* name,
+    const D3D12_PIPELINE_STATE_STREAM_DESC& desc, uint64_t descFingerprint, REFIID iid, void** out,
+    bool* outFromDedup) noexcept
 try
 {
-    const uint64_t fp = FingerprintStreamDesc(desc);
-    return impl_->TryLoad(name, fp, iid, out, [&](ID3D12PipelineLibrary1* library) {
+    return impl_->TryLoad(name, descFingerprint, iid, out, [&](ID3D12PipelineLibrary1* library) {
         return library->LoadPipeline(name, &desc, iid, out);
     }, outFromDedup);
 }

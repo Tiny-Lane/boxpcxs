@@ -269,9 +269,21 @@ public:
     // descriptor fingerprint) before touching ID3D12PipelineLibrary1 on disk.
     HRESULT TryLoadCompute(const wchar_t* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                            REFIID iid, void** out, bool* outFromDedup = nullptr) noexcept;
+    // Fingerprint-taking variants for callers that already computed the
+    // descriptor fingerprint during preparation; the value must be exactly
+    // Fingerprint*Desc(desc) for the same descriptor contents.
+    HRESULT TryLoadComputeWithFingerprint(const wchar_t* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+                           uint64_t descFingerprint,
+                           REFIID iid, void** out, bool* outFromDedup = nullptr) noexcept;
     HRESULT TryLoadGraphics(const wchar_t* name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                             REFIID iid, void** out, bool* outFromDedup = nullptr) noexcept;
+    HRESULT TryLoadGraphicsWithFingerprint(const wchar_t* name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                            uint64_t descFingerprint,
+                            REFIID iid, void** out, bool* outFromDedup = nullptr) noexcept;
     HRESULT TryLoadPipeline(const wchar_t* name, const D3D12_PIPELINE_STATE_STREAM_DESC& desc,
+                            REFIID iid, void** out, bool* outFromDedup = nullptr) noexcept;
+    HRESULT TryLoadPipelineWithFingerprint(const wchar_t* name, const D3D12_PIPELINE_STATE_STREAM_DESC& desc,
+                            uint64_t descFingerprint,
                             REFIID iid, void** out, bool* outFromDedup = nullptr) noexcept;
     HRESULT StorePipeline(const wchar_t* name, ID3D12PipelineState* pso) noexcept;
     HRESULT StorePipelineWithFingerprint(const wchar_t* name, ID3D12PipelineState* pso,

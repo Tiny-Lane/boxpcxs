@@ -2371,12 +2371,22 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
             std::fprintf(stderr, "FAIL: dedup telemetry TryLoadCompute did not hit dedup\n");
             return false;
         }
+        // The fingerprint-taking overload with the preparation-time fingerprint
+        // must resolve to the identical dedup entry.
+        ComPtr<ID3D12PipelineState> loadedWithFp;
+        bool dedupWithFp = false;
+        if (FAILED(lib->TryLoadComputeWithFingerprint(key.c_str(), csDesc, fp,
+                IID_PPV_ARGS(loadedWithFp.GetAddressOf()), &dedupWithFp)) ||
+            !loadedWithFp || !dedupWithFp) {
+            std::fprintf(stderr, "FAIL: dedup telemetry TryLoadComputeWithFingerprint did not hit dedup\n");
+            return false;
+        }
         auto& pack = PackCache::DefaultInstance();
         const CacheTelemetrySnapshot packBefore = pack.Telemetry();
         pack.NoteLazyMaterialized(/*fromCache=*/true, /*fromDedup=*/true);
         const CacheTelemetrySnapshot packAfter = pack.Telemetry();
         const PipelineLibraryTelemetry tel = lib->Telemetry();
-        if (tel.loadedCount != 1ull || tel.lazyDedupHitCount != 1ull ||
+        if (tel.loadedCount != 2ull || tel.lazyDedupHitCount != 2ull ||
             packAfter.lazyMaterialized != packBefore.lazyMaterialized + 1ull ||
             packAfter.lazyCacheHits != packBefore.lazyCacheHits + 1ull) {
             std::fprintf(stderr,

@@ -2721,8 +2721,9 @@ try
     }
     const auto loadBegin = Clock::now();
     const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = prepared.MakeDesc();
-    const HRESULT hr = library->TryLoadCompute(
-        prepared.cacheKey.c_str(), desc, IID_PPV_ARGS(outPso.GetAddressOf()), &outFromDedup);
+    const HRESULT hr = library->TryLoadComputeWithFingerprint(
+        prepared.cacheKey.c_str(), desc, prepared.descFingerprint,
+        IID_PPV_ARGS(outPso.GetAddressOf()), &outFromDedup);
     if (outLoadUs) {
         *outLoadUs = pso_internal::ElapsedUs(loadBegin);
     }
