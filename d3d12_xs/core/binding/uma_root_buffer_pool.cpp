@@ -458,11 +458,6 @@ HRESULT RootSignatureCatalog::Register(
                 info.type = src.ParameterType;
                 if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
                     info.num32BitValues = src.Constants.Num32BitValues;
-                    info.registerSpace = src.Constants.RegisterSpace;
-                } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
-                           src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
-                           src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-                    info.registerSpace = src.Descriptor.RegisterSpace;
                 } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
                     info.numRanges = src.DescriptorTable.NumDescriptorRanges;
                     if (src.DescriptorTable.pDescriptorRanges && src.DescriptorTable.NumDescriptorRanges > 0u) {
