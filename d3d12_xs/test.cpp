@@ -4426,7 +4426,63 @@ bool RunScarlettRawSamplerRangeCopy(TestRunState& s)
     }
     std::memcpy(bytesAt(src, 6u), bytesAt(src, 1u), step);
     copySimple(device, 1u, handleAt(dst, 4u).ptr, handleAt(src, 6u).ptr, type);
-    return std::memcmp(bytesAt(dst, 4u), bytesAt(src, 1u), step) == 0;
+    if (std::memcmp(bytesAt(dst, 4u), bytesAt(src, 1u), step) != 0) return false;
+
+    // A placed mirror can also be covered by a registered title page pool.
+    // That coverage must not make a rejected heap copy eligible for raw copying.
+    using RegisterRangeFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT64, UINT, HANDLE*);
+    using UnregisterRangeFn = HRESULT(STDMETHODCALLTYPE*)(void*, HANDLE);
+    const auto registerRange = std::bit_cast<RegisterRangeFn>(table[0x250u / sizeof(FARPROC)]);
+    const auto unregisterRange = std::bit_cast<UnregisterRangeFn>(table[0x258u / sizeof(FARPROC)]);
+    const auto freeBacking = [](void* p) { VirtualFree(p, 0u, MEM_RELEASE); };
+    constexpr SIZE_T pageBytes = 65536u;
+    const std::unique_ptr<void, decltype(freeBacking)> backing(
+        VirtualAlloc(nullptr, pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), freeBacking);
+    if (!backing || SIZE_T{step} * desc.NumDescriptors > 4096u) return false;
+    const SIZE_T page = reinterpret_cast<SIZE_T>(backing.get());
+    HANDLE registration = nullptr;
+    if (FAILED(registerRange(device, page, 1u, &registration)) || !registration) return false;
+    const auto unregister = [device, unregisterRange](void* h) { (void)unregisterRange(device, h); };
+    const std::unique_ptr<void, decltype(unregister)> rangeGuard(registration, unregister);
+    const struct {
+        D3D12_DESCRIPTOR_HEAP_DESC desc;
+        SIZE_T address;
+        SIZE_T bytes;
+    } placed{{type, desc.NumDescriptors, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u},
+        page + 4096u, SIZE_T{step} * desc.NumDescriptors};
+    ComPtr<IUnknown> overlapHeap;
+    if (FAILED(createHeap(device, &placed.desc, __uuidof(ID3D12DescriptorHeap),
+            reinterpret_cast<void**>(overlapHeap.GetAddressOf()))) || !overlapHeap) return false;
+    const auto overlapTable = *reinterpret_cast<const FARPROC* const*>(overlapHeap.Get());
+    if (std::bit_cast<CpuStartFn>(overlapTable[9u])(overlapHeap.Get()) != placed.address) return false;
+
+    createSampler(device, &a, handleAt(placed.address, 1u));
+    createSampler(device, &b, handleAt(placed.address, 2u));
+    createSampler(device, &a, handleAt(placed.address, 3u));
+    const auto* const mirrorBytes = reinterpret_cast<const uint8_t*>(placed.address);
+    const std::vector<uint8_t> initial(mirrorBytes, mirrorBytes + placed.bytes);
+    const auto rejectsWithoutMutation = [&](UINT to, SIZE_T from) {
+        copySimple(device, 2u, handleAt(placed.address, to).ptr, from, type);
+        return std::memcmp(mirrorBytes, initial.data(), initial.size()) == 0;
+    };
+    if (!rejectsWithoutMutation(2u, handleAt(placed.address, 1u).ptr) ||
+        !rejectsWithoutMutation(1u, handleAt(placed.address, 2u).ptr) ||
+        !rejectsWithoutMutation(1u, handleAt(placed.address, 1u).ptr) ||
+        !rejectsWithoutMutation(4u, placed.address - step)) {
+        std::puts("FAIL: Scarlett 0xC0 retried a registered descriptor span as raw memory");
+        return false;
+    }
+
+    // An untracked descriptor inside the same page pool is a valid raw source.
+    const SIZE_T external = page + 8192u;
+    std::memcpy(reinterpret_cast<void*>(external), bytesAt(placed.address, 2u), step);
+    copySimple(device, 1u, handleAt(placed.address, 6u).ptr, external, type);
+    if (std::memcmp(bytesAt(placed.address, 6u), reinterpret_cast<const void*>(external), step) != 0) {
+        std::puts("FAIL: Scarlett 0xC0 lost a legitimate external raw descriptor");
+        return false;
+    }
+    copySimple(device, 1u, handleAt(dst, 5u).ptr, handleAt(placed.address, 6u).ptr, type);
+    return std::memcmp(bytesAt(dst, 5u), bytesAt(src, 1u), step) == 0;
 }
 
 bool RunScarlettDebugLayer(TestRunState& s)

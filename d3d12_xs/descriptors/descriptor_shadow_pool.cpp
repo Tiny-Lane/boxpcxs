@@ -2375,15 +2375,37 @@ HRESULT ScarlettDescriptorBridge::CopyFromExternalRaw(UINT count, SIZE_T dest, U
     std::shared_lock lock(mutex_);
     const Span to = FindCpu(type, dest, count);
     if (!to.heap) return E_INVALIDARG;
-    const UINT stride = to.heap->mirrorXboxCpu_ ? to.heap->cpuRanges_[0].increment : to.heap->cpuRanges_[1].increment;
-    const UINT64 bytes64 = UINT64{stride} * count;
-    if (bytes64 > (std::numeric_limits<SIZE_T>::max)() ||
-        !descriptor_bridge_detail::SehProbeReadable(source, static_cast<SIZE_T>(bytes64)) ||
-        !CanMirror(to, count > 1u)) {
+    // Only a title mirror can retain these bytes for the existing raw decoder.
+    if (!to.heap->mirrorXboxCpu_) return E_NOTIMPL;
+
+    const UINT stride = to.heap->cpuRanges_[0].increment;
+    const Range rawSource{source, stride, count};
+    if (!rawSource.Valid() || rawSource.Bytes() > (std::numeric_limits<SIZE_T>::max)() ||
+        rawSource.Bytes() - 1u > (std::numeric_limits<SIZE_T>::max)() - source) {
+        return E_INVALIDARG;
+    }
+    // A rejected descriptor copy must not be retried as raw memory. Recheck
+    // all CPU ranges under the heap lock, including partial and misaligned spans.
+    for (const Heap* heap : heaps_) {
+        if (!heap) continue;
+        for (const Range& registered : heap->cpuRanges_) {
+            if (rawSource.Overlaps(registered)) return E_INVALIDARG;
+        }
+    }
+
+    const SIZE_T bytes = static_cast<SIZE_T>(rawSource.Bytes());
+    if (!CanMirror(to, count > 1u)) return E_ACCESSDENIED;
+    // External title memory can alias the destination through a different VA.
+    // Read the entire source before clearing or replacing any destination slot.
+    const std::unique_ptr<std::byte[]> snapshot(new (std::nothrow) std::byte[bytes]);
+    if (!snapshot) return E_OUTOFMEMORY;
+    if (!descriptor_bridge_detail::SehCopyMemory(
+            snapshot.get(), reinterpret_cast<const void*>(static_cast<SIZE_T>(source)), bytes)) {
         return E_ACCESSDENIED;
     }
     for (UINT i = 0; i < count; ++i) {
-        if (!WriteFallbackSlot(*to.heap, to.index + i, source + UINT64{i} * stride, stride)) return E_ACCESSDENIED;
+        const auto slotBytes = reinterpret_cast<UINT64>(snapshot.get() + SIZE_T{i} * stride);
+        if (!WriteFallbackSlot(*to.heap, to.index + i, slotBytes, stride)) return E_ACCESSDENIED;
     }
     return S_OK;
 }

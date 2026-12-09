@@ -1188,6 +1188,36 @@ int RunRawViewRangeCopy()
                     values[0], values[1], values[2], values[3]);
         return 1;
     }
+
+    // Without a title mirror the raw payload cannot be decoded later. The
+    // rejected copy must leave the existing native descriptor usable.
+    std::unique_ptr<Bridge::Heap> noMirror;
+    if (FAILED(bridge.CreateHeap({type, slots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u}, {}, noMirror)) ||
+        !noMirror || noMirror->DirectVisibleCount() < 2u) return 2;
+    const D3D12_CPU_DESCRIPTOR_HANDLE noMirrorStart{noMirror->CpuStart()};
+    Token external = source[1];
+    if (FAILED(bridge.CreateShaderResourceView(first.Get(), &raw, noMirrorStart))) return 2;
+    if (bridge.CopyFromExternalRaw(1u, noMirrorStart.ptr, titleHandle(external).ptr, type) != E_NOTIMPL) {
+        std::puts("FAIL: external raw copy was accepted by a heap without a title mirror");
+        return 1;
+    }
+    // A mirrored destination retains the payload, so a later registered copy
+    // can materialize it and publish it into a heap without a mirror.
+    const D3D12_CPU_DESCRIPTOR_HANDLE noMirrorNext{noMirrorStart.ptr + step};
+    if (FAILED(bridge.CopyFromExternalRaw(1u, titleHandle(dest[6]).ptr, titleHandle(external).ptr, type)) ||
+        FAILED(bridge.CopyDescriptorsSimpleWithRawFallback(1u, noMirrorNext, titleHandle(dest[6]), type, true))) {
+        std::puts("FAIL: external raw view could not be materialized through a title mirror");
+        return 1;
+    }
+    ID3D12DescriptorHeap* const nativeNoMirror = noMirror->NativeVisibleHeap();
+    const auto noMirrorGpu = nativeNoMirror->GetGPUDescriptorHandleForHeapStart();
+    const std::array noMirrorHandles{noMirrorGpu, D3D12_GPU_DESCRIPTOR_HANDLE{noMirrorGpu.ptr + step}};
+    std::array<UINT32, noMirrorHandles.size()> noMirrorValues{};
+    if (!ReadMirroredRawSrvWords(device.Get(), nativeNoMirror, noMirrorHandles, noMirrorValues)) return 2;
+    if (noMirrorValues != std::array{firstWord, secondWord}) {
+        std::puts("FAIL: raw copy changed the preserved view or lost the materialized view");
+        return 1;
+    }
     std::puts("PASS: mixed raw SRV range copy published exact title bytes and native GPU views");
     return 0;
 }
