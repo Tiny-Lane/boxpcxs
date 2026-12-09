@@ -211,9 +211,9 @@ public:
         auto itOwner = owners_.find(hosted->owner);
         if (itOwner == owners_.end()) return;
         auto& st = itOwner->second;
-        if (st.liveBindingCount > 0ull) --st.liveBindingCount;
-        uint32_t cur = hosted->activeBindings.load(std::memory_order_acquire);
+        const uint32_t cur = hosted->activeBindings.load(std::memory_order_acquire);
         if (cur == 0u) return;
+        if (st.liveBindingCount > 0ull) --st.liveBindingCount;
         const uint32_t next = cur - 1u;
         hosted->activeBindings.store(next, std::memory_order_release);
         if (next > 0u) {

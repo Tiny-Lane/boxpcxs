@@ -3675,17 +3675,21 @@ static void CheckPinnedPolicyAndContentStoreGpu(ID3D12Device* dev) {
                     CHECK(hA != nullptr && dropped.empty());
                     std::shared_ptr<srv_backing::HostedUmaTexture> hB;
                     CHECK(store.AcquireByContentKey(key, 31ull, hB, wasKept) && !wasKept && hB.get() == hA.get());
+                    // Releasing the retired texture again must not debit this owner's live bindings.
+                    store.ReleaseBinding(hosted3, 31ull, texBytes * 4ull, true, dropped, droppedBytes, unref, enteredKept);
+                    CHECK(!unref && !enteredKept && store.SnapshotStats(&ownerTag).liveBindingCount == 2ull);
                     // First dead VA detaches -> sibling VA stays live.
                     store.ReleaseBinding(hA, 32ull, bytes * 2ull, true, dropped, droppedBytes, unref, enteredKept);
                     CHECK(!unref && !enteredKept && !hB->IsShared());
                     auto stMid = store.SnapshotStats(&ownerTag);
-                    CHECK(stMid.liveHostedCount == 1ull && stMid.liveBytes == bytes && stMid.keptCount == 0ull);
+                    CHECK(stMid.liveHostedCount == 1ull && stMid.liveBindingCount == 1ull &&
+                          stMid.liveBytes == bytes && stMid.keptCount == 0ull);
                     // Final dead VA detaches -> retires cleanly into kept and trims to 0 bytes.
                     store.ReleaseBinding(hB, 33ull, bytes * 2ull, true, dropped, droppedBytes, unref, enteredKept);
                     CHECK(unref && enteredKept);
                     auto stAfter = store.SnapshotStats(&ownerTag);
-                    CHECK(stAfter.liveHostedCount == 0ull && stAfter.liveBytes == 0ull &&
-                          stAfter.keptCount == 1ull && stAfter.keptBytes == bytes);
+                    CHECK(stAfter.liveHostedCount == 0ull && stAfter.liveBindingCount == 0ull &&
+                          stAfter.liveBytes == 0ull && stAfter.keptCount == 1ull && stAfter.keptBytes == bytes);
                     immDrops.clear();
                     retireDrops.clear();
                     immDropBytes = 0ull;
