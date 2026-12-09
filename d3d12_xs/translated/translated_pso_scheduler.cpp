@@ -550,6 +550,24 @@ void RegisterPrimaryPsoTelemetry(
     reg.compiler = compiler;
 }
 
+void ClearPrimaryPsoTelemetryIf(
+    const std::shared_ptr<TranslatedPipelineLibrary>& library,
+    const std::shared_ptr<AsyncPsoCompiler>& compiler) noexcept
+{
+    if (!library || !compiler) {
+        return;
+    }
+    auto& reg = GlobalPrimaryTelemetryRegistry();
+    const std::lock_guard lock(reg.mutex);
+    // Compare the published pair without taking strong refs or disturbing a newer owner.
+    if (reg.library.owner_before(library) || library.owner_before(reg.library) ||
+        reg.compiler.owner_before(compiler) || compiler.owner_before(reg.compiler)) {
+        return;
+    }
+    reg.library.reset();
+    reg.compiler.reset();
+}
+
 bool SnapshotPrimaryPsoTelemetry(
     PipelineLibraryTelemetry& outLib,
     PsoWorkerPoolTelemetry& outPool) noexcept

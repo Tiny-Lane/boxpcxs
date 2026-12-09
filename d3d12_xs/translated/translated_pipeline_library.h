@@ -494,8 +494,11 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Process-wide telemetry registration for periodic cmdlist_telemetry snapshots.
+// Process-wide weak owner for cmdlist telemetry and periodic idle library trimming.
 void RegisterPrimaryPsoTelemetry(
+    const std::shared_ptr<TranslatedPipelineLibrary>& library,
+    const std::shared_ptr<AsyncPsoCompiler>& compiler) noexcept;
+void ClearPrimaryPsoTelemetryIf(
     const std::shared_ptr<TranslatedPipelineLibrary>& library,
     const std::shared_ptr<AsyncPsoCompiler>& compiler) noexcept;
 [[nodiscard]] bool SnapshotPrimaryPsoTelemetry(

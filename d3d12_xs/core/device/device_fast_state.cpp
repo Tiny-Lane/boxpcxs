@@ -694,7 +694,7 @@ void DeviceFastState::Shutdown() noexcept
     } else if (libToSave) {
         (void)libToSave->SaveIfDirty(true);
     }
-    pc_compat::translated_shader_cache::RegisterPrimaryPsoTelemetry(nullptr, nullptr);
+    pc_compat::translated_shader_cache::ClearPrimaryPsoTelemetryIf(libToSave, compilerToStop);
     if (lazyGfxMaterializer) {
         lazyGfxMaterializer->ClearTemplateCache();
     }
