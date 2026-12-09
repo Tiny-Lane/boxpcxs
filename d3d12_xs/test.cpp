@@ -3975,12 +3975,16 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                 D3D12_PLACED_SUBRESOURCE_FOOTPRINT planeFootprints[2]{};
                 UINT64 planeBytes[2]{};
                 ComPtr<ID3D12Resource> planeBuffers[2];
+                ComPtr<ID3D12Resource> titlePlaneBuffers[2];
                 for (UINT plane = 0u; plane < 2u; ++plane) {
                     desktopDev->GetCopyableFootprints(
                         &nativeDs24Desc, plane, 1u, 0ull, &planeFootprints[plane], nullptr, nullptr, &planeBytes[plane]);
                     if (planeBytes[plane] == 0ull || FAILED(pc_compat::test_fixtures::CreateCommittedBuffer(
                             desktopDev.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
-                            planeBytes[plane], planeBuffers[plane]))) {
+                            planeBytes[plane], planeBuffers[plane])) ||
+                        FAILED(pc_compat::test_fixtures::CreateCommittedBuffer(
+                            desktopDev.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                            planeBytes[plane], titlePlaneBuffers[plane]))) {
                         std::fputs("FAIL: D24S8 clear flag test readback creation\n", stderr);
                         return false;
                     }
@@ -4041,11 +4045,11 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                                  static_cast<unsigned long>(readbackHr));
                     return false;
                 }
-                for (UINT plane = 0u; plane < 2u; ++plane) {
+                const auto verifyPlane = [&](ID3D12Resource& readbackBuffer, UINT plane, const char* tag) {
                     void* pixels = nullptr;
                     const D3D12_RANGE readRange{0u, static_cast<SIZE_T>(planeBytes[plane])};
                     constexpr D3D12_RANGE unmapRange{};
-                    if (FAILED(planeBuffers[plane]->Map(0u, &readRange, &pixels)) || !pixels) return false;
+                    if (FAILED(readbackBuffer.Map(0u, &readRange, &pixels)) || !pixels) return false;
                     bool exact = true;
                     for (UINT y = 0u; y < kTexSize && exact; ++y) {
                         const auto* row = static_cast<const uint8_t*>(pixels) +
@@ -4060,11 +4064,65 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                             }
                         }
                     }
-                    planeBuffers[plane]->Unmap(0u, &unmapRange);
+                    readbackBuffer.Unmap(0u, &unmapRange);
                     if (!exact) {
-                        std::fprintf(stderr, "FAIL: mixed clear produced the wrong D24S8 plane %u\n", plane);
-                        return false;
+                        std::fprintf(stderr, "FAIL: %s produced the wrong D24S8 plane %u\n", tag, plane);
                     }
+                    return exact;
+                };
+                if (!verifyPlane(*planeBuffers[0].Get(), 0u, "native readback") ||
+                    !verifyPlane(*planeBuffers[1].Get(), 1u, "native readback")) {
+                    return false;
+                }
+
+                using CopyTexFlagsFn = void (STDMETHODCALLTYPE*)(
+                    void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                    const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*, UINT);
+                const auto clCopyTexFlags = std::bit_cast<CopyTexFlagsFn>(clVt[0x2A8 / sizeof(FARPROC)]);
+                if (FAILED(alloc->Reset()) || FAILED(clReset(rawList, alloc.Get(), nullptr))) return false;
+                transition(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                           D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                D3D12_TEXTURE_COPY_LOCATION titleSrc{};
+                titleSrc.pResource = ds24.Get();
+                titleSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                D3D12_TEXTURE_COPY_LOCATION titleDst{};
+                titleDst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                for (UINT plane = 0u; plane < 2u; ++plane) {
+                    titleSrc.SubresourceIndex = plane;
+                    titleDst.pResource = titlePlaneBuffers[plane].Get();
+                    titleDst.PlacedFootprint = planeFootprints[plane];
+                    if (plane == 0u) {
+                        clCopyTex(rawList, &titleDst, 0u, 0u, 0u, &titleSrc, nullptr);
+                    } else {
+                        clCopyTexFlags(rawList, &titleDst, 0u, 0u, 0u, &titleSrc, nullptr, 0u);
+                    }
+                }
+                transition(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                           D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                const HRESULT planeClose = clClose(rawList);
+                if (FAILED(planeClose) || !executeAndWait(4ull) ||
+                    !verifyPlane(*titlePlaneBuffers[0].Get(), 0u, "Scarlett 0x80") ||
+                    !verifyPlane(*titlePlaneBuffers[1].Get(), 1u, "Scarlett 0x2A8")) {
+                    std::fprintf(stderr, "FAIL: Scarlett D24S8 plane copy Close=0x%08lX or readback failed\n",
+                                 static_cast<unsigned long>(planeClose));
+                    return false;
+                }
+
+                // Keep the stencil footprint and select depth. The invalid copy
+                // must fail Close without ever reaching the native Debug Layer.
+                ComPtr<IUnknown> invalidPlaneList;
+                if (FAILED(createListX(rawScarlettDev, &listDesc, alloc.Get(), nullptr,
+                        __uuidof(ID3D12GraphicsCommandList),
+                        reinterpret_cast<void**>(invalidPlaneList.GetAddressOf()))) || !invalidPlaneList) {
+                    return false;
+                }
+                titleSrc.SubresourceIndex = 0u;
+                clCopyTex(invalidPlaneList.Get(), &titleDst, 0u, 0u, 0u, &titleSrc, nullptr);
+                const HRESULT invalidPlaneClose = clClose(invalidPlaneList.Get());
+                if (invalidPlaneClose != E_INVALIDARG) {
+                    std::fprintf(stderr, "FAIL: D24S8 copy with the wrong plane footprint returned 0x%08lX\n",
+                                 static_cast<unsigned long>(invalidPlaneClose));
+                    return false;
                 }
                 const struct {
                     SIZE_T handle;
@@ -4089,8 +4147,8 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                         return false;
                     }
                 }
-                std::printf("PASS: mixed DSV clear preserved read-only depth and empty effective clears failed Close"
-                            " (native footprint formats %u/%u)\n",
+                std::printf("PASS: mixed DSV clear and Scarlett D24S8 plane copies matched native readback;"
+                            " invalid clears and the wrong plane failed Close (footprint formats %u/%u)\n",
                             static_cast<unsigned>(planeFootprints[0].Footprint.Format),
                             static_cast<unsigned>(planeFootprints[1].Footprint.Format));
                 return true;
@@ -4137,7 +4195,7 @@ bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
                 transition(rtTex.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 copySub0ToBuf(rbColor0.Get(), colorFootprint, rtTex.Get());
                 transition(rtTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-                if (clClose(rawList) != S_OK || !executeAndWait(4ull) ||
+                if (clClose(rawList) != S_OK || !executeAndWait(5ull) ||
                     !verifyRgba8Readback(rbColor0.Get(), kClear1Rgba, "compatible-msaa-resolve")) {
                     std::fputs("FAIL: compatible MSAA resolve readback\n", stderr);
                     return false;
