@@ -960,24 +960,18 @@ inline constexpr bool TryMapLegacyStateToBarrierLayout(
     }
 }
 
-// Attempts to create a committed texture via ID3D12Device10::CreateCommittedResource3
-// with a packed-HDR castable format list ({R32_UINT, R32_FLOAT, R32_SINT, R9G9B9E5_SHAREDEXP})
-// so R32_UINT UAVs and R9G9B9E5_SHAREDEXP SRVs share one native resource with zero copies.
-// Returns:
-//   S_OK    : created and tagged with kScarlettPackedHdrCastableGuid
-//   S_FALSE : not applicable, unsupported on adapter, or non-COMMON initial state;
-//             caller should proceed with standard CreateCommittedResource
-//   FAILED  : CreateCommittedResource3 failed with a hard error (e.g. E_OUTOFMEMORY)
-inline HRESULT TryCreatePackedHdrCastableCommittedResource(
+// Shared pre/post steps for packed-HDR castable creation. The caller-supplied
+// callable performs only the creation call, which differs between committed
+// and placed resources.
+template <typename CreateResourceFn>
+inline HRESULT TryCreatePackedHdrCastableResource(
     ID3D12Device& device,
-    const D3D12_HEAP_PROPERTIES& heapProps,
-    D3D12_HEAP_FLAGS heapFlags,
     const D3D12_RESOURCE_DESC& nativeDesc,
     D3D12_RESOURCE_STATES initialState,
-    const D3D12_CLEAR_VALUE* clearValue,
     DXGI_FORMAT originalScarlettFormat,
     REFIID riid,
-    void** ppvResource) noexcept
+    void** ppvResource,
+    CreateResourceFn&& createResource) noexcept
 {
     if (!ppvResource) {
         return E_POINTER;
@@ -1000,16 +994,8 @@ inline HRESULT TryCreatePackedHdrCastableCommittedResource(
     }
     const D3D12_RESOURCE_DESC1 desc1 = ToResourceDesc1(nativeDesc);
     Microsoft::WRL::ComPtr<ID3D12Resource> created;
-    const HRESULT hr = dev10->CreateCommittedResource3(
-        &heapProps,
-        heapFlags,
-        &desc1,
-        initialLayout,
-        clearValue,
-        nullptr,
-        castCount,
-        castable.data(),
-        IID_PPV_ARGS(created.GetAddressOf()));
+    const HRESULT hr = createResource(
+        *dev10.Get(), desc1, initialLayout, castCount, castable.data(), created);
     if (FAILED(hr) || !created) {
         // Preserve E_OUTOFMEMORY for caller OOM recovery; fall back on validation/driver rejections.
         return (hr == E_OUTOFMEMORY) ? hr : S_FALSE;
@@ -1019,6 +1005,37 @@ inline HRESULT TryCreatePackedHdrCastableCommittedResource(
     }
     const HRESULT qiHr = created->QueryInterface(riid, ppvResource);
     return SUCCEEDED(qiHr) ? S_OK : qiHr;
+}
+
+// Attempts to create a committed texture via ID3D12Device10::CreateCommittedResource3
+// with a packed-HDR castable format list ({R32_UINT, R32_FLOAT, R32_SINT, R9G9B9E5_SHAREDEXP})
+// so R32_UINT UAVs and R9G9B9E5_SHAREDEXP SRVs share one native resource with zero copies.
+// Returns:
+//   S_OK    : created and tagged with kScarlettPackedHdrCastableGuid
+//   S_FALSE : not applicable, unsupported on adapter, or non-COMMON initial state;
+//             caller should proceed with standard CreateCommittedResource
+//   FAILED  : CreateCommittedResource3 failed with a hard error (e.g. E_OUTOFMEMORY)
+inline HRESULT TryCreatePackedHdrCastableCommittedResource(
+    ID3D12Device& device,
+    const D3D12_HEAP_PROPERTIES& heapProps,
+    D3D12_HEAP_FLAGS heapFlags,
+    const D3D12_RESOURCE_DESC& nativeDesc,
+    D3D12_RESOURCE_STATES initialState,
+    const D3D12_CLEAR_VALUE* clearValue,
+    DXGI_FORMAT originalScarlettFormat,
+    REFIID riid,
+    void** ppvResource) noexcept
+{
+    return TryCreatePackedHdrCastableResource(
+        device, nativeDesc, initialState, originalScarlettFormat, riid, ppvResource,
+        [&](ID3D12Device10& dev10, const D3D12_RESOURCE_DESC1& desc1,
+            D3D12_BARRIER_LAYOUT initialLayout, UINT castCount,
+            const DXGI_FORMAT* castableFormats,
+            Microsoft::WRL::ComPtr<ID3D12Resource>& created) -> HRESULT {
+            return dev10.CreateCommittedResource3(
+                &heapProps, heapFlags, &desc1, initialLayout, clearValue, nullptr,
+                castCount, castableFormats, IID_PPV_ARGS(created.GetAddressOf()));
+        });
 }
 
 // A sanitized native description must still implement the title's requested
@@ -1143,44 +1160,16 @@ inline HRESULT TryCreatePackedHdrCastablePlacedResource(
     REFIID riid,
     void** ppvResource) noexcept
 {
-    if (!ppvResource) {
-        return E_POINTER;
-    }
-    *ppvResource = nullptr;
-    D3D12_BARRIER_LAYOUT initialLayout = D3D12_BARRIER_LAYOUT_COMMON;
-    if (!TryMapLegacyStateToBarrierLayout(initialState, initialLayout) ||
-        !CanUseRelaxedPackedHdrCasting(nativeDesc, originalScarlettFormat) ||
-        !SupportsRelaxedFormatCasting(device)) {
-        return S_FALSE;
-    }
-    Microsoft::WRL::ComPtr<ID3D12Device10> dev10;
-    if (FAILED(device.QueryInterface(IID_PPV_ARGS(dev10.GetAddressOf()))) || !dev10) {
-        return S_FALSE;
-    }
-    std::array<DXGI_FORMAT, 4> castable{};
-    const UINT castCount = BuildPackedHdrCastableFormatList(nativeDesc.Format, castable);
-    if (castCount == 0u) {
-        return S_FALSE;
-    }
-    const D3D12_RESOURCE_DESC1 desc1 = ToResourceDesc1(nativeDesc);
-    Microsoft::WRL::ComPtr<ID3D12Resource> created;
-    const HRESULT hr = dev10->CreatePlacedResource2(
-        &heap,
-        heapOffset,
-        &desc1,
-        initialLayout,
-        clearValue,
-        castCount,
-        castable.data(),
-        IID_PPV_ARGS(created.GetAddressOf()));
-    if (FAILED(hr) || !created) {
-        return (hr == E_OUTOFMEMORY) ? hr : S_FALSE;
-    }
-    if (!MarkResourcePackedHdrCastable(created.Get())) {
-        return S_FALSE;
-    }
-    const HRESULT qiHr = created->QueryInterface(riid, ppvResource);
-    return SUCCEEDED(qiHr) ? S_OK : qiHr;
+    return TryCreatePackedHdrCastableResource(
+        device, nativeDesc, initialState, originalScarlettFormat, riid, ppvResource,
+        [&](ID3D12Device10& dev10, const D3D12_RESOURCE_DESC1& desc1,
+            D3D12_BARRIER_LAYOUT initialLayout, UINT castCount,
+            const DXGI_FORMAT* castableFormats,
+            Microsoft::WRL::ComPtr<ID3D12Resource>& created) -> HRESULT {
+            return dev10.CreatePlacedResource2(
+                &heap, heapOffset, &desc1, initialLayout, clearValue,
+                castCount, castableFormats, IID_PPV_ARGS(created.GetAddressOf()));
+        });
 }
 
 // Drop-in placed resource creator that prefers Relaxed Format Casting for
