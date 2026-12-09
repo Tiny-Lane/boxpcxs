@@ -14,10 +14,6 @@ struct TranslatedResolvers;
 void InvalidateIndirectBatchAfterGraphics(
     ScarlettCommandList& list,
     const translated_shader_cache::TranslatedGraphicsPlan& plan,
-    const TranslatedResolvers& resolvers) noexcept;
-void InvalidateIndirectBatchAfterGraphics(
-    ScarlettCommandList& list,
-    const translated_shader_cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers,
     const translated_gfx::GraphicsUavAccess& uavAccess) noexcept;
 }

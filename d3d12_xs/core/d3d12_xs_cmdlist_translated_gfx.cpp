@@ -3556,14 +3556,6 @@ void InvalidateIndirectBatchAfterGraphics(
     }
 }
 
-void InvalidateIndirectBatchAfterGraphics(
-    ScarlettCommandList& list,
-    const cache::TranslatedGraphicsPlan& plan,
-    const TranslatedResolvers& resolvers) noexcept
-{
-    InvalidateIndirectBatchAfterGraphics(list, plan, resolvers, gfx::ClassifyGraphicsUavAccess(plan));
-}
-
 void MarkCrossFormatAliasSourcesAfterGfxDraw(
     ScarlettCommandList& list,
     const cache::TranslatedGraphicsPlan& plan,
