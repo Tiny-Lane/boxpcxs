@@ -7,6 +7,7 @@
 #include <immintrin.h>
 #include <intrin.h>
 
+#include "../core/uma/uma_sync_shared.h"
 #include "../memory/scarlett_resource_pool_core.h"
 
 namespace pc_compat {
@@ -127,32 +128,7 @@ struct ShardedTagLookupCache {
 // computed on copy-miss match read-only hit checks bit-for-bit with zero intermediate copy.
 inline bool HasAvx2Runtime() noexcept
 {
-#if defined(_M_X64) || defined(__x86_64__)
-    static std::atomic<int> s_hasAvx2{-1};
-    const int cached = s_hasAvx2.load(std::memory_order_relaxed);
-    if (cached >= 0) {
-        return cached != 0;
-    }
-    bool detected = false;
-    int cpuInfo[4]{};
-    __cpuid(cpuInfo, 0);
-    if (cpuInfo[0] >= 7) {
-        __cpuid(cpuInfo, 1);
-        const bool hasOsxsave = (cpuInfo[2] & (1 << 27)) != 0;
-        const bool hasAvx = (cpuInfo[2] & (1 << 28)) != 0;
-        if (hasOsxsave && hasAvx) {
-            const unsigned long long xcr0 = _xgetbv(0u);
-            if ((xcr0 & 0x6ull) == 0x6ull) {
-                __cpuidex(cpuInfo, 7, 0);
-                detected = (cpuInfo[1] & (1 << 5)) != 0;
-            }
-        }
-    }
-    s_hasAvx2.store(detected ? 1 : 0, std::memory_order_relaxed);
-    return detected;
-#else
-    return false;
-#endif
+    return ::pc_compat::d3d12_internal::cmdlist3d::uma_internal::HasAvx2Runtime();
 }
 
 inline constexpr uint64_t kUmaDigestP0 = 0x9E3779B185EBCA87ull;

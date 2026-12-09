@@ -992,32 +992,6 @@ bool HasNonZeroBytes(const std::byte* data, size_t bytes) noexcept
 #if defined(_M_X64) || defined(__x86_64__)
 namespace {
 
-[[nodiscard]] bool HasUmaAvx2Runtime() noexcept
-{
-    static std::atomic<int> s_hasAvx2{-1};
-    const int cached = s_hasAvx2.load(std::memory_order_relaxed);
-    if (cached >= 0) {
-        return cached != 0;
-    }
-    bool detected = false;
-    int cpuInfo[4]{};
-    __cpuid(cpuInfo, 0);
-    if (cpuInfo[0] >= 7) {
-        __cpuid(cpuInfo, 1);
-        const bool hasOsxsave = (cpuInfo[2] & (1 << 27)) != 0;
-        const bool hasAvx = (cpuInfo[2] & (1 << 28)) != 0;
-        if (hasOsxsave && hasAvx) {
-            const unsigned long long xcr0 = _xgetbv(0u);
-            if ((xcr0 & 0x6ull) == 0x6ull) {
-                __cpuidex(cpuInfo, 7, 0);
-                detected = (cpuInfo[1] & (1 << 5)) != 0;
-            }
-        }
-    }
-    s_hasAvx2.store(detected ? 1 : 0, std::memory_order_relaxed);
-    return detected;
-}
-
 __declspec(noinline) void ZeroUpperAvx2NoInline() noexcept
 {
     _mm256_zeroupper();
@@ -1150,7 +1124,7 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
     UINT64 orAccum = 0ull;
     size_t offset = 0u;
 #if defined(_M_X64) || defined(__x86_64__)
-    if (bytes >= 64u && ((reinterpret_cast<uintptr_t>(data) & 31u) == 0u) && HasUmaAvx2Runtime()) {
+    if (bytes >= 64u && ((reinterpret_cast<uintptr_t>(data) & 31u) == 0u) && cmdlist3d::uma_internal::HasAvx2Runtime()) {
         offset = HashAndProbeWcAvx2Loop(data, bytes, h0, h1, h2, h3, orAccum);
     } else {
         __m128i vOr = _mm_setzero_si128();
@@ -1361,7 +1335,7 @@ __declspec(noinline) void HashBlockPagesWbAvx2Core(
 UINT64 HashAndProbePageWbAvx2(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept
 {
 #if defined(_M_X64) || defined(__x86_64__)
-    if (bytes >= 128u && HasUmaAvx2Runtime()) {
+    if (bytes >= 128u && cmdlist3d::uma_internal::HasAvx2Runtime()) {
         return HashAndProbePageWbAvx2NoInline(data, bytes, outHasNonZero);
     }
 #endif
@@ -1392,7 +1366,7 @@ __declspec(noinline) bool HashAndProbeCpuUmaRangeGuarded(
         return true;
     } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
 #if defined(_M_X64) || defined(__x86_64__)
-        if (HasUmaAvx2Runtime()) {
+        if (cmdlist3d::uma_internal::HasAvx2Runtime()) {
             ZeroUpperAvx2NoInline();
         }
 #endif
@@ -1419,7 +1393,7 @@ __declspec(noinline) bool HashAndProbeBlockPagesGuarded(
     __try {
         const auto* basePtr = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(baseCpuVa));
 #if defined(_M_X64) || defined(__x86_64__)
-        if (fastWb && HasUmaAvx2Runtime()) {
+        if (fastWb && cmdlist3d::uma_internal::HasAvx2Runtime()) {
             HashBlockPagesWbAvx2Core(basePtr, pageCount, lastPageBytes, outHashes);
             return true;
         }
@@ -1438,7 +1412,7 @@ __declspec(noinline) bool HashAndProbeBlockPagesGuarded(
         return true;
     } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
 #if defined(_M_X64) || defined(__x86_64__)
-        if (HasUmaAvx2Runtime()) {
+        if (cmdlist3d::uma_internal::HasAvx2Runtime()) {
             ZeroUpperAvx2NoInline();
         }
 #endif
