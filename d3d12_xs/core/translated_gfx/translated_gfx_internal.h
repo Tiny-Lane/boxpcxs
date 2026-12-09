@@ -2,6 +2,7 @@
 
 #include "../binding/cmdlist_binding_internal.h"
 #include "../uma/uma_buffer_refresh.h"
+#include "../../translated/graphics_resource_access.h"
 
 #include <array>
 #include <atomic>
@@ -373,6 +374,11 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     ScarlettCommandList& list,
     const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept;
+void MarkCrossFormatAliasSourcesAfterGfxDraw(
+    ScarlettCommandList& list,
+    const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
+    const TranslatedResolvers& resolvers,
+    const pc_compat::translated_gfx::GraphicsUavAccess& uavAccess) noexcept;
 
 // ---------------------------------------------------------------------------
 // Functions provided by translated_gfx_indirect.cpp

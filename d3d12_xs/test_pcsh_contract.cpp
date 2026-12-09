@@ -269,8 +269,7 @@ bool TestPsv0ResourceTypes()
 
 bool TestGraphicsResourceAccess()
 {
-    using pc_compat::translated_gfx::HasOpaqueGraphicsUavAccess;
-    using pc_compat::translated_gfx::MayWriteGraphicsUav;
+    using pc_compat::translated_gfx::ClassifyGraphicsUavAccess;
     bool ok = true;
     for (const Stage kind : {Stage::Vertex, Stage::Mesh, Stage::Pixel}) {
         TranslatedGraphicsPlan plan{};
@@ -284,27 +283,46 @@ bool TestGraphicsResourceAccess()
         record.userData.emplace_back().rootKind = kRootKindTable;
         record.dxil = MakePsv0(kind, 4u); // Raw SRV
         stage = MakeTranslatedStagePlan(record, 0u);
-        ok = stage.psv0.parsed && stage.psv0.srvCount == 1u &&
-            !MayWriteGraphicsUav(plan) && ok;
+        ok = stage.psv0.parsed && stage.psv0.srvCount == 1u && ok;
+        auto access = ClassifyGraphicsUavAccess(plan);
+        ok = !access.writes.Any() && ok;
 
         for (const uint32_t feature : {kFeatDirectHeap, kFeatSlotMemory}) {
             plan.featureMask = feature;
-            ok = HasOpaqueGraphicsUavAccess(plan) && MayWriteGraphicsUav(plan) && ok;
+            access = ClassifyGraphicsUavAccess(plan);
+            ok = access.opaque.Any() && access.writes.Any() &&
+                 access.opaque.buffer && access.opaque.texture &&
+                 access.writes.buffer && access.writes.texture && ok;
         }
         plan.featureMask = 0u;
         plan.rootDescriptors.emplace_back().paramType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        ok = MayWriteGraphicsUav(plan) && ok;
+        access = ClassifyGraphicsUavAccess(plan);
+        ok = access.writes.Any() && ok;
         plan.rootDescriptors.clear();
 
         auto dxil = MakePsv0(kind, 7u); // Raw UAV
         ok = ParseShaderPsv0Counts(dxil, stage.psv0) &&
-            stage.psv0.uavCount == 1u && HasOpaqueGraphicsUavAccess(plan) && ok;
+            stage.psv0.uavCount == 1u && ok;
+        access = ClassifyGraphicsUavAccess(plan);
+        ok = access.opaque.Any() && ok;
         stage.featureMask = 0u;
-        ok = MayWriteGraphicsUav(plan) && !HasOpaqueGraphicsUavAccess(plan) && ok;
+        access = ClassifyGraphicsUavAccess(plan);
+        // Unknown-write derivation matches production:
+        // opaque.<kind> || (incompleteTableAccess && writes.<kind>).
+        // incompleteTableAccess is binding completeness at consumption time,
+        // not part of the access classification result.
+        ok = access.writes.Any() && !access.opaque.Any() &&
+             access.writes.buffer && access.writes.texture &&
+             !access.opaque.buffer && !access.opaque.texture &&
+             !(access.opaque.buffer || (false && access.writes.buffer)) &&
+             (access.opaque.buffer || (true && access.writes.buffer)) &&
+             !(access.opaque.texture || (false && access.writes.texture)) &&
+             (access.opaque.texture || (true && access.writes.texture)) && ok;
 
         dxil.pop_back();
-        ok = !ParseShaderPsv0Counts(dxil, stage.psv0) &&
-            HasOpaqueGraphicsUavAccess(plan) && MayWriteGraphicsUav(plan) && ok;
+        ok = !ParseShaderPsv0Counts(dxil, stage.psv0) && ok;
+        access = ClassifyGraphicsUavAccess(plan);
+        ok = access.opaque.Any() && access.writes.Any() && ok;
     }
     return ok;
 }

@@ -1263,9 +1263,10 @@ int TestIndirectHazardSplitAndImmutableGpu(IndirectPayloadGpuFixture& fx)
     access_cache::TranslatedGraphicsPlan graphicsPlan{};
     graphicsPlan.vs.psv0.parsed = true;
     graphicsPlan.vs.psv0.srvCount = 1u;
-    CHECK(!access_gfx::MayWriteGraphicsUav(graphicsPlan));
+    const auto graphicsAccess = access_gfx::ClassifyGraphicsUavAccess(graphicsPlan);
+    CHECK(!graphicsAccess.writes.Any());
     CHECK(!hazScratch.LiveBatchInputsMayBeWritten({},
-        access_gfx::HasUnknownGraphicsUavWrites(graphicsPlan, true)));
+        graphicsAccess.opaque.Any() || graphicsAccess.writes.Any()));
 
     access_cache::TranslatedComputePlan computePlan{};
     computePlan.cs.psv0.parsed = true;
@@ -1278,9 +1279,10 @@ int TestIndirectHazardSplitAndImmutableGpu(IndirectPayloadGpuFixture& fx)
     auto textureGfx = graphicsPlan;
     textureGfx.featureMask = access_cache::kFeatDirectHeap;
     textureGfx.vs.psv0 = csAccess;
-    CHECK(access_gfx::HasUnknownGraphicsTextureUavWrites(textureGfx, true));
+    const auto textureAccess = access_gfx::ClassifyGraphicsUavAccess(textureGfx);
+    CHECK(textureAccess.opaque.texture || textureAccess.writes.texture);
     CHECK(!hazScratch.LiveBatchInputsMayBeWritten({},
-        access_gfx::HasUnknownGraphicsBufferUavWrites(textureGfx, true)));
+        textureAccess.opaque.buffer || textureAccess.writes.buffer));
 
     // A read-only bind can transition and restore the input after the
     // recorded clamp. The appended job still reads the input at the clamp.
@@ -1298,11 +1300,12 @@ int TestIndirectHazardSplitAndImmutableGpu(IndirectPayloadGpuFixture& fx)
     computePlan.cs.psv0.uavCount = 1u;
     const auto writer = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(computePlan, computePlan.cs.psv0);
     graphicsPlan.vs.psv0.uavCount = 1u;
-    CHECK(access_gfx::MayWriteGraphicsUav(graphicsPlan));
+    CHECK(access_gfx::ClassifyGraphicsUavAccess(graphicsPlan).writes.Any());
     CHECK(writer.mayWriteUav && !writer.HasUnknownWrites(false, false));
     CHECK(hazScratch.LiveBatchInputsMayBeWritten(argumentWriters, writer.HasUnknownWrites(false, false)));
+    const auto graphicsWriterAccess = access_gfx::ClassifyGraphicsUavAccess(graphicsPlan);
     CHECK(hazScratch.LiveBatchInputsMayBeWritten({},
-        access_gfx::HasUnknownGraphicsUavWrites(graphicsPlan, true)));
+        graphicsWriterAccess.opaque.Any() || graphicsWriterAccess.writes.Any()));
     hazJob.options.srcArgsOffsetBytes = 0u;
     hazJob.options.dstArgsOffsetBytes = 32u;
     CHECK(hazScratch.CheckLiveBatchAppend(101u, 11u, thread, hazJob) == AppendStatus::EpochChanged);

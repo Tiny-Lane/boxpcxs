@@ -2,6 +2,10 @@
 
 #include "resource_access.h"
 
+namespace pc_compat::translated_gfx {
+struct GraphicsUavAccess;
+}
+
 namespace pc_compat::d3d12_internal {
 struct ScarlettCommandList;
 namespace translated_gfx_detail {
@@ -11,6 +15,11 @@ void InvalidateIndirectBatchAfterGraphics(
     ScarlettCommandList& list,
     const translated_shader_cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept;
+void InvalidateIndirectBatchAfterGraphics(
+    ScarlettCommandList& list,
+    const translated_shader_cache::TranslatedGraphicsPlan& plan,
+    const TranslatedResolvers& resolvers,
+    const translated_gfx::GraphicsUavAccess& uavAccess) noexcept;
 }
 }
 
@@ -38,61 +47,10 @@ struct GraphicsUavAccess {
              (primary.opaqueTexture && primary.writes.texture) || (pixel.opaqueTexture && pixel.writes.texture)}};
 }
 
-[[nodiscard]] inline bool HasOpaqueGraphicsUavAccess(
-    const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
-{
-    return ClassifyGraphicsUavAccess(plan).opaque.Any();
-}
-
-[[nodiscard]] inline bool MayWriteGraphicsUav(
-    const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
-{
-    return ClassifyGraphicsUavAccess(plan).writes.Any();
-}
-
-[[nodiscard]] inline bool HasUnknownGraphicsUavWrites(
-    const translated_shader_cache::TranslatedGraphicsPlan& plan, bool incomplete) noexcept
-{
-    const auto access = ClassifyGraphicsUavAccess(plan);
-    return access.opaque.Any() || (incomplete && access.writes.Any());
-}
-
-[[nodiscard]] inline bool HasOpaqueGraphicsBufferUavAccess(
-    const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
-{
-    return ClassifyGraphicsUavAccess(plan).opaque.buffer;
-}
-
 [[nodiscard]] inline bool MayWriteGraphicsBufferUav(
     const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
 {
     return ClassifyGraphicsUavAccess(plan).writes.buffer;
-}
-
-[[nodiscard]] inline bool HasUnknownGraphicsBufferUavWrites(
-    const translated_shader_cache::TranslatedGraphicsPlan& plan, bool incomplete) noexcept
-{
-    const auto access = ClassifyGraphicsUavAccess(plan);
-    return access.opaque.buffer || (incomplete && access.writes.buffer);
-}
-
-[[nodiscard]] inline bool HasOpaqueGraphicsTextureUavAccess(
-    const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
-{
-    return ClassifyGraphicsUavAccess(plan).opaque.texture;
-}
-
-[[nodiscard]] inline bool MayWriteGraphicsTextureUav(
-    const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
-{
-    return ClassifyGraphicsUavAccess(plan).writes.texture;
-}
-
-[[nodiscard]] inline bool HasUnknownGraphicsTextureUavWrites(
-    const translated_shader_cache::TranslatedGraphicsPlan& plan, bool incomplete) noexcept
-{
-    const auto access = ClassifyGraphicsUavAccess(plan);
-    return access.opaque.texture || (incomplete && access.writes.texture);
 }
 
 } // namespace pc_compat::translated_gfx

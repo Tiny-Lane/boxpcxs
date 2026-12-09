@@ -1701,7 +1701,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         return skipIndirect(IndirectSkipBucket::GfxState, /*poisonList=*/true);
     }
 
-    const bool allowBatchForDraw = allInputsGpuImmutableUpload || !gfx::HasOpaqueGraphicsBufferUavAccess(plan);
+    const auto batchUavAccess = gfx::ClassifyGraphicsUavAccess(plan);
+    const bool allowBatchForDraw = allInputsGpuImmutableUpload || !batchUavAccess.opaque.buffer;
     IndirectSkipBucket gfxFailBucket = IndirectSkipBucket::ExecFail;
     const bool gfxOk = ExecuteClampedIndirectChunks(
         *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchForDraw, plan.primarySha256.data(),
@@ -1798,12 +1799,13 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 failBucket = IndirectSkipBucket::ExecFail;
                 return false;
             }
+            const auto chunkUavAccess = gfx::ClassifyGraphicsUavAccess(plan);
             NoteTranslatedGraphicsDecayEffects(
-                plan, gfx::MayWriteGraphicsUav(plan), resolvers.recordedUmaUploads,
+                plan, chunkUavAccess.writes.Any(), resolvers.recordedUmaUploads,
                 resolvers.uavShadowSyncCount > 0u);
             TraceIndirectExecution(*this, clampCtx, chunkCount, clampedOffset, appendedClamp);
-            InvalidateIndirectBatchAfterGraphics(*this, plan, resolvers);
-            MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers);
+            InvalidateIndirectBatchAfterGraphics(*this, plan, resolvers, chunkUavAccess);
+            MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers, chunkUavAccess);
             return true;
         },
         gfxFailBucket);

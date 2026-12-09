@@ -3502,9 +3502,9 @@ bool PrepareTranslatedGraphicsState(
 void InvalidateIndirectBatchAfterGraphics(
     ScarlettCommandList& list,
     const cache::TranslatedGraphicsPlan& plan,
-    const TranslatedResolvers& resolvers) noexcept
+    const TranslatedResolvers& resolvers,
+    const gfx::GraphicsUavAccess& uavAccess) noexcept
 {
-    const auto uavAccess = gfx::ClassifyGraphicsUavAccess(plan);
     if (uavAccess.opaque.buffer ||
         (resolvers.incompleteTableAccess && uavAccess.writes.buffer)) {
         list.NotifyIndirectClampBarrierOrWrite(nullptr);
@@ -3556,13 +3556,22 @@ void InvalidateIndirectBatchAfterGraphics(
     }
 }
 
-void MarkCrossFormatAliasSourcesAfterGfxDraw(
+void InvalidateIndirectBatchAfterGraphics(
     ScarlettCommandList& list,
     const cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept
 {
-    // Reuse the shader-plan classification without caching live binding completeness.
-    const auto uavAccess = gfx::ClassifyGraphicsUavAccess(plan);
+    InvalidateIndirectBatchAfterGraphics(list, plan, resolvers, gfx::ClassifyGraphicsUavAccess(plan));
+}
+
+void MarkCrossFormatAliasSourcesAfterGfxDraw(
+    ScarlettCommandList& list,
+    const cache::TranslatedGraphicsPlan& plan,
+    const TranslatedResolvers& resolvers,
+    const gfx::GraphicsUavAccess& uavAccess) noexcept
+{
+    // uavAccess derives only from the immutable plan; incompleteTableAccess
+    // varies with binding state and is re-read from resolvers at each check.
     const auto hasUnknownBufferWrites = [&]() noexcept {
         return uavAccess.opaque.buffer ||
                (resolvers.incompleteTableAccess && uavAccess.writes.buffer);
@@ -3680,6 +3689,14 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
             reg.MarkSourceWritten(resolvers.aliasTwinWrittenSources[u]);
         }
     }
+}
+
+void MarkCrossFormatAliasSourcesAfterGfxDraw(
+    ScarlettCommandList& list,
+    const cache::TranslatedGraphicsPlan& plan,
+    const TranslatedResolvers& resolvers) noexcept
+{
+    MarkCrossFormatAliasSourcesAfterGfxDraw(list, plan, resolvers, gfx::ClassifyGraphicsUavAccess(plan));
 }
 
 } // namespace translated_gfx_detail
@@ -3968,13 +3985,16 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
     EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
     if (recorded) {
+        // Classify this plan once; callees re-read incompleteTableAccess from
+        // the current resolvers, so it is never cached in uavAccess.
+        const auto uavAccess = gfx::ClassifyGraphicsUavAccess(plan);
         NoteTranslatedGraphicsDecayEffects(
             plan,
-            gfx::MayWriteGraphicsUav(plan),
+            uavAccess.writes.Any(),
             resolvers.recordedUmaUploads,
             resolvers.uavShadowSyncCount > 0u);
-        InvalidateIndirectBatchAfterGraphics(*this, plan, resolvers);
-        MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers);
+        InvalidateIndirectBatchAfterGraphics(*this, plan, resolvers, uavAccess);
+        MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers, uavAccess);
     }
     if (!recorded) {
         // Return deferred RT/DS states to COMMON on recording failure.

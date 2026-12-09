@@ -280,7 +280,8 @@ bool TestGraphicsIndirectResourceAccess()
 {
     using namespace pc_compat::translated_gfx;
     TranslatedGraphicsPlan plan{};
-    if (!HasUnknownGraphicsUavWrites(plan, false)) return false;
+    auto access = ClassifyGraphicsUavAccess(plan);
+    if (!access.opaque.Any()) return false;
 
     plan.vs.psv0.parsed = true;
     plan.hasPs = true;
@@ -289,46 +290,57 @@ bool TestGraphicsIndirectResourceAccess()
     plan.ps.userData.emplace_back().rootKind = kRootKindTable;
     plan.featureMask = kFeatSlotStrides | kFeatSlotTableStrides | kFeatRootIndexedViews;
     plan.ps.featureMask = plan.featureMask;
-    if (MayWriteGraphicsUav(plan) || HasUnknownGraphicsUavWrites(plan, true)) return false;
+    access = ClassifyGraphicsUavAccess(plan);
+    if (access.writes.Any() || access.opaque.Any()) return false;
 
     plan.ps.psv0.uavCount = 1u;
-    if (!HasUnknownGraphicsUavWrites(plan, false)) return false;
+    access = ClassifyGraphicsUavAccess(plan);
+    if (!access.opaque.Any()) return false;
     plan.ps.featureMask = 0u;
     plan.featureMask = 0u;
-    if (!MayWriteGraphicsUav(plan) || HasUnknownGraphicsUavWrites(plan, false) ||
-        !HasUnknownGraphicsUavWrites(plan, true)) return false;
+    access = ClassifyGraphicsUavAccess(plan);
+    if (!access.writes.Any() || access.opaque.Any() ||
+        !(access.opaque.Any() || access.writes.Any())) return false;
     plan.ps.psv0.uavCount = 0u;
 
     for (const auto feature : {kFeatDirectHeap, kFeatSlotMemory}) {
         plan.featureMask = feature;
-        if (!HasUnknownGraphicsUavWrites(plan, false)) return false;
+        access = ClassifyGraphicsUavAccess(plan);
+        if (!access.opaque.Any()) return false;
     }
     plan.featureMask = 0u;
     plan.rootDescriptors.emplace_back().paramType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    if (!MayWriteGraphicsUav(plan)) return false;
+    access = ClassifyGraphicsUavAccess(plan);
+    if (!access.writes.Any()) return false;
     plan.rootDescriptors.clear();
 
     plan.hasMs = true;
     plan.vs.psv0 = {};
     plan.ms.psv0.parsed = true;
-    if (MayWriteGraphicsUav(plan)) return false;
+    access = ClassifyGraphicsUavAccess(plan);
+    if (access.writes.Any()) return false;
     plan.ms.psv0.uavCount = 1u;
-    if (!MayWriteGraphicsUav(plan) || HasUnknownGraphicsUavWrites(plan, false)) return false;
+    access = ClassifyGraphicsUavAccess(plan);
+    if (!access.writes.Any() || access.opaque.Any()) return false;
     plan.featureMask = kFeatDirectHeap;
     plan.ms.psv0.dxilOpsParsed = true;
     plan.ms.psv0.hasDirectHeapOp = true;
     plan.ps.psv0.dxilOpsParsed = true;
     plan.ps.psv0.hasDirectHeapOp = true;
-    if (MayWriteGraphicsUav(plan) || HasUnknownGraphicsUavWrites(plan, true)) return false;
+    access = ClassifyGraphicsUavAccess(plan);
+    if (access.writes.Any() || access.opaque.Any()) return false;
     plan.ps.psv0.hasTextureUavWriteOp = true;
-    if (!HasOpaqueGraphicsTextureUavAccess(plan) || !MayWriteGraphicsTextureUav(plan) ||
-        !HasUnknownGraphicsTextureUavWrites(plan, true) ||
-        HasOpaqueGraphicsBufferUavAccess(plan) || MayWriteGraphicsBufferUav(plan) ||
-        HasUnknownGraphicsBufferUavWrites(plan, true)) return false;
+    access = ClassifyGraphicsUavAccess(plan);
+    if (!access.opaque.texture || !access.writes.texture ||
+        !(access.opaque.texture || access.writes.texture) ||
+        access.opaque.buffer || MayWriteGraphicsBufferUav(plan) ||
+        access.opaque.buffer || access.writes.buffer) return false;
     plan.ms.psv0.hasBufferUavWriteOp = true;
-    if (!HasUnknownGraphicsBufferUavWrites(plan, false)) return false;
+    access = ClassifyGraphicsUavAccess(plan);
+    if (!access.opaque.buffer) return false;
     plan.ps.psv0.hasTextureUavWriteOp = false;
-    if (HasUnknownGraphicsTextureUavWrites(plan, true)) return false;
+    access = ClassifyGraphicsUavAccess(plan);
+    if (access.opaque.texture || access.writes.texture) return false;
     std::puts("PASS graphics PSV0 and DXIL indirect input hazard classification");
     return true;
 }
