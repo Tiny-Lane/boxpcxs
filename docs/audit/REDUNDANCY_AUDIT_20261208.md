@@ -48,6 +48,16 @@
 
 - 2026-12-09 后续预算冗余收口：`ee00f61` 移除平滑 trim 计划无人读取的输出，保留真实 trim/drain 决策；`7ab2d23` 移除 upload headroom 写后无读的转抄链，保留实际 local pressure、放置/回收和 Stats 计数。两批净减 67 行；[首批回执](../../../vicebox/runner/build/larp_positive_20261208_2359/standard/receipt.json)的 physical-budget-cpu 1/1，[第二批回执](../../../vicebox/runner/build/larp_positive_20261208_2359/r2/receipt.json)的 physical-budget-cpu 与 discrete_gpu_optimal_l1 2/2；第二批重编测试，没有重链 DLL。按冻结工作区证据验收，仅本地提交，不计作新的 LARP 行为差异，也不作整套门禁或性能结论。
 
+### 2026-12-09 第二轮清理：三项分开验收
+
+| 小组 | 清理结果 | 验收 |
+| --- | --- | --- |
+| 间接测试公共 fixture | `bcec869`：删三个只转发既有共享 helper 的局部封装，64 次调用保持原参数，14 个 case 注册不删；仅测试，净减 18 行。 | [单补丁实机回执](../../../vicebox/runner/build/dot_cleanup_fixture_20261209_0052/fixture-verification/receipt.json)：RTX 4070 两个目标用例 2/2，无跳过，未跑全套。 |
+| 清理计划 R17（Alias Twin WriteEpoch） | `15e9ad6`：删除只转发的声明与实现，唯一测试的 7 个读取直接走同一 tracker，同一 acquire。保留写入、未知写失效、同步和所有现用断言。 | [原 fixture](../../../vicebox/runner/build/dot_cleanup_fixture_20261209_0052/r17-verification/receipt.json)：`texture_state_alias_epoch` 正向通过；运行时及测试重链。 |
+| 预算 SnapshotStats 的写后不读尾链 | `3a951f6`：删 15 个无人读取输出+1 个目标值转存、相关私有估算和常量；净减 115 行。现有真实 DXGI/回收/驻留门槛，真的计数和遥测格式未改。 | [CPU](../../../vicebox/runner/build/dot_cleanup_fixture_20261209_0052/budget-verification/budget-cpu.log) + [硬件 WDDM P08](../../../vicebox/runner/build/dot_cleanup_fixture_20261209_0052/budget-p08-verification/budget-hardware-p08.log)：正常小纹理用例，保持 Required 与默认/提高优先级；不等于实际驱逐、帧时间或内存收益。 |
+
+历史 `6a79f77` 已处理原计划 R03–R10，不在这一轮重复计数；R18 真实开关仍保留。P08 独立观察入口和旧测试差异、已有编译前置单独记录而未纳入清理补丁。下一轮只读候选：`ScarlettPlacementDecision` 的复制 staging tight cap 从预算→上传策略→placement 只有写入、未见决策读取；应与实际使用的 staging trim/16–32 MiB 门槛分开验证。`shouldReclaimL1`、`deferGpuLanding` 则还有测试读取，迁移真实路径后再收口；不按死字段直接删。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |

@@ -60,7 +60,7 @@ Step 2b 的整体平均帧时间 889 ms，GPU frame span 894.29 ms，按命令�
 
 **后段室内另设待验，不能用旧 f61 冒充。** [GPU 平面回读](../../../vicebox/runner/build/dot_larp_off_game_20261209_0016/present-timeline.json) f121/133 能看到橙衣人物、双层铁床、侧窗；f145/157 出现成排条灯，f157 顶右白亮范围更大。四帧各自全屏 921,600 像素的 RGB P0/P2 完全相等，P1 全零；这组亮暗在最后平面合成前已存在。不同帧并非同一固定镜头，窗口 shot0062/63 落在开/关暂停前后、0064/66 实为暂停界面，不作闪烁结论。下一次只做 FSR Off 的后段室内回归，确认灯列/灰墙/门柱后固定视角，至少记录 12 个独立连续 3D Present、排除移动/停顿和遮挡，并尽量对上前后 HDR/曝光源数据。
 
-Q6 与 L4 尚是独立静态候选，未纳入冻结 DLL；详细触发及验收见下方缺陷台账。不将其归因到这次的灯光或几何。
+当次实机使用的 711CCE3A 冻结 DLL 尚不含后续 Q6 与 L4 修复；详细触发及后续单独验收见下方台账。不将其归因到这次的灯光或几何。
 
 ### 2026-12-09 08:34（北京时间）：后段室内闪烁确认，设备移除另案
 
@@ -77,7 +77,7 @@ Q6 与 L4 尚是独立静态候选，未纳入冻结 DLL；详细触发及验收
 
 ### 2026-12-09 08:47（北京时间）：LARP 对照缺陷台账与验证边界
 
-下列为本地 LARP `9b3d8db` 与 BoxPCXS 现行代码（含相关工作区）的独立对照；除明确标为实证的诊断外，**尚未做定向行为复演，也未修复**。已有 Q1/Q2、typed null 纹理、HWRT L1/L2 仍以本页前面的正向回执为准，不重新计数。先做 Q6、R8；与室内画面、Device Hung 或性能下降的关联不能由源码对照直接推出。
+下列为本地 LARP `9b3d8db` 与 BoxPCXS 现行代码（含相关工作区）的独立对照；表格记录 08:47 时的状态；后续 Q6、L4、R8 定向验收见表后。其余除实证诊断外尚未做定向验收。已有 Q1/Q2、typed null 纹理、HWRT L1/L2 仍以本页前面的正向回执为准，不重新计数。先做 Q6、R8；与室内画面、Device Hung 或性能下降的关联不能由源码对照直接推出。
 
 | ID / 排查优先级 | 触发、代码与预期症状 | 最小独立验收 |
 | --- | --- | --- |
@@ -105,6 +105,24 @@ Q6 与 L4 尚是独立静态候选，未纳入冻结 DLL；详细触发及验收
 | HWRT 会话 teardown / P2 | `ScarlettDevice::Release/DestroyDeviceFastState` 的正常释放路径未看到清 singleton HWRT；release API 已存在，当前已见显式调用在测试，不能排除外部调用。核对最后一个真 native/session owner 结束后再清已退休 AS/pool；另测两个 wrapper 共设备时不能提前析构。不是 L1/L2 已修的地址簿/撤映射。 |
 
 **运行证据与诊断缺口**：沿上节 `C05/C06` 追同一 Present 的 A/B 资源与真实已完成 fence，不把 1×1 的形状汇总当曝光身份，或把每 12 帧取样的 P0/P2 当已抓明暗两相。另有一项可复核的日志缺陷：旧 [Off 轮原始遥测](../../../vicebox/runner/build/dot_larp_off_game_20261209_0016/run/telemetry.txt) 的 `uav_rb_prof` 到 1023 字节直接拼入下一 tag；`cmdlist_telemetry.cpp` 的容量和 `FormatSelectiveUavReadbackProfile` 仅验正返回使截断被接受。`uR/aliasRej/plRb` 是缺测而非零；后续 CPU 断言完整换行、充足容量末字段齐全，缓冲不足明确失败。室内 326.578 s 的 `C01` HUNG 仍单独开放：DRED 实际为关闭；历史 [B3 DRED 正向对照](../../../vicebox/runner/build/dot_b3_dred_verify_20261209_024525/report.txt) 的开启/运行只验证旧不同 DLL 能采样，不证明本次发生位置。未加入新的实机或压力数据。
+
+### 2026-12-09 运行时小批修复：三项独立验收
+
+| ID | 独立提交与证据 | 本次仍未验收的范围 |
+| --- | --- | --- |
+| Q6 稀疏 Copy fence | `59e1a02`，[最终产物 + CPU oracle](../../../vicebox/runner/build/dot_cleanup_fixture_20261209_0052/q6-verification/artifact-manifest.json)：消费者区分正在排队/提交与整批正式发布，保留第一错误。现有 recording 入口 `--sparse-publication-only` 通过，含中间 fence 不发布、最后 fence 放行、部分提交失败不误报；生产 D3D12 DLL 已重链。 | 不模拟实际 GPU Signal 失败，也不验证其后完整恢复或判定游戏缺几何的原因。 |
+| L4 弃置录制 | `a3444b7`，[原生设备正例](../../../vicebox/runner/build/dot_cleanup_fixture_20261209_0052/l4-verification/l4-twin-journal.log)：保留非最终 Release 的 journal，尚未 Close 的最后 Release 只清对应 native+generation；同一 native list 的合法 Close/Reset 后重新登记 copy。RTX 4070，1/1，无 Queue/Execute。 | 未修改 L5 的资源最后 owner 解绑，也未归因旧画面或挂起。 |
+| R8 部分纹理显式零 | `d034271`，[三层真实 GPU 读回](../../../vicebox/runner/build/dot_cleanup_fixture_20261209_0052/r8b-verification/r8-native-three-layer-readback.log)：仅同 backing、原映射和 CPU owner 且该子资源先前成功发布时允许零回传。RTX 4070 + XMem：真实 Decode→demand materialize 后，原 PFN/VA、同一 native/已更新 digest 的三层 mip0 读回 A 红→透明黑、B 保持绿、C 仍为 neutral。 | 不靠全局 dirty 破坏 GPU-owned/共享资源；重新检查映射后不持有锁跨原生 Execute，不宣称消除一切异步 remap。旧[只重新建 descriptor 的样本](../../../vicebox/runner/build/dot_cleanup_fixture_20261209_0052/r8-verification/r8-three-layer-readback.log)仍读红；该 cache 路径不触发刷新，既非同一 oracle 的修前对照，也未在此修复。定向用例静态链接真实生产对象，另重链同生产源码的 DLL；未拿游戏证明该路径。 |
+
+上述冻结测试均保持 FSR Off；未重跑游戏、未部署、未改游戏 shader。旧 clean archive 自身有 ScopedSubmit/测试对象 C2280，另有 C03 旧 API 导致 C2039，各以现有工作区的最窄 hunk 单独复现/解除，不在新修复提交里。室内闪烁与 `DEVICE_HUNG` 状态不变，二者因果仍未知。
+
+**只读排查新增，另列待办。**
+
+- C06 的 placed-buffer 快路需要依据录制时实际持有的 `selectivePhysicalLayout_`，不是提交时 backing tag + token；用同一合法映射上「仅登记/确实捕获/重新清空」的 CPU 元数据正例，拟修后再验。更独立的一条是 `MappedTextureReadbackHub` 对 UAV-only、有真实原生 UAV 布局的纹理也固定发出 COMMON↔COPY_SOURCE 的状态假设；LARP `copyback.rs` 按已知资源状态进出。先做不发命令的 state plan（UAV 正确进入/恢复；未知和 split 延后），再验证合法回读及后续 UAV 访问。这两条都不能凭旧 1×1 形状或窗口曝光归因。
+- 查询镜像的谓词寿命：`VTableResolveQueryDataX` 暂关再原地址重设会重新采样，而 [D3D12 SetPredication](https://learn.microsoft.com/en-us/windows/win32/direct3d12/predication) 在执行时锁存，后续对同一槽写入不更改已经锁存的值；旧 Off 遥测 `pred(set=0)`，未确认本局调用。独立保留合法查询及已锁存值，再验绘制和 CPU 回读。
+- 预算方面，常规 >8 MiB 的 `UmaCopyStagingPool::CreateOneShotStaging` 也属于已登记的 H04b 非池化漏账族，累计 staged bytes 不是 live lease。另比较 GPU-optimal buffer：计划在统一 L1 target 容纳时留 L1，lazy materialize 却走普通 80% 门槛；用正常小资源核实两种策略和 target 真满回退，不用游戏样本猜测触发或收益。
+- Present 另见两项静态颜色合同：`RGB_STUDIO_G22_NONE_P709` 的 encoded 16/235 转 full 应为 0/255，当前未单独分类；FP16 HDR scRGB 直拷会保留合法负色分量，合成路径提前 `max(x,0)`，零 alpha 覆盖层可能改变底图。见 [DXGI 色域与范围](https://learn.microsoft.com/en-us/windows/win32/api/dxgicommon/ne-dxgicommon-dxgi_color_space_type)、[Advanced Color](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range)。各做两像素或小色块的同编码直拷/合成对照，不与室内 full-range Off 闪烁合并。
+- 原生专项 PassProbe 当前过滤小于 320×180、非 depth 多层/3D 及部分格式；简单多加 pass hash 不能捕获 1×1 曝光、真实 3D GI 或 packed HDR。先增加严格的小 footprint 与合法格式解码，未知数据继续标未知。PSO 缓存另查最终 static sampler ordinal：Box 先按各 pack 排序，与 LARP `3a4c0c7` 从实际位置派生 key 不同；用 `[B]` 和 `[A,B]` 同 shader 的 key/slot 对照，未证明本机像素错误或本局命中。
 
 ## 2. 正确性任务（先于激进性能改动）
 
