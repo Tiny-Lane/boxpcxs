@@ -2062,6 +2062,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 uint32_t keepAliveDedupGen = 0u;
                 size_t keepAliveDedupUsed = 0u;
                 bool keepAliveDedupActive = false;
+                std::vector<KeepAliveDedupSlot> transientDedup;
+                uint32_t transientDedupGen = 0u;
+                size_t transientDedupUsed = 0u;
+                bool transientDedupActive = false;
                 std::vector<pc_compat::ScarlettTimestampReadback*> timestamps;
                 std::vector<pc_compat::DeferredCompletionWrite> deferredCompletionWrites;
                 std::vector<pc_compat::PlacedBufferReadback> placedBufferReadbacks;
@@ -2071,91 +2075,100 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 {
                     keepAliveDedupActive = false;
                     keepAliveDedupUsed = 0u;
+                    transientDedupActive = false;
+                    transientDedupUsed = 0u;
                 }
-                void ActivateKeepAliveDedupTable()
+                static size_t DedupHash(const IUnknown* ptr) noexcept
                 {
-                    if (keepAliveDedup.size() < 256u) {
-                        keepAliveDedup.assign(256u, KeepAliveDedupSlot{});
-                        keepAliveDedupGen = 1u;
-                    } else if (++keepAliveDedupGen == 0u) {
-                        for (auto& s : keepAliveDedup) {
+                    uintptr_t v = reinterpret_cast<uintptr_t>(ptr) >> 4u;
+                    v = (v ^ (v >> 30u)) * uintptr_t{0xBF58476D1CE4E5B9ull};
+                    v ^= v >> 27u;
+                    return static_cast<size_t>(v);
+                }
+                static void ActivateDedupTable(std::vector<IUnknown*>& vec,
+                    std::vector<KeepAliveDedupSlot>& slots, uint32_t& gen,
+                    size_t& used, bool& active)
+                {
+                    if (slots.size() < 256u) {
+                        slots.assign(256u, KeepAliveDedupSlot{});
+                        gen = 1u;
+                    } else if (++gen == 0u) {
+                        for (auto& s : slots) {
                             s.gen = 0u;
                         }
-                        keepAliveDedupGen = 1u;
+                        gen = 1u;
                     }
-                    keepAliveDedupUsed = 0u;
-                    keepAliveDedupActive = true;
-                    const size_t mask = keepAliveDedup.size() - 1u;
-                    for (IUnknown* existing : keepAlive) {
+                    used = 0u;
+                    active = true;
+                    const size_t mask = slots.size() - 1u;
+                    for (IUnknown* existing : vec) {
                         if (!existing) {
                             continue;
                         }
-                        uintptr_t v = reinterpret_cast<uintptr_t>(existing) >> 4u;
-                        v = (v ^ (v >> 30u)) * uintptr_t{0xBF58476D1CE4E5B9ull};
-                        v ^= v >> 27u;
-                        size_t idx = static_cast<size_t>(v) & mask;
-                        while (keepAliveDedup[idx].gen == keepAliveDedupGen) {
+                        size_t idx = DedupHash(existing) & mask;
+                        while (slots[idx].gen == gen) {
                             idx = (idx + 1u) & mask;
                         }
-                        keepAliveDedup[idx] = KeepAliveDedupSlot{existing, keepAliveDedupGen};
-                        ++keepAliveDedupUsed;
+                        slots[idx] = KeepAliveDedupSlot{existing, gen};
+                        ++used;
                     }
                 }
-                void PushUniqueKeepAlive(IUnknown* ptr)
+                static void PushUniqueInto(std::vector<IUnknown*>& vec,
+                    std::vector<KeepAliveDedupSlot>& slots, uint32_t& gen,
+                    size_t& used, bool& active, IUnknown* ptr)
                 {
                     if (!ptr) {
                         return;
                     }
                     // Small-batch inline linear scan keeps hot ExecuteCommandListsX calls within
                     // 1-2 cache lines with zero hash computation and zero hash table touches.
-                    if (!keepAliveDedupActive) {
-                        for (IUnknown* existing : keepAlive) {
+                    if (!active) {
+                        for (IUnknown* existing : vec) {
                             if (existing == ptr) {
                                 return;
                             }
                         }
-                        if (keepAlive.size() < 16u) {
-                            keepAlive.push_back(ptr);
+                        if (vec.size() < 16u) {
+                            vec.push_back(ptr);
                             return;
                         }
-                        ActivateKeepAliveDedupTable();
+                        ActivateDedupTable(vec, slots, gen, used, active);
                     }
-                    if ((keepAliveDedupUsed + 1u) * 2u > keepAliveDedup.size()) {
-                        if (keepAliveDedup.size() < (size_t{1} << 20u)) {
-                            std::vector<KeepAliveDedupSlot> grown(keepAliveDedup.size() * 2u);
+                    if ((used + 1u) * 2u > slots.size()) {
+                        if (slots.size() < (size_t{1} << 20u)) {
+                            std::vector<KeepAliveDedupSlot> grown(slots.size() * 2u);
                             const size_t newMask = grown.size() - 1u;
-                            for (const auto& s : keepAliveDedup) {
-                                if (s.gen == keepAliveDedupGen) {
-                                    uintptr_t v = reinterpret_cast<uintptr_t>(s.ptr) >> 4u;
-                                    v = (v ^ (v >> 30u)) * uintptr_t{0xBF58476D1CE4E5B9ull};
-                                    v ^= v >> 27u;
-                                    size_t idx = static_cast<size_t>(v) & newMask;
-                                    while (grown[idx].gen == keepAliveDedupGen) {
+                            for (const auto& s : slots) {
+                                if (s.gen == gen) {
+                                    size_t idx = DedupHash(s.ptr) & newMask;
+                                    while (grown[idx].gen == gen) {
                                         idx = (idx + 1u) & newMask;
                                     }
                                     grown[idx] = s;
                                 }
                             }
-                            keepAliveDedup.swap(grown);
-                        } else if (keepAliveDedupUsed + 1u >= keepAliveDedup.size()) {
-                            keepAlive.push_back(ptr);
+                            slots.swap(grown);
+                        } else if (used + 1u >= slots.size()) {
+                            vec.push_back(ptr);
                             return;
                         }
                     }
-                    const size_t mask = keepAliveDedup.size() - 1u;
-                    uintptr_t v = reinterpret_cast<uintptr_t>(ptr) >> 4u;
-                    v = (v ^ (v >> 30u)) * uintptr_t{0xBF58476D1CE4E5B9ull};
-                    v ^= v >> 27u;
-                    size_t idx = static_cast<size_t>(v) & mask;
-                    while (keepAliveDedup[idx].gen == keepAliveDedupGen) {
-                        if (keepAliveDedup[idx].ptr == ptr) {
+                    const size_t mask = slots.size() - 1u;
+                    size_t idx = DedupHash(ptr) & mask;
+                    while (slots[idx].gen == gen) {
+                        if (slots[idx].ptr == ptr) {
                             return;
                         }
                         idx = (idx + 1u) & mask;
                     }
-                    keepAliveDedup[idx] = KeepAliveDedupSlot{ptr, keepAliveDedupGen};
-                    ++keepAliveDedupUsed;
-                    keepAlive.push_back(ptr);
+                    slots[idx] = KeepAliveDedupSlot{ptr, gen};
+                    ++used;
+                    vec.push_back(ptr);
+                }
+                void PushUniqueKeepAlive(IUnknown* ptr)
+                {
+                    PushUniqueInto(keepAlive, keepAliveDedup, keepAliveDedupGen,
+                        keepAliveDedupUsed, keepAliveDedupActive, ptr);
                 }
                 void FlushTempAppend()
                 {
@@ -2166,17 +2179,14 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 void PushUniqueTransientLease(IUnknown* ptr)
                 {
-                    if (!ptr) {
-                        return;
-                    }
-                    if (transientLeases.size() < 32u) {
-                        for (IUnknown* existing : transientLeases) {
-                            if (existing == ptr) {
-                                return;
-                            }
-                        }
-                    }
-                    transientLeases.push_back(ptr);
+                    // The caller only passes leases from a list whose
+                    // dynamicTableLeasesGeneration matches its recordingGeneration,
+                    // and every lease stays alive in its list during collection, so
+                    // the lease pointer alone identifies this immutable snapshot.
+                    // Reuse the keepAlive dedup implementation so the same identity
+                    // is retained once regardless of how often binding hits appended it.
+                    PushUniqueInto(transientLeases, transientDedup, transientDedupGen,
+                        transientDedupUsed, transientDedupActive, ptr);
                 }
                 void RetainRecordingObjects(ScarlettCommandList& list)
                 {
@@ -2249,6 +2259,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         keepAliveDedupUsed = 0u;
                     }
                     keepAliveDedupActive = false;
+                    if (transientDedup.capacity() > 16384u) {
+                        std::vector<KeepAliveDedupSlot>{}.swap(transientDedup);
+                        transientDedupGen = 0u;
+                        transientDedupUsed = 0u;
+                    }
+                    transientDedupActive = false;
                     resetVec(timestamps, 256u);
                     resetVec(deferredCompletionWrites, 512u);
                     resetVec(placedBufferReadbacks, 64u);
@@ -2469,9 +2485,30 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     allListDevicesValidated = false;
                 }
                 const UINT64 recGen = list->recordingGeneration;
-                if (list->dynamicTableLeasesGeneration == recGen &&
-                    std::any_of(list->dynamicTableLeases.begin(), list->dynamicTableLeases.end(),
-                        [](const auto& table) noexcept { return table && table->HasRetiredUmaBacking(); })) {
+                bool hasRetiredUmaBacking = false;
+                if (list->dynamicTableLeasesGeneration == recGen) {
+                    for (size_t leaseIdx = 0u; leaseIdx < list->dynamicTableLeases.size(); ++leaseIdx) {
+                        const auto& table = list->dynamicTableLeases[leaseIdx];
+                        if (!table) {
+                            continue;
+                        }
+                        bool seenLease = false;
+                        for (size_t prevIdx = 0u; prevIdx < leaseIdx; ++prevIdx) {
+                            if (list->dynamicTableLeases[prevIdx].Get() == table.Get()) {
+                                seenLease = true;
+                                break;
+                            }
+                        }
+                        if (seenLease) {
+                            continue;
+                        }
+                        if (table->HasRetiredUmaBacking()) {
+                            hasRetiredUmaBacking = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasRetiredUmaBacking) {
                     // The recorded table may still be in flight on another queue. Do not
                     // overwrite its descriptor bytes, or replay them against recycled storage.
                     result = HRESULT_FROM_WIN32(ERROR_RETRY);
@@ -2657,8 +2694,17 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                 }
                 if (list->dynamicTableLeasesGeneration == recGen && !list->dynamicTableLeases.empty()) {
-                    for (const auto& table : list->dynamicTableLeases) {
+                    for (size_t leaseIdx = 0u; leaseIdx < list->dynamicTableLeases.size(); ++leaseIdx) {
+                        const auto& table = list->dynamicTableLeases[leaseIdx];
                         if (!table) continue;
+                        bool seenLease = false;
+                        for (size_t prevIdx = 0u; prevIdx < leaseIdx; ++prevIdx) {
+                            if (list->dynamicTableLeases[prevIdx].Get() == table.Get()) {
+                                seenLease = true;
+                                break;
+                            }
+                        }
+                        if (seenLease) continue;
                         // C06: Never silently drop incomplete UAV scan / unresolved UAV
                         // writer diagnostics recorded on a submitted descriptor table lease.
                         // Check FirstUnresolvedUavPublication() strictly (HasUnresolvedSlot()

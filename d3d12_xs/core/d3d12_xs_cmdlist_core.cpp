@@ -1365,8 +1365,21 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             self->computeRecording.AppendSubmissionObjects(objects);
             AppendRecordedSideSubmissionObjects(self, objects);
             if (self->dynamicTableLeasesGeneration == self->recordingGeneration) {
-                for (const auto& table : self->dynamicTableLeases) {
-                    if (table) table->AppendRetainedResources(objects);
+                for (size_t leaseIdx = 0u; leaseIdx < self->dynamicTableLeases.size(); ++leaseIdx) {
+                    const auto& table = self->dynamicTableLeases[leaseIdx];
+                    if (!table) {
+                        continue;
+                    }
+                    bool seenLease = false;
+                    for (size_t prevIdx = 0u; prevIdx < leaseIdx; ++prevIdx) {
+                        if (self->dynamicTableLeases[prevIdx].Get() == table.Get()) {
+                            seenLease = true;
+                            break;
+                        }
+                    }
+                    if (!seenLease) {
+                        table->AppendRetainedResources(objects);
+                    }
                 }
             }
             AppendWritableBufferBackingLayouts(objects, self->recordedJoinedLayouts, /*joinedOnly=*/true);
