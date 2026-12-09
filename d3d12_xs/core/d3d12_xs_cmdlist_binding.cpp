@@ -20,6 +20,7 @@
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_present_capture.h"
 #include "../scarlett_sync_diagnostics.h"
+#include "../../common/reserve_for_append.h"
 
 #include <bit>
 #include <cstdio>
@@ -1164,13 +1165,15 @@ bool TryRecordTranslatedComputeOptimized(
             ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease> lease;
             UINT resolvedCount = 0u;
 
-            // R116 continuation: try the descriptor-side fast reuse before
-            // scanning only when the complete span and the access range are
-            // already proven without guest bytes: a full-span request, exact
-            // shader access flags with no UAV/texture access, no half views,
-            // no dynamic or global-heap indexing, and a small mirrored table.
-            // An empty pre-scan span forces the descriptor bridge to re-read
-            // and revalidate the table itself; every other case scans first.
+            // R116 continuation: try reuse-only fast resolve before scanning
+            // only when the complete span and the access range are already
+            // proven without guest bytes: a full-span request, exact shader
+            // access flags with no UAV/texture access, no half views, no
+            // dynamic or global-heap indexing, and a small mirrored table.
+            // reuseOnly reuses an existing lease without materialization,
+            // staging, or allocation; only its DXGI_ERROR_NOT_FOUND miss
+            // falls through to the scan + full resolve below, and every
+            // other failure propagates without being downgraded to a miss.
             constexpr UINT kFastResolveMaxTableCount = 384u;
             const bool canTryFastResolve = !samplerTable && !slotHasHalfViews &&
                 halfViewRelSlots.empty() && reqFullSpan && tableCount != 0u &&
@@ -1179,6 +1182,7 @@ bool TryRecordTranslatedComputeOptimized(
                 descriptors->CpuCopyMirrorEnabled() && tableHasExactAccessFlags &&
                 !tableMayAccessUav && !tableMayAccessTextureSrv;
             bool fastResolved = false;
+            bool fastFailurePropagates = false;
             if (canTryFastResolve) {
                 const bool fastRequireCbvSnapshot = shaderMayReadCbv;
                 HRESULT fastHr = S_OK;
@@ -1188,7 +1192,7 @@ bool TryRecordTranslatedComputeOptimized(
                         *descriptors, titleHandle, tableCount,
                         (std::max)(1u, shaderSpanDescriptors), true, fastRequireCbvSnapshot,
                         {}, std::span<const UINT>{}, gpuHandle, visibleHeap, heapIdx, heapType,
-                        lease, resolvedCount, rawUavDwordMask, {});
+                        lease, resolvedCount, rawUavDwordMask, {}, true);
                 }
                 if (SUCCEEDED(fastHr) && visibleHeap && resolvedCount == tableCount &&
                     heapType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
@@ -1198,6 +1202,13 @@ bool TryRecordTranslatedComputeOptimized(
                     udTableResolveHr = fastHr;
                     cbvVerified = fastRequireCbvSnapshot;
                 } else {
+                    // A miss (including a successful reuse whose heap/span
+                    // does not satisfy this binding) falls through to the
+                    // scan + full resolve; real failures propagate.
+                    if (FAILED(fastHr) && fastHr != DXGI_ERROR_NOT_FOUND) {
+                        fastFailurePropagates = true;
+                        udTableResolveHr = fastHr;
+                    }
                     lease.Reset();
                     gpuHandle = {};
                     visibleHeap = nullptr;
@@ -1206,7 +1217,7 @@ bool TryRecordTranslatedComputeOptimized(
                     resolvedCount = 0u;
                 }
             }
-            if (!fastResolved) {
+            if (!fastResolved && !fastFailurePropagates) {
                 pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion scanVersionBefore{};
                 bool scanVersionCaptured = false;
                 if (!samplerTable && descriptors->CpuCopyMirrorEnabled()) {
@@ -2397,19 +2408,31 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
     const auto refresh = (tableRefreshCtx.resourceRegistry || self->descriptors)
         ? &RefreshComputeTableUmaBuffersTrampoline : nullptr;
     self->PrepareDynamicTableLeases();
-    const size_t nativeLeasesBefore = self->dynamicTableLeases.size();
+    // Reserve holding-vector capacity before recording so registering the
+    // bound leases after the dispatch cannot fail allocation afterwards.
+    try {
+        ReserveForAppend(self->dynamicTableLeases, Rec::kMaxRootTables);
+    } catch (...) {
+        return {Rec::DispatchOutcome::StrictRejected, E_OUTOFMEMORY, "oom-retain"};
+    }
+    std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> boundLeases;
     const auto report = self->computeRecording.TryRecordNativeDispatch(
-        self->dynamicTableLeases, self->desktop.Get(), self->descriptors.get(), activeHeaps,
+        boundLeases, self->desktop.Get(), self->descriptors.get(), activeHeaps,
         exec.groupsX, exec.groupsY, exec.groupsZ,
         resolve, &resolveCtx, resolveCtx.umaPool, refresh, &tableRefreshCtx,
         exec.dispatchFlags);
     const bool recorded = report.outcome == Rec::DispatchOutcome::RecordedNative;
     fallbackShadowSync.Finish(recorded);
     if (recorded) {
-        for (size_t li = nativeLeasesBefore; li < self->dynamicTableLeases.size(); ++li) {
+        for (auto& boundLease : boundLeases) {
+            const auto* const boundLeasePtr = boundLease.Get();
+            // Deferred GPU-write registration is per actual dispatch, not per
+            // newly held lease: rebinding an already-held lease still
+            // registers here, and the callee dedups by summary/generation.
             RecordListDeferredLeaseUavWrites(
                 tableRefreshCtx.device, self, self->bindingIdentity,
-                self->recordingGeneration, self->dynamicTableLeases[li].Get());
+                self->recordingGeneration, boundLeasePtr);
+            self->AppendDynamicTableLeaseUnique(std::move(boundLease));
         }
         TraceIndirectProducer(*self, activePso ? activePso->shaderHash.data() : nullptr,
             nativeWriters.data(), static_cast<UINT>(nativeWriters.size()), nullptr, 0u, true, false);

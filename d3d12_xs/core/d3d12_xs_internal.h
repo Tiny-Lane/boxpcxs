@@ -1011,6 +1011,10 @@ struct ScarlettDevice;
 // resets it to 1x1 on a DIRECT command list.
 void RestoreShadingRateAfterInternalBlit(ScarlettCommandList* list) noexcept;
 
+// Defined in translated_gfx.cpp; clears the current thread's graphics
+// root-VA stable cache so its strong references do not outlive list Reset.
+void ClearGraphicsRootVaStableCacheForDevice() noexcept;
+
 // Bounded, differential GPU-to-CPU publication for known slot-memory UAVs.
 // SIZE_MAX means that no safe backing was resolved or readback was unavailable.
 size_t BeginSmallSlotMemoryReadback(ScarlettCommandList* list, UINT64 titleAddress) noexcept;
@@ -1391,9 +1395,9 @@ struct ScarlettCommandList {
     std::vector<ID3D12Resource*> mappedTexReadbackWrites;
     UINT64 dynamicTableLeasesGeneration = 0ull;
     // Pointer-to-first-index map for large recordings. It is built lazily at
-    // the hash threshold and validated against the vector size on every
-    // unique append, so producers that still append directly are absorbed by
-    // a rebuild instead of leaving a stale index.
+    // the hash threshold and kept in sync by every lease mutation entry
+    // (Append/Rollback/Transfer/Detach/Prepare); the size check in Append
+    // catches a generation reset that bypassed those entries.
     std::unordered_map<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease*, UINT>
         dynamicTableLeaseIndex;
     bool dynamicTableLeaseIndexActive = false;
@@ -1478,15 +1482,10 @@ struct ScarlettCommandList {
                     if (const UINT existing = findLinear(); existing != UINT_MAX) {
                         return existing;
                     }
-                } else if (dynamicTableLeases.size() <= 512u) {
-                    // A same-size external rollback-plus-append can leave a
-                    // stale entry for a different pointer; recheck linearly
-                    // at this scale instead of trusting the miss.
-                    if (const UINT existing = findLinear(); existing != UINT_MAX) {
-                        ClearDynamicTableLeaseIndex();
-                        return existing;
-                    }
                 }
+                // A hash miss is trusted: Append/Rollback/Transfer/Detach/
+                // Prepare are the only mutation entries and each keeps the
+                // index in sync with the vector.
             }
         }
         if (dynamicTableLeases.size() >= UINT_MAX) {

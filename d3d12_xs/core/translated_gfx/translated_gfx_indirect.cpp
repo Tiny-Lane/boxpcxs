@@ -1785,7 +1785,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 RestoreTextureStates();
                 if (chunkRecordBase == 0ull) {
                     boundDescriptorHeaps.resize(retainMark.heapsBefore);
-                    dynamicTableLeases.resize(retainMark.leasesBefore);
+                    RollbackDynamicTableLeases(retainMark.leasesBefore);
                 }
                 TraceResult(*this, synthCmd, TraceKind::Bridge, reason ? reason : "skip=indirect-bridge-rejected",
                             resolvers.lastTitleHandle, resolvers.lastTitleVa);

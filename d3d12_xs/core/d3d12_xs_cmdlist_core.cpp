@@ -1364,22 +1364,17 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             self->computeRecording.AppendSubmissionObjects(objects);
             AppendRecordedSideSubmissionObjects(self, objects);
             if (self->dynamicTableLeasesGeneration == self->recordingGeneration) {
-                // Cold-path dedup retained until every producer uses
-                // AppendDynamicTableLeaseUnique; producers outside this
-                // migration may still repeat a lease pointer in the vector.
-                for (size_t leaseIdx = 0u; leaseIdx < self->dynamicTableLeases.size(); ++leaseIdx) {
-                    const auto& table = self->dynamicTableLeases[leaseIdx];
+                // Producers hold each lease uniquely; keep this cold-path
+                // first-occurrence dedup so a snapshot never appends the
+                // same lease's retained resources twice.
+                std::unordered_set<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease*>
+                    seenLeases;
+                seenLeases.reserve(self->dynamicTableLeases.size());
+                for (const auto& table : self->dynamicTableLeases) {
                     if (!table) {
                         continue;
                     }
-                    bool seenLease = false;
-                    for (size_t prevIdx = 0u; prevIdx < leaseIdx; ++prevIdx) {
-                        if (self->dynamicTableLeases[prevIdx].Get() == table.Get()) {
-                            seenLease = true;
-                            break;
-                        }
-                    }
-                    if (!seenLease) {
+                    if (seenLeases.insert(table.Get()).second) {
                         table->AppendRetainedResources(objects);
                     }
                 }
@@ -1935,6 +1930,9 @@ HRESULT ResetCommandListWithInitialState(
     // so lists reused for copy/barrier/UI passes never carry stale leases forward
     // into Close() or ExecuteCommandLists() keep-alive retention.
     self->PrepareDynamicTableLeases();
+    // Clear this thread's graphics root-VA stable cache at the Reset boundary
+    // so its strong references cannot outlive the retired recording.
+    ClearGraphicsRootVaStableCacheForDevice();
     self->recentOpTotal = 0u;
     if (self->lastPipelineWasCompute) {
         self->lastPipelineWasCompute = false;

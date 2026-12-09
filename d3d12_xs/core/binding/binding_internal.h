@@ -26,6 +26,8 @@ inline binding_common::BindingCacheVersion CaptureBindingCacheVersion(
         list.cpuCopyMutationEpoch, list.recordingGeneration};
 }
 
+// reuseOnly=true permits reusing an existing lease only: no materialization,
+// staging, or new allocation, and a miss returns DXGI_ERROR_NOT_FOUND.
 HRESULT ResolveTranslatedTable(
     const ScarlettDescriptorBridge& bridge, UINT64 titleHandle, UINT requestedCount,
     UINT minimumCount, bool requireFullSpan, bool cbvSnapshot,
@@ -34,7 +36,8 @@ HRESULT ResolveTranslatedTable(
     D3D12_DESCRIPTOR_HEAP_TYPE& type,
     ComPtr<ScarlettDescriptorBridge::DynamicTableLease>& lease, UINT& resolvedCount,
     uint8_t rawUavDwordMask = 0u,
-    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {}) noexcept;
+    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {},
+    bool reuseOnly = false) noexcept;
 
 struct BoundDescriptorHeaps {
     ID3D12DescriptorHeap* view = nullptr;

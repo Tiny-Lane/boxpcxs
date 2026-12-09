@@ -514,8 +514,12 @@ void ComputeCommandRecording::StageRootUav(UINT rootParamIndex, UINT64 titleVa) 
 }
 
 
+// outBoundLeases is a caller-owned temporary for this dispatch only: leases
+// actually bound by the recorded dispatch are appended there, and the caller
+// registers them into its holding vector. This function never mutates the
+// holding vector directly.
 ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNativeDispatch(
-    std::vector<Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>>& recordingLeases,
+    std::vector<Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>>& outBoundLeases,
     ID3D12GraphicsCommandList* desktop,
     const ScarlettDescriptorBridge* descriptors,
     std::span<ID3D12DescriptorHeap* const> activeDesktopHeaps,
@@ -869,7 +873,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
     }
     if (pendingTableLeaseCount > 0u) {
         try {
-            ReserveForAppend(recordingLeases, pendingTableLeaseCount);
+            ReserveForAppend(outBoundLeases, pendingTableLeaseCount);
         } catch (const std::bad_alloc&) {
             counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
             return {DispatchOutcome::StrictRejected, E_OUTOFMEMORY, "oom-retain"};
@@ -992,9 +996,10 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
         flushPreBarriers();
     }
 
+    // Only leases bound by the dispatch recorded below reach the caller.
     for (UINT i = 0u; i < paramCount; ++i) {
         if (pendingTableLeases[i]) {
-            recordingLeases.push_back(std::move(pendingTableLeases[i]));
+            outBoundLeases.push_back(std::move(pendingTableLeases[i]));
         }
     }
 
