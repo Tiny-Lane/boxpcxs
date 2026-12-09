@@ -1212,6 +1212,96 @@ HRESULT UmaTextureAheadUploader::QueueGpuWait(
         /*strictDeviceMismatch=*/(targetFenceValue != 0ull));
 }
 
+HRESULT UmaTextureAheadUploader::QueueGpuWaitFiltered(
+    ID3D12CommandQueue* consumerQueue,
+    const pc_compat::uma_upload::ConsumerResourceWaitFilter* filter) noexcept
+{
+    if (!consumerQueue) {
+        return E_POINTER;
+    }
+    const UINT64 submittedNow = lastSubmittedFence_.load(std::memory_order_acquire);
+    if (submittedNow == 0ull) return S_OK;
+    if (lastCompletedFence_.load(std::memory_order_acquire) >= submittedNow) return S_OK;
+
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> ownQueue;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 tail = 0ull;
+    UINT64 completed = 0ull;
+    UINT64 needed = 0ull;
+    bool failClosed = false;
+    std::array<ComPtr<ID3D12Resource>, 8u> matched{};
+    size_t matchedCount = 0u;
+    {
+        std::lock_guard<std::mutex> lock(ringMutex_);
+        if (!IsReady() || !fence_ || !queue_) return S_FALSE;
+        if (consumerQueue == queue_.Get()) return S_OK;
+        tail = lastSubmittedFence_.load(std::memory_order_acquire);
+        if (tail == 0ull) return S_OK;
+        completed = fence_->GetCompletedValue();
+        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (completed >= tail) {
+            UINT64 prev = lastCompletedFence_.load(std::memory_order_relaxed);
+            while (prev < completed &&
+                   !lastCompletedFence_.compare_exchange_weak(
+                       prev, completed, std::memory_order_release, std::memory_order_relaxed)) {}
+            return S_OK;
+        }
+        device = device_;
+        ownQueue = queue_;
+        fence = fence_;
+        if (!filter || !filter->CanNarrowToResources()) {
+            failClosed = true;
+            needed = tail;
+        } else {
+            for (const auto& slot : ring_) {
+                if (!slot.inFlight || slot.fenceValue <= completed) continue;
+                if (!slot.allDestinationsTracked || slot.signalFailed) {
+                    failClosed = true;
+                    needed = tail;
+                    break;
+                }
+                for (const auto& res : slot.retainedResources) {
+                    if (filter->Contains(res.Get())) {
+                        needed = (std::max)(needed, slot.fenceValue);
+                        bool already = false;
+                        for (size_t i = 0u; i < matchedCount; ++i) {
+                            if (matched[i].Get() == res.Get()) {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if (!already && matchedCount < matched.size()) {
+                            matched[matchedCount++] = res;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    auto& waitReg = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+    if (failClosed || needed >= tail) {
+        waitReg.NoteTailFallbackWait();
+        needed = tail;
+    } else if (needed == 0ull) {
+        waitReg.NoteNarrowedDisjointSkip(tail > completed ? (tail - completed) : 0ull);
+        return S_OK;
+    } else {
+        waitReg.NoteNarrowedSubTailWait(tail - needed);
+    }
+
+    const HRESULT hr = waitReg.QueueGpuWaitOnce(
+        consumerQueue, fence.Get(), needed, device.Get(), ownQueue.Get(),
+        /*strictDeviceMismatch=*/false);
+    if (SUCCEEDED(hr) && needed > completed) {
+        for (size_t i = 0u; i < matchedCount; ++i) {
+            waitReg.NoteProvenWaitedResource(matched[i].Get());
+        }
+    }
+    return hr;
+}
+
 HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
     std::span<const CopyJob> jobs,
     CompletionCallback completionCallback,
@@ -1219,6 +1309,147 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
     std::vector<HRESULT>* outJobResults,
     bool* outDependencyWaitFailed) noexcept
 {
+    if (outFenceValue) *outFenceValue = 0ull;
+    if (outJobResults) outJobResults->clear();
+    if (outDependencyWaitFailed) *outDependencyWaitFailed = false;
+    if (!IsReady() || jobs.empty()) {
+        return E_UNEXPECTED;
+    }
+
+    auto& waitReg = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+    if (jobs.size() > 1u && waitReg.HasProvenWaitedResources()) {
+        size_t markedCount = 0u;
+        bool contiguousPrefix = true;
+        bool seenUnmarked = false;
+        for (size_t j = 0u; j < jobs.size(); ++j) {
+            const bool isMarked = waitReg.IsProvenWaitedResource(jobs[j].destTexture);
+            if (isMarked) {
+                ++markedCount;
+                if (seenUnmarked) contiguousPrefix = false;
+            } else {
+                seenUnmarked = true;
+            }
+        }
+        if (markedCount > 0u && markedCount < jobs.size()) {
+            std::vector<CopyJob> reorderedJobs;
+            std::vector<size_t> origIndices;
+            std::span<const CopyJob> prefixSpan;
+            std::span<const CopyJob> suffixSpan;
+            bool usedReordered = false;
+            if (contiguousPrefix) {
+                prefixSpan = jobs.subspan(0u, markedCount);
+                suffixSpan = jobs.subspan(markedCount);
+            } else {
+                try {
+                    reorderedJobs.reserve(jobs.size());
+                    origIndices.reserve(jobs.size());
+                    for (size_t j = 0u; j < jobs.size(); ++j) {
+                        if (waitReg.IsProvenWaitedResource(jobs[j].destTexture)) {
+                            reorderedJobs.push_back(jobs[j]);
+                            origIndices.push_back(j);
+                        }
+                    }
+                    for (size_t j = 0u; j < jobs.size(); ++j) {
+                        if (!waitReg.IsProvenWaitedResource(jobs[j].destTexture)) {
+                            reorderedJobs.push_back(jobs[j]);
+                            origIndices.push_back(j);
+                        }
+                    }
+                    prefixSpan = std::span<const CopyJob>(reorderedJobs.data(), markedCount);
+                    suffixSpan = std::span<const CopyJob>(
+                        reorderedJobs.data() + markedCount, jobs.size() - markedCount);
+                    usedReordered = true;
+                } catch (...) {
+                    usedReordered = false;
+                }
+            }
+            if (contiguousPrefix || usedReordered) {
+                UINT64 prefixFence = 0ull;
+                std::vector<HRESULT> prefixHrs;
+                size_t prefixSucceeded = 0u;
+                const HRESULT prefixHr = SubmitCopyBatchSingle(
+                    prefixSpan,
+                    {},
+                    &prefixFence,
+                    outJobResults ? &prefixHrs : nullptr,
+                    outDependencyWaitFailed,
+                    &prefixSucceeded);
+                if (FAILED(prefixHr)) {
+                    if (outFenceValue) *outFenceValue = prefixFence;
+                    if (outJobResults) {
+                        try {
+                            outJobResults->assign(jobs.size(), prefixHr);
+                            for (size_t k = 0u; k < prefixHrs.size() && k < markedCount; ++k) {
+                                const size_t dstIdx = usedReordered ? origIndices[k] : k;
+                                (*outJobResults)[dstIdx] = prefixHrs[k];
+                            }
+                        } catch (...) {
+                            outJobResults->clear();
+                        }
+                    }
+                    return prefixHr;
+                }
+                waitReg.NoteProvenWaitedPrefixSplit();
+                CompletionCallback suffixCb{};
+                if (completionCallback) {
+                    try {
+                        suffixCb = [cb = std::move(completionCallback), prefixSucceeded](
+                            const BatchCompletion& comp) {
+                            BatchCompletion combined = comp;
+                            combined.succeededJobs += prefixSucceeded;
+                            cb(combined);
+                        };
+                    } catch (...) {
+                        suffixCb = std::move(completionCallback);
+                    }
+                }
+                UINT64 suffixFence = 0ull;
+                std::vector<HRESULT> suffixHrs;
+                const HRESULT suffixHr = SubmitCopyBatchSingle(
+                    suffixSpan,
+                    std::move(suffixCb),
+                    &suffixFence,
+                    outJobResults ? &suffixHrs : nullptr,
+                    outDependencyWaitFailed,
+                    nullptr);
+                if (outFenceValue) {
+                    *outFenceValue = (suffixFence != 0ull) ? suffixFence : prefixFence;
+                }
+                if (outJobResults) {
+                    try {
+                        outJobResults->assign(jobs.size(), FAILED(suffixHr) ? suffixHr : E_FAIL);
+                        for (size_t k = 0u; k < prefixHrs.size() && k < markedCount; ++k) {
+                            const size_t dstIdx = usedReordered ? origIndices[k] : k;
+                            (*outJobResults)[dstIdx] = prefixHrs[k];
+                        }
+                        for (size_t k = 0u; k < suffixHrs.size() && (markedCount + k) < jobs.size(); ++k) {
+                            const size_t dstIdx = usedReordered ? origIndices[markedCount + k] : (markedCount + k);
+                            (*outJobResults)[dstIdx] = suffixHrs[k];
+                        }
+                    } catch (...) {
+                        outJobResults->clear();
+                    }
+                }
+                return suffixHr;
+            }
+        }
+    }
+
+    return SubmitCopyBatchSingle(
+        jobs, std::move(completionCallback), outFenceValue, outJobResults, outDependencyWaitFailed, nullptr);
+}
+
+HRESULT UmaTextureAheadUploader::SubmitCopyBatchSingle(
+    std::span<const CopyJob> jobs,
+    CompletionCallback completionCallback,
+    UINT64* outFenceValue,
+    std::vector<HRESULT>* outJobResults,
+    bool* outDependencyWaitFailed,
+    size_t* outSucceededCount) noexcept
+{
+    if (outSucceededCount) {
+        *outSucceededCount = 0u;
+    }
     if (outFenceValue) {
         *outFenceValue = 0ull;
     }
@@ -1321,6 +1552,8 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
 
     slot.retainedResources.clear();
     slot.retainedChunks.clear();
+    slot.allDestinationsTracked = true;
+    slot.signalFailed = false;
     std::vector<HRESULT> jobHrs;
     try {
         slot.retainedResources.reserve(jobs.size());
@@ -1350,6 +1583,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
             try {
                 slot.retainedResources.emplace_back(jobs[j].destTexture);
             } catch (...) {
+                slot.allDestinationsTracked = false;
                 if (outJobResults) jobHrs[j] = E_OUTOFMEMORY;
                 continue;
             }
@@ -1408,6 +1642,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
             slot.succeededJobs = succeeded;
             slot.inFlight = true;
             slot.recording = false;
+            slot.signalFailed = true;
             if (outJobResults) {
                 *outJobResults = std::move(jobHrs);
             }
@@ -1427,6 +1662,9 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
     ringCv_.notify_all();
     if (outFenceValue) {
         *outFenceValue = targetFence;
+    }
+    if (outSucceededCount) {
+        *outSucceededCount = succeeded;
     }
     return S_OK;
 }
@@ -1541,6 +1779,8 @@ void UmaTextureAheadUploader::CollectCompletedLocked(
             s.succeededJobs = 0u;
             s.fenceValue = 0ull;
             s.inFlight = false;
+            s.allDestinationsTracked = true;
+            s.signalFailed = false;
         }
     }
     if (outCallbacks.count > 1u) {
@@ -2514,6 +2754,23 @@ HRESULT TranslatedWaitPendingOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
         });
 }
 
+HRESULT TranslatedWaitPendingFilteredOnQueue(
+    ID3D12CommandQueue* consumerQueue,
+    const pc_compat::uma_upload::ConsumerResourceWaitFilter* filter) noexcept
+{
+    if (!consumerQueue) {
+        return S_OK;
+    }
+    return TranslatedAsyncUploadManager::Instance().VisitActive(
+        [&](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
+            if (det) {
+                const HRESULT hr = det->QueueGpuWaitFiltered(consumerQueue, filter);
+                if (FAILED(hr)) return hr;
+            }
+            return copy ? copy->QueueGpuWaitFiltered(consumerQueue, filter) : S_OK;
+        });
+}
+
 void TranslatedPollCompleted(const pc_compat::ScarlettUmaUploader* owner) noexcept
 {
     static_cast<void>(owner);
@@ -2541,6 +2798,7 @@ void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept
     pc_compat::uma_upload::TranslatedAsyncUploadHooks hooks{};
     hooks.trySubmitAsyncTexture = &TranslatedTrySubmitAsyncTexture;
     hooks.waitPendingOnQueue = &TranslatedWaitPendingOnQueue;
+    hooks.waitPendingFilteredOnQueue = &TranslatedWaitPendingFilteredOnQueue;
     hooks.pollCompleted = &TranslatedPollCompleted;
     hooks.releaseForUploader = &TranslatedReleaseForUploader;
     hooks.invalidateSubresourceDedup = &InvalidateSubresourceDedupTexture;

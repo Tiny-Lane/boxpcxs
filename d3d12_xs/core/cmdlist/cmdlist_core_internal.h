@@ -511,6 +511,24 @@ inline HRESULT RetainTransferResourcesDedup(
     }
     return S_OK;
 }
+inline bool RetainTransferResourceDedup(
+    ScarlettCommandList& list,
+    ID3D12Resource* resource) noexcept
+{
+    return list.RetainTransferResource(resource);
+}
+inline HRESULT RetainTransferResourcesDedup(
+    ScarlettCommandList& list,
+    std::span<ID3D12Resource* const> resources) noexcept
+{
+    return list.RetainTransferResources(resources);
+}
+inline void RollbackTransferResources(
+    ScarlettCommandList& list,
+    std::size_t checkpoint) noexcept
+{
+    list.RollbackTransferResources(checkpoint);
+}
 struct BufferReadbackOptions {
     bool forceSmallDefault = false;
     bool predicatedCopy = false;

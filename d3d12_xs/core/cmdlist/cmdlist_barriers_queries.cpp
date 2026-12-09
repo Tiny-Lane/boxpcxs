@@ -124,7 +124,7 @@ BarrierTranslateStatus TranslateBarrierResourceFast(
             return BarrierTranslateStatus::Error;
         }
     }
-    if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+    if (!RetainTransferResourceDedup(*self, unwrapped)) {
         outHr = E_OUTOFMEMORY;
         return BarrierTranslateStatus::Error;
     }
@@ -930,9 +930,9 @@ __declspec(noinline) void ResourceBarrierSlowPath(
     const D3D12_RESOURCE_BARRIER* barriers,
     void* caller) noexcept
 {
-    const size_t beforeRetained = self->transferResources.size();
+    const size_t beforeRetained = self->CheckpointTransferResources();
     const auto rollback = [&](HRESULT hr) noexcept {
-        self->transferResources.resize(beforeRetained);
+        RollbackTransferResources(*self, beforeRetained);
         if (side) {
             side->ClearPerResetCaches();
         }
@@ -969,7 +969,7 @@ __declspec(noinline) void ResourceBarrierSlowPath(
 
     for (UINT i = 0u; i < numBarriers; ++i) {
         D3D12_RESOURCE_BARRIER barrier = barriers[i];
-        const size_t beforeItem = self->transferResources.size();
+        const size_t beforeItem = self->CheckpointTransferResources();
         HRESULT hr = E_INVALIDARG;
         BarrierTranslateStatus status = BarrierTranslateStatus::Error;
         switch (barrier.Type) {
@@ -1010,7 +1010,7 @@ __declspec(noinline) void ResourceBarrierSlowPath(
             return;
         }
         if (status == BarrierTranslateStatus::SkipLazy) {
-            self->transferResources.resize(beforeItem);
+            RollbackTransferResources(*self, beforeItem);
             continue;
         }
         InvalidateAliasSourceForBarrier(barrier);
@@ -2157,7 +2157,7 @@ void ClearUnorderedAccessViewImpl(
         fail(E_OUTOFMEMORY);
         return;
     }
-    if (!RetainTransferResourceDedup(self->transferResources, targetRes)) {
+    if (!RetainTransferResourceDedup(*self, targetRes)) {
         fail(E_OUTOFMEMORY);
         return;
     }
@@ -2216,7 +2216,7 @@ void ClearUnorderedAccessViewImpl(
     if (isShadow) {
         const bool canShadowSync = shadowEntry.sourceNativeResource != nullptr;
         if (canShadowSync) {
-            if (!RetainTransferResourceDedup(self->transferResources, shadowEntry.sourceNativeResource.Get())) {
+            if (!RetainTransferResourceDedup(*self, shadowEntry.sourceNativeResource.Get())) {
                 if (tempBoundHeaps) {
                     if (prevCount > 0u) {
                         self->desktop->SetDescriptorHeaps(prevCount, prevHeaps.data());
@@ -3096,7 +3096,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
         if (profP04) {
             bxComparisons += static_cast<size_t>(emittedTargetedUavCount);
         }
-        if (!RetainTransferResourceDedup(self->transferResources, res)) {
+        if (!RetainTransferResourceDedup(*self, res)) {
             return false;
         }
         retainedAnyTransfer = true;
@@ -3354,7 +3354,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                             listType != D3D12_COMMAND_LIST_TYPE_COPY) {
                             flushFallbackOrdering();
                             resetTargetedUavWindow();
-                            if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+                            if (!RetainTransferResourceDedup(*self, unwrapped)) {
                                 self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), E_OUTOFMEMORY, numBarrierGroups);
                                 return;
                             }
@@ -3393,7 +3393,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                                 flushFallbackOrdering();
                                 resetTargetedUavWindow();
                                 RestoreTrackedTexture(*self, unwrapped);
-                                if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+                                if (!RetainTransferResourceDedup(*self, unwrapped)) {
                                     self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), E_OUTOFMEMORY, numBarrierGroups);
                                     return;
                                 }
@@ -3561,7 +3561,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                                 !IsUploadOrReadbackHeapResource(unwrapped, side)) {
                                 flushFallbackOrdering();
                                 resetTargetedUavWindow();
-                                if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+                                if (!RetainTransferResourceDedup(*self, unwrapped)) {
                                     self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), E_OUTOFMEMORY, numBarrierGroups);
                                     return;
                                 }
@@ -3941,7 +3941,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
         }
         self->desktop->ResolveQueryData(
             nativeHeap.Get(), type, startIndex, effectiveNumQueries, stagingRb.Get(), stagingOffset);
-        if (!RetainTransferResourceDedup(self->transferResources, stagingRb.Get())) {
+        if (!RetainTransferResourceDedup(*self, stagingRb.Get())) {
             return false;
         }
         return true;
@@ -3963,7 +3963,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
             dstNative, nativeOffset);
         barrierCtx.Restore(self->desktop.Get());
         self->NotifyIndirectClampBarrierOrWrite(dstNative);
-        if (!RetainTransferResourceDedup(self->transferResources, dstNative)) {
+        if (!RetainTransferResourceDedup(*self, dstNative)) {
             rejectResolve(E_OUTOFMEMORY);
             return;
         }
@@ -3992,7 +3992,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
     // Stage through a READBACK slice (permanently COPY_DEST) and publish into title UMA RAM
     // on queue completion so CPU query reads never observe stale zeros.
     if (stageResolve(QueryResolveReadbackKind::UploadDestination)) {
-        if (!RetainTransferResourceDedup(self->transferResources, dstNative)) {
+        if (!RetainTransferResourceDedup(*self, dstNative)) {
             rejectResolve(E_OUTOFMEMORY);
         } else {
             g_queryPredCounters.resolveUploadStaged.fetch_add(1ull, std::memory_order_relaxed);
@@ -4136,7 +4136,7 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
         }
     }
 
-    if (!RetainTransferResourceDedup(self->transferResources, nativeBuf)) {
+    if (!RetainTransferResourceDedup(*self, nativeBuf)) {
         recordFailure(E_OUTOFMEMORY);
         return;
     }
@@ -4411,7 +4411,7 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
             curState == D3D12_RESOURCE_STATE_DEPTH_WRITE ||
             curState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
             FlushPendingBarriersIfAny(self);
-            if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+            if (!RetainTransferResourceDedup(*self, unwrapped)) {
                 self->RecordFailure("DiscardResourceX", 0x1B8, _ReturnAddress(), E_OUTOFMEMORY,
                                     TraceArgValue(pResource));
                 return;
@@ -4435,7 +4435,7 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
         return;
     }
     FlushPendingBarriersIfAny(self);
-    if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+    if (!RetainTransferResourceDedup(*self, unwrapped)) {
         self->RecordFailure("DiscardResourceX", 0x1B8, _ReturnAddress(), E_OUTOFMEMORY,
                             TraceArgValue(pResource));
         return;
@@ -4773,7 +4773,7 @@ HRESULT TransitionResourceForExternalPass(
         return E_INVALIDARG;
     }
 
-    if (!RetainTransferResourceDedup(list.transferResources, native)) {
+    if (!RetainTransferResourceDedup(list, native)) {
         return E_OUTOFMEMORY;
     }
     MarkListDirty(&list, kDirtyTransfers);

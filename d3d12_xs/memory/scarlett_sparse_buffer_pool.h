@@ -1687,6 +1687,203 @@ public:
         return false;
     }
 
+private:
+    // Filtered counterpart of the private FlushAndQueueGpuWait below;
+    // production access is through the friend SparseCopyQueueRegistry.
+    HRESULT FlushAndQueueGpuWaitFiltered(
+        ID3D12CommandQueue* consumerQueue,
+        const uma_upload::ConsumerResourceWaitFilter* filter) noexcept
+    {
+        if (!initialized_ || pool_core::IsProcessShuttingDown()) {
+            return S_OK;
+        }
+        auto& waitReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+        if (!filter || !filter->CanNarrowToResources()) {
+            bool hasPendingOrUncompleted = false;
+            {
+                SrwSharedGuard guard(stagingCopyLock_);
+                if (!initialized_) return S_OK;
+                UINT64 idleTarget = 0ull;
+                if (closing_) {
+                    hasPendingOrUncompleted = true;
+                } else if (publication_.TryReadIdleFence(idleTarget)) {
+                    if (idleTarget > 0ull && consumerQueue && consumerQueue != copyQueue_.Get() && copyFence_) {
+                        const UINT64 completed = copyFence_->GetCompletedValue();
+                        hasPendingOrUncompleted = (completed != UINT64_MAX && completed < idleTarget);
+                    }
+                } else {
+                    hasPendingOrUncompleted = true;
+                }
+            }
+            const HRESULT hr = FlushAndQueueGpuWait(consumerQueue);
+            if (hasPendingOrUncompleted) {
+                waitReg.NoteTailFallbackWait();
+            }
+            return hr;
+        }
+
+        // Fast shared-lock idle / already-completed check avoids exclusive lock
+        // acquisition on every consumer ExecuteCommandLists when no sparse ops are pending.
+        {
+            SrwSharedGuard guard(stagingCopyLock_);
+            UINT64 idleTarget = 0ull;
+            if (!initialized_) return S_OK;
+            if (!closing_ && publication_.TryReadIdleFence(idleTarget)) {
+                if (idleTarget == 0ull || !consumerQueue || consumerQueue == copyQueue_.Get() || !copyFence_) {
+                    return S_OK;
+                }
+                const UINT64 c = copyFence_->GetCompletedValue();
+                if (c == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+                if (c >= idleTarget) return S_OK;
+            }
+        }
+
+        Microsoft::WRL::ComPtr<ID3D12Fence> waitFence;
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> ownQueue;
+        ID3D12Device* dev = nullptr;
+        UINT64 neededFence = 0ull;
+        UINT64 signaledTail = 0ull;
+        UINT64 completed = 0ull;
+        bool failClosed = false;
+        bool hasUncompleted = false;
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 8u> matched{};
+        size_t matchedCount = 0u;
+        {
+            SrwExclusiveGuard stagingGuard(stagingCopyLock_);
+            if (!initialized_) return S_OK;
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            ReclaimCompletedLocked();
+            if (closing_ || FAILED(publication_.FailureLocked())) {
+                const HRESULT hr = SubmitBatchLocked();
+                const UINT64 tail = signaledFenceValue_.load(std::memory_order_relaxed);
+                if (FAILED(hr)) {
+                    waitReg.NoteTailFallbackWait();
+                    return hr;
+                }
+                if (tail > 0ull && copyFence_ && consumerQueue && consumerQueue != copyQueue_.Get()) {
+                    const UINT64 c = copyFence_->GetCompletedValue();
+                    if (c == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+                    if (c < tail) waitReg.NoteTailFallbackWait();
+                }
+                return QueueConsumerWaitLocked(consumerQueue, tail);
+            }
+
+            bool matchesPending = false;
+            for (const auto& op : pendingMaps_) {
+                if (!op.resource || filter->Contains(op.resource.Get())) {
+                    matchesPending = true;
+                    break;
+                }
+            }
+            if (!matchesPending) {
+                for (const auto& op : pendingUnmaps_) {
+                    if (!op.resource || filter->Contains(op.resource.Get())) {
+                        matchesPending = true;
+                        break;
+                    }
+                }
+            }
+            if (!matchesPending) {
+                for (const auto& cp : pendingCopies_) {
+                    if (!cp.dstResource || !cp.srcResource ||
+                        filter->Contains(cp.dstResource.Get()) ||
+                        filter->Contains(cp.srcResource.Get())) {
+                        matchesPending = true;
+                        break;
+                    }
+                }
+            }
+            if (!matchesPending) {
+                for (const auto& d : deferredUnmaps_) {
+                    if (uma_upload::AreConsumerQueueFencesCompleted(d.consumerFences) &&
+                        (!d.resource || filter->Contains(d.resource.Get()))) {
+                        matchesPending = true;
+                        break;
+                    }
+                }
+            }
+            if (matchesPending) {
+                const HRESULT hr = SubmitBatchLocked();
+                if (FAILED(hr)) {
+                    waitReg.NoteTailFallbackWait();
+                    return hr;
+                }
+            }
+
+            signaledTail = signaledFenceValue_.load(std::memory_order_acquire);
+            if (!copyFence_ || signaledTail == 0ull || !consumerQueue || consumerQueue == copyQueue_.Get()) {
+                return S_OK;
+            }
+            completed = copyFence_->GetCompletedValue();
+            if (completed == UINT64_MAX) {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
+            if (completed >= signaledTail) {
+                return S_OK;
+            }
+            hasUncompleted = true;
+            waitFence = copyFence_;
+            ownQueue = copyQueue_;
+            dev = device_;
+
+            UINT64 maxSlotFence = 0ull;
+            for (const auto& slot : cmdSlots_) {
+                if (slot.fenceValue == 0ull) continue;
+                maxSlotFence = (std::max)(maxSlotFence, slot.fenceValue);
+                if (slot.fenceValue <= completed) continue;
+                if (slot.keepAlive.empty()) {
+                    failClosed = true;
+                    neededFence = (std::max)(neededFence, slot.fenceValue);
+                    continue;
+                }
+                for (const auto& res : slot.keepAlive) {
+                    if (filter->Contains(res.Get())) {
+                        neededFence = (std::max)(neededFence, slot.fenceValue);
+                        bool already = false;
+                        for (size_t i = 0u; i < matchedCount; ++i) {
+                            if (matched[i].Get() == res.Get()) {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if (!already && matchedCount < matched.size()) {
+                            matched[matchedCount++] = res;
+                        }
+                    }
+                }
+            }
+            if (signaledTail > maxSlotFence) {
+                failClosed = true;
+                neededFence = signaledTail;
+            }
+        }
+
+        if (!hasUncompleted) {
+            return S_OK;
+        }
+        if (failClosed || neededFence >= signaledTail) {
+            waitReg.NoteTailFallbackWait();
+            neededFence = signaledTail;
+        } else if (neededFence == 0ull) {
+            waitReg.NoteNarrowedDisjointSkip(
+                signaledTail > completed ? (signaledTail - completed) : 0ull);
+            return S_OK;
+        } else {
+            waitReg.NoteNarrowedSubTailWait(signaledTail - neededFence);
+        }
+
+        const HRESULT waitHr = waitReg.QueueGpuWaitOnce(
+            consumerQueue, waitFence.Get(), neededFence, dev, ownQueue.Get());
+        const HRESULT retHr = (waitHr == S_FALSE) ? S_OK : waitHr;
+        if (waitHr == S_OK && neededFence > completed) {
+            for (size_t i = 0u; i < matchedCount; ++i) {
+                waitReg.NoteProvenWaitedResource(matched[i].Get());
+            }
+        }
+        return retHr;
+    }
+
+public:
     // Flushes any pending tile ops/copies (plus newly completed deferred idle unmaps)
     // and reclaims finished command slots.
     void PollAndFlushPending(bool trimIdleRing = false, bool forceTrimRing = false) noexcept
@@ -2663,12 +2860,34 @@ private:
         return S_OK;
     }
 
+    static HRESULT QueueGpuWaitFilteredStatic(
+        ID3D12CommandQueue* consumerQueue,
+        const uma_upload::ConsumerResourceWaitFilter* filter) noexcept
+    {
+        if (!consumerQueue || pool_core::IsProcessShuttingDown()) {
+            return S_OK;
+        }
+        auto& reg = Instance();
+        if (reg.queueCountAtomic_.load(std::memory_order_acquire) == 0u) {
+            return S_OK;
+        }
+        Microsoft::WRL::ComPtr<ID3D12Device> dev;
+        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) || !dev) {
+            return S_OK;
+        }
+        if (const auto q = reg.Find(dev.Get())) {
+            return q->FlushAndQueueGpuWaitFiltered(consumerQueue, filter);
+        }
+        return S_OK;
+    }
+
     void EnsureRegisteredWithWaitRegistry() noexcept
     {
         std::call_once(registerOnce_, []() noexcept {
             static_cast<void>(
                 uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().RegisterAuxiliaryQueueWait(
-                    &QueueGpuWaitStatic, uma_upload::kDomainGeometryBuffer));
+                    &QueueGpuWaitStatic, uma_upload::kDomainGeometryBuffer,
+                    &QueueGpuWaitFilteredStatic));
         });
     }
 

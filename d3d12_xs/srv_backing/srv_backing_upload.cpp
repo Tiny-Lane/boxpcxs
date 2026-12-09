@@ -1171,22 +1171,36 @@ struct NeutralGrayUploadCtx {
 
     // The fence, its value and its Signal result belong to one publication.
     // The consumer never takes the recording mutex, including for self-waits.
+    struct PublishedSlotInfo {
+        const ID3D12Resource* src = nullptr;
+        const ID3D12Resource* dst = nullptr;
+        UINT64 fenceVal = 0ull;
+    };
+
     mutable SRWLOCK publishLock = SRWLOCK_INIT;
     ID3D12Device* publishedDeviceRaw = nullptr;
     ID3D12CommandQueue* publishedQueueRaw = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Fence> publishedFence;
     UINT64 publishedTarget = 0ull;
     HRESULT publishedStatus = S_OK;
+    std::array<PublishedSlotInfo, kRingSlots> publishedSlots{};
     mutable std::atomic<bool> publishedPending{false};
 
     ~NeutralGrayUploadCtx() noexcept { (void)ResetLocked(/*abandon=*/true); }
 
-    HRESULT SignalTailLocked() noexcept
+    HRESULT SignalTailLocked(
+        size_t slotIdx = kRingSlots,
+        const ID3D12Resource* src = nullptr,
+        const ID3D12Resource* dst = nullptr,
+        UINT64 slotFenceVal = 0ull) noexcept
     {
         const HRESULT hr = SignalSrvBackingFence(queue.Get(), fence.Get(), fenceVal);
         if (SUCCEEDED(hr)) lastSignaledFenceVal = fenceVal;
         {
             ExclusiveSrwLockGuard g(publishLock);
+            if (slotIdx < kRingSlots) {
+                publishedSlots[slotIdx] = PublishedSlotInfo{src, dst, slotFenceVal};
+            }
             publishedTarget = fenceVal;
             publishedStatus = hr;
             publishedPending.store(true, std::memory_order_release);
@@ -1226,6 +1240,14 @@ struct NeutralGrayUploadCtx {
                 s.fenceVal = 0ull;
             }
         }
+        {
+            ExclusiveSrwLockGuard g(publishLock);
+            for (auto& ps : publishedSlots) {
+                if (ps.fenceVal != 0ull && ps.fenceVal <= completed) {
+                    ps = {};
+                }
+            }
+        }
     }
 
     void ClearPublishedLocked() noexcept
@@ -1238,6 +1260,7 @@ struct NeutralGrayUploadCtx {
             oldPublished = std::move(publishedFence);
             publishedTarget = 0ull;
             publishedStatus = S_OK;
+            publishedSlots.fill({});
             publishedPending.store(false, std::memory_order_release);
         }
         if (pool_core::IsProcessShuttingDown()) {
@@ -1386,7 +1409,7 @@ struct NeutralGrayUploadCtx {
         ID3D12CommandList* lists[] = {slot.cmdList.Get()};
         queue->ExecuteCommandLists(1u, lists);
         if (queued) *queued = true;
-        return SignalTailLocked();
+        return SignalTailLocked(chosen, src, dest, slot.fenceVal);
     }
 
     ID3D12Resource* GetOrCreatePatternStagingLocked(const std::byte pattern[16], UINT patternBytes) noexcept
@@ -1648,7 +1671,9 @@ struct NeutralGrayUploadCtx {
         return SubmitRecordedSlotLocked(chosen, srcTex, dstTex, queued);
     }
 
-    HRESULT QueueGpuWaitIfPending(ID3D12CommandQueue* consumerQueue) const noexcept
+    HRESULT QueueGpuWaitIfPending(
+        ID3D12CommandQueue* consumerQueue,
+        const uma_upload::ConsumerResourceWaitFilter* filter = nullptr) const noexcept
     {
         if (!consumerQueue || !publishedPending.load(std::memory_order_acquire)) return S_OK;
         Microsoft::WRL::ComPtr<ID3D12Device> producerDevice;
@@ -1656,6 +1681,7 @@ struct NeutralGrayUploadCtx {
         Microsoft::WRL::ComPtr<ID3D12Fence> producerFence;
         UINT64 target = 0ull;
         HRESULT signalHr = S_OK;
+        std::array<PublishedSlotInfo, kRingSlots> slotsSnap{};
         {
             SharedSrwLockGuard g(publishLock);
             if (!publishedPending.load(std::memory_order_relaxed) ||
@@ -1665,6 +1691,9 @@ struct NeutralGrayUploadCtx {
             producerFence = publishedFence;
             target = publishedTarget;
             signalHr = publishedStatus;
+            if (filter && filter->CanNarrowToResources()) {
+                slotsSnap = publishedSlots;
+            }
         }
         if (FAILED(signalHr)) {
             // Only the producer queue can order work behind an unmarked Execute.
@@ -1675,15 +1704,70 @@ struct NeutralGrayUploadCtx {
             const HRESULT match = CheckFenceDeviceIdentity(consumerDevice.Get(), producerDevice.Get());
             return match == S_OK ? signalHr : match;
         }
-        if (CheckFenceProgress(producerFence.Get(), target, producerDevice.Get()) == S_OK) {
+        const UINT64 completed = producerFence->GetCompletedValue();
+        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (completed >= target) {
             ExclusiveSrwLockGuard g(publishLock);
             if (publishedFence.Get() == producerFence.Get() && publishedTarget == target) {
                 publishedPending.store(false, std::memory_order_release);
             }
             return S_OK;
         }
-        return uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitOnce(
-            consumerQueue, producerFence.Get(), target, producerDevice.Get(), producerQueue.Get(), false);
+
+        auto& waitReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+        UINT64 waitTarget = target;
+        std::array<ID3D12Resource*, kRingSlots * 2u> matchedCallerOwned{};
+        size_t matchedCallerOwnedCount = 0u;
+        if (!filter || !filter->CanNarrowToResources()) {
+            waitReg.NoteTailFallbackWait();
+        } else {
+            UINT64 needed = 0ull;
+            UINT64 maxSlotFence = 0ull;
+            const auto noteMatched = [&](const ID3D12Resource* res) noexcept {
+                if (!res || !filter->callerHoldsStrongRefs) return;
+                auto* mut = const_cast<ID3D12Resource*>(res);
+                for (size_t i = 0u; i < matchedCallerOwnedCount; ++i) {
+                    if (matchedCallerOwned[i] == mut) return;
+                }
+                if (matchedCallerOwnedCount < matchedCallerOwned.size()) {
+                    matchedCallerOwned[matchedCallerOwnedCount++] = mut;
+                }
+            };
+            for (const auto& s : slotsSnap) {
+                if (s.fenceVal == 0ull) continue;
+                maxSlotFence = (std::max)(maxSlotFence, s.fenceVal);
+                if (s.fenceVal > completed) {
+                    const bool matchSrc = filter->Contains(s.src);
+                    const bool matchDst = filter->Contains(s.dst);
+                    if (matchSrc || matchDst) {
+                        needed = (std::max)(needed, s.fenceVal);
+                        if (matchSrc) noteMatched(s.src);
+                        if (matchDst) noteMatched(s.dst);
+                    }
+                }
+            }
+            if (target > maxSlotFence) {
+                waitReg.NoteTailFallbackWait();
+                waitTarget = target;
+            } else if (needed == 0ull) {
+                waitReg.NoteNarrowedDisjointSkip(target > completed ? (target - completed) : 0ull);
+                return S_OK;
+            } else if (needed < target) {
+                waitReg.NoteNarrowedSubTailWait(target - needed);
+                waitTarget = needed;
+            } else {
+                waitReg.NoteTailFallbackWait();
+                waitTarget = target;
+            }
+        }
+        const HRESULT waitHr = waitReg.QueueGpuWaitOnce(
+            consumerQueue, producerFence.Get(), waitTarget, producerDevice.Get(), producerQueue.Get(), false);
+        if (waitHr == S_OK && waitTarget > completed) {
+            for (size_t i = 0u; i < matchedCallerOwnedCount; ++i) {
+                waitReg.NoteProvenWaitedResource(matchedCallerOwned[i]);
+            }
+        }
+        return waitHr;
     }
 
     HRESULT WaitForIdleIfDevice(ID3D12Device* targetDevRaw, const IUnknown* targetDevIdentity) noexcept
@@ -1698,6 +1782,16 @@ struct NeutralGrayUploadCtx {
     }
 };
 
+class NeutralGrayUploaderPool;
+
+} // namespace
+
+HRESULT QueueNeutralGrayGpuWaitFiltered(
+    ID3D12CommandQueue* consumerQueue,
+    const uma_upload::ConsumerResourceWaitFilter* filter) noexcept;
+
+namespace {
+
 class NeutralGrayUploaderPool final {
 public:
     static NeutralGrayUploaderPool& Instance() noexcept
@@ -1711,7 +1805,8 @@ public:
         if (!owner || pool_core::IsProcessShuttingDown()) return nullptr;
         if (!waitHookRegistered_.load(std::memory_order_acquire)) {
             uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().RegisterAuxiliaryQueueWait(
-                &QueueNeutralGrayGpuWaitLatest, uma_upload::kDomainTexture);
+                &QueueNeutralGrayGpuWaitLatest, uma_upload::kDomainTexture,
+                &QueueNeutralGrayGpuWaitFiltered);
             EnsureReservedTileAsyncSubmitHook();
             waitHookRegistered_.store(true, std::memory_order_release);
         }
@@ -1735,6 +1830,16 @@ public:
         if (!consumerQueue || !g_neutralGrayAnySubmitted.load(std::memory_order_acquire)) return S_OK;
         return owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
             return ctx.QueueGpuWaitIfPending(consumerQueue);
+        });
+    }
+
+    HRESULT QueueGpuWaitFiltered(
+        ID3D12CommandQueue* consumerQueue,
+        const uma_upload::ConsumerResourceWaitFilter* filter) const noexcept
+    {
+        if (!consumerQueue || !g_neutralGrayAnySubmitted.load(std::memory_order_acquire)) return S_OK;
+        return owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
+            return ctx.QueueGpuWaitIfPending(consumerQueue, filter);
         });
     }
 
@@ -2030,6 +2135,13 @@ void ReleaseNeutralGrayUploaderForOwner(const void* ownerResolver) noexcept
 HRESULT QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcept
 {
     return NeutralGrayUploaderPool::Instance().QueueGpuWaitLatest(consumerQueue);
+}
+
+HRESULT QueueNeutralGrayGpuWaitFiltered(
+    ID3D12CommandQueue* consumerQueue,
+    const uma_upload::ConsumerResourceWaitFilter* filter) noexcept
+{
+    return NeutralGrayUploaderPool::Instance().QueueGpuWaitFiltered(consumerQueue, filter);
 }
 
 void EnsureReservedTileAsyncSubmitHook() noexcept

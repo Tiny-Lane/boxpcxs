@@ -992,7 +992,7 @@ void SwapAndReleaseClosedListLeases(
         if (*active && self && self->closed && self->recordingGeneration == generation) {
             self->DetachDynamicTableLeases(releasedLeases);
             releasedPrefixes.swap(self->recordingPrefixes);
-            releasedTransfers.swap(self->transferResources);
+            self->DetachTransferResources(releasedTransfers);
             releasedClearResources.swap(self->clearResources);
             self->computeRecording.DetachRetainedObjects(releasedComputeObjects);
             self->vertexBufferStaging.DetachRecycledChunks(releasedVbChunks);
@@ -1229,11 +1229,11 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 self->gbufferCaptureDsv.Get(), self->gbufferCaptureDsvView);
             if (self->gbufferCaptureLease) {
                 const bool retainedRt0 = !self->gbufferCaptureRt0.Get() ||
-                    RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureRt0.Get());
+                    RetainTransferResourceDedup(*self, self->gbufferCaptureRt0.Get());
                 const bool retainedRt1 = !self->gbufferCaptureRt1.Get() ||
-                    RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureRt1.Get());
+                    RetainTransferResourceDedup(*self, self->gbufferCaptureRt1.Get());
                 const bool retainedDsv = !self->gbufferCaptureDsv.Get() ||
-                    RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureDsv.Get());
+                    RetainTransferResourceDedup(*self, self->gbufferCaptureDsv.Get());
                 if (!retainedRt0 || !retainedRt1 || !retainedDsv) {
                     self->RecordFailure("Close", 0u, nullptr, E_OUTOFMEMORY);
                 }
@@ -1294,9 +1294,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                     try {
                         self->gbufferDrawBeforeLeases.push_back(std::move(probeLease));
                         const bool retainedRt0 =
-                            RetainTransferResourceDedup(self->transferResources, probeRt0);
+                            RetainTransferResourceDedup(*self, probeRt0);
                         const bool retainedDsv = !probeDsv ||
-                            RetainTransferResourceDedup(self->transferResources, probeDsv);
+                            RetainTransferResourceDedup(*self, probeDsv);
                         if (!retainedRt0 || !retainedDsv) {
                             self->RecordFailure("Close", 0u, nullptr, E_OUTOFMEMORY);
                         }
@@ -1959,9 +1959,16 @@ HRESULT ResetCommandListWithInitialState(
         if (!recordingRetired) self->scratchArenaBlocks.clear();
         else for (auto& blk : self->scratchArenaBlocks) blk.cursor = 0;
     }
-    if ((dirty & kDirtyTransfers) != 0u || !self->transferResources.empty()) {
-        ClearVectorCapped(self->transferResources, 32768u);
+    if ((dirty & kDirtyTransfers) != 0u ||
+        !self->transferResources.empty() ||
+        self->transferResourceIndexActive) {
+        self->ResetTransferResources(32768u);
+    } else {
+        self->transferResourcesGeneration = self->recordingGeneration;
     }
+    ClearVectorCapped(
+        self->nativeComputeBoundLeasesScratch,
+        pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables);
     if ((dirty & kDirtyIa) != 0u) {
         const bool vbStagingUsed =
             !self->vertexBufferStaging.uploads.empty() ||
@@ -2017,6 +2024,7 @@ HRESULT ResetCommandListWithInitialState(
     }
     self->ResetTranslatedGraphicsArguments();
     self->slotMemoryUsedInList = false;
+    self->hasUnleasedDirectViewTable = false;
     self->hasUnrestoredDefaultWrite = false;
     self->implicitTexReadStageMask = 0u;
     self->restoredAttachmentTargetHash = 0ull;
@@ -2367,6 +2375,11 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         for (const auto& block : self->scratchArenaBlocks)
             if (block.lifetime) objects.push_back(block.lifetime.Get());
         append(self->frameMarkerUploads);
+        // Copy transferResources into prefix->segmentObjects while keeping
+        // self->transferResources intact on self: the post-prefix segment can
+        // still reference prior retained resources without re-retaining them
+        // (e.g. side.predicationBuffer re-bound below and clearAttachments
+        // restored via RestoreDesktopGraphicsAndHeapsAfterInternalBlit).
         append(self->transferResources);
         prefix->boundDescriptorHeaps = self->boundDescriptorHeaps;
         append(self->clearResources);
@@ -2442,6 +2455,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefix->umaUploader = self->umaUploader;
         prefix->translatedPageDirectory = self->translatedPageDirectory;
         prefix->slotMemoryUsedInList = std::exchange(self->slotMemoryUsedInList, false);
+        prefix->hasUnleasedDirectViewTable = std::exchange(self->hasUnleasedDirectViewTable, false);
         prefix->hasUnrestoredDefaultWrite = std::exchange(self->hasUnrestoredDefaultWrite, false);
         prefix->implicitTexReadStageMask = std::exchange(self->implicitTexReadStageMask, uint8_t{0u});
         prefix->restoredAttachmentTargetHash = std::exchange(self->restoredAttachmentTargetHash, 0ull);

@@ -2094,22 +2094,8 @@ void SyncTranslatedTableUmaTextures(
 }
 
 bool RetainResource(ScarlettCommandList& list, ID3D12Resource* resource) noexcept
-try
 {
-    if (!resource) {
-        return false;
-    }
-    auto& retained = list.transferResources;
-    for (size_t i = 0u; i < retained.size(); ++i) {
-        if (retained[i].Get() == resource) {
-            return true;
-        }
-    }
-    retained.emplace_back(resource);
-    return true;
-}
-catch (...) {
-    return false;
+    return list.RetainTransferResource(resource);
 }
 
 void RecordTranslatedFrameDrawCounters(const ScarlettCommandList& list, bool isMesh) noexcept

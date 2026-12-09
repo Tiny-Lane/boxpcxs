@@ -1356,6 +1356,250 @@ struct ScarlettCommandList {
     };
     std::vector<ScratchArenaBlock> scratchArenaBlocks;
     std::vector<ComPtr<ID3D12Resource>> transferResources;
+    UINT64 transferResourcesGeneration = 1ull;
+    // Pointer-to-first-index map for large recordings. Built lazily at
+    // kTransferResourceHashThreshold and kept in sync by owner mutations;
+    // SyncTransferResourceIndex() reconciles out-of-band vector& mutations
+    // (such as RecordTextureUpload, UmaBufferRefreshContext, or native_transfer)
+    // before lookups so uniqueness and rollback remain exact.
+    std::unordered_map<const ID3D12Resource*, UINT> transferResourceIndex;
+    bool transferResourceIndexActive = false;
+    std::size_t transferResourceIndexedSize = 0u;
+    const ID3D12Resource* transferResourceIndexedTail = nullptr;
+
+    void ClearTransferResourceIndex() noexcept
+    {
+        if (transferResourceIndex.bucket_count() > 512u) {
+            decltype(transferResourceIndex){}.swap(transferResourceIndex);
+        } else {
+            transferResourceIndex.clear();
+        }
+        transferResourceIndexActive = false;
+        transferResourceIndexedSize = 0u;
+        transferResourceIndexedTail = nullptr;
+    }
+
+    bool RebuildTransferResourceIndex() noexcept
+    {
+        try {
+            transferResourceIndex.clear();
+            transferResourceIndex.reserve(transferResources.size());
+            for (std::size_t i = 0u; i < transferResources.size(); ++i) {
+                if (i >= UINT_MAX) {
+                    ClearTransferResourceIndex();
+                    return false;
+                }
+                const auto* const resPtr = transferResources[i].Get();
+                if (resPtr &&
+                    transferResourceIndex.find(resPtr) == transferResourceIndex.end()) {
+                    transferResourceIndex.emplace(resPtr, static_cast<UINT>(i));
+                }
+            }
+        } catch (...) {
+            ClearTransferResourceIndex();
+            return false;
+        }
+        transferResourceIndexActive = true;
+        transferResourceIndexedSize = transferResources.size();
+        transferResourceIndexedTail = transferResourceIndexedSize > 0u
+            ? transferResources[transferResourceIndexedSize - 1u].Get()
+            : nullptr;
+        return true;
+    }
+
+    void SyncTransferResourceIndex() noexcept
+    {
+        if (!transferResourceIndexActive) {
+            return;
+        }
+        const std::size_t currentSize = transferResources.size();
+        if (currentSize < transferResourceIndexedSize ||
+            (transferResourceIndexedSize > 0u &&
+             transferResources[transferResourceIndexedSize - 1u].Get() != transferResourceIndexedTail)) {
+            ClearTransferResourceIndex();
+            return;
+        }
+        if (currentSize == transferResourceIndexedSize) {
+            return;
+        }
+        try {
+            if (transferResourceIndex.bucket_count() < currentSize) {
+                transferResourceIndex.reserve(currentSize);
+            }
+            for (std::size_t i = transferResourceIndexedSize; i < currentSize; ++i) {
+                if (i >= UINT_MAX) {
+                    ClearTransferResourceIndex();
+                    return;
+                }
+                const auto* const resPtr = transferResources[i].Get();
+                if (resPtr &&
+                    transferResourceIndex.find(resPtr) == transferResourceIndex.end()) {
+                    transferResourceIndex.emplace(resPtr, static_cast<UINT>(i));
+                }
+            }
+            transferResourceIndexedSize = currentSize;
+            transferResourceIndexedTail = currentSize > 0u
+                ? transferResources[currentSize - 1u].Get()
+                : nullptr;
+        } catch (...) {
+            ClearTransferResourceIndex();
+        }
+    }
+
+    void PrepareTransferResources() noexcept
+    {
+        if (transferResourcesGeneration != recordingGeneration) {
+            if (transferResources.capacity() > 32768u) {
+                decltype(transferResources){}.swap(transferResources);
+            } else {
+                transferResources.clear();
+            }
+            ClearTransferResourceIndex();
+            transferResourcesGeneration = recordingGeneration;
+        }
+    }
+
+    // Unique keepalive append for the current recording generation. Identity is
+    // the canonical ID3D12Resource* raw pointer held in transferResources.
+    // Returns the existing or new index, or UINT_MAX on null or OOM.
+    UINT AppendTransferResourceUnique(ID3D12Resource* res) noexcept
+    {
+        PrepareTransferResources();
+        if (!res) {
+            return UINT_MAX;
+        }
+        SyncTransferResourceIndex();
+        const auto findLinear = [&]() noexcept -> UINT {
+            for (std::size_t i = transferResources.size(); i > 0u; --i) {
+                if (transferResources[i - 1u].Get() == res) {
+                    return static_cast<UINT>(i - 1u);
+                }
+            }
+            return UINT_MAX;
+        };
+        constexpr std::size_t kTransferResourceHashThreshold = 32u;
+        if (!transferResourceIndexActive &&
+            transferResources.size() < kTransferResourceHashThreshold) {
+            if (const UINT existing = findLinear(); existing != UINT_MAX) {
+                return existing;
+            }
+        } else {
+            if (!transferResourceIndexActive && !RebuildTransferResourceIndex()) {
+                if (const UINT existing = findLinear(); existing != UINT_MAX) {
+                    return existing;
+                }
+            }
+            if (transferResourceIndexActive) {
+                const auto it = transferResourceIndex.find(res);
+                if (it != transferResourceIndex.end()) {
+                    if (it->second < transferResources.size() &&
+                        transferResources[it->second].Get() == res) {
+                        return it->second;
+                    }
+                    ClearTransferResourceIndex();
+                    if (const UINT existing = findLinear(); existing != UINT_MAX) {
+                        return existing;
+                    }
+                }
+            }
+        }
+        if (transferResources.size() >= UINT_MAX) {
+            return UINT_MAX;
+        }
+        const auto newIndex = static_cast<UINT>(transferResources.size());
+        try {
+            transferResources.emplace_back(res);
+        } catch (...) {
+            return UINT_MAX;
+        }
+        if (transferResourceIndexActive) {
+            try {
+                transferResourceIndex.emplace(res, newIndex);
+                transferResourceIndexedSize = transferResources.size();
+                transferResourceIndexedTail = res;
+            } catch (...) {
+                ClearTransferResourceIndex();
+            }
+        }
+        return newIndex;
+    }
+
+    bool RetainTransferResource(ID3D12Resource* res) noexcept
+    {
+        return AppendTransferResourceUnique(res) != UINT_MAX;
+    }
+
+    std::size_t CheckpointTransferResources() const noexcept
+    {
+        return transferResources.size();
+    }
+
+    void RollbackTransferResources(std::size_t checkpoint) noexcept
+    {
+        const std::size_t oldSize = transferResources.size();
+        if (checkpoint >= oldSize) {
+            return;
+        }
+        if (checkpoint == 0u) {
+            transferResources.clear();
+            ClearTransferResourceIndex();
+            return;
+        }
+        if (transferResourceIndexActive) {
+            if (transferResourceIndexedSize != oldSize ||
+                (transferResourceIndexedSize > 0u &&
+                 transferResources[transferResourceIndexedSize - 1u].Get() != transferResourceIndexedTail)) {
+                ClearTransferResourceIndex();
+            } else {
+                for (std::size_t i = checkpoint; i < oldSize; ++i) {
+                    if (const auto* const resPtr = transferResources[i].Get()) {
+                        const auto it = transferResourceIndex.find(resPtr);
+                        // Keep entries whose first occurrence is strictly before checkpoint.
+                        if (it != transferResourceIndex.end() && it->second >= checkpoint) {
+                            transferResourceIndex.erase(it);
+                        }
+                    }
+                }
+            }
+        }
+        transferResources.resize(checkpoint);
+        if (transferResourceIndexActive) {
+            transferResourceIndexedSize = checkpoint;
+            transferResourceIndexedTail = transferResources[checkpoint - 1u].Get();
+        }
+    }
+
+    HRESULT RetainTransferResources(std::span<ID3D12Resource* const> resources) noexcept
+    {
+        const std::size_t checkpoint = CheckpointTransferResources();
+        for (auto* resource : resources) {
+            if (!RetainTransferResource(resource)) {
+                RollbackTransferResources(checkpoint);
+                return E_OUTOFMEMORY;
+            }
+        }
+        return S_OK;
+    }
+
+    void DetachTransferResources(std::vector<ComPtr<ID3D12Resource>>& out) noexcept
+    {
+        out.swap(transferResources);
+        ClearTransferResourceIndex();
+        transferResourcesGeneration = 0ull;
+    }
+
+    void ResetTransferResources(std::size_t capLimit = 32768u) noexcept
+    {
+        if (transferResources.data() != nullptr) {
+            if (transferResources.capacity() > capLimit) {
+                decltype(transferResources){}.swap(transferResources);
+            } else if (!transferResources.empty()) {
+                transferResources.clear();
+            }
+        }
+        ClearTransferResourceIndex();
+        transferResourcesGeneration = recordingGeneration;
+    }
     std::vector<WritableBufferOwnershipChange> writableBufferOwnership;
     std::shared_ptr<const PredicatedBufferCopyResult> MarkBufferCopyWrite(
         ID3D12Resource* native, UINT64 begin, UINT64 end, bool conditional) noexcept;
@@ -1393,6 +1637,11 @@ struct ScarlettCommandList {
     std::array<pc_compat::translated_gfx::StagedGraphicsRootDescriptor, kTranslatedGraphicsRootSlots>
         translatedGraphicsRootDescriptors{};
     std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> dynamicTableLeases;
+    // Reusable per-dispatch scratch for native Compute TryRecordNativeDispatch.
+    // Always cleared before returning from RecordComputeWorkload so no strong
+    // lease references linger past a dispatch.
+    std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>>
+        nativeComputeBoundLeasesScratch;
     std::vector<ID3D12Resource*> mappedTexReadbackWrites;
     UINT64 dynamicTableLeasesGeneration = 0ull;
     // Pointer-to-first-index map for large recordings. It is built lazily at
@@ -1718,6 +1967,10 @@ struct ScarlettCommandList {
     std::unique_ptr<pc_compat::ScarlettIndirectClampPass::ListScratch> indirectClampScratch;
     std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> translatedPageDirectory;
     bool slotMemoryUsedInList = false;
+    // Set when a direct-bank CBV_SRV_UAV root descriptor table was bound without a
+    // DynamicTableLease; tells queue submission that lease retention alone does not
+    // enumerate every view-heap resource reachable by the recording (A03/R129 fail-closed).
+    bool hasUnleasedDirectViewTable = false;
     bool hasUnrestoredDefaultWrite = false;
     uint8_t implicitTexReadStageMask = 0u; // bit0=PS tex SRV, bit1=VS/MS/CS non-pixel tex SRV
     uint64_t restoredAttachmentTargetHash = 0ull;

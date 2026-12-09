@@ -583,6 +583,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
     std::array<Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>, kMaxRootTables>
         pendingTableLeases{};
     std::array<bool, kMaxRootTables> tableUsedDynamicLease{};
+    bool anyUnleasedDirectViewTable = false;
     std::array<const UINT32*, kMaxRootTables> resolvedConstantPtrs{};
     std::array<ResolvedRootGpuVa, kMaxRootTables> resolvedRootVas{};
     const UINT paramCount = static_cast<UINT>(activeRootEntry_->params.size());
@@ -624,6 +625,9 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
                     pendingTableLeases[i].Get());
             }
             tableUsedDynamicLease[i] = (pendingTableLeases[i] != nullptr);
+            if (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !tableUsedDynamicLease[i]) {
+                anyUnleasedDirectViewTable = true;
+            }
             break;
         }
         case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
@@ -1090,6 +1094,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
     okReport.effectiveGroupsY = groupsY;
     okReport.effectiveGroupsZ = groupsZ;
     okReport.convertedThreadDimensions = convertedThreadDims;
+    okReport.boundUnleasedDirectViewTable = anyUnleasedDirectViewTable;
     return okReport;
 }
 

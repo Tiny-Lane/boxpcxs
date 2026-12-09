@@ -23,6 +23,7 @@
 
 namespace pc_compat {
 struct ScarlettTextureLayout;
+namespace uma_upload { struct ConsumerResourceWaitFilter; }
 }
 
 namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
@@ -100,6 +101,9 @@ public:
     HRESULT QueueGpuWait(
         ID3D12CommandQueue* consumerQueue,
         UINT64 targetFenceValue = 0ull) noexcept;
+    HRESULT QueueGpuWaitFiltered(
+        ID3D12CommandQueue* consumerQueue,
+        const pc_compat::uma_upload::ConsumerResourceWaitFilter* filter) noexcept;
 
     // Direct Copy-Queue batch submission used by linear / non-CS-detilable batch items.
     HRESULT SubmitCopyBatch(
@@ -150,6 +154,8 @@ private:
         UINT64 fenceValue = 0ull;
         bool inFlight = false;
         bool recording = false;
+        bool allDestinationsTracked = true;
+        bool signalFailed = false;
     };
 
     struct UnretiredUploads {
@@ -164,6 +170,14 @@ private:
         std::shared_ptr<MappedUploadChunk>& outChunk,
         std::byte*& outData,
         UINT64& outOffset) noexcept;
+
+    HRESULT SubmitCopyBatchSingle(
+        std::span<const CopyJob> jobs,
+        CompletionCallback completionCallback,
+        UINT64* outFenceValue,
+        std::vector<HRESULT>* outJobResults,
+        bool* outDependencyWaitFailed,
+        size_t* outSucceededCount) noexcept;
 
     HRESULT DetileAndRecordSingleCopyJob(
         ID3D12GraphicsCommandList& copyList,

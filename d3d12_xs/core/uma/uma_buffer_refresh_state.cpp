@@ -4551,6 +4551,7 @@ public:
                 return S_FALSE;
             }
             outUpload.keepAlive = std::move(keepRaw);
+            outUpload.destinations = std::move(uniqueDsts);
             outUpload.copyCount = recordedCopies;
             return S_OK;
         } catch (...) {
@@ -4585,7 +4586,8 @@ public:
         ID3D12Device* desktopDevice,
         ID3D12CommandQueue* submitQueue,
         ID3D12Fence* fence,
-        UINT64 fenceValue) noexcept
+        UINT64 fenceValue,
+        std::span<ID3D12Resource* const> destinations = {}) noexcept
     {
         if (!desktopDevice || !submitQueue || !fence || fenceValue == 0ull) {
             return;
@@ -4600,10 +4602,19 @@ public:
                     if (entry.fence.Get() != fence) {
                         try { retiredFences.push_back(std::move(entry.fence)); } catch (...) {}
                         entry.fence = fence;
+                        entry.value = 0ull;
+                        entry.untrackedFloorValue = 0ull;
+                        entry.resourceFences.clear();
+                    } else {
+                        const UINT64 completed = entry.fence ? entry.fence->GetCompletedValue() : UINT64_MAX;
+                        if (completed != UINT64_MAX) {
+                            SweepEntryResourceFencesLocked(entry, completed);
+                        }
                     }
                     if (fenceValue > entry.value) {
                         entry.value = fenceValue;
                     }
+                    RecordEntryDestinationsLocked(entry, fenceValue, destinations);
                     updated = true;
                     ++i;
                     continue;
@@ -4623,6 +4634,7 @@ public:
                     next.queue = submitQueue;
                     next.fence = fence;
                     next.value = fenceValue;
+                    RecordEntryDestinationsLocked(next, fenceValue, destinations);
                     lastSubmits_.push_back(std::move(next));
                 } catch (...) {
                 }
@@ -4633,19 +4645,49 @@ public:
 
     HRESULT WaitCrossQueue(
         ID3D12Device* desktopDevice,
-        ID3D12CommandQueue* submitQueue) noexcept
+        ID3D12CommandQueue* submitQueue,
+        const pc_compat::uma_upload::ConsumerResourceWaitFilter* filter = nullptr) noexcept
     {
+        auto& waitRegistry = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+        const UINT64 issuedBefore = waitRegistry.SnapshotStats().gpuWaitsIssued;
+        struct ScopedCallSiteMetric {
+            const pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry& reg;
+            const pc_compat::uma_upload::ConsumerResourceWaitFilter* filter;
+            UINT64 issuedBefore;
+            ~ScopedCallSiteMetric() noexcept
+            {
+                if (filter && filter->callSite != pc_compat::uma_upload::UploadWaitCallSite::Unspecified) {
+                    const UINT64 issuedAfter = reg.SnapshotStats().gpuWaitsIssued;
+                    reg.NoteCallSiteInvocation(
+                        filter->callSite,
+                        filter->CanNarrowToResources(),
+                        issuedAfter >= issuedBefore ? (issuedAfter - issuedBefore) : 0ull);
+                }
+            }
+        } callSiteMetric{waitRegistry, filter, issuedBefore};
+
         if (!desktopDevice || !submitQueue ||
             activeFenceCount_.load(std::memory_order_acquire) == 0u) {
             return S_OK;
         }
+        struct MatchedResource {
+            ID3D12Resource* resource = nullptr;
+            UINT64 fenceValue = 0ull;
+        };
         struct CrossQueueWait {
             ComPtr<ID3D12Fence> fence;
             UINT64 value = 0ull;
             ID3D12Device* device = nullptr;
             ID3D12CommandQueue* producerQueue = nullptr;
+            std::vector<MatchedResource> matchedResources;
+        };
+        struct WaitStatOp {
+            enum class Kind : uint8_t { Disjoint = 0u, SubTail = 1u, Tail = 2u };
+            Kind kind = Kind::Tail;
+            UINT64 gap = 0ull;
         };
         std::vector<CrossQueueWait> waits;
+        std::vector<WaitStatOp> statOps;
         std::vector<ComPtr<ID3D12Fence>> retiredFences;
         {
             std::lock_guard<std::mutex> lock(fenceMutex_);
@@ -4657,17 +4699,61 @@ public:
                     lastSubmits_.erase(lastSubmits_.begin() + static_cast<std::ptrdiff_t>(i));
                     continue;
                 }
+                if (completed != UINT64_MAX) {
+                    SweepEntryResourceFencesLocked(entry, completed);
+                }
                 if (entry.device == desktopDevice && entry.queue != submitQueue && entry.fence) {
-                    try {
-                        waits.push_back(CrossQueueWait{entry.fence, entry.value,
-                            entry.device, entry.queue});
-                    } catch (...) {
-                        return E_OUTOFMEMORY;
+                    if (completed == UINT64_MAX || !filter || !filter->CanNarrowToResources()) {
+                        try { statOps.push_back(WaitStatOp{WaitStatOp::Kind::Tail, 0ull}); } catch (...) {}
+                        try {
+                            waits.push_back(CrossQueueWait{entry.fence, entry.value,
+                                entry.device, entry.queue, {}});
+                        } catch (...) {
+                            return E_OUTOFMEMORY;
+                        }
+                    } else {
+                        UINT64 target = (entry.untrackedFloorValue > completed) ? entry.untrackedFloorValue : 0ull;
+                        std::vector<MatchedResource> matched;
+                        for (const auto& rf : entry.resourceFences) {
+                            if (rf.second > completed && filter->Contains(rf.first)) {
+                                target = (std::max)(target, rf.second);
+                                try {
+                                    matched.push_back(MatchedResource{rf.first, rf.second});
+                                } catch (...) {
+                                }
+                            }
+                        }
+                        if (target >= entry.value) {
+                            target = entry.value;
+                            try { statOps.push_back(WaitStatOp{WaitStatOp::Kind::Tail, 0ull}); } catch (...) {}
+                        } else if (target == 0ull) {
+                            const UINT64 gap = entry.value > completed ? (entry.value - completed) : 0ull;
+                            try { statOps.push_back(WaitStatOp{WaitStatOp::Kind::Disjoint, gap}); } catch (...) {}
+                        } else {
+                            try { statOps.push_back(WaitStatOp{WaitStatOp::Kind::SubTail, entry.value - target}); } catch (...) {}
+                        }
+                        if (target > 0ull) {
+                            try {
+                                waits.push_back(CrossQueueWait{entry.fence, target,
+                                    entry.device, entry.queue, std::move(matched)});
+                            } catch (...) {
+                                return E_OUTOFMEMORY;
+                            }
+                        }
                     }
                 }
                 ++i;
             }
             activeFenceCount_.store(static_cast<uint32_t>(lastSubmits_.size()), std::memory_order_release);
+        }
+        for (const auto& op : statOps) {
+            if (op.kind == WaitStatOp::Kind::Disjoint) {
+                waitRegistry.NoteNarrowedDisjointSkip(op.gap);
+            } else if (op.kind == WaitStatOp::Kind::SubTail) {
+                waitRegistry.NoteNarrowedSubTailWait(op.gap);
+            } else {
+                waitRegistry.NoteTailFallbackWait();
+            }
         }
         // Dispatch through the registry: it deduplicates by
         // (consumerQueue, producerFence) high-water target, so repeated
@@ -4675,13 +4761,21 @@ public:
         // re-enqueue the same GPU wait, while a higher value re-issues.
         // The wait is mandatory ordering here, so a device mismatch fails
         // closed instead of returning the registry's optional S_FALSE skip.
-        auto& waitRegistry = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
         HRESULT hr = S_OK;
         for (const auto& wait : waits) {
             const HRESULT waitHr = waitRegistry.QueueGpuWaitOnce(
                 submitQueue, wait.fence.Get(), wait.value, wait.device,
                 wait.producerQueue, /*strictDeviceMismatch=*/true);
-            if (FAILED(waitHr) && SUCCEEDED(hr)) {
+            if (SUCCEEDED(waitHr)) {
+                if (filter && filter->callerHoldsStrongRefs) {
+                    for (const auto& mr : wait.matchedResources) {
+                        const UINT64 nowCompleted = wait.fence->GetCompletedValue();
+                        if (nowCompleted != UINT64_MAX && nowCompleted < mr.fenceValue) {
+                            waitRegistry.NoteProvenWaitedResource(mr.resource);
+                        }
+                    }
+                }
+            } else if (SUCCEEDED(hr)) {
                 hr = waitHr;
             }
         }
@@ -4840,12 +4934,71 @@ private:
         pendingCount_.store(static_cast<uint32_t>(pendingSize_), std::memory_order_release);
     }
 
+    static constexpr size_t kMaxTrackedResourcesPerQueue = 256u;
+
     struct LastSubmitFence {
         ID3D12Device* device = nullptr;
         ID3D12CommandQueue* queue = nullptr;
         ComPtr<ID3D12Fence> fence;
         UINT64 value = 0ull;
+        UINT64 untrackedFloorValue = 0ull;
+        // Every recorded dst in UmaBufferPrologueUpload::keepAlive is retained
+        // by ScarlettCommandSubmission until fence->GetCompletedValue() >=
+        // fenceValue. Thus entries with rf.second > completed point to live,
+        // ABA-free ID3D12Resource* objects; entries with rf.second <= completed
+        // are erased whenever completed is sampled.
+        std::vector<std::pair<ID3D12Resource*, UINT64>> resourceFences;
     };
+
+    static void SweepEntryResourceFencesLocked(LastSubmitFence& entry, UINT64 completed) noexcept
+    {
+        if (entry.untrackedFloorValue <= completed) {
+            entry.untrackedFloorValue = 0ull;
+        }
+        auto& rfs = entry.resourceFences;
+        size_t write = 0u;
+        for (size_t i = 0u; i < rfs.size(); ++i) {
+            if (rfs[i].second > completed) {
+                if (write != i) rfs[write] = rfs[i];
+                ++write;
+            }
+        }
+        rfs.resize(write);
+    }
+
+    static void RecordEntryDestinationsLocked(
+        LastSubmitFence& entry,
+        UINT64 fenceValue,
+        std::span<ID3D12Resource* const> destinations) noexcept
+    {
+        if (destinations.empty()) {
+            entry.untrackedFloorValue = (std::max)(entry.untrackedFloorValue, fenceValue);
+            return;
+        }
+        for (ID3D12Resource* dst : destinations) {
+            if (!dst) {
+                entry.untrackedFloorValue = (std::max)(entry.untrackedFloorValue, fenceValue);
+                continue;
+            }
+            bool found = false;
+            for (auto& rf : entry.resourceFences) {
+                if (rf.first == dst) {
+                    rf.second = (std::max)(rf.second, fenceValue);
+                    found = true;
+                    break;
+                }
+            }
+            if (found) continue;
+            if (entry.resourceFences.size() < kMaxTrackedResourcesPerQueue) {
+                try {
+                    entry.resourceFences.emplace_back(dst, fenceValue);
+                    continue;
+                } catch (...) {
+                }
+            }
+            entry.untrackedFloorValue = (std::max)(entry.untrackedFloorValue, fenceValue);
+        }
+    }
 
     std::mutex submissionMutex_;
     std::mutex prepareMutex_;
@@ -4915,16 +5068,19 @@ void NoteUmaBufferPrologueSubmitted(
     ID3D12Device* desktopDevice,
     ID3D12CommandQueue* submitQueue,
     ID3D12Fence* fence,
-    UINT64 fenceValue) noexcept
+    UINT64 fenceValue,
+    std::span<ID3D12Resource* const> destinations) noexcept
 {
-    PendingUmaBufferUploadHub::Instance().NoteSubmitted(desktopDevice, submitQueue, fence, fenceValue);
+    PendingUmaBufferUploadHub::Instance().NoteSubmitted(
+        desktopDevice, submitQueue, fence, fenceValue, destinations);
 }
 
 HRESULT WaitForCrossQueueUmaBufferUploads(
     ID3D12Device* desktopDevice,
-    ID3D12CommandQueue* submitQueue) noexcept
+    ID3D12CommandQueue* submitQueue,
+    const pc_compat::uma_upload::ConsumerResourceWaitFilter* filter) noexcept
 {
-    return PendingUmaBufferUploadHub::Instance().WaitCrossQueue(desktopDevice, submitQueue);
+    return PendingUmaBufferUploadHub::Instance().WaitCrossQueue(desktopDevice, submitQueue, filter);
 }
 
 void ForgetUmaBufferPrologueQueue(ID3D12CommandQueue* queue) noexcept

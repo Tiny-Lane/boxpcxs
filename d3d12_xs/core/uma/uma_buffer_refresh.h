@@ -29,6 +29,7 @@ namespace pc_compat {
 class ScarlettResourceAddressRegistry;
 class ScarlettWriteWatchJournal;
 namespace scarlett_compute { class ComputeCommandRecording; }
+namespace uma_upload { struct ConsumerResourceWaitFilter; }
 } // namespace pc_compat
 
 namespace pc_compat::d3d12_internal {
@@ -123,6 +124,7 @@ struct UmaBufferPrologueUpload {
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> keepAliveRefs;
     std::vector<IUnknown*> keepAlive;
+    std::vector<ID3D12Resource*> destinations;
     std::vector<WritableBufferOwnershipChange> writableBufferOwnership;
     UINT copyCount = 0u;
     UINT64 pendingTicket = 0ull;
@@ -560,10 +562,12 @@ void NoteUmaBufferPrologueSubmitted(
     ID3D12Device* desktopDevice,
     ID3D12CommandQueue* submitQueue,
     ID3D12Fence* fence,
-    UINT64 fenceValue) noexcept;
+    UINT64 fenceValue,
+    std::span<ID3D12Resource* const> destinations = {}) noexcept;
 [[nodiscard]] HRESULT WaitForCrossQueueUmaBufferUploads(
     ID3D12Device* desktopDevice,
-    ID3D12CommandQueue* submitQueue) noexcept;
+    ID3D12CommandQueue* submitQueue,
+    const pc_compat::uma_upload::ConsumerResourceWaitFilter* filter = nullptr) noexcept;
 void ForgetUmaBufferPrologueQueue(ID3D12CommandQueue* queue) noexcept;
 void ForgetUmaBufferPrologueDevice(ID3D12Device* device) noexcept;
 

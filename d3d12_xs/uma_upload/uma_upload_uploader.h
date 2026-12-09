@@ -27,6 +27,8 @@ struct WritableBufferOwnershipChange;
 
 namespace uma_upload {
 
+struct ConsumerResourceWaitFilter;
+
 // Zero-link-dependency hooks allowing translated-path texture uploads inside
 // ScarlettUmaUploader::UploadTextureNow to run one unified Texture Transfer Plan
 // and dispatch to the best async backend (Rdna2AsyncTextureUploader GPU Compute detile
@@ -50,6 +52,9 @@ struct TranslatedAsyncUploadHooks {
         bool* outDependencyWaitFailed) noexcept = nullptr;
 
     HRESULT (*waitPendingOnQueue)(ID3D12CommandQueue* consumerQueue) noexcept = nullptr;
+    HRESULT (*waitPendingFilteredOnQueue)(
+        ID3D12CommandQueue* consumerQueue,
+        const ConsumerResourceWaitFilter* filter) noexcept = nullptr;
     void (*pollCompleted)(const ScarlettUmaUploader* owner) noexcept = nullptr;
     void (*releaseForUploader)(const ScarlettUmaUploader* owner) noexcept = nullptr;
     void (*invalidateSubresourceDedup)(ID3D12Resource* tex) noexcept = nullptr;
@@ -75,6 +80,7 @@ inline void RegisterTranslatedAsyncUploadHooks(const TranslatedAsyncUploadHooks&
     const bool any =
         hooks.trySubmitAsyncTexture != nullptr ||
         hooks.waitPendingOnQueue != nullptr ||
+        hooks.waitPendingFilteredOnQueue != nullptr ||
         hooks.pollCompleted != nullptr ||
         hooks.releaseForUploader != nullptr ||
         hooks.invalidateSubresourceDedup != nullptr;
@@ -233,7 +239,9 @@ public:
 
     // Inserts a pure GPU-side fence wait on consumerQueue when asynchronous immediate
     // uploads are still in flight on this uploader's internal queue (zero CPU stall).
-    HRESULT SyncPendingImmediateUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept;
+    HRESULT SyncPendingImmediateUploadsOnQueue(
+        ID3D12CommandQueue* consumerQueue,
+        const uma_upload::ConsumerResourceWaitFilter* filter = nullptr) noexcept;
 
     // Releases idle recorded-staging arenas and immediate scratch buffers once unused
     // for at least minIdleMs (5s default idle spare staging release).

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <new>
 #include <unordered_map>
 #include <vector>
@@ -25,6 +26,50 @@ enum ProducerDomain : uint32_t {
 };
 
 using AuxiliaryQueueWaitFn = HRESULT (*)(ID3D12CommandQueue* consumerQueue) noexcept;
+
+enum class UploadWaitCallSite : uint8_t {
+    Unspecified       = 0u,
+    ExecutePending    = 1u,
+    ExecuteCrossUma   = 2u,
+    PresentPending    = 3u,
+    AuxiliaryInternal = 4u,
+};
+
+struct ConsumerResourceWaitFilter {
+    const ID3D12Resource* const* sortedResources = nullptr;
+    size_t resourceCount = 0u;
+    uint32_t domainMask = kDomainAll;
+    UploadWaitCallSite callSite = UploadWaitCallSite::Unspecified;
+    bool provenComplete = false;
+    // Set true when the calling consumer holds strong COM references to every
+    // resource in sortedResources for the duration of the wait call.
+    bool callerHoldsStrongRefs = false;
+
+    [[nodiscard]] bool CanNarrowToResources() const noexcept
+    {
+        return provenComplete && (resourceCount == 0u || sortedResources != nullptr);
+    }
+
+    [[nodiscard]] bool Contains(const ID3D12Resource* res) const noexcept
+    {
+        if (!res) return false;
+        if (!provenComplete) return true; // Fail-closed
+        if (resourceCount == 0u || !sortedResources) return false;
+        if (resourceCount <= 16u) {
+            for (size_t i = 0u; i < resourceCount; ++i) {
+                if (sortedResources[i] == res) return true;
+            }
+            return false;
+        }
+        return std::binary_search(
+            sortedResources, sortedResources + resourceCount, res, std::less<const ID3D12Resource*>{});
+    }
+};
+
+using AuxiliaryQueueWaitFilteredFn = HRESULT (*)(
+    ID3D12CommandQueue* consumerQueue,
+    const ConsumerResourceWaitFilter* filter) noexcept;
+
 using AsyncSubmitNotifyFn = void (*)() noexcept;
 
 // A failed Signal can follow a successful Execute. Only a completed marker on
@@ -82,6 +127,21 @@ struct AuxiliaryQueueWaitStats {
     UINT64 gpuWaitsDedupSkipped = 0ull;
     UINT64 gpuWaitsCompletedSkipped = 0ull;
     UINT64 domainFilteredSkips = 0ull;
+    UINT64 narrowedDisjointSkips = 0ull;
+    UINT64 narrowedSubTailWaits = 0ull;
+    UINT64 tailFallbackWaits = 0ull;
+    UINT64 narrowedFenceGapTotal = 0ull;
+    UINT64 provenWaitedTargetsMarked = 0ull;
+    UINT64 provenWaitedPrefixSplits = 0ull;
+    UINT64 execPendingCalls = 0ull;
+    UINT64 execPendingNarrowed = 0ull;
+    UINT64 execPendingIssued = 0ull;
+    UINT64 execCrossUmaCalls = 0ull;
+    UINT64 execCrossUmaNarrowed = 0ull;
+    UINT64 execCrossUmaIssued = 0ull;
+    UINT64 presentPendingCalls = 0ull;
+    UINT64 presentPendingNarrowed = 0ull;
+    UINT64 presentPendingIssued = 0ull;
 };
 
 // Process-wide fan-out registry for auxiliary GPU queues (async neutral-gray
@@ -92,6 +152,7 @@ class UmaAuxiliaryQueueWaitRegistry final {
 public:
     static constexpr size_t kMaxListeners = 16u;
     static constexpr size_t kMaxDedupEntries = 128u;
+    static constexpr size_t kMaxProvenWaitedResources = 128u;
 
     static UmaAuxiliaryQueueWaitRegistry& Instance() noexcept
     {
@@ -101,7 +162,8 @@ public:
 
     bool RegisterAuxiliaryQueueWait(
         AuxiliaryQueueWaitFn fn,
-        uint32_t domainMask = kDomainAll) noexcept
+        uint32_t domainMask = kDomainAll,
+        AuxiliaryQueueWaitFilteredFn filteredFn = nullptr) noexcept
     {
         if (!fn) return false;
         const uint32_t effectiveDomain = (domainMask == kDomainNone) ? kDomainAll : domainMask;
@@ -109,11 +171,13 @@ public:
         for (size_t i = 0u; i < waitCount_; ++i) {
             if (waitFns_[i] == fn) {
                 waitDomains_[i] = effectiveDomain;
+                waitFilteredFns_[i] = filteredFn;
                 return true;
             }
         }
         if (waitCount_ >= kMaxListeners) return false;
         waitFns_[waitCount_] = fn;
+        waitFilteredFns_[waitCount_] = filteredFn;
         waitDomains_[waitCount_] = effectiveDomain;
         ++waitCount_;
         waitCountAtomic_.store(waitCount_, std::memory_order_release);
@@ -127,8 +191,10 @@ public:
         for (size_t i = 0u; i < waitCount_; ++i) {
             if (waitFns_[i] == fn) {
                 waitFns_[i] = waitFns_[waitCount_ - 1u];
+                waitFilteredFns_[i] = waitFilteredFns_[waitCount_ - 1u];
                 waitDomains_[i] = waitDomains_[waitCount_ - 1u];
                 waitFns_[waitCount_ - 1u] = nullptr;
+                waitFilteredFns_[waitCount_ - 1u] = nullptr;
                 waitDomains_[waitCount_ - 1u] = kDomainNone;
                 --waitCount_;
                 waitCountAtomic_.store(waitCount_, std::memory_order_release);
@@ -298,6 +364,172 @@ public:
         return S_OK;
     }
 
+    HRESULT QueueGpuWaitFiltered(
+        ID3D12CommandQueue* consumerQueue,
+        const ConsumerResourceWaitFilter& filter) const noexcept
+    {
+        if (!consumerQueue || filter.domainMask == kDomainNone ||
+            waitCountAtomic_.load(std::memory_order_acquire) == 0u) {
+            return S_OK;
+        }
+        std::array<AuxiliaryQueueWaitFn, kMaxListeners> snap{};
+        std::array<AuxiliaryQueueWaitFilteredFn, kMaxListeners> snapFiltered{};
+        std::array<uint32_t, kMaxListeners> snapDomains{};
+        size_t n = 0u;
+        {
+            SrwSharedGuard guard(lock_);
+            n = waitCount_;
+            for (size_t i = 0u; i < n; ++i) {
+                snap[i] = waitFns_[i];
+                snapFiltered[i] = waitFilteredFns_[i];
+                snapDomains[i] = waitDomains_[i];
+            }
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            if (!snap[i] && !snapFiltered[i]) continue;
+            if ((snapDomains[i] & filter.domainMask) == 0u) {
+                domainFilteredSkips_.fetch_add(1ull, std::memory_order_relaxed);
+                continue;
+            }
+            const HRESULT hr = snapFiltered[i]
+                ? snapFiltered[i](consumerQueue, &filter)
+                : snap[i](consumerQueue);
+            if (FAILED(hr)) return hr;
+        }
+        return S_OK;
+    }
+
+    void NoteNarrowedDisjointSkip(UINT64 fenceGap) const noexcept
+    {
+        narrowedDisjointSkips_.fetch_add(1ull, std::memory_order_relaxed);
+        if (fenceGap > 0ull) {
+            narrowedFenceGapTotal_.fetch_add(fenceGap, std::memory_order_relaxed);
+        }
+    }
+
+    void NoteNarrowedSubTailWait(UINT64 fenceGap) const noexcept
+    {
+        narrowedSubTailWaits_.fetch_add(1ull, std::memory_order_relaxed);
+        if (fenceGap > 0ull) {
+            narrowedFenceGapTotal_.fetch_add(fenceGap, std::memory_order_relaxed);
+        }
+    }
+
+    void NoteTailFallbackWait() const noexcept
+    {
+        tailFallbackWaits_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+
+    void NoteCallSiteInvocation(
+        UploadWaitCallSite site,
+        bool narrowedInput,
+        UINT64 issuedDelta) const noexcept
+    {
+        switch (site) {
+        case UploadWaitCallSite::ExecutePending:
+            execPendingCalls_.fetch_add(1ull, std::memory_order_relaxed);
+            if (narrowedInput) execPendingNarrowed_.fetch_add(1ull, std::memory_order_relaxed);
+            if (issuedDelta > 0ull) execPendingIssued_.fetch_add(issuedDelta, std::memory_order_relaxed);
+            break;
+        case UploadWaitCallSite::ExecuteCrossUma:
+            execCrossUmaCalls_.fetch_add(1ull, std::memory_order_relaxed);
+            if (narrowedInput) execCrossUmaNarrowed_.fetch_add(1ull, std::memory_order_relaxed);
+            if (issuedDelta > 0ull) execCrossUmaIssued_.fetch_add(issuedDelta, std::memory_order_relaxed);
+            break;
+        case UploadWaitCallSite::PresentPending:
+            presentPendingCalls_.fetch_add(1ull, std::memory_order_relaxed);
+            if (narrowedInput) presentPendingNarrowed_.fetch_add(1ull, std::memory_order_relaxed);
+            if (issuedDelta > 0ull) presentPendingIssued_.fetch_add(issuedDelta, std::memory_order_relaxed);
+            break;
+        case UploadWaitCallSite::Unspecified:
+        case UploadWaitCallSite::AuxiliaryInternal:
+        default:
+            break;
+        }
+    }
+
+    void NoteProvenWaitedPrefixSplit() const noexcept
+    {
+        provenWaitedPrefixSplits_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+
+    bool HasProvenWaitedResources() const noexcept
+    {
+        return provenWaitedCountAtomic_.load(std::memory_order_acquire) != 0u;
+    }
+
+    bool IsProvenWaitedResource(const ID3D12Resource* resource) const noexcept
+    {
+        if (!resource || !HasProvenWaitedResources()) {
+            return false;
+        }
+        SrwSharedGuard guard(provenLock_);
+        for (size_t i = 0u; i < provenActiveCount_; ++i) {
+            if (provenEntries_[i].resource == resource) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void NoteProvenWaitedResource(ID3D12Resource* resource) const noexcept
+    {
+        if (!resource) return;
+        {
+            SrwSharedGuard guard(provenLock_);
+            for (size_t i = 0u; i < provenActiveCount_; ++i) {
+                if (provenEntries_[i].resource == resource) {
+                    return;
+                }
+            }
+        }
+        if (!EnsureResourceLifetimeTagAttached(resource)) {
+            return;
+        }
+        SrwExclusiveGuard guard(provenLock_);
+        const auto tagIt = taggedResources_.find(resource);
+        if (tagIt == taggedResources_.end() || tagIt->second != TagState::Attached) {
+            return;
+        }
+        const uint64_t stamp = ++provenLruClock_;
+        for (size_t i = 0u; i < provenActiveCount_; ++i) {
+            if (provenEntries_[i].resource == resource) {
+                provenEntries_[i].lruStamp = stamp;
+                return;
+            }
+        }
+        size_t slot = provenActiveCount_;
+        if (provenActiveCount_ < kMaxProvenWaitedResources) {
+            ++provenActiveCount_;
+            provenWaitedCountAtomic_.store(provenActiveCount_, std::memory_order_release);
+        } else {
+            slot = 0u;
+            for (size_t i = 1u; i < kMaxProvenWaitedResources; ++i) {
+                if (provenEntries_[i].lruStamp < provenEntries_[slot].lruStamp) {
+                    slot = i;
+                }
+            }
+        }
+        provenEntries_[slot] = ProvenWaitedEntry{resource, stamp};
+        provenWaitedTargetsMarked_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+
+    void InvalidateProvenWaitedResource(const ID3D12Resource* resource) const noexcept
+    {
+        if (!resource) return;
+        SrwExclusiveGuard guard(provenLock_);
+        taggedResources_.erase(resource);
+        size_t write = 0u;
+        for (size_t i = 0u; i < provenActiveCount_; ++i) {
+            if (provenEntries_[i].resource != resource) {
+                if (write != i) provenEntries_[write] = provenEntries_[i];
+                ++write;
+            }
+        }
+        provenActiveCount_ = write;
+        provenWaitedCountAtomic_.store(provenActiveCount_, std::memory_order_release);
+    }
+
     // Deduplicated, COM-lifetime-safe GPU fence wait (P06 / R07):
     // - Skips immediately when producerQueue == consumerQueue or fence already completed.
     // - Always propagates DXGI_ERROR_DEVICE_REMOVED when completed == UINT64_MAX.
@@ -455,6 +687,21 @@ public:
         st.gpuWaitsDedupSkipped = gpuWaitsDedupSkipped_.load(std::memory_order_relaxed);
         st.gpuWaitsCompletedSkipped = gpuWaitsCompletedSkipped_.load(std::memory_order_relaxed);
         st.domainFilteredSkips = domainFilteredSkips_.load(std::memory_order_relaxed);
+        st.narrowedDisjointSkips = narrowedDisjointSkips_.load(std::memory_order_relaxed);
+        st.narrowedSubTailWaits = narrowedSubTailWaits_.load(std::memory_order_relaxed);
+        st.tailFallbackWaits = tailFallbackWaits_.load(std::memory_order_relaxed);
+        st.narrowedFenceGapTotal = narrowedFenceGapTotal_.load(std::memory_order_relaxed);
+        st.provenWaitedTargetsMarked = provenWaitedTargetsMarked_.load(std::memory_order_relaxed);
+        st.provenWaitedPrefixSplits = provenWaitedPrefixSplits_.load(std::memory_order_relaxed);
+        st.execPendingCalls = execPendingCalls_.load(std::memory_order_relaxed);
+        st.execPendingNarrowed = execPendingNarrowed_.load(std::memory_order_relaxed);
+        st.execPendingIssued = execPendingIssued_.load(std::memory_order_relaxed);
+        st.execCrossUmaCalls = execCrossUmaCalls_.load(std::memory_order_relaxed);
+        st.execCrossUmaNarrowed = execCrossUmaNarrowed_.load(std::memory_order_relaxed);
+        st.execCrossUmaIssued = execCrossUmaIssued_.load(std::memory_order_relaxed);
+        st.presentPendingCalls = presentPendingCalls_.load(std::memory_order_relaxed);
+        st.presentPendingNarrowed = presentPendingNarrowed_.load(std::memory_order_relaxed);
+        st.presentPendingIssued = presentPendingIssued_.load(std::memory_order_relaxed);
         return st;
     }
 
@@ -469,6 +716,12 @@ private:
         Attached = 1u,
     };
 
+    enum class TagKind : uint8_t {
+        Queue = 0u,
+        Fence = 1u,
+        Resource = 2u,
+    };
+
     struct DedupEntry {
         const ID3D12CommandQueue* queue = nullptr;
         const ID3D12Fence* fence = nullptr;
@@ -477,10 +730,15 @@ private:
         bool deviceVerified = false;
     };
 
+    struct ProvenWaitedEntry {
+        const ID3D12Resource* resource = nullptr;
+        uint64_t lruStamp = 0ull;
+    };
+
     class LifetimeTag final : public IUnknown {
     public:
-        LifetimeTag(const void* rawObj, bool isQueue) noexcept
-            : rawObj_(rawObj), isQueue_(isQueue) {}
+        LifetimeTag(const void* rawObj, TagKind kind) noexcept
+            : rawObj_(rawObj), kind_(kind) {}
 
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
         {
@@ -503,12 +761,15 @@ private:
         {
             const ULONG next = refCount_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
             if (next == 0u) {
-                if (isQueue_) {
+                if (kind_ == TagKind::Queue) {
                     UmaAuxiliaryQueueWaitRegistry::Instance().InvalidateConsumerQueue(
                         static_cast<const ID3D12CommandQueue*>(rawObj_));
-                } else {
+                } else if (kind_ == TagKind::Fence) {
                     UmaAuxiliaryQueueWaitRegistry::Instance().InvalidateProducerFence(
                         static_cast<const ID3D12Fence*>(rawObj_));
+                } else {
+                    UmaAuxiliaryQueueWaitRegistry::Instance().InvalidateProvenWaitedResource(
+                        static_cast<const ID3D12Resource*>(rawObj_));
                 }
                 delete this;
             }
@@ -518,13 +779,15 @@ private:
     private:
         std::atomic<ULONG> refCount_{1u};
         const void* rawObj_ = nullptr;
-        bool isQueue_ = false;
+        TagKind kind_ = TagKind::Queue;
     };
 
     static constexpr GUID kQueueLifetimeTagGuid = {
         0x7f4c2b91u, 0x3a6eu, 0x4d82u, {0x9au, 0x15u, 0x4eu, 0x71u, 0x28u, 0xc3u, 0x56u, 0x09u}};
     static constexpr GUID kFenceLifetimeTagGuid = {
         0x6e8d51a4u, 0x9b1cu, 0x47f3u, {0xb2u, 0x48u, 0x3cu, 0x95u, 0x10u, 0x7du, 0xe4u, 0x2bu}};
+    static constexpr GUID kResourceLifetimeTagGuid = {
+        0x9a2e4d17u, 0x5c30u, 0x4e68u, {0x8fu, 0x21u, 0x73u, 0x0au, 0x64u, 0xb9u, 0xd2u, 0x5cu}};
 
     bool EnsureLifetimeTagAttached(ID3D12Object* obj, bool isQueue) const noexcept
     {
@@ -550,7 +813,8 @@ private:
             }
         }
 
-        auto* tag = new (std::nothrow) LifetimeTag(obj, isQueue);
+        auto* tag = new (std::nothrow) LifetimeTag(
+            obj, isQueue ? TagKind::Queue : TagKind::Fence);
         if (!tag) {
             SrwExclusiveGuard guard(dedupLock_);
             table.erase(obj);
@@ -573,10 +837,56 @@ private:
         return true;
     }
 
+    bool EnsureResourceLifetimeTagAttached(ID3D12Resource* res) const noexcept
+    {
+        if (!res) return false;
+        {
+            SrwSharedGuard guard(provenLock_);
+            const auto it = taggedResources_.find(res);
+            if (it != taggedResources_.end()) {
+                return it->second == TagState::Attached;
+            }
+        }
+        {
+            SrwExclusiveGuard guard(provenLock_);
+            const auto it = taggedResources_.find(res);
+            if (it != taggedResources_.end()) {
+                return it->second == TagState::Attached;
+            }
+            try {
+                taggedResources_.emplace(res, TagState::Attaching);
+            } catch (...) {
+                return false;
+            }
+        }
+
+        auto* tag = new (std::nothrow) LifetimeTag(res, TagKind::Resource);
+        if (!tag) {
+            SrwExclusiveGuard guard(provenLock_);
+            taggedResources_.erase(res);
+            return false;
+        }
+        const HRESULT hr = res->SetPrivateDataInterface(kResourceLifetimeTagGuid, tag);
+        tag->Release();
+        if (FAILED(hr)) {
+            SrwExclusiveGuard guard(provenLock_);
+            taggedResources_.erase(res);
+            return false;
+        }
+        {
+            SrwExclusiveGuard guard(provenLock_);
+            const auto it = taggedResources_.find(res);
+            if (it == taggedResources_.end()) return false;
+            it->second = TagState::Attached;
+        }
+        return true;
+    }
+
     UmaAuxiliaryQueueWaitRegistry() noexcept = default;
 
     mutable SRWLOCK lock_ = SRWLOCK_INIT;
     std::array<AuxiliaryQueueWaitFn, kMaxListeners> waitFns_{};
+    std::array<AuxiliaryQueueWaitFilteredFn, kMaxListeners> waitFilteredFns_{};
     std::array<uint32_t, kMaxListeners> waitDomains_{};
     std::array<AsyncSubmitNotifyFn, kMaxListeners> submitFns_{};
     std::array<ConsumerFenceProviderEntry, kMaxListeners> consumerFenceFns_{};
@@ -594,10 +904,32 @@ private:
     mutable std::unordered_map<const void*, TagState> taggedQueues_;
     mutable std::unordered_map<const void*, TagState> taggedFences_;
 
+    mutable SRWLOCK provenLock_ = SRWLOCK_INIT;
+    mutable std::array<ProvenWaitedEntry, kMaxProvenWaitedResources> provenEntries_{};
+    mutable size_t provenActiveCount_ = 0u;
+    mutable uint64_t provenLruClock_ = 0ull;
+    mutable std::unordered_map<const void*, TagState> taggedResources_;
+    mutable std::atomic<size_t> provenWaitedCountAtomic_{0u};
+
     mutable std::atomic<UINT64> gpuWaitsIssued_{0ull};
     mutable std::atomic<UINT64> gpuWaitsDedupSkipped_{0ull};
     mutable std::atomic<UINT64> gpuWaitsCompletedSkipped_{0ull};
     mutable std::atomic<UINT64> domainFilteredSkips_{0ull};
+    mutable std::atomic<UINT64> narrowedDisjointSkips_{0ull};
+    mutable std::atomic<UINT64> narrowedSubTailWaits_{0ull};
+    mutable std::atomic<UINT64> tailFallbackWaits_{0ull};
+    mutable std::atomic<UINT64> narrowedFenceGapTotal_{0ull};
+    mutable std::atomic<UINT64> provenWaitedTargetsMarked_{0ull};
+    mutable std::atomic<UINT64> provenWaitedPrefixSplits_{0ull};
+    mutable std::atomic<UINT64> execPendingCalls_{0ull};
+    mutable std::atomic<UINT64> execPendingNarrowed_{0ull};
+    mutable std::atomic<UINT64> execPendingIssued_{0ull};
+    mutable std::atomic<UINT64> execCrossUmaCalls_{0ull};
+    mutable std::atomic<UINT64> execCrossUmaNarrowed_{0ull};
+    mutable std::atomic<UINT64> execCrossUmaIssued_{0ull};
+    mutable std::atomic<UINT64> presentPendingCalls_{0ull};
+    mutable std::atomic<UINT64> presentPendingNarrowed_{0ull};
+    mutable std::atomic<UINT64> presentPendingIssued_{0ull};
 };
 
 // Returns true when all snapshotted consumer queue fences have reached their target

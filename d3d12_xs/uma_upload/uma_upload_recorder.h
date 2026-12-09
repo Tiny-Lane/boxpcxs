@@ -343,26 +343,57 @@ inline bool IsAsyncImmediateUploader(const ScarlettUmaUploader* uploader) noexce
 
 inline HRESULT WaitPendingAsyncUploadsOnQueue(
     ID3D12CommandQueue* consumerQueue,
-    uint32_t domainMask = kDomainAll) noexcept
+    uint32_t domainMask = kDomainAll,
+    const uma_upload::ConsumerResourceWaitFilter* filter = nullptr) noexcept
 {
-    if (!consumerQueue || domainMask == kDomainNone) return S_OK;
-    HRESULT hr = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().QueueGpuWaitLatest(
-        consumerQueue, domainMask);
+    const uint32_t effectiveDomain = filter ? (domainMask & filter->domainMask) : domainMask;
+    if (!consumerQueue || effectiveDomain == kDomainNone) return S_OK;
+    auto& waitReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+    const UINT64 issuedBefore = waitReg.SnapshotStats().gpuWaitsIssued;
+    struct ScopedCallSiteMetric {
+        const uma_upload::UmaAuxiliaryQueueWaitRegistry& reg;
+        const uma_upload::ConsumerResourceWaitFilter* filter;
+        UINT64 issuedBefore;
+        ~ScopedCallSiteMetric() noexcept
+        {
+            if (filter && filter->callSite != UploadWaitCallSite::Unspecified) {
+                const UINT64 issuedAfter = reg.SnapshotStats().gpuWaitsIssued;
+                reg.NoteCallSiteInvocation(
+                    filter->callSite,
+                    filter->CanNarrowToResources(),
+                    issuedAfter >= issuedBefore ? (issuedAfter - issuedBefore) : 0ull);
+            }
+        }
+    } callSiteMetric{waitReg, filter, issuedBefore};
+
+    HRESULT hr = S_OK;
+    if (filter) {
+        ConsumerResourceWaitFilter effectiveFilter = *filter;
+        effectiveFilter.domainMask = effectiveDomain;
+        hr = waitReg.QueueGpuWaitFiltered(consumerQueue, effectiveFilter);
+    } else {
+        hr = waitReg.QueueGpuWaitLatest(consumerQueue, effectiveDomain);
+    }
     if (FAILED(hr)) return hr;
     auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
     const auto registered = reg.uploaders.load(std::memory_order_acquire);
     if (registered) {
         for (const auto& entry : *registered) {
             if (const auto uploader = entry.lock()) {
-                hr = uploader->SyncPendingImmediateUploadsOnQueue(consumerQueue);
+                hr = uploader->SyncPendingImmediateUploadsOnQueue(consumerQueue, filter);
                 if (FAILED(hr)) return hr;
             }
         }
     }
-    if ((domainMask & kDomainTexture) != 0u) {
+    if ((effectiveDomain & kDomainTexture) != 0u) {
         TranslatedAsyncUploadHooks asyncHooks{};
-        if (SnapshotTranslatedAsyncUploadHooks(asyncHooks) && asyncHooks.waitPendingOnQueue) {
-            return asyncHooks.waitPendingOnQueue(consumerQueue);
+        if (SnapshotTranslatedAsyncUploadHooks(asyncHooks)) {
+            if (filter && asyncHooks.waitPendingFilteredOnQueue) {
+                return asyncHooks.waitPendingFilteredOnQueue(consumerQueue, filter);
+            }
+            if (asyncHooks.waitPendingOnQueue) {
+                return asyncHooks.waitPendingOnQueue(consumerQueue);
+            }
         }
     }
     return S_OK;
@@ -386,7 +417,8 @@ inline UINT64 TrimIdleImmediateUploaders(UINT64 minIdleMs = 5000ull) noexcept
 } // namespace uma_upload
 
 inline HRESULT ScarlettUmaUploader::SyncPendingImmediateUploadsOnQueue(
-    ID3D12CommandQueue* consumerQueue) noexcept
+    ID3D12CommandQueue* consumerQueue,
+    const uma_upload::ConsumerResourceWaitFilter* filter) noexcept
 {
     if (!consumerQueue) return S_OK;
     if (latestAsyncSubmittedFenceValue_.load(std::memory_order_acquire) == 0ull &&
@@ -400,33 +432,135 @@ inline HRESULT ScarlettUmaUploader::SyncPendingImmediateUploadsOnQueue(
     Microsoft::WRL::ComPtr<ID3D12Fence> copyF;
     UINT64 latestDirect = 0ull;
     UINT64 latestCopy = 0ull;
+    UINT64 completedDirect = 0ull;
+    UINT64 completedCopy = 0ull;
+    UINT64 neededDirect = 0ull;
+    UINT64 neededCopy = 0ull;
+    bool directFailClosed = false;
+    bool copyFailClosed = false;
+    bool directHasUncompleted = false;
+    bool copyHasUncompleted = false;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 8u> directMatched{};
+    size_t directMatchedCount = 0u;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 8u> copyMatched{};
+    size_t copyMatchedCount = 0u;
     {
         std::lock_guard<std::mutex> lock(immediateMutex_);
         if (!immediateQueue_) return S_OK;
         auto ring = uma_upload_detail::GetOrCreateImmediateAsyncRing(immediateQueue_.Get(), immediateFence_.Get());
-        if (ring) uma_upload_detail::SweepCompletedRingSlots(*ring.Get());
+        if (ring) {
+            bool directRemoved = false;
+            bool copyRemoved = false;
+            if (!uma_upload_detail::SweepCompletedRingSlots(*ring.Get(), &directRemoved, &copyRemoved)) {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
+        }
         latestDirect = latestAsyncSubmittedFenceValue_.load(std::memory_order_acquire);
         latestCopy = ring ? ring->latestCopyFenceValue.load(std::memory_order_acquire) : 0ull;
         if (latestDirect == 0ull && latestCopy == 0ull) return S_OK;
         dev = device_;
+        const bool canNarrow =
+            filter && filter->CanNarrowToResources() && SUCCEEDED(immediateSubmissionError_);
+        const auto scanRing = [&](
+            const auto& slots, ID3D12Fence* f, ID3D12CommandQueue* q, UINT64 latest,
+            UINT64& outCompleted, UINT64& outNeeded, bool& outFailClosed, bool& outUncompleted,
+            std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 8u>& outMatched,
+            size_t& outMatchedCount) noexcept -> HRESULT {
+            if (latest == 0ull || !f || consumerQueue == q) return S_OK;
+            const UINT64 completed = f->GetCompletedValue();
+            if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+            outCompleted = completed;
+            if (completed >= latest) return S_OK;
+            outUncompleted = true;
+            if (!canNarrow) {
+                outNeeded = latest;
+                outFailClosed = true;
+                return S_OK;
+            }
+            for (const auto& s : slots) {
+                if (s.fenceValue <= completed) continue;
+                if (!s.destination) {
+                    outNeeded = latest;
+                    outFailClosed = true;
+                    return S_OK;
+                }
+                if (filter->Contains(s.destination.Get())) {
+                    if (s.fenceValue > outNeeded) outNeeded = s.fenceValue;
+                    bool already = false;
+                    for (size_t i = 0u; i < outMatchedCount; ++i) {
+                        if (outMatched[i].Get() == s.destination.Get()) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!already && outMatchedCount < outMatched.size()) {
+                        outMatched[outMatchedCount++] = s.destination;
+                    }
+                }
+            }
+            return S_OK;
+        };
         if (latestDirect > 0ull) {
             directQ = immediateQueue_;
             directF = immediateFence_;
+            if (ring) {
+                const HRESULT scanHr = scanRing(
+                    ring->slots, directF.Get(), directQ.Get(), latestDirect,
+                    completedDirect, neededDirect, directFailClosed, directHasUncompleted,
+                    directMatched, directMatchedCount);
+                if (FAILED(scanHr)) return scanHr;
+            } else {
+                neededDirect = latestDirect;
+                directFailClosed = true;
+                directHasUncompleted = (consumerQueue != directQ.Get());
+            }
         }
         if (latestCopy > 0ull && ring) {
             copyQ = ring->copyQueue;
             copyF = ring->copyFence;
+            const HRESULT scanHr = scanRing(
+                ring->copySlots, copyF.Get(), copyQ.Get(), latestCopy,
+                completedCopy, neededCopy, copyFailClosed, copyHasUncompleted,
+                copyMatched, copyMatchedCount);
+            if (FAILED(scanHr)) return scanHr;
         }
     }
     auto& waitReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
-    if (latestDirect > 0ull && directF) {
-        const HRESULT hr = waitReg.QueueGpuWaitOnce(
-            consumerQueue, directF.Get(), latestDirect, dev.Get(), directQ.Get(), false);
-        if (hr != S_OK) return hr;
+    if (directHasUncompleted) {
+        if (directFailClosed || neededDirect >= latestDirect) {
+            waitReg.NoteTailFallbackWait();
+        } else if (neededDirect == 0ull) {
+            waitReg.NoteNarrowedDisjointSkip(
+                latestDirect > completedDirect ? (latestDirect - completedDirect) : 0ull);
+        } else {
+            waitReg.NoteNarrowedSubTailWait(latestDirect - neededDirect);
+        }
     }
-    if (latestCopy > 0ull && copyF) {
-        return waitReg.QueueGpuWaitOnce(
-            consumerQueue, copyF.Get(), latestCopy, dev.Get(), copyQ.Get(), false);
+    if (neededDirect > 0ull && directF) {
+        const HRESULT hr = waitReg.QueueGpuWaitOnce(
+            consumerQueue, directF.Get(), neededDirect, dev.Get(), directQ.Get(), false);
+        if (hr != S_OK) return hr;
+        for (size_t i = 0u; i < directMatchedCount; ++i) {
+            waitReg.NoteProvenWaitedResource(directMatched[i].Get());
+        }
+    }
+    if (copyHasUncompleted) {
+        if (copyFailClosed || neededCopy >= latestCopy) {
+            waitReg.NoteTailFallbackWait();
+        } else if (neededCopy == 0ull) {
+            waitReg.NoteNarrowedDisjointSkip(
+                latestCopy > completedCopy ? (latestCopy - completedCopy) : 0ull);
+        } else {
+            waitReg.NoteNarrowedSubTailWait(latestCopy - neededCopy);
+        }
+    }
+    if (neededCopy > 0ull && copyF) {
+        const HRESULT hr = waitReg.QueueGpuWaitOnce(
+            consumerQueue, copyF.Get(), neededCopy, dev.Get(), copyQ.Get(), false);
+        if (hr != S_OK) return hr;
+        for (size_t i = 0u; i < copyMatchedCount; ++i) {
+            waitReg.NoteProvenWaitedResource(copyMatched[i].Get());
+        }
     }
     return S_OK;
 }

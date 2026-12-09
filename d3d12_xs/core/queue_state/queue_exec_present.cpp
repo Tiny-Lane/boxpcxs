@@ -475,13 +475,87 @@ void RegisterDescriptorPoolPressureDrainOnce() noexcept
 StripedAtomicU64<16u> g_execReuseWaitTicks{};
 StripedAtomicU64<16u> g_execMirrorSyncTicks{};
 StripedAtomicU64<16u> g_execUploadSyncTicks{};
-// R129 measurement only: per-call-site counts for the two remaining global
-// upload waits in ExecuteCommandListsImmediate. Site A (own-queue async
-// uploads) already accumulates into g_execUploadSyncTicks; site B
-// (cross-queue UMA prologue uploads) accumulates into the ticks counter below.
+// R129 / A03 per-call-site counts and phase ticks for Execute and Present wait points.
+// Execute Site A (own-queue async/auxiliary uploads) accumulates into g_execUploadSyncTicks;
+// Execute Site B (cross-queue UMA prologue uploads) accumulates into g_execCrossUploadWaitTicks;
+// Present Sites P1..P4 track async-lane drain, held-queue drain, writeback-landed drain,
+// and auxiliary/immediate async upload waits symmetrically.
 StripedAtomicU64<16u> g_execPendingUploadWaitCalls{};
 StripedAtomicU64<16u> g_execCrossUploadWaitTicks{};
 StripedAtomicU64<16u> g_execCrossUploadWaitCalls{};
+StripedAtomicU64<16u> g_presentAsyncLaneDrainCalls{};
+StripedAtomicU64<16u> g_presentAsyncLaneDrainTicks{};
+StripedAtomicU64<16u> g_presentHeldQueueWaitCalls{};
+StripedAtomicU64<16u> g_presentHeldQueueWaitTicks{};
+StripedAtomicU64<16u> g_presentWritebackWaitCalls{};
+StripedAtomicU64<16u> g_presentWritebackWaitTicks{};
+StripedAtomicU64<16u> g_presentPendingUploadWaitCalls{};
+StripedAtomicU64<16u> g_presentUploadSyncTicks{};
+
+constexpr size_t kA03SubmitLatencyBucketCount = 24u;
+constexpr std::array<UINT64, kA03SubmitLatencyBucketCount> kA03SubmitLatencyUpperUs = {
+    8ull, 16ull, 24ull, 32ull, 48ull, 64ull, 96ull, 128ull,
+    192ull, 256ull, 384ull, 512ull, 768ull, 1024ull, 1536ull, 2048ull,
+    3072ull, 4096ull, 6144ull, 8192ull, 12288ull, 16384ull, 32768ull, UINT64_MAX
+};
+std::array<std::atomic<UINT64>, kA03SubmitLatencyBucketCount> g_a03CpuSubmitLatencyBuckets{};
+std::atomic<UINT64> g_a03CpuSubmitSampleCount{0ull};
+std::atomic<UINT64> g_a03CpuSubmitMaxTicks{0ull};
+StripedAtomicU64<16u> g_a03SubmittedTitleListsTotal{};
+StripedAtomicU64<16u> g_a03SubmittedProloguesTotal{};
+StripedAtomicU64<16u> g_a03SubmittedNativeListsTotal{};
+std::array<std::atomic<UINT64>, 4u> g_a03BatchSizeBuckets{}; // [0]=1, [1]=2..4, [2]=5..16, [3]=17+
+
+void RecordA03CpuSubmitLatencyTicks(UINT64 elapsedTicks) noexcept
+{
+    const UINT64 freq = QueryPerfFreqCached();
+    if (freq == 0ull) return;
+    const UINT64 elapsedUs = (elapsedTicks * 1000000ull) / freq;
+    size_t bucket = kA03SubmitLatencyBucketCount - 1u;
+    for (size_t i = 0u; i < kA03SubmitLatencyBucketCount - 1u; ++i) {
+        if (elapsedUs <= kA03SubmitLatencyUpperUs[i]) {
+            bucket = i;
+            break;
+        }
+    }
+    g_a03CpuSubmitLatencyBuckets[bucket].fetch_add(1ull, std::memory_order_relaxed);
+    g_a03CpuSubmitSampleCount.fetch_add(1ull, std::memory_order_relaxed);
+    UINT64 prevMax = g_a03CpuSubmitMaxTicks.load(std::memory_order_relaxed);
+    while (elapsedTicks > prevMax &&
+           !g_a03CpuSubmitMaxTicks.compare_exchange_weak(
+               prevMax, elapsedTicks, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+}
+
+void RecordA03SubmitBatchSizes(size_t titleLists, UINT prologueLists, size_t totalNativeLists) noexcept
+{
+    g_a03SubmittedTitleListsTotal.fetch_add(static_cast<UINT64>(titleLists), std::memory_order_relaxed);
+    g_a03SubmittedProloguesTotal.fetch_add(static_cast<UINT64>(prologueLists), std::memory_order_relaxed);
+    g_a03SubmittedNativeListsTotal.fetch_add(static_cast<UINT64>(totalNativeLists), std::memory_order_relaxed);
+    const size_t idx = (titleLists <= 1u) ? 0u : (titleLists <= 4u ? 1u : (titleLists <= 16u ? 2u : 3u));
+    g_a03BatchSizeBuckets[idx].fetch_add(1ull, std::memory_order_relaxed);
+}
+
+UINT64 ComputeA03CpuSubmitPercentileUs(
+    const std::array<UINT64, kA03SubmitLatencyBucketCount>& counts,
+    UINT64 totalSamples,
+    UINT64 maxUs,
+    UINT32 permille) noexcept
+{
+    if (totalSamples == 0ull) return 0ull;
+    const UINT64 rank = (std::max)(UINT64{1u}, (totalSamples * UINT64{permille} + 999ull) / 1000ull);
+    UINT64 accum = 0ull;
+    for (size_t i = 0u; i < kA03SubmitLatencyBucketCount; ++i) {
+        accum += counts[i];
+        if (accum >= rank) {
+            const UINT64 upper = kA03SubmitLatencyUpperUs[i];
+            if (upper == UINT64_MAX) {
+                return (std::max)(maxUs, UINT64{32768u});
+            }
+            return (maxUs > 0ull && maxUs < upper) ? maxUs : upper;
+        }
+    }
+    return maxUs;
+}
 StripedAtomicU64<16u> g_execRetainTicks{};
 StripedAtomicU64<16u> g_execSelUavRecTicks{};
 StripedAtomicU64<16u> g_execRbOrderWaitTicks{};
@@ -1454,7 +1528,22 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
     if (self->frameTiming && count && count <= 2u && planes) {
         QueryPerformanceCounter(&apiStart);
     }
+    const bool tracePerf = pc_compat::TraceEnabled();
+    const bool timePresent = tracePerf || Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+    const auto queryPresentTicks = []() noexcept -> UINT64 {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        return now.QuadPart > 0 ? static_cast<UINT64>(now.QuadPart) : 0ull;
+    };
+    g_presentAsyncLaneDrainCalls.fetch_add(1ull, std::memory_order_relaxed);
+    const UINT64 asyncDrainStart = timePresent ? queryPresentTicks() : 0ull;
     const HRESULT asyncHr = FlushTitleQueueAsyncLane(self);
+    if (timePresent && asyncDrainStart != 0ull) {
+        const UINT64 asyncDrainEnd = queryPresentTicks();
+        if (asyncDrainEnd >= asyncDrainStart) {
+            g_presentAsyncLaneDrainTicks.fetch_add(asyncDrainEnd - asyncDrainStart, std::memory_order_relaxed);
+        }
+    }
     if (FAILED(asyncHr)) return asyncHr;
     HRESULT observedRemoved = S_OK;
     if (IsDeviceRemovedObserved(&observedRemoved)) {
@@ -1467,12 +1556,30 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
     if (HeldQueueHub::Instance().HasAnyHeld()) {
         // Present orders only its own queue and leaves a timed-out recording
         // retained for the producer to release later.
+        g_presentHeldQueueWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
+        const UINT64 heldStart = timePresent ? queryPresentTicks() : 0ull;
         const HRESULT flushHr = HeldQueueHub::Instance().WaitForRetained(self);
+        if (timePresent && heldStart != 0ull) {
+            const UINT64 heldEnd = queryPresentTicks();
+            if (heldEnd >= heldStart) {
+                g_presentHeldQueueWaitTicks.fetch_add(heldEnd - heldStart, std::memory_order_relaxed);
+            }
+        }
         if (FAILED(flushHr)) return flushHr;
     }
     const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
     if (FAILED(dependencyHr)) return dependencyHr;
-    QueueWritebackTimeline::Instance().EnsureLanded(10u);
+    g_presentWritebackWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
+    {
+        const UINT64 wbStart = timePresent ? queryPresentTicks() : 0ull;
+        QueueWritebackTimeline::Instance().EnsureLanded(10u);
+        if (timePresent && wbStart != 0ull) {
+            const UINT64 wbEnd = queryPresentTicks();
+            if (wbEnd >= wbStart) {
+                g_presentWritebackWaitTicks.fetch_add(wbEnd - wbStart, std::memory_order_relaxed);
+            }
+        }
+    }
     GpuValueSyncHub::Instance().CollectCompleted();
     if (IsDeviceRemovedObserved(&observedRemoved)) return observedRemoved;
     EnsureDirectStorageWriteNotifyHooked();
@@ -1494,8 +1601,6 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             }
         }
     }
-    const bool tracePerf = pc_compat::TraceEnabled();
-    const bool timePresent = tracePerf || Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
     LARGE_INTEGER presentStart{};
     LARGE_INTEGER presentEnd{};
     ComPtr<ID3D12CommandQueue> activeQueue;
@@ -1607,8 +1712,81 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             self->presenter.SetPanelTelemetry(panelTel);
         }
         {
+            // A03 / R129: Narrow Present upload waits from auxiliary queue tail to the
+            // actual presented plane resources whenever no diagnostic frame capture is active
+            // and every plane resource unwraps cleanly.
+            std::array<const ID3D12Resource*, 16u> presentResources{};
+            size_t presentResCount = 0u;
+            bool presentSetComplete =
+                (selectedCaptureFrame == pc_compat::ScarlettCaptureFrame{}) && !selectedCaptureIsGbuffer;
+            uint32_t presentDomainMask = pc_compat::uma_upload::kDomainTexture;
+            if (count > 0u) {
+                if (!planes) {
+                    presentSetComplete = false;
+                    presentDomainMask = pc_compat::uma_upload::kDomainAll;
+                } else {
+                    for (UINT p = 0u; presentSetComplete && p < count; ++p) {
+                        if (planes[p].resourceCount > 0u && !planes[p].resources) {
+                            presentSetComplete = false;
+                            presentDomainMask = pc_compat::uma_upload::kDomainAll;
+                            break;
+                        }
+                        for (UINT r = 0u; r < planes[p].resourceCount; ++r) {
+                            if (!planes[p].resources[r]) continue;
+                            ID3D12Resource* unwrapped =
+                                pc_compat::ScarlettResource::Unwrap(planes[p].resources[r]);
+                            if (!unwrapped) {
+                                presentSetComplete = false;
+                                presentDomainMask = pc_compat::uma_upload::kDomainAll;
+                                break;
+                            }
+                            if (unwrapped->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                                presentDomainMask = pc_compat::uma_upload::kDomainAll;
+                            }
+                            bool dup = false;
+                            for (size_t k = 0u; k < presentResCount; ++k) {
+                                if (presentResources[k] == unwrapped) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                if (presentResCount >= presentResources.size()) {
+                                    presentSetComplete = false;
+                                    break;
+                                }
+                                presentResources[presentResCount++] = unwrapped;
+                            }
+                        }
+                    }
+                }
+            }
+            if (presentSetComplete && presentResCount > 1u) {
+                std::sort(presentResources.begin(),
+                          presentResources.begin() + static_cast<std::ptrdiff_t>(presentResCount),
+                          std::less<const ID3D12Resource*>{});
+            }
+            pc_compat::uma_upload::ConsumerResourceWaitFilter presentWaitFilter{};
+            presentWaitFilter.sortedResources =
+                (presentSetComplete && presentResCount > 0u) ? presentResources.data() : nullptr;
+            presentWaitFilter.resourceCount = presentSetComplete ? presentResCount : 0u;
+            presentWaitFilter.domainMask = presentDomainMask;
+            presentWaitFilter.callSite = pc_compat::uma_upload::UploadWaitCallSite::PresentPending;
+            presentWaitFilter.provenComplete = presentSetComplete;
+            presentWaitFilter.callerHoldsStrongRefs = presentSetComplete;
+
             const auto order = QueueWritebackTimeline::Instance().LockSubmission(self);
-            hr = pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(activeQueue.Get());
+            g_presentPendingUploadWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
+            const UINT64 presentWaitStart = timePresent ? queryPresentTicks() : 0ull;
+            hr = pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(
+                activeQueue.Get(), presentDomainMask, &presentWaitFilter);
+            if (timePresent && presentWaitStart != 0ull) {
+                const UINT64 presentWaitEnd = queryPresentTicks();
+                if (presentWaitEnd >= presentWaitStart) {
+                    g_presentUploadSyncTicks.fetch_add(
+                        presentWaitEnd - presentWaitStart, std::memory_order_relaxed);
+                }
+            }
             if (FAILED(hr)) queue_sync_detail::RecordQueueDependencyFailure(self, hr);
         }
         queue_state_detail::NoteUnconditionalQueueWork();
@@ -2049,6 +2227,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
             }
             counters.execListsTicks.fetch_add(accountedElapsed, std::memory_order_relaxed);
             counters.execListsCount.fetch_add(1ull, std::memory_order_relaxed);
+            RecordA03CpuSubmitLatencyTicks(accountedElapsed);
         }
     } execAccountant{phase, phaseProfileEnabled, execStart, trapTicks, subphasesAccounted, queryNowTicks};
     queue_state_detail::NoteUnconditionalQueueWork();
@@ -2093,6 +2272,8 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 std::vector<pc_compat::PlacedBufferReadback> placedBufferReadbacks;
                 std::vector<ScarlettRecordedValueWrite> recordedValueWrites;
                 std::vector<ID3D12Resource*> mappedTexWrites;
+                std::vector<const ID3D12Resource*> consumerWaitResources;
+                std::vector<IUnknown*> leaseResourcesScratch;
                 void BeginKeepAliveDedup()
                 {
                     keepAliveDedupActive = false;
@@ -2296,6 +2477,8 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     resetVec(placedBufferReadbacks, 64u);
                     resetVec(recordedValueWrites, 256u);
                     resetVec(mappedTexWrites, 64u);
+                    resetVec(consumerWaitResources, 4096u);
+                    resetVec(leaseResourcesScratch, 4096u);
                 }
             };
             static thread_local ExecScratch tlExecScratch;
@@ -2475,6 +2658,11 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
             auto& layoutObjects = tlExecScratch.layoutObjects;
             auto& physicalLayouts = tlExecScratch.physicalLayouts;
             auto& directHeaps = tlExecScratch.directHeaps;
+            auto& consumerWaitResources = tlExecScratch.consumerWaitResources;
+            auto& leaseResourcesScratch = tlExecScratch.leaseResourcesScratch;
+            consumerWaitResources.clear();
+            leaseResourcesScratch.clear();
+            bool consumerResourcesProvenComplete = true;
             // Single-pass submission prep: vtables were already validated when building
             // guardedLists, so collect native lists, SubmissionAccessEnvelope, leases,
             // readbacks, sync records, slot memory, mapped textures, layouts, and
@@ -2655,6 +2843,21 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 // reader in this file; deleted. Packet/sync value-wait handling
                 // reads RecordedCmdListValueWaits at its own sites.
                 tlExecScratch.RetainRecordingObjects(*list, tempAppendPreloaded);
+                if (list->standardView ||
+                    list->externalNativeUsedInRecording ||
+                    list->desktopEverUnwrapped ||
+                    list->slotMemoryUsedInList ||
+                    list->hasUnleasedDirectViewTable ||
+                    list->bvhRaytracingActive ||
+                    list->indirectClampScratch != nullptr) {
+                    consumerResourcesProvenComplete = false;
+                }
+                if (consumerResourcesProvenComplete && list->recordingOwner != nullptr) {
+                    for (const auto& segObj : list->segmentObjects) {
+                        if (segObj) leaseResourcesScratch.push_back(segObj.Get());
+                    }
+                    list->computeRecording.AppendSubmissionObjects(leaseResourcesScratch);
+                }
 
                 if (!anyTimestamps && list->timestamps.HasTimestamps()) {
                     anyTimestamps = true;
@@ -2823,6 +3026,13 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     if (trackWritableUses) {
                         table->AppendRetainedResources(layoutObjects);
                     }
+                    if (consumerResourcesProvenComplete) {
+                        if (unresolved.slot != UINT_MAX || table->HasUnresolvedSlot()) {
+                            consumerResourcesProvenComplete = false;
+                        } else {
+                            table->AppendRetainedResources(leaseResourcesScratch);
+                        }
+                    }
                 }
                 if (trackWritableUses && list->recordingOwner) {
                     for (const auto& object : list->segmentObjects) layoutObjects.push_back(object.Get());
@@ -2856,6 +3066,44 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
             }
             if (packetPtr && !needSyncAllHeaps) {
                 accessEnvelope.touchedMirroredHeaps = packetPtr->accessEnvelope.touchedMirroredHeaps;
+            }
+            if (!directHeaps.empty() || slotMemory != nullptr) {
+                consumerResourcesProvenComplete = false;
+            }
+            constexpr size_t kMaxNarrowedConsumerResources = 8192u;
+            const auto sortAndDedupConsumerResources = [&]() noexcept {
+                if (!consumerResourcesProvenComplete || consumerWaitResources.size() <= 1u) {
+                    return;
+                }
+                std::sort(consumerWaitResources.begin(), consumerWaitResources.end(),
+                          std::less<const ID3D12Resource*>{});
+                consumerWaitResources.erase(
+                    std::unique(consumerWaitResources.begin(), consumerWaitResources.end()),
+                    consumerWaitResources.end());
+            };
+            if (consumerResourcesProvenComplete && SUCCEEDED(result) && !native.empty()) {
+                const size_t totalCandidateObjs =
+                    tlExecScratch.keepAlive.size() + leaseResourcesScratch.size();
+                if (totalCandidateObjs > kMaxNarrowedConsumerResources) {
+                    consumerResourcesProvenComplete = false;
+                    leaseResourcesScratch.clear();
+                } else {
+                    consumerWaitResources.reserve(totalCandidateObjs);
+                    // ID3D12Resource single-inherits from IUnknown with zero pointer offset;
+                    // ConsumerResourceWaitFilter::Contains performs pointer-identity comparisons
+                    // only (never dereferencing sortedResources), and producer slots supply
+                    // typed live ID3D12Resource* pointers for any matched target.
+                    for (IUnknown* obj : tlExecScratch.keepAlive) {
+                        if (obj) consumerWaitResources.push_back(reinterpret_cast<const ID3D12Resource*>(obj));
+                    }
+                    for (IUnknown* obj : leaseResourcesScratch) {
+                        if (obj) consumerWaitResources.push_back(reinterpret_cast<const ID3D12Resource*>(obj));
+                    }
+                    leaseResourcesScratch.clear();
+                    sortAndDedupConsumerResources();
+                }
+            } else {
+                leaseResourcesScratch.clear();
             }
             if (SUCCEEDED(result) && native.empty() &&
                 deferredCompletionWrites.empty() &&
@@ -3104,6 +3352,18 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 if (SUCCEEDED(result)) {
                     // Tile mappings and translated uploads can be active without an immediate uploader.
                     // Serialize a failed dependency with later title fence publication.
+                    pc_compat::uma_upload::ConsumerResourceWaitFilter execPendingFilter{};
+                    execPendingFilter.sortedResources =
+                        (consumerResourcesProvenComplete && !consumerWaitResources.empty())
+                            ? consumerWaitResources.data()
+                            : nullptr;
+                    execPendingFilter.resourceCount =
+                        consumerResourcesProvenComplete ? consumerWaitResources.size() : 0u;
+                    execPendingFilter.domainMask = pc_compat::uma_upload::kDomainAll;
+                    execPendingFilter.callSite = pc_compat::uma_upload::UploadWaitCallSite::ExecutePending;
+                    execPendingFilter.provenComplete = consumerResourcesProvenComplete;
+                    execPendingFilter.callerHoldsStrongRefs = consumerResourcesProvenComplete;
+
                     const auto order = QueueWritebackTimeline::Instance().LockSubmission(self);
                     const UINT64 waitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                     // R144: this call count is consumed only by the
@@ -3114,10 +3374,12 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         g_execPendingUploadWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
                     }
                     result = self->submission.WithActiveQueue(
-                        [self](ID3D12CommandQueue* q) noexcept {
+                        [self, &execPendingFilter](ID3D12CommandQueue* q) noexcept {
                             const HRESULT priorFailure = self->dependencyFailure.load(std::memory_order_acquire);
                             return FAILED(priorFailure)
-                                ? priorFailure : pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(q);
+                                ? priorFailure
+                                : pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(
+                                      q, pc_compat::uma_upload::kDomainAll, &execPendingFilter);
                         });
                     if (FAILED(result)) RecordQueueDependencyFailure(self, result);
                     if (phaseProfileEnabled) {
@@ -3399,6 +3661,41 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                             // direct/dynamic table UAVs, shadow post-syncs, alias copies) AFTER
                             // this batch's UMA prologue finishes snapshotting CPU writes.
                             PublishSubmissionGpuWrites(tlUmaPlan);
+                            if (consumerResourcesProvenComplete && !tlUmaPlan.Empty()) {
+                                const size_t prevResSize = consumerWaitResources.size();
+                                for (const auto& entry : tlUmaPlan.entries) {
+                                    if (entry.nativeBuffer &&
+                                        !std::binary_search(consumerWaitResources.begin(),
+                                                            consumerWaitResources.begin() +
+                                                                static_cast<std::ptrdiff_t>(prevResSize),
+                                                            static_cast<const ID3D12Resource*>(entry.nativeBuffer),
+                                                            std::less<const ID3D12Resource*>{})) {
+                                        if (consumerWaitResources.size() >= kMaxNarrowedConsumerResources) {
+                                            consumerResourcesProvenComplete = false;
+                                            break;
+                                        }
+                                        consumerWaitResources.push_back(entry.nativeBuffer);
+                                    }
+                                }
+                                for (const auto& gw : tlUmaPlan.gpuWrites) {
+                                    if (!consumerResourcesProvenComplete) break;
+                                    if (gw.resource &&
+                                        !std::binary_search(consumerWaitResources.begin(),
+                                                            consumerWaitResources.begin() +
+                                                                static_cast<std::ptrdiff_t>(prevResSize),
+                                                            static_cast<const ID3D12Resource*>(gw.resource),
+                                                            std::less<const ID3D12Resource*>{})) {
+                                        if (consumerWaitResources.size() >= kMaxNarrowedConsumerResources) {
+                                            consumerResourcesProvenComplete = false;
+                                            break;
+                                        }
+                                        consumerWaitResources.push_back(gw.resource);
+                                    }
+                                }
+                                if (consumerResourcesProvenComplete && consumerWaitResources.size() != prevResSize) {
+                                    sortAndDedupConsumerResources();
+                                }
+                            }
                             if (phaseProfileEnabled) {
                                 const UINT64 umaSyncEnd = queryNowTicks();
                                 if (umaSyncEnd >= umaSyncStart) {
@@ -3835,7 +4132,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         if (!umaSubmissionLock.owns_lock()) return;
                         if (readbackOrder.nativeExecuted && fenceValue != 0ull && umaBufferUpload.list) {
                             NoteUmaBufferPrologueSubmitted(queueDesktopDevice, self->desktop.Get(),
-                                ensureCurrentQueueFence(), fenceValue);
+                                ensureCurrentQueueFence(), fenceValue, umaBufferUpload.destinations);
                         }
                         FinishUmaBufferPrologueUpload(umaBufferUpload, readbackOrder.nativeExecuted);
                         umaSubmissionLock.unlock();
@@ -3878,12 +4175,25 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     if (SUCCEEDED(result)) {
                         // COPY does not take the Direct/Compute writer lock. Keep
                         // every UMA wait, prepared batch and fence handoff ordered.
+                        pc_compat::uma_upload::ConsumerResourceWaitFilter execCrossUmaFilter{};
+                        execCrossUmaFilter.sortedResources =
+                            (consumerResourcesProvenComplete && !consumerWaitResources.empty())
+                                ? consumerWaitResources.data()
+                                : nullptr;
+                        execCrossUmaFilter.resourceCount =
+                            consumerResourcesProvenComplete ? consumerWaitResources.size() : 0u;
+                        execCrossUmaFilter.domainMask = pc_compat::uma_upload::kDomainGeometryBuffer;
+                        execCrossUmaFilter.callSite = pc_compat::uma_upload::UploadWaitCallSite::ExecuteCrossUma;
+                        execCrossUmaFilter.provenComplete = consumerResourcesProvenComplete;
+                        execCrossUmaFilter.callerHoldsStrongRefs = consumerResourcesProvenComplete;
+
                         umaSubmissionLock = LockUmaBufferPrologueSubmission();
                         const UINT64 crossWaitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                         if (phaseProfileEnabled) {
                             g_execCrossUploadWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
                         }
-                        result = WaitForCrossQueueUmaBufferUploads(queueDesktopDevice, self->desktop.Get());
+                        result = WaitForCrossQueueUmaBufferUploads(
+                            queueDesktopDevice, self->desktop.Get(), &execCrossUmaFilter);
                         if (phaseProfileEnabled && crossWaitStart != 0ull) {
                             const UINT64 crossWaitEnd = queryNowTicks();
                             if (crossWaitEnd >= crossWaitStart) {
@@ -4044,6 +4354,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         ensureCurrentQueueFence();
                     }
                     if (readbackOrder.nativeExecuted) {
+                        RecordA03SubmitBatchSizes(submittedLists.size(), prologueCount, native.size());
                         if (collectMappedTexWrites) {
                             pc_compat::MappedTextureReadbackHub::Instance().NoteSubmittedCopies(
                                 queueDesktopDevice, mappedTexWrites, mappedTexAfterKeepAlive.Get());
@@ -5001,6 +5312,83 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             static_cast<unsigned long long>(phase.nativeRecordingCreated.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(phase.nativeRecordingReused.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(phase.nativeRecordingFallback.load(std::memory_order_relaxed))));
+
+        {
+            const auto auxStats = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().SnapshotStats();
+            std::array<UINT64, kA03SubmitLatencyBucketCount> latSnap{};
+            UINT64 latTotal = 0ull;
+            for (size_t b = 0u; b < kA03SubmitLatencyBucketCount; ++b) {
+                latSnap[b] = g_a03CpuSubmitLatencyBuckets[b].load(std::memory_order_relaxed);
+                latTotal += latSnap[b];
+            }
+            const UINT64 qpcFreq = QueryPerfFreqCached();
+            const UINT64 maxSubmitUs = (qpcFreq != 0ull)
+                ? ((g_a03CpuSubmitMaxTicks.load(std::memory_order_relaxed) * 1000000ull) / qpcFreq)
+                : 0ull;
+            const UINT64 p50Us = ComputeA03CpuSubmitPercentileUs(latSnap, latTotal, maxSubmitUs, 500u);
+            const UINT64 p95Us = ComputeA03CpuSubmitPercentileUs(latSnap, latTotal, maxSubmitUs, 950u);
+            const UINT64 p99Us = ComputeA03CpuSubmitPercentileUs(latSnap, latTotal, maxSubmitUs, 990u);
+            const UINT64 titleListsTot = g_a03SubmittedTitleListsTotal.load(std::memory_order_relaxed);
+            const UINT64 prologuesTot = g_a03SubmittedProloguesTotal.load(std::memory_order_relaxed);
+            const UINT64 nativeListsTot = g_a03SubmittedNativeListsTotal.load(std::memory_order_relaxed);
+            const UINT64 b1 = g_a03BatchSizeBuckets[0].load(std::memory_order_relaxed);
+            const UINT64 b4 = g_a03BatchSizeBuckets[1].load(std::memory_order_relaxed);
+            const UINT64 b16 = g_a03BatchSizeBuckets[2].load(std::memory_order_relaxed);
+            const UINT64 b17p = g_a03BatchSizeBuckets[3].load(std::memory_order_relaxed);
+            const UINT64 submittedBatches = b1 + b4 + b16 + b17p;
+            const double avgTitleBatch = submittedBatches > 0ull
+                ? (static_cast<double>(titleListsTot) / static_cast<double>(submittedBatches))
+                : 0.0;
+            appendFmt(std::snprintf(line, sizeof(line),
+                "[pc_compat][a03_submit_metrics] presentWaits(uploadCalls=%llu upload=%.2fms asyncDrain=%llu/%.2fms "
+                "held=%llu/%.2fms writeback=%llu/%.2fms) auxWait(issued=%llu dedupSkip=%llu doneSkip=%llu "
+                "domainSkip=%llu disjointSkip=%llu subTail=%llu tailFallback=%llu fenceGapSaved=%llu "
+                "provenMarked=%llu prefixSplits=%llu) sites(execPend=%llu/%llu/%llu execCross=%llu/%llu/%llu "
+                "presPend=%llu/%llu/%llu) batching(submits=%llu titleLists=%llu prologues=%llu nativeLists=%llu "
+                "avgBatch=%.2f hist1_4_16_17p=%llu/%llu/%llu/%llu) cpuSubmitUs(samples=%llu p50=%llu p95=%llu "
+                "p99=%llu max=%llu)\n",
+                static_cast<unsigned long long>(g_presentPendingUploadWaitCalls.load(std::memory_order_relaxed)),
+                static_cast<double>(g_presentUploadSyncTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<unsigned long long>(g_presentAsyncLaneDrainCalls.load(std::memory_order_relaxed)),
+                static_cast<double>(g_presentAsyncLaneDrainTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<unsigned long long>(g_presentHeldQueueWaitCalls.load(std::memory_order_relaxed)),
+                static_cast<double>(g_presentHeldQueueWaitTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<unsigned long long>(g_presentWritebackWaitCalls.load(std::memory_order_relaxed)),
+                static_cast<double>(g_presentWritebackWaitTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<unsigned long long>(auxStats.gpuWaitsIssued),
+                static_cast<unsigned long long>(auxStats.gpuWaitsDedupSkipped),
+                static_cast<unsigned long long>(auxStats.gpuWaitsCompletedSkipped),
+                static_cast<unsigned long long>(auxStats.domainFilteredSkips),
+                static_cast<unsigned long long>(auxStats.narrowedDisjointSkips),
+                static_cast<unsigned long long>(auxStats.narrowedSubTailWaits),
+                static_cast<unsigned long long>(auxStats.tailFallbackWaits),
+                static_cast<unsigned long long>(auxStats.narrowedFenceGapTotal),
+                static_cast<unsigned long long>(auxStats.provenWaitedTargetsMarked),
+                static_cast<unsigned long long>(auxStats.provenWaitedPrefixSplits),
+                static_cast<unsigned long long>(auxStats.execPendingCalls),
+                static_cast<unsigned long long>(auxStats.execPendingNarrowed),
+                static_cast<unsigned long long>(auxStats.execPendingIssued),
+                static_cast<unsigned long long>(auxStats.execCrossUmaCalls),
+                static_cast<unsigned long long>(auxStats.execCrossUmaNarrowed),
+                static_cast<unsigned long long>(auxStats.execCrossUmaIssued),
+                static_cast<unsigned long long>(auxStats.presentPendingCalls),
+                static_cast<unsigned long long>(auxStats.presentPendingNarrowed),
+                static_cast<unsigned long long>(auxStats.presentPendingIssued),
+                static_cast<unsigned long long>(submittedBatches),
+                static_cast<unsigned long long>(titleListsTot),
+                static_cast<unsigned long long>(prologuesTot),
+                static_cast<unsigned long long>(nativeListsTot),
+                avgTitleBatch,
+                static_cast<unsigned long long>(b1),
+                static_cast<unsigned long long>(b4),
+                static_cast<unsigned long long>(b16),
+                static_cast<unsigned long long>(b17p),
+                static_cast<unsigned long long>(latTotal),
+                static_cast<unsigned long long>(p50Us),
+                static_cast<unsigned long long>(p95Us),
+                static_cast<unsigned long long>(p99Us),
+                static_cast<unsigned long long>(maxSubmitUs)));
+        }
 
         const auto& retire = pc_compat::GetScarlettSubmissionWaitProfile();
         appendFmt(std::snprintf(line, sizeof(line),

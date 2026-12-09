@@ -1392,6 +1392,9 @@ bool TryRecordTranslatedComputeOptimized(
             }
             if (!isSampler) {
                 const bool isDirectVis = (storedLeasePtr == nullptr);
+                if (isDirectVis) {
+                    self->hasUnleasedDirectViewTable = true;
+                }
                 const bool publishedUavs = storedLeasePtr && storedLeasePtr->HasPublishedUavBindings();
                 // Materialization can replace lazy/packed descriptors. A pre-resolve
                 // token snapshot must not drive barriers or resource ownership after
@@ -2467,14 +2470,23 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
     const auto refresh = (tableRefreshCtx.resourceRegistry || self->descriptors)
         ? &RefreshComputeTableUmaBuffersTrampoline : nullptr;
     self->PrepareDynamicTableLeases();
-    // Reserve holding-vector capacity before recording so registering the
-    // bound leases after the dispatch cannot fail allocation afterwards.
+    auto& boundLeases = self->nativeComputeBoundLeasesScratch;
+    struct ScopedClearBoundLeases {
+        decltype(self->nativeComputeBoundLeasesScratch)& leases;
+        ~ScopedClearBoundLeases() noexcept { leases.clear(); }
+    } clearBoundLeasesGuard{boundLeases};
+    boundLeases.clear();
+    // Pre-reserve BOTH the holding vector and the reusable dispatch scratch
+    // before recording so TryRecordNativeDispatch lease collection and
+    // post-dispatch handoff cannot fail vector allocation afterwards.
     try {
         ReserveForAppend(self->dynamicTableLeases, Rec::kMaxRootTables);
+        if (boundLeases.capacity() < Rec::kMaxRootTables) {
+            boundLeases.reserve(Rec::kMaxRootTables);
+        }
     } catch (...) {
         return {Rec::DispatchOutcome::StrictRejected, E_OUTOFMEMORY, "oom-retain"};
     }
-    std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> boundLeases;
     const auto report = self->computeRecording.TryRecordNativeDispatch(
         boundLeases, self->desktop.Get(), self->descriptors.get(), activeHeaps,
         exec.groupsX, exec.groupsY, exec.groupsZ,
@@ -2483,6 +2495,9 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
     const bool recorded = report.outcome == Rec::DispatchOutcome::RecordedNative;
     fallbackShadowSync.Finish(recorded);
     if (recorded) {
+        if (report.boundUnleasedDirectViewTable) {
+            self->hasUnleasedDirectViewTable = true;
+        }
         for (auto& boundLease : boundLeases) {
             const auto* const boundLeasePtr = boundLease.Get();
             // Deferred GPU-write registration is per actual dispatch, not per

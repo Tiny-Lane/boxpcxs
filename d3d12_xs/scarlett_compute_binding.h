@@ -537,6 +537,7 @@ public:
         UINT effectiveGroupsY = 0u;
         UINT effectiveGroupsZ = 0u;
         bool convertedThreadDimensions = false;
+        bool boundUnleasedDirectViewTable = false;
     };
 
     void BindComputePipeline(

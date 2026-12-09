@@ -111,7 +111,7 @@ struct TrackedCopyBarrierContext : cmdlist_core_detail::CommonCopyBarrierContext
             for (UINT i = 0u; i < self->textureCount; ++i) {
                 barrierResources[self->count + i] = self->textures[i].resource;
             }
-            const HRESULT retainHr = cmdlist_core_detail::RetainTransferResourcesDedup(self->owner.transferResources,
+            const HRESULT retainHr = cmdlist_core_detail::RetainTransferResourcesDedup(self->owner,
                 std::span(barrierResources).first(self->count + self->textureCount));
             if (FAILED(retainHr)) return retainHr;
 
@@ -238,7 +238,7 @@ bool StageIntraSubresourceTextureCopy(
 
     // Keep both resources alive even if recording stops after the first copy.
     ID3D12Resource* const copyResources[]{resource, tmpTex.Get()};
-    outHr = cmdlist_core_detail::RetainTransferResourcesDedup(self->transferResources, copyResources);
+    outHr = cmdlist_core_detail::RetainTransferResourcesDedup(*self, copyResources);
     if (FAILED(outHr)) {
         return false;
     }
@@ -633,7 +633,7 @@ HRESULT RecordBufferMediatedTextureRegionCopy(
     if (!tmpBuf) return E_OUTOFMEMORY;
 
     ID3D12Resource* const retainArr[3] = {dstNative, srcNative, tmpBuf.Get()};
-    const HRESULT retainHr = cmdlist_core_detail::RetainTransferResourcesDedup(self->transferResources, retainArr);
+    const HRESULT retainHr = cmdlist_core_detail::RetainTransferResourcesDedup(*self, retainArr);
     if (FAILED(retainHr)) return retainHr;
 
     if (side) {
@@ -1425,7 +1425,7 @@ HRESULT ScarlettCommandList::RecordBufferCopy(
                             selfHr = E_OUTOFMEMORY;
                         } else {
                             ID3D12Resource* const copies[]{dstNat, tmpBuf.Get()};
-                            selfHr = cmdlist_core_detail::RetainTransferResourcesDedup(self->transferResources, copies);
+                            selfHr = cmdlist_core_detail::RetainTransferResourcesDedup(*self, copies);
                         }
                     }
                     if (SUCCEEDED(selfHr)) {
@@ -1627,7 +1627,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
             if (SUCCEEDED(self->desktop.As(&list1)) && list1) {
                 resolvedViaRegion = true;
                 ID3D12Resource* const resolveResources[]{dstNative, srcNative};
-                hr = cmdlist_core_detail::RetainTransferResourcesDedup(self->transferResources, resolveResources);
+                hr = cmdlist_core_detail::RetainTransferResourcesDedup(*self, resolveResources);
                 if (SUCCEEDED(hr)) {
                     hr = TrackedCopyBarrierContext::PreSync(self->desktop.Get(), srcNative, true, &barrierCtx);
                 }

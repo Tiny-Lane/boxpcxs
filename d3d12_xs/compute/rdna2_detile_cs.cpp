@@ -1714,8 +1714,10 @@ size_t Rdna2AsyncTextureUploader::CollectCompletedLocked(
         }
         cb = {};
         slot.retainedResources.clear();
+        slot.destResourcesOffset = 0u;
         slot.fenceValue = 0ull;
         slot.inFlight = false;
+        slot.signalFailed = false;
     }
     if (!deviceRemoved) lastCompletedFence_.store((std::max)(maxCompleted, completedFence), std::memory_order_release);
     return doneCount;
@@ -1809,6 +1811,96 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWait(ID3D12CommandQueue* consumerQueu
         /*strictDeviceMismatch=*/(targetFenceValue != 0ull));
 }
 
+HRESULT Rdna2AsyncTextureUploader::QueueGpuWaitFiltered(
+    ID3D12CommandQueue* consumerQueue,
+    const uma_upload::ConsumerResourceWaitFilter* filter) noexcept
+{
+    if (!consumerQueue) return E_POINTER;
+    if (!IsReady()) return S_FALSE;
+    const UINT64 submittedNow = lastSubmittedFence_.load(std::memory_order_acquire);
+    if (submittedNow == 0ull) return S_OK;
+    if (lastCompletedFence_.load(std::memory_order_acquire) >= submittedNow) return S_OK;
+
+    ComPtr<ID3D12Device> dev;
+    ComPtr<ID3D12CommandQueue> ownQueue;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 tail = 0ull;
+    UINT64 completed = 0ull;
+    UINT64 needed = 0ull;
+    bool failClosed = false;
+    std::array<ComPtr<ID3D12Resource>, 8u> matched{};
+    size_t matchedCount = 0u;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!ready_.load(std::memory_order_relaxed) || !fence_ || !queue_) return S_FALSE;
+        if (consumerQueue == queue_.Get()) return S_OK;
+        tail = lastSubmittedFence_.load(std::memory_order_acquire);
+        if (tail == 0ull) return S_OK;
+        completed = fence_->GetCompletedValue();
+        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (completed >= tail) {
+            UINT64 prev = lastCompletedFence_.load(std::memory_order_relaxed);
+            while (prev < completed &&
+                   !lastCompletedFence_.compare_exchange_weak(
+                       prev, completed, std::memory_order_release, std::memory_order_relaxed)) {}
+            return S_OK;
+        }
+        dev = device_;
+        ownQueue = queue_;
+        fence = fence_;
+        if (!filter || !filter->CanNarrowToResources()) {
+            failClosed = true;
+            needed = tail;
+        } else {
+            for (const auto& slot : ring_) {
+                if (!slot.inFlight || slot.fenceValue <= completed) continue;
+                if (slot.signalFailed || slot.destResourcesOffset >= slot.retainedResources.size()) {
+                    failClosed = true;
+                    needed = tail;
+                    break;
+                }
+                for (size_t k = slot.destResourcesOffset; k < slot.retainedResources.size(); ++k) {
+                    const auto& res = slot.retainedResources[k];
+                    if (filter->Contains(res.Get())) {
+                        needed = (std::max)(needed, slot.fenceValue);
+                        bool already = false;
+                        for (size_t m = 0u; m < matchedCount; ++m) {
+                            if (matched[m].Get() == res.Get()) {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if (!already && matchedCount < matched.size()) {
+                            matched[matchedCount++] = res;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    auto& waitReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+    if (failClosed || needed >= tail) {
+        waitReg.NoteTailFallbackWait();
+        needed = tail;
+    } else if (needed == 0ull) {
+        waitReg.NoteNarrowedDisjointSkip(tail > completed ? (tail - completed) : 0ull);
+        return S_OK;
+    } else {
+        waitReg.NoteNarrowedSubTailWait(tail - needed);
+    }
+
+    const HRESULT hr = waitReg.QueueGpuWaitOnce(
+        consumerQueue, fence.Get(), needed, dev.Get(), ownQueue.Get(),
+        /*strictDeviceMismatch=*/false);
+    if (SUCCEEDED(hr) && needed > completed) {
+        for (size_t i = 0u; i < matchedCount; ++i) {
+            waitReg.NoteProvenWaitedResource(matched[i].Get());
+        }
+    }
+    return hr;
+}
+
 HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
     std::span<const TextureUploadJob> jobs, CompletionCallback completionCallback,
     UINT64* outFenceValue, std::vector<HRESULT>* outJobResults, bool* outDependencyWaitFailed) noexcept
@@ -1895,7 +1987,9 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                 } else {
                     auto& slot = ring_[slotIdx];
                     slot.retainedResources.clear();
+                    slot.destResourcesOffset = 0u;
                     slot.completedCallback = {};
+                    slot.signalFailed = false;
                     HRESULT hr = slot.allocator->Reset();
                     if (FAILED(hr) || FAILED(hr = slot.list->Reset(slot.allocator.Get(), nullptr))) {
                         result = hr;
@@ -1912,11 +2006,14 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                         break;
                     }
                     try {
+                        slot.destResourcesOffset = slot.retainedResources.size();
                         slot.retainedResources.reserve(slot.retainedResources.size() + okCount);
                         for (size_t i = 0u; i < reqs.size(); ++i) {
                             if (!SUCCEEDED(jobResults[i]) || !reqs[i].destTexture) continue;
                             ID3D12Resource* tex = reqs[i].destTexture;
-                            const bool seen = std::any_of(slot.retainedResources.begin(), slot.retainedResources.end(),
+                            const bool seen = std::any_of(
+                                slot.retainedResources.begin() + static_cast<std::ptrdiff_t>(slot.destResourcesOffset),
+                                slot.retainedResources.end(),
                                 [tex](const ComPtr<ID3D12Resource>& r) noexcept { return r.Get() == tex; });
                             if (!seen) slot.retainedResources.emplace_back(tex);
                         }
@@ -1956,6 +2053,7 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                         // other failure path of this submit.
                         slot.fenceValue = fenceVal;
                         slot.inFlight = true;
+                        slot.signalFailed = true;
                         result = hr;
                         break;
                     }

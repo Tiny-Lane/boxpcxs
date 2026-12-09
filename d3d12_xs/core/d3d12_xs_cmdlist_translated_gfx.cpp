@@ -2073,6 +2073,7 @@ try
             }
         }
     } else if (!out.isSampler) {
+        state.list.hasUnleasedDirectViewTable = true;
         // Pure CBV / empty direct tables cannot contain UAV shadows.
         const bool mayHaveShadow = !postScan ||
             postScan->lastAnySrvSlot != 0u || postScan->lastUavSlot != 0u ||
@@ -2192,9 +2193,10 @@ try
     }
 
     state.list.PrepareDynamicTableLeases();
-    const size_t retainedBefore = state.list.transferResources.size();
+    const size_t retainedBefore = state.list.CheckpointTransferResources();
     const size_t heapsBefore = state.list.boundDescriptorHeaps.size();
     const size_t leasesBefore = state.list.dynamicTableLeases.size();
+    const bool hadUnleasedDirectViewBefore = state.list.hasUnleasedDirectViewTable;
     bool preparingSourceViews = false;
 
     ComPtr<Bridge::DynamicTableLease> pendingLease;
@@ -2283,6 +2285,8 @@ try
                         rawLease);
                 }
                 retainedLease = rawLease;
+            } else if (!cand.isSampler) {
+                state.list.hasUnleasedDirectViewTable = true;
             }
             // Retention above may already have queued deferred lease writes.
             // Keep the retained containers alive on rollback even when every
@@ -2380,7 +2384,8 @@ try
         if (!preparingSourceViews) {
             state.list.boundDescriptorHeaps.resize(heapsBefore);
             state.list.RollbackDynamicTableLeases(leasesBefore);
-            state.list.transferResources.resize(retainedBefore);
+            state.list.RollbackTransferResources(retainedBefore);
+            state.list.hasUnleasedDirectViewTable = hadUnleasedDirectViewBefore;
         }
     };
 
@@ -3868,12 +3873,12 @@ PreparedDrawContextStatus PrepareTranslatedDrawContextAndRetain(
         *outMeshList6 = list6;
     }
     list.PrepareDynamicTableLeases();
-    const size_t retainedBefore = list.transferResources.size();
+    const size_t retainedBefore = list.CheckpointTransferResources();
     outMark.heapsBefore = list.boundDescriptorHeaps.size();
     outMark.leasesBefore = list.dynamicTableLeases.size();
     if (!RetainTranslatedGraphicsBindings(list, plan, ready.strideBuffer,
                                           boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
-        list.transferResources.resize(retainedBefore);
+        list.RollbackTransferResources(retainedBefore);
         list.boundDescriptorHeaps.resize(outMark.heapsBefore);
         list.RollbackDynamicTableLeases(outMark.leasesBefore);
         return PreparedDrawContextStatus::RetentionFailed;

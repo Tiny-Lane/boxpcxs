@@ -20,6 +20,8 @@
 
 namespace pc_compat {
 
+namespace uma_upload { struct ConsumerResourceWaitFilter; }
+
 // GPU RDNA2 detiler: verified additive S/D and measured GF(2) X/T modes,
 // including 2D arrays/cubemaps, thin/thick 3D textures, mip-tails,
 // 1/2/4/8/16-byte elements, and B4G4R4A4->RGBA8 expansion.
@@ -228,6 +230,9 @@ public:
     UINT64 TrimIdleStaging(bool dropActiveIfIdle = true) noexcept;
     HRESULT WaitForFence(UINT64 fenceValue, DWORD timeoutMs = INFINITE) noexcept;
     HRESULT QueueGpuWait(ID3D12CommandQueue* consumerQueue, UINT64 targetFenceValue = 0ull) noexcept;
+    HRESULT QueueGpuWaitFiltered(
+        ID3D12CommandQueue* consumerQueue,
+        const uma_upload::ConsumerResourceWaitFilter* filter) noexcept;
     // On an unconfirmed marker, keep the stopped ring alive for a retry.
     HRESULT Shutdown(DWORD timeoutMs = 5000u) noexcept;
 
@@ -251,8 +256,10 @@ private:
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retainedResources;
         CompletedCallbackItem completedCallback{};
+        size_t destResourcesOffset = 0u;
         UINT64 fenceValue = 0ull;
         bool inFlight = false;
+        bool signalFailed = false;
     };
 
     struct UnretiredUploads {
