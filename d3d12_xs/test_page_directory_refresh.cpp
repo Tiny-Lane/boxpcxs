@@ -1847,8 +1847,9 @@ static int CheckPageDirectoryHoleAndLateUpload(ID3D12Device* device) {
         CHECK(recordInitialUpload());
         const auto before = directory.SnapshotStats();
         memory.Bytes()[2u * pageBytes + 4096u] = static_cast<uint8_t>(0x50u + frame);
-        CHECK(journal.QueryDirtySubPages(memory.Bytes() + 2u * pageBytes, pageBytes,
-            journal.CurrentEpoch(), dirty, observed));
+        CHECK(journal.QueryDirtySubPagesDetailed(memory.Bytes() + 2u * pageBytes, pageBytes,
+            journal.CurrentEpoch(), dirty, observed) ==
+              ScarlettWriteWatchJournal::QueryStatus::Ok);
         CHECK(!dirty.empty());
         CHECK(directory.PrepareForDispatch(req).ready);
         CHECK(recordInitialUpload());
@@ -1910,8 +1911,9 @@ static int CheckPageDirectoryHoleAndLateUpload(ID3D12Device* device) {
     req.bvhOutput = {};
     // Pending initial snapshots still react to newly observed CPU writes.
     memory.Bytes()[pageBytes] = 0x7du;
-    CHECK(journal.QueryDirtySubPages(memory.Bytes() + pageBytes, pageBytes,
-        journal.CurrentEpoch(), dirty, observed));
+    CHECK(journal.QueryDirtySubPagesDetailed(memory.Bytes() + pageBytes, pageBytes,
+        journal.CurrentEpoch(), dirty, observed) ==
+          ScarlettWriteWatchJournal::QueryStatus::Ok);
     CHECK(directory.PrepareForDispatch(req).ready);
     CHECK(directory.SnapshotStats().arenaDwordsMerged > pendingAfter.arenaDwordsMerged);
 

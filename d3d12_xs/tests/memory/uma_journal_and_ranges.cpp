@@ -464,14 +464,24 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
     // 3. Same listKey/listGeneration + unchanged descriptor + sampled WriteWatch dirty event.
     std::vector<ScarlettWriteWatchJournal::DirtyRange> dirty;
     uint64_t wwEpoch = 0ull;
-    (void)journal.QueryDirtySubPages(const_cast<uint32_t*>(memory), bytes, 0ull, dirty, wwEpoch);
+    using QueryStatus = ScarlettWriteWatchJournal::QueryStatus;
+    const auto initialStatus = journal.QueryDirtySubPagesDetailed(
+        const_cast<uint32_t*>(memory), bytes, 0ull, dirty, wwEpoch);
+    if (initialStatus != QueryStatus::Ok) {
+        std::printf("UMA-01 BLOCKED: initial write-watch sample failed, status=%u\n",
+                    static_cast<unsigned>(initialStatus));
+        return 2;
+    }
     const uint32_t stripe = journal.ComputeStripeMask(static_cast<uintptr_t>(titleVa), bytes);
     const uint64_t stripeBefore = journal.StripeDirtyEpochSum(stripe);
     memory[0] = 0x55667788u;
     uint64_t observed = wwEpoch;
-    if (!journal.QueryDirtySubPages(const_cast<uint32_t*>(memory), bytes, wwEpoch, dirty, observed) ||
+    const auto dirtyStatus = journal.QueryDirtySubPagesDetailed(
+        const_cast<uint32_t*>(memory), bytes, wwEpoch, dirty, observed);
+    if (dirtyStatus != QueryStatus::Ok ||
         dirty.empty() || journal.StripeDirtyEpochSum(stripe) == stripeBefore) {
-        std::puts("UMA-01 BLOCKED: no new write-watch dirty event observed");
+        std::printf("UMA-01 BLOCKED: no new write-watch dirty event observed, status=%u\n",
+                    static_cast<unsigned>(dirtyStatus));
         return 2;
     }
     if (!beginAndBind()) {

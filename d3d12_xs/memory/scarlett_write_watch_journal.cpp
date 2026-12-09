@@ -501,13 +501,6 @@ void ScarlettWriteWatchJournal::AppendDirtyRanges(uintptr_t start, uintptr_t end
     }
 }
 
-bool ScarlettWriteWatchJournal::QueryDirtySubPages(const void* address, size_t sizeBytes,
-    uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges, uint64_t& observedEpoch) {
-    return QueryDirtySubPagesDetailed(
-        address, sizeBytes, consumerLastEpoch, outDirtyRanges, observedEpoch, nullptr) ==
-        QueryStatus::Ok;
-}
-
 bool ScarlettWriteWatchJournal::HasXmemWriteWatch(
     const void* address, size_t sizeBytes) noexcept {
     if (!address || sizeBytes == 0u) {

@@ -89,11 +89,6 @@ public:
         return globalEpoch_.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] uint64_t AdvanceEpoch() noexcept
-    {
-        return epoch_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
-    }
-
     // RAII guard for linearizable epoch advancement + stamping:
     // increments inFlightStamps_ BEFORE advancing epoch_ and decrements it AFTER
     // all page/range stamps for this epoch complete, allowing readers to snapshot a
@@ -147,28 +142,6 @@ public:
         AdvanceMax(globalEpoch_, epoch);
     }
 
-    void StampPage(uint64_t va, uint64_t epoch) noexcept
-    {
-        if (epoch == 0ull || va < 0x10000ull) {
-            return;
-        }
-        const uint64_t page4k = va >> kPageShift;
-        if (va >= kMaxAddressExclusive) {
-            AdvanceMax(overflowEpoch_, epoch);
-            return;
-        }
-        L2Leaf* const leaf = EnsureLeaf(page4k);
-        if (!leaf) {
-            // Fail closed on OOM: bump globalEpoch_ so no dirty write is ever lost.
-            AdvanceMax(globalEpoch_, epoch);
-            return;
-        }
-        const size_t l2Idx = static_cast<size_t>(page4k & (kL2Entries - 1u));
-        AdvanceMax(leaf->pageEpoch[l2Idx], epoch);
-        AdvanceMax(leaf->block64kMax[l2Idx >> 4u], epoch);
-        AdvanceMax(leaf->maxEpoch, epoch);
-    }
-
     // Batched stamping for GetWriteWatch / XMemCompatDrainAllWriteWatch output arrays.
     // Reuses the last resolved L2 leaf across spatially local 4 KiB pages.
     void StampPagesBatch(void* const* pages, size_t count, uint64_t epoch) noexcept
@@ -201,51 +174,6 @@ public:
             AdvanceMax(cachedLeaf->pageEpoch[l2Idx], epoch);
             AdvanceMax(cachedLeaf->block64kMax[l2Idx >> 4u], epoch);
             AdvanceMax(cachedLeaf->maxEpoch, epoch);
-        }
-    }
-
-    void StampRange(uint64_t startVa, uint64_t byteSize, uint64_t epoch) noexcept
-    {
-        if (epoch == 0ull || startVa < 0x10000ull || byteSize == 0ull) {
-            return;
-        }
-        if (byteSize > kMaxDirectStampRangeBytes || byteSize > UINT64_MAX - startVa) {
-            AdvanceMax(globalEpoch_, epoch);
-            return;
-        }
-        const uint64_t firstPage = startVa >> kPageShift;
-        const uint64_t lastPage = (startVa + byteSize - 1ull) >> kPageShift;
-        if ((lastPage << kPageShift) >= kMaxAddressExclusive) {
-            AdvanceMax(overflowEpoch_, epoch);
-            if ((firstPage << kPageShift) >= kMaxAddressExclusive) {
-                return;
-            }
-        }
-        const uint64_t clampedLast = (std::min)(lastPage, (kMaxAddressExclusive >> kPageShift) - 1ull);
-        uint64_t curPage = firstPage;
-        while (curPage <= clampedLast) {
-            L2Leaf* const leaf = EnsureLeaf(curPage);
-            if (!leaf) {
-                AdvanceMax(globalEpoch_, epoch);
-                return;
-            }
-            const uint64_t leafBasePage = curPage & ~uint64_t{kL2Entries - 1u};
-            const uint64_t leafEndPage = (std::min)(clampedLast, leafBasePage + (kL2Entries - 1u));
-            const size_t startIdx = static_cast<size_t>(curPage - leafBasePage);
-            const size_t endIdx = static_cast<size_t>(leafEndPage - leafBasePage);
-            for (size_t idx = startIdx; idx <= endIdx; ++idx) {
-                AdvanceMax(leaf->pageEpoch[idx], epoch);
-            }
-            const size_t firstBlk = startIdx >> 4u;
-            const size_t lastBlk = endIdx >> 4u;
-            for (size_t b = firstBlk; b <= lastBlk; ++b) {
-                AdvanceMax(leaf->block64kMax[b], epoch);
-            }
-            AdvanceMax(leaf->maxEpoch, epoch);
-            if (leafEndPage == clampedLast) {
-                break;
-            }
-            curPage = leafEndPage + 1ull;
         }
     }
 

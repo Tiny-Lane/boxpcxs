@@ -49,11 +49,7 @@ public:
     // token only after the associated upload has been accepted. On failure the
     // output is empty and observedEpoch is unchanged. Offsets are relative to
     // address, with runs clipped to the requested byte range.
-    [[nodiscard]] bool QueryDirtySubPages(const void* address, size_t sizeBytes,
-        uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges,
-        uint64_t& observedEpoch);
-
-    // Detailed variant distinguishing non-applicable memory types/reservations
+    // The status distinguishes non-applicable memory types/reservations
     // from transient failures so callers can stop futile repeated queries.
     [[nodiscard]] QueryStatus QueryDirtySubPagesDetailed(const void* address, size_t sizeBytes,
         uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges,
