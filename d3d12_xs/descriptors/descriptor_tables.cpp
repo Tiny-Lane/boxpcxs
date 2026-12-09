@@ -232,38 +232,6 @@ inline LONGLONG QpcTicksForTenthMs(LONGLONG tenthsMs) noexcept
     return (kFreq > 0LL) ? ((kFreq * tenthsMs) / 10000LL) : (tenthsMs * 1000LL);
 }
 
-// Replacement policy for one OverflowDescriptorCache set. The caller holds the
-// stripe lock; this helper only selects the victim way and updates the set
-// toggle when every way is occupied.
-inline uint32_t SelectOverflowVictimWay(
-    const ScarlettDescriptorBridge::OverflowDescriptorCache::Entry* setEntries,
-    uint64_t key0, uint64_t key1, uint8_t* setVictimToggle) noexcept
-{
-    using Cache = ScarlettDescriptorBridge::OverflowDescriptorCache;
-    uint32_t victimWay = Cache::kWays;
-    uint32_t emptyWay = Cache::kWays;
-    for (uint32_t w = 0u; w < Cache::kWays; ++w) {
-        const auto& curE = setEntries[w];
-        if ((curE.flags & Cache::kFlagValid) == 0u) {
-            if (emptyWay == Cache::kWays) emptyWay = w;
-        } else if (curE.key0 == key0 && curE.key1 == key1) {
-            victimWay = w;
-            break;
-        }
-    }
-    if (victimWay == Cache::kWays) {
-        if (emptyWay < Cache::kWays) {
-            victimWay = emptyWay;
-        } else {
-            const uint8_t nextToggle = static_cast<uint8_t>(
-                (*setVictimToggle + 1u) & (Cache::kWays - 1u));
-            *setVictimToggle = nextToggle;
-            victimWay = static_cast<uint32_t>(nextToggle);
-        }
-    }
-    return victimWay;
-}
-
 inline bool IsUdPhaseProfileEnabled() noexcept
 {
     static const bool s_enabled = []() noexcept -> bool {
@@ -2437,7 +2405,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                     ovCache->WasAnyResourcePurgedSince(snapPurgeSeq, newPtrs, newPtrCount)) {
                                                     if (udProfEnabled) ++popProf.xrayOvPurgeAborts;
                                                 } else {
-                                                    const uint32_t victimWay = SelectOverflowVictimWay(
+                                                    const uint32_t victimWay = OverflowDescriptorCache::SelectVictimWay(
                                                         &ovCache->entries[ovBaseSlot], ovKey0, ovKey1,
                                                         &ovCache->setVictimToggle[ovSetIdx]);
                                                     const uint32_t dstOvSlot = ovBaseSlot + victimWay;
@@ -2620,7 +2588,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         std::unique_lock<descriptor_bridge_detail::SrwLock> ovWriteLock(stripe.lock);
                                         if (ovCache->activeSweeps.load(std::memory_order_acquire) == 0u &&
                                             ovCache->sweepSeq.load(std::memory_order_acquire) == snapSweepSeq) {
-                                            const uint32_t victimWay = SelectOverflowVictimWay(
+                                            const uint32_t victimWay = OverflowDescriptorCache::SelectVictimWay(
                                                 &ovCache->entries[ovBaseSlot], ovKey0, ovKey1,
                                                 &ovCache->setVictimToggle[ovSetIdx]);
                                             const uint32_t dstOvSlot = ovBaseSlot + victimWay;

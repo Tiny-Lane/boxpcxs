@@ -5667,6 +5667,33 @@ private:
             return OverflowDescriptorCache::ResourceBloomMayContain(stripe.bloom.data(), res);
         }
 
+        // Replacement policy for one set; caller holds the stripe lock.
+        static uint32_t SelectVictimWay(
+            const Entry* setEntries, uint64_t key0, uint64_t key1, uint8_t* setVictimToggle) noexcept
+        {
+            uint32_t victimWay = kWays;
+            uint32_t emptyWay = kWays;
+            for (uint32_t w = 0u; w < kWays; ++w) {
+                const auto& curE = setEntries[w];
+                if ((curE.flags & kFlagValid) == 0u) {
+                    if (emptyWay == kWays) emptyWay = w;
+                } else if (curE.key0 == key0 && curE.key1 == key1) {
+                    victimWay = w;
+                    break;
+                }
+            }
+            if (victimWay == kWays) {
+                if (emptyWay < kWays) {
+                    victimWay = emptyWay;
+                } else {
+                    const uint8_t nextToggle = static_cast<uint8_t>((*setVictimToggle + 1u) & (kWays - 1u));
+                    *setVictimToggle = nextToggle;
+                    victimWay = static_cast<uint32_t>(nextToggle);
+                }
+            }
+            return victimWay;
+        }
+
         void RebuildStripeBloomLocked(uint32_t stripeIdx) noexcept
         {
             if (stripeIdx >= kStripeCount || !entries) return;
