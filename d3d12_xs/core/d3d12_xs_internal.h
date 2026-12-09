@@ -704,6 +704,7 @@ inline bool FastQueryWritableCompletionQword(
     auto* cache = ThreadWritableCompletionCache();
     WritableCompletionRegionCacheEntry* const entry =
         cache ? &cache[WritableCompletionCacheIndex(resolvedAddress)] : nullptr;
+    // Prove containment before subtracting the address from the cached end.
     if (entry &&
         !pageRoArmed &&
         entry->hitsRemaining > 0u &&
@@ -711,7 +712,7 @@ inline bool FastQueryWritableCompletionQword(
         entry->mappingGen == curMapGen &&
         entry->roFaultSeq == curRoSeq &&
         resolvedAddress >= entry->regionBase &&
-        entry->regionEnd >= entry->regionBase &&
+        resolvedAddress < entry->regionEnd &&
         (entry->regionEnd - resolvedAddress) >= sizeof(UINT64)) {
         --entry->hitsRemaining;
         if (outRegionSize) {
