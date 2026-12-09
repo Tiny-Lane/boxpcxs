@@ -341,6 +341,313 @@ function Copy-BoxPcXsArtifactsToBin {
     }
 }
 
+function Resolve-BoxPcXsSuiteParallelism {
+    <#
+    .SYNOPSIS
+        Resolves total, GPU, and XMem suite concurrency caps under the host half-physical-core limit.
+    .DESCRIPTION
+        Project hosts enforce a half-physical-core ceiling (at most 8 slots on a 16-physical-core host).
+        When MaxParallelXmemSuites is 0, XMem backpressure inherits the effective GPU concurrency cap so
+        non-GPU XMem stress suites cannot exceed baseline XMem concurrency when skipping blocked GPU heads.
+    #>
+    param(
+        [Parameter(Mandatory)][ValidateRange(1, 16)][int]$MaxParallelSuites,
+        [Parameter(Mandatory)][ValidateRange(1, 16)][int]$MaxParallelGpuSuites,
+        [ValidateRange(0, 16)][int]$MaxParallelXmemSuites = 0,
+        [ValidateRange(0, 256)][int]$HostHalfCoreCap = 0
+    )
+
+    $resolvedHalfCoreCap = if ($HostHalfCoreCap -gt 0) {
+        $HostHalfCoreCap
+    } else {
+        [Math]::Min(8, [Math]::Max(1, [Environment]::ProcessorCount -shr 1))
+    }
+
+    $effectiveTotal = [Math]::Max(1, [Math]::Min($MaxParallelSuites, $resolvedHalfCoreCap))
+    $effectiveGpu = [Math]::Max(1, [Math]::Min($MaxParallelGpuSuites, $effectiveTotal))
+    $effectiveXmem = if ($MaxParallelXmemSuites -gt 0) {
+        [Math]::Max(1, [Math]::Min($MaxParallelXmemSuites, $effectiveTotal))
+    } else {
+        $effectiveGpu
+    }
+
+    return [pscustomobject]@{
+        HostHalfCoreCap       = $resolvedHalfCoreCap
+        MaxParallelSuites     = $effectiveTotal
+        MaxParallelGpuSuites  = $effectiveGpu
+        MaxParallelXmemSuites = $effectiveXmem
+    }
+}
+
+function Invoke-BoxPcXsParallelSuiteSchedule {
+    <#
+    .SYNOPSIS
+        Executes the inline suite plans concurrently while enforcing total, GPU, and XMem caps.
+    .DESCRIPTION
+        Under SchedulePolicy 'SkipBlockedIndependent' (A08), when front GPU or XMem suites hit
+        their class concurrency limit while total worker slots remain available, the scheduler
+        scans past blocked independent items to dispatch eligible independent suites without
+        reordering suites within the same resource class, violating OrderGroup/DependsOn edges,
+        or bypassing non-independent barriers. Policy 'Fifo' retains the baseline head-of-line
+        blocking behavior for comparison. Consumes the single inline suite-plan list built by
+        Invoke-BoxPcXsTests; it does not build plans of its own.
+    #>
+    param(
+        [Parameter(Mandatory)][object[]]$SuitePlan,
+        [Parameter(Mandatory)][string]$WorkingDirectory,
+        [Parameter(Mandatory)][string]$TempDirectory,
+        [Parameter(Mandatory)][ValidateRange(1, 16)][int]$MaxParallelSuites,
+        [Parameter(Mandatory)][ValidateRange(1, 16)][int]$MaxParallelGpuSuites,
+        [Parameter(Mandatory)][ValidateRange(1, 16)][int]$MaxParallelXmemSuites,
+        [ValidateSet('SkipBlockedIndependent', 'Fifo')]
+        [string]$SchedulePolicy = 'SkipBlockedIndependent',
+        [ValidateRange(10, 1000)][int]$PollIntervalMs = 200
+    )
+
+    $orderedSuites = @(
+        $SuitePlan | Sort-Object `
+            @{ Expression = { [int]$_['BarrierEpoch'] } }, `
+            @{ Expression = { if ($_['IsGpu'] -and $_['IsXmem']) { 0 } elseif ($_['IsGpu']) { 1 } else { 2 } } }, `
+            @{ Expression = { if ($_['LinkDllInputs']) { 0 } else { 1 } } }, `
+            @{ Expression = { [int]$_['Index'] } }
+    )
+
+    $pendingItems = [System.Collections.Generic.List[object]]::new($orderedSuites.Count)
+    foreach ($planItem in $orderedSuites) {
+        $pendingItems.Add($planItem)
+    }
+
+    $runningItems = [System.Collections.Generic.List[object]]::new()
+    $completedIndices = [System.Collections.Generic.HashSet[int]]::new()
+    $launchedBySuiteIndex = @{}
+
+    $idleTotalSlotSec = 0.0
+    $idleGpuSlotSec = 0.0
+    $idleCpuSlotSec = 0.0
+    $idleXmemSlotSec = 0.0
+    $holBlockedCpuSlotSec = 0.0
+    $backpressureCpuXmemSlotSec = 0.0
+    $waitGpuSlotSec = 0.0
+    $headSkips = 0
+    $xmemBackpressureHolds = 0
+
+    $dedicatedCpuCap = [Math]::Max(0, $MaxParallelSuites - $MaxParallelGpuSuites)
+    $schedStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $script:lastSchedTickSec = 0.0
+
+    $accumulateSlotMetrics = {
+        $nowSec = $schedStopwatch.Elapsed.TotalSeconds
+        $dt = $nowSec - $script:lastSchedTickSec
+        $script:lastSchedTickSec = $nowSec
+        if ($dt -le 0.0) {
+            return
+        }
+
+        $runTotal = $runningItems.Count
+        $runGpu = 0
+        $runXmem = 0
+        foreach ($r in $runningItems) {
+            if ($r.Plan['IsGpu']) { $runGpu++ }
+            if ($r.Plan['HasXmemBackpressure']) { $runXmem++ }
+        }
+        $runCpu = $runTotal - $runGpu
+
+        $freeTotalSlots = [Math]::Max(0, $MaxParallelSuites - $runTotal)
+        $freeGpuSlots = [Math]::Max(0, [Math]::Min($MaxParallelGpuSuites - $runGpu, $freeTotalSlots))
+        $freeDedicatedCpuSlots = [Math]::Max(0, [Math]::Min($dedicatedCpuCap - $runCpu, $freeTotalSlots))
+        $freeXmemSlots = [Math]::Max(0, [Math]::Min($MaxParallelXmemSuites - $runXmem, $freeTotalSlots))
+
+        $pendGpu = 0
+        $pendPureCpu = 0
+        $pendCpuXmem = 0
+        foreach ($p in $pendingItems) {
+            if ($p['IsGpu']) {
+                $pendGpu++
+            } elseif ($p['HasXmemBackpressure']) {
+                $pendCpuXmem++
+            } else {
+                $pendPureCpu++
+            }
+        }
+
+        $script:accIdleTotal += ($freeTotalSlots * $dt)
+        $script:accIdleGpu += ($freeGpuSlots * $dt)
+        $script:accIdleCpu += ($freeDedicatedCpuSlots * $dt)
+        $script:accIdleXmem += ($freeXmemSlots * $dt)
+
+        $script:accWaitGpu += ([Math]::Min($freeGpuSlots, $pendGpu) * $dt)
+
+        $xmemAvailForCpu = [Math]::Max(0, $MaxParallelXmemSuites - $runXmem)
+        $eligibleCpuPending = $pendPureCpu + [Math]::Min($pendCpuXmem, $xmemAvailForCpu)
+        $heldCpuXmem = ($pendPureCpu + $pendCpuXmem) - $eligibleCpuPending
+
+        $script:accHolCpu += ([Math]::Min($freeTotalSlots, $eligibleCpuPending) * $dt)
+        $remFreeAfterEligible = [Math]::Max(0, $freeTotalSlots - $eligibleCpuPending)
+        $script:accBpCpuXmem += ([Math]::Min($remFreeAfterEligible, $heldCpuXmem) * $dt)
+    }
+
+    $script:accIdleTotal = 0.0
+    $script:accIdleGpu = 0.0
+    $script:accIdleCpu = 0.0
+    $script:accIdleXmem = 0.0
+    $script:accHolCpu = 0.0
+    $script:accBpCpuXmem = 0.0
+    $script:accWaitGpu = 0.0
+
+    try {
+        while ($pendingItems.Count -gt 0 -or $runningItems.Count -gt 0) {
+            while ($pendingItems.Count -gt 0 -and $runningItems.Count -lt $MaxParallelSuites) {
+                $runningGpu = 0
+                $runningXmem = 0
+                $runningExclusive = $false
+                $activeOrderGroups = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($r in $runningItems) {
+                    if ($r.Plan['IsGpu']) { $runningGpu++ }
+                    if ($r.Plan['HasXmemBackpressure']) { $runningXmem++ }
+                    if (-not $r.Plan['Independent']) { $runningExclusive = $true }
+                    if ($r.Plan['OrderGroup'].Length -gt 0) {
+                        [void]$activeOrderGroups.Add($r.Plan['OrderGroup'])
+                    }
+                }
+
+                if ($runningExclusive) {
+                    break
+                }
+
+                $selectedPendingIdx = -1
+                $maxScanCount = if ($SchedulePolicy -eq 'Fifo') { 1 } else { $pendingItems.Count }
+
+                for ($pIdx = 0; $pIdx -lt $maxScanCount; $pIdx++) {
+                    $candidate = $pendingItems[$pIdx]
+
+                    # Non-independent suites act as strict barriers: never overtaken and never overtaking.
+                    if (-not $candidate['Independent']) {
+                        if ($pIdx -eq 0 -and $runningItems.Count -eq 0) {
+                            $gpuOk = (-not $candidate['IsGpu']) -or ($runningGpu -lt $MaxParallelGpuSuites)
+                            $xmemOk = (-not $candidate['HasXmemBackpressure']) -or ($runningXmem -lt $MaxParallelXmemSuites)
+                            if ($gpuOk -and $xmemOk) {
+                                $selectedPendingIdx = 0
+                            }
+                        }
+                        break
+                    }
+
+                    # Preserve FIFO order within any shared OrderGroup.
+                    if ($candidate['OrderGroup'].Length -gt 0) {
+                        if (-not $activeOrderGroups.Add($candidate['OrderGroup'])) {
+                            continue
+                        }
+                    }
+
+                    # Enforce explicit inter-suite prerequisites before launch.
+                    $depsSatisfied = $true
+                    foreach ($depIdx in $candidate['DependsOnIndices']) {
+                        if (-not $completedIndices.Contains($depIdx)) {
+                            $depsSatisfied = $false
+                            break
+                        }
+                    }
+                    if (-not $depsSatisfied) {
+                        continue
+                    }
+
+                    if ($candidate['IsGpu'] -and $runningGpu -ge $MaxParallelGpuSuites) {
+                        continue
+                    }
+                    if ($candidate['HasXmemBackpressure'] -and $runningXmem -ge $MaxParallelXmemSuites) {
+                        if (-not $candidate['IsGpu']) {
+                            $xmemBackpressureHolds++
+                        }
+                        continue
+                    }
+
+                    $selectedPendingIdx = $pIdx
+                    break
+                }
+
+                if ($selectedPendingIdx -lt 0) {
+                    break
+                }
+
+                & $accumulateSlotMetrics
+
+                $nextPlan = $pendingItems[$selectedPendingIdx]
+                $pendingItems.RemoveAt($selectedPendingIdx)
+                if ($selectedPendingIdx -gt 0) {
+                    $headSkips++
+                }
+
+                $outFile = Join-Path $TempDirectory ("suite{0}.out.log" -f $nextPlan['Index'])
+                $errFile = Join-Path $TempDirectory ("suite{0}.err.log" -f $nextPlan['Index'])
+                $startParams = @{
+                    FilePath               = $nextPlan['ExePath']
+                    WorkingDirectory       = $WorkingDirectory
+                    RedirectStandardOutput = $outFile
+                    RedirectStandardError  = $errFile
+                    PassThru               = $true
+                    NoNewWindow            = $true
+                }
+                if ($nextPlan['ArgString'].Length -gt 0) {
+                    $startParams['ArgumentList'] = $nextPlan['ArgString']
+                }
+
+                $suiteProcess = Start-Process @startParams
+                $suiteEntry = @{
+                    Plan    = $nextPlan
+                    Process = $suiteProcess
+                    OutFile = $outFile
+                    ErrFile = $errFile
+                }
+                $launchedBySuiteIndex[$nextPlan['Index']] = $suiteEntry
+                $runningItems.Add($suiteEntry)
+            }
+
+            if ($runningItems.Count -eq 0) {
+                break
+            }
+
+            Start-Sleep -Milliseconds $PollIntervalMs
+            & $accumulateSlotMetrics
+
+            for ($runningIndex = $runningItems.Count - 1; $runningIndex -ge 0; $runningIndex--) {
+                $runningEntry = $runningItems[$runningIndex]
+                $runningEntry.Process.Refresh()
+                if ($runningEntry.Process.HasExited) {
+                    [void]$completedIndices.Add($runningEntry.Plan['Index'])
+                    $runningItems.RemoveAt($runningIndex)
+                }
+            }
+        }
+    } finally {
+        $schedStopwatch.Stop()
+        $idleTotalSlotSec = $script:accIdleTotal
+        $idleGpuSlotSec = $script:accIdleGpu
+        $idleCpuSlotSec = $script:accIdleCpu
+        $idleXmemSlotSec = $script:accIdleXmem
+        $holBlockedCpuSlotSec = $script:accHolCpu
+        $backpressureCpuXmemSlotSec = $script:accBpCpuXmem
+        $waitGpuSlotSec = $script:accWaitGpu
+        Remove-Variable -Scope Script -Name 'lastSchedTickSec', 'accIdleTotal', 'accIdleGpu', 'accIdleCpu', 'accIdleXmem', 'accHolCpu', 'accBpCpuXmem', 'accWaitGpu' -ErrorAction SilentlyContinue
+    }
+
+    return [pscustomobject]@{
+        Launched = $launchedBySuiteIndex
+        Metrics  = [pscustomobject]@{
+            SchedulePolicy             = $SchedulePolicy
+            DispatchWallSec            = $schedStopwatch.Elapsed.TotalSeconds
+            HeadSkips                  = $headSkips
+            XmemBackpressureHolds      = $xmemBackpressureHolds
+            IdleTotalSlotSec           = $idleTotalSlotSec
+            IdleGpuSlotSec             = $idleGpuSlotSec
+            IdleCpuSlotSec             = $idleCpuSlotSec
+            IdleXmemSlotSec            = $idleXmemSlotSec
+            HolBlockedCpuSlotSec       = $holBlockedCpuSlotSec
+            BackpressureCpuXmemSlotSec = $backpressureCpuXmemSlotSec
+            WaitGpuSlotSec             = $waitGpuSlotSec
+        }
+    }
+}
+
 function Invoke-BoxPcXsTests {
     <#
     .SYNOPSIS
@@ -360,8 +667,13 @@ function Invoke-BoxPcXsTests {
         [switch]$RequireXmem,
         [switch]$RequireSdk,
         [ValidateRange(1, 16)][int]$MaxParallelSuites = 1,
-        [ValidateRange(1, 16)][int]$MaxParallelGpuSuites = 1
+        [ValidateRange(1, 16)][int]$MaxParallelGpuSuites = 1,
+        [ValidateRange(0, 16)][int]$MaxParallelXmemSuites = 0,
+        [ValidateSet('SkipBlockedIndependent', 'Fifo')]
+        [string]$SchedulePolicy = 'SkipBlockedIndependent'
     )
+
+    $gateStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
     $resolvedSpecs = [System.Collections.Generic.List[hashtable]]::new()
     if ($null -ne $TestSpecs -and @($TestSpecs).Count -gt 0) {
@@ -397,14 +709,30 @@ function Invoke-BoxPcXsTests {
     $totalBlocked = 0
     $totalMandatorySkip = 0
     $structuredSuites = 0
+    $allCaseDurationsMs = [System.Collections.Generic.List[double]]::new()
+    $slowestCaseId = ''
+    $slowestCaseMs = -1.0
     $parallelTempDir = $null
     $parallelLaunched = @{}
-    $useParallelSuites = ($MaxParallelSuites -gt 1 -and -not $isDiscoveryOnly -and $resolvedSpecs.Count -gt 1)
+    $schedMetrics = $null
+    $parallelCaps = Resolve-BoxPcXsSuiteParallelism `
+        -MaxParallelSuites $MaxParallelSuites `
+        -MaxParallelGpuSuites $MaxParallelGpuSuites `
+        -MaxParallelXmemSuites $MaxParallelXmemSuites
+    $useParallelSuites = ($parallelCaps.MaxParallelSuites -gt 1 -and -not $isDiscoveryOnly -and $resolvedSpecs.Count -gt 1)
 
     # Single suite-plan per spec: effective arguments and dispatch metadata are
     # computed once here and shared by the parallel launcher and the serial
     # structured-parse loop below, so both paths launch identical argv.
     $suitePlans = [System.Collections.Generic.List[hashtable]]::new()
+    $indexByExe = @{}
+    for ($idx = 0; $idx -lt $resolvedSpecs.Count; $idx++) {
+        $exeKey = [string]$resolvedSpecs[$idx]['Exe']
+        if (-not $indexByExe.ContainsKey($exeKey)) {
+            $indexByExe[$exeKey] = $idx
+        }
+    }
+    $barrierEpoch = 0
     for ($planIndex = 0; $planIndex -lt $resolvedSpecs.Count; $planIndex++) {
         $planSpec = $resolvedSpecs[$planIndex]
         $planStructured = ($planSpec.ContainsKey('StructuredRunner') -and [bool]$planSpec['StructuredRunner'])
@@ -439,17 +767,79 @@ function Invoke-BoxPcXsTests {
             }
         }
         $planArgArray = @($planEffectiveArgs.ToArray())
+
+        $planOptionalDeps = @(if ($planSpec.ContainsKey('OptionalDeps') -and $null -ne $planSpec['OptionalDeps']) { $planSpec['OptionalDeps'] })
+        $planIsGpu = ('gpu' -in $planRequires)
+        $planIsRequiredXmem = ('xmem' -in $planRequires)
+        $planUsesOptionalXmem = ('xmem' -in $planOptionalDeps)
+
+        # Non-GPU suites with OptionalDeps=('xmem') (e.g. mandatory XMem WriteWatch/RO-guard stress)
+        # participate in XMem backpressure without altering EffectiveArgs or GPU tier sort order.
+        $planHasXmemBackpressure = if ($planSpec.ContainsKey('XmemBackpressure') -and $null -ne $planSpec['XmemBackpressure']) {
+            [bool]$planSpec['XmemBackpressure']
+        } else {
+            ($planIsRequiredXmem -or ((-not $planIsGpu) -and $planUsesOptionalXmem))
+        }
+
+        $planIndependent = if ($planSpec.ContainsKey('Independent') -and $null -ne $planSpec['Independent']) {
+            [bool]$planSpec['Independent']
+        } else {
+            $true
+        }
+        $planOrderGroup = if ($planSpec.ContainsKey('OrderGroup') -and $null -ne $planSpec['OrderGroup']) {
+            [string]$planSpec['OrderGroup']
+        } else {
+            ''
+        }
+
+        $planDependsOnList = [System.Collections.Generic.List[int]]::new()
+        if ($planSpec.ContainsKey('DependsOn') -and $null -ne $planSpec['DependsOn']) {
+            foreach ($dep in @($planSpec['DependsOn'])) {
+                $depIdx = -1
+                if ($dep -is [int]) {
+                    $depIdx = [int]$dep
+                } else {
+                    $depName = [string]$dep
+                    if ($indexByExe.ContainsKey($depName)) {
+                        $depIdx = [int]$indexByExe[$depName]
+                    } else {
+                        throw "Suite '$([string]$planSpec['Exe'])' declares unknown DependsOn prerequisite '$depName'."
+                    }
+                }
+                if ($depIdx -lt 0 -or $depIdx -ge $planIndex) {
+                    throw "Suite '$([string]$planSpec['Exe'])' (index $planIndex) DependsOn index $depIdx must precede it in canonical suite order."
+                }
+                if (-not $planDependsOnList.Contains($depIdx)) {
+                    $planDependsOnList.Add($depIdx)
+                }
+            }
+        }
+
+        if (-not $planIndependent) {
+            $barrierEpoch++
+        }
+        $planBarrierEpoch = $barrierEpoch
+        if (-not $planIndependent) {
+            $barrierEpoch++
+        }
+
         $suitePlans.Add(@{
-            Index         = $planIndex
-            ExeRel        = [string]$planSpec['Exe']
-            ExePath       = Join-Path $BuildDir ([string]$planSpec['Exe'])
-            Structured    = $planStructured
-            Requires      = $planRequires
-            EffectiveArgs = $planArgArray
-            ArgString     = (($planArgArray | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
-            IsGpu         = ('gpu' -in $planRequires)
-            IsXmem        = ('xmem' -in $planRequires)
-            LinkDllInputs = ($planSpec.ContainsKey('LinkDllInputs') -and [bool]$planSpec['LinkDllInputs'])
+            Index               = $planIndex
+            ExeRel              = [string]$planSpec['Exe']
+            ExePath             = Join-Path $BuildDir ([string]$planSpec['Exe'])
+            Structured          = $planStructured
+            Requires            = $planRequires
+            OptionalDeps        = $planOptionalDeps
+            EffectiveArgs       = $planArgArray
+            ArgString           = (($planArgArray | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
+            IsGpu               = $planIsGpu
+            IsXmem              = $planIsRequiredXmem
+            HasXmemBackpressure = $planHasXmemBackpressure
+            Independent         = $planIndependent
+            OrderGroup          = $planOrderGroup
+            DependsOnIndices    = @($planDependsOnList.ToArray())
+            BarrierEpoch        = $planBarrierEpoch
+            LinkDllInputs       = ($planSpec.ContainsKey('LinkDllInputs') -and [bool]$planSpec['LinkDllInputs'])
         })
     }
 
@@ -458,45 +848,17 @@ function Invoke-BoxPcXsTests {
         if ($useParallelSuites) {
             $parallelTempDir = Join-Path ([IO.Path]::GetTempPath()) ("boxpcxs-suite-tests-" + [Guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $parallelTempDir | Out-Null
-            $launchItems = [System.Collections.Generic.List[object]]::new()
-            for ($launchIndex = 0; $launchIndex -lt $suitePlans.Count; $launchIndex++) {
-                $launchPlan = $suitePlans[$launchIndex]
-                $launchItems.Add(@{
-                    Index          = $launchPlan['Index']
-                    ExePath        = $launchPlan['ExePath']
-                    ArgString      = $launchPlan['ArgString']
-                    IsGpu          = [bool]$launchPlan['IsGpu']
-                    IsXmem         = [bool]$launchPlan['IsXmem']
-                    LinkDllInputs  = [bool]$launchPlan['LinkDllInputs']
-                })
-            }
-            $orderedItems = @($launchItems | Sort-Object @{ Expression = { if ($_.IsGpu -and $_.IsXmem) { 0 } elseif ($_.IsGpu) { 1 } else { 2 } } }, @{ Expression = { if ($_.LinkDllInputs) { 0 } else { 1 } } }, Index)
-            $pendingItems = [System.Collections.Generic.Queue[object]]::new()
-            foreach ($launchItem in $orderedItems) { $pendingItems.Enqueue($launchItem) }
-            $runningItems = [System.Collections.Generic.List[object]]::new()
             $suiteWorkDir = (Resolve-Path -LiteralPath $BuildDir).Path
-            while ($pendingItems.Count -gt 0 -or $runningItems.Count -gt 0) {
-                while ($pendingItems.Count -gt 0 -and $runningItems.Count -lt $MaxParallelSuites) {
-                    $nextItem = $pendingItems.Peek()
-                    if ($nextItem.IsGpu) {
-                        $runningGpu = @($runningItems | Where-Object { $_.Item.IsGpu }).Count
-                        if ($runningGpu -ge $MaxParallelGpuSuites) { break }
-                    }
-                    [void]$pendingItems.Dequeue()
-                    $outFile = Join-Path $parallelTempDir ("suite{0}.out.log" -f $nextItem.Index)
-                    $errFile = Join-Path $parallelTempDir ("suite{0}.err.log" -f $nextItem.Index)
-                    $suiteProcess = Start-Process -FilePath $nextItem.ExePath -ArgumentList $nextItem.ArgString -WorkingDirectory $suiteWorkDir -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru -NoNewWindow
-                    $suiteEntry = @{ Item = $nextItem; Process = $suiteProcess; OutFile = $outFile; ErrFile = $errFile }
-                    $parallelLaunched[$nextItem.Index] = $suiteEntry
-                    $runningItems.Add($suiteEntry)
-                }
-                if ($runningItems.Count -eq 0) { break }
-                Start-Sleep -Milliseconds 200
-                for ($runningIndex = $runningItems.Count - 1; $runningIndex -ge 0; $runningIndex--) {
-                    $runningItems[$runningIndex].Process.Refresh()
-                    if ($runningItems[$runningIndex].Process.HasExited) { $runningItems.RemoveAt($runningIndex) }
-                }
-            }
+            $scheduleOutcome = Invoke-BoxPcXsParallelSuiteSchedule `
+                -SuitePlan @($suitePlans.ToArray()) `
+                -WorkingDirectory $suiteWorkDir `
+                -TempDirectory $parallelTempDir `
+                -MaxParallelSuites $parallelCaps.MaxParallelSuites `
+                -MaxParallelGpuSuites $parallelCaps.MaxParallelGpuSuites `
+                -MaxParallelXmemSuites $parallelCaps.MaxParallelXmemSuites `
+                -SchedulePolicy $SchedulePolicy
+            $parallelLaunched = $scheduleOutcome.Launched
+            $schedMetrics = $scheduleOutcome.Metrics
         }
         for ($suiteIndex = 0; $suiteIndex -lt $suitePlans.Count; $suiteIndex++) {
             $plan = $suitePlans[$suiteIndex]
@@ -545,14 +907,23 @@ function Invoke-BoxPcXsTests {
             $summary = $null
             foreach ($line in $capturedLines) {
                 if ($line -match '^CASE_RESULT:\s+id=(\S+)\s+outcome=(PASS|FAIL|SKIP|BLOCKED)\s+mandatory=([01])\s+deps=(\S+)\s+ms=([0-9.]+)\s+reason=(.*)$') {
+                    $caseMs = [double]::Parse($Matches[5], [System.Globalization.CultureInfo]::InvariantCulture)
+                    $caseId = $Matches[1]
                     $caseResults.Add(@{
-                        Id        = $Matches[1]
+                        Id        = $caseId
                         Outcome   = $Matches[2]
                         Mandatory = ($Matches[3] -eq '1')
                         Deps      = $Matches[4]
-                        Ms        = [double]$Matches[5]
+                        Ms        = $caseMs
                         Reason    = $Matches[6]
                     })
+                    if ($caseId -notlike '__fixture_*__') {
+                        $allCaseDurationsMs.Add($caseMs)
+                        if ($caseMs -gt $slowestCaseMs) {
+                            $slowestCaseMs = $caseMs
+                            $slowestCaseId = "${exeRel}:${caseId}"
+                        }
+                    }
                 } elseif ($line -match '^SUMMARY:\s+suite=(\S+)\s+executed=(\d+)\s+pass=(\d+)\s+fail=(\d+)\s+skip=(\d+)\s+blocked=(\d+)\s+mandatory_skip=(\d+)\s+total_ms=([0-9.]+)$') {
                     $summary = @{
                         Suite         = $Matches[1]
@@ -624,6 +995,7 @@ function Invoke-BoxPcXsTests {
             $totalMandatorySkip += $summary['MandatorySkip']
         }
     } finally {
+        $gateStopwatch.Stop()
         if ($parallelTempDir -and (Test-Path -LiteralPath $parallelTempDir)) {
             Remove-Item -LiteralPath $parallelTempDir -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -634,6 +1006,31 @@ function Invoke-BoxPcXsTests {
         Write-Host ("[gate:$GateProfile] suites=$totalSuites (structured=$structuredSuites) " +
                     "executed=$totalExecuted pass=$totalPass fail=$totalFail skip=$totalSkip " +
                     "blocked=$totalBlocked mandatory_skip=$totalMandatorySkip")
+    }
+
+    if ($null -ne $schedMetrics -and -not $isDiscoveryOnly) {
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $slowSuffix = ''
+        if ($allCaseDurationsMs.Count -gt 0) {
+            $sortedMs = @($allCaseDurationsMs.ToArray())
+            [Array]::Sort($sortedMs)
+            $p95Idx = [Math]::Min($sortedMs.Count - 1, [int][Math]::Ceiling(0.95 * $sortedMs.Count) - 1)
+            $p95Ms = $sortedMs[[Math]::Max(0, $p95Idx)]
+            $maxMs = $sortedMs[$sortedMs.Count - 1]
+            $slowSuffix = (" case_p95_ms=$($p95Ms.ToString('F2', $inv))" +
+                           " case_max_ms=$($maxMs.ToString('F2', $inv))" +
+                           " slowest=$slowestCaseId")
+        }
+        Write-Host ("[gate-sched:$GateProfile] policy=$($schedMetrics.SchedulePolicy) " +
+                    "caps=$($parallelCaps.MaxParallelSuites)/$($parallelCaps.MaxParallelGpuSuites)/$($parallelCaps.MaxParallelXmemSuites) " +
+                    "half_core_cap=$($parallelCaps.HostHalfCoreCap) " +
+                    "wall_s=$($gateStopwatch.Elapsed.TotalSeconds.ToString('F3', $inv)) " +
+                    "dispatch_s=$($schedMetrics.DispatchWallSec.ToString('F3', $inv)) " +
+                    "head_skips=$($schedMetrics.HeadSkips) " +
+                    "xmem_bp_holds=$($schedMetrics.XmemBackpressureHolds) " +
+                    "idle_slot_s(total=$($schedMetrics.IdleTotalSlotSec.ToString('F2', $inv)),gpu=$($schedMetrics.IdleGpuSlotSec.ToString('F2', $inv)),cpu=$($schedMetrics.IdleCpuSlotSec.ToString('F2', $inv)),xmem=$($schedMetrics.IdleXmemSlotSec.ToString('F2', $inv))) " +
+                    "wait_slot_s(cpu_hol=$($schedMetrics.HolBlockedCpuSlotSec.ToString('F2', $inv)),cpu_xmem_bp=$($schedMetrics.BackpressureCpuXmemSlotSec.ToString('F2', $inv)),gpu=$($schedMetrics.WaitGpuSlotSec.ToString('F2', $inv)))" +
+                    $slowSuffix)
     }
 }
 
