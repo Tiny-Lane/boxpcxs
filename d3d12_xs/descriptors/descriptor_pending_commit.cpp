@@ -576,17 +576,12 @@ try
                 if (!isPriority && priorityCreatedCount < maxPriorityCreates &&
                     !checkQpcBudget()) {
                     heap.RestoreDeferredTexPendingBits(w, slotBit);
-                    if (!capturedFirstDeferredCursor) {
-                        nextCursorWord = w;
-                        capturedFirstDeferredCursor = true;
-                    }
+                    if (!firstDeferredWord) firstDeferredWord = w;
                     result.outcome = DeferredMaterializeOutcome::SkipSlot;
                     return result;
                 }
                 heap.RestoreDeferredTexPendingBits(w, claimed | slotBit);
-                if (!capturedFirstDeferredCursor) {
-                    nextCursorWord = w;
-                }
+                nextCursorWord = w;
                 budgetHit = true;
                 result.outcome = DeferredMaterializeOutcome::StopWord;
                 return result;
@@ -681,7 +676,7 @@ try
                     UnpackGen(effTok.kindAndGen) == 0u) {
                     continue;
                 }
-<                if (resolveStamp.epoch == 0ull) {
+               if (resolveStamp.epoch == 0ull) {
                     resolveStamp.guardShard = kPendingRawVaShardGlobal;
                     resolveStamp.epoch = ReadPendingRawVaEpoch(resolveStamp.guardShard);
                 }
@@ -849,7 +844,7 @@ try
                     continue;
                 }
             }
-<            auto matResult = materializeDeferredTexWithBudget(cachedTok, w, claimed, slotBit);
+           auto matResult = materializeDeferredTexWithBudget(cachedTok, w, claimed, slotBit);
             if (matResult.outcome == DeferredMaterializeOutcome::SkipSlot) {
                 continue;
             }
