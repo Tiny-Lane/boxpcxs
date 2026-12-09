@@ -1,5 +1,6 @@
 // Out-of-line unaligned raw buffer shadow pool, UAV/clear-view, copy/clear, and Heap helpers.
 #include "../scarlett_descriptor_bridge.h"
+#include "descriptor_null_texture.h"
 #include "descriptor_xmem_sec_epoch.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_resource_pool_core.h"
@@ -2120,15 +2121,12 @@ D3D12_UNORDERED_ACCESS_VIEW_DESC ScarlettDescriptorBridge::MakeNullUavDesc(
         return nullDesc;
     }
     DXGI_FORMAT fmt = (reconciled && reconciled->Format != DXGI_FORMAT_UNKNOWN)
-        ? reconciled->Format : DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (IsTypelessDxgiFormat(fmt) || view_reconcile_detail::IsSrgbDxgiFormat(fmt) ||
+        ? reconciled->Format : plannedDesc.Format;
+    if (fmt == DXGI_FORMAT_UNKNOWN || IsTypelessDxgiFormat(fmt) || view_reconcile_detail::IsSrgbDxgiFormat(fmt) ||
         IsDepthStencilDxgiFormat(fmt) || !view_reconcile_detail::SupportsTypedUavStore(*device_.Get(), fmt)) {
         fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
-    nullDesc.Format = fmt;
-    nullDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    nullDesc.Texture2D = {0u, 0u};
-    return nullDesc;
+    return descriptor_bridge_detail::NullTextureUav(plannedDesc, reconciled, fmt);
 }
 
 D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::MakeNullSrvDesc(
@@ -2149,10 +2147,7 @@ D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::MakeNullSrvDesc(
         !view_reconcile_detail::SupportsShaderResource(*device_.Get(), fmt)) {
         fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
-    nullDesc.Format = fmt;
-    nullDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    nullDesc.Texture2D = {0u, 1u, 0u, 0.0f};
-    return nullDesc;
+    return descriptor_bridge_detail::NullTextureSrv(plannedDesc, reconciled, fmt);
 }
 
 D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::MakeNullDeferredTexSrvDesc(

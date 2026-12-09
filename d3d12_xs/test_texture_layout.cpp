@@ -1,3 +1,4 @@
+#include "descriptors/descriptor_null_texture.h"
 #include "uma_upload/uma_upload_detile.h"
 #include "uma_upload/uma_upload_recorder.h"
 #include "uma_upload/uma_payload_digest.h"
@@ -2605,6 +2606,49 @@ static void CheckNeutralGraySrgbAndTypelessChromaGpu() {
 
 static void CheckPhase14DecodeAndResidencyHelpers() {
     using namespace pc_compat;
+
+    // Legal typed null descriptors must have the shader's view dimension even
+    // when no GPU backing exists. Inspect metadata only, never a mismatched access.
+    {
+        using namespace descriptor_bridge_detail;
+        D3D12_RESOURCE_DESC resource{};
+        resource.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        resource.Width = resource.Height = 16u;
+        resource.DepthOrArraySize = 8u;
+        resource.MipLevels = 2u;
+        resource.SampleDesc.Count = 1u;
+        resource.Format = DXGI_FORMAT_R32_UINT;
+        resource.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        const auto volumeSrv = NullTextureSrv(resource, nullptr, resource.Format);
+        const auto volumeUav = NullTextureUav(resource, nullptr, resource.Format);
+        CHECK(volumeSrv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D && volumeSrv.Format == DXGI_FORMAT_R32_UINT);
+        CHECK(volumeUav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE3D && volumeUav.Format == DXGI_FORMAT_R32_UINT);
+
+        resource.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        resource.DepthOrArraySize = 6u;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC array{};
+        array.Format = DXGI_FORMAT_R32_UINT;
+        array.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        array.Texture2DArray = {1u, 2u, 3u, 0u};
+        const auto arrayUav = NullTextureUav(resource, &array, array.Format);
+        const auto arraySrv = NullTextureSrv(resource, nullptr, resource.Format);
+        CHECK(arrayUav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY && arrayUav.Texture2DArray.ArraySize == 3u);
+        CHECK(arraySrv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY && arraySrv.Texture2DArray.ArraySize == 6u);
+        D3D12_SHADER_RESOURCE_VIEW_DESC cube{};
+        cube.Format = DXGI_FORMAT_R32_UINT;
+        cube.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        cube.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+        cube.TextureCube.MipLevels = 1u;
+        CHECK(NullTextureSrv(resource, &cube, cube.Format).ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE);
+
+        resource.DepthOrArraySize = 1u;
+        CHECK(NullTextureSrv(resource, nullptr, resource.Format).ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D);
+        resource.MipLevels = 1u;
+        resource.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        resource.Flags = D3D12_RESOURCE_FLAG_NONE;
+        resource.SampleDesc.Count = 4u;
+        CHECK(NullTextureSrv(resource, nullptr, resource.Format).ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS);
+    }
 
     // 1) Multi-64 KiB QueryUmaRangeStateFastCached + QueryDirectPhysicalSpanCached safety.
     constexpr size_t kCommitSpan = 256u * 1024u;
