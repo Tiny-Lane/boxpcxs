@@ -2552,9 +2552,9 @@ int RunProjectedUmaUnalignedAndExtremes()
             return fail("unaligned projected refresh");
         }
         // Changed runs align to DWORD boundaries: word 1 keeps its baseline low
-        // half (0x3344), word 2 keeps baseline bytes outside offset 9.
+        // half (0x3344). Byte 9 replaces 0x03 in [04, 03, 02, 01].
         if (wordAt(actual, 0ull) != gpuSeeds[0] || wordAt(actual, wordBytes) != 0xBEEF3344u ||
-            wordAt(actual, 2ull * wordBytes) != 0x01035A04u) {
+            wordAt(actual, 2ull * wordBytes) != 0x01025A04u) {
             return fail("unaligned readback words");
         }
         if (!tracker.IsRangeWritten(native.Get(), nativeBase, wordBytes) ||
@@ -2638,7 +2638,22 @@ int RunProjectedUmaUnalignedAndExtremes()
         }
         tracker.MarkWritten(native.Get(), nativeBase, nativeBase + pageBytes);
         if (!titleIsWritable(title.ptr)) return ReturnTestBlocked("whole page is not writable after baseline");
+        // A fully GPU-owned projected page needs a CPU write event even with a
+        // baseline: a changed hash alone cannot order CPU data after the GPU write.
+        cpuWords[1] = 0x21314151u;
+        const auto untracked = RefreshRegisteredUmaBufferAtVa(ctx, native.Get(), titleVa, pageBytes, view.Token());
+        if (untracked.status != UmaBufferRefreshStatus::SkippedGpuWritten || untracked.recordedGpuCopy ||
+            !copyOut(native.Get(), sizeof(Words), actual) ||
+            wordAt(actual, 0ull) != gpuSeeds[0] || wordAt(actual, wordBytes) != gpuSeeds[1] ||
+            wordAt(actual, 2ull * wordBytes) != gpuSeeds[2] ||
+            !tracker.IsRangeWritten(native.Get(), nativeBase + wordBytes, wordBytes)) {
+            return fail("whole baseline untracked write preserves GPU bytes and ownership");
+        }
+        // Exercise the production dirty notification before and after a CPU write
+        // as DirectStorage does when writing a range that can be RO-guarded.
+        MarkDirectStorageDirtyRange(titleVa + wordBytes, wordBytes);
         cpuWords[1] = 0x20304050u;
+        MarkDirectStorageDirtyRange(titleVa + wordBytes, wordBytes);
         if (!refreshSynced(native.Get(), ctx, titleVa, view.Token()) ||
             !copyOut(native.Get(), sizeof(Words), actual)) {
             return fail("whole baseline projected refresh");
@@ -3187,39 +3202,7 @@ int RunCpuRangeWriteCombinedClassification()
         }
     }
 
-    // Subcase 3: RW page plus PAGE_WRITECOMBINE page. The probe walk meets a
-    // WC segment and must classify the whole range as write-combined.
-    {
-        ScopedVirtualMem title;
-        if (!title.Allocate(static_cast<SIZE_T>(2ull * pageBytes))) return fail("wc allocation");
-        const UINT64 titleVa = reinterpret_cast<UINT64>(title.ptr);
-        auto* words = static_cast<UINT32*>(title.ptr);
-        words[0] = 0xE3000001u;
-        words[pageBytes / wordBytes] = 0xE3000002u;
-        DWORD ignored = 0u;
-        if (!VirtualProtect(static_cast<std::byte*>(title.ptr) + pageBytes, pageBytes,
-                            PAGE_READWRITE | PAGE_WRITECOMBINE, &ignored)) {
-            return ReturnTestBlocked("WC protection setup unavailable");
-        }
-        SegFacts facts{};
-        if (!walkSegments(titleVa, 2ull * pageBytes, facts) || facts.count != 2u || !facts.wc) {
-            return ReturnTestBlocked("WC range does not expose a PAGE_WRITECOMBINE segment");
-        }
-        ComPtr<ID3D12Resource> native;
-        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> registry;
-        pc_compat::ScarlettResourceAddressRegistry::Registration view;
-        if (!setupProjected(2ull * pageBytes, titleVa, native, registry, view)) return fail("wc setup");
-        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
-        const auto out = refreshAndClassify(native.Get(), registry, view.Token(), titleVa, 2ull * pageBytes);
-        reportFacts("wc-split", facts, out);
-        if (!out.classified || !out.writeCombined || !out.refresh.DidSync() ||
-            !copyWindow(native.Get(), 2ull * pageBytes, actual) ||
-            wordAt(actual, 0ull) != 0xE3000001u || wordAt(actual, pageBytes) != 0xE3000002u) {
-            return fail("wc-split classification or landing");
-        }
-    }
-
-    // Subcase 4: committed / MEM_RESERVE hole / committed. The hole contributes
+    // Subcase 3: committed / MEM_RESERVE hole / committed. The hole contributes
     // no cache policy, so the range classifies as WB and hole bytes are not
     // uploaded (the pre-seeded sentinel survives).
     {
@@ -3256,7 +3239,7 @@ int RunCpuRangeWriteCombinedClassification()
         }
     }
 
-    // Subcase 5: MEM_RESERVE only. No committed segment exists, so the probe
+    // Subcase 4: MEM_RESERVE only. No committed segment exists, so the probe
     // rejects the fast path and classifies the range as write-combined.
     {
         ReserveGuard guard{VirtualAlloc(nullptr, static_cast<SIZE_T>(pageBytes),
@@ -3282,7 +3265,7 @@ int RunCpuRangeWriteCombinedClassification()
         }
     }
 
-    // Subcase 6: committed page followed by a MEM_FREE page. The walk meets a
+    // Subcase 5: committed page followed by a MEM_FREE page. The walk meets a
     // free segment and must reject the fast path (write-combined result).
     {
         ScopedVirtualMem title;
@@ -3310,7 +3293,7 @@ int RunCpuRangeWriteCombinedClassification()
         }
     }
 
-    // Subcase 7: 513 alternating private segments (commit/reserve), above the
+    // Subcase 6: 513 alternating private segments (commit/reserve), above the
     // 512-segment probe cap. A non-mapped commit was seen, so the over-cap
     // range still rejects the fast path (write-combined result).
     {
@@ -3351,7 +3334,7 @@ int RunCpuRangeWriteCombinedClassification()
         }
     }
 
-    // Subcase 8: 513 MEM_MAPPED segments (file-mapping view with alternating
+    // Subcase 7: 513 MEM_MAPPED segments (file-mapping view with alternating
     // RW/RO pages), above the probe cap. Every commit is mapped, so the
     // over-cap special case still classifies as Write-Back.
     {
@@ -3393,6 +3376,51 @@ int RunCpuRangeWriteCombinedClassification()
             wordAt(actual, 256ull * pageBytes) != (0xD0000000u | 256u) ||
             wordAt(actual, (segmentPages - 1ull) * pageBytes) != (0xD0000000u | 512u)) {
             return fail("over-cap mapped classification or landing");
+        }
+    }
+    // Subcase 8: adjacent WB and WC pages drive the multi-segment probe.
+    // VirtualProtect can preserve the original cache type despite succeeding.
+    // Choose each cache type at allocation and run this last so a platform
+    // without placeholder replacement can still exercise the other ranges.
+    {
+        using VirtualAlloc2Fn = decltype(&VirtualAlloc2);
+        const HMODULE kernelBase = GetModuleHandleW(L"KernelBase.dll");
+        const auto alloc2 = kernelBase
+            ? reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kernelBase, "VirtualAlloc2"))
+            : nullptr;
+        if (!alloc2) return ReturnTestBlocked("VirtualAlloc2 unavailable for adjacent WB/WC allocations");
+        ReserveGuard wb{alloc2(nullptr, nullptr, 2ull * pageBytes,
+                              MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0u)};
+        if (!wb.base || !VirtualFree(wb.base, pageBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            return ReturnTestBlocked("cannot split adjacent WB/WC placeholders");
+        }
+        ReserveGuard wc{static_cast<std::byte*>(wb.base) + pageBytes};
+        constexpr DWORD replaceFlags = MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_COMMIT;
+        if (alloc2(nullptr, wb.base, pageBytes, replaceFlags, PAGE_READWRITE, nullptr, 0u) != wb.base ||
+            alloc2(nullptr, wc.base, pageBytes, replaceFlags,
+                   PAGE_READWRITE | PAGE_WRITECOMBINE, nullptr, 0u) != wc.base) {
+            return ReturnTestBlocked("cannot commit adjacent WB/WC placeholders");
+        }
+        const UINT64 titleVa = reinterpret_cast<UINT64>(wb.base);
+        SegFacts facts{}, wbFacts{}, wcFacts{};
+        if (!walkSegments(titleVa, 2ull * pageBytes, facts) || facts.count != 2u ||
+            !walkSegments(titleVa, pageBytes, wbFacts) || !wbFacts.nonMappedCommit || wbFacts.wc ||
+            !walkSegments(titleVa + pageBytes, pageBytes, wcFacts) || !wcFacts.nonMappedCommit || !wcFacts.wc) {
+            return ReturnTestBlocked("adjacent pages do not expose separate WB and WC protections");
+        }
+        *static_cast<UINT32*>(wb.base) = 0xE3000001u;
+        *static_cast<UINT32*>(wc.base) = 0xE3000002u;
+        ComPtr<ID3D12Resource> native;
+        std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> registry;
+        pc_compat::ScarlettResourceAddressRegistry::Registration view;
+        if (!setupProjected(2ull * pageBytes, titleVa, native, registry, view)) return fail("wc setup");
+        ScopedUmaResourceHygiene hygiene({native.Get()}, {list.Get()});
+        const auto out = refreshAndClassify(native.Get(), registry, view.Token(), titleVa, 2ull * pageBytes);
+        reportFacts("wc-split", facts, out);
+        if (!out.classified || !out.writeCombined || !out.refresh.DidSync() ||
+            !copyWindow(native.Get(), 2ull * pageBytes, actual) ||
+            wordAt(actual, 0ull) != 0xE3000001u || wordAt(actual, pageBytes) != 0xE3000002u) {
+            return fail("wc-split classification or landing");
         }
     }
     std::puts("PASS: R67 production classification matches real range segment combinations");
