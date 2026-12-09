@@ -1,5 +1,6 @@
 // Out-of-line unaligned raw buffer shadow pool, UAV/clear-view, copy/clear, and Heap helpers.
 #include "../scarlett_descriptor_bridge.h"
+#include "descriptor_neutral_upload.h"
 #include "descriptor_null_texture.h"
 #include "descriptor_xmem_sec_epoch.h"
 #include "../memory/scarlett_mapped_identity.h"
@@ -1693,6 +1694,13 @@ ScarlettDescriptorBridge::~ScarlettDescriptorBridge() noexcept
 {
     UnregisterVisibleViewHeapsForBridge(this);
     descriptor_bridge_detail::NoteHeapChanged();
+    if (neutralTexUpload_ &&
+        (pool_core::IsProcessShuttingDown() ||
+         !neutralTexUpload_->CanRetire(device_.Get(), descriptor_bridge_detail::NeutralTextureUpload::kWaitMs))) {
+        // A live device with no completion proof can still reference this batch.
+        // Keep these native dependencies alive through process exit.
+        static_cast<void>(neutralTexUpload_.release());
+    }
 }
 
 void ScarlettDescriptorBridge::SetTranslatedHeapLayout(UINT viewHeapLimit, UINT rawViewsBase) noexcept
@@ -2218,141 +2226,30 @@ ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
             // Primary path (works on discrete GPUs like RTX 4070, UMA, and WARP):
             // Create DEFAULT-heap 1x1 textures (UNORM + SRGB) and upload once via COPY (fallback DIRECT) queue.
             auto initDefaultNeutralTextures = [&]() noexcept -> bool {
-                auto createDefaultTex = [&](D3D12_RESOURCE_DIMENSION resDim, UINT16 depthOrArray, DXGI_FORMAT fmt) noexcept -> ComPtr<ID3D12Resource> {
-                    D3D12_RESOURCE_DESC desc{};
-                    desc.Dimension = resDim;
-                    desc.Width = 1ull;
-                    desc.Height = 1u;
-                    desc.DepthOrArraySize = depthOrArray;
-                    desc.MipLevels = 1u;
-                    desc.Format = fmt;
-                    desc.SampleDesc = {1u, 0u};
-                    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-                    const D3D12_HEAP_PROPERTIES defHeap{
-                        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-                    ComPtr<ID3D12Resource> tex;
-                    if (FAILED(device_->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                                D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                                IID_PPV_ARGS(tex.GetAddressOf()))) || !tex) {
-                        return {};
-                    }
-                    return tex;
-                };
-                ComPtr<ID3D12Resource> t1d = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM);
-                ComPtr<ID3D12Resource> t2dSingle = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM);
-                ComPtr<ID3D12Resource> t2dArr6 = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u, DXGI_FORMAT_R8G8B8A8_UNORM);
-                ComPtr<ID3D12Resource> t3d = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM);
-                ComPtr<ID3D12Resource> t1dS = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-                ComPtr<ID3D12Resource> t2dSingleS = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-                ComPtr<ID3D12Resource> t2dArr6S = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-                ComPtr<ID3D12Resource> t3dS = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-                if (!t1d || !t2dSingle || !t2dArr6 || !t3d || !t1dS || !t2dSingleS || !t2dArr6S || !t3dS) return false;
+                using descriptor_bridge_detail::NeutralTextureUpload;
+                // Install the owner before Execute so a fallback can never drop
+                // a recording that is live on the private queue.
+                neutralTexUpload_ = descriptor_bridge_detail::PrepareNeutralTextureUpload(
+                    device_.Get(), pixelUnorm, pixelSrgb);
+                if (!neutralTexUpload_) return false;
+                ID3D12CommandList* const lists[1] = {neutralTexUpload_->list.Get()};
+                neutralTexUpload_->queue->ExecuteCommandLists(1u, lists);
 
-                const D3D12_HEAP_PROPERTIES upHeap{
-                    D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                    D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-                const D3D12_RESOURCE_DESC upDesc{
-                    D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 1024ull, 1u, 1u, 1u,
-                    DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    D3D12_RESOURCE_FLAG_NONE};
-                ComPtr<ID3D12Resource> upBuf;
-                if (FAILED(device_->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
-                                                            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                            IID_PPV_ARGS(upBuf.GetAddressOf()))) || !upBuf) {
-                    return false;
-                }
-                void* mapped = nullptr;
-                const D3D12_RANGE noRead{0u, 0u};
-                if (FAILED(upBuf->Map(0u, &noRead, &mapped)) || !mapped) return false;
-                std::memset(mapped, 0, 1024u);
-                std::memcpy(mapped, pixelUnorm, sizeof(pixelUnorm));
-                std::memcpy(static_cast<uint8_t*>(mapped) + 512u, pixelSrgb, sizeof(pixelSrgb));
-                const D3D12_RANGE written{0u, 512u + sizeof(pixelSrgb)};
-                upBuf->Unmap(0u, &written);
-
-                D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_COPY;
-                D3D12_COMMAND_QUEUE_DESC qDesc{listType, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
-                ComPtr<ID3D12CommandQueue> queue;
-                if (FAILED(device_->CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))) || !queue) {
-                    listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
-                    qDesc.Type = listType;
-                    if (FAILED(device_->CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))) || !queue) {
-                        return false;
-                    }
-                }
-                ComPtr<ID3D12CommandAllocator> alloc;
-                ComPtr<ID3D12GraphicsCommandList> cmdList;
-                ComPtr<ID3D12Fence> fence;
-                if (FAILED(device_->CreateCommandAllocator(listType, IID_PPV_ARGS(alloc.GetAddressOf()))) || !alloc ||
-                    FAILED(device_->CreateCommandList(0u, listType, alloc.Get(), nullptr, IID_PPV_ARGS(cmdList.GetAddressOf()))) || !cmdList ||
-                    FAILED(device_->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) || !fence) {
-                    return false;
-                }
-                D3D12_TEXTURE_COPY_LOCATION srcLocUnorm{};
-                srcLocUnorm.pResource = upBuf.Get();
-                srcLocUnorm.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                srcLocUnorm.PlacedFootprint.Offset = 0ull;
-                srcLocUnorm.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                srcLocUnorm.PlacedFootprint.Footprint.Width = 1u;
-                srcLocUnorm.PlacedFootprint.Footprint.Height = 1u;
-                srcLocUnorm.PlacedFootprint.Footprint.Depth = 1u;
-                srcLocUnorm.PlacedFootprint.Footprint.RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-                D3D12_TEXTURE_COPY_LOCATION srcLocSrgb = srcLocUnorm;
-                srcLocSrgb.PlacedFootprint.Offset = 512ull;
-                srcLocSrgb.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-                auto copySub = [&](ID3D12Resource* dst, UINT sub, const D3D12_TEXTURE_COPY_LOCATION& src) noexcept {
-                    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-                    dstLoc.pResource = dst;
-                    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                    dstLoc.SubresourceIndex = sub;
-                    cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &src, nullptr);
-                };
-                copySub(t1d.Get(), 0u, srcLocUnorm);
-                copySub(t2dSingle.Get(), 0u, srcLocUnorm);
-                for (UINT s = 0u; s < 6u; ++s) copySub(t2dArr6.Get(), s, srcLocUnorm);
-                copySub(t3d.Get(), 0u, srcLocUnorm);
-                copySub(t1dS.Get(), 0u, srcLocSrgb);
-                copySub(t2dSingleS.Get(), 0u, srcLocSrgb);
-                for (UINT s = 0u; s < 6u; ++s) copySub(t2dArr6S.Get(), s, srcLocSrgb);
-                copySub(t3dS.Get(), 0u, srcLocSrgb);
-                if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-                    D3D12_RESOURCE_BARRIER barriers[8]{};
-                    ID3D12Resource* const targets[8] = {
-                        t1d.Get(), t2dSingle.Get(), t2dArr6.Get(), t3d.Get(),
-                        t1dS.Get(), t2dSingleS.Get(), t2dArr6S.Get(), t3dS.Get()
-                    };
-                    for (size_t i = 0u; i < 8u; ++i) {
-                        barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                        barriers[i].Transition = {targets[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                                  D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
-                    }
-                    cmdList->ResourceBarrier(8u, barriers);
-                }
-                if (FAILED(cmdList->Close())) return false;
-                ID3D12CommandList* const lists[1] = {cmdList.Get()};
-                queue->ExecuteCommandLists(1u, lists);
-                if (FAILED(queue->Signal(fence.Get(), 1ull))) return false;
-                if (fence->GetCompletedValue() < 1ull) {
-                    HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                    if (!ev) return false;
-                    const HRESULT evHr = fence->SetEventOnCompletion(1ull, ev);
-                    if (SUCCEEDED(evHr)) static_cast<void>(::WaitForSingleObject(ev, 5000u));
-                    ::CloseHandle(ev);
-                    if (FAILED(evHr) || fence->GetCompletedValue() < 1ull) return false;
-                }
-                neutralTex1D_ = std::move(t1d);
-                neutralTex2D_ = std::move(t2dSingle);
-                neutralTex2DArray6_ = std::move(t2dArr6);
-                neutralTex3D_ = std::move(t3d);
-                neutralTex1DSrgb_ = std::move(t1dS);
-                neutralTex2DSrgb_ = std::move(t2dSingleS);
-                neutralTex2DArray6Srgb_ = std::move(t2dArr6S);
-                neutralTex3DSrgb_ = std::move(t3dS);
+                auto completed = descriptor_bridge_detail::TakeCompletedNeutralTextureUpload(
+                    neutralTexUpload_, device_.Get(), NeutralTextureUpload::kWaitMs);
+                if (!completed) return false;
+                neutralTex1D_ = std::move(completed->textures[0]);
+                neutralTex2D_ = std::move(completed->textures[1]);
+                neutralTex2DArray6_ = std::move(completed->textures[2]);
+                neutralTex3D_ = std::move(completed->textures[3]);
+                neutralTex1DSrgb_ = std::move(completed->textures[4]);
+                neutralTex2DSrgb_ = std::move(completed->textures[5]);
+                neutralTex2DArray6Srgb_ = std::move(completed->textures[6]);
+                neutralTex3DSrgb_ = std::move(completed->textures[7]);
                 return true;
             };
             if (!initDefaultNeutralTextures()) {
-                // Fallback for mock/UMA devices where CreateCommandQueue is stubbed.
+                // Try CPU-backed placeholders if the DEFAULT upload was unavailable or unproven.
                 auto createTinyTex = [&](D3D12_RESOURCE_DIMENSION resDim, UINT16 depthOrArray, DXGI_FORMAT fmt, const uint8_t px[4]) noexcept -> ComPtr<ID3D12Resource> {
                     D3D12_RESOURCE_DESC desc{};
                     desc.Dimension = resDim;

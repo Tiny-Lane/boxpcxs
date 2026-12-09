@@ -57,6 +57,8 @@ inline constexpr GUID kScarlettClearRestoreCommonGuid{
 
 namespace descriptor_bridge_detail {
 
+struct NeutralTextureUpload;
+
 inline std::atomic<uint64_t> g_bridgeHeapGeneration{1ull};
 
 // Per-slot-bucket invalidation counters for SRV descriptor write deduplication.
@@ -6599,6 +6601,7 @@ private:
         DXGI_FORMAT srvFmt = DXGI_FORMAT_R8G8B8A8_UNORM) const noexcept;
     mutable std::mutex neutralTexMutex_;
     mutable std::atomic<bool> neutralTexInit_{false};
+    mutable std::unique_ptr<descriptor_bridge_detail::NeutralTextureUpload> neutralTexUpload_;
     mutable ComPtr<ID3D12Resource> neutralTex1D_;
     mutable ComPtr<ID3D12Resource> neutralTex2D_;
     mutable ComPtr<ID3D12Resource> neutralTex2DArray6_;

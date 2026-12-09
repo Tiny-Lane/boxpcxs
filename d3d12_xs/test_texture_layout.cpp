@@ -14,6 +14,7 @@
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
 #include "test_common_runner.h"
+#include "tests/descriptors/neutral_init_completion_oracle.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
 #include "compute/rdna2_detile_cs.h"
@@ -4246,6 +4247,14 @@ int main(int argc, char** argv) {
         {"lazy_uav_unaligned_shadow_and_slab_coalesce_gpu", "gpu", "unaligned_raw_shadow_gpu", tr::kDepGpu | tr::kDepDll, true, true, false,
          "Real-GPU lazy UAV unaligned raw shadow and UmaBufferSlabPool 64K/128K coalescing",
          wrapVoid(CheckLazyUavUnalignedShadowAndSlabCoalesceGpu)},
+        {"neutral_descriptor_init_fence_errors", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Synthetic placeholder initialization event registration error and device removal",
+         [](const tr::CaseContext&) { return pc_compat::descriptor_bridge_tests::CheckNeutralInitFenceErrors(); }},
+        {"neutral_descriptor_init_leases_gpu", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Gated DEFAULT placeholder upload leases, marker recovery and all eight native texture readbacks",
+         [&](const tr::CaseContext&) {
+             return pc_compat::descriptor_bridge_tests::CheckNeutralInitLeasesGpu(deviceFixture.Device());
+         }},
         {"neutral_gray_placeholders_and_bindless_lazy_gpu", "gpu", "neutral_gray_gpu", tr::kDepGpu | tr::kDepDll, true, true, false,
          "Real-GPU neutral mid-gray placeholders, bindless lazy placed RT, MEM_RESERVE, and exact committed pixels",
          wrapVoid(CheckNeutralGrayPlaceholdersAndBindlessLazyGpu)},
@@ -4296,7 +4305,8 @@ int main(int argc, char** argv) {
             if (std::strcmp(id, "texture_transfer_plan_gpu") == 0 ||
                 std::strcmp(id, "pinned_policy_and_content_store_gpu") == 0 ||
                 std::strcmp(id, "texture_content_store_owner_isolation_gpu") == 0 ||
-                std::strcmp(id, "async_immediate_uploader_gpu") == 0) {
+                std::strcmp(id, "async_immediate_uploader_gpu") == 0 ||
+                std::strcmp(id, "neutral_descriptor_init_leases_gpu") == 0) {
                 needsSharedDevice = true;
                 break;
             }
