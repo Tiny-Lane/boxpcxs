@@ -3086,29 +3086,31 @@ try
     phaseOptions.outPrepareUs = &outResult.prepareUs;
     phaseOptions.outLoadUs = &outResult.cacheLoadUs;
     phaseOptions.outCompileUs = &outResult.coldCompileUs;
-    phaseOptions.outStoredToLibrary = &outResult.storedToLibrary;
+    bool storedToLibrary = false;
+    phaseOptions.outStoredToLibrary = &storedToLibrary;
     ComputePsoPhaseHooks hooks{};
-    hooks.onPrepared = [&prepared, &outResult]() {
-        outResult.cacheKey = prepared->cacheKey;
-    };
     PsoBuildPhaseCallbacks phases = MakeComputePsoPhases(
         ComPtr<ID3D12Device>(device), &pack, &entry, prepared,
         ComputePsoStorePolicy::AlwaysRecordDedupAndAttemptStore, phaseOptions, hooks,
-        [prepared, &outResult, inspectOnly](HRESULT hr,
+        [prepared, &outResult, inspectOnly, &storedToLibrary](HRESULT hr,
                                             ComPtr<ID3D12PipelineState> built,
                                             bool loadedFromCache,
                                             bool loadedFromDedup) {
             if (hr == S_FALSE && inspectOnly) {
                 outResult.rootSignature = std::move(prepared->rootSignature);
                 outResult.plan = std::move(prepared->plan);
-                outResult.missingInInspect = true;
+                outResult.outcome = UnifiedComputeBuildOutcome::MissingInspect;
                 return;
             }
             if (SUCCEEDED(hr) && built) {
                 outResult.pipeline = std::move(built);
                 outResult.rootSignature = std::move(prepared->rootSignature);
                 outResult.plan = std::move(prepared->plan);
-                outResult.loadedFromCache = loadedFromCache;
+                outResult.outcome = loadedFromCache
+                    ? UnifiedComputeBuildOutcome::Cached
+                    : (storedToLibrary
+                        ? UnifiedComputeBuildOutcome::CompiledStored
+                        : UnifiedComputeBuildOutcome::AlreadyStored);
                 outResult.loadedFromDedup = loadedFromDedup;
             }
         });

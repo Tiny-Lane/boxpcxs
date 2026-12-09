@@ -546,15 +546,20 @@ struct UnifiedComputeBuildOptions {
     bool recordSlowHistory = true;
 };
 
+enum class UnifiedComputeBuildOutcome : uint8_t {
+    Unknown = 0,
+    Cached,
+    MissingInspect,
+    CompiledStored,
+    AlreadyStored,
+};
+
 struct UnifiedComputeBuildResult {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
     std::shared_ptr<const TranslatedComputePlan> plan;
-    std::wstring cacheKey;
-    bool loadedFromCache = false;
+    UnifiedComputeBuildOutcome outcome = UnifiedComputeBuildOutcome::Unknown;
     bool loadedFromDedup = false;
-    bool missingInInspect = false;
-    bool storedToLibrary = false;
     uint64_t prepareUs = 0ull;
     uint64_t cacheLoadUs = 0ull;
     uint64_t coldCompileUs = 0ull;
