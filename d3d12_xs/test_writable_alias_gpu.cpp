@@ -5217,13 +5217,17 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
 
     using Serialization = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION_DESC;
     constexpr UINT64 postBytes = sizeof(Serialization);
-    alignas(8) std::array<std::byte, postBytes> postKey{};
+    // The UMA refresh may protect the title destination's physical page.
+    // Give this GPU buffer its own address range, away from the test's stack.
+    void* const postKey = VirtualAlloc(nullptr, kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(postKey);
+    const auto freePost = test_fixtures::MakeScopeExit([&]() noexcept { VirtualFree(postKey, 0u, MEM_RELEASE); });
     ComPtr<ID3D12Resource> postOutput, readback;
-    CHECK(SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+    CHECK(SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
               BufferDesc(postBytes), postOutput)) &&
           SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
               BufferDesc(postBytes), readback)));
-    const UINT64 postVa = reinterpret_cast<UINT64>(postKey.data());
+    const UINT64 postVa = reinterpret_cast<UINT64>(postKey);
     const auto postRegistration = fixture.registry->Register(postVa, postBytes, postOutput.Get());
     CHECK(postRegistration.Valid());
     const hwrt::XboxPostbuildDesc post{postVa, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION, 0u};
