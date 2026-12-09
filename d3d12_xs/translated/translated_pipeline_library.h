@@ -392,6 +392,10 @@ struct PsoBuildExecutionOptions {
     uint32_t waitTimeoutMs = 0u;
     // True when an external draw/dispatch demand is actively waiting on this job.
     bool isUrgentDemand = false;
+    // Source shader digests this job's stages use (NEW-LARP2-04). Cold pops for
+    // Normal/Background jobs are deferred while another worker is first-compiling
+    // a job sharing any of these digests. Empty means never deferred.
+    std::vector<std::array<uint8_t, 32>> shaderKeys;
 };
 
 // Transient compile failures (shutdown, abort, OOM) that must not poison a

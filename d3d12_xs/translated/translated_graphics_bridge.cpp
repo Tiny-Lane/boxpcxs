@@ -2193,6 +2193,21 @@ struct PreparedGraphicsPso {
     bool templateMissing = false;
 };
 
+void AppendGraphicsShaderKeys(
+    cache::PsoBuildExecutionOptions& opts,
+    const LazyGraphicsPsoSpec* spec) noexcept
+{
+    if (!spec) {
+        return;
+    }
+    if (spec->primaryEntry) {
+        opts.shaderKeys.push_back(spec->primaryEntry->sourceSha256);
+    }
+    if (spec->psEntry) {
+        opts.shaderKeys.push_back(spec->psEntry->sourceSha256);
+    }
+}
+
 const char* SelectLazyGraphicsContextTag(const PreparedGraphicsPso& prepared) noexcept
 {
     if (prepared.isRectListVariant) {
@@ -2945,6 +2960,7 @@ try
     execOpts.isHeavyOrSlow = false;
     execOpts.waitTimeoutMs = waitTimeoutMs;
     execOpts.isUrgentDemand = criticalDemand;
+    AppendGraphicsShaderKeys(execOpts, prepared->specOwner.get());
 
     std::wstring submitKey(prepared->cacheKey);
     const HRESULT submitHr = compiler->SubmitPhased(
@@ -3420,6 +3436,7 @@ try
                 execOpts.isScreenPass = false;
                 execOpts.isHeavyOrSlow = false;
                 execOpts.waitTimeoutMs = 0u;
+                AppendGraphicsShaderKeys(execOpts, &target->spec);
                 const HRESULT hr = compiler->SubmitPhased(
                     std::move(prewarmKey), std::move(phases), execOpts);
                 if (FAILED(hr)) {
@@ -3591,12 +3608,16 @@ try
                 if (remaining > 0u) --remaining;
                 if (remaining == 0u) doneCv.notify_all();
             },
-            elapsedMs);
+            elapsedMs,
+            /*emitSyncDiag=*/false,
+            /*jobKey=*/0ull,
+            /*coalesceColdByCacheKey=*/true);
         cache::PsoBuildExecutionOptions execOpts{};
         execOpts.priority = cache::PsoCompilePriority::Normal;
         execOpts.isScreenPass = false;
         execOpts.isHeavyOrSlow = false;
         execOpts.waitTimeoutMs = 0u;
+        AppendGraphicsShaderKeys(execOpts, &target->spec);
         const HRESULT subHr = compiler->SubmitPhased(
             std::move(jobKey), std::move(phases), execOpts);
         if (FAILED(subHr)) {

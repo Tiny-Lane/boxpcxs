@@ -3042,6 +3042,146 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
         }
     }
 
+    // 5. Cold-pop shader deferral (NEW-LARP2-04): while a Normal cold job sharing a
+    //    shader digest is executing, another Normal job with the same digest is
+    //    passed over in favor of a disjoint job; it runs after the first finishes.
+    {
+        TempDirGuard tempDir;
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+
+        std::mutex gm;
+        std::condition_variable gcv;
+        int gateStarted = 0;
+        bool gateRelease = false;
+        for (int g = 0; g < 2; ++g) {
+            PsoBuildPhaseCallbacks ph{};
+            ph.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                return S_FALSE;
+            };
+            ph.compileAndStore = [&, realPso](TranslatedPipelineLibrary*,
+                                              ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                {
+                    const std::lock_guard lock(gm);
+                    ++gateStarted;
+                }
+                gcv.notify_all();
+                std::unique_lock lock(gm);
+                gcv.wait_for(lock, std::chrono::seconds(5), [&] { return gateRelease; });
+                outPso = realPso;
+                return S_OK;
+            };
+            PsoBuildExecutionOptions opt{};
+            opt.priority = PsoCompilePriority::Normal;
+            if (FAILED(compiler->SubmitPhased(std::wstring(L"C_defer_gate_") + std::to_wstring(g),
+                                              std::move(ph), opt))) {
+                std::fprintf(stderr, "FAIL: deferral gate submit failed\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+        {
+            std::unique_lock lock(gm);
+            if (!gcv.wait_for(lock, std::chrono::seconds(5), [&] { return gateStarted == 2; })) {
+                std::fprintf(stderr, "FAIL: deferral gates did not start\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+
+        struct DeferProbe {
+            std::mutex m;
+            std::condition_variable cv;
+            bool started = false;
+            bool release = false;
+            int compiles = 0;
+            int published = 0;
+            bool pubOk = true;
+        };
+        DeferProbe probeA, probeB, probeC;
+        auto submitProbe = [&](const wchar_t* key, const std::array<uint8_t, 32>& sha,
+                               DeferProbe& probe) -> bool {
+            PsoBuildPhaseCallbacks ph{};
+            ph.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                return S_FALSE;
+            };
+            ph.compileAndStore = [&, realPso](TranslatedPipelineLibrary*,
+                                              ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                {
+                    const std::lock_guard lock(probe.m);
+                    probe.started = true;
+                    ++probe.compiles;
+                }
+                probe.cv.notify_all();
+                std::unique_lock lock(probe.m);
+                probe.cv.wait_for(lock, std::chrono::seconds(5), [&] { return probe.release; });
+                outPso = realPso;
+                return S_OK;
+            };
+            ph.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+                {
+                    const std::lock_guard lock(probe.m);
+                    if (FAILED(hr) || !built) probe.pubOk = false;
+                    ++probe.published;
+                }
+                probe.cv.notify_all();
+            };
+            PsoBuildExecutionOptions opt{};
+            opt.priority = PsoCompilePriority::Normal;
+            opt.shaderKeys = {sha};
+            return SUCCEEDED(compiler->SubmitPhased(std::wstring(key), std::move(ph), opt));
+        };
+        auto waitStarted = [&](DeferProbe& probe) -> bool {
+            std::unique_lock lock(probe.m);
+            return probe.cv.wait_for(lock, std::chrono::seconds(5), [&] { return probe.started; });
+        };
+
+        std::array<uint8_t, 32> shaShared{};
+        shaShared[0] = 0x5Au;
+        std::array<uint8_t, 32> shaDisjoint{};
+        shaDisjoint[0] = 0x7Au;
+        const bool submitted = submitProbe(L"C_defer_a", shaShared, probeA) &&
+                               submitProbe(L"C_defer_b", shaShared, probeB) &&
+                               submitProbe(L"C_defer_c", shaDisjoint, probeC);
+        {
+            const std::lock_guard lock(gm);
+            gateRelease = true;
+        }
+        gcv.notify_all();
+        bool ok = submitted && waitStarted(probeA) && waitStarted(probeC);
+        {
+            const std::lock_guard lock(probeB.m);
+            ok = ok && !probeB.started;
+        }
+        {
+            const std::lock_guard lock(probeA.m);
+            probeA.release = true;
+        }
+        probeA.cv.notify_all();
+        ok = ok && waitStarted(probeB);
+        {
+            const std::lock_guard lock(probeB.m);
+            probeB.release = true;
+        }
+        probeB.cv.notify_all();
+        {
+            const std::lock_guard lock(probeC.m);
+            probeC.release = true;
+        }
+        probeC.cv.notify_all();
+        const auto waitPublished = [&](DeferProbe& probe) -> bool {
+            std::unique_lock lock(probe.m);
+            return probe.cv.wait_for(lock, std::chrono::seconds(5), [&] { return probe.published == 1; }) &&
+                   probe.pubOk && probe.compiles == 1;
+        };
+        ok = ok && waitPublished(probeA) && waitPublished(probeB) && waitPublished(probeC);
+        (void)compiler->Shutdown();
+        if (!ok) {
+            std::fprintf(stderr, "FAIL: cold-pop shader deferral violated\n");
+            return false;
+        }
+    }
+
     return true;
 }
 

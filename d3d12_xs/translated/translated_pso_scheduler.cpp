@@ -889,6 +889,10 @@ struct AsyncPsoCompiler::Impl {
 
     struct Job {
         std::wstring key;
+        // Original submission key, retained after a resolved-key rewrite so
+        // promotion by submission key can still find this job.
+        std::wstring submitKey;
+        std::vector<std::array<uint8_t, 32>> shaderKeys;
         Phase1RunnerFn phase1;
         ColdCompileFn compile;
         std::vector<PhasedCompletionFn> completions;
@@ -964,6 +968,20 @@ struct AsyncPsoCompiler::Impl {
     bool allowCriticalDuringCommitPressure = true;
 
     std::unordered_map<std::wstring, std::shared_ptr<Job>, PipelineNameHash, std::equal_to<>> jobs;
+    struct ShaderKeyHash {
+        size_t operator()(const std::array<uint8_t, 32>& key) const noexcept
+        {
+            uint64_t h = 14695981039346656037ull;
+            for (const uint8_t byte : key) {
+                h ^= byte;
+                h *= 1099511628211ull;
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    // Shader digests of cold jobs currently executing, by digest -> worker count
+    // of jobs using it. Guarded by mutex; inserted at cold pop, erased at finish.
+    std::unordered_map<std::array<uint8_t, 32>, size_t, ShaderKeyHash> executingShaderKeys;
     std::vector<std::thread> workers;
     unsigned spawnedCacheWorkers = 0u;
     unsigned idleCacheWorkers = 0u;
@@ -1328,20 +1346,46 @@ struct AsyncPsoCompiler::Impl {
         }
     }
 
-    [[nodiscard]] static Queue::iterator FindEligibleColdLocked(Queue& q, bool allowHeavy) noexcept
+    [[nodiscard]] Queue::iterator FindEligibleColdLocked(
+        Queue& q, bool allowHeavy, bool deferInFlightShaderDuplicates) noexcept
     {
         if (q.empty()) {
             return q.end();
         }
-        if (allowHeavy) {
-            return q.begin();
-        }
-        for (auto it = q.begin(); it != q.end(); ++it) {
-            if (!(*it)->heavyOrSlow) {
-                return it;
+        constexpr size_t kMaxDeferScan = 256u;
+        size_t scanned = 0u;
+        for (auto it = q.begin(); it != q.end() && scanned < kMaxDeferScan; ++it, ++scanned) {
+            const Job& candidate = **it;
+            if (!allowHeavy && candidate.heavyOrSlow) {
+                continue;
             }
+            if (deferInFlightShaderDuplicates &&
+                candidate.priority != PsoCompilePriority::High &&
+                !candidate.isScreenPass && !candidate.urgentDemand) {
+                bool shared = false;
+                for (const auto& shaderKey : candidate.shaderKeys) {
+                    if (executingShaderKeys.find(shaderKey) != executingShaderKeys.end()) {
+                        shared = true;
+                        break;
+                    }
+                }
+                if (shared) {
+                    continue;
+                }
+            }
+            return it;
         }
         return q.end();
+    }
+
+    void NoteColdJobStartedLocked(const std::shared_ptr<Job>& job) noexcept
+    {
+        if (!job) {
+            return;
+        }
+        for (const auto& shaderKey : job->shaderKeys) {
+            ++executingShaderKeys[shaderKey];
+        }
     }
 
     [[nodiscard]] bool CanStartHeavyColdLocked(bool isForeground) const noexcept
@@ -1430,6 +1474,7 @@ struct AsyncPsoCompiler::Impl {
                 std::shared_ptr<Job> j = popFront(coldHighWaitQueue);
                 if (!j) j = popFront(coldHighQueue);
                 if (j) {
+                    NoteColdJobStartedLocked(j);
                     ++activeColdWorkers;
                     outCountedCold = true;
                     if (j->heavyOrSlow) {
@@ -1468,14 +1513,15 @@ struct AsyncPsoCompiler::Impl {
         }
 
         const bool allowHeavyFg = CanStartHeavyColdLocked(true);
-        auto popCold = [&](Queue& q, bool allowHeavy) noexcept -> std::shared_ptr<Job> {
-            auto it = FindEligibleColdLocked(q, allowHeavy);
+        auto popCold = [&](Queue& q, bool allowHeavy, bool deferInFlightShaderDuplicates) noexcept -> std::shared_ptr<Job> {
+            auto it = FindEligibleColdLocked(q, allowHeavy, deferInFlightShaderDuplicates);
             if (it == q.end()) {
                 return nullptr;
             }
             auto j = std::move(*it);
             q.erase(it);
             j->queueId = QueueId::None;
+            NoteColdJobStartedLocked(j);
             return j;
         };
 
@@ -1483,25 +1529,26 @@ struct AsyncPsoCompiler::Impl {
         // by a draw/dispatch/indirect command; never let background/normal slow
         // throttling bypass them in favor of background prewarm.
         if (auto j = popFront(coldHighWaitQueue)) {
+            NoteColdJobStartedLocked(j);
             ++activeColdWorkers;
             outCountedCold = true;
             if (j->heavyOrSlow) { ++activeColdHeavyWorkers; outCountedHeavy = true; }
             return j;
         }
-        if (auto j = popCold(coldHighQueue, allowHeavyFg)) {
+        if (auto j = popCold(coldHighQueue, allowHeavyFg, false)) {
             ++activeColdWorkers;
             outCountedCold = true;
             if (j->heavyOrSlow) { ++activeColdHeavyWorkers; outCountedHeavy = true; }
             return j;
         }
         if (!commitPressure) {
-            if (auto j = popCold(coldNormalWaitQueue, allowHeavyFg)) {
+            if (auto j = popCold(coldNormalWaitQueue, allowHeavyFg, true)) {
                 ++activeColdWorkers;
                 outCountedCold = true;
                 if (j->heavyOrSlow) { ++activeColdHeavyWorkers; outCountedHeavy = true; }
                 return j;
             }
-            if (auto j = popCold(coldNormalQueue, allowHeavyFg)) {
+            if (auto j = popCold(coldNormalQueue, allowHeavyFg, true)) {
                 ++activeColdWorkers;
                 outCountedCold = true;
                 if (j->heavyOrSlow) { ++activeColdHeavyWorkers; outCountedHeavy = true; }
@@ -1524,9 +1571,9 @@ struct AsyncPsoCompiler::Impl {
                 : coldCap;
             if (activeColdBackgroundWorkers < bgCap) {
                 const bool allowHeavyBg = CanStartHeavyColdLocked(false);
-                std::shared_ptr<Job> j = popCold(coldBackgroundQueue, allowHeavyBg);
+                std::shared_ptr<Job> j = popCold(coldBackgroundQueue, allowHeavyBg, true);
                 if (!j && allowHeavyBg) {
-                    j = popCold(coldBackgroundSlowQueue, true);
+                    j = popCold(coldBackgroundSlowQueue, true, true);
                 }
                 if (j) {
                     ++activeColdWorkers;
@@ -1597,13 +1644,24 @@ struct AsyncPsoCompiler::Impl {
         bool fromDedup) noexcept
     {
         std::vector<PhasedCompletionFn> pendingCompletions;
+        bool releasedShaderKeys = false;
         {
             const std::lock_guard lock(mutex);
             const auto it = jobs.find(job->key);
             if (it != jobs.end() && it->second == job) {
                 jobs.erase(it);
             }
+            for (const auto& shaderKey : job->shaderKeys) {
+                const auto kit = executingShaderKeys.find(shaderKey);
+                if (kit != executingShaderKeys.end() && --kit->second == 0u) {
+                    executingShaderKeys.erase(kit);
+                    releasedShaderKeys = true;
+                }
+            }
             pendingCompletions.swap(job->completions);
+        }
+        if (releasedShaderKeys) {
+            workChanged.notify_all();
         }
         for (const auto& completion : pendingCompletions) {
             CompletePhased(completion, hr, pso, fromCache, fromDedup);
@@ -2079,12 +2137,14 @@ struct AsyncPsoCompiler::Impl {
             } else {
                 job = std::make_shared<Job>();
                 job->key = std::move(key);
+                job->submitKey = job->key;
                 job->phase1 = std::move(phase1);
                 job->inPhase1 = true;
                 job->inspectOnly = options.inspectOnly;
                 job->priority = options.priority;
                 job->isScreenPass = isHigh;
                 job->heavyOrSlow = options.isHeavyOrSlow;
+                job->shaderKeys = options.shaderKeys;
                 job->urgentDemand = isUrgent;
                 job->activeWaiters = wantWait ? 1u : 0u;
                 if (once) {
@@ -2161,6 +2221,7 @@ struct AsyncPsoCompiler::Impl {
             } else {
                 outInlineJob = std::make_shared<Job>();
                 outInlineJob->key = std::move(key);
+                outInlineJob->submitKey = outInlineJob->key;
                 outInlineJob->queueId = QueueId::None;
                 outInlineJob->priority = PsoCompilePriority::High;
                 outInlineJob->isScreenPass = true;
@@ -2411,7 +2472,15 @@ struct AsyncPsoCompiler::Impl {
         bool moved = false;
         {
             const std::lock_guard lock(mutex);
-            const auto it = jobs.find(key);
+            auto it = jobs.find(key);
+            if (it == jobs.end()) {
+                for (auto scan = jobs.begin(); scan != jobs.end(); ++scan) {
+                    if (scan->second && scan->second->submitKey == key) {
+                        it = scan;
+                        break;
+                    }
+                }
+            }
             if (it == jobs.end() || !it->second) {
                 return false;
             }
@@ -2452,7 +2521,15 @@ struct AsyncPsoCompiler::Impl {
         std::shared_ptr<Job> target;
         {
             const std::lock_guard lock(mutex);
-            const auto it = jobs.find(key);
+            auto it = jobs.find(key);
+            if (it == jobs.end()) {
+                for (auto scan = jobs.begin(); scan != jobs.end(); ++scan) {
+                    if (scan->second && scan->second->submitKey == key) {
+                        it = scan;
+                        break;
+                    }
+                }
+            }
             if (it != jobs.end()) {
                 target = it->second;
             }
@@ -2506,6 +2583,7 @@ struct AsyncPsoCompiler::Impl {
                 cacheNormalWaitQueue.size() + cacheNormalQueue.size() +
                 cacheBackgroundQueue.size());
             t.coldQueueDepth = static_cast<uint32_t>(
+                coldHighWaitQueue.size() + coldHighQueue.size() +
                 coldNormalWaitQueue.size() + coldNormalQueue.size() +
                 coldBackgroundQueue.size() + coldBackgroundSlowQueue.size());
             t.screenQueueDepth = static_cast<uint32_t>(
@@ -3357,6 +3435,7 @@ try
     ComputePsoPhaseOptions phaseOptions{};
     phaseOptions.fallbackLibrary = lib.get();
     phaseOptions.outCompileUs = nativeCompileUs.get();
+    phaseOptions.resolveColdKeyFromPrepared = true;
     ComputePsoPhaseHooks hooks{};
     hooks.acquireAlive = [weakSelf]() -> std::shared_ptr<void> {
         return weakSelf.lock();
@@ -3396,6 +3475,7 @@ try
     execOpts.isScreenPass = (priority == PsoCompilePriority::High);
     execOpts.isHeavyOrSlow = isSlowOrHeavyCold;
     execOpts.isUrgentDemand = (priority == PsoCompilePriority::High);
+    execOpts.shaderKeys = {entry->sourceSha256};
     std::wstring submitKey(jobKey);
     const HRESULT subHr = compilerKeep->SubmitPhased(
         std::move(submitKey), std::move(phases), execOpts);
@@ -3982,6 +4062,7 @@ try
                     execOpts.isScreenPass = false;
                     execOpts.isHeavyOrSlow = isSlowOrHeavyCold;
                     execOpts.waitTimeoutMs = 0u;
+                    execOpts.shaderKeys = {entry.sourceSha256};
                     const HRESULT submitHr = compiler->SubmitPhased(
                         std::move(prewarmKey), std::move(phases), execOpts);
                     if (FAILED(submitHr)) {
