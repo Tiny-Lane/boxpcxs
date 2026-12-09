@@ -67,6 +67,39 @@ void CALLBACK ReportD3D12MessageOrigin(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEV
     }
 }
 
+void EnsureBarrierOriginCallback(ID3D12Device& device, ID3D12InfoQueue& infoQueue) noexcept
+{
+    static constexpr GUID kRegistration =
+        {0xea3bfe77, 0xe82b, 0x49d1, {0xb5, 0x28, 0x02, 0x9d, 0x9b, 0x68, 0x05, 0xb5}};
+    static std::mutex registrationMutex;
+    const std::lock_guard lock(registrationMutex);
+    DWORD cookie = 0u;
+    UINT bytes = sizeof(cookie);
+    // The native device owns both this marker and the InfoQueue registrations.
+    // A native interface can outlive all Scarlett wrappers, so wrapper counts
+    // and recycled COM addresses cannot determine when to register again.
+    if (device.GetPrivateData(kRegistration, &bytes, &cookie) != DXGI_ERROR_NOT_FOUND) {
+        return;
+    }
+    ComPtr<ID3D12InfoQueue1> queue;
+    if (FAILED(infoQueue.QueryInterface(IID_PPV_ARGS(queue.GetAddressOf()))) || !queue) {
+        return;
+    }
+    // Raw devices may outlive the caller's d3d12_xs.dll handle. Keep the
+    // opt-in callback code loaded without retaining any device reference.
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(&ReportD3D12MessageOrigin), &pinned)) {
+        return;
+    }
+    if (SUCCEEDED(queue->RegisterMessageCallback(
+            &ReportD3D12MessageOrigin, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie)) &&
+        FAILED(device.SetPrivateData(kRegistration, sizeof(cookie), &cookie))) {
+        // The marker was not published. Roll back only the cookie we own.
+        (void)queue->UnregisterMessageCallback(cookie);
+    }
+}
+
 constexpr UINT kDesktopRootDescriptorFlagsMask =
     static_cast<UINT>(D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE) |
     static_cast<UINT>(D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE) |
@@ -1255,13 +1288,10 @@ HRESULT CreateXboxDevice(
             filter.DenyList.NumIDs = static_cast<UINT>(std::size(denyIds));
             filter.DenyList.pIDList = denyIds;
             infoQueue->AddStorageFilterEntries(&filter);
-            if (Enabled(L"PC_COMPAT_D3D12_TRACE_BARRIER_ORIGIN")) {
-                ComPtr<ID3D12InfoQueue1> callbackQueue;
-                if (SUCCEEDED(infoQueue.As(&callbackQueue)) && callbackQueue) {
-                    DWORD cookie = 0u;
-                    callbackQueue->RegisterMessageCallback(
-                        &ReportD3D12MessageOrigin, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
-                }
+            // Device creation is a cold path. Read this opt-in at creation
+            // so a previous device with tracing disabled does not suppress it.
+            if (EnabledUncached(L"PC_COMPAT_D3D12_TRACE_BARRIER_ORIGIN")) {
+                EnsureBarrierOriginCallback(*desktopDevice.Get(), *infoQueue.Get());
             }
         }
     }

@@ -2,6 +2,7 @@
 #include "../common/scarlett_native_unwrap.h"
 #include "test_common_runner.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
+#include "tests/fixtures/guard_clock_fixture.h"
 
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
@@ -14,6 +15,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -2648,6 +2651,124 @@ bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* de
     return true;
 }
 
+constexpr char kBarrierRegistrationPrefix[] = "BoxPCXS barrier-origin registration oracle:";
+
+void CALLBACK CountBarrierRegistrationMessage(
+    D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY, D3D12_MESSAGE_ID id,
+    LPCSTR description, void* context)
+{
+    if (id == D3D12_MESSAGE_ID_STRING_FROM_APPLICATION && description &&
+        std::strncmp(description, kBarrierRegistrationPrefix, sizeof(kBarrierRegistrationPrefix) - 1u) == 0) {
+        ++*static_cast<UINT*>(context);
+    }
+}
+
+bool TestBarrierOriginCallbackRegistration(const LoadedExports& api)
+{
+    using namespace pc_compat::test_fixtures;
+    const auto check = [](bool ok, const char* label) {
+        if (!ok) std::fprintf(stderr, "FAIL: barrier-origin registration: %s\n", label);
+        return ok;
+    };
+    const HMODULE desktop = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!check(desktop != nullptr, "load System32 d3d12.dll")) return false;
+    const auto releaseDesktop = MakeScopeExit([&] { FreeLibrary(desktop); });
+    const auto getDebug = std::bit_cast<decltype(&D3D12GetDebugInterface)>(
+        GetProcAddress(desktop, "D3D12GetDebugInterface"));
+    ComPtr<ID3D12Debug> debug;
+    if (!check(getDebug && SUCCEEDED(getDebug(IID_PPV_ARGS(debug.GetAddressOf()))) && debug,
+               "acquire D3D12 debug layer")) return false;
+    debug->EnableDebugLayer();
+    ComPtr<IDXGIAdapter1> warp;
+    if (!check(AcquireSystemWarpAdapter(warp), "enumerate WARP adapter")) return false;
+
+    wchar_t tempDir[MAX_PATH]{};
+    wchar_t tempFile[MAX_PATH]{};
+    const DWORD pathLength = GetTempPathW(ARRAYSIZE(tempDir), tempDir);
+    if (!check(pathLength != 0 && pathLength < ARRAYSIZE(tempDir) &&
+               GetTempFileNameW(tempDir, L"bpx", 0, tempFile) != 0,
+               "allocate telemetry test path")) return false;
+    const std::wstring traceFile = std::wstring(tempFile) + L".barriers.txt";
+    const auto deleteFiles = MakeScopeExit([&] {
+        DeleteFileW(traceFile.c_str());
+        DeleteFileW(tempFile);
+    });
+    const ScopedEnvVar traceOutput(L"PC_COMPAT_TELEMETRY_FILE", tempFile);
+    const ScopedEnvVar traceEnabled(L"PC_COMPAT_D3D12_TRACE_BARRIER_ORIGIN", L"1");
+    const ScopedEnvVar avoidReenableDebug(L"PC_COMPAT_D3D12_DEBUG", L"0");
+    const auto traceCount = [&](const char* message) {
+        std::ifstream trace{std::filesystem::path(traceFile)};
+        UINT count = 0;
+        for (std::string line; std::getline(trace, line);) {
+            if (line == message) ++count;
+        }
+        return count;
+    };
+    const auto createNative = [&](ComPtr<ID3D12Device>& device) {
+        return SUCCEEDED(api.createDevice(warp.Get(), nullptr, IID_PPV_ARGS(device.GetAddressOf()))) && device;
+    };
+    ComPtr<ID3D12Device> native;
+    ComPtr<ID3D12InfoQueue1> queue;
+    if (!check(createNative(native) && SUCCEEDED(native.As(&queue)) && queue,
+               "create raw WARP device and query its InfoQueue1")) return false;
+    if (!check(SUCCEEDED(queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, FALSE)),
+               "allow controlled error messages")) return false;
+    UINT externalSamples = 0;
+    const auto checkMessage = [&](const char* message, UINT expectedExternal) {
+        const HRESULT hr = queue->AddApplicationMessage(D3D12_MESSAGE_SEVERITY_ERROR, message);
+        const UINT originSamples = traceCount(message);
+        if (SUCCEEDED(hr) && originSamples == 1u && externalSamples == expectedExternal) return true;
+        std::fprintf(stderr, "FAIL: %s (message hr=0x%08lX, origin samples=%u expected=1, "
+                             "independent samples=%u expected=%u)\n",
+                     message, static_cast<unsigned long>(hr), originSamples, externalSamples, expectedExternal);
+        return false;
+    };
+    DWORD externalCookie = 0;
+    if (!check(SUCCEEDED(queue->RegisterMessageCallback(
+            &CountBarrierRegistrationMessage, D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+            &externalSamples, &externalCookie)), "register independent callback")) return false;
+    auto unregisterExternal = MakeScopeExit([&] {
+        (void)queue->UnregisterMessageCallback(externalCookie);
+    });
+    {
+        ComPtr<ID3D12Device> secondNative;
+        if (!check(createNative(secondNative), "repeat native creation")) return false;
+        D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+        params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+        params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+        ComPtr<IUnknown> wrapper;
+        if (!check(SUCCEEDED(api.createDevice(warp.Get(), &params, __uuidof(ID3D12Device11),
+                   reinterpret_cast<void**>(wrapper.GetAddressOf()))) && wrapper,
+                   "create Scarlett wrapper on the same adapter")) return false;
+        ComPtr<ID3D12Device> unwrapped;
+        ComPtr<IUnknown> firstId, secondId, wrapperId;
+        if (!check(SUCCEEDED(wrapper->QueryInterface(pc_compat::kScarlettNativeDeviceUnwrapIid,
+                       reinterpret_cast<void**>(unwrapped.GetAddressOf()))) && unwrapped &&
+                   SUCCEEDED(native.As(&firstId)) && SUCCEEDED(secondNative.As(&secondId)) &&
+                   SUCCEEDED(unwrapped.As(&wrapperId)) && firstId.Get() == secondId.Get() &&
+                   firstId.Get() == wrapperId.Get(), "all three creations share the native COM identity")) return false;
+        constexpr char message[] = "BoxPCXS barrier-origin registration oracle: shared";
+        if (!checkMessage(message, 1u)) return false;
+    }
+    constexpr char afterWrapper[] = "BoxPCXS barrier-origin registration oracle: raw survives wrapper";
+    if (!checkMessage(afterWrapper, 2u)) return false;
+    if (!check(SUCCEEDED(queue->UnregisterMessageCallback(externalCookie)),
+               "independent callback cookie still belongs to its registrant")) return false;
+    unregisterExternal.Dismiss();
+    queue.Reset();
+    if (!check(native.Detach()->Release() == 0u, "callback registration did not retain the native device")) return false;
+
+    constexpr char newDevice[] = "BoxPCXS barrier-origin registration oracle: recreated device";
+    if (!check(createNative(native) && SUCCEEDED(native.As(&queue)) && queue &&
+               SUCCEEDED(queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, FALSE)),
+               "create a new debug device on the same adapter") ||
+        !checkMessage(newDevice, 2u)) return false;
+    queue.Reset();
+    if (!check(native.Detach()->Release() == 0u, "recreated native device releases cleanly")) return false;
+    std::puts("PASS: barrier-origin callback follows native device lifetime and preserves unrelated callbacks");
+    return true;
+}
+
 bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
 {
     wchar_t sysDir[MAX_PATH]{};
@@ -5069,6 +5190,9 @@ int main(int argc, char** argv)
         {"scarlett_committed_clear_readback", "readback", nullptr, kDepGpu | kDepDll, true, true, false,
          "Scarlett committed resource clear and GPU readback",
          [&](const CaseContext&) { return BoolResult(RunScarlettCommittedClearReadback(state)); }},
+        {"barrier_origin_callback_registration", "debug", nullptr, kDepGpu | kDepDll, true, true, false,
+         "Native device lifetime and exactly-once barrier-origin callback registration",
+         [&](const CaseContext&) { return BoolResult(TestBarrierOriginCallbackRegistration(state.api)); }},
     };
 
     const int rc = RunSuite(cfg, cases, argc, argv);
