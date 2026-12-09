@@ -585,7 +585,9 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         "smoothStagingTrimMB=%.1f smoothRetiredDrainedMB=%.1f "
         "mipUpgradesOk=%llu reservedStreamRechecks=%llu "
         "texStore(live=%llu/%llu shr=%llu liveMB=%.1f kept=%llu/%.1fMB "
-        "hit=%llu/%llu saveMB=%.1f mipCp=%llu det=%llu trim=%llu p4k=%.1f p64k=%.1f)\n",
+        "hit=%llu/%llu saveMB=%.1f mipCp=%llu det=%llu trim=%llu p4k=%.1f p64k=%.1f) "
+        "partialTexturesTrimmed=%llu queueWaitCrossLinks=%llu "
+        "guardAbortsMidFlight=%llu invalidations=%llu\n",
         static_cast<unsigned long long>(stats.lazyMaterialized.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncDetileSubmitted.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncDetileCompleted.load(std::memory_order_relaxed)),
@@ -618,7 +620,11 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         static_cast<unsigned long long>(ts.deadVaDetaches),
         static_cast<unsigned long long>(ts.keptTrims),
         static_cast<double>(ts.pool4kHeapBytes) * kInvMiB,
-        static_cast<double>(ts.pool64kHeapBytes) * kInvMiB);
+        static_cast<double>(ts.pool64kHeapBytes) * kInvMiB,
+        static_cast<unsigned long long>(dedupStats.partialTexturesTrimmed),
+        static_cast<unsigned long long>(dedupStats.queueWaitCrossLinks),
+        static_cast<unsigned long long>(dedupStats.guardAbortsMidFlight),
+        static_cast<unsigned long long>(dedupStats.invalidations));
     if (n > 0) {
         try {
             const size_t len = (std::min)(static_cast<size_t>(n), sizeof(buf) - 1u);
