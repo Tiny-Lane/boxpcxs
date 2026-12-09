@@ -3497,6 +3497,8 @@ public:
     HANDLE snapshotContinue = nullptr;
     std::atomic<uint32_t> injectedFailures{0u};
     std::atomic<uint32_t> createLibraryCalls{0u};
+    std::atomic<bool> failFeatureSupport{false};
+    std::atomic<uint32_t> featureSupportCalls{0u};
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
     {
@@ -3576,6 +3578,10 @@ public:
     HRESULT STDMETHODCALLTYPE CheckFeatureSupport(
         D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) override
     {
+        featureSupportCalls.fetch_add(1u, std::memory_order_relaxed);
+        if (failFeatureSupport.load(std::memory_order_acquire)) {
+            return E_FAIL;
+        }
         return inner_->CheckFeatureSupport(Feature, pFeatureSupportData, FeatureSupportDataSize);
     }
     HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(
@@ -3794,6 +3800,72 @@ private:
     ComPtr<ID3D12Device1> inner_;
     std::atomic<ULONG> refCount_{1u};
 };
+
+// NEW-LARP2-11R: a failed feature query must not be cached as a definite
+// false. While queries fail, every call retries (miss counter advances, no
+// hits); once the query answers, the definite result is cached and later
+// calls hit without touching the driver again.
+bool CheckDeviceFeatureCacheFailureRetry(ID3D12Device* device)
+{
+    ComPtr<ID3D12Device1> innerDev1;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(innerDev1.GetAddressOf())))) {
+        return false;
+    }
+    ComPtr<FailInjectingDevice1> failDev;
+    failDev.Attach(new FailInjectingDevice1(innerDev1));
+    ID3D12Device* wrapped = failDev.Get();
+    ReleaseDeviceTranslationCaches(wrapped);
+
+    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+    const bool expectedSm66 =
+        SUCCEEDED(innerDev1->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+        static_cast<UINT>(sm.HighestShaderModel) >= static_cast<UINT>(D3D_SHADER_MODEL_6_6);
+
+    bool ok = true;
+    const auto tel0 = SnapshotTranslationCacheTelemetry();
+    failDev->failFeatureSupport.store(true, std::memory_order_release);
+    ok = ok && !DeviceSupportsSm66Cached(wrapped) && !DeviceSupportsSm66Cached(wrapped);
+    const auto tel1 = SnapshotTranslationCacheTelemetry();
+    ok = ok && failDev->featureSupportCalls.load(std::memory_order_relaxed) == 2u &&
+        tel1.deviceFeatureCacheMisses == tel0.deviceFeatureCacheMisses + 2ull &&
+        tel1.deviceFeatureCacheHits == tel0.deviceFeatureCacheHits;
+
+    failDev->failFeatureSupport.store(false, std::memory_order_release);
+    ok = ok && DeviceSupportsSm66Cached(wrapped) == expectedSm66 &&
+        failDev->featureSupportCalls.load(std::memory_order_relaxed) == 3u;
+    const auto tel2 = SnapshotTranslationCacheTelemetry();
+    ok = ok && DeviceSupportsSm66Cached(wrapped) == expectedSm66 &&
+        failDev->featureSupportCalls.load(std::memory_order_relaxed) == 3u;
+    const auto tel3 = SnapshotTranslationCacheTelemetry();
+    ok = ok && tel3.deviceFeatureCacheHits == tel2.deviceFeatureCacheHits + 1ull;
+
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS19 opts{};
+        const bool expectedAniso =
+            SUCCEEDED(innerDev1->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &opts, sizeof(opts))) &&
+            opts.AnisoFilterWithPointMipSupported != FALSE;
+        const uint32_t callsBefore = failDev->featureSupportCalls.load(std::memory_order_relaxed);
+        ok = ok && DeviceSupportsAnisoPointMipCached(wrapped) == expectedAniso &&
+            DeviceSupportsAnisoPointMipCached(wrapped) == expectedAniso &&
+            failDev->featureSupportCalls.load(std::memory_order_relaxed) == callsBefore + 1u;
+    }
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
+        const bool expectedRt =
+            SUCCEEDED(innerDev1->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5))) &&
+            opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+        const uint32_t callsBefore = failDev->featureSupportCalls.load(std::memory_order_relaxed);
+        ok = ok && DeviceSupportsRaytracingTier11Cached(wrapped) == expectedRt &&
+            DeviceSupportsRaytracingTier11Cached(wrapped) == expectedRt &&
+            failDev->featureSupportCalls.load(std::memory_order_relaxed) == callsBefore + 1u;
+    }
+
+    ReleaseDeviceTranslationCaches(wrapped);
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: device feature cache failure-retry or hit counter contract violated\n");
+    }
+    return ok;
+}
 
 bool CheckDormantReopenFailureInjectionAndFallback(
     ID3D12Device* device,
@@ -5233,6 +5305,12 @@ int main(int argc, char** argv)
          [&](const tr::CaseContext&) {
              return wrap(CheckRootSigInternAndPlanReuse(device.Get()),
                          "root sig intern and plan reuse failed");
+         }},
+        {"device_feature_cache_failure_retry", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Unified device feature cache: failed queries retry, definite answers hit",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckDeviceFeatureCacheFailureRetry(device.Get()),
+                         "device feature cache failure retry failed");
          }},
         {"decoupled_scheduler_and_warm_library", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Decoupled PSO scheduler, warm .psolib sharding, dedup, and dormancy",

@@ -83,22 +83,29 @@ bool RootSigCacheEnabled() noexcept
 }
 
 // ---------------------------------------------------------------------------
-// Per-device cached feature flags (SM 6.6, OPTIONS19 AnisoFilterWithPointMip)
+// Per-device cached feature flags (SM 6.6, OPTIONS19 AnisoFilterWithPointMip,
+// Raytracing Tier 1.1). Definite answers are cached per feature; a failed
+// feature query is returned as false without marking the feature known, so
+// the next call retries instead of permanently caching a transient failure.
 // ---------------------------------------------------------------------------
+
+enum class DeviceFeatureKind : size_t {
+    Sm66 = 0u,
+    AnisoPointMip = 1u,
+    RaytracingTier11 = 2u,
+};
 
 struct DeviceFeatureEntry {
     LUID adapterLuid{};
-    bool sm66Known = false;
-    bool sm66 = false;
-    bool anisoPointMipKnown = false;
-    bool anisoPointMip = false;
-    bool raytracingTier11Known = false;
-    bool raytracingTier11 = false;
+    std::array<bool, 3> known{};
+    std::array<bool, 3> values{};
 };
 
 struct DeviceFeatureCache {
     std::shared_mutex mutex;
     std::unordered_map<ID3D12Device*, DeviceFeatureEntry> byDevice;
+    std::atomic<uint64_t> hits{0ull};
+    std::atomic<uint64_t> misses{0ull};
 };
 
 DeviceFeatureCache& GlobalDeviceFeatureCache() noexcept
@@ -110,6 +117,58 @@ DeviceFeatureCache& GlobalDeviceFeatureCache() noexcept
 bool EqualLuid(const LUID& a, const LUID& b) noexcept
 {
     return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+bool QueryDeviceFeatureCached(ID3D12Device* device, DeviceFeatureKind kind) noexcept
+{
+    if (!device) {
+        return false;
+    }
+    const LUID luid = device->GetAdapterLuid();
+    const size_t index = static_cast<size_t>(kind);
+    auto& cache = GlobalDeviceFeatureCache();
+    {
+        const std::shared_lock lock(cache.mutex);
+        const auto it = cache.byDevice.find(device);
+        if (it != cache.byDevice.end() && EqualLuid(it->second.adapterLuid, luid) && it->second.known[index]) {
+            cache.hits.fetch_add(1ull, std::memory_order_relaxed);
+            return it->second.values[index];
+        }
+    }
+    cache.misses.fetch_add(1ull, std::memory_order_relaxed);
+    bool queryOk = false;
+    bool supported = false;
+    switch (kind) {
+    case DeviceFeatureKind::Sm66: {
+        D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+        queryOk = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)));
+        supported = queryOk &&
+            static_cast<UINT>(sm.HighestShaderModel) >= static_cast<UINT>(D3D_SHADER_MODEL_6_6);
+        break;
+    }
+    case DeviceFeatureKind::AnisoPointMip: {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS19 opts{};
+        queryOk = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &opts, sizeof(opts)));
+        supported = queryOk && opts.AnisoFilterWithPointMipSupported != FALSE;
+        break;
+    }
+    case DeviceFeatureKind::RaytracingTier11: {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
+        queryOk = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)));
+        supported = queryOk && opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+        break;
+    }
+    }
+    if (queryOk) {
+        const std::unique_lock lock(cache.mutex);
+        auto& entry = cache.byDevice[device];
+        if (!EqualLuid(entry.adapterLuid, luid)) {
+            entry = DeviceFeatureEntry{luid, {}, {}};
+        }
+        entry.known[index] = true;
+        entry.values[index] = supported;
+    }
+    return supported;
 }
 
 // ---------------------------------------------------------------------------
@@ -374,100 +433,25 @@ TranslationCacheTelemetry SnapshotTranslationCacheTelemetry() noexcept
         rootPool.activeEntries.load(std::memory_order_relaxed),
         planPool.hits.load(std::memory_order_relaxed),
         planPool.misses.load(std::memory_order_relaxed),
-        planPool.activeEntries.load(std::memory_order_relaxed)
+        planPool.activeEntries.load(std::memory_order_relaxed),
+        GlobalDeviceFeatureCache().hits.load(std::memory_order_relaxed),
+        GlobalDeviceFeatureCache().misses.load(std::memory_order_relaxed)
     };
 }
 
 bool DeviceSupportsSm66Cached(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return false;
-    }
-    const LUID luid = device->GetAdapterLuid();
-    auto& cache = GlobalDeviceFeatureCache();
-    {
-        const std::shared_lock lock(cache.mutex);
-        const auto it = cache.byDevice.find(device);
-        if (it != cache.byDevice.end() && EqualLuid(it->second.adapterLuid, luid) && it->second.sm66Known) {
-            return it->second.sm66;
-        }
-    }
-    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
-    const bool supported =
-        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
-        static_cast<UINT>(sm.HighestShaderModel) >= static_cast<UINT>(D3D_SHADER_MODEL_6_6);
-    {
-        const std::unique_lock lock(cache.mutex);
-        auto& entry = cache.byDevice[device];
-        if (!EqualLuid(entry.adapterLuid, luid)) {
-            entry = DeviceFeatureEntry{luid, false, false, false, false, false, false};
-        }
-        entry.sm66Known = true;
-        entry.sm66 = supported;
-    }
-    return supported;
+    return QueryDeviceFeatureCached(device, DeviceFeatureKind::Sm66);
 }
 
 bool DeviceSupportsAnisoPointMipCached(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return false;
-    }
-    const LUID luid = device->GetAdapterLuid();
-    auto& cache = GlobalDeviceFeatureCache();
-    {
-        const std::shared_lock lock(cache.mutex);
-        const auto it = cache.byDevice.find(device);
-        if (it != cache.byDevice.end() && EqualLuid(it->second.adapterLuid, luid) &&
-            it->second.anisoPointMipKnown) {
-            return it->second.anisoPointMip;
-        }
-    }
-    D3D12_FEATURE_DATA_D3D12_OPTIONS19 opts{};
-    const bool supported =
-        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &opts, sizeof(opts))) &&
-        opts.AnisoFilterWithPointMipSupported != FALSE;
-    {
-        const std::unique_lock lock(cache.mutex);
-        auto& entry = cache.byDevice[device];
-        if (!EqualLuid(entry.adapterLuid, luid)) {
-            entry = DeviceFeatureEntry{luid, false, false, false, false, false, false};
-        }
-        entry.anisoPointMipKnown = true;
-        entry.anisoPointMip = supported;
-    }
-    return supported;
+    return QueryDeviceFeatureCached(device, DeviceFeatureKind::AnisoPointMip);
 }
 
 bool DeviceSupportsRaytracingTier11Cached(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return false;
-    }
-    const LUID luid = device->GetAdapterLuid();
-    auto& cache = GlobalDeviceFeatureCache();
-    {
-        const std::shared_lock lock(cache.mutex);
-        const auto it = cache.byDevice.find(device);
-        if (it != cache.byDevice.end() && EqualLuid(it->second.adapterLuid, luid) &&
-            it->second.raytracingTier11Known) {
-            return it->second.raytracingTier11;
-        }
-    }
-    D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
-    const bool supported =
-        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5))) &&
-        opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
-    {
-        const std::unique_lock lock(cache.mutex);
-        auto& entry = cache.byDevice[device];
-        if (!EqualLuid(entry.adapterLuid, luid)) {
-            entry = DeviceFeatureEntry{luid, false, false, false, false, false, false};
-        }
-        entry.raytracingTier11Known = true;
-        entry.raytracingTier11 = supported;
-    }
-    return supported;
+    return QueryDeviceFeatureCached(device, DeviceFeatureKind::RaytracingTier11);
 }
 
 void RecordPrimedStaticSamplersForDevice(

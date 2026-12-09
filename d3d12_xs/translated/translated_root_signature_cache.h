@@ -80,6 +80,8 @@ struct TranslationCacheTelemetry {
     uint64_t computePlanHits = 0ull;
     uint64_t computePlanMisses = 0ull;
     uint64_t computePlanEntries = 0ull;
+    uint64_t deviceFeatureCacheHits = 0ull;
+    uint64_t deviceFeatureCacheMisses = 0ull;
 };
 
 [[nodiscard]] TranslationCacheTelemetry SnapshotTranslationCacheTelemetry() noexcept;
