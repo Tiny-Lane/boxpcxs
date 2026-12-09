@@ -673,7 +673,7 @@ try {
                                       : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         // One mip can be a UAV while another mip of this same texture is a
         // shader input. Transition only the subresources selected by the view.
-        list.transferResources.push_back(view.resource);
+        cmdlist_core_detail::RetainTransferResourceDedup(list.transferResources, resource);
         for (UINT slice = view.firstSlice; slice < endSlice; ++slice) {
             for (UINT mip = view.firstMip; mip < endMip; ++mip) {
                 const UINT sub = mip + slice * mips + view.plane * mips * slices;

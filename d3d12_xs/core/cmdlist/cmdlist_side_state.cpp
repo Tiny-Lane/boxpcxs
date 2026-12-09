@@ -4343,8 +4343,7 @@ void RetainTransferResourceDedup(
         return;
     }
     const size_t n = retained.size();
-    const size_t scanStart = (n > 16u) ? (n - 16u) : 0u;
-    for (size_t i = n; i > scanStart; --i) {
+    for (size_t i = n; i > 0u; --i) {
         if (retained[i - 1u].Get() == resource) {
             return;
         }
