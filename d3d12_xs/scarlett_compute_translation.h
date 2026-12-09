@@ -60,7 +60,6 @@ struct ComputeTranslationOptions {
     const uint8_t* rootSignatureSha256 = nullptr;
     uint64_t callerRva = 0ull;
     uint32_t rejectFeatureMask = translated_shader_cache::kRejectFeatureMaskWithStrides;
-    const translated_shader_cache::PipelineLibraryHooks* pipelineLibraryHooks = nullptr;
 };
 
 struct ComputeTranslationResult {

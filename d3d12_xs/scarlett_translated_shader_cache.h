@@ -886,15 +886,6 @@ struct TranslatedGraphicsPlan {
     uint64_t staticSamplerOrderDigest = 0ull;
 };
 
-struct PipelineLibraryHooks {
-    HRESULT (*tryLoadCompute)(void* ctx, const wchar_t* name,
-        const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID iid, void** out) noexcept = nullptr;
-    HRESULT (*tryLoadStream)(void* ctx, const wchar_t* name,
-        const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID iid, void** out) noexcept = nullptr;
-    void (*storePipeline)(void* ctx, const wchar_t* name, ID3D12PipelineState* pso) noexcept = nullptr;
-    void* context = nullptr;
-};
-
 struct ShaderAuditEntry {
     std::array<uint8_t, 32> sourceSha256{};
     Stage stage = Stage::Compute;
@@ -1965,8 +1956,7 @@ public:
         void** outPso,
         Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
         std::shared_ptr<const TranslatedComputePlan>& outPlan,
-        uint32_t rejectFeatureMask = kDefaultRejectFeatureMask,
-        const PipelineLibraryHooks* libraryHooks = nullptr) const noexcept;
+        uint32_t rejectFeatureMask = kDefaultRejectFeatureMask) const noexcept;
 
     [[nodiscard]] std::vector<ShaderAuditEntry> SnapshotAuditEntries() const noexcept;
     [[nodiscard]] std::array<char, 640u> FormatTelemetryLine() const noexcept;

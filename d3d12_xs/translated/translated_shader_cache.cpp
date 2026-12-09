@@ -1939,8 +1939,7 @@ HRESULT PackCache::TryCreateComputePipeline(
     void** outPso,
     Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
     std::shared_ptr<const TranslatedComputePlan>& outPlan,
-    uint32_t rejectFeatureMask,
-    const PipelineLibraryHooks* libraryHooks) const noexcept
+    uint32_t rejectFeatureMask) const noexcept
 try
 {
     outRootSig.Reset();
@@ -1951,8 +1950,8 @@ try
     *outPso = nullptr;
     const auto* entry = FindMatchingEntry(Stage::Compute, originalCs, rejectFeatureMask);
     if (!entry) return S_FALSE;
-    // Canonical 4-phase sync fallback: Prepare -> TryLoad -> CompileAndStore -> Publish.
-    // Phase 1: Prepare (immutable root signature, binding plan, DXIL, and cache key).
+    // Canonical 3-phase sync fallback: Prepare -> Compile -> Publish.
+    // Phase 1: Prepare (immutable root signature, binding plan, and DXIL).
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs;
     std::shared_ptr<const TranslatedComputePlan> plan;
     std::vector<uint8_t> dxil;
@@ -1964,31 +1963,9 @@ try
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = rs.Get();
     desc.CS = {dxil.data(), dxil.size()};
-    std::wstring cacheKey;
-    bool loadedFromLib = false;
-    // Phase 2: TryLoad (via optional PipelineLibrary hooks).
-    if (libraryHooks && libraryHooks->tryLoadCompute) {
-        cacheKey = BuildUnifiedComputePsoCacheKey(
-            plan->hostPipelineIdentity,
-            (plan->featureMask & kFeatStaticSamplers) != 0u,
-            rs.Get(),
-            plan->allStaticSamplersPrimed,
-            plan->staticSamplerOrderDigest);
-        hr = libraryHooks->tryLoadCompute(libraryHooks->context, cacheKey.c_str(), &desc, iid, outPso);
-        if (SUCCEEDED(hr) && *outPso) {
-            loadedFromLib = true;
-            libraryCacheHits_.fetch_add(1ull, std::memory_order_relaxed);
-        }
-    }
-    // Phase 3: CompileAndStore (native compute PSO creation + optional library store).
-    if (!loadedFromLib) {
-        hr = device->CreateComputePipelineState(&desc, iid, outPso);
-        if (SUCCEEDED(hr) && *outPso && libraryHooks && libraryHooks->storePipeline && !cacheKey.empty()) {
-            libraryHooks->storePipeline(libraryHooks->context, cacheKey.c_str(),
-                static_cast<ID3D12PipelineState*>(*outPso));
-        }
-    }
-    // Phase 4: Publish (commit outputs and pack telemetry).
+    // Phase 2: Compile (native compute PSO creation).
+    hr = device->CreateComputePipelineState(&desc, iid, outPso);
+    // Phase 3: Publish (commit outputs and pack telemetry).
     if (FAILED(hr) || !*outPso) {
         computePsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
         return FAILED(hr) ? hr : E_FAIL;

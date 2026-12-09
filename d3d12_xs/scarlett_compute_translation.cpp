@@ -119,7 +119,7 @@ HRESULT CreateTranslatedComputePipelineState(
         const HRESULT packHr = packCache.TryCreateComputePipeline(
             device, original.CS, iid, outPipelineState,
             result.translatedRootSignature, result.translatedComputePlan,
-            options.rejectFeatureMask, options.pipelineLibraryHooks);
+            options.rejectFeatureMask);
         if (packHr == S_OK && *outPipelineState &&
             result.translatedRootSignature && result.translatedComputePlan) {
             result.usedTranslatedShaderCache = true;
