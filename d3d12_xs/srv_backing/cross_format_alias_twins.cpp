@@ -603,11 +603,6 @@ void CrossFormatAliasTwinRegistry::MarkAllActiveSourcesWritten() noexcept
     MappedTextureReadbackHub::NoteUnknownTextureUavWrite();
 }
 
-UINT64 CrossFormatAliasTwinRegistry::WriteEpoch() const noexcept
-{
-    return GpuWrittenResourceTracker::Instance().AliasWriteEpoch();
-}
-
 void CrossFormatAliasTwinRegistry::OnCommandListClosing(
     ID3D12GraphicsCommandList* desktopList, UINT64 recGen) noexcept
 {

@@ -108,7 +108,7 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     };
     auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
     ok &= sync() == 1 && sync() == 0;
-    const auto cleanEpoch = aliases.WriteEpoch();
+    const auto cleanEpoch = tracker.AliasWriteEpoch();
     const auto cleanSourceEpoch = tracker.QueryAliasWriteEpoch(source.Get());
     pc_compat::translated_shader_cache::TranslatedComputePlan plan{};
     plan.featureMask = pc_compat::translated_shader_cache::kFeatDirectHeap;
@@ -118,22 +118,22 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     ok &= access.HasUnknownBufferWrites(false, false) && !access.HasUnknownTextureWrites(true, true);
     tracker.MarkWritten(buffer.Get(), 0ull, 16ull);
     ok &= tracker.QueryWriteEpoch(buffer.Get()) != 0ull;
-    ok &= aliases.WriteEpoch() == cleanEpoch &&
+    ok &= tracker.AliasWriteEpoch() == cleanEpoch &&
         tracker.QueryAliasWriteEpoch(source.Get()) == cleanSourceEpoch && sync() == 0;
     aliases.MarkSourceWritten(source.Get());
-    ok &= aliases.WriteEpoch() > cleanEpoch;
+    ok &= tracker.AliasWriteEpoch() > cleanEpoch;
     ok &= tracker.QueryOwnership(source.Get()).ownership ==
         pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned;
     ok &= sync() == 1 && sync() == 0;
     const auto before = tracker.GlobalWriteEpoch();
-    const auto beforeAliasWrite = aliases.WriteEpoch();
+    const auto beforeAliasWrite = tracker.AliasWriteEpoch();
     ok &= SUCCEEDED(states.Ensure(*list.Get(), device, *source.Get(), all, copyDest));
     tracker.MarkWritten(source.Get());
     ok &= tracker.QueryWriteEpoch(source.Get()) == before + 1;
-    ok &= aliases.WriteEpoch() > beforeAliasWrite && sync() == 1 && sync() == 0;
-    const auto beforeUnknown = aliases.WriteEpoch();
+    ok &= tracker.AliasWriteEpoch() > beforeAliasWrite && sync() == 1 && sync() == 0;
+    const auto beforeUnknown = tracker.AliasWriteEpoch();
     aliases.MarkAllActiveSourcesWritten();
-    ok &= aliases.WriteEpoch() > beforeUnknown &&
+    ok &= tracker.AliasWriteEpoch() > beforeUnknown &&
         tracker.QueryAliasWriteEpoch(source.Get()) > tracker.QueryWriteEpoch(source.Get()) &&
         sync() == 1 && sync() == 0;
     ok &= states.Lookup(source.Get()) == copyDest;

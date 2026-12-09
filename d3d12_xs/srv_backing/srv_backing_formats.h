@@ -639,8 +639,6 @@ public:
         return twinBloomMask_.load(std::memory_order_acquire) != 0ull;
     }
 
-    UINT64 WriteEpoch() const noexcept;
-
     bool MayBeTrackedTwin(const ID3D12Resource* res) const noexcept
     {
         if (!res) {
