@@ -310,29 +310,6 @@ bool EnsureDirectoryRecursiveW(const std::wstring& dirPath) noexcept {
     return false;
 }
 
-std::wstring GetCurrentModuleDirectoryW() noexcept {
-    HMODULE hMod = nullptr;
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&GetCurrentModuleDirectoryW),
-            &hMod) ||
-        !hMod) {
-        return std::wstring();
-    }
-    wchar_t buf[MAX_PATH * 2u]{};
-    const DWORD len = GetModuleFileNameW(hMod, buf, static_cast<DWORD>(ARRAYSIZE(buf)));
-    if (len == 0u || len >= ARRAYSIZE(buf)) {
-        return std::wstring();
-    }
-    std::wstring path(buf, len);
-    const size_t sep = path.find_last_of(L"\\/");
-    if (sep == std::wstring::npos) {
-        return std::wstring();
-    }
-    path.resize(sep);
-    return path;
-}
-
 bool LooksLikeReadOnlyGameRoot(const std::wstring& dir) noexcept {
     if (dir.empty()) {
         return true;
@@ -362,24 +339,23 @@ bool ResolveCacheConfig(std::wstring& outDir, uint64_t& outMaxBytes) noexcept {
     wchar_t dirBuf[MAX_PATH * 2u]{};
     const DWORD dirLen = GetEnvironmentVariableW(
         L"PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR", dirBuf, static_cast<DWORD>(ARRAYSIZE(dirBuf)));
-    if (dirLen > 0u && dirLen < ARRAYSIZE(dirBuf)) {
-        outDir.assign(dirBuf, dirLen);
-    } else {
-        const std::wstring dllDir = GetCurrentModuleDirectoryW();
-        if (dllDir.empty()) {
-            SetLastError(savedErr);
-            return false;
-        }
-        const std::wstring rawDefault = dllDir + L"\\..\\cache\\bcpack_v3";
-        wchar_t normBuf[MAX_PATH * 2u]{};
-        const DWORD normLen = GetFullPathNameW(
-            rawDefault.c_str(), static_cast<DWORD>(ARRAYSIZE(normBuf)), normBuf, nullptr);
-        if (normLen == 0u || normLen >= ARRAYSIZE(normBuf)) {
-            SetLastError(savedErr);
-            return false;
-        }
-        outDir.assign(normBuf, normLen);
+    if (dirLen < 3u || dirLen >= ARRAYSIZE(dirBuf)) {
+        SetLastError(savedErr);
+        return false;
     }
+    // The title owns the persistent cache. Relative paths would depend on
+    // the host's working directory and could write into the runtime tree.
+    const auto isSeparator = [](wchar_t ch) noexcept { return ch == L'\\' || ch == L'/'; };
+    const bool driveLetter = (dirBuf[0] >= L'A' && dirBuf[0] <= L'Z') ||
+                             (dirBuf[0] >= L'a' && dirBuf[0] <= L'z');
+    const bool absoluteDrivePath = driveLetter && dirBuf[1] == L':' && isSeparator(dirBuf[2]);
+    const bool networkPath = isSeparator(dirBuf[0]) && isSeparator(dirBuf[1]) &&
+                             !isSeparator(dirBuf[2]);
+    if (!absoluteDrivePath && !networkPath) {
+        SetLastError(savedErr);
+        return false;
+    }
+    outDir.assign(dirBuf, dirLen);
 
     while (outDir.size() > 3u && (outDir.back() == L'\\' || outDir.back() == L'/')) {
         outDir.pop_back();

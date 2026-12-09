@@ -61,11 +61,12 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
      sources feed the decoder directly. Overlapping ranges and physical-page
      destinations use output staging. `PC_COMPAT_XCRDAPI_BCPACK_SCALAR=1`
      forces scalar decoding for parity checks. The v3 disk cache identifies
-     archives by volume serial and file ID plus size and modification time,
-     not basename. Its default directory is `cache\\bcpack_v3` (override with
-     `PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR`, disable with
-     `PC_COMPAT_XCRDAPI_BCPACK_CACHE=0`, and cap size in MiB with
-     `PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_MB`, default `4096` MiB). Reads work
+     archives by volume serial, file ID, size, and modification time.
+     Title launchers enable the persistent cache by supplying an absolute
+     application-owned path in `PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR`. The cache
+     is off when this path is absent or when `PC_COMPAT_XCRDAPI_BCPACK_CACHE=0`.
+     `PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_MB` sets the cap in MiB (default
+     `4096` MiB). Reads work
      without the SDK. To avoid persisting incorrect blocks, v3 writes require
      successful local SDK decoding. On cache misses, the default (automatic)
      policy uses the standalone BC1/3/4/5 decoder and the installed Gen9
@@ -116,7 +117,7 @@ executable:
 
 ```powershell
 python .\\rebuild_bcpack_cache.py --old-index "<manifest>\\index.bin" `
-    --archive-root "<original-archives>" --cache-dir "<v3-cache>" `
+    --archive-root "<original-archives>" --cache-dir "<title-runner-cache>\\bcpack_v3" `
     --exclude "<project-directory>"
 ```
 

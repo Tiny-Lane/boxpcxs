@@ -9,6 +9,7 @@ import os
 import pathlib
 import struct
 import subprocess
+import tempfile
 
 RECORD = struct.Struct("<IHH7Q5IBBHII")
 MASK64 = (1 << 64) - 1
@@ -92,13 +93,9 @@ def main():
         raise SystemExit(f"{missing} archives missing; {len(bad)-missing} ambiguous; nothing written.")
     if any("\t" in str(p) or "\n" in str(p) for v in matches.values() for p in v):
         raise SystemExit("Archive path contains an unsupported separator.")
-    manifest = exe.parent / "bcpack_recache_manifest.tsv"
     rows = sorted({(str(matches[key][0]), mode, offset, src, dst, mid, flags)
                    for key, mode, offset, src, dst, mid, flags in requests},
                   key=lambda r: (r[0], r[2], r[1]))
-    with manifest.open("w", encoding="utf-8", newline="\n") as out:
-        for row in rows:
-            out.write("\t".join(map(str, row)) + "\n")
     print(f"Matched {len(keys)} archives; {len(rows)} unique requests.", flush=True)
     cache.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -108,18 +105,21 @@ def main():
     required_bytes = sum(r[4] + 32 for r in rows)
     env["PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_MB"] = str(max(4096, (required_bytes + mib - 1) // mib))
     replay_mode = "--recache-auto" if args.check_auto_advanced else "--recache"
-    subprocess.run([str(exe), replay_mode, str(manifest)], env=env, check=True)
-    subprocess.run([str(exe), "--verify-cache", str(manifest)], env=env, check=True)
-    print(f"Rebuilt and verified {len(rows)} requests in {cache}", flush=True)
-    try:
+    # Keep replay inputs outside the runtime tree and clean up on replay failure.
+    with tempfile.TemporaryDirectory(prefix="xcrdapi-bcpack-") as temp_dir:
+        manifest = pathlib.Path(temp_dir) / "requests.tsv"
+        with manifest.open("w", encoding="utf-8", newline="\n") as out:
+            for row in rows:
+                out.write("\t".join(map(str, row)) + "\n")
+        subprocess.run([str(exe), replay_mode, str(manifest)], env=env, check=True)
+        subprocess.run([str(exe), "--verify-cache", str(manifest)], env=env, check=True)
+        print(f"Rebuilt and verified {len(rows)} requests in {cache}", flush=True)
         if args.check_native:
             result = subprocess.run([str(exe), "--verify-native-cache", str(manifest)], env=env)
             if result.returncode:
                 raise SystemExit("Native decoder parity failed; verified cache retained.")
         if args.check_native_queue:
             subprocess.run([str(exe), "--verify-native-queue", str(manifest)], env=env, check=True)
-    finally:
-        manifest.unlink()
 
 
 if __name__ == "__main__":
