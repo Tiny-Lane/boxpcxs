@@ -33,7 +33,8 @@ HRESULT ResolveTranslatedTable(
     D3D12_GPU_DESCRIPTOR_HANDLE& gpu, ID3D12DescriptorHeap*& heap, UINT& index,
     D3D12_DESCRIPTOR_HEAP_TYPE& type,
     ComPtr<ScarlettDescriptorBridge::DynamicTableLease>& lease, UINT& resolvedCount,
-    uint8_t rawUavDwordMask = 0u) noexcept;
+    uint8_t rawUavDwordMask = 0u,
+    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {}) noexcept;
 
 struct BoundDescriptorHeaps {
     ID3D12DescriptorHeap* view = nullptr;

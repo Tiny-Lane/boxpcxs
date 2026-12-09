@@ -630,11 +630,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     D3D12_GPU_DESCRIPTOR_HANDLE& outGpu, ID3D12DescriptorHeap** outVisibleHeap,
     UINT* outHeapIndex, D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
     ComPtr<DynamicTableLease>* outLease, bool requireFullSpan, bool requireCbvSnapshot,
-    std::span<const uint32_t> halfViewRelSlots, UINT* outResolvedCount) const noexcept
+    std::span<const uint32_t> halfViewRelSlots, UINT* outResolvedCount,
+    std::span<const CpuMirrorToken> preScannedTokens) const noexcept
 {
     return ResolveGpuTableForTranslated(titleHandle, tableCount, outGpu, outVisibleHeap,
         outHeapIndex, outHeapType, outLease, requireFullSpan, requireCbvSnapshot,
-        halfViewRelSlots, outResolvedCount, 1u);
+        halfViewRelSlots, outResolvedCount, 1u, 0u, preScannedTokens);
 }
 
 HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
@@ -642,7 +643,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     UINT* outHeapIndex, D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
     ComPtr<DynamicTableLease>* outLease, bool requireFullSpan, bool requireCbvSnapshot,
     std::span<const uint32_t> halfViewRelSlots, UINT* outResolvedCount,
-    UINT minimumSpan, uint8_t rawUavDwordMask) const noexcept
+    UINT minimumSpan, uint8_t rawUavDwordMask,
+    std::span<const CpuMirrorToken> preScannedTokens) const noexcept
 {
     UINT failedLeaseReq = 0u;
     std::shared_ptr<DynamicTablePool> failedPool;
@@ -650,16 +652,20 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
         titleHandle, tableCount, outGpu, outVisibleHeap, outHeapIndex, outHeapType, outLease,
         requireFullSpan, requireCbvSnapshot, halfViewRelSlots,
         /*allowFallbackShrink=*/false, /*allowFailLog=*/false,
-        &failedLeaseReq, &failedPool, outResolvedCount, minimumSpan, rawUavDwordMask);
+        &failedLeaseReq, &failedPool, outResolvedCount, minimumSpan, rawUavDwordMask,
+        preScannedTokens);
     if (hr == E_OUTOFMEMORY && failedPool) {
         // Drain queue retirements strictly outside Bridge::mutex_ to avoid AB-BA deadlocks.
         const bool drained = DynamicTablePool::TriggerPressureDrain(
             failedLeaseReq, failedPool.get(), /*fromHighEnd=*/failedLeaseReq <= 128u);
+        // The failed attempt may have materialized slots; do not carry the
+        // pre-attempt snapshot into the retry. An empty span forces the
+        // fresh-read path exactly as before this parameter existed.
         hr = ResolveGpuTableForTranslatedOnce(
             titleHandle, tableCount, outGpu, outVisibleHeap, outHeapIndex, outHeapType, outLease,
             requireFullSpan, requireCbvSnapshot, halfViewRelSlots,
             /*allowFallbackShrink=*/true, /*allowFailLog=*/true,
-            nullptr, nullptr, outResolvedCount, minimumSpan, rawUavDwordMask);
+            nullptr, nullptr, outResolvedCount, minimumSpan, rawUavDwordMask, {});
         if (drained) failedPool->RecordPressureDrainResult(SUCCEEDED(hr));
     }
     return hr;
@@ -750,7 +756,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     ComPtr<DynamicTableLease>* outLease, bool requireFullSpan, bool requireCbvSnapshot,
     std::span<const uint32_t> halfViewRelSlots, bool allowFallbackShrink, bool allowFailLog,
     UINT* outFailedLeaseReq, std::shared_ptr<DynamicTablePool>* outFailedPool,
-    UINT* outResolvedCount, UINT minimumSpan, uint8_t rawUavDwordMask) const noexcept
+    UINT* outResolvedCount, UINT minimumSpan, uint8_t rawUavDwordMask,
+    std::span<const CpuMirrorToken> preScannedTokens) const noexcept
 {
     if (outFailedLeaseReq) *outFailedLeaseReq = 0u;
     if (outResolvedCount) *outResolvedCount = 0u;
@@ -2877,7 +2884,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             UINT* outFastPreCbvCount = nullptr,
             CpuMirrorToken* preReadTokenBuf = nullptr,
             UINT preReadTokenCap = 0u,
-            bool* outTokensPreRead = nullptr) noexcept -> std::optional<HRESULT> {
+            bool* outTokensPreRead = nullptr,
+            const TableMutationStamp* initialMutStamp = nullptr) noexcept -> std::optional<HRESULT> {
         if (outFastPreCbvCount) *outFastPreCbvCount = 0u;
         if (outTokensPreRead) *outTokensPreRead = false;
         if (!outLease || !matchedHeap->dynamicPool_ || !effectiveHalfViewRelSlots.empty() ||
@@ -2899,7 +2907,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         } selfTimer{udProfEnabled ? &cpuMirrorStats_.fastReuseSelfTicks : nullptr,
                     udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull};
         cpuMirrorStats_.fastReuseAttempts.fetch_add(1ull, std::memory_order_relaxed);
-        const TableMutationStamp mutBefore = matchedHeap->SnapshotTableMutationStamp(index, clampedCount);
+        // A caller that already sampled the attempt-start stamp for the same
+        // (index, clampedCount) span passes it in; other spans and the
+        // post-candidate re-samples below keep their own observations.
+        const TableMutationStamp mutBefore = initialMutStamp != nullptr
+            ? *initialMutStamp
+            : matchedHeap->SnapshotTableMutationStamp(index, clampedCount);
         const uint64_t epoch = DirectMirrorCacheEpoch();
         const uint64_t invEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
         const uint64_t recEvictEpoch = cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire);
@@ -3048,7 +3061,25 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
         }
         if (!existing && cmpCandCount > 0u) {
-            if (ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, preReadTokenBuf)) {
+            // Reuse the caller's already-scanned snapshot only when it fully
+            // covers the clamped span. A requested half view may have
+            // materialized lazy/RAW slots after that scan, so those attempts
+            // keep the fresh read below. Candidate collection above already
+            // required preReadTokenBuf capacity >= clampedCount.
+            const bool usePreScannedTokens = halfViewRelSlots.empty() &&
+                preScannedTokens.size() >= clampedCount &&
+                matchedHeap->mirrorXboxCpu_ && matchedHeap->cpuRanges_[0].Valid() &&
+                index < matchedHeap->cpuRanges_[0].count &&
+                clampedCount <= matchedHeap->cpuRanges_[0].count - index;
+            bool tokensReady = false;
+            if (usePreScannedTokens) {
+                std::memcpy(preReadTokenBuf, preScannedTokens.data(),
+                            static_cast<size_t>(clampedCount) * sizeof(CpuMirrorToken));
+                tokensReady = true;
+            } else {
+                tokensReady = ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, preReadTokenBuf);
+            }
+            if (tokensReady) {
                 if (outTokensPreRead) *outTokensPreRead = true;
                 for (size_t ci = 0u; ci < cmpCandCount; ++ci) {
                     auto& c = cmpCands[ci];
@@ -4607,8 +4638,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const TableMutationStamp preReadMutStamp =
                 matchedHeap->SnapshotTableMutationStamp(index, clampedCount);
             if ((overflowsDirect || forceDynamicLease) && effectiveHalfViewRelSlots.empty()) {
+                // Share this attempt-start stamp with fast reuse instead of
+                // sampling the same span again inside the lambda.
                 if (const auto fastHr = tryFastReuseLeaseByMutationGen(
-                        &fastPreCbvs, &fastPreCbvCount, tokenBuf, tokenBufCap, &tokensPreRead)) {
+                        &fastPreCbvs, &fastPreCbvCount, tokenBuf, tokenBufCap, &tokensPreRead,
+                        &preReadMutStamp)) {
                     return *fastHr;
                 }
             }
@@ -4617,7 +4651,17 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     ? matchedHeap->SnapshotRangeRoProof(index, clampedCount)
                     : RangeRoProof{};
             if (!tokensPreRead) {
-                if (!ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, tokenBuf)) {
+                // Same coverage and half-view gates as the Token Compare site:
+                // a half-view attempt above may have materialized slots after
+                // the caller's scan, and a short span must never satisfy a
+                // clamped table. tokenBuf capacity is >= clampedCount here.
+                if (halfViewRelSlots.empty() && preScannedTokens.size() >= clampedCount &&
+                    matchedHeap->cpuRanges_[0].Valid() &&
+                    index < matchedHeap->cpuRanges_[0].count &&
+                    clampedCount <= matchedHeap->cpuRanges_[0].count - index) {
+                    std::memcpy(tokenBuf, preScannedTokens.data(),
+                                static_cast<size_t>(clampedCount) * sizeof(CpuMirrorToken));
+                } else if (!ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, tokenBuf)) {
                     return recordResolveFailure("small_mirror_unreadable", E_FAIL);
                 }
             }

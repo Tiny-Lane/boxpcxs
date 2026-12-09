@@ -344,6 +344,9 @@ private:
 //                     UINT absHeapIndex) -> bool
 //     Ensures the exact view at sourceHandle is materialized, synced (UMA/alias/
 //     UAV shadow), and its backing resource is retained on the command list.
+//     Indices inside req.baseTableSpan are not passed to this callback: the
+//     caller must prepare that whole base range once after this scoped call
+//     succeeds. Per-index bounds checks still run for every index.
 //   rollback() -> void
 //     Restores command list retention containers (transferResources,
 //     boundDescriptorHeaps, dynamicTableLeases) to their pre-call sizes.
@@ -416,6 +419,9 @@ template <typename ResolveSpanFn, typename RetainTableFn, typename PrepareSource
                 *outError = "translated-root-indexed-view-oob";
             }
             return false;
+        }
+        if (relIndex < req.baseTableSpan) {
+            continue;
         }
         if (!prepareSourceView(
                 req.tableSlot, sourceHandle, relIndex, static_cast<UINT>(absIndex64))) {

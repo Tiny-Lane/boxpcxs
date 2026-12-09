@@ -1472,6 +1472,9 @@ try
     UINT populatedEnd = 0u;
     bool scanCompletedNoCbv = false;
     bool scanFoundCbvToken = false;
+    Bridge::MirrorMetadataVersion resolveScanVersion{};
+    bool resolveScanVersionCaptured = false;
+    const Bridge::DynamicTableLease* refreshAccessLease = nullptr;
     auto refreshTableUmaBuffers = [&](UINT span,
                                       const cmdlist_binding_detail::DescriptorTableScan* optScan,
                                       std::span<const Bridge::CpuMirrorToken> preTokens) noexcept {
@@ -1481,9 +1484,12 @@ try
             return;
         }
         ComPtr<ID3D12Device> devHold;
+        const auto* const accessSummary =
+            refreshAccessLease ? refreshAccessLease->ResourceAccessSummary().get() : nullptr;
         (void)cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
             MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-            state.list.descriptors.get(), titleHandle, refreshCount, optScan, preTokens);
+            state.list.descriptors.get(), titleHandle, refreshCount, optScan, preTokens,
+            accessSummary, refreshAccessLease);
     };
     const auto scanTokens = [&](UINT span) noexcept {
         cmdlist_binding_detail::ScanDescriptorTableTokensInto(
@@ -1491,6 +1497,8 @@ try
         preScannedTokens = std::span<const Bridge::CpuMirrorToken>(scanPrefix.data(), scan.prefixTokenCount);
     };
     const auto scanForResolve = [&]() noexcept {
+        resolveScanVersion = state.list.descriptors->ReadMirrorMetadataVersion();
+        resolveScanVersionCaptured = true;
         scanTokens(tableCount);
         const bool scanned = scan.valid && !scan.hasNonTokenNonZero;
         completeTokenScan = scanned && scan.scannedCount == tableCount;
@@ -1519,11 +1527,17 @@ try
     const bool reqFullSpan = hasHalfViews || shaderCount != 0u || !isUnboundedOrDefault;
     state.lastTableResolveHr = S_OK;
     const UINT minimumCount = (std::max)({1u, shaderCount, populatedEnd});
+    std::span<const Bridge::CpuMirrorToken> resolveScanTokens{};
+    if (completeTokenScan && !hasHalfViews && preScannedTokens.size() >= tableCount &&
+        resolveScanVersionCaptured &&
+        state.list.descriptors->ReadMirrorMetadataVersion() == resolveScanVersion) {
+        resolveScanTokens = preScannedTokens.first(tableCount);
+    }
     HRESULT resolveHr = binding_detail::ResolveTranslatedTable(
         *state.list.descriptors, titleHandle, tableCount, minimumCount,
         reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots,
         std::span<const UINT>{&populatedEnd, 1u}, native, out.heap, out.heapIndex,
-        type, lease, resolvedCount);
+        type, lease, resolvedCount, 0u, resolveScanTokens);
     if (SUCCEEDED(resolveHr) && hasHalfViews &&
         type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         resolveHr = E_INVALIDARG;
@@ -1554,6 +1568,7 @@ try
     }
     if (lease) {
         resolvedCount = (std::min)(resolvedCount, lease->Count());
+        refreshAccessLease = lease.Get();
     }
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && tableMayAccessBufferSrv) {
         TraceGeometryTable(state, lease.Get(), request.tableSlot, resolvedCount);
@@ -1940,6 +1955,10 @@ try
                 }
                 retainedLease = rawLease;
             }
+            // Retention above may already have queued deferred lease writes.
+            // Keep the retained containers alive on rollback even when every
+            // selected index is base-covered and prepareSourceView never runs.
+            preparingSourceViews = true;
             return true;
         } catch (...) {
             return false;
@@ -2066,9 +2085,12 @@ try
             cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(baseScanPtr, req.baseTableSpan);
         if (baseUmaCount > 0u) {
             ComPtr<ID3D12Device> devHold;
+            const auto* const baseAccessSummary =
+                retainedLease ? retainedLease->ResourceAccessSummary().get() : nullptr;
             (void)cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
                 MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-                state.list.descriptors.get(), req.titleHandle, baseUmaCount, baseScanPtr, basePreScanned);
+                state.list.descriptors.get(), req.titleHandle, baseUmaCount, baseScanPtr, basePreScanned,
+                baseAccessSummary, retainedLease);
         }
         if (!syncAliasRange(req.titleHandle, req.baseTableSpan, baseScanPtr, basePreScanned)) {
             return false;

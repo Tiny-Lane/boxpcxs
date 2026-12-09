@@ -2694,6 +2694,12 @@ public:
     // DynamicTableLease that scrubs the slice back to NULL descriptors upon release.
     // outResolvedCount receives the actual bound span on success and zero on failure.
     // A direct span can end at the logical heap tail or the direct-visible boundary.
+    // preScannedTokens is an optional snapshot of the mirror tokens for
+    // [titleHandle, titleHandle + count) in slot order, already read by the
+    // caller for the same table. It is used only when it fully covers the
+    // clamped table span; the empty default preserves the fresh-read path.
+    // All mutation-stamp, epoch, RO-proof and CBV re-verification downstream
+    // of the token read/compare still runs unchanged.
     HRESULT ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
                                          D3D12_GPU_DESCRIPTOR_HANDLE& outGpu,
                                          ID3D12DescriptorHeap** outVisibleHeap,
@@ -2703,14 +2709,16 @@ public:
                                          bool requireFullSpan = false,
                                          bool requireCbvSnapshot = false,
                                          std::span<const uint32_t> halfViewRelSlots = {},
-                                         UINT* outResolvedCount = nullptr) const noexcept;
+                                         UINT* outResolvedCount = nullptr,
+                                         std::span<const CpuMirrorToken> preScannedTokens = {}) const noexcept;
 
     HRESULT ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
         D3D12_GPU_DESCRIPTOR_HANDLE& outGpu, ID3D12DescriptorHeap** outVisibleHeap,
         UINT* outHeapIndex, D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
         ComPtr<DynamicTableLease>* outLease, bool requireFullSpan, bool requireCbvSnapshot,
         std::span<const uint32_t> halfViewRelSlots, UINT* outResolvedCount,
-        UINT minimumSpan, uint8_t rawUavDwordMask = 0u) const noexcept;
+        UINT minimumSpan, uint8_t rawUavDwordMask = 0u,
+        std::span<const CpuMirrorToken> preScannedTokens = {}) const noexcept;
 
     // Allocate from the same non-title heap region used by translated tables.
     // The command list and its submission fence retain the returned lease.
@@ -3122,7 +3130,8 @@ private:
                                              UINT* outFailedLeaseReq,
                                              std::shared_ptr<DynamicTablePool>* outFailedPool,
                                              UINT* outResolvedCount, UINT minimumSpan,
-                                             uint8_t rawUavDwordMask) const noexcept;
+                                             uint8_t rawUavDwordMask,
+                                             std::span<const CpuMirrorToken> preScannedTokens = {}) const noexcept;
 
     ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
                                                 bool fromHighEnd = false,
