@@ -37,19 +37,6 @@ PrimaryInstanceStorage& PrimaryInstanceSlot() noexcept
     return storage;
 }
 
-UINT64 QueryHostTotalPhysicalMemoryBytes() noexcept
-{
-    static const UINT64 kTotalPhys = []() noexcept -> UINT64 {
-        MEMORYSTATUSEX memStatus{};
-        memStatus.dwLength = sizeof(memStatus);
-        if (GlobalMemoryStatusEx(&memStatus) != 0 && memStatus.ullTotalPhys > 0ull) {
-            return static_cast<UINT64>(memStatus.ullTotalPhys);
-        }
-        return 0ull;
-    }();
-    return kTotalPhys;
-}
-
 INT64 NowMs() noexcept
 {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -196,7 +183,6 @@ struct ScarlettVramBudget::TelemetrySnapshot {
     UINT64 liveStagingL0 = 0ull;
     UINT64 liveInPlaceHeap = 0ull;
     UINT64 liveHwRtL1 = 0ull;
-    UINT64 liveAliasPoolCard = 0ull;
 
     UINT64 TrackedCardTotal() const noexcept
     {
@@ -1282,10 +1268,7 @@ ScarlettVramBudget::Stats ScarlettVramBudget::SnapshotStats() const
     out.isUma = snap.isUma;
     out.isCacheCoherentUma = snap.isCacheCoherentUma;
     out.dedicatedBytes = snap.dedicatedBytes;
-    out.unifiedTargetBytes = fig.TargetBytes();
-    out.unifiedReserveBytes = fig.ReserveBytes();
-    out.targetL1Bytes = out.unifiedTargetBytes;
-    out.keptCacheLimitBytes = ComputeKeptCacheLimitFromFigures(fig);
+    out.targetL1Bytes = fig.TargetBytes();
     out.liveUmaL1Bytes = snap.liveUmaL1;
     out.liveUmaL0Bytes = snap.liveUmaL0;
     out.liveLazyDeferredUmaBytes = snap.liveLazyDeferredUma;
@@ -1296,26 +1279,13 @@ ScarlettVramBudget::Stats ScarlettVramBudget::SnapshotStats() const
     out.liveStagingL0Bytes = snap.liveStagingL0;
     out.liveInPlaceHeapBytes = snap.liveInPlaceHeap;
     out.liveHwRtL1Bytes = snap.liveHwRtL1;
-    out.liveAliasPoolCardBytes = snap.liveAliasPoolCard;
     out.totalCardTrackedBytes = snap.TrackedCardTotal();
     out.totalPcTrackedBytes = snap.TrackedPcTotal();
     out.dxgiLocalBudgetBytes = snap.dxgiLocalBudget;
     out.dxgiLocalUsageBytes = snap.dxgiLocalUsage;
     out.dxgiNonLocalBudgetBytes = snap.dxgiNonLocalBudget;
     out.dxgiNonLocalUsageBytes = snap.dxgiNonLocalUsage;
-    out.availableLocalHeadroomBytes = AvailableLocalHeadroomFromSnapshot(snap, fig);
-    out.availableNonLocalHeadroomBytes = AvailableNonLocalHeadroomFromSnapshot(snap);
-    out.recommendedSrvTexCapBytes = ComputeSrvCapFromSnapshot(snap, fig, 0ull);
-    out.adaptiveAvailableSrvCapBytes = ComputeAdaptiveAvailableSrvCapFromSnapshot(snap, fig);
-    out.aheadUploadBudgetBytes = ComputeAheadUploadBudgetFromSnapshot(snap, fig);
-    out.tightStagingPoolCapBytes = ComputeTightStagingPoolCapFromSnapshot(snap, fig);
-    out.dynamicLargeBufferSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(snap, fig);
-    out.dynamicStagingTrimThresholdBytes = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
-    out.dynamicStagingTrimTargetBytes = ComputeDynamicStagingTrimTargetFromSnapshot(snap, fig);
     out.reclaimTriggers = reclaimTriggers_.load(std::memory_order_relaxed);
-    out.figures = fig;
-    out.physical = snap.physical;
-    out.cardClasses = snap.physical.ComputeCardClassBreakdown(fig.usedBytes);
     return out;
 }
 
@@ -1543,11 +1513,11 @@ ScarlettVramBudget::TelemetrySnapshot ScarlettVramBudget::CaptureTelemetry() con
         snap.streamedHeapsAtLook = streamedHeapsAtLookBytes_;
     }
     snap.physical = SnapshotPhysicalAccount();
-    snap.liveAliasPoolCard =
+    const UINT64 liveAliasPoolCard =
         snap.physical.PoolBytes(PhysicalMemoryPool::AliasPool, PhysicalMemoryPlace::Card);
     snap.liveUmaL1 = SatAddU64(
         snap.physical.PoolBytes(PhysicalMemoryPool::Textures, PhysicalMemoryPlace::Card),
-        snap.liveAliasPoolCard);
+        liveAliasPoolCard);
     snap.liveUmaL0 =
         snap.physical.PoolBytes(PhysicalMemoryPool::Copies, PhysicalMemoryPlace::Pc);
     snap.liveLazyDeferredUma = liveLazyDeferredUmaBytes_.load(std::memory_order_acquire);
@@ -1640,59 +1610,6 @@ UINT64 ScarlettVramBudget::ComputeSrvCapFromSnapshot(
     }
     const UINT64 floor = ComputeDiscreteSrvFloorFromSnapshot(snap, fig);
     return (std::max)(floor, SatSubU64(target, nonSrvLocal));
-}
-
-UINT64 ScarlettVramBudget::ComputeAdaptiveAvailableSrvCapFromSnapshot(
-    const TelemetrySnapshot& snap,
-    const CardBudgetFigures& fig) noexcept
-{
-    const UINT64 steadyCap = ComputeSrvCapFromSnapshot(snap, fig, 0ull);
-    if (!snap.isUma) {
-        return steadyCap;
-    }
-    const UINT64 available = SatSubU64(
-        SatSubU64(fig.TargetBytes(), snap.EstimatedLocalNonSrv()), kUmaSrvHeadroomBytes);
-    const UINT64 adaptive = ScalePercent(available, kAdaptiveAvailableVramSmallPercent);
-    const UINT64 minFloor = (std::min)(kUmaSrvMinCapBytes, steadyCap);
-    return ClampU64(adaptive, minFloor, steadyCap);
-}
-
-UINT64 ScarlettVramBudget::ComputeAheadUploadBudgetFromSnapshot(
-    const TelemetrySnapshot& snap,
-    const CardBudgetFigures& fig) noexcept
-{
-    const UINT64 physRam = QueryHostTotalPhysicalMemoryBytes();
-    const bool highRam = (physRam >= kHostHighRamThresholdBytes) ||
-        (physRam == 0ull && snap.sharedBytes >= 12ull * kGiB);
-    if (snap.isUma) {
-        const UINT64 maxCap = highRam ? kUmaAheadHighRamBudgetBytes : kUmaAheadLowRamBudgetBytes;
-        if (fig.IsOverTarget()) {
-            return kUmaAheadPressuredBudgetBytes;
-        }
-        if (fig.valid) {
-            const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap, fig);
-            return ClampU64(ScalePercent(localRem, 4ull), kUmaAheadPressuredBudgetBytes, maxCap);
-        }
-        return maxCap;
-    }
-    const UINT64 trimThreshold = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
-    if (IsL0UnderPressureFromSnapshot(snap, fig) || snap.liveStagingL0 >= trimThreshold) {
-        return kDiscreteAheadPressuredBudgetBytes;
-    }
-    const UINT64 ramCeiling = highRam ? (128ull * kMiB) : kDiscreteAheadLowRamBudgetBytes;
-    if (fig.valid || snap.dxgiNonLocalBudgetKnown) {
-        UINT64 dynCap = ramCeiling;
-        if (fig.valid) {
-            const UINT64 localRem = AvailableLocalHeadroomFromSnapshot(snap, fig);
-            dynCap = (std::min)(dynCap, ScalePercent(localRem, 8ull));
-        }
-        if (snap.dxgiNonLocalBudgetKnown) {
-            const UINT64 nonLocalRem = AvailableNonLocalHeadroomFromSnapshot(snap);
-            dynCap = (std::min)(dynCap, ScalePercent(nonLocalRem, 6ull));
-        }
-        return ClampU64(dynCap, kMinDynamicStagingCapBytes, ramCeiling);
-    }
-    return highRam ? kDiscreteAheadHighRamBudgetBytes : kDiscreteAheadLowRamBudgetBytes;
 }
 
 UINT64 ScarlettVramBudget::ComputeTightStagingPoolCapFromSnapshot(

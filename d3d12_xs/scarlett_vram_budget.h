@@ -85,7 +85,6 @@ public:
     static constexpr UINT64 kMinDynamicStagingTrimThresholdBytes = 32ull * kMiB;
 
     static constexpr UINT64 kUmaSrvHeadroomBytes = 384ull * kMiB;
-    static constexpr UINT64 kUmaSrvMinCapBytes = 192ull * kMiB;
     static constexpr UINT64 kUmaSrvMaxTargetPercent = 35ull;
 
     static constexpr UINT64 kStagingTrimThresholdBytes = 128ull * kMiB;
@@ -94,15 +93,6 @@ public:
     static constexpr UINT64 kUmaStagingTrimThresholdBytes = 96ull * kMiB;
     static constexpr UINT64 kUmaStagingTrimTargetBytes = 24ull * kMiB;
 
-    // 16 GiB hosts are not high-RAM; require 24 GiB+ (with 512 MiB firmware margin).
-    static constexpr UINT64 kHostHighRamThresholdBytes = 24ull * kGiB - 512ull * kMiB;
-    static constexpr UINT64 kAdaptiveAvailableVramSmallPercent = 55ull;
-    static constexpr UINT64 kDiscreteAheadHighRamBudgetBytes = 96ull * kMiB;
-    static constexpr UINT64 kDiscreteAheadLowRamBudgetBytes = 48ull * kMiB;
-    static constexpr UINT64 kDiscreteAheadPressuredBudgetBytes = 32ull * kMiB;
-    static constexpr UINT64 kUmaAheadHighRamBudgetBytes = 48ull * kMiB;
-    static constexpr UINT64 kUmaAheadLowRamBudgetBytes = 32ull * kMiB;
-    static constexpr UINT64 kUmaAheadPressuredBudgetBytes = 16ull * kMiB;
     static constexpr UINT64 kDiscreteTightStagingCapBytes = 96ull * kMiB;
     static constexpr UINT64 kDiscretePressuredStagingCapBytes = 32ull * kMiB;
     static constexpr UINT64 kUmaTightStagingCapBytes = 48ull * kMiB;
@@ -172,9 +162,6 @@ public:
         bool isCacheCoherentUma = false;
         UINT64 dedicatedBytes = 0ull;
         UINT64 targetL1Bytes = 0ull;
-        UINT64 unifiedTargetBytes = 0ull;
-        UINT64 unifiedReserveBytes = 0ull;
-        UINT64 keptCacheLimitBytes = 0ull;
         UINT64 liveUmaL1Bytes = 0ull;
         UINT64 liveUmaL0Bytes = 0ull;
         UINT64 liveLazyDeferredUmaBytes = 0ull;
@@ -185,26 +172,13 @@ public:
         UINT64 liveStagingL0Bytes = 0ull;
         UINT64 liveInPlaceHeapBytes = 0ull;
         UINT64 liveHwRtL1Bytes = 0ull;
-        UINT64 liveAliasPoolCardBytes = 0ull;
         UINT64 totalCardTrackedBytes = 0ull;
         UINT64 totalPcTrackedBytes = 0ull;
         UINT64 dxgiLocalBudgetBytes = 0ull;
         UINT64 dxgiLocalUsageBytes = 0ull;
         UINT64 dxgiNonLocalBudgetBytes = 0ull;
         UINT64 dxgiNonLocalUsageBytes = 0ull;
-        UINT64 availableLocalHeadroomBytes = 0ull;
-        UINT64 availableNonLocalHeadroomBytes = 0ull;
-        UINT64 recommendedSrvTexCapBytes = 0ull;
-        UINT64 adaptiveAvailableSrvCapBytes = 0ull;
-        UINT64 aheadUploadBudgetBytes = 0ull;
-        UINT64 tightStagingPoolCapBytes = 0ull;
-        UINT64 dynamicLargeBufferSpillBytes = 0ull;
-        UINT64 dynamicStagingTrimThresholdBytes = 0ull;
-        UINT64 dynamicStagingTrimTargetBytes = 0ull;
         UINT64 reclaimTriggers = 0ull;
-        CardBudgetFigures figures{};
-        PhysicalMemorySnapshot physical{};
-        ResourceClassBreakdown cardClasses{};
     };
     using VramBudgetSnapshot = Stats;
 
@@ -540,12 +514,6 @@ private:
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig,
         UINT64 upcomingUmaBytes) noexcept;
-    static UINT64 ComputeAdaptiveAvailableSrvCapFromSnapshot(
-        const TelemetrySnapshot& snap,
-        const CardBudgetFigures& fig) noexcept;
-    static UINT64 ComputeAheadUploadBudgetFromSnapshot(
-        const TelemetrySnapshot& snap,
-        const CardBudgetFigures& fig) noexcept;
     static UINT64 ComputeTightStagingPoolCapFromSnapshot(
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig) noexcept;
