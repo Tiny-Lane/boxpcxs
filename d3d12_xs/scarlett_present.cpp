@@ -195,8 +195,8 @@ HRESULT ScarlettPresenter::Present(
             }
         }
     }
-    MaybeLogPresentPlanes(planeCount, source0, desc0, source1, desc1, useCompose,
-                          plane0ColorSpace, resolvedRects.isSrcSubRect || resolvedRects.isDstSubRect);
+    MaybeLogPresentPlanes(planeCount, activePlanes, source0, desc0, source1, desc1, useCompose,
+                          plane0ColorSpace, resolvedRects, transferParams);
     {
         const uint32_t composeMode = !source0
             ? ScarlettPresentPlaneTelemetry::kComposeModeClear

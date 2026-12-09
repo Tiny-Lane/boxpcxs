@@ -243,6 +243,80 @@ static_assert(offsetof(ScarlettPresentPlane, flags) == 0x40u);
 static_assert(sizeof(ScarlettPresentPlane) == 72u);
 static_assert(std::is_standard_layout_v<ScarlettPresentPlane>);
 
+namespace scarlett_present_detail {
+
+// Trace of the prepared source route, not a DXGI result or sampled pixel.
+enum class PresentTraceSampleRoute { Absent, Copy, Linear };
+struct PreparedPresentPlaneTrace {
+    PresentTraceSampleRoute sampling = PresentTraceSampleRoute::Absent;
+    uint32_t requestedFilter = 0u;
+    uint32_t declaredColorSpace = 0u;
+    uint32_t preparedDecode = 0u;
+    bool nonLinearUpscaleUsesLinear = false;
+};
+
+[[nodiscard]] constexpr const char* PresentTraceSampleRouteName(PresentTraceSampleRoute route) noexcept
+{
+    switch (route) {
+    case PresentTraceSampleRoute::Copy: return "copy";
+    case PresentTraceSampleRoute::Linear: return "linear";
+    default: return "absent";
+    }
+}
+
+[[nodiscard]] inline PreparedPresentPlaneTrace DescribePreparedPresentPlane(
+    const ScarlettPresentPlane* plane, bool compose, uint32_t preparedDecode,
+    const D3D12_RESOURCE_DESC& desc, UINT bbW, UINT bbH,
+    const float (&src)[4], const float (&dst)[4]) noexcept
+{
+    if (!plane) return {};
+    PreparedPresentPlaneTrace trace{
+        compose ? PresentTraceSampleRoute::Linear : PresentTraceSampleRoute::Copy,
+        plane->scaleFilter, plane->colorSpace, compose ? preparedDecode : 0u, false};
+    // GDKX Gen9 explicitly defines non-linear *upscale* modes 2 (SINC4)
+    // through 7 (LANCZOS10). A copy or a non-upscale is not a downgrade.
+    if (!compose || trace.requestedFilter < 2u || trace.requestedFilter > 7u) return trace;
+
+    const auto pixelSpan = [](float first, float last, UINT64 extent) noexcept {
+        return (static_cast<double>(last) - static_cast<double>(first)) * static_cast<double>(extent);
+    };
+    const double sw = pixelSpan(src[0], src[2], desc.Width);
+    const double sh = pixelSpan(src[1], src[3], desc.Height);
+    const double dw = pixelSpan(dst[0], dst[2], bbW);
+    const double dh = pixelSpan(dst[1], dst[3], bbH);
+    // Tolerate normal float normalization error in same-size axes. Mixed
+    // enlarge/shrink is left unclassified; no assertion about Xbox sampling.
+    constexpr double epsilon = 1.0 / 128.0;
+    trace.nonLinearUpscaleUsesLinear =
+        sw > 0.0 && sh > 0.0 && dw > 0.0 && dh > 0.0 &&
+        dw + epsilon >= sw && dh + epsilon >= sh && (dw > sw + epsilon || dh > sh + epsilon);
+    return trace;
+}
+
+[[nodiscard]] constexpr uint64_t ExtendPresentPlaneTraceSignature(
+    uint64_t signature, const PreparedPresentPlaneTrace& p0, const PreparedPresentPlaneTrace& p1) noexcept
+{
+    const auto mix = [&signature](uint64_t v) { signature = (signature ^ v) * 1099511628211ull; };
+    mix(p0.requestedFilter);
+    mix(static_cast<uint32_t>(p0.sampling));
+    mix(p0.nonLinearUpscaleUsesLinear);
+    mix(static_cast<uint32_t>(p1.sampling));
+    mix(p1.declaredColorSpace);
+    mix(p1.preparedDecode);
+    mix(p1.requestedFilter);
+    mix(p1.nonLinearUpscaleUsesLinear);
+    return signature;
+}
+
+inline constexpr char kPresentPlanesTraceFormat[] =
+    "[pc_compat][present_planes] frame=%u planes=%u mode=%s "
+    "p0=%llux%u(fmt=%u,cs=%u) p1=%llux%u(fmt=%u) bb=%ux%u(fmt=%u,cs=%u,hdr=%u) subrect=%u"
+    " p0_requested_filter=%u p0_prepared_sampling=%s p0_upscale_linear_fallback=%u"
+    " p1_prepared_active=%u p1_declared_cs=%u p1_prepared_decode=%u"
+    " p1_requested_filter=%u p1_prepared_sampling=%s p1_upscale_linear_fallback=%u";
+
+} // namespace scarlett_present_detail
+
 // Optional per-frame telemetry snapshot fed from queue_exec_present.cpp into F1ControlPanel.
 struct PresenterTelemetryInput {
     uint32_t gbDraws = 0u;
@@ -400,12 +474,11 @@ private:
         const ID3D12Resource* source1, const D3D12_RESOURCE_DESC& desc1,
         UINT bbW, UINT bbH, DXGI_FORMAT bbFmt, bool useCompose) noexcept;
     void MaybeLogPresentPlanes(
-        UINT planeCount,
+        UINT planeCount, const ScarlettPresentPlane* activePlanes,
         const ID3D12Resource* source0, const D3D12_RESOURCE_DESC& desc0,
         const ID3D12Resource* source1, const D3D12_RESOURCE_DESC& desc1,
-        bool useCompose,
-        uint32_t plane0ColorSpace = 0u,
-        bool hasSubRect = false) noexcept;
+        bool useCompose, uint32_t plane0ColorSpace,
+        const ResolvedPlaneRects& rects, const ComposeTransferParams& transfer) noexcept;
 
     HRESULT EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept;
     void RecordComposePass(

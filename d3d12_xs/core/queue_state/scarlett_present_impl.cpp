@@ -894,20 +894,31 @@ uint64_t ScarlettPresenter::ComputePresentPlaneSignature(
 }
 
 void ScarlettPresenter::MaybeLogPresentPlanes(
-    UINT planeCount,
+    UINT planeCount, const ScarlettPresentPlane* activePlanes,
     const ID3D12Resource* source0, const D3D12_RESOURCE_DESC& desc0,
     const ID3D12Resource* source1, const D3D12_RESOURCE_DESC& desc1,
-    bool useCompose,
-    uint32_t plane0ColorSpace,
-    bool hasSubRect) noexcept
+    bool useCompose, uint32_t plane0ColorSpace,
+    const ResolvedPlaneRects& rects, const ComposeTransferParams& transfer) noexcept
 {
     if (!TraceEnabled()) {
         return;
     }
+    using namespace scarlett_present_detail;
+    // activePlanes is in the same (possibly HDR-reordered) order as the actual
+    // source resources. A clear or an ignored overlay has no P1 input.
+    const auto p0 = DescribePreparedPresentPlane(
+        source0 && activePlanes && planeCount >= 1u ? &activePlanes[0] : nullptr,
+        useCompose, transfer.src0Mode, desc0, width_, height_, rects.srcRect0, rects.dstRect0);
+    const auto p1 = DescribePreparedPresentPlane(
+        source0 && source1 && useCompose && activePlanes && planeCount >= 2u ? &activePlanes[1] : nullptr,
+        useCompose, transfer.src1Mode, desc1, width_, height_, rects.srcRect1, rects.dstRect1);
+
+    const bool hasSubRect = rects.isSrcSubRect || rects.isDstSubRect;
     uint64_t sig = ComputePresentPlaneSignature(
         planeCount, source0, desc0, source1, desc1, width_, height_, format_, useCompose);
     sig ^= (static_cast<uint64_t>(plane0ColorSpace) << 1u) | (hasSubRect ? 1ull : 0ull);
     sig ^= static_cast<uint64_t>(swapchainColorSpace_) << 16u;
+    sig = ExtendPresentPlaneTraceSignature(sig, p0, p1);
     const bool isFirst5 = presentCount_ < 5u;
     const bool isTransition = (sig != lastLoggedPlaneSig_) && (planeSigTransitionsLogged_ < 64u);
     const bool isPeriodic = (presentCount_ > 0u) && ((presentCount_ % 600u) == 0u);
@@ -919,8 +930,7 @@ void ScarlettPresenter::MaybeLogPresentPlanes(
         ++planeSigTransitionsLogged_;
     }
     const char* modeStr = source0 ? (useCompose ? (source1 ? "compose2" : "blit1") : "copy1") : "clear";
-    Trace("[pc_compat][present_planes] frame=%u planes=%u mode=%s "
-          "p0=%llux%u(fmt=%u,cs=%u) p1=%llux%u(fmt=%u) bb=%ux%u(fmt=%u,cs=%u,hdr=%u) subrect=%u",
+    Trace(kPresentPlanesTraceFormat,
           presentCount_, planeCount, modeStr,
           source0 ? static_cast<unsigned long long>(desc0.Width) : 0ull,
           source0 ? desc0.Height : 0u,
@@ -932,7 +942,10 @@ void ScarlettPresenter::MaybeLogPresentPlanes(
           width_, height_, static_cast<UINT>(format_),
           static_cast<UINT>(swapchainColorSpace_),
           swapchainHdrActive_ ? 1u : 0u,
-          hasSubRect ? 1u : 0u);
+          hasSubRect ? 1u : 0u,
+          p0.requestedFilter, PresentTraceSampleRouteName(p0.sampling), p0.nonLinearUpscaleUsesLinear ? 1u : 0u,
+          p1.sampling != PresentTraceSampleRoute::Absent ? 1u : 0u, p1.declaredColorSpace, p1.preparedDecode,
+          p1.requestedFilter, PresentTraceSampleRouteName(p1.sampling), p1.nonLinearUpscaleUsesLinear ? 1u : 0u);
 }
 
 HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
