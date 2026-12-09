@@ -1319,8 +1319,6 @@ void UnregisterPrimaryDesktopDeviceForCrashForensics(ID3D12Device* device) noexc
         expected, nullptr, std::memory_order_acq_rel);
 }
 
-std::atomic<bool> g_lastGpuUploadHeapSupported{false};
-
 CachedDeviceFeatures CachedDeviceFeatures::Query(ID3D12Device* device) noexcept
 {
     EnsureCrashContinueHandlerInstalled();
@@ -1407,7 +1405,6 @@ CachedDeviceFeatures CachedDeviceFeatures::Query(ID3D12Device* device) noexcept
     if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &opt16, sizeof(opt16)))) {
         out.gpuUploadHeapSupported = opt16.GPUUploadHeapSupported != FALSE;
     }
-    g_lastGpuUploadHeapSupported.store(out.gpuUploadHeapSupported, std::memory_order_relaxed);
     if (!ShouldBypassEnvVarCache()) {
         pod = CachedDeviceFeaturesPod{
             adapterLuid, out.depthBoundsSupported, out.isUma, out.isCacheCoherentUma,
@@ -1429,11 +1426,6 @@ CachedDeviceFeatures CachedDeviceFeatures::Query(ID3D12Device* device) noexcept
     }
     out.initialized = true;
     return out;
-}
-
-bool CachedDeviceFeatures::LastQueriedGpuUploadHeapSupported() noexcept
-{
-    return g_lastGpuUploadHeapSupported.load(std::memory_order_relaxed);
 }
 
 } // namespace pc_compat::d3d12_internal

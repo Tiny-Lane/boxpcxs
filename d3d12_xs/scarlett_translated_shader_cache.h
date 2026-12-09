@@ -1656,7 +1656,7 @@ try
             *outAllStaticSamplersPrimed = primed;
         }
         if (primed && outStaticSamplerOrderDigest) {
-            uint64_t digest = 1469598103934665603ull;
+            uint64_t digest = 14695981039346656037ull; // FNV-1a 64 offset basis
             const auto mixBytes = [&digest](const void* data, size_t bytes) noexcept {
                 const auto* p = static_cast<const uint8_t*>(data);
                 for (size_t i = 0u; i < bytes; ++i) {

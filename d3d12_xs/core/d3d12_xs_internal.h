@@ -1170,7 +1170,6 @@ struct CachedDeviceFeatures {
     bool vrsSumCombinerSupported = false;
 
     static CachedDeviceFeatures Query(ID3D12Device* device) noexcept;
-    static bool LastQueriedGpuUploadHeapSupported() noexcept;
 };
 
 // ---------------------------------------------------------------------------

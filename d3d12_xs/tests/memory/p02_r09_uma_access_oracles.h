@@ -19,6 +19,7 @@
 #include "../../scarlett_resource_proxy.h"
 #include "../../scarlett_resource_registry.h"
 #include "../../test_common_runner.h"
+#include "../integration/uma_coherency_common.h"
 
 #include <windows.h>
 #include <d3d12.h>
