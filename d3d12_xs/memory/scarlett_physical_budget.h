@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
 #include <utility>
 
 namespace pc_compat::physical_budget {
@@ -197,6 +198,22 @@ constexpr ResourceBudgetClass ClassifyPoolBudgetClass(PhysicalMemoryPool pool) n
 constexpr D3D12_RESIDENCY_PRIORITY ResidencyPriorityForPool(PhysicalMemoryPool pool) noexcept
 {
     return ResidencyPriorityForClass(ClassifyPoolBudgetClass(pool));
+}
+
+// Priority is independent of the accounting class: all committed title textures
+// still count as Required. Leave textures without GPU-write flags at OS defaults.
+constexpr std::optional<D3D12_RESIDENCY_PRIORITY> ResidencyPriorityForCommittedTitleTexture(
+    D3D12_RESOURCE_FLAGS flags) noexcept
+{
+    if ((flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0) {
+        return D3D12_RESIDENCY_PRIORITY_HIGH;
+    }
+    if ((flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
+        // D3D12 permits intermediate priority values. Rank compute-only targets
+        // above ordinary textures but below graphics render/depth targets.
+        return static_cast<D3D12_RESIDENCY_PRIORITY>(0x90000000u);
+    }
+    return std::nullopt;
 }
 
 constexpr const char* PhysicalMemoryPoolName(PhysicalMemoryPool pool) noexcept

@@ -493,8 +493,19 @@ HRESULT ScarlettVramBudget::TagCommittedResource(
     const HRESULT hr = PhysicalAllocationLeaseTag::TagCommittedResource(
         account_, device, resource, heapProps, pool, knownBytes, consumer);
     if (SUCCEEDED(hr) && resource != nullptr &&
-        ClassifyHeapPlace(heapProps) == PhysicalMemoryPlace::Card) {
-        (void)ApplyResidencyPriority(device, resource, pool);
+        ClassifyHeapPlace(heapProps) == PhysicalMemoryPlace::Card && IsResidencyPriorityActive()) {
+        auto priority = ResidencyPriorityForPool(pool);
+        if (pool == PhysicalMemoryPool::Textures && consumer == PhysicalBackingConsumer::TitleBacking) {
+            const auto desc = resource->GetDesc();
+            if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                const auto texturePriority = physical_budget::ResidencyPriorityForCommittedTitleTexture(desc.Flags);
+                if (!texturePriority) {
+                    return hr;
+                }
+                priority = *texturePriority;
+            }
+        }
+        (void)SetNativeResidencyPriority(device, resource, priority);
     }
     return hr;
 }
@@ -601,6 +612,14 @@ HRESULT ScarlettVramBudget::ApplyResidencyPriority(
     if (!IsResidencyPriorityActive()) {
         return S_FALSE;
     }
+    return SetNativeResidencyPriority(device, pageable, ResidencyPriorityForClass(cls));
+}
+
+HRESULT ScarlettVramBudget::SetNativeResidencyPriority(
+    ID3D12Device* device,
+    ID3D12Pageable* pageable,
+    D3D12_RESIDENCY_PRIORITY priority) const noexcept
+{
     if (!pageable) {
         return E_INVALIDARG;
     }
@@ -615,7 +634,6 @@ HRESULT ScarlettVramBudget::ApplyResidencyPriority(
     if (FAILED(qiHr) || !dev1) {
         return S_FALSE;
     }
-    const D3D12_RESIDENCY_PRIORITY priority = ResidencyPriorityForClass(cls);
     const HRESULT hr = dev1->SetResidencyPriority(1u, &pageable, &priority);
     if (SUCCEEDED(hr)) {
         residencyPriorityApplied_.fetch_add(1ull, std::memory_order_relaxed);

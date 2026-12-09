@@ -516,6 +516,11 @@ public:
     VramBudgetSnapshot GetSnapshot() const;
 
 private:
+    HRESULT SetNativeResidencyPriority(
+        ID3D12Device* device,
+        ID3D12Pageable* pageable,
+        D3D12_RESIDENCY_PRIORITY priority) const noexcept;
+
     struct TelemetrySnapshot;
 
     static constexpr UINT64 ScalePercent(UINT64 value, UINT64 percent) noexcept

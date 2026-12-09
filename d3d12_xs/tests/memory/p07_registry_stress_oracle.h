@@ -11,10 +11,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1053,9 +1055,82 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
             return CaseResult::Fail("Graceful S_FALSE path unexpectedly bumped residency counters");
         }
 
+        // Expected values are fixed independently of the production selector.
+        const struct {
+            D3D12_RESOURCE_FLAGS flags;
+            DXGI_FORMAT format;
+            std::optional<D3D12_RESIDENCY_PRIORITY> expected;
+        } textures[] = {
+            {D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R8G8B8A8_UNORM, std::nullopt},
+            {D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+                static_cast<D3D12_RESIDENCY_PRIORITY>(0x90000000u)},
+            {D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESIDENCY_PRIORITY_HIGH},
+            {D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+                DXGI_FORMAT_D32_FLOAT, D3D12_RESIDENCY_PRIORITY_HIGH},
+        };
+        for (const auto& sample : textures) {
+            if (pc_compat::physical_budget::ResidencyPriorityForCommittedTitleTexture(sample.flags) != sample.expected) {
+                return CaseResult::Fail("P08 committed title texture priority selector mismatch");
+            }
+        }
+
         if (existingDevice != nullptr) {
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            hp.CreationNodeMask = hp.VisibleNodeMask = 1u;
+
+            // Production tag path: four tiny legal committed textures, no queue or pressure
+            // manipulation. The policy selects the argument and the device counts success;
+            // D3D12 does not expose a getter for the effective WDDM priority.
+            Microsoft::WRL::ComPtr<ID3D12Device1> priorityDevice;
+            if (SUCCEEDED(existingDevice->QueryInterface(IID_PPV_ARGS(priorityDevice.GetAddressOf())))) {
+                for (const auto& sample : textures) {
+                    D3D12_RESOURCE_DESC desc{};
+                    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                    desc.Width = desc.Height = 8u;
+                    desc.DepthOrArraySize = desc.MipLevels = 1u;
+                    desc.Format = sample.format;
+                    desc.SampleDesc.Count = 1u;
+                    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                    desc.Flags = sample.flags;
+                    Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+                    if (FAILED(existingDevice->CreateCommittedResource(
+                            &hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                            nullptr, IID_PPV_ARGS(texture.GetAddressOf()))) || !texture) {
+                        return CaseResult::Fail("P08 committed title texture creation failed");
+                    }
+                    const UINT64 bytes = existingDevice->GetResourceAllocationInfo(0u, 1u, &desc).SizeInBytes;
+                    const auto before = budget->SnapshotEventCounters(false);
+                    if (bytes == 0ull || bytes == UINT64_MAX || FAILED(budget->TagCommittedResource(
+                            priorityDevice.Get(), texture.Get(), hp, PhysicalMemoryPool::Textures,
+                            bytes, PhysicalBackingConsumer::TitleBacking))) {
+                        return CaseResult::Fail("P08 committed title texture accounting tag failed");
+                    }
+                    const auto after = budget->SnapshotEventCounters(false);
+                    if (after.residencyPriorityFailed != before.residencyPriorityFailed ||
+                        after.residencyPriorityApplied != before.residencyPriorityApplied +
+                            (sample.expected.has_value() ? 1ull : 0ull)) {
+                        return CaseResult::Fail("P08 committed title texture priority call mismatch");
+                    }
+                    const auto snap = budget->SnapshotPhysicalAccount();
+                    if (snap.PoolBytes(PhysicalMemoryPool::Textures, PhysicalMemoryPlace::Card) != bytes ||
+                        snap.ConsumerBytes(PhysicalBackingConsumer::TitleBacking, PhysicalMemoryPlace::Card) != bytes ||
+                        snap.ComputeCardClassBreakdown(0ull).requiredBytes != bytes) {
+                        return CaseResult::Fail("P08 residency policy changed Required texture accounting");
+                    }
+                    texture.Reset();
+                    if (budget->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) != 0ull) {
+                        return CaseResult::Fail("P08 committed title texture lease did not release");
+                    }
+                    if (sample.expected) {
+                        std::printf("[P08] committed texture flags=0x%X priority=%08X accepted, Required\n",
+                            static_cast<unsigned>(sample.flags), static_cast<unsigned>(*sample.expected));
+                    } else {
+                        std::puts("[P08] committed SRV texture left at default priority, Required");
+                    }
+                }
+            }
             D3D12_RESOURCE_DESC bd{};
             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
             bd.Width = 65536ull;
