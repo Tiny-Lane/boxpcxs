@@ -2164,54 +2164,7 @@ bool ResolveGraphicsTableTlasTitleVa(
     if (titleHandle < 0x10000ull || (tableDword & 7u) != 0u) {
         return false;
     }
-    if (binding_detail::ResolveTableViewTitleVaFromHandle(&list, titleHandle, tableDword, outTitleVa) &&
-        outTitleVa != 0ull) {
-        return true;
-    }
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    const Bridge* const descriptors = list.descriptors.get();
-    if (!descriptors) {
-        return false;
-    }
-    const UINT64 descIdx = static_cast<UINT64>(tableDword / 8u);
-    Bridge::CpuMirrorToken tok{};
-    if (!binding_detail::CopyTitleTableBytes(
-            &tok,
-            reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle)) +
-                static_cast<SIZE_T>(descIdx) * sizeof(Bridge::CpuMirrorToken),
-            sizeof(tok)) ||
-        tok.magic != Bridge::kCpuMirrorTokenMagic) {
-        return false;
-    }
-    Bridge::CpuMirrorToken effectiveTok = tok;
-    if (Bridge::IsPendingRawToken(tok)) {
-        Bridge::PendingRawMaterializeResult matRes{};
-        if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) && matRes.ok) {
-            if (!matRes.isUav && !matRes.useDefaultDesc &&
-                matRes.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
-                matRes.srvDesc.RaytracingAccelerationStructure.Location != 0ull) {
-                outTitleVa = matRes.srvDesc.RaytracingAccelerationStructure.Location;
-                return true;
-            }
-            if (matRes.isNull) {
-                return false;
-            }
-        }
-    }
-    const uint8_t kind = static_cast<uint8_t>(effectiveTok.kindAndGen & 0xFu);
-    if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav ||
-        kind == Bridge::kCpuMirrorKindCbv) {
-        return false;
-    }
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-    ComPtr<ID3D12Resource> resource;
-    descriptors->InspectCpuMirrorSrv(effectiveTok, srvDesc, resource);
-    if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
-        srvDesc.RaytracingAccelerationStructure.Location != 0ull) {
-        outTitleVa = srvDesc.RaytracingAccelerationStructure.Location;
-        return true;
-    }
-    return false;
+    return binding_detail::ResolveTableTlasTitleVaFromHandle(&list, titleHandle, tableDword, outTitleVa);
 }
 
 bool ResolveGraphicsTlas(
