@@ -91,7 +91,7 @@ struct SlotMemoryDispatchClassInput {
 // The Ninja build includes this implementation. Production readiness also
 // requires heap-run registration, title VA lifetime and remap notifications,
 // and binding t254/u253 and kUserMemoryBase on graphics and compute lists.
-// Keep SetRuntimeWiringReady(false) until submission orders the directory and
+// Keep the runtime wiring unmarked until submission orders the directory and
 // arena uploads, backing UAV access, fault readback, and fence retirement.
 class ScarlettTranslatedPageDirectory final {
 public:
@@ -336,7 +336,7 @@ public:
 
     void Shutdown() noexcept;
 
-    void SetRuntimeWiringReady(bool ready) noexcept;
+    void MarkRuntimeWiringReady() noexcept;
     [[nodiscard]] bool IsInitialized() const noexcept;
     [[nodiscard]] bool CanEnableSlotMemoryPsoCreation() const noexcept;
 

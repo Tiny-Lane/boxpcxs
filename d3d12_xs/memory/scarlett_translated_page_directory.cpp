@@ -1339,10 +1339,10 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.shuttingDown = false;
 }
 
-void ScarlettTranslatedPageDirectory::SetRuntimeWiringReady(bool ready) noexcept
+void ScarlettTranslatedPageDirectory::MarkRuntimeWiringReady() noexcept
 {
     if (impl_) {
-        impl_->runtimeWiringReady.store(ready, std::memory_order_release);
+        impl_->runtimeWiringReady.store(true, std::memory_order_release);
     }
 }
 

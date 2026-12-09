@@ -314,7 +314,7 @@ DeviceFastState::EnsureTranslatedPageDirectory(ScarlettDevice* self) noexcept
                 self->addressRanges,
                 &pc_compat::ScarlettWriteWatchJournal::SharedInstance());
             if (SUCCEEDED(hr)) {
-                dir->SetRuntimeWiringReady(true);
+                dir->MarkRuntimeWiringReady();
                 if (self->lifecycleState) {
                     self->lifecycleState->translatedPageDirectory = dir;
                 }
