@@ -72,6 +72,7 @@ struct DecodedBufferMeta {
     bool isTaggedFallback = false;
     UINT64 projectedTitleVa = 0ull;
     UINT64 projectionToken = 0ull;
+    ScarlettDescriptorBridge::UmaBackingSpan umaBacking{};
 };
 
 struct DeferredUmaTextureDesc {

@@ -459,6 +459,11 @@ uint64_t ScarlettDescriptorBridge::HashMirrorViewKey(const MirrorViewKey& key) n
         mix(key.shadowSrcOffset);
         mix(key.shadowCopyBytes);
     }
+    if (key.umaBackingRange.first) {
+        mix(key.umaBackingRange.first);
+        mix(key.umaBackingRange.second);
+        mix(reinterpret_cast<uintptr_t>(key.sparsePiece));
+    }
     const uint32_t fullWords = key.descLen / 8u;
     for (uint32_t i = 0u; i < fullWords; ++i) {
         uint64_t w = 0ull;
@@ -808,7 +813,8 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
                     bool referencedByPendingRaw,
                     UINT64 umaFallbackBufTitleVa,
                     UINT64 initialTitleVa,
-                    bool protectFromCapacityEviction) noexcept -> InternResult
+                    bool protectFromCapacityEviction,
+                    const UmaBackingSpan& umaBacking) noexcept -> InternResult
 {
     InternResult out{};
     const uint64_t hash = HashMirrorViewKey(key);
@@ -870,6 +876,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
         if (uavDesc) rec->uav = *uavDesc;
         if (uavShadow && (uavShadow->shadowResource || uavShadow->sourceNativeResource)) rec->uavShadow = *uavShadow;
         rec->projection = key.projection;
+        rec->umaBacking = umaBacking;
         if (deferredUmaTex) rec->deferredUmaTex = std::make_shared<DeferredUmaTexMirrorDesc>(*deferredUmaTex);
         rec->contentHash = hash;
         rec->encodedStride = encodedStride;
@@ -979,7 +986,11 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(
         return nullptr;
     }
     const auto& slot = shard.slots[localSlot];
-    if (slot.record && slot.record->generation == expectedGen) return slot.record;
+    if (slot.record && slot.record->generation == expectedGen) {
+        if (!slot.record->umaBacking.IsRetired()) return slot.record;
+        if (failure) failure->stage = "uma-backing-retired";
+        return nullptr;
+    }
     if (failure) {
         failure->stage = slot.record ? "record-generation-mismatch" : "record-slot-empty";
         failure->observedGeneration = slot.generation;
@@ -996,7 +1007,8 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLiveWithKind(
     std::shared_lock lock(shard.lock);
     if (localSlot >= shard.slots.size()) return false;
     const auto& rec = shard.slots[localSlot].record;
-    return rec && rec->generation == expectedGen && rec->kind == expectedKind;
+    return rec && rec->generation == expectedGen && rec->kind == expectedKind &&
+        !rec->umaBacking.IsRetired();
 }
 
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ProtectTitleRecord(const CpuMirrorToken& token) noexcept
@@ -1762,27 +1774,28 @@ void ScarlettDescriptorBridge::RemoveNativeViewProjectionLocked(UINT64 token, He
     if (it->second.Empty()) shard.projectedEntries.erase(it);
 }
 
-void ScarlettDescriptorBridge::AddNativeViewUmaTitleVaLocked(UINT64 titleVa, Heap* heap, UINT slot) const
+void ScarlettDescriptorBridge::AddNativeViewUmaTitleVaLocked(const UmaBackingSpan& backing, Heap* heap, UINT slot) const
 {
-    if (titleVa < 0x10000ull || !heap) return;
-    auto& shard = nativeViewUmaTitleVaIndex_[UmaTitleVaShardIndex(titleVa)];
+    if (backing.begin >= backing.end || !heap) return;
+    auto& shard = nativeViewUmaBackingIndex_[UmaBackingSizeClass(backing)];
     std::unique_lock lock(shard.lock);
-    if (shard.index[titleVa].Insert(NativeViewResIndexEntry{heap, slot})) {
-        nativeViewUmaTitleVaTotal_.fetch_add(1ull, std::memory_order_release);
+    if (shard.ranges[{backing.begin, backing.end}].Insert(NativeViewResIndexEntry{heap, slot})) {
+        shard.count.fetch_add(1ull, std::memory_order_release);
     }
 }
 
-void ScarlettDescriptorBridge::RemoveNativeViewUmaTitleVaLocked(UINT64 titleVa, Heap* heap, UINT slot) const noexcept
+void ScarlettDescriptorBridge::RemoveNativeViewUmaTitleVaLocked(
+    const UmaBackingSpan& backing, Heap* heap, UINT slot) const noexcept
 {
-    if (titleVa < 0x10000ull || !heap) return;
-    auto& shard = nativeViewUmaTitleVaIndex_[UmaTitleVaShardIndex(titleVa)];
+    if (backing.begin >= backing.end || !heap) return;
+    auto& shard = nativeViewUmaBackingIndex_[UmaBackingSizeClass(backing)];
     std::unique_lock lock(shard.lock);
-    const auto it = shard.index.find(titleVa);
-    if (it == shard.index.end()) return;
+    const auto it = shard.ranges.find({backing.begin, backing.end});
+    if (it == shard.ranges.end()) return;
     if (it->second.Erase(NativeViewResIndexEntry{heap, slot})) {
-        nativeViewUmaTitleVaTotal_.fetch_sub(1ull, std::memory_order_release);
+        shard.count.fetch_sub(1ull, std::memory_order_release);
     }
-    if (it->second.Empty()) shard.index.erase(it);
+    if (it->second.Empty()) shard.ranges.erase(it);
 }
 
 void ScarlettDescriptorBridge::IndexNativeViewLocked(Heap* heap, UINT slot, const NativeView& view) const
@@ -1798,9 +1811,7 @@ void ScarlettDescriptorBridge::IndexNativeViewLocked(Heap* heap, UINT slot, cons
     if (view.projection.counterToken != view.projection.token) {
         AddNativeViewProjectionLocked(view.projection.counterToken, heap, slot);
     }
-    if (view.umaBackingTitleVa >= 0x10000ull) {
-        AddNativeViewUmaTitleVaLocked(view.umaBackingTitleVa, heap, slot);
-    }
+    AddNativeViewUmaTitleVaLocked(view.umaBacking, heap, slot);
 }
 
 void ScarlettDescriptorBridge::UnindexNativeViewLocked(Heap* heap, UINT slot, const NativeView& view) const noexcept
@@ -1815,9 +1826,7 @@ void ScarlettDescriptorBridge::UnindexNativeViewLocked(Heap* heap, UINT slot, co
     if (view.projection.counterToken != view.projection.token) {
         RemoveNativeViewProjectionLocked(view.projection.counterToken, heap, slot);
     }
-    if (view.umaBackingTitleVa >= 0x10000ull) {
-        RemoveNativeViewUmaTitleVaLocked(view.umaBackingTitleVa, heap, slot);
-    }
+    RemoveNativeViewUmaTitleVaLocked(view.umaBacking, heap, slot);
 }
 
 auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
@@ -1845,8 +1854,10 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     const UINT64 newToken = newView ? newView->projection.token : 0ull;
     const UINT64 oldCounterToken = oldView ? oldView->projection.counterToken : 0ull;
     const UINT64 newCounterToken = newView ? newView->projection.counterToken : 0ull;
-    const UINT64 oldUmaTitleVa = oldView ? oldView->umaBackingTitleVa : 0ull;
-    const UINT64 newUmaTitleVa = newView ? newView->umaBackingTitleVa : 0ull;
+    const auto backingRange = [](const auto& view) noexcept -> std::pair<UINT64, UINT64> {
+        return view ? std::pair{view->umaBacking.begin, view->umaBacking.end}
+                    : std::pair<UINT64, UINT64>{};
+    };
     const auto writeLiveVa = [&](uint64_t va) noexcept {
         if (uint64_t* const mappedVa = heap.liveViewAddressMapped_.load(std::memory_order_acquire);
             mappedVa != nullptr && isDirectSlot && index < Heap::kLiveViewAddressEntries) {
@@ -1855,7 +1866,7 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     };
     if (oldRes != newRes || oldCtr != newCtr || oldSource != newSource ||
         oldToken != newToken || oldCounterToken != newCounterToken ||
-        oldUmaTitleVa != newUmaTitleVa) {
+        backingRange(oldView) != backingRange(newView)) {
         if (oldView) UnindexNativeViewLocked(&heap, index, *oldView);
         if (newView) {
             try {
@@ -2058,7 +2069,8 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
                           SrvMirrorTokenUsage usage,
                           UINT64 umaFallbackBufTitleVa,
                           UINT64 initialTitleVa,
-                          UINT64 projectionToken) const noexcept
+                          UINT64 projectionToken,
+                          const UmaBackingSpan& umaBacking) const noexcept
 {
     static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) <= 64u);
     outToken = {};
@@ -2093,6 +2105,8 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
     // an explicit RAW view. Their shader-visible strides still differ.
     key.eagerEncodedStride = encodedStride;
     if (projectionToken) key.projection = {initialTitleVa, projectionToken};
+    key.umaBackingRange = {umaBacking.begin, umaBacking.end};
+    key.sparsePiece = umaBacking.retired.get();
     D3D12_SHADER_RESOURCE_VIEW_DESC norm{};
     PopulateMirrorViewKeyDesc(key, desc, norm, [](const auto& d) noexcept { return NormalizeSrvDesc(d); });
     const bool referencedByPendingRaw = usage != SrvMirrorTokenUsage::Title;
@@ -2103,7 +2117,7 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
     const auto res = store->Intern(
         key, pendingRawCacheEvictionEpoch_, storeResource, nullptr, {}, {}, desc ? &norm : nullptr, nullptr,
         encodedStride, nullptr, storeShadow, referencedByPendingRaw, umaFallbackBufTitleVa, initialTitleVa,
-        protectFromCapacityEviction);
+        protectFromCapacityEviction, umaBacking);
     return PublishInternedMirrorToken(
         PackKindAndGen(kCpuMirrorKindSrv, res.generation), encodedStride, res, outToken);
 }
@@ -2223,17 +2237,19 @@ bool ScarlettDescriptorBridge::PreMaterializeDeferredUmaTexToken(const CpuMirror
                                        ComPtr<ID3D12Resource>& outRes,
                                        D3D12_SHADER_RESOURCE_VIEW_DESC& outSrvDesc,
                                        UINT64* outTitleAddr, bool allowCreate,
-                                       HRESULT* outHr) const noexcept
+                                       HRESULT* outHr, UINT64* outBackingBytes) const noexcept
 {
     outRes.Reset();
     outSrvDesc = {};
     if (outTitleAddr) *outTitleAddr = 0ull;
+    if (outBackingBytes) *outBackingBytes = 0ull;
     if (outHr) *outHr = E_INVALIDARG;
     if (tok.magic != kCpuMirrorTokenMagic || UnpackKind(tok.kindAndGen) != kCpuMirrorKindDeferredUmaTex) return false;
     const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
     const auto rec = store ? store->Lookup(tok.view.recordId, UnpackGen(tok.kindAndGen)) : nullptr;
     if (!rec || rec->kind != kCpuMirrorKindDeferredUmaTex || !rec->deferredUmaTex) return false;
     if (outTitleAddr) *outTitleAddr = rec->deferredUmaTex->titleAddr;
+    if (outBackingBytes) *outBackingBytes = rec->deferredUmaTex->backingBytes;
     return TryInvokeDeferredTexMat(
         deferredTexMatFn_, deferredTexMatLock_, deferredTexMatCtx_,
         *rec->deferredUmaTex, allowCreate, outRes, outSrvDesc, outHr);
@@ -2410,7 +2426,7 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
                                   CpuMirrorToken& outToken, SrvMirrorTokenUsage usage) const noexcept
 {
     outToken = {};
-    if (!res.ok) return false;
+    if (!res.ok || res.umaBacking.IsRetired()) return false;
     const auto markPendingRawRecord = [&](const CpuMirrorToken& tok) noexcept {
         if (const auto rec = LookupCpuMirrorViewRecord(tok)) {
             if (!rec->referencedByPendingRaw.load(std::memory_order_relaxed)) {
@@ -2498,13 +2514,15 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
                 } else {
                     interned = InternSrvMirrorToken(
                         sr->NativeResourceIfMaterialized(), descPtr, stride, outToken, shadowPtr,
-                        usage, res.umaFallbackBufTitleVa, res.knownTitleVa, res.projectionToken);
+                        usage, res.umaFallbackBufTitleVa, res.knownTitleVa, res.projectionToken,
+                        res.UmaBackingForPublish());
                     metaAlreadyApplied = true;
                 }
             } else {
                 interned = InternSrvMirrorToken(
                     res.resource.Get(), descPtr, stride, outToken, shadowPtr,
-                    usage, res.umaFallbackBufTitleVa, res.knownTitleVa, res.projectionToken);
+                    usage, res.umaFallbackBufTitleVa, res.knownTitleVa, res.projectionToken,
+                    res.UmaBackingForPublish());
                 metaAlreadyApplied = true;
             }
         } else if (descPtr) {

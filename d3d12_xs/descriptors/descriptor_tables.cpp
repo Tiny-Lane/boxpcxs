@@ -569,6 +569,20 @@ ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
     return lease;
 }
 
+void ScarlettDescriptorBridge::DynamicTableLease::TrackUmaBacking(const UmaBackingSpan& backing)
+{
+    if (backing.retired && (umaBackingFlags_.empty() || umaBackingFlags_.back() != backing.retired)) {
+        umaBackingFlags_.push_back(backing.retired);
+    }
+}
+
+bool ScarlettDescriptorBridge::DynamicTableLease::HasRetiredUmaBacking() const noexcept
+{
+    return std::any_of(umaBackingFlags_.begin(), umaBackingFlags_.end(), [](const auto& retired) noexcept {
+        return retired->load(std::memory_order_acquire);
+    });
+}
+
 void ScarlettDescriptorBridge::DynamicTableLease::AppendRetainedResources(std::vector<IUnknown*>& objects) const
 {
     for (uint8_t i = 0u; i < inlineResourceCount_; ++i) objects.push_back(inlineResources_[i].Get());
@@ -1300,6 +1314,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
 
     const auto publishLease = [&](ComPtr<DynamicTableLease>& lease,
                                   UINT coveredCount = 0u) noexcept -> HRESULT {
+        if (lease->HasRetiredUmaBacking()) {
+            return recordResolveFailure("lease_uma_backing_retired", HRESULT_FROM_WIN32(ERROR_RETRY));
+        }
         const UINT effectiveCount = (coveredCount != 0u) ? coveredCount : lease->Count();
         if (effectiveCount > lease->Count() ||
             !descriptor_bridge_detail::TableResultCovers(
@@ -1386,6 +1403,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 const auto& views = matchedHeap->ViewStripe(srcSlot).views;
                 if (const auto found = views.find(srcSlot); found != views.end() && found->second) {
                     targetLease.views_.push_back(found->second);
+                    targetLease.TrackUmaBacking(found->second->umaBacking);
                     if (!slotViews.empty()) slotViews[i] = found->second;
                 }
             }
@@ -1807,6 +1825,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 if (found != stripe.views.end() && found->second != nullptr) {
                                     if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*found->second, vaReg);
                                     lease->views_.push_back(found->second);
+                                    lease->TrackUmaBacking(found->second->umaBacking);
+                                    if (planCapture && found->second->umaBacking.begin != 0ull) {
+                                        planCapture->captureValid = false;
+                                    }
                                     if (found->second->unordered) {
                                         lease->NotePublishedUav(relIdx, found->second->resource.Get(),
                                             found->second->counter.Get(), found->second->uav);
@@ -1824,7 +1846,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                   nv.resource.Get(), nv.counter.Get(), nv.uav, emptySh, nv.projection)
                                             : BuildSlotBufferAccessFromSrv(
                                                   nv.resource.Get(), nv.srv, emptySh, nv.projection, isHalfSlot,
-                                                  nv.umaBackingTitleVa != 0ull);
+                                                  nv.umaBacking.begin != 0ull);
                                         const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                             sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                         AppendSlotAccessToSummary(
@@ -1971,6 +1993,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 ID3D12Resource* hitExtraRawPtr = nullptr;
                                 D3D12_UNORDERED_ACCESS_VIEW_DESC hitUavDesc{};
                                 ComPtr<ID3D12Resource> hitRes, hitCounter, hitExtraRaw, hitAccessRes;
+                                std::shared_ptr<const std::atomic<bool>> hitRetiredUmaBacking;
                                 UavShadowEntry hitShadow{}, hitRawShadow{};
                                 SlotBufferAccessInfo hitBufAccess{};
                                 const UINT64 tHitLk0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
@@ -1984,6 +2007,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         const auto& e = ovCache->entries[slotIdx];
                                         if ((e.flags & OverflowDescriptorCache::kFlagValid) == 0u ||
                                             e.key0 != ovKey0 || e.key1 != ovKey1) {
+                                            continue;
+                                        }
+                                        if (e.retiredUmaBacking && e.retiredUmaBacking->load(std::memory_order_acquire)) {
                                             continue;
                                         }
                                         if ((e.flags & OverflowDescriptorCache::kFlagFailed) != 0u) {
@@ -2064,6 +2090,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         hitUavBegin = e.uavMarkBegin;
                                         hitUavEnd = e.uavMarkEnd;
                                         hitResRaw = e.retainedRes.Get();
+                                        hitRetiredUmaBacking = e.retiredUmaBacking;
                                         hitCounterRaw = e.retainedCounter.Get();
                                         hitBufAccess = e.bufAccess;
                                         if (hitBufAccess.nativeBuffer && hitBufAccess.nativeBuffer != hitResRaw &&
@@ -2141,6 +2168,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     }
                                     if (hitRes) lease->PushResourceUnchecked(std::move(hitRes));
                                     else if (!hitResRaw && tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
+                                    if (hitRetiredUmaBacking) {
+                                        lease->TrackUmaBacking({0ull, 0ull, std::move(hitRetiredUmaBacking)});
+                                        if (planCapture) planCapture->captureValid = false;
+                                    }
                                     if ((hitFlags & OverflowDescriptorCache::kFlagIsDeferredUmaTex) != 0u) {
                                         lease->hasDeferredUmaTex_ = true;
                                     }
@@ -2306,6 +2337,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 (tokenKind == kCpuMirrorKindCbv ? popProf.syncCbvTicks : popProf.syncMatTicks) += dt;
                             }
                             if (matOk) {
+                                lease->TrackUmaBacking(ovMatMeta.umaBacking);
+                                if (planCapture && ovMatMeta.umaBacking.begin != 0ull) {
+                                    planCapture->captureValid = false;
+                                }
                                 if (tokenKind == kCpuMirrorKindCbv) {
                                     planWriteNull(relIdx);
                                     if (accessSummary && curTokens[i].cbv.titleAddr != 0ull &&
@@ -2432,6 +2467,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                     dstE.pendingPublicationKindAndGen = ovMatMeta.pendingPublicationKindAndGen;
                                                     dstE.resolvedRecordId = ovMatMeta.resolvedRecordId;
                                                     dstE.resolvedKindAndGen = ovMatMeta.resolvedKindAndGen;
+                                                    dstE.retiredUmaBacking = ovMatMeta.umaBacking.retired;
                                                     dstE.texEvictEpoch = snapTexEvictEpoch;
                                                     dstE.topEpoch = snapTopEpoch;
                                                     dstE.lazyAliasEpoch = snapLazyAliasEpoch;
@@ -2673,6 +2709,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 found != stripe.views.end() && found->second) {
                                 slotNativeView = found->second;
                                 lease->views_.push_back(found->second);
+                                lease->TrackUmaBacking(found->second->umaBacking);
                             }
                             collectRangeMetaIntoLease(srcSlot, 1u, *lease.Get(), relIdx + 1u, &rawTwinCandidates);
                             stride = matchedHeap->GetSlotEncodedStride(srcSlot);
@@ -2708,7 +2745,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     : BuildSlotBufferAccessFromSrv(
                                           slotNativeView->resource.Get(), slotNativeView->srv, emptySh,
                                           slotNativeView->projection, isHalfSlot,
-                                          slotNativeView->umaBackingTitleVa != 0ull);
+                                          slotNativeView->umaBacking.begin != 0ull);
                                 const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                     sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                 AppendSlotAccessToSummary(
@@ -3091,7 +3128,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             : (matchedHeap->SnapshotTableMutationStamp(index, matchedWayCount) == matchedMutStamp &&
                matchedHeap->VerifyRangeRoProof(matchedRoProof, &postRoFail));
         const bool stillValid =
-            sourceStillValid &&
+            sourceStillValid && !existing->HasRetiredUmaBacking() &&
             (!matchedHasNonToken || DirectMirrorCacheEpoch() == epoch) &&
             (!matchedHasDeferredTex || deferredTexEvictEpoch_.load(std::memory_order_acquire) == texEvictEpoch) &&
             (!(matchedHasPendingRaw || matchedHasDeferredTex) ||
@@ -3448,7 +3485,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
             }
             const auto guardCurrent = [&](const DynamicTableLease& candidate) noexcept {
-                if (candidate.HasDeferredPlaceholder()) return false;
+                if (candidate.HasDeferredPlaceholder() || candidate.HasRetiredUmaBacking()) return false;
                 const bool candDeferred = hasDeferredUmaTex || candidate.HasDeferredUmaTex();
                 const bool candLazy = hasLazySlot || candidate.HasLazySlot();
                 const bool topOk = !candidate.HasUnresolvedSlot() ||

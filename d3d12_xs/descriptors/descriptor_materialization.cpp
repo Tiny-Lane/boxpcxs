@@ -923,7 +923,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
         heap.InvalidateWriteMemo(slot);
         ID3D12Resource* const nativeUav = (res.ok && res.isUav && res.resource)
             ? ScarlettResource::UnwrapIfMaterialized(res.resource.Get()) : nullptr;
-        if (!res.ok || (res.isUav && !nativeUav && !res.isNull)) {
+        if (!res.ok || res.umaBacking.IsRetired() || (res.isUav && !nativeUav && !res.isNull)) {
             if (heap.nullDescriptor_.ptr != 0u) {
                 device_->CopyDescriptorsSimple(1u, dstStaging, heap.nullDescriptor_, heap.type_);
                 if (copyVisible) {
@@ -951,7 +951,8 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                 WriteDeferredSrvToSlotLocked(heap, slot, deferredMatRes.Get(), deferredMatSrv);
                 displacedView = InstallResolvedSlotViewLocked(
                     heap, slot, deferredMatRes.Get(), nullptr, false, &deferredMatSrv,
-                    nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, res.deferredUmaTex.titleAddr);
+                    nullptr, {}, 0ull, 0u, 0ull, nullptr, {},
+                    UmaBackingSpan::FromBytes(res.deferredUmaTex.titleAddr, res.deferredUmaTex.backingBytes));
                 PublishPendingMirrorSigLocked(heap, slot, mirrorSig, true);
                 heap.ClearDeferredTexPending(slot);
             } else {
@@ -1039,7 +1040,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             SetRawTwinShadowProjection(rawTwinShadow, slotShadow, res.Projection());
             displacedView = InstallResolvedSlotViewLocked(
                 heap, slot, natRes, nullptr, false, srvPtr, nullptr, {}, 0ull, 0u, 0ull, &slotShadow,
-                res.Projection(), res.umaFallbackBufTitleVa);
+                res.Projection(), res.UmaBackingForPublish());
             heap.SetEncodedStride(slot, stride);
             UpdateSlotShadowLocked(heap, slot, std::move(slotShadow), std::move(rawTwinShadow));
             heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
@@ -2063,6 +2064,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         }
         return false;
     }
+    if (rec->umaBacking.IsRetired()) return false;
     if (outProjection) *outProjection = rec->projection;
     if (outOverflowMeta) outOverflowMeta->recordLifetime = rec;
     const bool isEphemeralRawShadow =
@@ -2187,10 +2189,12 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             outOverflowMeta->resolvedRecordId = effectiveTok.view.recordId;
             outOverflowMeta->resolvedKindAndGen = effectiveTok.kindAndGen;
             outOverflowMeta->umaFallbackTitleVa = rec->umaFallbackBufTitleVa.load(std::memory_order_acquire);
+            outOverflowMeta->umaBacking = rec->umaBacking;
             // Never pin transient unaligned raw buffer shadows in the 65K-slot
             // OverflowDescriptorCache; UnalignedRawBufferShadowPool already caches active
             // shadows in O(1) and recycles them immediately once GPU leases retire.
-            if (effectiveShadow != nullptr || hasRawTwinShadow) {
+            if (effectiveShadow != nullptr || hasRawTwinShadow ||
+                (rec->umaBacking.begin != 0ull && !rec->umaBacking.retired)) {
                 outOverflowMeta->suppressOverflowCache = true;
             }
         }
@@ -3393,14 +3397,14 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                     cbvTrackSize = tb ? effectiveTok.cbv.titleSize : effectiveTok.cbv.alignedSize;
                     cbvTrackHash = HashCbvTitleBytes(cbvTrackAddr, cbvTrackSize);
                 }
-                const UINT64 viewUmaTitleVa = isDeferredUmaTex
-                    ? deferredDescCopy.titleAddr
-                    : (unordered ? 0ull : syncMatMeta.umaFallbackTitleVa);
+                const UmaBackingSpan umaBacking = isDeferredUmaTex
+                    ? UmaBackingSpan::FromBytes(deferredDescCopy.titleAddr, deferredDescCopy.backingBytes)
+                    : (unordered ? UmaBackingSpan{} : syncMatMeta.umaBacking);
                 displacedView = InstallResolvedSlotViewLocked(
                     heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered,
                     unordered ? nullptr : srv, unordered ? &materializedUavDesc : nullptr,
                     cbvSnapshot, cbvTrackAddr, cbvTrackSize, cbvTrackHash, &shadowEntry, projection,
-                    viewUmaTitleVa);
+                    umaBacking);
                 UpdateSlotShadowLocked(heap, slot, std::move(shadowEntry), std::move(rawTwinShadowEntry));
                 if (cbvSnapshot) {
                     const auto& views = heap.ViewStripe(slot).views;

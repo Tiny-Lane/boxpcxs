@@ -111,7 +111,8 @@ HRESULT UploadNeutralGrayTextureMips(
 void ReleaseNeutralGrayUploaderForOwner(const void* ownerResolver) noexcept;
 void ReleaseTagBufferCacheForOwner(const void* ownerResolver) noexcept;
 HRESULT QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcept;
-void WaitForNeutralGrayIdle(ID3D12Device* device) noexcept;
+// Waits for submitted work on this device, including a tail whose first Signal failed.
+HRESULT WaitForNeutralGrayIdle(ID3D12Device* device) noexcept;
 void EnsureReservedTileAsyncSubmitHook() noexcept;
 
 // Thread-local xmemMappingGen-validated page residency + alias cache for

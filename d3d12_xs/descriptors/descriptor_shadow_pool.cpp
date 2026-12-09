@@ -1556,10 +1556,11 @@ bool ScarlettDescriptorBridge::RecordUavShadowPostSync(
     ID3D12GraphicsCommandList* list, const UavShadowEntry& entry,
     D3D12_RESOURCE_STATES sourceCurrentState, D3D12_RESOURCE_STATES shadowCurrentState,
     std::vector<ComPtr<ID3D12Resource>>* outKeepAlive, bool* outClobberedGraphicsAndHeaps,
-    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates) const noexcept
+    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates, bool avoidDepthDraw) const noexcept
 {
     return RecordUavShadowSyncImpl(list, entry, false, sourceCurrentState, shadowCurrentState,
-                                   outKeepAlive, outClobberedGraphicsAndHeaps, sourceSubresourceStates);
+                                   outKeepAlive, outClobberedGraphicsAndHeaps, sourceSubresourceStates,
+                                   avoidDepthDraw);
 }
 
 UINT ScarlettDescriptorBridge::RecordUavShadowPreSync(
@@ -2679,7 +2680,7 @@ template<class Desc>
 HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                          ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc,
                          UavShadowEntry unalignedShadowEntry, UINT encodedStrideOverride,
-                         BufferViewProjection projection)
+                         BufferViewProjection projection, const UmaBackingSpan& umaBacking)
 {
     constexpr bool unordered = std::is_same_v<Desc, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
     const UINT encodedStride = encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc);
@@ -2719,7 +2720,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                 false, projection.titleVa, projection.token, projection.counterToken);
         } else {
             hasMirrorToken = InternSrvMirrorToken(resource, desc, encodedStride, mirrorToken, shadowPtr,
-                SrvMirrorTokenUsage::Title, 0ull, projection.titleVa, projection.token);
+                SrvMirrorTokenUsage::Title, 0ull, projection.titleVa, projection.token, umaBacking);
         }
         if (hasMirrorToken) mirrorEvictEpoch = cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire);
         else zeroMirrorAlias = true;
@@ -2731,7 +2732,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     }
     auto matches = [&](const NativeView& view) {
         if (view.resource.Get() != resource || view.counter.Get() != counter || view.unordered != unordered ||
-            view.projection != projection ||
+            view.projection != projection || view.umaBacking != umaBacking || umaBacking.IsRetired() ||
             !desc || heap.GetSlotEncodedStride(index) != encodedStride) {
             return false;
         }
@@ -2806,6 +2807,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     HRESULT writeHr = S_OK;
     {
         std::lock_guard lock(stripe.mutex);
+        if (umaBacking.IsRetired()) return HRESULT_FROM_WIN32(ERROR_RETRY);
         const auto old = stripe.views.find(index);
         if (!unalignedShadowEntry.shadowResource && lazy &&
             old != stripe.views.end() && old->second->key && !heap.IsDirty(index) &&
@@ -2825,6 +2827,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                 view->counter = counter;
                 view->unordered = unordered;
                 view->projection = projection;
+                view->umaBacking = umaBacking;
                 SetNativeViewShadowSource(*view, unalignedShadowEntry);
             } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
         }
@@ -2953,7 +2956,7 @@ HRESULT ScarlettDescriptorBridge::WriteDecodedBufferView(
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1u);
     if (!span.heap) {
         if (!IsLooseWritableMirrorDestLocked(dest.ptr)) return E_INVALIDARG;
-        if (!result.projectionToken && !result.isUav) {
+        if (!result.projectionToken && !result.isUav && result.UmaBackingForPublish().begin == 0ull) {
             return WriteLooseSrv(dest, result.resource.Get(), &result.srvDesc, result.uavShadow, result.encodedStride);
         }
         CpuMirrorToken token{};
@@ -2973,7 +2976,8 @@ HRESULT ScarlettDescriptorBridge::WriteDecodedBufferView(
             result.uavShadow, result.encodedStride, projection);
     }
     return WriteTrackedViewImpl(
-        span, result.resource.Get(), nullptr, &result.srvDesc, result.uavShadow, result.encodedStride, projection);
+        span, result.resource.Get(), nullptr, &result.srvDesc, result.uavShadow, result.encodedStride,
+        projection, result.UmaBackingForPublish());
 }
 
 UINT ScarlettDescriptorBridge::FlushDirtySlotsInRange(Heap& heap, UINT index, UINT count) const noexcept

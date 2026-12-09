@@ -1525,7 +1525,8 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         ? computeDirectBufViewBytes(*removed)
                         : 0ull;
                     const bool slotTitleVaUnmapped =
-                        isDirectBufView && isTitleVaUnmapped(removed->umaBackingTitleVa);
+                        isDirectBufView && (removed->umaBacking.IsRetired() ||
+                            isTitleVaUnmapped(removed->umaBacking.begin));
                     if (isDirectTexSrv) {
                         // Install the 1x1 neutral gray placeholder instead of black NULL
                         // while the evicted texture awaits revival or rebind.
@@ -1614,36 +1615,42 @@ UINT ScarlettDescriptorBridge::PurgeUnmappedNativeViews(
     size_t count) noexcept
 try
 {
-    if (!ranges || count == 0u || nativeViewUmaTitleVaTotal_.load(std::memory_order_acquire) == 0ull) {
+    if (!ranges || count == 0u) {
         return 0u;
     }
-    const auto vaInRanges = [ranges, count](UINT64 va) noexcept -> bool {
-        for (size_t i = 0u; i < count; ++i) {
-            if (va >= ranges[i].first && va < ranges[i].second) {
-                return true;
-            }
-        }
-        return false;
-    };
-    std::vector<NativeViewResIndexEntry> candidates;
+    std::vector<std::pair<UINT64, UINT64>> expanded;
+    expanded.reserve(count);
     for (size_t r = 0u; r < count; ++r) {
-        const UINT64 rStart = ranges[r].first;
-        const UINT64 rEnd = ranges[r].second;
-        if (rEnd <= rStart || rEnd <= 0x10000ull) continue;
-        const UINT64 firstPage = rStart >> kUmaTitleVaShardShift;
-        const UINT64 lastPage = (rEnd - 1ull) >> kUmaTitleVaShardShift;
-        const uint64_t pageCount = (lastPage - firstPage) + 1ull;
-        const size_t shardCount = (pageCount >= kUmaTitleVaShardCount)
-            ? kUmaTitleVaShardCount
-            : static_cast<size_t>(pageCount);
-        const size_t startShard = (pageCount >= kUmaTitleVaShardCount)
-            ? 0u
-            : static_cast<size_t>(firstPage & (kUmaTitleVaShardCount - 1u));
-        for (size_t step = 0u; step < shardCount; ++step) {
-            auto& shard = nativeViewUmaTitleVaIndex_[(startShard + step) & (kUmaTitleVaShardCount - 1u)];
-            std::shared_lock lock(shard.lock);
-            for (auto it = shard.index.lower_bound(rStart); it != shard.index.end() && it->first < rEnd; ++it) {
-                it->second.CopyAll(candidates);
+        const auto [begin, end] = ranges[r];
+        if (begin >= end || end <= 0x10000ull) continue;
+        expanded.emplace_back(begin, end);
+        const UINT64 alias = TranslateScarlettUmaAlias(begin);
+        if (alias >= 0x10000ull && alias != begin && end - begin <= UINT64_MAX - alias) {
+            expanded.emplace_back(alias, alias + (end - begin));
+        }
+    }
+    std::sort(expanded.begin(), expanded.end());
+    size_t merged = 0u;
+    for (const auto range : expanded) {
+        if (merged != 0u && range.first <= expanded[merged - 1u].second) {
+            auto& end = expanded[merged - 1u].second;
+            end = (std::max)(end, range.second);
+        } else {
+            expanded[merged++] = range;
+        }
+    }
+    expanded.resize(merged);
+    std::vector<NativeViewResIndexEntry> candidates;
+    for (size_t cls = 0u; cls < nativeViewUmaBackingIndex_.size(); ++cls) {
+        auto& shard = nativeViewUmaBackingIndex_[cls];
+        if (shard.count.load(std::memory_order_acquire) == 0u) continue;
+        const UINT64 lookback = cls < 64u ? (1ull << cls) - 1ull : UINT64_MAX;
+        std::shared_lock lock(shard.lock);
+        for (const auto& [begin, end] : expanded) {
+            const UINT64 start = begin - (std::min)(begin, lookback);
+            for (auto it = shard.ranges.lower_bound({start, 0ull});
+                 it != shard.ranges.end() && it->first.first < end; ++it) {
+                if (it->first.second > begin) it->second.CopyAll(candidates);
             }
         }
     }
@@ -1672,19 +1679,21 @@ try
             if (viewIt == stripe.views.end() || !viewIt->second) {
                 continue;
             }
-            const UINT64 viewVa = viewIt->second->umaBackingTitleVa;
-            if (viewVa < 0x10000ull || !vaInRanges(viewVa)) {
-                continue;
+            const auto& backing = viewIt->second->umaBacking;
+            if (backing.begin >= backing.end) continue;
+            auto range = std::lower_bound(expanded.begin(), expanded.end(), backing.begin,
+                [](const auto& r, UINT64 va) noexcept { return r.second <= va; });
+            if (range == expanded.end() || range->first >= backing.end) continue;
+            bool withdrawn = backing.IsRetired();
+            for (; !withdrawn && range != expanded.end() && range->first < backing.end; ++range) {
+                // Recheck the currently installed backing. The notification can precede a
+                // remap, and a view's first page can outlive its sparse middle pages.
+                const UINT64 begin = (std::max)(backing.begin, range->first);
+                const UINT64 end = (std::min)(backing.end, range->second);
+                uma_upload_detail::InvalidateUmaIntervalCacheSlot(begin);
+                withdrawn = !uma_upload::FastIsUmaRangeReadableZeroExcept(begin, static_cast<size_t>(end - begin));
             }
-            // Invalidate any stale Tier-2 TLS interval cache slot for this just-unmapped VA
-            // (and its UMA alias if distinct) before re-probing readability so decommitted or
-            // unmapped pages are never masked.
-            uma_upload_detail::InvalidateUmaIntervalCacheSlot(viewVa);
-            const UINT64 aliasVa = TranslateScarlettUmaAlias(viewVa);
-            if (aliasVa >= 0x10000ull && aliasVa != viewVa) {
-                uma_upload_detail::InvalidateUmaIntervalCacheSlot(aliasVa);
-            }
-            if (uma_upload::FastIsUmaRangeReadableZeroExcept(viewVa, 1u)) {
+            if (!withdrawn) {
                 continue;
             }
             std::shared_ptr<const NativeView> removed = ResetNativeViewLocked(heap, slot);
@@ -1721,6 +1730,15 @@ try
                 const uint64_t tokenSig = ComputeCpuMirrorTokenSig(token);
                 if (sigs[slot].load(std::memory_order_acquire) == tokenSig) {
                     evictedSig = ComputeEvictedTokenSig(tokenSig);
+                    if (IsPendingRawToken(token)) {
+                        // A later map can restore a middle page without touching the view head.
+                        const auto rebindRange = std::lower_bound(expanded.begin(), expanded.end(), backing.begin,
+                            [](const auto& r, UINT64 va) noexcept { return r.second <= va; });
+                        for (auto r = rebindRange; r != expanded.end() && r->first < backing.end; ++r) {
+                            TrackDeferredVaSlot((std::max)(backing.begin, r->first),
+                                heap.heapId_, slot, token.view.reserved);
+                        }
+                    }
                 }
             }
             heap.StoreLastSyncedTokenSig(slot, evictedSig);

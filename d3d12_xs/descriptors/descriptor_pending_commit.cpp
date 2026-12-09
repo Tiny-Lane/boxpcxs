@@ -130,7 +130,7 @@ ScarlettDescriptorBridge::InstallResolvedSlotViewLocked(
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav, CbvSnapshotPtr cbvSnapshot,
     UINT64 cbvTitleAddr, UINT cbvTitleSize, uint64_t cbvContentHash,
     const UavShadowEntry* shadow, BufferViewProjection projection,
-    UINT64 umaBackingTitleVa) const noexcept
+    const UmaBackingSpan& umaBacking) const noexcept
 {
     heap.InvalidateWriteMemo(slot);
     const bool addressOnlySrv = !unordered && srv &&
@@ -142,7 +142,7 @@ ScarlettDescriptorBridge::InstallResolvedSlotViewLocked(
             view->resource = resource;
             view->counter = counter;
             view->projection = projection;
-            view->umaBackingTitleVa = umaBackingTitleVa;
+            view->umaBacking = umaBacking;
             if (shadow) {
                 SetNativeViewShadowSource(*view, *shadow);
             }
@@ -203,25 +203,26 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
     D3D12_SHADER_RESOURCE_VIEW_DESC nullDeferredSrv{};
     bool hasNullDeferredSrv = false;
     UINT64 deferredTitleAddr = 0ull;
+    UINT64 deferredBackingBytes = 0ull;
     HRESULT preMatDeferredHr = S_OK;
     bool preMatDeferredOk = false;
     uint64_t deferredEvictEpoch = 0ull;
     if (isDeferredUmaTex) {
         deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
         preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
-            realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/false, &preMatDeferredHr);
+            realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/false, &preMatDeferredHr, &deferredBackingBytes);
         if (!preMatDeferredOk && allowDeferredTexCreate) {
             if (outAttemptedDeferredCreate) {
                 *outAttemptedDeferredCreate = true;
             }
             preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
-                realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/true, &preMatDeferredHr);
+                realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/true, &preMatDeferredHr, &deferredBackingBytes);
         }
         if (preMatDeferredOk &&
             deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
             deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
             preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
-                realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/false);
+                realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/false, nullptr, &deferredBackingBytes);
         }
         if (!preMatDeferredOk) {
             const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
@@ -305,7 +306,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                 WriteDeferredSrvToSlotLocked(heap, slot, preMatDeferredRes.Get(), preMatDeferredSrv);
                 displacedView = InstallResolvedSlotViewLocked(
                     heap, slot, preMatDeferredRes.Get(), nullptr, false, &preMatDeferredSrv,
-                    nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, deferredTitleAddr);
+                    nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, UmaBackingSpan::FromBytes(deferredTitleAddr, deferredBackingBytes));
                 PublishPendingMirrorSigLocked(heap, slot, mirrorSig, true);
                 heap.ClearDeferredTexPending(slot);
             } else if (hasNullDeferredSrv) {
@@ -376,7 +377,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                     heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered,
                     unordered ? nullptr : &matSrvDesc, unordered ? &matUavDesc : nullptr,
                     cbvSnapshot, cbvTrackAddr, cbvTrackSize, cbvTrackHash, &shadowEntry, projection,
-                    unordered ? 0ull : commitMatMeta.umaFallbackTitleVa);
+                    unordered ? UmaBackingSpan{} : commitMatMeta.umaBacking);
                 if (cbvSnapshot) {
                     const auto& views = heap.ViewStripe(slot).views;
                     const auto it = views.find(slot);
@@ -579,10 +580,11 @@ try
                 ComPtr<ID3D12Resource> matRes;
                 D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
                 UINT64 deferredTitleAddr = 0ull;
+                UINT64 deferredBackingBytes = 0ull;
                 HRESULT matHr = S_OK;
                 uint64_t deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
                 bool matOk = PreMaterializeDeferredUmaTexToken(
-                    effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, &matHr);
+                    effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, &matHr, &deferredBackingBytes);
                 if (!matOk) {
                     if (bakeScoped && !isBakeEligibleToken(effTok)) {
                         heap.RestoreDeferredTexPendingBits(w, slotBit);
@@ -608,7 +610,7 @@ try
                         return;
                     }
                     matOk = PreMaterializeDeferredUmaTexToken(
-                        effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true, &matHr);
+                        effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true, &matHr, &deferredBackingBytes);
                     if (isPriority && createdCount >= maxCreates) {
                         ++priorityCreatedCount;
                     } else {
@@ -619,7 +621,7 @@ try
                     deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
                     deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
                     matOk = PreMaterializeDeferredUmaTexToken(
-                        effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
+                        effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, nullptr, &deferredBackingBytes);
                 }
                 if (deferredTitleAddr != 0ull) {
                     TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, effPendingSeq, mirrorSig);
@@ -642,7 +644,7 @@ try
                         WriteDeferredSrvToSlotLocked(heap, slot, matRes.Get(), matSrv);
                         displacedMirrorView = InstallResolvedSlotViewLocked(
                             heap, slot, matRes.Get(), nullptr, false, &matSrv,
-                            nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, deferredTitleAddr);
+                            nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, UmaBackingSpan::FromBytes(deferredTitleAddr, deferredBackingBytes));
                         heap.SetEncodedStride(slot, 0u);
                         heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                         (void)heap.EnsureLastSyncedTokenSigs();
@@ -771,10 +773,11 @@ try
             ComPtr<ID3D12Resource> matRes;
             D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
             UINT64 deferredTitleAddr = 0ull;
+            UINT64 deferredBackingBytes = 0ull;
             HRESULT matHr = S_OK;
             uint64_t deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
             bool matOk = PreMaterializeDeferredUmaTexToken(
-                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, &matHr);
+                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, &matHr, &deferredBackingBytes);
             if (!matOk) {
                 if (bakeScoped && !isBakeEligibleToken(cachedTok)) {
                     heap.RestoreDeferredTexPendingBits(w, slotBit);
@@ -800,7 +803,7 @@ try
                     return;
                 }
                 matOk = PreMaterializeDeferredUmaTexToken(
-                    cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true, &matHr);
+                    cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true, &matHr, &deferredBackingBytes);
                 if (isPriority && createdCount >= maxCreates) {
                     ++priorityCreatedCount;
                 } else {
@@ -811,7 +814,7 @@ try
                 deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
                 deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
                 matOk = PreMaterializeDeferredUmaTexToken(
-                    cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
+                    cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, nullptr, &deferredBackingBytes);
             }
             if (deferredTitleAddr != 0ull) {
                 TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, snapSeq);
@@ -846,7 +849,7 @@ try
                     WriteDeferredSrvToSlotLocked(heap, slot, matRes.Get(), matSrv);
                     displacedView = InstallResolvedSlotViewLocked(
                         heap, slot, matRes.Get(), nullptr, false, &matSrv,
-                        nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, deferredTitleAddr);
+                        nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, UmaBackingSpan::FromBytes(deferredTitleAddr, deferredBackingBytes));
                     heap.SetEncodedStride(slot, 0u);
                     heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                     PublishPendingMirrorSigLocked(heap, slot, tokSig, true);
@@ -1372,9 +1375,10 @@ try
                         ComPtr<ID3D12Resource> matRes;
                         D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
                         UINT64 deferredTitleAddr = 0ull;
+                        UINT64 deferredBackingBytes = 0ull;
                         uint64_t deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
                         bool matOk = PreMaterializeDeferredUmaTexToken(
-                            cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
+                            cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, nullptr, &deferredBackingBytes);
                         bool attemptedCreate = false;
                         if (!matOk) {
                             if (created >= kMaxBakeRangeCreates || checkQpcExpired()) {
@@ -1382,7 +1386,7 @@ try
                                 break;
                             }
                             matOk = PreMaterializeDeferredUmaTexToken(
-                                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true);
+                                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true, nullptr, &deferredBackingBytes);
                             attemptedCreate = true;
                             ++created;
                         }
@@ -1390,7 +1394,7 @@ try
                             deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
                             deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
                             matOk = PreMaterializeDeferredUmaTexToken(
-                                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
+                                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false, nullptr, &deferredBackingBytes);
                         }
                         if (deferredTitleAddr != 0ull) {
                             TrackDeferredVaSlot(deferredTitleAddr, targetHeap->heapId_, slot, snapSeq);
@@ -1422,7 +1426,7 @@ try
                                             WriteDeferredSrvToSlotLocked(*targetHeap, slot, matRes.Get(), matSrv);
                                             displaced = InstallResolvedSlotViewLocked(
                                                 *targetHeap, slot, matRes.Get(), nullptr, false, &matSrv,
-                                                nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, deferredTitleAddr);
+                                                nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, UmaBackingSpan::FromBytes(deferredTitleAddr, deferredBackingBytes));
                                             targetHeap->SetEncodedStride(slot, 0u);
                                             targetHeap->initialized_[slot].store(
                                                 Heap::kSlotStateNative, std::memory_order_release);

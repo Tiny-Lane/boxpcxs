@@ -3477,6 +3477,7 @@ bool DecodePendingRawSrvSnapshot(
     if (!outResult.useDefaultDesc && outResult.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
         outResult.knownTitleVa = bufMeta.projectedTitleVa;
         outResult.projectionToken = bufMeta.projectionToken;
+        outResult.umaBacking = std::move(bufMeta.umaBacking);
         if (!decodedFromRegistry && outResult.resource != nullptr && bufMeta.titleAddr != 0ull && self->resourceRegistry) {
             if (prePeekHint.active && !prePeekHint.peekHit && prePeekHint.titleAddr == bufMeta.titleAddr) {
                 outResult.umaFallbackBufTitleVa = bufMeta.titleAddr;

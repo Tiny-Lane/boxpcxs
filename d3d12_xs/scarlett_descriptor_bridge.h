@@ -354,6 +354,30 @@ private:
         bool operator==(const BufferViewProjection&) const noexcept = default;
     };
 
+public:
+    struct UmaBackingSpan {
+        UINT64 begin;
+        UINT64 end;
+        // Static sparse pieces can share a resource and can be larger than any one view.
+        // This flag invalidates new bindings without releasing ownership held by a GPU lease.
+        std::shared_ptr<const std::atomic<bool>> retired;
+
+        static UmaBackingSpan FromBytes(UINT64 begin, UINT64 bytes) noexcept
+        {
+            return begin >= 0x10000ull && bytes != 0ull && bytes <= UINT64_MAX - begin
+                ? UmaBackingSpan{begin, begin + bytes, {}}
+                : UmaBackingSpan{};
+        }
+
+        bool IsRetired() const noexcept
+        {
+            return retired && retired->load(std::memory_order_acquire);
+        }
+
+        bool operator==(const UmaBackingSpan&) const noexcept = default;
+    };
+
+private:
     struct NativeView {
         CbvSnapshotPtr cbvSnapshot;
         ComPtr<ID3D12Resource> resource;
@@ -372,7 +396,7 @@ private:
         uint64_t viewAddressSourceOffset = UINT64_MAX;
         BufferViewProjection projection{};
         CachedTitleVaSlot cachedTitleVa{};
-        UINT64 umaBackingTitleVa = 0ull;
+        UmaBackingSpan umaBacking{};
         bool unordered = false;
         bool isBindlessUmaCandidate = false;
         bool hasMirrorToken = false;
@@ -580,6 +604,7 @@ public:
         DeferredUmaTexMirrorDesc deferredUmaTex{};
         UINT encodedStride = 0u;
         UINT64 umaFallbackBufTitleVa = 0ull;
+        UmaBackingSpan umaBacking{};
         UINT64 knownTitleVa = 0ull;
         UINT64 projectionToken = 0ull;
         UINT64 counterProjectionToken = 0ull;
@@ -589,6 +614,13 @@ public:
         BufferViewProjection Projection() const noexcept
         {
             return {knownTitleVa, projectionToken, counterProjectionToken};
+        }
+
+        UmaBackingSpan UmaBackingForPublish() const noexcept
+        {
+            return umaBacking.begin < umaBacking.end
+                ? umaBacking
+                : UmaBackingSpan::FromBytes(umaFallbackBufTitleVa, 1u);
         }
     };
 
@@ -1186,6 +1218,7 @@ public:
         bool HasUnresolvedSlot() const noexcept { return hasUnresolvedSlot_; }
         bool HasDeferredUmaTex() const noexcept { return hasDeferredUmaTex_; }
         bool HasDeferredPlaceholder() const noexcept { return hasDeferredPlaceholder_; }
+        bool HasRetiredUmaBacking() const noexcept;
         bool HasLazySlot() const noexcept { return hasLazySlot_; }
         bool HasPublishedUavBindings() const noexcept { return hasPublishedUavBindings_; }
         std::span<const PublishedUavBinding> PublishedUavBindings() const noexcept { return publishedUavBindings_; }
@@ -1345,6 +1378,8 @@ public:
         uint8_t fastCbvCount_ = 0u;
         bool fastCbvEligible_ = false;
         std::vector<PendingRawPublication> activePendingRawPublications_;
+        std::vector<std::shared_ptr<const std::atomic<bool>>> umaBackingFlags_;
+        void TrackUmaBacking(const UmaBackingSpan& backing);
         std::atomic<int32_t> activeSrcSlot_{-1};
         std::atomic<int32_t> activeContentSlot_{-1};
         std::atomic<int32_t> activeRootSlot_{-1};
@@ -2504,9 +2539,8 @@ public:
         const ID3D12Resource* resource,
         uint32_t& outDirectCount,
         uint32_t& outTotalCount) const noexcept;
-    // Purges live NativeView slots whose unregistered UMA title VA falls inside any
-    // newly-unmapped XMem range (when the title VA is no longer readable), immediately
-    // releasing slab liveDirect/liveTotal refs so dead-sector slabs reclaim at Priority 0.
+    // Purges live views whose backing overlaps an unreadable UMA range or a retired
+    // sparse piece. Submission leases retain their existing GPU ownership.
     UINT PurgeUnmappedNativeViews(
         const std::pair<UINT64, UINT64>* ranges,
         size_t count) noexcept;
@@ -3025,7 +3059,7 @@ private:
     HRESULT WriteTrackedViewImpl(const Span& span,
                                  ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc,
                                  UavShadowEntry shadow, UINT encodedStrideOverride,
-                                 BufferViewProjection projection);
+                                 BufferViewProjection projection, const UmaBackingSpan& umaBacking = {});
 
     HRESULT WriteLooseSrv(D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* resource,
                           const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
@@ -3631,6 +3665,7 @@ private:
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         UavShadowEntry uavShadow{};
         BufferViewProjection projection{};
+        UmaBackingSpan umaBacking{};
         uint64_t contentHash = 0ull;
         uint32_t generation = 0u;
         uint32_t encodedStride = 0u;
@@ -3713,6 +3748,8 @@ private:
         BufferViewProjection projection{};
         uint64_t shadowSrcOffset = 0ull;
         uint64_t shadowCopyBytes = 0ull;
+        std::pair<UINT64, UINT64> umaBackingRange{};
+        const std::atomic<bool>* sparsePiece = nullptr;
 
         bool operator==(const MirrorViewKey& other) const noexcept
         {
@@ -3724,6 +3761,8 @@ private:
                    projection == other.projection &&
                    shadowSrcOffset == other.shadowSrcOffset &&
                    shadowCopyBytes == other.shadowCopyBytes &&
+                   umaBackingRange == other.umaBackingRange &&
+                   sparsePiece == other.sparsePiece &&
                    descLen == other.descLen &&
                    (descLen == 0u || std::memcmp(descBytes.data(), other.descBytes.data(), descLen) == 0);
         }
@@ -3903,7 +3942,8 @@ private:
                             bool referencedByPendingRaw = false,
                             UINT64 umaFallbackBufTitleVa = 0ull,
                             UINT64 initialTitleVa = 0ull,
-                            bool protectFromCapacityEviction = false) noexcept;
+                            bool protectFromCapacityEviction = false,
+                            const UmaBackingSpan& umaBacking = {}) noexcept;
 
         std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen,
                                                        LookupFailure* failure = nullptr) const noexcept;
@@ -4124,8 +4164,8 @@ private:
     void RemoveNativeViewIndexEntryLocked(const ID3D12Resource* res, Heap* heap, UINT slot) const noexcept;
     void AddNativeViewProjectionLocked(UINT64 token, Heap* heap, UINT slot) const;
     void RemoveNativeViewProjectionLocked(UINT64 token, Heap* heap, UINT slot) const noexcept;
-    void AddNativeViewUmaTitleVaLocked(UINT64 titleVa, Heap* heap, UINT slot) const;
-    void RemoveNativeViewUmaTitleVaLocked(UINT64 titleVa, Heap* heap, UINT slot) const noexcept;
+    void AddNativeViewUmaTitleVaLocked(const UmaBackingSpan& backing, Heap* heap, UINT slot) const;
+    void RemoveNativeViewUmaTitleVaLocked(const UmaBackingSpan& backing, Heap* heap, UINT slot) const noexcept;
 
     void IndexNativeViewLocked(Heap* heap, UINT slot, const NativeView& view) const;
 
@@ -4218,7 +4258,8 @@ private:
                               SrvMirrorTokenUsage usage = SrvMirrorTokenUsage::Title,
                               UINT64 umaFallbackBufTitleVa = 0ull,
                               UINT64 initialTitleVa = 0ull,
-                              UINT64 projectionToken = 0ull) const noexcept;
+                              UINT64 projectionToken = 0ull,
+                              const UmaBackingSpan& umaBacking = {}) const noexcept;
 
     bool InternUavMirrorToken(ID3D12Resource* resource,
                               ID3D12Resource* counter,
@@ -4310,6 +4351,7 @@ private:
         uint64_t uavMarkBegin = 0ull;
         uint64_t uavMarkEnd = 0ull;
         uint64_t umaFallbackTitleVa = 0ull;
+        UmaBackingSpan umaBacking{};
         std::weak_ptr<const void> recordLifetime{};
     };
 
@@ -4393,7 +4435,8 @@ private:
                                            D3D12_SHADER_RESOURCE_VIEW_DESC& outSrvDesc,
                                            UINT64* outTitleAddr = nullptr,
                                            bool allowCreate = true,
-                                           HRESULT* outHr = nullptr) const noexcept;
+                                           HRESULT* outHr = nullptr,
+                                           UINT64* outBackingBytes = nullptr) const noexcept;
 
     bool IsRestageableCbvToken(const CpuMirrorToken& tok) const noexcept
     {
@@ -5593,6 +5636,7 @@ private:
             uint32_t pendingPublicationKindAndGen = 0u;
             uint32_t resolvedRecordId = 0u;
             uint32_t resolvedKindAndGen = 0u;
+            std::shared_ptr<const std::atomic<bool>> retiredUmaBacking;
             ComPtr<ID3D12Resource> retainedRes;
             ComPtr<ID3D12Resource> retainedCounter;
             D3D12_UNORDERED_ACCESS_VIEW_DESC publishedUavDesc{};
@@ -6213,7 +6257,7 @@ private:
         UINT cbvTitleSize = 0u,
         uint64_t cbvContentHash = 0ull,
         const UavShadowEntry* shadow = nullptr, BufferViewProjection projection = {},
-        UINT64 umaBackingTitleVa = 0ull) const noexcept;
+        const UmaBackingSpan& umaBacking = {}) const noexcept;
 
     void CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const PendingRawMaterializeResult& res,
@@ -6581,18 +6625,18 @@ private:
     mutable std::array<NativeViewResIndexShard, kNativeViewResIndexShards> nativeViewResIndex_{};
     mutable std::atomic<uint64_t> nativeViewResIndexTotal_{0ull};
 
-    static constexpr uint32_t kUmaTitleVaShardCount = 64u;
-    static constexpr uint32_t kUmaTitleVaShardShift = 20u; // 1 MiB shards
-    struct NativeViewUmaTitleVaShard {
+    // Index each span once. Its size class bounds how far back an overlap lookup must start.
+    static constexpr size_t kUmaBackingSizeClasses = 64u;
+    struct NativeViewUmaBackingIndex {
         mutable descriptor_bridge_detail::SrwLock lock;
-        std::map<UINT64, NativeViewSlotSet> index;
+        std::map<std::pair<UINT64, UINT64>, NativeViewSlotSet> ranges;
+        std::atomic<uint64_t> count{0ull};
     };
-    static size_t UmaTitleVaShardIndex(UINT64 va) noexcept
+    static size_t UmaBackingSizeClass(const UmaBackingSpan& span) noexcept
     {
-        return static_cast<size_t>((va >> kUmaTitleVaShardShift) & (kUmaTitleVaShardCount - 1u));
+        return static_cast<size_t>(std::bit_width(span.end - span.begin - 1ull));
     }
-    mutable std::array<NativeViewUmaTitleVaShard, kUmaTitleVaShardCount> nativeViewUmaTitleVaIndex_{};
-    mutable std::atomic<uint64_t> nativeViewUmaTitleVaTotal_{0ull};
+    mutable std::array<NativeViewUmaBackingIndex, kUmaBackingSizeClasses + 1u> nativeViewUmaBackingIndex_{};
 
     struct DeferredVaSlotRef {
         uint64_t heapId = 0ull;

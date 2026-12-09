@@ -3389,6 +3389,184 @@ int RunBindlessEvictionRevivalAndCbvRestage()
     return kTestRcPass;
 }
 
+int RunSparseBackingMiddlePageUnmap()
+{
+    using Bridge = ScarlettDescriptorBridge;
+    using Microsoft::WRL::ComPtr;
+    constexpr UINT64 pageBytes = 65536ull;
+    constexpr UINT pageCount = 4u;
+    constexpr UINT slotCount = 128u;
+    constexpr UINT viewHeapLimit = 63u;
+    constexpr UINT tokenStride = sizeof(Bridge::CpuMirrorToken);
+    const auto fail = [](const char* step) {
+        std::printf("FAIL: Q7 sparse backing: %s\n", step);
+        return kTestRcFail;
+    };
+    HMODULE xmem = AcquirePinnedXMemModuleForTest();
+    if (!xmem) return ReturnTestBlocked("Q7 requires the XMem build");
+    using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+    using FreeFn = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
+    using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+    const auto allocate = std::bit_cast<AllocFn>(GetProcAddress(xmem, "XMemAllocatePhysicalPages"));
+    const auto release = std::bit_cast<FreeFn>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
+    const auto map = std::bit_cast<MapFn>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
+    const auto reserve = std::bit_cast<XMemVirtualAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    if (!allocate || !release || !map || !reserve) return kTestRcBlocked;
+    struct TitlePages {
+        FreeFn release;
+        MapFn map;
+        std::byte* base = nullptr;
+        std::array<ULONG_PTR, pageCount> pfns{};
+        ULONG_PTR allocated = 0u;
+        ~TitlePages()
+        {
+            if (base) {
+                for (UINT i = 0u; i < pageCount; ++i) map(base + i * pageBytes, 1u, nullptr);
+                VirtualFree(base, 0u, MEM_RELEASE);
+            }
+            if (allocated != 0u) release(allocated, pfns.data());
+        }
+    } backing{release, map};
+    ULONG_PTR requested = pageCount;
+    if (!allocate(0x180ull, &requested, backing.pfns.data())) return fail("allocate title pages");
+    backing.allocated = requested;
+    if (requested != pageCount) return fail("physical page count");
+    constexpr DWORD mem64k = 0x20400000u;
+    backing.base = static_cast<std::byte*>(reserve(
+        nullptr, pageCount * pageBytes, MEM_RESERVE | mem64k, 0x21ull, PAGE_READWRITE));
+    if (!backing.base) return fail("reserve title pages");
+    for (UINT i = 0u; i < pageCount; ++i) {
+        if (map(backing.base + i * pageBytes, 1u, &backing.pfns[i]) != backing.base + i * pageBytes) {
+            return fail("map title page");
+        }
+    }
+    const UINT64 va = reinterpret_cast<UINT64>(backing.base);
+    const std::pair<UINT64, UINT64> middle{va + pageBytes, va + 2ull * pageBytes};
+    DirectQueueFixture fx;
+    if (!fx.Init()) return ReturnTestBlocked("native D3D12 direct queue unavailable");
+    ComPtr<ID3D12Resource> slab, reboundSlab;
+    if (!fx.CreateBuffer(pageCount * pageBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, slab) ||
+        !fx.CreateBuffer(pageCount * pageBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, reboundSlab)) {
+        return kTestRcBlocked;
+    }
+
+    // Two views share one modeled piece, including a view of only its first page.
+    // A neighboring piece can still reside in the same native resource.
+    const auto retired = std::make_shared<std::atomic<bool>>(false);
+    const auto reboundRetired = std::make_shared<std::atomic<bool>>(false);
+    struct Decoder {
+        ID3D12Resource* slab;
+        ID3D12Resource* rebound;
+        UINT64 va;
+        std::shared_ptr<const std::atomic<bool>> retired;
+        std::shared_ptr<const std::atomic<bool>> reboundRetired;
+        bool remapped = false;
+    } decoder{slab.Get(), reboundSlab.Get(), va, retired, reboundRetired};
+    auto bridgeOwner = std::make_unique<Bridge>(fx.device.Get());
+    auto& bridge = *bridgeOwner;
+    bridge.SetCpuCopyMirrorEnabled(true);
+    // Keep the first three slots directly visible and force a dynamic table pool.
+    bridge.SetTranslatedHeapLayout(viewHeapLimit, 0u);
+    bridge.SetPendingRawMaterializeCallback(
+        [](void* context, const Bridge::PendingRawWriteRequest& req, bool,
+           Bridge::PendingRawMaterializeResult& out) noexcept {
+            if (req.isUav || req.viewLen != sizeof(out.srvDesc)) return false;
+            const auto& d = *static_cast<const Decoder*>(context);
+            std::memcpy(&out.srvDesc, req.viewBytes, sizeof(out.srvDesc));
+            const UINT64 first = out.srvDesc.Buffer.FirstElement;
+            UINT64 begin = d.va;
+            UINT64 bytes = 3ull * pageBytes;
+            if (first == 16ull) {
+                begin += bytes;
+                bytes = pageBytes;
+            }
+            out.ok = true;
+            const bool replacement = first == 0ull && d.remapped;
+            out.resource = replacement ? d.rebound : d.slab;
+            out.resourceIsNativeUnwrapped = true;
+            out.umaFallbackBufTitleVa = begin;
+            out.umaBacking = Bridge::UmaBackingSpan::FromBytes(begin, bytes);
+            if (first != 16ull) out.umaBacking.retired = replacement ? d.reboundRetired : d.retired;
+            return true;
+        }, &decoder);
+
+    std::array<Bridge::CpuMirrorToken, slotCount> tokens{};
+    const SIZE_T mirrorBase = reinterpret_cast<SIZE_T>(tokens.data());
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = {mirrorBase, tokenStride};
+    opts.xboxGpu = {mirrorBase, tokenStride};
+    opts.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slotCount,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    const HRESULT heapHr = bridge.CreateHeap(hd, opts, heap);
+    if (FAILED(heapHr) || !heap || heap->DirectVisibleCount() < 3u) {
+        std::printf("Q7 heap hr=0x%08lX direct=%u\n", static_cast<DWORD>(heapHr),
+            heap ? heap->DirectVisibleCount() : 0u);
+        return fail("create mirrored shader-visible heap");
+    }
+    const D3D12_RESOURCE_DESC resDesc{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, pageCount * pageBytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    const auto stage = [&](UINT slot, UINT64 first) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = DXGI_FORMAT_R32_TYPELESS;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Buffer = {first, first == 0ull ? static_cast<UINT>(3ull * pageBytes / 4u) : 16u,
+            0u, D3D12_BUFFER_SRV_FLAG_RAW};
+        return SUCCEEDED(bridge.StagePendingRawWrite(mirrorBase + SIZE_T{slot} * tokenStride,
+            false, &resDesc, static_cast<uint8_t>(sizeof(resDesc)),
+            &srv, static_cast<uint8_t>(sizeof(srv))));
+    };
+    const auto sync = [&] {
+        (void)bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, slotCount, false});
+    };
+    const auto inspect = [&](UINT slot) {
+        DescriptorBridgeTestAccess::DirectSlotInspection result{};
+        (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, heap->NativeVisibleHeap(), slot, result);
+        return result;
+    };
+    if (!stage(0u, 0u) || !stage(1u, 16u) || !stage(2u, 48u)) return fail("stage initial views");
+    sync();
+    const auto previousOwner = inspect(0u).resource;
+    if (previousOwner.Get() != slab.Get() || inspect(1u).resource.Get() != slab.Get() ||
+        inspect(2u).resource.Get() != slab.Get()) return fail("initial native publication");
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuTable{};
+    ComPtr<Bridge::DynamicTableLease> recordedTable;
+    if (FAILED(bridge.ResolveGpuTableForTranslated(mirrorBase, 3u, gpuTable, nullptr, nullptr, nullptr,
+            &recordedTable, /*requireFullSpan=*/true)) || !recordedTable || recordedTable->HasRetiredUmaBacking()) {
+        return fail("record initial dynamic table");
+    }
+    if (map(backing.base + pageBytes, 1u, nullptr) != backing.base + pageBytes ||
+        !uma_upload::FastIsUmaRangeReadableZeroExcept(va, static_cast<size_t>(pageBytes)) ||
+        uma_upload::FastIsUmaRangeReadableZeroExcept(middle.first, 1u)) return fail("withdraw middle page");
+    if (bridge.PurgeUnmappedNativeViews(&middle, 1u) != 2u ||
+        inspect(0u).resource || inspect(2u).resource ||
+        inspect(1u).resource.Get() != slab.Get() || previousOwner->GetDesc().Width != resDesc.Width) {
+        return fail("middle-page purge must preserve adjacent slot and retained ownership");
+    }
+    if (map(backing.base + pageBytes, 1u, &backing.pfns[1]) != backing.base + pageBytes) {
+        return fail("remap middle page");
+    }
+    decoder.remapped = true;
+    if (bridge.NotifyTitleVaResourceCreated(middle.first, middle.second - middle.first,
+            /*skipRegistryMutationNotify=*/true) == 0u) return fail("notify restored page");
+    sync();
+    if (inspect(0u).resource.Get() != reboundSlab.Get() || inspect(2u).resource.Get() != slab.Get()) {
+        return fail("republished and replacement views");
+    }
+    retired->store(true, std::memory_order_release);
+    if (!recordedTable->HasRetiredUmaBacking() || bridge.PurgeUnmappedNativeViews(&middle, 1u) != 1u ||
+        bridge.PurgeUnmappedNativeViews(&middle, 1u) != 0u ||
+        inspect(2u).resource || inspect(0u).resource.Get() != reboundSlab.Get() ||
+        inspect(1u).resource.Get() != slab.Get()) return fail("retired piece and stale unmap");
+    sync();
+    if (inspect(2u).resource) return fail("withdrawn mirror token was republished");
+    std::puts("PASS: Q7 middle-page XMem unmap, adjacent slot preservation and replacement");
+    return kTestRcPass;
+}
+
 // Historical ID: Phase 30 Parts L (R21), N1/N2/N5 (R23), N6 (R24), N7a (R25), and N9b (R28 P0-1).
 // O(1) QueryLiveNativeViewCounts & dead-slab reclaim, PurgeUnmappedNativeViews,
 // ERROR_NOACCESS deferred texture revival & overwrite clear, >1024 bake drain,
@@ -4301,6 +4479,10 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "bindless-eviction-revival-and-cbv-restage", "descriptors", "mirror,bindless,cbv", kDepGpu, true, true, false,
         "Evicted direct-bindless SRV revival, >4 MiB non-ping-pong guard, vaTopologyEpoch decoupling, and CBV restage",
         []() { return RunBindlessEvictionRevivalAndCbvRestage(); }));
+    cases.push_back(MakeCaseSpec(
+        "q7-sparse-backing-middle-page-unmap", "descriptors", "mirror,xmem", kGpuXmemDeps, true, true, false,
+        "Middle-page XMem unmap revokes overlapping sparse views and preserves a new backing",
+        []() { return RunSparseBackingMiddlePageUnmap(); }));
     cases.push_back(MakeCaseSpec(
         "native-view-counts-and-deferred-tex-bake", "descriptors", "mirror,textures", kDepGpu, true, true, false,
         "O(1) live native-view counts, unmap purge, ERROR_NOACCESS revival, >1024 bake drain, and scoped/high-VRAM bake filter",

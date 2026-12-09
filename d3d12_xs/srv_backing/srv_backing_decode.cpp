@@ -783,10 +783,12 @@ public:
                  UINT elemBytes,
                  D3D12_BUFFER_SRV_FLAGS flags,
                  Microsoft::WRL::ComPtr<ID3D12Resource>& outResource,
-                 UINT64& outFirstElement) noexcept
+                 UINT64& outFirstElement,
+                 ScarlettDescriptorBridge::UmaBackingSpan& outBacking) noexcept
     {
         outResource.Reset();
         outFirstElement = 0ull;
+        outBacking = ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(cpuAddr, copyBytes);
         if (!ownerResolver || !device || cpuAddr == 0ull ||
             copyBytes == 0ull || copyBytes > kMaxSlabBufferBytes ||
             elemBytes == 0u || (copyBytes % elemBytes) != 0ull) {
@@ -873,7 +875,7 @@ public:
                             Microsoft::WRL::ComPtr<ID3D12Resource> hitRes;
                             if (TryGrabLiveEntry(
                                     cachedEntry.isDynamic, cachedEntry.slabIdx,
-                                    cachedEntry.slabGen, cachedEntry.pieceId, hitRes)) {
+                                    cachedEntry.slabGen, cachedEntry.pieceId, hitRes, outBacking)) {
                                 outResource = std::move(hitRes);
                                 outFirstElement = cachedEntry.byteOffset / static_cast<UINT64>(elemBytes);
                                 exactHits_.fetch_add(1ull, std::memory_order_relaxed);
@@ -946,7 +948,7 @@ public:
                 if (chunkMatch == 1) {
                     Microsoft::WRL::ComPtr<ID3D12Resource> hitRes;
                     if (TryGrabLiveEntry(
-                            cover.isDynamic, cover.slabIdx, cover.slabGen, cover.pieceId, hitRes)) {
+                            cover.isDynamic, cover.slabIdx, cover.slabGen, cover.pieceId, hitRes, outBacking)) {
                         const UINT64 subSlabOffset = cover.slabOffset + relOff;
                         InsertIndexEntry(shard, key, IndexEntry{
                             subSlabOffset, subLo, subHi, cover.slabGen, curMappingGen,
@@ -1002,7 +1004,7 @@ public:
                     Microsoft::WRL::ComPtr<ID3D12Resource> hitRes;
                     if (TryGrabLiveEntry(
                             /*isDynamic=*/false, largeCover.slabIdx,
-                            largeCover.slabGen, largeCover.pieceId, hitRes)) {
+                            largeCover.slabGen, largeCover.pieceId, hitRes, outBacking)) {
                         const UINT64 subSlabOffset = largeCover.slabOffset + relOff;
                         InsertIndexEntry(shard, key, IndexEntry{
                             subSlabOffset, subLo, subHi, largeCover.slabGen, curMappingGen,
@@ -1129,7 +1131,7 @@ public:
             std::shared_ptr<pc_compat::memory::SparseCopyQueue> copyQueue;
             if (!AllocateStaticSparsePiece(
                     device, uploadAddr, uploadBytes, allocAlignMod, allocAlignRem, curMappingGen,
-                    outBuf, allocOffset, allocSlotIdx, allocSlotGen, allocPieceId, copyQueue)) {
+                    outBuf, allocOffset, allocSlotIdx, allocSlotGen, allocPieceId, copyQueue, outBacking)) {
                 if (xrayOn) {
                     const INT64 now = QueryPendDecQpcNow();
                     if (now > tAlloc0) xray.bufSlabAllocTicks.fetch_add(static_cast<UINT64>(now - tAlloc0), std::memory_order_relaxed);
@@ -1363,8 +1365,10 @@ public:
 
     // Confirmed XMem unmap retirement: clears lookup metadata AND retires intersecting
     // static sparse pieces into the 3D-frame + ms + descriptor-purge gated resting queue.
-    // Call ONLY on confirmed unmapTitleRanges AFTER descBridge->PurgeUnmappedNativeViews(...).
-    void RetireUnmappedRanges(const std::pair<UINT64, UINT64>* ranges, size_t count) noexcept
+    // Publish withdrawal before purging descriptors. Resting storage remains protected by
+    // the descriptor acknowledgment and fences for consumers of the original piece.
+    void RetireUnmappedRanges(
+        const std::pair<UINT64, UINT64>* ranges, size_t count, bool verifyWithdrawn) noexcept
     {
         if (!ranges || count == 0u || pc_compat::pool_core::IsProcessShuttingDown()) {
             return;
@@ -1374,8 +1378,6 @@ public:
         if (expanded.empty()) {
             return;
         }
-        const uint64_t requiredPurgeSeq = QueueDescriptorPurgeRanges(expanded);
-
         // Retire intersecting live static sparse pieces into the 3D-frame/ms/fence/descriptor/
         // consumer-queue-fence gated resting queue (C04).
         const ULONGLONG nowMs = NowMs();
@@ -1394,6 +1396,26 @@ public:
             }
             std::vector<uint64_t> toRetire;
             for (const auto& [startAddr, endAddr] : expanded) {
+                const auto intersectsWithdrawnBytes = [&](const LivePiece& lp) noexcept {
+                    const UINT64 begin = (std::max)(lp.cpuAddr, startAddr);
+                    const UINT64 end = (std::min)(lp.cpuAddr + lp.copyBytes, endAddr);
+                    if (begin >= end) return false;
+                    if (!verifyWithdrawn) return true;
+                    uma_upload_detail::InvalidateUmaIntervalCacheSlot(begin);
+                    return !uma_upload::FastIsUmaRangeReadableZeroExcept(
+                        begin, static_cast<size_t>(end - begin));
+                };
+                const auto queueWithdrawal = [&](const LivePiece& lp) noexcept {
+                    if (lp.retired->load(std::memory_order_relaxed)) return true;
+                    if (!intersectsWithdrawnBytes(lp)) return false;
+                    try {
+                        toRetire.push_back(lp.pieceId);
+                        lp.retired->store(true, std::memory_order_release);
+                        return true;
+                    } catch (const std::bad_alloc&) {
+                        return false;
+                    }
+                };
                 const UINT64 firstPage = startAddr >> 16u;
                 const UINT64 lastPage = (endAddr - 1ull) >> 16u;
                 const UINT64 pageCount = (lastPage - firstPage) + 1ull;
@@ -1407,12 +1429,7 @@ public:
                             const auto lit = livePieces_.find(ids[k]);
                             if (lit == livePieces_.end()) continue;
                             const auto& lp = lit->second;
-                            if (lp.cpuAddr < endAddr && startAddr < (lp.cpuAddr + lp.copyBytes)) {
-                                try {
-                                    toRetire.push_back(lp.pieceId);
-                                } catch (...) {
-                                }
-                            } else {
+                            if (!queueWithdrawal(lp)) {
                                 ids[wp++] = ids[k];
                             }
                         }
@@ -1424,15 +1441,13 @@ public:
                     }
                 } else {
                     for (const auto& [pid, lp] : livePieces_) {
-                        if (lp.cpuAddr < endAddr && startAddr < (lp.cpuAddr + lp.copyBytes)) {
-                            try {
-                                toRetire.push_back(pid);
-                            } catch (...) {
-                            }
-                        }
+                        (void)pid;
+                        static_cast<void>(queueWithdrawal(lp));
                     }
                 }
             }
+            // Publish withdrawal before the descriptor consumer can drain the purge ranges.
+            const uint64_t requiredPurgeSeq = QueueDescriptorPurgeRanges(expanded);
             for (const uint64_t pid : toRetire) {
                 IndexKey retiredKey{};
                 if (RetireStaticPieceLocked(
@@ -1772,6 +1787,7 @@ public:
 
         // Probe XMem page states across the FULL piece span AND its UMA alias outside allocLock_.
         if (!xmemProbeBatch.empty()) {
+            const UINT64 probeMappingGeneration = mapped_identity::MappingGeneration();
             std::vector<XmemProbeItem> deadItems;
             std::vector<std::pair<UINT64, UINT64>> deadRanges;
             for (const auto& item : xmemProbeBatch) {
@@ -1797,14 +1813,23 @@ public:
                     ClearMetadataShardsForRanges(
                         deadRanges.data(), deadRanges.size(), &expandedDead, /*bumpMappingEpoch=*/false);
                 }
-                const uint64_t requiredPurgeSeq = QueueDescriptorPurgeRanges(expandedDead);
                 const UINT64 retireFence = copyQueue ? copyQueue->LatestSignaledFence() : 0ull;
                 const uint64_t retire3dFrame = cur3dFrame + kRetireGrace3dFrames;
                 const auto consumerFences = SnapshotActiveConsumerFences(dev);
                 std::vector<IndexKey> deadIndexKeys;
                 {
                     ExclusiveSrwLockGuard lock(allocLock_);
+                    const bool mappingChanged = mapped_identity::MappingGeneration() != probeMappingGeneration;
                     for (const auto& item : deadItems) {
+                        if (const auto it = livePieces_.find(item.pieceId); it != livePieces_.end() &&
+                            (!mappingChanged || IsUmaSpanCompletelyUnmapped(item.cpuAddr, item.copyBytes))) {
+                            it->second.retired->store(true, std::memory_order_release);
+                        }
+                    }
+                    const uint64_t requiredPurgeSeq = QueueDescriptorPurgeRanges(expandedDead);
+                    for (const auto& item : deadItems) {
+                        const auto it = livePieces_.find(item.pieceId);
+                        if (it == livePieces_.end() || !it->second.retired->load(std::memory_order_acquire)) continue;
                         IndexKey retiredKey{};
                         if (RetireStaticPieceLocked(
                                 item.pieceId, retire3dFrame, retireFence, nowMs,
@@ -1905,6 +1930,7 @@ private:
         UINT64 copyBytes = 0ull;
         uint64_t mappingGen = 0ull;
         bool mutatedSuperseded = false;
+        std::shared_ptr<std::atomic<bool>> retired;
     };
 
     using ConsumerFenceSnapshot = std::shared_ptr<const std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>>;
@@ -2317,7 +2343,8 @@ private:
 
     bool TryGrabLiveEntry(
         bool isDynamic, uint32_t slotIdx, uint64_t expectedGen, uint64_t pieceId,
-        Microsoft::WRL::ComPtr<ID3D12Resource>& outRes) noexcept
+        Microsoft::WRL::ComPtr<ID3D12Resource>& outRes,
+        ScarlettDescriptorBridge::UmaBackingSpan& outBacking) noexcept
     {
         if (!IsContainerGenLive(isDynamic, slotIdx, expectedGen)) {
             return false;
@@ -2340,6 +2367,11 @@ private:
             return false;
         }
         outRes = arenas_[slotIdx]->sparseBuf->ResourceComPtr();
+        if (outRes) {
+            outBacking = ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(
+                lit->second.cpuAddr, lit->second.copyBytes);
+            outBacking.retired = lit->second.retired;
+        }
         return outRes != nullptr;
     }
 
@@ -2604,6 +2636,7 @@ private:
         if (outRetiredKey) {
             *outRetiredKey = IndexKey{lp.cpuAddr, lp.copyBytes};
         }
+        lp.retired->store(true, std::memory_order_release);
         livePieces_.erase(it);
         if (lp.copyBytes > 0ull) {
             const UINT64 firstPage = lp.cpuAddr >> 16u;
@@ -2752,7 +2785,8 @@ private:
         uint32_t& outArenaIdx,
         uint64_t& outArenaGen,
         uint64_t& outPieceId,
-        std::shared_ptr<pc_compat::memory::SparseCopyQueue>& outCopyQueue) noexcept
+        std::shared_ptr<pc_compat::memory::SparseCopyQueue>& outCopyQueue,
+        ScarlettDescriptorBridge::UmaBackingSpan& outBacking) noexcept
     {
         outRes.Reset();
         outOffset = 0ull;
@@ -2971,14 +3005,17 @@ private:
                 arenas_[chosenIdx]->generation.load(std::memory_order_acquire) == chosenGen) {
                 pid = nextPieceId_++;
                 try {
+                    auto retired = std::make_shared<std::atomic<bool>>(false);
                     livePieces_.emplace(pid, LivePiece{
                         pid, chosenIdx, chosenGen, chosenOffset, allocBytes,
-                        uploadAddr, uploadBytes, curMappingGen});
+                        uploadAddr, uploadBytes, curMappingGen, false, retired});
                     const UINT64 firstPage = uploadAddr >> 16u;
                     const UINT64 lastPage = (uploadAddr + uploadBytes - 1ull) >> 16u;
                     for (UINT64 p = firstPage; p <= lastPage; ++p) {
                         pageToPieces_[p].push_back(pid);
                     }
+                    outBacking = ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(uploadAddr, uploadBytes);
+                    outBacking.retired = std::move(retired);
                     registered = true;
                 } catch (...) {
                     livePieces_.erase(pid);
@@ -3713,6 +3750,7 @@ private:
         const ULONGLONG nowMs = NowMs();
         for (const auto& [pid, lp] : livePieces_) {
             (void)pid;
+            lp.retired->store(true, std::memory_order_release);
             if (lp.arenaIdx < arenas_.size() && arenas_[lp.arenaIdx] && arenas_[lp.arenaIdx]->sparseBuf) {
                 arenas_[lp.arenaIdx]->sparseBuf->UnpinRange(lp.arenaOffset, lp.allocBytes, nowMs);
             }
@@ -3869,9 +3907,10 @@ void InvalidateUmaBufferSlabPoolRanges(const std::pair<UINT64, UINT64>* ranges, 
     UmaSparseGeometryPool::Instance().InvalidateRanges(ranges, count);
 }
 
-void RetireUnmappedUmaBufferSlabRanges(const std::pair<UINT64, UINT64>* ranges, size_t count) noexcept
+void RetireUnmappedUmaBufferSlabRanges(
+    const std::pair<UINT64, UINT64>* ranges, size_t count, bool verifyWithdrawn) noexcept
 {
-    UmaSparseGeometryPool::Instance().RetireUnmappedRanges(ranges, count);
+    UmaSparseGeometryPool::Instance().RetireUnmappedRanges(ranges, count, verifyWithdrawn);
 }
 
 void NotifyUmaBufferSlab3dPresent(UINT64 scene3dFrameIndex) noexcept
@@ -4504,7 +4543,8 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     const auto finishBufferSrv = [&](Microsoft::WRL::ComPtr<ID3D12Resource> res,
                                      UINT64 descFirstElem, UINT descNumElems, UINT metaNumElems,
                                      UINT64 resolvedOffset, bool isFallback,
-                                     std::atomic<UINT64>& counter) noexcept -> HRESULT {
+                                     std::atomic<UINT64>& counter,
+                                     ScarlettDescriptorBridge::UmaBackingSpan backing = {}) noexcept -> HRESULT {
         out.resource = std::move(res);
         out.useDefaultDesc = false;
         out.desc.Format = viewFmt;
@@ -4514,6 +4554,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
         srv_backing::SetDecodedBufferMeta(
             outBufMeta, titleAddr, resByteSize, effectiveFirstElement, metaNumElems,
             effectiveStride, effectiveFlags, resolvedOffset, isFallback);
+        if (outBufMeta) outBufMeta->umaBacking = std::move(backing);
         const auto& hint = srv_backing::ThreadLocalBufferPrePeekHint();
         if (hint.outResourceIsNativeUnwrapped) {
             *hint.outResourceIsNativeUnwrapped = true;
@@ -4823,6 +4864,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             if (spanProbedOk) {
                 Microsoft::WRL::ComPtr<ID3D12Resource> slabBuf;
                 UINT64 slabFirstElem = 0ull;
+                ScarlettDescriptorBridge::UmaBackingSpan slabBacking{};
                 const UINT64 slabOwnerEpoch = umaTextureResolverEpoch_.load(std::memory_order_acquire);
                 static const srv_backing::UmaSparseGeometryPool::QueryEvictFn queryEvict =
                     [](const void* ownerPtr, TextureEvictionFn& outFn, void*& outCtx) noexcept {
@@ -4851,11 +4893,11 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 if (effectiveNumElems > 0u && sliceBytes > 0ull &&
                     srv_backing::UmaSparseGeometryPool::Instance().Acquire(
                         this, device_.Get(), slabOwnerEpoch, queryEvict, queryLiveCounts,
-                        cpuWindowAddr, sliceBytes, elemBytes, effectiveFlags, slabBuf, slabFirstElem) &&
+                        cpuWindowAddr, sliceBytes, elemBytes, effectiveFlags, slabBuf, slabFirstElem, slabBacking) &&
                     slabBuf) {
                     return finishBufferSrv(
                         std::move(slabBuf), slabFirstElem, effectiveNumElems, effectiveNumElems,
-                        0ull, false, bufUmaUpload_);
+                        0ull, false, bufUmaUpload_, std::move(slabBacking));
                 }
             } else {
                 slabSpanProbedUnreadable = true;
@@ -4884,7 +4926,8 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 srv_backing::QueryUmaRangeStateFastCached(cpuWindowAddr, static_cast<size_t>(sliceBytes)).readable) {
                 Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
                 if (SUCCEEDED(GetOrCreateUploadBuffer(cpuWindowAddr, sliceBytes, uploadBuf)) && uploadBuf) {
-                    return finishBufferSrv(std::move(uploadBuf), 0ull, count, count, 0ull, false, bufUmaUpload_);
+                    return finishBufferSrv(std::move(uploadBuf), 0ull, count, count, 0ull, false, bufUmaUpload_,
+                        ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(cpuWindowAddr, sliceBytes));
                 }
             }
         }
@@ -4899,7 +4942,9 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 if (SUCCEEDED(GetOrCreateUploadBuffer(cpuBaseAddr, neededBytes, uploadBuf)) && uploadBuf) {
                     return finishBufferSrv(
                         std::move(uploadBuf), effectiveFirstElement, effectiveNumElements,
-                        effectiveNumElements, 0ull, false, bufUmaUpload_);
+                        effectiveNumElements, 0ull, false, bufUmaUpload_,
+                        ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(
+                            cpuBaseAddr + effectiveFirstElement * static_cast<UINT64>(elemBytes), viewByteSpan));
                 }
             }
         }
@@ -4923,8 +4968,8 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
                 if (SUCCEEDED(GetOrCreateUploadBuffer(cpuWindowAddr, sliceBytes, uploadBuf)) && uploadBuf) {
                     return finishBufferSrv(
-                        std::move(uploadBuf), 0ull, effectiveNumElems, effectiveNumElems,
-                        0ull, false, bufUmaUpload_);
+                        std::move(uploadBuf), 0ull, effectiveNumElems, effectiveNumElems, 0ull, false, bufUmaUpload_,
+                        ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(cpuWindowAddr, sliceBytes));
                 }
             }
         }

@@ -1098,17 +1098,25 @@ void ProcessFlushGpuPageTableInvalidations(FlushGpuPageTableScratch& scratch)
     }
     if (!unmapTitleRanges.empty()) {
         InvalidateUmaBufferPoolRanges(unmapTitleRanges.data(), unmapTitleRanges.size());
+        pc_compat::srv_backing::RetireUnmappedUmaBufferSlabRanges(
+            unmapTitleRanges.data(), unmapTitleRanges.size(), /*verifyWithdrawn=*/true);
         if (auto descBridge = LockExecDescriptorBridge()) {
             (void)descBridge->PurgeUnmappedNativeViews(
                 unmapTitleRanges.data(), unmapTitleRanges.size());
         }
-        pc_compat::srv_backing::RetireUnmappedUmaBufferSlabRanges(
-            unmapTitleRanges.data(), unmapTitleRanges.size());
     }
     if (!mapTitleRanges.empty()) {
         InvalidateUmaBufferPoolRanges(mapTitleRanges.data(), mapTitleRanges.size());
         pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(
             mapTitleRanges.data(), mapTitleRanges.size());
+        if (auto descBridge = LockExecDescriptorBridge()) {
+            for (const auto& [begin, end] : mapTitleRanges) {
+                (void)descBridge->NotifyTitleVaResourceCreated(begin, end - begin, /*skipRegistryMutationNotify=*/true);
+            }
+            for (const auto& [begin, end] : mapCpuRanges) {
+                (void)descBridge->NotifyTitleVaResourceCreated(begin, end - begin, /*skipRegistryMutationNotify=*/true);
+            }
+        }
     }
     if (!unmapCpuRanges.empty()) {
         pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(
@@ -2455,6 +2463,14 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     allListDevicesValidated = false;
                 }
                 const UINT64 recGen = list->recordingGeneration;
+                if (list->dynamicTableLeasesGeneration == recGen &&
+                    std::any_of(list->dynamicTableLeases.begin(), list->dynamicTableLeases.end(),
+                        [](const auto& table) noexcept { return table && table->HasRetiredUmaBacking(); })) {
+                    // The recorded table may still be in flight on another queue. Do not
+                    // overwrite its descriptor bytes, or replay them against recycled storage.
+                    result = HRESULT_FROM_WIN32(ERROR_RETRY);
+                    break;
+                }
                 const auto* const side = cmdlist_core_detail::FindSideState(list);
                 const bool sideStateClean = (!side || (
                     side->dirtyFlags == 0u &&
