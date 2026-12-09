@@ -158,18 +158,13 @@ public:
         bool localUnderPressure = false;
         bool nonLocalUnderPressure = false;
         UINT64 localPressurePercent = 0ull;
-        UINT64 nonLocalPressurePercent = 0ull;
         UINT64 availableLocalHeadroomBytes = 0ull;
         UINT64 availableLocalUploadHeadroomBytes = 0ull;
-        UINT64 availableNonLocalHeadroomBytes = 0ull;
         UINT64 directUploadMaxBytes = 0ull;
         UINT64 barStagingBudgetBytes = 0ull;
         UINT64 barCopyMaxBytes = 0ull;
         UINT64 largeBufferSpillBytes = 0ull;
-        UINT64 aheadUploadBudgetBytes = 0ull;
         UINT64 tightStagingPoolCapBytes = 0ull;
-        UINT64 stagingTrimThresholdBytes = 0ull;
-        UINT64 stagingTrimTargetBytes = 0ull;
     };
 
     struct Stats {
@@ -384,10 +379,7 @@ public:
     bool IsL1UnderPressure() const;
     bool HasLocalUploadRoom(UINT64 allocationBytes) const;
 
-    DynamicBudgetThresholds ComputeDynamicBudgetThresholds(
-        UINT64 barSlabBytes = 8ull * kMiB,
-        UINT64 hostPhysicalRamBytes = 0ull,
-        bool forceDxgiRefresh = false) const;
+    DynamicBudgetThresholds ComputeDynamicBudgetThresholds(UINT64 barSlabBytes = 8ull * kMiB) const;
 
     bool IsSrvCacheUnderPressure() const;
     bool IsNonLocalUnderPressure(UINT64 upcomingL0Bytes = 0ull) const;
@@ -549,8 +541,7 @@ private:
         const CardBudgetFigures& fig) noexcept;
     static UINT64 ComputeAheadUploadBudgetFromSnapshot(
         const TelemetrySnapshot& snap,
-        const CardBudgetFigures& fig,
-        UINT64 hostPhysicalRamBytes) noexcept;
+        const CardBudgetFigures& fig) noexcept;
     static UINT64 ComputeTightStagingPoolCapFromSnapshot(
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig) noexcept;
@@ -587,8 +578,7 @@ private:
     static DynamicBudgetThresholds ComputeDynamicBudgetThresholdsFromSnapshot(
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig,
-        UINT64 barSlabBytes,
-        UINT64 hostPhysicalRamBytes) noexcept;
+        UINT64 barSlabBytes) noexcept;
     static bool IsL0UnderPressureFromSnapshot(
         const TelemetrySnapshot& snap,
         const CardBudgetFigures& fig,

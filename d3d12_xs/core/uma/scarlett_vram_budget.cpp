@@ -943,14 +943,12 @@ bool ScarlettVramBudget::HasLocalUploadRoom(UINT64 allocationBytes) const
 }
 
 ScarlettVramBudget::DynamicBudgetThresholds ScarlettVramBudget::ComputeDynamicBudgetThresholds(
-    UINT64 barSlabBytes,
-    UINT64 hostPhysicalRamBytes,
-    bool forceDxgiRefresh) const
+    UINT64 barSlabBytes) const
 {
-    RefreshMemoryInfoImpl(forceDxgiRefresh);
+    RefreshMemoryInfoImpl(false);
     const TelemetrySnapshot snap = CaptureTelemetry();
     const CardBudgetFigures fig = BuildFiguresFromSnapshot(snap);
-    return ComputeDynamicBudgetThresholdsFromSnapshot(snap, fig, barSlabBytes, hostPhysicalRamBytes);
+    return ComputeDynamicBudgetThresholdsFromSnapshot(snap, fig, barSlabBytes);
 }
 
 bool ScarlettVramBudget::IsSrvCacheUnderPressure() const
@@ -1296,7 +1294,7 @@ ScarlettVramBudget::Stats ScarlettVramBudget::SnapshotStats() const
     out.availableNonLocalHeadroomBytes = AvailableNonLocalHeadroomFromSnapshot(snap);
     out.recommendedSrvTexCapBytes = ComputeSrvCapFromSnapshot(snap, fig, 0ull);
     out.adaptiveAvailableSrvCapBytes = ComputeAdaptiveAvailableSrvCapFromSnapshot(snap, fig);
-    out.aheadUploadBudgetBytes = ComputeAheadUploadBudgetFromSnapshot(snap, fig, 0ull);
+    out.aheadUploadBudgetBytes = ComputeAheadUploadBudgetFromSnapshot(snap, fig);
     out.tightStagingPoolCapBytes = ComputeTightStagingPoolCapFromSnapshot(snap, fig);
     out.dynamicLargeBufferSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(snap, fig);
     out.dynamicStagingTrimThresholdBytes = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
@@ -1648,12 +1646,9 @@ UINT64 ScarlettVramBudget::ComputeAdaptiveAvailableSrvCapFromSnapshot(
 
 UINT64 ScarlettVramBudget::ComputeAheadUploadBudgetFromSnapshot(
     const TelemetrySnapshot& snap,
-    const CardBudgetFigures& fig,
-    UINT64 hostPhysicalRamBytes) noexcept
+    const CardBudgetFigures& fig) noexcept
 {
-    const UINT64 physRam = (hostPhysicalRamBytes > 0ull)
-        ? hostPhysicalRamBytes
-        : QueryHostTotalPhysicalMemoryBytes();
+    const UINT64 physRam = QueryHostTotalPhysicalMemoryBytes();
     const bool highRam = (physRam >= kHostHighRamThresholdBytes) ||
         (physRam == 0ull && snap.sharedBytes >= 12ull * kGiB);
     if (snap.isUma) {
@@ -1924,8 +1919,7 @@ ScarlettVramBudget::DynamicBudgetThresholds
 ScarlettVramBudget::ComputeDynamicBudgetThresholdsFromSnapshot(
     const TelemetrySnapshot& snap,
     const CardBudgetFigures& fig,
-    UINT64 barSlabBytes,
-    UINT64 hostPhysicalRamBytes) noexcept
+    UINT64 barSlabBytes) noexcept
 {
     DynamicBudgetThresholds t{};
     t.isUma = snap.isUma;
@@ -1937,22 +1931,13 @@ ScarlettVramBudget::ComputeDynamicBudgetThresholdsFromSnapshot(
     t.localUnderPressure = fig.IsOverTarget();
     t.nonLocalUnderPressure = IsL0UnderPressureFromSnapshot(snap, fig);
     t.localPressurePercent = ComputeLocalPressurePercent(fig);
-    t.nonLocalPressurePercent = snap.isUma
-        ? t.localPressurePercent
-        : ComputeNonLocalPressurePercentFromSnapshot(snap);
     t.availableLocalHeadroomBytes = AvailableLocalHeadroomFromSnapshot(snap, fig);
     t.availableLocalUploadHeadroomBytes = AvailableLocalUploadHeadroomFromSnapshot(snap, fig);
-    t.availableNonLocalHeadroomBytes = snap.isUma
-        ? t.availableLocalHeadroomBytes
-        : AvailableNonLocalHeadroomFromSnapshot(snap);
     t.directUploadMaxBytes = ComputeDynamicDirectUploadMaxFromSnapshot(snap, fig);
     t.barStagingBudgetBytes = ComputeDynamicBarStagingBudgetFromSnapshot(snap, fig);
     t.barCopyMaxBytes = ComputeDynamicBarCopyMaxFromSnapshot(snap, fig, barSlabBytes);
     t.largeBufferSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(snap, fig);
-    t.aheadUploadBudgetBytes = ComputeAheadUploadBudgetFromSnapshot(snap, fig, hostPhysicalRamBytes);
     t.tightStagingPoolCapBytes = ComputeTightStagingPoolCapFromSnapshot(snap, fig);
-    t.stagingTrimThresholdBytes = ComputeDynamicStagingTrimThresholdFromSnapshot(snap, fig);
-    t.stagingTrimTargetBytes = ComputeDynamicStagingTrimTargetFromSnapshot(snap, fig);
     return t;
 }
 

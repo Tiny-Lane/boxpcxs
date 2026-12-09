@@ -33,19 +33,13 @@ struct GpuUploadHeadroomState {
     bool inPlaceAddressUavSupported = false;
     bool inPlaceFileMappingUavSupported = false;
     bool inPlacePlacedBufferUavSupported = false;
-    uint32_t localPressurePercent = 0;
-    uint32_t nonLocalPressurePercent = 0;
     uint64_t availableLocalUploadHeadroomBytes = 0;
     uint64_t availableLocalHeadroomBytes = 0;
-    uint64_t availableNonLocalHeadroomBytes = 0;
     uint64_t maxSingleDirectUploadBytes = 0;
     uint64_t maxBarStagingBudgetBytes = 0;
     uint64_t maxBarCopyBytes = 0;
     uint64_t dynamicLargeBufferSpillBytes = 0;
     uint64_t dynamicSystemStagingCapBytes = 0;
-    uint64_t dynamicStagingTrimThresholdBytes = 0;
-    uint64_t dynamicStagingTrimTargetBytes = 0;
-    uint64_t dynamicAheadUploadBudgetBytes = 0;
 };
 
 // Checks PC_COMPAT_GPU_UPLOAD_HEAP environment toggle (enabled unless explicitly set to "0").
@@ -97,8 +91,7 @@ inline bool SupportsDiscreteGpuUploadHeap(ID3D12Device* device) noexcept
     return !arch.uma && arch.gpuUploadHeapSupported;
 }
 
-// Queries throttled DXGI remaining local VRAM headroom for BAR / GPU_UPLOAD decisions
-// and remaining non-local headroom for system staging & in-place heap decisions.
+// Query local headroom for BAR/GPU_UPLOAD and pressure and caps for staging/in-place placement.
 inline GpuUploadHeadroomState QueryDynamicGpuUploadHeadroom(
     ID3D12Device* device,
     const ScarlettVramBudget* budget = nullptr,
@@ -143,15 +136,9 @@ inline GpuUploadHeadroomState QueryDynamicGpuUploadHeadroom(
 
     state.localVramUnderPressure = dyn.localUnderPressure;
     state.nonLocalUnderPressure = dyn.nonLocalUnderPressure;
-    state.localPressurePercent = static_cast<uint32_t>(dyn.localPressurePercent);
-    state.nonLocalPressurePercent = static_cast<uint32_t>(dyn.nonLocalPressurePercent);
     state.availableLocalHeadroomBytes = dyn.availableLocalHeadroomBytes;
-    state.availableNonLocalHeadroomBytes = dyn.availableNonLocalHeadroomBytes;
     state.dynamicLargeBufferSpillBytes = dyn.largeBufferSpillBytes;
     state.dynamicSystemStagingCapBytes = dyn.tightStagingPoolCapBytes;
-    state.dynamicStagingTrimThresholdBytes = dyn.stagingTrimThresholdBytes;
-    state.dynamicStagingTrimTargetBytes = dyn.stagingTrimTargetBytes;
-    state.dynamicAheadUploadBudgetBytes = dyn.aheadUploadBudgetBytes;
 
     if (state.hardwareSupported) {
         state.availableLocalUploadHeadroomBytes = dyn.availableLocalUploadHeadroomBytes;
