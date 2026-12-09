@@ -1615,9 +1615,10 @@ bool TryAcquireNativeQueryHeap(
     return true;
 }
 
-// Query count recorded by CreateQueryHeapSafe on the native heap object
-// itself; keep the GUID in sync with d3d12_xs_device.cpp. Heaps not created
-// through ScarlettDevice carry no record and keep the unclamped path.
+// Query count and translated heap type recorded by CreateQueryHeapSafe on
+// the native heap object itself; keep both GUIDs in sync with
+// d3d12_xs_device.cpp. Heaps not created through ScarlettDevice carry no
+// record and keep the unclamped path.
 bool TryGetRecordedQueryHeapCount(ID3D12QueryHeap* heap, UINT& outCount) noexcept
 {
     outCount = 0u;
@@ -1631,9 +1632,22 @@ bool TryGetRecordedQueryHeapCount(ID3D12QueryHeap* heap, UINT& outCount) noexcep
         size == sizeof(outCount);
 }
 
+bool TryGetRecordedQueryHeapType(ID3D12QueryHeap* heap, D3D12_QUERY_HEAP_TYPE& outType) noexcept
+{
+    outType = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    if (!heap) {
+        return false;
+    }
+    constexpr GUID kQueryHeapTypeGuid{
+        0x7b3f9a22, 0x4d8e, 0x4c6a, {0xa5, 0x38, 0x91, 0xe2, 0x66, 0x0d, 0xf7, 0x59}};
+    UINT size = sizeof(outType);
+    return SUCCEEDED(heap->GetPrivateData(kQueryHeapTypeGuid, &size, &outType)) &&
+        size == sizeof(outType);
+}
+
 // NEW-Q2-3: one title query heap normally passes through Begin, End and
 // Resolve on the recording thread, repeating the QueryInterface, device
-// fetch and recorded-count read each time. A single-entry thread-local
+// fetch and recorded count/type reads each time. A single-entry thread-local
 // cache serves the repeated acquisition when it is provably the same
 // object: it is only populated when the caller's raw heap pointer is the
 // resolved native heap itself, and the entry holds strong references to
@@ -1642,24 +1656,29 @@ bool TryGetRecordedQueryHeapCount(ID3D12QueryHeap* heap, UINT& outCount) noexcep
 // a pointer-only cache without the strong references would be exposed to
 // exactly that same-address-new ABA case. Proxy heaps whose raw pointer
 // differs from the resolved native heap are never cached and always take
-// the full acquisition path. The recorded count is immutable private data
-// set at creation, so caching it with the heap is sound.
+// the full acquisition path. The recorded count and heap type are
+// immutable private data set at creation, so caching them with the heap
+// is sound.
 struct QueryHeapAcquireCacheEntry {
     ComPtr<ID3D12QueryHeap> resolved;
     ComPtr<ID3D12Device> heapDevice;
     UINT count = 0u;
     bool hasCount = false;
+    D3D12_QUERY_HEAP_TYPE heapType = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    bool hasType = false;
 };
 
 thread_local QueryHeapAcquireCacheEntry g_queryHeapAcquireCache{};
 
 bool TryAcquireQueryHeapCached(
     ScarlettCommandList* self, void* rawHeap, ComPtr<ID3D12QueryHeap>& outHeap,
-    bool& outHasCount, UINT& outCount) noexcept
+    bool& outHasCount, UINT& outCount, bool& outHasType, D3D12_QUERY_HEAP_TYPE& outHeapType) noexcept
 {
     outHeap.Reset();
     outHasCount = false;
     outCount = 0u;
+    outHasType = false;
+    outHeapType = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
     if (!self || !rawHeap) {
         return false;
     }
@@ -1670,6 +1689,8 @@ bool TryAcquireQueryHeapCached(
             outHeap = cache.resolved;
             outHasCount = cache.hasCount;
             outCount = cache.count;
+            outHasType = cache.hasType;
+            outHeapType = cache.heapType;
             return true;
         }
         // Different or not-yet-known list device: fall through to the full
@@ -1679,6 +1700,7 @@ bool TryAcquireQueryHeapCached(
         return false;
     }
     outHasCount = TryGetRecordedQueryHeapCount(outHeap.Get(), outCount);
+    outHasType = TryGetRecordedQueryHeapType(outHeap.Get(), outHeapType);
     if (outHeap.Get() == static_cast<ID3D12QueryHeap*>(rawHeap)) {
         ComPtr<ID3D12Device> heapDevice;
         if (SUCCEEDED(outHeap->GetDevice(IID_PPV_ARGS(heapDevice.GetAddressOf()))) && heapDevice) {
@@ -1686,6 +1708,8 @@ bool TryAcquireQueryHeapCached(
             cache.heapDevice = std::move(heapDevice);
             cache.count = outCount;
             cache.hasCount = outHasCount;
+            cache.heapType = outHeapType;
+            cache.hasType = outHasType;
         }
     }
     return true;
@@ -1741,6 +1765,42 @@ bool IsQueryTypeAllowedOnList(
                type == D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3;
     }
     return false;
+}
+
+// Desktop D3D12 assigns each query type to one query heap type, with
+// three shared cases: occlusion and binary occlusion share the occlusion
+// heap, the four stream-output statistics queries share the
+// SO-statistics heap, and the timestamp query is valid on both the
+// timestamp heap and the copy-queue timestamp heap (the translated DMA
+// timestamp heap types land on the latter). Which command lists may
+// carry a given query type is decided separately by
+// IsQueryTypeAllowedOnList above. Callers only apply this check when a
+// heap type was recorded at creation; heaps without a record are not
+// judged here.
+bool IsQueryTypeCompatibleWithHeapType(
+    D3D12_QUERY_TYPE queryType, D3D12_QUERY_HEAP_TYPE heapType) noexcept
+{
+    switch (heapType) {
+    case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
+        return queryType == D3D12_QUERY_TYPE_OCCLUSION ||
+               queryType == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
+    case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
+        return queryType == D3D12_QUERY_TYPE_TIMESTAMP;
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
+        return queryType == D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+    case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
+        return queryType == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1;
+    case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
+        return queryType == D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 ||
+               queryType == D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1 ||
+               queryType == D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2 ||
+               queryType == D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3;
+    case D3D12_QUERY_HEAP_TYPE_VIDEO_DECODE_STATISTICS:
+        return queryType == D3D12_QUERY_TYPE_VIDEO_DECODE_STATISTICS;
+    default:
+        return false;
+    }
 }
 
 // C11: returns false when the keep-alive registration could not be
@@ -3771,12 +3831,19 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
     ComPtr<ID3D12QueryHeap> nativeHeap;
     bool hasHeapCount = false;
     UINT heapCount = 0u;
+    bool hasHeapType = false;
+    D3D12_QUERY_HEAP_TYPE heapType = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
     if (!IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/true) ||
-        !TryAcquireQueryHeapCached(self, pQueryHeap, nativeHeap, hasHeapCount, heapCount)) {
+        !TryAcquireQueryHeapCached(
+            self, pQueryHeap, nativeHeap, hasHeapCount, heapCount, hasHeapType, heapType)) {
         self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
     if (hasHeapCount && index >= heapCount) {
+        return;
+    }
+    if (hasHeapType && !IsQueryTypeCompatibleWithHeapType(type, heapType)) {
+        self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
     auto* const side = GetOrCreateSideState(self);
@@ -3816,12 +3883,19 @@ void STDMETHODCALLTYPE VTableEndQueryX(
     ComPtr<ID3D12QueryHeap> nativeHeap;
     bool hasHeapCount = false;
     UINT heapCount = 0u;
+    bool hasHeapType = false;
+    D3D12_QUERY_HEAP_TYPE heapType = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
     if (!IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false) ||
-        !TryAcquireQueryHeapCached(self, pQueryHeap, nativeHeap, hasHeapCount, heapCount)) {
+        !TryAcquireQueryHeapCached(
+            self, pQueryHeap, nativeHeap, hasHeapCount, heapCount, hasHeapType, heapType)) {
         self->RecordFailure("EndQueryX", 0xE8, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
     if (hasHeapCount && index >= heapCount) {
+        return;
+    }
+    if (hasHeapType && !IsQueryTypeCompatibleWithHeapType(type, heapType)) {
+        self->RecordFailure("EndQueryX", 0xE8, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
     auto* const side = GetOrCreateSideState(self);
@@ -3875,7 +3949,10 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
     ComPtr<ID3D12QueryHeap> nativeHeap;
     bool hasHeapCount = false;
     UINT heapCount = 0u;
-    const bool hasNativeHeap = TryAcquireQueryHeapCached(self, pQueryHeap, nativeHeap, hasHeapCount, heapCount);
+    bool hasHeapType = false;
+    D3D12_QUERY_HEAP_TYPE heapType = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    const bool hasNativeHeap = TryAcquireQueryHeapCached(
+        self, pQueryHeap, nativeHeap, hasHeapCount, heapCount, hasHeapType, heapType);
     if (!hasNativeHeap || !dstNative || strideBytes == 0ull ||
         !IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false) ||
         (alignedDestinationBufferOffset % 8ull) != 0ull ||
@@ -3916,6 +3993,11 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
          totalBytes > dstBinding.logicalBytes - alignedDestinationBufferOffset)) {
         // Resolving past the title view must leave its neighboring native projections untouched.
         g_queryPredCounters.resolveSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
+
+    if (hasHeapType && !IsQueryTypeCompatibleWithHeapType(type, heapType)) {
+        rejectResolve(E_INVALIDARG);
         return;
     }
 

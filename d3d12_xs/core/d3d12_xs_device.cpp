@@ -1773,19 +1773,27 @@ HRESULT STDMETHODCALLTYPE CreateQueryHeapSafe(
             return self->desktop->CreateQueryHeap(effectiveDesc, riid, ppvHeap);
         });
     if (SUCCEEDED(hr) && effectiveDesc && ppvHeap && *ppvHeap) {
-        // Record the query count on the heap object itself, so it shares
-        // the heap's lifetime and needs no side table: ID3D12QueryHeap
-        // exposes no GetDesc, so the command-list query entry points read
-        // the count back from this private data to clamp indices/ranges.
-        // Keep this GUID in sync with TryGetRecordedQueryHeapCount in
+        // Record the query count and the translated heap type on the heap
+        // object itself, so they share the heap's lifetime and need no
+        // side table: ID3D12QueryHeap exposes no GetDesc, so the
+        // command-list query entry points read the count back from this
+        // private data to clamp indices/ranges and read the type back to
+        // validate query-type combinations. The type uses its own GUID
+        // beside the count GUID, so readers that only read the count stay
+        // unchanged. Keep both GUIDs in sync with
+        // TryGetRecordedQueryHeapCount and TryGetRecordedQueryHeapType in
         // cmdlist_barriers_queries.cpp.
         constexpr GUID kQueryHeapCountGuid{
             0x7b3f9a21, 0x4d8e, 0x4c6a, {0xa5, 0x38, 0x91, 0xe2, 0x66, 0x0d, 0xf7, 0x58}};
+        constexpr GUID kQueryHeapTypeGuid{
+            0x7b3f9a22, 0x4d8e, 0x4c6a, {0xa5, 0x38, 0x91, 0xe2, 0x66, 0x0d, 0xf7, 0x59}};
         ComPtr<ID3D12QueryHeap> heap;
         if (SUCCEEDED(static_cast<IUnknown*>(*ppvHeap)->QueryInterface(
                 IID_PPV_ARGS(heap.GetAddressOf()))) && heap) {
             const UINT count = effectiveDesc->Count;
             static_cast<void>(heap->SetPrivateData(kQueryHeapCountGuid, sizeof(count), &count));
+            const UINT heapType = static_cast<UINT>(effectiveDesc->Type);
+            static_cast<void>(heap->SetPrivateData(kQueryHeapTypeGuid, sizeof(heapType), &heapType));
         }
     }
     return hr;
