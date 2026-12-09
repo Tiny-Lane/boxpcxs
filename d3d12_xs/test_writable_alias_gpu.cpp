@@ -5026,10 +5026,6 @@ bool RunUmaUploadReplacementAccountingOracle(ID3D12Device& device)
 
 bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
 {
-    if (!hwrt::IsHwRtActiveForDevice(&device)) {
-        std::puts("SKIP: HWRT compaction requires enabled DXR tier 1.1");
-        return true;
-    }
     hwrt::ReleaseHwRtResourcesForDevice(&device);
     const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept { hwrt::ReleaseHwRtResourcesForDevice(&device); });
     PhysicalFixture physical;
@@ -5106,7 +5102,7 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
     api->copyAs(copy.list.get(), compactBlas, blas, 1u);
     api->copyAs(copy.list.get(), compactTlas, tlas, 1u);
     const auto compactBytes = hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes - 2u * bytesBefore;
-    CHECK(compactBytes > 0u && compactBytes < bytesBefore);
+    CHECK(compactBytes > 0u && compactBytes <= bytesBefore);
     instance.AccelerationStructure = compactBlas;
     builds[1].desc.destVa = fromCompactBlas;
     builds[1].desc.inputs.flags = 0u;
@@ -5136,6 +5132,9 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     native->ResourceBarrier(1u, &toCopy);
     native->CopyBufferRegion(readback.Get(), 0u, decoded.Get(), 0u, 3u * decodeStride);
+    const auto toCommon = translated_detail::MakeTransitionBarrier(decoded.Get(),
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    native->ResourceBarrier(1u, &toCommon);
     CHECK(copy.Close() && submit(copy) && addresses[0] != addresses[1]);
     void* mapped = nullptr;
     const D3D12_RANGE read{0u, 3u * decodeStride}, noWrite{};
@@ -5153,6 +5152,29 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
     }
     CHECK(results[0].instance.AccelerationStructure == results[1].instance.AccelerationStructure &&
         results[0].instance.AccelerationStructure != results[2].instance.AccelerationStructure);
+
+    // Independently measure the native source. A driver may report a compact
+    // size equal to its full one, so compare the actual lease to the query.
+    Recording measure;
+    CHECK(measure.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    CHECK(SUCCEEDED(measure.list->desktop.As(&native)));
+    const D3D12_GPU_VIRTUAL_ADDRESS sources[]{results[0].instance.AccelerationStructure, addresses[0]};
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC post{
+        decoded->GetGPUVirtualAddress(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE};
+    const auto toUav = translated_detail::MakeTransitionBarrier(decoded.Get(),
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    native->ResourceBarrier(1u, &toUav);
+    native->EmitRaytracingAccelerationStructurePostbuildInfo(&post, 2u, sources);
+    native->ResourceBarrier(1u, &toCopy);
+    UINT64 measured[2]{};
+    native->CopyBufferRegion(readback.Get(), 0u, decoded.Get(), 0u, sizeof(measured));
+    CHECK(measure.Close() && submit(measure));
+    const D3D12_RANGE readSizes{0u, sizeof(measured)};
+    CHECK(SUCCEEDED(readback->Map(0u, &readSizes, &mapped)) && mapped);
+    std::memcpy(measured, mapped, sizeof(measured));
+    readback->Unmap(0u, &noWrite);
+    constexpr UINT64 alignment = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
+    CHECK(measured[0] && measured[1] && compactBytes == ((measured[0] + alignment - 1u) & ~(alignment - 1u)));
     std::printf("PASS: HWRT replay gate used %llu B before retirement and compact BLAS used %llu B afterward; TLAS decode and BLAS remap verified\n",
         static_cast<unsigned long long>(bytesBefore), static_cast<unsigned long long>(compactBytes));
     return true;
@@ -7527,8 +7549,19 @@ std::vector<CaseSpec> BuildCaseRegistry()
         }});
     cases.push_back(makeGpu("hwrt-gpu", "T12 HWRT RemapInstances/ProjectedSlab GPU & P1-M4 AS/Card/SparsePositions",
         [](ID3D12Device& dev) { return RunHwRtGpuOracle(dev); }));
-    cases.push_back(makeGpu("hwrt-compaction-gpu", "P08 fenced acceleration structure compaction",
-        [](ID3D12Device& dev) { return RunHwRtCompactionGpuOracle(dev); }));
+    cases.push_back(CaseSpec{
+        "hwrt-compaction-gpu", "gpu", "p08,hwrt,resources",
+        kDepGpu, true, true, false,
+        "P08 fenced acceleration structure compaction",
+        [](const CaseContext& ctx) -> CaseResult {
+            auto* state = static_cast<SuiteFixtureState*>(ctx.userData);
+            const auto dep = CheckDepsForCase(ctx, *state);
+            if (dep.outcome != CaseOutcome::Pass) return dep;
+            if (!hwrt::IsHwRtActiveForDevice(state->device.Get())) {
+                return CaseResult::Skip("enable HWRT on a native DXR tier 1.1 device");
+            }
+            return WrapBoolResult(RunHwRtCompactionGpuOracle(*state->device.Get()));
+        }});
     cases.push_back(makeGpu("shared-pso-compiler-gpu", "Native compiler lifetime across sibling Scarlett devices",
         [](ID3D12Device& dev) { return RunSharedPsoCompilerGpuOracle(dev); }));
     cases.push_back(makeGpu("proxy-shadow-pool-gpu", "Atomic EnsureNative proxy ownership & UnalignedRawShadowCache recycle",
