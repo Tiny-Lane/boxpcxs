@@ -618,9 +618,7 @@ HRESULT DecodeWithTrustedOption(
     const void* viewInfo, SIZE_T viewLen,
     ScarlettDescriptorBridge::NativeSrv& out,
     ScarlettSrvBackingResolver::DecodedBufferMeta* outBufMeta,
-    ScarlettSrvBackingResolver::DeferredUmaTextureDesc* outDeferredTex,
-    bool trustedLocalBuffer = false,
-    bool allowUmaBufferSlab = false) noexcept;
+    ScarlettSrvBackingResolver::DeferredUmaTextureDesc* outDeferredTex) noexcept;
 
 } // namespace pc_compat::srv_backing
 

@@ -3292,7 +3292,7 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
 
             return pc_compat::srv_backing::DecodeWithTrustedOption(
                 *resolver, &resDesc, sizeof(resDesc), viewBuf.data(), viewBuf.size(),
-                outSrv, nullptr, nullptr, /*trustedLocalBuffer=*/true, /*allowUmaBufferSlab=*/true);
+                outSrv, nullptr, nullptr);
         };
 
         bool slabOk = true;
@@ -3913,7 +3913,7 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
         ScarlettDescriptorBridge::NativeSrv decoded{};
         const HRESULT decHr = pc_compat::srv_backing::DecodeWithTrustedOption(
             *resolver, &rDesc, sizeof(rDesc), viewBytes.data(), viewBytes.size(),
-            decoded, nullptr, nullptr, /*trustedLocalBuffer=*/true, /*allowUmaBufferSlab=*/true);
+            decoded, nullptr, nullptr);
         const auto slabMid = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
         const std::pair<UINT64, UINT64> invRange{bufVa, bufVa + cpuBuf.size()};
         pc_compat::srv_backing::InvalidateUmaBufferSlabPoolRanges(&invRange, 1u);
@@ -6315,7 +6315,7 @@ bool RunTransientRingAndNonXmemProbeOracle(ID3D12Device& device) {
         ScarlettDescriptorBridge::NativeSrv srv{};
         const HRESULT hr = srv_backing::DecodeWithTrustedOption(
             *resolver, &resDesc, sizeof(resDesc), viewBuf.data(), viewBuf.size(),
-            srv, nullptr, nullptr, /*trustedLocalBuffer=*/true, /*allowUmaBufferSlab=*/true);
+            srv, nullptr, nullptr);
         outRes = std::move(srv.resource);
         return SUCCEEDED(hr) && outRes != nullptr;
     };

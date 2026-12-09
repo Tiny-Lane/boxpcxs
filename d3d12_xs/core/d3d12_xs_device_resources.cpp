@@ -3371,9 +3371,7 @@ bool DecodePendingRawSrvSnapshot(
             *self->srvBacking,
             req.resBytes, req.resLen,
             req.viewBytes, 64u,
-            decodedView, &bufMeta, &deferredTex,
-            /*trustedLocalBuffer=*/true,
-            /*allowUmaBufferSlab=*/true);
+            decodedView, &bufMeta, &deferredTex);
     }
     if (xrayOn) {
         const INT64 dt = pc_compat::srv_backing::QueryPendDecQpcNow() - tRawCall0;

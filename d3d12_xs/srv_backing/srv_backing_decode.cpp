@@ -31,21 +31,16 @@ HRESULT DecodeWithTrustedOption(
     const void* viewInfo, SIZE_T viewLen,
     ScarlettDescriptorBridge::NativeSrv& out,
     ScarlettSrvBackingResolver::DecodedBufferMeta* outBufMeta,
-    ScarlettSrvBackingResolver::DeferredUmaTextureDesc* outDeferredTex,
-    bool trustedLocalBuffer,
-    bool allowUmaBufferSlab) noexcept
+    ScarlettSrvBackingResolver::DeferredUmaTextureDesc* outDeferredTex) noexcept
 {
-    if (!trustedLocalBuffer && !allowUmaBufferSlab) {
-        return resolver.Decode(resourceInfo, viewInfo, out, outBufMeta, outDeferredTex);
-    }
     auto& tls = ThreadLocalTrustedDecodeBuffers();
     const TrustedDecodeLocalBuffers prev = tls;
     tls = TrustedDecodeLocalBuffers{
-        trustedLocalBuffer ? resourceInfo : nullptr,
-        trustedLocalBuffer ? resLen : 0u,
-        trustedLocalBuffer ? viewInfo : nullptr,
-        trustedLocalBuffer ? viewLen : 0u,
-        allowUmaBufferSlab,
+        resourceInfo,
+        resLen,
+        viewInfo,
+        viewLen,
+        true,
     };
     const HRESULT hr = resolver.Decode(resourceInfo, viewInfo, out, outBufMeta, outDeferredTex);
     tls = prev;
