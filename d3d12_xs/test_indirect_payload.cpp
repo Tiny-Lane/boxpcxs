@@ -272,17 +272,17 @@ int TestPhysicalBudgetStreamedAccountingCpu()
 {
     using namespace pc_compat::physical_budget;
 
-    // The allocator spans, not the mixed logical SRV registrations, determine
-    // reusable heap slack. The legacy class/total estimate remains separate.
+    // Logical cache membership can disappear before either native lease ends.
     {
         PhysicalMemoryAccount acct{};
         constexpr auto pool = PhysicalMemoryPool::Streamed;
         constexpr auto card = PhysicalMemoryPlace::Card;
         acct.RecordStreamedHeapAlloc(64ull * kMiB);
         acct.ReserveStreamedHeapSpan(40ull * kMiB);
-        acct.AddPoolBytes(pool, card, 40ull * kMiB);
+        acct.AddLogicalSrvTextureBytes(40ull * kMiB);
 
         const PhysicalMemorySnapshot placed = acct.Snapshot();
+        CHECK(placed.logicalSrvTextureBytes == 40ull * kMiB);
         CHECK(placed.streamedHeapTotalBytes == 64ull * kMiB);
         CHECK(placed.streamedHeapTakenBytes == 40ull * kMiB);
         CHECK(placed.streamedHeapFreeBytes == 24ull * kMiB);
@@ -296,23 +296,34 @@ int TestPhysicalBudgetStreamedAccountingCpu()
         CHECK(c.unattributedCardBytes == 0ull);
 
         acct.AddPoolBytes(pool, card, 80ull * kMiB); // independent committed storage
+        acct.AddLogicalSrvTextureBytes(80ull * kMiB);
         const PhysicalMemorySnapshot mixed = acct.Snapshot();
+        CHECK(mixed.logicalSrvTextureBytes == 120ull * kMiB);
         CHECK(mixed.PoolBytes(pool, card) == 120ull * kMiB);
         CHECK(mixed.streamedHeapTakenBytes == 40ull * kMiB);
         CHECK(mixed.streamedHeapFreeBytes == 24ull * kMiB);
-        // This aggregate estimate is not a native committed lifetime ledger.
-        CHECK(mixed.TotalBytes(card) == 120ull * kMiB);
+        CHECK(mixed.StreamedAllocationBytes(card) == 144ull * kMiB);
+        CHECK(acct.StreamedAllocationBytes(card) == 144ull * kMiB);
+        CHECK(mixed.TotalBytes(card) == 144ull * kMiB);
+        const auto mixedClasses = mixed.ComputeCardClassBreakdown(mixed.TotalBytes(card));
+        CHECK(mixedClasses.titleDemandBytes == 120ull * kMiB);
+        CHECK(mixedClasses.cacheBytes == 24ull * kMiB);
+        CHECK(mixedClasses.unattributedCardBytes == 0ull);
 
-        acct.SubPoolBytes(pool, card, 120ull * kMiB);
+        acct.SubLogicalSrvTextureBytes(120ull * kMiB);
         const PhysicalMemorySnapshot unbound = acct.Snapshot();
+        CHECK(unbound.logicalSrvTextureBytes == 0ull);
         CHECK(unbound.streamedHeapTakenBytes == 40ull * kMiB);
         CHECK(unbound.streamedHeapFreeBytes == 24ull * kMiB);
-        CHECK(unbound.TotalBytes(card) == 64ull * kMiB);
+        CHECK(unbound.TotalBytes(card) == 144ull * kMiB);
 
         acct.ReleaseStreamedHeapSpan(40ull * kMiB);
         const PhysicalMemorySnapshot spare = acct.Snapshot();
         CHECK(spare.streamedHeapTakenBytes == 0ull);
         CHECK(spare.streamedHeapFreeBytes == 64ull * kMiB);
+        CHECK(spare.TotalBytes(card) == 144ull * kMiB);
+        acct.SubPoolBytes(pool, card, 80ull * kMiB);
+        CHECK(acct.Snapshot().TotalBytes(card) == 64ull * kMiB);
         acct.RecordStreamedHeapFree(64ull * kMiB);
         const PhysicalMemorySnapshot gone = acct.Snapshot();
         CHECK(gone.streamedHeapTotalBytes == 0ull);
@@ -320,8 +331,26 @@ int TestPhysicalBudgetStreamedAccountingCpu()
         CHECK(gone.TotalBytes(card) == 0ull);
     }
 
-    // Kept-cache classification clamps strictly to Pool::Streamed/Card so Geometry
-    //    TitleDemand bytes are never misclassified as reclaimable Cache.
+    // L0 committed bytes are tracked on Pc independently of the Card parent heap.
+    {
+        PhysicalMemoryAccount acct{};
+        constexpr auto pool = PhysicalMemoryPool::Streamed;
+        constexpr auto card = PhysicalMemoryPlace::Card;
+        constexpr auto pc = PhysicalMemoryPlace::Pc;
+        const D3D12_HEAP_PROPERTIES l0{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            D3D12_MEMORY_POOL_L0, 1u, 1u};
+        acct.AddPoolBytes(pool, ClassifyHeapPlace(l0), 80ull * kMiB);
+        acct.RecordStreamedHeapAlloc(64ull * kMiB);
+        acct.ReserveStreamedHeapSpan(40ull * kMiB);
+        const auto snap = acct.Snapshot();
+        CHECK(snap.TotalBytes(card) == 64ull * kMiB);
+        CHECK(snap.TotalBytes(pc) == 80ull * kMiB);
+        CHECK(snap.StreamedAllocationBytes(pc) == 80ull * kMiB);
+        CHECK(acct.StreamedAllocationBytes(pc) == 80ull * kMiB);
+        CHECK(snap.streamedHeapFreeBytes == 24ull * kMiB);
+    }
+
+    // Kept-cache reclassification is bounded by occupied Streamed/Card bytes.
     {
         PhysicalMemoryAccount acct{};
         acct.AddPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 40ull * kMiB);

@@ -285,12 +285,14 @@ struct ResourceClassBreakdown {
 struct PhysicalMemorySnapshot {
     std::array<std::array<UINT64, kPhysicalPlaceCount>, kPhysicalPoolCount> poolBytes{};
     std::array<std::array<UINT64, kPhysicalPlaceCount>, kPhysicalConsumerCount> consumerBytes{};
-    // The Card subtotal also folds in the legacy streamed texture estimate.
+    // Includes reusable spans in the placed texture parent heaps on Card.
     std::array<UINT64, kPhysicalPlaceCount> subHeapFreeBytes{};
-    // Tagged heap capacity and occupied allocator spans, independent of SRV usage.
+    // Tagged heap capacity and allocator occupancy follow native lifetime.
     UINT64 streamedHeapTotalBytes = 0ull;
     UINT64 streamedHeapTakenBytes = 0ull;
     UINT64 streamedHeapFreeBytes = 0ull;
+    // Unique hosted SRV cache bytes. These can drop before the native lease ends.
+    UINT64 logicalSrvTextureBytes = 0ull;
     UINT64 keptCacheBytes = 0ull;
     UINT64 untaggedObjects = 0ull;
 
@@ -306,6 +308,14 @@ struct PhysicalMemorySnapshot {
         return poolBytes[p][pl];
     }
 
+    [[nodiscard]] UINT64 StreamedAllocationBytes(PhysicalMemoryPlace place) const noexcept
+    {
+        const UINT64 occupied = PoolBytes(PhysicalMemoryPool::Streamed, place);
+        return place == PhysicalMemoryPlace::Card
+            ? SatAddU64(occupied, streamedHeapFreeBytes)
+            : occupied;
+    }
+
     [[nodiscard]] UINT64 ConsumerBytes(
         PhysicalBackingConsumer consumer,
         PhysicalMemoryPlace place) const noexcept
@@ -318,8 +328,7 @@ struct PhysicalMemorySnapshot {
         return consumerBytes[c][pl];
     }
 
-    // Tracked estimate at `place`: each pool plus the sub-heap adjustment.
-    // The streamed subtotal still mixes logical SRV registrations and heap capacity.
+    // Tracked allocations at `place`, including all unused parent heap capacity.
     [[nodiscard]] UINT64 TotalBytes(PhysicalMemoryPlace place) const noexcept
     {
         const size_t pl = static_cast<size_t>(place);
@@ -610,9 +619,8 @@ public:
     }
 
     // TagStreamedSubHeap credits the parent ID3D12Heap through its COM lifetime.
-    // Its allocator reserves and releases spans on the same account. Span occupancy
-    // must not also credit Pool::Streamed: the resolver tracks logical SRV bytes there
-    // (both placed and standalone) and may release them before a native span is reusable.
+    // The allocator reserves and releases spans on the same account. Snapshot splits
+    // that capacity into occupied spans and free space using one sampled occupancy.
     void RecordStreamedHeapAlloc(UINT64 bytes) noexcept
     {
         if (bytes == 0ull) {
@@ -643,6 +651,21 @@ public:
         }
     }
 
+    void AddLogicalSrvTextureBytes(UINT64 bytes) noexcept
+    {
+        AtomicSatAdd(logicalSrvTextureBytes_, bytes);
+    }
+
+    void SubLogicalSrvTextureBytes(UINT64 bytes) noexcept
+    {
+        AtomicSatSub(logicalSrvTextureBytes_, bytes);
+    }
+
+    [[nodiscard]] UINT64 LogicalSrvTextureBytes() const noexcept
+    {
+        return logicalSrvTextureBytes_.load(std::memory_order_acquire);
+    }
+
     void SetKeptCacheBytes(UINT64 bytes) noexcept
     {
         keptCacheBytes_.store(bytes, std::memory_order_release);
@@ -656,6 +679,14 @@ public:
     [[nodiscard]] UINT64 StreamedHeapTotalBytes() const noexcept
     {
         return streamedHeapTotal_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] UINT64 StreamedAllocationBytes(PhysicalMemoryPlace place) const noexcept
+    {
+        const UINT64 committed = PoolBytes(PhysicalMemoryPool::Streamed, place);
+        return place == PhysicalMemoryPlace::Card
+            ? SatAddU64(committed, StreamedHeapTotalBytes())
+            : committed;
     }
 
     void RecordUntaggedObject() noexcept
@@ -687,14 +718,15 @@ public:
         out.streamedHeapTakenBytes = (std::min)(out.streamedHeapTotalBytes, taken);
         out.streamedHeapFreeBytes = out.streamedHeapTotalBytes - out.streamedHeapTakenBytes;
 
-        // Keep the pre-existing Card total/class estimate until standalone and retired
-        // textures have their own lifetime accounting. Adding actual unused bytes to
-        // the mixed logical bucket could put this estimate below the whole heap size
-        // while an unregistered native span still holds it.
-        constexpr auto card = static_cast<size_t>(PhysicalMemoryPlace::Card);
-        const UINT64 streamedCard = out.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card);
+        // Committed textures already contribute via their native leases. Add the
+        // placed parent capacity exactly once, split between Streamed and free.
+        constexpr size_t card = static_cast<size_t>(PhysicalMemoryPlace::Card);
+        constexpr size_t streamed = static_cast<size_t>(PhysicalMemoryPool::Streamed);
+        out.poolBytes[streamed][card] = SatAddU64(
+            out.poolBytes[streamed][card], out.streamedHeapTakenBytes);
         out.subHeapFreeBytes[card] = SatAddU64(
-            out.subHeapFreeBytes[card], SatSubU64(out.streamedHeapTotalBytes, streamedCard));
+            out.subHeapFreeBytes[card], out.streamedHeapFreeBytes);
+        out.logicalSrvTextureBytes = logicalSrvTextureBytes_.load(std::memory_order_relaxed);
         out.keptCacheBytes = keptCacheBytes_.load(std::memory_order_relaxed);
         out.untaggedObjects = untaggedObjects_.load(std::memory_order_relaxed);
         return out;
@@ -733,6 +765,7 @@ private:
     std::array<std::atomic<UINT64>, kPhysicalPlaceCount> subHeapUsed_{};
     std::atomic<UINT64> streamedHeapTotal_{0ull};
     std::atomic<UINT64> streamedHeapTaken_{0ull};
+    std::atomic<UINT64> logicalSrvTextureBytes_{0ull};
     std::atomic<UINT64> keptCacheBytes_{0ull};
     std::atomic<UINT64> untaggedObjects_{0ull};
 };

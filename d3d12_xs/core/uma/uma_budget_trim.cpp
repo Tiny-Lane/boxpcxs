@@ -525,15 +525,8 @@ UmaMemoryDomainSummary SnapshotUmaMemoryDomainSummary() noexcept
 
     if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
         const auto stats = budget->SnapshotStats();
-        const UINT64 budgetGpuPriv = (stats.totalCardTrackedBytes > 0ull)
-            ? stats.totalCardTrackedBytes
-            : (stats.liveSrvTexL1Bytes + stats.liveUmaL1Bytes + stats.liveInternalL1Bytes +
-               stats.liveHwRtL1Bytes + stats.liveGeometryCardBytes);
-        const UINT64 budgetSharedUma = (stats.totalPcTrackedBytes > 0ull)
-            ? stats.totalPcTrackedBytes
-            : (stats.liveUmaL0Bytes + stats.liveStagingL0Bytes);
-        summary.gpuPrivBytes = (std::max)(summary.gpuPrivBytes, budgetGpuPriv);
-        summary.sharedUmaBytes = (std::max)(summary.sharedUmaBytes, budgetSharedUma);
+        summary.gpuPrivBytes = stats.totalCardTrackedBytes;
+        summary.sharedUmaBytes = stats.totalPcTrackedBytes;
     }
     if (summary.cpuPrivBytes == 0ull && IsWriteWatchEnvEnabled()) {
         summary.cpuPrivBytes = static_cast<UINT64>(

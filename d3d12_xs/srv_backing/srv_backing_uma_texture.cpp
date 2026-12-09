@@ -2000,11 +2000,20 @@ HRESULT ScarlettSrvBackingResolver::CreateUmaTextureWithOomRetry(
         return drained > 0ull || trimmedKept > 0ull;
     };
     const auto tryCommitted = [&](const D3D12_HEAP_PROPERTIES& heap) noexcept -> HRESULT {
+        const auto budget = srv_backing::UmaTextureLifecycleHelper::SnapshotBudget(*this);
         outCreated.Reset();
         const HRESULT hr = device_->CreateCommittedResource(
             &heap, D3D12_HEAP_FLAG_NONE, &nativeDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
             IID_PPV_ARGS(outCreated.GetAddressOf()));
         if (SUCCEEDED(hr) && outCreated) {
+            if (budget) {
+                // Keep the allocation on its creation account through final native Release,
+                // independent of resolver bindings and WDDM residency priority.
+                const UINT64 knownBytes = precomputedAllocInfo ? precomputedAllocInfo->SizeInBytes : 0ull;
+                (void)PhysicalAllocationLeaseTag::TagCommittedResource(
+                    budget->Account(), device_.Get(), outCreated.Get(), heap,
+                    PhysicalMemoryPool::Streamed, knownBytes, PhysicalBackingConsumer::StreamedTexture);
+            }
             return S_OK;
         }
         if (srv_backing::IsDeviceRemovedHr(hr)) pool.MarkDeviceRemoved(device_.Get());
@@ -2449,11 +2458,8 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
         tmpDrops.clear();
         return;
     }
-    // H04 accounting contract: RecordSrvTextureAlloc/Free tracks unique logical hosted texture
-    // bytes across live + kept + retired (never double-counting shared VA aliases since
-    // isNewlyAllocated is false on alias/content-dedup hits), while PlacedUmaTextureHeapPool
-    // separately tags 16/64 MiB WDDM ID3D12Heaps via TagStreamedSubHeap and PhysicalMemoryAccount
-    // reconciles free heap slack without double-counting.
+    // Track unique hosted texture bytes across live, kept, and retired bindings.
+    // Dedup hits skip this charge. Native heap and committed leases have their own lifetime.
     if (budget && isNewlyAllocated && vramBytes > 0ull) budget->RecordSrvTextureAlloc(vramBytes);
     if (needKeptTrim && budget) {
         // N09: Evaluate ComputeKeptCacheTrimDecision at most once and ONLY when kept textures

@@ -259,13 +259,13 @@ struct ScarlettPresenter::OverlayRuntime {
             const auto vs = budget->SnapshotStats();
             data.vramLocalUsageBytes = (vs.dxgiLocalUsageBytes > 0ull)
                 ? vs.dxgiLocalUsageBytes
-                : (vs.liveUmaL1Bytes + vs.liveSrvTexL1Bytes + vs.liveInternalL1Bytes);
+                : vs.totalCardTrackedBytes;
             data.vramLocalBudgetBytes = (vs.dxgiLocalBudgetBytes > 0ull)
                 ? vs.dxgiLocalBudgetBytes
                 : vs.dedicatedBytes;
             data.vramNonLocalUsageBytes = (vs.dxgiNonLocalUsageBytes > 0ull)
                 ? vs.dxgiNonLocalUsageBytes
-                : (vs.liveUmaL0Bytes + vs.liveStagingL0Bytes);
+                : vs.totalPcTrackedBytes;
             data.vramNonLocalBudgetBytes = vs.dxgiNonLocalBudgetBytes;
             data.pooledGpuUploadBytes = vs.livePooledGpuUploadBytes;
             data.systemStagingBytes = vs.liveStagingL0Bytes;

@@ -169,7 +169,7 @@ struct ScarlettVramBudget::TelemetrySnapshot {
     bool dxgiLocalBudgetKnown = false;
     UINT64 dxgiLocalBudget = 0ull;
     UINT64 dxgiLocalUsage = 0ull;
-    UINT64 liveSrvAtLocalPoll = 0ull;
+    UINT64 localStreamedAtPoll = 0ull;
     bool dxgiNonLocalBudgetKnown = false;
     UINT64 dxgiNonLocalBudget = 0ull;
     UINT64 dxgiNonLocalUsage = 0ull;
@@ -200,10 +200,14 @@ struct ScarlettVramBudget::TelemetrySnapshot {
         const UINT64 trackedTotal = isUma
             ? SatAddU64(TrackedCardTotal(), TrackedPcTotal())
             : TrackedCardTotal();
-        const UINT64 trackedNonSrv = SatSubU64(trackedTotal, liveSrvTexL1);
-        // Use SRV bytes from the same DXGI poll so a free between polls does not
-        // reclassify released textures as permanent non-SRV usage.
-        const UINT64 sampledNonSrv = SatSubU64(dxgiLocalUsage, liveSrvAtLocalPoll);
+        const UINT64 streamedCard = physical.StreamedAllocationBytes(PhysicalMemoryPlace::Card);
+        const UINT64 trackedStreamed = isUma
+            ? SatAddU64(streamedCard, physical.StreamedAllocationBytes(PhysicalMemoryPlace::Pc))
+            : streamedCard;
+        const UINT64 trackedNonSrv = SatSubU64(trackedTotal, trackedStreamed);
+        // Match the physical usage sampled at the DXGI poll. Changes in logical
+        // registrations or native allocations after it must not skew that sample.
+        const UINT64 sampledNonSrv = SatSubU64(dxgiLocalUsage, localStreamedAtPoll);
         return (std::max)(trackedNonSrv, sampledNonSrv);
     }
 };
@@ -252,7 +256,7 @@ void ScarlettVramBudget::Initialize(const AdapterMemoryConfig& config)
         dxgiLocalBudgetKnown_ = false;
         dxgiLocalBudgetBytes_ = 0ull;
         dxgiLocalUsageBytes_ = 0ull;
-        liveSrvAtLocalPollBytes_ = 0ull;
+        localStreamedAtPollBytes_ = 0ull;
         dxgiNonLocalBudgetKnown_ = false;
         dxgiNonLocalBudgetBytes_ = 0ull;
         dxgiNonLocalUsageBytes_ = 0ull;
@@ -679,7 +683,7 @@ bool ScarlettVramBudget::FormatTelemetrySummary(
         "dxgiNonLocal=%.1f/%.1fMB "
         "cls(cache=%.1f place=%.1f demand=%.1f req=%.1f unattr=%.1f) "
         "card=%.1fMB(free=%.1f strm=%.1f tex=%.1f alias=%.1f geo=%.1f rt=%.1f cp=%.1f bind=%.1f fed=%.1f up=%.1f) "
-        "pc=%.1fMB(free=%.1f cp=%.1f up=%.1f rb=%.1f bind=%.1f fed=%.1f) "
+        "pc=%.1fMB(free=%.1f strm=%.1f cp=%.1f up=%.1f rb=%.1f bind=%.1f fed=%.1f) "
         "kept=%.1f/%.1fMB drop=%llu/%.1fMB looksOver=%llu/%llu",
         BytesToMiB(fig.usedBytes),
         BytesToMiB(fig.budgetBytes),
@@ -707,6 +711,7 @@ bool ScarlettVramBudget::FormatTelemetrySummary(
         BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Card)),
         BytesToMiB(pcTotal),
         BytesToMiB(pcFree),
+        BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Pc)),
         BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Copies, PhysicalMemoryPlace::Pc)),
         BytesToMiB(p.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc)),
         BytesToMiB(p.PoolBytes(PhysicalMemoryPool::ReadBack, PhysicalMemoryPlace::Pc)),
@@ -935,16 +940,12 @@ void ScarlettVramBudget::RecordLazyUmaFree(uint64_t bytes) noexcept
     AtomicSatSubSub(liveLazyDeferredUmaBytes_, bytes);
 }
 
-// Logical resident SRV texture bytes (Pool::Streamed/Card). Distinct from
-// TagStreamedSubHeap physical heap leases (streamedHeapTotal_); Snapshot()
-// reconciles streamedHeapFreeBytes without double-counting placed textures.
 void ScarlettVramBudget::RecordSrvTextureAlloc(uint64_t bytes) noexcept
 {
     if (bytes == 0u || !account_) {
         return;
     }
-    account_->AddPoolBytes(
-        PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, static_cast<UINT64>(bytes));
+    account_->AddLogicalSrvTextureBytes(bytes);
 }
 
 void ScarlettVramBudget::RecordSrvTextureFree(uint64_t bytes) noexcept
@@ -952,8 +953,7 @@ void ScarlettVramBudget::RecordSrvTextureFree(uint64_t bytes) noexcept
     if (bytes == 0u || !account_) {
         return;
     }
-    account_->SubPoolBytes(
-        PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, static_cast<UINT64>(bytes));
+    account_->SubLogicalSrvTextureBytes(bytes);
 }
 
 void ScarlettVramBudget::RecordInternalL1Alloc(uint64_t bytes) noexcept
@@ -1054,9 +1054,7 @@ UINT64 ScarlettVramBudget::StagingBytes() const noexcept
 
 UINT64 ScarlettVramBudget::LiveSrvTextureBytes() const noexcept
 {
-    return account_
-        ? account_->PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card)
-        : 0ull;
+    return account_ ? account_->LogicalSrvTextureBytes() : 0ull;
 }
 
 // ---------------------------------------------------------------------------
@@ -1323,7 +1321,14 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
         streamedNow = account_ ? account_->StreamedHeapTotalBytes() : 0ull;
     }
 
-    const UINT64 srvAtLocalPoll = LiveSrvTextureBytes();
+    UINT64 localStreamedAtPoll = 0ull;
+    if (account_) {
+        localStreamedAtPoll = account_->StreamedAllocationBytes(PhysicalMemoryPlace::Card);
+        if (isUma) {
+            localStreamedAtPoll = SatAddU64(
+                localStreamedAtPoll, account_->StreamedAllocationBytes(PhysicalMemoryPlace::Pc));
+        }
+    }
     DxgiVideoMemorySample sample{};
     bool queriedOk = false;
     if (customProvider.IsValid()) {
@@ -1361,7 +1366,7 @@ bool ScarlettVramBudget::RefreshMemoryInfoImpl(bool force) const
             dxgiLocalBudgetKnown_ = (sample.localBudgetBytes > 0ull);
             dxgiLocalBudgetBytes_ = sample.localBudgetBytes;
             dxgiLocalUsageBytes_ = sample.localUsageBytes;
-            liveSrvAtLocalPollBytes_ = srvAtLocalPoll;
+            localStreamedAtPollBytes_ = localStreamedAtPoll;
         }
         if (!isUma && queriedOk && sample.nonLocalValid) {
             dxgiNonLocalBudgetKnown_ = (sample.nonLocalBudgetBytes > 0ull);
@@ -1411,7 +1416,7 @@ ScarlettVramBudget::TelemetrySnapshot ScarlettVramBudget::CaptureTelemetry() con
         snap.dxgiLocalBudgetKnown = dxgiLocalBudgetKnown_;
         snap.dxgiLocalBudget = dxgiLocalBudgetBytes_;
         snap.dxgiLocalUsage = dxgiLocalUsageBytes_;
-        snap.liveSrvAtLocalPoll = liveSrvAtLocalPollBytes_;
+        snap.localStreamedAtPoll = localStreamedAtPollBytes_;
         snap.dxgiNonLocalBudgetKnown = dxgiNonLocalBudgetKnown_;
         snap.dxgiNonLocalBudget = dxgiNonLocalBudgetBytes_;
         snap.dxgiNonLocalUsage = dxgiNonLocalUsageBytes_;
@@ -1426,8 +1431,7 @@ ScarlettVramBudget::TelemetrySnapshot ScarlettVramBudget::CaptureTelemetry() con
     snap.liveUmaL0 =
         snap.physical.PoolBytes(PhysicalMemoryPool::Copies, PhysicalMemoryPlace::Pc);
     snap.liveLazyDeferredUma = liveLazyDeferredUmaBytes_.load(std::memory_order_acquire);
-    snap.liveSrvTexL1 =
-        snap.physical.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card);
+    snap.liveSrvTexL1 = snap.physical.logicalSrvTextureBytes;
     snap.liveInternalL1 =
         snap.physical.PoolBytes(PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card);
     snap.liveGeometryCard =

@@ -528,6 +528,12 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   `core/uma/scarlett_vram_budget.cpp`. UMA buffer dirty refresh is split across
   `core/uma/uma_buffer_refresh.cpp`, `core/uma/uma_buffer_refresh_state.cpp`,
   and `core/uma/uma_buffer_refresh_tables.cpp`.
+  The budget tracks standalone SRV backing through committed resource leases
+  in their D3D12 heap memory pool. Each placed-texture parent heap contributes
+  its entire capacity once, split between occupied spans and reusable space.
+  Native charges stay with the creation account until final COM release.
+  `LiveSrvTextureBytes` measures unique hosted SRV cache usage, and reusable
+  placed-heap space remains the input for the cache reclaim threshold.
   Both ahead COPY and async GPU detile ring acquisition use the common
   `WaitForFenceProgress` helper outside the ring mutex. A saturated ring has
   a 250 ms acquisition budget per copy request or coalesced compute wave;

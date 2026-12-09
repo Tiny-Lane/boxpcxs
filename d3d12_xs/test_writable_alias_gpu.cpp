@@ -6014,8 +6014,9 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
         &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
         IID_PPV_ARGS(committed.GetAddressOf()))));
     CHECK(committed);
-    // Feed the resolver's existing logical registration, not a second physical
-    // placed lease. The independent committed texture must not consume heap slack.
+    CHECK(SUCCEEDED(PhysicalAllocationLeaseTag::TagCommittedResource(
+        budget->Account(), &device, committed.Get(), heap,
+        PhysicalMemoryPool::Streamed, 0ull, PhysicalBackingConsumer::StreamedTexture)));
     const auto committedDesc = committed->GetDesc();
     const UINT64 committedBytes = device.GetResourceAllocationInfo(0u, 1u, &committedDesc).SizeInBytes;
     CHECK(committedBytes == allocation.SizeInBytes);
@@ -6023,6 +6024,8 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     budget->RecordSrvTextureAlloc(committedBytes);
     const auto mixed = budget->SnapshotPhysicalAccount();
     CHECK(mixed.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == span + committedBytes);
+    CHECK(mixed.TotalBytes(PhysicalMemoryPlace::Card) == placedAccount.streamedHeapTotalBytes + committedBytes);
+    CHECK(budget->LiveSrvTextureBytes() == span + committedBytes);
     CHECK(mixed.streamedHeapTakenBytes == span &&
           mixed.streamedHeapFreeBytes == placedAccount.streamedHeapFreeBytes);
 
@@ -6043,24 +6046,30 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     budget->RegisterReclaimCallback(nullptr, nullptr);
     budget->SetKeptCacheBytes(0ull);
 
-    auto retainedNative = placed;
+    auto retainedPlaced = placed;
+    auto retainedCommitted = committed;
     budget->RecordSrvTextureFree(span);
+    budget->RecordSrvTextureFree(committedBytes);
     ScarlettVramBudget::SetPrimaryInstance(changedPrimary);
     placed.Reset();
+    committed.Reset();
     const auto pinned = budget->SnapshotPhysicalAccount();
+    CHECK(budget->LiveSrvTextureBytes() == 0ull);
+    CHECK(pinned.TotalBytes(PhysicalMemoryPlace::Card) == mixed.TotalBytes(PhysicalMemoryPlace::Card));
     CHECK(pinned.streamedHeapTakenBytes == span && pinned.streamedHeapFreeBytes == mixed.streamedHeapFreeBytes);
-    retainedNative.Reset();
+    CHECK(changedPrimary->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
+    retainedPlaced.Reset();
     const auto spare = budget->SnapshotPhysicalAccount();
     CHECK(spare.streamedHeapTakenBytes == 0ull && spare.streamedHeapFreeBytes == spare.streamedHeapTotalBytes);
     CHECK(spare.streamedHeapFreeBytes == placedAccount.streamedHeapTotalBytes);
-    CHECK(changedPrimary->SnapshotPhysicalAccount().streamedHeapTakenBytes == 0ull);
-    committed.Reset();
-    budget->RecordSrvTextureFree(committedBytes);
+    CHECK(spare.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) == committedBytes);
+    retainedCommitted.Reset();
+    CHECK(budget->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) == spare.streamedHeapTotalBytes);
     pool.TrimEmptySpares(&device);
     CHECK(budget->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) == 0ull);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
     std::printf("[H04a] placed=%llu, independent committed=%llu, free=%llu; "
-                "threshold callback 0->1, final native release recovered span\n",
+                "threshold callback 0->1, final native releases recovered span and committed bytes\n",
                 span, committedBytes, mixed.streamedHeapFreeBytes);
 
     // The process pool can lose its active entry while this native resource
@@ -6214,8 +6223,9 @@ bool RunPlacedHeapGrowthRefreshOracle(ID3D12Device& device) {
           afterCommitted.streamedHeapFreeBytes == beforeCommitted.streamedHeapFreeBytes);
     budget->RecordSrvTextureAlloc(committedBytes);
     const auto logicalOnly = budget->SnapshotPhysicalAccount();
+    CHECK(logicalOnly.logicalSrvTextureBytes == beforeCommitted.logicalSrvTextureBytes + committedBytes);
     CHECK(logicalOnly.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) ==
-              beforeCommitted.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) + committedBytes &&
+              beforeCommitted.PoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card) &&
           logicalOnly.streamedHeapTakenBytes == beforeCommitted.streamedHeapTakenBytes &&
           logicalOnly.streamedHeapFreeBytes == beforeCommitted.streamedHeapFreeBytes);
 

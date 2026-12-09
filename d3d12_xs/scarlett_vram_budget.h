@@ -165,7 +165,7 @@ public:
         UINT64 liveUmaL1Bytes = 0ull;
         UINT64 liveUmaL0Bytes = 0ull;
         UINT64 liveLazyDeferredUmaBytes = 0ull;
-        UINT64 liveSrvTexL1Bytes = 0ull;
+        UINT64 liveSrvTexL1Bytes = 0ull; // Logical SRV cache bytes across native heap locations.
         UINT64 liveInternalL1Bytes = 0ull;
         UINT64 livePooledGpuUploadBytes = 0ull;
         UINT64 liveGeometryCardBytes = 0ull;
@@ -263,9 +263,8 @@ public:
         PhysicalMemoryPlace place,
         UINT64 knownBytes = 0ull,
         PhysicalBackingConsumer consumer = PhysicalBackingConsumer::Unspecified) const noexcept;
-    // Tags a whole physical placed-texture ID3D12Heap backing allocation (COM
-    // lease on streamedHeapTotal_). Distinct from logical RecordSrvTextureAlloc/Free;
-    // PhysicalMemoryAccount::Snapshot() reconciles the two scopes with zero double-count.
+    // Charges the whole placed-texture parent heap to its native COM lease.
+    // Snapshot attributes its occupied spans and unused capacity separately.
     HRESULT TagStreamedSubHeap(
         ID3D12Heap* heap,
         UINT64 knownBytes = 0ull,
@@ -336,16 +335,13 @@ public:
     bool IsNonLocalUnderPressure(UINT64 upcomingL0Bytes = 0ull) const;
     SmoothColdTrimPlan ComputeSmoothColdTrimPlan() const;
 
-    // Pool-accounting adapters wired into PhysicalMemoryAccount.
-    // For committed resources/whole heaps, do not call both Tag* and Record* for
-    // the same allocation. Exception (H04): TagStreamedSubHeap tags whole physical
-    // placed-texture heaps (streamedHeapTotal_), while RecordSrvTextureAlloc/Free
-    // tracks logical unique resident SRV texture bytes (Pool::Streamed/Card);
-    // PhysicalMemoryAccount::Snapshot() reconciles them without double-counting.
+    // Pool-accounting adapters wired into PhysicalMemoryAccount. Charge a native
+    // allocation through either its lease or its physical Record* callbacks.
     void RecordUmaAlloc(UINT64 bytes, bool isL1) noexcept;
     void RecordUmaFree(UINT64 bytes, bool isL1) noexcept;
     void RecordLazyUmaAlloc(uint64_t bytes) noexcept;
     void RecordLazyUmaFree(uint64_t bytes) noexcept;
+    // Logical unique hosted SRV usage for the resolver cache cap.
     void RecordSrvTextureAlloc(uint64_t bytes) noexcept;
     void RecordSrvTextureFree(uint64_t bytes) noexcept;
     void RecordInternalL1Alloc(uint64_t bytes) noexcept;
@@ -598,7 +594,7 @@ private:
     mutable bool dxgiLocalBudgetKnown_ = false;
     mutable UINT64 dxgiLocalBudgetBytes_ = 0ull;
     mutable UINT64 dxgiLocalUsageBytes_ = 0ull;
-    mutable UINT64 liveSrvAtLocalPollBytes_ = 0ull;
+    mutable UINT64 localStreamedAtPollBytes_ = 0ull;
     mutable bool dxgiNonLocalBudgetKnown_ = false;
     mutable UINT64 dxgiNonLocalBudgetBytes_ = 0ull;
     mutable UINT64 dxgiNonLocalUsageBytes_ = 0ull;

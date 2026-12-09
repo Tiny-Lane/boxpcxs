@@ -1002,6 +1002,11 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreatePlaceholderTexture(
         static_cast<UINT16>(slices), 1, createFmt, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
         isDepthTypeless ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE};
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    std::shared_ptr<ScarlettVramBudget> budget;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        budget = vramBudget_;
+    }
     Microsoft::WRL::ComPtr<ID3D12Resource> tex;
     HRESULT hr = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
         D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(tex.GetAddressOf()));
@@ -1012,6 +1017,12 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreatePlaceholderTexture(
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(tex.GetAddressOf()));
     }
     if (FAILED(hr) || !tex) return FAILED(hr) ? hr : E_FAIL;
+    if (budget) {
+        // Fallback textures use native storage but are outside the hosted SRV cache.
+        (void)PhysicalAllocationLeaseTag::TagCommittedResource(
+            budget->Account(), device_.Get(), tex.Get(), heap,
+            PhysicalMemoryPool::Streamed, 0ull, PhysicalBackingConsumer::StreamedTexture);
+    }
     (void)srv_backing::UploadNeutralGrayTextureMips(
         this, device_.Get(), tex.Get(), desc, 0u, desc.MipLevels, actualFmt);
     const PlaceholderKey finalKey{static_cast<UINT>(dim), static_cast<UINT>(createFmt), slices};
