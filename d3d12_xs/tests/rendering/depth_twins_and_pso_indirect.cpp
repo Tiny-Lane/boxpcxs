@@ -2232,10 +2232,6 @@ void RegisterDepthTwinsAndPsoIndirectCases(std::vector<pc_compat::test_runner::C
         "D24_UNORM_S8_UINT compute-queue rejection telemetry and divergent-plane depth+stencil preservation",
         []() { return RunDepthTwinD24S8PlanesAndComputeReject(); }));
     cases.push_back(MakeCaseSpec(
-        "depth-twin-pipeline-statistics-guard", "rendering", "depth-twins,queries", kDepGpu, true, true, false,
-        "D24S8 seed and copy-back guard plus native pipeline statistics controls",
-        []() { return RunDepthTwinPipelineStatisticsGuard(); }));
-    cases.push_back(MakeCaseSpec(
         "depth-twin-pipeline-statistics-isolation", "diagnostics", "", kDepGpu, false, true, true,
         "Opt-in oracle for D24S8 internal seed/pack/draw exclusion from title pipeline statistics",
         []() { return RunDepthTwinPipelineStatisticsIsolation(); }));
@@ -2256,6 +2252,16 @@ void RegisterC03P05BarriersStateCases(std::vector<pc_compat::test_runner::CaseSp
     for (size_t i = startIdx; i < cases.size(); ++i) {
         cases[i].mandatory = true;
     }
+}
+
+void RegisterDepthTwinPipelineStatisticsGuardCase(std::vector<pc_compat::test_runner::CaseSpec>& cases)
+{
+    using pc_compat::test_runner::kDepGpu;
+
+    cases.push_back(MakeCaseSpec(
+        "depth-twin-pipeline-statistics-guard", "rendering", "depth-twins,queries", kDepGpu, true, true, false,
+        "D24S8 seed and copy-back guard plus native pipeline statistics controls",
+        []() { return RunDepthTwinPipelineStatisticsGuard(); }));
 }
 
 } // namespace pc_compat::uma_coherency_test

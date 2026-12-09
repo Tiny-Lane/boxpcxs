@@ -382,5 +382,9 @@ void RegisterDepthTwinsAndPsoIndirectCases(std::vector<pc_compat::test_runner::C
 void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner::CaseSpec>& cases);
 void RegisterProjectedAndAliasCoherencyCases(std::vector<pc_compat::test_runner::CaseSpec>& cases);
 void RegisterC03P05BarriersStateCases(std::vector<pc_compat::test_runner::CaseSpec>& cases);
+// DebugGpuContext (Debug Layer) cases must register last: once the Debug
+// Layer is enabled, later hardware device creation in this process can fail
+// after RO-guard fault-injection fixtures have run (0x887A0007, WARP fallback).
+void RegisterDepthTwinPipelineStatisticsGuardCase(std::vector<pc_compat::test_runner::CaseSpec>& cases);
 
 } // namespace pc_compat::uma_coherency_test

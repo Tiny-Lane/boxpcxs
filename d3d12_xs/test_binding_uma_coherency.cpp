@@ -51,6 +51,9 @@ int main(int argc, char** argv)
     RegisterProjectedAndAliasCoherencyCases(cases);
     // Registered last because the C03/P05 GPU oracles enable the D3D12 Debug Layer.
     RegisterC03P05BarriersStateCases(cases);
+    // Same DebugGpuContext constraint: the statistics guard enables the Debug
+    // Layer, after which hardware creation can fail in this process.
+    RegisterDepthTwinPipelineStatisticsGuardCase(cases);
 
     cases.push_back(CaseSpec{
         pc_compat::tests::kDepthPreSyncCase, "rendering", "depth-twins,compute", kDepGpu, true, true, false,
