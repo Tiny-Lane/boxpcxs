@@ -12,6 +12,7 @@
 #include "memory/scarlett_writable_buffer_use.h"
 #include "memory/scarlett_write_watch_journal.h"
 #include "memory/scarlett_sparse_buffer_pool.h"
+#include "scarlett_resource_format_policy.h"
 #include "srv_backing/srv_backing_layout.h"
 #include "srv_backing/srv_backing_uma_texture.h"
 #include "srv_backing/srv_backing_xcrdapi_notify.h"
@@ -4064,6 +4065,18 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
         alignas(256) std::array<std::byte, 512u> titleKeys{};
         const UINT64 blasTitle = reinterpret_cast<UINT64>(titleKeys.data());
         const UINT64 tlasTitle = blasTitle + 256u;
+        // Register the title key through the normal non-XMem path. The
+        // existing build and readback still use the manager's real host TLAS.
+        const auto ownerDesc = BufferDesc(256ull, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        ComPtr<ID3D12Resource> titleOwner;
+        CHECK(SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, ownerDesc, titleOwner)));
+        auto scarlettOwnerDesc = ownerDesc;
+        scarlettOwnerDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            static_cast<UINT>(ownerDesc.Flags) | pc_compat::kScarlettResourceFlagRaytracingAccelerationStructure);
+        auto titleRegistration = fixture.registry->Register(
+            tlasTitle, ownerDesc.Width, titleOwner.Get(), &scarlettOwnerDesc);
+        CHECK(titleRegistration.Valid());
 
         auto submit = [](Recording& r, Queue& q, UINT64& value) {
             bool executed = false;
@@ -4186,7 +4199,24 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
         CHECK(SUCCEEDED(gate.fence->Signal(1ull)) && wait(reader, delayedPoint) &&
               firstBlasPointer(rb.Get(), observed) && observed == pA &&
               hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes == oneSlice);
+
+        // At the same title VA, recreating a registration must not extend
+        // the old TLAS lookup's lifetime. Only inspect host owner metadata.
+        const auto beforeOwnerSwap = hwrt::SnapshotHwRtTelemetry().memory;
+        CHECK(beforeOwnerSwap.ownersSampled && beforeOwnerSwap.activeAsEntries >= 2ull);
+        hwrt::NotifyHwRtFramePresented(128ull);
+        CHECK(hwrt::SnapshotHwRtTelemetry().memory.activeAsEntries == beforeOwnerSwap.activeAsEntries);
+        const auto oldToken = titleRegistration.Token();
+        static_cast<void>(titleRegistration.Reset());
+        titleRegistration = fixture.registry->Register(
+            tlasTitle, ownerDesc.Width, titleOwner.Get(), &scarlettOwnerDesc);
+        CHECK(titleRegistration.Valid() && titleRegistration.Token() != oldToken);
+        hwrt::NotifyHwRtFramePresented(192ull);
+        const auto afterOwnerSwap = hwrt::SnapshotHwRtTelemetry().memory;
+        CHECK(afterOwnerSwap.ownersSampled &&
+              afterOwnerSwap.activeAsEntries + 1ull == beforeOwnerSwap.activeAsEntries);
         CHECK(build(3u, bytesC) && serializeNow(bytesC, pC) && pC == pA);
+        std::puts("PASS: HWRT registered TLAS survived live ownership and retired on a new owner generation");
         std::puts("PASS: delayed TLAS retained its original serialized BLAS VA and slab bytes through the fence; exact slice reused afterward");
 
         // The preceding valid work created one BLAS and TLAS and has completed.

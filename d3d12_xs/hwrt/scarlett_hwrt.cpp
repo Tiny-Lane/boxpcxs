@@ -6,6 +6,8 @@
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../memory/scarlett_sparse_buffer_pool.h"
 #include "../memory/scarlett_writable_buffer_use.h"
+#include "../scarlett_resource_format_policy.h"
+#include "../scarlett_resource_registry.h"
 #include "../scarlett_vram_budget.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_upload_memory.h"
@@ -1176,6 +1178,73 @@ struct HostAsEntry final : Microsoft::WRL::RuntimeClass<
     }
 };
 
+constexpr bool ShouldRetireTlasTitleBinding(
+    bool hasToken, bool tokenCurrent, bool advancedActiveFrame,
+    uint64_t activeFrame, uint64_t lastTouched) noexcept
+{
+    if (hasToken) return !tokenCurrent;
+    return advancedActiveFrame && activeFrame >= lastTouched &&
+        activeFrame - lastTouched >= kTlasStaleEvictFrames;
+}
+
+// The tracked owner lifetime overrides age; the fallback retains its original
+// active-frame threshold and ignores present-only ticks or a younger clock.
+static_assert(!ShouldRetireTlasTitleBinding(true, true, true, kTlasStaleEvictFrames + 10, 10));
+static_assert(ShouldRetireTlasTitleBinding(true, false, false, 10, 10));
+static_assert(!ShouldRetireTlasTitleBinding(false, false, true, kTlasStaleEvictFrames + 9, 10));
+static_assert(ShouldRetireTlasTitleBinding(false, false, true, kTlasStaleEvictFrames + 10, 10));
+static_assert(!ShouldRetireTlasTitleBinding(false, false, false, kTlasStaleEvictFrames + 10, 10));
+static_assert(!ShouldRetireTlasTitleBinding(false, false, true, 9, 10));
+
+struct TlasTitleBinding {
+    std::weak_ptr<ScarlettResourceAddressRegistry> registry;
+    uint64_t base = 0ull;
+    uint64_t token = 0ull;
+
+    // Track only a declared RTAS allocation at its exact registered base. A
+    // containing buffer alone does not reveal the lifetime of a title suballocation.
+    static TlasTitleBinding Capture(
+        const std::shared_ptr<ScarlettResourceAddressRegistry>& ownerRegistry, uint64_t va) noexcept
+    {
+        ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        if (!ownerRegistry || !ownerRegistry->TryPeekAnyMetadata(
+                va, meta, D3D12_RESOURCE_DIMENSION_BUFFER) ||
+            !meta.exactBase || meta.baseAddress != va || !meta.token ||
+            meta.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || meta.isProjectedBuffer ||
+            (!meta.hasNative && !meta.hasProxy) ||
+            ((meta.desc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) == 0u &&
+             (static_cast<UINT>(meta.scarlettDesc.Flags) &
+                 pc_compat::kScarlettResourceFlagRaytracingAccelerationStructure) == 0u)) {
+            return {};
+        }
+        return {ownerRegistry, va, meta.token};
+    }
+
+    [[nodiscard]] bool IsCurrent() const noexcept
+    {
+        if (!token) return true; // No registered owner; keep the existing age policy.
+        const auto owner = registry.lock();
+        ScarlettResourceAddressRegistry::SpanMetadata now{};
+        return owner && owner->TryPeekAnyMetadata(
+            base, now, D3D12_RESOURCE_DIMENSION_BUFFER) && now.exactBase && now.token == token;
+    }
+
+    [[nodiscard]] bool ShouldRetire(
+        bool advancedActiveFrame, uint64_t activeFrame, uint64_t lastTouched) const noexcept
+    {
+        const bool hasToken = token != 0ull;
+        return ShouldRetireTlasTitleBinding(
+            hasToken, hasToken && IsCurrent(), advancedActiveFrame, activeFrame, lastTouched);
+    }
+};
+
+struct AsMapBinding {
+    ComPtr<HostAsEntry> version;
+    // This belongs to the key, not the version: a copy fallback can share a
+    // version with another address but the two title bindings retire independently.
+    TlasTitleBinding tlasTitle;
+};
+
 struct DeferredBlasEntry {
     OwnedBuildRequest req;
     bool isRefit = false;
@@ -1622,7 +1691,9 @@ public:
             if (it == asMap_.end() && srcAliasVa != 0ull) {
                 it = asMap_.find(srcAliasVa);
             }
-            if (it != asMap_.end()) srcEntry = it->second;
+            if (it != asMap_.end() && it->second.tlasTitle.IsCurrent()) {
+                srcEntry = it->second.version;
+            }
         }
         if (!srcEntry || !srcEntry->resource || srcEntry->gpuVa == 0ull) {
             return;
@@ -1631,6 +1702,9 @@ public:
         if (destVa == srcVa) {
             return;
         }
+        const auto tlasTitle = srcEntry->isTlas
+            ? TlasTitleBinding::Capture(scList->resourceRegistry, destVa)
+            : TlasTitleBinding{};
 
         // Static non-updatable BLASes can be shared directly or cloned cleanly;
         // allocate a dedicated host copy when COMPACT or updatable.
@@ -1656,7 +1730,7 @@ public:
         } else {
             if (FAILED(CreateTlasBuffer(dev.Get(), srcEntry->sizeBytes, dstRes)) || !dstRes) {
                 std::unique_lock<std::shared_mutex> lock(asMutex_);
-                StoreAsLocked(destVa, srcEntry);
+                StoreAsLocked(destVa, srcEntry, tlasTitle);
                 return;
             }
             dstGpuVa = dstRes->GetGPUVirtualAddress();
@@ -1685,7 +1759,7 @@ public:
         list4->ResourceBarrier(1u, &uavB);
 
         std::unique_lock<std::shared_mutex> lock(asMutex_);
-        StoreAsLocked(destVa, std::move(dstEntry));
+        StoreAsLocked(destVa, std::move(dstEntry), tlasTitle);
         copyCount_.fetch_add(1ull, std::memory_order_relaxed);
     }
     catch (...) {
@@ -1710,17 +1784,19 @@ public:
             if (it == asMap_.end() && aliasTlasVa != 0ull) {
                 it = asMap_.find(aliasTlasVa);
             }
-            if (it != asMap_.end() && it->second && it->second->isTlas &&
-                it->second->resource && it->second->gpuVa != 0ull) {
-                it->second->lastTouchedFrame.store(
-                    hwrtActiveFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-                if (!recording.RetainExternalObject(it->second.Get())) {
-                    tlasResolveFails_.fetch_add(1ull, std::memory_order_relaxed);
-                    return false;
+            if (it != asMap_.end() && it->second.tlasTitle.IsCurrent()) {
+                const auto& version = it->second.version;
+                if (version && version->isTlas && version->resource && version->gpuVa != 0ull) {
+                    version->lastTouchedFrame.store(
+                        hwrtActiveFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                    if (!recording.RetainExternalObject(version.Get())) {
+                        tlasResolveFails_.fetch_add(1ull, std::memory_order_relaxed);
+                        return false;
+                    }
+                    outGpuVa = version->gpuVa;
+                    tlasResolveHits_.fetch_add(1ull, std::memory_order_relaxed);
+                    return true;
                 }
-                outGpuVa = it->second->gpuVa;
-                tlasResolveHits_.fetch_add(1ull, std::memory_order_relaxed);
-                return true;
             }
         }
 
@@ -1734,9 +1810,9 @@ public:
                 uint64_t liveTlasCount = 0ull;
                 {
                     std::shared_lock<std::shared_mutex> asLock(asMutex_);
-                    for (const auto& [k, e] : asMap_) {
+                    for (const auto& [k, binding] : asMap_) {
                         (void)k;
-                        if (e && e->isTlas) ++liveTlasCount;
+                        if (binding.version && binding.version->isTlas) ++liveTlasCount;
                     }
                 }
                 pc_compat::Trace(
@@ -1795,13 +1871,18 @@ public:
         std::vector<ComPtr<HostAsEntry>> toRelease;
         {
             std::unique_lock<std::shared_mutex> lock(asMutex_);
-            // Staleness is a cache eviction policy, never a GPU completion test.
-            if (advancedActiveHwRtFrame) {
+            // Staleness is a fallback only for address-only allocations. A
+            // registered TLAS stays bindable until its actual owner changes.
+            // Periodic ordinary presents reap released registrations even if
+            // the current scene does not build any more acceleration structures.
+            if (advancedActiveHwRtFrame || curFrame % kTlasStaleEvictFrames == 0ull) {
                 for (auto it = asMap_.begin(); it != asMap_.end();) {
-                    const auto& entry = it->second;
-                    if (entry && entry->isTlas && curActiveHwRtFrame >=
-                            entry->lastTouchedFrame.load(std::memory_order_relaxed) + kTlasStaleEvictFrames) {
-                        QueueTlasRecycleLocked(it->second);
+                    auto& binding = it->second;
+                    auto& entry = binding.version;
+                    if (entry && entry->isTlas && binding.tlasTitle.ShouldRetire(
+                            advancedActiveHwRtFrame, curActiveHwRtFrame,
+                            entry->lastTouchedFrame.load(std::memory_order_relaxed))) {
+                        QueueTlasRecycleLocked(entry);
                         it = asMap_.erase(it);
                     } else {
                         ++it;
@@ -1881,17 +1962,18 @@ public:
         {
             std::unique_lock<std::shared_mutex> lock(asMutex_);
             for (auto it = asMap_.begin(); it != asMap_.end();) {
+                auto& version = it->second.version;
                 const bool directHit = inRange(it->first);
-                const bool cachedAliasHit = !directHit && it->second && inRange(it->second->aliasConsoleVa);
+                const bool cachedAliasHit = !directHit && version && inRange(version->aliasConsoleVa);
                 const bool liveAliasHit = !directHit && !cachedAliasHit && inRange(TryAliasConsoleVa(it->first));
                 if (directHit || cachedAliasHit || liveAliasHit) {
-                    if (it->second && !it->second->isTlas) {
+                    if (version && !version->isTlas) {
                         erasedBlas = true;
                     }
                     if (!directHit) {
                         ++aliasEvicts;
                     }
-                    QueueTlasRecycleLocked(it->second);
+                    QueueTlasRecycleLocked(version);
                     it = asMap_.erase(it);
                 } else {
                     ++it;
@@ -2020,22 +2102,30 @@ private:
         return hr;
     }
 
-    void StoreAsLocked(uint64_t consoleVa, ComPtr<HostAsEntry> entry) noexcept
+    void StoreAsLocked(uint64_t consoleVa, ComPtr<HostAsEntry> entry, TlasTitleBinding tlasTitle = {}) noexcept
     {
+        // A title resource may have been replaced while the host build was
+        // being recorded. Never republish that older generation as current.
+        if (!tlasTitle.IsCurrent()) return;
         const bool isBlas = entry && !entry->isTlas;
         auto it = asMap_.find(consoleVa);
-        if (it != asMap_.end() && it->second) {
-            if (it->second.Get() == entry.Get()) return; // In-place refit: VA and slice unchanged.
-            const bool prevWasBlas = !it->second->isTlas;
-            QueueTlasRecycleLocked(it->second);
-            it->second = std::move(entry);
+        if (it != asMap_.end() && it->second.version) {
+            auto& prev = it->second;
+            if (prev.version.Get() == entry.Get()) {
+                // In-place BLAS refit or a TLAS fallback sharing the same host copy.
+                prev.tlasTitle = std::move(tlasTitle);
+                return;
+            }
+            const bool prevWasBlas = !prev.version->isTlas;
+            QueueTlasRecycleLocked(prev.version);
+            prev = AsMapBinding{std::move(entry), std::move(tlasTitle)};
             if (isBlas || prevWasBlas) {
                 blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
             }
             return;
         }
         try {
-            asMap_.emplace(consoleVa, std::move(entry));
+            asMap_.emplace(consoleVa, AsMapBinding{std::move(entry), std::move(tlasTitle)});
             if (isBlas) {
                 blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
             }
@@ -3024,10 +3114,12 @@ private:
             if (it == asMap_.end() && srcAliasVa != 0ull) {
                 it = asMap_.find(srcAliasVa);
             }
-            if (it != asMap_.end() && it->second && !it->second->isTlas &&
-                it->second->allowUpdate && it->second->resource &&
-                it->second->geomCount == static_cast<uint32_t>(hostGeoms.size())) {
-                srcEntry = it->second;
+            if (it != asMap_.end()) {
+                const auto& version = it->second.version;
+                if (version && !version->isTlas && version->allowUpdate && version->resource &&
+                    version->geomCount == static_cast<uint32_t>(hostGeoms.size())) {
+                    srcEntry = version;
+                }
             }
         }
         const bool doRefit = (srcEntry != nullptr);
@@ -3153,6 +3245,7 @@ private:
     try
     {
         if (req.destVa == 0ull) return;
+        const auto tlasTitle = TlasTitleBinding::Capture(scList->resourceRegistry, req.destVa);
 
         // P08: Reuse the compiled GPU remap hash table & pinned BLAS lease snapshot across
         // TLAS builds whenever no BLAS was added/replaced/evicted (avoids per-TLAS XMem alias
@@ -3181,7 +3274,8 @@ private:
                 liveBlases.reserve(asMap_.size());
                 aliasBlases.reserve(asMap_.size());
                 pins.reserve(asMap_.size());
-                for (const auto& [va, entry] : asMap_) {
+                for (const auto& [va, binding] : asMap_) {
+                    const auto& entry = binding.version;
                     if (entry && !entry->isTlas && entry->asLease && entry->gpuVa != 0ull) {
                         liveBlases.emplace_back(va, entry->gpuVa);
                         if (entry->aliasConsoleVa != 0ull) {
@@ -3396,7 +3490,7 @@ private:
 
         {
             std::unique_lock<std::shared_mutex> lock(asMutex_);
-            StoreAsLocked(req.destVa, std::move(entry));
+            StoreAsLocked(req.destVa, std::move(entry), tlasTitle);
         }
 
         for (auto& [buf, bucket] : leasedUavBuffers) {
@@ -3444,7 +3538,7 @@ private:
     pc_compat::memory::AsSlabPool asSlabPool_;
 
     mutable std::shared_mutex asMutex_;
-    std::unordered_map<uint64_t, ComPtr<HostAsEntry>> asMap_;
+    std::unordered_map<uint64_t, AsMapBinding> asMap_;
     std::vector<ComPtr<HostAsEntry>> retiredAs_; // TLAS backings awaiting a recycle pass.
     std::atomic<uint64_t> blasMapVersion_{1ull};
 
