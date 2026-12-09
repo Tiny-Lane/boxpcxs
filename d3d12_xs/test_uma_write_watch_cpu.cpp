@@ -1261,6 +1261,144 @@ int TestUmaPageEpochRadixAndStress()
         std::puts("PASS: Phase 8A UmaPageEpochRadix::StampRangeExistingLeavesOnly zero-alloc");
     }
 
+    // Injected leaf-allocation failures: a real nothrow failure at either
+    // EnsureLeaf allocation point must fail closed (global epoch), retain
+    // leaves allocated earlier in the same batch, and succeed on retry once
+    // the injection is closed. Each scenario uses a fresh instance so the
+    // allocation sequence counted by the seam is deterministic.
+    {
+        // StampPagesBatch, fresh scattered page: injected L1 failure.
+        auto failRadixPtr = std::make_unique<Radix>();
+        auto& failRadix = *failRadixPtr;
+        constexpr uint64_t kFailVa = 0x600000000ull;
+        const size_t failBytesBefore = failRadix.EstimatedMemoryBytes();
+        uint64_t failEpoch = 0ull;
+        {
+            const Stamp stamp(failRadix);
+            failEpoch = stamp.Epoch();
+            failRadix.SetInjectedLeafAllocFailureForTest(0);
+            void* const page = reinterpret_cast<void*>(kFailVa + 4096ull);
+            failRadix.StampPagesBatch(&page, 1u, failEpoch);
+        }
+        failRadix.SetInjectedLeafAllocFailureForTest(-1);
+        CHECK(failRadix.GlobalEpoch() == failEpoch);
+        CHECK(failRadix.RangeMaxEpoch(kFailVa + 4096ull, 4096ull) == failEpoch);
+        CHECK(failRadix.EstimatedMemoryBytes() == failBytesBefore);
+
+        uint64_t failRetryEpoch = 0ull;
+        {
+            const Stamp stamp(failRadix);
+            failRetryEpoch = stamp.Epoch();
+            void* const page = reinterpret_cast<void*>(kFailVa + 4096ull);
+            failRadix.StampPagesBatch(&page, 1u, failRetryEpoch);
+        }
+        CHECK(failRetryEpoch > failEpoch);
+        CHECK(failRadix.RangeMaxEpoch(kFailVa + 4096ull, 4096ull) == failRetryEpoch);
+        CHECK(failRadix.GlobalEpoch() == failEpoch);
+    }
+    {
+        // StampPagesBatch across a leaf boundary: allow the L1 and first-leaf
+        // allocations, fail the second leaf's L2 allocation mid-batch.
+        auto crossRadixPtr = std::make_unique<Radix>();
+        auto& crossRadix = *crossRadixPtr;
+        constexpr uint64_t kCrossVa = 0x700000000ull; // leaf aligned
+        constexpr uint64_t kCrossSecondVa = kCrossVa + Radix::kLeafBytes + 4096ull;
+        const size_t crossBytesBefore = crossRadix.EstimatedMemoryBytes();
+        uint64_t crossFailEpoch = 0ull;
+        {
+            const Stamp stamp(crossRadix);
+            crossFailEpoch = stamp.Epoch();
+            crossRadix.SetInjectedLeafAllocFailureForTest(2);
+            void* const pages[] = {
+                reinterpret_cast<void*>(kCrossVa + 4096ull),
+                reinterpret_cast<void*>(kCrossSecondVa),
+            };
+            crossRadix.StampPagesBatch(pages, std::size(pages), crossFailEpoch);
+        }
+        crossRadix.SetInjectedLeafAllocFailureForTest(-1);
+        CHECK(crossRadix.GlobalEpoch() == crossFailEpoch);
+        CHECK(crossRadix.RangeMaxEpoch(kCrossVa + 4096ull, 4096ull) == crossFailEpoch);
+        CHECK(crossRadix.RangeMaxEpoch(kCrossSecondVa, 4096ull) == crossFailEpoch);
+        CHECK(crossRadix.EstimatedMemoryBytes() > crossBytesBefore);
+
+        // The first leaf was retained and the second leaf is still absent:
+        // stamping existing leaves reaches only the first page and does not
+        // bump the global epoch, so the second page still reads the old epoch.
+        uint64_t crossExistingEpoch = 0ull;
+        {
+            const Stamp stamp(crossRadix);
+            crossExistingEpoch = stamp.Epoch();
+            crossRadix.StampRangeExistingLeavesOnly(kCrossVa + 4096ull, 4096ull, crossExistingEpoch);
+        }
+        CHECK(crossExistingEpoch > crossFailEpoch);
+        CHECK(crossRadix.GlobalEpoch() == crossFailEpoch);
+        CHECK(crossRadix.RangeMaxEpoch(kCrossVa + 4096ull, 4096ull) == crossExistingEpoch);
+        CHECK(crossRadix.RangeMaxEpoch(kCrossSecondVa, 4096ull) == crossFailEpoch);
+
+        uint64_t crossRetryEpoch = 0ull;
+        {
+            const Stamp stamp(crossRadix);
+            crossRetryEpoch = stamp.Epoch();
+            void* const page = reinterpret_cast<void*>(kCrossSecondVa);
+            crossRadix.StampPagesBatch(&page, 1u, crossRetryEpoch);
+        }
+        CHECK(crossRetryEpoch > crossExistingEpoch);
+        CHECK(crossRadix.RangeMaxEpoch(kCrossSecondVa, 4096ull) == crossRetryEpoch);
+        CHECK(crossRadix.RangeMaxEpoch(kCrossVa + 4096ull, 4096ull) == crossExistingEpoch);
+        CHECK(crossRadix.GlobalEpoch() == crossFailEpoch);
+    }
+    {
+        // EnsureRangeAllocated over three leaves: allow the L1 and first-leaf
+        // allocations, fail the middle leaf, and retain the last leaf.
+        auto bulkRadixPtr = std::make_unique<Radix>();
+        auto& bulkRadix = *bulkRadixPtr;
+        constexpr uint64_t kBulkVa = 0x800000000ull; // leaf aligned
+        constexpr uint64_t kBulkBytes = Radix::kLeafBytes * 3ull;
+        const size_t bulkBytesBefore = bulkRadix.EstimatedMemoryBytes();
+        bulkRadix.SetInjectedLeafAllocFailureForTest(2);
+        CHECK(!bulkRadix.EnsureRangeAllocated(kBulkVa, kBulkBytes));
+        bulkRadix.SetInjectedLeafAllocFailureForTest(-1);
+        CHECK(bulkRadix.EstimatedMemoryBytes() > bulkBytesBefore);
+        CHECK(bulkRadix.GlobalEpoch() == 0ull);
+
+        uint64_t bulkPartialEpoch = 0ull;
+        {
+            const Stamp stamp(bulkRadix);
+            bulkPartialEpoch = stamp.Epoch();
+            bulkRadix.StampRangeExistingLeavesOnly(kBulkVa, kBulkBytes, bulkPartialEpoch);
+        }
+        CHECK(bulkRadix.GlobalEpoch() == 0ull);
+        CHECK(bulkRadix.RangeMaxEpoch(kBulkVa + 4096ull, 4096ull) == bulkPartialEpoch);
+        CHECK(bulkRadix.RangeMaxEpoch(kBulkVa + Radix::kLeafBytes, 4096ull) == 0ull);
+        CHECK(bulkRadix.RangeMaxEpoch(kBulkVa + Radix::kLeafBytes * 2ull, 4096ull) == bulkPartialEpoch);
+
+        // The missing middle leaf fails closed through the global epoch.
+        uint64_t bulkMissingEpoch = 0ull;
+        {
+            const Stamp stamp(bulkRadix);
+            bulkMissingEpoch = stamp.Epoch();
+            bulkRadix.StampRangeNoAlloc(kBulkVa + Radix::kLeafBytes, 4096ull, bulkMissingEpoch);
+        }
+        CHECK(bulkMissingEpoch > bulkPartialEpoch);
+        CHECK(bulkRadix.GlobalEpoch() == bulkMissingEpoch);
+        CHECK(bulkRadix.RangeMaxEpoch(kBulkVa + Radix::kLeafBytes, 4096ull) == bulkMissingEpoch);
+
+        // Retry after closing the injection allocates the missing leaf, and
+        // the wait-free stamp then covers the whole range without a global bump.
+        CHECK(bulkRadix.EnsureRangeAllocated(kBulkVa, kBulkBytes));
+        uint64_t bulkRetryEpoch = 0ull;
+        {
+            const Stamp stamp(bulkRadix);
+            bulkRetryEpoch = stamp.Epoch();
+            bulkRadix.StampRangeNoAlloc(kBulkVa, kBulkBytes, bulkRetryEpoch);
+        }
+        CHECK(bulkRetryEpoch > bulkMissingEpoch);
+        CHECK(bulkRadix.GlobalEpoch() == bulkMissingEpoch);
+        CHECK(bulkRadix.RangeMaxEpoch(kBulkVa + Radix::kLeafBytes, 4096ull) == bulkRetryEpoch);
+        CHECK(bulkRadix.RangeMaxEpoch(kBulkVa, kBulkBytes) == bulkRetryEpoch);
+    }
+    std::puts("PASS: UmaPageEpochRadix injected L1/L2 allocation failures fail closed and retry");
+
     // >47-bit overflow stamps fail closed on overflow queries without crashing.
     {
         const Stamp stamp(radix);

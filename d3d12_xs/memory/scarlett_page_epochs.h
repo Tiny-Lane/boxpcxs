@@ -89,6 +89,17 @@ public:
         return globalEpoch_.load(std::memory_order_acquire);
     }
 
+    // Test-only fault injection for the EnsureLeaf allocation points. Disabled
+    // by default (-1), so production allocation attempts only pay the relaxed
+    // atomic load in ConsumeInjectedLeafAllocFailure(). Set to N >= 0 to let
+    // N further L1/L2 allocations succeed and then fail the next allocation
+    // exactly once; set to -1 to disable. A slot is consumed only where
+    // EnsureLeaf actually allocates, matching a real nothrow failure there.
+    void SetInjectedLeafAllocFailureForTest(int64_t successesBeforeFailure) noexcept
+    {
+        injectedLeafAllocSuccessesRemaining_.store(successesBeforeFailure, std::memory_order_release);
+    }
+
     // RAII guard for linearizable epoch advancement + stamping:
     // increments inFlightStamps_ BEFORE advancing epoch_ and decrements it AFTER
     // all page/range stamps for this epoch complete, allowing readers to snapshot a
@@ -491,11 +502,30 @@ private:
         return l1->mid[l1Idx].load(std::memory_order_acquire);
     }
 
+    // Consumes one injected-failure slot for the test seam above. Returns
+    // true exactly once per arm, at the allocation that must fail; false
+    // when disabled or while successesBeforeFailure has not been exhausted.
+    bool ConsumeInjectedLeafAllocFailure() noexcept
+    {
+        int64_t remaining = injectedLeafAllocSuccessesRemaining_.load(std::memory_order_relaxed);
+        while (remaining >= 0) {
+            const int64_t next = remaining == 0 ? -1 : remaining - 1;
+            if (injectedLeafAllocSuccessesRemaining_.compare_exchange_weak(
+                    remaining, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return remaining == 0;
+            }
+        }
+        return false;
+    }
+
     [[nodiscard]] L2Leaf* EnsureLeaf(uint64_t page4k) noexcept
     {
         const size_t l0Idx = static_cast<size_t>((page4k >> (kL2Bits + kL1Bits)) & (kL0Entries - 1u));
         L1Node* l1 = root_[l0Idx].load(std::memory_order_acquire);
         if (!l1) {
+            if (ConsumeInjectedLeafAllocFailure()) {
+                return nullptr;
+            }
             L1Node* fresh = new (std::nothrow) L1Node();
             if (!fresh) {
                 return nullptr;
@@ -513,6 +543,9 @@ private:
         const size_t l1Idx = static_cast<size_t>((page4k >> kL2Bits) & (kL1Entries - 1u));
         L2Leaf* leaf = l1->mid[l1Idx].load(std::memory_order_acquire);
         if (!leaf) {
+            if (ConsumeInjectedLeafAllocFailure()) {
+                return nullptr;
+            }
             L2Leaf* fresh = new (std::nothrow) L2Leaf();
             if (!fresh) {
                 return nullptr;
@@ -535,6 +568,8 @@ private:
     std::atomic<uint64_t> globalEpoch_{0ull};
     std::atomic<uint64_t> overflowEpoch_{0ull};
     std::atomic<size_t> allocatedBytes_{0u};
+    // Test-only EnsureLeaf fault seam; -1 (disabled) is the production state.
+    std::atomic<int64_t> injectedLeafAllocSuccessesRemaining_{-1};
     std::array<std::atomic<L1Node*>, kL0Entries> root_{};
 };
 
