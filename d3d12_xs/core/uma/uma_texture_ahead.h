@@ -91,7 +91,6 @@ public:
     ID3D12CommandQueue* GetCopyQueue() const noexcept { return queue_.Get(); }
     ID3D12Fence* GetCopyFence() const noexcept { return fence_.Get(); }
     UINT64 GetCompletedFenceValue() const noexcept;
-    UINT64 GetLastSubmittedFenceValue() const noexcept;
 
     // Zero-CPU-stall GPU-side fence wait on a consumer Direct or Compute queue.
     HRESULT QueueGpuWait(

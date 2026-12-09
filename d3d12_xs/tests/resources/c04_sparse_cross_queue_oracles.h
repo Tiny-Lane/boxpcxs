@@ -22,7 +22,7 @@ namespace pc_compat::tests::resources {
 // Real-GPU + CPU oracle for C04 (sparse tile unmap/map/copy chronological ordering,
 // deferred consumer-fence tile unmap, immediate remap GPU consumer-fence wait,
 // multi-slot allocator/list reset saturation, contiguous copy coalescing) and P08
-// (1 MiB Geometry sparse chunk granularity, 2 MiB AsSlabPool / 1 MiB standalone).
+// (2 MiB Geometry sparse chunk granularity, 2 MiB AsSlabPool / 1 MiB standalone).
 inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
     ID3D12Device* existingDevice = nullptr) noexcept
 {
@@ -39,8 +39,8 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
     using pc_compat::uma_upload::ConsumerQueueFencePoint;
     using pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry;
 
-    // 1. P08 compile-time sizing invariants (1 MiB Geometry chunks, 2 MiB AsSlabs / 1 MiB standalone).
-    static_assert(SparseChunkBytesForClass(SparseBufferClass::Geometry) == 1ull * 1024ull * 1024ull);
+    // 1. P08-B compile-time sizing invariants (2 MiB Geometry chunks, 2 MiB AsSlabs / 1 MiB standalone).
+    static_assert(SparseChunkBytesForClass(SparseBufferClass::Geometry) == 2ull * 1024ull * 1024ull);
     static_assert(AsSlabPool::kSlabBytes == 2ull * 1024ull * 1024ull);
     static_assert(AsSlabPool::kStandaloneThresholdBytes == 1ull * 1024ull * 1024ull);
 
@@ -62,6 +62,12 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
     }
 
     auto cleanupMod = [&]() noexcept {
+        if (dev) {
+            if (auto cq = pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(dev)) {
+                static_cast<void>(cq->FlushAndWaitCpu());
+            }
+            static_cast<void>(CardBufferHeapPool::Instance().TrimEmptyHeaps(dev, 0u));
+        }
         ownedDevice.Reset();
         if (d3dMod) {
             ::FreeLibrary(d3dMod);
@@ -74,7 +80,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         return CaseResult::Fail(msg);
     };
 
-    // 2. P08 AsSlabPool (2 MiB slabs / 1 MiB standalone threshold) + 1 MiB SparseBuffer Geometry check.
+    // 2. P08-B AsSlabPool (2 MiB slabs / 1 MiB standalone threshold) + 2 MiB SparseBuffer Geometry check.
     {
         AsSlabPool asPool;
         std::vector<std::shared_ptr<AsSlabPool::Lease>> packed;
@@ -110,16 +116,23 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             dev, 4ull * 1024ull * 1024ull, SparseBufferClass::Geometry,
             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
         if (!geoBuf || !geoBuf->Resource() || !geoBuf->PinRange(0ull, 256ull * 1024ull)) {
-            return fail("P08 SparseBuffer Geometry 1 MiB chunk create/pin failed");
+            return fail("P08-B SparseBuffer Geometry 2 MiB chunk create/pin failed");
         }
         if (!geoBuf->IsHardwareFallback() &&
-            (geoBuf->MappedChunkCount() != 1ull || geoBuf->MappedBytes() != 1ull * 1024ull * 1024ull)) {
+            (geoBuf->MappedChunkCount() != 1ull ||
+             geoBuf->MappedBytes() != 2ull * 1024ull * 1024ull ||
+             !geoBuf->IsRangeFullyMapped(0ull, 256ull * 1024ull) ||
+             geoBuf->IsRangeFullyMapped(2ull * 1024ull * 1024ull, 256ull * 1024ull))) {
             geoBuf->UnpinRange(0ull, 256ull * 1024ull);
-            return fail("P08 SparseBuffer Geometry did not map 1 MiB chunk granularity");
+            return fail("P08-B SparseBuffer Geometry did not map 2 MiB chunk granularity or IsRangeFullyMapped mismatch");
         }
         geoBuf->UnpinRange(0ull, 256ull * 1024ull);
         static_cast<void>(geoBuf->UnmapIdleChunks(::GetTickCount64(), /*forceAllUnpinned=*/true));
         geoBuf.reset();
+        if (auto cq = pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(dev)) {
+            static_cast<void>(cq->FlushAndWaitCpu());
+        }
+        static_cast<void>(CardBufferHeapPool::Instance().TrimEmptyHeaps(dev, 0u));
     }
 
     D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
@@ -260,7 +273,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
     //    Copy(0xCCCCCCCC -> tile 0) followed by Unmap(tile 0 -> NULL). Reading tile 1 MUST see
     //    0xCCCCCCCC (proving Copy ran strictly BEFORE Unmap; the old unmap-first bug dropped the write).
     {
-        auto leaseShared = CardBufferHeapPool::Instance().AllocateTileLease(
+        auto leaseShared = CardBufferHeapPool::Instance().AcquireTiles(
             dev, kTileBytes, CardBufferBudgetPool::Geometry);
         ComPtr<ID3D12Resource> rbTile1;
         if (!leaseShared || !makeReadback(kTileBytes, rbTile1)) {
@@ -305,9 +318,9 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
     // 4. C04 Oracle B: Single-batch multi-phase Map(A) -> Copy1(0xAA) -> Unmap(A) -> Map(B) -> Copy2(0xBB).
     //    Verifies sub-batch CmdSlot splitting (zero Reset() on in-flight allocator) & exact final bytes.
     {
-        auto leaseA = CardBufferHeapPool::Instance().AllocateTileLease(
+        auto leaseA = CardBufferHeapPool::Instance().AcquireTiles(
             dev, kTileBytes, CardBufferBudgetPool::Geometry);
-        auto leaseB = CardBufferHeapPool::Instance().AllocateTileLease(
+        auto leaseB = CardBufferHeapPool::Instance().AcquireTiles(
             dev, kTileBytes, CardBufferBudgetPool::Geometry);
         ComPtr<ID3D12Resource> rbFinal;
         if (!leaseA || !leaseB || !makeReadback(kTileBytes, rbFinal)) {
@@ -387,9 +400,9 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             waitReg.UnregisterConsumerQueueFenceProvider(providerFn);
         };
 
-        auto leaseOld = CardBufferHeapPool::Instance().AllocateTileLease(
+        auto leaseOld = CardBufferHeapPool::Instance().AcquireTiles(
             dev, kTileBytes, CardBufferBudgetPool::Geometry);
-        auto leaseNew = CardBufferHeapPool::Instance().AllocateTileLease(
+        auto leaseNew = CardBufferHeapPool::Instance().AcquireTiles(
             dev, kTileBytes, CardBufferBudgetPool::Geometry);
         ComPtr<ID3D12Resource> rbOld, rbNew;
         if (!leaseOld || !leaseNew || !makeReadback(kTileBytes, rbOld) || !makeReadback(kTileBytes, rbNew)) {
@@ -529,7 +542,7 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
     // 6. C04 Oracle E: Allocator/list Reset saturation across 8 batches (> kCmdSlotCount=4) +
     //    adjacent contiguous CopyBufferRegion coalescing verification.
     {
-        auto leaseSat = CardBufferHeapPool::Instance().AllocateTileLease(
+        auto leaseSat = CardBufferHeapPool::Instance().AcquireTiles(
             dev, kTileBytes, CardBufferBudgetPool::Geometry);
         ComPtr<ID3D12Resource> rbSat;
         if (!leaseSat || !makeReadback(8192ull, rbSat)) {

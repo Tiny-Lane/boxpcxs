@@ -3,6 +3,7 @@
 // and ScarlettCommandList vtable construction.
 
 #include "cmdlist/cmdlist_core_internal.h"
+#include "cmdlist/cmdlist_barriers_state.h"
 #include "gpu_pass_profiler.h"
 #include "../scarlett_present_capture.h"
 #include "../scarlett_command_allocator.h"
@@ -703,11 +704,36 @@ void ScarlettCommandList::RecordFailure(const char* opName, UINT slot, void* cal
     }
 }
 
-class ScarlettCommandListExternalPassNotifier final : public pc_compat::IScarlettExternalPassNotifier {
+class ScarlettCommandListExternalPassNotifier final
+    : public pc_compat::IScarlettExternalPassNotifier
+    , public pc_compat::IScarlettExternalPassResourceScope {
 public:
     explicit ScarlettCommandListExternalPassNotifier(ScarlettCommandList* owner) noexcept
         : owner_(owner)
     {
+    }
+
+    // Restoration records native work and is only valid on a live recording.
+    ~ScarlettCommandListExternalPassNotifier() noexcept = default;
+
+    void DiscardActiveScopeOnReset() noexcept
+    {
+        activeScope_.active = false;
+        activeScope_.resources.clear();
+        activeScope_.owner = nullptr;
+        activeScope_.nativeList = nullptr;
+    }
+
+    HRESULT EndActiveScopeIfAny() noexcept
+    {
+        if (!activeScope_.active) {
+            return S_OK;
+        }
+        const HRESULT hr = cmdlist_barrier_state::EndExternalPassResources(activeScope_);
+        if (FAILED(hr) && owner_) {
+            owner_->RecordFailure("ExternalPassCloseRestore", 0u, nullptr, hr);
+        }
+        return hr;
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) noexcept override
@@ -732,8 +758,9 @@ public:
         }
         PrepareWorkAndMarkDirty(owner_, kDirtyDrawOrIndirect | kDirtyTransfers);
         if (owner_->desktop && !owner_->closed) {
+            // Flush queued barriers without blanket-restoring unrelated tracked textures;
+            // active external pass resources transition strictly via C03 BeginExternalPassResources.
             FlushPendingBarriersIfAny(owner_);
-            owner_->RestoreTextureStates();
         }
     }
 
@@ -742,7 +769,14 @@ public:
         if (!owner_) {
             return;
         }
+        if (activeScope_.active) {
+            const HRESULT endHr = cmdlist_barrier_state::EndExternalPassResources(activeScope_);
+            if (FAILED(endHr)) {
+                owner_->RecordFailure("ExternalPassAfterComputeRestore", 0u, nullptr, endHr);
+            }
+        }
         owner_->externalNativeUnwrapActive = false;
+        cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*owner_);
         owner_->desktopGfxCache.InvalidateAll();
         owner_->computeRecording.InvalidateDesktopPipeline();
         owner_->activeDesktopGraphicsRoot = nullptr;
@@ -797,11 +831,36 @@ public:
                     if (!dev && SUCCEEDED(owner_->desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {
                         dev = devHold.Get();
                     }
-                    if (auto probeLease = pc_compat::ScarlettPassProbeCapture::TryRecordExternalUpscale(
-                            dev, owner_->desktop.Get(), frame, colorIn, outputOut, outputFmt)) {
-                        try {
-                            owner_->gbufferDrawBeforeLeases.push_back(std::move(probeLease));
-                        } catch (...) {
+                    std::array<cmdlist_barrier_state::ExternalPassResourceRequest, 2u> probeReqs{};
+                    UINT probeReqCount = 0u;
+                    if (colorIn) {
+                        probeReqs[probeReqCount++] = {
+                            colorIn, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, false};
+                    }
+                    if (outputOut && outputOut != colorIn) {
+                        probeReqs[probeReqCount++] = {
+                            outputOut, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, false};
+                    }
+                    cmdlist_barrier_state::ExternalPassStateScope probeScope{};
+                    const bool probeBracketed = (probeReqCount > 0u) &&
+                        SUCCEEDED(cmdlist_barrier_state::BeginExternalPassResources(
+                            *owner_,
+                            std::span<const cmdlist_barrier_state::ExternalPassResourceRequest>(
+                                probeReqs.data(), probeReqCount),
+                            probeScope));
+                    if (probeBracketed) {
+                        if (auto probeLease = pc_compat::ScarlettPassProbeCapture::TryRecordExternalUpscale(
+                                dev, owner_->desktop.Get(), frame, colorIn, outputOut, outputFmt)) {
+                            try {
+                                owner_->gbufferDrawBeforeLeases.push_back(std::move(probeLease));
+                            } catch (...) {
+                            }
+                        }
+                        const HRESULT endHr = cmdlist_barrier_state::EndExternalPassResources(probeScope);
+                        if (FAILED(endHr)) {
+                            owner_->RecordFailure("ExternalPassProbeRestore", 0u, nullptr, endHr);
                         }
                     }
                 }
@@ -814,8 +873,80 @@ public:
         return TRUE;
     }
 
+    HRESULT STDMETHODCALLTYPE QueryResourceHostState(
+        ID3D12Resource* resource,
+        UINT subresource,
+        D3D12_RESOURCE_STATES callerDeclaredState,
+        D3D12_RESOURCE_STATES* outHostState) const noexcept override
+    {
+        if (!owner_ || !resource || !outHostState) {
+            return E_INVALIDARG;
+        }
+        const auto q = cmdlist_barrier_state::QueryResourceHostState(
+            *owner_, resource, subresource, callerDeclaredState);
+        *outHostState = q.state;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE BeginExternalPassResources(
+        UINT count,
+        const pc_compat::ExternalPassResourceBinding* bindings) noexcept override
+    {
+        if (!owner_ || !owner_->desktop || owner_->closed) {
+            return E_INVALIDARG;
+        }
+        if (count > 0u && !bindings) {
+            return E_INVALIDARG;
+        }
+        if (activeScope_.active) {
+            const HRESULT prevEndHr = cmdlist_barrier_state::EndExternalPassResources(activeScope_);
+            if (FAILED(prevEndHr)) {
+                owner_->RecordFailure("ExternalPassPriorScopeRestore", 0u, nullptr, prevEndHr);
+                return prevEndHr;
+            }
+        }
+        if (count == 0u) {
+            return S_OK;
+        }
+        std::array<cmdlist_barrier_state::ExternalPassResourceRequest, 16u> stackReqs{};
+        std::vector<cmdlist_barrier_state::ExternalPassResourceRequest> heapReqs;
+        cmdlist_barrier_state::ExternalPassResourceRequest* reqData = stackReqs.data();
+        if (count > stackReqs.size()) {
+            try {
+                heapReqs.resize(count);
+            } catch (...) {
+                return E_OUTOFMEMORY;
+            }
+            reqData = heapReqs.data();
+        }
+        for (UINT i = 0u; i < count; ++i) {
+            reqData[i].resource = bindings[i].resource;
+            reqData[i].subresource = bindings[i].subresource;
+            reqData[i].requiredState = bindings[i].requiredState;
+            reqData[i].callerDeclaredState = bindings[i].callerDeclaredState;
+            reqData[i].isWrite = (bindings[i].isWrite != FALSE);
+        }
+        return cmdlist_barrier_state::BeginExternalPassResources(
+            *owner_,
+            std::span<const cmdlist_barrier_state::ExternalPassResourceRequest>(reqData, count),
+            activeScope_);
+    }
+
+    HRESULT STDMETHODCALLTYPE EndExternalPassResources() noexcept override
+    {
+        if (!activeScope_.active) {
+            return S_OK;
+        }
+        const HRESULT hr = cmdlist_barrier_state::EndExternalPassResources(activeScope_);
+        if (FAILED(hr) && owner_) {
+            owner_->RecordFailure("ExternalPassEndRestore", 0u, nullptr, hr);
+        }
+        return hr;
+    }
+
 private:
     ScarlettCommandList* owner_ = nullptr;
+    cmdlist_barrier_state::ExternalPassStateScope activeScope_{};
 };
 
 void DestroyExternalPassNotifier(pc_compat::IScarlettExternalPassNotifier* notifier) noexcept
@@ -900,14 +1031,15 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID
         self->externalNativeUnwrapActive = true;
         self->externalNativeUsedInRecording = true;
         if (!self->closed) {
+            // Flush queued barriers without blanket-restoring unrelated tracked textures.
             FlushPendingBarriersIfAny(self);
-            self->RestoreTextureStates();
         }
         *out = self->desktop.Get();
         self->desktop->AddRef();
         return S_OK;
     }
-    if (IsEqualIID(iid, pc_compat::kScarlettExternalPassNotifierIid)) {
+    if (IsEqualIID(iid, pc_compat::kScarlettExternalPassNotifierIid) ||
+        IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid)) {
         if (!self) {
             return E_FAIL;
         }
@@ -921,8 +1053,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID
                 return E_OUTOFMEMORY;
             }
         }
+        auto* const concrete =
+            static_cast<ScarlettCommandListExternalPassNotifier*>(self->externalPassNotifier.get());
         AddRef(list);
-        *out = self->externalPassNotifier.get();
+        *out = IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid)
+            ? static_cast<void*>(static_cast<pc_compat::IScarlettExternalPassResourceScope*>(concrete))
+            : static_cast<void*>(static_cast<pc_compat::IScarlettExternalPassNotifier*>(concrete));
         return S_OK;
     }
     const bool supportsIid = self->standardView
@@ -950,6 +1086,8 @@ ULONG STDMETHODCALLTYPE ScarlettCommandList::Release(void* list)
         // Queued packets retain the list and its recording owner. The last
         // reference therefore cannot disappear while a recording is held.
         self->TraceIdentity("release");
+        // An abandoned recording drops its external scope snapshots, never restores them.
+        self->externalPassNotifier.reset();
         if (!self->closed && self->desktop) {
             // Discard only this abandoned recording's CPU copy journal.
             // Close's finalizer can append GPU work and must not run here.
@@ -1037,6 +1175,10 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
     }
     if (side && (side->pendingBarrierCount > 0u || side->pendingRegistered)) {
         FlushPendingBarriersLocked(self, *side);
+    }
+    if (self->externalPassNotifier) {
+        static_cast<ScarlettCommandListExternalPassNotifier*>(
+            self->externalPassNotifier.get())->EndActiveScopeIfAny();
     }
     self->FinalizeTranslatedIndirectScratch(); // Also restores managed textures before Close.
     if (self->gbufferCaptureDraws != 0u) {
@@ -1693,6 +1835,11 @@ HRESULT ResetCommandListWithInitialState(
     self->recordingStatus = S_OK;
     self->SetQuadSampleMask(std::nullopt);
     ++self->recordingGeneration;
+    cmdlist_barrier_state::ResetStatefulResourceTracking(*self);
+    if (self->externalPassNotifier) {
+        static_cast<ScarlettCommandListExternalPassNotifier*>(
+            self->externalPassNotifier.get())->DiscardActiveScopeOnReset();
+    }
     self->recordedJoinedLayouts.clear();
     ClearVectorCapped(self->writableBufferOwnership, 256u);
     ++self->indirectClampBarrierEpoch;
@@ -1798,6 +1945,7 @@ HRESULT ResetCommandListWithInitialState(
     self->activeDesktopGraphicsRoot = nullptr;
     self->desktopGraphicsRootClobbered = false;
     self->desktopGfxCache.InvalidateAll();
+    cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*self);
     if (self->lastStagedIbResource != nullptr) {
         self->ClearStagedIbFastCache();
     }
@@ -1945,6 +2093,7 @@ void STDMETHODCALLTYPE VTableClearState(
     self->activeDesktopGraphicsRoot = nullptr;
     self->desktopGraphicsRootClobbered = false;
     self->desktopGfxCache.InvalidateAll();
+    cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*self);
     if (self->lastStagedIbResource != nullptr) {
         self->ClearStagedIbFastCache();
     }
@@ -2248,6 +2397,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         for (auto& heap : self->boundDescriptorHeaps) heap.directlyIndexed = false;
         self->ResetCachedDesktopInterfaces();
         self->desktopGfxCache.InvalidateAll();
+        cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*self);
         self->ClearStagedIbFastCache();
         prefix->closed = true;
         self->translatedSubmitFence.Reset();

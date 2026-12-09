@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scarlett_writable_buffer_family.h"
+#include <cstdint>
 #include <mutex>
 #include <span>
 #include <vector>
@@ -54,6 +55,16 @@ bool HasJoinedWritableBufferLayouts() noexcept;
 void AppendWritableBufferBackingLayouts(std::span<IUnknown* const> retainedObjects,
     std::vector<mapped_identity::PhysicalLayoutLease>& layouts, bool joinedOnly = false);
 
+enum class ReadbackRejectKind : uint8_t {
+    None = 0u,
+    Token = 1u,
+    Native = 2u,
+    Va = 3u,
+    Pfn = 4u,
+    MappingGen = 5u,
+    Protect = 6u,
+};
+
 struct ReadbackPublicationTargetSnapshot {
     ID3D12Resource* titleBuffer = nullptr;
     ID3D12Resource* expectedNative = nullptr;
@@ -61,16 +72,24 @@ struct ReadbackPublicationTargetSnapshot {
     const void* expectedTitleBacking = nullptr;
     UINT64 capturedMappingGen = 0ull;
     UINT64 capturedPfn = 0ull;
+    UINT64 capturedResolvedCpu = 0ull;
     UINT64 destinationOffset = 0ull;
     UINT64 spanBytes = 0ull;
+    DWORD capturedUmaRangeState = 0u;
     bool hasCapturedPfn = false;
+    bool capturedPrivateNonMapped = false;
+    bool hasLeasedPhysicalLayout = false;
+    // Differential readbacks (compareBeforeOffset != UINT64_MAX) span untouched
+    // neighbor pages that may legitimately be PAGE_READONLY; defer per-page
+    // writability checks to PlacedBufferReadback::Publish() on changed bytes.
+    bool deferReadOnlyCheckToPublish = false;
 };
 
 struct ReadbackPublicationValidationResult {
     bool valid = false;
+    ReadbackRejectKind rejectKind = ReadbackRejectKind::None;
     const char* rejectReason = nullptr;
     UINT64 observedToken = 0ull;
-    UINT64 observedCpuVa = 0ull;
     UINT64 observedMappingGen = 0ull;
     UINT64 observedPfn = 0ull;
     bool roGuardReconciled = false;

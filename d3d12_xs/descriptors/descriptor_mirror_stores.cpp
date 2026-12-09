@@ -1023,22 +1023,6 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ProtectTitleRecord(const Cp
     return true;
 }
 
-size_t ScarlettDescriptorBridge::CpuMirrorRecordStore::SlotCapacity() const noexcept
-{
-    size_t capacity = 0u;
-    for (const auto& shard : shards_) {
-        std::shared_lock lock(shard.lock);
-        capacity += shard.slots.capacity();
-    }
-    return capacity;
-}
-
-size_t ScarlettDescriptorBridge::CpuMirrorRecordSlotCapacity() const noexcept
-{
-    const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
-    return store ? store->SlotCapacity() : 0u;
-}
-
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
     ID3D12Resource* resource, bool allowComDeref, bool* outRemovedPendingRaw, UINT64 projectionToken) noexcept
 {
@@ -2942,15 +2926,17 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
     COPY_STAT(pendingSrvTableCandidates); COPY_STAT(pendingSrvTableReuseHits);
     COPY_STAT(tableMutGenReuseHits); COPY_STAT(shardInvReuseHits);
     COPY_STAT(fastNotBufferSkips); COPY_STAT(touchedHeapSyncSkips); COPY_STAT(bgTexUpgradeDrains);
-    COPY_STAT(fastReuseAttempts); COPY_STAT(fastReuseCbvHits);
+    COPY_STAT(fastReuseAttempts); COPY_STAT(fastReuseCbvHits); COPY_STAT(fastReuseTokenCmpHits);
     COPY_STAT(fastReuseMissNoSrcWay); COPY_STAT(fastReuseMissNotEligible);
     COPY_STAT(fastReuseMissHasTitleCbv); COPY_STAT(fastReuseMissCbvChanged);
-    COPY_STAT(fastReuseMissMutGen); COPY_STAT(fastReuseMissRoUnarmed);
+    COPY_STAT(fastReuseMissMutGen); COPY_STAT(fastReuseMissTokenMismatch);
+    COPY_STAT(fastReuseMissRoUnarmed);
     COPY_STAT(fastReuseMissRoGeom); COPY_STAT(fastReuseMissRoBlockVer);
     COPY_STAT(fastReuseMissRoXmem); COPY_STAT(fastReuseMissRoPageFault);
     COPY_STAT(fastReuseMissEpoch); COPY_STAT(fastReuseMissRangeOrFlags);
     COPY_STAT(fastReuseMissLeaseRetired); COPY_STAT(fastReusePublishRoUnarmed);
     COPY_STAT(fastReusePublishHasTitleCbv); COPY_STAT(fastReuseBackfillUpgrades);
+    COPY_STAT(fastReuseSelfTicks);
     COPY_STAT(bindingPlanHits); COPY_STAT(bindingPlanCbvPatchHits);
     COPY_STAT(bindingPlanMisses); COPY_STAT(bindingPlanPublishes);
     COPY_STAT(accessSummaryBuilt); COPY_STAT(accessSummaryReused);
@@ -2994,8 +2980,8 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 "neutral(init=%u 1d=%u 2d=%u 3d=%u) mirrorScan(pages=%llu skip=%llu loose=%llu dirCbv=%llu) "
                 "mirrorBreak(cbv=%.2fms[%llu/%llu/%llu roSkip=%llu reb=%llu] rebind=%.2fms pend=%.2fms defDrain=%.2fms scan=%.2fms[f=%llu/%llu fd=%llu fdb=%llu] samp=%.2fms roArm=%llu/%llu) "
                 "slots(maxDir=%llu minOvf=%llu maxOvf=%llu dirCnt=%llu ovfCnt=%llu) "
-                "journal(mutGenReuse=%llu cbvHits=%llu shardInvReuse=%llu fastNotBuf=%llu untouchedSkip=%llu bgTex=%llu) "
-                "fastMiss(att=%llu noSrc=%llu notElig=%llu cbv=%llu cbvChg=%llu mut=%llu ro[un=%llu gm=%llu bv=%llu xm=%llu pf=%llu] ep=%llu rng=%llu ret=%llu pub[un=%llu cbv=%llu] bf=%llu) "
+                "journal(mutGenReuse=%llu[tokCmp=%llu] cbvHits=%llu shardInvReuse=%llu fastNotBuf=%llu untouchedSkip=%llu bgTex=%llu) "
+                "fastMiss(att=%llu noSrc=%llu notElig=%llu cbv=%llu cbvChg=%llu mut=%llu tokDiff=%llu ro[un=%llu gm=%llu bv=%llu xm=%llu pf=%llu] ep=%llu rng=%llu ret=%llu pub[un=%llu cbv=%llu] bf=%llu self=%.2fms) "
                 "bplan(hit=%llu cbvPatch=%llu miss=%llu pub=%llu) accSum(built=%llu reused=%llu)\n",
                 ms(cpuMirrorStats_.xrayPopHitLockTicks), ms(cpuMirrorStats_.xrayPopHitPostTicks),
                 ms(cpuMirrorStats_.xrayPopHitPostMarkTicks), ms(cpuMirrorStats_.xrayPopHitPostShdTicks),
@@ -3039,19 +3025,21 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 cnt(cpuMirrorStats_.xrayMirrorRoBlocksSkipped), cnt(cpuMirrorStats_.xrayMirrorRoBlocksVisited),
                 cnt(cpuMirrorStats_.xrayMaxDirectSlot), minOvfOut, cnt(cpuMirrorStats_.xrayMaxOverflowSlot),
                 cnt(cpuMirrorStats_.xrayDirectStageCount), cnt(cpuMirrorStats_.xrayOverflowStageCount),
-                cnt(cpuMirrorStats_.tableMutGenReuseHits), cnt(cpuMirrorStats_.fastReuseCbvHits),
+                cnt(cpuMirrorStats_.tableMutGenReuseHits), cnt(cpuMirrorStats_.fastReuseTokenCmpHits),
+                cnt(cpuMirrorStats_.fastReuseCbvHits),
                 cnt(cpuMirrorStats_.shardInvReuseHits),
                 cnt(cpuMirrorStats_.fastNotBufferSkips), cnt(cpuMirrorStats_.touchedHeapSyncSkips),
                 cnt(cpuMirrorStats_.bgTexUpgradeDrains),
                 cnt(cpuMirrorStats_.fastReuseAttempts), cnt(cpuMirrorStats_.fastReuseMissNoSrcWay),
                 cnt(cpuMirrorStats_.fastReuseMissNotEligible), cnt(cpuMirrorStats_.fastReuseMissHasTitleCbv),
                 cnt(cpuMirrorStats_.fastReuseMissCbvChanged), cnt(cpuMirrorStats_.fastReuseMissMutGen),
+                cnt(cpuMirrorStats_.fastReuseMissTokenMismatch),
                 cnt(cpuMirrorStats_.fastReuseMissRoUnarmed), cnt(cpuMirrorStats_.fastReuseMissRoGeom),
                 cnt(cpuMirrorStats_.fastReuseMissRoBlockVer), cnt(cpuMirrorStats_.fastReuseMissRoXmem),
                 cnt(cpuMirrorStats_.fastReuseMissRoPageFault), cnt(cpuMirrorStats_.fastReuseMissEpoch),
                 cnt(cpuMirrorStats_.fastReuseMissRangeOrFlags), cnt(cpuMirrorStats_.fastReuseMissLeaseRetired),
                 cnt(cpuMirrorStats_.fastReusePublishRoUnarmed), cnt(cpuMirrorStats_.fastReusePublishHasTitleCbv),
-                cnt(cpuMirrorStats_.fastReuseBackfillUpgrades),
+                cnt(cpuMirrorStats_.fastReuseBackfillUpgrades), ms(cpuMirrorStats_.fastReuseSelfTicks),
                 cnt(cpuMirrorStats_.bindingPlanHits), cnt(cpuMirrorStats_.bindingPlanCbvPatchHits),
                 cnt(cpuMirrorStats_.bindingPlanMisses), cnt(cpuMirrorStats_.bindingPlanPublishes),
                 cnt(cpuMirrorStats_.accessSummaryBuilt), cnt(cpuMirrorStats_.accessSummaryReused));
@@ -3075,7 +3063,7 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
         constexpr DWORD kCap = static_cast<DWORD>(std::size(path) - std::size(kP01Suffix));
         const DWORD len = ::GetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", path, kCap);
         if (len > 0u && len < kCap) {
-            char p01Buf[1024]{};
+            char p01Buf[2048]{};
             const size_t n = FormatFastReuseDiagSummary(p01Buf, sizeof(p01Buf));
             if (n > 0u) {
                 std::memcpy(path + len, kP01Suffix, sizeof(kP01Suffix));
@@ -3098,28 +3086,61 @@ size_t ScarlettDescriptorBridge::FormatFastReuseDiagSummary(char* buf, size_t ca
     const auto cnt = [](const std::atomic<UINT64>& c) noexcept -> unsigned long long {
         return static_cast<unsigned long long>(c.load(std::memory_order_relaxed));
     };
+    static const double kInvFreqMs = []() noexcept -> double {
+        LARGE_INTEGER f{};
+        ::QueryPerformanceFrequency(&f);
+        return (f.QuadPart > 0LL) ? (1000.0 / static_cast<double>(f.QuadPart)) : 0.0;
+    }();
+    const unsigned long long hits = cnt(cpuMirrorStats_.tableMutGenReuseHits);
+    const unsigned long long tokCmpHits = cnt(cpuMirrorStats_.fastReuseTokenCmpHits);
+    const unsigned long long cbvHits = cnt(cpuMirrorStats_.fastReuseCbvHits);
+    const unsigned long long attempts = cnt(cpuMirrorStats_.fastReuseAttempts);
+    const unsigned long long noSrc = cnt(cpuMirrorStats_.fastReuseMissNoSrcWay);
+    const unsigned long long notElig = cnt(cpuMirrorStats_.fastReuseMissNotEligible);
+    const unsigned long long cbvLim = cnt(cpuMirrorStats_.fastReuseMissHasTitleCbv);
+    const unsigned long long cbvChg = cnt(cpuMirrorStats_.fastReuseMissCbvChanged);
+    const unsigned long long mutGen = cnt(cpuMirrorStats_.fastReuseMissMutGen);
+    const unsigned long long tokDiff = cnt(cpuMirrorStats_.fastReuseMissTokenMismatch);
+    const unsigned long long roUn = cnt(cpuMirrorStats_.fastReuseMissRoUnarmed);
+    const unsigned long long roGeom = cnt(cpuMirrorStats_.fastReuseMissRoGeom);
+    const unsigned long long roBlkVer = cnt(cpuMirrorStats_.fastReuseMissRoBlockVer);
+    const unsigned long long roXmem = cnt(cpuMirrorStats_.fastReuseMissRoXmem);
+    const unsigned long long roPf = cnt(cpuMirrorStats_.fastReuseMissRoPageFault);
+    const unsigned long long ep = cnt(cpuMirrorStats_.fastReuseMissEpoch);
+    const unsigned long long rng = cnt(cpuMirrorStats_.fastReuseMissRangeOrFlags);
+    const unsigned long long ret = cnt(cpuMirrorStats_.fastReuseMissLeaseRetired);
+    const double selfMs = static_cast<double>(cnt(cpuMirrorStats_.fastReuseSelfTicks)) * kInvFreqMs;
+    const double scale1k = (attempts > 0ull) ? (1000.0 / static_cast<double>(attempts)) : 0.0;
+    const double usPer1k = (attempts > 0ull) ? (selfMs * 1000.0 * scale1k) : 0.0;
+    const unsigned long long roTot = roUn + roGeom + roBlkVer + roXmem + roPf;
     const int n = std::snprintf(buf, cap,
-        "[pc_compat][desc_p01] mutGenReuse=%llu(cbv=%llu) attempts=%llu "
-        "miss(noSrc=%llu notElig=%llu cbvLim=%llu cbvChg=%llu mutGen=%llu "
+        "[pc_compat][desc_p01] mutGenReuse=%llu(tokCmp=%llu cbv=%llu) attempts=%llu self=%.2fms(%.2fus/1k) "
+        "miss(noSrc=%llu notElig=%llu cbvLim=%llu cbvChg=%llu mutGen=%llu tokDiff=%llu "
         "ro[un=%llu geom=%llu blkVer=%llu xmem=%llu pf=%llu] epoch=%llu rng=%llu ret=%llu) "
         "pub(roUn=%llu cbvLim=%llu backfill=%llu) "
         "bplan(hit=%llu cbvPatch=%llu miss=%llu pub=%llu) "
-        "accSum(built=%llu reused=%llu)\n",
-        cnt(cpuMirrorStats_.tableMutGenReuseHits), cnt(cpuMirrorStats_.fastReuseCbvHits),
-        cnt(cpuMirrorStats_.fastReuseAttempts),
-        cnt(cpuMirrorStats_.fastReuseMissNoSrcWay), cnt(cpuMirrorStats_.fastReuseMissNotEligible),
-        cnt(cpuMirrorStats_.fastReuseMissHasTitleCbv), cnt(cpuMirrorStats_.fastReuseMissCbvChanged),
-        cnt(cpuMirrorStats_.fastReuseMissMutGen),
-        cnt(cpuMirrorStats_.fastReuseMissRoUnarmed), cnt(cpuMirrorStats_.fastReuseMissRoGeom),
-        cnt(cpuMirrorStats_.fastReuseMissRoBlockVer), cnt(cpuMirrorStats_.fastReuseMissRoXmem),
-        cnt(cpuMirrorStats_.fastReuseMissRoPageFault),
-        cnt(cpuMirrorStats_.fastReuseMissEpoch), cnt(cpuMirrorStats_.fastReuseMissRangeOrFlags),
-        cnt(cpuMirrorStats_.fastReuseMissLeaseRetired),
+        "accSum(built=%llu reused=%llu)\n"
+        "[pc_compat][desc_p01_per1k] hit=%.1f(tokCmp=%.1f cbv=%.1f) "
+        "noSrc=%.1f notElig=%.1f cbvLim=%.1f cbvChg=%.1f mutGen=%.1f tokDiff=%.1f "
+        "ro=%.1f(un=%.1f geom=%.1f blkVer=%.1f xmem=%.1f pf=%.1f) epoch=%.1f rng=%.1f ret=%.1f selfUs=%.2f\n",
+        hits, tokCmpHits, cbvHits, attempts, selfMs, usPer1k,
+        noSrc, notElig, cbvLim, cbvChg, mutGen, tokDiff,
+        roUn, roGeom, roBlkVer, roXmem, roPf, ep, rng, ret,
         cnt(cpuMirrorStats_.fastReusePublishRoUnarmed), cnt(cpuMirrorStats_.fastReusePublishHasTitleCbv),
         cnt(cpuMirrorStats_.fastReuseBackfillUpgrades),
         cnt(cpuMirrorStats_.bindingPlanHits), cnt(cpuMirrorStats_.bindingPlanCbvPatchHits),
         cnt(cpuMirrorStats_.bindingPlanMisses), cnt(cpuMirrorStats_.bindingPlanPublishes),
-        cnt(cpuMirrorStats_.accessSummaryBuilt), cnt(cpuMirrorStats_.accessSummaryReused));
+        cnt(cpuMirrorStats_.accessSummaryBuilt), cnt(cpuMirrorStats_.accessSummaryReused),
+        static_cast<double>(hits) * scale1k, static_cast<double>(tokCmpHits) * scale1k,
+        static_cast<double>(cbvHits) * scale1k,
+        static_cast<double>(noSrc) * scale1k, static_cast<double>(notElig) * scale1k,
+        static_cast<double>(cbvLim) * scale1k, static_cast<double>(cbvChg) * scale1k,
+        static_cast<double>(mutGen) * scale1k, static_cast<double>(tokDiff) * scale1k,
+        static_cast<double>(roTot) * scale1k, static_cast<double>(roUn) * scale1k,
+        static_cast<double>(roGeom) * scale1k, static_cast<double>(roBlkVer) * scale1k,
+        static_cast<double>(roXmem) * scale1k, static_cast<double>(roPf) * scale1k,
+        static_cast<double>(ep) * scale1k, static_cast<double>(rng) * scale1k,
+        static_cast<double>(ret) * scale1k, usPer1k);
     if (n <= 0) {
         buf[0] = '\0';
         return 0u;
@@ -3589,60 +3610,6 @@ try
 }
 catch (...) {
     return 0u;
-}
-
-bool ScarlettDescriptorBridge::InspectDirectVisibleSlot(
-    ID3D12DescriptorHeap* visibleHeap,
-    UINT slot,
-    DirectSlotInspection& out) const noexcept
-try
-{
-    out = {};
-    if (!visibleHeap) return false;
-    BridgeSharedLockGuard lock(*this);
-    Heap* boundHeap = FindVisibleViewHeap(
-        heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)], visibleHeap);
-    if (!boundHeap || slot >= boundHeap->DirectVisibleCount()) return false;
-    std::unique_lock<std::recursive_mutex> viewLock;
-    if (boundHeap->viewStripes_) {
-        viewLock = std::unique_lock(boundHeap->ViewStripe(slot).mutex);
-    }
-    if (boundHeap->initialized_ && slot < boundHeap->initializedCount_) {
-        out.slotState = boundHeap->initialized_[slot].load(std::memory_order_acquire);
-    }
-    if (slot < boundHeap->slotEncodedStrides_.size()) {
-        out.encodedStride = boundHeap->slotEncodedStrides_[slot].load(std::memory_order_acquire);
-    }
-    if (boundHeap->viewStripes_) {
-        const auto& views = boundHeap->ViewStripe(slot).views;
-        if (const auto it = views.find(slot); it != views.end() && it->second) {
-            out.unordered = it->second->unordered;
-            out.resource = it->second->resource;
-            out.srv = it->second->srv;
-            out.uav = it->second->uav;
-        }
-    }
-    if (boundHeap->mirrorXboxCpu_ && boundHeap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
-        (void)ReadCpuMirrorSlotToken(*boundHeap, slot, out.mirrorToken);
-    }
-    out.pendingRawDirty = boundHeap->IsPendingRawDirty(slot);
-    if (boundHeap->pendingRawStripes_) {
-        std::shared_lock pendingLock(boundHeap->PendingRawStripe(slot).lock);
-        const Heap::PendingRawSlot* const ps = boundHeap->GetPendingRawSlot(slot);
-        out.hasPendingRaw = (ps != nullptr && ps->state != Heap::kPendingStateEmpty);
-    }
-    {
-        std::shared_lock heapLock(boundHeap->heapMutex_);
-        out.hasLazySrv = !boundHeap->lazySrvSlots_.empty() &&
-            boundHeap->lazySrvSlots_.find(slot) != boundHeap->lazySrvSlots_.end();
-        out.hasLazyUav = !boundHeap->lazyUavSlots_.empty() &&
-            boundHeap->lazyUavSlots_.find(slot) != boundHeap->lazyUavSlots_.end();
-    }
-    return true;
-}
-catch (...) {
-    out = {};
-    return false;
 }
 
 UINT ScarlettDescriptorBridge::EnsureGpuRangeMaterialized(UINT64 gpuHandle, UINT count) const noexcept

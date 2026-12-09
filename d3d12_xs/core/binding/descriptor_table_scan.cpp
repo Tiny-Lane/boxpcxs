@@ -186,19 +186,20 @@ UINT RefreshScannedTableUmaBuffers(
     UINT refreshCount,
     const DescriptorTableScan* scan,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
-    const TableResourceAccessSummary* accessSummary) noexcept
+    const TableResourceAccessSummary* accessSummary,
+    const ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
 {
     if (accessSummary != nullptr) {
         UINT syncedCount = 0u;
         if (TryRefreshTableUmaBuffersFromSummary(
-                context, descriptors, accessSummary, refreshCount, &syncedCount)) {
+                context, descriptors, accessSummary, refreshCount, &syncedCount, lease)) {
             return syncedCount;
         }
     }
     PreScannedTableUmaHint hint{};
     const bool hasHint = BuildOptTableUmaHint(scan, refreshCount, preScannedTokens, hint);
     return RefreshTranslatedTableUmaBuffers(
-        context, descriptors, titleHandle, refreshCount, preScannedTokens, hasHint ? &hint : nullptr, nullptr);
+        context, descriptors, titleHandle, refreshCount, preScannedTokens, hasHint ? &hint : nullptr, nullptr, nullptr);
 }
 
 UINT ComputeTableUmaBufferRefreshCount(

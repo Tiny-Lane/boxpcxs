@@ -24,7 +24,6 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -65,26 +64,8 @@ enum class PassKind : uint8_t {
     return out;
 }
 
-inline std::atomic<int>& EnabledOverrideStorage() noexcept
-{
-    // -1 = unset (follow cached startup env), 0 = disabled, 1 = enabled.
-    static std::atomic<int> s_override{-1};
-    return s_override;
-}
-
-inline void SetEnabledOverride(std::optional<bool> enabled) noexcept
-{
-    EnabledOverrideStorage().store(
-        enabled.has_value() ? (*enabled ? 1 : 0) : -1,
-        std::memory_order_release);
-}
-
 [[nodiscard]] inline bool IsEnabled() noexcept
 {
-    const int forced = EnabledOverrideStorage().load(std::memory_order_acquire);
-    if (forced >= 0) {
-        return forced != 0;
-    }
     static const bool s_enabled = []() noexcept -> bool {
         wchar_t val[4]{};
         return ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_GPU_PASS_PROFILE", val, 4u) == 1u &&

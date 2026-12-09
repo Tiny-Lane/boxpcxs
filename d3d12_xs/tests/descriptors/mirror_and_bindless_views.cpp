@@ -108,14 +108,14 @@ int RunSparseMirrorRecordSlots()
             return 1;
         }
     }
-    const size_t capacity = bridge.CpuMirrorRecordSlotCapacity();
+    const size_t capacity = DescriptorBridgeTestAccess::CpuMirrorRecordSlotCapacity(bridge);
     if (capacity < count || capacity > count * 3u) {
         std::printf("FAIL: sparse mirror capacity=%zu for %u records\n", capacity, count);
         return 1;
     }
     bridge.ForgetMirroredResource(buffer.Get(), true, false);
     if (!check(old, false) || !populate() || !check(tokens, true) || !check(old, false) ||
-        bridge.CpuMirrorRecordSlotCapacity() != capacity) {
+        DescriptorBridgeTestAccess::CpuMirrorRecordSlotCapacity(bridge) != capacity) {
         std::puts("FAIL: sparse mirror slot retirement/reuse or stale generation");
         return 1;
     }
@@ -2686,10 +2686,10 @@ int RunDirectBindlessMidClMaterialization()
         std::puts("FAIL: PHASE28 CreateShaderResourceView on lazyBufA failed");
         return 1;
     }
-    Bridge::DirectSlotInspection infoA{};
-    if (!bridge.InspectDirectVisibleSlot(visibleNative, kSlotLazyA, infoA) ||
+    DescriptorBridgeTestAccess::DirectSlotInspection infoA{};
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotLazyA, infoA) ||
         proxyA->IsMaterialized() ||
-        infoA.slotState != Bridge::DirectSlotInspection::kSlotStateLazyPlaceholder ||
+        infoA.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateLazyPlaceholder ||
         !infoA.hasLazySrv || infoA.resource != nullptr ||
         !bridge.HasAnyShaderVisibleDirectWork()) {
         std::printf("FAIL: PHASE28 slot 150 pre-mat state wrong (state=%u lazy=%u res=%p work=%u)\n",
@@ -2713,9 +2713,9 @@ int RunDirectBindlessMidClMaterialization()
     (void)bridge.SyncTouchedMirroredHeapsForSubmission({
         &DeferredMirrorTestDecoder::QueryWatch, &DeferredMirrorTestDecoder::HasWatch,
         kNumSlots, /*allowDeferredUmaTex=*/false});
-    Bridge::DirectSlotInspection infoB{};
-    if (!bridge.InspectDirectVisibleSlot(visibleNative, kSlotRebindB, infoB) ||
-        infoB.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+    DescriptorBridgeTestAccess::DirectSlotInspection infoB{};
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotRebindB, infoB) ||
+        infoB.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
         infoB.resource.Get() != zeroFallbackBuf.Get()) {
         std::printf("FAIL: PHASE28 slot 152 did not bind zero UMA fallback initially (state=%u res=%p)\n",
             static_cast<unsigned>(infoB.slotState), static_cast<void*>(infoB.resource.Get()));
@@ -2820,16 +2820,16 @@ int RunDirectBindlessMidClMaterialization()
         std::printf("FAIL: PHASE28 mid-CL MaterializeDirtyForVisibleHeap upgraded=%u (expected >= 2)\n", upgradedNow);
         return 1;
     }
-    if (!bridge.InspectDirectVisibleSlot(visibleNative, kSlotLazyA, infoA) ||
-        infoA.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotLazyA, infoA) ||
+        infoA.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
         infoA.hasLazySrv || infoA.resource.Get() != nativeBufA) {
         std::printf("FAIL: PHASE28 slot 150 not upgraded to nativeBufA (state=%u lazy=%u res=%p exp=%p)\n",
             static_cast<unsigned>(infoA.slotState), infoA.hasLazySrv ? 1u : 0u,
             static_cast<void*>(infoA.resource.Get()), static_cast<void*>(nativeBufA));
         return 1;
     }
-    if (!bridge.InspectDirectVisibleSlot(visibleNative, kSlotRebindB, infoB) ||
-        infoB.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotRebindB, infoB) ||
+        infoB.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
         infoB.resource.Get() != nativeBufB.Get()) {
         std::printf("FAIL: PHASE28 slot 152 not rebound to nativeBufB (state=%u res=%p exp=%p)\n",
             static_cast<unsigned>(infoB.slotState), static_cast<void*>(infoB.resource.Get()),
@@ -3100,9 +3100,9 @@ int RunBindlessEvictionRevivalAndCbvRestage()
         }
         std::memcpy(&tokens[kSlotDirect], &looseTok, sizeof(looseTok));
         (void)bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/false});
-        Bridge::DirectSlotInspection info{};
-        if (!bridge.InspectDirectVisibleSlot(visibleNative, kSlotDirect, info) ||
-            info.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+        DescriptorBridgeTestAccess::DirectSlotInspection info{};
+        if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotDirect, info) ||
+            info.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
             info.resource.Get() != slab1.Get()) {
             bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
             std::printf("FAIL: PHASE30 Part G initial direct-bindless sync failed (state=%u res=%p)\n",
@@ -3114,8 +3114,8 @@ int RunBindlessEvictionRevivalAndCbvRestage()
         // ComputeEvictedTokenSig + NULL slot + SetEvictedDirectBufSlotHint(kSlotDirect).
         decoderG.activeBuf = slab2.Get();
         bridge.ForgetMirroredResource(slab1.Get(), /*allowComDeref=*/true, /*enqueueRebind=*/false);
-        if (!bridge.InspectDirectVisibleSlot(visibleNative, kSlotDirect, info) ||
-            info.slotState != Bridge::DirectSlotInspection::kSlotStateUninitialized ||
+        if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotDirect, info) ||
+            info.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateUninitialized ||
             info.resource != nullptr) {
             bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
             std::printf("FAIL: PHASE30 Part G eviction did not clear direct slot (state=%u res=%p)\n",
@@ -3128,12 +3128,12 @@ int RunBindlessEvictionRevivalAndCbvRestage()
         // subsequent sync MUST return 0 (hint bit cleared, zero livelock).
         const UINT revived = bridge.SyncTouchedMirroredHeapsForSubmission({
             nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/false});
-        const bool inspectedAfter = bridge.InspectDirectVisibleSlot(visibleNative, kSlotDirect, info);
+        const bool inspectedAfter = DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotDirect, info);
         const UINT steady = bridge.SyncTouchedMirroredHeapsForSubmission({
             nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/false});
         bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
         if (revived == 0u || !inspectedAfter ||
-            info.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+            info.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
             info.resource.Get() != slab2.Get() || steady != 0u) {
             std::printf("FAIL: PHASE30 Part G direct-bindless revival failed "
                 "(revived=%u steady=%u state=%u res=%p exp=%p)\n",
@@ -3234,11 +3234,11 @@ int RunBindlessEvictionRevivalAndCbvRestage()
         bridge.ForgetMirroredResource(bigBuf1.Get(), /*allowComDeref=*/true, /*enqueueRebind=*/false);
         // SyncTouchedMirroredHeapsForSubmission MUST NOT background-revive the >slabBytes evicted upload buffer!
         (void)bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/false});
-        Bridge::DirectSlotInspection info{};
-        const bool inspected = bridge.InspectDirectVisibleSlot(visibleNative, kSlotBig, info);
+        DescriptorBridgeTestAccess::DirectSlotInspection info{};
+        const bool inspected = DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotBig, info);
         bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
         if (callsAfterInit != 1u || decoderM.calls != 1u || !inspected ||
-            info.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+            info.slotState == DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
             std::printf("FAIL: PHASE30 Part M >slabBytes buffer unexpectedly background-revived "
                 "(initCalls=%u calls=%u state=%u)\n",
                 callsAfterInit, decoderM.calls, inspected ? static_cast<unsigned>(info.slotState) : 99u);
@@ -3599,9 +3599,9 @@ int RunNativeViewCountsAndDeferredTexBake()
         bridge.QueryLiveNativeViewCounts(slabB.Get(), dirB, totB);
         bool allBIntact = (dirB == 6u && totB == 8u);
         for (UINT i = 0u; i < 6u && allBIntact; ++i) {
-            Bridge::DirectSlotInspection info{};
-            allBIntact = bridge.InspectDirectVisibleSlot(visibleNative, 100u + i, info) &&
-                info.slotState == Bridge::DirectSlotInspection::kSlotStateNative &&
+            DescriptorBridgeTestAccess::DirectSlotInspection info{};
+            allBIntact = DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, 100u + i, info) &&
+                info.slotState == DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative &&
                 info.resource.Get() == slabB.Get();
         }
         bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
@@ -3789,12 +3789,12 @@ int RunNativeViewCountsAndDeferredTexBake()
         const UINT purgedDead = bridge.PurgeUnmappedNativeViews(&unmapDead, 1u);
         uint32_t directAfterDead = 0u, totalAfterDead = 0u;
         bridge.QueryLiveNativeViewCounts(slabBuf.Get(), directAfterDead, totalAfterDead);
-        Bridge::DirectSlotInspection liveInfo{}, deadInfo{};
-        (void)bridge.InspectDirectVisibleSlot(visibleNative, kSlotLive, liveInfo);
-        (void)bridge.InspectDirectVisibleSlot(visibleNative, kSlotDead, deadInfo);
+        DescriptorBridgeTestAccess::DirectSlotInspection liveInfo{}, deadInfo{};
+        (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotLive, liveInfo);
+        (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotDead, deadInfo);
         if (purgedDead == 0u || totalAfterDead != 1u || directAfterDead != 1u ||
-            liveInfo.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
-            deadInfo.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+            liveInfo.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
+            deadInfo.slotState == DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
             bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
             bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
             std::printf("FAIL: PHASE30 Part N1 unmap purge failed (purged=%u counts=(%u,%u) liveSt=%u deadSt=%u)\n",
@@ -3834,10 +3834,10 @@ int RunNativeViewCountsAndDeferredTexBake()
             return 1;
         }
         (void)bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, kNumSlots, /*allowDeferredUmaTex=*/true});
-        Bridge::DirectSlotInspection texInfoBefore{};
-        (void)bridge.InspectDirectVisibleSlot(visibleNative, kSlotTex, texInfoBefore);
+        DescriptorBridgeTestAccess::DirectSlotInspection texInfoBefore{};
+        (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotTex, texInfoBefore);
         if (!bridge.HasAnyShaderVisibleDeferredTexNoAccess() ||
-            texInfoBefore.slotState != Bridge::DirectSlotInspection::kSlotStateDeferredPlaceholder) {
+            texInfoBefore.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateDeferredPlaceholder) {
             bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
             bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
             std::printf("FAIL: PHASE30 Part N2 ERROR_NOACCESS not tracked (hasNoAcc=%u st=%u)\n",
@@ -3849,10 +3849,10 @@ int RunNativeViewCountsAndDeferredTexBake()
         VirtualProtect(pageTex, 4096u, PAGE_READWRITE, &oldProt);
         decoderN.texReady = true;
         const UINT bakeSynced = bridge.FlushDeferredTexturesForBake(visibleNative, 192u);
-        Bridge::DirectSlotInspection texInfoAfter{};
-        (void)bridge.InspectDirectVisibleSlot(visibleNative, kSlotTex, texInfoAfter);
+        DescriptorBridgeTestAccess::DirectSlotInspection texInfoAfter{};
+        (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotTex, texInfoAfter);
         if (bakeSynced == 0u || bridge.HasAnyShaderVisibleDeferredTexNoAccess() ||
-            texInfoAfter.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+            texInfoAfter.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
             texInfoAfter.resource.Get() != texRes.Get()) {
             bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
             bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
@@ -3978,12 +3978,12 @@ int RunNativeViewCountsAndDeferredTexBake()
             const bool pendBeforeBake = bakeBridge.HasAnyShaderVisibleDeferredTexPending();
             const UINT drainedBake = bakeBridge.FlushDeferredTexturesForBake(bakeHeap->NativeVisibleHeap(), 0u);
             const bool pendAfterBake = bakeBridge.HasAnyShaderVisibleDeferredTexPending();
-            Bridge::DirectSlotInspection lastBakeSlot{};
-            (void)bakeBridge.InspectDirectVisibleSlot(bakeHeap->NativeVisibleHeap(), kBakeTexCount - 1u, lastBakeSlot);
+            DescriptorBridgeTestAccess::DirectSlotInspection lastBakeSlot{};
+            (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bakeBridge, bakeHeap->NativeVisibleHeap(), kBakeTexCount - 1u, lastBakeSlot);
             bakeBridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
             bakeBridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
             if (!pendBeforeBake || drainedBake < kBakeTexCount || pendAfterBake ||
-                lastBakeSlot.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
+                lastBakeSlot.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
                 lastBakeSlot.resource.Get() != texRes.Get()) {
                 std::printf("FAIL: PHASE30 Part N6 unlimited bake drain failed "
                     "(pendBefore=%u drained=%u/%u pendAfter=%u lastSt=%u resMatch=%u)\n",
@@ -4095,18 +4095,18 @@ int RunNativeViewCountsAndDeferredTexBake()
                 ? filtBridge.FlushDeferredTexturesForBake(filtHeap->NativeVisibleHeap(), 0u)
                 : 0u;
             const bool filtStillPending = filtBridge.HasAnyShaderVisibleDeferredTexPending();
-            Bridge::DirectSlotInspection s0{}, s1{}, s2{}, s3{};
-            (void)filtBridge.InspectDirectVisibleSlot(filtHeap->NativeVisibleHeap(), 0u, s0);
-            (void)filtBridge.InspectDirectVisibleSlot(filtHeap->NativeVisibleHeap(), 1u, s1);
-            (void)filtBridge.InspectDirectVisibleSlot(filtHeap->NativeVisibleHeap(), 2u, s2);
-            (void)filtBridge.InspectDirectVisibleSlot(filtHeap->NativeVisibleHeap(), 3u, s3);
+            DescriptorBridgeTestAccess::DirectSlotInspection s0{}, s1{}, s2{}, s3{};
+            (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(filtBridge, filtHeap->NativeVisibleHeap(), 0u, s0);
+            (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(filtBridge, filtHeap->NativeVisibleHeap(), 1u, s1);
+            (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(filtBridge, filtHeap->NativeVisibleHeap(), 2u, s2);
+            (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(filtBridge, filtHeap->NativeVisibleHeap(), 3u, s3);
             filtBridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
             filtBridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
             if (!stagedN7 || filtDrained < 2u || filterCtx.allowCreateCalls != 2u || !filtStillPending ||
-                s0.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
-                s1.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
-                s2.slotState == Bridge::DirectSlotInspection::kSlotStateNative ||
-                s3.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+                s0.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
+                s1.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
+                s2.slotState == DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
+                s3.slotState == DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
                 std::printf("FAIL: PHASE30 Part N7a scoped bake filter mismatch "
                     "(staged=%u drained=%u creates=%u stillPend=%u states=%u,%u,%u,%u)\n",
                     stagedN7 ? 1u : 0u, filtDrained, filterCtx.allowCreateCalls,
@@ -4201,16 +4201,16 @@ int RunNativeViewCountsAndDeferredTexBake()
             const UINT n9Drained = n9Staged
                 ? n9Bridge.FlushDeferredTexturesForBake(n9Heap->NativeVisibleHeap(), 0u)
                 : 0u;
-            Bridge::DirectSlotInspection n9I0{}, n9I1{}, n9I2{};
-            (void)n9Bridge.InspectDirectVisibleSlot(n9Heap->NativeVisibleHeap(), 0u, n9I0);
-            (void)n9Bridge.InspectDirectVisibleSlot(n9Heap->NativeVisibleHeap(), 1u, n9I1);
-            (void)n9Bridge.InspectDirectVisibleSlot(n9Heap->NativeVisibleHeap(), 2u, n9I2);
+            DescriptorBridgeTestAccess::DirectSlotInspection n9I0{}, n9I1{}, n9I2{};
+            (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(n9Bridge, n9Heap->NativeVisibleHeap(), 0u, n9I0);
+            (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(n9Bridge, n9Heap->NativeVisibleHeap(), 1u, n9I1);
+            (void)DescriptorBridgeTestAccess::InspectDirectVisibleSlot(n9Bridge, n9Heap->NativeVisibleHeap(), 2u, n9I2);
             n9Bridge.SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
             n9Bridge.SetPendingRawMaterializeCallback(nullptr, nullptr);
             if (!n9Staged || n9Drained < 2u || n9BakeCtx.creates != 2u ||
-                n9I0.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
-                n9I1.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
-                n9I2.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+                n9I0.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
+                n9I1.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
+                n9I2.slotState == DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
                 std::printf("FAIL: PHASE30 Part N9b high-srvTex bake drain failed "
                     "(staged=%u drained=%u creates=%u states=%u,%u,%u)\n",
                     n9Staged ? 1u : 0u, n9Drained, n9BakeCtx.creates,

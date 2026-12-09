@@ -1619,7 +1619,7 @@ public:
     }
 
     // Invoked on Present boundaries (and urgent dynamic flush):
-    // 1. Drains GPU/frame-retired restingPieces_ -> coalesces freeList -> unpins 4 MiB chunks.
+    // 1. Drains GPU/frame-retired restingPieces_ -> coalesces freeList -> unpins 2 MiB chunks.
     // 2. Incrementally detects XMem MEM_FREE / MEM_RESERVE decommitted static pieces.
     // 3. Unmaps 2s-idle unpinned sparse chunks -> CardBufferHeapPool -> WDDM.
     // 4. Flushes detached transient dynamic slabs (never touches live static geometry).
@@ -1648,11 +1648,6 @@ public:
         const UINT64 completedCopyFence = copyQueue ? copyQueue->CompletedFence() : UINT64_MAX;
 
         // 1. Drain matured restingPieces_ and collect unpin work + arena snapshots.
-        struct UnpinWork {
-            std::shared_ptr<pc_compat::memory::SparseBuffer> sparseBuf;
-            UINT64 offset = 0ull;
-            UINT64 size = 0ull;
-        };
         struct XmemProbeItem {
             uint64_t pieceId = 0ull;
             UINT64 cpuAddr = 0ull;
@@ -1678,33 +1673,9 @@ public:
                 return 0ull;
             }
             if (!restingPieces_.empty()) {
-                size_t wp = 0u;
-                for (size_t i = 0u; i < restingPieces_.size(); ++i) {
-                    auto& rp = restingPieces_[i];
-                    const bool frameReady = (cur3dFrame >= rp.retire3dFrame);
-                    const bool msReady = (nowMs >= rp.retireTickMs && (nowMs - rp.retireTickMs) >= kRetireGraceMs);
-                    const bool fenceReady = (rp.retireCopyFence == 0ull || completedCopyFence >= rp.retireCopyFence);
-                    const bool descReady =
-                        (!purgeGateActive || rp.requiredPurgeSeq == 0ull || ackedPurge >= rp.requiredPurgeSeq);
-                    const bool consumerReady =
-                        (!rp.retireConsumerFences ||
-                         pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerFences));
-                    if (frameReady && msReady && fenceReady && descReady && consumerReady) {
-                        if (rp.arenaIdx < arenas_.size() && arenas_[rp.arenaIdx] &&
-                            arenas_[rp.arenaIdx]->generation.load(std::memory_order_acquire) == rp.arenaGen) {
-                            arenas_[rp.arenaIdx]->freeList.Free(rp.arenaOffset, rp.allocBytes);
-                            try {
-                                unpins.push_back(UnpinWork{
-                                    arenas_[rp.arenaIdx]->sparseBuf, rp.arenaOffset, rp.allocBytes});
-                            } catch (...) {
-                            }
-                        }
-                    } else {
-                        if (wp != i) restingPieces_[wp] = std::move(rp);
-                        ++wp;
-                    }
-                }
-                restingPieces_.resize(wp);
+                lastPreAllocDrainMs_ = nowMs;
+                static_cast<void>(DrainMaturedRestingPiecesLocked(
+                    cur3dFrame, nowMs, completedCopyFence, purgeGateActive, ackedPurge, unpins));
             }
 
             if (fromPresentBoundary && maxEmergencyBatch == 0u) {
@@ -1972,6 +1943,55 @@ private:
         uint64_t requiredPurgeSeq = 0ull;
         ConsumerFenceSnapshot retireConsumerFences;
     };
+
+    struct UnpinWork {
+        std::shared_ptr<pc_compat::memory::SparseBuffer> sparseBuf;
+        UINT64 offset = 0ull;
+        UINT64 size = 0ull;
+    };
+
+    size_t DrainMaturedRestingPiecesLocked(
+        uint64_t cur3dFrame,
+        ULONGLONG nowMs,
+        UINT64 completedCopyFence,
+        bool purgeGateActive,
+        uint64_t ackedPurge,
+        std::vector<UnpinWork>& outUnpins) noexcept
+    {
+        if (restingPieces_.empty()) {
+            return 0u;
+        }
+        size_t drained = 0u;
+        size_t wp = 0u;
+        for (size_t i = 0u; i < restingPieces_.size(); ++i) {
+            auto& rp = restingPieces_[i];
+            const bool frameReady = (cur3dFrame >= rp.retire3dFrame);
+            const bool msReady = (nowMs >= rp.retireTickMs && (nowMs - rp.retireTickMs) >= kRetireGraceMs);
+            const bool fenceReady = (rp.retireCopyFence == 0ull || completedCopyFence >= rp.retireCopyFence);
+            const bool descReady =
+                (!purgeGateActive || rp.requiredPurgeSeq == 0ull || ackedPurge >= rp.requiredPurgeSeq);
+            const bool consumerReady =
+                (!rp.retireConsumerFences ||
+                 pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerFences));
+            if (frameReady && msReady && fenceReady && descReady && consumerReady) {
+                ++drained;
+                if (rp.arenaIdx < arenas_.size() && arenas_[rp.arenaIdx] &&
+                    arenas_[rp.arenaIdx]->generation.load(std::memory_order_acquire) == rp.arenaGen) {
+                    arenas_[rp.arenaIdx]->freeList.Free(rp.arenaOffset, rp.allocBytes);
+                    try {
+                        outUnpins.push_back(UnpinWork{
+                            arenas_[rp.arenaIdx]->sparseBuf, rp.arenaOffset, rp.allocBytes});
+                    } catch (...) {
+                    }
+                }
+            } else {
+                if (wp != i) restingPieces_[wp] = std::move(rp);
+                ++wp;
+            }
+        }
+        restingPieces_.resize(wp);
+        return drained;
+    }
 
     struct DynamicSlab {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
@@ -2763,12 +2783,21 @@ private:
         uint64_t chosenGen = 0ull;
         UINT64 chosenOffset = 0ull;
 
-        auto tryAllocExistingLocked = [&]() noexcept -> bool {
+        // Pass 1 (P08-B): Lowest-index arena first, recycled holes inside ALREADY-MAPPED
+        // sparse chunks only (O(1) bitmask pre-skip + bounded segregated bin lookup;
+        // zero new 2 MiB tile maps, avoids waking unmapped chunks, lets upper arenas drain).
+        auto tryAllocMappedLocked = [&]() noexcept -> bool {
             for (size_t i = 0u; i < arenas_.size(); ++i) {
                 auto& a = arenas_[i];
-                if (!a || !a->sparseBuf) continue;
+                if (!a || !a->sparseBuf || !a->freeList.HasRecycledBlockAtLeast(allocBytes)) continue;
+                const auto* const sb = a->sparseBuf.get();
                 UINT64 off = 0ull;
-                if (a->freeList.AllocateCongruentOldestFirst(allocBytes, effMod, effRem, off)) {
+                if (a->freeList.AllocateCongruentOldestFirstFiltered(
+                        allocBytes, effMod, effRem, /*allowVirgin=*/false,
+                        [sb](UINT64 start, UINT64 size) noexcept {
+                            return sb->IsRangeFullyMapped(start, size);
+                        },
+                        off)) {
                     chosenSparse = a->sparseBuf;
                     chosenIdx = static_cast<uint32_t>(i);
                     chosenGen = a->generation.load(std::memory_order_acquire);
@@ -2779,16 +2808,104 @@ private:
             return false;
         };
 
+        // Pass 2 (P08-B): Lowest-index arena first, recycled holes before virgin tail.
+        auto tryAllocAnyExistingLocked = [&]() noexcept -> bool {
+            for (size_t i = 0u; i < arenas_.size(); ++i) {
+                auto& a = arenas_[i];
+                if (!a || !a->sparseBuf || !a->freeList.HasAnyBlockAtLeast(allocBytes)) continue;
+                UINT64 off = 0ull;
+                if (a->freeList.AllocateCongruentOldestFirst(
+                        allocBytes, effMod, effRem, off, /*allowVirgin=*/true)) {
+                    chosenSparse = a->sparseBuf;
+                    chosenIdx = static_cast<uint32_t>(i);
+                    chosenGen = a->generation.load(std::memory_order_acquire);
+                    chosenOffset = off;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        auto tryAllocExistingLocked = [&]() noexcept -> bool {
+            return tryAllocMappedLocked() || tryAllocAnyExistingLocked();
+        };
+
+        // Declared BEFORE UniqueExclusiveSrwLock so any early return unlocks allocLock_
+        // before running SparseBuffer::UnpinRange (preserving strict lock ordering).
+        std::vector<UnpinWork> preArenaUnpins;
+        ULONGLONG preArenaDrainMs = 0ull;
+        struct ScopeUnpinFlusher {
+            std::vector<UnpinWork>& unpins;
+            ULONGLONG& drainMs;
+            void Flush() noexcept
+            {
+                for (const auto& u : unpins) {
+                    if (u.sparseBuf) {
+                        u.sparseBuf->UnpinRange(u.offset, u.size, drainMs);
+                    }
+                }
+                unpins.clear();
+            }
+            ~ScopeUnpinFlusher() noexcept { Flush(); }
+        } unpinFlusher{preArenaUnpins, preArenaDrainMs};
+
+        auto drainRestingLocked = [&](UniqueExclusiveSrwLock& lock, ULONGLONG nowMs) noexcept -> bool {
+            lock.Unlock();
+            const auto copyQueue = pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(device);
+            const UINT64 completedCopyFence = copyQueue ? copyQueue->CompletedFence() : UINT64_MAX;
+            const uint64_t cur3dFrame = scene3dFrameEpoch_.load(std::memory_order_acquire);
+            const bool purgeGateActive = descriptorPurgeConsumerActive_.load(std::memory_order_acquire);
+            const uint64_t ackedPurge = ackedDescriptorPurgeSeq_.load(std::memory_order_acquire);
+            lock.Lock();
+            if (ownerDevice_.load(std::memory_order_relaxed) != device) {
+                return false;
+            }
+            lastPreAllocDrainMs_ = nowMs;
+            preArenaDrainMs = nowMs;
+            static_cast<void>(DrainMaturedRestingPiecesLocked(
+                cur3dFrame, nowMs, completedCopyFence, purgeGateActive, ackedPurge, preArenaUnpins));
+            return true;
+        };
+
         {
             UniqueExclusiveSrwLock lock(allocLock_);
             if (ownerDevice_.load(std::memory_order_relaxed) != device) {
                 return false;
             }
-            if (!tryAllocExistingLocked()) {
+            constexpr ULONGLONG kPreAllocDrainThrottleMs = 8ull;
+            bool allocated = tryAllocMappedLocked();
+            bool drainedThisCall = false;
+            // Opportunistically drain matured restingPieces_ before mapping unmapped/virgin chunks.
+            if (!allocated && !restingPieces_.empty()) {
+                const ULONGLONG nowMs = NowMs();
+                if (nowMs >= lastPreAllocDrainMs_ &&
+                    (nowMs - lastPreAllocDrainMs_) >= kPreAllocDrainThrottleMs) {
+                    lastPreAllocDrainMs_ = nowMs;
+                    if (!drainRestingLocked(lock, nowMs)) {
+                        return false;
+                    }
+                    drainedThisCall = true;
+                    allocated = tryAllocMappedLocked();
+                }
+            }
+            if (!allocated) {
+                allocated = tryAllocAnyExistingLocked();
+            }
+            // P08-B: Always drain ready restingPieces_ BEFORE opening a new 256 MiB arena so
+            // mid-frame retirements recycle into existing arenas instead of sprawling Arena #6.
+            if (!allocated && !drainedThisCall && !restingPieces_.empty()) {
+                const ULONGLONG nowMs = NowMs();
+                if (!drainRestingLocked(lock, nowMs)) {
+                    return false;
+                }
+                allocated = tryAllocExistingLocked();
+            }
+            if (!allocated) {
                 if (arenas_.size() >= kMaxSparseArenas) {
                     return false;
                 }
                 lock.Unlock();
+                unpinFlusher.Flush();
                 auto createdSb = pc_compat::memory::SparseBuffer::Create(
                     device,
                     kSparseArenaBytes,
@@ -2839,8 +2956,11 @@ private:
             }
         }
 
-        // Pin physical 4 MiB chunks outside allocLock_ (may call CreateHeap / QueueTileMap).
-        if (!chosenSparse || !chosenSparse->PinRange(chosenOffset, allocBytes)) {
+        // Pin physical 2 MiB chunks outside allocLock_ BEFORE flushing drained unpins so reused
+        // chunks never transiently drop to pinCount == 0 while another thread trims idle chunks.
+        const bool pinned = chosenSparse && chosenSparse->PinRange(chosenOffset, allocBytes);
+        unpinFlusher.Flush();
+        if (!pinned) {
             ExclusiveSrwLockGuard lock(allocLock_);
             if (chosenIdx < arenas_.size() && arenas_[chosenIdx] &&
                 arenas_[chosenIdx]->generation.load(std::memory_order_acquire) == chosenGen) {
@@ -3636,6 +3756,7 @@ private:
         dynamicCopiedBytes_.store(0ull, std::memory_order_relaxed);
         lastSeenXmemGen_.store(0ull, std::memory_order_relaxed);
         lastXmemSweepMs_.store(0ull, std::memory_order_relaxed);
+        lastPreAllocDrainMs_ = 0ull;
         presentFrameEpoch_.store(0ull, std::memory_order_relaxed);
         scene3dFrameEpoch_.store(0ull, std::memory_order_release);
         descriptorPurgeConsumerActive_.store(false, std::memory_order_release);
@@ -3723,6 +3844,7 @@ private:
     std::unordered_map<uint64_t, LivePiece> livePieces_;
     std::unordered_map<UINT64, std::vector<uint64_t>> pageToPieces_;
     std::vector<RestingPiece> restingPieces_;
+    ULONGLONG lastPreAllocDrainMs_ = 0ull;
     size_t xmemSweepBucketCursor_ = 0u;
     std::array<DynamicSlab, kDynamicSlabCount> dynamicSlabs_{};
     std::vector<DroppedSlab> recycledSlabs_;

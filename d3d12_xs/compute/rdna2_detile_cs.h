@@ -6,6 +6,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -162,17 +163,12 @@ public:
     static constexpr size_t kDefaultRingSize = 4u;
     static constexpr size_t kMinRingSize = 2u;
     static constexpr size_t kMaxRingSize = 16u;
-    static constexpr size_t kDefaultMaxCoalescedJobs = 64u;
-    static constexpr UINT64 kDefaultMaxCoalescedBytes = 16ull * 1024ull * 1024ull;
 
     struct Options {
         D3D12_COMMAND_LIST_TYPE preferredQueueType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
         bool allowDirectFallback = true;
         size_t ringSize = kDefaultRingSize;
         D3D12_COMMAND_QUEUE_PRIORITY queuePriority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-        UINT32 coalesceWindowUs = 0u;
-        size_t maxCoalescedJobs = kDefaultMaxCoalescedJobs;
-        UINT64 maxCoalescedBytes = kDefaultMaxCoalescedBytes;
     };
 
     struct TextureUploadJob {
@@ -186,35 +182,19 @@ public:
         const ScarlettTextureLayout* precomputedLayout = nullptr;
         UINT64 minBytesThreshold = Rdna2DetileCs::kDefaultMinGpuDetileBytes;
         const D3D12_RESOURCE_DESC* precomputedNativeDesc = nullptr;
-        uint64_t userTag = 0ull;
     };
 
     struct BatchCompletion {
         UINT64 fenceValue = 0ull;
         HRESULT batchResult = S_OK;
-        std::vector<HRESULT> jobResults;
-        std::vector<Rdna2DetileCs::DetileRejectReason> rejectReasons;
-        std::vector<uint64_t> userTags;
         size_t succeededJobs = 0u;
     };
 
     using CompletionCallback = std::function<void(const BatchCompletion&)>;
 
     struct Stats {
-        UINT64 batchesSubmitted = 0u;
-        UINT64 batchesCompleted = 0u;
-        UINT64 jobsSubmitted = 0u;
-        UINT64 jobsSucceeded = 0u;
-        UINT64 jobsRejected = 0u;
         UINT64 ringStalls = 0u;
-        UINT64 lastSubmittedFence = 0u;
-        UINT64 lastCompletedFence = 0u;
-        D3D12_COMMAND_LIST_TYPE activeQueueType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
         UINT64 executeCalls = 0u;
-        UINT64 coalescedBatches = 0u;
-        UINT64 bakedJobs = 0u;
-        UINT64 bakedBytes = 0u;
-        bool unpacedLoadingMode = false;
     };
 
     static std::shared_ptr<Rdna2AsyncTextureUploader> Create(
@@ -232,7 +212,6 @@ public:
     ID3D12CommandQueue* GetCommandQueue() const noexcept;
     ID3D12Fence* GetFence() const noexcept;
     UINT64 GetCompletedFenceValue() const noexcept;
-    UINT64 GetLastSubmittedFenceValue() const noexcept;
 
     HRESULT SubmitBatch(
         std::span<const TextureUploadJob> jobs,
@@ -245,7 +224,6 @@ public:
     UINT64 TrimIdleStaging(bool dropActiveIfIdle = true) noexcept;
     HRESULT WaitForFence(UINT64 fenceValue, DWORD timeoutMs = INFINITE) noexcept;
     HRESULT QueueGpuWait(ID3D12CommandQueue* consumerQueue, UINT64 targetFenceValue = 0ull) noexcept;
-    void SetUnpacedLoadingMode(bool unpaced) noexcept;
     void Shutdown() noexcept;
 
     Stats SnapshotStats() const noexcept;
@@ -256,26 +234,31 @@ private:
         BatchCompletion completion;
     };
 
+    // One submission and at most one callback per slot. Completion collection
+    // drains between iterations, so the bounded ring also bounds this queue.
+    struct CompletedCallbacks {
+        std::array<CompletedCallbackItem, kMaxRingSize> items{};
+        size_t count = 0u;
+    };
+
     struct RingSlot {
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retainedResources;
-        std::vector<CompletedCallbackItem> completedCallbacks;
+        CompletedCallbackItem completedCallback{};
         UINT64 fenceValue = 0ull;
         bool inFlight = false;
     };
 
-    void CollectCompletedLocked(
+    size_t CollectCompletedLocked(
         UINT64 completedFence, bool deviceRemoved,
-        std::vector<CompletedCallbackItem>& outCallbacks) noexcept;
-    static void DispatchCompletedCallbacks(std::vector<CompletedCallbackItem>& callbacks) noexcept;
+        CompletedCallbacks& outCallbacks) noexcept;
+    static void DispatchCompletedCallbacks(CompletedCallbacks& callbacks) noexcept;
 
     mutable std::mutex mutex_;
     std::mutex submitMutex_;
     std::atomic<bool> ready_{false};
     std::atomic<bool> shutdownRequested_{false};
-    D3D12_COMMAND_LIST_TYPE queueType_ = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
@@ -284,17 +267,11 @@ private:
     size_t nextSlotCursor_ = 0u;
     UINT64 nextFenceValue_ = 1ull;
 
-    std::atomic<UINT64> batchesSubmitted_{0u};
-    std::atomic<UINT64> batchesCompleted_{0u};
-    std::atomic<UINT64> jobsSubmitted_{0u};
-    std::atomic<UINT64> jobsSucceeded_{0u};
-    std::atomic<UINT64> jobsRejected_{0u};
     std::atomic<UINT64> ringStalls_{0u};
     std::atomic<UINT64> lastSubmittedFence_{0u};
     std::atomic<UINT64> lastCompletedFence_{0u};
     std::atomic<UINT64> executeCalls_{0u};
     std::atomic<UINT64> lastSubmitTickMs_{0u};
-    std::atomic<bool> unpacedLoadingMode_{false};
 };
 
 } // namespace pc_compat

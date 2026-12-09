@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "c01_c06_p03_queue_oracles.h"
 
 // Behavioral coverage: native backing & slot/arena submission retirement,
 // deferred UMA prologue across lists and queues, device teardown COM cache
@@ -2125,11 +2126,11 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 zero-heap submit failed");
         return 1;
     }
-    Bridge::DirectSlotInspection insA{}, insB{};
-    if (!bridge.InspectDirectVisibleSlot(visA, kSlotA0, insA) ||
-        !bridge.InspectDirectVisibleSlot(visB, kSlotB0, insB) ||
-        insA.slotState != Bridge::DirectSlotInspection::kSlotStateUninitialized ||
-        insB.slotState != Bridge::DirectSlotInspection::kSlotStateUninitialized) {
+    DescriptorBridgeTestAccess::DirectSlotInspection insA{}, insB{};
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotA0, insA) ||
+        !DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visB, kSlotB0, insB) ||
+        insA.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateUninitialized ||
+        insB.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateUninitialized) {
         std::printf("FAIL: T01 zero-heap batch unexpectedly synced mirrored heaps (A=%u B=%u)\n",
             static_cast<unsigned>(insA.slotState), static_cast<unsigned>(insB.slotState));
         return 1;
@@ -2144,10 +2145,10 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 single-heap submit failed");
         return 1;
     }
-    if (!bridge.InspectDirectVisibleSlot(visA, kSlotA0, insA) ||
-        !bridge.InspectDirectVisibleSlot(visB, kSlotB0, insB) ||
-        insA.slotState != Bridge::DirectSlotInspection::kSlotStateNative ||
-        insB.slotState != Bridge::DirectSlotInspection::kSlotStateUninitialized) {
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotA0, insA) ||
+        !DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visB, kSlotB0, insB) ||
+        insA.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative ||
+        insB.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateUninitialized) {
         std::printf("FAIL: T01 2-heap touched filter mismatch (A=%u B=%u)\n",
             static_cast<unsigned>(insA.slotState), static_cast<unsigned>(insB.slotState));
         return 1;
@@ -2161,8 +2162,8 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 externalNative fallback submit failed");
         return 1;
     }
-    if (!bridge.InspectDirectVisibleSlot(visB, kSlotB0, insB) ||
-        insB.slotState != Bridge::DirectSlotInspection::kSlotStateNative) {
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visB, kSlotB0, insB) ||
+        insB.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 externalNative fallback failed to sync heapB (B=%u)\n",
             static_cast<unsigned>(insB.slotState));
         return 1;
@@ -2209,8 +2210,8 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 prefix fallback submit failed");
         return 1;
     }
-    if (!bridge.InspectDirectVisibleSlot(visB, kSlotB1, insB) ||
-        insB.slotState != Bridge::DirectSlotInspection::kSlotStateNative) {
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visB, kSlotB1, insB) ||
+        insB.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 recordingPrefixes fallback failed to sync heapB (B1=%u)\n",
             static_cast<unsigned>(insB.slotState));
         return 1;
@@ -2253,9 +2254,9 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 cadence tex0 submit failed");
         return 1;
     }
-    Bridge::DirectSlotInspection insT0{}, insT1{}, insT2{};
-    if (!bridge.InspectDirectVisibleSlot(visA, kSlotTex0, insT0) ||
-        insT0.slotState != Bridge::DirectSlotInspection::kSlotStateNative) {
+    DescriptorBridgeTestAccess::DirectSlotInspection insT0{}, insT1{}, insT2{};
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotTex0, insT0) ||
+        insT0.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 initial cadence window did not upgrade tex0 (state=%u)\n",
             static_cast<unsigned>(insT0.slotState));
         return 1;
@@ -2268,16 +2269,16 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
         std::puts("FAIL: T01 cadence tex1 stage submit failed");
         return 1;
     }
-    if (!bridge.InspectDirectVisibleSlot(visA, kSlotTex1, insT1) ||
-        insT1.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+    if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotTex1, insT1) ||
+        insT1.slotState == DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 intra-frame submit bypassed cadence throttle on tex1 (state=%u)\n",
             static_cast<unsigned>(insT1.slotState));
         return 1;
     }
     s_t01ClockMs.store(2020ull, std::memory_order_release);
     if (!submitList(bindHeapA, 10ull) ||
-        !bridge.InspectDirectVisibleSlot(visA, kSlotTex1, insT1) ||
-        insT1.slotState != Bridge::DirectSlotInspection::kSlotStateNative) {
+        !DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotTex1, insT1) ||
+        insT1.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 deferred drain did not upgrade tex1 (state=%u)\n",
             static_cast<unsigned>(insT1.slotState));
         return 1;
@@ -2291,8 +2292,8 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
     }
     s_t01ClockMs.store(2040ull, std::memory_order_release);
     if (!submitList(bindHeapA, 10ull) ||
-        !bridge.InspectDirectVisibleSlot(visA, kSlotTex2, insT2) ||
-        insT2.slotState == Bridge::DirectSlotInspection::kSlotStateNative) {
+        !DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotTex2, insT2) ||
+        insT2.slotState == DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 <64ms deferred cadence throttle bypassed on tex2 (state=%u)\n",
             static_cast<unsigned>(insT2.slotState));
         return 1;
@@ -2300,8 +2301,8 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
     // Advance clock >= 128 ms past 2020 (to 2200, exceeding max 64+64ms slowBackoff): MUST now upgrade tex2 cleanly!
     s_t01ClockMs.store(2200ull, std::memory_order_release);
     if (!submitList(bindHeapA, 10ull) ||
-        !bridge.InspectDirectVisibleSlot(visA, kSlotTex2, insT2) ||
-        insT2.slotState != Bridge::DirectSlotInspection::kSlotStateNative) {
+        !DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visA, kSlotTex2, insT2) ||
+        insT2.slotState != DescriptorBridgeTestAccess::DirectSlotInspection::kSlotStateNative) {
         std::printf("FAIL: T01 >=64ms deferred cadence advance did not upgrade tex2 (state=%u)\n",
             static_cast<unsigned>(insT2.slotState));
         return 1;
@@ -2349,6 +2350,71 @@ void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner
         "submission-touched-heap-and-cadence-policy", "submission", "descriptors,cadence", kDepGpu, true, true, false,
         "Submission touched-heap filter, undeclared native/prefix fallback, and monotonic-clock cadence policy",
         []() { return RunSubmissionTouchedHeapAndCadencePolicy(); }));
+
+    using pc_compat::test_runner::CaseContext;
+    using pc_compat::test_runner::CaseResult;
+    using pc_compat::test_runner::CaseSpec;
+    using pc_compat::test_runner::kDepCpu;
+
+    auto runWithDevice = [](auto fn) {
+        return [fn](const CaseContext&) -> CaseResult {
+            Microsoft::WRL::ComPtr<ID3D12Device> device;
+            if (!CreateOracleD3D12Device(device)) {
+                return CaseResult::Blocked("D3D12CreateDevice unavailable");
+            }
+            return fn(device.Get());
+        };
+    };
+
+    cases.push_back(CaseSpec{
+        "c01-always-on-submit-and-fence-ring", "submission", "c01,diagnostics",
+        kDepGpu, true, true, false,
+        "C01 always-on Direct/Compute/Copy submit ring, live fence snapshots, and TDR registry query",
+        runWithDevice([](ID3D12Device* dev) {
+            return pc_compat::tests::submission::RunC01AlwaysOnSubmitAndFenceRingOracle(dev);
+        })});
+    cases.push_back(CaseSpec{
+        "c06-concurrent-remap-and-virtual-protect", "submission", "c06,readback,ro-guard",
+        kDepGpu, true, true, false,
+        "C06 readback target validation, multi-granule VirtualProtect RO-guard reconciliation, and remap cancel",
+        runWithDevice([](ID3D12Device* dev) {
+            return pc_compat::tests::submission::RunC06ConcurrentRemapAndVirtualProtectOracle(dev);
+        })});
+    cases.push_back(CaseSpec{
+        "c06-cpu-gpu-dual-write-coherency", "submission", "c06,readback",
+        kDepGpu, true, true, false,
+        "C06 CPU/GPU dual-write coherency and publication-before-marker ordering",
+        runWithDevice([](ID3D12Device* dev) {
+            return pc_compat::tests::submission::RunC06CpuGpuDualWriteCoherencyOracle(dev);
+        })});
+    cases.push_back(CaseSpec{
+        "c06-descriptor-snapshot-and-short-span", "submission", "c06,descriptors",
+        kDepGpu, true, true, false,
+        "C06 CBV snapshot immutability, descriptor slot reuse, and short-span guard",
+        runWithDevice([](ID3D12Device* dev) {
+            return pc_compat::tests::submission::RunC06DescriptorSnapshotAndShortSpanOracle(dev);
+        })});
+    cases.push_back(CaseSpec{
+        "c06-incomplete-uav-scan-diagnostics", "submission", "c06,readback",
+        kDepCpu, true, true, false,
+        "C06 incomplete UAV scan diagnostic surfacing and sync_diag enum contract",
+        [](const CaseContext&) {
+            return pc_compat::tests::submission::RunC06IncompleteUavScanDiagnosticsOracle();
+        }});
+    cases.push_back(CaseSpec{
+        "p03-submission-envelope-and-transient-lease", "submission", "p03,retirement",
+        kDepGpu, true, true, false,
+        "P03 SubmissionAccessEnvelope, immediate transient lease retirement, and solo cross-queue fast path",
+        runWithDevice([](ID3D12Device* dev) {
+            return pc_compat::tests::submission::RunP03SubmissionEnvelopeAndTransientLeaseOracle(dev);
+        })});
+    cases.push_back(CaseSpec{
+        "p03-empty-list-skip-safety", "submission", "p03",
+        kDepCpu, true, true, false,
+        "P03 provably-empty command list skip safety invariants across side-state flags",
+        [](const CaseContext&) {
+            return pc_compat::tests::submission::RunP03EmptyListSkipSafetyOracle(nullptr);
+        }});
 }
 
 } // namespace pc_compat::uma_coherency_test

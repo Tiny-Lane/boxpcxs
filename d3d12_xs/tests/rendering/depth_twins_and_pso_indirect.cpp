@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "c03_p05_barriers_state_oracles.h"
 
 // Behavioral coverage (S03 / D06 / D08): uniform quad sample mask, compute PSO
 // pending fail-closed enforcement (direct & indirect), GPU producer ->
@@ -1804,6 +1805,15 @@ void RegisterDepthTwinsAndPsoIndirectCases(std::vector<pc_compat::test_runner::C
         "cross-queue-compute-direct-readback", "rendering", "depth-twins,submission", kDepGpu, true, true, false,
         "Cross-queue Compute producer -> Fence Wait -> Direct consumer 64-dword GPU readback",
         []() { return RunCrossQueueComputeDirectReadback(); }));
+}
+
+void RegisterC03P05BarriersStateCases(std::vector<pc_compat::test_runner::CaseSpec>& cases)
+{
+    const size_t startIdx = cases.size();
+    pc_compat::tests::c03_p05_oracles::RegisterC03P05BarriersStateOracleCases(cases);
+    for (size_t i = startIdx; i < cases.size(); ++i) {
+        cases[i].mandatory = true;
+    }
 }
 
 } // namespace pc_compat::uma_coherency_test

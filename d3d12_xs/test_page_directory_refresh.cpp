@@ -1847,8 +1847,9 @@ static int CheckPageDirectoryHoleAndLateUpload(ID3D12Device* device) {
         CHECK(recordInitialUpload());
         const auto before = directory.SnapshotStats();
         memory.Bytes()[2u * pageBytes + 4096u] = static_cast<uint8_t>(0x50u + frame);
-        CHECK(journal.QueryDirtySubPages(memory.Bytes() + 2u * pageBytes, pageBytes,
-            journal.CurrentEpoch(), dirty, observed));
+        CHECK(journal.QueryDirtySubPagesDetailed(memory.Bytes() + 2u * pageBytes, pageBytes,
+            journal.CurrentEpoch(), dirty, observed) ==
+              ScarlettWriteWatchJournal::QueryStatus::Ok);
         CHECK(!dirty.empty());
         CHECK(directory.PrepareForDispatch(req).ready);
         CHECK(recordInitialUpload());
@@ -1910,8 +1911,9 @@ static int CheckPageDirectoryHoleAndLateUpload(ID3D12Device* device) {
     req.bvhOutput = {};
     // Pending initial snapshots still react to newly observed CPU writes.
     memory.Bytes()[pageBytes] = 0x7du;
-    CHECK(journal.QueryDirtySubPages(memory.Bytes() + pageBytes, pageBytes,
-        journal.CurrentEpoch(), dirty, observed));
+    CHECK(journal.QueryDirtySubPagesDetailed(memory.Bytes() + pageBytes, pageBytes,
+        journal.CurrentEpoch(), dirty, observed) ==
+          ScarlettWriteWatchJournal::QueryStatus::Ok);
     CHECK(directory.PrepareForDispatch(req).ready);
     CHECK(directory.SnapshotStats().arenaDwordsMerged > pendingAfter.arenaDwordsMerged);
 
@@ -2516,6 +2518,11 @@ static int CheckPageDirectoryXmemAbaRoGuardPublish(const PageDirRunContext& ctx,
     CHECK(fx.SubmitList(staleBatch.after.list.Get()));
 
     // A pending CPU publication must not survive the PFN replacement.
+    // Populate fx.readback with before/after snapshots (snapshots[0..2] vs snapshots[3..5])
+    // matching delta so PlacedBufferReadback::Publish() reaches the remap rejection check.
+    CHECK(fx.ResetListB());
+    fx.listB->CopyBufferRegion(fx.readback.Get(), 0ull, gpuWriteSource.Get(), 0ull, sizeof(snapshots));
+    CHECK(fx.CloseAndSubmitListB());
     ComPtr<ID3D12Resource> rawProxy;
     CHECK(SUCCEEDED(ScarlettResource::Wrap(native.Get(), rawVa, pageBytes, true,
         IID_PPV_ARGS(rawProxy.GetAddressOf()))));

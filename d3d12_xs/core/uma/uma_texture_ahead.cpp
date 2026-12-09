@@ -929,11 +929,6 @@ UINT64 UmaTextureAheadUploader::GetCompletedFenceValue() const noexcept
     return lastCompletedFence_.load(std::memory_order_acquire);
 }
 
-UINT64 UmaTextureAheadUploader::GetLastSubmittedFenceValue() const noexcept
-{
-    return lastSubmittedFence_.load(std::memory_order_acquire);
-}
-
 HRESULT UmaTextureAheadUploader::AcquireStagingSlice(
     UINT64 bytes,
     std::shared_ptr<MappedUploadChunk>& outChunk,
@@ -1985,7 +1980,6 @@ std::shared_ptr<pc_compat::Rdna2AsyncTextureUploader> GetOrCreateTranslatedAsync
             opts.allowDirectFallback = true;
             opts.ringSize = pc_compat::Rdna2AsyncTextureUploader::kMaxRingSize;
             opts.queuePriority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-            opts.coalesceWindowUs = 0u;
             return pc_compat::Rdna2AsyncTextureUploader::Create(dev, opts);
         });
 }
@@ -2310,8 +2304,6 @@ HRESULT TranslatedTrySubmitAsyncTexture(
                         UINT64 fenceVal = 0ull;
                         std::vector<HRESULT> jobHrs;
                         bool dependencyWaitFailed = false;
-                        const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
-                        asyncDetiler->SetUnpacedLoadingMode(!(budget && budget->IsL1UnderPressure()));
                         // SubmitBatch issues QueueGpuWaitLatest(queue_, kDomainTexture) directly
                         // before ExecuteCommandLists and propagates dependencyWaitFailed.
                         const HRESULT submitHr = asyncDetiler->SubmitBatch(

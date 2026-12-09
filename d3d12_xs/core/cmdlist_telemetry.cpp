@@ -957,9 +957,10 @@ private:
             }
             appendFmt(pc_compat::FormatIndirectMemoryTelemetry(line, sizeof(line)));
             {
-                char queryPredLine[512]{};
+                char queryPredLine[1024]{};
                 if (FormatQueryPredicationTelemetry(queryPredLine, sizeof(queryPredLine))) {
-                    appendFmt(std::snprintf(line, sizeof(line), "%s\n", queryPredLine));
+                    out.append(queryPredLine);
+                    out.push_back('\n');
                 }
             }
 

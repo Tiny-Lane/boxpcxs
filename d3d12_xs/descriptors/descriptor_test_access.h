@@ -7,6 +7,99 @@ namespace pc_compat {
 // Test-only accessors for internal descriptor bridge and heap operations that
 // should not be exposed on the public production API.
 struct DescriptorBridgeTestAccess {
+    struct DirectSlotInspection {
+        static constexpr uint8_t kSlotStateUninitialized = ScarlettDescriptorBridge::Heap::kSlotStateUninitialized;
+        static constexpr uint8_t kSlotStateNative = ScarlettDescriptorBridge::Heap::kSlotStateNative;
+        static constexpr uint8_t kSlotStateLazyPlaceholder = ScarlettDescriptorBridge::Heap::kSlotStateLazyPlaceholder;
+        static constexpr uint8_t kSlotStatePendingRaw = ScarlettDescriptorBridge::Heap::kSlotStatePendingRaw;
+        static constexpr uint8_t kSlotStateDeferredPlaceholder = ScarlettDescriptorBridge::Heap::kSlotStateDeferredPlaceholder;
+
+        uint8_t slotState = kSlotStateUninitialized;
+        bool hasLazySrv = false;
+        bool hasLazyUav = false;
+        bool hasPendingRaw = false;
+        bool pendingRawDirty = false;
+        bool unordered = false;
+        UINT encodedStride = 0u;
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        ScarlettDescriptorBridge::CpuMirrorToken mirrorToken{};
+    };
+
+    [[nodiscard]] static bool InspectDirectVisibleSlot(
+        const ScarlettDescriptorBridge& bridge,
+        ID3D12DescriptorHeap* visibleHeap,
+        UINT slot,
+        DirectSlotInspection& out) noexcept
+    try
+    {
+        out = {};
+        if (!visibleHeap) return false;
+        using Bridge = ScarlettDescriptorBridge;
+        using Heap = Bridge::Heap;
+        Bridge::BridgeSharedLockGuard lock(bridge);
+        const auto& heaps = bridge.heapsByType_[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+        const auto found = std::find_if(heaps.begin(), heaps.end(), [visibleHeap](const Heap* heap) {
+            return heap && heap->NativeVisibleHeap() == visibleHeap;
+        });
+        const Heap* const boundHeap = found == heaps.end() ? nullptr : *found;
+        if (!boundHeap || slot >= boundHeap->DirectVisibleCount()) return false;
+        std::unique_lock<std::recursive_mutex> viewLock;
+        if (boundHeap->viewStripes_) {
+            viewLock = std::unique_lock(boundHeap->ViewStripe(slot).mutex);
+        }
+        if (boundHeap->initialized_ && slot < boundHeap->initializedCount_) {
+            out.slotState = boundHeap->initialized_[slot].load(std::memory_order_acquire);
+        }
+        if (slot < boundHeap->slotEncodedStrides_.size()) {
+            out.encodedStride = boundHeap->slotEncodedStrides_[slot].load(std::memory_order_acquire);
+        }
+        if (boundHeap->viewStripes_) {
+            const auto& views = boundHeap->ViewStripe(slot).views;
+            if (const auto it = views.find(slot); it != views.end() && it->second) {
+                out.unordered = it->second->unordered;
+                out.resource = it->second->resource;
+                out.srv = it->second->srv;
+                out.uav = it->second->uav;
+            }
+        }
+        if (boundHeap->mirrorXboxCpu_ && boundHeap->cpuRanges_[0].increment >= sizeof(Bridge::CpuMirrorToken)) {
+            (void)Bridge::ReadCpuMirrorSlotToken(*boundHeap, slot, out.mirrorToken);
+        }
+        out.pendingRawDirty = boundHeap->IsPendingRawDirty(slot);
+        if (boundHeap->pendingRawStripes_) {
+            std::shared_lock pendingLock(boundHeap->PendingRawStripe(slot).lock);
+            const Heap::PendingRawSlot* const ps = boundHeap->GetPendingRawSlot(slot);
+            out.hasPendingRaw = (ps != nullptr && ps->state != Heap::kPendingStateEmpty);
+        }
+        {
+            std::shared_lock heapLock(boundHeap->heapMutex_);
+            out.hasLazySrv = !boundHeap->lazySrvSlots_.empty() &&
+                boundHeap->lazySrvSlots_.find(slot) != boundHeap->lazySrvSlots_.end();
+            out.hasLazyUav = !boundHeap->lazyUavSlots_.empty() &&
+                boundHeap->lazyUavSlots_.find(slot) != boundHeap->lazyUavSlots_.end();
+        }
+        return true;
+    }
+    catch (...) {
+        out = {};
+        return false;
+    }
+
+    [[nodiscard]] static size_t CpuMirrorRecordSlotCapacity(
+        const ScarlettDescriptorBridge& bridge) noexcept
+    {
+        const auto* const store = bridge.cpuMirrorStorePtr_.load(std::memory_order_acquire);
+        if (!store) return 0u;
+        size_t capacity = 0u;
+        for (const auto& shard : store->shards_) {
+            std::shared_lock lock(shard.lock);
+            capacity += shard.slots.capacity();
+        }
+        return capacity;
+    }
+
     [[nodiscard]] static ID3D12Resource* ResolveNeutralDeferredTexResource(
         const ScarlettDescriptorBridge& bridge,
         D3D12_SRV_DIMENSION dim,

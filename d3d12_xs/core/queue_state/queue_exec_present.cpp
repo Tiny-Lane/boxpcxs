@@ -42,6 +42,41 @@ std::mutex g_presentDescBridgeMutex;
 std::weak_ptr<pc_compat::ScarlettDescriptorBridge> g_presentDescBridge;
 std::atomic<const pc_compat::ScarlettDescriptorBridge*> g_presentDescBridgeRaw{nullptr};
 
+// Per-reason C06 stale-readback drop breakdown counters for forensic telemetry.
+std::atomic<uint64_t> g_c06RbDropToken{0ull};
+std::atomic<uint64_t> g_c06RbDropNative{0ull};
+std::atomic<uint64_t> g_c06RbDropVa{0ull};
+std::atomic<uint64_t> g_c06RbDropPfn{0ull};
+std::atomic<uint64_t> g_c06RbDropMappingGen{0ull};
+std::atomic<uint64_t> g_c06RbDropProtect{0ull};
+
+void RecordC06ReadbackDropReason(pc_compat::ReadbackRejectKind kind) noexcept
+{
+    switch (kind) {
+    case pc_compat::ReadbackRejectKind::Token:
+        g_c06RbDropToken.fetch_add(1ull, std::memory_order_relaxed);
+        break;
+    case pc_compat::ReadbackRejectKind::Native:
+        g_c06RbDropNative.fetch_add(1ull, std::memory_order_relaxed);
+        break;
+    case pc_compat::ReadbackRejectKind::Va:
+        g_c06RbDropVa.fetch_add(1ull, std::memory_order_relaxed);
+        break;
+    case pc_compat::ReadbackRejectKind::Pfn:
+        g_c06RbDropPfn.fetch_add(1ull, std::memory_order_relaxed);
+        break;
+    case pc_compat::ReadbackRejectKind::MappingGen:
+        g_c06RbDropMappingGen.fetch_add(1ull, std::memory_order_relaxed);
+        break;
+    case pc_compat::ReadbackRejectKind::Protect:
+        g_c06RbDropProtect.fetch_add(1ull, std::memory_order_relaxed);
+        break;
+    case pc_compat::ReadbackRejectKind::None:
+    default:
+        break;
+    }
+}
+
 void RememberExecDescriptorBridge(const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge) noexcept
 {
     if (!bridge) {
@@ -2544,8 +2579,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         if (!table) continue;
                         // C06: Never silently drop incomplete UAV scan / unresolved UAV
                         // writer diagnostics recorded on a submitted descriptor table lease.
+                        // Check FirstUnresolvedUavPublication() strictly (HasUnresolvedSlot()
+                        // also tracks ordinary deferred/lazy SRV placeholders).
                         const auto& unresolved = table->FirstUnresolvedUavPublication();
-                        if (table->HasUnresolvedSlot() || unresolved.slot != UINT_MAX) {
+                        if (unresolved.slot != UINT_MAX) {
                             GetSubmissionSoundnessCounters().unscannedUavWritersObserved.fetch_add(
                                 1ull, std::memory_order_relaxed);
                             sync_diag::Note(
@@ -3239,6 +3276,13 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                            static_cast<UINT64>(rb.titlePitch) +
                                            static_cast<UINT64>(rb.rowBytes))
                                         : static_cast<UINT64>(rb.rowBytes);
+                                snap.hasLeasedPhysicalLayout =
+                                    (rb.selectiveRegistrationToken != 0ull &&
+                                     rb.destination != nullptr &&
+                                     pc_compat::HasWritableBufferBackingLayouts() &&
+                                     static_cast<bool>(pc_compat::GetWritableBufferBackingLayout(*rb.destination.Get())));
+                                snap.deferReadOnlyCheckToPublish =
+                                    (rb.compareBeforeOffset != UINT64_MAX);
                                 pc_compat::CaptureReadbackPublicationIdentity(snap);
                             }
                             readbackTargetSnapshots.push_back(snap);
@@ -3394,6 +3438,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                         if (!check.valid) {
                                             GetSubmissionSoundnessCounters().readbackStaleDropped.fetch_add(
                                                 1ull, std::memory_order_relaxed);
+                                            RecordC06ReadbackDropReason(check.rejectKind);
                                             sync_diag::Note(
                                                 sync_diag::ReadbackStaleDrop,
                                                 sync_diag::Ptr(readbackSnapshots[i].titleBuffer),
@@ -4737,10 +4782,17 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             const auto& c06 = GetSubmissionSoundnessCounters();
             appendFmt(std::snprintf(
                 line, sizeof(line),
-                "[pc_compat][c06_p03_queue_stats] staleRbDrop=%llu remapCancelW64=%llu "
+                "[pc_compat][c06_p03_queue_stats] staleRbDrop=%llu"
+                "(tok=%llu nat=%llu va=%llu pfn=%llu gen=%llu prot=%llu) remapCancelW64=%llu "
                 "roGuardReconcile=%llu unscannedUavWriters=%llu emptyListsSkipped=%llu "
                 "transientLeasesImmediate=%llu crossQueueFastPath=%llu directCbvFallbackFence=%llu\n",
                 static_cast<unsigned long long>(c06.readbackStaleDropped.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_c06RbDropToken.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_c06RbDropNative.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_c06RbDropVa.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_c06RbDropPfn.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_c06RbDropMappingGen.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_c06RbDropProtect.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(c06.deferredWriteCancelledOnRemap.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(c06.roGuardExternalProtectReconciled.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(c06.unscannedUavWritersObserved.load(std::memory_order_relaxed)),

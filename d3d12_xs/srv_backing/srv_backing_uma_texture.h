@@ -1091,8 +1091,9 @@ void RecordTex1dTraceSample(
     UINT resolvedLayout,
     HRESULT hr) noexcept;
 
+// Queue the overlapping subresources on the resolver's asynchronous upload queue.
 HRESULT CopyOverlappingTextureMips(
-    const void* ownerResolver,
+    const ScarlettSrvBackingResolver& ownerResolver,
     ID3D12Device* device,
     ID3D12Resource* srcTex,
     UINT srcBaseMip,
@@ -1100,8 +1101,7 @@ HRESULT CopyOverlappingTextureMips(
     UINT dstBaseMip,
     UINT fullMipLevels,
     UINT slices,
-    bool isVolume,
-    bool waitSynchronously = false) noexcept;
+    bool isVolume) noexcept;
 
 // Computes a full 128-bit content digest across all subresources in [startMip .. endMipExclusive).
 // Returns true iff every subresource in the range is readable and non-zero (safe for content sharing).

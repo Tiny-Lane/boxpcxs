@@ -20,6 +20,7 @@
 #include <vector>
 
 using pc_compat::ScarlettWriteWatchJournal;
+using QueryStatus = ScarlettWriteWatchJournal::QueryStatus;
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); return 1; } } while (false)
 
@@ -96,7 +97,8 @@ int TestFusedWriteWatchPartialResetFailure()
         CHECK(radix.RangeMaxEpoch(start + offset, pageBytes) > beforeRadix);
         std::vector<ScarlettWriteWatchJournal::DirtyRange> dirty;
         uint64_t observed = 0ull;
-        CHECK(journal.QueryDirtySubPages(backing.address + offset, pageBytes, beforeJournal, dirty, observed));
+        CHECK(journal.QueryDirtySubPagesDetailed(backing.address + offset, pageBytes, beforeJournal, dirty, observed) ==
+              QueryStatus::Ok);
         CHECK(observed > beforeJournal && dirty.size() == 1u &&
             dirty[0].offsetBytes == 0u && dirty[0].sizeBytes == pageBytes);
     }
@@ -166,19 +168,31 @@ int TestWriteWatchCrossStripeConcurrent()
     using Range = ScarlettWriteWatchJournal::DirtyRange;
     std::vector<Range> dirty;
     uint64_t initial = 0;
-    CHECK(journal.QueryDirtySubPages(left, subPage * 2u, 0u, dirty, initial));
+    CHECK(journal.QueryDirtySubPagesDetailed(left, subPage * 2u, 0u, dirty, initial) == QueryStatus::Ok);
     CHECK(initial != 0u && dirty.size() == 1u && dirty[0].offsetBytes == 0u &&
           dirty[0].sizeBytes == subPage * 2u);
+
+    // Failures clear ranges but never advance the caller's accepted watermark.
+    uint64_t rejectedEpoch = initial;
+    uint64_t allocationBase = 1ull;
+    CHECK(journal.QueryDirtySubPagesDetailed(nullptr, subPage, initial, dirty,
+              rejectedEpoch, &allocationBase) == QueryStatus::InvalidArguments);
+    CHECK(dirty.empty() && rejectedEpoch == initial && allocationBase == 0ull);
+    dirty.push_back({0u, subPage});
+    allocationBase = 1ull;
+    CHECK(journal.QueryDirtySubPagesDetailed(left, subPage, journal.CurrentEpoch() + 1ull,
+              dirty, rejectedEpoch, &allocationBase) == QueryStatus::TransientFailure);
+    CHECK(dirty.empty() && rejectedEpoch == initial && allocationBase == 0ull);
 
     // Another consumer resets only the left stripe; the right stripe's older
     // history must not appear for a consumer that already accepted initial.
     left[0] = 3;
     uint64_t leftEpoch = 0;
-    CHECK(journal.QueryDirtySubPages(left, subPage, initial, dirty, leftEpoch));
+    CHECK(journal.QueryDirtySubPagesDetailed(left, subPage, initial, dirty, leftEpoch) == QueryStatus::Ok);
     CHECK(leftEpoch > initial && dirty.size() == 1u && dirty[0].offsetBytes == 0u &&
           dirty[0].sizeBytes == subPage);
     uint64_t bothEpoch = 0;
-    CHECK(journal.QueryDirtySubPages(left, subPage * 2u, initial, dirty, bothEpoch));
+    CHECK(journal.QueryDirtySubPagesDetailed(left, subPage * 2u, initial, dirty, bothEpoch) == QueryStatus::Ok);
     CHECK(bothEpoch >= leftEpoch && dirty.size() == 1u && dirty[0].offsetBytes == 0u &&
           dirty[0].sizeBytes == subPage);
 
@@ -192,7 +206,8 @@ int TestWriteWatchCrossStripeConcurrent()
             std::vector<Range> local;
             uint64_t epoch = 0;
             start.arrive_and_wait();
-            pass[i] = journal.QueryDirtySubPages(left, subPage * 2u, bothEpoch, local, epoch) &&
+            pass[i] = journal.QueryDirtySubPagesDetailed(left, subPage * 2u, bothEpoch, local, epoch) ==
+                QueryStatus::Ok &&
                 epoch > bothEpoch && local.size() == 1u &&
                 local[0].offsetBytes == subPage && local[0].sizeBytes == subPage;
         });
@@ -200,7 +215,8 @@ int TestWriteWatchCrossStripeConcurrent()
     for (auto& reader : readers) reader.join();
     CHECK(pass[0] && pass[1]);
     uint64_t clean = 0;
-    CHECK(journal.QueryDirtySubPages(left, subPage * 2u, journal.CurrentEpoch(), dirty, clean));
+    CHECK(journal.QueryDirtySubPagesDetailed(left, subPage * 2u, journal.CurrentEpoch(), dirty, clean) ==
+          QueryStatus::Ok);
     CHECK(dirty.empty());
 
     // Multi-threaded single-flight coalescing stress: 8 threads hammer overlapping and
@@ -208,7 +224,7 @@ int TestWriteWatchCrossStripeConcurrent()
     {
         unsigned char* const stripeBase = reinterpret_cast<unsigned char*>(boundary);
         uint64_t baseEp = 0ull;
-        CHECK(journal.QueryDirtySubPages(stripeBase, subPage * 16u, 0ull, dirty, baseEp));
+        CHECK(journal.QueryDirtySubPagesDetailed(stripeBase, subPage * 16u, 0ull, dirty, baseEp) == QueryStatus::Ok);
         constexpr size_t kThreads = 8u;
         constexpr int kRounds = 40;
         std::barrier roundSync(static_cast<std::ptrdiff_t>(kThreads));
@@ -227,9 +243,9 @@ int TestWriteWatchCrossStripeConcurrent()
                     }
                     roundSync.arrive_and_wait();
                     uint64_t obs = 0ull;
-                    const bool ok = journal.QueryDirtySubPages(
+                    const auto status = journal.QueryDirtySubPagesDetailed(
                         stripeBase + subPage * myPage, subPage * 2u, myEpoch, local, obs);
-                    if (!ok) {
+                    if (status != QueryStatus::Ok) {
                         failed.store(true, std::memory_order_relaxed);
                     } else if (dirtyRound && (myPage == 0u || myPage == 6u)) {
                         if (local.size() != 1u || local[0].offsetBytes != 0u || local[0].sizeBytes != subPage) {
@@ -309,21 +325,24 @@ int TestRoGuardDisarmAndCoherency()
         CHECK(postFaultState.faulted && postFaultState.faultCooldownActive);
         // Establish WriteWatch baseline right after fault, simulating fallback sampling.
         uint64_t wwBaseEpoch = 0ull;
-        CHECK(journal.QueryDirtySubPages(coolPage, guardPage, 0ull, dirty, wwBaseEpoch));
+        CHECK(journal.QueryDirtySubPagesDetailed(coolPage, guardPage, 0ull, dirty, wwBaseEpoch) == QueryStatus::Ok);
         CHECK(wwBaseEpoch != 0ull);
         // Unchanged re-query during cooldown must report clean (zero dirty ranges).
         uint64_t wwCleanEpoch = 0ull;
-        CHECK(journal.QueryDirtySubPages(coolPage, guardPage, wwBaseEpoch, dirty, wwCleanEpoch));
+        CHECK(journal.QueryDirtySubPagesDetailed(coolPage, guardPage, wwBaseEpoch, dirty, wwCleanEpoch) ==
+              QueryStatus::Ok);
         CHECK(dirty.empty());
         // Write to a single 4 KiB sub-page (offset 3 * 4 KiB) while still in cooldown.
         coolPage[subPage * 3u] = 0xA5u;
         uint64_t wwDirtyEpoch = 0ull;
-        CHECK(journal.QueryDirtySubPages(coolPage, guardPage, wwCleanEpoch, dirty, wwDirtyEpoch));
+        CHECK(journal.QueryDirtySubPagesDetailed(coolPage, guardPage, wwCleanEpoch, dirty, wwDirtyEpoch) ==
+              QueryStatus::Ok);
         CHECK(wwDirtyEpoch > wwCleanEpoch && dirty.size() == 1u &&
               dirty[0].offsetBytes == subPage * 3u && dirty[0].sizeBytes == subPage);
         // Subsequent query at wwDirtyEpoch is clean again.
         uint64_t wwAfterEpoch = 0ull;
-        CHECK(journal.QueryDirtySubPages(coolPage, guardPage, wwDirtyEpoch, dirty, wwAfterEpoch));
+        CHECK(journal.QueryDirtySubPagesDetailed(coolPage, guardPage, wwDirtyEpoch, dirty, wwAfterEpoch) ==
+              QueryStatus::Ok);
         CHECK(dirty.empty());
         std::puts("PASS: RO-guard fault cooldown WriteWatch fallback coherency");
     }
@@ -338,7 +357,7 @@ int TestRoGuardDisarmAndCoherency()
         uint64_t prefixEpoch = 0ull;
         CHECK(guard.TryArmPage(prefixAddr, 0u, unknown, prefixEpoch));
         uint64_t tailEpoch = 0ull;
-        CHECK(journal.QueryDirtySubPages(tail, subPage, 0ull, dirty, tailEpoch));
+        CHECK(journal.QueryDirtySubPagesDetailed(tail, subPage, 0ull, dirty, tailEpoch) == QueryStatus::Ok);
         const uint64_t seqBeforeTail = guard.CurrentFaultLogSeq();
         const uint64_t prefixPage64k = prefixAddr;
 
@@ -347,7 +366,7 @@ int TestRoGuardDisarmAndCoherency()
         CHECK(guard.IsPageStillClean(prefixAddr, unknown, prefixEpoch));
         CHECK(!guard.HasFaultOverlapRangesSince(seqBeforeTail, prefixPage64k, prefixPage64k, 0u, 0u));
         uint64_t tailDirtyEpoch = 0ull;
-        CHECK(journal.QueryDirtySubPages(tail, subPage, tailEpoch, dirty, tailDirtyEpoch));
+        CHECK(journal.QueryDirtySubPagesDetailed(tail, subPage, tailEpoch, dirty, tailDirtyEpoch) == QueryStatus::Ok);
         CHECK(dirty.size() == 1u && dirty[0].offsetBytes == 0u && dirty[0].sizeBytes == subPage);
 
         // Now write ONLY to the RO-guarded prefix; tail WW must remain clean.
@@ -355,7 +374,8 @@ int TestRoGuardDisarmAndCoherency()
         CHECK(!guard.IsPageStillClean(prefixAddr, unknown, prefixEpoch));
         CHECK(guard.HasFaultOverlapRangesSince(seqBeforeTail, prefixPage64k, prefixPage64k, 0u, 0u));
         uint64_t tailCleanEpoch = 0ull;
-        CHECK(journal.QueryDirtySubPages(tail, subPage, tailDirtyEpoch, dirty, tailCleanEpoch));
+        CHECK(journal.QueryDirtySubPagesDetailed(tail, subPage, tailDirtyEpoch, dirty, tailCleanEpoch) ==
+              QueryStatus::Ok);
         CHECK(dirty.empty());
         std::puts("PASS: mixed RO-guarded 64 KiB prefix + WriteWatch tail coherency");
     }
@@ -805,8 +825,8 @@ int TestXmemRadixDrainMultiConsumer(std::string_view xmemPath)
     std::vector<Range> dirtyB;
     uint64_t obsA = 0ull;
     uint64_t obsB = 0ull;
-    CHECK(sharedJournal.QueryDirtySubPages(bufA, kShareBytes, baseJournalEp, dirtyA, obsA));
-    CHECK(sharedJournal.QueryDirtySubPages(bufB, kShareBytes, baseJournalEp, dirtyB, obsB));
+    CHECK(sharedJournal.QueryDirtySubPagesDetailed(bufA, kShareBytes, baseJournalEp, dirtyA, obsA) == QueryStatus::Ok);
+    CHECK(sharedJournal.QueryDirtySubPagesDetailed(bufB, kShareBytes, baseJournalEp, dirtyB, obsB) == QueryStatus::Ok);
     bool foundA0 = false;
     for (const auto& r : dirtyA) {
         if (r.offsetBytes == 0u && r.sizeBytes >= subPage) foundA0 = true;
@@ -848,7 +868,8 @@ int TestXmemRadixDrainMultiConsumer(std::string_view xmemPath)
 
     std::vector<Range> dirtyRangeA;
     uint64_t obsRangeA = 0ull;
-    CHECK(sharedJournal.QueryDirtySubPages(bufA, kShareBytes, rangeBaseJournalEp, dirtyRangeA, obsRangeA));
+    CHECK(sharedJournal.QueryDirtySubPagesDetailed(bufA, kShareBytes, rangeBaseJournalEp, dirtyRangeA, obsRangeA) ==
+          QueryStatus::Ok);
     bool foundA1 = false;
     for (const auto& r : dirtyRangeA) {
         if (r.offsetBytes <= subPage && r.offsetBytes + r.sizeBytes >= 2u * subPage) foundA1 = true;
@@ -1015,8 +1036,9 @@ int TestXmemRadixDrainMultiConsumer(std::string_view xmemPath)
 
         std::vector<Range> multiJournalDirty;
         uint64_t multiObs = 0ull;
-        CHECK(sharedJournal.QueryDirtySubPages(
-            multiBuf, kMultiBytes, multiPreJournal, multiJournalDirty, multiObs));
+        CHECK(sharedJournal.QueryDirtySubPagesDetailed(
+            multiBuf, kMultiBytes, multiPreJournal, multiJournalDirty, multiObs) ==
+              QueryStatus::Ok);
         bool sawStart = false;
         bool sawTail = false;
         for (const auto& r : multiJournalDirty) {
@@ -1083,8 +1105,9 @@ int TestXmemRadixDrainMultiConsumer(std::string_view xmemPath)
             static_cast<uint64_t>(vadBoundVa + kGapOff), 4096ull) > radixBeforeGap);
         std::vector<Range> gapJournalDirty;
         uint64_t gapObs = 0ull;
-        CHECK(sharedJournal.QueryDirtySubPages(
-            vadBoundBuf + kGapOff, kSpanSz, journalBeforeGap, gapJournalDirty, gapObs));
+        CHECK(sharedJournal.QueryDirtySubPagesDetailed(
+            vadBoundBuf + kGapOff, kSpanSz, journalBeforeGap, gapJournalDirty, gapObs) ==
+              QueryStatus::Ok);
         CHECK(!gapJournalDirty.empty() && gapJournalDirty[0].offsetBytes == 0u);
         // Subsequent clean drain completes in 1 read-only syscall (no O(N^2) re-probe!).
         vadQueried = 0ull;
@@ -1138,7 +1161,9 @@ int TestXmemRadixDrainMultiConsumer(std::string_view xmemPath)
 
 int TestUmaPageEpochRadixAndStress()
 {
-    auto radixPtr = std::make_unique<pc_compat::UmaPageEpochRadix>();
+    using Radix = pc_compat::UmaPageEpochRadix;
+    using Stamp = Radix::ScopedStamp;
+    auto radixPtr = std::make_unique<Radix>();
     auto& radix = *radixPtr;
     const uint64_t ep0 = radix.CurrentEpoch();
     CHECK(ep0 >= 1ull);
@@ -1150,12 +1175,27 @@ int TestUmaPageEpochRadixAndStress()
     CHECK(radix.RangeMaxEpoch(kLowVa, 65536ull) == 0ull);
     CHECK(radix.RangeMaxEpoch(kHighVa, 65536ull) == 0ull);
 
-    const uint64_t ep1 = radix.AdvanceEpoch();
-    radix.StampPage(kLowVa + 4096ull, ep1);
-    radix.StampPage(kHighVa + 8192ull, ep1);
+    constexpr uint64_t kLeafBoundary = kLowVa + Radix::kLeafBytes;
+    uint64_t ep1 = 0ull;
+    {
+        const Stamp stamp(radix);
+        ep1 = stamp.Epoch();
+        void* const pages[] = {
+            reinterpret_cast<void*>(kLowVa + 4096ull),
+            reinterpret_cast<void*>(kLeafBoundary - 4096ull),
+            reinterpret_cast<void*>(kLeafBoundary),
+            reinterpret_cast<void*>(kHighVa + 8192ull),
+        };
+        radix.StampPagesBatch(pages, std::size(pages), ep1);
+    }
     CHECK(radix.RangeMaxEpoch(kLowVa, 4096ull) == 0ull);
     CHECK(radix.RangeMaxEpoch(kLowVa + 4096ull, 4096ull) == ep1);
     CHECK(radix.RangeMaxEpoch(kLowVa, 65536ull) == ep1);
+    CHECK(radix.RangeMaxEpoch(kLeafBoundary - 65536ull, 65536ull) == ep1);
+    CHECK(radix.RangeMaxEpoch(kLeafBoundary, 65536ull) == ep1);
+    CHECK(radix.RangeMaxEpoch(kLeafBoundary - 4096ull, 8192ull) == ep1);
+    CHECK(radix.RangeMaxEpoch(kLeafBoundary - 8192ull, 4096ull) == 0ull);
+    CHECK(radix.RangeMaxEpoch(kLeafBoundary + 4096ull, 4096ull) == 0ull);
     CHECK(radix.RangeMaxEpoch(kHighVa + 8192ull, 4096ull) == ep1);
 
     std::vector<uint64_t> dirtyVisited;
@@ -1170,14 +1210,18 @@ int TestUmaPageEpochRadixAndStress()
     constexpr uint64_t kUnallocVa = 0x300000000ull;
     CHECK(radix.EnsureRangeAllocated(kPreAllocVa, 65536ull));
     const uint64_t globalBefore = radix.GlobalEpoch();
-    const uint64_t ep2 = radix.AdvanceEpoch();
-    radix.StampRangeNoAlloc(kPreAllocVa, 65536ull, ep2);
-    CHECK(radix.GlobalEpoch() == globalBefore);
-    CHECK(radix.RangeMaxEpoch(kPreAllocVa, 65536ull) == ep2);
-    const uint64_t ep3 = radix.AdvanceEpoch();
-    radix.StampRangeNoAlloc(kUnallocVa, 4096ull, ep3);
-    CHECK(radix.GlobalEpoch() >= ep3);
-    CHECK(radix.RangeMaxEpoch(kUnallocVa, 4096ull) >= ep3);
+    {
+        const Stamp stamp(radix);
+        radix.StampRangeNoAlloc(kPreAllocVa, 65536ull, stamp.Epoch());
+        CHECK(radix.GlobalEpoch() == globalBefore);
+        CHECK(radix.RangeMaxEpoch(kPreAllocVa, 65536ull) == stamp.Epoch());
+    }
+    {
+        const Stamp stamp(radix);
+        radix.StampRangeNoAlloc(kUnallocVa, 4096ull, stamp.Epoch());
+        CHECK(radix.GlobalEpoch() == stamp.Epoch());
+        CHECK(radix.RangeMaxEpoch(kUnallocVa, 4096ull) == stamp.Epoch());
+    }
 
     // Phase 8A: StampRangeExistingLeavesOnly allocates zero memory for untracked
     // DirectStorage/asset ranges and never bumps globalEpoch_, while stamping
@@ -1191,24 +1235,41 @@ int TestUmaPageEpochRadixAndStress()
         const size_t bytesBefore = existRadix.EstimatedMemoryBytes();
         const uint64_t gBefore = existRadix.GlobalEpoch();
 
-        const uint64_t epUntracked = existRadix.AdvanceEpoch();
-        existRadix.StampRangeExistingLeavesOnly(kUntrackedVa, 64ull * 1024ull * 1024ull, epUntracked);
-        CHECK(existRadix.EstimatedMemoryBytes() == bytesBefore);
-        CHECK(existRadix.GlobalEpoch() == gBefore);
-        CHECK(existRadix.RangeMaxEpoch(kTrackedVa, 65536ull) == 0ull);
-
-        const uint64_t epTracked = existRadix.AdvanceEpoch();
-        existRadix.StampRangeExistingLeavesOnly(kTrackedVa - 4096ull, 128ull * 1024ull, epTracked);
-        CHECK(existRadix.EstimatedMemoryBytes() == bytesBefore);
-        CHECK(existRadix.GlobalEpoch() == gBefore);
-        CHECK(existRadix.RangeMaxEpoch(kTrackedVa, 65536ull) == epTracked);
+        {
+            const Stamp stamp(existRadix);
+            existRadix.StampRangeExistingLeavesOnly(
+                kUntrackedVa, Radix::kMaxDirectStampRangeBytes, stamp.Epoch());
+            CHECK(existRadix.EstimatedMemoryBytes() == bytesBefore);
+            CHECK(existRadix.GlobalEpoch() == gBefore);
+            CHECK(existRadix.RangeMaxEpoch(kTrackedVa, 65536ull) == 0ull);
+        }
+        {
+            const Stamp stamp(existRadix);
+            existRadix.StampRangeExistingLeavesOnly(kTrackedVa - 4096ull, 128ull * 1024ull, stamp.Epoch());
+            CHECK(existRadix.EstimatedMemoryBytes() == bytesBefore);
+            CHECK(existRadix.GlobalEpoch() == gBefore);
+            CHECK(existRadix.RangeMaxEpoch(kTrackedVa, 65536ull) == stamp.Epoch());
+        }
+        // The next byte beyond the direct stamp limit cannot be silently ignored.
+        {
+            const Stamp stamp(existRadix);
+            existRadix.StampRangeExistingLeavesOnly(
+                kUntrackedVa, Radix::kMaxDirectStampRangeBytes + 1ull, stamp.Epoch());
+            CHECK(existRadix.EstimatedMemoryBytes() == bytesBefore);
+            CHECK(existRadix.GlobalEpoch() == stamp.Epoch());
+        }
         std::puts("PASS: Phase 8A UmaPageEpochRadix::StampRangeExistingLeavesOnly zero-alloc");
     }
 
     // >47-bit overflow stamps fail closed on overflow queries without crashing.
-    const uint64_t ep4 = radix.AdvanceEpoch();
-    radix.StampPage(kOverVa, ep4);
-    CHECK(radix.RangeMaxEpoch(kOverVa, 4096ull) >= ep4);
+    {
+        const Stamp stamp(radix);
+        void* const page = reinterpret_cast<void*>(kOverVa);
+        const uint64_t before = radix.GlobalEpoch();
+        radix.StampPagesBatch(&page, 1u, stamp.Epoch());
+        CHECK(radix.RangeMaxEpoch(kOverVa, 4096ull) == stamp.Epoch());
+        CHECK(radix.GlobalEpoch() == before);
+    }
 
     // 8-thread concurrent writer/reader stress test.
     auto stressRadixPtr = std::make_unique<pc_compat::UmaPageEpochRadix>();
@@ -1224,14 +1285,17 @@ int TestUmaPageEpochRadixAndStress()
         rWriters[w] = std::thread([&, w]() {
             radixStart.arrive_and_wait();
             const uint64_t myBase = kStressBase + (static_cast<uint64_t>(w) << 20u);
+            std::array<void*, 17u> pages{};
+            for (size_t i = 1u; i < pages.size(); ++i) {
+                pages[i] = reinterpret_cast<void*>(myBase + (i - 1u) * Radix::kPageBytes);
+            }
             uint32_t iter = 0u;
             while (!stopRadix.load(std::memory_order_relaxed)) {
-                const uint64_t ep = stressRadix.AdvanceEpoch();
+                const Stamp stamp(stressRadix);
                 const uint64_t pageOff = (static_cast<uint64_t>(iter) % kPagesPerWriter) << 12u;
-                stressRadix.StampPage(myBase + pageOff, ep);
-                if ((iter & 7u) == 0u) {
-                    stressRadix.StampRange(myBase, 65536ull, ep);
-                }
+                pages[0] = reinterpret_cast<void*>(myBase + pageOff);
+                const size_t count = ((iter & 7u) == 0u) ? pages.size() : 1u;
+                stressRadix.StampPagesBatch(pages.data(), count, stamp.Epoch());
                 ++iter;
             }
         });
@@ -1269,13 +1333,16 @@ int TestUmaPageEpochRadixAndStress()
         uint64_t qEp = 0ull;
         CHECK(radix.TrySnapshotQuiescentEpoch(qEp) && qEp == radix.CurrentEpoch());
         {
-            pc_compat::UmaPageEpochRadix::ScopedStamp activeStamp(radix);
+            const Stamp activeStamp(radix);
             uint64_t blockedEp = 0ull;
             CHECK(!radix.TrySnapshotQuiescentEpoch(blockedEp));
-            radix.StampPage(kLowVa, activeStamp.Epoch());
+            void* const page = reinterpret_cast<void*>(kLowVa);
+            radix.StampPagesBatch(&page, 1u, activeStamp.Epoch());
+            CHECK(!radix.TrySnapshotQuiescentEpoch(blockedEp));
         }
         uint64_t qEpAfter = 0ull;
         CHECK(radix.TrySnapshotQuiescentEpoch(qEpAfter) && qEpAfter > qEp);
+        CHECK(radix.RangeMaxEpoch(kLowVa, 4096ull) == qEpAfter);
     }
     std::puts("PASS: UmaPageEpochRadix 47-bit VA, quiescent epochs, and 8-thread stress");
     return 0;

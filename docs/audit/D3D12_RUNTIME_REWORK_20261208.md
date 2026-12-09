@@ -388,6 +388,13 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 - [正常 CPU、Runner 解析](../../../vicebox/runner/build/dot_sol_voxel_exit_v2_20261209_1208/v2-cpu-receipt.json)及 [96 步生产 DLL／导入／导出构建](../../../vicebox/runner/build/dot_sol_voxel_exit_v2_20261209_1208/v2-link-receipt.json)通过。CPU 仅验证独立对象的构造、普通一次析构及终止标记后不调用、不析构；真实 OS 退出由下一条另验。候选基于 `e560b3e` 仅叠三文件，未将工作区的 queryPred 诊断差异带入测试产物。
 - [同配置正常 Voxel 一轮](../../../vicebox/runner/build/dot_sol_voxel_exit_v2_20261209_1208/normal-termination-receipt.json)的冷、热两个进程实际加载同一 `FF625B56…` DLL，均退出 0。各 60 帧、54 个稳态样本、十项错误全零，末帧 BMP 与两次失败尝试逐字节相同；同 PID 保留最后 `reason=periodic`，没有 final 伪快照、同 PID Windows Application Error 或新的 UEF 文本。仅关闭 DEMO-ExitPoolSnapshot 的正常 Windows 进程退出范围。未启动游戏，FSR Off；不据此比较 FPS／内存，不涵盖游戏 0x141、HDR Present 或显式卸载。
 
+### 2026-12-09 12:41（北京时间）：独立清理批次与真实 GPU 验收
+
+- **Voxel Demo**：[冷/热回执](../../../vicebox/runner/build/dot_boxpcxs_cleanup_20261209_124159/v2-demo-exit-receipt.json)。RTX 4070 Laptop，Performance/XSS，960×540，FSR Off。冷/热各 60 帧、每帧 4 dispatches；Compute/Gfx PSO 预热均成功。两个进程确实加载 DLL `BEF8FBEA…`，正常退出。每段 19,260 draw、1,920 indirect、60 次跨队列交接，十类检查全零；冷/热与上一版末帧逐像素一致（518,400/518,400，帧 hash `042ea4ab44bdfff2`）。P50/P95 分别为 9.865/12.989 ms、9.943/13.551 ms。仅一组样本，不作性能提升或 GTA6 实机结论。
+- **清理**：R15/R16 的真实镜像/可见槽检查迁入测试专用接口，R35 移除丢失状态的 WriteWatch 布尔包装。R32 的未设置、0、1 启动测试与[启用后的真实 GPU timestamp/retirement 采样](../../../vicebox/runner/build/dot_boxpcxs_cleanup_20261209_124159/profiler-enabled.log)均通过。R34 的现役 ScopedStamp、跨 leaf、并发、无分配回退测试通过；真实分配失败注入未做。R64 删除旧同步/one-shot 重叠 mip 入口，并将真正提交限定为 `S_OK`；`S_FALSE` 走原完整上传。正常 GPU mip 升级及 NeutralGray 测试通过；未注入 `S_FALSE`，未实证 shrink/array/volume 或 Execute 后 Signal 失败。
+- **只读邻页**：旧生产基线和清理候选[同样复现](../../../vicebox/runner/build/dot_boxpcxs_cleanup_20261209_124159/protected-neighbor-baseline.log)差分读回报告成功、fence 到点，却没有更新可写前缀。最外层对整段做只读预检，早于对实际 GPU 字节差分的检查。单独修复 `be6b1d8` 仅改变确切差分写回的只读邻页预检；[GPU 定向回归](../../../vicebox/runner/build/dot_boxpcxs_cleanup_20261209_124159/protected-neighbor-final.log)既验证前缀成功写回及只读邻页不变，又验证 GPU 确实写到只读邻页时整次拒绝且不发布 fence。旧的 XMem ABA 测试缺少真实 before/after 数据，用原工作区的五行夹具补齐后 Page Directory 24/24；不改其断言。
+- **最终门禁**：[严格 CPU/GPU/XMem/GDK SDK](../../../vicebox/runner/build/dot_boxpcxs_cleanup_20261209_124159/strict-final.log) 278/278（14 个套件，0 跳过）；DLL `0CFA81262400D186D61ADD681A1A58E9AAF0727A2777D41EC8F993661C059CC9`。上述 Voxel 实测用的是只读邻页修复前的清理候选；最终 DLL 只跑严格门禁和定向 GPU 回归，未重复执行 Voxel 或启动 GTA6。未覆盖原工作区并行的 C06 改动；无部署、无推送。
+
 ## 2. 正确性任务（先于激进性能改动）
 
 | ID / 优先级 | 修改范围与参考 | 实施和验收 |

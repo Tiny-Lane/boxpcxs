@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -35,7 +36,7 @@ enum class CardBufferBudgetPool : uint8_t {
 };
 
 enum class SparseBufferClass : uint8_t {
-    Geometry = 0u,   // 1 MiB chunks (P08), requires D3D12_TILED_RESOURCES_TIER_2
+    Geometry = 0u,   // 2 MiB chunks (P08-B), requires D3D12_TILED_RESOURCES_TIER_2
     Positions = 1u,  // 1 MiB chunks, requires D3D12_TILED_RESOURCES_TIER_1
     Structures = 2u, // 64 KiB chunks, requires D3D12_TILED_RESOURCES_TIER_1
 };
@@ -44,7 +45,7 @@ inline constexpr UINT64 SparseChunkBytesForClass(SparseBufferClass cls) noexcept
 {
     switch (cls) {
     case SparseBufferClass::Geometry:
-        return 1ull * 1024ull * 1024ull;
+        return 2ull * 1024ull * 1024ull;
     case SparseBufferClass::Positions:
         return 1ull * 1024ull * 1024ull;
     case SparseBufferClass::Structures:
@@ -170,13 +171,16 @@ inline void RecordCardSubHeapPieceFree(
 }
 
 // Coalescing byte-range allocator supporting both low-address first-fit (for heap
-// compaction) and FIFO oldest-freed-first reuse (for sparse geometry offset safety).
+// compaction) and O(1) segregated size-class FIFO oldest-freed-first reuse (P08-B).
 class CoalescingFreeList final {
 public:
     CoalescingFreeList() noexcept = default;
+    CoalescingFreeList(const CoalescingFreeList&) = delete;
+    CoalescingFreeList& operator=(const CoalescingFreeList&) = delete;
 
     void Reset(UINT64 totalBytes) noexcept
     {
+        ClearBins();
         freeRanges_.clear();
         totalBytes_ = totalBytes;
         freeBytes_ = totalBytes;
@@ -184,12 +188,31 @@ public:
         freeSeq_ = 0ull;
         if (totalBytes > 0ull) {
             try {
-                freeRanges_.emplace(0ull, FreeBlock{totalBytes, 0ull});
+                auto [it, ok] = freeRanges_.emplace(0ull, FreeBlock{0ull, totalBytes, 0ull});
+                if (ok) {
+                    LinkBlock(&it->second, /*pushFront=*/false);
+                }
             } catch (...) {
                 totalBytes_ = 0ull;
                 freeBytes_ = 0ull;
             }
         }
+    }
+
+    [[nodiscard]] bool HasRecycledBlockAtLeast(UINT64 sizeBytes) const noexcept
+    {
+        if (sizeBytes == 0ull || freeBytes_ < sizeBytes) {
+            return false;
+        }
+        return (recycledBinMask_ & ((~0ull) << SizeBin(sizeBytes))) != 0ull;
+    }
+
+    [[nodiscard]] bool HasAnyBlockAtLeast(UINT64 sizeBytes) const noexcept
+    {
+        if (sizeBytes == 0ull || freeBytes_ < sizeBytes) {
+            return false;
+        }
+        return ((recycledBinMask_ | virginBinMask_) & ((~0ull) << SizeBin(sizeBytes))) != 0ull;
     }
 
     bool Allocate(UINT64 sizeBytes, UINT64 alignBytes, UINT64& outOffset) noexcept
@@ -201,17 +224,41 @@ public:
     bool AllocateCongruent(
         UINT64 sizeBytes, UINT64 alignMod, UINT64 alignRem, UINT64& outOffset) noexcept
     {
-        return AllocateCongruentImpl(sizeBytes, alignMod, alignRem, /*oldestFreedFirst=*/false, outOffset);
+        return AllocateCongruentImpl(
+            sizeBytes, alignMod, alignRem, /*oldestFreedFirst=*/false, /*allowVirgin=*/true,
+            [](UINT64, UINT64) noexcept { return true; }, outOffset);
     }
 
     // FIFO age-delayed reuse: among existing freed holes (freedSeq > 0), selects the
     // oldest-freed fitting range first so recently-freed offsets are never immediately
     // overwritten by first-fit, falling back to virgin unmapped space (freedSeq == 0)
-    // only when no existing freed hole fits.
+    // only when no existing freed hole fits and allowVirgin is true.
     bool AllocateCongruentOldestFirst(
-        UINT64 sizeBytes, UINT64 alignMod, UINT64 alignRem, UINT64& outOffset) noexcept
+        UINT64 sizeBytes,
+        UINT64 alignMod,
+        UINT64 alignRem,
+        UINT64& outOffset,
+        bool allowVirgin = true) noexcept
     {
-        return AllocateCongruentImpl(sizeBytes, alignMod, alignRem, /*oldestFreedFirst=*/true, outOffset);
+        return AllocateCongruentImpl(
+            sizeBytes, alignMod, alignRem, /*oldestFreedFirst=*/true, allowVirgin,
+            [](UINT64, UINT64) noexcept { return true; }, outOffset);
+    }
+
+    // Filtered oldest-freed-first reuse (P08-B: prefers holes inside already-mapped
+    // sparse chunks in lowest-index arenas before waking unmapped chunks or virgin tail).
+    template <typename RangePred>
+    bool AllocateCongruentOldestFirstFiltered(
+        UINT64 sizeBytes,
+        UINT64 alignMod,
+        UINT64 alignRem,
+        bool allowVirgin,
+        RangePred&& rangePred,
+        UINT64& outOffset) noexcept
+    {
+        return AllocateCongruentImpl(
+            sizeBytes, alignMod, alignRem, /*oldestFreedFirst=*/true, allowVirgin,
+            std::forward<RangePred>(rangePred), outOffset);
     }
 
     void Free(UINT64 offsetBytes, UINT64 sizeBytes) noexcept
@@ -227,11 +274,13 @@ public:
             --prev;
             if (prev->first + prev->second.size == mergedStart) {
                 mergedStart = prev->first;
+                UnlinkBlock(&prev->second);
                 freeRanges_.erase(prev);
             }
         }
         if (next != freeRanges_.end() && next->first == mergedEnd) {
             mergedEnd = next->first + next->second.size;
+            UnlinkBlock(&next->second);
             freeRanges_.erase(next);
         }
         UINT64 seq = 0ull;
@@ -244,7 +293,11 @@ public:
             seq = ++freeSeq_;
         }
         try {
-            freeRanges_.emplace(mergedStart, FreeBlock{mergedEnd - mergedStart, seq});
+            auto [it, ok] = freeRanges_.emplace(
+                mergedStart, FreeBlock{mergedStart, mergedEnd - mergedStart, seq});
+            if (ok) {
+                LinkBlock(&it->second, /*pushFront=*/false);
+            }
         } catch (...) {
             return;
         }
@@ -260,73 +313,264 @@ public:
     [[nodiscard]] bool IsEmpty() const noexcept { return freeBytes_ == totalBytes_; }
 
 private:
+    static constexpr size_t kBinCount = 64u;
+
     struct FreeBlock {
+        UINT64 offset = 0ull;
         UINT64 size = 0ull;
         UINT64 freedSeq = 0ull; // 0 = virgin unmapped range; > 0 = monotonic free order
+        FreeBlock* binPrev = nullptr;
+        FreeBlock* binNext = nullptr;
+        uint8_t binIdx = 0u;
+        bool inVirginBin = false;
+        bool linked = false;
     };
 
+    struct BinList {
+        FreeBlock* head = nullptr;
+        FreeBlock* tail = nullptr;
+    };
+
+    // Monotonic 64-bin size-class mapping (2 subdivisions per power of 2 for 256 B .. 64 GiB).
+    static uint8_t SizeBin(UINT64 size) noexcept
+    {
+        if (size < 256ull) {
+            return 0u;
+        }
+        const unsigned msb = 63u - static_cast<unsigned>(std::countl_zero(size));
+        if (msb >= 39u) {
+            return 63u;
+        }
+        const unsigned sub = static_cast<unsigned>((size >> (msb - 1u)) & 1ull);
+        return static_cast<uint8_t>(1u + ((msb - 8u) << 1u) + sub);
+    }
+
+    void ClearBins() noexcept
+    {
+        recycledBins_.fill(BinList{});
+        virginBins_.fill(BinList{});
+        recycledBinMask_ = 0ull;
+        virginBinMask_ = 0ull;
+    }
+
+    void LinkBlock(FreeBlock* b, bool pushFront) noexcept
+    {
+        if (!b || b->size == 0ull || b->linked) {
+            return;
+        }
+        const uint8_t bin = SizeBin(b->size);
+        const bool isVirgin = (b->freedSeq == 0ull);
+        b->binIdx = bin;
+        b->inVirginBin = isVirgin;
+        b->linked = true;
+        BinList& list = isVirgin ? virginBins_[bin] : recycledBins_[bin];
+        uint64_t& mask = isVirgin ? virginBinMask_ : recycledBinMask_;
+        if (pushFront) {
+            b->binPrev = nullptr;
+            b->binNext = list.head;
+            if (list.head) {
+                list.head->binPrev = b;
+            } else {
+                list.tail = b;
+            }
+            list.head = b;
+        } else {
+            b->binNext = nullptr;
+            b->binPrev = list.tail;
+            if (list.tail) {
+                list.tail->binNext = b;
+            } else {
+                list.head = b;
+            }
+            list.tail = b;
+        }
+        mask |= (1ull << bin);
+    }
+
+    void UnlinkBlock(FreeBlock* b) noexcept
+    {
+        if (!b || !b->linked) {
+            return;
+        }
+        BinList& list = b->inVirginBin ? virginBins_[b->binIdx] : recycledBins_[b->binIdx];
+        uint64_t& mask = b->inVirginBin ? virginBinMask_ : recycledBinMask_;
+        if (b->binPrev) {
+            b->binPrev->binNext = b->binNext;
+        } else {
+            list.head = b->binNext;
+        }
+        if (b->binNext) {
+            b->binNext->binPrev = b->binPrev;
+        } else {
+            list.tail = b->binPrev;
+        }
+        if (list.head == nullptr) {
+            mask &= ~(1ull << b->binIdx);
+        }
+        b->binPrev = nullptr;
+        b->binNext = nullptr;
+        b->linked = false;
+    }
+
+    template <typename RangePred>
     bool AllocateCongruentImpl(
         UINT64 sizeBytes,
         UINT64 alignMod,
         UINT64 alignRem,
         bool oldestFreedFirst,
+        bool allowVirgin,
+        RangePred&& rangePred,
         UINT64& outOffset) noexcept
     {
         outOffset = 0ull;
         if (sizeBytes == 0ull || freeBytes_ < sizeBytes) {
             return false;
         }
+        const uint8_t minBin = SizeBin(sizeBytes);
+        const uint64_t eligibleMask = (~0ull) << minBin;
+        const uint64_t activeMask =
+            (recycledBinMask_ | (allowVirgin ? virginBinMask_ : 0ull)) & eligibleMask;
+        if (activeMask == 0ull) {
+            return false;
+        }
+
         const UINT64 mod = (alignMod > 0ull) ? alignMod : 1ull;
         const UINT64 rem = alignRem % mod;
 
         auto chosen = freeRanges_.end();
         UINT64 chosenStart = 0ull;
-        UINT64 chosenSeq = UINT64_MAX;
-        auto virginFallback = freeRanges_.end();
-        UINT64 virginStart = 0ull;
-        size_t scanned = 0u;
-        constexpr size_t kMaxOldestScan = 256u;
 
-        for (auto it = freeRanges_.begin(); it != freeRanges_.end(); ++it) {
-            const UINT64 rStart = it->first;
-            const UINT64 rSize = it->second.size;
-            if (rSize < sizeBytes) {
-                continue;
-            }
-            const UINT64 curRem = rStart % mod;
-            const UINT64 delta = (rem >= curRem) ? (rem - curRem) : (mod - (curRem - rem));
-            if (delta > rSize || (rSize - delta) < sizeBytes) {
-                continue;
-            }
-            const UINT64 allocStart = rStart + delta;
-            if (!oldestFreedFirst) {
-                chosen = it;
-                chosenStart = allocStart;
-                break;
-            }
-            const UINT64 seq = it->second.freedSeq;
-            if (seq == 0ull) {
-                if (virginFallback == freeRanges_.end()) {
-                    virginFallback = it;
-                    virginStart = allocStart;
+        if (!oldestFreedFirst) {
+            // Exact low-address first-fit (used by CardBufferHeapPool & AsSlabPool for compaction).
+            size_t rejected = 0u;
+            constexpr size_t kMaxFilterRejects = 8u;
+            for (auto it = freeRanges_.begin(); it != freeRanges_.end(); ++it) {
+                const UINT64 rStart = it->first;
+                const UINT64 rSize = it->second.size;
+                if (rSize < sizeBytes) {
+                    continue;
                 }
-            } else if (seq < chosenSeq) {
+                const UINT64 curRem = rStart % mod;
+                const UINT64 delta = (rem >= curRem) ? (rem - curRem) : (mod - (curRem - rem));
+                if (delta > rSize || (rSize - delta) < sizeBytes) {
+                    continue;
+                }
+                const UINT64 allocStart = rStart + delta;
+                const UINT64 allocEnd = allocStart + sizeBytes;
+                if (!allowVirgin && (it->second.freedSeq == 0ull || allocEnd > highWaterOffset_)) {
+                    continue;
+                }
+                if (!rangePred(allocStart, sizeBytes)) {
+                    if (++rejected >= kMaxFilterRejects) {
+                        break;
+                    }
+                    continue;
+                }
                 chosen = it;
                 chosenStart = allocStart;
-                chosenSeq = seq;
-            }
-            ++scanned;
-            if (scanned >= kMaxOldestScan && chosen != freeRanges_.end()) {
                 break;
             }
-        }
-
-        if (chosen == freeRanges_.end()) {
-            if (virginFallback == freeRanges_.end()) {
+            if (chosen == freeRanges_.end()) {
                 return false;
             }
-            chosen = virginFallback;
-            chosenStart = virginStart;
+        } else {
+            // O(1) segregated size-class FIFO oldest-freed-first reuse (P08-B):
+            // Jumps via bitmask directly to the tightest fitting bin(s) >= SizeBin(sizeBytes),
+            // where each bin list keeps oldest-freed blocks at head. Never linearly walks small holes.
+            FreeBlock* chosenBlock = nullptr;
+            UINT64 chosenSeq = UINT64_MAX;
+            size_t matchedBins = 0u;
+            size_t rejected = 0u;
+            constexpr size_t kMaxMatchedBins = 2u;
+            constexpr size_t kMaxPerBinWalk = 8u;
+            constexpr size_t kMaxFilterRejects = 8u;
+
+            uint64_t rmask = recycledBinMask_ & eligibleMask;
+            while (rmask != 0ull) {
+                const uint32_t b = static_cast<uint32_t>(std::countr_zero(rmask));
+                rmask &= (rmask - 1ull);
+                size_t walked = 0u;
+                bool binMatched = false;
+                for (FreeBlock* node = recycledBins_[b].head;
+                     node != nullptr && walked < kMaxPerBinWalk;
+                     node = node->binNext, ++walked) {
+                    const UINT64 rStart = node->offset;
+                    const UINT64 rSize = node->size;
+                    if (rSize < sizeBytes) {
+                        continue;
+                    }
+                    const UINT64 curRem = rStart % mod;
+                    const UINT64 delta = (rem >= curRem) ? (rem - curRem) : (mod - (curRem - rem));
+                    if (delta > rSize || (rSize - delta) < sizeBytes) {
+                        continue;
+                    }
+                    const UINT64 allocStart = rStart + delta;
+                    const UINT64 allocEnd = allocStart + sizeBytes;
+                    if (!allowVirgin && allocEnd > highWaterOffset_) {
+                        continue;
+                    }
+                    if (!rangePred(allocStart, sizeBytes)) {
+                        if (++rejected >= kMaxFilterRejects) {
+                            rmask = 0ull;
+                            break;
+                        }
+                        continue;
+                    }
+                    binMatched = true;
+                    if (node->freedSeq < chosenSeq) {
+                        chosenBlock = node;
+                        chosenStart = allocStart;
+                        chosenSeq = node->freedSeq;
+                    }
+                    // Remaining nodes in this bin were freed later (pushed at tail on Free).
+                    break;
+                }
+                if (binMatched && ++matchedBins >= kMaxMatchedBins) {
+                    break;
+                }
+            }
+
+            if (chosenBlock == nullptr && allowVirgin) {
+                uint64_t vmask = virginBinMask_ & eligibleMask;
+                while (vmask != 0ull && chosenBlock == nullptr) {
+                    const uint32_t b = static_cast<uint32_t>(std::countr_zero(vmask));
+                    vmask &= (vmask - 1ull);
+                    size_t walked = 0u;
+                    for (FreeBlock* node = virginBins_[b].head;
+                         node != nullptr && walked < kMaxPerBinWalk;
+                         node = node->binNext, ++walked) {
+                        const UINT64 rStart = node->offset;
+                        const UINT64 rSize = node->size;
+                        if (rSize < sizeBytes) {
+                            continue;
+                        }
+                        const UINT64 curRem = rStart % mod;
+                        const UINT64 delta = (rem >= curRem) ? (rem - curRem) : (mod - (curRem - rem));
+                        if (delta > rSize || (rSize - delta) < sizeBytes) {
+                            continue;
+                        }
+                        const UINT64 allocStart = rStart + delta;
+                        if (!rangePred(allocStart, sizeBytes)) {
+                            if (++rejected >= kMaxFilterRejects) {
+                                vmask = 0ull;
+                                break;
+                            }
+                            continue;
+                        }
+                        chosenBlock = node;
+                        chosenStart = allocStart;
+                        break;
+                    }
+                }
+            }
+
+            if (chosenBlock == nullptr) {
+                return false;
+            }
+            chosen = freeRanges_.find(chosenBlock->offset);
+            if (chosen == freeRanges_.end()) {
+                return false;
+            }
         }
 
         const UINT64 rStart = chosen->first;
@@ -341,14 +585,28 @@ private:
 
         try {
             if (leadSize > 0ull && tailSize > 0ull) {
+                auto [tailIt, ok] = freeRanges_.emplace(
+                    allocEnd, FreeBlock{allocEnd, tailSize, tailSeq});
+                UnlinkBlock(&chosen->second);
                 chosen->second.size = leadSize;
-                freeRanges_.emplace(allocEnd, FreeBlock{tailSize, tailSeq});
+                LinkBlock(&chosen->second, /*pushFront=*/true);
+                if (ok) {
+                    LinkBlock(&tailIt->second, /*pushFront=*/true);
+                }
             } else if (leadSize > 0ull) {
+                UnlinkBlock(&chosen->second);
                 chosen->second.size = leadSize;
+                LinkBlock(&chosen->second, /*pushFront=*/true);
             } else if (tailSize > 0ull) {
+                auto [tailIt, ok] = freeRanges_.emplace(
+                    allocEnd, FreeBlock{allocEnd, tailSize, tailSeq});
+                UnlinkBlock(&chosen->second);
                 freeRanges_.erase(chosen);
-                freeRanges_.emplace(allocEnd, FreeBlock{tailSize, tailSeq});
+                if (ok) {
+                    LinkBlock(&tailIt->second, /*pushFront=*/true);
+                }
             } else {
+                UnlinkBlock(&chosen->second);
                 freeRanges_.erase(chosen);
             }
         } catch (...) {
@@ -361,6 +619,10 @@ private:
     }
 
     std::map<UINT64, FreeBlock> freeRanges_;
+    std::array<BinList, kBinCount> recycledBins_{};
+    std::array<BinList, kBinCount> virginBins_{};
+    uint64_t recycledBinMask_ = 0ull;
+    uint64_t virginBinMask_ = 0ull;
     UINT64 totalBytes_ = 0ull;
     UINT64 freeBytes_ = 0ull;
     UINT64 highWaterOffset_ = 0ull;
@@ -1028,7 +1290,6 @@ struct SparseCopyQueueStats {
     UINT64 copyBytesSubmitted = 0ull;
     UINT64 uploadRingBytes = 0ull;
     UINT64 ownedUploadsCreated = 0ull;
-    UINT64 queueGpuWaitsIssued = 0ull;
     UINT64 cpuRingStalls = 0ull;
     UINT64 deferredUnmapsQueued = 0ull;
     UINT64 deferredUnmapsPromoted = 0ull;
@@ -1427,12 +1688,8 @@ public:
             return S_OK;
         }
         auto& waitReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
-        const UINT64 issuedBefore = waitReg.SnapshotStats().gpuWaitsIssued;
         const HRESULT hr = waitReg.QueueGpuWaitOnce(
             consumerQueue, copyFence_.Get(), targetFence, device_, copyQueue_.Get());
-        if (hr == S_OK && waitReg.SnapshotStats().gpuWaitsIssued > issuedBefore) {
-            queueGpuWaitsIssued_.fetch_add(1ull, std::memory_order_relaxed);
-        }
         return (hr == S_FALSE) ? S_OK : hr;
     }
 
@@ -1514,7 +1771,6 @@ public:
         out.copyBytesSubmitted += copyBytesSubmitted_;
         out.uploadRingBytes += uploadRing_ ? kUploadRingBytes : 0ull;
         out.ownedUploadsCreated += ownedUploadsCreated_;
-        out.queueGpuWaitsIssued += queueGpuWaitsIssued_.load(std::memory_order_relaxed);
         out.cpuRingStalls += cpuRingStalls_;
         out.deferredUnmapsQueued += deferredUnmapsQueued_;
         out.deferredUnmapsPromoted += deferredUnmapsPromoted_;
@@ -2164,7 +2420,6 @@ private:
     UINT64 copyOpsSubmitted_ = 0ull;
     UINT64 copyBytesSubmitted_ = 0ull;
     UINT64 ownedUploadsCreated_ = 0ull;
-    std::atomic<UINT64> queueGpuWaitsIssued_{0ull};
     UINT64 cpuRingStalls_ = 0ull;
     UINT64 deferredUnmapsQueued_ = 0ull;
     UINT64 deferredUnmapsPromoted_ = 0ull;
@@ -2395,6 +2650,32 @@ public:
     [[nodiscard]] bool IsHardwareFallback() const noexcept { return hwFallback_; }
     [[nodiscard]] const std::shared_ptr<SparseCopyQueue>& CopyQueue() const noexcept { return copyQueue_; }
 
+    // Lock-free hint checking whether every chunk intersecting [offsetBytes, offsetBytes + sizeBytes)
+    // is currently backed by physical tiles (P08-B: used under arena allocLock_ without nesting mutex_).
+    [[nodiscard]] bool IsRangeFullyMapped(UINT64 offsetBytes, UINT64 sizeBytes) const noexcept
+    {
+        if (sizeBytes == 0ull || offsetBytes >= totalBytes_ || sizeBytes > totalBytes_ - offsetBytes) {
+            return false;
+        }
+        if (hwFallback_) {
+            return true;
+        }
+        if (!chunkMappedFlags_) {
+            return false;
+        }
+        const size_t firstChunk = static_cast<size_t>(offsetBytes / chunkBytes_);
+        const size_t lastChunk = static_cast<size_t>((offsetBytes + sizeBytes - 1ull) / chunkBytes_);
+        if (lastChunk >= chunks_.size()) {
+            return false;
+        }
+        for (size_t c = firstChunk; c <= lastChunk; ++c) {
+            if (chunkMappedFlags_[c].load(std::memory_order_relaxed) == 0u) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Ensures all chunks intersecting [offsetBytes, offsetBytes + sizeBytes) are pinned
     // and backed by physical tiles from CardBufferHeapPool (queuing UpdateTileMappings).
     bool PinRange(UINT64 offsetBytes, UINT64 sizeBytes) noexcept
@@ -2465,6 +2746,9 @@ public:
                 const size_t c = missing[i];
                 if (!chunks_[c].tiles) {
                     chunks_[c].tiles = std::move(acquired[i]);
+                    if (chunkMappedFlags_) {
+                        chunkMappedFlags_[c].store(1u, std::memory_order_release);
+                    }
                     ++mappedChunkCount_;
                     if (mappedChunkCount_ > peakMappedChunkCount_) {
                         peakMappedChunkCount_ = mappedChunkCount_;
@@ -2530,6 +2814,9 @@ public:
                 continue;
             }
             auto retiredTiles = std::move(ch.tiles);
+            if (chunkMappedFlags_) {
+                chunkMappedFlags_[c].store(0u, std::memory_order_release);
+            }
             ch.idleSinceMs = 0ull;
             if (mappedChunkCount_ > 0u) {
                 --mappedChunkCount_;
@@ -2590,8 +2877,14 @@ private:
           chunkBytes_(chunkBytes),
           budgetPool_(budgetPool),
           hwFallback_(hwFallback),
-          chunks_(static_cast<size_t>(totalBytes / chunkBytes))
+          chunks_(static_cast<size_t>(totalBytes / chunkBytes)),
+          chunkMappedFlags_(new (std::nothrow) std::atomic<uint8_t>[static_cast<size_t>(totalBytes / chunkBytes)])
     {
+        if (chunkMappedFlags_) {
+            for (size_t i = 0u; i < chunks_.size(); ++i) {
+                chunkMappedFlags_[i].store(0u, std::memory_order_relaxed);
+            }
+        }
     }
 
     void RollbackPins(size_t firstChunk, size_t lastChunk) noexcept
@@ -2617,6 +2910,7 @@ private:
     bool hwFallback_ = false;
     mutable std::mutex mutex_;
     std::vector<ChunkState> chunks_;
+    std::unique_ptr<std::atomic<uint8_t>[]> chunkMappedFlags_;
     UINT64 mappedChunkCount_ = 0ull;
     UINT64 peakMappedChunkCount_ = 0ull;
     UINT64 totalChunksUnmapped_ = 0ull;

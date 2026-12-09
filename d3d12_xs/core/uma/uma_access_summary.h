@@ -34,8 +34,9 @@ enum class ResourceAccessFlags : uint16_t {
     HasShadow         = 1u << 4u,
     ProjectedBuffer   = 1u << 5u,
     GpuOwnedAliasPool = 1u << 6u,
-    UnboundedSpan     = 1u << 7u, // byteLength == 0 -> view covers full backing span
-    ResolvedBacking   = 1u << 8u, // titleBaseAddr / backingBytes / nativeBaseOffset resolved
+    UnboundedSpan         = 1u << 7u, // byteLength == 0 -> view covers full backing span
+    ResolvedBacking       = 1u << 8u, // titleBaseAddr / backingBytes / nativeBaseOffset resolved
+    UnregisteredAtCapture = 1u << 9u, // Unprojected buffer had no UMA registration at registryBufferMutationEpoch
 };
 
 constexpr uint16_t ResourceAccessFlagBits(ResourceAccessFlags flag) noexcept
@@ -71,11 +72,26 @@ struct BufferAccessEntry {
 // persistent DescriptorBindingPlan and cached on the lease/plan.
 //
 // Fail-closed soundness contract:
-//   Consumers MUST fall back to exact scan whenever
-//   hasDynamicOrUnresolvedSlot == true OR any recorded metadata/registry epoch
-//   has advanced past the values captured here.
+//   - General consumers fall back to exact scan when hasDynamicOrUnresolvedSlot == true.
+//   - Buffer-SRV UMA refresh (P02) may consume the summary whenever
+//     hasUnresolvedBufferSrv == false and IsAccessSummaryMirrorCurrent(...) holds;
+//     non-buffer NULL / texture / DeferredUmaTex / CBV slots do not poison
+//     hasUnresolvedBufferSrv.
+//   - When registryBufferMutationEpoch has advanced, P02 re-peeks bufferEntries
+//     via TryPeek*Metadata instead of falling back to a full descriptor scan.
+struct BufferSrvRecordGuard {
+    uint32_t recordId   = 0u;
+    uint32_t kindAndGen = 0u;
+};
+
+struct PendingVaShardGuard {
+    uint16_t vaShard = 0u;
+    uint64_t vaEpoch = 0ull;
+};
+
 struct TableResourceAccessSummary {
     uint64_t summaryId                   = 0ull; // Monotonic unique non-zero ID for O(1) per-list dedup
+    uint64_t mirrorDirectVersion         = 0ull; // Snapshot of ReadMirrorMetadataVersion().mirror
     uint64_t mirrorTopologyVersion       = 0ull; // Snapshot of ReadMirrorMetadataVersion().topology
     uint64_t mirrorRecordsVersion        = 0ull; // Snapshot of ReadMirrorMetadataVersion().records
     uint64_t mirrorHistoryVersion        = 0ull; // Snapshot of ReadMirrorMetadataVersion().history
@@ -84,13 +100,22 @@ struct TableResourceAccessSummary {
     uint64_t registryBufferMutationEpoch = 0ull;
     uint32_t coveredSlotCount            = 0u;   // == lease->Count()
     uint16_t bufferReadCount             = 0u;   // Count of ReadSrv entries in bufferEntries
+    uint16_t pendingRawSlotCount         = 0u;   // Count of PendingRaw slots in [0, coveredSlotCount)
     bool hasPendingRaw                   = false;
-    bool hasDynamicOrUnresolvedSlot      = false; // true => P02 MUST fall back to exact token scan
+    bool hasDynamicOrUnresolvedSlot      = false; // true => general consumer falls back to exact token scan
+    bool hasUnresolvedBufferSrv          = false; // true => P02 buffer-SRV refresh MUST fall back to exact scan
+    bool hasLazyBufferSrv                = false; // true => ReadSrv came from a materialized LazySrv handle
+    bool hasCompleteBufferSrvGuards      = false; // true => every ReadSrv entry is guarded by bufferSrvRecordGuards
+    bool hasCompletePendingVaGuards      = false; // true => every PendingRaw slot is guarded by pendingVaShardGuards
     bool hasTextureSrvOrUav              = false;
     bool hasTitleBackedCbv               = false;
 
     // Buffer accesses sorted by (nativeBuffer, bindingToken, byteOffset, relativeSlot).
     std::vector<BufferAccessEntry> bufferEntries;
+    // CpuMirrorRecordStore (recordId, kindAndGen) guards for all ReadSrv mirror records.
+    std::vector<BufferSrvRecordGuard> bufferSrvRecordGuards;
+    // Deduplicated per-shard VA epochs guarding all PendingRaw slots (buffer, texture, deferred-tex).
+    std::vector<PendingVaShardGuard> pendingVaShardGuards;
     // Deduped weak lifetimes (e.g., MirrorViewRecord / NativeView) that keep
     // nativeBuffer / counterBuffer alive without pinning VRAM past eviction.
     std::vector<std::weak_ptr<const void>> backingLifetimes;

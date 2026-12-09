@@ -11,14 +11,15 @@
 #include "test_common_runner.h"
 #include "tests/fixtures/device_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <optional>
 #include <semaphore>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -26,29 +27,104 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-bool TestConfigCachingAndOverrides() {
-    wchar_t prevVal[16]{};
-    const DWORD prevLen = ::GetEnvironmentVariableW(
-        L"PC_COMPAT_D3D12_GPU_PASS_PROFILE", prevVal, static_cast<DWORD>(std::size(prevVal)));
-    const bool hadPrev = (prevLen > 0u && prevLen < std::size(prevVal));
+constexpr wchar_t kGpuPassProfileEnv[] = L"PC_COMPAT_D3D12_GPU_PASS_PROFILE";
+constexpr std::string_view kGpuPassProfileProbe = "--gpu-pass-profile-config-probe=";
 
-    // Query once to latch startup env cache (must NOT bypass cache based on exe name).
-    const bool initial = pc_compat::gpu_pass_profiler::IsEnabled();
-    ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_GPU_PASS_PROFILE", initial ? L"0" : L"1");
-    bool ok = (pc_compat::gpu_pass_profiler::IsEnabled() == initial);
+std::wstring MakeGpuPassProfileChildEnvironment(const wchar_t* value) {
+    const LPWCH inherited = ::GetEnvironmentStringsW();
+    if (!inherited) return {};
+    const auto freeEnvironment = pc_compat::test_fixtures::MakeScopeExit([inherited]() noexcept {
+        ::FreeEnvironmentStringsW(inherited);
+    });
+    const std::wstring prefix = std::wstring(kGpuPassProfileEnv) + L'=';
+    const std::wstring replacement = value ? prefix + value : std::wstring{};
+    std::vector<std::wstring_view> entries;
+    for (const wchar_t* entry = inherited; *entry;) {
+        const std::wstring_view item(entry);
+        entry += item.size() + 1u;
+        if (item.size() < prefix.size() ||
+            ::CompareStringOrdinal(item.data(), static_cast<int>(prefix.size()),
+                                   prefix.data(), static_cast<int>(prefix.size()), TRUE) != CSTR_EQUAL) {
+            entries.push_back(item);
+        }
+    }
+    if (value) entries.push_back(replacement);
+    std::sort(entries.begin(), entries.end(), [](std::wstring_view a, std::wstring_view b) {
+        return ::CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
+                                      b.data(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
+    });
+    std::wstring block;
+    for (const auto item : entries) {
+        block.append(item);
+        block.push_back(L'\0');
+    }
+    if (block.empty()) block.push_back(L'\0');
+    block.push_back(L'\0');
+    return block;
+}
 
-    // Explicit programmatic override must toggle cleanly without touching exe-name checks.
-    pc_compat::gpu_pass_profiler::SetEnabledOverride(true);
-    ok &= pc_compat::gpu_pass_profiler::IsEnabled();
-    pc_compat::gpu_pass_profiler::SetEnabledOverride(false);
-    ok &= !pc_compat::gpu_pass_profiler::IsEnabled();
-    pc_compat::gpu_pass_profiler::SetEnabledOverride(std::nullopt);
-    ok &= (pc_compat::gpu_pass_profiler::IsEnabled() == initial);
+int RunGpuPassProfileConfigProbe(std::string_view mode) {
+    const bool enabled = mode == "on";
+    if (!enabled && mode != "off" && mode != "unset") return 2;
 
-    ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_GPU_PASS_PROFILE", hadPrev ? prevVal : nullptr);
-    std::puts(ok ? "PASS: runtime config caching is uniform across processes and honors explicit overrides"
-                 : "FAIL: runtime config caching or explicit overrides");
-    return ok;
+    wchar_t value[4]{};
+    ::SetLastError(ERROR_SUCCESS);
+    const DWORD length = ::GetEnvironmentVariableW(kGpuPassProfileEnv, value, ARRAYSIZE(value));
+    const bool expectedStartupEnvironment = mode == "unset"
+        ? length == 0u && ::GetLastError() == ERROR_ENVVAR_NOT_FOUND
+        : length == 1u && value[0] == (enabled ? L'1' : L'0');
+    if (!expectedStartupEnvironment) return 3;
+
+    using pc_compat::gpu_pass_profiler::IsEnabled;
+    if (IsEnabled() != enabled) return 4;
+    if (!::SetEnvironmentVariableW(kGpuPassProfileEnv, enabled ? L"0" : L"1")) return 5;
+    return IsEnabled() == enabled ? 0 : 6;
+}
+
+bool TestGpuPassProfileStartupConfig() {
+    using pc_compat::test_fixtures::ScopedHandle;
+    std::wstring exe(32768u, L'\0');
+    const DWORD len = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (len == 0u || len >= exe.size()) return false;
+    exe.resize(len);
+
+    // A fresh process tests each initial value without changing the parent process'
+    // environment or giving the production profiler a mutable test-only setting.
+    struct Mode {
+        const char* label;
+        const wchar_t* environmentValue;
+    };
+    for (const auto mode : {Mode{"unset", nullptr}, Mode{"off", L"0"}, Mode{"on", L"1"}}) {
+        auto environment = MakeGpuPassProfileChildEnvironment(mode.environmentValue);
+        if (environment.empty()) return false;
+        auto cmd = L"\"" + exe + L"\" " +
+            pc_compat::test_runner::Utf8ToWide(kGpuPassProfileProbe) +
+            pc_compat::test_runner::Utf8ToWide(mode.label);
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION child{};
+        if (!::CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment.data(), nullptr, &startup, &child)) {
+            std::printf("FAIL: cannot launch GPU pass profile probe (%s), error=%lu\n", mode.label, ::GetLastError());
+            return false;
+        }
+        const ScopedHandle process(child.hProcess);
+        const ScopedHandle thread(child.hThread);
+        const DWORD wait = ::WaitForSingleObject(process.Get(), 15000u);
+        if (wait != WAIT_OBJECT_0) {
+            ::TerminateProcess(process.Get(), 1u);
+            static_cast<void>(::WaitForSingleObject(process.Get(), 5000u));
+            std::printf("FAIL: GPU pass profile probe (%s) did not exit, wait=%lu\n", mode.label, wait);
+            return false;
+        }
+        DWORD code = 0u;
+        if (!::GetExitCodeProcess(process.Get(), &code) || code != 0u) {
+            std::printf("FAIL: GPU pass profile probe (%s), exit=%lu\n", mode.label, code);
+            return false;
+        }
+    }
+    std::puts("PASS: GPU pass profile startup unset/0/1 and first-read caching");
+    return true;
 }
 
 bool TestDxgiPollEpoch() {
@@ -255,6 +331,52 @@ bool TestNativeTimestampGpuReplay(ID3D12Device* dev, pc_compat::ScarlettCommandS
         firstTicks != 0 && ticks >= firstTicks && SUCCEEDED(submission.Drain());
     std::puts(ok ? "PASS: closed native GPU timestamp recording replays and republishes GPU query data"
                  : "FAIL: native GPU timestamp replay");
+    return ok;
+}
+
+bool TestEnabledGpuPassProfileSampling(ID3D12Device* dev, ID3D12CommandQueue* queue,
+                                       pc_compat::ScarlettCommandSubmission& submission) {
+    namespace profile = pc_compat::gpu_pass_profiler;
+    if (!profile::IsEnabled()) return true;
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (!dev || !queue ||
+        FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+        FAILED(dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            IID_PPV_ARGS(list.GetAddressOf())))) return false;
+
+    // The native replay case is the only user of this profiler in the test process.
+    constexpr auto kind = profile::PassKind::Other;
+    constexpr auto category = static_cast<size_t>(kind);
+    auto& samples = profile::Aggregator::Instance();
+    const auto listsBefore = samples.totalLists;
+    const auto scopesBefore = samples.totalScopes;
+    const auto callsBefore = samples.catCalls[category];
+    for (unsigned i = 0u; i < 2u; ++i) {
+        if (i != 0u && (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr)))) return false;
+        auto lease = profile::AcquireRecordingLease(dev, list.Get());
+        if (!lease) return false;
+        profile::NoteScope(lease.Get(), list.Get(), kind);
+        profile::NoteScope(lease.Get(), list.Get(), kind);
+        profile::ResolveLease(lease.Get(), list.Get());
+        if (FAILED(list->Close())) return false;
+        ID3D12CommandList* lists[]{list.Get()};
+        // Keep the profile lease local until Wait completes so its sample is published on this thread.
+        IUnknown* keepAlive[]{allocator.Get(), list.Get()};
+        UINT64 marker = 0u;
+        if (FAILED(submission.Execute(1u, lists, &marker, keepAlive)) || marker == 0u) return false;
+        auto fence = submission.ReferenceCompletionFence();
+        profile::NoteQueueTimestampFrequency(lease.Get(), queue);
+        profile::StampLeaseFence(lease.Get(), fence.Get(), marker);
+        if (FAILED(submission.Wait(marker))) return false;
+        lease.Reset();
+        if (FAILED(submission.Drain())) return false;
+    }
+    const bool ok = samples.freqHz != 0u && samples.totalLists == listsBefore + 2u &&
+        samples.totalScopes == scopesBefore + 2u && samples.catCalls[category] == callsBefore + 4u;
+    std::puts(ok ? "PASS: enabled GPU pass profiler collected two retired native timestamp recordings"
+                 : "FAIL: enabled GPU pass profiler did not collect both native timestamp recordings");
     return ok;
 }
 
@@ -1188,6 +1310,12 @@ bool TestResourcePoolCoreSuite(ID3D12Device* dev, pc_compat::ScarlettCommandSubm
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2) {
+        const std::string_view arg(argv[1]);
+        if (arg.starts_with(kGpuPassProfileProbe)) {
+            return RunGpuPassProfileConfigProbe(arg.substr(kGpuPassProfileProbe.size()));
+        }
+    }
     namespace tr = pc_compat::test_runner;
 
     pc_compat::test_fixtures::NativeDeviceFixture deviceFixture;
@@ -1200,9 +1328,9 @@ int main(int argc, char** argv) {
 
     const std::vector<tr::CaseSpec> cases = {
         {"config_caching_overrides", "cpu", nullptr, tr::kDepCpu, true, true, false,
-         "Uniform runtime config caching and explicit programmatic overrides (T03)",
+         "GPU pass profile startup unset/0/1 and first-read caching (T03)",
          [&](const tr::CaseContext&) {
-             return wrap(TestConfigCachingAndOverrides(), "config caching or overrides failed");
+             return wrap(TestGpuPassProfileStartupConfig(), "isolated GPU pass profile startup config failed");
          }},
         {"h06-dxgi-poll-epoch-cpu", "cpu", "h06,budget", tr::kDepCpu, true, true, false,
          "Concurrent DXGI budget polls publish once and preserve allocations booked during a sample",
@@ -1269,10 +1397,11 @@ int main(int argc, char** argv) {
                          "descriptor pressure drain retirement failed");
          }},
         {"native_timestamp_gpu_replay", "gpu", nullptr, tr::kDepGpu, true, true, false,
-         "Native GPU timestamp readback replay parity",
+         "Native GPU timestamp replay and opt-in pass profiler samples",
          [&](const tr::CaseContext&) {
-             return wrap(TestNativeTimestampGpuReplay(deviceFixture.Device(), *submission),
-                         "native timestamp GPU replay failed");
+             return wrap(TestNativeTimestampGpuReplay(deviceFixture.Device(), *submission) &&
+                         TestEnabledGpuPassProfileSampling(deviceFixture.Device(), sharedQueue.Get(), *submission),
+                         "native timestamp GPU replay or enabled GPU pass profiling failed");
          }},
         {"host_monotonic_timestamp_replay", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Host monotonic fallback timestamp replay parity",

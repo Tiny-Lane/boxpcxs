@@ -1495,15 +1495,9 @@ struct NeutralGrayUploadCtx {
         UINT dstBaseMip,
         UINT fullMipLevels,
         UINT slices,
-        bool isVolume,
-        bool waitSynchronously) noexcept
+        bool isVolume) noexcept
     {
-        if (!dev || !srcTex || !dstTex || fullMipLevels == 0u ||
-            srcBaseMip >= fullMipLevels || dstBaseMip >= fullMipLevels) {
-            return S_FALSE;
-        }
         const UINT overlapStart = (std::max)(srcBaseMip, dstBaseMip);
-        if (overlapStart >= fullMipLevels) return S_FALSE;
         const UINT srcMips = fullMipLevels - srcBaseMip;
         const UINT dstMips = fullMipLevels - dstBaseMip;
         const UINT effSlices = isVolume ? 1u : (std::max)(1u, slices);
@@ -1610,10 +1604,6 @@ struct NeutralGrayUploadCtx {
         g_neutralGrayAnySubmitted.store(true, std::memory_order_release);
         uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
         uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().NotifyAsyncSubmit();
-        if (waitSynchronously) {
-            WaitFenceLocked(targetVal, INFINITE);
-            SweepCompletedSlotsLocked();
-        }
         return S_OK;
     }
 
@@ -1963,7 +1953,7 @@ void EnsureReservedTileAsyncSubmitHook() noexcept
 }
 
 HRESULT CopyOverlappingTextureMips(
-    const void* ownerResolver,
+    const ScarlettSrvBackingResolver& ownerResolver,
     ID3D12Device* device,
     ID3D12Resource* srcTex,
     UINT srcBaseMip,
@@ -1971,23 +1961,17 @@ HRESULT CopyOverlappingTextureMips(
     UINT dstBaseMip,
     UINT fullMipLevels,
     UINT slices,
-    bool isVolume,
-    bool waitSynchronously) noexcept
+    bool isVolume) noexcept
 {
     if (!device || !srcTex || !dstTex || fullMipLevels == 0u ||
         srcBaseMip >= fullMipLevels || dstBaseMip >= fullMipLevels) {
         return S_FALSE;
     }
-    if (ownerResolver) {
-        auto ctx = NeutralGrayUploaderPool::Instance().Acquire(ownerResolver);
-        if (!ctx) return S_FALSE;
-        std::lock_guard<std::mutex> lock(ctx->mutex);
-        return ctx->CopyOverlappingMipsLocked(
-            device, srcTex, srcBaseMip, dstTex, dstBaseMip, fullMipLevels, slices, isVolume, waitSynchronously);
-    }
-    NeutralGrayUploadCtx oneShot;
-    return oneShot.CopyOverlappingMipsLocked(
-        device, srcTex, srcBaseMip, dstTex, dstBaseMip, fullMipLevels, slices, isVolume, true);
+    auto ctx = NeutralGrayUploaderPool::Instance().Acquire(&ownerResolver);
+    if (!ctx) return S_FALSE;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ctx->CopyOverlappingMipsLocked(
+        device, srcTex, srcBaseMip, dstTex, dstBaseMip, fullMipLevels, slices, isVolume);
 }
 
 void WaitForNeutralGrayIdle(ID3D12Device* device) noexcept

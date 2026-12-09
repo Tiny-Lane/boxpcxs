@@ -214,6 +214,12 @@ struct UmaBufferRefreshStats {
     UINT64 summaryFirstBinds = 0ull;
     UINT64 summaryZeroReadSkips = 0ull;
     UINT64 summaryFallbacks = 0ull;
+    UINT64 summaryFbUnresolvedBufSrv = 0ull;
+    UINT64 summaryFbForcedRescan = 0ull;
+    UINT64 summaryFbRangeShort = 0ull;
+    UINT64 summaryFbRegEpoch = 0ull;
+    UINT64 summaryFbMirrorEpoch = 0ull;
+    UINT64 summaryFbTlsCache = 0ull;
 };
 
 // Environment gate: PC_COMPAT_UMA_BUFFER_REFRESH (default enabled; "0" disables).
@@ -356,7 +362,8 @@ inline void FinalizeUmaSrvTokenDigest(UINT64& ioLo, UINT64& ioHi) noexcept
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     const TableResourceAccessSummary* summary,
     UINT refreshCount,
-    UINT* outSyncedCount = nullptr) noexcept;
+    UINT* outSyncedCount = nullptr,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr) noexcept;
 
 // Scans up to min(tableCount, 512) (or 256 when tableCount > 1024) CpuMirrorToken entries starting at titleHandle, refreshes
 // every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via ComputeBufferSrvByteRange + RefreshUmaBufferRange, and returns the
@@ -371,7 +378,8 @@ UINT RefreshTranslatedTableUmaBuffers(
     UINT tableCount,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {},
     const PreScannedTableUmaHint* preScannedHint = nullptr,
-    const TableResourceAccessSummary* accessSummary = nullptr) noexcept;
+    const TableResourceAccessSummary* accessSummary = nullptr,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr) noexcept;
 
 // Refreshes UMA backing memory for direct-visible BUFFER SRV views materialized in visibleHeap
 // (for shaders carrying kFeatSlotStrides that index ResourceDescriptorHeap outside bound tables).

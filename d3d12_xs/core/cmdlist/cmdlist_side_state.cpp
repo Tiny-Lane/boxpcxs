@@ -310,15 +310,23 @@ struct CmdXMemSectionEpochSet {
     std::array<CmdXMemPeerPoolGuard, kMaxPeerGuards> peerGuards{};
     uint8_t count = 0u;
     uint8_t peerGuardCount = 0u;
-    // Set when a MEM_PRIVATE range (zero section backing, zero physical aliases)
-    // is certified lock-free via a LogicalPoolPeerGeneration guard on its regionBase.
+    // Set when a non-pool range (MEM_PRIVATE or DirectNoPool with zero physical aliases)
+    // is certified lock-free via a LogicalPoolPeerGeneration(0) alias-topology guard.
     bool privateNoAliasGuard = false;
+    // Set when a solitary fast placeholder pool (HAS_LOGICAL_POOL_PEER == 0) with zero
+    // observed physical aliases is certified lock-free via PeerGuard(poolBase): any new
+    // peer pool bumps g_placeholderPoolTopoGen and any new overlapping section/external
+    // view bumps g_aliasTopologyMutationGen.
+    bool solitaryNoAliasGuard = false;
     // Set when two distinct same-size fast placeholder pools guard each other via
     // LogicalPoolPeerGeneration (each watches the other's poolMapGen + all same-size
     // peers + g_placeholderPoolTopoGen + g_nonFastPoolMapGen + g_aliasTopologyMutationGen).
     bool peerPairGuard = false;
 
-    bool Empty() const noexcept { return count == 0u && !privateNoAliasGuard && !peerPairGuard; }
+    bool Empty() const noexcept
+    {
+        return count == 0u && !privateNoAliasGuard && !solitaryNoAliasGuard && !peerPairGuard;
+    }
 
     bool TryAdd(const CmdXMemSectionEpochToken& tok) noexcept
     {
@@ -341,7 +349,8 @@ struct CmdXMemSectionEpochSet {
 
     bool TryAddPeerGuard(UINT64 address, UINT64 poolSize, UINT64 peerGen) noexcept
     {
-        if (address < 0x10000ull || poolSize == 0ull || peerGen == 0ull) {
+        const bool isGlobalNonPoolGuard = (address == 0ull && poolSize == 0ull);
+        if ((!isGlobalNonPoolGuard && (address < 0x10000ull || poolSize == 0ull)) || peerGen == 0ull) {
             return false;
         }
         for (uint8_t i = 0u; i < peerGuardCount; ++i) {
@@ -371,6 +380,7 @@ struct CmdXMemSectionEpochSet {
             }
         }
         merged.privateNoAliasGuard = merged.privateNoAliasGuard || other.privateNoAliasGuard;
+        merged.solitaryNoAliasGuard = merged.solitaryNoAliasGuard || other.solitaryNoAliasGuard;
         merged.peerPairGuard = merged.peerPairGuard || other.peerPairGuard;
         *this = merged;
         return true;
@@ -378,10 +388,10 @@ struct CmdXMemSectionEpochSet {
 
     bool AllUnchanged() const noexcept
     {
-        if (count == 0u && !privateNoAliasGuard && !peerPairGuard) {
+        if (count == 0u && !privateNoAliasGuard && !solitaryNoAliasGuard && !peerPairGuard) {
             return false;
         }
-        if (privateNoAliasGuard && peerGuardCount == 0u) {
+        if ((privateNoAliasGuard || solitaryNoAliasGuard) && peerGuardCount == 0u) {
             return false;
         }
         if (peerPairGuard && peerGuardCount < 2u) {
@@ -533,7 +543,10 @@ public:
         const UINT64 pageBase = address & ~0xFFFFull;
         const bool singlePage64k = ((endAddr - 1ull) & ~0xFFFFull) == pageBase;
         CmdXMemSectionEpochToken secTok{};
-        const bool hasSec = QueryCmdXMemSectionEpoch(pageBase, 0x10000ull, secTok);
+        const bool canHaveDirectSection =
+            meta.mappingCategory != XMEM_COMPAT_MAPPING_MANAGED_POOL_ALIAS &&
+            meta.mappingCategory != XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED;
+        const bool hasSec = canHaveDirectSection && QueryCmdXMemSectionEpoch(pageBase, 0x10000ull, secTok);
         if (outSecTok && outHasSecTok && hasSec && singlePage64k) {
             *outSecTok = secTok;
             *outHasSecTok = true;
@@ -602,13 +615,193 @@ enum class AliasRangeSafety : uint8_t {
     ManagedPoolDirect = 2u,
     ManagedPoolAlias = 3u,
     PrivateVirtualNoAlias = 4u,
+    ManagedPoolUnmapped = 5u,
+};
+
+// Lock-free table of observed fast placeholder pools (32 slots = kMaxFastPlaceholderPools in xmem).
+// Validates pool bounds and peer metadata lock-free via LogicalPoolPeerGeneration(poolBase)
+// (falling back to xmemMapGen when peerGen is unavailable), avoiding repeated contended
+// XMemCompatQueryRegionMetadata + VirtualQuery calls across 4 MiB chunks and multi-span aliases.
+class ObservedManagedPoolRegistry {
+public:
+    static constexpr size_t kSlots = 32u;
+
+    static ObservedManagedPoolRegistry& Instance() noexcept
+    {
+        static ObservedManagedPoolRegistry s_instance;
+        return s_instance;
+    }
+
+    void Observe(UINT64 poolBase, UINT64 poolSize, bool hasLogicalPeer, UINT64 curMapGen) noexcept
+    {
+        if (poolBase < 0x10000ull || poolSize == 0ull) {
+            return;
+        }
+        const UINT64 rawPeerGen = pc_compat::mapped_identity::LogicalPoolPeerGeneration(poolBase);
+        const UINT64 validPeerGen =
+            (rawPeerGen != 0ull && (rawPeerGen & 0x8000000000000000ull) == 0ull) ? rawPeerGen : 0ull;
+        const uint32_t peerFlag = hasLogicalPeer ? 1u : 0u;
+        for (size_t i = 0u; i < kSlots; ++i) {
+            if (slots_[i].state.load(std::memory_order_acquire) != 2u) {
+                continue;
+            }
+            if (slots_[i].base.load(std::memory_order_relaxed) == poolBase &&
+                slots_[i].size.load(std::memory_order_relaxed) == poolSize) {
+                if (slots_[i].hasLogicalPeer.load(std::memory_order_relaxed) == peerFlag &&
+                    slots_[i].peerGen.load(std::memory_order_relaxed) == validPeerGen &&
+                    (validPeerGen != 0ull || slots_[i].mapGen.load(std::memory_order_relaxed) == curMapGen)) {
+                    return;
+                }
+                uint32_t expected = 2u;
+                if (slots_[i].state.compare_exchange_strong(
+                        expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    slots_[i].hasLogicalPeer.store(peerFlag, std::memory_order_relaxed);
+                    slots_[i].peerGen.store(validPeerGen, std::memory_order_relaxed);
+                    slots_[i].mapGen.store(curMapGen, std::memory_order_relaxed);
+                    slots_[i].state.store(2u, std::memory_order_release);
+                }
+                return;
+            }
+        }
+        for (size_t i = 0u; i < kSlots; ++i) {
+            uint32_t expected = 0u;
+            if (slots_[i].state.compare_exchange_strong(
+                    expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                slots_[i].base.store(poolBase, std::memory_order_relaxed);
+                slots_[i].size.store(poolSize, std::memory_order_relaxed);
+                slots_[i].hasLogicalPeer.store(peerFlag, std::memory_order_relaxed);
+                slots_[i].peerGen.store(validPeerGen, std::memory_order_relaxed);
+                slots_[i].mapGen.store(curMapGen, std::memory_order_relaxed);
+                slots_[i].state.store(2u, std::memory_order_release);
+                return;
+            }
+        }
+        const size_t victim = nextOverwrite_.fetch_add(1u, std::memory_order_relaxed) & (kSlots - 1u);
+        uint32_t expected = 2u;
+        if (slots_[victim].state.compare_exchange_strong(
+                expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            slots_[victim].base.store(poolBase, std::memory_order_relaxed);
+            slots_[victim].size.store(poolSize, std::memory_order_relaxed);
+            slots_[victim].hasLogicalPeer.store(peerFlag, std::memory_order_relaxed);
+            slots_[victim].peerGen.store(validPeerGen, std::memory_order_relaxed);
+            slots_[victim].mapGen.store(curMapGen, std::memory_order_relaxed);
+            slots_[victim].state.store(2u, std::memory_order_release);
+        }
+    }
+
+    bool TryFindContainingPool(
+        UINT64 va, UINT64 byteSize, UINT64 curMapGen,
+        UINT64& outBase, UINT64& outSize, bool& outHasLogicalPeer, UINT64& outPeerGen) const noexcept
+    {
+        outBase = 0ull;
+        outSize = 0ull;
+        outHasLogicalPeer = false;
+        outPeerGen = 0ull;
+        if (va < 0x10000ull || byteSize == 0ull || byteSize > UINT64_MAX - va) {
+            return false;
+        }
+        for (size_t i = 0u; i < kSlots; ++i) {
+            if (slots_[i].state.load(std::memory_order_acquire) != 2u) {
+                continue;
+            }
+            const UINT64 b = slots_[i].base.load(std::memory_order_relaxed);
+            const UINT64 s = slots_[i].size.load(std::memory_order_relaxed);
+            const uint32_t hp = slots_[i].hasLogicalPeer.load(std::memory_order_relaxed);
+            const UINT64 pg = slots_[i].peerGen.load(std::memory_order_relaxed);
+            const UINT64 mg = slots_[i].mapGen.load(std::memory_order_relaxed);
+            if (slots_[i].state.load(std::memory_order_acquire) != 2u) {
+                continue;
+            }
+            if (b < 0x10000ull || s == 0ull || va < b || (va - b) >= s || byteSize > (s - (va - b))) {
+                continue;
+            }
+            if (pg != 0ull) {
+                const UINT64 curPg = pc_compat::mapped_identity::LogicalPoolPeerGeneration(b);
+                if (curPg != pg) {
+                    continue;
+                }
+                outBase = b;
+                outSize = s;
+                outHasLogicalPeer = (hp != 0u);
+                outPeerGen = curPg;
+                return true;
+            }
+            if (curMapGen != 0ull && mg == curMapGen) {
+                outBase = b;
+                outSize = s;
+                outHasLogicalPeer = (hp != 0u);
+                outPeerGen = 0ull;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool TryFindSameSizePeer(
+        UINT64 srcBase, UINT64 srcSize, UINT64 curMapGen,
+        UINT64& outPeerBase, UINT64* outVerifiedPeerGen = nullptr) const noexcept
+    {
+        outPeerBase = 0ull;
+        if (outVerifiedPeerGen) *outVerifiedPeerGen = 0ull;
+        if (srcBase < 0x10000ull || srcSize == 0ull) {
+            return false;
+        }
+        for (size_t i = 0u; i < kSlots; ++i) {
+            if (slots_[i].state.load(std::memory_order_acquire) != 2u) {
+                continue;
+            }
+            const UINT64 b = slots_[i].base.load(std::memory_order_relaxed);
+            const UINT64 s = slots_[i].size.load(std::memory_order_relaxed);
+            const UINT64 pg = slots_[i].peerGen.load(std::memory_order_relaxed);
+            const UINT64 mg = slots_[i].mapGen.load(std::memory_order_relaxed);
+            if (slots_[i].state.load(std::memory_order_acquire) != 2u) {
+                continue;
+            }
+            if (b >= 0x10000ull && b != srcBase && s == srcSize) {
+                if (pg != 0ull) {
+                    const UINT64 curPg = pc_compat::mapped_identity::LogicalPoolPeerGeneration(b);
+                    if (curPg == pg) {
+                        outPeerBase = b;
+                        if (outVerifiedPeerGen) *outVerifiedPeerGen = curPg;
+                        return true;
+                    }
+                    // Peer pool's own peerGen may have moved due to srcBase's poolMapGen;
+                    // caller falls back to live ClassifyAliasRange verification.
+                    outPeerBase = b;
+                    return true;
+                }
+                if (curMapGen != 0ull && mg == curMapGen) {
+                    outPeerBase = b;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+private:
+    struct Slot {
+        std::atomic<uint32_t> state{0u};
+        std::atomic<uint32_t> hasLogicalPeer{0u};
+        std::atomic<UINT64> base{0ull};
+        std::atomic<UINT64> size{0ull};
+        std::atomic<UINT64> peerGen{0ull};
+        std::atomic<UINT64> mapGen{0ull};
+    };
+    std::array<Slot, kSlots> slots_{};
+    std::atomic<size_t> nextOverwrite_{0u};
 };
 
 inline AliasRangeSafety ClassifyAliasRange(
-    UINT64 startVa, UINT64 byteSize, UINT64& outPeerPoolBase, UINT64& outPeerPoolSize) noexcept
+    UINT64 startVa, UINT64 byteSize, UINT64& outPeerPoolBase, UINT64& outPeerPoolSize,
+    bool* outHasLogicalPeer = nullptr, UINT64* outRegionEnd = nullptr,
+    bool* outFromWin32Private = nullptr) noexcept
 {
     outPeerPoolBase = 0ull;
     outPeerPoolSize = 0ull;
+    if (outHasLogicalPeer) *outHasLogicalPeer = false;
+    if (outRegionEnd) *outRegionEnd = 0ull;
+    if (outFromWin32Private) *outFromWin32Private = false;
     if (startVa < 0x10000ull || byteSize == 0ull || byteSize > UINT64_MAX - startVa) {
         return AliasRangeSafety::Unsafe;
     }
@@ -626,7 +819,32 @@ inline AliasRangeSafety ClassifyAliasRange(
                 }
             }
         }
-        if (!fn || !fn(startVa, &meta)) {
+        if (!fn) {
+            return AliasRangeSafety::Unsafe;
+        }
+        if (!fn(startVa, &meta)) {
+            // Ordinary Win32 MEM_COMMIT | MEM_PRIVATE memory (not tracked in XMem's
+            // virtualRegions, placeholderRegions, or activeMappings) has zero XMem
+            // physical aliases until a placeholder pool or external mapping is created.
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (::VirtualQuery(reinterpret_cast<LPCVOID>(static_cast<UINT_PTR>(startVa)), &mbi, sizeof(mbi)) != 0u &&
+                mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE) {
+                const UINT64 mbiBase = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(mbi.BaseAddress));
+                const UINT64 mbiSize = static_cast<UINT64>(mbi.RegionSize);
+                if (mbiBase >= 0x10000ull && mbiBase <= startVa && mbiSize > (startVa - mbiBase)) {
+                    if (outRegionEnd) {
+                        *outRegionEnd = (mbiSize <= UINT64_MAX - mbiBase) ? (mbiBase + mbiSize) : UINT64_MAX;
+                    }
+                    if (outFromWin32Private) {
+                        *outFromWin32Private = true;
+                    }
+                    if (byteSize <= (mbiSize - (startVa - mbiBase))) {
+                        outPeerPoolBase = mbiBase;
+                        outPeerPoolSize = mbiSize;
+                        return AliasRangeSafety::PrivateVirtualNoAlias;
+                    }
+                }
+            }
             return AliasRangeSafety::Unsafe;
         }
         const UINT64 postMapGen = pc_compat::mapped_identity::MappingGeneration();
@@ -634,9 +852,12 @@ inline AliasRangeSafety ClassifyAliasRange(
             FastXMemRegionMetaCache::Instance().Store(startVa, byteSize, curMapGen, meta);
         }
     }
-    if (meta.mappingCategory == XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED ||
-        meta.mappingCategory == XMEM_COMPAT_MAPPING_UNKNOWN) {
+    if (meta.mappingCategory == XMEM_COMPAT_MAPPING_UNKNOWN) {
         return AliasRangeSafety::Unsafe;
+    }
+    if (outRegionEnd && meta.regionBase <= startVa && meta.regionSize > (startVa - meta.regionBase)) {
+        *outRegionEnd = (meta.regionSize <= UINT64_MAX - meta.regionBase)
+            ? (meta.regionBase + meta.regionSize) : UINT64_MAX;
     }
     const bool coversFull =
         meta.regionBase <= startVa &&
@@ -645,14 +866,32 @@ inline AliasRangeSafety ClassifyAliasRange(
     if (!coversFull) {
         return AliasRangeSafety::Unsafe;
     }
+    const bool hasLogicalPeer = (meta.flags & XMEM_COMPAT_REGION_FLAG_HAS_LOGICAL_POOL_PEER) != 0u;
+    if (outHasLogicalPeer) {
+        *outHasLogicalPeer = hasLogicalPeer;
+    }
+    if (meta.mappingCategory == XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED) {
+        if (meta.regionBase >= 0x10000ull && meta.regionSize != 0ull) {
+            outPeerPoolBase = meta.regionBase;
+            outPeerPoolSize = meta.regionSize;
+            ObservedManagedPoolRegistry::Instance().Observe(
+                meta.regionBase, meta.regionSize, hasLogicalPeer, curMapGen);
+            return AliasRangeSafety::ManagedPoolUnmapped;
+        }
+        return AliasRangeSafety::Unsafe;
+    }
     if (meta.mappingCategory == XMEM_COMPAT_MAPPING_MANAGED_POOL_DIRECT) {
         outPeerPoolBase = meta.regionBase;
         outPeerPoolSize = meta.regionSize;
+        ObservedManagedPoolRegistry::Instance().Observe(
+            meta.regionBase, meta.regionSize, hasLogicalPeer, curMapGen);
         return AliasRangeSafety::ManagedPoolDirect;
     }
     if (meta.mappingCategory == XMEM_COMPAT_MAPPING_MANAGED_POOL_ALIAS) {
         outPeerPoolBase = meta.regionBase;
         outPeerPoolSize = meta.regionSize;
+        ObservedManagedPoolRegistry::Instance().Observe(
+            meta.regionBase, meta.regionSize, hasLogicalPeer, curMapGen);
         return AliasRangeSafety::ManagedPoolAlias;
     }
     if (meta.mappingCategory == XMEM_COMPAT_MAPPING_PRIVATE_VIRTUAL ||
@@ -696,7 +935,9 @@ inline bool QueryCmdXMemSectionEpochSet(
     UINT64 peerPoolSize = 0ull;
     const AliasRangeSafety safety =
         ClassifyAliasRange(startVa, byteSize, peerPoolBase, peerPoolSize);
-    if (safety == AliasRangeSafety::Unsafe || safety == AliasRangeSafety::ManagedPoolAlias) {
+    if (safety == AliasRangeSafety::Unsafe ||
+        safety == AliasRangeSafety::ManagedPoolAlias ||
+        safety == AliasRangeSafety::ManagedPoolUnmapped) {
         return false;
     }
     if (safety == AliasRangeSafety::PrivateVirtualNoAlias) {
@@ -704,18 +945,17 @@ inline bool QueryCmdXMemSectionEpochSet(
         // existing fast placeholder pools; any future alias after VirtualFree must either
         // register a new placeholder pool (g_placeholderPoolTopoGen) or map an external/
         // non-fast view (g_nonFastPoolMapGen / g_aliasTopologyMutationGen), all covered
-        // lock-free by LogicalPoolPeerGeneration(regionBase).
-        const UINT64 prePeerGen =
-            pc_compat::mapped_identity::LogicalPoolPeerGeneration(peerPoolBase);
+        // lock-free by LogicalPoolPeerGeneration(0) (deduplicated across multi-chunk spans).
+        const UINT64 prePeerGen = pc_compat::mapped_identity::LogicalPoolPeerGeneration(0ull);
         if (prePeerGen == 0ull || (prePeerGen & 0x8000000000000000ull) != 0ull) {
             return false;
         }
-        if (!outSet.TryAddPeerGuard(peerPoolBase, peerPoolSize, prePeerGen)) {
+        if (!outSet.TryAddPeerGuard(0ull, 0ull, prePeerGen)) {
             outSet = {};
             return false;
         }
         outSet.privateNoAliasGuard = true;
-        if (pc_compat::mapped_identity::LogicalPoolPeerGeneration(peerPoolBase) != prePeerGen) {
+        if (pc_compat::mapped_identity::LogicalPoolPeerGeneration(0ull) != prePeerGen) {
             outSet = {};
             return false;
         }
@@ -1273,6 +1513,8 @@ public:
         if (outEpochs.Empty()) {
             return false;
         }
+        const UINT64 curMapGen = pc_compat::mapped_identity::MappingGeneration();
+        auto& poolReg = ObservedManagedPoolRegistry::Instance();
         for (const auto& s : chunkSpans) {
             // Fast path: logical peer alias inside a same-size fast placeholder pool
             // (ManagedPoolAlias or ManagedPoolDirect) is already covered by srcSecEpochs'
@@ -1282,14 +1524,23 @@ public:
             if (srcSecEpochs.peerGuardCount > 0u) {
                 UINT64 aliasPoolBase = 0ull;
                 UINT64 aliasPoolSize = 0ull;
-                const AliasRangeSafety aliasSafety =
-                    ClassifyAliasRange(s.aliasVa, s.bytes, aliasPoolBase, aliasPoolSize);
-                if (aliasSafety == AliasRangeSafety::ManagedPoolAlias ||
-                    aliasSafety == AliasRangeSafety::ManagedPoolDirect) {
+                bool aliasHasPeer = false;
+                UINT64 aliasPeerGen = 0ull;
+                bool isManagedAliasPool = poolReg.TryFindContainingPool(
+                    s.aliasVa, s.bytes, curMapGen, aliasPoolBase, aliasPoolSize, aliasHasPeer, aliasPeerGen);
+                if (!isManagedAliasPool) {
+                    const AliasRangeSafety aliasSafety =
+                        ClassifyAliasRange(s.aliasVa, s.bytes, aliasPoolBase, aliasPoolSize);
+                    isManagedAliasPool =
+                        (aliasSafety == AliasRangeSafety::ManagedPoolAlias ||
+                         aliasSafety == AliasRangeSafety::ManagedPoolDirect ||
+                         aliasSafety == AliasRangeSafety::ManagedPoolUnmapped);
+                }
+                if (isManagedAliasPool) {
                     bool coveredBySrcPeerGuard = false;
                     for (uint8_t gi = 0u; gi < srcSecEpochs.peerGuardCount; ++gi) {
                         const auto& g = srcSecEpochs.peerGuards[gi];
-                        if (g.address != aliasPoolBase && g.poolSize == aliasPoolSize) {
+                        if (g.address != 0ull && g.address != aliasPoolBase && g.poolSize == aliasPoolSize) {
                             coveredBySrcPeerGuard = true;
                             break;
                         }
@@ -1313,23 +1564,37 @@ public:
         return !outEpochs.Empty();
     }
 
+    // Failure reason codes for TryCertifyAliasRange profiling diagnostics.
+    static constexpr uint8_t kCertFailNone = 0u;
+    static constexpr uint8_t kCertFailUnsafe = 1u;
+    static constexpr uint8_t kCertFailPeerGen = 2u;
+    static constexpr uint8_t kCertFailNoPeer = 3u;
+    static constexpr uint8_t kCertFailSpanOrPost = 4u;
+
     // Certify [rangeBegin, rangeEnd) together with its observed physical alias spans using
-    // lock-free section epoch tokens + peer-pool guards. Supports DirectNoPool,
-    // ManagedPoolDirect, and ManagedPoolAlias (pairing PeerGuard(srcPool) with a same-size
-    // direct peer's PeerGuard(directPeer) + direct section tokens so mutations in srcPool,
-    // directPeer, any other same-size peer, pool topology, or non-fast-pool aliases all
-    // invalidate AllUnchanged()).
+    // lock-free section epoch tokens + peer-pool / alias-topology guards. Supports:
+    //  - PrivateVirtualNoAlias (including Win32 MEM_PRIVATE split by RO page guards)
+    //  - DirectNoPool (single or multi-view non-placeholder mappings with 0 aliases)
+    //  - Solitary ManagedPool* (HAS_LOGICAL_POOL_PEER == 0 with 0 aliases; guarded by
+    //    PeerGuard(srcPoolBase) covering g_placeholderPoolTopoGen + g_aliasTopologyMutationGen)
+    //  - Paired ManagedPoolDirect / ManagedPoolAlias / ManagedPoolUnmapped via peerPairGuard
     static bool TryCertifyAliasRange(
         UINT64 rangeBegin,
         UINT64 rangeEnd,
         std::span<const XMemCompatPhysicalAliasSpan> localSpans,
         const CmdXMemSectionEpochSet* preQueriedSrcSecSet,
         bool preQueriedAttempted,
-        CmdXMemSectionEpochSet& outCombinedSecSet) noexcept
+        CmdXMemSectionEpochSet& outCombinedSecSet,
+        uint8_t* outFailReason = nullptr) noexcept
     {
         outCombinedSecSet = {};
-        if (rangeEnd <= rangeBegin) {
+        if (outFailReason) *outFailReason = kCertFailNone;
+        const auto failWith = [&](uint8_t reason) noexcept -> bool {
+            if (outFailReason) *outFailReason = reason;
             return false;
+        };
+        if (rangeEnd <= rangeBegin) {
+            return failWith(kCertFailUnsafe);
         }
         const UINT64 rangeBytes = rangeEnd - rangeBegin;
         CmdXMemSectionEpochSet srcSecSet{};
@@ -1345,40 +1610,169 @@ public:
                 outCombinedSecSet = srcSecSet;
                 return true;
             }
-            if (srcSecSet.privateNoAliasGuard) {
-                return false;
+            if (srcSecSet.privateNoAliasGuard || srcSecSet.solitaryNoAliasGuard) {
+                return failWith(kCertFailSpanOrPost);
             }
-            return CollectAliasSectionEpochs(localSpans, srcSecSet, outCombinedSecSet);
+            if (CollectAliasSectionEpochs(localSpans, srcSecSet, outCombinedSecSet)) {
+                return true;
+            }
+            return failWith(kCertFailSpanOrPost);
         }
-        if (localSpans.empty()) {
-            return false;
-        }
+
+        const auto certifyNonPoolZeroAlias = [&]() noexcept -> bool {
+            const UINT64 preBaseGen = pc_compat::mapped_identity::LogicalPoolPeerGeneration(0ull);
+            if (preBaseGen == 0ull || (preBaseGen & 0x8000000000000000ull) != 0ull) {
+                return failWith(kCertFailPeerGen);
+            }
+            CmdXMemSectionEpochSet nonPoolSet{};
+            if (!nonPoolSet.TryAddPeerGuard(0ull, 0ull, preBaseGen)) {
+                return failWith(kCertFailSpanOrPost);
+            }
+            nonPoolSet.privateNoAliasGuard = true;
+            if (pc_compat::mapped_identity::LogicalPoolPeerGeneration(0ull) != preBaseGen) {
+                return failWith(kCertFailSpanOrPost);
+            }
+            outCombinedSecSet = nonPoolSet;
+            return true;
+        };
+
+        const UINT64 curMapGen = pc_compat::mapped_identity::MappingGeneration();
+        auto& poolReg = ObservedManagedPoolRegistry::Instance();
         UINT64 srcPoolBase = 0ull;
         UINT64 srcPoolSize = 0ull;
+        bool srcHasLogicalPeer = false;
+        UINT64 cachedSrcPeerGen = 0ull;
+        AliasRangeSafety srcSafety = AliasRangeSafety::Unsafe;
+        bool srcInManagedPool = poolReg.TryFindContainingPool(
+            rangeBegin, rangeBytes, curMapGen, srcPoolBase, srcPoolSize, srcHasLogicalPeer, cachedSrcPeerGen);
+
         const auto isManagedPoolSafety = [](AliasRangeSafety safety) noexcept {
             return safety == AliasRangeSafety::ManagedPoolAlias ||
-                   safety == AliasRangeSafety::ManagedPoolDirect;
+                   safety == AliasRangeSafety::ManagedPoolDirect ||
+                   safety == AliasRangeSafety::ManagedPoolUnmapped;
         };
-        if (!isManagedPoolSafety(ClassifyAliasRange(rangeBegin, rangeBytes, srcPoolBase, srcPoolSize))) {
-            // Sparse managed-pool buffers whose leading page is PLACEHOLDER_UNMAPPED
-            // can still be certified when their first live alias span sits inside an
-            // enclosing fast placeholder pool (directPeer's PeerGuard watches srcPoolBase).
-            const UINT64 probeVa = rangeBegin + localSpans[0].sourceOffset;
-            if (!isManagedPoolSafety(ClassifyAliasRange(probeVa, 4096ull, srcPoolBase, srcPoolSize)) ||
-                srcPoolBase > rangeBegin ||
-                rangeBytes > srcPoolSize ||
-                (rangeBegin - srcPoolBase) > (srcPoolSize - rangeBytes)) {
-                return false;
+
+        if (!srcInManagedPool) {
+            UINT64 firstRegionEnd = 0ull;
+            bool firstWin32Priv = false;
+            srcSafety = ClassifyAliasRange(
+                rangeBegin, rangeBytes, srcPoolBase, srcPoolSize,
+                &srcHasLogicalPeer, &firstRegionEnd, &firstWin32Priv);
+            srcInManagedPool = isManagedPoolSafety(srcSafety);
+
+            if (!srcInManagedPool && localSpans.empty()) {
+                if (srcSafety == AliasRangeSafety::PrivateVirtualNoAlias ||
+                    srcSafety == AliasRangeSafety::DirectNoPool) {
+                    return certifyNonPoolZeroAlias();
+                }
+                // Handle multi-subregion non-pool spans:
+                // (a) Win32 MEM_COMMIT | MEM_PRIVATE split by RO page guards (VirtualQuery walk), or
+                // (b) adjacent < 4 MiB DirectNoPool / PrivateVirtual regions (up to 16 regions).
+                if (firstWin32Priv && firstRegionEnd > rangeBegin && firstRegionEnd < rangeEnd) {
+                    UINT64 cursor = firstRegionEnd;
+                    bool allWin32Priv = true;
+                    for (unsigned step = 0u; step < 64u && cursor < rangeEnd; ++step) {
+                        MEMORY_BASIC_INFORMATION mbi{};
+                        if (::VirtualQuery(reinterpret_cast<LPCVOID>(static_cast<UINT_PTR>(cursor)),
+                                           &mbi, sizeof(mbi)) == 0u ||
+                            mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE) {
+                            allWin32Priv = false;
+                            break;
+                        }
+                        const UINT64 mbiBase = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(mbi.BaseAddress));
+                        const UINT64 mbiSize = static_cast<UINT64>(mbi.RegionSize);
+                        if (mbiBase > cursor || mbiSize == 0ull || mbiSize <= (cursor - mbiBase)) {
+                            allWin32Priv = false;
+                            break;
+                        }
+                        const UINT64 stepEnd = (mbiSize <= UINT64_MAX - mbiBase) ? (mbiBase + mbiSize) : UINT64_MAX;
+                        if (stepEnd <= cursor) {
+                            allWin32Priv = false;
+                            break;
+                        }
+                        cursor = stepEnd;
+                    }
+                    if (allWin32Priv && cursor >= rangeEnd) {
+                        return certifyNonPoolZeroAlias();
+                    }
+                } else if (firstRegionEnd > rangeBegin && firstRegionEnd < rangeEnd) {
+                    UINT64 subBase = 0ull;
+                    UINT64 subSize = 0ull;
+                    UINT64 subEnd = 0ull;
+                    const AliasRangeSafety headSafety = ClassifyAliasRange(
+                        rangeBegin, (std::min)(rangeEnd - rangeBegin, firstRegionEnd - rangeBegin),
+                        subBase, subSize, nullptr, &subEnd);
+                    if (headSafety == AliasRangeSafety::DirectNoPool ||
+                        headSafety == AliasRangeSafety::PrivateVirtualNoAlias) {
+                        UINT64 cursor = firstRegionEnd;
+                        bool allNonPool = true;
+                        for (unsigned step = 0u; step < 16u && cursor < rangeEnd; ++step) {
+                            UINT64 sB = 0ull, sS = 0ull, sE = 0ull;
+                            const AliasRangeSafety st = ClassifyAliasRange(
+                                cursor, 4096ull, sB, sS, nullptr, &sE);
+                            if ((st != AliasRangeSafety::DirectNoPool &&
+                                 st != AliasRangeSafety::PrivateVirtualNoAlias) ||
+                                sE <= cursor) {
+                                allNonPool = false;
+                                break;
+                            }
+                            cursor = sE;
+                        }
+                        if (allNonPool && cursor >= rangeEnd) {
+                            return certifyNonPoolZeroAlias();
+                        }
+                    }
+                }
+                return failWith(kCertFailUnsafe);
+            }
+
+            if (!srcInManagedPool) {
+                // Sparse managed-pool buffers whose leading page is unmapped outside
+                // ObservedManagedPoolRegistry can still be certified when their first live
+                // alias span sits inside an enclosing fast placeholder pool.
+                const UINT64 probeVa = rangeBegin + localSpans[0].sourceOffset;
+                srcInManagedPool = poolReg.TryFindContainingPool(
+                    probeVa, 4096ull, curMapGen, srcPoolBase, srcPoolSize, srcHasLogicalPeer, cachedSrcPeerGen);
+                if (!srcInManagedPool) {
+                    srcSafety = ClassifyAliasRange(probeVa, 4096ull, srcPoolBase, srcPoolSize, &srcHasLogicalPeer);
+                    srcInManagedPool = isManagedPoolSafety(srcSafety);
+                }
+                if (!srcInManagedPool ||
+                    srcPoolBase > rangeBegin ||
+                    rangeBytes > srcPoolSize ||
+                    (rangeBegin - srcPoolBase) > (srcPoolSize - rangeBytes)) {
+                    return failWith(kCertFailUnsafe);
+                }
             }
         }
-        const UINT64 preSrcPeerGen =
-            pc_compat::mapped_identity::LogicalPoolPeerGeneration(srcPoolBase);
+
+        const UINT64 preSrcPeerGen = (cachedSrcPeerGen != 0ull)
+            ? cachedSrcPeerGen
+            : pc_compat::mapped_identity::LogicalPoolPeerGeneration(srcPoolBase);
         if (preSrcPeerGen == 0ull || (preSrcPeerGen & 0x8000000000000000ull) != 0ull) {
-            return false;
+            return failWith(kCertFailPeerGen);
         }
+
+        // Fast solitary placeholder pool with 0 physical aliases: no same-size peer pool
+        // exists, so any future alias MUST create a placeholder pool (g_placeholderPoolTopoGen)
+        // or map an overlapping section/external view (g_aliasTopologyMutationGen) or non-fast
+        // pool (g_nonFastPoolMapGen) -- all guarded lock-free by PeerGuard(srcPoolBase).
+        if (localSpans.empty() && !srcHasLogicalPeer) {
+            CmdXMemSectionEpochSet solitarySet{};
+            if (!solitarySet.TryAddPeerGuard(srcPoolBase, srcPoolSize, preSrcPeerGen)) {
+                return failWith(kCertFailSpanOrPost);
+            }
+            solitarySet.solitaryNoAliasGuard = true;
+            if (pc_compat::mapped_identity::LogicalPoolPeerGeneration(srcPoolBase) != preSrcPeerGen) {
+                return failWith(kCertFailSpanOrPost);
+            }
+            outCombinedSecSet = solitarySet;
+            return true;
+        }
+
         CmdXMemSectionEpochSet combined{};
         if (!combined.TryAddPeerGuard(srcPoolBase, srcPoolSize, preSrcPeerGen)) {
-            return false;
+            return failWith(kCertFailSpanOrPost);
         }
         bool hasOwnPoolMonitor = false;
         for (const auto& s : localSpans) {
@@ -1386,47 +1780,103 @@ public:
             // sits inside a distinct same-size fast placeholder pool. Together those two
             // guards monitor srcPoolBase.poolMapGen, aliasPoolBase.poolMapGen, every other
             // same-size peer pool, pool topology, non-fast pools, and all cross-pool or
-            // external aliases (g_aliasTopologyMutationGen) without exhausting kMaxTokens=4.
+            // external aliases (g_aliasTopologyMutationGen) without exhausting kMaxTokens.
             UINT64 aliasPoolBase = 0ull;
             UINT64 aliasPoolSize = 0ull;
-            if (isManagedPoolSafety(ClassifyAliasRange(s.aliasVa, s.bytes, aliasPoolBase, aliasPoolSize)) &&
-                aliasPoolBase != srcPoolBase && aliasPoolSize == srcPoolSize) {
-                if (!hasOwnPoolMonitor) {
-                    const UINT64 peerGen =
-                        pc_compat::mapped_identity::LogicalPoolPeerGeneration(aliasPoolBase);
-                    if (peerGen == 0ull || (peerGen & 0x8000000000000000ull) != 0ull ||
-                        !combined.TryAddPeerGuard(aliasPoolBase, aliasPoolSize, peerGen)) {
-                        return false;
+            bool aliasHasPeer = false;
+            UINT64 aliasCachedPeerGen = 0ull;
+            bool aliasInManagedPool = poolReg.TryFindContainingPool(
+                s.aliasVa, s.bytes, curMapGen, aliasPoolBase, aliasPoolSize, aliasHasPeer, aliasCachedPeerGen);
+            if (!aliasInManagedPool) {
+                aliasInManagedPool = isManagedPoolSafety(
+                    ClassifyAliasRange(s.aliasVa, s.bytes, aliasPoolBase, aliasPoolSize));
+            }
+            if (aliasInManagedPool && aliasPoolSize == srcPoolSize) {
+                if (aliasPoolBase != srcPoolBase) {
+                    if (!hasOwnPoolMonitor) {
+                        const UINT64 peerGen = (aliasCachedPeerGen != 0ull)
+                            ? aliasCachedPeerGen
+                            : pc_compat::mapped_identity::LogicalPoolPeerGeneration(aliasPoolBase);
+                        if (peerGen == 0ull || (peerGen & 0x8000000000000000ull) != 0ull ||
+                            !combined.TryAddPeerGuard(aliasPoolBase, aliasPoolSize, peerGen)) {
+                            return failWith((peerGen == 0ull || (peerGen & 0x8000000000000000ull) != 0ull)
+                                ? kCertFailPeerGen : kCertFailSpanOrPost);
+                        }
+                        hasOwnPoolMonitor = true;
                     }
-                    hasOwnPoolMonitor = true;
+                    continue;
                 }
-                continue;
+                // Same-pool alias inside a paired pool is also covered once a same-size
+                // peer pool guard watches srcPoolBase.poolMapGen + g_aliasTopologyMutationGen.
+                if (srcHasLogicalPeer) {
+                    continue;
+                }
             }
             CmdXMemSectionEpochSet aliasSet{};
             if (QueryCmdXMemSectionEpochSet(s.aliasVa, s.bytes, aliasSet)) {
                 if (!combined.TryMergeFrom(aliasSet)) {
-                    return false;
+                    return failWith(kCertFailSpanOrPost);
                 }
                 for (uint8_t gi = 0u; gi < aliasSet.peerGuardCount; ++gi) {
                     const auto& g = aliasSet.peerGuards[gi];
-                    if (g.address != srcPoolBase && g.poolSize == srcPoolSize) {
+                    if (g.address != 0ull && g.address != srcPoolBase && g.poolSize == srcPoolSize) {
                         hasOwnPoolMonitor = true;
                     }
                 }
                 continue;
             }
-            return false;
+            return failWith(kCertFailSpanOrPost);
+        }
+        if (!hasOwnPoolMonitor) {
+            // 0-alias or same-pool paired ManagedPool range: pair PeerGuard(srcPoolBase) with a
+            // live-verified same-size peer fast placeholder pool so all mappings/unmappings
+            // in srcPoolBase, the peer pool, all other same-size peers, pool topology, and
+            // non-fast/external alias mutations invalidate AllUnchanged().
+            UINT64 candidatePeerBase = 0ull;
+            UINT64 verifiedPeerGen = 0ull;
+            if (!poolReg.TryFindSameSizePeer(
+                    srcPoolBase, srcPoolSize, curMapGen, candidatePeerBase, &verifiedPeerGen) &&
+                srcSafety == AliasRangeSafety::ManagedPoolAlias) {
+                const UINT64 translatedVa = pc_compat::TranslateScarlettUmaAlias(rangeBegin);
+                if (translatedVa >= 0x10000ull && translatedVa != rangeBegin) {
+                    UINT64 tBase = 0ull;
+                    UINT64 tSize = 0ull;
+                    if (isManagedPoolSafety(ClassifyAliasRange(translatedVa, 4096ull, tBase, tSize)) &&
+                        tBase != srcPoolBase && tSize == srcPoolSize) {
+                        candidatePeerBase = tBase;
+                    }
+                }
+            }
+            if (candidatePeerBase >= 0x10000ull && candidatePeerBase != srcPoolBase) {
+                if (verifiedPeerGen != 0ull && (verifiedPeerGen & 0x8000000000000000ull) == 0ull) {
+                    if (combined.TryAddPeerGuard(candidatePeerBase, srcPoolSize, verifiedPeerGen)) {
+                        hasOwnPoolMonitor = true;
+                    }
+                } else {
+                    UINT64 verifiedBase = 0ull;
+                    UINT64 verifiedSize = 0ull;
+                    if (isManagedPoolSafety(ClassifyAliasRange(candidatePeerBase, 4096ull, verifiedBase, verifiedSize)) &&
+                        verifiedBase == candidatePeerBase && verifiedSize == srcPoolSize) {
+                        const UINT64 peerGen =
+                            pc_compat::mapped_identity::LogicalPoolPeerGeneration(candidatePeerBase);
+                        if (peerGen != 0ull && (peerGen & 0x8000000000000000ull) == 0ull &&
+                            combined.TryAddPeerGuard(candidatePeerBase, srcPoolSize, peerGen)) {
+                            hasOwnPoolMonitor = true;
+                        }
+                    }
+                }
+            }
         }
         if (hasOwnPoolMonitor && combined.peerGuardCount >= 2u) {
             combined.peerPairGuard = true;
         }
         if (combined.Empty() || !hasOwnPoolMonitor) {
-            return false;
+            return failWith(kCertFailNoPeer);
         }
         const UINT64 postSrcPeerGen =
             pc_compat::mapped_identity::LogicalPoolPeerGeneration(srcPoolBase);
         if (postSrcPeerGen != preSrcPeerGen || !combined.AllUnchanged()) {
-            return false;
+            return failWith(kCertFailSpanOrPost);
         }
         outCombinedSecSet = combined;
         return true;
@@ -1558,10 +2008,20 @@ public:
         agg.registryUnaliased = (excludeNative != nullptr);
         agg.usedSectionEpoch = true;
         agg.sectionEpochsComplete = true;
-        for (UINT64 a = firstAligned; ; a += kChunkBytes) {
+        for (UINT64 a = firstAligned; ; a += XMemNoPhysicalAliasChunkCache::kChunkBytes) {
             const UINT64 cBegin = (std::max)(a, bindingBase);
             const UINT64 cEnd = (std::min)(a + kChunkBytes, bindEnd);
-            const auto hit = LookupChunk(cBegin, cEnd, bufMutEpoch, curXmemMapGen, excludeNative);
+            UINT64 spanOrigin = cBegin;
+            auto hit = LookupChunk(cBegin, cEnd, bufMutEpoch, curXmemMapGen, excludeNative);
+            if (!hit.allXmemCached && (cBegin != a || cEnd != a + kChunkBytes) &&
+                a >= 0x10000ull && a <= UINT64_MAX - kChunkBytes) {
+                auto alignedHit = LookupChunk(a, a + kChunkBytes, 0ull, curXmemMapGen, nullptr);
+                if (alignedHit.allXmemCached) {
+                    hit = std::move(alignedHit);
+                    hit.registryUnaliased = false;
+                    spanOrigin = a;
+                }
+            }
             if (!hit.allXmemCached) {
                 if (outClippedSpans) {
                     outClippedSpans->clear();
@@ -1575,7 +2035,7 @@ public:
                 agg.hasKnownAlias = true;
                 agg.hasCachedAliases = true;
                 if (outClippedSpans && hit.aliasSpans &&
-                    !AppendClippedChunkSpans(cBegin, *hit.aliasSpans, queryStart, queryEnd, *outClippedSpans)) {
+                    !AppendClippedChunkSpans(spanOrigin, *hit.aliasSpans, queryStart, queryEnd, *outClippedSpans)) {
                     outClippedSpans->clear();
                     CheckResult miss{};
                     miss.hasKnownAlias = true;
@@ -4262,6 +4722,10 @@ struct SelectiveUavProfCounters {
     std::atomic<UINT64> aliasPlanQueryTicks{0ull};
     std::atomic<UINT64> aliasPlanResolveTicks{0ull};
     std::atomic<UINT64> aliasPlanSnapshotTicks{0ull};
+    std::atomic<UINT64> aliasPlanEarlySkipTicks{0ull};
+    std::atomic<UINT64> aliasPlanRealCopyTicks{0ull};
+    std::atomic<UINT64> aliasPlanShadowOverlapTicks{0ull};
+    std::atomic<UINT64> aliasPlanMapGenChangeTicks{0ull};
     std::atomic<UINT64> aliasCopyTicks{0ull};
     std::atomic<UINT64> metaTicks{0ull};
     std::atomic<UINT64> accessTicks{0ull};
@@ -4300,6 +4764,10 @@ struct SelectiveUavProfCounters {
     std::atomic<UINT64> aliasQuerySnCalls{0ull};
     std::atomic<UINT64> aliasNoChunkRange{0ull};
     std::atomic<UINT64> aliasNoSecEpoch{0ull};
+    std::atomic<UINT64> aliasNsUnsafe{0ull};
+    std::atomic<UINT64> aliasNsPeerGen{0ull};
+    std::atomic<UINT64> aliasNsNoPeer{0ull};
+    std::atomic<UINT64> aliasNsSpanFail{0ull};
     std::atomic<UINT64> aliasOverflowSpans{0ull};
     std::atomic<UINT64> aliasMaxQueryBytes{0ull};
     std::atomic<UINT64> aliasTargetsFound{0ull};
@@ -5090,10 +5558,12 @@ HRESULT CollectBufferAliasTargets(
     CmdXMemSectionEpochSet* outSectionEpochs = nullptr,
     const ID3D12Resource* selfResource = nullptr,
     const pc_compat::WritableBufferTileLayout* selfTiles = nullptr,
-    size_t* outSelfSkipped = nullptr) noexcept
+    size_t* outSelfSkipped = nullptr,
+    bool* outRanXmemQuery = nullptr) noexcept
 {
     if (outUsedGlobalXmemMapGen) *outUsedGlobalXmemMapGen = false;
     if (outSectionEpochs) *outSectionEpochs = {};
+    if (outRanXmemQuery) *outRanXmemQuery = false;
     const bool profEnabled = IsPhaseProfileEnabledFast();
     const UINT64 queryBytes = window.end - window.begin;
     UINT64 firstAligned = 0ull;
@@ -5124,6 +5594,25 @@ HRESULT CollectBufferAliasTargets(
             }
         }
         return true;
+    };
+
+    const auto recordCertFail = [&](uint8_t reason) noexcept {
+        if (!profEnabled) return;
+        g_selectiveUavProf.aliasNoSecEpoch.fetch_add(1ull, std::memory_order_relaxed);
+        switch (reason) {
+        case XMemNoPhysicalAliasChunkCache::kCertFailUnsafe:
+            g_selectiveUavProf.aliasNsUnsafe.fetch_add(1ull, std::memory_order_relaxed);
+            break;
+        case XMemNoPhysicalAliasChunkCache::kCertFailPeerGen:
+            g_selectiveUavProf.aliasNsPeerGen.fetch_add(1ull, std::memory_order_relaxed);
+            break;
+        case XMemNoPhysicalAliasChunkCache::kCertFailNoPeer:
+            g_selectiveUavProf.aliasNsNoPeer.fetch_add(1ull, std::memory_order_relaxed);
+            break;
+        default:
+            g_selectiveUavProf.aliasNsSpanFail.fetch_add(1ull, std::memory_order_relaxed);
+            break;
+        }
     };
 
     XMemNoPhysicalAliasChunkCache::CheckResult rangeHit{};
@@ -5166,7 +5655,9 @@ HRESULT CollectBufferAliasTargets(
                     registry.BufferMutationEpoch() == expectedRegistryEpoch) {
                     CmdXMemSectionEpochSet secSet = rangeHit.usedSectionEpoch ? rangeHit.sectionEpochs : CmdXMemSectionEpochSet{};
                     const bool hasSec = !secSet.Empty() ||
-                        QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet);
+                        QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet) ||
+                        XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
+                            cBegin, cEnd, {}, nullptr, true, secSet);
                     if (hasSec || expectedXmemMapGen != 0ull) {
                         chunkCache.StoreChunk(
                             cBegin, cEnd, expectedXmemMapGen,
@@ -5186,7 +5677,6 @@ HRESULT CollectBufferAliasTargets(
         if (!stableGen) return HRESULT_FROM_WIN32(ERROR_RETRY);
         expectedXmemMapGen = *stableGen;
     }
-    if (outUsedGlobalXmemMapGen) *outUsedGlobalXmemMapGen = true;
 
     const auto snapshotMatches = [&]() noexcept {
         return (expectedRegistryEpoch & 1ull) == 0ull &&
@@ -5199,15 +5689,21 @@ HRESULT CollectBufferAliasTargets(
         UINT64 cBegin, UINT64 cEnd, UINT64 qStart,
         std::span<const XMemCompatPhysicalAliasSpan> qSpans,
         const CmdXMemSectionEpochSet* preQueriedSecSet = nullptr,
-        CmdXMemSectionEpochSet* outStoredSecSet = nullptr) noexcept {
+        CmdXMemSectionEpochSet* outStoredSecSet = nullptr,
+        bool preQueriedAttempted = false,
+        bool allowRegOverlapCache = true) noexcept {
         if (outStoredSecSet) *outStoredSecSet = {};
         XMemNoPhysicalAliasChunkCache::SpanList localSpans;
         const bool extracted = XMemNoPhysicalAliasChunkCache::ExtractChunkLocalSpans(
             cBegin, cEnd, qStart, qSpans, localSpans);
         CmdXMemSectionEpochSet secSet{};
-        const bool hasSec = (preQueriedSecSet && !preQueriedSecSet->Empty())
-            ? ((secSet = *preQueriedSecSet), true)
-            : QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet);
+        bool hasSec = false;
+        if (preQueriedSecSet && !preQueriedSecSet->Empty()) {
+            secSet = *preQueriedSecSet;
+            hasSec = true;
+        } else if (!preQueriedAttempted) {
+            hasSec = QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet);
+        }
         if (!extracted) {
             if (profEnabled) {
                 g_selectiveUavProf.aliasOverflowSpans.fetch_add(1ull, std::memory_order_relaxed);
@@ -5219,33 +5715,49 @@ HRESULT CollectBufferAliasTargets(
             return;
         }
         if (localSpans.empty()) {
-            if (!hasSec && profEnabled) {
-                g_selectiveUavProf.aliasNoSecEpoch.fetch_add(1ull, std::memory_order_relaxed);
+            bool secValid = hasSec;
+            uint8_t failReason = XMemNoPhysicalAliasChunkCache::kCertFailNone;
+            if (!secValid) {
+                CmdXMemSectionEpochSet peerSet{};
+                if (XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
+                        cBegin, cEnd, {}, nullptr, true, peerSet, &failReason)) {
+                    secSet = peerSet;
+                    secValid = true;
+                }
             }
-            const bool noRegOv = (excludeNative != nullptr) &&
+            if (!secValid) {
+                recordCertFail(failReason);
+            }
+            const bool noRegOv = allowRegOverlapCache && (excludeNative != nullptr) &&
                 !registry.HasOverlappingBufferAlias(cBegin, cEnd - cBegin, excludeNative);
             if (snapshotMatches()) {
                 chunkCache.StoreChunk(
                     cBegin, cEnd, expectedXmemMapGen,
-                    hasSec ? &secSet : nullptr, expectedRegistryEpoch, excludeNative, noRegOv);
-                if (outStoredSecSet && hasSec) {
+                    secValid ? &secSet : nullptr,
+                    allowRegOverlapCache ? expectedRegistryEpoch : 0ull,
+                    allowRegOverlapCache ? excludeNative : nullptr,
+                    noRegOv);
+                if (outStoredSecSet && secValid) {
                     *outStoredSecSet = secSet;
                 }
             }
             return;
         }
         CmdXMemSectionEpochSet combinedSecSet{};
+        uint8_t failReason = XMemNoPhysicalAliasChunkCache::kCertFailNone;
         const bool secValidForAllAliases = XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
-            cBegin, cEnd, localSpans, hasSec ? &secSet : nullptr, true, combinedSecSet);
-        if (!secValidForAllAliases && profEnabled) {
-            g_selectiveUavProf.aliasNoSecEpoch.fetch_add(1ull, std::memory_order_relaxed);
+            cBegin, cEnd, localSpans, hasSec ? &secSet : nullptr, true, combinedSecSet, &failReason);
+        if (!secValidForAllAliases) {
+            recordCertFail(failReason);
         }
-        const bool noRegOv = computeNoRegOverlap(cBegin, cEnd, localSpans);
+        const bool noRegOv = allowRegOverlapCache && computeNoRegOverlap(cBegin, cEnd, localSpans);
         if (snapshotMatches()) {
             chunkCache.StoreChunkWithAliases(
                 cBegin, cEnd, expectedXmemMapGen,
                 secValidForAllAliases ? &combinedSecSet : nullptr,
-                expectedRegistryEpoch, excludeNative, noRegOv, std::move(localSpans));
+                allowRegOverlapCache ? expectedRegistryEpoch : 0ull,
+                allowRegOverlapCache ? excludeNative : nullptr,
+                noRegOv, std::move(localSpans));
             if (outStoredSecSet && secValidForAllAliases) {
                 *outStoredSecSet = combinedSecSet;
             }
@@ -5258,7 +5770,7 @@ HRESULT CollectBufferAliasTargets(
         std::vector<XMemCompatPhysicalAliasSpan> combinedSpans;
         bool anyCaptureRan = false;
         CmdXMemSectionEpochSet multiChunkEpochs{};
-        bool allMultiChunksSecEpoch = (outSectionEpochs != nullptr);
+        bool allMultiChunksSecEpoch = true;
         UINT64 runBegin = 0ull;
         UINT64 runEnd = 0ull;
         const auto flushRun = [&]() noexcept -> HRESULT {
@@ -5268,6 +5780,7 @@ HRESULT CollectBufferAliasTargets(
             runBegin = runEnd = 0ull;
             if (savedRunEnd <= savedRunBegin) return S_OK;
             anyCaptureRan = true;
+            if (outRanXmemQuery) *outRanXmemQuery = true;
             // Capture the full aligned chunk run [savedRunBegin, savedRunEnd) (already
             // clamped strictly to [bindingBase, bindEnd)) so first/last edge chunks are
             // stored into XMemNoPhysicalAliasChunkCache on the very first miss instead
@@ -5323,8 +5836,18 @@ HRESULT CollectBufferAliasTargets(
         for (UINT64 a = firstAligned; ; a += XMemNoPhysicalAliasChunkCache::kChunkBytes) {
             const UINT64 cBegin = (std::max)(a, bindingBase);
             const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
-            const auto cHit = chunkCache.LookupChunk(
+            UINT64 spanOrigin = cBegin;
+            auto cHit = chunkCache.LookupChunk(
                 cBegin, cEnd, expectedRegistryEpoch, expectedXmemMapGen, excludeNative);
+            if (!cHit.allXmemCached && (cBegin != a || cEnd != a + XMemNoPhysicalAliasChunkCache::kChunkBytes) &&
+                a >= 0x10000ull && a <= UINT64_MAX - XMemNoPhysicalAliasChunkCache::kChunkBytes) {
+                auto alignedHit = chunkCache.LookupChunk(
+                    a, a + XMemNoPhysicalAliasChunkCache::kChunkBytes, 0ull, expectedXmemMapGen, nullptr);
+                if (alignedHit.allXmemCached) {
+                    cHit = std::move(alignedHit);
+                    spanOrigin = a;
+                }
+            }
             if (cHit.allXmemCached) {
                 const HRESULT hr = flushRun();
                 if (FAILED(hr)) return hr;
@@ -5336,7 +5859,7 @@ HRESULT CollectBufferAliasTargets(
                 }
                 if (cHit.hasCachedAliases && cHit.aliasSpans &&
                     !XMemNoPhysicalAliasChunkCache::AppendClippedChunkSpans(
-                        cBegin, *cHit.aliasSpans, titleStart, titleEnd, combinedSpans)) {
+                        spanOrigin, *cHit.aliasSpans, titleStart, titleEnd, combinedSpans)) {
                     return E_OUTOFMEMORY;
                 }
             } else {
@@ -5355,8 +5878,26 @@ HRESULT CollectBufferAliasTargets(
             targets.clear();
             return HRESULT_FROM_WIN32(ERROR_RETRY);
         }
-        if (SUCCEEDED(resolveHr) && outSectionEpochs && allMultiChunksSecEpoch && !multiChunkEpochs.Empty()) {
-            *outSectionEpochs = multiChunkEpochs;
+        if (SUCCEEDED(resolveHr)) {
+            if (!allMultiChunksSecEpoch && combinedSpans.empty() &&
+                queryBytes <= (256ull * 1024ull * 1024ull) * CmdXMemSectionEpochSet::kMaxTokens) {
+                // Contiguous >32 MiB buffers (e.g. 174 MiB) can overflow kMaxTokens=8 when
+                // merging 4 MiB chunk tokens individually; certify the whole span in 1-8 tokens.
+                CmdXMemSectionEpochSet wholeSet{};
+                if (XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
+                        titleStart, titleEnd, {}, nullptr, false, wholeSet) &&
+                    !wholeSet.Empty()) {
+                    multiChunkEpochs = wholeSet;
+                    allMultiChunksSecEpoch = true;
+                }
+            }
+            if (allMultiChunksSecEpoch && !multiChunkEpochs.Empty()) {
+                if (outSectionEpochs) {
+                    *outSectionEpochs = multiChunkEpochs;
+                }
+            } else if (outUsedGlobalXmemMapGen) {
+                *outUsedGlobalXmemMapGen = true;
+            }
         }
         return resolveHr;
     }
@@ -5364,78 +5905,155 @@ HRESULT CollectBufferAliasTargets(
     if (hasChunkRange && chunkCount == 1u && !rangeHit.hasKnownAlias) {
         const UINT64 cBegin = (std::max)(firstAligned, bindingBase);
         const UINT64 cEnd = (std::min)(firstAligned + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
-        if ((cBegin < titleStart || cEnd > titleEnd) && cEnd > cBegin) {
-            // Single-capture chunk fill: when a bounded write sits inside an uncached
-            // 4 MiB chunk with no known alias overflow, capture [cBegin, cEnd) ONCE
-            // (instead of capturing [titleStart, titleEnd) + probing [cBegin, cEnd)
-            // twice) so chunkCache immediately absorbs all future writes in the chunk.
-            CmdXMemSectionEpochSet probeSecSet{};
-            const bool secCert = QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, probeSecSet);
-            UINT64 pBase = 0ull;
-            UINT64 pSize = 0ull;
-            const bool canChunkCapture = secCert ||
-                (ClassifyAliasRange(cBegin, cEnd - cBegin, pBase, pSize) != AliasRangeSafety::Unsafe);
-            if (canChunkCapture) {
-                RecordAliasMaxQueryBytes(cEnd - cBegin);
-                {
-                    const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
-                    const AliasPropagationTimer subTimer(g_selectiveUavProf.aliasQueryScTicks);
-                    if (profEnabled) {
-                        g_selectiveUavProf.aliasQueryScCalls.fetch_add(1ull, std::memory_order_relaxed);
-                    }
-                    const HRESULT captureHr = aliasScratch.Capture(
-                        cBegin, cEnd - cBegin, expectedXmemMapGen);
-                    if (FAILED(captureHr)) return captureHr;
+        const UINT64 alignedEnd = (firstAligned >= 0x10000ull &&
+            firstAligned <= UINT64_MAX - XMemNoPhysicalAliasChunkCache::kChunkBytes)
+            ? (firstAligned + XMemNoPhysicalAliasChunkCache::kChunkBytes) : 0ull;
+        // Prefer capturing the full aligned 4 MiB chunk when a smaller transient/ring binding
+        // sits wholly inside a certifiable managed pool or region so sibling buffers inside the
+        // same 4 MiB slice immediately hit XMemNoPhysicalAliasChunkCache in O(1).
+        UINT64 captureBegin = cBegin;
+        UINT64 captureEnd = cEnd;
+        bool captureFullAligned = false;
+        CmdXMemSectionEpochSet probeSecSet{};
+        bool probeAttempted = false;
+        bool secCert = false;
+        bool canChunkCapture = false;
+
+        const bool peerGenAlive = [&]() noexcept {
+            const UINT64 g = pc_compat::mapped_identity::LogicalPoolPeerGeneration(0ull);
+            return g != 0ull && (g & 0x8000000000000000ull) == 0ull;
+        }();
+        auto& poolReg = ObservedManagedPoolRegistry::Instance();
+
+        if ((cBegin != firstAligned || cEnd != alignedEnd) && alignedEnd > firstAligned && peerGenAlive) {
+            UINT64 pB = 0ull, pS = 0ull, pG = 0ull;
+            bool pHasPeer = false;
+            if (poolReg.TryFindContainingPool(
+                    firstAligned, XMemNoPhysicalAliasChunkCache::kChunkBytes, expectedXmemMapGen,
+                    pB, pS, pHasPeer, pG)) {
+                captureBegin = firstAligned;
+                captureEnd = alignedEnd;
+                captureFullAligned = true;
+                canChunkCapture = true;
+                // ManagedPool chunks certify via solitary/peer guard (or QueryCmdXMemSectionEpochSet
+                // inside storeChunkSpans only when needed); skip redundant pre-query when !pHasPeer.
+                probeAttempted = !pHasPeer;
+            }
+        }
+        if (!canChunkCapture && (cBegin < titleStart || cEnd > titleEnd) && cEnd > cBegin) {
+            const UINT64 chunkBytes = cEnd - cBegin;
+            UINT64 pB = 0ull, pS = 0ull, pG = 0ull;
+            bool pHasPeer = false;
+            if (peerGenAlive &&
+                poolReg.TryFindContainingPool(cBegin, chunkBytes, expectedXmemMapGen, pB, pS, pHasPeer, pG)) {
+                canChunkCapture = true;
+                probeAttempted = !pHasPeer;
+            } else {
+                probeAttempted = true;
+                secCert = QueryCmdXMemSectionEpochSet(cBegin, chunkBytes, probeSecSet);
+                if (secCert) {
+                    canChunkCapture = true;
+                } else if (peerGenAlive) {
+                    UINT64 pBase = 0ull;
+                    UINT64 pSize = 0ull;
+                    canChunkCapture = (ClassifyAliasRange(cBegin, chunkBytes, pBase, pSize) !=
+                        AliasRangeSafety::Unsafe);
+                } else if (chunkBytes <= (std::max)(queryBytes * 4ull, 256ull * 1024ull)) {
+                    canChunkCapture = true;
                 }
-                if (!snapshotMatches()) return HRESULT_FROM_WIN32(ERROR_RETRY);
-                const auto chunkSpans = aliasScratch.ObservedSpans();
-                std::vector<XMemCompatPhysicalAliasSpan> clippedSpans;
-                try {
-                    for (const auto& s : chunkSpans) {
-                        const UINT64 sVaBegin = cBegin + s.sourceOffset;
-                        const UINT64 sVaEnd = sVaBegin + s.bytes;
-                        const UINT64 clipBegin = (std::max)(sVaBegin, titleStart);
-                        const UINT64 clipEnd = (std::min)(sVaEnd, titleEnd);
-                        if (clipEnd <= clipBegin) continue;
-                        XMemCompatPhysicalAliasSpan adj{};
-                        adj.sourceOffset = clipBegin - titleStart;
-                        adj.aliasVa = s.aliasVa + (clipBegin - sVaBegin);
-                        adj.bytes = clipEnd - clipBegin;
-                        clippedSpans.push_back(adj);
-                    }
-                } catch (const std::bad_alloc&) {
-                    return E_OUTOFMEMORY;
+            }
+        }
+        if (canChunkCapture && captureEnd > captureBegin) {
+            if (outRanXmemQuery) *outRanXmemQuery = true;
+            RecordAliasMaxQueryBytes(captureEnd - captureBegin);
+            {
+                const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
+                const AliasPropagationTimer subTimer(g_selectiveUavProf.aliasQueryScTicks);
+                if (profEnabled) {
+                    g_selectiveUavProf.aliasQueryScCalls.fetch_add(1ull, std::memory_order_relaxed);
                 }
-                const HRESULT resolveHr = ResolveBufferAliasTargets(
-                    registry, nullptr, titleStart, window, excludeNative, clippedSpans, targets,
-                    selfResource, selfTiles, outSelfSkipped);
-                if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
-                    targets.clear();
-                    return HRESULT_FROM_WIN32(ERROR_RETRY);
+                const HRESULT captureHr = aliasScratch.Capture(
+                    captureBegin, captureEnd - captureBegin, expectedXmemMapGen);
+                if (FAILED(captureHr)) return captureHr;
+            }
+            if (!snapshotMatches()) return HRESULT_FROM_WIN32(ERROR_RETRY);
+            const auto chunkSpans = aliasScratch.ObservedSpans();
+            std::vector<XMemCompatPhysicalAliasSpan> clippedSpans;
+            try {
+                for (const auto& s : chunkSpans) {
+                    const UINT64 sVaBegin = captureBegin + s.sourceOffset;
+                    const UINT64 sVaEnd = sVaBegin + s.bytes;
+                    const UINT64 clipBegin = (std::max)(sVaBegin, titleStart);
+                    const UINT64 clipEnd = (std::min)(sVaEnd, titleEnd);
+                    if (clipEnd <= clipBegin) continue;
+                    XMemCompatPhysicalAliasSpan adj{};
+                    adj.sourceOffset = clipBegin - titleStart;
+                    adj.aliasVa = s.aliasVa + (clipBegin - sVaBegin);
+                    adj.bytes = clipEnd - clipBegin;
+                    clippedSpans.push_back(adj);
                 }
-                if (SUCCEEDED(resolveHr)) {
-                    CmdXMemSectionEpochSet chunkSecSet{};
-                    storeChunkSpans(
-                        cBegin, cEnd, cBegin, chunkSpans,
-                        secCert ? &probeSecSet : nullptr,
-                        &chunkSecSet);
-                    if (outSectionEpochs) {
-                        if (!chunkSecSet.Empty()) {
-                            *outSectionEpochs = chunkSecSet;
-                        } else {
-                            CmdXMemSectionEpochSet subSecSet{};
-                            if (XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
-                                    titleStart, titleEnd, clippedSpans, nullptr, false, subSecSet)) {
-                                *outSectionEpochs = subSecSet;
+            } catch (const std::bad_alloc&) {
+                return E_OUTOFMEMORY;
+            }
+            const HRESULT resolveHr = ResolveBufferAliasTargets(
+                registry, nullptr, titleStart, window, excludeNative, clippedSpans, targets,
+                selfResource, selfTiles, outSelfSkipped);
+            if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
+                targets.clear();
+                return HRESULT_FROM_WIN32(ERROR_RETRY);
+            }
+            if (SUCCEEDED(resolveHr)) {
+                CmdXMemSectionEpochSet chunkSecSet{};
+                storeChunkSpans(
+                    captureBegin, captureEnd, captureBegin, chunkSpans,
+                    secCert ? &probeSecSet : nullptr,
+                    &chunkSecSet,
+                    probeAttempted,
+                    !captureFullAligned);
+                if (captureFullAligned && excludeNative != nullptr && targets.empty() &&
+                    cBegin >= captureBegin && cEnd <= captureEnd && snapshotMatches()) {
+                    // Also populate the clamped binding entry for fast registryUnaliased hits
+                    // on repeated writes to the same buffer (reusing chunkSecSet with zero extra XMem locks).
+                    XMemNoPhysicalAliasChunkCache::SpanList clampedSpans;
+                    if (XMemNoPhysicalAliasChunkCache::ExtractChunkLocalSpans(
+                            cBegin, cEnd, captureBegin, chunkSpans, clampedSpans)) {
+                        const bool noRegOv = computeNoRegOverlap(cBegin, cEnd, clampedSpans);
+                        if (noRegOv && snapshotMatches()) {
+                            if (clampedSpans.empty()) {
+                                chunkCache.StoreChunk(
+                                    cBegin, cEnd, expectedXmemMapGen,
+                                    !chunkSecSet.Empty() ? &chunkSecSet : nullptr,
+                                    expectedRegistryEpoch, excludeNative, true);
+                            } else {
+                                chunkCache.StoreChunkWithAliases(
+                                    cBegin, cEnd, expectedXmemMapGen,
+                                    !chunkSecSet.Empty() ? &chunkSecSet : nullptr,
+                                    expectedRegistryEpoch, excludeNative, true, std::move(clampedSpans));
                             }
                         }
                     }
                 }
-                return resolveHr;
+                CmdXMemSectionEpochSet effectiveSecSet = chunkSecSet;
+                if (effectiveSecSet.Empty()) {
+                    CmdXMemSectionEpochSet subSecSet{};
+                    if (XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
+                            titleStart, titleEnd, clippedSpans, nullptr, false, subSecSet)) {
+                        effectiveSecSet = subSecSet;
+                    }
+                }
+                if (!effectiveSecSet.Empty()) {
+                    if (outSectionEpochs) {
+                        *outSectionEpochs = effectiveSecSet;
+                    }
+                } else if (outUsedGlobalXmemMapGen) {
+                    *outUsedGlobalXmemMapGen = true;
+                }
             }
+            return resolveHr;
         }
     }
 
+    if (outRanXmemQuery) *outRanXmemQuery = true;
     RecordAliasMaxQueryBytes(queryBytes);
     {
         const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
@@ -5455,55 +6073,30 @@ HRESULT CollectBufferAliasTargets(
         targets.clear();
         return HRESULT_FROM_WIN32(ERROR_RETRY);
     }
-    if (SUCCEEDED(resolveHr) && hasChunkRange && chunkCount == 1u) {
-        const UINT64 cBegin = (std::max)(firstAligned, bindingBase);
-        const UINT64 cEnd = (std::min)(firstAligned + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
-        if (cBegin >= titleStart && cEnd <= titleEnd) {
-            storeChunkSpans(cBegin, cEnd, titleStart, observedSpans, nullptr, outSectionEpochs);
+    if (SUCCEEDED(resolveHr)) {
+        CmdXMemSectionEpochSet certifiedSecSet{};
+        if (hasChunkRange && chunkCount == 1u) {
+            const UINT64 cBegin = (std::max)(firstAligned, bindingBase);
+            const UINT64 cEnd = (std::min)(firstAligned + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
+            if (cBegin >= titleStart && cEnd <= titleEnd) {
+                storeChunkSpans(cBegin, cEnd, titleStart, observedSpans, nullptr, &certifiedSecSet);
+            } else {
+                // Certify the exact observed sub-range [titleStart, titleEnd) at zero extra capture
+                // cost so BufferAliasMetaCache and crossAliasSkipCache survive unrelated xmemMapGen
+                // bumps (including bounded writes inside ManagedPoolAlias / MEM_PRIVATE buffers).
+                XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
+                    titleStart, titleEnd, observedSpans, nullptr, false, certifiedSecSet);
+            }
         } else {
-            // Certify the exact observed sub-range [titleStart, titleEnd) at zero extra capture
-            // cost so BufferAliasMetaCache and crossAliasSkipCache survive unrelated xmemMapGen
-            // bumps (including bounded writes inside ManagedPoolAlias buffers).
-            CmdXMemSectionEpochSet subSecSet{};
-            const bool subCertified = XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
-                titleStart, titleEnd, observedSpans, nullptr, false, subSecSet);
-            if (outSectionEpochs && subCertified) {
-                *outSectionEpochs = subSecSet;
+            XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
+                titleStart, titleEnd, observedSpans, nullptr, false, certifiedSecSet);
+        }
+        if (!certifiedSecSet.Empty()) {
+            if (outSectionEpochs) {
+                *outSectionEpochs = certifiedSecSet;
             }
-            if (!rangeHit.hasKnownAlias) {
-                // Only probe the enclosing 4 MiB chunk when it is section/peer-guard certifiable
-                // so shifting sub-range writes inside the chunk hit XMemNoPhysicalAliasChunkCache
-                // in O(1), without ever wasting probes on uncertifiable chunks.
-                CmdXMemSectionEpochSet probeSecSet{};
-                bool canProbeChunk = false;
-                if (observedSpans.empty()) {
-                    canProbeChunk = QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, probeSecSet);
-                } else if (subCertified) {
-                    UINT64 pBase = 0ull;
-                    UINT64 pSize = 0ull;
-                    canProbeChunk = (ClassifyAliasRange(cBegin, cEnd - cBegin, pBase, pSize) !=
-                        AliasRangeSafety::Unsafe);
-                }
-                if (canProbeChunk) {
-                    RecordAliasMaxQueryBytes(cEnd - cBegin);
-                    const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanQueryTicks);
-                    const AliasPropagationTimer subTimer(g_selectiveUavProf.aliasQueryPrTicks);
-                    if (profEnabled) {
-                        g_selectiveUavProf.aliasQueryPrCalls.fetch_add(1ull, std::memory_order_relaxed);
-                    }
-                    if (SUCCEEDED(aliasScratch.Capture(cBegin, cEnd - cBegin, expectedXmemMapGen)) &&
-                        snapshotMatches()) {
-                        CmdXMemSectionEpochSet chunkSecSet{};
-                        storeChunkSpans(
-                            cBegin, cEnd, cBegin, aliasScratch.ObservedSpans(),
-                            !probeSecSet.Empty() ? &probeSecSet : nullptr,
-                            &chunkSecSet);
-                        if (outSectionEpochs && outSectionEpochs->Empty() && !chunkSecSet.Empty()) {
-                            *outSectionEpochs = chunkSecSet;
-                        }
-                    }
-                }
-            }
+        } else if (outUsedGlobalXmemMapGen) {
+            *outUsedGlobalXmemMapGen = true;
         }
     }
     return resolveHr;
@@ -6036,8 +6629,10 @@ struct CrossAliasListSkipCache {
         UINT64 winBegin, UINT64 winEnd,
         UINT64 recordingGen, UINT64 prefixCount,
         UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 xmemMapGen,
-        bool* outUsedSectionEpoch = nullptr) const noexcept
+        bool* outUsedSectionEpoch = nullptr,
+        CmdXMemSectionEpochSet* outSectionEpochs = nullptr) const noexcept
     {
+        if (outSectionEpochs) *outSectionEpochs = {};
         const UINT64 listId = list ? list->bindingIdentity : 0ull;
         const auto& ways = sets[SetIndex(list, native)];
         for (size_t w = 0u; w < kWays; ++w) {
@@ -6054,6 +6649,7 @@ struct CrossAliasListSkipCache {
                     if (e.hasSectionEpoch) {
                         if (e.sectionEpochs.AllUnchanged()) {
                             if (outUsedSectionEpoch) *outUsedSectionEpoch = true;
+                            if (outSectionEpochs) *outSectionEpochs = e.sectionEpochs;
                             return true;
                         }
                     } else if (xmemMapGen != 0ull && e.xmemMapGen == xmemMapGen) {
@@ -6271,6 +6867,7 @@ struct SelectiveUavTlsCaches {
     CrossAliasListSkipCache crossAliasSkipCache{};
     std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> writableRanges;
     std::vector<ScarlettResourceAddressRegistry::SpanMetadata> readbackBindings;
+    std::vector<CmdXMemSectionEpochSet> usedAliasSectionEpochs;
 };
 
 SelectiveUavTlsCaches* GetSelectiveUavTlsCaches() noexcept
@@ -7608,12 +8205,13 @@ struct ComputeAliasSnapshot {
         slices.resize(queries.size());
         if (queries.empty()) return S_OK;
 
-        // Fast path: reuse section-epoch-validated (and stable-generation-validated) 4 MiB chunks
-        // from XMemNoPhysicalAliasChunkCache and batch-query ONLY uncached chunks,
-        // with a strict post-batch linearization check across all cached epochs.
+        // Fast path: reuse strictly section/peer-epoch-validated 4 MiB chunks from
+        // XMemNoPhysicalAliasChunkCache and batch-query ONLY uncached chunks, with a
+        // strict post-batch linearization check across all cached epochs. Never mix in
+        // global-xmemMapGen chunks here (we enter ComputeAliasSnapshot specifically when
+        // xmemMapGen is actively churning, so mixing non-section chunks causes a wasted
+        // second full batch query).
         auto& chunkCache = XMemNoPhysicalAliasChunkCache::Instance();
-        const auto preSnapGen = TryGetStableAliasMappingGeneration();
-        const UINT64 lookupGen = preSnapGen.value_or(0ull);
         struct UncachedSubQuery {
             size_t parentQueryIdx = 0u;
             UINT64 parentRelOffset = 0ull;
@@ -7652,7 +8250,6 @@ struct ComputeAliasSnapshot {
         };
 
         bool anyChunkCached = false;
-        bool usedNonSectionChunk = false;
         for (size_t qIdx = 0u; qIdx < queries.size(); ++qIdx) {
             const UINT64 qStart = queries[qIdx].startTitleVa;
             const UINT64 qBytes = static_cast<UINT64>(queries[qIdx].totalBytes);
@@ -7684,23 +8281,29 @@ struct ComputeAliasSnapshot {
             for (UINT64 a = firstAligned; ; a += XMemNoPhysicalAliasChunkCache::kChunkBytes) {
                 const UINT64 cBegin = (std::max)(a, meta.baseAddress);
                 const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
-                const auto cHit = chunkCache.LookupChunk(cBegin, cEnd, 0ull, lookupGen, nullptr);
-                if (cHit.allXmemCached) {
+                UINT64 spanOrigin = cBegin;
+                auto cHit = chunkCache.LookupChunk(cBegin, cEnd, 0ull, 0ull, nullptr);
+                if (!cHit.allXmemCached && (cBegin != a || cEnd != a + XMemNoPhysicalAliasChunkCache::kChunkBytes) &&
+                    a >= 0x10000ull && a <= UINT64_MAX - XMemNoPhysicalAliasChunkCache::kChunkBytes) {
+                    auto alignedHit = chunkCache.LookupChunk(
+                        a, a + XMemNoPhysicalAliasChunkCache::kChunkBytes, 0ull, 0ull, nullptr);
+                    if (alignedHit.allXmemCached && alignedHit.usedSectionEpoch) {
+                        cHit = std::move(alignedHit);
+                        spanOrigin = a;
+                    }
+                }
+                if (cHit.allXmemCached && cHit.usedSectionEpoch) {
                     flushUncached();
                     anyChunkCached = true;
-                    if (cHit.usedSectionEpoch) {
-                        for (uint8_t ti = 0u; ti < cHit.sectionEpochs.count; ++ti) {
-                            trackUsedEpoch(cHit.sectionEpochs.tokens[ti]);
-                        }
-                        for (uint8_t pi = 0u; pi < cHit.sectionEpochs.peerGuardCount; ++pi) {
-                            trackUsedPeerGuard(cHit.sectionEpochs.peerGuards[pi]);
-                        }
-                    } else {
-                        usedNonSectionChunk = true;
+                    for (uint8_t ti = 0u; ti < cHit.sectionEpochs.count; ++ti) {
+                        trackUsedEpoch(cHit.sectionEpochs.tokens[ti]);
+                    }
+                    for (uint8_t pi = 0u; pi < cHit.sectionEpochs.peerGuardCount; ++pi) {
+                        trackUsedPeerGuard(cHit.sectionEpochs.peerGuards[pi]);
                     }
                     if (cHit.hasCachedAliases && cHit.aliasSpans) {
                         if (!XMemNoPhysicalAliasChunkCache::AppendClippedChunkSpans(
-                                cBegin, *cHit.aliasSpans, qStart, qEnd, cachedSpansPerQuery[qIdx])) {
+                                spanOrigin, *cHit.aliasSpans, qStart, qEnd, cachedSpansPerQuery[qIdx])) {
                             return E_OUTOFMEMORY;
                         }
                     }
@@ -7791,18 +8394,8 @@ struct ComputeAliasSnapshot {
             const HRESULT subHr = runBatchQuery(uncachedQueries, subSpans, subSlices, subGen);
             if (FAILED(subHr)) return subHr;
             // Strict linearization check: every cached section epoch and peer-pool guard must
-            // still be unchanged AND any non-section-epoch cached chunk must match the exact
-            // batch-capture generation.
+            // still be unchanged at the end of the uncached batch capture.
             bool allCachedStillValid = !peerGuardConflict;
-            if (allCachedStillValid && usedNonSectionChunk) {
-                if (!preSnapGen.has_value()) {
-                    allCachedStillValid = false;
-                } else if (subGen != 0ull) {
-                    allCachedStillValid = (subGen == *preSnapGen);
-                } else {
-                    allCachedStillValid = (TryGetStableAliasMappingGeneration() == preSnapGen);
-                }
-            }
             for (const auto& tok : usedEpochs) {
                 if (!allCachedStillValid) break;
                 if (!IsCmdXMemSectionUnchanged(tok)) {
@@ -7847,7 +8440,18 @@ struct ComputeAliasSnapshot {
                             if (!extracted) {
                                 chunkCache.StoreChunkHasAlias(cBegin, cEnd, subGen, hasSec ? &secSet : nullptr);
                             } else if (localSpans.empty()) {
-                                chunkCache.StoreChunk(cBegin, cEnd, subGen, hasSec ? &secSet : nullptr, 0ull, nullptr, false);
+                                bool secValid = hasSec;
+                                if (!secValid) {
+                                    CmdXMemSectionEpochSet peerSet{};
+                                    if (XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
+                                            cBegin, cEnd, {}, nullptr, true, peerSet)) {
+                                        secSet = peerSet;
+                                        secValid = true;
+                                    }
+                                }
+                                if (TryGetStableAliasMappingGeneration() == subGen) {
+                                    chunkCache.StoreChunk(cBegin, cEnd, subGen, secValid ? &secSet : nullptr, 0ull, nullptr, false);
+                                }
                             } else {
                                 CmdXMemSectionEpochSet combinedSet{};
                                 const bool secAll = XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
@@ -7905,7 +8509,18 @@ struct ComputeAliasSnapshot {
                         if (!extracted) {
                             chunkCache.StoreChunkHasAlias(cBegin, cEnd, fullGen, hasSec ? &secSet : nullptr);
                         } else if (localSpans.empty()) {
-                            chunkCache.StoreChunk(cBegin, cEnd, fullGen, hasSec ? &secSet : nullptr, 0ull, nullptr, false);
+                            bool secValid = hasSec;
+                            if (!secValid) {
+                                CmdXMemSectionEpochSet peerSet{};
+                                if (XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
+                                        cBegin, cEnd, {}, nullptr, true, peerSet)) {
+                                    secSet = peerSet;
+                                    secValid = true;
+                                }
+                            }
+                            if (TryGetStableAliasMappingGeneration() == fullGen) {
+                                chunkCache.StoreChunk(cBegin, cEnd, fullGen, secValid ? &secSet : nullptr, 0ull, nullptr, false);
+                            }
                         } else {
                             CmdXMemSectionEpochSet combinedSet{};
                             const bool secAll = XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
@@ -7945,14 +8560,24 @@ HRESULT BuildComputeUavAliasPlan(
     UINT64 bufMutEpoch, UINT64 curXmemMapGen, std::span<const ComputeBufferAliasWriter> writers,
     std::vector<ComputeBufferAliasCopy>& copies, ComputeBufferAliasFailure& failure,
     const ComputeAliasSnapshot* snapshot = nullptr,
-    bool* outUsedGlobalXmemMapGen = nullptr)
+    bool* outUsedGlobalXmemMapGen = nullptr,
+    bool* outRanXmemQuery = nullptr)
 {
     if (outUsedGlobalXmemMapGen) *outUsedGlobalXmemMapGen = false;
+    if (outRanXmemQuery) *outRanXmemQuery = false;
     auto& registry = *list->resourceRegistry;
     auto& sharedAliasCache = BufferAliasMetaCache::Instance();
     const UINT64 recGen = list->recordingGeneration;
     const UINT64 prefixCount = static_cast<UINT64>(list->recordingPrefixes.size());
     const UINT64 sideDestroyEpoch = g_sideStateDestroyEpoch.load(std::memory_order_acquire);
+    const auto trackPlanSectionEpochs = [&](const CmdXMemSectionEpochSet& secSet) noexcept {
+        if (snapshot || secSet.Empty()) return;
+        try {
+            tls.usedAliasSectionEpochs.push_back(secSet);
+        } catch (...) {
+            if (outUsedGlobalXmemMapGen) *outUsedGlobalXmemMapGen = true;
+        }
+    };
 
     for (size_t i = 0; i < writers.size(); ++i) {
         const auto& current = writers[i];
@@ -7979,11 +8604,14 @@ HRESULT BuildComputeUavAliasPlan(
         if (window.Empty()) continue;
         g_selectiveUavProf.aliasWritersSeen.fetch_add(1ull, std::memory_order_relaxed);
         bool skipUsedSecEpoch = false;
+        CmdXMemSectionEpochSet skipSecEpochs{};
         if (!snapshot && tls.crossAliasSkipCache.Contains(
                 list, source, window.begin, window.end, recGen, prefixCount, bufMutEpoch,
-                sideDestroyEpoch, curXmemMapGen, &skipUsedSecEpoch)) {
+                sideDestroyEpoch, curXmemMapGen, &skipUsedSecEpoch, &skipSecEpochs)) {
             if (!skipUsedSecEpoch && outUsedGlobalXmemMapGen) {
                 *outUsedGlobalXmemMapGen = true;
+            } else if (!skipSecEpochs.Empty()) {
+                trackPlanSectionEpochs(skipSecEpochs);
             }
             continue;
         }
@@ -8038,6 +8666,13 @@ HRESULT BuildComputeUavAliasPlan(
         if (hasCacheHit) {
             if (!cacheUsedSectionEpoch && outUsedGlobalXmemMapGen) {
                 *outUsedGlobalXmemMapGen = true;
+            } else if (cacheUsedSectionEpoch) {
+                if (cacheHit.hasSrcSectionEpoch) {
+                    trackPlanSectionEpochs(cacheHit.srcSectionEpochs);
+                }
+                if (cacheHit.status == BufferAliasMetaCache::kHasAlias && cacheHit.hasDstSectionEpoch) {
+                    trackPlanSectionEpochs(cacheHit.dstSectionEpochs);
+                }
             }
             if (cacheHit.status == BufferAliasMetaCache::kNoAlias) {
                 noAliasForList(true, cacheHit.windowBegin, cacheHit.windowEnd,
@@ -8070,15 +8705,11 @@ HRESULT BuildComputeUavAliasPlan(
             bool anyBindingUsedGlobalMapGen = false;
             bool allBindingsHadSectionEpochs = true;
             CmdXMemSectionEpochSet collectedBindingEpochs{};
-            size_t overlappedBindings = 0u;
-            size_t singleOverlappedIdx = 0u;
             for (size_t j = 0u; j < sourceBindings.size(); ++j) {
                 const auto& binding = sourceBindings[j];
                 const UINT64 bindingWidth = BufferAliasSourceWidth(binding);
                 const auto queryWindow = window.ClipTo(binding.nativeBaseOffset, bindingWidth);
                 if (queryWindow.Empty()) continue;
-                ++overlappedBindings;
-                singleOverlappedIdx = j;
                 UINT64 titleStart = 0ull;
                 const HRESULT rangeHr = GetBufferAliasTitleStart(binding, queryWindow, titleStart);
                 if (FAILED(rangeHr)) {
@@ -8086,6 +8717,7 @@ HRESULT BuildComputeUavAliasPlan(
                     return rangeHr;
                 }
                 bool bindingUsedGlobalMapGen = false;
+                bool bindingRanXmemQuery = false;
                 CmdXMemSectionEpochSet bindingEpochs{};
                 const HRESULT collectHr = snapshot
                     ? ResolveBufferAliasTargets(registry, &snapshot->registry, titleStart, queryWindow,
@@ -8094,13 +8726,18 @@ HRESULT BuildComputeUavAliasPlan(
                     : CollectBufferAliasTargets(registry, titleStart, queryWindow,
                         excluded, binding.baseAddress, bindingWidth,
                         bufMutEpoch, curXmemMapGen, tls.aliasScratch, targets, &bindingUsedGlobalMapGen,
-                        &bindingEpochs, source, selfTiles.get(), &selfPreSkipped);
+                        &bindingEpochs, source, selfTiles.get(), &selfPreSkipped, &bindingRanXmemQuery);
+                if (bindingRanXmemQuery && outRanXmemQuery) {
+                    *outRanXmemQuery = true;
+                }
                 if (FAILED(collectHr)) {
                     failure = {"collect-targets", current};
                     return collectHr;
                 }
                 if (bindingUsedGlobalMapGen) {
                     anyBindingUsedGlobalMapGen = true;
+                } else if (!bindingEpochs.Empty()) {
+                    trackPlanSectionEpochs(bindingEpochs);
                 }
                 if (bindingEpochs.Empty() || !collectedBindingEpochs.TryMergeFrom(bindingEpochs)) {
                     allBindingsHadSectionEpochs = false;
@@ -8112,20 +8749,9 @@ HRESULT BuildComputeUavAliasPlan(
             if (anyBindingUsedGlobalMapGen && outUsedGlobalXmemMapGen) {
                 *outUsedGlobalXmemMapGen = true;
             }
-            if (cacheable) {
-                if (allBindingsHadSectionEpochs && !collectedBindingEpochs.Empty()) {
-                    srcSectionEpochs = collectedBindingEpochs;
-                    hasSrcSectionEpochs = true;
-                } else if (overlappedBindings == 1u) {
-                    const auto& binding = sourceBindings[singleOverlappedIdx];
-                    const auto secWindow = window.ClipTo(binding.nativeBaseOffset, BufferAliasSourceWidth(binding));
-                    UINT64 secTitleStart = 0ull;
-                    if (!secWindow.Empty() &&
-                        SUCCEEDED(GetBufferAliasTitleStart(binding, secWindow, secTitleStart))) {
-                        hasSrcSectionEpochs = QueryCmdXMemSectionEpochSet(
-                            secTitleStart, secWindow.end - secWindow.begin, srcSectionEpochs);
-                    }
-                }
+            if (cacheable && allBindingsHadSectionEpochs && !collectedBindingEpochs.Empty()) {
+                srcSectionEpochs = collectedBindingEpochs;
+                hasSrcSectionEpochs = true;
             }
             MergeEquivalentBufferAliasTargets(targets);
             if (!targets.empty()) {
@@ -8367,6 +8993,38 @@ try
         return S_OK;
     }
     const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanTicks);
+    const bool profBuckets = IsPhaseProfileEnabledFast();
+    LARGE_INTEGER bucketStart{};
+    if (profBuckets) {
+        QueryPerformanceCounter(&bucketStart);
+    }
+    HRESULT hr = S_OK;
+    bool hadMapGenChange = false;
+    struct AliasPlanBucketGuard {
+        bool enabled = false;
+        LARGE_INTEGER start{};
+        const HRESULT& hrRef;
+        const bool& mapGenRef;
+        const std::vector<ComputeBufferAliasCopy>& copiesRef;
+
+        ~AliasPlanBucketGuard() noexcept
+        {
+            if (!enabled) return;
+            LARGE_INTEGER end{};
+            QueryPerformanceCounter(&end);
+            if (end.QuadPart <= start.QuadPart) return;
+            const UINT64 dt = static_cast<UINT64>(end.QuadPart - start.QuadPart);
+            if (hrRef == DXGI_ERROR_UNSUPPORTED) {
+                g_selectiveUavProf.aliasPlanShadowOverlapTicks.fetch_add(dt, std::memory_order_relaxed);
+            } else if (mapGenRef) {
+                g_selectiveUavProf.aliasPlanMapGenChangeTicks.fetch_add(dt, std::memory_order_relaxed);
+            } else if (SUCCEEDED(hrRef) && !copiesRef.empty()) {
+                g_selectiveUavProf.aliasPlanRealCopyTicks.fetch_add(dt, std::memory_order_relaxed);
+            } else if (SUCCEEDED(hrRef)) {
+                g_selectiveUavProf.aliasPlanEarlySkipTicks.fetch_add(dt, std::memory_order_relaxed);
+            }
+        }
+    } bucketGuard{profBuckets, bucketStart, hr, hadMapGenChange, copies};
     CommandListCoreSideState* const side = FindSideState(list);
     if ((side && side->hasListType ? side->listType : list->desktop->GetType()) ==
             D3D12_COMMAND_LIST_TYPE_BUNDLE) {
@@ -8376,16 +9034,17 @@ try
     auto* const tls = GetSelectiveUavTlsCaches();
     if (!tls) {
         if (failure) *failure = {"allocate-scratch"};
-        return E_OUTOFMEMORY;
+        hr = E_OUTOFMEMORY;
+        return hr;
     }
     auto& registry = *list->resourceRegistry;
     constexpr HRESULT kSnapshotChanged = HRESULT_FROM_WIN32(ERROR_RETRY);
     constexpr unsigned kOptimisticAttempts = 2u;
-    HRESULT hr = S_OK;
     ComputeBufferAliasFailure detail{};
     // The common path uses generation-keyed caches. Discard the whole plan,
     // including conflicts, if either generation changes during its construction.
     for (unsigned attempt = 0u; attempt < kOptimisticAttempts; ++attempt) {
+        tls->usedAliasSectionEpochs.clear();
         UINT64 bufferEpoch = registry.BufferMutationEpoch();
         if ((bufferEpoch & 1ull) != 0ull) {
             for (unsigned spin = 0u; spin < 32u && (bufferEpoch & 1ull) != 0ull; ++spin) {
@@ -8395,25 +9054,47 @@ try
         }
         const auto mappingGeneration = TryGetStableAliasMappingGeneration();
         bool usedGlobalMapGen = false;
+        bool ranXmemQuery = false;
         if ((bufferEpoch & 1ull) != 0ull) {
             detail = {"registry-writing"};
             hr = kSnapshotChanged;
         } else {
             hr = BuildComputeUavAliasPlan(
                 list, side, *tls, bufferEpoch, mappingGeneration.value_or(0ull),
-                writers, copies, detail, nullptr, &usedGlobalMapGen);
+                writers, copies, detail, nullptr, &usedGlobalMapGen, &ranXmemQuery);
         }
         if (SUCCEEDED(hr) || hr == DXGI_ERROR_UNSUPPORTED) {
             const bool registryChanged = registry.BufferMutationEpoch() != bufferEpoch;
-            const bool mappingChanged = usedGlobalMapGen &&
+            bool mappingChanged = false;
+            const bool globalMapGenMoved =
                 (!mappingGeneration || TryGetStableAliasMappingGeneration() != mappingGeneration);
+            if (globalMapGenMoved) {
+                if (usedGlobalMapGen) {
+                    mappingChanged = true;
+                } else {
+                    for (const auto& secSet : tls->usedAliasSectionEpochs) {
+                        if (!secSet.AllUnchanged()) {
+                            mappingChanged = true;
+                            break;
+                        }
+                    }
+                }
+            }
             if (registryChanged || mappingChanged) {
                 detail = {registryChanged ? "registry-changed" : "mapping-changed"};
                 hr = kSnapshotChanged;
             }
         }
         if (hr != kSnapshotChanged) break;
+        hadMapGenChange = true;
         copies.clear();
+        // If an optimistic attempt already hit an XMem mapping-generation race during
+        // an actual XMemCompatQueryPhysicalAliases call, streaming is actively mutating
+        // mappings right now; jump directly to the single atomic batch ComputeAliasSnapshot
+        // instead of burning a second unbatched optimistic pass under mappingLock contention.
+        if (ranXmemQuery) {
+            break;
+        }
         if (attempt + 1u < kOptimisticAttempts) {
             g_selectiveUavProf.aliasPlanRetries.fetch_add(1ull, std::memory_order_relaxed);
         }
@@ -8422,6 +9103,7 @@ try
         // Streaming unrelated textures or buffers can advance the global epochs
         // continuously. Capture under a scoped registry read view instead of
         // waiting for both epochs to become idle.
+        hadMapGenChange = true;
         const AliasPropagationTimer snapshotTimer(g_selectiveUavProf.aliasPlanSnapshotTicks);
         ComputeAliasSnapshotPlan plan{list, side, *tls, writers, copies, detail};
         g_selectiveUavProf.aliasPlanSnapshots.fetch_add(1ull, std::memory_order_relaxed);
@@ -8438,7 +9120,8 @@ try
             !list->computeRecording.RetainExternalObject(copy.destination.Get())) {
             if (failure) *failure = {"retain-backing"};
             copies.clear();
-            return E_OUTOFMEMORY;
+            hr = E_OUTOFMEMORY;
+            return hr;
         }
     }
     return S_OK;
@@ -8530,6 +9213,7 @@ int FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double m
         "aliasPlanRetries=%llu aliasPlanSnapshots=%llu aliasFastSkip=%llu aliasPlanMs=%.2f aliasRecordMs=%.2f "
         "aliasCopyBytes=%llu aliasCopyGroups=%llu oneShot=%llu "
         "aliasPlanQueryMs=%.2f aliasPlanResolveMs=%.2f aliasPlanSnapshotMs=%.2f "
+        "aliasBkt(es=%.2f rc=%.2f sh=%.2f mg=%.2f) nsD=%llu/%llu/%llu/%llu "
         // Bounded times are nested under prep. Each subphase counts its own attempts.
         "bounded=%llu(%.2fms) boundedMeta=%llu(%.2fms) boundedCoverage=%llu(%.2fms) "
         "boundedProbe=%llu(%.2fms) boundedAlias=%llu(%.2fms) boundedValidate=%llu(%.2fms[res=%.2f acc=%.2f capTpl=%.2f capMiss=%.2f]) "
@@ -8575,6 +9259,14 @@ int FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double m
         loadMs(g_selectiveUavProf.aliasPlanQueryTicks),
         loadMs(g_selectiveUavProf.aliasPlanResolveTicks),
         loadMs(g_selectiveUavProf.aliasPlanSnapshotTicks),
+        loadMs(g_selectiveUavProf.aliasPlanEarlySkipTicks),
+        loadMs(g_selectiveUavProf.aliasPlanRealCopyTicks),
+        loadMs(g_selectiveUavProf.aliasPlanShadowOverlapTicks),
+        loadMs(g_selectiveUavProf.aliasPlanMapGenChangeTicks),
+        loadCount(g_selectiveUavProf.aliasNsUnsafe),
+        loadCount(g_selectiveUavProf.aliasNsPeerGen),
+        loadCount(g_selectiveUavProf.aliasNsNoPeer),
+        loadCount(g_selectiveUavProf.aliasNsSpanFail),
         loadCount(g_selectiveUavProf.boundedCalls), loadMs(g_selectiveUavProf.boundedTicks),
         loadCount(g_selectiveUavProf.boundedMetadataCalls), loadMs(g_selectiveUavProf.boundedMetadataTicks),
         loadCount(g_selectiveUavProf.boundedCoverageCalls), loadMs(g_selectiveUavProf.boundedCoverageTicks),

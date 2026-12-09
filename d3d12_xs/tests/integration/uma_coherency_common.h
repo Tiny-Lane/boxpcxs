@@ -374,5 +374,6 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
 void RegisterDepthTwinsAndPsoIndirectCases(std::vector<pc_compat::test_runner::CaseSpec>& cases);
 void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner::CaseSpec>& cases);
 void RegisterProjectedAndAliasCoherencyCases(std::vector<pc_compat::test_runner::CaseSpec>& cases);
+void RegisterC03P05BarriersStateCases(std::vector<pc_compat::test_runner::CaseSpec>& cases);
 
 } // namespace pc_compat::uma_coherency_test

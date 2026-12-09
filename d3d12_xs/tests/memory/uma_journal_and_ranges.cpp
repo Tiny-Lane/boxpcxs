@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "p02_r09_uma_access_oracles.h"
 #include "p07_registry_stress_oracle.h"
 
 // Behavioral coverage: UMA memoization (Win32 & XMem WriteWatch), span
@@ -464,14 +465,24 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
     // 3. Same listKey/listGeneration + unchanged descriptor + sampled WriteWatch dirty event.
     std::vector<ScarlettWriteWatchJournal::DirtyRange> dirty;
     uint64_t wwEpoch = 0ull;
-    (void)journal.QueryDirtySubPages(const_cast<uint32_t*>(memory), bytes, 0ull, dirty, wwEpoch);
+    using QueryStatus = ScarlettWriteWatchJournal::QueryStatus;
+    const auto initialStatus = journal.QueryDirtySubPagesDetailed(
+        const_cast<uint32_t*>(memory), bytes, 0ull, dirty, wwEpoch);
+    if (initialStatus != QueryStatus::Ok) {
+        std::printf("UMA-01 BLOCKED: initial write-watch sample failed, status=%u\n",
+                    static_cast<unsigned>(initialStatus));
+        return 2;
+    }
     const uint32_t stripe = journal.ComputeStripeMask(static_cast<uintptr_t>(titleVa), bytes);
     const uint64_t stripeBefore = journal.StripeDirtyEpochSum(stripe);
     memory[0] = 0x55667788u;
     uint64_t observed = wwEpoch;
-    if (!journal.QueryDirtySubPages(const_cast<uint32_t*>(memory), bytes, wwEpoch, dirty, observed) ||
+    const auto dirtyStatus = journal.QueryDirtySubPagesDetailed(
+        const_cast<uint32_t*>(memory), bytes, wwEpoch, dirty, observed);
+    if (dirtyStatus != QueryStatus::Ok ||
         dirty.empty() || journal.StripeDirtyEpochSum(stripe) == stripeBefore) {
-        std::puts("UMA-01 BLOCKED: no new write-watch dirty event observed");
+        std::printf("UMA-01 BLOCKED: no new write-watch dirty event observed, status=%u\n",
+                    static_cast<unsigned>(dirtyStatus));
         return 2;
     }
     if (!beginAndBind()) {
@@ -2848,6 +2859,41 @@ void RegisterUmaJournalAndRangesCases(std::vector<pc_compat::test_runner::CaseSp
         };
     };
 
+    cases.push_back(CaseSpec{
+        "p02-uma-summary-refresh", "memory", "p02,uma",
+        kDepGpu, true, true, false,
+        "P02 TableResourceAccessSummary refresh coalescing, dedup, fail-closed guards, and deferred-write TLS",
+        runWithDevice([](ID3D12Device* dev) {
+            return pc_compat::tests::memory::RunP02UmaSummaryRefreshOracle(dev);
+        })});
+    cases.push_back(CaseSpec{
+        "r09-alias-prefilter-and-bounded-cap", "memory", "r09,alias,readback",
+        kDepGpu, true, true, false,
+        "R09 tiled self-alias pre-filter, conflict soundness, cross-alias copy, and >1 MiB exactRbCount cache",
+        runWithDevice([](ID3D12Device* dev) {
+            return pc_compat::tests::memory::RunR09AliasPreFilterAndBoundedCapOracle(dev);
+        })});
+    cases.push_back(CaseSpec{
+        "p04-compute-root-buffer-epoch", "memory", "p04,compute",
+        kDepGpu, true, true, false,
+        "P04 ResolveComputeRootGpuVa BufferMutationEpoch texture immunity and buffer invalidation",
+        runWithDevice([](ID3D12Device* dev) {
+            return pc_compat::tests::memory::RunP04ComputeRootBufferEpochOracle(dev);
+        })});
+    cases.push_back(CaseSpec{
+        "p07-domain-split-epoch-and-multi-binding", "memory", "p07,registry",
+        kDepCpu, true, true, false,
+        "P07 domain-split buffer/texture epochs, multi-binding lookup, and projected buffer removal",
+        [](const CaseContext&) {
+            return pc_compat::tests::memory::RunP07DomainSplitEpochAndMultiBindingOracle();
+        }});
+    cases.push_back(CaseSpec{
+        "p07-concurrent-aba-remap-stress", "memory", "p07,registry",
+        kDepCpu, true, true, false,
+        "P07 concurrent registry ABA remap stress and lock-free snapshot consistency",
+        [](const CaseContext&) {
+            return pc_compat::tests::memory::RunP07ConcurrentAbaRemapStressOracle();
+        }});
     cases.push_back(CaseSpec{
         "m05-r08-p08-budget-attribution-and-residency", "memory", "m05,r08,p08,budget",
         kDepGpu, true, true, false,

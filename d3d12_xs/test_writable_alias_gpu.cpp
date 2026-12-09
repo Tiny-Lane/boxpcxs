@@ -19,6 +19,8 @@
 #include "test_common_runner.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
+#include "tests/resources/c04_sparse_cross_queue_oracles.h"
+#include "tests/resources/p06_aux_queue_overlap_oracles.h"
 #include "translated/translated_runtime_helpers.h"
 #include "uma_upload/uma_auxiliary_queue_wait.h"
 #include "../common/scarlett_page_mapping_abi.h"
@@ -6189,7 +6191,7 @@ bool RunFreshAliasCase(
 std::vector<CaseSpec> BuildCaseRegistry()
 {
     std::vector<CaseSpec> cases;
-    cases.reserve(36u);
+    cases.reserve(40u);
 
     const auto makeCpu = [](const char* id, const char* desc, std::function<bool()> fn) -> CaseSpec {
         return CaseSpec{
@@ -6236,6 +6238,26 @@ std::vector<CaseSpec> BuildCaseRegistry()
     // Standalone native GPU cases without XMem dependency (group: gpu).
     cases.push_back(makeGpu("sparse-geometry-gpu", "P0-M3 sparse geometry GPU readback & T02 production grace/idle clock",
         [](ID3D12Device& dev) { return RunSparseGeometryGpuOracle(dev); }));
+    cases.push_back(CaseSpec{
+        "c04-sparse-cross-queue-and-p08", "gpu", "c04,p08,sparse,resources",
+        kDepGpu, true, true, false,
+        "C04 sparse tile Copy->Unmap ordering, deferred consumer-fence unmap, remap wait & P08 chunk/slab sizing",
+        [](const CaseContext& ctx) -> CaseResult {
+            auto* state = static_cast<SuiteFixtureState*>(ctx.userData);
+            const auto dep = CheckDepsForCase(ctx, *state);
+            if (dep.outcome != CaseOutcome::Pass) return dep;
+            return pc_compat::tests::resources::RunC04SparseCrossQueueAndP08Oracle(state->device.Get());
+        }});
+    cases.push_back(CaseSpec{
+        "p06-aux-queue-overlap", "gpu", "p06,r07,c04,resources",
+        kDepGpu, true, true, false,
+        "P06/R07 aux queue domain filtering, high-water wait dedup, COM lifetime invalidation & C04 consumer fence wait",
+        [](const CaseContext& ctx) -> CaseResult {
+            auto* state = static_cast<SuiteFixtureState*>(ctx.userData);
+            const auto dep = CheckDepsForCase(ctx, *state);
+            if (dep.outcome != CaseOutcome::Pass) return dep;
+            return pc_compat::tests::resources::RunP06AuxQueueOverlapOracle(state->device.Get());
+        }});
     cases.push_back(makeGpu("hwrt-gpu", "T12 HWRT RemapInstances/ProjectedSlab GPU & P1-M4 AS/Card/SparsePositions",
         [](ID3D12Device& dev) { return RunHwRtGpuOracle(dev); }));
     cases.push_back(makeGpu("proxy-shadow-pool-gpu", "Atomic EnsureNative proxy ownership & UnalignedRawShadowCache recycle",

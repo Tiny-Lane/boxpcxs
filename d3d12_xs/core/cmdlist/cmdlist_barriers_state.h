@@ -326,13 +326,22 @@ inline bool BarrierEntryTouchesResource(
 //   UNORDERED_ACCESS participates.
 // - Collapses back-to-back matching BEGIN_ONLY + END_ONLY split transitions into
 //   a single non-split transition and deduplicates identical aliasing barriers.
-inline size_t CoalesceNativeBarrierBatch(
+template <bool TrackComparisons>
+inline size_t CoalesceNativeBarrierBatchImpl(
     D3D12_RESOURCE_BARRIER* barriers,
     size_t count,
-    size_t* outCoalescedCount = nullptr) noexcept
+    size_t* outCoalescedCount,
+    size_t* outComparisonCount) noexcept
 {
     if (outCoalescedCount) {
         *outCoalescedCount = 0u;
+    }
+    if constexpr (TrackComparisons) {
+        if (outComparisonCount) {
+            *outComparisonCount = 0u;
+        }
+    } else {
+        static_cast<void>(outComparisonCount);
     }
     if (!barriers || count <= 1u) {
         if (barriers && count == 1u &&
@@ -348,6 +357,7 @@ inline size_t CoalesceNativeBarrierBatch(
 
     size_t outCount = 0u;
     size_t coalesced = 0u;
+    size_t comparisons = 0u;
 
     for (size_t idx = 0u; idx < count; ++idx) {
         const D3D12_RESOURCE_BARRIER b = barriers[idx];
@@ -356,6 +366,9 @@ inline size_t CoalesceNativeBarrierBatch(
                 bool dupGlobal = false;
                 size_t uavRunStart = outCount;
                 for (size_t k = outCount; k > 0u; --k) {
+                    if constexpr (TrackComparisons) {
+                        ++comparisons;
+                    }
                     const auto& prev = barriers[k - 1u];
                     if (prev.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV) {
                         break;
@@ -380,6 +393,9 @@ inline size_t CoalesceNativeBarrierBatch(
 
             bool covered = false;
             for (size_t k = outCount; k > 0u; --k) {
+                if constexpr (TrackComparisons) {
+                    ++comparisons;
+                }
                 const auto& prev = barriers[k - 1u];
                 if (prev.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV &&
                     (prev.UAV.pResource == b.UAV.pResource || prev.UAV.pResource == nullptr)) {
@@ -405,6 +421,9 @@ inline size_t CoalesceNativeBarrierBatch(
             }
             bool handled = false;
             for (size_t k = outCount; k > 0u; --k) {
+                if constexpr (TrackComparisons) {
+                    ++comparisons;
+                }
                 auto& prev = barriers[k - 1u];
                 if (!BarrierEntryTouchesResource(prev, b.Transition.pResource)) {
                     continue;
@@ -478,6 +497,9 @@ inline size_t CoalesceNativeBarrierBatch(
         if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
             bool dupAlias = false;
             for (size_t k = outCount; k > 0u; --k) {
+                if constexpr (TrackComparisons) {
+                    ++comparisons;
+                }
                 const auto& prev = barriers[k - 1u];
                 if (prev.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING &&
                     prev.Aliasing.pResourceBefore == b.Aliasing.pResourceBefore &&
@@ -506,8 +528,67 @@ inline size_t CoalesceNativeBarrierBatch(
     if (outCoalescedCount) {
         *outCoalescedCount = coalesced;
     }
+    if constexpr (TrackComparisons) {
+        if (outComparisonCount) {
+            *outComparisonCount = comparisons;
+        }
+    } else {
+        static_cast<void>(comparisons);
+    }
     return outCount;
 }
+
+inline size_t CoalesceNativeBarrierBatch(
+    D3D12_RESOURCE_BARRIER* barriers,
+    size_t count,
+    size_t* outCoalescedCount = nullptr,
+    size_t* outComparisonCount = nullptr) noexcept
+{
+    if (outComparisonCount) {
+        return CoalesceNativeBarrierBatchImpl<true>(
+            barriers, count, outCoalescedCount, outComparisonCount);
+    }
+    return CoalesceNativeBarrierBatchImpl<false>(
+        barriers, count, outCoalescedCount, nullptr);
+}
+
+struct BarrierCoalesceProfileStats {
+    // Combined totals across BarrierX + ResourceBarrierSlowPath (CoalesceNativeBarrierBatch).
+    UINT64 batchCount = 0ull;
+    UINT64 totalInputBarriers = 0ull;
+    UINT64 totalOutputBarriers = 0ull;
+    UINT64 totalComparisons = 0ull;
+    UINT64 maxComparisons = 0ull;
+    UINT64 totalTicks = 0ull;
+    double selfMs = 0.0;
+
+    // ResourceBarrierSlowPath (CoalesceNativeBarrierBatch) breakdown.
+    UINT64 rbBatchCount = 0ull;
+    UINT64 rbInputBarriers = 0ull;
+    UINT64 rbOutputBarriers = 0ull;
+    UINT64 rbComparisons = 0ull;
+    UINT64 rbMaxComparisons = 0ull;
+    UINT64 rbTicks = 0ull;
+    double rbSelfMs = 0.0;
+    UINT32 rbSizeP95 = 0u;
+    UINT32 rbSizeP99 = 0u;
+    UINT32 rbSizeMax = 0u;
+
+    // BarrierX intra-call dedup/coalescing breakdown.
+    UINT64 bxBatchCount = 0ull;
+    UINT64 bxInputBarriers = 0ull;
+    UINT64 bxOutputBarriers = 0ull;
+    UINT64 bxCoalesced = 0ull;
+    UINT64 bxComparisons = 0ull;
+    UINT64 bxMaxComparisons = 0ull;
+    UINT64 bxTicks = 0ull;
+    double bxSelfMs = 0.0;
+    UINT32 bxSizeP95 = 0u;
+    UINT32 bxSizeP99 = 0u;
+    UINT32 bxSizeMax = 0u;
+};
+
+[[nodiscard]] BarrierCoalesceProfileStats SnapshotBarrierCoalesceProfile() noexcept;
 
 struct BarrierNormalizationStats {
     UINT64 widenedSyncNone = 0ull;

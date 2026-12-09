@@ -23,7 +23,7 @@ int main(int argc, char** argv)
         return pc_compat::tests::RunDepthPreSyncChild();
 
     std::vector<CaseSpec> cases;
-    cases.reserve(80u);
+    cases.reserve(100u);
     RegisterUmaJournalAndRangesCases(cases);
     RegisterWriteWatchAndRoGuardCases(cases);
     RegisterGpuOwnershipAndReadbackCases(cases);
@@ -32,6 +32,8 @@ int main(int argc, char** argv)
     RegisterDepthTwinsAndPsoIndirectCases(cases);
     RegisterRetirementAndSubmissionPlanCases(cases);
     RegisterProjectedAndAliasCoherencyCases(cases);
+    // Registered last because the C03/P05 GPU oracles enable the D3D12 Debug Layer.
+    RegisterC03P05BarriersStateCases(cases);
 
     cases.push_back(CaseSpec{
         pc_compat::tests::kDepthPreSyncCase, "rendering", "depth-twins,compute", kDepGpu, true, true, false,
