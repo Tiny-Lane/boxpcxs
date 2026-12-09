@@ -356,6 +356,8 @@ private:
         bool operator==(const BufferViewProjection&) const noexcept = default;
     };
 
+    struct MirrorViewRecord;
+
 public:
     struct UmaBackingSpan {
         UINT64 begin;
@@ -688,15 +690,45 @@ public:
         std::weak_ptr<const void>* outCacheLifetime = nullptr,
         BufferProjectionRange* outProjection = nullptr) const noexcept;
 
-    // Single-lookup SRV/LazySrv projection inspection: a known projection
-    // span returns without projected preparation; otherwise the one
-    // preparation performed here also fills desc/resource and outStatus, so
-    // the caller need not re-resolve the same token for its fallback branch.
-    // outStatus stays NotBuffer when no preparation was performed.
-    bool TryInspectCpuMirrorBufferProjectionSrv(const CpuMirrorToken& token,
-        UINT64& outTitleVa, UINT64& outProjectionToken, UINT64& outSpanBytes,
-        D3D12_SHADER_RESOURCE_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
-        BufferSrvInspectStatus& outStatus) const noexcept;
+    class VerifiedMirrorRecord final {
+    public:
+        VerifiedMirrorRecord() noexcept = default;
+        explicit operator bool() const noexcept { return static_cast<bool>(record_); }
+        void Reset() noexcept { record_.reset(); }
+
+    private:
+        friend class ScarlettDescriptorBridge;
+        explicit VerifiedMirrorRecord(std::shared_ptr<const MirrorViewRecord> record) noexcept
+            : record_(std::move(record)) {}
+        std::shared_ptr<const MirrorViewRecord> record_;
+    };
+
+    struct VerifiedMirrorViewFacts {
+        ComPtr<ID3D12Resource> resource;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+        UINT64 projectedTitleVa = 0ull;
+        UINT64 projectionToken = 0ull;
+        UINT64 projectedSpanBytes = 0ull;
+        bool isUav = false;
+        bool hasProjection = false;
+    };
+
+    // Revalidates a cached SRV token under the CpuMirrorRecordStore shard lock (recordId,
+    // generation, kind, contentHash, encodedStride, and !umaBacking.IsRetired()) and returns
+    // a strong ComPtr<ID3D12Resource> + ViewDimension without ever dereferencing expectedRawRes.
+    [[nodiscard]] bool TryRevalidateCpuMirrorSrvResource(
+        const CpuMirrorToken& token,
+        const ID3D12Resource* expectedRawRes,
+        D3D12_SRV_DIMENSION& outViewDimension,
+        ComPtr<ID3D12Resource>& outResource) const noexcept;
+
+    // Single-lookup, single-projection view + buffer-projection inspection for same-parse
+    // consumers (e.g. ResolveTableViewTitleVaFromHandle). Consumes preVerified when non-empty.
+    [[nodiscard]] bool InspectCpuMirrorViewFacts(
+        const CpuMirrorToken& token,
+        VerifiedMirrorViewFacts& outFacts,
+        const VerifiedMirrorRecord* preVerified = nullptr) const noexcept;
 
     using CbvRestageFn = HRESULT (*)(void* context, UINT64 titleAddr, UINT titleSizeBytes,
                                      D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc, CbvSnapshotPtr& outSnapshot) noexcept;
@@ -2489,6 +2521,16 @@ public:
         const DynamicTableLease* lease,
         const d3d12_internal::TableResourceAccessSummary& summary) const noexcept;
 
+    // Certifies Contract B (R142): that a lease's TableResourceAccessSummary still reflects
+    // current title UMA texture sources (not merely immutable published lease views or buffer SRV
+    // record guards). Rejects lazy/deferred/unresolved/retired lease state and any texture record,
+    // direct-mirror, deferred-tex, VA-invalidation, VA-topology, or registry TextureMutationEpoch change.
+    [[nodiscard]] bool IsAccessSummaryTextureSourceCurrent(
+        const DynamicTableLease* lease,
+        const d3d12_internal::TableResourceAccessSummary& summary,
+        uint64_t currentRegistryTexEpoch,
+        bool hasRegistry) const noexcept;
+
     void SetCbvRestageCallback(CbvRestageFn fn, void* context) noexcept
     {
         std::unique_lock lock(cbvRestageLock_);
@@ -2848,10 +2890,8 @@ public:
 
     bool ResolvePendingRawTokenForExternal(const CpuMirrorToken& tok,
                                            CpuMirrorToken& outRealToken,
-                                           PendingRawMaterializeResult* outResult = nullptr) const noexcept
-    {
-        return ResolvePendingRawToken(tok, true, outRealToken, outResult);
-    }
+                                           PendingRawMaterializeResult* outResult = nullptr,
+                                           VerifiedMirrorRecord* outVerifiedRecord = nullptr) const noexcept;
 
     bool TryResolveGpuToStagingCpu(UINT64 handle, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE& outStagingCpu) const noexcept;
 
@@ -3994,6 +4034,9 @@ private:
 
         std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen,
                                                        LookupFailure* failure = nullptr) const noexcept;
+
+        std::shared_ptr<const MirrorViewRecord> RevalidateStrong(
+            const CpuMirrorToken& token) const noexcept;
 
         bool IsRecordLiveWithKind(uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept;
         bool ProtectTitleRecord(const CpuMirrorToken& token) noexcept;
@@ -5969,6 +6012,12 @@ private:
         std::unique_ptr<uint8_t[]> setVictimToggle;
         std::unique_ptr<Entry[]> entries;
     };
+#if defined(_M_X64) || defined(__x86_64__)
+    static_assert(sizeof(SlotBufferAccessInfo) == 160u && alignof(SlotBufferAccessInfo) == 8u,
+                  "R140 baseline layout: measure lock-held copy cost before changing SlotBufferAccessInfo");
+    static_assert(sizeof(OverflowDescriptorCache::Entry) == 528u && alignof(OverflowDescriptorCache::Entry) == 8u,
+                  "R140 baseline layout: 32768 entries * 528B = 16.5 MiB (5.0 MiB in bufAccess)");
+#endif
 
     template <typename PredFn>
     static bool SweepOverflowCacheEntries(OverflowDescriptorCache* ov, PredFn&& predicate,
@@ -6387,6 +6436,12 @@ private:
     void TryReviveEvictedDirectOriginSlot(
         const CpuMirrorToken& pendingTok, const CpuMirrorToken& resolvedTok) const noexcept;
     std::shared_ptr<const MirrorViewRecord> LookupCpuMirrorViewRecord(const CpuMirrorToken& tok) const noexcept;
+    BufferSrvInspectStatus InspectResolvedBufferSrvRecord(
+        const std::shared_ptr<const MirrorViewRecord>& record,
+        D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
+        ComPtr<ID3D12Resource>& resource,
+        std::weak_ptr<const void>* outCacheLifetime = nullptr,
+        BufferProjectionRange* outProjection = nullptr) const noexcept;
 
     std::mutex nullHeapMutex_;
     std::unordered_map<UINT, std::array<ComPtr<ID3D12DescriptorHeap>, 2>> nullHeaps_;

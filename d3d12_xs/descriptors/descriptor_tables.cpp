@@ -924,25 +924,6 @@ bool ScarlettDescriptorBridge::TrySnapshotTableMutationStamp(
     return true;
 }
 
-bool ScarlettDescriptorBridge::TryInspectCpuMirrorBufferProjectionSrv(const CpuMirrorToken& token,
-    UINT64& outTitleVa, UINT64& outProjectionToken, UINT64& outSpanBytes,
-    D3D12_SHADER_RESOURCE_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
-    BufferSrvInspectStatus& outStatus) const noexcept
-{
-    outStatus = BufferSrvInspectStatus::NotBuffer;
-    const auto record = LookupCpuMirrorViewRecord(token);
-    if (!record) return false;
-    auto range = GetBufferProjectionRange(*record);
-    if (!range.spanBytes && record->kind == kCpuMirrorKindLazySrv) {
-        outStatus = InspectCpuMirrorBufferSrvEx(token, desc, resource, nullptr, &range);
-    }
-    if (!range.spanBytes) return false;
-    outTitleVa = range.titleVa;
-    outProjectionToken = range.token;
-    outSpanBytes = range.spanBytes;
-    return true;
-}
-
 HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
     D3D12_GPU_DESCRIPTOR_HANDLE& outGpu, ID3D12DescriptorHeap** outVisibleHeap,
     UINT* outHeapIndex, D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
@@ -1055,6 +1036,52 @@ bool ScarlettDescriptorBridge::IsAccessSummaryMirrorCurrent(
     }
     return lease != nullptr &&
         AreLeasePendingVaShardsCurrent(*lease, summary.pendingRawSlotCount);
+}
+
+bool ScarlettDescriptorBridge::IsAccessSummaryTextureSourceCurrent(
+    const DynamicTableLease* lease,
+    const d3d12_internal::TableResourceAccessSummary& summary,
+    uint64_t currentRegistryTexEpoch,
+    bool hasRegistry) const noexcept
+{
+    if (lease == nullptr || summary.summaryId == 0ull ||
+        summary.hasDynamicOrUnresolvedSlot || !summary.hasTextureSourceEpochProof) {
+        return false;
+    }
+    if (lease->HasUnresolvedSlot() || lease->HasLazySlot() ||
+        lease->HasDeferredUmaTex() || lease->HasDeferredPlaceholder() ||
+        lease->HasRetiredUmaBacking()) {
+        return false;
+    }
+    if (hasRegistry &&
+        ((currentRegistryTexEpoch & 1ull) != 0ull ||
+         currentRegistryTexEpoch != summary.registryTextureMutationEpoch)) {
+        return false;
+    }
+    const auto curEpochs = SnapshotMirrorEpochs();
+    if (curEpochs.directMirror != summary.mirrorDirectVersion ||
+        curEpochs.recordEvict != summary.recordEvictEpoch ||
+        curEpochs.deferredTexEvict != summary.deferredTexEvictEpoch ||
+        curEpochs.vaInvalidation != summary.vaInvalidationEpoch ||
+        curEpochs.vaTopology != summary.vaTopologyEpoch) {
+        return false;
+    }
+    if (!summary.hasPendingRaw) {
+        return true;
+    }
+    const auto curMeta = ReadMirrorMetadataVersion();
+    if (curMeta.history != summary.mirrorHistoryVersion) {
+        return false;
+    }
+    if (summary.hasCompletePendingVaGuards) {
+        for (const auto& sg : summary.pendingVaShardGuards) {
+            if (!IsPendingRawGuardCurrent(sg.vaShard, sg.vaEpoch)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return AreLeasePendingVaShardsCurrent(*lease, summary.pendingRawSlotCount);
 }
 
 HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleHandle, UINT tableCount,
@@ -1826,9 +1853,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
         };
         const auto curMirrorVer = ReadMirrorMetadataVersion();
+        const auto curMirrorEpochs = SnapshotMirrorEpochs();
         const ScarlettResourceAddressRegistry* const summaryReg = resourceRegistry_.get();
         const UINT64 snapRegBufEpoch = summaryReg ? summaryReg->BufferMutationEpoch() : 0ull;
+        const UINT64 snapRegTexEpoch = summaryReg ? summaryReg->TextureMutationEpoch() : 0ull;
         const bool snapRegQuiescent = (summaryReg != nullptr) && ((snapRegBufEpoch & 1ull) == 0ull);
+        const bool snapRegTexQuiescent = (summaryReg == nullptr) || ((snapRegTexEpoch & 1ull) == 0ull);
         std::shared_ptr<d3d12_internal::TableResourceAccessSummary> accessSummary;
         try {
             accessSummary = std::make_shared<d3d12_internal::TableResourceAccessSummary>();
@@ -1836,9 +1866,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             accessSummary->mirrorTopologyVersion = curMirrorVer.topology;
             accessSummary->mirrorRecordsVersion = curMirrorVer.records;
             accessSummary->mirrorHistoryVersion = curMirrorVer.history;
-            accessSummary->vaInvalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
-            accessSummary->recordEvictEpoch = cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire);
+            accessSummary->vaInvalidationEpoch = curMirrorEpochs.vaInvalidation;
+            accessSummary->recordEvictEpoch = curMirrorEpochs.recordEvict;
+            accessSummary->deferredTexEvictEpoch = curMirrorEpochs.deferredTexEvict;
+            accessSummary->vaTopologyEpoch = curMirrorEpochs.vaTopology;
             accessSummary->registryBufferMutationEpoch = snapRegBufEpoch;
+            accessSummary->registryTextureMutationEpoch = snapRegTexEpoch;
             accessSummary->coveredSlotCount = leaseCount;
             accessSummary->hasCompleteBufferSrvGuards = true;
             accessSummary->hasCompletePendingVaGuards = true;
@@ -3166,6 +3199,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         if (accessSummary) {
             const bool regChangedDuringPop =
                 (summaryReg != nullptr && summaryReg->BufferMutationEpoch() != snapRegBufEpoch);
+            const bool regTexChangedDuringPop =
+                (summaryReg != nullptr && summaryReg->TextureMutationEpoch() != snapRegTexEpoch);
             if (lease->HasUnresolvedSlot() || lease->HasDeferredPlaceholder() || regChangedDuringPop) {
                 accessSummary->hasDynamicOrUnresolvedSlot = true;
             }
@@ -3174,6 +3209,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 accessSummary->registryBufferMutationEpoch = 0ull;
             }
             accessSummary->hasCompleteTextureAccess &= !accessSummary->hasDynamicOrUnresolvedSlot;
+            accessSummary->hasTextureSourceEpochProof =
+                snapRegTexQuiescent &&
+                !regTexChangedDuringPop &&
+                !accessSummary->hasDynamicOrUnresolvedSlot &&
+                !lease->HasUnresolvedSlot() &&
+                !lease->HasLazySlot() &&
+                !lease->HasDeferredUmaTex() &&
+                !lease->HasDeferredPlaceholder() &&
+                !lease->HasRetiredUmaBacking();
             if (accessSummary->textureEntries.size() > 1u) {
                 std::stable_sort(accessSummary->textureEntries.begin(), accessSummary->textureEntries.end(),
                     [](const d3d12_internal::TextureAccessEntry& a,

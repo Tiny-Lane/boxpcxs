@@ -145,7 +145,18 @@ struct UavAccessEntry {
 // Immutable summary produced ONCE when building a DynamicTableLease or
 // persistent DescriptorBindingPlan and cached on the lease/plan.
 //
-// Fail-closed soundness contract:
+// Fail-closed soundness contracts:
+//   - Contract A (`IsAccessSummaryMirrorCurrent`): P02 buffer-SRV mirror
+//     equivalence over immutable published lease bindings (`bufferSrvRecordGuards`,
+//     `hasUnresolvedBufferSrv`, `hasLazyBufferSrv`, plus P02 `BufferMutationEpoch`
+//     re-peeking in `TryRefreshTableUmaBuffersFromSummaryImpl`).
+//   - Contract B (`IsAccessSummaryTextureSourceCurrent`): R142 current title UMA
+//     texture source validity for `SyncTranslatedTableUmaTextures` and `summaryNoTex`,
+//     requiring zero dynamic/unresolved/lazy/deferred/retired lease slots, strict
+//     equality across `directMirror`, `recordEvict` (never bypassed by
+//     `bufferSrvRecordGuards`), `deferredTexEvict`, `vaInvalidation`, `vaTopology`,
+//     `mirrorHistory`/pending-VA guards when `hasPendingRaw`, and quiescent
+//     unchanged `registryTextureMutationEpoch`.
 //   - General consumers fall back to exact scan when hasDynamicOrUnresolvedSlot == true.
 //   - Buffer-SRV UMA refresh (P02) may consume the summary whenever
 //     hasUnresolvedBufferSrv == false and IsAccessSummaryMirrorCurrent(...) holds;
@@ -164,26 +175,30 @@ struct PendingVaShardGuard {
 };
 
 struct TableResourceAccessSummary {
-    uint64_t summaryId                   = 0ull; // Monotonic unique non-zero ID for O(1) per-list dedup
-    uint64_t mirrorDirectVersion         = 0ull; // Snapshot of ReadMirrorMetadataVersion().mirror
-    uint64_t mirrorTopologyVersion       = 0ull; // Snapshot of ReadMirrorMetadataVersion().topology
-    uint64_t mirrorRecordsVersion        = 0ull; // Snapshot of ReadMirrorMetadataVersion().records
-    uint64_t mirrorHistoryVersion        = 0ull; // Snapshot of ReadMirrorMetadataVersion().history
-    uint64_t vaInvalidationEpoch         = 0ull;
-    uint64_t recordEvictEpoch            = 0ull;
-    uint64_t registryBufferMutationEpoch = 0ull;
-    uint32_t coveredSlotCount            = 0u;   // == lease->Count()
-    uint16_t bufferReadCount             = 0u;   // Count of ReadSrv entries in bufferEntries
-    uint16_t pendingRawSlotCount         = 0u;   // Count of PendingRaw slots in [0, coveredSlotCount)
-    bool hasPendingRaw                   = false;
-    bool hasDynamicOrUnresolvedSlot      = false; // true => general consumer falls back to exact token scan
-    bool hasUnresolvedBufferSrv          = false; // true => P02 buffer-SRV refresh MUST fall back to exact scan
-    bool hasLazyBufferSrv                = false; // true => ReadSrv came from a materialized LazySrv handle
-    bool hasCompleteBufferSrvGuards      = false; // true => every ReadSrv entry is guarded by bufferSrvRecordGuards
-    bool hasCompletePendingVaGuards      = false; // true => every PendingRaw slot is guarded by pendingVaShardGuards
-    bool hasTextureSrvOrUav              = false;
-    bool hasCompleteTextureAccess        = false; // true => every texture access has a textureEntries entry and no unresolved/dynamic slot exists
-    bool hasTitleBackedCbv               = false;
+    uint64_t summaryId                    = 0ull; // Monotonic unique non-zero ID for O(1) per-list dedup
+    uint64_t mirrorDirectVersion          = 0ull; // Snapshot of ReadMirrorMetadataVersion().mirror
+    uint64_t mirrorTopologyVersion        = 0ull; // Snapshot of ReadMirrorMetadataVersion().topology
+    uint64_t mirrorRecordsVersion         = 0ull; // Snapshot of ReadMirrorMetadataVersion().records
+    uint64_t mirrorHistoryVersion         = 0ull; // Snapshot of ReadMirrorMetadataVersion().history
+    uint64_t vaInvalidationEpoch          = 0ull;
+    uint64_t recordEvictEpoch             = 0ull;
+    uint64_t deferredTexEvictEpoch        = 0ull;
+    uint64_t vaTopologyEpoch              = 0ull;
+    uint64_t registryBufferMutationEpoch  = 0ull;
+    uint64_t registryTextureMutationEpoch = 0ull;
+    uint32_t coveredSlotCount             = 0u;   // == lease->Count()
+    uint16_t bufferReadCount              = 0u;   // Count of ReadSrv entries in bufferEntries
+    uint16_t pendingRawSlotCount          = 0u;   // Count of PendingRaw slots in [0, coveredSlotCount)
+    bool hasPendingRaw                    = false;
+    bool hasDynamicOrUnresolvedSlot       = false; // true => general consumer falls back to exact token scan
+    bool hasUnresolvedBufferSrv           = false; // true => P02 buffer-SRV refresh MUST fall back to exact scan
+    bool hasLazyBufferSrv                 = false; // true => ReadSrv came from a materialized LazySrv handle
+    bool hasCompleteBufferSrvGuards       = false; // true => every ReadSrv entry is guarded by bufferSrvRecordGuards
+    bool hasCompletePendingVaGuards       = false; // true => every PendingRaw slot is guarded by pendingVaShardGuards
+    bool hasTextureSrvOrUav               = false;
+    bool hasCompleteTextureAccess         = false; // true => every texture access has a textureEntries entry and no unresolved/dynamic slot exists
+    bool hasTextureSourceEpochProof       = false; // true => texture source epochs & lease flags certified quiescent at capture
+    bool hasTitleBackedCbv                = false;
 
     // Buffer accesses sorted by (nativeBuffer, bindingToken, byteOffset, relativeSlot).
     std::vector<BufferAccessEntry> bufferEntries;

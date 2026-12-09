@@ -988,9 +988,11 @@ bool ResolveTableViewTitleVaFromHandle(
                 return true;
             }
             Bridge::CpuMirrorToken effectiveTok = tok;
+            Bridge::VerifiedMirrorRecord verifiedRec;
             if (Bridge::IsPendingRawToken(tok) && descriptors) {
                 Bridge::PendingRawMaterializeResult matRes{};
-                if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) && matRes.ok) {
+                if (descriptors->ResolvePendingRawTokenForExternal(
+                        tok, effectiveTok, &matRes, &verifiedRec) && matRes.ok) {
                     if (outUav) *outUav = matRes.isUav;
                     if (matRes.isNull) {
                         outTitleVa = 0ull;
@@ -1056,65 +1058,46 @@ bool ResolveTableViewTitleVaFromHandle(
                 const bool isUav = effectiveKind == Bridge::kCpuMirrorKindUav ||
                                    effectiveKind == Bridge::kCpuMirrorKindLazyUav;
                 if (outUav) *outUav = isUav;
-                D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-                D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-                ComPtr<ID3D12Resource> resource;
-                if (isUav) {
-                    UINT64 projectedTitle = 0ull, projectionToken = 0ull, projectedSpan = 0ull;
-                    if (descriptors->TryInspectCpuMirrorBufferProjection(
-                            effectiveTok, projectedTitle, projectionToken, projectedSpan)) {
-                        return resolveProjection(projectedTitle, projectionToken, projectedSpan);
+                Bridge::VerifiedMirrorViewFacts facts{};
+                if (descriptors->InspectCpuMirrorViewFacts(effectiveTok, facts, &verifiedRec)) {
+                    if (facts.hasProjection) {
+                        return resolveProjection(
+                            facts.projectedTitleVa, facts.projectionToken, facts.projectedSpanBytes);
                     }
-                    descriptors->InspectCpuMirrorUav(effectiveTok, uavDesc, resource);
-                } else {
-                    // One lookup/preparation supplies both the projection
-                    // attempt and, when it resolves a buffer, the fallback
-                    // desc/resource below; other outcomes keep the previous
-                    // InspectCpuMirrorSrv fallback unchanged.
-                    Bridge::BufferSrvInspectStatus srvStatus = Bridge::BufferSrvInspectStatus::NotBuffer;
-                    UINT64 projectedTitle = 0ull, projectionToken = 0ull, projectedSpan = 0ull;
-                    if (descriptors->TryInspectCpuMirrorBufferProjectionSrv(
-                            effectiveTok, projectedTitle, projectionToken, projectedSpan,
-                            srvDesc, resource, srvStatus)) {
-                        return resolveProjection(projectedTitle, projectionToken, projectedSpan);
-                    }
-                    if (srvStatus != Bridge::BufferSrvInspectStatus::ResolvedBuffer) {
-                        descriptors->InspectCpuMirrorSrv(effectiveTok, srvDesc, resource);
-                    }
-                }
-                if (resource) {
-                    pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
-                    if (self->resourceRegistry->TryPeekByNativeMetadata(resource.Get(), meta) &&
-                        (!meta.isProjectedBuffer || self->resourceRegistry->TryPeekUnprojectedBufferMetadata(
-                            resource.Get(), meta)) &&
-                        meta.baseAddress != 0ull) {
-                        UINT64 byteOff = 0ull;
-                        UINT64 viewBytes = 0ull;
-                        if (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-                            const bool isRaw = (uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
-                            const UINT64 elemBytes = BufferViewElementBytesFromFormat(
-                                uavDesc.Format, uavDesc.Buffer.StructureByteStride, isRaw);
-                            if (uavDesc.Buffer.FirstElement >= meta.backingBytes / elemBytes) {
-                                return false;
+                    if (facts.resource) {
+                        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
+                        if (self->resourceRegistry->TryPeekByNativeMetadata(facts.resource.Get(), meta) &&
+                            (!meta.isProjectedBuffer || self->resourceRegistry->TryPeekUnprojectedBufferMetadata(
+                                facts.resource.Get(), meta)) &&
+                            meta.baseAddress != 0ull) {
+                            UINT64 byteOff = 0ull;
+                            UINT64 viewBytes = 0ull;
+                            if (facts.uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                                const bool isRaw = (facts.uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+                                const UINT64 elemBytes = BufferViewElementBytesFromFormat(
+                                    facts.uavDesc.Format, facts.uavDesc.Buffer.StructureByteStride, isRaw);
+                                if (facts.uavDesc.Buffer.FirstElement >= meta.backingBytes / elemBytes) {
+                                    return false;
+                                }
+                                byteOff = facts.uavDesc.Buffer.FirstElement * elemBytes;
+                                viewBytes = static_cast<UINT64>(facts.uavDesc.Buffer.NumElements) * elemBytes;
+                            } else if (facts.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+                                const bool isRaw = (facts.srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+                                const UINT64 elemBytes = BufferViewElementBytesFromFormat(
+                                    facts.srvDesc.Format, facts.srvDesc.Buffer.StructureByteStride, isRaw);
+                                byteOff = facts.srvDesc.Buffer.FirstElement * elemBytes;
+                                viewBytes = static_cast<UINT64>(facts.srvDesc.Buffer.NumElements) * elemBytes;
                             }
-                            byteOff = uavDesc.Buffer.FirstElement * elemBytes;
-                            viewBytes = static_cast<UINT64>(uavDesc.Buffer.NumElements) * elemBytes;
-                        } else if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-                            const bool isRaw = (srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
-                            const UINT64 elemBytes = BufferViewElementBytesFromFormat(
-                                srvDesc.Format, srvDesc.Buffer.StructureByteStride, isRaw);
-                            byteOff = srvDesc.Buffer.FirstElement * elemBytes;
-                            viewBytes = static_cast<UINT64>(srvDesc.Buffer.NumElements) * elemBytes;
+                            outTitleVa = meta.baseAddress + byteOff;
+                            if (outSpanBytes) {
+                                const UINT64 remBytes = (meta.backingBytes > byteOff)
+                                    ? (meta.backingBytes - byteOff) : 0ull;
+                                *outSpanBytes = (viewBytes > 0ull && remBytes > 0ull)
+                                    ? (std::min)(viewBytes, remBytes)
+                                    : (viewBytes > 0ull ? viewBytes : remBytes);
+                            }
+                            return true;
                         }
-                        outTitleVa = meta.baseAddress + byteOff;
-                        if (outSpanBytes) {
-                            const UINT64 remBytes = (meta.backingBytes > byteOff)
-                                ? (meta.backingBytes - byteOff) : 0ull;
-                            *outSpanBytes = (viewBytes > 0ull && remBytes > 0ull)
-                                ? (std::min)(viewBytes, remBytes)
-                                : (viewBytes > 0ull ? viewBytes : remBytes);
-                        }
-                        return true;
                     }
                 }
             }

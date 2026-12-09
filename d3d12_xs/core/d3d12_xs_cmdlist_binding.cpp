@@ -618,11 +618,14 @@ bool TryRecordTranslatedComputeOptimized(
             !accessSummary->hasDynamicOrUnresolvedSlot &&
             accessSummary->coveredSlotCount >= resolvedCount &&
             !accessSummary->hasTextureSrvOrUav) {
+            const UINT64 curRegTexEpoch = tableRefreshCtx.resourceRegistry->TextureMutationEpoch();
             const auto proofBefore = descriptors->ReadMirrorMetadataVersion();
-            if (descriptors->IsAccessSummaryMirrorCurrent(accessLease, *accessSummary)) {
+            if (descriptors->IsAccessSummaryTextureSourceCurrent(
+                    accessLease, *accessSummary, curRegTexEpoch, /*hasRegistry=*/true)) {
                 const auto proofAfter = descriptors->ReadMirrorMetadataVersion();
                 summaryNoTex = true;
-                if (proofAfter == proofBefore) {
+                if (proofAfter == proofBefore &&
+                    descriptors->IsAccessSummaryMirrorCurrent(accessLease, *accessSummary)) {
                     mirrorProof = proofAfter;
                     haveMirrorProof = true;
                 }

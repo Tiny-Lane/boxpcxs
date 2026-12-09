@@ -392,6 +392,9 @@ struct TableUmaProfCounters {
     std::atomic<UINT64> texUpload{0ull};
     std::atomic<UINT64> summaryCalls{0ull};
     std::atomic<UINT64> summaryFallbacks{0ull};
+    std::atomic<UINT64> revalidateHits{0ull};
+    std::atomic<UINT64> revalidateFallbacks{0ull};
+    std::atomic<UINT64> summarySourceRejects{0ull};
 };
 
 TableUmaProfCounters g_tableUmaProf{};
@@ -1638,6 +1641,28 @@ static void SyncTranslatedTableUmaTexturesImpl(
                     g_tableUmaProf.seenHit.fetch_add(1ull, std::memory_order_relaxed);
                     return;
                 }
+                D3D12_SRV_DIMENSION revalidatedDim = D3D12_SRV_DIMENSION_UNKNOWN;
+                ComPtr<ID3D12Resource> revalidatedRes;
+                if (list.descriptors->TryRevalidateCpuMirrorSrvResource(
+                        token, cachedRawRes, revalidatedDim, revalidatedRes) &&
+                    revalidatedRes &&
+                    revalidatedDim != D3D12_SRV_DIMENSION_UNKNOWN &&
+                    revalidatedDim != D3D12_SRV_DIMENSION_BUFFER &&
+                    revalidatedDim != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
+                    revalidatedDim != D3D12_SRV_DIMENSION_TEXTURE2DMS &&
+                    revalidatedDim != D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY) {
+                    g_tableUmaProf.revalidateHits.fetch_add(1ull, std::memory_order_relaxed);
+                    ID3D12Resource* const rawRes = revalidatedRes.Get();
+                    if (markResSeen(rawRes)) {
+                        if (tokenNeedsTexMut) {
+                            tableRequireTexMutationEpoch = true;
+                        }
+                        return;
+                    }
+                    syncUmaTextureResource(rawRes, rawRes->GetDesc(), tokenNeedsTexMut);
+                    return;
+                }
+                g_tableUmaProf.revalidateFallbacks.fetch_add(1ull, std::memory_order_relaxed);
             }
         }
 
@@ -1845,6 +1870,52 @@ void SyncTranslatedTableUmaTextures(
 
 namespace {
 
+bool IsUploadCandidateTextureSummaryEntry(const TextureAccessEntry& entry) noexcept
+{
+    const D3D12_RESOURCE_DESC& nativeDesc = entry.nativeDesc;
+    using TexDim2 = TextureViewDimension;
+    return !entry.isUav &&
+        entry.viewDimension != TexDim2::Texture2DMS &&
+        entry.viewDimension != TexDim2::Texture2DMSArray &&
+        entry.viewDimension != TexDim2::Buffer &&
+        entry.viewDimension != TexDim2::RaytracingAccelerationStructure &&
+        (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+         nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+         nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) &&
+        nativeDesc.SampleDesc.Count <= 1u &&
+        (nativeDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0;
+}
+
+bool IsTextureSummaryLiveUmaSourceCurrent(
+    const ScarlettCommandList& list,
+    const TextureAccessEntry& entry) noexcept
+{
+    if (!IsUploadCandidateTextureSummaryEntry(entry)) {
+        return true;
+    }
+    if (entry.resource == nullptr || entry.titleAddr < 0x10000ull) {
+        return false;
+    }
+    if (list.resourceRegistry) {
+        pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
+        if (list.resourceRegistry->ResolveByNative(entry.resource, regEntry) &&
+            regEntry.baseAddress != 0ull && regEntry.backingBytes > 0ull) {
+            return entry.titleAddr >= regEntry.baseAddress &&
+                (entry.titleAddr - regEntry.baseAddress) < regEntry.backingBytes;
+        }
+    }
+    if (list.srvBacking) {
+        pc_compat::ScarlettSrvBackingResolver::UmaTextureMeta umaMeta{};
+        if (list.srvBacking->ResolveUmaTextureByNative(entry.resource, umaMeta) &&
+            umaMeta.titleAddress != 0ull && umaMeta.backingBytes > 0ull) {
+            return entry.titleAddr >= umaMeta.titleAddress &&
+                (entry.titleAddr - umaMeta.titleAddress) < umaMeta.backingBytes;
+        }
+    }
+    return false;
+}
+
 // Re-checks one published texture entry against its own native resource
 // window. Any inconsistency (unknown facts, out-of-range mip/array/W
 // window, impossible plane) rejects the whole
@@ -1910,18 +1981,7 @@ bool IsTextureSummaryEntryValid(const TextureAccessEntry& entry) noexcept
     case TexDim::Unknown:
         return false;
     }
-    using TexDim2 = TextureViewDimension;
-    const bool uploadCandidate = !entry.isUav &&
-        entry.viewDimension != TexDim2::Texture2DMS &&
-        entry.viewDimension != TexDim2::Texture2DMSArray &&
-        entry.viewDimension != TexDim2::Buffer &&
-        entry.viewDimension != TexDim2::RaytracingAccelerationStructure &&
-        (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-         nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-         nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) &&
-        nativeDesc.SampleDesc.Count <= 1u &&
-        (nativeDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0;
+    const bool uploadCandidate = IsUploadCandidateTextureSummaryEntry(entry);
     if (uploadCandidate && entry.titleAddr < 0x10000ull) {
         // No publication-time backing address to cross-check the dynamic
         // registry resolution against; keep the exact token path.
@@ -1949,11 +2009,11 @@ bool IsTextureSummaryEntryValid(const TextureAccessEntry& entry) noexcept
 
 // Summary-aware entry point used by translated graphics callers that hold
 // the DynamicTableLease behind the table. When the lease summary is
-// complete for the requested range, mirror-current, and proves there is
-// no texture SRV/UAV to sync, token reading and digest work are skipped.
-// When it proves complete texture access with valid view facts in range,
-// the summary path consumes textureEntries directly. Every other case
-// keeps the exact existing token path.
+// complete for the requested range, texture-source-current, and proves
+// there is no texture SRV/UAV to sync, token reading and digest work are
+// skipped. When it proves complete texture access with valid view facts
+// and live UMA backing in range, the summary path consumes textureEntries
+// directly. Every other case keeps the exact existing token path.
 void SyncTranslatedTableUmaTextures(
     ScarlettCommandList& list,
     UINT64 titleHandle,
@@ -1971,15 +2031,22 @@ void SyncTranslatedTableUmaTextures(
     // single-slot preparation passes its actual relative index, so a
     // wide summary is consumed at that slot and never read as slot 0.
     const UINT64 rangeEnd64 = UINT64{relativeSlotStart} + tableCount;
-    const bool summaryOwned = accessSummary != nullptr && lease != nullptr &&
+    const bool summaryCandidate = accessSummary != nullptr && lease != nullptr &&
         lease->ResourceAccessSummary().get() == accessSummary &&
         accessSummary->summaryId != 0ull &&
         rangeEnd64 <= UINT32_MAX &&
         accessSummary->coveredSlotCount >= static_cast<UINT>(rangeEnd64) &&
         !accessSummary->hasDynamicOrUnresolvedSlot &&
-        list.descriptors &&
-        list.descriptors->IsAccessSummaryMirrorCurrent(lease, *accessSummary);
+        list.descriptors;
+    const UINT64 curRegTexEpoch = list.resourceRegistry
+        ? list.resourceRegistry->TextureMutationEpoch() : 0ull;
+    const bool summaryOwned = summaryCandidate &&
+        list.descriptors->IsAccessSummaryTextureSourceCurrent(
+            lease, *accessSummary, curRegTexEpoch, list.resourceRegistry != nullptr);
     if (!summaryOwned) {
+        if (summaryCandidate) {
+            g_tableUmaProf.summarySourceRejects.fetch_add(1ull, std::memory_order_relaxed);
+        }
         SyncTranslatedTableUmaTexturesImpl(
             list, titleHandle, tableCount, outRecordedUpload, scan, preScannedTokens, nullptr);
         return;
@@ -2004,6 +2071,11 @@ void SyncTranslatedTableUmaTextures(
             }
             if (entry.slot >= accessSummary->coveredSlotCount ||
                 !IsTextureSummaryEntryValid(entry)) {
+                entriesValid = false;
+                break;
+            }
+            if (!IsTextureSummaryLiveUmaSourceCurrent(list, entry)) {
+                g_tableUmaProf.summarySourceRejects.fetch_add(1ull, std::memory_order_relaxed);
                 entriesValid = false;
                 break;
             }
@@ -2548,7 +2620,8 @@ bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) n
         outBuf, outBufBytes,
         "[pc_compat][tbl_uma_prof] tex=%.2fms buf=%.2fms calls=%llu tblHit=%llu seenHit=%llu "
         "bufTokSkip=%llu tokDedup=%llu nonTexHit=%llu inspect=%llu cohHit=%llu "
-        "allZero=%llu unread=%llu hash=%llu up=%llu sum=%llu sumFb=%llu\n",
+        "allZero=%llu unread=%llu hash=%llu up=%llu sum=%llu sumFb=%llu "
+        "revalHit=%llu revalFb=%llu sumSrcRej=%llu\n",
         loadMs(g_tableUmaProf.computeTexTicks),
         loadMs(g_tableUmaProf.computeBufTicks),
         loadUll(g_tableUmaProf.texCalls),
@@ -2564,7 +2637,10 @@ bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) n
         loadUll(g_tableUmaProf.texHash),
         loadUll(g_tableUmaProf.texUpload),
         loadUll(g_tableUmaProf.summaryCalls),
-        loadUll(g_tableUmaProf.summaryFallbacks));
+        loadUll(g_tableUmaProf.summaryFallbacks),
+        loadUll(g_tableUmaProf.revalidateHits),
+        loadUll(g_tableUmaProf.revalidateFallbacks),
+        loadUll(g_tableUmaProf.summarySourceRejects));
     return n > 0;
 }
 

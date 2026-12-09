@@ -1001,6 +1001,32 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(
     return nullptr;
 }
 
+auto ScarlettDescriptorBridge::CpuMirrorRecordStore::RevalidateStrong(
+    const CpuMirrorToken& token) const noexcept
+    -> std::shared_ptr<const MirrorViewRecord>
+{
+    if (token.magic != kCpuMirrorTokenMagic || IsPendingRawToken(token)) return nullptr;
+    const uint32_t expectedGen = UnpackGen(token.kindAndGen);
+    const uint8_t expectedKind = UnpackKind(token.kindAndGen);
+    uint32_t shardIdx = 0u, localSlot = 0u;
+    if (!DecodeMirrorRecordSlot(token.view.recordId, expectedGen, kShardCount, kMaxShardSlots, shardIdx, localSlot)) {
+        return nullptr;
+    }
+    const Shard& shard = shards_[shardIdx];
+    std::shared_lock lock(shard.lock);
+    if (localSlot >= shard.slots.size()) return nullptr;
+    const auto& rec = shard.slots[localSlot].record;
+    if (!rec || rec->generation != expectedGen || rec->kind != expectedKind ||
+        rec->contentHash != token.view.contentHash || rec->umaBacking.IsRetired()) {
+        return nullptr;
+    }
+    if ((expectedKind == kCpuMirrorKindSrv || expectedKind == kCpuMirrorKindUav) &&
+        rec->encodedStride != token.view.encodedStride) {
+        return nullptr;
+    }
+    return rec;
+}
+
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLiveWithKind(
     uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept
 {
@@ -2873,6 +2899,186 @@ ScarlettDescriptorBridge::BufferProjectionRange ScarlettDescriptorBridge::GetBuf
     return range;
 }
 
+bool ScarlettDescriptorBridge::ResolvePendingRawTokenForExternal(
+    const CpuMirrorToken& tok,
+    CpuMirrorToken& outRealToken,
+    PendingRawMaterializeResult* outResult,
+    VerifiedMirrorRecord* outVerifiedRecord) const noexcept
+{
+    std::shared_ptr<const MirrorViewRecord> rec;
+    const bool ok = ResolvePendingRawToken(
+        tok, true, outRealToken, outResult, outVerifiedRecord ? &rec : nullptr);
+    if (outVerifiedRecord) {
+        *outVerifiedRecord = ok ? VerifiedMirrorRecord(std::move(rec)) : VerifiedMirrorRecord{};
+    }
+    return ok;
+}
+
+bool ScarlettDescriptorBridge::TryRevalidateCpuMirrorSrvResource(
+    const CpuMirrorToken& token,
+    const ID3D12Resource* expectedRawRes,
+    D3D12_SRV_DIMENSION& outViewDimension,
+    ComPtr<ID3D12Resource>& outResource) const noexcept
+{
+    outViewDimension = D3D12_SRV_DIMENSION_UNKNOWN;
+    outResource.Reset();
+    if (!expectedRawRes || token.magic != kCpuMirrorTokenMagic) return false;
+    CpuMirrorToken readyTok = token;
+    if (IsPendingRawToken(token)) {
+        if (UnpackKind(token.kindAndGen) != kCpuMirrorKindLazySrv || token.view.reserved == 0ull) {
+            return false;
+        }
+        uint8_t histState = Heap::kPendingStatePending;
+        PendingRawEpochStamp histStamp{};
+        if (!pendingRawHistory_.TryLookupMaterializedState(
+                token.view.reserved, *this, histState, readyTok, &histStamp) ||
+            histState != Heap::kPendingStateMaterializedOk ||
+            readyTok.magic != kCpuMirrorTokenMagic ||
+            IsPendingRawToken(readyTok) ||
+            !IsPendingRawGuardCurrent(histStamp.guardShard, histStamp.epoch)) {
+            return false;
+        }
+    }
+    const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+    if (!store) return false;
+    const auto record = store->RevalidateStrong(readyTok);
+    if (!record) return false;
+    if (record->kind == kCpuMirrorKindSrv) {
+        if (!record->resource || record->resource.Get() != expectedRawRes) return false;
+        outViewDimension = record->srv.ViewDimension;
+        outResource = record->resource;
+        return true;
+    }
+    if (record->kind == kCpuMirrorKindLazySrv) {
+        if (!record->lazyHandle) return false;
+        const auto proxy = record->lazyHandle->AcquireStrong();
+        if (!proxy) return false;
+        const auto binding = proxy->SnapshotNativeBufferBinding();
+        if (binding.origin != 0ull || !binding.native || binding.native.Get() != expectedRawRes) {
+            return false;
+        }
+        outViewDimension = record->srv.ViewDimension;
+        outResource = binding.native;
+        return true;
+    }
+    return false;
+}
+
+bool ScarlettDescriptorBridge::InspectCpuMirrorViewFacts(
+    const CpuMirrorToken& token,
+    VerifiedMirrorViewFacts& outFacts,
+    const VerifiedMirrorRecord* preVerified) const noexcept
+{
+    outFacts = {};
+    if (token.magic != kCpuMirrorTokenMagic) return false;
+    std::shared_ptr<const MirrorViewRecord> record;
+    if (preVerified && *preVerified) {
+        const auto& preRec = preVerified->record_;
+        if (preRec &&
+            preRec->generation == UnpackGen(token.kindAndGen) &&
+            preRec->kind == UnpackKind(token.kindAndGen) &&
+            !preRec->umaBacking.IsRetired()) {
+            record = preRec;
+        }
+    }
+    if (!record) {
+        if (IsPendingRawToken(token)) {
+            CpuMirrorToken resolved{};
+            if (!ResolvePendingRawToken(token, true, resolved, nullptr, &record)) {
+                return false;
+            }
+        } else {
+            record = LookupCpuMirrorViewRecord(token);
+        }
+    }
+    if (!record) return false;
+    const uint8_t kind = record->kind;
+    outFacts.isUav = (kind == kCpuMirrorKindUav || kind == kCpuMirrorKindLazyUav);
+    if (const auto range = GetBufferProjectionRange(*record); range.spanBytes != 0ull) {
+        outFacts.projectedTitleVa = range.titleVa;
+        outFacts.projectionToken = range.token;
+        outFacts.projectedSpanBytes = range.spanBytes;
+        outFacts.hasProjection = true;
+        return true;
+    }
+    switch (kind) {
+    case kCpuMirrorKindDeferredUmaTex:
+        if (!record->deferredUmaTex) return false;
+        return TryInvokeDeferredTexMat(
+            deferredTexMatFn_, deferredTexMatLock_, deferredTexMatCtx_,
+            *record->deferredUmaTex, false, outFacts.resource, outFacts.srvDesc);
+    case kCpuMirrorKindSrv:
+        outFacts.srvDesc = record->srv;
+        outFacts.resource = record->resource;
+        return static_cast<bool>(outFacts.resource);
+    case kCpuMirrorKindUav:
+        outFacts.uavDesc = record->uav;
+        outFacts.resource = record->resource;
+        return static_cast<bool>(outFacts.resource);
+    case kCpuMirrorKindLazySrv:
+        outFacts.srvDesc = record->srv;
+        if (record->lazyHandle) {
+            if (const auto proxy = record->lazyHandle->AcquireStrong()) {
+                const auto binding = proxy->SnapshotNativeBufferBinding();
+                PendingRawMaterializeResult projected{};
+                const HRESULT hr = PrepareProjectedSrv(
+                    binding, record->useDefaultDesc ? nullptr : &record->srv, projected);
+                if (hr == S_OK) {
+                    const D3D12_SHADER_RESOURCE_VIEW_DESC projRangeDesc = projected.uavShadow.sourceNativeResource
+                        ? BuildRawSrvDescFromUavShadow(projected.uavShadow)
+                        : projected.srvDesc;
+                    const UINT64 spanBytes = (projRangeDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
+                        ? BufferSrvByteLength(projRangeDesc) : 0ull;
+                    if (spanBytes != 0ull) {
+                        outFacts.projectedTitleVa = projected.knownTitleVa;
+                        outFacts.projectionToken = projected.projectionToken;
+                        outFacts.projectedSpanBytes = spanBytes;
+                        outFacts.hasProjection = true;
+                    }
+                    outFacts.srvDesc = projected.srvDesc;
+                    outFacts.resource = std::move(projected.resource);
+                    return outFacts.hasProjection || static_cast<bool>(outFacts.resource);
+                } else if (!FAILED(hr)) {
+                    outFacts.resource = binding.native;
+                }
+            }
+        }
+        return static_cast<bool>(outFacts.resource);
+    case kCpuMirrorKindLazyUav:
+        outFacts.uavDesc = record->uav;
+        if (record->lazyHandle) {
+            const auto proxy = record->lazyHandle->AcquireStrong();
+            const auto binding = proxy ? proxy->SnapshotNativeBufferBinding() : ScarlettResource::NativeBufferBinding{};
+            outFacts.resource = binding.native;
+            if (outFacts.resource) {
+                PendingRawMaterializeResult projected{};
+                const HRESULT hr = InspectLazyProjectedUav(*record, binding, projected);
+                if (hr == S_OK) {
+                    if (binding.origin && projected.uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                        const auto& buf = projected.uavDesc.Buffer;
+                        const UINT64 spanBytes = UINT64{buf.NumElements} * BufferViewFirstElementBytes(
+                            projected.uavDesc.Format, buf.StructureByteStride,
+                            (buf.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0);
+                        if (spanBytes != 0ull) {
+                            outFacts.projectedTitleVa = projected.knownTitleVa;
+                            outFacts.projectionToken = projected.projectionToken;
+                            outFacts.projectedSpanBytes = spanBytes;
+                            outFacts.hasProjection = true;
+                        }
+                    }
+                    outFacts.uavDesc = projected.uavDesc;
+                    outFacts.resource = std::move(projected.resource);
+                } else if (FAILED(hr)) {
+                    outFacts.resource.Reset();
+                }
+            }
+        }
+        return outFacts.hasProjection || static_cast<bool>(outFacts.resource);
+    default:
+        return false;
+    }
+}
+
 bool ScarlettDescriptorBridge::TryInspectCpuMirrorBufferProjection(const CpuMirrorToken& token,
     UINT64& outTitleVa, UINT64& outProjectionToken, UINT64& outSpanBytes) const noexcept
 {
@@ -2882,7 +3088,7 @@ bool ScarlettDescriptorBridge::TryInspectCpuMirrorBufferProjection(const CpuMirr
     if (!range.spanBytes && record->kind == kCpuMirrorKindLazySrv) {
         D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
         ComPtr<ID3D12Resource> resource;
-        (void)InspectCpuMirrorBufferSrvEx(token, desc, resource, nullptr, &range);
+        (void)InspectResolvedBufferSrvRecord(record, desc, resource, nullptr, &range);
     } else if (!range.spanBytes && record->kind == kCpuMirrorKindLazyUav && record->lazyHandle) {
         const auto proxy = record->lazyHandle->AcquireStrong();
         const auto binding = proxy ? proxy->SnapshotNativeBufferBinding() : ScarlettResource::NativeBufferBinding{};
@@ -2899,6 +3105,53 @@ bool ScarlettDescriptorBridge::TryInspectCpuMirrorBufferProjection(const CpuMirr
     outProjectionToken = range.token;
     outSpanBytes = range.spanBytes;
     return true;
+}
+
+ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::InspectResolvedBufferSrvRecord(
+    const std::shared_ptr<const MirrorViewRecord>& record,
+    D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
+    ComPtr<ID3D12Resource>& resource,
+    std::weak_ptr<const void>* outCacheLifetime,
+    BufferProjectionRange* outProjection) const noexcept
+{
+    if (!record) return BufferSrvInspectStatus::UnresolvedLazy;
+    if (record->srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return BufferSrvInspectStatus::NotBuffer;
+    if (outProjection && record->projection.token) *outProjection = GetBufferProjectionRange(*record);
+    desc = record->srv;
+    const uint8_t kind = record->kind;
+    if (kind == kCpuMirrorKindLazySrv && record->lazyHandle) {
+        if (const auto proxy = record->lazyHandle->AcquireStrong()) {
+            const auto binding = proxy->SnapshotNativeBufferBinding();
+            PendingRawMaterializeResult projected{};
+            const HRESULT hr = PrepareProjectedSrv(
+                binding, record->useDefaultDesc ? nullptr : &record->srv, projected);
+            if (hr == S_OK) {
+                if (projected.uavShadow.sourceNativeResource) {
+                    resource = projected.uavShadow.sourceNativeResource;
+                    desc = BuildRawSrvDescFromUavShadow(projected.uavShadow);
+                } else {
+                    resource = std::move(projected.resource);
+                    desc = projected.srvDesc;
+                }
+                if (outProjection) {
+                    *outProjection = {projected.knownTitleVa, projected.projectionToken, BufferSrvByteLength(desc)};
+                }
+            } else if (hr == S_FALSE) {
+                resource = binding.native;
+            } else {
+                resource.Reset();
+            }
+        }
+        return resource ? BufferSrvInspectStatus::ResolvedBuffer : BufferSrvInspectStatus::UnresolvedLazy;
+    }
+    if (outCacheLifetime && kind == kCpuMirrorKindSrv) *outCacheLifetime = record;
+    if (record->uavShadow.readOnly && record->uavShadow.sourceNativeResource && record->uavShadow.copyByteSize > 0ull) {
+        resource = record->uavShadow.sourceNativeResource;
+        desc = BuildRawSrvDescFromUavShadow(record->uavShadow);
+        return BufferSrvInspectStatus::ResolvedBuffer;
+    }
+    resource = record->resource;
+    return resource ? BufferSrvInspectStatus::ResolvedBuffer : BufferSrvInspectStatus::NotBuffer;
 }
 
 ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::InspectCpuMirrorBufferSrvEx(const CpuMirrorToken& token,
@@ -2942,42 +3195,7 @@ ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::Inspe
         record = LookupCpuMirrorViewRecord(effectiveToken);
         if (!record) return BufferSrvInspectStatus::UnresolvedLazy;
     }
-    if (record->srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return BufferSrvInspectStatus::NotBuffer;
-    if (outProjection && record->projection.token) *outProjection = GetBufferProjectionRange(*record);
-    desc = record->srv;
-    if (kind == kCpuMirrorKindLazySrv && record->lazyHandle) {
-        if (const auto proxy = record->lazyHandle->AcquireStrong()) {
-            const auto binding = proxy->SnapshotNativeBufferBinding();
-            PendingRawMaterializeResult projected{};
-            const HRESULT hr = PrepareProjectedSrv(
-                binding, record->useDefaultDesc ? nullptr : &record->srv, projected);
-            if (hr == S_OK) {
-                if (projected.uavShadow.sourceNativeResource) {
-                    resource = projected.uavShadow.sourceNativeResource;
-                    desc = BuildRawSrvDescFromUavShadow(projected.uavShadow);
-                } else {
-                    resource = std::move(projected.resource);
-                    desc = projected.srvDesc;
-                }
-                if (outProjection) {
-                    *outProjection = {projected.knownTitleVa, projected.projectionToken, BufferSrvByteLength(desc)};
-                }
-            } else if (hr == S_FALSE) {
-                resource = binding.native;
-            } else {
-                resource.Reset();
-            }
-        }
-        return resource ? BufferSrvInspectStatus::ResolvedBuffer : BufferSrvInspectStatus::UnresolvedLazy;
-    }
-    if (outCacheLifetime && kind == kCpuMirrorKindSrv) *outCacheLifetime = record;
-    if (record->uavShadow.readOnly && record->uavShadow.sourceNativeResource && record->uavShadow.copyByteSize > 0ull) {
-        resource = record->uavShadow.sourceNativeResource;
-        desc = BuildRawSrvDescFromUavShadow(record->uavShadow);
-        return BufferSrvInspectStatus::ResolvedBuffer;
-    }
-    resource = record->resource;
-    return resource ? BufferSrvInspectStatus::ResolvedBuffer : BufferSrvInspectStatus::NotBuffer;
+    return InspectResolvedBufferSrvRecord(record, desc, resource, outCacheLifetime, outProjection);
 }
 
 ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorStats() const noexcept
