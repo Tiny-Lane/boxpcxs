@@ -207,6 +207,7 @@ int RunOneShotUmaStagingCharge()
     cpu.front() = std::byte{0x74};
     cpu.back() = std::byte{0x31};
     ScarlettDevice title{};
+    title.vtable = GetScarlettDeviceVTable();
     title.desktop = device;
     const D3D12_RESOURCE_DESC srcDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kCopyBytes,
         1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,

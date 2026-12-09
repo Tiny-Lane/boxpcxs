@@ -308,6 +308,7 @@ struct FamilyFixture {
 
     FamilyFixture(ID3D12Device& device, PhysicalFixture& physical) : device(device), physical(physical)
     {
+        titleDevice.vtable = GetScarlettDeviceVTable();
         titleDevice.desktop = &device;
         titleDevice.resourceRegistry = registry;
         titleDevice.vramBudget = std::make_shared<ScarlettVramBudget>();
@@ -5825,6 +5826,7 @@ struct UmaMappedTextureFixture final {
     bool Initialize(ID3D12Device& dev)
     {
         device = &dev;
+        titleDevice.vtable = GetScarlettDeviceVTable();
         titleDevice.desktop = &dev;
         titleDevice.umaUploader = ScarlettUmaUploader::Create(&dev);
         titleDevice.srvBacking = ScarlettSrvBackingResolver::Create(&dev, nullptr);
