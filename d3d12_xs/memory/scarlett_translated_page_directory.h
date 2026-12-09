@@ -415,13 +415,6 @@ public:
     HRESULT PublishArenaReadback(const PlacedBufferReadback& record) noexcept;
     void InvalidateSubmissionSync() noexcept;
 
-    // Explicit recording helper for standalone diagnostics only.
-    HRESULT RecordSync(
-        ID3D12GraphicsCommandList* cmdList,
-        D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive = nullptr,
-        D3D12_RESOURCE_STATES* inoutDirectoryState = nullptr) noexcept;
-
     HRESULT RecordFaultReadbackAndClear(
         ID3D12GraphicsCommandList* cmdList,
         D3D12_RESOURCE_STATES* inoutFaultState = nullptr) noexcept;

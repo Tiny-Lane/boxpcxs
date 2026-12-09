@@ -1252,7 +1252,6 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
 
     m.heaps.clear();
     m.ClearFastHeapCacheLocked();
-    m.internalUploadRetain.clear();
     m.transferRecorderPool.Clear();
     m.uploadStagingPool.Clear();
     m.readbackSlabPool.Clear();

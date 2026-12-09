@@ -1766,7 +1766,25 @@ static int CheckPageDirectoryHoleAndLateUpload(ID3D12Device* device) {
     });
 
     CHECK(SUCCEEDED(fx.qf.BeginRecording()));
-    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    // Use the same upload prologue and lease ownership as queue submission.
+    // Keep every recorded snapshot alive until the ordered batch retires.
+    std::array<ScarlettTranslatedPageDirectory::SubmissionUpload, 5> initialUploads{};
+    std::array<ID3D12CommandList*, 6> initialLists{};
+    size_t initialListCount = 0u;
+    size_t initialUploadCount = 0u;
+    // Include clean referenced pages as well as pending dirty pages: the
+    // submission prologue must revalidate late CPU writes to those pages.
+    const std::unordered_set<uint64_t> initialReferences{first, first + 2u, first + 3u};
+    const auto recordInitialUpload = [&]() {
+        auto& upload = initialUploads.at(initialUploadCount++);
+        const HRESULT hr = directory.PrepareSubmissionUpload(
+            PageDirectoryCoreFixture::kQueueType, upload, &initialReferences);
+        if (hr == S_OK && upload.list) {
+            initialLists[initialListCount++] = upload.list.Get();
+            return true;
+        }
+        return hr == S_FALSE && !upload.list;
+    };
     ScarlettTranslatedPageDirectory::DispatchPrepareRequest req{};
     req.cmdList = fx.qf.List();
     req.visibleHeap = heap.Get();
@@ -1817,7 +1835,7 @@ static int CheckPageDirectoryHoleAndLateUpload(ID3D12Device* device) {
     CHECK(directory.PrepareForDispatch(req).ready);
     CHECK(directory.LookupPageEntry(first + 3u, entries[3]));
     CHECK(directory.SnapshotStats().arenaPageCount == 3u);
-    CHECK(SUCCEEDED(directory.RecordSync(fx.qf.List(), PageDirectoryCoreFixture::kQueueType, nullptr, &state)));
+    CHECK(recordInitialUpload());
 
     // A second consumer publishes a write in the same frame as the initial
     // upload, and again after the next frame's journal sample.
@@ -1826,29 +1844,40 @@ static int CheckPageDirectoryHoleAndLateUpload(ID3D12Device* device) {
     for (uint64_t frame : {1ull, 2ull}) {
         req.frameIndex = frame;
         CHECK(directory.PrepareForDispatch(req).ready);
-        CHECK(SUCCEEDED(directory.RecordSync(fx.qf.List(), PageDirectoryCoreFixture::kQueueType, nullptr, &state)));
+        CHECK(recordInitialUpload());
         const auto before = directory.SnapshotStats();
         memory.Bytes()[2u * pageBytes + 4096u] = static_cast<uint8_t>(0x50u + frame);
         CHECK(journal.QueryDirtySubPages(memory.Bytes() + 2u * pageBytes, pageBytes,
             journal.CurrentEpoch(), dirty, observed));
         CHECK(!dirty.empty());
         CHECK(directory.PrepareForDispatch(req).ready);
-        CHECK(SUCCEEDED(directory.RecordSync(fx.qf.List(), PageDirectoryCoreFixture::kQueueType, nullptr, &state)));
+        CHECK(recordInitialUpload());
         const auto after = directory.SnapshotStats();
         CHECK(after.arenaDwordsMerged > before.arenaDwordsMerged);
         CHECK(after.arenaPageUploads > before.arenaPageUploads);
     }
 
-    // Submit the real recorded copies and verify the four directory entries.
+    // Submit all prologues in recording order before the consumer, with no
+    // intermediate fence waits or implicit decay between command lists.
     D3D12_RESOURCE_BARRIER barrier = test_fixtures::TransitionBarrier(
-        directory.DirectoryGpuResource(), state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        directory.DirectoryGpuResource(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
     fx.qf.List()->ResourceBarrier(1u, &barrier);
     fx.qf.List()->CopyBufferRegion(
         fx.readback.Get(), 0ull, barrier.Transition.pResource, first * sizeof(PageDirectoryEntry), sizeof(entries));
-    CHECK(SUCCEEDED(fx.qf.SubmitAndWait(10000u)));
+    CHECK(SUCCEEDED(fx.qf.CloseIfOpen()));
+    CHECK(initialListCount >= 3u);
+    initialLists[initialListCount++] = fx.qf.List();
+    CHECK(fx.SubmitBatch(static_cast<UINT>(initialListCount), initialLists.data()));
+    initialUploads = {};
     PageDirectoryEntry readbackEntries[4]{};
     CHECK(fx.ReadbackBytes(0ull, readbackEntries, sizeof(readbackEntries)));
     CHECK(std::memcmp(readbackEntries, entries, sizeof(entries)) == 0);
+    // Verify the final same-frame/next-frame delta in actual GPU memory too.
+    auto initialArena = PageDirectoryTestAccess::ArenaResource(directory, first + 2u);
+    uint32_t initialWord = 0u;
+    CHECK(initialArena && fx.CopyCommonBufferToReadbackAndRead(
+        initialArena.Get(), entries[2].byteOffsetInCopy + 4096u, &initialWord, sizeof(initialWord)));
+    CHECK(initialWord == 0x52u);
 
     // The missing page has never been published. Prepare it while recording
     // A, then use the production submission prologue to execute B first.

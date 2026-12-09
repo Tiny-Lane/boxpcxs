@@ -402,13 +402,11 @@ struct PendingUploadSnapshot {
     struct TouchedArena {
         uint32_t arenaIndex = 0u;
         Microsoft::WRL::ComPtr<ID3D12Resource> gpuBuffer;
-        D3D12_RESOURCE_STATES beforeState = D3D12_RESOURCE_STATE_COMMON;
     };
 
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     Microsoft::WRL::ComPtr<ID3D12Resource> directoryGpuBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> faultBuffer;
-    D3D12_RESOURCE_DESC directoryDesc{};
 
     std::vector<DirectoryChunkRun> directoryRuns;
     RawByteBuffer directoryPayload;
@@ -417,7 +415,6 @@ struct PendingUploadSnapshot {
     std::vector<TouchedArena> touchedArenas;
     RawByteBuffer arenaPayload;
     std::vector<std::shared_ptr<const void>> pageLeases;
-    uint64_t uploadedArenaPages = 0ull;
 
     [[nodiscard]] bool HasWork() const noexcept
     {
@@ -480,9 +477,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t mirrorReservedBytes = 0ull;
         uint64_t mirrorCommittedBytes = 0ull;
         uint32_t copyIndex = 0u;
-        D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
-        ID3D12GraphicsCommandList* lastStateCmdList = nullptr;
-        uint64_t lastStateFrame = UINT64_MAX;
         // Capacity is retained for a dormant arena index; GPU/CPU storage is not.
         uint64_t capacityBytes = 0ull;
         uint32_t usedGpuSlots = 0u; // mapped pages plus out-of-lock reservations
@@ -788,25 +782,12 @@ struct ScarlettTranslatedPageDirectory::Impl {
         const DispatchPrepareRequest& req);
 
     // --- Upload & Readback Pipeline (scarlett_arena_transfer.cpp) ---
-    bool SnapshotPendingUploadsLocked(
-        ID3D12GraphicsCommandList* cmdList,
-        bool listStartedCommon,
-        bool finishInCommon,
-        page_dir_detail::PendingUploadSnapshot& out);
+    bool SnapshotPendingUploadsLocked(page_dir_detail::PendingUploadSnapshot& out);
     HRESULT RecordUploadSnapshotToCommandList(
         page_dir_detail::PendingUploadSnapshot& snapshot,
         ID3D12GraphicsCommandList* cmdList,
-        D3D12_COMMAND_LIST_TYPE listType,
-        bool finishInCommon,
-        D3D12_RESOURCE_STATES* inoutDirectoryState,
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& outRetainedResources,
-        std::vector<Microsoft::WRL::ComPtr<IUnknown>>* outLeaseHolders = nullptr) noexcept;
-    HRESULT RecordSyncLocked(
-        ID3D12GraphicsCommandList* cmdList,
-        D3D12_COMMAND_LIST_TYPE listType,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive,
-        D3D12_RESOURCE_STATES* inoutDirectoryState,
-        bool finishInCommon = false);
+        std::vector<Microsoft::WRL::ComPtr<IUnknown>>& outLeaseHolders) noexcept;
     HRESULT PrepareSubmissionUploadImpl(
         D3D12_COMMAND_LIST_TYPE type,
         SubmissionUpload& upload,
@@ -929,7 +910,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
     std::unordered_set<uint64_t> refusedPages;
     uint64_t refusedPagesMapGen = 0ull;
     std::unordered_map<ID3D12DescriptorHeap*, HeapBindingState> heaps;
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> internalUploadRetain;
 
     // Pooled command allocators/lists and staging buffers for upload & readback
     // prologues/epilogues, gated by ResourcePoolLeaseToken + keepAlive retirement.

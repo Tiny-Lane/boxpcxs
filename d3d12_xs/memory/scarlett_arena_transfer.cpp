@@ -9,9 +9,6 @@ using namespace page_dir_detail;
 // ============================================================================
 
 bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
-    ID3D12GraphicsCommandList* cmdList,
-    bool listStartedCommon,
-    bool finishInCommon,
     PendingUploadSnapshot& out)
 {
     out = {};
@@ -25,7 +22,6 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
         dirtyChunks += static_cast<uint32_t>(std::popcount(word));
     }
     if (dirtyChunks != 0u) {
-        out.directoryDesc = directoryGpuBuffer->GetDesc();
         out.directoryPayload.Allocate(static_cast<size_t>(uint64_t{dirtyChunks} * kDirectoryChunkBytes));
 
         uint32_t chunksCopied = 0u;
@@ -102,14 +98,7 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
                     if (lastArenaIdx != item.arenaIndex) {
                         lastArenaIdx = item.arenaIndex;
                         const Arena& arena = arenas[item.arenaIndex];
-                        const D3D12_RESOURCE_STATES beforeState =
-                            (!listStartedCommon &&
-                             cmdList != nullptr &&
-                             arena.lastStateCmdList == cmdList &&
-                             arena.lastStateFrame == currentFrame)
-                                ? arena.currentState
-                                : D3D12_RESOURCE_STATE_COMMON;
-                        out.touchedArenas.push_back({item.arenaIndex, arena.gpuBuffer, beforeState});
+                        out.touchedArenas.push_back({item.arenaIndex, arena.gpuBuffer});
                     }
                     if (!out.arenaSpans.empty() &&
                         out.arenaSpans.back().arenaIndex == item.arenaIndex &&
@@ -167,16 +156,6 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
                         copied += count;
                     }
                 }
-                const D3D12_RESOURCE_STATES afterState = finishInCommon
-                    ? D3D12_RESOURCE_STATE_COMMON
-                    : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                for (const auto& touched : out.touchedArenas) {
-                    Arena& arena = arenas[touched.arenaIndex];
-                    arena.currentState = afterState;
-                    arena.lastStateCmdList = finishInCommon ? nullptr : cmdList;
-                    arena.lastStateFrame = finishInCommon ? UINT64_MAX : currentFrame;
-                }
-                out.uploadedArenaPages = items.size();
                 arenaPageUploads += items.size();
             }
 
@@ -213,11 +192,8 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
 HRESULT ScarlettTranslatedPageDirectory::Impl::RecordUploadSnapshotToCommandList(
     PendingUploadSnapshot& snapshot,
     ID3D12GraphicsCommandList* cmdList,
-    D3D12_COMMAND_LIST_TYPE listType,
-    bool finishInCommon,
-    D3D12_RESOURCE_STATES* inoutDirectoryState,
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& outRetainedResources,
-    std::vector<Microsoft::WRL::ComPtr<IUnknown>>* outLeaseHolders) noexcept
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>>& outLeaseHolders) noexcept
 try
 {
     if (!cmdList || !snapshot.device) {
@@ -270,8 +246,8 @@ try
                 op.byteCount);
         }
         outRetainedResources.push_back(stage.resource);
-        if (outLeaseHolders && stage.lease) {
-            outLeaseHolders->push_back(stage.lease);
+        if (stage.lease) {
+            outLeaseHolders.push_back(stage.lease);
         }
         ops.clear();
         return S_OK;
@@ -284,24 +260,13 @@ try
             outRetainedResources.push_back(snapshot.faultBuffer);
         }
 
-        const D3D12_RESOURCE_STATES finalState = finishInCommon
-            ? D3D12_RESOURCE_STATE_COMMON
-            : (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE)
-                ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                : (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        const D3D12_RESOURCE_STATES beforeState =
-            inoutDirectoryState ? *inoutDirectoryState : D3D12_RESOURCE_STATE_COMMON;
-
-        if (beforeState != D3D12_RESOURCE_STATE_COPY_DEST) {
-            D3D12_RESOURCE_BARRIER toDest{};
-            toDest.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            toDest.Transition.pResource = snapshot.directoryGpuBuffer.Get();
-            toDest.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            toDest.Transition.StateBefore = beforeState;
-            toDest.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-            cmdList->ResourceBarrier(1u, &toDest);
-        }
+        D3D12_RESOURCE_BARRIER toDest{};
+        toDest.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toDest.Transition.pResource = snapshot.directoryGpuBuffer.Get();
+        toDest.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        toDest.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        toDest.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        cmdList->ResourceBarrier(1u, &toDest);
         std::vector<ChunkCopyOp> dirChunkOps;
         dirChunkOps.reserve(snapshot.directoryRuns.size());
         uint64_t dirChunkPayloadOff = 0ull;
@@ -352,11 +317,8 @@ try
         toRead.Transition.pResource = snapshot.directoryGpuBuffer.Get();
         toRead.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         toRead.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        toRead.Transition.StateAfter = finalState;
+        toRead.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
         cmdList->ResourceBarrier(1u, &toRead);
-        if (inoutDirectoryState) {
-            *inoutDirectoryState = finalState;
-        }
     }
 
     // 2. Arena delta upload.
@@ -365,15 +327,13 @@ try
         std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
         preBarriers.reserve(snapshot.touchedArenas.size());
         for (const auto& touched : snapshot.touchedArenas) {
-            if (touched.beforeState != D3D12_RESOURCE_STATE_COPY_DEST) {
-                D3D12_RESOURCE_BARRIER b{};
-                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b.Transition.pResource = touched.gpuBuffer.Get();
-                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                b.Transition.StateBefore = touched.beforeState;
-                b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                preBarriers.push_back(b);
-            }
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = touched.gpuBuffer.Get();
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            preBarriers.push_back(b);
         }
         if (!preBarriers.empty()) {
             cmdList->ResourceBarrier(static_cast<UINT>(preBarriers.size()), preBarriers.data());
@@ -434,9 +394,6 @@ try
             }
         }
 
-        const D3D12_RESOURCE_STATES postState = finishInCommon
-            ? D3D12_RESOURCE_STATE_COMMON
-            : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
         postBarriers.reserve(snapshot.touchedArenas.size());
         for (const auto& touched : snapshot.touchedArenas) {
@@ -445,7 +402,7 @@ try
             b.Transition.pResource = touched.gpuBuffer.Get();
             b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-            b.Transition.StateAfter = postState;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
             postBarriers.push_back(b);
             outRetainedResources.push_back(touched.gpuBuffer);
         }
@@ -456,12 +413,12 @@ try
 
     // Retain every snapshotted arena page's lifetime lease through command-list
     // recording and GPU fence retirement so slots cannot be reclaimed in flight.
-    if (!snapshot.pageLeases.empty() && outLeaseHolders) {
+    if (!snapshot.pageLeases.empty()) {
         auto holder = Microsoft::WRL::Make<PageLeaseHolder>(snapshot.pageLeases);
         if (!holder) {
             return E_OUTOFMEMORY;
         }
-        outLeaseHolders->push_back(std::move(holder));
+        outLeaseHolders.push_back(std::move(holder));
     }
 
     return S_OK;
@@ -471,31 +428,6 @@ catch (const std::bad_alloc&) {
 }
 catch (...) {
     return E_FAIL;
-}
-
-HRESULT ScarlettTranslatedPageDirectory::Impl::RecordSyncLocked(
-    ID3D12GraphicsCommandList* cmdList,
-    D3D12_COMMAND_LIST_TYPE listType,
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive,
-    D3D12_RESOURCE_STATES* inoutDirectoryState,
-    bool finishInCommon)
-{
-    if (!initialized || !cmdList || !device) {
-        return E_INVALIDARG;
-    }
-    const bool listStartedCommon =
-        (!inoutDirectoryState || *inoutDirectoryState == D3D12_RESOURCE_STATE_COMMON);
-    PendingUploadSnapshot snapshot;
-    if (!SnapshotPendingUploadsLocked(cmdList, listStartedCommon, finishInCommon, snapshot)) {
-        return S_OK;
-    }
-    auto& retainDest = transferKeepAlive ? *transferKeepAlive : internalUploadRetain;
-    const HRESULT hr = RecordUploadSnapshotToCommandList(
-        snapshot, cmdList, listType, finishInCommon, inoutDirectoryState, retainDest);
-    if (FAILED(hr)) {
-        submissionSyncFailed.store(true, std::memory_order_release);
-    }
-    return hr;
 }
 
 HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
@@ -745,7 +677,7 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
     try {
         const uint64_t syncStart = QpcNow();
         PendingUploadSnapshot snapshot;
-        if (!SnapshotPendingUploadsLocked(nullptr, /*listStartedCommon=*/true, /*finishInCommon=*/true, snapshot)) {
+        if (!SnapshotPendingUploadsLocked(snapshot)) {
             return S_FALSE;
         }
 
@@ -760,10 +692,8 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
             hr = transferRecorderPool.Acquire(
                 snapshot.device.Get(), type, upload.allocator, upload.list, recorderLease);
             if (SUCCEEDED(hr)) {
-                D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
                 hr = RecordUploadSnapshotToCommandList(
-                    snapshot, upload.list.Get(), type, /*finishInCommon=*/true,
-                    &state, upload.resources, &upload.leaseHolders);
+                    snapshot, upload.list.Get(), upload.resources, upload.leaseHolders);
             }
             if (SUCCEEDED(hr)) {
                 hr = upload.list->Close();
@@ -1157,26 +1087,6 @@ void ScarlettTranslatedPageDirectory::InvalidateSubmissionSync() noexcept
     if (impl_) {
         impl_->submissionSyncFailed.store(true, std::memory_order_release);
     }
-}
-
-HRESULT ScarlettTranslatedPageDirectory::RecordSync(
-    ID3D12GraphicsCommandList* cmdList,
-    D3D12_COMMAND_LIST_TYPE listType,
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive,
-    D3D12_RESOURCE_STATES* inoutDirectoryState) noexcept
-try
-{
-    if (!impl_) {
-        return E_NOT_VALID_STATE;
-    }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->RecordSyncLocked(cmdList, listType, transferKeepAlive, inoutDirectoryState);
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
 }
 
 HRESULT ScarlettTranslatedPageDirectory::RecordFaultReadbackAndClear(

@@ -502,7 +502,6 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
             arena.mirrorReservedBytes = arenaBytes;
             arena.capacityBytes = arenaBytes;
             arena.copyIndex = copyIndex;
-            arena.currentState = D3D12_RESOURCE_STATE_COMMON;
             if (reuse) arenas[arenaIdx] = std::move(arena);
             else arenas.push_back(std::move(arena));
 
