@@ -411,11 +411,17 @@ inline pc_compat::test_runner::CaseResult RunC06ConcurrentRemapAndVirtualProtect
                 return CaseResult::Fail("VirtualProtect(granule1, PAGE_READONLY) failed");
             }
             // Granule 0 is RO-armed, granule 1 is unarmed PAGE_READONLY -> MUST REJECT!
+            // Production completion gates only: ValidateReadbackPublicationTarget is the
+            // per-granule validator invoked by the queue-exec readback completion callback;
+            // FastQueryWritableCompletionQword is the per-QWORD gate used by
+            // TryPublishDeferredCompletionQword. Granule 1 must fail both.
             const auto bypassCheck = pc_compat::ValidateReadbackPublicationTarget(snap128);
-            const bool cpuProtBypass = VerifyAndReconcileCpuPageProtection(va0, 131072u, /*requireWritable=*/true);
+            const bool granule1CompletionWritable = FastQueryWritableCompletionQword(va1);
             (void)::VirtualProtect(gran1Ptr, 65536u, PAGE_READWRITE, &oldProt);
             roGuard.DisarmRange(va0, 131072u);
-            if (bypassCheck.valid || cpuProtBypass) {
+            if (bypassCheck.valid ||
+                bypassCheck.rejectKind != pc_compat::ReadbackRejectKind::Protect ||
+                granule1CompletionWritable) {
                 return CaseResult::Fail("Multi-granule RO-guard check allowed armed granule 0 to bypass unarmed PAGE_READONLY granule 1");
             }
         }
