@@ -118,8 +118,8 @@ public:
     // Registers a callback used to retire in-flight GPU work before switching D3D12 devices.
     void SetWaitForGpuCallback(F1PanelWaitForGpuCallback waitFn, void* userData) noexcept;
 
-    // Updates the swapchain color space so HDR/sRGB overlay output scaling matches scanout.
-    void SetOutputColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace) noexcept;
+    // Uses the same scanout transfer and SDR white as the presenter composition.
+    void SetOutputColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace, bool hdrActive, float sdrWhiteNits) noexcept;
 
     // Fast pre-render check for PresentX: polls debounced F1/ESC (and prewarm skip)
     // hotkeys (window-focused) and returns true only if the F1 control panel is open,
@@ -144,7 +144,8 @@ public:
                    UINT height,
                    DXGI_FORMAT rtvFormat,
                    UINT slotIndex,
-                   const F1PanelFrameData& data) noexcept;
+                   const F1PanelFrameData& data,
+                   bool requireLinearPipeline = false) noexcept;
 
 private:
     struct HdrPsoEntry {
@@ -215,7 +216,8 @@ private:
     float bakedFontPx_ = 13.0f;
     float lastAppliedUiScale_ = 0.0f;
     DXGI_COLOR_SPACE_TYPE outputColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    bool hasExplicitColorSpace_ = false;
+    bool hdrOutputActive_ = false;
+    float outputSdrWhiteNits_ = 80.0f;
     bool hasRenderedAnyFrame_ = false;
     F1PanelWaitForGpuCallback waitForGpuFn_ = nullptr;
     void* waitForGpuUserData_ = nullptr;

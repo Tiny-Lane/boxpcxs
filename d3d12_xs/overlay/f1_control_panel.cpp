@@ -583,25 +583,6 @@ float3 SrgbToLinear(float3 c) {
     return lerp(hi, lo, step(c, 0.04045f));
 }
 
-float3 Rec709ToRec2020(float3 c) {
-    return float3(
-        0.6274039f * c.r + 0.3292830f * c.g + 0.0433131f * c.b,
-        0.0690973f * c.r + 0.9195404f * c.g + 0.0113623f * c.b,
-        0.0163914f * c.r + 0.0880133f * c.g + 0.8955953f * c.b);
-}
-
-float3 LinearNormToPq(float3 lin) {
-    const float m1 = 0.1593017578125f;
-    const float m2 = 78.84375f;
-    const float c1 = 0.8359375f;
-    const float c2 = 18.8515625f;
-    const float c3 = 18.6875f;
-    float3 y = pow(abs(saturate(lin)), m1);
-    float3 num = c1 + c2 * y;
-    float3 den = 1.0f + c3 * y;
-    return saturate(pow(abs(num / den), m2));
-}
-
 float4 main(PS_INPUT input) : SV_Target {
     float4 outCol = input.col * texture0.Sample(sampler0, input.uv);
     if (gOutputMode < 0.5f) {
@@ -611,12 +592,7 @@ float4 main(PS_INPUT input) : SV_Target {
     if (gOutputMode < 1.5f) {
         return float4(lin709, outCol.a);
     }
-    if (gOutputMode < 2.5f) {
-        return float4(lin709 * (gSdrWhiteNits / 80.0f), outCol.a);
-    }
-    float3 lin2020 = max(Rec709ToRec2020(lin709), 0.0f);
-    float3 pq = LinearNormToPq(lin2020 * (gSdrWhiteNits / 10000.0f));
-    return float4(pq, outCol.a);
+    return float4(lin709 * (gSdrWhiteNits / 80.0f), outCol.a);
 }
 )";
         std::vector<uint8_t> vsBytes;
@@ -744,14 +720,16 @@ void F1ControlPanel::SetWaitForGpuCallback(F1PanelWaitForGpuCallback waitFn, voi
     waitForGpuUserData_ = userData;
 }
 
-void F1ControlPanel::SetOutputColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace) noexcept
+void F1ControlPanel::SetOutputColorSpace(
+    DXGI_COLOR_SPACE_TYPE colorSpace, bool hdrActive, float sdrWhiteNits) noexcept
 {
     ScopedPanelLock lock(this, mutex_);
     if (!lock.OwnsLock()) {
         return;
     }
     outputColorSpace_ = colorSpace;
-    hasExplicitColorSpace_ = true;
+    hdrOutputActive_ = hdrActive;
+    outputSdrWhiteNits_ = sdrWhiteNits;
 }
 
 void F1ControlPanel::ResetHdrGpuResourcesLocked(bool detachOnly) noexcept
@@ -867,16 +845,10 @@ void F1ControlPanel::QueryOutputScalingLocked(DXGI_FORMAT concreteFormat,
     outMode = 0.0f;
     outSdrWhiteNits = 80.0f;
     if (concreteFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-        outMode = 2.0f;
-        if (hasExplicitColorSpace_ && outputColorSpace_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
-            outSdrWhiteNits = 200.0f;
-        }
-    } else if (concreteFormat == DXGI_FORMAT_R10G10B10A2_UNORM) {
-        if (hasExplicitColorSpace_ &&
-            (outputColorSpace_ == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-             outputColorSpace_ == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020)) {
-            outMode = 3.0f;
-            outSdrWhiteNits = 200.0f;
+        outMode = 1.0f;
+        if (hdrOutputActive_ && outputColorSpace_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+            outMode = 2.0f;
+            outSdrWhiteNits = outputSdrWhiteNits_;
         }
     } else if (concreteFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
                concreteFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
@@ -1236,7 +1208,8 @@ void F1ControlPanel::Teardown(bool detachOnly) noexcept
         lastSwapchainHeight_ = 0u;
         bakedFontPx_ = kOverlayDefaultBitmapPx;
         outputColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-        hasExplicitColorSpace_ = false;
+        hdrOutputActive_ = false;
+        outputSdrWhiteNits_ = 80.0f;
         waitForGpuFn_ = nullptr;
         waitForGpuUserData_ = nullptr;
         hwnd_ = nullptr;
@@ -2226,7 +2199,8 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
                                UINT height,
                                DXGI_FORMAT rtvFormat,
                                UINT slotIndex,
-                               const F1PanelFrameData& data) noexcept
+                               const F1PanelFrameData& data,
+                               bool requireLinearPipeline) noexcept
 {
     if (!device || !commands || width == 0u || height == 0u || rtv.ptr == 0u) {
         return E_INVALIDARG;
@@ -2414,6 +2388,10 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
         }
     }
 
+    if (requireLinearPipeline && !injectedList) {
+        // A stock ImGui draw would put encoded sRGB into the linear layer.
+        return E_FAIL;
+    }
     ImGui_ImplDX12_RenderDrawDataEx(drawData, commands, slotIndex, concreteFormat);
 
     if (injectedList && injectedList->CmdBuffer.Size > 0 &&

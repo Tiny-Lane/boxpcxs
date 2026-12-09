@@ -21,15 +21,72 @@ namespace pc_compat {
 
 namespace scarlett_present_detail {
 
-[[nodiscard]] constexpr bool ShouldExpandStudioRgb8(
-    DXGI_FORMAT src, uint32_t srcColorSpace, DXGI_FORMAT overlay, DXGI_FORMAT dest,
-    DXGI_COLOR_SPACE_TYPE destColorSpace, bool hdr) noexcept {
-    // A single typed UNORM plane supplies encoded RGB to an 8-bit full-range
-    // SDR swap chain. Do not apply this to _SRGB SRVs, HDR or alpha composition.
-    return src == DXGI_FORMAT_R8G8B8A8_UNORM && dest == DXGI_FORMAT_R8G8B8A8_UNORM &&
-        srcColorSpace == DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709 &&
-        destColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
-        overlay == DXGI_FORMAT_UNKNOWN && !hdr;
+inline constexpr float kFallbackSdrWhiteNits = 200.0f;
+inline constexpr float kScRgbReferenceNits = 80.0f;
+
+// DISPLAYCONFIG_SDR_WHITE_LEVEL uses thousandths of 80 nits. Zero is not a
+// usable white reference and would be a divisor in composition.
+[[nodiscard]] constexpr float SdrWhiteNitsFromDisplayConfig(UINT level) noexcept
+{
+    return level ? static_cast<float>(level) / 1000.0f * kScRgbReferenceNits : kFallbackSdrWhiteNits;
+}
+
+[[nodiscard]] constexpr bool IsHdrSwapchainColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace) noexcept
+{
+    return colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+           colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+}
+
+struct PresentOutputColor {
+    bool known = false;
+    bool isHdr = false;
+    float sdrWhiteNits = kFallbackSdrWhiteNits;
+};
+
+[[nodiscard]] constexpr float PresentCompositionWhiteNits(bool hdrActive, PresentOutputColor output) noexcept
+{
+    return hdrActive ? output.sdrWhiteNits : kFallbackSdrWhiteNits;
+}
+
+struct PresentOutputColorCache {
+    static constexpr UINT64 kRefreshIntervalMs = 1000ull;
+
+    HMONITOR monitor = nullptr;
+    UINT64 lastProbeMs = 0ull;
+    bool initialized = false;
+    PresentOutputColor color{};
+
+    [[nodiscard]] bool NeedsProbe(HMONITOR currentMonitor, UINT64 nowMs) const noexcept
+    {
+        return !initialized || monitor != currentMonitor || nowMs - lastProbeMs >= kRefreshIntervalMs;
+    }
+
+    // White changes affect shader constants only. Native color-space support
+    // must be checked again when the selected output or its HDR mode changes.
+    bool Observe(HMONITOR currentMonitor, UINT64 nowMs, PresentOutputColor current) noexcept
+    {
+        const bool routeChanged = !initialized || monitor != currentMonitor ||
+            color.known != current.known || color.isHdr != current.isHdr;
+        monitor = currentMonitor;
+        lastProbeMs = nowMs;
+        initialized = true;
+        color = current;
+        return routeChanged;
+    }
+};
+
+[[nodiscard]] constexpr DXGI_FORMAT SelectPresentOutputFormat(
+    DXGI_FORMAT requested, PresentOutputColor output) noexcept
+{
+    return requested == DXGI_FORMAT_R16G16B16A16_FLOAT && output.known && !output.isHdr
+        ? DXGI_FORMAT_R8G8B8A8_UNORM
+        : requested;
+}
+
+[[nodiscard]] constexpr bool IsStudioRgb8Input(DXGI_FORMAT format, uint32_t colorSpace) noexcept
+{
+    // The RGBA8 UNORM SRV exposes the original encoded 16..235 RGB values.
+    return format == DXGI_FORMAT_R8G8B8A8_UNORM && colorSpace == DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709;
 }
 
 } // namespace scarlett_present_detail
@@ -354,11 +411,14 @@ public:
                     ScarlettCaptureFrame selectedFrame = {});
 
 private:
+    friend struct ScarlettHdr10OverlayTestAccess;
+
     template<class Interface>
     using ComPtr = Microsoft::WRL::ComPtr<Interface>;
 
     static constexpr UINT kCopySlotCount = 3u;
     static constexpr UINT kSwapchainBufferCount = 3u;
+    static constexpr DXGI_FORMAT kHdr10OverlayLayerFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     struct CopySlot {
         ComPtr<ID3D12CommandAllocator> allocator;
@@ -377,6 +437,7 @@ private:
     static constexpr uint32_t kSrcTransferScRgb80Nit = 2u;
     static constexpr uint32_t kSrcTransferHdr10Pq2020 = 3u;
     static constexpr uint32_t kSrcTransferHdr10StudioPq2020 = 4u;
+    static constexpr uint32_t kSrcTransferStudioRgb8 = 5u;
 
     static constexpr uint32_t kDstTransferSrgbUnorm = 0u;
     static constexpr uint32_t kDstTransferLinearSrgbRtv = 1u;
@@ -385,7 +446,6 @@ private:
     static constexpr uint32_t kDstTransferLinearSdrFp16 = 4u;
 
     static constexpr uint32_t kComposeFlagTonemapScene = 1u;
-    static constexpr uint32_t kComposeFlagExpandStudioRgb8 = 2u;
 
     struct ResolvedPlaneRects {
         float srcRect0[4]{0.0f, 0.0f, 1.0f, 1.0f};
@@ -402,11 +462,6 @@ private:
         uint32_t dstMode = kDstTransferSrgbUnorm;
         uint32_t flags = 0u;
         bool directCopyBlockedByColorSpace = false;
-    };
-
-    struct OutputHdrStatus {
-        bool known = false;
-        bool isHdr = false;
     };
 
     void EnsureOverlayRuntime() noexcept;
@@ -459,8 +514,7 @@ private:
         DXGI_COLOR_SPACE_TYPE bbColorSpace,
         bool swapchainHdrActive) noexcept;
 
-    OutputHdrStatus QueryContainingOutputHdrStatus() const noexcept;
-    OutputHdrStatus GetCachedOutputHdrStatus() noexcept;
+    void RefreshOutputColor() noexcept;
     void ConfigureSwapchainColorSpace(DXGI_COLOR_SPACE_TYPE desiredCs) noexcept;
 
     static uint64_t ComputePresentPlaneSignature(
@@ -475,7 +529,7 @@ private:
         bool useCompose, uint32_t plane0ColorSpace,
         const ResolvedPlaneRects& rects, const ComposeTransferParams& transfer) noexcept;
 
-    HRESULT EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept;
+    HRESULT EnsureComposeRuntime(DXGI_FORMAT rtvFormat, bool needHdr10Overlay = false) noexcept;
     void RecordComposePass(
         ID3D12GraphicsCommandList& commands,
         UINT slotIndex,
@@ -483,7 +537,15 @@ private:
         ID3D12Resource* source0, const D3D12_RESOURCE_DESC& desc0,
         ID3D12Resource* source1, const D3D12_RESOURCE_DESC& desc1,
         const ResolvedPlaneRects& rects,
-        const ComposeTransferParams& transfer) noexcept;
+        const ComposeTransferParams& transfer,
+        bool hdr10Overlay = false) noexcept;
+
+    HRESULT PrepareHdr10Overlay() noexcept;
+    D3D12_CPU_DESCRIPTOR_HANDLE BeginHdr10Overlay(ID3D12GraphicsCommandList& commands,
+        ID3D12Resource* backbuffer, D3D12_RESOURCE_STATES& currentState) noexcept;
+    void EndHdr10Overlay(ID3D12GraphicsCommandList& commands, ID3D12Resource* backbuffer,
+        D3D12_RESOURCE_STATES& currentState, D3D12_CPU_DESCRIPTOR_HANDLE rtv, bool composite) noexcept;
+    void ReleaseHdr10Overlay(bool queueRetired = false) noexcept;
 
     HRESULT PrepareSwapchain(
         ID3D12CommandQueue* queue,
@@ -507,12 +569,14 @@ private:
     UINT width_{};
     UINT height_{};
     DXGI_FORMAT format_{DXGI_FORMAT_UNKNOWN};
+    DXGI_FORMAT requestedFormat_{DXGI_FORMAT_UNKNOWN};
     DXGI_COLOR_SPACE_TYPE swapchainColorSpace_{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
     DXGI_COLOR_SPACE_TYPE lastDesiredColorSpace_{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
     bool swapchainColorSpaceValid_{false};
     bool swapchainHdrActive_{false};
-    bool outputHdrChecked_{false};
-    OutputHdrStatus cachedOutputHdr_{};
+    bool outputColorSpaceNeedsCheck_{true};
+    scarlett_present_detail::PresentOutputColorCache outputColor_{};
+    ComPtr<IDXGIFactory1> outputQueryFactory_;
     UINT swapchainFlags_{};
     UINT syncInterval_{0u};
     bool presentTearingEnabled_{false};

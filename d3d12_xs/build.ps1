@@ -178,6 +178,7 @@ $testSpecs = @(
         SysLibs = @('user32.lib')
     }
     @{ Exe = 'd3d12_xs_writable_alias_gpu_test.exe'; Src = '..\test_writable_alias_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
+    @{ Exe = 'd3d12_xs_present_hdr_overlay_test.exe'; Src = '..\test_present_hdr_overlay.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
     @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; RuntimeDll = $true; Deps = @(); SysLibs = @() }
 )
 

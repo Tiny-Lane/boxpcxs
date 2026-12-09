@@ -1,0 +1,83 @@
+// CPU-only output transition and HDR reference-white controls.
+#include "../d3d12_xs/scarlett_present.h"
+
+#include <cmath>
+#include <cstdio>
+
+namespace {
+
+using pc_compat::scarlett_present_detail::PresentCompositionWhiteNits;
+using pc_compat::scarlett_present_detail::PresentOutputColor;
+using pc_compat::scarlett_present_detail::PresentOutputColorCache;
+using pc_compat::scarlett_present_detail::SdrWhiteNitsFromDisplayConfig;
+using pc_compat::scarlett_present_detail::SelectPresentOutputFormat;
+
+constexpr DXGI_FORMAT kScRgb = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr DXGI_FORMAT kSdr = DXGI_FORMAT_R8G8B8A8_UNORM;
+constexpr PresentOutputColor kKnownSdr{true, false};
+constexpr PresentOutputColor kHdr160{true, true, SdrWhiteNitsFromDisplayConfig(2000u)};
+constexpr PresentOutputColor kHdr300{true, true, SdrWhiteNitsFromDisplayConfig(3750u)};
+
+static_assert(SdrWhiteNitsFromDisplayConfig(0u) == 200.0f);
+static_assert(SdrWhiteNitsFromDisplayConfig(1000u) == 80.0f);
+static_assert(kHdr160.sdrWhiteNits == 160.0f && kHdr300.sdrWhiteNits == 300.0f);
+static_assert(SelectPresentOutputFormat(kScRgb, kKnownSdr) == kSdr);
+static_assert(SelectPresentOutputFormat(kScRgb, kHdr160) == kScRgb);
+static_assert(SelectPresentOutputFormat(kScRgb, {}) == kScRgb);
+
+bool Check(bool passed, const char* label) noexcept
+{
+    if (!passed) std::fprintf(stderr, "FAIL: %s\n", label);
+    return passed;
+}
+
+// ST 2084 reference for the neutral, opaque UI control. This is an oracle for
+// the luminance fed into composition, independent of a physical HDR monitor.
+double EncodePq(double nits) noexcept
+{
+    const double y = std::pow(nits / 10000.0, 2610.0 / 16384.0);
+    return std::pow((3424.0 / 4096.0 + 2413.0 / 128.0 * y) /
+                        (1.0 + 2392.0 / 128.0 * y),
+                    2523.0 / 32.0);
+}
+
+} // namespace
+
+int main()
+{
+    int monitorAIdentity = 0;
+    int monitorBIdentity = 0;
+    const auto monitorA = reinterpret_cast<HMONITOR>(&monitorAIdentity);
+    const auto monitorB = reinterpret_cast<HMONITOR>(&monitorBIdentity);
+    PresentOutputColorCache cache{};
+    if (!Check(cache.NeedsProbe(monitorA, 10ull) && cache.Observe(monitorA, 10ull, kKnownSdr),
+               "first output") ||
+        !Check(!cache.NeedsProbe(monitorA, 20ull) && cache.NeedsProbe(monitorB, 20ull),
+               "unchanged output is bounded; monitor move takes effect immediately") ||
+        !Check(cache.Observe(monitorB, 20ull, kHdr160) &&
+               SelectPresentOutputFormat(kScRgb, cache.color) == kScRgb,
+               "SDR to HDR move restores FP16 without a resize") ||
+        !Check(!cache.NeedsProbe(monitorB, 1019ull) && cache.NeedsProbe(monitorB, 1020ull) &&
+               !cache.Observe(monitorB, 1020ull, kHdr300) &&
+               PresentCompositionWhiteNits(true, cache.color) == 300.0f,
+               "white change updates constants without changing native route") ||
+        !Check(cache.NeedsProbe(monitorB, 2020ull) && cache.Observe(monitorB, 2020ull, kKnownSdr) &&
+               SelectPresentOutputFormat(kScRgb, cache.color) == kSdr,
+               "same monitor HDR off selects SDR without a resize") ||
+        !Check(cache.NeedsProbe(monitorB, 3020ull) && cache.Observe(monitorB, 3020ull, kHdr160) &&
+               SelectPresentOutputFormat(kScRgb, cache.color) == kScRgb,
+               "same monitor HDR on restores FP16 without a resize")) {
+        return 1;
+    }
+    const double white160 = EncodePq(PresentCompositionWhiteNits(true, kHdr160));
+    const double white300 = EncodePq(PresentCompositionWhiteNits(true, kHdr300));
+    if (!Check(std::abs(white160 - 0.55595525) < 1e-7 && std::abs(white300 - 0.62186284) < 1e-7,
+               "opaque white UI over black, expected PQ levels at 160 and 300 nits") ||
+        !Check(PresentCompositionWhiteNits(false, kHdr160) == PresentCompositionWhiteNits(false, kHdr300),
+               "SDR tone mapping keeps its existing reference")) {
+        return 1;
+    }
+
+    std::puts("PASS: Present monitor/HDR transitions and composited SDR white controls");
+    return 0;
+}

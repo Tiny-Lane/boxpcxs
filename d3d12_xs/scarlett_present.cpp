@@ -136,25 +136,25 @@ HRESULT ScarlettPresenter::Present(
                 }
             }
         }
-        // If presenting scRGB FP16 onto an already-known SDR display, target SDR UNORM directly
-        // so the compose shader tonemaps cleanly to sRGB without unnecessary FP16 scanout.
-        if (targetFormat == DXGI_FORMAT_R16G16B16A16_FLOAT && swapchain_) {
-            const OutputHdrStatus hdrOut = GetCachedOutputHdrStatus();
-            if (hdrOut.known && !hdrOut.isHdr) {
-                targetFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-            }
+        const bool wantsHdr = scarlett_present_detail::IsHdrSwapchainColorSpace(desiredColorSpace);
+        if (wantsHdr && swapchain_) {
+            RefreshOutputColor();
         }
+        // Use the current output before choosing whether scRGB needs SDR scanout.
+        targetFormat = scarlett_present_detail::SelectPresentOutputFormat(targetFormat, outputColor_.color);
         hr = PrepareSwapchain(queue, factory, targetWidth, targetHeight, targetFormat);
         if (FAILED(hr)) {
             return hr;
         }
+        if (wantsHdr && !outputColor_.initialized) {
+            RefreshOutputColor();
+        }
         ConfigureSwapchainColorSpace(desiredColorSpace);
         if (format_ == DXGI_FORMAT_R16G16B16A16_FLOAT && !swapchainHdrActive_) {
-            const OutputHdrStatus hdrOut = GetCachedOutputHdrStatus();
-            if (hdrOut.known && !hdrOut.isHdr) {
+            if (outputColor_.color.known && !outputColor_.color.isHdr) {
                 if (SUCCEEDED(PrepareSwapchain(queue, factory, targetWidth, targetHeight,
                                                DXGI_FORMAT_R8G8B8A8_UNORM))) {
-                    ConfigureSwapchainColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                    ConfigureSwapchainColorSpace(desiredColorSpace);
                 }
             }
         }
