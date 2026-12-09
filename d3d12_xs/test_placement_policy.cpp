@@ -812,13 +812,17 @@ void TestRequestedHeapPropertiesAndUmaCoherency() noexcept {
     discreteEnv.architecture.uma = false;
     discreteEnv.architecture.gpuUploadHeapSupported = true;
     discreteEnv.gpuUploadPolicyEnabled = true;
+    const auto bufferWithHeap = [](UINT64 bytes, const D3D12_HEAP_PROPERTIES& heap) noexcept {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = bytes;
+        req.requestedHeapProperties = heap;
+        return req;
+    };
 
     // 1. Requested READBACK heap maps to SystemReadbackHeap / COPY_DEST.
     {
-        ScarlettResourcePlacementRequest req{};
-        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        req.byteSize = 64ull * 1024ull;
-        req.requestedHeapProperties = MakeHeapProps(D3D12_HEAP_TYPE_READBACK);
+        const auto req = bufferWithHeap(64ull * 1024ull, test_fixtures::HeapProps(D3D12_HEAP_TYPE_READBACK));
 
         const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
         CHECK(dec.strategy == ScarlettBackingStrategy::SystemReadbackHeap);
@@ -830,11 +834,8 @@ void TestRequestedHeapPropertiesAndUmaCoherency() noexcept {
     // 2. Requested CUSTOM WRITE_COMBINE without titleAddress uses ReBAR GPU_UPLOAD when within limit,
     //    and SystemUploadHeap when exceeding limit.
     {
-        ScarlettResourcePlacementRequest smallReq{};
-        smallReq.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        smallReq.byteSize = 1024ull * 1024ull;
-        smallReq.requestedHeapProperties = MakeHeapProps(
-            D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L0);
+        const auto smallReq = bufferWithHeap(1024ull * 1024ull, MakeHeapProps(
+            D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L0));
 
         const auto smallDec = DecideScarlettResourcePlacement(smallReq, discreteEnv);
         CHECK(smallDec.strategy == ScarlettBackingStrategy::DiscreteGpuUploadBar);
@@ -849,11 +850,8 @@ void TestRequestedHeapPropertiesAndUmaCoherency() noexcept {
 
     // 3. Requested CUSTOM WRITE_BACK stays DEFAULT L1 (preserving legacy UMA proxy semantics).
     {
-        ScarlettResourcePlacementRequest req{};
-        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        req.byteSize = 1024ull * 1024ull;
-        req.requestedHeapProperties = MakeHeapProps(
-            D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0);
+        const auto req = bufferWithHeap(1024ull * 1024ull, MakeHeapProps(
+            D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0));
 
         const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
         CHECK(dec.strategy == ScarlettBackingStrategy::DefaultL1);
@@ -866,10 +864,7 @@ void TestRequestedHeapPropertiesAndUmaCoherency() noexcept {
         coherentUma.architecture.uma = true;
         coherentUma.architecture.cacheCoherentUma = true;
 
-        ScarlettResourcePlacementRequest req{};
-        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        req.byteSize = 1024ull * 1024ull;
-        req.requestedHeapProperties = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        const auto req = bufferWithHeap(1024ull * 1024ull, test_fixtures::HeapProps(D3D12_HEAP_TYPE_UPLOAD));
 
         const auto dec = DecideScarlettResourcePlacement(req, coherentUma);
         CHECK(dec.strategy == ScarlettBackingStrategy::UmaWriteBackL0);
