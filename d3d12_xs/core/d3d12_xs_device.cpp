@@ -1764,7 +1764,7 @@ HRESULT STDMETHODCALLTYPE CreateQueryHeapSafe(
             effectiveDesc = &sanitizedDesc;
         }
     }
-    return device_detail::CreateWithOomRetry(
+    const HRESULT hr = device_detail::CreateWithOomRetry(
         self, "CreateQueryHeap", _ReturnAddress(),
         [&]() {
             if (ppvHeap) {
@@ -1772,6 +1772,23 @@ HRESULT STDMETHODCALLTYPE CreateQueryHeapSafe(
             }
             return self->desktop->CreateQueryHeap(effectiveDesc, riid, ppvHeap);
         });
+    if (SUCCEEDED(hr) && effectiveDesc && ppvHeap && *ppvHeap) {
+        // Record the query count on the heap object itself, so it shares
+        // the heap's lifetime and needs no side table: ID3D12QueryHeap
+        // exposes no GetDesc, so the command-list query entry points read
+        // the count back from this private data to clamp indices/ranges.
+        // Keep this GUID in sync with TryGetRecordedQueryHeapCount in
+        // cmdlist_barriers_queries.cpp.
+        constexpr GUID kQueryHeapCountGuid{
+            0x7b3f9a21, 0x4d8e, 0x4c6a, {0xa5, 0x38, 0x91, 0xe2, 0x66, 0x0d, 0xf7, 0x58}};
+        ComPtr<ID3D12QueryHeap> heap;
+        if (SUCCEEDED(static_cast<IUnknown*>(*ppvHeap)->QueryInterface(
+                IID_PPV_ARGS(heap.GetAddressOf()))) && heap) {
+            const UINT count = effectiveDesc->Count;
+            static_cast<void>(heap->SetPrivateData(kQueryHeapCountGuid, sizeof(count), &count));
+        }
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(

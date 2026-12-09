@@ -18,9 +18,15 @@ bool ScarlettDescriptorBridge::NeedsUavShadow(
     const D3D12_RESOURCE_DESC& resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
     const ScarlettViewReconcileResult& diagnostics) noexcept
 {
+    // MSAA resources have no colour/depth twin (cf. LARP twin_texture):
+    // RecordUavShadowSyncImpl rejects multi-sampled sources, so creating a
+    // shadow here would fail sync of the whole descriptor table at Close.
+    // Returning false takes the direct no-shadow path and records normally.
+    if (resource.SampleDesc.Count > 1u) {
+        return false;
+    }
     return !(resource.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
         diagnostics.requiresTypelessResource || diagnostics.unsupportedOnDevice ||
-        resource.SampleDesc.Count > 1u ||
         (resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
          desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY &&
          desc->Texture2DArray.ArraySize != UINT_MAX &&

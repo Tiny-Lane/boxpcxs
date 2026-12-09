@@ -1610,6 +1610,22 @@ bool TryAcquireNativeQueryHeap(
     return true;
 }
 
+// Query count recorded by CreateQueryHeapSafe on the native heap object
+// itself; keep the GUID in sync with d3d12_xs_device.cpp. Heaps not created
+// through ScarlettDevice carry no record and keep the unclamped path.
+bool TryGetRecordedQueryHeapCount(ID3D12QueryHeap* heap, UINT& outCount) noexcept
+{
+    outCount = 0u;
+    if (!heap) {
+        return false;
+    }
+    constexpr GUID kQueryHeapCountGuid{
+        0x7b3f9a21, 0x4d8e, 0x4c6a, {0xa5, 0x38, 0x91, 0xe2, 0x66, 0x0d, 0xf7, 0x58}};
+    UINT size = sizeof(outCount);
+    return SUCCEEDED(heap->GetPrivateData(kQueryHeapCountGuid, &size, &outCount)) &&
+        size == sizeof(outCount);
+}
+
 // Official GDKX 261000 & Desktop D3D12 both use D3D12_QUERY_TYPE_TIMESTAMP (2)
 // for direct, compute, and copy/DMA timestamp queries (value 8 is Desktop
 // D3D12_QUERY_TYPE_VIDEO_DECODE_STATISTICS, not a copy-queue timestamp enum).
@@ -3654,6 +3670,10 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
         self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
+    UINT heapCount = 0u;
+    if (TryGetRecordedQueryHeapCount(nativeHeap.Get(), heapCount) && index >= heapCount) {
+        return;
+    }
     auto* const side = GetOrCreateSideState(self);
     if (!side) {
         self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_OUTOFMEMORY, rawType, index);
@@ -3687,6 +3707,10 @@ void STDMETHODCALLTYPE VTableEndQueryX(
     if (!IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false) ||
         !TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap)) {
         self->RecordFailure("EndQueryX", 0xE8, _ReturnAddress(), E_INVALIDARG, rawType, index);
+        return;
+    }
+    UINT heapCount = 0u;
+    if (TryGetRecordedQueryHeapCount(nativeHeap.Get(), heapCount) && index >= heapCount) {
         return;
     }
     self->desktop->EndQuery(nativeHeap.Get(), type, index);
@@ -3744,7 +3768,19 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
         return;
     }
 
-    const UINT64 totalBytes = static_cast<UINT64>(numQueries) * strideBytes;
+    // Clamp the resolved range to the heap's recorded query count. The
+    // destination capacity checks below keep operating on the clamped
+    // byte count and still reject the whole remaining batch.
+    UINT effectiveNumQueries = numQueries;
+    UINT heapCount = 0u;
+    if (TryGetRecordedQueryHeapCount(nativeHeap.Get(), heapCount)) {
+        if (startIndex >= heapCount) {
+            return;
+        }
+        effectiveNumQueries = (std::min)(numQueries, heapCount - startIndex);
+    }
+
+    const UINT64 totalBytes = static_cast<UINT64>(effectiveNumQueries) * strideBytes;
     const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
     const UINT64 origin = dstBinding.origin.value_or(0ull);
     if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || origin > dstDesc.Width ||
@@ -3779,7 +3815,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
             return false;
         }
         self->desktop->ResolveQueryData(
-            nativeHeap.Get(), type, startIndex, numQueries, stagingRb.Get(), stagingOffset);
+            nativeHeap.Get(), type, startIndex, effectiveNumQueries, stagingRb.Get(), stagingOffset);
         RetainTransferResourceDedup(self->transferResources, stagingRb.Get());
         return true;
     };
@@ -3796,7 +3832,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
             CommonCopyBarrierContext::PreSync(self->desktop.Get(), dstNative, false, &barrierCtx);
         }
         self->desktop->ResolveQueryData(
-            nativeHeap.Get(), type, startIndex, numQueries,
+            nativeHeap.Get(), type, startIndex, effectiveNumQueries,
             dstNative, nativeOffset);
         barrierCtx.Restore(self->desktop.Get());
         self->NotifyIndirectClampBarrierOrWrite(dstNative);

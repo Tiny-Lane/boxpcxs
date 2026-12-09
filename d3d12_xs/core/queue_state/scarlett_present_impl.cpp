@@ -1577,6 +1577,16 @@ void ScarlettPresenter::RecordComposePass(
         srv1.Texture2D.MostDetailedMip = 0u;
         srv1.Texture2D.MipLevels = 1u;
         device_->CreateShaderResourceView(source1, &srv1, cpu1);
+    } else if (!hdr10Overlay) {
+        // The two-slot table (t0/t1) is part of the root-signature contract
+        // even though PSBlit1Plane samples only t0, so t1 must still be
+        // written. In this single-plane path t1 holds the same view as t0
+        // by construction: same source0 and srv0, freshly created above,
+        // so resource/format/mip match exactly after any resize. Copy the
+        // descriptor instead of creating the identical SRV a second time.
+        // The caller has already waited on this ring slot's fence.
+        device_->CopyDescriptors(1u, &cpu1, nullptr, 1u, &cpu0, nullptr,
+                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     } else {
         device_->CreateShaderResourceView(source0, &srv0, cpu1);
     }
