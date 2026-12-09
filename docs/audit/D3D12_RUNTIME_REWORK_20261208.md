@@ -191,6 +191,44 @@ LARP `draw.rs::stage_lists` 与 `larp-shader/src/emit/shader.rs::SLOT_TABLES` �
 
 建议顺序：保存 Step 2b 稳定基线并定位 Step 2c hang → C02–C06 逐项修复/验证 → P00 → C/D/E 共享接口设计 → P01/P02/P03 分阶段 A/B → P04–P08 按热点执行。P05 可在不与其他代理冲突时独立进行。每组单独 commit、可独立回退；不以测试重组替代正确性验证。遵守 AGENTS.md 中半物理核心构建限制、同版本预热和主代理统一部署规则。
 
+### 2026-12-09 并行修复与验收
+
+本轮重读本文件和 [D3D 与资源管理专项审计](D3D12_RESOURCE_LARP_AUDIT_20261209.md)，在隔离工作树独立修复后统一构建。源码和定向用例使用真实 Scarlett 入口或原生 D3D12 回读。LARP 用于核对行为契约。旧表格里的 OPEN 保留当时的复现证据，实施状态以本节为准。
+
+| 项目 | 修复与验收证据 |
+| --- | --- |
+| C04-SparseFence、RES-01、RES-02、RES-05 | CPU 等待传递实际超时，已发出而尚未完成的命令、绑定和物理 lease 继续保活。解绑失败保留原映射。静态片段按完整页范围回滚或移除索引，登记时预留退休容量，并从录制前的暂存 Copy 接续持有范围到真实 fence。`c04-sparse-cross-queue-and-p08` 与 `sparse-geometry-gpu` 覆盖真实门控、补发 Signal、闭队列解绑、跨页撤销及暂存未提交时的退役。 [稀疏队列](../../d3d12_xs/memory/scarlett_sparse_buffer_pool.h) · [静态片段](../../d3d12_xs/srv_backing/srv_backing_decode.cpp) |
+| C04-DescriptorNeutralInit | 八个 DEFAULT 占位纹理和上传依赖按同一队列的实际完成点发布。失败可以回退 CPU 路径，仍由 bridge 持有在途批。两个 `neutral_descriptor_init_*` 用例检查通知失败、门控超时、补发 Signal 及 18 个子资源的像素。 [上传与完成判定](../../d3d12_xs/descriptors/descriptor_neutral_upload.h) · [专项回归](../../../vicebox/runner/build/larp_targeted_repairs_20261209/candidate-d-neutral-upload.log) |
+| C03-CopyDrop、D3D-01、D3D-02 | 标准与 Flags 四个入口统一锁存录制错误。中转按原生格式的实际 plane 数验证子资源，整个目标 mip 空间必须能覆盖。Debug Layer 用例验证缺失子资源返回 `E_INVALIDARG`、不支持的格式返回 `DXGI_ERROR_UNSUPPORTED`，以及不同初值的合法跨格式逐 mip 回读和区域 canary。 [录制路径](../../d3d12_xs/core/d3d12_xs_cmdlist_copy.cpp) · [专项回归](../../../vicebox/runner/build/larp_targeted_repairs_20261209/candidate-d-copy-and-com.log) |
+| C03-CopyMemoryOverlap、C03-CopyMemoryPartial、D3D-03 | 普通私有内存全区间校验后执行 `memmove`。非仿射或别名映射在写入前快照完整源并复核映射代次。测试覆盖跨 64 KiB 双向重叠、同一物理内存的双虚址、不可访问尾部、恢复访问权限及 64 MiB + 1 的精确字节。测试覆盖稳定映射和权限，执行中的并发重映射 lease 与提交顺序另见下表。 [复制范围](../../d3d12_xs/core/cmdlist/cmdlist_side_state.cpp) · [专项回归](../../../vicebox/runner/build/larp_targeted_repairs_20261209/candidate-d-uma-descriptors.log) |
+| C06-UavClearOwnership、D3D-04；D3D-05 | UAV Clear 按实际 view、投影和 rect 清除，并按提交发布范围所有权。GPU 回读验证两个重叠 rect、RAW shadow 局部回写及邻接 canary。Query 对不可用堆、命令列表不接受的 query 类型、未对齐、原生容量溢出及暂存失败锁存错误；标题投影越界但仍在原生区间内时保护相邻投影。 [Clear 与 Query](../../d3d12_xs/core/cmdlist/cmdlist_barriers_queries.cpp) · [GPU 回归](../../d3d12_xs/tests/descriptors/mirror_and_bindless_views.cpp) |
+| C06-LazyPrivateData、C06-ParentDevice、C06-DescriptorMirrorLifetime、D3D-06 | 私有数据、COM 引用与名称随逻辑对象保留。父设备身份由子对象持有，宿主互操作使用已有的原生 unwrap IID。合成镜像随堆和录制租约退役。测试覆盖 CPU-only/visible 堆、两个设备封装、提前释放调用方设备引用、懒纹理物化及原生 backing 共享时的私有数据隔离。异步 Compute PSO 的真实 Shader Pack 路径仍待专项复验。 [私有数据实现](../../d3d12_xs/scarlett_object_private_data.h) · [专项回归](../../../vicebox/runner/build/larp_targeted_repairs_20261209/candidate-d-copy-and-com.log) |
+| C06-DescriptorRawRangeCopy | 单范围与多范围统一解析已注册镜像 token，处理未初始化源和已发布槽被裸写替换。多范围先验证全部来源，末段不合法时保持目标原值。真实原生 GPU 直接从已发布堆精确读回，无需额外镜像扫描。 [来源解析](../../d3d12_xs/descriptors/descriptor_shadow_pool.cpp) · [专项回归](../../../vicebox/runner/build/larp_targeted_repairs_20261209/candidate-d-uma-descriptors.log) |
+| H04a-PhysicalTotal、RES-03、RES-04 | 独立 committed 和 placed 父堆分开计账。64 MiB 堆与独立 80 MiB 合计 144 MiB，堆内仍有 24 MiB 可复用，逻辑 SRV 账保持 120 MiB。重复释放无绑定纹理不扣其他绑定的计数，上传缓存只有成功发布节点才入 staging 账。 [显存账](../../d3d12_xs/memory/scarlett_physical_budget.h) · [上传缓存](../../d3d12_xs/srv_backing/srv_backing_upload.cpp) |
+| P08-HwrtCompactAllocation | 源录制已退休且最终 fence 完成后使用原生 compacted size 分配 BLAS/TLAS。可重放或可原地更新的 BLAS 保留保守容量。RTX 4070 Laptop GPU 的专项独立 DXR 查询验证同一 2,048 三角形 BLAS 的 lease 从 149,248 B 减至 73,984 B，并验证 TLAS 解码与 BLAS 地址重映射。 [尺寸发布](../../d3d12_xs/hwrt/scarlett_hwrt.cpp) · [DXR 回读](../../../vicebox/runner/build/larp_targeted_repairs_20261209/candidate-dxr-final.log) |
+
+| 仍开放 | 代码或实测边界 |
+| --- | --- |
+| C03-CopyMemoryOrder | 0x1F0 仍在录制期执行 CPU copy。现有队列尾写在 GPU 完成后发布，且 UMA 可能在录制阶段已将数据暂存。要保留原位置的 GPU producer/consumer 顺序，需要按实际 backing 做有序 GPU Copy 或可分段的提交延期，并保留映射 lease。 [Copy 入口](../../d3d12_xs/core/d3d12_xs_cmdlist_copy.cpp) · [队列发布](../../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [LARP 实现](../../../参考/larp/crates/larp-gpu/src/host.rs#L13330) |
+| C03-PipelineStatistics | D24S8 的内部 seed/回写可落在 Stats/Stats1 区间。隔离实验以 `DXGI_ERROR_UNSUPPORTED` 拒绝原本可提交的组合，保留在 `audit-fix/pipeline-stats`。后续须分段汇总真实统计，同时保留遮挡计数和标题锁存谓词。 [查询与清除入口](../../d3d12_xs/core/cmdlist/cmdlist_barriers_queries.cpp) · [LARP 遮挡边界](../../../参考/larp/crates/larp-gpu/src/host.rs#L12314) |
+| P04-WideDispatch | 当前 PCSH 直接使用宿主 `GroupId`。超 65,535 的单轴派发分段后从零重置组索引，LARP 的分段依赖额外的 group-base 槽。本轮保留现行契约，零组实验留在独立工作树。 [间接参数转换](../../d3d12_xs/translated/translated_indirect_shader.h) · [LARP 分段](../../../参考/larp/crates/larp-gpu/src/draw.rs#L6972) |
+| D3D-07、D3D-08 | GDKX 261000 编译断言确认 0x1B8 是派生 PSO 创建，0x258 是 `SetPixelShaderDepthForceZOrderX(BOOL)`，重置标志 `FORCE_HIGH_PRECISION_GUARDBAND` 为 8。已校正派生 PSO 的错误注释，运行时仍返回明确的 `DXGI_ERROR_UNSUPPORTED`。两项 Xbox 图形状态仍待桌面等价实现和原生像素对照。 [SDK ABI 断言](../../d3d12_xs/test_sdk_abi.cpp) · [编译结果](../../../vicebox/runner/build/larp_targeted_repairs_20261209/candidate-d-sdk-abi.log) |
+| C01、C05-Indoor | WARP 与物理 GPU 定向回读证明本节的局部行为。固定镜头的室内两相亮度和 Device Hung 延用原工件，待取得故障派发三个 DWORD 或第一个错误 HDR producer 的消费者证据。 |
+
+**统一验收。** 已用提交 `10c7986` 叠加工作区原有三处 D3D12 诊断源码构建，`d3d12_xs.dll` SHA-256 为 `e32e4830487507a6aba7502d8f56a5da099844a216160c15e9f71fb6b760172a`。Strict 启用 GPU、XMem、SDK 后 **314/314**，无失败、跳过或阻塞。真实稀疏与 DXR 另跑 **3/3**。GDKX 261000 独立编译断言和 FFX shim 回归均通过。D3D12 的三项静态导入命中现行允许列表。首轮的 BC1 plane 越界和集成夹具缺少父设备 vtable 均已纠正并通过原断言。 [严格门禁](../../../vicebox/runner/build/larp_targeted_repairs_20261209/final-workspace-strict.log) · [稀疏和 DXR](../../../vicebox/runner/build/larp_targeted_repairs_20261209/final-sparse-dxr.log) · [FFX](../../../vicebox/runner/build/larp_targeted_repairs_20261209/final-ffx.log)
+
+**确定性 Demo。** Release、XSS、FSR Off、960×540、`uma-heavy-stress`，60 帧 × 4 个 Dispatch。PC、冷启动和热启动的十类结构化检查均通过，候选冷、热与历史对照的对应末帧 BMP 哈希相同。随后交替进行三组 D3D12 DLL A/B，基线为冻结的 `cc1c45ac…`，候选为 `e32e4830…`。其余二进制和 Shader Pack 逐哈希一致，Compute 与 Graphics 预热均完成。六轮的冷、热合计 12 次运行全部通过，最终 518,400 像素逐字节一致。每次包括 19,260 Draw、4,440 cluster dispatch、1,920 indirect 命令、361 个列表、104,624 次描述符复制、26 次 CPU UMA 纹理更新和 15,096 次 CPU UMA 缓冲更新。 [PC/冷热对照](../../../vicebox/runner/build/larp_targeted_repairs_20261209/deterministic-demo/20261209-200213-468/report.json) · [六轮 A/B 原始报告](../../../vicebox/runner/build/larp_targeted_repairs_20261209/timing-ab)
+
+| 三轮中位数 | 冻结基线 | 修复后 |
+| --- | ---: | ---: |
+| 冷启动帧时 P50 / P95 / P99（ms） | 9.542 / 12.573 / 13.123 | 9.453 / 12.831 / 13.232 |
+| 热运行帧时 P50 / P95 / P99（ms） | 9.332 / 12.647 / 13.199 | 9.510 / 13.070 / 13.292 |
+| 热运行 CPU 录制 / 提交均值（ms） | 6.793 / 2.987 | 6.850 / 3.094 |
+| 热运行 GPU 执行均值（ms） | 1.177 | 1.169 |
+| 冷 / 热进程 Private Commit 采样峰值（MiB） | 509.63 / 427.74 | 513.93 / 427.14 |
+
+热运行 P95 的配对差为 +0.540、+0.579、−0.743 ms。结果用于记录本批运行时改动的整体开销与波动，未将差异归因给单项补丁。此 Demo 关闭 Present，本轮也未启动真实游戏或部署到日常运行目录。
+
 ## 5. 验收矩阵与数据产物
 
 - 构建指纹：记录各仓库 SHA/dirty diff、DLL SHA-256、PCSH pack hash、PSO fingerprint、GPU/driver、分辨率、FSR/RT 配置及完整命令；不要仅比较文件名、产物大小或时间戳。
