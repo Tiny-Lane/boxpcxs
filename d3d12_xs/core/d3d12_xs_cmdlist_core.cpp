@@ -471,14 +471,14 @@ std::span<const pc_compat::PlacedBufferReadback> RecordedPlacedBufferReadbacks(
                 : std::span<const pc_compat::PlacedBufferReadback>{};
 }
 
-void FlushInProcessTelemetryNow(bool isExit) noexcept
+// Crash-time flush only: execution may continue after the crash handler, so
+// this entry never detaches pools. True process exit flushes through the
+// telemetry collector's atexit path (Flush(true)); the OnExit detach helpers
+// above remain the designated implementation for an explicit teardown entry.
+void FlushInProcessTelemetryNow() noexcept
 {
-    cmdlist_telemetry::Flush(isExit);
-    pc_compat::gpu_pass_profiler::FlushAndMaybeDetach(isExit);
-    if (isExit) {
-        DetachCmdListGpuActivePoolsOnExit();
-        GetNativeCommandListPool().DetachOnExit();
-    }
+    cmdlist_telemetry::Flush(false);
+    pc_compat::gpu_pass_profiler::FlushAndMaybeDetach(false);
 }
 
 void* ScarlettCommandList::Alloc40BitScratchBlock(SIZE_T sizeBytes) noexcept

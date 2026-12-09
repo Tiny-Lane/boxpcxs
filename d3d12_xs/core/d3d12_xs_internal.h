@@ -453,7 +453,7 @@ inline void NoteUnconditionalWorkHeartbeat(UINT64 delta = 1ull) noexcept
 
 void RecordPresentTelemetry(UINT64 gbDraws, bool isScene3dActive,
                             double presMs = 0.0, double reclaimMs = 0.0) noexcept;
-void FlushInProcessTelemetryNow(bool isExit = false) noexcept;
+void FlushInProcessTelemetryNow() noexcept;
 void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick) noexcept;
 
 inline UINT64 QueryPerfFreqCached() noexcept

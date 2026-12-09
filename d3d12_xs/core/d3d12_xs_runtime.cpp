@@ -718,9 +718,9 @@ __declspec(noinline) size_t CaptureRemoteThreadStackFrames(
 __declspec(noinline) void SafeFlushTelemetryOnCrash() noexcept
 {
     __try {
-        // Pass isExit=false so crash-time telemetry writes immediately without stopping
-        // future periodic flushes or detaching GPU active pools if execution continues.
-        FlushInProcessTelemetryNow(false);
+        // Crash-time telemetry writes immediately without stopping future
+        // periodic flushes or detaching GPU active pools if execution continues.
+        FlushInProcessTelemetryNow();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
