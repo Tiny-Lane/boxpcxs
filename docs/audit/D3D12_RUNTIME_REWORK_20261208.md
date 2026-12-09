@@ -16,9 +16,26 @@
 - 最近游戏运行（verify_auditbatch_gameverify，Release，210 秒）：按时限结束（timeout_ok），无崩溃与设备移除，107 个 3D 帧，Compute/Graphics 预热 1034/1034 与 1319/1319，录制/关闭失败均为 0。室内闪烁与 Device Hung 仍未定位，不以本次运行关闭。
 - 非关键兼容覆盖待核：GDKX ResolveSubresourceRegion（0x378）仍为明确不支持；Present 合成固定线性滤波，与 LARP 相同，非互为像素 oracle。只在查实标题需要时做合法子区域/滤镜图案验证。
 
+
+### 2026-12-09 当前源码与确定性基线
+
+- 审计快照为干净的 BoxPCXS `55c781b`。原始 Quick 296/296、Strict 300/300，均零失败、零跳过，后者显式要求 GPU、XMem 和 SDK。Demo 使用本地构建 D3D12 DLL `e9c3d192fe2b492e0702d0728ce2175cf1f9850f55d8ad916398e1e5df1dbc0c`，区别于上方游戏样本部署的 `b4faa44e…`。本轮未启动真实游戏。
+- Voxel Demo 使用 RTX 4070 Laptop GPU，驱动 `32.0.16.2140`，XSS、FSR Off、960×540、`uma-heavy-stress`、60 帧 × 4 dispatches，计时 54 帧，`present=0`。PCSH SHA-256 为 `311ca46a90f88cce2f56e04dc9d53dce79b8ce4f885d8706f7bc5e08db7337b8`。每轮 Compute 1/1、Graphics 2/2 预热成功。Runner `c805b272d691` 为当时的在用工作树，报告标记 dirty。 [Release 明细](../../../xbox-voxel-demo-runner/results/audit_boxpcxs_55c781b_20261209/Release/20261209-145441-216/report.md) · [Performance 明细](../../../xbox-voxel-demo-runner/results/audit_boxpcxs_55c781b_20261209/Performance/20261209-145432-267/report.md)
+
+| 运行 | 帧时中位/P95/P99（ms） | 录制/提交均值（ms） | Private Commit 采样峰值（MiB） |
+| --- | ---: | ---: | ---: |
+| Release PC | 1.528 / 3.032 / 3.079 | 0.913 / 0.846 | 93.1 |
+| Release BoxPCXS 冷 | 10.727 / 14.172 / 14.335 | 7.916 / 3.234 | 512.2 |
+| Release BoxPCXS 热 | 11.136 / 14.598 / 15.975 | 8.331 / 3.294 | 429.2 |
+| Performance PC | 1.881 / 3.673 / 3.856 | 1.303 / 0.816 | 148.2 |
+| Performance BoxPCXS 冷 | 11.151 / 15.146 / 15.792 | 8.538 / 3.208 | 514.0 |
+| Performance BoxPCXS 热 | 11.217 / 14.467 / 15.807 | 8.397 / 3.280 | 421.4 |
+
+每个 profile 的三路结构化验证全部通过，十类错误计数为零。标题侧 19,260 Draw、4,440 cluster dispatch、1,920 indirect 命令、380 lists、104,624 descriptor copies 一致，BoxPCXS 冷热各含 26 次 CPU UMA texture update、15,096 次 CPU UMA buffer update，原生 PC 两项为零。BoxPCXS 冷热终帧 518,400 像素完全一致；PC 与 BoxPCXS 各有 3,921 像素不同，其中仅 1 像素差值大于 10。PC 组做正确性和负载参照，两个 profile 各一轮，暂无候选 A/B 收益。两组记录均关闭 Present，不能覆盖 DXGI 合成、HDR、输出迁移或游戏室内灯光。 [对照报告](../../../xbox-voxel-demo-runner/results/audit_boxpcxs_55c781b_20261209/Release/20261209-145441-216/report.json)
+
 ### 活跃缺陷与兼容差异（未完成）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **17 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 15 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 17。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+LARP 参考 `9b3d8db`。实机已见 Device Hung 和室内两相亮度，源码问题按各自触发条件与验收入口记录。C01–C06 是上层任务，下面的具体缺陷与同 ID 的工作包交叉引用。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
@@ -26,8 +43,6 @@
 | --- | --- | --- |
 | Q7 / P0 稀疏解绑与视图代次 | `RetireUnmappedRanges` 按 piece 的完整跨度相交退休；`descriptor_views.cpp::PurgeUnmappedNativeViews` 按首地址建立索引，再只探 `viewVa,1`。首地址仍可读而中间页撤销时，旧视图可能保留，`uma_budget_trim.cpp` 仍确认 purge 序列。LARP `pieces.rs::released/meeting` 按实际来源区间相交淘汰整个 piece，并推动关联宿主范围换代。 | 多页视图只撤中页，确认整个承载 piece 的旧 binding token/generation 在 CPU 侧失效；相邻不相交视图保持；新映射能正确再绑定，在途对象仍由 fence 保活。不提交已经撤页的视图。区别于只撤首地址的原 N1 用例。 |
 | Occlusion / P1 内置深度同步 | `VTableBegin/EndQueryX` 直接挂原生 occlusion，D24S8 孪生深度同步的 `translated_depth_plane_blit.cpp` 在同录制中用 depth ALWAYS 画全屏三角形，会成为潜在查询样本。LARP `host.rs` 以 `query::outside` 给内部深度操作分段；[微软查询契约](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_query_type)区分普通计数与二值查询。先前 280 s 的查询 begin/end 各 4131、深度 blit 292 仅说明两类功能出现，不能证明同一查询内重叠；D24 数值等价也不验证计量。 | 合法 Begin→仅内部深度同步→End/Resolve，读回深度正确而 title 计数为 0；正常 title draw 的正对照 >0，并覆盖普通及二值。保持所有已累计的查询段，不用同一 slot 直接重开。 |
-| L5 / P1 源纹理最后一位 title owner | `cross_format_alias_twins.cpp` 的登记项强持 source 和 twin，`OnSourceDestroyed` 在当前源码只见测试调用；`OnScarlettResourceDestroyed` 的最后 binding 分支清了 `ResourceAliasManager` 的另一种 shadow twin，却没有跨格式 registry 解绑。LARP `Resource::drop` 断开 staged cache，运行中的资源另由提交保活。风险为旧缓存项/资源长留，不是已观测的游戏泄漏。 | 两个 wrapper 共原生 backing：先释放一个勿清，最后一个移除新查找；已在途 holder 仍持两端直到 fence。分开核对 native-only 互操作与未包装资源，不宣称补上最后 wrapper 入口即覆盖全局。 |
-| Q5 / P1 32/64 位尾写顺序 | `recordedValueWrites` 本来按 title 录制顺序；`queue_exec_present.cpp` 将 deferred32 单独放进 completion callback，64 位经 `PublishBatchDeferredWritesLocked`。普通回收先 callback 后宽写，压力路径顺序又相反；同一自有对齐 8 字节的 64 位再低 32 位覆盖可得到错序值。LARP `host.rs` 同一序列按录制宽度依次发布。 | 用共享生产规则做短 CPU 正例：64→低32 与低32→64 的最终字各自精确，普通完成与同步收尾同序；保留 readback 先完成、写完后才通知和独立 BVH marker，不制造挂起或不可达队列等待。 |
 | H04a / P1 剩余混合纹理物理归属 | 64 MiB 父堆 + 40 MiB placed + 80 MiB 独立 committed 的两层问题须分开：预算决策错把 24 MiB 实际 free 算成 0 已单独修复，本行只保留总物理量、独立 committed 归类及 native 退役。总量估算仍有逻辑 120 MiB 而非理想 144 MiB 的例子，未以本次测试证明游戏差额。 | 以独立 committed 真原生 L0/Card/native lease 修正总口径，保留同一 `LiveSrvTextureBytes` 逻辑账，最后原生引用对称释放；不能把已验证的回收决策当作总量或驱逐验证。 |
 | H04b / 余下的 staging 口径 | 普通 one-shot UPLOAD、PageDir 正常未入池的 UPLOAD/READBACK、普通 SmallReadback 现在已分别实机核对。老工件没有逐笔从账到资源的证据。 | 剩余在 BAR 路线、legacy weak budget 跨 budget teardown 的外部持有、和真实高压/竞争情况下的 scope；不得以普通小资源的 PASS 当已覆盖或证明触发现有画面。 |
 
@@ -47,7 +62,7 @@
 | --- | --- | --- |
 | C01 / 实机 | 旧 `711CCE3A…` 室内在 326.578 s 报应用 `DEVICE_HUNG`（DRED 未开）；新 `24A3C47A…` 的 DRED 轮无应用 trap，但时限退出异常且 Windows 单独证实 141。不能用 Present6712/7449 或最后队列进度指认为故障指令，不把 Windows 证据与旧 trap 等同。 | 保留既有原始工件；以后有明确诊断窗口时创建设备前开启 DRED，同路线/pack/FSR Off 观察自然复现，不人为制造挂起、不把时限内没发生当作修复。 |
 | C05-Indoor / 实机 | 旧固定视角真 Present6701–6711 灯芯按奇偶明灭；新原生 ordinal184/187 的灯光差异已见于 P0，最终合成不是两帧差异的首次产生阶段。原生 GI/曝光与 Off bypass 之间仍未定位。同场设备移除是独立事件。 | 同镜头逐真实 Present 采相邻明暗、真实 A/B 资源、producer/Copy/fence 及 Off 前后和 P0/P1/P2；先定首个错误阶段，再选修复。详见上文静止灯光事件。 |
-| C04-NeutralGraySignal / 源码 | `srv_backing_upload.cpp` 的 NeutralGray 填充与重叠 mip Copy 共用同一 ring。两条都先提交 Execute 后发 `Signal`；失败只暂存目标（Copy 还暂存源）引用，`slot.fenceVal` 仍为 0，另一次正常分配仍可把该槽视为空闲并重置 allocator、覆盖保活。在原工作未完成时不满足 [Allocator::Reset 合同](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandallocator-reset)。区别于其它 uploader/Detile 的失败时直接释放：此处是引用仍在却无不可重用状态。未观察实机触发，不归因室内闪烁或 Windows 141。 | 区分未提交、已提交有完成点、已提交未确认完成；同时覆盖 owner Release、析构、设备重绑及 idle。现 `ResetLocked` 可等待尝试但未成功的 marker 后仍释放，idle 在首次未发布成功 marker 时也可提前返回。需要同一 queue/fence/代次的已排入并实际完成标记；超时、设备移除或未知值不当完成。允许恢复验证时先做独立状态机，再做正常填充、overlap、退役及像素读回，不制造原生 Signal 错误。 |
+| C04-NeutralGraySignal / 源码 | `srv_backing_upload.cpp` 的 NeutralGray 填充与重叠 mip Copy 共用同一 ring。两条都先提交 Execute 后发 `Signal`；当前失败分支已把槽与源/目标引用标为在途。剩余问题在补发 Signal、确认完成与安全交接，见 C04-UploadRetire。 | 区分未提交、已提交有完成点、已提交未确认完成；同时覆盖 owner Release、析构、设备重绑及 idle。现 `ResetLocked` 可等待尝试但未成功的 marker 后仍释放，idle 在首次未发布成功 marker 时也可提前返回。需要同一 queue/fence/代次的已排入并实际完成标记；超时、设备移除或未知值不当完成。允许恢复验证时先做独立状态机，再做正常填充、overlap、退役及像素读回，不制造原生 Signal 错误。 |
 | C06-TexState / 源码 | `MappedTextureReadbackHub` 对普通 UAV-only、原生 UAV 状态未衰减的 DEFAULT 纹理固定发 COMMON↔COPY_SOURCE；LARP `copyback.rs` 取真实 layout。旧 1×1 统计无法证明这是当前曝光。 | CPU planner 核对真实 UAV 前后态，未跟踪与 split 延后；修后只提交合法的状态转换和小纹理回读，再查正常 UAV 使用。 |
 | C03-PredLatch / 源码 | `VTableResolveQueryDataX` 为了 CPU 镜像临时清谓词再按原地址重设；同一槽后来改写后能重新取得新值，但 [D3D12 谓词](https://learn.microsoft.com/en-us/windows/win32/direct3d12/predication)应保持游戏显式设置时锁存值。旧游戏遥测 `pred(set=0)`。 | 两次正常结束的 query 在同一合法槽写不同结果；只由 title 显式设一次 predicate，另验内部镜像不改变后续正常图块及 readback。 |
 | L6-OffDescriptors / 源码 | `ffx_xbox_runtime.cpp` 的 FSR Off 宿主双线性每 context 64 组可见 SRV/UAV，按取模重复写，未按实际 fence 选择；CPU 锁不保护 GPU 在途，[D3D12 descriptor 表](https://learn.microsoft.com/en-us/windows/win32/direct3d12/advanced-use-of-descriptor-tables) 要求保持。总旁路 178 次不证明同 context 的旧项还在途，更不直接解释两相。 | 先用生产分配器元数据断言在途 slot 不覆写；改后用正常合适输入回读，不能在原生 GPU 提交故意非法覆写。 |
@@ -57,14 +72,31 @@
 | PROBE-Small / 诊断缺口 | 专项 pass probe 过滤小于 320×180、非 depth 多层/3D，未纳入部分 D24、原生 RGB9E5/R32_UINT。加 pass hash 无法读 1×1 曝光与 3D GI，不把缺采当 0。普通非数组颜色 RTV mip0/1 的 GPU 像素验收已单列，不扩张到这些形状。 | 共享已存在的小 footprint/合法深度 plane 读法，单次定向事件序号、资源代次、格式 metadata 和实际数值齐才报告；不扩展全量扫描。 |
 | P13-EncodedAlpha / 待证 | 对编码域预乘的 SDR 上层，当前先解码预乘 RGB 再合成；白底+半透明白色在某些输入契约应仍是白，实际公式约 220/255。GDK Present 标志未明确 alpha 域，目前不足以判标题的实际约定。 | 先核 title plane 1 格式/alpha，再用已声明编码预乘与线性预乘两对照；不计为本局实证或把 HDR 负值条目重复计数。 |
 
-**诊断边界（不计新增问题）**：旧室内每 12 帧的原生采样只有一相；新版已有构图匹配的两种 P0 亮度，但采集序号 184/187 不相邻，不代表标题原生 A/B 或 GI/曝光已捕获。用实际写入资源和已完成的 Copy fence 归因，不以汇总曝光形状补缺。旧 [B3 DRED 正向对照](../../../vicebox/runner/build/dot_b3_dred_verify_20261209_024525/report.txt) 只说明另一个 DLL 能采样。R8 的已验 demand 刷新已转出；早先同帧裸 CPU store 后的 descriptor cache-only 仍读红，不等于送了真实 dirty 再失效；仅保留待核其正式合同。
+**诊断边界（不计新增问题）**：旧室内每 12 帧的原生采样只有一相；新版已有构图匹配的两种 P0 亮度，但采集序号 184/187 不相邻，不代表标题原生 A/B 或 GI/曝光已捕获。用实际写入资源和已完成的 Copy fence 归因，不以汇总曝光形状补缺。历史 B3 DRED 正向对照只证明当时另一版 DLL 能取得采样，当前工作区已无该原始报告。R8 的已验 demand 刷新已转出；早先同帧裸 CPU store 后的 descriptor cache-only 仍读红，不等于送了真实 dirty 再失效；仅保留待核其正式合同。
+
+
+### 源码复核与待闭环验证
+
+| ID / 优先级 | 当前源码证据 | 验收边界 |
+| --- | --- | --- |
+| C08-ResolveFormat / P1 | `core/d3d12_xs_cmdlist_copy.cpp:1607–1616` 在检测两端桌面格式不相容时只采样日志并 return，绕开 1696 行的 `RecordFailure`。因此由兼容格式替换造成的失败 resolve 可没有 GPU 写入且 Close 仍成功，目标保留旧值；这是 `ResolveSubresourceX` 的内部 guard。 | 模拟一次不支持的替换并检查录制状态，不向驱动提交非法命令；独立验证合法同族及 RGB9E5 fallback 的 GPU resolve 结果。若实际可转码则使用已有有证转换。 |
+| C09-HwrtOwner / P1 | `core/d3d12_xs_device.cpp:379` 在单个 wrapper 最后 Release 时拆 device fast state；`core/device/device_fast_state.cpp:786–796` 按原生设备地址清理。D3D12 同适配器返回同一设备；`hwrt/scarlett_hwrt.cpp:1406–1415,2322–2332` 匹配原生设备即清 `asMap_`，未检查还存活的 wrapper。后续合法 TLAS 绑定走 `ResolveTlas:1774–1804` 的空 TLAS fallback，已提交 list 的引用不能恢复新录制查找。 | 两个 wrapper 共享同一原生设备，先释放一个，另一个相同 TLAS 仍正确命中。最后持有者退出后再回收；保持在途队列/AS 引用。关联 P08，先测此行为再决定共享 session 的归属。 |
+| C04-UploadRetire / P0 | `srv_backing_upload.cpp:1144–1151` 的等待函数忽略 event 等待结果；`ResetLocked` 二次 Signal 仍失败时释放槽。Copy/Detile 首次 Signal 保活已通过 `uma-copy-partial-completion`，注入没有覆盖第二次失败。mip overlap `TryUpgradeClampedTexture` 将 post-Execute 失败与未排队 `S_FALSE` 都导向全量上传，需区分仍会写新纹理的队列工作。 | 保留已在途但未确认的资源，使用可控状态机核对第二次 Signal 失败、timeout、设备移除和全量回退队列间的顺序，分别验证 NeutralGray 与 mip overlap。 |
+| GPU oracle R66/R67 / 验收 | 默认与 all 选择排除四个 case。R66 nominal 和跨 XMem 直接 PASS；非对齐 oracle 的错误字面量经隔离副本验证为 `01025A04`，此外 `uma_buffer_refresh.cpp:3667–3687` 明确要求整页 GPU-owned 的 projected buffer 有真实 dirty 事件。R67 的普通 WB 与 RO 分段已跑通；原 fixture 用 `VirtualProtect` 将已 commit 的 WB 转 WC，实查仍为 `PAGE_READWRITE`。 | 修订后显式运行 R66 extremes 和 R67，两个用例 PASS。前者覆盖五个形状，包括无通知保留 GPU 内容、真实 dirty 通知只取回一个 DWORD。后者验证相邻 placeholder 的真实 `0x4/0x404` 和其余七种形状；XMemCompat 分类及 VirtualQuery API 失败注入留作独立边界。 |
+| GPU oracle R64 / 验收 | `mip-overlap-copy` 已实际通过 shrink、array、volume 入口和 resolver `S_FALSE` 回退。可共用的 `tests/fixtures/buffer_readback_fixture.h` 对 3D 仍只遍历 row/x，未比较 footprint 的非零 Z，不能以用例输出替代该覆盖。 | 每个 Z 层独立标记，补 array+shrink 和恒等两条。继续保留粗层像素、非重叠区 canary 及源/目标退役。 |
+
+### 本轮修复验收
+
+- Q5 的 32/64 位 deferred writes 共用带宽度的录制序列。提交退休先执行 GPU 读回回调，再按序发布写入，最后更新 CPU 可见性 fence。`ordered_mixed_deferred_writes` 与 `descriptor_pressure_drain_retirement` 通过，覆盖两种覆盖顺序、同步/异步和回调失败。完成线程创建失败的分支仅做了源码复核。
+- CPU completion 的 TLS 快查先验证地址严格小于区间末端，再检查完整 8 字节。外部 `VirtualProtect`、remap 和 RO guard 实际流程 `c06-concurrent-remap-and-virtual-protect` 通过。XMem COMMIT 页的底层读写权限和完成线程同 TLS 缓存的交叉场景仍归 C06。
+- 修订后的完整 Strict 为 301/301，四个 R66/R67 定向用例加 C06 为 5/5。补充跑 60 帧 FSR Off Demo，省略磁盘 PSO 目录和配置路径，结构化十类错误为零，终帧摘要与基线一致，运行目录未生成 PSO/config 文件。此次样本用于功能与落点验证。 [严格门禁](../../../vicebox/runner/build/boxpcxs_audit_finish_20261209/strict.log) · [定向回归](../../../vicebox/runner/build/boxpcxs_audit_finish_20261209/targeted.log) · [无盘运行](../../../vicebox/runner/build/boxpcxs_audit_finish_20261209/memory-only/host/result.json)
 
 ## 2. 正确性任务（先于激进性能改动）
 
 | ID / 优先级 | 修改范围与参考 | 实施和验收 |
 |---|---|---|
-| C01 / P0 Device Hung | `core/queue_state/queue_exec_present.cpp`、DRED、`scarlett_sync_diagnostics.h`；参考 LARP `host.rs`、`barriers.rs`、`tdr.rs` | 保留稳定基线与新 DLL 的版本/pack/driver/环境指纹；开启 DRED、提交历史和必要同步事件，捕获 Direct/Compute/Copy 的 last submitted/completed fence、native list/PSO/资源/Barrier 位置。用相同场景分步 A/B（先隔离 Step 2c 改动，避免混合变量）；获得可复现故障和具体生产者/消费者。修复后至少跑过前两次崩溃点并完成固定 260–300 s 场景，零 Device Hung/Removed、零强制超时退出异常。 |
-| C02 / P0 Alias / PFN / backing | `scarlett_alias_pool_heap.h`、`scarlett_resource_proxy.h`、`core/d3d12_xs_device_resources.cpp`、`cmdlist_side_state.cpp`、WritableBufferFamily；LARP `poolheap.rs` / `regions.rs` / `shadow.rs` | 复用现有资源身份、PFN mapping lease、拓扑 generation 与 GPU 写入 tracker，明确 reservation、Xbox PFN、Host heap+offset、binding token、owner epoch 是不同概念。仅在同字节映射或已证明 discard/clear/别名切换契约时跳过复制；VA 不相交、同 heap 或同 reservation 单独不足以证明生命周期互斥。Step 2c 正在尝试将 GPU alias buffers 转入 1:1 PFN tiled family，必须验证该路线而非再新增平行 backing。验收：同 PFN 双 VA、同 VA 部分重叠、跨 pool、独立 fallback、映射重建、旧 command list 在飞行中、真实 GPU 双向写读、canary 和资源退役；零 untracked-writer，且不以删除必要 copy 达成指标。对应 R05/M01/M06。 |
+| C01 / P0 Device Hung | `core/queue_state/queue_exec_present.cpp`、DRED、`scarlett_sync_diagnostics.h`；参考 LARP `host.rs`、`barriers.rs`、`tdr.rs` | 保留稳定基线与新 DLL 的版本/pack/driver/环境指纹；开启 DRED、提交历史和必要同步事件，捕获 Direct/Compute/Copy 的 last submitted/completed fence、native list/PSO/资源/Barrier 位置。用相同场景分步 A/B（先隔离 Step 2c 改动，避免混合变量）；获得可复现故障和具体生产者/消费者。修复后在同一路线跑过 326.578 s 的已记录故障点，完成至少 360 s 的故障验收，零 Device Hung/Removed、零强制超时退出异常。 |
+| C02 / P0 Alias / PFN / backing | `scarlett_alias_pool_heap.h`、`scarlett_resource_proxy.h`、`core/d3d12_xs_device_resources.cpp`、`cmdlist_side_state.cpp`、WritableBufferFamily；LARP `poolheap.rs` / `regions.rs` / `shadow.rs` | 复用现有资源身份、PFN mapping lease、拓扑 generation 与 GPU 写入 tracker，明确 reservation、Xbox PFN、Host heap+offset、binding token、owner epoch 是不同概念。仅在同字节映射或已证明 discard/clear/别名切换契约时跳过复制；VA 不相交、同 heap 或同 reservation 单独不足以证明生命周期互斥。当前 Step 2c GPU alias buffer 已接到 1:1 PFN tiled family；保留现有实现并验收真实同 VA reservation 重建和在途 lease。验收：同 PFN 双 VA、同 VA 部分重叠、跨 pool、独立 fallback、映射重建、旧 command list 在飞行中、真实 GPU 双向写读、canary 和资源退役；零 untracked-writer，且不以删除必要 copy 达成指标。对应 R05/M01/M06。 |
 | C03 / P0 Barrier 与外部 Pass | `core/cmdlist/cmdlist_barriers_queries.cpp`、`core/cmdlist/cmdlist_side_state.cpp`；LARP `barriers.rs::side`，提交 `365b248`；Foxhound `62c5d6c` | 审计 Xbox Enhanced Barrier、split、discard、UAV、Depth Twin 和 native 状态。规范化非法 sync/access 组合，SYNC_ALL 单独，SYNC_NONE 与 NO_ACCESS 配对时保留，split 语义另处理；统一内部 Pass 前后 layout/access/ownership 追踪，按真实宿主状态发射 Legacy/Enhanced Barrier，保留 ABI 与硬件 fallback。新增 Debug Layer + GPU readback 回归（RT/DS/UAV、alias、copy、split、external state clobber）；禁用无证据的全局 barrier 删除。 |
 | C04 / P0 Sparse 与跨队列 | `scarlett_sparse_buffer_pool.h`、`srv_backing_decode.cpp`、`uma_auxiliary_queue_wait.h`、`queue_async_sync.cpp`；LARP `host.rs::tiles_send`（`0cf2a35`）、`queue.rs`（`6e1c82a`） | 核对待 Copy、正在飞行 Graphics/Compute、Map/Unmap 和 PFN 重用之间的 fence；当前 copy queue 批处理先 unmap 再 map 再 copy，需要证明待 copy 源/目标仍有效。使用精确 resource/range lease，按队列完成值退休；已有 HeldQueueOp 的 ComPtr fence 保活须保留，不重复添加。回归：copy producer 跨 queue、未提交 copy、即刻重映射、allocator/list Reset、queue held signal/wait。 |
 | C05 / P0 黑屏、景深与合成（FSR Off） | `scarlett_present.cpp`、texture/view reconciliation、现有 pass probe；LARP `dof.rs`、`passrec.rs`、`planes.rs`、`hdr.rs` | 固定暂停前镜头，逐 pass 采样原始 depth/stencil 与 twin、HDR/曝光、autofocus 和景深 composite、tone mapping、P0/P1/P2；记录格式、subresource、写入归属与状态。验证外部 pass 状态恢复与 reversed/infinite depth，不关闭景深掩盖失效，不以替代 ambient floor 修图；游戏全程 FSR Off，不做 SDK/Bypass A/B。 |
@@ -77,14 +109,25 @@
 | ID / 优先级 | 现有代码及参考设计 | 实施目标与量化指标 |
 |---|---|---|
 | P00 / P0 基准与采样 | Runner `-Profile Performance`；`core/gpu_pass_profiler.h`；LARP `descriptor/host.rs::drawstat`、`cardzones.rs`、`submitzones.rs` | 先完成 release 与 profile 两轮固定场景采样；CPU ETW/WPA 或等价采样（录制线程、提交线程、驱动、锁/等待、内存 fault），GPU timestamp/pass 分布及覆盖率。记录每个阶段 exclusive/inclusive 时间、真正关键路径、各队列 gap、p50/p95/p99、帧数与实际工作量。避免 profiler 本身改变批次或吞吐，最终用 Release A/B。 |
-| P01 / P0 持久化 Descriptor Binding Plan | `descriptors/descriptor_tables.cpp::tryFastReuseLeaseByMutationGen`、`descriptor_materialization.cpp`、`scarlett_descriptor_bridge.h`；LARP `draw.rs::table_lists/stage_lists/stand`、`descriptor/stage.rs` | 已有 fast-reuse 失败原因计数（CBV、half view、epoch、pending raw、RO proof、range、lease 已退休等）；先用现有计数按同场景每千次绑定归一，配对 CPU self time，再定位 mutGenReuse=0。以 heap identity + table range + mutation + resource backing generation + plan 为键共享解析结果；只更新变化 slot，分离稳定 SRV/UAV 元数据与 transient CBV；保留当前原生连续表 ABI、fence-retained lease、raw/half view 与 UAV publication。将命中前的 Token 全表读和 hash 移出热路径（必须有完整裸写捕获证明）。验收统计 alloc/release/tableSync/matDecode、fast reuse 命中与成本、descriptor bytes、GPU 完整读写结果。关联 R04/R06。 |
+| P01 / P0 持久化 Descriptor Binding Plan | `descriptors/descriptor_tables.cpp::tryFastReuseLeaseByMutationGen`、`descriptor_materialization.cpp`、`scarlett_descriptor_bridge.h`；LARP `draw.rs::table_lists/stage_lists/stand`、`descriptor/stage.rs` | 已有 fast-reuse 失败原因计数（CBV、half view、epoch、pending raw、RO proof、range、lease 已退休等）；先用现有计数按同场景每千次绑定归一，配对 CPU self time。最近游戏已有 mutGenReuse=498190，按剩余 miss 与命中前成本排期。以 heap identity + table range + mutation + resource backing generation + plan 为键共享解析结果；只更新变化 slot，分离稳定 SRV/UAV 元数据与 transient CBV；保留当前原生连续表 ABI、fence-retained lease、raw/half view 与 UAV publication。将命中前的 Token 全表读和 hash 移出热路径（必须有完整裸写捕获证明）。验收统计 alloc/release/tableSync/matDecode、fast reuse 命中与成本、descriptor bytes、GPU 完整读写结果。关联 R04/R06。 |
 | P02 / P0 UMA 增量 ResourceAccess | `core/uma/uma_buffer_refresh{,_tables,_state}.cpp`、`SubmissionUmaPlan`、`CmdListBindingCache`；LARP `watch.rs::ask_once/ask_ahead`、`bufobj.rs`、`host.rs` | 不新增第二个 SubmissionUmaPlan。基于已接入的 Descriptor/Pipeline Plan 只读资源访问摘要；当前工作区扩展仍需逐组验收，使用已加的 fallback 分桶验证慢路，再增量化摘要更新（resource identity、binding token、native/guest byte range、R/W、mapping/record generation），CommandList 仅登记新增/变化访问，提交前统一 merge、pin、dirty query/upload 与依赖。现有 per-list memo 仍需进入函数与多次 atomics；尽量在绑定入口跳过重复登记而非优化空跑函数。按区间/shard 代次失效，保留实际重映射、CPU 写、GPU producer、counter/shadow 与间接范围；不扩大未知范围的 skip。验收每帧 refresh/tableScans/actual upload、系统调用、锁和引用计数。关联 R01–R04/M06。 |
 | P03 / P0 Submission/Retirement | `queue_exec_present.cpp`、`queue_async_sync.cpp`、`scarlett_command_submission.h`；LARP `list.rs::detach_parts`、`queue.rs::submit_cut`、`host.rs::execute_late/FlightTouch`（`0bc14e6`） | 扩展现有 QueueSubmissionPacket，统一拥有 immutable recording generation、native list、access summary、lease、等待/信号。避免队列准备时重复访问游戏 list、重复 vector 收集和全局锁；仅实际跨队列依赖时构建精细访问集合。立即释放 fence 完成且无需 replay 的 transient descriptor leases，与重型资源后台回收分开；对保留重播的列表维持合法寿命。仅在明确没有命令、barrier、query、同步或 deferred side effect 时跳过 empty native list（参考 `d964563`）。验收 Close/Reset/submit/CPU prepare/lock wait/retirement 和 held queue 时序。 |
 | P04 / P0 Dispatch、Indirect 与 Barrier 批处理 | `core/d3d12_xs_cmdlist_binding.cpp`、`core/translated_gfx/translated_gfx_indirect.cpp`、`cmdlist_barriers_queries.cpp` | 按 PSO、root binding、resource epoch 与真实 hazard 分析当前 batch 拆分原因；分离参数变化与资源绑定变化；不要删除游戏要求的 Dispatch/Draw。优先复用已实现的 clamp batch、合并重复 barrier 及不必要的 list 切换，消除已完成且无其他依赖的 fence wait。注意现有 counters 中的 guest attempt、native chunk、clamp、UI workload 不同口径；按相同命令序列计数。 |
-| P05 / P1 固定功能状态去重 | `core/d3d12_xs_cmdlist_graphics_state.cpp`；LARP `54bf91a` | 对 StencilRef、BlendFactor、Viewport、Scissor、DepthBounds 的相同状态跳过 native call；缓存 native List1 接口，明确 Reset/外部 SDK/内部 Pass clobber epoch。测量 native calls 减少、CPU time，回归状态恢复、边界输入及命令重播。与 P03 共用 native recording generation。 |
+| P05 / P1 固定功能状态去重 | `core/d3d12_xs_cmdlist_graphics_state.cpp`；LARP `54bf91a` | 生产五类状态已用 native list + recording generation 去重，DepthBounds 已走 AcquireDesktopList1，external unwrap 强制失效。剩余验证覆盖 FSR/内部 pass、bundle 与 reset 交错后的状态恢复、命令重播，并量化 native call 与 CPU self time。 |
 | P06 / P1 Copy/辅助队列重叠 | `uma_auxiliary_queue_wait.h`、`scarlett_sparse_buffer_pool.h`、`queue_exec_present.cpp`；LARP `0402057`、`73c684b` | 查证现有提交顺序是否已在上传后立即 Signal；仅对后续真正消费者队列等待最新依赖值。按连续物理区间合并 Copy 与 Tile maps，尽量让上传与 CPU 后续准备重叠；保留同队列 ordering、unmap 和真实跨队列读写。验收 Copy queue busy/gaps、Signal/Wait 次数、submit overlap、GPU 字节。关联 R07。 |
 | P07 / P1 资源查找与热路径分配 | `scarlett_resource_registry.h`、UMA caches、descriptor pools、readback planner；LARP `9a11900`、`e81f3a0`、`fdb35be`、`3e6c00c` | 优先从 P00 排名前列的锁/查找/引用计数入手；缓存稳定范围身份、只读快速查询、TLS scratch 和区间 in-place merge；不照搬 Rust seqlock 到存在非原子 C++ data race 的实现。测量锁持有/竞争、heap alloc、AddRef/Release、PFN lookup 与 cache miss；ABA/remap 并发 oracle。 |
 | P08 / P1 HWRT 与显存驻留 | `hwrt/scarlett_hwrt.cpp`、`srv_backing_uma_texture.cpp`、`scarlett_vram_budget.cpp`；LARP `cardmem.rs`、`residency.rs`、`mips.rs`、`ownedslab.rs`（`45ea36c`、`6308c71`） | 现有 AS slab/共享 scratch、kept texture 与四类预算先完成行为验证。按几何内容版本和更新标记区分真正 build/refit/reuse；避免重复 CPU decode 和 Remap，保留 TLAS 对 BLAS lease 引用及可见性。按实际工作集分层驻留，避免优先级导致 required resources 被回收。测量 GPU AS build/refit、decode、upload/detile/reclaim、physical vs logical bytes、budget 超额时间、P99。不可用降画质、关闭 RT 或空 TLAS 回退来冒充正确性或性能改善。 |
+
+
+### 本轮测到的优先级
+
+| 先查 | 可复核证据与后续测量 |
+| --- | --- |
+| P01/P02 录制与绑定 | Performance 热进程的相同遥测区间累计 1,500 个 native Compute dispatch（1,404 直接尝试 + 96 indirect chunk），compute 226.60 ms，user-data resolve 121.52 ms、Table UMA 33.33 ms、原生 Dispatch 录制 2.81 ms。5,227 次 Table UMA 调用、3,841 次表扫、4,891 个 descriptor lease 分配；该次 pool 峰值 2,152/524,288。优先追 `core/d3d12_xs_cmdlist_binding.cpp` 的 UD 准备、`descriptor_table_scan.cpp` 与 `descriptor_tables.cpp` 的代次复用。累计阶段时间有嵌套和并行，不能相加或当作单帧关键路径。 [Performance 热进程遥测](../../../xbox-voxel-demo-runner/results/audit_boxpcxs_55c781b_20261209/Performance/20261209-145432-267/xbox-warm/telemetry.txt) |
+| P03/P06 提交与上传 | 同一热快照 `execLists=22`，prep=13.18 ms（含 mirrorSync 9.91 ms），nativeDriver=8.36 ms，`umaPrologue=3.73 ms`。可见 native queue wait 样本 11 次、0 次阻塞，禁止从这一个采样窗口推成多队列无依赖。继续分开记录前序依赖、对应消费者、平台 fence 小段、真实上传字节和 frame critical path。 |
+| P02-ProjectedHash | `core/uma/uma_buffer_refresh.cpp:398–442,3845–3856` 对一个 projected 4 KiB 页先构造 `rem`，每个已回收区间重新构造、reserve 并交换一个 `next` vector。真实输入范围已排序且不相交。先计该分支占比和每页有效区间数，再用一次区间遍历计算剩余 coverage hash；逐 byte 与 baseline、pending-clears 顺序、Full/Partial/None 键及失败后保守覆盖对照。 |
+| P09-PresentSRV | `core/queue_state/scarlett_present_impl.cpp:1334–1370` 每次合成生成两次 `CreateShaderResourceView`，一平面路径还把同一个 SRV 写两遍。此前游戏日志 4,685 个 compose2 对应至少 9,370 次 SRV 写入，当前 Demo 关闭 Present 因而此路径耗时尚无可用测量。以同槽 fence 和 resource identity/metadata/代次缓存，先测稳定换帧资源命中率；保留相同像素和在途 shader-visible 内容。 [既有游戏遥测](../../../vicebox/runner/build/verify_auditbatch_gameverify/telemetry.txt) |
+| P08 内存压力及 HWRT | 同一份游戏 Release 快照 DXGI Local 6496.0/6218.0 MiB、Non-local 936.1 MiB，`overMs=76657/39813`；descriptor pool `resOom=0` 且峰值 112,931/294,912。当前基线应先追真实 Budget、混合纹理物理归属、HWRT slab 和已完成尺寸；没有证据支持把 descriptor 堆总容量作为本轮优先扩容项。DXGI 用量、进程 Private Commit、内部账和 placed 逻辑容量分别记录。 |
 
 ### 延后事项：Descriptor 索引 ABI
 
@@ -95,7 +138,7 @@ LARP `draw.rs::stage_lists` 与 `larp-shader/src/emit/shader.rs::SLOT_TABLES` �
 | 工作组 | 所有权 | 依赖 |
 |---|---|---|
 | A 正确性/诊断 | C01、C05，Runner/Present/FFX、故障采样 | 先锁定可复现基线，不修改 Shader；与 B 核对资源状态契约 |
-| B 资源一致性 | C02–C04、C06，memory/proxy/registry/barriers/readback | 当前其他代理已在修改 Step 2c 后续 backing/UMA，先协调所有权；通过独立 GPU oracle 后合入 |
+| B 资源一致性 | C02–C04、C06，memory/proxy/registry/barriers/readback | 对齐当前 backing/UMA 所有权，逐组通过独立 GPU oracle 后合入 |
 | C Descriptor | P01，descriptors/bridge | 与 D/E 先约定 access summary 与 invalidation；不并行修改同一个入口 |
 | D UMA | P02，core/uma | 复用既有 SubmissionUmaPlan；与 C/B 约定身份/代次 |
 | E Submission | P03/P04/P06，queue/recording | 等 B 契约，先制定 packet/lease 接口，与 C/D 共用 |
@@ -107,7 +150,7 @@ LARP `draw.rs::stage_lists` 与 `larp-shader/src/emit/shader.rs::SLOT_TABLES` �
 ## 5. 验收矩阵与数据产物
 
 - 构建指纹：记录各仓库 SHA/dirty diff、DLL SHA-256、PCSH pack hash、PSO fingerprint、GPU/driver、分辨率、FSR/RT 配置及完整命令；不要仅比较文件名、产物大小或时间戳。
-- 正确性：同场景 260–300 s 完整跑过转场和实际游戏段；零 device hung/removed、record/close fail、非预期 dispatch/drop、mandatory skip；准确 GPU readback、canaries、queue/fence、remap、partial write、explicit zero 和生命周期 oracle。黑屏、曝光、画面合成使用同镜头同分辨率原始资源、P0/P1/P2 比较，不把窗口采集失败当作场景黑屏。
+- 正确性：同场景完整跑过转场和实际游戏段，故障复跑时覆盖对应复现时刻；零 device hung/removed、record/close fail、非预期 dispatch/drop、mandatory skip；准确 GPU readback、canaries、queue/fence、remap、partial write、explicit zero 和生命周期 oracle。黑屏、曝光、画面合成使用同镜头同分辨率原始资源、P0/P1/P2 比较，不把窗口采集失败当作场景黑屏。
 - CPU/GPU 性能及内存：只用确定性 Demo；Release 与 Performance 分开，在相同 DLL/pack 来源、driver、输入、分辨率、工作量、FSR Off 和 PSO 条件下，做单变量至少 3 次 A/B；报告帧时中位数、P95/P99、CPU/GPU 分段、等待、进程内存与 DXGI local/non-local 的采样窗口，并说明快照还是高水位。CPU 与 GPU 累计不相加，游戏日志不替代 Demo 对照。
 - 使用 Runner `-Profile Performance`（会设置 `PC_COMPAT_D3D12_PHASE_PROFILE=1`），GPU pass 采样使用 `PC_COMPAT_D3D12_GPU_PASS_PROFILE=1`。故障专项启用 `PC_COMPAT_D3D12_DRED=1` 和 `PC_COMPAT_D3D12_SYNC_DIAG=1`，保留诊断产物；诊断跑与 release benchmark 分开。先复核实际开关是否传入进程。
 - 统一门禁沿用 `d3d12_xs/build.ps1 -Gate strict -RequireGpu -RequireXmem -RequireSdk` 的现有入口（主代理协调 SDK 路径、硬件及其他模块测试）。保存可复核 `CASE_RESULT`/`SUMMARY`、SDK ABI 与构建日志；重复运行的产物不得覆盖上一轮故障证据。
@@ -119,4 +162,4 @@ LARP `draw.rs::stage_lists` 与 `larp-shader/src/emit/shader.rs::SLOT_TABLES` �
 
 本地 `参考/foxhound/crates/victory-gpu/src/`：`draw.rs`、`ambient.rs`、`host.rs`、`host/card_steps.rs`、`descriptor/host.rs`、`residency.rs`；`docs/bug-journal.md`、`docs/fork-ray-tracing.md`。参考 commit：`62c5d6c`、`de5ac0d`、`8e6b4c2`。仅参考宿主行为和正确性证据，不引入替代光照效果。
 
-本计划完成状态由后续独立回归和实机证据更新；原冗余清理待办仍在 [REDUNDANCY_AUDIT_20261208.md](REDUNDANCY_AUDIT_20261208.md) 维护。
+使用现行清理计划维护冗余。历史审计保留旧 ID 和验证记录。 [冗余清理计划](REDUNDANCY_CLEANUP_PLAN_20261209.md) · [历史审计](REDUNDANCY_AUDIT_20261208.md)
