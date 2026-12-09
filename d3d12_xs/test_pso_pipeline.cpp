@@ -1186,11 +1186,13 @@ bool CheckFingerprintAndKeyParity()
 }
 
 inline constexpr wchar_t kWriterLeaseProbeDirectory[] = L"BOXPCXS_TEST_WRITER_LEASE_DIRECTORY";
+std::string FormatSha256LowerHex(const std::array<uint8_t, 32>& sha);
 
 bool CheckCacheWriterLeaseChild(bool expectWriter)
 {
     wchar_t directory[32768]{};
-    const DWORD len = GetEnvironmentVariableW(kWriterLeaseProbeDirectory, directory, std::size(directory));
+    const DWORD len = GetEnvironmentVariableW(
+        kWriterLeaseProbeDirectory, directory, static_cast<DWORD>(std::size(directory)));
     ComPtr<ID3D12Device> device;
     if (len == 0u || len >= std::size(directory) || !CreateWarpDevice(device)) {
         return false;
@@ -1423,6 +1425,41 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
         readerB.join();
         if (warmLib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false) != S_OK) {
             std::fprintf(stderr, "FAIL: SaveIfDirty after new store failed\n");
+            return false;
+        }
+    }
+
+    // Read what a second instance sees after an interrupted legacy append
+    // followed by a successful immediate observation in the writer.
+    {
+        TempDirGuard directory;
+        if (directory.path.empty()) {
+            return false;
+        }
+        std::array<uint8_t, 32> known{};
+        std::array<uint8_t, 32> added{};
+        known[0] = 1u;
+        added[0] = 2u;
+        const auto firstRecord = FormatSha256LowerHex(known);
+        const auto secondRecord = FormatSha256LowerHex(added);
+        {
+            std::ofstream history(directory.path / L"warm_compute_psos.txt", std::ios::binary);
+            history << firstRecord << '\n' << "partial-not-a-sha\n" << secondRecord.substr(0u, 19u);
+            if (!history.good()) {
+                return false;
+            }
+        }
+        TranslatedPipelineLibrary writer(device, directory.path);
+        if (FAILED(writer.Status()) || writer.SnapshotWarmComputeShas() !=
+            std::vector<std::array<uint8_t, 32>>{known}) {
+            std::fprintf(stderr, "FAIL: invalid or unterminated history was admitted\n");
+            return false;
+        }
+        writer.NoteWarmCompute(added, /*persistNow=*/true);
+        TranslatedPipelineLibrary reader(device, directory.path);
+        if (FAILED(reader.Status()) || reader.SnapshotWarmComputeShas() !=
+            std::vector<std::array<uint8_t, 32>>{known, added}) {
+            std::fprintf(stderr, "FAIL: a partial history record absorbed a subsequent append\n");
             return false;
         }
     }

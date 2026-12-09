@@ -5,6 +5,7 @@
 #include "../scarlett_pipeline_binding.h"
 #include "../../common/pc_compat_config.h"
 #include "../../common/win32_file_path.h"
+#include "../../debug_trace.h"
 
 #include <algorithm>
 #include <array>
@@ -89,8 +90,8 @@ uint64_t ReadClampedEnvU64(const wchar_t* name, uint64_t defaultVal, uint64_t mi
     return (std::min)((std::max)(static_cast<uint64_t>(parsed), minVal), maxVal);
 }
 
-constexpr size_t kMaxWarmGfxPairs = 8192u;
-constexpr size_t kMaxWarmGfxFileBytes = 2u * 1024u * 1024u;
+constexpr size_t kMaxComputeHistoryEntries = 8192u;
+constexpr size_t kMaxComputeHistoryFileBytes = 2u * 1024u * 1024u;
 constexpr size_t kMaxActiveDedupPerShard = 16u;
 static_assert(kMaxActiveDedupPerShard > 0u);
 
@@ -594,7 +595,7 @@ struct WarmPipelineUsageBook {
         }
         LARGE_INTEGER length{};
         if (!GetFileSizeEx(file.value, &length) || length.QuadPart <= 0 ||
-            static_cast<uint64_t>(length.QuadPart) > kMaxWarmGfxFileBytes) {
+            static_cast<uint64_t>(length.QuadPart) > kMaxComputeHistoryFileBytes) {
             return;
         }
         std::string content(static_cast<size_t>(length.QuadPart), '\0');
@@ -610,10 +611,11 @@ struct WarmPipelineUsageBook {
         }
         content.resize(totalRead);
         size_t pos = 0u;
-        while (pos < content.size() && loaded.size() < kMaxWarmGfxPairs) {
-            size_t eol = content.find('\n', pos);
+        while (pos < content.size() && loaded.size() < kMaxComputeHistoryEntries) {
+            const size_t eol = content.find('\n', pos);
             if (eol == std::string::npos) {
-                eol = content.size();
+                // An interrupted append may have left an unterminated record.
+                break;
             }
             size_t end = eol;
             while (end > pos && (content[end - 1u] == '\r' || content[end - 1u] == ' ' || content[end - 1u] == '\t')) {
@@ -623,22 +625,13 @@ struct WarmPipelineUsageBook {
             while (start < end && (content[start] == ' ' || content[start] == '\t')) {
                 ++start;
             }
-            if (end > start && (end - start) <= 256u) {
-                bool validAscii = true;
-                for (size_t i = start; i < end; ++i) {
-                    const unsigned char c = static_cast<unsigned char>(content[i]);
-                    if (c < 0x21u || c > 0x7Eu) {
-                        validAscii = false;
-                        break;
-                    }
-                }
-                if (validAscii) {
-                    std::string line = content.substr(start, end - start);
-                    loaded.insert(line);
-                    observed.insert(std::move(line));
-                }
+            std::array<uint8_t, 32> sha{};
+            if (ParseHexSha256(std::string_view(content).substr(start, end - start), sha)) {
+                auto key = ComputeUsageKey(sha);
+                loaded.insert(key);
+                observed.insert(std::move(key));
             }
-            pos = (eol < content.size()) ? (eol + 1u) : content.size();
+            pos = eol + 1u;
         }
     }
     catch (...) {
@@ -731,7 +724,7 @@ struct WarmPipelineUsageBook {
         }
         {
             const std::lock_guard lock(mutex);
-            if (observed.size() >= kMaxWarmGfxPairs || !observed.emplace(key).second) {
+            if (observed.size() >= kMaxComputeHistoryEntries || !observed.emplace(key).second) {
                 return;
             }
             ++generation;
@@ -743,10 +736,18 @@ struct WarmPipelineUsageBook {
         FileHandle file;
         file.value = CreateFileW(path.c_str(), FILE_APPEND_DATA,
             FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file.value != INVALID_HANDLE_VALUE) {
-            key.push_back('\n');
-            DWORD written = 0u;
-            (void)WriteFile(file.value, key.data(), static_cast<DWORD>(key.size()), &written, nullptr);
+        if (file.value == INVALID_HANDLE_VALUE) {
+            pc_compat::Trace("[pc_compat][translated-psolib] open compute history failed win32=%lu", GetLastError());
+            return;
+        }
+        // Delimit the new digest from any partial tail left by an older
+        // process. Only complete framed digests are admitted on the next load.
+        const std::string record = '\n' + key + '\n';
+        DWORD written = 0u;
+        if (!WriteFile(file.value, record.data(), static_cast<DWORD>(record.size()), &written, nullptr) ||
+            written != record.size()) {
+            // The in-memory observation is still dirty for the atomic save.
+            pc_compat::Trace("[pc_compat][translated-psolib] incomplete compute history append bytes=%lu", written);
         }
     }
     catch (...) {
