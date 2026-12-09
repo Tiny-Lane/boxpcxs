@@ -35,10 +35,6 @@ struct ScarlettGpuTimestampProfile {
     std::atomic<UINT64> readbackFrequencyHz{0ull};
     std::atomic<UINT64> readbackSamples{0ull};
     std::atomic<UINT64> readbackDeltaTicksSum{0ull};
-    std::atomic<UINT64> readbackDeltaTicksMax{0ull};
-    std::atomic<UINT64> synchronousReadbackWaits{0ull};
-    std::atomic<UINT64> synchronousReadbackWaitTicks{0ull};
-    std::atomic<UINT64> maxSynchronousReadbackWaitTicks{0ull};
 
     static void AtomicUpdateMax(std::atomic<UINT64>& target, UINT64 value) noexcept;
 

@@ -97,7 +97,6 @@ void ScarlettGpuTimestampProfile::RecordReadbackDelta(UINT64 freqHz, UINT64 delt
     }
     readbackSamples.fetch_add(1ull, std::memory_order_relaxed);
     readbackDeltaTicksSum.fetch_add(deltaTicks, std::memory_order_relaxed);
-    AtomicUpdateMax(readbackDeltaTicksMax, deltaTicks);
 }
 
 ScarlettGpuTimestampProfile& GetScarlettGpuTimestampProfile() noexcept
@@ -683,13 +682,7 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
         // Title-address publication is synchronous by contract. The
         // Present timing ring is independent and never enters this path.
         if (beforePublicationWait) beforePublicationWait(publicationWaitContext, fenceValue);
-        UINT64 waitTicks = 0;
-        hr = submission.WaitForCompletion(fenceValue, &waitTicks);
-        if (waitTicks) {
-            auto& profile = GetScarlettGpuTimestampProfile();
-            ScarlettSubmissionWaitProfile::Record(profile.synchronousReadbackWaits,
-                profile.synchronousReadbackWaitTicks, profile.maxSynchronousReadbackWaitTicks, waitTicks);
-        }
+        hr = submission.WaitForCompletion(fenceValue);
         if (FAILED(hr)) {
             recordPostTicks();
             return hr;
