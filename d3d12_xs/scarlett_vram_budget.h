@@ -267,10 +267,9 @@ public:
         UINT64 knownBytes = 0ull,
         PhysicalBackingConsumer consumer = PhysicalBackingConsumer::StreamedTexture) const noexcept;
 
-    // Tiered WDDM residency priority helpers (P08). Controlled by
-    // PC_COMPAT_D3D12_RESIDENCY_PRIORITY (default enabled; set 0 to disable)
-    // and per-instance SetResidencyPriorityOverride (-1=env, 0=off, 1=on).
-    void SetResidencyPriorityOverride(int8_t mode) noexcept;
+    // Tiered WDDM residency priority helpers (P08). Controlled only by the
+    // startup-latched PC_COMPAT_D3D12_RESIDENCY_PRIORITY environment variable
+    // (default enabled; set 0 to disable); there is no runtime override.
     [[nodiscard]] bool IsResidencyPriorityActive() const noexcept;
     HRESULT ApplyResidencyPriority(
         ID3D12Device* device,
@@ -626,7 +625,6 @@ private:
     mutable INT64 lastPressureSampleMs_ = -1;
     mutable bool wasOverTarget_ = false;
     mutable bool wasOverBudget_ = false;
-    std::atomic<int8_t> residencyPriorityOverride_{-1};
     mutable std::atomic<UINT64> residencyPriorityApplied_{0ull};
     mutable std::atomic<UINT64> residencyPriorityFailed_{0ull};
     mutable std::atomic<UINT64> keptDroppedCount_{0ull};

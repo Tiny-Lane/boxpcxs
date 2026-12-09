@@ -12,8 +12,11 @@
 //   tests/integration/  uma_coherency_common.{h,cpp}, projected_and_alias_coherency.cpp
 
 #include "tests/integration/uma_coherency_common.h"
+#include "tests/memory/p07_registry_stress_oracle.h"
 #include "tests/rendering/compute_depth_twin_presync_oracle.h"
 #include "tests/submission/uma_copy_completion_oracle.h"
+
+#include <string_view>
 
 int main(int argc, char** argv)
 {
@@ -22,6 +25,14 @@ int main(int argc, char** argv)
 
     if (argc == 2 && std::strcmp(argv[1], pc_compat::tests::kDepthPreSyncChild) == 0)
         return pc_compat::tests::RunDepthPreSyncChild();
+
+    if (argc == 2) {
+        const std::string_view arg(argv[1]);
+        if (arg.starts_with(pc_compat::tests::memory::kResidencyPriorityProbe)) {
+            return pc_compat::tests::memory::RunResidencyPriorityProbe(
+                arg.substr(pc_compat::tests::memory::kResidencyPriorityProbe.size()));
+        }
+    }
 
     std::vector<CaseSpec> cases;
     cases.reserve(80u);

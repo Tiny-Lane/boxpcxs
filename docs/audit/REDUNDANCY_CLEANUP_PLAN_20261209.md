@@ -4,7 +4,7 @@
 
 ## 1. 当前范围
 
-活跃待办 **11 项 D3D12**，延期音频 4 项，合计 15 项；另有独立正确性问题，不计入冗余数量。各项 ID 保持稳定。仅保留仍缺代码收口或专项验证的项目。
+活跃待办 **10 项 D3D12**，延期音频 4 项，合计 14 项；另有独立正确性问题，不计入冗余数量。各项 ID 保持稳定。仅保留仍缺代码收口或专项验证的项目。
 
 跨 BoxPCXS、ViceBox、BoxPCXS Runner、Xbox Voxel Demo、Demo Runner 检索 C/C++/INL 等源码与正式调用；排除 build、third_party、历史文档。读取定义、直接与间接消费者、状态读写、替代入口。当前结论为静态审计；动态分派、导出 ABI、外部消费者与错误路径仍须在执行前核对。禁止以测试专用为由直接删除正确性契约。优先消除热路径查询/原子/锁/分配和完整旧子系统，轻量测试探针迁移排后。行号随并行提交变化，按符号定位。
 
@@ -13,7 +13,6 @@
 | ID | 优先级 | 类别 | 模块 / 对象 | 具体证据与路径（相对于 BoxPCXS） | 清理方案 | 风险与必需验收 |
 |---|---|---|---|---|---|---|
 | R02 | P1 | Copy 侧已收口，共用层待做 | D3D12 / 两套上传器完成队列 | Copy 侧已改固定 16 槽、单一 fence、锁外回调；真实 GPU 用例验证全拒绝、部分成功、无回调和精确读回。 | Detile 合并另做，先厘清 C01 的 Execute 后 Signal 失败保活。 | 未声称覆盖满环、乱序、失败 Signal 或跨 uploader 共享。 |
-| R18 | P1 | 迁移 | D3D12 / Residency 测试专用运行时 override | `scarlett_vram_budget.h:300,687`、`core/uma/scarlett_vram_budget.cpp:522` 附近；SetResidencyPriorityOverride 只有 `tests/memory/p07_registry_stress_oracle.h` 中三个调用。每次 IsResidencyPriorityActive 都先读该 atomic，再走缓存环境策略。 | 使用独立测试子进程，在首次读取前分别设置真实 PC_COMPAT_D3D12_RESIDENCY_PRIORITY=0/1，验证真实启停/downlevel，迁移后删除 override 与热路径分支。 | 中；必须保留 env kill-switch 两态、真实 GPU SetResidencyPriority 与 S_FALSE/failure counters。 |
 | R29 | P1 | 迁移 | Physical Budget：测试独占的 Streamed Piece 记账模式 | `d3d12_xs/memory/scarlett_physical_budget.h` 的 `RecordStreamedPieceAlloc/Free`、`hasExplicitStreamedPieceTracking_`、`streamedHeapTaken_`；唯一调用在 `test_indirect_payload.cpp` H04 mixed placed pieces。现役纹理由 `RecordSrvTextureAlloc/Free` + `TagStreamedSubHeap` 记账，生产 Snapshot 永不进入 explicitTaken 模式（零 heap 情况也可直接算零）。 | 先核对真实 placed/committed/kept 物理身份，迁移混合分配测试到实际 lease/纹理记账入口；确保精确区分 heap 已占、heap 空闲及独立 committed 后，收口为一个权威算法，删除测试独占模式。不能通过简化 min 公式掩盖真实双计或少计。 | 中高；真实 heap + committed 混合、释放后保留空闲、内容共享、eviction、预算总额和 ABI 统计。 |
 | R30 | P1 | 迁移 | ResourcePoolLeaseToken：第二套显式 Fence 生命周期 | `memory/scarlett_resource_pool_core.h:124–167`，`AttachFence` 只有 `test_allocator_fences.cpp:967,1045` 两处写入口，生产 `IsIdle` 检查 RefCount 后仍对未设置的 fence 加锁；recorder/buffer recycler 获取时各自 ClearFence。现役提交使用 keepAlive lease 的 COM 引用退休。 | 证明所有 production consumer 均通过真实 fence-backed keepAlive（包括失败/teardown），将两项显式 Fence 测试改成队列真实延迟 fence 保活与回收，再删除 AttachFence/ClearFence/IsFenceCompleted、独占 mutex/ComPtr/值。证据不足时保留安全机制，不降低退休正确性。 | 高；多队列在途、不提前复用、设备移除、失败 signal、shutdown、共享资源 lease。 |
 | R33 | P1 | 迁移 | In-place Heap：测试专用 ModeOverrideSlot | `scarlett_gpu_shared_memory.h:935–946` 的 `SetScarlettInPlaceHeapModeOverride`、`ClearScarlettInPlaceHeapModeOverride` 仅由 `test_page_directory_refresh.cpp` 调用，`Get...Mode` 先读 override 再读 `ReadModeFromEnvironment()`。 | 按真实环境变量将 Disabled/Auto/ForceOn 三种能力测试分组，保留硬件支持、alias 与 fallback 路径；去掉仅为测试服务的动态 override，必要时使用显式、局部配置而非全局 mutable 开关。 | 中；真实 GPU in-place heap、Address1/Address/FileMapping、WC、UAV readback、关闭与强制模式。 |
@@ -37,8 +36,8 @@
 |---|---|---|
 | A | R02、R30、R39 | 上传生命周期正确性优先；按队列类型保留真实录制策略，GPU completion、Fence 顺序、部分成功、满环、shutdown、错误路径与 GPU bytes。 |
 | B | R29、R34、R36、R38 | 生产资源预算、页代次与 alias 生命周期收口；真实物理账目、PFN/ABA、RO guard、keepAlive，不能用只读 CPU shadow 代替真实回读。 |
-| C | R37、R33、R18 | 以实际热路径调用次数与一致的启动配置为依据；保留两态/三态环境契约和 PSO/descriptor/GPU ownership 验收。 |
-| D | R48、R52、R73 小项、R77 | 仅迁移测试入口，优先直接使用真实 PrepareForDispatch/PrepareSubmissionUpload、Detailed query；必须保留所有边界断言。 |
+| C | R37、R33 | 以实际热路径调用次数与一致的启动配置为依据；保留两态/三态环境契约和 PSO/descriptor/GPU ownership 验收。 |
+| D | R73 剩余统计 | 仅迁移测试入口，优先直接使用真实 PrepareForDispatch/PrepareSubmissionUpload、Detailed query；必须保留所有边界断言。 |
 
 ## 5. 尚需核验的结构性问题（不计入任务数）
 

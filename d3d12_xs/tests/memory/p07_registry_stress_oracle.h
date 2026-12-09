@@ -5,6 +5,7 @@
 #include "../../scarlett_resource_registry.h"
 #include "../../scarlett_vram_budget.h"
 #include "../../test_common_runner.h"
+#include "../fixtures/environment_process_fixture.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -20,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -992,14 +994,58 @@ inline pc_compat::test_runner::CaseResult RunH04cCommittedBufferFootprintOracle(
     return CheckH09TitleHeapClasses(title);
 }
 
+inline constexpr wchar_t kResidencyPriorityEnv[] = L"PC_COMPAT_D3D12_RESIDENCY_PRIORITY";
+inline constexpr std::string_view kResidencyPriorityProbe = "--residency-priority-probe=";
+
+// Child-process probe for one startup value (0 or 1) of
+// PC_COMPAT_D3D12_RESIDENCY_PRIORITY. The test entry intercepts this argument
+// before running the suite, so the first policy read in this process observes
+// the environment supplied by RunSelfWithEnvironment. Returns a process exit
+// code; distinct values identify the failed check.
+inline int RunResidencyPriorityProbe(std::string_view mode)
+{
+    const bool enabled = mode == "1";
+    if (!enabled && mode != "0") return 2;
+
+    wchar_t value[4]{};
+    ::SetLastError(ERROR_SUCCESS);
+    const DWORD length = ::GetEnvironmentVariableW(kResidencyPriorityEnv, value, ARRAYSIZE(value));
+    if (length != 1u || value[0] != (enabled ? L'1' : L'0')) return 3;
+
+    pc_compat::ScarlettVramBudget budget;
+    if (budget.IsResidencyPriorityActive() != enabled) return 4;
+
+    auto mockRes = detail::MockD3D12Resource::CreateBuffer(65536ull);
+    if (!mockRes) return 5;
+    // Disabled: early S_FALSE. Enabled: the downlevel mock provides no
+    // ID3D12Device1, so the native path also returns graceful S_FALSE.
+    if (budget.ApplyResidencyPriority(mockRes.Get(), pc_compat::ResourceBudgetClass::Required) != S_FALSE) {
+        return 6;
+    }
+    auto counters = budget.SnapshotEventCounters(false);
+    if (counters.residencyPriorityApplied != 0ull || counters.residencyPriorityFailed != 0ull) return 7;
+
+    // The startup value is latched on first read; a later environment change
+    // in this process must not change the effective policy.
+    if (!::SetEnvironmentVariableW(kResidencyPriorityEnv, enabled ? L"0" : L"1")) return 8;
+    if (budget.IsResidencyPriorityActive() != enabled) return 9;
+    if (budget.ApplyResidencyPriority(mockRes.Get(), pc_compat::ResourceBudgetClass::Required) != S_FALSE) {
+        return 10;
+    }
+    counters = budget.SnapshotEventCounters(false);
+    if (counters.residencyPriorityApplied != 0ull || counters.residencyPriorityFailed != 0ull) return 11;
+    return 0;
+}
+
 // Oracle verifying M05/R08/P08 Unified Physical Heap Budget Manager contracts:
 //   1. R08 per-consumer Card/Pc attribution across TagCommittedResource,
 //      TagWholeHeap, TagSubHeap, TagStreamedSubHeap, TagPrimary* and exact
 //      symmetric zeroing on COM release.
 //   2. Zero double-count guard between PhysicalAllocationLeaseTag and
 //      ScarlettBackingBudgetTag (byte charge skipped while retireFn still runs).
-//   3. P08 WDDM tiered residency priority ordering, env/runtime kill-switch,
-//      graceful S_FALSE on downlevel/mock devices, and optional real-device check.
+//   3. P08 WDDM tiered residency priority ordering, startup-latched env
+//      kill-switch exercised at 0/1 in child processes, graceful S_FALSE on
+//      downlevel/mock devices, and optional real-device check.
 //   4. M05 over-target / over-budget duration tracking + telemetry summary tokens.
 inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndResidencyOracle(
     ID3D12Device* existingDevice = nullptr)
@@ -1213,15 +1259,25 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
         auto mockRes = detail::MockD3D12Resource::CreateBuffer(65536ull);
         if (!mockRes) return CaseResult::Fail("Mock residency resource OOM");
 
-        budget->SetResidencyPriorityOverride(0);
-        if (budget->IsResidencyPriorityActive() ||
-            budget->ApplyResidencyPriority(mockRes.Get(), ResourceBudgetClass::Required) != S_FALSE) {
-            return CaseResult::Fail("Residency priority override=0 did not return S_FALSE");
+        // Startup states 0 and 1 are exercised in fresh child processes; the
+        // parent process only validates the state latched at its own startup.
+        const struct {
+            const wchar_t* startupValue;
+            const char* mode;
+        } startupModes[] = {{L"0", "0"}, {L"1", "1"}};
+        for (const auto& startupMode : startupModes) {
+            const std::wstring probe = pc_compat::test_runner::Utf8ToWide(kResidencyPriorityProbe) +
+                pc_compat::test_runner::Utf8ToWide(startupMode.mode);
+            if (!pc_compat::test_fixtures::RunSelfWithEnvironment(
+                    kResidencyPriorityEnv, startupMode.startupValue, probe, 15000u)) {
+                return CaseResult::Fail("Residency priority startup 0/1 child probe failed");
+            }
         }
-        budget->SetResidencyPriorityOverride(1);
-        if (!budget->IsResidencyPriorityActive() ||
-            budget->ApplyResidencyPriority(mockRes.Get(), ResourceBudgetClass::Required) != S_FALSE) {
-            return CaseResult::Fail("Downlevel mock resource did not gracefully return S_FALSE");
+        const bool residencyActive = budget->IsResidencyPriorityActive();
+        if (budget->ApplyResidencyPriority(mockRes.Get(), ResourceBudgetClass::Required) != S_FALSE) {
+            return CaseResult::Fail(residencyActive
+                ? "Downlevel mock resource did not gracefully return S_FALSE"
+                : "Residency priority disabled did not return S_FALSE");
         }
         const auto evMock = budget->SnapshotEventCounters(false);
         if (evMock.residencyPriorityApplied != 0ull || evMock.residencyPriorityFailed != 0ull) {
@@ -1283,7 +1339,7 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
                     const auto after = budget->SnapshotEventCounters(false);
                     if (after.residencyPriorityFailed != before.residencyPriorityFailed ||
                         after.residencyPriorityApplied != before.residencyPriorityApplied +
-                            (sample.expected.has_value() ? 1ull : 0ull)) {
+                            (residencyActive && sample.expected.has_value() ? 1ull : 0ull)) {
                         return CaseResult::Fail("P08 committed title texture priority call mismatch");
                     }
                     const auto snap = budget->SnapshotPhysicalAccount();
@@ -1296,11 +1352,11 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
                     if (budget->SnapshotPhysicalAccount().TotalBytes(PhysicalMemoryPlace::Card) != 0ull) {
                         return CaseResult::Fail("P08 committed title texture lease did not release");
                     }
-                    if (sample.expected) {
+                    if (residencyActive && sample.expected) {
                         std::printf("[P08] committed texture flags=0x%X priority=%08X accepted, Required\n",
                             static_cast<unsigned>(sample.flags), static_cast<unsigned>(*sample.expected));
                     } else {
-                        std::puts("[P08] committed SRV texture left at default priority, Required");
+                        std::puts("[P08] committed texture left at default priority, Required");
                     }
                 }
             }
@@ -1319,6 +1375,9 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
                     nullptr, IID_PPV_ARGS(realBuf.GetAddressOf()))) && realBuf) {
                 const HRESULT priHr = budget->ApplyResidencyPriority(
                     existingDevice, realBuf.Get(), ResourceBudgetClass::Required);
+                if (!residencyActive && priHr != S_FALSE) {
+                    return CaseResult::Fail("Disabled real-device ApplyResidencyPriority did not return S_FALSE");
+                }
                 if (FAILED(priHr)) {
                     return CaseResult::Fail("Real-device ApplyResidencyPriority(Required) failed");
                 }
@@ -1328,7 +1387,6 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
                 }
             }
         }
-        budget->SetResidencyPriorityOverride(-1);
     }
 
     // 5. M05 over-target / over-budget duration tracking + telemetry formatting.

@@ -8,6 +8,13 @@
 
 ## 0. 本轮收口与未验收范围
 
+### 2026-12-09 外派五项合入收尾
+
+- R48 删除 UAV shadow 的未读槽位副本；真实相对槽、RAW tail 和 copy-back 不变。R73 仅删除未读的 GPU Wait 统计和两次快照；真正 QueueGpuWaitOnce 和其他计数不变，其余 R73 不因此销项。R77 仅删除未读的 CPU VA 诊断副本，地址、token、native、PFN 与拒绝逻辑不变。
+- R18 移除测试专用 Residency override；两态启动、downlevel 和真实原生优先级断言保留。R52 的合并直方图只曾存在于原工作区的并行 Barrier 代码，已在该工作区移除；主分支基线本就没有此字段，不带入整块 Barrier WIP。
+- [集成构建及回归](../../../vicebox/runner/build/dot_boxpcxs_handoff_merge_20261209_131644/strict.log) 279/279（14 套，0 跳过）；R18 的 0/1 集成复跑也均通过。生产 DLL `E11F2972E4319C4556AEFA6950BAA3B108717AF53054CFF628F53D54BEBCB245`。本次只合入上述已验收的范围，不纳入原工作区其他未提交改动；没有部署或启动游戏。
+
+
 ### 2026-12-09 第二轮六路清理
 
 - 隔离源码 `cc5a786`，生产 DLL `AC53EB5AD9CC7619B42C564A3201299B57E6AA0B75B2810C85372ED60A89105E`；首次全量的压力事件时延用例超阈值，保留[失败原件](../../../vicebox/runner/build/dot_boxpcxs_cleanup_wave2_20261209_130057/strict-first-pressure-fail.log)，独立复跑通过；未改阈值。[构建](../../../vicebox/runner/build/dot_boxpcxs_cleanup_wave2_20261209_130057/build-first.log)、[严格门禁](../../../vicebox/runner/build/dot_boxpcxs_cleanup_wave2_20261209_130057/strict.log) 279/279（14 个套件，0 跳过）。未启动 Voxel/GTA6，也未部署。

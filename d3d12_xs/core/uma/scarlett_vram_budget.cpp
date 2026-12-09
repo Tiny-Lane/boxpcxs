@@ -498,19 +498,8 @@ HRESULT ScarlettVramBudget::TagStreamedSubHeap(
     return hr;
 }
 
-void ScarlettVramBudget::SetResidencyPriorityOverride(int8_t mode) noexcept
-{
-    const int8_t clamped = (mode < 0) ? static_cast<int8_t>(-1)
-                         : ((mode == 0) ? static_cast<int8_t>(0) : static_cast<int8_t>(1));
-    residencyPriorityOverride_.store(clamped, std::memory_order_release);
-}
-
 bool ScarlettVramBudget::IsResidencyPriorityActive() const noexcept
 {
-    const int8_t ovr = residencyPriorityOverride_.load(std::memory_order_acquire);
-    if (ovr >= 0) {
-        return ovr != 0;
-    }
     return QueryEnvResidencyPriorityEnabled();
 }
 
