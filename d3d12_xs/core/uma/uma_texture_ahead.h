@@ -71,7 +71,7 @@ public:
     struct BatchCompletion {
         UINT64 fenceValue = 0ull;
         HRESULT batchResult = S_OK;
-        std::vector<HRESULT> jobResults;
+        size_t succeededJobs = 0u;
     };
 
     using CompletionCallback = std::function<void(const BatchCompletion&)>;
@@ -126,9 +126,14 @@ private:
     };
 
     struct CompletedItem {
-        UINT64 fenceValue = 0ull;
         CompletionCallback callback;
         BatchCompletion completion;
+    };
+
+    // A collection retires at most one callback for each ring slot.
+    struct CompletedCallbacks {
+        std::array<CompletedItem, kRingSize> items{};
+        size_t count = 0u;
     };
 
     struct RingSlot {
@@ -137,7 +142,7 @@ private:
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retainedResources;
         std::vector<std::shared_ptr<MappedUploadChunk>> retainedChunks;
         CompletionCallback callback;
-        std::vector<HRESULT> jobResults;
+        size_t succeededJobs = 0u;
         UINT64 fenceValue = 0ull;
         bool inFlight = false;
         bool recording = false;
@@ -157,8 +162,8 @@ private:
     void CollectCompletedLocked(
         UINT64 completedFence,
         bool deviceRemoved,
-        std::vector<CompletedItem>& outCallbacks) noexcept;
-    static void DispatchCallbacks(std::vector<CompletedItem>& items) noexcept;
+        CompletedCallbacks& outCallbacks) noexcept;
+    static void DispatchCallbacks(const CompletedCallbacks& callbacks) noexcept;
 
     mutable std::mutex ringMutex_;
     std::condition_variable ringCv_;

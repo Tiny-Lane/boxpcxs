@@ -13,6 +13,7 @@
 
 #include "tests/integration/uma_coherency_common.h"
 #include "tests/rendering/compute_depth_twin_presync_oracle.h"
+#include "tests/submission/uma_copy_completion_oracle.h"
 
 int main(int argc, char** argv)
 {
@@ -27,6 +28,11 @@ int main(int argc, char** argv)
     RegisterUmaJournalAndRangesCases(cases);
     RegisterWriteWatchAndRoGuardCases(cases);
     RegisterGpuOwnershipAndReadbackCases(cases);
+    cases.push_back(CaseSpec{
+        "uma-copy-partial-completion", "submission", "uma-texture", kDepGpu, true, true, false,
+        "Native Copy queue preserves partial batch results and reports each callback once",
+        &pc_compat::tests::RunUmaCopyPartialCompletion});
+
     RegisterRootBindingAndDescriptorsCases(cases);
     RegisterMirrorAndBindlessViewsCases(cases);
     RegisterDepthTwinsAndPsoIndirectCases(cases);

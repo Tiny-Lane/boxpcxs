@@ -1186,7 +1186,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
     size_t claimedIdx = kRingSize;
     ComPtr<ID3D12Device> localDevice;
     for (;;) {
-        std::vector<CompletedItem> readyCallbacks;
+        CompletedCallbacks readyCallbacks{};
         ComPtr<ID3D12Fence> waitFence;
         UINT64 target = UINT64_MAX;
         HRESULT acquireHr = E_PENDING;
@@ -1272,10 +1272,9 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
     slot.retainedChunks.clear();
     std::vector<HRESULT> jobHrs;
     try {
-        jobHrs.assign(jobs.size(), E_FAIL);
         slot.retainedResources.reserve(jobs.size());
         if (outJobResults) {
-            outJobResults->reserve(jobs.size());
+            jobHrs.resize(jobs.size());
         }
     } catch (...) {
         releaseRecordingSlot();
@@ -1295,12 +1294,12 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
     for (size_t j = 0u; j < jobs.size(); ++j) {
         const HRESULT recHr =
             DetileAndRecordSingleCopyJob(*slot.list.Get(), jobs[j], slot.retainedChunks);
-        jobHrs[j] = recHr;
+        if (outJobResults) jobHrs[j] = recHr;
         if (recHr == S_OK) {
             try {
                 slot.retainedResources.emplace_back(jobs[j].destTexture);
             } catch (...) {
-                jobHrs[j] = E_OUTOFMEMORY;
+                if (outJobResults) jobHrs[j] = E_OUTOFMEMORY;
                 continue;
             }
             ++succeeded;
@@ -1354,13 +1353,10 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
         slot.inFlight = true;
         slot.recording = false;
         slot.callback = std::move(completionCallback);
+        slot.succeededJobs = succeeded;
         if (outJobResults) {
-            try {
-                outJobResults->assign(jobHrs.begin(), jobHrs.end());
-            } catch (...) {
-            }
+            *outJobResults = std::move(jobHrs);
         }
-        slot.jobResults = std::move(jobHrs);
         lastSubmittedFence_.store(targetFence, std::memory_order_release);
     }
     ringCv_.notify_all();
@@ -1372,7 +1368,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
 
 size_t UmaTextureAheadUploader::PollCompleted() noexcept
 {
-    std::vector<CompletedItem> readyCallbacks;
+    CompletedCallbacks readyCallbacks{};
     bool anyActive = false;
     {
         std::lock_guard<std::mutex> lock(ringMutex_);
@@ -1389,7 +1385,7 @@ size_t UmaTextureAheadUploader::PollCompleted() noexcept
             }
         }
     }
-    const size_t count = readyCallbacks.size();
+    const size_t count = readyCallbacks.count;
     DispatchCallbacks(readyCallbacks);
     if (count > 0u && !anyActive) {
         static_cast<void>(TrimIdleStaging(kAutoIdleStagingFloorBytes));
@@ -1423,7 +1419,7 @@ void UmaTextureAheadUploader::Shutdown() noexcept
 
     const bool dllShuttingDown = pc_compat::pool_core::IsProcessShuttingDown();
 
-    std::vector<CompletedItem> remaining;
+    CompletedCallbacks remaining{};
     {
         std::unique_lock<std::mutex> lock(ringMutex_);
         if (!dllShuttingDown) {
@@ -1459,7 +1455,7 @@ void UmaTextureAheadUploader::Shutdown() noexcept
             s.retainedResources.clear();
             s.retainedChunks.clear();
             s.callback = {};
-            s.jobResults.clear();
+            s.succeededJobs = 0u;
             s.fenceValue = 0ull;
             s.inFlight = false;
             s.recording = false;
@@ -1478,7 +1474,7 @@ void UmaTextureAheadUploader::Shutdown() noexcept
 void UmaTextureAheadUploader::CollectCompletedLocked(
     UINT64 completedFence,
     bool deviceRemoved,
-    std::vector<CompletedItem>& outCallbacks) noexcept
+    CompletedCallbacks& outCallbacks) noexcept
 {
     if (!deviceRemoved && completedFence > lastCompletedFence_.load(std::memory_order_relaxed)) {
         lastCompletedFence_.store(completedFence, std::memory_order_release);
@@ -1489,42 +1485,35 @@ void UmaTextureAheadUploader::CollectCompletedLocked(
         }
         if (deviceRemoved || s.fenceValue <= completedFence) {
             if (s.callback) {
-                CompletedItem item{};
-                item.fenceValue = s.fenceValue;
-                item.callback = std::move(s.callback);
-                item.completion.fenceValue = s.fenceValue;
-                item.completion.batchResult = deviceRemoved ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
-                item.completion.jobResults = std::move(s.jobResults);
-                try {
-                    outCallbacks.push_back(std::move(item));
-                } catch (...) {
-                }
+                outCallbacks.items[outCallbacks.count++] = CompletedItem{
+                    std::move(s.callback),
+                    BatchCompletion{s.fenceValue, deviceRemoved ? DXGI_ERROR_DEVICE_REMOVED : S_OK,
+                        s.succeededJobs}};
             }
             s.retainedResources.clear();
             s.retainedChunks.clear();
             s.callback = {};
-            s.jobResults.clear();
+            s.succeededJobs = 0u;
             s.fenceValue = 0ull;
             s.inFlight = false;
         }
     }
-    if (outCallbacks.size() > 1u) {
+    if (outCallbacks.count > 1u) {
         std::sort(
-            outCallbacks.begin(), outCallbacks.end(),
+            outCallbacks.items.data(), outCallbacks.items.data() + outCallbacks.count,
             [](const CompletedItem& a, const CompletedItem& b) noexcept {
-                return a.fenceValue < b.fenceValue;
+                return a.completion.fenceValue < b.completion.fenceValue;
             });
     }
 }
 
-void UmaTextureAheadUploader::DispatchCallbacks(std::vector<CompletedItem>& items) noexcept
+void UmaTextureAheadUploader::DispatchCallbacks(const CompletedCallbacks& callbacks) noexcept
 {
-    for (auto& item : items) {
-        if (item.callback) {
-            try {
-                item.callback(item.completion);
-            } catch (...) {
-            }
+    for (size_t i = 0u; i < callbacks.count; ++i) {
+        const auto& item = callbacks.items[i];
+        try {
+            item.callback(item.completion);
+        } catch (...) {
         }
     }
 }
@@ -2427,18 +2416,9 @@ HRESULT TranslatedTrySubmitAsyncTexture(
     const HRESULT submitHr = aheadCopy->SubmitCopyBatch(
         std::span<const UmaTextureAheadUploader::CopyJob>(jobs.data(), jobs.size()),
         [](const UmaTextureAheadUploader::BatchCompletion& comp) noexcept {
-            if (SUCCEEDED(comp.batchResult)) {
-                bool anyOk = false;
-                for (HRESULT hr : comp.jobResults) {
-                    if (hr == S_OK) {
-                        anyOk = true;
-                        break;
-                    }
-                }
-                if (anyOk) {
-                    GlobalUmaMaterialTelemetry().asyncCopyCompleted.fetch_add(
-                        1ull, std::memory_order_relaxed);
-                }
+            if (SUCCEEDED(comp.batchResult) && comp.succeededJobs > 0u) {
+                GlobalUmaMaterialTelemetry().asyncCopyCompleted.fetch_add(
+                    1ull, std::memory_order_relaxed);
             }
         },
         &fenceVal,
