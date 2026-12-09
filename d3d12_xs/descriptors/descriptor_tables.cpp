@@ -7196,6 +7196,51 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                         ? ((startCursor - roFirstSlot) >> 11u)
                         : 0u;
 
+                    // Shared tagged-armed sub-page scan for the fast-list and full-scan
+                    // armed branches: armed PAGE_READONLY page bytes are immutable, so a
+                    // stored rolling hash is reused directly without re-hashing when the
+                    // page tag overlaps wantTag; a page without a stored hash falls back
+                    // to scanSingleAlignedPage4k. Only the fail/def summary and scan
+                    // counters are accumulated here; per-block tag publication, visited
+                    // bits, the RO guard checks and the global-clear/force-dirty full
+                    // scans stay at the callers. Returns false on the same page that
+                    // processAlignedPageSlots/scanSingleAlignedPage4k failed on, without
+                    // folding that page into the summary.
+                    const auto scanTaggedArmedBlock4kPages =
+                        [&](UINT blkFirst4k, uint64_t wantTag, bool& blkHasFail, bool& blkHasDef) noexcept -> bool {
+                        for (UINT sp = 0u; sp < 16u; ++sp) {
+                            const UINT pIdx = blkFirst4k + sp;
+                            const uint64_t prev0 =
+                                rollingHashes[size_t{pIdx} * 2u + 0u].load(std::memory_order_acquire);
+                            const uint64_t prev1 =
+                                rollingHashes[size_t{pIdx} * 2u + 1u].load(std::memory_order_acquire);
+                            const uint64_t tag = prev1 & 3ull;
+                            if ((tag & wantTag) == 0ull) {
+                                ++mirrorPagesScannedLocal;
+                                ++mirrorPagesSkippedLocal;
+                                blkHasFail |= ((tag & 1ull) != 0ull);
+                                blkHasDef |= ((tag & 2ull) != 0ull);
+                                continue;
+                            }
+                            if (prev0 != 0ull && (prev1 & ~3ull) != 0ull) {
+                                ++mirrorPagesScannedLocal;
+                                if (!processAlignedPageSlots(pIdx, prev0, prev1 & ~3ull)) {
+                                    return false;
+                                }
+                                blkHasFail |= curPageHasFailed;
+                                blkHasDef |= curPageHasDeferredPend;
+                            } else {
+                                bool pMut = false, pClean = false, pFail = false, pDef = false;
+                                if (!scanSingleAlignedPage4k(pIdx, false, pMut, pClean, pFail, pDef)) {
+                                    return false;
+                                }
+                                blkHasFail |= pFail;
+                                blkHasDef |= pDef;
+                            }
+                        }
+                        return true;
+                    };
+
                     // O(unarmed + dirty/tagged) fast path: when zero VEH faults overlapped armed
                     // blocks and no global clear happened, skip ALL clean armed 64 KiB blocks in
                     // O(1) -- handling per-block forceDirtyBits, failed-retry armed blocks, and
@@ -7279,39 +7324,8 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                                 (needRetry ? 1ull : 0ull) | (needDef ? 2ull : 0ull);
                             bool blkHasFail = false;
                             bool blkHasDef = false;
-                            for (UINT sp = 0u; sp < 16u; ++sp) {
-                                const UINT pIdx = blkFirst4k + sp;
-                                const uint64_t prev0 =
-                                    rollingHashes[size_t{pIdx} * 2u + 0u].load(std::memory_order_acquire);
-                                const uint64_t prev1 =
-                                    rollingHashes[size_t{pIdx} * 2u + 1u].load(std::memory_order_acquire);
-                                const uint64_t tag = prev1 & 3ull;
-                                if ((tag & wantTag) == 0ull) {
-                                    ++mirrorPagesScannedLocal;
-                                    ++mirrorPagesSkippedLocal;
-                                    blkHasFail |= ((tag & 1ull) != 0ull);
-                                    blkHasDef |= ((tag & 2ull) != 0ull);
-                                    continue;
-                                }
-                                // Armed PAGE_READONLY page bytes are immutable: reuse stored hash
-                                // directly without re-hashing 4 KiB when already hashed.
-                                if (prev0 != 0ull && (prev1 & ~3ull) != 0ull) {
-                                    ++mirrorPagesScannedLocal;
-                                    if (!processAlignedPageSlots(pIdx, prev0, prev1 & ~3ull)) {
-                                        roScanOk = false;
-                                        break;
-                                    }
-                                    blkHasFail |= curPageHasFailed;
-                                    blkHasDef |= curPageHasDeferredPend;
-                                } else {
-                                    bool pMut = false, pClean = false, pFail = false, pDef = false;
-                                    if (!scanSingleAlignedPage4k(pIdx, false, pMut, pClean, pFail, pDef)) {
-                                        roScanOk = false;
-                                        break;
-                                    }
-                                    blkHasFail |= pFail;
-                                    blkHasDef |= pDef;
-                                }
+                            if (!scanTaggedArmedBlock4kPages(blkFirst4k, wantTag, blkHasFail, blkHasDef)) {
+                                roScanOk = false;
                             }
                             const uint8_t newFail = blkHasFail ? 1u : 0u;
                             const uint8_t newDef = blkHasDef ? 1u : 0u;
@@ -7505,37 +7519,8 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                                 if (!globalClearChanged && !forceDirtyBit) {
                                     const uint64_t wantTag =
                                         (needRetry ? 1ull : 0ull) | (needDef ? 2ull : 0ull);
-                                    for (UINT sp = 0u; sp < 16u; ++sp) {
-                                        const UINT pIdx = blkFirst4k + sp;
-                                        const uint64_t prev0 =
-                                            rollingHashes[size_t{pIdx} * 2u + 0u].load(std::memory_order_acquire);
-                                        const uint64_t prev1 =
-                                            rollingHashes[size_t{pIdx} * 2u + 1u].load(std::memory_order_acquire);
-                                        const uint64_t tag = prev1 & 3ull;
-                                        if ((tag & wantTag) == 0ull) {
-                                            ++mirrorPagesScannedLocal;
-                                            ++mirrorPagesSkippedLocal;
-                                            blkHasFail |= ((tag & 1ull) != 0ull);
-                                            blkHasDef |= ((tag & 2ull) != 0ull);
-                                            continue;
-                                        }
-                                        if (prev0 != 0ull && (prev1 & ~3ull) != 0ull) {
-                                            ++mirrorPagesScannedLocal;
-                                            if (!processAlignedPageSlots(pIdx, prev0, prev1 & ~3ull)) {
-                                                roScanOk = false;
-                                                break;
-                                            }
-                                            blkHasFail |= curPageHasFailed;
-                                            blkHasDef |= curPageHasDeferredPend;
-                                        } else {
-                                            bool pMut = false, pClean = false, pFail = false, pDef = false;
-                                            if (!scanSingleAlignedPage4k(pIdx, false, pMut, pClean, pFail, pDef)) {
-                                                roScanOk = false;
-                                                break;
-                                            }
-                                            blkHasFail |= pFail;
-                                            blkHasDef |= pDef;
-                                        }
+                                    if (!scanTaggedArmedBlock4kPages(blkFirst4k, wantTag, blkHasFail, blkHasDef)) {
+                                        roScanOk = false;
                                     }
                                 } else {
                                     for (UINT sp = 0u; sp < 16u; ++sp) {
