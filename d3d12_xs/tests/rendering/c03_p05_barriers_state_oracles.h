@@ -1726,7 +1726,7 @@ inline pc_compat::test_runner::CaseResult RunC03ExternalPassStateClobberRestoreG
         list->textureStates.Lookup(depthTex.Get(), 0u) != D3D12_RESOURCE_STATE_DEPTH_WRITE ||
         list->textureStates.Lookup(depthTex.Get(), 1u) != D3D12_RESOURCE_STATE_COMMON ||
         list->textureStates.IsTracked(outputUav.Get()) ||
-        !pc_compat::GpuWrittenResourceTracker::Instance().IsWritten(outputUav.Get()) ||
+        pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(outputUav.Get()) == 0ull ||
         QueryResourceHostState(*list, statefulInput.Get()).state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
         return CaseResult::Fail("Post-EndExternalPassResources state restoration mismatch");
     }
