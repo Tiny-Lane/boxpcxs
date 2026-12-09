@@ -21,6 +21,7 @@
 #include "../uma/uma_budget_trim.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_sync_shared.h"
+#include "../cmdlist/cmdlist_barriers_state.h"
 #include "../cmdlist/cmdlist_core_internal.h"
 #include "../gpu_pass_profiler.h"
 #if __has_include("../../uma_upload/uma_auxiliary_queue_wait.h")
@@ -37,6 +38,55 @@ using namespace queue_state_detail;
 using namespace queue_sync_detail;
 
 namespace {
+
+struct MappedTextureSourceContext {
+    std::span<ScarlettCommandList* const> lists;
+    D3D12_COMMAND_LIST_TYPE queueType;
+};
+
+bool ResolveMappedTextureSourceState(
+    const void* context, ID3D12Resource* resource, D3D12_RESOURCE_STATES& state) noexcept
+{
+    const auto& source = *static_cast<const MappedTextureSourceContext*>(context);
+    bool managedCommonRest = false;
+    // The snapshot follows the last title list. An earlier transition only proves
+    // the state when every later list is observable and leaves subresource 0 alone.
+    for (auto it = source.lists.rbegin(); it != source.lists.rend(); ++it) {
+        ScarlettCommandList& list = **it;
+        if (list.externalNativeUsedInRecording) {
+            return false;
+        }
+        const auto q = cmdlist_barrier_state::QueryResourceHostState(list, resource, 0u);
+        if (q.fixedHeapState || q.splitTransitionInFlight) {
+            return false;
+        }
+        const auto wroteTexture = [&]() noexcept {
+            return std::find(list.mappedTexReadbackWrites.begin(), list.mappedTexReadbackWrites.end(), resource) !=
+                list.mappedTexReadbackWrites.end();
+        };
+        if (q.trackedStatefulTransition || q.trackedInTextureStates) {
+            state = q.state;
+            if ((resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0u) {
+                // The separate ExecuteCommandLists call follows resource decay.
+                state = D3D12_RESOURCE_STATE_COMMON;
+            } else if (state == D3D12_RESOURCE_STATE_COMMON && !q.managedCommonRest && wroteTexture() &&
+                       !cmdlist_core_detail::HasClearRestoreCommonTag(resource, nullptr)) {
+                // For an unmanaged texture the write may be an implicit destination
+                // copy after the last explicit transition to COMMON in this list.
+                return false;
+            }
+            return cmdlist_core_detail::SanitizeDesktopResourceStates(state, source.queueType) == state;
+        }
+        if (!q.managedCommonRest && wroteTexture()) {
+            // An untracked destination copy can implicitly promote to COPY_DEST.
+            // It invalidates evidence from any earlier list.
+            return false;
+        }
+        managedCommonRest |= q.managedCommonRest;
+    }
+    state = D3D12_RESOURCE_STATE_COMMON;
+    return managedCommonRest;
+}
 
 std::mutex g_presentDescBridgeMutex;
 std::weak_ptr<pc_compat::ScarlettDescriptorBridge> g_presentDescBridge;
@@ -3034,15 +3084,19 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 if (SUCCEEDED(result) && !IsDeviceRemovedObserved() && queueDesktopDevice &&
                     collectMappedTexWrites) {
                     auto& mappedTexHub = pc_compat::MappedTextureReadbackHub::Instance();
+                    const MappedTextureSourceContext stateContext{submittedLists, queueType};
+                    const pc_compat::MappedTextureReadbackHub::SourceStateResolver sourceStates{
+                        &stateContext, &ResolveMappedTextureSourceState};
                     if (mappedTexHub.HasPendingWorkForSubmit(
-                            queueDesktopDevice, mappedTexWrites, /*includeInitialOrEpochWrites=*/true)) {
+                            queueDesktopDevice, mappedTexWrites, /*includeInitialOrEpochWrites=*/true,
+                            sourceStates)) {
                         const HRESULT acqHr = AcquireReadbackCopyList(
                             self, queueDesktopDevice, queueType, mappedTexAfter);
                         if (SUCCEEDED(acqHr)) {
                             UINT recordedCount = 0u;
                             const HRESULT recHr = mappedTexHub.RecordPendingCopies(
                                 *mappedTexAfter.list.Get(), queueDesktopDevice, queueType,
-                                mappedTexWrites, /*includeInitialOrEpochWrites=*/true,
+                                mappedTexWrites, /*includeInitialOrEpochWrites=*/true, sourceStates,
                                 mappedTexAfterKeepAlive, &recordedCount);
                             if (recHr == S_OK && recordedCount > 0u) {
                                 const HRESULT closeHr = mappedTexAfter.list->Close();
@@ -3801,7 +3855,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             completionFenceOut, &readbackOrder.nativeExecuted, prologueCount,
                             [](const void* context, UINT64 fenceValue) noexcept {
                                 (*static_cast<decltype(finishUmaHandoff)*>(context))(fenceValue);
-                            }, &finishUmaHandoff, layouts, admission);
+                            }, &finishUmaHandoff, layouts, admission, decayAfter);
                         if (completionFence != 0ull && hasAsyncCompletionWork &&
                             (!hasAnyAfterSnapshot || SUCCEEDED(result))) {
                             const HRESULT completionResult = self->submission.AttachDeferredCompletion(
@@ -3818,6 +3872,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         ensureCurrentQueueFence();
                     }
                     if (readbackOrder.nativeExecuted) {
+                        if (collectMappedTexWrites) {
+                            pc_compat::MappedTextureReadbackHub::Instance().NoteSubmittedCopies(
+                                queueDesktopDevice, mappedTexWrites, mappedTexAfterKeepAlive.Get());
+                        }
                         const UINT64 reportedFence =
                             completionFence != 0ull ? completionFence : self->submission.LastSignaledValueSnapshot();
                         const UINT64 observedCompleted =

@@ -333,10 +333,12 @@ int RunNativeReadbackStagingCharge()
     CommandListCoreSideState side{};
     ComPtr<ID3D12Resource> pooledReadback, dedicatedReadback;
     UINT64 offset = UINT64_MAX;
-    if (!TryStageUploadQueryResolveReadback(&list, &side, titleTarget.Get(), nativeTarget.Get(),
-            0ull, kSmallBytes, pooledReadback, offset) || !pooledReadback || offset != 0ull ||
-        !TryStageUploadQueryResolveReadback(&list, &side, titleTarget.Get(), nativeTarget.Get(),
-            0ull, kLargeBytes, dedicatedReadback, offset) || !dedicatedReadback || offset != 0ull ||
+    if (!TryStageQueryResolveReadback(&list, &side, titleTarget.Get(), nativeTarget.Get(),
+            0ull, kSmallBytes, QueryResolveReadbackKind::UploadDestination, pooledReadback, offset) ||
+        !pooledReadback || offset != 0ull ||
+        !TryStageQueryResolveReadback(&list, &side, titleTarget.Get(), nativeTarget.Get(),
+            0ull, kLargeBytes, QueryResolveReadbackKind::UploadDestination, dedicatedReadback, offset) ||
+        !dedicatedReadback || offset != 0ull ||
         dedicatedReadback.Get() == pooledReadback.Get() || side.placedBufferReadbacks.size() != 2u) {
         std::puts("[H04b-Readback] staging declined the ordinary request");
         return kTestRcFail;

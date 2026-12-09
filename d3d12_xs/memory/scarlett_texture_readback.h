@@ -284,10 +284,17 @@ public:
 
     void Forget(ID3D12Resource* nativeTexture) noexcept;
 
+    struct SourceStateResolver {
+        const void* context = nullptr;
+        // False means the source cannot be copied at this submission boundary.
+        bool (*resolve)(const void*, ID3D12Resource*, D3D12_RESOURCE_STATES&) noexcept = nullptr;
+    };
+
     [[nodiscard]] bool HasPendingWorkForSubmit(
         ID3D12Device* device,
         std::span<ID3D12Resource* const> batchWrittenTextures,
-        bool includeInitialOrEpochWrites) const noexcept;
+        bool includeInitialOrEpochWrites,
+        SourceStateResolver sourceStates) const noexcept;
 
     HRESULT RecordPendingCopies(
         ID3D12GraphicsCommandList& list,
@@ -295,8 +302,15 @@ public:
         D3D12_COMMAND_LIST_TYPE listType,
         std::span<ID3D12Resource* const> batchWrittenTextures,
         bool includeInitialOrEpochWrites,
+        SourceStateResolver sourceStates,
         Microsoft::WRL::ComPtr<IUnknown>& outKeepAlive,
         UINT* outRecordedCount = nullptr) noexcept;
+
+    // Commit only after the native batch containing the snapshot has been enqueued.
+    void NoteSubmittedCopies(
+        ID3D12Device* device,
+        std::span<ID3D12Resource* const> batchWrittenTextures,
+        IUnknown* recordedCopies) noexcept;
 
     [[nodiscard]] MappedTextureReadbackStats SnapshotStats() const noexcept;
 

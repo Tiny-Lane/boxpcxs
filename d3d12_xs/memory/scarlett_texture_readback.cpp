@@ -2694,9 +2694,18 @@ struct MappedTexReadbackEntry {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT64 lastCopiedWriteEpoch = 0ull;
     UINT64 lastCopiedUnknownUavEpoch = 0ull;
+    UINT64 deferredWriteEpoch = 0ull;
+    UINT64 lastCopiedDeferredWriteEpoch = 0ull;
     bool isUavTarget = false;
     bool needsInitialCopy = true;
     bool forgotten = false;
+
+    [[nodiscard]] bool NeedsCopy(UINT64 writeEpoch, UINT64 unknownUavEpoch) const noexcept
+    {
+        return needsInitialCopy || deferredWriteEpoch != lastCopiedDeferredWriteEpoch ||
+            writeEpoch != lastCopiedWriteEpoch ||
+            (isUavTarget && unknownUavEpoch != lastCopiedUnknownUavEpoch);
+    }
 
     ~MappedTexReadbackEntry() noexcept
     {
@@ -2713,8 +2722,16 @@ struct MappedTexReadbackEntry {
 
 class MappedTextureReadbackKeepAlive final : public IUnknown {
 public:
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> sources;
-    std::vector<std::shared_ptr<MappedTexReadbackEntry>> entries;
+    struct Copy {
+        Microsoft::WRL::ComPtr<ID3D12Resource> source;
+        std::shared_ptr<MappedTexReadbackEntry> entry;
+        D3D12_RESOURCE_STATES sourceState = D3D12_RESOURCE_STATE_COMMON;
+        UINT64 writeEpoch = 0ull;
+        UINT64 deferredWriteEpoch = 0ull;
+    };
+
+    std::vector<Copy> copies;
+    UINT64 unknownUavEpoch = 0ull;
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) noexcept override
     {
@@ -3245,21 +3262,26 @@ void MappedTextureReadbackHub::Forget(ID3D12Resource* nativeTexture) noexcept
 bool MappedTextureReadbackHub::HasPendingWorkForSubmit(
     ID3D12Device* device,
     std::span<ID3D12Resource* const> batchWrittenTextures,
-    bool includeInitialOrEpochWrites) const noexcept
+    bool includeInitialOrEpochWrites,
+    SourceStateResolver sourceStates) const noexcept
 {
-    if (!device || !HasEnrolledTextures()) {
+    if (!device || !HasEnrolledTextures() || !sourceStates.resolve) {
         return false;
     }
     const auto& st = State();
     const auto& tracker = GpuWrittenResourceTracker::Instance();
     bool hasWork = false;
     AcquireSRWLockShared(&st.lock);
+    const auto canCopy = [&sourceStates](ID3D12Resource* native) noexcept {
+        D3D12_RESOURCE_STATES state{};
+        return sourceStates.resolve(sourceStates.context, native, state);
+    };
     if (!batchWrittenTextures.empty()) {
         for (ID3D12Resource* tex : batchWrittenTextures) {
             if (!tex) continue;
             const auto it = st.entries.find(tex);
             if (it != st.entries.end() && it->second && !it->second->forgotten &&
-                it->second->deviceRaw == device) {
+                it->second->deviceRaw == device && canCopy(tex)) {
                 hasWork = true;
                 break;
             }
@@ -3270,9 +3292,8 @@ bool MappedTextureReadbackHub::HasPendingWorkForSubmit(
         for (const auto& kv : st.entries) {
             const auto& e = kv.second;
             if (!e || e->forgotten || e->deviceRaw != device) continue;
-            if (e->needsInitialCopy ||
-                tracker.QueryWriteEpoch(e->nativeRaw) != e->lastCopiedWriteEpoch ||
-                (e->isUavTarget && curUnknownUavEpoch != e->lastCopiedUnknownUavEpoch)) {
+            if (e->NeedsCopy(tracker.QueryWriteEpoch(e->nativeRaw), curUnknownUavEpoch) &&
+                canCopy(e->nativeRaw)) {
                 hasWork = true;
                 break;
             }
@@ -3288,6 +3309,7 @@ HRESULT MappedTextureReadbackHub::RecordPendingCopies(
     D3D12_COMMAND_LIST_TYPE listType,
     std::span<ID3D12Resource* const> batchWrittenTextures,
     bool includeInitialOrEpochWrites,
+    SourceStateResolver sourceStates,
     Microsoft::WRL::ComPtr<IUnknown>& outKeepAlive,
     UINT* outRecordedCount) noexcept
 {
@@ -3295,7 +3317,7 @@ HRESULT MappedTextureReadbackHub::RecordPendingCopies(
     if (outRecordedCount) {
         *outRecordedCount = 0u;
     }
-    if (!device || !HasEnrolledTextures()) {
+    if (!device || !HasEnrolledTextures() || !sourceStates.resolve) {
         return S_FALSE;
     }
 
@@ -3307,25 +3329,24 @@ HRESULT MappedTextureReadbackHub::RecordPendingCopies(
 
     auto& st = State();
     const auto& tracker = GpuWrittenResourceTracker::Instance();
-    const UINT64 curUnknownUavEpoch = UnknownTextureUavWriteEpoch();
+    keepAlive->unknownUavEpoch = UnknownTextureUavWriteEpoch();
     HRESULT hr = S_OK;
-    AcquireSRWLockExclusive(&st.lock);
+    AcquireSRWLockShared(&st.lock);
     try {
         const auto addEntryLocked = [&](const std::shared_ptr<MappedTexReadbackEntry>& e, UINT64 curEpoch) {
             if (!e || e->forgotten || e->deviceRaw != device || !e->nativeRaw || !e->readbackBuffer) {
                 return;
             }
-            for (const auto& existing : keepAlive->entries) {
-                if (existing.get() == e.get()) {
+            for (const auto& existing : keepAlive->copies) {
+                if (existing.entry.get() == e.get()) {
                     return;
                 }
             }
-            Microsoft::WRL::ComPtr<ID3D12Resource> strongSrc = e->nativeRaw;
-            keepAlive->sources.push_back(std::move(strongSrc));
-            keepAlive->entries.push_back(e);
-            e->needsInitialCopy = false;
-            e->lastCopiedWriteEpoch = curEpoch;
-            e->lastCopiedUnknownUavEpoch = curUnknownUavEpoch;
+            D3D12_RESOURCE_STATES sourceState{};
+            if (!sourceStates.resolve(sourceStates.context, e->nativeRaw, sourceState)) {
+                return;
+            }
+            keepAlive->copies.push_back({e->nativeRaw, e, sourceState, curEpoch, e->deferredWriteEpoch});
         };
 
         for (ID3D12Resource* tex : batchWrittenTextures) {
@@ -3341,9 +3362,7 @@ HRESULT MappedTextureReadbackHub::RecordPendingCopies(
                 const auto& e = kv.second;
                 if (!e || e->forgotten || e->deviceRaw != device) continue;
                 const UINT64 curEpoch = tracker.QueryWriteEpoch(e->nativeRaw);
-                if (e->needsInitialCopy ||
-                    curEpoch != e->lastCopiedWriteEpoch ||
-                    (e->isUavTarget && curUnknownUavEpoch != e->lastCopiedUnknownUavEpoch)) {
+                if (e->NeedsCopy(curEpoch, keepAlive->unknownUavEpoch)) {
                     addEntryLocked(e, curEpoch);
                 }
             }
@@ -3351,12 +3370,12 @@ HRESULT MappedTextureReadbackHub::RecordPendingCopies(
     } catch (...) {
         hr = E_OUTOFMEMORY;
     }
-    ReleaseSRWLockExclusive(&st.lock);
+    ReleaseSRWLockShared(&st.lock);
 
     if (FAILED(hr)) {
         return hr;
     }
-    const size_t count = keepAlive->entries.size();
+    const size_t count = keepAlive->copies.size();
     if (count == 0u) {
         return S_FALSE;
     }
@@ -3373,30 +3392,26 @@ HRESULT MappedTextureReadbackHub::RecordPendingCopies(
             uav.UAV.pResource = nullptr;
             preBarriers.push_back(uav);
         }
-        for (size_t i = 0u; i < count; ++i) {
-            ID3D12Resource* const src = keepAlive->sources[i].Get();
+        for (const auto& copy : keepAlive->copies) {
+            // A read-state combination can already include COPY_SOURCE.
+            if ((copy.sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0u) {
+                continue;
+            }
             D3D12_RESOURCE_BARRIER toCopy{};
             toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             toCopy.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            toCopy.Transition.pResource = src;
+            toCopy.Transition.pResource = copy.source.Get();
             toCopy.Transition.Subresource = 0u;
-            toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            toCopy.Transition.StateBefore = copy.sourceState;
             toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
             preBarriers.push_back(toCopy);
 
-            D3D12_RESOURCE_BARRIER toCommon = toCopy;
-            toCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            toCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-            postBarriers.push_back(toCommon);
+            D3D12_RESOURCE_BARRIER restore = toCopy;
+            restore.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            restore.Transition.StateAfter = copy.sourceState;
+            postBarriers.push_back(restore);
         }
     } catch (...) {
-        AcquireSRWLockExclusive(&st.lock);
-        for (const auto& e : keepAlive->entries) {
-            if (e && !e->forgotten) {
-                e->needsInitialCopy = true;
-            }
-        }
-        ReleaseSRWLockExclusive(&st.lock);
         return E_OUTOFMEMORY;
     }
 
@@ -3404,15 +3419,15 @@ HRESULT MappedTextureReadbackHub::RecordPendingCopies(
         list.ResourceBarrier(static_cast<UINT>(preBarriers.size()), preBarriers.data());
     }
     UINT64 batchCopiedBytes = 0ull;
-    for (size_t i = 0u; i < count; ++i) {
-        const auto& e = keepAlive->entries[i];
+    for (const auto& copy : keepAlive->copies) {
+        const auto& e = copy.entry;
         D3D12_TEXTURE_COPY_LOCATION dstLoc{};
         dstLoc.pResource = e->readbackBuffer.Get();
         dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         dstLoc.PlacedFootprint = e->footprint;
 
         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-        srcLoc.pResource = keepAlive->sources[i].Get();
+        srcLoc.pResource = copy.source.Get();
         srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         srcLoc.SubresourceIndex = 0u;
 
@@ -3430,6 +3445,44 @@ HRESULT MappedTextureReadbackHub::RecordPendingCopies(
         *outRecordedCount = static_cast<UINT>(count);
     }
     return S_OK;
+}
+
+void MappedTextureReadbackHub::NoteSubmittedCopies(
+    ID3D12Device* device,
+    std::span<ID3D12Resource* const> batchWrittenTextures,
+    IUnknown* recordedCopies) noexcept
+{
+    if (!recordedCopies && batchWrittenTextures.empty()) {
+        return;
+    }
+    auto* const recorded = static_cast<MappedTextureReadbackKeepAlive*>(recordedCopies);
+    auto& st = State();
+    AcquireSRWLockExclusive(&st.lock);
+    for (ID3D12Resource* tex : batchWrittenTextures) {
+        const auto it = st.entries.find(tex);
+        if (it == st.entries.end() || !it->second || it->second->forgotten ||
+            it->second->deviceRaw != device) {
+            continue;
+        }
+        const auto& entry = it->second;
+        const bool copied = recorded && std::any_of(recorded->copies.begin(), recorded->copies.end(),
+            [&entry](const auto& copy) noexcept { return copy.entry.get() == entry.get(); });
+        if (!copied) {
+            // Batch-only writes may have no tracker epoch, so retain a pending version.
+            ++entry->deferredWriteEpoch;
+        }
+    }
+    if (recorded) {
+        for (const auto& copy : recorded->copies) {
+            auto& e = *copy.entry;
+            if (e.forgotten) continue;
+            e.needsInitialCopy = false;
+            e.lastCopiedWriteEpoch = (std::max)(e.lastCopiedWriteEpoch, copy.writeEpoch);
+            e.lastCopiedUnknownUavEpoch = (std::max)(e.lastCopiedUnknownUavEpoch, recorded->unknownUavEpoch);
+            e.lastCopiedDeferredWriteEpoch = (std::max)(e.lastCopiedDeferredWriteEpoch, copy.deferredWriteEpoch);
+        }
+    }
+    ReleaseSRWLockExclusive(&st.lock);
 }
 
 MappedTextureReadbackStats MappedTextureReadbackHub::SnapshotStats() const noexcept

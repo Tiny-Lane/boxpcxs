@@ -5043,14 +5043,16 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
     toCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
     list->ResourceBarrier(1u, &toCommon);
 
-    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true));
+    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true, kReadbackCommonSource));
     ComPtr<IUnknown> keepAlive1;
     UINT recCount1 = 0u;
     CHECK(hub.RecordPendingCopies(
-        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, keepAlive1, &recCount1) == S_OK);
+        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true,
+        kReadbackCommonSource, keepAlive1, &recCount1) == S_OK);
     CHECK(recCount1 == 1u && keepAlive1 != nullptr);
     CHECK(SUCCEEDED(list->Close()));
     CHECK(execAndWait());
+    hub.NoteSubmittedCopies(&device, {}, keepAlive1.Get());
 
     void* mappedPtr2 = nullptr;
     CHECK(SUCCEEDED(proxy->Map(0u, nullptr, &mappedPtr2)));
@@ -5074,7 +5076,7 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
     proxy->Unmap(1u, nullptr);
 
     // Idle submit with no writes must be a no-op.
-    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true));
+    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true, kReadbackCommonSource));
 
     // Clear #2 on GPU tracked via NoteCandidateWrite + RecordPendingCopies (persists past Unmap).
     CHECK(SUCCEEDED(alloc->Reset()));
@@ -5088,15 +5090,17 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
     MappedTextureReadbackHub::NoteCandidateWrite(batchWrites, tex.Get());
     MappedTextureReadbackHub::NoteCandidateWrite(batchWrites, tex.Get()); // deduplicates
     CHECK(batchWrites.size() == 1u);
-    CHECK(hub.HasPendingWorkForSubmit(&device, batchWrites, false));
+    CHECK(hub.HasPendingWorkForSubmit(&device, batchWrites, false, kReadbackCommonSource));
 
     ComPtr<IUnknown> keepAlive2;
     UINT recCount2 = 0u;
     CHECK(hub.RecordPendingCopies(
-        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, batchWrites, false, keepAlive2, &recCount2) == S_OK);
+        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, batchWrites, false,
+        kReadbackCommonSource, keepAlive2, &recCount2) == S_OK);
     CHECK(recCount2 == 1u && keepAlive2 != nullptr);
     CHECK(SUCCEEDED(list->Close()));
     CHECK(execAndWait());
+    hub.NoteSubmittedCopies(&device, batchWrites, keepAlive2.Get());
 
     // Persistent mapping reflects GPU Clear #2 immediately without calling Map() again.
     for (UINT x = 0u; x < 5u; ++x) {
@@ -5145,10 +5149,12 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
     ComPtr<IUnknown> tlKeepAlive;
     UINT tlRecCount = 0u;
     CHECK(hub.RecordPendingCopies(
-        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, tlKeepAlive, &tlRecCount) == S_OK);
+        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true,
+        kReadbackCommonSource, tlKeepAlive, &tlRecCount) == S_OK);
     CHECK(tlRecCount == 1u && tlKeepAlive != nullptr);
     CHECK(SUCCEEDED(list->Close()));
     CHECK(execAndWait());
+    hub.NoteSubmittedCopies(&device, {}, tlKeepAlive.Get());
 
     void* tlPtr2 = nullptr;
     CHECK(SUCCEEDED(tlProxy->Map(0u, nullptr, &tlPtr2)));
@@ -5191,7 +5197,7 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
     cpuProxy.Reset();
     cpuTex.Reset();
 
-    // Test D: TEXTURE3D UAV target enrolls and records async readback cleanly.
+    // Test D: a non-simultaneous TEXTURE3D stays in explicit UAV state across submissions.
     D3D12_RESOURCE_DESC tex3dDesc{};
     tex3dDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     tex3dDesc.Width = 4ull;
@@ -5217,15 +5223,85 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
     CHECK(ptr3d != nullptr && ptr3d != static_cast<char*>(titleMem) + 12288u);
     CHECK(hub.IsEnrolledFast(tex3d.Get()));
     tex3dProxy->Unmap(0u, nullptr);
+
+    D3D12_DESCRIPTOR_HEAP_DESC uavHeapDesc{};
+    uavHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    uavHeapDesc.NumDescriptors = 1u;
+    ComPtr<ID3D12DescriptorHeap> cpuUavHeap, gpuUavHeap;
+    CHECK(SUCCEEDED(device.CreateDescriptorHeap(&uavHeapDesc, IID_PPV_ARGS(cpuUavHeap.GetAddressOf()))));
+    uavHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    CHECK(SUCCEEDED(device.CreateDescriptorHeap(&uavHeapDesc, IID_PPV_ARGS(gpuUavHeap.GetAddressOf()))));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+    uavDesc.Format = tex3dDesc.Format;
+    uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+    uavDesc.Texture3D.WSize = tex3dDesc.DepthOrArraySize;
+    const auto cpuUav = cpuUavHeap->GetCPUDescriptorHandleForHeapStart();
+    device.CreateUnorderedAccessView(tex3d.Get(), nullptr, &uavDesc, cpuUav);
+    device.CopyDescriptorsSimple(1u, gpuUavHeap->GetCPUDescriptorHandleForHeapStart(), cpuUav, uavHeapDesc.Type);
+    const auto clear3d = [&](UINT value) {
+        ID3D12DescriptorHeap* const heaps[]{gpuUavHeap.Get()};
+        const UINT color[]{value, 0u, 0u, 0u};
+        list->SetDescriptorHeaps(1u, heaps);
+        list->ClearUnorderedAccessViewUint(gpuUavHeap->GetGPUDescriptorHandleForHeapStart(),
+            cpuUav, tex3d.Get(), color, 0u, nullptr);
+    };
+
+    CHECK(SUCCEEDED(alloc->Reset()));
+    CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
+    D3D12_RESOURCE_BARRIER toUav{};
+    toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toUav.Transition = {tex3d.Get(), 0u, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    list->ResourceBarrier(1u, &toUav);
+    clear3d(0x12345678u);
+    CHECK(SUCCEEDED(list->Close()));
+    CHECK(execAndWait());
+
+    const MappedTextureReadbackHub::SourceStateResolver source3d{
+        tex3d.Get(),
+        [](const void* expected, ID3D12Resource* resource, D3D12_RESOURCE_STATES& state) noexcept {
+            state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            return resource == expected;
+        }};
+    constexpr MappedTextureReadbackHub::SourceStateResolver unprovenSource{
+        nullptr, [](const void*, ID3D12Resource*, D3D12_RESOURCE_STATES&) noexcept { return false; }};
     CHECK(SUCCEEDED(alloc->Reset()));
     CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
     ComPtr<IUnknown> keepAlive3d;
     UINT recCount3d = 0u;
+    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true, unprovenSource));
     CHECK(hub.RecordPendingCopies(
-        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, keepAlive3d, &recCount3d) == S_OK);
+        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true,
+        unprovenSource, keepAlive3d, &recCount3d) == S_FALSE);
+    CHECK(recCount3d == 0u && keepAlive3d == nullptr);
+    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true, source3d));
+    CHECK(hub.RecordPendingCopies(
+        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true,
+        source3d, keepAlive3d, &recCount3d) == S_OK);
+    CHECK(recCount3d == 1u && keepAlive3d != nullptr);
+    // The snapshot must restore UAV so the subsequent clear needs no transition.
+    clear3d(0x9ABCDEF0u);
+    CHECK(SUCCEEDED(list->Close()));
+    CHECK(execAndWait());
+    const auto* texels3d = static_cast<const UINT*>(ptr3d);
+    CHECK(texels3d[0] == 0x12345678u);
+    hub.NoteSubmittedCopies(&device, {}, keepAlive3d.Get());
+
+    // A batch-only write whose snapshot was deferred remains pending for a later submit.
+    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true, source3d));
+    ID3D12Resource* const writes3d[]{tex3d.Get()};
+    CHECK(!hub.HasPendingWorkForSubmit(&device, writes3d, true, unprovenSource));
+    hub.NoteSubmittedCopies(&device, writes3d, nullptr);
+    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true, source3d));
+    CHECK(SUCCEEDED(alloc->Reset()));
+    CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
+    CHECK(hub.RecordPendingCopies(
+        *list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true,
+        source3d, keepAlive3d, &recCount3d) == S_OK);
     CHECK(recCount3d == 1u && keepAlive3d != nullptr);
     CHECK(SUCCEEDED(list->Close()));
     CHECK(execAndWait());
+    hub.NoteSubmittedCopies(&device, {}, keepAlive3d.Get());
+    CHECK(texels3d[0] == 0x9ABCDEF0u && SUCCEEDED(device.GetDeviceRemovedReason()));
 
     // Test E: Release proxies while keepAlives are still held -> Forget unregisters cleanly with zero UAF.
     ID3D12Resource* const rawTexA = tex.Get();
@@ -6861,28 +6937,45 @@ bool RunLinearOnly3dUavReadbackOracle(ID3D12Device& device)
     void* mapped3d = hub.AcquireMappedPtr(tex3d.Get(), scarlettLinear3d, 0u, nullptr, false);
     CHECK(mapped3d != nullptr && hub.IsEnrolledFast(tex3d.Get()));
 
+    Queue queue;
+    CHECK(queue.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT));
     ComPtr<ID3D12CommandAllocator> alloc;
     ComPtr<ID3D12GraphicsCommandList> list;
     CHECK(SUCCEEDED(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
     CHECK(SUCCEEDED(device.CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
+    const auto submitCopy = [&](IUnknown* keepAlive) -> bool {
+        CHECK(SUCCEEDED(list->Close()));
+        ID3D12CommandList* const lists[]{list.Get()};
+        IUnknown* const retained[]{keepAlive};
+        UINT64 fence = 0ull;
+        CHECK(SUCCEEDED(queue.submission->Execute(1u, lists, &fence, retained)));
+        hub.NoteSubmittedCopies(&device, {}, keepAlive);
+        return SUCCEEDED(queue.submission->Wait(fence));
+    };
 
     // Initial enrollment copy drains needsInitialCopy.
-    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true));
+    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true, kReadbackCommonSource));
     ComPtr<IUnknown> ka0;
     UINT rec0 = 0u;
-    CHECK(hub.RecordPendingCopies(*list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, ka0, &rec0) == S_OK);
+    CHECK(hub.RecordPendingCopies(*list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true,
+        kReadbackCommonSource, ka0, &rec0) == S_OK);
     CHECK(rec0 >= 1u);
-    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true));
+    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true, kReadbackCommonSource));
+    CHECK(submitCopy(ka0.Get()));
+    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true, kReadbackCommonSource));
 
     // Bindless texture UAV write notification (no explicit batchWrittenTextures) MUST schedule copy.
     srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkAllActiveSourcesWritten();
-    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true));
+    CHECK(hub.HasPendingWorkForSubmit(&device, {}, true, kReadbackCommonSource));
+    CHECK(SUCCEEDED(alloc->Reset()));
+    CHECK(SUCCEEDED(list->Reset(alloc.Get(), nullptr)));
     ComPtr<IUnknown> ka1;
     UINT rec1 = 0u;
-    CHECK(hub.RecordPendingCopies(*list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true, ka1, &rec1) == S_OK);
+    CHECK(hub.RecordPendingCopies(*list.Get(), &device, D3D12_COMMAND_LIST_TYPE_DIRECT, {}, true,
+        kReadbackCommonSource, ka1, &rec1) == S_OK);
     CHECK(rec1 >= 1u);
-    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true));
-    CHECK(SUCCEEDED(list->Close()));
+    CHECK(submitCopy(ka1.Get()));
+    CHECK(!hub.HasPendingWorkForSubmit(&device, {}, true, kReadbackCommonSource));
 
     std::puts("PASS: linear-only 3D UAV readback hub enrollment & bindless re-copy verified");
     return true;

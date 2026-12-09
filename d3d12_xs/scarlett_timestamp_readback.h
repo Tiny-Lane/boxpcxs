@@ -165,7 +165,8 @@ public:
                                     void (*beforePublicationWait)(const void*, UINT64) noexcept = nullptr,
                                     const void* publicationWaitContext = nullptr,
                                     std::span<const std::shared_ptr<XMemCompatPhysicalLayoutLease>> physicalLayouts = {},
-                                    SubmissionLayoutAdmission admission = {});
+                                    SubmissionLayoutAdmission admission = {},
+                                    std::span<const uint8_t> listNeedsDecayAfter = {});
 
 private:
     static constexpr UINT kQueriesPerChunk = 64;
