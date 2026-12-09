@@ -1603,7 +1603,11 @@ public:
         if (fullReset) {
             if (dev) {
                 if (const auto cq = pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(dev)) {
-                    static_cast<void>(cq->FlushAndWaitCpu());
+                    // A failed CPU wait means uploads may still be in flight;
+                    // skip the force trim until a later pass can wait cleanly.
+                    if (FAILED(cq->FlushAndWaitCpu())) {
+                        return releasedBytes;
+                    }
                     cq->PollAndFlushPending(/*trimIdleRing=*/true, /*forceTrimRing=*/true);
                 }
                 releasedBytes += pc_compat::memory::CardBufferHeapPool::Instance().TrimEmptyHeaps(dev, 0u);
@@ -3890,10 +3894,13 @@ private:
         }
         ReleaseDroppedSlabs(dropped);
         if (prevDevice && prevDevice != device) {
+            bool waitOk = true;
             if (const auto cq = pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(prevDevice)) {
-                static_cast<void>(cq->FlushAndWaitCpu());
+                waitOk = SUCCEEDED(cq->FlushAndWaitCpu());
             }
-            static_cast<void>(pc_compat::memory::CardBufferHeapPool::Instance().TrimEmptyHeaps(prevDevice, 0u));
+            if (waitOk) {
+                static_cast<void>(pc_compat::memory::CardBufferHeapPool::Instance().TrimEmptyHeaps(prevDevice, 0u));
+            }
         }
     }
 
