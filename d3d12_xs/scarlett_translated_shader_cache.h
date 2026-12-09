@@ -1378,6 +1378,28 @@ inline void FormatHostPsoCacheKey(wchar_t (&out)[96], wchar_t tag,
 
 // Synthesizes the SM 6.6 bindless Desktop root signature matching one or more
 // translated shader stages (CS alone, or VS + optional PS).
+// Bumped when a release must pass over persisted sampler-order digests without
+// touching serialized root-signature bytes; old _ss keys simply miss once.
+inline constexpr uint32_t kStaticSamplerOrderGeneration = 1u;
+
+inline uint64_t ComputeStaticSamplerOrderDigest(
+    std::span<const D3D12_STATIC_SAMPLER_DESC> samplers,
+    std::span<const uint32_t> places) noexcept
+{
+    uint64_t digest = pc_compat::hash::kFnv1a64OffsetBasis;
+    static constexpr char kDomain[] = "PCPL-PRIMED-SAMPLER-ORDER-V1";
+    digest = pc_compat::hash::Fnv1a64Update(digest, kDomain, sizeof(kDomain) - 1u);
+    digest = pc_compat::hash::Fnv1a64Update(
+        digest, &kStaticSamplerOrderGeneration, sizeof(kStaticSamplerOrderGeneration));
+    for (size_t i = 0u; i < samplers.size(); ++i) {
+        const auto words = EncodeStaticSamplerWords(samplers[i]);
+        digest = pc_compat::hash::Fnv1a64Update(digest, words.data(), sizeof(words));
+        const uint32_t place = i < places.size() ? places[i] : 0u;
+        digest = pc_compat::hash::Fnv1a64Update(digest, &place, sizeof(place));
+    }
+    return digest;
+}
+
 inline HRESULT SynthesizeTranslatedRootSignatureWithStrides(
     ID3D12Device* device,
     std::span<const StageSynthesisInput> stages,
@@ -1614,16 +1636,7 @@ try
             *outAllStaticSamplersPrimed = primed;
         }
         if (primed && outStaticSamplerOrderDigest) {
-            uint64_t digest = pc_compat::hash::kFnv1a64OffsetBasis;
-            static constexpr char kDomain[] = "PCPL-PRIMED-SAMPLER-ORDER-V1";
-            digest = pc_compat::hash::Fnv1a64Update(digest, kDomain, sizeof(kDomain) - 1u);
-            for (size_t i = 0u; i < samplers.size(); ++i) {
-                const auto words = EncodeStaticSamplerWords(samplers[i]);
-                digest = pc_compat::hash::Fnv1a64Update(digest, words.data(), sizeof(words));
-                const uint32_t place = i < places.size() ? places[i] : 0u;
-                digest = pc_compat::hash::Fnv1a64Update(digest, &place, sizeof(place));
-            }
-            *outStaticSamplerOrderDigest = digest;
+            *outStaticSamplerOrderDigest = ComputeStaticSamplerOrderDigest(samplers, places);
         }
     }
 

@@ -184,6 +184,34 @@ bool CheckStaticSamplerAndKeyDeterminism(ID3D12Device* device)
         return false;
     }
 
+    // Order digest mixes the generation marker and the primed place: the same
+    // sampler at a different place yields a different digest, and the digest
+    // equals the manual domain+generation+words+place replication (not legacy).
+    {
+        const std::array<D3D12_STATIC_SAMPLER_DESC, 1> oneSampler = {sNeg};
+        const std::array<uint32_t, 1> place0 = {0u};
+        const std::array<uint32_t, 1> place1 = {1u};
+        const uint64_t digest0 = ComputeStaticSamplerOrderDigest(oneSampler, place0);
+        const uint64_t digest1 = ComputeStaticSamplerOrderDigest(oneSampler, place1);
+        uint64_t manual = pc_compat::hash::kFnv1a64OffsetBasis;
+        static constexpr char kDomain[] = "PCPL-PRIMED-SAMPLER-ORDER-V1";
+        manual = pc_compat::hash::Fnv1a64Update(manual, kDomain, sizeof(kDomain) - 1u);
+        manual = pc_compat::hash::Fnv1a64Update(
+            manual, &kStaticSamplerOrderGeneration, sizeof(kStaticSamplerOrderGeneration));
+        const auto words = EncodeStaticSamplerWords(sNeg);
+        manual = pc_compat::hash::Fnv1a64Update(manual, words.data(), sizeof(words));
+        const uint32_t p0 = 0u;
+        manual = pc_compat::hash::Fnv1a64Update(manual, &p0, sizeof(p0));
+        uint64_t legacy = pc_compat::hash::kFnv1a64OffsetBasis;
+        legacy = pc_compat::hash::Fnv1a64Update(legacy, kDomain, sizeof(kDomain) - 1u);
+        legacy = pc_compat::hash::Fnv1a64Update(legacy, words.data(), sizeof(words));
+        legacy = pc_compat::hash::Fnv1a64Update(legacy, &p0, sizeof(p0));
+        if (digest0 == digest1 || digest0 != manual || digest0 == legacy) {
+            std::fprintf(stderr, "FAIL: static sampler order digest generation/place mixing mismatch\n");
+            return false;
+        }
+    }
+
     // Verify unified key generation for deterministic vs root-scoped static-sampler keys.
     std::array<uint8_t, 32> id{};
     id[0] = 0xABu;
@@ -284,6 +312,22 @@ bool CheckRootSigInternAndPlanReuse(ID3D12Device* device)
         !rsDiff || hitDiff || rsDiff.Get() == rs1.Get()) {
         std::fprintf(stderr, "FAIL: distinct RootSignature falsely collided in intern cache\n");
         return false;
+    }
+
+    // Primed sampler places are not part of root-signature bytes or the intern
+    // key: re-recording primed order must not change intern hits.
+    {
+        const std::array<StaticSamplerWords, 2> reordered = {
+            EncodeStaticSamplerWords(samplerB), EncodeStaticSamplerWords(samplerA)};
+        RecordPrimedStaticSamplersForDevice(device, reordered);
+        ComPtr<ID3D12RootSignature> rsReordered;
+        std::shared_ptr<const std::vector<uint8_t>> blobReordered;
+        bool hitReordered = false;
+        if (FAILED(InternTranslatedRootSignature(device, descA, rsReordered, blobReordered, &hitReordered)) ||
+            !rsReordered || !hitReordered || rsReordered.Get() != rs1.Get()) {
+            std::fprintf(stderr, "FAIL: primed sampler reordering changed root signature intern hit\n");
+            return false;
+        }
     }
 
     // Verify Compute Binding Plan reuse cache.
