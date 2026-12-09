@@ -183,9 +183,21 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 1. 沿[已核对的原生 shader/槽身份](../../../vicebox/runner/build/dot_off_dark_evidence_20261208_232916/native-sampling-handoff.json)绑定实际 A/B（亮度直方图合成与 `PS_CalculateExposure`，现有 PCSH 不重译）。在同一室内连续明/暗 Present 取 HDR 输入、对应产出及 Off 前后与 P0/P1/P2；对实际写入资源记 token、backing/mapping 代次、写入 list/queue/fence。若 producer 输出或读取的槽先不同，查历史、局部光照输出及绑定；宿主 Off 输入正常而输出交替则独立追该路径。
 2. 对两个真实 1×1 目标记录写入来源（已知资源写与全局未分类写的区别）、真实 Copy 完成 fence、CPU Map 当时 completed fence 与精确 RGBA bits；若 GPU 写入在预期而已完成的同槽值没有交付，才沿 readback 追旧值。保持原来的非阻塞 Map，不加同步等待或全局采集。只在 FSR Off 验证本问题，不从一次局部光照采样判定整个 GI 或曝光已正确。
 
+### 2026-12-09 09:25–09:31（北京时间）：已提交版本室内 Off 实测及 Windows 141
+
+[构建输入](../../../vicebox/runner/build/dot_main_475f143_indoor_dred_20261209_0122/build-input.json)为干净 `475f143`，不含待提交源码；[实际进程模块](../../../vicebox/runner/build/dot_main_475f143_indoor_dred_20261209_0122/live-loaded-exact.json)确认 D3D12 `24A3C47A…`、GameInput `C8C43E01…`，按旧室内路线复用已校验的 13 个存档、暖种子与原 PCSH 包。XSS、FSR 锁 Off、`game_hook=0`；SDK/fallback dispatch 0，Off 旁路 228。DRED 在设备创建时开启并由[实机标志](../../../vicebox/runner/build/dot_main_475f143_indoor_dred_20261209_0122/live-dred-active.txt)确认为 `1/1/1`，SyncDiag=0。新版 DLL、GameInput 和诊断钩子同时不同，不作性能 A/B。
+
+**灯闪仍在，定位到最终平面合成之前。** [原生 GPU 平面样本](../../../vicebox/runner/build/dot_main_475f143_indoor_dred_20261209_0122/probes-and-frames.json) ordinal 184–187 各自的 P0 与 P2 全部 230,400 个 RGB 像素相同，P1 的 RGB 为零。只有 184/187 确认同一室内构图：[同景测量](../../../vicebox/runner/build/dot_main_475f143_indoor_dred_20261209_0122/matched-native-bunk-parity.json)的 5 个独立背景标记中心最大位移 0.606 px、IoU 最低 0.918，右侧日光斑 59.491→59.937，顶灯 2.313→196.687（均为 640×360 的 8-bit 预览均值，非 HDR 线性亮度）。亮暗已在送入最终平面合成的 P0 中。两帧不相邻；同组 Close 探针的提交号 7387/7390 和原生 P0 ordinal 不能直接当作窗口 HUD 编号，本轮没用窗口样本重证旧 11 帧的连续奇偶模式。
+
+**尚未定位哪个前级首先异常。** 仅 ordinal 185 的同一 `external-upscale-post` 录制捕到完整 Off 输入/输出（Close 探针 submit-present 7388、提交 fence 41091、读回时完成 41092）。这不是 184/187 的成对阶段输入，也不是 Off 之前时刻的原生 GI/曝光采样。下一次获准专项时，先在明确同一 Present 的亮/暗两帧各取原生 GI/曝光 A/B 的资源身份、写入与 readback 完成 fence，同时取 Off 输入/输出与 P0；不要以提高全部采样频率或关闭景深替代逐级定位。
+
+**稳定性没有通过，与灯闪分开。** [报告](../../../vicebox/runner/build/dot_main_475f143_indoor_dred_20261209_0122/run/playtest_report.json)到达 355,000 ms 时限，246 个帧时样本、场景计数 245，最后记录的 Present 是 7449；越过旧 326.578 s 的应用挂起点，本次没有同类应用 `DEVICE_HUNG` trap、有效 DRED breadcrumb 或 page-fault 回执。不过[退出尾部](../../../vicebox/runner/build/dot_main_475f143_indoor_dred_20261209_0122/run/report.txt)为 `visible_windows=0`、`TerminateProcess failed error=5`、`0x80000003` 断点状态，[外层](../../../vicebox/runner/build/dot_main_475f143_indoor_dred_20261209_0122/ended.json) 09:31:15.527 以 rc=1 结束，不是干净退出。
+
+[Windows 同时间窗记录](../../../vicebox/runner/build/dot_main_475f143_indoor_dred_20261209_0122/kernel-timeout-evidence.json)在 09:30:47.863／09:31:04.698／09:31:05.790 见三条 NVIDIA 153，均为 GPUID 100；同一 WER 报告 `05df3d5f…` 09:31:19.595 入队、09:31:43.640 归档为 **LiveKernelEvent 141**，bucket `LKD_0x141_Tdr:6_IMAGE_nvlddmkm.sys_Ada`，指向 `WATCHDOG-20261209-0931.dmp`。依据 [Microsoft 0x141](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x141---video-engine-timeout-detected)，这是 OS 记录的 GPU 引擎未及时响应，不是蓝屏结论。Watchdog 目录权限拒绝，未提权、未读取 dump；报告未建立出错 PID、队列、命令或资源，与应用断点、旧 `DEVICE_HUNG` 或灯闪的因果尚未定。独立保留 Windows 事件、应用退出和最后一份有效 fence；无需在此重跑或更改 TDR/用户设置。
+
 ### 2026-12-09：活跃缺陷与兼容差异（不列已验收修复）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **35 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 32 项、日志实测 1 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 35。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **37 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 33 项、日志或原数据重放 2 项；另列 4 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 37。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
@@ -215,8 +227,8 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 | ID / 证据 | 触发与影响 | 最小独立验收 |
 | --- | --- | --- |
-| C01 / 实机 | 同一冻结 DLL `711CCE3A…` 的室内定向轮在 326.578 s 发生 `DEVICE_HUNG`，上一轮 280.015 s 正常。移除从 QueueDependency 被观测，DRED 未开；最后成功 Present6712 和 fence 38236 不是故障指令证据。 | 保留既有原始工件；以后有明确诊断窗口时创建设备前开启 DRED，同路线/pack/FSR Off 观察自然复现，不人为制造挂起、不把时限内没发生当作修复。 |
-| C05-Indoor / 实机 | 同一室内固定视角真 Present6701–6711 灯芯按奇偶明灭，其余亮度控制稳定；早前全局曝光、GI、Off bypass、最终合成均未排尽。同场设备移除是独立事件。 | 同镜头逐真实 Present 采相邻明暗、真实 A/B 资源、producer/Copy/fence 及 Off 前后和 P0/P1/P2；先定首个错误阶段，再选修复。详见上文静止灯光事件。 |
+| C01 / 实机 | 旧 `711CCE3A…` 室内在 326.578 s 报应用 `DEVICE_HUNG`（DRED 未开）；新 `24A3C47A…` 的 DRED 轮无应用 trap，但时限退出异常且 Windows 单独证实 141。不能用 Present6712/7449 或最后队列进度指认为故障指令，不把 Windows 证据与旧 trap 等同。 | 保留既有原始工件；以后有明确诊断窗口时创建设备前开启 DRED，同路线/pack/FSR Off 观察自然复现，不人为制造挂起、不把时限内没发生当作修复。 |
+| C05-Indoor / 实机 | 旧固定视角真 Present6701–6711 灯芯按奇偶明灭；新原生 ordinal184/187 的灯光差异已见于 P0，最终合成不是两帧差异的首次产生阶段。原生 GI/曝光与 Off bypass 之间仍未定位。同场设备移除是独立事件。 | 同镜头逐真实 Present 采相邻明暗、真实 A/B 资源、producer/Copy/fence 及 Off 前后和 P0/P1/P2；先定首个错误阶段，再选修复。详见上文静止灯光事件。 |
 | C06-Lease / 源码 | placed-buffer selective readback 的提交快路用当前 backing tag + token 猜布局，而实际可安全发布仅在该录制捕获 `PlacedBufferReadback::selectivePhysicalLayout_`。不是图像 readback 的 layout 问题。 | 同一自有映射的「已登记未捕获→确实捕获→重新初始化清空」CPU metadata 验证，不放行无生产 lease；验证已获得 lease 的正常路径。 |
 | C06-TexState / 源码 | `MappedTextureReadbackHub` 对普通 UAV-only、原生 UAV 状态未衰减的 DEFAULT 纹理固定发 COMMON↔COPY_SOURCE；LARP `copyback.rs` 取真实 layout。旧 1×1 统计无法证明这是当前曝光。 | CPU planner 核对真实 UAV 前后态，未跟踪与 split 延后；修后只提交合法的状态转换和小纹理回读，再查正常 UAV 使用。 |
 | C03-PredLatch / 源码 | `VTableResolveQueryDataX` 为了 CPU 镜像临时清谓词再按原地址重设；同一槽后来改写后能重新取得新值，但 [D3D12 谓词](https://learn.microsoft.com/en-us/windows/win32/direct3d12/predication)应保持游戏显式设置时锁存值。旧游戏遥测 `pred(set=0)`。 | 两次正常结束的 query 在同一合法槽写不同结果；只由 title 显式设一次 predicate，另验内部镜像不改变后续正常图块及 readback。 |
@@ -239,10 +251,13 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 | P14-HdrWhite / 源码 | HDR10 手动合成 SDR UI 的 `kSdrWhiteNits` 固定 200；[Microsoft 的 reference white](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range#match-your-apps-reference-white-to-the-os-sdr-reference-white-level)允许跟随系统或应用提供用户值，LARP `hdr.rs/planes.rs` 有独立配置。差的是 UI 的绝对亮度，不是 HDR color-space 缓存或 Studio levels。 | 外部合规测试 fixture 分别注入两种已知 SDR 白参考，黑 HDR 底的白 SDR 覆盖应输出相应 PQ 值；不改用户现实屏幕/设置。 |
 | LOG-RB / 实测诊断 | 旧 [Off 遥测](../../../vicebox/runner/build/dot_larp_off_game_20261209_0016/run/telemetry.txt) 的 `uav_rb_prof` 第 1023 字节直接与下一 tag 拼接，`uR/aliasRej/plRb` 是缺测不是 0。formatter 只验返回正数。 | CPU 合法最大值样例校验完整末字段和换行；小缓冲明确失败，不静默或生成可误解析的半行。 |
 | PROBE-RTV / 源码 | `VTableClose` 的 fallback PassProbe 只传已绑 RT0 的资源/格式，`TryRecordClosePass` 对颜色固定 subresource 0，即使实际 RTV 的 MipSlice=1；报告会成功却读错颜色、尺寸与 mip。DSV 和 GBuffer 专用路径另有独立取值。 | 正常 1280×720 mip0 红、实际绘制的 mip1 为 640×360 绿；诊断必须在已追踪的合法录制上回读绿和 subresource=1、尺寸正确。按 RTV 的 mip/plane/slice identity 传递，不广泛捕获。 |
+| OBS-3DCount / 源码 | `queue_exec_present.cpp` 的合法场景计数为 mesh>0 或 translated≥8，`cmdlist_telemetry.cpp::RecordPresentTelemetry` 的帧时 ring 则用 effective3dDraws>0 或 isScene3dActive。mesh=0、1–7 个 translated draw 明确分叉。旧两轮各有 162/161、196/195 的统计/场景计数，异步 Close 快照不定位某一次 Present。 | 使用真实确认的 Present 判词统一口径；CPU 核对 mesh{0,1}×translated{0,1,7,8}，保留可辨的无 Present 回退。 |
+| OBS-HudCap / 实测诊断 | F1 在排序前把原帧时裁到 500 ms。旧室内 Present 6623–6712 的 90 个原始间隔全部超 500 ms，按同一 F1 Med/P95 公式重放为 921.61/1721.55 ms，裁后两值 500/500；不是在旧游戏 HUD 上实读这段统计。 | 固定样本的 computed stats 与图形裁剪分开，原始大于 500 ms 仍进入统计，对照普通帧与异常/非有限输入。 |
+| P16-TelemetryOff / 优化候选 | 未设置 `PC_COMPAT_TELEMETRY_FILE`，仅为该文件的 CPU Close/Barrier 聚合仍维护，成功 Present 的 QPC 与 ring 更新也仍执行，到文件 flush 才早退。旧负载只证明开启状态的事件量，不证明关闭状态开销。 | 用同一普通 CPU 事件序列核对开启计数、关闭为零；保留动态诊断与故障事件。性能仅以同配置 Demo 对比，不计为确定故障。 |
 | PROBE-Small / 诊断缺口 | 专项 pass probe 过滤小于 320×180、非 depth 多层/3D，未纳入部分 D24、原生 RGB9E5/R32_UINT。加 pass hash 无法读 1×1 曝光与 3D GI，不把缺采当 0。 | 共享已存在的小 footprint/合法深度 plane 读法，单次定向事件序号、资源代次、格式 metadata 和实际数值齐才报告；不扩展全量扫描。 |
 | P13-EncodedAlpha / 待证 | 对编码域预乘的 SDR 上层，当前先解码预乘 RGB 再合成；白底+半透明白色在某些输入契约应仍是白，实际公式约 220/255。GDK Present 标志未明确 alpha 域，目前不足以判标题的实际约定。 | 先核 title plane 1 格式/alpha，再用已声明编码预乘与线性预乘两对照；不计为本局实证或把 HDR 负值条目重复计数。 |
 
-**诊断边界（不计新增问题）**：当前室内只抓到同一奇偶相位的低频原生 Present plane，未抓相邻 A/B 或标题原生 GI/曝光。用实际写入资源和已完成的 Copy fence 归因，不以汇总曝光形状补缺。旧 [B3 DRED 正向对照](../../../vicebox/runner/build/dot_b3_dred_verify_20261209_024525/report.txt) 只说明另一个 DLL 能采样。R8 的已验 demand 刷新已转出；早先同帧裸 CPU store 后的 descriptor cache-only 仍读红，不等于送了真实 dirty 再失效；仅保留待核其正式合同。
+**诊断边界（不计新增问题）**：旧室内每 12 帧的原生采样只有一相；新版已有构图匹配的两种 P0 亮度，但采集序号 184/187 不相邻，不代表标题原生 A/B 或 GI/曝光已捕获。用实际写入资源和已完成的 Copy fence 归因，不以汇总曝光形状补缺。旧 [B3 DRED 正向对照](../../../vicebox/runner/build/dot_b3_dred_verify_20261209_024525/report.txt) 只说明另一个 DLL 能采样。R8 的已验 demand 刷新已转出；早先同帧裸 CPU store 后的 descriptor cache-only 仍读红，不等于送了真实 dirty 再失效；仅保留待核其正式合同。
 
 ### 2026-12-09 运行时小批修复：三项独立验收
 
