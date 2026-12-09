@@ -10,7 +10,7 @@
 
 | ID | 优先级 | 证据类型 | 当前待完成的目标 | 关联 |
 | --- | --- | --- | --- | --- |
-| R116（续） | P0 | 源码重复、正确性风险 | 已实施 reuseOnly 快路与 stamp 发布前复验；扫描至信任点窗口残余保留 | R130、R132 |
+| R116（续） | P0 | 源码重复、正确性风险 | 已实施 reuseOnly 快路、扫描前 stamp 采样与发布前复验，信任窗口已关闭 | R130、R132 |
 | R132 | P0 | 直接源码证实 | 已实施：纹理摘要有真实 Texture UMA 消费者，不完整时回退令牌路径 | R124/R125/R130 |
 | R133 | P0 | 直接源码证实 | 已实施：同步直提取消 owning Packet，删除无读者 lease 向量 | R123/R131 |
 | R134 | P0 | 直接源码证实 | 已实施：全部修改入口经统一 API，三处前缀查重改哈希去重 | R117/R126 |
@@ -36,7 +36,7 @@
 
 ### R116（续）——Descriptor 快照证明、真正的复用快路
 
-**实施状态（本批）：** 绑定与图形两侧快路均改为 reuseOnly 仅复用尝试（miss 或校验不符才走扫描+完整解析，真实失败传播）；桥内层快照消费已补 mutation stamp 信任点采样与发布前复验，stamp 变化时 fresh read。残余理论缺口：调用方扫描完成至信任点采样之间发生的写入仍无法仅凭该戳检出，保留并待后续专项证明。
+**实施状态（本批）：** 绑定与图形两侧快路均改为 reuseOnly 仅复用尝试（miss 或校验不符才走扫描+完整解析，真实失败传播）；桥内层快照消费已补 mutation stamp 信任点采样与发布前复验，stamp 变化时 fresh read。扫描至信任点窗口已关闭：绑定与图形两侧在扫描前采样 TableMutationStamp 并传入桥内，信任点复验不一致时丢弃快照改 fresh read；step-down 至更小 requestedCount 时 stamp 范围不同而保守回退，不影响正确性。
 
 **现役证据：** `core/d3d12_xs_cmdlist_binding.cpp:1157–1263` 在小表、完整 span、精确 shader access flags、无 texture/UAV/half/dynamic/global indexing 条件下先调用完整 `ResolveTranslatedTable`。成功会跳过外层 scan；失败或结果不符合 heap/span/limit 条件则重置输出并执行 scan 和第二次完整 resolve。该第一次调用并非严格只查询 cache，可能进入实际物化、CBV staging、lease 分配或压力回收。`core/d3d12_xs_cmdlist_translated_gfx.cpp:1671–1716` 仍在 resolve 前扫描。`descriptors/descriptor_tables.cpp:3158–3183,4718–4780` 已能直接使用 preScannedTokens 的内存，零拷贝只消除了 memcpy，不消除扫描。
 
@@ -226,6 +226,7 @@
 - C04 残余：srv_backing_decode 的 TrimIdle 全重置与 EnsureOwner 设备切换路径已检查 FlushAndWaitCpu 返回值，等待失败时跳过强制修剪/空堆回收。
 - NEW-5：片段退休的 6 帧/2000ms 时间宽限旧路径已删除（常量、RestingPiece 字段与三处登记参数一并移除），归还仅由 copy fence、描述符清除序号、consumer fence 与 upload 引用四项在途条件决定。
 - API-06：Bundle 经队列直接提交的生产拒绝补齐回归子场景（scarlett_command_objects），断言队列依赖失败且 fence 不完成。
+- PSO-05 经核查已由现行实现覆盖：WarmPipelineUsageBook 以临时文件加原子发布保存，Load 丢弃未终止尾行，无需改动。
 - Demo Present 对照：uma-tex-tiled -Present 在清理分支与主线 DLL 上同为 descriptor_errors=236 失败，为既有问题，非本批引入；P09 本身仍以该模式外的独立 Present oracle 为验收条件。
 
 ## 5. 尚需保留的历史专项验证边界
