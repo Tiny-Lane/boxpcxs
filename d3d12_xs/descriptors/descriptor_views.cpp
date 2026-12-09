@@ -563,6 +563,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
     std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
     bool* outClobberedGraphicsAndHeaps,
     std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates, bool avoidDepthDraw,
+    bool* pipelineStatisticsConflict,
     std::span<const WritableBufferRange> clearBufferRanges) const noexcept
 {
     if (!list || !device_ || !entry.shadowResource || !entry.sourceNativeResource) {
@@ -753,7 +754,8 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             slice.shadowSubresource = entry.shadowSubresource + i * shMips;
             if (!RecordUavShadowSyncImpl(list, slice, isPreSync, sourceCurrentState,
                     shadowCurrentState, outKeepAlive, outClobberedGraphicsAndHeaps,
-                    sourceSubresourceStates, avoidDepthDraw)) {
+                    sourceSubresourceStates, avoidDepthDraw, pipelineStatisticsConflict,
+                    clearBufferRanges)) {
                 return false;
             }
         }
@@ -786,6 +788,12 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
                 entry.subresource >= srcPlaneStride ||
                 !outClobberedGraphicsAndHeaps) {
                 ScarlettDepthPlaneBlitPass::RecordBlitFailureTelemetry();
+                return false;
+            }
+            // Both the seed and packed copy use a dispatch. The alternative
+            // write-back draws a triangle. Native statistics count either path.
+            if (pipelineStatisticsConflict) {
+                *pipelineStatisticsConflict = true;
                 return false;
             }
             auto blitPass = ScarlettDepthPlaneBlitPass::AcquireForDevice(device_.Get());

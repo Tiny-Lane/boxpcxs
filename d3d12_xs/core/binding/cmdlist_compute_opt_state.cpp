@@ -60,7 +60,8 @@ bool PreSyncComputeShadow(
     }
     return scarlett_compute::RecordComputeShadowCopy(
         bridge, desktop, entry, states.uniform, true,
-        list.transferResources, &clobbered, states.subresources);
+        list.transferResources, &clobbered, states.subresources, false,
+        cmdlist_core_detail::DepthTwinPipelineStatisticsConflict(list, entry.isDepthStencil));
 }
 
 void RetainExternalObjectForComputeTrampoline(void* ctx, IUnknown* obj) noexcept
@@ -172,7 +173,8 @@ void ScopedFallbackComputeUavShadowSync::Finish(bool recordedNative) noexcept
             if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
                     *descriptors, desktop, item.entry, list->computeRecording.UmaPoolStateBeforeCopy(source),
                     false, list->transferResources, &anyClobbered, {},
-                    item.entry.isDepthStencil && cmdlist_core_detail::DepthTwinSyncRequiresCopy(*list))) {
+                    item.entry.isDepthStencil && cmdlist_core_detail::DepthTwinSyncRequiresCopy(*list),
+                    cmdlist_core_detail::DepthTwinPipelineStatisticsConflict(*list, item.entry.isDepthStencil))) {
                 pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
                 continue;
             }

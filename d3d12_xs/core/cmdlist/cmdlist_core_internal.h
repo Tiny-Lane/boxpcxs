@@ -93,6 +93,8 @@ struct CommandListCoreSideState {
     bool sealingValuePrefix = false;
     UINT openNativeQueries = 0;
     UINT openNativeOcclusionQueries = 0;
+    UINT openNativePipelineStatisticsQueries = 0;
+    bool depthTwinPipelineStatisticsConflict = false;
     ID3D12Resource* predicationBuffer = nullptr;
     UINT64 predicationOffset = 0;
     D3D12_PREDICATION_OP predicationOp = D3D12_PREDICATION_OP_EQUAL_ZERO;
@@ -316,6 +318,14 @@ inline bool DepthTwinSyncRequiresCopy(const ScarlettCommandList& list) noexcept
     // Callers of an exposed native list can begin queries outside our wrappers.
     const auto* side = FindSideState(&list);
     return list.externalNativeUsedInRecording || (side && side->openNativeOcclusionQueries != 0u);
+}
+
+inline bool* DepthTwinPipelineStatisticsConflict(
+    const ScarlettCommandList& list, bool isDepthStencil) noexcept
+{
+    auto* side = isDepthStencil ? FindSideState(&list) : nullptr;
+    return side && side->openNativePipelineStatisticsQueries != 0u
+        ? &side->depthTwinPipelineStatisticsConflict : nullptr;
 }
 
 void FlushPendingBarriersLocked(ScarlettCommandList* self, CommandListCoreSideState& side) noexcept;

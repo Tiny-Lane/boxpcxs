@@ -203,11 +203,13 @@ bool RecordTextureUavShadowSync(
     if (preSync) {
         return descriptors.RecordUavShadowPreSync(
             list.desktop.Get(), entry, states.uniform, shadowState, &list.transferResources,
-            clobbered, states.subresources);
+            clobbered, states.subresources,
+            cmdlist_core_detail::DepthTwinPipelineStatisticsConflict(list, entry.isDepthStencil));
     }
     return descriptors.RecordUavShadowPostSync(
         list.desktop.Get(), entry, states.uniform, shadowState, &list.transferResources,
-        clobbered, states.subresources, entry.isDepthStencil && cmdlist_core_detail::DepthTwinSyncRequiresCopy(list));
+        clobbered, states.subresources, entry.isDepthStencil && cmdlist_core_detail::DepthTwinSyncRequiresCopy(list),
+        cmdlist_core_detail::DepthTwinPipelineStatisticsConflict(list, entry.isDepthStencil));
 }
 
 bool RecordUavShadowPreSyncEntries(

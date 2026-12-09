@@ -1770,6 +1770,180 @@ int RunDepthTwinPipelineStatisticsIsolation()
     return kTestRcPass;
 }
 
+int RunDepthTwinPipelineStatisticsGuard()
+{
+    using namespace d3d12_internal;
+    using namespace cmdlist_core_detail;
+    using Microsoft::WRL::ComPtr;
+    using Bridge = ScarlettDescriptorBridge;
+    namespace query_fixture = pc_compat::tests::c03_p05_oracles::detail;
+
+    query_fixture::DebugGpuContext gpu;
+    std::string reason;
+    if (!gpu.Init(reason)) return ReturnTestBlocked(reason.c_str());
+    query_fixture::ResourceCleanupGuard cleanup;
+    const auto bridge = std::make_shared<Bridge>(gpu.device.Get());
+    auto list = gpu.CreateScarlettList();
+    if (!list) return ReturnTestBlocked("D24S8 statistics list creation failed");
+    auto* const listVtbl = reinterpret_cast<ID3D12GraphicsCommandList*>(list.get());
+    list->descriptors = bridge;
+    bridge->SetCpuCopyMirrorEnabled(false);
+
+    alignas(32) std::array<Bridge::CpuMirrorToken, 2u> titleStorage{};
+    const UINT64 title = reinterpret_cast<UINT64>(titleStorage.data());
+    const D3D12_CPU_DESCRIPTOR_HANDLE cpu{static_cast<SIZE_T>(title)};
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {title, sizeof(Bridge::CpuMirrorToken)};
+    options.xboxGpu = {title, sizeof(Bridge::CpuMirrorToken)};
+    const D3D12_DESCRIPTOR_HEAP_DESC views{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    const D3D12_HEAP_PROPERTIES props{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC depthDesc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0u, 8u, 8u, 1u, 1u,
+        DXGI_FORMAT_R24G8_TYPELESS, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+    ComPtr<ID3D12Resource> depth, predicate, statsReadback;
+    ComPtr<ID3D12QueryHeap> occ;
+    const D3D12_QUERY_HEAP_DESC occDesc{D3D12_QUERY_HEAP_TYPE_OCCLUSION, 2u, 0u};
+    if (FAILED(bridge->CreateHeap(views, options, heap)) ||
+        FAILED(gpu.device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &depthDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depth))) ||
+        FAILED(gpu.device->CreateQueryHeap(&occDesc, IID_PPV_ARGS(&occ))) ||
+        FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_DEFAULT, sizeof(UINT64), D3D12_RESOURCE_STATE_PREDICATION,
+            D3D12_RESOURCE_FLAG_NONE, predicate, cleanup)) ||
+        FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_READBACK, 2u * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1),
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, statsReadback, cleanup))) {
+        return ReturnTestBlocked("D24S8 statistics fixture resources unavailable");
+    }
+    cleanup.Track(depth.Get());
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_FLOAT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    std::vector<Bridge::UavShadowEntry> shadows;
+    if (FAILED(bridge->CreateUnorderedAccessView(depth.Get(), nullptr, &uav, cpu)) ||
+        bridge->CollectUavShadowsForGpuRange({title}, 1u, shadows) != 1u ||
+        !shadows[0].isDepthStencil || shadows[0].sourceNativeResource.Get() != depth.Get()) {
+        std::puts("FAIL: D24S8 did not publish a real depth UAV twin");
+        return 1;
+    }
+    const auto clearThroughTitle = [&] {
+        const FLOAT values[]{0.75f, 0.0f, 0.0f, 0.0f};
+        VTableClearUnorderedAccessViewFloatX(list.get(), {title}, cpu, depth.Get(), values, 0u, nullptr);
+    };
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7{};
+    const bool supportsStats1 = SUCCEEDED(gpu.device->CheckFeatureSupport(
+        D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))) &&
+        options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+    for (const bool useStats1 : {false, true}) {
+        if (useStats1 && !supportsStats1) {
+            std::puts("Pipeline statistics1 unavailable on this adapter");
+            continue;
+        }
+        const auto type = useStats1 ? D3D12_QUERY_TYPE_PIPELINE_STATISTICS1 : D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+        const D3D12_QUERY_HEAP_DESC queryDesc{
+            useStats1 ? D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1 : D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 2u, 0u};
+        ComPtr<ID3D12QueryHeap> stats;
+        if (FAILED(gpu.device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&stats)))) {
+            return ReturnTestBlocked("D24S8 statistics heap creation failed");
+        }
+
+        const auto beginStats = [&] {
+            // Ending one query must leave the other query active.
+            VTableBeginQueryX(list.get(), stats.Get(), type, 0u);
+            VTableBeginQueryX(list.get(), stats.Get(), type, 1u);
+            VTableEndQueryX(list.get(), stats.Get(), type, 1u);
+        };
+        for (UINT path = 0u; path < 3u; ++path) {
+            if (path == 0u) {
+                // ClearUAV reaches the seed. Only the title sets predication.
+                VTableSetPredicationX(list.get(), predicate.Get(), 0u, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+                beginStats();
+                clearThroughTitle();
+                const auto* side = FindSideState(list.get());
+                if (!side || side->predicationBuffer != predicate.Get() ||
+                    side->predicationOp != D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) {
+                    std::puts("FAIL: rejecting the depth seed changed title predication");
+                    return 1;
+                }
+            } else {
+                // Seed outside the query to isolate copy-back, through the real fallback dispatch recorder.
+                cmdlist_binding_detail::ScopedFallbackComputeUavShadowSync scope(list.get(), bridge.get());
+                scope.CollectAndPreSync(bridge.get(), title, 1u);
+                if (scope.synced.size() != 1u || FAILED(list->recordingStatus)) return 1;
+                beginStats();
+                if (path == 2u) {
+                    VTableBeginQueryX(list.get(), occ.Get(), D3D12_QUERY_TYPE_OCCLUSION, 0u);
+                    VTableBeginQueryX(list.get(), occ.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1u);
+                }
+                const size_t retainedBefore = list->transferResources.size();
+                scope.Finish(true);
+                if (list->transferResources.size() != retainedBefore) {
+                    std::puts("FAIL: rejected depth write-back retained internal pass resources");
+                    return 1;
+                }
+                if (path == 2u) {
+                    VTableEndQueryX(list.get(), occ.Get(), D3D12_QUERY_TYPE_OCCLUSION, 0u);
+                    VTableEndQueryX(list.get(), occ.Get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1u);
+                }
+            }
+            VTableEndQueryX(list.get(), stats.Get(), type, 0u);
+            const auto* side = FindSideState(list.get());
+            if (!side || !side->depthTwinPipelineStatisticsConflict || side->openNativeQueries != 0u ||
+                ScarlettCommandList::Close(list.get()) != DXGI_ERROR_UNSUPPORTED || !list->closed) {
+                std::printf("FAIL: D24S8 query conflict did not reject and close the recording, path=%u type=%u\n",
+                    path, static_cast<UINT>(type));
+                return 1;
+            }
+            if (FAILED(listVtbl->Reset(gpu.allocator.Get(), nullptr)) ||
+                side->depthTwinPipelineStatisticsConflict || side->openNativePipelineStatisticsQueries != 0u ||
+                side->predicationBuffer || FAILED(list->recordingStatus)) {
+                std::puts("FAIL: D24S8 query conflict persisted after Reset");
+                return 1;
+            }
+        }
+
+        // A title draw and an empty query are both valid. Real D24S8 seed
+        // and copy-back before/after the scopes must not affect either query.
+        clearThroughTitle();
+        const auto blitPass = ScarlettDepthPlaneBlitPass::AcquireForDevice(gpu.device.Get());
+        VTableBeginQueryX(list.get(), stats.Get(), type, 0u);
+        auto* const cmd = list->desktop.Get();
+        const auto& shadow = shadows[0];
+        if (!blitPass || !blitPass->RecordBlit(cmd, depth.Get(), shadow.shadowResource.Get(),
+                0u, 0u, shadow.shadowViewFormat, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &list->transferResources)) {
+            std::puts("FAIL: recording the reference title draw");
+            return 1;
+        }
+        VTableEndQueryX(list.get(), stats.Get(), type, 0u);
+        VTableBeginQueryX(list.get(), stats.Get(), type, 1u);
+        VTableEndQueryX(list.get(), stats.Get(), type, 1u);
+        VTableResolveQueryDataX(list.get(), stats.Get(), type, 0u, 2u, statsReadback.Get(), 0u);
+        clearThroughTitle();
+        ID3D12CommandList* batch[]{cmd};
+        if (FAILED(ScarlettCommandList::Close(list.get())) || !gpu.SubmitAndWait(batch, 1u, reason) ||
+            !gpu.CheckNoDebugErrors(reason)) {
+            std::printf("FAIL: valid statistics/D24S8 recording failed: %s\n", reason.c_str());
+            return 1;
+        }
+        const SIZE_T resultStride = useStats1 ? sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1) :
+            sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+        D3D12_QUERY_DATA_PIPELINE_STATISTICS draw{}, empty{};
+        if (!gpu.ReadbackBytes(statsReadback.Get(), 0u, &draw, sizeof(draw)) ||
+            !gpu.ReadbackBytes(statsReadback.Get(), resultStride, &empty, sizeof(empty)) ||
+            draw.IAVertices != 3u || draw.IAPrimitives != 1u || draw.VSInvocations != 3u ||
+            draw.CSInvocations != 0u || empty.IAVertices != 0u || empty.CSInvocations != 0u) {
+            std::puts("FAIL: native statistics for a title draw or an empty query are wrong");
+            return 1;
+        }
+        if (FAILED(listVtbl->Reset(gpu.allocator.Get(), nullptr))) return 1;
+    }
+    std::puts("PASS: D24S8 seed and both write-back paths reject open statistics; valid scopes resolve on GPU");
+    return kTestRcPass;
+}
+
 // Historical ID: BUG-D Oracle D4a (two same-size distinct D32_FLOAT DSVs never conflate).
 int RunDepthTwinDualDsvIsolation()
 {
@@ -2057,6 +2231,10 @@ void RegisterDepthTwinsAndPsoIndirectCases(std::vector<pc_compat::test_runner::C
         "depth-twin-d24s8-planes-and-compute-reject", "rendering", "depth-twins", kDepGpu, true, true, false,
         "D24_UNORM_S8_UINT compute-queue rejection telemetry and divergent-plane depth+stencil preservation",
         []() { return RunDepthTwinD24S8PlanesAndComputeReject(); }));
+    cases.push_back(MakeCaseSpec(
+        "depth-twin-pipeline-statistics-guard", "rendering", "depth-twins,queries", kDepGpu, true, true, false,
+        "D24S8 seed and copy-back guard plus native pipeline statistics controls",
+        []() { return RunDepthTwinPipelineStatisticsGuard(); }));
     cases.push_back(MakeCaseSpec(
         "depth-twin-pipeline-statistics-isolation", "diagnostics", "", kDepGpu, false, true, true,
         "Opt-in oracle for D24S8 internal seed/pack/draw exclusion from title pipeline statistics",

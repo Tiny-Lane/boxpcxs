@@ -1547,10 +1547,12 @@ bool ScarlettDescriptorBridge::RecordUavShadowPreSync(
     ID3D12GraphicsCommandList* list, const UavShadowEntry& entry,
     D3D12_RESOURCE_STATES sourceCurrentState, D3D12_RESOURCE_STATES shadowCurrentState,
     std::vector<ComPtr<ID3D12Resource>>* outKeepAlive, bool* outClobberedComputeAndHeaps,
-    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates) const noexcept
+    std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates,
+    bool* pipelineStatisticsConflict) const noexcept
 {
     return RecordUavShadowSyncImpl(list, entry, true, sourceCurrentState, shadowCurrentState,
-                                   outKeepAlive, outClobberedComputeAndHeaps, sourceSubresourceStates);
+                                   outKeepAlive, outClobberedComputeAndHeaps, sourceSubresourceStates,
+                                   false, pipelineStatisticsConflict);
 }
 
 bool ScarlettDescriptorBridge::RecordUavShadowPostSync(
@@ -1558,11 +1560,12 @@ bool ScarlettDescriptorBridge::RecordUavShadowPostSync(
     D3D12_RESOURCE_STATES sourceCurrentState, D3D12_RESOURCE_STATES shadowCurrentState,
     std::vector<ComPtr<ID3D12Resource>>* outKeepAlive, bool* outClobberedGraphicsAndHeaps,
     std::span<const D3D12_RESOURCE_STATES> sourceSubresourceStates, bool avoidDepthDraw,
+    bool* pipelineStatisticsConflict,
     std::span<const WritableBufferRange> clearBufferRanges) const noexcept
 {
     return RecordUavShadowSyncImpl(list, entry, false, sourceCurrentState, shadowCurrentState,
                                    outKeepAlive, outClobberedGraphicsAndHeaps, sourceSubresourceStates,
-                                   avoidDepthDraw, clearBufferRanges);
+                                   avoidDepthDraw, pipelineStatisticsConflict, clearBufferRanges);
 }
 
 UINT ScarlettDescriptorBridge::RecordUavShadowPreSync(

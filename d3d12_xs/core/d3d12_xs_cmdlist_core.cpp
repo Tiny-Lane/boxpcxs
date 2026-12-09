@@ -1155,6 +1155,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         return E_FAIL;
     }
     CommandListCoreSideState* side = FindSideState(self);
+    if (side && side->depthTwinPipelineStatisticsConflict) {
+        self->RecordFailure("D24DepthTwinPipelineStatistics", 0u, nullptr, DXGI_ERROR_UNSUPPORTED);
+    }
     const uint32_t dirty = side ? side->dirtyFlags : 0u;
     auto& phase = GetPhaseProfileCounters();
     const bool phaseProfile = IsPhaseProfileEnabledFast();
@@ -1911,6 +1914,8 @@ HRESULT ResetCommandListWithInitialState(
         ClearVectorCapped(side->recordedValueWrites, 64u);
         side->openNativeQueries = 0;
         side->openNativeOcclusionQueries = 0;
+        side->openNativePipelineStatisticsQueries = 0;
+        side->depthTwinPipelineStatisticsConflict = false;
         side->predicationBuffer = nullptr;
         side->hasShadingRate = false;
         side->dirtyFlags = 0u;

@@ -2294,7 +2294,8 @@ void ClearUnorderedAccessViewImpl(
             const bool synced = self->descriptors->RecordUavShadowPreSync(
                 self->desktop.Get(), shadowEntry, D3D12_RESOURCE_STATE_COMMON,
                 targetIsBuffer ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                &self->transferResources, &clobbered);
+                &self->transferResources, &clobbered, {},
+                DepthTwinPipelineStatisticsConflict(*self, shadowEntry.isDepthStencil));
             if (clobbered) {
                 cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*self);
                 self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
@@ -2342,7 +2343,8 @@ void ClearUnorderedAccessViewImpl(
             const bool copiedBack = self->descriptors->RecordUavShadowPostSync(
                 self->desktop.Get(), shadowEntry, D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources, &clobbered,
-                {}, shadowEntry.isDepthStencil && DepthTwinSyncRequiresCopy(*self), bufferRanges);
+                {}, shadowEntry.isDepthStencil && DepthTwinSyncRequiresCopy(*self),
+                DepthTwinPipelineStatisticsConflict(*self, shadowEntry.isDepthStencil), bufferRanges);
             shadowCopiedBack = copiedBack;
             if (clobbered) {
                 cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*self);
@@ -3813,6 +3815,11 @@ bool IsOcclusionQueryType(D3D12_QUERY_TYPE type) noexcept
     return type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
 }
 
+bool IsPipelineStatisticsQueryType(D3D12_QUERY_TYPE type) noexcept
+{
+    return type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS || type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1;
+}
+
 } // namespace
 
 void STDMETHODCALLTYPE VTableBeginQueryX(
@@ -3859,6 +3866,9 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
     }
     self->desktop->BeginQuery(nativeHeap.Get(), type, index);
     ++side->openNativeQueries;
+    if (IsPipelineStatisticsQueryType(type)) {
+        ++side->openNativePipelineStatisticsQueries;
+    }
     if (IsOcclusionQueryType(type)) {
         ++side->openNativeOcclusionQueries;
         g_queryPredCounters.beginOcclusion.fetch_add(1ull, std::memory_order_relaxed);
@@ -3870,7 +3880,20 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
 void STDMETHODCALLTYPE VTableEndQueryX(
     ScarlettCommandList* self, void* pQueryHeap, UINT rawType, UINT index)
 {
-    if (!self || FAILED(self->recordingStatus)) {
+    if (!self) {
+        return;
+    }
+    const auto type = static_cast<D3D12_QUERY_TYPE>(rawType);
+    if (FAILED(self->recordingStatus)) {
+        // Balance native query scopes after a rejected depth pass so the
+        // discarded command list can still close natively and be reset.
+        const auto* const side = FindSideState(self);
+        if (!side || !side->depthTwinPipelineStatisticsConflict ||
+            side->openNativeQueries == 0u || type == D3D12_QUERY_TYPE_TIMESTAMP) {
+            return;
+        }
+    }
+    if (!self->desktop) {
         return;
     }
     if (self->closed) {
@@ -3878,7 +3901,6 @@ void STDMETHODCALLTYPE VTableEndQueryX(
         return;
     }
     PrepareWorkAndMarkDirty(self, kDirtyTransfers);
-    const auto type = static_cast<D3D12_QUERY_TYPE>(rawType);
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
     ComPtr<ID3D12QueryHeap> nativeHeap;
     bool hasHeapCount = false;
@@ -3905,6 +3927,9 @@ void STDMETHODCALLTYPE VTableEndQueryX(
     }
     self->desktop->EndQuery(nativeHeap.Get(), type, index);
     if (type != D3D12_QUERY_TYPE_TIMESTAMP && side->openNativeQueries) --side->openNativeQueries;
+    if (IsPipelineStatisticsQueryType(type) && side->openNativePipelineStatisticsQueries) {
+        --side->openNativePipelineStatisticsQueries;
+    }
     if (IsOcclusionQueryType(type)) {
         if (side && side->openNativeOcclusionQueries) --side->openNativeOcclusionQueries;
         g_queryPredCounters.endOcclusion.fetch_add(1ull, std::memory_order_relaxed);
