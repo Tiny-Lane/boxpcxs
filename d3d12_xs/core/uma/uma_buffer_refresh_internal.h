@@ -105,6 +105,29 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> summaryFbRegEpoch{0ull};
     std::atomic<UINT64> summaryFbMirrorEpoch{0ull};
     std::atomic<UINT64> summaryFbTlsCache{0ull};
+    std::atomic<UINT64> summaryFbInvalidContext{0ull};
+    std::atomic<UINT64> summaryFbBindingStale{0ull};
+    std::atomic<UINT64> summaryFbBackingExpired{0ull};
+    std::atomic<UINT64> summaryFbForgetOrReset{0ull};
+    std::atomic<UINT64> summarySpanRefreshFailed{0ull};
+    std::atomic<UINT64> summaryPlanHits{0ull};
+    std::atomic<UINT64> summaryPlanMisses{0ull};
+    std::atomic<UINT64> tablePlanHits{0ull};
+    std::atomic<UINT64> tablePlanMisses{0ull};
+    std::atomic<UINT64> rootVaCacheHits{0ull};
+    std::atomic<UINT64> rootVaCacheMisses{0ull};
+    std::atomic<UINT64> attrDedupInvalidExternalWrite{0ull};
+    std::atomic<UINT64> attrDedupInvalidLocal{0ull};
+    std::atomic<UINT64> attrDedupInvalidUnrelated{0ull};
+    std::atomic<UINT64> attrPlanInvalidExternalWrite{0ull};
+    std::atomic<UINT64> attrPlanInvalidLocal{0ull};
+    std::atomic<UINT64> attrPlanInvalidUnrelated{0ull};
+    std::atomic<UINT64> attrListBindInvalidLocal{0ull};
+    std::atomic<UINT64> attrListBindInvalidUnrelated{0ull};
+    std::atomic<UINT64> attrRegRepeeksTotal{0ull};
+    std::atomic<UINT64> attrRegRepeeksUnrelated{0ull};
+    std::atomic<UINT64> attrPlanRescanBytes{0ull};
+    std::atomic<UINT64> attrUnrelatedRescanBytes{0ull};
 };
 
 [[nodiscard]] inline bool IsUmaPhaseProfileEnabled() noexcept

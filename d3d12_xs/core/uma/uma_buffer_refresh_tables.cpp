@@ -914,6 +914,7 @@ UINT RefreshTranslatedTableUmaBuffers(
             // already recorded into (listKey, listIdentity, listGeneration) with no
             // intervening Forget/Reset/Registry/Mirror change, return 0 in O(1).
             bool recordedOnThisList = false;
+            // The shared table-cache entry is not used for cross-list attribution; per-list dedup state remains authoritative.
             if (ctx.deferSyncToSubmit && ctx.listKey != nullptr) {
                 for (const auto& lr : cacheEntry.lastRecorded) {
                     if (lr.listKey == ctx.listKey &&

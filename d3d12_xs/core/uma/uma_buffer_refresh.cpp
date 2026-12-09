@@ -4694,6 +4694,10 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
     UINT64 curRegInstGen = 0ull;
     UINT64 curRegEpoch = 0ull;
     bool regCacheEligible = (bindingToken == 0ull);
+    bool hadStaleListBindEpoch = false;
+    ID3D12Resource* prevListBindNative = nullptr;
+    // Hold a strong reference from lookup so weak expiry during revalidation cannot by itself classify the bind as local.
+    std::shared_ptr<BufferSyncRecord> prevListBindRec;
     if (deferredHotPath && inputResource != nullptr && titleBaseAddr >= 0x10000ull &&
         rangeBytes != 0ull &&
         (isProjectedBuffer || nativeBaseOffset == 0ull) &&
@@ -4732,67 +4736,72 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
                         e.nativeBaseOffset == nativeBaseOffset &&
                         e.isProjectedBuffer == isProjectedBuffer &&
                         e.requireGpuReadOnlyUpload == ctx.requireGpuReadOnlyUpload &&
-                        (bindingToken == 0ull ||
-                         (e.registryInstanceGen == curRegInstGen && e.registryEpoch == curRegEpoch))) {
-                        if (e.skipKind != 0u) {
-                            g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
-                            g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
-                            result.status = UmaBufferRefreshStatus::UpToDate;
-                            return result;
-                        }
-                        if (e.clampedSpan == 0ull || offsetBytes >= e.clampedSpan) {
-                            g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
-                            result.status = UmaBufferRefreshStatus::SkippedInvalid;
-                            return result;
-                        }
-                        const UINT64 endBytes = (rangeBytes <= e.clampedSpan - offsetBytes)
-                            ? (offsetBytes + rangeBytes)
-                            : e.clampedSpan;
-                        if (offsetBytes >= e.coveredBegin && endBytes <= e.coveredEnd) {
-                            g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
-                            g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
-                            g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
-                            result.status = UmaBufferRefreshStatus::UpToDate;
-                            return result;
-                        }
-                        if (auto rec = e.record.lock()) {
-                            if (rec->alive.load(std::memory_order_acquire) &&
-                                rec->nativeBuffer == e.nativeBuffer) {
-                                const uint8_t curSkip = rec->bindlessSkipKind.load(std::memory_order_acquire);
-                                if (curSkip != 0u) {
-                                    e.skipKind = curSkip;
-                                    g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
-                                    g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
-                                    result.status = UmaBufferRefreshStatus::UpToDate;
-                                    return result;
-                                }
-                                UmaBufferBinding fastBinding;
-                                fastBinding.token = bindingToken;
-                                fastBinding.nativeBaseOffset = nativeBaseOffset;
-                                fastBinding.isProjectedBuffer = isProjectedBuffer;
-                                if (bindingToken != 0ull && ctx.resourceRegistry) {
-                                    fastBinding.registry = ctx.resourceRegistry->weak_from_this();
-                                }
-                                RecordListDeferredBufferRefWithBucket(
-                                    listCacheSlot->bucketOpaque, ctx.device, ctx.listKey,
-                                    ctx.listIdentity, bucketGeneration,
-                                    rec, e.nativeBuffer, titleBaseAddr, backingBytes,
-                                    offsetBytes, endBytes, ctx.requireGpuReadOnlyUpload, fastBinding);
-                                if (offsetBytes <= e.coveredEnd && endBytes >= e.coveredBegin) {
-                                    e.coveredBegin = (std::min)(e.coveredBegin, offsetBytes);
-                                    e.coveredEnd = (std::max)(e.coveredEnd, endBytes);
-                                } else {
-                                    e.coveredBegin = offsetBytes;
-                                    e.coveredEnd = endBytes;
-                                }
+                        (bindingToken == 0ull || e.registryInstanceGen == curRegInstGen)) {
+                        if (bindingToken != 0ull && e.registryEpoch != curRegEpoch) {
+                            hadStaleListBindEpoch = true;
+                            prevListBindNative = e.nativeBuffer;
+                            prevListBindRec = e.record.lock();
+                        } else {
+                            if (e.skipKind != 0u) {
+                                g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                                g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                                result.status = UmaBufferRefreshStatus::UpToDate;
+                                return result;
+                            }
+                            if (e.clampedSpan == 0ull || offsetBytes >= e.clampedSpan) {
+                                g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                                result.status = UmaBufferRefreshStatus::SkippedInvalid;
+                                return result;
+                            }
+                            const UINT64 endBytes = (rangeBytes <= e.clampedSpan - offsetBytes)
+                                ? (offsetBytes + rangeBytes)
+                                : e.clampedSpan;
+                            if (offsetBytes >= e.coveredBegin && endBytes <= e.coveredEnd) {
                                 g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
                                 g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
                                 g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
                                 result.status = UmaBufferRefreshStatus::UpToDate;
                                 return result;
                             }
+                            if (auto rec = e.record.lock()) {
+                                if (rec->alive.load(std::memory_order_acquire) &&
+                                    rec->nativeBuffer == e.nativeBuffer) {
+                                    const uint8_t curSkip = rec->bindlessSkipKind.load(std::memory_order_acquire);
+                                    if (curSkip != 0u) {
+                                        e.skipKind = curSkip;
+                                        g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                                        g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                                        result.status = UmaBufferRefreshStatus::UpToDate;
+                                        return result;
+                                    }
+                                    UmaBufferBinding fastBinding;
+                                    fastBinding.token = bindingToken;
+                                    fastBinding.nativeBaseOffset = nativeBaseOffset;
+                                    fastBinding.isProjectedBuffer = isProjectedBuffer;
+                                    if (bindingToken != 0ull && ctx.resourceRegistry) {
+                                        fastBinding.registry = ctx.resourceRegistry->weak_from_this();
+                                    }
+                                    RecordListDeferredBufferRefWithBucket(
+                                        listCacheSlot->bucketOpaque, ctx.device, ctx.listKey,
+                                        ctx.listIdentity, bucketGeneration,
+                                        rec, e.nativeBuffer, titleBaseAddr, backingBytes,
+                                        offsetBytes, endBytes, ctx.requireGpuReadOnlyUpload, fastBinding);
+                                    if (offsetBytes <= e.coveredEnd && endBytes >= e.coveredBegin) {
+                                        e.coveredBegin = (std::min)(e.coveredBegin, offsetBytes);
+                                        e.coveredEnd = (std::max)(e.coveredEnd, endBytes);
+                                    } else {
+                                        e.coveredBegin = offsetBytes;
+                                        e.coveredEnd = endBytes;
+                                    }
+                                    g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                                    g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+                                    g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                                    result.status = UmaBufferRefreshStatus::UpToDate;
+                                    return result;
+                                }
+                            }
+                            listCacheSlot->slotGen[cacheSlotIdx] = 0u;
                         }
-                        listCacheSlot->slotGen[cacheSlotIdx] = 0u;
                     }
                 }
             }
@@ -4842,6 +4851,19 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
         result.status = binding.IsCurrent(nativeBuffer)
             ? UmaBufferRefreshStatus::Error : UmaBufferRefreshStatus::SkippedInvalid;
         return result;
+    }
+    if (hadStaleListBindEpoch) {
+        const bool sameBind =
+            (nativeBuffer == prevListBindNative) &&
+            (prevListBindRec != nullptr) &&
+            (prevListBindRec.get() == rec.get()) &&
+            rec->alive.load(std::memory_order_acquire);
+        if (sameBind && ctx.resourceRegistry &&
+            ctx.resourceRegistry->BufferMutationEpoch() == curRegEpoch) {
+            g_stats.attrListBindInvalidUnrelated.fetch_add(1ull, std::memory_order_relaxed);
+        } else if (!sameBind) {
+            g_stats.attrListBindInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
+        }
     }
     const auto storeListCacheEntry = [&](uint8_t skipKindVal, UINT64 spanVal, UINT64 covBegin, UINT64 covEnd) noexcept {
         if (!listCacheSlot || (wasWrapped && bindingToken == 0ull)) {
