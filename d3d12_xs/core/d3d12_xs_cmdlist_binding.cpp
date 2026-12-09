@@ -2941,8 +2941,7 @@ HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attempte
     }
     HRESULT hr = S_FALSE;
     auto& lazy = cache::LazyComputePsoRegistry::Global();
-    if (auto mat = lazy.ResolveOnBind(titlePso, true,
-                                      nullptr, &hr, /*unregisterOnResolve=*/false)) {
+    if (auto mat = lazy.ResolveOnBind(titlePso, &hr)) {
         hr = registry->AttachTranslatedOverlay(
             titlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan);
         if (SUCCEEDED(hr)) {

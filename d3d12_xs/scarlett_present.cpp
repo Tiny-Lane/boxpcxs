@@ -293,31 +293,27 @@ HRESULT ScarlettPresenter::Present(
     // Diagnostic captures are bounded, disabled by default, and recorded on
     // the same queue as composition. Capture inputs and output without HUD.
     bool captureFrame = false;
-    bool probePresentFrame = false;
-    if (is3dFrame && (ScarlettPresentCapture::Directory() || ScarlettPassProbeCapture::IsEnabled())) {
+    if (is3dFrame && ScarlettPresentCapture::Directory()) {
         ++diagnostic3dCount_;
-        if (ScarlettPresentCapture::Directory()) {
-            if (diagnostic3dCount_ <= 48u) {
-                captureFrame = ((diagnostic3dCount_ - 1u) % 4u == 0u);
-            } else if (diagnostic3dCount_ <= 480u) {
-                captureFrame = ((diagnostic3dCount_ - 49u) % 12u == 0u);
-            }
+        if (diagnostic3dCount_ <= 48u) {
+            captureFrame = ((diagnostic3dCount_ - 1u) % 4u == 0u);
+        } else if (diagnostic3dCount_ <= 480u) {
+            captureFrame = ((diagnostic3dCount_ - 49u) % 12u == 0u);
         }
-        probePresentFrame = ScarlettPassProbeCapture::IsTarget3dFrame(diagnostic3dCount_);
     }
-    const wchar_t* selectedDir = selectedFrame.present ? ScarlettGbufferCapture::OutputDir() : nullptr;
-    const wchar_t* probeDir = probePresentFrame ? ScarlettPassProbeCapture::OutputDir() : nullptr;
+    // Targeted reads are keyed by the title's scene and PresentX interval
+    // sent by the caller, never by the presenter's preview counter above.
+    const bool gbufferSelected = selectedFrame.present && ScarlettGbufferCapture::IsEnabled() &&
+        ScarlettGbufferCapture::IsTarget3dFrame(selectedFrame.scene);
+    const wchar_t* selectedDir = selectedFrame.present
+        ? (gbufferSelected ? ScarlettGbufferCapture::OutputDir() : ScarlettPassProbeCapture::OutputDir())
+        : nullptr;
     if (selectedDir) {
         slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, selectedFrame.scene, 0u,
                                 selectedDir, selectedFrame.present);
         if (useCompose) {
             slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, selectedFrame.scene, 1u,
                                     selectedDir, selectedFrame.present);
-        }
-    } else if (probeDir) {
-        slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, diagnostic3dCount_, 0u, probeDir);
-        if (useCompose) {
-            slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, diagnostic3dCount_, 1u, probeDir);
         }
     } else if (captureFrame) {
         slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, diagnostic3dCount_, 0);
@@ -362,8 +358,6 @@ HRESULT ScarlettPresenter::Present(
     if (selectedDir) {
         slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, selectedFrame.scene, 2u,
                                 selectedDir, selectedFrame.present);
-    } else if (probeDir) {
-        slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, diagnostic3dCount_, 2u, probeDir);
     } else if (captureFrame) {
         slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, diagnostic3dCount_, 2u);
     }
@@ -378,7 +372,7 @@ HRESULT ScarlettPresenter::Present(
     slot.inFlightSource = source0;
     slot.inFlightSource1 = source1;
     ID3D12CommandList* lists[]{&commands};
-    if (selectedDir) ScarlettGbufferCapture::SealPresent(selectedFrame);
+    if (gbufferSelected) ScarlettGbufferCapture::SealPresent(selectedFrame);
     queue->ExecuteCommandLists(1, lists);
     UINT flags = 0u;
     if (syncInterval_ == 0u && presentTearingEnabled_ &&

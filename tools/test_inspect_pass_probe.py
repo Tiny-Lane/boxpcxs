@@ -33,10 +33,11 @@ class ProbeEvidence(unittest.TestCase):
         for tag in ("gb_rt0", "gb_depth"):
             (self.root / f"pass_f0084_s00_{tag}.bmp").write_bytes(header + bytes(4))
 
-    def report(self, probes=(DEPTH, COLOR, META), sidecar=(PRESENT, RECORD, SUBMIT), require_frame_chain=False):
+    def report(self, probes=(DEPTH, COLOR, META), sidecar=(PRESENT, RECORD, SUBMIT),
+               require_frame_chain=False, require_external_pair=False):
         (self.root / "capture_f0084.txt").write_text("\n".join(sidecar), encoding="utf-8")
         (self.root / "pass_probe_f0084.txt").write_text("\n".join(probes), encoding="utf-8")
-        return inspect(self.root, 84, require_frame_chain)
+        return inspect(self.root, 84, require_frame_chain, require_external_pair)
 
     def test_correlates_even_when_completion_records_arrive_out_of_order(self):
         p, = self.report()["probes"]
@@ -134,6 +135,56 @@ class ProbeEvidence(unittest.TestCase):
             self.assertFalse(self.report(base, records, True)["frame_chain"]["complete"])
         (self.root / "scene_f0084_p8722_color0.bmp").write_bytes(data[:-1])
         self.assertFalse(self.report(base, side, True)["frame_chain"]["complete"])
+
+
+    def test_interval_tagged_external_pair_needs_no_gbuffer_and_does_not_join_preview_ordinal(self):
+        data = bytearray(54 + 64 * 3 * 36)
+        struct.pack_into("<2sIIIIiiHHI", data, 0, b"BM", len(data), 0, 54, 40, 64, -36, 1, 24, 0)
+        post = (META.replace("seq=0", "schema=2 scene=84 seq=10")
+                    .replace("command-list-close", "external-upscale-post"))
+        incoming = (COLOR.replace("seq=0", "seq=10 schema=2 scene=84 phase=external-upscale-post")
+                         .replace("gb_rt0", "fsr_in").replace("0xD1", "0xE1"))
+        outgoing = incoming.replace("fsr_in", "fsr_out").replace("0xE1", "0xE2")
+        for tag in ("fsr_in", "fsr_out"):
+            (self.root / f"pass_f0084_p8722_s10_{tag}.bmp").write_bytes(data)
+        planes = []
+        for i in (0, 2):
+            (self.root / f"scene_f0084_p8722_color{i}.bmp").write_bytes(data)
+            (self.root / f"frame_000084_p{i}.bmp").write_bytes(data)
+            planes.append(f"present-readback present=8722 plane={i} size=320x180 saved=1 "
+                          f"expectedBytes={len(data)} writtenBytes={len(data)} actualBytes={len(data)} status=ok")
+        confirmed = PRESENT.replace("tokens=0/17441", "tokens=17441/0")
+        report = self.report((post, outgoing, incoming), (confirmed, *planes), require_external_pair=True)
+        self.assertEqual(report["scene_3d_ordinal"], 84)
+        self.assertEqual(report["frame_chain"]["presentx_interval"], 8722)
+        self.assertTrue(report["frame_chain"]["complete"], report)
+        self.assertEqual(report["frame_chain"]["external_seqs"], [10])
+        self.assertEqual(report["frame_chain"]["planes"], [0, 2])
+        self.assertEqual(report["probes"][0]["targets"][0]["file"], "pass_f0084_p8722_s10_fsr_out.bmp")
+
+        for invalid in ((post, incoming),                         # not a pair
+                        (post, incoming, outgoing, outgoing),     # duplicate output
+                        (post, incoming, outgoing.replace("0xE2", "0xE1")),  # aliases input
+                        (post, incoming, outgoing.replace("scene=84", "scene=85")),
+                        (post, incoming, outgoing.replace("schema=2 ", "")),
+                        (post, incoming, outgoing.replace("phase=external-upscale-post", "phase=command-list-close")),
+                        (post.replace("seq=10", "seq=9"), incoming.replace("seq=10", "seq=9"),
+                         outgoing.replace("seq=10", "seq=9")),
+                        (post.replace("completed=45045", "completed=45026"), incoming, outgoing)):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(self.report(invalid, (confirmed, *planes),
+                                             require_external_pair=True)["frame_chain"]["complete"])
+        for wrong_sidecar in ((confirmed,), (confirmed, confirmed, *planes),
+                              (confirmed, *(r.replace("8722", "84") for r in planes)),
+                              (confirmed.replace("confirmed-present=8722", "confirmed-present=84"), *planes)):
+            self.assertFalse(self.report((post, incoming, outgoing), wrong_sidecar,
+                                         require_external_pair=True)["frame_chain"]["complete"])
+        # A valid legacy name or the generic native preview must not rescue a
+        # missing bitmap with the interval explicitly required by schema 2.
+        (self.root / "pass_f0084_s10_fsr_out.bmp").write_bytes(data)
+        (self.root / "pass_f0084_p8722_s10_fsr_out.bmp").unlink()
+        self.assertFalse(self.report((post, incoming, outgoing), (confirmed, *planes),
+                                     require_external_pair=True)["frame_chain"]["complete"])
 
 
 if __name__ == "__main__":

@@ -110,7 +110,6 @@ public:
         D3D12_ROOT_PARAMETER_TYPE type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         UINT num32BitValues = 0u;
         UINT numRanges = 0u;
-        UINT shaderRegister = 0u;
         UINT registerSpace = 0u;
         UINT tableDescriptorCount = 0u;
         bool tableHasUnboundedRange = false;

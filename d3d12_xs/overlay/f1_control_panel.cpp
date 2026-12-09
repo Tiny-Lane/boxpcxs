@@ -21,6 +21,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <numeric>
 #include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
@@ -1557,11 +1559,15 @@ void F1ControlPanel::RefreshProcessMemoryLocked() noexcept
 
 void F1ControlPanel::PushFrameTimingSampleLocked(double frameMs) noexcept
 {
-    if (!(frameMs > 0.0) || !std::isfinite(frameMs)) {
+    if (!(frameMs > 0.0 && frameMs <= std::numeric_limits<float>::max())) {
+        return; // Missing, non-finite or too large for the float ring.
+    }
+    const float sample = static_cast<float>(frameMs);
+    if (sample == 0.0f) {
         return;
     }
-    const float clamped = static_cast<float>(std::clamp(frameMs, 0.05, 500.0));
-    frameTimeRing_[frameTimeHead_] = clamped;
+    // Record the real frame time even when the plot clips a long hitch.
+    frameTimeRing_[frameTimeHead_] = sample;
     frameTimeHead_ = (frameTimeHead_ + 1u) % kFrameHistoryCapacity;
     if (frameTimeCount_ < kFrameHistoryCapacity) {
         ++frameTimeCount_;
@@ -1584,7 +1590,7 @@ void F1ControlPanel::ComputeFrameTimeStatsLocked(
     const UINT mid = frameTimeCount_ / 2u;
     outMedianMs = (frameTimeCount_ % 2u == 1u)
         ? sorted[mid]
-        : 0.5f * (sorted[mid - 1u] + sorted[mid]);
+        : std::midpoint(sorted[mid - 1u], sorted[mid]);
     const UINT p95Idx = std::min(
         frameTimeCount_ - 1u,
         static_cast<UINT>(static_cast<double>(frameTimeCount_ - 1u) * 0.95));
@@ -1754,7 +1760,9 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
             for (UINT i = 0u; i < frameTimeCount_; ++i) {
                 ordered[i] = frameTimeRing_[(start + i) % kFrameHistoryCapacity];
             }
-            const float scaleMax = std::max(33.4f, std::min(250.0f, p95Ms * 1.25f));
+            // ImGui clips plot coordinates to this range without clipping the samples.
+            const float scaleMax = static_cast<float>(
+                std::clamp(static_cast<double>(p95Ms) * 1.25, 33.4, 250.0));
             ImGui::PlotLines(
                 "##frametime_graph",
                 ordered.data(),

@@ -2841,17 +2841,13 @@ try
     }
     phases.compileAndStore = [&](TranslatedPipelineLibrary* activeLib,
                                  ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-        const HRESULT hr = CompileAndStorePreparedComputePso(
+        return CompileAndStorePreparedComputePso(
             device, activeLib, prepared,
             /*storeToLibrary=*/!options.driverWarmOnly,
             options.recordSlowHistory,
             outPso,
             &outResult.coldCompileUs,
             &outResult.storedToLibrary);
-        if (SUCCEEDED(hr)) {
-            outResult.compiledCold = true;
-        }
-        return hr;
     };
     phases.publish = [&](HRESULT hr,
                          ComPtr<ID3D12PipelineState> built,
@@ -4038,12 +4034,8 @@ void LazyComputePsoRegistry::PromotePrewarmOnBind(const void* titlePsoKey) noexc
 
 std::shared_ptr<const MaterializedComputePso> LazyComputePsoRegistry::ResolveOnBind(
     const void* titlePsoKey,
-    bool syncOnMiss,
-    bool* outJustMaterialized,
-    HRESULT* outHr,
-    bool unregisterOnResolve) noexcept
+    HRESULT* outHr) noexcept
 {
-    if (outJustMaterialized) *outJustMaterialized = false;
     if (outHr) *outHr = S_FALSE;
     if (!titlePsoKey) return nullptr;
 
@@ -4058,13 +4050,8 @@ std::shared_ptr<const MaterializedComputePso> LazyComputePsoRegistry::ResolveOnB
         handle = it->second;
     }
     if (!handle) return nullptr;
-    bool justMat = false;
-    auto resolved = handle->Resolve(syncOnMiss, &justMat, outHr);
-    if (outJustMaterialized) *outJustMaterialized = justMat;
-    if (resolved && unregisterOnResolve) {
-        Unregister(titlePsoKey);
-    }
-    return resolved;
+    // The title entry stays registered until the caller attaches the overlay.
+    return handle->Resolve(/*syncOnMiss=*/true, /*outJustMaterialized=*/nullptr, outHr);
 }
 
 void LazyComputePsoRegistry::Unregister(const void* titlePsoKey) noexcept

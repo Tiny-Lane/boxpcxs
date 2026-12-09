@@ -591,7 +591,6 @@ struct UnifiedComputeBuildResult {
     std::wstring cacheKey;
     bool loadedFromCache = false;
     bool loadedFromDedup = false;
-    bool compiledCold = false;
     bool missingInInspect = false;
     bool storedToLibrary = false;
     uint64_t prepareUs = 0ull;
@@ -673,10 +672,7 @@ public:
     void PromotePrewarmOnBind(const void* titlePsoKey) noexcept;
     [[nodiscard]] std::shared_ptr<const MaterializedComputePso> ResolveOnBind(
         const void* titlePsoKey,
-        bool syncOnMiss = true,
-        bool* outJustMaterialized = nullptr,
-        HRESULT* outHr = nullptr,
-        bool unregisterOnResolve = true) noexcept;
+        HRESULT* outHr = nullptr) noexcept;
     void Unregister(const void* titlePsoKey) noexcept;
     void ClearForDevice(ID3D12Device* device) noexcept;
     void Clear() noexcept;

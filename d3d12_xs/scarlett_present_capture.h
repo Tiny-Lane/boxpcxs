@@ -1241,12 +1241,15 @@ inline constexpr GUID kScarlettPassProbeLeaseIid = {
 };
 
 // Opt-in per-pass GPU readback probe for C05 black-screen / HDR / FSR forensics.
-// Controlled by PC_COMPAT_D3D12_PASS_PROBE_FRAMES (up to 16 comma-separated 3D
-// frame ordinals) and optional PC_COMPAT_D3D12_PASS_PROBE_DIR (falling back to
-// G-Buffer/Present capture dir). Zero overhead when unset.
+// Controlled by PC_COMPAT_D3D12_PASS_PROBE_FRAMES (up to 16 comma-separated
+// scene ordinals) and optional PC_COMPAT_D3D12_PASS_PROBE_DIR (falling back to
+// G-Buffer/Present capture dir). Only configured scenes can allocate readbacks.
 struct ScarlettPassProbeCapture final {
     static constexpr UINT kMaxTargetFrames = 16u;
     static constexpr UINT kMaxProbesPerFrame = 12u;
+    static constexpr UINT kExternalProbeSlots = 2u;
+    static constexpr UINT kCloseProbeSlots = kMaxProbesPerFrame - kExternalProbeSlots;
+    enum class ProbeKind { Close, External };
 
     struct FrameConfig {
         std::array<UINT, kMaxTargetFrames> frames{};
@@ -1311,9 +1314,37 @@ struct ScarlettPassProbeCapture final {
         return IsEnabled() && FrameSlot(scene) < kMaxTargetFrames;
     }
 
-    static std::atomic<UINT>& ProbeCounter(UINT slot) noexcept {
-        static std::array<std::atomic<UINT>, kMaxTargetFrames + 1u> counters{};
-        return counters[(slot < kMaxTargetFrames) ? slot : kMaxTargetFrames];
+    static UINT ReserveProbe(ScarlettCaptureFrame frame, ProbeKind kind) noexcept {
+        const UINT slot = FrameSlot(frame.scene);
+        if (!frame.present || slot >= kMaxTargetFrames || !OutputDir()) return kMaxProbesPerFrame;
+
+        // Keep the original per-scene readback cap. Close must not exhaust the
+        // two reserved external-pair slots, regardless of recording order.
+        struct Counters {
+            std::atomic<UINT> close{0u};
+            std::atomic<UINT> external{0u};
+        };
+        static std::array<Counters, kMaxTargetFrames> counters{};
+        const bool external = kind == ProbeKind::External;
+        auto& used = external ? counters[slot].external : counters[slot].close;
+        const UINT limit = external ? kExternalProbeSlots : kCloseProbeSlots;
+        UINT next = used.load(std::memory_order_relaxed);
+        while (next < limit) {
+            if (used.compare_exchange_weak(next, next + 1u, std::memory_order_relaxed)) {
+                return (external ? kCloseProbeSlots : 0u) + next;
+            }
+        }
+        return kMaxProbesPerFrame;
+    }
+
+    // PASS_PROBE-only captures use the same PresentX interval as recorded
+    // probes. The G-buffer path writes its own confirmation when selected.
+    static void RecordPresent(ScarlettCaptureFrame frame, ScarlettCaptureFrame confirmed,
+        ID3D12CommandQueue* queue, UINT64 plane0Token, UINT64 plane1Token, HRESULT hr) noexcept {
+        present_capture_detail::WriteCaptureEvent(OutputDir(), frame.scene,
+            "present present=%llu confirmed-scene=%u confirmed-present=%llu queue=%p tokens=%llu/%llu hr=0x%08lX",
+            frame.present, confirmed.scene, confirmed.present, static_cast<void*>(queue),
+            plane0Token, plane1Token, static_cast<DWORD>(hr));
     }
 
     static void WriteProbeLine(const wchar_t* directory, UINT scene, const char* fmt, ...) noexcept {
@@ -1384,10 +1415,10 @@ struct ScarlettPassProbeCapture final {
                 // Last COM reference: all calls stamping this lease have released
                 // their QI reference. No file writes occur on the submission path.
                 WriteProbeLine(OutputDir(), frame.scene,
-                    "probe-retire seq=%u present=%llu phase=%s native-list=0x%llx list-id=%llu recording=%llu "
+                    "probe-retire schema=2 scene=%u seq=%u present=%llu phase=%s native-list=0x%llx list-id=%llu recording=%llu "
                     "submissions=%u submit-scene=%u submit-present=%llu queue=0x%llx token=%llu "
                     "fence=%p value=%llu completed=%llu",
-                    probeSeq, frame.present, phase, static_cast<unsigned long long>(nativeList), listId, recording,
+                    frame.scene, probeSeq, frame.present, phase, static_cast<unsigned long long>(nativeList), listId, recording,
                     stampCount, submitFrame.scene, submitFrame.present, static_cast<unsigned long long>(submitQueue),
                     submitToken, static_cast<void*>(retirementFence.Get()), retireVal, completed);
                 if (retirementFence && retireVal && completed != UINT64_MAX && completed >= retireVal) {
@@ -1550,8 +1581,8 @@ struct ScarlettPassProbeCapture final {
             t.readback.Reset();
 
             wchar_t bmpPath[560]{};
-            const int pn = swprintf_s(bmpPath, L"%ls\\pass_f%04u_s%02u_%hs.bmp",
-                                      OutputDir(), frame.scene, probeSeq, t.tag);
+            const int pn = swprintf_s(bmpPath, L"%ls\\pass_f%04u_p%llu_s%02u_%hs.bmp",
+                                      OutputDir(), frame.scene, frame.present, probeSeq, t.tag);
             const auto art = present_capture_detail::WriteTopDownBmp24(
                 pn > 0 ? bmpPath : nullptr, ow, oh, bgrBuf.empty() ? nullptr : bgrBuf.data(), rowStride);
             const double cnt = static_cast<double>(UINT64(ow) * oh);
@@ -1563,21 +1594,21 @@ struct ScarlettPassProbeCapture final {
             const double x0 = (maxV[0] > -1e29) ? maxV[0] : 0.0;
             const double x1 = (maxV[1] > -1e29) ? maxV[1] : 0.0;
             const double x2 = (maxV[2] > -1e29) ? maxV[2] : 0.0;
-            Trace("[pc_compat][pass_probe] frame=%u seq=%u tag=%s size=%ux%u resFmt=%u viewFmt=%u draws=%u rts=%u "
+            Trace("[pc_compat][pass_probe] scene=%u presentx-interval=%llu seq=%u tag=%s size=%ux%u resFmt=%u viewFmt=%u draws=%u rts=%u "
                   "nz=%.4f zero=%.4f ditherLow=%.4f nan=%llu inf=%llu neg=%llu "
                   "mean=%.4f,%.4f,%.4f min=%.4f,%.4f,%.4f max=%.4f,%.4f,%.4f saved=%u",
-                  frame.scene, probeSeq, t.tag, w, h, static_cast<UINT>(t.resFmt), static_cast<UINT>(t.viewFmt),
+                  frame.scene, frame.present, probeSeq, t.tag, w, h, static_cast<UINT>(t.resFmt), static_cast<UINT>(t.viewFmt),
                   draws, rtCount, nzCnt / cnt, zeroCnt / cnt, ditherLowCnt / cnt,
                   static_cast<unsigned long long>(nanCnt), static_cast<unsigned long long>(infCnt),
                   static_cast<unsigned long long>(negCnt),
                   sum[0] / validCnt, sum[1] / validCnt, sum[2] / validCnt,
                   m0, m1, m2, x0, x1, x2, art.Saved() ? 1u : 0u);
             WriteProbeLine(OutputDir(), frame.scene,
-                "seq=%u present=%llu tag=%s size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u draws=%u rts=%u "
+                "seq=%u schema=2 scene=%u present=%llu phase=%s tag=%s size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u draws=%u rts=%u "
                 "nz=%.4f zero=%.4f ditherLow=%.4f nan=%llu inf=%llu neg=%llu "
                 "mean=%.5f,%.5f,%.5f min=%.5f,%.5f,%.5f max=%.5f,%.5f,%.5f saved=%u "
                 "source-resource=0x%llx subresource=%u",
-                probeSeq, frame.present, t.tag, w, h, static_cast<UINT>(t.resFmt),
+                probeSeq, frame.scene, frame.present, phase, t.tag, w, h, static_cast<UINT>(t.resFmt),
                 static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt), draws, rtCount,
                 nzCnt / cnt, zeroCnt / cnt, ditherLowCnt / cnt,
                 static_cast<unsigned long long>(nanCnt), static_cast<unsigned long long>(infCnt),
@@ -1708,18 +1739,18 @@ struct ScarlettPassProbeCapture final {
         ID3D12Device* dev, ID3D12GraphicsCommandList* cmd, ScarlettCaptureFrame frame,
         ID3D12Resource* colorIn, ID3D12Resource* outputOut, DXGI_FORMAT outputFmt) noexcept
     {
-        if (!dev || !cmd || !IsTarget3dFrame(frame.scene)) return {};
-        const UINT slot = FrameSlot(frame.scene);
-        const UINT seq = ProbeCounter(slot).fetch_add(1u, std::memory_order_relaxed);
-        if (seq >= kMaxProbesPerFrame) return {};
+        // A single texture cannot provide two distinct diagnostic samples.
+        if (!dev || !cmd || !colorIn || !outputOut || colorIn == outputOut) return {};
+        const UINT seq = ReserveProbe(frame, ProbeKind::External);
+        if (seq == kMaxProbesPerFrame) return {};
         auto* lease = new (std::nothrow) ProbeLease();
         if (!lease) return {};
         lease->frame = frame;
         lease->probeSeq = seq;
         lease->nativeList = reinterpret_cast<uintptr_t>(cmd);
         lease->phase = "external-upscale-post";
-        HRESULT hr0 = colorIn ? RecordOneTarget(*dev, *cmd, *colorIn, DXGI_FORMAT_UNKNOWN, "fsr_in", false, 0u, lease->targets[0]) : E_POINTER;
-        HRESULT hr1 = outputOut ? RecordOneTarget(*dev, *cmd, *outputOut, outputFmt, "fsr_out", false, 0u, lease->targets[1]) : E_POINTER;
+        const HRESULT hr0 = RecordOneTarget(*dev, *cmd, *colorIn, DXGI_FORMAT_UNKNOWN, "fsr_in", false, 0u, lease->targets[0]);
+        const HRESULT hr1 = RecordOneTarget(*dev, *cmd, *outputOut, outputFmt, "fsr_out", false, 0u, lease->targets[1]);
         if (FAILED(hr0) && FAILED(hr1)) {
             delete lease;
             return {};
@@ -1734,10 +1765,9 @@ struct ScarlettPassProbeCapture final {
         UINT draws, UINT rtCount, ID3D12Resource* rt0, DXGI_FORMAT rt0Fmt,
         ID3D12Resource* dsv, DXGI_FORMAT dsvFmt, UINT depthSubresource) noexcept
     {
-        if (!dev || !cmd || !IsTarget3dFrame(frame.scene) || !rt0) return {};
-        const UINT slot = FrameSlot(frame.scene);
-        const UINT seq = ProbeCounter(slot).fetch_add(1u, std::memory_order_relaxed);
-        if (seq >= kMaxProbesPerFrame) return {};
+        if (!dev || !cmd || !rt0) return {};
+        const UINT seq = ReserveProbe(frame, ProbeKind::Close);
+        if (seq == kMaxProbesPerFrame) return {};
         auto* lease = new (std::nothrow) ProbeLease();
         if (!lease) return {};
         lease->frame = frame;

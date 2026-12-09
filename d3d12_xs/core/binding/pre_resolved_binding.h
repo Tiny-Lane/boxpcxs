@@ -141,11 +141,8 @@ struct PreResolvedComputeBinding {
 
     pc_compat::scarlett_compute::ComputeResourceAccess access{};
     bool indexesGlobalHeap = false;
-    bool hasSlotStrides = false;
     bool needsBindlessUmaRefresh = false;
-    bool hasRootDescriptors = false;
     bool hasBoundedRoots = false;
-    bool readsBvhState = false;
     bool hasViewAddrSpecialUd = false;
     bool hasDispatchThreadsXUd = false;
     bool hasRootAddrUd = false;
@@ -200,7 +197,6 @@ struct PreResolvedGraphicsTablePlan {
     };
 
     std::vector<SlotSpec> slots;
-    bool hasAnyTableUd = false;
 };
 
 // Acquires or builds a cached PreResolvedGraphicsTablePlan in a bounded,

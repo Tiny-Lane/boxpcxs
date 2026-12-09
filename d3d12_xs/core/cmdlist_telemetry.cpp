@@ -466,8 +466,8 @@ public:
                 lastPresentQpc_ = now;
             }
             allFrames_.Record(dtMs, presMs, reclaimMs, effective3dDraws);
-            const bool is3d = (effective3dDraws > 0ull || isScene3dActive);
-            if (is3d) {
+            // PresentX classifies this frame; Close draw counts only supplement its totals.
+            if (isScene3dActive) {
                 if (!first3dFlushTriggered_) {
                     first3dFlushTriggered_ = true;
                     isFirst3d = true;
@@ -477,7 +477,7 @@ public:
                     RecordFrameExecutionLocked(now, dtMs, effective3dDraws);
                 }
             }
-            Record3dGapLocked(is3d, dtMs);
+            Record3dGapLocked(isScene3dActive, dtMs);
             presents = allFrames_.totalFrames;
         }
 

@@ -2773,6 +2773,15 @@ private:
         if (FAILED(buffer->Map(0u, &emptyRange, &mappedPtr)) || !mappedPtr) {
             return false;
         }
+        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+            // A dedicated buffer bypasses the slab owner. Track its committed
+            // footprint until recordings and any other native references are released.
+            const auto pool = usedGpuUpload ? pc_compat::PhysicalMemoryPool::Bind
+                                            : pc_compat::PhysicalMemoryPool::Upload;
+            (void)pc_compat::PhysicalAllocationLeaseTag::TagCommittedResource(
+                budget->Account(), device, buffer.Get(), pool, 0ull,
+                pc_compat::PhysicalBackingConsumer::Staging);
+        }
         outResource = std::move(buffer);
         outMapped = static_cast<std::byte*>(mappedPtr);
         outNeedsUnmap = true;

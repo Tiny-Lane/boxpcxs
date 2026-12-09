@@ -8,8 +8,123 @@
 // and concurrent CBV wrap/first-touch GPU readback (formerly Phase 6B, 9A, 27,
 // 29, and Phase 30 Parts D/N9a).
 
+namespace pc_compat::d3d12_internal::copy_detail {
+bool TryStageUmaPlacedTexture(
+    ScarlettCommandList* self,
+    const D3D12_TEXTURE_COPY_LOCATION& rawSrcLoc,
+    D3D12_TEXTURE_COPY_LOCATION& outStagedLoc,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outStagingKeepAlive,
+    UINT64 checkedProjectedSpan) noexcept;
+}
+
 namespace pc_compat::uma_coherency_test {
 namespace {
+
+int RunOneShotUmaStagingCharge()
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::d3d12_internal;
+    constexpr UINT kWidth = 2048u;
+    constexpr UINT kHeight = 1025u;
+    constexpr UINT kPitch = kWidth * 4u;
+    constexpr UINT64 kCopyBytes = UINT64{kPitch} * kHeight; // 8 MiB + 8 KiB
+    constexpr UINT64 kAllocationBytes = 8454144ull;
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H04b D3D12 device unavailable");
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> native;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
+                                        nullptr, IID_PPV_ARGS(&native)))) {
+        return ReturnTestBlocked("H04b recording setup unavailable");
+    }
+    ScarlettCommandList list(std::move(native), allocator.Get(), false, nullptr);
+    struct RestorePrimaryBudget {
+        std::shared_ptr<ScarlettVramBudget> previous = ScarlettVramBudget::GetPrimaryInstance();
+        ~RestorePrimaryBudget() { ScarlettVramBudget::SetPrimaryInstance(previous); }
+    } restoreBudget;
+    const auto budget = std::make_shared<ScarlettVramBudget>();
+    ScarlettVramBudget::SetPrimaryInstance(budget);
+
+    // Exercise the real CPU mirror-to-placed-footprint staging path without
+    // submitting GPU work. The title source must stay lazy throughout.
+    std::vector<std::byte> cpu(static_cast<size_t>(kCopyBytes));
+    cpu.front() = std::byte{0x74};
+    cpu.back() = std::byte{0x31};
+    ScarlettDevice title{};
+    title.desktop = device;
+    const D3D12_RESOURCE_DESC srcDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kCopyBytes,
+        1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> source;
+    if (FAILED(ScarlettDevice::CreateUmaResource(&title, cpu.data(), &srcDesc,
+                                                IID_PPV_ARGS(&source), "H04b")) ||
+        !source || ScarlettResource::UnwrapIfMaterialized(source.Get())) {
+        std::puts("[H04b] expected lazy title source");
+        return kTestRcFail;
+    }
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = source.Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, kWidth, kHeight, 1u, kPitch};
+    D3D12_TEXTURE_COPY_LOCATION staged{};
+    ComPtr<ID3D12Resource> staging;
+    if (!copy_detail::TryStageUmaPlacedTexture(&list, src, staged, staging, 0ull) ||
+        !staging || staged.pResource != staging.Get() || staged.PlacedFootprint.Offset != 0ull ||
+        ScarlettResource::UnwrapIfMaterialized(source.Get())) {
+        std::puts("[H04b] normal one-shot staging declined or materialized title source");
+        return kTestRcFail;
+    }
+    const auto actualDesc = staging->GetDesc();
+    D3D12_HEAP_PROPERTIES actualHeap{};
+    if (FAILED(staging->GetHeapProperties(&actualHeap, nullptr)) ||
+        actualHeap.Type != D3D12_HEAP_TYPE_UPLOAD || actualDesc.Width != kCopyBytes ||
+        device->GetResourceAllocationInfo(0u, 1u, &actualDesc).SizeInBytes != kAllocationBytes) {
+        std::puts("[H04b] native UPLOAD allocation footprint differs");
+        return kTestRcFail;
+    }
+    const auto accountMatches = [&](UINT64 bytes) {
+        const auto snap = budget->SnapshotPhysicalAccount();
+        return snap.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc) == bytes &&
+               snap.ConsumerBytes(PhysicalBackingConsumer::Staging, PhysicalMemoryPlace::Pc) == bytes &&
+               snap.TotalBytes(PhysicalMemoryPlace::Pc) == bytes &&
+               snap.TotalBytes(PhysicalMemoryPlace::Card) == 0ull &&
+               budget->LivePooledGpuUploadBytes() == 0ull;
+    };
+    if (!accountMatches(kAllocationBytes)) {
+        std::puts("[H04b] live one-shot staging upload lease missing or miscategorized");
+        return kTestRcFail;
+    }
+    const D3D12_RANGE read{0u, static_cast<SIZE_T>(kCopyBytes)};
+    void* mapped = nullptr;
+    if (FAILED(staging->Map(0u, &read, &mapped)) || !mapped) {
+        std::puts("[H04b] CPU staged-byte check could not map");
+        return kTestRcFail;
+    }
+    const auto* bytes = static_cast<const std::byte*>(mapped);
+    const bool matches = bytes[0] == cpu.front() && bytes[kCopyBytes - 1u] == cpu.back();
+    const D3D12_RANGE notWritten{0u, 0u};
+    staging->Unmap(0u, &notWritten);
+    if (!matches) {
+        std::puts("[H04b] staged source bytes differ");
+        return kTestRcFail;
+    }
+
+    auto keepAlive = staging;
+    staging.Reset();
+    if (!accountMatches(kAllocationBytes)) {
+        std::puts("[H04b] charge disappeared while an independent native reference remained");
+        return kTestRcFail;
+    }
+    keepAlive.Reset();
+    if (!accountMatches(0ull)) {
+        std::puts("[H04b] final native release did not retire the charge");
+        return kTestRcFail;
+    }
+    std::puts("[H04b] UPLOAD 8396800 B copied, native/account 8454144 B, final native release zero");
+    return kTestRcPass;
+}
 
 // Post-dispatch UAV barriers GPU readback oracle.
 int RunPostDispatchUavBarriers()
@@ -1591,6 +1706,10 @@ void RegisterGpuOwnershipAndReadbackCases(std::vector<pc_compat::test_runner::Ca
 {
     using pc_compat::test_runner::kDepGpu;
 
+    cases.push_back(MakeCaseSpec(
+        "h04b-one-shot-uma-staging-charge", "memory", "h04b,staging", kDepGpu, true, true, false,
+        "Large placed-footprint CPU staging charges native bytes until the final COM release",
+        &RunOneShotUmaStagingCharge));
     cases.push_back(MakeCaseSpec(
         "post-dispatch-uav-barriers", "memory", "gpu-ownership,uav", kDepGpu, true, true, false,
         "Post-dispatch UAV barriers GPU oracle",

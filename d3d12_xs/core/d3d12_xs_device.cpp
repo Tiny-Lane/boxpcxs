@@ -1564,13 +1564,12 @@ inline HRESULT FinalizeCreatedDesktopResource(
     UINT64 accountedBytes = 0ull;
     bool placedInL1 = false;
     if (accountVram) {
-        if (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            accountedBytes = nativeDesc.Width;
-        } else {
-            const auto allocInfo = self->desktop->GetResourceAllocationInfo(0u, 1u, &nativeDesc);
-            accountedBytes = (allocInfo.SizeInBytes != 0ull && allocInfo.SizeInBytes != UINT64_MAX)
-                ? allocInfo.SizeInBytes
-                : backingBytes;
+        const UINT64 allocationBytes =
+            pc_compat::physical_budget::GetCommittedAllocationBytes(self->desktop.Get(), nativeDesc);
+        if (allocationBytes != 0ull && allocationBytes != UINT64_MAX) {
+            accountedBytes = allocationBytes;
+        } else if (nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            accountedBytes = backingBytes;
         }
         if (hasNativeHeap) {
             placedInL1 =

@@ -1395,6 +1395,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
     ComPtr<ID3D12CommandQueue> activeQueue;
     ComPtr<IDXGIFactory2> activeFactory;
     pc_compat::ScarlettCaptureFrame selectedCaptureFrame{};
+    bool selectedCaptureIsGbuffer = false;
     HRESULT hr = self->submission.WithActiveQueue([&](ID3D12CommandQueue* queue) -> HRESULT {
         if (count && !self->cachedDxgiFactory) {
             const auto& runtime = Runtime();
@@ -1427,9 +1428,12 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             const bool is3dMode = (trMesh > 0ull) || (tr3d >= 8ull);
             pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global()
                 .NotifyPresent(is3dMode);
-            if (is3dMode && pc_compat::ScarlettGbufferCapture::IsEnabled()) {
+            if (is3dMode && (pc_compat::ScarlettGbufferCapture::IsEnabled() ||
+                             pc_compat::ScarlettPassProbeCapture::IsEnabled())) {
                 const auto frame = hudShared->NextCaptureFrame();
-                if (pc_compat::ScarlettGbufferCapture::IsTarget3dFrame(frame.scene)) {
+                selectedCaptureIsGbuffer = pc_compat::ScarlettGbufferCapture::IsEnabled() &&
+                    pc_compat::ScarlettGbufferCapture::IsTarget3dFrame(frame.scene);
+                if (selectedCaptureIsGbuffer || pc_compat::ScarlettPassProbeCapture::IsTarget3dFrame(frame.scene)) {
                     selectedCaptureFrame = frame;
                 }
             }
@@ -1666,9 +1670,15 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         self->activePassShared->ResetFrameCounters();
     }
     if (selectedCaptureFrame.present) {
-        pc_compat::ScarlettGbufferCapture::RecordPresent(
-            selectedCaptureFrame, confirmedCaptureFrame, activeQueue.Get(),
-            count && planes ? planes[0].token : 0ull, count >= 2u && planes ? planes[1].token : 0ull, hr);
+        const UINT64 plane0Token = count && planes ? planes[0].token : 0ull;
+        const UINT64 plane1Token = count >= 2u && planes ? planes[1].token : 0ull;
+        if (selectedCaptureIsGbuffer) {
+            pc_compat::ScarlettGbufferCapture::RecordPresent(
+                selectedCaptureFrame, confirmedCaptureFrame, activeQueue.Get(), plane0Token, plane1Token, hr);
+        } else {
+            pc_compat::ScarlettPassProbeCapture::RecordPresent(
+                selectedCaptureFrame, confirmedCaptureFrame, activeQueue.Get(), plane0Token, plane1Token, hr);
+        }
     }
     if (hr == S_OK && apiStart.QuadPart > 0 && submittedPlaneMask && self->frameTiming) {
         LARGE_INTEGER apiReturn{};

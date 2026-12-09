@@ -160,6 +160,20 @@ constexpr UINT64 AlignUp64KiB(UINT64 bytes) noexcept
     return (bytes + (kStep - 1ull)) & ~(kStep - 1ull);
 }
 
+// D3D12 defines the size of ordinary buffers as Width rounded to 64 KiB.
+// Query the native description instead for textures and nonstandard alignment.
+[[nodiscard]] inline UINT64 GetCommittedAllocationBytes(
+    ID3D12Device* device, const D3D12_RESOURCE_DESC& nativeDesc) noexcept
+{
+    if (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        (nativeDesc.Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT) == 0 &&
+        (nativeDesc.Alignment == 0ull ||
+         nativeDesc.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)) {
+        return AlignUp64KiB(nativeDesc.Width);
+    }
+    return device ? device->GetResourceAllocationInfo(0u, 1u, &nativeDesc).SizeInBytes : UINT64_MAX;
+}
+
 inline PhysicalMemoryPlace ClassifyHeapPlace(const D3D12_HEAP_PROPERTIES& props) noexcept
 {
     if (props.Type == D3D12_HEAP_TYPE_DEFAULT ||
@@ -795,17 +809,8 @@ public:
         }
         UINT64 bytes = knownBytes;
         if (bytes == 0ull) {
-            const D3D12_RESOURCE_DESC desc = resource->GetDesc();
-            if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                bytes = AlignUp64KiB(desc.Width);
-            } else if (device != nullptr) {
-                const D3D12_RESOURCE_ALLOCATION_INFO info =
-                    device->GetResourceAllocationInfo(0u, 1u, &desc);
-                if (info.SizeInBytes == UINT64_MAX) {
-                    return E_INVALIDARG;
-                }
-                bytes = info.SizeInBytes;
-            } else {
+            bytes = GetCommittedAllocationBytes(device, resource->GetDesc());
+            if (bytes == UINT64_MAX) {
                 return E_INVALIDARG;
             }
         }

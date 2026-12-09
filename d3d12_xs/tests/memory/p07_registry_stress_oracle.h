@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../core/d3d12_xs_internal.h"
 #include "../../memory/scarlett_backing_budget.h"
 #include "../../scarlett_resource_registry.h"
 #include "../../scarlett_vram_budget.h"
@@ -10,6 +11,7 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
@@ -825,6 +827,147 @@ inline pc_compat::test_runner::CaseResult RunP07ConcurrentAbaRemapStressOracle()
         std::to_string(readerOps.load(std::memory_order_relaxed)) + " reader ops, 0 failures)");
 }
 
+inline pc_compat::test_runner::CaseResult RunH04cCommittedBufferFootprintOracle(ID3D12Device& device)
+{
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::d3d12_internal::GetScarlettDeviceVTable;
+    using pc_compat::d3d12_internal::ResourceLifecycleState;
+    using pc_compat::d3d12_internal::ScarlettDevice;
+    using pc_compat::test_runner::CaseResult;
+
+    ScarlettDevice title{};
+    title.vtable = GetScarlettDeviceVTable();
+    title.desktop = &device;
+    title.vramBudget = std::make_shared<ScarlettVramBudget>();
+    title.lifecycleState = std::make_shared<ResourceLifecycleState>();
+    title.lifecycleState->vramBudget = title.vramBudget;
+
+    using CreateCommitted = HRESULT(STDMETHODCALLTYPE*)(ScarlettDevice*, const D3D12_HEAP_PROPERTIES*,
+        D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+        const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CreateHeap = HRESULT(STDMETHODCALLTYPE*)(ScarlettDevice*, const D3D12_HEAP_DESC*, REFIID, void**);
+    using CreatePlaced = HRESULT(STDMETHODCALLTYPE*)(ScarlettDevice*, ID3D12Heap*, UINT64,
+        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    const auto committed = std::bit_cast<CreateCommitted>(title.vtable[0xD8 / sizeof(FARPROC)]);
+    const auto createHeap = std::bit_cast<CreateHeap>(title.vtable[0xE0 / sizeof(FARPROC)]);
+    const auto placed = std::bit_cast<CreatePlaced>(title.vtable[0xE8 / sizeof(FARPROC)]);
+
+    const auto bufferDesc = [](UINT64 width) {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = width;
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1u;
+        desc.SampleDesc.Count = 1u;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        return desc;
+    };
+    const auto heapProps = [](D3D12_HEAP_TYPE type) {
+        return D3D12_HEAP_PROPERTIES{type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    };
+    const auto totalsAre = [&](UINT64 card, UINT64 pc) {
+        const auto snap = title.vramBudget->SnapshotPhysicalAccount();
+        return snap.TotalBytes(PhysicalMemoryPlace::Card) == card &&
+               snap.TotalBytes(PhysicalMemoryPlace::Pc) == pc;
+    };
+    const auto freeMemory = [](void* p) { VirtualFree(p, 0u, MEM_RELEASE); };
+    const std::unique_ptr<void, decltype(freeMemory)> titleMemory(
+        VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), freeMemory);
+    if (!titleMemory) return CaseResult::Blocked("H04c title buffer fixture unavailable");
+
+    enum class Route { Standard, EagerUma, LazyUma };
+    const struct {
+        const char* name;
+        Route route;
+        D3D12_HEAP_TYPE type;
+        UINT64 width;
+        UINT64 allocated;
+    } samples[]{
+        {"standard DEFAULT", Route::Standard, D3D12_HEAP_TYPE_DEFAULT, 4096ull, 65536ull},
+        {"standard UPLOAD", Route::Standard, D3D12_HEAP_TYPE_UPLOAD, 65537ull, 131072ull},
+        {"eager UMA DEFAULT", Route::EagerUma, D3D12_HEAP_TYPE_DEFAULT, 65537ull, 131072ull},
+        {"lazy UMA DEFAULT", Route::LazyUma, D3D12_HEAP_TYPE_DEFAULT, 4096ull, 65536ull},
+    };
+    for (const auto& sample : samples) {
+        const auto fail = [&](const char* reason) {
+            return CaseResult::Fail(std::string("H04c ") + sample.name + ": " + reason);
+        };
+        const bool lazy = sample.route == Route::LazyUma;
+        const bool upload = sample.type == D3D12_HEAP_TYPE_UPLOAD;
+        const auto props = heapProps(sample.type);
+        auto desc = bufferDesc(sample.width);
+        if (sample.width > 65536ull) desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        if (lazy) desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; // force committed backing, not in-place
+        ComPtr<ID3D12Resource> proxy;
+        const HRESULT hr = sample.route == Route::Standard
+            ? committed(&title, &props, D3D12_HEAP_FLAG_NONE, &desc,
+                        upload ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON,
+                        nullptr, IID_PPV_ARGS(proxy.GetAddressOf()))
+            : ScarlettDevice::CreateUmaResource(&title, lazy ? titleMemory.get() : nullptr, &desc,
+                        IID_PPV_ARGS(proxy.GetAddressOf()), "H04c", &props);
+        auto* wrapped = ScarlettResource::TryFromResource(proxy.Get());
+        if (FAILED(hr) || !wrapped) return fail("wrapped creation failed");
+        const auto guestVa = reinterpret_cast<UINT64>(titleMemory.get());
+        if (lazy && (ScarlettResource::UnwrapIfMaterialized(proxy.Get()) ||
+                     wrapped->EstimatedBytes() != sample.width ||
+                     proxy->GetGPUVirtualAddress() != guestVa || !totalsAre(0ull, 0ull))) {
+            return fail("deferred allocation or original title VA changed before materialization");
+        }
+        ComPtr<ID3D12Resource> native(wrapped->EnsureNative());
+        D3D12_HEAP_PROPERTIES actualHeap{};
+        if (!native || FAILED(native->GetHeapProperties(&actualHeap, nullptr)) || actualHeap.Type != sample.type) {
+            return fail("unexpected native backing heap");
+        }
+        const auto actual = native->GetDesc();
+        const UINT64 allocation = device.GetResourceAllocationInfo(0u, 1u, &actual).SizeInBytes;
+        if (allocation != sample.allocated || actual.Width != sample.width ||
+            proxy->GetDesc().Width != sample.width ||
+            proxy->GetGPUVirtualAddress() != (lazy ? guestVa : native->GetGPUVirtualAddress())) {
+            return fail("native footprint or logical width/VA mismatch");
+        }
+        const auto place = upload ? PhysicalMemoryPlace::Pc : PhysicalMemoryPlace::Card;
+        const auto pool = upload ? PhysicalMemoryPool::Upload : PhysicalMemoryPool::Copies;
+        const auto isCharged = [&] {
+            const auto snap = title.vramBudget->SnapshotPhysicalAccount();
+            return totalsAre(upload ? 0ull : allocation, upload ? allocation : 0ull) &&
+                   snap.PoolBytes(pool, place) == allocation &&
+                   snap.ConsumerBytes(PhysicalBackingConsumer::TitleBacking, place) == allocation;
+        };
+        if (!isCharged()) return fail("physical account did not match the driver footprint");
+        proxy.Reset();
+        if (!isCharged()) return fail("charge dropped while native reference remained alive");
+        native.Reset();
+        if (!totalsAre(0ull, 0ull)) return fail("physical account did not release with native allocation");
+        std::printf("[H04c] %s logical=%llu driver/account=%llu, native release zero\n",
+                    sample.name, static_cast<unsigned long long>(sample.width),
+                    static_cast<unsigned long long>(allocation));
+    }
+
+    // A placed resource keeps its parent heap alive but must not be charged again.
+    D3D12_HEAP_DESC heapDesc{};
+    heapDesc.SizeInBytes = 65536ull;
+    heapDesc.Properties = heapProps(D3D12_HEAP_TYPE_DEFAULT);
+    heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    ComPtr<ID3D12Heap> heap;
+    const auto desc = bufferDesc(4096ull);
+    ComPtr<ID3D12Resource> child;
+    if (FAILED(createHeap(&title, &heapDesc, IID_PPV_ARGS(heap.GetAddressOf()))) ||
+        !totalsAre(heapDesc.SizeInBytes, 0ull) ||
+        FAILED(placed(&title, heap.Get(), 0ull, &desc, D3D12_RESOURCE_STATE_COMMON,
+                      nullptr, IID_PPV_ARGS(child.GetAddressOf()))) || !child ||
+        !totalsAre(heapDesc.SizeInBytes, 0ull)) {
+        return CaseResult::Fail("H04c placed buffer is not charged exactly once through its heap");
+    }
+    heap.Reset();
+    if (!totalsAre(heapDesc.SizeInBytes, 0ull)) {
+        return CaseResult::Fail("H04c placed buffer lost its parent heap charge");
+    }
+    child.Reset();
+    if (!totalsAre(0ull, 0ull)) return CaseResult::Fail("H04c placed parent lease did not release");
+    std::puts("[H04c] placed 4096 B buffer charged once through parent 65536 B heap, release zero");
+    return CaseResult::Pass();
+}
+
 // Oracle verifying M05/R08/P08 Unified Physical Heap Budget Manager contracts:
 //   1. R08 per-consumer Card/Pc attribution across TagCommittedResource,
 //      TagWholeHeap, TagSubHeap, TagStreamedSubHeap, TagPrimary* and exact
@@ -848,6 +991,11 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
     using pc_compat::ScarlettBackingBudgetTag;
     using pc_compat::ScarlettVramBudget;
     using pc_compat::test_runner::CaseResult;
+
+    if (existingDevice != nullptr) {
+        const auto footprint = RunH04cCommittedBufferFootprintOracle(*existingDevice);
+        if (footprint.outcome != pc_compat::test_runner::CaseOutcome::Pass) return footprint;
+    }
 
     // 1. P08 residency priority tier ordering (cast to UINT32 because D3D12_RESIDENCY_PRIORITY
     //    is a signed enum on MSVC where 0xA0010000 HIGH would otherwise compare negative).

@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "p07_registry_stress_oracle.h"
 
 // Behavioral coverage: UMA memoization (Win32 & XMem WriteWatch), span
 // coalescing, WC streaming hash parity, windowed/physical SRV backing,
@@ -2816,6 +2817,28 @@ void RegisterUmaJournalAndRangesCases(std::vector<pc_compat::test_runner::CaseSp
         "uma-journal-out-of-order-and-gen-parity", "memory", "uma,journal", kDepGpu, true, true, false,
         "Out-of-order deferred SRV/UAV journal, ListDeferredBucket generation parity, and dom=2 subPageHashes",
         []() { return RunUmaJournalOutOfOrderAndGenParity(); }));
+
+    using pc_compat::test_runner::CaseContext;
+    using pc_compat::test_runner::CaseResult;
+    using pc_compat::test_runner::CaseSpec;
+
+    auto runWithDevice = [](auto fn) {
+        return [fn](const CaseContext&) -> CaseResult {
+            Microsoft::WRL::ComPtr<ID3D12Device> device;
+            if (!CreateOracleD3D12Device(device)) {
+                return CaseResult::Blocked("D3D12CreateDevice unavailable");
+            }
+            return fn(device.Get());
+        };
+    };
+
+    cases.push_back(CaseSpec{
+        "m05-r08-p08-budget-attribution-and-residency", "memory", "m05,r08,p08,budget",
+        kDepGpu, true, true, false,
+        "M05/R08/P08 per-consumer attribution, zero-double-count guard, WDDM residency priority, and over-target telemetry",
+        runWithDevice([](ID3D12Device* dev) {
+            return pc_compat::tests::memory::RunM05R08P08BudgetAttributionAndResidencyOracle(dev);
+        })});
 }
 
 } // namespace pc_compat::uma_coherency_test

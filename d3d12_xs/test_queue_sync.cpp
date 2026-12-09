@@ -60,7 +60,6 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     const D3D12_RESOURCE_DESC desc = pc_compat::test_fixtures::Texture2DDesc(
         16u, 16u, DXGI_FORMAT_R32_UINT, 2u, 1u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     const D3D12_HEAP_PROPERTIES heap = pc_compat::test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
-    const D3D12_RESOURCE_DESC bufferDesc = pc_compat::test_fixtures::BufferDesc(256u);
     ComPtr<ID3D12Resource> source, other, twin, buffer;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
@@ -70,8 +69,8 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
             nullptr, IID_PPV_ARGS(source.GetAddressOf()))) ||
         FAILED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, common,
             nullptr, IID_PPV_ARGS(other.GetAddressOf()))) ||
-        FAILED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bufferDesc, common,
-            nullptr, IID_PPV_ARGS(buffer.GetAddressOf()))) ||
+        FAILED(pc_compat::test_fixtures::CreateCommittedBuffer(
+            &device, D3D12_HEAP_TYPE_DEFAULT, common, 256u, buffer)) ||
         FAILED(device.CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
         FAILED(device.CreateCommandList(0, queueDesc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) ||
         FAILED(device.CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf())))) return false;
@@ -164,19 +163,9 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
 static bool TestGpuOwnership(ID3D12Device& device)
 {
     using Tracker = pc_compat::GpuWrittenResourceTracker;
-    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = 4096;
-    desc.Height = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.SampleDesc.Count = 1;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ComPtr<ID3D12Resource> buffer;
-    if (FAILED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(buffer.GetAddressOf())))) return false;
+    if (FAILED(pc_compat::test_fixtures::CreateCommittedBuffer(
+            &device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, 4096u, buffer))) return false;
     auto& tracker = Tracker::Instance();
     bool ok = tracker.QueryOwnership(buffer.Get()).ownership == Tracker::ResourceOwnership::CpuOwned;
     tracker.MarkWritten(buffer.Get(), 1024, 2048);

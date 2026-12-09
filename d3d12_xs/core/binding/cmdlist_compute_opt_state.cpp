@@ -1088,9 +1088,7 @@ void BuildPreResolvedComputeBinding(
     out = {};
     out.access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, plan.cs.psv0);
     out.indexesGlobalHeap = cache::UsesDirectResourceHeap(plan.cs.featureMask);
-    out.hasSlotStrides = (plan.cs.featureMask & cache::kFeatSlotStrides) != 0u;
     out.needsBindlessUmaRefresh = cache::NeedsBindlessHeapUmaRefresh(plan.cs.featureMask);
-    out.hasRootDescriptors = !plan.rootDescriptors.empty();
     out.hasBoundedRoots = std::any_of(
         plan.rootDescriptors.begin(), plan.rootDescriptors.end(),
         [](const auto& root) noexcept { return root.boundedTable; });
@@ -1169,9 +1167,6 @@ void BuildPreResolvedComputeBinding(
             }
         } else if (u.rootKind == cache::kRootKindOther) {
             switch (u.otherCode) {
-            case cache::kUserBvhEmpty:
-                out.readsBvhState = true;
-                break;
             case cache::kUserDispatchThreadsX:
                 out.hasDispatchThreadsXUd = true;
                 break;
@@ -1212,6 +1207,7 @@ void BuildPreResolvedComputeBinding(
                 }
                 break;
             }
+            case cache::kUserBvhEmpty:
             case cache::kUserMemoryBase:
             case cache::kUserViewBias:
             case cache::kUserNanSlot:
@@ -1393,7 +1389,6 @@ void BuildPreResolvedGraphicsTablePlan(
 {
     namespace cache = pc_compat::translated_shader_cache;
     out.slots.clear();
-    out.hasAnyTableUd = false;
     constexpr size_t kMaxGfxTableSlots = pc_compat::scarlett_compute::StagedRootConstants::kMaxParams;
 
     const auto includeStage = [&](const cache::TranslatedStagePlan& stage) {
@@ -1407,7 +1402,6 @@ void BuildPreResolvedGraphicsTablePlan(
                 continue;
             }
             seenStageMask |= bit;
-            out.hasAnyTableUd = true;
             PreResolvedGraphicsTablePlan::SlotSpec* spec = nullptr;
             for (auto& existing : out.slots) {
                 if (existing.slot == entry.slot) {

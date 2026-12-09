@@ -967,17 +967,14 @@ bool IsEligiblePrivateCommitted64KBuffer(
 }
 
 UINT64 ComputeActualCommittedBytes(
-    ID3D12Device& device, ID3D12Resource& resource, UINT64 fallbackBytes) noexcept
+    ID3D12Device& device, const D3D12_RESOURCE_DESC& actualDesc, UINT64 fallbackBytes) noexcept
 {
-    const D3D12_RESOURCE_DESC actualDesc = resource.GetDesc();
-    if (actualDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        return actualDesc.Width;
+    const UINT64 bytes = pc_compat::physical_budget::GetCommittedAllocationBytes(&device, actualDesc);
+    if (bytes != 0ull && bytes != UINT64_MAX) {
+        return bytes;
     }
-    const auto allocInfo = device.GetResourceAllocationInfo(0u, 1u, &actualDesc);
-    if (allocInfo.SizeInBytes != 0ull && allocInfo.SizeInBytes != UINT64_MAX) {
-        return allocInfo.SizeInBytes;
-    }
-    return (fallbackBytes != UINT64_MAX) ? fallbackBytes : 0ull;
+    return (actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && fallbackBytes != UINT64_MAX)
+        ? fallbackBytes : 0ull;
 }
 
 void NameScarlettDebugResource(
@@ -2089,7 +2086,7 @@ HRESULT MaterializeColdUmaBufferFamily(void* rawCtx, pc_compat::ScarlettResource
         if (FAILED(hr)) return hr;
         const auto tileHeap = ReferenceWritableBufferTileHeap(backing);
         const UINT64 bytes = tileHeap ? tileHeap->GetDesc().SizeInBytes :
-            ComputeActualCommittedBytes(*desktop.Get(), backing, backing.GetDesc().Width);
+            ComputeActualCommittedBytes(*desktop.Get(), backing.GetDesc(), 0ull);
         D3D12_HEAP_PROPERTIES backingHeap{};
         bool isL1 = true;
         if (tileHeap) {
@@ -2359,7 +2356,10 @@ HRESULT MaterializeLazyUmaResource(
 
     const D3D12_RESOURCE_DESC actualDesc = created->GetDesc();
     NameScarlettDebugResource(created.Get(), actualDesc, placedInAliasPool ? L"alias pool UMA" : L"lazy UMA");
-    const bool matchesPlannedDesc =
+    // The planned buffer estimate is a logical width used by admission and VA
+    // bookkeeping, not the size of the independently committed native heap.
+    const bool matchesPlannedTexture =
+        actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
         estBytes > 0ull &&
         actualDesc.Dimension == native.Dimension &&
         actualDesc.Width == native.Width &&
@@ -2370,9 +2370,9 @@ HRESULT MaterializeLazyUmaResource(
         actualDesc.SampleDesc.Count == native.SampleDesc.Count &&
         actualDesc.Layout == native.Layout &&
         actualDesc.Flags == native.Flags;
-    const UINT64 actualBytes = matchesPlannedDesc
+    const UINT64 actualBytes = matchesPlannedTexture
         ? estBytes
-        : ComputeActualCommittedBytes(*ctx->desktopDevice.Get(), *created.Get(), estBytes);
+        : ComputeActualCommittedBytes(*ctx->desktopDevice.Get(), actualDesc, estBytes);
     D3D12_HEAP_PROPERTIES actualHeap = heap;
     static_cast<void>(created->GetHeapProperties(&actualHeap, nullptr));
     if (actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
@@ -5017,7 +5017,8 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         if (hasScarlettTexLayout && static_cast<UINT64>(scarlettTexLayout.totalSizeBytes) > backingBytes) {
             backingBytes = static_cast<UINT64>(scarlettTexLayout.totalSizeBytes);
         }
-        const UINT64 actualBytes = ComputeActualCommittedBytes(*self->desktop.Get(), *nativeResource.Get(), estBytes);
+        const UINT64 actualBytes =
+            ComputeActualCommittedBytes(*self->desktop.Get(), nativeResource->GetDesc(), estBytes);
         D3D12_HEAP_PROPERTIES actualHeap = heap;
         static_cast<void>(nativeResource->GetHeapProperties(&actualHeap, nullptr));
         if (native.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
