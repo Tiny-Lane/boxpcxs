@@ -412,6 +412,41 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
 
 namespace {
 
+// Footprint queries retain their existing Xbox format and layout normalization.
+void TranslateScarlettFootprintDesc(D3D12_RESOURCE_DESC& desktopDesc) noexcept
+{
+    desktopDesc.Format = TranslateScarlettFormatToDesktop(desktopDesc.Format, ScarlettFormatUse::Resource);
+    constexpr UINT supportedFlags =
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE);
+    const D3D12_RESOURCE_FLAGS translatedFlags =
+        pc_compat::TranslateScarlettResourceFlagsToDesktop(desktopDesc.Flags, desktopDesc.Dimension);
+    desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<UINT>(translatedFlags) & supportedFlags);
+    // Desktop D3D12 forbids depth-stencil on TEXTURE3D and DENY_SHADER_RESOURCE without depth-stencil.
+    if (desktopDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            desktopDesc.Flags & ~(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                  D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
+    }
+    // Desktop D3D12 forbids render-target and UAV access on depth-stencil allocations.
+    if (desktopDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+        desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            desktopDesc.Flags & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+    } else {
+        desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            desktopDesc.Flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    }
+    if (desktopDesc.Layout > D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) {
+        desktopDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    }
+}
+
 D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
     ScarlettDevice* self,
     UINT visibleMask,
@@ -2075,7 +2110,7 @@ void STDMETHODCALLTYPE ScarlettGetCopyableFootprints(
     }
 
     D3D12_RESOURCE_DESC desktopDesc = *pResourceDesc;
-    SanitizeScarlettResourceDescBase(desktopDesc);
+    TranslateScarlettFootprintDesc(desktopDesc);
     UINT64 totalBytes = 0ull;
     const auto queryFootprints = [&]() noexcept {
         self->desktop->GetCopyableFootprints(
