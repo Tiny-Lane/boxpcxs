@@ -100,6 +100,14 @@
 - **FrameTiming** `f83281a`：唯一 C++ 启动调用的 fallback 恒 true，精确保持未开启为 Diagnostic/明确1为 Clock、Get/SetLastError和构造 Disabled 入口。只审源码，不改等待与遥测，不关闭启动/实际驱动测试，也不关闭 R31/R32。
 - **B5 / D06 子项** `619087a`：Packed HDR fixture 五堆、四个 2D 参数构造用同值 helper；167 个 CHECK 与九处 barrier/clear/submit 原样。未编或跑，不关闭 D06；无运行时所有权、颜色或游戏改动。
 
+### 2026-12-09 11:10（北京时间）：三组独立静态收口
+
+- **预算投影** `d0d8c00`：删除无人读的 `CardBudgetFigures` 帧号，以及仅用于在同一循环转算 free 的两个数组；保留原两个 relaxed 读取的次序、饱和减法、实际帧轮询和真实输出。H04a / H04b 等真实归属验证不变。
+- **UMA fixture B6 / D06 子项** `524add7`：两处普通 buffer 创建点复用同值 heap/buffer 描述（四处构造），原 flags、节点掩码、COM、Map/Unmap、读回与断言不变，不关闭 D06。
+- **UMA fixture B7** `0085cb6`（同一 fixture 清理组）：两个普通 READBACK 对象的 heap/buffer 描述复用同值 helper；实际 CreateCommittedResource / COPY_DEST、同步、回读与断言不变。未覆盖真实执行，不移除旧 fixture 主项。
+- **GPU Pass Profiler** `87c4a5c`：调用者明确传入 list，空指针由 `BeginList` 原首条件拒绝；列表开头查询固定在第 0 槽，删除常量副本及参数，实际 `EndQuery` / Resolve、采样与启停条件保留。R32 改用实际启动环境的迁移仍未做。
+- 三组只做源码、调用者与独立差异核对，没有构建、跑测、GPU 或游戏，不移除清理计划条目。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |
