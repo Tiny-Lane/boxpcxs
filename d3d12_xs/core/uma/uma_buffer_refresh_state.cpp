@@ -533,13 +533,13 @@ public:
                     std::vector<std::pair<UINT64, const void*>> evictable;
                     evictable.reserve(buckets_.size());
                     for (const auto& kv : buckets_) {
-                        if (!kv.second || kv.second->use_count() != 1) {
+                        if (!kv.second || kv.second.use_count() != 1) {
                             continue;
                         }
                         const UINT64 seq = kv.second->lastTouchSeq.load(std::memory_order_relaxed);
                         AcquireSRWLockExclusive(&kv.second->lock);
                         const bool disposable =
-                            kv.second->use_count() == 1 && !kv.second->HasAuthoritativeContentLocked();
+                            kv.second.use_count() == 1 && !kv.second->HasAuthoritativeContentLocked();
                         ReleaseSRWLockExclusive(&kv.second->lock);
                         if (disposable) {
                             evictable.emplace_back(seq, kv.first);
@@ -560,7 +560,7 @@ public:
                         std::shared_ptr<ListDeferredBucket> removedBucket;
                         ListDeferredBucket* candPtr = eit->second.get();
                         AcquireSRWLockExclusive(&candPtr->lock);
-                        if (eit->second->use_count() == 1 &&
+                        if (eit->second.use_count() == 1 &&
                             !candPtr->HasAuthoritativeContentLocked()) {
                             candPtr->detached.store(true, std::memory_order_relaxed);
                             removedBucket = std::move(eit->second);
