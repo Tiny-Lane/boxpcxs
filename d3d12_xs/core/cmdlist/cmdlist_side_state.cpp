@@ -3409,6 +3409,86 @@ bool IsEligibleUmaCpuCopySourceHeap(pc_compat::ScarlettResource* srcProxy) noexc
     return false;
 }
 
+enum class CpuStagedCopyFailure : uint8_t {
+    None,
+    CpuBounds,
+    CpuAccess,
+    Stage,
+};
+
+struct UmaCpuStagedSource {
+    ComPtr<ID3D12Device> fallbackDevice;
+    ComPtr<ID3D12Resource> staging;
+    ID3D12Device* device = nullptr;
+    std::byte* stagingPtr = nullptr;
+    UINT64 stagingOffset = 0ull;
+    UINT64 rawSrcAddr = 0ull;
+};
+
+// Shared CPU -> staging preparation for buffer and placed-texture sources.
+// Callers retain their own eligibility, ownership, projection and destination
+// checks and map the failure stage to their own telemetry counters. Buffer
+// passes allocBytes == copyBytes with 16-byte alignment and BAR staging
+// allowed; placed textures pass the pitched allocBytes with 512-byte
+// placement alignment and BAR staging disallowed. The staging padding is
+// zeroed only when allocBytes exceeds copyBytes (placed textures).
+bool TryStageUmaCpuSource(
+    ScarlettCommandList* self,
+    ScarlettResource* srcProxy,
+    UINT64 srcOffset,
+    UINT64 copyBytes,
+    UINT64 allocBytes,
+    UINT64 alignment,
+    bool allowBar,
+    UmaCpuStagedSource& outStaged,
+    CpuStagedCopyFailure& outFailure) noexcept
+{
+    outFailure = CpuStagedCopyFailure::None;
+    void* const rawSrcCpu = srcProxy->ActiveCpuAddress();
+    const UINT64 srcCpuBytes = srcProxy->ActiveCpuBytes();
+    if (!rawSrcCpu || srcOffset > srcCpuBytes || copyBytes > srcCpuBytes - srcOffset) {
+        outFailure = CpuStagedCopyFailure::CpuBounds;
+        return false;
+    }
+    outStaged.rawSrcAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawSrcCpu));
+    if (!IsScarlettUmaRangeAccessible(outStaged.rawSrcAddr, srcOffset, copyBytes, /*needWrite=*/false)) {
+        outFailure = CpuStagedCopyFailure::CpuAccess;
+        return false;
+    }
+
+    ID3D12Device* device = self->cachedDesktopDevice.Get();
+    if (!device && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(outStaged.fallbackDevice.GetAddressOf())))) {
+        device = outStaged.fallbackDevice.Get();
+    }
+    if (!device) {
+        outFailure = CpuStagedCopyFailure::Stage;
+        return false;
+    }
+    outStaged.device = device;
+
+    bool needsUnmap = false;
+    if (!UmaCopyStagingPool::Instance().AcquireSlice(
+            device, allocBytes, alignment, allowBar,
+            outStaged.staging, outStaged.stagingPtr, outStaged.stagingOffset, needsUnmap) ||
+        !outStaged.staging || !outStaged.stagingPtr) {
+        outFailure = CpuStagedCopyFailure::Stage;
+        return false;
+    }
+    const bool copied = CopyFromScarlettUmaCpu(outStaged.stagingPtr, outStaged.rawSrcAddr, srcOffset, copyBytes);
+    if (copied && allocBytes > copyBytes) {
+        std::memset(outStaged.stagingPtr + copyBytes, 0, static_cast<size_t>(allocBytes - copyBytes));
+    }
+    if (needsUnmap) {
+        const D3D12_RANGE writtenRange{0, copied ? static_cast<SIZE_T>(allocBytes) : 0u};
+        outStaged.staging->Unmap(0u, &writtenRange);
+    }
+    if (!copied) {
+        outFailure = CpuStagedCopyFailure::CpuAccess;
+        return false;
+    }
+    return true;
+}
+
 bool TryCopyUmaBufferFromCpuSource(
     ScarlettCommandList* self,
     CommandListCoreSideState* side,
@@ -3471,47 +3551,28 @@ bool TryCopyUmaBufferFromCpuSource(
         g_umaCopySyncTelemetry.bufRejDesc.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
-    void* const rawSrcCpu = srcProxy->ActiveCpuAddress();
-    const UINT64 srcCpuBytes = srcProxy->ActiveCpuBytes();
-    if (!rawSrcCpu || sourceOffset > srcCpuBytes || bytes > srcCpuBytes - sourceOffset) {
-        g_umaCopySyncTelemetry.bufRejCpuBnd.fetch_add(1ull, std::memory_order_relaxed);
+    UmaCpuStagedSource staged;
+    CpuStagedCopyFailure stageFailure = CpuStagedCopyFailure::None;
+    if (!TryStageUmaCpuSource(self, srcProxy, sourceOffset, bytes, bytes, 16ull, true, staged, stageFailure)) {
+        switch (stageFailure) {
+        case CpuStagedCopyFailure::CpuBounds:
+            g_umaCopySyncTelemetry.bufRejCpuBnd.fetch_add(1ull, std::memory_order_relaxed);
+            break;
+        case CpuStagedCopyFailure::CpuAccess:
+            g_umaCopySyncTelemetry.bufRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
+            break;
+        case CpuStagedCopyFailure::Stage:
+            g_umaCopySyncTelemetry.bufRejStage.fetch_add(1ull, std::memory_order_relaxed);
+            break;
+        case CpuStagedCopyFailure::None:
+            break;
+        }
         return false;
     }
-    const UINT64 rawSrcAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawSrcCpu));
-    if (!IsScarlettUmaRangeAccessible(rawSrcAddr, sourceOffset, bytes, /*needWrite=*/false)) {
-        g_umaCopySyncTelemetry.bufRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
-    }
-
-    ID3D12Device* device = self->cachedDesktopDevice.Get();
-    ComPtr<ID3D12Device> fallbackDev;
-    if (!device && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fallbackDev.GetAddressOf())))) {
-        device = fallbackDev.Get();
-    }
-    if (!device) {
-        g_umaCopySyncTelemetry.bufRejStage.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
-    }
-
-    ComPtr<ID3D12Resource> stagingRes;
-    std::byte* stagingPtr = nullptr;
-    UINT64 stagingOffset = 0ull;
-    bool needsUnmap = false;
-    if (!UmaCopyStagingPool::Instance().AcquireSlice(
-            device, bytes, 16ull, true, stagingRes, stagingPtr, stagingOffset, needsUnmap) ||
-        !stagingRes || !stagingPtr) {
-        g_umaCopySyncTelemetry.bufRejStage.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
-    }
-    const bool copiedToStaging = CopyFromScarlettUmaCpu(stagingPtr, rawSrcAddr, sourceOffset, bytes);
-    if (needsUnmap) {
-        const D3D12_RANGE writtenRange{0, copiedToStaging ? static_cast<SIZE_T>(bytes) : 0u};
-        stagingRes->Unmap(0u, &writtenRange);
-    }
-    if (!copiedToStaging) {
-        g_umaCopySyncTelemetry.bufRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
-    }
+    auto& stagingRes = staged.staging;
+    const UINT64 stagingOffset = staged.stagingOffset;
+    const UINT64 rawSrcAddr = staged.rawSrcAddr;
+    ID3D12Device* const device = staged.device;
 
     CommonCopyBarrierContext barrierCtx{};
     if (dstHeapClass == HeapTransitionClass::Transitionable) {
@@ -3621,54 +3682,30 @@ bool TryStageUmaPlacedTextureSource(
         g_umaCopySyncTelemetry.texPlacedRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
-    void* const rawSrcCpu = srcProxy->ActiveCpuAddress();
-    const UINT64 srcCpuBytes = srcProxy->ActiveCpuBytes();
-    if (!rawSrcCpu || srcOffset > srcCpuBytes || copyBytes > srcCpuBytes - srcOffset) {
-        g_umaCopySyncTelemetry.texPlacedRejCpuBnd.fetch_add(1ull, std::memory_order_relaxed);
+    UmaCpuStagedSource staged;
+    CpuStagedCopyFailure stageFailure = CpuStagedCopyFailure::None;
+    if (!TryStageUmaCpuSource(self, srcProxy, srcOffset, copyBytes, allocBytes,
+            D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, false, staged, stageFailure)) {
+        staged.staging.Reset();
+        switch (stageFailure) {
+        case CpuStagedCopyFailure::CpuBounds:
+            g_umaCopySyncTelemetry.texPlacedRejCpuBnd.fetch_add(1ull, std::memory_order_relaxed);
+            break;
+        case CpuStagedCopyFailure::CpuAccess:
+            g_umaCopySyncTelemetry.texPlacedRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
+            break;
+        case CpuStagedCopyFailure::Stage:
+            g_umaCopySyncTelemetry.texPlacedRejStage.fetch_add(1ull, std::memory_order_relaxed);
+            break;
+        case CpuStagedCopyFailure::None:
+            break;
+        }
         return false;
     }
-    const UINT64 rawSrcAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawSrcCpu));
-    if (!IsScarlettUmaRangeAccessible(rawSrcAddr, srcOffset, copyBytes, /*needWrite=*/false)) {
-        g_umaCopySyncTelemetry.texPlacedRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
-    }
-
-    ID3D12Device* device = self->cachedDesktopDevice.Get();
-    ComPtr<ID3D12Device> fallbackDev;
-    if (!device && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fallbackDev.GetAddressOf())))) {
-        device = fallbackDev.Get();
-    }
-    if (!device) {
-        g_umaCopySyncTelemetry.texPlacedRejStage.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
-    }
-
-    std::byte* stagingPtr = nullptr;
-    UINT64 stagingOffset = 0ull;
-    bool needsUnmap = false;
-    if (!UmaCopyStagingPool::Instance().AcquireSlice(
-            device, allocBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, false,
-            outStagingKeepAlive, stagingPtr, stagingOffset, needsUnmap) ||
-        !outStagingKeepAlive || !stagingPtr) {
-        g_umaCopySyncTelemetry.texPlacedRejStage.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
-    }
-    const bool copied = CopyFromScarlettUmaCpu(stagingPtr, rawSrcAddr, srcOffset, copyBytes);
-    if (copied && allocBytes > copyBytes) {
-        std::memset(stagingPtr + copyBytes, 0, static_cast<size_t>(allocBytes - copyBytes));
-    }
-    if (needsUnmap) {
-        const D3D12_RANGE writtenRange{0, copied ? static_cast<SIZE_T>(allocBytes) : 0u};
-        outStagingKeepAlive->Unmap(0u, &writtenRange);
-    }
-    if (!copied) {
-        outStagingKeepAlive.Reset();
-        g_umaCopySyncTelemetry.texPlacedRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
-    }
+    outStagingKeepAlive = std::move(staged.staging);
     outStagedLoc = rawSrcLoc;
     outStagedLoc.pResource = outStagingKeepAlive.Get();
-    outStagedLoc.PlacedFootprint.Offset = stagingOffset;
+    outStagedLoc.PlacedFootprint.Offset = staged.stagingOffset;
     g_umaCopySyncTelemetry.texCpuSrc.fetch_add(1ull, std::memory_order_relaxed);
     g_umaCopySyncTelemetry.cpuBytes.fetch_add(copyBytes, std::memory_order_relaxed);
     return true;
@@ -8456,6 +8493,50 @@ struct ComputeAliasSnapshot {
             return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
         };
 
+        // Single-chunk certification/publication shared by the partial-cache
+        // supplement (subGen, subBegin/uSpans) and the full atomic fallback
+        // (fullGen, qStart/qSpans). Returns false only when the stable mapping
+        // generation changed after the section query, so the caller breaks its
+        // chunk loop; the later generation rechecks before StoreChunk* merely
+        // skip that store and the caller continues, as in the original loops.
+        // Cache identity is unchanged: each caller still supplies its own
+        // chunk bounds, query base/spans and generation.
+        const auto publishQueriedChunk = [&](UINT64 cBegin, UINT64 cEnd, UINT64 queryStart,
+            std::span<const XMemCompatPhysicalAliasSpan> querySpans, UINT64 gen) {
+            XMemNoPhysicalAliasChunkCache::SpanList localSpans;
+            const bool extracted = XMemNoPhysicalAliasChunkCache::ExtractChunkLocalSpans(
+                cBegin, cEnd, queryStart, querySpans, localSpans);
+            CmdXMemSectionEpochSet secSet{};
+            const bool hasSec = QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet);
+            if (TryGetStableAliasMappingGeneration() != gen) return false;
+            if (!extracted) {
+                chunkCache.StoreChunkHasAlias(cBegin, cEnd, gen, hasSec ? &secSet : nullptr);
+            } else if (localSpans.empty()) {
+                bool secValid = hasSec;
+                if (!secValid) {
+                    CmdXMemSectionEpochSet peerSet{};
+                    if (XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
+                            cBegin, cEnd, {}, nullptr, true, peerSet)) {
+                        secSet = peerSet;
+                        secValid = true;
+                    }
+                }
+                if (TryGetStableAliasMappingGeneration() == gen) {
+                    chunkCache.StoreChunk(cBegin, cEnd, gen, secValid ? &secSet : nullptr, 0ull, nullptr, false);
+                }
+            } else {
+                CmdXMemSectionEpochSet combinedSet{};
+                const bool secAll = XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
+                    cBegin, cEnd, localSpans, hasSec ? &secSet : nullptr, true, combinedSet);
+                if (TryGetStableAliasMappingGeneration() == gen) {
+                    chunkCache.StoreChunkWithAliases(
+                        cBegin, cEnd, gen, secAll ? &combinedSet : nullptr,
+                        0ull, nullptr, false, std::move(localSpans));
+                }
+            }
+            return true;
+        };
+
         if (anyChunkCached) {
             std::vector<XMemCompatPhysicalAliasSpan> subSpans;
             std::vector<XMemCompatPhysicalAliasSlice> subSlices;
@@ -8500,37 +8581,7 @@ struct ComputeAliasSnapshot {
                             const UINT64 cBegin = (std::max)(a, um.bindingBase);
                             const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, um.bindEnd);
                             if (cBegin < subBegin || cEnd > subEnd) continue;
-                            XMemNoPhysicalAliasChunkCache::SpanList localSpans;
-                            const bool extracted = XMemNoPhysicalAliasChunkCache::ExtractChunkLocalSpans(
-                                cBegin, cEnd, subBegin, uSpans, localSpans);
-                            CmdXMemSectionEpochSet secSet{};
-                            const bool hasSec = QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet);
-                            if (TryGetStableAliasMappingGeneration() != subGen) break;
-                            if (!extracted) {
-                                chunkCache.StoreChunkHasAlias(cBegin, cEnd, subGen, hasSec ? &secSet : nullptr);
-                            } else if (localSpans.empty()) {
-                                bool secValid = hasSec;
-                                if (!secValid) {
-                                    CmdXMemSectionEpochSet peerSet{};
-                                    if (XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
-                                            cBegin, cEnd, {}, nullptr, true, peerSet)) {
-                                        secSet = peerSet;
-                                        secValid = true;
-                                    }
-                                }
-                                if (TryGetStableAliasMappingGeneration() == subGen) {
-                                    chunkCache.StoreChunk(cBegin, cEnd, subGen, secValid ? &secSet : nullptr, 0ull, nullptr, false);
-                                }
-                            } else {
-                                CmdXMemSectionEpochSet combinedSet{};
-                                const bool secAll = XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
-                                    cBegin, cEnd, localSpans, hasSec ? &secSet : nullptr, true, combinedSet);
-                                if (TryGetStableAliasMappingGeneration() == subGen) {
-                                    chunkCache.StoreChunkWithAliases(
-                                        cBegin, cEnd, subGen, secAll ? &combinedSet : nullptr,
-                                        0ull, nullptr, false, std::move(localSpans));
-                                }
-                            }
+                            if (!publishQueriedChunk(cBegin, cEnd, subBegin, uSpans, subGen)) break;
                         }
                     }
                 }
@@ -8569,37 +8620,7 @@ struct ComputeAliasSnapshot {
                     const UINT64 cBegin = (std::max)(a, meta.baseAddress);
                     const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
                     if (cBegin >= qStart && cEnd <= qEnd) {
-                        XMemNoPhysicalAliasChunkCache::SpanList localSpans;
-                        const bool extracted = XMemNoPhysicalAliasChunkCache::ExtractChunkLocalSpans(
-                            cBegin, cEnd, qStart, qSpans, localSpans);
-                        CmdXMemSectionEpochSet secSet{};
-                        const bool hasSec = QueryCmdXMemSectionEpochSet(cBegin, cEnd - cBegin, secSet);
-                        if (TryGetStableAliasMappingGeneration() != fullGen) break;
-                        if (!extracted) {
-                            chunkCache.StoreChunkHasAlias(cBegin, cEnd, fullGen, hasSec ? &secSet : nullptr);
-                        } else if (localSpans.empty()) {
-                            bool secValid = hasSec;
-                            if (!secValid) {
-                                CmdXMemSectionEpochSet peerSet{};
-                                if (XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
-                                        cBegin, cEnd, {}, nullptr, true, peerSet)) {
-                                    secSet = peerSet;
-                                    secValid = true;
-                                }
-                            }
-                            if (TryGetStableAliasMappingGeneration() == fullGen) {
-                                chunkCache.StoreChunk(cBegin, cEnd, fullGen, secValid ? &secSet : nullptr, 0ull, nullptr, false);
-                            }
-                        } else {
-                            CmdXMemSectionEpochSet combinedSet{};
-                            const bool secAll = XMemNoPhysicalAliasChunkCache::TryCertifyAliasRange(
-                                cBegin, cEnd, localSpans, hasSec ? &secSet : nullptr, true, combinedSet);
-                            if (TryGetStableAliasMappingGeneration() == fullGen) {
-                                chunkCache.StoreChunkWithAliases(
-                                    cBegin, cEnd, fullGen, secAll ? &combinedSet : nullptr,
-                                    0ull, nullptr, false, std::move(localSpans));
-                            }
-                        }
+                        if (!publishQueriedChunk(cBegin, cEnd, qStart, qSpans, fullGen)) break;
                     }
                     if (a == lastAligned) break;
                 }
