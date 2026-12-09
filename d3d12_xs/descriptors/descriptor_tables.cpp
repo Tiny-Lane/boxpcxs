@@ -4862,7 +4862,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     const auto syncWideMirroredPrefix = [&](UINT syncCount) noexcept -> std::optional<HRESULT> {
         std::array<CpuMirrorToken, 64u> peekTokens{};
         std::array<PreRestagedCbvSlot, 64u> peekCbvs{};
-        UINT tokenCount = 0u, cbvCount = 0u, populatedEnd = 0u;
+        UINT tokenCount = 0u, cbvCount = 0u;
         bool directSafe = true;
         if (index > 0u && matchedHeap->dynamicPool_ && outLease) {
             const UINT count = descriptor_bridge_detail::AvailableTableSpan(
@@ -4873,7 +4873,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 bool hasCbv = false;
                 for (UINT i = 0u; i < count; ++i) {
                     if (peekTokens[i].magic == kCpuMirrorTokenMagic) {
-                        populatedEnd = i + 1u;
                         hasCbv |= IsRestageableCbvToken(peekTokens[i]);
                     }
                 }
@@ -4887,10 +4886,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             return std::nullopt;
         }
         if (!outLease) return recordResolveFailure("wide_direct_sync_failed", E_FAIL);
-        const UINT conflictSpan = (std::min)(clampedCount, (std::max)(requiredSpan, populatedEnd ? populatedEnd : 64u));
+        // Full-span lease instead of a truncated prefix: progressive cap still
+        // shrinks under pool pressure, counted below as a size anomaly.
+        const UINT conflictSpan = clampedCount;
         UINT leasedCount = 0u;
         auto lease = leaseWithProgressiveCap(conflictSpan, leasedCount);
         if (!lease) return recordResolveFailure("wide_cbv_conflict_oom", E_OUTOFMEMORY);
+        if (leasedCount < clampedCount) {
+            cpuMirrorStats_.drawTableSizeAnomalies.fetch_add(1ull, std::memory_order_relaxed);
+        }
         return populateMirroredLease(lease, leasedCount, peekTokens.data(), tokenCount,
             PreRestagedCbvView(peekCbvs.data(), cbvCount));
     };
@@ -5068,7 +5072,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             if (index < directLimit) {
                 const UINT syncCount = (std::min)(clampedCount, directLimit - index);
                 if (const auto result = syncWideMirroredPrefix(syncCount)) return *result;
-                if (syncCount >= requiredSpan) return returnDirectVisible(syncCount);
+                if (syncCount >= clampedCount) return returnDirectVisible(syncCount);
             }
             UINT leasedCount = 0u;
             if (auto lease = leaseWithProgressiveCap(clampedCount, leasedCount); lease && leasedCount > 0u) {
@@ -5240,8 +5244,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const UINT syncCount = (std::min)(clampedCount, directLimit - index);
             if (const auto result = syncWideMirroredPrefix(syncCount)) return *result;
             const UINT poolCap = matchedHeap->dynamicPool_ ? matchedHeap->dynamicPool_->capacity : 0u;
-            if (clampedCount <= syncCount || syncCount >= (std::max)(requiredSpan, 64u) ||
-                matchedHeap->dynamicPool_ == nullptr || outLease == nullptr || requiredSpan > poolCap) {
+            if (clampedCount <= syncCount || matchedHeap->dynamicPool_ == nullptr ||
+                outLease == nullptr || requiredSpan > poolCap) {
+                if (syncCount < clampedCount) {
+                    cpuMirrorStats_.drawTableSizeAnomalies.fetch_add(1ull, std::memory_order_relaxed);
+                }
                 return returnDirectVisible(syncCount);
             }
             UINT leasedCount = 0u;
@@ -5271,6 +5278,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         (clampedCount > matchedHeap->dynamicPool_->capacity ||
          (!requireFullSpan && clampedCount > 256u && (directLimit - index) >= 64u)) &&
         directLimit - index >= requiredSpan) {
+        if (directLimit - index < clampedCount) {
+            cpuMirrorStats_.drawTableSizeAnomalies.fetch_add(1ull, std::memory_order_relaxed);
+        }
         return returnDirectVisible(directLimit - index);
     }
     if (!outLease) {

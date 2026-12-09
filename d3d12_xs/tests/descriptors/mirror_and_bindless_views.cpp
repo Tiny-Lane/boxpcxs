@@ -1389,6 +1389,75 @@ int RunPendingRawActiveLeaseEviction()
     return 0;
 }
 
+// Wide-table CBV-conflict full-span oracle (NEW-LARP2-10R): with a restageable
+// CBV token that cannot be prepared in the 64-slot peek window, a >384-slot
+// request straddling the direct-visible limit must materialize the full span
+// instead of truncating to the populated prefix. The same holds when the direct
+// prefix sync succeeds but the request extends past the direct limit.
+int RunWideTableCbvConflictFullSpan()
+{
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return 2;
+
+    constexpr UINT logicalSlots = 1536u, tableSlot = 500u;
+    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (increment != sizeof(Bridge::CpuMirrorToken)) return 2;
+    std::vector<Bridge::CpuMirrorToken> tokens(logicalSlots);
+    const SIZE_T base = reinterpret_cast<SIZE_T>(tokens.data());
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(1023u, 1024u);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = opts.xboxGpu = {base, increment};
+    opts.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, logicalSlots,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (FAILED(bridge.CreateHeap(heapDesc, opts, heap)) || !heap) return 2;
+
+    const SIZE_T table = base + SIZE_T{tableSlot} * increment;
+    const auto resolveWide = [&](UINT& outResolved, ComPtr<Bridge::DynamicTableLease>& outLease) {
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        return bridge.ResolveGpuTableForTranslated(table, 400u, gpu, nullptr, nullptr, nullptr,
+            &outLease, false, true, {}, &outResolved);
+    };
+
+    // CBV conflict in the peek window: a restageable CBV token whose peek
+    // window extends past the direct-visible limit blocks direct sync.
+    std::vector<uint8_t> cbvBytes(256u, 0xABu);
+    const UINT64 cbvAddr = reinterpret_cast<UINT64>(cbvBytes.data());
+    tokens[tableSlot] = Bridge::BuildCbvMirrorToken(
+        D3D12_CONSTANT_BUFFER_VIEW_DESC{cbvAddr, 256u}, cbvAddr, 256u);
+    UINT resolvedConflict = 0u;
+    ComPtr<Bridge::DynamicTableLease> leaseConflict;
+    const HRESULT hrConflict = resolveWide(resolvedConflict, leaseConflict);
+    if (FAILED(hrConflict) || !leaseConflict ||
+        resolvedConflict != 400u || leaseConflict->Count() != 400u) {
+        std::printf("FAIL: wide CBV-conflict resolve truncated (hr=0x%08lX resolved=%u count=%u anom=%llu)\n",
+            static_cast<unsigned long>(hrConflict),
+            resolvedConflict, leaseConflict ? leaseConflict->Count() : 0u,
+            static_cast<unsigned long long>(bridge.GetCpuMirrorStats().drawTableSizeAnomalies));
+        return 1;
+    }
+
+    // No conflict: direct prefix sync covers only up to the direct limit; the
+    // remainder must still materialize at full span, not truncate.
+    leaseConflict.Reset();
+    tokens[tableSlot] = {};
+    UINT resolvedClean = 0u;
+    ComPtr<Bridge::DynamicTableLease> leaseClean;
+    if (FAILED(resolveWide(resolvedClean, leaseClean)) || !leaseClean ||
+        resolvedClean != 400u || leaseClean->Count() != 400u) {
+        std::printf("FAIL: wide direct-prefix resolve truncated (resolved=%u count=%u)\n",
+            resolvedClean, leaseClean ? leaseClean->Count() : 0u);
+        return 1;
+    }
+    std::puts("PASS: wide table CBV conflict and direct-prefix straddle materialize full span");
+    return 0;
+}
+
 // Concurrent wide descriptor table publication GPU oracle.
 int RunConcurrentWideTablePublication()
 {
@@ -4950,6 +5019,10 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "mirror-pending-raw-lease-eviction", "descriptors", "mirror", kDepGpu, true, true, false,
         "Pending raw active lease eviction",
         []() { return RunPendingRawActiveLeaseEviction(); }));
+    cases.push_back(MakeCaseSpec(
+        "wide-table-cbv-conflict-full-span", "descriptors", "mirror,tables", kDepGpu, true, true, false,
+        "Wide table CBV conflict and direct-prefix straddle keep full span",
+        []() { return RunWideTableCbvConflictFullSpan(); }));
     cases.push_back(MakeCaseSpec(
         "placed-texture-view-aba", "descriptors", "mirror,tables", kDepGpu, true, true, false,
         "Same-VA placed texture SRV/UAV replacement with an in-flight GPU list",
