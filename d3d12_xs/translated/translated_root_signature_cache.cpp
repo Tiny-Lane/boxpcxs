@@ -745,16 +745,43 @@ void ReleaseDeviceTranslationCaches(ID3D12Device* device) noexcept
     }
 }
 
+namespace {
+// Length of the trailing static-sampler suffix: the legacy "_ss" (3) or the
+// current "_ss" plus 16 lowercase hex digest digits (19). Zero when absent.
+size_t StaticSamplerPsoKeySuffixLength(std::wstring_view key) noexcept
+{
+    constexpr size_t kDigestSuffixLength = 3u + 16u;
+    if (key.size() > kDigestSuffixLength &&
+        key.substr(key.size() - kDigestSuffixLength, 3u) == kStaticSamplerPsoKeySuffix) {
+        const size_t digestStart = key.size() - 16u;
+        bool allHex = true;
+        for (size_t i = 0u; i < 16u; ++i) {
+            if (!IsLowerHexDigit(key[digestStart + i])) {
+                allHex = false;
+                break;
+            }
+        }
+        if (allHex) {
+            return kDigestSuffixLength;
+        }
+    }
+    if (key.size() > kStaticSamplerPsoKeySuffix.size() &&
+        key.ends_with(kStaticSamplerPsoKeySuffix)) {
+        return kStaticSamplerPsoKeySuffix.size();
+    }
+    return 0u;
+}
+} // namespace
+
 bool IsStaticSamplerPsoCacheKey(std::wstring_view key) noexcept
 {
-    return key.size() > kStaticSamplerPsoKeySuffix.size() &&
-           key.ends_with(kStaticSamplerPsoKeySuffix);
+    return StaticSamplerPsoKeySuffixLength(key) != 0u;
 }
 
 bool HasProcessScopedRootPsoCacheTag(std::wstring_view key) noexcept
 {
-    if (IsStaticSamplerPsoCacheKey(key)) {
-        key.remove_suffix(kStaticSamplerPsoKeySuffix.size());
+    if (const size_t suffixLength = StaticSamplerPsoKeySuffixLength(key); suffixLength != 0u) {
+        key.remove_suffix(suffixLength);
     }
     if (key.size() < 18u) {
         return false;
@@ -789,7 +816,8 @@ bool CanUseDiskLibraryForPsoCacheKey(
 void AppendStaticSamplerPsoCacheSuffix(
     std::wstring& key,
     const ID3D12RootSignature* root,
-    bool allowDeterministicStaticSamplerKey)
+    bool allowDeterministicStaticSamplerKey,
+    uint64_t staticSamplerOrderDigest)
 {
     if (root && !allowDeterministicStaticSamplerKey) {
         static constexpr wchar_t kHex[] = L"0123456789abcdef";
@@ -801,19 +829,32 @@ void AppendStaticSamplerPsoCacheSuffix(
         key.append(tag, 18u);
     }
     key.append(kStaticSamplerPsoKeySuffix);
+    if (staticSamplerOrderDigest != 0ull) {
+        // The digest covers each sampler's words and primed place in root
+        // order, so a persistent key cannot collide across different static
+        // sampler orderings or priming assignments (legacy "_ss" keys become
+        // safe misses).
+        static constexpr wchar_t kHex[] = L"0123456789abcdef";
+        wchar_t digestTag[16]{};
+        for (int i = 0; i < 16; ++i) {
+            digestTag[i] = kHex[(staticSamplerOrderDigest >> ((15 - i) * 4)) & 0xFu];
+        }
+        key.append(digestTag, 16u);
+    }
 }
 
 std::wstring BuildUnifiedComputePsoCacheKey(
     const std::array<uint8_t, 32>& hostPipelineIdentity,
     bool hasStaticSamplers,
     const ID3D12RootSignature* root,
-    bool allowDeterministicStaticSamplerKey)
+    bool allowDeterministicStaticSamplerKey,
+    uint64_t staticSamplerOrderDigest)
 {
     wchar_t keyBuf[96]{};
     FormatHostPsoCacheKey(keyBuf, L'C', hostPipelineIdentity, 0ull, false);
     std::wstring cacheKey(keyBuf);
     if (hasStaticSamplers) {
-        AppendStaticSamplerPsoCacheSuffix(cacheKey, root, allowDeterministicStaticSamplerKey);
+        AppendStaticSamplerPsoCacheSuffix(cacheKey, root, allowDeterministicStaticSamplerKey, staticSamplerOrderDigest);
     }
     return cacheKey;
 }
@@ -826,7 +867,8 @@ std::wstring BuildUnifiedGraphicsPsoCacheKey(
     uint64_t rectListGsSignatureHash,
     bool hasStaticSamplers,
     const ID3D12RootSignature* root,
-    bool allowDeterministicStaticSamplerKey)
+    bool allowDeterministicStaticSamplerKey,
+    uint64_t staticSamplerOrderDigest)
 {
     wchar_t keyBuf[96]{};
     FormatHostPsoCacheKey(keyBuf, tag, hostPipelineIdentity, stateHash, false);
@@ -840,7 +882,7 @@ std::wstring BuildUnifiedGraphicsPsoCacheKey(
         cacheKey.append(suffix, 19u);
     }
     if (hasStaticSamplers) {
-        AppendStaticSamplerPsoCacheSuffix(cacheKey, root, allowDeterministicStaticSamplerKey);
+        AppendStaticSamplerPsoCacheSuffix(cacheKey, root, allowDeterministicStaticSamplerKey, staticSamplerOrderDigest);
     }
     return cacheKey;
 }

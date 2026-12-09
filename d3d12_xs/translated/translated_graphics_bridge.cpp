@@ -1626,7 +1626,8 @@ std::wstring BuildGraphicsPsoCacheKey(
         rectListGsSignatureHash,
         hasStaticSamplers,
         root,
-        allowDeterministicSs);
+        allowDeterministicSs,
+        plan.staticSamplerOrderDigest);
 }
 
 std::atomic<uint64_t> g_gfxPrewarmQueued{0u};

@@ -1687,15 +1687,17 @@ try
     TranslatedMemoryBindings memory{};
     std::array<uint8_t, 32> hostIdentity{};
     bool allStaticSamplersPrimed = false;
+    uint64_t staticSamplerOrderDigest = 0ull;
     const HRESULT hr = SynthesizeTranslatedRootSignatureWithStrides(
         device, stages, !isMesh, rootDescs, rs.GetAddressOf(), &strides, &memory,
-        &hostIdentity, &allStaticSamplersPrimed);
+        &hostIdentity, &allStaticSamplersPrimed, &staticSamplerOrderDigest);
     if (FAILED(hr) || !rs) {
         return FAILED(hr) ? hr : E_FAIL;
     }
     auto plan = std::make_shared<TranslatedGraphicsPlan>();
     plan->hostPipelineIdentity = hostIdentity;
     plan->allStaticSamplersPrimed = allStaticSamplersPrimed;
+    plan->staticSamplerOrderDigest = staticSamplerOrderDigest;
     if (isMesh) {
         plan->hasMs = true;
         plan->ms = MakeTranslatedStagePlan(primaryRec, 0u);
@@ -1772,15 +1774,17 @@ try
     TranslatedMemoryBindings memory{};
     std::array<uint8_t, 32> hostIdentity{};
     bool allStaticSamplersPrimed = false;
+    uint64_t staticSamplerOrderDigest = 0ull;
     const HRESULT hr = SynthesizeTranslatedRootSignatureWithStrides(
         device, stages, false, rootDescs, rs.GetAddressOf(), &strides, &memory,
-        &hostIdentity, &allStaticSamplersPrimed);
+        &hostIdentity, &allStaticSamplersPrimed, &staticSamplerOrderDigest);
     if (FAILED(hr) || !rs) {
         return FAILED(hr) ? hr : E_FAIL;
     }
     auto plan = std::make_shared<TranslatedComputePlan>();
     plan->hostPipelineIdentity = hostIdentity;
     plan->allStaticSamplersPrimed = allStaticSamplersPrimed;
+    plan->staticSamplerOrderDigest = staticSamplerOrderDigest;
     plan->cs = MakeTranslatedStagePlan(rec, 0u);
     plan->rootDescriptors = std::move(rootDescs);
     plan->featureMask = rec.featureMask;
@@ -1968,7 +1972,8 @@ try
             plan->hostPipelineIdentity,
             (plan->featureMask & kFeatStaticSamplers) != 0u,
             rs.Get(),
-            plan->allStaticSamplersPrimed);
+            plan->allStaticSamplersPrimed,
+            plan->staticSamplerOrderDigest);
         hr = libraryHooks->tryLoadCompute(libraryHooks->context, cacheKey.c_str(), &desc, iid, outPso);
         if (SUCCEEDED(hr) && *outPso) {
             loadedFromLib = true;

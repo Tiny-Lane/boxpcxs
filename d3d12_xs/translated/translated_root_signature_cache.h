@@ -165,12 +165,14 @@ inline constexpr std::wstring_view kHostGraphicsPrewarmJobKeyPrefix = L"host_gfx
 void AppendStaticSamplerPsoCacheSuffix(
     std::wstring& key,
     const ID3D12RootSignature* root,
-    bool allowDeterministicStaticSamplerKey);
+    bool allowDeterministicStaticSamplerKey,
+    uint64_t staticSamplerOrderDigest = 0ull);
 [[nodiscard]] std::wstring BuildUnifiedComputePsoCacheKey(
     const std::array<uint8_t, 32>& hostPipelineIdentity,
     bool hasStaticSamplers,
     const ID3D12RootSignature* root,
-    bool allowDeterministicStaticSamplerKey);
+    bool allowDeterministicStaticSamplerKey,
+    uint64_t staticSamplerOrderDigest = 0ull);
 [[nodiscard]] std::wstring BuildUnifiedGraphicsPsoCacheKey(
     wchar_t tag,
     const std::array<uint8_t, 32>& hostPipelineIdentity,
@@ -179,6 +181,7 @@ void AppendStaticSamplerPsoCacheSuffix(
     uint64_t rectListGsSignatureHash,
     bool hasStaticSamplers,
     const ID3D12RootSignature* root,
-    bool allowDeterministicStaticSamplerKey);
+    bool allowDeterministicStaticSamplerKey,
+    uint64_t staticSamplerOrderDigest = 0ull);
 
 } // namespace pc_compat::translated_shader_cache

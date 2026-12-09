@@ -223,6 +223,22 @@ bool CheckStaticSamplerAndKeyDeterminism(ID3D12Device* device)
         return false;
     }
 
+    // Order-digest keys: different digests must not collide, and the key
+    // predicates must recognize the "_ss<16 hex>" form like the legacy form.
+    const std::wstring csDigestA = BuildUnifiedComputePsoCacheKey(id, true, fakeRoot, true, 0x0123456789ABCDEFull);
+    const std::wstring csDigestB = BuildUnifiedComputePsoCacheKey(id, true, fakeRoot, true, 0xFEDCBA9876543210ull);
+    const std::wstring csDigestScoped = BuildUnifiedComputePsoCacheKey(id, true, fakeRoot, false, 0x0123456789ABCDEFull);
+    if (csDigestA == csDigestB || csDigestA == csDet || !IsStaticSamplerPsoCacheKey(csDigestA) ||
+        HasProcessScopedRootPsoCacheTag(csDigestA) || !CanUseDiskLibraryForPsoCacheKey(csDigestA, true)) {
+        std::fprintf(stderr, "FAIL: deterministic static-sampler digest key malformed or colliding\n");
+        return false;
+    }
+    if (!IsStaticSamplerPsoCacheKey(csDigestScoped) || !HasProcessScopedRootPsoCacheTag(csDigestScoped) ||
+        CanUseDiskLibraryForPsoCacheKey(csDigestScoped, true)) {
+        std::fprintf(stderr, "FAIL: root-scoped static-sampler digest key leaked to disk library\n");
+        return false;
+    }
+
     const std::wstring gfxBase = BuildUnifiedGraphicsPsoCacheKey(
         L'G', id, 0x1122334455667788ull, false, 0ull, true, fakeRoot, true);
     const std::wstring gfxRect = BuildUnifiedGraphicsPsoCacheKey(

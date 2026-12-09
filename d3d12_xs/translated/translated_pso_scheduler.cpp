@@ -2721,7 +2721,8 @@ try
         outPrepared.plan->hostPipelineIdentity,
         hasStaticSamplers,
         outPrepared.rootSignature.Get(),
-        allowDeterministicSs);
+        allowDeterministicSs,
+        outPrepared.plan->staticSamplerOrderDigest);
     return S_OK;
 }
 catch (const std::bad_alloc&) {

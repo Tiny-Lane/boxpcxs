@@ -838,6 +838,10 @@ struct TranslatedComputePlan {
     std::shared_ptr<const StrideBuffer> zeroStrideBuffer;
     std::array<uint8_t, 32> hostPipelineIdentity{};
     bool allStaticSamplersPrimed = false;
+    // FNV-1a over each static sampler's words and primed placement, in root
+    // order. Distinguishes persistent PSO keys when the same sampler set is
+    // primed at different places or ordered differently in the root.
+    uint64_t staticSamplerOrderDigest = 0ull;
 };
 
 struct TranslatedGraphicsPlan {
@@ -877,6 +881,7 @@ struct TranslatedGraphicsPlan {
     std::vector<InputElement> inputElements;
     std::array<uint8_t, 32> hostPipelineIdentity{};
     bool allStaticSamplersPrimed = false;
+    uint64_t staticSamplerOrderDigest = 0ull;
 };
 
 struct PipelineLibraryHooks {
@@ -1424,7 +1429,8 @@ inline HRESULT SynthesizeTranslatedRootSignatureWithStrides(
     TranslatedStrideBindings* strides,
     TranslatedMemoryBindings* memory = nullptr,
     std::array<uint8_t, 32>* outHostIdentity = nullptr,
-    bool* outAllStaticSamplersPrimed = nullptr) noexcept
+    bool* outAllStaticSamplersPrimed = nullptr,
+    uint64_t* outStaticSamplerOrderDigest = nullptr) noexcept
 try
 {
     outRootDescriptors.clear();
@@ -1436,6 +1442,9 @@ try
     }
     if (outAllStaticSamplersPrimed) {
         *outAllStaticSamplersPrimed = false;
+    }
+    if (outStaticSamplerOrderDigest) {
+        *outStaticSamplerOrderDigest = 0ull;
     }
     if (!outRootSig) {
         return E_POINTER;
@@ -1640,8 +1649,31 @@ try
     desc.Desc_1_1.pStaticSamplers = samplers.empty() ? nullptr : samplers.data();
     desc.Desc_1_1.Flags = flags;
 
-    if (outAllStaticSamplersPrimed) {
-        *outAllStaticSamplersPrimed = QueryPrimedStaticSamplerPlaces(device, samplers);
+    {
+        std::vector<uint32_t> places;
+        const bool primed = QueryPrimedStaticSamplerPlaces(device, samplers, &places);
+        if (outAllStaticSamplersPrimed) {
+            *outAllStaticSamplersPrimed = primed;
+        }
+        if (primed && outStaticSamplerOrderDigest) {
+            uint64_t digest = 1469598103934665603ull;
+            const auto mixBytes = [&digest](const void* data, size_t bytes) noexcept {
+                const auto* p = static_cast<const uint8_t*>(data);
+                for (size_t i = 0u; i < bytes; ++i) {
+                    digest ^= p[i];
+                    digest *= 1099511628211ull;
+                }
+            };
+            static constexpr char kDomain[] = "PCPL-PRIMED-SAMPLER-ORDER-V1";
+            mixBytes(kDomain, sizeof(kDomain) - 1u);
+            for (size_t i = 0u; i < samplers.size(); ++i) {
+                const auto words = EncodeStaticSamplerWords(samplers[i]);
+                mixBytes(words.data(), sizeof(words));
+                const uint32_t place = i < places.size() ? places[i] : 0u;
+                mixBytes(&place, sizeof(place));
+            }
+            *outStaticSamplerOrderDigest = digest;
+        }
     }
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> internedRoot;
