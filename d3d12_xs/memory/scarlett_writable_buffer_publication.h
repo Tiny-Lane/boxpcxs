@@ -64,6 +64,7 @@ struct ReadbackPublicationTargetSnapshot {
     UINT64 destinationOffset = 0ull;
     UINT64 spanBytes = 0ull;
     bool hasCapturedPfn = false;
+    bool deferDirectReadOnlyCheckToPublish = false;
 };
 
 struct ReadbackPublicationValidationResult {

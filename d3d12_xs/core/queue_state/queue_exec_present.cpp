@@ -3239,6 +3239,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                            static_cast<UINT64>(rb.titlePitch) +
                                            static_cast<UINT64>(rb.rowBytes))
                                         : static_cast<UINT64>(rb.rowBytes);
+                                snap.deferDirectReadOnlyCheckToPublish =
+                                    rb.deferAfterCopyToSubmit && rb.selectiveRegistrationToken != 0ull &&
+                                    rb.compareBeforeOffset != UINT64_MAX;
                                 pc_compat::CaptureReadbackPublicationIdentity(snap);
                             }
                             readbackTargetSnapshots.push_back(snap);

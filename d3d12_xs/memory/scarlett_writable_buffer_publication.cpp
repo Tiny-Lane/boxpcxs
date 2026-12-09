@@ -722,8 +722,22 @@ ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
                 const bool writableAlloc =
                     (allocProtect == PAGE_READWRITE || allocProtect == PAGE_EXECUTE_READWRITE);
                 if (!(readableNow && writableAlloc && roState.armed)) {
-                    res.rejectReason = "protection-not-writable";
-                    return res;
+                    // An exact, direct-mapped differential publishes only changed bytes.
+                    // Let Publish check those bytes so an untouched read-only neighbor
+                    // does not suppress a valid delta. Leased writes use independent
+                    // section views, and must not bypass the current VA protection here.
+                    UINT64 directPfn = 0ull;
+                    const bool canDefer =
+                        snapshot.deferDirectReadOnlyCheckToPublish && baseProtect == PAGE_READONLY &&
+                        api.query && api.write &&
+                        api.query(cursor, cursor, static_cast<SIZE_T>(step), &directPfn) == 1 &&
+                        directPfn != 0ull &&
+                        (!HasWritableBufferBackingLayouts() || !snapshot.expectedNative ||
+                            !GetWritableBufferBackingLayout(*snapshot.expectedNative));
+                    if (!canDefer) {
+                        res.rejectReason = "protection-not-writable";
+                        return res;
+                    }
                 }
             }
             cursor += step;
