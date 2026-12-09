@@ -1165,6 +1165,20 @@ inline pc_compat::test_runner::CaseResult RunP03SubmissionEnvelopeAndTransientLe
 
     // Part A: QueueSubmissionPacket + SubmissionAccessEnvelope merge & domain contract.
     {
+        // Capture must reject a bundle before taking ownership or sending
+        // anything to the driver. A bundle is valid only inside a direct list.
+        ScarlettCommandList bundle({}, nullptr, false, {});
+        bundle.titleListType = D3D12_COMMAND_LIST_TYPE_BUNDLE;
+        bundle.closed = true;
+        if (!bundle.stream.Initialize(GetScarlettCommandListVTable(false, false, true), 64u)) {
+            return CaseResult::Fail("Failed to initialize the bundle admission fixture");
+        }
+        QueueSubmissionPacket rejected{};
+        void* bundleInBatch[]{&bundle};
+        if (rejected.CaptureLists(1u, bundleInBatch) != DXGI_ERROR_INVALID_CALL || !rejected.lists.empty()) {
+            return CaseResult::Fail("Queue submission packet captured a bundle");
+        }
+
         QueueSubmissionPacket p1{};
         QueueSubmissionPacket p2{};
         p1.accessEnvelope.queueDomainMask = QueueSubmissionPacket::QueueDomainBit(D3D12_COMMAND_LIST_TYPE_DIRECT);

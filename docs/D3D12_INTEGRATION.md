@@ -272,6 +272,20 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
 
 ## Resource synchronization and indirect dispatch
 
+### Queue admission and address waits
+
+Zero-count title submissions leave queue state and asynchronous work unchanged.
+Queues reject bundles at admission, before wait segmentation or native
+submission. Bundles execute through a direct list's `ExecuteBundle` entry.
+Nonempty invalid batches preserve the first dependency error, which later
+queue waits and signals report.
+
+Recorded value waits distinguish an unmet comparison from an invalid
+dependency. An unfinished producer retains the consumer at its existing wait
+boundary. After a failed CPU read, an address Windows confirms is inaccessible
+with no pending producer fails the queue with `ERROR_NOACCESS`. A following
+signal cannot publish work the queue did not execute. [Title queue admission](../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [Address wait scheduling](../d3d12_xs/core/queue_state/queue_async_sync.cpp)
+
 ### Sparse Copy retirement
 
 A CPU Sparse Copy flush reports the result of waiting on the last native

@@ -554,6 +554,120 @@ static bool TestRecordedWaitPrefix()
     return SUCCEEDED(std::bit_cast<Close>(cl[0x48 / sizeof(FARPROC)])(list.Get()));
 }
 
+static bool TestAddressWaitAndEmptyBatchAdmission(ID3D12Device& desktop)
+{
+    using namespace pc_compat::test_fixtures;
+    using pc_compat::d3d12_internal::ScarlettCommandQueue;
+    using CreateQueue = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+    using CreateAlloc = HRESULT(STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateList = HRESULT(STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using Execute = void(STDMETHODCALLTYPE*)(void*, UINT, void* const*);
+    using ExecuteX = void(STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
+    using Signal = HRESULT(STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+    using Wait64 = void(STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT, UINT64, UINT);
+    using Close = HRESULT(STDMETHODCALLTYPE*)(void*);
+
+    const ScopedEnvVar synchronous(L"PC_COMPAT_D3D12_ASYNC_SUBMIT", L"0");
+    const HMODULE dll = LoadLibraryW(L"d3d12_xs.dll");
+    const auto createDevice = dll ? std::bit_cast<PFN_D3D12_XBOX_CREATE_DEVICE>(
+        GetProcAddress(dll, "D3D12XboxCreateDevice")) : nullptr;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+    params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+    ComPtr<IUnknown> device;
+    if (!createDevice || FAILED(createDevice(nullptr, &params, __uuidof(ID3D12Device11),
+        reinterpret_cast<void**>(device.GetAddressOf())))) return false;
+
+    const auto* vt = *reinterpret_cast<const FARPROC* const*>(device.Get());
+    const auto createQueue = [&](ComPtr<IUnknown>& queue, ComPtr<ID3D12Fence>& fence) {
+        const D3D12_COMMAND_QUEUE_DESC desc{};
+        return SUCCEEDED(std::bit_cast<CreateQueue>(vt[0x40 / sizeof(FARPROC)])(device.Get(), &desc,
+                   __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(queue.GetAddressOf()))) &&
+            SUCCEEDED(desktop.CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())));
+    };
+    const ScarlettCommandListDesc desc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
+    const auto createList = [&](ComPtr<ID3D12CommandAllocator>& alloc, ComPtr<IUnknown>& list) {
+        return SUCCEEDED(std::bit_cast<CreateAlloc>(vt[0x48 / sizeof(FARPROC)])(
+                   device.Get(), desc.type, IID_PPV_ARGS(alloc.GetAddressOf()))) &&
+            SUCCEEDED(std::bit_cast<CreateList>(vt[0x248 / sizeof(FARPROC)])(device.Get(), &desc,
+                alloc.Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
+                reinterpret_cast<void**>(list.GetAddressOf())));
+    };
+
+    {
+        ComPtr<IUnknown> queue;
+        ComPtr<ID3D12Fence> fence;
+        if (!createQueue(queue, fence)) return false;
+        const auto* qt = *reinterpret_cast<const FARPROC* const*>(queue.Get());
+        const auto execute = std::bit_cast<Execute>(qt[0x50 / sizeof(FARPROC)]);
+        const auto executeX = std::bit_cast<ExecuteX>(qt[0x118 / sizeof(FARPROC)]);
+        const auto signal = std::bit_cast<Signal>(qt[0x80 / sizeof(FARPROC)]);
+        execute(queue.Get(), 0u, nullptr);
+        executeX(queue.Get(), 0u, nullptr, 0ull, 0u);
+        if (signal(queue.Get(), fence.Get(), 1ull) != S_OK ||
+            pc_compat::WaitForFenceProgress(fence.Get(), 1ull, 3000u, &desktop) != S_OK) return false;
+        // A nonempty null array is still an error and cannot publish completion.
+        executeX(queue.Get(), 1u, nullptr, 0ull, 0u);
+        if (signal(queue.Get(), fence.Get(), 2ull) != E_INVALIDARG ||
+            fence->GetCompletedValue() != 1ull) return false;
+    }
+
+    // The storage remains reserved through the test so no unrelated mapping
+    // can acquire the address before the blocked list has been discarded.
+    auto* value = static_cast<LONG64*>(VirtualAlloc(nullptr, sizeof(LONG64),
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!value) return false;
+    const auto freeValue = MakeScopeExit([&]() { VirtualFree(value, 0, MEM_RELEASE); });
+    constexpr HRESULT unreadable = HRESULT_FROM_WIN32(ERROR_NOACCESS);
+    const UINT_PTR address = reinterpret_cast<UINT_PTR>(value);
+    for (const bool parkFirst : {false, true}) {
+        InterlockedExchange64(value, 0);
+        ComPtr<IUnknown> queue, list;
+        ComPtr<ID3D12Fence> fence;
+        ComPtr<ID3D12CommandAllocator> alloc;
+        if (!createQueue(queue, fence) || !createList(alloc, list)) return false;
+        const auto* qt = *reinterpret_cast<const FARPROC* const*>(queue.Get());
+        const auto* lt = *reinterpret_cast<const FARPROC* const*>(list.Get());
+        const auto executeX = std::bit_cast<ExecuteX>(qt[0x118 / sizeof(FARPROC)]);
+        const auto signal = std::bit_cast<Signal>(qt[0x80 / sizeof(FARPROC)]);
+        const auto wait64 = std::bit_cast<Wait64>(lt[0x250 / sizeof(FARPROC)]);
+        const auto close = std::bit_cast<Close>(lt[0x48 / sizeof(FARPROC)]);
+        wait64(list.Get(), address, D3D12_COMPARISON_FUNC_EQUAL, 7ull, 0u);
+        if (FAILED(close(list.Get()))) return false;
+
+        void* batch[]{list.Get()};
+        bool parked = true;
+        if (parkFirst) {
+            executeX(queue.Get(), 1u, batch, 0ull, 0u);
+            parked = signal(queue.Get(), fence.Get(), 1ull) == S_OK &&
+                fence->GetCompletedValue() == 0ull;
+        }
+        ScopedVirtualProtect protection;
+        const bool revoked = protection.Apply(value, sizeof(*value), PAGE_NOACCESS);
+        if (revoked && !parkFirst) executeX(queue.Get(), 1u, batch, 0ull, 0u);
+        const auto* wrap = reinterpret_cast<const ScarlettCommandQueue*>(queue.Get());
+        const auto deadline = GetTickCount64() + 2500ull;
+        while (revoked && SUCCEEDED(wrap->dependencyFailure.load(std::memory_order_acquire)) &&
+               GetTickCount64() < deadline) Sleep(1);
+        const bool rejected = wrap->dependencyFailure.load(std::memory_order_acquire) == unreadable &&
+            signal(queue.Get(), fence.Get(), 2ull) == unreadable && fence->GetCompletedValue() == 0ull;
+        if (!protection.Restore()) return false;
+        if (!rejected && SUCCEEDED(wrap->dependencyFailure.load(std::memory_order_acquire))) {
+            // Only clean up a regression. The recorded comparison is restored
+            // before retirement so a broken baseline cannot hang the test.
+            InterlockedExchange64(value, 7);
+            if (SUCCEEDED(signal(queue.Get(), fence.Get(), 3ull))) {
+                if (pc_compat::WaitForFenceProgress(fence.Get(), 3ull, 3000u, &desktop) != S_OK) {
+                    return false;
+                }
+            }
+        }
+        if (!parked || !revoked || !rejected) return false;
+    }
+    return desktop.GetDeviceRemovedReason() == S_OK;
+}
+
 static bool TestFenceWaitRecovery(ID3D12Device* device)
 {
     ComPtr<ID3D12Fence> gate, done;
@@ -1172,6 +1286,13 @@ int main(int argc, char** argv)
              return RunBoolCase(TestRecordedWaitPrefix(),
                  "PASS: ordinary work is sealed before its address wait",
                  "FAIL: address wait changed the command segmentation");
+         }},
+        {"address_wait_and_empty_batch_admission", "fence", nullptr, kDepGpu, true, false, false,
+         "Empty title batches preserve the queue and inaccessible waits fail before or after parking",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestAddressWaitAndEmptyBatchAdmission(*FixtureDevice(ctx)),
+                 "PASS: empty title batches and revoked address wait admission",
+                 "FAIL: empty title batch or revoked address wait");
          }},
         {"fence_wait_recovery", "fence", nullptr, kDepGpu, true, false, false,
          "Timeout and publication failure remain distinct; native wait recovers",

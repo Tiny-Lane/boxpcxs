@@ -1997,6 +1997,7 @@ namespace queue_sync_detail {
 void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                   void* const* lists, UINT64 frameToken, UINT flags)
 {
+    if (count == 0u) return;
     auto& phase = GetPhaseProfileCounters();
     const bool phaseProfileEnabled = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
     const auto queryNowTicks = []() noexcept -> UINT64 {
@@ -2312,7 +2313,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         result = E_NOINTERFACE;
                         break;
                     }
-                    guardedLists.push_back(static_cast<ScarlettCommandList*>(lists[i]));
+                    auto* const list = static_cast<ScarlettCommandList*>(lists[i]);
+                    if (list->titleListType == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+                        result = DXGI_ERROR_INVALID_CALL;
+                        break;
+                    }
+                    guardedLists.push_back(list);
                 }
                 if (SUCCEEDED(result) && guardedLists.size() > 1u) {
                     // Stable order prevents deadlocks between overlapping concurrent batches.
@@ -4338,10 +4344,15 @@ void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT cou
     bool anyWaits = false;
     for (UINT i = 0u; i < count; ++i) {
         const void* vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
-        if (IsScarlettCommandListVTable(vtable) &&
-            !RecordedCmdListValueWaits(static_cast<const ScarlettCommandList*>(lists[i])).empty()) {
-            anyWaits = true;
-            break;
+        if (IsScarlettCommandListVTable(vtable)) {
+            const auto* const list = static_cast<const ScarlettCommandList*>(lists[i]);
+            // Check the entire batch before splitting off a runnable prefix.
+            // A bundle belongs to a direct list's ExecuteBundle, not a queue.
+            if (list->titleListType == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+                RecordQueueDependencyFailure(self, DXGI_ERROR_INVALID_CALL);
+                return;
+            }
+            anyWaits = anyWaits || !RecordedCmdListValueWaits(list).empty();
         }
     }
     auto& hub = HeldQueueHub::Instance();
@@ -4381,8 +4392,13 @@ void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT cou
             for (const auto& w : listWaits) {
                 const auto local = ResolveLocalWait(w, prefixWrites);
                 if (local == LocalWaitResolution::Ready) continue;
-                if (local == LocalWaitResolution::SubmitPrefix ||
-                    !GpuValueSyncHub::Instance().TryResolveWait(self, w, listFenceWaits)) {
+                const HRESULT status = local == LocalWaitResolution::SubmitPrefix ? S_FALSE :
+                    GpuValueSyncHub::Instance().CheckValueWait(self, w, listFenceWaits);
+                if (FAILED(status)) {
+                    RecordQueueDependencyFailure(self, status);
+                    return;
+                }
+                if (status == S_FALSE) {
                     listUnmet = true;
                     break;
                 }
@@ -4437,11 +4453,13 @@ OrderedAsyncSubmitTelemetry SnapshotOrderedAsyncSubmitTelemetry() noexcept
 void STDMETHODCALLTYPE ScarlettCommandQueue::ExecuteCommandListsX(ScarlettCommandQueue* self, UINT count,
                                                                   void* const* lists, UINT64 frameToken, UINT flags)
 {
+    // Empty batches have no queue dependency and must not flush the async lane.
+    if (count == 0u) return;
     RegisterDescriptorPoolPressureDrainOnce();
     // Flatten only at the title boundary, before any asynchronous capture.
     // Every prefix remains owned by its logical recording.
     std::vector<void*> expanded;
-    if (lists && count) {
+    if (lists) {
         bool segmented = false;
         for (UINT i = 0; i < count; ++i) {
             if (lists[i] && IsScarlettCommandListVTable(*static_cast<const void* const*>(lists[i])) &&

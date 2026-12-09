@@ -114,6 +114,7 @@ struct QueueSubmissionPacket {
                 const void* vtable = raw ? *static_cast<const void* const*>(raw) : nullptr;
                 if (!IsScarlettCommandListVTable(vtable)) return E_NOINTERFACE;
                 auto* list = static_cast<ScarlettCommandList*>(raw);
+                if (list->titleListType == D3D12_COMMAND_LIST_TYPE_BUNDLE) return DXGI_ERROR_INVALID_CALL;
                 ScarlettCommandList::AddRef(raw);
                 lists.push_back(raw);
                 const UINT64 recGen = list->recordingGeneration;

@@ -108,7 +108,8 @@ public:
     void CollectCompleted() noexcept;
     void Invalidate(UINT64 begin, UINT64 end) noexcept;
 
-    bool TryResolveWait(
+    // S_OK: satisfied, S_FALSE: pending, failure: the dependency cannot be used.
+    HRESULT CheckValueWait(
         ScarlettCommandQueue* consumerQueue,
         const ScarlettRecordedValueWait& wait,
         std::vector<RequiredCrossQueueFenceWait>& outFenceWaits) noexcept;

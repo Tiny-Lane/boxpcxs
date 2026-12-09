@@ -496,15 +496,18 @@ void GpuValueSyncHub::Invalidate(UINT64 begin, UINT64 end) noexcept
     ReleaseSRWLockExclusive(&lock_);
 }
 
-bool GpuValueSyncHub::TryResolveWait(
+HRESULT GpuValueSyncHub::CheckValueWait(
     ScarlettCommandQueue* consumerQueue,
     const ScarlettRecordedValueWait& wait,
     std::vector<RequiredCrossQueueFenceWait>& outFenceWaits) noexcept
 {
     const UINT64 waitInfo = wait.comparison | (wait.is64Bit ? 0x100u : 0u) |
         (static_cast<UINT64>(wait.engineFlags) << 16u);
-    if (wait.comparison == D3D12_COMPARISON_FUNC_ALWAYS) return true;
-    if (!wait.resolvedAddress || (wait.resolvedAddress & (wait.is64Bit ? 7ull : 3ull))) return false;
+    if (wait.comparison < D3D12_COMPARISON_FUNC_NEVER || wait.comparison > D3D12_COMPARISON_FUNC_ALWAYS)
+        return E_INVALIDARG;
+    if ((wait.engineFlags & ~3u) != 0u) return E_NOTIMPL;
+    if (wait.comparison == D3D12_COMPARISON_FUNC_ALWAYS) return S_OK;
+    if (!wait.resolvedAddress || (wait.resolvedAddress & (wait.is64Bit ? 7ull : 3ull))) return E_INVALIDARG;
 
     // Copy at most two producers under the index lock. Native fence calls
     // and memory probes must not serialize unrelated index operations.
@@ -520,10 +523,7 @@ bool GpuValueSyncHub::TryResolveWait(
         }
     }
     ReleaseSRWLockShared(&lock_);
-    if (FAILED(trackingHr)) {
-        RecordQueueDependencyFailure(consumerQueue, trackingHr);
-        return false;
-    }
+    if (FAILED(trackingHr)) return trackingHr;
 
     bool pending = false;
     std::array<bool, 2> pendingCell{};
@@ -535,16 +535,13 @@ bool GpuValueSyncHub::TryResolveWait(
             const auto& producer = cell.producer;
             const HRESULT status = producer.publicationStatus
                 ? producer.publicationStatus->load(std::memory_order_acquire) : S_OK;
-            if (FAILED(status)) {
-                RecordQueueDependencyFailure(consumerQueue, status);
-                return false;
-            }
+            if (FAILED(status)) return status;
             const UINT64 completed = i == 1u && known[0] && cells[0].producer.fence.Get() == producer.fence.Get()
                 ? completedValues[0] : producer.fence->GetCompletedValue();
             completedValues[i] = completed;
             if (completed == UINT64_MAX) {
                 MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
-                return false;
+                return DXGI_ERROR_DEVICE_REMOVED;
             }
             if (completed < producer.fenceValue) {
                 // CPU publication is not guaranteed by native execution.
@@ -552,7 +549,7 @@ bool GpuValueSyncHub::TryResolveWait(
                 // submitting thread or enqueue an unsignalable GPU wait.
                 if (producer.publicationStatus) {
                     RecordActiveBlockerHint(producer.fence.Get(), producer.fenceValue, /*hasStatus=*/true);
-                    return false;
+                    return S_FALSE;
                 }
                 pending = true;
                 pendingCell[i] = true;
@@ -563,12 +560,24 @@ bool GpuValueSyncHub::TryResolveWait(
     // Sample memory after observing completion, never before a publication fence.
     UINT64 memory = 0;
     const bool readable = TryReadSyncMemoryValue(wait.resolvedAddress, wait.is64Bit, memory);
+    if (!readable && !pending) {
+        // A failed load can be transient. Reject only a mapping that Windows
+        // confirms cannot currently supply bytes, once no producer is pending.
+        const auto* address = reinterpret_cast<const void*>(static_cast<UINT_PTR>(wait.resolvedAddress));
+        MEMORY_BASIC_INFORMATION info{};
+        const SIZE_T queried = VirtualQuery(address, &info, sizeof(info));
+        if ((queried == sizeof(info) &&
+             (info.State != MEM_COMMIT || (info.Protect & PAGE_NOACCESS) != 0u)) ||
+            (queried == 0u && GetLastError() == ERROR_INVALID_PARAMETER)) {
+            return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+        }
+    }
     UINT64 value = 0;
     for (size_t i = 0; i < count; ++i) {
         if (!pendingCell[i] && !readable) {
             sync_diag::Note(sync_diag::CheckWait, sync_diag::Ptr(consumerQueue), wait.resolvedAddress,
                 wait.referenceValue, memory, wait.maskValue, waitInfo, 0);
-            return false;
+            return S_FALSE;
         }
         const UINT32 word = pendingCell[i] ? cells[i].value : static_cast<UINT32>(memory >> (i * 32u));
         value |= static_cast<UINT64>(word) << (i * 32u);
@@ -589,7 +598,7 @@ bool GpuValueSyncHub::TryResolveWait(
                 (pending ? 2u : 0u) | (readable ? 4u : 0u));
         }
     }
-    if (!matched) return false;
+    if (!matched) return S_FALSE;
     try {
         for (size_t i = 0; i < count; ++i) {
             if (!needsFence[i]) continue;
@@ -597,10 +606,9 @@ bool GpuValueSyncHub::TryResolveWait(
             AddRequiredFenceWait(outFenceWaits, producer.fence.Get(), producer.fenceValue);
         }
     } catch (...) {
-        RecordQueueDependencyFailure(consumerQueue, E_OUTOFMEMORY);
-        return false;
+        return E_OUTOFMEMORY;
     }
-    return true;
+    return S_OK;
 }
 
 bool GpuValueSyncHub::IsRetired(const Producer& producer) noexcept
@@ -1224,8 +1232,10 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                         ready = true;
                         for (const auto& w : front.waits) {
                             blockerCapture.Reset();
-                            if (!GpuValueSyncHub::Instance().TryResolveWait(queue, w, fenceWaits)) {
-                                ready = false;
+                            const HRESULT status = GpuValueSyncHub::Instance().CheckValueWait(queue, w, fenceWaits);
+                            if (status != S_OK) {
+                                RecordQueueDependencyFailure(queue, status);
+                                ready = FAILED(status);
                                 break;
                             }
                         }
