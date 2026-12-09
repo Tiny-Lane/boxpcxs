@@ -402,6 +402,82 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
     return WriteUavWithShadow(dest, std::move(entry), counter, shadowDesc, stride);
 }
 
+namespace {
+
+// Shared tail of RecordLazyShaderResourceView and RecordLazyUnorderedAccessView:
+// bridge shared lock, heap lookup, loose mirror token publication, and the
+// registered-slot initialization and publish sequence. The SRV/UAV-specific
+// token intern, native-view build, and lazy-slot storage are caller callbacks;
+// every callback is defined in a member function so it can reach bridge state.
+template<class WithBridgeLockFn, class FindSpanFn, class HasHeapFn, class IsLooseFn,
+         class InternFn, class NoteLooseFn, class CanMirrorFn, class WithViewStripeFn,
+         class ClearPendingFn, class InvalidateMemoFn, class ResetNativeFn, class SetStrideFn,
+         class BuildFn, class CopyRawTwinFn, class MirrorEnabledFn, class PublishFn,
+         class FinishFn>
+HRESULT RecordLazyViewCommon(
+    SIZE_T destPtr, UINT encodedStride,
+    WithBridgeLockFn&& withBridgeLock,
+    FindSpanFn&& findSpan,
+    HasHeapFn&& hasHeap,
+    IsLooseFn&& isLooseWritableMirrorDest,
+    InternFn&& internToken,
+    NoteLooseFn&& noteLooseWrite,
+    CanMirrorFn&& canMirror,
+    WithViewStripeFn&& withViewStripe,
+    ClearPendingFn&& clearPendingRawSlot,
+    InvalidateMemoFn&& invalidateWriteMemo,
+    ResetNativeFn&& resetNativeView,
+    SetStrideFn&& setEncodedStride,
+    BuildFn&& buildNativeView,
+    CopyRawTwinFn&& copyNullRawTwin,
+    MirrorEnabledFn&& cpuMirrorEnabled,
+    PublishFn&& publish,
+    FinishFn&& finishRecord)
+{
+    return withBridgeLock([&]() -> HRESULT {
+        const auto span = findSpan();
+        if (!hasHeap(span)) {
+            if (!isLooseWritableMirrorDest(destPtr)) {
+                return E_INVALIDARG;
+            }
+            ScarlettDescriptorBridge::CpuMirrorToken mirrorTok{};
+            if (!internToken(mirrorTok)) {
+                return E_OUTOFMEMORY;
+            }
+            if (!descriptor_bridge_detail::SehCopyMemory(
+                    reinterpret_cast<void*>(destPtr), &mirrorTok, sizeof(mirrorTok))) {
+                return E_INVALIDARG;
+            }
+            noteLooseWrite();
+            return S_OK;
+        }
+        if (!canMirror(span)) {
+            return E_ACCESSDENIED;
+        }
+        return withViewStripe(span, [&]() -> HRESULT {
+            clearPendingRawSlot(span);
+            invalidateWriteMemo(span);
+            resetNativeView(span);
+            setEncodedStride(span, encodedStride);
+            buildNativeView(span);
+            copyNullRawTwin(span);
+            if (cpuMirrorEnabled(span)) {
+                ScarlettDescriptorBridge::CpuMirrorToken mirrorTok{};
+                const bool hasTok = internToken(mirrorTok);
+                if (!publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
+                    return E_ACCESSDENIED;
+                }
+            } else if (!publish(span, nullptr, false)) {
+                return E_ACCESSDENIED;
+            }
+            finishRecord(span);
+            return S_OK;
+        });
+    });
+}
+
+} // namespace
+
 HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource* sr,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
     D3D12_CPU_DESCRIPTOR_HANDLE dest)
@@ -438,6 +514,7 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
     LazySrvSlot lazySlot{};
     lazySlot.resourceHandle = sr->GetLazyHandle();
     if (!lazySlot.resourceHandle) {
+        Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_OUTOFMEMORY;
     }
     lazySlot.hasRawDesc = hasRawDesc;
@@ -454,68 +531,76 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
         neutralLazyRes = ResolveNeutralDeferredTexResource(
             neutralLazySrv.ViewDimension, neutralLazySrv.Format);
     }
-    BridgeSharedLockGuard lock(*this);
-    const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
-    if (!span.heap) {
-        if (!IsLooseWritableMirrorDestLocked(dest.ptr)) {
-            return E_INVALIDARG;
-        }
-        CpuMirrorToken mirrorTok{};
-        if (!InternLazySrvMirrorToken(
-                lazySlot.resourceHandle, hasRawDesc ? &rawCopy : nullptr, ViewStride(effDesc), mirrorTok)) {
-            return E_OUTOFMEMORY;
-        }
-        if (!descriptor_bridge_detail::SehCopyMemory(
-                reinterpret_cast<void*>(dest.ptr), &mirrorTok, sizeof(mirrorTok))) {
-            return E_INVALIDARG;
-        }
-        if (PhaseProfileRuntimeEnabled()) {
-            cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
-        }
-        return S_OK;
-    }
-    if (!CanMirror(span)) {
-        return E_ACCESSDENIED;
-    }
-    const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
-    std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);
-    ClearPendingRawSlot(*span.heap, span.index);
-    span.heap->InvalidateWriteMemo(span.index);
-    (void)ResetNativeViewLocked(*span.heap, span.index);
-    span.heap->SetEncodedStride(span.index, ViewStride(effDesc));
-    if (neutralLazyRes != nullptr) {
-        device_->CreateShaderResourceView(neutralLazyRes, &neutralLazySrv, nativeSlot);
-    } else {
-        device_->CreateShaderResourceView(nullptr, &nullSrv, nativeSlot);
-    }
-    if (span.heap->HasRawTwinStaging()) {
-        CopyNullRawTwinToHandle(*span.heap, span.heap->RawTwinStagingCpuAt(span.index));
-    }
-    if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_) {
-        CpuMirrorToken mirrorTok{};
-        const bool hasTok = InternLazySrvMirrorToken(
-            lazySlot.resourceHandle, hasRawDesc ? &rawCopy : nullptr, ViewStride(effDesc), mirrorTok);
-        if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
-            return E_ACCESSDENIED;
-        }
-    } else {
-        if (!Publish(span)) {
-            return E_ACCESSDENIED;
-        }
-    }
-    {
-        std::unique_lock heapLock(span.heap->heapMutex_);
-        if (span.heap->EraseUavShadowLocked(span.index)) {
-            span.heap->SyncUavShadowCountLocked();
-        }
-        if (!span.heap->lazyUavSlots_.empty()) {
-            span.heap->lazyUavSlots_.erase(span.index);
-        }
-        span.heap->lazySrvSlots_[span.index] = std::move(lazySlot);
-        span.heap->SyncLazySlotCountsLocked(span.index < span.heap->DirectVisibleCount());
-        span.heap->SetMetaBit(span.index);
-    }
-    return S_OK;
+    return RecordLazyViewCommon(
+        dest.ptr, ViewStride(effDesc),
+        /*withBridgeLock=*/[&](auto&& body) -> HRESULT {
+            BridgeSharedLockGuard lock(*this);
+            return body();
+        },
+        /*findSpan=*/[&] {
+            return FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
+        },
+        /*hasHeap=*/[&](const auto& span) { return span.heap != nullptr; },
+        /*isLooseWritableMirrorDest=*/[&](SIZE_T destAddress) {
+            return IsLooseWritableMirrorDestLocked(destAddress);
+        },
+        /*internToken=*/[&](CpuMirrorToken& mirrorTok) {
+            return InternLazySrvMirrorToken(
+                lazySlot.resourceHandle, hasRawDesc ? &rawCopy : nullptr, ViewStride(effDesc), mirrorTok);
+        },
+        /*noteLooseWrite=*/[&] {
+            if (PhaseProfileRuntimeEnabled()) {
+                cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+            }
+        },
+        /*canMirror=*/[&](const auto& span) { return CanMirror(span); },
+        /*withViewStripe=*/[&](const auto& span, auto&& body) -> HRESULT {
+            std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);
+            return body();
+        },
+        /*clearPendingRawSlot=*/[&](const auto& span) {
+            ClearPendingRawSlot(*span.heap, span.index);
+        },
+        /*invalidateWriteMemo=*/[&](const auto& span) {
+            span.heap->InvalidateWriteMemo(span.index);
+        },
+        /*resetNativeView=*/[&](const auto& span) {
+            (void)ResetNativeViewLocked(*span.heap, span.index);
+        },
+        /*setEncodedStride=*/[&](const auto& span, UINT stride) {
+            span.heap->SetEncodedStride(span.index, stride);
+        },
+        /*buildNativeView=*/[&](const auto& span) {
+            const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
+            if (neutralLazyRes != nullptr) {
+                device_->CreateShaderResourceView(neutralLazyRes, &neutralLazySrv, nativeSlot);
+            } else {
+                device_->CreateShaderResourceView(nullptr, &nullSrv, nativeSlot);
+            }
+        },
+        /*copyNullRawTwin=*/[&](const auto& span) {
+            if (span.heap->HasRawTwinStaging()) {
+                CopyNullRawTwinToHandle(*span.heap, span.heap->RawTwinStagingCpuAt(span.index));
+            }
+        },
+        /*cpuMirrorEnabled=*/[&](const auto& span) {
+            return cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_;
+        },
+        /*publish=*/[&](const auto& span, const CpuMirrorToken* mirrorTok, bool zeroMirrorAlias) {
+            return Publish(span, mirrorTok, zeroMirrorAlias);
+        },
+        /*finishRecord=*/[&](const auto& span) {
+            std::unique_lock heapLock(span.heap->heapMutex_);
+            if (span.heap->EraseUavShadowLocked(span.index)) {
+                span.heap->SyncUavShadowCountLocked();
+            }
+            if (!span.heap->lazyUavSlots_.empty()) {
+                span.heap->lazyUavSlots_.erase(span.index);
+            }
+            span.heap->lazySrvSlots_[span.index] = std::move(lazySlot);
+            span.heap->SyncLazySlotCountsLocked(span.index < span.heap->DirectVisibleCount());
+            span.heap->SetMetaBit(span.index);
+        });
 }
 
 HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource* sr, ID3D12Resource* counter,
@@ -549,6 +634,7 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
     LazyUavSlot lazySlot{};
     lazySlot.resourceHandle = sr->GetLazyHandle();
     if (!lazySlot.resourceHandle) {
+        Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_OUTOFMEMORY;
     }
     if (counter) {
@@ -556,6 +642,7 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
             csr && (!csr->IsMaterialized() || csr->HasBufferProjection())) {
             lazySlot.counterHandle = csr->GetLazyHandle();
             if (!lazySlot.counterHandle) {
+                Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
                 return E_OUTOFMEMORY;
             }
         } else {
@@ -570,85 +657,92 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
     const D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav = MakeNullUavDesc(sr->PlannedNativeDesc(), effDesc);
     UINT64 maxTagSlots = 0ull;
     ID3D12Resource* const lazyTagBuf = GetOrCreateLazyUavTagBuffer(maxTagSlots);
-    BridgeSharedLockGuard lock(*this);
-    const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
-    if (!span.heap) {
-        if (!IsLooseWritableMirrorDestLocked(dest.ptr)) {
-            return E_INVALIDARG;
-        }
-        CpuMirrorToken mirrorTok{};
-        if (!InternLazyUavMirrorToken(
+    return RecordLazyViewCommon(
+        dest.ptr, ViewStride(effDesc),
+        /*withBridgeLock=*/[&](auto&& body) -> HRESULT {
+            BridgeSharedLockGuard lock(*this);
+            return body();
+        },
+        /*findSpan=*/[&] {
+            return FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
+        },
+        /*hasHeap=*/[&](const auto& span) { return span.heap != nullptr; },
+        /*isLooseWritableMirrorDest=*/[&](SIZE_T destAddress) {
+            return IsLooseWritableMirrorDestLocked(destAddress);
+        },
+        /*internToken=*/[&](CpuMirrorToken& mirrorTok) {
+            return InternLazyUavMirrorToken(
                 lazySlot.resourceHandle, lazySlot.counterHandle, lazySlot.eagerCounter.Get(),
-                hasRawDesc ? &rawCopy : nullptr, ViewStride(effDesc), mirrorTok)) {
-            return E_OUTOFMEMORY;
-        }
-        if (!descriptor_bridge_detail::SehCopyMemory(
-                reinterpret_cast<void*>(dest.ptr), &mirrorTok, sizeof(mirrorTok))) {
-            return E_INVALIDARG;
-        }
-        if (PhaseProfileRuntimeEnabled()) {
-            cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
-        }
-        return S_OK;
-    }
-    if (!CanMirror(span)) {
-        return E_ACCESSDENIED;
-    }
-    const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
-    std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);
-    ClearPendingRawSlot(*span.heap, span.index);
-    span.heap->InvalidateWriteMemo(span.index);
-    (void)ResetNativeViewLocked(*span.heap, span.index);
-    span.heap->SetEncodedStride(span.index, ViewStride(effDesc));
-    if (lazyTagBuf && maxTagSlots > 1ull) {
-        uint64_t rawId = nextLazyUavTagSlot_.fetch_add(1ull, std::memory_order_relaxed);
-        if (rawId == 0ull) {
-            rawId = nextLazyUavTagSlot_.fetch_add(1ull, std::memory_order_relaxed);
-        }
-        const UINT64 slotId = (rawId < maxTagSlots)
-            ? static_cast<UINT64>(rawId)
-            : (1ull + ((rawId - 1ull) % (maxTagSlots - 1ull)));
-        D3D12_UNORDERED_ACCESS_VIEW_DESC tagUav{};
-        tagUav.Format = DXGI_FORMAT_R32_UINT;
-        tagUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-        tagUav.Buffer.FirstElement = slotId;
-        tagUav.Buffer.NumElements = 1u;
-        tagUav.Buffer.StructureByteStride = 0u;
-        tagUav.Buffer.CounterOffsetInBytes = 0ull;
-        tagUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
-        device_->CreateUnorderedAccessView(lazyTagBuf, nullptr, &tagUav, nativeSlot);
-    } else {
-        device_->CreateUnorderedAccessView(nullptr, nullptr, &nullUav, nativeSlot);
-    }
-    if (span.heap->HasRawTwinStaging()) {
-        CopyNullRawTwinToHandle(*span.heap, span.heap->RawTwinStagingCpuAt(span.index));
-    }
-    if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_) {
-        CpuMirrorToken mirrorTok{};
-        const bool hasTok = InternLazyUavMirrorToken(
-            lazySlot.resourceHandle, lazySlot.counterHandle, lazySlot.eagerCounter.Get(),
-            hasRawDesc ? &rawCopy : nullptr, ViewStride(effDesc), mirrorTok);
-        if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
-            return E_ACCESSDENIED;
-        }
-    } else {
-        if (!Publish(span)) {
-            return E_ACCESSDENIED;
-        }
-    }
-    {
-        std::unique_lock heapLock(span.heap->heapMutex_);
-        if (span.heap->EraseUavShadowLocked(span.index)) {
-            span.heap->SyncUavShadowCountLocked();
-        }
-        if (!span.heap->lazySrvSlots_.empty()) {
-            span.heap->lazySrvSlots_.erase(span.index);
-        }
-        span.heap->lazyUavSlots_[span.index] = std::move(lazySlot);
-        span.heap->SyncLazySlotCountsLocked(span.index < span.heap->DirectVisibleCount());
-        span.heap->SetMetaBit(span.index);
-    }
-    return S_OK;
+                hasRawDesc ? &rawCopy : nullptr, ViewStride(effDesc), mirrorTok);
+        },
+        /*noteLooseWrite=*/[&] {
+            if (PhaseProfileRuntimeEnabled()) {
+                cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+            }
+        },
+        /*canMirror=*/[&](const auto& span) { return CanMirror(span); },
+        /*withViewStripe=*/[&](const auto& span, auto&& body) -> HRESULT {
+            std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);
+            return body();
+        },
+        /*clearPendingRawSlot=*/[&](const auto& span) {
+            ClearPendingRawSlot(*span.heap, span.index);
+        },
+        /*invalidateWriteMemo=*/[&](const auto& span) {
+            span.heap->InvalidateWriteMemo(span.index);
+        },
+        /*resetNativeView=*/[&](const auto& span) {
+            (void)ResetNativeViewLocked(*span.heap, span.index);
+        },
+        /*setEncodedStride=*/[&](const auto& span, UINT stride) {
+            span.heap->SetEncodedStride(span.index, stride);
+        },
+        /*buildNativeView=*/[&](const auto& span) {
+            const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
+            if (lazyTagBuf && maxTagSlots > 1ull) {
+                uint64_t rawId = nextLazyUavTagSlot_.fetch_add(1ull, std::memory_order_relaxed);
+                if (rawId == 0ull) {
+                    rawId = nextLazyUavTagSlot_.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                const UINT64 slotId = (rawId < maxTagSlots)
+                    ? static_cast<UINT64>(rawId)
+                    : (1ull + ((rawId - 1ull) % (maxTagSlots - 1ull)));
+                D3D12_UNORDERED_ACCESS_VIEW_DESC tagUav{};
+                tagUav.Format = DXGI_FORMAT_R32_UINT;
+                tagUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                tagUav.Buffer.FirstElement = slotId;
+                tagUav.Buffer.NumElements = 1u;
+                tagUav.Buffer.StructureByteStride = 0u;
+                tagUav.Buffer.CounterOffsetInBytes = 0ull;
+                tagUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+                device_->CreateUnorderedAccessView(lazyTagBuf, nullptr, &tagUav, nativeSlot);
+            } else {
+                device_->CreateUnorderedAccessView(nullptr, nullptr, &nullUav, nativeSlot);
+            }
+        },
+        /*copyNullRawTwin=*/[&](const auto& span) {
+            if (span.heap->HasRawTwinStaging()) {
+                CopyNullRawTwinToHandle(*span.heap, span.heap->RawTwinStagingCpuAt(span.index));
+            }
+        },
+        /*cpuMirrorEnabled=*/[&](const auto& span) {
+            return cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_;
+        },
+        /*publish=*/[&](const auto& span, const CpuMirrorToken* mirrorTok, bool zeroMirrorAlias) {
+            return Publish(span, mirrorTok, zeroMirrorAlias);
+        },
+        /*finishRecord=*/[&](const auto& span) {
+            std::unique_lock heapLock(span.heap->heapMutex_);
+            if (span.heap->EraseUavShadowLocked(span.index)) {
+                span.heap->SyncUavShadowCountLocked();
+            }
+            if (!span.heap->lazySrvSlots_.empty()) {
+                span.heap->lazySrvSlots_.erase(span.index);
+            }
+            span.heap->lazyUavSlots_[span.index] = std::move(lazySlot);
+            span.heap->SyncLazySlotCountsLocked(span.index < span.heap->DirectVisibleCount());
+            span.heap->SetMetaBit(span.index);
+        });
 }
 
 HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
