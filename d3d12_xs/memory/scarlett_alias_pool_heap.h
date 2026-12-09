@@ -41,8 +41,8 @@ namespace pc_compat {
 // 4. Late-registered candidates in an already-laid-out reservation pack
 //    incrementally into the existing heap (0 extra VRAM) or fall back to
 //    standalone committed without creating a duplicate overlapping heap.
-// 5. Pool resets (new reservation range, explicit NotifyPoolReset, or detected
-//    PFN remap of the pool's own pages) bump placementGen and drop obsolete
+// 5. Pool resets (new reservation range or detected PFN remap of the pool's
+//    own pages) bump placementGen and drop obsolete
 //    layouts from layouts_; each placed resource holds its parent ID3D12Heap
 //    via SetPrivateDataInterface(kParentHeapGuid), so old heaps retire cleanly
 //    the instant their last placed resource is destroyed.
@@ -278,35 +278,6 @@ public:
             }
         }
         droppedHeaps.clear();
-    }
-
-    // Explicitly bumps placementGen and drops obsolete layouts (e.g. on an
-    // explicit reservation reset at the same address range). Live placed
-    // resources retain their old ID3D12Heap until destroyed.
-    uint64_t NotifyPoolReset(UINT64 regionBase = 0ull, UINT64 regionSize = 0ull) noexcept
-    {
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> droppedHeaps;
-        uint64_t newGen = 0ull;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            ++placementGen_;
-            newGen = placementGen_;
-            currentPlacementGen_.store(newGen, std::memory_order_release);
-            poolResets_.fetch_add(1ull, std::memory_order_relaxed);
-            if (regionBase != 0ull && regionSize != 0ull) {
-                activeRegionBase_ = regionBase;
-                activeRegionSize_ = regionSize;
-            }
-            DropObsoleteLayoutsLocked(activeRegionBase_, activeRegionSize_, newGen, droppedHeaps);
-            for (auto& [id, cand] : candidates_) {
-                if (cand.regionBase == activeRegionBase_ && cand.regionSize == activeRegionSize_) {
-                    cand.placementGen = newGen;
-                    cand.assignedToLayout = false;
-                }
-            }
-        }
-        droppedHeaps.clear();
-        return newGen;
     }
 
     // Attempts to acquire a (heap, offset) placement in the reservation's shared

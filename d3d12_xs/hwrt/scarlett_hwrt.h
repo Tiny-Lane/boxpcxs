@@ -150,12 +150,8 @@ struct HwRtTelemetrySnapshot {
     uint64_t slabResolved = 0ull;
     uint64_t asSlabBackingBytes = 0ull;
     uint64_t asSlabLiveBytes = 0ull;
-    uint64_t asSlabCount = 0ull;
-    uint64_t asStandaloneBytes = 0ull;
-    uint64_t asStandaloneCount = 0ull;
     uint64_t unmapAliasEvicts = 0ull;
     uint64_t tlasRemapCacheHits = 0ull;
-    uint64_t tlasRemapCacheRebuilds = 0ull;
     HwRtMemorySnapshot memory;
 };
 

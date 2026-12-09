@@ -1378,12 +1378,8 @@ public:
         const auto slabStats = asSlabPool_.SnapshotStats();
         snap.asSlabBackingBytes = slabStats.slabBackingBytes;
         snap.asSlabLiveBytes = slabStats.packedUsedBytes;
-        snap.asSlabCount = slabStats.liveSlabs;
-        snap.asStandaloneBytes = slabStats.standaloneBytes;
-        snap.asStandaloneCount = slabStats.standaloneCount;
         snap.unmapAliasEvicts = unmapAliasEvictCount_.load(std::memory_order_relaxed);
         snap.tlasRemapCacheHits = tlasRemapCacheHitCount_.load(std::memory_order_relaxed);
-        snap.tlasRemapCacheRebuilds = tlasRemapCacheRebuildCount_.load(std::memory_order_relaxed);
         if (HwRtMemoryTelemetryEnabled()) {
             auto& memory = snap.memory;
             memory.enabled = true;
@@ -3359,7 +3355,6 @@ private:
                     if (oldCachedBuf) {
                         uploadLeasePool_.TrackInFlight(std::move(oldCachedBuf), oldCachedBucket);
                     }
-                    tlasRemapCacheRebuildCount_.fetch_add(1ull, std::memory_order_relaxed);
                 } else {
                     uploadLeasePool_.TrackInFlight(std::move(newTableBuf), newBucket);
                 }
@@ -3580,7 +3575,6 @@ private:
     std::atomic<uint64_t> slabResolvedCount_{0ull};
     std::atomic<uint64_t> unmapAliasEvictCount_{0ull};
     std::atomic<uint64_t> tlasRemapCacheHitCount_{0ull};
-    std::atomic<uint64_t> tlasRemapCacheRebuildCount_{0ull};
 };
 
 // ---------------------------------------------------------------------------

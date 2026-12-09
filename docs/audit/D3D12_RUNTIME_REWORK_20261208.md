@@ -197,7 +197,7 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 ### 2026-12-09：活跃缺陷与兼容差异（不列已验收修复）
 
-本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **31 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 29 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 31。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
+本地参考 LARP `9b3d8db`。下表只列未做完的独立事项。共 **32 项可行动缺陷/兼容差异或诊断错误**：实机复现 2 项、源码定位 30 项；另列 3 个优化机会、一个探针覆盖缺口与一个输入契约待证项，不并入 32。共用 C01–C06 对应的是上层任务，不重复计数。室内光照与 Device Hung 不从源码类比直接建立因果。
 
 表一为已追到触发条件的源码对照，并无相应游戏归因；表二显式标证据。小实验先用已有正向 CPU/真实 D3D12 oracle；性能与内存只用 FSR Off 例程，游戏只在确需画面/稳定性时进入。
 
@@ -246,7 +246,8 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 | H13-PageDirChargeOwner / 源码已改，回归暂停 | GPU directory 的 DEFAULT 原生缓冲在 `scarlett_translated_page_directory.cpp::MaterializeLocked` 成功时记当时的 Bind/Card 和 PageDir；旧 Shutdown 又读当前全局 budget，并在目录缓冲真正最后原生释放之前撤账。A 到 B 的正常设备切换可将退账指向 B 或漏掉 A。不等于 H04b 的上传/读回 staging。已静态改为在原生 backing 采用时挂已有计费 tag，不再 Shutdown 按新 primary 手动退账；未执行正常 COM/H13 用例。 | 用原目录原生对象留一份正常 COM、切另一个已独立记账的预算，按原生对象生命周期核对 A 保留再归零、B 不动；不人为制造 OOM、不推导游戏显存差额。 |
 | H14-PageDirDiagPrimary / 源码已改，回归暂停 | `device_fast_state.cpp` 配置后将该目录登记为全局诊断 primary，旧逻辑在 A 结束时却无条件清空，可能删去随后已登记的仍活 B。唯一生产读取是 `cmdlist_telemetry.cpp`；不会据此称 B 的页表/GPU 已丢失。已静态改为仅清空同一控制块的当前 owner，正常 A/B CPU 门禁暂停未跑。 | 两个正常目录用 CPU 验证先设 A，再设 B，正常停止 A 保留 B，停止当前 B 才清理；不把选诊断 owner 当资源预算、主设备线路或光照因果。 |
 | H15-HeapCandidateRank / 源码已改，回归暂停 | `PlacedUmaTextureHeapPool::TryCreatePlacedTexture` 的旧 inline sort 比较每次都读取变化中的 usedBytes，Allocate/Free 使用各 heap 自己的锁，与同一原子读写并存不保证排序比较固定。现每候选先采样，真实 fit 仍在锁内重验；未复现驱动故障，不宣称性能。 | 后续可按新小 CPU selector 验固定键/相等元素，另做普通置位回归，保 64 inline、overflow 与原生命周期，不制造旧竞争。这轮未运行。 |
-| PSO-DiagPrimary / 源码 | `device_fast_state.cpp` 后配设备 B 发布 weak library/compiler，旧 A 关闭却无条件运行 `RegisterPrimaryPsoTelemetry(nullptr, nullptr)`，可清仍活 B，甚至 A 未注册过。只漏 `cmdlist_telemetry` 诊断，不是停止编译，也不是 H14 的目录实例。 | 后续独立 CPU 正常 A→B，停止旧 A 保留 B，停止当前 B 才清，并覆盖从未发布过的旧 A。无需设备反复拆装或强制 PSO 故障。 |
+| PSO-DiagPrimary / 源码已改，回归暂停 | `device_fast_state.cpp` 后配设备 B 发布 weak library/compiler，旧 A 退出曾能清掉它，包括 A 没发布过的情况。受影响的是 cmdlist 遥测和 `NotifyPresentFrameEnd` 约每 5 秒条件调用的 `library->TrimIdleState(false)`，不是停掉编译；独立 prefetched/worker 修剪不受这一判词控制。现只在同一个 mutex 且两项 control-block 均匹配时清理。 | 正常 CPU A→B、更老 A/无发布旧 A 不清 B、当前 B 才清；检查空 pair/过期 weak 不误删不同 owner。源码静态验收，未启动设备或测游戏性能。 |
+| PROBE-ActiveP0Identity / 源码 | 在正常两层 HDR 路径中，`scarlett_present.cpp` 会把输入顺序 SDR UI A / HDR scene B 换成实际 P0 B。队列的同 Present 确认仍保存原提交 `tokens=A/B`，`inspect_pass_probe.py::frame_chain` 却把第一项当作场景 token，可能排除合法 B 的 probe；不代表实际渲染错。 | 以后只在同一成功 Present/scene 下核 t0/t1 属于已确认提交，再用真实 P0 readback 标的 token 归属。普通单面或两项同 token 的旧工件仍可读，旧异值不猜 P0。保 capture quota、原输入顺序记录与图像流程；未验证画面或作为原室内 SDR 归因。 |
 | PROBE-Small / 诊断缺口 | 专项 pass probe 过滤小于 320×180、非 depth 多层/3D，未纳入部分 D24、原生 RGB9E5/R32_UINT。加 pass hash 无法读 1×1 曝光与 3D GI，不把缺采当 0。普通非数组颜色 RTV mip0/1 的 GPU 像素验收已单列，不扩张到这些形状。 | 共享已存在的小 footprint/合法深度 plane 读法，单次定向事件序号、资源代次、格式 metadata 和实际数值齐才报告；不扩展全量扫描。 |
 | P13-EncodedAlpha / 待证 | 对编码域预乘的 SDR 上层，当前先解码预乘 RGB 再合成；白底+半透明白色在某些输入契约应仍是白，实际公式约 220/255。GDK Present 标志未明确 alpha 域，目前不足以判标题的实际约定。 | 先核 title plane 1 格式/alpha，再用已声明编码预乘与线性预乘两对照；不计为本局实证或把 HDR 负值条目重复计数。 |
 
@@ -343,6 +344,11 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 - **H15** `b68c3ad`：固定 inline 候选 occupancy 键，同时保旧 overflow、强引用、锁内真实分配。只做演绎与原样源码验收，无新的 CPU 排序用例结果、无真正 allocator/游戏回归。
 
 最新游戏仍是 475f143/24A3C47A… 的独立室内/Windows 141 回执；本组未运行新游戏、部署或推送，不归因灯光或驱动。
+
+### 2026-12-09 11:02（北京时间）：续做静态核查，驱动与实机未恢复
+
+- **PSO owner** `bbea032`：只收口同一 weak pair 的 compare-and-clear；新设备、空或过期 owner 不被旧设备误清。原来的 cmdlist telemetry、Present idle 修剪与 worker 生命周期保留，标为待运行验证。
+- **呈现证据待案**：普通两层 HDR 可以在 host 把 B 提为实际 P0，原始确认 token 顺序不变；不使用不存在的 P0 标记为旧样本补证，当前无对应 HDR 游戏复现。P10/scRGB 与 P14/参考白、室内闪烁及 Windows 141 均未在本批修复或重跑。
 
 ## 2. 正确性任务（先于激进性能改动）
 

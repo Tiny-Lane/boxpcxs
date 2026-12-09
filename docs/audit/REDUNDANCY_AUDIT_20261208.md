@@ -93,6 +93,13 @@
 - **R72、R74-AS 局部**（同提交）：保留所有真实 geometry retire/fence/XMem/mutation、AS native lifetime 及 free list，只消除无读者的聚合/三个 AS-slab 字段。[暂停前既有实际重链](../../../vicebox/runner/build/dot_repair_accept_20261209_0137/trace-and-reclamation-cleanup/trace-reclamation-link-receipt.json)，无真实 release case；R72 保留原生验收，R74 其他 HWRT 输出仍开。
 - **B4 / D11 fixture 局部** `e3aadf5`：仅同一 CPU 用例的请求描述构造和普通 READBACK/UPLOAD heap props 复用；19 个 CHECK、5 个策略调用和 32 MiB 原分支逐字不变。此次静态核对，没有编译或执行，不关闭 D11。
 
+### 2026-12-09 11:02（北京时间）：固定入口与无消费者观测状态
+
+- **R38/R74**：前者只删内部未调用、未导出的手动 alias pool reset 包装；现行新 reservation、same-range PFN remap、generation 与父 heap COM 保持。后者只删无读者的三项 AS 观察副本和 TLAS rebuild 计数链；真实 remap 过程、现有 hit/drop、memory.blas 和分配统计保留。五仓无最终读者，源码 exact；没有 alias ABA、HWRT/GPU 或运行时验证，不关闭两行。
+- **Budget observers** `9fcf8ab`：Present 只取 owner kept byte，不再读全进程 4K/64K 容量再丢掉其他字段；保相同 owner/shared lock、真 free 和全局报告。R40 仅已无最终读者的五个统计字段，`MayGrowStreamedHeaps(0)` 仍在正确原地/条件，实际 DXGI 刷新、阈值和准入未删。未做 A/B 或性能验收。
+- **FrameTiming** `f83281a`：唯一 C++ 启动调用的 fallback 恒 true，精确保持未开启为 Diagnostic/明确1为 Clock、Get/SetLastError和构造 Disabled 入口。只审源码，不改等待与遥测，不关闭启动/实际驱动测试，也不关闭 R31/R32。
+- **B5 / D06 子项** `619087a`：Packed HDR fixture 五堆、四个 2D 参数构造用同值 helper；167 个 CHECK 与九处 barrier/clear/submit 原样。未编或跑，不关闭 D06；无运行时所有权、颜色或游戏改动。
+
 ## 1. 状态与优先级
 
 | 状态 | 含义 |
