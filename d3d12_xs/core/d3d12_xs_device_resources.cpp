@@ -2544,7 +2544,7 @@ void InvalidateUmaTextureCacheForVa(
     UINT64 spanBytes) noexcept
 {
     if (titleVa != 0ull) {
-        pc_compat::PurgeCpuUmaTextureAtVa(titleVa);
+        pc_compat::srv_backing::PurgeCpuUmaTextureAtVa(titleVa);
     }
     const UINT64 effectiveSpan = (spanBytes > 0ull) ? spanBytes : 65536ull;
     if (titleVa != 0ull) {

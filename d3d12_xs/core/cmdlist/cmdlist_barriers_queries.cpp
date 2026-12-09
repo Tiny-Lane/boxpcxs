@@ -55,6 +55,10 @@ bool SameDeviceChildPtr(
     return SUCCEEDED(owner.As(&ownerIdentity)) && ownerIdentity.Get() == expectedIdentity.Get();
 }
 
+// Device-trust hint only: a hit proves the resource was retained within the
+// last 8 entries, so the slow barrier path may skip device revalidation when
+// trustRecentRetainedDevice is set. It never decides whether to append;
+// RetainTransferResourceDedup performs the full uniqueness scan.
 bool IsRecentlyRetainedResource(
     const std::vector<ComPtr<ID3D12Resource>>& retained,
     ID3D12Resource* native) noexcept
@@ -104,15 +108,10 @@ BarrierTranslateStatus TranslateBarrierResourceFast(
         resource = unwrapped;
         return BarrierTranslateStatus::Keep;
     }
-    const bool alreadyRetained = IsRecentlyRetainedResource(self->transferResources, unwrapped);
-    if (alreadyRetained && (trustRecentRetainedDevice || resEntry != nullptr)) {
-        if (resEntry) {
-            resEntry->retainedInTransfer = true;
-        }
-        resource = unwrapped;
-        return BarrierTranslateStatus::Keep;
-    }
-    if (!resEntry) {
+    const bool recentRetained = IsRecentlyRetainedResource(self->transferResources, unwrapped);
+    const bool skipDeviceCheck =
+        resEntry != nullptr || (recentRetained && trustRecentRetainedDevice);
+    if (!skipDeviceCheck) {
         if (!expectedDevice) {
             if (FAILED(self->desktop->GetDevice(IID_PPV_ARGS(fetchedListDevice.GetAddressOf())))) {
                 outHr = E_INVALIDARG;
@@ -125,13 +124,9 @@ BarrierTranslateStatus TranslateBarrierResourceFast(
             return BarrierTranslateStatus::Error;
         }
     }
-    if (!alreadyRetained) {
-        try {
-            self->transferResources.emplace_back(unwrapped);
-        } catch (const std::bad_alloc&) {
-            outHr = E_OUTOFMEMORY;
-            return BarrierTranslateStatus::Error;
-        }
+    if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+        outHr = E_OUTOFMEMORY;
+        return BarrierTranslateStatus::Error;
     }
     if (side) {
         side->dirtyFlags |= kDirtyTransfers;
@@ -2085,7 +2080,10 @@ void ClearUnorderedAccessViewImpl(
         fail(E_OUTOFMEMORY);
         return;
     }
-    RetainTransferResourceDedup(self->transferResources, targetRes);
+    if (!RetainTransferResourceDedup(self->transferResources, targetRes)) {
+        fail(E_OUTOFMEMORY);
+        return;
+    }
     self->NotifyIndirectClampBarrierOrWrite(targetRes);
     if (isShadow && shadowEntry.sourceNativeResource) {
         self->NotifyIndirectClampBarrierOrWrite(shadowEntry.sourceNativeResource.Get());
@@ -2141,7 +2139,18 @@ void ClearUnorderedAccessViewImpl(
     if (isShadow) {
         const bool canShadowSync = shadowEntry.sourceNativeResource != nullptr;
         if (canShadowSync) {
-            RetainTransferResourceDedup(self->transferResources, shadowEntry.sourceNativeResource.Get());
+            if (!RetainTransferResourceDedup(self->transferResources, shadowEntry.sourceNativeResource.Get())) {
+                if (tempBoundHeaps) {
+                    if (prevCount > 0u) {
+                        self->desktop->SetDescriptorHeaps(prevCount, prevHeaps.data());
+                    }
+                    self->desktopGraphicsRootClobbered = true;
+                    self->desktopGfxCache.InvalidateHeapsAndRoot();
+                    self->computeRecording.InvalidateDesktopPipeline();
+                }
+                fail(E_OUTOFMEMORY);
+                return;
+            }
             if (shadowEntry.isDepthStencil) self->RestoreTextureStates();
             else RestoreTrackedTexture(*self, shadowEntry.sourceNativeResource.Get());
             bool clobbered = false;
@@ -2986,9 +2995,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
     const auto resetTargetedUavWindow = [&]() noexcept {
         emittedTargetedUavCount = 0u;
     };
-    const auto tryEmitTargetedUavDedup = [&](ID3D12Resource* res, bool prepareTex) noexcept {
+    const auto tryEmitTargetedUavDedup = [&](ID3D12Resource* res, bool prepareTex) noexcept -> bool {
         if (!res || listType == D3D12_COMMAND_LIST_TYPE_COPY) {
-            return;
+            return true;
         }
         if (prepareTex && self->textureStates.IsTracked(res) &&
             self->textureStates.Lookup(res) != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
@@ -2996,7 +3005,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
         }
         if (needGlobalUav) {
             ++intraCallCoalesced;
-            return;
+            return true;
         }
         for (uint32_t k = 0u; k < emittedTargetedUavCount; ++k) {
             if (emittedTargetedUavs[k] == res) {
@@ -3004,13 +3013,15 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                     bxComparisons += static_cast<size_t>(k) + 1u;
                 }
                 ++intraCallCoalesced;
-                return;
+                return true;
             }
         }
         if (profP04) {
             bxComparisons += static_cast<size_t>(emittedTargetedUavCount);
         }
-        RetainTransferResourceDedup(self->transferResources, res);
+        if (!RetainTransferResourceDedup(self->transferResources, res)) {
+            return false;
+        }
         retainedAnyTransfer = true;
         D3D12_RESOURCE_BARRIER uavBarrier{};
         uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -3024,6 +3035,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
         if (emittedTargetedUavCount < emittedTargetedUavs.size()) {
             emittedTargetedUavs[emittedTargetedUavCount++] = res;
         }
+        return true;
     };
     const auto flushFallbackOrdering = [&] {
         if (std::exchange(needUnknownAliasInvalidation, false) && hasActiveAliasTwins) {
@@ -3265,7 +3277,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                             listType != D3D12_COMMAND_LIST_TYPE_COPY) {
                             flushFallbackOrdering();
                             resetTargetedUavWindow();
-                            RetainTransferResourceDedup(self->transferResources, unwrapped);
+                            if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+                                self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), E_OUTOFMEMORY, numBarrierGroups);
+                                return;
+                            }
                             retainedAnyTransfer = true;
                             MarkListDirty(self, kDirtyTransfers);
                             RecordAliasedPoolActivationBarrier(
@@ -3301,7 +3316,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                                 flushFallbackOrdering();
                                 resetTargetedUavWindow();
                                 RestoreTrackedTexture(*self, unwrapped);
-                                RetainTransferResourceDedup(self->transferResources, unwrapped);
+                                if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+                                    self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), E_OUTOFMEMORY, numBarrierGroups);
+                                    return;
+                                }
                                 MarkListDirty(self, kDirtyTransfers);
                                 const HRESULT hr = RecordLegacyTextureLayoutBarrier(
                                     self, *side, tb, unwrapped, before, after, flags);
@@ -3378,7 +3396,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                                     continue;
                                 }
                             }
-                            tryEmitTargetedUavDedup(unwrapped, /*prepareTex=*/true);
+                            if (!tryEmitTargetedUavDedup(unwrapped, /*prepareTex=*/true)) {
+                                self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), E_OUTOFMEMORY, numBarrierGroups);
+                                return;
+                            }
                         } else {
                             // Ensure tracked non-UAV textures (e.g. RT-only or Depth-Stencil)
                             // return to COMMON when an explicit BarrierX leaves their attachment
@@ -3463,7 +3484,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                                 !IsUploadOrReadbackHeapResource(unwrapped, side)) {
                                 flushFallbackOrdering();
                                 resetTargetedUavWindow();
-                                RetainTransferResourceDedup(self->transferResources, unwrapped);
+                                if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+                                    self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), E_OUTOFMEMORY, numBarrierGroups);
+                                    return;
+                                }
                                 retainedAnyTransfer = true;
                                 MarkListDirty(self, kDirtyTransfers);
                                 RecordAliasedPoolBufferActivationBarrier(self, *side, unwrapped);
@@ -3547,7 +3571,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                             }
                             continue;
                         }
-                        tryEmitTargetedUavDedup(unwrapped, /*prepareTex=*/false);
+                        if (!tryEmitTargetedUavDedup(unwrapped, /*prepareTex=*/false)) {
+                            self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), E_OUTOFMEMORY, numBarrierGroups);
+                            return;
+                        }
                     }
                     bBase += cnt;
                 }
@@ -3816,7 +3843,9 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
         }
         self->desktop->ResolveQueryData(
             nativeHeap.Get(), type, startIndex, effectiveNumQueries, stagingRb.Get(), stagingOffset);
-        RetainTransferResourceDedup(self->transferResources, stagingRb.Get());
+        if (!RetainTransferResourceDedup(self->transferResources, stagingRb.Get())) {
+            return false;
+        }
         return true;
     };
 
@@ -3837,7 +3866,10 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
         barrierCtx.Restore(self->desktop.Get());
         self->NotifyIndirectClampBarrierOrWrite(dstNative);
         RetainQueryHeapDedup(side, nativeHeap.Get());
-        RetainTransferResourceDedup(self->transferResources, dstNative);
+        if (!RetainTransferResourceDedup(self->transferResources, dstNative)) {
+            rejectResolve(E_OUTOFMEMORY);
+            return;
+        }
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
             dstNative, nativeOffset, nativeOffset + totalBytes);
         if (dstProxy && dstProxy->ActiveCpuAddress()) {
@@ -3864,8 +3896,11 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
     // on queue completion so CPU query reads never observe stale zeros.
     if (stageResolve(QueryResolveReadbackKind::UploadDestination)) {
         RetainQueryHeapDedup(side, nativeHeap.Get());
-        RetainTransferResourceDedup(self->transferResources, dstNative);
-        g_queryPredCounters.resolveUploadStaged.fetch_add(1ull, std::memory_order_relaxed);
+        if (!RetainTransferResourceDedup(self->transferResources, dstNative)) {
+            rejectResolve(E_OUTOFMEMORY);
+        } else {
+            g_queryPredCounters.resolveUploadStaged.fetch_add(1ull, std::memory_order_relaxed);
+        }
     } else {
         g_queryPredCounters.resolveUploadNoCpu.fetch_add(1ull, std::memory_order_relaxed);
         rejectResolve(E_FAIL);
@@ -4005,7 +4040,10 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
         }
     }
 
-    RetainTransferResourceDedup(self->transferResources, nativeBuf);
+    if (!RetainTransferResourceDedup(self->transferResources, nativeBuf)) {
+        recordFailure(E_OUTOFMEMORY);
+        return;
+    }
     self->desktop->SetPredication(nativeBuf, nativeOffset, operation);
     if (side) {
         side->predicationBuffer = nativeBuf;
@@ -4277,7 +4315,11 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
             curState == D3D12_RESOURCE_STATE_DEPTH_WRITE ||
             curState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
             FlushPendingBarriersIfAny(self);
-            RetainTransferResourceDedup(self->transferResources, unwrapped);
+            if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+                self->RecordFailure("DiscardResourceX", 0x1B8, _ReturnAddress(), E_OUTOFMEMORY,
+                                    TraceArgValue(pResource));
+                return;
+            }
             MarkListDirty(self, kDirtyTransfers | kDirtyNativeSegmentWork);
             self->hasUnrestoredDefaultWrite = true;
             self->desktop->DiscardResource(unwrapped, regionArg);
@@ -4297,7 +4339,11 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
         return;
     }
     FlushPendingBarriersIfAny(self);
-    RetainTransferResourceDedup(self->transferResources, unwrapped);
+    if (!RetainTransferResourceDedup(self->transferResources, unwrapped)) {
+        self->RecordFailure("DiscardResourceX", 0x1B8, _ReturnAddress(), E_OUTOFMEMORY,
+                            TraceArgValue(pResource));
+        return;
+    }
     MarkListDirty(self, kDirtyTransfers | kDirtyNativeSegmentWork);
     self->hasUnrestoredDefaultWrite = true;
     D3D12_RESOURCE_BARRIER toDiscard{};
@@ -4631,7 +4677,9 @@ HRESULT TransitionResourceForExternalPass(
         return E_INVALIDARG;
     }
 
-    RetainTransferResourceDedup(list.transferResources, native);
+    if (!RetainTransferResourceDedup(list.transferResources, native)) {
+        return E_OUTOFMEMORY;
+    }
     MarkListDirty(&list, kDirtyTransfers);
 
     const bool useTextureTracker =

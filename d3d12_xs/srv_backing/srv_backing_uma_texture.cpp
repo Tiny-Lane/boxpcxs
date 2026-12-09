@@ -638,7 +638,7 @@ struct UmaTextureLifecycleHelper {
                 it->second.bytes = upVramBytes;
                 it->second.bindingToken = ++self.nextTextureBindingToken_;
                 if (sidecarOk) {
-                    UmaTextureShardedReadCache::Instance().Insert(req.lookupKey, upgradedTex.Get());
+                    UmaTextureShardedReadCache::Instance().Insert(req.lookupKey, upgradedTex);
                 }
                 if (publishTracking) {
                     // A live content hit keeps the existing native record and its source VA.
@@ -676,6 +676,7 @@ struct UmaTextureLifecycleHelper {
                     std::lock_guard<std::mutex> lock(self.mutex_);
                     self.umaTexturesByNative_.erase(req.oldResource);
                     UmaTextureMetaByNativeCache::Instance().EraseIfMatch(resolverEpoch, req.oldResource);
+                    self.umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
                     UmaTextureCoherencyCache::Instance().Erase(req.oldResource);
                     UmaStreamingRecheckRegistry::Instance().EraseByResource(req.oldResource);
                     self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotStats(&self).liveBytes;
@@ -1983,6 +1984,12 @@ void ScarlettSrvBackingResolver::Clear() noexcept
     oldUmaBuffers.clear();
     for (const auto& kv : oldUmaTextures) {
         if (kv.second.resource) {
+            // The sharded read cache holds strong references; erase its
+            // entries before releasing ours so no stale mirror entry (and no
+            // shard-lock release of the last reference) survives Clear.
+            srv_backing::UmaTextureShardedReadCache::Instance().EraseIfMatch(
+                srv_backing::UmaTextureLifecycleHelper::MakeLookupKey(this, kv.first),
+                kv.second.resource.Get());
             srv_backing::UmaTextureCoherencyCache::Instance().Erase(kv.second.resource.Get());
         }
     }
@@ -2457,10 +2464,11 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     try { umaTexturesByNative_[created.Get()] = meta; } catch (...) {}
                 }
                 if (sidecarAttached) {
-                    srv_backing::UmaTextureShardedReadCache::Instance().Insert(lookupKey, created.Get());
+                    srv_backing::UmaTextureShardedReadCache::Instance().Insert(lookupKey, created);
                     srv_backing::UmaTextureMetaByNativeCache::Instance().Insert(
                         umaTextureResolverEpoch_.load(std::memory_order_relaxed), created.Get(), meta);
                 }
+                umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
                 srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(created.Get());
                 insertedNewBinding = true;
                 if (isNewlyAllocated) {

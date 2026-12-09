@@ -733,24 +733,6 @@ void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority) no
         elapsedUs);
 }
 
-GraphicsPsoWaitSlice::GraphicsPsoWaitSlice(bool screenPassPriority, uint64_t maxUs) noexcept
-    : screenPassPriority_(screenPassPriority),
-      grantedUs_(pso_internal::BeginBucketWaitSlice(
-          screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
-                             : pso_internal::PsoBudgetBucket::NormalGraphics,
-          maxUs))
-{
-}
-
-GraphicsPsoWaitSlice::~GraphicsPsoWaitSlice()
-{
-    if (grantedUs_ != 0ull) {
-        pso_internal::EndBucketWaitSlice(
-            screenPassPriority_ ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
-                                : pso_internal::PsoBudgetBucket::NormalGraphics);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Canonical 4-Phase Synchronous PSO Execution
 // ---------------------------------------------------------------------------
@@ -2629,12 +2611,6 @@ catch (...) {
     return E_FAIL;
 }
 
-bool AsyncPsoCompiler::PriorityPromote(const std::wstring& key, bool highPriority) noexcept
-{
-    return impl_->PriorityPromoteAtLeast(
-        key, highPriority ? PsoCompilePriority::High : PsoCompilePriority::Normal);
-}
-
 bool AsyncPsoCompiler::PriorityPromoteAtLeast(
     const std::wstring& key, PsoCompilePriority minPriority) noexcept
 {
@@ -2659,12 +2635,6 @@ bool AsyncPsoCompiler::IsMenuPrewarmBoostActive() const noexcept
 PsoWorkerPoolTelemetry AsyncPsoCompiler::WorkerPoolTelemetry() const noexcept
 {
     return impl_->SnapshotTelemetry();
-}
-
-bool AsyncPsoCompiler::IsSlowThrottleActive() const noexcept
-{
-    const std::lock_guard lock(impl_->mutex);
-    return impl_->ShouldThrottleSlowLocked();
 }
 
 HRESULT AsyncPsoCompiler::Shutdown() noexcept
@@ -2825,6 +2795,158 @@ catch (...) {
     return E_FAIL;
 }
 
+namespace {
+
+// Storage disposition for the CompileAndStore phase. The two policies are
+// deliberately not unified: StorePipelineWithFingerprint registers the
+// fingerprint dedup entry before its disk-eligibility check, so
+// storeToLibrary=true and storeToLibrary=false differ in dedup visibility,
+// not only in .psolib persistence.
+enum class ComputePsoStorePolicy : uint8_t {
+    // Always storeToLibrary=true: record the dedup entry, then attempt the
+    // store (the library itself still refuses disk persistence for
+    // disk-ineligible keys). Used by the sync unified builder and the lazy
+    // handle, whose compiled PSO must stay dedup-visible to later TryLoad.
+    AlwaysRecordDedupAndAttemptStore,
+    // storeToLibrary=<diskEligible>: a disk-ineligible key gets neither a
+    // dedup entry nor a .psolib store. Used only by the blob-warm feeder,
+    // which drops the transient COM PSO and DXIL at publish and must not
+    // retain dedup references for keys it keeps off disk. This preserves
+    // the feeder's previous wiring verbatim; changing it would silently
+    // alter dedup registration and must be recorded separately.
+    OnlyWhenDiskEligible,
+};
+
+struct ComputePsoPhaseHooks {
+    // Returns a strong token held for the whole phase invocation, or an
+    // empty token to abort that phase (lazy-handle weak-self guard).
+    std::function<std::shared_ptr<void>()> acquireAlive;
+    std::function<void()> onPrepare;
+    std::function<void()> onPrepared;
+    std::function<void(bool /*fromDedup*/)> onCacheHit;
+    std::function<void(bool /*diskEligible*/)> onCompileBegin;
+    std::function<void(HRESULT /*hr*/, uint64_t /*compileUs*/)> onCompileEnd;
+};
+
+struct ComputePsoPhaseOptions {
+    TranslatedPipelineLibrary* fallbackLibrary = nullptr;
+    bool allowStaticSamplerDiskCache = true;
+    bool recordSlowHistory = true;
+    uint64_t* outPrepareUs = nullptr;
+    uint64_t* outLoadUs = nullptr;
+    uint64_t* outCompileUs = nullptr;
+    bool* outStoredToLibrary = nullptr;
+    bool resolveColdKeyFromPrepared = false;
+};
+
+// Single wiring for the compute Prepare -> TryLoad -> CompileAndStore ->
+// Publish phases. The publish hook owns the disposition of the built PSO
+// and of prepared (retain root/plan, move them out, or drop them); this
+// factory never touches prepared at publish time.
+PsoBuildPhaseCallbacks MakeComputePsoPhases(
+    ComPtr<ID3D12Device> device,
+    const PackCache* pack,
+    const PackIndexEntry* entry,
+    std::shared_ptr<PreparedComputePso> prepared,
+    ComputePsoStorePolicy storePolicy,
+    const ComputePsoPhaseOptions& options,
+    ComputePsoPhaseHooks hooks,
+    std::function<void(HRESULT, ComPtr<ID3D12PipelineState>, bool, bool)> publishHook)
+{
+    PsoBuildPhaseCallbacks phases{};
+    phases.prepare = [device, pack, entry, prepared, options, hooks](
+                         TranslatedPipelineLibrary* activeLib) -> HRESULT {
+        std::shared_ptr<void> alive;
+        if (hooks.acquireAlive) {
+            alive = hooks.acquireAlive();
+            if (!alive) {
+                return E_ABORT;
+            }
+        }
+        if (hooks.onPrepare) {
+            hooks.onPrepare();
+        }
+        const HRESULT hr = PrepareComputePso(
+            device.Get(), *pack, *entry, activeLib ? activeLib : options.fallbackLibrary,
+            options.allowStaticSamplerDiskCache, *prepared, options.outPrepareUs);
+        if (SUCCEEDED(hr) && hooks.onPrepared) {
+            hooks.onPrepared();
+        }
+        return hr;
+    };
+    phases.tryLoad = [prepared, options, hooks](TranslatedPipelineLibrary* activeLib,
+                                                  ComPtr<ID3D12PipelineState>& outPso,
+                                                  bool& outFromDedup) -> HRESULT {
+        std::shared_ptr<void> alive;
+        if (hooks.acquireAlive) {
+            alive = hooks.acquireAlive();
+            if (!alive) {
+                return E_ABORT;
+            }
+        }
+        const HRESULT hr = TryLoadPreparedComputePso(
+            activeLib ? activeLib : options.fallbackLibrary, *prepared, outPso, outFromDedup,
+            options.outLoadUs);
+        if (hr == S_OK && outPso && hooks.onCacheHit) {
+            hooks.onCacheHit(outFromDedup);
+        }
+        return hr;
+    };
+    phases.compileAndStore = [device, prepared, storePolicy, options, hooks](
+                                 TranslatedPipelineLibrary* activeLib,
+                                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+        std::shared_ptr<void> alive;
+        if (hooks.acquireAlive) {
+            alive = hooks.acquireAlive();
+            if (!alive) {
+                return E_ABORT;
+            }
+        }
+        TranslatedPipelineLibrary* effectiveLib =
+            activeLib ? activeLib : options.fallbackLibrary;
+        const bool diskEligible = effectiveLib &&
+            CanUseDiskLibraryForPsoCacheKey(
+                prepared->cacheKey, effectiveLib->StaticSamplerDiskCacheAllowed());
+        const bool storeToLibrary =
+            storePolicy == ComputePsoStorePolicy::AlwaysRecordDedupAndAttemptStore
+                ? true
+                : diskEligible;
+        if (hooks.onCompileBegin) {
+            hooks.onCompileBegin(diskEligible);
+        }
+        const HRESULT hr = CompileAndStorePreparedComputePso(
+            device.Get(), effectiveLib, *prepared, storeToLibrary,
+            options.recordSlowHistory, outPso, options.outCompileUs,
+            options.outStoredToLibrary);
+        if (hooks.onCompileEnd) {
+            hooks.onCompileEnd(hr, options.outCompileUs ? *options.outCompileUs : 0ull);
+        }
+        return hr;
+    };
+    phases.publish = [hooks, publishHook = std::move(publishHook)](
+                         HRESULT hr, ComPtr<ID3D12PipelineState> built,
+                         bool loadedFromCache, bool loadedFromDedup) {
+        std::shared_ptr<void> alive;
+        if (hooks.acquireAlive) {
+            alive = hooks.acquireAlive();
+            if (!alive) {
+                return;
+            }
+        }
+        if (publishHook) {
+            publishHook(hr, std::move(built), loadedFromCache, loadedFromDedup);
+        }
+    };
+    if (options.resolveColdKeyFromPrepared) {
+        phases.resolveColdKey = [prepared]() -> std::wstring {
+            return prepared->cacheKey;
+        };
+    }
+    return phases;
+}
+
+} // namespace
+
 HRESULT BuildComputePsoUnified(
     ID3D12Device* device,
     const PackCache& pack,
@@ -2839,53 +2961,41 @@ try
         return E_INVALIDARG;
     }
 
-    PreparedComputePso prepared{};
-    PsoBuildPhaseCallbacks phases{};
-    phases.prepare = [&](TranslatedPipelineLibrary* activeLib) -> HRESULT {
-        const HRESULT hr = PrepareComputePso(
-            device, pack, entry, activeLib, options.allowStaticSamplerDiskCache,
-            prepared, &outResult.prepareUs);
-        if (SUCCEEDED(hr)) {
-            outResult.cacheKey = prepared.cacheKey;
-        }
-        return hr;
+    auto prepared = std::make_shared<PreparedComputePso>();
+    const bool inspectOnly = options.inspectOnly;
+    ComputePsoPhaseOptions phaseOptions{};
+    phaseOptions.fallbackLibrary = library;
+    phaseOptions.allowStaticSamplerDiskCache = options.allowStaticSamplerDiskCache;
+    phaseOptions.recordSlowHistory = options.recordSlowHistory;
+    phaseOptions.outPrepareUs = &outResult.prepareUs;
+    phaseOptions.outLoadUs = &outResult.cacheLoadUs;
+    phaseOptions.outCompileUs = &outResult.coldCompileUs;
+    phaseOptions.outStoredToLibrary = &outResult.storedToLibrary;
+    ComputePsoPhaseHooks hooks{};
+    hooks.onPrepared = [&prepared, &outResult]() {
+        outResult.cacheKey = prepared->cacheKey;
     };
-    if (!options.driverWarmOnly) {
-        phases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
-                             ComPtr<ID3D12PipelineState>& outPso,
-                             bool& outFromDedup) -> HRESULT {
-            return TryLoadPreparedComputePso(
-                activeLib, prepared, outPso, outFromDedup, &outResult.cacheLoadUs);
-        };
-    }
-    phases.compileAndStore = [&](TranslatedPipelineLibrary* activeLib,
-                                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-        return CompileAndStorePreparedComputePso(
-            device, activeLib, prepared,
-            /*storeToLibrary=*/!options.driverWarmOnly,
-            options.recordSlowHistory,
-            outPso,
-            &outResult.coldCompileUs,
-            &outResult.storedToLibrary);
-    };
-    phases.publish = [&](HRESULT hr,
-                         ComPtr<ID3D12PipelineState> built,
-                         bool loadedFromCache,
-                         bool loadedFromDedup) {
-        if (hr == S_FALSE && options.inspectOnly) {
-            outResult.rootSignature = std::move(prepared.rootSignature);
-            outResult.plan = std::move(prepared.plan);
-            outResult.missingInInspect = true;
-            return;
-        }
-        if (SUCCEEDED(hr) && built) {
-            outResult.pipeline = std::move(built);
-            outResult.rootSignature = std::move(prepared.rootSignature);
-            outResult.plan = std::move(prepared.plan);
-            outResult.loadedFromCache = loadedFromCache;
-            outResult.loadedFromDedup = loadedFromDedup;
-        }
-    };
+    PsoBuildPhaseCallbacks phases = MakeComputePsoPhases(
+        ComPtr<ID3D12Device>(device), &pack, &entry, prepared,
+        ComputePsoStorePolicy::AlwaysRecordDedupAndAttemptStore, phaseOptions, hooks,
+        [prepared, &outResult, inspectOnly](HRESULT hr,
+                                            ComPtr<ID3D12PipelineState> built,
+                                            bool loadedFromCache,
+                                            bool loadedFromDedup) {
+            if (hr == S_FALSE && inspectOnly) {
+                outResult.rootSignature = std::move(prepared->rootSignature);
+                outResult.plan = std::move(prepared->plan);
+                outResult.missingInInspect = true;
+                return;
+            }
+            if (SUCCEEDED(hr) && built) {
+                outResult.pipeline = std::move(built);
+                outResult.rootSignature = std::move(prepared->rootSignature);
+                outResult.plan = std::move(prepared->plan);
+                outResult.loadedFromCache = loadedFromCache;
+                outResult.loadedFromDedup = loadedFromDedup;
+            }
+        });
     return ExecutePsoBuildPhasesSync(library, phases, options.inspectOnly);
 }
 catch (const std::bad_alloc&) {
@@ -3052,7 +3162,7 @@ struct LazyComputePsoHandle::Impl {
         const uint64_t totalCapUs = syncOnMiss ? kDemandTimeoutUs : 0ull;
         if (compilerKeep && !keyCopy.empty()) {
             if (totalCapUs > 0ull) {
-                (void)compilerKeep->PriorityPromote(keyCopy, /*highPriority=*/true);
+                (void)compilerKeep->PriorityPromoteAtLeast(keyCopy, PsoCompilePriority::High);
             } else {
                 (void)compilerKeep->PriorityPromoteAtLeast(keyCopy, PsoCompilePriority::Normal);
             }
@@ -3251,66 +3361,42 @@ try
 
     // Canonical 4-phase compute build submitted to the decoupled scheduler:
     //   Prepare -> TryLoad (CacheLoad lane) -> [TryLoad recheck + CompileAndStore (ColdCompile lane)] -> Publish.
-    PsoBuildPhaseCallbacks phases{};
-    phases.prepare = [weakSelf, deviceKeep, entry, packPtr, lib, prepared, jobId](
-                         TranslatedPipelineLibrary* activeLib) -> HRESULT {
-        auto strong = weakSelf.lock();
-        if (!strong) {
-            return E_ABORT;
-        }
+    ComputePsoPhaseOptions phaseOptions{};
+    phaseOptions.fallbackLibrary = lib.get();
+    phaseOptions.outCompileUs = nativeCompileUs.get();
+    ComputePsoPhaseHooks hooks{};
+    hooks.acquireAlive = [weakSelf]() -> std::shared_ptr<void> {
+        return weakSelf.lock();
+    };
+    hooks.onPrepare = [jobId]() {
         sync_diag::Note(sync_diag::PsoPrepare, jobId);
-        return PrepareComputePso(
-            deviceKeep.Get(), *packPtr, *entry, activeLib ? activeLib : lib.get(),
-            /*allowStaticSamplerDiskCache=*/true, *prepared);
     };
-    phases.tryLoad = [weakSelf, lib, prepared, jobId](
-                         TranslatedPipelineLibrary* activeLib,
-                         ComPtr<ID3D12PipelineState>& outPso,
-                         bool& outFromDedup) -> HRESULT {
-        auto strong = weakSelf.lock();
-        if (!strong) {
-            return E_ABORT;
-        }
-        const HRESULT hr = TryLoadPreparedComputePso(
-            activeLib ? activeLib : lib.get(), *prepared, outPso, outFromDedup);
-        if (hr == S_OK && outPso) {
-            sync_diag::Note(sync_diag::PsoCacheHit, jobId, outFromDedup);
-        }
-        return hr;
+    hooks.onCacheHit = [jobId](bool fromDedup) {
+        sync_diag::Note(sync_diag::PsoCacheHit, jobId, fromDedup);
     };
-    phases.compileAndStore = [weakSelf, deviceKeep, lib, prepared, nativeCompileUs, jobId](
-                                 TranslatedPipelineLibrary* activeLib,
-                                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-        auto strong = weakSelf.lock();
-        if (!strong) {
-            return E_ABORT;
-        }
-        TranslatedPipelineLibrary* effectiveLib = activeLib ? activeLib : lib.get();
-        const bool diskEligible = effectiveLib &&
-            CanUseDiskLibraryForPsoCacheKey(
-                prepared->cacheKey, effectiveLib->StaticSamplerDiskCacheAllowed());
+    hooks.onCompileBegin = [jobId, prepared](bool diskEligible) {
         sync_diag::Note(sync_diag::PsoCompileBegin, jobId, prepared->dxil.size(), diskEligible);
-        const HRESULT hr = CompileAndStorePreparedComputePso(
-            deviceKeep.Get(), effectiveLib, *prepared,
-            /*storeToLibrary=*/true, /*recordSlowHistory=*/true,
-            outPso, nativeCompileUs.get());
-        sync_diag::Note(sync_diag::PsoCompileEnd, jobId, static_cast<uint32_t>(hr), *nativeCompileUs);
-        return hr;
     };
-    phases.publish = [weakSelf, packPtr, lib, prepared, nativeCompileUs, priority](
-                         HRESULT hr,
-                         ComPtr<ID3D12PipelineState> built,
-                         bool loadedFromCache,
-                         bool loadedFromDedup) {
-        auto strong = weakSelf.lock();
-        if (!strong) {
-            return;
-        }
-        (void)strong->impl_->PublishComputeOutcome(
-            hr, std::move(built), prepared->rootSignature, prepared->plan,
-            loadedFromCache, loadedFromDedup, *nativeCompileUs,
-            packPtr, lib.get(), priority == PsoCompilePriority::BackgroundPrewarm);
+    hooks.onCompileEnd = [jobId](HRESULT hr, uint64_t compileUs) {
+        sync_diag::Note(sync_diag::PsoCompileEnd, jobId, static_cast<uint32_t>(hr), compileUs);
     };
+    PsoBuildPhaseCallbacks phases = MakeComputePsoPhases(
+        deviceKeep, packPtr, entry, prepared,
+        ComputePsoStorePolicy::AlwaysRecordDedupAndAttemptStore, phaseOptions, hooks,
+        [weakSelf, packPtr, lib, prepared, nativeCompileUs, priority](
+            HRESULT hr,
+            ComPtr<ID3D12PipelineState> built,
+            bool loadedFromCache,
+            bool loadedFromDedup) {
+            auto strong = weakSelf.lock();
+            if (!strong) {
+                return;
+            }
+            (void)strong->impl_->PublishComputeOutcome(
+                hr, std::move(built), prepared->rootSignature, prepared->plan,
+                loadedFromCache, loadedFromDedup, *nativeCompileUs,
+                packPtr, lib.get(), priority == PsoCompilePriority::BackgroundPrewarm);
+        });
 
     PsoBuildExecutionOptions execOpts{};
     execOpts.priority = priority;
@@ -3332,7 +3418,7 @@ try
     }
     if (requested > priority) {
         if (requested == PsoCompilePriority::High) {
-            (void)compilerKeep->PriorityPromote(jobKey, true);
+            (void)compilerKeep->PriorityPromoteAtLeast(jobKey, PsoCompilePriority::High);
         } else {
             (void)compilerKeep->PriorityPromoteAtLeast(jobKey, requested);
         }
@@ -3876,55 +3962,32 @@ try
                     g_computeQueued.fetch_add(1u, std::memory_order_release);
                     library->NotePrewarmSubmitted();
 
-                    PsoBuildPhaseCallbacks phases{};
-                    phases.prepare = [deviceKeep, &pack, entryPtr, library, prepared](
-                                         TranslatedPipelineLibrary* activeLib) -> HRESULT {
-                        return PrepareComputePso(
-                            deviceKeep.Get(), pack, *entryPtr, activeLib ? activeLib : library.get(),
-                            /*allowStaticSamplerDiskCache=*/true, *prepared);
-                    };
-                    phases.tryLoad = [library, prepared](
-                                         TranslatedPipelineLibrary* activeLib,
-                                         ComPtr<ID3D12PipelineState>& outPso,
-                                         bool& outFromDedup) -> HRESULT {
-                        return TryLoadPreparedComputePso(
-                            activeLib ? activeLib : library.get(), *prepared, outPso, outFromDedup);
-                    };
-                    phases.compileAndStore = [deviceKeep, library, prepared](
-                                                 TranslatedPipelineLibrary* activeLib,
-                                                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                        TranslatedPipelineLibrary* effectiveLib = activeLib ? activeLib : library.get();
-                        const bool diskEligible = effectiveLib &&
-                            CanUseDiskLibraryForPsoCacheKey(
-                                prepared->cacheKey, effectiveLib->StaticSamplerDiskCacheAllowed());
-                        return CompileAndStorePreparedComputePso(
-                            deviceKeep.Get(), effectiveLib, *prepared,
-                            diskEligible, /*recordSlowHistory=*/true, outPso);
-                    };
-                    phases.publish = [library, prepared](
-                                         HRESULT hr, ComPtr<ID3D12PipelineState> built,
-                                         bool loadedFromCache, bool) {
-                        // Drop temporary COM PSO & DXIL immediately after .psolib store.
-                        built.Reset();
-                        *prepared = {};
-                        g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
-                        if (SUCCEEDED(hr)) {
-                            g_computeReady.fetch_add(1u, std::memory_order_relaxed);
-                            if (loadedFromCache) {
-                                g_computeCached.fetch_add(1u, std::memory_order_relaxed);
+                    ComputePsoPhaseOptions phaseOptions{};
+                    phaseOptions.fallbackLibrary = library.get();
+                    phaseOptions.resolveColdKeyFromPrepared = true;
+                    PsoBuildPhaseCallbacks phases = MakeComputePsoPhases(
+                        deviceKeep, &pack, entryPtr, prepared,
+                        ComputePsoStorePolicy::OnlyWhenDiskEligible, phaseOptions, {},
+                        [library, prepared](HRESULT hr, ComPtr<ID3D12PipelineState> built,
+                                            bool loadedFromCache, bool) {
+                            // Drop temporary COM PSO & DXIL immediately after .psolib store.
+                            built.Reset();
+                            *prepared = {};
+                            g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
+                            if (SUCCEEDED(hr)) {
+                                g_computeReady.fetch_add(1u, std::memory_order_relaxed);
+                                if (loadedFromCache) {
+                                    g_computeCached.fetch_add(1u, std::memory_order_relaxed);
+                                } else {
+                                    g_computeCompiled.fetch_add(1u, std::memory_order_relaxed);
+                                }
+                            } else if (IsRetryablePsoCompileFailure(hr)) {
+                                g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
                             } else {
-                                g_computeCompiled.fetch_add(1u, std::memory_order_relaxed);
+                                g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
                             }
-                        } else if (IsRetryablePsoCompileFailure(hr)) {
-                            g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
-                        } else {
-                            g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
-                        }
-                        library->NotePrewarmCompleted();
-                    };
-                    phases.resolveColdKey = [prepared]() -> std::wstring {
-                        return prepared->cacheKey;
-                    };
+                            library->NotePrewarmCompleted();
+                        });
 
                     PsoBuildExecutionOptions execOpts{};
                     execOpts.priority = PsoCompilePriority::BackgroundPrewarm;

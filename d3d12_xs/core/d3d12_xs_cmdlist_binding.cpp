@@ -517,11 +517,12 @@ bool TryRecordTranslatedComputeOptimized(
         }
         try {
             auto& aliasOut = state.scratchAliasAccess;
-            // Note parameter order: (scanUavs, collectTextures). Texture UAVs also need
-            // TextureViewAccess entries for state transitions and GPU-written tracking.
+            // Note parameter order: (scanUavs, collectSrvTextures, collectUavTextures).
+            // Texture UAVs also need TextureViewAccess entries for state transitions
+            // and GPU-written tracking, even when SRV textures are not wanted.
             ScanTableAliasAccessInto(
                 descriptors, handle, count, &scan, wantWriters,
-                wantTextures || wantWriters, preTokens, aliasOut, gap, lease);
+                wantTextures, wantTextures || wantWriters, preTokens, aliasOut, gap, lease);
             if (wantWriters) {
                 anyUnscannedViewTable |= !aliasOut.complete;
             }
@@ -601,7 +602,8 @@ bool TryRecordTranslatedComputeOptimized(
             // command list and skipped immediately when scan proves no SRV tokens exist).
             bool recordedTexUpload = false;
             translated_gfx_detail::SyncTranslatedTableUmaTextures(
-                *self, titleHandle, resolvedCount, recordedTexUpload, scan, preScanned);
+                *self, titleHandle, resolvedCount, recordedTexUpload, scan, preScanned,
+                accessSummary, accessLease);
             if (recordedTexUpload) {
                 self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
                 self->desktopGfxCache.InvalidateAll();

@@ -780,10 +780,7 @@ struct ThreadLocalScratch {
         UINT64 resetEpoch = 0ull;
         UINT64 registryInstanceGen = 0ull;
         UINT64 registryEpoch = 0ull;
-        UINT64 bridgeGeneration = 0ull;
-        UINT64 pendingHistoryEpoch = 0ull;
         std::vector<CoalescedBufferSpan> spans;
-        bool hasPendingRaw = false;
         bool valid = false;
     };
 
@@ -852,12 +849,8 @@ struct ThreadLocalScratch {
             UINT64 listGen = 0ull;
             UINT64 registryInstanceGen = 0ull;
             UINT64 registryEpoch = 0ull;
-            UINT64 mirrorTopologyVersion = 0ull;
-            UINT64 mirrorRecordsVersion = 0ull;
-            UINT64 mirrorHistoryVersion = 0ull;
             UINT coveredLimit = 0u;
             uint32_t gen = 0u;
-            bool hasPendingRaw = false;
         };
         struct ListSlot {
             ID3D12Device* device = nullptr;
@@ -1056,10 +1049,6 @@ void ForgetDeferredRefsForDevice(ID3D12Device* device) noexcept;
 
 ThreadLocalScratch* TryGetTlsScratch() noexcept;
 ThreadLocalScratch* PeekTlsScratch() noexcept;
-
-bool RetainTransferResourceUnique(
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& transferResources,
-    ID3D12Resource* resource) noexcept;
 
 bool EnqueueUmaBufferPrologueCopies(
     ID3D12Device* device,

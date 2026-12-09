@@ -263,6 +263,7 @@ struct SubmissionSoundnessCounters {
     std::atomic<uint64_t> roGuardExternalProtectReconciled{0ull};
     std::atomic<uint64_t> unscannedUavWritersObserved{0ull};
     std::atomic<uint64_t> emptyListsSkipped{0ull};
+    std::atomic<uint64_t> emptyListProbeFailures{0ull};
     std::atomic<uint64_t> crossQueueFastPathSkips{0ull};
     std::atomic<uint64_t> directCbvFallbackFenceTracked{0ull};
 };
@@ -1013,7 +1014,7 @@ void RestoreShadingRateAfterInternalBlit(ScarlettCommandList* list) noexcept;
 
 // Defined in translated_gfx.cpp; clears the current thread's graphics
 // root-VA stable cache so its strong references do not outlive list Reset.
-void ClearGraphicsRootVaStableCacheForDevice() noexcept;
+void ClearCurrentThreadGraphicsRootVaStableCache() noexcept;
 
 // Bounded, differential GPU-to-CPU publication for known slot-memory UAVs.
 // SIZE_MAX means that no safe backing was resolved or readback was unavailable.

@@ -5,6 +5,7 @@
 #include "../uma/uma_budget_trim.h"
 #include "../../memory/scarlett_memory_domains.h"
 #include "../../scarlett_gpu_written_tracker.h"
+#include "../../scarlett_sha256.h"
 
 #include <bit>
 #include <cstdio>
@@ -139,9 +140,10 @@ struct UnregComputePsoTracker {
             (isNew || (newHits >= 16ull && (newHits & (newHits - 1ull)) == 0ull))) {
             char hashHex[33] = "none";
             if (hasHash) {
-                for (size_t i = 0u; i < 16u; ++i) {
-                    (void)std::snprintf(hashHex + i * 2u, 3u, "%02x", static_cast<unsigned>(hash[i]));
-                }
+                pc_compat::FormatHexLower(
+                    std::span<const uint8_t>(
+                        reinterpret_cast<const uint8_t*>(hash.data()), hash.size()),
+                    hashHex);
             }
             pc_compat::Trace(
                 "[pc_compat][ind-skip][cPsoUnreg] pso=%p slot=0x%X hash=%s hits=%llu",
@@ -606,43 +608,6 @@ const AttachmentMetaCacheEntry& QueryAttachmentMetaCached(
     return e;
 }
 
-bool LookupBoundedRootViewCached(
-    const ScarlettCommandList& curList,
-    const ID3D12DescriptorHeap* heap,
-    const ID3D12Resource* resource,
-    UINT64 offset,
-    UINT64 bytes,
-    bool isUav,
-    bool allowUnalignedBias,
-    D3D12_GPU_DESCRIPTOR_HANDLE& outHandle,
-    UINT& outByteBias) noexcept
-{
-    auto* const cache = GetBoundedRootViewListCache();
-    return cache && cache->Lookup(
-        curList, heap, resource, offset, bytes, isUav, allowUnalignedBias,
-        outHandle, outByteBias);
-}
-
-void StoreBoundedRootViewCached(
-    const ScarlettCommandList& curList,
-    const ID3D12DescriptorHeap* heap,
-    const ID3D12Resource* resource,
-    UINT64 offset,
-    UINT64 bytes,
-    bool isUav,
-    bool allowUnalignedBias,
-    D3D12_GPU_DESCRIPTOR_HANDLE handle,
-    size_t leaseIndex,
-    const void* leasePtr,
-    UINT byteBias) noexcept
-{
-    if (auto* const cache = GetBoundedRootViewListCache()) {
-        cache->Store(
-            curList, heap, resource, offset, bytes, isUav, allowUnalignedBias,
-            handle, leaseIndex, leasePtr, byteBias);
-    }
-}
-
 UINT64 CurrentTranslatedFrameIndex(const ScarlettCommandList& list) noexcept
 {
     if (list.activePassShared) {
@@ -701,7 +666,8 @@ try
             offset,
             uavEnd);
     };
-    if (LookupBoundedRootViewCached(
+    auto* const boundedRootViewCache = GetBoundedRootViewListCache();
+    if (boundedRootViewCache && boundedRootViewCache->Lookup(
             list, heap, resource, offset, effectiveBytes, unordered, biased, outHandle, outByteBias)) {
         recordDeferredRootUavWrite();
         if (outCacheHit) {
@@ -722,8 +688,10 @@ try
     if (index == UINT_MAX) {
         return false;
     }
-    StoreBoundedRootViewCached(list, heap, resource, offset, effectiveBytes, unordered, biased,
-        handle, index, identity, bias);
+    if (auto* const cache = GetBoundedRootViewListCache()) {
+        cache->Store(list, heap, resource, offset, effectiveBytes, unordered, biased,
+            handle, index, identity, bias);
+    }
     recordDeferredRootUavWrite();
     outHandle = handle;
     outByteBias = bias;
@@ -731,16 +699,6 @@ try
 }
 catch (...) {
     return false;
-}
-
-bool AcquireBoundedRootView(
-    ScarlettCommandList& list, ID3D12DescriptorHeap* heap, ID3D12Resource* resource,
-    D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, bool unordered, bool allowUnalignedBias,
-    D3D12_GPU_DESCRIPTOR_HANDLE& outHandle, UINT& outByteBias, bool* outCacheHit) noexcept
-{
-    return AcquireBoundedRootViewWithBaseHint(
-        list, heap, resource, address, bytes, unordered, allowUnalignedBias,
-        outHandle, outByteBias, outCacheHit, 0ull);
 }
 
 bool AcquireBoundedRootView(
@@ -781,36 +739,6 @@ bool MirrorEpochsRelevantEqual(const MirrorEpochs& a, const MirrorEpochs& b) noe
     return a.vaInvalidation == b.vaInvalidation &&
         a.recordEvict == b.recordEvict &&
         a.deferredTexEvict == b.deferredTexEvict;
-}
-
-bool IsBlockCompressedUmaFormat(DXGI_FORMAT fmt) noexcept
-{
-    switch (fmt) {
-    case DXGI_FORMAT_BC1_TYPELESS:
-    case DXGI_FORMAT_BC1_UNORM:
-    case DXGI_FORMAT_BC1_UNORM_SRGB:
-    case DXGI_FORMAT_BC2_TYPELESS:
-    case DXGI_FORMAT_BC2_UNORM:
-    case DXGI_FORMAT_BC2_UNORM_SRGB:
-    case DXGI_FORMAT_BC3_TYPELESS:
-    case DXGI_FORMAT_BC3_UNORM:
-    case DXGI_FORMAT_BC3_UNORM_SRGB:
-    case DXGI_FORMAT_BC4_TYPELESS:
-    case DXGI_FORMAT_BC4_UNORM:
-    case DXGI_FORMAT_BC4_SNORM:
-    case DXGI_FORMAT_BC5_TYPELESS:
-    case DXGI_FORMAT_BC5_UNORM:
-    case DXGI_FORMAT_BC5_SNORM:
-    case DXGI_FORMAT_BC6H_TYPELESS:
-    case DXGI_FORMAT_BC6H_UF16:
-    case DXGI_FORMAT_BC6H_SF16:
-    case DXGI_FORMAT_BC7_TYPELESS:
-    case DXGI_FORMAT_BC7_UNORM:
-    case DXGI_FORMAT_BC7_UNORM_SRGB:
-        return true;
-    default:
-        return false;
-    }
 }
 
 uint64_t HashMirrorTokens64(std::span<const CpuToken> tokens) noexcept
@@ -1128,7 +1056,7 @@ UmaTexCoherencyTlsCache* GetUmaTexCoherencyTlsCache() noexcept
 
 // textureSummary != nullptr selects the summary path: the caller has
 // already proven the summary complete, mirror-current and covering the
-// requested range starting at relative slot 0. Token reading, the token
+// requested range starting at relativeSlotStart. Token reading, the token
 // digest/table-clean cache and InspectCpuMirrorSrv/GetDesc are then
 // skipped; every dynamic per-resource fact still runs through
 // syncUmaTextureResource below. nullptr keeps the exact token path.
@@ -1139,7 +1067,8 @@ static void SyncTranslatedTableUmaTexturesImpl(
     bool& outRecordedUpload,
     const cmdlist_binding_detail::DescriptorTableScan* scan,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
-    const TableResourceAccessSummary* textureSummary) noexcept
+    const TableResourceAccessSummary* textureSummary,
+    UINT relativeSlotStart = 0u) noexcept
 {
     if (!list.descriptors || !list.descriptors->CpuCopyMirrorEnabled() ||
         titleHandle < 0x10000ull || tableCount == 0u) {
@@ -1492,7 +1421,7 @@ static void SyncTranslatedTableUmaTexturesImpl(
             const bool allowBcCrossFrame = uploadedFull &&
                 (fromResourceRegistry ? allowCrossListSameFrame : !cohEntry.isPinned);
             if (allowBcCrossFrame &&
-                IsBlockCompressedUmaFormat(scarlettDesc.Format) &&
+                pc_compat::IsBlockCompressedDxgiFormat(scarlettDesc.Format) &&
                 cohEntry.xcrdapiWriteEpoch == curXcrdapiEpoch &&
                 cohEntry.lastCheckedXmemGen == getXmemMapGen()) {
                 if (recencyFrame != 0ull) {
@@ -1728,9 +1657,20 @@ static void SyncTranslatedTableUmaTexturesImpl(
         }
 
         ID3D12Resource* const rawRes = res.Get();
-        tlsCache.MarkResolvedToken(
-            list.descriptors.get(), token, mirrorEpochs, curTexMutationEpoch,
-            /*isNonTex=*/false, rawRes);
+        // cachedRawRes is the resource pointer recorded by the resolved-token
+        // lookup above, whose LookupSeenTex already missed for this token
+        // (a hit returns earlier). When Inspect returned that same pointer,
+        // the resolved entry already exists and nothing between the two
+        // lookups mutates the seen-tex cache, so the duplicate
+        // MarkResolvedToken write and the second LookupSeenTex are omitted
+        // and the first miss stands. Any other pointer keeps both, with
+        // this MarkResolvedToken as the first write for the token.
+        const bool reuseFirstSeenMiss = cachedRawRes != nullptr && rawRes == cachedRawRes;
+        if (!reuseFirstSeenMiss) {
+            tlsCache.MarkResolvedToken(
+                list.descriptors.get(), token, mirrorEpochs, curTexMutationEpoch,
+                /*isNonTex=*/false, rawRes);
+        }
         if (markResSeen(rawRes)) {
             if (tokenNeedsTexMut) {
                 tableRequireTexMutationEpoch = true;
@@ -1741,7 +1681,7 @@ static void SyncTranslatedTableUmaTexturesImpl(
         bool seenGpuWritten = false;
         bool seenTrackInTable = false;
         bool seenReqTexMut = false;
-        if (tlsCache.LookupSeenTex(
+        if (!reuseFirstSeenMiss && tlsCache.LookupSeenTex(
                 list, rawRes, curXcrdapiEpoch, mirrorEpochs, curCpuReclaimEpoch,
                 curFrame, allowCrossListSameFrame, curXmemMapGen, curTexMutationEpoch,
                 seenGpuWritten, seenTrackInTable, seenReqTexMut)) {
@@ -1762,15 +1702,22 @@ static void SyncTranslatedTableUmaTexturesImpl(
         // Summary path. The overload already validated every entry in the
         // requested range (known view facts within the native resource
         // window, ascending slots), and the range starts at relative slot
-        // 0, so entries below effectiveCount are exactly the requested
-        // texture accesses. UAV views never upload here and MSAA /
-        // buffer / raytracing views are not UMA textures, mirroring the
-        // token path above; each remaining SRV resource runs the full
-        // dynamic sync (registry/backing, GPU-written, recency, coherency
-        // hash/upload) through syncUmaTextureResource.
+        // relativeSlotStart, so entries in
+        // [relativeSlotStart, relativeSlotStart + effectiveCount) are
+        // exactly the requested texture accesses; a wide summary entry at
+        // slot 0 is never substituted for another slot. UAV views never
+        // upload here and MSAA / buffer / raytracing views are not UMA
+        // textures, mirroring the token path above; each remaining SRV
+        // resource runs the full dynamic sync (registry/backing,
+        // GPU-written, recency, coherency hash/upload) through
+        // syncUmaTextureResource.
         const bool summaryNeedsTexMut = textureSummary->hasPendingRaw;
+        const UINT summaryRangeEnd = relativeSlotStart + effectiveCount;
         for (const auto& entry : textureSummary->textureEntries) {
-            if (entry.slot >= effectiveCount) {
+            if (entry.slot < relativeSlotStart) {
+                continue;
+            }
+            if (entry.slot >= summaryRangeEnd) {
                 break;
             }
             if (entry.isUav) {
@@ -1893,7 +1840,7 @@ namespace {
 
 // Re-checks one published texture entry against its own native resource
 // window. Any inconsistency (unknown facts, out-of-range mip/array/W
-// window, impossible plane, sample-count mismatch) rejects the whole
+// window, impossible plane) rejects the whole
 // summary path so the caller falls back to the exact token path.
 bool IsTextureSummaryEntryValid(const TextureAccessEntry& entry) noexcept
 {
@@ -1903,9 +1850,6 @@ bool IsTextureSummaryEntryValid(const TextureAccessEntry& entry) noexcept
     const D3D12_RESOURCE_DESC& nativeDesc = entry.nativeDesc;
     if (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
         nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        return false;
-    }
-    if (entry.sampleCount != nativeDesc.SampleDesc.Count) {
         return false;
     }
     const UINT nativeMips = (std::max)(1u, static_cast<UINT>(nativeDesc.MipLevels));
@@ -2011,12 +1955,20 @@ void SyncTranslatedTableUmaTextures(
     const cmdlist_binding_detail::DescriptorTableScan* scan,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
     const TableResourceAccessSummary* accessSummary,
-    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT relativeSlotStart) noexcept
 {
+    // The requested range is
+    // [relativeSlotStart, relativeSlotStart + tableCount) inside the
+    // summary. Full-table and prefix callers pass 0; root-indexed
+    // single-slot preparation passes its actual relative index, so a
+    // wide summary is consumed at that slot and never read as slot 0.
+    const UINT64 rangeEnd64 = UINT64{relativeSlotStart} + tableCount;
     const bool summaryOwned = accessSummary != nullptr && lease != nullptr &&
         lease->ResourceAccessSummary().get() == accessSummary &&
         accessSummary->summaryId != 0ull &&
-        accessSummary->coveredSlotCount >= tableCount &&
+        rangeEnd64 <= UINT32_MAX &&
+        accessSummary->coveredSlotCount >= static_cast<UINT>(rangeEnd64) &&
         !accessSummary->hasDynamicOrUnresolvedSlot &&
         list.descriptors &&
         list.descriptors->IsAccessSummaryMirrorCurrent(lease, *accessSummary);
@@ -2028,14 +1980,8 @@ void SyncTranslatedTableUmaTextures(
     if (!accessSummary->hasTextureSrvOrUav) {
         return;
     }
-    // This signature carries no relative-slot offset, so a one-slot
-    // request against a wider lease may address any slot of the lease
-    // (root-indexed single-slot preparation) and must not be read as
-    // slot 0. Full-table and prefix requests start at relative slot 0;
-    // a covered count of exactly 1 with tableCount 1 can only be the
-    // lease resolved for this handle span.
-    const bool offsetAmbiguous = tableCount == 1u && accessSummary->coveredSlotCount > 1u;
-    bool entriesValid = accessSummary->hasCompleteTextureAccess && !offsetAmbiguous;
+    const UINT rangeEnd = static_cast<UINT>(rangeEnd64);
+    bool entriesValid = accessSummary->hasCompleteTextureAccess;
     if (entriesValid) {
         UINT prevSlot = 0u;
         bool firstEntry = true;
@@ -2046,8 +1992,8 @@ void SyncTranslatedTableUmaTextures(
             }
             firstEntry = false;
             prevSlot = entry.slot;
-            if (entry.slot >= tableCount) {
-                continue; // prefix reuse: outside the requested range
+            if (entry.slot < relativeSlotStart || entry.slot >= rangeEnd) {
+                continue; // outside the requested range (prefix reuse or later slots)
             }
             if (entry.slot >= accessSummary->coveredSlotCount ||
                 !IsTextureSummaryEntryValid(entry)) {
@@ -2064,7 +2010,8 @@ void SyncTranslatedTableUmaTextures(
     }
     g_tableUmaProf.summaryCalls.fetch_add(1ull, std::memory_order_relaxed);
     SyncTranslatedTableUmaTexturesImpl(
-        list, titleHandle, tableCount, outRecordedUpload, scan, preScannedTokens, accessSummary);
+        list, titleHandle, tableCount, outRecordedUpload, scan, preScannedTokens, accessSummary,
+        relativeSlotStart);
 }
 
 bool RetainResource(ScarlettCommandList& list, ID3D12Resource* resource) noexcept
@@ -2241,15 +2188,23 @@ void GetTranslatedGraphicsSkipBreakdown(gfx::TranslatedGraphicsSkipBreakdown& ou
     out.bridgeRootVa = g_translatedGfxCounters.skipUnbackedRootVa.load(std::memory_order_relaxed);
 }
 
-void GetTranslatedGraphicsTelemetrySnapshot(
-    UINT64& execIndexed, UINT64& execInstanced, UINT64& execMesh, UINT64& skipped, UINT64& noOverlay) noexcept
+void GetTranslatedGraphicsTelemetryWithSkipBreakdown(
+    UINT64& execIndexed, UINT64& execInstanced, UINT64& execMesh, UINT64& noOverlay,
+    gfx::TranslatedGraphicsSkipBreakdown& breakdown) noexcept
 {
     execIndexed = g_translatedGfxCounters.execDrawIndexed.load(std::memory_order_relaxed);
     execInstanced = g_translatedGfxCounters.execDrawInstanced.load(std::memory_order_relaxed);
     execMesh = g_translatedGfxCounters.execDispatchMesh.load(std::memory_order_relaxed);
     noOverlay = g_translatedGfxNoOverlay.load(std::memory_order_relaxed);
-    gfx::TranslatedGraphicsSkipBreakdown breakdown{};
     GetTranslatedGraphicsSkipBreakdown(breakdown);
+}
+
+void GetTranslatedGraphicsTelemetrySnapshot(
+    UINT64& execIndexed, UINT64& execInstanced, UINT64& execMesh, UINT64& skipped, UINT64& noOverlay) noexcept
+{
+    gfx::TranslatedGraphicsSkipBreakdown breakdown{};
+    GetTranslatedGraphicsTelemetryWithSkipBreakdown(
+        execIndexed, execInstanced, execMesh, noOverlay, breakdown);
     skipped = breakdown.Total();
 }
 

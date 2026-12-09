@@ -254,34 +254,11 @@ bool RetainResource(ScarlettCommandList& list, ID3D12Resource* resource) noexcep
 BuiltinProviderScratch& GetBuiltinProviderScratch() noexcept;
 const AttachmentMetaCacheEntry& QueryAttachmentMetaCached(
     const ScarlettCommandList& list, ID3D12Resource* res) noexcept;
-bool LookupBoundedRootViewCached(
-    const ScarlettCommandList& curList,
-    const ID3D12DescriptorHeap* heap,
-    const ID3D12Resource* resource,
-    UINT64 offset,
-    UINT64 bytes,
-    bool isUav,
-    bool allowUnalignedBias,
-    D3D12_GPU_DESCRIPTOR_HANDLE& outHandle,
-    UINT& outByteBias) noexcept;
-
 bool AcquireBoundedRootView(
     ScarlettCommandList& list, ID3D12DescriptorHeap* heap, ID3D12Resource* resource,
     D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, bool unordered, bool allowUnalignedBias,
     D3D12_GPU_DESCRIPTOR_HANDLE& outHandle, UINT& outByteBias,
-    bool* outCacheHit = nullptr) noexcept;
-void StoreBoundedRootViewCached(
-    const ScarlettCommandList& curList,
-    const ID3D12DescriptorHeap* heap,
-    const ID3D12Resource* resource,
-    UINT64 offset,
-    UINT64 bytes,
-    bool isUav,
-    bool allowUnalignedBias,
-    D3D12_GPU_DESCRIPTOR_HANDLE handle,
-    size_t leaseIndex,
-    const void* leasePtr,
-    UINT byteBias) noexcept;
+    bool* outCacheHit = nullptr, D3D12_GPU_VIRTUAL_ADDRESS cachedBaseGpuVa = 0ull) noexcept;
 
 const scarlett_compute::RootSignatureCatalog::Entry* ResolveTitleRootEntryLazy(
     TranslatedResolvers& state) noexcept;
@@ -292,6 +269,23 @@ void SyncTranslatedTableUmaTextures(
     bool& outRecordedUpload,
     const cmdlist_binding_detail::DescriptorTableScan* scan = nullptr,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {}) noexcept;
+// Summary-aware overload. relativeSlotStart is the first relative slot of
+// the requested range inside the lease summary (0 for full-table/prefix
+// requests); titleHandle/tableCount/preScannedTokens still describe the
+// token range the token fallback must read. The summary and lease
+// parameters carry no defaults so the six-argument token overload above
+// stays unambiguous for existing callers; relativeSlotStart defaults to
+// 0 for full-range and prefix requests.
+void SyncTranslatedTableUmaTextures(
+    ScarlettCommandList& list,
+    UINT64 titleHandle,
+    UINT tableCount,
+    bool& outRecordedUpload,
+    const cmdlist_binding_detail::DescriptorTableScan* scan,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    const TableResourceAccessSummary* accessSummary,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT relativeSlotStart = 0u) noexcept;
 void ResolveGraphicsDescriptorHeaps(
     const ScarlettCommandList& list,
     ID3D12DescriptorHeap*& outViewHeap,

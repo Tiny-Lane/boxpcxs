@@ -188,7 +188,7 @@ bool CheckStaticSamplerAndKeyDeterminism(ID3D12Device* device)
     // Record primed order on this device and verify deterministic place lookup.
     const std::array<StaticSamplerWords, 1> primed = {wPos};
     RecordPrimedStaticSamplersForDevice(device, primed);
-    if (!AreDeviceStaticSamplersPrimed(device) || QueryPrimedStaticSamplerOrderDigest(device) == 0ull) {
+    if (!AreDeviceStaticSamplersPrimed(device)) {
         std::fprintf(stderr, "FAIL: device static sampler priming state not recorded\n");
         return false;
     }
@@ -381,7 +381,7 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
             return false;
         }
         auto compiler = std::make_shared<AsyncPsoCompiler>(coldLib, 4u);
-        if (!compiler->IsSlowThrottleActive()) {
+        if (!compiler->WorkerPoolTelemetry().slowThrottleActive) {
             std::fprintf(stderr, "FAIL: cold library should keep slow-PSO throttle active by default\n");
             return false;
         }
@@ -554,7 +554,7 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
             return false;
         }
         auto warmCompiler = std::make_shared<AsyncPsoCompiler>(warmLib, 0u);
-        if (warmCompiler->IsSlowThrottleActive()) {
+        if (warmCompiler->WorkerPoolTelemetry().slowThrottleActive) {
             std::fprintf(stderr, "FAIL: warm cache serving did not lift slow-PSO throttle\n");
             return false;
         }
@@ -1186,7 +1186,6 @@ bool CheckFingerprintAndKeyParity()
 }
 
 inline constexpr wchar_t kWriterLeaseProbeDirectory[] = L"BOXPCXS_TEST_WRITER_LEASE_DIRECTORY";
-std::string FormatSha256LowerHex(const std::array<uint8_t, 32>& sha);
 
 bool CheckCacheWriterLeaseChild(bool expectWriter)
 {
@@ -1440,8 +1439,8 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
         std::array<uint8_t, 32> added{};
         known[0] = 1u;
         added[0] = 2u;
-        const auto firstRecord = FormatSha256LowerHex(known);
-        const auto secondRecord = FormatSha256LowerHex(added);
+        const auto firstRecord = pc_compat::translated_gfx::warm::Hex(known);
+        const auto secondRecord = pc_compat::translated_gfx::warm::Hex(added);
         {
             std::ofstream history(directory.path / L"warm_compute_psos.txt", std::ios::binary);
             history << firstRecord << '\n' << "partial-not-a-sha\n" << secondRecord.substr(0u, 19u);
@@ -1803,11 +1802,13 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
                          static_cast<unsigned long long>(screenRem));
             return false;
         }
-        GraphicsPsoWaitSlice waitSlice(/*screenPassPriority=*/true, 10000ull);
-        if (waitSlice.GrantedUs() == 0ull) {
-            std::fprintf(stderr, "FAIL: GraphicsPsoWaitSlice granted zero wait window\n");
+        const uint64_t grantedUs = pso_internal::BeginBucketWaitSlice(
+            pso_internal::PsoBudgetBucket::ScreenPassGraphics, 10000ull);
+        if (grantedUs == 0ull) {
+            std::fprintf(stderr, "FAIL: screen-pass graphics PSO wait slice granted zero wait window\n");
             return false;
         }
+        pso_internal::EndBucketWaitSlice(pso_internal::PsoBudgetBucket::ScreenPassGraphics);
     }
 
     // 1. Sync 4-phase graphics execution (cold compile -> warm dedup hit -> inspectOnly miss)
@@ -2295,17 +2296,6 @@ void WritePodAt(std::vector<uint8_t>& buf, size_t offset, T value)
     std::memcpy(buf.data() + offset, &value, sizeof(value));
 }
 
-std::string FormatSha256LowerHex(const std::array<uint8_t, 32>& sha)
-{
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out(64u, '0');
-    for (size_t i = 0u; i < sha.size(); ++i) {
-        out[i * 2u] = kHex[(sha[i] >> 4u) & 0xFu];
-        out[i * 2u + 1u] = kHex[sha[i] & 0xFu];
-    }
-    return out;
-}
-
 bool WriteMinimalComputePack(const std::filesystem::path& path, const std::array<uint8_t, 32>& sha)
 {
     constexpr size_t kHeader = 48u;
@@ -2414,7 +2404,7 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
         }
     }
 
-    // 2. Verify PriorityPromote(key, true) upgrades an already-High heavy/slow job to ColdHighWait
+    // 2. Verify PriorityPromoteAtLeast(key, High) upgrades an already-High heavy/slow job to ColdHighWait
     //    front and bypasses allowHeavyFg throttling ahead of an earlier non-urgent High job.
     {
         TempDirGuard tempDir;
@@ -2550,7 +2540,7 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
             return false;
         }
 
-        const bool promoted = compiler->PriorityPromote(promotedHeavyKey, true);
+        const bool promoted = compiler->PriorityPromoteAtLeast(promotedHeavyKey, PsoCompilePriority::High);
         // Release only the light gate while heavyGate remains active (allowHeavyFg == false).
         {
             const std::lock_guard lock(gateMutex);
@@ -2574,7 +2564,7 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
         }
         if (!promoted || compileOrder.size() != 2u || compileOrder[0] != 1 || compileOrder[1] != 0) {
             std::fprintf(stderr,
-                "FAIL: PriorityPromote(High) did not preempt ColdHigh/heavy throttle (promoted=%u order=%zu:%d,%d)\n",
+                "FAIL: PriorityPromoteAtLeast(High) did not preempt ColdHigh/heavy throttle (promoted=%u order=%zu:%d,%d)\n",
                 promoted ? 1u : 0u, compileOrder.size(),
                 compileOrder.size() > 0u ? compileOrder[0] : -1,
                 compileOrder.size() > 1u ? compileOrder[1] : -1);
@@ -2883,7 +2873,7 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
         }
         {
             std::ofstream warmOut(tempDir.path / L"warm_compute_psos.txt", std::ios::binary | std::ios::trunc);
-            warmOut << FormatSha256LowerHex(sha) << '\n';
+            warmOut << pc_compat::translated_gfx::warm::Hex(sha) << '\n';
             if (!warmOut.good()) {
                 std::fprintf(stderr, "FAIL: could not write warm_compute_psos.txt fixture\n");
                 return false;
@@ -4220,7 +4210,7 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
     const pc_compat::scarlett_pipeline::PsoLruFrame3dProvider provider{
         readInjectedFrame3d, &injectedFrame3d};
     const pc_compat::scarlett_pipeline::ScopedPsoLruFrame3dProvider scopedFrame3d(provider);
-    if (CurrentPsoLruFrame3d() != 0ull) {
+    if (pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d() != 0ull) {
         std::fprintf(stderr, "FAIL: cold LRU injected scene-frame provider did not report 0\n");
         return false;
     }
@@ -4324,7 +4314,7 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
     // Part 3: Transparent inline .psolib reload on re-demand (zero cold recompiles)
     // and 2x reload backoff preventing re-eviction at 1x threshold.
     injectedFrame3d.store(101ull, std::memory_order_release);
-    if (CurrentPsoLruFrame3d() != 101ull) {
+    if (pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d() != 101ull) {
         std::fprintf(stderr, "FAIL: cold LRU injected scene-frame provider did not advance to 101\n");
         return false;
     }
@@ -4424,16 +4414,16 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
     trimmer.join();
     lib->UnregisterIdleTrimHook(registry.get());
 
-    // Verify translated_shader_cache::SetPsoLruFrame3dProvider forwarding restores cleanly.
+    // Verify scarlett_pipeline::SetPsoLruFrame3dProvider restores cleanly.
     {
         std::atomic<uint64_t> altFrame{777ull};
         const pc_compat::scarlett_pipeline::PsoLruFrame3dProvider altProvider{
             readInjectedFrame3d, &altFrame};
-        const auto prev = pc_compat::translated_shader_cache::SetPsoLruFrame3dProvider(altProvider);
-        const bool sawAlt = (CurrentPsoLruFrame3d() == 777ull);
-        (void)pc_compat::translated_shader_cache::SetPsoLruFrame3dProvider(prev);
-        if (!sawAlt || CurrentPsoLruFrame3d() != 101ull) {
-            std::fprintf(stderr, "FAIL: SetPsoLruFrame3dProvider forwarding/restore mismatch\n");
+        const auto prev = pc_compat::scarlett_pipeline::SetPsoLruFrame3dProvider(altProvider);
+        const bool sawAlt = (pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d() == 777ull);
+        (void)pc_compat::scarlett_pipeline::SetPsoLruFrame3dProvider(prev);
+        if (!sawAlt || pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d() != 101ull) {
+            std::fprintf(stderr, "FAIL: SetPsoLruFrame3dProvider restore mismatch\n");
             return false;
         }
     }
@@ -4495,39 +4485,39 @@ bool CheckPsoLruProviderLifetimeAndDynamicConfig()
 
     // 2. N10 out-of-order overlapping ScopedPsoLruFrame3dProvider scopes must never restore a
     //    destroyed provider or corrupt the active top-of-stack provider.
-    const uint64_t baselineFrame = CurrentPsoLruFrame3d();
+    const uint64_t baselineFrame = pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d();
     {
         std::atomic<uint64_t> frameA{111ull};
         std::atomic<uint64_t> frameB{222ull};
         std::optional<pc_compat::scarlett_pipeline::ScopedPsoLruFrame3dProvider> scopeA;
         std::optional<pc_compat::scarlett_pipeline::ScopedPsoLruFrame3dProvider> scopeB;
         scopeA.emplace(pc_compat::scarlett_pipeline::PsoLruFrame3dProvider{readAtomic, &frameA});
-        if (CurrentPsoLruFrame3d() != 111ull) {
+        if (pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d() != 111ull) {
             std::fprintf(stderr, "FAIL: N10 scopeA did not report 111\n");
             return false;
         }
         scopeB.emplace(pc_compat::scarlett_pipeline::PsoLruFrame3dProvider{readAtomic, &frameB});
-        if (CurrentPsoLruFrame3d() != 222ull) {
+        if (pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d() != 222ull) {
             std::fprintf(stderr, "FAIL: N10 scopeB did not report 222\n");
             return false;
         }
         // Destroy outer scopeA BEFORE inner scopeB, then poison frameA.
         scopeA.reset();
         frameA.store(0xDEADDEADDEADDEADull, std::memory_order_release);
-        if (CurrentPsoLruFrame3d() != 222ull) {
+        if (pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d() != 222ull) {
             std::fprintf(stderr, "FAIL: N10 out-of-order scopeA destroy corrupted active scopeB\n");
             return false;
         }
         scopeB.reset();
         frameB.store(0xDEADDEADDEADDEADull, std::memory_order_release);
-        if (CurrentPsoLruFrame3d() != baselineFrame) {
+        if (pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d() != baselineFrame) {
             std::fprintf(stderr, "FAIL: N10 scopeB destroy did not restore baseline frame\n");
             return false;
         }
     }
 
     // 3. N10 concurrent reader + rapid scoped install/destroy drain verification:
-    //    ~ScopedPsoLruFrame3dProvider() must drain all active CurrentPsoLruFrame3d() readers
+    //    ~ScopedPsoLruFrame3dProvider() must drain all active pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d() readers
     //    under its exclusive SRWLOCK before returning, so poisoning the context immediately
     //    after destruction must never be observed by any concurrent reader.
     constexpr uint64_t kPoison = 0xDEADDEADDEADDEADull;
@@ -4543,7 +4533,7 @@ bool CheckPsoLruProviderLifetimeAndDynamicConfig()
             readyReaders.fetch_add(1, std::memory_order_release);
             uint64_t localReads = 0ull;
             while (!stopReaders.load(std::memory_order_acquire)) {
-                const uint64_t v = CurrentPsoLruFrame3d();
+                const uint64_t v = pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d();
                 ++localReads;
                 if (v == kPoison) {
                     sawPoison.store(true, std::memory_order_release);

@@ -33,10 +33,9 @@
 namespace pc_compat::d3d12_internal {
 
 UINT64 GetNativeGraphicsIndirectChunkCount() noexcept;
-void GetTranslatedGraphicsTelemetrySnapshot(
-    UINT64& execIndexed, UINT64& execInstanced, UINT64& execMesh, UINT64& skipped, UINT64& noOverlay) noexcept;
-void GetTranslatedGraphicsSkipBreakdown(
-    pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown& out) noexcept;
+void GetTranslatedGraphicsTelemetryWithSkipBreakdown(
+    UINT64& execIndexed, UINT64& execInstanced, UINT64& execMesh, UINT64& noOverlay,
+    pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown& breakdown) noexcept;
 void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexcept;
 void GetTranslatedGfxTableResolveErrorCounts(UINT64& outOom, UINT64& outInv) noexcept;
 UINT64 GetSrvWriteDedupHits() noexcept;
@@ -1083,12 +1082,12 @@ private:
                         ull(libTel.coldCompile.count), ull(libTel.coldCompile.totalUs), ull(libTel.coldCompile.maxUs),
                         ull(libTel.memoryThrottle.count), ull(libTel.memoryThrottle.totalUs), ull(libTel.memoryThrottle.maxUs)));
                 }
-                UINT64 gfxIdx = 0ull, gfxInst = 0ull, gfxMesh = 0ull, gfxSkip = 0ull, gfxNoOv = 0ull;
-                GetTranslatedGraphicsTelemetrySnapshot(gfxIdx, gfxInst, gfxMesh, gfxSkip, gfxNoOv);
+                UINT64 gfxIdx = 0ull, gfxInst = 0ull, gfxMesh = 0ull, gfxNoOv = 0ull;
+                pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown gfxBk{};
+                GetTranslatedGraphicsTelemetryWithSkipBreakdown(gfxIdx, gfxInst, gfxMesh, gfxNoOv, gfxBk);
+                const UINT64 gfxSkip = gfxBk.Total();
                 UINT64 indDraw = 0ull, indIdx = 0ull, indDisp = 0ull, indMesh = 0ull, indSkip = 0ull;
                 GetTranslatedIndirectTelemetrySnapshot(indDraw, indIdx, indDisp, indMesh, indSkip);
-                pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown gfxBk{};
-                GetTranslatedGraphicsSkipBreakdown(gfxBk);
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][translated_pack_telemetry] %s csRecorded=%llu csSkipped=%llu "
                     "csSkip(heap=%llu ud=%llu[c=%llu tu=%llu tr=%llu th=%llu tl=%llu] rd=%llu va=%llu str=%llu al=%llu) "

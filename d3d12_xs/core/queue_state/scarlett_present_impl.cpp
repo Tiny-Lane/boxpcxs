@@ -170,6 +170,15 @@ struct ScarlettPresenter::ComposeRuntime {
     HRESULT initFailure = S_OK;
     UINT failureLogCount = 0u;
     UINT64 hdr10OverlayFence = 0u;
+    struct Hdr10OverlaySrvCacheEntry {
+        ComPtr<ID3D12Resource> resource;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        bool valid = false;
+    };
+    // Indexed by ring slot, then by the two HDR descriptor slots at
+    // baseOffset +2/+3. Entries are never reused across ring slots.
+    std::array<std::array<Hdr10OverlaySrvCacheEntry, 2u>, ScarlettPresenter::kCopySlotCount>
+        hdr10OverlaySrvCache{};
 
     void ResetBlobs() noexcept
     {
@@ -1577,7 +1586,34 @@ void ScarlettPresenter::RecordComposePass(
     srv0.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv0.Texture2D.MostDetailedMip = 0u;
     srv0.Texture2D.MipLevels = 1u;
-    device_->CreateShaderResourceView(source0, &srv0, cpu0);
+
+    // HDR overlay sources are persistent. Reuse is allowed only for the
+    // same ring slot after its previous fence was waited on and cleared
+    // (copySlots_[slotIndex].fenceValue == 0), so the descriptor slot at
+    // baseOffset is no longer read by the GPU.
+    const bool hdrCacheable = hdr10Overlay && slotIndex < ScarlettPresenter::kCopySlotCount;
+    const bool hdrSlotWaited = hdrCacheable && copySlots_[slotIndex].fenceValue == 0u;
+    const auto sameSrvDesc = [](const D3D12_SHADER_RESOURCE_VIEW_DESC& lhs,
+                                const D3D12_SHADER_RESOURCE_VIEW_DESC& rhs) noexcept {
+        return lhs.Format == rhs.Format && lhs.ViewDimension == rhs.ViewDimension &&
+               lhs.Shader4ComponentMapping == rhs.Shader4ComponentMapping &&
+               lhs.Texture2D.MostDetailedMip == rhs.Texture2D.MostDetailedMip &&
+               lhs.Texture2D.MipLevels == rhs.Texture2D.MipLevels &&
+               lhs.Texture2D.PlaneSlice == rhs.Texture2D.PlaneSlice &&
+               lhs.Texture2D.ResourceMinLODClamp == rhs.Texture2D.ResourceMinLODClamp;
+    };
+    if (hdrCacheable) {
+        auto& cache0 = rt.hdr10OverlaySrvCache[slotIndex][0u];
+        if (!(hdrSlotWaited && cache0.valid && cache0.resource.Get() == source0 &&
+              sameSrvDesc(cache0.srvDesc, srv0))) {
+            device_->CreateShaderResourceView(source0, &srv0, cpu0);
+            cache0.resource = source0;
+            cache0.srvDesc = srv0;
+            cache0.valid = source0 != nullptr;
+        }
+    } else {
+        device_->CreateShaderResourceView(source0, &srv0, cpu0);
+    }
 
     if (source1) {
         D3D12_SHADER_RESOURCE_VIEW_DESC srv1{};
@@ -1586,7 +1622,18 @@ void ScarlettPresenter::RecordComposePass(
         srv1.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv1.Texture2D.MostDetailedMip = 0u;
         srv1.Texture2D.MipLevels = 1u;
-        device_->CreateShaderResourceView(source1, &srv1, cpu1);
+        if (hdrCacheable) {
+            auto& cache1 = rt.hdr10OverlaySrvCache[slotIndex][1u];
+            if (!(hdrSlotWaited && cache1.valid && cache1.resource.Get() == source1 &&
+                  sameSrvDesc(cache1.srvDesc, srv1))) {
+                device_->CreateShaderResourceView(source1, &srv1, cpu1);
+                cache1.resource = source1;
+                cache1.srvDesc = srv1;
+                cache1.valid = true;
+            }
+        } else {
+            device_->CreateShaderResourceView(source1, &srv1, cpu1);
+        }
     } else if (!hdr10Overlay) {
         // The two-slot table (t0/t1) is part of the root-signature contract
         // even though PSBlit1Plane samples only t0, so t1 must still be
@@ -1598,6 +1645,13 @@ void ScarlettPresenter::RecordComposePass(
         device_->CopyDescriptors(1u, &cpu1, nullptr, 1u, &cpu0, nullptr,
                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     } else {
+        if (hdrCacheable) {
+            // cpu1 now mirrors source0, so cache1 no longer describes it.
+            auto& cache1 = rt.hdr10OverlaySrvCache[slotIndex][1u];
+            cache1.resource.Reset();
+            cache1.srvDesc = {};
+            cache1.valid = false;
+        }
         device_->CreateShaderResourceView(source0, &srv0, cpu1);
     }
 
@@ -1725,6 +1779,13 @@ void ScarlettPresenter::ReleaseHdr10Overlay(bool queueRetired) noexcept
         composeRuntime_->hdr10OverlayLayer.Reset();
         composeRuntime_->hdr10SceneCopy.Reset();
         composeRuntime_->hdr10OverlayFence = 0u;
+        for (auto& slotCache : composeRuntime_->hdr10OverlaySrvCache) {
+            for (auto& entry : slotCache) {
+                entry.resource.Reset();
+                entry.srvDesc = {};
+                entry.valid = false;
+            }
+        }
     }
 }
 

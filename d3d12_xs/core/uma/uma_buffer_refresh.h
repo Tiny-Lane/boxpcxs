@@ -176,40 +176,19 @@ struct UmaBufferRefreshStats {
     UINT64 bindlessHeapScans = 0ull;
     UINT64 bindlessBufferSrvsSeen = 0ull;
     UINT64 errors = 0ull;
-    UINT64 subPieceDiffUploads = 0ull;
-    UINT64 subPieceSavedBytes = 0ull;
     UINT64 lazyLandDeferred = 0ull;
     UINT64 lazyLandedBuffers = 0ull;
-    UINT64 tableLayer1Hits = 0ull;
-    UINT64 tablePartialSpanSkips = 0ull;
     UINT64 sharedLockHits = 0ull;
     UINT64 hashHotSubPages = 0ull;
-    UINT64 hashHotSubNoRoPages = 0ull;
-    UINT64 hashHotSubArmFailPages = 0ull;
-    UINT64 hashHotSubStreamPages = 0ull;
     UINT64 hashFullNonStreamPages = 0ull;
-    UINT64 hashFullNonStreamNoRoPages = 0ull;
-    UINT64 hashFullNonStreamArmFailPages = 0ull;
-    UINT64 hashFullNonStreamCooldownPages = 0ull;
     UINT64 hashFullStreamPages = 0ull;
-    UINT64 hashPartialGpuPages = 0ull;
-    UINT64 hashBackedOffRoPages = 0ull;
     UINT64 profTblScanTicks = 0ull;
-    UINT64 profRangeMemoTicks = 0ull;
-    UINT64 profRangeLockTicks = 0ull;
-    UINT64 profRangeSharedTicks = 0ull;
-    UINT64 profRangeCleanTicks = 0ull;
     UINT64 profRangeWwTicks = 0ull;
     UINT64 profRangeLoopTicks = 0ull;
     UINT64 profRangeHashTicks = 0ull;
     UINT64 profRangeUploadTicks = 0ull;
-    UINT64 profExclCalls = 0ull;
     UINT64 profWwCalls = 0ull;
     UINT64 profRoArmCalls = 0ull;
-    UINT64 profRoLoopCleanPages = 0ull;
-    UINT64 profRevalCalls = 0ull;
-    UINT64 profTableMemoStores = 0ull;
-    UINT64 profTableMemoSpanOvf = 0ull;
     UINT64 summaryDedupHits = 0ull;
     UINT64 summaryFirstBinds = 0ull;
     UINT64 summaryZeroReadSkips = 0ull;
@@ -356,14 +335,18 @@ inline void FinalizeUmaSrvTokenDigest(UINT64& ioLo, UINT64& ioHi) noexcept
 // Incremental P02 UMA refresh driven directly by a P01 TableResourceAccessSummary.
 // Returns true if handled cleanly (including O(1) per-list summaryId dedup or zero-read
 // skip); returns false (fail-closed) when summary is null/unresolved/stale so the caller
-// falls back to exact token scanning.
+// falls back to exact token scanning. relativeSlotStart selects the summary slot range
+// [relativeSlotStart, relativeSlotStart + UmaTableScanLimit(refreshCount)); the default
+// 0 keeps existing full-table calls unchanged, and any non-zero start bypasses the
+// per-list summary dedup and the cross-list plan cache (both keyed for slot 0).
 [[nodiscard]] bool TryRefreshTableUmaBuffersFromSummary(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     const TableResourceAccessSummary* summary,
     UINT refreshCount,
     UINT* outSyncedCount = nullptr,
-    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr) noexcept;
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr,
+    UINT relativeSlotStart = 0u) noexcept;
 
 // Same entry point with a caller-certified initial mirror proof: when the
 // proof still matches the current mirror version, the initial
@@ -377,7 +360,8 @@ inline void FinalizeUmaSrvTokenDigest(UINT64& ioLo, UINT64& ioHi) noexcept
     UINT refreshCount,
     UINT* outSyncedCount,
     const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
-    const pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof) noexcept;
+    const pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof,
+    UINT relativeSlotStart = 0u) noexcept;
 
 // Shared basic UAV view parsing (element size, byte range, native-width
 // fetch on demand). Defined in uma_buffer_refresh_state.cpp; consumed by the
@@ -398,17 +382,13 @@ void ParseNativeUavViewBasic(
 // every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via ComputeBufferSrvByteRange + RefreshUmaBufferRange, and returns the
 // number of buffer views that performed an upload/copy. A supplied token span
 // is a snapshot of the contiguous prefix starting at titleHandle.
-// When accessSummary is supplied and valid, uses O(1) summaryId dedup + direct bufferEntries
-// consumption before falling back to token scanning.
 UINT RefreshTranslatedTableUmaBuffers(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {},
-    const PreScannedTableUmaHint* preScannedHint = nullptr,
-    const TableResourceAccessSummary* accessSummary = nullptr,
-    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr) noexcept;
+    const PreScannedTableUmaHint* preScannedHint = nullptr) noexcept;
 
 // Refreshes UMA backing memory for direct-visible BUFFER SRV views materialized in visibleHeap
 // (for shaders carrying kFeatSlotStrides that index ResourceDescriptorHeap outside bound tables).

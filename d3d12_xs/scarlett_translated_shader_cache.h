@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "../common/pc_compat_hash.h"
 #include "../common/runtime_context.h"
 #include "srv_backing/srv_backing_formats.h"
 #include "translated/translated_runtime_helpers.h"
@@ -1121,36 +1122,26 @@ inline D3D12_PRIMITIVE_TOPOLOGY_TYPE SanitizeGraphicsPrimitiveTopologyType(
     return topologyType;
 }
 
-inline constexpr uint64_t kFnv1a64OffsetBasis = 14695981039346656037ull;
-inline constexpr uint64_t kFnv1a64Prime = 1099511628211ull;
-
-inline uint64_t Fnv1a64Update(uint64_t h, const void* data, size_t len) noexcept
-{
-    if (!data || len == 0u) {
-        return h;
-    }
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0u; i < len; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= kFnv1a64Prime;
-    }
-    return h;
-}
+// Single implementation lives in common/pc_compat_hash.h. These names are
+// compatibility aliases for existing detail:: callers outside this file.
+inline constexpr uint64_t kFnv1a64OffsetBasis = pc_compat::hash::kFnv1a64OffsetBasis;
+inline constexpr uint64_t kFnv1a64Prime = pc_compat::hash::kFnv1a64Prime;
+using pc_compat::hash::Fnv1a64Update;
 
 inline uint64_t HashInputLayout64(uint64_t h, const D3D12_INPUT_LAYOUT_DESC& layout) noexcept
 {
-    h = Fnv1a64Update(h, &layout.NumElements, sizeof(layout.NumElements));
+    h = pc_compat::hash::Fnv1a64Update(h, &layout.NumElements, sizeof(layout.NumElements));
     for (UINT i = 0u; i < layout.NumElements && layout.pInputElementDescs; ++i) {
         const auto& e = layout.pInputElementDescs[i];
         if (e.SemanticName) {
-            h = Fnv1a64Update(h, e.SemanticName, std::strlen(e.SemanticName));
+            h = pc_compat::hash::Fnv1a64Update(h, e.SemanticName, std::strlen(e.SemanticName));
         }
-        h = Fnv1a64Update(h, &e.SemanticIndex, sizeof(e.SemanticIndex));
-        h = Fnv1a64Update(h, &e.Format, sizeof(e.Format));
-        h = Fnv1a64Update(h, &e.InputSlot, sizeof(e.InputSlot));
-        h = Fnv1a64Update(h, &e.AlignedByteOffset, sizeof(e.AlignedByteOffset));
-        h = Fnv1a64Update(h, &e.InputSlotClass, sizeof(e.InputSlotClass));
-        h = Fnv1a64Update(h, &e.InstanceDataStepRate, sizeof(e.InstanceDataStepRate));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.SemanticIndex, sizeof(e.SemanticIndex));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.Format, sizeof(e.Format));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.InputSlot, sizeof(e.InputSlot));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.AlignedByteOffset, sizeof(e.AlignedByteOffset));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.InputSlotClass, sizeof(e.InputSlotClass));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.InstanceDataStepRate, sizeof(e.InstanceDataStepRate));
     }
     return h;
 }
@@ -1184,27 +1175,27 @@ inline uint64_t HashGraphicsFixedState(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
     bool depthBoundsTestEnable = false) noexcept
 {
-    uint64_t h = kFnv1a64OffsetBasis;
+    uint64_t h = pc_compat::hash::kFnv1a64OffsetBasis;
     const auto blend = CanonicalGraphicsFixedStateBytes(desc.BlendState);
-    h = Fnv1a64Update(h, blend.data(), blend.size());
-    h = Fnv1a64Update(h, &desc.SampleMask, sizeof(desc.SampleMask));
-    h = Fnv1a64Update(h, &desc.RasterizerState, sizeof(desc.RasterizerState));
+    h = pc_compat::hash::Fnv1a64Update(h, blend.data(), blend.size());
+    h = pc_compat::hash::Fnv1a64Update(h, &desc.SampleMask, sizeof(desc.SampleMask));
+    h = pc_compat::hash::Fnv1a64Update(h, &desc.RasterizerState, sizeof(desc.RasterizerState));
     const auto depthStencil = CanonicalGraphicsFixedStateBytes(desc.DepthStencilState);
-    h = Fnv1a64Update(h, depthStencil.data(), depthStencil.size());
-    h = Fnv1a64Update(h, &desc.IBStripCutValue, sizeof(desc.IBStripCutValue));
+    h = pc_compat::hash::Fnv1a64Update(h, depthStencil.data(), depthStencil.size());
+    h = pc_compat::hash::Fnv1a64Update(h, &desc.IBStripCutValue, sizeof(desc.IBStripCutValue));
     const D3D12_PRIMITIVE_TOPOLOGY_TYPE sanitizedTopology =
         SanitizeGraphicsPrimitiveTopologyType(desc.PrimitiveTopologyType);
-    h = Fnv1a64Update(h, &sanitizedTopology, sizeof(sanitizedTopology));
-    h = Fnv1a64Update(h, &desc.NumRenderTargets, sizeof(desc.NumRenderTargets));
-    h = Fnv1a64Update(h, desc.RTVFormats, sizeof(desc.RTVFormats));
-    h = Fnv1a64Update(h, &desc.DSVFormat, sizeof(desc.DSVFormat));
-    h = Fnv1a64Update(h, &desc.SampleDesc, sizeof(desc.SampleDesc));
-    h = Fnv1a64Update(h, &desc.NodeMask, sizeof(desc.NodeMask));
-    h = Fnv1a64Update(h, &desc.Flags, sizeof(desc.Flags));
+    h = pc_compat::hash::Fnv1a64Update(h, &sanitizedTopology, sizeof(sanitizedTopology));
+    h = pc_compat::hash::Fnv1a64Update(h, &desc.NumRenderTargets, sizeof(desc.NumRenderTargets));
+    h = pc_compat::hash::Fnv1a64Update(h, desc.RTVFormats, sizeof(desc.RTVFormats));
+    h = pc_compat::hash::Fnv1a64Update(h, &desc.DSVFormat, sizeof(desc.DSVFormat));
+    h = pc_compat::hash::Fnv1a64Update(h, &desc.SampleDesc, sizeof(desc.SampleDesc));
+    h = pc_compat::hash::Fnv1a64Update(h, &desc.NodeMask, sizeof(desc.NodeMask));
+    h = pc_compat::hash::Fnv1a64Update(h, &desc.Flags, sizeof(desc.Flags));
     h = HashInputLayout64(h, desc.InputLayout);
     if (depthBoundsTestEnable) {
         const uint8_t dbt = 1u;
-        h = Fnv1a64Update(h, &dbt, sizeof(dbt));
+        h = pc_compat::hash::Fnv1a64Update(h, &dbt, sizeof(dbt));
     }
     return h;
 }
@@ -1632,21 +1623,14 @@ try
             *outAllStaticSamplersPrimed = primed;
         }
         if (primed && outStaticSamplerOrderDigest) {
-            uint64_t digest = 14695981039346656037ull; // FNV-1a 64 offset basis
-            const auto mixBytes = [&digest](const void* data, size_t bytes) noexcept {
-                const auto* p = static_cast<const uint8_t*>(data);
-                for (size_t i = 0u; i < bytes; ++i) {
-                    digest ^= p[i];
-                    digest *= 1099511628211ull;
-                }
-            };
+            uint64_t digest = pc_compat::hash::kFnv1a64OffsetBasis;
             static constexpr char kDomain[] = "PCPL-PRIMED-SAMPLER-ORDER-V1";
-            mixBytes(kDomain, sizeof(kDomain) - 1u);
+            digest = pc_compat::hash::Fnv1a64Update(digest, kDomain, sizeof(kDomain) - 1u);
             for (size_t i = 0u; i < samplers.size(); ++i) {
                 const auto words = EncodeStaticSamplerWords(samplers[i]);
-                mixBytes(words.data(), sizeof(words));
+                digest = pc_compat::hash::Fnv1a64Update(digest, words.data(), sizeof(words));
                 const uint32_t place = i < places.size() ? places[i] : 0u;
-                mixBytes(&place, sizeof(place));
+                digest = pc_compat::hash::Fnv1a64Update(digest, &place, sizeof(place));
             }
             *outStaticSamplerOrderDigest = digest;
         }

@@ -58,7 +58,9 @@ void RefreshComputeTableUmaBuffersTrampoline(
     void* context,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
-    UINT tableCount) noexcept;
+    UINT tableCount,
+    const TableResourceAccessSummary* accessSummary,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* accessLease) noexcept;
 
 
 
@@ -209,6 +211,20 @@ HRESULT PrepareComputeTextureViews(
 
 void AppendUniqueResource(std::vector<ID3D12Resource*>& resources, ID3D12Resource* resource);
 
+void ScanTableAliasAccessInto(
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    UINT64 titleHandle,
+    UINT tableCount,
+    const DescriptorTableScan* scan,
+    bool scanUavs,
+    bool collectSrvTextures,
+    bool collectUavTextures,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    AliasTableAccess& outAccess,
+    AliasTableScanGap* gap = nullptr,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr);
+
+// Single-flag compatibility wrapper: maps collectTextures to both collections.
 void ScanTableAliasAccessInto(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,

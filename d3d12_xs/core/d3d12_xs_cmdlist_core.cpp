@@ -1229,9 +1229,15 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 self->gbufferCaptureRt1.Get(), self->gbufferCaptureRt1Format,
                 self->gbufferCaptureDsv.Get(), self->gbufferCaptureDsvView);
             if (self->gbufferCaptureLease) {
-                RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureRt0.Get());
-                RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureRt1.Get());
-                RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureDsv.Get());
+                const bool retainedRt0 = !self->gbufferCaptureRt0.Get() ||
+                    RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureRt0.Get());
+                const bool retainedRt1 = !self->gbufferCaptureRt1.Get() ||
+                    RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureRt1.Get());
+                const bool retainedDsv = !self->gbufferCaptureDsv.Get() ||
+                    RetainTransferResourceDedup(self->transferResources, self->gbufferCaptureDsv.Get());
+                if (!retainedRt0 || !retainedRt1 || !retainedDsv) {
+                    self->RecordFailure("Close", 0u, nullptr, E_OUTOFMEMORY);
+                }
             }
         }
     }
@@ -1288,8 +1294,13 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                         probeRt0, probeRt0Fmt, probeColorSub, probeDsv, probeDsvFmt, probeDepthSub)) {
                     try {
                         self->gbufferDrawBeforeLeases.push_back(std::move(probeLease));
-                        RetainTransferResourceDedup(self->transferResources, probeRt0);
-                        RetainTransferResourceDedup(self->transferResources, probeDsv);
+                        const bool retainedRt0 =
+                            RetainTransferResourceDedup(self->transferResources, probeRt0);
+                        const bool retainedDsv = !probeDsv ||
+                            RetainTransferResourceDedup(self->transferResources, probeDsv);
+                        if (!retainedRt0 || !retainedDsv) {
+                            self->RecordFailure("Close", 0u, nullptr, E_OUTOFMEMORY);
+                        }
                     } catch (...) {
                     }
                 }
@@ -1928,7 +1939,7 @@ HRESULT ResetCommandListWithInitialState(
     self->PrepareDynamicTableLeases();
     // Clear this thread's graphics root-VA stable cache at the Reset boundary
     // so its strong references cannot outlive the retired recording.
-    ClearGraphicsRootVaStableCacheForDevice();
+    ClearCurrentThreadGraphicsRootVaStableCache();
     self->recentOpTotal = 0u;
     if (self->lastPipelineWasCompute) {
         self->lastPipelineWasCompute = false;

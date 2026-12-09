@@ -909,7 +909,7 @@ static int CheckArenaPressure(
         config.maxArenaPages = pages;
         config.defaultViewWindowBytes = pageBytes;
         config.useSharedWriteWatchJournal = false;
-        return SUCCEEDED(directory.Initialize(device, {}, nullptr, nullptr, config)) &&
+        return SUCCEEDED(PageDirectoryTestAccess::Initialize(directory, device, {}, nullptr, nullptr, config)) &&
                SUCCEEDED(directory.RegisterHeapRun(run));
     };
     const auto makeRequest = [&](uint64_t frame) {
@@ -1107,7 +1107,7 @@ static int CheckPhysicalAliasArenaStress(const PageDirRunContext& ctx, std::stri
     config.arenaBytes = bytes;
     config.maxArenaPages = 2 * pages;
     config.useSharedWriteWatchJournal = false;
-    CHECK(SUCCEEDED(dir.Initialize(device, {}, {}, nullptr, config)));
+    CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(dir, device, {}, {}, nullptr, config)));
     std::unordered_set<uint64_t> refs;
     for (const auto va : {vaA, vaB}) {
         for (ULONG_PTR i = 0; i < pages; ++i) {
@@ -1764,7 +1764,7 @@ static int CheckPageDirectoryHoleAndLateUpload(ID3D12Device* device) {
     auto ranges = std::make_shared<ScarlettAddressRangeTable>();
     auto registry = ScarlettResourceAddressRegistry::Create();
     CHECK(registry);
-    CHECK(SUCCEEDED(directory.Initialize(device, registry, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
+    CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(directory, device, registry, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
 
     ComPtr<ID3D12DescriptorHeap> heap;
     CHECK(fx.CreateHeapAndRegister(directory, heap));
@@ -2039,7 +2039,7 @@ static int CheckPageDirectoryDeltaReplayAndBvhPin(ID3D12Device* device) {
     ScarlettWriteWatchJournal journal(true);
     ScarlettTranslatedPageDirectory directory;
     auto ranges = std::make_shared<ScarlettAddressRangeTable>();
-    CHECK(SUCCEEDED(directory.Initialize(device, {}, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
+    CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(directory, device, {}, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
 
     ComPtr<ID3D12DescriptorHeap> heap;
     CHECK(fx.CreateHeapAndRegister(directory, heap));
@@ -2177,7 +2177,7 @@ static int CheckPageDirectoryTrackerDiffPublishAndAliases(ID3D12Device* device) 
     auto ranges = std::make_shared<ScarlettAddressRangeTable>();
     auto registry = ScarlettResourceAddressRegistry::Create();
     CHECK(registry);
-    CHECK(SUCCEEDED(directory.Initialize(device, registry, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
+    CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(directory, device, registry, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
 
     ComPtr<ID3D12DescriptorHeap> heap;
     CHECK(fx.CreateHeapAndRegister(directory, heap));
@@ -2502,7 +2502,7 @@ static int CheckPageDirectoryXmemAbaRoGuardPublish(const PageDirRunContext& ctx,
     ScarlettWriteWatchJournal journal(true);
     auto ranges = std::make_shared<ScarlettAddressRangeTable>();
     ScarlettTranslatedPageDirectory fresh;
-    CHECK(SUCCEEDED(fresh.Initialize(ctx.device, {}, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
+    CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(fresh, ctx.device, {}, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
     CHECK(PageDirectoryTestAccess::MapPage(fresh, rawPage));
     ScarlettTranslatedPageDirectory::SubmissionUpload upload;
     CHECK(fresh.PrepareSubmissionUpload(PageDirectoryCoreFixture::kQueueType, upload) == S_OK);
@@ -2675,7 +2675,7 @@ static int CheckPageDirectoryRawArenaReadbackAndRoGuard(ID3D12Device* device) {
     // Raw slot-memory output has no resource proxy. Verify the actual
     // before/after GPU snapshots, lease, and neighboring CPU writes.
     ScarlettTranslatedPageDirectory rawDirectory;
-    CHECK(SUCCEEDED(rawDirectory.Initialize(device, {}, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
+    CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(rawDirectory, device, {}, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
     const uint32_t initialRaw[]{0x11112222u, 0x33334444u};
     std::memcpy(memory.Bytes(), initialRaw, sizeof(initialRaw));
     CHECK(PageDirectoryTestAccess::MapPage(rawDirectory, first));
@@ -2738,7 +2738,7 @@ static int CheckPageDirectoryRawArenaReadbackAndRoGuard(ID3D12Device* device) {
             }
         });
         ScarlettTranslatedPageDirectory untracked;
-        CHECK(SUCCEEDED(untracked.Initialize(device, {}, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(untracked, device, {}, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
         const uint64_t untrackedPage = titleVa / pageBytes;
         CHECK(PageDirectoryTestAccess::MapPage(untracked, untrackedPage));
         const std::unordered_set<uint64_t> refs{untrackedPage};
@@ -2771,7 +2771,7 @@ static int CheckPageDirectoryRawArenaReadbackAndRoGuard(ID3D12Device* device) {
         });
         const uint64_t privPage = privAddr / pageBytes;
         ScarlettTranslatedPageDirectory privDir;
-        CHECK(SUCCEEDED(privDir.Initialize(device, {}, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(privDir, device, {}, ranges, &journal, PageDirectoryCoreFixture::DefaultConfig())));
         CHECK(PageDirectoryTestAccess::MapPage(privDir, privPage));
         const std::unordered_set<uint64_t> privRefs{privPage};
         // Initial upload, then first post-upload probe fails WriteWatch and arms private RO-guard.
@@ -2861,7 +2861,7 @@ static int CheckPageDirectoryConcurrencyTailAndPackedBvh(ID3D12Device* device) {
         parallelConfig.arenaBytes = 16u * pageBytes;
         parallelConfig.maxArenaPages = 64u;
         ScarlettTranslatedPageDirectory parallelDirectory;
-        CHECK(SUCCEEDED(parallelDirectory.Initialize(device, {}, ranges, &journal, parallelConfig)));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(parallelDirectory, device, {}, ranges, &journal, parallelConfig)));
         CHECK(VirtualAlloc(memory.Bytes() + pageBytes, pageBytes, MEM_COMMIT, PAGE_READWRITE));
         std::atomic<unsigned> ready{0u};
         std::atomic<bool> go{false}, ok{true};
@@ -2890,7 +2890,7 @@ static int CheckPageDirectoryConcurrencyTailAndPackedBvh(ID3D12Device* device) {
         tailConfig.arenaBytes = 2u * pageBytes;
         tailConfig.maxArenaPages = 3u;
         ScarlettTranslatedPageDirectory tailDirectory;
-        CHECK(SUCCEEDED(tailDirectory.Initialize(device, {}, ranges, &journal, tailConfig)));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(tailDirectory, device, {}, ranges, &journal, tailConfig)));
         CHECK(PageDirectoryTestAccess::MapPage(tailDirectory, first));
         const auto initialMirror = tailDirectory.SnapshotStats();
         CHECK(initialMirror.arenaMirrorReservedBytes == 2u * pageBytes);
@@ -2963,7 +2963,7 @@ static int CheckPageDirectoryConcurrencyTailAndPackedBvh(ID3D12Device* device) {
         packedConfig.arenaBytes = pageBytes;
         packedConfig.defaultViewWindowBytes = pageBytes;
         ScarlettTranslatedPageDirectory packedDirectory;
-        CHECK(SUCCEEDED(packedDirectory.Initialize(device, {}, ranges, &journal, packedConfig)));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(packedDirectory, device, {}, ranges, &journal, packedConfig)));
         ComPtr<ID3D12DescriptorHeap> packedHeap;
         CHECK(fx.CreateHeapAndRegister(packedDirectory, packedHeap));
         auto unregPacked = test_fixtures::MakeScopeExit([&]() noexcept {
@@ -3056,7 +3056,7 @@ static int CheckPageDirectoryDispatchClassificationAndUavWindows(ID3D12Device* d
     uavConfig.defaultWrittenWindowBytes = 4u * pageBytes;
     uavConfig.defaultViewWindowBytes = 4u * pageBytes;
     ScarlettTranslatedPageDirectory uavDir;
-    CHECK(SUCCEEDED(uavDir.Initialize(device, {}, ranges, &journal, uavConfig)));
+    CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(uavDir, device, {}, ranges, &journal, uavConfig)));
     ComPtr<ID3D12DescriptorHeap> uavHeap;
     CHECK(fx.CreateHeapAndRegister(uavDir, uavHeap));
     auto unregUav = test_fixtures::MakeScopeExit([&]() noexcept {
@@ -3269,7 +3269,7 @@ static int CheckPageDirectoryOccRaceAndRetryExhaustion(ID3D12Device* device) {
     occCfg.readTitleBytes = &PageDirectoryOccHookState::ReadHook;
     occCfg.memoryHookContext = &hook;
     occCfg.useSharedWriteWatchJournal = false;
-    CHECK(SUCCEEDED(occDir.Initialize(device, {}, ranges, nullptr, occCfg)));
+    CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(occDir, device, {}, ranges, nullptr, occCfg)));
     ComPtr<ID3D12DescriptorHeap> occHeap;
     CHECK(fx.CreateHeapAndRegister(occDir, occHeap));
     auto unregOcc = test_fixtures::MakeScopeExit([&]() noexcept {
@@ -3390,7 +3390,7 @@ static int CheckPageDirectoryXmemMidreadRemapAndUnmap(const PageDirRunContext& c
         abaCfg.readTitleBytes = &PageDirectoryOccHookState::ReadHook;
         abaCfg.memoryHookContext = &abaHook;
         abaCfg.useSharedWriteWatchJournal = false;
-        CHECK(SUCCEEDED(abaDir.Initialize(ctx.device, {}, nullptr, nullptr, abaCfg)));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(abaDir, ctx.device, {}, nullptr, nullptr, abaCfg)));
         ComPtr<ID3D12DescriptorHeap> abaHeap;
         CHECK(fx.CreateHeapAndRegister(abaDir, abaHeap));
         auto unregAba = test_fixtures::MakeScopeExit([&]() noexcept {
@@ -3471,7 +3471,7 @@ static int CheckPageDirectoryXmemMidreadRemapAndUnmap(const PageDirRunContext& c
         unmapCfg.minTitleAddress = 0x10000ull;
         unmapCfg.defaultViewWindowBytes = pageBytes;
         unmapCfg.useSharedWriteWatchJournal = false;
-        CHECK(SUCCEEDED(unmapDir.Initialize(ctx.device, {}, nullptr, nullptr, unmapCfg)));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(unmapDir, ctx.device, {}, nullptr, nullptr, unmapCfg)));
         ComPtr<ID3D12DescriptorHeap> unmapHeap;
         CHECK(fx.CreateHeapAndRegister(unmapDir, unmapHeap));
         auto unregUnmap = test_fixtures::MakeScopeExit([&]() noexcept {
@@ -3601,7 +3601,7 @@ static int CheckPageDirectoryBvhPinSpanFaultAndTitlePerms(ID3D12Device* device) 
     // (a) Full-extent BVH output pinning: all 3 pages stay pinned under eviction, not just page 0.
     {
         ScarlettTranslatedPageDirectory bvhDir;
-        CHECK(SUCCEEDED(bvhDir.Initialize(device, {}, nullptr, nullptr, bvhCfg)));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(bvhDir, device, {}, nullptr, nullptr, bvhCfg)));
         ComPtr<ID3D12DescriptorHeap> bvhHeap;
         CHECK(fx.CreateHeapAndRegister(bvhDir, bvhHeap));
         auto unregBvh = test_fixtures::MakeScopeExit([&]() noexcept {
@@ -3650,7 +3650,7 @@ static int CheckPageDirectoryBvhPinSpanFaultAndTitlePerms(ID3D12Device* device) 
         spanCfg.arenaBytes = 8u * pageBytes;
         spanCfg.maxArenaPages = 8u;
         spanCfg.defaultWrittenWindowBytes = 2u * pageBytes;
-        CHECK(SUCCEEDED(spanDir.Initialize(device, {}, nullptr, nullptr, spanCfg)));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(spanDir, device, {}, nullptr, nullptr, spanCfg)));
         ComPtr<ID3D12DescriptorHeap> spanHeap;
         CHECK(fx.CreateHeapAndRegister(spanDir, spanHeap));
         auto unregSpan = test_fixtures::MakeScopeExit([&]() noexcept {
@@ -3712,7 +3712,7 @@ static int CheckPageDirectoryBvhPinSpanFaultAndTitlePerms(ID3D12Device* device) 
         tbCfg.arenaBytes = 4u * pageBytes;
         tbCfg.maxArenaPages = 4u;
         tbCfg.defaultViewWindowBytes = 2u * pageBytes;
-        CHECK(SUCCEEDED(tbDir.Initialize(device, tbReg, nullptr, nullptr, tbCfg)));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(tbDir, device, tbReg, nullptr, nullptr, tbCfg)));
         ComPtr<ID3D12DescriptorHeap> tbHeap;
         CHECK(fx.CreateHeapAndRegister(tbDir, tbHeap));
         auto unregTb = test_fixtures::MakeScopeExit([&]() noexcept {
@@ -3965,7 +3965,7 @@ static int CheckSwBvhTlasAndVaReuse(ID3D12Device* device) {
         bvhCfg.useSharedWriteWatchJournal = false;
         ScarlettTranslatedPageDirectory bvhDir;
         ScarlettWriteWatchJournal bvhJournal;
-        CHECK(SUCCEEDED(bvhDir.Initialize(device, {}, bvhRanges, &bvhJournal, bvhCfg)));
+        CHECK(SUCCEEDED(PageDirectoryTestAccess::Initialize(bvhDir, device, {}, bvhRanges, &bvhJournal, bvhCfg)));
 
         D3D12_DESCRIPTOR_HEAP_DESC bvhHd{};
         bvhHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;

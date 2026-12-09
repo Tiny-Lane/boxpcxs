@@ -358,7 +358,7 @@ thread_local bool g_lastRootVaRecordedGpuCopy = false;
 //
 // Lifetime boundary: each entry holds a strong ComPtr reference. Entries
 // are released only when their direct-mapped forward slot is overwritten
-// by a different key, or when ClearGraphicsRootVaStableCacheForDevice()
+// by a different key, or when ClearCurrentThreadGraphicsRootVaStableCache()
 // runs (the command-list Reset path). They are intentionally not released
 // by the thread_local destructor: recording threads are long-lived, so
 // overwrite and the explicit clear are the release points that bound how
@@ -380,8 +380,6 @@ struct GraphicsRootVaStableCache {
         bool isProjectedBuffer = false;
         D3D12_RESOURCE_DESC metaDesc{};
         D3D12_RESOURCE_DESC resolvedDesc{};
-        UINT64 nativeOffset = 0ull;
-        UINT64 remainingBytes = 0ull;
         D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa = 0ull;
         D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
         ComPtr<ID3D12Resource> native;
@@ -606,8 +604,6 @@ try
                     stable.isProjectedBuffer = entry.isProjectedBuffer;
                     stable.metaDesc = meta.desc;
                     stable.resolvedDesc = resolvedDesc;
-                    stable.nativeOffset = nativeOffset;
-                    stable.remainingBytes = remaining;
                     stable.baseGpuVa = baseGpu;
                     stable.gpuVa = slowGpuVa;
                     stable.native = resolvedNative;
@@ -1479,15 +1475,8 @@ void SyncTranslatedTableUmaTextures(
     const cmdlist_binding_detail::DescriptorTableScan* scan,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
     const TableResourceAccessSummary* accessSummary,
-    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept;
-
-// Bounded-view overload consuming a verified base GPU VA from stable root
-// resolution; a zero hint falls back to querying the resource.
-bool AcquireBoundedRootView(
-    ScarlettCommandList& list, ID3D12DescriptorHeap* heap, ID3D12Resource* resource,
-    D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, bool unordered, bool allowUnalignedBias,
-    D3D12_GPU_DESCRIPTOR_HANDLE& outHandle, UINT& outByteBias, bool* outCacheHit,
-    D3D12_GPU_VIRTUAL_ADDRESS cachedBaseGpuVa) noexcept;
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT relativeSlotStart) noexcept;
 
 bool ResolveTableEx(
     void* context,
@@ -2285,7 +2274,7 @@ try
     };
 
     const auto prepareSourceView = [&](uint8_t /*tableSlot*/, UINT64 sourceHandle,
-                                       uint32_t /*relIndex*/, UINT /*absHeapIndex*/) noexcept -> bool {
+                                       uint32_t relIndex, UINT /*absHeapIndex*/) noexcept -> bool {
         preparingSourceViews = true;
         if (cpuMirrorOn && sourceHandle >= 0x10000ull) {
             Bridge::CpuMirrorToken tok{};
@@ -2318,14 +2307,34 @@ try
                     }
                 }
                 const std::span<const Bridge::CpuMirrorToken> singleToken(&tok, 1u);
+                // Both summary consumers take the actual relative slot:
+                // a wide lease summary is read at relIndex, never as
+                // slot 0. An empty lease or an incomplete summary keeps
+                // the existing token paths below unchanged. The Inspect
+                // result above is retained for registration only; the
+                // dynamic dirty checks, uploads and alias sync here and
+                // below still run.
                 SyncTranslatedTableUmaTextures(
                     state.list, sourceHandle, 1u, state.recordedUmaUploads, nullptr, singleToken,
                     retainedLease ? retainedLease->ResourceAccessSummary().get() : nullptr,
-                    retainedLease);
+                    retainedLease, static_cast<UINT>(relIndex));
                 ComPtr<ID3D12Device> devHold;
-                (void)RefreshTranslatedTableUmaBuffers(
-                    MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-                    state.list.descriptors.get(), sourceHandle, 1u, singleToken);
+                auto bufRefreshCtx =
+                    MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads);
+                bool bufferHandled = false;
+                if (retainedLease) {
+                    if (const auto* const bufSummary =
+                            retainedLease->ResourceAccessSummary().get()) {
+                        UINT syncedCount = 0u;
+                        bufferHandled = TryRefreshTableUmaBuffersFromSummary(
+                            bufRefreshCtx, state.list.descriptors.get(), bufSummary, 1u,
+                            &syncedCount, retainedLease, static_cast<UINT>(relIndex));
+                    }
+                }
+                if (!bufferHandled) {
+                    (void)RefreshTranslatedTableUmaBuffers(
+                        bufRefreshCtx, state.list.descriptors.get(), sourceHandle, 1u, singleToken);
+                }
                 if (!syncAliasRange(sourceHandle, 1u, nullptr, singleToken)) {
                     return false;
                 }
@@ -4254,7 +4263,7 @@ using namespace translated_ia;
 // (see the lifetime boundary on GraphicsRootVaStableCache). Called from
 // the command-list Reset path so retired resources are not kept resident
 // by this cache past the recording that stored them.
-void ClearGraphicsRootVaStableCacheForDevice() noexcept
+void ClearCurrentThreadGraphicsRootVaStableCache() noexcept
 {
     translated_gfx_detail::g_graphicsRootVaStableCache.Clear();
 }

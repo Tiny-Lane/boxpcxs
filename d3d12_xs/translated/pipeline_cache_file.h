@@ -1,4 +1,6 @@
 #pragma once
+#include "../../common/pc_compat_hash.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -15,9 +17,6 @@ namespace pc_compat::translated_shader_cache {
 inline constexpr uint32_t kPipelineCacheMagic = 0x4c504350u; // PCPL
 inline constexpr uint32_t kPipelineCacheVersion = 5u;
 inline constexpr uint32_t kStablePipelineCacheVersion = kPipelineCacheVersion;
-
-inline constexpr uint64_t kPipelineCacheFnvOffsetBasis = 14695981039346656037ull;
-inline constexpr uint64_t kPipelineCacheFnvPrime = 1099511628211ull;
 
 struct PipelineCacheHeader {
     uint32_t magic = kPipelineCacheMagic;
@@ -42,23 +41,9 @@ struct StablePipelineAdapterIdentity {
     bool hasHardwareIds = false;
 };
 
-[[nodiscard]] inline uint64_t PipelineCacheHashUpdate(
-    uint64_t hash, const void* data, size_t size) noexcept
-{
-    if (!data || size == 0u) {
-        return hash;
-    }
-    const auto* bytes = static_cast<const uint8_t*>(data);
-    for (size_t i = 0u; i < size; ++i) {
-        hash ^= static_cast<uint64_t>(bytes[i]);
-        hash *= kPipelineCacheFnvPrime;
-    }
-    return hash;
-}
-
 inline uint64_t PipelineCacheChecksum(const std::byte* data, size_t size) noexcept
 {
-    return PipelineCacheHashUpdate(kPipelineCacheFnvOffsetBasis, data, size);
+    return pc_compat::hash::Fnv1a64Bytes(data, size);
 }
 
 // Computes a deterministic 64-bit FNV-1a hash over stable PCI hardware IDs and
@@ -70,13 +55,13 @@ inline uint64_t PipelineCacheChecksum(const std::byte* data, size_t size) noexce
     uint64_t effectiveDriverVersion) noexcept
 {
     static constexpr char kDomain[] = "PCPL-ADAPTER-V5";
-    uint64_t hash = kPipelineCacheFnvOffsetBasis;
-    hash = PipelineCacheHashUpdate(hash, kDomain, sizeof(kDomain) - 1u);
-    hash = PipelineCacheHashUpdate(hash, &identity.vendorId, sizeof(identity.vendorId));
-    hash = PipelineCacheHashUpdate(hash, &identity.deviceId, sizeof(identity.deviceId));
-    hash = PipelineCacheHashUpdate(hash, &identity.subSysId, sizeof(identity.subSysId));
-    hash = PipelineCacheHashUpdate(hash, &identity.revision, sizeof(identity.revision));
-    hash = PipelineCacheHashUpdate(hash, &effectiveDriverVersion, sizeof(effectiveDriverVersion));
+    uint64_t hash = pc_compat::hash::kFnv1a64OffsetBasis;
+    hash = pc_compat::hash::Fnv1a64Update(hash, kDomain, sizeof(kDomain) - 1u);
+    hash = pc_compat::hash::Fnv1a64Update(hash, &identity.vendorId, sizeof(identity.vendorId));
+    hash = pc_compat::hash::Fnv1a64Update(hash, &identity.deviceId, sizeof(identity.deviceId));
+    hash = pc_compat::hash::Fnv1a64Update(hash, &identity.subSysId, sizeof(identity.subSysId));
+    hash = pc_compat::hash::Fnv1a64Update(hash, &identity.revision, sizeof(identity.revision));
+    hash = pc_compat::hash::Fnv1a64Update(hash, &effectiveDriverVersion, sizeof(effectiveDriverVersion));
     return hash;
 }
 

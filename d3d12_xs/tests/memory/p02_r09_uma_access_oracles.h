@@ -19,6 +19,7 @@
 #include "../../scarlett_resource_proxy.h"
 #include "../../scarlett_resource_registry.h"
 #include "../../test_common_runner.h"
+#include "../../translated/translated_runtime_helpers.h"
 #include "../integration/uma_coherency_common.h"
 
 #include <windows.h>
@@ -76,33 +77,6 @@ struct ScopedVirtualMem final {
     ScopedVirtualMem(const ScopedVirtualMem&) = delete;
     ScopedVirtualMem& operator=(const ScopedVirtualMem&) = delete;
 };
-
-inline bool CreateDefaultBuffer(
-    ID3D12Device* device,
-    UINT64 widthBytes,
-    D3D12_RESOURCE_FLAGS flags,
-    ComPtr<ID3D12Resource>& outBuf) noexcept
-{
-    outBuf.Reset();
-    if (!device || widthBytes == 0ull) {
-        return false;
-    }
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = widthBytes;
-    desc.Height = 1u;
-    desc.DepthOrArraySize = 1u;
-    desc.MipLevels = 1u;
-    desc.Format = DXGI_FORMAT_UNKNOWN;
-    desc.SampleDesc.Count = 1u;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc.Flags = flags;
-    return SUCCEEDED(device->CreateCommittedResource(
-        &hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
-        nullptr, IID_PPV_ARGS(outBuf.GetAddressOf()))) && outBuf != nullptr;
-}
 
 inline bool CreateDefaultTexture2D(
     ID3D12Device* device,
@@ -168,11 +142,11 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
     ComPtr<ID3D12Resource> bufAlias;
     ComPtr<ID3D12Resource> bufProj;
     ComPtr<ID3D12Resource> bufExtra;
-    if (!CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, bufA) ||
-        !CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_NONE, bufB) ||
-        !CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_NONE, bufAlias) ||
-        !CreateDefaultBuffer(device, kBufBytes * 2u, D3D12_RESOURCE_FLAG_NONE, bufProj) ||
-        !CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_NONE, bufExtra)) {
+    if (FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, true, bufA)) ||
+        FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, false, bufB)) ||
+        FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, false, bufAlias)) ||
+        FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes * 2u, false, bufProj)) ||
+        FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, false, bufExtra))) {
         return CaseResult::Fail("CreateCommittedResource failed for P02 oracle buffers");
     }
 
@@ -593,11 +567,11 @@ inline pc_compat::test_runner::CaseResult RunR09AliasPreFilterAndBoundedCapOracl
     ComPtr<ID3D12Resource> peerSrcBuf;
     ComPtr<ID3D12Resource> peerDstBuf;
     ComPtr<ID3D12Resource> bigBuf;
-    if (!CreateDefaultBuffer(device, kDualTileBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, tiledBuf) ||
-        !CreateDefaultBuffer(device, kDualTileBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, conflictBuf) ||
-        !CreateDefaultBuffer(device, kTileBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, peerSrcBuf) ||
-        !CreateDefaultBuffer(device, kTileBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, peerDstBuf) ||
-        !CreateDefaultBuffer(device, kBigBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, bigBuf)) {
+    if (FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kDualTileBytes, true, tiledBuf)) ||
+        FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kDualTileBytes, true, conflictBuf)) ||
+        FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kTileBytes, true, peerSrcBuf)) ||
+        FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kTileBytes, true, peerDstBuf)) ||
+        FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBigBytes, true, bigBuf))) {
         return CaseResult::Fail("CreateCommittedResource failed in R09 oracle");
     }
 
@@ -778,8 +752,8 @@ inline pc_compat::test_runner::CaseResult RunP04ComputeRootBufferEpochOracle(ID3
     ComPtr<ID3D12Resource> buf1;
     ComPtr<ID3D12Resource> buf2;
     ComPtr<ID3D12Resource> tex;
-    if (!CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_NONE, buf1) ||
-        !CreateDefaultBuffer(device, kBufBytes, D3D12_RESOURCE_FLAG_NONE, buf2) ||
+    if (FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, false, buf1)) ||
+        FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, false, buf2)) ||
         !CreateDefaultTexture2D(device, 64u, 64u, tex)) {
         return CaseResult::Fail("Resource creation failed in P04 oracle");
     }

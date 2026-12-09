@@ -17,7 +17,7 @@ Invoke-BoxPcXsWithBuildTempEnv -TempDir $buildDir -Action {
 
     Push-Location -LiteralPath $buildDir
     try {
-        $clFlags = @('/nologo', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20')
+        $clFlags = @('/nologo', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', ('/I' + (Join-Path $compatRoot 'common')))
         Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments ($clFlags + @('/c', '/Fo:ffx_xbox_runtime.obj', '..\ffx_xbox_runtime.cpp'))
         Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments ($clFlags + @('/c', '/Fo:ffx_xbox_game_hook.obj', '..\ffx_xbox_game_hook.cpp'))
         Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments ($clFlags + @('/c', '/Fo:ffx_xbox_control.obj', '..\ffx_xbox_control.cpp'))

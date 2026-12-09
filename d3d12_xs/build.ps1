@@ -4,6 +4,8 @@ param(
     [switch]$Clean,
     [ValidateRange(1, 256)]
     [int]$Jobs = [Math]::Min(8, [Math]::Max(1, [Environment]::ProcessorCount -shr 1)),
+    [ValidateRange(1, 16)]
+    [int]$TestParallelism = 4,
     [Alias('DeployToBin')]
     [switch]$Deploy,
     [switch]$SkipTests,
@@ -392,7 +394,7 @@ if (-not $BuildTestsOnly -and $selectedTests.Count -gt 0) {
     if ($testsNeedDll -and -not (Test-Path -LiteralPath (Join-Path $buildDir 'd3d12_xs.dll') -PathType Leaf)) {
         throw 'Selected D3D12 tests require d3d12_xs.dll in build_ninja.'
     }
-    Invoke-BoxPcXsTests -BuildDir $buildDir -TestSpecs $selectedTests -Arguments $TestArgs -GateProfile $Gate -RequireGpu:$RequireGpu -RequireXmem:$RequireXmem -RequireSdk:$RequireSdk
+    Invoke-BoxPcXsTests -BuildDir $buildDir -TestSpecs $selectedTests -Arguments $TestArgs -GateProfile $Gate -RequireGpu:$RequireGpu -RequireXmem:$RequireXmem -RequireSdk:$RequireSdk -MaxParallelSuites $TestParallelism -MaxParallelGpuSuites ([Math]::Min(2, $TestParallelism))
 }
 if ($Deploy) {
     Copy-BoxPcXsArtifactsToBin -CompatRoot $compatRoot -BuildDir $buildDir -Artifacts @('d3d12_xs.dll') -OptionalArtifacts @('d3d12_xs.pdb') -ModuleName 'd3d12_xs'

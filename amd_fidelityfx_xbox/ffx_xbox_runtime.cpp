@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "../common/scarlett_native_unwrap.h"
+#include "../common/win32_module_pinning.h"
 #include "ffx_xbox_runtime.h"
 #include "ffx_xbox_control.h"
 #include "ffx_xbox_game_hook.h"
@@ -637,33 +638,6 @@ void ShimFfxMessageCallback(uint32_t type, const wchar_t* message)
 // Dynamic System32 Loaders (ZERO static imports on d3d12.dll / d3dcompiler_47.dll)
 // ---------------------------------------------------------------------------
 
-HRESULT LoadPinnedSystem32Module(const wchar_t* suffix, size_t suffixCharsWithNull, HMODULE& outModule) noexcept
-{
-    outModule = nullptr;
-    wchar_t path[MAX_PATH]{};
-    const UINT dirLen = ::GetSystemDirectoryW(path, MAX_PATH);
-    if (dirLen == 0u || dirLen + suffixCharsWithNull > MAX_PATH) {
-        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
-    }
-    std::memcpy(path + dirLen, suffix, suffixCharsWithNull * sizeof(wchar_t));
-    HMODULE loaded = ::LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!loaded) {
-        return HRESULT_FROM_WIN32(::GetLastError());
-    }
-    HMODULE pinned = nullptr;
-    if (!::GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(loaded),
-            &pinned)) {
-        const HRESULT hr = HRESULT_FROM_WIN32(::GetLastError());
-        ::FreeLibrary(loaded);
-        return hr;
-    }
-    ::FreeLibrary(loaded);
-    outModule = pinned;
-    return S_OK;
-}
-
 struct SystemD3DProcs {
     HRESULT status = E_FAIL;
     decltype(&D3DCompile) compile = nullptr;
@@ -676,12 +650,12 @@ const SystemD3DProcs& GetSystemD3DProcs() noexcept
         SystemD3DProcs procs{};
         HMODULE compilerMod = nullptr;
         constexpr wchar_t kCompilerSuffix[] = L"\\d3dcompiler_47.dll";
-        if (FAILED(LoadPinnedSystem32Module(kCompilerSuffix, ARRAYSIZE(kCompilerSuffix), compilerMod))) {
+        if (FAILED(pc_compat::LoadPinnedSystem32Module(kCompilerSuffix, ARRAYSIZE(kCompilerSuffix), compilerMod))) {
             return procs;
         }
         HMODULE d3d12Mod = nullptr;
         constexpr wchar_t kD3d12Suffix[] = L"\\d3d12.dll";
-        if (FAILED(LoadPinnedSystem32Module(kD3d12Suffix, ARRAYSIZE(kD3d12Suffix), d3d12Mod))) {
+        if (FAILED(pc_compat::LoadPinnedSystem32Module(kD3d12Suffix, ARRAYSIZE(kD3d12Suffix), d3d12Mod))) {
             return procs;
         }
         procs.compile = std::bit_cast<decltype(&D3DCompile)>(::GetProcAddress(compilerMod, "D3DCompile"));
@@ -1453,7 +1427,7 @@ PfnCreateDXGIFactory1 GetCreateDXGIFactory1Proc() noexcept
     static const PfnCreateDXGIFactory1 kProc = []() noexcept -> PfnCreateDXGIFactory1 {
         HMODULE dxgiMod = nullptr;
         constexpr wchar_t kDxgiSuffix[] = L"\\dxgi.dll";
-        if (FAILED(LoadPinnedSystem32Module(kDxgiSuffix, ARRAYSIZE(kDxgiSuffix), dxgiMod)) || !dxgiMod) {
+        if (FAILED(pc_compat::LoadPinnedSystem32Module(kDxgiSuffix, ARRAYSIZE(kDxgiSuffix), dxgiMod)) || !dxgiMod) {
             return nullptr;
         }
         return std::bit_cast<PfnCreateDXGIFactory1>(::GetProcAddress(dxgiMod, "CreateDXGIFactory1"));

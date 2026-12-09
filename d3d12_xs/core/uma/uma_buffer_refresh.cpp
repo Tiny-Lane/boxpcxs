@@ -1,5 +1,6 @@
 #include "uma_buffer_refresh_internal.h"
 #include "uma_sync_shared.h"
+#include "../cmdlist/cmdlist_core_internal.h"
 
 #include "../../../common/scarlett_native_unwrap.h"
 #include "../../memory/scarlett_mapped_identity.h"
@@ -56,8 +57,8 @@ HRESULT RecordInlineUmaBufferCopies(
     UINT64 stagingOffset,
     std::span<const DirtySlice> slices) noexcept
 {
-    if (!RetainTransferResourceUnique(*ctx.transferResources, nativeBuffer) ||
-        !RetainTransferResourceUnique(*ctx.transferResources, staging)) {
+    if (!cmdlist_core_detail::RetainTransferResourceDedup(*ctx.transferResources, nativeBuffer) ||
+        !cmdlist_core_detail::RetainTransferResourceDedup(*ctx.transferResources, staging)) {
         return E_OUTOFMEMORY;
     }
     if (IsWritableBufferUseTracked(nativeBuffer)) {
@@ -4619,7 +4620,7 @@ HRESULT RecordExplicitCpuBufferUpload(
         return S_FALSE;
     }
     if (registration.proxy &&
-        !RetainTransferResourceUnique(*ctx.transferResources, registration.proxy.Get())) {
+        !cmdlist_core_detail::RetainTransferResourceDedup(*ctx.transferResources, registration.proxy.Get())) {
         return E_OUTOFMEMORY;
     }
 

@@ -82,7 +82,7 @@ int RunNativeBackingRetirement()
     ScarlettTranslatedPageDirectory::Config dirConfig{};
     dirConfig.maxCopies = 8;
     dirConfig.useSharedWriteWatchJournal = false;
-    if (FAILED(directory->Initialize(device.Get(), registry, {}, nullptr, dirConfig))) {
+    if (FAILED(PageDirectoryTestAccess::Initialize(*directory, device.Get(), registry, {}, nullptr, dirConfig))) {
         CloseHandle(paused.entered);
         CloseHandle(paused.proceed);
         return 2;
@@ -418,7 +418,7 @@ int RunNativeSlotSubmissionRetirement(bool useArena = false)
     config.arenaBytes = arenaBytes;
     config.maxArenaPages = static_cast<UINT>(2 * arenaBytes / bytes);
     config.useSharedWriteWatchJournal = false;
-    if (FAILED(directory.Initialize(device.Get(), {}, {}, nullptr, config))) return 2;
+    if (FAILED(PageDirectoryTestAccess::Initialize(directory, device.Get(), {}, {}, nullptr, config))) return 2;
     const UINT64 initialInternalBytes = budget->SnapshotStats().liveInternalL1Bytes;
     if (useArena) {
         for (UINT64 addr = va[0]; addr < va[0] + 2 * arenaBytes; addr += bytes)

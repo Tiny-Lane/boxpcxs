@@ -1114,7 +1114,8 @@ try
                                 pc_compat::sync_diag::Ptr(target.get()), jobKey, attempt);
                             return target->BindPendingPromotion(attempt, [weakCompiler, key] {
                                 if (const auto worker = weakCompiler.lock()) {
-                                    (void)worker->PriorityPromote(key, true);
+                                    (void)worker->PriorityPromoteAtLeast(
+                                        key, pc_compat::translated_shader_cache::PsoCompilePriority::High);
                                     worker->BoostExecutingWorker(key, true);
                                 }
                             });
@@ -1823,12 +1824,8 @@ void ScarlettDevice::FormatComputeHashHex(bool hasHash, const std::array<unsigne
         std::memcpy(out, "none", 5u);
         return;
     }
-    static constexpr char kHex[] = "0123456789abcdef";
-    for (size_t i = 0u; i < 16u; ++i) {
-        out[i * 2u] = kHex[(hash[i] >> 4u) & 0xFu];
-        out[i * 2u + 1u] = kHex[hash[i] & 0xFu];
-    }
-    out[32] = '\0';
+    pc_compat::FormatHexLower(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(hash.data()), hash.size()), out);
 }
 
 HRESULT ScarlettDevice::RegisterComputePipelineObject(

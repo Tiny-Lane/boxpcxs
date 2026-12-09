@@ -7,6 +7,19 @@ namespace pc_compat {
 // Precise test-only access to the actual page-directory state and algorithms.
 // Production uses PrepareForDispatch / PrepareSubmissionUpload.
 struct PageDirectoryTestAccess {
+    // Eager (non-lazy) initialization for tests that map or register pages
+    // directly without a slot-memory consumer materializing the directory.
+    [[nodiscard]] static HRESULT Initialize(ScarlettTranslatedPageDirectory& directory,
+        ID3D12Device* device,
+        std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
+        std::shared_ptr<ScarlettAddressRangeTable> addressRanges = {},
+        ScarlettWriteWatchJournal* writeWatchJournal = nullptr,
+        const ScarlettTranslatedPageDirectory::Config& config = {}) noexcept
+    {
+        return directory.InstallConfig(device, std::move(resourceRegistry),
+            std::move(addressRanges), writeWatchJournal, config, /*lazy=*/false);
+    }
+
     [[nodiscard]] static bool LookupPageEntry(const ScarlettTranslatedPageDirectory& directory,
         uint64_t pageIndex, translated_shader_cache::PageDirectoryEntry& outEntry) noexcept
     {

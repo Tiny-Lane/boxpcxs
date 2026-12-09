@@ -101,7 +101,6 @@ void RecordPrimedStaticSamplersForDevice(
     std::span<const D3D12_STATIC_SAMPLER_DESC> samplers,
     std::vector<uint32_t>* outPlaces = nullptr) noexcept;
 [[nodiscard]] bool AreDeviceStaticSamplersPrimed(ID3D12Device* device) noexcept;
-[[nodiscard]] uint64_t QueryPrimedStaticSamplerOrderDigest(ID3D12Device* device) noexcept;
 
 // Content-addressed Root Signature intern cache per ID3D12Device.
 // Deduplicates identical translated root layouts across thousands of shaders,

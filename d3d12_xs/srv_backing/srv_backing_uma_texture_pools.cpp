@@ -34,13 +34,14 @@ UmaTextureShardedReadCache& UmaTextureShardedReadCache::Instance() noexcept
 
 bool UmaTextureShardedReadCache::Lookup(const UmaTextureLookupKey& key, Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
 {
-    ID3D12Resource* res = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> res;
     if (!table_.Lookup(key, res) || !res) return false;
     out = res;
     return true;
 }
 
-void UmaTextureShardedReadCache::Insert(const UmaTextureLookupKey& key, ID3D12Resource* resource) noexcept
+void UmaTextureShardedReadCache::Insert(const UmaTextureLookupKey& key,
+                                         const Microsoft::WRL::ComPtr<ID3D12Resource>& resource) noexcept
 {
     if (resource) table_.Insert(key, resource);
 }
@@ -48,7 +49,9 @@ void UmaTextureShardedReadCache::Insert(const UmaTextureLookupKey& key, ID3D12Re
 void UmaTextureShardedReadCache::EraseIfMatch(const UmaTextureLookupKey& key, ID3D12Resource* expectedResource) noexcept
 {
     if (expectedResource) {
-        table_.EraseIf(key, [expectedResource](ID3D12Resource* cur) noexcept { return cur == expectedResource; });
+        table_.EraseIf(key, [expectedResource](const Microsoft::WRL::ComPtr<ID3D12Resource>& cur) noexcept {
+            return cur.Get() == expectedResource;
+        });
     }
 }
 
@@ -2182,7 +2185,5 @@ void AppendTex1dTelemetrySummary(std::string& out) noexcept
 }
 
 } // namespace srv_backing
-
-size_t PurgeCpuUmaTextureAtVa(UINT64 titleAddr) noexcept { return srv_backing::PurgeCpuUmaTextureAtVa(titleAddr); }
 
 } // namespace pc_compat

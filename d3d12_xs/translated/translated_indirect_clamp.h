@@ -169,7 +169,9 @@ public:
             pendingGlobalUavEpoch_ = previous.pendingGlobalUavEpoch_;
         }
         ID3D12Resource* BatchJobTable() const noexcept { return batchJobTable_.Get(); }
+        // Test-only accessors (regression assertions only; production paths do not call).
         UINT BatchJobTableCapacityBytes() const noexcept { return batchJobTableCapacityBytes_; }
+        // Test-only accessors (regression assertions only; production paths do not call).
         UINT BatchJobTableUsedBytes() const noexcept { return batchJobTableCursorBytes_; }
         UINT CapacityBytes() const noexcept { return capacityBytes_; }
         UINT UsedBytes() const noexcept { return cursorBytes_; }
@@ -198,6 +200,7 @@ public:
 
         void CloseLiveBatch() noexcept;
         bool HasOpenLiveBatch() const noexcept { return liveBatch_ != nullptr && liveBatch_->open; }
+        // Test-only accessors (regression assertions only; production paths do not call).
         UINT LiveBatchJobCount() const noexcept { return HasOpenLiveBatch() ? liveBatch_->jobCount : 0u; }
         UINT LiveBatchTotalRecords() const noexcept { return HasOpenLiveBatch() ? liveBatch_->totalRecords : 0u; }
         bool IsLiveBatchGpuImmutableInputsOnly() const noexcept

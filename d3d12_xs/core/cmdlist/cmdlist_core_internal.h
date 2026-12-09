@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -468,10 +469,48 @@ struct CommonCopyBarrierContext {
     }
 };
 
-// Transfer retention and CPU readback queueing (cmdlist_side_state.cpp).
-void RetainTransferResourceDedup(
+// Transfer retention and CPU readback queueing.
+// Unified transferResources registration, defined inline here so partial-link
+// test executables that link cross_format_alias_twins.obj do not depend on
+// the cmdlist_side_state translation unit. Single-resource form: false for a
+// null resource or an allocation failure; true when already retained by the
+// full scan or newly appended. Span form retains each missing resource in
+// order and, on allocation failure, restores the initial size and returns
+// E_OUTOFMEMORY. The plural name avoids overload ambiguity with the
+// single-resource form for array arguments.
+inline bool RetainTransferResourceDedup(
     std::vector<ComPtr<ID3D12Resource>>& retained,
-    ID3D12Resource* resource) noexcept;
+    ID3D12Resource* resource) noexcept
+{
+    if (!resource) {
+        return false;
+    }
+    const size_t n = retained.size();
+    for (size_t i = n; i > 0u; --i) {
+        if (retained[i - 1u].Get() == resource) {
+            return true;
+        }
+    }
+    try {
+        retained.emplace_back(resource);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+inline HRESULT RetainTransferResourcesDedup(
+    std::vector<ComPtr<ID3D12Resource>>& retained,
+    std::span<ID3D12Resource* const> resources) noexcept
+{
+    const auto initialCount = retained.size();
+    for (auto* resource : resources) {
+        if (!RetainTransferResourceDedup(retained, resource)) {
+            retained.resize(initialCount);
+            return E_OUTOFMEMORY;
+        }
+    }
+    return S_OK;
+}
 struct BufferReadbackOptions {
     bool forceSmallDefault = false;
     bool predicatedCopy = false;

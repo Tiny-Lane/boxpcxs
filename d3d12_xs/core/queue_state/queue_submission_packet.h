@@ -6,6 +6,7 @@
 #include "../uma/uma_access_summary.h"
 
 #include <algorithm>
+#include <atomic>
 #include <utility>
 
 namespace pc_compat::d3d12_internal::queue_state_detail {
@@ -16,6 +17,10 @@ namespace pc_compat::d3d12_internal::queue_state_detail {
 // and wait/signal flags. Descriptor leases stay owned by the retained lists
 // themselves and are re-collected from them at dispatch; this packet does not
 // hold a second copy of the lease references.
+
+// NEW-Q-9: cumulative element comparisons performed by References() below.
+inline std::atomic<uint64_t> g_packetReferenceComparisons{0ull};
+
 struct QueueSubmissionPacket {
     enum class Kind : uint8_t { Exec, Signal, Wait };
     Kind kind = Kind::Exec;
@@ -28,6 +33,18 @@ struct QueueSubmissionPacket {
     // identities needed to find pending work during allocator Reset.
     std::vector<const ID3D12CommandAllocator*> allocators;
     std::vector<ComPtr<IUnknown>> recordingOwners;
+    // NEW-Q-2: per-list bound-descriptor-heap snapshot captured in the same
+    // pass as the touched-heap set, so submit-time prep consumes owner/direct
+    // collection inputs without re-walking ScarlettCommandList::boundDescriptorHeaps.
+    // Raw pointers only: the retained lists in `lists` own the heaps/owners for
+    // the packet lifetime, and submit prep revalidates the recording generation
+    // before consuming index i.
+    struct CapturedBoundHeap {
+        ID3D12DescriptorHeap* native = nullptr;
+        IUnknown* owner = nullptr;
+        bool directlyIndexed = false;
+    };
+    std::vector<std::vector<CapturedBoundHeap>> boundHeapsByList;
     SubmissionAccessEnvelope accessEnvelope;
     UINT64 frameToken = 0ull;
     UINT flags = 0u;
@@ -58,6 +75,7 @@ struct QueueSubmissionPacket {
         nativeLists.clear();
         allocators.clear();
         recordingOwners.clear();
+        boundHeapsByList.clear();
         accessEnvelope.Clear();
         fence.Reset();
         hasValueWaits = false;
@@ -77,6 +95,7 @@ struct QueueSubmissionPacket {
             nativeLists.reserve(count);
             allocators.reserve(count);
             recordingOwners.reserve(count);
+            boundHeapsByList.reserve(count);
             accessEnvelope.Clear();
             hasValueWaits = false;
             needsSyncAllMirroredHeaps = false;
@@ -101,13 +120,24 @@ struct QueueSubmissionPacket {
                 if (list->allocator) allocators.push_back(list->allocator.Get());
                 if (list->recordingOwner) recordingOwners.emplace_back(
                     reinterpret_cast<IUnknown*>(list->recordingOwner));
+                // NEW-Q-2: one bound-heap pass fills the submit-time snapshot and
+                // the touched-heap set. Snapshot capture is unconditional (owner
+                // and direct collection run at submit even under sync-all), while
+                // touched collection keeps the needsSyncAllMirroredHeaps rule:
+                // a prefix/external list clears the set and its own heaps, plus
+                // every later list's heaps, stay out of it.
+                auto& capturedBoundHeaps = boundHeapsByList.emplace_back();
+                capturedBoundHeaps.reserve(list->boundDescriptorHeaps.size());
                 if (!list->recordingPrefixes.empty() || list->externalNativeUsedInRecording) {
                     needsSyncAllMirroredHeaps = true;
                     accessEnvelope.touchedMirroredHeaps.clear();
-                } else if (!needsSyncAllMirroredHeaps) {
-                    for (const auto& retainedHeap : list->boundDescriptorHeaps) {
-                        addTouchedHeap(retainedHeap.native);
-                    }
+                }
+                for (const auto& retainedHeap : list->boundDescriptorHeaps) {
+                    capturedBoundHeaps.push_back(CapturedBoundHeap{
+                        retainedHeap.native, retainedHeap.owner.Get(), retainedHeap.directlyIndexed});
+                    addTouchedHeap(retainedHeap.native);
+                }
+                if (!needsSyncAllMirroredHeaps) {
                     const UINT activeCount = (std::min)(
                         list->activeDesktopDescriptorHeapCount,
                         static_cast<UINT>(list->activeDesktopDescriptorHeaps.size()));
@@ -132,6 +162,7 @@ struct QueueSubmissionPacket {
             nativeLists.reserve(nativeLists.size() + other.nativeLists.size());
             allocators.reserve(allocators.size() + other.allocators.size());
             recordingOwners.reserve(recordingOwners.size() + other.recordingOwners.size());
+            boundHeapsByList.reserve(boundHeapsByList.size() + other.boundHeapsByList.size());
             if (!needsSyncAllMirroredHeaps && !other.needsSyncAllMirroredHeaps) {
                 accessEnvelope.touchedMirroredHeaps.reserve(
                     accessEnvelope.touchedMirroredHeaps.size() +
@@ -153,6 +184,10 @@ struct QueueSubmissionPacket {
             recordingOwners.push_back(std::move(owner));
         }
         other.recordingOwners.clear();
+        for (auto& captured : other.boundHeapsByList) {
+            boundHeapsByList.push_back(std::move(captured));
+        }
+        other.boundHeapsByList.clear();
         hasValueWaits = hasValueWaits || other.hasValueWaits;
         if (other.needsSyncAllMirroredHeaps) {
             needsSyncAllMirroredHeaps = true;
@@ -172,10 +207,25 @@ struct QueueSubmissionPacket {
 
     bool References(const ScarlettCommandList* list) const noexcept
     {
-        return std::find(lists.begin(), lists.end(), static_cast<const void*>(list)) != lists.end() ||
-            std::any_of(recordingOwners.begin(), recordingOwners.end(), [list](const auto& owner) {
-                return owner.Get() == reinterpret_cast<const IUnknown*>(list);
-            });
+        // Count comparisons in a local first so the atomic update happens
+        // once per call, not once per element while callers hold a mutex.
+        uint64_t comparisons = 0ull;
+        for (const void* raw : lists) {
+            ++comparisons;
+            if (raw == static_cast<const void*>(list)) {
+                g_packetReferenceComparisons.fetch_add(comparisons, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        for (const auto& owner : recordingOwners) {
+            ++comparisons;
+            if (owner.Get() == reinterpret_cast<const IUnknown*>(list)) {
+                g_packetReferenceComparisons.fetch_add(comparisons, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        g_packetReferenceComparisons.fetch_add(comparisons, std::memory_order_relaxed);
+        return false;
     }
 
     bool References(const ID3D12CommandAllocator* allocator) const noexcept
@@ -193,6 +243,7 @@ protected:
         nativeLists.swap(other.nativeLists);
         allocators.swap(other.allocators);
         recordingOwners.swap(other.recordingOwners);
+        boundHeapsByList.swap(other.boundHeapsByList);
         accessEnvelope.touchedMirroredHeaps.swap(other.accessEnvelope.touchedMirroredHeaps);
         swap(frameToken, other.frameToken);
         swap(flags, other.flags);

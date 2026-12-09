@@ -648,7 +648,6 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
             texEntry.titleAddr = slotInfo.textureTitleAddr;
             texEntry.nativeDesc = slotInfo.nativeDesc;
             texEntry.isUav = slotInfo.hasUavParse;
-            texEntry.sampleCount = slotInfo.nativeDesc.SampleDesc.Count;
             // Decode the publication-time view facts encoded by
             // BuildSlotBufferAccessFromSrv/FromUav. Slots that never went
             // through those builders (deferred UMA texture placeholders)
@@ -3171,7 +3170,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             CpuMirrorToken* preReadTokenBuf = nullptr,
             UINT preReadTokenCap = 0u,
             bool* outTokensPreRead = nullptr,
-            const TableMutationStamp* initialMutStamp = nullptr) noexcept -> std::optional<HRESULT> {
+            const TableMutationStamp* initialMutStamp = nullptr,
+            bool allowPreScannedTokenCmp = false) noexcept -> std::optional<HRESULT> {
         if (outFastPreCbvCount) *outFastPreCbvCount = 0u;
         if (outTokensPreRead) *outTokensPreRead = false;
         if (!outLease || !matchedHeap->dynamicPool_ || !effectiveHalfViewRelSlots.empty() ||
@@ -3208,6 +3208,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         const bool requireViewAddr = (matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire) != nullptr);
         const size_t srcSetIdx =
             static_cast<size_t>(SplitMix64(uint64_t{index})) & (DynamicTablePool::kActiveSrcSets - 1u);
+        // Single source for the pre-scanned-span gate: candidate collection
+        // (when the caller opted in via allowPreScannedTokenCmp) and the
+        // token comparison below must agree on it exactly.
+        const bool preScannedCmpUsable = halfViewRelSlots.empty() &&
+            preScannedTokens.size() >= clampedCount &&
+            matchedHeap->mirrorXboxCpu_ && matchedHeap->cpuRanges_[0].Valid() &&
+            index < matchedHeap->cpuRanges_[0].count &&
+            clampedCount <= matchedHeap->cpuRanges_[0].count - index;
+        const bool tokenCmpBufferOk = preReadTokenBuf != nullptr && clampedCount <= preReadTokenCap;
 
         struct TokenCmpCandidate {
             ComPtr<DynamicTableLease> lease;
@@ -3265,6 +3274,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     noteMiss(3u);
                     continue;
                 }
+                // TokenCmp ways are useless without a readable token source;
+                // reject before paying the generation checks below. The
+                // no-buffer probe (reuseOnly) lands here in constant time.
+                if (way.fastReuseUsesTokenCmp &&
+                    (way.lease->activeTokenSnapshot_.size() < clampedCount ||
+                     (!tokenCmpBufferOk && !(allowPreScannedTokenCmp && preScannedCmpUsable)))) {
+                    noteMiss(2u);
+                    continue;
+                }
                 const TableMutationStamp expectedMut = (!way.fastReuseUsesTokenCmp || way.hasNonTokenSlot)
                     ? ((way.count == clampedCount)
                            ? mutBefore
@@ -3308,11 +3326,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     continue;
                 }
                 if (way.fastReuseUsesTokenCmp) {
-                    if (!preReadTokenBuf || clampedCount > preReadTokenCap ||
-                        way.lease->activeTokenSnapshot_.size() < clampedCount) {
-                        noteMiss(2u);
-                        continue;
-                    }
                     if (cmpCandCount < cmpCands.size()) {
                         if (!way.lease->TryAddRef()) { noteMiss(11u); continue; }
                         auto& c = cmpCands[cmpCandCount++];
@@ -3357,12 +3370,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             // covers the clamped span. A requested half view may have
             // materialized lazy/RAW slots after that scan, so those attempts
             // keep the fresh read below. Candidate collection above already
-            // required preReadTokenBuf capacity >= clampedCount.
-            const bool usePreScannedTokens = halfViewRelSlots.empty() &&
-                preScannedTokens.size() >= clampedCount &&
-                matchedHeap->mirrorXboxCpu_ && matchedHeap->cpuRanges_[0].Valid() &&
-                index < matchedHeap->cpuRanges_[0].count &&
-                clampedCount <= matchedHeap->cpuRanges_[0].count - index;
+            // required either a real preReadTokenBuf with capacity >= the
+            // clamped span or the opted-in pre-scanned span as read source.
+            const bool usePreScannedTokens = preScannedCmpUsable;
             // Compare directly from the caller's continuous span (coverage
             // validated above); only the fresh-read path fills preReadTokenBuf.
             // outTokensPreRead still means "snapshot ready" in both cases.
@@ -3373,7 +3383,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 snapshotTokensUsed = true;
                 cmpTokens = preScannedTokens.data();
                 tokensReady = true;
-            } else {
+            } else if (tokenCmpBufferOk) {
                 tokensReady = ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, preReadTokenBuf);
                 if (tokensReady) cmpTokens = preReadTokenBuf;
             }
@@ -3834,7 +3844,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     }
                 }
             }
-            const auto guardCurrent = [&](const DynamicTableLease& candidate) noexcept {
+            const auto guardGenerationsCurrent = [&](const DynamicTableLease& candidate) noexcept {
                 if (candidate.HasDeferredPlaceholder() || candidate.HasRetiredUmaBacking()) return false;
                 const bool candDeferred = hasDeferredUmaTex || candidate.HasDeferredUmaTex();
                 const bool candLazy = hasLazySlot || candidate.HasLazySlot();
@@ -3844,10 +3854,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 const bool defOk = !candDeferred ||
                     (deferredTexEvictEpoch_.load(std::memory_order_acquire) == texEvictEpoch &&
                      vaInvalidationEpoch_.load(std::memory_order_acquire) == invEpoch);
-                const bool shardOk = !hasPendingRaw || candidate.activePendingRawPublications_.empty() ||
-                    AreLeasePendingVaShardsCurrent(
-                        candidate, static_cast<UINT>(candidate.activePendingRawPublications_.size()));
-                return topOk && defOk && shardOk && epochsCurrent();
+                return topOk && defOk && epochsCurrent();
+            };
+            const auto guardCurrent = [&](const DynamicTableLease& candidate) noexcept {
+                return guardGenerationsCurrent(candidate) &&
+                    (!hasPendingRaw || candidate.activePendingRawPublications_.empty() ||
+                     AreLeasePendingVaShardsCurrent(
+                         candidate, static_cast<UINT>(candidate.activePendingRawPublications_.size())));
             };
             const auto pendingPublicationsCurrent = [&](const DynamicTableLease& candidate) noexcept {
                 const auto& publications = candidate.activePendingRawPublications_;
@@ -3912,6 +3925,19 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 return matchedPending == pendingRawCount;
             };
             bool triedPendingPublications = false;
+            bool recordsCurrentCached = false;
+            bool recordsCurrentValue = false;
+            uint64_t recordsCurrentEpoch = 0ull;
+            const auto recordsCurrentOnce = [&]() noexcept {
+                const uint64_t curEpoch =
+                    cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire);
+                if (recordsCurrentCached && curEpoch == recordsCurrentEpoch) return recordsCurrentValue;
+                const bool value = recordsCurrent();
+                recordsCurrentCached = true;
+                recordsCurrentValue = value;
+                recordsCurrentEpoch = curEpoch;
+                return value;
+            };
             if (existing && !guardCurrent(*existing.Get())) existing.Reset();
             for (size_t i = 0u; !existing && i < slowCandidateCount; ++i) {
                 auto& slow = slowCandidates[i];
@@ -3922,9 +3948,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
                 const auto* const registry = pending ? resourceRegistry_.get() : nullptr;
                 const uint64_t registryEpoch = registry ? registry->MutationEpoch() : 0ull;
-                if (guardCurrent(*slow.lease.Get()) && recordsCurrent() &&
+                if (guardCurrent(*slow.lease.Get()) && recordsCurrentOnce() &&
                     (!pending || ((registryEpoch & 1ull) == 0ull && pendingPublicationsCurrent(*slow.lease.Get()))) &&
-                    guardCurrent(*slow.lease.Get()) && (!registry || registry->MutationEpoch() == registryEpoch)) {
+                    guardGenerationsCurrent(*slow.lease.Get()) && (!registry || registry->MutationEpoch() == registryEpoch)) {
                     if (pending) {
                         cpuMirrorStats_.pendingSrvTableReuseHits.fetch_add(1ull, std::memory_order_relaxed);
                     } else {
@@ -4944,15 +4970,19 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             std::vector<CpuMirrorToken> overflowTokens;
             CpuMirrorToken* tokenBuf = inlineTokens.data();
             UINT tokenBufCap = static_cast<UINT>(inlineTokens.size());
-            if (clampedCount > inlineTokens.size()) {
+            // Overflow scratch is allocated only at the first fresh read
+            // that needs it; the trusted pre-scanned path never writes it.
+            const auto ensureOverflowTokenBuf = [&]() -> bool {
+                if (tokenBufCap >= clampedCount) return true;
                 try {
                     overflowTokens.resize(clampedCount);
-                    tokenBuf = overflowTokens.data();
-                    tokenBufCap = clampedCount;
                 } catch (const std::bad_alloc&) {
-                    return recordResolveFailure("small_tok_scratch_oom", E_OUTOFMEMORY);
+                    return false;
                 }
-            }
+                tokenBuf = overflowTokens.data();
+                tokenBufCap = clampedCount;
+                return true;
+            };
             bool tokensPreRead = false;
             bool fastMayUsePreScanned = false;
             // A caller-supplied stamp sampled before its token scan also
@@ -4966,11 +4996,17 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     matchedHeap->mirrorXboxCpu_ && matchedHeap->cpuRanges_[0].Valid() &&
                     index < matchedHeap->cpuRanges_[0].count &&
                     clampedCount <= matchedHeap->cpuRanges_[0].count - index;
+                // Without a usable pre-scanned span, fast reuse may need a
+                // fresh read; allocate only then. With one, the span itself
+                // is the opt-in token source and no scratch is allocated.
+                if (!fastMayUsePreScanned && !ensureOverflowTokenBuf()) {
+                    return recordResolveFailure("small_tok_scratch_oom", E_OUTOFMEMORY);
+                }
                 // Share this attempt-start stamp with fast reuse instead of
                 // sampling the same span again inside the lambda.
                 if (const auto fastHr = tryFastReuseLeaseByMutationGen(
                         &fastPreCbvs, &fastPreCbvCount, tokenBuf, tokenBufCap, &tokensPreRead,
-                        &preReadMutStamp)) {
+                        &preReadMutStamp, fastMayUsePreScanned)) {
                     return *fastHr;
                 }
             }
@@ -4993,7 +5029,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 // Same coverage and half-view gates as the Token Compare site:
                 // a half-view attempt above may have materialized slots after
                 // the caller's scan, and a short span must never satisfy a
-                // clamped table. tokenBuf capacity is >= clampedCount here.
+                // clamped table. The fresh-read branch below ensures tokenBuf
+                // capacity before writing into it.
                 if (halfViewRelSlots.empty() && preScannedTokens.size() >= clampedCount &&
                     matchedHeap->cpuRanges_[0].Valid() &&
                     index < matchedHeap->cpuRanges_[0].count &&
@@ -5001,6 +5038,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     preScannedTrustStamp = matchedHeap->SnapshotTableMutationStamp(index, clampedCount);
                     preScannedTrusted = true;
                     effectiveTokens = preScannedTokens.data();
+                } else if (!ensureOverflowTokenBuf()) {
+                    return recordResolveFailure("small_tok_scratch_oom", E_OUTOFMEMORY);
                 } else if (!ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, tokenBuf)) {
                     return recordResolveFailure("small_mirror_unreadable", E_FAIL);
                 }
@@ -5012,6 +5051,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             if (preScannedTrusted &&
                 (matchedHeap->SnapshotTableMutationStamp(index, clampedCount) != preScannedTrustStamp ||
                  (initialSnapshotStamp != nullptr && preScannedTrustStamp != *initialSnapshotStamp))) {
+                if (!ensureOverflowTokenBuf()) {
+                    return recordResolveFailure("small_tok_scratch_oom", E_OUTOFMEMORY);
+                }
                 if (!ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, tokenBuf)) {
                     return recordResolveFailure("small_mirror_unreadable", E_FAIL);
                 }

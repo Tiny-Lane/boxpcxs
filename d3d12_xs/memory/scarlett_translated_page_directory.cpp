@@ -1197,17 +1197,6 @@ HRESULT ScarlettTranslatedPageDirectory::ConfigureLazy(
         device, std::move(resourceRegistry), std::move(addressRanges), writeWatchJournal, config, true);
 }
 
-HRESULT ScarlettTranslatedPageDirectory::Initialize(
-    ID3D12Device* device,
-    std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
-    std::shared_ptr<ScarlettAddressRangeTable> addressRanges,
-    ScarlettWriteWatchJournal* writeWatchJournal,
-    const Config& config) noexcept
-{
-    return InstallConfig(
-        device, std::move(resourceRegistry), std::move(addressRanges), writeWatchJournal, config, false);
-}
-
 void ScarlettTranslatedPageDirectory::Shutdown() noexcept
 {
     if (!impl_) {

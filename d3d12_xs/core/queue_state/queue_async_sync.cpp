@@ -44,6 +44,32 @@ struct SyncTimeoutRecord {
 
 SyncTimeoutRecord g_lastSyncTimeout{};
 
+// NEW-Q-3 / NEW-Q-9 measurement counters, following the atomic counter style
+// of OrderedAsyncSubmitLane::syncFallback_. OrderedAsyncSubmitTelemetry and
+// the lane member declarations live in headers outside this change scope, so
+// these remain file-local until the snapshot wiring is integrated.
+std::atomic<uint64_t> g_orderedExecPreCaptureRejects{0ull};
+std::atomic<uint64_t> g_orderedExecPostCaptureRejects{0ull};
+std::atomic<uint64_t> g_heldExecPreCaptureRejects{0ull};
+std::atomic<uint64_t> g_orderedAdmissionMutexHoldTicks{0ull};
+
+// Single scan implementation shared by the pre-capture screen in
+// TryEnqueueExec and HasAnyListActiveLocked. Caller must hold the lane mutex.
+bool HasAnyListActive(const std::deque<OrderedAsyncOp>& ops,
+                      const queue_state_detail::QueueSubmissionPacket* inFlightPacket,
+                      void* const* candidateLists,
+                      size_t candidateCount) noexcept
+{
+    for (size_t i = 0u; i < candidateCount; ++i) {
+        const auto* list = static_cast<const ScarlettCommandList*>(candidateLists[i]);
+        if (inFlightPacket && inFlightPacket->References(list)) return true;
+        for (const auto& op : ops) {
+            if (op.References(list)) return true;
+        }
+    }
+    return false;
+}
+
 void RecordSyncTimeout(const char* site, UINT64 elapsedMs, UINT64 queuePtr, UINT64 targetPtr,
                        UINT64 arg0 = 0ull, UINT64 arg1 = 0ull, UINT64 arg2 = 0ull,
                        UINT64 arg3 = 0ull, UINT64 arg4 = 0ull, UINT64 arg5 = 0ull) noexcept
@@ -719,9 +745,16 @@ bool HeldQueueHub::TryEnqueueExecBatch(
         return it != queues_.end() && it->second &&
             (!it->second->ops.empty() || it->second->draining);
     };
+    // Sole requireHeld determination, linearized before capture under the
+    // lock. If the queue becomes unheld during capture, the enqueue block
+    // below recreates its state under the same lock and DrainQueueOwned
+    // rechecks waits in FIFO order, so no earlier held op can be overtaken.
     if (requireHeld) {
         std::lock_guard lock(mutex_);
-        if (!isHeld()) return false;
+        if (!isHeld()) {
+            g_heldExecPreCaptureRejects.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
     }
 
     std::vector<HeldQueueOp> prepared;
@@ -763,7 +796,6 @@ bool HeldQueueHub::TryEnqueueExecBatch(
     bool shouldDrain = false;
     try {
         std::lock_guard lock(mutex_);
-        if (requireHeld && !isHeld()) return false;
         auto it = queues_.find(queue);
         if (it == queues_.end()) {
             auto state = std::make_unique<HeldQueueState>();
@@ -1518,6 +1550,20 @@ bool OrderedAsyncSubmitLane::TryEnqueueExec(
             static_cast<const ScarlettCommandList*>(lists[i])));
     }
 
+    // Advisory pre-capture screen only: brief locked read, released before
+    // CaptureLists. The locked section below rechecks suspended/active and
+    // post-backpressure state as the final admission determination, so a
+    // transition after this screen passes is still caught there.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (suspendedQueues_.find(self) != suspendedQueues_.end() ||
+            HasAnyListActive(ops_, inFlightPacket_, lists, count)) {
+            g_orderedExecPreCaptureRejects.fetch_add(1ull, std::memory_order_relaxed);
+            syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
     OrderedAsyncOp op{};
     op.kind = OrderedAsyncOp::Kind::Exec;
     op.frameToken = frameToken;
@@ -1535,9 +1581,19 @@ bool OrderedAsyncSubmitLane::TryEnqueueExec(
     uint64_t backpressureWaitTicks = 0ull;
     {
         std::unique_lock<std::mutex> lock(mutex_);
+        uint64_t holdStart = QueryTicks();
+        auto accumulateHold = [&]() {
+            const uint64_t holdEnd = QueryTicks();
+            if (holdEnd > holdStart) {
+                g_orderedAdmissionMutexHoldTicks.fetch_add(holdEnd - holdStart, std::memory_order_relaxed);
+            }
+            holdStart = holdEnd;
+        };
         if (suspendedQueues_.find(self) != suspendedQueues_.end() ||
             !EnsureWorkerStartedLocked(logWorkerStarted)) {
+            accumulateHold();
             lock.unlock();
+            g_orderedExecPostCaptureRejects.fetch_add(1ull, std::memory_order_relaxed);
             syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
@@ -1545,12 +1601,15 @@ bool OrderedAsyncSubmitLane::TryEnqueueExec(
         // fall back to ordered synchronous submission. Preparation still uses
         // mutable per-list state and must not overlap another execution of it.
         if (HasAnyListActiveLocked(op.lists)) {
+            accumulateHold();
             lock.unlock();
+            g_orderedExecPostCaptureRejects.fetch_add(1ull, std::memory_order_relaxed);
             syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
         if (ops_.size() >= static_cast<size_t>(maxDepth)) {
             backpressureWaits_.fetch_add(1ull, std::memory_order_relaxed);
+            accumulateHold();
             const uint64_t waitStart = phaseProfile ? QueryTicks() : 0ull;
             while (ops_.size() >= static_cast<size_t>(maxDepth) &&
                    !IsDeviceRemovedObserved() &&
@@ -1558,6 +1617,7 @@ bool OrderedAsyncSubmitLane::TryEnqueueExec(
                    !workerFailed_) {
                 spaceCv_.wait_for(lock, std::chrono::milliseconds(250));
             }
+            holdStart = QueryTicks();
             if (phaseProfile) {
                 const uint64_t waitEnd = QueryTicks();
                 if (waitEnd > waitStart) {
@@ -1569,7 +1629,9 @@ bool OrderedAsyncSubmitLane::TryEnqueueExec(
                 workerFailed_ ||
                 suspendedQueues_.find(self) != suspendedQueues_.end() ||
                 HasAnyListActiveLocked(op.lists)) {
+                accumulateHold();
                 lock.unlock();
+                g_orderedExecPostCaptureRejects.fetch_add(1ull, std::memory_order_relaxed);
                 syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
             }
@@ -1586,6 +1648,7 @@ bool OrderedAsyncSubmitLane::TryEnqueueExec(
         } catch (...) {
             enqueued = false;
         }
+        accumulateHold();
     }
     if (logWorkerStarted) {
         pc_compat::Trace("[pc_compat] Scarlett ordered async submit worker started (maxDepth=%u)", maxDepth);
@@ -1908,14 +1971,7 @@ bool OrderedAsyncSubmitLane::HasQueueOpsLocked(const ScarlettCommandQueue* queue
 
 bool OrderedAsyncSubmitLane::HasAnyListActiveLocked(const std::vector<void*>& candidateLists) const noexcept
 {
-    for (void* raw : candidateLists) {
-        const auto* list = static_cast<const ScarlettCommandList*>(raw);
-        if (inFlightPacket_ && inFlightPacket_->References(list)) return true;
-        for (const auto& op : ops_) {
-            if (op.References(list)) return true;
-        }
-    }
-    return false;
+    return HasAnyListActive(ops_, inFlightPacket_, candidateLists.data(), candidateLists.size());
 }
 
 bool OrderedAsyncSubmitLane::EnsureWorkerStartedLocked(bool& outJustStarted) noexcept

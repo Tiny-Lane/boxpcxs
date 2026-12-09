@@ -123,7 +123,6 @@ struct TextureAccessEntry {
     UINT firstArraySlice = 0u;
     UINT arraySliceCount = 0u;
     UINT planeSlice = 0u;
-    UINT sampleCount = 0u; // nativeDesc.SampleDesc.Count at publication
 };
 
 // Stable ParseNativeUavViewBasic facts for one published UAV slot, captured

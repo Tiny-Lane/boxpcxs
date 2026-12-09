@@ -206,14 +206,17 @@ void RefreshComputeTableUmaBuffersTrampoline(
     void* context,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
-    UINT tableCount) noexcept
+    UINT tableCount,
+    const TableResourceAccessSummary* accessSummary,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* accessLease) noexcept
 {
     const auto* refreshCtx = static_cast<const UmaBufferRefreshContext*>(context);
     if (!refreshCtx) {
         return;
     }
     if (refreshCtx->resourceRegistry) {
-        RefreshComputeTableUmaBuffersSmart(*refreshCtx, descriptors, titleHandle, tableCount);
+        RefreshComputeTableUmaBuffersSmart(
+            *refreshCtx, descriptors, titleHandle, tableCount, accessSummary, accessLease);
     }
     if (g_currentFallbackUavShadowSync && descriptors) {
         g_currentFallbackUavShadowSync->CollectAndPreSync(
@@ -321,7 +324,8 @@ void ScanTableAliasAccessInto(
     UINT tableCount,
     const DescriptorTableScan* scan,
     bool scanUavs,
-    bool collectTextures,
+    bool collectSrvTextures,
+    bool collectUavTextures,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
     AliasTableAccess& access,
     AliasTableScanGap* gap,
@@ -390,7 +394,7 @@ void ScanTableAliasAccessInto(
             access.complete = false;
             if (writerGap) writerGap->Note("uav-counter-untracked", relativeSlot, kindAndGen, &view, resource);
         }
-        if (collectTextures) {
+        if (collectUavTextures) {
             if (defaultView && fetchedDesc && resDesc.Dimension >= D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
                 resDesc.Dimension <= D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
                 access.textures.push_back({ComPtr<ID3D12Resource>{resource}, 0u, 1u, 0u,
@@ -432,7 +436,7 @@ void ScanTableAliasAccessInto(
         if (!coverage.complete && gap) gap->Note("unknown-token-kind", relativeSlot, token.kindAndGen);
         if (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv ||
             kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
-            if (inspectTwins || collectTextures) {
+            if (inspectTwins || collectSrvTextures) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC view{};
                 ComPtr<ID3D12Resource> resource;
                 descriptors->InspectCpuMirrorSrv(token, view, resource);
@@ -442,12 +446,12 @@ void ScanTableAliasAccessInto(
                     if (inspectTwins && aliases.IsTrackedTwin(resource.Get())) {
                         AppendUniqueResource(access.boundTwins, resource.Get());
                     }
-                    if (collectTextures && view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+                    if (collectSrvTextures && view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
                         (resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
                         access.textures.push_back({std::move(resource),
                             view.Texture2D.MostDetailedMip, view.Texture2D.MipLevels,
                             0u, 1u, view.Texture2D.PlaneSlice, false});
-                    } else if (collectTextures && view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY &&
+                    } else if (collectSrvTextures && view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY &&
                                (resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
                         access.textures.push_back({std::move(resource),
                             view.Texture2DArray.MostDetailedMip, view.Texture2DArray.MipLevels,
@@ -563,7 +567,7 @@ void ScanTableAliasAccessInto(
         access.complete = !scan->hasNonTokenNonZero;
         access.cacheable = !scan->hasLazyToken && !scan->hasPendingRawToken &&
             !scan->hasDeferredUmaTexToken;
-        const bool needSrvInspect = (inspectTwins || collectTextures) && scan->lastAnySrvSlot != 0u;
+        const bool needSrvInspect = (inspectTwins || collectSrvTextures) && scan->lastAnySrvSlot != 0u;
         const bool needUavInspect = scanUavs && scan->lastUavSlot != 0u;
         if (needSrvInspect || needUavInspect) {
             UINT inspectLimit = 0u;
@@ -633,6 +637,23 @@ void ScanTableAliasAccessInto(
     access.cacheable = access.cacheable && access.complete;
 }
 
+void ScanTableAliasAccessInto(
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    UINT64 titleHandle,
+    UINT tableCount,
+    const DescriptorTableScan* scan,
+    bool scanUavs,
+    bool collectTextures,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    AliasTableAccess& access,
+    AliasTableScanGap* gap,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease)
+{
+    ScanTableAliasAccessInto(
+        descriptors, titleHandle, tableCount, scan, scanUavs, collectTextures, collectTextures,
+        preScannedTokens, access, gap, lease);
+}
+
 AliasTableAccess ScanTableAliasAccess(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
@@ -644,7 +665,8 @@ AliasTableAccess ScanTableAliasAccess(
 {
     AliasTableAccess access;
     ScanTableAliasAccessInto(
-        descriptors, titleHandle, tableCount, scan, scanUavs, collectTextures, preScannedTokens, access);
+        descriptors, titleHandle, tableCount, scan, scanUavs, collectTextures, collectTextures,
+        preScannedTokens, access);
     return access;
 }
 
@@ -673,7 +695,9 @@ try {
                                       : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         // One mip can be a UAV while another mip of this same texture is a
         // shader input. Transition only the subresources selected by the view.
-        cmdlist_core_detail::RetainTransferResourceDedup(list.transferResources, resource);
+        if (!cmdlist_core_detail::RetainTransferResourceDedup(list.transferResources, resource)) {
+            return E_OUTOFMEMORY;
+        }
         for (UINT slice = view.firstSlice; slice < endSlice; ++slice) {
             for (UINT mip = view.firstMip; mip < endMip; ++mip) {
                 const UINT sub = mip + slice * mips + view.plane * mips * slices;

@@ -4,6 +4,7 @@
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_vram_budget.h"
 #include "../view_reconcile/packed_hdr.h"
+#include "../core/cmdlist/cmdlist_core_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -57,30 +58,6 @@ void TransitionMixedSource(ID3D12GraphicsCommandList& list, ID3D12Resource* sour
         }
     }
     if (count != 0u) list.ResourceBarrier(count, barriers);
-}
-
-bool RetainTransferResourceUnique(
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& vec,
-    const Microsoft::WRL::ComPtr<ID3D12Resource>& res) noexcept
-{
-    ID3D12Resource* const raw = res.Get();
-    if (!raw) {
-        return true;
-    }
-    const size_t n = vec.size();
-    constexpr size_t kTailScanLimit = 128u;
-    const size_t start = (n > kTailScanLimit) ? (n - kTailScanLimit) : 0u;
-    for (size_t i = n; i > start; --i) {
-        if (vec[i - 1u].Get() == raw) {
-            return true;
-        }
-    }
-    try {
-        vec.push_back(res);
-        return true;
-    } catch (...) {
-        return false;
-    }
 }
 
 bool CopyDescsMatch(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) noexcept
@@ -798,8 +775,8 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
             // D3D12 CopyResource documents this exact 1:1 reinterpret pair:
             // every mip/slice is copied without converting the packed light bits.
             if (outTransferResources &&
-                (!RetainTransferResourceUnique(*outTransferResources, entry->sourceNative) ||
-                 !RetainTransferResourceUnique(*outTransferResources, twinHold))) {
+                (!pc_compat::d3d12_internal::cmdlist_core_detail::RetainTransferResourceDedup(*outTransferResources, entry->sourceNative.Get()) ||
+                 !pc_compat::d3d12_internal::cmdlist_core_detail::RetainTransferResourceDedup(*outTransferResources, twinHold.Get()))) {
                 continue;
             }
             if (retainExtraFn) {
@@ -849,9 +826,9 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
             }
             ID3D12Resource* const staging = stagingBuffer.Get();
             if (outTransferResources &&
-                (!RetainTransferResourceUnique(*outTransferResources, entry->sourceNative) ||
-                 !RetainTransferResourceUnique(*outTransferResources, twinHold) ||
-                 !RetainTransferResourceUnique(*outTransferResources, stagingBuffer))) {
+                (!pc_compat::d3d12_internal::cmdlist_core_detail::RetainTransferResourceDedup(*outTransferResources, entry->sourceNative.Get()) ||
+                 !pc_compat::d3d12_internal::cmdlist_core_detail::RetainTransferResourceDedup(*outTransferResources, twinHold.Get()) ||
+                 !pc_compat::d3d12_internal::cmdlist_core_detail::RetainTransferResourceDedup(*outTransferResources, stagingBuffer.Get()))) {
                 continue;
             }
             if (retainExtraFn) {

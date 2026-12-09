@@ -2064,6 +2064,9 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 std::vector<ScarlettCommandList*> guardedLists;
                 std::vector<ScarlettCommandList*> submittedLists;
                 std::vector<UINT64> submittedRecGens;
+                // NEW-Q-10: per-submitted-list placed-readback non-empty marks,
+                // parallel to submittedLists, saved during prep.
+                std::vector<uint8_t> listPlacedReadbackMarks;
                 std::vector<std::unique_lock<std::mutex>> listLocks;
                 std::vector<IUnknown*> keepAlive;
                 std::vector<IUnknown*> transientLeases;
@@ -2203,7 +2206,10 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     PushUniqueInto(transientLeases, transientDedup, transientDedupGen,
                         transientDedupUsed, transientDedupActive, ptr);
                 }
-                void RetainRecordingObjects(ScarlettCommandList& list)
+                // tempAppendPreloaded (NEW-Q-8): the provably-empty probe already
+                // appended this list's vertex/graphics/compute/side objects to
+                // tempAppend; flush them here instead of appending a second time.
+                void RetainRecordingObjects(ScarlettCommandList& list, bool tempAppendPreloaded = false)
                 {
                     if (list.recordingOwner) {
                         // Sealed segments own immutable GPU references.
@@ -2222,24 +2228,24 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     };
                     retain(list.frameMarkerUploads);
                     retain(list.transferResources);
-                    for (const auto& heap : list.boundDescriptorHeaps) PushUniqueKeepAlive(heap.owner.Get());
+                    // Bound-heap owners are registered by the prep loop's single
+                    // bound-heap pass (NEW-Q-2); matching-generation transient
+                    // leases are registered there from its single lease scan
+                    // (NEW-Q-1, after the retired-backing verdict). Separate
+                    // lightweight dynamic descriptor leases from heavy COM
+                    // resources so fence-completed leases retire immediately without
+                    // waiting behind heavy resource destruction on ReleaseWorkerLoop,
+                    // while replayable lists keep their own refs until Reset/Release.
                     retain(list.clearResources);
-                    if (list.dynamicTableLeasesGeneration == list.recordingGeneration) {
-                        // Separate lightweight dynamic descriptor leases from heavy COM
-                        // resources so fence-completed leases retire immediately without
-                        // waiting behind heavy resource destruction on ReleaseWorkerLoop,
-                        // while replayable lists keep their own refs until Reset/Release.
-                        for (const auto& lease : list.dynamicTableLeases) {
-                            PushUniqueTransientLease(lease.Get());
-                        }
-                    }
                     if (list.slotMemoryReferences) {
                         PushUniqueKeepAlive(list.slotMemoryReferences.Get());
                     }
-                    list.vertexBufferStaging.AppendSubmissionObjects(tempAppend);
-                    list.graphicsRecording.AppendSubmissionObjects(tempAppend);
-                    list.computeRecording.AppendSubmissionObjects(tempAppend);
-                    AppendRecordedSideSubmissionObjects(&list, tempAppend);
+                    if (!tempAppendPreloaded) {
+                        list.vertexBufferStaging.AppendSubmissionObjects(tempAppend);
+                        list.graphicsRecording.AppendSubmissionObjects(tempAppend);
+                        list.computeRecording.AppendSubmissionObjects(tempAppend);
+                        AppendRecordedSideSubmissionObjects(&list, tempAppend);
+                    }
                     FlushTempAppend();
                 }
                 void Reset() noexcept
@@ -2257,6 +2263,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     resetVec(guardedLists, 256u);
                     resetVec(submittedLists, 256u);
                     resetVec(submittedRecGens, 256u);
+                    resetVec(listPlacedReadbackMarks, 256u);
                     resetVec(keepAlive, 4096u);
                     resetVec(transientLeases, 2048u);
                     resetVec(tempAppend, 2048u);
@@ -2439,11 +2446,14 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
             const UINT64 retainLoopStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
             auto& submittedLists = tlExecScratch.submittedLists;
             auto& submittedRecGens = tlExecScratch.submittedRecGens;
+            auto& listPlacedReadbackMarks = tlExecScratch.listPlacedReadbackMarks;
             auto& accessEnvelope = tlExecScratch.accessEnvelope;
             submittedLists.clear();
             submittedRecGens.clear();
+            listPlacedReadbackMarks.clear();
             if (submittedLists.capacity() < count) submittedLists.reserve(count);
             if (submittedRecGens.capacity() < count) submittedRecGens.reserve(count);
+            if (listPlacedReadbackMarks.capacity() < count) listPlacedReadbackMarks.reserve(count);
             accessEnvelope.Clear();
             bool anyDescriptorList = false;
             bool needSyncAllHeaps = false;
@@ -2498,6 +2508,18 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     result = DXGI_ERROR_INVALID_CALL;
                     break;
                 }
+                // NEW-Q-1: single dynamicTableLeases scan (generation match only).
+                // Collect unique leases with their first-unresolved-UAV snapshot;
+                // the retired verdict below must complete before any registration
+                // or diagnostic side effect, so transient-lease registration and
+                // unresolved-UAV diagnostics consume this scan only after the
+                // ERROR_RETRY break and after the provably-empty skip. Duplicate
+                // lease pointers keep the former per-pass dedup semantics.
+                struct LeaseScanEntry {
+                    pc_compat::ScarlettDescriptorBridge::DynamicTableLease* table = nullptr;
+                    pc_compat::ScarlettDescriptorBridge::DynamicTableLease::UnresolvedUavPublication unresolved{};
+                };
+                std::vector<LeaseScanEntry> leaseScan;
                 bool hasRetiredUmaBacking = false;
                 if (list->dynamicTableLeasesGeneration == recGen) {
                     std::unordered_set<const void*> seenLeases;
@@ -2509,6 +2531,8 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                             hasRetiredUmaBacking = true;
                             break;
                         }
+                        leaseScan.push_back(LeaseScanEntry{
+                            table.Get(), table->FirstUnresolvedUavPublication()});
                     }
                 }
                 if (hasRetiredUmaBacking) {
@@ -2590,6 +2614,14 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     list->clearAttachments.depth.resource == nullptr &&
                     list->indirectClampScratch == nullptr &&
                     !list->bvhRaytracingActive;
+                // NEW-Q-8: probe-as-input. Graphics recording has no equivalent
+                // cheap empty predicate reachable here (its append walks retained
+                // bindings/overlays and locks overlay slots), so a failed probe
+                // keeps its appended objects in tempAppend and RetainRecordingObjects
+                // flushes them directly instead of appending a second time. A
+                // successful probe appended nothing, preserving the zero-keep-alive
+                // skip below.
+                bool tempAppendPreloaded = false;
                 if (provablyEmpty) {
                     const size_t probeBefore = tlExecScratch.tempAppend.size();
                     list->vertexBufferStaging.AppendSubmissionObjects(tlExecScratch.tempAppend);
@@ -2597,8 +2629,10 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     list->computeRecording.AppendSubmissionObjects(tlExecScratch.tempAppend);
                     AppendRecordedSideSubmissionObjects(list, tlExecScratch.tempAppend);
                     if (tlExecScratch.tempAppend.size() != probeBefore) {
+                        GetSubmissionSoundnessCounters().emptyListProbeFailures.fetch_add(
+                            1ull, std::memory_order_relaxed);
                         provablyEmpty = false;
-                        tlExecScratch.tempAppend.resize(probeBefore);
+                        tempAppendPreloaded = true;
                     }
                 }
                 if (provablyEmpty) {
@@ -2610,8 +2644,10 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
 
                 const auto listPlacedReadbacks = RecordedPlacedBufferReadbacks(list);
                 const auto listValueWrites = RecordedCmdListValueWrites(list);
-                const auto listValueWaits = RecordedCmdListValueWaits(list);
-                tlExecScratch.RetainRecordingObjects(*list);
+                // NEW-Q-10: the former listValueWaits evaluation here had no
+                // reader in this file; deleted. Packet/sync value-wait handling
+                // reads RecordedCmdListValueWaits at its own sites.
+                tlExecScratch.RetainRecordingObjects(*list, tempAppendPreloaded);
 
                 if (!anyTimestamps && list->timestamps.HasTimestamps()) {
                     anyTimestamps = true;
@@ -2621,6 +2657,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 native.push_back(packetPtr ? packetPtr->nativeLists[i] : list->desktop.Get());
                 submittedLists.push_back(list);
                 submittedRecGens.push_back(packetPtr ? packetPtr->recordingGenerations[i] : recGen);
+                listPlacedReadbackMarks.push_back(listPlacedReadbacks.empty() ? 0u : 1u);
                 decayAfter.push_back(listNeedsDecayAfter ? 1u : 0u);
                 if (anyTimestamps) {
                     timestamps.push_back(&list->timestamps);
@@ -2633,23 +2670,62 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     if (!list->recordingPrefixes.empty() || list->externalNativeUsedInRecording) {
                         needSyncAllHeaps = true;
                         accessEnvelope.touchedMirroredHeaps.clear();
-                    } else if (!packetPtr && !needSyncAllHeaps) {
-                        // No captured packet on the synchronous path: collect here the
-                        // same touched-heap set CaptureLists would have built, in the
-                        // order the lists are visited. A provably-empty list has no
-                        // bound/active heaps and no prefixes, so skipping it above
-                        // cannot change this set. Captured packets keep using the
-                        // snapshot copy after the loop.
-                        const auto addTouchedHeap = [&](ID3D12DescriptorHeap* heap) {
-                            if (heap && std::find(accessEnvelope.touchedMirroredHeaps.begin(),
-                                        accessEnvelope.touchedMirroredHeaps.end(), heap) ==
-                                    accessEnvelope.touchedMirroredHeaps.end()) {
-                                accessEnvelope.touchedMirroredHeaps.push_back(heap);
-                            }
-                        };
-                        for (const auto& retainedHeap : list->boundDescriptorHeaps) {
-                            addTouchedHeap(retainedHeap.native);
+                    }
+                    // NEW-Q-2: single bound-heap pass registers owners, collects
+                    // synchronous-path touched heaps, and collects direct heaps.
+                    // The three collections keep distinct conditions and
+                    // first-appearance order; only the traversal is merged.
+                    // Captured packets supply the per-list snapshot from
+                    // CaptureLists; packets not built by CaptureLists fall back
+                    // to the live vector. A provably-empty list has no bound or
+                    // active heaps, so skipping it above cannot change any set.
+                    // Captured packets keep using the touched snapshot copy
+                    // after the loop instead of collecting touched heaps here.
+                    const std::vector<QueueSubmissionPacket::CapturedBoundHeap>* capturedBoundHeaps =
+                        (packetPtr && packetPtr->boundHeapsByList.size() == count)
+                            ? &packetPtr->boundHeapsByList[i]
+                            : nullptr;
+                    const size_t boundHeapCount = capturedBoundHeaps
+                        ? capturedBoundHeaps->size()
+                        : list->boundDescriptorHeaps.size();
+                    const auto addTouchedHeap = [&](ID3D12DescriptorHeap* heap) {
+                        if (heap && std::find(accessEnvelope.touchedMirroredHeaps.begin(),
+                                    accessEnvelope.touchedMirroredHeaps.end(), heap) ==
+                                accessEnvelope.touchedMirroredHeaps.end()) {
+                            accessEnvelope.touchedMirroredHeaps.push_back(heap);
                         }
+                    };
+                    for (size_t boundIndex = 0u; boundIndex < boundHeapCount; ++boundIndex) {
+                        ID3D12DescriptorHeap* nativeHeap = nullptr;
+                        IUnknown* heapOwner = nullptr;
+                        bool directlyIndexed = false;
+                        if (capturedBoundHeaps) {
+                            const auto& capturedHeap = (*capturedBoundHeaps)[boundIndex];
+                            nativeHeap = capturedHeap.native;
+                            heapOwner = capturedHeap.owner;
+                            directlyIndexed = capturedHeap.directlyIndexed;
+                        } else {
+                            const auto& retainedHeap = list->boundDescriptorHeaps[boundIndex];
+                            nativeHeap = retainedHeap.native;
+                            heapOwner = retainedHeap.owner.Get();
+                            directlyIndexed = retainedHeap.directlyIndexed;
+                        }
+                        // Sealed segments retain only the list itself (RetainRecordingObjects
+                        // early return); touched/direct collection below still applies.
+                        if (!list->recordingOwner) {
+                            tlExecScratch.PushUniqueKeepAlive(heapOwner);
+                        }
+                        if (!packetPtr && !needSyncAllHeaps) {
+                            addTouchedHeap(nativeHeap);
+                        }
+                        if (list->descriptors && directlyIndexed) {
+                            const DirectDescriptorHeapBinding binding{list->descriptors.get(), nativeHeap};
+                            if (std::find(directHeaps.begin(), directHeaps.end(), binding) == directHeaps.end()) {
+                                directHeaps.push_back(binding);
+                            }
+                        }
+                    }
+                    if (!packetPtr && !needSyncAllHeaps) {
                         const UINT activeCount = (std::min)(
                             list->activeDesktopDescriptorHeapCount,
                             static_cast<UINT>(list->activeDesktopDescriptorHeaps.size()));
@@ -2684,55 +2760,59 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         physicalLayouts.push_back(layout);
                     }
                 }
-                if (list->descriptors) {
-                    for (const auto& heap : list->boundDescriptorHeaps) {
-                        if (!heap.directlyIndexed) continue;
-                        const DirectDescriptorHeapBinding binding{list->descriptors.get(), heap.native};
-                        if (std::find(directHeaps.begin(), directHeaps.end(), binding) == directHeaps.end()) {
-                            directHeaps.push_back(binding);
-                        }
+                // Direct-heap collection is part of the single bound-heap pass above (NEW-Q-2).
+                // NEW-Q-1: consume the single lease scan collected above. The
+                // retired verdict has already passed and this list was not
+                // provably empty, so registration/diagnostics may now occur.
+                // Sealed segments skip transient registration (the former
+                // RetainRecordingObjects early return) but keep diagnostics.
+                if (!list->recordingOwner) {
+                    // Separate lightweight dynamic descriptor leases from heavy COM
+                    // resources so fence-completed leases retire immediately without
+                    // waiting behind heavy resource destruction on ReleaseWorkerLoop,
+                    // while replayable lists keep their own refs until Reset/Release.
+                    for (const auto& entry : leaseScan) {
+                        tlExecScratch.PushUniqueTransientLease(
+                            reinterpret_cast<IUnknown*>(entry.table));
                     }
                 }
-                if (list->dynamicTableLeasesGeneration == recGen && !list->dynamicTableLeases.empty()) {
-                    std::unordered_set<const void*> seenLeases;
-                    for (const auto& table : list->dynamicTableLeases) {
-                        if (!table || !seenLeases.insert(table.Get()).second) continue;
-                        // C06: Never silently drop incomplete UAV scan / unresolved UAV
-                        // writer diagnostics recorded on a submitted descriptor table lease.
-                        // Check FirstUnresolvedUavPublication() strictly (HasUnresolvedSlot()
-                        // also tracks ordinary deferred/lazy SRV placeholders).
-                        const auto& unresolved = table->FirstUnresolvedUavPublication();
-                        if (unresolved.slot != UINT_MAX) {
-                            GetSubmissionSoundnessCounters().unscannedUavWritersObserved.fetch_add(
-                                1ull, std::memory_order_relaxed);
-                            sync_diag::Note(
-                                sync_diag::UnscannedUavWriter,
-                                sync_diag::Ptr(list),
-                                recGen,
-                                unresolved.slot,
-                                unresolved.tokenKindAndGen,
-                                unresolved.slotState,
+                for (const auto& entry : leaseScan) {
+                    auto* table = entry.table;
+                    // C06: Never silently drop incomplete UAV scan / unresolved UAV
+                    // writer diagnostics recorded on a submitted descriptor table lease.
+                    // Check FirstUnresolvedUavPublication() strictly (HasUnresolvedSlot()
+                    // also tracks ordinary deferred/lazy SRV placeholders).
+                    const auto& unresolved = entry.unresolved;
+                    if (unresolved.slot != UINT_MAX) {
+                        GetSubmissionSoundnessCounters().unscannedUavWritersObserved.fetch_add(
+                            1ull, std::memory_order_relaxed);
+                        sync_diag::Note(
+                            sync_diag::UnscannedUavWriter,
+                            sync_diag::Ptr(list),
+                            recGen,
+                            unresolved.slot,
+                            unresolved.tokenKindAndGen,
+                            unresolved.slotState,
+                            table->BaseIndex(),
+                            table->Count());
+                        static std::atomic<uint64_t> s_unscannedUavTrace{0ull};
+                        if (pc_compat::ShouldSampleHotTrace(s_unscannedUavTrace, true)) {
+                            pc_compat::Trace(
+                                "[pc_compat][c06_unscanned_uav_writer] list=%p recGen=%llu "
+                                "tableBase=%u tableCount=%u unresolvedSlot=%u origin=%s "
+                                "tokenKindGen=0x%08X slotState=%u",
+                                static_cast<const void*>(list),
+                                static_cast<unsigned long long>(recGen),
                                 table->BaseIndex(),
-                                table->Count());
-                            static std::atomic<uint64_t> s_unscannedUavTrace{0ull};
-                            if (pc_compat::ShouldSampleHotTrace(s_unscannedUavTrace, true)) {
-                                pc_compat::Trace(
-                                    "[pc_compat][c06_unscanned_uav_writer] list=%p recGen=%llu "
-                                    "tableBase=%u tableCount=%u unresolvedSlot=%u origin=%s "
-                                    "tokenKindGen=0x%08X slotState=%u",
-                                    static_cast<const void*>(list),
-                                    static_cast<unsigned long long>(recGen),
-                                    table->BaseIndex(),
-                                    table->Count(),
-                                    unresolved.slot,
-                                    unresolved.origin ? unresolved.origin : "unresolved-slot",
-                                    unresolved.tokenKindAndGen,
-                                    unresolved.slotState);
-                            }
+                                table->Count(),
+                                unresolved.slot,
+                                unresolved.origin ? unresolved.origin : "unresolved-slot",
+                                unresolved.tokenKindAndGen,
+                                unresolved.slotState);
                         }
-                        if (trackWritableUses) {
-                            table->AppendRetainedResources(layoutObjects);
-                        }
+                    }
+                    if (trackWritableUses) {
+                        table->AppendRetainedResources(layoutObjects);
                     }
                 }
                 if (trackWritableUses && list->recordingOwner) {
@@ -3828,7 +3908,9 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                             retain(rawArenaReadbacks.before.keepAlive);
                             retain(umaBufferUpload.keepAlive);
                             if (predicatedCopyBefore.list) {
-                                tlExecScratch.PushUniqueKeepAlive(predicatedCopyBefore.list.Get());
+                                // The list itself is in prologues/native and is
+                                // retained once by the batch; only allocator/lease
+                                // need a separate keepAlive entry.
                                 tlExecScratch.PushUniqueKeepAlive(predicatedCopyBefore.allocator.Get());
                                 tlExecScratch.PushUniqueKeepAlive(predicatedCopyBefore.lease.Get());
                             }
@@ -3855,14 +3937,14 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                                 if (hasSelectiveUavAfter) {
                                     native.push_back(selectiveUavAfter.list.Get());
                                     decayAfter.push_back(1u);
-                                    tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.list.Get());
+                                    // List already in native[]; retained once by the batch.
                                     tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.allocator.Get());
                                     tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.lease.Get());
                                 }
                                 if (hasMappedTexAfter) {
                                     native.push_back(mappedTexAfter.list.Get());
                                     decayAfter.push_back(1u);
-                                    tlExecScratch.PushUniqueKeepAlive(mappedTexAfter.list.Get());
+                                    // List already in native[]; retained once by the batch.
                                     tlExecScratch.PushUniqueKeepAlive(mappedTexAfter.allocator.Get());
                                     tlExecScratch.PushUniqueKeepAlive(mappedTexAfter.lease.Get());
                                     tlExecScratch.PushUniqueKeepAlive(mappedTexAfterKeepAlive.Get());
@@ -4037,9 +4119,18 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                             }
                         }
                         if (hasPlacedReadbacks || predicatedCopies) {
-                            for (auto* list : guardedLists) {
+                            // NEW-Q-10: per-list readback marks were saved during
+                            // prep parallel to submittedLists; do not re-evaluate
+                            // RecordedPlacedBufferReadbacks here. Provably-empty
+                            // lists are absent from submittedLists and could never
+                            // set this fence (empty readbacks and ownership).
+                            for (size_t submittedIndex = 0u;
+                                 submittedIndex < submittedLists.size() &&
+                                 submittedIndex < listPlacedReadbackMarks.size();
+                                 ++submittedIndex) {
+                                auto* list = submittedLists[submittedIndex];
                                 const auto& ownership = list->writableBufferOwnership;
-                                if (!RecordedPlacedBufferReadbacks(list).empty() ||
+                                if (listPlacedReadbackMarks[submittedIndex] != 0u ||
                                     (predicatedCopies && std::any_of(ownership.begin(), ownership.end(),
                                         [](const auto& change) { return static_cast<bool>(change.predicate); }))) {
                                     list->translatedReadbackFence = writebackPoint.fence;
@@ -4962,7 +5053,7 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 line, sizeof(line),
                 "[pc_compat][c06_p03_queue_stats] staleRbDrop=%llu"
                 "(tok=%llu nat=%llu va=%llu pfn=%llu gen=%llu prot=%llu) remapCancelW64=%llu "
-                "roGuardReconcile=%llu unscannedUavWriters=%llu emptyListsSkipped=%llu "
+                "roGuardReconcile=%llu unscannedUavWriters=%llu emptyListsSkipped=%llu emptyProbeFail=%llu "
                 "transientLeasesImmediate=%llu crossQueueFastPath=%llu directCbvFallbackFence=%llu\n",
                 static_cast<unsigned long long>(c06.readbackStaleDropped.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_c06RbDropToken.load(std::memory_order_relaxed)),
@@ -4975,6 +5066,7 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<unsigned long long>(c06.roGuardExternalProtectReconciled.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(c06.unscannedUavWritersObserved.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(c06.emptyListsSkipped.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(c06.emptyListProbeFailures.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(retire.transientLeasesRetiredImmediate.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(c06.crossQueueFastPathSkips.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(c06.directCbvFallbackFenceTracked.load(std::memory_order_relaxed))));

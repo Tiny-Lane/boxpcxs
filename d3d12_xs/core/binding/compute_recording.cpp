@@ -619,7 +619,9 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
             }
             if (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && refreshTableUmaBuffers) {
                 refreshTableUmaBuffers(
-                    refreshTableUmaBuffersContext, descriptors, stagedTables_[i].titleHandle, resolvedCount);
+                    refreshTableUmaBuffersContext, descriptors, stagedTables_[i].titleHandle, resolvedCount,
+                    pendingTableLeases[i] ? pendingTableLeases[i]->ResourceAccessSummary().get() : nullptr,
+                    pendingTableLeases[i].Get());
             }
             tableUsedDynamicLease[i] = (pendingTableLeases[i] != nullptr);
             break;

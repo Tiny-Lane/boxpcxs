@@ -31,6 +31,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -4333,25 +4334,6 @@ bool CanTransitionCommonCopyResource(
     ID3D12Resource* resource, CommandListCoreSideState* side) noexcept
 {
     return QueryHeapTransitionClassCached(resource, side) == HeapTransitionClass::Transitionable;
-}
-
-void RetainTransferResourceDedup(
-    std::vector<ComPtr<ID3D12Resource>>& retained,
-    ID3D12Resource* resource) noexcept
-{
-    if (!resource) {
-        return;
-    }
-    const size_t n = retained.size();
-    for (size_t i = n; i > 0u; --i) {
-        if (retained[i - 1u].Get() == resource) {
-            return;
-        }
-    }
-    try {
-        retained.emplace_back(resource);
-    } catch (...) {
-    }
 }
 
 std::shared_ptr<const PredicatedBufferCopyResult> PreparePredicatedBufferCopyResult(ScarlettCommandList& self) noexcept

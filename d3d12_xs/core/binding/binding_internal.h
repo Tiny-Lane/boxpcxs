@@ -58,7 +58,9 @@ void RefreshComputeTableUmaBuffersSmart(
     const UmaBufferRefreshContext& context,
     const ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
-    UINT tableCount) noexcept;
+    UINT tableCount,
+    const TableResourceAccessSummary* accessSummary = nullptr,
+    const ScarlettDescriptorBridge::DynamicTableLease* accessLease = nullptr) noexcept;
 
 bool RefreshBufferShadowSource(
     const UmaBufferRefreshContext& context, const ScarlettDescriptorBridge::UavShadowEntry& shadow,

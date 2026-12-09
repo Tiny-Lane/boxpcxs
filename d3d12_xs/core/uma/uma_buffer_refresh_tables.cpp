@@ -310,6 +310,7 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
     UINT refreshCount,
     UINT* outSyncedCount,
     const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT relativeSlotStart,
     const pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof) noexcept
 {
     if (outSyncedCount) {
@@ -333,7 +334,15 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
         return noteFallback(g_stats.summaryFbUnresolvedBufSrv);
     }
     const UINT requiredSpan = UmaTableScanLimit(refreshCount);
-    if (summary->coveredSlotCount < requiredSpan) {
+    // The summary must cover the whole requested slot range. A non-zero
+    // start addresses a later slice of the same summary (single-slot root
+    // preparation), never slot 0.
+    const UINT64 rangeEnd64 = UINT64{relativeSlotStart} + requiredSpan;
+    if (rangeEnd64 > UINT32_MAX) {
+        return noteFallback(g_stats.summaryFbRangeShort);
+    }
+    const UINT rangeEnd = static_cast<UINT>(rangeEnd64);
+    if (summary->coveredSlotCount < rangeEnd) {
         return noteFallback(g_stats.summaryFbRangeShort);
     }
     const UINT64 curRegEpoch = ctx.resourceRegistry->BufferMutationEpoch();
@@ -384,8 +393,11 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
     const UINT64 curResetEpoch = g_resetEpoch.load(std::memory_order_acquire);
     const UINT64 curForgetEpoch = g_listForgetEpoch.load(std::memory_order_acquire);
     const UINT64 curRegInstGen = tls.registryTracker.InstanceGenFor(ctx.resourceRegistry);
+    // The per-list summaryId dedup and the plan cache below are keyed for the
+    // slot-0 range only; a non-zero start must not read or populate either.
     const bool useListDedup =
-        ctx.deferSyncToSubmit && ctx.listKey != nullptr && !ctx.requireGpuReadOnlyUpload;
+        relativeSlotStart == 0u && ctx.deferSyncToSubmit && ctx.listKey != nullptr &&
+        !ctx.requireGpuReadOnlyUpload;
     ThreadLocalScratch::CmdListBindingCache::ListSlot* listSlot = nullptr;
     size_t dedupSlotIdx = 0u;
     if (useListDedup) {
@@ -464,7 +476,7 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
     size_t hitWay = ThreadLocalScratch::kSummaryPlanCacheWays;
     for (size_t w = 0u; w < ThreadLocalScratch::kSummaryPlanCacheWays; ++w) {
         const auto& cand = tls.summaryPlanCache[planSetBase + w];
-        if (cand.valid &&
+        if (relativeSlotStart == 0u && cand.valid &&
             cand.summaryId == summary->summaryId &&
             cand.coveredLimit == requiredSpan &&
             cand.resetEpoch == curResetEpoch &&
@@ -485,10 +497,13 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
         ID3D12Resource* prevRes = nullptr;
         UINT64 prevToken = 0ull;
         UINT64 prevBegin = 0ull;
+        ID3D12Resource* prevUnprojectedRes = nullptr;
+        ScarlettResourceAddressRegistry::SpanMetadata prevUnprojectedMeta{};
+        bool prevUnprojectedFound = false;
         try {
             for (const auto& entry : summary->bufferEntries) {
                 if (!HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ReadSrv) ||
-                    entry.relativeSlot >= requiredSpan ||
+                    entry.relativeSlot < relativeSlotStart || entry.relativeSlot >= rangeEnd ||
                     !entry.nativeBuffer ||
                     HasResourceAccessFlag(entry.flags, ResourceAccessFlags::GpuOwnedAliasPool)) {
                     continue;
@@ -554,14 +569,25 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
                     }
                     spanEnd = isUnbounded ? backingBytes : (spanBegin + entry.byteLength);
                 } else {
-                    ScarlettResourceAddressRegistry::SpanMetadata meta{};
-                    if (!ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(entry.nativeBuffer, meta) ||
-                        meta.baseAddress == 0ull || meta.backingBytes == 0ull) {
+                    // Most-recent unprojected query only, mirroring the token
+                    // path's per-resource slot reuse below: same buffer reuses
+                    // the stored result, a different buffer re-queries. The
+                    // projected and resolved-at-capture branches do not use it.
+                    if (entry.nativeBuffer != prevUnprojectedRes) {
+                        prevUnprojectedRes = entry.nativeBuffer;
+                        prevUnprojectedMeta = {};
+                        prevUnprojectedFound =
+                            ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(
+                                entry.nativeBuffer, prevUnprojectedMeta) &&
+                            prevUnprojectedMeta.baseAddress != 0ull &&
+                            prevUnprojectedMeta.backingBytes != 0ull;
+                    }
+                    if (!prevUnprojectedFound) {
                         continue;
                     }
-                    baseAddr = meta.baseAddress;
-                    backingBytes = meta.backingBytes;
-                    bindingToken = meta.token;
+                    baseAddr = prevUnprojectedMeta.baseAddress;
+                    backingBytes = prevUnprojectedMeta.backingBytes;
+                    bindingToken = prevUnprojectedMeta.token;
                     nativeBaseOffset = 0ull;
                     if (entry.byteOffset >= backingBytes) {
                         continue;
@@ -619,25 +645,26 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
         if (needsSpanSort && tls.tableSpans.size() > 1u) {
             static_cast<void>(CoalesceBufferSpansInPlace(tls.tableSpans, true));
         }
-        if (ThreadLocalScratch::kSummaryPlanCacheWays > 1u) {
-            std::swap(tls.summaryPlanCache[planSetBase], tls.summaryPlanCache[planSetBase + 1u]);
-        }
-        auto& dstPlan = tls.summaryPlanCache[planSetBase];
-        try {
-            dstPlan.spans = tls.tableSpans;
-            dstPlan.summaryId = summary->summaryId;
-            dstPlan.coveredLimit = requiredSpan;
-            dstPlan.resetEpoch = curResetEpoch;
-            dstPlan.registryInstanceGen = curRegInstGen;
-            dstPlan.registryEpoch = curRegEpoch;
-            dstPlan.bridgeGeneration = 0ull;
-            dstPlan.pendingHistoryEpoch = curMirrorVer.history;
-            dstPlan.hasPendingRaw = summary->hasPendingRaw;
-            dstPlan.valid = true;
-            spansToDispatch = &dstPlan.spans;
-        } catch (...) {
-            dstPlan.valid = false;
+        if (relativeSlotStart != 0u) {
             spansToDispatch = &tls.tableSpans;
+        } else {
+            if (ThreadLocalScratch::kSummaryPlanCacheWays > 1u) {
+                std::swap(tls.summaryPlanCache[planSetBase], tls.summaryPlanCache[planSetBase + 1u]);
+            }
+            auto& dstPlan = tls.summaryPlanCache[planSetBase];
+            try {
+                dstPlan.spans = tls.tableSpans;
+                dstPlan.summaryId = summary->summaryId;
+                dstPlan.coveredLimit = requiredSpan;
+                dstPlan.resetEpoch = curResetEpoch;
+                dstPlan.registryInstanceGen = curRegInstGen;
+                dstPlan.registryEpoch = curRegEpoch;
+                dstPlan.valid = true;
+                spansToDispatch = &dstPlan.spans;
+            } catch (...) {
+                dstPlan.valid = false;
+                spansToDispatch = &tls.tableSpans;
+            }
         }
     }
 
@@ -664,12 +691,8 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
         sd.listGen = ctx.listGeneration;
         sd.registryInstanceGen = curRegInstGen;
         sd.registryEpoch = curRegEpoch;
-        sd.mirrorTopologyVersion = curMirrorVer.topology;
-        sd.mirrorRecordsVersion = curMirrorVer.records;
-        sd.mirrorHistoryVersion = curMirrorVer.history;
         sd.coveredLimit = requiredSpan;
         sd.gen = listSlot->entryGen;
-        sd.hasPendingRaw = summary->hasPendingRaw;
     }
     g_stats.summaryFirstBinds.fetch_add(1ull, std::memory_order_relaxed);
     if (outSyncedCount) {
@@ -686,10 +709,11 @@ bool TryRefreshTableUmaBuffersFromSummary(
     const TableResourceAccessSummary* summary,
     UINT refreshCount,
     UINT* outSyncedCount,
-    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT relativeSlotStart) noexcept
 {
     return TryRefreshTableUmaBuffersFromSummaryImpl(ctx, descriptors, summary, refreshCount,
-        outSyncedCount, lease, nullptr);
+        outSyncedCount, lease, relativeSlotStart, nullptr);
 }
 
 // R120 overload for callers that already certified this summary in the same
@@ -708,10 +732,11 @@ bool TryRefreshTableUmaBuffersFromSummary(
     UINT refreshCount,
     UINT* outSyncedCount,
     const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
-    const pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof) noexcept
+    const pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof,
+    UINT relativeSlotStart) noexcept
 {
     return TryRefreshTableUmaBuffersFromSummaryImpl(ctx, descriptors, summary, refreshCount,
-        outSyncedCount, lease, initialMirrorProof);
+        outSyncedCount, lease, relativeSlotStart, initialMirrorProof);
 }
 
 UINT RefreshTranslatedTableUmaBuffers(
@@ -720,20 +745,11 @@ UINT RefreshTranslatedTableUmaBuffers(
     UINT64 titleHandle,
     UINT tableCount,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
-    const PreScannedTableUmaHint* preScannedHint,
-    const TableResourceAccessSummary* accessSummary,
-    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
+    const PreScannedTableUmaHint* preScannedHint) noexcept
 {
     if (!UmaBufferRefreshEnabled() || !descriptors || !ctx.resourceRegistry ||
         !descriptors->CpuCopyMirrorEnabled() || titleHandle < 0x10000ull || tableCount == 0u || ctx.isInPlace) {
         return 0u;
-    }
-    if (accessSummary != nullptr) {
-        UINT syncedCount = 0u;
-        if (TryRefreshTableUmaBuffersFromSummary(
-                ctx, descriptors, accessSummary, tableCount, &syncedCount, lease)) {
-            return syncedCount;
-        }
     }
     const UINT scanLimit = UmaTableScanLimit(tableCount);
     const bool useHint = preScannedHint != nullptr && preScannedHint->scanLimit == scanLimit &&

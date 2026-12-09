@@ -35,13 +35,9 @@ struct Record {
 
 inline std::string Hex(const Sha& digest)
 {
-    constexpr char digits[] = "0123456789abcdef";
-    std::string key(64, '0');
-    for (size_t i = 0; i < digest.size(); ++i) {
-        key[2*i] = digits[digest[i] >> 4];
-        key[2*i+1] = digits[digest[i] & 15];
-    }
-    return key;
+    char buf[65]{};
+    pc_compat::FormatHexLower(digest, buf);
+    return std::string(buf, 64u);
 }
 
 template<class F, class D, class S>

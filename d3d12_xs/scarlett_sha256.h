@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 
 namespace pc_compat {
 
@@ -140,6 +141,21 @@ inline std::array<uint8_t, 32> ComputeSha256Array(const void* data, size_t size)
     std::array<uint8_t, 32> digest{};
     ComputeSha256(data, size, digest.data());
     return digest;
+}
+
+// Writes lowercase hex for each byte followed by a null terminator at
+// out[2 * bytes.size()]. The caller must provide 2 * size + 1 chars.
+inline void FormatHexLower(std::span<const uint8_t> bytes, char* out) noexcept
+{
+    if (!out) {
+        return;
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < bytes.size(); ++i) {
+        out[i * 2u] = kHex[(bytes[i] >> 4u) & 0xFu];
+        out[i * 2u + 1u] = kHex[bytes[i] & 0xFu];
+    }
+    out[bytes.size() * 2u] = '\0';
 }
 
 } // namespace pc_compat

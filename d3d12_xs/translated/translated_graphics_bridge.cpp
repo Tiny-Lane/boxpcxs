@@ -2093,7 +2093,7 @@ struct GraphicsTemplateStore {
             return nullptr;
         }
         lastUseMs.store(cache::CurrentPsoLruClockMs(), std::memory_order_relaxed);
-        lastUseFrame3d.store(cache::CurrentPsoLruFrame3d(), std::memory_order_relaxed);
+        lastUseFrame3d.store(pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d(), std::memory_order_relaxed);
         const GraphicsTemplateKey key{device, spec.primaryEntry, spec.psEntry, spec.isMesh};
         const size_t shardIdx = GraphicsTemplateKeyHash{}(key) % kShardCount;
         auto& shard = shards[shardIdx];
@@ -2449,6 +2449,96 @@ void PublishLazyGraphicsOutcome(
     }
 }
 
+// Shared 4-phase wiring for lazy first-bind and graphics variants, modeled on
+// MakeGraphicsReplayPhases. Prepare and Publish stay at the call site because
+// they differ per path; TryLoad and the default CompileAndStore live here.
+// Differences that must not be unified are explicit hooks in
+// GraphicsMaterializeOptions:
+// - compileHook replaces the default compile entirely (variant in-flight
+//   merging, including its secondary TryLoad recheck, leader/waiter outcome
+//   flags, and whole-hook frame-budget consumption).
+// - consumeFrameBudgetFromCompileUs makes the default compile consume the
+//   reported compile time from the frame budget (direct no-compiler path).
+//   The async cold path leaves it false so it never spends a second
+//   frame-budget wait inside the worker (see MaterializeOnFirstBind).
+// - emitSyncDiag adds GfxCompileBegin/GfxCompileEnd notes (async cold path).
+// - useCapturedLibraryFallback falls back to the captured library when the
+//   executor passes no active library (async cold path only).
+// - includeCompileAndStore=false leaves Phase 3 empty (inspectOnly fast path).
+struct GraphicsMaterializeOptions {
+    LazyGraphicsPsoMaterializer::FatalHrCallback onFatalHr;
+    std::function<const char*(const PreparedGraphicsPso&)> contextTag;
+    std::function<bool(const PreparedGraphicsPso&)> screenPass;
+    std::function<HRESULT(cache::TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&)>
+        compileHook;
+    bool includeCompileAndStore = true;
+    bool consumeFrameBudgetFromCompileUs = false;
+    bool useCapturedLibraryFallback = false;
+    bool emitSyncDiag = false;
+    uint64_t diagJobKey = 0ull;
+};
+
+cache::PsoBuildPhaseCallbacks MakeGraphicsMaterializePhases(
+    std::shared_ptr<PreparedGraphicsPso> prepared,
+    ComPtr<ID3D12Device> device,
+    std::shared_ptr<cache::TranslatedPipelineLibrary> library,
+    std::function<HRESULT(cache::TranslatedPipelineLibrary*)> prepareFn,
+    std::function<void(HRESULT, ComPtr<ID3D12PipelineState>, bool, bool)> publishFn,
+    GraphicsMaterializeOptions options)
+{
+    cache::PsoBuildPhaseCallbacks phases{};
+    phases.prepare = std::move(prepareFn);
+    phases.tryLoad = [prepared, library, fallback = options.useCapturedLibraryFallback](
+                         cache::TranslatedPipelineLibrary* activeLib,
+                         ComPtr<ID3D12PipelineState>& outPso,
+                         bool& outFromDedup) -> HRESULT {
+        cache::TranslatedPipelineLibrary* effectiveLib =
+            (fallback && !activeLib) ? library.get() : activeLib;
+        return TryLoadPreparedGraphicsPso(effectiveLib, *prepared, outPso, outFromDedup);
+    };
+    if (options.compileHook) {
+        phases.compileAndStore = std::move(options.compileHook);
+    } else if (options.includeCompileAndStore) {
+        phases.compileAndStore = [prepared, deviceKeep = std::move(device),
+                                  libraryKeep = std::move(library),
+                                  onFatalHr = std::move(options.onFatalHr),
+                                  contextTag = std::move(options.contextTag),
+                                  screenPassFn = std::move(options.screenPass),
+                                  consumeBudget = options.consumeFrameBudgetFromCompileUs,
+                                  fallback = options.useCapturedLibraryFallback,
+                                  emitSyncDiag = options.emitSyncDiag,
+                                  diagJobKey = options.diagJobKey](
+                                     cache::TranslatedPipelineLibrary* activeLib,
+                                     ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+            cache::TranslatedPipelineLibrary* effectiveLib =
+                (fallback && !activeLib) ? libraryKeep.get() : activeLib;
+            const bool screenPassPriority =
+                (consumeBudget && screenPassFn) ? screenPassFn(*prepared) : false;
+            if (consumeBudget) {
+                (void)cache::RemainingFramePsoWaitBudgetUs(screenPassPriority);
+            }
+            if (emitSyncDiag) {
+                sync_diag::Note(sync_diag::GfxCompileBegin, diagJobKey, prepared->isMesh);
+            }
+            uint64_t compileUs = 0ull;
+            const HRESULT hr = CompileAndStorePreparedGraphicsPso(
+                deviceKeep.Get(), effectiveLib, *prepared, onFatalHr,
+                contextTag ? contextTag(*prepared) : "LazyTranslatedGraphicsPso", outPso,
+                (consumeBudget || emitSyncDiag) ? &compileUs : nullptr);
+            if (emitSyncDiag) {
+                sync_diag::Note(
+                    sync_diag::GfxCompileEnd, diagJobKey, static_cast<uint32_t>(hr), compileUs);
+            }
+            if (consumeBudget && compileUs > 0ull) {
+                cache::ConsumeFramePsoWaitBudgetUs(compileUs, screenPassPriority);
+            }
+            return hr;
+        };
+    }
+    phases.publish = std::move(publishFn);
+    return phases;
+}
+
 bool IsStaleGraphicsReplayReadHr(HRESULT hr) noexcept
 {
     return hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
@@ -2559,30 +2649,23 @@ struct LazyGraphicsPsoMaterializer::Impl {
             return DXGI_ERROR_UNSUPPORTED;
         }
 
-        PreparedGraphicsPso prepared{};
+        auto prepared = std::make_shared<PreparedGraphicsPso>();
         bool coalescedWait = false;
-        cache::PsoBuildPhaseCallbacks phases{};
-        phases.prepare = [&](cache::TranslatedPipelineLibrary* activeLib) -> HRESULT {
-            return PrepareGraphicsPsoFromSpec(
-                device, pack, templateStore.get(), spec,
-                baseRoot, &basePlan, targetSignature, forceRectList,
-                activeLib, prepared);
-        };
-        phases.tryLoad = [&](cache::TranslatedPipelineLibrary* activeLib,
-                             ComPtr<ID3D12PipelineState>& outPso,
-                             bool& outFromDedup) -> HRESULT {
-            return TryLoadPreparedGraphicsPso(activeLib, prepared, outPso, outFromDedup);
-        };
-        phases.compileAndStore = [&](cache::TranslatedPipelineLibrary* activeLib,
-                                     ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+        GraphicsMaterializeOptions phaseOptions{};
+        // Variant compile hook: in-flight merging (leader/waiter), secondary
+        // TryLoad recheck under leader ownership, outcome flags, and
+        // whole-hook frame-budget consumption stay here by design.
+        phaseOptions.compileHook = [&](cache::TranslatedPipelineLibrary* activeLib,
+                                       ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
             const bool screenPassPriority =
                 IsScreenPassPriorityDesc(spec->isMesh, spec->inputElements.size(), spec->desc) ||
-                IsScreenPassPriorityDesc(spec->isMesh, spec->inputElements.size(), prepared.desc);
+                IsScreenPassPriorityDesc(
+                    spec->isMesh, spec->inputElements.size(), prepared->desc);
             (void)cache::RemainingFramePsoWaitBudgetUs(screenPassPriority);
             const auto compileStart = std::chrono::steady_clock::now();
 
             InFlightVariantKey inFlightKey{
-                device, baseRoot, prepared.descFingerprint, prepared.cacheKey};
+                device, baseRoot, prepared->descFingerprint, prepared->cacheKey};
             std::shared_ptr<InFlightVariant> job;
             bool isLeader = false;
             {
@@ -2636,7 +2719,7 @@ struct LazyGraphicsPsoMaterializer::Impl {
                 // Recheck cache under leader ownership in case a concurrent builder
                 // completed between Phase 2 TryLoad and acquiring the in-flight slot.
                 bool recheckDedup = false;
-                if (TryLoadPreparedGraphicsPso(activeLib, prepared, outPso, recheckDedup) == S_OK &&
+                if (TryLoadPreparedGraphicsPso(activeLib, *prepared, outPso, recheckDedup) == S_OK &&
                     outPso) {
                     hr = S_OK;
                     if (cache::pso_internal::g_activeCompileOutcome) {
@@ -2645,11 +2728,11 @@ struct LazyGraphicsPsoMaterializer::Impl {
                     }
                 } else {
                     outPso.Reset();
-                    const char* contextTag = prepared.isRectListVariant
+                    const char* contextTag = prepared->isRectListVariant
                         ? "TranslatedGraphicsRectListPso"
                         : "TranslatedGraphicsVariantPso";
                     hr = CompileAndStorePreparedGraphicsPso(
-                        device, activeLib, prepared, onFatalHr, contextTag, outPso);
+                        device, activeLib, *prepared, onFatalHr, contextTag, outPso);
                 }
                 finalizer.resultHr = (SUCCEEDED(hr) && outPso) ? S_OK : (FAILED(hr) ? hr : E_FAIL);
                 finalizer.resultPso = outPso;
@@ -2677,24 +2760,34 @@ struct LazyGraphicsPsoMaterializer::Impl {
             }
             return S_OK;
         };
-        phases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built,
-                             bool loadedFromCache, bool loadedFromDedup) {
-            if (FAILED(hr) || !built) {
-                return;
-            }
-            const bool effectiveCacheHit = loadedFromCache || coalescedWait;
-            pack.NoteExternalGraphicsPsoResult(prepared.isMesh, true, effectiveCacheHit);
-            pack.NoteLazyMaterialized(effectiveCacheHit, loadedFromDedup);
-            if (library) {
-                library->NoteLazyMaterialized(effectiveCacheHit, loadedFromDedup);
-            }
-            outVariant = BuildMaterializedGraphicsPso(
-                prepared, std::move(built), effectiveCacheHit, loadedFromDedup);
-        };
+        cache::PsoBuildPhaseCallbacks phases = MakeGraphicsMaterializePhases(
+            prepared, ComPtr<ID3D12Device>(device), library,
+            [&](cache::TranslatedPipelineLibrary* activeLib) -> HRESULT {
+                return PrepareGraphicsPsoFromSpec(
+                    device, pack, templateStore.get(), spec,
+                    baseRoot, &basePlan, targetSignature, forceRectList,
+                    activeLib, *prepared);
+            },
+            [&](HRESULT hr, ComPtr<ID3D12PipelineState> built,
+                bool loadedFromCache, bool loadedFromDedup) {
+                if (FAILED(hr) || !built) {
+                    return;
+                }
+                const bool effectiveCacheHit = loadedFromCache || coalescedWait;
+                pack.NoteExternalGraphicsPsoResult(
+                    prepared->isMesh, true, effectiveCacheHit);
+                pack.NoteLazyMaterialized(effectiveCacheHit, loadedFromDedup);
+                if (library) {
+                    library->NoteLazyMaterialized(effectiveCacheHit, loadedFromDedup);
+                }
+                outVariant = BuildMaterializedGraphicsPso(
+                    *prepared, std::move(built), effectiveCacheHit, loadedFromDedup);
+            },
+            std::move(phaseOptions));
 
         const HRESULT execHr = cache::ExecutePsoBuildPhasesSync(
             library.get(), phases, /*inspectOnly=*/false);
-        if (prepared.templateMissing) {
+        if (prepared->templateMissing) {
             return S_FALSE;
         }
         return execHr;
@@ -2748,40 +2841,31 @@ try
 
     if (!compiler) {
         // Direct 4-phase fallback when no AsyncPsoCompiler is attached.
-        cache::PsoBuildPhaseCallbacks directPhases{};
-        directPhases.prepare = std::move(preparePhase);
-        directPhases.tryLoad = [prepared](
-                                   cache::TranslatedPipelineLibrary* activeLib,
-                                   ComPtr<ID3D12PipelineState>& outPso,
-                                   bool& outFromDedup) -> HRESULT {
-            return TryLoadPreparedGraphicsPso(activeLib, *prepared, outPso, outFromDedup);
+        GraphicsMaterializeOptions phaseOptions{};
+        phaseOptions.onFatalHr = onFatalHr;
+        phaseOptions.contextTag = [](const PreparedGraphicsPso& p) {
+            return SelectLazyGraphicsContextTag(p);
         };
-        directPhases.compileAndStore = [device, spec, prepared, onFatalHr](
-                                           cache::TranslatedPipelineLibrary* activeLib,
-                                           ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-            const bool screenPass = IsScreenPassPriorityDesc(
-                spec->isMesh, spec->inputElements.size(), prepared->desc);
-            (void)cache::RemainingFramePsoWaitBudgetUs(screenPass);
-            uint64_t compileUs = 0ull;
-            const HRESULT hr = CompileAndStorePreparedGraphicsPso(
-                device, activeLib, *prepared, onFatalHr,
-                SelectLazyGraphicsContextTag(*prepared), outPso, &compileUs);
-            if (compileUs > 0ull) {
-                cache::ConsumeFramePsoWaitBudgetUs(compileUs, screenPass);
-            }
-            return hr;
+        phaseOptions.screenPass = [spec](const PreparedGraphicsPso& p) {
+            return IsScreenPassPriorityDesc(
+                spec->isMesh, spec->inputElements.size(), p.desc);
         };
-        directPhases.publish = [prepared, &pack, library, publishCb = std::move(publish)](
-                                   HRESULT hr, ComPtr<ID3D12PipelineState> built,
-                                   bool loadedFromCache, bool loadedFromDedup) {
-            // Preserve prep-rejection contract: only publish once Phase 1 prepared a key.
-            if (prepared->cacheKey.empty()) {
-                return;
-            }
-            PublishLazyGraphicsOutcome(
-                *prepared, pack, library.get(), publishCb,
-                hr, std::move(built), loadedFromCache, loadedFromDedup);
-        };
+        phaseOptions.consumeFrameBudgetFromCompileUs = true;
+        cache::PsoBuildPhaseCallbacks directPhases = MakeGraphicsMaterializePhases(
+            prepared, ComPtr<ID3D12Device>(device), library,
+            std::move(preparePhase),
+            [prepared, &pack, library, publishCb = std::move(publish)](
+                HRESULT hr, ComPtr<ID3D12PipelineState> built,
+                bool loadedFromCache, bool loadedFromDedup) {
+                // Preserve prep-rejection contract: only publish once Phase 1 prepared a key.
+                if (prepared->cacheKey.empty()) {
+                    return;
+                }
+                PublishLazyGraphicsOutcome(
+                    *prepared, pack, library.get(), publishCb,
+                    hr, std::move(built), loadedFromCache, loadedFromDedup);
+            },
+            std::move(phaseOptions));
         return cache::ExecutePsoBuildPhasesSync(
             library.get(), directPhases, /*inspectOnly=*/false);
     }
@@ -2789,23 +2873,21 @@ try
     // Fast inline path via canonical 4-phase inspectOnly execution: prepares once
     // and checks 128-shard in-memory dedup -> disk PipelineLibrary (<1ms) so warm
     // hits publish immediately without dropping the first draw.
-    cache::PsoBuildPhaseCallbacks inspectPhases{};
-    inspectPhases.prepare = std::move(preparePhase);
-    inspectPhases.tryLoad = [prepared](
-                                cache::TranslatedPipelineLibrary* activeLib,
-                                ComPtr<ID3D12PipelineState>& outPso,
-                                bool& outFromDedup) -> HRESULT {
-        return TryLoadPreparedGraphicsPso(activeLib, *prepared, outPso, outFromDedup);
-    };
-    inspectPhases.publish = [prepared, &pack, library, &publish](
-                                HRESULT hr, ComPtr<ID3D12PipelineState> built,
-                                bool loadedFromCache, bool loadedFromDedup) {
-        if (hr == S_OK && built) {
-            PublishLazyGraphicsOutcome(
-                *prepared, pack, library.get(), publish,
-                S_OK, std::move(built), loadedFromCache, loadedFromDedup);
-        }
-    };
+    GraphicsMaterializeOptions inspectOptions{};
+    inspectOptions.includeCompileAndStore = false;
+    cache::PsoBuildPhaseCallbacks inspectPhases = MakeGraphicsMaterializePhases(
+        prepared, ComPtr<ID3D12Device>(device), library,
+        std::move(preparePhase),
+        [prepared, &pack, library, &publish](
+            HRESULT hr, ComPtr<ID3D12PipelineState> built,
+            bool loadedFromCache, bool loadedFromDedup) {
+            if (hr == S_OK && built) {
+                PublishLazyGraphicsOutcome(
+                    *prepared, pack, library.get(), publish,
+                    S_OK, std::move(built), loadedFromCache, loadedFromDedup);
+            }
+        },
+        std::move(inspectOptions));
     const HRESULT warmHr = cache::ExecutePsoBuildPhasesSync(
         library.get(), inspectPhases, /*inspectOnly=*/true);
     if (warmHr == S_OK || FAILED(warmHr)) {
@@ -2839,40 +2921,31 @@ try
     sync_diag::Note(sync_diag::GfxQueue, jobKey, spec->isMesh, isHighPriority,
         prepared->tmpl->primaryDxil.size(), prepared->tmpl->psDxil.size(), waitTimeoutMs);
 
-    ComPtr<ID3D12Device> deviceKeep(device);
     const cache::PackCache* packPtr = &pack;
-    cache::PsoBuildPhaseCallbacks phases{};
     // Phase 1 already completed inline above; keep phases.prepare empty so
-    // Prepare timing is never double-counted.
-    phases.tryLoad = [prepared, library](
-                         cache::TranslatedPipelineLibrary* activeLib,
-                         ComPtr<ID3D12PipelineState>& outPso,
-                         bool& outFromDedup) -> HRESULT {
-        return TryLoadPreparedGraphicsPso(
-            activeLib ? activeLib : library.get(), *prepared, outPso, outFromDedup);
+    // Prepare timing is never double-counted. consumeFrameBudgetFromCompileUs
+    // stays false: the worker must not spend a second frame-budget wait.
+    GraphicsMaterializeOptions asyncOptions{};
+    asyncOptions.onFatalHr = onFatalHr;
+    asyncOptions.contextTag = [](const PreparedGraphicsPso& p) {
+        return SelectLazyGraphicsContextTag(p);
     };
-    phases.compileAndStore = [deviceKeep, prepared, library, onFatalHr, jobKey](
-                                 cache::TranslatedPipelineLibrary* activeLib,
-                                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-        cache::TranslatedPipelineLibrary* effectiveLib =
-            activeLib ? activeLib : library.get();
-        sync_diag::Note(sync_diag::GfxCompileBegin, jobKey, prepared->isMesh);
-        uint64_t compileUs = 0ull;
-        const HRESULT hr = CompileAndStorePreparedGraphicsPso(
-            deviceKeep.Get(), effectiveLib, *prepared,
-            onFatalHr, SelectLazyGraphicsContextTag(*prepared), outPso, &compileUs);
-        sync_diag::Note(sync_diag::GfxCompileEnd, jobKey, static_cast<uint32_t>(hr), compileUs);
-        return hr;
-    };
-    phases.publish = [prepared, packPtr, library, publishCb = std::move(publish), jobKey](
-                         HRESULT hr, ComPtr<ID3D12PipelineState> built,
-                         bool loadedFromCache, bool loadedFromDedup) {
-        sync_diag::Note(sync_diag::GfxPublish, jobKey, static_cast<uint32_t>(hr),
-            static_cast<bool>(built));
-        PublishLazyGraphicsOutcome(
-            *prepared, *packPtr, library.get(), publishCb,
-            hr, std::move(built), loadedFromCache, loadedFromDedup);
-    };
+    asyncOptions.useCapturedLibraryFallback = true;
+    asyncOptions.emitSyncDiag = true;
+    asyncOptions.diagJobKey = jobKey;
+    cache::PsoBuildPhaseCallbacks phases = MakeGraphicsMaterializePhases(
+        prepared, ComPtr<ID3D12Device>(device), library,
+        /*prepareFn=*/{},
+        [prepared, packPtr, library, publishCb = std::move(publish), jobKey](
+            HRESULT hr, ComPtr<ID3D12PipelineState> built,
+            bool loadedFromCache, bool loadedFromDedup) {
+            sync_diag::Note(sync_diag::GfxPublish, jobKey, static_cast<uint32_t>(hr),
+                static_cast<bool>(built));
+            PublishLazyGraphicsOutcome(
+                *prepared, *packPtr, library.get(), publishCb,
+                hr, std::move(built), loadedFromCache, loadedFromDedup);
+        },
+        std::move(asyncOptions));
 
     cache::PsoBuildExecutionOptions execOpts{};
     execOpts.priority = isHighPriority
@@ -3589,7 +3662,7 @@ void LazyGraphicsPsoMaterializer::TrimIdleTemplateCache(uint64_t nowMs, bool for
         impl_->templateStore->TrimIfIdle(
             nowMs,
             cache::ColdPsoLruIdleThresholdMs(),
-            cache::CurrentPsoLruFrame3d(),
+            pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d(),
             cache::ColdTemplateIdleThresholdFrames(),
             force);
     }

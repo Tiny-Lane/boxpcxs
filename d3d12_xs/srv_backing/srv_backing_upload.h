@@ -643,6 +643,7 @@ struct UmaBufferSlabPoolStats {
     uint64_t sparseHwFallback = 0ull;
     uint64_t sparseDeferredUnmapsPending = 0ull;
     uint64_t sparseImmediateRemapWaits = 0ull;
+    uint64_t sparseCopyFenceQueries = 0ull;
 };
 
 UINT64 TrimUmaBufferSlabPoolForOwner(

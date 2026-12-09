@@ -60,55 +60,70 @@ public:
     {
         const size_t h = NonZeroHash(key);
         auto& shard = shards_[h & (kShardCount - 1u)];
-        SharedSrwLockGuard guard(shard.lock);
-        if (shard.count == 0u || shard.slots.empty()) {
-            return false;
-        }
-        const size_t mask = shard.slots.size() - 1u;
-        size_t idx = (h >> 6u) & mask;
-        for (;;) {
-            const auto& slot = shard.slots[idx];
-            if (slot.hash == 0u) {
+        // Copy under the shared lock, assign outside it: assigning to `out`
+        // may release the caller's previous value, whose destructor must not
+        // run (and potentially re-enter this shard) while the lock is held.
+        Value copy{};
+        {
+            SharedSrwLockGuard guard(shard.lock);
+            if (shard.count == 0u || shard.slots.empty()) {
                 return false;
             }
-            if (slot.hash == h && slot.key == key) {
-                out = slot.value;
-                return true;
+            const size_t mask = shard.slots.size() - 1u;
+            size_t idx = (h >> 6u) & mask;
+            for (;;) {
+                const auto& slot = shard.slots[idx];
+                if (slot.hash == 0u) {
+                    return false;
+                }
+                if (slot.hash == h && slot.key == key) {
+                    copy = slot.value;
+                    break;
+                }
+                idx = (idx + 1u) & mask;
             }
-            idx = (idx + 1u) & mask;
         }
+        out = std::move(copy);
+        return true;
     }
 
     void Insert(const Key& key, const Value& value) noexcept
     {
         const size_t h = NonZeroHash(key);
         auto& shard = shards_[h & (kShardCount - 1u)];
-        ExclusiveSrwLockGuard guard(shard.lock);
-        try {
-            if (shard.slots.empty()) {
-                shard.slots.resize(16u);
-            } else if ((shard.count + 1u) * 10u >= shard.slots.size() * 6u) {
-                RehashShardLocked(shard, shard.slots.size() * 2u);
-            }
-            const size_t mask = shard.slots.size() - 1u;
-            size_t idx = (h >> 6u) & mask;
-            for (;;) {
-                auto& slot = shard.slots[idx];
-                if (slot.hash == 0u) {
-                    slot.hash = h;
-                    slot.key = key;
-                    slot.value = value;
-                    ++shard.count;
-                    return;
+        // A replaced value is destroyed after the shard lock is released:
+        // releasing a ComPtr under the lock can run the resource destructor,
+        // whose sidecar hook re-enters this same shard.
+        Value displaced{};
+        {
+            ExclusiveSrwLockGuard guard(shard.lock);
+            try {
+                if (shard.slots.empty()) {
+                    shard.slots.resize(16u);
+                } else if ((shard.count + 1u) * 10u >= shard.slots.size() * 6u) {
+                    RehashShardLocked(shard, shard.slots.size() * 2u);
                 }
-                if (slot.hash == h && slot.key == key) {
-                    slot.value = value;
-                    return;
+                const size_t mask = shard.slots.size() - 1u;
+                size_t idx = (h >> 6u) & mask;
+                for (;;) {
+                    auto& slot = shard.slots[idx];
+                    if (slot.hash == 0u) {
+                        slot.hash = h;
+                        slot.key = key;
+                        slot.value = value;
+                        ++shard.count;
+                        return;
+                    }
+                    if (slot.hash == h && slot.key == key) {
+                        displaced = std::move(slot.value);
+                        slot.value = value;
+                        return;
+                    }
+                    idx = (idx + 1u) & mask;
                 }
-                idx = (idx + 1u) & mask;
+            } catch (...) {
+                g_umaSidecarAttachFailures.fetch_add(1u, std::memory_order_relaxed);
             }
-        } catch (...) {
-            g_umaSidecarAttachFailures.fetch_add(1u, std::memory_order_relaxed);
         }
     }
 
@@ -117,24 +132,29 @@ public:
     {
         const size_t h = NonZeroHash(key);
         auto& shard = shards_[h & (kShardCount - 1u)];
-        ExclusiveSrwLockGuard guard(shard.lock);
-        if (shard.count == 0u || shard.slots.empty()) {
-            return;
-        }
-        const size_t mask = shard.slots.size() - 1u;
-        size_t idx = (h >> 6u) & mask;
-        for (;;) {
-            const auto& slot = shard.slots[idx];
-            if (slot.hash == 0u) {
+        // Erased value is destroyed after the shard lock is released (see
+        // Insert): its destructor may re-enter this shard via the sidecar hook.
+        Value erased{};
+        {
+            ExclusiveSrwLockGuard guard(shard.lock);
+            if (shard.count == 0u || shard.slots.empty()) {
                 return;
             }
-            if (slot.hash == h && slot.key == key) {
-                if (pred(slot.value)) {
-                    BackwardShiftEraseLocked(shard, idx, mask);
+            const size_t mask = shard.slots.size() - 1u;
+            size_t idx = (h >> 6u) & mask;
+            for (;;) {
+                const auto& slot = shard.slots[idx];
+                if (slot.hash == 0u) {
+                    return;
                 }
-                return;
+                if (slot.hash == h && slot.key == key) {
+                    if (pred(slot.value)) {
+                        erased = BackwardShiftEraseLocked(shard, idx, mask);
+                    }
+                    return;
+                }
+                idx = (idx + 1u) & mask;
             }
-            idx = (idx + 1u) & mask;
         }
     }
 
@@ -143,19 +163,30 @@ public:
     {
         size_t erased = 0u;
         for (auto& shard : shards_) {
-            ExclusiveSrwLockGuard guard(shard.lock);
-            if (shard.count == 0u || shard.slots.empty()) {
-                continue;
-            }
-            const size_t mask = shard.slots.size() - 1u;
-            for (size_t i = 0u; i < shard.slots.size();) {
-                const auto& slot = shard.slots[i];
-                if (slot.hash != 0u && pred(slot.key)) {
-                    BackwardShiftEraseLocked(shard, i, mask);
-                    ++erased;
-                    continue;
+            // Erase one entry per lock acquisition so each erased value is
+            // destroyed after its shard lock is released (see EraseIf).
+            for (;;) {
+                Value erasedValue{};
+                bool found = false;
+                {
+                    ExclusiveSrwLockGuard guard(shard.lock);
+                    if (shard.count == 0u || shard.slots.empty()) {
+                        break;
+                    }
+                    const size_t mask = shard.slots.size() - 1u;
+                    for (size_t i = 0u; i < shard.slots.size(); ++i) {
+                        const auto& slot = shard.slots[i];
+                        if (slot.hash != 0u && pred(slot.key)) {
+                            erasedValue = BackwardShiftEraseLocked(shard, i, mask);
+                            found = true;
+                            break;
+                        }
+                    }
                 }
-                ++i;
+                if (!found) {
+                    break;
+                }
+                ++erased;
             }
         }
         return erased;
@@ -187,8 +218,11 @@ private:
         return h ? h : 1u;
     }
 
-    static void BackwardShiftEraseLocked(Shard& shard, size_t hole, size_t mask) noexcept
+    // Removes the entry at `hole` and returns its value; the caller destroys
+    // the returned value after releasing the shard lock.
+    static Value BackwardShiftEraseLocked(Shard& shard, size_t hole, size_t mask) noexcept
     {
+        Value erasedValue = std::move(shard.slots[hole].value);
         size_t cur = (hole + 1u) & mask;
         while (shard.slots[cur].hash != 0u) {
             const size_t home = (shard.slots[cur].hash >> 6u) & mask;
@@ -204,6 +238,7 @@ private:
         }
         shard.slots[hole] = Slot{};
         --shard.count;
+        return erasedValue;
     }
 
     static void RehashShardLocked(Shard& shard, size_t newCap)
@@ -226,9 +261,9 @@ private:
     std::array<Shard, kShardCount> shards_;
 };
 
-// 64-way SRWLOCK-sharded flat open-addressed read cache mirroring umaTextures_ without
-// holding strong COM references. Evictions erase under shard exclusive lock before
-// dropping the resource; Clear()/destructor clean up via UmaTextureSidecarHook.
+// 64-way SRWLOCK-sharded flat open-addressed read cache mirroring umaTextures_.
+// Entries hold strong COM references so Lookup copies the ComPtr (AddRef) under the
+// shard SRWLOCK; evictions erase under shard exclusive lock before dropping other refs.
 class UmaTextureShardedReadCache final {
 public:
     static constexpr size_t kShardCount = 64u;
@@ -237,13 +272,14 @@ public:
 
     bool Lookup(const UmaTextureLookupKey& key,
                 Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
-    void Insert(const UmaTextureLookupKey& key, ID3D12Resource* resource) noexcept;
+    void Insert(const UmaTextureLookupKey& key,
+                const Microsoft::WRL::ComPtr<ID3D12Resource>& resource) noexcept;
     void EraseIfMatch(const UmaTextureLookupKey& key, ID3D12Resource* expectedResource) noexcept;
     size_t EraseByAddress(const void* owner, UINT64 addr) noexcept;
 
 private:
     UmaTextureShardedReadCache() noexcept = default;
-    ShardedOpenAddressedTable<UmaTextureLookupKey, ID3D12Resource*, UmaTextureLookupKeyHash, kShardCount> table_;
+    ShardedOpenAddressedTable<UmaTextureLookupKey, Microsoft::WRL::ComPtr<ID3D12Resource>, UmaTextureLookupKeyHash, kShardCount> table_;
 };
 
 // 64-way SRWLOCK-sharded flat open-addressed read cache mirroring umaTexturesByNative_
@@ -671,8 +707,8 @@ private:
     std::atomic<ULONG> refs_{1u};
 };
 
-// Attached via SetPrivateDataInterface to every cached UMA texture so Clear() or
-// resolver destruction automatically removes its non-owning entry from UmaTextureShardedReadCache.
+// Attached via SetPrivateDataInterface to every cached UMA texture so that when the
+// resource is destroyed it removes its entry from UmaTextureShardedReadCache.
 class UmaTextureSidecarHook final : public PrivateDataIUnknownBase<UmaTextureSidecarHook> {
 public:
     UmaTextureSidecarHook(const UmaTextureLookupKey& key, UINT64 ownerEpoch, ID3D12Resource* res) noexcept;
@@ -1185,8 +1221,6 @@ bool HashResidentMipRange128(
 void AppendTex1dTelemetrySummary(std::string& out) noexcept;
 
 } // namespace srv_backing
-
-size_t PurgeCpuUmaTextureAtVa(UINT64 titleAddr) noexcept;
 
 } // namespace pc_compat
 #endif

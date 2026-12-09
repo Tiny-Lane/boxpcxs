@@ -383,19 +383,6 @@ private:
 void NotifyPresentFrameEnd() noexcept;
 [[nodiscard]] uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority = false) noexcept;
 void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority = false) noexcept;
-// Scope a graphics demand wait in the same wall-clock ledger as compiler waits.
-class GraphicsPsoWaitSlice {
-public:
-    GraphicsPsoWaitSlice(bool screenPassPriority, uint64_t maxUs) noexcept;
-    ~GraphicsPsoWaitSlice();
-    GraphicsPsoWaitSlice(const GraphicsPsoWaitSlice&) = delete;
-    GraphicsPsoWaitSlice& operator=(const GraphicsPsoWaitSlice&) = delete;
-    [[nodiscard]] uint64_t GrantedUs() const noexcept { return grantedUs_; }
-private:
-    bool screenPassPriority_;
-    uint64_t grantedUs_;
-};
-
 // Three-tier scheduling priority for AsyncPsoCompiler workers:
 // High (screen passes & urgent sync waits) > Normal (on-demand draws/dispatches)
 // > BackgroundPrewarm (boot/UI background pre-warming).
@@ -483,14 +470,12 @@ public:
     // for a Phase-2 cache recheck followed by Phase 3 CompileAndStore.
     HRESULT SubmitPhased(std::wstring key, PsoBuildPhaseCallbacks phases,
                          const PsoBuildExecutionOptions& options = {}) noexcept;
-    [[nodiscard]] bool PriorityPromote(const std::wstring& key, bool highPriority) noexcept;
     [[nodiscard]] bool PriorityPromoteAtLeast(
         const std::wstring& key, PsoCompilePriority minPriority) noexcept;
     void BoostExecutingWorker(const std::wstring& key, bool boostUp) noexcept;
     void SetMenuPrewarmBoost(bool active) noexcept;
     [[nodiscard]] bool IsMenuPrewarmBoostActive() const noexcept;
     [[nodiscard]] PsoWorkerPoolTelemetry WorkerPoolTelemetry() const noexcept;
-    [[nodiscard]] bool IsSlowThrottleActive() const noexcept;
 
     // Drains accepted work and forces a save. Call from outside callbacks.
     // Complete all racing SubmitPhased calls before destroying the compiler.
@@ -584,12 +569,14 @@ HRESULT CompileAndStorePreparedComputePso(
     uint64_t* outCompileUs = nullptr,
     bool* outStoredToLibrary = nullptr) noexcept;
 
-// Unified single-entry compute PSO materializer shared by runtime, host prewarm,
-// and offline precompile_shaders so cache keys, static-sampler rules, timing
-// stats, and library store paths never diverge.
+// Synchronous single-entry compute PSO materializer. Its only production
+// caller is the lazy handle's inline warm-cache inspect fast path
+// (inspectOnly=true) in Resolve(); async lazy materialization and the
+// blob-warm feeder share the scheduler's compute phase factory directly
+// instead of routing through this wrapper. Host prewarm and offline paths
+// do not call this entry, so no three-way sharing is claimed here.
 struct UnifiedComputeBuildOptions {
     bool inspectOnly = false;
-    bool driverWarmOnly = false;
     bool allowStaticSamplerDiskCache = true;
     bool recordSlowHistory = true;
 };
@@ -696,10 +683,6 @@ private:
 // hot-path PSO LRU stamping without per-draw GetTickCount64 syscalls.
 void AdvancePsoLruClockMs(uint64_t nowMs) noexcept;
 [[nodiscard]] uint64_t CurrentPsoLruClockMs() noexcept;
-void ObservePsoLruFrame3d(uint64_t scene3dFrame) noexcept;
-pc_compat::scarlett_pipeline::PsoLruFrame3dProvider SetPsoLruFrame3dProvider(
-    pc_compat::scarlett_pipeline::PsoLruFrame3dProvider provider) noexcept;
-[[nodiscard]] uint64_t CurrentPsoLruFrame3d() noexcept;
 
 // Runtime policy toggles for cold graphics ID3D12PipelineState LRU eviction.
 [[nodiscard]] bool ColdPsoLruEvictionEnabled() noexcept;

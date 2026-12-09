@@ -1137,30 +1137,36 @@ void RefreshComputeTableUmaBuffersSmart(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
-    UINT tableCount) noexcept
+    UINT tableCount,
+    const TableResourceAccessSummary* accessSummary,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* accessLease) noexcept
 {
     if (!ctx.resourceRegistry || !descriptors || !descriptors->CpuCopyMirrorEnabled() ||
         ctx.isInPlace || titleHandle < 0x10000ull || tableCount == 0u) {
         return;
     }
-    // Trimming a bounded table's trailing empty entries cannot change which
-    // SRVs are visited. Let the refresh path read it once and use its memo,
-    // which also tracks writes, remaps, and storage notifications.
-    if (tableCount <= kMaxTableScanSlots) {
-        (void)RefreshTranslatedTableUmaBuffers(ctx, descriptors, titleHandle, tableCount);
-        return;
-    }
+    // Every table size enters the summary branch through
+    // RefreshScannedTableUmaBuffers below, which keeps its existing
+    // completeness checks and falls back to the token path when the
+    // summary/lease pair is missing or incomplete. Trimming trailing
+    // empty entries cannot change which SRVs are visited.
     UINT effectiveScan = tableCount;
     std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kMaxTableScanSlots> scanPrefix;
     const auto scan = cmdlist_binding_detail::ScanDescriptorTableTokens(
         titleHandle, tableCount, false, scanPrefix);
     if (scan.valid && !scan.hasNonTokenNonZero) {
         if (scan.lastSrvOrLazySrvSlot == 0u) {
-            return;
-        }
-        effectiveScan = scan.populatedEnd;
-        if (effectiveScan == 0u) {
-            return;
+            // Without a summary the token scan already proves there is
+            // nothing to refresh. With one, fall through so the summary
+            // branch inside RefreshScannedTableUmaBuffers decides.
+            if (accessSummary == nullptr) {
+                return;
+            }
+        } else {
+            effectiveScan = scan.populatedEnd;
+            if (effectiveScan == 0u && accessSummary == nullptr) {
+                return;
+            }
         }
     }
     const auto preScanned = scan.valid
@@ -1168,7 +1174,7 @@ void RefreshComputeTableUmaBuffersSmart(
               scanPrefix.data(), scan.prefixTokenCount)
         : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
     (void)cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
-        ctx, descriptors, titleHandle, effectiveScan, &scan, preScanned);
+        ctx, descriptors, titleHandle, effectiveScan, &scan, preScanned, accessSummary, accessLease);
 }
 
 } // namespace pc_compat::d3d12_internal::binding_detail

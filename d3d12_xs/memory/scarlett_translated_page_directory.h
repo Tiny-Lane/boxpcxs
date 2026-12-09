@@ -318,13 +318,6 @@ public:
     ScarlettTranslatedPageDirectory(const ScarlettTranslatedPageDirectory&) = delete;
     ScarlettTranslatedPageDirectory& operator=(const ScarlettTranslatedPageDirectory&) = delete;
 
-    HRESULT Initialize(
-        ID3D12Device* device,
-        std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
-        std::shared_ptr<ScarlettAddressRangeTable> addressRanges = {},
-        ScarlettWriteWatchJournal* writeWatchJournal = nullptr,
-        const Config& config = {}) noexcept;
-
     // Defer GPU directory and fault buffer allocations until the first active
     // slot-memory consumer (RegisterHeapRun / PrepareBvhBuildCompletion) runs.
     HRESULT ConfigureLazy(

@@ -622,7 +622,9 @@ public:
         void* context,
         const ScarlettDescriptorBridge* descriptors,
         UINT64 titleHandle,
-        UINT tableCount) noexcept;
+        UINT tableCount,
+        const d3d12_internal::TableResourceAccessSummary* accessSummary,
+        const ScarlettDescriptorBridge::DynamicTableLease* accessLease) noexcept;
     DispatchReport TryRecordNativeDispatch(
         std::vector<Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>>& recordingLeases,
         ID3D12GraphicsCommandList* desktop,

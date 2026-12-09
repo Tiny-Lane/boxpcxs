@@ -1477,6 +1477,7 @@ public:
         stats.dynamicCopiedBytes = dynamicCopiedBytes_.load(std::memory_order_relaxed);
         stats.sparseXmemReclaimed = xmemReclaimed_.load(std::memory_order_relaxed);
         stats.sparseMutatedRetired = mutatedRetired_.load(std::memory_order_relaxed);
+        stats.sparseCopyFenceQueries = copyFenceCompletedValueQueries_.load(std::memory_order_relaxed);
 
         ID3D12Device* dev = nullptr;
         {
@@ -1656,7 +1657,14 @@ public:
         const ULONGLONG nowMs = NowMs();
         ID3D12Device* const dev = ownerDevice_.load(std::memory_order_acquire);
         const auto copyQueue = dev ? pc_compat::memory::SparseCopyQueueRegistry::Instance().Find(dev) : nullptr;
-        const UINT64 completedCopyFence = copyQueue ? copyQueue->CompletedFence() : UINT64_MAX;
+        // NEW-RES-10: count GetCompletedValue queries issued by this path
+        // (CompletedFence queries the copy fence once). No existing counter
+        // covers it, so it follows the other atomic pool counters below.
+        UINT64 completedCopyFence = UINT64_MAX;
+        if (copyQueue) {
+            copyFenceCompletedValueQueries_.fetch_add(1ull, std::memory_order_relaxed);
+            completedCopyFence = copyQueue->CompletedFence();
+        }
 
         // 1. Drain matured restingPieces_ and collect unpin work + arena snapshots.
         struct XmemProbeItem {
@@ -2001,9 +2009,16 @@ private:
             const bool fenceReady = (rp.retireCopyFence == 0ull || completedCopyFence >= rp.retireCopyFence);
             const bool descReady =
                 (!purgeGateActive || rp.requiredPurgeSeq == 0ull || ackedPurge >= rp.requiredPurgeSeq);
-            const bool consumerReady =
-                (!rp.retireConsumerFences ||
-                 pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerFences));
+            // NEW-RES-10 cheap prefilter: readiness is a conjunction of the
+            // four conditions below, so a copy fence that is incomplete makes
+            // the piece immature regardless of the rest. Skip the
+            // consumer-fence driver queries in that case; the verdict is
+            // unchanged because fenceReady gates the conjunction anyway.
+            bool consumerReady = true;
+            if (fenceReady && rp.retireConsumerFences) {
+                consumerReady =
+                    pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerFences);
+            }
             // Registration gave the decoder a use before the piece became
             // withdrawable. That use can only move downstream to a pending copy
             // or a native slot. This is the last reference iff all are finished.
@@ -3827,6 +3842,7 @@ private:
         promotedPages_.store(0ull, std::memory_order_relaxed);
         xmemReclaimed_.store(0ull, std::memory_order_relaxed);
         mutatedRetired_.store(0ull, std::memory_order_relaxed);
+        copyFenceCompletedValueQueries_.store(0ull, std::memory_order_relaxed);
         staticCopiedBytes_.store(0ull, std::memory_order_relaxed);
         dynamicCopiedBytes_.store(0ull, std::memory_order_relaxed);
         lastSeenXmemGen_.store(0ull, std::memory_order_relaxed);
@@ -3912,6 +3928,7 @@ private:
     std::atomic<uint64_t> promotedPages_{0ull};
     std::atomic<uint64_t> xmemReclaimed_{0ull};
     std::atomic<uint64_t> mutatedRetired_{0ull};
+    std::atomic<uint64_t> copyFenceCompletedValueQueries_{0ull};
     std::atomic<uint64_t> staticCopiedBytes_{0ull};
     std::atomic<uint64_t> dynamicCopiedBytes_{0ull};
     std::atomic<BufferSlabClockMsFn> clockMsFn_{nullptr};

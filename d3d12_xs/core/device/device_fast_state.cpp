@@ -915,12 +915,7 @@ void DestroyDeviceFastState(const ScarlettDevice* self) noexcept
 
 void FormatSha256HexLower(const uint8_t digest[32], char (&out)[65]) noexcept
 {
-    static constexpr char kHex[] = "0123456789abcdef";
-    for (size_t i = 0u; i < 32u; ++i) {
-        out[i * 2u] = kHex[(digest[i] >> 4u) & 0xFu];
-        out[i * 2u + 1u] = kHex[digest[i] & 0xFu];
-    }
-    out[64] = '\0';
+    pc_compat::FormatHexLower(std::span<const uint8_t>(digest, 32u), out);
 }
 
 bool TryReclaimVramOnOom(ScarlettDevice* self) noexcept
@@ -1451,6 +1446,19 @@ bool EnsureHeapRegisteredWithPageDirectory(
     if (!dir || !descriptors || !visibleHeap) {
         return false;
     }
+    // Fast-cache hit retained as the lock-free path: registration publishes
+    // the heap into the 16-slot cache before RegisterHeapRun returns, so a
+    // heap registered within capacity never repeats the mapping-table
+    // lookup below. A miss is not an allocation decision; the authoritative
+    // lookup runs inside the registration mutex so concurrent first
+    // registration of the same heap leases exactly one dynamic run. The
+    // page-directory mutex is not held across AllocateReservedHeapRun,
+    // whose pressure-drain retry may wait on queue fences.
+    if (dir->IsHeapRegisteredFast(visibleHeap)) {
+        return true;
+    }
+    static std::mutex heapRegistrationMutex;
+    const std::lock_guard lock(heapRegistrationMutex);
     if (dir->IsHeapRegisteredFast(visibleHeap)) {
         return true;
     }
@@ -1468,11 +1476,7 @@ bool EnsureHeapRegisteredWithPageDirectory(
     if (FAILED(allocHr)) {
         return false;
     }
-    const HRESULT regHr = dir->RegisterHeapRun(alloc);
-    if (SUCCEEDED(regHr) || regHr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
-        return true;
-    }
-    return false;
+    return SUCCEEDED(dir->RegisterHeapRun(alloc));
 }
 
 } // namespace pc_compat::d3d12_internal

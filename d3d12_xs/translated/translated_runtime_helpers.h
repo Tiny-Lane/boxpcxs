@@ -8,6 +8,7 @@
 #endif
 
 #include "../../common/pc_compat_hash.h"
+#include "../../common/win32_module_pinning.h"
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -39,36 +40,6 @@ namespace pc_compat::translated_detail {
     return s_dynamicConfig;
 }
 
-[[nodiscard]] inline HRESULT LoadPinnedSystem32Module(
-    const wchar_t* suffix,
-    size_t suffixCharsWithNull,
-    HMODULE& outModule) noexcept
-{
-    outModule = nullptr;
-    wchar_t path[MAX_PATH]{};
-    const UINT dirLen = GetSystemDirectoryW(path, MAX_PATH);
-    if (dirLen == 0u || dirLen + suffixCharsWithNull > MAX_PATH) {
-        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
-    }
-    std::memcpy(path + dirLen, suffix, suffixCharsWithNull * sizeof(wchar_t));
-    HMODULE loaded = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!loaded) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-    HMODULE pinned = nullptr;
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(loaded),
-            &pinned)) {
-        const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
-        FreeLibrary(loaded);
-        return hr;
-    }
-    FreeLibrary(loaded);
-    outModule = pinned;
-    return S_OK;
-}
-
 struct SystemCompilerProc {
     HRESULT status = E_FAIL;
     decltype(&D3DCompile) compile = nullptr;
@@ -80,7 +51,7 @@ struct SystemCompilerProc {
         SystemCompilerProc proc{};
         constexpr wchar_t kSuffix[] = L"\\d3dcompiler_47.dll";
         HMODULE mod = nullptr;
-        proc.status = LoadPinnedSystem32Module(kSuffix, std::size(kSuffix), mod);
+        proc.status = pc_compat::LoadPinnedSystem32Module(kSuffix, std::size(kSuffix), mod);
         if (FAILED(proc.status)) {
             return proc;
         }
@@ -103,7 +74,7 @@ struct SystemD3D12SerializeProc {
         SystemD3D12SerializeProc proc{};
         constexpr wchar_t kSuffix[] = L"\\d3d12.dll";
         HMODULE mod = nullptr;
-        proc.status = LoadPinnedSystem32Module(kSuffix, std::size(kSuffix), mod);
+        proc.status = pc_compat::LoadPinnedSystem32Module(kSuffix, std::size(kSuffix), mod);
         if (FAILED(proc.status)) {
             return proc;
         }

@@ -214,7 +214,7 @@ UINT RefreshScannedTableUmaBuffers(
     PreScannedTableUmaHint hint{};
     const bool hasHint = BuildOptTableUmaHint(scan, refreshCount, preScannedTokens, hint);
     return RefreshTranslatedTableUmaBuffers(
-        context, descriptors, titleHandle, refreshCount, preScannedTokens, hasHint ? &hint : nullptr, nullptr, nullptr);
+        context, descriptors, titleHandle, refreshCount, preScannedTokens, hasHint ? &hint : nullptr);
 }
 
 UINT ComputeTableUmaBufferRefreshCount(

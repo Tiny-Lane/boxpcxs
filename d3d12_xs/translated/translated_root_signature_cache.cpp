@@ -90,7 +90,6 @@ bool EqualLuid(const LUID& a, const LUID& b) noexcept
 struct PrimedSamplerTable {
     LUID adapterLuid{};
     std::map<StaticSamplerWords, uint32_t> placeByWords;
-    uint64_t orderDigest = 0ull;
 };
 
 struct StaticSamplerOrderRegistry {
@@ -452,14 +451,9 @@ try
     }
     PrimedSamplerTable table{};
     table.adapterLuid = device->GetAdapterLuid();
-    uint64_t digest = detail::kFnv1a64OffsetBasis;
-    static constexpr char kDomain[] = "PCPL-PRIMED-SAMPLERS-V1";
-    digest = detail::Fnv1a64Update(digest, kDomain, sizeof(kDomain) - 1u);
     for (size_t i = 0u; i < orderedWords.size(); ++i) {
         table.placeByWords.emplace(orderedWords[i], static_cast<uint32_t>(i));
-        digest = detail::Fnv1a64Update(digest, orderedWords[i].data(), sizeof(StaticSamplerWords));
     }
-    table.orderDigest = digest;
     auto& reg = GlobalStaticSamplerRegistry();
     const std::unique_lock lock(reg.mutex);
     reg.byDevice.insert_or_assign(device, std::move(table));
@@ -524,21 +518,6 @@ bool AreDeviceStaticSamplersPrimed(ID3D12Device* device) noexcept
     const std::shared_lock lock(reg.mutex);
     const auto it = reg.byDevice.find(device);
     return it != reg.byDevice.end() && EqualLuid(it->second.adapterLuid, luid);
-}
-
-uint64_t QueryPrimedStaticSamplerOrderDigest(ID3D12Device* device) noexcept
-{
-    if (!device) {
-        return 0ull;
-    }
-    const LUID luid = device->GetAdapterLuid();
-    auto& reg = GlobalStaticSamplerRegistry();
-    const std::shared_lock lock(reg.mutex);
-    const auto it = reg.byDevice.find(device);
-    if (it == reg.byDevice.end() || !EqualLuid(it->second.adapterLuid, luid)) {
-        return 0ull;
-    }
-    return it->second.orderDigest;
 }
 
 HRESULT InternTranslatedRootSignature(

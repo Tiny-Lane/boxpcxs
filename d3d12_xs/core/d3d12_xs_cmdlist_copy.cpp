@@ -72,28 +72,6 @@ bool HotDebugTraceEnabled() noexcept;
 
 namespace {
 
-HRESULT RetainCopyResources(std::vector<ComPtr<ID3D12Resource>>& retained,
-                            std::span<ID3D12Resource* const> resources) noexcept
-{
-    const auto initialCount = retained.size();
-    try {
-        for (auto* resource : resources) {
-            const auto count = retained.size();
-            auto index = count;
-            while (index > 0u && retained[index - 1u].Get() != resource) {
-                --index;
-            }
-            if (index == 0u) {
-                retained.emplace_back(resource);
-            }
-        }
-    } catch (...) {
-        retained.resize(initialCount);
-        return E_OUTOFMEMORY;
-    }
-    return S_OK;
-}
-
 struct TrackedCopyBarrierContext : cmdlist_core_detail::CommonCopyBarrierContext {
     ScarlettCommandList& owner;
     CommandListTextureStates::StateRequest textures[2]{};
@@ -133,7 +111,7 @@ struct TrackedCopyBarrierContext : cmdlist_core_detail::CommonCopyBarrierContext
             for (UINT i = 0u; i < self->textureCount; ++i) {
                 barrierResources[self->count + i] = self->textures[i].resource;
             }
-            const HRESULT retainHr = RetainCopyResources(self->owner.transferResources,
+            const HRESULT retainHr = cmdlist_core_detail::RetainTransferResourcesDedup(self->owner.transferResources,
                 std::span(barrierResources).first(self->count + self->textureCount));
             if (FAILED(retainHr)) return retainHr;
 
@@ -260,7 +238,7 @@ bool StageIntraSubresourceTextureCopy(
 
     // Keep both resources alive even if recording stops after the first copy.
     ID3D12Resource* const copyResources[]{resource, tmpTex.Get()};
-    outHr = RetainCopyResources(self->transferResources, copyResources);
+    outHr = cmdlist_core_detail::RetainTransferResourcesDedup(self->transferResources, copyResources);
     if (FAILED(outHr)) {
         return false;
     }
@@ -655,7 +633,7 @@ HRESULT RecordBufferMediatedTextureRegionCopy(
     if (!tmpBuf) return E_OUTOFMEMORY;
 
     ID3D12Resource* const retainArr[3] = {dstNative, srcNative, tmpBuf.Get()};
-    const HRESULT retainHr = RetainCopyResources(self->transferResources, retainArr);
+    const HRESULT retainHr = cmdlist_core_detail::RetainTransferResourcesDedup(self->transferResources, retainArr);
     if (FAILED(retainHr)) return retainHr;
 
     if (side) {
@@ -1447,7 +1425,7 @@ HRESULT ScarlettCommandList::RecordBufferCopy(
                             selfHr = E_OUTOFMEMORY;
                         } else {
                             ID3D12Resource* const copies[]{dstNat, tmpBuf.Get()};
-                            selfHr = RetainCopyResources(self->transferResources, copies);
+                            selfHr = cmdlist_core_detail::RetainTransferResourcesDedup(self->transferResources, copies);
                         }
                     }
                     if (SUCCEEDED(selfHr)) {
@@ -1643,11 +1621,13 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
     }
     HRESULT hr = DXGI_ERROR_INVALID_CALL;
     if (!self->closed) {
+        bool resolvedViaRegion = false;
         if (useResolveRegion && self->desktop) {
             ComPtr<ID3D12GraphicsCommandList1> list1;
             if (SUCCEEDED(self->desktop.As(&list1)) && list1) {
+                resolvedViaRegion = true;
                 ID3D12Resource* const resolveResources[]{dstNative, srcNative};
-                hr = RetainCopyResources(self->transferResources, resolveResources);
+                hr = cmdlist_core_detail::RetainTransferResourcesDedup(self->transferResources, resolveResources);
                 if (SUCCEEDED(hr)) {
                     hr = TrackedCopyBarrierContext::PreSync(self->desktop.Get(), srcNative, true, &barrierCtx);
                 }
@@ -1657,14 +1637,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
                         srcNative, sourceSubresource, &resolveSrcRect,
                         resolvedFormat, D3D12_RESOLVE_MODE_AVERAGE);
                 }
-            } else {
-                hr = pc_compat::native_transfer::Recorder(
-                         *self->desktop.Get(), self->transferResources,
-                          barrierCtx.HasWork() ? &TrackedCopyBarrierContext::PreSync : nullptr,
-                         barrierCtx.HasWork() ? &barrierCtx : nullptr, self->cachedDesktopDevice.Get())
-                         .ResolveSubresource(dest, destSubresource, source, sourceSubresource, resolvedFormat);
             }
-        } else {
+        }
+        if (!resolvedViaRegion) {
             hr = pc_compat::native_transfer::Recorder(
                      *self->desktop.Get(), self->transferResources,
                       barrierCtx.HasWork() ? &TrackedCopyBarrierContext::PreSync : nullptr,

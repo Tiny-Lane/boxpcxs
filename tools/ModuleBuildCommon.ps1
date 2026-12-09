@@ -358,7 +358,9 @@ function Invoke-BoxPcXsTests {
         [string]$GateProfile = 'default',
         [switch]$RequireGpu,
         [switch]$RequireXmem,
-        [switch]$RequireSdk
+        [switch]$RequireSdk,
+        [ValidateRange(1, 16)][int]$MaxParallelSuites = 1,
+        [ValidateRange(1, 16)][int]$MaxParallelGpuSuites = 1
     )
 
     $resolvedSpecs = [System.Collections.Generic.List[hashtable]]::new()
@@ -395,10 +397,75 @@ function Invoke-BoxPcXsTests {
     $totalBlocked = 0
     $totalMandatorySkip = 0
     $structuredSuites = 0
+    $parallelTempDir = $null
+    $parallelLaunched = @{}
+    $useParallelSuites = ($MaxParallelSuites -gt 1 -and -not $isDiscoveryOnly -and $resolvedSpecs.Count -gt 1)
 
     Push-Location -LiteralPath $BuildDir
     try {
-        foreach ($spec in $resolvedSpecs) {
+        if ($useParallelSuites) {
+            $parallelTempDir = Join-Path ([IO.Path]::GetTempPath()) ("boxpcxs-suite-tests-" + [Guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $parallelTempDir | Out-Null
+            $launchItems = [System.Collections.Generic.List[object]]::new()
+            for ($launchIndex = 0; $launchIndex -lt $resolvedSpecs.Count; $launchIndex++) {
+                $launchSpec = $resolvedSpecs[$launchIndex]
+                $launchEffectiveArgs = [System.Collections.Generic.List[string]]::new()
+                foreach ($a in $callerArgs) { $launchEffectiveArgs.Add([string]$a) }
+                $launchStructured = ($launchSpec.ContainsKey('StructuredRunner') -and [bool]$launchSpec['StructuredRunner'])
+                $launchRequires = @(if ($launchSpec.ContainsKey('Requires') -and $null -ne $launchSpec['Requires']) { $launchSpec['Requires'] })
+                if ($launchStructured) {
+                    $hasCallerArgs = ($callerArgs.Count -gt 0)
+                    $addFlag = { param([string]$flag) if ($launchEffectiveArgs -notcontains $flag) { $launchEffectiveArgs.Add($flag) } }
+                    if ($GateProfile -eq 'strict') {
+                        & $addFlag '--require'
+                    } else {
+                        if ($GateProfile -eq 'quick' -and -not $hasCallerArgs) { $launchEffectiveArgs.Add('--group'); $launchEffectiveArgs.Add('quick') }
+                        if ($RequireGpu -or (($GateProfile -in @('default', 'quick', 'gpu', 'full')) -and -not $hasCallerArgs -and ('gpu' -in $launchRequires))) { & $addFlag '--require-gpu' }
+                        if ($RequireXmem -or (($GateProfile -eq 'full') -and -not $hasCallerArgs -and ('xmem' -in $launchRequires))) { & $addFlag '--require-xmem' }
+                        if ($RequireSdk -or (-not $hasCallerArgs -and ('sdk' -in $launchRequires))) { & $addFlag '--require-sdk' }
+                    }
+                }
+                $launchArgArray = @($launchEffectiveArgs.ToArray())
+                $argString = (($launchArgArray | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
+                $launchItems.Add(@{
+                    Index          = $launchIndex
+                    ExePath        = Join-Path $BuildDir ([string]$launchSpec['Exe'])
+                    ArgString      = $argString
+                    IsGpu          = ('gpu' -in $launchRequires)
+                    IsXmem         = ('xmem' -in $launchRequires)
+                    LinkDllInputs  = ($launchSpec.ContainsKey('LinkDllInputs') -and [bool]$launchSpec['LinkDllInputs'])
+                })
+            }
+            $orderedItems = @($launchItems | Sort-Object @{ Expression = { if ($_.IsGpu -and $_.IsXmem) { 0 } elseif ($_.IsGpu) { 1 } else { 2 } } }, @{ Expression = { if ($_.LinkDllInputs) { 0 } else { 1 } } }, Index)
+            $pendingItems = [System.Collections.Generic.Queue[object]]::new()
+            foreach ($launchItem in $orderedItems) { $pendingItems.Enqueue($launchItem) }
+            $runningItems = [System.Collections.Generic.List[object]]::new()
+            $suiteWorkDir = (Resolve-Path -LiteralPath $BuildDir).Path
+            while ($pendingItems.Count -gt 0 -or $runningItems.Count -gt 0) {
+                while ($pendingItems.Count -gt 0 -and $runningItems.Count -lt $MaxParallelSuites) {
+                    $nextItem = $pendingItems.Peek()
+                    if ($nextItem.IsGpu) {
+                        $runningGpu = @($runningItems | Where-Object { $_.Item.IsGpu }).Count
+                        if ($runningGpu -ge $MaxParallelGpuSuites) { break }
+                    }
+                    [void]$pendingItems.Dequeue()
+                    $outFile = Join-Path $parallelTempDir ("suite{0}.out.log" -f $nextItem.Index)
+                    $errFile = Join-Path $parallelTempDir ("suite{0}.err.log" -f $nextItem.Index)
+                    $suiteProcess = Start-Process -FilePath $nextItem.ExePath -ArgumentList $nextItem.ArgString -WorkingDirectory $suiteWorkDir -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru -NoNewWindow
+                    $suiteEntry = @{ Item = $nextItem; Process = $suiteProcess; OutFile = $outFile; ErrFile = $errFile }
+                    $parallelLaunched[$nextItem.Index] = $suiteEntry
+                    $runningItems.Add($suiteEntry)
+                }
+                if ($runningItems.Count -eq 0) { break }
+                Start-Sleep -Milliseconds 200
+                for ($runningIndex = $runningItems.Count - 1; $runningIndex -ge 0; $runningIndex--) {
+                    $runningItems[$runningIndex].Process.Refresh()
+                    if ($runningItems[$runningIndex].Process.HasExited) { $runningItems.RemoveAt($runningIndex) }
+                }
+            }
+        }
+        for ($suiteIndex = 0; $suiteIndex -lt $resolvedSpecs.Count; $suiteIndex++) {
+            $spec = $resolvedSpecs[$suiteIndex]
             $exeRel = [string]$spec['Exe']
             $structured = ($spec.ContainsKey('StructuredRunner') -and [bool]$spec['StructuredRunner'])
             $requires = @(if ($spec.ContainsKey('Requires') -and $null -ne $spec['Requires']) { $spec['Requires'] })
@@ -442,13 +509,25 @@ function Invoke-BoxPcXsTests {
             $exitCode = 0
             try {
                 $ErrorActionPreference = 'Continue'
-                $argArray = @($effectiveArgs.ToArray())
-                & $exePath @argArray 2>&1 | ForEach-Object {
-                    $lineText = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ }
-                    $capturedLines.Add($lineText)
-                    Write-Host $lineText
+                if ($useParallelSuites -and $parallelLaunched.ContainsKey($suiteIndex)) {
+                    $launchedSuite = $parallelLaunched[$suiteIndex]
+                    $launchedSuite.Process.WaitForExit()
+                    $exitCode = $launchedSuite.Process.ExitCode
+                    foreach ($captureFile in @($launchedSuite.OutFile, $launchedSuite.ErrFile)) {
+                        if (Test-Path -LiteralPath $captureFile) {
+                            foreach ($lineText in @(Get-Content -LiteralPath $captureFile)) { $capturedLines.Add([string]$lineText) }
+                        }
+                    }
+                    if ($capturedLines.Count -gt 0) { Write-Host ($capturedLines -join "`n") }
+                } else {
+                    $argArray = @($effectiveArgs.ToArray())
+                    & $exePath @argArray 2>&1 | ForEach-Object {
+                        $lineText = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.ToString() } else { [string]$_ }
+                        $capturedLines.Add($lineText)
+                        Write-Host $lineText
+                    }
+                    $exitCode = $LASTEXITCODE
                 }
-                $exitCode = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $prevEap
             }
@@ -546,6 +625,9 @@ function Invoke-BoxPcXsTests {
             $totalMandatorySkip += $summary['MandatorySkip']
         }
     } finally {
+        if ($parallelTempDir -and (Test-Path -LiteralPath $parallelTempDir)) {
+            Remove-Item -LiteralPath $parallelTempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
         Pop-Location
     }
 

@@ -13,6 +13,7 @@
 #include "../../memory/scarlett_writable_buffer_tiles.h"
 #include "../../memory/scarlett_writable_buffer_use.h"
 #include "../../srv_backing/srv_backing_xcrdapi_notify.h"
+#include "../../uma_upload/uma_auxiliary_queue_wait.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
 #include <algorithm>
@@ -2256,27 +2257,6 @@ ThreadLocalScratch* PeekTlsScratch() noexcept
     return TlsScratchStorage().get();
 }
 
-bool RetainTransferResourceUnique(
-    std::vector<ComPtr<ID3D12Resource>>& transferResources,
-    ID3D12Resource* resource) noexcept
-{
-    if (!resource) {
-        return false;
-    }
-    const size_t n = transferResources.size();
-    for (size_t i = n; i > 0u; --i) {
-        if (transferResources[i - 1u].Get() == resource) {
-            return true;
-        }
-    }
-    try {
-        transferResources.emplace_back(resource);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
 bool AppendListDeferredGpuWriteRanges(
     const void* listKey,
     UINT64 listIdentity,
@@ -4498,7 +4478,13 @@ public:
             activeFenceCount_.load(std::memory_order_acquire) == 0u) {
             return S_OK;
         }
-        std::vector<std::pair<ComPtr<ID3D12Fence>, UINT64>> waits;
+        struct CrossQueueWait {
+            ComPtr<ID3D12Fence> fence;
+            UINT64 value = 0ull;
+            ID3D12Device* device = nullptr;
+            ID3D12CommandQueue* producerQueue = nullptr;
+        };
+        std::vector<CrossQueueWait> waits;
         std::vector<ComPtr<ID3D12Fence>> retiredFences;
         {
             std::lock_guard<std::mutex> lock(fenceMutex_);
@@ -4512,7 +4498,8 @@ public:
                 }
                 if (entry.device == desktopDevice && entry.queue != submitQueue && entry.fence) {
                     try {
-                        waits.emplace_back(entry.fence, entry.value);
+                        waits.push_back(CrossQueueWait{entry.fence, entry.value,
+                            entry.device, entry.queue});
                     } catch (...) {
                         return E_OUTOFMEMORY;
                     }
@@ -4521,9 +4508,18 @@ public:
             }
             activeFenceCount_.store(static_cast<uint32_t>(lastSubmits_.size()), std::memory_order_release);
         }
+        // Dispatch through the registry: it deduplicates by
+        // (consumerQueue, producerFence) high-water target, so repeated
+        // WaitCrossQueue calls with an unchanged NoteSubmitted value do not
+        // re-enqueue the same GPU wait, while a higher value re-issues.
+        // The wait is mandatory ordering here, so a device mismatch fails
+        // closed instead of returning the registry's optional S_FALSE skip.
+        auto& waitRegistry = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
         HRESULT hr = S_OK;
-        for (const auto& [fence, value] : waits) {
-            const HRESULT waitHr = submitQueue->Wait(fence.Get(), value);
+        for (const auto& wait : waits) {
+            const HRESULT waitHr = waitRegistry.QueueGpuWaitOnce(
+                submitQueue, wait.fence.Get(), wait.value, wait.device,
+                wait.producerQueue, /*strictDeviceMismatch=*/true);
             if (FAILED(waitHr) && SUCCEEDED(hr)) {
                 hr = waitHr;
             }

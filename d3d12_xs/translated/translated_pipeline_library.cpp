@@ -2091,22 +2091,6 @@ uint64_t CurrentPsoLruClockMs() noexcept
     return cached != 0ull ? cached : GetTickCount64();
 }
 
-void ObservePsoLruFrame3d(uint64_t scene3dFrame) noexcept
-{
-    pc_compat::scarlett_pipeline::ObservePsoLruFrame3d(scene3dFrame);
-}
-
-pc_compat::scarlett_pipeline::PsoLruFrame3dProvider SetPsoLruFrame3dProvider(
-    pc_compat::scarlett_pipeline::PsoLruFrame3dProvider provider) noexcept
-{
-    return pc_compat::scarlett_pipeline::SetPsoLruFrame3dProvider(provider);
-}
-
-uint64_t CurrentPsoLruFrame3d() noexcept
-{
-    return pc_compat::scarlett_pipeline::CurrentPsoLruFrame3d();
-}
-
 bool ColdPsoLruEvictionEnabled() noexcept
 {
     if (ShouldBypassTranslatedEnvCache()) {
