@@ -1463,7 +1463,7 @@ HRESULT CreateXboxDevice(
             pc_compat::d3d12_internal::GetScarlettDeviceVTable(),
             0u, 1u, 0ull, 0x1u, {},
             std::move(desktopDevice),
-            std::make_shared<pc_compat::ScarlettFrameTiming>(pc_compat::SelectScarlettFrameTimingMode(true)),
+            std::make_shared<pc_compat::ScarlettFrameTiming>(pc_compat::SelectScarlettFrameTimingMode()),
             std::move(descriptors), std::move(pipelineRegistry),
             std::move(computeRegistry), std::move(rootSignatureCatalog),
             std::move(resourceRegistry), std::move(umaUploader), std::move(addressRanges), std::move(srvBacking),

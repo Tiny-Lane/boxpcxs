@@ -55,7 +55,7 @@ enum class ScarlettFrameTimingMode {
 
 // Select once per device. The existing graphics diagnostic uses its original
 // behavior unless the separate clock opt-in is explicitly set to 1.
-inline ScarlettFrameTimingMode SelectScarlettFrameTimingMode(bool diagnosticFallback) noexcept
+inline ScarlettFrameTimingMode SelectScarlettFrameTimingMode() noexcept
 {
     const DWORD lastError = GetLastError();
     wchar_t value[2]{};
@@ -64,7 +64,7 @@ inline ScarlettFrameTimingMode SelectScarlettFrameTimingMode(bool diagnosticFall
     if (len == 1 && value[0] == L'1') {
         return ScarlettFrameTimingMode::Clock;
     }
-    return diagnosticFallback ? ScarlettFrameTimingMode::Diagnostic : ScarlettFrameTimingMode::Disabled;
+    return ScarlettFrameTimingMode::Diagnostic;
 }
 
 class ScarlettFrameTiming {
