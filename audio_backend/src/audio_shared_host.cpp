@@ -240,20 +240,6 @@ AudioStatus ProcessSharedAudioHost::EnsureInitializedFromEnv() {
     return EnsureInitialized(ParseAudioOutputModeFromEnv());
 }
 
-void ProcessSharedAudioHost::ResetForSession(PcCompatAudioOutputMode mode) {
-    {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        if (host_ && host_->IsInitialized()) {
-            host_->Shutdown();
-        }
-        wasapiActivated_ = false;
-        activeMixStreams_ = 0u;
-        initialized_.store(false, std::memory_order_release);
-        needAutoUpgrade_.store(false, std::memory_order_release);
-    }
-    (void)EnsureInitialized(mode);
-}
-
 void ProcessSharedAudioHost::Shutdown() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (host_ && host_->IsInitialized()) {
@@ -488,19 +474,6 @@ void ProcessSharedAudioHost::GetTelemetrySnapshot(PcCompatAudioTelemetrySnapshot
 
     outSnapshot.directPcmFramesPushed = directPcmFrames_.load(std::memory_order_relaxed);
     outSnapshot.sharedProviderOwner   = isPrimaryProvider_ ? 1u : 0u;
-}
-
-void ProcessSharedAudioHost::ResetTelemetry() noexcept {
-    acphalFrames_.store(0u, std::memory_order_relaxed);
-    acphalNonZero_.store(0u, std::memory_order_relaxed);
-    acphalActive_.store(0u, std::memory_order_relaxed);
-    xapuFrames_.store(0u, std::memory_order_relaxed);
-    xapuNonZero_.store(0u, std::memory_order_relaxed);
-    xapuActive_.store(0u, std::memory_order_relaxed);
-    chadFrames_.store(0u, std::memory_order_relaxed);
-    chadNonZero_.store(0u, std::memory_order_relaxed);
-    chadActive_.store(0u, std::memory_order_relaxed);
-    directPcmFrames_.store(0u, std::memory_order_relaxed);
 }
 
 const PcCompatAudioSharedHostV1* ProcessSharedAudioHost::GetAbiTable() const noexcept {

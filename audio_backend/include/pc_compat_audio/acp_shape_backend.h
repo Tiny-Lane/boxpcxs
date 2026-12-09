@@ -71,7 +71,6 @@ public:
     AudioStatus AllocateShapeContexts(const ShapeContextCounts& counts);
     void        ReleaseShapeContexts();
 
-    ShapeContextCounts GetShapeContextCounts() const noexcept;
     ShapeSrcContext*   GetSrcContext(uint32_t index) noexcept;
     ShapeEqContext*    GetEqContext(uint32_t index) noexcept;
     ShapeFiltContext*  GetFiltContext(uint32_t index) noexcept;

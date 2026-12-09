@@ -12,13 +12,6 @@ struct Xma2StreamHandle;
 OpusStreamHandle* OpusStreamCreate(int sampleRate, int channels, int* outError) noexcept;
 void              OpusStreamDestroy(OpusStreamHandle* handle) noexcept;
 int               OpusStreamReset(OpusStreamHandle* handle) noexcept;
-int               OpusStreamDecodeInt16(
-                      OpusStreamHandle* handle,
-                      const uint8_t*    data,
-                      int               len,
-                      int16_t*          outPcm,
-                      int               maxFrameSize,
-                      int               decodeFec) noexcept;
 int               OpusStreamDecodeFloat(
                       OpusStreamHandle* handle,
                       const uint8_t*    data,

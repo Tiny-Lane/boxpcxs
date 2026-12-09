@@ -58,14 +58,6 @@ public:
         uint32_t&      outFramesDecoded,
         bool           decodeFec = false) noexcept;
 
-    AudioStatus DecodeInt16(
-        const uint8_t* packetData,
-        size_t         packetBytes,
-        int16_t*       outInterleavedInt16,
-        uint32_t       maxOutFrames,
-        uint32_t&      outFramesDecoded,
-        bool           decodeFec = false) noexcept;
-
 private:
     detail::OpusStreamHandle* handle_     = nullptr;
     uint32_t                  sampleRate_ = 0u;

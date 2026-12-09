@@ -36,8 +36,6 @@ public:
     AudioStatus Disconnect();
     bool        IsConnected() const noexcept;
 
-    XApuSharedMemory GetSharedMemory() const noexcept;
-
     AudioStatus EnqueueCommand(const void* command, size_t commandBytes, uint32_t flags = 0u);
     AudioStatus OpenStream(uint32_t voiceIndex, uint32_t channels, uint32_t flags = 0u);
     AudioStatus CloseStream(uint32_t voiceIndex, uint32_t flags = 0u);

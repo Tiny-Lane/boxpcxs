@@ -391,11 +391,6 @@ void AcpShapeBackend::ReleaseShapeContexts() {
     if (pXma)  ApuFree(pXma);
 }
 
-ShapeContextCounts AcpShapeBackend::GetShapeContextCounts() const noexcept {
-    std::lock_guard<std::mutex> lock(shapeMutex_);
-    return shapeCounts_;
-}
-
 ShapeSrcContext* AcpShapeBackend::GetSrcContext(uint32_t index) noexcept {
     std::lock_guard<std::mutex> lock(shapeMutex_);
     return (srcContexts_ && index < shapeCounts_.numSrcContexts) ? &srcContexts_[index] : nullptr;

@@ -82,9 +82,7 @@ public:
     uint32_t    GetChannels() const noexcept override { return kDefaultOutputChannels; }
     uint64_t    GetRenderedFrames() const noexcept override;
 
-    long         GetLastHResult() const noexcept;
     std::string  GetDiagnosticMessage() const;
-    std::wstring GetEndpointName() const;
     WasapiRuntimeStats GetRuntimeStats() const noexcept;
 
     static WasapiEndpointProbe ProbeDefaultEndpoint();

@@ -115,42 +115,6 @@ AudioStatus OpusStreamDecoder::DecodeFloat(
     return AudioStatus::Ok;
 }
 
-AudioStatus OpusStreamDecoder::DecodeInt16(
-    const uint8_t* packetData,
-    size_t         packetBytes,
-    int16_t*       outInterleavedInt16,
-    uint32_t       maxOutFrames,
-    uint32_t&      outFramesDecoded,
-    bool           decodeFec) noexcept
-{
-    outFramesDecoded = 0u;
-    if (!handle_) {
-        return AudioStatus::NotInitialized;
-    }
-    if (!outInterleavedInt16 || maxOutFrames == 0u) {
-        return AudioStatus::InvalidArg;
-    }
-    if (packetBytes > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        return AudioStatus::MalformedData;
-    }
-    if (packetData && packetBytes == 0u) {
-        return AudioStatus::MalformedData;
-    }
-
-    const int n = detail::OpusStreamDecodeInt16(
-        handle_,
-        packetData,
-        static_cast<int>(packetBytes),
-        outInterleavedInt16,
-        static_cast<int>(maxOutFrames),
-        decodeFec ? 1 : 0);
-    if (n < 0) {
-        return AudioStatus::MalformedData;
-    }
-    outFramesDecoded = static_cast<uint32_t>(n);
-    return AudioStatus::Ok;
-}
-
 // ---------------------------------------------------------------------------
 // Xma2StreamDecoder
 // ---------------------------------------------------------------------------

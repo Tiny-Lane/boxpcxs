@@ -217,7 +217,6 @@ inline void AtomicUpdateMax(std::atomic<uint64_t>& target, uint64_t candidate) n
 struct WasapiAudioSink::Impl {
     std::atomic<SinkState> state{SinkState::Stopped};
     std::atomic<uint64_t>  renderedFrames{0u};
-    std::atomic<long>      lastHr{S_OK};
     std::atomic<bool>      stopRequested{false};
     std::atomic<uint64_t>  underrunCount{0u};
     std::atomic<uint64_t>  lateWakeCount{0u};
@@ -226,19 +225,14 @@ struct WasapiAudioSink::Impl {
 
     mutable std::mutex     infoMutex;
     std::string            diagnostic = "Not started";
-    std::wstring           endpointName;
 
     AudioRenderCallback    callback;
     HANDLE                 stopEvent = nullptr;
     std::thread            worker;
 
-    void SetInfo(long hr, std::string msg, std::wstring epName = {}) {
-        lastHr.store(hr, std::memory_order_relaxed);
+    void SetInfo(std::string msg) {
         std::lock_guard<std::mutex> lock(infoMutex);
         diagnostic = std::move(msg);
-        if (!epName.empty()) {
-            endpointName = std::move(epName);
-        }
     }
 };
 
@@ -329,7 +323,7 @@ AudioStatus WasapiAudioSink::Start(AudioRenderCallback callback) {
     impl_->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!impl_->stopEvent) {
         impl_->state.store(SinkState::Error, std::memory_order_relaxed);
-        impl_->SetInfo(HRESULT_FROM_WIN32(GetLastError()), "CreateEventW(stopEvent) failed");
+        impl_->SetInfo(FormatHr("CreateEventW(stopEvent)", HRESULT_FROM_WIN32(GetLastError())));
         return AudioStatus::InternalError;
     }
 
@@ -380,7 +374,6 @@ AudioStatus WasapiAudioSink::Start(AudioRenderCallback callback) {
 
         HRESULT hr = com.hr;
         std::string failStage = "CoInitializeEx";
-        std::wstring epName;
         UINT32 bufferFrameCount = 0u;
 
         auto openAndStartWasapi = [&]() -> bool {
@@ -401,7 +394,6 @@ AudioStatus WasapiAudioSink::Start(AudioRenderCallback callback) {
             hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
             if (FAILED(hr)) return false;
 
-            epName = QueryDeviceFriendlyName(device);
             failStage = "IMMDevice::Activate(IAudioClient)";
             hr = device->Activate(kIidIAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&audioClient));
             if (FAILED(hr)) return false;
@@ -472,19 +464,19 @@ AudioStatus WasapiAudioSink::Start(AudioRenderCallback callback) {
             const std::string diag = FormatHr(failStage.c_str(), hr);
             if (allowHeadlessFallback_) {
                 impl_->state.store(SinkState::RunningHeadlessFallback, std::memory_order_release);
-                impl_->SetInfo(hr, diag + " (running in headless fallback mode)", epName);
+                impl_->SetInfo(diag + " (running in headless fallback mode)");
                 notifyInit(AudioStatus::Ok);
                 runHeadlessLoop();
                 return;
             }
             impl_->state.store(SinkState::Error, std::memory_order_release);
-            impl_->SetInfo(hr, diag, epName);
+            impl_->SetInfo(diag);
             notifyInit(AudioStatus::DeviceUnavailable);
             return;
         }
 
         impl_->state.store(SinkState::Running, std::memory_order_release);
-        impl_->SetInfo(S_OK, "WASAPI shared-mode event-driven render active", epName);
+        impl_->SetInfo("WASAPI shared-mode event-driven render active");
         notifyInit(AudioStatus::Ok);
 
         bool sawInitialFill = false;
@@ -547,7 +539,7 @@ AudioStatus WasapiAudioSink::Start(AudioRenderCallback callback) {
                     if (openAndStartWasapi()) {
                         recovered = true;
                         sawInitialFill = false;
-                        impl_->SetInfo(S_OK, "WASAPI endpoint recovered and active", epName);
+                        impl_->SetInfo("WASAPI endpoint recovered and active");
                         break;
                     }
                     cleanupWasapi();
@@ -560,11 +552,11 @@ AudioStatus WasapiAudioSink::Start(AudioRenderCallback callback) {
                 }
                 if (allowHeadlessFallback_) {
                     impl_->state.store(SinkState::RunningHeadlessFallback, std::memory_order_release);
-                    impl_->SetInfo(hr, errDiag + " (switched to headless fallback)", epName);
+                    impl_->SetInfo(errDiag + " (switched to headless fallback)");
                     enterHeadlessOnExit = true;
                 } else {
                     impl_->state.store(SinkState::Error, std::memory_order_release);
-                    impl_->SetInfo(hr, errDiag, epName);
+                    impl_->SetInfo(errDiag);
                 }
                 break;
             }
@@ -612,20 +604,10 @@ uint64_t WasapiAudioSink::GetRenderedFrames() const noexcept {
     return impl_ ? impl_->renderedFrames.load(std::memory_order_relaxed) : 0u;
 }
 
-long WasapiAudioSink::GetLastHResult() const noexcept {
-    return impl_ ? impl_->lastHr.load(std::memory_order_relaxed) : S_OK;
-}
-
 std::string WasapiAudioSink::GetDiagnosticMessage() const {
     if (!impl_) return {};
     std::lock_guard<std::mutex> lock(impl_->infoMutex);
     return impl_->diagnostic;
-}
-
-std::wstring WasapiAudioSink::GetEndpointName() const {
-    if (!impl_) return {};
-    std::lock_guard<std::mutex> lock(impl_->infoMutex);
-    return impl_->endpointName;
 }
 
 WasapiRuntimeStats WasapiAudioSink::GetRuntimeStats() const noexcept {

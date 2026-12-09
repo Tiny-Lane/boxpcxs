@@ -128,8 +128,6 @@ public:
     AudioStatus EnsureInitialized(PcCompatAudioOutputMode mode);
     AudioStatus EnsureInitializedFromEnv();
 
-    // Reconfigures output mode (used when a new AcpHal session starts after previous disconnect).
-    void ResetForSession(PcCompatAudioOutputMode mode);
     void Shutdown();
 
     // Activates WASAPI on demand if currently in Auto standby (no-op in Offline or already Wasapi).
@@ -159,7 +157,6 @@ public:
         uint32_t                 activeCount) noexcept;
 
     void GetTelemetrySnapshot(PcCompatAudioTelemetrySnapshot& outSnapshot) const noexcept;
-    void ResetTelemetry() noexcept;
 
     const PcCompatAudioSharedHostV1* GetAbiTable() const noexcept;
 

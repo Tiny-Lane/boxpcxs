@@ -118,11 +118,6 @@ bool XApuQueueBackend::IsConnected() const noexcept {
     return connected_;
 }
 
-XApuSharedMemory XApuQueueBackend::GetSharedMemory() const noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return XApuSharedMemory{sharedBuffer_, static_cast<uint64_t>(sharedBufferBytes_)};
-}
-
 void XApuQueueBackend::PushResultLocked(const XApuResult& result) {
     if (resultRing_.empty()) {
         return;
