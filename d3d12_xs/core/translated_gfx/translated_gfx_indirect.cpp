@@ -1799,13 +1799,12 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 failBucket = IndirectSkipBucket::ExecFail;
                 return false;
             }
-            const auto chunkUavAccess = gfx::ClassifyGraphicsUavAccess(plan);
             NoteTranslatedGraphicsDecayEffects(
-                plan, chunkUavAccess.writes.Any(), resolvers.recordedUmaUploads,
+                plan, batchUavAccess.writes.Any(), resolvers.recordedUmaUploads,
                 resolvers.uavShadowSyncCount > 0u);
             TraceIndirectExecution(*this, clampCtx, chunkCount, clampedOffset, appendedClamp);
-            InvalidateIndirectBatchAfterGraphics(*this, plan, resolvers, chunkUavAccess);
-            MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers, chunkUavAccess);
+            InvalidateIndirectBatchAfterGraphics(*this, plan, resolvers, batchUavAccess);
+            MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers, batchUavAccess);
             return true;
         },
         gfxFailBucket);
