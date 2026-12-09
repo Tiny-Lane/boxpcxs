@@ -1455,7 +1455,6 @@ CardBudgetFigures ScarlettVramBudget::BuildFiguresFromSnapshot(
     const TelemetrySnapshot& snap) const noexcept
 {
     CardBudgetFigures fig{};
-    fig.frameIndex = currentFrameIndex_.load(std::memory_order_acquire);
     fig.nonLocalBudgetBytes = snap.dxgiNonLocalBudget;
     fig.nonLocalUsedBytes = snap.dxgiNonLocalUsage;
 

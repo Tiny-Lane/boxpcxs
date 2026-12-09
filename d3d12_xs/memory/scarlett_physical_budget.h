@@ -285,8 +285,6 @@ struct ResourceClassBreakdown {
 struct PhysicalMemorySnapshot {
     std::array<std::array<UINT64, kPhysicalPlaceCount>, kPhysicalPoolCount> poolBytes{};
     std::array<std::array<UINT64, kPhysicalPlaceCount>, kPhysicalConsumerCount> consumerBytes{};
-    std::array<UINT64, kPhysicalPlaceCount> subHeapTotalBytes{};
-    std::array<UINT64, kPhysicalPlaceCount> subHeapUsedBytes{};
     // The Card subtotal also folds in the legacy streamed texture estimate.
     std::array<UINT64, kPhysicalPlaceCount> subHeapFreeBytes{};
     // Tagged heap capacity and occupied allocator spans, independent of SRV usage.
@@ -391,7 +389,6 @@ struct CardBudgetFigures {
     UINT64 nonLocalBudgetBytes = 0ull; // DXGI non-local budget (0 on UMA)
     UINT64 nonLocalUsedBytes = 0ull;   // DXGI non-local usage (0 on UMA)
     UINT64 targetOverrideBytes = 0ull; // Optional env/API target override (0 = derived formula)
-    UINT64 frameIndex = 0ull;
 
     // Unified target = budget - max(budget / 16, 256 MiB), env/API overrideable.
     [[nodiscard]] UINT64 TargetBytes() const noexcept
@@ -683,9 +680,9 @@ public:
             }
         }
         for (size_t pl = 0u; pl < kPhysicalPlaceCount; ++pl) {
-            out.subHeapTotalBytes[pl] = subHeapTotal_[pl].load(std::memory_order_relaxed);
-            out.subHeapUsedBytes[pl] = subHeapUsed_[pl].load(std::memory_order_relaxed);
-            out.subHeapFreeBytes[pl] = SatSubU64(out.subHeapTotalBytes[pl], out.subHeapUsedBytes[pl]);
+            const UINT64 subHeapTotal = subHeapTotal_[pl].load(std::memory_order_relaxed);
+            const UINT64 subHeapUsed = subHeapUsed_[pl].load(std::memory_order_relaxed);
+            out.subHeapFreeBytes[pl] = SatSubU64(subHeapTotal, subHeapUsed);
         }
         out.streamedHeapTotalBytes = streamedHeapTotal_.load(std::memory_order_relaxed);
         const UINT64 taken = streamedHeapTaken_.load(std::memory_order_relaxed);
