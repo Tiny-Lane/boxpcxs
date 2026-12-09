@@ -5620,6 +5620,35 @@ private:
             m1 = uint64_t{1} << (b1 & 63u);
         }
 
+        static bool MarkResourceBloomBits(
+            std::atomic<uint64_t>* words, const ID3D12Resource* res) noexcept
+        {
+            uint32_t w0 = 0u, w1 = 0u;
+            uint64_t m0 = 0ull, m1 = 0ull;
+            ComputeBloomBits(res, w0, m0, w1, m1);
+            bool setAny = false;
+            if ((words[w0].load(std::memory_order_relaxed) & m0) == 0ull) {
+                words[w0].fetch_or(m0, std::memory_order_seq_cst);
+                setAny = true;
+            }
+            if ((words[w1].load(std::memory_order_relaxed) & m1) == 0ull) {
+                words[w1].fetch_or(m1, std::memory_order_seq_cst);
+                setAny = true;
+            }
+            return setAny;
+        }
+
+        static bool ResourceBloomMayContain(
+            const std::atomic<uint64_t>* words, const ID3D12Resource* res) noexcept
+        {
+            if (!res) return false;
+            uint32_t w0 = 0u, w1 = 0u;
+            uint64_t m0 = 0ull, m1 = 0ull;
+            ComputeBloomBits(res, w0, m0, w1, m1);
+            return (words[w0].load(std::memory_order_acquire) & m0) != 0ull &&
+                   (words[w1].load(std::memory_order_acquire) & m1) != 0ull;
+        }
+
         static bool MarkStripeBloomLocked(
             Stripe& stripe, const ID3D12Resource* const* ptrs, size_t count) noexcept
         {
@@ -5627,29 +5656,15 @@ private:
             for (size_t i = 0u; i < count; ++i) {
                 const ID3D12Resource* const p = ptrs[i];
                 if (!p) continue;
-                uint32_t w0 = 0u, w1 = 0u;
-                uint64_t m0 = 0ull, m1 = 0ull;
-                ComputeBloomBits(p, w0, m0, w1, m1);
-                if ((stripe.bloom[w0].load(std::memory_order_relaxed) & m0) == 0ull) {
-                    stripe.bloom[w0].fetch_or(m0, std::memory_order_seq_cst);
-                    setAny = true;
-                }
-                if ((stripe.bloom[w1].load(std::memory_order_relaxed) & m1) == 0ull) {
-                    stripe.bloom[w1].fetch_or(m1, std::memory_order_seq_cst);
-                    setAny = true;
-                }
+                setAny = OverflowDescriptorCache::MarkResourceBloomBits(
+                    stripe.bloom.data(), p) || setAny;
             }
             return setAny;
         }
 
         static bool StripeBloomMayContain(const Stripe& stripe, const ID3D12Resource* res) noexcept
         {
-            if (!res) return false;
-            uint32_t w0 = 0u, w1 = 0u;
-            uint64_t m0 = 0ull, m1 = 0ull;
-            ComputeBloomBits(res, w0, m0, w1, m1);
-            return (stripe.bloom[w0].load(std::memory_order_acquire) & m0) != 0ull &&
-                   (stripe.bloom[w1].load(std::memory_order_acquire) & m1) != 0ull;
+            return OverflowDescriptorCache::ResourceBloomMayContain(stripe.bloom.data(), res);
         }
 
         void RebuildStripeBloomLocked(uint32_t stripeIdx) noexcept
@@ -5925,29 +5940,15 @@ private:
             for (size_t i = 0u; i < count; ++i) {
                 const ID3D12Resource* const p = ptrs[i];
                 if (!p) continue;
-                uint32_t w0 = 0u, w1 = 0u;
-                uint64_t m0 = 0ull, m1 = 0ull;
-                ComputeBloomBits(p, w0, m0, w1, m1);
-                if ((stripe.bloom[w0].load(std::memory_order_relaxed) & m0) == 0ull) {
-                    stripe.bloom[w0].fetch_or(m0, std::memory_order_seq_cst);
-                    setAny = true;
-                }
-                if ((stripe.bloom[w1].load(std::memory_order_relaxed) & m1) == 0ull) {
-                    stripe.bloom[w1].fetch_or(m1, std::memory_order_seq_cst);
-                    setAny = true;
-                }
+                setAny = OverflowDescriptorCache::MarkResourceBloomBits(
+                    stripe.bloom.data(), p) || setAny;
             }
             return setAny;
         }
 
         static bool StripeBloomMayContain(const Stripe& stripe, const ID3D12Resource* res) noexcept
         {
-            if (!res) return false;
-            uint32_t w0 = 0u, w1 = 0u;
-            uint64_t m0 = 0ull, m1 = 0ull;
-            ComputeBloomBits(res, w0, m0, w1, m1);
-            return (stripe.bloom[w0].load(std::memory_order_acquire) & m0) != 0ull &&
-                   (stripe.bloom[w1].load(std::memory_order_acquire) & m1) != 0ull;
+            return OverflowDescriptorCache::ResourceBloomMayContain(stripe.bloom.data(), res);
         }
 
         void RebuildStripeBloomLocked(uint32_t stripeIdx) noexcept
