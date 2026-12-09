@@ -7853,6 +7853,56 @@ std::vector<CaseSpec> BuildCaseRegistry()
     };
 
     // Pure CPU cases (group: cpu).
+    cases.push_back(makeCpu("streaming-recheck-resume",
+        "Budget-limited streaming and placed texture scans resume at the first unvisited entry",
+        []() {
+            const auto check = []<typename Entry>() {
+                int owner = 0;
+                int anotherOwner = 0;
+                std::array<int, 5u> identities{};
+                std::vector<Entry> entries(identities.size());
+                std::unordered_map<ID3D12Resource*, size_t> index;
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    auto& entry = entries[i];
+                    entry.owner = i == 2u ? &anotherOwner : &owner;
+                    // The scan uses identity only and never dereferences the resource.
+                    entry.resource = reinterpret_cast<ID3D12Resource*>(&identities[i]);
+                    entry.titleAddr = (i + 1u) * 0x10000ull;
+                    index.emplace(entry.resource, i);
+                }
+                srv_backing::StreamingRecheckCursor cursor;
+                std::vector<Entry> batch;
+                std::vector<Entry> otherBatch;
+                // A full-size snapshot wraps to the original head. Only one entry
+                // fits in each pass, so advancing by snapshot size starves the tail.
+                for (size_t expected : {0u, 1u, 3u, 4u, 0u}) {
+                    const auto ticket = cursor.Collect(entries, &owner, 5u, batch);
+                    CHECK(batch.size() == 4u && batch[0].resource == entries[expected].resource);
+                    cursor.Collect(entries, &anotherOwner, 1u, otherBatch);
+                    CHECK(otherBatch.size() == 1u && otherBatch[0].resource == entries[2].resource);
+                    cursor.Resume(&owner, ticket, std::span<const Entry>(batch).subspan(1u), entries, index);
+                }
+
+                const auto ticket = cursor.Collect(entries, &owner, 5u, batch);
+                CHECK(batch[0].resource == entries[1].resource);
+                // Remove the first unvisited resource and move the next one into its slot.
+                const auto surviving = entries.back().resource;
+                index.erase(entries[3].resource);
+                entries[3] = entries.back();
+                entries.pop_back();
+                index[surviving] = 3u;
+                cursor.Resume(&owner, ticket, std::span<const Entry>(batch).subspan(1u), entries, index);
+                const auto nextTicket = cursor.Collect(entries, &owner, 1u, otherBatch);
+                CHECK(otherBatch.size() == 1u && otherBatch[0].resource == surviving);
+                cursor.Resume(&owner, ticket, std::span<const Entry>(batch).subspan(1u), entries, index);
+                CHECK(nextTicket != ticket);
+                cursor.Collect(entries, &owner, 1u, otherBatch);
+                CHECK(otherBatch.size() == 1u && otherBatch[0].resource == entries[0].resource);
+                return true;
+            };
+            return check.template operator()<srv_backing::StreamingRecheckEntry>() &&
+                   check.template operator()<srv_backing::PlacedUmaTextureRecheckEntry>();
+        }));
     cases.push_back(makeCpu("physical-budget-cpu", "P1-M5 budget, T14 DxgiMemoryInfoProvider, H03 Geometry@Card",
         []() { return RunPhysicalBudgetCpuOracle(); }));
     cases.push_back(makeCpu("hwrt-meshlet-cpu", "T11 production DecodeMeshletIndexBuffer winding & guard page",

@@ -203,8 +203,8 @@ void UmaStreamingRecheckRegistry::RegisterOrUpdate(const StreamingRecheckEntry& 
         return;
     }
     if (entries_.size() >= kMaxTrackedEntries) {
-        const size_t replaceIdx = cursor_ % entries_.size();
-        cursor_ = (replaceIdx + 1u) % entries_.size();
+        const size_t replaceIdx = evictionCursor_ % entries_.size();
+        evictionCursor_ = (replaceIdx + 1u) % entries_.size();
         indexByRes_.erase(entries_[replaceIdx].resource);
         entries_[replaceIdx] = entry;
         try {
@@ -292,7 +292,6 @@ void UmaStreamingRecheckRegistry::EraseByResource(ID3D12Resource* resource) noex
         indexByRes_[entries_[idx].resource] = idx;
     }
     entries_.pop_back();
-    cursor_ = entries_.empty() ? 0u : (cursor_ % entries_.size());
 }
 
 void UmaStreamingRecheckRegistry::EraseByOwner(void* owner) noexcept
@@ -312,24 +311,22 @@ void UmaStreamingRecheckRegistry::EraseByOwner(void* owner) noexcept
         }
         ++i;
     }
-    cursor_ = entries_.empty() ? 0u : (cursor_ % entries_.size());
+    scan_.Forget(owner);
     std::erase_if(pendingRebindVas_, [owner](const PendingRebindVa& p) noexcept { return p.owner == owner; });
 }
 
-void UmaStreamingRecheckRegistry::CollectBatch(void* owner, size_t maxCount, std::vector<StreamingRecheckEntry>& out) noexcept
+UINT64 UmaStreamingRecheckRegistry::CollectBatch(
+    void* owner, size_t maxCount, std::vector<StreamingRecheckEntry>& out) noexcept
 {
-    out.clear();
-    if (!owner || maxCount == 0u) return;
     ExclusiveSrwLockGuard guard(lock_);
-    if (entries_.empty()) return;
-    const size_t total = entries_.size(), limit = (std::min)(maxCount, total);
-    try { out.reserve(limit); } catch (...) { return; }
-    size_t idx = cursor_ % total;
-    for (size_t scanned = 0u; scanned < total && out.size() < limit; ++scanned) {
-        if (entries_[idx].owner == owner) out.push_back(entries_[idx]);
-        idx = (idx + 1u) % total;
-    }
-    cursor_ = idx;
+    return scan_.Collect(entries_, owner, maxCount, out);
+}
+
+void UmaStreamingRecheckRegistry::ResumeBatch(
+    void* owner, UINT64 ticket, std::span<const StreamingRecheckEntry> unvisited) noexcept
+{
+    ExclusiveSrwLockGuard guard(lock_);
+    scan_.Resume(owner, ticket, unvisited, entries_, indexByRes_);
 }
 
 UmaTextureSidecarHook::UmaTextureSidecarHook(const UmaTextureLookupKey& key, UINT64 ownerEpoch, ID3D12Resource* res) noexcept
@@ -1433,8 +1430,8 @@ void PlacedUmaTextureRecheckRegistry::RegisterOrUpdate(const PlacedUmaTextureRec
         return;
     }
     if (entries_.size() >= kMaxTrackedEntries) {
-        const size_t replaceIdx = cursor_ % entries_.size();
-        cursor_ = (replaceIdx + 1u) % entries_.size();
+        const size_t replaceIdx = evictionCursor_ % entries_.size();
+        evictionCursor_ = (replaceIdx + 1u) % entries_.size();
         indexByRes_.erase(entries_[replaceIdx].resource);
         entries_[replaceIdx] = entry;
         try {
@@ -1491,13 +1488,12 @@ void PlacedUmaTextureRecheckRegistry::EraseByResource(ID3D12Resource* resource) 
         indexByRes_[entries_[idx].resource] = idx;
     }
     entries_.pop_back();
-    cursor_ = entries_.empty() ? 0u : (cursor_ % entries_.size());
     count_.store(entries_.size(), std::memory_order_release);
 }
 
 void PlacedUmaTextureRecheckRegistry::EraseByOwner(void* owner) noexcept
 {
-    if (!owner || count_.load(std::memory_order_acquire) == 0u) return;
+    if (!owner) return;
     ExclusiveSrwLockGuard guard(lock_);
     for (size_t i = 0u; i < entries_.size();) {
         if (entries_[i].owner == owner) {
@@ -1512,7 +1508,7 @@ void PlacedUmaTextureRecheckRegistry::EraseByOwner(void* owner) noexcept
         }
         ++i;
     }
-    cursor_ = entries_.empty() ? 0u : (cursor_ % entries_.size());
+    scan_.Forget(owner);
     count_.store(entries_.size(), std::memory_order_release);
 }
 
@@ -1533,21 +1529,10 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
     const UINT64 budgetMsPerRun = allowBurstDrain ? 8ull : 4ull;
 
     std::vector<PlacedUmaTextureRecheckEntry> batch;
+    UINT64 batchTicket = 0ull;
     {
         ExclusiveSrwLockGuard guard(lock_);
-        const size_t n = entries_.size();
-        if (n == 0u) return;
-        const size_t cap = (std::min)(batchLimit, n);
-        try { batch.reserve(cap); } catch (...) {}
-        size_t scanned = 0u;
-        while (scanned < n && batch.size() < cap) {
-            const size_t idx = (cursor_ + scanned) % n;
-            ++scanned;
-            if (entries_[idx].owner == owner) {
-                try { batch.push_back(entries_[idx]); } catch (...) { break; }
-            }
-        }
-        cursor_ = (cursor_ + scanned) % n;
+        batchTicket = scan_.Collect(entries_, owner, batchLimit, batch);
     }
     if (batch.empty()) return;
 
@@ -1562,10 +1547,16 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
     size_t uploadsDone = 0u;
     std::vector<ScarlettResourceAddressRegistry::ResolvedEntry> twins;
 
-    for (const auto& entry : batch) {
+    const std::span<const PlacedUmaTextureRecheckEntry> candidates(batch);
+    for (size_t i = 0u; i < candidates.size(); ++i) {
         const UINT64 curMs = ::GetTickCount64();
         if (uploadsDone >= maxUploadsPerRun ||
-            (curMs >= startMs && (curMs - startMs) >= budgetMsPerRun)) break;
+            (curMs >= startMs && (curMs - startMs) >= budgetMsPerRun)) {
+            ExclusiveSrwLockGuard guard(lock_);
+            scan_.Resume(owner, batchTicket, candidates.subspan(i), entries_, indexByRes_);
+            break;
+        }
+        const auto& entry = candidates[i];
 
         auto registry = entry.registryWeak.lock();
         auto uploader = entry.uploaderWeak.lock();

@@ -2192,15 +2192,21 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
             const size_t maxUpgradesPerRun = allowBurstDrain ? 64u : 24u;
             const UINT64 budgetMsPerRun = allowBurstDrain ? 12ull : 6ull;
 
+            auto& recheckRegistry = srv_backing::UmaStreamingRecheckRegistry::Instance();
             std::vector<srv_backing::StreamingRecheckEntry> batch;
-            srv_backing::UmaStreamingRecheckRegistry::Instance().CollectBatch(self, batchLimit, batch);
+            const UINT64 batchTicket = recheckRegistry.CollectBatch(self, batchLimit, batch);
             if (batch.empty()) return;
             const UINT64 startMs = (nowMs != 0ull) ? nowMs : ::GetTickCount64();
             size_t upgradesDone = 0u;
-            for (const auto& entry : batch) {
+            const std::span<const srv_backing::StreamingRecheckEntry> candidates(batch);
+            for (size_t i = 0u; i < candidates.size(); ++i) {
                 const UINT64 curMs = ::GetTickCount64();
                 if (upgradesDone >= maxUpgradesPerRun ||
-                    (curMs >= startMs && (curMs - startMs) >= budgetMsPerRun)) break;
+                    (curMs >= startMs && (curMs - startMs) >= budgetMsPerRun)) {
+                    recheckRegistry.ResumeBatch(self, batchTicket, candidates.subspan(i));
+                    break;
+                }
+                const auto& entry = candidates[i];
                 srv_backing::UmaTextureCoherencyEntry cohEntry{};
                 if (!srv_backing::UmaTextureCoherencyCache::Instance().Lookup(entry.resource, cohEntry) ||
                     cohEntry.totalBytes == 0ull || cohEntry.titleAddr == 0ull) {

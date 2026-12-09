@@ -8,6 +8,7 @@
 #include "srv_backing_resident_mips.h"
 #include "srv_backing_texture_store.h"
 #include "../uma_upload/uma_auxiliary_queue_wait.h"
+#include <span>
 
 namespace pc_compat {
 
@@ -451,6 +452,63 @@ struct StreamingRecheckEntry {
     bool postUploadWatch = false;
 };
 
+// The registry lock protects each owner's scan separately from capacity eviction.
+class StreamingRecheckCursor final {
+public:
+    template <typename Entry>
+    UINT64 Collect(const std::vector<Entry>& entries, void* owner, size_t maxCount,
+                   std::vector<Entry>& out) noexcept
+    {
+        out.clear();
+        if (!owner || maxCount == 0u || entries.empty()) return 0ull;
+        const size_t total = entries.size();
+        const size_t limit = (std::min)(maxCount, total);
+        try {
+            out.reserve(limit);
+            auto& scan = scans_[owner];
+            size_t idx = scan.next % total;
+            for (size_t scanned = 0u; scanned < total && out.size() < limit; ++scanned) {
+                if (entries[idx].owner == owner) out.push_back(entries[idx]);
+                idx = (idx + 1u) % total;
+            }
+            scan.next = idx;
+            scan.ticket = ++ticket_;
+            return scan.ticket;
+        } catch (...) {
+            out.clear();
+            return 0ull;
+        }
+    }
+
+    template <typename Entry>
+    void Resume(void* owner, UINT64 ticket, std::span<const Entry> unvisited,
+                const std::vector<Entry>& entries,
+                const std::unordered_map<ID3D12Resource*, size_t>& indexByRes) noexcept
+    {
+        const auto scan = scans_.find(owner);
+        if (scan == scans_.end() || scan->second.ticket != ticket) return;
+        // Eviction can swap vector slots while the batch is processed outside the lock.
+        for (const auto& entry : unvisited) {
+            const auto found = indexByRes.find(entry.resource);
+            if (found == indexByRes.end()) continue;
+            const auto& live = entries[found->second];
+            if (live.owner != owner || live.titleAddr != entry.titleAddr) continue;
+            scan->second.next = found->second;
+            return;
+        }
+    }
+
+    void Forget(void* owner) noexcept { scans_.erase(owner); }
+
+private:
+    struct Scan {
+        size_t next = 0u;
+        UINT64 ticket = 0ull;
+    };
+    std::unordered_map<void*, Scan> scans_;
+    UINT64 ticket_ = 0ull;
+};
+
 class UmaStreamingRecheckRegistry final {
 public:
     static constexpr size_t kMaxTrackedEntries = 8192u;
@@ -474,7 +532,8 @@ public:
     void DrainPendingRebindVas(void* owner, std::vector<UINT64>& outRebindVas) noexcept;
     void EraseByResource(ID3D12Resource* resource) noexcept;
     void EraseByOwner(void* owner) noexcept;
-    void CollectBatch(void* owner, size_t maxCount, std::vector<StreamingRecheckEntry>& out) noexcept;
+    UINT64 CollectBatch(void* owner, size_t maxCount, std::vector<StreamingRecheckEntry>& out) noexcept;
+    void ResumeBatch(void* owner, UINT64 ticket, std::span<const StreamingRecheckEntry> unvisited) noexcept;
 
 private:
     struct PendingRebindVa {
@@ -486,7 +545,8 @@ private:
     std::vector<StreamingRecheckEntry> entries_;
     std::unordered_map<ID3D12Resource*, size_t> indexByRes_;
     std::vector<PendingRebindVa> pendingRebindVas_;
-    size_t cursor_ = 0u;
+    StreamingRecheckCursor scan_;
+    size_t evictionCursor_ = 0u;
 };
 
 // Uploads mips [startMip .. endMipExclusive) across all slices of a placed texture.
@@ -569,7 +629,8 @@ private:
     std::atomic<size_t> count_{0u};
     std::vector<PlacedUmaTextureRecheckEntry> entries_;
     std::unordered_map<ID3D12Resource*, size_t> indexByRes_;
-    size_t cursor_ = 0u;
+    StreamingRecheckCursor scan_;
+    size_t evictionCursor_ = 0u;
 };
 
 } // namespace srv_backing
