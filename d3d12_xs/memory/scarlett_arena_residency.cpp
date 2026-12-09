@@ -2940,31 +2940,6 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
         }
     }
 
-    // Case 1: Zero addresses and non-builder steady-state fast path.
-    if (req.rootAddressCount == 0u && req.writtenAddressCount == 0u && !isBuilder) {
-        sharedCacheGuard.Release();
-        auto fast = TryBuildFastHeapBindingLockFree(req.visibleHeap);
-        if (!fast.ready) {
-            return {};
-        }
-        if (recordingWindowRevisionAtomic.load(std::memory_order_acquire) != dirRev ||
-            currentFrameAtomic.load(std::memory_order_acquire) != req.frameIndex ||
-            mapped_identity::MappingGeneration() != mapGen ||
-            (addressRanges && addressRanges->Generation() != poolGen) ||
-            submissionSyncFailed.load(std::memory_order_acquire)) {
-            return {};
-        }
-        if (!commitSharedHitsToRefs()) {
-            return {};
-        }
-        if (hitCount > 0ull) {
-            arenaRecordingWindowHits.fetch_add(hitCount, std::memory_order_relaxed);
-            arenaRecordingWindowPagesAvoided.fetch_add(pagesAvoided, std::memory_order_relaxed);
-            arenaLockFreeWindowHits.fetch_add(hitCount, std::memory_order_relaxed);
-        }
-        return fast;
-    }
-
     // Case 2: Every requested window is already pinned in this recording's
     // preparedArenaWindows/preparedNativeAddresses or the directory-wide current-frame
     // prepared window cache under current revision/gen.
