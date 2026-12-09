@@ -596,6 +596,7 @@ struct BudgetEventCounters {
     UINT64 keptDroppedBytes = 0ull;
     UINT64 residencyPriorityApplied = 0ull;
     UINT64 residencyPriorityFailed = 0ull;
+    UINT64 streamGrowthRejections = 0ull;
 };
 
 // Lock-free atomic physical memory account (instance-scoped via shared_ptr

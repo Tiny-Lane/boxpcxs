@@ -7020,14 +7020,18 @@ bool RunPlacedHeapGrowthRefreshOracle(ID3D12Device& device) {
     CHECK(providerState.calls == callsBeforePressure + 1ull);
     const auto countersAfterPressure = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
     CHECK(countersAfterPressure.looks == countersBeforePressure.looks + 1ull &&
-          countersAfterPressure.looksOverTarget == countersBeforePressure.looksOverTarget + 1ull);
+          countersAfterPressure.looksOverTarget == countersBeforePressure.looksOverTarget + 1ull &&
+          countersAfterPressure.streamGrowthRejections == countersBeforePressure.streamGrowthRejections + 1ull);
     CHECK(budget->QueryCardFigures(false).IsOverTarget());
 
     // Boundary: usage exactly at target admits zero growth and rejects 1 byte.
     providerState.usage = targetBytes;
     budget->BeginFrame(13ull);
     CHECK(budget->MayGrowStreamedHeaps(0ull));
+    const auto countersBeforeBoundary = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false);
     CHECK(!budget->MayGrowStreamedHeaps(1ull));
+    CHECK(pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(*budget, false).streamGrowthRejections ==
+          countersBeforeBoundary.streamGrowthRejections + 1ull);
 
     // Independent committed control: creation charges no streamed heap pool,
     // and its logical SRV registration does not consume heap slack.

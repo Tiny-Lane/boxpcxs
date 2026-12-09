@@ -1,4 +1,5 @@
 #include "../../scarlett_vram_budget.h"
+#include "../../../debug_trace.h"
 
 #include <windows.h>
 
@@ -451,8 +452,22 @@ bool ScarlettVramBudget::MayGrowStreamedHeaps(UINT64 upcomingHeapBytes) const
     }
     const UINT64 currentStreamedHeaps = snap.physical.streamedHeapTotalBytes;
     const UINT64 grownSinceLook = SatSubU64(currentStreamedHeaps, snap.streamedHeapsAtLook);
-    return SatAddU64(SatAddU64(fig.usedBytes, grownSinceLook), upcomingHeapBytes) <=
+    const bool allowed = SatAddU64(SatAddU64(fig.usedBytes, grownSinceLook), upcomingHeapBytes) <=
            fig.TargetBytes();
+    if (!allowed) {
+        const UINT64 rejects = streamGrowthRejections_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+        constexpr UINT64 kExplicitStreamRejectWarnThreshold = 100ull;
+        if (rejects >= kExplicitStreamRejectWarnThreshold &&
+            (QueryEnvKeptCacheLimitOverride().set || QueryEnvTargetOverrideBytes() != 0ull) &&
+            !explicitStreamRejectWarned_.exchange(true, std::memory_order_acq_rel)) {
+            pc_compat::Trace("[pc_compat][vram] explicit stream budget rejecting growth admissions "
+                             "count=%llu keptOverrideSet=%u targetOverrideMB=%llu\n",
+                static_cast<unsigned long long>(rejects),
+                QueryEnvKeptCacheLimitOverride().set ? 1u : 0u,
+                static_cast<unsigned long long>(QueryEnvTargetOverrideBytes() / (1024ull * 1024ull)));
+        }
+    }
+    return allowed;
 }
 
 bool ScarlettVramBudget::MayPlaceInL1(UINT64 bytes, BufferL1Admission admission) const
@@ -734,6 +749,7 @@ BudgetEventCounters ScarlettVramBudget::SnapshotEventCounters(bool reset) const 
     out.keptDroppedBytes = readOrSwap(keptDroppedBytes_);
     out.residencyPriorityApplied = readOrSwap(residencyPriorityApplied_);
     out.residencyPriorityFailed = readOrSwap(residencyPriorityFailed_);
+    out.streamGrowthRejections = readOrSwap(streamGrowthRejections_);
     return out;
 }
 
@@ -791,7 +807,7 @@ bool ScarlettVramBudget::FormatA06LedgerTelemetrySummary(
         "peaks(ent=%llu/%llu cardMB=%.1f pcMB=%.1f srvLogMB=%.1f keptMB=%.1f strmHeapMB=%.1f strmFreeMB=%.1f) "
         "drvDelta(cardUnattrMB=%.1f/pk=%.1f cardLagMB=%.1f/pk=%.1f pcUnattrMB=%.1f pcLagMB=%.1f) "
         "bar(poolMB=%.1f tagMB=%.1f/pk=%.1f nonBarBindMB=%.1f) "
-        "press(overTargetMs=%llu overBudgetMs=%llu looksOver=%llu/%llu reclaim=%llu zeroKeptOvr=%u/%llu)",
+        "press(overTargetMs=%llu overBudgetMs=%llu looksOver=%llu/%llu reclaim=%llu zeroKeptOvr=%u/%llu streamRej=%llu)",
         static_cast<unsigned long long>(m.captureTelemetryCalls),
         static_cast<unsigned long long>(m.account.snapshotCalls),
         static_cast<unsigned long long>(m.account.narrowReadCalls),
@@ -825,7 +841,8 @@ bool ScarlettVramBudget::FormatA06LedgerTelemetrySummary(
         static_cast<unsigned long long>(ev.looks),
         static_cast<unsigned long long>(reclaims),
         m.explicitZeroKeptOverrideActive ? 1u : 0u,
-        static_cast<unsigned long long>(m.explicitZeroKeptDivergenceChecks));
+        static_cast<unsigned long long>(m.explicitZeroKeptDivergenceChecks),
+        static_cast<unsigned long long>(ev.streamGrowthRejections));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[outBufBytes - 1u] = '\0';
         return false;

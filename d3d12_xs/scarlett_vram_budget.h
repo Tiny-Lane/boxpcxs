@@ -685,6 +685,8 @@ private:
     mutable std::atomic<UINT64> peakUnattributedCardBytes_{0ull};
     mutable std::atomic<UINT64> peakDemotedOrLagCardBytes_{0ull};
     mutable std::atomic<UINT64> explicitZeroKeptDivergenceChecks_{0ull};
+    mutable std::atomic<UINT64> streamGrowthRejections_{0ull};
+    mutable std::atomic<bool> explicitStreamRejectWarned_{false};
 
     // Auxiliary telemetry counters not represented as physical pools.
     std::atomic<uint64_t> liveLazyDeferredUmaBytes_{0u};
