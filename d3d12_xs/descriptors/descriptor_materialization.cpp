@@ -186,6 +186,130 @@ void FinalizeDecodedPendingRawBufferSrv(
     }
 }
 
+struct PendingRawFastClassValues {
+    uint8_t unknown;
+    uint8_t notBuffer;
+    uint8_t bufferSrv;
+    uint8_t nullClass;
+};
+
+// Shared decode transaction for the local-slot and history-only fallback
+// paths: concrete VA tracking, callback decode, unaligned shadow
+// finalization, Xray segments, deferred VA tracking and epoch stamp
+// generation. Callers retain their own callback/epoch capture order,
+// history publication, slot sequence checks and native commit.
+template <typename StatsCounters, typename StampType,
+          typename TrackConcreteFn, typename InternTokenFn, typename BuildStampFn,
+          typename TrackDeferredFn, typename TrackVaAddressFn, typename MirrorEnabledFn>
+void DecodePendingRawTransaction(
+    const ScarlettDescriptorBridge& bridge,
+    StatsCounters& stats,
+    ID3D12Device* device,
+    ScarlettDescriptorBridge::PendingRawMaterializeFn fn,
+    void* fnCtx,
+    const ScarlettDescriptorBridge::PendingRawWriteRequest& req,
+    bool fromHistory,
+    bool xrayOn,
+    MirrorEnabledFn&& mirrorEnabled,
+    const ScarlettDescriptorBridge::Heap* heap,
+    uint64_t heapId,
+    UINT slot,
+    uint64_t seq,
+    uint16_t reqVaShardTag,
+    uint64_t decodeVaEpoch,
+    uint64_t decodeTopologyEpoch,
+    const std::atomic<uint64_t>& deferredVaSlotCount,
+    TrackConcreteFn&& trackConcrete,
+    InternTokenFn&& internToken,
+    BuildStampFn&& buildStamp,
+    TrackDeferredFn&& trackDeferred,
+    TrackVaAddressFn&& trackVaAddress,
+    const PendingRawFastClassValues& fastClassValues,
+    ScarlettDescriptorBridge::PendingRawMaterializeResult& matRes,
+    ScarlettDescriptorBridge::CpuMirrorToken& realTok,
+    StampType& stamp,
+    uint8_t& fastClass) noexcept
+{
+    descriptor_bridge_detail::CountRawDescriptorWork(
+        descriptor_bridge_detail::RawDescriptorWork::MatDecode);
+    LARGE_INTEGER tXr0{}, tXr1{}, tXr2{}, tXr3{}, tXr4{};
+    if (xrayOn) ::QueryPerformanceCounter(&tXr0);
+    const UINT64 trackedReqVa = trackConcrete(req, reqVaShardTag, decodeVaEpoch);
+    if (xrayOn) ::QueryPerformanceCounter(&tXr1);
+    const bool decoded = fn(fnCtx, req, false, matRes);
+    if (!decoded) {
+        matRes.ok = false;
+    }
+    const auto attachShadow = [&](ID3D12Resource* srcRes, UINT64 startBytes, UINT64 spanBytes) noexcept -> bool {
+        D3D12_HEAP_PROPERTIES hp{};
+        if (!srcRes ||
+            FAILED(GetBufferBackingHeapProperties(*srcRes, &hp, nullptr)) ||
+            hp.Type == D3D12_HEAP_TYPE_READBACK) {
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3D12Resource> shadowRes;
+        if (!bridge.AcquireUnalignedRawBufferShadow(srcRes, startBytes, spanBytes, false, shadowRes) || !shadowRes) {
+            return false;
+        }
+        matRes.uavShadow = ScarlettDescriptorBridge::BuildBufferRangeShadowEntry(
+            shadowRes, srcRes, startBytes, spanBytes, true, matRes.Projection());
+        d3d12_internal::translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
+        matRes.resource = std::move(shadowRes);
+        matRes.resourceIsNativeUnwrapped = true;
+        return true;
+    };
+    FinalizeDecodedPendingRawBufferSrv(device, req, matRes, fromHistory, attachShadow);
+    if (xrayOn) {
+        ::QueryPerformanceCounter(&tXr2);
+        stats.xrayPendDecCnt.fetch_add(1ull, std::memory_order_relaxed);
+        if (!matRes.ok) {
+            stats.xrayPendDecNullCnt.fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
+    realTok = {};
+    if (matRes.ok && mirrorEnabled()) {
+        (void)internToken(matRes, realTok);
+    }
+    if (xrayOn) ::QueryPerformanceCounter(&tXr3);
+    if (matRes.ok && matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
+        trackDeferred(matRes.deferredUmaTex.titleAddr, heap ? heapId : 0ull, heap ? slot : 0u, seq);
+    } else if (matRes.ok && matRes.umaFallbackBufTitleVa != 0ull &&
+               deferredVaSlotCount.load(std::memory_order_relaxed) < 32768ull) {
+        const bool trackLocalSlot = heap && (slot < heap->DirectVisibleCount());
+        trackDeferred(matRes.umaFallbackBufTitleVa,
+                      trackLocalSlot ? heapId : 0ull,
+                      trackLocalSlot ? slot : 0u,
+                      seq);
+    }
+    if (xrayOn) {
+        ::QueryPerformanceCounter(&tXr4);
+        stats.xrayPendTrackTicks.fetch_add(
+            static_cast<UINT64>((tXr1.QuadPart - tXr0.QuadPart) + (tXr4.QuadPart - tXr3.QuadPart)),
+            std::memory_order_relaxed);
+        stats.xrayPendDecTicks.fetch_add(
+            static_cast<UINT64>(tXr2.QuadPart - tXr1.QuadPart), std::memory_order_relaxed);
+        stats.xrayPendInternTicks.fetch_add(
+            static_cast<UINT64>(tXr3.QuadPart - tXr2.QuadPart), std::memory_order_relaxed);
+    }
+    stamp = buildStamp(trackedReqVa, matRes.ok, realTok, decodeVaEpoch, decodeTopologyEpoch);
+    if (matRes.ok && matRes.isDeferredUmaTex &&
+        matRes.deferredUmaTex.titleAddr != 0ull &&
+        matRes.deferredUmaTex.titleAddr != trackedReqVa) {
+        trackVaAddress(matRes.deferredUmaTex.titleAddr, stamp.guardShard, stamp.epoch);
+    }
+    if (!matRes.ok) {
+        fastClass = fastClassValues.nullClass;
+    } else if (matRes.isDeferredUmaTex || matRes.isUav) {
+        fastClass = fastClassValues.notBuffer;
+    } else if (matRes.useDefaultDesc) {
+        fastClass = fastClassValues.unknown;
+    } else {
+        fastClass = (matRes.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
+            ? fastClassValues.bufferSrv
+            : fastClassValues.notBuffer;
+    }
+}
+
 } // namespace
 
 bool ScarlettDescriptorBridge::WriteCpuMirrorSlotToken(
@@ -733,88 +857,42 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         return false;
     }
     PendingRawMaterializeResult matRes{};
-    descriptor_bridge_detail::CountRawDescriptorWork(
-        descriptor_bridge_detail::RawDescriptorWork::MatDecode);
-    const bool xrayOn = PhaseProfileRuntimeEnabled();
-    LARGE_INTEGER tXr0{}, tXr1{}, tXr2{}, tXr3{}, tXr4{};
-    if (xrayOn) ::QueryPerformanceCounter(&tXr0);
-    // Register the raw descriptor's VA point BEFORE invoking the decode callback so
-    // any racing registry mutation at this VA (or its physical alias) bumps this shard's epoch.
-    const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, reqVaShardTag, decodeVaEpoch);
-    if (xrayOn) ::QueryPerformanceCounter(&tXr1);
-    // The callback decodes a snapshot. All writes happen in the guarded commit below.
-    (void)fn(ctx, req, false, matRes);
-    const auto attachShadow = [&](ID3D12Resource* srcRes, UINT64 startBytes, UINT64 spanBytes) noexcept -> bool {
-        D3D12_HEAP_PROPERTIES hp{};
-        if (!srcRes ||
-            FAILED(GetBufferBackingHeapProperties(*srcRes, &hp, nullptr)) ||
-            hp.Type == D3D12_HEAP_TYPE_READBACK) {
-            return false;
-        }
-        ComPtr<ID3D12Resource> shadowRes;
-        if (!AcquireUnalignedRawBufferShadow(srcRes, startBytes, spanBytes, false, shadowRes) || !shadowRes) {
-            return false;
-        }
-        matRes.uavShadow = BuildBufferRangeShadowEntry(
-            shadowRes, srcRes, startBytes, spanBytes, true, matRes.Projection());
-        d3d12_internal::translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
-        matRes.resource = std::move(shadowRes);
-        matRes.resourceIsNativeUnwrapped = true;
-        return true;
-    };
-    FinalizeDecodedPendingRawBufferSrv(device_.Get(), req, matRes, /*fromHistory=*/false, attachShadow);
-    if (xrayOn) {
-        ::QueryPerformanceCounter(&tXr2);
-        cpuMirrorStats_.xrayPendDecCnt.fetch_add(1ull, std::memory_order_relaxed);
-        if (!matRes.ok) {
-            cpuMirrorStats_.xrayPendDecNullCnt.fetch_add(1ull, std::memory_order_relaxed);
-        }
-    }
     CpuMirrorToken realTok{};
-    if (matRes.ok && mirror) {
-        (void)InternTokenFromPendingResult(matRes, realTok);
-    }
-    if (xrayOn) ::QueryPerformanceCounter(&tXr3);
-    // Register before publishing so a subsequent VA notification can find both
-    // the local slot and its history, even if the slot has been overwritten.
-    if (matRes.ok && matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
-        TrackDeferredVaSlot(matRes.deferredUmaTex.titleAddr, heap.heapId_, slotIndex, snapSeq);
-    } else if (matRes.ok && matRes.umaFallbackBufTitleVa != 0ull &&
-               deferredVaSlotCount_.load(std::memory_order_relaxed) < 32768ull) {
-        const bool trackLocalSlot = (slotIndex < heap.DirectVisibleCount());
-        TrackDeferredVaSlot(matRes.umaFallbackBufTitleVa,
-                            trackLocalSlot ? heap.heapId_ : 0ull,
-                            trackLocalSlot ? slotIndex : 0u,
-                            snapSeq);
-    }
-    if (xrayOn) {
-        ::QueryPerformanceCounter(&tXr4);
-        cpuMirrorStats_.xrayPendTrackTicks.fetch_add(
-            static_cast<UINT64>((tXr1.QuadPart - tXr0.QuadPart) + (tXr4.QuadPart - tXr3.QuadPart)),
-            std::memory_order_relaxed);
-        cpuMirrorStats_.xrayPendDecTicks.fetch_add(
-            static_cast<UINT64>(tXr2.QuadPart - tXr1.QuadPart), std::memory_order_relaxed);
-        cpuMirrorStats_.xrayPendInternTicks.fetch_add(
-            static_cast<UINT64>(tXr3.QuadPart - tXr2.QuadPart), std::memory_order_relaxed);
-    }
-    const PendingRawEpochStamp stamp = BuildPendingRawEpochStamp(
-        trackedReqVa, matRes.ok, realTok, decodeVaEpoch, decodeTopologyEpoch);
-    if (matRes.ok && matRes.isDeferredUmaTex &&
-        matRes.deferredUmaTex.titleAddr != 0ull &&
-        matRes.deferredUmaTex.titleAddr != trackedReqVa) {
-        TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, stamp.guardShard, stamp.epoch);
-    }
-    const auto classifyFastPending = [](const PendingRawMaterializeResult& r) noexcept -> uint8_t {
-        if (!r.ok) return PendingRawHistoryStore::kFastClassNull;
-        if (r.isDeferredUmaTex || r.isUav) return PendingRawHistoryStore::kFastClassNotBuffer;
-        if (r.useDefaultDesc) return PendingRawHistoryStore::kFastClassUnknown;
-        return (r.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
-            ? PendingRawHistoryStore::kFastClassBufferSrv
-            : PendingRawHistoryStore::kFastClassNotBuffer;
-    };
+    PendingRawEpochStamp stamp{};
+    uint8_t fastClass = PendingRawHistoryStore::kFastClassUnknown;
+    DecodePendingRawTransaction(
+        *this, cpuMirrorStats_, device_.Get(), fn, ctx, req,
+        /*fromHistory=*/false,
+        PhaseProfileRuntimeEnabled(),
+        [mirror] { return mirror; },
+        &heap, heap.heapId_, slotIndex, snapSeq,
+        reqVaShardTag, decodeVaEpoch, decodeTopologyEpoch,
+        deferredVaSlotCount_,
+        [this](const PendingRawWriteRequest& r, uint16_t shard, uint64_t epoch) noexcept {
+            return TrackConcretePendingRawVa(r, shard, epoch);
+        },
+        [this](const PendingRawMaterializeResult& r, CpuMirrorToken& tok) noexcept {
+            return InternTokenFromPendingResult(r, tok);
+        },
+        [this](UINT64 trackedVa, bool ok, const CpuMirrorToken& tok,
+               uint64_t vaEpoch, uint64_t topoEpoch) noexcept {
+            return BuildPendingRawEpochStamp(trackedVa, ok, tok, vaEpoch, topoEpoch);
+        },
+        [this](UINT64 va, uint64_t hid, UINT s, uint64_t s2) noexcept {
+            TrackDeferredVaSlot(va, hid, s, s2);
+        },
+        [this](UINT64 va, uint16_t shard, uint64_t epoch) noexcept {
+            TrackPendingRawVaAddress(va, shard, epoch);
+        },
+        PendingRawFastClassValues{
+            PendingRawHistoryStore::kFastClassUnknown,
+            PendingRawHistoryStore::kFastClassNotBuffer,
+            PendingRawHistoryStore::kFastClassBufferSrv,
+            PendingRawHistoryStore::kFastClassNull},
+        matRes, realTok, stamp, fastClass);
     const bool historyPublished = IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch) &&
         pendingRawHistory_.UpdateMaterialized(
-            snapSeq, matRes.ok, realTok, *this, stamp, classifyFastPending(matRes));
+            snapSeq, matRes.ok, realTok, *this, stamp, fastClass);
     bool seqMatched = false;
     {
         std::unique_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
@@ -1362,78 +1440,42 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     const uint64_t histTopologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
     const uint64_t histVaEpoch = ReadPendingRawVaEpoch(reqVaShardTag);
     PendingRawMaterializeResult matRes{};
-    descriptor_bridge_detail::CountRawDescriptorWork(
-        descriptor_bridge_detail::RawDescriptorWork::MatDecode);
-    LARGE_INTEGER tXr0{}, tXr1{}, tXr2{}, tXr3{}, tXr4{};
-    if (xrayOn) ::QueryPerformanceCounter(&tXr0);
-    const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, reqVaShardTag, histVaEpoch);
-    if (xrayOn) ::QueryPerformanceCounter(&tXr1);
-    (void)fn(ctx, req, false, matRes);
-    const auto attachHistoryShadow = [&](ID3D12Resource* srcRes, UINT64 startBytes, UINT64 spanBytes) noexcept -> bool {
-        D3D12_HEAP_PROPERTIES hp{};
-        if (!srcRes ||
-            FAILED(GetBufferBackingHeapProperties(*srcRes, &hp, nullptr)) ||
-            hp.Type == D3D12_HEAP_TYPE_READBACK) {
-            return false;
-        }
-        ComPtr<ID3D12Resource> shadowRes;
-        if (!AcquireUnalignedRawBufferShadow(srcRes, startBytes, spanBytes, false, shadowRes) || !shadowRes) {
-            return false;
-        }
-        matRes.uavShadow = BuildBufferRangeShadowEntry(
-            shadowRes, srcRes, startBytes, spanBytes, true, matRes.Projection());
-        d3d12_internal::translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
-        matRes.resource = std::move(shadowRes);
-        matRes.resourceIsNativeUnwrapped = true;
-        return true;
-    };
-    FinalizeDecodedPendingRawBufferSrv(device_.Get(), req, matRes, /*fromHistory=*/true, attachHistoryShadow);
-    if (xrayOn) {
-        ::QueryPerformanceCounter(&tXr2);
-        cpuMirrorStats_.xrayPendDecCnt.fetch_add(1ull, std::memory_order_relaxed);
-        if (!matRes.ok) {
-            cpuMirrorStats_.xrayPendDecNullCnt.fetch_add(1ull, std::memory_order_relaxed);
-        }
-    }
     CpuMirrorToken realTok{};
-    if (matRes.ok && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
-        (void)InternTokenFromPendingResult(matRes, realTok);
-    }
-    if (xrayOn) ::QueryPerformanceCounter(&tXr3);
-    if (matRes.ok && matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
-        TrackDeferredVaSlot(matRes.deferredUmaTex.titleAddr, 0ull, 0u, seq);
-    } else if (matRes.ok && matRes.umaFallbackBufTitleVa != 0ull &&
-               deferredVaSlotCount_.load(std::memory_order_relaxed) < 32768ull) {
-        TrackDeferredVaSlot(matRes.umaFallbackBufTitleVa, 0ull, 0u, seq);
-    }
-    if (xrayOn) {
-        ::QueryPerformanceCounter(&tXr4);
-        cpuMirrorStats_.xrayPendTrackTicks.fetch_add(
-            static_cast<UINT64>((tXr1.QuadPart - tXr0.QuadPart) + (tXr4.QuadPart - tXr3.QuadPart)),
-            std::memory_order_relaxed);
-        cpuMirrorStats_.xrayPendDecTicks.fetch_add(
-            static_cast<UINT64>(tXr2.QuadPart - tXr1.QuadPart), std::memory_order_relaxed);
-        cpuMirrorStats_.xrayPendInternTicks.fetch_add(
-            static_cast<UINT64>(tXr3.QuadPart - tXr2.QuadPart), std::memory_order_relaxed);
-    }
-    const PendingRawEpochStamp stamp = BuildPendingRawEpochStamp(
-        trackedReqVa, matRes.ok, realTok, histVaEpoch, histTopologyEpoch);
-    if (matRes.ok && matRes.isDeferredUmaTex &&
-        matRes.deferredUmaTex.titleAddr != 0ull &&
-        matRes.deferredUmaTex.titleAddr != trackedReqVa) {
-        TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, stamp.guardShard, stamp.epoch);
-    }
-    const auto classifyFastPending = [](const PendingRawMaterializeResult& r) noexcept -> uint8_t {
-        if (!r.ok) return PendingRawHistoryStore::kFastClassNull;
-        if (r.isDeferredUmaTex || r.isUav) return PendingRawHistoryStore::kFastClassNotBuffer;
-        if (r.useDefaultDesc) return PendingRawHistoryStore::kFastClassUnknown;
-        return (r.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
-            ? PendingRawHistoryStore::kFastClassBufferSrv
-            : PendingRawHistoryStore::kFastClassNotBuffer;
-    };
+    PendingRawEpochStamp stamp{};
+    uint8_t fastClass = PendingRawHistoryStore::kFastClassUnknown;
+    DecodePendingRawTransaction(
+        *this, cpuMirrorStats_, device_.Get(), fn, ctx, req,
+        /*fromHistory=*/true,
+        xrayOn,
+        [this] { return cpuCopyMirrorEnabled_.load(std::memory_order_acquire); },
+        nullptr, 0ull, 0u, seq,
+        reqVaShardTag, histVaEpoch, histTopologyEpoch,
+        deferredVaSlotCount_,
+        [this](const PendingRawWriteRequest& r, uint16_t shard, uint64_t epoch) noexcept {
+            return TrackConcretePendingRawVa(r, shard, epoch);
+        },
+        [this](const PendingRawMaterializeResult& r, CpuMirrorToken& tok) noexcept {
+            return InternTokenFromPendingResult(r, tok);
+        },
+        [this](UINT64 trackedVa, bool ok, const CpuMirrorToken& tok,
+               uint64_t vaEpoch, uint64_t topoEpoch) noexcept {
+            return BuildPendingRawEpochStamp(trackedVa, ok, tok, vaEpoch, topoEpoch);
+        },
+        [this](UINT64 va, uint64_t hid, UINT s, uint64_t s2) noexcept {
+            TrackDeferredVaSlot(va, hid, s, s2);
+        },
+        [this](UINT64 va, uint16_t shard, uint64_t epoch) noexcept {
+            TrackPendingRawVaAddress(va, shard, epoch);
+        },
+        PendingRawFastClassValues{
+            PendingRawHistoryStore::kFastClassUnknown,
+            PendingRawHistoryStore::kFastClassNotBuffer,
+            PendingRawHistoryStore::kFastClassBufferSrv,
+            PendingRawHistoryStore::kFastClassNull},
+        matRes, realTok, stamp, fastClass);
     if (!IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch) ||
         !pendingRawHistory_.UpdateMaterialized(
-            seq, matRes.ok, realTok, *this, stamp, classifyFastPending(matRes)) ||
+            seq, matRes.ok, realTok, *this, stamp, fastClass) ||
         !IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch)) {
         return false;
     }
@@ -1563,6 +1605,134 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
     } catch (const std::bad_alloc&) {
         return 0u;
     }
+    // Shared lazy-upgrade tail for the SRV and buffer-UAV branches. The
+    // caller holds the slot view stripe and heap mutex, has matched the
+    // lazy snapshot, and has already created the typed native view (and,
+    // for UAV, marked the resource/counter written). Returns false only
+    // when mirror publication fails; the lazy entry is then retained.
+    const auto commitLazyUpgradeLocked = [this, &heap](UINT slot, bool isUav,
+        ID3D12Resource* boundRes, ID3D12Resource* counterNative,
+        const void* descBytes, UINT encodedStride, const auto& projection,
+        UavShadowEntry& unalignedShadowEntry) -> bool {
+        UavShadowEntry rawTwinShadow{};
+        const bool directRawTwin =
+            slot < heap.DirectVisibleCount() && heap.HasRawTwinSlot(slot);
+        if (heap.HasRawTwinStaging()) {
+            if (isUav) {
+                WriteRawTwinUavToHandles(
+                    heap, boundRes, static_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(descBytes),
+                    heap.RawTwinStagingCpuAt(slot), {}, nullptr, &rawTwinShadow);
+            } else {
+                WriteRawTwinSrvToHandles(
+                    heap, boundRes, static_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(descBytes),
+                    heap.RawTwinStagingCpuAt(slot), {}, nullptr, &rawTwinShadow);
+            }
+        } else if (directRawTwin) {
+            if (isUav) {
+                WriteRawTwinUavToHandles(
+                    heap, boundRes, static_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(descBytes),
+                    {}, heap.RawTwinVisibleCpuAt(slot), nullptr, &rawTwinShadow);
+            } else {
+                WriteRawTwinSrvToHandles(
+                    heap, boundRes, static_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(descBytes),
+                    {}, heap.RawTwinVisibleCpuAt(slot), nullptr, &rawTwinShadow);
+            }
+        }
+        SetRawTwinShadowProjection(rawTwinShadow, unalignedShadowEntry, projection);
+        if (!unalignedShadowEntry.shadowResource && rawTwinShadow.shadowResource) {
+            unalignedShadowEntry = std::move(rawTwinShadow);
+            rawTwinShadow = {};
+        }
+        const Span span{&heap, slot, 1u};
+        if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_) {
+            CpuMirrorToken mirrorTok{};
+            bool hasTok = false;
+            if (isUav) {
+                hasTok = InternUavMirrorToken(
+                    boundRes, counterNative,
+                    static_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(descBytes),
+                    encodedStride, mirrorTok,
+                    unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr,
+                    false, projection.titleVa, projection.token, projection.counterToken);
+            } else {
+                hasTok = InternSrvMirrorToken(
+                    boundRes, static_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(descBytes),
+                    encodedStride, mirrorTok,
+                    unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr,
+                    SrvMirrorTokenUsage::Title, 0ull, projection.titleVa, projection.token);
+            }
+            if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
+                return false;
+            }
+        } else {
+            if (!Publish(span)) {
+                return false;
+            }
+        }
+        heap.SetEncodedStride(slot, encodedStride);
+        UavShadowEntry viewShadow;
+        if (boundRes == unalignedShadowEntry.shadowResource.Get()) {
+            viewShadow = unalignedShadowEntry;
+        }
+        if (unalignedShadowEntry.shadowResource) {
+            try {
+                heap.SetUavShadowLocked(slot, std::move(unalignedShadowEntry));
+                if (rawTwinShadow.shadowResource) {
+                    heap.SetRawTwinShadowLocked(slot, std::move(rawTwinShadow));
+                }
+                heap.SetMetaBit(slot);
+            } catch (const std::bad_alloc&) {
+            }
+        }
+        try {
+            auto view = std::make_shared<NativeView>();
+            view->resource = boundRes;
+            if (isUav) {
+                view->counter = counterNative;
+            }
+            view->unordered = isUav;
+            view->projection = projection;
+            SetNativeViewShadowSource(*view, viewShadow);
+            if (descBytes) {
+                if (isUav) {
+                    std::memcpy(&view->uav, descBytes, sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC));
+                } else {
+                    std::memcpy(&view->srv, descBytes, sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC));
+                }
+            }
+            const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(slot);
+            const UINT byteCount = heap.cpuRanges_[1].increment;
+            if (descBytes && byteCount <= 64u &&
+                descriptor_bridge_detail::SehCopyMemory(
+                    view->bytes.data(), reinterpret_cast<const void*>(nativeSlot.ptr), byteCount)) {
+                view->key = nextNativeViewKey_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            const uint64_t quickKey = view->key ? view->key : 1u;
+            (void)StoreNativeViewLocked(heap, slot, std::move(view));
+            heap.SetDirty(slot, false);
+            heap.slotQuickKeys_[slot].store(quickKey, std::memory_order_release);
+        } catch (const std::bad_alloc&) {
+            (void)ResetNativeViewLocked(heap, slot);
+        }
+        if (isUav) {
+            heap.lazyUavSlots_.erase(slot);
+        } else {
+            heap.lazySrvSlots_.erase(slot);
+        }
+        heap.SyncLazySlotCountsLocked(false);
+        const bool stillHasMeta =
+            heap.HasAnyUavShadowAtLocked(slot) ||
+            (isUav
+                ? (!heap.lazySrvSlots_.empty() &&
+                   heap.lazySrvSlots_.find(slot) != heap.lazySrvSlots_.end())
+                : (!heap.lazyUavSlots_.empty() &&
+                   heap.lazyUavSlots_.find(slot) != heap.lazyUavSlots_.end()));
+        if (!stillHasMeta) {
+            heap.ClearMetaBit(slot);
+        }
+        heap.InvalidateWriteMemo(slot);
+        return true;
+    };
     UINT upgraded = 0u;
     for (const auto& cand : pending) {
         const Span span{&heap, cand.slot, 1u};
@@ -1616,84 +1786,10 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             }
             const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(cand.slot);
             device_->CreateShaderResourceView(boundRes, effDesc, nativeSlot);
-            UavShadowEntry rawTwinShadow{};
-            const bool directRawTwin =
-                cand.slot < heap.DirectVisibleCount() && heap.HasRawTwinSlot(cand.slot);
-            if (heap.HasRawTwinStaging()) {
-                WriteRawTwinSrvToHandles(
-                    heap, boundRes, effDesc, heap.RawTwinStagingCpuAt(cand.slot), {},
-                    nullptr, &rawTwinShadow);
-            } else if (directRawTwin) {
-                WriteRawTwinSrvToHandles(
-                    heap, boundRes, effDesc, {}, heap.RawTwinVisibleCpuAt(cand.slot),
-                    nullptr, &rawTwinShadow);
+            if (commitLazyUpgradeLocked(cand.slot, /*isUav=*/false, boundRes, nullptr,
+                    effDesc, encodedStride, projection, unalignedShadowEntry)) {
+                ++upgraded;
             }
-            SetRawTwinShadowProjection(rawTwinShadow, unalignedShadowEntry, projection);
-            if (!unalignedShadowEntry.shadowResource && rawTwinShadow.shadowResource) {
-                unalignedShadowEntry = std::move(rawTwinShadow);
-                rawTwinShadow = {};
-            }
-            if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_) {
-                CpuMirrorToken mirrorTok{};
-                const bool hasTok = InternSrvMirrorToken(boundRes, effDesc, encodedStride, mirrorTok,
-                    unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr,
-                    SrvMirrorTokenUsage::Title, 0ull, projection.titleVa, projection.token);
-                if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
-                    continue;
-                }
-            } else {
-                if (!Publish(span)) {
-                    continue;
-                }
-            }
-            heap.SetEncodedStride(cand.slot, encodedStride);
-            UavShadowEntry viewShadow;
-            if (boundRes == unalignedShadowEntry.shadowResource.Get()) {
-                viewShadow = unalignedShadowEntry;
-            }
-            if (unalignedShadowEntry.shadowResource) {
-                try {
-                    heap.SetUavShadowLocked(cand.slot, std::move(unalignedShadowEntry));
-                    if (rawTwinShadow.shadowResource) {
-                        heap.SetRawTwinShadowLocked(cand.slot, std::move(rawTwinShadow));
-                    }
-                    heap.SetMetaBit(cand.slot);
-                } catch (const std::bad_alloc&) {
-                }
-            }
-            try {
-                auto view = std::make_shared<NativeView>();
-                view->resource = boundRes;
-                view->unordered = false;
-                view->projection = projection;
-                SetNativeViewShadowSource(*view, viewShadow);
-                if (effDesc) {
-                    std::memcpy(&view->srv, effDesc, sizeof(*effDesc));
-                }
-                const UINT byteCount = heap.cpuRanges_[1].increment;
-                if (effDesc && byteCount <= 64u &&
-                    descriptor_bridge_detail::SehCopyMemory(
-                        view->bytes.data(), reinterpret_cast<const void*>(nativeSlot.ptr), byteCount)) {
-                    view->key = nextNativeViewKey_.fetch_add(1u, std::memory_order_relaxed);
-                }
-                const uint64_t quickKey = view->key ? view->key : 1u;
-                (void)StoreNativeViewLocked(heap, cand.slot, std::move(view));
-                heap.SetDirty(cand.slot, false);
-                heap.slotQuickKeys_[cand.slot].store(quickKey, std::memory_order_release);
-            } catch (const std::bad_alloc&) {
-                (void)ResetNativeViewLocked(heap, cand.slot);
-            }
-            heap.lazySrvSlots_.erase(it);
-            heap.SyncLazySlotCountsLocked(false);
-            const bool stillHasMeta =
-                heap.HasAnyUavShadowAtLocked(cand.slot) ||
-                (!heap.lazyUavSlots_.empty() &&
-                 heap.lazyUavSlots_.find(cand.slot) != heap.lazyUavSlots_.end());
-            if (!stillHasMeta) {
-                heap.ClearMetaBit(cand.slot);
-            }
-            heap.InvalidateWriteMemo(cand.slot);
-            ++upgraded;
             continue;
         }
 
@@ -1761,86 +1857,10 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             if (counterNative) {
                 GpuWrittenResourceTracker::Instance().MarkWritten(counterNative, 0ull, UINT64_MAX);
             }
-            UavShadowEntry rawTwinShadow{};
-            const bool directRawTwin =
-                cand.slot < heap.DirectVisibleCount() && heap.HasRawTwinSlot(cand.slot);
-            if (heap.HasRawTwinStaging()) {
-                WriteRawTwinUavToHandles(
-                    heap, boundRes, finalDesc, heap.RawTwinStagingCpuAt(cand.slot), {},
-                    nullptr, &rawTwinShadow);
-            } else if (directRawTwin) {
-                WriteRawTwinUavToHandles(
-                    heap, boundRes, finalDesc, {}, heap.RawTwinVisibleCpuAt(cand.slot),
-                    nullptr, &rawTwinShadow);
+            if (commitLazyUpgradeLocked(cand.slot, /*isUav=*/true, boundRes, counterNative,
+                    finalDesc, encodedStride, projection, unalignedShadowEntry)) {
+                ++upgraded;
             }
-            SetRawTwinShadowProjection(rawTwinShadow, unalignedShadowEntry, projection);
-            if (!unalignedShadowEntry.shadowResource && rawTwinShadow.shadowResource) {
-                unalignedShadowEntry = std::move(rawTwinShadow);
-                rawTwinShadow = {};
-            }
-            if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_) {
-                CpuMirrorToken mirrorTok{};
-                const bool hasTok = InternUavMirrorToken(
-                    boundRes, counterNative, finalDesc, encodedStride, mirrorTok,
-                    unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr,
-                    false, projection.titleVa, projection.token, projection.counterToken);
-                if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
-                    continue;
-                }
-            } else {
-                if (!Publish(span)) {
-                    continue;
-                }
-            }
-            heap.SetEncodedStride(cand.slot, encodedStride);
-            UavShadowEntry viewShadow;
-            if (boundRes == unalignedShadowEntry.shadowResource.Get()) {
-                viewShadow = unalignedShadowEntry;
-            }
-            if (unalignedShadowEntry.shadowResource) {
-                try {
-                    heap.SetUavShadowLocked(cand.slot, std::move(unalignedShadowEntry));
-                    if (rawTwinShadow.shadowResource) {
-                        heap.SetRawTwinShadowLocked(cand.slot, std::move(rawTwinShadow));
-                    }
-                    heap.SetMetaBit(cand.slot);
-                } catch (const std::bad_alloc&) {
-                }
-            }
-            try {
-                auto view = std::make_shared<NativeView>();
-                view->resource = boundRes;
-                view->counter = counterNative;
-                view->unordered = true;
-                view->projection = projection;
-                SetNativeViewShadowSource(*view, viewShadow);
-                if (finalDesc) {
-                    std::memcpy(&view->uav, finalDesc, sizeof(*finalDesc));
-                }
-                const UINT byteCount = heap.cpuRanges_[1].increment;
-                if (finalDesc && byteCount <= 64u &&
-                    descriptor_bridge_detail::SehCopyMemory(
-                        view->bytes.data(), reinterpret_cast<const void*>(nativeSlot.ptr), byteCount)) {
-                    view->key = nextNativeViewKey_.fetch_add(1u, std::memory_order_relaxed);
-                }
-                const uint64_t quickKey = view->key ? view->key : 1u;
-                (void)StoreNativeViewLocked(heap, cand.slot, std::move(view));
-                heap.SetDirty(cand.slot, false);
-                heap.slotQuickKeys_[cand.slot].store(quickKey, std::memory_order_release);
-            } catch (const std::bad_alloc&) {
-                (void)ResetNativeViewLocked(heap, cand.slot);
-            }
-            heap.lazyUavSlots_.erase(it);
-            heap.SyncLazySlotCountsLocked(false);
-            const bool stillHasMeta =
-                heap.HasAnyUavShadowAtLocked(cand.slot) ||
-                (!heap.lazySrvSlots_.empty() &&
-                 heap.lazySrvSlots_.find(cand.slot) != heap.lazySrvSlots_.end());
-            if (!stillHasMeta) {
-                heap.ClearMetaBit(cand.slot);
-            }
-            heap.InvalidateWriteMemo(cand.slot);
-            ++upgraded;
             continue;
         }
 
