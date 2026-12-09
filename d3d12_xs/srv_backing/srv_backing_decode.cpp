@@ -2045,8 +2045,8 @@ private:
             // unchanged because fenceReady gates the conjunction anyway.
             bool consumerReady = false;
             if (fenceReady &&
-                rp.retireConsumerSnapshot.state ==
-                    pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                rp.retireConsumerSnapshot.state !=
+                    pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Failed) {
                 consumerReady = !rp.retireConsumerSnapshot.fences ||
                     pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerSnapshot.fences);
             }

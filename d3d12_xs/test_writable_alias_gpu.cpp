@@ -3951,6 +3951,14 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                     // Gate 1 (descriptor purge ack): both pieces' copies are flushed
                     // above and no consumer snapshot was captured at retire time, so
                     // only the unacknowledged purge sequence keeps them resting.
+                    // The tri-state snapshot treats a missing provider as not
+                    // ready, so register a complete-empty provider for the
+                    // drain-time recollection; it is removed after this gate.
+                    const auto purgeCompleteProvider = +[](ID3D12Device*, std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>&) noexcept -> bool {
+                        return true;
+                    };
+                    auto& purgeWaitRegistry = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+                    static_cast<void>(purgeWaitRegistry.RegisterConsumerQueueFenceProvider(purgeCompleteProvider));
                     pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
                     const auto stPurgeBlocked = pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
                     if (slabOk && stPurgeBlocked.sparseRestingPieces < 2ull) {
@@ -3967,6 +3975,7 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                             static_cast<unsigned long long>(stDrained.sparseUsedBytes));
                         slabOk = false;
                     }
+                    purgeWaitRegistry.UnregisterConsumerQueueFenceProvider(purgeCompleteProvider);
                     // The arena chunk becomes idle at the current fake time; the
                     // idle-cooldown checks below measure from this drain.
                     const ULONGLONG tUnpin = tRetire;
@@ -8130,7 +8139,18 @@ std::vector<CaseSpec> BuildCaseRegistry()
             return pc_compat::tests::resources::RunP06AuxQueueOverlapOracle(state->device.Get());
         }});
     cases.push_back(makeGpu("hwrt-gpu", "T12 HWRT RemapInstances/ProjectedSlab GPU & P1-M4 AS/Card/SparsePositions",
-        [](ID3D12Device& dev) { return RunHwRtGpuOracle(dev); }));
+        [](ID3D12Device& dev) {
+            // Tri-state unmap defers while no consumer provider is registered;
+            // this oracle owns no consumer queues, so report complete-empty.
+            const auto completeProvider = +[](ID3D12Device*, std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>&) noexcept -> bool {
+                return true;
+            };
+            auto& waitRegistry = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+            static_cast<void>(waitRegistry.RegisterConsumerQueueFenceProvider(completeProvider));
+            const bool ok = RunHwRtGpuOracle(dev);
+            waitRegistry.UnregisterConsumerQueueFenceProvider(completeProvider);
+            return ok;
+        }));
     cases.push_back(CaseSpec{
         "hwrt-batch-input-validation", "gpu", "hwrt,resources",
         kDepGpu | pc_compat::test_runner::kDepHwOpt, false, false, false,

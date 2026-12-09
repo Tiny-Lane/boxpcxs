@@ -1518,9 +1518,10 @@ public:
         if (!initialized_ || closing_) {
             return false;
         }
-        // Only a complete snapshot proves there is no pending consumer; an
-        // Empty/Failed snapshot retains the deferred dependency instead.
-        if (consumerSnapshotStatus == uma_upload::ConsumerFenceSnapshotStatus::Complete &&
+        // A Failed snapshot may hide pending consumers and retains the
+        // deferred dependency. Complete and Empty (no provider registered,
+        // hence no consumer fence source) prove readiness from their fences.
+        if (consumerSnapshotStatus != uma_upload::ConsumerFenceSnapshotStatus::Failed &&
             uma_upload::AreConsumerQueueFencesCompleted(consumerFences)) {
             return AppendPendingUnmapLocked(resource, startTile, tileCount, retiredTiles, {});
         }
@@ -2012,8 +2013,8 @@ private:
         size_t write = 0u;
         for (size_t i = 0u; i < deferredUnmaps_.size(); ++i) {
             auto& deferred = deferredUnmaps_[i];
-            if (deferred.consumerSnapshotStatus ==
-                    uma_upload::ConsumerFenceSnapshotStatus::Complete &&
+            if (deferred.consumerSnapshotStatus !=
+                    uma_upload::ConsumerFenceSnapshotStatus::Failed &&
                 uma_upload::AreConsumerQueueFencesCompleted(deferred.consumerFences) &&
                 AppendPendingUnmapLocked(
                     deferred.resource, deferred.startTile, deferred.tileCount, deferred.retiredTiles, {})) {
