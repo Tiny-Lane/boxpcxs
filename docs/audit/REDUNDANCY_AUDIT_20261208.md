@@ -8,6 +8,8 @@
 
 ## 0. 本轮收口与未验收范围
 
+本次独立清理批次已分档：已验收项从[清理计划](REDUNDANCY_CLEANUP_PLAN_20261209.md)移除；仍缺故障注入的 R34/R64 保留。Voxel 与最终严格门禁使用不同 DLL，详见[运行时验收](D3D12_RUNTIME_REWORK_20261208.md)。
+
 - `dc08527` 后，Barrier/外部状态 `4991b88`、提交与 readback `309209f`、共享 fixture `d951cb7`、绑定/UMA 行为 TU `e1aa8a6` 已进入 main。复查时合并完成；此前的冲突状态不是当前阻塞。
 - Wave A+B Release 的 `strict_gate_receipt.log` 实录 224/224，0 失败、0 跳过；两轮实机均按 320 s 时限结束，0 崩溃、0 录制/Close 失败。证据只归属 DLL SHA-256 前缀 `1A8BC0AB`；不将该门禁归到最新 HEAD。更早 Step 2c 的 Device Hung 仍是需保留的历史复现。
 - 从活跃清单移除已修正的格式文档差异，以及已经被拆分提交替代的旧大文件/大函数组织待办；拆分后的构建、case 覆盖、正向 GPU oracle 仍由 V01/V02 验证。剩余跨文件职责项仅在等价输入、断言与运行结果匹配后移除。
