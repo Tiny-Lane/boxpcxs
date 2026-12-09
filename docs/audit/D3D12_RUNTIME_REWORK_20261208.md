@@ -428,6 +428,12 @@ ABI 边界：本机 GDKX 261000 Gen9 可核 `Signal2X/SignalX` 签名；现行�
 
 处理顺序：构建阻塞（CopyArm、XMem 用例）与 R38、H04b 已按上表修复并复跑；GPU 时长换算与 RGB9E5 格式一致性已实测核对并修复。下一步关闭 C01/C04 保活与 R36 实际发布边界，并显式运行 `r66-*`/`r67-*` 定向用例。验收归属实际源码及产物指纹，已修子项和未验证扩展不混算。
 
+### 2026-12-09（北京时间）：全部修复后游戏运行验证
+
+- 运行：`verify_auditbatch_gameverify`，Release、XSS、FSR Off（锁定），部署 DLL `b4faa44e0c29ffd0b6b928b8edb5bea9df93f741147d1f11f0475412943dd86b`（与构建产物哈希一致），场景 `opening_and_gameplay`，210 秒按时限结束（`timeout_ok`，宿主 0 崩溃）。菜单预热 cs=1034/1034（fail=0）、gfx=1319/1319（stale=0，fail=0）。
+- 结果：4692 次 Present 中 107 个 3D 帧（均值 1157.81 ms，与既有基线同量级，不作性能结论）；`cmdlist_rec_fail=0`、`cmdlist_close_fail=0`、无 device failure；TR_SKIP/TR_GFX/TR_IND 跳过计数均为 0，FSR dispatch_sdk_ok=0/dispatch_fb_ok=0（Off 旁路）。75 张采集（47 张非纯色 3D）中，过场画面与暂停菜单均可见场景与 HUD；单张过曝亮帧出现在过场淡入段，不据此判定曝光或画面正确性。
+- 本轮结论限于：修复后 DLL 在既定路线上可完整启动、预热并运行至时限结束，无崩溃、设备移除或录制失败。室内闪烁、光照与几何像素级验收仍按 C05 待办，不以本次运行关闭。
+
 ## 2. 正确性任务（先于激进性能改动）
 
 | ID / 优先级 | 修改范围与参考 | 实施和验收 |
