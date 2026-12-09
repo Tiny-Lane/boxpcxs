@@ -1006,12 +1006,12 @@ public:
                 if (chunkMatch == 1) {
                     Microsoft::WRL::ComPtr<ID3D12Resource> hitRes;
                     if (TryGrabLiveEntry(
-                            largeCover.isDynamic, largeCover.slabIdx,
+                            /*isDynamic=*/false, largeCover.slabIdx,
                             largeCover.slabGen, largeCover.pieceId, hitRes)) {
                         const UINT64 subSlabOffset = largeCover.slabOffset + relOff;
                         InsertIndexEntry(shard, key, IndexEntry{
                             subSlabOffset, subLo, subHi, largeCover.slabGen, curMappingGen,
-                            largeCover.pieceId, largeCover.slabIdx, largeCover.isDynamic, true, false, subSamples});
+                            largeCover.pieceId, largeCover.slabIdx, /*isDynamic=*/false, true, false, subSamples});
                         outResource = std::move(hitRes);
                         outFirstElement = subSlabOffset / static_cast<UINT64>(elemBytes);
                         largeCoverHits_.fetch_add(1ull, std::memory_order_relaxed);
@@ -1026,7 +1026,7 @@ public:
                 } else if (chunkMatch == 0) {
                     if (largeCover.mappingGen == curMappingGen) {
                         seenBeforeWithDifferentContent = true;
-                        if (!largeCover.isDynamic && largeCover.pieceId != 0ull && mutatedStaticPieceId == 0ull) {
+                        if (largeCover.pieceId != 0ull && mutatedStaticPieceId == 0ull) {
                             mutatedStaticPieceId = largeCover.pieceId;
                         }
                     }
@@ -1246,7 +1246,7 @@ public:
                 }
                 RecordLargeStaticSpan(
                     uploadAddr, uploadBytes, allocOffset,
-                    allocSlotGen, curMappingGen, allocPieceId, allocSlotIdx, false,
+                    allocSlotGen, curMappingGen, allocPieceId, allocSlotIdx,
                     largeChunkHashes, chunkCount);
             }
         }
@@ -2119,10 +2119,8 @@ private:
         UINT64 sizeBytes = 0ull;
         UINT64 slabOffset = 0ull;
         uint64_t slabGen = 0ull;
-        uint64_t pieceId = 0ull;
         uint32_t slabIdx = 0u;
         uint16_t chunkCount = 0u;
-        bool isDynamic = false;
     };
 
     struct LargeStaticSpan {
@@ -2133,7 +2131,6 @@ private:
         uint64_t mappingGen = 0ull;
         uint64_t pieceId = 0ull;
         uint32_t slabIdx = 0u;
-        bool isDynamic = false;
         uint16_t chunkCount = 0u;
         std::array<uint64_t, kMaxLargeChunks> chunkHashes{};
     };
@@ -2188,7 +2185,7 @@ private:
     {
         return LargeSpanBounds{
             sp.baseAddr, sp.sizeBytes, sp.slabOffset,
-            sp.slabGen, sp.pieceId, sp.slabIdx, sp.chunkCount, sp.isDynamic};
+            sp.slabGen, sp.slabIdx, sp.chunkCount};
     }
 
     static size_t HashIndexKey(const IndexKey& k) noexcept { return IndexKeyHash{}(k); }
@@ -3361,7 +3358,7 @@ private:
                 }
                 const UINT64 relOff = cpuAddr - b.baseAddr;
                 if (((b.slabOffset + relOff) % alignBytes) != 0ull) continue;
-                if (!IsContainerGenLive(b.isDynamic, b.slabIdx, b.slabGen)) continue;
+                if (!IsContainerGenLive(/*isDynamic=*/false, b.slabIdx, b.slabGen)) continue;
                 const UINT64 firstChunk = relOff / kLargeChunkBytes;
                 const UINT64 lastChunk = (relOff + copyBytes - 1ull) / kLargeChunkBytes;
                 const UINT64 checkEnd = (std::min)((lastChunk + 1ull) * kLargeChunkBytes, b.sizeBytes);
@@ -3376,7 +3373,7 @@ private:
 
     void RecordLargeStaticSpan(UINT64 baseAddr, UINT64 sizeBytes, UINT64 slabOffset,
                                uint64_t slabGen, uint64_t mappingGen, uint64_t pieceId,
-                               uint32_t slabIdx, bool isDynamic,
+                               uint32_t slabIdx,
                                const std::array<uint64_t, kMaxLargeChunks>& chunkHashes,
                                uint16_t chunkCount) noexcept
     {
@@ -3385,7 +3382,7 @@ private:
         LargeSpanShard& lShard = largeSpanShards_[shardIdx];
         ExclusiveSrwLockGuard writeGuard(lShard.lock);
         const LargeStaticSpan incoming{
-            baseAddr, sizeBytes, slabOffset, slabGen, mappingGen, pieceId, slabIdx, isDynamic, chunkCount, chunkHashes};
+            baseAddr, sizeBytes, slabOffset, slabGen, mappingGen, pieceId, slabIdx, chunkCount, chunkHashes};
         const LargeSpanBounds incomingBounds = MakeLargeSpanBounds(incoming);
         for (size_t i = 0u; i < lShard.spans.size(); ++i) {
             if (lShard.bounds[i].baseAddr == baseAddr && lShard.bounds[i].sizeBytes == sizeBytes) {
@@ -3399,7 +3396,7 @@ private:
             size_t wp = 0u;
             for (size_t i = 0u; i < prevSize; ++i) {
                 const auto& b = lShard.bounds[i];
-                if (b.chunkCount != 0u && IsContainerGenLive(b.isDynamic, b.slabIdx, b.slabGen)) {
+                if (b.chunkCount != 0u && IsContainerGenLive(/*isDynamic=*/false, b.slabIdx, b.slabGen)) {
                     if (wp != i) {
                         lShard.spans[wp] = lShard.spans[i];
                         lShard.bounds[wp] = b;
