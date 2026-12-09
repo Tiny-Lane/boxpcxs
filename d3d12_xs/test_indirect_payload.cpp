@@ -20,31 +20,13 @@
 using Microsoft::WRL::ComPtr;
 using pc_compat::IndirectArgumentKind;
 using pc_compat::ScarlettIndirectClampPass;
+using pc_compat::test_fixtures::CreateCommittedBuffer;
+using pc_compat::test_fixtures::CreateSeededUploadBuffer;
+using pc_compat::test_fixtures::RecordCopyCommonBufferToReadback;
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (false)
 
 namespace {
-
-HRESULT MakeBuffer(ID3D12Device* device, D3D12_HEAP_TYPE type,
-                   D3D12_RESOURCE_STATES state, UINT64 size,
-                   ID3D12Resource** out,
-                   D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
-{
-    return pc_compat::test_fixtures::CreateCommittedBuffer(device, type, state, size, out, flags);
-}
-
-HRESULT MakeSeededUploadBuffer(ID3D12Device* device, const void* data, UINT64 size,
-                               ID3D12Resource** out)
-{
-    return pc_compat::test_fixtures::CreateSeededUploadBuffer(device, data, size, out);
-}
-
-void CopyCommonToReadback(ID3D12GraphicsCommandList* list, ID3D12Resource* readback,
-                          ID3D12Resource* res, UINT dstOffset, UINT bytes)
-{
-    pc_compat::test_fixtures::RecordCopyCommonBufferToReadback(
-        list, readback, dstOffset, res, 0ull, bytes);
-}
 
 struct IndirectPayloadGpuFixture {
     pc_compat::test_fixtures::NativeDeviceFixture deviceFixture;
@@ -401,11 +383,11 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
                        0xabcdabcdu, 0xffffffffu, 65u, 9u, 1u, 0x20u};
     const UINT actualCount = 2u;
     ComPtr<ID3D12Resource> upload, source, count, readback;
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, input, sizeof(input), upload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, input, sizeof(input), upload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
                                D3D12_RESOURCE_STATE_COPY_DEST, sizeof(input), source.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, &actualCount, sizeof(actualCount), count.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, &actualCount, sizeof(actualCount), count.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                D3D12_RESOURCE_STATE_COPY_DEST, 512u, readback.GetAddressOf())));
 
     list->CopyBufferRegion(source.Get(), 0u, upload.Get(), 0u, sizeof(input));
@@ -489,8 +471,8 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
     std::memcpy(draws.data() + drawCount * 4u + 4u + 5u, rejectedIndexed, sizeof(rejectedIndexed));
 
     ComPtr<ID3D12Resource> drawUpload, drawSource;
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, draws.data(), sizeof(draws), drawUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, draws.data(), sizeof(draws), drawUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
                                D3D12_RESOURCE_STATE_COPY_DEST, sizeof(draws), drawSource.GetAddressOf())));
     list->CopyBufferRegion(drawSource.Get(), 0u, drawUpload.Get(), 0u, sizeof(draws));
     barrier.Transition = {drawSource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -587,8 +569,8 @@ int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
         3u, 1u, 4u, 5u,              // remains valid after the former recording quota
     };
     ComPtr<ID3D12Resource> guardUpload, readback;
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, guardInput, sizeof(guardInput), guardUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, guardInput, sizeof(guardInput), guardUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                D3D12_RESOURCE_STATE_COPY_DEST, 256u, readback.GetAddressOf())));
 
     ScarlettIndirectClampPass::ListScratch guard, grown;
@@ -636,9 +618,9 @@ int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
     CHECK(grown.BudgetProbe(3u) == nullptr);
 
     // The original scratch and its replacement must both stay live.
-    CopyCommonToReadback(list, readback.Get(), guard.Arguments(), 0u, 48u);
-    CopyCommonToReadback(list, readback.Get(), grown.Arguments(), 48u, 32u);
-    CopyCommonToReadback(list, readback.Get(), grown.Budget(), 80u, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 0u, guard.Arguments(), 0ull, 48u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 48u, grown.Arguments(), 0ull, 32u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 80u, grown.Budget(), 0ull, 8u);
     CHECK(fx.SubmitAndWait() == 0);
 
     // A new recording resets the budget even if the scratch is reused after GPU completion.
@@ -648,8 +630,8 @@ int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
     guarded.dstArgsOffsetBytes = 0u;
     CHECK(SUCCEEDED(pass.Record(list, grown, guardUpload.Get(), nullptr, guarded)));
     pass.FinalizeListToCommon(list, grown);
-    CopyCommonToReadback(list, readback.Get(), grown.Arguments(), 96u, 16u);
-    CopyCommonToReadback(list, readback.Get(), grown.Budget(), 112u, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 96u, grown.Arguments(), 0ull, 16u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 112u, grown.Budget(), 0ull, 8u);
     CHECK(fx.SubmitAndWait() == 0);
 
     const D3D12_RANGE readRange{0u, 128u};
@@ -708,11 +690,11 @@ int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
         0x22222222u, 1048577u * 4u, 2u, 1u, 0x20u, 0xfeed0002u, // divides to 1048577x1x1 -> fallback 65535
     };
     ComPtr<ID3D12Resource> wideUpload, wideThreadUpload, readback;
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, wideInput, sizeof(wideInput), wideUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, wideThreadInput, sizeof(wideThreadInput), wideThreadUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, wideInput, sizeof(wideInput), wideUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, wideThreadInput, sizeof(wideThreadInput), wideThreadUpload.GetAddressOf())));
     constexpr UINT wideBatchOutBytes = wideBytes + sizeof(wideThreadInput);
     constexpr UINT rbTotal = wideBytes + 8u + wideBatchOutBytes + 8u;
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                D3D12_RESOURCE_STATE_COPY_DEST, rbTotal, readback.GetAddressOf())));
 
     // Standalone Record path
@@ -725,8 +707,8 @@ int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
     wideOpts.maxRecords = wideRecords;
     CHECK(SUCCEEDED(pass.Record(list, wideScratch, wideUpload.Get(), nullptr, wideOpts)));
     pass.FinalizeListToCommon(list, wideScratch);
-    CopyCommonToReadback(list, readback.Get(), wideScratch.Arguments(), 0u, wideBytes);
-    CopyCommonToReadback(list, readback.Get(), wideScratch.Budget(), wideBytes, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 0u, wideScratch.Arguments(), 0ull, wideBytes);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), wideBytes, wideScratch.Budget(), 0ull, 8u);
 
     // Live-batch path + kFlagXboxDispatchX thread-dimensions fallback parity
     ScarlettIndirectClampPass::ListScratch wideBatchScratch;
@@ -763,8 +745,8 @@ int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
 
     constexpr UINT batchReadAt = wideBytes + 8u;
     constexpr UINT batchBudgetAt = batchReadAt + wideBatchOutBytes;
-    CopyCommonToReadback(list, readback.Get(), wideBatchScratch.Arguments(), batchReadAt, wideBatchOutBytes);
-    CopyCommonToReadback(list, readback.Get(), wideBatchScratch.Budget(), batchBudgetAt, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), batchReadAt, wideBatchScratch.Arguments(), 0ull, wideBatchOutBytes);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), batchBudgetAt, wideBatchScratch.Budget(), 0ull, 8u);
     CHECK(fx.SubmitAndWait() == 0);
 
     const D3D12_RANGE readRange{0u, rbTotal};
@@ -819,7 +801,7 @@ int TestIndirectMeshLayoutsGpu(IndirectPayloadGpuFixture& fx)
     const UINT adjacentMeshRecord[]{0x55555555u, 19u, 1u, 1u, 0x5555u, 0x6666u};
 
     ComPtr<ID3D12Resource> meshUpload, readback;
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
                                D3D12_RESOURCE_STATE_GENERIC_READ,
                                meshWindowEnd + sizeof(adjacentMeshRecord), meshUpload.GetAddressOf())));
     {
@@ -833,7 +815,7 @@ int TestIndirectMeshLayoutsGpu(IndirectPayloadGpuFixture& fx)
     constexpr UINT meshSingleAt = 0u;
     constexpr UINT meshBatchAt = sizeof(meshInput) + 8u;
     constexpr UINT rbTotal = meshBatchAt + sizeof(meshInput) + 8u;
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                D3D12_RESOURCE_STATE_COPY_DEST, rbTotal, readback.GetAddressOf())));
 
     std::array<ScarlettIndirectClampPass::ListScratch, 2u> meshScratches;
@@ -891,8 +873,8 @@ int TestIndirectMeshLayoutsGpu(IndirectPayloadGpuFixture& fx)
         }
         pass.FinalizeListToCommon(list, meshScratch, batched ? appendedMeshProbe.Get() : nullptr);
         const UINT readAt = batched ? meshBatchAt : meshSingleAt;
-        CopyCommonToReadback(list, readback.Get(), meshScratch.Arguments(), readAt, sizeof(meshInput));
-        CopyCommonToReadback(list, readback.Get(), meshScratch.Budget(), readAt + sizeof(meshInput), 8u);
+        RecordCopyCommonBufferToReadback(list, readback.Get(), readAt, meshScratch.Arguments(), 0ull, sizeof(meshInput));
+        RecordCopyCommonBufferToReadback(list, readback.Get(), readAt + sizeof(meshInput), meshScratch.Budget(), 0ull, 8u);
     }
     CHECK(fx.SubmitAndWait() == 0);
 
@@ -956,9 +938,9 @@ int TestIndirectCountedAggregateParityGpu(IndirectPayloadGpuFixture& fx)
     aggregateInput[(aggregateActive - 1u) * 4u] = 3u;
 
     ComPtr<ID3D12Resource> aggregateUpload, aggregateCount, readback;
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, aggregateInput.data(), sizeof(aggregateInput), aggregateUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, &aggregateActive, sizeof(aggregateActive), aggregateCount.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, aggregateInput.data(), sizeof(aggregateInput), aggregateUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, &aggregateActive, sizeof(aggregateActive), aggregateCount.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                D3D12_RESOURCE_STATE_COPY_DEST, aggregateReadEnd, readback.GetAddressOf())));
 
     ScarlettIndirectClampPass::ListScratch aggregateSingle, aggregateBatch;
@@ -975,8 +957,8 @@ int TestIndirectCountedAggregateParityGpu(IndirectPayloadGpuFixture& fx)
     aggregate.writeCountToScratch = true;
     CHECK(SUCCEEDED(pass.Record(list, aggregateSingle, aggregateUpload.Get(), aggregateCount.Get(), aggregate)));
     pass.FinalizeListToCommon(list, aggregateSingle);
-    CopyCommonToReadback(list, readback.Get(), aggregateSingle.Arguments(), aggregateSingleAt, aggregateSpan);
-    CopyCommonToReadback(list, readback.Get(), aggregateSingle.Budget(), aggregateSingleAt + aggregateSpan, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), aggregateSingleAt, aggregateSingle.Arguments(), 0ull, aggregateSpan);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), aggregateSingleAt + aggregateSpan, aggregateSingle.Budget(), 0ull, 8u);
 
     ScarlettIndirectClampPass::BatchJob aggregateJob{};
     aggregateJob.source = aggregateUpload.Get();
@@ -985,8 +967,8 @@ int TestIndirectCountedAggregateParityGpu(IndirectPayloadGpuFixture& fx)
     CHECK(SUCCEEDED(pass.OpenLiveBatch(list, aggregateBatch, 4u, 5u, thread, nullptr, 0u, aggregateJob)));
     aggregateBatch.CloseLiveBatch();
     pass.FinalizeListToCommon(list, aggregateBatch);
-    CopyCommonToReadback(list, readback.Get(), aggregateBatch.Arguments(), aggregateBatchAt, aggregateSpan);
-    CopyCommonToReadback(list, readback.Get(), aggregateBatch.Budget(), aggregateBatchAt + aggregateSpan, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), aggregateBatchAt, aggregateBatch.Arguments(), 0ull, aggregateSpan);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), aggregateBatchAt + aggregateSpan, aggregateBatch.Budget(), 0ull, 8u);
 
     CHECK(fx.SubmitAndWait() == 0);
 
@@ -1048,16 +1030,16 @@ int TestIndirectHeterogeneousBatchAndReclaimGpu(IndirectPayloadGpuFixture& fx)
         0x22222222u, 65536u, 1u, 1u, 0xcccc3333u, 0xdddd4444u,
     };
     ComPtr<ID3D12Resource> hetBufA, hetBufB, hetUnbound, readback;
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, hetBufAData, sizeof(hetBufAData), hetBufA.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, hetBufBData, sizeof(hetBufBData), hetBufB.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, hetBufAData, sizeof(hetBufAData), hetBufA.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, hetBufBData, sizeof(hetBufBData), hetBufB.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
                                D3D12_RESOURCE_STATE_GENERIC_READ, 64u, hetUnbound.GetAddressOf())));
     constexpr UINT hetOutBytes = 176u;
     constexpr UINT reclaimOutBytes = 8u * 16u;
     constexpr UINT hetBudgetAt = hetOutBytes;
     constexpr UINT reclaimReadAt = hetBudgetAt + 8u;
     constexpr UINT rbTotal = reclaimReadAt + reclaimOutBytes;
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                D3D12_RESOURCE_STATE_COPY_DEST, rbTotal, readback.GetAddressOf())));
 
     ScarlettIndirectClampPass::ListScratch hetScratch;
@@ -1136,8 +1118,8 @@ int TestIndirectHeterogeneousBatchAndReclaimGpu(IndirectPayloadGpuFixture& fx)
           ScarlettIndirectClampPass::kLiveBatchHeaderBytes +
           5u * ScarlettIndirectClampPass::kLiveBatchJobDescBytes);
     pass.FinalizeListToCommon(list, hetScratch);
-    CopyCommonToReadback(list, readback.Get(), hetScratch.Arguments(), 0u, hetOutBytes);
-    CopyCommonToReadback(list, readback.Get(), hetScratch.Budget(), hetBudgetAt, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 0u, hetScratch.Arguments(), 0ull, hetOutBytes);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), hetBudgetAt, hetScratch.Budget(), 0ull, 8u);
 
     // Verify tail reclamation keeps 8 consecutive small batches inside the single 64 KiB upload table.
     ScarlettIndirectClampPass::ListScratch reclaimScratch;
@@ -1167,7 +1149,7 @@ int TestIndirectHeterogeneousBatchAndReclaimGpu(IndirectPayloadGpuFixture& fx)
           8u * (ScarlettIndirectClampPass::kLiveBatchHeaderBytes +
                 ScarlettIndirectClampPass::kLiveBatchJobDescBytes));
     pass.FinalizeListToCommon(list, reclaimScratch);
-    CopyCommonToReadback(list, readback.Get(), reclaimScratch.Arguments(), reclaimReadAt, reclaimOutBytes);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), reclaimReadAt, reclaimScratch.Arguments(), 0ull, reclaimOutBytes);
     CHECK(fx.SubmitAndWait() == 0);
 
     const D3D12_RANGE readRange{0u, rbTotal};
@@ -1221,15 +1203,15 @@ int TestIndirectHazardSplitAndImmutableGpu(IndirectPayloadGpuFixture& fx)
     constexpr UINT immBufBData[]{12u, 2u, 4u, 0xfffffffeu, 1u, 0x778899aau};
 
     ComPtr<ID3D12Resource> hazUpload, hazDefault, disjointBuf, immBufA, immBufB, readback;
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, hazInitData, sizeof(hazInitData), hazUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, hazInitData, sizeof(hazInitData), hazUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
                                D3D12_RESOURCE_STATE_COPY_DEST, 32u, hazDefault.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
                                D3D12_RESOURCE_STATE_COMMON, 64u, disjointBuf.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, immBufAData, sizeof(immBufAData), immBufA.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, immBufBData, sizeof(immBufBData), immBufB.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, immBufAData, sizeof(immBufAData), immBufA.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, immBufBData, sizeof(immBufBData), immBufB.GetAddressOf())));
     constexpr UINT hazOutBytes = 88u;
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                D3D12_RESOURCE_STATE_COPY_DEST, hazOutBytes, readback.GetAddressOf())));
 
     list->CopyBufferRegion(hazDefault.Get(), 0u, hazUpload.Get(), 0u, 32u);
@@ -1362,7 +1344,7 @@ int TestIndirectHazardSplitAndImmutableGpu(IndirectPayloadGpuFixture& fx)
     CHECK(hazScratch.CheckLiveBatchAppend(200u, 11u, thread, immJob1) == AppendStatus::Ready);
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(hazScratch, 200u, 11u, thread, immJob1)));
     pass.FinalizeListToCommon(list, hazScratch);
-    CopyCommonToReadback(list, readback.Get(), hazScratch.Arguments(), 0u, hazOutBytes);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 0u, hazScratch.Arguments(), 0ull, hazOutBytes);
     CHECK(fx.SubmitAndWait() == 0);
 
     const D3D12_RANGE readRange{0u, hazOutBytes};
@@ -1403,9 +1385,9 @@ int TestIndirectCountedTailBoundariesGpu(IndirectPayloadGpuFixture& fx)
     const UINT tailActualCount = 3u;
     constexpr UINT tailOutBytes = 276u;
     ComPtr<ID3D12Resource> tailArgsUpload, tailCountUpload, readback;
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, tailArgsData, sizeof(tailArgsData), tailArgsUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, &tailActualCount, sizeof(tailActualCount), tailCountUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, tailArgsData, sizeof(tailArgsData), tailArgsUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, &tailActualCount, sizeof(tailActualCount), tailCountUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                D3D12_RESOURCE_STATE_COPY_DEST, tailOutBytes + 8u, readback.GetAddressOf())));
 
     ScarlettIndirectClampPass::ListScratch tailScratch;
@@ -1445,8 +1427,8 @@ int TestIndirectCountedTailBoundariesGpu(IndirectPayloadGpuFixture& fx)
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(tailScratch, 300u, 12u, thread, tailJob)));
     CHECK(tailScratch.LiveBatchJobCount() == 4u && tailScratch.LiveBatchTotalRecords() == 13u);
     pass.FinalizeListToCommon(list, tailScratch);
-    CopyCommonToReadback(list, readback.Get(), tailScratch.Arguments(), 0u, tailOutBytes);
-    CopyCommonToReadback(list, readback.Get(), tailScratch.Budget(), tailOutBytes, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 0u, tailScratch.Arguments(), 0ull, tailOutBytes);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), tailOutBytes, tailScratch.Budget(), 0ull, 8u);
     CHECK(fx.SubmitAndWait() == 0);
 
     const D3D12_RANGE readRange{0u, tailOutBytes + 8u};
@@ -1514,10 +1496,10 @@ int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
     constexpr UINT rbTotal = prefixBatchBudgetAt + 8u;
 
     ComPtr<ID3D12Resource> prefixDispatchUpload, prefixDispatchXUpload, prefixCountUpload, readback;
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, prefixDispatchInput, sizeof(prefixDispatchInput), prefixDispatchUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, prefixDispatchXInput, sizeof(prefixDispatchXInput), prefixDispatchXUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeSeededUploadBuffer(device, &prefixActualCount, sizeof(prefixActualCount), prefixCountUpload.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, prefixDispatchInput, sizeof(prefixDispatchInput), prefixDispatchUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, prefixDispatchXInput, sizeof(prefixDispatchXInput), prefixDispatchXUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, &prefixActualCount, sizeof(prefixActualCount), prefixCountUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                D3D12_RESOURCE_STATE_COPY_DEST, rbTotal, readback.GetAddressOf())));
 
     ScarlettIndirectClampPass::BatchJob prefixJobA{};
@@ -1561,10 +1543,10 @@ int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(prefixBatchScratch, 500u, 15u, thread, prefixJobB)));
     pass.FinalizeListToCommon(list, prefixBatchScratch);
 
-    CopyCommonToReadback(list, readback.Get(), prefixSingleScratch.Arguments(), prefixSingleReadAt, prefixOutBytes);
-    CopyCommonToReadback(list, readback.Get(), prefixSingleScratch.Budget(), prefixSingleBudgetAt, 8u);
-    CopyCommonToReadback(list, readback.Get(), prefixBatchScratch.Arguments(), prefixBatchReadAt, prefixOutBytes);
-    CopyCommonToReadback(list, readback.Get(), prefixBatchScratch.Budget(), prefixBatchBudgetAt, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), prefixSingleReadAt, prefixSingleScratch.Arguments(), 0ull, prefixOutBytes);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), prefixSingleBudgetAt, prefixSingleScratch.Budget(), 0ull, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), prefixBatchReadAt, prefixBatchScratch.Arguments(), 0ull, prefixOutBytes);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), prefixBatchBudgetAt, prefixBatchScratch.Budget(), 0ull, 8u);
     CHECK(fx.SubmitAndWait() == 0);
 
     const D3D12_RANGE readRange{0u, rbTotal};
@@ -1609,7 +1591,7 @@ int TestIndirectWriteLogAndWalkingWindowGpu(IndirectPayloadGpuFixture& fx)
     CHECK(SUCCEEDED(device->CreateCommandList(
         0u, D3D12_COMMAND_LIST_TYPE_DIRECT, uAlloc.Get(), nullptr, IID_PPV_ARGS(uList.GetAddressOf()))));
     ComPtr<ID3D12Resource> ringBuf;
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 4096u, ringBuf.GetAddressOf())));
 
     ScarlettIndirectClampPass::ListScratch uScratch;
@@ -1690,16 +1672,16 @@ int TestDirectBindlessShadowGpuCopy(IndirectPayloadGpuFixture& fx)
     // RecordBatchedReadOnlyBufferShadowCopies with a global UAV barrier and
     // deduplicated source transition.
     ComPtr<ID3D12Resource> uploadSrc, gpuSkinArena, shadowBufA, shadowBufB, readbackBuf;
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
                                D3D12_RESOURCE_STATE_GENERIC_READ, 256ull, uploadSrc.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
                                D3D12_RESOURCE_STATE_COMMON, 256ull, gpuSkinArena.GetAddressOf(),
                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
                                D3D12_RESOURCE_STATE_COMMON, 48ull, shadowBufA.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
                                D3D12_RESOURCE_STATE_COMMON, 48ull, shadowBufB.GetAddressOf())));
-    CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                D3D12_RESOURCE_STATE_COPY_DEST, 96ull, readbackBuf.GetAddressOf())));
 
     const std::array<UINT32, 12> expectedVertsA = {
