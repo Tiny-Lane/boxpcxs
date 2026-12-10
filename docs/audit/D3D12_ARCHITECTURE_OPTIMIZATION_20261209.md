@@ -1,38 +1,29 @@
 # BoxPCXS D3D12 架构优化报告
 
-> **基线：** `main@8429c99`（2026-12-10 续审；初始报告 `ea9b082` 可从 Git 历史查阅）。本文件统一维护未完成架构优化、量测裁决与重开条件；[清理计划](REDUNDANCY_CLEANUP_PLAN_20261209.md)管理确定冗余，[运行时问题](D3D12_RUNTIME_REWORK_20261208.md)管理正确性与覆盖缺口。本轮只读源码及既有回执，未重新构建、运行或修改源码。
+> **基线：** `main@3ec70e1`（2026-12-10）。维护现役架构的性能瓶颈、仍有价值的冗余收敛及可验证设计；[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) 单独维护正确性。已完成或否决的实施记录留在 Git 历史，不维护第二份任务清单。本轮为文档合并，没有重新运行测试。
 
 ## 1. 先保护什么
 
 - 保持描述符内容代次、PFN/映射代次、录制租约与提交后的 fence 可见性；C10 延迟登记容量矩阵及 R137 图形真实动态索引仍待专项验收。
 - 维持现有 Queue/Descriptor/UMA 分工；优先让每层消费上游已验证的计划和身份，避免跨层增加另一个全局缓存、重复统计或 ABI。真实生产者依赖、独立 GPU 数据 oracle 与失败路径必须保留。
-- 同版本真实 GPU/XMem/SDK Strict、实际 Present、同场景像素和 readback 为准入条件。Voxel Present 历史故障已修复，不再作为现行阻塞；不同版本、无 Present 或未知源码身份的历史数字仅可作为历史资料。
+- 同版本真实 GPU/XMem/SDK Strict、实际 Present、同场景像素和 readback 为准入条件；不同版本、无 Present 或未知源码身份的历史数字只作定位参考。
 
 ## 2. 对照和实施顺序
 
 1. **同条件留基线。** 留源码提交与 dirty diff、DLL/XMem 哈希、适配器/驱动、Shader Pack、预热冷热、分辨率、FSR、帧数、真实 Present 数、工作量和日志位置；先作同版本 A/A 检查抖动，再逐方向 A/B。冷、热分开，不把测试门禁、运行时 Demo 和游戏场景的时长混算。
-2. **先验正确性，再决定是否实施。** 保持 R116/C11 已修复的契约，补 C10 容量及其他仍开放的专项验证；使用相同 Draw/Dispatch、像素、GPU readback、错误码和 fence oracle。registry/ABI/ownership 改造不捆绑提交。
+2. **先验正确性，再决定是否实施。** 保护描述符租约及查询堆保活契约，补 C10 容量与其余仍开放的专项验证；使用相同 Draw/Dispatch、像素、GPU readback、错误码和 fence oracle。registry/ABI/ownership 改造不捆绑提交。
 3. **看分位与尾部。** 记录 CPU/GPU frame time、P50/P95/P99、最慢帧、驻留峰值、创建数、等待空隙；报告绝对时间、样本数、版本和波动。不把 native PC、跨 DLL、未知源码身份或无 Present 的时间与真正同版本配对合成提升百分比。
 4. **准入。** 定向 oracle 和真实 GPU/XMem/SDK Strict 同版本通过，最终场景像素或 byte oracle 不退化，并保留未触达的失败/平台边界。独立业务场景仍需专用回执；如覆盖范围不足，只记录静态收益或待测，而非宣称关闭。
 
-## 3. 2026-12-10 资源架构续审（main@8429c99）
+## 3. 资源架构的剩余优化
 
-### 3.1 最新裁决与实施优先级
+### 3.1 性能依据与实施范围
 
-证据来源为当前源码和 `git show 8429c99:docs/audit/REDUNDANCY_CLEANUP_PLAN_20261209.md` 原 §2.13 中的 `uma-tex-tiled`、`descriptor-churn` 两种演示阶段分析（帧哈希与基线一致）及游戏运行 `verify_20261210_widepack2`（同版本预热、约 210 秒路线；部分统计窗口约 207 秒）。最近快速门禁 323 用例来自 `3e95fdc`，完整门禁 326 用例及演示哈希回执来自 `9bae3bb`，均非本轮重跑。阶段累计耗时不可直接相加为单帧墙钟，也不可据此推算 FPS 增幅。
+现有证据来自 `verify_20261210_widepack2` 同版本预热后的约 210 秒游戏路线（部分统计窗口约 207 秒），及 `uma-tex-tiled`、`descriptor-churn` 两种演示阶段分析。原始量测说明可从 Git 提交 `8429c99` 查询。累计阶段耗时不能直接视为单帧墙钟或 FPS 提升。
 
-| 方向 | 最新证据 | 裁决 |
-| --- | --- | --- |
-| A02 / R128 | 计划命中 18,366、未命中 598,502（2.98%）；大量无关失效 | 最高实施优先级，先完成资源粒度依赖证明，再改变准入 |
-| A06 / H04 / P08 | 维护累计墙钟 19.4 s，超目标 109,712 ms；账本锁仅 13.8 ms、快照跳过率 98.6% | P1，转向释放节奏与跨池协调；不继续扩大快照去重 |
-| A01 / R140 | 演示表探查约 1.5 ms，游戏快路径 0.00 ms；描述符缓存有静态体积证据 | 不扩大 A01 决策改造；单独量测 R140 存储与锁内复制；R142/NEW-DESC-1 定向等价性验证仍开放 |
-| A03 / R129 | Present 上传等待和异步排空 0.00 ms；已证明 11 次、尾部回退 2,849 次、保存间隙 1,550 次；LArp 栅栏差异的锁等待/复用等待亦为 0.00 ms | 保留已合入的保守收窄；真实跨队列消费者回归独立进行，仅在 queue wait/idle 热点出现后扩大证明 |
-| A04 / A05 | 流式复查总持锁约 91 ms / 207 s，扫描全部匹配，四类持锁中位为微秒级 | 暂停扫描合并与 owner 索引；扫描成本或低匹配率明显时重开，打包尾部逐 mip 判零的 P2-Proof-B 正确性验证仍开放 |
-| A07 | 预热后管线库命中 3,640、未命中 0 | 保留当前帧来源与 LRU；出现首绘冷建、provider 切换或并发 prune 的热点再评估 |
-| A08 | 候选已合入；当前续审无新增调度热点实测 | 保留 GPU/XMem 背压、类内次序及主机半核限制，仅在门禁队头空槽可量化时重开 |
-| A09 | HDR overlay 创建 0 次，平面描述读取 11,738 次、每 Present 两次，未观测到明显成本 | 普通 Present 保留；实际 HDR、Resize/跨屏及资源代次变化配置再评估 |
+当前首先解决 A02/R128：摘要计划命中 18,366、未命中 598,502（2.98%），无关资源变更导致大量复查。A06 的维护累计墙钟 19.4 s、超目标 109,712 ms，重点为释放节奏与物理预算归属。UMA TLS 计划共享、R140 缓存紧凑化、R136 生命周期收敛按各自成本量测推进。
 
-补充暂停项：NEW-LARP2-08R 演示阶段分析（60 帧，帧哈希一致）中表扫描、bindless、镜像页及提交全量/快速扫描计数均为 0，提交镜像扫描总耗时 0.14 ms；根表预扫描与提交回退扫描不重复立项，只有实际负载出现显著非零扫描成本时重开。NEW-LARP2-03 的栅栏差异沿 A03 门控。
+**不再扩大低收益设计的准入条件：** 当前描述符决策（演示表探查约 1.5 ms、游戏快路径 0.00 ms）、Present 上传/异步排空等待（0.00 ms）、纹理复查（持锁约 91 ms / 207 s、全匹配）、PSO LRU（预热后 3,640 命中、0 未命中）、普通 Present（HDR overlay 创建 0 次、平面描述每次两次）均不足以支持额外重构。A01/A03/A04/A05/A07/A09 仅在对应工作负载出现显著成本时重新审查；A08 仅在门禁队头空槽可量化时评估，保持主机半核与 GPU/XMem 背压约束。根表及提交镜像扫描在现有 60 帧演示中均为 0 次，提交镜像扫描总耗时 0.14 ms，亦按实测门控。这里记录的是工程准入边界而非已完成事项。
 
 ### 3.2 A02/R128：资源粒度代次与统一身份（第一阶段）
 
@@ -81,7 +72,21 @@
 
 量测：维护累计墙钟 19.4 s，超目标 109,712 ms；轮询释放 8,201 MiB、暂存修剪 2,489 MiB，合计 10,690 MiB（约 10.44 GiB，累计释放流量而非唯一驻留量）。账本锁 13.8 ms、快照跳过率 98.6%，已排除账本重复查询作为当前重点。当前数字支持调查释放节奏和资源 churn；仍须区分真正完成退休、主动淘汰、等待以及释放后立即重建的成本。
 
-**改造建议（P1）：** 扩展已有 maintenance，而非新增另一套预算所有者。各 pool 报告可回收的物理容量/区间、未完成 fence、资源年龄、owner、驻留域、重建成本和最小保留量。集中生成有滞回、分阶段预算和限时的回收计划；在真正变化后更新账本并重新评估压力，保留 OOM/设备丢失紧急路径。只抽取各上传器和 staging pool 中经契约比对一致的闲置队列、retire、age/floor、统计机制，不合并不同队列的 fence 时间线、copy/readback 方向、映射写入及不同 native heap 归属。物理共享/alias 只按 allocation 身份记账，区分 DXGI 驱动占用和 CPU commit；沿用 [A06 专项设计](A06_PHYSICAL_ACCOUNTING_AND_TRIM_DESIGN_20261210.md) 的观测时相。验收真实预算压力/非压力、UMA/离散/BAR、跨 owner、在途 replay、Signal 失败、设备关闭。指标包括实际释放耗时、超目标时间、回收后重分配字节、每池保留容量、GPU/CPU P95/P99、GPU 数据与 OOM/失败行为。先量测再决定通用池管理抽取范围，不做整体池合并。
+**改造建议（P1）：** 扩展已有 maintenance，而非新增另一套预算所有者。各 pool 报告可回收的物理容量/区间、未完成 fence、资源年龄、owner、驻留域、重建成本和最小保留量。集中生成有滞回、分阶段预算和限时的回收计划；在真正变化后更新账本并重新评估压力，保留 OOM/设备丢失紧急路径。只抽取各上传器和 staging pool 中经契约比对一致的闲置队列、retire、age/floor、统计机制，不合并不同队列的 fence 时间线、copy/readback 方向、映射写入及不同 native heap 归属。物理共享/alias 只按 allocation 身份记账，区分 DXGI 驱动占用和 CPU commit；遵守下述观测时相与所有权合同。验收真实预算压力/非压力、UMA/离散/BAR、跨 owner、在途 replay、Signal 失败、设备关闭。指标包括实际释放耗时、超目标时间、回收后重分配字节、每池保留容量、GPU/CPU P95/P99、GPU 数据与 OOM/失败行为。先量测再决定通用池管理抽取范围，不做整体池合并。
+
+#### 物理记账及回收合同
+
+以 `MaybeRunPresentSmoothVramMaintenance`、`ScarlettVramBudget`、`PhysicalMemoryAccount` 和 `PlacedUmaTextureHeapPool` 为现行入口。P0 Root 扫池、P1 异步上传轮询、P2 流式重检与稀疏维护、P3 Kept 裁剪前观测、P4 裁剪后/Staging 前观测、P5 退休排空与 Staging 裁剪、P6 Staging 后 Internal L1 扫池按实际资源状态变更严格分段。M0/M1/M2/M3/M5/M6 实际释放或分配后必须重新采样相关字段；仅在同一 owner、同一不变读窗口共享判据。Staging 回收还可能扣减 Bind/Card（BAR slab、detile recycler），所以 P6 不得盲目复用 P4 的读数。现有锁耗时极低，暂不扩大账本快照去重或 DXGI 采样帧时相调整。
+
+**剩余正确性与证据边界：**
+
+- **Owner 与物理账本：** `uma_budget_trim.cpp:413`、`srv_backing_uma_texture.cpp:1706,1760,2512` 的 `LiveHeapFreeBytes()` 是全进程父堆空闲汇总；`srv_backing_uma_texture_pools.cpp:945,996,1697` 仍使用 `GetPrimaryInstance()`，`srv_backing_uma_texture.cpp:215` 用单 owner 的 Kept 量覆盖账户。补同设备两个 resolver、共享/独立预算的分配、裁剪、析构对照；确认父堆按 (native device, physical account) 归属，Kept 按 owner 汇总，禁止相互误裁剪。优先利用 `freeScopeMismatch` 与 owner/全局容量差观测，确证后调整绑定和父堆隔离。
+- **显式零覆盖：** `scarlett_vram_budget.cpp:392,1098,1302` 的 `EffectiveKeptLimitOverrideBytes()` 与 `explicitZeroKeptDivergenceChecks` 需验证未设置与显式 `PC_COMPAT_KEPT_MIPS_MB=0` 的区别。保留零预算不驱逐活跃 VA 的现有合同；若确有回退默认上限的偏差，采用 {set, bytes} 三态贯通 Kept trim、smooth plan、reclaim。
+- **计费维度：** 分开逻辑绑定占用、实际物理 allocation ID/原生 heap 或 committed resource、DXGI LOCAL/NON_LOCAL 与宿主 commit、父堆容量及空闲区间。子放置对象与 alias 投影引用父 ID + offset/size，不重复物理计费；待门控的 retired/resting 区间、非空父堆的碎片及全空父堆分别观测，只有全空父堆可以直接退还驱动。BAR GPU_UPLOAD 必须与普通 GPU Bind/Card、UPLOAD/Pc 区分。记录 driver-used 高于账本的未归因量和账本高于 driver-used 的延迟/降级驻留量。
+- **未挂牌分配与迁移峰值（H04/P08/H04b）：** 核对 `descriptor_shadow_pool.cpp::CreateMappedShaderTableBuffer` 的 t250/t251 映射表及 `scarlett_writable_buffer_initialization.cpp::CreateCpuUpload` 的迁移暂存是否持有物理 lease tag（现有入口未见直接挂牌）。分别测可写 backing 替换前新旧并存峰值、持续时间、真实消费者与 in-flight fence，区分 alias/standalone、空池、可复用碎片和外部持有。无真实预算压力及分配身份依据前不合并 backing。
+- **回收节奏与复用：** 量测每池可释放字节、实际释放/等待成本、下一次重新分配字节与间隔、空转次数、重建成本、owner 峰值和 `overTargetMs`。当前 Kept 裁剪与后续 Staging 裁剪均可触发 Immediate uploader trim；先证明同一轮重复评估及相同 idle floor 的合同，再收敛释放协调。不可跨不同 fence/映射/heap 归属强行合池。
+
+使用 `[pc_compat][a06_budget_ledger]` 的 `calls`、`lock`、`drvDelta`、`bar`、`press`，`[pc_compat][a06_maint_pass]` 的 `phaseReads`、`pollTrim`、`keptTrim`、`retDrain`、`stgTrim`、`intL1Trim` 与 `freeScopeMismatch`，结合 alias_pool、uma_material 和 vram_budget 遥测。验证 UMA、离散无/有 ReBAR、显式零与默认、跨 owner、legacy 弱预算拆解外部持有、真实 DXGI 高压和无压力；Required/TitleDemand/Placeable 活跃资源及在途 recording/fence 资源不得提前释放，空闲池回收及无进展退避必须有实际回执。
 
 ### 3.6 R136：Root VA 解析层级及缓存引用边界
 
@@ -91,12 +96,22 @@
 
 ### 3.7 NEW-CMD-5：剩余 Hash 辅助函数（低优先级）
 
-续查定位 `core/queue_state/scarlett_present_impl.cpp:1078–1081`、`core/translated_gfx/translated_gfx_indirect.cpp:1299–1304`、`translated/translated_pipeline_library.cpp:616–619`、`translated/translated_pso_scheduler.cpp:1061–1064` 与 `translated/translated_rectlist.cpp:52,1253` 仍有 FNV 常量或更新逻辑。先区分逐字节 FNV-1a、逐字段混合、显式 seed 和持久化 key，再只提取等价底层 primitive，保持输入顺序、字节序、长度、seed、缓存版本和哈希输出逐位不变；以固定向量、旧新 key 比较、已有 pack/PSO cache 复用做验证。现有常量重复不是所有算法等价的证据；禁止为清理改变持久化格式或迫使重预热。此为清理计划 NEW-CMD-5 残余的设计补充，直接维护项继续由清理计划管理。
+续查定位 `core/queue_state/scarlett_present_impl.cpp:1078–1081`、`core/translated_gfx/translated_gfx_indirect.cpp:1299–1304`、`translated/translated_pipeline_library.cpp:616–619`、`translated/translated_pso_scheduler.cpp:1061–1064` 与 `translated/translated_rectlist.cpp:52,1253` 仍有 FNV 常量或更新逻辑。先区分逐字节 FNV-1a、逐字段混合、显式 seed 和持久化 key，再只提取等价底层 primitive，保持输入顺序、字节序、长度、seed、缓存版本和哈希输出逐位不变；以固定向量、旧新 key 比较、已有 pack/PSO cache 复用做验证。现有常量重复不是所有算法等价的证据；禁止为清理改变持久化格式或迫使重预热。仅在输出逐位等价时进行直接维护清理。
 
-### 3.8 执行顺序与停线条件
+### 3.8 其他有条件的性能与代码收敛
+
+- **UMA / Copy / Detile（R02、R08/R09、R62）：** 调用方仍预执行准备、重复代理查询后才由辅助函数拒绝并转入通用复制；placed readback 和 alias 空查询按现版本固定工作量复查。对真正相同的 Detile 暂存管理、已证明无消费者的查询以及实际 spill/压力重试，只在重复调用、字节与 CPU 代价可量化后收敛；不同所有权、Copy/Readback 和 GPU 同步语义保持独立。
+- **Page Directory：** 超过 16 槽的快速缓存走互斥量区段映射查找；测量实际工作集、miss、锁内耗时与原生堆身份后再改容量/索引，正确性复验见运行时问题。
+- **描述符探针（NEW-DESC-2 / R06）：** 统计探针尝试、只读命中及令牌第二次命中；仅在同工作量命中占比、绝对次数与耗时成立时共享令牌缓冲。常驻槽位加索引列表 ABI 仅在热点成立且与 Victory 同步时独立评估。
+- **队列与查询（NEW-Q-8/9、NEW-Q2-2/4/6、R148）：** 五类异步准入计数与持锁时间用于评估预筛选扫描；拒绝率低于约 1% 可调查去除重复扫描，耗时占比达约 5% 且比较数随深度增长时评估索引。探针失败率低于约 1% 保留；达到约 10% 且单通道占优时再考虑前移空谓词。查询 Resolve 回读的堆属性/逻辑范围校验各重复两次，仅在相同坐标语义下共享；时间戳原生回读三段捕获需先区分原生/主机目标比例及拒绝决定性，保留不同阶段证明。排空循环多次求值只可合并同一状态区段，复用 NEW-Q-9 统计；命令列表关闭路径的冷集合在录制输入唯一且前缀回滚不受影响时复用暂存。真实提交/跨列表去重和 fence 合同见运行时问题。
+- **Present（NEW-Q2-5 / NEW-Q-7）：** 持久平面每帧描述读取与 HDR overlay 视图创建是不同环节，只有真实 HDR、Resize、跨屏、RTV/SRV 格式和资源代次等复验及可量化成本成立时改造；不增加普通 Present 的额外缓存。
+- **流式纹理扫描重开边界：** 仅在实际成本成立时重新核对 CPU VA/PFN、各 mip/slice 仿射 cpuDelta、覆盖域、seed/折叠算法、SEH 及稳定映射代次。不同 sparse/full digest、逐 mip 解铺判零、上传字节域不可合并；一旦捕获失败或映射改变，必须保守回退。单一 mip/slice 反推 base VA、冻结 mapping generation 下跨阶段快照复用的证明不能省略。打包尾逐 mip 语义的独立正确性验证见运行时问题。
+- **测试辅助代码（NEW-TEST-3/4/5/10/11）：** 内联设备取址、HLSL 编译、XMem 加载的样板只有在模块句柄、错误文本、缓存和保活语义等价时复用；维持候选路径优先级与导出指针寿命。pass-probe Python/C++ 的槽位常量补边界断言；BMP 头校验和独立 GPU/CPU 预言机仅共享测试向量，不强行共用被测函数。新增裸设备序言 fixture 必须在结束前 `ForgetUmaBufferPrologueDevice(device)`。
+
+### 3.9 执行顺序与停线条件
 
 - 第一批：R128 资源粒度依赖设计、捕获/复查/回退合同和局部失效回归，A/B 量化成功后再扩其他消费者。
 - 第二批：UMA TLS 计划共享与 Root VA 生命周期，R140 表示压缩各自独立量测和提交；避免同时改变缓存容量、键、资源保活与 GPU 调度导致结果不可归因。
 - 并行独立批：A06 先补释放/重建成本分项，再优化节奏，随后有证据地抽取暂存管理公共机制；禁止和 R128 资源身份 ABI 变更捆绑。
-- 最后：NEW-CMD-5 等直接维护清理。暂停 A01、A03 扩大范围、A04、A05、A07、A09 普通 Present 等当前低收益方向；仅在指定压力或工作负载出现相应热点时重开。
+- 最后：只实施已证明等价的公共 Hash 与其余直接冗余清理；低收益路径遵守 §3.1 的重开条件。
 - 任一变更如遇资源身份误复用、GPU byte/像素变化、lease/Fence 失效、设备移除、正确性回退消失或基线不匹配，停止扩大范围并恢复保守路径。仅记录源码明确重复与已有量测；未实测的共享收益、占用减少及 FPS 提升保持待验状态。
