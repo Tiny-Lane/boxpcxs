@@ -791,7 +791,10 @@ AtomicPatchOutcome TryAtomicPatchBytes16Locked(
     }
 
     DWORD ignoredProt = 0;
-    VirtualProtect(reinterpret_cast<void*>(aligned16), 16u, oldProt, &ignoredProt);
+    if (!VirtualProtect(reinterpret_cast<void*>(aligned16), 16u, oldProt, &ignoredProt) &&
+        !VirtualProtect(reinterpret_cast<void*>(aligned16), 16u, oldProt, &ignoredProt)) {
+        outcome = AtomicPatchOutcome::FailedPermanent;
+    }
     g_dynPatchInFlightAddr.store(0u, std::memory_order_release);
     return outcome;
 }
@@ -1292,8 +1295,7 @@ DynPatchResult TryInstallDynamicTrampolineStub(
                         std::memcpy(trampBase + stubOffset, stubBuf, stubLen);
                         FlushInstructionCache(GetCurrentProcess(), trampBase + stubOffset, stubLen);
                         DWORD ignoredTrampProt = 0;
-                        VirtualProtect(selectedPage->base, kDynTrampPageBytes, PAGE_EXECUTE_READ, &ignoredTrampProt);
-                        trampReady = true;
+                        trampReady = VirtualProtect(selectedPage->base, kDynTrampPageBytes, PAGE_EXECUTE_READ, &ignoredTrampProt) != FALSE;
                     }
                 }
 
@@ -3024,7 +3026,10 @@ bool PatchLeafFunctionInPlace(
     FlushInstructionCache(GetCurrentProcess(), targetAddr, funcSize);
 
     DWORD ignoredProtect = 0;
-    VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect);
+    if (!VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect) &&
+        !VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect)) {
+        return false;
+    }
 
     if (outPatchSize) {
         *outPatchSize = patchLen;
@@ -3115,7 +3120,10 @@ bool PatchByteSitesInPlace(
     FlushInstructionCache(GetCurrentProcess(), targetAddr, funcSize);
 
     DWORD ignoredProtect = 0;
-    VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect);
+    if (!VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect) &&
+        !VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect)) {
+        return false;
+    }
 
     if (outPatchedSites) {
         *outPatchedSites = siteCount;
@@ -3323,7 +3331,12 @@ bool TryInstallSse4aInsertqSitesInModule(
                 reinterpret_cast<LPCVOID>(minWrite),
                 static_cast<size_t>(maxWrite - minWrite));
             DWORD ignoredProt = 0;
-            VirtualProtect(spanPtr, spanLen, oldSiteProt, &ignoredProt);
+            if (!VirtualProtect(spanPtr, spanLen, oldSiteProt, &ignoredProt) &&
+                !VirtualProtect(spanPtr, spanLen, oldSiteProt, &ignoredProt)) {
+                // Sites are already patched and may jump into the trampoline;
+                // report failure without freeing it.
+                return false;
+            }
         }
         groupStart = groupEnd;
     }
