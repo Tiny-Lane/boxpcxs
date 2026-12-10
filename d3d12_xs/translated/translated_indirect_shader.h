@@ -3,7 +3,7 @@
 namespace pc_compat {
 
 // Unified batched Xbox-to-D3D12 indirect record conversion shader.
-// Reads a persistently mapped job table (16-byte header + up to 256 x 64-byte
+// Reads a persistently mapped job table (16-byte header + up to 256 x 68-byte
 // job descriptors) and converts up to kMaxBatchInputBuffers input buffers into
 // device-local scratch in a single 256-lane compute dispatch.
 // Work counters (g_budget) are diagnostic only and never gate record admission.
@@ -145,6 +145,7 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     const bool valid = lane < validLanes;
     const bool active = valid && record < activeCount;
     const bool preservePrefix = (job.flags & kPreservePrefix) != 0u;
+    const bool wideExpand = (job.flags & kWideExpand) != 0u && job.kind == 2u;
     uint srcBase = job.srcArgsOffsetBytes + record * job.strideBytes;
     uint src = srcBase + job.payloadOffsetBytes;
     const uint dstStride = job.dstStrideBytes != 0u ? job.dstStrideBytes : job.strideBytes;
@@ -197,11 +198,11 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
                 first.xyz = uint3(DivideUp(first.x, job.groupSizeX), DivideUp(first.y, job.groupSizeY),
                                   DivideUp(first.z, job.groupSizeZ));
             }
-            const uint maxX = first.x <= kMaxGroupsAxisX ? kMaxGroupsAxisX : kStandardMaxGroupsAxis;
-            const uint3 clamped = min(first.xyz, uint3(maxX, kStandardMaxGroupsAxis, kStandardMaxGroupsAxis));
-            limited = any(clamped != first.xyz);
-            first.xyz = clamped;
-            if (any(first.xyz == 0u)) {
+            // Only the offset-bearing signature can execute a wider X axis.
+            // Truncating a producer leaves later consumers with partial results.
+            const uint maxX = wideExpand ? kMaxGroupsAxisX : kStandardMaxGroupsAxis;
+            limited = any(first.xyz > uint3(maxX, kStandardMaxGroupsAxis, kStandardMaxGroupsAxis));
+            if (limited || any(first.xyz == 0u)) {
                 first.xyz = uint3(0u, 0u, 0u);
             } else if (first.x > kMaxComputeGroups / first.y ||
                        first.x * first.y > kMaxComputeGroups / first.z) {
@@ -229,7 +230,7 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     NoteGroupWork(lane, validLanes, cost, limited);
 #endif
     if (!valid) return;
-    if ((job.flags & kWideExpand) != 0u && job.kind == 2u) {
+    if (wideExpand) {
         // Wide X expansion: fixed segment slots; each active segment record is
         // [segmentBaseX, groupsX, groupsY, groupsZ], unused slots zeroed.
         uint remaining = first.x;

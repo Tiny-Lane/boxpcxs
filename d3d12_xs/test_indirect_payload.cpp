@@ -707,23 +707,24 @@ int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
 
-    // Wide compute X dispatches (1440p/4K tiled lighting), per-axis clamping,
-    // zero-axis zeroing, trailing-dword preservation, and kUseThreadDimensions parity.
+    // Signatures without the group-offset constant can execute only desktop-legal
+    // dimensions. Rejected records keep their otherwise valid trailing dwords.
     constexpr UINT wideStride = 20u;
-    constexpr UINT wideRecords = 6u;
+    constexpr UINT wideRecords = 7u;
     constexpr UINT wideBytes = wideRecords * wideStride;
     constexpr UINT wideInput[]{
-        67440u, 1u, 1u, 0x11223344u, 0x55667788u,    // 1440p 8x4 tile lighting passes through
-        259200u, 1u, 1u, 0xaabbccddu, 0xeeff0011u,   // 4K 8x4 tile lighting passes through
-        2u, 70000u, 1u, 0x13579bdfu, 0x2468ace0u,    // Y > 65535 clamps to 65535
-        1048576u, 1u, 1u, 0x10203040u, 0x50607080u,  // maximum wide X passes through
-        1048577u, 1u, 1u, 0xdead0001u, 0xbeef0002u,  // X above the wide range falls back
-        67440u, 0u, 1u, 0x01020304u, 0x05060708u,    // zero axis zeros dispatch
+        65535u, 1u, 1u, 0x11223344u, 0x55667788u,
+        65536u, 1u, 1u, 0xaabbccddu, 0xeeff0011u,
+        2u, 65536u, 1u, 0x13579bdfu, 0x2468ace0u,
+        1048576u, 1u, 1u, 0x10203040u, 0x50607080u,
+        1048577u, 1u, 1u, 0xdead0001u, 0xbeef0002u,
+        1u, 1u, 65536u, 0x01020304u, 0x05060708u,
+        5u, 0u, 1u, 0x50403020u, 0x04030201u,
     };
     constexpr UINT wideThreadStride = 24u;
     constexpr UINT wideThreadInput[]{
-        0x11111111u, 67440u * 4u, 2u, 1u, 0x20u, 0xfeed0001u,   // divides to 67440x1x1 (wide-X pass-through)
-        0x22222222u, 1048577u * 4u, 2u, 1u, 0x20u, 0xfeed0002u, // divides to 1048577x1x1 -> fallback 65535
+        0x11111111u, 65535u * 4u, 2u, 1u, 0x20u, 0xfeed0001u,
+        0x22222222u, 65535u * 4u + 1u, 2u, 1u, 0x20u, 0xfeed0002u,
     };
     ComPtr<ID3D12Resource> wideUpload, wideThreadUpload, readback;
     CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, wideInput, sizeof(wideInput), wideUpload.GetAddressOf())));
@@ -746,7 +747,8 @@ int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
     RecordCopyCommonBufferToReadback(list, readback.Get(), 0u, wideScratch.Arguments(), 0ull, wideBytes);
     RecordCopyCommonBufferToReadback(list, readback.Get(), wideBytes, wideScratch.Budget(), 0ull, 8u);
 
-    // Live-batch path + kFlagXboxDispatchX thread-dimensions fallback parity
+    // The live batch has the same limits. DispatchX checks them after conversion
+    // from threads to groups and preserves the signature's constant prefix.
     ScarlettIndirectClampPass::ListScratch wideBatchScratch;
     CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, wideBatchScratch)));
     CHECK(SUCCEEDED(pass.BeginList(wideBatchScratch, 13u)));
@@ -764,6 +766,7 @@ int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
     CHECK(SUCCEEDED(pass.OpenLiveBatch(list, wideBatchScratch, 400u, 13u, thread, wideExtras, 1u, wideJob)));
     wideJob.options.srcArgsOffsetBytes = 3u * wideStride;
     wideJob.options.dstArgsOffsetBytes = 3u * wideStride;
+    wideJob.options.maxRecords = wideRecords - 3u;
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideBatchScratch, 400u, 13u, thread, wideJob)));
     ScarlettIndirectClampPass::BatchJob wideThreadJob{};
     wideThreadJob.source = wideThreadUpload.Get();
@@ -771,7 +774,8 @@ int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
     wideThreadJob.options.strideBytes = wideThreadStride;
     wideThreadJob.options.payloadOffsetBytes = 4u;
     wideThreadJob.options.maxRecords = 2u;
-    wideThreadJob.options.flags = ScarlettIndirectClampPass::kFlagXboxDispatchX;
+    wideThreadJob.options.flags = ScarlettIndirectClampPass::kFlagXboxDispatchX |
+        ScarlettIndirectClampPass::kFlagPreservePrefix;
     wideThreadJob.options.threadGroupSize = {4u, 2u, 1u};
     wideThreadJob.options.srcArgsOffsetBytes = 0u;
     wideThreadJob.options.dstArgsOffsetBytes = wideBytes;
@@ -792,25 +796,26 @@ int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
     const auto* words = static_cast<const UINT*>(cpu);
 
     const UINT expectedWide[]{
-        67440u, 1u, 1u, 0x11223344u, 0x55667788u,
-        259200u, 1u, 1u, 0xaabbccddu, 0xeeff0011u,
-        2u, 65535u, 1u, 0x13579bdfu, 0x2468ace0u,
-        1048576u, 1u, 1u, 0x10203040u, 0x50607080u,
-        65535u, 1u, 1u, 0xdead0001u, 0xbeef0002u,
+        65535u, 1u, 1u, 0x11223344u, 0x55667788u,
+        0u, 0u, 0u, 0xaabbccddu, 0xeeff0011u,
+        0u, 0u, 0u, 0x13579bdfu, 0x2468ace0u,
+        0u, 0u, 0u, 0x10203040u, 0x50607080u,
+        0u, 0u, 0u, 0xdead0001u, 0xbeef0002u,
         0u, 0u, 0u, 0x01020304u, 0x05060708u,
+        0u, 0u, 0u, 0x50403020u, 0x04030201u,
     };
     const UINT expectedWideThread[]{
-        67440u, 1u, 1u, 0x20u, 0xfeed0001u, 0u,
-        65535u, 1u, 1u, 0x20u, 0xfeed0002u, 0u,
+        0x11111111u, 65535u, 1u, 1u, 0x20u, 0xfeed0001u,
+        0x22222222u, 0u, 0u, 0u, 0x20u, 0xfeed0002u,
     };
-    const UINT expectedWideCost = (67440u + 259200u + 131070u + 1048576u + 65535u) * 64u;
+    const UINT expectedWideCost = 65535u * 64u;
     CHECK(std::memcmp(words, expectedWide, sizeof(expectedWide)) == 0);
-    CHECK(words[wideBytes / 4u] == expectedWideCost && words[(wideBytes + 4u) / 4u] == 2u);
+    CHECK(words[wideBytes / 4u] == expectedWideCost && words[(wideBytes + 4u) / 4u] == 5u);
     CHECK(std::memcmp(words + batchReadAt / 4u, expectedWide, sizeof(expectedWide)) == 0);
     CHECK(std::memcmp(words + (batchReadAt + wideBytes) / 4u, expectedWideThread, sizeof(expectedWideThread)) == 0);
-    const UINT expectedWideBatchCost = expectedWideCost + (67440u + 65535u) * 64u;
+    const UINT expectedWideBatchCost = expectedWideCost * 2u;
     CHECK(words[batchBudgetAt / 4u] == expectedWideBatchCost &&
-          words[(batchBudgetAt + 4u) / 4u] == 3u);
+          words[(batchBudgetAt + 4u) / 4u] == 6u);
     readback->Unmap(0u, &noWrite);
     return 0;
 }
@@ -822,22 +827,91 @@ int TestIndirectWideExpandGpu(IndirectPayloadGpuFixture& fx)
     ID3D12GraphicsCommandList* const list = fx.List();
     auto& pass = *fx.pass;
 
-    // P04 wide-X expansion: one source dispatch record expands into fixed
-    // 17 segment slots ([segmentBaseX, groupsX, groupsY, groupsZ] each);
-    // unused slots are zeroed and group counts stay global across segments.
+    // Exercise the conversion bytes and then execute the same records through
+    // the offset-bearing signature. Each global thread has a hit counter.
     constexpr UINT expandStride = 12u;
-    constexpr UINT expandRecords = 4u;
     constexpr UINT expandInput[]{
+        65535u, 1u, 1u,
+        65536u, 1u, 1u,
         70000u, 2u, 3u,
         1048576u, 1u, 1u,
-        0u, 0u, 0u,
-        100u, 1u, 1u,
+        1048577u, 1u, 1u,
+        1u, 65536u, 1u,
+        1u, 1u, 65536u,
+        70000u, 0u, 1u,
+        100u, 1u, 1u, // Beyond the count buffer's prefix.
     };
+    constexpr UINT expandRecords = sizeof(expandInput) / expandStride;
+    constexpr UINT activeRecords = expandRecords - 1u;
     constexpr UINT expandBytes = expandRecords * ScarlettIndirectClampPass::kWideDstStrideBytes;
-    ComPtr<ID3D12Resource> expandUpload, readback;
+    constexpr UINT countedArgumentBytes = expandBytes + sizeof(UINT);
+    constexpr UINT resultGroups = 1048576u;
+    constexpr UINT resultThreads = 2u * resultGroups;
+    constexpr UINT resultWords = resultThreads + 1u; // Last word records invalid thread IDs.
+    constexpr UINT resultBytes = resultWords * sizeof(UINT);
+    constexpr UINT readbackBytes = countedArgumentBytes + resultBytes;
+    ComPtr<ID3D12Resource> expandUpload, expandCount, result, zeroUpload, readback;
     CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, expandInput, sizeof(expandInput), expandUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, &activeRecords, sizeof(activeRecords), expandCount.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+          resultBytes, result.GetAddressOf(), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
+    const std::vector<UINT> zeroWords(resultWords);
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, zeroWords.data(), resultBytes, zeroUpload.GetAddressOf())));
     CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
-                               D3D12_RESOURCE_STATE_COPY_DEST, expandBytes, readback.GetAddressOf())));
+                               D3D12_RESOURCE_STATE_COPY_DEST, readbackBytes, readback.GetAddressOf())));
+
+    constexpr std::string_view shader = R"hlsl(
+cbuffer UserData : register(b0) { uint segmentBase; };
+RWByteAddressBuffer Hits : register(u0);
+
+[numthreads(2, 1, 1)]
+void Main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID,
+          uint3 threadId : SV_DispatchThreadID)
+{
+    uint globalGroup = segmentBase + group.x;
+    uint globalThread = segmentBase * 2u + threadId.x;
+    uint ignored;
+    if (globalGroup >= 1048576u || globalThread != globalGroup * 2u + local.x) {
+        Hits.InterlockedAdd(2097152u * 4u, 1u, ignored);
+        return;
+    }
+    Hits.InterlockedAdd(globalThread * 4u, 1u, ignored);
+}
+)hlsl";
+    std::vector<uint8_t> dxbc;
+    CHECK(pc_compat::test_fixtures::CompileHlslShaderDxbc(shader, "Main", "cs_5_1",
+          D3DCOMPILE_OPTIMIZATION_LEVEL3, dxbc));
+
+    D3D12_ROOT_PARAMETER parameters[2]{};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[0].Constants = {0u, 0u, 1u};
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    parameters[1].Descriptor = {0u, 0u};
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{2u, parameters, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+    CHECK(d3d12);
+    const auto serialize = std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(d3d12, "D3D12SerializeRootSignature"));
+    CHECK(serialize);
+    ComPtr<ID3DBlob> rootBlob;
+    CHECK(SUCCEEDED(serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, rootBlob.GetAddressOf(), nullptr)));
+    ComPtr<ID3D12RootSignature> root;
+    CHECK(SUCCEEDED(device->CreateRootSignature(0u, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
+          IID_PPV_ARGS(root.GetAddressOf()))));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+    pipelineDesc.pRootSignature = root.Get();
+    pipelineDesc.CS = {dxbc.data(), dxbc.size()};
+    ComPtr<ID3D12PipelineState> pipeline;
+    CHECK(SUCCEEDED(device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(pipeline.GetAddressOf()))));
+    D3D12_INDIRECT_ARGUMENT_DESC arguments[2]{};
+    arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    arguments[0].Constant = {0u, 0u, 1u};
+    arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    const D3D12_COMMAND_SIGNATURE_DESC signatureDesc{
+        ScarlettIndirectClampPass::kWideSegmentBytes, 2u, arguments, 0u};
+    ComPtr<ID3D12CommandSignature> signature;
+    CHECK(SUCCEEDED(device->CreateCommandSignature(&signatureDesc, root.Get(),
+          IID_PPV_ARGS(signature.GetAddressOf()))));
 
     ScarlettIndirectClampPass::ListScratch expandScratch;
     CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, expandScratch)));
@@ -847,32 +921,77 @@ int TestIndirectWideExpandGpu(IndirectPayloadGpuFixture& fx)
     expandOpts.strideBytes = expandStride;
     expandOpts.dstStrideBytes = ScarlettIndirectClampPass::kWideDstStrideBytes;
     expandOpts.maxRecords = expandRecords;
-    expandOpts.flags = ScarlettIndirectClampPass::kFlagWideExpand;
-    CHECK(SUCCEEDED(pass.Record(list, expandScratch, expandUpload.Get(), nullptr, expandOpts)));
+    expandOpts.flags = ScarlettIndirectClampPass::kFlagWideExpand | ScarlettIndirectClampPass::kFlagHasCountBuffer;
+    expandOpts.writeCountToScratch = true;
+    CHECK(SUCCEEDED(pass.Record(list, expandScratch, expandUpload.Get(), expandCount.Get(), expandOpts)));
     pass.FinalizeListToCommon(list, expandScratch);
-    RecordCopyCommonBufferToReadback(list, readback.Get(), 0u, expandScratch.Arguments(), 0ull, expandBytes);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 0u, expandScratch.Arguments(), 0ull, countedArgumentBytes);
+
+    list->CopyBufferRegion(result.Get(), 0u, zeroUpload.Get(), 0u, resultBytes);
+    using pc_compat::test_fixtures::TransitionBarrier;
+    const D3D12_RESOURCE_BARRIER executeBarriers[]{
+        TransitionBarrier(result.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        TransitionBarrier(expandScratch.Arguments(), D3D12_RESOURCE_STATE_COMMON,
+                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+    };
+    list->ResourceBarrier(2u, executeBarriers);
+    list->SetComputeRootSignature(root.Get());
+    list->SetPipelineState(pipeline.Get());
+    list->SetComputeRootUnorderedAccessView(1u, result->GetGPUVirtualAddress());
+    list->ExecuteIndirect(signature.Get(), expandRecords * ScarlettIndirectClampPass::kWideSegmentCount,
+                          expandScratch.Arguments(), 0ull, expandScratch.Arguments(), expandBytes);
+    D3D12_RESOURCE_BARRIER writes{};
+    writes.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    writes.UAV.pResource = result.Get();
+    list->ResourceBarrier(1u, &writes);
+    // Replay only the second segment of 65536 without a count buffer. Its
+    // nonzero root constant must be reset when native ExecuteIndirect returns.
+    list->ExecuteIndirect(signature.Get(), 1u, expandScratch.Arguments(),
+                          ScarlettIndirectClampPass::kWideDstStrideBytes + ScarlettIndirectClampPass::kWideSegmentBytes,
+                          nullptr, 0ull);
+    list->ResourceBarrier(1u, &writes);
+    list->Dispatch(1u, 1u, 1u);
+    const auto copyResult = TransitionBarrier(
+        result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1u, &copyResult);
+    list->CopyBufferRegion(readback.Get(), countedArgumentBytes, result.Get(), 0u, resultBytes);
     CHECK(fx.SubmitAndWait() == 0);
 
-    std::array<UINT, expandBytes / 4u> expected{};
+    std::array<UINT, countedArgumentBytes / sizeof(UINT)> expected{};
     const auto putSeg = [&](UINT record, UINT seg, UINT gx, UINT gy, UINT gz, UINT base) noexcept {
         UINT* dst = expected.data() + record * (ScarlettIndirectClampPass::kWideDstStrideBytes / 4u) + seg * 4u;
         dst[0] = base; dst[1] = gx; dst[2] = gy; dst[3] = gz;
     };
-    putSeg(0u, 0u, 65535u, 2u, 3u, 0u);
-    putSeg(0u, 1u, 4465u, 2u, 3u, 65535u);
+    putSeg(0u, 0u, 65535u, 1u, 1u, 0u);
+    putSeg(1u, 0u, 65535u, 1u, 1u, 0u);
+    putSeg(1u, 1u, 1u, 1u, 1u, 65535u);
+    putSeg(2u, 0u, 65535u, 2u, 3u, 0u);
+    putSeg(2u, 1u, 4465u, 2u, 3u, 65535u);
     for (UINT seg = 0u; seg < 16u; ++seg) {
-        putSeg(1u, seg, 65535u, 1u, 1u, seg * 65535u);
+        putSeg(3u, seg, 65535u, 1u, 1u, seg * 65535u);
     }
-    putSeg(1u, 16u, 16u, 1u, 1u, 1048560u);
-    putSeg(3u, 0u, 100u, 1u, 1u, 0u);
+    putSeg(3u, 16u, 16u, 1u, 1u, 1048560u);
+    expected.back() = activeRecords * ScarlettIndirectClampPass::kWideSegmentCount;
 
-    const D3D12_RANGE readRange{0u, expandBytes};
+    const D3D12_RANGE readRange{0u, readbackBytes};
     const D3D12_RANGE noWrite{0u, 0u};
     void* cpu = nullptr;
     CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
-    const bool same = std::memcmp(cpu, expected.data(), expandBytes) == 0;
+    const bool same = std::memcmp(cpu, expected.data(), countedArgumentBytes) == 0;
+    const auto* hits = static_cast<const UINT*>(cpu) + expected.size();
+    bool correct = hits[resultThreads] == 0u;
+    for (UINT group = 0u; group < resultGroups && correct; ++group) {
+        const UINT expectedHits = 1u + (group < 65535u ? 1u : 0u) +
+            (group < 65536u ? 1u : 0u) + (group < 70000u ? 6u : 0u) +
+            (group == 65535u ? 1u : 0u) + (group == 0u ? 1u : 0u);
+        if (hits[group * 2u] != expectedHits || hits[group * 2u + 1u] != expectedHits) {
+            std::fprintf(stderr, "Wide segment group %u: hits %u/%u, expected %u\n",
+                group, hits[group * 2u], hits[group * 2u + 1u], expectedHits);
+            correct = false;
+        }
+    }
     readback->Unmap(0u, &noWrite);
-    CHECK(same);
+    CHECK(same && correct);
     return 0;
 }
 
@@ -1578,7 +1697,7 @@ int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
     constexpr UINT prefixStride = 24u;
     constexpr UINT prefixDispatchInput[]{
         0x11110001u, 0x22220001u, 4u, 2u, 1u, 0xaaaa0001u,         // active normal record
-        0x11110002u, 0x22220002u, 1048577u, 1u, 1u, 0xaaaa0002u,   // active wide-X overflow -> fallback 65535
+        0x11110002u, 0x22220002u, 1048577u, 1u, 1u, 0xaaaa0002u,   // active wide-X overflow -> zeroed payload
         0x11110003u, 0x22220003u, 65535u, 65535u, 1u, 0xaaaa0003u, // active product overflow -> zeroed payload, preserved prefix/trail
         0xdead0001u, 0xdead0002u, 8u, 8u, 1u, 0xdead0003u,         // inactive (record 3 >= count 3) -> full zero
     };
@@ -1658,7 +1777,7 @@ int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
     const UINT expectedPrefix[]{
         // Job A: 2-dword prefix + Dispatch + 1-dword trail, counted (3 of 4 active) + written count.
         0x11110001u, 0x22220001u, 4u, 2u, 1u, 0xaaaa0001u,
-        0x11110002u, 0x22220002u, 65535u, 1u, 1u, 0xaaaa0002u,
+        0x11110002u, 0x22220002u, 0u, 0u, 0u, 0xaaaa0002u,
         0x11110003u, 0x22220003u, 0u, 0u, 0u, 0xaaaa0003u,
         0u, 0u, 0u, 0u, 0u, 0u,
         3u,
@@ -1667,7 +1786,7 @@ int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
         0x33330002u, 0u, 0u, 0u, 0x20u, 0xbbbb0002u,
     };
     static_assert(sizeof(expectedPrefix) == prefixOutBytes);
-    const UINT expectedPrefixCost = (8u + 65535u + 24u) * 64u;
+    const UINT expectedPrefixCost = (8u + 24u) * 64u;
     for (const auto [readAt, budgetAt] : std::array<std::pair<UINT, UINT>, 2>{
              {{prefixSingleReadAt, prefixSingleBudgetAt}, {prefixBatchReadAt, prefixBatchBudgetAt}}}) {
         CHECK(std::memcmp(words + readAt / 4u, expectedPrefix, sizeof(expectedPrefix)) == 0);
@@ -1937,10 +2056,10 @@ int main(int argc, char** argv)
          "independent record conversion, diagnostic counters, scratch growth, mesh probe and generation reset",
          &WrapGpuCase<TestIndirectQuotaGrowthAndResetGpu>},
         {"indirect_wide_compute_dispatch", "gpu", nullptr, kDepGpu, true, false, false,
-         "wide-X 1440p/4K compute dispatches, per-axis clamp, fallback and thread-dimension live-batch parity",
+         "narrow indirect dispatch axis rejection, prefix preservation and thread-dimension parity",
          &WrapGpuCase<TestIndirectWideComputeDispatchGpu>},
         {"indirect_wide_expand_segments", "gpu", nullptr, kDepGpu, true, false, false,
-         "wide-X indirect expansion into 17 fixed segment slots with global group bases",
+         "native counted and uncounted wide-X segments with exact GPU global thread coverage and root reset",
          &WrapGpuCase<TestIndirectWideExpandGpu>},
         {"indirect_mesh_layouts", "gpu", nullptr, kDepGpu, true, false, false,
          "console Xbox MeshX layouts, single/batch parity, probe enforcement and projected window rejection",
