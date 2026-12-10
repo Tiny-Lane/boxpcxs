@@ -85,9 +85,10 @@ void __stdcall XboxBvhBuilder_GetPrebuildInfo(
         api->getPrebuildInfo(inputs, streamDesc, outInfo);
         return;
     }
-    outInfo->resultDataMaxSize = 256ull;
-    outInfo->scratchDataSize = 256ull;
-    outInfo->updateScratchDataSize = 256ull;
+    // No host implementation: report zero sizes instead of fabricated ones.
+    outInfo->resultDataMaxSize = 0ull;
+    outInfo->scratchDataSize = 0ull;
+    outInfo->updateScratchDataSize = 0ull;
 }
 
 void __stdcall XboxBvhBuilder_BuildSingle(
@@ -135,7 +136,7 @@ HRESULT __stdcall XboxBvhBuilder_RehydrateBatched2(
     if (const auto* api = TryResolveHostApi(); api && api->rehydrateBatched2) {
         return api->rehydrateBatched2(xboxCmdList, numDescs, descs, srcVas);
     }
-    return S_OK;
+    return numDescs == 0u ? S_OK : E_NOTIMPL;
 }
 
 HRESULT __stdcall XboxBvhBuilder_RehydrateBatched(
@@ -150,23 +151,32 @@ HRESULT __stdcall XboxBvhBuilder_RehydrateBatched(
 HRESULT __stdcall XboxBvhBuilder_RehydrateCpu(
     void* /*self*/,
     void* /*xboxDevice*/,
-    const pc_compat::hwrt::XboxBuildDesc* /*desc*/) noexcept
+    const pc_compat::hwrt::XboxBuildDesc* desc) noexcept
 {
-    return S_OK;
+    if (!desc) {
+        return E_INVALIDARG;
+    }
+    return E_NOTIMPL;
 }
 
 HRESULT __stdcall XboxBvhBuilder_ValidateRehydrate(
     void* /*self*/,
-    const pc_compat::hwrt::XboxBuildDesc* /*desc*/) noexcept
+    const pc_compat::hwrt::XboxBuildDesc* desc) noexcept
 {
-    return S_OK;
+    if (!desc) {
+        return E_INVALIDARG;
+    }
+    return E_NOTIMPL;
 }
 
 void __stdcall XboxBvhBuilder_CpuValidate(
     void* /*self*/,
     void* /*xboxCmdList*/,
-    const pc_compat::hwrt::XboxBuildDesc* /*desc*/) noexcept
+    const pc_compat::hwrt::XboxBuildDesc* desc) noexcept
 {
+    if (!desc) {
+        return;
+    }
 }
 
 } // extern "C"

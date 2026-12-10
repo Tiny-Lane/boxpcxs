@@ -180,12 +180,13 @@ int main()
     inputs.numDescs = 4u;
     pc_compat::hwrt::XboxPrebuildInfo info{};
     reinterpret_cast<PrebuildFn>(procs[3])(storage, &inputs, nullptr, &info);
-    CHECK(info.resultDataMaxSize >= 256ull && (info.resultDataMaxSize & 255ull) == 0ull);
-    CHECK(info.scratchDataSize >= 256ull);
-    CHECK(info.updateScratchDataSize >= 256ull);
+    // Standalone (no host API loaded): sizes are honestly zero, and only the
+    // trivial zero-descriptor rehydrate succeeds.
+    CHECK(info.resultDataMaxSize == 0ull && info.scratchDataSize == 0ull &&
+          info.updateScratchDataSize == 0ull);
 
     CHECK(reinterpret_cast<RehydrateBatchedFn>(procs[8])(storage, nullptr, 0u, nullptr) == S_OK);
-    CHECK(reinterpret_cast<ValidateFn>(procs[10])(storage, nullptr) == S_OK);
+    CHECK(reinterpret_cast<ValidateFn>(procs[10])(storage, nullptr) == E_INVALIDARG);
 
     storage[0] = 0xDEADBEEFull;
     reinterpret_cast<DtorFn>(procs[1])(storage);
