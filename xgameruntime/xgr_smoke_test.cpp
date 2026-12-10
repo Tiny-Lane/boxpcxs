@@ -431,10 +431,11 @@ int main()
         CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, HRESULT, const char*)>(
                   gameUi, 0x70)(gameUi, &aborted, E_FAIL, nullptr) == E_ABORT);
         SetEnvironmentVariableW(L"PC_COMPAT_XGR_UI_ABORT", nullptr);
+        // Unassigned slots fail visibly instead of reporting stub success.
         CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  pkg, 0x18)(pkg, 0, 0, 0) == S_OK);
+                  pkg, 0x18)(pkg, 0, 0, 0) == E_NOTIMPL);
         CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  acc, 0x18)(acc, 0, 0, 0) == S_OK);
+                  acc, 0x18)(acc, 0, 0, 0) == E_NOTIMPL);
         CHECK(Slot<FnRef>(gameUi, 0x10)(gameUi) == 0);
         CHECK(Slot<FnRef>(pkg, 0x10)(pkg) == 0);
         CHECK(Slot<FnRef>(acc, 0x10)(acc) == 0);

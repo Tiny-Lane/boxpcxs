@@ -17,7 +17,7 @@ namespace {
 // registers are untouched, so a variadic no-op preserves them for tracing.
 std::uint64_t WINAPI StubNoop(StubObject*, std::uint64_t, std::uint64_t, std::uint64_t)
 {
-    return S_OK;
+    return static_cast<std::uint64_t>(static_cast<std::uint32_t>(E_NOTIMPL));
 }
 
 template <std::size_t Slot>
@@ -33,7 +33,7 @@ std::uint64_t WINAPI StubTracedNoop(StubObject* self, std::uint64_t a1, std::uin
                   static_cast<unsigned long long>(a3));
         }
     }
-    return S_OK;
+    return static_cast<std::uint64_t>(static_cast<std::uint32_t>(E_NOTIMPL));
 }
 
 HRESULT WINAPI StubQueryInterface(StubObject* self, const GUID* riid, void** out)
