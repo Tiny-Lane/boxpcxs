@@ -690,6 +690,8 @@ struct IndirectClampContext {
     bool allInputsGpuImmutableUpload = false;
     UINT64 countBytes = 0ull;
     std::array<UINT, 3> threadGroupSize{1u, 1u, 1u};
+    bool wideExpand = false;
+    UINT dstStrideBytes = 0u;
 };
 
 void TraceIndirectExecution(
@@ -747,8 +749,10 @@ bool ClampIndirectChunk(
         ctx.sig.clampBaseFlags | (ctx.hasCount ? IndirectConversion::kFlagHasCountBuffer : 0u) |
         (sampleMesh ? IndirectConversion::kFlagMeshProbe : 0u);
     const UINT stride = ctx.sig.sigMeta.byteStride;
+    const UINT dstStride = ctx.wideExpand ? IndirectConversion::kWideDstStrideBytes : stride;
     const UINT64 clampArgBytes = static_cast<UINT64>(chunkRecords) * stride;
-    const UINT64 clampReqBytes64 = clampArgBytes + ctx.countBytes;
+    const UINT64 clampReqBytes64 =
+        static_cast<UINT64>(chunkRecords) * dstStride + ctx.countBytes;
     if (clampReqBytes64 == 0ull ||
         clampReqBytes64 > static_cast<UINT64>(kMaxIndirectClampScratchBytes)) {
         return false;
@@ -800,6 +804,10 @@ bool ClampIndirectChunk(
     clampOpts.countRecordBase = ctx.hasCount ? chunkRecordBase : 0u;
     clampOpts.dispatchFlags = ctx.sig.sigMeta.staticDispatchFlags;
     clampOpts.threadGroupSize = ctx.threadGroupSize;
+    if (ctx.wideExpand) {
+        clampOpts.dstStrideBytes = IndirectConversion::kWideDstStrideBytes;
+        clampOpts.flags |= IndirectConversion::kFlagWideExpand;
+    }
     clampOpts.knownSource = MakeKnownBufferInfo(ctx.resolvedArg);
     if (ctx.hasCount) clampOpts.knownCount = MakeKnownBufferInfo(ctx.resolvedCount);
 
@@ -819,7 +827,7 @@ bool ClampIndirectChunk(
     const UINT64 uploadEpoch = list.cpuCopyMutationEpoch;
     const bool hadOpenBatch = list.indirectClampScratch && list.indirectClampScratch->HasOpenLiveBatch();
     const bool diagOff = list.indirectClampPass && !list.indirectClampPass->DiagnosticBudgetEnabled();
-    const bool allowWindow = diagOff && !ctx.hasCount && chunkRecords == 1u;
+    const bool allowWindow = diagOff && !ctx.hasCount && !ctx.wideExpand && chunkRecords == 1u;
 
     const UINT64 srcBaseShift = IndirectConversion::ComputeRawViewBaseShift(chunkSrcOffset, clampArgBytes);
     const UINT64 cntBaseShift = ctx.hasCount
@@ -888,7 +896,7 @@ bool ClampIndirectChunk(
                 ctx.resolvedArg.resource.Get(), chunkSrcOffset, clampOpts)) {
             const UINT64 srcEnd = clampOpts.knownSource.widthBytes;
             const UINT64 srcAvailRecs = (srcEnd - chunkSrcOffset) / stride;
-            const UINT64 scrAvailRecs = (usedBytes <= capBytes) ? ((capBytes - usedBytes) / stride) : 0ull;
+            const UINT64 scrAvailRecs = (usedBytes <= capBytes) ? ((capBytes - usedBytes) / dstStride) : 0ull;
             const UINT curTotal = list.indirectClampScratch->LiveBatchTotalRecords();
             const UINT batchRemRecs = (curTotal < IndirectConversion::kMaxBatchTotalRecords)
                 ? (IndirectConversion::kMaxBatchTotalRecords - curTotal) : 0u;
@@ -901,7 +909,7 @@ bool ClampIndirectChunk(
             }
         }
 
-        const UINT64 emitReqBytes64 = static_cast<UINT64>(emitRecords) * stride + ctx.countBytes;
+        const UINT64 emitReqBytes64 = static_cast<UINT64>(emitRecords) * dstStride + ctx.countBytes;
         const UINT reqBytes = static_cast<UINT>(emitReqBytes64);
         if (compatMut && reqBytes <= capBytes && usedBytes <= (capBytes - reqBytes)) {
             IndirectConversion::BatchJob appendJob = probeJob;
@@ -1140,7 +1148,9 @@ bool ExecuteClampedIndirectChunks(
         const UINT64 chunkSrcOffset =
             clampCtx.resolvedArg.byteOffset +
             chunkRecordBase * static_cast<UINT64>(clampCtx.sig.sigMeta.byteStride);
-        const UINT64 chunkArgBytes = static_cast<UINT64>(chunkCount) * clampCtx.sig.sigMeta.byteStride;
+        const UINT chunkDstStride = clampCtx.dstStrideBytes != 0u
+            ? clampCtx.dstStrideBytes : clampCtx.sig.sigMeta.byteStride;
+        const UINT64 chunkArgBytes = static_cast<UINT64>(chunkCount) * chunkDstStride;
         UINT64 clampedOffset = 0ull;
         bool appendedClamp = false;
         // Take one sample per recording for the selected 3D frame. The conversion
@@ -1209,21 +1219,38 @@ bool ResolveTranslatedComputeIndirectCommandSignature(
     ID3D12RootSignature* translatedRoot,
     const pc_compat::translated_shader_cache::TranslatedStagePlan& csPlan,
     const CommandSignatureMeta& sigMeta,
-    ComPtr<ID3D12CommandSignature>& outCmdSig) noexcept
+    ComPtr<ID3D12CommandSignature>& outCmdSig,
+    bool wideSegment, UINT wideUdIndex) noexcept
 try
 {
     outCmdSig.Reset();
     if (!device || !translatedRoot ||
         csPlan.desktopUserDataParamIndex == UINT_MAX ||
         csPlan.userDataDwords == 0u ||
-        sigMeta.constantArgCount == 0u ||
-        sigMeta.constantArgCount > CommandSignatureMeta::kMaxConstantArgs) {
+        sigMeta.constantArgCount > CommandSignatureMeta::kMaxConstantArgs ||
+        (wideSegment && sigMeta.constantArgCount != 0u) ||
+        (!wideSegment && sigMeta.constantArgCount == 0u)) {
         return false;
     }
+    const UINT effectiveByteStride = wideSegment
+        ? IndirectConversion::kWideSegmentBytes : sigMeta.byteStride;
 
     constexpr UINT kMaxRemappedDescs = TranslatedComputeIndirectSigCache::kMaxRemappedDescs;
     std::array<D3D12_INDIRECT_ARGUMENT_DESC, kMaxRemappedDescs> descs{};
     UINT descCount = 0u;
+    if (wideSegment) {
+        // Segment record layout: [Dispatch][group-offset CONSTANT].
+        if (wideUdIndex >= csPlan.userDataDwords) return false;
+        D3D12_INDIRECT_ARGUMENT_DESC dispatchArg{};
+        dispatchArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        descs[descCount++] = dispatchArg;
+        D3D12_INDIRECT_ARGUMENT_DESC constArg{};
+        constArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        constArg.Constant.RootParameterIndex = csPlan.desktopUserDataParamIndex;
+        constArg.Constant.DestOffsetIn32BitValues = wideUdIndex;
+        constArg.Constant.Num32BitValuesToSet = 1u;
+        descs[descCount++] = constArg;
+    } else {
     for (UINT ci = 0u; ci < sigMeta.constantArgCount; ++ci) {
         const auto& c = sigMeta.constantArgs[ci];
         using Constants = pc_compat::scarlett_compute::StagedRootConstants;
@@ -1266,6 +1293,7 @@ try
     D3D12_INDIRECT_ARGUMENT_DESC dispatchArg{};
     dispatchArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
     descs[descCount++] = dispatchArg;
+    }
 
     auto& sigCache = GetTranslatedComputeIndirectSigCache();
     uint64_t descHash = 14695981039346656037ull;
@@ -1298,7 +1326,7 @@ try
             if (s.epoch == curResetEpoch &&
                 s.device == device &&
                 s.root == translatedRoot &&
-                s.byteStride == sigMeta.byteStride &&
+                s.byteStride == effectiveByteStride &&
                 s.descCount == descCount &&
                 s.descHash == descHash &&
                 std::memcmp(s.descs.data(), descs.data(), descByteCount) == 0) {
@@ -1320,7 +1348,7 @@ try
             slot.epoch = storeEpoch;
             slot.device = device;
             slot.root = translatedRoot;
-            slot.byteStride = sigMeta.byteStride;
+            slot.byteStride = effectiveByteStride;
             slot.descCount = descCount;
             slot.descHash = descHash;
             std::memcpy(slot.descs.data(), descs.data(), descByteCount);
@@ -1343,7 +1371,7 @@ try
         hitEpoch = sigCache.resetEpoch.load(std::memory_order_acquire);
         for (const auto& e : sigCache.entries) {
             if (e.root.Get() == translatedRoot &&
-                e.byteStride == sigMeta.byteStride &&
+                e.byteStride == effectiveByteStride &&
                 e.descCount == descCount &&
                 e.descHash == descHash &&
                 std::memcmp(e.descs.data(), descs.data(), descByteCount) == 0) {
@@ -1364,7 +1392,7 @@ try
     }
 
     D3D12_COMMAND_SIGNATURE_DESC nativeDesc{};
-    nativeDesc.ByteStride = sigMeta.byteStride;
+    nativeDesc.ByteStride = effectiveByteStride;
     nativeDesc.NumArgumentDescs = descCount;
     nativeDesc.pArgumentDescs = descs.data();
     ComPtr<ID3D12CommandSignature> created;
@@ -1382,7 +1410,7 @@ try
             TranslatedComputeIndirectSigCache::Entry entry{};
             entry.device = device;
             entry.root = translatedRoot;
-            entry.byteStride = sigMeta.byteStride;
+            entry.byteStride = effectiveByteStride;
             entry.descCount = descCount;
             entry.descHash = descHash;
             std::memcpy(entry.descs.data(), descs.data(), descByteCount);
@@ -1587,14 +1615,39 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
             }
         }
+        // Wide X indirect expansion (P04): capable plans with plain dispatch
+        // records (no title constant args, no payload prefix) expand at clamp
+        // time into segment records carrying the group-offset constant.
+        UINT wideUdIndex = UINT_MAX;
+        bool wideExpand = false;
+        if (!preparedSig.hasConstantArgs && preparedSig.payloadOffset == 0u &&
+            sigMeta.constantArgCount == 0u) {
+            const auto& csPlanWide = activeComputePso->translatedPlan->cs;
+            if (csPlanWide.UsesSpecialUserData(
+                    pc_compat::translated_shader_cache::kUserDispatchGroupOffsetX)) {
+                for (const auto& u : csPlanWide.userData) {
+                    if (u.rootKind == pc_compat::translated_shader_cache::kRootKindOther &&
+                        u.otherCode == pc_compat::translated_shader_cache::kUserDispatchGroupOffsetX) {
+                        wideUdIndex = u.index;
+                        break;
+                    }
+                }
+                wideExpand = wideUdIndex != UINT_MAX;
+            }
+        }
+        if (wideExpand) {
+            clampCtx.wideExpand = true;
+            clampCtx.dstStrideBytes = IndirectConversion::kWideDstStrideBytes;
+        }
         ID3D12CommandSignature* effectiveComputeCmdSig = preparedSig.nativeCmdSig.Get();
         ComPtr<ID3D12CommandSignature> translatedComputeCmdSig;
-        if (preparedSig.hasConstantArgs) {
+        if (preparedSig.hasConstantArgs || wideExpand) {
             ComPtr<ID3D12Device> devHold;
             ID3D12Device* dev = ResolveDesktopDevice(*this, devHold);
             if (!ResolveTranslatedComputeIndirectCommandSignature(
                     dev, activeComputePso->translatedRoot.Get(),
-                    activeComputePso->translatedPlan->cs, sigMeta, translatedComputeCmdSig)) {
+                    activeComputePso->translatedPlan->cs, sigMeta, translatedComputeCmdSig,
+                    wideExpand, wideUdIndex)) {
                 return skipIndirect(IndirectSkipBucket::RootArgsOrStride);
             }
             effectiveComputeCmdSig = translatedComputeCmdSig.Get();
@@ -1623,10 +1676,12 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 bool appendedClamp, bool, IndirectSkipBucket& failBucket) noexcept -> bool {
                 bool mayMutateLiveBatchInputs = false;
                 const bool ok = TryRecordTranslatedIndirectCompute(
-                    effectiveComputeCmdSig, chunkCount, indirectClampScratch->Arguments(), clampedOffset,
+                    effectiveComputeCmdSig,
+                    wideExpand ? chunkCount * IndirectConversion::kWideSegmentCount : chunkCount,
+                    indirectClampScratch->Arguments(), clampedOffset,
                     hasCount ? indirectClampScratch->Arguments() : nullptr,
                     hasCount ? clampedOffset + chunkArgBytes : 0ull,
-                    &mayMutateLiveBatchInputs, preparedSig.hasConstantArgs);
+                    &mayMutateLiveBatchInputs, preparedSig.hasConstantArgs || wideExpand);
                 if (!ok) {
                     NotifyIndirectClampBarrierOrWrite(nullptr);
                     g_translatedIndirectSkipBreakdown.execFailCompute.fetch_add(1ull, std::memory_order_relaxed);

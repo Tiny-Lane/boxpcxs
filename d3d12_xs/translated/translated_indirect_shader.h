@@ -26,6 +26,7 @@ struct Job
     uint srcSlot;
     uint countSlot;
     uint firstRecord;
+    uint dstStrideBytes;
 };
 
 static const uint kHasCountBuffer = 1u;
@@ -36,6 +37,9 @@ static const uint kUseThreadDimensions = 0x20u;
 static const uint kMaxGroupsAxisX = 1048576u;
 static const uint kStandardMaxGroupsAxis = 65535u;
 static const uint kMaxMeshGroups = 65535u;
+static const uint kWideExpand = 1u << 29;
+static const uint kWideSegments = 17u;
+static const uint kWideSegPitch = 16u;
 static const uint kMaxDraw = 1u << 23;
 static const uint kMaxVertexInstances = 1u << 26;
 static const uint kMaxComputeGroups = 1u << 20;
@@ -143,7 +147,8 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     const bool preservePrefix = (job.flags & kPreservePrefix) != 0u;
     uint srcBase = job.srcArgsOffsetBytes + record * job.strideBytes;
     uint src = srcBase + job.payloadOffsetBytes;
-    uint dstBase = job.dstArgsOffsetBytes + record * job.strideBytes;
+    const uint dstStride = job.dstStrideBytes != 0u ? job.dstStrideBytes : job.strideBytes;
+    uint dstBase = job.dstArgsOffsetBytes + record * dstStride;
     uint dst = preservePrefix ? (dstBase + job.payloadOffsetBytes) : dstBase;
     const bool draw = job.kind <= 1u;
     const uint wordCount = job.kind == 0u ? 4u : (job.kind == 1u ? 5u : 3u);
@@ -224,6 +229,20 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     NoteGroupWork(lane, validLanes, cost, limited);
 #endif
     if (!valid) return;
+    if ((job.flags & kWideExpand) != 0u && job.kind == 2u) {
+        // Wide X expansion: fixed segment slots; each active segment record is
+        // [groupsX, groupsY, groupsZ, segmentBaseX], unused slots zeroed.
+        uint remaining = first.x;
+        for (uint seg = 0u; seg < kWideSegments; ++seg) {
+            const uint segSize = min(remaining, kStandardMaxGroupsAxis);
+            const uint4 rec = segSize > 0u
+                ? uint4(segSize, first.y, first.z, seg * kStandardMaxGroupsAxis)
+                : uint4(0u, 0u, 0u, 0u);
+            g_dstArgs.Store4(dstBase + seg * kWideSegPitch, rec);
+            remaining -= segSize;
+        }
+        return;
+    }
     if (preservePrefix) {
         for (uint p = 0u; p < job.payloadOffsetBytes; p += 4u) {
             uint pref = active ? LoadInput(job.srcSlot, srcBase + p) : 0u;
@@ -257,18 +276,21 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
 void StoreCount(Job job, uint activeCount)
 {
     if ((job.flags & kWriteCount) != 0u) {
-        g_dstArgs.Store(job.dstArgsOffsetBytes + job.maxRecords * job.strideBytes, activeCount);
+        const uint dstStride = job.dstStrideBytes != 0u ? job.dstStrideBytes : job.strideBytes;
+        const uint wide = (job.flags & kWideExpand) != 0u ? kWideSegments : 1u;
+        g_dstArgs.Store(job.dstArgsOffsetBytes + job.maxRecords * dstStride, activeCount * wide);
     }
 }
 
 Job LoadJob(uint jobIndex)
 {
-    uint base = 16u + jobIndex * 64u;
+    uint base = 16u + jobIndex * 68u;
     uint4 a = g_jobTable.Load4(base);
     uint4 b = g_jobTable.Load4(base + 16u);
     uint4 c = g_jobTable.Load4(base + 32u);
     uint4 d = g_jobTable.Load4(base + 48u);
-    Job job = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w};
+    uint e = g_jobTable.Load(base + 64u);
+    Job job = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w, e};
     return job;
 }
 

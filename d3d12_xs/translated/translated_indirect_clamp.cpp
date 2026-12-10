@@ -51,6 +51,7 @@ struct IndirectJobGpuDesc {
     UINT srcSlot;
     UINT countSlot;
     UINT firstRecord;
+    UINT dstStrideBytes;
 };
 static_assert(sizeof(IndirectJobGpuDesc) == ScarlettIndirectClampPass::kLiveBatchJobDescBytes);
 
@@ -73,7 +74,8 @@ IndirectJobGpuDesc MakeGpuJob(
         options.maxRecords, srcOffset, dstOffset,
         gpuFlags | (options.writeCountToScratch ? kInternalFlagWriteCount : 0u),
         countOffset, options.countRecordBase, options.dispatchFlags,
-        options.threadGroupSize, srcSlot, countSlot, firstRecord
+        options.threadGroupSize, srcSlot, countSlot, firstRecord,
+        options.dstStrideBytes != 0u ? options.dstStrideBytes : options.strideBytes
     };
 }
 
@@ -213,12 +215,18 @@ bool ValidateOptionsBasic(
         ScarlettIndirectClampPass::kFlagXboxDispatchX |
         ScarlettIndirectClampPass::kFlagPreservePrefix |
         ScarlettIndirectClampPass::kFlagXboxMeshX |
+        ScarlettIndirectClampPass::kFlagWideExpand |
         ScarlettIndirectClampPass::kFlagMeshProbe;
+    const bool wideExpand = (options.flags & ScarlettIndirectClampPass::kFlagWideExpand) != 0u;
 
     if (payloadBytes == 0u ||
         (sampleMesh && (options.kind != IndirectArgumentKind::DispatchMesh ||
                         options.maxRecords != 1u || outHasCount)) ||
         (xboxMeshX && options.kind != IndirectArgumentKind::DispatchMesh) ||
+        (wideExpand && (options.kind != IndirectArgumentKind::Dispatch ||
+                        options.dstStrideBytes != ScarlettIndirectClampPass::kWideDstStrideBytes ||
+                        options.payloadOffsetBytes != 0u ||
+                        (options.flags & ScarlettIndirectClampPass::kFlagPreservePrefix) != 0u)) ||
         ((xboxDispatchX || options.dispatchFlags != 0u) &&
          options.kind != IndirectArgumentKind::Dispatch) ||
         (options.kind == IndirectArgumentKind::Dispatch &&
@@ -239,7 +247,11 @@ bool ValidateOptionsBasic(
     outRecordBytes = static_cast<UINT64>(options.strideBytes) * options.maxRecords;
     const UINT64 extraCount = options.writeCountToScratch ? sizeof(UINT) : 0ull;
     if (outRecordBytes > (UINT64_MAX - extraCount)) return false;
-    outScratchBytes = outRecordBytes + extraCount;
+    const UINT64 dstRecordBytes =
+        static_cast<UINT64>(options.dstStrideBytes != 0u ? options.dstStrideBytes : options.strideBytes) *
+        options.maxRecords;
+    if (dstRecordBytes > (UINT64_MAX - extraCount)) return false;
+    outScratchBytes = dstRecordBytes + extraCount;
     return true;
 }
 
@@ -872,6 +884,7 @@ bool ScarlettIndirectClampPass::ListScratch::TryLookupWalkingWindow(
         argumentState_ != D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT ||
         options.maxRecords != 1u ||
         (options.flags & kFlagHasCountBuffer) != 0u ||
+        (options.flags & kFlagWideExpand) != 0u ||
         options.writeCountToScratch) {
         return false;
     }
@@ -901,6 +914,7 @@ bool ScarlettIndirectClampPass::ListScratch::ShouldOpenWalkingWindow(
 {
     if (!HasOpenLiveBatch() || !source || options.maxRecords != 1u ||
         (options.flags & kFlagHasCountBuffer) != 0u ||
+        (options.flags & kFlagWideExpand) != 0u ||
         options.writeCountToScratch || options.strideBytes == 0u) {
         return false;
     }
@@ -921,6 +935,7 @@ void ScarlettIndirectClampPass::ListScratch::NoteSingleRecordClamped(
 {
     if (!HasOpenLiveBatch() || !source || options.maxRecords != 1u ||
         (options.flags & kFlagHasCountBuffer) != 0u ||
+        (options.flags & kFlagWideExpand) != 0u ||
         options.writeCountToScratch) {
         return;
     }

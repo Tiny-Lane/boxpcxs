@@ -33,6 +33,7 @@ public:
     static constexpr UINT kFlagXboxDispatchX = 1u << 1;
     static constexpr UINT kFlagPreservePrefix = 1u << 2;
     static constexpr UINT kFlagXboxMeshX = 1u << 6;
+    static constexpr UINT kFlagWideExpand = 1u << 29;
     static constexpr UINT kFlagMeshProbe = 1u << 30;
     static constexpr UINT kXboxDispatchXArgumentBytes = 4u * sizeof(UINT);
     static constexpr UINT kXboxMeshXArgumentBytes = 4u * sizeof(UINT);
@@ -42,7 +43,13 @@ public:
     static constexpr UINT kMaxBatchTotalRecords = 65536u;
     static constexpr UINT kMaxWalkingWindowRecords = 64u;
     static constexpr UINT kLiveBatchHeaderBytes = 16u;
-    static constexpr UINT kLiveBatchJobDescBytes = 64u;
+    static constexpr UINT kLiveBatchJobDescBytes = 68u;
+    // Wide-X expansion (P04): one source dispatch record expands to this many
+    // fixed segment slots of kWideSegmentBytes each (Dispatch + one CONSTANT
+    // group-offset dword) in the desktop indirect buffer.
+    static constexpr UINT kWideSegmentCount = 17u;
+    static constexpr UINT kWideSegmentBytes = 16u;
+    static constexpr UINT kWideDstStrideBytes = kWideSegmentCount * kWideSegmentBytes;
     static constexpr UINT kLiveBatchTableBytes =
         kLiveBatchHeaderBytes + kMaxBatchJobs * kLiveBatchJobDescBytes;
     static constexpr UINT kBudgetBytes = 2u * sizeof(UINT32);
@@ -82,6 +89,7 @@ public:
     struct Options {
         IndirectArgumentKind kind = IndirectArgumentKind::DrawIndexed;
         UINT strideBytes = 0u;
+        UINT dstStrideBytes = 0u; // 0: destination stride equals strideBytes
         UINT payloadOffsetBytes = 0u;
         UINT maxRecords = 0u;
         UINT64 srcArgsOffsetBytes = 0ull;

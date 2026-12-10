@@ -842,6 +842,67 @@ int TestIndirectWideComputeDispatchGpu(IndirectPayloadGpuFixture& fx)
     return 0;
 }
 
+int TestIndirectWideExpandGpu(IndirectPayloadGpuFixture& fx)
+{
+    CHECK(fx.BeginCommandList() == 0);
+    ID3D12Device* const device = fx.Device();
+    ID3D12GraphicsCommandList* const list = fx.List();
+    auto& pass = *fx.pass;
+
+    // P04 wide-X expansion: one source dispatch record expands into fixed
+    // 17 segment slots ([groupsX, groupsY, groupsZ, segmentBaseX] each);
+    // unused slots are zeroed and group counts stay global across segments.
+    constexpr UINT expandStride = 12u;
+    constexpr UINT expandRecords = 4u;
+    constexpr UINT expandInput[]{
+        70000u, 2u, 3u,
+        1048576u, 1u, 1u,
+        0u, 0u, 0u,
+        100u, 1u, 1u,
+    };
+    constexpr UINT expandBytes = expandRecords * ScarlettIndirectClampPass::kWideDstStrideBytes;
+    ComPtr<ID3D12Resource> expandUpload, readback;
+    CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, expandInput, sizeof(expandInput), expandUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK,
+                               D3D12_RESOURCE_STATE_COPY_DEST, expandBytes, readback.GetAddressOf())));
+
+    ScarlettIndirectClampPass::ListScratch expandScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, expandScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(expandScratch, 77u)));
+    ScarlettIndirectClampPass::Options expandOpts{};
+    expandOpts.kind = IndirectArgumentKind::Dispatch;
+    expandOpts.strideBytes = expandStride;
+    expandOpts.dstStrideBytes = ScarlettIndirectClampPass::kWideDstStrideBytes;
+    expandOpts.maxRecords = expandRecords;
+    expandOpts.flags = ScarlettIndirectClampPass::kFlagWideExpand;
+    CHECK(SUCCEEDED(pass.Record(list, expandScratch, expandUpload.Get(), nullptr, expandOpts)));
+    pass.FinalizeListToCommon(list, expandScratch);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 0u, expandScratch.Arguments(), 0ull, expandBytes);
+    CHECK(fx.SubmitAndWait() == 0);
+
+    std::array<UINT, expandBytes / 4u> expected{};
+    const auto putSeg = [&](UINT record, UINT seg, UINT gx, UINT gy, UINT gz, UINT base) noexcept {
+        UINT* dst = expected.data() + record * (ScarlettIndirectClampPass::kWideDstStrideBytes / 4u) + seg * 4u;
+        dst[0] = gx; dst[1] = gy; dst[2] = gz; dst[3] = base;
+    };
+    putSeg(0u, 0u, 65535u, 2u, 3u, 0u);
+    putSeg(0u, 1u, 4465u, 2u, 3u, 65535u);
+    for (UINT seg = 0u; seg < 16u; ++seg) {
+        putSeg(1u, seg, 65535u, 1u, 1u, seg * 65535u);
+    }
+    putSeg(1u, 16u, 16u, 1u, 1u, 1048560u);
+    putSeg(3u, 0u, 100u, 1u, 1u, 0u);
+
+    const D3D12_RANGE readRange{0u, expandBytes};
+    const D3D12_RANGE noWrite{0u, 0u};
+    void* cpu = nullptr;
+    CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
+    const bool same = std::memcmp(cpu, expected.data(), expandBytes) == 0;
+    readback->Unmap(0u, &noWrite);
+    CHECK(same);
+    return 0;
+}
+
 int TestIndirectMeshLayoutsGpu(IndirectPayloadGpuFixture& fx)
 {
     CHECK(fx.BeginCommandList() == 0);
@@ -1905,6 +1966,9 @@ int main(int argc, char** argv)
         {"indirect_wide_compute_dispatch", "gpu", nullptr, kDepGpu, true, false, false,
          "wide-X 1440p/4K compute dispatches, per-axis clamp, fallback and thread-dimension live-batch parity",
          &WrapGpuCase<TestIndirectWideComputeDispatchGpu>},
+        {"indirect_wide_expand_segments", "gpu", nullptr, kDepGpu, true, false, false,
+         "wide-X indirect expansion into 17 fixed segment slots with global group bases",
+         &WrapGpuCase<TestIndirectWideExpandGpu>},
         {"indirect_mesh_layouts", "gpu", nullptr, kDepGpu, true, false, false,
          "console Xbox MeshX layouts, single/batch parity, probe enforcement and projected window rejection",
          &WrapGpuCase<TestIndirectMeshLayoutsGpu>},
