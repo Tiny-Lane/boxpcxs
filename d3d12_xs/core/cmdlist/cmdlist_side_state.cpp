@@ -8752,10 +8752,9 @@ HRESULT BuildComputeUavAliasPlan(
                 targets.push_back({std::move(dst), cacheHit.srcOff, cacheHit.dstOff, cacheHit.ovBytes});
             }
         }
-        const auto srcTopo = pc_compat::ScarlettResource::QueryResourceOrProxyAliasBackingTopology(source);
-        const bool srcIsAliasPool =
-            srcTopo.topology == pc_compat::AliasBackingTopology::AliasPoolGpuOwned &&
-            srcTopo.physicalStorageId != 0ull;
+        pc_compat::AliasBackingTopologyInfo srcTopo{};
+        bool srcTopoQueried = false;
+        bool srcIsAliasPool = false;
         CmdXMemSectionEpochSet srcSectionEpochs{};
         bool hasSrcSectionEpochs = false;
         const bool resolvedFromCache = !targets.empty();
@@ -8829,6 +8828,12 @@ HRESULT BuildComputeUavAliasPlan(
             // (projected/standalone/non-pool) are kept so two-way cross-alias copies remain
             // exact while zero-distinct-peer pools still populate BufferAliasMetaCache::kNoAlias
             // and crossAliasSkipCache (bufMutEpoch-validated) for O(1) subsequent skips.
+            if (!targets.empty() && !srcTopoQueried) {
+                srcTopo = pc_compat::ScarlettResource::QueryResourceOrProxyAliasBackingTopology(source);
+                srcTopoQueried = true;
+                srcIsAliasPool = srcTopo.topology == pc_compat::AliasBackingTopology::AliasPoolGpuOwned &&
+                                 srcTopo.physicalStorageId != 0ull;
+            }
             if (!targets.empty() && (hasOtherBindings || srcIsAliasPool)) {
                 const size_t beforeErase = targets.size();
                 size_t samePoolBackingErased = 0u;
@@ -8916,6 +8921,12 @@ HRESULT BuildComputeUavAliasPlan(
                 (source == destination && target.srcOff == target.dstOff)) {
                 g_selectiveUavProf.aliasRejSameStor.fetch_add(1ull, std::memory_order_relaxed);
                 continue;
+            }
+            if (!srcTopoQueried) {
+                srcTopo = pc_compat::ScarlettResource::QueryResourceOrProxyAliasBackingTopology(source);
+                srcTopoQueried = true;
+                srcIsAliasPool = srcTopo.topology == pc_compat::AliasBackingTopology::AliasPoolGpuOwned &&
+                                 srcTopo.physicalStorageId != 0ull;
             }
             if (srcIsAliasPool && destination != source) {
                 const auto dstTopo =
