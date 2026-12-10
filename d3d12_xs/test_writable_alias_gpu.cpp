@@ -6830,6 +6830,9 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     CHECK(placedAccount.streamedHeapTotalBytes == srv_backing::kPlacedUmaPoolHeapBytes);
     CHECK(placedAccount.streamedHeapTakenBytes == span);
     CHECK(placedAccount.streamedHeapFreeBytes == pool.LiveHeapFreeBytes());
+    CHECK(pool.LiveHeapFreeBytesFor(&device, budget->Account()) == placedAccount.streamedHeapFreeBytes);
+    CHECK(pool.LiveHeapFreeBytesFor(nullptr, nullptr) == pool.LiveHeapFreeBytes());
+    CHECK(pool.LiveHeapFreeBytesFor(&device, changedPrimary->Account()) == 0ull);
 
     const D3D12_HEAP_PROPERTIES heap{
         D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};

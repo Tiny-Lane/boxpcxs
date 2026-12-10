@@ -1112,13 +1112,22 @@ PlacedUmaTextureHeapPool::ActiveHeapCapacity PlacedUmaTextureHeapPool::SnapshotA
 
 UINT64 PlacedUmaTextureHeapPool::LiveHeapFreeBytes() noexcept
 {
+    return LiveHeapFreeBytesFor(nullptr, nullptr);
+}
+
+UINT64 PlacedUmaTextureHeapPool::LiveHeapFreeBytesFor(
+    ID3D12Device* device,
+    const std::shared_ptr<PhysicalMemoryAccount>& account) noexcept
+{
     SharedSrwLockGuard lock(lock_);
     UINT64 freeBytes = 0ull;
     for (const auto& entry : devices_) {
         if (!entry.second) continue;
+        if (device && entry.first != device) continue;
         for (const auto& pool : entry.second->pools) {
             for (const auto& w : pool) {
                 if (const auto h = w.lock()) {
+                    if (account && h->streamedAccount != account) continue;
                     const UINT64 used = h->usedBytes.load(std::memory_order_relaxed);
                     if (h->capacity > used) freeBytes += (h->capacity - used);
                 }

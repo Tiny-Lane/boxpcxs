@@ -964,6 +964,12 @@ public:
         return SnapshotActiveHeapCapacity().TotalBytes();
     }
     UINT64 LiveHeapFreeBytes() noexcept;
+    // Scoped variant: nullptr device/account matches any. Account filtering
+    // uses the parent heap's tagged streamedAccount (untagged heaps only
+    // match a null account filter).
+    UINT64 LiveHeapFreeBytesFor(
+        ID3D12Device* device,
+        const std::shared_ptr<PhysicalMemoryAccount>& account) noexcept;
 
     struct PlacementCounters {
         UINT64 placements = 0ull;
