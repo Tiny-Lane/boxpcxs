@@ -66,6 +66,14 @@ Xbox 侧组数上限与桌面宿主上限不同：X 轴组数可达 `1048576`（
 5. 包再生（`.pcshp`）与 PSO 预热；宽轴 GPU 验证：直接与间接
    `Dispatch(65536,1,1)`、`Dispatch(1048576,1,1)` 内核写回
    `SV_DispatchThreadID.x` 派生值，断言跨段边界（65535/65536）连续。
+   执行清单（分支合入主干后按序执行）：
+   - 转码构建与打包：`vicebox/tools/shader_cache_transcoder/build_and_translate.ps1`
+     以 `-OutDir` 输出候选包（不覆盖现行包），核对 `failures.tsv` 与现行包差异；
+   - 候选包 A/B：以 `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK` 指向候选包运行演示；
+   - 预热：`boxpcxs-runner/pipeline/precompile_shaders/Precompile-Shaders.ps1`
+     对候选包完成计算预热，图形状态按 `-Graphics` 路径另行预热（核心数上限 8）；
+   - 端到端宽轴验证须有实际宽派发负载：当前无标题宽派发证据，
+     先以候选包确认无回归，专用宽轴内核验证待构造含偏移根字的测试包后进行。
 6. 完整门禁与演示复跑后合入。
 
 ## 4. 风险与未决项
