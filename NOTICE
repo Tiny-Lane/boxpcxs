@@ -1,7 +1,8 @@
 boxpcxs
 Copyright 2026 Tiny-Lane contributors
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Except as explicitly noted below, this product is licensed under the Apache
+License, Version 2.0 (see LICENSE).
 
 This repository includes third-party software components under permissive
 open-source licenses, each retaining its original copyright notice and
@@ -25,3 +26,11 @@ license terms:
    Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
    Mark Borgerding, Erik de Castro Lopo. All rights reserved.
    Licensed under the BSD-3-Clause License (see third_party/opus/LICENSE.txt).
+
+The standalone offline tool under tools/shader_cache_transcoder/ is licensed
+separately under the GNU General Public License v3.0 or later
+(GPL-3.0-or-later; see tools/shader_cache_transcoder/LICENSE). It includes the
+victory-shader crate, with MIT-licensed GFX10 opcode definitions originally
+Copyright (c) 2018 Valve Corporation. The BoxPCXS runtime and ViceBox launcher
+consume the tool's documented neutral PCSHPK01 (*.pcshp) output as data.
+Distribution of the transcoder is subject to the terms of its separate license.
