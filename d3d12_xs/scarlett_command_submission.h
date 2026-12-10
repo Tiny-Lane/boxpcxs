@@ -383,11 +383,20 @@ public:
             return false;
         }
         for (auto& snap : snaps) {
-            if (!snap.fence || snap.lastSubmittedFence == 0ull) {
-                continue;
-            }
             if (snap.queueType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
                 snap.queueType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                continue;
+            }
+            if (!snap.fence) {
+                continue;
+            }
+            // Executed-but-unmarked batches (Signal failed after Execute)
+            // carry no stamp yet: a zero last-signaled value with pending
+            // batches is missing dependency proof, not an idle queue.
+            if (snap.lastSubmittedFence == 0ull) {
+                if (snap.pendingBatches > 0ull) {
+                    return false;
+                }
                 continue;
             }
             if (!snap.isDeviceRemoved && snap.completedFence >= snap.lastSubmittedFence) {
