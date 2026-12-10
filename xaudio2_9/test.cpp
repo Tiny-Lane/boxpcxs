@@ -307,8 +307,14 @@ int main() {
         TestExportsAndOrdinals(shim);
         TestMasteringVoiceAndTiming(shim);
 
-        // Phase 3: Re-run Spatial Audio loop WITH 1ms timer active!
-        const SpatialCadenceResult after = RunSpatialAudioLoopSimulation(30u);
+        // Hold an engine reference throughout the cadence test. Releasing the final
+        // IXAudio2 reference also releases the shim's timer request.
+        const auto create = reinterpret_cast<PFN_XAudio2Create>(GetProcAddress(shim, "XAudio2Create"));
+        IXAudio2* cadenceEngine = nullptr;
+        CHECK(create && SUCCEEDED(create(&cadenceEngine, 0u, XAUDIO2_DEFAULT_PROCESSOR)) && cadenceEngine,
+              "Created a live engine for the 1ms timer cadence test");
+        const SpatialCadenceResult after = cadenceEngine ? RunSpatialAudioLoopSimulation(30u) : SpatialCadenceResult{};
+        if (cadenceEngine) cadenceEngine->Release();
         std::printf("[Spatial Cadence AFTER  1ms timer] avail=%d epRate=%u hr=0x%08lX ticks=%u underruns=%u mixQuanta=%u\n",
                     after.spatialAvailable ? 1 : 0,
                     after.endpointRate,

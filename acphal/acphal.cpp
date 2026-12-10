@@ -1,10 +1,22 @@
 #include "acphal_internal.h"
+#include "../common/win32_module_pinning.h"
 
 #include <cstring>
 #include <new>
 #include <type_traits>
 
 namespace pc_compat::acphal_internal {
+
+namespace {
+std::atomic<bool> gProviderPinned{false};
+
+bool PinAcpHalProvider() noexcept
+{
+    static const bool pinned = pc_compat::PinModuleContainingAddress(&gProviderPinned);
+    if (pinned) gProviderPinned.store(true, std::memory_order_release);
+    return pinned;
+}
+} // namespace
 
 uint64_t QueryTimestampQpc() noexcept
 {
@@ -53,8 +65,19 @@ bool SafeCopyBytes(void* destination, const void* source, size_t bytes) noexcept
 
 AudioHostController& AudioHostController::Instance() noexcept
 {
-    static AudioHostController controller;
-    return controller;
+    struct Lifetime {
+        alignas(AudioHostController) std::byte storage[sizeof(AudioHostController)];
+        AudioHostController* controller = new (storage) AudioHostController();
+
+        ~Lifetime() noexcept
+        {
+            // The pinned provider can still own WASAPI at process exit. The OS reclaims
+            // that state; explicit disconnect/stream destruction stops the worker in normal use.
+            if (!gProviderPinned.load(std::memory_order_acquire)) controller->~AudioHostController();
+        }
+    };
+    static Lifetime lifetime;
+    return *lifetime.controller;
 }
 
 audio::AcpShapeBackend& AudioHostController::AcpShape()
@@ -69,7 +92,7 @@ audio::AcpShapeBackend& AudioHostController::AcpShape()
 
 const audio::PcCompatAudioSharedHostV1* AudioHostController::GetSharedHostAbi(uint32_t requestedAbiVersion)
 {
-    if (requestedAbiVersion != audio::kPcCompatAudioSharedHostAbiVersion) {
+    if (requestedAbiVersion != audio::kPcCompatAudioSharedHostAbiVersion || !PinAcpHalProvider()) {
         return nullptr;
     }
     return sharedHost_.GetAbiTable();
@@ -97,6 +120,7 @@ void AudioHostController::TapDecodedInt16IfEnabled(
     audio::PcmStreamHandle streamHandle = audio::kInvalidPcmStreamHandle;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!tapOffloadEnabled_.load(std::memory_order_relaxed)) return;
         auto& slot = tapStreams_[voiceIdx];
         if (slot == audio::kInvalidPcmStreamHandle) {
             slot = sharedHost_.CreatePcmStream(
@@ -138,22 +162,6 @@ void AudioHostController::ReleaseTapVoice(uint32_t voiceIdx)
     }
 }
 
-HRESULT AudioHostController::RegisterApuMapping(void* virtualBase, APU_ADDRESS apuBase, UINT32 sizeInBytes, UINT32 flags)
-{
-    const UINT32 backendFlags =
-        ((flags & APU_ALLOC_NONCACHED) != 0u) ? audio::kApuAllocNonCached : audio::kApuAllocCached;
-    try {
-        return ShapeResult(AcpShape().RegisterExternalMapping(virtualBase, apuBase, sizeInBytes, backendFlags));
-    } catch (const std::bad_alloc&) {
-        return E_OUTOFMEMORY;
-    }
-}
-
-void AudioHostController::UnregisterApuMapping(void* virtualBase)
-{
-    (void)AcpShape().UnregisterExternalMapping(virtualBase);
-}
-
 audio::AudioStatus AudioHostController::EnsureBackendShapeContexts()
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -161,91 +169,87 @@ audio::AudioStatus AudioHostController::EnsureBackendShapeContexts()
     if (backend.GetDmaContext(0u) && backend.GetPcmContext(0u) && backend.GetXmaContext(0u)) {
         return audio::AudioStatus::Ok;
     }
-    // Reserve high APU range above ApuHeapManager so staging contexts never collide with caller allocations.
-    alignas(64) static uint8_t kSentinel[64]{};
-    constexpr audio::ApuAddress kBackendShapeBase = 0xE0000000u;
-    (void)backend.RegisterExternalMapping(kSentinel, kBackendShapeBase, sizeof(kSentinel),
-                                          audio::kApuAllocNonCached);
-    (void)backend.UnregisterExternalMapping(kSentinel);
     return backend.AllocateShapeContexts({
         .numDmaContexts = 1u, .numPcmContexts = 1u, .numXmaContexts = 1u
     });
 }
 
-void AudioHostController::OnSessionConnected()
+HRESULT AudioHostController::OnSessionConnected()
 {
+    if (!PinAcpHalProvider()) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
     std::lock_guard<std::mutex> lock(mutex_);
-    const bool timer1msOk = pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
-    if (activeSessions_ == 0u && pc_compat::audio_rt::AudioTraceEnabled()) {
-        const audio::WasapiEndpointProbe ep = audio::WasapiAudioSink::ProbeDefaultEndpoint();
-        const bool spatial48kCompat = ep.available && ep.mixSampleRate == audio::kDefaultSampleRate;
-        PC_COMPAT_AUDIO_TRACE(
-            "AcpHal.dll", "AudioHostController::EndpointProbe",
-            "available=%d rate=%u ch=%u bits=%u float=%d spatial48kCompat=%d timer1ms=%d hr=0x%08lX",
-            ep.available ? 1 : 0,
-            ep.mixSampleRate,
-            ep.mixChannels,
-            ep.mixBitsPerSample,
-            ep.isFloatFormat ? 1 : 0,
-            spatial48kCompat ? 1 : 0,
-            timer1msOk ? 1 : 0,
-            static_cast<unsigned long>(ep.hresult));
-        if (ep.available && !spatial48kCompat) {
-            ::pc_compat::Trace(
-                "[pc_compat] AUDIO EndpointRateWarning rate=%u expected=48000 "
-                "note=Windows ISpatialAudioClient::ActivateSpatialAudioStream returns 0x88890008 on non-48kHz endpoints\n",
-                ep.mixSampleRate);
+    const uint32_t sessions = sharedHost_.AddAcpHalSession();
+    const bool timer1msOk = (sessions == 1u) && pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
+    try {
+        if (sessions == 1u && pc_compat::audio_rt::AudioTraceEnabled()) {
+            const audio::WasapiEndpointProbe ep = audio::WasapiAudioSink::ProbeDefaultEndpoint();
+            const bool spatial48kCompat = ep.available && ep.mixSampleRate == audio::kDefaultSampleRate;
+            PC_COMPAT_AUDIO_TRACE(
+                "AcpHal.dll", "AudioHostController::EndpointProbe",
+                "available=%d rate=%u ch=%u bits=%u float=%d spatial48kCompat=%d timer1ms=%d hr=0x%08lX",
+                ep.available ? 1 : 0,
+                ep.mixSampleRate,
+                ep.mixChannels,
+                ep.mixBitsPerSample,
+                ep.isFloatFormat ? 1 : 0,
+                spatial48kCompat ? 1 : 0,
+                timer1msOk ? 1 : 0,
+                static_cast<unsigned long>(ep.hresult));
+            if (ep.available && !spatial48kCompat) {
+                ::pc_compat::Trace(
+                    "[pc_compat] AUDIO EndpointRateWarning rate=%u expected=48000 "
+                    "note=Windows ISpatialAudioClient::ActivateSpatialAudioStream returns 0x88890008 on non-48kHz endpoints\n",
+                    ep.mixSampleRate);
+            }
         }
-    }
-    ++activeSessions_;
-    const bool tapEnabled = audio::OffloadTapToMixBusEnabledFromEnv();
-    tapOffloadEnabled_.store(tapEnabled, std::memory_order_relaxed);
-    if (!RealDspEnabled()) {
-        PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "AudioHostController::OnSessionConnected",
-                              "sessions=%u mode=disabled reason=PC_COMPAT_AUDIO_REAL_DSP=0",
-                              activeSessions_);
-        return;
-    }
-    const audio::PcCompatAudioOutputMode mode = audio::ParseAudioOutputModeFromEnv();
-    if (!sharedHost_.IsInitialized() || (mode == audio::PcCompatAudioOutputWasapi && sharedHost_.GetOutputMode() != audio::PcCompatAudioOutputWasapi)) {
-        const audio::AudioStatus st = sharedHost_.EnsureInitialized(mode);
-        const char* modeName =
-            (mode == audio::PcCompatAudioOutputWasapi)  ? "wasapi" :
-            (mode == audio::PcCompatAudioOutputOffline) ? "offline" : "auto";
-        const std::string diag = sharedHost_.GetSinkDiagnostic();
-        PC_COMPAT_AUDIO_TRACE(
-            "AcpHal.dll", "AudioHostController::OnSessionConnected",
-            "sessions=%u mode=%s status=%d sinkState=%u tapOffload=%d diag=%s",
-            activeSessions_,
-            modeName,
-            static_cast<int>(st),
-            static_cast<unsigned>(sharedHost_.GetSinkState()),
-            tapEnabled ? 1 : 0,
-            diag.c_str());
+        const bool tapEnabled = audio::OffloadTapToMixBusEnabledFromEnv();
+        tapOffloadEnabled_.store(tapEnabled, std::memory_order_relaxed);
+        if (!RealDspEnabled()) {
+            PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "AudioHostController::OnSessionConnected",
+                                  "sessions=%u mode=disabled reason=PC_COMPAT_AUDIO_REAL_DSP=0",
+                                  sessions);
+            return S_OK;
+        }
+        const audio::PcCompatAudioOutputMode mode = audio::ParseAudioOutputModeFromEnv();
+        if (!sharedHost_.IsInitialized() || (mode == audio::PcCompatAudioOutputWasapi && sharedHost_.GetOutputMode() != audio::PcCompatAudioOutputWasapi)) {
+            const audio::AudioStatus st = sharedHost_.EnsureInitialized(mode);
+            const char* modeName =
+                (mode == audio::PcCompatAudioOutputWasapi)  ? "wasapi" :
+                (mode == audio::PcCompatAudioOutputOffline) ? "offline" : "auto";
+            const std::string diag = pc_compat::audio_rt::AudioTraceEnabled() ?
+                sharedHost_.GetSinkDiagnostic() : std::string{};
+            PC_COMPAT_AUDIO_TRACE(
+                "AcpHal.dll", "AudioHostController::OnSessionConnected",
+                "sessions=%u mode=%s status=%d sinkState=%u tapOffload=%d diag=%s",
+                sessions,
+                modeName,
+                static_cast<int>(st),
+                static_cast<unsigned>(sharedHost_.GetSinkState()),
+                tapEnabled ? 1 : 0,
+                diag.c_str());
+        }
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        if (sharedHost_.RemoveAcpHalSession() == 0u) pc_compat::audio_rt::ReleaseAudioTimerResolution1ms();
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        if (sharedHost_.RemoveAcpHalSession() == 0u) pc_compat::audio_rt::ReleaseAudioTimerResolution1ms();
+        return E_FAIL;
     }
 }
 
 void AudioHostController::OnSessionDisconnected()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (activeSessions_ > 0u) {
-        --activeSessions_;
-    }
-    if (activeSessions_ == 0u) {
+    if (sharedHost_.RemoveAcpHalSession() == 0u) {
+        tapOffloadEnabled_.store(false, std::memory_order_relaxed);
+        for (const auto& stream : tapStreams_) {
+            if (stream.second != audio::kInvalidPcmStreamHandle) (void)sharedHost_.DestroyPcmStream(stream.second);
+        }
         tapStreams_.clear();
         tapStreamCount_.store(0u, std::memory_order_relaxed);
-        sharedHost_.Shutdown();
+        pc_compat::audio_rt::ReleaseAudioTimerResolution1ms();
     }
-}
-
-void AudioHostController::ShutdownOnDllDetach() noexcept
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-    tapStreams_.clear();
-    tapStreamCount_.store(0u, std::memory_order_relaxed);
-    cachedAcpShape_.store(nullptr, std::memory_order_release);
-    sharedHost_.Shutdown();
-    pc_compat::audio_rt::ReleaseAudioTimerResolution1ms();
 }
 
 } // namespace pc_compat::acphal_internal
@@ -261,10 +265,9 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD fdwReason, LPVOID lpvReserved)
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hInstance);
     } else if (fdwReason == DLL_PROCESS_DETACH && lpvReserved == nullptr) {
-        // Clean up active SHAPE contexts and reserved virtual segments on FreeLibrary.
+        // A published or active provider is pinned; only passive heap/SHAPE use can unload.
         ShapeContextManager::Instance().Release();
         ApuHeapManager::Instance().Shutdown();
-        AudioHostController::Instance().ShutdownOnDllDetach();
     }
     return TRUE;
 }

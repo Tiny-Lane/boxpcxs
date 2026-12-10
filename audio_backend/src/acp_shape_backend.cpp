@@ -57,6 +57,7 @@ AcpShapeBackend::~AcpShapeBackend() {
 
 void AcpShapeBackend::AttachMixBus(AudioMixBus* mixBus, bool tapAudioToBus) noexcept {
     std::lock_guard<std::mutex> lock(queueMutex_);
+    if (mixBus_ != mixBus || !tapAudioToBus) ReleaseTapStreamsLocked();
     mixBus_ = mixBus;
     tapAudioToBus_ = tapAudioToBus;
 }
@@ -461,36 +462,29 @@ void AcpShapeBackend::FeedVoiceToBus(
     if (!samples || frameCount == 0u || channels == 0u) {
         return;
     }
-    AudioMixBus* bus = nullptr;
-    PcmStreamHandle streamHandle = kInvalidPcmStreamHandle;
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        if (!mixBus_ || !tapAudioToBus_) {
-            return;
-        }
-        bus = mixBus_;
-        auto& track = scarlettVoices_[voiceKey];
-        if (track.busStream == kInvalidPcmStreamHandle) {
-            VoiceParams vp{};
-            vp.bus = MixBusId::Sfx;
-            track.busStream = bus->CreatePcmStream(sampleRate ? sampleRate : kDefaultSampleRate, channels, 48000u, vp);
-        }
-        streamHandle = track.busStream;
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    if (!mixBus_ || !tapAudioToBus_) return;
+    auto& stream = tapStreams_[voiceKey];
+    if (stream == kInvalidPcmStreamHandle) {
+        stream = mixBus_->CreatePcmStream(sampleRate ? sampleRate : kDefaultSampleRate, channels, 48000u, VoiceParams{});
     }
-    if (bus && streamHandle != kInvalidPcmStreamHandle) {
-        bus->PushPcmStreamFloat(streamHandle, samples, frameCount);
-    }
+    if (stream != kInvalidPcmStreamHandle) mixBus_->PushPcmStreamFloat(stream, samples, frameCount);
 }
 
 AudioStatus AcpShapeBackend::ProcessShapeContext(
     AcpShapeContextType type,
     uint32_t            index,
-    uint32_t*           outBytesProcessed)
+    uint32_t*           outBytesProcessed,
+    const ApuRangeResolver* ranges)
 {
     if (outBytesProcessed) {
         *outBytesProcessed = 0u;
     }
 
+    const auto resolve = [&](ApuAddress address, uint32_t size, void** out) noexcept {
+        return ranges ? ranges->resolve(ranges->context, address, size, out)
+                      : ResolveApuRange(address, size, out);
+    };
     switch (type) {
         case AcpShapeContextType::Dma: {
             ShapeDmaContext* ctx = GetDmaContext(index);
@@ -502,8 +496,8 @@ AudioStatus AcpShapeBackend::ProcessShapeContext(
             }
             void* src = nullptr;
             void* dst = nullptr;
-            if (!ResolveApuRange(ctx->apuSourceAddress, ctx->transferSizeInBytes, &src) ||
-                !ResolveApuRange(ctx->apuDestAddress, ctx->transferSizeInBytes, &dst)) {
+            if (!resolve(ctx->apuSourceAddress, ctx->transferSizeInBytes, &src) ||
+                !resolve(ctx->apuDestAddress, ctx->transferSizeInBytes, &dst)) {
                 ctx->status = 1u;
                 return AudioStatus::InvalidArg;
             }
@@ -520,7 +514,7 @@ AudioStatus AcpShapeBackend::ProcessShapeContext(
             if (!ctx) return AudioStatus::NotFound;
             const uint32_t channels = std::clamp(ctx->channelCount ? ctx->channelCount : 1u, 1u, kMaxMixChannels);
             void* inPtr = nullptr;
-            if (!ResolveApuRange(ctx->apuInputBuffer, ctx->inputBufferBytes, &inPtr)) {
+            if (!resolve(ctx->apuInputBuffer, ctx->inputBufferBytes, &inPtr)) {
                 ctx->status = 1u;
                 return AudioStatus::InvalidArg;
             }
@@ -545,7 +539,7 @@ AudioStatus AcpShapeBackend::ProcessShapeContext(
             uint32_t bytesCopied = availBytes;
             if (ctx->apuOutputBuffer != kApuInvalidAddress && ctx->outputBufferBytes > 0u) {
                 void* outPtr = nullptr;
-                if (!ResolveApuRange(ctx->apuOutputBuffer, ctx->outputBufferBytes, &outPtr)) {
+                if (!resolve(ctx->apuOutputBuffer, ctx->outputBufferBytes, &outPtr)) {
                     ctx->status = 1u;
                     return AudioStatus::InvalidArg;
                 }
@@ -574,7 +568,7 @@ AudioStatus AcpShapeBackend::ProcessShapeContext(
 
             if (useBuf0) {
                 void* p0 = nullptr;
-                if (!ResolveApuRange(ctx->apuInputBuffer0, ctx->inputBuffer0Bytes, &p0)) {
+                if (!resolve(ctx->apuInputBuffer0, ctx->inputBuffer0Bytes, &p0)) {
                     ctx->errorStatus = 1u;
                     return AudioStatus::InvalidArg;
                 }
@@ -583,7 +577,7 @@ AudioStatus AcpShapeBackend::ProcessShapeContext(
             }
             if (useBuf1) {
                 void* p1 = nullptr;
-                if (!ResolveApuRange(ctx->apuInputBuffer1, ctx->inputBuffer1Bytes, &p1)) {
+                if (!resolve(ctx->apuInputBuffer1, ctx->inputBuffer1Bytes, &p1)) {
                     ctx->errorStatus = 1u;
                     return AudioStatus::InvalidArg;
                 }
@@ -614,7 +608,7 @@ AudioStatus AcpShapeBackend::ProcessShapeContext(
             uint32_t bytesWritten = static_cast<uint32_t>(pcm.size() * sizeof(int16_t));
             if (ctx->apuOutputBuffer != kApuInvalidAddress && ctx->outputBufferBytes > 0u) {
                 void* outPtr = nullptr;
-                if (!ResolveApuRange(ctx->apuOutputBuffer, ctx->outputBufferBytes, &outPtr)) {
+                if (!resolve(ctx->apuOutputBuffer, ctx->outputBufferBytes, &outPtr)) {
                     ctx->errorStatus = 1u;
                     return AudioStatus::InvalidArg;
                 }
@@ -644,8 +638,8 @@ AudioStatus AcpShapeBackend::ProcessShapeContext(
             const uint32_t channels = std::clamp(ctx->channelCount ? ctx->channelCount : 1u, 1u, kMaxMixChannels);
             void* inPtr = nullptr;
             void* outPtr = nullptr;
-            if (!ResolveApuRange(ctx->apuInputBuffer, ctx->inputBufferBytes, &inPtr) ||
-                !ResolveApuRange(ctx->apuOutputBuffer, ctx->outputBufferBytes, &outPtr)) {
+            if (!resolve(ctx->apuInputBuffer, ctx->inputBufferBytes, &inPtr) ||
+                !resolve(ctx->apuOutputBuffer, ctx->outputBufferBytes, &outPtr)) {
                 ctx->status = 1u;
                 return AudioStatus::InvalidArg;
             }
@@ -699,7 +693,7 @@ AudioStatus AcpShapeBackend::ProcessShapeContext(
             uint32_t framesProcessed = 0u;
             if (bufAddr != kApuInvalidAddress && bufBytes >= sizeof(float)) {
                 void* ptr = nullptr;
-                if (!ResolveApuRange(bufAddr, bufBytes, &ptr)) {
+                if (!resolve(bufAddr, bufBytes, &ptr)) {
                     ctx->status = 1u;
                     return AudioStatus::InvalidArg;
                 }
@@ -732,7 +726,7 @@ AudioStatus AcpShapeBackend::ProcessShapeContext(
             uint32_t framesProcessed = 0u;
             if (ctx->apuStateBuffer != kApuInvalidAddress && bufBytes >= sizeof(float)) {
                 void* ptr = nullptr;
-                if (!ResolveApuRange(ctx->apuStateBuffer, bufBytes, &ptr)) {
+                if (!resolve(ctx->apuStateBuffer, bufBytes, &ptr)) {
                     ctx->status = 1u;
                     return AudioStatus::InvalidArg;
                 }
@@ -794,34 +788,26 @@ AudioStatus AcpShapeBackend::Connect(uint32_t commandQueueLength, uint32_t messa
     totalCompleted_ = 0u;
     totalMessagesPosted_ = 0u;
     totalMessagesConsumed_ = 0u;
-    startupConfigWord_ = 0u;
-    scarlettVoices_.clear();
     return AudioStatus::Ok;
 }
 
 void AcpShapeBackend::Disconnect() {
-    AudioMixBus* bus = nullptr;
-    std::vector<PcmStreamHandle> streamsToDestroy;
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        connected_ = false;
-        msgRing_.clear();
-        msgHead_ = 0u;
-        msgTail_ = 0u;
-        msgCount_ = 0u;
-        bus = mixBus_;
-        for (const auto& kv : scarlettVoices_) {
-            if (kv.second.busStream != kInvalidPcmStreamHandle) {
-                streamsToDestroy.push_back(kv.second.busStream);
-            }
-        }
-        scarlettVoices_.clear();
-    }
-    if (bus) {
-        for (PcmStreamHandle h : streamsToDestroy) {
-            bus->DestroyPcmStream(h);
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    connected_ = false;
+    msgRing_.clear();
+    msgHead_ = 0u;
+    msgTail_ = 0u;
+    msgCount_ = 0u;
+    ReleaseTapStreamsLocked();
+}
+
+void AcpShapeBackend::ReleaseTapStreamsLocked() {
+    if (mixBus_) {
+        for (const auto& tap : tapStreams_) {
+            if (tap.second != kInvalidPcmStreamHandle) mixBus_->DestroyPcmStream(tap.second);
         }
     }
+    tapStreams_.clear();
 }
 
 bool AcpShapeBackend::IsConnected() const noexcept {
@@ -842,125 +828,6 @@ void AcpShapeBackend::PostMessageLocked(const AcpMessage& msg) {
     msgTail_ = (msgTail_ + 1u) % static_cast<uint32_t>(msgRing_.size());
     ++msgCount_;
     ++totalMessagesPosted_;
-}
-
-AudioStatus AcpShapeBackend::SubmitScarlettCommand(
-    uint32_t    opcode,
-    uint32_t    commandId,
-    uint32_t    arg3,
-    const void* payload,
-    uint32_t    arg5)
-{
-    (void)arg3;
-    (void)arg5;
-
-    uint32_t contextIndex = 0u;
-    uint32_t flowgraphId = 0u;
-    uint32_t bytesTransferred = 0u;
-    AudioStatus st = AudioStatus::Ok;
-    PcmStreamHandle streamToClear = kInvalidPcmStreamHandle;
-    AudioMixBus* bus = nullptr;
-
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        if (!connected_) {
-            return AudioStatus::NotReady;
-        }
-        bus = mixBus_;
-
-        switch (opcode) {
-            case 2u: {
-                // Observed startup config word (e.g. commandId=0xF0F0F0F0, payload=&0xC0).
-                if (!payload) {
-                    return AudioStatus::InvalidArg;
-                }
-                uint32_t word = 0u;
-                std::memcpy(&word, payload, sizeof(word));
-                startupConfigWord_ = word;
-                flowgraphId = word;
-                break;
-            }
-            case 5u: {
-                // Activate/enable voice.
-                if (!payload) {
-                    return AudioStatus::InvalidArg;
-                }
-                uint32_t voiceIdx = 0u;
-                std::memcpy(&voiceIdx, payload, sizeof(voiceIdx));
-                auto& voice = scarlettVoices_[voiceIdx];
-                voice.active = true;
-                voice.lastOpcode = opcode;
-                ++voice.activateCount;
-                contextIndex = voiceIdx;
-                break;
-            }
-            case 7u: {
-                // Stop/reset voice.
-                if (!payload) {
-                    return AudioStatus::InvalidArg;
-                }
-                uint32_t voiceIdx = 0u;
-                std::memcpy(&voiceIdx, payload, sizeof(voiceIdx));
-                auto& voice = scarlettVoices_[voiceIdx];
-                voice.active = false;
-                voice.lastOpcode = opcode;
-                voice.consumedBlocksDiv256 = 0u;
-                ++voice.stopCount;
-                streamToClear = voice.busStream;
-                contextIndex = voiceIdx;
-                break;
-            }
-            case 0x12u: {
-                // XMA output consume notification ({voiceIndex, consumedBlocksDiv256}).
-                if (!payload) {
-                    return AudioStatus::InvalidArg;
-                }
-                ScarlettXmaConsumePayload consume{};
-                std::memcpy(&consume, payload, sizeof(consume));
-                auto& voice = scarlettVoices_[consume.voiceIndex];
-                voice.active = true;
-                voice.lastOpcode = opcode;
-                voice.consumedBlocksDiv256 += consume.consumedBlocksDiv256;
-                ++voice.consumeCount;
-                contextIndex = consume.voiceIndex;
-                bytesTransferred = consume.consumedBlocksDiv256 << 8u;
-                break;
-            }
-            default:
-                break;
-        }
-
-        ++totalSubmitted_;
-        ++totalCompleted_;
-
-        AcpMessage msg{};
-        msg.type = AcpMsgCommandCompleted;
-        msg.sequenceNumber = nextSequence_++;
-        msg.timestampQpc = QueryQpcNow();
-        msg.commandCompleted.commandId = commandId;
-        msg.commandCompleted.commandType = static_cast<AcpCommandType>(opcode);
-        msg.commandCompleted.resultHr = 0;
-        msg.commandCompleted.bytesTransferred = bytesTransferred;
-        msg.commandCompleted.contextIndex = contextIndex;
-        msg.commandCompleted.flowgraphId = flowgraphId;
-        PostMessageLocked(msg);
-    }
-
-    if (opcode == 0x12u) {
-        if (ShapeXmaContext* xma = GetXmaContext(contextIndex)) {
-            if (xma->outputBufferBytes > 0u) {
-                xma->outputBufferReadOffsetBytes =
-                    (xma->outputBufferReadOffsetBytes + bytesTransferred) % xma->outputBufferBytes;
-            } else {
-                xma->outputBufferReadOffsetBytes += bytesTransferred;
-            }
-        }
-    }
-    if (bus && streamToClear != kInvalidPcmStreamHandle) {
-        bus->ClearPcmStream(streamToClear);
-    }
-
-    return st;
 }
 
 AudioStatus AcpShapeBackend::SubmitDesktopCommand(
@@ -1079,11 +946,6 @@ AudioStatus AcpShapeBackend::GetQueueStatus(AcpQueueStatus& outStatus) const {
     outStatus.commandQueueDepth = 0u;
     outStatus.messageQueueCapacity = msgQueueCapacity_;
     outStatus.messageQueueDepth = msgCount_;
-    uint32_t activeVoices = 0u;
-    for (const auto& kv : scarlettVoices_) {
-        if (kv.second.active) ++activeVoices;
-    }
-    outStatus.activeFlowgraphs = activeVoices;
     outStatus.totalCommandsSubmitted = totalSubmitted_;
     outStatus.totalCommandsCompleted = totalCompleted_;
     outStatus.totalMessagesPosted = totalMessagesPosted_;
@@ -1104,10 +966,6 @@ AcpShapeStats AcpShapeBackend::GetStats() const {
         std::lock_guard<std::mutex> lock(queueMutex_);
         s.commandsSubmitted = totalSubmitted_;
         s.commandsCompleted = totalCompleted_;
-        s.startupConfigWord = startupConfigWord_;
-        for (const auto& kv : scarlettVoices_) {
-            if (kv.second.active) ++s.activeScarlettVoices;
-        }
     }
     s.dmaBytesTransferred = dmaBytesTransferred_.load(std::memory_order_relaxed);
     s.pcmFramesProcessed  = pcmFramesProcessed_.load(std::memory_order_relaxed);

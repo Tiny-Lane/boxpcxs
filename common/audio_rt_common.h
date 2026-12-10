@@ -30,11 +30,13 @@ inline bool AudioTraceEnabled() noexcept {
 // of oversleeping to the 15.625 ms default desktop timer tick (which starves
 // Windows' 10 ms / 480-sample ISpatialAudioObjectRenderStream into 50%
 // alternating silence dropouts across Bink2, loading BGM, and 3D audio).
-// Idempotent per DLL; disable with PC_COMPAT_AUDIO_TIMER_1MS=0.
+// Acquire once for each active engine lifetime. Explicit release happens outside
+// the loader lock; process termination reclaims any remaining timer request.
 struct ProcessTimerResolution1ms {
     using PFN_TimePeriod = UINT(WINAPI*)(UINT);
 
-    std::atomic<bool> acquired{false};
+    SRWLOCK lock = SRWLOCK_INIT;
+    uint32_t active = 0u;
     PFN_TimePeriod pEndPeriod{nullptr};
 
     static ProcessTimerResolution1ms& Instance() noexcept {
@@ -42,33 +44,32 @@ struct ProcessTimerResolution1ms {
         return s;
     }
 
-    ~ProcessTimerResolution1ms() noexcept {
-        Release();
-    }
-
     bool Acquire() noexcept {
         static const bool enabled = !EnvVarEqualsZero(L"PC_COMPAT_AUDIO_TIMER_1MS");
         if (!enabled) {
             return false;
         }
-        bool expected = false;
-        if (!acquired.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        const DWORD savedErr = GetLastError();
+        AcquireSRWLockExclusive(&lock);
+        if (active != 0u) {
+            ++active;
+            ReleaseSRWLockExclusive(&lock);
+            SetLastError(savedErr);
             return true;
         }
-        const DWORD savedErr = GetLastError();
         static HMODULE winmmMod = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         bool ok = false;
         if (winmmMod) {
             const auto pBegin = reinterpret_cast<PFN_TimePeriod>(GetProcAddress(winmmMod, "timeBeginPeriod"));
             const auto pEnd = reinterpret_cast<PFN_TimePeriod>(GetProcAddress(winmmMod, "timeEndPeriod"));
-            if (pBegin && pBegin(1u) == 0u) {
+            if (pBegin && pEnd && pBegin(1u) == 0u) {
                 pEndPeriod = pEnd;
+                active = 1u;
                 ok = true;
             }
         }
-        if (!ok) {
-            acquired.store(false, std::memory_order_release);
-        } else if (AudioTraceEnabled()) {
+        ReleaseSRWLockExclusive(&lock);
+        if (ok && AudioTraceEnabled()) {
             ::pc_compat::Trace("[pc_compat] AUDIO TimerResolution periodMs=1 active=1\n");
         }
         SetLastError(savedErr);
@@ -76,12 +77,14 @@ struct ProcessTimerResolution1ms {
     }
 
     void Release() noexcept {
-        if (acquired.exchange(false, std::memory_order_acq_rel)) {
-            if (pEndPeriod) {
-                (void)pEndPeriod(1u);
-                pEndPeriod = nullptr;
-            }
+        const DWORD savedErr = GetLastError();
+        AcquireSRWLockExclusive(&lock);
+        if (active != 0u && --active == 0u) {
+            (void)pEndPeriod(1u);
+            pEndPeriod = nullptr;
         }
+        ReleaseSRWLockExclusive(&lock);
+        SetLastError(savedErr);
     }
 };
 
@@ -102,7 +105,6 @@ inline void BoostAudioThreadPriorityOnce() noexcept {
         return;
     }
     sBoosted = true;
-    (void)AcquireAudioTimerResolution1ms();
     static const bool boostEnabled = !EnvVarEqualsZero(L"PC_COMPAT_AUDIO_BOOST");
     if (!boostEnabled) {
         return;

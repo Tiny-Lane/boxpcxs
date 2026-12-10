@@ -992,6 +992,22 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
     return false;
 }
 
+namespace {
+
+audio::AcpShapeBackend::ApuRangeResolver MakePinnedResolver(const ApuHeapManager::PinnedRanges& pinned) noexcept
+{
+    // Use the live heap's lookup under the caller's range pin for every DMA/PCM/XMA access.
+    return {&pinned, [](const void* context, audio::ApuAddress address, uint32_t bytes, void** out) noexcept {
+        const auto& ranges = *static_cast<const ApuHeapManager::PinnedRanges*>(context);
+        const AllocRecord* allocation = ranges.Find(address, bytes);
+        if (!allocation || allocation->shapeContext) return false;
+        *out = reinterpret_cast<void*>(allocation->virtStart + (address - allocation->apuStart));
+        return true;
+    }};
+}
+
+} // namespace
+
 HRESULT ShapeContextManager::Process(SHAPE_DMA_CONTEXT& context, audio::AcpShapeBackend& backend,
                                      const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes)
 {
@@ -1009,8 +1025,9 @@ HRESULT ShapeContextManager::Process(SHAPE_DMA_CONTEXT& context, audio::AcpShape
         staged.apuSourceAddress = context.apuSourceAddress;
         staged.apuDestAddress = context.apuDestAddress;
     }
+    const auto resolver = MakePinnedResolver(pinned);
     const HRESULT hr = ShapeResult(backend.ProcessShapeContext(audio::AcpShapeContextType::Dma, 0u,
-                                                               &outputBytes));
+                                                               &outputBytes, &resolver));
     context.bytesTransferred = staged.bytesTransferred;
     context.status = staged.status;
     return hr;
@@ -1049,7 +1066,8 @@ HRESULT ShapeContextManager::Process(SHAPE_PCM_CONTEXT& context, audio::AcpShape
         .sampleFormat = context.sampleFormat, .channelCount = context.channelCount,
         .readOffsetBytes = context.readOffsetBytes, .writeOffsetBytes = context.writeOffsetBytes
     };
-    const HRESULT hr = ShapeResult(backend.ProcessShapeContext(audio::AcpShapeContextType::Pcm, 0u, &outputBytes));
+    const auto resolver = MakePinnedResolver(pinned);
+    const HRESULT hr = ShapeResult(backend.ProcessShapeContext(audio::AcpShapeContextType::Pcm, 0u, &outputBytes, &resolver));
     context.readOffsetBytes = staged.readOffsetBytes;
     context.writeOffsetBytes = staged.writeOffsetBytes;
     context.status = staged.status;
@@ -1087,7 +1105,8 @@ HRESULT ShapeContextManager::Process(SHAPE_XMA_CONTEXT& context, audio::AcpShape
         .validFlags = context.validFlags, .sampleRateAndChannels = context.sampleRateAndChannels
     };
     staged.apuOutputBuffer = context.apuOutputBuffer;
-    const HRESULT hr = ShapeResult(backend.ProcessShapeContext(audio::AcpShapeContextType::Xma, 0u, &outputBytes));
+    const auto resolver = MakePinnedResolver(pinned);
+    const HRESULT hr = ShapeResult(backend.ProcessShapeContext(audio::AcpShapeContextType::Xma, 0u, &outputBytes, &resolver));
     context.outputBufferWriteOffsetBytes = staged.outputBufferWriteOffsetBytes;
     context.errorStatus = staged.errorStatus;
     return hr;

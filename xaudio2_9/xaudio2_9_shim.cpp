@@ -12,7 +12,8 @@
 
 struct SHARED_SHAPE_CONTEXTS;
 
-#include "../acphal/audio_trace.h"
+#include "../common/audio_rt_common.h"
+#include "../common/win32_module_pinning.h"
 
 #include <atomic>
 #include <cstdint>
@@ -125,7 +126,7 @@ UINT32 ResolvePreferredMasteringSampleRate() noexcept {
 class XAudio2CompatWrapper final : public IXAudio2 {
 public:
     explicit XAudio2CompatWrapper(IXAudio2* inner) noexcept
-        : inner_(inner), refCount_(1u) {}
+        : inner_(inner), refCount_(1u), timerAcquired_(pc_compat::audio_rt::AcquireAudioTimerResolution1ms()) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvInterface) override {
         if (!ppvInterface) {
@@ -152,6 +153,7 @@ public:
             if (inner) {
                 inner->Release();
             }
+            if (timerAcquired_) pc_compat::audio_rt::ReleaseAudioTimerResolution1ms();
             delete this;
         }
         return next;
@@ -268,6 +270,7 @@ public:
 private:
     IXAudio2* inner_;
     std::atomic<ULONG> refCount_;
+    const bool timerAcquired_;
 };
 
 HRESULT WrapCreatedXAudio2(HRESULT hr, IXAudio2** ppXAudio2) noexcept {
@@ -275,6 +278,12 @@ HRESULT WrapCreatedXAudio2(HRESULT hr, IXAudio2** ppXAudio2) noexcept {
         return hr;
     }
     IXAudio2* inner = *ppXAudio2;
+    static const bool pinned = pc_compat::PinModuleContainingAddress(&gSelfModule);
+    if (!pinned) {
+        inner->Release();
+        *ppXAudio2 = nullptr;
+        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    }
     auto* wrapper = new (std::nothrow) XAudio2CompatWrapper(inner);
     if (!wrapper) {
         inner->Release();
@@ -296,12 +305,10 @@ HRESULT ForwardSystemXAudio2(FnPtr SystemXAudio2::* member, Args... args) noexce
 
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD fdwReason, LPVOID lpvReserved) {
+BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD fdwReason, LPVOID) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         gSelfModule = hInstance;
         DisableThreadLibraryCalls(hInstance);
-    } else if (fdwReason == DLL_PROCESS_DETACH && lpvReserved == nullptr) {
-        pc_compat::audio_rt::ReleaseAudioTimerResolution1ms();
     }
     return TRUE;
 }
@@ -309,7 +316,6 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD fdwReason, LPVOID lpvReserved) {
 extern "C" {
 
 HRESULT WINAPI Shim_XAudio2Create(IXAudio2** ppXAudio2, UINT32 Flags, XAUDIO2_PROCESSOR XAudio2Processor) {
-    (void)pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
     const HRESULT hr = ForwardSystemXAudio2(&SystemXAudio2::pXAudio2Create, ppXAudio2, Flags, XAudio2Processor);
     PC_COMPAT_AUDIO_TRACE("XAudio2_9.dll", "XAudio2Create ordinal=1",
                           "flags=0x%X proc=0x%X hr=0x%08lX",
@@ -318,7 +324,6 @@ HRESULT WINAPI Shim_XAudio2Create(IXAudio2** ppXAudio2, UINT32 Flags, XAUDIO2_PR
 }
 
 HRESULT WINAPI Shim_XAudio2CreateV2_9(IXAudio2** ppXAudio2, UINT32 Flags, XAUDIO2_PROCESSOR XAudio2Processor) {
-    (void)pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
     return WrapCreatedXAudio2(
         ForwardSystemXAudio2(&SystemXAudio2::pXAudio2CreateV2_9, ppXAudio2, Flags, XAudio2Processor),
         ppXAudio2);
@@ -329,7 +334,6 @@ HRESULT WINAPI Shim_XAudio2CreateWithVersionInfo(
     UINT32 Flags,
     XAUDIO2_PROCESSOR XAudio2Processor,
     DWORD ntddiVersion) {
-    (void)pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
     return WrapCreatedXAudio2(
         ForwardSystemXAudio2(&SystemXAudio2::pXAudio2CreateWithVersionInfo, ppXAudio2, Flags, XAudio2Processor, ntddiVersion),
         ppXAudio2);
@@ -340,7 +344,6 @@ HRESULT WINAPI Shim_XAudio2CreateWithSharedContexts(
     UINT32 Flags,
     XAUDIO2_PROCESSOR XAudio2Processor,
     SHARED_SHAPE_CONTEXTS* pSharedContexts) {
-    (void)pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
     auto& sys = SystemXAudio2::Instance();
     if (!sys.EnsureLoaded()) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
     if (!sys.pXAudio2CreateWithSharedContexts) {

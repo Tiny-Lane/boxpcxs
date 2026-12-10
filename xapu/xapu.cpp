@@ -1,5 +1,6 @@
 #include "xapu_abi.h"
-#include "../acphal/audio_trace.h"
+#include "../common/audio_rt_common.h"
+#include "../common/win32_module_pinning.h"
 #include "pc_compat_audio/audio_decoders.h"
 #include "pc_compat_audio/audio_shared_host.h"
 #include "pc_compat_audio/audio_mixer.h"
@@ -15,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <thread>
 #include <type_traits>
@@ -87,7 +89,6 @@ constexpr uint8_t kSlotEmpty   = 0u;
 constexpr uint8_t kSlotPending = 1u;
 constexpr uint8_t kSlotReady   = 2u;
 
-std::atomic<bool> gProcessDetaching{false};
 // Software capacity policy: one 500-stream pool per processing type.
 // Mono and stereo use the same stream slot budget.
 std::array<std::atomic<uint32_t>, 4> gActiveStreams{};
@@ -167,7 +168,7 @@ struct DecodeJob {
     VoiceState*                 voicePtr      = nullptr;
     std::shared_ptr<VoiceState> voiceOwner;
     XAPU_DECODE_COMMAND         decode{};
-    uint8_t                     inputCopy[audio::kXApuInputSlotStride]{};
+    uint8_t                     inputCopy[XAPU_INPUT_SLOT_STRIDE]{};
 };
 
 struct alignas(64) DecodeLane {
@@ -217,11 +218,7 @@ struct Session {
         ShutdownWorkers();
         gActiveStreams[config.codecOrVersion].fetch_sub(activeVoiceCount.load(std::memory_order_relaxed),
                                                         std::memory_order_relaxed);
-        const auto* host = sharedHost.load(std::memory_order_acquire);
-        if (!host && !gProcessDetaching.load(std::memory_order_acquire)) {
-            host = audio::ResolveProcessSharedAudioHost();
-        }
-        if (host) {
+        if (const auto* host = sharedHost.load(std::memory_order_acquire)) {
             auto destroyTap = [&](VoiceState& v) noexcept {
                 if (v.tapStream != audio::kInvalidPcmStreamHandle && host->DestroyPcmStream) {
                     (void)host->DestroyPcmStream(v.tapStream);
@@ -311,15 +308,6 @@ struct Session {
 
     void ShutdownWorkers() noexcept {
         if (!workersStarted.load(std::memory_order_acquire)) {
-            return;
-        }
-        if (gProcessDetaching.load(std::memory_order_acquire)) {
-            for (auto& lane : lanes) {
-                if (lane.worker.joinable()) {
-                    lane.worker.detach();
-                }
-            }
-            workersStarted.store(false, std::memory_order_release);
             return;
         }
         for (auto& lane : lanes) {
@@ -517,7 +505,6 @@ struct Session {
     bool tapOffloadToMixBus = false;
     std::atomic<bool> workersStarted{false};
     std::atomic<const audio::PcCompatAudioSharedHostV1*> sharedHost{nullptr};
-    std::atomic<bool> sharedHostBoundPrimary{false};
 
     // Disconnect excludes new callers and waits for current API calls to leave.
     std::shared_mutex lifecycleMutex;
@@ -548,7 +535,7 @@ struct Session {
 
     // Telemetry counters on dedicated cache line.
     alignas(64) std::atomic<uint32_t> activeVoiceCount{0u};
-    std::atomic<uint64_t> openStreamCalls{0u};
+    std::atomic<uint64_t> sharedHostRetries{0u};
     std::atomic<uint64_t> commandsEnqueued{0u};
     std::atomic<uint64_t> decodeCalls{0u};
     std::atomic<uint64_t> packetsDecodedOk{0u};
@@ -566,41 +553,52 @@ struct FastSessionSlot {
     std::shared_ptr<Session> session;
 };
 
-std::shared_mutex sessionsMutex;
-std::array<FastSessionSlot, kFastSessionSlots> fastSessions{};
-std::unordered_map<XAPU_HANDLE, std::shared_ptr<Session>> sessions;
-uintptr_t nextToken = 1;
+struct SessionRegistry {
+    std::shared_mutex mutex;
+    std::array<FastSessionSlot, kFastSessionSlots> fastSessions{};
+    std::unordered_map<XAPU_HANDLE, std::shared_ptr<Session>> sessions;
+    uintptr_t nextToken = 1u;
+};
+
+std::atomic<SessionRegistry*> gRegistry{nullptr};
+
+SessionRegistry& InitializeSessionRegistry() {
+    // Only successful connects need a registry. Explicit disconnect owns worker
+    // cleanup, so process teardown never runs a Session destructor under the loader lock.
+    static auto* const instance = [] {
+        auto* created = new SessionRegistry();
+        gRegistry.store(created, std::memory_order_release);
+        return created;
+    }();
+    return *instance;
+}
 
 std::shared_ptr<Session> FindSession(XAPU_HANDLE handle) {
     if (!handle) {
         return nullptr;
     }
-    const std::shared_lock lock(sessionsMutex);
+    auto* instance = gRegistry.load(std::memory_order_acquire);
+    if (!instance) return nullptr;
+    auto& registry = *instance;
+    const std::shared_lock lock(registry.mutex);
     const uintptr_t raw = reinterpret_cast<uintptr_t>(handle);
     const size_t fastIdx = static_cast<size_t>((raw - 1u) % kFastSessionSlots);
-    if (fastSessions[fastIdx].handle == handle) {
-        return fastSessions[fastIdx].session;
+    if (registry.fastSessions[fastIdx].handle == handle) {
+        return registry.fastSessions[fastIdx].session;
     }
-    const auto entry = sessions.find(handle);
-    return (entry != sessions.end()) ? entry->second : nullptr;
+    const auto entry = registry.sessions.find(handle);
+    return (entry != registry.sessions.end()) ? entry->second : nullptr;
 }
 
-void RefreshSharedHost(Session& session, bool force) noexcept {
-    if (!force) {
-        if (session.sharedHostBoundPrimary.load(std::memory_order_acquire)) {
-            return;
-        }
-        const uint64_t opens = session.openStreamCalls.fetch_add(1u, std::memory_order_relaxed);
-        if ((opens & 63u) != 0u) {
-            return;
+const audio::PcCompatAudioSharedHostV1* RefreshSharedHost(Session& session, bool force) noexcept {
+    if (const auto* cached = session.sharedHost.load(std::memory_order_acquire)) return cached;
+    if (force || (session.sharedHostRetries.fetch_add(1u, std::memory_order_relaxed) & 63u) == 0u) {
+        if (const auto* resolved = audio::ResolveProcessSharedAudioHost()) {
+            session.sharedHost.store(resolved, std::memory_order_release);
+            return resolved;
         }
     }
-    const auto* resolved = audio::ResolveProcessSharedAudioHost();
-    const auto* localHost = audio::ProcessSharedAudioHost::LocalInstance().GetAbiTable();
-    session.sharedHost.store(resolved, std::memory_order_release);
-    if (resolved && resolved != localHost) {
-        session.sharedHostBoundPrimary.store(true, std::memory_order_release);
-    }
+    return nullptr;
 }
 
 pc_compat::audio_rt::AudioHotPerfTracker& XApuPerfTracker() noexcept {
@@ -659,17 +657,17 @@ bool fitsSharedSlot(const Session& session, const void* ptr, size_t bytes,
 bool TryComputeSingleOutputSlotBit(const Session& session, const void* outputPtr, uint32_t outputBytes,
                                    uint32_t& outBit) noexcept {
     if (!session.sharedBuffer || outputBytes == 0u ||
-        session.sharedBufferBytes <= audio::kXApuOutputRegionOffset) {
+        session.sharedBufferBytes <= XAPU_OUTPUT_REGION_OFFSET) {
         return false;
     }
     const auto base = reinterpret_cast<uintptr_t>(session.sharedBuffer);
     const auto addr = reinterpret_cast<uintptr_t>(outputPtr);
-    if (addr < base + audio::kXApuOutputRegionOffset) {
+    if (addr < base + XAPU_OUTPUT_REGION_OFFSET) {
         return false;
     }
-    const size_t rel = addr - (base + audio::kXApuOutputRegionOffset);
-    const size_t startSlot = rel / audio::kXApuOutputSlotStride;
-    const size_t endSlot = (rel + static_cast<size_t>(outputBytes) - 1u) / audio::kXApuOutputSlotStride;
+    const size_t rel = addr - (base + XAPU_OUTPUT_REGION_OFFSET);
+    const size_t startSlot = rel / XAPU_OUTPUT_SLOT_STRIDE;
+    const size_t endSlot = (rel + static_cast<size_t>(outputBytes) - 1u) / XAPU_OUTPUT_SLOT_STRIDE;
     if (startSlot != endSlot) {
         return false;
     }
@@ -960,7 +958,7 @@ HRESULT executeValidatedOpusDecode(Session& session,
     result.outputFrameCount = emitFrames;
     result.outputBytes = emitBytes;
 
-    if (const auto* sharedHost = session.sharedHost.load(std::memory_order_acquire)) {
+    if (const auto* sharedHost = RefreshSharedHost(session, false)) {
         if (sharedHost->ReportSubsystemActivity) {
             sharedHost->ReportSubsystemActivity(
                 audio::PcCompatAudioSubsysXApu,
@@ -1079,11 +1077,11 @@ HRESULT enqueueOpusDecode(Session& session,
     result.currentPitch = decode.sampleRateOrPitch;
     result.inputDataLength = decode.inputBytes;
     result.inputData = decode.inputPtr;
-    const size_t outputSlotStride = (decode.outputBytes > audio::kXApuOutputSlotStride &&
-                                     session.sharedBufferBytes > audio::kXApuOutputRegionOffset)
-        ? (session.sharedBufferBytes - audio::kXApuOutputRegionOffset)
-        : audio::kXApuOutputSlotStride;
-    if (!fitsSharedSlot(session, decode.outputPtr, decode.outputBytes, audio::kXApuOutputRegionOffset,
+    const size_t outputSlotStride = (decode.outputBytes > XAPU_OUTPUT_SLOT_STRIDE &&
+                                     session.sharedBufferBytes > XAPU_OUTPUT_REGION_OFFSET)
+        ? (session.sharedBufferBytes - XAPU_OUTPUT_REGION_OFFSET)
+        : XAPU_OUTPUT_SLOT_STRIDE;
+    if (!fitsSharedSlot(session, decode.outputPtr, decode.outputBytes, XAPU_OUTPUT_REGION_OFFSET,
                         session.sharedBufferBytes, outputSlotStride) ||
         reinterpret_cast<uintptr_t>(decode.outputPtr) % alignof(float) != 0u ||
         decode.outputBytes % sizeof(float) != 0u) {
@@ -1128,12 +1126,12 @@ HRESULT enqueueOpusDecode(Session& session,
 
     const uint32_t expectedBytes = decode.frameSamples * channels * static_cast<uint32_t>(sizeof(float));
     if (decode.outputBytes < expectedBytes ||
-        !fitsSharedSlot(session, decode.inputPtr, decode.inputBytes, 0u, audio::kXApuOutputRegionOffset,
-                        audio::kXApuInputSlotStride)) {
+        !fitsSharedSlot(session, decode.inputPtr, decode.inputBytes, 0u, XAPU_OUTPUT_REGION_OFFSET,
+                        XAPU_INPUT_SLOT_STRIDE)) {
         return failWithSilence(E_INVALIDARG);
     }
 
-    uint8_t inputCopy[audio::kXApuInputSlotStride];
+    uint8_t inputCopy[XAPU_INPUT_SLOT_STRIDE];
     if (!copyBytes(inputCopy, decode.inputPtr, decode.inputBytes)) {
         return failWithSilence(E_INVALIDARG);
     }
@@ -1474,8 +1472,8 @@ HRESULT enqueueOpus(Session& session,
             result.errorCode = E_NOTIMPL;
             break;
         }
-        // Only retry AcpHal discovery if not yet bound to the primary host (zero PEB loader lock on steady-state opens).
-        RefreshSharedHost(session, false);
+        // Connection can precede AcpHal loading; a voice open is a useful retry point.
+        RefreshSharedHost(session, true);
 
         VoiceHandle vh = session.GetOrCreateVoice(result.voiceIndex);
         auto& voice = *vh.ptr;
@@ -1567,11 +1565,9 @@ HRESULT enqueueOpus(Session& session,
 
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID /*reserved*/) {
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
-    } else if (reason == DLL_PROCESS_DETACH) {
-        gProcessDetaching.store(true, std::memory_order_release);
     }
     return TRUE;
 }
@@ -1612,6 +1608,9 @@ HRESULT WINAPI XApuConnect(const XAPU_CONNECT_CONFIG* config,
         cfg.maxChannelsOrSlots == 0u || cfg.maxChannelsOrSlots > XAPU_MAX_QUEUED_COMMANDS_PER_STREAM) {
         return E_INVALIDARG;
     }
+    // A title may release its LoadLibrary handle while an async voice is live.
+    static const bool pinned = pc_compat::PinModuleContainingAddress(&gRegistry);
+    if (!pinned) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
 
     const size_t sharedBytes = cfg.sharedMemoryBytes
         ? static_cast<size_t>(cfg.sharedMemoryBytes)
@@ -1637,6 +1636,7 @@ HRESULT WINAPI XApuConnect(const XAPU_CONNECT_CONFIG* config,
     }
 
     try {
+        auto& registry = InitializeSessionRegistry();
         auto session = std::make_shared<Session>(cfg, sharedPtr, sharedBytes, readyEvent, resultCap);
         sharedPtr = nullptr; // owned by session
         readyEvent = nullptr; // owned by session
@@ -1647,34 +1647,29 @@ HRESULT WINAPI XApuConnect(const XAPU_CONNECT_CONFIG* config,
         session->tapOffloadToMixBus = audio::OffloadTapToMixBusEnabledFromEnv();
         RefreshSharedHost(*session, true);
 
-        const std::unique_lock lock(sessionsMutex);
-        if (nextToken == std::numeric_limits<uintptr_t>::max()) return E_OUTOFMEMORY;
-        const auto token = reinterpret_cast<XAPU_HANDLE>(nextToken);
+        const std::unique_lock lock(registry.mutex);
+        if (registry.nextToken == std::numeric_limits<uintptr_t>::max()) return E_OUTOFMEMORY;
+        const auto token = reinterpret_cast<XAPU_HANDLE>(registry.nextToken);
         const XAPU_SHARED_MEMORY sharedOut{session->sharedBuffer, session->resultReadyEvent};
-        const size_t fastIdx = static_cast<size_t>((nextToken - 1u) % kFastSessionSlots);
+        const size_t fastIdx = static_cast<size_t>((registry.nextToken - 1u) % kFastSessionSlots);
+        auto& fast = registry.fastSessions[fastIdx];
         const size_t allocatedBytes = session->sharedBufferBytes;
         // Publish the fallible registry insertion before updating the fast cache.
-        sessions.emplace(token, session);
-        if (fastSessions[fastIdx].handle == nullptr) {
-            fastSessions[fastIdx].handle = token;
-            fastSessions[fastIdx].session = session;
+        registry.sessions.emplace(token, session);
+        if (fast.handle == nullptr) {
+            fast.handle = token;
+            fast.session = session;
         }
-        ++nextToken;
+        ++registry.nextToken;
 
         if (outSharedMemory && !copyBytes(outSharedMemory, &sharedOut, sizeof(sharedOut))) {
-            if (fastSessions[fastIdx].handle == token) {
-                fastSessions[fastIdx].handle = nullptr;
-                fastSessions[fastIdx].session.reset();
-            }
-            sessions.erase(token);
+            if (fast.handle == token) fast = {};
+            registry.sessions.erase(token);
             return E_INVALIDARG;
         }
         if (!copyBytes(outSession, &token, sizeof(token))) {
-            if (fastSessions[fastIdx].handle == token) {
-                fastSessions[fastIdx].handle = nullptr;
-                fastSessions[fastIdx].session.reset();
-            }
-            sessions.erase(token);
+            if (fast.handle == token) fast = {};
+            registry.sessions.erase(token);
             return E_INVALIDARG;
         }
         PC_COMPAT_AUDIO_TRACE("xapu.dll", "XApuConnect ordinal=1 phase=created",
@@ -1694,15 +1689,17 @@ HRESULT WINAPI XApuDisconnect(XAPU_HANDLE handle) {
     PC_COMPAT_AUDIO_TRACE("xapu.dll", "XApuDisconnect ordinal=3", "handle=%p", handle);
     std::shared_ptr<Session> removed;
     {
-        const std::unique_lock lock(sessionsMutex);
-        const auto entry = sessions.find(handle);
-        if (entry == sessions.end()) return E_HANDLE;
+        auto* instance = gRegistry.load(std::memory_order_acquire);
+        if (!instance) return E_HANDLE;
+        auto& registry = *instance;
+        const std::unique_lock lock(registry.mutex);
+        const auto entry = registry.sessions.find(handle);
+        if (entry == registry.sessions.end()) return E_HANDLE;
         removed = std::move(entry->second);
-        sessions.erase(entry);
-        for (auto& slot : fastSessions) {
+        registry.sessions.erase(entry);
+        for (auto& slot : registry.fastSessions) {
             if (slot.handle == handle) {
-                slot.handle = nullptr;
-                slot.session.reset();
+                slot = {};
                 break;
             }
         }

@@ -33,6 +33,11 @@ extern "C" {
 #define XAPU_MAX_OUTPUT_ZERO_BYTES      (1u * 1024u * 1024u)
 #define XAPU_MIN_COMMAND_HEADER_BYTES   12u
 
+// Scarlett shared-memory slot geometry for Opus input and stereo PCM output.
+#define XAPU_INPUT_SLOT_STRIDE          0x280u
+#define XAPU_OUTPUT_REGION_OFFSET      0x14000u
+#define XAPU_OUTPUT_SLOT_STRIDE         0x1E00u
+
 #ifndef FACILITY_XAPU
 #define FACILITY_XAPU                   0xAC8
 #endif

@@ -16,9 +16,11 @@ $ErrorActionPreference = 'Stop'
 $compatRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $compatRoot 'tools\ModuleBuildCommon.ps1')
 
-$backendLib = Join-Path $compatRoot 'audio_backend\build\pc_compat_audio_backend.lib'
-if (-not (Test-Path -LiteralPath $backendLib -PathType Leaf)) {
-    throw "Existing audio backend library is required at $backendLib"
+foreach ($name in @('pc_compat_audio_backend.lib', 'pc_compat_audio_ops.lib')) {
+    $library = Join-Path $compatRoot "audio_backend\build\$name"
+    if (-not (Test-Path -LiteralPath $library -PathType Leaf)) {
+        throw "Existing audio backend library is required at $library"
+    }
 }
 
 $vsInfo = Initialize-BoxPcXsVsEnv -CompatRoot $compatRoot -VsInstallPath $VsInstallPath -VcVars $VcVars -PassThru
@@ -80,7 +82,7 @@ foreach ($src in $hostSources) {
     [void]$sbBody.AppendLine("build ${obj}: cxx $src")
     [void]$sbBody.AppendLine('  extra_cflags = /Z7')
 }
-[void]$sbBody.AppendLine("build AcpHal.dll | AcpHal.pdb: link_dll $($hostObjs -join ' ') ..\..\audio_backend\build\pc_compat_audio_backend.lib | ..\AcpHal.def")
+[void]$sbBody.AppendLine("build AcpHal.dll | AcpHal.pdb: link_dll $($hostObjs -join ' ') ..\..\audio_backend\build\pc_compat_audio_backend.lib ..\..\audio_backend\build\pc_compat_audio_ops.lib | ..\AcpHal.def")
 [void]$sbBody.AppendLine('  implib = AcpHal.lib')
 [void]$sbBody.AppendLine('  link_extra = /DEBUG:FULL /OPT:REF /OPT:ICF /PDB:AcpHal.pdb /PDBALTPATH:%_PDB%')
 [void]$sbBody.AppendLine('build acphal_exports.txt: dumpbin_exports AcpHal.dll')
@@ -97,7 +99,7 @@ foreach ($src in $commonSources) {
     [void]$sbBody.AppendLine("build ${obj}: cxx $src")
     [void]$sbBody.AppendLine('  extra_cflags = /DPC_ACPHAL_DESKTOP_TEST')
 }
-[void]$sbBody.AppendLine("build desktop\AcpHal.dll: link_dll $($desktopObjs -join ' ') ..\..\audio_backend\build\pc_compat_audio_backend.lib | ..\AcpHal.def")
+[void]$sbBody.AppendLine("build desktop\AcpHal.dll: link_dll $($desktopObjs -join ' ') ..\..\audio_backend\build\pc_compat_audio_backend.lib ..\..\audio_backend\build\pc_compat_audio_ops.lib | ..\AcpHal.def")
 [void]$sbBody.AppendLine('  implib = desktop\AcpHal.lib')
 [void]$sbBody.AppendLine('build obj\desktop\test.obj: cxx ..\test.cpp')
 [void]$sbBody.AppendLine('  extra_cflags = /DPC_ACPHAL_DESKTOP_TEST')

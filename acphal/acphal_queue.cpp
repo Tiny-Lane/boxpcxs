@@ -76,12 +76,12 @@ HRESULT STDMETHODCALLTYPE AcpHalImpl::Connect(UINT32 commandQueueLength, UINT32 
     totalMessagesConsumed_ = 0u;
     flowgraphs_.clear();
     loadedFirmware_.clear();
-    connected_ = true;
-
     if (messageEvent_) {
         ResetEvent(messageEvent_);
     }
-    AudioHostController::Instance().OnSessionConnected();
+    const HRESULT hr = AudioHostController::Instance().OnSessionConnected();
+    if (FAILED(hr)) return hr;
+    connected_ = true;
     return S_OK;
 }
 

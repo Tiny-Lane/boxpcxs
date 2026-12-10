@@ -55,8 +55,7 @@ continue through the startup and voice acknowledgement path.
 
 The command flags field must be zero. The context address must point to the
 exact element at the supplied index in the active context pool. Processing
-temporarily registers the caller's buffer allocations with `AcpShapeBackend`
-and pins them for the duration of the call. Callers must finish writing
+resolves the buffers through the AcpHal heap and pins their mappings for the duration of the call. Callers must finish writing
 descriptors and buffers before submission and can reuse or free them after
 submission returns.
 
@@ -69,17 +68,16 @@ submission returns.
 The XMA path has no streaming state, second input buffer processing, loops or
 hardware read-cursor integration. SRC, EQ and filter processing are outside
 this interface. Output is written to the caller's APU buffer. A shared
-playback sink across AcpHal, xapu and chad needs a host-owned mixer and a
-cross-DLL contract for registering PCM streams, submitting frames and releasing
-streams. The static library exposes local `AudioBackendHost` and
-`AttachMixBus` C++ APIs. It provides no process-wide mixer discovery or
-cross-DLL registration API.
+playback sink across AcpHal, xapu and chad is owned by AcpHal and exposed via
+`PcCompatAudioGetSharedHost`. AcpHal stays loaded once a session activates the
+provider or a client obtains its function table. The last disconnect or PCM
+stream destruction stops the sink outside DLL teardown.
 
 ## Build & Test
 
 Run from `acphal\` with PowerShell 7, Ninja, and the existing
-`audio_backend\build\pc_compat_audio_backend.lib`. Both DLL variants link that
-library and `ole32.lib`.
+libraries in `audio_backend\build`. Both variants link `pc_compat_audio_backend.lib`,
+`pc_compat_audio_ops.lib` and `ole32.lib`.
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1

@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $compatRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $compatRoot 'tools\ModuleBuildCommon.ps1')
 
-$backendLib = Join-Path $compatRoot 'audio_backend\build\pc_compat_audio_backend.lib'
+$backendLib = Join-Path $compatRoot 'audio_backend\build\pc_compat_audio_ops.lib'
 if (-not (Test-Path -LiteralPath $backendLib -PathType Leaf)) {
     throw "Required prebuilt audio backend library not found at $backendLib."
 }
@@ -28,7 +28,7 @@ $buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build') -C
 $prefixBytes = Get-BoxPcXsMsvcDepsPrefixBytes -ClPath $vsInfo.ClPath -CacheDir $buildDir
 
 $ninjaBody = @'
-cflags = /nologo /showIncludes /W4 /WX /O2 /MT /EHsc /std:c++20 /I..\..\audio_backend\include
+cflags = /nologo /showIncludes /W4 /WX /O2 /Gy /MT /EHsc /std:c++20 /I..\..\audio_backend\include
 
 rule cxx
   deps = msvc
@@ -36,13 +36,13 @@ rule cxx
   description = CXX $in
 
 rule link_dll
-  command = link.exe /nologo /DLL /DEF:..\xapu.def /OUT:$out /IMPLIB:xapu.lib /INCREMENTAL:NO @$out.rsp ole32.lib
+  command = link.exe /nologo /DLL /DEF:..\xapu.def /OUT:$out /IMPLIB:xapu.lib /INCREMENTAL:NO /OPT:REF /OPT:ICF @$out.rsp
   rspfile = $out.rsp
   rspfile_content = $in_newline
   description = LINK $out
 
 rule link_exe
-  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO @$out.rsp ole32.lib
+  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO @$out.rsp
   rspfile = $out.rsp
   rspfile_content = $in_newline
   description = LINK $out
@@ -52,11 +52,11 @@ rule dumpbin_exports
   description = EXPORTS $out
 
 build obj\xapu.obj: cxx ..\xapu.cpp
-build xapu.dll: link_dll obj\xapu.obj ..\..\audio_backend\build\pc_compat_audio_backend.lib | ..\xapu.def
+build xapu.dll: link_dll obj\xapu.obj ..\..\audio_backend\build\pc_compat_audio_ops.lib | ..\xapu.def
 build xapu_exports.txt: dumpbin_exports xapu.dll
 
 build obj\test.obj: cxx ..\test.cpp
-build xapu_test.exe: link_exe obj\test.obj ..\..\audio_backend\build\pc_compat_audio_backend.lib
+build xapu_test.exe: link_exe obj\test.obj ..\..\audio_backend\build\pc_compat_audio_ops.lib
 
 default xapu.dll xapu_exports.txt
 '@

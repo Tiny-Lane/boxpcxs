@@ -1,6 +1,7 @@
 #include "chad_abi.h"
-#include "../acphal/audio_trace.h"
+#include "../common/audio_rt_common.h"
 #include "pc_compat_audio/audio_shared_host.h"
+#include "pc_compat_audio/audio_mixer.h"
 #include "pc_compat_audio/chad_xdsp_backend.h"
 
 #include <algorithm>
@@ -172,6 +173,19 @@ struct XDspSession {
     const bool softwareDsp;
     const bool tapOffloadToMixBus;
     std::atomic<const audio::PcCompatAudioSharedHostV1*> sharedHost{nullptr};
+    std::atomic<uint64_t> sharedHostRetries{0u};
+
+    const audio::PcCompatAudioSharedHostV1* ResolveSharedHost(bool force) noexcept
+    {
+        if (const auto* cached = sharedHost.load(std::memory_order_acquire)) return cached;
+        if (force || (sharedHostRetries.fetch_add(1u, std::memory_order_relaxed) & 63u) == 0u) {
+            if (const auto* host = audio::ResolveProcessSharedAudioHost()) {
+                sharedHost.store(host, std::memory_order_release);
+                return host;
+            }
+        }
+        return nullptr;
+    }
     std::atomic<bool> connected{true};
     UINT32 activeStreamCount = 0u;
     uint64_t activeIrFrames = 0u;
@@ -252,7 +266,7 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
     const audio::XDspActivateConfig config{
         cfg.streamType, stereoIr ? 8u : cfg.mode, cfg.blockSize, stereoIr ? 1u : cfg.channels, cfg.irSamples, ir.empty() ? nullptr : ir.data()
     };
-    const HRESULT activate = BackendResult(dsp->backend.Activate(&config, nullptr, dsp->streamId, audio::VoiceParams{}, true));
+    const HRESULT activate = BackendResult(dsp->backend.Activate(&config, nullptr, dsp->streamId, true));
     if (FAILED(activate)) return activate;
     if (stereoIr) {
         dsp->rightBackend = std::make_unique<audio::ChadXdspBackend>();
@@ -260,7 +274,7 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
         if (FAILED(hr)) return hr;
         auto right = config;
         right.irDataPtr = ir.data() + cfg.irSamples;
-        hr = BackendResult(dsp->rightBackend->Activate(&right, nullptr, dsp->rightStreamId, audio::VoiceParams{}, true));
+        hr = BackendResult(dsp->rightBackend->Activate(&right, nullptr, dsp->rightStreamId, true));
         if (FAILED(hr)) return hr;
     }
     stream.dsp = std::move(dsp);
@@ -413,9 +427,7 @@ public:
             return E_INVALIDARG;
         }
         // Refresh the cached host if AcpHal.dll was loaded after Connect.
-        if (const auto* host = audio::ResolveProcessSharedAudioHost()) {
-            session->sharedHost.store(host, std::memory_order_release);
-        }
+        (void)session->ResolveSharedHost(true);
         if (session->activeStreamCount >= session->maximumStreamCount) {
             return XDSP_E_STREAM_LIMIT_REACHED;
         }
@@ -496,9 +508,6 @@ public:
         bool wasActive = false;
         const auto session = stream->session.lock();
         const auto* sharedHost = session ? session->sharedHost.load(std::memory_order_acquire) : nullptr;
-        if (!sharedHost) {
-            sharedHost = audio::ResolveProcessSharedAudioHost();
-        }
         {
             std::lock_guard<std::mutex> stlock(stream->mutex);
             wasActive = stream->active;
@@ -751,7 +760,7 @@ HRESULT WINAPI XDspSubmitCommandWithEnvelope(
                     return result;
                 }
                 usedDsp = true;
-                if (const auto* sharedHost = session->sharedHost.load(std::memory_order_acquire)) {
+                if (const auto* sharedHost = session->ResolveSharedHost(false)) {
                     if (sharedHost->ReportSubsystemActivity) {
                         sharedHost->ReportSubsystemActivity(
                             audio::PcCompatAudioSubsysChad,

@@ -54,7 +54,7 @@ struct PcCompatAudioTelemetrySnapshot {
 
     uint64_t directPcmFramesPushed;
     uint32_t activeMixStreams;
-    uint32_t sharedProviderOwner; // 1 = AcpHal process provider, 0 = local fallback
+    uint32_t sharedProviderOwner; // 1 = AcpHal process provider
 };
 
 struct PcCompatAudioSharedHostV1 {
@@ -111,14 +111,10 @@ bool OffloadTapToMixBusEnabledFromEnv() noexcept;
 class AudioBackendHost;
 
 // Single-module provider implementing PcCompatAudioSharedHostV1 on top of one AudioBackendHost.
-// AcpHal.dll exports ProcessSharedAudioHost::Primary() via PcCompatAudioGetSharedHost.
-// Other DLLs call ResolveProcessSharedAudioHost() to bind to AcpHal.dll's live instance
-// (or safely fall back to a local instance if AcpHal.dll is not loaded in standalone tests).
+// AcpHal.dll owns the provider. The consumers link only the separate client object.
 class ProcessSharedAudioHost {
 public:
-    static ProcessSharedAudioHost& LocalInstance() noexcept;
-
-    explicit ProcessSharedAudioHost(bool isPrimaryProvider = false);
+    ProcessSharedAudioHost() = default;
     ~ProcessSharedAudioHost();
 
     ProcessSharedAudioHost(const ProcessSharedAudioHost&) = delete;
@@ -129,6 +125,8 @@ public:
     AudioStatus EnsureInitializedFromEnv();
 
     void Shutdown();
+    uint32_t AddAcpHalSession();
+    uint32_t RemoveAcpHalSession();
 
     // Activates WASAPI on demand if currently in Auto standby (no-op in Offline or already Wasapi).
     AudioStatus ActivateWasapiIfAuto();
@@ -162,13 +160,15 @@ public:
 
 private:
     void EnsureHostAllocatedLocked();
+    AudioStatus EnsureInitializedLocked(PcCompatAudioOutputMode mode);
+    void ShutdownLocked();
 
-    bool                              isPrimaryProvider_ = false;
     mutable std::shared_mutex         mutex_;
     AudioBackendHost*                 host_              = nullptr;
     PcCompatAudioOutputMode           outputMode_        = PcCompatAudioOutputAuto;
     bool                              wasapiActivated_   = false;
     uint32_t                          activeMixStreams_  = 0u;
+    uint32_t                          acpHalSessions_    = 0u;
     std::atomic<bool>                 initialized_{false};
     std::atomic<bool>                 needAutoUpgrade_{false};
 
@@ -187,9 +187,7 @@ private:
     std::atomic<uint64_t>             directPcmFrames_{0u};
 };
 
-// Discovers the process-wide shared host exported by AcpHal.dll via
-// GetModuleHandleW(L"AcpHal.dll") + GetProcAddress("PcCompatAudioGetSharedHost").
-// Falls back safely to ProcessSharedAudioHost::LocalInstance() if AcpHal.dll is not loaded.
+// Returns the process-lifetime AcpHal provider, or nullptr until it is loaded.
 const PcCompatAudioSharedHostV1* ResolveProcessSharedAudioHost() noexcept;
 
 } // namespace pc_compat::audio

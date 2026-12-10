@@ -34,8 +34,6 @@ struct AcpShapeStats {
     uint64_t srcFramesProcessed   = 0u;
     uint64_t eqFramesProcessed    = 0u;
     uint64_t filtFramesProcessed  = 0u;
-    uint32_t startupConfigWord    = 0u;
-    uint32_t activeScarlettVoices = 0u;
 };
 
 class AcpShapeBackend {
@@ -79,18 +77,17 @@ public:
     ShapeXmaContext*   GetXmaContext(uint32_t index) noexcept;
     ApuAddress         GetShapeContextApuAddress(AcpShapeContextType type, uint32_t index) const noexcept;
 
-    AudioStatus ProcessShapeContext(AcpShapeContextType type, uint32_t index, uint32_t* outBytesProcessed = nullptr);
+    struct ApuRangeResolver {
+        const void* context;
+        bool (*resolve)(const void*, ApuAddress, uint32_t, void**) noexcept;
+    };
+    AudioStatus ProcessShapeContext(AcpShapeContextType type, uint32_t index,
+                                    uint32_t* outBytesProcessed = nullptr,
+                                    const ApuRangeResolver* ranges = nullptr);
 
     AudioStatus Connect(uint32_t commandQueueLength, uint32_t messageQueueLength);
     void        Disconnect();
     bool        IsConnected() const noexcept;
-
-    AudioStatus SubmitScarlettCommand(
-        uint32_t    opcode,
-        uint32_t    commandId,
-        uint32_t    arg3,
-        const void* payload,
-        uint32_t    arg5);
 
     AudioStatus SubmitDesktopCommand(
         AcpCommandType commandType,
@@ -119,16 +116,7 @@ private:
         ApuAddress apuBase   = 0u;
     };
 
-    struct ScarlettVoiceTrack {
-        bool            active               = false;
-        uint32_t        lastOpcode           = 0u;
-        uint32_t        activateCount        = 0u;
-        uint32_t        stopCount            = 0u;
-        uint32_t        consumeCount         = 0u;
-        uint64_t        consumedBlocksDiv256 = 0u;
-        PcmStreamHandle busStream            = kInvalidPcmStreamHandle;
-    };
-
+    void ReleaseTapStreamsLocked();
     void PostMessageLocked(const AcpMessage& msg);
     void FeedVoiceToBus(uint32_t voiceKey, const float* samples, uint32_t frameCount, uint32_t sampleRate, uint32_t channels);
 
@@ -160,9 +148,8 @@ private:
     uint64_t                totalCompleted_        = 0u;
     uint64_t                totalMessagesPosted_   = 0u;
     uint64_t                totalMessagesConsumed_ = 0u;
-    uint32_t                startupConfigWord_     = 0u;
-    std::unordered_map<uint32_t, ScarlettVoiceTrack> scarlettVoices_;
 
+    std::unordered_map<uint32_t, PcmStreamHandle> tapStreams_;
     AudioMixBus*          mixBus_        = nullptr;
     bool                  tapAudioToBus_ = false;
     std::atomic<uint64_t> dmaBytesTransferred_{0u};

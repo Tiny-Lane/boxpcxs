@@ -132,46 +132,27 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::Connect(ScarlettAcpHal* object, UI
     }
     try {
         auto* self = static_cast<ScarlettAcpHalImpl*>(object);
-        {
-            std::lock_guard<std::mutex> lock(self->stateMutex);
-            if (self->connected) {
-                return ACP_E_ALREADY_CONNECTED;
-            }
-        }
-        const bool useBackend = RealDspEnabled();
-        if (useBackend) {
-            AudioHostController::Instance().OnSessionConnected();
-            const UINT32 backendMsgCap = (messageQueueLength > 0u) ? messageQueueLength : 1u;
-            const audio::AudioStatus st =
-                AudioHostController::Instance().AcpShape().Connect(commandQueueLength, backendMsgCap);
-            if (!audio::Succeeded(st)) {
-                AudioHostController::Instance().OnSessionDisconnected();
-                return ShapeResult(st);
-            }
-        }
         std::lock_guard<std::mutex> lock(self->stateMutex);
         if (self->connected) {
-            if (useBackend) {
-                AudioHostController::Instance().OnSessionDisconnected();
-            }
             return ACP_E_ALREADY_CONNECTED;
         }
+        self->msgRing.assign(messageQueueLength, SCARLETT_ACP_MESSAGE{});
+        const bool useDsp = RealDspEnabled();
+        if (useDsp) {
+            const HRESULT hr = AudioHostController::Instance().OnSessionConnected();
+            if (FAILED(hr)) return hr;
+        }
         self->connected = true;
-        self->usingBackend = useBackend;
-        self->connectedAtomic.store(true, std::memory_order_release);
-        self->usingBackendAtomic.store(useBackend, std::memory_order_release);
+        self->usingBackend = useDsp;
+        self->usingBackendAtomic.store(useDsp, std::memory_order_relaxed);
         self->messageQueueCapacity = messageQueueLength;
         self->registeredMessageMask = 0u;
         self->registeredMessageMaskAtomic.store(0u, std::memory_order_release);
-        if (messageQueueLength > 0u) {
-            self->msgRing.assign(messageQueueLength, SCARLETT_ACP_MESSAGE{});
-        } else {
-            self->msgRing.clear();
-        }
         self->msgHead = 0u;
         self->msgTail = 0u;
         self->msgCount = 0u;
         self->droppedMessages = 0u;
+        self->connectedAtomic.store(true, std::memory_order_release);
         return S_OK;
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
@@ -224,7 +205,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::Disconnect(ScarlettAcpHal* object)
         }
     }
     if (wasConnected && usedBackend) {
-        AudioHostController::Instance().AcpShape().Disconnect();
         AudioHostController::Instance().OnSessionDisconnected();
     }
     return S_OK;
@@ -276,12 +256,9 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
             return hr;
         }
         bool fastSkipped = false;
-        const uint32_t backendCmdId = static_cast<uint32_t>(commandId);
-        auto* const backend = isUsingBackend ? &AudioHostController::Instance().AcpShape() : nullptr;
-
         auto updateRegMask = [&](UINT32 bits, bool enable) noexcept -> bool {
             std::lock_guard<std::mutex> lock(self->stateMutex);
-            if (!isUsingBackend && !self->connected) {
+            if (!self->connected) {
                 return false;
             }
             const UINT32 masked = bits & SCARLETT_ACP_MESSAGE_TYPE_MASK;
@@ -305,10 +282,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                     SetLastError(savedLastError);
                     return ACP_E_NOT_CONNECTED;
                 }
-                if (backend) {
-                    hr = ShapeResult(backend->SubmitScarlettCommand(
-                        opcode, backendCmdId, audioFrame, &word, notification));
-                }
             }
             break;
         }
@@ -322,10 +295,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                 SetLastError(savedLastError);
                 return ACP_E_NOT_CONNECTED;
             }
-            if (backend) {
-                hr = ShapeResult(backend->SubmitScarlettCommand(
-                    opcode, backendCmdId, audioFrame, nullptr, notification));
-            }
             break;
         }
         case 5u:
@@ -335,12 +304,8 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                 hr = E_INVALIDARG;
                 break;
             }
-            if (backend) {
-                hr = ShapeResult(backend->SubmitScarlettCommand(
-                    opcode, backendCmdId, audioFrame, &voiceIdx, notification));
-                if (SUCCEEDED(hr)) {
-                    fastSkipped = ShapeContextManager::Instance().HandleScarlettXmaCommand(opcode, voiceIdx, 0u);
-                }
+            if (isUsingBackend) {
+                fastSkipped = ShapeContextManager::Instance().HandleScarlettXmaCommand(opcode, voiceIdx, 0u);
             }
             break;
         }
@@ -350,13 +315,9 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                 hr = E_INVALIDARG;
                 break;
             }
-            if (backend) {
-                hr = ShapeResult(backend->SubmitScarlettCommand(
-                    opcode, backendCmdId, audioFrame, &consume, notification));
-                if (SUCCEEDED(hr)) {
-                    fastSkipped = ShapeContextManager::Instance().HandleScarlettXmaCommand(
-                        opcode, consume.voiceIndex, consume.consumedBlocksDiv256 << 8u);
-                }
+            if (isUsingBackend) {
+                fastSkipped = ShapeContextManager::Instance().HandleScarlettXmaCommand(
+                    opcode, consume.voiceIndex, consume.consumedBlocksDiv256 << 8u);
             }
             break;
         }
@@ -367,10 +328,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                                   "this=%p opcode=%u commandId=0x%llX audioFrame=0x%X payload=%p readable=%d word0=0x%08X notification=0x%X",
                                   object, opcode, static_cast<unsigned long long>(commandId),
                                   audioFrame, payload, readable ? 1 : 0, word0, notification);
-            if (backend) {
-                hr = ShapeResult(backend->SubmitScarlettCommand(
-                    opcode, backendCmdId, audioFrame, nullptr, notification));
-            }
             break;
         }
         }

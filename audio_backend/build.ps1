@@ -23,17 +23,19 @@ $ninjaExe = Resolve-BoxPcXsNinja
 $Jobs = Resolve-BoxPcXsBuildJobs -Jobs $Jobs
 $buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build') -Clean:$Clean
 
-$libSources = @(
+$operatorSources = @(
     '..\..\third_party\opus\opus_rfc6716_vendor.cpp',
     '..\src\xma2_decoder_vendor.cpp',
     '..\src\fftir_decoder.cpp',
     '..\src\audio_decoders.cpp',
+    '..\src\chad_xdsp_backend.cpp',
+    '..\src\audio_shared_host_client.cpp'
+)
+$hostSources = @(
     '..\src\audio_mixer.cpp',
     '..\src\audio_sink_offline.cpp',
     '..\src\audio_sink_wasapi.cpp',
     '..\src\acp_shape_backend.cpp',
-    '..\src\xapu_queue_backend.cpp',
-    '..\src\chad_xdsp_backend.cpp',
     '..\src\audio_backend_host.cpp',
     '..\src\audio_shared_host.cpp'
 )
@@ -43,7 +45,7 @@ $prefixBytes = Get-BoxPcXsMsvcDepsPrefixBytes -ClPath $vsInfo.ClPath -CacheDir $
 # Generate Ninja graph for the static audio backend library and unit test.
 $sbBody = [System.Text.StringBuilder]::new(4096)
 [void]$sbBody.AppendLine(@'
-cflags = /nologo /showIncludes /W4 /WX /O2 /MT /EHsc /std:c++20 /I..\include /I..\src
+cflags = /nologo /showIncludes /W4 /WX /O2 /Gy /MT /EHsc /std:c++20 /I..\include /I..\src
 syslibs =
 
 rule cxx
@@ -65,26 +67,32 @@ rule link_exe
 
 '@)
 
-$libObjs = [System.Collections.Generic.List[string]]::new()
-foreach ($src in $libSources) {
-    $base = [System.IO.Path]::GetFileNameWithoutExtension($src)
-    $obj = "obj\$base.obj"
-    $libObjs.Add($obj)
-    [void]$sbBody.AppendLine("build ${obj}: cxx $src")
+# Keep the process host and sinks out of the accelerator DLL link inputs.
+$libraries = [ordered]@{
+    'pc_compat_audio_ops.lib' = $operatorSources
+    'pc_compat_audio_backend.lib' = $hostSources
 }
-[void]$sbBody.AppendLine("build pc_compat_audio_backend.lib: ar $($libObjs -join ' ')")
+foreach ($library in $libraries.GetEnumerator()) {
+    $objects = foreach ($src in $library.Value) {
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($src)
+        $obj = "obj\$base.obj"
+        [void]$sbBody.AppendLine("build ${obj}: cxx $src")
+        $obj
+    }
+    [void]$sbBody.AppendLine("build $($library.Key): ar $($objects -join ' ')")
+}
 [void]$sbBody.AppendLine('')
 [void]$sbBody.AppendLine('build obj\audio_backend_test.obj: cxx ..\tests\audio_backend_test.cpp')
-[void]$sbBody.AppendLine('build audio_backend_test.exe: link_exe obj\audio_backend_test.obj pc_compat_audio_backend.lib')
+[void]$sbBody.AppendLine('build audio_backend_test.exe: link_exe obj\audio_backend_test.obj pc_compat_audio_backend.lib pc_compat_audio_ops.lib')
 [void]$sbBody.AppendLine('  syslibs = ole32.lib')
 [void]$sbBody.AppendLine('')
-[void]$sbBody.AppendLine('default pc_compat_audio_backend.lib')
+[void]$sbBody.AppendLine('default pc_compat_audio_backend.lib pc_compat_audio_ops.lib')
 
 Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $sbBody.ToString() -MsvcDepsPrefixBytes $prefixBytes
 
-$targets = @('pc_compat_audio_backend.lib')
+$targets = @('pc_compat_audio_backend.lib', 'pc_compat_audio_ops.lib')
 if (-not $SkipTests) {
-    $targets = @('pc_compat_audio_backend.lib', 'audio_backend_test.exe')
+    $targets += 'audio_backend_test.exe'
 }
 
 Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets $targets

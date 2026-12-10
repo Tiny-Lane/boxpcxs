@@ -8,7 +8,6 @@
 #include "audio_shared_host.h"
 #include "audio_types.h"
 #include "chad_xdsp_backend.h"
-#include "xapu_queue_backend.h"
 
 #include <memory>
 
@@ -17,9 +16,7 @@ namespace pc_compat::audio {
 struct AudioBackendHostConfig {
     uint32_t outputSampleRate      = kDefaultSampleRate;
     bool     allowHeadlessFallback = true;
-    bool     tapAcpShapeToMixBus   = true;
-    bool     tapXApuToMixBus       = false;
-    bool     tapChadXdspToMixBus   = false;
+    bool     tapAcpShapeToMixBus   = false;
 };
 
 class AudioBackendHost {
@@ -43,12 +40,6 @@ public:
     AcpShapeBackend&       AcpShape() noexcept { return acpShape_; }
     const AcpShapeBackend& AcpShape() const noexcept { return acpShape_; }
 
-    XApuQueueBackend&       XApu() noexcept { return xapu_; }
-    const XApuQueueBackend& XApu() const noexcept { return xapu_; }
-
-    ChadXdspBackend&       ChadXdsp() noexcept { return chadXdsp_; }
-    const ChadXdspBackend& ChadXdsp() const noexcept { return chadXdsp_; }
-
     IAudioSink*         ActiveSink() noexcept { return sink_.get(); }
     WasapiAudioSink*    WasapiSink() noexcept { return wasapiSink_; }
     OfflineCaptureSink* OfflineSink() noexcept { return offlineSink_; }
@@ -61,13 +52,9 @@ public:
         float    gain = 1.0f);
 
 private:
-    void AttachSubsystems(const AudioBackendHostConfig& config);
-
     bool                         initialized_ = false;
     std::unique_ptr<AudioMixBus> mixBus_;
     AcpShapeBackend              acpShape_;
-    XApuQueueBackend             xapu_;
-    ChadXdspBackend              chadXdsp_;
     std::unique_ptr<IAudioSink>  sink_;
     WasapiAudioSink*             wasapiSink_  = nullptr;
     OfflineCaptureSink*          offlineSink_ = nullptr;

@@ -8,16 +8,10 @@ AudioBackendHost::~AudioBackendHost() {
     Shutdown();
 }
 
-void AudioBackendHost::AttachSubsystems(const AudioBackendHostConfig& config) {
-    acpShape_.AttachMixBus(mixBus_.get(), config.tapAcpShapeToMixBus);
-    xapu_.AttachMixBus(mixBus_.get(), config.tapXApuToMixBus);
-    chadXdsp_.AttachMixBus(mixBus_.get(), config.tapChadXdspToMixBus);
-}
-
 AudioStatus AudioBackendHost::InitializeWithWasapi(const AudioBackendHostConfig& config) {
     Shutdown();
     mixBus_ = std::make_unique<AudioMixBus>(config.outputSampleRate);
-    AttachSubsystems(config);
+    acpShape_.AttachMixBus(mixBus_.get(), config.tapAcpShapeToMixBus);
 
     auto wasapi = std::make_unique<WasapiAudioSink>(config.outputSampleRate, config.allowHeadlessFallback);
     AudioMixBus* busPtr = mixBus_.get();
@@ -25,10 +19,7 @@ AudioStatus AudioBackendHost::InitializeWithWasapi(const AudioBackendHostConfig&
         busPtr->RenderInterleavedStereo(outStereo, frameCount);
     });
     if (!Succeeded(st)) {
-        AttachSubsystems(AudioBackendHostConfig{config.outputSampleRate, false, false, false, false});
         acpShape_.AttachMixBus(nullptr, false);
-        xapu_.AttachMixBus(nullptr, false);
-        chadXdsp_.AttachMixBus(nullptr, false);
         mixBus_.reset();
         return st;
     }
@@ -43,7 +34,7 @@ AudioStatus AudioBackendHost::InitializeWithWasapi(const AudioBackendHostConfig&
 AudioStatus AudioBackendHost::InitializeOffline(const AudioBackendHostConfig& config) {
     Shutdown();
     mixBus_ = std::make_unique<AudioMixBus>(config.outputSampleRate);
-    AttachSubsystems(config);
+    acpShape_.AttachMixBus(mixBus_.get(), config.tapAcpShapeToMixBus);
 
     auto offline = std::make_unique<OfflineCaptureSink>(config.outputSampleRate);
     AudioMixBus* busPtr = mixBus_.get();
@@ -52,8 +43,6 @@ AudioStatus AudioBackendHost::InitializeOffline(const AudioBackendHostConfig& co
     });
     if (!Succeeded(st)) {
         acpShape_.AttachMixBus(nullptr, false);
-        xapu_.AttachMixBus(nullptr, false);
-        chadXdsp_.AttachMixBus(nullptr, false);
         mixBus_.reset();
         return st;
     }
@@ -89,7 +78,6 @@ AudioStatus AudioBackendHost::UpgradeOfflineToWasapi(bool allowHeadlessFallback)
     wasapiSink_ = wasapi.get();
     offlineSink_ = nullptr;
     sink_ = std::move(wasapi);
-    acpShape_.AttachMixBus(mixBus_.get(), true);
     return AudioStatus::Ok;
 }
 
@@ -101,13 +89,7 @@ void AudioBackendHost::Shutdown() {
     wasapiSink_ = nullptr;
     offlineSink_ = nullptr;
 
-    chadXdsp_.Disconnect();
-    xapu_.Disconnect();
-    acpShape_.Disconnect();
-    acpShape_.ReleaseShapeContexts();
-
-    chadXdsp_.AttachMixBus(nullptr, false);
-    xapu_.AttachMixBus(nullptr, false);
+    // SHAPE staging belongs to AcpHal, whose CPU command can overlap a sink stop.
     acpShape_.AttachMixBus(nullptr, false);
 
     mixBus_.reset();

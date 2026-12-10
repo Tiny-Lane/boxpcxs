@@ -183,12 +183,6 @@ struct alignas(64) ShapeXmaContext {
 };
 static_assert(sizeof(ShapeXmaContext) == 64u, "ShapeXmaContext must match 64-byte SHAPE_XMA_CONTEXT");
 
-struct ScarlettXmaConsumePayload {
-    uint32_t voiceIndex;
-    uint32_t consumedBlocksDiv256;
-};
-static_assert(sizeof(ScarlettXmaConsumePayload) == 8u);
-
 enum AcpCommandType : uint32_t {
     AcpCmdNoop                   = 0u,
     AcpCmdDma                    = 1u,
@@ -254,83 +248,6 @@ struct AcpQueueStatus {
     uint64_t totalMessagesPosted;
     uint64_t totalMessagesConsumed;
 };
-
-// ---------------------------------------------------------------------------
-// XAPU ABI-aligned definitions (matches xapu/xapu_abi.h)
-// ---------------------------------------------------------------------------
-
-inline constexpr uint32_t kXApuDefaultSharedMemBytes = 0x104000u; // 1,064,960 bytes
-inline constexpr uint32_t kXApuMaxSharedMemBytes     = 256u * 1024u * 1024u;
-inline constexpr uint32_t kXApuDefaultQueueCapacity  = 1024u;
-inline constexpr uint32_t kXApuMaxQueueCapacity      = 65536u;
-inline constexpr uint32_t kXApuInputSlotStride       = 0x280u;    // 640 bytes/slot
-inline constexpr uint32_t kXApuOutputRegionOffset    = 0x14000u;
-inline constexpr uint32_t kXApuOutputSlotStride      = 0x1E00u;   // 960 * 2ch * 4B
-
-enum XApuOpcode : uint32_t {
-    XApuCmdOpenStream   = 1u,
-    XApuCmdCloseStream  = 2u,
-    XApuCmdDecodePacket = 3u,
-    XApuCmdResetStream  = 5u,
-};
-
-struct XApuConnectConfig {
-    uint32_t codecOrVersion     = 1u;
-    uint32_t maxContexts        = 256u;
-    uint32_t maxChannelsOrSlots = 2u;
-    uint32_t sharedMemoryBytes  = kXApuDefaultSharedMemBytes;
-    uint32_t reserved0          = 0u;
-    uint32_t flags              = 1u;
-};
-static_assert(sizeof(XApuConnectConfig) == 24u);
-
-struct XApuSharedMemory {
-    void*    baseAddress = nullptr;
-    uint64_t sizeBytes   = 0u;
-};
-static_assert(sizeof(XApuSharedMemory) == 16u);
-
-struct XApuCommandHeader {
-    uint32_t opcode     = 0u;
-    uint32_t voiceIndex = 0u;
-    uint32_t reserved   = 0u;
-};
-static_assert(sizeof(XApuCommandHeader) == 12u);
-
-#pragma pack(push, 1)
-struct XApuDecodeCommand {
-    uint32_t    opcode            = XApuCmdDecodePacket; // +0x00
-    uint32_t    voiceIndex        = 0u;                  // +0x04
-    uint32_t    reserved08        = 0u;                  // +0x08
-    uint32_t    reserved0C        = 0u;                  // +0x0C
-    uint64_t    reserved10        = 0u;                  // +0x10
-    uint32_t    reserved18        = 0u;                  // +0x18
-    float       sampleRateOrPitch = 48000.0f;            // +0x1C
-    uint32_t    streamParam       = 0u;                  // +0x20
-    uint32_t    frameSamples      = 960u;                // +0x24
-    uint32_t    inputBytes        = 0u;                  // +0x28
-    const void* inputPtr          = nullptr;             // +0x2C
-    uint32_t    outputBytes       = 0u;                  // +0x34
-    void*       outputPtr         = nullptr;             // +0x38
-};
-#pragma pack(pop)
-static_assert(sizeof(XApuDecodeCommand) == 64u);
-static_assert(offsetof(XApuDecodeCommand, inputPtr) == 0x2Cu);
-static_assert(offsetof(XApuDecodeCommand, outputBytes) == 0x34u);
-static_assert(offsetof(XApuDecodeCommand, outputPtr) == 0x38u);
-
-struct XApuResult {
-    uint32_t opcode      = 0u;      // +0x00
-    uint32_t voiceIndex  = 0u;      // +0x04
-    int32_t  status      = 0;       // +0x08 (0 = S_OK)
-    uint32_t flags       = 0u;      // +0x0C
-    uint32_t reserved[9] = {};      // +0x10..0x33
-    uint32_t outputBytes = 0u;      // +0x34
-    void*    outputPtr   = nullptr; // +0x38
-};
-static_assert(sizeof(XApuResult) == 64u);
-static_assert(offsetof(XApuResult, outputBytes) == 0x34u);
-static_assert(offsetof(XApuResult, outputPtr) == 0x38u);
 
 // ---------------------------------------------------------------------------
 // CHAD / XDSP ABI-aligned definitions (matches chad/chad_abi.h)

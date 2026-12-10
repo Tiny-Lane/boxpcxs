@@ -1,5 +1,6 @@
 #include "pc_compat_audio/chad_xdsp_backend.h"
 #include "pc_compat_audio/audio_decoders.h"
+#include "pc_compat_audio/audio_dsp.h"
 
 #include <algorithm>
 #include <atomic>
@@ -369,12 +370,6 @@ ChadXdspBackend::~ChadXdspBackend() {
     Disconnect();
 }
 
-void ChadXdspBackend::AttachMixBus(AudioMixBus* mixBus, bool tapOutputToBus) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    mixBus_ = mixBus;
-    tapOutputToBus_ = tapOutputToBus;
-}
-
 AudioStatus ChadXdspBackend::Connect(
     void*    memoryBuffer,
     uint32_t memoryBufferBytes,
@@ -410,36 +405,14 @@ AudioStatus ChadXdspBackend::Connect(
 }
 
 AudioStatus ChadXdspBackend::Disconnect() {
-    AudioMixBus* bus = nullptr;
-    std::vector<PcmStreamHandle> streamsToDestroy;
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        bus = mixBus_;
-        for (const auto& s : ownedStreams_) {
-            if (s) {
-                s->active = false;
-                s->status.state = 0u;
-                if (s->busStream != kInvalidPcmStreamHandle) {
-                    streamsToDestroy.push_back(s->busStream);
-                    s->busStream = kInvalidPcmStreamHandle;
-                }
-            }
-        }
-        activeStreams_.clear();
-        ownedStreams_.clear();
-        singleStreamFast_.reset();
-        activeStreamCount_ = 0u;
-        connected_ = false;
-        memoryBuffer_ = nullptr;
-        memoryBufferBytes_ = 0u;
-    }
-
-    if (bus) {
-        for (PcmStreamHandle h : streamsToDestroy) {
-            bus->DestroyPcmStream(h);
-        }
-    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    activeStreams_.clear();
+    ownedStreams_.clear();
+    singleStreamFast_.reset();
+    activeStreamCount_ = 0u;
+    connected_ = false;
+    memoryBuffer_ = nullptr;
+    memoryBufferBytes_ = 0u;
     return AudioStatus::Ok;
 }
 
@@ -452,7 +425,6 @@ AudioStatus ChadXdspBackend::Activate(
     const XDspActivateConfig* config,
     XDspStreamStatus**        outStatusBlock,
     XDspStreamId&             outStreamId,
-    const VoiceParams&        busVoiceParams,
     bool                      enableEnvelope)
 {
     outStreamId = kInvalidXDspStreamId;
@@ -625,11 +597,6 @@ AudioStatus ChadXdspBackend::Activate(
         nextStreamId_ = 1u;
     }
     slot->id = id;
-
-    if (mixBus_ && tapOutputToBus_) {
-        VoiceParams vp = busVoiceParams;
-        slot->busStream = mixBus_->CreatePcmStream(kDefaultSampleRate, slot->channels, 48000u, vp);
-    }
 
     ++activeStreamCount_;
     peakActiveStreamCount_ = std::max(peakActiveStreamCount_, activeStreamCount_);
@@ -1148,10 +1115,6 @@ AudioStatus ChadXdspBackend::SubmitCommand(
         *outCommandId = 0u;
     }
 
-    AudioMixBus* busForPush = nullptr;
-    PcmStreamHandle streamForPush = kInvalidPcmStreamHandle;
-    std::vector<float> busSamples;
-    uint32_t framesToPush = 0u;
     uint32_t completedCmdId = 0u;
 
     {
@@ -1232,17 +1195,8 @@ AudioStatus ChadXdspBackend::SubmitCommand(
         std::atomic_thread_fence(std::memory_order_release);
         slot.status.completedCommandId = completedCmdId;
 
-        if (mixBus_ && tapOutputToBus_ && slot.busStream != kInvalidPcmStreamHandle && frames > 0u) {
-            busForPush = mixBus_;
-            streamForPush = slot.busStream;
-            framesToPush = frames;
-            busSamples.assign(slot.scratchOut.begin(), slot.scratchOut.begin() + static_cast<ptrdiff_t>(totalSamples));
-        }
     }
 
-    if (busForPush && streamForPush != kInvalidPcmStreamHandle && framesToPush > 0u) {
-        busForPush->PushPcmStreamFloat(streamForPush, busSamples.data(), framesToPush);
-    }
     if (outCommandId) {
         *outCommandId = completedCmdId;
     }
@@ -1250,37 +1204,16 @@ AudioStatus ChadXdspBackend::SubmitCommand(
 }
 
 AudioStatus ChadXdspBackend::Deactivate(XDspStreamId streamId) {
-    AudioMixBus* bus = nullptr;
-    PcmStreamHandle streamToDestroy = kInvalidPcmStreamHandle;
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto it = activeStreams_.find(streamId);
-        if (it == activeStreams_.end()) {
-            return AudioStatus::NotFound;
-        }
-        auto slot = it->second;
-        activeStreams_.erase(it);
-
-        if (slot && slot->active) {
-            slot->active = false;
-            slot->status.state = 0u;
-            if (singleStreamFast_ == slot) {
-                singleStreamFast_.reset();
-            }
-            if (activeStreamCount_ > 0u) {
-                --activeStreamCount_;
-            }
-            if (slot->busStream != kInvalidPcmStreamHandle) {
-                bus = mixBus_;
-                streamToDestroy = slot->busStream;
-                slot->busStream = kInvalidPcmStreamHandle;
-            }
-        }
-    }
-
-    if (bus && streamToDestroy != kInvalidPcmStreamHandle) {
-        bus->DestroyPcmStream(streamToDestroy);
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = activeStreams_.find(streamId);
+    if (it == activeStreams_.end()) return AudioStatus::NotFound;
+    auto slot = it->second;
+    activeStreams_.erase(it);
+    if (slot && slot->active) {
+        slot->active = false;
+        slot->status.state = 0u;
+        if (singleStreamFast_ == slot) singleStreamFast_.reset();
+        --activeStreamCount_;
     }
     return AudioStatus::Ok;
 }

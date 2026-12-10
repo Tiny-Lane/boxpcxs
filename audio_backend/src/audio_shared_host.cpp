@@ -23,8 +23,7 @@ namespace {
 std::atomic<ProcessSharedAudioHost*> gBoundAbiHost{nullptr};
 
 ProcessSharedAudioHost* ActiveAbiHost() noexcept {
-    ProcessSharedAudioHost* h = gBoundAbiHost.load(std::memory_order_acquire);
-    return h ? h : &ProcessSharedAudioHost::LocalInstance();
+    return gBoundAbiHost.load(std::memory_order_acquire);
 }
 
 uint32_t __stdcall AbiGetOutputMode() {
@@ -164,22 +163,6 @@ PcCompatAudioOutputMode ParseAudioOutputModeFromEnv() noexcept {
     return PcCompatAudioOutputAuto;
 }
 
-bool OffloadTapToMixBusEnabledFromEnv() noexcept {
-    const DWORD savedLastError = GetLastError();
-    wchar_t value[8]{};
-    const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_AUDIO_TAP_OFFLOAD", value, ARRAYSIZE(value));
-    SetLastError(savedLastError);
-    return len == 1u && value[0] == L'1';
-}
-
-ProcessSharedAudioHost& ProcessSharedAudioHost::LocalInstance() noexcept {
-    static ProcessSharedAudioHost instance(false);
-    return instance;
-}
-
-ProcessSharedAudioHost::ProcessSharedAudioHost(bool isPrimaryProvider)
-    : isPrimaryProvider_(isPrimaryProvider) {}
-
 ProcessSharedAudioHost::~ProcessSharedAudioHost() {
     ProcessSharedAudioHost* expected = this;
     gBoundAbiHost.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
@@ -197,6 +180,10 @@ void ProcessSharedAudioHost::EnsureHostAllocatedLocked() {
 
 AudioStatus ProcessSharedAudioHost::EnsureInitialized(PcCompatAudioOutputMode mode) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    return EnsureInitializedLocked(mode);
+}
+
+AudioStatus ProcessSharedAudioHost::EnsureInitializedLocked(PcCompatAudioOutputMode mode) {
     EnsureHostAllocatedLocked();
     if (host_->IsInitialized()) {
         if (mode == PcCompatAudioOutputWasapi && !wasapiActivated_) {
@@ -217,9 +204,7 @@ AudioStatus ProcessSharedAudioHost::EnsureInitialized(PcCompatAudioOutputMode mo
     AudioBackendHostConfig cfg{};
     cfg.outputSampleRate = kDefaultSampleRate;
     cfg.allowHeadlessFallback = true;
-    cfg.tapAcpShapeToMixBus = (mode == PcCompatAudioOutputWasapi);
-    cfg.tapXApuToMixBus = false;
-    cfg.tapChadXdspToMixBus = false;
+    cfg.tapAcpShapeToMixBus = OffloadTapToMixBusEnabledFromEnv();
 
     if (mode == PcCompatAudioOutputWasapi) {
         const AudioStatus st = host_->InitializeWithWasapi(cfg);
@@ -242,6 +227,23 @@ AudioStatus ProcessSharedAudioHost::EnsureInitializedFromEnv() {
 
 void ProcessSharedAudioHost::Shutdown() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    ShutdownLocked();
+}
+
+uint32_t ProcessSharedAudioHost::AddAcpHalSession() {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    return ++acpHalSessions_;
+}
+
+uint32_t ProcessSharedAudioHost::RemoveAcpHalSession() {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (acpHalSessions_ > 0u) --acpHalSessions_;
+    // An AcpHal disconnect must not invalidate the other DLLs' live stream handles.
+    if (acpHalSessions_ == 0u && activeMixStreams_ == 0u) ShutdownLocked();
+    return acpHalSessions_;
+}
+
+void ProcessSharedAudioHost::ShutdownLocked() {
     if (host_ && host_->IsInitialized()) {
         host_->Shutdown();
     }
@@ -262,7 +264,7 @@ AudioStatus ProcessSharedAudioHost::ActivateWasapiIfAuto() {
         AudioBackendHostConfig cfg{};
         cfg.outputSampleRate = kDefaultSampleRate;
         cfg.allowHeadlessFallback = true;
-        cfg.tapAcpShapeToMixBus = (outputMode_ != PcCompatAudioOutputOffline);
+        cfg.tapAcpShapeToMixBus = OffloadTapToMixBusEnabledFromEnv();
         if (outputMode_ == PcCompatAudioOutputOffline) {
             wasapiActivated_ = false;
             const AudioStatus st = host_->InitializeOffline(cfg);
@@ -332,13 +334,8 @@ PcmStreamHandle ProcessSharedAudioHost::CreatePcmStream(
     uint32_t ringCapacityFrames,
     float    gain)
 {
-    if (!IsInitialized()) {
-        if (!Succeeded(EnsureInitializedFromEnv())) {
-            return kInvalidPcmStreamHandle;
-        }
-    }
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (!host_ || !host_->IsInitialized()) {
+    if (!IsInitialized() && !Succeeded(EnsureInitializedLocked(ParseAudioOutputModeFromEnv()))) {
         return kInvalidPcmStreamHandle;
     }
     const uint32_t safeCap = (ringCapacityFrames > 0u) ? ringCapacityFrames : 48000u;
@@ -413,6 +410,7 @@ bool ProcessSharedAudioHost::DestroyPcmStream(PcmStreamHandle handle) {
     const bool ok = host_->MixBus().DestroyPcmStream(handle);
     if (ok && activeMixStreams_ > 0u) {
         --activeMixStreams_;
+        if (activeMixStreams_ == 0u && acpHalSessions_ == 0u) ShutdownLocked();
     }
     return ok;
 }
@@ -473,29 +471,12 @@ void ProcessSharedAudioHost::GetTelemetrySnapshot(PcCompatAudioTelemetrySnapshot
     outSnapshot.chadActiveStreams   = chadActive_.load(std::memory_order_relaxed);
 
     outSnapshot.directPcmFramesPushed = directPcmFrames_.load(std::memory_order_relaxed);
-    outSnapshot.sharedProviderOwner   = isPrimaryProvider_ ? 1u : 0u;
+    outSnapshot.sharedProviderOwner = 1u;
 }
 
 const PcCompatAudioSharedHostV1* ProcessSharedAudioHost::GetAbiTable() const noexcept {
     gBoundAbiHost.store(const_cast<ProcessSharedAudioHost*>(this), std::memory_order_release);
     return &kSharedHostV1Table;
-}
-
-const PcCompatAudioSharedHostV1* ResolveProcessSharedAudioHost() noexcept {
-    const HMODULE acpHalMod = GetModuleHandleW(L"AcpHal.dll");
-    if (acpHalMod) {
-        const auto getter = reinterpret_cast<PFN_PcCompatAudioGetSharedHost>(
-            GetProcAddress(acpHalMod, "PcCompatAudioGetSharedHost"));
-        if (getter) {
-            const PcCompatAudioSharedHostV1* shared = getter(kPcCompatAudioSharedHostAbiVersion);
-            if (shared &&
-                shared->abiVersion == kPcCompatAudioSharedHostAbiVersion &&
-                shared->abiSize >= sizeof(PcCompatAudioSharedHostV1)) {
-                return shared;
-            }
-        }
-    }
-    return ProcessSharedAudioHost::LocalInstance().GetAbiTable();
 }
 
 } // namespace pc_compat::audio

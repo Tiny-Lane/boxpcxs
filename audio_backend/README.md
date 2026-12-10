@@ -1,19 +1,19 @@
-# PC-Compatible Audio Processing & Playback Backend (`pc_compat_audio_backend.lib`)
+# Audio processing and playback
 
-Standalone, zero-external-DLL Windows x64 C++20 static library providing real CPU audio decoding, real-time 48 kHz multi-voice floating-point mixing, Scarlett subsystem adapters (`AcpHal` / `xapu` / `chad`), direct PCM stream injection (e.g., Bink2 video audio), and real Windows WASAPI shared-mode playback plus deterministic offline capture for testing.
+AcpHal, CHAD and XAPU use CPU audio decoding and DSP. The Windows x64 build separates two static libraries.
 
-This module builds into `build/pc_compat_audio_backend.lib` and is linked by `acphal`, `chad`, and `xapu`.
+- `pc_compat_audio_ops.lib` supplies codecs, CHAD convolution and the AcpHal C-ABI client.
+- `pc_compat_audio_backend.lib` supplies the mixer, SHAPE processing and sinks. AcpHal links both libraries and owns the process playback provider.
 
 ## Directory Layout
 
 - `include/pc_compat_audio/`
-  - `audio_types.h` — Core enums/constants and `static_assert`-verified ABI structs matching `acphal_abi.h`, `xapu_abi.h`, and `chad_abi.h`.
+  - `audio_types.h` — Core formats and internal DSP descriptors. SDK-facing structures live in the corresponding DLL modules.
   - `audio_ring_buffer.h` — Lock-free SPSC interleaved float32/int16 PCM ring buffer (`LockFreePcmRingBuffer`).
   - `audio_decoders.h` — Unified decoder API (`OpusStreamDecoder`, PCM16, FFT-IR, XMA2, Opus pages, unified dispatch).
   - `audio_mixer.h` — 48 kHz floating-point `AudioMixBus` (1/2/4/5.1/7.1 downmix, Linear & Hermite4 resampler, constant-power pan, bus hierarchy, soft limiter, direct PCM streams).
   - `audio_sink.h` — `IAudioSink`, real Windows `WasapiAudioSink` (shared-mode event-driven + headless fallback), and `OfflineCaptureSink` (RMS/peak/DC/Goertzel analyzer + WAV export).
-  - `acp_shape_backend.h` — `AcpShapeBackend` (APU VA<->APU interval map, 350+ SHAPE contexts, Scarlett opcodes `2/5/7/0x12`, real SHAPE DMA/PCM/XMA/SRC/FILT/EQ execution).
-  - `xapu_queue_backend.h` — `XApuQueueBackend` (1,064,960 B `0x104000` shared memory, per-voice persistent Opus decoders, command/result ring).
+  - `acp_shape_backend.h` — `AcpShapeBackend` (APU VA<->APU interval map, SHAPE context staging and software DMA/PCM/XMA/SRC/FILT/EQ execution).
   - `chad_xdsp_backend.h` — `ChadXdspBackend` (30..4096 concurrent XDSP streams, real overlap-add convolution & gain DSP, 16-byte `XDspStreamStatus` completion).
   - `audio_backend.h` — Umbrella header & `AudioBackendHost` unified coordinator.
 - `src/` — Modular implementation files and cleanly ported read-only decoder cores.
@@ -24,10 +24,10 @@ This module builds into `build/pc_compat_audio_backend.lib` and is linked by `ac
 
 | Component | Implementation | Role in `audio_backend` |
 | --- | --- | --- |
-| RFC 6716 Opus Reference Decoder (CELT + SILK + Hybrid) | `../third_party/opus/opus_rfc6716_vendor.cpp` | `OpusStreamDecoder`, `DecodeOpusPagesToFloat`, `XApuQueueBackend` |
+| RFC 6716 Opus Reference Decoder (CELT + SILK + Hybrid) | `../third_party/opus/opus_rfc6716_vendor.cpp` | `OpusStreamDecoder`, `DecodeOpusPagesToFloat` |
 | XMA2 (WMA Pro 512-sample MDCT) Decoder | `src/xma2_decoder_vendor.cpp` | `DecodeXma2ToInt16/Float`, `AcpShapeBackend` XMA contexts |
 | 2048-pt Real Half-Spectrum FFT-IR Decoder | `src/fftir_decoder.cpp` | `DecodeFftIrToFloat/Int16`, `ChadXdspBackend` mode 2 |
-| 4-point Cubic Hermite Resampler (`Hermite4`) & Soft-Knee Limiter (`SoftLimit`) | `src/audio_mixer.cpp` | `dsp::Hermite4`, `dsp::SoftLimit`, `dsp::Sanitize`, `dsp::FlushDenormal` |
+| 4-point Cubic Hermite Resampler (`Hermite4`) & Soft-Knee Limiter (`SoftLimit`) | `src/audio_mixer.cpp` | `dsp::Hermite4` from `audio_dsp.h` and mixer `dsp::SoftLimit` |
 
 ### Native Codec Support vs. Graceful Fallback
 
@@ -41,19 +41,11 @@ This module builds into `build/pc_compat_audio_backend.lib` and is linked by `ac
   - Unknown codec IDs return `AudioStatus::UnsupportedCodec` cleanly with diagnostic text.
   - Truncated, zero-length, or corrupt frames return `AudioStatus::MalformedData` (and zero-fill XAPU output buffers) without crashing or reading out of bounds.
 
-## Subsystem Integration Points
+## Runtime ownership
 
-`pc_compat_audio_backend.lib` (linked with `ole32.lib`) backs the audio compatibility DLLs:
+AcpHal exports `PcCompatAudioGetSharedHost` and stays loaded after publishing the provider or starting an output session. The last disconnect or PCM stream destruction stops and joins the output worker outside DLL teardown. SHAPE memory accesses resolve through the pinned AcpHal heap.
 
-1. **`AcpHal.dll` (`acphal/`)**:
-   - The production APU heap is owned by `ApuHeapManager` in AcpHal. Register its live mappings with `AcpShapeBackend::RegisterExternalMapping`; the backend's owned allocations are for standalone contexts, not a second SDK heap budget.
-   - Route `AcpHalAllocateShapeContexts` (350 contexts) and `ScarlettAcpHal::SubmitCommand` (opcodes `2`, `5`, `7`, `0x12`) into `AcpShapeBackend::SubmitScarlettCommand`, triggering `ProcessShapeContext` when XMA/PCM buffers become valid.
-2. **`xapu.dll` (`xapu/`)**:
-   - Replace the zero-fill stub in `XAPU_CMD_DECODE_PACKET` with `XApuQueueBackend`, keeping the exact `0x104000` shared memory layout (`[base + slot*0x280]` input -> `[base + 0x14000 + slot*0x1E00]` decoded float32 output) and 64-byte `XAPU_RESULT` ring.
-3. **`chad.dll` (`chad/`)**:
-   - Replace the zero-fill stub in `XDspSubmitCommand` with `ChadXdspBackend` (30+ streams, 393,216 B memory region, real overlap-add convolution/gain DSP, exact 16-byte `XDspStreamStatus` completion with release fence).
-4. **Bink2 / Direct PC Playback**:
-   - Use `AudioBackendHost::InitializeWithWasapi` (shared-mode 48 kHz float32 event-driven WASAPI with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` + automatic headless fallback) and `CreateDirectPcmStream(..., MixBusId::BinkVideo)` to feed decoded Bink2 audio frames directly into the master mix bus.
+CHAD and XAPU write decoded buffers through their exported interfaces. They can run before AcpHal loads and bind to its provider when available. `PC_COMPAT_AUDIO_TAP_OFFLOAD=1` enables optional diagnostic playback for offload taps. The title owns final playback by default.
 
 ## Build & Offline Test
 
@@ -64,5 +56,5 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 Optional flags:
-- `-SkipTests` — Build `build\pc_compat_audio_backend.lib` and `build\audio_backend_test.exe` without running tests.
+- `-SkipTests` builds the two libraries.
 - `-VcVars "C:\path\to\vcvars64.bat"` — Specify an explicit MSVC environment batch script.

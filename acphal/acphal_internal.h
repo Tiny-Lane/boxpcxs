@@ -1,7 +1,7 @@
 #pragma once
 
 #include "acphal_abi.h"
-#include "audio_trace.h"
+#include "../common/audio_rt_common.h"
 #include "pc_compat_audio/audio_backend.h"
 
 #include <array>
@@ -77,21 +77,17 @@ public:
     void TapDecodedInt16IfEnabled(uint32_t voiceIdx, const int16_t* pcm, uint32_t frameCount,
                                   uint32_t sampleRate, uint32_t channels);
     void ReleaseTapVoice(uint32_t voiceIdx);
-    HRESULT RegisterApuMapping(void* virtualBase, APU_ADDRESS apuBase, UINT32 sizeInBytes, UINT32 flags);
-    void UnregisterApuMapping(void* virtualBase);
     audio::AudioStatus EnsureBackendShapeContexts();
-    void OnSessionConnected();
+    HRESULT OnSessionConnected();
     void OnSessionDisconnected();
-    void ShutdownOnDllDetach() noexcept;
 
 private:
-    AudioHostController() : sharedHost_(true) {}
+    AudioHostController() = default;
     ~AudioHostController() = default;
 
     std::mutex mutex_;
     audio::ProcessSharedAudioHost sharedHost_;
     std::atomic<audio::AcpShapeBackend*> cachedAcpShape_{nullptr};
-    uint32_t activeSessions_ = 0u;
     std::atomic<bool> tapOffloadEnabled_{false};
     std::atomic<uint32_t> tapStreamCount_{0u};
     std::unordered_map<uint32_t, audio::PcmStreamHandle> tapStreams_;

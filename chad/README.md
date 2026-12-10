@@ -44,17 +44,14 @@ coefficients. Invalid pointers, short output ranges, unsupported IR layouts,
 and non-null convolution multipliers fail without publishing a completion ID.
 An all-zero IR remains a valid zero convolution filter. There is no 2048-tap truncation. Per-partition envelope gains and per-frame begin/end scale ramps are supported. The hardware frequency packing and legacy title IR representation still need differential validation.
 
-CPU DSP writes to the caller's output buffer. Shared playback would require
-a cross-DLL interface with a single audio host for registering a PCM stream,
-submitting interleaved frames, and releasing the stream. The static library's
-`AttachMixBus` takes an in-process C++ object pointer. The XDSP exports
-provide no way to obtain a shared host endpoint or identify which XDSP
-buffers represent the final mix.
+CPU DSP writes to the caller's output buffer. CHAD binds to the shared AcpHal
+provider for telemetry when it becomes available. `PC_COMPAT_AUDIO_TAP_OFFLOAD=1`
+enables optional diagnostic playback.
 
 ## Build and test
 
 The build links the existing
-`..\audio_backend\build\pc_compat_audio_backend.lib` incrementally with Ninja
+`..\audio_backend\build\pc_compat_audio_ops.lib` incrementally with Ninja
 and writes build outputs inside `build\`.
 
 ```powershell

@@ -153,8 +153,6 @@ HRESULT ApuHeapManager::Free(void* virtualAddress, bool shapeContext)
     if (aIt != apuSorted_.end() && aIt->apuStart == rec.apuStart) {
         apuSorted_.erase(aIt);
     }
-    AudioHostController::Instance().UnregisterApuMapping(virtualAddress);
-
     auto& seg = segments_[rec.segmentIndex];
     ReturnRangeToSegmentLocked(seg, rec.offsetInSegment, rec.size);
     --seg.allocationCount;
@@ -272,10 +270,6 @@ const AllocRecord* ApuHeapManager::PinnedRanges::Find(APU_ADDRESS address, UINT3
 void ApuHeapManager::Shutdown() noexcept
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    auto& hostCtrl = AudioHostController::Instance();
-    for (const AllocRecord& rec : virtSorted_) {
-        hostCtrl.UnregisterApuMapping(reinterpret_cast<void*>(rec.virtStart));
-    }
     virtSorted_.clear();
     apuSorted_.clear();
     for (HeapSegment& seg : segments_) {
@@ -446,9 +440,6 @@ HRESULT ApuHeapManager::TryAllocFromSegmentLocked(size_t segIndex,
 
         void* const ptr = reinterpret_cast<void*>(alignedVirt);
         std::memset(ptr, 0, sizeInBytes);
-        const UINT32 regFlags = (seg.pool == PoolKind::NonCached) ? APU_ALLOC_NONCACHED : APU_ALLOC_CACHED;
-        const HRESULT registered = AudioHostController::Instance().RegisterApuMapping(ptr, apuAddr, sizeInBytes, regFlags);
-        if (FAILED(registered)) return registered;
 
         const size_t tailOffset = allocOffset + sizeInBytes;
         const size_t tailSize = (range.offset + range.size) - tailOffset;

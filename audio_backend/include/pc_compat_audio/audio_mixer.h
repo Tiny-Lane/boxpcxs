@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio_dsp.h"
 #include "audio_ring_buffer.h"
 #include "audio_types.h"
 
@@ -32,10 +33,7 @@ struct VoiceParams {
 };
 
 namespace dsp {
-float Hermite4(float y0, float y1, float y2, float y3, float t) noexcept;
 float SoftLimit(float x) noexcept;
-float Sanitize(float v) noexcept;
-float FlushDenormal(float v) noexcept;
 void  DownmixFrameToStereo(const float* inChannels, uint32_t channelCount, float& outL, float& outR) noexcept;
 void  ComputeConstantPowerPan(float pan, float& outGainL, float& outGainR) noexcept;
 } // namespace dsp

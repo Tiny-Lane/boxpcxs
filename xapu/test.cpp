@@ -61,9 +61,9 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     CHECK(shared.resultReadyEvent == nullptr);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"0")); // Mode is latched at Connect.
     auto* base = static_cast<uint8_t*>(shared.baseAddress);
-    auto* packetSlot = base + 2u * kXApuInputSlotStride;
-    auto* outputSlot = base + kXApuOutputRegionOffset;
-    constexpr size_t slotBytes = kXApuOutputSlotStride;
+    auto* packetSlot = base + 2u * XAPU_INPUT_SLOT_STRIDE;
+    auto* outputSlot = base + XAPU_OUTPUT_REGION_OFFSET;
+    constexpr size_t slotBytes = XAPU_OUTPUT_SLOT_STRIDE;
 
     uint32_t expectedTotalCmds = 0u;
     const auto submit = [&](const void* command, uint32_t opcode, HRESULT status) {
@@ -118,7 +118,7 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
         }
         std::vector<uint8_t> packet;
         CHECK(Succeeded(EncodeTestOpusCelt20msPacket(pcm.data(), channels, packet)));
-        CHECK(!packet.empty() && packet.size() <= kXApuInputSlotStride);
+        CHECK(!packet.empty() && packet.size() <= XAPU_INPUT_SLOT_STRIDE);
         return packet;
     };
     const auto packet0 = encode(2u, 0u);
@@ -133,7 +133,7 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     decode.frameSamples = frames;
     decode.inputPtr = packetSlot;
     decode.outputPtr = outputSlot;
-    decode.outputBytes = kXApuOutputSlotStride;
+    decode.outputBytes = XAPU_OUTPUT_SLOT_STRIDE;
     const auto putPacket = [&](const std::vector<uint8_t>& packet) {
         std::memcpy(packetSlot, packet.data(), packet.size());
         decode.inputBytes = static_cast<uint32_t>(packet.size());
@@ -178,7 +178,7 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     invalid.inputBytes = 0u;
     silence(invalid, E_INVALIDARG);
     invalid.inputBytes = 2u;
-    invalid.inputPtr = packetSlot + kXApuInputSlotStride - 1u;
+    invalid.inputPtr = packetSlot + XAPU_INPUT_SLOT_STRIDE - 1u;
     silence(invalid, E_INVALIDARG);
     invalid.inputPtr = outputSlot;
     silence(invalid, E_INVALIDARG);
@@ -261,7 +261,7 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     auto* otherBase = static_cast<uint8_t*>(otherShared.baseAddress);
     auto otherDecode = decode;
     otherDecode.inputPtr = otherBase;
-    otherDecode.outputPtr = otherBase + kXApuOutputRegionOffset;
+    otherDecode.outputPtr = otherBase + XAPU_OUTPUT_REGION_OFFSET;
     std::memcpy(otherBase, packet0.data(), packet0.size());
     uint32_t otherTotal = 0u;
     CHECK(enqueue(otherSession, &otherDecode, &otherTotal) == S_OK && otherTotal == 1u && count(session, nullptr) == 0u);
@@ -322,7 +322,7 @@ void testDefaultOnAndDisableToggle(PFN_XApuConnect connect, PFN_XApuDisconnect d
     CHECK(connect(nullptr, &shared, &session) == S_OK && session && shared.baseAddress);
     auto* base = static_cast<uint8_t*>(shared.baseAddress);
     auto* inputSlot = base;
-    auto* outputSlot = base + kXApuOutputRegionOffset;
+    auto* outputSlot = base + XAPU_OUTPUT_REGION_OFFSET;
 
     std::array<uint8_t, 0x38> openCmd{};
     const XAPU_COMMAND_HEADER openHdr{XAPU_CMD_OPEN_STREAM, voice, 0u};
@@ -349,7 +349,7 @@ void testDefaultOnAndDisableToggle(PFN_XApuConnect connect, PFN_XApuDisconnect d
     dec.frameSamples = frames;
     dec.inputBytes = static_cast<uint32_t>(packet.size());
     dec.inputPtr = inputSlot;
-    dec.outputBytes = kXApuOutputSlotStride;
+    dec.outputBytes = XAPU_OUTPUT_SLOT_STRIDE;
     dec.outputPtr = outputSlot;
     CHECK(enqueue(session, &dec, nullptr) == S_OK);
     CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
@@ -375,13 +375,13 @@ void testDefaultOnAndDisableToggle(PFN_XApuConnect connect, PFN_XApuDisconnect d
     CHECK(connect(nullptr, &shared, &session) == S_OK && session && shared.baseAddress);
     base = static_cast<uint8_t*>(shared.baseAddress);
     std::memset(base, 0, 120u);
-    std::memset(base + kXApuOutputRegionOffset, 0x5Au, kXApuOutputSlotStride);
+    std::memset(base + XAPU_OUTPUT_REGION_OFFSET, 0x5Au, XAPU_OUTPUT_SLOT_STRIDE);
     dec.inputPtr = base;
     dec.inputBytes = 120u;
-    dec.outputPtr = base + kXApuOutputRegionOffset;
+    dec.outputPtr = base + XAPU_OUTPUT_REGION_OFFSET;
     CHECK(enqueue(session, &dec, nullptr) == S_OK && WaitReadyCount(count, session, nullptr, 1u) == 1u);
     CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
-    CHECK(std::all_of(base + kXApuOutputRegionOffset, base + kXApuOutputRegionOffset + kXApuOutputSlotStride,
+    CHECK(std::all_of(base + XAPU_OUTPUT_REGION_OFFSET, base + XAPU_OUTPUT_REGION_OFFSET + XAPU_OUTPUT_SLOT_STRIDE,
                       [](uint8_t b) { return b == 0u; }));
     CHECK(disconnect(session) == S_OK);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
@@ -400,7 +400,7 @@ void testMultiRateFrameSizesAndStreamParam(PFN_XApuConnect connect, PFN_XApuDisc
     CHECK(connect(&cfg, &shared, &session) == S_OK && session && shared.baseAddress);
     auto* base = static_cast<uint8_t*>(shared.baseAddress);
     auto* inputSlot = base;
-    auto* outputSlot = base + kXApuOutputRegionOffset;
+    auto* outputSlot = base + XAPU_OUTPUT_REGION_OFFSET;
 
     constexpr uint32_t voice = 9u;
     constexpr uint32_t channels = 2u;
@@ -425,7 +425,7 @@ void testMultiRateFrameSizesAndStreamParam(PFN_XApuConnect connect, PFN_XApuDisc
 
     const auto runCase = [&](float rate, uint32_t frameSamples, const std::vector<uint8_t>& pkt,
                              uint32_t streamParam, bool requireNonZeroEnergy) {
-        CHECK(pkt.size() <= kXApuInputSlotStride);
+        CHECK(pkt.size() <= XAPU_INPUT_SLOT_STRIDE);
         std::memcpy(inputSlot, pkt.data(), pkt.size());
         const uint32_t outBytes = frameSamples * channels * static_cast<uint32_t>(sizeof(float));
         const uint32_t expectedFrames = (frameSamples > streamParam) ? (frameSamples - streamParam) : 0u;
@@ -508,7 +508,7 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
     CHECK(connect(nullptr, &shared, &session) == S_OK && session && shared.baseAddress);
     auto* const base = static_cast<uint8_t*>(shared.baseAddress);
     auto* const inputSlot = base;
-    auto* const outputSlot = base + kXApuOutputRegionOffset;
+    auto* const outputSlot = base + XAPU_OUTPUT_REGION_OFFSET;
 
     constexpr uint32_t voice = 11u;
     constexpr uint32_t channels = 2u;
@@ -544,7 +544,7 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
     CHECK(Succeeded(ref.DecodeFloat(pkt1.data(), pkt1.size(), ref1.data(), frames, refDec)) && refDec == frames);
 
     std::memcpy(inputSlot, pkt0.data(), pkt0.size());
-    std::memset(outputSlot, 0x5Au, kXApuOutputSlotStride);
+    std::memset(outputSlot, 0x5Au, XAPU_OUTPUT_SLOT_STRIDE);
     XAPU_DECODE_COMMAND dec{};
     dec.opcode = XAPU_CMD_DECODE_PACKET;
     dec.voiceIndex = voice;
@@ -553,7 +553,7 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
     dec.frameSamples = frames;
     dec.inputBytes = static_cast<uint32_t>(pkt0.size());
     dec.inputPtr = inputSlot;
-    dec.outputBytes = kXApuOutputSlotStride;
+    dec.outputBytes = XAPU_OUTPUT_SLOT_STRIDE;
     dec.outputPtr = outputSlot;
     CHECK(enqueue(session, &dec, nullptr) == S_OK);
     CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
@@ -565,7 +565,7 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
     for (size_t i = 0u; i < got.size(); ++i) {
         CHECK(std::abs(got[i] - ref0[i + static_cast<size_t>(kPreSkip) * channels]) < 1.e-6f);
     }
-    CHECK(std::all_of(outputSlot + kEmitBytes312, outputSlot + kXApuOutputSlotStride,
+    CHECK(std::all_of(outputSlot + kEmitBytes312, outputSlot + XAPU_OUTPUT_SLOT_STRIDE,
                       [](uint8_t b) { return b == 0u; }));
 
     // 2. Multi-packet pre-skip (1200 frames = skip entire pkt0 (960) + first 240 of pkt1).
@@ -574,10 +574,10 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
     dec.streamParam = 1200u;
     std::memcpy(inputSlot, pkt0.data(), pkt0.size());
     dec.inputBytes = static_cast<uint32_t>(pkt0.size());
-    std::memset(outputSlot, 0x5Au, kXApuOutputSlotStride);
+    std::memset(outputSlot, 0x5Au, XAPU_OUTPUT_SLOT_STRIDE);
     CHECK(enqueue(session, &dec, nullptr) == S_OK);
     CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK && res.outputBytes == 0u);
-    CHECK(std::all_of(outputSlot, outputSlot + kXApuOutputSlotStride, [](uint8_t b) { return b == 0u; }));
+    CHECK(std::all_of(outputSlot, outputSlot + XAPU_OUTPUT_SLOT_STRIDE, [](uint8_t b) { return b == 0u; }));
 
     dec.streamParam = 0u;
     std::memcpy(inputSlot, pkt1.data(), pkt1.size());
@@ -669,28 +669,30 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
                 prioAfterXapu, prioAfterAcp, prioAfterChad);
 }
 
-void testCrossDllSharedHost(const std::filesystem::path& xapuDir,
+void testCrossDllSharedHost(const std::filesystem::path& xapuPath, HMODULE xapu,
                             PFN_XApuConnect connect, PFN_XApuDisconnect disconnect,
                             PFN_XApuEnqueueCommand enqueue, PFN_XApuDequeueResult dequeue) {
     namespace audio = pc_compat::audio;
-    const auto acpHalPath = xapuDir.parent_path().parent_path() / L"acphal" / L"build" / L"AcpHal.dll";
+    CHECK(GetModuleHandleW(L"AcpHal.dll") == nullptr);
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_OUTPUT", L"auto"));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_TAP_OFFLOAD", nullptr));
+
+    XAPU_CONNECT_CONFIG cfg{1u, 256u, 2u, XAPU_DEFAULT_SHARED_MEM_BYTES, 0u, 1u};
+    XAPU_SHARED_MEMORY mem{};
+    XAPU_HANDLE session = nullptr;
+    CHECK(connect(&cfg, &mem, &session) == S_OK);
+    const auto acpHalPath = xapuPath.parent_path().parent_path().parent_path() / L"acphal" / L"build" / L"AcpHal.dll";
     const HMODULE acpHal = LoadLibraryW(acpHalPath.c_str());
     CHECK(acpHal != nullptr);
     const auto getShared = load<audio::PFN_PcCompatAudioGetSharedHost>(acpHal, "PcCompatAudioGetSharedHost");
     const audio::PcCompatAudioSharedHostV1* shared = getShared(audio::kPcCompatAudioSharedHostAbiVersion);
     CHECK(shared != nullptr && shared->GetTelemetrySnapshot != nullptr);
 
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_OUTPUT", L"auto"));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_TAP_OFFLOAD", nullptr));
-
     audio::PcCompatAudioTelemetrySnapshot before{};
     CHECK(shared->GetTelemetrySnapshot(&before) == 0);
-
-    XAPU_CONNECT_CONFIG cfg{1u, 256u, 2u, 0x104000u, 0u, 1u};
-    XAPU_SHARED_MEMORY mem{};
-    XAPU_HANDLE session = nullptr;
-    CHECK(connect(&cfg, &mem, &session) == S_OK);
+    CHECK(FreeLibrary(acpHal));
+    CHECK(GetModuleHandleW(L"AcpHal.dll") == acpHal);
     auto* const bytes = static_cast<uint8_t*>(mem.baseAddress);
 
     alignas(8) uint8_t openBuf[0x38]{};
@@ -720,6 +722,9 @@ void testCrossDllSharedHost(const std::filesystem::path& xapuDir,
     cmd.outputBytes = 960u * sizeof(float);
     cmd.outputPtr = bytes + 0x14000u;
     CHECK(enqueue(session, &cmd, nullptr) == S_OK);
+    // Drop the caller's only XAPU reference while the four worker lanes still exist.
+    CHECK(FreeLibrary(xapu));
+    CHECK(GetModuleHandleW(L"xapu.dll") == xapu);
     CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
 
     audio::PcCompatAudioTelemetrySnapshot after{};
@@ -729,9 +734,9 @@ void testCrossDllSharedHost(const std::filesystem::path& xapuDir,
     CHECK(after.wasapiActivated == 0u); // Opus memory offload must NOT double-play via WASAPI
 
     CHECK(disconnect(session) == S_OK);
+    CHECK(LoadLibraryW(xapuPath.c_str()) == xapu); // Reacquire main's test reference.
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_OUTPUT", nullptr));
-    CHECK(FreeLibrary(acpHal));
-    std::puts("PASS: cross-DLL xapu.dll -> AcpHal.dll PcCompatAudioGetSharedHost unified telemetry verified (zero double-play)");
+    std::puts("PASS: late-bound AcpHal telemetry, no double-play, and continued async XApu use after FreeLibrary");
 }
 
 void testAsyncBatchOrderingAndSlotReuse(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect,
@@ -791,8 +796,8 @@ void testAsyncBatchOrderingAndSlotReuse(PFN_XApuConnect connect, PFN_XApuDisconn
     for (uint32_t round = 0u; round < kRounds; ++round) {
         for (uint32_t v = 0u; v < kVoices; ++v) {
             const uint32_t slot = round * kVoices + v;
-            auto* inSlot = base + static_cast<size_t>(slot) * kXApuInputSlotStride;
-            auto* outSlot = base + kXApuOutputRegionOffset + static_cast<size_t>(slot) * kXApuOutputSlotStride;
+            auto* inSlot = base + static_cast<size_t>(slot) * XAPU_INPUT_SLOT_STRIDE;
+            auto* outSlot = base + XAPU_OUTPUT_REGION_OFFSET + static_cast<size_t>(slot) * XAPU_OUTPUT_SLOT_STRIDE;
             std::memcpy(inSlot, packets[v][round].data(), packets[v][round].size());
             XAPU_DECODE_COMMAND cmd{};
             cmd.opcode = XAPU_CMD_DECODE_PACKET;
@@ -802,7 +807,7 @@ void testAsyncBatchOrderingAndSlotReuse(PFN_XApuConnect connect, PFN_XApuDisconn
             cmd.frameSamples = kFrames;
             cmd.inputBytes = static_cast<uint32_t>(packets[v][round].size());
             cmd.inputPtr = inSlot;
-            cmd.outputBytes = kXApuOutputSlotStride;
+            cmd.outputBytes = XAPU_OUTPUT_SLOT_STRIDE;
             cmd.outputPtr = outSlot;
             CHECK(enqueue(session, &cmd, nullptr) == S_OK);
         }
@@ -820,11 +825,11 @@ void testAsyncBatchOrderingAndSlotReuse(PFN_XApuConnect connect, PFN_XApuDisconn
         CHECK(round == nextRound[v]++);
         if (slot != i) ++reordered;
         CHECK(unordered || slot == i);
-        auto* outSlot = base + kXApuOutputRegionOffset + static_cast<size_t>(slot) * kXApuOutputSlotStride;
+        auto* outSlot = base + XAPU_OUTPUT_REGION_OFFSET + static_cast<size_t>(slot) * XAPU_OUTPUT_SLOT_STRIDE;
         CHECK(r.opcode == XAPU_CMD_DECODE_PACKET && r.voiceIndex == v * 2u &&
-              r.errorCode == S_OK && r.outputPtr == outSlot && r.outputBytes == kXApuOutputSlotStride);
+              r.errorCode == S_OK && r.outputPtr == outSlot && r.outputBytes == XAPU_OUTPUT_SLOT_STRIDE);
         std::vector<float> got(static_cast<size_t>(kFrames) * kChannels);
-        std::memcpy(got.data(), outSlot, kXApuOutputSlotStride);
+        std::memcpy(got.data(), outSlot, XAPU_OUTPUT_SLOT_STRIDE);
         for (size_t sample = 0u; sample < got.size(); ++sample) {
             CHECK(std::abs(got[sample] - expectedPcm[v][round][sample]) < 1.e-6f);
         }
@@ -832,7 +837,7 @@ void testAsyncBatchOrderingAndSlotReuse(PFN_XApuConnect connect, PFN_XApuDisconn
     CHECK(count(session, nullptr) == 0u);
 
     // 2. Back-to-back same-output-slot reuse + interleaved voice RESET mid-flight.
-    auto* sharedOut0 = base + kXApuOutputRegionOffset;
+    auto* sharedOut0 = base + XAPU_OUTPUT_REGION_OFFSET;
     auto* in0 = base;
     std::memcpy(in0, packets[0][0].data(), packets[0][0].size());
     XAPU_DECODE_COMMAND reuseCmd{};
@@ -842,7 +847,7 @@ void testAsyncBatchOrderingAndSlotReuse(PFN_XApuConnect connect, PFN_XApuDisconn
     reuseCmd.frameSamples = kFrames;
     reuseCmd.inputBytes = static_cast<uint32_t>(packets[0][0].size());
     reuseCmd.inputPtr = in0;
-    reuseCmd.outputBytes = kXApuOutputSlotStride;
+    reuseCmd.outputBytes = XAPU_OUTPUT_SLOT_STRIDE;
     reuseCmd.outputPtr = sharedOut0;
     XAPU_COMMAND_HEADER reset0{XAPU_CMD_RESET_STREAM, 0u, 0u};
     reset0.sequence = 1u;
@@ -858,7 +863,7 @@ void testAsyncBatchOrderingAndSlotReuse(PFN_XApuConnect connect, PFN_XApuDisconn
         CHECK(WaitDequeue(dequeue, session, &r) == S_OK && r.errorCode == S_OK && r.sequence == f);
     }
     std::vector<float> afterReset(static_cast<size_t>(kFrames) * kChannels);
-    std::memcpy(afterReset.data(), sharedOut0, kXApuOutputSlotStride);
+    std::memcpy(afterReset.data(), sharedOut0, XAPU_OUTPUT_SLOT_STRIDE);
     for (size_t i = 0u; i < afterReset.size(); ++i) {
         CHECK(std::abs(afterReset[i] - expectedPcm[0][0][i]) < 1.e-6f);
     }
@@ -1220,8 +1225,8 @@ int main() {
     }
     testDefaultOnAndDisableToggle(connect, disconnect, enqueue, count, dequeue);
     testMultiRateFrameSizesAndStreamParam(connect, disconnect, enqueue, count, dequeue);
+    testCrossDllSharedHost(path, dll, connect, disconnect, enqueue, dequeue);
     testStreamParamPreSkipAndMmcssNoDemote(path.parent_path(), connect, disconnect, enqueue, dequeue);
-    testCrossDllSharedHost(path.parent_path(), connect, disconnect, enqueue, dequeue);
     testAsyncBatchOrderingAndSlotReuse(connect, disconnect, enqueue, count, dequeue, false);
     testAsyncBatchOrderingAndSlotReuse(connect, disconnect, enqueue, count, dequeue, true);
 

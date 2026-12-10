@@ -1,6 +1,5 @@
 #pragma once
 
-#include "audio_mixer.h"
 #include "audio_types.h"
 
 #include <array>
@@ -45,7 +44,6 @@ public:
     ChadXdspBackend(const ChadXdspBackend&) = delete;
     ChadXdspBackend& operator=(const ChadXdspBackend&) = delete;
 
-    void AttachMixBus(AudioMixBus* mixBus, bool tapOutputToBus = false) noexcept;
 
     AudioStatus Connect(
         void*    memoryBuffer,
@@ -61,7 +59,6 @@ public:
         const XDspActivateConfig* config,
         XDspStreamStatus**        outStatusBlock,
         XDspStreamId&             outStreamId,
-        const VoiceParams&        busVoiceParams = VoiceParams{1.0f, 0.0f, 1.0f, false, MixBusId::Xdsp, ResampleQuality::Hermite4},
         bool enableEnvelope = false);
 
     AudioStatus SubmitCommand(
@@ -136,7 +133,6 @@ private:
         std::vector<uint8_t> partitionHistoryActive;
         std::vector<size_t> nonzeroPartitions;
 
-        PcmStreamHandle busStream = kInvalidPcmStreamHandle;
         std::array<CommandRecord, kXDspCommandRingCapacity> ring{};
     };
 
@@ -172,8 +168,6 @@ private:
     std::vector<std::shared_ptr<StreamSlot>> ownedStreams_;
     std::unordered_map<XDspStreamId, std::shared_ptr<StreamSlot>> activeStreams_;
 
-    AudioMixBus* mixBus_         = nullptr;
-    bool         tapOutputToBus_ = false;
 };
 
 } // namespace pc_compat::audio

@@ -7,6 +7,14 @@
 
 namespace pc_compat {
 
+[[nodiscard]] inline bool PinModuleContainingAddress(const void* address) noexcept
+{
+    HMODULE pinned = nullptr;
+    return ::GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(address), &pinned) != FALSE;
+}
+
 // Loads a System32 module by suffix (including the leading backslash and the
 // null terminator) via LOAD_LIBRARY_SEARCH_SYSTEM32 and pins it so it cannot
 // be unloaded. Dynamic loading only; no static import is introduced.

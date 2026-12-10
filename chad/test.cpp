@@ -623,6 +623,12 @@ std::wstring BuildSiblingDllPath(const wchar_t* dllFileName)
 bool TestCrossDllSharedHostAndMultiBlockFft(const ChadApi& api)
 {
     namespace audio = pc_compat::audio;
+    CHECK(GetModuleHandleW(L"AcpHal.dll") == nullptr);
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_OUTPUT", L"auto"));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_TAP_OFFLOAD", nullptr));
+    HANDLE session = nullptr;
+    CHECK(api.connect(nullptr, 0u, 8u, 128u, 1u, &session) == S_OK);
     const std::wstring acpHalPath = BuildSiblingDllPath(L"..\\..\\acphal\\build\\AcpHal.dll");
     const HMODULE acpHal = LoadLibraryW(acpHalPath.c_str());
     CHECK(acpHal != nullptr);
@@ -632,15 +638,11 @@ bool TestCrossDllSharedHostAndMultiBlockFft(const ChadApi& api)
     const audio::PcCompatAudioSharedHostV1* shared = getShared(audio::kPcCompatAudioSharedHostAbiVersion);
     CHECK(shared != nullptr && shared->GetTelemetrySnapshot != nullptr);
 
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_OUTPUT", L"auto"));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_TAP_OFFLOAD", nullptr));
-
     audio::PcCompatAudioTelemetrySnapshot before{};
     CHECK(shared->GetTelemetrySnapshot(&before) == 0);
+    CHECK(FreeLibrary(acpHal));
+    CHECK(GetModuleHandleW(L"AcpHal.dll") == acpHal);
 
-    HANDLE session = nullptr;
-    CHECK(api.connect(nullptr, 0u, 8u, 128u, 1u, &session) == S_OK);
     std::vector<float> longIr(145408u, 0.0f);
     longIr[0] = 0.5f;
     longIr[1024] = 0.25f;
@@ -674,8 +676,7 @@ bool TestCrossDllSharedHostAndMultiBlockFft(const ChadApi& api)
     CHECK(api.deactivate(stream) == S_OK);
     CHECK(api.disconnect(session) == S_OK);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_OUTPUT", nullptr));
-    CHECK(FreeLibrary(acpHal));
-    std::puts("PASS: cross-DLL chad.dll -> AcpHal.dll unified telemetry + 2048-tap multi-block FFT overlap-add verified");
+    std::puts("PASS: late-bound AcpHal telemetry remains live after FreeLibrary and multi-block FFT overlap-add");
     return true;
 }
 

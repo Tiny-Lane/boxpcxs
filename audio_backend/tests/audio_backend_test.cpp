@@ -453,7 +453,7 @@ void TestAudioMixBusAndOfflineSink() {
 }
 
 void TestAcpShapeBackend() {
-    std::printf("--- Test 4: AcpShapeBackend (APU VA<->APU mapping, 350 SHAPE contexts, Scarlett cmds & DSP) ---\n");
+    std::printf("--- Test 4: AcpShapeBackend (APU VA<->APU mapping, 350 SHAPE contexts and DSP) ---\n");
     AcpShapeBackend acp;
     AudioMixBus bus(48000u);
     OfflineCaptureSink sink(48000u);
@@ -494,25 +494,6 @@ void TestAcpShapeBackend() {
     EXPECT((reinterpret_cast<uintptr_t>(acp.GetXmaContext(0u)) % 64u) == 0u);
 
     EXPECT(Succeeded(acp.Connect(4096u, 4096u)));
-    const uint32_t startupWord = 0xC0u;
-    EXPECT(Succeeded(acp.SubmitScarlettCommand(2u, 0xF0F0F0F0u, 0xFFFFFFFFu, &startupWord, 0u)));
-
-    AcpMessage msg{};
-    EXPECT(Succeeded(acp.PopMessage(msg)));
-    EXPECT(msg.type == AcpMsgCommandCompleted);
-    EXPECT(msg.commandCompleted.commandId == 0xF0F0F0F0u);
-    EXPECT(msg.commandCompleted.flowgraphId == 0xC0u);
-
-    const uint32_t voiceIdx = 12u;
-    EXPECT(Succeeded(acp.SubmitScarlettCommand(5u, 0xF6F6F6F6u, 0u, &voiceIdx, 0u)));
-    if (auto* xma12 = acp.GetXmaContext(voiceIdx)) {
-        xma12->outputBufferBytes = 4096u;
-    }
-    const ScarlettXmaConsumePayload consume{voiceIdx, 4u};
-    EXPECT(Succeeded(acp.SubmitScarlettCommand(0x12u, 0xF1F1F1F1u, 0u, &consume, 0u)));
-    EXPECT(acp.GetXmaContext(voiceIdx)->outputBufferReadOffsetBytes == 1024u);
-    EXPECT(Succeeded(acp.SubmitScarlettCommand(7u, voiceIdx + 1u, 0u, &voiceIdx, 0u)));
-
     std::memset(bufA, 0x5Au, 1024u);
     std::memset(bufB, 0x00u, 1024u);
     AcpDmaCommandData dmaCmd{apuA, apuB, 1024u, 0u};
@@ -601,7 +582,6 @@ void TestAcpShapeBackend() {
     EXPECT(std::fabs(static_cast<const float*>(bufA)[60] - 0.50f) < 0.02f);
 
     const AcpShapeStats stats = acp.GetStats();
-    EXPECT(stats.startupConfigWord == 0xC0u);
     EXPECT(stats.dmaBytesTransferred >= 1024u);
     EXPECT(stats.pcmFramesProcessed >= 1024u);
     EXPECT(stats.xmaFramesDecoded >= 448u);
@@ -616,102 +596,9 @@ void TestAcpShapeBackend() {
     ++gPassed;
 }
 
-void TestXApuQueueBackend() {
-    std::printf("--- Test 5: XApuQueueBackend (0x104000 shared mem + real Opus decode + result ring) ---\n");
-    XApuQueueBackend xapu;
-    AudioMixBus bus(48000u);
-    OfflineCaptureSink sink(48000u);
-    xapu.AttachMixBus(&bus, true);
-
-    XApuConnectConfig cfg{};
-    XApuSharedMemory shm{};
-    EXPECT(Succeeded(xapu.Connect(&cfg, &shm)));
-    EXPECT(shm.baseAddress != nullptr);
-    EXPECT(shm.sizeBytes == kXApuDefaultSharedMemBytes);
-
-    EXPECT(Succeeded(xapu.OpenStream(3u, 2u, 0x11u)));
-    EXPECT(xapu.GetResultCount() == 1u);
-    XApuResult openRes{};
-    EXPECT(Succeeded(xapu.DequeueResult(openRes)));
-    EXPECT(openRes.opcode == XApuCmdOpenStream && openRes.voiceIndex == 3u && openRes.status == 0);
-
-    auto* shmBase = static_cast<uint8_t*>(shm.baseAddress);
-    uint8_t* slotInPtr  = shmBase + 3u * kXApuInputSlotStride;
-    float*   slotOutPtr = reinterpret_cast<float*>(shmBase + kXApuOutputRegionOffset + 3u * kXApuOutputSlotStride);
-
-    double totalOutSq = 0.0;
-    for (uint32_t f = 0u; f < 4u; ++f) {
-        std::vector<float> sine;
-        const double phase = kTwoPi * 440.0 * static_cast<double>(f * 960u) / 48000.0;
-        GenerateSineInterleaved(sine, 960u, 2u, 48000u, 440.0, 0.6f, phase);
-        std::vector<uint8_t> pkt;
-        EXPECT(Succeeded(EncodeTestOpusCelt20msPacket(sine.data(), 2u, pkt)));
-        EXPECT(pkt.size() <= kXApuInputSlotStride);
-        std::memcpy(slotInPtr, pkt.data(), pkt.size());
-        std::memset(slotOutPtr, 0, kXApuOutputSlotStride);
-
-        XApuDecodeCommand decCmd{};
-        decCmd.opcode = XApuCmdDecodePacket;
-        decCmd.voiceIndex = 3u;
-        decCmd.frameSamples = 960u;
-        decCmd.inputBytes = static_cast<uint32_t>(pkt.size());
-        decCmd.inputPtr = slotInPtr;
-        decCmd.outputBytes = 2u * 0xF00u;
-        decCmd.outputPtr = slotOutPtr;
-
-        EXPECT(Succeeded(xapu.DecodePacket(decCmd, 0x22u)));
-        EXPECT(xapu.GetResultCount() == 1u);
-
-        XApuResult decRes{};
-        EXPECT(Succeeded(xapu.DequeueResult(decRes)));
-        EXPECT(decRes.opcode == XApuCmdDecodePacket);
-        EXPECT(decRes.voiceIndex == 3u);
-        EXPECT(decRes.status == 0);
-        EXPECT(decRes.outputBytes == 7680u);
-        EXPECT(decRes.outputPtr == slotOutPtr);
-
-        for (size_t i = 0; i < 960u * 2u; ++i) {
-            totalOutSq += static_cast<double>(slotOutPtr[i]) * static_cast<double>(slotOutPtr[i]);
-        }
-    }
-    EXPECT(totalOutSq > 100.0);
-
-    EXPECT(Succeeded(sink.PullFromBus(bus, 4u * 960u)));
-    const WaveformAnalysis w = sink.AnalyzeWaveform();
-    EXPECT(w.nanOrInfCount == 0u && w.outOfRangeCount == 0u);
-    EXPECT(w.rmsL > 0.20f && w.rmsR > 0.20f);
-    EXPECT(sink.MeasureFrequencyMagnitudeGoertzel(440.0f, 0u) > 0.30f);
-
-    std::memset(slotOutPtr, 0x7F, kXApuOutputSlotStride);
-    XApuDecodeCommand badCmd{};
-    badCmd.voiceIndex = 3u;
-    badCmd.frameSamples = 960u;
-    badCmd.inputBytes = 0u;
-    badCmd.inputPtr = slotInPtr;
-    badCmd.outputBytes = 7680u;
-    badCmd.outputPtr = slotOutPtr;
-    EXPECT(Succeeded(xapu.DecodePacket(badCmd)));
-    XApuResult badRes{};
-    EXPECT(Succeeded(xapu.DequeueResult(badRes)));
-    EXPECT(badRes.status != 0);
-    EXPECT(slotOutPtr[0] == 0.0f && slotOutPtr[100] == 0.0f);
-
-    EXPECT(Succeeded(xapu.ResetStream(3u)));
-    EXPECT(Succeeded(xapu.CloseStream(3u)));
-    EXPECT(xapu.GetResultCount() == 2u);
-    const XApuBackendStats st = xapu.GetStats();
-    EXPECT(st.packetsDecodedOk == 4u && st.packetsFailed == 1u && st.totalDecodedFrames == 3840u);
-    EXPECT(Succeeded(xapu.Disconnect()));
-    ++gPassed;
-}
-
 void TestChadXdspBackend() {
-    std::printf("--- Test 6: ChadXdspBackend (30 streams, limit enforcement, overlap-add conv + mix bus) ---\n");
+    std::printf("--- Test 6: ChadXdspBackend (30 streams, limit enforcement, overlap-add convolution) ---\n");
     ChadXdspBackend chad;
-    AudioMixBus bus(48000u);
-    OfflineCaptureSink sink(48000u);
-    chad.AttachMixBus(&bus, true);
-
     std::vector<uint8_t> dspMem(kXDspDefaultMemBytes, 0u);
     EXPECT(Succeeded(chad.Connect(dspMem.data(), static_cast<uint32_t>(dspMem.size()), 30u, 256u, 0u)));
 
@@ -746,12 +633,8 @@ void TestChadXdspBackend() {
     EXPECT(cmdId0 == 1u && statuses[0]->completedCommandId == 1u && statuses[0]->errorCode == 0u);
     EXPECT(cmdId1 == 1u && statuses[1]->completedCommandId == 1u && statuses[1]->errorCode == 0u);
 
-    EXPECT(Succeeded(sink.PullFromBus(bus, 1024u)));
-    const WaveformAnalysis mixW = sink.AnalyzeWaveform();
-    EXPECT(mixW.nanOrInfCount == 0u && mixW.outOfRangeCount == 0u);
-    EXPECT(mixW.rmsL > 0.25f && mixW.peakAbsL <= 0.985f);
-    EXPECT(sink.MeasureFrequencyMagnitudeGoertzel(440.0f, 0u) > 0.25f);
-    EXPECT(sink.MeasureFrequencyMagnitudeGoertzel(660.0f, 0u) > 0.25f);
+    EXPECT(out0 == s440);
+    EXPECT(out1 == s660);
 
     EXPECT(Succeeded(chad.Deactivate(ids[29])));
     EXPECT(statuses[29]->state == 0u);
@@ -855,8 +738,6 @@ void TestWasapiProbeAndHostIntegration() {
         AudioBackendHostConfig cfg{};
         cfg.outputSampleRate = 48000u;
         cfg.tapAcpShapeToMixBus = true;
-        cfg.tapXApuToMixBus = true;
-        cfg.tapChadXdspToMixBus = true;
         EXPECT(Succeeded(host.InitializeOffline(cfg)));
 
         const PcmStreamHandle bink = host.CreateDirectPcmStream(48000u, 2u, MixBusId::BinkVideo, 8192u, 0.30f);
@@ -865,39 +746,16 @@ void TestWasapiProbeAndHostIntegration() {
         GenerateSineInterleaved(binkSine, 1920u, 2u, 48000u, 330.0, 0.8f);
         EXPECT(host.MixBus().PushPcmStreamFloat(bink, binkSine.data(), 1920u) == 1920u);
 
-        XApuSharedMemory shm{};
-        EXPECT(Succeeded(host.XApu().Connect(nullptr, &shm)));
-        EXPECT(Succeeded(host.XApu().OpenStream(0u, 2u)));
-        auto* shmBase = static_cast<uint8_t*>(shm.baseAddress);
-        for (uint32_t f = 0u; f < 2u; ++f) {
-            std::vector<float> opusSine;
-            const double phase = kTwoPi * 550.0 * static_cast<double>(f * 960u) / 48000.0;
-            GenerateSineInterleaved(opusSine, 960u, 2u, 48000u, 550.0, 0.35f, phase);
-            std::vector<uint8_t> pkt;
-            EXPECT(Succeeded(EncodeTestOpusCelt20msPacket(opusSine.data(), 2u, pkt)));
-            std::memcpy(shmBase, pkt.data(), pkt.size());
-            XApuDecodeCommand dc{};
-            dc.voiceIndex = 0u;
-            dc.frameSamples = 960u;
-            dc.inputBytes = static_cast<uint32_t>(pkt.size());
-            dc.inputPtr = shmBase;
-            dc.outputBytes = 7680u;
-            dc.outputPtr = shmBase + kXApuOutputRegionOffset;
-            EXPECT(Succeeded(host.XApu().DecodePacket(dc)));
-        }
-
-        std::vector<uint8_t> chadMem(65536u, 0u);
-        EXPECT(Succeeded(host.ChadXdsp().Connect(chadMem.data(), static_cast<uint32_t>(chadMem.size()), 30u)));
-        XDspActivateConfig ac{};
-        ac.blockSize = 1920u;
-        ac.channels = 2u;
-        XDspStreamId sid = kInvalidXDspStreamId;
-        XDspStreamStatus* stPtr = nullptr;
-        EXPECT(Succeeded(host.ChadXdsp().Activate(&ac, &stPtr, sid)));
-        std::vector<float> chadIn, chadOut(1920u * 2u, 0.0f);
-        GenerateSineInterleaved(chadIn, 1920u, 2u, 48000u, 880.0, 0.25f);
-        XDspSubmitCommandDesc sc{1.0f, 0.0f, chadIn.data(), chadOut.data(), 0u};
-        EXPECT(Succeeded(host.ChadXdsp().SubmitCommand(sid, sc)));
+        // Unit-test the shared mixer independently of the XApu/XDsp caller ABIs.
+        const auto mixSource = [&](MixBusId bus, float frequency, float gain) {
+            const auto stream = host.CreateDirectPcmStream(48000u, 2u, bus, 8192u, gain);
+            EXPECT(stream != kInvalidPcmStreamHandle);
+            std::vector<float> samples;
+            GenerateSineInterleaved(samples, 1920u, 2u, 48000u, frequency, 1.0f);
+            EXPECT(host.MixBus().PushPcmStreamFloat(stream, samples.data(), 1920u) == 1920u);
+        };
+        mixSource(MixBusId::Sfx, 550.0f, 0.35f);
+        mixSource(MixBusId::Xdsp, 880.0f, 0.25f);
 
         EXPECT(Succeeded(host.OfflineSink()->PullFrames(1920u)));
         const WaveformAnalysis combined = host.OfflineSink()->AnalyzeWaveform();
@@ -1067,7 +925,7 @@ void TestSharedHostAndFftOverlapAdd() {
     // 2. Verify ProcessSharedAudioHost C-ABI: Auto standby stays idle (no WASAPI) until real PCM is pushed,
     //    then transitions cleanly to WASAPI (or headless fallback) while accumulating cross-subsystem telemetry.
     {
-        ProcessSharedAudioHost shared(true);
+        ProcessSharedAudioHost shared;
         EXPECT(Succeeded(shared.EnsureInitialized(PcCompatAudioOutputAuto)));
         const PcCompatAudioSharedHostV1* abi = shared.GetAbiTable();
         EXPECT(abi != nullptr && abi->abiVersion == kPcCompatAudioSharedHostAbiVersion);
@@ -1097,7 +955,11 @@ void TestSharedHostAndFftOverlapAdd() {
         EXPECT(abi->GetTelemetrySnapshot(&snap) == static_cast<int32_t>(AudioStatus::Ok));
         EXPECT(snap.wasapiActivated == 1u);
         EXPECT(snap.directPcmFramesPushed == 480u);
+        EXPECT(shared.AddAcpHalSession() == 1u);
+        EXPECT(shared.RemoveAcpHalSession() == 0u);
+        EXPECT(abi->PushPcmStreamFloat(streamH, quietTone.data(), 480u) == 480u);
         EXPECT(abi->DestroyPcmStream(streamH) == 1);
+        EXPECT(!shared.IsInitialized());
         shared.Shutdown();
 
         // Offline mode must never activate WASAPI even when PCM is pushed.
@@ -1211,7 +1073,6 @@ int main() {
     TestDecoders();
     TestAudioMixBusAndOfflineSink();
     TestAcpShapeBackend();
-    TestXApuQueueBackend();
     TestChadXdspBackend();
     TestWasapiProbeAndHostIntegration();
     TestSharedHostAndFftOverlapAdd();

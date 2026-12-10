@@ -4,7 +4,7 @@ Windows x64 implementation of the six XAPU session, queue, and utilization expor
 
 ## Build and verification
 
-Run `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1`. The script builds incrementally with Ninja and links `../audio_backend/build/pc_compat_audio_backend.lib` and `ole32.lib` (supports `-Clean`, `-Jobs`, `-Deploy`, `-SkipTests`, `-VsInstallPath`, and `-VcVars`). It builds `build/xapu.dll` and `build/xapu_test.exe` with `/W4 /WX`, checks the six case-sensitive export names and their ordinals, and runs the standalone test from `build/`. The test loads the DLL beside its executable.
+Run `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1`. The script builds incrementally with Ninja and links `../audio_backend/build/pc_compat_audio_ops.lib` (supports `-Clean`, `-Jobs`, `-Deploy`, `-SkipTests`, `-VsInstallPath`, and `-VcVars`). It builds `build/xapu.dll` and `build/xapu_test.exe` with `/W4 /WX`, checks the six case-sensitive export names and their ordinals, and runs the standalone test from `build/`. The test loads the DLL beside its executable.
 
 ## Session and queue behavior
 
@@ -36,11 +36,15 @@ not a measurement of hardware capacity.
 
 ### Playback
 
-This integration delivers PCM through the XApu shared buffer. The library already exposes `XApuQueueBackend::AttachMixBus` for an in-process bus. Sharing playback across DLLs also needs a host-level API for attaching to one process-owned mix bus or submitting PCM to it, with stream registration, reset, teardown, and ownership defined across modules. The five XApu exports have no such interface.
+XApu delivers PCM through the caller's shared buffer. The AcpHal provider
+receives telemetry when available, plus playback taps when
+`PC_COMPAT_AUDIO_TAP_OFFLOAD=1`. The first live session pins the module. An
+explicit `XApuDisconnect` drains and joins the session's decoder threads and
+releases its PCM stream handles.
 
 ## Audio startup diagnostics
 
 The [shared audio trace](../acphal/README.md#audio-startup-diagnostics) covers all
-five XAPU export entries with their PE ordinals and parameters from `xapu_abi.h`.
+six XAPU export entries with their PE ordinals and parameters from `xapu_abi.h`.
 Successful `XApuConnect` calls also emit the opaque handle handed to the caller.
 The handle is used by the C exports and has no COM vtable.

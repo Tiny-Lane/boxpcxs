@@ -31,15 +31,6 @@ inline VoiceParams SanitizeVoiceParams(const VoiceParams& in) noexcept {
 
 namespace dsp {
 
-// 4-point cubic Hermite interpolation resampler.
-float Hermite4(float y0, float y1, float y2, float y3, float t) noexcept {
-    const float c0 = y1;
-    const float c1 = 0.5f * (y2 - y0);
-    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
-    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-    return ((c3 * t + c2) * t + c1) * t + c0;
-}
-
 // Linear transparent below 0.80; smooth tanh soft-knee limiting above 0.80 up to 0.98.
 float SoftLimit(float x) noexcept {
     const float ax = std::fabs(x);
@@ -48,14 +39,6 @@ float SoftLimit(float x) noexcept {
     }
     const float limited = 0.80f + 0.18f * std::tanh((ax - 0.80f) / 0.18f);
     return (x >= 0.0f) ? limited : -limited;
-}
-
-float Sanitize(float v) noexcept {
-    return std::isfinite(v) ? v : 0.0f;
-}
-
-float FlushDenormal(float v) noexcept {
-    return (std::fabs(v) < 1e-20f) ? 0.0f : v;
 }
 
 // Downmixes 1/2/4/5.1(6)/7.1(8) interleaved channels into stereo using ITU-R BS.775 folddown coefficients.
