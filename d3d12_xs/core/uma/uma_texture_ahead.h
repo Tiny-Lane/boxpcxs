@@ -106,6 +106,8 @@ public:
         const pc_compat::uma_upload::ConsumerResourceWaitFilter* filter) noexcept;
 
     // Direct Copy-Queue batch submission used by linear / non-CS-detilable batch items.
+    // As with SubmitBatch, a failed Signal after execution runs no callback
+    // and leaves targets unavailable until the slot retires or is drained.
     HRESULT SubmitCopyBatch(
         std::span<const CopyJob> jobs,
         CompletionCallback completionCallback,
@@ -156,6 +158,7 @@ private:
         bool recording = false;
         bool allDestinationsTracked = true;
         bool signalFailed = false;
+        HRESULT signalFailureHr = S_OK;
     };
 
     struct UnretiredUploads {

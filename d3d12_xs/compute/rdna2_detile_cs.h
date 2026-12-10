@@ -219,6 +219,9 @@ public:
     ID3D12Fence* GetFence() const noexcept;
     UINT64 GetCompletedFenceValue() const noexcept;
 
+    // A failed Signal after ExecuteCommandLists means the batch already ran
+    // on GPU but is unsignaled: no completion callback is stored, and target
+    // resources stay unavailable until the slot retires or is drained.
     HRESULT SubmitBatch(
         std::span<const TextureUploadJob> jobs,
         CompletionCallback completionCallback = {},
@@ -260,6 +263,7 @@ private:
         UINT64 fenceValue = 0ull;
         bool inFlight = false;
         bool signalFailed = false;
+        HRESULT signalFailureHr = S_OK;
     };
 
     struct UnretiredUploads {

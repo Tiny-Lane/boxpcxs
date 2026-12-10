@@ -1219,10 +1219,6 @@ HRESULT UmaTextureAheadUploader::QueueGpuWaitFiltered(
     if (!consumerQueue) {
         return E_POINTER;
     }
-    const UINT64 submittedNow = lastSubmittedFence_.load(std::memory_order_acquire);
-    if (submittedNow == 0ull) return S_OK;
-    if (lastCompletedFence_.load(std::memory_order_acquire) >= submittedNow) return S_OK;
-
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> ownQueue;
     ComPtr<ID3D12Fence> fence;
@@ -1230,6 +1226,8 @@ HRESULT UmaTextureAheadUploader::QueueGpuWaitFiltered(
     UINT64 completed = 0ull;
     UINT64 needed = 0ull;
     bool failClosed = false;
+    bool orphanFailed = false;
+    HRESULT orphanHr = S_OK;
     std::array<ComPtr<ID3D12Resource>, 8u> matched{};
     size_t matchedCount = 0u;
     {
@@ -1237,10 +1235,19 @@ HRESULT UmaTextureAheadUploader::QueueGpuWaitFiltered(
         if (!IsReady() || !fence_ || !queue_) return S_FALSE;
         if (consumerQueue == queue_.Get()) return S_OK;
         tail = lastSubmittedFence_.load(std::memory_order_acquire);
-        if (tail == 0ull) return S_OK;
         completed = fence_->GetCompletedValue();
         if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-        if (completed >= tail) {
+        // An orphaned Signal-failed slot carries a fence value beyond the
+        // published tail; waiting to the tail would release consumers early.
+        for (const auto& slot : ring_) {
+            if (slot.inFlight && slot.signalFailed && slot.fenceValue > completed) {
+                orphanFailed = true;
+                orphanHr = slot.signalFailureHr;
+                break;
+            }
+        }
+        if (tail == 0ull && !orphanFailed) return S_OK;
+        if (!orphanFailed && completed >= tail) {
             UINT64 prev = lastCompletedFence_.load(std::memory_order_relaxed);
             while (prev < completed &&
                    !lastCompletedFence_.compare_exchange_weak(
@@ -1281,6 +1288,10 @@ HRESULT UmaTextureAheadUploader::QueueGpuWaitFiltered(
     }
 
     auto& waitReg = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+    if (orphanFailed) {
+        waitReg.NoteTailFallbackWait();
+        return FAILED(orphanHr) ? orphanHr : E_FAIL;
+    }
     if (failClosed || needed >= tail) {
         waitReg.NoteTailFallbackWait();
         needed = tail;
@@ -1554,6 +1565,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatchSingle(
     slot.retainedChunks.clear();
     slot.allDestinationsTracked = true;
     slot.signalFailed = false;
+    slot.signalFailureHr = S_OK;
     std::vector<HRESULT> jobHrs;
     try {
         slot.retainedResources.reserve(jobs.size());
@@ -1643,6 +1655,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatchSingle(
             slot.inFlight = true;
             slot.recording = false;
             slot.signalFailed = true;
+            slot.signalFailureHr = sigHr;
             if (outJobResults) {
                 *outJobResults = std::move(jobHrs);
             }
@@ -1781,6 +1794,7 @@ void UmaTextureAheadUploader::CollectCompletedLocked(
             s.inFlight = false;
             s.allDestinationsTracked = true;
             s.signalFailed = false;
+            s.signalFailureHr = S_OK;
         }
     }
     if (outCallbacks.count > 1u) {

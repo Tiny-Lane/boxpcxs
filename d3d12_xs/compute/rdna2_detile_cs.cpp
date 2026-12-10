@@ -1712,6 +1712,7 @@ size_t Rdna2AsyncTextureUploader::CollectCompletedLocked(
         slot.fenceValue = 0ull;
         slot.inFlight = false;
         slot.signalFailed = false;
+        slot.signalFailureHr = S_OK;
     }
     if (!deviceRemoved) lastCompletedFence_.store((std::max)(maxCompleted, completedFence), std::memory_order_release);
     return doneCount;
@@ -1811,9 +1812,6 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWaitFiltered(
 {
     if (!consumerQueue) return E_POINTER;
     if (!IsReady()) return S_FALSE;
-    const UINT64 submittedNow = lastSubmittedFence_.load(std::memory_order_acquire);
-    if (submittedNow == 0ull) return S_OK;
-    if (lastCompletedFence_.load(std::memory_order_acquire) >= submittedNow) return S_OK;
 
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12CommandQueue> ownQueue;
@@ -1822,6 +1820,8 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWaitFiltered(
     UINT64 completed = 0ull;
     UINT64 needed = 0ull;
     bool failClosed = false;
+    bool orphanFailed = false;
+    HRESULT orphanHr = S_OK;
     std::array<ComPtr<ID3D12Resource>, 8u> matched{};
     size_t matchedCount = 0u;
     {
@@ -1829,10 +1829,19 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWaitFiltered(
         if (!ready_.load(std::memory_order_relaxed) || !fence_ || !queue_) return S_FALSE;
         if (consumerQueue == queue_.Get()) return S_OK;
         tail = lastSubmittedFence_.load(std::memory_order_acquire);
-        if (tail == 0ull) return S_OK;
         completed = fence_->GetCompletedValue();
         if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-        if (completed >= tail) {
+        // An orphaned Signal-failed slot carries a fence value beyond the
+        // published tail; waiting to the tail would release consumers early.
+        for (const auto& slot : ring_) {
+            if (slot.inFlight && slot.signalFailed && slot.fenceValue > completed) {
+                orphanFailed = true;
+                orphanHr = slot.signalFailureHr;
+                break;
+            }
+        }
+        if (tail == 0ull && !orphanFailed) return S_OK;
+        if (!orphanFailed && completed >= tail) {
             UINT64 prev = lastCompletedFence_.load(std::memory_order_relaxed);
             while (prev < completed &&
                    !lastCompletedFence_.compare_exchange_weak(
@@ -1874,6 +1883,10 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWaitFiltered(
     }
 
     auto& waitReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
+    if (orphanFailed) {
+        waitReg.NoteTailFallbackWait();
+        return FAILED(orphanHr) ? orphanHr : E_FAIL;
+    }
     if (failClosed || needed >= tail) {
         waitReg.NoteTailFallbackWait();
         needed = tail;
@@ -1984,6 +1997,7 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                     slot.destResourcesOffset = 0u;
                     slot.completedCallback = {};
                     slot.signalFailed = false;
+                    slot.signalFailureHr = S_OK;
                     HRESULT hr = slot.allocator->Reset();
                     if (FAILED(hr) || FAILED(hr = slot.list->Reset(slot.allocator.Get(), nullptr))) {
                         result = hr;
@@ -2048,6 +2062,7 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                         slot.fenceValue = fenceVal;
                         slot.inFlight = true;
                         slot.signalFailed = true;
+                        slot.signalFailureHr = hr;
                         result = hr;
                         break;
                     }
