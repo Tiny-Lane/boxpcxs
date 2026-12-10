@@ -62,6 +62,7 @@ void TryQueueBufferReadback(
     const std::shared_ptr<const PredicatedBufferCopyResult>& predicateResult) noexcept;
 HRESULT MirrorUmaCpuToCpu(
     UINT64 rawDstBase, UINT64 dstOffset, UINT64 rawSrcBase, UINT64 srcOffset, UINT64 bytes) noexcept;
+bool IsUmaBackedCopyRange(UINT64 address, UINT64 bytes) noexcept;
 void NoteBufGpuSrc() noexcept;
 void NoteTexSubSrc() noexcept;
 void NoteTexGpuSrc() noexcept;
@@ -1745,6 +1746,19 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyMemoryToMemoryX(
     }
     if (self->closed) {
         self->RecordFailure("CopyMemoryToMemoryX", 0x1F0, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, sizeInBytes);
+        return;
+    }
+    // Only wholly CPU-only ranges may copy at record time: no GPU producer
+    // can have written them, and no native resource needs ordered execution.
+    // UMA/backed ranges require an ordered GPU copy at the recorded position;
+    // until that path exists they fail visibly instead of reading stale
+    // record-time bytes or publishing ahead of the queue tail.
+    if (sizeInBytes != 0ull &&
+        (copy_detail::IsUmaBackedCopyRange(srcAddress, sizeInBytes) ||
+         copy_detail::IsUmaBackedCopyRange(dstAddress, sizeInBytes))) {
+        self->RecordFailure("CopyMemoryToMemoryX", 0x1F0, _ReturnAddress(), E_NOTIMPL,
+                            dstAddress, srcAddress, sizeInBytes);
+        copy_detail::NoteCopyMem();
         return;
     }
     const HRESULT hr = copy_detail::MirrorUmaCpuToCpu(dstAddress, 0ull, srcAddress, 0ull, sizeInBytes);

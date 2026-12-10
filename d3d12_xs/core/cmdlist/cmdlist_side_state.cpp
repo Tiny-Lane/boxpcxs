@@ -9503,6 +9503,39 @@ HRESULT MirrorUmaCpuToCpu(
     return MirrorScarlettUmaCpuToCpu(rawDstBase, dstOffset, rawSrcBase, srcOffset, bytes);
 }
 
+bool IsUmaBackedCopyRange(UINT64 address, UINT64 bytes) noexcept
+{
+    if (address == 0ull || bytes == 0ull || bytes > UINT64_MAX - address) {
+        return false;
+    }
+    // Plain CPU allocations resolve to themselves in one whole-range query.
+    UINT64 resolved = address;
+    if (mapped_identity::QueryUmaRange(address, static_cast<SIZE_T>(bytes), &resolved) != MEM_RESERVE &&
+        resolved == address) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) &&
+            info.State == MEM_COMMIT && (info.Type == MEM_PRIVATE || info.Type == MEM_MAPPED)) {
+            return false;
+        }
+    }
+    // Sparse or aliased ranges: any page the identity layer treats as a UMA
+    // reservation, or resolves to a different CPU address, is UMA-backed.
+    for (UINT64 cursor = address;;) {
+        const UINT64 pageLen = (std::min)(bytes - (cursor - address), 4096ull - (cursor & 4095ull));
+        UINT64 pageResolved = cursor;
+        const DWORD state = mapped_identity::QueryUmaRange(
+            cursor, static_cast<SIZE_T>(pageLen), &pageResolved);
+        if (state == MEM_RESERVE || (pageResolved != 0ull && pageResolved != cursor)) {
+            return true;
+        }
+        cursor += pageLen;
+        if (cursor - address >= bytes) {
+            break;
+        }
+    }
+    return false;
+}
+
 void NoteBufGpuSrc() noexcept
 {
     g_umaCopySyncTelemetry.bufGpuSrc.fetch_add(1ull, std::memory_order_relaxed);
