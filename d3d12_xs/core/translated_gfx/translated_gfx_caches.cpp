@@ -408,6 +408,7 @@ gfx::TranslatedDrawCounters g_translatedIndirectGfxCounters{};
 std::atomic<UINT64> g_translatedGfxNoOverlay{0ull};
 std::atomic<UINT64> g_gfxTableResolveOom{0ull};
 std::atomic<UINT64> g_gfxTableResolveInv{0ull};
+std::atomic<UINT64> g_gfxStableCrossEpochHits{0ull};
 Translated3DDiagAtomics g_translated3DDiag{};
 TranslatedIndirectCounters g_translatedIndirectCounters{};
 TranslatedIndirectSkipBreakdownAtomics g_translatedIndirectSkipBreakdown{};
@@ -2293,6 +2294,11 @@ void GetTranslatedGfxTableResolveErrorCounts(UINT64& outOom, UINT64& outInv) noe
 {
     outOom = g_gfxTableResolveOom.load(std::memory_order_relaxed);
     outInv = g_gfxTableResolveInv.load(std::memory_order_relaxed);
+}
+
+UINT64 GetGraphicsStableCrossEpochHits() noexcept
+{
+    return translated_gfx_detail::g_gfxStableCrossEpochHits.load(std::memory_order_relaxed);
 }
 
 void AccumulateTranslatedComputePsoDropSample(

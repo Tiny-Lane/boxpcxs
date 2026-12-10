@@ -127,6 +127,7 @@ extern pc_compat::translated_gfx::TranslatedDrawCounters g_translatedIndirectGfx
 extern std::atomic<UINT64> g_translatedGfxNoOverlay;
 extern std::atomic<UINT64> g_gfxTableResolveOom;
 extern std::atomic<UINT64> g_gfxTableResolveInv;
+extern std::atomic<UINT64> g_gfxStableCrossEpochHits;
 extern Translated3DDiagAtomics g_translated3DDiag;
 extern TranslatedIndirectCounters g_translatedIndirectCounters;
 extern TranslatedIndirectSkipBreakdownAtomics g_translatedIndirectSkipBreakdown;

@@ -38,6 +38,7 @@ void GetTranslatedGraphicsTelemetryWithSkipBreakdown(
     pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown& breakdown) noexcept;
 void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexcept;
 void GetTranslatedGfxTableResolveErrorCounts(UINT64& outOom, UINT64& outInv) noexcept;
+UINT64 GetGraphicsStableCrossEpochHits() noexcept;
 UINT64 GetSrvWriteDedupHits() noexcept;
 bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
 bool FormatQueryPredicationTelemetry(char* outBuf, size_t outBufBytes) noexcept;
@@ -1157,13 +1158,13 @@ private:
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][translated_gfx_skip_breakdown] rec=%llu pend=%llu c=%llu h=%llu "
                     "pNo=%llu pRtv=%llu pDsv=%llu pStr=%llu pOth=%llu top=%llu ia=%llu "
-                    "str=%llu life=%llu bInv=%llu bH=%llu bT=%llu bVa=%llu tOom=%llu tInv=%llu\n",
+                    "str=%llu life=%llu bInv=%llu bH=%llu bT=%llu bVa=%llu tOom=%llu tInv=%llu gfxStableXEpoch=%llu\n",
                     ull(gfxBk.recording), ull(gfxBk.pendingCustom), ull(gfxBk.constant), ull(gfxBk.heaps),
                     ull(gfxBk.providerNoPlan), ull(gfxBk.providerRtv), ull(gfxBk.providerDsv),
                     ull(gfxBk.providerStride), ull(gfxBk.providerOther), ull(gfxBk.topology),
                     ull(gfxBk.iaStage), ull(gfxBk.strides), ull(gfxBk.lifetime), ull(gfxBk.bridgeInvalid),
                     ull(gfxBk.bridgeHeap), ull(gfxBk.bridgeTable), ull(gfxBk.bridgeRootVa),
-                    ull(gfxTableOom), ull(gfxTableInv)));
+                    ull(gfxTableOom), ull(gfxTableInv), ull(GetGraphicsStableCrossEpochHits())));
                 {
                     char indSkipBuf[512]{};
                     FormatTranslatedIndirectSkipSummary(indSkipBuf, sizeof(indSkipBuf));

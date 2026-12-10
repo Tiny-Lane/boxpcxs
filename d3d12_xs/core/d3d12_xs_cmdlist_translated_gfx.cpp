@@ -547,7 +547,7 @@ try
                 const auto& stable = g_graphicsRootVaStableCache.entries[
                     GraphicsRootVaStableCache::SlotFor(registryId, lookupVa, type)];
                 if (stable.valid && stable.registryId == registryId &&
-                    stable.bufferEpoch == bufferEpoch && stable.lookupVa == lookupVa &&
+                    stable.lookupVa == lookupVa &&
                     stable.type == type && stable.token == meta.token &&
                     stable.nativeIdentity == meta.nativeIdentity &&
                     stable.baseAddress == meta.baseAddress &&
@@ -580,6 +580,9 @@ try
                         resolvedIsProjected = stable.isProjectedBuffer;
                         resolvedFromStable = true;
                         resolvedNative = stable.native;
+                        if (stable.bufferEpoch != bufferEpoch) {
+                            g_gfxStableCrossEpochHits.fetch_add(1ull, std::memory_order_relaxed);
+                        }
                     }
                 }
             }
