@@ -164,6 +164,14 @@ struct UmaBufferRefreshStats {
     UINT64 hashSkips = 0ull;
     UINT64 memoSkips = 0ull;
     UINT64 listCacheHits = 0ull;
+    UINT64 listCacheMisses = 0ull;
+    UINT64 listCacheInserts = 0ull;
+    UINT64 listSlotEvictions = 0ull;
+    UINT64 tokenInspectHits = 0ull;
+    UINT64 tokenInspectMisses = 0ull;
+    UINT64 tokenInspectFillsKind1 = 0ull;
+    UINT64 tokenInspectFillsKind2 = 0ull;
+    UINT64 tokenInspectLifetimeInvalidations = 0ull;
     UINT64 gpuWrittenSkips = 0ull;
     UINT64 zeroPageSkips = 0ull;
     UINT64 gpuOnlySkips = 0ull;

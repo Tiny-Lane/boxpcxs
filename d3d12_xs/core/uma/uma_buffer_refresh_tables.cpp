@@ -1468,6 +1468,11 @@ UINT RefreshTranslatedTableUmaBuffers(
     bool sawPendingRaw = false;
     UINT64 localBufSrvs = 0ull;
     UINT64 localDedup = 0ull;
+    UINT64 localTokenHits = 0ull;
+    UINT64 localTokenMisses = 0ull;
+    UINT64 localTokenKind1 = 0ull;
+    UINT64 localTokenKind2 = 0ull;
+    UINT64 localTokenLifetimeInvalid = 0ull;
 
     const auto computeTokenCacheSetBase = [](const Bridge::CpuMirrorToken& tok) noexcept -> size_t {
         uint64_t h = (static_cast<uint64_t>(tok.kindAndGen) << 32u) ^ static_cast<uint64_t>(tok.view.recordId);
@@ -1521,7 +1526,11 @@ UINT RefreshTranslatedTableUmaBuffers(
                         break;
                     }
                 }
+                if (tokHitWay == ThreadLocalScratch::kTokenInspectCacheWays) {
+                    ++localTokenMisses;
+                }
                 if (tokHitWay < ThreadLocalScratch::kTokenInspectCacheWays) {
+                    ++localTokenHits;
                     if (tokHitWay > 0u) {
                         std::swap(tls.tokenInspectCache[tokSetBase], tls.tokenInspectCache[tokSetBase + tokHitWay]);
                     }
@@ -1572,6 +1581,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                         continue;
                     }
                     te.kind = 0u;
+                    ++localTokenLifetimeInvalid;
                 }
             }
 
@@ -1608,6 +1618,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                     dst.byteEnd = 0ull;
                     dst.lifetime.reset();
                     dst.kind = 1u;
+                    ++localTokenKind1;
                     dst.isPending = isPending;
                 }
                 continue;
@@ -1695,6 +1706,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                     dst.byteEnd = 0ull;
                     dst.lifetime = lifetime;
                     dst.kind = 2u;
+                    ++localTokenKind2;
                     dst.isPending = isPending;
                 }
                 if (cacheable && !lifetime.expired()) {
@@ -1731,6 +1743,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                 dst.nativeBaseOffset = nativeBaseOffset;
                 dst.lifetime = lifetime;
                 dst.kind = 2u;
+                ++localTokenKind2;
                 dst.isPending = isPending;
                 dst.isProjectedBuffer = isProjectedBuffer;
             }
@@ -1756,6 +1769,13 @@ UINT RefreshTranslatedTableUmaBuffers(
     }
     if (localDedup != 0ull) {
         g_stats.tableSrvDedup.fetch_add(localDedup, std::memory_order_relaxed);
+    }
+    if (localTokenHits != 0ull) g_stats.tokenInspectHits.fetch_add(localTokenHits, std::memory_order_relaxed);
+    if (localTokenMisses != 0ull) g_stats.tokenInspectMisses.fetch_add(localTokenMisses, std::memory_order_relaxed);
+    if (localTokenKind1 != 0ull) g_stats.tokenInspectFillsKind1.fetch_add(localTokenKind1, std::memory_order_relaxed);
+    if (localTokenKind2 != 0ull) g_stats.tokenInspectFillsKind2.fetch_add(localTokenKind2, std::memory_order_relaxed);
+    if (localTokenLifetimeInvalid != 0ull) {
+        g_stats.tokenInspectLifetimeInvalidations.fetch_add(localTokenLifetimeInvalid, std::memory_order_relaxed);
     }
 
     const size_t mergedSpanCount = CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);

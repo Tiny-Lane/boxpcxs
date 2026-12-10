@@ -4072,6 +4072,14 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.hashSkips = g_stats.hashSkips.load(std::memory_order_relaxed);
     s.memoSkips = g_stats.memoSkips.load(std::memory_order_relaxed);
     s.listCacheHits = g_stats.listCacheHits.load(std::memory_order_relaxed);
+    s.listCacheMisses = g_stats.listCacheMisses.load(std::memory_order_relaxed);
+    s.listCacheInserts = g_stats.listCacheInserts.load(std::memory_order_relaxed);
+    s.listSlotEvictions = g_stats.listSlotEvictions.load(std::memory_order_relaxed);
+    s.tokenInspectHits = g_stats.tokenInspectHits.load(std::memory_order_relaxed);
+    s.tokenInspectMisses = g_stats.tokenInspectMisses.load(std::memory_order_relaxed);
+    s.tokenInspectFillsKind1 = g_stats.tokenInspectFillsKind1.load(std::memory_order_relaxed);
+    s.tokenInspectFillsKind2 = g_stats.tokenInspectFillsKind2.load(std::memory_order_relaxed);
+    s.tokenInspectLifetimeInvalidations = g_stats.tokenInspectLifetimeInvalidations.load(std::memory_order_relaxed);
     s.gpuWrittenSkips = g_stats.gpuWrittenSkips.load(std::memory_order_relaxed);
     s.zeroPageSkips = g_stats.zeroPageSkips.load(std::memory_order_relaxed);
     s.gpuOnlySkips = g_stats.gpuOnlySkips.load(std::memory_order_relaxed);
@@ -4156,7 +4164,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
         "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu sFail=%llu "
         "fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu ctx=%llu bind=%llu exp=%llu fgt=%llu]) "
-        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu) planProof(hit=%llu disq=%llu fail=%llu)",
+        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu) planProof(hit=%llu disq=%llu fail=%llu) listCache(miss=%llu ins=%llu evict=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -4221,7 +4229,15 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.deferredRegistryCollectMismatches),
         static_cast<unsigned long long>(s.summaryPlanLocalProofHits),
         static_cast<unsigned long long>(s.summaryPlanLocalProofDisqualified),
-        static_cast<unsigned long long>(s.summaryPlanLocalProofFailures));
+        static_cast<unsigned long long>(s.summaryPlanLocalProofFailures),
+        static_cast<unsigned long long>(s.listCacheMisses),
+        static_cast<unsigned long long>(s.listCacheInserts),
+        static_cast<unsigned long long>(s.listSlotEvictions),
+        static_cast<unsigned long long>(s.tokenInspectHits),
+        static_cast<unsigned long long>(s.tokenInspectMisses),
+        static_cast<unsigned long long>(s.tokenInspectFillsKind1),
+        static_cast<unsigned long long>(s.tokenInspectFillsKind2),
+        static_cast<unsigned long long>(s.tokenInspectLifetimeInvalidations));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;

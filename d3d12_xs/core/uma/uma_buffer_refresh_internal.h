@@ -55,6 +55,14 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> hashSkips{0ull};
     std::atomic<UINT64> memoSkips{0ull};
     std::atomic<UINT64> listCacheHits{0ull};
+    std::atomic<UINT64> listCacheMisses{0ull};
+    std::atomic<UINT64> listCacheInserts{0ull};
+    std::atomic<UINT64> listSlotEvictions{0ull};
+    std::atomic<UINT64> tokenInspectHits{0ull};
+    std::atomic<UINT64> tokenInspectMisses{0ull};
+    std::atomic<UINT64> tokenInspectFillsKind1{0ull};
+    std::atomic<UINT64> tokenInspectFillsKind2{0ull};
+    std::atomic<UINT64> tokenInspectLifetimeInvalidations{0ull};
     std::atomic<UINT64> gpuWrittenSkips{0ull};
     std::atomic<UINT64> zeroPageSkips{0ull};
     std::atomic<UINT64> gpuOnlySkips{0ull};
@@ -739,6 +747,8 @@ struct ThreadStagingBlock {
                   UINT64& outOffset, bool& outNeedsUnmap) noexcept;
 };
 
+extern RefreshStatsAtomics g_stats;
+
 struct ThreadLocalScratch {
     struct CoalescedBufferSpan {
         ID3D12Resource* res = nullptr;
@@ -934,6 +944,9 @@ struct ThreadLocalScratch {
                 }
             }
             auto& victim = lists[nextVictim++ & (kListSlots - 1u)];
+            if (victim.listKey != nullptr) {
+                g_stats.listSlotEvictions.fetch_add(1ull, std::memory_order_relaxed);
+            }
             victim.ResetForList(dev, key, id, gen, curResetEp, curForgetEp);
             return victim;
         }
@@ -996,7 +1009,6 @@ struct ThreadLocalScratch {
         ID3D12Resource* res, uint32_t gen, bool& outInserted) noexcept;
 };
 
-extern RefreshStatsAtomics g_stats;
 extern std::atomic<UINT64> g_resetEpoch;
 extern std::atomic<UINT64> g_streamingPoolRemapEpoch;
 extern std::atomic<UINT64> g_listForgetEpoch;

@@ -4810,6 +4810,8 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
                         }
                     }
                 }
+                // Reached without a hit return: the eligible lookup missed.
+                g_stats.listCacheMisses.fetch_add(1ull, std::memory_order_relaxed);
             }
         }
     }
@@ -4908,6 +4910,7 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
         dst.isProjectedBuffer = isProjectedBuffer;
         dst.requireGpuReadOnlyUpload = ctx.requireGpuReadOnlyUpload;
         listCacheSlot->slotGen[cacheSlotIdx] = listCacheSlot->entryGen;
+        g_stats.listCacheInserts.fetch_add(1ull, std::memory_order_relaxed);
     };
     if (const uint8_t skipKind = rec->bindlessSkipKind.load(std::memory_order_acquire); skipKind != 0u) {
         storeListCacheEntry(skipKind, 0ull, 0ull, 0ull);
