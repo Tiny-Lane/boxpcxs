@@ -1104,7 +1104,7 @@ struct CommandSignatureMeta {
     UINT constantArgCount = 0u;
     std::array<ConstantArg, kMaxConstantArgs> constantArgs{};
 };
-void RegisterCommandSignatureMeta(
+HRESULT RegisterCommandSignatureMeta(
     const void* cmdSigPtr,
     const D3D12_COMMAND_SIGNATURE_DESC& desc) noexcept;
 bool LookupCommandSignatureMeta(

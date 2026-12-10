@@ -56,12 +56,12 @@ UINT IndirectArgumentByteSize(const D3D12_INDIRECT_ARGUMENT_DESC& arg) noexcept
 
 } // namespace
 
-void RegisterCommandSignatureMeta(
+HRESULT RegisterCommandSignatureMeta(
     const void* cmdSigPtr,
     const D3D12_COMMAND_SIGNATURE_DESC& desc) noexcept
 {
     if (!cmdSigPtr || desc.NumArgumentDescs == 0u || !desc.pArgumentDescs) {
-        return;
+        return E_INVALIDARG;
     }
     CommandSignatureMeta meta{};
     meta.byteStride = desc.ByteStride;
@@ -127,10 +127,10 @@ void RegisterCommandSignatureMeta(
                            primaryType == 0x6Bu);
     meta.isXboxExtendedDispatch = (primaryType == 0x68u || primaryType == 0x69u);
     ComPtr<ID3D12CommandSignature> signature;
-    if (SUCCEEDED(static_cast<IUnknown*>(const_cast<void*>(cmdSigPtr))->QueryInterface(
-            IID_PPV_ARGS(signature.GetAddressOf())))) {
-        static_cast<void>(signature->SetPrivateData(kCommandSignatureMetaGuid, sizeof(meta), &meta));
-    }
+    const HRESULT hr = static_cast<IUnknown*>(const_cast<void*>(cmdSigPtr))->QueryInterface(
+        IID_PPV_ARGS(signature.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    return signature->SetPrivateData(kCommandSignatureMetaGuid, sizeof(meta), &meta);
 }
 
 bool LookupCommandSignatureMeta(
@@ -1287,15 +1287,16 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandSignature(
             return self->desktop->CreateCommandSignature(&native, effectiveRoot, iid, out);
         });
     if (SUCCEEDED(hr) && *out) {
-        RegisterCommandSignatureMeta(*out, *desc);
+        const HRESULT metaHr = RegisterCommandSignatureMeta(*out, *desc);
         ComPtr<ID3D12CommandSignature> signature;
         CommandSignatureMeta meta{};
-        if (FAILED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(signature.GetAddressOf()))) ||
+        if (FAILED(metaHr) ||
+            FAILED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(signature.GetAddressOf()))) ||
             !LookupCommandSignatureMeta(
                 static_cast<UINT64>(reinterpret_cast<UINT_PTR>(signature.Get())), meta)) {
             static_cast<IUnknown*>(*out)->Release();
             *out = nullptr;
-            hr = E_FAIL;
+            hr = FAILED(metaHr) ? metaHr : E_FAIL;
         }
     }
     static std::atomic<uint64_t> s_cmdSigTrace{0};
