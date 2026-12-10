@@ -42,12 +42,30 @@ try {
     if (!Probe::IsTarget3dFrame(frame.scene)) return;
     const auto& view = list.clearAttachments.color[0];
     auto* const resource = view.resource.Get();
+    const bool exposureDigest = Probe::IsExposureShader(shader);
     if (!list.cachedDesktopDevice || list.desktopGfxCache.boundRtvCount == 0u || !resource ||
         resource != list.desktopGfxCache.boundRtvResources[0]) {
-        Probe::WriteExposureRejected(frame, "no-matching-native-rtv", {}, view.format, view.mipSlice);
+        if (exposureDigest) {
+            Probe::WriteExposureRejected(frame, "no-matching-native-rtv", {}, view.format, view.mipSlice);
+        }
         return;
     }
     const auto desc = resource->GetDesc();
+    if (!exposureDigest) {
+        // Only an exposure-shaped target (single-texel FP32x4 mip) with a
+        // different digest is diagnostic; ordinary fullscreen draws stay silent.
+        const bool exposureShaped = Probe::IsExposureMip(desc, view.mipSlice) &&
+            (desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+             desc.Format == DXGI_FORMAT_R32G32B32A32_TYPELESS ||
+             view.format == DXGI_FORMAT_R32G32B32A32_FLOAT);
+        if (exposureShaped && view.planeSlice == 0u) {
+            UINT64 shaderLo = 0ull;
+            std::memcpy(&shaderLo, shader.data(), sizeof(shaderLo));
+            Probe::WriteExposureRejected(frame, "shader-digest-mismatch", desc, view.format, view.mipSlice,
+                UINT_MAX, S_OK, shaderLo);
+        }
+        return;
+    }
     if (view.planeSlice != 0u || view.firstArraySlice != 0u || (view.arraySize != 1u && view.arraySize != UINT_MAX) ||
         !Probe::IsExposureMip(desc, view.mipSlice)) {
         Probe::WriteExposureRejected(frame, "non-single-texel-rtv", desc, view.format, view.mipSlice);
@@ -60,13 +78,6 @@ try {
     const auto state = list.textureStates.Lookup(resource, view.mipSlice);
     if (state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
         Probe::WriteExposureRejected(frame, "rtv-state", desc, view.format, view.mipSlice, state);
-        return;
-    }
-    if (!Probe::IsExposureShader(shader)) {
-        UINT64 shaderLo = 0ull;
-        std::memcpy(&shaderLo, shader.data(), sizeof(shaderLo));
-        Probe::WriteExposureRejected(frame, "shader-digest-mismatch", desc, view.format, view.mipSlice,
-            UINT_MAX, S_OK, shaderLo);
         return;
     }
     ScarlettResourceAddressRegistry::SpanMetadata meta{};
