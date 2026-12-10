@@ -16,7 +16,6 @@ namespace pc_compat::translated_shader_cache {
 // Legacy v4 (and earlier) LUID-keyed blobs are rejected without fallback.
 inline constexpr uint32_t kPipelineCacheMagic = 0x4c504350u; // PCPL
 inline constexpr uint32_t kPipelineCacheVersion = 5u;
-inline constexpr uint32_t kStablePipelineCacheVersion = kPipelineCacheVersion;
 
 struct PipelineCacheHeader {
     uint32_t magic = kPipelineCacheMagic;

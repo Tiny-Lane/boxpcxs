@@ -111,8 +111,7 @@ HRESULT InternTranslatedRootSignature(
     ID3D12Device* device,
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc,
     Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRoot,
-    std::shared_ptr<const std::vector<uint8_t>>& outSerializedBlob,
-    bool* outCacheHit = nullptr) noexcept;
+    std::shared_ptr<const std::vector<uint8_t>>& outSerializedBlob) noexcept;
 
 // Immutable compute binding plan + root signature reuse cache keyed by
 // (device, pack, pack-entry).
@@ -159,15 +158,10 @@ inline constexpr std::wstring_view kLazyComputeJobKeyPrefix = L"lazy_compute_job
 inline constexpr std::wstring_view kGraphicsPrewarmJobKeyPrefix = L"gfx_prewarm_";
 inline constexpr std::wstring_view kHostGraphicsPrewarmJobKeyPrefix = L"host_gfx_prewarm_";
 
-[[nodiscard]] bool IsStaticSamplerPsoCacheKey(std::wstring_view key) noexcept;
-[[nodiscard]] bool HasProcessScopedRootPsoCacheTag(std::wstring_view key) noexcept;
+[[nodiscard]] bool IsStaticSamplerPsoCacheKeyForTest(std::wstring_view key) noexcept;
+[[nodiscard]] bool HasProcessScopedRootPsoCacheTagForTest(std::wstring_view key) noexcept;
 [[nodiscard]] bool CanUseDiskLibraryForPsoCacheKey(
     std::wstring_view key, bool allowStaticSamplerDiskCache) noexcept;
-void AppendStaticSamplerPsoCacheSuffix(
-    std::wstring& key,
-    const ID3D12RootSignature* root,
-    bool allowDeterministicStaticSamplerKey,
-    uint64_t staticSamplerOrderDigest = 0ull);
 [[nodiscard]] std::wstring BuildUnifiedComputePsoCacheKey(
     const std::array<uint8_t, 32>& hostPipelineIdentity,
     bool hasStaticSamplers,

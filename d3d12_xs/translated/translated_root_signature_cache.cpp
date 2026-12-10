@@ -537,15 +537,11 @@ HRESULT InternTranslatedRootSignature(
     ID3D12Device* device,
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc,
     ComPtr<ID3D12RootSignature>& outRoot,
-    std::shared_ptr<const std::vector<uint8_t>>& outSerializedBlob,
-    bool* outCacheHit) noexcept
+    std::shared_ptr<const std::vector<uint8_t>>& outSerializedBlob) noexcept
 try
 {
     outRoot.Reset();
     outSerializedBlob.reset();
-    if (outCacheHit) {
-        *outCacheHit = false;
-    }
     if (!device) {
         return E_INVALIDARG;
     }
@@ -566,9 +562,6 @@ try
             outRoot = it->second.root;
             outSerializedBlob = it->second.serializedBlob;
             pool.hits.fetch_add(1ull, std::memory_order_relaxed);
-            if (outCacheHit) {
-                *outCacheHit = true;
-            }
             return S_OK;
         }
     }
@@ -591,7 +584,9 @@ try
         return FAILED(hr) ? hr : E_FAIL;
     }
 
-    pool.misses.fetch_add(1ull, std::memory_order_relaxed);
+    // Hit/miss definition: a hit returns an entry that already existed before
+    // this call created its candidate (fast lookup or insert-race winner);
+    // a miss returns the newly created entry.
     if (keyValid) {
         auto& shard = pool.shards[static_cast<size_t>(key.hash) % kRootSigShardCount];
         const std::unique_lock lock(shard.mutex);
@@ -600,6 +595,7 @@ try
             existing->second.serializedBlob) {
             outRoot = existing->second.root;
             outSerializedBlob = existing->second.serializedBlob;
+            pool.hits.fetch_add(1ull, std::memory_order_relaxed);
             return S_OK;
         }
         if (shard.entries.size() >= kMaxRootSigsPerShard) {
@@ -611,12 +607,14 @@ try
             std::move(key), InternedRootEntry{created, serialized});
         if (inserted) {
             pool.activeEntries.fetch_add(1ull, std::memory_order_relaxed);
+            pool.misses.fetch_add(1ull, std::memory_order_relaxed);
         }
         outRoot = it->second.root;
         outSerializedBlob = it->second.serializedBlob;
         return S_OK;
     }
 
+    pool.misses.fetch_add(1ull, std::memory_order_relaxed);
     outRoot = std::move(created);
     outSerializedBlob = std::move(serialized);
     return S_OK;
@@ -738,13 +736,22 @@ void ReleaseDeviceTranslationCaches(ID3D12Device* device) noexcept
 }
 
 namespace {
+// Writes the 16 lowercase hex digits of value into out (must hold 16 wchar_t).
+void FormatHex16(wchar_t* out, uint64_t value) noexcept
+{
+    static constexpr wchar_t kHex[] = L"0123456789abcdef";
+    for (int i = 0; i < 16; ++i) {
+        out[i] = kHex[(value >> ((15 - i) * 4)) & 0xFu];
+    }
+}
+
 // Length of the trailing static-sampler suffix: the legacy "_ss" (3) or the
 // current "_ss" plus 16 lowercase hex digest digits (19). Zero when absent.
 size_t StaticSamplerPsoKeySuffixLength(std::wstring_view key) noexcept
 {
-    constexpr size_t kDigestSuffixLength = 3u + 16u;
+    constexpr size_t kDigestSuffixLength = kStaticSamplerPsoKeySuffix.size() + 16u;
     if (key.size() > kDigestSuffixLength &&
-        key.substr(key.size() - kDigestSuffixLength, 3u) == kStaticSamplerPsoKeySuffix) {
+        key.substr(key.size() - kDigestSuffixLength, kStaticSamplerPsoKeySuffix.size()) == kStaticSamplerPsoKeySuffix) {
         const size_t digestStart = key.size() - 16u;
         bool allHex = true;
         for (size_t i = 0u; i < 16u; ++i) {
@@ -765,12 +772,12 @@ size_t StaticSamplerPsoKeySuffixLength(std::wstring_view key) noexcept
 }
 } // namespace
 
-bool IsStaticSamplerPsoCacheKey(std::wstring_view key) noexcept
+bool IsStaticSamplerPsoCacheKeyForTest(std::wstring_view key) noexcept
 {
     return StaticSamplerPsoKeySuffixLength(key) != 0u;
 }
 
-bool HasProcessScopedRootPsoCacheTag(std::wstring_view key) noexcept
+bool HasProcessScopedRootPsoCacheTagForTest(std::wstring_view key) noexcept
 {
     if (const size_t suffixLength = StaticSamplerPsoKeySuffixLength(key); suffixLength != 0u) {
         key.remove_suffix(suffixLength);
@@ -796,15 +803,18 @@ bool CanUseDiskLibraryForPsoCacheKey(
     if (key.starts_with(kLazyComputeJobKeyPrefix) ||
         key.starts_with(kGraphicsPrewarmJobKeyPrefix) ||
         key.starts_with(kHostGraphicsPrewarmJobKeyPrefix) ||
-        HasProcessScopedRootPsoCacheTag(key)) {
+        HasProcessScopedRootPsoCacheTagForTest(key)) {
         return false;
     }
-    if (IsStaticSamplerPsoCacheKey(key) && !allowStaticSamplerDiskCache) {
+    if (IsStaticSamplerPsoCacheKeyForTest(key) && !allowStaticSamplerDiskCache) {
         return false;
     }
     return true;
 }
 
+namespace {
+// Internal to this translation unit: only the unified key builders below
+// append the static-sampler suffix.
 void AppendStaticSamplerPsoCacheSuffix(
     std::wstring& key,
     const ID3D12RootSignature* root,
@@ -812,12 +822,9 @@ void AppendStaticSamplerPsoCacheSuffix(
     uint64_t staticSamplerOrderDigest)
 {
     if (root && !allowDeterministicStaticSamplerKey) {
-        static constexpr wchar_t kHex[] = L"0123456789abcdef";
         const uintptr_t addr = reinterpret_cast<uintptr_t>(root);
         wchar_t tag[18]{L'_', L'r'};
-        for (int i = 0; i < 16; ++i) {
-            tag[2 + i] = kHex[(addr >> ((15 - i) * 4)) & 0xFu];
-        }
+        FormatHex16(tag + 2, static_cast<uint64_t>(addr));
         key.append(tag, 18u);
     }
     key.append(kStaticSamplerPsoKeySuffix);
@@ -826,14 +833,12 @@ void AppendStaticSamplerPsoCacheSuffix(
         // order, so a persistent key cannot collide across different static
         // sampler orderings or priming assignments (legacy "_ss" keys become
         // safe misses).
-        static constexpr wchar_t kHex[] = L"0123456789abcdef";
         wchar_t digestTag[16]{};
-        for (int i = 0; i < 16; ++i) {
-            digestTag[i] = kHex[(staticSamplerOrderDigest >> ((15 - i) * 4)) & 0xFu];
-        }
+        FormatHex16(digestTag, staticSamplerOrderDigest);
         key.append(digestTag, 16u);
     }
 }
+} // namespace
 
 std::wstring BuildUnifiedComputePsoCacheKey(
     const std::array<uint8_t, 32>& hostPipelineIdentity,
@@ -866,11 +871,8 @@ std::wstring BuildUnifiedGraphicsPsoCacheKey(
     FormatHostPsoCacheKey(keyBuf, tag, hostPipelineIdentity, stateHash, false);
     std::wstring cacheKey(keyBuf);
     if (isRectListVariant) {
-        static constexpr wchar_t kHex[] = L"0123456789abcdef";
         wchar_t suffix[20]{L'_', L'r', L'l'};
-        for (int i = 0; i < 16; ++i) {
-            suffix[3 + i] = kHex[(rectListGsSignatureHash >> ((15 - i) * 4)) & 0xFu];
-        }
+        FormatHex16(suffix + 3, rectListGsSignatureHash);
         cacheKey.append(suffix, 19u);
     }
     if (hasStaticSamplers) {

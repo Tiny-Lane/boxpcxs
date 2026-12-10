@@ -568,8 +568,7 @@ bool CheckStablePipelineLibraryContract()
     const std::wstring fileName = FormatStablePipelineLibraryFileName(stableHash);
 
     bool ok = kPipelineCacheVersion == 5u &&
-        kStablePipelineCacheVersion == kPipelineCacheVersion &&
-        expected.version == kStablePipelineCacheVersion &&
+        expected.version == kPipelineCacheVersion &&
         stableHash == ComputeStablePipelineAdapterHash(adapter, adapter.driverVersion) &&
         fileName.size() == 40u &&
         fileName.starts_with(L"pipeline_library_") &&
@@ -599,7 +598,7 @@ bool CheckStablePipelineLibraryContract()
     // Legacy v4 LUID-keyed headers must be rejected cleanly with no fallback.
     saved.version = 4u;
     ok = ok && !ValidateStablePipelineCache(saved, expected, payload, sizeof(payload));
-    saved.version = kStablePipelineCacheVersion;
+    saved.version = kPipelineCacheVersion;
 
     // Hardware ID mismatch, driver version mismatch, and payload corruption must fail.
     saved.reserved[1] ^= 1u;

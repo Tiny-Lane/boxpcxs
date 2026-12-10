@@ -240,12 +240,12 @@ bool CheckStaticSamplerAndKeyDeterminism(ID3D12Device* device)
 
     const std::wstring csDet = BuildUnifiedComputePsoCacheKey(id, true, fakeRoot, true);
     const std::wstring csScoped = BuildUnifiedComputePsoCacheKey(id, true, fakeRoot, false);
-    if (!IsStaticSamplerPsoCacheKey(csDet) || HasProcessScopedRootPsoCacheTag(csDet) ||
+    if (!IsStaticSamplerPsoCacheKeyForTest(csDet) || HasProcessScopedRootPsoCacheTagForTest(csDet) ||
         !CanUseDiskLibraryForPsoCacheKey(csDet, true)) {
         std::fprintf(stderr, "FAIL: deterministic compute _ss key rejected\n");
         return false;
     }
-    if (!IsStaticSamplerPsoCacheKey(csScoped) || !HasProcessScopedRootPsoCacheTag(csScoped) ||
+    if (!IsStaticSamplerPsoCacheKeyForTest(csScoped) || !HasProcessScopedRootPsoCacheTagForTest(csScoped) ||
         CanUseDiskLibraryForPsoCacheKey(csScoped, true)) {
         std::fprintf(stderr, "FAIL: unprimed root-scoped compute key leaked to disk library\n");
         return false;
@@ -256,12 +256,12 @@ bool CheckStaticSamplerAndKeyDeterminism(ID3D12Device* device)
     const std::wstring csDigestA = BuildUnifiedComputePsoCacheKey(id, true, fakeRoot, true, 0x0123456789ABCDEFull);
     const std::wstring csDigestB = BuildUnifiedComputePsoCacheKey(id, true, fakeRoot, true, 0xFEDCBA9876543210ull);
     const std::wstring csDigestScoped = BuildUnifiedComputePsoCacheKey(id, true, fakeRoot, false, 0x0123456789ABCDEFull);
-    if (csDigestA == csDigestB || csDigestA == csDet || !IsStaticSamplerPsoCacheKey(csDigestA) ||
-        HasProcessScopedRootPsoCacheTag(csDigestA) || !CanUseDiskLibraryForPsoCacheKey(csDigestA, true)) {
+    if (csDigestA == csDigestB || csDigestA == csDet || !IsStaticSamplerPsoCacheKeyForTest(csDigestA) ||
+        HasProcessScopedRootPsoCacheTagForTest(csDigestA) || !CanUseDiskLibraryForPsoCacheKey(csDigestA, true)) {
         std::fprintf(stderr, "FAIL: deterministic static-sampler digest key malformed or colliding\n");
         return false;
     }
-    if (!IsStaticSamplerPsoCacheKey(csDigestScoped) || !HasProcessScopedRootPsoCacheTag(csDigestScoped) ||
+    if (!IsStaticSamplerPsoCacheKeyForTest(csDigestScoped) || !HasProcessScopedRootPsoCacheTagForTest(csDigestScoped) ||
         CanUseDiskLibraryForPsoCacheKey(csDigestScoped, true)) {
         std::fprintf(stderr, "FAIL: root-scoped static-sampler digest key leaked to disk library\n");
         return false;
@@ -271,7 +271,7 @@ bool CheckStaticSamplerAndKeyDeterminism(ID3D12Device* device)
         L'G', id, 0x1122334455667788ull, false, 0ull, true, fakeRoot, true);
     const std::wstring gfxRect = BuildUnifiedGraphicsPsoCacheKey(
         L'G', id, 0x1122334455667788ull, true, 0x99AABBCCDDEEFF00ull, true, fakeRoot, true);
-    if (gfxBase == gfxRect || !IsStaticSamplerPsoCacheKey(gfxRect) ||
+    if (gfxBase == gfxRect || !IsStaticSamplerPsoCacheKeyForTest(gfxRect) ||
         !CanUseDiskLibraryForPsoCacheKey(gfxRect, true)) {
         std::fprintf(stderr, "FAIL: unified graphics/rectlist cache keys collided or malformed\n");
         return false;
@@ -315,22 +315,37 @@ bool CheckRootSigInternAndPlanReuse(ID3D12Device* device)
 
     ComPtr<ID3D12RootSignature> rs1, rs2, rsDiff;
     std::shared_ptr<const std::vector<uint8_t>> blob1, blob2, blobDiff;
-    bool hit1 = true, hit2 = false, hitDiff = true;
 
     const auto telBefore = SnapshotTranslationCacheTelemetry();
-    if (FAILED(InternTranslatedRootSignature(device, descA, rs1, blob1, &hit1)) ||
-        !rs1 || !blob1 || hit1) {
-        std::fprintf(stderr, "FAIL: first RootSignature intern failed or unexpectedly hit\n");
+    if (FAILED(InternTranslatedRootSignature(device, descA, rs1, blob1)) ||
+        !rs1 || !blob1) {
+        std::fprintf(stderr, "FAIL: first RootSignature intern failed\n");
         return false;
     }
-    if (FAILED(InternTranslatedRootSignature(device, descB, rs2, blob2, &hit2)) ||
-        !rs2 || !blob2 || !hit2 || rs1.Get() != rs2.Get() || blob1.get() != blob2.get()) {
+    const auto telAfterFirst = SnapshotTranslationCacheTelemetry();
+    if (telAfterFirst.rootSigInternMisses != telBefore.rootSigInternMisses + 1ull ||
+        telAfterFirst.rootSigInternHits != telBefore.rootSigInternHits) {
+        std::fprintf(stderr, "FAIL: first RootSignature intern did not count as miss\n");
+        return false;
+    }
+    if (FAILED(InternTranslatedRootSignature(device, descB, rs2, blob2)) ||
+        !rs2 || !blob2 || rs1.Get() != rs2.Get() || blob1.get() != blob2.get()) {
         std::fprintf(stderr, "FAIL: identical canonicalized RootSignature did not intern-hit\n");
         return false;
     }
-    if (FAILED(InternTranslatedRootSignature(device, descDiff, rsDiff, blobDiff, &hitDiff)) ||
-        !rsDiff || hitDiff || rsDiff.Get() == rs1.Get()) {
+    const auto telAfterSecond = SnapshotTranslationCacheTelemetry();
+    if (telAfterSecond.rootSigInternHits != telAfterFirst.rootSigInternHits + 1ull) {
+        std::fprintf(stderr, "FAIL: identical RootSignature intern did not count as hit\n");
+        return false;
+    }
+    if (FAILED(InternTranslatedRootSignature(device, descDiff, rsDiff, blobDiff)) ||
+        !rsDiff || rsDiff.Get() == rs1.Get()) {
         std::fprintf(stderr, "FAIL: distinct RootSignature falsely collided in intern cache\n");
+        return false;
+    }
+    const auto telAfterDiff = SnapshotTranslationCacheTelemetry();
+    if (telAfterDiff.rootSigInternMisses != telAfterSecond.rootSigInternMisses + 1ull) {
+        std::fprintf(stderr, "FAIL: distinct RootSignature intern did not count as miss\n");
         return false;
     }
 
@@ -342,10 +357,14 @@ bool CheckRootSigInternAndPlanReuse(ID3D12Device* device)
         RecordPrimedStaticSamplersForDevice(device, reordered);
         ComPtr<ID3D12RootSignature> rsReordered;
         std::shared_ptr<const std::vector<uint8_t>> blobReordered;
-        bool hitReordered = false;
-        if (FAILED(InternTranslatedRootSignature(device, descA, rsReordered, blobReordered, &hitReordered)) ||
-            !rsReordered || !hitReordered || rsReordered.Get() != rs1.Get()) {
+        if (FAILED(InternTranslatedRootSignature(device, descA, rsReordered, blobReordered)) ||
+            !rsReordered || rsReordered.Get() != rs1.Get()) {
             std::fprintf(stderr, "FAIL: primed sampler reordering changed root signature intern hit\n");
+            return false;
+        }
+        const auto telAfterReordered = SnapshotTranslationCacheTelemetry();
+        if (telAfterReordered.rootSigInternHits != telAfterDiff.rootSigInternHits + 1ull) {
+            std::fprintf(stderr, "FAIL: reordered primed samplers did not count as root signature hit\n");
             return false;
         }
     }
