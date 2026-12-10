@@ -402,6 +402,7 @@ struct TableUmaProfCounters {
     std::atomic<UINT64> viewAddrNativeMismatch{0ull};
     std::atomic<UINT64> viewAddrBaseMismatch{0ull};
     std::atomic<UINT64> viewAddrUnresolved{0ull};
+    std::atomic<UINT64> viewAddrMultiBinding{0ull};
 };
 
 TableUmaProfCounters g_tableUmaProf{};
@@ -1342,6 +1343,13 @@ static void SyncTranslatedTableUmaTexturesImpl(
             }
         }
 
+        if (list.resourceRegistry) {
+            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata peekMeta{};
+            if (list.resourceRegistry->TryPeekByNativeMetadata(rawRes, peekMeta) &&
+                peekMeta.hasOtherNativeBindings) {
+                g_tableUmaProf.viewAddrMultiBinding.fetch_add(1ull, std::memory_order_relaxed);
+            }
+        }
         if (viewTitleAddr != 0ull && list.resourceRegistry) {
             g_tableUmaProf.viewAddrChecked.fetch_add(1ull, std::memory_order_relaxed);
             pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry byAddr{};
@@ -2624,7 +2632,7 @@ bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) n
         "[pc_compat][tbl_uma_prof] tex=%.2fms buf=%.2fms calls=%llu tblHit=%llu seenHit=%llu "
         "bufTokSkip=%llu tokDedup=%llu nonTexHit=%llu inspect=%llu cohHit=%llu "
         "allZero=%llu unread=%llu hash=%llu up=%llu sum=%llu sumFb=%llu "
-        "revalHit=%llu revalFb=%llu sumSrcRej=%llu vaChk=%llu vaNatMis=%llu vaBaseMis=%llu vaUnres=%llu\n",
+        "revalHit=%llu revalFb=%llu sumSrcRej=%llu vaChk=%llu vaNatMis=%llu vaBaseMis=%llu vaUnres=%llu vaMulti=%llu\n",
         loadMs(g_tableUmaProf.computeTexTicks),
         loadMs(g_tableUmaProf.computeBufTicks),
         loadUll(g_tableUmaProf.texCalls),
@@ -2647,7 +2655,8 @@ bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) n
         loadUll(g_tableUmaProf.viewAddrChecked),
         loadUll(g_tableUmaProf.viewAddrNativeMismatch),
         loadUll(g_tableUmaProf.viewAddrBaseMismatch),
-        loadUll(g_tableUmaProf.viewAddrUnresolved));
+        loadUll(g_tableUmaProf.viewAddrUnresolved),
+        loadUll(g_tableUmaProf.viewAddrMultiBinding));
     return n > 0;
 }
 
