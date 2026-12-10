@@ -375,6 +375,15 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
         result = self->desktop->GetResourceAllocationInfo(visibleMask, 1, &packedDesc);
     }
     if (hasTiledAllocation && result.SizeInBytes != UINT64_MAX) {
+        const bool volume = requestedDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        if (volume && tiledAllocation.Alignment >= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
+            // Render-graph volumes need room for both the guest tile footprint
+            // and desktop placement. Exact 4 KiB streamed allocations below
+            // keep their guest-only footprint.
+            tiledAllocation.Alignment = (std::max)(tiledAllocation.Alignment, result.Alignment);
+            tiledAllocation.SizeInBytes = (std::max)(result.SizeInBytes,
+                rdna2::align(tiledAllocation.SizeInBytes, tiledAllocation.Alignment));
+        }
         const auto traceTiledAdjust = [&](UINT traceIndex, UINT64 newBytes, UINT64 newAlign) noexcept {
             pc_compat::Trace("[pc_compat] Scarlett tiled allocation #%u width=%llu height=%u depth=%u mips=%u "
                              "format=%u layout=0x%X req_align=%llu desktop=(%llu,%llu) -> (%llu,%llu)",
@@ -386,13 +395,13 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
                              static_cast<unsigned long long>(newBytes), static_cast<unsigned long long>(newAlign));
         };
         if (result.SizeInBytes != tiledAllocation.SizeInBytes || result.Alignment != tiledAllocation.Alignment) {
-            static std::atomic<UINT> s_tiledAllocTraceCount{0u};
-            const UINT traceIndex = s_tiledAllocTraceCount.fetch_add(1u, std::memory_order_relaxed);
+            static std::atomic<UINT> s_tiledAlloc2dTraceCount{0u};
+            static std::atomic<UINT> s_tiledAlloc3dTraceCount{0u};
+            auto& count = volume ? s_tiledAlloc3dTraceCount : s_tiledAlloc2dTraceCount;
+            const UINT traceIndex = count.fetch_add(1u, std::memory_order_relaxed);
             if (traceIndex < 64u) {
                 traceTiledAdjust(traceIndex, tiledAllocation.SizeInBytes, tiledAllocation.Alignment);
             }
-            // This is the title's tiled allocation. Desktop allocations for
-            // the replacement resource are accounted for separately.
             result = tiledAllocation;
         }
     }

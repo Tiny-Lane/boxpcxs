@@ -1615,6 +1615,28 @@ bool TestScarlettDeviceAbi(const LoadedExports& api)
               std::memcmp(details1.entries, details2.entries, sizeof(details1.entries)) == 0 &&
               details1.guard == allocationGuard && details2.guard == allocationGuard;
 
+    // A UAV volume in a render graph must not lose the last 64 KiB pages
+    // when the title packs the next allocation immediately after it.
+    D3D12_RESOURCE_DESC volume{
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0u, 129u, 33u, 17u, 1u,
+        DXGI_FORMAT_R16_FLOAT, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    const auto nativeVolume = desktop->GetResourceAllocationInfo(1u, 1u, &volume);
+    const D3D12_RESOURCE_DESC volumePair[]{volume, buffer};
+    D3D12_RESOURCE_ALLOCATION_INFO volumeTotal{};
+    D3D12_RESOURCE_ALLOCATION_INFO1 volumeDetails[2]{};
+    constexpr UINT64 guestVolumeBytes = 10ull * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    const UINT64 volumeBytes = (std::max)(guestVolumeBytes, nativeVolume.SizeInBytes);
+    const bool volumePlacement = nativeVolume.SizeInBytes != UINT64_MAX &&
+        allocation1(&volumeTotal, device, 1u, 2u, volumePair, volumeDetails) == &volumeTotal &&
+        volumeDetails[0].SizeInBytes == volumeBytes &&
+        volumeDetails[1].Offset == volumeBytes &&
+        volumeTotal.SizeInBytes == volumeBytes + buffer.Width;
+    std::printf("%s: volume placement guest=%llu desktop=%llu nextOffset=%llu\n",
+        volumePlacement ? "PASS" : "FAIL", guestVolumeBytes,
+        nativeVolume.SizeInBytes, volumeDetails[1].Offset);
+    passed &= volumePlacement;
+
     // A title-side RGB9E5 RT/UAV allocation remains packed when the desktop
     // materializes a wider writable texture. Keep this independent of the
     // adapter's physical placement alignment and padding rules.

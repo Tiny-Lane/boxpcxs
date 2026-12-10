@@ -2977,9 +2977,27 @@ static void CheckTextureTransferPlanGpu(ID3D12Device* dev) {
         CHECK(allocOk && hr == S_OK);
         CHECK(volumePlan.layout->swizzleMode == (mode == XG_SWIZZLE_MODE_INVALID ? XG_SWIZZLE_MODE_4KB_S : mode));
         CHECK(allocation.SizeInBytes == rdna2::align(volumePlan.layout->totalSizeBytes, allocation.Alignment));
+        CHECK(allocation.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
         CHECK(volumePlan.spans[0].umaOffsetBytes == 0u);
         CHECK(volumePlan.spans[0].storage.SpanBytes() == volumePlan.layout->totalSizeBytes);
     }
+
+    auto smallVolume = volumeNative;
+    smallVolume.Width = 32u;
+    smallVolume.Height = 32u;
+    smallVolume.DepthOrArraySize = 31u;
+    smallVolume.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    smallVolume.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    CHECK(ResolveScarlettSwizzleMode(smallVolume) == XG_SWIZZLE_MODE_4KB_S);
+    smallVolume.DepthOrArraySize = 32u;
+    D3D12_RESOURCE_ALLOCATION_INFO thresholdAllocation{};
+    CHECK(ResolveScarlettSwizzleMode(smallVolume) == XG_SWIZZLE_MODE_64KB_S);
+    CHECK(QueryScarlettTiledAllocation(smallVolume, thresholdAllocation));
+    CHECK(thresholdAllocation.SizeInBytes == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT &&
+        thresholdAllocation.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    smallVolume.DepthOrArraySize = 16u;
+    smallVolume.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    CHECK(ResolveScarlettSwizzleMode(smallVolume) == XG_SWIZZLE_MODE_64KB_S);
 
     // 1. Swizzled 64KB_S_X 2D array with mip tail + exact digest parity + subset range
     D3D12_RESOURCE_DESC swizNative{};

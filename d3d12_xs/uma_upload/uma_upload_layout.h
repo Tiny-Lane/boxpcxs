@@ -29,9 +29,8 @@ inline constexpr XG_RESOURCE_DIMENSION ToXgResourceDimension(D3D12_RESOURCE_DIME
     }
 }
 
-// This describes the physical payload, independent of placement alignment:
-// an explicit 4 KiB volume or an implicit non-attachment texture still uses
-// the 4 KiB address equation when allocated on a 64 KiB boundary.
+// Describe the actual guest payload. Explicit swizzles retain their address
+// equation even when the allocator reserves a larger placement footprint.
 inline constexpr XG_SWIZZLE_MODE ResolveScarlettSwizzleMode(
     const D3D12_RESOURCE_DESC& desc) noexcept
 {
@@ -40,6 +39,10 @@ inline constexpr XG_SWIZZLE_MODE ResolveScarlettSwizzleMode(
          desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)) {
         // These 1D descriptors are linear in the GDKX 261000 oracle.
         return XG_SWIZZLE_MODE_LINEAR;
+    }
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D &&
+        desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE) {
+        return XG_SWIZZLE_MODE_64KB_S;
     }
     if (desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) {
         return rdna2::decodeExplicitTextureLayout(static_cast<UINT>(desc.Layout));
@@ -53,6 +56,21 @@ inline constexpr XG_SWIZZLE_MODE ResolveScarlettSwizzleMode(
     }
     if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0u) {
         return XG_SWIZZLE_MODE_64KB_R_X;
+    }
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D &&
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u) {
+        // UAV volumes choose a layout for new GPU writes. Non-writable
+        // UNKNOWN volumes may carry pre-tiled 4 KiB archive bytes.
+        XG_RESOURCE_DESC volume{};
+        volume.Dimension = XG_RESOURCE_DIMENSION_TEXTURE3D;
+        volume.Width = desc.Width;
+        volume.Height = desc.Height;
+        volume.ArraySize = desc.DepthOrArraySize;
+        volume.Format = desc.Format;
+        volume.SampleCount = desc.SampleDesc.Count ? desc.SampleDesc.Count : 1u;
+        if (rdna2::suggestXgSwizzle(volume, rdna2::describe(desc.Format)) == XG_SWIZZLE_MODE_64KB_S) {
+            return XG_SWIZZLE_MODE_64KB_S;
+        }
     }
     return XG_SWIZZLE_MODE_4KB_S;
 }
@@ -339,8 +357,7 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
 }
 
 // The title's tiled allocation covers the same physical payload as upload.
-// Placement size is rounded separately, so 64 KiB placement does not imply
-// a 64 KiB swizzle. Host resource placement has its own size query.
+// Legacy 4 KiB volume descriptors can require a larger placement footprint.
 inline bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
                                          D3D12_RESOURCE_ALLOCATION_INFO& out) noexcept
 {
@@ -362,13 +379,6 @@ inline bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
         return false;
     }
 
-    const auto chain = rdna2::planTiledMipChain(extents.mipLevels, extents.width, extents.height,
-        format, plan.blockW, plan.blockH, plan.blockD, plan.pattern3d != nullptr, volume, plan.mode);
-    size_t payloadBytes = 0u;
-    if (!chain.valid || !rdna2::computeTotalSizeBytes(chain.slabStrideBytes,
-            rdna2::computeTotalSlabs(extents.depthOrArray, plan.blockD), payloadBytes)) {
-        return false;
-    }
     const UINT64 requestedAlignment = desc.Alignment ? desc.Alignment :
         D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     if (requestedAlignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
@@ -376,8 +386,13 @@ inline bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
         return false;
     }
     const UINT64 mip0Bytes = UINT64(extents.width) * extents.height * extents.depthOrArray * format.bytes;
-    // Preserve the Scarlett small-alignment volume limit without reinterpreting
-    // its physical tile geometry. Small 2D streaming allocations use exact pages.
+    const auto chain = rdna2::planTiledMipChain(extents.mipLevels, extents.width, extents.height,
+        format, plan.blockW, plan.blockH, plan.blockD, plan.pattern3d != nullptr, volume, plan.mode);
+    size_t payloadBytes = 0u;
+    if (!chain.valid || !rdna2::computeTotalSizeBytes(chain.slabStrideBytes,
+            rdna2::computeTotalSlabs(extents.depthOrArray, plan.blockD), payloadBytes)) {
+        return false;
+    }
     const UINT64 placement = volume && mip0Bytes > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
         ? D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
         : (std::max)(requestedAlignment, UINT64(plan.baseAlignmentBytes));
