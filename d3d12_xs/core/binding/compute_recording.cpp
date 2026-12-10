@@ -763,6 +763,14 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
     if (totalGroups > 0x01000000ull) {
         return rejectOrMock("excessive-thread-groups", &counters.skippedUnbackedRootVa);
     }
+    // The native recorder cannot segment wide axes (that is the translated
+    // path's contract); a single axis above the desktop limit must reject
+    // the whole dispatch instead of truncating into an illegal native call.
+    if (groupsX > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
+        groupsY > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
+        groupsZ > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
+        return rejectOrMock("axis-thread-groups-exceeded", &counters.skippedUnbackedRootVa);
+    }
     if (!RetainObject(activePso_->pipeline.Get()) || !RetainObject(activeRootEntry_->root.Get())) {
         counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
         return {DispatchOutcome::StrictRejected, E_OUTOFMEMORY, "oom-retain"};
