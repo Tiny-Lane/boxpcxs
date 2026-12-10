@@ -1375,6 +1375,14 @@ int main(int argc, char** argv) {
         CHECK(mode3d == (0x100u | XG_SWIZZLE_MODE_64KB_S));
         CHECK(suggest(&d3d, XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT, &mode3d) == S_OK);
         CHECK(mode3d == (0x100u | XG_SWIZZLE_MODE_4KB_S));
+        // Size products at the dimension guards must not wrap in 32 bits:
+        // 16384*16384*16 and 16384*16384*2048*1 both exceed 2^32.
+        XG_RESOURCE_DESC dHuge{dim, 0, 0, 16384, 16384, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 0, 0, 0};
+        CHECK(suggest(&dHuge, 0, &modeMem) == S_OK);
+        CHECK(modeMem == (0x100u | XG_SWIZZLE_MODE_64KB_D));
+        XG_RESOURCE_DESC dHuge3d{XG_RESOURCE_DIMENSION_TEXTURE3D, 0, 0, 16384, 16384, 2048, 1, DXGI_FORMAT_R8_UNORM, 1, 0, 0, 0};
+        CHECK(suggest(&dHuge3d, 0, &modeMem) == S_OK);
+        CHECK(modeMem == (0x100u | XG_SWIZZLE_MODE_64KB_S));
     }
     // Gen9 SDK row-major video reference cases, independently checked on each plane.
     {

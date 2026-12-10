@@ -147,7 +147,7 @@ XG_SWIZZLE_MODE suggest(const XG_RESOURCE_DESC& desc, rdna2::Format format,
         }
         const auto elementsWide = (desc.Width + format.texels - 1u) / format.texels;
         const auto elementsHigh = (desc.Height + format.texels - 1u) / format.texels;
-        const auto bytes = elementsWide * elementsHigh * desc.ArraySize * format.bytes;
+        const uint64_t bytes = static_cast<uint64_t>(elementsWide) * elementsHigh * desc.ArraySize * format.bytes;
         if (optimizeMemory) {
             if (bytes >= 262144u) return XG_SWIZZLE_MODE_64KB_S;
             if (bytes >= 4096u) return XG_SWIZZLE_MODE_4KB_S;
@@ -178,7 +178,7 @@ XG_SWIZZLE_MODE suggest(const XG_RESOURCE_DESC& desc, rdna2::Format format,
 
     const auto elementsWide = (desc.Width + format.texels - 1u) / format.texels;
     const auto elementsHigh = (desc.Height + format.texels - 1u) / format.texels;
-    const auto bytes = elementsWide * elementsHigh * format.bytes;
+    const uint64_t bytes = static_cast<uint64_t>(elementsWide) * elementsHigh * format.bytes;
     if (depthStencil) {
         if (optimizeMemory) {
             return (bytes >= 262144u) ? XG_SWIZZLE_MODE_64KB_Z : XG_SWIZZLE_MODE_4KB_Z;
