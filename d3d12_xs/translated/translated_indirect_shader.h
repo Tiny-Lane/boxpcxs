@@ -231,12 +231,12 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     if (!valid) return;
     if ((job.flags & kWideExpand) != 0u && job.kind == 2u) {
         // Wide X expansion: fixed segment slots; each active segment record is
-        // [groupsX, groupsY, groupsZ, segmentBaseX], unused slots zeroed.
+        // [segmentBaseX, groupsX, groupsY, groupsZ], unused slots zeroed.
         uint remaining = first.x;
         for (uint seg = 0u; seg < kWideSegments; ++seg) {
             const uint segSize = min(remaining, kStandardMaxGroupsAxis);
             const uint4 rec = segSize > 0u
-                ? uint4(segSize, first.y, first.z, seg * kStandardMaxGroupsAxis)
+                ? uint4(seg * kStandardMaxGroupsAxis, segSize, first.y, first.z)
                 : uint4(0u, 0u, 0u, 0u);
             g_dstArgs.Store4(dstBase + seg * kWideSegPitch, rec);
             remaining -= segSize;

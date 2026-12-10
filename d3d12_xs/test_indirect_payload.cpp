@@ -850,7 +850,7 @@ int TestIndirectWideExpandGpu(IndirectPayloadGpuFixture& fx)
     auto& pass = *fx.pass;
 
     // P04 wide-X expansion: one source dispatch record expands into fixed
-    // 17 segment slots ([groupsX, groupsY, groupsZ, segmentBaseX] each);
+    // 17 segment slots ([segmentBaseX, groupsX, groupsY, groupsZ] each);
     // unused slots are zeroed and group counts stay global across segments.
     constexpr UINT expandStride = 12u;
     constexpr UINT expandRecords = 4u;
@@ -883,7 +883,7 @@ int TestIndirectWideExpandGpu(IndirectPayloadGpuFixture& fx)
     std::array<UINT, expandBytes / 4u> expected{};
     const auto putSeg = [&](UINT record, UINT seg, UINT gx, UINT gy, UINT gz, UINT base) noexcept {
         UINT* dst = expected.data() + record * (ScarlettIndirectClampPass::kWideDstStrideBytes / 4u) + seg * 4u;
-        dst[0] = gx; dst[1] = gy; dst[2] = gz; dst[3] = base;
+        dst[0] = base; dst[1] = gx; dst[2] = gy; dst[3] = gz;
     };
     putSeg(0u, 0u, 65535u, 2u, 3u, 0u);
     putSeg(0u, 1u, 4465u, 2u, 3u, 65535u);

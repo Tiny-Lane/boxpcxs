@@ -45,8 +45,8 @@ public:
     static constexpr UINT kLiveBatchHeaderBytes = 16u;
     static constexpr UINT kLiveBatchJobDescBytes = 68u;
     // Wide-X expansion (P04): one source dispatch record expands to this many
-    // fixed segment slots of kWideSegmentBytes each (Dispatch + one CONSTANT
-    // group-offset dword) in the desktop indirect buffer.
+    // fixed segment slots of kWideSegmentBytes each (one CONSTANT group-offset
+    // dword, then Dispatch) in the desktop indirect buffer.
     static constexpr UINT kWideSegmentCount = 17u;
     static constexpr UINT kWideSegmentBytes = 16u;
     static constexpr UINT kWideDstStrideBytes = kWideSegmentCount * kWideSegmentBytes;

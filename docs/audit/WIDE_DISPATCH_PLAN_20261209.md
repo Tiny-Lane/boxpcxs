@@ -8,7 +8,7 @@ Xbox Compute X 轴组数可达 1048576，桌面 D3D12 单轴上限为 65535。�
 
 宿主 `translated/compute_dispatch_geometry.h` 提供 `WideDispatchSegmentCountX`、`WideDispatchSegmentBaseX`、`WideDispatchSegmentSizeX`。1048576 个组分为 17 段（末段 16）。`core/d3d12_xs_cmdlist_binding.cpp` 仅在能力根字存在且 Y/Z 合法时循环直接派发，逐段写偏移；非能力宽轴请求整次拒绝。
 
-间接路径在 `core/translated_gfx/translated_gfx_indirect.cpp` 中仅对无前缀、无标题常量参数且具有偏移根字的纯 Compute 派发启用宽展开。转换着色器 `translated/translated_indirect_shader.h` 按固定 17 个槽位生成 16 字节记录，当前布局为 [Dispatch XYZ][group-offset CONSTANT]，未使用槽位置零；同步扩大目标步长与计数。**P0 部署阻塞：** `ResolveTranslatedComputeIndirectCommandSignature` 的宽分段分支（1242–1255）把 DISPATCH 放在 CONSTANT 之前。依据 [DirectX-Specs / Indirect Drawing / Validation](https://microsoft.github.io/DirectX-Specs/d3d/IndirectDrawing.html#validation)，draw/dispatch 参数必须是签名最后一项，间接记录字节顺序必须与签名一致；当前签名顺序违反合同。应统一修为 [group-offset CONSTANT][Dispatch XYZ]，即 DWORD0=段基址、DWORD1–3=组数，仍为 16 字节；同步调整签名、转换着色器、stride/count 消费端、诊断解析和独立 oracle，并验证旧签名缓存不会复用错误布局。先在实际 D3D12 设备创建该命令签名且通过 Debug Layer，再执行真实分段 shader 读回，不能仅凭转换缓冲内容通过或候选包预热成功判定宽展开可用。
+间接路径在 `core/translated_gfx/translated_gfx_indirect.cpp` 中仅对无前缀、无标题常量参数且具有偏移根字的纯 Compute 派发启用宽展开。转换着色器 `translated/translated_indirect_shader.h` 按固定 17 个槽位生成 16 字节记录，布局为 [group-offset CONSTANT][Dispatch XYZ]，即 DWORD0=段基址、DWORD1–3=组数，未使用槽位置零；同步扩大目标步长与计数。依据 [DirectX-Specs / Indirect Drawing / Validation](https://microsoft.github.io/DirectX-Specs/d3d/IndirectDrawing.html#validation)，draw/dispatch 参数必须是签名最后一项，间接记录字节顺序必须与签名一致。签名参数顺序与转换记录已统一为上述布局，进程内签名缓存按描述符哈希与逐字节比较自动失效，磁盘 DXBC 缓存按源码哈希生成新键。宽分段签名已在真实设备创建成功（`retirement_and_submission_plan.cpp` BUG-A 用例扩展覆盖）；尚缺 Debug Layer 校验与真实分段 shader 经该签名执行后的组索引读回，不得仅凭转换缓冲内容通过或候选包预热成功判定宽展开可用。
 
 ## 2. 尚需解决的正确性边界
 

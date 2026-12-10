@@ -1240,17 +1240,19 @@ try
     std::array<D3D12_INDIRECT_ARGUMENT_DESC, kMaxRemappedDescs> descs{};
     UINT descCount = 0u;
     if (wideSegment) {
-        // Segment record layout: [Dispatch][group-offset CONSTANT].
+        // Segment record layout: [group-offset CONSTANT][Dispatch]. The
+        // dispatch argument must be the last signature argument, so the
+        // group-offset constant occupies DWORD0 and group counts follow.
         if (wideUdIndex >= csPlan.userDataDwords) return false;
-        D3D12_INDIRECT_ARGUMENT_DESC dispatchArg{};
-        dispatchArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
-        descs[descCount++] = dispatchArg;
         D3D12_INDIRECT_ARGUMENT_DESC constArg{};
         constArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
         constArg.Constant.RootParameterIndex = csPlan.desktopUserDataParamIndex;
         constArg.Constant.DestOffsetIn32BitValues = wideUdIndex;
         constArg.Constant.Num32BitValuesToSet = 1u;
         descs[descCount++] = constArg;
+        D3D12_INDIRECT_ARGUMENT_DESC dispatchArg{};
+        dispatchArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        descs[descCount++] = dispatchArg;
     } else {
     for (UINT ci = 0u; ci < sigMeta.constantArgCount; ++ci) {
         const auto& c = sigMeta.constantArgs[ci];

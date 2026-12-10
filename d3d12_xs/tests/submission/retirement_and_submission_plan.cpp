@@ -1148,6 +1148,24 @@ int RunDeviceTeardownComCleanup()
                 static_cast<unsigned long>(afterReleaseRefs));
             return 1;
         }
+
+        // Wide-segment signature: [group-offset CONSTANT][Dispatch] must be
+        // creatable on a real device (dispatch last is a D3D12 contract).
+        CommandSignatureMeta wideMeta{};
+        wideMeta.byteStride = 12u;
+        wideMeta.constantArgCount = 0u;
+        ComPtr<ID3D12CommandSignature> wideCmdSig;
+        if (!translated_gfx_detail::ResolveTranslatedComputeIndirectCommandSignature(
+                device.Get(), rootSig.Get(), csPlan, wideMeta, wideCmdSig, true, 0u) || !wideCmdSig) {
+            std::puts("FAIL: BUG-A wide-segment ResolveTranslatedComputeIndirectCommandSignature failed");
+            return 1;
+        }
+        wideCmdSig.Reset();
+        translated_gfx_detail::ReleaseTranslatedIndirectCachesForDevice(device.Get());
+        if (ProbeComRefCount(rootSig.Get()) != 1u) {
+            std::puts("FAIL: BUG-A wide-segment cache release leaked rootSig refs");
+            return 1;
+        }
     }
 
     // 2. Thread-local native root CBV UploadBlock must release immediately on invalidation
