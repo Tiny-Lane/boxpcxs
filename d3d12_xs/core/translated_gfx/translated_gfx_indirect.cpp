@@ -1233,7 +1233,7 @@ try
         return false;
     }
     const UINT effectiveByteStride = wideSegment
-        ? IndirectConversion::kWideSegmentBytes : sigMeta.byteStride;
+        ? pc_compat::ScarlettIndirectClampPass::kWideSegmentBytes : sigMeta.byteStride;
 
     constexpr UINT kMaxRemappedDescs = TranslatedComputeIndirectSigCache::kMaxRemappedDescs;
     std::array<D3D12_INDIRECT_ARGUMENT_DESC, kMaxRemappedDescs> descs{};
@@ -1637,7 +1637,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         if (wideExpand) {
             clampCtx.wideExpand = true;
-            clampCtx.dstStrideBytes = IndirectConversion::kWideDstStrideBytes;
+            clampCtx.dstStrideBytes = pc_compat::ScarlettIndirectClampPass::kWideDstStrideBytes;
         }
         ID3D12CommandSignature* effectiveComputeCmdSig = preparedSig.nativeCmdSig.Get();
         ComPtr<ID3D12CommandSignature> translatedComputeCmdSig;
@@ -1677,7 +1677,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 bool mayMutateLiveBatchInputs = false;
                 const bool ok = TryRecordTranslatedIndirectCompute(
                     effectiveComputeCmdSig,
-                    wideExpand ? chunkCount * IndirectConversion::kWideSegmentCount : chunkCount,
+                    wideExpand ? chunkCount * pc_compat::ScarlettIndirectClampPass::kWideSegmentCount : chunkCount,
                     indirectClampScratch->Arguments(), clampedOffset,
                     hasCount ? indirectClampScratch->Arguments() : nullptr,
                     hasCount ? clampedOffset + chunkArgBytes : 0ull,
