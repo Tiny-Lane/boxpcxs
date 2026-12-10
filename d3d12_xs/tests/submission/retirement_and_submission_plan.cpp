@@ -1130,7 +1130,7 @@ int RunDeviceTeardownComCleanup()
 
         ComPtr<ID3D12CommandSignature> cmdSig;
         if (!translated_gfx_detail::ResolveTranslatedComputeIndirectCommandSignature(
-                device.Get(), rootSig.Get(), csPlan, sigMeta, cmdSig) || !cmdSig) {
+                device.Get(), rootSig.Get(), csPlan, sigMeta, cmdSig, false, 0u) || !cmdSig) {
             std::puts("FAIL: BUG-A ResolveTranslatedComputeIndirectCommandSignature failed");
             return 1;
         }

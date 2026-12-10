@@ -385,7 +385,8 @@ bool ResolveTranslatedComputeIndirectCommandSignature(
     ID3D12RootSignature* translatedRoot,
     const pc_compat::translated_shader_cache::TranslatedStagePlan& csPlan,
     const CommandSignatureMeta& sigMeta,
-    ComPtr<ID3D12CommandSignature>& outCmdSig) noexcept;
+    ComPtr<ID3D12CommandSignature>& outCmdSig,
+    bool wideSegment, UINT wideUdIndex) noexcept;
 std::shared_ptr<pc_compat::ScarlettIndirectClampPass> AcquireDeviceIndirectClampPass(
     ID3D12Device* device) noexcept;
 void ReleaseTranslatedIndirectCachesForDevice(ID3D12Device* device) noexcept;
