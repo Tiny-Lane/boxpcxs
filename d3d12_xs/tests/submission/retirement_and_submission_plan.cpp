@@ -2549,6 +2549,88 @@ int RunSubmissionTouchedHeapAndCadencePolicy()
 
 } // namespace
 
+int RunNativeComputeLeaseRetentionOnAppendFailure()
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::d3d12_internal;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+
+    DirectQueueFixture fx;
+    if (!fx.Init()) return ReturnTestBlocked("lease-retention fixture device init failed");
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> native;
+    HRESULT hr = fx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+    if (SUCCEEDED(hr)) {
+        hr = fx.device->CreateCommandList(
+            0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&native));
+    }
+    if (FAILED(hr)) return ReturnTestBlocked("lease-retention fixture list create failed");
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+        new ScarlettCommandList(std::move(native), alloc.Get(), false, nullptr),
+        &ScarlettCommandList::Release);
+    const auto check = [](bool ok, const char* reason) {
+        if (!ok) std::printf("FAIL R149 lease retention: %s\n", reason);
+        return ok;
+    };
+    const auto makeLease = []() noexcept -> ComPtr<Bridge::DynamicTableLease> {
+        ComPtr<Bridge::DynamicTableLease> lease;
+        lease.Attach(new (std::nothrow) Bridge::DynamicTableLease());
+        return lease;
+    };
+
+    // Normal retaining append holds the lease exactly once.
+    auto lease1 = makeLease();
+    if (!lease1) return 1;
+    Bridge::DynamicTableLease* const lease1Raw = lease1.Get();
+    if (!check(list->AppendDynamicTableLeaseRetainingOnFailure(lease1), "normal append failed") ||
+        list->dynamicTableLeases.size() != 1u || list->dynamicTableLeases[0].Get() != lease1Raw) {
+        std::puts("FAIL R149 lease retention: normal append did not retain lease");
+        return 1;
+    }
+    // Duplicate append of the same lease object is a retained no-op.
+    ComPtr<Bridge::DynamicTableLease> lease1Again = list->dynamicTableLeases[0];
+    if (!check(list->AppendDynamicTableLeaseRetainingOnFailure(lease1Again), "duplicate append failed") ||
+        list->dynamicTableLeases.size() != 1u) {
+        std::puts("FAIL R149 lease retention: duplicate append changed holdings");
+        return 1;
+    }
+    // Injected allocation failure: the unique append reports UINT_MAX and
+    // the retaining helper falls back to direct append, keeping the lease
+    // in the submission-visible container with the caller's copy consumed
+    // only by the successful retention move.
+    auto lease2 = makeLease();
+    if (!lease2) return 1;
+    Bridge::DynamicTableLease* const lease2Raw = lease2.Get();
+    ScarlettCommandList::ArmDynamicTableLeaseAppendFailureForTest(0);
+    if (!check(list->AppendDynamicTableLeaseRetainingOnFailure(lease2), "injected-failure append failed") ||
+        lease2 || list->dynamicTableLeases.size() != 2u || list->dynamicTableLeases[1].Get() != lease2Raw) {
+        std::puts("FAIL R149 lease retention: injected failure was not retained by fallback append");
+        ScarlettCommandList::ArmDynamicTableLeaseAppendFailureForTest(-1);
+        return 1;
+    }
+    // The plain unique append reports the injected failure without consuming
+    // the caller's lease; the retaining helper then succeeds normally.
+    auto lease3 = makeLease();
+    if (!lease3) return 1;
+    Bridge::DynamicTableLease* const lease3Raw = lease3.Get();
+    ScarlettCommandList::ArmDynamicTableLeaseAppendFailureForTest(0);
+    if (!check(list->AppendDynamicTableLeaseUnique(lease3) == UINT_MAX, "injected unique append did not fail") ||
+        !lease3 || lease3.Get() != lease3Raw) {
+        std::puts("FAIL R149 lease retention: injected unique-append failure consumed caller lease");
+        ScarlettCommandList::ArmDynamicTableLeaseAppendFailureForTest(-1);
+        return 1;
+    }
+    if (!check(list->AppendDynamicTableLeaseRetainingOnFailure(lease3), "post-injection retaining append failed") ||
+        list->dynamicTableLeases.size() != 3u || list->dynamicTableLeases[2].Get() != lease3Raw) {
+        std::puts("FAIL R149 lease retention: post-injection append did not retain lease");
+        ScarlettCommandList::ArmDynamicTableLeaseAppendFailureForTest(-1);
+        return 1;
+    }
+    ScarlettCommandList::ArmDynamicTableLeaseAppendFailureForTest(-1);
+    std::puts("PASS: R149 native compute lease retention on append failure");
+    return 0;
+}
+
 void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner::CaseSpec>& cases)
 {
     using pc_compat::test_runner::kDepGpu;
@@ -2557,6 +2639,10 @@ void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner
         "copy-memory-span-validation", "submission", "copy", kDepGpu, true, true, false,
         "CopyMemoryToMemoryX complete range validation, overlap, and large transfers",
         []() { return RunCopyMemorySpanValidation(); }));
+    cases.push_back(MakeCaseSpec(
+        "native-compute-lease-retention", "submission", "retirement,lease", kDepGpu, true, true, false,
+        "R149 native compute dynamic-table lease retention on injected append failure",
+        []() { return RunNativeComputeLeaseRetentionOnAppendFailure(); }));
     cases.push_back(MakeCaseSpec(
         "native-backing-retirement", "submission", "retirement", kDepGpu, true, true, false,
         "Native backing retirement under GPU fence",
