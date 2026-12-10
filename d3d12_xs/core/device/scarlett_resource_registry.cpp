@@ -2632,6 +2632,14 @@ bool ScarlettResourceAddressRegistry::TryPeekByNativeMetadata(
     return true;
 }
 
+bool ScarlettResourceAddressRegistry::HasMultipleNativeBindings(const ID3D12Resource* native) const noexcept
+{
+    if (!native) return false;
+    ThreadLocalCache* const tl = ThreadLocalCache::TryGet();
+    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::GetStripeIndex(tl)]);
+    return nativeTable_.Find(native).bindingCount > 1u;
+}
+
 void ScarlettResourceAddressRegistry::FillNativeSpanMetadataLocked(
     const Entry& entry, SpanMetadata& out) const noexcept
 {

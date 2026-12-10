@@ -1343,10 +1343,12 @@ static void SyncTranslatedTableUmaTexturesImpl(
             }
         }
 
-        if (list.resourceRegistry) {
-            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata peekMeta{};
-            if (list.resourceRegistry->TryPeekByNativeMetadata(rawRes, peekMeta) &&
-                peekMeta.hasOtherNativeBindings) {
+        {
+            // Sampled (1/1024 syncs): the dedicated query takes a stripe read
+            // lock, too costly per sync on the hot path.
+            static std::atomic<UINT64> s_syncSample{0ull};
+            if ((s_syncSample.fetch_add(1ull, std::memory_order_relaxed) & 1023ull) == 0ull &&
+                list.resourceRegistry && list.resourceRegistry->HasMultipleNativeBindings(rawRes)) {
                 g_tableUmaProf.viewAddrMultiBinding.fetch_add(1ull, std::memory_order_relaxed);
             }
         }

@@ -360,6 +360,10 @@ public:
 
     // Lightweight zero-AddRef/Release metadata lookup by unwrapped native resource pointer.
     bool TryPeekByNativeMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept;
+    // True when the native resource has more than one live registration
+    // (any dimension). SpanMetadata::hasOtherNativeBindings is buffer-only,
+    // so texture callers use this dedicated query.
+    [[nodiscard]] bool HasMultipleNativeBindings(const ID3D12Resource* native) const noexcept;
     // A native-only caller has no title VA to identify a projected view.
     bool TryPeekUnprojectedBufferMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept;
 
