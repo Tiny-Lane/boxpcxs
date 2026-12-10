@@ -37,6 +37,7 @@ struct BcPackCacheKey {
 class BcPackDiskCache {
 public:
     static constexpr uint16_t kDecoderVersion       = 3u;
+    static constexpr size_t kDataHeaderBytes = 32u;
     static constexpr uint64_t kDefaultMaxCacheBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL; // 4 GiB
 
     static BcPackDiskCache& Get() noexcept;
@@ -49,7 +50,7 @@ public:
     bool CanUseCodec(uint8_t mode, bool allowWrite) const noexcept;
 
     // Allocate worker-local write-back scratch only after an exact key match.
-    // Returns that buffer only after a complete, CRC-verified read.
+    // Returns its payload bytes only after validating the record identity and CRC.
     using AcquireScratchFn = uint8_t* (*)(void*, UINT32) noexcept;
     uint8_t* TryReadHit(
         const BcPackCacheKey& key,

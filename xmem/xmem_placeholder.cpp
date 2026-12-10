@@ -5,7 +5,7 @@
 
 namespace pc_compat::xmem {
 
-std::map<uintptr_t, ActiveMappingRecord>::const_iterator FindMappingContainingLocked(
+ActiveMappingTable::const_iterator FindMappingContainingLocked(
     const XMemState& state, uintptr_t addr) noexcept {
     auto it = state.activeMappings.upper_bound(addr);
     if (it == state.activeMappings.begin()) {
@@ -18,7 +18,34 @@ std::map<uintptr_t, ActiveMappingRecord>::const_iterator FindMappingContainingLo
     return state.activeMappings.end();
 }
 
+ActiveMappingTable::const_iterator FindPoolMappingContainingLocked(
+    const XMemState& state, uintptr_t addr) noexcept {
+    auto it = state.placeholderRegions.upper_bound(addr);
+    if (it != state.placeholderRegions.begin()) {
+        const auto& pool = std::prev(it)->second;
+        const size_t page = (addr - pool.baseAddr) / kPage64KiB;
+        if (page < pool.mappedPageViews.size()) {
+            const auto view = pool.mappedPageViews[page];
+            if (view != state.activeMappings.end()) return view;
+        }
+    }
+    return FindMappingContainingLocked(state, addr);
+}
+
 namespace {
+
+void SetPoolPageViewsLocked(XMemState& state, uintptr_t ownerRegionBase,
+                            uintptr_t viewAddr, SIZE_T viewSize,
+                            ActiveMappingTable::const_iterator view) noexcept {
+    if ((viewSize | viewAddr) % kPage64KiB != 0u) return;
+    auto region = state.placeholderRegions.find(ownerRegionBase);
+    if (region == state.placeholderRegions.end()) return;
+    auto& pages = region->second.mappedPageViews;
+    const size_t first = (viewAddr - ownerRegionBase) / kPage64KiB;
+    const size_t count = viewSize / kPage64KiB;
+    if (first > pages.size() || count > pages.size() - first) return;
+    std::fill_n(pages.begin() + first, count, view);
+}
 
 enum class SectionViewTier : uint8_t {
     Small = 0u,
@@ -243,6 +270,12 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
     }
 
     ActiveMappingRecord& mapping = mappingIt->second;
+    if (oldFastPoolSlot >= 0) {
+        SetPoolPageViewsLocked(state, oldOwnerRegionBase, key, oldViewSize, state.activeMappings.end());
+    }
+    if (mapping.fastPoolSlot >= 0) {
+        SetPoolPageViewsLocked(state, mapping.ownerRegionBase, key, newViewSize, mappingIt);
+    }
     bool aliasTopologyMutated = newIsExternal || oldWasExternal;
     if (!aliasTopologyMutated && newSection) {
         aliasTopologyMutated = HasOtherOverlappingSectionViewLocked(
@@ -280,6 +313,10 @@ void EraseActiveMappingLocked(
     if (mapping.section) {
         EraseSectionViewLocked(
             state, mapping.section.get(), mapping.sectionOffset, mapping.viewAddr, mapping.viewSize);
+    }
+    if (fastPoolSlot >= 0) {
+        SetPoolPageViewsLocked(state, ownerRegionBase, mapping.viewAddr, mapping.viewSize,
+                               state.activeMappings.end());
     }
     state.activeMappings.erase(it);
     if (ownerRegionBase != 0u) {
@@ -369,6 +406,19 @@ void CoalesceAdjacentFreeSegmentsLocked(
     }
 }
 
+void CoalesceUnmappedSegmentLocked(
+    PlaceholderRegion& region,
+    std::map<uintptr_t, PlaceholderSegment>::iterator it) noexcept {
+    // A live 64 KiB pool reuses isolated slots. Preparing a larger view
+    // still merges them on demand, and the last unmap restores native
+    // VirtualFree(MEM_RELEASE) of the whole reservation.
+    if (region.fastPoolRegistered && region.defaultPageSize == kPage64KiB &&
+        region.mappedSegmentCount != 0u && it->second.size == kPage64KiB) {
+        return;
+    }
+    CoalesceAdjacentFreeSegmentsLocked(region, it);
+}
+
 bool UnmapFullViewByIterLocked(
     XMemState& state,
     std::map<uintptr_t, ActiveMappingRecord>::iterator mapIt,
@@ -410,7 +460,6 @@ bool UnmapFullViewByIterLocked(
                 mapping.pfn,
                 pfnEnd,
                 mapping.placeholderBacked,
-                coalesceFreed,
                 mapping.section)) {
             if (IsXMemTraceEnabled()) {
                 TracePhysicalMappingLocked(state, "unmap-defer", mapping);
@@ -522,7 +571,7 @@ bool UnmapFullViewByIterLocked(
                 }
                 segIt->second.pfn = 0;
                 if (coalesceFreed) {
-                    CoalesceAdjacentFreeSegmentsLocked(region, segIt);
+                    CoalesceUnmappedSegmentLocked(region, segIt);
                 }
             }
         }
@@ -853,7 +902,7 @@ bool UnmapRangeLocked(
             if (regIt != state.placeholderRegions.end()) {
                 auto segIt = regIt->second.segments.find(cutStart);
                 if (segIt != regIt->second.segments.end() && !segIt->second.isMapped) {
-                    CoalesceAdjacentFreeSegmentsLocked(regIt->second, segIt);
+                    CoalesceUnmappedSegmentLocked(regIt->second, segIt);
                 }
             }
         }

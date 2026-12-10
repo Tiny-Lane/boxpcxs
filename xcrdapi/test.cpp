@@ -1,10 +1,11 @@
 #include "xcrdapi_internal.h"
-#include "xcrdapi_write_notify.h"
+#include "../common/xcrdapi_write_notify_abi.h"
 #include "scarlett_bcpack_decoder.h"
 #include "libdeflate.h"
 
 #include <wrl/client.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,8 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -730,6 +733,12 @@ static int ProbeBcPackSdk() {
     // Exercise every valid BC6H/BC7 mode individually and mixed in a single
     // stream, including predictor references across mode boundaries.
     constexpr uint8_t bc6Modes[] = {0,1,2,6,10,14,18,22,26,30,3,7,11,15};
+    struct AdvancedSample {
+        uint8_t codec;
+        std::vector<uint8_t> encoded;
+        std::vector<uint8_t> reference;
+    };
+    std::vector<AdvancedSample> advancedSamples;
     for (const size_t mode : {6u, 7u}) {
         const unsigned count = mode == 6u ? 14u : 8u;
         constexpr size_t size = 65536u;
@@ -764,9 +773,36 @@ static int ProbeBcPackSdk() {
             std::printf("BC%zu mode=%u%s parity=%s (%s)\n", mode, variant, variant == count ? " mixed" : "",
                 equal ? "PASS" : "FAIL", sdkOk ? info.diag.c_str() : "SDK rejected input");
             allOk = allOk && equal;
+            if (sdkOk) {
+                packed.resize(packedSize);
+                advancedSamples.push_back({static_cast<uint8_t>(mode * 4u), std::move(packed), std::move(ref)});
+            }
         }
     }
     FreeLibrary(sdk);
+    // Share immutable inputs and the single-thread reference bytes while each
+    // worker decodes to its own output. Keep SDK calls outside the worker pool.
+    std::atomic<size_t> failures{0u};
+    std::array<std::jthread, 8> workers;
+    for (size_t i = 0u; i < workers.size(); ++i) {
+        workers[i] = std::jthread([&, i] {
+            std::vector<uint8_t> output;
+            for (size_t offset = 0u; offset < advancedSamples.size(); ++offset) {
+                const auto& sample = advancedSamples[(offset + i) % advancedSamples.size()];
+                output.assign(sample.reference.size(), 0xA5u);
+                if (!pc_compat::DecodeScarlettBcPackChunkInto(sample.encoded.data(), sample.encoded.size(),
+                        sample.codec, output.data(), output.size(), nullptr) || output != sample.reference) {
+                    failures.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    const size_t failed = failures.load(std::memory_order_relaxed);
+    const size_t total = advancedSamples.size() * workers.size();
+    std::printf("BC6H/BC7 concurrent native parity: %zu/%zu byte-exact across %zu workers\n",
+        total - failed, total, workers.size());
+    allOk = allOk && failed == 0u;
     return allOk ? 0 : 1;
 }
 

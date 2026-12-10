@@ -6,6 +6,7 @@
 
 #include "../../common/pc_compat_config.h"
 #include "../../common/pc_compat_hash.h"
+#include "../../common/xcrdapi_write_notify_abi.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_memory_domains.h"
 #include "../uma_upload/uma_upload_memory.h"
@@ -25,22 +26,8 @@ namespace pc_compat::srv_backing {
 //    (Zero static import: resolves via GetModuleHandleA("XCRDAPI.dll")).
 // =============================================================================
 
-struct XcrdapiWriteRangePod {
-    void* destVa;
-    uint64_t byteSize;
-};
-
-using PfnXcrdapiWriteNotifyCallback = void(WINAPI*)(
-    void* destVa,
-    uint64_t byteSize,
-    void* userContext);
-using PfnXcrdapiRegisterWriteNotifyCallback = BOOL(WINAPI*)(
-    PfnXcrdapiWriteNotifyCallback callback,
-    void* userContext);
-using PfnXcrdapiDrainCompletedWriteRanges = uint32_t(WINAPI*)(
-    XcrdapiWriteRangePod* outRanges,
-    uint32_t maxRanges,
-    uint64_t* ioCursor);
+using PfnXcrdapiRegisterWriteNotifyCallback = decltype(&::XcrdapiRegisterWriteNotifyCallback);
+using PfnXcrdapiDrainCompletedWriteRanges = decltype(&::XcrdapiDrainCompletedWriteRanges);
 using XcrdapiExtraRangeListenerFn = void(*)(uint64_t va, uint64_t bytes) noexcept;
 using XcrdapiExtraInvalidateListenerFn = void(*)() noexcept;
 
@@ -246,7 +233,7 @@ private:
 
         uint32_t totalDrained = 0u;
         bool drainedToEmpty = false;
-        XcrdapiWriteRangePod batch[kDrainBatchSize]{};
+        XcrdapiWriteRange batch[kDrainBatchSize]{};
         const auto rangeListener = extraRangeListener_.load(std::memory_order_acquire);
         const auto invListener = extraInvalidateListener_.load(std::memory_order_acquire);
         for (uint32_t round = 0u; round < 4u; ++round) {

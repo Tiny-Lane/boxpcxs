@@ -193,8 +193,7 @@ void StorageQueue::RecordRequestFailure(const QueueEntry& entry, HRESULT hr, con
             req.Options         = entry.options;
             req.Destination     = entry.destination;
             req.DestinationSize = entry.destinationSize;
-            CopyTruncatedWide(req.Filename, ARRAYSIZE(req.Filename),
-                              entry.file ? entry.file->Path() : entry.filenameSnapshot);
+            if (entry.file) CopyTruncatedWide(req.Filename, ARRAYSIZE(req.Filename), entry.file->Path());
             req.FileOffset      = entry.fileOffset;
             req.Source          = entry.source;
             req.SourceSize      = entry.sourceSize;
@@ -213,7 +212,6 @@ void StorageQueue::RecordRequestFailure(const QueueEntry& entry, HRESULT hr, con
         const UINT64 otherIdx = isBcPackUnsupported ? 0u : (s_nonBcPackFailTraceCount.fetch_add(1u, std::memory_order_relaxed) + 1u);
         if (idx <= 32u || (idx & (idx - 1u)) == 0u || (!isBcPackUnsupported && (otherIdx <= 32u || (otherIdx & (otherIdx - 1u)) == 0u))) {
             char traceMsg[640]{};
-            const std::wstring& fname = entry.file ? entry.file->Path() : entry.filenameSnapshot;
             std::snprintf(
                 traceMsg,
                 sizeof(traceMsg),
@@ -222,7 +220,7 @@ void StorageQueue::RecordRequestFailure(const QueueEntry& entry, HRESULT hr, con
                 static_cast<unsigned long long>(idx),
                 static_cast<const void*>(this),
                 static_cast<unsigned long>(hr),
-                fname.empty() ? L"<mem>" : FileBasename(fname),
+                entry.SourceBasename(),
                 static_cast<unsigned long long>(entry.fileOffset),
                 entry.sourceSize,
                 entry.destinationSize,
@@ -355,10 +353,9 @@ void StorageQueue::SubmitLocked() noexcept {
             if (pc_compat::ShouldSampleHotTrace(counter)) {
                 const uint64_t pfn0 = entry.destPageArray.empty()
                     ? 0ull : static_cast<uint64_t>(entry.destPageArray[0]);
-                const std::wstring& fname = entry.file ? entry.file->Path() : entry.filenameSnapshot;
                 pc_compat::Trace("[pc_compat][xcrdapi] submit physical dest #%llu file=%ls off=0x%llX pages=%zu pfn0=0x%llX hr=0x%08lX",
                                  static_cast<unsigned long long>(counter.load(std::memory_order_relaxed)),
-                                 fname.empty() ? L"<mem>" : FileBasename(fname),
+                                 entry.SourceBasename(),
                                  static_cast<unsigned long long>(entry.fileOffset),
                                  entry.destPageArray.size(),
                                  static_cast<unsigned long long>(pfn0),

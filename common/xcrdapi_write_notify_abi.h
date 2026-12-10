@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <cstddef>
 #include <cstdint>
 
 #ifdef __cplusplus
@@ -21,7 +22,6 @@ typedef void (WINAPI *XcrdapiWriteNotifyCallbackFn)(
 
 // Registers (or unregisters when callback == nullptr) a push callback invoked on
 // XCRDAPI worker threads after a DirectStorage write completes.
-// Also activates the bounded completion ring when a non-null callback is registered.
 // Safe to call from any thread; unregistration waits for in-flight callbacks.
 BOOL WINAPI XcrdapiRegisterWriteNotifyCallback(
     XcrdapiWriteNotifyCallbackFn callback,
@@ -42,4 +42,7 @@ uint32_t WINAPI XcrdapiDrainCompletedWriteRanges(
 
 #ifdef __cplusplus
 }
+
+static_assert(sizeof(XcrdapiWriteRange) == 16u);
+static_assert(offsetof(XcrdapiWriteRange, byteSize) == 8u);
 #endif

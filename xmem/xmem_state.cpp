@@ -38,6 +38,7 @@ SrwLock g_sectionSlotPoolLock;
 uint32_t g_freeSectionHead = kNoFreeSectionSlot;
 uint32_t g_unusedSectionSlot = 0u;
 std::atomic<uint64_t> g_sectionEpochReset{0u};
+std::atomic<uint64_t> g_guardPageEpoch{1ull};
 
 inline SectionEpochSlot& SlotForSectionEpochId(uint32_t sectionSlotId) noexcept {
     return g_sectionEpochSlots[sectionSlotId & kSectionSlotMask];
@@ -73,25 +74,29 @@ void ReleaseSectionEpochSlotId(uint32_t id) noexcept {
 } // namespace
 
 void SectionBlock::BumpPageMapEpoch(UINT64 sectionOffset, SIZE_T byteCount) noexcept {
-    if (byteCount == 0u) return;
-    if (sectionSlotId == 0u) {
-        overflowMapEpoch.fetch_add(1ull, std::memory_order_release);
-        return;
-    }
-    auto& slot = SlotForSectionEpochId(sectionSlotId);
-    const uint64_t firstChunk = sectionOffset >> kSectionEpochChunkShift;
-    const uint64_t lastByte = (static_cast<UINT64>(byteCount) - 1ull <= UINT64_MAX - sectionOffset)
-        ? (sectionOffset + static_cast<UINT64>(byteCount) - 1ull)
-        : UINT64_MAX;
-    const uint64_t lastChunk = lastByte >> kSectionEpochChunkShift;
-    const uint64_t chunkCount = (lastChunk >= firstChunk) ? (lastChunk - firstChunk + 1ull) : 1ull;
+    if (byteCount == 0u || sectionOffset >= totalBytes) return;
+    const auto firstByte = static_cast<size_t>(sectionOffset);
+    const size_t lastByte = firstByte + (std::min)(byteCount, totalBytes - firstByte) - 1u;
+    const size_t firstChunk = firstByte >> kSectionEpochChunkShift;
+    const size_t lastChunk = lastByte >> kSectionEpochChunkShift;
+    const size_t chunkCount = lastChunk - firstChunk + 1u;
+    auto* const slot = sectionSlotId ? &SlotForSectionEpochId(sectionSlotId) : nullptr;
+    auto* const guardChunks = guardEpochChunks.load(std::memory_order_acquire);
     if (chunkCount >= kSectionEpochChunkCount) {
-        slot.bulkEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+        if (slot) slot->bulkEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+        if (guardChunks) guardBulkMapEpoch = g_guardPageEpoch.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
-    for (uint64_t c = 0ull; c < chunkCount; ++c) {
-        slot.chunkEpochs[static_cast<size_t>((firstChunk + c) & kSectionEpochChunkMask)]
-            .fetch_add(1ull, std::memory_order_acq_rel);
+    uint64_t guardEpoch = 0u;
+    for (size_t chunk = firstChunk; chunk <= lastChunk; ++chunk) {
+        if (slot) slot->chunkEpochs[chunk & kSectionEpochChunkMask].fetch_add(1ull, std::memory_order_acq_rel);
+        auto* watched = guardChunks ? guardChunks[chunk].load(std::memory_order_acquire) : nullptr;
+        if (!watched) continue;
+        if (!guardEpoch) guardEpoch = g_guardPageEpoch.fetch_add(1u, std::memory_order_relaxed);
+        const size_t chunkBase = chunk << kSectionEpochChunkShift;
+        const size_t firstPage = ((std::max)(firstByte, chunkBase) - chunkBase) / kPage64KiB;
+        const size_t lastPage = (std::min)((lastByte - chunkBase) / kPage64KiB, kGuardPagesPerChunk - 1u);
+        std::fill(watched->pageEpochs.begin() + firstPage, watched->pageEpochs.begin() + lastPage + 1u, guardEpoch);
     }
 }
 
@@ -113,9 +118,31 @@ uint64_t ReadSectionEpochRangeSum(
 }
 
 uint64_t SectionBlock::QueryPageMapEpoch(UINT64 sectionOffset) const noexcept {
-    return sectionSlotId != 0u
-        ? ReadSectionEpochRangeSum(sectionSlotId, static_cast<UINT32>(sectionOffset >> kSectionEpochChunkShift), 1u)
-        : overflowMapEpoch.load(std::memory_order_acquire) + g_sectionEpochReset.load(std::memory_order_acquire);
+    if (sectionOffset >= totalBytes) return 0u;
+    // Both callers pin the view and PFNs with mappingLock and physicalLock.
+    // CAS handles first observation by concurrent shared readers. Map,
+    // unmap, and free serialize subsequent page updates under those locks.
+    auto* chunks = guardEpochChunks.load(std::memory_order_acquire);
+    if (!chunks) {
+        auto created = std::unique_ptr<GuardEpochChunkSlot[]>(
+            new (std::nothrow) GuardEpochChunkSlot[GuardEpochChunkCount()]{});
+        if (!created) return 0u;
+        if (guardEpochChunks.compare_exchange_strong(chunks, created.get(), std::memory_order_acq_rel)) {
+            chunks = created.release();
+        }
+    }
+    const size_t chunk = static_cast<size_t>(sectionOffset) >> kSectionEpochChunkShift;
+    auto* watched = chunks[chunk].load(std::memory_order_acquire);
+    if (!watched) {
+        auto created = std::unique_ptr<GuardPageEpochChunk>(new (std::nothrow) GuardPageEpochChunk);
+        if (!created) return 0u;
+        created->pageEpochs.fill(g_guardPageEpoch.fetch_add(1u, std::memory_order_relaxed));
+        if (chunks[chunk].compare_exchange_strong(watched, created.get(), std::memory_order_acq_rel)) {
+            watched = created.release();
+        }
+    }
+    const size_t page = (sectionOffset / kPage64KiB) % kGuardPagesPerChunk;
+    return (std::max)(watched->pageEpochs[page], guardBulkMapEpoch);
 }
 
 namespace {
@@ -696,6 +723,10 @@ void SnapshotSectionAccounting(XMEM_COMPAT_MEMORY_ACCOUNTING& out) noexcept {
 
 SectionBlock::~SectionBlock() noexcept {
     ReleaseSectionEpochSlotId(sectionSlotId);
+    if (auto* chunks = guardEpochChunks.load(std::memory_order_relaxed)) {
+        for (size_t i = 0u; i < GuardEpochChunkCount(); ++i) delete chunks[i].load(std::memory_order_relaxed);
+        delete[] chunks;
+    }
     if (auto* view = persistentView.load(std::memory_order_relaxed)) {
         UnmapViewOfFile(view);
     }
@@ -1030,6 +1061,7 @@ void NoteNonFastPlaceholderPoolAddedLocked() noexcept {
     g_nonFastPlaceholderPoolCount.fetch_add(1u, std::memory_order_release);
     g_placeholderPoolTopoGen.fetch_add(1ull, std::memory_order_release);
     g_fastPoolTopologyGen.store(topo0 + 2ull, std::memory_order_release);
+    BumpMappingGeneration();
 }
 
 void NoteNonFastPlaceholderPoolRemovedLocked() noexcept {
@@ -1042,6 +1074,7 @@ void NoteNonFastPlaceholderPoolRemovedLocked() noexcept {
     }
     g_placeholderPoolTopoGen.fetch_add(1ull, std::memory_order_release);
     g_fastPoolTopologyGen.store(topo0 + 2ull, std::memory_order_release);
+    BumpMappingGeneration();
 }
 
 void NoteExternalActiveMappingInsertedLocked(

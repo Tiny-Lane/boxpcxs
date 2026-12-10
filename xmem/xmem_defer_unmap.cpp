@@ -105,7 +105,6 @@ bool DeferredUnmapQueue::TryEnqueue(
     ULONG_PTR pfnStart,
     ULONG_PTR pfnEnd,
     bool placeholderBacked,
-    bool coalesceFreed,
     const std::shared_ptr<SectionBlock>& section) noexcept {
     if (viewAddr == 0u || viewSize == 0u ||
         viewAddr > (std::numeric_limits<uintptr_t>::max)() - viewSize) {
@@ -163,7 +162,6 @@ bool DeferredUnmapQueue::TryEnqueue(
         entry.sectionRaw = section.get();
         entry.section = section;
         entry.placeholderBacked = placeholderBacked;
-        entry.coalesceFreed = coalesceFreed;
         entry.inFlight = false;
 
         auto [it, inserted] = pendingByVa_.emplace(viewAddr, std::move(entry));
@@ -240,7 +238,6 @@ bool DeferredUnmapQueue::PopNextQueuedLocked(WorkItem& outItem) noexcept {
         outItem.ownerRegionBase = entry.ownerRegionBase;
         outItem.section = std::move(entry.section);
         outItem.placeholderBacked = entry.placeholderBacked;
-        outItem.coalesceFreed = entry.coalesceFreed;
         return true;
     }
     return false;
@@ -344,7 +341,6 @@ void DeferredUnmapQueue::CompleteInFlightBatch(
                 completedReap_.push_back(DeferredUnmapReapEntry{
                     item.ownerRegionBase,
                     item.viewAddr,
-                    item.coalesceFreed,
                 });
             } catch (...) {
                 // Best-effort reap record; DrainAll/Shutdown will still reconcile.
@@ -413,7 +409,6 @@ void DeferredUnmapQueue::DrainRange(uintptr_t start, uintptr_t end) noexcept {
                         entry.ownerRegionBase,
                         std::move(entry.section),
                         entry.placeholderBacked,
-                        entry.coalesceFreed,
                     };
                 } else {
                     try {
@@ -431,7 +426,6 @@ void DeferredUnmapQueue::DrainRange(uintptr_t start, uintptr_t end) noexcept {
                             entry.ownerRegionBase,
                             std::move(entry.section),
                             entry.placeholderBacked,
-                            entry.coalesceFreed,
                         });
                         entry.inFlight = true;
                     } catch (...) {
@@ -509,7 +503,6 @@ void DeferredUnmapQueue::DrainMatchingSections(
                     entry.ownerRegionBase,
                     std::move(entry.section),
                     entry.placeholderBacked,
-                    entry.coalesceFreed,
                 };
             } else {
                 try {
@@ -527,7 +520,6 @@ void DeferredUnmapQueue::DrainMatchingSections(
                         entry.ownerRegionBase,
                         std::move(entry.section),
                         entry.placeholderBacked,
-                        entry.coalesceFreed,
                     });
                     entry.inFlight = true;
                 } catch (...) {
@@ -610,7 +602,6 @@ void DeferredUnmapQueue::Shutdown() noexcept {
             entry.ownerRegionBase,
             std::move(entry.section),
             entry.placeholderBacked,
-            entry.coalesceFreed,
         });
     }
     pendingByVa_.clear();
@@ -667,25 +658,6 @@ void DrainAllDeferredUnmapsLocked(XMemState& state) noexcept {
         state.deferredUnmap.DrainAll();
     }
     ReapCompletedDeferredUnmapsLocked(state);
-}
-
-void FinalizeEmptyDeferredRegionsLocked(XMemState& state) noexcept {
-    if (!state.deferredUnmap.HasPendingOrReap()) {
-        return;
-    }
-    ReapCompletedDeferredUnmapsLocked(state);
-    for (auto& [base, region] : state.placeholderRegions) {
-        (void)base;
-        if (region.usesPlaceholders && region.mappedSegmentCount == 0u) {
-            if (region.pendingUnmapSegmentCount > 0u) {
-                DrainDeferredUnmapsRangeLocked(
-                    state, region.baseAddr, region.baseAddr + region.totalSize);
-            }
-            if (region.pendingUnmapSegmentCount == 0u && region.segments.size() > 1u) {
-                CoalesceAdjacentFreeSegmentsLocked(region, region.segments.begin());
-            }
-        }
-    }
 }
 
 void FinalizeEmptyDeferredRegionsUnlocking(XMemState& state, SrwUniqueLock& mapGuard) noexcept {

@@ -784,7 +784,7 @@ void VisitLivePhysicalPiecesLocked(
     XMemState& state, UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes,
     Visit& visit, const ActiveMappingIterator* knownMapping = nullptr) {
     const auto mapping = knownMapping ? *knownMapping :
-        FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
+        FindPoolMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
     UINT64 pfn = 0u;
     // Section commitment changes CPU accessibility, but does not change
     // which live physical bytes a native GPU buffer represents.
@@ -845,7 +845,7 @@ void VisitLogicalPoolAliasesLocked(
         if (base == pool->baseAddr) continue;
         for (UINT64 delta = 0u; delta < poolBytes;) {
             const UINT64 aliasVa = base + offset + delta;
-            const auto mapped = FindMappingContainingLocked(state, static_cast<uintptr_t>(aliasVa));
+            const auto mapped = FindPoolMappingContainingLocked(state, static_cast<uintptr_t>(aliasVa));
             if (mapped != state.activeMappings.end()) {
                 delta += (std::min<UINT64>)(poolBytes - delta,
                     mapped->second.viewSize - (aliasVa - mapped->first));
@@ -877,7 +877,7 @@ void VisitPhysicalRangeLocked(
     const UINT64 startTitleVa = query.startTitleVa;
     const UINT64 endTitleVa = startTitleVa + query.totalBytes;
     for (UINT64 cursor = startTitleVa; cursor < endTitleVa;) {
-        const auto direct = FindMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
+        const auto direct = FindPoolMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
         if (direct != state.activeMappings.end()) {
             const SIZE_T bytes = static_cast<SIZE_T>((std::min<UINT64>)(endTitleVa - cursor,
                 direct->second.viewSize - (cursor - direct->first)));
@@ -898,7 +898,7 @@ void VisitPhysicalRangeLocked(
                     MEM_COMMIT && cpuVa != cursor) {
                 // Stop at an actual view boundary even when the pool
                 // reports contiguous coverage across multiple views.
-                const auto resolved = FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
+                const auto resolved = FindPoolMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
                 if (resolved != state.activeMappings.end()) {
                     const SIZE_T viewBytes = (std::min<SIZE_T>)(
                         bytes, resolved->second.viewSize - (cpuVa - resolved->first));
@@ -1328,7 +1328,7 @@ BOOL WINAPI XMemCompatQueryMappedIdentityRange(
     for (UINT32 i = 0u; i < pageCount; ) {
         const SIZE_T chunk = static_cast<SIZE_T>((std::min<UINT64>)(rem, 0x10000ull - (cur & 0xFFFFull)));
         if (!anyDeferredOverlap) {
-            const auto directIt = FindMappingContainingLocked(state, static_cast<uintptr_t>(cur));
+            const auto directIt = FindPoolMappingContainingLocked(state, static_cast<uintptr_t>(cur));
             if (directIt != state.activeMappings.end() &&
                 IsCpuReadableProtect(directIt->second.viewProtect)) {
                 const ActiveMappingRecord& view = directIt->second;
@@ -1369,7 +1369,7 @@ BOOL WINAPI XMemCompatQueryMappedIdentityRange(
         } else if (!resolved) {
             return FALSE;
         }
-        const auto resolvedIt = FindMappingContainingLocked(state, static_cast<uintptr_t>(resolved));
+        const auto resolvedIt = FindPoolMappingContainingLocked(state, static_cast<uintptr_t>(resolved));
         if (!physLock.held && resolvedIt != state.activeMappings.end()) {
             physLock.EnsureHeld();
         }
@@ -1487,7 +1487,7 @@ HRESULT WINAPI XMemCompatAcquireDirectPhysicalLayoutLease(
         const size_t firstSpan = lease->spans.size();
         const UINT64 end = query.startTitleVa + query.totalBytes;
         for (UINT64 cursor = query.startTitleVa; cursor < end;) {
-            const auto mapped = FindMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
+            const auto mapped = FindPoolMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
             // A logical peer could acquire its own direct mapping without
             // touching this section. Admit only explicit views until the
             // logical route itself can be versioned.
@@ -1496,7 +1496,8 @@ HRESULT WINAPI XMemCompatAcquireDirectPhysicalLayoutLease(
             const auto bytes = static_cast<SIZE_T>((std::min)(end - cursor,
                 UINT64{view.viewSize} - (cursor - view.viewAddr)));
             UINT64 pfn = 0ull;
-            if (!view.viewSerial || QueryMappedIdentityLocked(state, cursor, cursor, bytes, pfn) != 1)
+            if (!view.viewSerial ||
+                QueryMappedIdentityLocked(state, cursor, cursor, bytes, pfn, true, true, &mapped) != 1)
                 return HRESULT_FROM_WIN32(ERROR_RETRY);
             const UINT64 sectionOffset = view.sectionOffset + (cursor - view.viewAddr);
             lease->spans.push_back({view.section, cursor, bytes, pfn, sectionOffset, view.viewAddr,
@@ -1531,15 +1532,17 @@ HRESULT WINAPI XMemCompatWithPhysicalLayoutLeases(
         const auto* lease = leases[i];
         if (!lease) return E_INVALIDARG;
         for (const auto& span : lease->spans) {
-            const auto view = state.activeMappings.find(span.viewBase);
-            if (view == state.activeMappings.end() || view->second.viewSerial != span.viewSerial)
+            const auto view = FindPoolMappingContainingLocked(state, span.viewBase);
+            if (view == state.activeMappings.end() || view->first != span.viewBase ||
+                view->second.viewSerial != span.viewSerial)
                 return HRESULT_FROM_WIN32(ERROR_RETRY);
             // Remapping an unrelated alias is irrelevant to this view.
             // Freeing a PFN can leave the view installed, so verify exact
             // liveness if this section has seen any physical retirement.
             if (span.section->physicalFreeSerial != span.physicalFreeSerial) {
                 UINT64 pfn = 0ull;
-                if (QueryMappedIdentityLocked(state, span.titleVa, span.titleVa, span.bytes, pfn) != 1 ||
+                if (QueryMappedIdentityLocked(state, span.titleVa, span.titleVa, span.bytes, pfn,
+                                               true, true, &view) != 1 ||
                     pfn != span.firstPfn) return HRESULT_FROM_WIN32(ERROR_RETRY);
             }
         }
@@ -1896,8 +1899,6 @@ BOOL WINAPI XMemCompatReadPhysicalPages(
     SIZE_T ByteCount) {
     return TransferCompatPhysicalPages(PageArray, PageCount, PageOffsetBytes, DstBuffer, ByteCount, false);
 }
-
-using XMemCompatMappedRangeCallbackFn = void(WINAPI*)(UINT64 VirtualAddress, UINT64 ByteSize, void* UserContext);
 
 BOOL WINAPI XMemCompatEnumMappedRangesForPhysicalPages(
     const ULONG_PTR* PageArray,

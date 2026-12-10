@@ -24,6 +24,7 @@
 #include "xmem_defer_unmap.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -37,7 +38,6 @@
 #include <vector>
 
 extern "C" pc_compat::XMemAuditRing g_xmemPageAuditRing;
-extern "C" UINT64 WINAPI XMemCompatGetMappingGeneration();
 
 namespace pc_compat::xmem {
 
@@ -449,6 +449,7 @@ struct HeapAllocRecord {
 };
 
 inline constexpr uint32_t kSectionEpochChunkShift = 22u; // 4 MiB per chunk
+inline constexpr size_t kSectionEpochChunkBytes = size_t{1} << kSectionEpochChunkShift;
 inline constexpr UINT32 kSectionEpochMaxQueryChunks = 64u; // Up to 256 MiB contiguous section span
 
 struct XMemCompatSectionRangeEpoch {
@@ -464,6 +465,12 @@ uint64_t ReadSectionEpochRangeSum(
     uint32_t sectionSlotId, UINT32 firstChunk, UINT32 chunkCount) noexcept;
 
 struct SectionBlock {
+    static constexpr size_t kGuardPagesPerChunk = kSectionEpochChunkBytes / kPage64KiB;
+    struct GuardPageEpochChunk {
+        std::array<uint64_t, kGuardPagesPerChunk> pageEpochs;
+    };
+    using GuardEpochChunkSlot = std::atomic<GuardPageEpochChunk*>;
+
     HANDLE handle = nullptr;
     SIZE_T totalBytes = 0;
     bool demandCommit = false;
@@ -474,7 +481,10 @@ struct SectionBlock {
     std::atomic<uint8_t*> persistentView{nullptr};
     std::mutex viewInitMutex;
     UINT64 physicalFreeSerial = 0ull; // Guarded by XMemState::physicalLock.
-    std::atomic<uint64_t> overflowMapEpoch{1ull}; // Conservative fallback after slot exhaustion.
+    // The 4 MiB range token ABI stays lock-free. Exact 64 KiB epochs are only
+    // allocated in chunks queried by read-only page guards.
+    mutable std::atomic<GuardEpochChunkSlot*> guardEpochChunks{nullptr};
+    uint64_t guardBulkMapEpoch = 0ull;
 
     SectionBlock(HANDLE h, SIZE_T bytes, bool isDemandCommit = false) noexcept;
     ~SectionBlock() noexcept;
@@ -484,6 +494,9 @@ struct SectionBlock {
 
     void BumpPageMapEpoch(UINT64 sectionOffset, SIZE_T byteCount) noexcept;
     uint64_t QueryPageMapEpoch(UINT64 sectionOffset) const noexcept;
+    size_t GuardEpochChunkCount() const noexcept {
+        return totalBytes / kSectionEpochChunkBytes + (totalBytes % kSectionEpochChunkBytes != 0u);
+    }
 
     bool AreSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCount) const noexcept;
     void MarkSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCount) noexcept;
@@ -570,18 +583,6 @@ struct PlaceholderSegment {
     bool isPendingUnmap = false;
 };
 
-struct PlaceholderRegion {
-    uintptr_t baseAddr = 0;
-    SIZE_T totalSize = 0;
-    SIZE_T defaultPageSize = kPage64KiB;
-    bool usesPlaceholders = false;
-    bool fastPoolRegistered = false;
-    int8_t fastPoolSlot = -1;
-    size_t mappedSegmentCount = 0;
-    size_t pendingUnmapSegmentCount = 0;
-    std::map<uintptr_t, PlaceholderSegment> segments;
-};
-
 struct ActiveSplitWindow {
     std::atomic<uint64_t> seq{0}; // odd = UnmapRangeLocked partial split in progress
     std::atomic<DWORD> ownerTid{0};
@@ -614,6 +615,23 @@ struct ActiveMappingRecord {
     ULONGLONG originalFlags = 0;
     DWORD viewProtect = 0;
     UINT64 viewSerial = 0ull;
+};
+
+using ActiveMappingTable = std::map<uintptr_t, ActiveMappingRecord>;
+
+struct PlaceholderRegion {
+    uintptr_t baseAddr = 0;
+    SIZE_T totalSize = 0;
+    SIZE_T defaultPageSize = kPage64KiB;
+    bool usesPlaceholders = false;
+    bool fastPoolRegistered = false;
+    int8_t fastPoolSlot = -1;
+    size_t mappedSegmentCount = 0;
+    size_t pendingUnmapSegmentCount = 0;
+    std::map<uintptr_t, PlaceholderSegment> segments;
+    // Non-owning index for aligned managed views. The ordered mapping table
+    // remains the owner and handles mixed-granularity or external mappings.
+    std::vector<ActiveMappingTable::const_iterator> mappedPageViews;
 };
 
 // Reverse index entry: one mapped view of a section.
@@ -692,7 +710,7 @@ struct XMemState {
     DeferredUnmapQueue deferredUnmap;
     std::vector<PhysicalAllocChunk> physicalChunks;
     std::map<uintptr_t, PlaceholderRegion> placeholderRegions;
-    std::map<uintptr_t, ActiveMappingRecord> activeMappings;
+    ActiveMappingTable activeMappings;
     UINT64 nextViewSerial = 0ull; // Guarded by mappingLock and never reset on unmap.
     // Reverse index of activeMappings by backing section; maintained only through
     // RecordActiveMappingLocked / EraseActiveMappingLocked (guarded by mappingLock).
@@ -1110,9 +1128,11 @@ void TracePhysicalMappingLocked(const XMemState& state, const char* event,
                                 const ActiveMappingRecord& mapping, const MapRequest* request = nullptr) noexcept;
 
 // --- xmem_placeholder.cpp ---
-std::map<uintptr_t, ActiveMappingRecord>::const_iterator FindMappingContainingLocked(
+ActiveMappingTable::const_iterator FindMappingContainingLocked(
     const XMemState& state, uintptr_t addr) noexcept;
-// Single owners of activeMappings mutation: keep the per-section reverse index in sync.
+ActiveMappingTable::const_iterator FindPoolMappingContainingLocked(
+    const XMemState& state, uintptr_t addr) noexcept;
+// Single owners of activeMappings mutation: keep the pool and section indexes in sync.
 ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRecord record);
 void EraseActiveMappingLocked(
     XMemState& state, std::map<uintptr_t, ActiveMappingRecord>::iterator it) noexcept;
@@ -1174,6 +1194,9 @@ void ForEachSectionViewLocked(
 PlaceholderRegion* FindEnclosingPlaceholderRegionLocked(
     XMemState& state, uintptr_t addr, SIZE_T size) noexcept;
 void CoalesceAdjacentFreeSegmentsLocked(
+    PlaceholderRegion& region,
+    std::map<uintptr_t, PlaceholderSegment>::iterator it) noexcept;
+void CoalesceUnmappedSegmentLocked(
     PlaceholderRegion& region,
     std::map<uintptr_t, PlaceholderSegment>::iterator it) noexcept;
 bool UnmapFullViewLocked(

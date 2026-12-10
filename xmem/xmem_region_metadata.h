@@ -70,6 +70,43 @@ BOOL WINAPI XMemCompatQueryRegionMetadata(
  * or transitions during sampling. On failure, stores zero when outGeneration
  * is non-null. */
 BOOL WINAPI XMemCompatTryGetStableMappingGeneration(UINT64* outGeneration);
+UINT64 WINAPI XMemCompatGetMappingGeneration(void);
+
+/* Physical-page transfers and virtual range lookup shared by the storage and
+ * graphics bridges. Callers resolve these entry points dynamically. */
+BOOL WINAPI XMemCompatQueryPhysicalPageSpan(
+    const ULONG_PTR* pages, UINT16 pageOffset, SIZE_T bytes, SIZE_T* outPageCount);
+BOOL WINAPI XMemCompatWritePhysicalPages(
+    const ULONG_PTR* pages, SIZE_T pageCount, UINT16 pageOffset, const void* src, SIZE_T bytes);
+BOOL WINAPI XMemCompatReadPhysicalPages(
+    const ULONG_PTR* pages, SIZE_T pageCount, UINT16 pageOffset, void* dst, SIZE_T bytes);
+typedef void (WINAPI* XMemCompatMappedRangeCallbackFn)(UINT64 virtualAddress, UINT64 bytes, void* context);
+BOOL WINAPI XMemCompatEnumMappedRangesForPhysicalPages(
+    const ULONG_PTR* pages, SIZE_T pageCount, UINT16 pageOffset, SIZE_T bytes,
+    XMemCompatMappedRangeCallbackFn callback, void* context);
+DWORD WINAPI XMemCompatQueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa);
+UINT64 WINAPI XMemCompatTranslateAliasAddress(UINT64 address);
+int WINAPI XMemCompatQueryMappedIdentity(UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64* identity);
+BOOL WINAPI XMemCompatWriteMappedChecked(
+    UINT64 titleVa, UINT64 cpuVa, UINT64 identity, const void* src, SIZE_T bytes);
+
+typedef struct XMemCompatPageGuardBatchEntryV2 {
+    UINT64 physicalId;
+    UINT64 sectionMapEpoch;
+    UINT64 peerPageVa64k;
+    UINT32 writableAliasCount;
+    UINT32 failReason;
+} XMemCompatPageGuardBatchEntryV2;
+
+/* Batch queries report one peer when exactly two aliases exist. Use the
+ * single-page query for the complete alias set when arming a page. */
+BOOL WINAPI XMemCompatQueryPageGuardInfoBatchV2(
+    UINT64 startPageVa64k, UINT32 maxPages, XMemCompatPageGuardBatchEntryV2* outEntries,
+    UINT32* outCount, UINT64* outMappingGeneration);
+BOOL WINAPI XMemCompatQueryPageGuardInfoEx(
+    UINT64 pageVa64k, UINT64* outPhysicalId, UINT64* outAliasPages64k,
+    UINT32 maxAliasPages, UINT32* outWritableAliasCount, UINT64* outSectionMapEpoch,
+    UINT64* outMappingGeneration, UINT32* outFailReason);
 
 /* Lock-free generation covering logical placeholder-pool aliases for `address`.
  * Increments when placeholder-pool topology changes, when a non-fast pool
@@ -234,6 +271,7 @@ static_assert(sizeof(XMEM_COMPAT_REGION_METADATA) == 48u,
               "XMEM_COMPAT_REGION_METADATA must remain a packed 48-byte C-ABI struct");
 static_assert(sizeof(XMemCompatPhysicalLayoutSpan) == 48u,
               "XMemCompatPhysicalLayoutSpan must remain a 48-byte C-ABI struct");
+static_assert(sizeof(XMemCompatPageGuardBatchEntryV2) == 32u);
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(XMEM_COMPAT_REGION_METADATA) == 48u,
                "XMEM_COMPAT_REGION_METADATA must remain a packed 48-byte C-ABI struct");

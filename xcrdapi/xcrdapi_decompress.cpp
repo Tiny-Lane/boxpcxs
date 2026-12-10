@@ -276,8 +276,9 @@ bool IsReadFileBufferAccessError(HRESULT hr) noexcept {
 inline std::atomic<size_t> g_totalRetainedRawScratchBytes{0u};
 
 struct RawScratchBuf {
-    static constexpr size_t kMaxRetainedBytes = 4u * 1024u * 1024u;
-    static constexpr size_t kMaxGlobalRetainedBytes = 32u * 1024u * 1024u;
+    // Preserve scratch reuse for a full 4 MiB cache hit read with its header.
+    static constexpr size_t kMaxRetainedBytes = 4u * 1024u * 1024u + BcPackDiskCache::kDataHeaderBytes;
+    static constexpr size_t kMaxGlobalRetainedBytes = 8u * kMaxRetainedBytes;
     std::unique_ptr<uint8_t[]> ptr;
     size_t cap = 0u;
 
@@ -718,7 +719,7 @@ void StorageQueue::TraceRead(const QueueEntry& entry, const char* phase, const v
         "[xcrdapi-read] %s q=%p id=%llu qpc=%lld file=%ls off=0x%llx src=0x%x "
         "dst=%p len=0x%x write=%p done=0x%x type=0x%lx base=%p z=%u bc=%u options=0x%llx hr=0x%08lx\n",
         phase, static_cast<const void*>(this), entry.traceId, ticks.QuadPart,
-        FileBasename(entry.file ? entry.file->Path() : entry.filenameSnapshot), entry.fileOffset, entry.sourceSize,
+        entry.SourceBasename(), entry.fileOffset, entry.sourceSize,
         entry.destination, entry.destinationSize, writeAddress, written, mapping.Type,
         mapping.AllocationBase, static_cast<unsigned>(entry.options.ZlibDecompress),
         static_cast<unsigned>(entry.options.BcpackMode), entry.options.AsUINT64, static_cast<DWORD>(result));
@@ -742,7 +743,6 @@ void StorageQueue::ExecuteRequest(
     } rawTrimGuard{rawScratch};
     const uint8_t* directAuditSample = nullptr;
     const XMemPhysicalBridge reqBridge = ResolveXMemPhysicalBridge();
-    const std::wstring& entryFilename = entry.file ? entry.file->Path() : entry.filenameSnapshot;
 
     const bool useZlib   = (entry.options.ZlibDecompress != 0u);
     const bool useBcPack = (entry.options.BcpackMode != DSTORAGE_BCPACK_MODE_NONE);
@@ -796,7 +796,7 @@ void StorageQueue::ExecuteRequest(
                 }
             }
             std::memset(rec.fileName, 0, sizeof(rec.fileName));
-            const wchar_t* bn = entryFilename.empty() ? L"<mem>" : FileBasename(entryFilename);
+            const wchar_t* bn = entry.SourceBasename();
             for (size_t i = 0u; i + 1u < sizeof(rec.fileName) && bn[i] != 0; ++i) {
                 rec.fileName[i] = (bn[i] < 128u) ? static_cast<char>(bn[i]) : '?';
             }
@@ -934,7 +934,7 @@ void StorageQueue::ExecuteRequest(
             MEMORY_BASIC_INFORMATION mbi{};
             VirtualQuery(entry.destination, &mbi, sizeof(mbi));
             pc_compat::Trace("[pc_compat][xcrdapi] writeDestination AV exc=0x%08lX file=%ls off=0x%llX dst=%p len=0x%X tag=0x%llX mbiState=0x%lX prot=0x%lX alloc=%p regSize=0x%zX type=0x%lX firstWrite=%p",
-                             excCode, FileBasename(entryFilename),
+                             excCode, entry.SourceBasename(),
                              static_cast<unsigned long long>(entry.fileOffset),
                              entry.destination, size,
                              static_cast<unsigned long long>(entry.cancellationTag),
@@ -1359,15 +1359,8 @@ void StorageQueue::ExecuteRequest(
     executeBcPackStage(midPtr, entry.intermediateSize);
 }
 
-namespace {
-
-struct ResolvedRequestSpans {
-    UINT64 destination = 0u;
-    UINT64 source = 0u;
-};
-
-template<typename EntryT>
-ResolvedRequestSpans ResolveRequestSpans(const EntryT& entry, const XMemPhysicalBridge& bridge) noexcept {
+StorageQueue::ResolvedRequestSpans StorageQueue::ResolveRequestSpans(
+    const QueueEntry& entry, const XMemPhysicalBridge& bridge) noexcept {
     ResolvedRequestSpans spans{};
     if (entry.cancelled || FAILED(entry.preError)) return spans;
     if (!entry.options.DestinationIsPhysicalPages && entry.destinationSize) {
@@ -1382,12 +1375,14 @@ ResolvedRequestSpans ResolveRequestSpans(const EntryT& entry, const XMemPhysical
     return spans;
 }
 
-template <typename EntryT>
+namespace {
+
+template <typename EntryT, typename SpansT>
 bool EntriesOverlap(
     const EntryT& a,
-    const ResolvedRequestSpans& aSpans,
+    const SpansT& aSpans,
     const EntryT& b,
-    const ResolvedRequestSpans& bSpans) noexcept {
+    const SpansT& bSpans) noexcept {
     if (a.cancelled || b.cancelled || FAILED(a.preError) || FAILED(b.preError)) {
         return false;
     }
@@ -1731,6 +1726,7 @@ std::unique_ptr<StorageQueue::InFlightSlot> StorageQueue::AcquireSlotLocked(Queu
     slot->outcome.detail.clear();
     slot->queue = this;
     slot->entry = std::move(e);
+    slot->resolvedMapGen = 0u;
     return slot;
 }
 
@@ -1741,7 +1737,6 @@ void StorageQueue::RecycleSlotLocked(std::unique_ptr<InFlightSlot> slot) noexcep
     if (m_slotFreeList.size() < 256u) {
         slot->entry.destPageArray.clear();
         slot->entry.srcPageArray.clear();
-        slot->entry.filenameSnapshot.clear();
         slot->outcome.detail.clear();
         slot->queue = nullptr;
         m_slotFreeList.push_back(std::move(slot));
@@ -1798,13 +1793,25 @@ void StorageQueue::DispatchPendingLocked(bool fromPoolWorker) noexcept {
     const XMemPhysicalBridge bridge = hasPool ? ResolveXMemPhysicalBridge() : XMemPhysicalBridge{};
 
     m_dispatchScratch.clear();
-    // The mapping can change between dispatch passes. Resolve each unfinished
-    // slot at most once per pass instead of scanning its full range per pair.
-    std::array<ResolvedRequestSpans, kMaxUnfinishedWindow> spans;
-    if (hasPool && (m_pendingReqCount > 0u || !m_submitted.empty())) {
-        for (size_t i = 0u; i < m_unfinishedReqs.size(); ++i) {
-            spans[i] = ResolveRequestSpans(m_unfinishedReqs[i]->entry, bridge);
+    UINT64 mapGen = 0u;
+    const auto sampleGeneration = bridge.tryGetStableMappingGeneration;
+    const bool needsOverlap = hasPool && (m_pendingReqCount > 0u || CanDispatchFromSubmittedLocked());
+    if (needsOverlap && sampleGeneration && !sampleGeneration(&mapGen)) mapGen = 0u;
+    const auto resolveSlot = [&](InFlightSlot& slot) {
+        if (mapGen && slot.resolvedMapGen == mapGen) return;
+        slot.resolvedMapGen = 0u;
+        // Unknown aliases keep FIFO order during an XMem mapping batch.
+        slot.resolvedSpans = (!sampleGeneration || mapGen)
+            ? ResolveRequestSpans(slot.entry, bridge) : ResolvedRequestSpans{};
+        UINT64 after = 0u;
+        if (mapGen && sampleGeneration(&after) && after == mapGen) {
+            slot.resolvedMapGen = mapGen;
+        } else if (sampleGeneration) {
+            slot.resolvedSpans = {};
         }
+    };
+    if (needsOverlap) {
+        for (InFlightSlot* slot : m_unfinishedReqs) resolveSlot(*slot);
     }
 
     if (hasPool && m_pendingReqCount > 0u) {
@@ -1818,13 +1825,14 @@ void StorageQueue::DispatchPendingLocked(bool fromPoolWorker) noexcept {
                 candidate->skippedCancelled = true;
                 candidate->state = SlotState::Done;
                 --m_pendingReqCount;
-                std::move(spans.data() + i + 1u, spans.data() + m_unfinishedReqs.size(), spans.data() + i);
                 m_unfinishedReqs.erase(m_unfinishedReqs.begin() + static_cast<ptrdiff_t>(i));
                 continue;
             }
             bool conflict = false;
             for (size_t j = 0u; j < i; ++j) {
-                if (EntriesOverlap(m_unfinishedReqs[j]->entry, spans[j], candidate->entry, spans[i])) {
+                const auto& earlier = *m_unfinishedReqs[j];
+                if (EntriesOverlap(earlier.entry, earlier.resolvedSpans,
+                                   candidate->entry, candidate->resolvedSpans)) {
                     conflict = true;
                     break;
                 }
@@ -1869,15 +1877,15 @@ void StorageQueue::DispatchPendingLocked(bool fromPoolWorker) noexcept {
             m_inFlight.push_back(std::move(slotPtr));
         } else {
             bool conflict = false;
-            const auto slotSpans = ResolveRequestSpans(slot->entry, bridge);
-            for (size_t i = 0u; i < m_unfinishedReqs.size(); ++i) {
-                if (EntriesOverlap(m_unfinishedReqs[i]->entry, spans[i], slot->entry, slotSpans)) {
+            resolveSlot(*slot);
+            for (const InFlightSlot* earlier : m_unfinishedReqs) {
+                if (EntriesOverlap(earlier->entry, earlier->resolvedSpans,
+                                   slot->entry, slot->resolvedSpans)) {
                     conflict = true;
                     break;
                 }
             }
             m_inFlight.push_back(std::move(slotPtr));
-            spans[m_unfinishedReqs.size()] = slotSpans;
             m_unfinishedReqs.push_back(slot);
             if (!conflict) {
                 slot->state = SlotState::Running;
@@ -2004,8 +2012,6 @@ void StorageQueue::CommitDoneRequestsLocked(std::unique_lock<std::mutex>& lock) 
             }
         } else {
             ++m_batchReqCount;
-            const std::wstring& reqPath = reqEntry.file ? reqEntry.file->Path() : reqEntry.filenameSnapshot;
-            const wchar_t* baseName = reqPath.empty() ? L"<mem>" : FileBasename(reqPath);
             const bool isBcPackReq = (reqEntry.options.BcpackMode != DSTORAGE_BCPACK_MODE_NONE);
             lastWaveReqIdx = i;
             if (!isBcPackReq) {
@@ -2025,20 +2031,18 @@ void StorageQueue::CommitDoneRequestsLocked(std::unique_lock<std::mutex>& lock) 
                 }
                 if (SUCCEEDED(m_batchFirstFailure)) {
                     m_batchFirstFailure = outcome.hr;
-                    m_batchFirstFailFile = baseName;
+                    m_batchFirstFailFile = reqEntry.SourceBasename();
                 }
             }
         }
     }
     if (lastWaveReqIdx != SIZE_MAX) {
         const QueueEntry& e = m_commitScratch[lastWaveReqIdx]->entry;
-        const std::wstring& p = e.file ? e.file->Path() : e.filenameSnapshot;
-        m_batchLastReqFile = p.empty() ? L"<mem>" : FileBasename(p);
+        m_batchLastReqFile = e.SourceBasename();
     }
     if (lastWaveNonBcPackIdx != SIZE_MAX) {
         const QueueEntry& e = m_commitScratch[lastWaveNonBcPackIdx]->entry;
-        const std::wstring& p = e.file ? e.file->Path() : e.filenameSnapshot;
-        m_batchLastNonBcPackFile = p.empty() ? L"<mem>" : FileBasename(p);
+        m_batchLastNonBcPackFile = e.SourceBasename();
     }
     for (auto& slotPtr : m_commitScratch) {
         slotPtr->entry.ReleaseRefs();

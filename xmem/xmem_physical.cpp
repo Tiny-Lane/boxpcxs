@@ -1559,8 +1559,9 @@ BOOL QueryPageGuardInfoInternal(
 
     const UINT64 firstPfn = static_cast<UINT64>(view.pfn) + static_cast<UINT64>(offInView / kPage4KiB);
     const UINT64 lastPfn = firstPfn + static_cast<UINT64>(kPage64KiB / kPage4KiB) - 1ull;
+    // Keep PFN retirement excluded through the exact page-epoch sample.
+    SrwSharedLock physical(state.physicalLock);
     {
-        SrwSharedLock physical(state.physicalLock);
         for (UINT64 pfn = firstPfn; pfn <= lastPfn;) {
             const auto chunkIt = std::upper_bound(
                 state.physicalChunks.begin(), state.physicalChunks.end(), pfn,
@@ -1663,34 +1664,12 @@ BOOL QueryPageGuardInfoInternal(
 
 } // namespace
 
-extern "C" {
-
-struct XMemCompatPageGuardBatchEntry {
-    UINT64 physicalId;
-    UINT64 sectionMapEpoch;
-    UINT32 writableAliasCount;
-    UINT32 failReason;
-};
-
-struct XMemCompatPageGuardBatchEntryV2 {
-    UINT64 physicalId;
-    UINT64 sectionMapEpoch;
-    UINT64 peerPageVa64k;
-    UINT32 writableAliasCount;
-    UINT32 failReason;
-};
-
-} // extern "C"
-
-namespace {
-
-template <typename EntryT, bool kWritePeer>
-BOOL QueryPageGuardInfoBatchImpl(
+extern "C" BOOL WINAPI XMemCompatQueryPageGuardInfoBatchV2(
     UINT64 startPageVa64k,
     UINT32 maxPages,
-    EntryT* outEntries,
+    XMemCompatPageGuardBatchEntryV2* outEntries,
     UINT32* outCount,
-    UINT64* outMappingGeneration) noexcept {
+    UINT64* outMappingGeneration) {
     if (outCount) *outCount = 0u;
     if (outMappingGeneration) *outMappingGeneration = 0ull;
     if (!outEntries || !outCount || maxPages == 0u) {
@@ -1698,7 +1677,7 @@ BOOL QueryPageGuardInfoBatchImpl(
     }
     constexpr UINT32 kMaxBatchPages = 128u;
     const UINT32 limit = (std::min)(maxPages, kMaxBatchPages);
-    std::memset(outEntries, 0, static_cast<size_t>(limit) * sizeof(EntryT));
+    std::memset(outEntries, 0, static_cast<size_t>(limit) * sizeof(*outEntries));
     if (startPageVa64k < 0x10000ull ||
         (startPageVa64k & (kPage64KiB - 1u)) != 0ull ||
         static_cast<UINT64>(limit) * kPage64KiB >
@@ -1719,7 +1698,7 @@ BOOL QueryPageGuardInfoBatchImpl(
     while (produced < limit && !stopped) {
         const uintptr_t runVa = static_cast<uintptr_t>(
             startPageVa64k + static_cast<UINT64>(produced) * kPage64KiB);
-        const auto mapIt = FindMappingContainingLocked(state, runVa);
+        const auto mapIt = FindPoolMappingContainingLocked(state, runVa);
         if (mapIt == state.activeMappings.end()) {
             if (produced == 0u) outEntries[0].failReason = 2u;
             break;
@@ -1903,9 +1882,7 @@ BOOL QueryPageGuardInfoBatchImpl(
 
             outEntries[produced].physicalId = firstPfn;
             outEntries[produced].sectionMapEpoch = section->QueryPageMapEpoch(secOff);
-            if constexpr (kWritePeer) {
-                outEntries[produced].peerPageVa64k = peerVa64;
-            }
+            outEntries[produced].peerPageVa64k = peerVa64;
             outEntries[produced].writableAliasCount = aliasCount;
             outEntries[produced].failReason = 0u;
             ++produced;
@@ -1917,29 +1894,7 @@ BOOL QueryPageGuardInfoBatchImpl(
     return produced > 0u ? TRUE : FALSE;
 }
 
-} // namespace
-
 extern "C" {
-
-BOOL WINAPI XMemCompatQueryPageGuardInfoBatch(
-    UINT64 startPageVa64k,
-    UINT32 maxPages,
-    XMemCompatPageGuardBatchEntry* outEntries,
-    UINT32* outCount,
-    UINT64* outMappingGeneration) {
-    return QueryPageGuardInfoBatchImpl<XMemCompatPageGuardBatchEntry, false>(
-        startPageVa64k, maxPages, outEntries, outCount, outMappingGeneration);
-}
-
-BOOL WINAPI XMemCompatQueryPageGuardInfoBatchV2(
-    UINT64 startPageVa64k,
-    UINT32 maxPages,
-    XMemCompatPageGuardBatchEntryV2* outEntries,
-    UINT32* outCount,
-    UINT64* outMappingGeneration) {
-    return QueryPageGuardInfoBatchImpl<XMemCompatPageGuardBatchEntryV2, true>(
-        startPageVa64k, maxPages, outEntries, outCount, outMappingGeneration);
-}
 
 BOOL WINAPI XMemCompatQueryPageGuardInfoEx(
     UINT64 pageVa64k,
@@ -1953,26 +1908,6 @@ BOOL WINAPI XMemCompatQueryPageGuardInfoEx(
     return QueryPageGuardInfoInternal(
         pageVa64k, outPhysicalId, outAliasPages64k, maxAliasPages,
         outWritableAliasCount, outSectionMapEpoch, outMappingGeneration, outFailReason);
-}
-
-BOOL WINAPI XMemCompatQueryPageGuardInfo(
-    UINT64 pageVa64k,
-    UINT64* outPhysicalId,
-    UINT64* outPeerPageVa64k,
-    UINT32* outWritableAliasCount,
-    UINT64* outSectionMapEpoch,
-    UINT64* outMappingGeneration) {
-    if (outPeerPageVa64k) *outPeerPageVa64k = 0ull;
-    UINT64 aliases[2]{};
-    UINT32 aliasCount = 0u;
-    const BOOL ok = QueryPageGuardInfoInternal(
-        pageVa64k, outPhysicalId, aliases, 2u, &aliasCount,
-        outSectionMapEpoch, outMappingGeneration, nullptr);
-    if (outWritableAliasCount) *outWritableAliasCount = aliasCount;
-    if (ok && outPeerPageVa64k && aliasCount == 2u) {
-        *outPeerPageVa64k = aliases[1];
-    }
-    return ok;
 }
 
 } // extern "C"

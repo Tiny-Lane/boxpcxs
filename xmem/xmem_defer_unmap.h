@@ -32,7 +32,6 @@ inline constexpr SIZE_T kMaxDeferUnmapMaxPendingBytes = 1024u * 1024u * 1024u;
 struct DeferredUnmapReapEntry {
     uintptr_t ownerRegionBase = 0;
     uintptr_t viewAddr = 0;
-    bool coalesceFreed = true;
 };
 
 // Background FIFO unmap queue (mapdefer pattern).
@@ -72,7 +71,6 @@ public:
         ULONG_PTR pfnStart,
         ULONG_PTR pfnEnd,
         bool placeholderBacked,
-        bool coalesceFreed,
         const std::shared_ptr<SectionBlock>& section) noexcept;
 
     // Drain all pending deferred unmaps overlapping [start, end).
@@ -109,7 +107,6 @@ private:
         const SectionBlock* sectionRaw = nullptr;
         std::shared_ptr<SectionBlock> section;
         bool placeholderBacked = true;
-        bool coalesceFreed = true;
         bool inFlight = false;
     };
 
@@ -119,7 +116,6 @@ private:
         uintptr_t ownerRegionBase = 0;
         std::shared_ptr<SectionBlock> section;
         bool placeholderBacked = true;
-        bool coalesceFreed = true;
     };
 
     static VOID CALLBACK WorkCallbackStatic(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work);
@@ -163,6 +159,5 @@ private:
 void ReapCompletedDeferredUnmapsLocked(XMemState& state) noexcept;
 void DrainDeferredUnmapsRangeLocked(XMemState& state, uintptr_t start, uintptr_t end) noexcept;
 void DrainAllDeferredUnmapsLocked(XMemState& state) noexcept;
-void FinalizeEmptyDeferredRegionsLocked(XMemState& state) noexcept;
 
 } // namespace pc_compat::xmem

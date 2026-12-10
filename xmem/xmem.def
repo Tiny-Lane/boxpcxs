@@ -16,8 +16,6 @@ EXPORTS
     XMemCompatQueryMappedIdentity @13
     XMemCompatQueryMappedIdentityRange @14
     XMemCompatQueryMemoryAccounting @15
-    XMemCompatQueryPageGuardInfo @16
-    XMemCompatQueryPageGuardInfoBatch @17
     XMemCompatQueryPageGuardInfoBatchV2 @18
     XMemCompatQueryPageGuardInfoEx @19
     XMemCompatQueryPhysicalAliases @20

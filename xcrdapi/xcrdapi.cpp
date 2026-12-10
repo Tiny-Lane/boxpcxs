@@ -130,6 +130,9 @@ XMemPhysicalBridge ResolveXMemPhysicalBridge() noexcept {
         GetProcAddress(xmem, "XMemCompatEnumMappedRangesForPhysicalPages"));
     resolved.queryUmaRange = reinterpret_cast<XMemPhysicalBridge::QueryUmaRangeFn>(
         GetProcAddress(xmem, "XMemCompatQueryUmaRange"));
+    resolved.tryGetStableMappingGeneration =
+        reinterpret_cast<XMemPhysicalBridge::TryGetStableMappingGenerationFn>(
+            GetProcAddress(xmem, "XMemCompatTryGetStableMappingGeneration"));
 
     if (!resolved.Available()) {
         return resolved;
@@ -227,15 +230,10 @@ constexpr uint32_t kWriteNotifyRingMask = kWriteNotifyRingCapacity - 1u;
 // non-atomic payloads from a producer overwriting a wrapped slot.
 SRWLOCK g_writeNotifyRingLock = SRWLOCK_INIT;
 
-struct WriteNotifySlot {
-    void* destVa = nullptr;
-    uint64_t byteSize = 0ull;
-};
-
-std::atomic<bool> g_writeNotifyRingActive{false};
+std::atomic<XcrdapiWriteRange*> g_writeNotifyRingActive{nullptr};
+std::unique_ptr<XcrdapiWriteRange[]> g_writeNotifyRing;
 std::atomic<bool> g_writeNotifyCallbackActive{false};
 std::atomic<uint64_t> g_writeNotifyWriteSeq{0ull};
-WriteNotifySlot g_writeNotifyRing[kWriteNotifyRingCapacity]{};
 
 SRWLOCK g_writeNotifyCallbackLock = SRWLOCK_INIT;
 XcrdapiWriteNotifyCallbackFn g_writeNotifyCallback = nullptr;
@@ -243,6 +241,18 @@ void* g_writeNotifyCallbackCtx = nullptr;
 
 SRWLOCK g_writeNotifySharedCursorLock = SRWLOCK_INIT;
 uint64_t g_writeNotifySharedCursor = 0ull;
+
+bool ActivateWriteNotifyRing() noexcept {
+    if (g_writeNotifyRingActive.load(std::memory_order_acquire)) return true;
+    AcquireSRWLockExclusive(&g_writeNotifyRingLock);
+    if (!g_writeNotifyRing) {
+        g_writeNotifyRing.reset(new (std::nothrow) XcrdapiWriteRange[kWriteNotifyRingCapacity]{});
+        g_writeNotifyRingActive.store(g_writeNotifyRing.get(), std::memory_order_release);
+    }
+    const bool active = g_writeNotifyRing != nullptr;
+    ReleaseSRWLockExclusive(&g_writeNotifyRingLock);
+    return active;
+}
 
 uint32_t DrainWriteNotifyRingFromCursor(
     XcrdapiWriteRange* outRanges,
@@ -262,9 +272,7 @@ uint32_t DrainWriteNotifyRingFromCursor(
 
     uint32_t count = 0u;
     while (count < maxRanges && cursor < writeSeq) {
-        const WriteNotifySlot& slot = g_writeNotifyRing[cursor & kWriteNotifyRingMask];
-        outRanges[count].destVa = slot.destVa;
-        outRanges[count].byteSize = slot.byteSize;
+        outRanges[count] = g_writeNotifyRing[cursor & kWriteNotifyRingMask];
         ++count;
         ++cursor;
     }
@@ -283,16 +291,14 @@ void NotifyCompletedWriteRanges(const XcrdapiWriteRange* ranges, size_t count) n
     if (!ranges || count == 0u) {
         return;
     }
-    if (g_writeNotifyRingActive.load(std::memory_order_acquire)) {
+    if (auto* ring = g_writeNotifyRingActive.load(std::memory_order_acquire)) {
         AcquireSRWLockExclusive(&g_writeNotifyRingLock);
         uint64_t seq = g_writeNotifyWriteSeq.load(std::memory_order_relaxed);
         for (size_t i = 0u; i < count; ++i) {
             if (!ranges[i].destVa || ranges[i].byteSize == 0ull) {
                 continue;
             }
-            WriteNotifySlot& slot = g_writeNotifyRing[seq & kWriteNotifyRingMask];
-            slot.destVa = ranges[i].destVa;
-            slot.byteSize = ranges[i].byteSize;
+            ring[seq & kWriteNotifyRingMask] = ranges[i];
             ++seq;
         }
         g_writeNotifyWriteSeq.store(seq, std::memory_order_release);
@@ -332,7 +338,7 @@ extern "C" uint32_t WINAPI XcrdapiDrainCompletedWriteRanges(
     uint32_t maxRanges,
     uint64_t* ioCursor) {
     // Only a pull consumer opts in to ring publication. Push users never take its writer lock.
-    xcrdapi_internal::g_writeNotifyRingActive.store(true, std::memory_order_release);
+    if (!xcrdapi_internal::ActivateWriteNotifyRing()) return 0u;
     if (!outRanges || maxRanges == 0u) {
         if (ioCursor) {
             *ioCursor = xcrdapi_internal::g_writeNotifyWriteSeq.load(std::memory_order_acquire);

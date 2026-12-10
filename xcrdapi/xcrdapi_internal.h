@@ -1,8 +1,9 @@
 #pragma once
 
 #include "dstorage_xs_abi.h"
-#include "xcrdapi_write_notify.h"
+#include "../common/xcrdapi_write_notify_abi.h"
 #include "../common/page_audit_ring.h"
+#include "../xmem/xmem_region_metadata.h"
 
 #include <algorithm>
 #include <array>
@@ -101,17 +102,18 @@ inline void CopyTruncatedWide(wchar_t* dst, size_t dstCap, const std::wstring& s
 }
 
 struct XMemPhysicalBridge {
-    using QuerySpanFn = BOOL(WINAPI*)(const ULONG_PTR*, UINT16, SIZE_T, SIZE_T*);
-    using WritePagesFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, const void*, SIZE_T);
-    using ReadPagesFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, void*, SIZE_T);
-    using MappedRangeCallbackFn = void(WINAPI*)(UINT64, UINT64, void*);
-    using EnumMappedRangesFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, SIZE_T, MappedRangeCallbackFn, void*);
-    using QueryUmaRangeFn = DWORD(WINAPI*)(UINT64, SIZE_T, UINT64*);
+    using QuerySpanFn = decltype(&XMemCompatQueryPhysicalPageSpan);
+    using WritePagesFn = decltype(&XMemCompatWritePhysicalPages);
+    using ReadPagesFn = decltype(&XMemCompatReadPhysicalPages);
+    using EnumMappedRangesFn = decltype(&XMemCompatEnumMappedRangesForPhysicalPages);
+    using QueryUmaRangeFn = decltype(&XMemCompatQueryUmaRange);
+    using TryGetStableMappingGenerationFn = decltype(&XMemCompatTryGetStableMappingGeneration);
     QuerySpanFn querySpan = nullptr;
     WritePagesFn writePages = nullptr;
     ReadPagesFn readPages = nullptr;
     EnumMappedRangesFn enumMappedRanges = nullptr;
     QueryUmaRangeFn queryUmaRange = nullptr;
+    TryGetStableMappingGenerationFn tryGetStableMappingGeneration = nullptr;
 
     bool Available() const noexcept {
         return querySpan && writePages && readPages;
@@ -338,7 +340,6 @@ private:
         UINT16 destPageOffset = 0u;
         UINT32 destinationSize = 0u;
         StorageFile* file = nullptr;
-        std::wstring filenameSnapshot;
         UINT64 fileOffset = 0u;
         void* source = nullptr;
         std::vector<ULONG_PTR> srcPageArray;
@@ -361,6 +362,9 @@ private:
         // Win32 event payload
         HANDLE eventHandle = nullptr;
 
+        const wchar_t* SourceBasename() const noexcept {
+            return file && !file->Path().empty() ? FileBasename(file->Path()) : L"<mem>";
+        }
         void ReleaseRefs() noexcept;
     };
 
@@ -368,6 +372,11 @@ private:
         Pending,
         Running,
         Done
+    };
+
+    struct ResolvedRequestSpans {
+        UINT64 destination = 0u;
+        UINT64 source = 0u;
     };
 
     struct InFlightSlot {
@@ -379,6 +388,8 @@ private:
         RequestExecOutcome outcome{};
         StorageQueue* queue = nullptr;
         QueueEntry entry{};
+        ResolvedRequestSpans resolvedSpans{};
+        UINT64 resolvedMapGen = 0u;
     };
 
     struct QueueChannel {
@@ -403,6 +414,8 @@ private:
     void RecycleSlotLocked(std::unique_ptr<InFlightSlot> slot) noexcept;
     bool HasContinuousPoolLocked() const noexcept;
     bool CanDispatchFromSubmittedLocked() const noexcept;
+    static ResolvedRequestSpans ResolveRequestSpans(const QueueEntry& entry,
+                                                   const XMemPhysicalBridge& bridge) noexcept;
     void DispatchPendingLocked(bool fromPoolWorker) noexcept;
     bool TryRunInlineSmallBatchLocked(std::unique_lock<std::mutex>& lock) noexcept;
     void CommitDoneRequestsLocked(std::unique_lock<std::mutex>& lock) noexcept;

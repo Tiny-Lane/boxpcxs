@@ -42,7 +42,7 @@ struct DiskDataHeader {
     uint64_t keyHashLo;
     uint64_t keyHashHi;
 };
-static_assert(sizeof(DiskDataHeader) == 32u, "DiskDataHeader must be 32 bytes");
+static_assert(sizeof(DiskDataHeader) == BcPackDiskCache::kDataHeaderBytes);
 
 struct DiskIndexRecord {
     uint32_t magic;
@@ -446,7 +446,7 @@ public:
         }
         ReleaseSRWLockShared(&shard.lock);
 
-        if (!found || entry.payloadSize != dstSize) {
+        if (!found || entry.payloadSize != dstSize || dstSize > UINT32_MAX - sizeof(DiskDataHeader)) {
             m_misses.fetch_add(1u, std::memory_order_relaxed);
             MaybeLogTelemetry(false);
             return nullptr;
@@ -466,20 +466,23 @@ public:
             }
         }
 
-        uint8_t* dst = acquireScratch(scratchContext, dstSize);
-        if (!dst) return nullptr;
+        // Read the on-disk identity with the payload in the same I/O. An
+        // index from a different data file cannot validate the payload alone.
+        const auto recordSize = dstSize + static_cast<UINT32>(sizeof(DiskDataHeader));
+        uint8_t* record = acquireScratch(scratchContext, recordSize);
+        if (!record) return nullptr;
 
         UINT32 totalRead = 0u;
-        UINT64 curOffset = entry.payloadOffset;
-        while (totalRead < dstSize) {
+        UINT64 curOffset = entry.payloadOffset - sizeof(DiskDataHeader);
+        while (totalRead < recordSize) {
             OVERLAPPED ov{};
             ov.Offset     = static_cast<DWORD>(curOffset & 0xFFFFFFFFULL);
             ov.OffsetHigh = static_cast<DWORD>(curOffset >> 32u);
             ov.hEvent     = overlapEvent;
 
-            const DWORD toRead = static_cast<DWORD>((std::min<UINT32>)(dstSize - totalRead, 0x40000000u));
+            const DWORD toRead = static_cast<DWORD>((std::min<UINT32>)(recordSize - totalRead, 0x40000000u));
             DWORD bytesRead = 0u;
-            if (!ReadFile(hRead, dst + totalRead, toRead, &bytesRead, &ov) &&
+            if (!ReadFile(hRead, record + totalRead, toRead, &bytesRead, &ov) &&
                 (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult(hRead, &ov, &bytesRead, TRUE))) {
                 m_misses.fetch_add(1u, std::memory_order_relaxed);
                 return nullptr;
@@ -492,7 +495,13 @@ public:
             curOffset += bytesRead;
         }
 
-        if (ComputeCrc32c(dst, dstSize) != entry.payloadCrc32c) {
+        DiskDataHeader header{};
+        std::memcpy(&header, record, sizeof(header));
+        uint8_t* const dst = record + sizeof(header);
+        if (header.magic != kDataHeaderMagic || header.version != kIndexFormatVersion ||
+            header.payloadSize != dstSize || header.payloadCrc32c != entry.payloadCrc32c ||
+            header.keyHashLo != fp.lo || header.keyHashHi != fp.hi ||
+            ComputeCrc32c(dst, dstSize) != entry.payloadCrc32c) {
             m_misses.fetch_add(1u, std::memory_order_relaxed);
             return nullptr;
         }

@@ -2,6 +2,7 @@
 
 #include "scarlett_memory_domains.h"
 #include "scarlett_page_epochs.h"
+#include "../../xmem/xmem_region_metadata.h"
 
 #include <algorithm>
 #include <bit>
@@ -1098,59 +1099,26 @@ void DecrementSaturating(std::atomic<uint64_t>& counter) noexcept {
     }
 }
 
-struct XMemCompatPageGuardBatchEntryAbi {
-    UINT64 physicalId;
-    UINT64 sectionMapEpoch;
-    UINT32 writableAliasCount;
-    UINT32 failReason;
-};
-
-struct XMemCompatPageGuardBatchEntryV2Abi {
-    UINT64 physicalId;
-    UINT64 sectionMapEpoch;
-    UINT64 peerPageVa64k;
-    UINT32 writableAliasCount;
-    UINT32 failReason;
-};
-
 struct XmemPageGuardBridgeApi {
-    using QueryPageGuardInfoBatchFn =
-        BOOL(WINAPI*)(UINT64, UINT32, XMemCompatPageGuardBatchEntryAbi*, UINT32*, UINT64*);
-    using QueryPageGuardInfoBatchV2Fn =
-        BOOL(WINAPI*)(UINT64, UINT32, XMemCompatPageGuardBatchEntryV2Abi*, UINT32*, UINT64*);
-    using QueryPageGuardInfoExFn =
-        BOOL(WINAPI*)(UINT64, UINT64*, UINT64*, UINT32, UINT32*, UINT64*, UINT64*, UINT32*);
-    using QueryPageGuardInfoFn = BOOL(WINAPI*)(UINT64, UINT64*, UINT64*, UINT32*, UINT64*, UINT64*);
-    using MappingGenFn = UINT64(WINAPI*)();
-    QueryPageGuardInfoBatchFn queryPageGuardInfoBatch = nullptr;
+    using QueryPageGuardInfoBatchV2Fn = decltype(&XMemCompatQueryPageGuardInfoBatchV2);
+    using QueryPageGuardInfoExFn = decltype(&XMemCompatQueryPageGuardInfoEx);
+    using MappingGenFn = decltype(&XMemCompatGetMappingGeneration);
     QueryPageGuardInfoBatchV2Fn queryPageGuardInfoBatchV2 = nullptr;
     QueryPageGuardInfoExFn queryPageGuardInfoEx = nullptr;
-    QueryPageGuardInfoFn queryPageGuardInfo = nullptr;
     MappingGenFn mappingGen = nullptr;
 };
 
 XmemPageGuardBridgeApi ResolveXmemPageGuardBridge() noexcept {
-    static std::atomic<XmemPageGuardBridgeApi::QueryPageGuardInfoBatchFn> s_queryBatch{nullptr};
     static std::atomic<XmemPageGuardBridgeApi::QueryPageGuardInfoBatchV2Fn> s_queryBatchV2{nullptr};
     static std::atomic<XmemPageGuardBridgeApi::QueryPageGuardInfoExFn> s_queryEx{nullptr};
-    static std::atomic<XmemPageGuardBridgeApi::QueryPageGuardInfoFn> s_query{nullptr};
     static std::atomic<XmemPageGuardBridgeApi::MappingGenFn> s_gen{nullptr};
     static std::atomic<HMODULE> s_checkedMod{nullptr};
-    auto qb = s_queryBatch.load(std::memory_order_acquire);
     auto qb2 = s_queryBatchV2.load(std::memory_order_acquire);
     auto qx = s_queryEx.load(std::memory_order_acquire);
-    auto q = s_query.load(std::memory_order_acquire);
     auto g = s_gen.load(std::memory_order_acquire);
-    if (!qb || !qb2 || !qx || !q || !g) {
+    if (!qb2 || !qx || !g) {
         if (const HMODULE mod = GetModuleHandleW(L"xmem.dll")) {
             if (mod != s_checkedMod.load(std::memory_order_acquire)) {
-                if (!qb) {
-                    qb = reinterpret_cast<XmemPageGuardBridgeApi::QueryPageGuardInfoBatchFn>(
-                        GetProcAddress(mod, "XMemCompatQueryPageGuardInfoBatch"));
-                    if (qb) {
-                        s_queryBatch.store(qb, std::memory_order_release);
-                    }
-                }
                 if (!qb2) {
                     qb2 = reinterpret_cast<XmemPageGuardBridgeApi::QueryPageGuardInfoBatchV2Fn>(
                         GetProcAddress(mod, "XMemCompatQueryPageGuardInfoBatchV2"));
@@ -1165,13 +1133,6 @@ XmemPageGuardBridgeApi ResolveXmemPageGuardBridge() noexcept {
                         s_queryEx.store(qx, std::memory_order_release);
                     }
                 }
-                if (!q) {
-                    q = reinterpret_cast<XmemPageGuardBridgeApi::QueryPageGuardInfoFn>(
-                        GetProcAddress(mod, "XMemCompatQueryPageGuardInfo"));
-                    if (q) {
-                        s_query.store(q, std::memory_order_release);
-                    }
-                }
                 if (!g) {
                     g = reinterpret_cast<XmemPageGuardBridgeApi::MappingGenFn>(
                         GetProcAddress(mod, "XMemCompatGetMappingGeneration"));
@@ -1181,15 +1142,13 @@ XmemPageGuardBridgeApi ResolveXmemPageGuardBridge() noexcept {
                 }
                 s_checkedMod.store(mod, std::memory_order_release);
             } else {
-                qb = s_queryBatch.load(std::memory_order_acquire);
                 qb2 = s_queryBatchV2.load(std::memory_order_acquire);
                 qx = s_queryEx.load(std::memory_order_acquire);
-                q = s_query.load(std::memory_order_acquire);
                 g = s_gen.load(std::memory_order_acquire);
             }
         }
     }
-    return {qb, qb2, qx, q, g};
+    return {qb2, qx, g};
 }
 
 } // namespace
@@ -2518,7 +2477,7 @@ bool ScarlettReadOnlyPageGuard::QueryXmemMappedPageGuardProof(
         return false;
     }
     const auto api = ResolveXmemPageGuardBridge();
-    if ((!api.queryPageGuardInfoEx && !api.queryPageGuardInfo) || !api.mappingGen) {
+    if (!api.queryPageGuardInfoEx || !api.mappingGen) {
         if (outFailReason) {
             *outFailReason = 100u; // bridge unavailable
         }
@@ -2531,22 +2490,9 @@ bool ScarlettReadOnlyPageGuard::QueryXmemMappedPageGuardProof(
     UINT64 secEpoch = 0ull;
     UINT64 mapGen = 0ull;
     UINT32 xmemReason = 0u;
-    BOOL ok = FALSE;
-    if (api.queryPageGuardInfoEx) {
-        ok = api.queryPageGuardInfoEx(
-            candidatePage64k, &physId, aliases, kMaxXmemAliases,
-            &aliasCount, &secEpoch, &mapGen, &xmemReason);
-    } else {
-        UINT64 peerVa = 0ull;
-        ok = api.queryPageGuardInfo(
-            candidatePage64k, &physId, &peerVa, &aliasCount, &secEpoch, &mapGen);
-        if (ok) {
-            aliases[0] = candidatePage64k;
-            if (aliasCount == 2u) {
-                aliases[1] = peerVa;
-            }
-        }
-    }
+    const BOOL ok = api.queryPageGuardInfoEx(
+        candidatePage64k, &physId, aliases, kMaxXmemAliases,
+        &aliasCount, &secEpoch, &mapGen, &xmemReason);
     if (!ok || physId == 0ull || aliasCount == 0u || secEpoch == 0ull || mapGen == 0ull) {
         if (outFailReason) {
             *outFailReason = (xmemReason != 0u) ? xmemReason : 2u;
@@ -2598,10 +2544,6 @@ bool ScarlettReadOnlyPageGuard::TryArmXmemMappedPage(
     if (proof.writableAliasCount > kMaxXmemAliases || proof.aliasSetHash == 0ull) {
         return false;
     }
-    const auto api = ResolveXmemPageGuardBridge();
-    if (!api.queryPageGuardInfoEx && proof.writableAliasCount > 2u) {
-        return false;
-    }
     for (uint32_t i = 0u; i < proof.writableAliasCount; ++i) {
         if (proof.aliasPages[i] < 0x10000ull ||
             (proof.aliasPages[i] & (kPageBytes - 1u)) != 0ull) {
@@ -2632,6 +2574,7 @@ bool ScarlettReadOnlyPageGuard::TryArmXmemMappedPage(
     }
 
     // Close any concurrent XMem mapping race during VirtualProtect.
+    const auto api = ResolveXmemPageGuardBridge();
     const uint64_t postGen = api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
     if (postGen == 0ull) {
         disarmAllAliases();
@@ -2992,7 +2935,7 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousXmemSingleAliasRun(
     uint32_t pfnSlots[kMaxBatchArmPages]{};
     size_t candidatePages = 0u;
     const auto api = ResolveXmemPageGuardBridge();
-    if (api.queryPageGuardInfoBatch) {
+    if (api.queryPageGuardInfoBatchV2) {
         size_t readyPages = 0u;
         for (size_t k = 0u; k < availPages; ++k) {
             const uint64_t page = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
@@ -3005,10 +2948,10 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousXmemSingleAliasRun(
         if (readyPages < 2u) {
             return 0u;
         }
-        XMemCompatPageGuardBatchEntryAbi batchEntries[kMaxBatchArmPages]{};
+        XMemCompatPageGuardBatchEntryV2 batchEntries[kMaxBatchArmPages]{};
         UINT32 batchCount = 0u;
         UINT64 batchMapGen = 0ull;
-        if (api.queryPageGuardInfoBatch(
+        if (api.queryPageGuardInfoBatchV2(
                 startPage64k, static_cast<UINT32>(readyPages),
                 batchEntries, &batchCount, &batchMapGen) &&
             batchMapGen != 0ull && batchCount >= 1u) {
@@ -3103,11 +3046,11 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousXmemSingleAliasRun(
             break;
         }
     }
-    XMemCompatPageGuardBatchEntryAbi postEntries[kMaxBatchArmPages]{};
+    XMemCompatPageGuardBatchEntryV2 postEntries[kMaxBatchArmPages]{};
     UINT32 postBatchCount = 0u;
     UINT64 postBatchGen = 0ull;
-    const bool havePostBatch = anyNeedPostCheck && api.queryPageGuardInfoBatch &&
-        api.queryPageGuardInfoBatch(
+    const bool havePostBatch = anyNeedPostCheck && api.queryPageGuardInfoBatchV2 &&
+        api.queryPageGuardInfoBatchV2(
             startPage64k, static_cast<UINT32>(armedCount),
             postEntries, &postBatchCount, &postBatchGen) &&
         postBatchGen != 0ull;
@@ -3470,7 +3413,7 @@ size_t ScarlettReadOnlyPageGuard::VerifyContiguousXmemSingleAliasRunClean(
     }
 
     const auto api = ResolveXmemPageGuardBridge();
-    if (!api.queryPageGuardInfoBatchV2 && !api.queryPageGuardInfoBatch) {
+    if (!api.queryPageGuardInfoBatchV2) {
         for (size_t k = firstNeedBatch; k <= lastNeedBatch; ++k) {
             if (needBatch[k] == 0u) {
                 continue;
@@ -3503,76 +3446,38 @@ size_t ScarlettReadOnlyPageGuard::VerifyContiguousXmemSingleAliasRunClean(
                blocks[idx + runLen].primaryPage == runStart + static_cast<uint64_t>(runLen) * kPageBytes) {
             ++runLen;
         }
-        if (api.queryPageGuardInfoBatchV2) {
-            XMemCompatPageGuardBatchEntryV2Abi batchEntries[kMaxBatchArmPages]{};
-            UINT32 batchCount = 0u;
-            UINT64 batchGen = 0ull;
-            if (api.queryPageGuardInfoBatchV2(
-                    runStart, static_cast<UINT32>(runLen),
-                    batchEntries, &batchCount, &batchGen) &&
-                batchGen != 0ull) {
-                const size_t usable = (std::min)(runLen, static_cast<size_t>(batchCount));
-                for (size_t j = 0u; j < usable; ++j) {
-                    const size_t k = idx + j;
-                    const auto& b = blocks[k];
-                    const auto& be = batchEntries[j];
-                    const uint32_t aliasCnt = (b.aliasCount != 0u) ? b.aliasCount : 1u;
-                    bool matched = false;
-                    if (be.writableAliasCount == aliasCnt &&
-                        be.physicalId == b.physicalId &&
-                        be.sectionMapEpoch == b.sectionMapEpoch &&
-                        IsPageStillClean(b.primaryPage, b.pfnSlot, b.roEpoch)) {
-                        if (aliasCnt == 1u) {
-                            matched = (ComputeAliasSetHash(&b.primaryPage, 1u) == b.aliasSetHash);
-                        } else if (aliasCnt == 2u && be.peerPageVa64k == b.peerPage &&
-                                   IsPageStillClean(b.peerPage, b.pfnSlot, b.roEpoch)) {
-                            const uint64_t aliases[2]{b.primaryPage, be.peerPageVa64k};
-                            matched = (ComputeAliasSetHash(aliases, 2u) == b.aliasSetHash);
-                        }
-                    }
-                    if (matched) {
-                        const uint64_t digest = MixXmemProofDigest(
-                            b.physicalId, b.sectionMapEpoch, aliasCnt, b.aliasSetHash);
-                        PublishXmemVerifiedProof(b.primaryPage, b.pfnSlot, b.roEpoch, digest, batchGen);
-                        outStillClean[k] = 1u;
-                        outNewObservedGen[k] = batchGen;
+        XMemCompatPageGuardBatchEntryV2 batchEntries[kMaxBatchArmPages]{};
+        UINT32 batchCount = 0u;
+        UINT64 batchGen = 0ull;
+        if (api.queryPageGuardInfoBatchV2(
+                runStart, static_cast<UINT32>(runLen),
+                batchEntries, &batchCount, &batchGen) &&
+            batchGen != 0ull) {
+            const size_t usable = (std::min)(runLen, static_cast<size_t>(batchCount));
+            for (size_t j = 0u; j < usable; ++j) {
+                const size_t k = idx + j;
+                const auto& b = blocks[k];
+                const auto& be = batchEntries[j];
+                const uint32_t aliasCnt = (b.aliasCount != 0u) ? b.aliasCount : 1u;
+                bool matched = false;
+                if (be.writableAliasCount == aliasCnt &&
+                    be.physicalId == b.physicalId &&
+                    be.sectionMapEpoch == b.sectionMapEpoch &&
+                    IsPageStillClean(b.primaryPage, b.pfnSlot, b.roEpoch)) {
+                    if (aliasCnt == 1u) {
+                        matched = (ComputeAliasSetHash(&b.primaryPage, 1u) == b.aliasSetHash);
+                    } else if (aliasCnt == 2u && be.peerPageVa64k == b.peerPage &&
+                               IsPageStillClean(b.peerPage, b.pfnSlot, b.roEpoch)) {
+                        const uint64_t aliases[2]{b.primaryPage, be.peerPageVa64k};
+                        matched = (ComputeAliasSetHash(aliases, 2u) == b.aliasSetHash);
                     }
                 }
-            }
-        } else {
-            XMemCompatPageGuardBatchEntryAbi batchEntries[kMaxBatchArmPages]{};
-            UINT32 batchCount = 0u;
-            UINT64 batchGen = 0ull;
-            if (api.queryPageGuardInfoBatch(
-                    runStart, static_cast<UINT32>(runLen),
-                    batchEntries, &batchCount, &batchGen) &&
-                batchGen != 0ull) {
-                const size_t usable = (std::min)(runLen, static_cast<size_t>(batchCount));
-                for (size_t j = 0u; j < usable; ++j) {
-                    const size_t k = idx + j;
-                    const auto& b = blocks[k];
-                    const auto& be = batchEntries[j];
-                    const uint32_t aliasCnt = (b.aliasCount != 0u) ? b.aliasCount : 1u;
-                    if (aliasCnt == 1u &&
-                        be.writableAliasCount == 1u &&
-                        be.physicalId == b.physicalId &&
-                        be.sectionMapEpoch == b.sectionMapEpoch &&
-                        ComputeAliasSetHash(&b.primaryPage, 1u) == b.aliasSetHash &&
-                        IsPageStillClean(b.primaryPage, b.pfnSlot, b.roEpoch)) {
-                        const uint64_t digest = MixXmemProofDigest(
-                            b.physicalId, b.sectionMapEpoch, 1u, b.aliasSetHash);
-                        PublishXmemVerifiedProof(b.primaryPage, b.pfnSlot, b.roEpoch, digest, batchGen);
-                        outStillClean[k] = 1u;
-                        outNewObservedGen[k] = batchGen;
-                    } else if (aliasCnt == 2u) {
-                        uint64_t obsGen = b.observedGlobalMapGen;
-                        if (IsXmemMappedPageStillClean(
-                                b.primaryPage, b.pfnSlot, b.roEpoch,
-                                b.physicalId, b.sectionMapEpoch, 2u, b.aliasSetHash, obsGen)) {
-                            outStillClean[k] = 1u;
-                            outNewObservedGen[k] = obsGen;
-                        }
-                    }
+                if (matched) {
+                    const uint64_t digest = MixXmemProofDigest(
+                        b.physicalId, b.sectionMapEpoch, aliasCnt, b.aliasSetHash);
+                    PublishXmemVerifiedProof(b.primaryPage, b.pfnSlot, b.roEpoch, digest, batchGen);
+                    outStillClean[k] = 1u;
+                    outNewObservedGen[k] = batchGen;
                 }
             }
         }

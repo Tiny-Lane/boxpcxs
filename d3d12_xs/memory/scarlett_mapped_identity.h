@@ -17,6 +17,7 @@
 #include <span>
 
 #include "../../xmem/xmem_region_metadata.h"
+#include "../../xmem/xmem_write_watch.h"
 
 namespace pc_compat::mapped_identity {
 
@@ -24,13 +25,13 @@ namespace pc_compat::mapped_identity {
 // checked mapped writes, alias translation, write-watch probes, and
 // monotonic mapping generation queries.
 struct Api {
-    using QueryFn = int(WINAPI*)(UINT64, UINT64, SIZE_T, UINT64*);
-    using WriteFn = BOOL(WINAPI*)(UINT64, UINT64, UINT64, const void*, SIZE_T);
-    using MappingGenFn = UINT64(WINAPI*)();
-    using QueryUmaRangeFn = DWORD(WINAPI*)(UINT64, SIZE_T, UINT64*);
-    using TranslateAliasFn = UINT64(WINAPI*)(UINT64);
-    using HasWriteWatchFn = BOOL(WINAPI*)(const void*, SIZE_T);
-    using QueryWriteWatchFn = BOOL(WINAPI*)(const void*, SIZE_T, void**, ULONG_PTR*, BOOL);
+    using QueryFn = decltype(&XMemCompatQueryMappedIdentity);
+    using WriteFn = decltype(&XMemCompatWriteMappedChecked);
+    using MappingGenFn = decltype(&XMemCompatGetMappingGeneration);
+    using QueryUmaRangeFn = decltype(&XMemCompatQueryUmaRange);
+    using TranslateAliasFn = decltype(&XMemCompatTranslateAliasAddress);
+    using HasWriteWatchFn = decltype(&XMemCompatHasWriteWatch);
+    using QueryWriteWatchFn = decltype(&XMemCompatQueryWriteWatch);
     QueryFn query = nullptr;
     WriteFn write = nullptr;
     MappingGenFn mappingGen = nullptr;

@@ -413,6 +413,9 @@ PVOID VirtualAllocImpl(
         auto& state = State();
         {
             SrwUniqueLock guard(state.mappingLock);
+            // The new pool can resolve aliases before its first mapped page.
+            // Publish its generation together with the complete pool bounds.
+            ScopedMappingBatch publishMapping;
             EraseOverlappingRegionsLocked(state, baseKey, alignedSize);
             PlaceholderRegion region{};
             region.baseAddr = baseKey;
@@ -422,6 +425,13 @@ PVOID VirtualAllocImpl(
             if (usesPlaceholders) {
                 region.fastPoolSlot = RegisterFastPlaceholderPoolLocked(state, baseKey, alignedSize);
                 region.fastPoolRegistered = (region.fastPoolSlot >= 0);
+                if (region.fastPoolRegistered) {
+                    try {
+                        region.mappedPageViews.assign(alignedSize / kPage64KiB, state.activeMappings.end());
+                    } catch (const std::bad_alloc&) {
+                        // The ordered table is sufficient when the optional index cannot be allocated.
+                    }
+                }
             } else {
                 NoteNonFastPlaceholderPoolAddedLocked();
             }
@@ -612,7 +622,7 @@ static SIZE_T QueryLocalMemory(
                 if (segIt != region->segments.begin()) {
                     --segIt;
                     if (!segIt->second.isMapped && !segIt->second.isPendingUnmap) {
-                        CoalesceAdjacentFreeSegmentsLocked(*region, segIt);
+                        CoalesceUnmappedSegmentLocked(*region, segIt);
                     }
                 }
             }

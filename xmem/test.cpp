@@ -758,6 +758,26 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     api.XMemMapPhysicalPages(poolA, kPages, nullptr);
     VirtualFree(poolB, 0, MEM_RELEASE);
     VirtualFree(poolA, 0, MEM_RELEASE);
+
+    auto* streamPool = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, 3u * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(streamPool &&
+          api.XMemMapPhysicalPages(streamPool + 2u * kPage64KiB, 1u, pfns + 2u) &&
+          api.XMemMapPhysicalPages(streamPool, 1u, pfns) &&
+          api.XMemMapPhysicalPages(streamPool, 1u, nullptr), "Streaming slot setup failed");
+    // A later VA query drains any deferred unmap. The 64 KiB slot stays
+    // isolated while a neighboring view keeps the reservation active.
+    XMemBasicInformation streamInfo{};
+    MEMORY_BASIC_INFORMATION streamNative{};
+    CHECK(api.XMemVirtualQuery(GetCurrentProcess(), streamPool, &streamInfo) &&
+          VirtualQuery(streamPool, &streamNative, sizeof(streamNative)) &&
+          streamNative.State == MEM_RESERVE && streamNative.RegionSize == kPage64KiB,
+          "Streaming slot must stay isolated after unmap and drain");
+    CHECK(api.XMemMapPhysicalPages(streamPool, 2u, pfns) &&
+          api.XMemMapPhysicalPages(streamPool, 3u, nullptr) &&
+          VirtualFree(streamPool, 0u, MEM_RELEASE),
+          "Larger mapping must rejoin slots and final unmap must restore whole release");
+
     CHECK(api.XMemFreePhysicalPages(kPages, pfns), "XMemFreePhysicalPages failed");
 
     // Exhaust the fixed fast-pool table with live reservations; the slow
@@ -1477,7 +1497,7 @@ bool TestGdkxAttributesAndRegionMetadata(HMODULE xmem, const XMemExports& api) {
               (meta.flags & XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP) == 0u,
               "Pool B pre-unmap alias metadata mismatch");
 
-        // Keep page 0 mapped so FinalizeEmptyDeferredRegionsLocked does not synchronously
+        // Keep page 0 mapped so finalizing empty regions does not synchronously
         // drain the entire pool before returning; pages 1..kBurstPages-1 unmap asynchronously.
         CHECK(api.XMemMapPhysicalPages(deferPoolA + kPage64KiB, kBurstPages - 1u, nullptr) == deferPoolA + kPage64KiB,
               "burst deferred unmap on Pool A failed");
@@ -1594,17 +1614,11 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
         const void* src;
         SIZE_T bytes;
     };
-    struct PageGuardBatchEntry {
-        UINT64 physicalId;
-        UINT64 sectionMapEpoch;
-        UINT32 writableAliasCount;
-        UINT32 failReason;
-    };
     using QueryIdentityFn = int(WINAPI*)(UINT64, UINT64, SIZE_T, UINT64*);
     using WriteRunsFn = BOOL(WINAPI*)(UINT64, UINT64, UINT64, SIZE_T, const WriteRun*, SIZE_T);
     using CommitRangeFn = BOOL(WINAPI*)(UINT64, SIZE_T);
-    using QueryPgExFn = BOOL(WINAPI*)(UINT64, UINT64*, UINT64*, UINT32, UINT32*, UINT64*, UINT64*, UINT32*);
-    using QueryPgBatchFn = BOOL(WINAPI*)(UINT64, UINT32, PageGuardBatchEntry*, UINT32*, UINT64*);
+    using QueryPgExFn = decltype(&XMemCompatQueryPageGuardInfoEx);
+    using QueryPgBatchFn = decltype(&XMemCompatQueryPageGuardInfoBatchV2);
     using QueryAcctFn = BOOL(WINAPI*)(XMEM_COMPAT_MEMORY_ACCOUNTING*);
 
     QueryIdentityFn queryIdentity = nullptr;
@@ -1617,7 +1631,7 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
           ResolveSymbol(xmem, "XMemCompatWriteMappedCheckedRuns", writeRuns) &&
           ResolveSymbol(xmem, "XMemCompatCommitMappedRange", commitRange) &&
           ResolveSymbol(xmem, "XMemCompatQueryPageGuardInfoEx", queryPgEx) &&
-          ResolveSymbol(xmem, "XMemCompatQueryPageGuardInfoBatch", queryPgBatch) &&
+          ResolveSymbol(xmem, "XMemCompatQueryPageGuardInfoBatchV2", queryPgBatch) &&
           ResolveSymbol(xmem, "XMemCompatQueryMemoryAccounting", queryAcct),
           "missing Phase 10A xmem compat exports");
 
@@ -1664,13 +1678,13 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
     CHECK(writeRuns(va0, va0, id0, kPage64KiB, badRuns, 2u) == FALSE && base[16u] == 0x5Au,
           "XMemCompatWriteMappedCheckedRuns must reject OOB run atomically");
 
-    // 2) XMemCompatQueryPageGuardInfoBatch matches XMemCompatQueryPageGuardInfoEx (single & multi alias).
-    PageGuardBatchEntry batchEntries[kPages]{};
+    // 2) Batch V2 matches the full-alias query for the single-alias pages.
+    XMemCompatPageGuardBatchEntryV2 batchEntries[kPages]{};
     UINT32 batchCount = 0u;
     UINT64 batchGen = 0ull;
     CHECK(queryPgBatch(va0, static_cast<UINT32>(kPages), batchEntries, &batchCount, &batchGen) == TRUE &&
           batchCount == kPages && batchGen != 0ull,
-          "XMemCompatQueryPageGuardInfoBatch single-alias query failed");
+          "XMemCompatQueryPageGuardInfoBatchV2 single-alias query failed");
     for (ULONG_PTR i = 0u; i < kPages; ++i) {
         UINT64 exPhys = 0ull, exSecEp = 0ull, exGen = 0ull;
         UINT64 exAliases[4]{};
@@ -1681,7 +1695,7 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
               batchEntries[i].sectionMapEpoch == exSecEp &&
               batchEntries[i].writableAliasCount == 1u &&
               exCount == 1u,
-              "XMemCompatQueryPageGuardInfoBatch single-alias mismatch vs Ex");
+              "XMemCompatQueryPageGuardInfoBatchV2 single-alias mismatch vs Ex");
     }
 
     // Add a second alias on page 2 and verify batch reports aliasCount == 2 on page 2 only.
@@ -1696,7 +1710,7 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
           batchEntries[1].writableAliasCount == 1u &&
           batchEntries[2].writableAliasCount == 2u &&
           batchEntries[3].writableAliasCount == 1u,
-          "XMemCompatQueryPageGuardInfoBatch mixed-alias count mismatch");
+          "XMemCompatQueryPageGuardInfoBatchV2 mixed-alias count mismatch");
 
     // Remap page 0 to pfns[1] and confirm stale id0 WriteMappedCheckedRuns rejects cleanly.
     CHECK(api.XMemMapPhysicalPages(base, 1u, pfns + 1u) == base, "Phase 10A remap page 0 failed");
@@ -1761,7 +1775,7 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
           api.XMemFreePhysicalPages(kBulkPages, bulkPfns.data()),
           "Phase 10A bulk SEC_RESERVE cleanup failed");
 
-    std::puts("PASS: Phase 10A XMemCompatWriteMappedCheckedRuns, QueryPageGuardInfoBatch, and CommitMappedRange");
+    std::puts("PASS: Phase 10A XMemCompatWriteMappedCheckedRuns, QueryPageGuardInfoBatchV2, and CommitMappedRange");
     return true;
 }
 
@@ -1770,20 +1784,11 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
         UINT64 cpuVa;
         UINT64 physicalPfn;
     };
-    struct PageGuardBatchEntryV2 {
-        UINT64 physicalId;
-        UINT64 sectionMapEpoch;
-        UINT64 peerPageVa64k;
-        UINT32 writableAliasCount;
-        UINT32 failReason;
-    };
     using QueryIdentityRangeFn = BOOL(WINAPI*)(
         UINT64, SIZE_T, PageIdentityEntry*, UINT32, UINT32*, UINT64*);
-    using QueryPgBatchV2Fn = BOOL(WINAPI*)(
-        UINT64, UINT32, PageGuardBatchEntryV2*, UINT32*, UINT64*);
-    using QueryPgExFn = BOOL(WINAPI*)(
-        UINT64, UINT64*, UINT64*, UINT32, UINT32*, UINT64*, UINT64*, UINT32*);
-    using GetGenFn = UINT64(WINAPI*)();
+    using QueryPgBatchV2Fn = decltype(&XMemCompatQueryPageGuardInfoBatchV2);
+    using QueryPgExFn = decltype(&XMemCompatQueryPageGuardInfoEx);
+    using GetGenFn = decltype(&XMemCompatGetMappingGeneration);
 
     QueryIdentityRangeFn queryIdRange = nullptr;
     QueryPgBatchV2Fn queryPgBatchV2 = nullptr;
@@ -1855,7 +1860,7 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
     CHECK(alias3b != nullptr && api.XMemMapPhysicalPages(alias3b, 1u, pfns + 2u) == alias3b,
           "Phase 11A 3rd alias map failed");
 
-    PageGuardBatchEntryV2 v2Entries[kPages]{};
+    XMemCompatPageGuardBatchEntryV2 v2Entries[kPages]{};
     UINT32 v2Count = 0u;
     UINT64 v2Gen = 0ull;
     CHECK(queryPgBatchV2(va0, static_cast<UINT32>(kPages), v2Entries, &v2Count, &v2Gen) == TRUE &&
