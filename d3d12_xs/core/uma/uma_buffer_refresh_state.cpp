@@ -4117,6 +4117,9 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.summarySpanRefreshFailed = g_stats.summarySpanRefreshFailed.load(std::memory_order_relaxed);
     s.summaryPlanHits = g_stats.summaryPlanHits.load(std::memory_order_relaxed);
     s.summaryPlanMisses = g_stats.summaryPlanMisses.load(std::memory_order_relaxed);
+    s.summaryPlanLocalProofHits = g_stats.summaryPlanLocalProofHits.load(std::memory_order_relaxed);
+    s.summaryPlanLocalProofDisqualified = g_stats.summaryPlanLocalProofDisqualified.load(std::memory_order_relaxed);
+    s.summaryPlanLocalProofFailures = g_stats.summaryPlanLocalProofFailures.load(std::memory_order_relaxed);
     s.tablePlanHits = g_stats.tablePlanHits.load(std::memory_order_relaxed);
     s.tablePlanMisses = g_stats.tablePlanMisses.load(std::memory_order_relaxed);
     s.rootVaCacheHits = g_stats.rootVaCacheHits.load(std::memory_order_relaxed);
@@ -4153,7 +4156,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
         "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu sFail=%llu "
         "fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu ctx=%llu bind=%llu exp=%llu fgt=%llu]) "
-        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu)",
+        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu) planProof(hit=%llu disq=%llu fail=%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -4215,7 +4218,10 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.attrPlanRescanBytes),
         static_cast<unsigned long long>(s.attrUnrelatedRescanBytes),
         static_cast<unsigned long long>(s.deferredRegistryRecordFailures),
-        static_cast<unsigned long long>(s.deferredRegistryCollectMismatches));
+        static_cast<unsigned long long>(s.deferredRegistryCollectMismatches),
+        static_cast<unsigned long long>(s.summaryPlanLocalProofHits),
+        static_cast<unsigned long long>(s.summaryPlanLocalProofDisqualified),
+        static_cast<unsigned long long>(s.summaryPlanLocalProofFailures));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;

@@ -755,6 +755,138 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         }
     }
 
+    // Subtest 7: SummaryPlanCache cross-epoch local proof (A02 first phase).
+    // Unrelated registrations advance BufferMutationEpoch; a cached plan may
+    // be reused only when every captured registration fact is re-proven.
+    {
+        ScopedVirtualMem memUnrel7;
+        ScopedVirtualMem memNewA;
+        ScopedVirtualMem memExtra3;
+        if (!memUnrel7.Allocate(kBufBytes) || !memNewA.Allocate(kBufBytes) ||
+            !memExtra3.Allocate(kBufBytes)) {
+            return CaseResult::Fail("VirtualAlloc failed for Subtest 7 buffers");
+        }
+        ComPtr<ID3D12Resource> bufUnrel7;
+        ComPtr<ID3D12Resource> bufExtra3;
+        if (FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, false, bufUnrel7)) ||
+            FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, false, bufExtra3))) {
+            return CaseResult::Fail("CreateDefaultBuffer failed for Subtest 7 buffers");
+        }
+        int listKeyStorage7 = 7;
+        const void* const listKey7 = &listKeyStorage7;
+        struct Subtest7Cleanup {
+            const void* lk;
+            ID3D12Resource* r1;
+            ID3D12Resource* r2;
+            ~Subtest7Cleanup() noexcept
+            {
+                ForgetUmaListRefs(lk);
+                ForgetUmaRefreshedBuffer(r1);
+                ForgetUmaRefreshedBuffer(r2);
+                pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(r1);
+                pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(r2);
+            }
+        } s7Clean{listKey7, bufUnrel7.Get(), bufExtra3.Get()};
+
+        UmaBufferRefreshContext ctx7 = ctx1;
+        ctx7.listKey = listKey7;
+        ctx7.listIdentity = 8107ull;
+        ctx7.listGeneration = 1ull;
+        ctx7.listRecordingGeneration = 1ull;
+
+        TableResourceAccessSummary sumP{};
+        sumP.summaryId = NextTableResourceAccessSummaryId();
+        sumP.mirrorTopologyVersion = mirrorVer.topology;
+        sumP.mirrorRecordsVersion = mirrorVer.records;
+        sumP.mirrorHistoryVersion = mirrorVer.history;
+        sumP.registryBufferMutationEpoch = registry->BufferMutationEpoch();
+        sumP.coveredSlotCount = 4u;
+        sumP.bufferReadCount = 1u;
+        BufferAccessEntry eP{};
+        eP.nativeBuffer = bufA.Get();
+        eP.bindingToken = regA.Token();
+        eP.titleBaseAddr = memA.Address();
+        eP.backingBytes = kBufBytes;
+        eP.byteOffset = 0ull;
+        eP.byteLength = 4096ull;
+        eP.relativeSlot = 0u;
+        eP.flags = static_cast<uint16_t>(
+            ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
+            ResourceAccessFlagBits(ResourceAccessFlags::ResolvedBacking));
+        sumP.bufferEntries = {eP};
+
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumP, 4u)) {
+            return CaseResult::Fail("Subtest 7 warm summary bind failed");
+        }
+        auto regUnrel7 = registry->Register(memUnrel7.Address(), kBufBytes, bufUnrel7.Get());
+        if (!regUnrel7.Valid()) {
+            return CaseResult::Fail("Subtest 7 unrelated registration failed");
+        }
+        {
+            const auto b = SnapshotUmaBufferRefreshStats();
+            if (!TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumP, 4u)) {
+                return CaseResult::Fail("Subtest 7 cross-epoch summary bind failed");
+            }
+            const auto a = SnapshotUmaBufferRefreshStats();
+            if (a.summaryPlanLocalProofHits <= b.summaryPlanLocalProofHits ||
+                a.summaryPlanMisses != b.summaryPlanMisses) {
+                return CaseResult::Fail("Subtest 7 cross-epoch plan reuse did not take the local-proof hit path");
+            }
+        }
+        // Local change: a newer unprojected registration for bufA supersedes
+        // the captured token, so the proof must fail and rebuild must win.
+        auto regNewA = registry->Register(memNewA.Address(), kBufBytes, bufA.Get());
+        if (!regNewA.Valid()) {
+            return CaseResult::Fail("Subtest 7 replacement registration failed");
+        }
+        {
+            const auto b = SnapshotUmaBufferRefreshStats();
+            if (!TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumP, 4u)) {
+                return CaseResult::Fail("Subtest 7 local-change summary bind failed");
+            }
+            const auto a = SnapshotUmaBufferRefreshStats();
+            if (a.summaryPlanLocalProofFailures <= b.summaryPlanLocalProofFailures ||
+                a.summaryPlanLocalProofHits != b.summaryPlanLocalProofHits) {
+                return CaseResult::Fail("Subtest 7 superseded token did not fail the local proof closed");
+            }
+        }
+        // Negative dependency: an unregistered-at-capture entry disqualifies
+        // cross-epoch reuse even when every resolved entry still matches.
+        TableResourceAccessSummary sumN = sumP;
+        sumN.summaryId = NextTableResourceAccessSummaryId();
+        sumN.registryBufferMutationEpoch = registry->BufferMutationEpoch();
+        sumN.bufferReadCount = 2u;
+        BufferAccessEntry eNewA = eP;
+        eNewA.bindingToken = regNewA.Token();
+        eNewA.titleBaseAddr = memNewA.Address();
+        BufferAccessEntry eUnreg3{};
+        eUnreg3.nativeBuffer = bufExtra3.Get();
+        eUnreg3.byteOffset = 0ull;
+        eUnreg3.byteLength = 4096ull;
+        eUnreg3.relativeSlot = 1u;
+        eUnreg3.flags = static_cast<uint16_t>(
+            ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
+            ResourceAccessFlagBits(ResourceAccessFlags::UnregisteredAtCapture));
+        sumN.bufferEntries = {eNewA, eUnreg3};
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumN, 4u)) {
+            return CaseResult::Fail("Subtest 7 negative-dependency warm bind failed");
+        }
+        if (!registry->Register(memUnrel7.Address(), kBufBytes, bufUnrel7.Get()).Valid()) {
+            return CaseResult::Fail("Subtest 7 second unrelated registration failed");
+        }
+        {
+            const auto b = SnapshotUmaBufferRefreshStats();
+            if (!TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumN, 4u)) {
+                return CaseResult::Fail("Subtest 7 negative-dependency summary bind failed");
+            }
+            const auto a = SnapshotUmaBufferRefreshStats();
+            if (a.summaryPlanLocalProofDisqualified <= b.summaryPlanLocalProofDisqualified ||
+                a.summaryPlanLocalProofHits != b.summaryPlanLocalProofHits) {
+                return CaseResult::Fail("Subtest 7 unregistered entry did not disqualify cross-epoch plan reuse");
+            }
+        }
+    }
+
     const auto stOracleEnd = SnapshotUmaBufferRefreshStats();
     const UINT64 fbTotalDelta = stOracleEnd.summaryFallbacks - stOracleBegin.summaryFallbacks;
     const UINT64 fbBucketSumDelta =

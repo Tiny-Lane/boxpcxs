@@ -634,12 +634,144 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
             break;
         }
     }
+    // A02 first phase: a plan whose keys match except for the buffer registry
+    // epoch may still be reused when a local proof shows every captured
+    // registration fact is still current. The proof never rewrites the
+    // candidate epoch; failure falls through to the full rebuild below.
+    bool localProofHit = false;
+    if (hitWay == ThreadLocalScratch::kSummaryPlanCacheWays && relativeSlotStart == 0u) {
+        size_t staleWay = ThreadLocalScratch::kSummaryPlanCacheWays;
+        for (size_t w = 0u; w < ThreadLocalScratch::kSummaryPlanCacheWays; ++w) {
+            const auto& cand = tls.summaryPlanCache[planSetBase + w];
+            if (cand.valid &&
+                cand.summaryId == summary->summaryId &&
+                cand.coveredLimit == requiredSpan &&
+                cand.resetEpoch == curResetEpoch &&
+                cand.registryInstanceGen == curRegInstGen &&
+                cand.registryEpoch != curRegEpoch) {
+                staleWay = w;
+                break;
+            }
+        }
+        if (staleWay < ThreadLocalScratch::kSummaryPlanCacheWays) {
+            const auto& cand = tls.summaryPlanCache[planSetBase + staleWay];
+            bool disqualified = cand.spans.empty();
+            for (const auto& sp : cand.spans) {
+                if (sp.bindingToken == 0ull) disqualified = true;
+            }
+            if (!disqualified) {
+                for (const auto& entry : summary->bufferEntries) {
+                    if (!HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ReadSrv) ||
+                        entry.relativeSlot < relativeSlotStart || entry.relativeSlot >= rangeEnd ||
+                        !entry.nativeBuffer ||
+                        HasResourceAccessFlag(entry.flags, ResourceAccessFlags::GpuOwnedAliasPool)) {
+                        continue;
+                    }
+                    // An unregistered-at-capture entry is a negative dependency
+                    // the plan cannot prove still absent; never reuse across epochs.
+                    if (HasResourceAccessFlag(entry.flags, ResourceAccessFlags::UnregisteredAtCapture)) {
+                        disqualified = true;
+                        break;
+                    }
+                }
+            }
+            if (!disqualified) {
+                bool hasBaseline = false;
+                const bool matchesCapture = DoesSummaryCaptureMatchSpans(
+                    *summary, relativeSlotStart, rangeEnd, cand.spans, tls.tableSpans, hasBaseline);
+                if (!matchesCapture || !hasBaseline) {
+                    disqualified = true;
+                }
+            }
+            if (disqualified) {
+                g_stats.summaryPlanLocalProofDisqualified.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                bool proofFailed = false;
+                struct ProofSeen {
+                    ID3D12Resource* res = nullptr;
+                    UINT64 token = 0ull;
+                    bool projected = false;
+                };
+                std::vector<ProofSeen> seen;
+                try {
+                    for (const auto& entry : summary->bufferEntries) {
+                        if (!HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ReadSrv) ||
+                            entry.relativeSlot < relativeSlotStart || entry.relativeSlot >= rangeEnd ||
+                            !entry.nativeBuffer ||
+                            HasResourceAccessFlag(entry.flags, ResourceAccessFlags::GpuOwnedAliasPool)) {
+                            continue;
+                        }
+                        if (entry.bindingToken == 0ull) {
+                            proofFailed = true;
+                            break;
+                        }
+                        const bool isProjected =
+                            HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ProjectedBuffer);
+                        bool already = false;
+                        for (const auto& s : seen) {
+                            if (s.res == entry.nativeBuffer && s.token == entry.bindingToken &&
+                                s.projected == isProjected) {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if (already) continue;
+                        seen.push_back(ProofSeen{entry.nativeBuffer, entry.bindingToken, isProjected});
+                        if (isProjected) {
+                            if (entry.titleBaseAddr < 0x10000ull ||
+                                entry.byteOffset > UINT64_MAX - entry.titleBaseAddr) {
+                                proofFailed = true;
+                                break;
+                            }
+                            ScarlettResourceAddressRegistry::SpanMetadata meta{};
+                            if (!ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(
+                                    entry.nativeBuffer,
+                                    entry.titleBaseAddr + entry.byteOffset, meta, entry.bindingToken) ||
+                                !meta.isProjectedBuffer || meta.baseAddress == 0ull ||
+                                meta.backingBytes == 0ull || meta.offset >= meta.backingBytes ||
+                                meta.baseAddress != entry.titleBaseAddr ||
+                                meta.backingBytes != entry.backingBytes ||
+                                meta.token != entry.bindingToken ||
+                                meta.nativeBaseOffset != entry.nativeBaseOffset ||
+                                meta.offset != entry.byteOffset) {
+                                proofFailed = true;
+                                break;
+                            }
+                        } else {
+                            ScarlettResourceAddressRegistry::SpanMetadata meta{};
+                            if (!ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(
+                                    entry.nativeBuffer, meta) ||
+                                meta.baseAddress != entry.titleBaseAddr ||
+                                meta.backingBytes != entry.backingBytes ||
+                                meta.token != entry.bindingToken) {
+                                proofFailed = true;
+                                break;
+                            }
+                        }
+                    }
+                } catch (...) {
+                    proofFailed = true;
+                }
+                if (!proofFailed &&
+                    ctx.resourceRegistry->BufferMutationEpoch() == curRegEpoch &&
+                    isMirrorStillCurrent()) {
+                    hitWay = staleWay;
+                    localProofHit = true;
+                } else {
+                    g_stats.summaryPlanLocalProofFailures.fetch_add(1ull, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
     if (hitWay < ThreadLocalScratch::kSummaryPlanCacheWays) {
         if (hitWay > 0u) {
             std::swap(tls.summaryPlanCache[planSetBase], tls.summaryPlanCache[planSetBase + hitWay]);
         }
         spansToDispatch = &tls.summaryPlanCache[planSetBase].spans;
         g_stats.summaryPlanHits.fetch_add(1ull, std::memory_order_relaxed);
+        if (localProofHit) {
+            g_stats.summaryPlanLocalProofHits.fetch_add(1ull, std::memory_order_relaxed);
+        }
         if (hadStaleDedup) {
             bool hasBaseline = false;
             const bool matchesCapture = DoesSummaryCaptureMatchSpans(

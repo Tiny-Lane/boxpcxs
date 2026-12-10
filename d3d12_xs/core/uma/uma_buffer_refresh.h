@@ -209,6 +209,9 @@ struct UmaBufferRefreshStats {
     UINT64 summarySpanRefreshFailed = 0ull;
     UINT64 summaryPlanHits = 0ull;
     UINT64 summaryPlanMisses = 0ull;
+    UINT64 summaryPlanLocalProofHits = 0ull;
+    UINT64 summaryPlanLocalProofDisqualified = 0ull;
+    UINT64 summaryPlanLocalProofFailures = 0ull;
     UINT64 tablePlanHits = 0ull;
     UINT64 tablePlanMisses = 0ull;
     UINT64 rootVaCacheHits = 0ull;
