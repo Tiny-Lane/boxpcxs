@@ -20,7 +20,7 @@
 | C02/C06 / R66/R67 残余 | P1 | VirtualQuery 失败注入无接缝；`ResolveContiguousCpuRange` 失败转入 `QueryUmaRange` 的分支未覆盖。已覆盖的跨 XMem 混合所有权与分类用例不重复登记 | 补注入接缝与该分支的真实 GPU 混合所有权对照 |
 | H04/P08 | P1 | 真实 DXGI 压线、`overTargetMs`、环境覆盖、BAR 与物理归属和释放无真实回执；A06 零行为变更量测已合入，五类标记与阶段计数待真实预算下采集 | 真实硬件路径回执齐备后关闭 |
 | C04/C06 消费者等待残余 | P1 | 上传 Signal 子项已有用例覆盖；残余为跨队列消费者等待形态（如 Direct 消费者等待 Copy 孤立值） | 真实队列延迟用例覆盖后关闭 |
-| C01/C05 等运行时专项 | P0 | 室内明暗、脸部材质、深度细线、Device Hung、pipeline statistics 与 CopyMemory 顺序未完成 | 以运行时改造文档为权威来源，不在本文件重复展开 |
+| C05 等运行时专项 | P0 | 室内明暗、脸部材质、深度细线、pipeline statistics 与 CopyMemory 顺序未完成（原 C01 设备挂起已确认为非代码问题，清理后关闭） | 以运行时改造文档为权威来源，不在本文件重复展开 |
 
 ## 2. 冗余链路（残余与新增）
 
