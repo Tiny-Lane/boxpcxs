@@ -66,13 +66,13 @@ rule cxx
   description = CXX $in
 
 rule link_dll
-  command = link.exe /nologo /DLL /DEF:$def_file /OUT:$out /IMPLIB:XCRDAPI.lib /INCREMENTAL:NO @$out.rsp kernel32.lib
+  command = link.exe /nologo /DLL /DEF:$def_file /OUT:$out /IMPLIB:XCRDAPI.lib /INCREMENTAL:NO /OPT:REF /OPT:ICF @$out.rsp kernel32.lib
   rspfile = $out.rsp
   rspfile_content = $in_newline
   description = LINK $out
 
 rule link_exe
-  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO @$out.rsp kernel32.lib
+  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO /OPT:REF /OPT:ICF @$out.rsp kernel32.lib
   rspfile = $out.rsp
   rspfile_content = $in_newline
   description = LINK $out

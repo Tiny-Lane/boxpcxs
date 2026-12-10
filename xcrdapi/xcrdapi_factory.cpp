@@ -4,7 +4,10 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
+#include <stdexcept>
+#include <utility>
 
 namespace xcrdapi_internal {
 
@@ -336,11 +339,22 @@ HRESULT STDMETHODCALLTYPE StorageFactory::OpenFile(
         return hr;
     }
 
-    StorageFile* file = new (std::nothrow) StorageFile(this, std::wstring(path), handle);
+    // Constructing the path can throw independently of the nothrow allocation.
+    // Keep the Win32 handle owned until StorageFile can take it.
+    std::unique_ptr<void, decltype(&CloseHandle)> opened(handle, &CloseHandle);
+    std::wstring filePath;
+    try {
+        filePath = path;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (const std::length_error&) {
+        return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    }
+    StorageFile* file = new (std::nothrow) StorageFile(this, std::move(filePath), opened.get());
     if (!file) {
-        CloseHandle(handle);
         return E_OUTOFMEMORY;
     }
+    (void)opened.release();
 
     OnFileOpened();
     const HRESULT hr = file->QueryInterface(riid, ppv);

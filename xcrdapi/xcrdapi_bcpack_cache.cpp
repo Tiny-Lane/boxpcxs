@@ -475,19 +475,10 @@ public:
         UINT32 totalRead = 0u;
         UINT64 curOffset = entry.payloadOffset - sizeof(DiskDataHeader);
         while (totalRead < recordSize) {
-            OVERLAPPED ov{};
-            ov.Offset     = static_cast<DWORD>(curOffset & 0xFFFFFFFFULL);
-            ov.OffsetHigh = static_cast<DWORD>(curOffset >> 32u);
-            ov.hEvent     = overlapEvent;
-
             const DWORD toRead = static_cast<DWORD>((std::min<UINT32>)(recordSize - totalRead, 0x40000000u));
             DWORD bytesRead = 0u;
-            if (!ReadFile(hRead, record + totalRead, toRead, &bytesRead, &ov) &&
-                (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult(hRead, &ov, &bytesRead, TRUE))) {
-                m_misses.fetch_add(1u, std::memory_order_relaxed);
-                return nullptr;
-            }
-            if (bytesRead == 0u) {
+            if (FAILED(ReadFileAt(hRead, overlapEvent, curOffset, toRead, record + totalRead, bytesRead)) ||
+                bytesRead == 0u) {
                 m_misses.fetch_add(1u, std::memory_order_relaxed);
                 return nullptr;
             }

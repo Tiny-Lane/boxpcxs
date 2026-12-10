@@ -10,7 +10,7 @@ namespace {
 
 constexpr DWORD kDirectAlignment = 4096u;
 constexpr DWORD kBounceBytes = 64u * 1024u;
-constexpr std::array kIoNames{"handles", "overlapped", "direct", "one"};
+constexpr std::array kIoNames{"handles", "overlapped", "direct"};
 
 struct FileIoCounters {
     std::atomic<UINT64> reads{0};
@@ -24,6 +24,8 @@ FileIoMode ResolveIoMode() noexcept {
     char name[24]{};
     const DWORD length = GetEnvironmentVariableA("PC_COMPAT_XCRDAPI_IO", name, sizeof(name));
     if (length < sizeof(name)) {
+        // The historical "one" name also selected a shared overlapped handle.
+        if (_stricmp(name, "one") == 0) return FileIoMode::Overlapped;
         for (size_t i = 0; i < kIoNames.size(); ++i) {
             if (_stricmp(name, kIoNames[i]) == 0) {
                 return static_cast<FileIoMode>(i);
@@ -31,22 +33,6 @@ FileIoMode ResolveIoMode() noexcept {
         }
     }
     return FileIoMode::Handles;
-}
-
-HRESULT ReadAt(HANDLE handle, HANDLE event, UINT64 offset, DWORD bytes,
-               uint8_t* dst, DWORD& received) noexcept {
-    OVERLAPPED io{};
-    io.Offset = static_cast<DWORD>(offset);
-    io.OffsetHigh = static_cast<DWORD>(offset >> 32u);
-    io.hEvent = event;
-    if (event) ResetEvent(event);
-    if (ReadFile(handle, dst, bytes, &received, &io)) return S_OK;
-    DWORD error = GetLastError();
-    if (event && error == ERROR_IO_PENDING) {
-        if (GetOverlappedResult(handle, &io, &received, TRUE)) return S_OK;
-        error = GetLastError();
-    }
-    return error == ERROR_HANDLE_EOF ? E_DSTORAGE_END_OF_FILE : HRESULT_FROM_WIN32(error);
 }
 
 struct DirectBounce {
@@ -57,7 +43,28 @@ struct DirectBounce {
 
 } // namespace
 
+HRESULT ReadFileAt(HANDLE handle, HANDLE event, UINT64 offset, DWORD bytes,
+                   uint8_t* dst, DWORD& received) noexcept {
+    OVERLAPPED io{};
+    io.Offset = static_cast<DWORD>(offset);
+    io.OffsetHigh = static_cast<DWORD>(offset >> 32u);
+    io.hEvent = event;
+    // ReadFile resets the event before issuing asynchronous I/O. No other
+    // request reuses this worker's event until the current read completes.
+    const BOOL immediate = ReadFile(handle, dst, bytes, event ? nullptr : &received, &io);
+    DWORD error = immediate ? ERROR_SUCCESS : GetLastError();
+    // For overlapped handles, obtain the byte count from completion even if
+    // ReadFile returned TRUE immediately (for example, on a cache hit).
+    if (event && (immediate || error == ERROR_IO_PENDING)) {
+        if (GetOverlappedResult(handle, &io, &received, TRUE)) return S_OK;
+        error = GetLastError();
+    }
+    if (error == ERROR_HANDLE_EOF) return E_DSTORAGE_END_OF_FILE;
+    return HRESULT_FROM_WIN32(error);
+}
+
 void TraceFileIoSummary() noexcept {
+    if (!pc_compat::TraceEnabled()) return;
     for (size_t i = 0; i < kIoNames.size(); ++i) {
         auto& counts = g_fileIoCounters[i];
         const UINT64 reads = counts.reads.load(std::memory_order_relaxed);
@@ -156,8 +163,6 @@ void STDMETHODCALLTYPE StorageFile::Close() {
             m_ioDoneCv.wait(lock, [this]() {
                 return (m_ioState.load(std::memory_order_acquire) & kActiveMask) == 0ULL;
             });
-            const HANDLE overlapped = m_overlappedHandle.load(std::memory_order_relaxed);
-            if (overlapped && overlapped != INVALID_HANDLE_VALUE) CloseHandle(overlapped);
             for (const auto& slot : m_readHandles) {
                 const HANDLE handle = slot.handle.load(std::memory_order_relaxed);
                 if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
@@ -223,19 +228,9 @@ HRESULT StorageFile::QueryFileInformation(_Out_ BY_HANDLE_FILE_INFORMATION* info
 }
 
 HANDLE StorageFile::SelectReadHandle(bool& synchronous, bool& direct) noexcept {
-    if (m_ioMode == FileIoMode::One) return m_handle;
     if (m_ioMode == FileIoMode::Overlapped) {
-        HANDLE handle = m_overlappedHandle.load(std::memory_order_acquire);
-        if (handle == INVALID_HANDLE_VALUE) {
-            const HANDLE reopened = ReOpenFile(m_handle, GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_OVERLAPPED);
-            handle = reopened == INVALID_HANDLE_VALUE ? nullptr : reopened;
-            HANDLE expected = INVALID_HANDLE_VALUE;
-            if (!m_overlappedHandle.compare_exchange_strong(expected, handle)) {
-                if (handle) CloseHandle(handle);
-                handle = expected;
-            }
-        }
-        return handle ? handle : m_handle;
+        // OpenFile already created the per-file handle for positioned I/O.
+        return m_handle;
     }
 
     const DWORD threadId = GetCurrentThreadId();
@@ -305,9 +300,8 @@ HRESULT StorageFile::ReadRange(UINT64 offset, UINT32 size, uint8_t* dst, HANDLE 
         }
     }
 
-    auto& counts = g_fileIoCounters[static_cast<size_t>(m_ioMode)];
     bool bounced = false;
-    bool fallback = m_ioMode != FileIoMode::One && handle == m_handle;
+    bool fallback = m_ioMode != FileIoMode::Overlapped && handle == m_handle;
     const auto transfer = [&]() noexcept -> HRESULT {
         while (totalRead < size) {
             const UINT64 curOffset = offset + totalRead;
@@ -329,8 +323,8 @@ HRESULT StorageFile::ReadRange(UINT64 offset, UINT32 size, uint8_t* dst, HANDLE 
                 bounced = true;
             }
             DWORD bytesRead = 0u;
-            const HRESULT hr = ReadAt(handle, synchronous ? nullptr : overlapEvent,
-                                      readOffset, requested, target, bytesRead);
+            const HRESULT hr = ReadFileAt(handle, synchronous ? nullptr : overlapEvent,
+                                          readOffset, requested, target, bytesRead);
             if (direct && (hr == HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER) ||
                            hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) ||
                            hr == E_DSTORAGE_END_OF_FILE || (SUCCEEDED(hr) && bytesRead <= skip))) {
@@ -352,10 +346,13 @@ HRESULT StorageFile::ReadRange(UINT64 offset, UINT32 size, uint8_t* dst, HANDLE 
         return S_OK;
     };
     const HRESULT result = transfer();
-    counts.reads.fetch_add(1u, std::memory_order_relaxed);
-    counts.bytes.fetch_add(totalRead, std::memory_order_relaxed);
-    if (bounced) counts.bounced.fetch_add(1u, std::memory_order_relaxed);
-    if (fallback) counts.bufferedFallbacks.fetch_add(1u, std::memory_order_relaxed);
+    if (pc_compat::TraceEnabled()) {
+        auto& counts = g_fileIoCounters[static_cast<size_t>(m_ioMode)];
+        counts.reads.fetch_add(1u, std::memory_order_relaxed);
+        counts.bytes.fetch_add(totalRead, std::memory_order_relaxed);
+        if (bounced) counts.bounced.fetch_add(1u, std::memory_order_relaxed);
+        if (fallback) counts.bufferedFallbacks.fetch_add(1u, std::memory_order_relaxed);
+    }
     return result;
 }
 

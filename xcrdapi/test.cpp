@@ -5,6 +5,7 @@
 
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -338,6 +339,35 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
                    "completed storage writes visible to independent ring consumers");
     }
 
+    if (ok) {
+        // Vary offsets within one file and give each request an independent destination.
+        // The completion event must cover the entire batch regardless of worker order.
+        constexpr UINT32 kReadBytes = 64u;
+        constexpr size_t kBatchSize = 32u;
+        std::array<std::array<uint8_t, kReadBytes>, kBatchSize> chunks{};
+        std::array<size_t, kBatchSize> offsets{};
+        ResetEvent(doneEvent);
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            offsets[i] = (i * 19u + 7u) % (blob.size() - kReadBytes + 1u);
+            DSTORAGE_REQUEST request = rPlain;
+            request.FileOffset = offsets[i];
+            request.SourceSize = kReadBytes;
+            request.Destination = chunks[i].data();
+            request.DestinationSize = kReadBytes;
+            fileQueue->EnqueueRequest(&request);
+        }
+        fileQueue->EnqueueStatus(sa.Get(), 9u);
+        fileQueue->EnqueueSetEvent(doneEvent);
+        fileQueue->Submit();
+        const bool completed = WaitForSingleObject(doneEvent, 5000u) == WAIT_OBJECT_0;
+        if (!completed) fileQueue->Close(); // Drain before the destination arrays leave scope.
+        bool matches = completed && sa->GetHResult(9u) == S_OK;
+        for (size_t i = 0; matches && i < chunks.size(); ++i) {
+            matches = std::equal(chunks[i].begin(), chunks[i].end(), blob.data() + offsets[i]);
+        }
+        ok = Check(matches, "same-file positioned reads preserve independent offsets and batch completion");
+    }
+
     auto expectFail = [&](const DSTORAGE_REQUEST& req, UINT32 slot, HRESULT wantHr,
                           std::vector<uint8_t>& buf, const char* label) -> bool {
         buf.assign(buf.size(), 0xA5u);
@@ -362,6 +392,11 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
         rBadZlib.SourceSize = static_cast<UINT32>(badZlib.size());
         rBadZlib.Destination = failDst.data();
         ok = expectFail(rBadZlib, 1u, E_DSTORAGE_ZLIB_BAD_DATA, failDst, "corrupt Zlib Adler-32 rejected");
+        DSTORAGE_REQUEST pastEnd = rPlain;
+        pastEnd.FileOffset = blob.size() - 1u;
+        pastEnd.Destination = failDst.data();
+        ok = ok && expectFail(pastEnd, 10u, E_DSTORAGE_END_OF_FILE, failDst,
+                              "file read past EOF leaves destination unchanged");
     }
     if (ok) {
         std::vector<uint8_t> bcDst(64u, 0xA5u);

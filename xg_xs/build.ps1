@@ -23,7 +23,7 @@ $buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build') -C
 $prefixBytes = Get-BoxPcXsMsvcDepsPrefixBytes -ClPath $vsInfo.ClPath -CacheDir $buildDir
 
 $ninjaBody = @'
-cflags = /nologo /showIncludes /W4 /WX /O2 /MT /EHsc /std:c++20
+cflags = /nologo /showIncludes /W4 /WX /O2 /Gy /MT /EHsc /std:c++20
 
 rule cxx
   deps = msvc
@@ -31,13 +31,13 @@ rule cxx
   description = CXX $in
 
 rule link_dll
-  command = link.exe /nologo /DLL /DEF:..\xg_xs.def /OUT:$out /IMPLIB:xg_xs.lib /INCREMENTAL:NO @$out.rsp
+  command = link.exe /nologo /DLL /DEF:..\xg_xs.def /OUT:$out /IMPLIB:xg_xs.lib /INCREMENTAL:NO /OPT:REF /OPT:ICF @$out.rsp
   rspfile = $out.rsp
   rspfile_content = $in_newline
   description = LINK $out
 
 rule link_exe
-  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO @$out.rsp
+  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO /OPT:REF /OPT:ICF @$out.rsp
   rspfile = $out.rsp
   rspfile_content = $in_newline
   description = LINK $out

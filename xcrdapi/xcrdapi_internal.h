@@ -142,6 +142,11 @@ struct WorkerScratch {
 
 WorkerScratch& GetThreadLocalScratch() noexcept;
 
+// Pass the calling worker's event for an asynchronous handle. Handles opened
+// for synchronous I/O can omit it and still use the explicit byte offset.
+HRESULT ReadFileAt(HANDLE handle, HANDLE event, UINT64 offset, DWORD bytes,
+                   uint8_t* dst, DWORD& received) noexcept;
+
 // Store byte service in 1/1000-byte units to retain precision at all weights.
 class PriorityByteScheduler {
 public:
@@ -175,7 +180,7 @@ int ResolveWorkerThreadPriority() noexcept;
 class StorageFactory;
 class ContinuousWorkerPool;
 
-enum class FileIoMode : uint8_t { Handles, Overlapped, Direct, One };
+enum class FileIoMode : uint8_t { Handles, Overlapped, Direct };
 
 // =============================================================================
 // StorageFile (IDStorageFileX)
@@ -222,7 +227,6 @@ private:
     std::condition_variable m_ioDoneCv;
     HANDLE m_handle = INVALID_HANDLE_VALUE;
     FileIoMode m_ioMode;
-    std::atomic<HANDLE> m_overlappedHandle{INVALID_HANDLE_VALUE};
     std::array<ReadHandleSlot, 64> m_readHandles{};
     UINT64 m_cachedFileSize = 0ULL;
     bool m_hasCachedFileSize = false;

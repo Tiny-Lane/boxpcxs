@@ -17,10 +17,10 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
   captured once when the read-only file is opened.
   - `handles` (default) caches up to 64 synchronous positioned handles per
     file, one for each I/O thread that claims a slot.
-  - `overlapped` shares one reopened asynchronous handle and uses one event per thread.
+  - `overlapped` shares the original asynchronous handle and uses one event per thread.
+    `one` is a compatibility spelling for this mode.
   - `direct` uses per-thread unbuffered handles with 4 KiB alignment and a
     64 KiB per-thread bounce buffer. Buffered reads cover unsupported volumes.
-  - `one` uses the original asynchronous handle.
 - **`IDStorageStatusArrayX`**: lock-free atomic completion array implementing
   `IsComplete(index)` and `GetHResult(index)` with `E_PENDING` while in flight.
 - **`IDStorageQueueX` / `IDStorageQueueX1` / `IDStorageQueueX2`**:
