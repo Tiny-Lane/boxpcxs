@@ -4981,7 +4981,7 @@ bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vec
             (void)compiler->Shutdown();
             return false;
         }
-        if (!waitUntil([&] { return coord.IsHoldingInput() && compiler->IsMenuPrewarmBoostActive(); }, 1000u)) {
+        if (!waitUntil([&] { return coord.IsHoldingInput() && compiler->WorkerPoolTelemetry().menuPrewarmBoostActive; }, 1000u)) {
             std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator did not enter Holding + boost\n");
             coord.Disarm();
             (void)compiler->Shutdown();
@@ -5014,7 +5014,7 @@ bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vec
         }
         const auto snap = coord.Snapshot();
         if (snap.releaseReason != MenuPrewarmReleaseReason::Drained ||
-            compiler->IsMenuPrewarmBoostActive() ||
+            compiler->WorkerPoolTelemetry().menuPrewarmBoostActive ||
             coord.ShouldShowBanner() ||
             endOfHoldCompiled.load(std::memory_order_relaxed) != 1ull) {
             std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator drain state/boost mismatch\n");

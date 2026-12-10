@@ -2597,11 +2597,6 @@ struct AsyncPsoCompiler::Impl {
         workChanged.notify_all();
     }
 
-    [[nodiscard]] bool IsMenuPrewarmBoostActive() const noexcept
-    {
-        return menuPrewarmBoost.load(std::memory_order_acquire);
-    }
-
     PsoWorkerPoolTelemetry SnapshotTelemetry() noexcept
     {
         PsoWorkerPoolTelemetry t{};
@@ -2611,6 +2606,7 @@ struct AsyncPsoCompiler::Impl {
             : alloc.coldWorkers;
         t.screenWorkers = alloc.screenWorkers;
         t.limitedHostRam = alloc.limitedHostRam;
+        t.menuPrewarmBoostActive = menuPrewarmBoost.load(std::memory_order_acquire);
         t.priorityBoostCount = priorityBoostCount.load(std::memory_order_relaxed);
         t.memoryDeferRetryCount = memoryDeferRetryCount.load(std::memory_order_relaxed);
         {
@@ -2740,11 +2736,6 @@ void AsyncPsoCompiler::BoostExecutingWorker(const std::wstring& key, bool boostU
 void AsyncPsoCompiler::SetMenuPrewarmBoost(bool active) noexcept
 {
     impl_->SetMenuPrewarmBoost(active);
-}
-
-bool AsyncPsoCompiler::IsMenuPrewarmBoostActive() const noexcept
-{
-    return impl_->IsMenuPrewarmBoostActive();
 }
 
 PsoWorkerPoolTelemetry AsyncPsoCompiler::WorkerPoolTelemetry() const noexcept

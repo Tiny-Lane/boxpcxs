@@ -229,6 +229,7 @@ struct PsoWorkerPoolTelemetry {
     uint32_t coldQueueDepth = 0u;
     uint32_t screenQueueDepth = 0u;
     bool limitedHostRam = false;
+    bool menuPrewarmBoostActive = false;
     bool commitPressure = false;
     bool moderateMemoryPressure = false;
     bool slowThrottleActive = false;
@@ -444,7 +445,6 @@ public:
         const std::wstring& key, PsoCompilePriority minPriority) noexcept;
     void BoostExecutingWorker(const std::wstring& key, bool boostUp) noexcept;
     void SetMenuPrewarmBoost(bool active) noexcept;
-    [[nodiscard]] bool IsMenuPrewarmBoostActive() const noexcept;
     [[nodiscard]] PsoWorkerPoolTelemetry WorkerPoolTelemetry() const noexcept;
 
     // Drains accepted work and forces a save. Call from outside callbacks.

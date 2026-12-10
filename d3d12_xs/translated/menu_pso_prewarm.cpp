@@ -222,7 +222,9 @@ struct MenuPrewarmCoordinator::Impl {
                     curState = MenuPrewarmState::Released;
                     stateAtomic.store(static_cast<uint8_t>(curState), std::memory_order_release);
                     holdingInput.store(false, std::memory_order_release);
-                    cachedSnapshot = BuildSnapshotLocked(raw, curState, reason, nowMs);
+                    cachedSnapshot = probe;
+                    cachedSnapshot.state = MenuPrewarmState::Released;
+                    cachedSnapshot.releaseReason = reason;
                     cachedSnapshot.holdingInput = false;
                     cachedSnapshot.showBanner = false;
                     showBanner.store(false, std::memory_order_release);
@@ -248,7 +250,12 @@ struct MenuPrewarmCoordinator::Impl {
                             boostActive = true;
                             needActivateBoost = true;
                         }
-                        cachedSnapshot = BuildSnapshotLocked(raw, curState, MenuPrewarmReleaseReason::None, nowMs);
+                        cachedSnapshot = probe;
+                        cachedSnapshot.state = MenuPrewarmState::Holding;
+                        cachedSnapshot.releaseReason = MenuPrewarmReleaseReason::None;
+                        cachedSnapshot.holdingInput = true;
+                        cachedSnapshot.elapsedMs = 0ull;
+                        cachedSnapshot.showBanner = true;
                         showBanner.store(cachedSnapshot.showBanner, std::memory_order_release);
                     } else if (feedersDone && totalOutstanding == 0ull) {
                         triggerRelease(localOpts.warmLibrary
@@ -280,8 +287,9 @@ struct MenuPrewarmCoordinator::Impl {
                             (nowMs >= settleStartMs && (nowMs - settleStartMs) >= localOpts.settleMs)) {
                             triggerRelease(MenuPrewarmReleaseReason::Drained);
                         } else {
-                            cachedSnapshot = BuildSnapshotLocked(
-                                raw, curState, MenuPrewarmReleaseReason::None, nowMs);
+                            cachedSnapshot = probe;
+                            cachedSnapshot.state = curState;
+                            cachedSnapshot.releaseReason = MenuPrewarmReleaseReason::None;
                             showBanner.store(cachedSnapshot.showBanner, std::memory_order_release);
                         }
                     } else {
@@ -296,8 +304,9 @@ struct MenuPrewarmCoordinator::Impl {
                             (nowMs - lastProgressMs) >= localOpts.stallTimeoutMs) {
                             triggerRelease(MenuPrewarmReleaseReason::Stalled);
                         } else {
-                            cachedSnapshot = BuildSnapshotLocked(
-                                raw, curState, MenuPrewarmReleaseReason::None, nowMs);
+                            cachedSnapshot = probe;
+                            cachedSnapshot.state = curState;
+                            cachedSnapshot.releaseReason = MenuPrewarmReleaseReason::None;
                             showBanner.store(cachedSnapshot.showBanner, std::memory_order_release);
                         }
                     }
