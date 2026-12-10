@@ -532,8 +532,8 @@ HRESULT GpuValueSyncHub::CheckValueWait(
     if (wait.comparison < D3D12_COMPARISON_FUNC_NEVER || wait.comparison > D3D12_COMPARISON_FUNC_ALWAYS)
         return E_INVALIDARG;
     if ((wait.engineFlags & ~3u) != 0u) return E_NOTIMPL;
-    if (wait.comparison == D3D12_COMPARISON_FUNC_ALWAYS) return S_OK;
     if (!wait.resolvedAddress || (wait.resolvedAddress & (wait.is64Bit ? 7ull : 3ull))) return E_INVALIDARG;
+    if (wait.comparison == D3D12_COMPARISON_FUNC_ALWAYS) return S_OK;
 
     // Copy at most two producers under the index lock. Native fence calls
     // and memory probes must not serialize unrelated index operations.

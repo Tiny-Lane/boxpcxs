@@ -1335,6 +1335,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                             self->RecordFailure("Close", 0u, nullptr, E_OUTOFMEMORY);
                         }
                     } catch (...) {
+                        self->RecordFailure("Close", 0u, nullptr, E_OUTOFMEMORY);
                     }
                 }
             }

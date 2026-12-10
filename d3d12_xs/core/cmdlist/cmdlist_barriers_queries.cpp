@@ -1269,10 +1269,10 @@ HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT compar
     if (comparison < D3D12_COMPARISON_FUNC_NEVER || comparison > D3D12_COMPARISON_FUNC_ALWAYS)
         return E_INVALIDARG;
     if ((flags & ~3u) != 0u) return E_NOTIMPL;
-    if (comparison == D3D12_COMPARISON_FUNC_ALWAYS) return S_OK;
     const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
     if (!resolved || resolved % (is64Bit ? sizeof(UINT64) : sizeof(UINT32)) != 0)
         return E_INVALIDARG;
+    if (comparison == D3D12_COMPARISON_FUNC_ALWAYS) return S_OK;
     auto* side = GetOrCreateSideState(self);
     if (!side) return E_OUTOFMEMORY;
     // Address waits gate a host segment. Seal an observable Xbox prefix before

@@ -209,10 +209,10 @@ struct ListDeferredBucket {
         return false;
     }
 
-    void AddGpuWriteLocked(ID3D12Resource* resource, UINT64 begin, UINT64 end) noexcept
+    bool AddGpuWriteLocked(ID3D12Resource* resource, UINT64 begin, UINT64 end) noexcept
     {
         if (!resource || end <= begin) {
-            return;
+            return true;
         }
         uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(resource)) >> 4u;
         h ^= h >> 33u;
@@ -234,7 +234,7 @@ struct ListDeferredBucket {
                 if (existing.resource == resource && begin <= existing.end && end >= existing.begin) {
                     existing.begin = (std::min)(existing.begin, begin);
                     existing.end = (std::max)(existing.end, end);
-                    return;
+                    return true;
                 }
             }
         }
@@ -244,7 +244,7 @@ struct ListDeferredBucket {
             if (existing.resource == resource && begin <= existing.end && end >= existing.begin) {
                 existing.begin = (std::min)(existing.begin, begin);
                 existing.end = (std::max)(existing.end, end);
-                return;
+                return true;
             }
         }
         try {
@@ -254,7 +254,9 @@ struct ListDeferredBucket {
                 gpuWriteIndex[emptySlot] = IndexSlot{resource, newIdx, indexGen};
             }
         } catch (...) {
+            return false;
         }
+        return true;
     }
 
     [[nodiscard]] bool HasGpuWriteOverlapLocked(
@@ -368,7 +370,7 @@ struct ListDeferredBucket {
         return added;
     }
 
-    void AddOrMergeLocked(
+    bool AddOrMergeLocked(
         const std::shared_ptr<uma_refresh_detail::BufferSyncRecord>& record,
         ID3D12Resource* nativeBuffer,
         UINT64 titleBaseAddr,
@@ -379,7 +381,7 @@ struct ListDeferredBucket {
         const uma_refresh_detail::UmaBufferBinding& binding) noexcept
     {
         if (!nativeBuffer || end <= begin) {
-            return;
+            return true;
         }
         uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nativeBuffer)) >> 4u;
         h ^= h >> 33u;
@@ -421,7 +423,7 @@ struct ListDeferredBucket {
                     if (allowGapMerge || (begin <= existing.end && end >= existing.begin)) {
                         existing.begin = (std::min)(existing.begin, begin);
                         existing.end = (std::max)(existing.end, end);
-                        return;
+                        return true;
                     }
                     // Disjoint slice on a >4 MiB ring or >64 KiB RO-hashed buffer:
                     // fall through to append without spanning untouched gap pages.
@@ -444,7 +446,7 @@ struct ListDeferredBucket {
                     begin <= existing.end && end >= existing.begin) {
                     existing.begin = (std::min)(existing.begin, begin);
                     existing.end = (std::max)(existing.end, end);
-                    return;
+                    return true;
                 }
             }
         }
@@ -457,7 +459,9 @@ struct ListDeferredBucket {
                 index[emptySlot] = IndexSlot{nativeBuffer, newIdx, indexGen};
             }
         } catch (...) {
+            return false;
         }
+        return true;
     }
 };
 
@@ -1984,10 +1988,13 @@ bool RecordListDeferredBufferRefWithBucket(
     } else if (device && !bucket->device) {
         bucket->device = device;
     }
-    bucket->AddOrMergeLocked(record, nativeBuffer, titleBaseAddr, backingBytes, begin, end,
+    const bool recorded = bucket->AddOrMergeLocked(record, nativeBuffer, titleBaseAddr, backingBytes, begin, end,
         requireGpuReadOnlyUpload, binding);
     ReleaseSRWLockExclusive(&bucket->lock);
-    return true;
+    if (!recorded) {
+        g_stats.deferredRegistryRecordFailures.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    return recorded;
 }
 
 void CollectSubmissionBatchForLists(
@@ -2815,8 +2822,12 @@ void RecordListDeferredGpuWriteRange(
     } else if (device && !bucket->device) {
         bucket->device = device;
     }
-    bucket->AddGpuWriteLocked(nativeBuffer, begin, end);
+    const bool recorded = bucket->AddGpuWriteLocked(nativeBuffer, begin, end);
     ReleaseSRWLockExclusive(&bucket->lock);
+    if (!recorded) {
+        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(nativeBuffer, begin, end);
+        return;
+    }
     if (dedupList != nullptr &&
         g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEp &&
         g_resetEpoch.load(std::memory_order_acquire) == curResetEp) {
@@ -3023,10 +3034,18 @@ void RecordListDeferredLeaseUavWrites(
     } else if (device && !bucket->device) {
         bucket->device = device;
     }
+    bool allRecorded = true;
     for (const auto& r : collected) {
-        bucket->AddGpuWriteLocked(r.resource, r.begin, r.end);
+        allRecorded = bucket->AddGpuWriteLocked(r.resource, r.begin, r.end) && allRecorded;
     }
     ReleaseSRWLockExclusive(&bucket->lock);
+    if (!allRecorded) {
+        auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+        for (const auto& r : collected) {
+            tracker.MarkWritten(r.resource, r.begin, r.end);
+        }
+        return;
+    }
     if (leaseDedupList != nullptr &&
         g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEp &&
         g_resetEpoch.load(std::memory_order_acquire) == curResetEp) {
