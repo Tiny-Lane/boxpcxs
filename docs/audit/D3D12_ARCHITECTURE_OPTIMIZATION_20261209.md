@@ -1,6 +1,6 @@
 # BoxPCXS D3D12 架构优化报告
 
-> **基线：** `main@a033732`（2026-12-10）。维护现役架构的性能瓶颈、仍有价值的冗余收敛及可验证设计；[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) 单独维护正确性，[宽派发](WIDE_DISPATCH_PLAN_20261209.md) 单独维护跨仓 ABI。已完成或否决的实施记录留在 Git 历史。本文按现有运行回执和源码复核重新确定开发范围，不将旧版完整路线数据当作当前版本性能。
+> **基线：** `main@be5c539`（2026-12-10）。维护现役架构的性能瓶颈、仍有价值的冗余收敛及可验证设计；[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) 单独维护正确性，[宽派发](WIDE_DISPATCH_PLAN_20261209.md) 单独维护跨仓 ABI。已完成或否决的实施记录留在 Git 历史。本文按现有运行回执和源码复核重新确定开发范围，不将旧版完整路线数据当作当前版本性能。
 
 ## 1. 先保护什么
 
@@ -19,19 +19,20 @@
 
 ### 3.1 性能依据与实施范围
 
-证据分为三个独立工作负载，禁止混合计算提升率：
+证据分为不同工作负载，禁止混合计算提升率。最新完整路线为下表首项：
 
 | 证据 | 实际结果 | 使用边界 |
 | --- | --- | --- |
+| `vicebox/runner/build/verify_phaseprof_20261210_003`，末次遥测 416.76 秒，`phase_profile_enabled=1`，按测试时限退出（1460） | 4141 次 Present，303 个真实 3D 帧，P50/P95/P99=1077.68/1641.24/2162.90 ms；297 个 GPU 时间戳样本，帧跨度均值 1056.35 ms，活跃区间均值 418.80 ms，busy=39.6%；暂停菜单的稳定采样窗口 10.27–15.30 FPS，较轻 3D 窗口约 1.76 FPS，复杂窗口约 0.81–0.86 FPS | 最新实机归因主证据。按 `input_timeline.json` 与 `telemetry_timeline.jsonl` 的唯一 flush 采样、实际 3D 计数增量划分。路线、场景复杂度、插桩和录制错误不同，不能与早期完整路线直接计算加速比；0x258 合法参数被拒绝是独立正确性阻塞，见运行时审计。 |
 | `vicebox/runner/build/verify_20261210_widepack2/telemetry.txt`，210 秒完整路线，末次统计 207.09 秒 | 152 个 3D 帧，P50/P95/P99 = 859.30/1375.54/2969.22 ms；151 个 GPU 时间戳样本，帧跨度平均 885.92 ms、活跃区间平均 229.35 ms，busy=25.9%；全部 Present 5869 次 | 旧版本完整路线用于确定待验证热点，busy 是现有时间戳口径的活跃区间比例，非驱动全引擎利用率；不能把 GPU 区间之外的时间全部归为 CPU 自用时间。 |
 | `a033732` 记录的加载阶段 A/B（现行对基线 `3ef96f8`，各 180 秒） | 现行 2128 次 Present，中位间隔 47.52 ms；双方无关失效及归因跨度为零，三种跨代次证明均未激活 | 此处为已记录的加载阶段对照结论，未重新取得独立原始 A/B 回执；不用于判定实际 3D 游玩 FPS、R128 的完整场景收益。 |
 | `xbox-voxel-demo-runner/results/20261210-131041-571/report.md`、`20261210-131057-521/report.md`，Runtime `209b685`，DLL SHA256 前缀 `1f6ea37e2fdef6b6`，Performance/XSS/960x540、60 帧、无 Present | uma-tiled 原生/Box 热中位 0.464/0.888 ms；descriptor-churn 原生/Box 热中位 0.589/3.059 ms，Box 热 record/submit 平均 2.139/1.122 ms，descriptor update 1.026 ms，GPU exec 0.769 ms；各运行 exit 0、校验错误 0 | 相同演示模式内定位兼容成本；原生/Box 差距不是版本 A/B。阶段平均可能包含嵌套或等待、统计窗口不同，不可直接相加或换算为游戏 FPS。 |
 
 **计时先决条件：** 旧完整路线的 telemetry_meta 明确 `phase_profile_enabled=0`，Compute、Exec 子阶段与部分等待的 0.00ms 是未采集计时，不能作为低成本否决证据；真实计数、独立 GPU timestamp 和 A06 自身维护计时仍按各自合同使用。重新测量必须确认开关、采样窗口及实际 3D Present；性能验收另用关闭插桩的 Release 运行，详见 §3.8。2026-12-10 两轮完整路线采集（`verify_phaseprof_20261210_002/003`）已在 `phase_profile_enabled=1` 下进入真实 3D（`_003` 共 303 帧），旧零值计时不再作为归因依据；`uma_buffer_refresh` 行在流式段因超过 768 字节调用缓冲被整体丢弃，已扩至 2048 字节，流式段 `planAttr` 待部署后复采。
 
-当前优先进行完整 3D 热路径归因与 A06 资源周转调查，两者并行于实机正确性修复（见运行时审计）及 Wide Dispatch 部署阻塞修复。旧完整路线的真实计数包括 919,342 次 Descriptor Lease 分配、813,593 次表重建、8,958,130 次 UMA Buffer 刷新调用、582,825 次 Compute 实际录制；这些是累计活动量而非同等数量的多余操作。R128 摘要计划命中 18,366、未命中 598,502（2.98%），无关登记变化对部分失效有已知影响，但总未命中含冷启动、容量/碰撞、摘要身份与覆盖范围差异。优先测出各路径 CPU self time、实际数据流量和 GPU 等待来源，再确定改造；R128 保留现有实现并暂停扩大 registry 结构，A06 优先验证和优化回收节奏。
+当前首要开发方向为修复实机录制回归、光照闪烁与脸部纹理串用，并以相对稳定的暂停菜单为性能定位/单变量验收入口。§3.8.1 的实际增量已显示 Held Queue、Bindless UMA、UserData 和 UMA Prologue 为优先热点；复杂 3D 的 Pending Descriptor/物化、实际 GPU 执行和驻留压力并行分析。A06 继续解决物理归属、回收及重建开销。R128 旧完整路线摘要计划命中 18,366、未命中 598,502（2.98%），其中已识别部分无关登记失效，仍须部署完整遥测后以同工作量证据验证净收益；暂缓扩大 registry 结构。不要把累计操作计数当作同等数量的多余操作。
 
-**结构重构重开条件：** A01 描述符决策、A03 等待收窄、A04/A05 纹理扫描/owner 索引、A07 PSO LRU、A09 Present 视图、A08 测试调度暂不扩大。已有证据支持暂缓：60 帧演示根表/提交镜像扫描为零、纹理复查持锁约 91 ms / 207 s 且全匹配、预热后管线库 3640 命中/0 未命中、普通 Present 的 HDR overlay 创建为零。旧游戏中未开启 phase profile 的 0.00ms 不参与低成本判定；重新开启计时后，若实际路径有显著 CPU 自用时间、锁竞争或 GPU 供给间隙，可针对真实热点重开，而非恢复此前否决的整套架构改造。A08 仅在可量化的队头空槽出现时调整。
+**结构重构重开条件：** A01 描述符决策的大范围重构、A04/A05 纹理扫描/owner 索引、A07 PSO LRU、A09 Present 视图、A08 测试调度暂不扩大。A03 仅重开已量化的 Present 前 Held Queue 排空、其真实 producer 和发布关键路径，不恢复全面队列重构；Descriptor/Compute 仅优化 §3.8 中实测热点。已有证据支持暂缓：60 帧演示根表/提交镜像扫描为零、纹理复查持锁约 91 ms / 207 s 且全匹配、预热后管线库 3640 命中/0 未命中、普通 Present 的 HDR overlay 创建为零。旧游戏中未开启 phase profile 的 0.00ms 不参与低成本判定；重新开启计时后，若实际路径有显著 CPU 自用时间、锁竞争或 GPU 供给间隙，可针对真实热点重开，而非恢复此前否决的整套架构改造。A08 仅在可量化的队头空槽出现时调整。
 
 ### 3.2 A02/R128：局部失效证明的净收益验证
 
@@ -83,7 +84,7 @@
 
 `d3d12_xs/core/uma/uma_budget_trim.cpp:326–337,407–445,456–494,554–607` 当前已在统一 maintenance 入口按阶段读取预算，并分别调用 translated async staging、immediate uploader、cmdlist staging、RAW shadow、HWRT staging 的 trim。各池有不同资源类型、floor、所有者及 fence，不能视为完全相同的实现；跨池释放顺序、压力判据消费、冷热信息和统计是进一步收敛的机会。
 
-量测（2026-12-10 完整路线 `verify_phaseprof_20261210_003`，417 秒，`phase_profile_enabled=1`，303 个真实 3D 帧）：DXGI LOCAL 峰值 7265.6 MiB/预算 7180.0 MiB，稳态 7052.2/6212.2 MiB，实际使用持续高于预算约 840 MiB；超目标 325976 ms（78%）、超预算 305833 ms（73%）；card 未归因峰值 897.4 MiB、pc 未归因 679.4 MiB；reclaim 66 次；maintenance 4141 次累计墙钟 24.10 秒、单次最大 263.9 ms。上一轮（`_002`）163 秒时在 QueueDependency 操作设备移除终止，时点峰值 7012.3/7180.0 MiB。当前首要问题是归因缺口（驱动占用高于账本），其次才是回收节奏；不得以提高预算掩盖缺口，也不得将累计维护耗时除以 3D 帧数当作每帧可消除开销。
+量测（2026-12-10 完整路线 `verify_phaseprof_20261210_003`，416.76 秒，`phase_profile_enabled=1`，303 个真实 3D 帧）：末次 DXGI LOCAL 7090.0 MiB/预算 6170.1 MiB，治理目标 5784.5 MiB，超目标 1305.6 MiB；累计超目标 325976 ms（约 78%）、超预算 305833 ms（约 73%）。完整报告记录峰值 7265.6 MiB，card 未归因峰值 897.4 MiB、pc 未归因 679.4 MiB。maintenance 4141 次累计墙钟 24.10 秒、单次最大 263.908 ms；pollTrim 699 次/8578.1 MiB，stgTrim 974 次/5888.1 MiB，合计约 14.13 GiB 的累计回收计数，不是唯一物理释放量、实际重分配或 PCIe 流量。菜单稳定窗口每 Present 的维护为 5.05–13.57 ms，仍可能影响尾部。优先归因驱动占用高于账本、每池实际释放与再分配成本，再推进回收节奏；不得以提高预算掩盖缺口，也不得将累计维护耗时除以 3D 帧数作为可消除耗时。上一轮 `_002` 的设备移除另按运行时证据核查。
 
 **改造建议（P1）：** 扩展已有 maintenance，而非新增另一套预算所有者。各 pool 报告可回收的物理容量/区间、未完成 fence、资源年龄、owner、驻留域、重建成本和最小保留量。集中生成有滞回、分阶段预算和限时的回收计划；在真正变化后更新账本并重新评估压力，保留 OOM/设备丢失紧急路径。只抽取各上传器和 staging pool 中经契约比对一致的闲置队列、retire、age/floor、统计机制，不合并不同队列的 fence 时间线、copy/readback 方向、映射写入及不同 native heap 归属。物理共享/alias 只按 allocation 身份记账，区分 DXGI 驱动占用和 CPU commit；遵守下述观测时相与所有权合同。验收真实预算压力/非压力、UMA/离散/BAR、跨 owner、在途 replay、Signal 失败、设备关闭。指标包括实际释放耗时、超目标时间、回收后重分配字节、每池保留容量、GPU/CPU P95/P99、GPU 数据与 OOM/失败行为。先量测再决定通用池管理抽取范围，不做整体池合并。
 
@@ -122,21 +123,44 @@
 
 - **完整场景复测：** 使用可进入真实 3D 的同路线、同输入/镜头、同分辨率/FSR、同驱动与 PSO seed，固定 Shader Pack/DLL/XMem 身份。至少覆盖稳定室内/角色、流式迁移/餐厅及压力区间；分别统计加载、UI 和实际 3D，记录场景完成量、真实帧数及工作量。若运行仍停在加载阶段，该样本仅用于加载分析，优先处理进入 3D 的复现条件，不能关闭性能任务。保留原始日志、命令、构建身份及错误信息。
 - **归因运行：** 开启 `PC_COMPAT_D3D12_PHASE_PROFILE=1` 并核对 telemetry_meta；先复用现有 phase_profile、compute_subphase、tbl_uma_prof、uav_rb_prof、phase_profile_exec/detail、retire、a06 与 GPU 时间戳，按同一帧/queue/submit/fence 关联 CPU 录制、提交、资源刷新、等待、驱动调用、GPU 开始/结束与 residency/trim。必要时用现有 GPU profiler、Windows CPU/线程与 GPU 队列跟踪补缺。分别统计 wall、self、锁等待、线程占用、队列空洞和真实 GPU 执行，避免跨线程/嵌套阶段重复计时。未启用的或无样本计时标为未采集，不填 0 成本。诊断配置用于归因；关闭插桩的 Release 同条件至少三次 A/B，用实际 3D P50/P95/P99、工作量和 GPU 输出裁决。
-- **Descriptor/Compute 热路径：** 旧游戏累计 813593 次 tblRebuild、919342 次 lease alloc、1,285,058 次 SRV staging、582825 次实际 Compute 录制，需按原因拆分；最新 descriptor-churn 演示热 record 2.139 ms，descriptor update 1.026 ms，相比 PC 0.226/0.176 ms，Compute udResolve、真实物化及资源更新仍是值得归因的路径。沿 `descriptor_tables.cpp`、`binding_root_tables.cpp`、`d3d12_xs_cmdlist_binding.cpp`、`translated_gfx_caches.cpp` 至实际录制，区分合法动态 CBV/RAW/lazy 更新、稳定表重复解析、真实 lease 新建/释放、镜像写入/物化和缓存冲突；只删除已证明等价的工作。优先一次解析多消费者、共享上游已验证事实、稳定范围的复用及减少不必要的 COM/临时分配；不改变真实 Draw/Dispatch 工作量，不以高命中率或关掉检查作为收益。完整路线实测（`_003`，417 秒）：`computeDispatches=1242924`、`compute=97.78` 秒，其中 `udResolve=27.90` 秒为最大子阶段（`ud_resolve_prof` 的 `sync.mat=12089.72ms/386879` 次调用、`setup=4.76` 秒、`popOther=3.20` 秒），`bindlessUma=11.00` 秒、`matDirty=7.51` 秒、`tblUma=7.08` 秒次之；上一轮（`_002`，163 秒窗口）`execLists=12371` 次共 32.83 秒，`prep=21.08` 秒中 `mirrorSync=20.12` 秒为提交主导项，`umaPrologue=8.54` 秒、`nativeDriver=2.90` 秒，同轮 GPU busy=19.4%、`srvWrite=863049` 次/3.82 秒。下一批热路径对象按此排序：提交准备 `mirrorSync`、UserData 解析 `sync.mat`、`umaPrologue`；须先在源码确认工作量构成与等价性再改动，不得以缓存扩张代替消除确定性重复工作。
+- **Descriptor/Compute 热路径：** 最新 `_003` 末次统计 `computeDispatches=1242924`、`compute=97.78073` 秒，Compute 子阶段 `udResolve=27.90052` 秒、`bindlessUma=11.00310` 秒、`matDirty=7.51016` 秒、`tblUma=7.07825` 秒、`uavShadow=6.25902` 秒、`uavRb=4.77566` 秒、`nativeRec=2.85784` 秒。全管线 `ud_resolve_prof` 的 setup=25.57271 秒、sync=69.58094 秒（mat=68.80613 秒、pend=47.31280 秒为其中不同嵌套口径）、popOther=20.32527 秒；不可与 Compute 专属 udResolve 或彼此相加。中途 ud_xray 记录 pending decode 36.6855 秒/1904146 次、SRV materialization 13.95783 秒；`pend_dec_gap` 的 postShd=17.24139 秒/418210 次，提示需区分 shadow 准备/同步与解码自身，不能将嵌套耗时全当独立热点。`uma_refresh_prof` tblScan=18.70075 秒、hash=8.94806 秒。末次累计 tblRebuild=2223428，lease alloc/release=2471458/2462183，descriptor pool 压力排空为零，不能直接归因容量不足。沿 `descriptor_tables.cpp`、`binding_root_tables.cpp`、`d3d12_xs_cmdlist_binding.cpp`、`translated_gfx_caches.cpp` 及 pending decode/shadow 消费者定位最大 self time；区分合法动态 CBV/RAW/lazy 更新、稳定表重复解析、发布和资源准备。优先一次解析多消费者、有效绑定事实共享、稳定范围复用及减少不必要的 COM/临时分配。Pending Decode 和物化重点核对解析键/实际内容代次、shadow reuse、真实上传与保活，禁止跨 VA/record/lease 误复用。旧版缓存命中率及本轮缺失的 planAttr 不作扩大缓存依据；所有优化保留实际 GPU 工作量。
 - **GPU 供给与同步：** 核对 title CPU 生产命令速度、ready-list 至 native Execute 时延、提交后 GPU start、queue 空闲及真实等待目标。只有队列时间线证实存在可消除的 gap、重复等待或低效切分时才优化 batching/提交/依赖，保留资源级 producer fence、失败水位、in-flight/replay、外部不透明命令和完整性不足时的保守回退。GPU 自身耗时显著时按真实 pass 的 shader/带宽/状态成本独立定位；不将所有未活跃区间归为兼容层 CPU，不以取消等待或强行异步提交改善表面 FPS。
+
+### 3.8.1 暂停菜单：优先处理 Held Queue、Bindless UMA 和 Prologue
+
+`verify_phaseprof_20261210_003/input_timeline.json` 的 pause_menu_check/recovery 与 `telemetry_timeline.jsonl` 对齐，按不同 flush 的累计计数差计算。以下三个采样区间的 3D 帧增量均为零，实际 Present 仍推进（采样边界为 runner wall elapsed；时长取 telemetry_meta elapsed_s 差）；属于暂停/恢复附近的非 3D 菜单窗口，而非整条路线平均值。
+
+| runner wall 窗口 | 遥测时长 / Present | FPS | Compute 次数/Present | Held Queue ms/Present | Compute ms/Present | Bindless UMA / UserData ms（Compute 内） | Prologue / 原生提交 / 维护 ms |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| 189.64–198.83 s | 10.13 s / 104 | 10.27 | 365 | 38.59 | 35.32 | 14.63 / 9.67 | 13.12 / 6.26 / 13.57 |
+| 243.67–252.23 s | 8.41 s / 113 | 13.44 | 417 | 35.95 | 28.67 | 13.97 / 5.26 | 11.49 / 7.37 / 7.91 |
+| 259.91–265.72 s | 6.08 s / 93 | 15.30 | 417 | 31.56 | 26.85 | 13.40 / 4.88 | 10.01 / 6.82 / 5.05 |
+
+三个窗口的 Held Queue 调用增量均等于 Present 增量，录制错误增量为零；Native Compute 录制自身仅约 0.47–0.60 ms/Present。15.30 FPS 窗口的 65.38 ms 平均帧间隔内，Held 等待、Compute、Prologue 等来自不同线程/嵌套阶段，禁止直接求和或将其各自全部视为可节省成本。全程 `a03_submit_metrics.presentWaits held=919/80851.56ms`，其他 Present upload=18.88ms、asyncDrain=0.17ms、writeback=1.85ms 为累计独立计时；`frame_stats_3d_wait.pres_wait=0` 统计的是另一段路径，不能覆盖 Held 等待。`async_submit.enabled=0`，Held 仍存在，故不能简单归因可选异步提交。
+
+**P0 — Held 依赖关键路径：** `core/queue_state/queue_exec_present.cpp::PresentX`（当前 1559–1566）等待 `HeldQueueHub::WaitForRetained(self)`，其实现见 `queue_async_sync.cpp:851–993`。计时包含等待生产者、retained packet 排空、可能的原生提交/资源准备及唤醒过程，尚需区分实际原因。复用现有 held/同步诊断，在同一 queue/list/packet/sequence 上记录 first blocked wait 类型、地址/比较值或 fence/value、producer 及其真实提交和完成时间、CPU writeback 发布、依赖已满足、worker 被唤醒/实际排空、Present 返回的时间，按菜单/3D 分类输出 p50/p95/p99、等待原因和尾部样本。分别确认同队列尾必须排序、其他 queue 已持有但与当前 Present 无关、producer GPU 未完成、CPU 发布晚到、ready 后排空过慢或唤醒遗漏。`WaitForRetained` 的 500ms `cv_.wait_until` 是上限等待切片，不是已证实的固定延迟；先测 notify/progress 和 ready-to-drain，不能盲目缩短轮询间隔或跳过真实等待。若出现已 ready 的固定迟滞，优先修复事件驱动推进与现有 ownership/queue 顺序；若成本来自 drain 内 Prologue，则优化实际准备，避免重复统计 Held 收益。保留原始 wait 语义、所有权及失败 Signal、队列保活、Reset/replay、timeout、真正 future producer 依赖，禁止无条件放行 Present、强行等待全设备或将异步提交开关当作修复。
+
+**P1 — 菜单 Compute/Bindless/Prologue：** 先按 PSO/Shader plan、root/table、descriptor range 与 producer-consumer 划分 417 次 Dispatch，确定哪些是标题真正每帧要求的工作，哪些只是兼容层重复解析、扫描、同步和准备。Bindless UMA 在菜单为约 13.4–14.6 ms/Present，重点核对稳定绑定重复 scan、实际访问范围、变更来源、dirty 页与 GPU-owned alias，复用已经验证的访问事实；真实资源更新仍按原时点执行。UserData、Bindless 与 Prologue 分批改动：比较实际访问项、有效 registry peek、refresh/hash/upload、唯一 span、重复 prologue、native command list 数与 CPU 自用时间；只有在同一录制/身份/内容代次和消费者范围证明成立时合并，禁止因处于菜单就跳过标题 Dispatch、更新或 producer fence。对相同静止菜单连续采样，固定世界状态、菜单页、分辨率、FSR、画质、PSO 预热及版本；先用 phase profile 定位，再关闭高开销诊断作至少三次同条件 A/B。验收菜单帧间隔 P50/P95/P99、Held 关键链、Bindless/UD/Prologue self time、GPU 输出及真实工作量；建议先将稳定 15 FPS 段压至 50 ms 以下再向 33.3 ms 推进，仅作目标，不作收益承诺。
+
+### 3.8.2 实际游玩：CPU 准备成本与 GPU 工作量分别处理
+
+同一 `_003` 运行中，74.51–79.12 s 窗口 8 个 3D 帧/4.54 s（1.76 FPS，较轻场景），269.28–294.96 s 窗口 22 个 3D 帧/25.70 s（0.86 FPS，复杂场景）。均为纯 3D 计数增量，平均每帧原生 Compute 1947/4083 次、间接图形块 813/4282 次，Compute 计时 267.35/189.40 ms，Prologue 75.26/74.17 ms，Held 134.48/101.32 ms；两窗口均平均约 1 次录制失败/帧。另一个复杂窗口 315.51–344.73 s 为 24 帧/29.64 s（0.81 FPS），Held 平均 236.11 ms/帧。不同工作量的区间仅用于定位瓶颈；不能据此宣称性能回退或由某一优化提升。全程 Exec prep=24.66922 秒（mirrorSync=21.79650 秒）、nativeDriver=17.90141 秒、umaPrologue=29.60886 秒；累计 worker completion 79.98507 秒、COM Release 5.71580 秒为后台线程计时，不能当作主线程帧耗时。
+
+优先修复录制失败，冻结无错误基线后分别捕获轻/重场景，按 pass/queue/真实 Dispatch 与执行块数归一化 CPU、GPU 成本。针对 Pending Descriptor Decode/Shadow、UserData 和 UMA Prologue 的高成本子路径做单变量优化；同时实测 GPU 时间戳与外部 GPU trace/驻留事件，识别复杂场景实际 GPU 执行成本、驱动调度间隙与压力换入，不把 `gpu_busy_pct=39.6` 的其余时间全部归为 CPU。已预热 PSO 末次 `load=3886 miss=0`，本轮不扩大 PSO LRU；流式 owner/纹理复查没有新热点证据前维持现有实现。
 
 ### 3.9 执行顺序与停线条件
 
 | 优先级 | 开发方向 | 准入与交付 |
 | --- | --- | --- |
-| P0 | 实机渲染正确性及跨仓宽派发 | 运行时审计中的室内明暗、角色材质、蒙皮拉伸、深度细线按首个错误 producer/实际绑定逐项定位；宽派发专项先修命令签名/记录布局并通过真实 shader GPU 回读。保留退休、所有权和资源身份专项。 |
-| P0 | 完整 3D 性能归因 | §3.8：进入真实游玩场景、核对采样开关、建立 CPU/GPU 关键路径，冻结版本和 A/B 基线。量测任务与正确性开发并行，不能以加载结果替代。 |
-| P1 | A06 显存治理 | §3.5：生产 scope、释放与重建归因、回收滞回/限时预算；先解决有证据的压力与长尾，再提取共用机制。 |
-| P1 | Descriptor/Compute 实际热路径 | §3.8：按 self time、复用失败原因、真实物化和 lease 代价选择最昂贵的站点；先减工作量而非扩大缓存层数。 |
-| P1（先验证） | 列表槽驱逐 / R128 | §3.2–3.3：真实工作集和局部证明净收益；暂停扩大 R128 registry，列表容量变化单变量验证，二者不捆绑。 |
-| P2（条件触发） | TLS plan 共享、R140、R136、Page Directory | 已有计数基础上取得全进程内存和热点成本，确定收益后独立实施；无证据保留现有结构，生命周期正确性仍优先验证。 |
-| P3（顺带清理） | 低成本 Helper、测试重复、其余否决方向 | 仅处理确认无消费或等价冗余；按 §3.1 实测成本重开，不为代码行数或形式统一新建长期机制。 |
+| P0（先建立无错误基线） | 0x258 合法 BOOL 回归 | 按 GDKX 的 SetPixelShaderDepthForceZOrderX 实现正确状态合同，消除 `E_INVALIDARG` 及 Close/提交失败；见运行时审计。 |
+| P0（性能主线） | 暂停菜单 Held Queue | §3.8.1：先证明具体等待链与 ready-to-drain，修复可消除的等待/排空；不能删真实依赖。 |
+| P0（并行正确性） | 光照闪烁、脸部纹理串用 | 逐首个错误 producer、原生绑定和 GPU 数据定位；其余旧画面问题转同场景回归检查，若复现再专项处理。宽派发签名布局已修复，剩实际 shader 执行专项见独立文档。 |
+| P1 | 菜单 Bindless UMA、UserData、Prologue | §3.8.1：固定 417 次派发等真实工作，逐项减重复解析、扫描及资源准备；独立 A/B。 |
+| P1 | 3D Pending Decode/Shadow、Mirror Sync、Prologue、真实 GPU 执行 | §3.8.2：先无录制错误，再按轻/重固定场景的实际工作量及关键路径定位。 |
+| P1 | A06 显存治理 | §3.5：现有 scoped 查询迁移后的物理归属、未归因占用、回收/重建与压力尾部；不提高预算或破坏生命周期。 |
+| P2（先验证） | R128 / 列表槽驱逐 / TLS、R140、R136、Page Directory | 流式段重新取得完整 planAttr，按实际工作集、证明成本、内存与正确性决定是否继续；无净收益不扩大缓存。 |
+| P3（顺带清理） | 其他已否决结构方案与低风险冗余 | 仅确认等价/无消费后清理；不恢复整套重构，不以代码行数定目标。 |
 
-开发资源可按正确性约 35%、CPU/GPU 热路径约 30%、显存/流式治理约 25%、其余清理和验证约 10% 分配（建议比例，非实测收益）。主代理协调各路真实运行、构建和文件所有权；每组改动单独验收、提交与合入，不在多个实验之间共用未验证的 ABI/cache 状态。继续使用现有三份文档维护开放问题、设计和验收条件，完成项移出正文并由 Git/原始回执保留证据。
+主代理优先安排独立正确性、Held Queue、绑定热路径、显存与专项验收任务，避免把所有修复绑成不可归因的大批次。先提交 0x258 正确性修复并取得无录制错误的可复现基线，再用同一暂停菜单做性能 A/B；之后迁移已证实优化至 3D。严格门禁、真实 GPU readback 和同场景像素回归是合入条件；在当前 Shader Pack 不具备真实宽派发能力时，不把独立宽派发候选的部署状态作为普通菜单优化的阻塞。
 
-任一变更出现资源身份误复用、GPU byte/像素变化、lease/Fence 失效、设备移除、正确性回退消失或基线不匹配，停止扩大并修复或回退该候选。严格门禁采用 GPU/XMem/SDK 要求，构建、转译、预热合计不超过主机半核。无显著净收益的候选不继续叠加证明/缓存/开关；撤回独占路径与无消费插桩，并以相同工作量验证回退。以真实 3D 的帧时间、GPU 输出、资源周转与 CPU/GPU 供给为目标，不以新增/删除行数、单一命中率或估算 FPS 作为完成标准。
+任一变更出现资源身份误复用、GPU byte/像素退化、真实 Draw/Dispatch 缺失、lease/Fence 失效、设备移除、正确性回退消失或基线不匹配，停止扩大并修复或回退候选。严格门禁采用 GPU/XMem/SDK 要求，构建、转译、预热合计不超过主机半核。关闭诊断插桩的 Release 至少三次同条件 A/B，以菜单/真实 3D 的 P50/P95/P99、实际 GPU 工作量与资源周转裁决；不以统计口径变化、单一命中率或估算 FPS 代替验收。只维护现有三份审计，已完成/否决条目移出正文，保留 Git 和仍可复核的原始证据。
