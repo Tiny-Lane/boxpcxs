@@ -120,7 +120,7 @@ XSystemAnalyticsInfoLayout* WINAPI AnalyticsInfoGet(StubObject*,
         return nullptr;
     }
     *outInfo = BuildProfileAnalyticsInfo();
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {
             Trace("AnalyticsInfo::Get -> family=%s form=%s os=%u.%u.%u.%u", outInfo->family,
@@ -299,7 +299,7 @@ BOOL WINAPI HookedSetThreadGroupAffinity(HANDLE hThread, const GROUP_AFFINITY* G
         const BOOL ok = g_origSetThreadGroupAffinity(hThread, &widened, PreviousGroupAffinity);
         const LONG64 widenedCount = InterlockedIncrement64(&g_affinityTelemetry.groupWidened);
         if (RecordUniqueAffinityKey(1u, static_cast<std::uint64_t>(GroupAffinity->Mask)) &&
-            !QuietEnabled()) {
+            TracingEnabled()) {
             Trace("AffinityHook SetThreadGroupAffinity tid=%lu req=0x%llX(g%u) -> applied=0x%llX(g%u) ok=%d widened=%lld/%lld",
                   static_cast<unsigned long>(GetThreadId(hThread)),
                   static_cast<unsigned long long>(GroupAffinity->Mask),
@@ -334,7 +334,7 @@ DWORD_PTR WINAPI HookedSetThreadAffinityMask(HANDLE hThread, DWORD_PTR dwThreadA
         const DWORD_PTR prev = g_origSetThreadAffinityMask(hThread, applied);
         const LONG64 widenedCount = InterlockedIncrement64(&g_affinityTelemetry.maskWidened);
         if (RecordUniqueAffinityKey(2u, static_cast<std::uint64_t>(dwThreadAffinityMask)) &&
-            !QuietEnabled()) {
+            TracingEnabled()) {
             Trace("AffinityHook SetThreadAffinityMask tid=%lu req=0x%llX -> applied=0x%llX prev=0x%llX widened=%lld/%lld",
                   static_cast<unsigned long>(GetThreadId(hThread)),
                   static_cast<unsigned long long>(dwThreadAffinityMask),
@@ -386,7 +386,7 @@ BOOL WINAPI HookedSetThreadIdealProcessorEx(HANDLE hThread, PPROCESSOR_NUMBER lp
         }
     }
 
-    if (!QuietEnabled() && (calls <= 4 || calls == 16 || calls == 64)) {
+    if (TracingEnabled() && (calls <= 4 || calls == 16 || calls == 64)) {
         Trace("AffinityHook SetThreadIdealProcessorEx tid=%lu req=(g%u,cpu%u) -> applied=(g%u,cpu%u) calls=%lld",
               static_cast<unsigned long>(GetThreadId(hThread)),
               static_cast<unsigned>(lpIdealProcessor->Group),
@@ -425,7 +425,7 @@ DWORD WINAPI HookedSetThreadIdealProcessor(HANDLE hThread, DWORD dwIdealProcesso
         }
     }
 
-    if (!QuietEnabled() && (calls <= 4 || calls == 16 || calls == 64)) {
+    if (TracingEnabled() && (calls <= 4 || calls == 16 || calls == 64)) {
         Trace("AffinityHook SetThreadIdealProcessor tid=%lu req=cpu%lu -> applied=cpu%lu calls=%lld",
               static_cast<unsigned long>(GetThreadId(hThread)),
               static_cast<unsigned long>(dwIdealProcessor),
@@ -547,7 +547,7 @@ void InitializeTitleHooks() noexcept
                 widened.Group = wideGroup;
                 (void)::SetThreadGroupAffinity(GetCurrentThread(), &widened, nullptr);
             }
-            if (!QuietEnabled()) {
+            if (TracingEnabled()) {
                 Trace("AffinityHooks installed slots=%zu (SetGroup=%zu SetMask=%zu SetIdealEx=%zu SetIdeal=%zu) procMask=0x%llX cpus=%u",
                       totalAffinitySlots, affinityCounts.setGroup, affinityCounts.setMask,
                       affinityCounts.setIdealEx, affinityCounts.setIdeal,
@@ -562,7 +562,7 @@ void InitializeTitleHooks() noexcept
 
 void TraceTitleHookSummary() noexcept
 {
-    if (g_affinityHooksInstalled && !QuietEnabled()) {
+    if (g_affinityHooksInstalled && TracingEnabled()) {
         const LONG64 gc = g_affinityTelemetry.groupCalls;
         const LONG64 gw = g_affinityTelemetry.groupWidened;
         const LONG64 mc = g_affinityTelemetry.maskCalls;

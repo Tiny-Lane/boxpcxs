@@ -75,7 +75,7 @@ std::uint64_t WINAPI UsersCompare(StubObject*, void* u1, void* u2, std::int32_t*
 
 std::uint64_t WINAPI UsersAddAsync(StubObject*, std::uint32_t options, XAsyncBlockLayout* async)
 {
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         Trace("Users::XUserAddAsync options=0x%X async=%p cb=%p -> virtual SignedIn",
               options, static_cast<void*>(async),
               async ? reinterpret_cast<void*>(async->callback) : nullptr);
@@ -91,7 +91,7 @@ std::uint64_t WINAPI UsersAddResult(StubObject*, XAsyncBlockLayout* async, void*
     *newUser = nullptr;
     const HRESULT hr = GetLocalAsyncResult(async, kAddUserIdentity, sizeof(*newUser), newUser);
     if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         Trace("Users::XUserAddResult -> FakeUser=%p", *newUser);
     }
     return S_OK;
@@ -108,7 +108,7 @@ HRESULT WINAPI UsersGetId(StubObject*, XUserHandle, std::uint64_t* userId) noexc
 {
     if (!userId) return E_POINTER;
     *userId = g_fakeUser.xuid;
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 4) {
             Trace("Users::XUserGetId -> 0x%llX", static_cast<unsigned long long>(g_fakeUser.xuid));
@@ -150,7 +150,7 @@ std::uint64_t WINAPI UsersGetState(StubObject*, void*, std::uint32_t* state)
     if (state) {
         *state = 0;
     }
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 4) {
             Trace("Users::XUserGetState -> SignedIn(0)");
@@ -164,7 +164,7 @@ std::uint64_t WINAPI UsersGetAgeGroup(StubObject*, void*, std::uint32_t* ageGrou
     if (ageGroup) {
         *ageGroup = 3;
     }
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 4) {
             Trace("Users::XUserGetAgeGroup -> Adult(3)");
@@ -182,7 +182,7 @@ std::uint64_t WINAPI UsersCheckPrivilege(StubObject*, void*, std::uint32_t, std:
     if (reason) {
         *reason = 0;
     }
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 4) {
             Trace("Users::XUserCheckPrivilege -> granted");
@@ -194,7 +194,7 @@ std::uint64_t WINAPI UsersCheckPrivilege(StubObject*, void*, std::uint32_t, std:
 std::uint64_t WINAPI UsersResolvePrivilegeWithUiAsync(StubObject*, void*, std::uint32_t,
                                                       std::uint32_t priv, XAsyncBlockLayout* async)
 {
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         Trace("Users::XUserResolvePrivilegeWithUiAsync priv=0x%X -> virtual ok", priv);
     }
     return static_cast<std::uint64_t>(StartLocalStatusOperation(async, kResolvePrivilegeIdentity));
@@ -210,7 +210,7 @@ std::uint64_t WINAPI UsersGetTokenAndSignatureAsync(StubObject*, void*, std::uin
                                                     std::size_t, const void*, std::size_t,
                                                     const void*, XAsyncBlockLayout* async)
 {
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         Trace("Users::XUserGetTokenAndSignatureAsync method=%s url=%s -> virtual ok",
               method ? method : "(null)", url ? url : "(null)");
     }
@@ -279,7 +279,7 @@ struct GamerPictureOperation final : LocalAsyncOperation {
 HRESULT WINAPI UsersGetGamerPictureAsync(StubObject*, XUserHandle, XUserGamerPictureSize,
                                         XAsyncBlockLayout* async) noexcept
 {
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         Trace("Users::XUserGetGamerPictureAsync -> %zu-byte PNG", kGamerPicture.size());
     }
     auto op = std::unique_ptr<GamerPictureOperation>(new (std::nothrow) GamerPictureOperation);
@@ -324,7 +324,7 @@ std::uint64_t WINAPI UsersGetGamertag(StubObject*, void*, std::uint32_t, std::si
     if (used) {
         *used = copyLen;
     }
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 4) {
             Trace("Users2::XUserGetGamertag -> %s", kFakeGamertag);

@@ -24,7 +24,7 @@ template <std::size_t Slot>
 std::uint64_t WINAPI StubTracedNoop(StubObject* self, std::uint64_t a1, std::uint64_t a2,
                                     std::uint64_t a3)
 {
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {
             Trace("stub call tag=%s slot=0x%zX a1=%llX a2=%llX a3=%llX",

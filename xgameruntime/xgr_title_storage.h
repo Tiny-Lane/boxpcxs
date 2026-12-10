@@ -57,15 +57,16 @@ inline HRESULT ResolveTitleStorage(const wchar_t* overrideName, const wchar_t* l
             id = L"_" + std::filesystem::path(std::wstring_view(title, len)).stem().wstring();
         }
         path = std::filesystem::path(local) / L"BoxPCXS" / id / leaf;
-        std::error_code ec;
-        const bool destinationExists = std::filesystem::exists(path, ec);
-        if (ec) return HRESULT_FROM_WIN32(ec.value());
         std::wstring legacyRoot;
         // Only a manifest-owned work directory can be associated with this package.
-        if (destinationExists || !packaged ||
+        if (!packaged ||
             !pc_compat::detail::ReadEnvWide(L"PC_COMPAT_LEGACY_STORAGE_ROOT", legacyRoot)) {
             return S_OK;
         }
+        std::error_code ec;
+        const bool destinationExists = std::filesystem::exists(path, ec);
+        if (ec) return HRESULT_FROM_WIN32(ec.value());
+        if (destinationExists) return S_OK;
         const auto legacy = std::filesystem::path(legacyRoot) / legacyLeaf;
         const bool legacyExists = std::filesystem::is_directory(legacy, ec);
         if (!legacyExists && (!ec || ec == std::errc::no_such_file_or_directory)) return S_OK;

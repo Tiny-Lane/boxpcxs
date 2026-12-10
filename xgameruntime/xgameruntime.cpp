@@ -14,6 +14,7 @@
 // to C:\Windows\System32\xgameruntime.dll.
 
 #include "xgr_internal.h"
+#include "../debug_trace.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -142,15 +143,13 @@ std::uint64_t WINAPI DisplayModeTryEnableHdr(StubObject* /*self*/, std::uint64_t
 {
     if (Enabled(L"PC_COMPAT_XGR_ALLOW_HDR")) {
         static volatile LONG s_hdrAllowedLogged = 0;
-        if (InterlockedCompareExchange(&s_hdrAllowedLogged, 1, 0) == 0 &&
-            !QuietEnabled()) {
+        if (TracingEnabled() && InterlockedCompareExchange(&s_hdrAllowedLogged, 1, 0) == 0) {
             Trace("DisplayMode::try_enable_hdr -> 1 (HDR allowed via PC_COMPAT_XGR_ALLOW_HDR)");
         }
         return 1u;
     }
     static volatile LONG s_hdrDisabledLogged = 0;
-    if (InterlockedCompareExchange(&s_hdrDisabledLogged, 1, 0) == 0 &&
-        !QuietEnabled()) {
+    if (TracingEnabled() && InterlockedCompareExchange(&s_hdrDisabledLogged, 1, 0) == 0) {
         Trace("DisplayMode::try_enable_hdr -> 2 (HDR disabled / SDR, a1=0x%llX a2=0x%llX a3=0x%llX)",
               static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
               static_cast<unsigned long long>(a3));
@@ -183,8 +182,22 @@ bool MockEnabled() noexcept
     return true;
 }
 
+bool TracingEnabled() noexcept
+{
+    // These two diagnostic switches are supplied before the title starts.
+    static const bool enabled = [] {
+        if (!pc_compat::TraceEnabled()) return false;
+        const DWORD lastError = GetLastError();
+        const bool quiet = Enabled(L"PC_COMPAT_XGR_QUIET");
+        SetLastError(lastError);
+        return !quiet;
+    }();
+    return enabled;
+}
+
 void Trace(const char* format, ...) noexcept
 {
+    if (!TracingEnabled()) return;
     char body[512]{};
     va_list args;
     va_start(args, format);
@@ -193,9 +206,7 @@ void Trace(const char* format, ...) noexcept
     if (written <= 0) {
         return;
     }
-    char line[560]{};
-    std::snprintf(line, sizeof(line), "[pc_compat] XGR %s\n", body);
-    OutputDebugStringA(line);
+    pc_compat::Trace("[pc_compat] XGR %s\n", body);
 }
 
 bool Enabled(const wchar_t* name) noexcept
@@ -255,7 +266,7 @@ HRESULT WINAPI QueryApiImpl(const GUID& apiId, const GUID& iid, void** out)
     if (!out) return E_POINTER;
     *out = nullptr;
     InitializeTitleHooks();
-    const bool probe = !QuietEnabled();
+    const bool probe = TracingEnabled();
     char iidText[80]{};
     if (probe) FormatIid(&iid, iidText, sizeof(iidText));
     const char* tag = MockEnabled() ? StubTag(iid) : nullptr;

@@ -57,6 +57,64 @@ std::shared_ptr<const GameSaveContainerHandleObj> FindContainer(void* handle)
     const auto it = state.containers.find(handle);
     return it != state.containers.end() ? it->second : nullptr;
 }
+
+HRESULT SubmitPendingBlobOp(void* handle, const char* name, const std::uint8_t* data,
+                            std::size_t byteCount, bool isDelete) noexcept
+{
+    if (!ValidBlobName(name) || (byteCount && !data)) return E_INVALIDARG;
+    if (byteCount > kGameSaveMaxBlobBytes) return kHrGameSaveUpdateTooBig;
+
+    try {
+        std::string key(name);
+        GameSavePendingBlobOp op{isDelete, {}};
+        auto& state = GetGameSaveState();
+        std::unique_lock lock(state.mutex);
+
+        GameSaveUpdateHandleObj* update = nullptr;
+        decltype(GameSaveUpdateHandleObj::pendingOps)::iterator previous;
+        std::size_t pendingBytes = 0;
+        const auto validate = [&]() noexcept -> HRESULT {
+            const auto it = state.updates.find(handle);
+            if (it == state.updates.end()) return E_INVALIDARG;
+            update = it->second.get();
+            if (update->submitted || update->inFlight) return kHrGameSaveHandleExpired;
+            previous = update->pendingOps.find(key);
+            const auto previousBytes = previous == update->pendingOps.end() ? 0 : previous->second.data.size();
+            pendingBytes = update->pendingBytes - previousBytes + byteCount;
+            return pendingBytes <= static_cast<std::size_t>(kFakeGameSaveQuotaBytes)
+                ? S_OK : kHrGameSaveUpdateTooBig;
+        };
+
+        HRESULT hr = validate();
+        if (FAILED(hr)) return hr;
+        if (byteCount) {
+            // Copy caller-owned bytes without holding the handle table. Close,
+            // commit, or another edit may change the result of validation.
+            lock.unlock();
+            op.data.assign(data, data + byteCount);
+            lock.lock();
+            hr = validate();
+            if (FAILED(hr)) return hr;
+        }
+        if (previous == update->pendingOps.end()) {
+            previous = update->pendingOps.try_emplace(key).first;
+            try {
+                update->opOrder.push_back(std::move(key));
+            } catch (...) {
+                update->pendingOps.erase(previous);
+                throw;
+            }
+        }
+        // The overwritten bytes leave with op after the table lock is released.
+        std::swap(previous->second, op);
+        update->pendingBytes = pendingBytes;
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
 } // namespace
 
 std::uint64_t WINAPI GameSaveEnumerateBlobInfoByName(StubObject*, void* container,
@@ -99,7 +157,7 @@ std::uint64_t WINAPI GameSaveEnumerateBlobInfoByName(StubObject*, void* containe
     std::sort(items.begin(), items.end(), [](const BlobDiskEntry& a, const BlobDiskEntry& b) {
         return a.name < b.name;
     });
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 32) {
             Trace("GameSave::EnumerateBlobInfo container=%s prefix=%s count=%zu -> S_OK",
@@ -148,7 +206,7 @@ std::uint64_t WINAPI GameSaveReadBlobDataSync(StubObject*, void* container, cons
     }
     if (FAILED(hr)) {
         *countOfBlobs = 0;
-        if (!QuietEnabled()) {
+        if (TracingEnabled()) {
             static volatile LONG s_hits = 0;
             if (InterlockedIncrement(&s_hits) <= 32) {
                 Trace("GameSave::ReadBlobDataSync container=%s req=%u -> 0x%08lX",
@@ -158,7 +216,7 @@ std::uint64_t WINAPI GameSaveReadBlobDataSync(StubObject*, void* container, cons
         return static_cast<std::uint64_t>(hr);
     }
     const HRESULT packHr = PackBlobsIntoCallerBuffer(blobs, blobsSize, blobData, countOfBlobs);
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 32) {
             Trace("GameSave::ReadBlobDataSync container=%s req=%u buf=%zu out=%u -> 0x%08lX",
@@ -247,62 +305,27 @@ std::uint64_t WINAPI GameSaveCreateUpdate(StubObject*, void* container, const ch
 
 std::uint64_t WINAPI GameSaveCloseUpdate(StubObject*, void* update)
 {
+    std::shared_ptr<GameSaveUpdateHandleObj> retired;
     auto& state = GetGameSaveState();
     std::lock_guard<std::mutex> lock(state.mutex);
-    state.updates.erase(update);
+    const auto it = state.updates.find(update);
+    if (it != state.updates.end()) {
+        // Closing an idle update can release all pending blob memory.
+        retired = std::move(it->second);
+        state.updates.erase(it);
+    }
     return S_OK;
 }
 
 std::uint64_t WINAPI GameSaveSubmitBlobWrite(StubObject*, void* update, const char* blobName,
                                              const std::uint8_t* data, std::size_t byteCount)
 {
-    if (!ValidBlobName(blobName) || (byteCount > 0 && !data))
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    if (byteCount > kGameSaveMaxBlobBytes)
-        return static_cast<std::uint64_t>(kHrGameSaveUpdateTooBig);
-    auto& state = GetGameSaveState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    if (state.updates.count(update) == 0) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    const auto& upd = state.updates.at(update);
-    if (upd->submitted || upd->inFlight)
-        return static_cast<std::uint64_t>(kHrGameSaveHandleExpired);
-    const std::string key(blobName);
-    const auto previous = upd->pendingOps.find(key);
-    const auto previousBytes = previous == upd->pendingOps.end() ? 0 : previous->second.data.size();
-    const auto newBytes = upd->pendingBytes - previousBytes + byteCount;
-    if (newBytes > static_cast<std::size_t>(kFakeGameSaveQuotaBytes))
-        return static_cast<std::uint64_t>(kHrGameSaveUpdateTooBig);
-    GameSavePendingBlobOp op;
-    if (byteCount > 0) op.data.assign(data, data + byteCount);
-    if (previous == upd->pendingOps.end()) upd->opOrder.push_back(key);
-    upd->pendingOps.insert_or_assign(key, std::move(op));
-    upd->pendingBytes = newBytes;
-    return S_OK;
+    return static_cast<std::uint64_t>(SubmitPendingBlobOp(update, blobName, data, byteCount, false));
 }
 
 std::uint64_t WINAPI GameSaveSubmitBlobDelete(StubObject*, void* update, const char* blobName)
 {
-    if (!ValidBlobName(blobName)) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    auto& state = GetGameSaveState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    if (state.updates.count(update) == 0) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    const auto& upd = state.updates.at(update);
-    if (upd->submitted || upd->inFlight)
-        return static_cast<std::uint64_t>(kHrGameSaveHandleExpired);
-    const std::string key(blobName);
-    const auto previous = upd->pendingOps.find(key);
-    if (previous == upd->pendingOps.end()) upd->opOrder.push_back(key);
-    else upd->pendingBytes -= previous->second.data.size();
-    GameSavePendingBlobOp op;
-    op.isDelete = true;
-    upd->pendingOps.insert_or_assign(key, std::move(op));
-    return S_OK;
+    return static_cast<std::uint64_t>(SubmitPendingBlobOp(update, blobName, nullptr, 0, true));
 }
 
 std::uint64_t WINAPI GameSaveSubmitUpdate(StubObject*, void* update)
@@ -313,7 +336,7 @@ std::uint64_t WINAPI GameSaveSubmitUpdate(StubObject*, void* update)
     const auto& upd = *reservation->update;
     const std::size_t opCount = upd.opOrder.size();
     const HRESULT hr = reservation->Commit();
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 32) {
             Trace("GameSave::SubmitUpdate container=%s ops=%zu -> 0x%08lX",

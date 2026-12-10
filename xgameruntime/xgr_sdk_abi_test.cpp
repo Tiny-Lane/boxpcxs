@@ -96,6 +96,18 @@ bool CheckStorageAndNetworking(HMODULE mod)
     CHECK(info.guard == 0x12345678abcdefULL);
     CHECK(info.value.availableFreeBytes == info.value.totalFreeBytes);
     CHECK(info.value.totalBytes == info.value.totalFreeBytes + info.value.usedBytes);
+    // The same PLS object still resolves a new override and reports its usage.
+    const auto overridePath = std::filesystem::path(unique) / L"override";
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PLS_DIR", overridePath.c_str()));
+    CHECK(space(obj, &info.value) == S_OK && info.value.usedBytes == 0);
+    CHECK(std::filesystem::is_directory(overridePath));
+    CHECK(pathSize(obj, &size) == S_OK);
+    buf.resize(size);
+    CHECK(path(obj, size, buf.data(), &used) == S_OK && used == size);
+    CHECK(std::filesystem::path(std::u8string(
+        reinterpret_cast<const char8_t*>(buf.data()), size - 1)) == overridePath);
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PLS_DIR", nullptr));
+    CHECK(space(obj, &info.value) == S_OK && info.value.usedBytes == 11);
     CHECK(space(obj, nullptr) == E_POINTER);
     CHECK(Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj) == 0);
 

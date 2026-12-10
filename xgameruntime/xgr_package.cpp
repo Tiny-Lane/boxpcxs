@@ -10,19 +10,19 @@ namespace {
 
 // Only the locally mapped base package exists. Installation and marketplace
 // operations retain their unsupported return values.
-HRESULT ReadPackage(std::wstring& id, std::u8string& root) noexcept
+HRESULT ReadPackage(std::wstring& id, std::u8string* root = nullptr) noexcept
 {
     try {
         id = ReadLocalPackageId();
         std::wstring path;
         if (id.empty() || !pc_compat::detail::ReadEnvWide(L"PC_COMPAT_PACKAGE_ROOT", path))
             return HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE);
-        std::filesystem::path packageRoot(path);
+        const std::filesystem::path packageRoot(std::move(path));
         if (!packageRoot.is_absolute()) return E_INVALIDARG;
         const DWORD attributes = GetFileAttributesW(packageRoot.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32(GetLastError());
         if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
-        root = packageRoot.u8string();
+        if (root) *root = packageRoot.u8string();
         return S_OK;
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
@@ -31,7 +31,7 @@ HRESULT ReadPackage(std::wstring& id, std::u8string& root) noexcept
     }
 }
 
-HRESULT MatchLocalPackage(const char* requested, std::u8string& root) noexcept
+HRESULT MatchLocalPackage(const char* requested, std::u8string* root = nullptr) noexcept
 {
     if (!requested) return E_INVALIDARG;
     std::wstring id;
@@ -53,8 +53,7 @@ HRESULT WINAPI PackageGetIdentifier(StubObject*, std::size_t size, char* buffer)
 {
     if (!buffer) return E_POINTER;
     std::wstring id;
-    std::u8string root;
-    const HRESULT hr = ReadPackage(id, root);
+    const HRESULT hr = ReadPackage(id);
     if (FAILED(hr)) return hr;
     if (size <= id.size()) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
     for (std::size_t index = 0; index < id.size(); ++index)
@@ -66,8 +65,7 @@ HRESULT WINAPI PackageGetIdentifier(StubObject*, std::size_t size, char* buffer)
 bool WINAPI PackageIsPackaged(StubObject*) noexcept
 {
     std::wstring id;
-    std::u8string root;
-    return SUCCEEDED(ReadPackage(id, root));
+    return SUCCEEDED(ReadPackage(id));
 }
 
 HRESULT WINAPI PackageFindChunkAvailability(StubObject*, const char* id, std::uint32_t count,
@@ -76,8 +74,7 @@ HRESULT WINAPI PackageFindChunkAvailability(StubObject*, const char* id, std::ui
     if (!availability) return E_POINTER;
     *availability = XPackageChunkAvailability::Unavailable;
     if (count && !selectors) return E_INVALIDARG;
-    std::u8string root;
-    const HRESULT hr = MatchLocalPackage(id, root);
+    const HRESULT hr = MatchLocalPackage(id);
     if (FAILED(hr)) return hr;
     *availability = XPackageChunkAvailability::Ready;
     return S_OK;
@@ -86,8 +83,7 @@ HRESULT WINAPI PackageFindChunkAvailability(StubObject*, const char* id, std::ui
 HRESULT WINAPI PackageGetKind(StubObject*, const char* id, XPackageKind* kind) noexcept
 {
     if (!kind) return E_POINTER;
-    std::u8string root;
-    const HRESULT hr = MatchLocalPackage(id, root);
+    const HRESULT hr = MatchLocalPackage(id);
     if (SUCCEEDED(hr)) *kind = XPackageKind::Game;
     return hr;
 }
@@ -127,7 +123,7 @@ struct PackageMountOperation final : LocalAsyncOperation {
 HRESULT WINAPI PackageMountAsync(StubObject*, const char* id, XAsyncBlockLayout* async) noexcept
 {
     std::u8string root;
-    const HRESULT hr = MatchLocalPackage(id, root);
+    const HRESULT hr = MatchLocalPackage(id, &root);
     if (FAILED(hr)) return hr;
     auto op = std::unique_ptr<PackageMountOperation>(new (std::nothrow) PackageMountOperation(std::move(root)));
     if (!op) return E_OUTOFMEMORY;

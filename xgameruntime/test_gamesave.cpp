@@ -1,5 +1,6 @@
 #include <windows.h>
 
+#include <barrier>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -790,6 +792,30 @@ int main()
         CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "big", data.data(), data.size()) ==
               static_cast<HRESULT>(0x80830005u));
         CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "big", data.data(), data.size() - 1) == S_OK);
+
+        // A close racing a large copy retires only its own update. A distinct
+        // provider remains usable, and the closed handle cannot publish work.
+        void* closing = nullptr;
+        void* independent = nullptr;
+        CHECK(Slot<FnCreateUpdate>(gs, 0xB8)(gs, c, nullptr, &closing) == S_OK);
+        CHECK(Slot<FnInitSync>(gs, 0x18)(gs, nullptr, "concurrent-other", 0, &independent) == S_OK);
+        std::barrier start(2);
+        HRESULT writeResult = E_UNEXPECTED;
+        std::jthread writer([&] {
+            start.arrive_and_wait();
+            writeResult = Slot<FnSubmitWrite>(gs, 0xC8)(
+                gs, closing, "race", data.data(), data.size() - 1);
+        });
+        start.arrive_and_wait();
+        const HRESULT closeResult = Slot<FnCloseUpdate>(gs, 0xC0)(gs, closing);
+        const HRESULT quotaResult = Slot<FnQuotaSync>(gs, 0x38)(gs, independent, &rem);
+        writer.join();
+        CHECK(closeResult == S_OK);
+        CHECK(quotaResult == S_OK && rem == initialQuota);
+        CHECK(writeResult == S_OK || writeResult == E_INVALIDARG);
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, closing) == E_INVALIDARG);
+        CHECK(Slot<FnCloseProvider>(gs, 0x30)(gs, independent) == S_OK);
+
         CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == S_OK);
         CHECK(Slot<FnQuotaSync>(gs, 0x38)(gs, p, &rem) == S_OK);
         CHECK(rem == 0);

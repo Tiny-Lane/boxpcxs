@@ -85,24 +85,18 @@ bool WINAPI NetworkingUnregisterConnectivityHintChanged(StubObject*, XTaskQueueR
 // Local PLS backing directory. SDK 261000 dispatch uses offsets 0x18,
 // 0x20 and 0x28 for PathSize, Path and SpaceInfo respectively.
 // There is no artificial console quota: report the real host storage budget.
-struct PlsDirectory
-{
-    std::filesystem::path path;
-    std::u8string utf8;
-};
-
-HRESULT ResolvePlsDirectory(PlsDirectory& dir) noexcept
+HRESULT ResolvePlsDirectory(std::filesystem::path& path, std::u8string* utf8 = nullptr) noexcept
 {
     try {
         std::filesystem::path visiblePath;
         const HRESULT hr = ResolveTitleStorage(L"PC_COMPAT_PLS_DIR", L"pls", L"pc_compat_pls", visiblePath);
         if (FAILED(hr)) return hr;
         std::error_code ec;
-        dir.path = pc_compat::ExtendedWin32FilePath(visiblePath, ec);
+        path = pc_compat::ExtendedWin32FilePath(visiblePath, ec);
         if (ec) return HRESULT_FROM_WIN32(ec.value());
-        std::filesystem::create_directories(dir.path, ec);
+        std::filesystem::create_directories(path, ec);
         if (ec) return HRESULT_FROM_WIN32(ec.value());
-        dir.utf8 = visiblePath.u8string();
+        if (utf8) *utf8 = visiblePath.u8string();
         return S_OK;
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
@@ -115,23 +109,25 @@ HRESULT WINAPI PlsGetPathSize(StubObject*, std::size_t* pathSize)
 {
     if (!pathSize) return E_POINTER;
     *pathSize = 0;
-    PlsDirectory dir{};
-    const HRESULT hr = ResolvePlsDirectory(dir);
-    if (SUCCEEDED(hr)) *pathSize = dir.utf8.size() + 1;
+    std::filesystem::path directory;
+    std::u8string utf8;
+    const HRESULT hr = ResolvePlsDirectory(directory, &utf8);
+    if (SUCCEEDED(hr)) *pathSize = utf8.size() + 1;
     return hr;
 }
 
 HRESULT WINAPI PlsGetPath(StubObject*, std::size_t pathSize, char* path, std::size_t* pathUsed)
 {
     if (pathUsed) *pathUsed = 0;
-    PlsDirectory dir{};
-    const HRESULT hr = ResolvePlsDirectory(dir);
+    std::filesystem::path directory;
+    std::u8string utf8;
+    const HRESULT hr = ResolvePlsDirectory(directory, &utf8);
     if (FAILED(hr)) return hr;
-    const auto required = dir.utf8.size() + 1;
+    const auto required = utf8.size() + 1;
     if (pathUsed) *pathUsed = required;
     if (!path || pathSize < required)
         return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-    std::memcpy(path, dir.utf8.c_str(), required);
+    std::memcpy(path, utf8.c_str(), required);
     return S_OK;
 }
 
@@ -139,17 +135,19 @@ HRESULT WINAPI PlsGetSpaceInfo(StubObject*, XPersistentLocalStorageSpaceInfo* ou
 {
     if (!out) return E_POINTER;
     *out = {};
-    PlsDirectory dir{};
-    const HRESULT hr = ResolvePlsDirectory(dir);
+    std::filesystem::path directory;
+    const HRESULT hr = ResolvePlsDirectory(directory);
     if (FAILED(hr)) return hr;
     ULARGE_INTEGER available{};
-    if (!GetDiskFreeSpaceExW(dir.path.c_str(), &available, nullptr, nullptr))
+    if (!GetDiskFreeSpaceExW(directory.c_str(), &available, nullptr, nullptr))
         return HRESULT_FROM_WIN32(GetLastError());
     try {
         std::error_code ec;
         std::uint64_t used = 0;
         const std::filesystem::recursive_directory_iterator end;
-        std::filesystem::recursive_directory_iterator it(dir.path, ec);
+        // The title writes through the returned path directly. Read the live
+        // directory sizes even when filesystem notifications are delayed.
+        std::filesystem::recursive_directory_iterator it(directory, ec);
         while (!ec && it != end) {
             const auto status = it->symlink_status(ec);
             if (ec) break;
@@ -205,7 +203,7 @@ std::uint64_t WINAPI StoreCreateContext(StubObject*, void* /*user*/, void** outC
         return static_cast<std::uint64_t>(E_POINTER);
     }
     *outContext = &g_fakeStoreContext;
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {
             Trace("Store::CreateContext -> FakeStoreContext=%p", *outContext);
@@ -228,7 +226,7 @@ std::uint64_t WINAPI StoreAcquireLicenseForPackageAsync(StubObject*, void* /*ctx
                                                         const char* packageIdentifier,
                                                         XAsyncBlockLayout* async)
 {
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 16) {
             Trace("Store::AcquireLicenseForPackageAsync pkg=%s async=%p cb=%p",
@@ -253,7 +251,7 @@ HRESULT WINAPI StoreAcquireLicenseResult(StubObject*, XAsyncBlockLayout* async,
 std::uint64_t WINAPI StoreIsLicenseValid(StubObject*, void* license)
 {
     const std::uint64_t valid = license != nullptr ? 1u : 0u;
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 16) {
             Trace("Store::IsLicenseValid license=%p -> %llu", license,
@@ -266,7 +264,7 @@ std::uint64_t WINAPI StoreIsLicenseValid(StubObject*, void* license)
 std::uint64_t WINAPI StoreQueryGameLicenseAsync(StubObject*, void* /*ctx*/,
                                                 XAsyncBlockLayout* async)
 {
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {
             Trace("Store::QueryGameLicenseAsync async=%p cb=%p", static_cast<void*>(async),
@@ -344,7 +342,7 @@ std::uint64_t WINAPI StoreRegisterLicenseCallback(StubObject*, void* /*handle*/,
     if (outToken) {
         *outToken = tok;
     }
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 16) {
             Trace("Store::RegisterLicenseCallback -> token=%llu",
@@ -363,7 +361,7 @@ std::uint64_t WINAPI StoreAcquireLicenseForDurablesAsync(StubObject*, void* /*ct
                                                          const char* storeId,
                                                          XAsyncBlockLayout* async)
 {
-    if (!QuietEnabled()) {
+    if (TracingEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 16) {
             Trace("Store::AcquireLicenseForDurablesAsync storeId=%s async=%p cb=%p",
