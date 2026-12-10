@@ -513,7 +513,6 @@ private:
     [[nodiscard]] BudgetEventCounters SnapshotEventCounters(bool reset = false) const noexcept;
     TelemetrySnapshot CaptureTelemetry(bool countInstrumentation = true) const;
     CardBudgetFigures BuildFiguresFromSnapshot(const TelemetrySnapshot& snap) const noexcept;
-    UINT64 EffectiveKeptLimitOverrideBytes() const noexcept;
     UINT64 ComputeKeptCacheLimitFromFigures(const CardBudgetFigures& fig) const noexcept;
 
     static UINT64 ComputeDiscreteSrvFloorFromSnapshot(
@@ -572,7 +571,8 @@ private:
         UINT64 upcomingL0Bytes = 0ull) noexcept;
     static CacheTrimDecision ComputeCacheTrimFromFigures(
         const CardBudgetFigures& fig,
-        UINT64 explicitKeptOverrideBytes,
+        bool keptOverrideSet,
+        UINT64 keptOverrideBytes,
         UINT64 currentKeptBytes,
         UINT64 currentStreamedFreeBytes,
         UINT64 goingBytes) noexcept;

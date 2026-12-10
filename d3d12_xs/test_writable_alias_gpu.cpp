@@ -6863,10 +6863,20 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     budget->SetKeptCacheBytes(committedBytes);
     CHECK(budget->RefreshMemoryInfo(true));
     CHECK(budget->QueryCardFigures().CacheReclaimAskBytes() == mixed.streamedHeapFreeBytes);
-    CHECK(!budget->TriggerReclaimIfNeeded(0ull) && reclaims == 0u);
-    sampledUsage += committedBytes;
-    CHECK(budget->RefreshMemoryInfo(true));
-    CHECK(budget->TriggerReclaimIfNeeded(0ull) && reclaims == 1u);
+    wchar_t keptOverride[4]{};
+    const bool explicitZeroKept =
+        GetEnvironmentVariableW(L"PC_COMPAT_KEPT_MIPS_MB", keptOverride, 4u) == 1u &&
+        keptOverride[0] == L'0';
+    if (explicitZeroKept) {
+        // Zero cap is the production semantic in this process (asserted by the
+        // H07 phase); the two-stage default-cap boundary below does not apply.
+        std::puts("[placed-tex-pool] explicit zero kept override: default-cap reclaim boundary skipped");
+    } else {
+        CHECK(!budget->TriggerReclaimIfNeeded(0ull) && reclaims == 0u);
+        sampledUsage += committedBytes;
+        CHECK(budget->RefreshMemoryInfo(true));
+        CHECK(budget->TriggerReclaimIfNeeded(0ull) && reclaims == 1u);
+    }
     budget->RegisterReclaimCallback(nullptr, nullptr);
     budget->SetKeptCacheBytes(0ull);
 

@@ -389,17 +389,6 @@ CardBudgetFigures ScarlettVramBudget::QueryCardFigures(bool forceDxgiRefresh) co
     return BuildFiguresFromSnapshot(snap);
 }
 
-UINT64 ScarlettVramBudget::EffectiveKeptLimitOverrideBytes() const noexcept
-{
-    const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
-    if (envOverride.set && envOverride.bytes == 0ull) {
-        // A06 instrumentation: record callers that collapse explicit PC_COMPAT_KEPT_MIPS_MB=0
-        // into 0ull (indistinguishable from unset in KeptCacheLimitBytes) prior to phase cutover.
-        explicitZeroKeptDivergenceChecks_.fetch_add(1ull, std::memory_order_relaxed);
-    }
-    return envOverride.set ? envOverride.bytes : 0ull;
-}
-
 UINT64 ScarlettVramBudget::ComputeKeptCacheLimitFromFigures(
     const CardBudgetFigures& fig) const noexcept
 {
@@ -425,18 +414,10 @@ CacheTrimDecision ScarlettVramBudget::ComputeKeptCacheTrimDecision(
 {
     const CardBudgetFigures fig = QueryCardFigures(false);
     const EnvU64Override envOverride = QueryEnvKeptCacheLimitOverride();
-    if (envOverride.set && envOverride.bytes == 0ull) {
-        CacheTrimDecision d{};
-        d.keptCapBytes = 0ull;
-        d.totalDropBytes = currentKeptBytes;
-        d.targetKeptBytes = 0ull;
-        d.shouldTrimKept = (currentKeptBytes > 0ull);
-        d.shouldReleaseEmptySubHeaps = fig.IsVramTight() || fig.IsOverTarget();
-        return d;
-    }
     return ComputeCacheTrimFromFigures(
         fig,
-        envOverride.set ? envOverride.bytes : 0ull,
+        envOverride.set,
+        envOverride.bytes,
         currentKeptBytes,
         currentStreamedFreeBytes,
         0ull);
@@ -1093,9 +1074,11 @@ ScarlettVramBudget::SmoothColdTrimPlan ScarlettVramBudget::ComputeSmoothColdTrim
 
     // Class 1 (Cache) ONLY: kept unreferenced mip/texture caches + excess empty heaps.
     // ZERO forced eviction of live TitleDemand/Placeable/Required resources.
+    const EnvU64Override keptOverride = QueryEnvKeptCacheLimitOverride();
     const auto cacheTrim = ComputeCacheTrimFromFigures(
         fig,
-        EffectiveKeptLimitOverrideBytes(),
+        keptOverride.set,
+        keptOverride.bytes,
         snap.physical.keptCacheBytes,
         snap.physical.streamedHeapFreeBytes,
         0ull);
@@ -1297,9 +1280,11 @@ bool ScarlettVramBudget::TriggerReclaimIfNeeded(UINT64 upcomingL1Bytes)
     }
     const UINT64 target = fig.TargetBytes();
     const bool l0Press = IsL0UnderPressureFromSnapshot(snap, fig, 0ull);
+    const EnvU64Override keptOverride = QueryEnvKeptCacheLimitOverride();
     const CacheTrimDecision cacheTrim = ComputeCacheTrimFromFigures(
         fig,
-        EffectiveKeptLimitOverrideBytes(),
+        keptOverride.set,
+        keptOverride.bytes,
         snap.physical.keptCacheBytes,
         snap.physical.streamedHeapFreeBytes,
         0ull);
@@ -2006,7 +1991,8 @@ bool ScarlettVramBudget::IsL0UnderPressureFromSnapshot(
 
 CacheTrimDecision ScarlettVramBudget::ComputeCacheTrimFromFigures(
     const CardBudgetFigures& fig,
-    UINT64 explicitKeptOverrideBytes,
+    bool keptOverrideSet,
+    UINT64 keptOverrideBytes,
     UINT64 currentKeptBytes,
     UINT64 currentStreamedFreeBytes,
     UINT64 goingBytes) noexcept
@@ -2021,7 +2007,7 @@ CacheTrimDecision ScarlettVramBudget::ComputeCacheTrimFromFigures(
         return d;
     }
 
-    d.keptCapBytes = fig.KeptCacheLimitBytes(explicitKeptOverrideBytes);
+    d.keptCapBytes = keptOverrideSet ? keptOverrideBytes : fig.KeptCacheLimitBytes();
     const UINT64 excessOverCapBytes = SatSubU64(currentKeptBytes, d.keptCapBytes);
     const UINT64 pressureAskBytes = fig.CacheReclaimAskBytes();
 
