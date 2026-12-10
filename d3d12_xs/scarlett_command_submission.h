@@ -384,9 +384,7 @@ public:
         std::vector<PointT>& outFences) noexcept
     {
         std::vector<ActiveQueueFenceSnapshot> snaps;
-        if (!TrySnapshotActiveQueueFences(filterDevice, snaps)) {
-            return false;
-        }
+        bool complete = TrySnapshotActiveQueueFences(filterDevice, snaps);
         for (auto& snap : snaps) {
             if (snap.queueType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
                 snap.queueType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
@@ -400,7 +398,7 @@ public:
             // batches is missing dependency proof, not an idle queue.
             if (snap.lastSubmittedFence == 0ull) {
                 if (snap.pendingBatches > 0ull) {
-                    return false;
+                    complete = false;
                 }
                 continue;
             }
@@ -409,7 +407,7 @@ public:
             // does not cover them, so the set stays incomplete until a later
             // successful marker stamps them and the fence passes that value.
             if (snap.unmarkedPendingBatches > 0ull) {
-                return false;
+                complete = false;
             }
             if (!snap.isDeviceRemoved && snap.completedFence >= snap.lastSubmittedFence) {
                 continue;
@@ -423,7 +421,7 @@ public:
                 return false;
             }
         }
-        return true;
+        return complete;
     }
 
     static void SetAlwaysOnSubmitObserver(AlwaysOnSubmitObserverFn fn) noexcept;
@@ -525,7 +523,7 @@ private:
     static LiveRegistry& GetLiveRegistry() noexcept;
     static std::atomic<UINT64>& GlobalPendingDeferredWrites() noexcept;
     void RegisterLiveInstance() noexcept;
-    void UnregisterLiveInstance() noexcept;
+    void UnregisterLiveInstance(bool retirementUnproven) noexcept;
     void AddPendingDeferredWrites(std::size_t count) noexcept;
     void SubPendingDeferredWrites(std::size_t count) noexcept;
     void AcquirePooledObjectVector(std::vector<Microsoft::WRL::ComPtr<IUnknown>>& out) const noexcept;

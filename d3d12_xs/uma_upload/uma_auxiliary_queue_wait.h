@@ -105,6 +105,29 @@ struct ConsumerQueueFencePoint {
     UINT64 value = 0ull;
 };
 
+// A fresh collection may omit a formerly active queue. Keep the highest
+// known watermark for each previously observed fence until it completes.
+inline bool RetainEarlierConsumerFencePoints(
+    std::vector<ConsumerQueueFencePoint>& fresh,
+    const std::vector<ConsumerQueueFencePoint>& earlier)
+{
+    bool unchanged = true;
+    for (const auto& point : earlier) {
+        if (!point.fence || point.value == 0ull) continue;
+        const auto it = std::find_if(fresh.begin(), fresh.end(), [&](const auto& candidate) {
+            return candidate.fence.Get() == point.fence.Get();
+        });
+        if (it == fresh.end()) {
+            fresh.push_back(point);
+            unchanged = false;
+        } else if (it->value < point.value) {
+            it->value = point.value;
+            unchanged = false;
+        }
+    }
+    return unchanged;
+}
+
 using ConsumerQueueFenceProviderFn = void (*)(
     ID3D12Device* device,
     std::vector<ConsumerQueueFencePoint>& outFences) noexcept;

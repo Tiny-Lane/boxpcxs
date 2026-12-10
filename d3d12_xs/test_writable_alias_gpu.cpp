@@ -3923,30 +3923,35 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                     const ULONGLONG tUnpin = tRetire;
                     static ID3D12Device* s_gateDevice = nullptr;
                     static ID3D12Fence* s_gateFence = nullptr;
+                    static bool s_gateComplete = false;
                     const auto gateProvider = +[](ID3D12Device* d,
-                        std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>& out) noexcept {
+                        std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>& out) noexcept -> bool {
                         if (d == s_gateDevice && s_gateFence) {
                             try {
                                 out.push_back(pc_compat::uma_upload::ConsumerQueueFencePoint{s_gateFence, 1ull});
-                            } catch (...) {}
+                            } catch (...) { return false; }
+                            return s_gateComplete;
                         }
+                        return true;
                     };
                     auto& waitRegistry = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
-                    // Gate 2 (consumer fence): the registered provider contributes one
-                    // unsignaled fence point captured into the resting snapshot. The
-                    // copy fence is flushed, the purge is acked below and uploadUse is
-                    // released, so only the consumer snapshot keeps the piece resting.
+                    // Gate 2 (consumer fences): an incomplete snapshot contributes
+                    // an unsignaled fence. A later complete snapshot omits that fence.
+                    // The piece must wait for both known points after purge and upload.
                     if (slabOk && stDrained.sparseHwFallback == 0ull) {
                         const UINT64 gateVa = geoVa0 + kGeoBufBytes * 4ull;
                         const std::pair<UINT64, UINT64> gateRange{gateVa, gateVa + 4096ull};
                         const UINT64 usedBeforeGate = stDrained.sparseUsedBytes;
                         ScarlettDescriptorBridge::NativeSrv gateSrv{};
                         ComPtr<ID3D12Fence> consumerGateFence;
+                        ComPtr<ID3D12Fence> refreshedFence;
                         HANDLE consumerEvent = nullptr;
                         resolver->Clear();
                         if (FAILED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE,
                                                       IID_PPV_ARGS(consumerGateFence.GetAddressOf()))) ||
-                            !consumerGateFence ||
+                            FAILED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE,
+                                                      IID_PPV_ARGS(refreshedFence.GetAddressOf()))) ||
+                            !consumerGateFence || !refreshedFence ||
                             FAILED(decodeSlice(gateVa, 1024u, 0u, DXGI_FORMAT_R32_TYPELESS,
                                                D3D12_BUFFER_SRV_FLAG_RAW, gateSrv)) || !gateSrv.resource ||
                             FAILED(pc_compat::srv_backing::FlushSparseGeometryUploadsCpuWait(&device))) {
@@ -3954,29 +3959,35 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                         }
                         const UINT64 usedAtGate =
                             pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats().sparseUsedBytes;
+                        bool registeredGate = false;
                         if (slabOk) {
                             s_gateDevice = &device;
                             s_gateFence = consumerGateFence.Get();
-                            if (!waitRegistry.RegisterConsumerQueueFenceProvider(gateProvider)) {
+                            s_gateComplete = false;
+                            registeredGate = waitRegistry.RegisterConsumerQueueFenceProvider(gateProvider);
+                            if (!registeredGate) {
                                 slabOk = false;
                             } else {
                                 pc_compat::srv_backing::RetireUnmappedUmaBufferSlabRanges(&gateRange, 1u);
-                                waitRegistry.UnregisterConsumerQueueFenceProvider(gateProvider);
+                                s_gateFence = refreshedFence.Get();
+                                s_gateComplete = true;
                             }
-                            s_gateDevice = nullptr;
-                            s_gateFence = nullptr;
                         }
                         if (slabOk) {
                             std::vector<std::pair<UINT64, UINT64>> gatePurge;
                             const UINT64 gatePurgeSeq =
                                 pc_compat::srv_backing::DrainUmaBufferSlabDescriptorPurgeRanges(gatePurge);
                             pc_compat::srv_backing::AcknowledgeUmaBufferSlabDescriptorPurge(gatePurgeSeq);
+                            // First allow recollection while the new fence is
+                            // still outstanding, then complete only that fence.
+                            pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
+                            slabOk = SUCCEEDED(refreshedFence->Signal(1ull));
                             pc_compat::srv_backing::FlushUmaBufferSlabPoolDetachedForOwner(resolver.get(), 0ull);
                             const auto stConsumerBlocked =
                                 pc_compat::srv_backing::SnapshotUmaBufferSlabPoolStats();
-                            if (gatePurgeSeq == 0ull || stConsumerBlocked.sparseRestingPieces != 1ull ||
+                            if (!slabOk || gatePurgeSeq == 0ull || stConsumerBlocked.sparseRestingPieces != 1ull ||
                                 stConsumerBlocked.sparseUsedBytes != usedAtGate) {
-                                std::fputs("FAIL: R152 consumer-fence gate released piece before Signal\n", stderr);
+                                std::fputs("FAIL: R152 refresh lost the earlier consumer fence point\n", stderr);
                                 slabOk = false;
                             }
                         }
@@ -4003,6 +4014,9 @@ bool RunSparseGeometryGpuOracle(ID3D12Device& device) noexcept {
                             }
                         }
                         if (consumerEvent) CloseHandle(consumerEvent);
+                        if (registeredGate) waitRegistry.UnregisterConsumerQueueFenceProvider(gateProvider);
+                        s_gateDevice = nullptr;
+                        s_gateFence = nullptr;
                         gateSrv.resource.Reset();
                     }
                     // Gate 3 (copy fence): the gate piece's own copy is flushed and its

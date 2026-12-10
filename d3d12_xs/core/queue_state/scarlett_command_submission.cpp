@@ -201,6 +201,10 @@ struct ScarlettCommandSubmission::AsyncRetireState {
 struct ScarlettCommandSubmission::LiveRegistry {
     std::mutex mutex;
     std::vector<ScarlettCommandSubmission*> instances;
+    // Failed destruction keeps the native submission alive. Its device
+    // cannot later report a complete consumer snapshot without that queue.
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Device>> unprovenDevices;
+    bool trackingFailed = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -221,7 +225,6 @@ ScarlettCommandSubmission::ScarlettCommandSubmission(ID3D12CommandQueue* queue, 
 
 ScarlettCommandSubmission::~ScarlettCommandSubmission()
 {
-    UnregisterLiveInstance();
     if (asyncRetire_) {
         std::lock_guard<std::mutex> rlock(asyncRetire_->retireMutex);
         asyncRetire_->harvestDisabled = true;
@@ -230,26 +233,32 @@ ScarlettCommandSubmission::~ScarlettCommandSubmission()
         }
     }
     std::vector<Batch> inlineFallback;
+    bool retirementUnproven = false;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (pending_ && !pending_->empty() && SUCCEEDED(CollectLocked(inlineFallback)) && !pending_->empty()) {
-            HRESULT hr = pending_->back().value ? S_OK : SignalMarker();
-            const UINT64 waitValue = pending_->back().value;
-            Microsoft::WRL::ComPtr<ID3D12Fence> waitFence = fence_;
-            if (SUCCEEDED(hr) && waitFence && waitValue != 0) {
-                lock.unlock();
-                hr = WaitForGpuMarker(waitFence.Get(), waitValue);
-                lock.lock();
+        if (pending_ && !pending_->empty()) {
+            HRESULT hr = CollectLocked(inlineFallback);
+            if (SUCCEEDED(hr) && !pending_->empty()) {
+                hr = pending_->back().value ? S_OK : SignalMarker();
+                const UINT64 waitValue = pending_->back().value;
+                Microsoft::WRL::ComPtr<ID3D12Fence> waitFence = fence_;
+                if (SUCCEEDED(hr) && waitFence && waitValue != 0) {
+                    lock.unlock();
+                    hr = WaitForGpuMarker(waitFence.Get(), waitValue);
+                    lock.lock();
+                }
+                const HRESULT collectHr = CollectLocked(inlineFallback);
+                if (SUCCEEDED(hr)) hr = collectHr;
             }
-            const HRESULT collectHr = CollectLocked(inlineFallback);
-            if ((FAILED(hr) || FAILED(collectHr)) && pending_ && !pending_->empty()) {
+            if (!pending_->empty()) {
+                retirementUnproven = true;
                 // A live queue may still use these references after an unsuccessful
                 // teardown. Leave them alive until process exit in this error path.
                 for (auto& batch : *pending_) {
                     SubPendingDeferredWrites(batch.deferredWrites.size());
                     batch.deferredWrites.clear();
                     batch.onGpuComplete.Reset();
-                    batch.publication.Complete(FAILED(hr) ? hr : collectHr);
+                    batch.publication.Complete(FAILED(hr) ? hr : E_FAIL);
                     batch.publication = {};
                     static_cast<void>(batch.singleObject.Detach());
                     for (auto& object : batch.objects) {
@@ -261,15 +270,18 @@ ScarlettCommandSubmission::~ScarlettCommandSubmission()
                 }
                 pendingKeepAliveObjects_ = 0;
                 unmarkedExternalFences_ = 0;
-                static_cast<void>(queue_.Detach());
-                static_cast<void>(fence_.Detach());
-                static_cast<void>(diagnosticProgressFence_.Detach());
                 OutputDebugStringA("ScarlettCommandSubmission: could not retire outstanding GPU work\n");
             }
         }
     }
     ExecuteAndReleaseBatches(inlineFallback);
     StopRetireWorker();
+    UnregisterLiveInstance(retirementUnproven);
+    if (retirementUnproven) {
+        static_cast<void>(queue_.Detach());
+        static_cast<void>(fence_.Detach());
+        static_cast<void>(diagnosticProgressFence_.Detach());
+    }
 }
 
 HRESULT ScarlettCommandSubmission::Execute(UINT count, ID3D12CommandList* const* lists,
@@ -1503,6 +1515,9 @@ bool ScarlettCommandSubmission::TrySnapshotActiveQueueFences(
     }
     auto& reg = GetLiveRegistry();
     std::lock_guard<std::mutex> lock(reg.mutex);
+    const bool complete = !reg.trackingFailed &&
+        std::none_of(reg.unprovenDevices.begin(), reg.unprovenDevices.end(),
+            [filterDevice](const auto& device) { return !filterDevice || device.Get() == filterDevice; });
     try {
         out.reserve(out.size() + reg.instances.size());
     } catch (...) {
@@ -1528,10 +1543,10 @@ bool ScarlettCommandSubmission::TrySnapshotActiveQueueFences(
         snap.fence = rawFence;
         snap.device = dev;
         snap.queueType = inst->queueType_;
-        snap.lastSubmittedFence = inst->lastSignaledValueAtomic_.load(std::memory_order_acquire);
-        snap.completedFence = rawFence->GetCompletedValue();
         snap.pendingBatches = inst->pendingBatchCountAtomic_.load(std::memory_order_acquire);
         snap.unmarkedPendingBatches = inst->unmarkedPendingBatchCountAtomic_.load(std::memory_order_acquire);
+        snap.lastSubmittedFence = inst->lastSignaledValueAtomic_.load(std::memory_order_acquire);
+        snap.completedFence = rawFence->GetCompletedValue();
         snap.isDeviceRemoved = (snap.completedFence == kRemovedFenceValue);
         try {
             out.push_back(std::move(snap));
@@ -1539,7 +1554,7 @@ bool ScarlettCommandSubmission::TrySnapshotActiveQueueFences(
             return false;
         }
     }
-    return true;
+    return complete;
 }
 
 void ScarlettCommandSubmission::SnapshotActiveQueueFences(
@@ -1561,20 +1576,34 @@ void ScarlettCommandSubmission::RegisterLiveInstance() noexcept
         return;
     }
     auto& reg = GetLiveRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
     try {
-        std::lock_guard<std::mutex> lock(reg.mutex);
         reg.instances.push_back(this);
     } catch (...) {
+        reg.trackingFailed = true;
     }
 }
 
-void ScarlettCommandSubmission::UnregisterLiveInstance() noexcept
+void ScarlettCommandSubmission::UnregisterLiveInstance(bool retirementUnproven) noexcept
 {
     if (IsProcessShuttingDown()) {
         return;
     }
     auto& reg = GetLiveRegistry();
     std::lock_guard<std::mutex> lock(reg.mutex);
+    if (retirementUnproven &&
+        (queueType_ == D3D12_COMMAND_LIST_TYPE_DIRECT || queueType_ == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
+        if (!device_) {
+            reg.trackingFailed = true;
+        } else if (std::none_of(reg.unprovenDevices.begin(), reg.unprovenDevices.end(),
+                       [this](const auto& device) { return device.Get() == device_.Get(); })) {
+            try {
+                reg.unprovenDevices.push_back(device_);
+            } catch (...) {
+                reg.trackingFailed = true;
+            }
+        }
+    }
     auto& v = reg.instances;
     v.erase(std::remove(v.begin(), v.end(), this), v.end());
 }

@@ -1965,9 +1965,6 @@ private:
         std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint> fences;
         const auto status = pc_compat::uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance()
             .TryCollectActiveConsumerQueueFences(dev, fences);
-        if (status != pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
-            return ConsumerFenceSnapshot{status, nullptr};
-        }
         if (fences.empty() || pc_compat::uma_upload::AreConsumerQueueFencesCompleted(fences)) {
             return ConsumerFenceSnapshot{status, nullptr};
         }
@@ -2011,8 +2008,8 @@ private:
         // and a null device keeps them not-ready instead of treating an empty set as fence proof.
         bool hasUnresolved = false;
         for (const auto& rp : restingPieces_) {
-            if (rp.retireConsumerSnapshot.state !=
-                pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+            if (rp.retireConsumerSnapshot.state ==
+                pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Failed) {
                 hasUnresolved = true;
                 break;
             }
@@ -2020,16 +2017,31 @@ private:
         if (hasUnresolved) {
             if (ID3D12Device* const dev = ownerDevice_.load(std::memory_order_acquire)) {
                 const ConsumerFenceSnapshot fresh = SnapshotActiveConsumerFences(dev);
-                // Replace only with a non-empty complete set. An empty/all-complete
-                // fresh snapshot (fences == nullptr) cannot distinguish "no
-                // consumers" from "consumers completed and unregistered since
-                // retire", so unresolved pieces stay conservatively retained.
-                if (fresh.state == pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete &&
-                    fresh.fences) {
+                // Live title queues stay registered through drain. A lost
+                // retire proof leaves collection Failed, even after unregister.
+                if (fresh.state == pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
                     for (auto& rp : restingPieces_) {
                         if (rp.retireConsumerSnapshot.state !=
-                            pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                            pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Failed) continue;
+                        if (!rp.retireConsumerSnapshot.fences) {
                             rp.retireConsumerSnapshot = fresh;
+                            continue;
+                        }
+                        if (!fresh.fences) {
+                            rp.retireConsumerSnapshot.state = fresh.state;
+                            continue;
+                        }
+                        try {
+                            auto merged = std::make_shared<
+                                std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>>(*fresh.fences);
+                            if (pc_compat::uma_upload::RetainEarlierConsumerFencePoints(
+                                    *merged, *rp.retireConsumerSnapshot.fences)) {
+                                rp.retireConsumerSnapshot = fresh;
+                            } else {
+                                rp.retireConsumerSnapshot = {fresh.state, std::move(merged)};
+                            }
+                        } catch (...) {
+                            // Retain the original partial proof and retry.
                         }
                     }
                 }

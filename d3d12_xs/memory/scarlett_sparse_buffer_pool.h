@@ -1709,21 +1709,8 @@ private:
             }
 #endif
             auto nextFences = freshFences;
-            bool matchesFresh = true;
-            for (const auto& prior : deferred.consumerFences) {
-                if (!prior.fence || prior.value == 0ull) continue;
-                const auto it = std::find_if(nextFences.begin(), nextFences.end(),
-                    [&](const auto& point) noexcept {
-                        return point.fence.Get() == prior.fence.Get();
-                    });
-                if (it == nextFences.end()) {
-                    nextFences.push_back(prior);
-                    matchesFresh = false;
-                } else if (it->value < prior.value) {
-                    it->value = prior.value;
-                    matchesFresh = false;
-                }
-            }
+            const bool matchesFresh =
+                uma_upload::RetainEarlierConsumerFencePoints(nextFences, deferred.consumerFences);
             deferred.consumerFences.swap(nextFences);
             deferred.consumerSnapshotStatus = uma_upload::ConsumerFenceSnapshotStatus::Complete;
             if (outMatchesFresh) *outMatchesFresh = matchesFresh;
