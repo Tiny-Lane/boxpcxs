@@ -47,6 +47,10 @@ rule link_exe
   rspfile_content = $in_newline
   description = LINK $out
 
+rule link_test_dll
+  command = link.exe /nologo /DLL /OUT:$out /INCREMENTAL:NO $in
+  description = LINK $out
+
 rule dumpbin_exports
   command = dumpbin.exe /nologo /exports /out:$out $in
   description = EXPORTS $out
@@ -72,6 +76,8 @@ build obj\test_gameui.obj: cxx ..\test_gameui.cpp
 build obj\test_gamesave.obj: cxx ..\test_gamesave.cpp
 build obj\test_gamesave_storage.obj: cxx ..\test_gamesave_storage.cpp
 build obj\xgr_smoke_test.obj: cxx ..\xgr_smoke_test.cpp
+build obj\test_bink_module.obj: cxx ..\test_bink_module.cpp
+build obj\test_bink_affinity.obj: cxx ..\test_bink_affinity.cpp
 
 build xgr_sdk_abi_test.exe: link_exe obj\xgr_sdk_abi_test.obj || xgameruntime.dll
 build test_gameui.exe: link_exe obj\test_gameui.obj || xgameruntime.dll
@@ -79,19 +85,22 @@ build test_gamesave.exe: link_exe obj\test_gamesave.obj || xgameruntime.dll
 build test_gamesave_storage.exe: link_exe obj\test_gamesave_storage.obj
 build xgr_smoke_test.exe: link_exe obj\xgr_smoke_test.obj || xgameruntime.dll
   libs = advapi32.lib
+build fixtures\Bink2Scarlett.dll: link_test_dll obj\test_bink_module.obj
+build test_bink_affinity.exe: link_exe obj\test_bink_affinity.obj || xgameruntime.dll fixtures\Bink2Scarlett.dll
 
 default xgameruntime.dll exports.txt
 '@
 
 Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $ninjaBody -MsvcDepsPrefixBytes $prefixBytes
 $testExes = @('xgr_sdk_abi_test.exe', 'test_gameui.exe', 'test_gamesave.exe',
-              'test_gamesave_storage.exe', 'xgr_smoke_test.exe')
+              'test_gamesave_storage.exe', 'xgr_smoke_test.exe', 'test_bink_affinity.exe')
 $targets = @('xgameruntime.dll', 'exports.txt')
 if (-not $SkipTests) { $targets += $testExes }
 Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets $targets
 
 if (-not $SkipTests) {
     Invoke-BoxPcXsTests -BuildDir $buildDir -Executables $testExes
+    Invoke-BoxPcXsTests -BuildDir $buildDir -Executables 'test_bink_affinity.exe' -Arguments '--preloaded'
 }
 
 Get-Content -LiteralPath (Join-Path $buildDir 'exports.txt') | Select-Object -Skip 3

@@ -2,13 +2,14 @@
 #include <XSystem.h>
 #include "../common/iat_patch.h"
 #include "../common/runtime_context.h"
+#include "../common/srw_lock.h"
 #include "../common/system_profile_hooks.h"
 
-#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <type_traits>
 
 namespace xgr {
@@ -146,8 +147,8 @@ static_assert(std::is_same_v<decltype(&::SetThreadAffinityMask), SetThreadAffini
 static_assert(std::is_same_v<decltype(&::SetThreadIdealProcessorEx), SetThreadIdealProcessorExFn>);
 static_assert(std::is_same_v<decltype(&::SetThreadIdealProcessor), SetThreadIdealProcessorFn>);
 
-pc_compat::iat_patch::PatchTable<64> g_affinityHookedSlots{};
-bool g_affinityHooksInstalled = false;
+constexpr wchar_t kBinkModuleName[] = L"Bink2Scarlett.dll";
+SRWLOCK g_affinityPatchLock = SRWLOCK_INIT;
 
 SetThreadGroupAffinityFn g_origSetThreadGroupAffinity = nullptr;
 SetThreadAffinityMaskFn g_origSetThreadAffinityMask = nullptr;
@@ -449,39 +450,184 @@ struct AffinityInstallCounts
     std::size_t setMask = 0;
     std::size_t setIdealEx = 0;
     std::size_t setIdeal = 0;
+    bool hasStaticBinkImport = false;
 };
 
 void PatchAffinityImports(HMODULE mod,
                           AffinityInstallCounts& affinityCounts) noexcept
 {
+    // Separate LoadLibrary calls can return the same live module concurrently.
+    // Keep the slot records local so an unloaded Bink leaves no retained IAT addresses.
+    const pc_compat::SrwExclusiveGuard guard(g_affinityPatchLock);
+    pc_compat::iat_patch::PatchTable<64> slots;
+    const auto patchBound = [&](void** slot, auto replacement, auto* original) noexcept {
+        // An image previously opened with DONT_RESOLVE_DLL_REFERENCES can be
+        // visible by name while its IAT still contains RVAs, not callable addresses.
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(*slot, &region, sizeof(region)) || region.State != MEM_COMMIT ||
+            (region.Protect & PAGE_GUARD) != 0) {
+            return false;
+        }
+        const DWORD protection = region.Protect & 0xffu;
+        if (protection != PAGE_EXECUTE && protection != PAGE_EXECUTE_READ &&
+            protection != PAGE_EXECUTE_READWRITE && protection != PAGE_EXECUTE_WRITECOPY) {
+            return false;
+        }
+        return slots.PatchSlot(slot, reinterpret_cast<void*>(replacement),
+                               reinterpret_cast<void**>(original));
+    };
     pc_compat::iat_patch::WalkModuleImports(
         mod,
-        [](const char* dllName) noexcept { return IsThreadAffinityImportDll(dllName); },
+        [&](const char* dllName) noexcept {
+            affinityCounts.hasStaticBinkImport |=
+                pc_compat::detail::EqualsIgnoreCaseAscii(dllName, "Bink2Scarlett.dll");
+            return IsThreadAffinityImportDll(dllName);
+        },
         [&](const char*, const char* fnName, void** slot) noexcept -> HRESULT {
             if (std::strcmp(fnName, "SetThreadGroupAffinity") == 0) {
-                if (g_affinityHookedSlots.PatchSlot(
-                        slot, reinterpret_cast<void*>(&HookedSetThreadGroupAffinity),
-                        reinterpret_cast<void**>(&g_origSetThreadGroupAffinity))) {
+                if (patchBound(slot, &HookedSetThreadGroupAffinity, &g_origSetThreadGroupAffinity)) {
                     ++affinityCounts.setGroup;
                 }
             } else if (std::strcmp(fnName, "SetThreadAffinityMask") == 0) {
-                if (g_affinityHookedSlots.PatchSlot(
-                        slot, reinterpret_cast<void*>(&HookedSetThreadAffinityMask),
-                        reinterpret_cast<void**>(&g_origSetThreadAffinityMask))) {
+                if (patchBound(slot, &HookedSetThreadAffinityMask, &g_origSetThreadAffinityMask)) {
                     ++affinityCounts.setMask;
                 }
             } else if (std::strcmp(fnName, "SetThreadIdealProcessorEx") == 0) {
-                if (g_affinityHookedSlots.PatchSlot(
-                        slot, reinterpret_cast<void*>(&HookedSetThreadIdealProcessorEx),
-                        reinterpret_cast<void**>(&g_origSetThreadIdealProcessorEx))) {
+                if (patchBound(slot, &HookedSetThreadIdealProcessorEx, &g_origSetThreadIdealProcessorEx)) {
                     ++affinityCounts.setIdealEx;
                 }
             } else if (std::strcmp(fnName, "SetThreadIdealProcessor") == 0) {
-                if (g_affinityHookedSlots.PatchSlot(
-                        slot, reinterpret_cast<void*>(&HookedSetThreadIdealProcessor),
-                        reinterpret_cast<void**>(&g_origSetThreadIdealProcessor))) {
+                if (patchBound(slot, &HookedSetThreadIdealProcessor, &g_origSetThreadIdealProcessor)) {
                     ++affinityCounts.setIdeal;
                 }
+            }
+            return S_OK;
+        });
+}
+
+bool PatchMappedBink(HMODULE title, AffinityInstallCounts& counts) noexcept
+{
+    // Acquire a reference before walking a module found by name.
+    HMODULE bink = nullptr;
+    if (!GetModuleHandleExW(0, kBinkModuleName, &bink)) {
+        return false;
+    }
+    if (bink != title) {
+        PatchAffinityImports(bink, counts);
+    }
+    (void)FreeLibrary(bink);
+    return true;
+}
+
+bool IsBinkImage(HMODULE module) noexcept
+{
+    // Resolve the returned handle's file name. Comparing only with a process
+    // name lookup would miss a second copy loaded by explicit path.
+    wchar_t path[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        return GetModuleHandleW(kBinkModuleName) == module;
+    }
+    const wchar_t* slash = std::wcsrchr(path, L'\\');
+    const wchar_t* fileName = slash ? slash + 1 : path;
+    return CompareStringOrdinal(fileName, -1, kBinkModuleName, -1, TRUE) == CSTR_EQUAL;
+}
+
+HMODULE FinishTitleLoad(HMODULE module, DWORD flags = 0) noexcept
+{
+    constexpr DWORD kNonExecutableFlags = DONT_RESOLVE_DLL_REFERENCES |
+        LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE;
+    if (!module || (flags & kNonExecutableFlags) != 0) {
+        return module;
+    }
+    const DWORD lastError = GetLastError();
+    if (IsBinkImage(module)) {
+        // This handle already owns a reference. Normal LoadLibrary has bound
+        // the imports by now, and the title has yet to receive the module.
+        AffinityInstallCounts counts{};
+        PatchAffinityImports(module, counts);
+    }
+    SetLastError(lastError);
+    return module;
+}
+
+HMODULE WINAPI HookedLoadLibraryA(LPCSTR name)
+{
+    return FinishTitleLoad(::LoadLibraryA(name));
+}
+
+HMODULE WINAPI HookedLoadLibraryW(LPCWSTR name)
+{
+    return FinishTitleLoad(::LoadLibraryW(name));
+}
+
+HMODULE WINAPI HookedLoadLibraryExA(LPCSTR name, HANDLE file, DWORD flags)
+{
+    return FinishTitleLoad(::LoadLibraryExA(name, file, flags), flags);
+}
+
+HMODULE WINAPI HookedLoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags)
+{
+    return FinishTitleLoad(::LoadLibraryExW(name, file, flags), flags);
+}
+
+template<class Char>
+HMODULE (WINAPI* g_kernelBaseLoadLibrary)(const Char*) = nullptr;
+
+template<class Char>
+HMODULE (WINAPI* g_kernelBaseLoadLibraryEx)(const Char*, HANDLE, DWORD) = nullptr;
+
+template<class Char>
+HMODULE WINAPI HookedKernelBaseLoadLibrary(const Char* name)
+{
+    return FinishTitleLoad(g_kernelBaseLoadLibrary<Char>(name));
+}
+
+template<class Char>
+HMODULE WINAPI HookedKernelBaseLoadLibraryEx(const Char* name, HANDLE file, DWORD flags)
+{
+    return FinishTitleLoad(g_kernelBaseLoadLibraryEx<Char>(name, file, flags), flags);
+}
+
+void PatchTitleBinkLoaderImports(HMODULE title) noexcept
+{
+    pc_compat::iat_patch::PatchTable<64> slots;
+    const HMODULE kernelBase = GetModuleHandleW(L"KernelBase.dll");
+    const auto patchNative = [&](void** slot, const char* name, auto kernel32, auto kernel32Hook,
+                                 auto* baseOriginal, auto baseHook) noexcept {
+        // API-set imports may bind directly to KernelBase rather than the
+        // Kernel32 wrapper. Keep both exact call targets and leave any other
+        // loader redirection intact.
+        if (*slot == reinterpret_cast<void*>(kernel32)) {
+            (void)slots.PatchSlot(slot, reinterpret_cast<void*>(kernel32Hook), nullptr);
+            return;
+        }
+        const auto base = kernelBase ? GetProcAddress(kernelBase, name) : nullptr;
+        if (base && *slot == reinterpret_cast<void*>(base)) {
+            (void)slots.PatchSlot(slot, reinterpret_cast<void*>(baseHook),
+                                  reinterpret_cast<void**>(baseOriginal));
+        }
+    };
+    pc_compat::iat_patch::WalkModuleImports(
+        title,
+        [](const char* dllName) noexcept {
+            return pc_compat::detail::EqualsIgnoreCaseAscii(dllName, "KERNEL32.dll") ||
+                   pc_compat::detail::EqualsIgnoreCaseAscii(dllName, "KernelBase.dll") ||
+                   AsciiStartsWithIgnoreCase(dllName, "api-ms-win-core-libraryloader-");
+        },
+        [&](const char*, const char* fnName, void** slot) noexcept -> HRESULT {
+            if (std::strcmp(fnName, "LoadLibraryA") == 0) {
+                patchNative(slot, fnName, &::LoadLibraryA, &HookedLoadLibraryA,
+                            &g_kernelBaseLoadLibrary<char>, &HookedKernelBaseLoadLibrary<char>);
+            } else if (std::strcmp(fnName, "LoadLibraryW") == 0) {
+                patchNative(slot, fnName, &::LoadLibraryW, &HookedLoadLibraryW,
+                            &g_kernelBaseLoadLibrary<wchar_t>, &HookedKernelBaseLoadLibrary<wchar_t>);
+            } else if (std::strcmp(fnName, "LoadLibraryExA") == 0) {
+                patchNative(slot, fnName, &::LoadLibraryExA, &HookedLoadLibraryExA,
+                            &g_kernelBaseLoadLibraryEx<char>, &HookedKernelBaseLoadLibraryEx<char>);
+            } else if (std::strcmp(fnName, "LoadLibraryExW") == 0) {
+                patchNative(slot, fnName, &::LoadLibraryExW, &HookedLoadLibraryExW,
+                            &g_kernelBaseLoadLibraryEx<wchar_t>, &HookedKernelBaseLoadLibraryEx<wchar_t>);
             }
             return S_OK;
         });
@@ -520,21 +666,27 @@ void InitializeTitleHooks() noexcept
     static const bool initialized = [mainMod]() noexcept {
         pc_compat::system_profile::Install();
         if (Enabled(L"PC_COMPAT_XGR_NO_AFFINITY_HOOKS") ||
-            !pc_compat::PinModuleContainingAddress(&g_affinityHookedSlots)) {
+            !pc_compat::PinModuleContainingAddress(&g_affinityPatchLock)) {
             return true;
         }
         AffinityInstallCounts affinityCounts{};
         PatchAffinityImports(mainMod, affinityCounts);
 
-        const HMODULE binkMod = GetModuleHandleW(L"Bink2Scarlett.dll");
-        if (binkMod && binkMod != mainMod) {
-            PatchAffinityImports(binkMod, affinityCounts);
+        const bool binkIsStatic = affinityCounts.hasStaticBinkImport;
+        const bool binkWasLoaded = PatchMappedBink(mainMod, affinityCounts);
+        if (!binkIsStatic || !binkWasLoaded) {
+            // A normal import keeps Bink mapped with the title. Other titles can
+            // load or reload it after this initializer. Patch on the loader's
+            // return, when the import table is ready for the caller.
+            PatchTitleBinkLoaderImports(mainMod);
+            if (!binkWasLoaded) {
+                (void)PatchMappedBink(mainMod, affinityCounts);
+            }
         }
 
         const std::size_t totalAffinitySlots = affinityCounts.setGroup + affinityCounts.setMask +
                                                affinityCounts.setIdealEx + affinityCounts.setIdeal;
-        g_affinityHooksInstalled = (totalAffinitySlots > 0);
-        if (g_affinityHooksInstalled) {
+        if (totalAffinitySlots != 0) {
             WORD wideGroup = 0;
             KAFFINITY wideMask = 0;
             const bool haveWide = ResolveWideGroupAffinity(0, wideGroup, wideMask);
@@ -562,7 +714,7 @@ void InitializeTitleHooks() noexcept
 
 void TraceTitleHookSummary() noexcept
 {
-    if (g_affinityHooksInstalled && TracingEnabled()) {
+    if (TracingEnabled()) {
         const LONG64 gc = g_affinityTelemetry.groupCalls;
         const LONG64 gw = g_affinityTelemetry.groupWidened;
         const LONG64 mc = g_affinityTelemetry.maskCalls;
