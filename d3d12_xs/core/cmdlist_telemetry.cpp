@@ -1137,7 +1137,7 @@ private:
                     loadUll(g_umaCopySyncTelemetry.texPlacedRejDesc), loadUll(g_umaCopySyncTelemetry.texPlacedRejCpuBnd),
                     loadUll(g_umaCopySyncTelemetry.texPlacedRejCpuAcc), loadUll(g_umaCopySyncTelemetry.texPlacedRejStage)));
                 {
-                    char bufRefLine[768]{};
+                    char bufRefLine[2048]{};
                     if (FormatUmaBufferRefreshTelemetry(bufRefLine, sizeof(bufRefLine)) && bufRefLine[0] != '\0') {
                         out.append("[pc_compat][uma_buffer_refresh] ");
                         out.append(bufRefLine);
