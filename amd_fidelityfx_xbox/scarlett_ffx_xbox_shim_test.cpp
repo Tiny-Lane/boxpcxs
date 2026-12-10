@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <utility>
@@ -261,7 +262,8 @@ private:
 
 class MockScarlettCommandList final
     : public pc_compat::IScarlettExternalPassNotifier,
-      public pc_compat::IScarlettExternalRecordingLifetime {
+      public pc_compat::IScarlettExternalRecordingLifetime,
+      public pc_compat::IScarlettExternalPassContext {
 public:
     MockScarlettCommandList(ID3D12GraphicsCommandList* native, BOOL commonResting)
         : native_(native), commonResting_(commonResting) {}
@@ -270,19 +272,9 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        if (IsEqualIID(iid, pc_compat::kScarlettNativeCommandListUnwrapIid)) {
-            ++unwrapCount;
-            *out = native_.Get();
-            native_->AddRef();
-            return S_OK;
-        }
-        if (IsEqualIID(iid, pc_compat::kScarlettExternalPassNotifierIid)) {
-            *out = static_cast<pc_compat::IScarlettExternalPassNotifier*>(this);
-            AddRef();
-            return S_OK;
-        }
-        if (IsEqualIID(iid, pc_compat::kScarlettExternalRecordingLifetimeIid)) {
-            *out = static_cast<pc_compat::IScarlettExternalRecordingLifetime*>(this);
+        ++interfaceQueryCount;
+        if (IsEqualIID(iid, pc_compat::kScarlettExternalPassContextIid)) {
+            *out = static_cast<pc_compat::IScarlettExternalPassContext*>(this);
             AddRef();
             return S_OK;
         }
@@ -299,6 +291,15 @@ public:
         const ULONG r = refs_.fetch_sub(1u) - 1u;
         if (r == 0u) delete this;
         return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE AcquirePassView(pc_compat::ExternalPassCommandListView* out) noexcept override
+    {
+        if (!out) return E_POINTER;
+        ++unwrapCount;
+        native_->AddRef();
+        *out = {native_.Get(), this, nullptr, this};
+        return S_OK;
     }
 
     void STDMETHODCALLTYPE OnBeforeExternalNativeCompute() noexcept override
@@ -344,6 +345,7 @@ public:
         lastKeepAliveScratch = keepAliveScratch;
     }
 
+    std::atomic<uint32_t> interfaceQueryCount{0u};
     std::atomic<uint32_t> unwrapCount{0u};
     std::atomic<uint32_t> beforeCount{0u};
     std::atomic<uint32_t> afterCount{0u};
@@ -366,7 +368,8 @@ private:
 class MockScopedScarlettCommandList final
     : public pc_compat::IScarlettExternalPassNotifier
     , public pc_compat::IScarlettExternalPassResourceScope
-    , public pc_compat::IScarlettExternalRecordingLifetime {
+    , public pc_compat::IScarlettExternalRecordingLifetime,
+      public pc_compat::IScarlettExternalPassContext {
 public:
     MockScopedScarlettCommandList(ID3D12GraphicsCommandList* native, BOOL commonResting)
         : native_(native), commonResting_(commonResting) {}
@@ -386,24 +389,9 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        if (IsEqualIID(iid, pc_compat::kScarlettNativeCommandListUnwrapIid)) {
-            ++unwrapCount;
-            *out = native_.Get();
-            native_->AddRef();
-            return S_OK;
-        }
-        if (IsEqualIID(iid, pc_compat::kScarlettExternalPassNotifierIid)) {
-            *out = static_cast<pc_compat::IScarlettExternalPassNotifier*>(this);
-            AddRef();
-            return S_OK;
-        }
-        if (IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid)) {
-            *out = static_cast<pc_compat::IScarlettExternalPassResourceScope*>(this);
-            AddRef();
-            return S_OK;
-        }
-        if (IsEqualIID(iid, pc_compat::kScarlettExternalRecordingLifetimeIid)) {
-            *out = static_cast<pc_compat::IScarlettExternalRecordingLifetime*>(this);
+        ++interfaceQueryCount;
+        if (IsEqualIID(iid, pc_compat::kScarlettExternalPassContextIid)) {
+            *out = static_cast<pc_compat::IScarlettExternalPassContext*>(this);
             AddRef();
             return S_OK;
         }
@@ -420,6 +408,15 @@ public:
         const ULONG r = refs_.fetch_sub(1u) - 1u;
         if (r == 0u) delete this;
         return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE AcquirePassView(pc_compat::ExternalPassCommandListView* out) noexcept override
+    {
+        if (!out) return E_POINTER;
+        ++unwrapCount;
+        native_->AddRef();
+        *out = {native_.Get(), this, this, this};
+        return S_OK;
     }
 
     void STDMETHODCALLTYPE OnBeforeExternalNativeCompute() noexcept override
@@ -589,6 +586,7 @@ public:
     HRESULT injectedBeginError = E_FAIL;
     HRESULT injectedEndError = E_OUTOFMEMORY;
 
+    std::atomic<uint32_t> interfaceQueryCount{0u};
     std::atomic<uint32_t> unwrapCount{0u};
     std::atomic<uint32_t> beforeCount{0u};
     std::atomic<uint32_t> afterCount{0u};
@@ -1082,7 +1080,7 @@ void RunExportParityTest(const std::filesystem::path& buildDir)
         {4u, "ffxDispatch"},
         {5u, "ffxQuery"},
     };
-    CHECK(loaderMeta.exports.size() == 11u);
+    CHECK(loaderMeta.exports.size() == 9u);
     CHECK(upscalerMeta.exports.size() == 5u);
     for (size_t i = 0u; i < 5u; ++i) {
         CHECK(loaderMeta.exports[i].ordinal == kXboxExports[i].ordinal);
@@ -1093,9 +1091,7 @@ void RunExportParityTest(const std::filesystem::path& buildDir)
     CHECK(loaderMeta.exports[5].ordinal == 6u && loaderMeta.exports[5].name == "PcCompatFfxQueryStatus");
     CHECK(loaderMeta.exports[6].ordinal == 7u && loaderMeta.exports[6].name == "PcCompatFfxApplyControl");
     CHECK(loaderMeta.exports[7].ordinal == 8u && loaderMeta.exports[7].name == "PcCompatFfxQueryResolutionScale");
-    CHECK(loaderMeta.exports[8].ordinal == 9u && loaderMeta.exports[8].name == "PcCompatFfxSetResolutionScale");
-    CHECK(loaderMeta.exports[9].ordinal == 10u && loaderMeta.exports[9].name == "PcCompatFfxSetQualityPresetLive");
-    CHECK(loaderMeta.exports[10].ordinal == 11u && loaderMeta.exports[10].name == "PcCompatFfxRegisterTitleHooks");
+    CHECK(loaderMeta.exports[8].ordinal == 11u && loaderMeta.exports[8].name == "PcCompatFfxRegisterTitleHooks");
 
     wchar_t origEnvBuf[1024]{};
     const DWORD origEnvLen = ::GetEnvironmentVariableW(
@@ -1354,6 +1350,16 @@ void RunQueryTests(const LoadedShim& shim, ID3D12Device* hwDevice)
     CHECK(shim.Query(nullptr, &qPhase.header) == FFX_API_RETURN_OK);
     CHECK(phases == 18);
 
+    // Fractional phase counts and negative jitter indices use the SDK's
+    // truncation/remainder rules on the local arithmetic path.
+    int32_t fractionalPhases = 0;
+    ffxQueryDescUpscaleGetJitterPhaseCount qFractional = qPhase;
+    qFractional.renderWidth = 4u;
+    qFractional.displayWidth = 5u;
+    qFractional.pOutPhaseCount = &fractionalPhases;
+    CHECK(shim.Query(nullptr, &qFractional.header) == FFX_API_RETURN_OK);
+    CHECK(fractionalPhases == 12);
+
     float jx = 99.0f, jy = 99.0f;
     ffxQueryDescUpscaleGetJitterOffset qJit{};
     qJit.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET;
@@ -1363,6 +1369,12 @@ void RunQueryTests(const LoadedShim& shim, ID3D12Device* hwDevice)
     qJit.pOutY = &jy;
     CHECK(shim.Query(nullptr, &qJit.header) == FFX_API_RETURN_OK);
     CHECK(jx >= -0.5f && jx <= 0.5f && jy >= -0.5f && jy <= 0.5f);
+    qJit.index = 3;
+    CHECK(shim.Query(nullptr, &qJit.header) == FFX_API_RETURN_OK);
+    CHECK(jx == -0.375f && jy == -0.055555522441864014f);
+    qJit.index = -1;
+    CHECK(shim.Query(nullptr, &qJit.header) == FFX_API_RETURN_OK);
+    CHECK(jx == -0.5f && jy == -0.5f);
 
     FfxApiEffectMemoryUsage v2Mem{};
     pc_compat::ffx_xbox::FfxQueryDescUpscaleGetGpuMemoryUsageV2 qMemV2{};
@@ -1643,6 +1655,7 @@ void RunUpscaleEndToEndTest(
 
     if (useScarlettMocks) {
         CHECK(mCmd->unwrapCount.load() == kNumFrames);
+        CHECK(mCmd->interfaceQueryCount.load() == kNumFrames);
         CHECK(mCmd->beforeCount.load() == kNumFrames);
         CHECK(mCmd->afterCount.load() == kNumFrames);
         CHECK(mCmd->upscaleOutputCount.load() == kNumFrames);
@@ -1878,7 +1891,7 @@ void RunDynamicResFallbackAndConcurrencyTest(const LoadedShim& shim, D3D12Harnes
     }
     CHECK(minChannel >= 0.24f && maxChannel <= 0.26f);
 
-    // Multi-threaded stress on lock-free GetPcFfxRuntime + per-context Query/Configure serialization
+    // Arithmetic jitter queries run alongside per-context Configure calls.
     std::atomic<uint32_t> mtFailures{0u};
     std::vector<std::thread> workers;
     for (int t = 0; t < 4; ++t) {
@@ -1925,6 +1938,17 @@ void RunDynamicResFallbackAndConcurrencyTest(const LoadedShim& shim, D3D12Harnes
 void RunDescriptorValidationTest(const LoadedShim& shim)
 {
     std::printf("[TEST 8] Reject invalid descriptor chains and unimplemented queries...\n");
+    // The last-error telemetry is sticky, so reject arithmetic overflow after
+    // the earlier scenarios verify an error-free dispatch history.
+    int32_t phases = 12;
+    ffxQueryDescUpscaleGetJitterPhaseCount qPhase{};
+    qPhase.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT;
+    qPhase.renderWidth = 1u;
+    qPhase.displayWidth = (std::numeric_limits<uint32_t>::max)();
+    qPhase.pOutPhaseCount = &phases;
+    CHECK(shim.Query(nullptr, &qPhase.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    CHECK(phases == 12);
+
     ffxContext context = nullptr;
     ffxCreateContextDescUpscale create{};
     create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;

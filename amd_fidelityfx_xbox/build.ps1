@@ -24,12 +24,16 @@ Invoke-BoxPcXsWithBuildTempEnv -TempDir $buildDir -Action {
     $prefixBytes = Get-BoxPcXsMsvcDepsPrefixBytes -ClPath $vsInfo.ClPath -CacheDir $buildDir
 
     $ninjaBody = @'
-cflags = /nologo /showIncludes /W4 /WX /O2 /Gy /MT /EHsc /std:c++20 /I..\..\common
+cflags = /nologo /showIncludes /W4 /WX /O2 /Gy /MT /EHsc /std:c++20 /I..\..\common /I.
 
 rule cxx
   deps = msvc
   command = cl.exe $cflags /Fo$out /c $in
   description = CXX $in
+
+rule ffx_dxbc
+  command = fxc.exe /nologo /E CSMain /T cs_5_0 /O3 /WX $defines /Fh $out /Vn $symbol $in
+  description = FXC $in ($symbol)
 
 rule link_dll
   command = link.exe /nologo /DLL /DEF:$def /OUT:$out /IMPLIB:$implib /INCREMENTAL:NO @$out.rsp kernel32.lib
@@ -45,7 +49,15 @@ rule dumpbin_exports
   command = dumpbin.exe /nologo /exports /out:$out $in
   description = EXPORTS $out
 
-build obj\ffx_xbox_runtime.obj: cxx ..\ffx_xbox_runtime.cpp
+build ffx_xbox_fallback_upscale.generated.h: ffx_dxbc ..\ffx_xbox_fallback_upscale.hlsl
+  symbol = kFfxFallbackUpscaleDxbc
+build ffx_xbox_depth_unpack.generated.h: ffx_dxbc ..\ffx_xbox_input_unpack.hlsl
+  symbol = kFfxDepthUnpackDxbc
+build ffx_xbox_hdr_unpack.generated.h: ffx_dxbc ..\ffx_xbox_input_unpack.hlsl
+  symbol = kFfxHdrUnpackDxbc
+  defines = /D PACKED_HDR=1
+
+build obj\ffx_xbox_runtime.obj: cxx ..\ffx_xbox_runtime.cpp | ffx_xbox_fallback_upscale.generated.h ffx_xbox_depth_unpack.generated.h ffx_xbox_hdr_unpack.generated.h
 build obj\ffx_xbox_game_hook.obj: cxx ..\ffx_xbox_game_hook.cpp
 build obj\ffx_xbox_control.obj: cxx ..\ffx_xbox_control.cpp
 build amd_fidelityfx_loader_xbox.dll: link_dll obj\ffx_xbox_runtime.obj obj\ffx_xbox_game_hook.obj obj\ffx_xbox_control.obj | ..\amd_fidelityfx_loader_xbox.def

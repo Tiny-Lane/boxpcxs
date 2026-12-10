@@ -83,17 +83,12 @@ namespace detail {
     return true;
 }
 
-// Appends raw bytes verbatim to %PC_COMPAT_TELEMETRY_FILE% (+ optional suffix).
-// Opens with FILE_APPEND_DATA | OPEN_ALWAYS and closes immediately.
-// Returns false if PC_COMPAT_TELEMETRY_FILE is unset or the write fails.
-inline bool AppendTelemetryBytes(
-    const wchar_t* suffix, const void* data, size_t bytes) noexcept
+// Appends to a caller-resolved telemetry path. The caller chooses the parent
+// directory; this helper only opens the file and writes the complete payload.
+inline bool AppendTelemetryBytesToPath(
+    const wchar_t* path, const void* data, size_t bytes) noexcept
 {
-    if (bytes > 0u && !data) {
-        return false;
-    }
-    wchar_t path[1024]{};
-    if (!ResolveTelemetryFilePath(suffix, path, std::size(path))) {
+    if (!path || path[0] == L'\0' || (bytes > 0u && !data)) {
         return false;
     }
     const auto openAppend = [](const wchar_t* target) noexcept {
@@ -119,6 +114,15 @@ inline bool AppendTelemetryBytes(
     const bool ok = (bytes == 0u) || detail::WriteAllHandleBytes(file, data, bytes);
     ::CloseHandle(file);
     return ok;
+}
+
+// Appends raw bytes verbatim to %PC_COMPAT_TELEMETRY_FILE% (+ optional suffix).
+inline bool AppendTelemetryBytes(
+    const wchar_t* suffix, const void* data, size_t bytes) noexcept
+{
+    wchar_t path[1024]{};
+    return ResolveTelemetryFilePath(suffix, path, std::size(path)) &&
+        AppendTelemetryBytesToPath(path, data, bytes);
 }
 
 // Appends text verbatim to %PC_COMPAT_TELEMETRY_FILE% (+ optional suffix).

@@ -697,10 +697,31 @@ void ScarlettCommandList::RecordFailure(const char* opName, UINT slot, void* cal
     }
 }
 
+HRESULT RetainExternalNativeCommandList(
+    ScarlettCommandList* owner, ID3D12GraphicsCommandList** out) noexcept
+{
+    if (!owner) return E_FAIL;
+    std::lock_guard submitLock(owner->translatedSubmitMutex);
+    if (!owner->desktop) return E_FAIL;
+
+    // The native list remains externally active until pass notification or
+    // recording Reset/SealValuePrefix. Do not rotate it in the meantime.
+    owner->desktopEverUnwrapped = true;
+    owner->externalNativeUnwrapActive = true;
+    owner->externalNativeUsedInRecording = true;
+    if (!owner->closed) {
+        FlushPendingBarriersIfAny(owner);
+    }
+    *out = owner->desktop.Get();
+    (*out)->AddRef();
+    return S_OK;
+}
+
 class ScarlettCommandListExternalPassNotifier final
     : public pc_compat::IScarlettExternalPassNotifier
     , public pc_compat::IScarlettExternalPassResourceScope
-    , public pc_compat::IScarlettExternalRecordingLifetime {
+    , public pc_compat::IScarlettExternalRecordingLifetime
+    , public pc_compat::IScarlettExternalPassContext {
 public:
     explicit ScarlettCommandListExternalPassNotifier(ScarlettCommandList* owner) noexcept
         : owner_(owner)
@@ -743,6 +764,18 @@ public:
     ULONG STDMETHODCALLTYPE Release() noexcept override
     {
         return ScarlettCommandList::Release(owner_);
+    }
+
+    HRESULT STDMETHODCALLTYPE AcquirePassView(pc_compat::ExternalPassCommandListView* out) noexcept override
+    {
+        if (!out) return E_POINTER;
+        *out = {};
+        const HRESULT hr = RetainExternalNativeCommandList(owner_, &out->native);
+        if (FAILED(hr)) return hr;
+        out->notifier = this;
+        out->resourceScope = this;
+        out->recordingLifetime = this;
+        return S_OK;
     }
 
     void STDMETHODCALLTYPE OnBeforeExternalNativeCompute() noexcept override
@@ -1010,26 +1043,14 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID
     *out = nullptr;
     const auto self = static_cast<ScarlettCommandList*>(list);
     if (IsEqualIID(iid, pc_compat::kScarlettNativeCommandListUnwrapIid)) {
-        if (!self) return E_FAIL;
-        std::lock_guard submitLock(self->translatedSubmitMutex);
-        if (!self->desktop) {
-            return E_FAIL;
-        }
-        // Track the active external native pass only until OnAfterExternalNativeCompute
-        // (or recording Reset/SealValuePrefix), so pooled title lists are not permanently
-        // prevented from rotating native lists or splitting value-wait prefixes.
-        self->desktopEverUnwrapped = true;
-        self->externalNativeUnwrapActive = true;
-        self->externalNativeUsedInRecording = true;
-        if (!self->closed) {
-            // Flush queued barriers without blanket-restoring unrelated tracked textures.
-            FlushPendingBarriersIfAny(self);
-        }
-        *out = self->desktop.Get();
-        self->desktop->AddRef();
-        return S_OK;
+        ID3D12GraphicsCommandList* native = nullptr;
+        const HRESULT hr = RetainExternalNativeCommandList(self, &native);
+        *out = native;
+        return hr;
     }
-    if (IsEqualIID(iid, pc_compat::kScarlettExternalPassNotifierIid) ||
+    const bool passContext = IsEqualIID(iid, pc_compat::kScarlettExternalPassContextIid);
+    if (passContext ||
+        IsEqualIID(iid, pc_compat::kScarlettExternalPassNotifierIid) ||
         IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid) ||
         IsEqualIID(iid, pc_compat::kScarlettExternalRecordingLifetimeIid)) {
         if (!self) {
@@ -1048,7 +1069,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID
         auto* const concrete =
             static_cast<ScarlettCommandListExternalPassNotifier*>(self->externalPassNotifier.get());
         AddRef(list);
-        if (IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid)) {
+        if (passContext) {
+            *out = static_cast<pc_compat::IScarlettExternalPassContext*>(concrete);
+        } else if (IsEqualIID(iid, pc_compat::kScarlettExternalPassResourceScopeIid)) {
             *out = static_cast<pc_compat::IScarlettExternalPassResourceScope*>(concrete);
         } else if (IsEqualIID(iid, pc_compat::kScarlettExternalRecordingLifetimeIid)) {
             *out = static_cast<pc_compat::IScarlettExternalRecordingLifetime*>(concrete);

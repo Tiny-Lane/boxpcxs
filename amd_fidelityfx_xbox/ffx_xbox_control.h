@@ -130,14 +130,6 @@ struct FfxConfigureDescPcCompatResScale {
 using PfnPcCompatFfxQueryStatus = int(__cdecl*)(FfxQueryDescPcCompatStatus* outStatus);
 using PfnPcCompatFfxApplyControl = int(__cdecl*)(const FfxConfigureDescPcCompatControl* ctrl);
 using PfnPcCompatFfxQueryResolutionScale = int(__cdecl*)(PcCompatFfxResolutionState* outState);
-using PfnPcCompatFfxSetResolutionScale = int(__cdecl*)(
-    float renderScale,
-    int persistConfig,
-    PcCompatFfxResolutionState* outState);
-using PfnPcCompatFfxSetQualityPresetLive = int(__cdecl*)(
-    uint32_t qualityPreset,
-    int persistConfig,
-    PcCompatFfxResolutionState* outState);
 
 inline constexpr float FsrQualityPresetToRatio(FsrQualityPreset preset) noexcept
 {
@@ -239,72 +231,6 @@ inline bool QueryFsrXboxResolutionScale(PcCompatFfxResolutionState& outState) no
         return false;
     }
     outState = q.state;
-    return true;
-}
-
-inline bool SetFsrXboxResolutionScale(
-    float renderScale,
-    bool persistConfig,
-    PcCompatFfxResolutionState* outState = nullptr) noexcept
-{
-    HMODULE mod = ::GetModuleHandleW(L"amd_fidelityfx_loader_xbox.dll");
-    if (!mod) {
-        return false;
-    }
-    if (auto directFn = reinterpret_cast<PfnPcCompatFfxSetResolutionScale>(
-            ::GetProcAddress(mod, "PcCompatFfxSetResolutionScale"))) {
-        return directFn(renderScale, persistConfig ? 1 : 0, outState) != 0;
-    }
-    auto fn = reinterpret_cast<PfnFfxConfigure>(::GetProcAddress(mod, "ffxConfigure"));
-    if (!fn) {
-        return false;
-    }
-    FfxConfigureDescPcCompatResScale cfg{};
-    cfg.header.type = kFfxApiConfigureDescTypePcCompatResScale;
-    cfg.structSize = static_cast<uint32_t>(sizeof(FfxConfigureDescPcCompatResScale));
-    cfg.useQualityMode = 0u;
-    cfg.renderScale = renderScale;
-    cfg.persistConfig = persistConfig ? 1u : 0u;
-    cfg.outState.structSize = static_cast<uint32_t>(sizeof(PcCompatFfxResolutionState));
-    if (fn(nullptr, &cfg.header) != FFX_API_RETURN_OK) {
-        return false;
-    }
-    if (outState) {
-        *outState = cfg.outState;
-    }
-    return true;
-}
-
-inline bool SetFsrXboxQualityPresetLive(
-    FsrQualityPreset preset,
-    bool persistConfig,
-    PcCompatFfxResolutionState* outState = nullptr) noexcept
-{
-    HMODULE mod = ::GetModuleHandleW(L"amd_fidelityfx_loader_xbox.dll");
-    if (!mod) {
-        return false;
-    }
-    if (auto directFn = reinterpret_cast<PfnPcCompatFfxSetQualityPresetLive>(
-            ::GetProcAddress(mod, "PcCompatFfxSetQualityPresetLive"))) {
-        return directFn(static_cast<uint32_t>(preset), persistConfig ? 1 : 0, outState) != 0;
-    }
-    auto fn = reinterpret_cast<PfnFfxConfigure>(::GetProcAddress(mod, "ffxConfigure"));
-    if (!fn) {
-        return false;
-    }
-    FfxConfigureDescPcCompatResScale cfg{};
-    cfg.header.type = kFfxApiConfigureDescTypePcCompatResScale;
-    cfg.structSize = static_cast<uint32_t>(sizeof(FfxConfigureDescPcCompatResScale));
-    cfg.useQualityMode = 1u;
-    cfg.qualityPreset = static_cast<uint32_t>(preset);
-    cfg.persistConfig = persistConfig ? 1u : 0u;
-    cfg.outState.structSize = static_cast<uint32_t>(sizeof(PcCompatFfxResolutionState));
-    if (fn(nullptr, &cfg.header) != FFX_API_RETURN_OK) {
-        return false;
-    }
-    if (outState) {
-        *outState = cfg.outState;
-    }
     return true;
 }
 

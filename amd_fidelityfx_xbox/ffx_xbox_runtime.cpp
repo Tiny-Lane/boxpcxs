@@ -8,7 +8,6 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
-#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -23,6 +22,7 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -32,10 +32,14 @@
 #include <vector>
 
 #include "../common/scarlett_native_unwrap.h"
+#include "../common/telemetry_file.h"
 #include "../common/win32_module_pinning.h"
 #include "ffx_xbox_runtime.h"
 #include "ffx_xbox_control.h"
 #include "ffx_xbox_game_hook.h"
+#include "ffx_xbox_fallback_upscale.generated.h"
+#include "ffx_xbox_depth_unpack.generated.h"
+#include "ffx_xbox_hdr_unpack.generated.h"
 
 #pragma warning(push)
 #pragma warning(disable : 4100 4201 4324 4458)
@@ -600,36 +604,21 @@ void ShimFfxMessageCallback(uint32_t type, const wchar_t* message)
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic System32 Loaders (ZERO static imports on d3d12.dll / d3dcompiler_47.dll)
+// Load root signature serialization without a static d3d12.dll import.
 // ---------------------------------------------------------------------------
 
-struct SystemD3DProcs {
-    HRESULT status = E_FAIL;
-    decltype(&D3DCompile) compile = nullptr;
-    PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serializeRootSig = nullptr;
-};
-
-const SystemD3DProcs& GetSystemD3DProcs() noexcept
+PFN_D3D12_SERIALIZE_ROOT_SIGNATURE GetRootSignatureSerializer() noexcept
 {
-    static const SystemD3DProcs kProcs = []() noexcept -> SystemD3DProcs {
-        SystemD3DProcs procs{};
-        HMODULE compilerMod = nullptr;
-        constexpr wchar_t kCompilerSuffix[] = L"\\d3dcompiler_47.dll";
-        if (FAILED(pc_compat::LoadPinnedSystem32Module(kCompilerSuffix, ARRAYSIZE(kCompilerSuffix), compilerMod))) {
-            return procs;
-        }
-        HMODULE d3d12Mod = nullptr;
+    static const auto serialize = []() noexcept -> PFN_D3D12_SERIALIZE_ROOT_SIGNATURE {
+        HMODULE module = nullptr;
         constexpr wchar_t kD3d12Suffix[] = L"\\d3d12.dll";
-        if (FAILED(pc_compat::LoadPinnedSystem32Module(kD3d12Suffix, ARRAYSIZE(kD3d12Suffix), d3d12Mod))) {
-            return procs;
+        if (FAILED(pc_compat::LoadPinnedSystem32Module(kD3d12Suffix, ARRAYSIZE(kD3d12Suffix), module))) {
+            return nullptr;
         }
-        procs.compile = std::bit_cast<decltype(&D3DCompile)>(::GetProcAddress(compilerMod, "D3DCompile"));
-        procs.serializeRootSig = std::bit_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(
-            ::GetProcAddress(d3d12Mod, "D3D12SerializeRootSignature"));
-        procs.status = (procs.compile && procs.serializeRootSig) ? S_OK : E_FAIL;
-        return procs;
+        return std::bit_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(
+            ::GetProcAddress(module, "D3D12SerializeRootSignature"));
     }();
-    return kProcs;
+    return serialize;
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,7 +1141,7 @@ struct ScopedFfxResourceStates {
     ~ScopedFfxResourceStates() noexcept { Exit(); }
 };
 
-bool ResolvePassProbeLogPath(std::wstring& outPath) noexcept
+bool ResolvePassProbeLogPath(std::wstring& outPath) noexcept try
 {
     outPath.clear();
     auto hasNonEmptyEnabled = [](const wchar_t* name) noexcept -> bool {
@@ -1168,7 +1157,7 @@ bool ResolvePassProbeLogPath(std::wstring& outPath) noexcept
         !hasNonEmptyEnabled(L"PC_COMPAT_FFX_PROBE_LOG")) {
         return false;
     }
-    auto tryDirEnv = [](const wchar_t* name, std::wstring& dirOut) noexcept -> bool {
+    auto tryDirEnv = [](const wchar_t* name, std::wstring& dirOut) -> bool {
         wchar_t buf[512]{};
         const DWORD n = ::GetEnvironmentVariableW(name, buf, static_cast<DWORD>(ARRAYSIZE(buf)));
         if (n == 0u || n >= ARRAYSIZE(buf)) {
@@ -1182,7 +1171,15 @@ bool ResolvePassProbeLogPath(std::wstring& outPath) noexcept
             return false;
         }
         buf[trimmed] = L'\0';
-        static_cast<void>(::CreateDirectoryW(buf, nullptr));
+        if (trimmed < MAX_PATH) {
+            static_cast<void>(::CreateDirectoryW(buf, nullptr));
+        } else {
+            std::error_code error;
+            const auto extended = ExtendedWin32FilePath(buf, error);
+            if (!error && !extended.empty()) {
+                static_cast<void>(::CreateDirectoryW(extended.c_str(), nullptr));
+            }
+        }
         dirOut.assign(buf, trimmed);
         return true;
     };
@@ -1206,6 +1203,9 @@ bool ResolvePassProbeLogPath(std::wstring& outPath) noexcept
     }
     outPath = dir + L"\\ffx_dispatch_probe.log";
     return true;
+} catch (...) {
+    outPath.clear();
+    return false;
 }
 
 void AppendPassProbeLogLine(const std::wstring& path, const char* line) noexcept
@@ -1215,16 +1215,7 @@ void AppendPassProbeLogLine(const std::wstring& path, const char* line) noexcept
     }
     static std::mutex s_probeLogMutex;
     std::lock_guard<std::mutex> lock(s_probeLogMutex);
-    HANDLE file = ::CreateFileW(
-        path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return;
-    }
-    const DWORD len = static_cast<DWORD>(std::strlen(line));
-    DWORD written = 0u;
-    static_cast<void>(::WriteFile(file, line, len, &written, nullptr));
-    ::CloseHandle(file);
+    static_cast<void>(AppendTelemetryBytesToPath(path.c_str(), line, std::strlen(line)));
 }
 
 uint64_t QueryQpcNow() noexcept
@@ -1439,10 +1430,10 @@ uint64_t EstimateUpscalerVramBytes(uint32_t renderW, uint32_t renderH, uint32_t 
 }
 
 // ---------------------------------------------------------------------------
-// Mathematical Fallbacks for Pure Query Functions (exact AMD FSR 3.1 formulas)
+// Provider-independent FSR 3.1 arithmetic queries
 // ---------------------------------------------------------------------------
 
-float FallbackRatioFromQualityMode(uint32_t mode) noexcept
+float UpscaleRatioFromQualityMode(uint32_t mode) noexcept
 {
     switch (mode) {
     case FFX_UPSCALE_QUALITY_MODE_NATIVEAA:          return 1.0f;
@@ -1456,130 +1447,80 @@ float FallbackRatioFromQualityMode(uint32_t mode) noexcept
 
 float HaltonSequence(int32_t index, int32_t base) noexcept
 {
+    // Multiply by the rounded reciprocal each step, as the SDK does.
+    const float inverseBase = 1.0f / static_cast<float>(base);
     float f = 1.0f;
     float r = 0.0f;
     int32_t current = index;
     while (current > 0) {
-        f /= static_cast<float>(base);
+        f *= inverseBase;
         r += f * static_cast<float>(current % base);
         current /= base;
     }
     return r;
 }
 
+ffxReturnCode_t QueryUpscaleArithmetic(ffxQueryDescHeader* desc) noexcept
+{
+    switch (desc->type) {
+    case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE: {
+        const auto& query = *reinterpret_cast<ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode*>(desc);
+        if (!query.pOutUpscaleRatio) return FFX_API_RETURN_ERROR_PARAMETER;
+        *query.pOutUpscaleRatio = UpscaleRatioFromQualityMode(query.qualityMode);
+        return FFX_API_RETURN_OK;
+    }
+    case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE: {
+        const auto& query = *reinterpret_cast<ffxQueryDescUpscaleGetRenderResolutionFromQualityMode*>(desc);
+        if (!query.pOutRenderWidth || !query.pOutRenderHeight) return FFX_API_RETURN_ERROR_PARAMETER;
+        const float ratio = UpscaleRatioFromQualityMode(query.qualityMode);
+        if (ratio <= 0.0f) return FFX_API_RETURN_ERROR_PARAMETER;
+        // Native AA has exact identity dimensions even above the precision of a float.
+        *query.pOutRenderWidth = ratio == 1.0f ? query.displayWidth
+            : static_cast<uint32_t>(static_cast<float>(query.displayWidth) / ratio);
+        *query.pOutRenderHeight = ratio == 1.0f ? query.displayHeight
+            : static_cast<uint32_t>(static_cast<float>(query.displayHeight) / ratio);
+        return FFX_API_RETURN_OK;
+    }
+    case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT: {
+        const auto& query = *reinterpret_cast<ffxQueryDescUpscaleGetJitterPhaseCount*>(desc);
+        if (!query.pOutPhaseCount || query.renderWidth == 0u || query.displayWidth == 0u) {
+            return FFX_API_RETURN_ERROR_PARAMETER;
+        }
+        const float ratio = static_cast<float>(query.displayWidth) / static_cast<float>(query.renderWidth);
+        const float phaseCount = 8.0f * ratio * ratio;
+        if (static_cast<double>(phaseCount) > (std::numeric_limits<int32_t>::max)()) {
+            return FFX_API_RETURN_ERROR_PARAMETER;
+        }
+        // The SDK truncates the positive phase count; e.g. 5/4 has 12 phases.
+        *query.pOutPhaseCount = static_cast<int32_t>(phaseCount);
+        return FFX_API_RETURN_OK;
+    }
+    case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET: {
+        const auto& query = *reinterpret_cast<ffxQueryDescUpscaleGetJitterOffset*>(desc);
+        if (!query.pOutX || !query.pOutY || query.phaseCount <= 0) {
+            return FFX_API_RETURN_ERROR_PARAMETER;
+        }
+        // Match the signed remainder used by the SDK; normalizing twice can
+        // also overflow when callers use a very large phase count.
+        const int32_t sampleIdx = (query.index % query.phaseCount) + 1;
+        *query.pOutX = HaltonSequence(sampleIdx, 2) - 0.5f;
+        *query.pOutY = HaltonSequence(sampleIdx, 3) - 0.5f;
+        return FFX_API_RETURN_OK;
+    }
+    default:
+        return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lightweight Bilinear + Unsharp-Mask Compute Fallback (for WARP / missing MV)
 // ---------------------------------------------------------------------------
 
-constexpr const char kFallbackUpscaleHlsl[] = R"(
-cbuffer Params : register(b0)
+D3D12_SHADER_BYTECODE GetInputUnpackShader(bool packedHdr) noexcept
 {
-    uint gRenderW;
-    uint gRenderH;
-    uint gOutputW;
-    uint gOutputH;
-    float gSharpness;
-    uint gEnableSharpening;
-    uint gSrcTexW;
-    uint gSrcTexH;
-};
-
-Texture2D<float4> gInput : register(t0);
-RWTexture2D<float4> gOutput : register(u0);
-SamplerState gLinearClamp : register(s0);
-
-float4 SampleClampedBilinear(float2 uv, float2 invTex, float2 minUv, float2 maxUv)
-{
-    float2 texUv = clamp(uv * float2(float(gRenderW), float(gRenderH)) * invTex, minUv, maxUv);
-    return gInput.SampleLevel(gLinearClamp, texUv, 0.0);
-}
-
-[numthreads(8, 8, 1)]
-void CSMain(uint3 tid : SV_DispatchThreadID)
-{
-    if (tid.x >= gOutputW || tid.y >= gOutputH) {
-        return;
-    }
-    float2 invOut = float2(1.0 / max(1.0, float(gOutputW)), 1.0 / max(1.0, float(gOutputH)));
-    float2 uv = (float2(tid.xy) + 0.5) * invOut;
-    float2 invTex = float2(1.0 / max(1.0, float(gSrcTexW)), 1.0 / max(1.0, float(gSrcTexH)));
-    float2 minUv = 0.5 * invTex;
-    float2 maxUv = max(minUv, (float2(float(gRenderW), float(gRenderH)) - 0.5) * invTex);
-    float4 center = SampleClampedBilinear(uv, invTex, minUv, maxUv);
-    if (gEnableSharpening != 0u && gSharpness > 0.001) {
-        float2 texel = float2(1.0 / max(1.0, float(gRenderW)), 1.0 / max(1.0, float(gRenderH)));
-        float4 n = SampleClampedBilinear(uv + float2(0.0, -texel.y), invTex, minUv, maxUv);
-        float4 s = SampleClampedBilinear(uv + float2(0.0,  texel.y), invTex, minUv, maxUv);
-        float4 w = SampleClampedBilinear(uv + float2(-texel.x, 0.0), invTex, minUv, maxUv);
-        float4 e = SampleClampedBilinear(uv + float2( texel.x, 0.0), invTex, minUv, maxUv);
-        float4 blur = 0.25 * (n + s + w + e);
-        float4 mn = min(center, min(min(n, s), min(w, e)));
-        float4 mx = max(center, max(max(n, s), max(w, e)));
-        float4 sharpened = center + (center - blur) * (gSharpness * 0.65);
-        center = clamp(sharpened, mn, mx);
-    }
-    center = float4(
-        (isnan(center.r) || isinf(center.r)) ? 0.0 : max(center.r, 0.0),
-        (isnan(center.g) || isinf(center.g)) ? 0.0 : max(center.g, 0.0),
-        (isnan(center.b) || isinf(center.b)) ? 0.0 : max(center.b, 0.0),
-        (isnan(center.a) || isinf(center.a)) ? 1.0 : saturate(center.a));
-    gOutput[tid.xy] = center;
-}
-)";
-
-constexpr const char kInputUnpackHlsl[] = R"(
-cbuffer Params : register(b0)
-{
-    uint gWidth;
-    uint gHeight;
-};
-#if defined(PACKED_HDR)
-Texture2D<uint> gInput : register(t0);
-RWTexture2D<float4> gOutput : register(u0);
-#else
-Texture2D<float> gInput : register(t0);
-RWTexture2D<float> gOutput : register(u0);
-#endif
-
-[numthreads(8, 8, 1)]
-void CSMain(uint3 tid : SV_DispatchThreadID)
-{
-    if (tid.x >= gWidth || tid.y >= gHeight)
-        return;
-#if defined(PACKED_HDR)
-    const uint packed = gInput.Load(int3(tid.xy, 0));
-    const uint3 mantissa = (packed.xxx >> uint3(0, 9, 18)) & 511u;
-    const float scale = exp2(float(packed >> 27) - 24.0);
-    gOutput[tid.xy] = float4(float3(mantissa) * scale, 1.0);
-#else
-    gOutput[tid.xy] = gInput.Load(int3(tid.xy, 0));
-#endif
-}
-)";
-
-ComPtr<ID3DBlob> CompileFfxComputeShader(const char* source, size_t bytes, const char* name,
-                                          const D3D_SHADER_MACRO* defines = nullptr) noexcept
-{
-    const auto& procs = GetSystemD3DProcs();
-    ComPtr<ID3DBlob> code;
-    if (SUCCEEDED(procs.status) && procs.compile) {
-        (void)procs.compile(source, bytes, name, defines, nullptr, "CSMain", "cs_5_0",
-                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &code, nullptr);
-    }
-    return code;
-}
-
-ID3DBlob* GetInputUnpackShader(bool packedHdr) noexcept
-{
-    if (packedHdr) {
-        static constexpr D3D_SHADER_MACRO defines[] = {{"PACKED_HDR", "1"}, {nullptr, nullptr}};
-        static const auto shader = CompileFfxComputeShader(
-            kInputUnpackHlsl, sizeof(kInputUnpackHlsl) - 1u, "ffx_xbox_packed_hdr_unpack.hlsl", defines);
-        return shader.Get();
-    }
-    static const auto shader = CompileFfxComputeShader(
-        kInputUnpackHlsl, sizeof(kInputUnpackHlsl) - 1u, "ffx_xbox_depth_unpack.hlsl");
-    return shader.Get();
+    return packedHdr
+        ? D3D12_SHADER_BYTECODE{kFfxHdrUnpackDxbc, sizeof(kFfxHdrUnpackDxbc)}
+        : D3D12_SHADER_BYTECODE{kFfxDepthUnpackDxbc, sizeof(kFfxDepthUnpackDxbc)};
 }
 
 bool NeedsPackedHdrUnpack(DXGI_FORMAT storage, uint32_t formatHint) noexcept
@@ -1875,8 +1816,8 @@ struct ShimUpscaleContext final : IUnknown {
     bool EnsureComputeRootLocked() noexcept
     {
         if (computeRootSig) return true;
-        const auto& procs = GetSystemD3DProcs();
-        if (!nativeDevice || FAILED(procs.status) || !procs.serializeRootSig) return false;
+        const auto serialize = GetRootSignatureSerializer();
+        if (!nativeDevice || !serialize) return false;
 
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -1918,7 +1859,7 @@ struct ShimUpscaleContext final : IUnknown {
         rsDesc.pStaticSamplers = &linearSampler;
         ComPtr<ID3DBlob> sigBlob;
         ComPtr<ID3DBlob> errBlob;
-        if (FAILED(procs.serializeRootSig(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob)) || !sigBlob) {
+        if (FAILED(serialize(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob)) || !sigBlob) {
             return false;
         }
         if (FAILED(nativeDevice->CreateRootSignature(
@@ -1931,13 +1872,13 @@ struct ShimUpscaleContext final : IUnknown {
         return true;
     }
 
-    bool EnsureComputePipelineLocked(ComPtr<ID3D12PipelineState>& pso, ID3DBlob* shader) noexcept
+    bool EnsureComputePipelineLocked(ComPtr<ID3D12PipelineState>& pso, D3D12_SHADER_BYTECODE shader) noexcept
     {
         if (pso) return true;
-        if (!shader || !EnsureComputeRootLocked()) return false;
+        if (!EnsureComputeRootLocked()) return false;
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = computeRootSig.Get();
-        desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+        desc.CS = shader;
         return SUCCEEDED(nativeDevice->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
     }
 
@@ -2060,9 +2001,8 @@ struct ShimUpscaleContext final : IUnknown {
         float sharpness,
         bool emitTrailingUavBarrier) noexcept
     {
-        static const auto shader = CompileFfxComputeShader(
-            kFallbackUpscaleHlsl, sizeof(kFallbackUpscaleHlsl) - 1u, "ffx_xbox_fallback.hlsl");
-        if (!cmdList || !srcColor || !dstUavTarget || !EnsureComputePipelineLocked(fallbackPso, shader.Get())) {
+        constexpr D3D12_SHADER_BYTECODE shader{kFfxFallbackUpscaleDxbc, sizeof(kFfxFallbackUpscaleDxbc)};
+        if (!cmdList || !srcColor || !dstUavTarget || !EnsureComputePipelineLocked(fallbackPso, shader)) {
             return E_NOTIMPL;
         }
 
@@ -2650,6 +2590,11 @@ ffxReturnCode_t ShimFfxQueryImpl(
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
 
+    // These descriptors only carry arithmetic inputs, independent of the
+    // live PC context, module loading, and recording retirement.
+    const ffxReturnCode_t arithmetic = QueryUpscaleArithmetic(desc);
+    if (arithmetic != FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE) return arithmetic;
+
     const PcFfxRuntime* rt = ctx ? ctx->runtime : GetPcFfxRuntime();
     ffxContext* pcCtxPtr = (ctx && !ctx->fallbackMode && ctx->pcContext != nullptr) ? &ctx->pcContext : nullptr;
     auto forwardQuery = [ctx, rt, pcCtxPtr](ffxQueryDescHeader* hdr) noexcept -> ffxReturnCode_t {
@@ -2789,83 +2734,6 @@ ffxReturnCode_t ShimFfxQueryImpl(
         return FFX_API_RETURN_OK;
     }
 
-    case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE: {
-        auto* q = reinterpret_cast<ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode*>(desc);
-        if (!q->pOutUpscaleRatio) {
-            return FFX_API_RETURN_ERROR_PARAMETER;
-        }
-        if (rt && rt->IsReady()) {
-            ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode pcQ = *q;
-            pcQ.header.pNext = nullptr;
-            if (forwardQuery(&pcQ.header) == FFX_API_RETURN_OK) {
-                return FFX_API_RETURN_OK;
-            }
-        }
-        const float ratio = FallbackRatioFromQualityMode(q->qualityMode);
-        if (ratio <= 0.0f) {
-            return FFX_API_RETURN_ERROR_PARAMETER;
-        }
-        *q->pOutUpscaleRatio = ratio;
-        return FFX_API_RETURN_OK;
-    }
-
-    case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE: {
-        auto* q = reinterpret_cast<ffxQueryDescUpscaleGetRenderResolutionFromQualityMode*>(desc);
-        if (!q->pOutRenderWidth || !q->pOutRenderHeight) {
-            return FFX_API_RETURN_ERROR_PARAMETER;
-        }
-        if (rt && rt->IsReady()) {
-            ffxQueryDescUpscaleGetRenderResolutionFromQualityMode pcQ = *q;
-            pcQ.header.pNext = nullptr;
-            if (forwardQuery(&pcQ.header) == FFX_API_RETURN_OK) {
-                return FFX_API_RETURN_OK;
-            }
-        }
-        const float ratio = FallbackRatioFromQualityMode(q->qualityMode);
-        if (ratio <= 0.0f) {
-            return FFX_API_RETURN_ERROR_PARAMETER;
-        }
-        *q->pOutRenderWidth = static_cast<uint32_t>(static_cast<float>(q->displayWidth) / ratio);
-        *q->pOutRenderHeight = static_cast<uint32_t>(static_cast<float>(q->displayHeight) / ratio);
-        return FFX_API_RETURN_OK;
-    }
-
-    case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT: {
-        auto* q = reinterpret_cast<ffxQueryDescUpscaleGetJitterPhaseCount*>(desc);
-        if (!q->pOutPhaseCount || q->renderWidth == 0u || q->displayWidth == 0u) {
-            return FFX_API_RETURN_ERROR_PARAMETER;
-        }
-        if (rt && rt->IsReady()) {
-            ffxQueryDescUpscaleGetJitterPhaseCount pcQ = *q;
-            pcQ.header.pNext = nullptr;
-            if (forwardQuery(&pcQ.header) == FFX_API_RETURN_OK) {
-                return FFX_API_RETURN_OK;
-            }
-        }
-        const float ratio = static_cast<float>(q->displayWidth) / static_cast<float>(q->renderWidth);
-        *q->pOutPhaseCount = static_cast<int32_t>(std::ceil(8.0f * ratio * ratio));
-        return FFX_API_RETURN_OK;
-    }
-
-    case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET: {
-        auto* q = reinterpret_cast<ffxQueryDescUpscaleGetJitterOffset*>(desc);
-        if (!q->pOutX || !q->pOutY || q->phaseCount <= 0) {
-            return FFX_API_RETURN_ERROR_PARAMETER;
-        }
-        if (rt && rt->IsReady()) {
-            ffxQueryDescUpscaleGetJitterOffset pcQ = *q;
-            pcQ.header.pNext = nullptr;
-            if (forwardQuery(&pcQ.header) == FFX_API_RETURN_OK) {
-                return FFX_API_RETURN_OK;
-            }
-        }
-        const int32_t modIdx = ((q->index % q->phaseCount) + q->phaseCount) % q->phaseCount;
-        const int32_t sampleIdx = modIdx + 1;
-        *q->pOutX = HaltonSequence(sampleIdx, 2) - 0.5f;
-        *q->pOutY = HaltonSequence(sampleIdx, 3) - 0.5f;
-        return FFX_API_RETURN_OK;
-    }
-
     case FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE: {
         auto* q = reinterpret_cast<ffxQueryDescUpscaleGetGPUMemoryUsage*>(desc);
         if (!q->gpuMemoryUsageUpscaler) {
@@ -2961,27 +2829,23 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
         return FFX_API_RETURN_NO_PROVIDER;
     }
 
-    ComPtr<ID3D12GraphicsCommandList> nativeCmdList;
-    bool wrappedCmd = false;
-    if (!pc_compat::UnwrapScarlettNativeCommandList(src->commandList, nativeCmdList, &wrappedCmd) || !nativeCmdList) {
+    ScarlettExternalPassBindings pass;
+    if (!TryQueryScarlettExternalPassContext(src->commandList, pass)) {
         g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
         RecordTelemetryError(FFX_API_RETURN_ERROR_PARAMETER, "reactive_unwrap_cmd");
         FlushAfterDispatch(true);
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
+    const bool wrappedCmd = pass.context != nullptr;
     if (wrappedCmd) {
         g_telemetry.unwrappedCmdLists.fetch_add(1u, std::memory_order_relaxed);
     }
 
-    ComPtr<pc_compat::IScarlettExternalPassNotifier> notifier;
-    ComPtr<pc_compat::IScarlettExternalPassResourceScope> resourceScope;
-    ComPtr<IScarlettExternalRecordingLifetime> recordingLifetime;
-    if (wrappedCmd) {
-        pc_compat::QueryScarlettExternalPassNotifier(src->commandList, notifier);
-        pc_compat::QueryScarlettExternalPassResourceScope(src->commandList, resourceScope);
-        pc_compat::QueryScarlettExternalRecordingLifetime(src->commandList, recordingLifetime);
-    }
-    pc_compat::ScopedExternalNativeComputePass passScope(notifier.Get());
+    const auto& nativeCmdList = pass.native;
+    auto* const notifier = pass.notifier;
+    auto* const resourceScope = pass.resourceScope;
+    auto* const recordingLifetime = pass.recordingLifetime;
+    pc_compat::ScopedExternalNativeComputePass passScope(notifier);
     const bool forceCommon = (notifier && notifier->UsesCommonRestingResourceState() != FALSE);
 
     ComPtr<ID3D12Resource> nativeOpaque;
@@ -3024,7 +2888,7 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
     const uint64_t probeStartTicks = ctx->passProbeEnabled ? QueryQpcNow() : 0ull;
     {
         std::lock_guard<std::mutex> ctxLock(ctx->mutex);
-        if (FAILED(ctx->RetainForPcDispatch(wrappedCmd, recordingLifetime.Get()))) {
+        if (FAILED(ctx->RetainForPcDispatch(wrappedCmd, recordingLifetime))) {
             g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
             RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "reactive_context_lease");
             FlushAfterDispatch(true);
@@ -3033,11 +2897,11 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
         auto& opaqueScratch = ctx->packedColorInputs[0];
         const bool shareScratch = unpackOpaque && nativeOpaque.Get() == nativePre.Get();
         auto& preScratch = ctx->packedColorInputs[unpackOpaque && !shareScratch ? 1u : 0u];
-        if ((unpackOpaque && FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime.Get(),
-                 resourceScope.Get(), nativeOpaque.Get(), opaqueDesc, FfxStateToD3D12State(opaqueState),
+        if ((unpackOpaque && FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime,
+                 resourceScope, nativeOpaque.Get(), opaqueDesc, FfxStateToD3D12State(opaqueState),
                  true, opaqueScratch))) ||
-            (unpackPre && !shareScratch && FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime.Get(),
-                 resourceScope.Get(), nativePre.Get(), preDesc, FfxStateToD3D12State(preState),
+            (unpackPre && !shareScratch && FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime,
+                 resourceScope, nativePre.Get(), preDesc, FfxStateToD3D12State(preState),
                  true, preScratch)))) {
             g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
             RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "reactive_packed_hdr_unpack");
@@ -3195,28 +3059,24 @@ ffxReturnCode_t ShimFfxDispatch(
 
     const auto* src = reinterpret_cast<const ffxDispatchDescUpscale*>(desc);
 
-    ComPtr<ID3D12GraphicsCommandList> nativeCmdList;
-    bool wrappedCmd = false;
-    if (!pc_compat::UnwrapScarlettNativeCommandList(src->commandList, nativeCmdList, &wrappedCmd) || !nativeCmdList) {
+    ScarlettExternalPassBindings pass;
+    if (!TryQueryScarlettExternalPassContext(src->commandList, pass)) {
         TracePrintf("[pc_compat][ffx_xbox] ffxDispatch failed to unwrap commandList=%p\n", src->commandList);
         g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
         RecordTelemetryError(FFX_API_RETURN_ERROR_PARAMETER, "dispatch_unwrap_cmd");
         FlushAfterDispatch(true);
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
+    const bool wrappedCmd = pass.context != nullptr;
     if (wrappedCmd) {
         g_telemetry.unwrappedCmdLists.fetch_add(1u, std::memory_order_relaxed);
     }
 
-    ComPtr<pc_compat::IScarlettExternalPassNotifier> notifier;
-    ComPtr<pc_compat::IScarlettExternalPassResourceScope> resourceScope;
-    ComPtr<IScarlettExternalRecordingLifetime> recordingLifetime;
-    if (wrappedCmd) {
-        pc_compat::QueryScarlettExternalPassNotifier(src->commandList, notifier);
-        pc_compat::QueryScarlettExternalPassResourceScope(src->commandList, resourceScope);
-        pc_compat::QueryScarlettExternalRecordingLifetime(src->commandList, recordingLifetime);
-    }
-    pc_compat::ScopedExternalNativeComputePass passScope(notifier.Get());
+    const auto& nativeCmdList = pass.native;
+    auto* const notifier = pass.notifier;
+    auto* const resourceScope = pass.resourceScope;
+    auto* const recordingLifetime = pass.recordingLifetime;
+    pc_compat::ScopedExternalNativeComputePass passScope(notifier);
     const bool forceCommon = (notifier && notifier->UsesCommonRestingResourceState() != FALSE);
 
     auto unwrapOpt = [](const FfxApiResource& r, ComPtr<ID3D12Resource>& out) noexcept {
@@ -3372,8 +3232,8 @@ ffxReturnCode_t ShimFfxDispatch(
         if (unpackColor) {
             auto& converted = ctx->packedColorInputs[0];
             if ((wrappedCmd && !recordingLifetime) ||
-                FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime.Get(),
-                    resourceScope.Get(), nativeColor.Get(), colorDesc, FfxStateToD3D12State(colorFfxState),
+                FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime,
+                    resourceScope, nativeColor.Get(), colorDesc, FfxStateToD3D12State(colorFfxState),
                     true, converted))) {
                 g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
                 RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "dispatch_packed_hdr_unpack");
@@ -3528,15 +3388,15 @@ ffxReturnCode_t ShimFfxDispatch(
                 }
                 bool usingHostScope = false;
                 const HRESULT retainHr = ctx->RetainForPcDispatch(
-                    wrappedCmd, recordingLifetime.Get(), usingScratchOutput ? uavTarget : nullptr);
+                    wrappedCmd, recordingLifetime, usingScratchOutput ? uavTarget : nullptr);
                 if (FAILED(retainHr)) {
                     g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
                     RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "dispatch_pc_sdk_context_lease");
                     FlushAfterDispatch(true);
                     return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
                 }
-                if (unpackDepth && FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime.Get(),
-                        resourceScope.Get(), nativeDepth.Get(), depthDesc, FfxStateToD3D12State(depthFfxState),
+                if (unpackDepth && FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime,
+                        resourceScope, nativeDepth.Get(), depthDesc, FfxStateToD3D12State(depthFfxState),
                         false, ctx->depthInput))) {
                     g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
                     RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "dispatch_pc_sdk_depth_unpack");
@@ -3834,7 +3694,7 @@ ffxReturnCode_t ShimFfxDispatch(
                     !fbHostScoped && !usingScratchOutput && (uavRest == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 fbHr = ctx->RecordFallbackUpscaleLocked(
                     nativeCmdList.Get(),
-                    recordingLifetime.Get(),
+                    recordingLifetime,
                     dispatchColor,
                     *colorDispatchDesc,
                     ResolveSrvCompatibleFormat(colorDispatchDesc->Format),

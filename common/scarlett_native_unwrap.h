@@ -33,6 +33,8 @@ namespace pc_compat {
 //       strictly from d3d12_xs's true per-resource host state (C03).
 //   - QueryInterface(kScarlettExternalRecordingLifetimeIid, out):
 //       Returns AddRef'd IScarlettExternalRecordingLifetime* in *out.
+//   - QueryInterface(kScarlettExternalPassContextIid, out):
+//       Returns an AddRef'd context for accessing all four interfaces together.
 
 // {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F01}
 inline constexpr GUID kScarlettNativeDeviceUnwrapIid = {
@@ -68,6 +70,12 @@ inline constexpr GUID kScarlettExternalPassResourceScopeIid = {
 inline constexpr GUID kScarlettExternalRecordingLifetimeIid = {
     0x7E3B9A14u, 0x2C81u, 0x4D5Au,
     {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x06u},
+};
+
+// {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F07}
+inline constexpr GUID kScarlettExternalPassContextIid = {
+    0x7E3B9A14u, 0x2C81u, 0x4D5Au,
+    {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x07u},
 };
 
 // Optional notification interface queried from ScarlettCommandList via
@@ -124,6 +132,58 @@ struct __declspec(novtable) IScarlettExternalPassResourceScope : public IUnknown
 struct __declspec(novtable) IScarlettExternalRecordingLifetime : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE RetainExternalRecordingObject(IUnknown* object) noexcept = 0;
 };
+
+struct ExternalPassCommandListView {
+    ID3D12GraphicsCommandList* native = nullptr;
+    IScarlettExternalPassNotifier* notifier = nullptr;
+    IScarlettExternalPassResourceScope* resourceScope = nullptr;
+    IScarlettExternalRecordingLifetime* recordingLifetime = nullptr;
+};
+
+struct __declspec(novtable) IScarlettExternalPassContext : public IUnknown {
+    // Transfers one reference to the native list. The other interfaces borrow
+    // the context's reference to the wrapper; keep the context through the pass.
+    virtual HRESULT STDMETHODCALLTYPE AcquirePassView(ExternalPassCommandListView* out) noexcept = 0;
+};
+
+struct ScarlettExternalPassBindings {
+    Microsoft::WRL::ComPtr<IScarlettExternalPassContext> context;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> native;
+    IScarlettExternalPassNotifier* notifier = nullptr;
+    IScarlettExternalPassResourceScope* resourceScope = nullptr;
+    IScarlettExternalRecordingLifetime* recordingLifetime = nullptr;
+};
+
+inline bool TryQueryScarlettExternalPassContext(
+    void* commandList, ScarlettExternalPassBindings& out) noexcept
+{
+    out = {};
+    if (!commandList) return false;
+    auto* unknown = static_cast<IUnknown*>(commandList);
+    void* raw = nullptr;
+    const HRESULT hr = unknown->QueryInterface(kScarlettExternalPassContextIid, &raw);
+    if (SUCCEEDED(hr)) {
+        if (!raw) return false;
+        out.context.Attach(static_cast<IScarlettExternalPassContext*>(raw));
+        ExternalPassCommandListView view{};
+        if (FAILED(out.context->AcquirePassView(&view))) return false;
+        out.native.Attach(view.native);
+        out.notifier = view.notifier;
+        out.resourceScope = view.resourceScope;
+        out.recordingLifetime = view.recordingLifetime;
+        return out.native && out.notifier && out.recordingLifetime;
+    }
+    if (hr != E_NOINTERFACE) return false;
+
+    // A raw desktop list has no pass interfaces. An older wrapped list must
+    // not silently enter the desktop path and lose its recording ownership.
+    const HRESULT notifierHr = unknown->QueryInterface(kScarlettExternalPassNotifierIid, &raw);
+    if (SUCCEEDED(notifierHr) && raw) {
+        static_cast<IScarlettExternalPassNotifier*>(raw)->Release();
+    }
+    return notifierHr == E_NOINTERFACE &&
+        SUCCEEDED(unknown->QueryInterface(IID_PPV_ARGS(out.native.GetAddressOf()))) && out.native;
+}
 
 // Optional d3d12_xs export. The allocation tag lives with the native resource.
 using PfnBoxPcXsTagUpscalerResourceV1 = HRESULT(WINAPI*)(ID3D12Device*, ID3D12Resource*) noexcept;

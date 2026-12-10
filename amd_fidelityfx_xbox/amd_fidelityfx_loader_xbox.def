@@ -8,7 +8,5 @@ EXPORTS
     PcCompatFfxQueryStatus @6
     PcCompatFfxApplyControl @7
     PcCompatFfxQueryResolutionScale @8
-    PcCompatFfxSetResolutionScale @9
-    PcCompatFfxSetQualityPresetLive @10
     PcCompatFfxRegisterTitleHooks @11
 

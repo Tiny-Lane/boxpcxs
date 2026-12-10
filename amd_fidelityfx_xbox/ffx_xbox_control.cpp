@@ -315,29 +315,6 @@ int __cdecl PcCompatFfxQueryResolutionScale(pc_compat::ffx_xbox::PcCompatFfxReso
     return pc_compat::ffx_xbox::QueryGameResolutionScaleState(*outState) ? 1 : 0;
 }
 
-int __cdecl PcCompatFfxSetResolutionScale(
-    float renderScale,
-    int persistConfig,
-    pc_compat::ffx_xbox::PcCompatFfxResolutionState* outState)
-{
-    return pc_compat::ffx_xbox::ApplyGameResolutionScaleLive(
-        renderScale, persistConfig != 0, outState) ? 1 : 0;
-}
-
-int __cdecl PcCompatFfxSetQualityPresetLive(
-    uint32_t qualityPreset,
-    int persistConfig,
-    pc_compat::ffx_xbox::PcCompatFfxResolutionState* outState)
-{
-    if (qualityPreset > static_cast<uint32_t>(pc_compat::ffx_xbox::FsrQualityPreset::UltraPerformance)) {
-        return 0;
-    }
-    return pc_compat::ffx_xbox::ApplyGameQualityPresetLive(
-        static_cast<pc_compat::ffx_xbox::FsrQualityPreset>(qualityPreset),
-        persistConfig != 0,
-        outState) ? 1 : 0;
-}
-
 int __cdecl PcCompatFfxRegisterTitleHooks(const BoxPcXsFfxTitleHooksV1* hooks)
 {
     return pc_compat::ffx_xbox::RegisterFfxTitleHooks(hooks) ? 1 : 0;
