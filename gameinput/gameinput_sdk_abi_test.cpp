@@ -181,9 +181,13 @@ static int TestGameInputSdkAbi(bool virtualOnly)
     GameInputCallbackToken token = 99;
     CHECK(input->RegisterGuideButtonCallback(device, nullptr, Guide, &token) == E_NOTIMPL);
     CHECK(token == 0);
-    token = 99;
-    CHECK(input->RegisterReadingCallback(device, GameInputKindGamepad, 0.0f, nullptr, Reading, &token) == E_NOTIMPL);
-    CHECK(token == 0);
+    if (virtualOnly) {
+        token = 99;
+        CHECK(input->RegisterReadingCallback(device, GameInputKindGamepad, 0.0f, nullptr, Reading, &token) == S_OK);
+        CHECK(token != GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE && token != GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE);
+        CHECK(input->UnregisterCallback(token, 0));
+        CHECK(!input->UnregisterCallback(token, 0));
+    }
     std::fprintf(stderr, "GameInput SDK: release\n");
     input->Release();
     CHECK(canUnload() == S_FALSE);

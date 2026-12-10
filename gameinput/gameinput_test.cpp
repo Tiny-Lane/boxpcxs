@@ -479,6 +479,114 @@ void TestCurrentReadingCacheAndHoldTransition() {
     SetMenuPrewarmHoldHookForTest(nullptr);
 }
 
+struct ReadingNotification {
+    IGameInput* input = nullptr;
+    HANDLE arrived = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE allowReturn = nullptr;
+    std::atomic<unsigned> calls{0};
+    IGameInputReading* retained = nullptr;
+    bool stopFromCallback = false;
+    bool unregisteredFromCallback = false;
+    bool overrun = false;
+
+    ~ReadingNotification() {
+        if (retained) retained->Release();
+        if (arrived) CloseHandle(arrived);
+        if (allowReturn) CloseHandle(allowReturn);
+    }
+};
+
+void CALLBACK OnVirtualReading(GameInputCallbackToken, void* context, IGameInputReading* reading, bool overrun) {
+    auto& notice = *static_cast<ReadingNotification*>(context);
+    if (notice.calls.fetch_add(1) == 0) {
+        reading->AddRef();
+        notice.retained = reading;
+        notice.overrun = overrun;
+        if (notice.stopFromCallback) {
+            notice.input->StopCallback(GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE);
+            notice.unregisteredFromCallback =
+                notice.input->UnregisterCallback(GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE, 0);
+        }
+        SetEvent(notice.arrived);
+        if (notice.allowReturn) WaitForSingleObject(notice.allowReturn, 2000);
+    } else {
+        SetEvent(notice.arrived);
+    }
+}
+
+void TestVirtualReadingCallbacks() {
+    using namespace pc_compat_gameinput;
+    ReadingNotification specific;
+    ReadingNotification global;
+    ReadingNotification keyboard;
+    global.allowReturn = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!specific.arrived || !global.arrived || !global.allowReturn || !keyboard.arrived) {
+        EXPECT_TRUE(false);
+        return;
+    }
+
+    // Exercise COM shutdown before destroying any callback context.
+    const auto release = [](IGameInput* input) { input->Release(); };
+    const std::unique_ptr<IGameInput, decltype(release)> input(new GameInputProxy(nullptr), release);
+    specific.input = input.get();
+    specific.stopFromCallback = true;
+    SetMenuPrewarmHoldHookForTest(&MockMenuHoldHook);
+    IGameInputReading* initial = nullptr;
+    EXPECT_EQ(input->GetCurrentReading(GameInputKindGamepad, nullptr, &initial), S_OK);
+    if (!initial) {
+        SetMenuPrewarmHoldHookForTest(nullptr);
+        return;
+    }
+    IGameInputDevice* device = nullptr;
+    initial->GetDevice(&device);
+    const uint64_t initialSequence = initial->GetSequenceNumber(GameInputKindGamepad);
+    initial->Release();
+
+    GameInputCallbackToken specificToken = 0;
+    GameInputCallbackToken globalToken = 0;
+    GameInputCallbackToken keyboardToken = 0;
+    EXPECT_EQ(input->RegisterReadingCallback(device, GameInputKindGamepad, 1.0f,
+        &specific, OnVirtualReading, &specificToken), S_OK);
+    EXPECT_EQ(input->RegisterReadingCallback(nullptr, GameInputKindGamepad, 0.0f,
+        &global, OnVirtualReading, &globalToken), S_OK);
+    EXPECT_EQ(input->RegisterReadingCallback(nullptr, GameInputKindKeyboard, 0.0f,
+        &keyboard, OnVirtualReading, &keyboardToken), S_OK);
+    EXPECT_TRUE(specificToken != 0 && globalToken != 0 && keyboardToken != 0 &&
+        specificToken != globalToken && globalToken != keyboardToken && keyboardToken != specificToken);
+    EXPECT_EQ(WaitForSingleObject(global.arrived, 32), WAIT_TIMEOUT);
+
+    // The sampler must deliver this event without a title polling call.
+    g_mockMenuHoldActive.store(true, std::memory_order_release);
+    EXPECT_EQ(WaitForSingleObject(specific.arrived, 2000), WAIT_OBJECT_0);
+    EXPECT_EQ(WaitForSingleObject(global.arrived, 2000), WAIT_OBJECT_0);
+    EXPECT_TRUE(!input->UnregisterCallback(globalToken, 0));
+    SetEvent(global.allowReturn);
+    ResetEvent(specific.arrived);
+    ResetEvent(global.arrived);
+    g_mockMenuHoldActive.store(false, std::memory_order_release);
+    IGameInputReading* resumed = nullptr;
+    EXPECT_EQ(input->GetCurrentReading(GameInputKindGamepad, device, &resumed), S_OK);
+    if (resumed) resumed->Release();
+    EXPECT_EQ(WaitForSingleObject(specific.arrived, 32), WAIT_TIMEOUT);
+    EXPECT_EQ(WaitForSingleObject(global.arrived, 0), WAIT_TIMEOUT);
+    EXPECT_TRUE(input->UnregisterCallback(globalToken, UINT64_MAX));
+    EXPECT_TRUE(input->UnregisterCallback(specificToken, UINT64_MAX));
+    EXPECT_TRUE(input->UnregisterCallback(keyboardToken, UINT64_MAX));
+    EXPECT_TRUE(!input->UnregisterCallback(globalToken, 0));
+    EXPECT_EQ(specific.calls.load(), 1u);
+    EXPECT_EQ(global.calls.load(), 1u);
+    EXPECT_EQ(keyboard.calls.load(), 0u);
+    EXPECT_TRUE(!specific.unregisteredFromCallback && !specific.overrun && !global.overrun);
+    if (specific.retained) {
+        GameInputGamepadState releaseState{};
+        EXPECT_TRUE(specific.retained->GetGamepadState(&releaseState));
+        EXPECT_EQ(releaseState.buttons, GameInputGamepadNone);
+        EXPECT_TRUE(specific.retained->GetSequenceNumber(GameInputKindGamepad) > initialSequence);
+    }
+    if (device) device->Release();
+    SetMenuPrewarmHoldHookForTest(nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -499,11 +607,15 @@ int main() {
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_DISABLE", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY", L"1");
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_SCRIPT", L"0:A:60000");
+    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_XINPUT", L"0");
+    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_KB", L"0");
+    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_MOUSE", L"0");
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_SCRIPT_FILE", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_LIVE_FILE", nullptr);
     TestMenuPrewarmHoldGateAndScriptClock();
     TestXInputDisconnectBackoff();
     TestCurrentReadingCacheAndHoldTransition();
+    TestVirtualReadingCallbacks();
 
     if (g_failures == 0) {
         std::printf("[PASS] gameinput_test: all assertions passed.\n");
