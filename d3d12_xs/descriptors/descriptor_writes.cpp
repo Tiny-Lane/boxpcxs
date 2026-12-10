@@ -93,31 +93,32 @@ bool TryBuildNeutralLazyTexSrvDesc(
 
 } // namespace
 
+bool ScarlettDescriptorBridge::IsPlacedGpuAliasSrvCandidate(const ScarlettResource& resource) noexcept
+{
+    const auto& desc = resource.ScarlettDesc();
+    constexpr auto kGpuWriteFlags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    return resource.TitleAddress() != 0ull &&
+        desc.Dimension != D3D12_RESOURCE_DIMENSION_UNKNOWN &&
+        desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        desc.SampleDesc.Count == 1u && (desc.Flags & kGpuWriteFlags) == 0;
+}
+
 bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
     ScarlettResource* sr,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
     ComPtr<ScarlettResource>& outProxy,
     ComPtr<ID3D12Resource>& outNative,
     bool* outHasCoLocatedTexture,
-    DXGI_FORMAT* outTargetFormat) const noexcept
+    DXGI_FORMAT* outCrossFormatTwinFormat) const noexcept
 {
     outProxy.Reset();
     outNative.Reset();
     if (outHasCoLocatedTexture) *outHasCoLocatedTexture = false;
-    if (outTargetFormat) *outTargetFormat = DXGI_FORMAT_UNKNOWN;
-    if (!sr) return false;
+    if (outCrossFormatTwinFormat) *outCrossFormatTwinFormat = DXGI_FORMAT_UNKNOWN;
+    if (!sr || !IsPlacedGpuAliasSrvCandidate(*sr)) return false;
     const UINT64 titleAddr = sr->TitleAddress();
-    if (titleAddr == 0ull) return false;
     const D3D12_RESOURCE_DESC& sDesc = sr->ScarlettDesc();
-    constexpr D3D12_RESOURCE_FLAGS kRtDsUavFlags =
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (sDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-        sDesc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
-        sDesc.SampleDesc.Count > 1u || (sDesc.Flags & kRtDsUavFlags) != 0) {
-        return false;
-    }
     const auto* const reg = resourceRegistry_.get();
     if (!reg) return false;
     ID3D12Resource* const selfNative = sr->NativeResourceIfMaterialized();
@@ -173,8 +174,18 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
         hdrMode == view_reconcile_detail::PackedHdrSrvMode::BitCopy ||
         (hdrMode == view_reconcile_detail::PackedHdrSrvMode::Default &&
          srv_backing::ReconcileTextureSrvFormat(target.desc.Format, desiredFmt) == desiredFmt);
-    if (!compatible) return false;
-    if (outTargetFormat) *outTargetFormat = target.desc.Format;
+    if (!compatible) {
+        // Generic bit copies are confined to known GPU alias-pool views. The
+        // lazy materializer can retain the typed twin and sync it before use.
+        if (!outCrossFormatTwinFormat || !sr->IsAliasedPoolCandidate() ||
+            hdrMode != view_reconcile_detail::PackedHdrSrvMode::Default ||
+            (target.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
+            !srv_backing::NeedsCrossFormatGpuAliasTwin(target.desc.Format, desiredFmt,
+                target.scarlettDesc.Format, target.desc.SampleDesc.Count, /*isGpuWrittenTarget=*/true)) {
+            return false;
+        }
+        *outCrossFormatTwinFormat = desiredFmt;
+    }
     outProxy = target.proxy ? ScarlettResource::AcquireFromResource(target.proxy.Get()) : nullptr;
     outNative = std::move(target.native);
     return true;
@@ -231,6 +242,19 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
         }
     }
     const D3D12_SHADER_RESOURCE_VIEW_DESC* const rawDesc = desc;
+    if (sr && sr->IsAliasedPoolCandidate() && IsPlacedGpuAliasSrvCandidate(*sr) &&
+        cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
+        const bool publishesToken = [&] {
+            BridgeSharedLockGuard lock(*this);
+            const auto span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1u);
+            return span.heap ? span.heap->mirrorXboxCpu_ : IsLooseWritableMirrorDestLocked(dest.ptr);
+        }();
+        if (publishesToken) {
+            // Keep the authored resource in the token. A producer may be
+            // registered or replaced at this address after view creation.
+            return RecordLazyShaderResourceView(sr, desc, dest);
+        }
+    }
     ComPtr<ScarlettResource> gpuAliasProxy;
     ComPtr<ID3D12Resource> gpuAliasNative;
     D3D12_SHADER_RESOURCE_VIEW_DESC aliasSrvScratch{};

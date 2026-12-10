@@ -234,8 +234,6 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             heap->pendingRawDirtyL0Bits_ = std::make_unique<std::atomic<uint64_t>[]>(pendingL0Words);
             heap->pendingRawDirtyL0WordCount_ = pendingL0Words;
             if (heap->IsShaderVisible()) {
-                heap->bindlessBufDedupKeys_ =
-                    std::make_unique<std::atomic<uint64_t>[]>(Heap::kBindlessBufDedupSlots);
                 heap->deferredTexPendingBits_ = std::make_unique<std::atomic<uint64_t>[]>(metaWords);
                 heap->deferredTexPendingWordCount_ = metaWords;
                 heap->deferredTexPendingL0Bits_ = std::make_unique<std::atomic<uint64_t>[]>(pendingL0Words);

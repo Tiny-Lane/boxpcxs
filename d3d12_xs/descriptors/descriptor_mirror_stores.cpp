@@ -1927,7 +1927,7 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
                     heap.directTitleCbvCount_.fetch_sub(1u, std::memory_order_release);
                     heap.directTitleCbvTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
                 }
-                if (oldIsDirectBufSrv) stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
+                if (oldIsDirectBufSrv) heap.UpdateDirectBufferSrvStripeLocked(index, stripe, false);
                 heap.slotQuickKeys_[index].store(0u, std::memory_order_release);
                 heap.SetDirty(index, false);
                 writeLiveVa(0ull);
@@ -1976,8 +1976,7 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
         heap.directTitleCbvTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
     }
     if (oldIsDirectBufSrv != newIsDirectBufSrv) {
-        if (newIsDirectBufSrv) stripe.bufferSrvCount.fetch_add(1u, std::memory_order_release);
-        else stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
+        heap.UpdateDirectBufferSrvStripeLocked(index, stripe, newIsDirectBufSrv);
     }
     if (newIsDirectBufSrv) {
         const bool sameDirectBufSrv =
@@ -1985,25 +1984,9 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
             oldView->projection == entry->second->projection &&
             std::memcmp(&oldView->srv, &entry->second->srv, sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC)) == 0;
         if (!sameDirectBufSrv && !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(newRes)) {
-            bool shouldEnqueue = true;
-            const uint64_t curFrameKey = heap.lastBindlessBufferRefreshFrame_.load(std::memory_order_acquire);
-            // The frame hash only describes native bytes. Projected views use
-            // the exact per-slot queue and are coalesced after token validation.
-            if (curFrameKey != 0ull && entry->second && !entry->second->projection.token && newRes != nullptr) {
-                if (auto* dedup = heap.bindlessBufDedupKeys_.get()) {
-                    uint64_t h = reinterpret_cast<uintptr_t>(newRes);
-                    h ^= entry->second->srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
-                    h ^= (static_cast<uint64_t>(entry->second->srv.Buffer.NumElements) << 32u) |
-                         static_cast<uint64_t>(entry->second->srv.Buffer.StructureByteStride);
-                    h ^= curFrameKey * 0xBF58476D1CE4E5B9ull;
-                    h = SplitMix64(h);
-                    if (h == 0ull) h = 1ull;
-                    const size_t bucket = static_cast<size_t>(h) & (Heap::kBindlessBufDedupSlots - 1u);
-                    if (dedup[bucket].load(std::memory_order_relaxed) == h) shouldEnqueue = false;
-                    else dedup[bucket].store(h, std::memory_order_relaxed);
-                }
-            }
-            if (shouldEnqueue) heap.EnqueueDirectBufferRefreshSlot(index);
+            // Deduplicate by slot until collection. Only the collector can
+            // compare live source, view format, byte range and projection.
+            heap.EnqueueDirectBufferRefreshSlot(index);
         }
     }
     return oldView;
@@ -2060,7 +2043,9 @@ auto ScarlettDescriptorBridge::ResetNativeViewLocked(Heap& heap, UINT index) con
                     heap.directTitleCbvTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
                 }
             }
-            if (isDirect && removed->isBindlessUmaCandidate) stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
+            if (isDirect && removed->isBindlessUmaCandidate) {
+                heap.UpdateDirectBufferSrvStripeLocked(index, stripe, false);
+            }
             UnindexNativeViewLocked(&heap, index, *removed);
         }
     }
@@ -3633,13 +3618,20 @@ try
             matchedHeap->ClearQueuedDirectBufferSlots();
             matchedHeap->dirtyDirectBufferSlots_.clear();
         }
-        for (UINT s = 0u; s < kNativeViewStripeCount; ++s) {
-            auto& stripe = matchedHeap->viewStripes_[s];
-            if (stripe.bufferSrvCount.load(std::memory_order_acquire) == 0u) continue;
-            std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
-            for (const auto& kv : stripe.views) {
-                if (kv.first >= directSlots || !kv.second) continue;
-                appendView(kv.first, *kv.second);
+        // CPU bytes can change with the same descriptor and topology. Keep
+        // the frame refresh and visit only stripes with live candidates.
+        // Writes after the queue clear above remain queued if a stripe snapshot misses them.
+        for (UINT word = 0u; word < kNativeViewStripeCount / 64u; ++word) {
+            uint64_t stripes = matchedHeap->directBufferSrvStripes_[word].load(std::memory_order_acquire);
+            while (stripes != 0ull) {
+                const UINT stripeIndex = word * 64u + static_cast<UINT>(std::countr_zero(stripes));
+                stripes &= stripes - 1ull;
+                auto& stripe = matchedHeap->viewStripes_[stripeIndex];
+                std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
+                for (const auto& kv : stripe.views) {
+                    if (kv.first >= directSlots || !kv.second) continue;
+                    appendView(kv.first, *kv.second);
+                }
             }
         }
         if (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
@@ -3676,8 +3668,12 @@ try
         if (hasAnyShadow && matchedHeap->HasMetaBit(slot)) {
             anyDirtyMetaShadow = true;
         }
-        auto& stripe = matchedHeap->ViewStripe(slot);
-        if (stripe.bufferSrvCount.load(std::memory_order_acquire) == 0u) continue;
+        const UINT stripeIndex = slot & (kNativeViewStripeCount - 1u);
+        const uint64_t stripeBit = uint64_t{1} << (stripeIndex % 64u);
+        if ((matchedHeap->directBufferSrvStripes_[stripeIndex / 64u].load(std::memory_order_acquire) & stripeBit) == 0ull) {
+            continue;
+        }
+        auto& stripe = matchedHeap->viewStripes_[stripeIndex];
         std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
         const auto it = stripe.views.find(slot);
         if (it != stripe.views.end() && it->second) {

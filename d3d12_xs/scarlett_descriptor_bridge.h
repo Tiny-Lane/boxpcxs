@@ -408,7 +408,7 @@ private:
         std::recursive_mutex mutex;
         std::unordered_map<UINT, std::shared_ptr<const NativeView>> views;
         std::vector<UINT> titleCbvSlots;
-        std::atomic<uint32_t> bufferSrvCount{0u};
+        uint32_t bufferSrvCount = 0u; // Protected by mutex; the heap mask publishes nonempty stripes.
         std::atomic<uint32_t> cbvSnapshotCount{0u};
         std::atomic<uint32_t> titleCbvCount{0u};
     };
@@ -2400,8 +2400,8 @@ public:
         std::atomic<uint64_t>* shaderVisibleDeferredTexNoAccessCounter_ = nullptr;
         mutable std::unique_ptr<PendingStripe[]> pendingRawStripes_;
         mutable std::atomic<uint64_t> lastBindlessBufferRefreshFrame_{0ull};
-        static constexpr size_t kBindlessBufDedupSlots = 32768u;
-        mutable std::unique_ptr<std::atomic<uint64_t>[]> bindlessBufDedupKeys_;
+        static_assert(kNativeViewStripeCount % 64u == 0u);
+        std::array<std::atomic<uint64_t>, kNativeViewStripeCount / 64u> directBufferSrvStripes_{};
         mutable std::mutex dirtyDirectBufferMutex_;
         mutable std::vector<UINT> dirtyDirectBufferSlots_;
         mutable std::vector<uint64_t> dirtyDirectBufferBits_;
@@ -2422,6 +2422,18 @@ public:
         }
 
         void EnqueueDirectBufferRefreshSlot(UINT slot) const noexcept;
+
+        void UpdateDirectBufferSrvStripeLocked(UINT slot, NativeViewStripe& stripe, bool added) noexcept
+        {
+            const UINT stripeIndex = slot & (kNativeViewStripeCount - 1u);
+            const uint64_t bit = uint64_t{1} << (stripeIndex % 64u);
+            auto& mask = directBufferSrvStripes_[stripeIndex / 64u];
+            if (added) {
+                if (++stripe.bufferSrvCount == 1u) mask.fetch_or(bit, std::memory_order_release);
+            } else if (--stripe.bufferSrvCount == 0u) {
+                mask.fetch_and(~bit, std::memory_order_release);
+            }
+        }
     };
 
     // A private SRV decoder must also resolve the Xbox resource reference to a
@@ -3193,13 +3205,15 @@ private:
 
     HRESULT CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc, const HeapOptions& options, Heap& heap);
 
+    static bool IsPlacedGpuAliasSrvCandidate(const ScarlettResource& resource) noexcept;
+
     bool ResolvePlacedGpuAliasTargetForSrv(
         ScarlettResource* sr,
         const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
         ComPtr<ScarlettResource>& outProxy,
         ComPtr<ID3D12Resource>& outNative,
         bool* outHasCoLocatedTexture = nullptr,
-        DXGI_FORMAT* outTargetFormat = nullptr) const noexcept;
+        DXGI_FORMAT* outCrossFormatTwinFormat = nullptr) const noexcept;
 
     static const D3D12_SHADER_RESOURCE_VIEW_DESC* PreservePlacedAliasSrvDesc(
         const D3D12_RESOURCE_DESC& origScarlettDesc,
@@ -3769,12 +3783,6 @@ private:
         mutable uint32_t resolvedLazySrvEncodedStride = 0u;
         // Lock-free once-computed reconciliation cache for redirected placed GPU alias LazySrv
         // (keyed by target native pointer + target format; never holds ComPtr).
-        mutable std::atomic<uint8_t> resolvedRedirectSrvState{0u};
-        mutable ID3D12Resource* resolvedRedirectExpectedNative = nullptr;
-        mutable DXGI_FORMAT resolvedRedirectTargetFormat = DXGI_FORMAT_UNKNOWN;
-        mutable D3D12_SHADER_RESOURCE_VIEW_DESC resolvedRedirectSrvDesc{};
-        mutable bool resolvedRedirectSrvUseDefault = false;
-        mutable uint32_t resolvedRedirectEncodedStride = 0u;
         // Lock-free once-computed reconciliation cache for non-shadow kCpuMirrorKindLazyUav.
         mutable std::atomic<uint8_t> resolvedLazyUavState{0u};
         mutable ID3D12Resource* resolvedLazyUavExpectedNative = nullptr;

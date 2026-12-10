@@ -1730,6 +1730,12 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             }
             ComPtr<ScarlettResource> sr = cand.srv.resourceHandle->AcquireStrong();
             if (!sr) continue;
+            if (heap.mirrorXboxCpu_ && cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
+                sr->IsAliasedPoolCandidate() && IsPlacedGpuAliasSrvCandidate(*sr.Get())) {
+                // A permanent NativeView would lose the authored alias and
+                // the chance to resolve a later producer at the same VA.
+                continue;
+            }
             const auto binding = sr->SnapshotNativeBufferBinding();
             auto* const nativeRes = binding.native.Get();
             if (!nativeRes) {
@@ -2384,16 +2390,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         }
 
         const D3D12_RESOURCE_DESC& srDesc = sr->ScarlettDesc();
-        constexpr D3D12_RESOURCE_FLAGS kAliasIneligibleFlags =
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        const bool aliasCandidate =
-            sr->TitleAddress() != 0ull &&
-            srDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-            srDesc.Dimension != D3D12_RESOURCE_DIMENSION_UNKNOWN &&
-            srDesc.SampleDesc.Count <= 1u &&
-            (srDesc.Flags & kAliasIneligibleFlags) == 0;
+        const bool aliasCandidate = IsPlacedGpuAliasSrvCandidate(*sr.Get());
 
         ComPtr<ScarlettResource> gpuAliasProxy;
         ComPtr<ID3D12Resource> gpuAliasNative;
@@ -2401,7 +2398,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         ID3D12Resource* nativeRes = nullptr;
         bool redirectedAlias = false;
         bool hasCoLocatedTexture = false;
-        DXGI_FORMAT aliasTargetFmt = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT crossFormatTwinFmt = DXGI_FORMAT_UNKNOWN;
+        ComPtr<ID3D12Resource> crossFormatTwin;
         const D3D12_SHADER_RESOURCE_VIEW_DESC* lazySrvInputDesc =
             rec->useDefaultDesc ? nullptr : &rec->srv;
         D3D12_SHADER_RESOURCE_VIEW_DESC aliasSrvScratch{};
@@ -2410,7 +2408,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             if (s_matProf) ::QueryPerformanceCounter(&tAlias0);
             const bool aliasMatched = ResolvePlacedGpuAliasTargetForSrv(
                 sr.Get(), lazySrvInputDesc,
-                gpuAliasProxy, gpuAliasNative, &hasCoLocatedTexture, &aliasTargetFmt);
+                gpuAliasProxy, gpuAliasNative, &hasCoLocatedTexture, &crossFormatTwinFmt);
             if (s_matProf) {
                 LARGE_INTEGER tAlias1{};
                 ::QueryPerformanceCounter(&tAlias1);
@@ -2435,61 +2433,32 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                     if (s_matProf) {
                         cpuMirrorStats_.xrayMatLazyRedirCnt.fetch_add(1ull, std::memory_order_relaxed);
                     }
-                    // Fast path for repeated redirected placed-alias binds onto the same target:
-                    // skip ReconcileDesktopSrvDesc and ComputeResourceViewTitleVa.
-                    if (aliasTargetFmt != DXGI_FORMAT_UNKNOWN &&
-                        rec->resolvedRedirectSrvState.load(std::memory_order_acquire) == 2u &&
-                        rec->resolvedRedirectExpectedNative == nativeRes &&
-                        rec->resolvedRedirectTargetFormat == aliasTargetFmt) {
-                        const D3D12_SHADER_RESOURCE_VIEW_DESC* cachedDesc =
-                            rec->resolvedRedirectSrvUseDefault ? nullptr : &rec->resolvedRedirectSrvDesc;
-                        D3D12_SHADER_RESOURCE_VIEW_DESC halfTwinSrv{};
-                        HalfViewReinterpretInfo halfInfo{};
-                        bool reinterpretedHalf = false;
-                        if (halfViewOverride && cachedDesc != nullptr) {
-                            halfTwinSrv = *cachedDesc;
-                            reinterpretedHalf = TryReinterpretBufferSrvForHalfView(halfTwinSrv, &halfInfo);
-                            if (reinterpretedHalf) {
-                                cachedDesc = &halfTwinSrv;
-                            }
-                        }
-                        if (!reinterpretedHalf && dstStaging.ptr != 0u) {
-                            device_->CreateShaderResourceView(nativeRes, cachedDesc, dstStaging);
-                            device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                        } else {
-                            device_->CreateShaderResourceView(nativeRes, cachedDesc, dstVis);
-                        }
-                        if (writeRawTwin) {
-                            WriteRawTwinSrvToHandles(
-                                *rawTwinHeap, nativeRes, cachedDesc,
-                                reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
-                                dstRawVis, outExtraShadowRes, rawTwinEntryTarget());
-                        }
-                        if (outSrvDesc && cachedDesc) {
-                            *outSrvDesc = *cachedDesc;
-                        }
-                        if (outTitleVa) {
-                            *outTitleVa = 0ull;
-                        }
-                        if (outProjection) {
-                            outProjection->titleVa = TextureViewTitleAddress(gpuAliasProxy.Get());
-                        }
-                        outRetainedRes = nativeRes;
-                        outEncodedStride =
-                            reinterpretedHalf ? halfInfo.encodedStride : rec->resolvedRedirectEncodedStride;
-                        if (outOverflowMeta) {
-                            outOverflowMeta->resolvedKind = kCpuMirrorKindLazySrv;
-                            outOverflowMeta->isLazyAliasCandidate = true;
-                            outOverflowMeta->suppressOverflowCache = true;
-                        }
-                        cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
-                        return true;
-                    }
                     lazySrvInputDesc = PreservePlacedAliasSrvDesc(
                         srDesc, lazySrvInputDesc, aliasSrvScratch);
                     reconcileRes = gpuAliasProxy
                         ? static_cast<ID3D12Resource*>(gpuAliasProxy.Get())
                         : nativeRes;
+                    if (crossFormatTwinFmt != DXGI_FORMAT_UNKNOWN) {
+                        // Recheck the final native layout after a lazy target
+                        // allocation. Reconcile the authored view on the typed
+                        // twin so it keeps its view format and subresources.
+                        const auto sourceDesc = nativeRes->GetDesc();
+                        const auto sourceTitleFmt = gpuAliasProxy
+                            ? gpuAliasProxy->ScarlettDesc().Format : sourceDesc.Format;
+                        D3D12_RESOURCE_DESC twinDesc{};
+                        if (sourceDesc.Dimension != srDesc.Dimension ||
+                            sourceDesc.Width != srDesc.Width || sourceDesc.Height != srDesc.Height ||
+                            sourceDesc.DepthOrArraySize != srDesc.DepthOrArraySize ||
+                            sourceDesc.MipLevels < srDesc.MipLevels ||
+                            !srv_backing::NeedsCrossFormatGpuAliasTwin(
+                                sourceDesc.Format, crossFormatTwinFmt, sourceTitleFmt,
+                                sourceDesc.SampleDesc.Count, /*isGpuWrittenTarget=*/true) ||
+                            !srv_backing::CrossFormatAliasTwinRegistry::Instance().GetOrCreateTwin(
+                                device_.Get(), nativeRes, sourceDesc, crossFormatTwinFmt, crossFormatTwin, twinDesc)) {
+                            return false;
+                        }
+                        reconcileRes = crossFormatTwin.Get();
+                    }
                     redirectedAlias = true;
                 }
             }
@@ -2568,7 +2537,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 encodedStride = halfInfo.encodedStride;
             }
         }
-        ID3D12Resource* boundRes = projected ? projectedView.resource.Get() : nativeRes;
+        ID3D12Resource* boundRes = projected ? projectedView.resource.Get()
+            : (crossFormatTwin ? crossFormatTwin.Get() : nativeRes);
         ComPtr<ID3D12Resource> packedHdrTwin;
         UavShadowEntry unalignedShadow = std::move(projectedView.uavShadow);
         if (projected && unalignedShadow.shadowResource) unalignedShadow.projection = projection;
@@ -2599,23 +2569,6 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 rec->resolvedLazySrvEncodedStride = encodedStride;
                 rec->resolvedLazySrvTopologyEpoch.store(nextCachedAliasEpoch, std::memory_order_release);
                 rec->resolvedLazySrvState.store(2u, std::memory_order_release);
-            }
-        } else if (redirectedAlias && boundRes == nativeRes &&
-                   aliasTargetFmt != DXGI_FORMAT_UNKNOWN &&
-                   (!srvDiag.requiresCrossFormatSrvBacking || usedDirectCast) &&
-                   !usedUnalignedShadow && !reinterpretedHalf &&
-                   rec->resolvedRedirectSrvState.load(std::memory_order_relaxed) == 0u) {
-            uint8_t expected = 0u;
-            if (rec->resolvedRedirectSrvState.compare_exchange_strong(
-                    expected, 1u, std::memory_order_acq_rel)) {
-                rec->resolvedRedirectExpectedNative = nativeRes;
-                rec->resolvedRedirectTargetFormat = aliasTargetFmt;
-                rec->resolvedRedirectSrvUseDefault = (effDesc == nullptr);
-                if (effDesc != nullptr) {
-                    rec->resolvedRedirectSrvDesc = *effDesc;
-                }
-                rec->resolvedRedirectEncodedStride = encodedStride;
-                rec->resolvedRedirectSrvState.store(2u, std::memory_order_release);
             }
         }
         if (!reinterpretedHalf && dstStaging.ptr != 0u) {

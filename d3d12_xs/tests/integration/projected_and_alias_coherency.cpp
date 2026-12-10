@@ -387,8 +387,8 @@ int RunProjectedUmaRefresh()
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     constexpr UINT64 frame = 26023u;
-    const auto verifyBindless = [&](UINT32 wantA, UINT32 wantB, const char* message) {
-        (void)RefreshBindlessHeapUmaBuffers(refresh, &bridge, heap->NativeVisibleHeap(), frame);
+    const auto verifyBindless = [&](UINT64 frameKey, UINT32 wantA, UINT32 wantB, const char* message) {
+        (void)RefreshBindlessHeapUmaBuffers(refresh, &bridge, heap->NativeVisibleHeap(), frameKey);
         list->CopyBufferRegion(readback.Get(), 0u, parent.Get(), 0u, totalBytes);
         if (FAILED(list->Close())) return false;
         const UmaSubmittedListKey bindlessKey{list.Get(), refresh.listIdentity};
@@ -401,7 +401,7 @@ int RunProjectedUmaRefresh()
     b[0] = 0xB26B0003u;
     refresh.listIdentity = 26024u;
     refresh.listGeneration = 4u;
-    if (!verifyBindless(a[0], b[0], "full bindless sweep retains distinct projected tokens") || !reset()) return 1;
+    if (!verifyBindless(frame, a[0], b[0], "full bindless sweep retains distinct projected tokens") || !reset()) return 1;
 
     // Replace nothing but the registration token, keeping the same view
     // address, native resource, and native descriptor within the same frame.
@@ -414,8 +414,16 @@ int RunProjectedUmaRefresh()
     b[0] = 0xB26B0004u;
     refresh.listIdentity = 26025u;
     refresh.listGeneration = 5u;
-    if (!verifyBindless(a[0], lastB, "same-frame incremental bindless upload uses the new token")) return 1;
-    std::puts("PASS: PHASE26 direct-bindless projected SRVs survive full sweep and same-frame token replacement");
+    if (!verifyBindless(frame, a[0], lastB, "same-frame incremental bindless upload uses the new token") || !reset()) return 1;
+
+    // A descriptor can remain unchanged while the title edits its source bytes.
+    // The new-frame sweep must still check such buffers for UMA refresh work.
+    a[0] = 0xA26A0006u;
+    b[0] = lastB;
+    refresh.listIdentity = 26026u;
+    refresh.listGeneration = 6u;
+    if (!verifyBindless(frame + 1ull, a[0], lastB, "new frame refreshes bytes behind unchanged descriptors")) return 1;
+    std::puts("PASS: PHASE26 direct-bindless projected SRVs refresh on frame and token changes");
 
     refresh.deferGpuCopyToPrologue = false;
     refresh.deferSyncToSubmit = false;

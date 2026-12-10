@@ -1,6 +1,7 @@
 #include "../integration/uma_coherency_common.h"
 #include "crit1_mirror_eviction_oracle.h"
 #include "placed_texture_view_aba_oracle.h"
+#include "placed_alias_srv_oracle.h"
 
 #include "../fixtures/buffer_readback_fixture.h"
 
@@ -3473,6 +3474,75 @@ int RunDirectBindlessMidClMaterialization()
     return 0;
 }
 
+int RunDirectBindlessTypedSrvRefresh()
+{
+    using Bridge = ScarlettDescriptorBridge;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("Typed bindless SRV D3D12 device");
+    ComPtr<ID3D12Resource> buffer;
+    if (FAILED(pc_compat::test_fixtures::CreateCommittedBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COMMON, 256u, buffer))) {
+        return ReturnTestBlocked("Typed bindless SRV resource");
+    }
+    constexpr UINT narrowSlot = 1u;
+    constexpr UINT wideSlot = 513u;
+    constexpr UINT otherStripeSlot = 65u;
+    constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{type, 514u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    Bridge bridge(device.Get());
+    // Reserve translated tail space for the dynamic pool and clamp slot.
+    // This keeps all 514 authored slots directly visible.
+    bridge.SetTranslatedHeapLayout(1023u, 0u);
+    std::unique_ptr<Bridge::Heap> heap;
+    const HRESULT heapHr = bridge.CreateHeap(heapDesc, {}, heap);
+    if (FAILED(heapHr) || !heap || heap->DirectVisibleCount() <= wideSlot) {
+        std::printf("FAIL: typed bindless SRV heap hr=0x%08lX direct=%u\n",
+            static_cast<unsigned long>(heapHr), heap ? heap->DirectVisibleCount() : 0u);
+        return 1;
+    }
+    auto* const visibleHeap = heap->NativeVisibleHeap();
+    const SIZE_T base = visibleHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    const UINT step = device->GetDescriptorHandleIncrementSize(type);
+    const auto handle = [&](UINT slot) { return D3D12_CPU_DESCRIPTOR_HANDLE{base + SIZE_T{slot} * step}; };
+    const auto write = [&](UINT slot, DXGI_FORMAT format, UINT64 first) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Buffer.FirstElement = first;
+        srv.Buffer.NumElements = 4u;
+        return SUCCEEDED(bridge.CreateShaderResourceView(buffer.Get(), &srv, handle(slot), true));
+    };
+    std::vector<Bridge::DirectBufferSrvEntry> views;
+    constexpr UINT64 frame = 1ull;
+    if (bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame, views) != 0u ||
+        !write(narrowSlot, DXGI_FORMAT_R16_UINT, 0ull) ||
+        !write(wideSlot, DXGI_FORMAT_R32_UINT, 0ull) ||
+        bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame, views) != 2u ||
+        !std::any_of(views.begin(), views.end(), [](const auto& v) { return v.srv.Format == DXGI_FORMAT_R16_UINT; }) ||
+        !std::any_of(views.begin(), views.end(), [](const auto& v) { return v.srv.Format == DXGI_FORMAT_R32_UINT; })) {
+        std::puts("FAIL: equal element ranges in two formats lost a same-frame bindless refresh");
+        return 1;
+    }
+
+    // Slot 1 and slot 513 share a stripe. Retiring one must leave the stripe
+    // active. Slot 65 is in a different mask word and must survive its removal.
+    bridge.Invalidate(type, handle(narrowSlot).ptr, 1u);
+    if (!write(otherStripeSlot, DXGI_FORMAT_R32_UINT, 8ull) ||
+        bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame + 1ull, views) != 2u) {
+        std::puts("FAIL: a live bindless buffer stripe disappeared during a frame refresh");
+        return 1;
+    }
+    bridge.Invalidate(type, handle(wideSlot).ptr, 1u);
+    if (bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame + 2ull, views) != 1u ||
+        views.front().slot != otherStripeSlot) {
+        std::puts("FAIL: retiring the final buffer in one stripe affected a different stripe");
+        return 1;
+    }
+    return kTestRcPass;
+}
+
 // Historical ID: Phase 30 Parts G (R16), M (R22), N3 (R23), and N4 (R23).
 // Direct-bindless evicted buffer SRV revival, >4 MiB upload-buffer non-ping-pong
 // guard, vaTopologyEpoch decoupling for MaterializeDirtyForVisibleHeap, and
@@ -5161,6 +5231,10 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "Same-VA placed texture SRV/UAV replacement with an in-flight GPU list",
         &RunPlacedTextureViewAba));
     cases.push_back(MakeCaseSpec(
+        "placed-alias-late-rt-srv", "descriptors", "mirror,tables", kDepGpu, true, true, false,
+        "Read back the authored mip through same-format and cross-format late render targets",
+        &RunPlacedAliasSrv));
+    cases.push_back(MakeCaseSpec(
         "mirror-concurrent-wide-table-publication", "descriptors", "mirror,tables", kDepGpu, true, true, false,
         "Concurrent wide descriptor table publication",
         []() { return RunConcurrentWideTablePublication(); }));
@@ -5204,6 +5278,10 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "direct-bindless-mid-cl-materialization", "descriptors", "mirror,bindless", kDepGpu, true, true, false,
         "Direct-bindless mid-CL lazy SRV upgrade, vaRebindDirty drain, and direct-UAV GpuWritten",
         []() { return RunDirectBindlessMidClMaterialization(); }));
+    cases.push_back(MakeCaseSpec(
+        "direct-bindless-typed-srv-refresh", "descriptors", "bindless,typed-srv", kDepGpu, true, true, false,
+        "Same-frame typed buffer view ranges and active stripe membership",
+        []() { return RunDirectBindlessTypedSrvRefresh(); }));
     cases.push_back(MakeCaseSpec(
         "bindless-eviction-revival-and-cbv-restage", "descriptors", "mirror,bindless,cbv", kDepGpu, true, true, false,
         "Evicted direct-bindless SRV revival, >4 MiB non-ping-pong guard, vaTopologyEpoch decoupling, and CBV restage",
