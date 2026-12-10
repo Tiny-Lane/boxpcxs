@@ -2,6 +2,8 @@
 # Dot-source this file from a module's build.ps1:
 #   . (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\ModuleBuildCommon.ps1')
 
+. (Join-Path $PSScriptRoot 'BuildJobBudget.ps1')
+
 function Resolve-BoxPcXsVsInstallPath {
     <#
     .SYNOPSIS
@@ -82,21 +84,6 @@ function Resolve-BoxPcXsNinja {
         throw 'ninja.exe not found on PATH. Install Ninja or add it to PATH.'
     }
     return $ninjaCmd.Source
-}
-
-function Resolve-BoxPcXsBuildJobs {
-    <#
-    .SYNOPSIS
-        Clamps the requested Ninja parallelism count to [1, ProcessorCount - 1].
-    #>
-    param(
-        [Parameter(Mandatory)]
-        [ValidateRange(1, 256)]
-        [int]$Jobs
-    )
-
-    $jobsLimit = [Math]::Max(1, [Environment]::ProcessorCount - 1)
-    return [Math]::Min($Jobs, $jobsLimit)
 }
 
 function Reset-BoxPcXsBuildDir {
@@ -358,7 +345,7 @@ function Resolve-BoxPcXsSuiteParallelism {
     $resolvedHalfCoreCap = if ($HostHalfCoreCap -gt 0) {
         $HostHalfCoreCap
     } else {
-        [Math]::Min(8, [Math]::Max(1, [Environment]::ProcessorCount -shr 1))
+        Get-BoxPcXsBuildJobLimit
     }
 
     $effectiveTotal = [Math]::Max(1, [Math]::Min($MaxParallelSuites, $resolvedHalfCoreCap))

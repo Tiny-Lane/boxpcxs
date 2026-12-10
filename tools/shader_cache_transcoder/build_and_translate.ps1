@@ -97,9 +97,8 @@ if (-not $BuildOnly) {
     $OutDir = [IO.Path]::GetFullPath($OutDir, $invocationRoot)
     if (-not $PackName) { $PackName = 'shaders.pcshp' }
 }
-if ($Jobs -le 0) {
-    $Jobs = [Math]::Clamp([Environment]::ProcessorCount -shr 1, 1, 8)
-}
+. (Join-Path $compatRoot 'tools\BuildJobBudget.ps1')
+$Jobs = Resolve-BoxPcXsBuildJobs -Jobs $Jobs
 $pairManifest = if ($MeshPairs -and -not $BuildOnly) {
     (Resolve-Path -LiteralPath $MeshPairs -ErrorAction Stop).ProviderPath
 }

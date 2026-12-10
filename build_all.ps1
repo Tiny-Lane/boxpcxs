@@ -6,8 +6,8 @@ param(
     [switch]$Deploy,
     [switch]$Clean,
     [string[]]$Modules,
-    [ValidateRange(1, 256)]
-    [int]$Jobs = [Math]::Min(8, [Math]::Max(1, [int]([Environment]::ProcessorCount / 2))),
+    [ValidateRange(0, 256)]
+    [int]$Jobs = 0,
     [string]$VsInstallPath,
     [string]$VcVars
 )
@@ -100,6 +100,8 @@ function Copy-IfChanged {
 }
 
 if (-not $SkipBuild) {
+    . (Join-Path $rootDir 'tools\BuildJobBudget.ps1')
+    $Jobs = Resolve-BoxPcXsBuildJobs -Jobs $Jobs
     $vsHelper = Join-Path $rootDir 'tools\Import-VsDevEnv.ps1'
     if (Test-Path -LiteralPath $vsHelper -PathType Leaf) {
         $vsArgs = @{}
