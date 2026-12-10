@@ -1927,6 +1927,13 @@ struct ScarlettCommandList {
                 lastScissorCount, static_cast<UINT>(lastScissors.size()));
             desktop->RSSetScissorRects(scCount, scCount ? lastScissors.data() : nullptr);
         }
+        desktop->OMSetStencilRef(lastStencilRef);
+        desktop->OMSetBlendFactor(lastBlendFactor.data());
+        if (hasLastDepthBounds) {
+            if (ID3D12GraphicsCommandList1* const list1 = AcquireDesktopList1()) {
+                list1->OMSetDepthBounds(lastDepthBoundsMin, lastDepthBoundsMax);
+            }
+        }
         if (topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) {
             desktop->IASetPrimitiveTopology(topology);
         }
