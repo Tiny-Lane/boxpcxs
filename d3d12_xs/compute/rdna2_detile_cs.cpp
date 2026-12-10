@@ -1,6 +1,7 @@
 #include "rdna2_detile_cs.h"
 #include "compute_wave32_dxil.h"
 
+#include "../../common/pc_compat_config.h"
 #include "../scarlett_fence_wait.h"
 #include "../scarlett_vram_budget.h"
 #include "../uma_upload/uma_auxiliary_queue_wait.h"
@@ -913,16 +914,9 @@ bool Rdna2DetileCs::IsEnvEnabled() noexcept
 
 UINT64 Rdna2DetileCs::DefaultMinGpuDetileBytes() noexcept
 {
-    static const UINT64 kThreshold = []() noexcept -> UINT64 {
-        wchar_t buf[32]{};
-        const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_GPU_DETILE_MIN_BYTES", buf, ARRAYSIZE(buf));
-        if (len > 0u && len < ARRAYSIZE(buf)) {
-            wchar_t* end = nullptr;
-            const unsigned long long parsed = std::wcstoull(buf, &end, 10);
-            if (end != buf && *end == L'\0') return (std::min)(static_cast<UINT64>(parsed), kMaxSingleDetileBytes);
-        }
-        return kDefaultMinGpuDetileBytes;
-    }();
+    static const UINT64 kThreshold = ReadClampedEnvU64(
+        L"PC_COMPAT_D3D12_GPU_DETILE_MIN_BYTES",
+        kDefaultMinGpuDetileBytes, 0ull, kMaxSingleDetileBytes);
     return kThreshold;
 }
 

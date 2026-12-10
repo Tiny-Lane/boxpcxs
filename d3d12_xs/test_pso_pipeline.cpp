@@ -625,16 +625,16 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         // .psolib snapshot while keeping active dedup hits warm without reopening,
         // then transparently reopens on demand after dedup entries are pruned.
         warmLib->TrimIdleState(/*force=*/true);
-        if (!warmLib->IsPrimaryLibraryDormant() || warmLib->Telemetry().materializedLibraryShardCount != 0u) {
+        if (!warmLib->IsPrimaryLibraryDormantForTest() || warmLib->Telemetry().materializedLibraryShardCount != 0u) {
             std::fprintf(stderr, "FAIL: TrimIdleState(true) did not transition primary library dormant (dormant=%u shards=%u)\n",
-                         warmLib->IsPrimaryLibraryDormant() ? 1u : 0u,
+                         warmLib->IsPrimaryLibraryDormantForTest() ? 1u : 0u,
                          warmLib->Telemetry().materializedLibraryShardCount);
             return false;
         }
         ComPtr<ID3D12PipelineState> loaded3;
         bool dedup3 = false;
         if (FAILED(warmLib->TryLoadCompute(kKey, csDesc, IID_PPV_ARGS(loaded3.GetAddressOf()), &dedup3)) ||
-            !loaded3 || !dedup3 || !warmLib->IsPrimaryLibraryDormant()) {
+            !loaded3 || !dedup3 || !warmLib->IsPrimaryLibraryDormantForTest()) {
             std::fprintf(stderr, "FAIL: dormant dedup hit failed or reopened primary library unnecessarily\n");
             return false;
         }
@@ -642,7 +642,7 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         loaded2.Reset();
         loaded3.Reset();
         warmLib->TrimIdleState(/*force=*/true);
-        if (warmLib->Telemetry().activeDedupEntries != 0ull || !warmLib->IsPrimaryLibraryDormant()) {
+        if (warmLib->Telemetry().activeDedupEntries != 0ull || !warmLib->IsPrimaryLibraryDormantForTest()) {
             std::fprintf(stderr, "FAIL: TrimIdleState(true) did not prune unreferenced dedup entry while dormant (entries=%llu)\n",
                          static_cast<unsigned long long>(warmLib->Telemetry().activeDedupEntries));
             return false;
@@ -650,18 +650,18 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         ComPtr<ID3D12PipelineState> loaded4;
         bool dedup4 = true;
         if (FAILED(warmLib->TryLoadCompute(kKey, csDesc, IID_PPV_ARGS(loaded4.GetAddressOf()), &dedup4)) ||
-            !loaded4 || dedup4 || warmLib->IsPrimaryLibraryDormant() ||
+            !loaded4 || dedup4 || warmLib->IsPrimaryLibraryDormantForTest() ||
             warmLib->Telemetry().materializedLibraryShardCount != 1u) {
             std::fprintf(stderr, "FAIL: transparent primary library reopen on TryLoadCompute failed (dedup=%u dormant=%u shards=%u)\n",
                          dedup4 ? 1u : 0u,
-                         warmLib->IsPrimaryLibraryDormant() ? 1u : 0u,
+                         warmLib->IsPrimaryLibraryDormantForTest() ? 1u : 0u,
                          warmLib->Telemetry().materializedLibraryShardCount);
             return false;
         }
         warmLib->TrimIdleState(/*force=*/true);
-        if (!warmLib->IsPrimaryLibraryDormant() ||
+        if (!warmLib->IsPrimaryLibraryDormantForTest() ||
             warmLib->SaveIfDirty(/*force=*/false) != S_FALSE ||
-            !warmLib->IsPrimaryLibraryDormant()) {
+            !warmLib->IsPrimaryLibraryDormantForTest()) {
             std::fprintf(stderr, "FAIL: clean dormant SaveIfDirty(false) unexpectedly failed or reopened library\n");
             return false;
         }
@@ -3933,7 +3933,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
             return false;
         }
         lib->TrimIdleState(/*force=*/true);
-        if (!lib->IsPrimaryLibraryDormant() || lib->Telemetry().materializedLibraryShardCount != 0u) {
+        if (!lib->IsPrimaryLibraryDormantForTest() || lib->Telemetry().materializedLibraryShardCount != 0u) {
             std::fprintf(stderr, "FAIL: Part 1 library did not enter dormancy\n");
             return false;
         }
@@ -3954,13 +3954,13 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         bool missDedup = true;
         const HRESULT missHr = lib->TryLoadCompute(
             kKeyA, csDesc, IID_PPV_ARGS(missPso.GetAddressOf()), &missDedup);
-        if (SUCCEEDED(missHr) || missPso != nullptr || lib->IsPrimaryLibraryDormant() ||
+        if (SUCCEEDED(missHr) || missPso != nullptr || lib->IsPrimaryLibraryDormantForTest() ||
             lib->Telemetry().blobBytes != 0ull) {
             std::fprintf(stderr,
                 "FAIL: Part 1 corrupt-disk fallback did not cleanly miss/reset state "
                 "(hr=0x%08lX dormant=%u blobBytes=%llu)\n",
                 static_cast<unsigned long>(missHr),
-                lib->IsPrimaryLibraryDormant() ? 1u : 0u,
+                lib->IsPrimaryLibraryDormantForTest() ? 1u : 0u,
                 static_cast<unsigned long long>(lib->Telemetry().blobBytes));
             return false;
         }
@@ -3968,7 +3968,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         // With snapshotPublishedOnDisk reset to false, TrimIdleState must NOT discard
         // the fallback empty library back to dormancy.
         lib->TrimIdleState(/*force=*/true);
-        if (lib->IsPrimaryLibraryDormant()) {
+        if (lib->IsPrimaryLibraryDormantForTest()) {
             std::fprintf(stderr, "FAIL: Part 1 library re-entered dormancy without valid on-disk snapshot\n");
             return false;
         }
@@ -4033,7 +4033,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
             return false;
         }
         lib->TrimIdleState(/*force=*/true);
-        if (!lib->IsPrimaryLibraryDormant()) {
+        if (!lib->IsPrimaryLibraryDormantForTest()) {
             std::fprintf(stderr, "FAIL: Part 2 dormancy entry failed\n");
             return false;
         }
@@ -4078,7 +4078,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         for (auto& th : workers) {
             th.join();
         }
-        if (badError.load(std::memory_order_relaxed) || lib->IsPrimaryLibraryDormant()) {
+        if (badError.load(std::memory_order_relaxed) || lib->IsPrimaryLibraryDormantForTest()) {
             std::fprintf(stderr, "FAIL: Part 2 concurrent empty-library fallback failed\n");
             return false;
         }
@@ -4127,7 +4127,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
             return false;
         }
         lib->TrimIdleState(/*force=*/true);
-        if (!lib->IsPrimaryLibraryDormant()) {
+        if (!lib->IsPrimaryLibraryDormantForTest()) {
             std::fprintf(stderr, "FAIL: Part 3 dormancy entry failed\n");
             return false;
         }
@@ -4143,25 +4143,25 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         {
             ComPtr<ID3D12PipelineState> outPso;
             const HRESULT loadHr = lib->TryLoadCompute(kKeyA, csDesc, IID_PPV_ARGS(outPso.GetAddressOf()));
-            if (loadHr != E_INVALIDARG || outPso != nullptr || !lib->IsPrimaryLibraryDormant() ||
+            if (loadHr != E_INVALIDARG || outPso != nullptr || !lib->IsPrimaryLibraryDormantForTest() ||
                 failDev->injectedFailures.load(std::memory_order_relaxed) == 0u) {
                 std::fprintf(stderr,
                     "FAIL: Part 3 injected reopen failure on TryLoadCompute unexpected "
                     "(hr=0x%08lX dormant=%u inj=%u)\n",
                     static_cast<unsigned long>(loadHr),
-                    lib->IsPrimaryLibraryDormant() ? 1u : 0u,
+                    lib->IsPrimaryLibraryDormantForTest() ? 1u : 0u,
                     failDev->injectedFailures.load(std::memory_order_relaxed));
                 return false;
             }
             const HRESULT storeHr = lib->StorePipeline(kKeyB, realPso.Get());
-            if (storeHr != E_OUTOFMEMORY || !lib->IsPrimaryLibraryDormant() ||
+            if (storeHr != E_OUTOFMEMORY || !lib->IsPrimaryLibraryDormantForTest() ||
                 lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/true) != E_OUTOFMEMORY ||
                 priorSnapshot.empty() || readSnapshot() != priorSnapshot) {
                 std::fprintf(stderr,
                     "FAIL: Part 3 injected reopen failure on StorePipeline unexpected "
                     "(hr=0x%08lX dormant=%u)\n",
                     static_cast<unsigned long>(storeHr),
-                    lib->IsPrimaryLibraryDormant() ? 1u : 0u);
+                    lib->IsPrimaryLibraryDormantForTest() ? 1u : 0u);
                 return false;
             }
         }
@@ -4232,12 +4232,12 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         ComPtr<ID3D12PipelineState> recoveredPso;
         HRESULT recoverHr = lib->TryLoadCompute(
             kKeyA, csDesc, IID_PPV_ARGS(recoveredPso.GetAddressOf()));
-        if (FAILED(recoverHr) || !recoveredPso || lib->IsPrimaryLibraryDormant()) {
+        if (FAILED(recoverHr) || !recoveredPso || lib->IsPrimaryLibraryDormantForTest()) {
             std::fprintf(stderr,
                 "FAIL: Part 3 recovery TryLoadCompute(kKeyA) failed after clearing fault "
                 "(hr=0x%08lX dormant=%u)\n",
                 static_cast<unsigned long>(recoverHr),
-                lib->IsPrimaryLibraryDormant() ? 1u : 0u);
+                lib->IsPrimaryLibraryDormantForTest() ? 1u : 0u);
             return false;
         }
     }
@@ -4261,7 +4261,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
             return false;
         }
         lib->TrimIdleState(/*force=*/true);
-        if (!lib->IsPrimaryLibraryDormant()) {
+        if (!lib->IsPrimaryLibraryDormantForTest()) {
             return false;
         }
         using pc_compat::test_fixtures::ScopedHandle;

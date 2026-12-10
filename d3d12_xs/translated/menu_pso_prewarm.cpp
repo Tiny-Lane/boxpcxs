@@ -24,25 +24,6 @@ constexpr uint64_t kPostHoldBannerMinBatch = 10ull;
     return (cur >= base) ? (cur - base) : 0ull;
 }
 
-[[nodiscard]] uint64_t ReadClampedEnvU64(
-    const wchar_t* name,
-    uint64_t defaultVal,
-    uint64_t minVal,
-    uint64_t maxVal) noexcept
-{
-    wchar_t buf[32]{};
-    const DWORD len = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
-    if (len == 0u || len >= std::size(buf)) {
-        return defaultVal;
-    }
-    wchar_t* end = nullptr;
-    const unsigned long long parsed = std::wcstoull(buf, &end, 10);
-    if (end == buf || (end && *end != L'\0')) {
-        return defaultVal;
-    }
-    return (std::clamp)(static_cast<uint64_t>(parsed), minVal, maxVal);
-}
-
 } // namespace
 
 MenuPrewarmOptions ResolveMenuPrewarmOptionsFromEnv(bool warmLibrary) noexcept

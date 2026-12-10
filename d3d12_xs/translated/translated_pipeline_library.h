@@ -322,7 +322,7 @@ public:
     // the primary ID3D12PipelineLibrary1 + mapped .psolib snapshot. Subsequent
     // disk loads/stores transparently reopen the snapshot on demand.
     void TrimIdleState(bool force = false) noexcept;
-    [[nodiscard]] bool IsPrimaryLibraryDormant() const noexcept;
+    [[nodiscard]] bool IsPrimaryLibraryDormantForTest() const noexcept;
 
     // S_OK published a snapshot, S_FALSE had no work or was rate limited.
     // Pass forceRewrite = true to publish the serialized snapshot even when no

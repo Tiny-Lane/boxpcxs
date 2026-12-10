@@ -1025,4 +1025,27 @@ inline ConsoleHardwareSpecs GetActiveConsoleHardwareSpecs()
     }
 }
 
+// Strict clamped unsigned decimal environment lookup shared by all modules:
+// the entire value must parse (trailing characters reject to defaultVal),
+// then the result is clamped into [minVal, maxVal].
+[[nodiscard]] inline std::uint64_t ReadClampedEnvU64(
+    const wchar_t* name, std::uint64_t defaultVal, std::uint64_t minVal, std::uint64_t maxVal) noexcept
+{
+    if (!name || !*name) {
+        return defaultVal;
+    }
+    wchar_t buf[32]{};
+    const DWORD len = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0u || len >= std::size(buf)) {
+        return defaultVal;
+    }
+    wchar_t* end = nullptr;
+    const unsigned long long parsed = std::wcstoull(buf, &end, 10);
+    if (end == buf || (end && *end != L'\0')) {
+        return defaultVal;
+    }
+    const std::uint64_t value = static_cast<std::uint64_t>(parsed);
+    return value < minVal ? minVal : (value > maxVal ? maxVal : value);
+}
+
 } // namespace pc_compat

@@ -4460,7 +4460,6 @@ private:
         uint32_t resolvedKindAndGen = 0u;
         uint64_t uavMarkBegin = 0ull;
         uint64_t uavMarkEnd = 0ull;
-        uint64_t umaFallbackTitleVa = 0ull;
         UmaBackingSpan umaBacking{};
         std::weak_ptr<const void> recordLifetime{};
     };

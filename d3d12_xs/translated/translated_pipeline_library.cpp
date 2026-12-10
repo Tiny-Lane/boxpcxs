@@ -80,21 +80,6 @@ constexpr uint64_t kDefaultColdTemplateIdleFrames = 20ull;
 constexpr size_t kDefaultColdPsoLruMinResident = 64u;
 constexpr size_t kMaxColdPsoLruMinResident = 4096u;
 
-uint64_t ReadClampedEnvU64(const wchar_t* name, uint64_t defaultVal, uint64_t minVal, uint64_t maxVal) noexcept
-{
-    wchar_t buf[32]{};
-    const DWORD len = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
-    if (len == 0u || len >= std::size(buf)) {
-        return defaultVal;
-    }
-    wchar_t* end = nullptr;
-    const unsigned long long parsed = std::wcstoull(buf, &end, 10);
-    if (end == buf) {
-        return defaultVal;
-    }
-    return (std::min)((std::max)(static_cast<uint64_t>(parsed), minVal), maxVal);
-}
-
 } // namespace
 
 [[nodiscard]] StablePipelineAdapterIdentity QueryStablePipelineAdapterIdentity(
@@ -1419,7 +1404,11 @@ struct TranslatedPipelineLibrary::Impl {
                 }
                 libraryLock.lock();
             }
-            if (reopenFailed || !library || (!snapshot && !names.contains(key))) {
+            // names cannot change while the shared library lock above is
+            // held continuously; reuse this single lookup for the
+            // read-only-shard retry decision below.
+            const bool nameKnownOnDisk = names.contains(key);
+            if (reopenFailed || !library || (!snapshot && !nameKnownOnDisk)) {
                 hr = E_INVALIDARG;
             } else {
                 lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
@@ -1453,7 +1442,7 @@ struct TranslatedPipelineLibrary::Impl {
                     }
                 }
                 hr = load(targetLib);
-                if (usedReadOnlyShard && (FAILED(hr) || !*out) && names.contains(key)) {
+                if (usedReadOnlyShard && (FAILED(hr) || !*out) && nameKnownOnDisk) {
                     *out = nullptr;
                     hr = load(library.Get());
                 }
@@ -2126,7 +2115,7 @@ void TranslatedPipelineLibrary::TrimIdleState(bool force) noexcept
     impl_->PruneUnreferencedDedupPsos();
 }
 
-bool TranslatedPipelineLibrary::IsPrimaryLibraryDormant() const noexcept
+bool TranslatedPipelineLibrary::IsPrimaryLibraryDormantForTest() const noexcept
 {
     return impl_->primaryLibraryDormant.load(std::memory_order_acquire);
 }
