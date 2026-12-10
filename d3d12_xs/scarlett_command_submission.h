@@ -234,6 +234,11 @@ struct ActiveQueueFenceSnapshot {
     UINT64 lastSubmittedFence = 0ull;
     UINT64 completedFence = 0ull;
     UINT64 pendingBatches = 0ull;
+    // Pending batches still carrying value 0 (executed but not yet stamped
+    // by a successful SignalMarker). Their fence values exceed
+    // lastSubmittedFence, so a completed watermark at or above
+    // lastSubmittedFence does not prove them complete.
+    UINT64 unmarkedPendingBatches = 0ull;
     bool isDeviceRemoved = false;
 };
 
@@ -398,6 +403,13 @@ public:
                     return false;
                 }
                 continue;
+            }
+            // Unmarked tail batches sit above the last signaled watermark
+            // with no assigned fence value yet; completion at the watermark
+            // does not cover them, so the set stays incomplete until a later
+            // successful marker stamps them and the fence passes that value.
+            if (snap.unmarkedPendingBatches > 0ull) {
+                return false;
             }
             if (!snap.isDeviceRemoved && snap.completedFence >= snap.lastSubmittedFence) {
                 continue;
@@ -600,6 +612,7 @@ private:
     UINT64 lastSignaledValue_ = 0;
     std::atomic<UINT64> lastSignaledValueAtomic_{0ull};
     std::atomic<UINT64> pendingBatchCountAtomic_{0ull};
+    std::atomic<UINT64> unmarkedPendingBatchCountAtomic_{0ull};
     UINT64 lastSyncedDesiredFence_ = 0;
     std::size_t pendingKeepAliveObjects_ = 0;
     std::size_t unmarkedExternalFences_ = 0;

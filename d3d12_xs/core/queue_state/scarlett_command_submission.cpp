@@ -633,6 +633,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
                 if (useInlineSlots) inFlightSlots[i] = &it->second;
             }
             Pending().push_back(std::move(batch));
+            unmarkedPendingBatchCountAtomic_.fetch_add(1ull, std::memory_order_relaxed);
             pendingBatchCountAtomic_.store(pending_->size(), std::memory_order_release);
         } catch (const std::bad_alloc&) {
             EraseUnsubmittedLists(count, lists);
@@ -653,6 +654,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
             // prepared batch back in local ownership before releasing mutex_.
             batch = std::move(Pending().back());
             Pending().pop_back();
+            unmarkedPendingBatchCountAtomic_.fetch_sub(1ull, std::memory_order_relaxed);
             pendingBatchCountAtomic_.store(pending_ ? pending_->size() : 0ull, std::memory_order_release);
             pendingKeepAliveObjects_ -= addedKeepAlive;
             SubPendingDeferredWrites(addedDeferredWrites);
@@ -1202,6 +1204,7 @@ HRESULT ScarlettCommandSubmission::EnqueueExternalFence(ID3D12Fence* fence, UINT
         Batch batch;
         batch.singleObject = fence;
         Pending().push_back(std::move(batch));
+        unmarkedPendingBatchCountAtomic_.fetch_add(1ull, std::memory_order_relaxed);
         pendingBatchCountAtomic_.store(pending_->size(), std::memory_order_release);
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
@@ -1221,6 +1224,7 @@ HRESULT ScarlettCommandSubmission::EnqueueExternalFence(ID3D12Fence* fence, UINT
     hr = (queue_.Get()->*Operation)(fence, value);
     if (FAILED(hr)) {
         Pending().pop_back();
+        unmarkedPendingBatchCountAtomic_.fetch_sub(1ull, std::memory_order_relaxed);
         pendingBatchCountAtomic_.store(pending_ ? pending_->size() : 0ull, std::memory_order_release);
         if (pendingKeepAliveObjects_ > 0u) {
             --pendingKeepAliveObjects_;
@@ -1527,6 +1531,7 @@ bool ScarlettCommandSubmission::TrySnapshotActiveQueueFences(
         snap.lastSubmittedFence = inst->lastSignaledValueAtomic_.load(std::memory_order_acquire);
         snap.completedFence = rawFence->GetCompletedValue();
         snap.pendingBatches = inst->pendingBatchCountAtomic_.load(std::memory_order_acquire);
+        snap.unmarkedPendingBatches = inst->unmarkedPendingBatchCountAtomic_.load(std::memory_order_acquire);
         snap.isDeviceRemoved = (snap.completedFence == kRemovedFenceValue);
         try {
             out.push_back(std::move(snap));
@@ -2724,6 +2729,7 @@ HRESULT ScarlettCommandSubmission::SignalMarker()
     auto& pending = Pending();
     for (auto batch = pending.rbegin(); batch != pending.rend() && !batch->value; ++batch) {
         batch->value = value;
+        unmarkedPendingBatchCountAtomic_.fetch_sub(1ull, std::memory_order_relaxed);
     }
     unmarkedExternalFences_ = 0u;
     return S_OK;
@@ -2756,6 +2762,7 @@ bool ScarlettCommandSubmission::MoveBatchesToRetired(std::deque<Batch>& source,
     }
     for (std::size_t i = 0; i < count; ++i) {
         auto& front = source.front();
+        if (!front.value) unmarkedPendingBatchCountAtomic_.fetch_sub(1ull, std::memory_order_relaxed);
         const std::size_t ka = front.KeepAliveCount();
         pendingKeepAliveObjects_ = (pendingKeepAliveObjects_ >= ka) ? (pendingKeepAliveObjects_ - ka) : 0u;
         front.completionStatus = completionStatus;
