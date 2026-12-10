@@ -42,7 +42,8 @@
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -120,6 +121,9 @@ pub(crate) struct Usage {
 /// [`HOIST`]: instructions moved before their loop, since the start.
 pub static HOISTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// The short intrinsic calls in the value-numbering pass stay inline.
+type SmallArgs = SmallVec<[V; 6]>;
+
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
@@ -128,7 +132,7 @@ enum Key {
     Cmp(u8, V, V),
     Select(V, V, V),
     Extract(V, u32),
-    Call(u32, Vec<V>),
+    Call(u32, SmallArgs),
     Gep(Ty, V, Vec<V>),
     Load(V),
 }
@@ -164,8 +168,8 @@ fn opposite(p: u8) -> u8 {
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    bits: FxHashMap<V, bool>,
+    compares: FxHashMap<(u8, V, V), bool>,
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -280,12 +284,14 @@ impl Module {
 
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        // Declaration IDs stay stable until all passes have finished using their effects.
+        let effects = self.effects();
         if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..6 {
-                let mut changed = self.merge(passes);
+                let mut changed = self.merge(passes, &effects);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -295,24 +301,29 @@ impl Module {
             }
         }
         if passes & DEAD != 0 {
-            self.drop_dead();
+            let _ = self.drop_dead(&effects);
         }
         if passes & REUSE != 0 && self.hoist_common_handles() {
-            self.merge(passes);
+            self.merge(passes, &effects);
         }
         if passes & HOIST != 0 {
             let quiet = !self.writes_memory();
             for _ in 0..4 {
-                if !self.hoist(quiet) {
+                if !self.hoist(quiet, &effects) {
                     break;
                 }
             }
             if passes & REUSE != 0 {
-                self.merge(passes);
+                self.merge(passes, &effects);
             }
         }
         if passes & DEAD != 0 {
-            self.drop_dead();
+            let live = self.drop_dead(&effects);
+            // The raw UAV proof walks table origins directly, so discard origins
+            // attached to dead calls before their function IDs are released.
+            self.table_origins.retain(|&inst, _| live[inst as usize]);
+            self.drop_unused_functions();
+            self.drop_unused_tables();
         }
     }
 
@@ -345,7 +356,7 @@ impl Module {
     /// `quiet`: the module writes no memory; otherwise only reads through
     /// shader resource views (no UAV bit in the handle's annotation, which no
     /// store of the module can go through) count as values of their operands.
-    fn hoistable(&self, i: u32, quiet: bool) -> bool {
+    fn hoistable(&self, i: u32, quiet: bool, effects: &[Effect]) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(b, ..) => !matches!(b, Bin::UDiv | Bin::SDiv | Bin::FDivRcp | Bin::URem),
             Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
@@ -353,7 +364,7 @@ impl Module {
             Op::Call(f, args) => {
                 let func = &self.funcs[*f as usize];
                 let name = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
-                let ok = match effect(func) {
+                let ok = match effects[*f as usize] {
                     Effect::Pure => true,
                     Effect::Reads => quiet || args.get(1).is_some_and(|&h| self.srv_handle(h)),
                     _ => false,
@@ -394,7 +405,7 @@ impl Module {
     /// outside the loop move to the end of the preheader (the header's one
     /// way in from outside, a block that only goes to the header). Returns
     /// whether one moved.
-    fn hoist(&mut self, quiet: bool) -> bool {
+    fn hoist(&mut self, quiet: bool, effects: &[Effect]) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -459,7 +470,7 @@ impl Module {
                 let body = std::mem::take(&mut self.blocks[b].body);
                 let mut kept = Vec::with_capacity(body.len());
                 for i in body {
-                    let mut invariant = self.hoistable(i, quiet);
+                    let mut invariant = self.hoistable(i, quiet, effects);
                     if invariant {
                         for_each_operand(&self.insts[i as usize].op, |v| {
                             if let V::Inst(j) = v
@@ -602,7 +613,7 @@ impl Module {
                 }
             }
 
-            let mut groups: HashMap<Key, Vec<(usize, u32)>> = HashMap::new();
+            let mut groups: FxHashMap<Key, Vec<(usize, u32)>> = FxHashMap::default();
             for &b in &tree.order {
                 for &i in &self.blocks[b].body {
                     if !chain[i as usize] {
@@ -621,17 +632,16 @@ impl Module {
             let mut round_moved = false;
 
             // Deterministic order: iterate blocks in dominator order and pick first rep per key.
-            let mut handled: HashMap<Key, bool> = HashMap::new();
+            let mut handled = FxHashSet::default();
             for &b in &tree.order {
                 for &i in &self.blocks[b].body {
                     if !chain[i as usize] {
                         continue;
                     }
                     let Some(key) = self.key(i) else { continue };
-                    if handled.contains_key(&key) {
+                    if !handled.insert(key.clone()) {
                         continue;
                     }
-                    handled.insert(key.clone(), true);
                     let Some(occ) = groups.get(&key) else { continue };
                     if occ.len() < 2 {
                         continue;
@@ -1048,11 +1058,11 @@ impl Module {
     /// Memoized to stay linear on deep DAGs such as 64-bit page-directory
     /// address chains.
     pub(crate) fn is_wave_uniform(&self, v: V, depth: u32) -> bool {
-        let mut memo = HashMap::new();
+        let mut memo = FxHashMap::default();
         self.is_wave_uniform_memo(v, depth, &mut memo)
     }
 
-    fn is_wave_uniform_memo(&self, v: V, depth: u32, memo: &mut HashMap<u32, bool>) -> bool {
+    fn is_wave_uniform_memo(&self, v: V, depth: u32, memo: &mut FxHashMap<u32, bool>) -> bool {
         match v {
             V::Const(c) => !matches!(self.consts[c as usize].1, Const::Undef),
             V::Global(_) | V::Func(_) => true,
@@ -1591,7 +1601,7 @@ impl Module {
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
+            Op::Call(f, args) => Key::Call(*f, SmallArgs::from_slice(args)),
             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
             Op::Load(p) => Key::Load(*p),
             _ => return None,
@@ -1600,11 +1610,10 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
         // ([`HOIST`]) A read nothing can write (the module writes no memory, or
         // the read goes through a shader resource view) is a value of its operands.
         let hoist = passes & HOIST != 0;
@@ -1650,9 +1659,9 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: FxHashMap<Key, V> = FxHashMap::default();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read: FxHashMap<Key, V> = FxHashMap::default();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -1695,7 +1704,7 @@ impl Module {
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -1747,8 +1756,8 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let mut class = self.class(&effects, i);
-                if hoist && class == Effect::Reads && self.hoistable(i, quiet) {
+                let mut class = self.class(effects, i);
+                if hoist && class == Effect::Reads && self.hoistable(i, quiet, effects) {
                     class = Effect::Pure;
                 }
                 if passes & REUSE != 0
@@ -1867,8 +1876,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
-        let effects = self.effects();
+    fn drop_dead(&mut self, effects: &[Effect]) -> Vec<bool> {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -1885,7 +1893,7 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(&effects, i) {
+                if self.has_effect(effects, i) {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }
@@ -1907,8 +1915,7 @@ impl Module {
                 blk.phis.clear();
             }
         }
-        self.drop_unused_functions();
-        self.drop_unused_tables();
+        live
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
@@ -2003,8 +2010,13 @@ impl Module {
             V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
             v => v,
         };
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, renumber);
+        for block in &mut self.blocks {
+            for &i in block.phis.iter().chain(&block.body) {
+                map_operands(&mut self.insts[i as usize].op, renumber);
+            }
+            if let Some(Term::CondBr(cond, ..)) = &mut block.term {
+                *cond = renumber(*cond);
+            }
         }
         for md in &mut self.mds {
             if let MdDef::Value(_, v) = md {
@@ -2048,13 +2060,13 @@ impl Module {
             .enumerate()
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again.
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
+        // Only rewrite calls still owned by a block. Dead calls can hold
+        // IDs from before an earlier compaction.
+        for block in &self.blocks {
+            for &i in block.phis.iter().chain(&block.body) {
+                if let Op::Call(f, _) = &mut self.insts[i as usize].op {
+                    *f = new[*f as usize];
+                }
             }
         }
         for md in &mut self.mds {

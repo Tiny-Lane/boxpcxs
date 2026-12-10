@@ -124,6 +124,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+#[cfg(any(test, feature = "diagnostics"))]
 pub use bitcode::census;
 pub use link::{link_mesh, link_mesh_depth_only, mesh_fits, mesh_output_size};
 pub use sampler::StaticSampler;
@@ -567,31 +568,66 @@ pub struct UserData {
     pub dword: u32,
 }
 
-/// Translates the vertex, pixel, compute or mesh program of a console
-/// shader container.
-///
-/// A program refused because the first half of an interpolation is read as
-/// data is translated once more with first halves evaluated as the pair
-/// they start (`lower::with_first_half_pairs`), and only such a program:
-/// with that on for every program, 8,551 pixel programs of the title that
-/// already translated came out changed (an extra evaluation in each), for
-/// the sake of 9 that did not translate.
+/// Translates one vertex, pixel, compute or mesh program.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let run = || match translate_plain(container) {
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
+    prepare(container)?.translate()
+}
+
+/// Immutable decoded shader, shared by standalone and linked emission.
+pub struct PreparedShader<'a> {
+    source: &'a [u8],
+    program_hash: std::sync::OnceLock<String>,
+    container: Container<'a>,
+    native: NativeProgram,
+    original_native: Option<NativeProgram>,
+    program: ir::Program,
+    structured: structure::Structured,
+    resources: resource::Resources,
+    io: io::Io,
+}
+
+impl PreparedShader<'_> {
+    /// Emit with the active link omissions. Retry the interpolator convention
+    /// only for a program that actually reads the first half as data.
+    pub fn translate(&self) -> Result<HostShader, ShaderError> {
+        let run = || match self.emit() {
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+                lower::with_first_half_pairs(|| self.emit())
+            }
+            other => other,
+        };
+        if lower::current_program().is_empty() {
+            let hash = self.program_hash.get_or_init(|| lower::blake3_hash16(self.source));
+            lower::with_program(hash, run)
+        } else {
+            run()
         }
-        other => other,
-    };
-    if lower::current_program().is_empty() {
-        let hash = lower::blake3_hash16(container);
-        lower::with_program(&hash, run)
-    } else {
-        run()
+    }
+
+    fn emit(&self) -> Result<HostShader, ShaderError> {
+        let mut shader = emit(
+            &self.container,
+            &self.native,
+            &self.program,
+            &self.structured,
+            &self.io,
+            &self.resources,
+        )?;
+        if let Some(original) = &self.original_native {
+            // Keep table extents tied to the source before the water rewrite.
+            shader.table_spans = (|| {
+                let ir = crate::spill::build(original).ok()?;
+                let structured = structure::structure(&ir);
+                let resources = resource::track(&ir, &original.layout, original.stage, structured.as_ref().ok()).ok()?;
+                Some(table_spans::compute_table_spans(&shader, original, &ir, &resources))
+            })().unwrap_or_default();
+        }
+        Ok(shader)
     }
 }
 
-fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+/// Decode and structure a console shader container once before emitting it.
+pub fn prepare(container: &[u8]) -> Result<PreparedShader<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -626,19 +662,17 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
-    let st = st?;
-    let mut shader = emit(&c, &native, &p, &st, &io, &res)?;
-    if let Some(original) = original {
-        // Keep PCSH table extents tied to the console source before the targeted
-        // water rewrite, as they were when the pack writer analyzed it separately.
-        shader.table_spans = (|| {
-            let ir = crate::spill::build(&original).ok()?;
-            let structured = structure::structure(&ir);
-            let resources = resource::track(&ir, &original.layout, original.stage, structured.as_ref().ok()).ok()?;
-            Some(table_spans::compute_table_spans(&shader, &original, &ir, &resources))
-        })().unwrap_or_default();
-    }
-    Ok(shader)
+    Ok(PreparedShader {
+        source: container,
+        program_hash: std::sync::OnceLock::new(),
+        container: c,
+        native,
+        original_native: original,
+        program: p,
+        structured: st?,
+        resources: res,
+        io,
+    })
 }
 
 /// Emits a program whose earlier stages already ran.

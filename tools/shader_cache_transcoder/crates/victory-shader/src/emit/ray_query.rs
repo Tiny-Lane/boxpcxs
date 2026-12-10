@@ -496,22 +496,17 @@ struct BvhRegion {
 /// An outer user loop (e.g. multi-ray loop) that does not directly own an
 /// `image_bvh*` instruction is excluded; a Template B outer TLAS loop directly
 /// owns the TLAS `image_bvh_intersect_ray` and encloses the inner BLAS loop.
-fn find_bvh_regions(p: &Program, cfg: &Cfg) -> Vec<BvhRegion> {
-    let mut bvh_sites = Vec::new();
-    for (b, blk) in p.blocks.iter().enumerate() {
-        for (i, inst) in blk.insts.iter().enumerate() {
-            let name = inst.name();
-            if name == "image_bvh64_intersect_ray" {
-                bvh_sites.push(((b, i), true));
-            } else if name == "image_bvh_intersect_ray" {
-                bvh_sites.push(((b, i), false));
-            }
-        }
-    }
-    if bvh_sites.is_empty() {
-        return Vec::new();
-    }
-    let loops = cfg.natural_loops(p);
+fn find_bvh_regions(parts: &Parts, loops: &[NatLoop]) -> Vec<BvhRegion> {
+    let bvh_sites: Vec<_> = parts
+        .res
+        .bvh
+        .iter()
+        .filter_map(|&((b, i), _)| match parts.p.blocks[b].insts[i].name() {
+            "image_bvh64_intersect_ray" => Some(((b, i), true)),
+            "image_bvh_intersect_ray" => Some(((b, i), false)),
+            _ => None,
+        })
+        .collect();
     // Map each BVH site to its innermost enclosing natural loop index.
     let mut direct_owner: HashMap<usize, Vec<(Site, bool)>> = HashMap::new();
     for &(site, wide) in &bvh_sites {
@@ -2084,17 +2079,19 @@ fn why_enabled() -> bool {
 }
 
 pub(super) fn analyze(parts: &Parts) -> Plan {
-    if parts.native.stage != crate::native::HwStage::Cs {
+    // Resource tracking visits every BVH instruction before lowering. Most
+    // compute shaders have none and need no traversal CFG or loop analysis.
+    if parts.native.stage != crate::native::HwStage::Cs || parts.res.bvh.is_empty() {
         return Plan::default();
     }
     let p = parts.p;
     let cfg = Cfg::build(p);
     let loops = cfg.natural_loops(p);
-    let loop_idx = LoopIndex::build(p.blocks.len(), &loops);
-    let regions = find_bvh_regions(p, &cfg);
+    let regions = find_bvh_regions(parts, &loops);
     if regions.is_empty() {
         return Plan::default();
     }
+    let loop_idx = LoopIndex::build(p.blocks.len(), &loops);
     // Wave-wide / paired lowering (`parts.st.wide` non-empty) clears per-lane reach/edge
     // predicates so control flow moves wave-wide; perform BDD dataflow/liveness analysis on
     // the exact per-lane `structure(p)` while validating `exit_target` mask phis and tied-dst
@@ -2151,7 +2148,7 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
     let mut rejected_regions: Vec<(usize, String)> = Vec::new();
 
     for (ri, region) in regions.iter().enumerate() {
-        match analyze_region_structure(parts, analysis_st, &cfg, &du, region) {
+        match analyze_region_structure(parts, analysis_st, &cfg, &loop_idx, &du, region) {
             Ok(cand) => {
                 pending.push(PendingQuery {
                     region_idx: ri,
@@ -4081,6 +4078,7 @@ fn analyze_region_structure(
     parts: &Parts,
     analysis_st: &crate::structure::Structured,
     cfg: &Cfg,
+    loop_idx: &LoopIndex,
     du: &DefUse,
     region: &BvhRegion,
 ) -> Result<RegionCandidate, String> {
@@ -4199,6 +4197,7 @@ fn analyze_region_structure(
         parts,
         analysis_st,
         cfg,
+        loop_idx,
         du,
         region,
         &region_blocks,
@@ -5331,6 +5330,7 @@ fn detect_callback_and_commit_mode(
     parts: &Parts,
     analysis_st: &crate::structure::Structured,
     cfg: &Cfg,
+    loop_idx: &LoopIndex,
     du: &DefUse,
     region: &BvhRegion,
     region_blocks: &HashSet<usize>,
@@ -5508,6 +5508,7 @@ fn detect_callback_and_commit_mode(
         parts,
         analysis_st,
         cfg,
+        loop_idx,
         du,
         tlas_load,
         &cb_blocks,
@@ -5627,14 +5628,12 @@ fn detect_callback_and_commit_mode(
             }
         }
     }
-    let cb_loops = cfg.natural_loops(p);
-    let cb_loop_idx = LoopIndex::build(p.blocks.len(), &cb_loops);
     let mut cb_meets = crate::structure::FastMeets::default();
     let cb_dead_addr = collect_callback_dead_addr_insts(
         p,
         analysis_st,
         cfg,
-        &cb_loop_idx,
+        loop_idx,
         du,
         &mut cb_meets,
         &cb_set,
@@ -7980,6 +7979,7 @@ fn classify_callback_bvh_loads(
     parts: &Parts,
     analysis_st: &crate::structure::Structured,
     cfg: &Cfg,
+    loop_idx: &LoopIndex,
     du: &DefUse,
     tlas_load: Site,
     cb_blocks: &[usize],
@@ -8022,8 +8022,6 @@ fn classify_callback_bvh_loads(
         }
     }
     // Pass 2: classify all other `global_load_*` inside callback.
-    let cb_loops = cfg.natural_loops(p);
-    let cb_loop_idx = LoopIndex::build(p.blocks.len(), &cb_loops);
     let mut cb_meets = crate::structure::FastMeets::default();
     let mut used_blas_sites: HashSet<Site> = HashSet::new();
     for &b in cb_blocks {
@@ -8044,7 +8042,7 @@ fn classify_callback_bvh_loads(
                 st,
                 None,
                 cfg,
-                &cb_loop_idx,
+                loop_idx,
                 du,
                 &mut cb_meets,
                 &tlas_loads,
@@ -8073,7 +8071,7 @@ fn classify_callback_bvh_loads(
             return Err(format!("unused/escaped inst+60 load in callback B{}.i{}", bsite.0, bsite.1));
         }
         let no_skipped: HashSet<usize> = HashSet::new();
-        if let Err(esc) = only_feeds_sites(p, st, cfg, &cb_loop_idx, du, &mut cb_meets, *bv, cb_attr_loads, &no_skipped) {
+        if let Err(esc) = only_feeds_sites(p, st, cfg, loop_idx, du, &mut cb_meets, *bv, cb_attr_loads, &no_skipped) {
             return Err(format!("inst+60 load escapes in callback B{}.i{} ({esc})", bsite.0, bsite.1));
         }
         cb_eliminated.insert(*bsite);

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+#[cfg(any(test, feature = "diagnostics"))]
 pub mod census;
 pub mod opt;
 mod raw_tail;
@@ -15,7 +16,7 @@ mod raw_tail;
 pub(crate) struct Ty(u32);
 
 /// What the lowering made an instruction for, where it says so (counted by
-/// [`census`], nothing else reads it).
+/// the optional bitcode census, nothing else reads it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tag {
     /// The select that keeps a register's old value in lanes a guard masks.
@@ -229,6 +230,7 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
+    #[cfg(any(test, feature = "diagnostics"))]
     tags: HashMap<u32, Tag>,
     /// Direct descriptor-heap origin bitmask per annotated handle instruction.
     pub(crate) heap_origins: HashMap<u32, u8>,
@@ -438,6 +440,7 @@ impl Module {
 
     /// Notes what instruction `v` is for (see [`Tag`]); only when modules
     /// are counted.
+    #[cfg(any(test, feature = "diagnostics"))]
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
             && census::enabled()
@@ -445,6 +448,10 @@ impl Module {
             self.tags.insert(i, tag);
         }
     }
+
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    #[inline(always)]
+    pub fn tag(&mut self, _: V, _: Tag) {}
 
     /// Records direct descriptor-heap origin bits on an instruction so
     /// `Module::usage` reports surviving direct-heap access classes.

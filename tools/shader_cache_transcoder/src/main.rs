@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use victory_shader::emit::{
@@ -87,15 +87,17 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
+    let blocks = data.chunks_exact(64);
+    let remainder = blocks.remainder();
+    // Padding occupies at most two blocks, including the encoded bit length.
+    // Feed complete input blocks directly to the compression function.
+    let mut tail = [0; 128];
+    tail[..remainder.len()].copy_from_slice(remainder);
+    tail[remainder.len()] = 0x80;
+    let tail_size = if remainder.len() < 56 { 64 } else { 128 };
     let bit_len = (data.len() as u64) * 8;
-    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+    tail[tail_size - 8..tail_size].copy_from_slice(&bit_len.to_be_bytes());
+    for chunk in blocks.chain(tail[..tail_size].chunks_exact(64)) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
@@ -199,6 +201,13 @@ struct FoundContainer {
     sha256: [u8; 32],
     dxbc_hash: [u8; 16],
     bytes: Vec<u8>,
+    blake3: OnceLock<String>,
+}
+
+impl FoundContainer {
+    fn blake3(&self) -> &str {
+        self.blake3.get_or_init(|| emit::blake3_hash16(&self.bytes))
+    }
 }
 
 fn name_before_sgd5(file: &[u8], nul: usize) -> Option<String> {
@@ -256,6 +265,7 @@ fn scan_file(path: &Path, seen: &mut HashSet<[u8; 32]>, out: &mut Vec<FoundConta
                 sha256: digest,
                 dxbc_hash,
                 bytes: slice.to_vec(),
+                blake3: OnceLock::new(),
             });
             added += 1;
         }
@@ -284,6 +294,7 @@ fn scan_file(path: &Path, seen: &mut HashSet<[u8; 32]>, out: &mut Vec<FoundConta
             sha256: digest,
             dxbc_hash,
             bytes: slice.to_vec(),
+            blake3: OnceLock::new(),
         });
         added += 1;
     }
@@ -693,51 +704,52 @@ fn link_mesh_pairs_parallel(
         });
     }
 
-    // Pre-translate any uncached standalone MS and PS containers once in parallel so
-    // repeated appearances across pairs do not re-translate the same bytecode.
-    let mut missing_standalone: Vec<[u8; 32]> = Vec::new();
-    let mut queued_standalone = HashSet::new();
+    // Retain the front end only for shaders used by this link batch. A decoded
+    // program can serve several pairs, each with different signature omissions.
+    let mut sources = Vec::new();
+    let mut queued = HashSet::new();
     for &(mesh_sha, pixel_sha) in &work {
-        if !cached_ms.contains_key(&mesh_sha)
-            && by_hash.contains_key(&mesh_sha)
-            && queued_standalone.insert(mesh_sha)
-        {
-            missing_standalone.push(mesh_sha);
+        if by_hash.contains_key(&mesh_sha) && queued.insert(mesh_sha) {
+            sources.push(mesh_sha);
         }
         if pixel_sha != [0; 32]
             && by_hash.contains_key(&pixel_sha)
-            && queued_standalone.insert(pixel_sha)
+            && queued.insert(pixel_sha)
         {
-            missing_standalone.push(pixel_sha);
+            sources.push(pixel_sha);
         }
     }
-    let pre_translated: Mutex<HashMap<[u8; 32], Result<HostShader, String>>> =
-        Mutex::new(HashMap::with_capacity(missing_standalone.len()));
+    let prepared = Mutex::new(HashMap::with_capacity(sources.len()));
     let pre_next = AtomicUsize::new(0);
     let worker_count = jobs.max(1);
     std::thread::scope(|scope| {
-        for _ in 0..worker_count.min(missing_standalone.len().max(1)) {
-            let missing_standalone = &missing_standalone;
+        for _ in 0..worker_count.min(sources.len()) {
+            let sources = &sources;
             let by_hash = &by_hash;
             let pre_next = &pre_next;
-            let pre_translated = &pre_translated;
+            let prepared = &prepared;
             scope.spawn(move || {
                 let mut local = Vec::new();
                 loop {
                     let idx = pre_next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= missing_standalone.len() {
-                        break;
-                    }
-                    let sha = missing_standalone[idx];
+                    let Some(&sha) = sources.get(idx) else { break };
                     let src = by_hash[&sha];
-                    let res = emit::translate(&src.bytes).map_err(|err| err.to_string());
-                    local.push((sha, res));
+                    let result = (|| {
+                        let program = emit::prepare(&src.bytes)?;
+                        let shader = if cached_ms.contains_key(&sha) {
+                            None
+                        } else {
+                            Some(emit::with_program(src.blake3(), || program.translate())?)
+                        };
+                        Ok::<_, ShaderError>((program, shader))
+                    })().map_err(|err| err.to_string());
+                    local.push((sha, result));
                 }
-                pre_translated.lock().unwrap().extend(local);
+                prepared.lock().unwrap().extend(local);
             });
         }
     });
-    let pre_translated = pre_translated.into_inner().unwrap();
+    let prepared = prepared.into_inner().unwrap();
 
     let next_pair = AtomicUsize::new(0);
     let out_records: Mutex<Vec<TranslatedRecord>> = Mutex::new(Vec::new());
@@ -750,7 +762,7 @@ fn link_mesh_pairs_parallel(
             let work = &work;
             let by_hash = &by_hash;
             let cached_ms = &cached_ms;
-            let pre_translated = &pre_translated;
+            let prepared = &prepared;
             let next_pair = &next_pair;
             let out_records = &out_records;
             let depth_only = &depth_only;
@@ -769,31 +781,23 @@ fn link_mesh_pairs_parallel(
                     let (mesh_sha, pixel_sha) = work[idx];
                     let make_pair = || -> Result<Vec<(&FoundContainer, HostShader)>, String> {
                         let mesh = by_hash.get(&mesh_sha).copied().ok_or("mesh source missing")?;
-                        let ms = match cached_ms.get(&mesh_sha) {
-                            Some(s) => s,
-                            None => pre_translated
-                                .get(&mesh_sha)
-                                .ok_or("mesh source missing")?
-                                .as_ref()
-                                .map_err(|e| e.clone())?,
-                        };
+                        let (ms_source, ms) = prepared.get(&mesh_sha)
+                            .ok_or("mesh source missing")?.as_ref().map_err(String::as_str)?;
+                        let ms = cached_ms.get(&mesh_sha).or(ms.as_ref()).ok_or("mesh shader missing")?;
                         if pixel_sha == [0; 32] {
-                            let linked_ms = emit::link_mesh_depth_only(&mesh.bytes, ms)
+                            let linked_ms = emit::link_mesh_depth_only(ms_source, ms)
                                 .map_err(|err| err.to_string())?
                                 .ok_or("mesh depth-only link unavailable")?;
                             return Ok(vec![(mesh, linked_ms)]);
                         }
                         let pixel =
                             by_hash.get(&pixel_sha).copied().ok_or("pixel source missing")?;
-                        let ps = pre_translated
-                            .get(&pixel_sha)
-                            .ok_or("pixel source missing")?
-                            .as_ref()
-                            .map_err(|e| e.clone())?;
-                        let (linked_ms, linked_ps) =
-                            emit::link_mesh(&mesh.bytes, ms, &pixel.bytes, ps)
-                                .map_err(|err| err.to_string())?
-                                .ok_or("mesh and pixel link unavailable")?;
+                        let (ps_source, ps) = prepared.get(&pixel_sha)
+                            .ok_or("pixel source missing")?.as_ref().map_err(String::as_str)?;
+                        let ps = ps.as_ref().ok_or("pixel shader missing")?;
+                        let (linked_ms, linked_ps) = emit::link_mesh(ms_source, ms, ps_source, ps)
+                            .map_err(|err| err.to_string())?
+                            .ok_or("mesh and pixel link unavailable")?;
                         Ok(vec![(mesh, linked_ms), (pixel, linked_ps)])
                     };
                     let result = make_pair().and_then(|mut stages| {
@@ -874,6 +878,7 @@ fn main() {
     let mut auto_link_mesh_depth: bool = true;
     let mut auto_link_mesh_suffix: bool = false;
     let mut half_views: bool = false;
+    let mut dump_half_views = false;
     let mut bvh_empty_branch: bool = true;
     let mut hw_rt_arg: Option<bool> = None;
     let mut shader_opt_arg: Option<u32> = None;
@@ -896,6 +901,7 @@ fn main() {
             "--no-auto-link-mesh-depth" => { auto_link_mesh_depth = false; }
             "--auto-link-mesh-suffix" => { auto_link_mesh_suffix = true; }
             "--half-views" => { half_views = true; }
+            "--dump-half-views" => { dump_half_views = true; }
             "--no-bvh-empty-branch" => { bvh_empty_branch = false; }
             "--hw-rt" => { hw_rt_arg = Some(true); }
             "--no-hw-rt" => { hw_rt_arg = Some(false); }
@@ -930,7 +936,7 @@ fn main() {
 
     if out_dir.as_os_str().is_empty() || inputs.is_empty() {
         eprintln!(
-            "Usage: pc_compat_shader_transcoder --out <dir> [--pack-name shaders_rtx4070.pcshp] [--mesh-pairs <tsv>] [--no-auto-link-mesh-depth] [--auto-link-mesh-suffix] [--half-views] [--no-bvh-empty-branch] [--shader-opt 63] [--filter-hashes <file>] [--max-wave 32] [--rdna] [--view-heap-limit 999999] [--raw-views-base 0] [--validate] [--jobs N] <input_files...>"
+            "Usage: pc_compat_shader_transcoder --out <dir> [--pack-name shaders_rtx4070.pcshp] [--mesh-pairs <tsv>] [--no-auto-link-mesh-depth] [--auto-link-mesh-suffix] [--half-views] [--dump-half-views] [--no-bvh-empty-branch] [--shader-opt 63] [--filter-hashes <file>] [--max-wave 32] [--rdna] [--view-heap-limit 999999] [--raw-views-base 0] [--validate] [--jobs N] <input_files...>"
         );
         std::process::exit(2);
     }
@@ -1028,18 +1034,15 @@ fn main() {
             }
         }
         containers.retain(|c| wanted.contains(&c.sha256) ||
-            (!wanted_blake3.is_empty() && wanted_blake3.contains(&emit::blake3_hash16(&c.bytes))));
+            (!wanted_blake3.is_empty() && wanted_blake3.contains(c.blake3())));
         println!("Filtered to {} containers matching {} SHA-256 hashes and {} BLAKE3 prefixes from {} and explicit pipeline dependencies", containers.len(), wanted.len(), wanted_blake3.len(), fpath.display());
     }
     let lds_mesh_free = emit::lds_mesh_free();
-    let face_lds_exempt_matched = containers
-        .iter()
-        .filter(|c| emit::is_default_face_program(&emit::blake3_hash16(&c.bytes)))
-        .count();
+    let face_matches = AtomicUsize::new(0);
     let scan_secs = t0.elapsed().as_secs_f64();
     println!(
-        "Total unique Xbox DXBC containers: {} (scanned in {:.2}s). Translating on {} threads (wave={}, rdna={}, view_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, shader_opt={} [wide={}, hoist={}], lds_mesh_free={}, face_lds_exempt={}/25, validate={})...",
-        containers.len(), scan_secs, jobs, max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, active_shader_opt, opt_wide, opt_hoist, lds_mesh_free, face_lds_exempt_matched, validate
+        "Total unique Xbox DXBC containers: {} (scanned in {:.2}s). Translating on {} threads (wave={}, rdna={}, view_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, shader_opt={} [wide={}, hoist={}], lds_mesh_free={}, validate={})...",
+        containers.len(), scan_secs, jobs, max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, active_shader_opt, opt_wide, opt_hoist, lds_mesh_free, validate
     );
 
     let t1 = Instant::now();
@@ -1064,6 +1067,7 @@ fn main() {
             let results = &results;
             let failures = &failures;
             let oversized_meshes = &oversized_meshes;
+            let face_matches = &face_matches;
             let validator_dll = &validator_dll;
 
             scope.spawn(move || {
@@ -1079,7 +1083,13 @@ fn main() {
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     if idx >= containers.len() { break; }
                     let c = &containers[idx];
-                    match emit::translate(&c.bytes) {
+                    // Use the same identity for policy lowering and the report,
+                    // so the whole pack is hashed only on translation workers.
+                    let hash = c.blake3();
+                    if emit::is_default_face_program(hash) {
+                        face_matches.fetch_add(1, Ordering::Relaxed);
+                    }
+                    match emit::with_program(hash, || emit::translate(&c.bytes)) {
                         Ok(mut shader) => {
                             let mut val_ok = true;
                             if let Some(v) = validator.as_mut() {
@@ -1363,8 +1373,8 @@ fn main() {
         0 => "PS", 1 => "VS", 2 => "GS", 5 => "CS", 13 => "MS", _ => "OTHER",
     };
 
-    let mut half_view_places = 0usize;
-    if half_views || records.iter().any(|r| !r.half_views.is_empty()) {
+    let half_view_places: usize = records.iter().map(|r| r.half_views.len()).sum();
+    if dump_half_views {
         let mut hv_tsv = String::from("sha256\tstage\tslot\tdword_offset\tsource\tsymbol\n");
         for r in &records {
             for &(slot, dword) in &r.half_views {
@@ -1378,7 +1388,6 @@ fn main() {
                     r.source_file.replace(['\t', '\r', '\n'], " "),
                     r.name.replace(['\t', '\r', '\n'], " "),
                 );
-                half_view_places += 1;
             }
         }
         fs::write(out_dir.join("half_views.tsv"), hv_tsv).expect("write half_views.tsv");
@@ -1391,7 +1400,7 @@ fn main() {
         if records.is_empty() { " (not written; no valid records)" } else { "" });
     let _ = writeln!(&mut report, "Pack size         : {:.2} MiB ({} bytes)", pack_bytes as f64 / (1024.0 * 1024.0), pack_bytes);
     let _ = writeln!(&mut report, "Raw DXIL total    : {:.2} MiB", total_dxil_bytes as f64 / (1024.0 * 1024.0));
-    let _ = writeln!(&mut report, "Target settings   : max_wave={}, rdna={}, view_heap_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, shader_opt={} (wide={}, hoist={}), lds_mesh_free={}, face_lds_exempt={}/25, validated={}", max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, active_shader_opt, opt_wide, opt_hoist, lds_mesh_free, face_lds_exempt_matched, validate);
+    let _ = writeln!(&mut report, "Target settings   : max_wave={}, rdna={}, view_heap_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, shader_opt={} (wide={}, hoist={}), lds_mesh_free={}, face_lds_exempt={}/25, validated={}", max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, active_shader_opt, opt_wide, opt_hoist, lds_mesh_free, face_matches.load(Ordering::Relaxed), validate);
     let _ = writeln!(&mut report, "Timing            : scan={:.2}s, translate={:.2}s ({} threads)", scan_secs, translate_secs, jobs);
     let _ = writeln!(&mut report, "Unique containers : {}", total_n);
     let _ = writeln!(&mut report, "Translated OK     : {} ({:.2}%)", standalone_count, (standalone_count as f64 * 100.0) / total_n.max(1) as f64);
@@ -1403,8 +1412,9 @@ fn main() {
         linked_summary.covered_meshes.len(),
         oversized_mesh_total,
     );
-    if half_views || half_view_places > 0 {
-        let _ = writeln!(&mut report, "Half-view places  : {half_view_places} (see half_views.tsv)");
+    if half_views || half_view_places > 0 || dump_half_views {
+        let tsv = if dump_half_views { " (see half_views.tsv)" } else { "" };
+        let _ = writeln!(&mut report, "Half-view places  : {half_view_places}{tsv}");
     }
     let _ = writeln!(&mut report, "Pack entries      : {}", records.len());
     let _ = writeln!(&mut report, "Translate failed  : {}", fail_count.load(Ordering::Relaxed));
@@ -1544,6 +1554,19 @@ fn main() {
 mod tests {
     use super::*;
     use victory_shader::emit::DirectHeapUsage;
+
+    #[test]
+    fn sha256_covers_both_padding_lengths() {
+        let input: Vec<u8> = (0..120).collect();
+        for (length, expected) in [
+            (55, "463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59"),
+            (56, "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562"),
+            (64, "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108"),
+            (120, "f52b23db1fbb6ded89ef42a23ce0c8922c45f25c50b568a93bf1c075420bbb7c"),
+        ] {
+            assert_eq!(hex_str(&sha256(&input[..length])), expected, "input length {length}");
+        }
+    }
 
     fn dummy_host_shader(half_views: Vec<(u8, u32)>) -> HostShader {
         HostShader {

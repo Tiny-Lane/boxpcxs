@@ -16,7 +16,7 @@
 //! interpolation modes, and root bindings are verified to remain identical.
 
 use super::container::{MESH_OUTPUT_LIMIT, SigElement, mesh_output_bytes};
-use super::{HostShader, translate};
+use super::{HostShader, PreparedShader};
 use crate::ShaderError;
 use crate::dxbc::{Container, FourCC, u32_at};
 use crate::native::HwStage;
@@ -193,9 +193,9 @@ fn mesh_inputs_match(inputs: &[Element], vertex: &[Element], primitive: &[Elemen
 /// can be omitted, if the linked mesh still exceeds 32 KiB, or if either
 /// linked stage changes its host bindings.
 pub fn link_mesh(
-    ms_container: &[u8],
+    ms_source: &PreparedShader<'_>,
     ms: &HostShader,
-    ps_container: &[u8],
+    ps_source: &PreparedShader<'_>,
     ps: &HostShader,
 ) -> Result<Option<(HostShader, HostShader)>, ShaderError> {
     if ms.stage != HwStage::Ms || ps.stage != HwStage::Ps || mesh_fits(&ms.dxil)? {
@@ -236,7 +236,7 @@ pub fn link_mesh(
             outputs,
             prims,
         },
-        || translate(ms_container),
+        || ms_source.translate(),
     )?;
     let linked_ps = if unread.is_empty() {
         ps.clone()
@@ -247,7 +247,7 @@ pub fn link_mesh(
                 outputs: Vec::new(),
                 prims: Vec::new(),
             },
-            || translate(ps_container),
+            || ps_source.translate(),
         )?
     };
     if !mesh_fits(&linked_ms.dxil)?
@@ -280,7 +280,7 @@ pub fn link_mesh(
 /// already fits, if no arbitrary output exists, if the linked mesh still
 /// exceeds 32 KiB, or if host bindings change.
 pub fn link_mesh_depth_only(
-    ms_container: &[u8],
+    ms_source: &PreparedShader<'_>,
     ms: &HostShader,
 ) -> Result<Option<HostShader>, ShaderError> {
     if ms.stage != HwStage::Ms || mesh_fits(&ms.dxil)? {
@@ -306,7 +306,7 @@ pub fn link_mesh_depth_only(
             outputs,
             prims,
         },
-        || translate(ms_container),
+        || ms_source.translate(),
     )?;
     if !mesh_fits(&linked_ms.dxil)? || !bindings_match(ms, &linked_ms) {
         return Ok(None);

@@ -408,7 +408,7 @@ impl<'a> Lower<'a> {
         out
     }
 
-    /// The node's title address, [`bvh::node_address`]: the descriptor's
+    /// The node's title address, `bvh::node_address`: the descriptor's
     /// base (dword 0 and the low byte of dword 1, in 256-byte units) plus
     /// `(pointer >> 3) << 6`.
     fn bvh_address(&mut self, word0: V, word1: V, pointer: V, pointer_high: Option<V>) -> (V, V) {
@@ -428,7 +428,7 @@ impl<'a> Lower<'a> {
         self.split64(a)
     }
 
-    /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
+    /// The box test (`bvh::boxes`): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
         let head = self.cur;
@@ -502,7 +502,7 @@ impl<'a> Lower<'a> {
                 .set_phi(phi, vec![(floats[n], wide_block), (halves[n], half_block)]);
             coords.push(phi);
         }
-        // The inverse direction held finite ([`bvh::boxes`]).
+        // The inverse direction held finite (`bvh::boxes`).
         let (most, least) = (
             self.s.m.f32(f32::MAX.to_bits()),
             self.s.m.f32((-f32::MAX).to_bits()),
@@ -566,7 +566,7 @@ impl<'a> Lower<'a> {
         ids
     }
 
-    /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
+    /// The triangle test (`bvh::triangle` of `bvh::triangle_vertices`):
     /// four result dwords, made in the current block.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
         let c = self.cur;

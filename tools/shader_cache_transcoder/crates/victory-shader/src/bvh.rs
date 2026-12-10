@@ -85,6 +85,7 @@ pub const RETURN_BARYCENTRICS: u32 = 1 << 24;
 pub const DESCRIPTOR_TYPE: u32 = 8;
 
 /// The ray as the instruction takes it.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ray {
     pub extent: f32,
@@ -94,6 +95,7 @@ pub struct Ray {
     pub inverse: [f32; 3],
 }
 
+#[cfg(test)]
 impl Ray {
     /// A ray with the inverse direction a program computes by division.
     pub fn new(origin: [f32; 3], direction: [f32; 3], extent: f32) -> Self {
@@ -107,12 +109,14 @@ impl Ray {
 }
 
 /// The kind of the node a pointer names.
+#[cfg(test)]
 pub fn kind(pointer: u64) -> u32 {
     (pointer & 7) as u32
 }
 
 /// The byte address of the node `pointer` names, for a descriptor whose
 /// first two dwords are `word0` and `word1`.
+#[cfg(test)]
 pub fn node_address(word0: u32, word1: u32, pointer: u64) -> u64 {
     let base = (u64::from(word1 & 0xff) << 32 | u64::from(word0)) << 8;
     base.wrapping_add((pointer >> 3) << 6)
@@ -122,6 +126,7 @@ pub fn node_address(word0: u32, word1: u32, pointer: u64) -> u64 {
 /// dwords; a 64-byte node's dwords 16-27 are not read) named by a pointer
 /// of this `kind`, with box sorting as `sort` says and the triangle return
 /// mode set.
+#[cfg(test)]
 pub fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4] {
     match kind & 7 {
         4 => boxes(&children(words), &boxes16(words), ray, sort),
@@ -132,11 +137,13 @@ pub fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4
 }
 
 /// A box node's four child pointers.
+#[cfg(test)]
 pub fn children(words: &[u32; 28]) -> [u32; 4] {
     [words[0], words[1], words[2], words[3]]
 }
 
 /// The four boxes of a 16-bit box node: minimum x y z, maximum x y z.
+#[cfg(test)]
 pub fn boxes16(words: &[u32; 28]) -> [[f32; 6]; 4] {
     std::array::from_fn(|b| {
         std::array::from_fn(|k| {
@@ -147,6 +154,7 @@ pub fn boxes16(words: &[u32; 28]) -> [[f32; 6]; 4] {
 }
 
 /// The four boxes of a 32-bit box node.
+#[cfg(test)]
 pub fn boxes32(words: &[u32; 28]) -> [[f32; 6]; 4] {
     std::array::from_fn(|b| std::array::from_fn(|k| f32::from_bits(words[4 + 6 * b + k])))
 }
@@ -161,6 +169,7 @@ pub fn vertex_map(k: u32) -> u32 {
 
 /// The vertices of triangle `k` (0-3) of a triangle node, the first being
 /// the one neither barycentric weighs, then I's, then J's.
+#[cfg(test)]
 pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
     let id = words[15] >> (8 * k);
     let (i, j) = (id & 3, id >> 2 & 3);
@@ -177,6 +186,7 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
 /// The box test: child pointers of the boxes the ray enters, `NONE` for
 /// the others; sorted by entry distance when `sort`, in child order
 /// otherwise.
+#[cfg(test)]
 pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
     // An infinite inverse (a direction component of 0) would turn an
     // origin exactly on a box's face into a NaN. (Maximum then minimum, as
@@ -225,6 +235,7 @@ pub const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
 /// axis, and the signs of the three edge functions decide, so a ray
 /// between two triangles that share an edge cannot miss both. Any NaN
 /// misses, and so does a triangle seen edge-on.
+#[cfg(test)]
 pub fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
     let d = ray.direction;
     let size = d.map(f32::abs);
@@ -274,6 +285,7 @@ pub fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
 }
 
 /// A 16-bit float as a 32-bit one (exact).
+#[cfg(test)]
 pub fn half_to_f32(h: u16) -> f32 {
     let sign = u32::from(h >> 15) << 31;
     let (exponent, mantissa) = (u32::from(h >> 10 & 0x1f), u32::from(h & 0x3ff));

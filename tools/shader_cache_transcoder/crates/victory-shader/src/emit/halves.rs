@@ -3,72 +3,72 @@
 //! half of, as a half float, moves 16-bit integers, like a d16 access
 //! ([`super::super::HostShader::half_views`]).
 
+use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 
-use super::{Fields, Inst, Lower, Operand, Reg, Role, RootType, Source, Value};
+use super::{Fields, Inst, Lower, Operand, Program, Reg, Role, RootType, Source, Value};
 
-impl<'a> Lower<'a> {
-    /// Whether every use of `value`, a typed buffer load's result, reads
-    /// one 16-bit half of it as a half float: a `v_fma_mix*` source with
-    /// its `op_sel_hi` bit set, or `v_cvt_f32_f16`. A program that takes a
-    /// format load apart like that reads a 16-bit integer view on the
-    /// console (the load gives the zero-extended integer, whose bits are a
-    /// half; a float view's value it would not take apart). A use is a
-    /// read as an operand ([`crate::ir::operand_reads`]): a later write of
-    /// the register reads the value only to keep it in the lanes EXEC
-    /// leaves alone, and a phi carries it on, its own uses counting. False
-    /// without a use.
-    pub(super) fn read_only_as_halves(&self, value: Value) -> bool {
-        let p = self.x.p;
-        let mut used = false;
-        let mut seen = HashSet::from([value]);
-        let mut todo = vec![value];
-        while let Some(value) = todo.pop() {
-            for b in &p.blocks {
-                for phi in b.phis.iter().filter(|phi| phi.args.contains(&value)) {
-                    if seen.insert(phi.value) {
-                        todo.push(phi.value);
-                    }
+const HALF: u8 = 1;
+const WHOLE: u8 = 2;
+
+/// Terminal operand uses reachable from each value, including through phis.
+/// Writes that retain a masked-off lane's old contents are not operand uses.
+#[derive(Default)]
+pub(super) struct HalfUses(FxHashMap<Value, u8>);
+
+impl HalfUses {
+    fn build(program: &Program) -> Self {
+        let mut uses = FxHashMap::<Value, u8>::default();
+        let mut phi_sources = FxHashMap::<Value, &[Value]>::default();
+        for block in &program.blocks {
+            for phi in &block.phis {
+                phi_sources.insert(phi.value, &phi.args);
+            }
+            for inst in &block.insts {
+                if inst.reads.is_empty() {
+                    continue;
                 }
-                for i in &b.insts {
-                    if !i.reads.iter().any(|r| r.1 == value) {
+                let operands = crate::ir::operand_reads(program, inst);
+                for &(reg, value) in &inst.reads {
+                    if !operands.contains(&reg) {
                         continue;
                     }
-                    let operands = crate::ir::operand_reads(p, i);
-                    let regs: Vec<Reg> = i
-                        .reads
-                        .iter()
-                        .filter(|r| r.1 == value && operands.contains(&r.0))
-                        .map(|r| r.0)
-                        .collect();
-                    if regs.is_empty() {
-                        continue;
-                    }
-                    used = true;
-                    let Fields::Valu(v) = &i.fields else {
-                        return false;
-                    };
-                    match i.name() {
-                        "v_cvt_f32_f16" => {}
-                        "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                            let whole = v.src.iter().enumerate().any(|(k, op)| {
-                                matches!(*op, Operand::Vector { reg, .. } if regs.contains(&Reg::V(reg)))
+                    let half = match (&inst.fields, inst.name()) {
+                        (Fields::Valu(_), "v_cvt_f32_f16") => true,
+                        (Fields::Valu(v), "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") => {
+                            !v.src.iter().enumerate().any(|(k, op)| {
+                                matches!(*op, Operand::Vector { reg: input, .. } if reg == Reg::V(input))
                                     && v.opsel_hi >> k & 1 == 0
-                            });
-                            if whole {
-                                return false;
-                            }
+                            })
                         }
-                        _ => return false,
+                        _ => false,
+                    };
+                    *uses.entry(value).or_default() |= if half { HALF } else { WHOLE };
+                }
+            }
+        }
+        // Walk from real reads back through their phi inputs. A flag crosses
+        // a phi input at most once, even for cyclic loop-carried values.
+        let mut pending: Vec<_> = uses.iter().map(|(&value, &flags)| (value, flags)).collect();
+        while let Some((value, flags)) = pending.pop() {
+            if let Some(inputs) = phi_sources.get(&value) {
+                for &input in *inputs {
+                    let entry = uses.entry(input).or_default();
+                    let added = flags & !*entry;
+                    if added != 0 {
+                        *entry |= added;
+                        pending.push((input, added));
                     }
                 }
             }
         }
-        used
+        Self(uses)
     }
+}
 
+impl<'a> Lower<'a> {
     /// Whether `inst` is a format load of whole dwords (not d16) whose
-    /// every channel is read only as halves ([`Self::read_only_as_halves`]).
+    /// results are used and each use reads just one half as a float.
     pub(super) fn format_load_read_as_halves(&self, inst: &Inst) -> bool {
         let Fields::Buffer {
             data: Some(Operand::Vector { reg, .. }),
@@ -88,9 +88,10 @@ impl<'a> Lower<'a> {
             Some("xyzw") => 4,
             _ => return false,
         };
+        let uses = self.half_uses.get_or_init(|| HalfUses::build(self.x.p));
         (0..count).all(|k| {
             inst.write(Reg::V(reg + k))
-                .is_some_and(|v| self.read_only_as_halves(v))
+                .is_some_and(|v| uses.0.get(&v) == Some(&HALF))
         })
     }
 

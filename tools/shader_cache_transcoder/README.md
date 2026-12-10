@@ -85,7 +85,7 @@ Optional offline generation flags:
 - `-HalfViews` (`--half-views`): lowers 16-bit half-float table places as
   unsigned integer views (`bit9` in `featureMask`, `bit2` in `targetFlags`),
   embeds canonical `(root_slot, dword_offset)` entries in `PCSH` v3 records
-  for affected shaders, and exports `half_views.tsv`
+  for affected shaders. Pass `--dump-half-views` to export `half_views.tsv`
   (`sha256\tstage\tslot\tdword_offset\tsource\tsymbol`) for runtimes that
   reinterpret 16-bit float/signed buffer SRVs and UAVs as unsigned integer views.
 - `-NoBvhEmptyBranch` (`--no-bvh-empty-branch`): disables the default

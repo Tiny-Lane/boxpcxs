@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rustc-hash = "2.1.4"
+smallvec = "1.16.6"
 thiserror.workspace = true
 zlib-rs.workspace = true
 
