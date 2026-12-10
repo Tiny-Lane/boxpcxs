@@ -1,10 +1,14 @@
 # D3D12 运行时问题与正确性审计
 
-> 基线：`main@be5c539`（2026-12-10，最新完整路线复核）。仅保留仍存在的故障、合同缺口、源码证据及验收条件；各批次验证记录见对应提交。性能设计与条件性冗余见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发的跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)。LArp 对照仅采用行为契约和独立测试，参考代码为 GPLv3；原对照基线 BoxPCXS `81c73ba`、LArp `9b3d8db`，旧版对照与验收历史可由 Git 查询，不再维护独立索引。
+> 基线：`main@7c764ba`（2026-12-11，跨仓清理及后续批次复核）。仅保留仍存在的故障、合同缺口、源码证据及验收条件；各批次验证记录见对应提交。性能设计与条件性冗余见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发的跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，跨仓非 D3D12 边界见[跨仓系统架构](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。LArp 对照仅采用行为契约和独立测试，参考代码为 GPLv3；原对照基线 BoxPCXS `81c73ba`、LArp `9b3d8db`，旧版对照与验收历史可由 Git 查询，不再维护独立索引。
 
 ## 1. 实机渲染故障
 
-最新实机反馈（2026-12-10，`verify_phaseprof_20261210_003`）：光照闪烁与 0x258 录制回归已于本轮修复并实机复验（`rec_fail=0`；派发边界屏障刷写消除Off 输入逐帧交替，见 `ca7e0d8`、`bf79e5f`）；人脸纹理串用仍在追踪。其他旧画面异常本轮观察未见明显问题，不把未复现的旧画面问题直接归为根因已修复。
+- **室内间接光噪点和红绿亮点（P0，待同镜头裁决）：** `verify_after_input_fix/shot3d_0015..0019` 的会见室与宿舍书架镜头有粗颗粒及红绿散点。因存档根目录解析切换导致首次启动菜单偏移了截图编号，`verify_after_input_fix/shot3d_0015` 实际与历史 `budgetdel_002/shot3d_0008`、`indoorprobe_020/shot3d_0011` 为同一会见室窗户/文件柜机位（旧运行该机位直接窗光与间接漫反射平滑、无红点阵列；同文件名 `budgetdel_002/shot3d_0015` 已推进至后续灰衣特写）。比较固定场景构图、曝光过渡阶段和捕获帧序，避免直接按文件编号配对。
+  - **可对照观测：** 旧运行的 alias pool 最终布局为 `n=460 ownMB=1474.5 heapMB=505.6`。`a806ddb` 的菜单和实机重试均为 `n=462 ownMB=1473.9 heapMB=522.3`。实机重试 26 个 3D 帧累计 `aliasCopies=237`，`budgetdel_002` 679 帧为 79，`indoorprobe_020` 215 帧为 790。`aliasCopies` 统计缓冲区 UAV 别名拷贝。确认纹理重叠需要具体资源 VA/PFN 和存活区间。
+  - **体纹理分配边界：** 用仅修改 `TEXTURE3D` 布局及放置查询的 DLL 做单变量复测。隐式 UAV 体纹理达到 64 KiB 时使用共享 RDNA2 模式规则。已编码 4 KiB 流式内容保留原地址公式，旧归档的精确尺寸校验继续有效。`verify_indoor_volume_20261211_002227_059` 的 Trace 关闭对照保留了 `0.50` 锐化。原 DLL 为 `n=462 heapMB=522.3`，体纹理版为 `n=462 heapMB=534.6`，两边缓冲区别名拷贝都为 0；旧版拓扑未复现。隔离版字幕捕获处于过曝过渡，未取得与原报问题相同的书架帧。
+  - **剩余隔离项：** `EmitPostbuildInfos` 的 fence 后发布需按目标 VA 和生产者确认保护页拒绝归属。`hwrt_telemetry copies` 统计加速结构复制，两份旧运行也出现通用保护页丢弃。保留发布顺序和写权限检查。`RECTLIST` 的 1 ULP 共边误判已有独立像素回归，实际宿舍降噪 pass 是否命中该输入仍待采集相应顶点、PSO 和覆盖结果。最终 DLL 在 `sharpness-zero/session/verify_integrated/shot3d_0015.png` 取得近似同机位书架帧，`sharp=0:0.00` 下绿盒下方仍有可见的密集亮点。关闭 RCAS 仍能复现。截图的曝光和字幕时间不同，锐化的放大量需要匹配帧确认。
+  - **关闭条件：** 固定存档、同包及相同 FSR 配置下重拍书架镜头。对比亮点和间接光颗粒，检查资源放置、`rec_fail`、`close_fail`、设备移除及退出清理。
 - **角色脸颈材质（P0）：** 最新反馈仍串用纹理；此前窗口合成前 P0 已出现规则图块，跨镜头持续，轮次间图样变化。先捕获同一固定镜头正确/错误脸部 Draw 的 PSO/Shader、实际动态索引与 root constant 原始值、title heap/table 基址和精确槽、原始 token、record/lease/发布代次、Native SRV 的 resource identity/format/mip/slice/plane、VA/PFN、共享内容/COW 状态、上传来源与完成 fence，并读回绑定纹理实际 GPU 字节，逐像素关联面部输出。区分 A) 根索引或常量/表映射错位（R137）、B) descriptor 内容/record 误复用或旧 backing（R142）、C) 多 VA 内容共享和写时分离/复查、D) Detile/上传字节错误。现行 `7791f92` 已增加根索引回绕/未对齐/移位越界及缺常量拒绝路径，仍须以真实 shader/host 对照核实合法索引与暂存覆盖；上传代次快速跳过已删除块压缩跨帧分支强制摘要核对（`d15616a`）；同原生资源多标题地址反查上传仍为候选生产者，须以摘要条目地址与实际上传源不一致计数及 GPU 字节裁决后实施按地址解析修复，未取得运行时证据前不扩大改动。 R137 的计算修复须对齐 Victory 实际 32 位移位/加法、取整/对齐及范围语义，不能仅靠拒绝合法索引、将缺失常量默认为零或只观察 CPU 言称正确；先核对真实 shader 算术再改 host。按同内容不同 VA 后仅一侧写入、不同纹理相邻动态槽、重绑定/同址 PFN 换代、旧 lease 在途与新 lease 同时读回构建独立 GPU 反例。保留真实 Draw 和完整材质，关闭条件为固定路线及跨轮次正确纹理身份/字节与脸部像素一致。
 - **旧画面问题的回归边界（非当前实机优先故障）：** 囚服网格拉伸、深度细线、餐厅细节延迟本轮反馈未见明显异常，先维持固定镜头/路线回归，不单独投入大范围重构。若再次出现，分别按 G-buffer 首个异常三角及蒙皮顶点写入、深度/模板首次错误生产、几何上传/请求/LOD 与预算时间线追踪；原始分析见 Git 历史。
 - **曝光与输出验证：** R32_FLOAT 已捕获样本来自 HiZ；曝光生产者已指认为 Reset/Calculate 两类 1x1 FP32x4 绘制（摘要首 8 字节实测确认），逐帧标量值记录仍受探针场景归属限制，属诊断残余，不影响渲染；P13 编码域预乘 alpha 的标题 plane 格式与约定待核，部分输入公式不保持白值，须作两组对照。P11 物理 HDR 跨屏需在实际能力切换时验证输出能力和白电平。Gbuffer PROBE 子路径对小于 `320x180` 或非单层目标的限制须核对诊断合同，不改变真实渲染行为。
@@ -38,17 +42,15 @@
 - **C03-CopyMemoryOrder（残余）：** UMA 支撑范围已改为可见失败，纯 CPU 范围保留录制期复制；仍须按实际 backing 实现原命令位置的有序 GPU Copy（保留映射 lease 与原生资源保活），并补同范围录制先后及跨 CPU/GPU 生产者对照后方可放行 UMA 范围。
 - **C03-PipelineStatistics（功能合同残余）：** 主线已存在 D24S8 内部 seed/回写与打开的 Pipeline Statistics 查询冲突时的 fail-closed 守卫（`fcc3dc5`，`cmdlist_core_internal.h::DepthTwinPipelineStatisticsConflict`；`622f8e1` 调整测试注册顺序，`depth-twin-pipeline-statistics-guard` 在 `c93eb31` 同批 Strict 门禁通过）。当前残余是合法标题统计区间与必要内部 blit 同时出现时，尚无透明、精确的统计隔离实现；守卫拒绝保护数据，不能替代标题统计功能。若标题实际触发，按原命令顺序分段汇总真实统计，排除内部 pass 且保留遮挡计数、谓词、Begin/End/Resolve、Reset、Bundle 及失败语义。以含 seed、两类回写的 GPU 统计值对照和完整套件（包含设备创建/销毁）验收，避免重新引入历史设备创建干扰。
 - **C06、Q3/Q4、R129、C04/C06 消费者等待（残余）：** Detile/Copy 过滤等待已对在途孤儿返回原始 Signal 错误；仍缺外部不透明命令与 split 时点全链路、未过滤等待的孤儿覆盖、跨队列相交/不相交资源与真实消费者 GPU 数据顺序的定向预言机。保留当前完整依赖证明门和保守队列尾回退，本轮实际 Present Held 等待已成为高优先级热点，关键链及可消除开销见架构报告 §3.8.1；仍保留所有真实 producer 与失败保护，不以删除依赖或提前释放资源优化。
-- **R02 / R151 消费者退休证明（P0，失败边界）：** `c93eb31` 已覆盖 `SparseCopyQueue` 普通提升和 Shutdown 的事务式快照更新及旧 fence 水位保留；剩余跨模块证明独立核查。`srv_backing/srv_backing_decode.cpp::SnapshotActiveConsumerFences` 在 Failed/共享快照分配失败时返回无 fence 数据，`DrainMaturedRestingPiecesLocked` 以新快照替换原未完整证明的快照；上游 `scarlett_command_submission.cpp::TrySnapshotActiveQueueFences` 采样 `lastSignaledValueAtomic_`（1527），`TryCollectActiveTitleQueueFencePoints` 已对零水位且有待决批次的 Direct/Compute 队列返回不完整（执行后 Signal 失败的未标记批次不再误报完整）；已完成水位忽略仍保留。仍须核实 provider/collector 部分收集、旧队列注销与较晚空快照时的原始依赖覆盖。已标记水位之后的未标记尾批次已由未标记待决计数覆盖（`2884e72`：队列维护未标记待决批次原子计数，收集器在该计数大于零时返回不完整，直至后续成功标记并越过水位）；`queue_async_sync.cpp` 独占排空守卫的同类跳过逻辑仍按 C06 残余处理，不在本批扩大。不能仅用新空快照推定旧消费者已完成；完整性不足时保留已知水位及原资源，等待原提交代次的可靠覆盖 marker 或保守隔离。补真实 Direct/Compute gated read、收集/分配失败、失败 Signal 与恢复 marker、队列销毁及旧部分集合保留的 GPU 字节和回收时机断言；保持 copy/purge/upload-use 四项退休合同，不恢复时间宽限。此项为源码证明缺口，非已复现实机故障；不重复登记已通过的 SparseCopyQueue 事务发布修复。Detile 共用的性能条件见架构报告。
-- **API-06：** 异步提交启用时直接提交 Bundle 的拒绝仍缺断言，须验证错误结果与栅栏不完成。
-- **WAIT-01（残余）：** 地址校验顺序已统一（比较码/标志/地址校验后 ALWAYS 视为满足），未知比较码与高位标志原已可见失败；仍缺录制期矩阵断言与“待完成生产者存在时先保持、完成后复查仍不可读则依赖失败”的用例。
+- **R02 / R151 消费者退休证明（P0，失败边界）：** `c93eb31` 已覆盖 `SparseCopyQueue` 普通提升和 Shutdown 的事务式快照更新及旧 fence 水位保留；`209b685` 已在 `srv_backing/srv_backing_decode.cpp::DrainMaturedRestingPiecesLocked`（2022–2035）限制仅在 `fresh.state == Complete && fresh.fences != nullptr` 时才替换未决快照（拒绝以空快照覆写未完整证明的旧快照）；已标记水位之后的未标记尾批次已由 `2884e72` 的未标记待决批次原子计数覆盖（上游 `scarlett_command_submission.cpp::TrySnapshotActiveQueueFences` 采样 `lastSignaledValueAtomic_`，行 1531）。当前残余是：1) 旧队列在退休前已注销而其余活跃队列返回**非空**完整 `fresh.fences` 时，新快照仍可能覆盖原未完整快照却未证明已注销旧队列排空；2) provider/collector 部分收集或分配失败、执行后失败 `Signal` 与恢复 marker、`queue_async_sync.cpp` 独占排空守卫同类跳过逻辑（按 C06 残余处理）仍缺端到端证明。完整性不足时必须保留已知水位及原资源，等待原提交代次的可靠覆盖 marker 或保守隔离。补真实 Direct/Compute gated read、收集/分配失败、失败 Signal 与恢复 marker、队列销毁及旧部分集合保留的 GPU 字节和回收时机断言；保持 copy/purge/upload-use 四项退休合同，不恢复时间宽限。此项为源码证明缺口，非已复现实机故障；Detile 共用的性能条件见架构报告。
+- **API-06：** 异步提交启用时（`PC_COMPAT_D3D12_ASYNC_SUBMIT=1`）直接提交 Bundle 的拒绝仍缺端到端队列断言，须验证错误结果与栅栏不完成。
+- **WAIT-01（残余）：** 录制期比较码/标志/地址校验矩阵已覆盖（`test_queue_sync.cpp:556–596`）；仍缺“待完成生产者存在时 `GpuValueSyncHub::CheckValueWait` 先保持、完成后复查仍不可读则依赖失败”的用例。
 - **P05（残余）：** Bundle 已失效化固定功能去重缓存，内部 pass 恢复已补齐模板/混合/深度界限重播，原生调用次数已有精确计数断言；仍缺 CPU 时间量化与 Bundle 交错的端到端像素断言。
 
 ### API 与查询边界
 
-- **D3D-05 / NEW-MINE2-3（残余）：** 索引越界已改为记录 `E_INVALIDARG`、类型组合检查已前移至索引与投影忽略之前；创建端 `SetPrivateData` 返回值已检查并向上传播（`e7bbeff`：注册函数返回 HRESULT，创建端失败时释放已创建签名并返回该错误，读回校验保留）；尚缺索引等于计数、类型不匹配与两者并存的负例。
 - **D3D-06：** 用真实 Shader Pack 复验异步 Compute PSO 的包装对象本地私有数据与设备查询语义。
-- **OBS：** 设备销毁时回调显式注销需核查，补同设备两次创建且每事件单次采样的验证。
-- **PSO 磁盘作用域：** 硬件身份完整性门已实施；软件、远程适配器排除策略需核定，同时保留软件测试夹具/开发环境的正式磁盘库路径。
+- **PSO 磁盘作用域：** 硬件身份完整性门已实施；软件、远程适配器排除策略（`DXGI_ADAPTER_FLAG_SOFTWARE` / `DXGI_ADAPTER_FLAG_REMOTE`）需核定，同时保留软件测试夹具/开发环境的正式磁盘库路径。
 - **P04-WideDispatch：** 偏移根字 ABI、直接 X 轴分段及受限间接展开属于现行实现，间接签名已调整为 CONSTANT 后接 DISPATCH，Native Compute 已有单轴上限保护，生产包尚未切换。旧包/不支持签名安全处理、单轴超限 GPU 拒绝回归、端到端全局索引与末组、实际宽网格触发边界详见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，由该文档统一维护验证范围。
 
 ## 4. 验收约束
