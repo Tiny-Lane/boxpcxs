@@ -1,6 +1,6 @@
 # D3D12 运行时问题与正确性审计
 
-> 基线：`main@3ec70e1`（2026-12-10）。仅保留仍存在的故障、合同缺口、源码证据及验收条件；本轮为文档合并，没有重新执行测试。性能设计与条件性冗余见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发的跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)。LArp 对照仅采用行为契约和独立测试，参考代码为 GPLv3；原对照基线 BoxPCXS `81c73ba`、LArp `9b3d8db`，旧版对照与验收历史可由 Git 查询，不再维护独立索引。
+> 基线：`main@3ef96f8`（2026-12-10）。仅保留仍存在的故障、合同缺口、源码证据及验收条件；本轮为文档合并，没有重新执行测试。性能设计与条件性冗余见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发的跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)。LArp 对照仅采用行为契约和独立测试，参考代码为 GPLv3；原对照基线 BoxPCXS `81c73ba`、LArp `9b3d8db`，旧版对照与验收历史可由 Git 查询，不再维护独立索引。
 
 ## 1. 实机渲染故障
 
@@ -38,9 +38,9 @@
 ### 顺序及队列契约
 
 - **C03-CopyMemoryOrder：** `0x1F0` 在录制期 CPU 复制，队列尾写在 GPU 完成后发布；单侧 backing 与 CPU/GPU 混合范围存在旧值风险。按实际 backing 使用有序 GPU Copy 或分段提交延期，保留映射 lease 和原命令位置顺序；同范围录制先后及跨 CPU/GPU 生产者对照。
-- **C03-PipelineStatistics / NEW-INT-5：** D24S8 内部 seed 与回写可污染 Stats 区间。独立原型提交为 `e80403a`；单独运行及两用例组合通过，完整绑定套件中守卫用例后硬件设备创建持续失败（`0x887A0007`），尚需定位设备状态污染。分段汇总真实统计且保留遮挡计数与标题锁存谓词，在完整套件顺序下复现、修复并验收后才可集成。
+- **C03-PipelineStatistics（功能合同残余）：** 主线已存在 D24S8 内部 seed/回写与打开的 Pipeline Statistics 查询冲突时的 fail-closed 守卫（`fcc3dc5`，`cmdlist_core_internal.h::DepthTwinPipelineStatisticsConflict`；`622f8e1` 调整测试注册顺序，`depth-twin-pipeline-statistics-guard` 在 `c93eb31` 同批 Strict 门禁通过）。当前残余是合法标题统计区间与必要内部 blit 同时出现时，尚无透明、精确的统计隔离实现；守卫拒绝保护数据，不能替代标题统计功能。若标题实际触发，按原命令顺序分段汇总真实统计，排除内部 pass 且保留遮挡计数、谓词、Begin/End/Resolve、Reset、Bundle 及失败语义。以含 seed、两类回写的 GPU 统计值对照和完整套件（包含设备创建/销毁）验收，避免重新引入历史设备创建干扰。
 - **C06、Q3/Q4、R129、C04/C06 消费者等待：** 补外部不透明命令与 split 时点全链路，以及 Direct 等待 Copy 孤立值、跨队列相交/不相交资源、真实消费者 GPU 数据顺序。保留当前完整依赖证明门和保守队列尾回退，不扩大已无可观测热点的等待优化。
-- **R02：** post-Execute Signal 失败的退休/保活合同须专项复核，独立于已结束的实机设备挂起调查；Detile 共用的性能条件见架构报告。
+- **R02 / R151 消费者退休证明（P0，失败边界）：** `c93eb31` 已覆盖 `SparseCopyQueue` 普通提升和 Shutdown 的事务式快照更新及旧 fence 水位保留；剩余跨模块证明独立核查。`srv_backing/srv_backing_decode.cpp::SnapshotActiveConsumerFences` 在 Failed/共享快照分配失败时返回无 fence 数据，`DrainMaturedRestingPiecesLocked` 以新快照替换原未完整证明的快照；上游 `scarlett_command_submission.cpp::TrySnapshotActiveQueueFences` 采样 `lastSignaledValueAtomic_`（1527），`scarlett_command_submission.h::TryCollectActiveTitleQueueFencePoints` 忽略零水位/已完成水位。须核实 Execute 已发出而 Signal 未成功、provider/collector 部分收集、旧队列注销与较晚空快照时的原始依赖覆盖。不能仅用新空快照推定旧消费者已完成；完整性不足时保留已知水位及原资源，等待原提交代次的可靠覆盖 marker 或保守隔离。补真实 Direct/Compute gated read、收集/分配失败、失败 Signal 与恢复 marker、队列销毁及旧部分集合保留的 GPU 字节和回收时机断言；保持 copy/purge/upload-use 四项退休合同，不恢复时间宽限。此项为源码证明缺口，非已复现实机故障；不重复登记已通过的 SparseCopyQueue 事务发布修复。Detile 共用的性能条件见架构报告。
 - **API-06：** 异步提交启用时直接提交 Bundle 的拒绝仍缺断言，须验证错误结果与栅栏不完成。
 - **WAIT-01：** 无效等待形式的录制与执行可见结果须先核定合同，再统一记录失败、视为满足或队列失败的处理；补未知比较码、零地址、不可读地址和高位标志。
 - **P05：** 验证内部 pass、Bundle 与 Reset 交错后固定功能状态恢复及重播，并量化原生调用与 CPU 时间。
