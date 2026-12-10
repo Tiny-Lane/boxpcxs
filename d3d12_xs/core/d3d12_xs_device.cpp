@@ -379,6 +379,9 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
     const ULONG remaining = self->refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
     if (remaining == 0u) {
         DrainOrderedAsyncSubmitLaneForGlobalSync();
+        // Root-VA stable caches on every thread drop their strong resource
+        // references at their next lookup/store once the generation moves.
+        BumpGraphicsRootVaStableCacheGeneration();
         device_detail::DestroyDeviceFastState(self);
         if (self->vramBudget) {
             self->vramBudget->RegisterReclaimCallback(nullptr, nullptr);

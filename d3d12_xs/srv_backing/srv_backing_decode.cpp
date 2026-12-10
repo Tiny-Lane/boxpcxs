@@ -2033,6 +2033,14 @@ private:
         }
         size_t drained = 0u;
         size_t wp = 0u;
+        // Single-drain memo (NEW-RES-10): fragments sharing one snapshot
+        // object repeat the same completion query. Only completed results
+        // are memoized, by snapshot identity, and the table dies with this
+        // call; incomplete results are re-queried on a later drain. Fence
+        // completion is monotonic, so a true verdict stays true here.
+        static constexpr size_t kCompletedMemoCap = 8u;
+        const std::vector<pc_compat::uma_upload::ConsumerQueueFencePoint>* completedMemo[kCompletedMemoCap]{};
+        size_t completedMemoCount = 0u;
         for (size_t i = 0u; i < restingPieces_.size(); ++i) {
             auto& rp = restingPieces_[i];
             const bool fenceReady = (rp.retireCopyFence == 0ull || completedCopyFence >= rp.retireCopyFence);
@@ -2047,8 +2055,27 @@ private:
             if (fenceReady &&
                 rp.retireConsumerSnapshot.state !=
                     pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Failed) {
-                consumerReady = !rp.retireConsumerSnapshot.fences ||
-                    pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*rp.retireConsumerSnapshot.fences);
+                const auto& snapshotFences = rp.retireConsumerSnapshot.fences;
+                if (!snapshotFences) {
+                    consumerReady = true;
+                } else {
+                    bool memoHit = false;
+                    for (size_t m = 0u; m < completedMemoCount; ++m) {
+                        if (completedMemo[m] == snapshotFences.get()) {
+                            memoHit = true;
+                            break;
+                        }
+                    }
+                    if (memoHit) {
+                        consumerReady = true;
+                    } else {
+                        consumerReady =
+                            pc_compat::uma_upload::AreConsumerQueueFencesCompleted(*snapshotFences);
+                        if (consumerReady && completedMemoCount < kCompletedMemoCap) {
+                            completedMemo[completedMemoCount++] = snapshotFences.get();
+                        }
+                    }
+                }
             }
             // Registration gave the decoder a use before the piece became
             // withdrawable. That use can only move downstream to a pending copy

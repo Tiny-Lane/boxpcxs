@@ -1731,6 +1731,12 @@ private:
                 break;
             }
         }
+        // Single-pass memo (NEW-RES-10): entries adopting the fresh snapshot
+        // share identical fence copies; compute its completion once and
+        // reuse it for those entries below. No result survives this pass.
+        std::vector<char> adoptedFlags;
+        bool haveFreshCompleted = false;
+        bool freshCompleted = false;
         if (hasUnresolved && device_) {
             std::vector<uma_upload::ConsumerQueueFencePoint> freshFences;
             const auto freshStatus =
@@ -1738,24 +1744,36 @@ private:
                     .TryCollectActiveConsumerQueueFences(device_, freshFences);
             if (freshStatus == uma_upload::ConsumerFenceSnapshotStatus::Complete) {
                 try {
-                    for (auto& deferred : deferredUnmaps_) {
+                    adoptedFlags.assign(deferredUnmaps_.size(), 0);
+                    for (size_t i = 0u; i < deferredUnmaps_.size(); ++i) {
+                        auto& deferred = deferredUnmaps_[i];
                         if (deferred.consumerSnapshotStatus !=
                                 uma_upload::ConsumerFenceSnapshotStatus::Complete) {
                             deferred.consumerSnapshotStatus = freshStatus;
                             deferred.consumerFences = freshFences;
+                            adoptedFlags[i] = 1;
                         }
                     }
+                    freshCompleted =
+                        uma_upload::AreConsumerQueueFencesCompleted(freshFences);
+                    haveFreshCompleted = true;
                 } catch (...) {
                     // Allocation failure leaves entries unresolved for a later pass.
+                    adoptedFlags.clear();
+                    haveFreshCompleted = false;
                 }
             }
         }
         size_t write = 0u;
         for (size_t i = 0u; i < deferredUnmaps_.size(); ++i) {
             auto& deferred = deferredUnmaps_[i];
+            const bool fencesCompleted =
+                (haveFreshCompleted && i < adoptedFlags.size() && adoptedFlags[i] != 0)
+                    ? freshCompleted
+                    : uma_upload::AreConsumerQueueFencesCompleted(deferred.consumerFences);
             if (deferred.consumerSnapshotStatus !=
                     uma_upload::ConsumerFenceSnapshotStatus::Failed &&
-                uma_upload::AreConsumerQueueFencesCompleted(deferred.consumerFences) &&
+                fencesCompleted &&
                 AppendPendingUnmapLocked(
                     deferred.resource, deferred.startTile, deferred.tileCount, deferred.retiredTiles, {})) {
                 continue;

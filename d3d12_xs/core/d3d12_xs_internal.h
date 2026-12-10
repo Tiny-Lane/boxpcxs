@@ -1023,6 +1023,11 @@ void RestoreShadingRateAfterInternalBlit(ScarlettCommandList* list) noexcept;
 // root-VA stable cache so its strong references do not outlive list Reset.
 void ClearCurrentThreadGraphicsRootVaStableCache() noexcept;
 
+// Defined in translated_gfx.cpp; advances the stable-cache generation so
+// every thread's cache drops its strong references at its next lookup or
+// store. Called when a device is finally released.
+void BumpGraphicsRootVaStableCacheGeneration() noexcept;
+
 // Bounded, differential GPU-to-CPU publication for known slot-memory UAVs.
 // SIZE_MAX means that no safe backing was resolved or readback was unavailable.
 size_t BeginSmallSlotMemoryReadback(ScarlettCommandList* list, UINT64 titleAddress) noexcept;

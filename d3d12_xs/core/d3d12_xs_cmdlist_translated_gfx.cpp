@@ -375,11 +375,15 @@ thread_local bool g_lastRootVaRecordedGpuCopy = false;
 //
 // Lifetime boundary: each entry holds a strong ComPtr reference. Entries
 // are released only when their direct-mapped forward slot is overwritten
-// by a different key, or when ClearCurrentThreadGraphicsRootVaStableCache()
-// runs (the command-list Reset path). They are intentionally not released
+// by a different key, when ClearCurrentThreadGraphicsRootVaStableCache()
+// runs (the command-list Reset path), or when the cache generation moves
+// (device final release, checked at next lookup/store on this thread).
+// They are intentionally not released
 // by the thread_local destructor: recording threads are long-lived, so
 // overwrite and the explicit clear are the release points that bound how
-// long retired native resources stay resident.
+// long retired native resources stay resident. An idle thread therefore
+// retains at most kSlots strong references until its next lookup, store,
+// or Reset; budget trimming cannot reclaim those references remotely.
 struct GraphicsRootVaStableCache {
     static constexpr size_t kSlots = 64u;
     struct Entry {
@@ -413,6 +417,19 @@ struct GraphicsRootVaStableCache {
     };
     std::array<Entry, kSlots> entries{};
     std::array<ReverseEntry, kReverseSlots> reverse{};
+    // Cache generation observed at last sync; a mismatch against the global
+    // generation clears every entry (releasing strong references) before
+    // further lookup or store on this thread.
+    UINT64 generation = 0ull;
+
+    void SyncGeneration(std::atomic<UINT64>& globalGeneration) noexcept
+    {
+        const UINT64 cur = globalGeneration.load(std::memory_order_relaxed);
+        if (generation != cur) {
+            Clear();
+            generation = cur;
+        }
+    }
 
     static size_t SlotFor(UINT64 registryId, UINT64 lookupVa,
                           D3D12_ROOT_PARAMETER_TYPE type) noexcept
@@ -447,6 +464,7 @@ struct GraphicsRootVaStableCache {
         }
     }
 };
+std::atomic<UINT64> g_graphicsRootVaStableCacheGeneration{1ull};
 thread_local GraphicsRootVaStableCache g_graphicsRootVaStableCache{};
 
 bool LookupGraphicsRootVaStableBase(
@@ -458,7 +476,8 @@ bool LookupGraphicsRootVaStableBase(
     if (!resource || !gpuVa) {
         return false;
     }
-    const auto& cache = g_graphicsRootVaStableCache;
+    auto& cache = g_graphicsRootVaStableCache;
+    cache.SyncGeneration(g_graphicsRootVaStableCacheGeneration);
     const auto& rev = cache.reverse[GraphicsRootVaStableCache::ReverseSlotFor(resource, gpuVa, type)];
     if (!rev.valid || rev.forwardIndex >= g_graphicsRootVaStableCache.kSlots) {
         return false;
@@ -604,6 +623,7 @@ try
                     entry.backingBytes == meta.backingBytes &&
                     entry.nativeBaseOffset == meta.nativeBaseOffset &&
                     entry.isProjectedBuffer == meta.isProjectedBuffer) {
+                    g_graphicsRootVaStableCache.SyncGeneration(g_graphicsRootVaStableCacheGeneration);
                     const size_t stableSlot =
                         GraphicsRootVaStableCache::SlotFor(registryId, lookupVa, type);
                     auto& stable = g_graphicsRootVaStableCache.entries[stableSlot];
@@ -4294,6 +4314,13 @@ using namespace translated_ia;
 void ClearCurrentThreadGraphicsRootVaStableCache() noexcept
 {
     translated_gfx_detail::g_graphicsRootVaStableCache.Clear();
+    translated_gfx_detail::g_graphicsRootVaStableCache.generation =
+        translated_gfx_detail::g_graphicsRootVaStableCacheGeneration.load(std::memory_order_relaxed);
+}
+
+void BumpGraphicsRootVaStableCacheGeneration() noexcept
+{
+    translated_gfx_detail::g_graphicsRootVaStableCacheGeneration.fetch_add(1ull, std::memory_order_relaxed);
 }
 
 bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command) noexcept
