@@ -2021,7 +2021,12 @@ private:
         if (hasUnresolved) {
             if (ID3D12Device* const dev = ownerDevice_.load(std::memory_order_acquire)) {
                 const ConsumerFenceSnapshot fresh = SnapshotActiveConsumerFences(dev);
-                if (fresh.state == pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                // Replace only with a non-empty complete set. An empty/all-complete
+                // fresh snapshot (fences == nullptr) cannot distinguish "no
+                // consumers" from "consumers completed and unregistered since
+                // retire", so unresolved pieces stay conservatively retained.
+                if (fresh.state == pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete &&
+                    fresh.fences) {
                     for (auto& rp : restingPieces_) {
                         if (rp.retireConsumerSnapshot.state !=
                             pc_compat::uma_upload::ConsumerFenceSnapshotStatus::Complete) {
