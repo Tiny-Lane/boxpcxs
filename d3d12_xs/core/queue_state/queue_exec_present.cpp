@@ -1373,14 +1373,22 @@ HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 v
     const auto order = writebacks.LockSubmission(self);
     const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
     if (FAILED(dependencyHr)) return dependencyHr;
-    const auto native = pc_compat::ScarlettFence::NativeReference(fence);
     HRESULT hr = writebacks.CheckSignalPublication(self);
     if (hr == S_FALSE) return hr;
     if (SUCCEEDED(hr)) {
-        hr = native.Get() != fence ? self->submission.SignalExternalFence(native.Get(), value)
-            : self->submission.WithActiveQueue([fence, value](ID3D12CommandQueue* queue) {
+        if (const auto wrapper = pc_compat::ScarlettFence::WrapperReference(fence)) {
+            UINT64 marker = 0ull;
+            hr = self->submission.SignalExternalFence(wrapper->NativeFence(), value, &marker);
+            // The marker is exact for this native submission. The latest
+            // queue-wide marker can already cover unrelated later work.
+            if (wrapper->RecordQueueSignal(value, self->submission.CachedCompletionFenceRaw(), marker)) {
+                HeldQueueHub::Instance().NotifyNativeSignalSubmitted();
+            }
+        } else {
+            hr = self->submission.WithActiveQueue([fence, value](ID3D12CommandQueue* queue) {
                 return queue->Signal(fence, value);
             });
+        }
     }
     // Avoid flooding the ring with tens of thousands of ordinary frame
     // signals. The held-front trace records the actual blocked signal.
@@ -1397,16 +1405,27 @@ HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 v
     return hr;
 }
 
-HRESULT CheckTitleFenceWait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value) noexcept
+HRESULT CheckTitleFenceWait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value,
+                            RequiredCrossQueueFenceWait& outWait) noexcept
 {
     HRESULT observedRemoved = S_OK;
     if (IsDeviceRemovedObserved(&observedRemoved)) return observedRemoved;
     const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
     if (FAILED(dependencyHr)) return dependencyHr;
-    const auto native = pc_compat::ScarlettFence::NativeReference(fence);
-    const HRESULT hr = pc_compat::CheckFenceProgress(native.Get(), value);
+    const auto wrapper = pc_compat::ScarlettFence::WrapperReference(fence);
+    const HRESULT hr = pc_compat::CheckFenceProgress(wrapper ? wrapper->NativeFence() : fence, value);
     if (IsDeviceRemovedHResult(hr)) MarkDeviceRemovedObserved(hr);
-    return hr;
+    if (hr != S_FALSE || !wrapper) return hr;
+
+    // Never send a future title wait to the GPU. This marker is from a
+    // completed CPU submission and cannot be rewound by title fence writes.
+    wrapper->GetSubmittedQueueSignal(value, outWait.fence, outWait.value);
+    if (!outWait.fence) return S_FALSE;
+    if (outWait.fence.Get() == self->submission.CachedCompletionFenceRaw()) {
+        // The producer precedes this consumer on the same native queue.
+        outWait = {};
+    }
+    return S_OK;
 }
 
 } // namespace queue_sync_detail
@@ -1431,9 +1450,13 @@ HRESULT DispatchSynchronousFenceOp(ScarlettCommandQueue* self, ID3D12Fence* fenc
         return S_OK;
     }
     const bool signal = kind == HeldQueueOp::Kind::Signal;
-    const HRESULT hr = signal ? SignalImmediate(self, fence, value)
-                              : CheckTitleFenceWait(self, fence, value);
+    RequiredCrossQueueFenceWait titleFenceWait{};
+    HRESULT hr = signal ? SignalImmediate(self, fence, value)
+                        : CheckTitleFenceWait(self, fence, value, titleFenceWait);
     if (!signal) {
+        if (hr == S_OK && titleFenceWait.fence) {
+            hr = EnqueueRequiredFenceWaits(self, {&titleFenceWait, 1u});
+        }
         sync_diag::Note(sync_diag::TitleFenceWait, sync_diag::Ptr(self),
             sync_diag::Ptr(fence), value, hr == S_OK, static_cast<UINT32>(hr));
     }
@@ -1549,7 +1572,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         LogDeviceRemovedOnce(self, "PresentX", observedRemoved, count, 0ull);
         return observedRemoved;
     }
-    if (HeldQueueHub::Instance().HasAnyHeld()) {
+    if (HeldQueueHub::Instance().HasRetainedWorkFor(self)) {
         // Present orders only its own queue and leaves a timed-out recording
         // retained for the producer to release later.
         g_presentHeldQueueWaitCalls.fetch_add(1ull, std::memory_order_relaxed);

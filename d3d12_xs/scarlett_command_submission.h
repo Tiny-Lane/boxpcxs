@@ -454,7 +454,9 @@ public:
         return FAILED(hr) ? hr : std::forward<Operation>(operation)(queue_.Get());
     }
 
-    HRESULT SignalExternalFence(ID3D12Fence* fence, UINT64 value);
+    // Capture the marker issued directly after this signal while holding the
+    // queue lock. A later queue-wide watermark may include unrelated waits.
+    HRESULT SignalExternalFence(ID3D12Fence* fence, UINT64 value, UINT64* outMarker = nullptr);
     HRESULT WaitExternalFence(ID3D12Fence* fence, UINT64 value);
 
     // Harvest fence-tracked leases until the requesting pool can allocate, or
@@ -509,7 +511,7 @@ private:
     static constexpr std::size_t kMaxPooledObjectVectorCapacity = 2048u;
 
     template <auto Operation, bool kCoalesceMarker>
-    HRESULT EnqueueExternalFence(ID3D12Fence* fence, UINT64 value);
+    HRESULT EnqueueExternalFence(ID3D12Fence* fence, UINT64 value, UINT64* outMarker = nullptr);
 
     void EraseUnsubmittedLists(UINT count, ID3D12CommandList* const* lists) noexcept;
     static uint64_t QueryTicks() noexcept;

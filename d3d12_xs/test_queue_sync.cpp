@@ -821,6 +821,15 @@ static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
     const auto* ct = *reinterpret_cast<const FARPROC* const*>(computeQueue.Get());
     const auto* dl = *reinterpret_cast<const FARPROC* const*>(directList.Get());
     if (FAILED(std::bit_cast<CloseFn>(dl[0x48 / sizeof(FARPROC)])(directList.Get()))) return false;
+    using pc_compat::d3d12_internal::ScarlettCommandQueue;
+    const auto* direct = reinterpret_cast<const ScarlettCommandQueue*>(directQueue.Get());
+    const auto* compute = reinterpret_cast<const ScarlettCommandQueue*>(computeQueue.Get());
+    ComPtr<ID3D12Device> gpuDevice;
+    ComPtr<ID3D12Fence> gpuGate;
+    if (FAILED(compute->desktop->GetDevice(IID_PPV_ARGS(gpuDevice.GetAddressOf()))) ||
+        FAILED(gpuDevice->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gpuGate.GetAddressOf())))) {
+        return false;
+    }
 
     HANDLE doneEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!doneEvent) return false;
@@ -829,10 +838,12 @@ static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
     QueryPerformanceFrequency(&freq);
     constexpr UINT64 kWarmupRounds = 1u;
     constexpr UINT64 kMeasuredRounds = 12u;
+    constexpr UINT64 kTimedRounds = kWarmupRounds + kMeasuredRounds;
+    constexpr UINT64 kRounds = kTimedRounds + 2u;
     double totalMs = 0.0;
     double maxMs = 0.0;
     bool ok = true;
-    for (UINT64 round = 1u; round <= kWarmupRounds + kMeasuredRounds && ok; ++round) {
+    for (UINT64 round = 1u; round <= kRounds && ok; ++round) {
         const UINT64 payload = 0x51C0000000000000ull ^ (round * 0x9E3779B97F4A7C15ull);
         void* mappedUpload = nullptr;
         D3D12_RANGE zeroRange{0u, 0u};
@@ -856,7 +867,21 @@ static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
             break;
         }
 
-        // Queue Wait -> Exec -> Signal on Direct while computeFence has not reached round yet.
+        // On the final two rounds keep Compute pending on a native GPU gate.
+        // Exercise both a pre-submitted Signal and a waiter parked before it.
+        const bool gated = round > kTimedRounds;
+        const bool producerFirst = round == kTimedRounds + 1u;
+        const UINT64 previousMarker = direct->submission.LastSignaledValueSnapshot();
+        if (gated && FAILED(compute->desktop->Wait(gpuGate.Get(), round))) {
+            ok = false;
+            break;
+        }
+        if (producerFirst) {
+            ok &= SUCCEEDED(std::bit_cast<FenceOpFn>(ct[0x80 / sizeof(FARPROC)])(
+                computeQueue.Get(), computeFence.Get(), round));
+        }
+        // The actual frame fence and copy must remain pending while the
+        // native gate is closed, even if the Direct batch can already submit.
         void* listArg[]{directList.Get()};
         ok &= SUCCEEDED(std::bit_cast<FenceOpFn>(dt[0x88 / sizeof(FARPROC)])(
             directQueue.Get(), computeFence.Get(), round));
@@ -866,11 +891,27 @@ static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
         // Stagger release off the 15.625ms timer boundary so the held worker must wake via event.
         SpinMicroseconds(250.0 + static_cast<double>(round % 4u) * 150.0, freq);
         ok &= frameFence->GetCompletedValue() < round;
+        if (!producerFirst) {
+            ok &= direct->submission.LastSignaledValueSnapshot() == previousMarker;
+        }
 
         LARGE_INTEGER t0{}, t1{};
         QueryPerformanceCounter(&t0);
-        ok &= SUCCEEDED(std::bit_cast<FenceOpFn>(ct[0x80 / sizeof(FARPROC)])(
-            computeQueue.Get(), computeFence.Get(), round));
+        if (!producerFirst) {
+            ok &= SUCCEEDED(std::bit_cast<FenceOpFn>(ct[0x80 / sizeof(FARPROC)])(
+                computeQueue.Get(), computeFence.Get(), round));
+        }
+        if (gated) {
+            const UINT64 deadline = GetTickCount64() + 2000ull;
+            while (ok && direct->submission.LastSignaledValueSnapshot() == previousMarker &&
+                   GetTickCount64() < deadline) {
+                Sleep(1);
+            }
+            ok &= direct->submission.LastSignaledValueSnapshot() > previousMarker &&
+                computeFence->GetCompletedValue() < round && frameFence->GetCompletedValue() < round;
+            // Always release the native gate, including on a failed assertion.
+            ok &= SUCCEEDED(gpuGate->Signal(round));
+        }
         ok &= SUCCEEDED(frameFence->SetEventOnCompletion(round, doneEvent));
         ok &= WaitForSingleObject(doneEvent, 3000u) == WAIT_OBJECT_0;
         QueryPerformanceCounter(&t1);
@@ -886,11 +927,60 @@ static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
         } else {
             ok = false;
         }
-        if (round > kWarmupRounds) {
+        if (round > kWarmupRounds && round <= kTimedRounds) {
             const double elapsedMs = TicksToMs(t0, t1, freq);
             totalMs += elapsedMs;
             if (elapsedMs > maxMs) maxMs = elapsedMs;
         }
+    }
+    constexpr UINT64 kFenceProofRounds = kRounds + 4ull;
+    for (const bool repeatValue : {false, true}) {
+        if (!ok) break;
+        const UINT64 first = repeatValue ? kRounds + 3ull : kRounds + 1ull;
+        const UINT64 second = first + 1ull;
+        const auto signalCompute = std::bit_cast<FenceOpFn>(ct[0x80 / sizeof(FARPROC)]);
+        const auto waitDirect = std::bit_cast<FenceOpFn>(dt[0x88 / sizeof(FARPROC)]);
+        const auto signalDirect = std::bit_cast<FenceOpFn>(dt[0x80 / sizeof(FARPROC)]);
+
+        // Keep the first Signal pending and put a second Signal behind a
+        // separate gate. Waiting on the first value must not require that
+        // later gate, whether the second Signal advances or repeats it.
+        ok &= SUCCEEDED(compute->desktop->Wait(gpuGate.Get(), first));
+        ok &= SUCCEEDED(signalCompute(computeQueue.Get(), computeFence.Get(), first));
+        ok &= SUCCEEDED(compute->desktop->Wait(gpuGate.Get(), second));
+        ok &= SUCCEEDED(signalCompute(computeQueue.Get(), computeFence.Get(), repeatValue ? first : second));
+        const UINT64 previousMarker = direct->submission.LastSignaledValueSnapshot();
+        ok &= SUCCEEDED(waitDirect(directQueue.Get(), computeFence.Get(), first));
+        ok &= SUCCEEDED(signalDirect(directQueue.Get(), frameFence.Get(), first));
+        const bool submittedBeforeFirstGate = direct->submission.LastSignaledValueSnapshot() > previousMarker;
+        ok &= submittedBeforeFirstGate == repeatValue && frameFence->GetCompletedValue() < first;
+        ok &= SUCCEEDED(frameFence->SetEventOnCompletion(first, doneEvent));
+        ok &= SUCCEEDED(gpuGate->Signal(first));
+        ok &= WaitForSingleObject(doneEvent, 3000u) == WAIT_OBJECT_0 &&
+            frameFence->GetCompletedValue() == first && gpuGate->GetCompletedValue() < second;
+        // Both gates are released before test resources can retire, also on failure.
+        ok &= SUCCEEDED(gpuGate->Signal(second));
+    }
+    if (ok) {
+        // Rewind the title fence after the last marker has retired. The old
+        // high watermark must not convince the next consumer to run early.
+        const UINT64 following = kFenceProofRounds + 1ull;
+        ok &= SUCCEEDED(std::bit_cast<FenceOpFn>(ct[0x80 / sizeof(FARPROC)])(
+            computeQueue.Get(), computeFence.Get(), 0ull));
+        const UINT64 rewindMarker = compute->submission.LastSignaledValueSnapshot();
+        ok &= SUCCEEDED(compute->submission.CachedCompletionFenceRaw()->SetEventOnCompletion(rewindMarker, doneEvent));
+        ok &= WaitForSingleObject(doneEvent, 3000u) == WAIT_OBJECT_0 &&
+            computeFence->GetCompletedValue() == 0ull;
+        const UINT64 previousMarker = direct->submission.LastSignaledValueSnapshot();
+        ok &= SUCCEEDED(std::bit_cast<FenceOpFn>(dt[0x88 / sizeof(FARPROC)])(
+            directQueue.Get(), computeFence.Get(), kFenceProofRounds - 1ull));
+        ok &= SUCCEEDED(std::bit_cast<FenceOpFn>(dt[0x80 / sizeof(FARPROC)])(
+            directQueue.Get(), frameFence.Get(), following));
+        ok &= direct->submission.LastSignaledValueSnapshot() == previousMarker &&
+            frameFence->GetCompletedValue() < following;
+        ok &= SUCCEEDED(computeFence->Signal(kFenceProofRounds - 1ull));
+        ok &= SUCCEEDED(frameFence->SetEventOnCompletion(following, doneEvent));
+        ok &= WaitForSingleObject(doneEvent, 3000u) == WAIT_OBJECT_0;
     }
     CloseHandle(doneEvent);
     const double avgMs = totalMs / static_cast<double>(kMeasuredRounds);

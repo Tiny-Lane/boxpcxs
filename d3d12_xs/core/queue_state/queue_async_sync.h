@@ -48,7 +48,7 @@ void RecordQueueDependencyFailure(
 
 HRESULT EnqueueRequiredFenceWaits(
     ScarlettCommandQueue* queue,
-    const std::vector<RequiredCrossQueueFenceWait>& waits);
+    std::span<const RequiredCrossQueueFenceWait> waits);
 
 void InvalidateRecordedValueProducers(UINT64 begin, UINT64 end) noexcept;
 
@@ -91,9 +91,10 @@ struct ScopedNativePsoCompileActivity final {
 // Immediate and synchronous queue dispatch entry points implemented in
 // queue_exec_present.cpp and invoked by HeldQueueHub and OrderedAsyncSubmitLane.
 HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value);
-// Do not submit an unsatisfied title fence wait to a native queue: the
-// shared write-ordering timeline must never depend on future title work.
-HRESULT CheckTitleFenceWait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value) noexcept;
+// A title wait can leave the held lane only after actual completion or when
+// an immutable marker proves that the qualifying producer already submitted.
+HRESULT CheckTitleFenceWait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value,
+                            RequiredCrossQueueFenceWait& outWait) noexcept;
 void ExecuteCommandListsImmediate(
     ScarlettCommandQueue* self, UINT count, void* const* lists, UINT64 frameToken, UINT flags);
 HRESULT SignalSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value);
@@ -163,6 +164,8 @@ public:
     static HeldQueueHub& Instance() noexcept;
 
     bool HasAnyHeld() const noexcept;
+    bool HasRetainedWorkFor(ScarlettCommandQueue* queue) noexcept;
+    void NotifyNativeSignalSubmitted() noexcept;
     void NoteProgress() noexcept;
 
     bool TryEnqueueIfQueueHeldOrDraining(

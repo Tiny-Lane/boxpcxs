@@ -78,16 +78,55 @@ public:
 
     // Retain the result across the desktop queue call and through retirement
     // of work that references it. Native inputs keep their original identity.
+    static Microsoft::WRL::ComPtr<ScarlettFence> WrapperReference(ID3D12Fence* fence) noexcept
+    {
+        Microsoft::WRL::ComPtr<ScarlettFence> wrapper;
+        if (fence) {
+            (void)fence->QueryInterface(IID_PPV_ARGS(wrapper.GetAddressOf()));
+        }
+        return wrapper;
+    }
+
     static Microsoft::WRL::ComPtr<ID3D12Fence> NativeReference(ID3D12Fence* fence) noexcept
     {
-        if (!fence) {
-            return {};
+        const auto wrapper = WrapperReference(fence);
+        return Microsoft::WRL::ComPtr<ID3D12Fence>(wrapper ? wrapper->NativeFence() : fence);
+    }
+
+    ID3D12Fence* NativeFence() const noexcept { return native_.Get(); }
+
+    bool RecordQueueSignal(UINT64 titleValue, ID3D12Fence* marker, UINT64 markerValue) noexcept
+    {
+        AcquireSRWLockExclusive(&completionLock_);
+        // An imported/shared writer, a CPU signal, a rewind, or a second
+        // GPU producer can change the title timeline independently of this
+        // queue's private marker. Keep those fences on CPU readiness checks.
+        const bool proven = trackQueueSignals_ && marker && markerValue &&
+            titleValue >= lastQueueSignal_ && (!queueMarker_ || queueMarker_.Get() == marker);
+        const bool advanced = proven && (!queueMarker_ || titleValue != lastQueueSignal_);
+        if (advanced) {
+            lastQueueSignal_ = titleValue;
+            if (!queueMarker_) queueMarker_ = marker;
+            queueMarkerValue_ = markerValue;
+        } else if (!proven) {
+            trackQueueSignals_ = false;
+            queueMarker_.Reset();
         }
-        Microsoft::WRL::ComPtr<ScarlettFence> wrapper;
-        if (SUCCEEDED(fence->QueryInterface(IID_PPV_ARGS(wrapper.GetAddressOf())))) {
-            return Microsoft::WRL::ComPtr<ID3D12Fence>(wrapper->native_.Get());
+        ReleaseSRWLockExclusive(&completionLock_);
+        return advanced;
+    }
+
+    void GetSubmittedQueueSignal(UINT64 titleValue, Microsoft::WRL::ComPtr<ID3D12Fence>& marker,
+                                 UINT64& markerValue) noexcept
+    {
+        AcquireSRWLockShared(&completionLock_);
+        // The latest marker may be behind work unrelated to an older wait.
+        // A repeated Signal retains the first marker for that exact value.
+        if (queueMarker_ && lastQueueSignal_ == titleValue) {
+            marker = queueMarker_;
+            markerValue = queueMarkerValue_;
         }
-        return Microsoft::WRL::ComPtr<ID3D12Fence>(fence);
+        ReleaseSRWLockShared(&completionLock_);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
@@ -195,6 +234,9 @@ public:
         if (value == kRemoved) {
             return E_INVALIDARG;
         }
+        // Disable prediction before the CPU can change the native fence.
+        // The next wait samples the actual completed value, including rewinds.
+        (void)RecordQueueSignal(value, nullptr, 0ull);
         const HRESULT hr = native_->Signal(value);
         if (publishing_.load(std::memory_order_acquire)) {
             static_cast<void>(RefreshCompletion());
@@ -227,7 +269,9 @@ private:
     ScarlettFence(ID3D12Fence1* native, ID3D12Device* device, IUnknown* guestDevice) noexcept
         : guestDevice_(guestDevice), native_(native), device_(device)
     {
-        SampleLocked();
+        lastQueueSignal_ = SampleLocked();
+        trackQueueSignals_ = (native_->GetCreationFlags() &
+            (D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER)) == 0;
     }
 
     ~ScarlettFence()
@@ -382,6 +426,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Fence1> native_;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     SRWLOCK completionLock_ = SRWLOCK_INIT;
+    Microsoft::WRL::ComPtr<ID3D12Fence> queueMarker_;
+    UINT64 lastQueueSignal_ = 0;
+    UINT64 queueMarkerValue_ = 0;
+    bool trackQueueSignals_ = false;
     alignas(8) volatile UINT64 published_ = 0;
     HANDLE completionEvent_ = nullptr;
     PTP_WAIT wait_ = nullptr;

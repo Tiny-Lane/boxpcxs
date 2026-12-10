@@ -1190,8 +1190,9 @@ HRESULT ScarlettCommandSubmission::Resume()
 }
 
 template <auto Operation, bool kCoalesceMarker>
-HRESULT ScarlettCommandSubmission::EnqueueExternalFence(ID3D12Fence* fence, UINT64 value)
+HRESULT ScarlettCommandSubmission::EnqueueExternalFence(ID3D12Fence* fence, UINT64 value, UINT64* outMarker)
 {
+    if (outMarker) *outMarker = 0ull;
     if (!fence) {
         return E_POINTER;
     }
@@ -1255,6 +1256,7 @@ HRESULT ScarlettCommandSubmission::EnqueueExternalFence(ID3D12Fence* fence, UINT
     hr = SignalMarker();
     const bool needWakeWatcher = SyncFenceWatcherLocked(/*isProactiveRetire=*/true);
     const UINT64 marker = lastAttemptedValue_;
+    if (outMarker && SUCCEEDED(hr)) *outMarker = marker;
     lock.unlock();
     if (needWakeWatcher) {
         WakeFenceWatcher();
@@ -1263,9 +1265,9 @@ HRESULT ScarlettCommandSubmission::EnqueueExternalFence(ID3D12Fence* fence, UINT
     return hr;
 }
 
-HRESULT ScarlettCommandSubmission::SignalExternalFence(ID3D12Fence* fence, UINT64 value)
+HRESULT ScarlettCommandSubmission::SignalExternalFence(ID3D12Fence* fence, UINT64 value, UINT64* outMarker)
 {
-    return EnqueueExternalFence<&ID3D12CommandQueue::Signal, /*kCoalesceMarker=*/false>(fence, value);
+    return EnqueueExternalFence<&ID3D12CommandQueue::Signal, /*kCoalesceMarker=*/false>(fence, value, outMarker);
 }
 
 HRESULT ScarlettCommandSubmission::WaitExternalFence(ID3D12Fence* fence, UINT64 value)

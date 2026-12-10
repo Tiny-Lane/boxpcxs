@@ -425,7 +425,7 @@ void RecordQueueDependencyFailure(ScarlettCommandQueue* queue, HRESULT hr) noexc
 }
 
 HRESULT EnqueueRequiredFenceWaits(ScarlettCommandQueue* queue,
-    const std::vector<RequiredCrossQueueFenceWait>& waits)
+    std::span<const RequiredCrossQueueFenceWait> waits)
 {
     HRESULT hr = queue->dependencyFailure.load(std::memory_order_acquire);
     if (FAILED(hr)) return hr;
@@ -663,6 +663,22 @@ bool HeldQueueHub::HasAnyHeld() const noexcept
 {
     return totalHeldOps_.load(std::memory_order_acquire) != 0ull ||
            activeDrainingCount_.load(std::memory_order_acquire) != 0ull;
+}
+
+bool HeldQueueHub::HasRetainedWorkFor(ScarlettCommandQueue* queue) noexcept
+{
+    if (!HasAnyHeld()) return false;
+    std::lock_guard lock(mutex_);
+    const auto it = queues_.find(queue);
+    return it != queues_.end() && it->second &&
+        (!it->second->ops.empty() || it->second->draining);
+}
+
+void HeldQueueHub::NotifyNativeSignalSubmitted() noexcept
+{
+    // A parked consumer can use a submitted producer before the title fence
+    // reaches its target. Wake the scheduler independently of GPU completion.
+    if (HasAnyHeld()) GetHeldQueueWakeState().SignalWake();
 }
 
 void HeldQueueHub::NoteProgress() noexcept
@@ -1230,6 +1246,7 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
         ComPtr<ID3D12Fence> releasedBlockerFence;
         bool shouldWakeWorker = false;
         bool parkedBlocked = false;
+        RequiredCrossQueueFenceWait titleFenceWait{};
         fenceWaits.clear();
         {
             ScopedBlockerCapture blockerCapture;
@@ -1257,7 +1274,8 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                     const bool failed = FAILED(queue->dependencyFailure.load(std::memory_order_acquire));
                     bool ready = failed;
                     if (!failed && front.kind == HeldQueueOp::Kind::Wait) {
-                        const HRESULT status = CheckTitleFenceWait(queue, front.fence.Get(), front.fenceValue);
+                        const HRESULT status = CheckTitleFenceWait(
+                            queue, front.fence.Get(), front.fenceValue, titleFenceWait);
                         if (FAILED(status)) RecordQueueDependencyFailure(queue, status);
                         ready = status != S_FALSE;
                     } else if (!failed && front.kind == HeldQueueOp::Kind::Signal) {
@@ -1379,11 +1397,9 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
             }
             if (!retrySignal) RecordQueueDependencyFailure(queue, hr);
         } else if (op.kind == HeldQueueOp::Kind::Wait) {
-            // Readiness was established before removing this packet.
-            // No native wait remains that could obstruct other queues.
-            // Fence completion is the real synchronization, not a fake signal.
+            const HRESULT hr = EnqueueRequiredFenceWaits(queue, {&titleFenceWait, 1u});
             sync_diag::Note(sync_diag::TitleFenceWait, sync_diag::Ptr(queue),
-                sync_diag::Ptr(op.fence.Get()), op.fenceValue, 1);
+                sync_diag::Ptr(op.fence.Get()), op.fenceValue, SUCCEEDED(hr), static_cast<UINT32>(hr));
         } else if (SUCCEEDED(EnqueueRequiredFenceWaits(queue, fenceWaits))) {
             if (!op.lists.empty()) {
                 queue_state_detail::ExecuteCommandListsImmediateFromPacket(queue, op);
