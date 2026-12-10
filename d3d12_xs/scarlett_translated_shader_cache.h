@@ -427,6 +427,7 @@ inline constexpr uint32_t kUserRootAddressHi    = 0x105u;
 inline constexpr uint32_t kUserDispatchThreadsX = 0x106u;
 inline constexpr uint32_t kUserNanSlot          = 0x107u;
 inline constexpr uint32_t kUserBvhEmpty         = 0x108u;
+inline constexpr uint32_t kUserDispatchGroupOffsetX = 0x109u;
 
 struct PackHeader {
     uint32_t version = 0u;
@@ -1681,6 +1682,7 @@ struct SpecialUserDataContext {
     ResolveViewBiasFn resolveViewBias = nullptr;
     ResolveRootAddressFn resolveRootAddress = nullptr;
     uint32_t dispatchThreadsX = 0u;
+    uint32_t dispatchGroupOffsetX = 0u;
     bool bvhEmpty = true;
     uint32_t memoryHeapBaseSlot = 0u;
     bool hasMemoryHeapBase = false;
@@ -1836,6 +1838,9 @@ inline bool FillTranslatedUserDataDwords(
             }
             case kUserDispatchThreadsX:
                 outDwords[u.index] = specialCtx ? specialCtx->dispatchThreadsX : 0u;
+                break;
+            case kUserDispatchGroupOffsetX:
+                outDwords[u.index] = specialCtx ? specialCtx->dispatchGroupOffsetX : 0u;
                 break;
             case kUserNanSlot:
                 outDwords[u.index] = 0u;

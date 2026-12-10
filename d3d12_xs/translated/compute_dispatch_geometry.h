@@ -35,6 +35,17 @@ inline constexpr UINT kXboxMaxGroupsAxisX = 1048576u;
     return remaining < kHostMax ? remaining : kHostMax;
 }
 
+// Segmentation applies only when the program carries the group-offset word
+// (its presence in lowered user data is the capability gate); Y/Z remain
+// host-limited in all cases.
+[[nodiscard]] inline constexpr bool WideDispatchSegmentationApplies(
+    UINT x, UINT y, UINT z, bool capable) noexcept
+{
+    constexpr UINT kHostMax = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    return capable && x > kHostMax && x <= kXboxMaxGroupsAxisX &&
+        y >= 1u && y <= kHostMax && z >= 1u && z <= kHostMax;
+}
+
 // Shared validation for both translated recorders. Never truncate the grid:
 // a partial producer leaves the next pass with incomplete output.
 inline constexpr const char* ValidateTranslatedDispatchGroups(UINT x, UINT y, UINT z) noexcept

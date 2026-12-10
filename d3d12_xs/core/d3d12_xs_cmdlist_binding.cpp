@@ -383,6 +383,10 @@ bool TryRecordTranslatedComputeOptimized(
     UINT groupsY = execIn.groupsY;
     UINT groupsZ = execIn.groupsZ;
     bool convertedThreadDims = false;
+    // Wide X segmentation (P04): set when the program carries the group
+    // offset word and X exceeds the host per-axis limit (see plan doc).
+    bool segmentedWide = false;
+    UINT wideGroupOffsetUdIndex = UINT_MAX;
     if (execIn.isIndirect) {
         if (!execIn.cmdSig || !execIn.argBuffer || execIn.maxCount == 0u) {
             return rejectDispatch("translated-invalid-indirect-args", &counters.skippedUnbackedRootVa);
@@ -400,9 +404,24 @@ bool TryRecordTranslatedComputeOptimized(
                 return rejectDispatch("translated-missing-thread-group-dimensions");
             }
         }
-        if (const char* reason = pc_compat::scarlett_compute::ValidateTranslatedDispatchGroups(
-                groupsX, groupsY, groupsZ)) {
-            return rejectDispatch(reason, &counters.skippedUnbackedRootVa);
+        if (plan.cs.UsesSpecialUserData(
+                pc_compat::translated_shader_cache::kUserDispatchGroupOffsetX)) {
+            for (const auto& u : plan.cs.userData) {
+                if (u.rootKind == pc_compat::translated_shader_cache::kRootKindOther &&
+                    u.otherCode == pc_compat::translated_shader_cache::kUserDispatchGroupOffsetX) {
+                    wideGroupOffsetUdIndex = u.index;
+                    break;
+                }
+            }
+            segmentedWide = wideGroupOffsetUdIndex != UINT_MAX &&
+                pc_compat::scarlett_compute::WideDispatchSegmentationApplies(
+                    groupsX, groupsY, groupsZ, true);
+        }
+        if (!segmentedWide) {
+            if (const char* reason = pc_compat::scarlett_compute::ValidateTranslatedDispatchGroups(
+                    groupsX, groupsY, groupsZ)) {
+                return rejectDispatch(reason, &counters.skippedUnbackedRootVa);
+            }
         }
     }
 
@@ -1594,6 +1613,9 @@ bool TryRecordTranslatedComputeOptimized(
                     case cache::kUserDispatchThreadsX:
                         udDwords[su.udIndex] = specialCtx.dispatchThreadsX;
                         break;
+                    case cache::kUserDispatchGroupOffsetX:
+                        udDwords[su.udIndex] = specialCtx.dispatchGroupOffsetX;
+                        break;
                     case cache::kUserNanSlot:
                         udDwords[su.udIndex] = 0u;
                         break;
@@ -2170,6 +2192,21 @@ bool TryRecordTranslatedComputeOptimized(
             state.lastUdParam = UINT_MAX;
             state.lastUdCount = 0u;
         }
+    } else if (segmentedWide) {
+        // Wide X: host-legal segments; the group-offset word carries each
+        // segment base so shader group/thread ids stay global. Bypass the
+        // constants shadow per segment and invalidate it afterwards.
+        const UINT segCount = pc_compat::scarlett_compute::WideDispatchSegmentCountX(groupsX);
+        for (UINT seg = 0u; seg < segCount; ++seg) {
+            udDwords[wideGroupOffsetUdIndex] =
+                pc_compat::scarlett_compute::WideDispatchSegmentBaseX(seg);
+            desktop->SetComputeRoot32BitConstants(
+                plan.cs.desktopUserDataParamIndex, udCount, udDwords.data(), 0u);
+            desktop->Dispatch(
+                pc_compat::scarlett_compute::WideDispatchSegmentSizeX(groupsX, seg), groupsY, groupsZ);
+        }
+        state.lastUdParam = UINT_MAX;
+        state.lastUdCount = 0u;
     } else {
         desktop->Dispatch(groupsX, groupsY, groupsZ);
     }

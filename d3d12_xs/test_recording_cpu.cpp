@@ -482,6 +482,7 @@ bool TestTranslatedDispatchGeometry()
 {
     using pc_compat::scarlett_compute::ValidateTranslatedDispatchGroups;
     using pc_compat::scarlett_compute::WideDispatchSegmentBaseX;
+    using pc_compat::scarlett_compute::WideDispatchSegmentationApplies;
     using pc_compat::scarlett_compute::WideDispatchSegmentCountX;
     using pc_compat::scarlett_compute::WideDispatchSegmentSizeX;
     // Legal large producer grids must not be limited by an arbitrary work budget.
@@ -513,7 +514,16 @@ bool TestTranslatedDispatchGeometry()
         WideDispatchSegmentSizeX(1048576u, 16u) == 16u &&
         WideDispatchSegmentBaseX(16u) == 1048560u &&
         tilesExact(1u) && tilesExact(axis) && tilesExact(axis + 1u) &&
-        tilesExact(1048576u) && tilesExact(70000u);
+        tilesExact(1048576u) && tilesExact(70000u) &&
+        // Segmentation gate: capable programs only, wide X only, Y/Z host-limited.
+        WideDispatchSegmentationApplies(70000u, 1u, 1u, true) &&
+        WideDispatchSegmentationApplies(1048576u, 65535u, 1u, true) &&
+        !WideDispatchSegmentationApplies(70000u, 1u, 1u, false) &&
+        !WideDispatchSegmentationApplies(axis, 1u, 1u, true) &&
+        !WideDispatchSegmentationApplies(1048577u, 1u, 1u, true) &&
+        !WideDispatchSegmentationApplies(70000u, axis + 1u, 1u, true) &&
+        !WideDispatchSegmentationApplies(70000u, 1u, axis + 1u, true) &&
+        !WideDispatchSegmentationApplies(70000u, 0u, 1u, true);
 }
 
 bool TestFallbackSamplerReuse()
