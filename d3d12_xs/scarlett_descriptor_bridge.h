@@ -3692,6 +3692,13 @@ private:
         std::atomic<UINT64> xrayOvPurgeCalls{0ull};
         std::atomic<UINT64> xrayOvPurgeHits{0ull};
         std::atomic<UINT64> xrayOvPurgeAborts{0ull};
+        // R140 stage 1 observability: overflow bufAccess copy and Entry move/reset counts.
+        std::atomic<UINT64> xrayOvHitBufAccessCopies{0ull};
+        std::atomic<UINT64> xrayOvHitBufAccessCopyTicks{0ull};
+        std::atomic<UINT64> xrayOvFillBufAccessCopies{0ull};
+        std::atomic<UINT64> xrayOvFillBufAccessCopyTicks{0ull};
+        std::atomic<UINT64> xrayOvEntryMoves{0ull};
+        std::atomic<UINT64> xrayOvEntryResets{0ull};
         std::atomic<UINT64> xrayMirrorPagesScanned{0ull};
         std::atomic<UINT64> xrayMirrorPagesHashSkipped{0ull};
         std::atomic<UINT64> xrayMirrorCbvTicks{0ull};

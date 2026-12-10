@@ -3255,12 +3255,20 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
             const unsigned long long minOvfRaw = cnt(cpuMirrorStats_.xrayMinOverflowSlot);
             const unsigned long long minOvfOut = (minOvfRaw == UINT64_MAX) ? 0ull : minOvfRaw;
             const auto gpuTrkDiag = GpuWrittenResourceTracker::Instance().SnapshotDiag();
+            unsigned long long ovActiveSlots = 0ull;
+            unsigned long long ovPendingRaw = 0ull;
+            if (auto* ovCache = overflowDescriptorCachePtr_.load(std::memory_order_acquire)) {
+                for (uint32_t s = 0u; s < OverflowDescriptorCache::kStripeCount; ++s) {
+                    ovActiveSlots += ovCache->stripes[s].activeCount.load(std::memory_order_relaxed);
+                    ovPendingRaw += ovCache->stripes[s].pendingRawCount.load(std::memory_order_relaxed);
+                }
+            }
             char buf[3072]{};
             const int n = std::snprintf(buf, sizeof(buf),
                 "[pc_compat][ud_xray] pop(hitLk=%.2fms hitPost=%.2fms[mark=%.2fms shd=%.2fms] fill=%.2fms disp=%.2fms) "
                 "mat(srv=%.2fms uav=%.2fms lazy=%.2fms[srv=%.2fms/%llu alias=%.2fms/%llu ens=%.2fms/%llu uav=%.2fms/%llu uMark=%.2fms] rawTwin=%.2fms) "
                 "pend(hist=%.2fms dec=%.2fms[cnt=%llu null=%llu flock=%llu] intern=%.2fms track=%.2fms vaInv=%llu/%llu) "
-                "ov(hits=%llu misses=%llu purge=%llu/%llu aborts=%llu) "
+                "ov(hits=%llu misses=%llu purge=%llu/%llu aborts=%llu ovHitBuf=%llu/%.2fms ovFillBuf=%llu/%.2fms ovEntMove=%llu ovEntReset=%llu ovActiveSlots=%llu ovPendingRaw=%llu) "
                 "gpuTrk(roP=%llu negP=%llu excl=%llu maxR=%llu) "
                 "neutral(init=%u 1d=%u 2d=%u 3d=%u) mirrorScan(pages=%llu skip=%llu loose=%llu dirCbv=%llu) "
                 "mirrorBreak(cbv=%.2fms[%llu/%llu/%llu roSkip=%llu reb=%llu] rebind=%.2fms pend=%.2fms defDrain=%.2fms scan=%.2fms[f=%llu/%llu fd=%llu fdb=%llu] samp=%.2fms roArm=%llu/%llu) "
@@ -3287,6 +3295,10 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 cnt(cpuMirrorStats_.xrayOvHits), cnt(cpuMirrorStats_.xrayOvMisses),
                 cnt(cpuMirrorStats_.xrayOvPurgeCalls), cnt(cpuMirrorStats_.xrayOvPurgeHits),
                 cnt(cpuMirrorStats_.xrayOvPurgeAborts),
+                cnt(cpuMirrorStats_.xrayOvHitBufAccessCopies), ms(cpuMirrorStats_.xrayOvHitBufAccessCopyTicks),
+                cnt(cpuMirrorStats_.xrayOvFillBufAccessCopies), ms(cpuMirrorStats_.xrayOvFillBufAccessCopyTicks),
+                cnt(cpuMirrorStats_.xrayOvEntryMoves), cnt(cpuMirrorStats_.xrayOvEntryResets),
+                ovActiveSlots, ovPendingRaw,
                 static_cast<unsigned long long>(gpuTrkDiag.roProbes),
                 static_cast<unsigned long long>(gpuTrkDiag.negProbes),
                 static_cast<unsigned long long>(gpuTrkDiag.exclWrites),

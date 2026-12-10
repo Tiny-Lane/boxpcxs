@@ -277,6 +277,9 @@ struct UdPopProfCounters {
     UINT64 xrayHitPostMarkTicks = 0ull, xrayHitPostShdTicks = 0ull;
     UINT64 xrayFillTicks = 0ull, xrayDispTicks = 0ull;
     UINT64 xrayOvHits = 0ull, xrayOvMisses = 0ull, xrayOvPurgeAborts = 0ull;
+    UINT64 ovHitBufAccessCopies = 0ull, ovHitBufAccessCopyTicks = 0ull;
+    UINT64 ovFillBufAccessCopies = 0ull, ovFillBufAccessCopyTicks = 0ull;
+    UINT64 ovEntryMoves = 0ull, ovEntryResets = 0ull;
     template <typename StatsT>
     void Flush(StatsT& stats, UINT64 elapsed, UINT64& parentPopTicks) const noexcept
     {
@@ -307,6 +310,12 @@ struct UdPopProfCounters {
         add(stats.xrayOvHits, xrayOvHits);
         add(stats.xrayOvMisses, xrayOvMisses);
         add(stats.xrayOvPurgeAborts, xrayOvPurgeAborts);
+        add(stats.xrayOvHitBufAccessCopies, ovHitBufAccessCopies);
+        add(stats.xrayOvHitBufAccessCopyTicks, ovHitBufAccessCopyTicks);
+        add(stats.xrayOvFillBufAccessCopies, ovFillBufAccessCopies);
+        add(stats.xrayOvFillBufAccessCopyTicks, ovFillBufAccessCopyTicks);
+        add(stats.xrayOvEntryMoves, ovEntryMoves);
+        add(stats.xrayOvEntryResets, ovEntryResets);
     }
 };
 
@@ -2446,7 +2455,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         hitResRaw = e.retainedRes.Get();
                                         hitRetiredUmaBacking = e.retiredUmaBacking;
                                         hitCounterRaw = e.retainedCounter.Get();
+                                        const UINT64 tHitBuf0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
                                         hitBufAccess = e.bufAccess;
+                                        if (udProfEnabled) {
+                                            popProf.ovHitBufAccessCopyTicks += static_cast<UINT64>(QpcNow()) - tHitBuf0;
+                                            ++popProf.ovHitBufAccessCopies;
+                                        }
                                         if (hitBufAccess.nativeBuffer && hitBufAccess.nativeBuffer != hitResRaw &&
                                             !lease->HasInlineOrRecentResource(hitBufAccess.nativeBuffer)) {
                                             hitAccessRes = hitBufAccess.nativeBuffer;
@@ -2818,7 +2832,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                                                     }
                                                     displaced = std::move(dstE);
+                                                    if (udProfEnabled) ++popProf.ovEntryMoves;
                                                     dstE = OverflowDescriptorCache::Entry{};
+                                                    if (udProfEnabled) ++popProf.ovEntryResets;
                                                     dstE.key0 = ovKey0;
                                                     dstE.key1 = ovKey1;
                                                     dstE.invEpoch = fillInvEpoch;
@@ -2850,7 +2866,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                     dstE.extraRawShadowRes = extraRawShadowRes;
                                                     dstE.shadowEntry = shadowEntry;
                                                     dstE.rawTwinShadowEntry = rawTwinShadowEntry;
+                                                    const UINT64 tFillBuf0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
                                                     dstE.bufAccess = slotBufAccess;
+                                                    if (udProfEnabled) {
+                                                        popProf.ovFillBufAccessCopyTicks += static_cast<UINT64>(QpcNow()) - tFillBuf0;
+                                                        ++popProf.ovFillBufAccessCopies;
+                                                    }
                                                     if (!wasValid) {
                                                         stripe.activeCount.store(
                                                             stripe.activeCount.load(std::memory_order_relaxed) + 1u,
@@ -2874,6 +2895,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         if (udProfEnabled) popProf.xrayFillTicks += (tDisp0 - tFill0);
                                         displaced = OverflowDescriptorCache::Entry{};
                                         if (udProfEnabled) popProf.xrayDispTicks += (static_cast<UINT64>(QpcNow()) - tDisp0);
+                                        if (udProfEnabled) ++popProf.ovEntryResets;
                                     }
                                 }
                                 ID3D12Resource* const retainedPtr = retainedRes.Get();
@@ -2993,7 +3015,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             const bool wasPendingRaw = wasValid &&
                                                 (dstE.flags & OverflowDescriptorCache::kFlagIsPendingRaw) != 0u;
                                             displaced = std::move(dstE);
+                                            if (udProfEnabled) ++popProf.ovEntryMoves;
                                             dstE = OverflowDescriptorCache::Entry{};
+                                            if (udProfEnabled) ++popProf.ovEntryResets;
                                             dstE.key0 = ovKey0;
                                             dstE.key1 = ovKey1;
                                             dstE.invEpoch = failInvEpoch;
