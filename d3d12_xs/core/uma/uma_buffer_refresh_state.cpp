@@ -2373,6 +2373,16 @@ std::unique_ptr<ThreadLocalScratch>& TlsScratchStorage() noexcept
     static thread_local std::unique_ptr<ThreadLocalScratch> s_tls;
     return s_tls;
 }
+
+struct TlsScratchExitGuard {
+    bool counted = false;
+    ~TlsScratchExitGuard()
+    {
+        if (counted) {
+            g_stats.tlsThreadCount.fetch_sub(1ull, std::memory_order_relaxed);
+        }
+    }
+};
 } // namespace
 
 ThreadLocalScratch* TryGetTlsScratch() noexcept
@@ -2380,6 +2390,16 @@ ThreadLocalScratch* TryGetTlsScratch() noexcept
     auto& slot = TlsScratchStorage();
     if (!slot) {
         slot.reset(new (std::nothrow) ThreadLocalScratch());
+        if (slot) {
+            static thread_local TlsScratchExitGuard s_guard;
+            s_guard.counted = true;
+            const UINT64 now = g_stats.tlsThreadCount.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+            UINT64 peak = g_stats.tlsThreadPeakCount.load(std::memory_order_relaxed);
+            while (peak < now &&
+                   !g_stats.tlsThreadPeakCount.compare_exchange_weak(
+                       peak, now, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            }
+        }
     }
     return slot.get();
 }
@@ -4080,6 +4100,8 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.tokenInspectFillsKind1 = g_stats.tokenInspectFillsKind1.load(std::memory_order_relaxed);
     s.tokenInspectFillsKind2 = g_stats.tokenInspectFillsKind2.load(std::memory_order_relaxed);
     s.tokenInspectLifetimeInvalidations = g_stats.tokenInspectLifetimeInvalidations.load(std::memory_order_relaxed);
+    s.tlsThreadCount = g_stats.tlsThreadCount.load(std::memory_order_relaxed);
+    s.tlsThreadPeakCount = g_stats.tlsThreadPeakCount.load(std::memory_order_relaxed);
     s.gpuWrittenSkips = g_stats.gpuWrittenSkips.load(std::memory_order_relaxed);
     s.zeroPageSkips = g_stats.zeroPageSkips.load(std::memory_order_relaxed);
     s.gpuOnlySkips = g_stats.gpuOnlySkips.load(std::memory_order_relaxed);
@@ -4158,6 +4180,41 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
     }
     const UmaBufferRefreshStats s = SnapshotUmaBufferRefreshStats();
     constexpr double kMiB = 1024.0 * 1024.0;
+    // Current-thread TLS occupancy only (other threads are represented by
+    // the registered thread count, not by sampling their caches here).
+    UINT64 occSimple = 0ull, occPlan = 0ull, occTok = 0ull, occList = 0ull;
+    UINT64 occDedup = 0ull, occRootVa = 0ull, spanElems = 0ull, spanCap = 0ull;
+    if (const ThreadLocalScratch* tls = PeekTlsScratch()) {
+        for (const auto& e : tls->tableCache) {
+            if (e.valid) {
+                ++occSimple;
+                spanElems += e.spans.size();
+                spanCap += e.spans.capacity();
+            }
+        }
+        for (const auto& e : tls->summaryPlanCache) {
+            if (e.valid) {
+                ++occPlan;
+                spanElems += e.spans.size();
+                spanCap += e.spans.capacity();
+            }
+        }
+        for (const auto& e : tls->tokenInspectCache) {
+            if (e.kind != 0u) ++occTok;
+        }
+        for (const auto& ls : tls->listBindingCache.lists) {
+            if (ls.entryGen == 0u) continue;
+            for (size_t i = 0u; i < ls.slotGen.size(); ++i) {
+                if (ls.slotGen[i] == ls.entryGen) ++occList;
+            }
+            for (const auto& sd : ls.summaryDedup) {
+                if (sd.gen == ls.entryGen) ++occDedup;
+            }
+        }
+        for (const auto& e : tls->rootVaCache.entries) {
+            if (e.valid) ++occRootVa;
+        }
+    }
     const int n = std::snprintf(
         outBuf, outBufBytes,
         "calls=%llu upSync=%llu(%.2fMB) defSync=%llu(%.2fMB) "
@@ -4166,7 +4223,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
         "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu sFail=%llu "
         "fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu ctx=%llu bind=%llu exp=%llu fgt=%llu]) "
-        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu) planProof(hit=%llu disq=%llu fail=%llu) dedupProof(hit=%llu disq=%llu) listCache(miss=%llu ins=%llu evict=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu)",
+        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu) planProof(hit=%llu disq=%llu fail=%llu) dedupProof(hit=%llu disq=%llu) listCache(miss=%llu ins=%llu evict=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu) tlsOcc(threads=%llu/%llu simple=%llu plan=%llu tok=%llu list=%llu dedup=%llu rootVa=%llu spans=%llu/%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -4241,7 +4298,17 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.tokenInspectMisses),
         static_cast<unsigned long long>(s.tokenInspectFillsKind1),
         static_cast<unsigned long long>(s.tokenInspectFillsKind2),
-        static_cast<unsigned long long>(s.tokenInspectLifetimeInvalidations));
+        static_cast<unsigned long long>(s.tokenInspectLifetimeInvalidations),
+        static_cast<unsigned long long>(s.tlsThreadCount),
+        static_cast<unsigned long long>(s.tlsThreadPeakCount),
+        static_cast<unsigned long long>(occSimple),
+        static_cast<unsigned long long>(occPlan),
+        static_cast<unsigned long long>(occTok),
+        static_cast<unsigned long long>(occList),
+        static_cast<unsigned long long>(occDedup),
+        static_cast<unsigned long long>(occRootVa),
+        static_cast<unsigned long long>(spanElems),
+        static_cast<unsigned long long>(spanCap));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;

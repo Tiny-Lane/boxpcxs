@@ -172,6 +172,8 @@ struct UmaBufferRefreshStats {
     UINT64 tokenInspectFillsKind1 = 0ull;
     UINT64 tokenInspectFillsKind2 = 0ull;
     UINT64 tokenInspectLifetimeInvalidations = 0ull;
+    UINT64 tlsThreadCount = 0ull;
+    UINT64 tlsThreadPeakCount = 0ull;
     UINT64 gpuWrittenSkips = 0ull;
     UINT64 zeroPageSkips = 0ull;
     UINT64 gpuOnlySkips = 0ull;

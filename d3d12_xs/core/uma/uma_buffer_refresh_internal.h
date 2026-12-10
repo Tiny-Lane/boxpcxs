@@ -63,6 +63,8 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> tokenInspectFillsKind1{0ull};
     std::atomic<UINT64> tokenInspectFillsKind2{0ull};
     std::atomic<UINT64> tokenInspectLifetimeInvalidations{0ull};
+    std::atomic<UINT64> tlsThreadCount{0ull};
+    std::atomic<UINT64> tlsThreadPeakCount{0ull};
     std::atomic<UINT64> gpuWrittenSkips{0ull};
     std::atomic<UINT64> zeroPageSkips{0ull};
     std::atomic<UINT64> gpuOnlySkips{0ull};
