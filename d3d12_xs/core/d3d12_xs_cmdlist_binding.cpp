@@ -404,18 +404,16 @@ bool TryRecordTranslatedComputeOptimized(
                 return rejectDispatch("translated-missing-thread-group-dimensions");
             }
         }
-        if (plan.cs.UsesSpecialUserData(
-                pc_compat::translated_shader_cache::kUserDispatchGroupOffsetX)) {
-            for (const auto& u : plan.cs.userData) {
-                if (u.rootKind == pc_compat::translated_shader_cache::kRootKindOther &&
-                    u.otherCode == pc_compat::translated_shader_cache::kUserDispatchGroupOffsetX) {
-                    wideGroupOffsetUdIndex = u.index;
-                    break;
-                }
+        for (const auto& u : plan.cs.userData) {
+            if (u.rootKind == pc_compat::translated_shader_cache::kRootKindOther &&
+                u.otherCode == pc_compat::translated_shader_cache::kUserDispatchGroupOffsetX) {
+                wideGroupOffsetUdIndex = u.index;
+                break;
             }
-            segmentedWide = wideGroupOffsetUdIndex != UINT_MAX &&
-                pc_compat::scarlett_compute::WideDispatchSegmentationApplies(
-                    groupsX, groupsY, groupsZ, true);
+        }
+        if (wideGroupOffsetUdIndex != UINT_MAX) {
+            segmentedWide = pc_compat::scarlett_compute::WideDispatchSegmentationApplies(
+                groupsX, groupsY, groupsZ, true);
         }
         if (!segmentedWide) {
             if (const char* reason = pc_compat::scarlett_compute::ValidateTranslatedDispatchGroups(
@@ -1110,6 +1108,7 @@ bool TryRecordTranslatedComputeOptimized(
             bool slotHasHalfViews = false;
             UINT shaderSpanDescriptors = 0u;
             UINT tableCount = 0u;
+            const auto tableSpan = plan.cs.TableSpan(titleSlot);
             if (preTable && prep) {
                 if (preTable->halfViewStaticError) {
                     udFailSubcase = UdFailSubcase::TableResolve;
@@ -1137,7 +1136,7 @@ bool TryRecordTranslatedComputeOptimized(
                     !activeRoot->params[titleSlot].tableHasUnboundedRange &&
                     activeRoot->params[titleSlot].tableDescriptorCount != 0u;
                 const bool rootHasCbv = activeRoot->TableHasCbvRange(titleSlot);
-                const auto shaderSpan = plan.cs.TableSpan(titleSlot);
+                const auto& shaderSpan = tableSpan;
                 shaderSpanDescriptors = shaderSpan.descriptors;
                 constexpr UINT kMaxHalfViewSpan = 4096u;
                 const UINT rawBoundedCount = boundedTable
@@ -1191,7 +1190,7 @@ bool TryRecordTranslatedComputeOptimized(
                     activeRoot->params[titleSlot].ranges.front().rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             }
             const uint8_t rawUavDwordMask = !samplerTable && !slotHasHalfViews
-                ? plan.cs.TableSpan(titleSlot).rawUavDwordMask : uint8_t{0u};
+                ? tableSpan.rawUavDwordMask : uint8_t{0u};
             failedRequestedCount = tableCount;
             failedHalfSpan = halfRequiredSpan;
             auto commitResolvedTable =
@@ -1249,7 +1248,7 @@ bool TryRecordTranslatedComputeOptimized(
             const bool canTryFastResolve = !samplerTable && !slotHasHalfViews &&
                 halfViewRelSlots.empty() && reqFullSpan && tableCount != 0u &&
                 tableCount <= kFastResolveMaxTableCount && rawUavDwordMask == 0u &&
-                !indexesGlobalHeap && !plan.cs.TableSpan(titleSlot).IsDynamicSpan() &&
+                !indexesGlobalHeap && !tableSpan.IsDynamicSpan() &&
                 descriptors->CpuCopyMirrorEnabled() && tableHasExactAccessFlags &&
                 !tableMayAccessUav && !tableMayAccessTextureSrv;
             bool fastResolved = false;
