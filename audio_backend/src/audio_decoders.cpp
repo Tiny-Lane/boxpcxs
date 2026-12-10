@@ -632,26 +632,4 @@ AudioStatus DecodeUnifiedToFloat(
     }
 }
 
-AudioStatus EncodeTestOpusCelt20msPacket(
-    const float*          interleavedFloat960,
-    uint32_t              channels,
-    std::vector<uint8_t>& outPacket)
-{
-    outPacket.clear();
-    if (!interleavedFloat960 || (channels != 1u && channels != 2u)) {
-        return AudioStatus::InvalidArg;
-    }
-    std::vector<uint8_t> buf(256u, 0u);
-    const int n = detail::OpusEncodeCeltTestPacketFloat(
-        interleavedFloat960,
-        static_cast<int>(channels),
-        buf.data(),
-        static_cast<int>(buf.size()));
-    if (n <= 1) {
-        return AudioStatus::InternalError;
-    }
-    outPacket.assign(buf.begin(), buf.begin() + n);
-    return AudioStatus::Ok;
-}
-
 } // namespace pc_compat::audio

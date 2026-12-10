@@ -84,6 +84,7 @@ private:
 
     std::mutex mutex_;
     audio::ProcessSharedAudioHost sharedHost_;
+    audio_rt::AudioTimerResolutionLease timerResolution_;
     std::atomic<bool> tapOffloadEnabled_{false};
     std::atomic<uint32_t> tapStreamCount_{0u};
     std::unordered_map<uint32_t, audio::PcmStreamHandle> tapStreams_;

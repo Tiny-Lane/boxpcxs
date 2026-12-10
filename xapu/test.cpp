@@ -1,5 +1,6 @@
 #include "xapu_abi.h"
 #include "pc_compat_audio/audio_decoders.h"
+#include "../audio_backend/tests/opus_test_packet.h"
 #include "pc_compat_audio/audio_shared_host.h"
 
 #include <algorithm>
@@ -863,6 +864,31 @@ void testAsyncBatchOrderingAndSlotReuse(PFN_XApuConnect connect, PFN_XApuDisconn
         CHECK(WaitDequeue(dequeue, session, &r) == S_OK && r.errorCode == S_OK && r.sequence == f);
     }
     std::vector<float> afterReset(static_cast<size_t>(kFrames) * kChannels);
+    std::memcpy(afterReset.data(), sharedOut0, XAPU_OUTPUT_SLOT_STRIDE);
+    for (size_t i = 0u; i < afterReset.size(); ++i) {
+        CHECK(std::abs(afterReset[i] - expectedPcm[0][0][i]) < 1.e-6f);
+    }
+
+    // A malformed packet after worker startup must publish its error at the
+    // reserved result slot, silence the output, and leave the ring reusable.
+    reset0.sequence = 5u;
+    CHECK(enqueue(session, &reset0, nullptr) == S_OK);
+    XAPU_RESULT invalid{};
+    CHECK(WaitDequeue(dequeue, session, &invalid) == S_OK && invalid.sequence == 5u && invalid.errorCode == S_OK);
+    in0[0] = 0xFBu; // Frame-count code 3 requires a second header byte.
+    std::memset(sharedOut0, 0xA5, XAPU_OUTPUT_SLOT_STRIDE);
+    reuseCmd.sequence = 6u;
+    reuseCmd.inputBytes = 1u;
+    CHECK(enqueue(session, &reuseCmd, nullptr) == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &invalid) == S_OK && invalid.sequence == 6u &&
+          invalid.errorCode == E_INVALIDARG && invalid.outputFrameCount == 0u);
+    CHECK(std::all_of(sharedOut0, sharedOut0 + XAPU_OUTPUT_SLOT_STRIDE, [](uint8_t b) { return b == 0u; }));
+
+    std::memcpy(in0, packets[0][0].data(), packets[0][0].size());
+    reuseCmd.inputBytes = static_cast<uint32_t>(packets[0][0].size());
+    reuseCmd.sequence = 7u;
+    CHECK(enqueue(session, &reuseCmd, nullptr) == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &invalid) == S_OK && invalid.sequence == 7u && invalid.errorCode == S_OK);
     std::memcpy(afterReset.data(), sharedOut0, XAPU_OUTPUT_SLOT_STRIDE);
     for (size_t i = 0u; i < afterReset.size(); ++i) {
         CHECK(std::abs(afterReset[i] - expectedPcm[0][0][i]) < 1.e-6f);

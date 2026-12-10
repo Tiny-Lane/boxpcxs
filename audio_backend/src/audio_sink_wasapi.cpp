@@ -12,6 +12,7 @@
 #include <propsys.h>
 
 #include "pc_compat_audio/audio_sink.h"
+#include "../../common/audio_rt_common.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -147,7 +148,7 @@ struct MmcssScope {
             GetProcAddress(avrtMod, "AvSetMmThreadPriority"));
         pRevert = reinterpret_cast<PFN_AvRevertMmThreadCharacteristics>(
             GetProcAddress(avrtMod, "AvRevertMmThreadCharacteristics"));
-        if (pSet) {
+        if (pSet && pRevert) {
             DWORD taskIndex = 0u;
             taskHandle = pSet(L"Pro Audio", &taskIndex);
             if (taskHandle && pPrio) {
@@ -170,40 +171,6 @@ struct MmcssScope {
 
     MmcssScope(const MmcssScope&) = delete;
     MmcssScope& operator=(const MmcssScope&) = delete;
-};
-
-struct TimerResolution1msScope {
-    using PFN_TimePeriod = UINT(WINAPI*)(UINT);
-
-    HMODULE winmmMod = nullptr;
-    PFN_TimePeriod pEndPeriod = nullptr;
-    bool active = false;
-
-    TimerResolution1msScope() noexcept {
-        winmmMod = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!winmmMod) {
-            return;
-        }
-        const auto pBegin = reinterpret_cast<PFN_TimePeriod>(GetProcAddress(winmmMod, "timeBeginPeriod"));
-        pEndPeriod = reinterpret_cast<PFN_TimePeriod>(GetProcAddress(winmmMod, "timeEndPeriod"));
-        if (pBegin && pBegin(1u) == 0u) {
-            active = true;
-        }
-    }
-
-    ~TimerResolution1msScope() noexcept {
-        if (active && pEndPeriod) {
-            (void)pEndPeriod(1u);
-            active = false;
-        }
-        if (winmmMod) {
-            FreeLibrary(winmmMod);
-            winmmMod = nullptr;
-        }
-    }
-
-    TimerResolution1msScope(const TimerResolution1msScope&) = delete;
-    TimerResolution1msScope& operator=(const TimerResolution1msScope&) = delete;
 };
 
 inline void AtomicUpdateMax(std::atomic<uint64_t>& target, uint64_t candidate) noexcept {
@@ -345,7 +312,8 @@ AudioStatus WasapiAudioSink::Start(AudioRenderCallback callback) {
 
         ComScope com;
         MmcssScope mmcss;
-        TimerResolution1msScope timer1ms;
+        audio_rt::AudioTimerResolutionLease timer1ms;
+        (void)timer1ms.Acquire();
         if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)) {
             (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }

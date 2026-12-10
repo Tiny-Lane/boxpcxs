@@ -164,7 +164,7 @@ HRESULT AudioHostController::OnSessionConnected()
     if (!PinAcpHalProvider()) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
     std::lock_guard<std::mutex> lock(mutex_);
     const uint32_t sessions = sharedHost_.AddAcpHalSession();
-    const bool timer1msOk = (sessions == 1u) && pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
+    const bool timer1msOk = (sessions == 1u) && timerResolution_.Acquire();
     try {
         if (sessions == 1u && pc_compat::audio_rt::AudioTraceEnabled()) {
             const audio::WasapiEndpointProbe ep = audio::WasapiAudioSink::ProbeDefaultEndpoint();
@@ -215,10 +215,10 @@ HRESULT AudioHostController::OnSessionConnected()
         }
         return S_OK;
     } catch (const std::bad_alloc&) {
-        if (sharedHost_.RemoveAcpHalSession() == 0u) pc_compat::audio_rt::ReleaseAudioTimerResolution1ms();
+        if (sharedHost_.RemoveAcpHalSession() == 0u) timerResolution_.Reset();
         return E_OUTOFMEMORY;
     } catch (...) {
-        if (sharedHost_.RemoveAcpHalSession() == 0u) pc_compat::audio_rt::ReleaseAudioTimerResolution1ms();
+        if (sharedHost_.RemoveAcpHalSession() == 0u) timerResolution_.Reset();
         return E_FAIL;
     }
 }
@@ -233,7 +233,7 @@ void AudioHostController::OnSessionDisconnected()
         }
         tapStreams_.clear();
         tapStreamCount_.store(0u, std::memory_order_relaxed);
-        pc_compat::audio_rt::ReleaseAudioTimerResolution1ms();
+        timerResolution_.Reset();
     }
 }
 

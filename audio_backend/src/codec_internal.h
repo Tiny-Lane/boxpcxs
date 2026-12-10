@@ -26,12 +26,6 @@ bool              OpusInspectPacket(
                       int&           outChannels,
                       int&           outFrameCount,
                       int&           outSamplesPerFrame) noexcept;
-int               OpusEncodeCeltTestPacketFloat(
-                      const float* pcm960,
-                      int          channels,
-                      uint8_t*     outPacket,
-                      int          maxBytes) noexcept;
-
 bool DecodeXma2StreamInt16(
     const uint8_t*        data,
     size_t                dataSize,

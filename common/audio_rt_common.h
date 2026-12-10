@@ -96,6 +96,31 @@ inline void ReleaseAudioTimerResolution1ms() noexcept {
     ProcessTimerResolution1ms::Instance().Release();
 }
 
+// Keep the request for the lifetime of the caller that acquired it. Failed
+// acquisitions must never decrement another caller's live timer reference.
+class AudioTimerResolutionLease {
+public:
+    AudioTimerResolutionLease() noexcept = default;
+    ~AudioTimerResolutionLease() noexcept { Reset(); }
+    AudioTimerResolutionLease(const AudioTimerResolutionLease&) = delete;
+    AudioTimerResolutionLease& operator=(const AudioTimerResolutionLease&) = delete;
+
+    bool Acquire() noexcept {
+        if (!acquired_) acquired_ = AcquireAudioTimerResolution1ms();
+        return acquired_;
+    }
+
+    void Reset() noexcept {
+        if (acquired_) {
+            acquired_ = false;
+            ReleaseAudioTimerResolution1ms();
+        }
+    }
+
+private:
+    bool acquired_ = false;
+};
+
 // Protect the game's audio mixer thread from starvation by heavy D3D12 render threads.
 // Uses a trivial thread_local bool (no TLS destructor, safe across FreeLibrary);
 // disable with PC_COMPAT_AUDIO_BOOST=0.

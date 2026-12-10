@@ -54,7 +54,6 @@ HRESULT BackendResult(audio::AudioStatus status) noexcept
 struct SoftwareDsp {
     std::vector<float> input;
     std::vector<float> output;
-    std::vector<float> tapInterleaved;
     audio::ChadXdspBackend backend;
     audio::XDspStreamId streamId = audio::kInvalidXDspStreamId;
     std::unique_ptr<audio::ChadXdspBackend> rightBackend;
@@ -115,7 +114,9 @@ struct SoftwareDsp {
                     planarScratch[2u*i] = output[i];
                     planarScratch[2u*i+1u] = output[blockSamples+i];
                 }
-                std::copy(planarScratch.begin(), planarScratch.end(), output.begin());
+                // Both buffers have the same size. Keep the interleaved output
+                // by exchanging storage and reuse the old output next block.
+                output.swap(planarScratch);
             }
         }
         if (ramp) {
@@ -782,16 +783,17 @@ HRESULT WINAPI XDspSubmitCommandWithEnvelope(
                                 (void)sharedHost->PushPcmStreamFloat(
                                     stream->tapStream, stream->dsp->output.data(), stream->blockSamples);
                             } else {
-                                const std::size_t total = static_cast<std::size_t>(stream->blockSamples) * stream->channels;
-                                stream->dsp->tapInterleaved.resize(total);
+                                // Submit consumed the input snapshot. Reuse it
+                                // for the tap until the next call fills it again.
+                                auto& tap = stream->dsp->input;
                                 for (UINT32 n = 0u; n < stream->blockSamples; ++n) {
                                     for (UINT32 c = 0u; c < stream->channels; ++c) {
-                                        stream->dsp->tapInterleaved[static_cast<std::size_t>(n) * stream->channels + c] =
+                                        tap[static_cast<std::size_t>(n) * stream->channels + c] =
                                             stream->dsp->output[static_cast<std::size_t>(c) * stream->blockSamples + n];
                                     }
                                 }
                                 (void)sharedHost->PushPcmStreamFloat(
-                                    stream->tapStream, stream->dsp->tapInterleaved.data(), stream->blockSamples);
+                                    stream->tapStream, tap.data(), stream->blockSamples);
                             }
                         }
                     }

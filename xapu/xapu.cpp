@@ -1091,12 +1091,14 @@ HRESULT enqueueOpusDecode(Session& session,
     }
 
     result.outputBytes = decode.outputBytes;
-    auto failWithSilence = [&](HRESULT hr) noexcept -> HRESULT {
+    auto failWithSilence = [&](HRESULT hr, bool ownsOutputSlot = false) noexcept -> HRESULT {
         uint32_t failSlotBit = 0u;
-        if (TryComputeSingleOutputSlotBit(session, decode.outputPtr, decode.outputBytes, failSlotBit)) {
-            WaitOutputSlotFree(session, failSlotBit);
-        } else if (session.totalInFlightJobs.load(std::memory_order_acquire) > 0u) {
-            session.DrainAllLanes();
+        if (!ownsOutputSlot) {
+            if (TryComputeSingleOutputSlotBit(session, decode.outputPtr, decode.outputBytes, failSlotBit)) {
+                WaitOutputSlotFree(session, failSlotBit);
+            } else if (session.totalInFlightJobs.load(std::memory_order_acquire) > 0u) {
+                session.DrainAllLanes();
+            }
         }
         if (!zeroBytes(decode.outputPtr, decode.outputBytes)) {
             result.outputBytes = 0u;
@@ -1131,22 +1133,26 @@ HRESULT enqueueOpusDecode(Session& session,
         return failWithSilence(E_INVALIDARG);
     }
 
-    uint8_t inputCopy[XAPU_INPUT_SLOT_STRIDE];
-    if (!copyBytes(inputCopy, decode.inputPtr, decode.inputBytes)) {
-        return failWithSilence(E_INVALIDARG);
-    }
-
-    audio::OpusPacketInfo packet{};
-    if (!audio::InspectOpusPacket(inputCopy, decode.inputBytes, sampleRate, packet)) {
-        return failWithSilence(E_INVALIDARG);
-    }
-    if (packet.totalSamples != decode.frameSamples) {
-        return failWithSilence(E_NOTIMPL);
-    }
+    const auto capturePacket = [&](uint8_t* destination) noexcept -> HRESULT {
+        if (!copyBytes(destination, decode.inputPtr, decode.inputBytes)) return E_INVALIDARG;
+        audio::OpusPacketInfo packet{};
+        if (!audio::InspectOpusPacket(destination, decode.inputBytes, sampleRate, packet)) return E_INVALIDARG;
+        return packet.totalSamples == decode.frameSamples ? S_OK : E_NOTIMPL;
+    };
 
     uint32_t outSlotBit = (std::numeric_limits<uint32_t>::max)();
-    if (session.asyncDecodeEnabled &&
-        TryComputeSingleOutputSlotBit(session, decode.outputPtr, decode.outputBytes, outSlotBit)) {
+    const bool enqueueAsync = session.asyncDecodeEnabled &&
+        TryComputeSingleOutputSlotBit(session, decode.outputPtr, decode.outputBytes, outSlotBit);
+    const bool captureInRing = enqueueAsync && session.workersStarted.load(std::memory_order_acquire);
+    uint8_t inputCopy[XAPU_INPUT_SLOT_STRIDE];
+    // A malformed first packet must not start worker threads. Synchronous
+    // decode also needs a private snapshot for parsing and decoding.
+    if (!captureInRing) {
+        const HRESULT captured = capturePacket(inputCopy);
+        if (FAILED(captured)) return failWithSilence(captured);
+    }
+
+    if (enqueueAsync) {
         session.EnsureWorkersStarted();
         const uint32_t laneIdx = LaneForVoice(result.voiceIndex);
         const uint32_t claimedBit = ClaimOutputSlot(session, outSlotBit, laneIdx);
@@ -1155,6 +1161,7 @@ HRESULT enqueueOpusDecode(Session& session,
 
         const size_t slotIdx = session.ReserveResultSlot(result, kSlotPending);
         bool shouldNotify = false;
+        HRESULT captured = S_OK;
         {
             std::unique_lock lk(lane.mutex);
             if (lane.count >= kLaneJobQueueCapacity) {
@@ -1166,27 +1173,38 @@ HRESULT enqueueOpusDecode(Session& session,
             }
             const size_t tailIdx = (lane.head + lane.count) & (kLaneJobQueueCapacity - 1u);
             auto& dst = lane.ring[tailIdx];
-            dst.resultSlotIdx = slotIdx;
-            dst.voiceIndex = result.voiceIndex;
-            dst.cmdId.opcode = result.opcode;
-            dst.cmdId.voiceIndex = result.voiceIndex;
-            dst.cmdId.sequence = result.sequence;
-            dst.cmdId.options = result.options;
-            dst.cmdId.context = result.context;
-            dst.sampleRate = sampleRate;
-            dst.channels = channels;
-            dst.outputSlotBit = claimedBit;
-            dst.voiceGen = voiceGen;
-            dst.voicePtr = vh.ptr;
-            dst.voiceOwner = std::move(vh.owner);
-            dst.decode = decode;
-            std::memcpy(dst.inputCopy, inputCopy, decode.inputBytes);
-            ++lane.count;
-            vh.ptr->inFlightJobs.fetch_add(1u, std::memory_order_acq_rel);
-            lane.inFlight.fetch_add(1u, std::memory_order_acq_rel);
-            session.totalInFlightJobs.fetch_add(1u, std::memory_order_acq_rel);
-            shouldNotify = lane.waitingForJob;
+            // A tail that has not been published cannot be consumed or
+            // overwritten. Validate the exact bytes that the worker will read.
+            if (captureInRing) captured = capturePacket(dst.inputCopy);
+            else std::memcpy(dst.inputCopy, inputCopy, decode.inputBytes);
+            if (SUCCEEDED(captured)) {
+                dst.resultSlotIdx = slotIdx;
+                dst.voiceIndex = result.voiceIndex;
+                dst.cmdId.opcode = result.opcode;
+                dst.cmdId.voiceIndex = result.voiceIndex;
+                dst.cmdId.sequence = result.sequence;
+                dst.cmdId.options = result.options;
+                dst.cmdId.context = result.context;
+                dst.sampleRate = sampleRate;
+                dst.channels = channels;
+                dst.outputSlotBit = claimedBit;
+                dst.voiceGen = voiceGen;
+                dst.voicePtr = vh.ptr;
+                dst.voiceOwner = std::move(vh.owner);
+                dst.decode = decode;
+                ++lane.count;
+                vh.ptr->inFlightJobs.fetch_add(1u, std::memory_order_acq_rel);
+                lane.inFlight.fetch_add(1u, std::memory_order_acq_rel);
+                session.totalInFlightJobs.fetch_add(1u, std::memory_order_acq_rel);
+                shouldNotify = lane.waitingForJob;
+                slotGuard.Release(); // The worker now owns the output slot.
+            }
+        }
+        if (FAILED(captured)) {
+            (void)failWithSilence(captured, true);
+            ReleaseOutputSlot(session, claimedBit);
             slotGuard.Release();
+            session.PublishResult(slotIdx, result);
         }
         if (shouldNotify) {
             lane.jobCv.notify_one();

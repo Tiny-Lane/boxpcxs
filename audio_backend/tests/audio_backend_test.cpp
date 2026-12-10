@@ -1,4 +1,5 @@
 #include "pc_compat_audio/audio_backend.h"
+#include "opus_test_packet.h"
 
 #include <algorithm>
 #include <array>

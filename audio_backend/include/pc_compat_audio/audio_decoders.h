@@ -194,10 +194,4 @@ AudioStatus DecodeUnifiedToFloat(
     std::vector<float>& outFloat,
     DecodeResult*       outInfo = nullptr);
 
-// Deterministic RFC 6716 Fullband CELT 20 ms (960-sample @ 48 kHz) encoder helper for offline tests.
-AudioStatus EncodeTestOpusCelt20msPacket(
-    const float*          interleavedFloat960,
-    uint32_t              channels,
-    std::vector<uint8_t>& outPacket);
-
 } // namespace pc_compat::audio
