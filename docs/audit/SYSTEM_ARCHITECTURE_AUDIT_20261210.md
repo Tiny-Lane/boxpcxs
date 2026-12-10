@@ -105,6 +105,7 @@
 
 ### 6.2 [P1] 同配置启动性能单变量隔离与标题退出行为
 - **实测边界与源码证据**：对 `boxpcxs-runner/diag/launch_diag.cpp` 与 `boxpcxs-runner/mapped/launch_mapped.ps1` 崩溃守护模式的开销评估，必须在相同 Shader Pack、`.psolib` 状态与实际工作量的 Release 条件下分别单变量测量 Win32 调试堆（`_NO_DEBUG_HEAP=1`）与 `PC_COMPAT_TRACE` 的独立影响，并验证致命 AV、栈溢出与退出事件完整捕获（`WM_CLOSE` 15 秒宽限期超时后结束子进程与映射目录清理继续独立保持验证）。
+- **冷启动 Upscaler Off 断点**：`verify_audit_current_performance_20261211` 在 13.875 秒触发标题 `INT3` 并以 `0x80000003` 退出，设备移除原因为 `S_OK`。该地址与 12 月 9 日 `startup-allocator-new` 和 `game_control_prev_xmem_20261209` 的崩溃日志一致。同套 DLL、Shader Pack 和存档副本以 FSR Quality 重试后进入 3D。Off 的 FFX 快照显示 `rt_pool_hook=0 rt_pool_mb=0`，FSR 重试显示 `1/384`。`host/exe_loader.cpp::InitializeTitleRuntime` 只为已加载的 FFX DLL 注册标题钩子。复验两种冷启动的 DLL 加载、RT 池分配和标题分配器余量时序，再决定注册入口的调整。
 
 ### 6.3 [P1/P2] 派生 EXE 每次启动重复 SHA-256/重写与全镜像 `std::memcmp` 缺页扫描收敛
 - **源码证据**：
