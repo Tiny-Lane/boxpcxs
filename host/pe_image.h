@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <filesystem>
 #include <span>
-#include <vector>
 
 namespace boxpcxs::host {
 
@@ -66,11 +65,10 @@ private:
 
 // Read a file-backed PE without mapping executable pages or running code.
 HRESULT InspectPe(std::span<const uint8_t> bytes, PeImage& image) noexcept;
-HRESULT ReadPe(const std::filesystem::path& path, std::vector<uint8_t>& bytes,
-               PeImage& image) noexcept;
 
 // Compute the exact sorted, disjoint file mutations needed to prepare an EXE
 // without allocating or mutating a full in-memory copy.
+// Signed, managed, fixed-address and non-native images are not converted.
 HRESULT PlanPreparedExecutable(std::span<const uint8_t> bytes, PeImage& original,
                                PreparedPlan& plan) noexcept;
 
@@ -79,10 +77,4 @@ HRESULT PlanPreparedExecutable(std::span<const uint8_t> bytes, PeImage& original
 HRESULT ValidatePreparedExecutable(std::span<const uint8_t> original,
                                    std::span<const uint8_t> prepared,
                                    PeImage& outOriginal) noexcept;
-
-// Prepare a disposable copy; defer the first TLS callback pointer until
-// title-local TLS access is bound. Windows owns import binding, relocation,
-// static TLS allocation and unwind registration.
-// Signed, managed, fixed-address and non-native images are not converted.
-HRESULT PrepareExecutable(std::vector<uint8_t>& bytes, PeImage& original) noexcept;
 }

@@ -31,9 +31,10 @@ void WriteAt(std::vector<uint8_t>& bytes, size_t offset, const T& value)
 int wmain(int argc, wchar_t** argv)
 {
     if (argc != 2 && argc != 3) return 1;
-    std::vector<uint8_t> source;
+    MappedPeFile mapped;
     PeImage info{};
-    if (FAILED(ReadPe(argv[1], source, info))) return 2;
+    if (FAILED(mapped.Open(argv[1])) || FAILED(InspectPe(mapped.Bytes(), info))) return 2;
+    std::vector<uint8_t> source(mapped.Bytes().begin(), mapped.Bytes().end());
     Check(!info.dll && info.relocatable && info.entryRva && info.hasImports &&
           info.hasTls && info.hasUnwind, "native EXE PE directories");
     const auto nt = ReadAt<IMAGE_NT_HEADERS64>(source, info.ntOffset);
@@ -41,7 +42,15 @@ int wmain(int argc, wchar_t** argv)
     const size_t sectionOffset = offset + sizeof(nt);
     auto prepared = source;
     PeImage original{}, converted{};
-    Check(SUCCEEDED(PrepareExecutable(prepared, original)) &&
+    PreparedPlan plan{};
+    const HRESULT planResult = PlanPreparedExecutable(mapped.Bytes(), original, plan);
+    if (SUCCEEDED(planResult)) {
+        for (size_t i = 0; i < plan.count; ++i) {
+            const auto& patch = plan.patches[i];
+            std::memcpy(prepared.data() + patch.offset, patch.bytes.data(), patch.size);
+        }
+    }
+    Check(SUCCEEDED(planResult) &&
           SUCCEEDED(InspectPe(prepared, converted)) && converted.dll && !converted.entryRva &&
           original.entryRva == info.entryRva, "checked native EXE loader preparation");
     auto restored = prepared;
@@ -61,11 +70,8 @@ int wmain(int argc, wchar_t** argv)
           "no changes outside PE loader fields and deferred TLS callback");
     {
         // Verify zero-copy ValidatePreparedExecutable against valid, tampered, and truncated images.
-        MappedPeFile mapped;
         PeImage validated{};
-        Check(SUCCEEDED(mapped.Open(argv[1])) &&
-              mapped.Bytes().size() == source.size() &&
-              SUCCEEDED(ValidatePreparedExecutable(mapped.Bytes(), prepared, validated)) &&
+        Check(SUCCEEDED(ValidatePreparedExecutable(mapped.Bytes(), prepared, validated)) &&
               validated.entryRva == info.entryRva,
               "zero-copy MappedPeFile + ValidatePreparedExecutable accepts valid derivative");
         auto tamperedUnmodified = prepared;
@@ -115,24 +121,16 @@ int wmain(int argc, wchar_t** argv)
     }
     changed = nt; changed.FileHeader.Characteristics |= IMAGE_FILE_RELOCS_STRIPPED;
     bytes = source; WriteAt(bytes, offset, changed);
-    auto before = bytes;
-    Check(FAILED(PrepareExecutable(bytes, original)) && bytes == before,
-          "fixed-address executable rejected without mutation");
+    Check(FAILED(PlanPreparedExecutable(bytes, original, plan)), "fixed-address executable rejected");
     changed = nt; changed.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY] =
         {static_cast<DWORD>(source.size() - 8), 8};
     bytes = source; WriteAt(bytes, offset, changed);
-    before = bytes;
-    Check(FAILED(PrepareExecutable(bytes, original)) && bytes == before,
-          "signed-image marker rejected without mutation");
+    Check(FAILED(PlanPreparedExecutable(bytes, original, plan)), "signed-image marker rejected");
     changed = nt; changed.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR] =
         {first.VirtualAddress, 8};
     bytes = source; WriteAt(bytes, offset, changed);
-    before = bytes;
-    Check(FAILED(PrepareExecutable(bytes, original)) && bytes == before,
-          "managed image rejected without mutation");
-    before = prepared;
-    Check(FAILED(PrepareExecutable(prepared, original)) && prepared == before,
-          "already prepared DLL rejected without mutation");
+    Check(FAILED(PlanPreparedExecutable(bytes, original, plan)), "managed image rejected");
+    Check(FAILED(PlanPreparedExecutable(prepared, original, plan)), "already prepared DLL rejected");
     if (argc == 3 && failures == 0) {
         bool changedExecuteSection = false;
         bool compactImports = false;

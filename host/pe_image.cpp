@@ -1,9 +1,7 @@
 #include "pe_image.h"
 #include <cstring>
 #include <algorithm>
-#include <fstream>
 #include <limits>
-#include <new>
 
 namespace boxpcxs::host {
 namespace {
@@ -250,25 +248,6 @@ HRESULT InspectPe(std::span<const uint8_t> bytes, PeImage& image) noexcept
     return S_OK;
 }
 
-HRESULT ReadPe(const std::filesystem::path& path, std::vector<uint8_t>& bytes,
-               PeImage& image) noexcept
-try
-{
-    bytes.clear();
-    image = {};
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-    const auto size = file.tellg();
-    if (size <= 0 || static_cast<uint64_t>(size) > (std::numeric_limits<uint32_t>::max)())
-        return BadImage;
-    bytes.resize(static_cast<size_t>(size));
-    file.seekg(0);
-    if (!file.read(reinterpret_cast<char*>(bytes.data()), size)) return E_FAIL;
-    return InspectPe(bytes, image);
-}
-catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
-catch (...) { return E_FAIL; }
-
 HRESULT PlanPreparedExecutable(std::span<const uint8_t> bytes, PeImage& original,
                                PreparedPlan& plan) noexcept
 {
@@ -347,15 +326,4 @@ HRESULT ValidatePreparedExecutable(std::span<const uint8_t> original,
     return S_OK;
 }
 
-HRESULT PrepareExecutable(std::vector<uint8_t>& bytes, PeImage& original) noexcept
-{
-    PreparedPlan plan{};
-    const HRESULT hr = PlanPreparedExecutable(bytes, original, plan);
-    if (FAILED(hr)) return hr;
-    for (size_t i = 0; i < plan.count; ++i) {
-        const auto& p = plan.patches[i];
-        std::memcpy(bytes.data() + p.offset, p.bytes.data(), p.size);
-    }
-    return S_OK;
-}
 }

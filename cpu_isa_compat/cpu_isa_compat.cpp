@@ -1,4 +1,5 @@
 #include "cpu_isa_compat.h"
+#include "../common/pc_compat_hash.h"
 #include "../common/runtime_context.h"
 #include "../common/sha256.h"
 #include "../common/title_hooks_abi.h"
@@ -51,6 +52,7 @@ SeenAddressTable g_seenRdpidAddrs{};
 std::atomic<uintptr_t> g_mainExeBase{0};
 std::atomic<uintptr_t> g_mainExeEnd{0};
 std::atomic<bool> g_vehUseAvx{false};
+std::atomic<bool> g_vehHasSse41{false};
 std::atomic<bool> g_vehHasRdtscp{false};
 std::atomic<uint64_t> g_virtualQueryCount{0};
 std::atomic<uint64_t> g_mwaitxDynamicPatchCount{0};
@@ -105,8 +107,13 @@ SuspendedThreadList g_suspendedThreads{};
 
 constexpr size_t kMaxDynPatchedSites = 4096u;
 struct DynamicPatchedSiteTable {
+    static constexpr size_t kSlotCount = kMaxDynPatchedSites * 2u;
     std::atomic<uint32_t> filledCount{0u};
-    std::array<std::atomic<uintptr_t>, kMaxDynPatchedSites> slots{};
+    std::array<std::atomic<uintptr_t>, kSlotCount> slots{};
+
+    static size_t FirstSlot(uintptr_t addr) noexcept {
+        return static_cast<size_t>(pc_compat::hash::SplitMix64(addr)) & (kSlotCount - 1u);
+    }
 
     void Reset() noexcept {
         filledCount.store(0u, std::memory_order_release);
@@ -115,32 +122,32 @@ struct DynamicPatchedSiteTable {
         }
     }
 
-    // Must be called while holding g_dynPatchLock so slots fill monotonically
-    // and filledCount is always a tight upper bound for lock-free Contains().
+    // Insert under g_dynPatchLock, publish before releasing the quiescent
+    // writer. Slots are never removed while the handler is armed.
     void RecordLocked(uintptr_t addr) noexcept {
         const uint32_t count = filledCount.load(std::memory_order_relaxed);
-        const size_t limit = (count < kMaxDynPatchedSites) ? static_cast<size_t>(count) : kMaxDynPatchedSites;
-        for (size_t i = 0; i < limit; ++i) {
-            if (slots[i].load(std::memory_order_relaxed) == addr) {
+        if (count == kMaxDynPatchedSites) return;
+        size_t index = FirstSlot(addr);
+        for (size_t probed = 0; probed < kSlotCount; ++probed) {
+            const uintptr_t entry = slots[index].load(std::memory_order_relaxed);
+            if (entry == addr) {
                 return;
             }
-        }
-        if (limit < kMaxDynPatchedSites) {
-            slots[limit].store(addr, std::memory_order_release);
-            filledCount.store(static_cast<uint32_t>(limit + 1u), std::memory_order_release);
+            if (entry == 0u) {
+                slots[index].store(addr, std::memory_order_release);
+                filledCount.store(count + 1u, std::memory_order_relaxed);
+                return;
+            }
+            index = (index + 1u) & (kSlotCount - 1u);
         }
     }
 
     bool Contains(uintptr_t addr) const noexcept {
-        const uint32_t count = filledCount.load(std::memory_order_acquire);
-        if (count == 0u) {
-            return false;
-        }
-        const size_t limit = (count < kMaxDynPatchedSites) ? static_cast<size_t>(count) : kMaxDynPatchedSites;
-        for (size_t i = 0; i < limit; ++i) {
-            if (slots[i].load(std::memory_order_acquire) == addr) {
-                return true;
-            }
+        size_t index = FirstSlot(addr);
+        for (size_t probed = 0; probed < kSlotCount; ++probed) {
+            const uintptr_t entry = slots[index].load(std::memory_order_acquire);
+            if (entry == 0u || entry == addr) return entry != 0u;
+            index = (index + 1u) & (kSlotCount - 1u);
         }
         return false;
     }
@@ -221,6 +228,18 @@ struct DynamicTrampolinePage {
     size_t usedOffset = 0u;
 };
 std::array<DynamicTrampolinePage, kDynTrampMaxPages> g_dynTrampPages{};
+
+struct DeferredClzeroStub {
+    uintptr_t site = 0u;
+    uintptr_t entry = 0u;
+    size_t length = 0u;
+    std::array<uint8_t, 15u> original{};
+};
+// Only CLZERO can resume in displaced bytes. Reserve one existing RX slot
+// per conflict and retain its identity until the branch is installed.
+constexpr size_t kMaxDeferredClzeroStubs = kDynTrampMaxPages * (kDynTrampPageBytes / kDynTrampSlotBytes);
+std::array<DeferredClzeroStub, kMaxDeferredClzeroStubs> g_deferredClzeroStubs{};
+size_t g_deferredClzeroCount = 0u; // guarded by g_dynPatchLock
 
 struct WritableRegionEntry {
     uintptr_t start = 0;
@@ -664,17 +683,25 @@ void RestoreCodeProtection(void* address, size_t size, DWORD protection) noexcep
     }
 }
 
+enum class QuiescentWriteStatus : uint8_t {
+    FailedPermanent,
+    RipConflict,
+    Applied,
+};
+
 template <class Write>
-bool WriteQuiescentCodeLocked(uintptr_t address, size_t size, Write write) noexcept {
-    if (!IsExecutableCodeRange(address, size)) return false;
+QuiescentWriteStatus WriteQuiescentCodeLocked(uintptr_t address, size_t size, Write write) noexcept {
+    if (!IsExecutableCodeRange(address, size)) return QuiescentWriteStatus::FailedPermanent;
     auto* const dst = reinterpret_cast<uint8_t*>(address);
     DWORD oldProtect = 0;
     if (!VirtualProtect(dst, size, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        return false;
+        return QuiescentWriteStatus::FailedPermanent;
     }
 
+    bool ripConflict = false;
     const bool suspended = SuspendOtherThreadsLocked([&](uintptr_t rip) noexcept {
-        return rip > address && rip - address < size;
+        ripConflict = rip > address && rip - address < size;
+        return ripConflict;
     });
     const bool applied = suspended && write(dst);
     if (applied) {
@@ -685,7 +712,8 @@ bool WriteQuiescentCodeLocked(uintptr_t address, size_t size, Write write) noexc
         ResumeAndCloseOtherThreadsLocked();
     }
     // An applied branch already owns its trampoline even if restoring RX failed.
-    return applied;
+    if (applied) return QuiescentWriteStatus::Applied;
+    return ripConflict ? QuiescentWriteStatus::RipConflict : QuiescentWriteStatus::FailedPermanent;
 }
 
 void EmitMultiByteNops(uint8_t* dst, size_t len) noexcept {
@@ -738,6 +766,7 @@ enum class AtomicPatchOutcome : uint8_t {
     FailedPermanent = 0,
     PatchedNow = 1,
     AlreadyChanged = 2,
+    RipConflict = 3,
 };
 
 enum class DynPatchResult : uint8_t {
@@ -773,13 +802,17 @@ AtomicPatchOutcome TryAtomicPatchBytes16Locked(
     // No heap, CRT, or loader-lock calls occur while threads are suspended.
     g_dynPatchInFlightAddr.store(patchAddr, std::memory_order_release);
 
-    const bool applied = WriteQuiescentCodeLocked(patchAddr, len, [&](uint8_t* dst) noexcept {
+    const QuiescentWriteStatus status = WriteQuiescentCodeLocked(patchAddr, len, [&](uint8_t* dst) noexcept {
         if (!SafeWriteBytesSeh(dst, replacement, len)) return false;
         g_dynPatchedSites.RecordLocked(patchAddr);
         return true;
     });
     g_dynPatchInFlightAddr.store(0u, std::memory_order_release);
-    return applied ? AtomicPatchOutcome::PatchedNow : AtomicPatchOutcome::FailedPermanent;
+    switch (status) {
+    case QuiescentWriteStatus::Applied: return AtomicPatchOutcome::PatchedNow;
+    case QuiescentWriteStatus::RipConflict: return AtomicPatchOutcome::RipConflict;
+    default: return AtomicPatchOutcome::FailedPermanent;
+    }
 }
 
 bool TryAtomicPatchBytes16(
@@ -1164,12 +1197,23 @@ bool EmitClzeroTrampolineStub(
     return true;
 }
 
+AtomicPatchOutcome PublishDynamicTrampolineLocked(
+    uintptr_t rip, const uint8_t* expectedCode, size_t patchLen, int32_t branchOffset) noexcept {
+    uint8_t patchBuf[16]{0xE9u};
+    std::memcpy(patchBuf + 1u, &branchOffset, sizeof(branchOffset));
+    if (patchLen > 5u) {
+        EmitMultiByteNops(patchBuf + 5u, patchLen - 5u);
+    }
+    return TryAtomicPatchBytes16Locked(rip, expectedCode, patchBuf, patchLen);
+}
+
 template <typename EmitStubFn>
 DynPatchResult TryInstallDynamicTrampolineStub(
     uintptr_t rip,
     const uint8_t* expectedCode,
     size_t patchLen,
-    EmitStubFn&& emitStub) noexcept {
+    EmitStubFn&& emitStub,
+    uintptr_t* resumeAfterConflict = nullptr) noexcept {
     if (!expectedCode || patchLen < 5u || patchLen > 15u) {
         return DynPatchResult::NotPatched;
     }
@@ -1182,10 +1226,7 @@ DynPatchResult TryInstallDynamicTrampolineStub(
         return DynPatchResult::NotPatched;
     }
 
-    while (g_dynPatchLock.test_and_set(std::memory_order_acquire)) {
-        _mm_pause();
-    }
-
+    const CodePatchLock lock;
     DynPatchResult result = DynPatchResult::NotPatched;
     bool permanentFail = false;
     const uintptr_t aligned16 = rip & ~static_cast<uintptr_t>(15u);
@@ -1197,6 +1238,35 @@ DynPatchResult TryInstallDynamicTrampolineStub(
             result = DynPatchResult::AlreadyPatched;
         }
     } else {
+        if (resumeAfterConflict) {
+            for (size_t i = 0u; i < g_deferredClzeroCount; ++i) {
+                const auto& deferred = g_deferredClzeroStubs[i];
+                if (deferred.site != rip || deferred.length != patchLen ||
+                    std::memcmp(deferred.original.data(), expectedCode, patchLen) != 0) {
+                    continue;
+                }
+                int32_t branchOffset = 0;
+                const auto outcome = TryComputeRel32(rip + 5u, deferred.entry, branchOffset)
+                    ? PublishDynamicTrampolineLocked(rip, expectedCode, patchLen, branchOffset)
+                    : AtomicPatchOutcome::FailedPermanent;
+                if (outcome == AtomicPatchOutcome::RipConflict) {
+                    *resumeAfterConflict = deferred.entry;
+                    return DynPatchResult::NotPatched;
+                }
+                g_deferredClzeroStubs[i] = g_deferredClzeroStubs[--g_deferredClzeroCount];
+                if (outcome == AtomicPatchOutcome::PatchedNow) {
+                    return DynPatchResult::PatchedNow;
+                }
+                if (outcome == AtomicPatchOutcome::AlreadyChanged && g_dynPatchedSites.Contains(rip)) {
+                    return DynPatchResult::AlreadyPatched;
+                }
+                // The emitted slot stays executable for any dispatched thread.
+                if (outcome == AtomicPatchOutcome::FailedPermanent) {
+                    g_unpatchableSites.Record(rip);
+                }
+                return DynPatchResult::NotPatched;
+            }
+        }
         DynamicTrampolinePage* selectedPage = nullptr;
         void* newlyAllocatedPage = nullptr;
         int32_t fwdRel32 = 0;
@@ -1282,19 +1352,25 @@ DynPatchResult TryInstallDynamicTrampolineStub(
                 if (!trampReady) {
                     permanentFail = true;
                 } else {
-                    uint8_t patchBuf[16]{};
-                    patchBuf[0] = 0xE9u;
-                    std::memcpy(patchBuf + 1u, &fwdRel32, 4u);
-                    if (patchLen > 5u) {
-                        EmitMultiByteNops(patchBuf + 5u, patchLen - 5u);
-                    }
                     const AtomicPatchOutcome outcome =
-                        TryAtomicPatchBytes16Locked(rip, expectedCode, patchBuf, patchLen);
+                        PublishDynamicTrampolineLocked(rip, expectedCode, patchLen, fwdRel32);
                     if (outcome == AtomicPatchOutcome::PatchedNow) {
                         selectedPage->usedOffset += kDynTrampSlotBytes;
                         result = DynPatchResult::PatchedNow;
                     } else if (outcome == AtomicPatchOutcome::AlreadyChanged && g_dynPatchedSites.Contains(rip)) {
                         result = DynPatchResult::AlreadyPatched;
+                    } else if (outcome == AtomicPatchOutcome::RipConflict && resumeAfterConflict) {
+                        // A pending VEH context cannot resume at the old
+                        // RIP+3 once another thread installs the branch.
+                        // Reserve the prepared fallback; each record owns a
+                        // distinct slot so the array is bounded by the pool.
+                        auto& deferred = g_deferredClzeroStubs[g_deferredClzeroCount++];
+                        deferred.site = rip;
+                        deferred.entry = stubAddr;
+                        deferred.length = patchLen;
+                        std::memcpy(deferred.original.data(), expectedCode, patchLen);
+                        selectedPage->usedOffset += kDynTrampSlotBytes;
+                        *resumeAfterConflict = stubAddr;
                     } else if (outcome == AtomicPatchOutcome::FailedPermanent) {
                         permanentFail = true;
                     }
@@ -1303,14 +1379,13 @@ DynPatchResult TryInstallDynamicTrampolineStub(
         }
     }
 
-    g_dynPatchLock.clear(std::memory_order_release);
     if (permanentFail) {
         g_unpatchableSites.Record(rip);
     }
     return result;
 }
 
-DynPatchResult TryDynamicPatchClzeroSite(uintptr_t rip, const uint8_t* code, size_t codeLen) noexcept {
+DynPatchResult TryDynamicPatchClzeroSite(uintptr_t rip, uintptr_t& resumeAfterConflict) noexcept {
     // Check patched/in-flight state before unpatchable cache so concurrently faulting
     // threads never fall back to Rip += 3 into a freshly patched E9 rel32.
     while (g_dynPatchInFlightAddr.load(std::memory_order_acquire) == rip) {
@@ -1351,8 +1426,6 @@ DynPatchResult TryDynamicPatchClzeroSite(uintptr_t rip, const uint8_t* code, siz
         return DynPatchResult::NotPatched;
     }
     g_dynPatchLock.clear(std::memory_order_release);
-    (void)code;
-    (void)codeLen;
 
     const bool useAvx = g_vehUseAvx.load(std::memory_order_relaxed);
     const DynPatchResult res = TryInstallDynamicTrampolineStub(
@@ -1369,7 +1442,8 @@ DynPatchResult TryDynamicPatchClzeroSite(uintptr_t rip, const uint8_t* code, siz
                 (dispLen > 0u) ? (lockedCode + 3u) : nullptr,
                 dispLen,
                 outStubLen);
-        });
+        },
+        &resumeAfterConflict);
     if (res == DynPatchResult::PatchedNow) {
         g_clzeroDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
     }
@@ -2107,9 +2181,13 @@ LONG CALLBACK ClzeroVectoredHandler(PEXCEPTION_POINTERS info) noexcept {
 
     if (modrmOp == 0xFCu) {
         if (!addr32 && g_activeMode == Mode::Auto) {
-            const DynPatchResult patchRes = TryDynamicPatchClzeroSite(rip, code, codeLen);
-            if (patchRes == DynPatchResult::PatchedNow || patchRes == DynPatchResult::AlreadyPatched) {
-                if (patchRes == DynPatchResult::PatchedNow) {
+            uintptr_t resumeAfterConflict = 0u;
+            const DynPatchResult patchRes = TryDynamicPatchClzeroSite(rip, resumeAfterConflict);
+            if (patchRes != DynPatchResult::NotPatched || resumeAfterConflict != 0u) {
+                if (resumeAfterConflict != 0u) {
+                    info->ContextRecord->Rip = resumeAfterConflict;
+                }
+                if (patchRes != DynPatchResult::AlreadyPatched) {
                     const uint64_t total = g_vehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
                     if (RecordSeenAddress(g_seenAddrs, rip)) {
                         const uintptr_t exeBase = g_mainExeBase.load(std::memory_order_relaxed);
@@ -2118,14 +2196,15 @@ LONG CALLBACK ClzeroVectoredHandler(PEXCEPTION_POINTERS info) noexcept {
                             ? static_cast<uint64_t>(rip - exeBase)
                             : 0ULL;
                         EmitDebugLine(
-                            "[pc_compat] CPU_COMPAT CLZERO_VEH hit rva=0x%llX addr=0x%llX total=%llu dynPatch=1",
+                            "[pc_compat] CPU_COMPAT CLZERO_VEH hit rva=0x%llX addr=0x%llX total=%llu dynPatch=%d",
                             static_cast<unsigned long long>(rva),
                             static_cast<unsigned long long>(rip),
-                            static_cast<unsigned long long>(total));
+                            static_cast<unsigned long long>(total),
+                            patchRes == DynPatchResult::PatchedNow ? 1 : 0);
                     }
                 }
-                // Leave RIP unchanged so the faulting thread immediately executes the patched trampoline
-                // (including the displaced loop instruction, avoiding advancing RIP into the middle of E9 rel32).
+                // A published branch resumes at the original RIP. A deferred
+                // branch already supplied the exact executable fallback.
                 SetLastError(savedError);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -2396,16 +2475,7 @@ void* AllocateNearTrampolinePage(
 }
 
 bool HasSse41() noexcept {
-    static const bool kHasSse41 = []() noexcept -> bool {
-        int regs[4]{};
-        __cpuid(regs, 0);
-        if (static_cast<uint32_t>(regs[0]) < 1u) {
-            return false;
-        }
-        __cpuid(regs, 1);
-        return (static_cast<uint32_t>(regs[2]) & (1u << 19u)) != 0u;
-    }();
-    return kHasSse41;
+    return g_vehHasSse41.load(std::memory_order_relaxed);
 }
 
 bool EmitInsertqImmTrampolineStub(
@@ -2828,6 +2898,7 @@ CpuFeatures DetectCpuFeatures() noexcept {
     if (maxStdLeaf >= 1u) {
         __cpuid(regs, 1);
         const uint32_t ecx1 = static_cast<uint32_t>(regs[2]);
+        feat.hasSse41 = (ecx1 & (1u << 19u)) != 0u;
         feat.hasOsxsave = (ecx1 & (1u << 27u)) != 0u;
         feat.hasAvx = (ecx1 & (1u << 28u)) != 0u;
     }
@@ -2994,11 +3065,11 @@ bool PatchLeafFunctionInPlace(
         if (!IsRangeAccessible(addr, funcSize, false)) return false;
         const auto digest = Sha256(reinterpret_cast<const uint8_t*>(addr), funcSize);
         if (std::memcmp(digest.data(), expectedSha256, 32u) != 0) return false;
-        if (!WriteQuiescentCodeLocked(addr, funcSize, [&](uint8_t* dst) noexcept {
+        if (WriteQuiescentCodeLocked(addr, funcSize, [&](uint8_t* dst) noexcept {
                 std::memcpy(dst, patchBytes, patchLen);
                 std::memset(dst + patchLen, 0xCC, funcSize - patchLen);
                 return true;
-            })) return false;
+            }) != QuiescentWriteStatus::Applied) return false;
     }
 
     if (outPatchSize) {
@@ -3083,14 +3154,14 @@ bool PatchByteSitesInPlace(
         }
         const auto digest = Sha256(original.empty() ? code : original.data(), funcSize);
         if (std::memcmp(digest.data(), expectedSha256, 32u) != 0) return false;
-        if (pending != 0 && !WriteQuiescentCodeLocked(addr, funcSize, [&](uint8_t* dst) noexcept {
+        if (pending != 0 && WriteQuiescentCodeLocked(addr, funcSize, [&](uint8_t* dst) noexcept {
                 for (size_t i = 0; i < siteCount; ++i) {
                     const auto& site = sites[i];
                     std::memcpy(dst + site.offset, site.replacement, site.length);
                     g_dynPatchedSites.RecordLocked(addr + site.offset);
                 }
                 return true;
-            })) return false;
+            }) != QuiescentWriteStatus::Applied) return false;
     }
 
     if (outPatchedSites) {
@@ -3339,6 +3410,8 @@ void Initialize() noexcept {
     g_activeMode = ParseModeEnv();
     g_forceEnable = ParseForceEnableEnv();
     g_detectedCpu = DetectCpuFeatures();
+    // Publish CPU capabilities before any emitter can hold the patch lock.
+    g_vehHasSse41.store(g_detectedCpu.hasSse41, std::memory_order_relaxed);
     g_hotPatchInstalled = false;
     g_hotPatchSize = 0;
     g_mwaitxHotPatchInstalled = false;

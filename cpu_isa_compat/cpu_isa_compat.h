@@ -74,6 +74,7 @@ struct CpuFeatures {
     bool hasRdpru = false;
     bool hasRdpid = false;
     bool hasRdtscp = false;
+    bool hasSse41 = false;
 };
 
 struct RuntimeStatus {
@@ -165,7 +166,3 @@ void RecordExternalHotPatchStatus(
 RuntimeStatus GetRuntimeStatus() noexcept;
 
 } // namespace pc_compat::cpu_isa
-
-namespace pc_compat {
-namespace clzero = cpu_isa;
-} // namespace pc_compat

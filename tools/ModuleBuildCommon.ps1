@@ -121,24 +121,53 @@ function Get-BoxPcXsMsvcDepsPrefixBytes {
     .SYNOPSIS
         Detects the raw byte prefix emitted by cl.exe /showIncludes.
     .DESCRIPTION
-        Ninja matches msvc_deps_prefix against raw cl.exe output. The same localized cl.exe can
-        emit different bytes across shells and code pages, so probe in the current build host.
-        The writer leaves build.ninja untouched when the resulting bytes are unchanged.
+        Ninja matches msvc_deps_prefix against raw cl.exe output. Share the probe across modules
+        while keeping the compiler identity, language and encoding in the cache key.
     #>
     param(
         [Parameter(Mandatory)][string]$ClPath,
         [Parameter(Mandatory)][string]$CacheDir
     )
 
+    $compiler = Get-Item -LiteralPath $ClPath
+    $identity = @(
+        $compiler.FullName, $compiler.Length, $compiler.LastWriteTimeUtc.Ticks,
+        [Globalization.CultureInfo]::CurrentCulture.Name,
+        [Globalization.CultureInfo]::CurrentUICulture.Name,
+        [Console]::OutputEncoding.CodePage, $env:VSLANG, $env:CL, $env:_CL_
+    ) | ConvertTo-Json -Compress
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $key = [Convert]::ToBase64String($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity)))
+    } finally {
+        $sha256.Dispose()
+    }
+    $sharedDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'build'
+    $cacheFile = Join-Path $sharedDir '.msvc_deps_prefix.cache'
+    if ([IO.File]::Exists($cacheFile)) {
+        try {
+            $entry = [IO.File]::ReadAllLines($cacheFile)
+            if ($entry.Length -eq 2 -and $entry[0] -ceq $key) {
+                $cached = [Convert]::FromBase64String($entry[1])
+                if ($cached.Length -gt 0) { return ,$cached }
+            }
+        } catch [IO.IOException], [UnauthorizedAccessException], [FormatException] {
+            # The cache is optional and a simultaneous build may be replacing it.
+        }
+    }
+
     $probeDir = Join-Path $CacheDir ('.deps_probe_' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+    $probeH = Join-Path $probeDir 'probe_hdr.h'
+    $probeCpp = Join-Path $probeDir 'probe_src.cpp'
     try {
-        $probeH = Join-Path $probeDir 'probe_hdr.h'
-        $probeCpp = Join-Path $probeDir 'probe_src.cpp'
         [System.IO.File]::WriteAllText($probeH, '// probe' + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
         [System.IO.File]::WriteAllText($probeCpp, '#include "probe_hdr.h"' + [Environment]::NewLine + 'int probe_sym = 0;' + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
 
-        $psi = [System.Diagnostics.ProcessStartInfo]::new($ClPath, "/nologo /showIncludes /Zs /I`"$probeDir`" `"$probeCpp`"")
+        $psi = [System.Diagnostics.ProcessStartInfo]::new($compiler.FullName)
+        foreach ($arg in @('/nologo', '/showIncludes', '/Zs', '/I', $probeDir, $probeCpp)) {
+            $psi.ArgumentList.Add($arg)
+        }
         $psi.WorkingDirectory = $probeDir
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
@@ -147,59 +176,36 @@ function Get-BoxPcXsMsvcDepsPrefixBytes {
         $proc = [System.Diagnostics.Process]::Start($psi)
         $ms = [System.IO.MemoryStream]::new()
         try {
+            $stderr = $proc.StandardError.ReadToEndAsync()
             $proc.StandardOutput.BaseStream.CopyTo($ms)
-            $null = $proc.StandardError.ReadToEnd()
             $proc.WaitForExit()
-            $raw = $ms.ToArray()
+            if ($proc.ExitCode -ne 0) {
+                throw "MSVC /showIncludes probe failed ($($proc.ExitCode)): $($stderr.GetAwaiter().GetResult())"
+            }
+            $output = [Text.Encoding]::Latin1.GetString($ms.ToArray())
         } finally {
             $ms.Dispose()
             $proc.Dispose()
         }
 
-        $needle = [System.Text.Encoding]::ASCII.GetBytes($probeDir)
-        $prefixBytes = $null
-        $lineStart = 0
-        for ($i = 0; $i -le $raw.Length; $i++) {
-            if ($i -eq $raw.Length -or $raw[$i] -eq 0x0A) {
-                $lineEnd = $i
-                if ($lineEnd -gt $lineStart -and $raw[$lineEnd - 1] -eq 0x0D) {
-                    $lineEnd--
-                }
-                $lineLen = $lineEnd - $lineStart
-                if ($lineLen -gt $needle.Length) {
-                    for ($pos = $lineStart; $pos -le ($lineEnd - $needle.Length); $pos++) {
-                        $matched = $true
-                        for ($k = 0; $k -lt $needle.Length; $k++) {
-                            $a = $raw[$pos + $k]
-                            $b = $needle[$k]
-                            if ($a -ge 65 -and $a -le 90) { $a = $a + 32 }
-                            if ($b -ge 65 -and $b -le 90) { $b = $b + 32 }
-                            if ($a -ne $b) {
-                                $matched = $false
-                                break
-                            }
-                        }
-                        if ($matched) {
-                            $prefEnd = $pos
-                            while ($prefEnd -gt $lineStart -and $raw[$prefEnd - 1] -eq 0x20) {
-                                $prefEnd--
-                            }
-                            $prefLen = $prefEnd - $lineStart
-                            if ($prefLen -gt 0) {
-                                $prefixBytes = [byte[]]::new($prefLen)
-                                [Array]::Copy($raw, $lineStart, $prefixBytes, 0, $prefLen)
-                            }
-                            break
-                        }
-                    }
-                }
-                if ($prefixBytes) { break }
-                $lineStart = $i + 1
-            }
+        # Latin-1 preserves every raw byte. Match the absolute path syntax and ASCII
+        # probe filename so a non-ASCII build directory works in any compiler code page.
+        $includeLine = [regex]::Match($output, '(?im)^([^\r\n]+?) +(?:[A-Z]:[\\/]|\\\\)[^\r\n]*[\\/]probe_hdr\.h\r?$')
+        if (-not $includeLine.Success) {
+            throw 'MSVC /showIncludes probe did not emit the dependency prefix.'
         }
+        $prefixBytes = [Text.Encoding]::Latin1.GetBytes($includeLine.Groups[1].Value)
 
-        if (-not $prefixBytes) {
-            $prefixBytes = [System.Text.Encoding]::ASCII.GetBytes('Note: including file:')
+        # Publish atomically so a cancelled probe cannot leave an invalid prefix for Ninja.
+        $pendingCache = Join-Path $sharedDir ('.msvc_deps_prefix.' + [guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            $null = [IO.Directory]::CreateDirectory($sharedDir)
+            [IO.File]::WriteAllLines($pendingCache, @($key, [Convert]::ToBase64String($prefixBytes)))
+            [IO.File]::Move($pendingCache, $cacheFile, $true)
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            # An unwritable shared directory does not affect this build's probed bytes.
+        } finally {
+            Remove-Item -LiteralPath $pendingCache -Force -ErrorAction SilentlyContinue
         }
 
         return ,$prefixBytes

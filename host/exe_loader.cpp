@@ -8,7 +8,6 @@
 #include "../common/runtime_context.h"
 #include "../common/title_hooks_abi.h"
 #include <cstdio>
-#include <vector>
 
 namespace boxpcxs::host {
 namespace {

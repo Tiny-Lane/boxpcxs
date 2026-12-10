@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -621,6 +622,53 @@ bool TestClzeroDynamicLoopAndConcurrency() {
     using ClzeroLoopFn = void (*)(void* begin, void* end);
     using ClzeroOneFn = void (*)(void* line);
 
+    // Hold a test thread at the start of the displaced ADD. Windows may
+    // suspend a title thread there during a concurrent hot patch. Keep the
+    // real context and restore it before the test thread is allowed to run.
+    std::atomic<bool> workerDone{false};
+    std::thread ripConflictWorker([&] {
+        while (!workerDone.load(std::memory_order_acquire)) {
+            _mm_pause();
+        }
+    });
+    const HANDLE conflictThread = ripConflictWorker.native_handle();
+    const bool suspended = SuspendThread(conflictThread) != static_cast<DWORD>(-1);
+    CONTEXT originalContext{};
+    originalContext.ContextFlags = CONTEXT_CONTROL;
+    bool forcedConflict = false;
+    bool retriedCleanly = false;
+    if (suspended && GetThreadContext(conflictThread, &originalContext)) {
+        const auto firstSite = page.base + siteEntries[0] + 16u;
+        CONTEXT conflictContext = originalContext;
+        conflictContext.Rip = reinterpret_cast<DWORD64>(firstSite + 3u);
+        forcedConflict = SetThreadContext(conflictThread, &conflictContext) != FALSE;
+        if (forcedConflict) {
+            const RuntimeStatus beforeConflict = GetRuntimeStatus();
+            const auto loopFn = std::bit_cast<ClzeroLoopFn>(page.base + siteEntries[0]);
+            alignas(64) std::array<uint8_t, kStride * 2u> data{};
+            data.fill(0x5Au);
+            loopFn(data.data(), data.data() + data.size());
+            const RuntimeStatus duringConflict = GetRuntimeStatus();
+            MEMORY_BASIC_INFORMATION codeRegion{};
+            retriedCleanly = firstSite[0] == 0x0Fu && data == decltype(data){} &&
+                duringConflict.clzeroDynamicPatchCount == beforeConflict.clzeroDynamicPatchCount &&
+                duringConflict.vehHitCount == beforeConflict.vehHitCount + 2u &&
+                VirtualQuery(firstSite, &codeRegion, sizeof(codeRegion)) == sizeof(codeRegion) &&
+                codeRegion.Protect == PAGE_EXECUTE_READ;
+            if (!SetThreadContext(conflictThread, &originalContext)) {
+                std::fputs("FAIL: Could not restore the controlled RIP conflict test thread\n", stderr);
+                std::abort();
+            }
+        }
+    }
+    workerDone.store(true, std::memory_order_release);
+    if (suspended) {
+        ResumeThread(conflictThread);
+    }
+    ripConflictWorker.join();
+    CHECK(forcedConflict && retriedCleanly,
+        "Conflicting CLZERO must execute the displaced ADD without committing a patch");
+
     for (size_t s = 0u; s < kSiteCount; ++s) {
         auto loopFn = std::bit_cast<ClzeroLoopFn>(page.base + siteEntries[s]);
         std::atomic<uint32_t> ready{0u};
@@ -666,6 +714,13 @@ bool TestClzeroDynamicLoopAndConcurrency() {
     const RuntimeStatus afterLoops = GetRuntimeStatus();
     CHECK(afterLoops.clzeroDynamicPatchCount == kSiteCount,
           "Expected exactly 1 dynamic patch per concurrent CLZERO loop site");
+    auto patchedFn = std::bit_cast<ClzeroLoopFn>(page.base + siteEntries[0]);
+    alignas(64) std::array<uint8_t, kStride> patchedData{};
+    patchedData.fill(0xA5u);
+    patchedFn(patchedData.data(), patchedData.data() + patchedData.size());
+    CHECK(patchedData == decltype(patchedData){} &&
+        GetRuntimeStatus().vehHitCount == afterLoops.vehHitCount,
+        "CLZERO at the formerly conflicting site must reach a VEH-free steady state");
 
     auto oneFn = std::bit_cast<ClzeroOneFn>(page.base + unpatchableEntry);
     alignas(64) uint8_t singleBuf[192]{};
@@ -683,7 +738,7 @@ bool TestClzeroDynamicLoopAndConcurrency() {
           "Unpatchable CLZERO fallback incurred unexpected VirtualQuery churn");
 
     Shutdown();
-    std::puts("PASS CLZERO dynamic loop patching, 8-thread concurrent race stress, and unpatchable fallback");
+    std::puts("PASS CLZERO RIP conflict retry, 8-thread concurrent race stress, and unpatchable fallback");
     return true;
 }
 
