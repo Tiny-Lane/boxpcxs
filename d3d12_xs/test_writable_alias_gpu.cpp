@@ -1869,6 +1869,20 @@ bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& rea
           SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&published))));
     MarkScarlettClearResource(aliasTarget.Get());
 
+    // This heap was created on the native device, so it lacks the count/type
+    // records CreateQueryHeapSafe writes on title heaps; command-list query
+    // validation only applies to recorded heaps. Record the same metadata
+    // here (GUIDs kept in sync with CreateQueryHeapSafe and
+    // TryGetRecordedQueryHeapCount/TryGetRecordedQueryHeapType).
+    constexpr GUID kQueryHeapCountGuid{
+        0x7b3f9a21, 0x4d8e, 0x4c6a, {0xa5, 0x38, 0x91, 0xe2, 0x66, 0x0d, 0xf7, 0x58}};
+    constexpr GUID kQueryHeapTypeGuid{
+        0x7b3f9a22, 0x4d8e, 0x4c6a, {0xa5, 0x38, 0x91, 0xe2, 0x66, 0x0d, 0xf7, 0x59}};
+    const UINT recordedHeapCount = heapDesc.Count;
+    const UINT recordedHeapType = static_cast<UINT>(heapDesc.Type);
+    CHECK(SUCCEEDED(heap->SetPrivateData(kQueryHeapCountGuid, sizeof(recordedHeapCount), &recordedHeapCount)) &&
+          SUCCEEDED(heap->SetPrivateData(kQueryHeapTypeGuid, sizeof(recordedHeapType), &recordedHeapType)));
+
     // Each invalid call gets a fresh recording. Rejected recordings never reach the GPU.
     const auto expectRejected = [&](auto&& recordCommand, HRESULT expected = E_INVALIDARG) {
         Recording rejected;
@@ -1897,6 +1911,18 @@ bool RunProjectedQueryOracle(FamilyFixture& fixture, Queue& producer, Queue& rea
     CHECK(expectRejected([&](ScarlettCommandList* cmd) {
         VTableResolveQueryDataX(cmd, heap.Get(), type, 0u, 1u, upload.Get(), 0ull);
     }, E_FAIL));
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableBeginQueryX(cmd, heap.Get(), type, 2u);
+    }));
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableBeginQueryX(cmd, heap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0u);
+    }));
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableBeginQueryX(cmd, heap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 99u);
+    }));
+    CHECK(expectRejected([&](ScarlettCommandList* cmd) {
+        VTableResolveQueryDataX(cmd, heap.Get(), type, 2u, 1u, familyResult.Get(), 0ull);
+    }));
 
     Recording record;
     CHECK(record.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));

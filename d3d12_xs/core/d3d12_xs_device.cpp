@@ -1767,7 +1767,7 @@ HRESULT STDMETHODCALLTYPE CreateQueryHeapSafe(
             effectiveDesc = &sanitizedDesc;
         }
     }
-    const HRESULT hr = device_detail::CreateWithOomRetry(
+    HRESULT hr = device_detail::CreateWithOomRetry(
         self, "CreateQueryHeap", _ReturnAddress(),
         [&]() {
             if (ppvHeap) {
@@ -1791,12 +1791,26 @@ HRESULT STDMETHODCALLTYPE CreateQueryHeapSafe(
         constexpr GUID kQueryHeapTypeGuid{
             0x7b3f9a22, 0x4d8e, 0x4c6a, {0xa5, 0x38, 0x91, 0xe2, 0x66, 0x0d, 0xf7, 0x59}};
         ComPtr<ID3D12QueryHeap> heap;
-        if (SUCCEEDED(static_cast<IUnknown*>(*ppvHeap)->QueryInterface(
-                IID_PPV_ARGS(heap.GetAddressOf()))) && heap) {
+        HRESULT metadataHr = static_cast<IUnknown*>(*ppvHeap)->QueryInterface(
+            IID_PPV_ARGS(heap.GetAddressOf()));
+        if (SUCCEEDED(metadataHr) && heap) {
             const UINT count = effectiveDesc->Count;
-            static_cast<void>(heap->SetPrivateData(kQueryHeapCountGuid, sizeof(count), &count));
-            const UINT heapType = static_cast<UINT>(effectiveDesc->Type);
-            static_cast<void>(heap->SetPrivateData(kQueryHeapTypeGuid, sizeof(heapType), &heapType));
+            metadataHr = heap->SetPrivateData(kQueryHeapCountGuid, sizeof(count), &count);
+            if (SUCCEEDED(metadataHr)) {
+                const UINT heapType = static_cast<UINT>(effectiveDesc->Type);
+                metadataHr = heap->SetPrivateData(kQueryHeapTypeGuid, sizeof(heapType), &heapType);
+            }
+        } else if (SUCCEEDED(metadataHr)) {
+            metadataHr = E_NOINTERFACE;
+        }
+        if (FAILED(metadataHr)) {
+            // Without both records the command-list entry points cannot
+            // validate this heap, so creation must fail instead of handing
+            // back a heap with no recorded count or type.
+            device_detail::MaybeLogDeviceFatalFailure(
+                self, "CreateQueryHeap", metadataHr, _ReturnAddress(), false);
+            static_cast<IUnknown*>(std::exchange(*ppvHeap, nullptr))->Release();
+            hr = metadataHr;
         }
     }
     return hr;
