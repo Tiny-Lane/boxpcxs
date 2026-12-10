@@ -2682,20 +2682,17 @@ bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* de
         const auto* bundleQueueVtable = *reinterpret_cast<const FARPROC* const*>(bundleQueue.Get());
         const auto bundleSignal = std::bit_cast<BundleSignal>(bundleQueueVtable[0x80 / sizeof(FARPROC)]);
         const HRESULT signalHr = bundleSignal(bundleQueue.Get(), bundleFence.Get(), 1u);
-        bool rejected = FAILED(signalHr);
-        if (!rejected) {
-            const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (!check(event != nullptr, "create bundle fence event")) {
-                return false;
-            }
-            const bool registered = check(SUCCEEDED(bundleFence->SetEventOnCompletion(1u, event)),
-                                          "register bundle fence event");
-            const DWORD waited = registered ? WaitForSingleObject(event, 250u) : WAIT_FAILED;
-            CloseHandle(event);
-            rejected = registered && waited != WAIT_OBJECT_0 &&
-                bundleFence->GetCompletedValue() == 0u;
+        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!check(event != nullptr, "create bundle fence event")) {
+            return false;
         }
-        if (!check(rejected, "reject bundle submitted directly to a queue")) {
+        const bool registered = check(SUCCEEDED(bundleFence->SetEventOnCompletion(1u, event)),
+                                      "register bundle fence event");
+        const DWORD waited = registered ? WaitForSingleObject(event, 250u) : WAIT_FAILED;
+        CloseHandle(event);
+        const bool rejected = FAILED(signalHr) && registered && waited != WAIT_OBJECT_0 &&
+            bundleFence->GetCompletedValue() == 0u;
+        if (!check(rejected ? S_OK : E_FAIL, "reject bundle submitted directly to a queue")) {
             return false;
         }
     }

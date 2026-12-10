@@ -551,7 +551,50 @@ static bool TestRecordedWaitPrefix()
         if (recorded->recordingPrefixes.size() != i + 1 || recorded->desktop.Get() != native)
             return false;
     }
-    return SUCCEEDED(std::bit_cast<Close>(cl[0x48 / sizeof(FARPROC)])(list.Get()));
+    if (FAILED(std::bit_cast<Close>(cl[0x48 / sizeof(FARPROC)])(list.Get()))) return false;
+
+    // WAIT-01 recording-time matrix. Each case uses a fresh recording so a
+    // latched recordingStatus cannot mask the next case. Validation order is
+    // comparison range, then flags, then address; ALWAYS is only treated as
+    // satisfied after the address has been validated.
+    struct WaitCase {
+        bool is64;
+        UINT comparison;
+        UINT_PTR address;
+        UINT flags;
+        HRESULT expected;
+    };
+    const WaitCase cases[] = {
+        {true, 0u, addr, 0u, E_INVALIDARG},
+        {true, 9u, addr, 0u, E_INVALIDARG},
+        {true, static_cast<UINT>(D3D12_COMPARISON_FUNC_EQUAL), addr, 4u, E_NOTIMPL},
+        {true, static_cast<UINT>(D3D12_COMPARISON_FUNC_EQUAL), addr, 0x80000000u, E_NOTIMPL},
+        {true, static_cast<UINT>(D3D12_COMPARISON_FUNC_EQUAL), 0, 0u, E_INVALIDARG},
+        {true, static_cast<UINT>(D3D12_COMPARISON_FUNC_EQUAL), addr + 4u, 0u, E_INVALIDARG},
+        {false, static_cast<UINT>(D3D12_COMPARISON_FUNC_EQUAL), addr + 1u, 0u, E_INVALIDARG},
+        {true, static_cast<UINT>(D3D12_COMPARISON_FUNC_ALWAYS), 0, 0u, E_INVALIDARG},
+        {true, static_cast<UINT>(D3D12_COMPARISON_FUNC_ALWAYS), addr, 0u, S_OK},
+    };
+    for (const auto& current : cases) {
+        ComPtr<IUnknown> caseList;
+        ComPtr<ID3D12CommandAllocator> caseAlloc;
+        if (FAILED(std::bit_cast<CreateAlloc>(vt[0x48 / sizeof(FARPROC)])(device.Get(),
+                listDesc.type, IID_PPV_ARGS(caseAlloc.GetAddressOf()))) ||
+            FAILED(std::bit_cast<CreateList>(vt[0x248 / sizeof(FARPROC)])(device.Get(), &listDesc,
+                caseAlloc.Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
+                reinterpret_cast<void**>(caseList.GetAddressOf())))) return false;
+        const auto* caseVtable = *reinterpret_cast<const FARPROC* const*>(caseList.Get());
+        if (current.is64) {
+            std::bit_cast<Wait64>(caseVtable[0x250 / sizeof(FARPROC)])(
+                caseList.Get(), current.address, current.comparison, condition, current.flags);
+        } else {
+            std::bit_cast<Wait32>(caseVtable[0x248 / sizeof(FARPROC)])(
+                caseList.Get(), current.address, current.comparison, 7u, 0xFFFFu, current.flags);
+        }
+        if (std::bit_cast<Close>(caseVtable[0x48 / sizeof(FARPROC)])(caseList.Get()) !=
+            current.expected) return false;
+    }
+    return true;
 }
 
 static bool TestAddressWaitAndEmptyBatchAdmission(ID3D12Device& desktop)
