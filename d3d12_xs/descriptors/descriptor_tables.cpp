@@ -3284,6 +3284,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             bool allowPreScannedTokenCmp = false) noexcept -> std::optional<HRESULT> {
         if (outFastPreCbvCount) *outFastPreCbvCount = 0u;
         if (outTokensPreRead) *outTokensPreRead = false;
+        // Diagnostic experiment: disabling fast reuse forces full resolve;
+        // used to test whether stale-generation lease reuse causes
+        // frame-alternating lighting/texture errors (C05 follow-up).
+        static const bool fastReuseDisabled = []() noexcept {
+            wchar_t v[2]{};
+            return GetEnvironmentVariableW(L"PC_COMPAT_DISABLE_DESCRIPTOR_FAST_REUSE", v, 2u) == 1u && v[0] == L'1';
+        }();
+        if (fastReuseDisabled) {
+            return std::nullopt;
+        }
         if (!outLease || !matchedHeap->dynamicPool_ || !effectiveHalfViewRelSlots.empty() ||
             clampedCount == 0u || clampedCount > kSmallMirroredTableMax ||
             clampedCount > matchedHeap->dynamicPool_->capacity) {
