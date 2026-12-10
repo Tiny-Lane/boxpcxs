@@ -10,7 +10,8 @@ namespace {
 
 // Only the locally mapped base package exists. Installation and marketplace
 // operations retain their unsupported return values.
-HRESULT ReadPackage(std::wstring& id, std::u8string* root = nullptr) noexcept
+HRESULT ReadPackage(std::wstring& id, const char* requested = nullptr,
+                    std::u8string* root = nullptr) noexcept
 {
     try {
         id = ReadLocalPackageId();
@@ -19,9 +20,30 @@ HRESULT ReadPackage(std::wstring& id, std::u8string* root = nullptr) noexcept
             return HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE);
         const std::filesystem::path packageRoot(std::move(path));
         if (!packageRoot.is_absolute()) return E_INVALIDARG;
-        const DWORD attributes = GetFileAttributesW(packageRoot.c_str());
+        // Use the extended name for the host probe only. The mount path is
+        // still the configured title-visible spelling, including its encoding.
+        std::filesystem::path extendedRoot;
+        const wchar_t* probePath = packageRoot.c_str();
+        if (packageRoot.native().size() >= MAX_PATH) {
+            std::error_code error;
+            extendedRoot = pc_compat::ExtendedWin32FilePath(packageRoot, error);
+            if (error) return HRESULT_FROM_WIN32(error.value());
+            probePath = extendedRoot.c_str();
+        }
+        const DWORD attributes = GetFileAttributesW(probePath);
         if (attributes == INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32(GetLastError());
         if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
+        if (requested) {
+            // Local identifiers are ASCII. Reject mismatches before constructing the mount path.
+            const std::string_view text(requested);
+            if (text.size() != id.size()) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+            for (std::size_t index = 0; index < text.size(); ++index) {
+                if (pc_compat::detail::AsciiLower(text[index]) !=
+                    static_cast<char>(pc_compat::detail::WideAsciiLower(id[index]))) {
+                    return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+                }
+            }
+        }
         if (root) *root = packageRoot.u8string();
         return S_OK;
     } catch (const std::bad_alloc&) {
@@ -35,18 +57,7 @@ HRESULT MatchLocalPackage(const char* requested, std::u8string* root = nullptr) 
 {
     if (!requested) return E_INVALIDARG;
     std::wstring id;
-    const HRESULT hr = ReadPackage(id, root);
-    if (FAILED(hr)) return hr;
-    // Local identifiers are ASCII; compare without allocating another string.
-    const std::string_view text(requested);
-    if (text.size() != id.size()) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-    for (std::size_t index = 0; index < text.size(); ++index) {
-        if (pc_compat::detail::AsciiLower(text[index]) !=
-            static_cast<char>(pc_compat::detail::WideAsciiLower(id[index]))) {
-            return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-        }
-    }
-    return S_OK;
+    return ReadPackage(id, requested, root);
 }
 
 HRESULT WINAPI PackageGetIdentifier(StubObject*, std::size_t size, char* buffer) noexcept

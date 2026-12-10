@@ -1,5 +1,6 @@
 // Independent GDKX consumer: compile SDK declarations and load the built DLL.
 #include "xgr_internal.h"
+#include "../common/win32_file_path.h"
 #include <XAsync.h>
 #include <XSystem.h>
 #include <XPersistentLocalStorage.h>
@@ -236,20 +237,48 @@ bool CheckPackage(HMODULE mod)
     CHECK(availability == XPackageChunkAvailability::Unavailable);
     CHECK(find(obj, id, 1, &selector, &availability) == S_OK);
     CHECK(availability == XPackageChunkAvailability::Ready);
-    XAsyncBlock async{};
-    XPackageMountHandle handle{};
-    CHECK(mount(obj, id, &async) == S_OK);
-    CHECK(result(obj, &async, &handle) == S_OK && handle);
-    size_t bytes = 0;
-    CHECK(pathSize(obj, handle, &bytes) == S_OK && bytes == root.u8string().size() + 1);
-    std::u8string buffer(bytes, u8'\0');
-    CHECK(path(obj, handle, bytes - 1, reinterpret_cast<char*>(buffer.data())) ==
-          HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
-    CHECK(path(obj, handle, bytes, reinterpret_cast<char*>(buffer.data())) == S_OK);
-    buffer.resize(bytes - 1);
-    CHECK(buffer == root.u8string());
-    close(obj, handle);
-    CHECK(pathSize(obj, handle, &bytes) == E_HANDLE);
+    const auto checkMountPath = [&](const std::filesystem::path& expectedRoot) {
+        XAsyncBlock async{};
+        XPackageMountHandle handle{};
+        CHECK(mount(obj, id, &async) == S_OK);
+        CHECK(result(obj, &async, &handle) == S_OK && handle);
+        const auto expected = expectedRoot.u8string();
+        size_t bytes = 0;
+        CHECK(pathSize(obj, handle, &bytes) == S_OK && bytes == expected.size() + 1);
+        std::u8string buffer(bytes, u8'\0');
+        CHECK(path(obj, handle, bytes - 1, reinterpret_cast<char*>(buffer.data())) ==
+              HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+        CHECK(path(obj, handle, bytes, reinterpret_cast<char*>(buffer.data())) == S_OK);
+        buffer.resize(bytes - 1);
+        CHECK(buffer == expected);
+        close(obj, handle);
+        CHECK(pathSize(obj, handle, &bytes) == E_HANDLE);
+        return true;
+    };
+    CHECK(checkMountPath(root));
+
+    // Probe an ordinary Win32 spelling beyond MAX_PATH before returning it in UTF-8.
+    // All fixture IO and cleanup use the extended path, never the caller's package.
+    wchar_t unique[MAX_PATH]{};
+    CHECK(GetTempFileNameW(root.c_str(), L"pkg", 0, unique));
+    CHECK(DeleteFileW(unique) && CreateDirectoryW(unique, nullptr));
+    std::error_code ec;
+    const auto ioBase = pc_compat::ExtendedWin32FilePath(unique, ec);
+    CHECK(!ec);
+    struct PackageFixtureCleanup {
+        const std::filesystem::path& path;
+        ~PackageFixtureCleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{ioBase};
+    const auto longRoot = std::filesystem::path(unique) / std::wstring(100, L'a') /
+        std::wstring(100, L'b') / std::wstring(100, L'\u5bb9');
+    CHECK(longRoot.native().size() >= MAX_PATH);
+    const auto ioRoot = pc_compat::ExtendedWin32FilePath(longRoot, ec);
+    CHECK(!ec && std::filesystem::create_directories(ioRoot, ec) && !ec);
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ROOT", longRoot.c_str()));
+    CHECK(packaged(obj));
+    CHECK(checkMountPath(longRoot));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ROOT", root.c_str()));
+    CHECK(checkMountPath(root));
     CHECK(Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj) == 0);
     return true;
 }
