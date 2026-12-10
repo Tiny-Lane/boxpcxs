@@ -3419,6 +3419,33 @@ static int CheckPageDirectoryXmemMidreadRemapAndUnmap(const PageDirRunContext& c
         CHECK(fx.CopyCommonBufferToReadbackAndRead(abaArena.Get(), abaEntry.byteOffsetInCopy, &abaOut, sizeof(abaOut)));
         CHECK(abaOut == wordA2);
 
+        // C02: destroy the whole reservation while the recording reference
+        // acquired above is still held, recreate it at the same VA mapped to
+        // a different physical page, then submit through the old reference.
+        // The identity change must be detected at submission sampling: the
+        // arena must publish the new page's sentinel bytes cleanly, never a
+        // torn or stale merge of the destroyed page's contents.
+        CHECK(mapFn(abaVa, 1u, nullptr) == abaVa);
+        CHECK(VirtualFree(abaVa, 0u, MEM_RELEASE));
+        auto* const abaVaRecreated = static_cast<uint8_t*>(
+            reserve(abaVa, pageBytes, MEM_RESERVE | 0x20000000u, 0x21ull, PAGE_READWRITE));
+        if (abaVaRecreated != abaVa) {
+            std::printf("FAIL C02 same-VA realloc: expected %p got %p win32=%lu\n",
+                static_cast<void*>(abaVa), static_cast<void*>(abaVaRecreated), GetLastError());
+        }
+        CHECK(abaVaRecreated == abaVa);
+        CHECK(mapFn(abaVa, 1u, &abaPfns[1]) == abaVa);
+        const uint32_t wordSentinel = 0x51E50001u;
+        std::memcpy(abaVa, &wordSentinel, sizeof(wordSentinel));
+        abaUpload = {};
+        CHECK(abaDir.PrepareSubmissionUpload(PageDirectoryCoreFixture::kQueueType, abaUpload, nullptr, abaRecs) == S_OK);
+        if (abaUpload.list) {
+            CHECK(fx.SubmitList(abaUpload.list.Get()));
+        }
+        CHECK(fx.CopyCommonBufferToReadbackAndRead(abaArena.Get(), abaEntry.byteOffsetInCopy, &abaOut, sizeof(abaOut)));
+        CHECK(abaOut == wordSentinel);
+        std::puts("PASS: C02 reservation destroy + same-VA realloc submits new identity cleanly through old recording reference");
+
         abaUpload = {};
         abaRefs.Reset();
         unregAba.Dismiss();
