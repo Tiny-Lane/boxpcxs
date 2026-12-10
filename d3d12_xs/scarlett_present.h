@@ -4,6 +4,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include "../common/pc_compat_hash.h"
 #include "scarlett_timestamp_readback.h"
 #include "scarlett_present_capture.h"
 
@@ -409,7 +410,7 @@ struct PreparedPresentPlaneTrace {
 [[nodiscard]] constexpr uint64_t ExtendPresentPlaneTraceSignature(
     uint64_t signature, const PreparedPresentPlaneTrace& p0, const PreparedPresentPlaneTrace& p1) noexcept
 {
-    const auto mix = [&signature](uint64_t v) { signature = (signature ^ v) * 1099511628211ull; };
+    const auto mix = [&signature](uint64_t v) { signature = (signature ^ v) * pc_compat::hash::kFnv1a64Prime; };
     mix(p0.requestedFilter);
     mix(static_cast<uint32_t>(p0.sampling));
     mix(p0.nonLinearUpscaleUsesLinear);

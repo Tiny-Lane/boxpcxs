@@ -3,6 +3,7 @@
 #include "scarlett_sha256.h"
 #include "translated/compute_resource_access.h"
 #include "translated/graphics_resource_access.h"
+#include "translated/translated_rectlist.h"
 #include "test_common_runner.h"
 #include "tests/fixtures/environment_process_fixture.h"
 
@@ -1282,6 +1283,21 @@ bool CheckComputeResourceAccess()
     return ok;
 }
 
+bool CheckRectListSignatureHash()
+{
+    using pc_compat::translated_gfx::ComputeRectListSignatureHash;
+    using pc_compat::translated_gfx::RectListSignature;
+    using pc_compat::translated_gfx::RectListSignatureElement;
+    const RectListSignature empty{};
+    if (ComputeRectListSignatureHash(empty) != 0x4d25767f9dce13f5ull) return false;
+    RectListSignature sig{};
+    sig.elements = {
+        RectListSignatureElement{"SV_Position", 0u, 1u, 3u, 0u, 3u, 0u, 0u, false},
+        RectListSignatureElement{"TEXCOORD", 1u, 0u, 3u, 1u, 3u, 0u, 0u, true},
+    };
+    return ComputeRectListSignatureHash(sig) == 0xa384fcd5ec0bef39ull;
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string_view(argv[1]) == kPreciseClassificationProbe) {
@@ -1326,6 +1342,11 @@ int main(int argc, char** argv)
          "Stable pipeline library header validation and stale temp sweep",
          [&](const tr::CaseContext&) {
              return wrap(CheckStablePipelineLibraryContract(), "stable pipeline library contract failed");
+         }},
+        {"rectlist_signature_hash", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "RectList signature FNV-1a fixed vectors (empty and two-element)",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckRectListSignatureHash(), "rectlist signature hash failed");
          }},
         {"pack_and_record_validation", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "PCSH pack header v1, record v1 rejection, and v2/v3/v4 trailer validation",

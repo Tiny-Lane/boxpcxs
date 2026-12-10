@@ -3369,7 +3369,7 @@ try
                 }
                 std::wstring prewarmKey(cache::kGraphicsPrewarmJobKeyPrefix);
                 prewarmKey.append(path.stem().wstring());
-                const uint64_t jobKey = cache::detail::Fnv1a64Update(14695981039346656037ull,
+                const uint64_t jobKey = cache::detail::Fnv1a64Update(cache::detail::kFnv1a64OffsetBasis,
                     prewarmKey.data(), prewarmKey.size() * sizeof(wchar_t));
                 sync_diag::Note(sync_diag::GfxPrewarmSubmit, jobKey);
                 g_gfxPrewarmQueued.fetch_add(1u, std::memory_order_relaxed);
