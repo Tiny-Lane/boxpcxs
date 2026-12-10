@@ -1799,7 +1799,8 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesForMode(
         shouldReleaseEmptySpares |= precomputedDecision->shouldReleaseEmptySubHeaps;
     } else if (budget && keptCapBytes > 0ull) {
         const UINT64 curKeptBytes = KeptTextureBytes();
-        const UINT64 freeHeapBytes = srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
+        const UINT64 freeHeapBytes = srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytesFor(
+            device_.Get(), budget->Account());
         const auto dec = budget->ComputeKeptCacheTrimDecision(curKeptBytes, freeHeapBytes);
         if (dec.shouldTrimKept) {
             targetKeptBytes = (std::min)(targetKeptBytes, dec.targetKeptBytes);
@@ -1853,7 +1854,8 @@ UINT64 ScarlettSrvBackingResolver::TrimTextureCacheToTotalBudget(UINT64 targetBy
     const UINT64 liveNow = LiveUmaTextureBytes();
     if (budget) {
         const UINT64 curKeptBytes = KeptTextureBytes();
-        const UINT64 freeHeapBytes = srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
+        const UINT64 freeHeapBytes = srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytesFor(
+            device_.Get(), budget->Account());
         const auto dec = budget->ComputeKeptCacheTrimDecision(curKeptBytes, freeHeapBytes);
         const UINT64 keptCap = (liveNow >= targetBytes) ? 0ull
             : (std::min)(dec.keptCapBytes, targetBytes - liveNow);
@@ -2611,7 +2613,8 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
         // or empty sub-heap slack exist, passing the precomputed decision directly so
         // TrimKeptTexturesToBudget never repeats the budget evaluation.
         const UINT64 keptNow = KeptTextureBytes();
-        const UINT64 freeHeapBytes = srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
+        const UINT64 freeHeapBytes = srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytesFor(
+            device_.Get(), budget->Account());
         if (keptNow > 0ull || freeHeapBytes > 0ull) {
             const auto dec = budget->ComputeKeptCacheTrimDecision(keptNow, freeHeapBytes);
             if (dec.shouldTrimKept || dec.shouldReleaseEmptySubHeaps) {

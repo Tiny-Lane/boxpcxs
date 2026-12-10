@@ -410,7 +410,8 @@ void MaybeRunPresentSmoothVramMaintenance(
         // TrimKeptTexturesToBudget so the decision is never evaluated twice (N09).
         const UINT64 keptBytes = srvBacking->KeptTextureBytes();
         const UINT64 freeHeapBytes =
-            pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytes();
+            pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytesFor(
+                nullptr, budget->Account());
         a06Maint.lastGlobalFreeHeapBytes.store(freeHeapBytes, std::memory_order_relaxed);
         if (const auto& ownerAcct = budget->Account()) {
             const UINT64 ownerFreeBytes = ownerAcct->PeekStreamedHeapFreeBytes();
