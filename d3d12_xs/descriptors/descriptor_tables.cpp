@@ -1,7 +1,7 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "descriptor_xmem_sec_epoch.h"
 #include "../scarlett_resource_registry.h"
-#include "../scarlett_vram_budget.h"
+#include "../memory/scarlett_physical_budget.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_write_watch_journal.h"
 #include "../scarlett_srv_backing.h"
@@ -3284,16 +3284,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             bool allowPreScannedTokenCmp = false) noexcept -> std::optional<HRESULT> {
         if (outFastPreCbvCount) *outFastPreCbvCount = 0u;
         if (outTokensPreRead) *outTokensPreRead = false;
-        // Diagnostic experiment: disabling fast reuse forces full resolve;
-        // used to test whether stale-generation lease reuse causes
-        // frame-alternating lighting/texture errors (C05 follow-up).
-        static const bool fastReuseDisabled = []() noexcept {
-            wchar_t v[2]{};
-            return GetEnvironmentVariableW(L"PC_COMPAT_DISABLE_DESCRIPTOR_FAST_REUSE", v, 2u) == 1u && v[0] == L'1';
-        }();
-        if (fastReuseDisabled) {
-            return std::nullopt;
-        }
         if (!outLease || !matchedHeap->dynamicPool_ || !effectiveHalfViewRelSlots.empty() ||
             clampedCount == 0u || clampedCount > kSmallMirroredTableMax ||
             clampedCount > matchedHeap->dynamicPool_->capacity) {
@@ -6417,31 +6407,16 @@ UINT ScarlettDescriptorBridge::DrainBackgroundTextureUpgradesForHeapLocked(
     static const LONGLONG kDefDrainMinDryBackoffBurst = QpcTicksForTenthMs(100LL);      // 10.0 ms (scene-cut burst)
     static const LONGLONG kDefDrainDryBackoffTicks = QpcTicksForTenthMs(2500LL);        // 250.0 ms
     constexpr UINT64 kDefDrainBoostSrvTexCeilingBytes = 1500ull * 1024ull * 1024ull;
-    constexpr UINT64 kDefDrainBoostMinLocalHeadroomBytes = 750ull * 1024ull * 1024ull;
     constexpr uint64_t kDefDrainSceneBurstMinPending = 64ull;
     bool allowBoost = false;
     bool allowSceneBurst = false;
-    try {
-        if (const auto vramBudget = ScarlettVramBudget::GetPrimaryInstance()) {
-            const auto dyn = vramBudget->ComputeDynamicBudgetThresholds();
-            const bool headroomOk = !dyn.hasLocalBudget ||
-                (!dyn.localUnderPressure &&
-                 dyn.availableLocalHeadroomBytes >= kDefDrainBoostMinLocalHeadroomBytes);
-            allowBoost =
-                headroomOk &&
-                (vramBudget->LiveSrvTextureBytes() < kDefDrainBoostSrvTexCeilingBytes) &&
-                !vramBudget->IsL1UnderPressure() &&
-                !vramBudget->IsSrvCacheUnderPressure();
-            constexpr UINT64 kDefDrainSceneBurstSrvTexCeilingBytes = 1650ull * 1024ull * 1024ull;
-            allowSceneBurst =
-                headroomOk &&
-                (vramBudget->LiveSrvTextureBytes() < kDefDrainSceneBurstSrvTexCeilingBytes) &&
-                !vramBudget->IsL1UnderPressure() &&
-                !vramBudget->IsSrvCacheUnderPressure() &&
-                (pendingAfterPromote >= kDefDrainSceneBurstMinPending) &&
-                (!dyn.hasLocalBudget || dyn.localPressurePercent < 75ull);
-        }
-    } catch (...) { allowBoost = false; allowSceneBurst = false; }
+    if (const auto account = PhysicalMemoryAccount::GetPrimaryAccount()) {
+        constexpr UINT64 kDefDrainSceneBurstSrvTexCeilingBytes = 1650ull * 1024ull * 1024ull;
+        allowBoost = (account->LiveSrvTextureBytes() < kDefDrainBoostSrvTexCeilingBytes);
+        allowSceneBurst =
+            (account->LiveSrvTextureBytes() < kDefDrainSceneBurstSrvTexCeilingBytes) &&
+            (pendingAfterPromote >= kDefDrainSceneBurstMinPending);
+    }
     const UINT drainMaxCreates = allowSceneBurst ? 512u : (allowBoost ? 256u : 128u);
     const LONGLONG drainBudgetTicks = allowSceneBurst
         ? kBindlessDeferredDrainTicksBurst
@@ -6514,7 +6489,6 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
     if (!cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) return 0u;
     const QueryWriteWatchFn queryFn = options.queryWriteWatch;
     const HasWriteWatchFn hasFn = options.hasWriteWatch;
-    const UINT maxFallbackPrefixSlots = options.maxFallbackPrefixSlots;
     const bool allowDeferredUmaTex = options.allowDeferredUmaTex;
     const bool filterByTouched = !options.touchedVisibleHeaps.empty();
     const bool skipAllHeapScans = !filterByTouched && !options.syncAllWhenEmpty;
@@ -6606,17 +6580,7 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
             bool allowDirectBufRevival =
                 (slabStats.detachedSlabs <= kMaxReviveDetachedSlabs) &&
                 (nowTickMs >= cooldownUntilMs);
-            if (allowDirectBufRevival) {
-                try {
-                    if (const auto vramBudget = ScarlettVramBudget::GetPrimaryInstance()) {
-                        if (vramBudget->IsNonLocalUnderPressure()) {
-                            allowDirectBufRevival = false;
-                        }
-                    }
-                } catch (...) {
-                    allowDirectBufRevival = false;
-                }
-            }
+
             if (allowDirectBufRevival) {
                 const LONGLONG reviveProfT0 = mirrorProfOn ? QpcNow() : 0LL;
                 static const LONGLONG kEvictedBufReviveBudgetTicks = QpcTicksForTenthMs(10LL); // 1.0 ms
@@ -6825,7 +6789,7 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                         cpuMirrorStats_.bindlessPages.fetch_add(1ull, std::memory_order_relaxed);
                         return syncWatchSlots(begin, end);
                     });
-            if (!complete && maxFallbackPrefixSlots != 0u) {
+            if (!complete) {
                 // Dirty bits may already have been reset. Re-read the complete
                 // heap rather than retrying the query for those same bits.
                 complete = syncWatchSlots(0u, directSlots);
@@ -6931,7 +6895,6 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
                 }
             }
         } else {
-            if (maxFallbackPrefixSlots == 0u || directSlots == 0u) continue;
             const UINT scanSlots = directSlots;
             // Always scan 100% of direct-visible slots on every submission so raw-memcpy'd
             // culling/mesh/buffer/UAV/CBV descriptors are mirrored before GPU execution.
@@ -6949,15 +6912,6 @@ UINT ScarlettDescriptorBridge::SyncTouchedMirroredHeapsForSubmission(
             constexpr UINT kMaxColdEvictedRevivalsPerScan = 8u;
             UINT deferredSyncedThisFrame = 0u, coldRevivedThisScan = 0u;
             bool allowColdEvictRevival = allowDeferredUmaTex;
-            if (allowColdEvictRevival) {
-                try {
-                    if (const auto vramBudget = ScarlettVramBudget::GetPrimaryInstance()) {
-                        if (vramBudget->IsL1UnderPressure() || vramBudget->IsSrvCacheUnderPressure()) {
-                            allowColdEvictRevival = false;
-                        }
-                    }
-                } catch (...) { allowColdEvictRevival = false; }
-            }
             bool deferredBudgetHit = !allowDeferredUmaTex, hasDeferredNextCursor = false;
             UINT nextCursor = 0u;
             const UINT startCursor = allowDeferredUmaTex

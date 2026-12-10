@@ -4,7 +4,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
-#include "../scarlett_vram_budget.h"
+#include "scarlett_physical_budget.h"
 
 #include <algorithm>
 #include <atomic>
@@ -145,9 +145,8 @@ struct PoolBudgetPolicy {
     UINT64 maxTotalBytes = 16ull * 1024ull * 1024ull;
     UINT64 maxEntryBytes = 8ull * 1024ull * 1024ull;
     UINT64 bucketAlignBytes = 64ull * 1024ull;
-    UINT64 maxReuseMultiplier = 2u;
     PoolBudgetKind budgetKind = PoolBudgetKind::None;
-    ScarlettVramBudget::StagingSub stagingSub = ScarlettVramBudget::StagingSub::Other;
+    PhysicalMemoryAccount::StagingSub stagingSub = PhysicalMemoryAccount::StagingSub::Other;
 };
 
 struct PoolMetrics {
@@ -163,30 +162,30 @@ struct PoolMetrics {
 inline void RecordBudgetAlloc(
     PoolBudgetKind kind,
     UINT64 bytes,
-    std::weak_ptr<ScarlettVramBudget>& outBudgetWeak,
+    std::weak_ptr<PhysicalMemoryAccount>& outBudgetWeak,
     bool& outAccounted,
-    ScarlettVramBudget::InternalL1Sub intSub = ScarlettVramBudget::InternalL1Sub::Other,
-    ScarlettVramBudget::StagingSub stgSub = ScarlettVramBudget::StagingSub::Other) noexcept
+    PhysicalMemoryAccount::InternalL1Sub intSub = PhysicalMemoryAccount::InternalL1Sub::Other,
+    PhysicalMemoryAccount::StagingSub stgSub = PhysicalMemoryAccount::StagingSub::Other) noexcept
 {
     outAccounted = false;
     outBudgetWeak.reset();
     if (kind == PoolBudgetKind::None || bytes == 0ull) {
         return;
     }
-    const auto budget = ScarlettVramBudget::GetPrimaryInstance();
+    const auto budget = PhysicalMemoryAccount::GetPrimaryAccount();
     if (!budget) {
         return;
     }
     switch (kind) {
     case PoolBudgetKind::Staging:
         budget->RecordStagingAlloc(bytes);
-        if (stgSub != ScarlettVramBudget::StagingSub::Other) {
+        if (stgSub != PhysicalMemoryAccount::StagingSub::Other) {
             budget->RecordStagingSubAlloc(stgSub, bytes);
         }
         break;
     case PoolBudgetKind::Internal:
         budget->RecordInternalL1Alloc(bytes);
-        if (intSub != ScarlettVramBudget::InternalL1Sub::Other) {
+        if (intSub != PhysicalMemoryAccount::InternalL1Sub::Other) {
             budget->RecordInternalL1SubAlloc(intSub, bytes);
         }
         break;
@@ -200,10 +199,10 @@ inline void RecordBudgetAlloc(
 inline void RecordBudgetFree(
     PoolBudgetKind kind,
     UINT64 bytes,
-    std::weak_ptr<ScarlettVramBudget>& budgetWeak,
+    std::weak_ptr<PhysicalMemoryAccount>& budgetWeak,
     bool& accounted,
-    ScarlettVramBudget::InternalL1Sub intSub = ScarlettVramBudget::InternalL1Sub::Other,
-    ScarlettVramBudget::StagingSub stgSub = ScarlettVramBudget::StagingSub::Other) noexcept
+    PhysicalMemoryAccount::InternalL1Sub intSub = PhysicalMemoryAccount::InternalL1Sub::Other,
+    PhysicalMemoryAccount::StagingSub stgSub = PhysicalMemoryAccount::StagingSub::Other) noexcept
 {
     if (!accounted || kind == PoolBudgetKind::None || bytes == 0ull) {
         accounted = false;
@@ -214,13 +213,13 @@ inline void RecordBudgetFree(
         switch (kind) {
         case PoolBudgetKind::Staging:
             budget->RecordStagingFree(bytes);
-            if (stgSub != ScarlettVramBudget::StagingSub::Other) {
+            if (stgSub != PhysicalMemoryAccount::StagingSub::Other) {
                 budget->RecordStagingSubFree(stgSub, bytes);
             }
             break;
         case PoolBudgetKind::Internal:
             budget->RecordInternalL1Free(bytes);
-            if (intSub != ScarlettVramBudget::InternalL1Sub::Other) {
+            if (intSub != PhysicalMemoryAccount::InternalL1Sub::Other) {
                 budget->RecordInternalL1SubFree(intSub, bytes);
             }
             break;
@@ -232,38 +231,38 @@ inline void RecordBudgetFree(
     budgetWeak.reset();
 }
 
-// COM private-data budget tag that charges ScarlettVramBudget on attach and
+// COM private-data budget tag that charges PhysicalMemoryAccount on attach and
 // automatically records the matching free when the D3D12 object's final COM
 // refcount drops to 0 (including after GPU keepAlive or mirror references end).
-inline void AttachVramBudgetTag(
+inline void AttachPhysicalAccountTag(
     ID3D12Object* obj, UINT64 bytes, PoolBudgetKind kind,
-    ScarlettVramBudget::StagingSub stgSub = ScarlettVramBudget::StagingSub::Other,
-    ScarlettVramBudget::InternalL1Sub intSubOverride = ScarlettVramBudget::InternalL1Sub::Other) noexcept
+    PhysicalMemoryAccount::StagingSub stgSub = PhysicalMemoryAccount::StagingSub::Other,
+    PhysicalMemoryAccount::InternalL1Sub intSubOverride = PhysicalMemoryAccount::InternalL1Sub::Other) noexcept
 {
     if (!obj || bytes == 0ull || kind == PoolBudgetKind::None || IsProcessShuttingDown()) {
         return;
     }
-    ScarlettVramBudget::InternalL1Sub intSub = intSubOverride;
-    if (kind == PoolBudgetKind::Internal && intSub == ScarlettVramBudget::InternalL1Sub::Other) {
+    PhysicalMemoryAccount::InternalL1Sub intSub = intSubOverride;
+    if (kind == PoolBudgetKind::Internal && intSub == PhysicalMemoryAccount::InternalL1Sub::Other) {
         Microsoft::WRL::ComPtr<ID3D12Heap> heapCheck;
         if (SUCCEEDED(obj->QueryInterface(IID_PPV_ARGS(heapCheck.GetAddressOf()))) && heapCheck) {
-            intSub = ScarlettVramBudget::InternalL1Sub::ShadowHeap;
+            intSub = PhysicalMemoryAccount::InternalL1Sub::ShadowHeap;
         } else {
-            intSub = ScarlettVramBudget::InternalL1Sub::RootPool;
+            intSub = PhysicalMemoryAccount::InternalL1Sub::RootPool;
         }
     }
     // {7B3C51D9-2E84-4F6A-B108-3E9D7A4C62F1}
-    static constexpr GUID kVramBudgetTagGuid = {
+    static constexpr GUID kPhysicalAccountTagGuid = {
         0x7B3C51D9u, 0x2E84u, 0x4F6Au,
         {0xB1u, 0x08u, 0x3Eu, 0x9Du, 0x7Au, 0x4Cu, 0x62u, 0xF1u},
     };
-    class VramBudgetTag final : public RefCountedIUnknownBase<VramBudgetTag> {
+    class PhysicalAccountTag final : public RefCountedIUnknownBase<PhysicalAccountTag> {
     public:
-        VramBudgetTag(UINT64 b, PoolBudgetKind k,
-                      ScarlettVramBudget::InternalL1Sub isub,
-                      ScarlettVramBudget::StagingSub ssub) noexcept
+        PhysicalAccountTag(UINT64 b, PoolBudgetKind k,
+                      PhysicalMemoryAccount::InternalL1Sub isub,
+                      PhysicalMemoryAccount::StagingSub ssub) noexcept
             : bytes_(b), kind_(k), intSub_(isub), stgSub_(ssub) {}
-        ~VramBudgetTag() noexcept
+        ~PhysicalAccountTag() noexcept
         {
             if (!IsProcessShuttingDown()) {
                 RecordBudgetFree(kind_, bytes_, budgetWeak_, accounted_, intSub_, stgSub_);
@@ -273,14 +272,14 @@ inline void AttachVramBudgetTag(
     private:
         UINT64 bytes_ = 0ull;
         PoolBudgetKind kind_ = PoolBudgetKind::None;
-        ScarlettVramBudget::InternalL1Sub intSub_ = ScarlettVramBudget::InternalL1Sub::Other;
-        ScarlettVramBudget::StagingSub stgSub_ = ScarlettVramBudget::StagingSub::Other;
-        std::weak_ptr<ScarlettVramBudget> budgetWeak_;
+        PhysicalMemoryAccount::InternalL1Sub intSub_ = PhysicalMemoryAccount::InternalL1Sub::Other;
+        PhysicalMemoryAccount::StagingSub stgSub_ = PhysicalMemoryAccount::StagingSub::Other;
+        std::weak_ptr<PhysicalMemoryAccount> budgetWeak_;
         bool accounted_ = false;
     };
-    Microsoft::WRL::ComPtr<VramBudgetTag> tag;
-    tag.Attach(new (std::nothrow) VramBudgetTag(bytes, kind, intSub, stgSub));
-    if (tag && SUCCEEDED(obj->SetPrivateDataInterface(kVramBudgetTagGuid, tag.Get())) &&
+    Microsoft::WRL::ComPtr<PhysicalAccountTag> tag;
+    tag.Attach(new (std::nothrow) PhysicalAccountTag(bytes, kind, intSub, stgSub));
+    if (tag && SUCCEEDED(obj->SetPrivateDataInterface(kPhysicalAccountTagGuid, tag.Get())) &&
         tag->RefCount() >= 2u) {
         tag->Arm();
     }
@@ -337,14 +336,7 @@ public:
             return E_INVALIDARG;
         }
         const UINT64 allocBytes = (minBytes + (align - 1ull)) & ~(align - 1ull);
-        const UINT64 maxRatio = (config_.policy.maxReuseMultiplier >= 1u)
-            ? config_.policy.maxReuseMultiplier
-            : 2u;
-        const UINT64 maxCap = (allocBytes <= UINT64_MAX / maxRatio)
-            ? (allocBytes * maxRatio)
-            : UINT64_MAX;
-
-        if (allocBytes <= config_.policy.maxEntryBytes && config_.policy.maxEntries > 0u) {
+        {
             std::lock_guard<std::mutex> lock(mutex_);
             size_t bestIdx = entries_.size();
             UINT64 bestCap = UINT64_MAX;
@@ -353,7 +345,7 @@ public:
                 if (!e.resource || !e.lease || e.deviceKey != device) {
                     continue;
                 }
-                if (e.capacityBytes < minBytes || e.capacityBytes > maxCap) {
+                if (e.capacityBytes < minBytes) {
                     continue;
                 }
                 if (e.lease->IsIdle() && IsComExclusivelyOwned(e.resource.Get())) {
@@ -437,9 +429,9 @@ public:
         // Every newly allocated buffer has the same native lifetime, even if
         // the recycler cannot keep it. Reuse returns above without tagging again.
         const auto intSub = (config_.policy.budgetKind == PoolBudgetKind::Internal)
-            ? ScarlettVramBudget::InternalL1Sub::DetileUav
-            : ScarlettVramBudget::InternalL1Sub::Other;
-        AttachVramBudgetTag(created.Get(), allocBytes, config_.policy.budgetKind,
+            ? PhysicalMemoryAccount::InternalL1Sub::DetileUav
+            : PhysicalMemoryAccount::InternalL1Sub::Other;
+        AttachPhysicalAccountTag(created.Get(), allocBytes, config_.policy.budgetKind,
                             config_.policy.stagingSub, intSub);
 
         std::vector<Entry> evicted;

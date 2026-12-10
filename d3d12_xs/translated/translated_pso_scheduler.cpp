@@ -56,8 +56,6 @@ struct ScopedActiveColdPsoCompile final {
     ScopedActiveColdPsoCompile& operator=(const ScopedActiveColdPsoCompile&) = delete;
 };
 
-using pc_compat::translated_detail::ShouldBypassTranslatedEnvCache;
-
 constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 2000u;
 constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
 constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 3000u;
@@ -115,9 +113,6 @@ uint32_t ReadScreenPassPsoWaitBudgetEnvMs() noexcept
 
 uint32_t ConfiguredScreenPassPsoWaitBudgetMs() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        return ReadScreenPassPsoWaitBudgetEnvMs();
-    }
     static const uint32_t cached = ReadScreenPassPsoWaitBudgetEnvMs();
     return cached;
 }
@@ -277,9 +272,6 @@ void ConsumeBucketBudgetDirectUs(PsoBudgetBucket bucket, uint64_t elapsedUs) noe
 
 uint32_t ConfiguredHeldFrameLimitMs() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        return ReadClampedEnvMs(L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
-    }
     static const uint32_t cached =
         ReadClampedEnvMs(L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
     return cached;
@@ -345,7 +337,6 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Clock = pso_internal::Clock;
 using pso_internal::PipelineNameHash;
-using pc_compat::translated_detail::ShouldBypassTranslatedEnvCache;
 
 constexpr auto kCommitPressurePoll = std::chrono::milliseconds(250);
 constexpr uint32_t kLargePrewarmRecordBytes = 128u * 1024u;
@@ -427,9 +418,6 @@ SlowThrottleOverride ReadSlowThrottleOverride() noexcept
         }
         return SlowThrottleOverride::Auto;
     };
-    if (ShouldBypassTranslatedEnvCache()) {
-        return read();
-    }
     static const SlowThrottleOverride cached = read();
     return cached;
 }
@@ -520,9 +508,6 @@ WorkerAllocation ComputeWorkerAllocation(
 
 bool BoostingEnabled() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSO_WORKER_BOOST");
-    }
     static const bool enabled =
         pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSO_WORKER_BOOST");
     return enabled;
@@ -530,9 +515,6 @@ bool BoostingEnabled() noexcept
 
 bool EarlyComputePrefetchEnabled() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREFETCH_COMPUTE");
-    }
     static const bool enabled =
         pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREFETCH_COMPUTE");
     return enabled;
@@ -630,19 +612,12 @@ bool SnapshotPrimaryPsoTelemetry(
 
 uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        return pso_internal::ReadFramePsoWaitBudgetEnvMs();
-    }
     static const uint32_t cached = pso_internal::ReadFramePsoWaitBudgetEnvMs();
     return cached;
 }
 
 uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        return pso_internal::ReadClampedEnvMs(
-            L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", pso_internal::kDefaultFrameComputePsoBudgetMs);
-    }
     static const uint32_t cached = pso_internal::ReadClampedEnvMs(
         L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", pso_internal::kDefaultFrameComputePsoBudgetMs);
     return cached;
@@ -650,9 +625,6 @@ uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept
 
 bool PrewarmComputePsoEnabled() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
-    }
     static const bool cached =
         pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
     return cached;

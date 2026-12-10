@@ -832,7 +832,7 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         std::byte* mapped = nullptr;
         UINT64 capacityBytes = 0ull;
-        std::weak_ptr<ScarlettVramBudget> budgetWeak;
+        std::weak_ptr<PhysicalMemoryAccount> budgetWeak;
         bool accounted = false;
     };
 

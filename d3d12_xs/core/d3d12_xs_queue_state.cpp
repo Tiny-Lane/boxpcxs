@@ -62,12 +62,12 @@ struct LifecycleRegistry {
         ReleaseSRWLockExclusive(&shard.lock);
     }
 
-    std::shared_ptr<pc_compat::ScarlettVramBudget> LookupForSharedState(
+    std::shared_ptr<pc_compat::PhysicalMemoryAccount> LookupForSharedState(
         const ActivePassSharedState* shared) noexcept
     {
         const size_t startShard =
             static_cast<size_t>(primaryShardHint.load(std::memory_order_relaxed)) & (kLifecycleShardCount - 1u);
-        std::shared_ptr<pc_compat::ScarlettVramBudget> fallback;
+        std::shared_ptr<pc_compat::PhysicalMemoryAccount> fallback;
         for (size_t offset = 0u; offset < kLifecycleShardCount; ++offset) {
             const size_t idx = (startShard + offset) & (kLifecycleShardCount - 1u);
             auto& shard = shards[idx];
@@ -75,7 +75,7 @@ struct LifecycleRegistry {
                 continue;
             }
             AcquireSRWLockShared(&shard.lock);
-            std::shared_ptr<pc_compat::ScarlettVramBudget> exactMatch;
+            std::shared_ptr<pc_compat::PhysicalMemoryAccount> exactMatch;
             for (auto* state : shard.states) {
                 if (!state) {
                     continue;
@@ -166,7 +166,7 @@ constexpr UINT kMinCaptureSceneHeight = 360u;
 
 } // namespace
 
-std::shared_ptr<pc_compat::ScarlettVramBudget> LookupVramBudgetForSharedState(
+std::shared_ptr<pc_compat::PhysicalMemoryAccount> LookupPhysicalAccountForSharedState(
     const ActivePassSharedState* shared) noexcept
 {
     return GetLifecycleRegistry().LookupForSharedState(shared);

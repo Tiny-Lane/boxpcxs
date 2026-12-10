@@ -3,7 +3,7 @@
 
 #include "../../common/pc_compat_config.h"
 #include "../scarlett_fence_wait.h"
-#include "../scarlett_vram_budget.h"
+#include "../memory/scarlett_physical_budget.h"
 #include "../uma_upload/uma_auxiliary_queue_wait.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_subresource_transfer.h"
@@ -43,7 +43,6 @@ pool_core::PooledBufferRecycler::Config MakeUploadRecyclerConfig() noexcept
     cfg.policy.maxTotalBytes = 32ull * 1024ull * 1024ull;
     cfg.policy.maxEntryBytes = 8ull * 1024ull * 1024ull;
     cfg.policy.bucketAlignBytes = 64ull * 1024ull;
-    cfg.policy.maxReuseMultiplier = 4u;
     cfg.policy.budgetKind = pool_core::PoolBudgetKind::Staging;
     return cfg;
 }
@@ -90,7 +89,6 @@ pool_core::PooledBufferRecycler::Config MakeUavRecyclerConfig() noexcept
     cfg.policy.maxTotalBytes = 32ull * 1024ull * 1024ull;
     cfg.policy.maxEntryBytes = 8ull * 1024ull * 1024ull;
     cfg.policy.bucketAlignBytes = 64ull * 1024ull;
-    cfg.policy.maxReuseMultiplier = 4u;
     cfg.policy.budgetKind = pool_core::PoolBudgetKind::Internal;
     return cfg;
 }
@@ -991,7 +989,7 @@ HRESULT Rdna2DetileCs::AcquireUploadBuffer(
     if (SUCCEEDED(hr) && out.resource) {
         (out.reused ? uploadPoolHits_ : uploadPoolMisses_).fetch_add(1u, std::memory_order_relaxed);
         if (!out.pooled) {
-            pool_core::AttachVramBudgetTag(
+            pool_core::AttachPhysicalAccountTag(
                 out.resource.Get(), AlignUpU64(out.capacityBytes, 64ull * 1024ull),
                 pool_core::PoolBudgetKind::Staging);
         }
@@ -1008,7 +1006,7 @@ HRESULT Rdna2DetileCs::AcquireUavBuffer(
     if (SUCCEEDED(hr) && out.resource) {
         (out.reused ? uavPoolHits_ : uavPoolMisses_).fetch_add(1u, std::memory_order_relaxed);
         if (!out.pooled) {
-            pool_core::AttachVramBudgetTag(
+            pool_core::AttachPhysicalAccountTag(
                 out.resource.Get(), AlignUpU64(out.capacityBytes, 64ull * 1024ull),
                 pool_core::PoolBudgetKind::Internal);
         }
@@ -1964,23 +1962,11 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                 CollectCompletedLocked(removed ? 0ull : raw, removed, completedToDispatch);
                 if (removed) { result = DXGI_ERROR_DEVICE_REMOVED; break; }
 
-                bool anyInFlight = false;
                 size_t slotIdx = SIZE_MAX;
                 for (size_t off = 0u; off < ring_.size(); ++off) {
                     const size_t cand = (nextSlotCursor_ + off) % ring_.size();
-                    if (ring_[cand].inFlight) {
-                        anyInFlight = true;
-                    } else if (slotIdx == SIZE_MAX) {
+                    if (!ring_[cand].inFlight && slotIdx == SIZE_MAX) {
                         slotIdx = cand;
-                    }
-                }
-                // Backpressure async detile ring when unified card memory is tight so
-                // concurrent batches drain and recycle UAVs instead of spiking over target.
-                if (slotIdx != SIZE_MAX && anyInFlight) {
-                    if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-                        if (budget->QueryCardFigures().IsVramTight()) {
-                            slotIdx = SIZE_MAX;
-                        }
                     }
                 }
                 if (slotIdx == SIZE_MAX) {

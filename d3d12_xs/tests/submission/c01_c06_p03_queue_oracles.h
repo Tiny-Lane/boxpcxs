@@ -65,8 +65,6 @@ public:
         return rem;
     }
 
-    ULONG RefCount() const noexcept { return refs_.load(std::memory_order_acquire); }
-
 private:
     ~TrackedLeaseObject() noexcept = default;
     std::atomic<ULONG> refs_{1u};
@@ -153,7 +151,7 @@ __declspec(noinline) inline bool OraclePublishDeferredQwordFastGate(UINT64 resol
 
 // ---------------------------------------------------------------------------
 // 1. C01: Always-on submit + fence metadata ring across Direct, Compute, Copy
-//    + TDR registry query + CollectActiveTitleQueueFencePoints snapshot
+//    + TDR registry query + TryCollectActiveTitleQueueFencePoints snapshot
 // ---------------------------------------------------------------------------
 inline pc_compat::test_runner::CaseResult RunC01AlwaysOnSubmitAndFenceRingOracle(
     ID3D12Device* existingDevice = nullptr) noexcept
@@ -211,7 +209,7 @@ inline pc_compat::test_runner::CaseResult RunC01AlwaysOnSubmitAndFenceRingOracle
     }
 
     // Gate Direct and Compute queues behind an unsignaled fence so we can observe
-    // genuinely in-flight fences in SnapshotActiveQueueFences & CollectActiveTitleQueueFencePoints.
+    // genuinely in-flight fences in SnapshotActiveQueueFences & TryCollectActiveTitleQueueFencePoints.
     ComPtr<ID3D12Fence> gateFence;
     if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gateFence.GetAddressOf()))) || !gateFence) {
         return CaseResult::Fail("Failed to create gate fence");
@@ -241,7 +239,7 @@ inline pc_compat::test_runner::CaseResult RunC01AlwaysOnSubmitAndFenceRingOracle
         return CaseResult::Fail("Always-on submit ring missed one or more queue types (Direct/Compute/Copy)");
     }
 
-    // Verify per-queue fence snapshot and CollectActiveTitleQueueFencePoints while gated.
+    // Verify per-queue fence snapshot and TryCollectActiveTitleQueueFencePoints while gated.
     std::vector<pc_compat::ActiveQueueFenceSnapshot> snaps;
     pc_compat::ScarlettCommandSubmission::SnapshotActiveQueueFences(dev, snaps);
     bool sawDirect = false, sawCompute = false, sawCopy = false;
@@ -256,7 +254,10 @@ inline pc_compat::test_runner::CaseResult RunC01AlwaysOnSubmitAndFenceRingOracle
     }
 
     std::vector<detail::OracleFencePoint> activeTitleFences;
-    pc_compat::ScarlettCommandSubmission::CollectActiveTitleQueueFencePoints(dev, activeTitleFences);
+    if (!pc_compat::ScarlettCommandSubmission::TryCollectActiveTitleQueueFencePoints(dev, activeTitleFences)) {
+        (void)gateFence->Signal(1ull);
+        return CaseResult::Fail("TryCollectActiveTitleQueueFencePoints returned incomplete fence set");
+    }
     bool collectedDirect = false, collectedCompute = false, leakedCopy = false;
     ID3D12Fence* const directFenceRaw = directSub.CachedCompletionFenceRaw();
     ID3D12Fence* const computeFenceRaw = computeSub.CachedCompletionFenceRaw();
@@ -268,7 +269,7 @@ inline pc_compat::test_runner::CaseResult RunC01AlwaysOnSubmitAndFenceRingOracle
     }
     if (!collectedDirect || !collectedCompute || leakedCopy) {
         (void)gateFence->Signal(1ull);
-        return CaseResult::Fail("CollectActiveTitleQueueFencePoints did not return exact active Direct+Compute fences");
+        return CaseResult::Fail("TryCollectActiveTitleQueueFencePoints did not return exact active Direct+Compute fences");
     }
 
     // Release gate and wait for all 3 queues to retire.
@@ -1478,37 +1479,6 @@ inline pc_compat::test_runner::CaseResult RunP03EmptyListSkipSafetyOracle(
 
     (void)existingDevice;
     return CaseResult::Pass("P03 provably-empty command list skip safety invariants verified");
-}
-
-// Combined entry point for test_queue_sync / test-fixtures runner wiring.
-inline pc_compat::test_runner::CaseResult RunAllC01C06P03QueueOracles(
-    ID3D12Device* existingDevice = nullptr) noexcept
-{
-    using pc_compat::test_runner::CaseOutcome;
-    using pc_compat::test_runner::CaseResult;
-
-    const auto r1 = RunC01AlwaysOnSubmitAndFenceRingOracle(existingDevice);
-    if (r1.outcome != CaseOutcome::Pass) return r1;
-
-    const auto r2 = RunC06ConcurrentRemapAndVirtualProtectOracle(existingDevice);
-    if (r2.outcome != CaseOutcome::Pass) return r2;
-
-    const auto r3 = RunC06CpuGpuDualWriteCoherencyOracle(existingDevice);
-    if (r3.outcome != CaseOutcome::Pass) return r3;
-
-    const auto r4 = RunC06DescriptorSnapshotAndShortSpanOracle(existingDevice);
-    if (r4.outcome != CaseOutcome::Pass) return r4;
-
-    const auto r5 = RunC06IncompleteUavScanDiagnosticsOracle();
-    if (r5.outcome != CaseOutcome::Pass) return r5;
-
-    const auto r6 = RunP03SubmissionEnvelopeAndTransientLeaseOracle(existingDevice);
-    if (r6.outcome != CaseOutcome::Pass) return r6;
-
-    const auto r7 = RunP03EmptyListSkipSafetyOracle(existingDevice);
-    if (r7.outcome != CaseOutcome::Pass) return r7;
-
-    return CaseResult::Pass("All 7 C01/C06/P03 queue-submit real-GPU + CPU oracles passed");
 }
 
 } // namespace pc_compat::tests::submission

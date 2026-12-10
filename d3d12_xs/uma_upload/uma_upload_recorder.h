@@ -215,18 +215,6 @@ inline size_t FindOldestBusyRingSlot(
     return oldestIdx;
 }
 
-inline std::atomic<bool>& GlobalAnyAsyncCopySubmittedFlag() noexcept
-{
-    static std::atomic<bool> s_anyCopy{false};
-    return s_anyCopy;
-}
-
-inline std::atomic<UINT64>& GlobalAsyncCopyQueueSubmittedCount() noexcept
-{
-    static std::atomic<UINT64> s_count{0ull};
-    return s_count;
-}
-
 inline bool& ThreadPreferImmediateCopyQueue() noexcept
 {
     static thread_local bool s_preferCopy = false;
@@ -421,10 +409,6 @@ inline HRESULT ScarlettUmaUploader::SyncPendingImmediateUploadsOnQueue(
     const uma_upload::ConsumerResourceWaitFilter* filter) noexcept
 {
     if (!consumerQueue) return S_OK;
-    if (latestAsyncSubmittedFenceValue_.load(std::memory_order_acquire) == 0ull &&
-        !uma_upload_detail::GlobalAnyAsyncCopySubmittedFlag().load(std::memory_order_acquire)) {
-        return S_OK;
-    }
     Microsoft::WRL::ComPtr<ID3D12Device> dev;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> directQ;
     Microsoft::WRL::ComPtr<ID3D12Fence> directF;
@@ -669,7 +653,6 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
             if (asyncHr == S_OK) {
                 texturesUploaded_.fetch_add(1u, std::memory_order_relaxed);
                 bytesUploaded_.fetch_add(asyncUploadedBytes, std::memory_order_relaxed);
-                uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_relaxed);
                 return S_OK;
             }
             if (asyncHr == S_FALSE) { RecordAllZero(); return S_FALSE; }
@@ -966,8 +949,6 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                 latestFence.store(targetVal, std::memory_order_release);
                 if (isCopyQueue) {
                     ring->copySubmittedCount.fetch_add(1ull, std::memory_order_relaxed);
-                    uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_relaxed);
-                    uma_upload_detail::GlobalAnyAsyncCopySubmittedFlag().store(true, std::memory_order_release);
                 }
                 slot.fenceValue = targetVal;
                 maxSubmittedFence = targetVal;

@@ -214,7 +214,6 @@ struct StridedTypedBufferResult {
     UINT64 firstElement = 0ull;
     UINT numElements = 0u;
     bool useRaw = false;
-    bool boundsClamped = false;
     bool rawSpanEmpty = false;
 };
 
@@ -246,7 +245,6 @@ inline StridedTypedBufferResult ResolveStridedTypedBufferRange(
         if (overflow) {
             startBytes = 0ull;
         }
-        res.boundsClamped = true;
         if (strideBytes == elemBytes && (startBytes % static_cast<UINT64>(elemBytes)) == 0ull) {
             res.format = typedFmt;
             res.firstElement = startBytes / static_cast<UINT64>(elemBytes);
@@ -262,7 +260,6 @@ inline StridedTypedBufferResult ResolveStridedTypedBufferRange(
     }
     if (overflow || startBytes >= bufferResDesc->Width) {
         startBytes = 0ull;
-        res.boundsClamped = true;
     }
     const UINT64 tailBytes = bufferResDesc->Width - startBytes;
     if (strideBytes == elemBytes &&
@@ -278,7 +275,6 @@ inline StridedTypedBufferResult ResolveStridedTypedBufferRange(
     } else {
         if ((startBytes & rawStartAlignMask) != 0ull) {
             startBytes &= ~rawStartAlignMask;
-            res.boundsClamped = true;
         }
         const UINT64 rawSpanBytes = (bufferResDesc->Width - startBytes) & ~3ull;
         const UINT64 rawElems = (std::min)(

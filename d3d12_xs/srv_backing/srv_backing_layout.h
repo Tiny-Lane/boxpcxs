@@ -113,7 +113,6 @@ void ReleaseTagBufferCacheForOwner(const void* ownerResolver) noexcept;
 HRESULT QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcept;
 // Waits for submitted work on this device, including a tail whose first Signal failed.
 HRESULT WaitForNeutralGrayIdle(ID3D12Device* device) noexcept;
-void EnsureReservedTileAsyncSubmitHook() noexcept;
 
 // Thread-local xmemMappingGen-validated page residency + alias cache for
 // XMem placeholder pools (bypasses repeated cross-DLL XMemCompatQueryUmaRange /

@@ -1,5 +1,4 @@
 #include "uma_texture_ahead.h"
-#include "uma_budget_trim.h"
 #include "uma_sync_shared.h"
 #include "../d3d12_xs_internal.h"
 #include "../../compute/rdna2_detile_cs.h"
@@ -56,9 +55,8 @@ pc_compat::pool_core::PooledBufferRecycler::Config MakeAheadStagingPoolConfig() 
     cfg.policy.maxTotalBytes = kMaxPooledStagingTotalBytes;
     cfg.policy.maxEntryBytes = kDefaultStagingChunkBytes;
     cfg.policy.bucketAlignBytes = 64ull * 1024ull;
-    cfg.policy.maxReuseMultiplier = 1u;
     cfg.policy.budgetKind = pc_compat::pool_core::PoolBudgetKind::Staging;
-    cfg.policy.stagingSub = pc_compat::ScarlettVramBudget::StagingSub::TexAhead;
+    cfg.policy.stagingSub = pc_compat::PhysicalMemoryAccount::StagingSub::TexAhead;
     return cfg;
 }
 
@@ -892,9 +890,9 @@ UmaTextureAheadUploader::MappedUploadChunk::~MappedUploadChunk() noexcept
     if (!pooled) {
         pc_compat::pool_core::SafeUnmapIfSoleOwner(resource.Get(), data);
         if (trackedInBudget) {
-            if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+            if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
                 budget->RecordStagingFree(capacityBytes);
-                budget->RecordStagingSubFree(pc_compat::ScarlettVramBudget::StagingSub::TexAhead, capacityBytes);
+                budget->RecordStagingSubFree(pc_compat::PhysicalMemoryAccount::StagingSub::TexAhead, capacityBytes);
             }
             trackedInBudget = false;
         }
@@ -1067,9 +1065,9 @@ HRESULT UmaTextureAheadUploader::AcquireStagingSlice(
     chunk->capacityBytes = acquired.capacityBytes;
     chunk->pooled = acquired.pooled;
     if (!chunk->pooled) {
-        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+        if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
             budget->RecordStagingAlloc(chunk->capacityBytes);
-            budget->RecordStagingSubAlloc(pc_compat::ScarlettVramBudget::StagingSub::TexAhead, chunk->capacityBytes);
+            budget->RecordStagingSubAlloc(pc_compat::PhysicalMemoryAccount::StagingSub::TexAhead, chunk->capacityBytes);
             chunk->trackedInBudget = true;
         }
     }
@@ -2827,19 +2825,6 @@ void PollTranslatedAsyncUploads() noexcept
             if (copy) static_cast<void>(copy->PollCompleted());
             return S_OK;
         }));
-}
-
-UINT64 TrimIdleTranslatedAsyncStaging(UINT64 keepFloorBytes) noexcept
-{
-    UINT64 trimmed = 0ull;
-    static_cast<void>(TranslatedAsyncUploadManager::Instance().VisitActive(
-        [&](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
-            if (det) trimmed += det->TrimIdleStaging(keepFloorBytes == 0ull);
-            if (copy) trimmed += copy->TrimIdleStaging(keepFloorBytes);
-            return S_OK;
-        }));
-    trimmed += pc_compat::uma_upload::TrimIdleImmediateUploaders(keepFloorBytes == 0ull ? 0ull : 5000ull);
-    return trimmed;
 }
 
 } // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal

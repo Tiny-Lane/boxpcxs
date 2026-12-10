@@ -5,7 +5,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 #include "scarlett_gpu_shared_memory.h"
-#include "scarlett_vram_budget.h"
+#include "memory/scarlett_physical_budget.h"
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -491,24 +491,6 @@ struct ScarlettZeroCopyBufferBinding {
     [[nodiscard]] const ScarlettInPlaceHeapOpenDiagnostics& Diagnostics() const noexcept {
         return diagnostics;
     }
-    [[nodiscard]] ScarlettInPlaceHeapFailureReason FailureReason() const noexcept {
-        return diagnostics.failureReason;
-    }
-    [[nodiscard]] ScarlettInPlaceHeapSource Source() const noexcept {
-        return inPlaceHeap ? inPlaceHeap->Source() : diagnostics.source;
-    }
-    [[nodiscard]] bool IsUnsupportedHardware() const noexcept {
-        return diagnostics.IsHardwareUnsupported();
-    }
-    [[nodiscard]] bool IsWriteCombined() const noexcept {
-        return diagnostics.heapIsWriteCombined;
-    }
-    [[nodiscard]] bool IsCpuReadbackSafe() const noexcept {
-        return diagnostics.cpuReadbackSafe;
-    }
-    [[nodiscard]] bool HasUav() const noexcept {
-        return diagnostics.hasUav;
-    }
 };
 
 // Experimental: only title allocations explicitly typed as stable 32-bit
@@ -541,7 +523,7 @@ public:
         return left;
     }
     void* View() const noexcept { return view_; }
-    void Account(const std::shared_ptr<ScarlettVramBudget>& budget, UINT64 bytes) noexcept {
+    void Account(const std::shared_ptr<PhysicalMemoryAccount>& budget, UINT64 bytes) noexcept {
         if (budget && bytes) {
             budget_ = budget;
             bytes_ = bytes;
@@ -555,7 +537,7 @@ private:
     }
     std::atomic<ULONG> refs_{1};
     void* view_;
-    std::weak_ptr<ScarlettVramBudget> budget_;
+    std::weak_ptr<PhysicalMemoryAccount> budget_;
     UINT64 bytes_ = 0;
 };
 
@@ -589,7 +571,7 @@ inline HRESULT TryOpenScarlettInPlaceBuffer(
     ScarlettZeroCopyBufferBinding* out,
     HANDLE fileMappingHandle = nullptr,
     bool requireCpuReadbackSafe = false,
-    std::shared_ptr<ScarlettVramBudget> budget = nullptr,
+    std::shared_ptr<PhysicalMemoryAccount> budget = nullptr,
     const wchar_t* debugName = nullptr,
     bool staticGraphicsView = false) noexcept
 {
@@ -703,7 +685,7 @@ inline HRESULT TryOpenScarlettInPlaceBuffer(
         return recordBridgeFailure(ScarlettInPlaceHeapFailureReason::PrivateDataAttachFailed, retained);
     }
     if (!budget) {
-        budget = ScarlettVramBudget::GetPrimaryInstance();
+        budget = PhysicalMemoryAccount::GetPrimaryAccount();
     }
     backingLease->Account(budget, static_cast<UINT64>(heap->HeapSizeBytes()));
     // Commit Created/Live telemetry only after all private-data attachments

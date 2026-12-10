@@ -942,9 +942,9 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
                 return FAILED(heapHr) ? heapHr : E_FAIL;
             }
             try { chosenHeap = std::make_shared<PlacedPoolHeap>(); } catch (...) { return E_OUTOFMEMORY; }
-            if (const auto budget = ScarlettVramBudget::GetPrimaryInstance();
+            if (const auto budget = PhysicalMemoryAccount::GetPrimaryAccount();
                 budget && SUCCEEDED(budget->TagStreamedSubHeap(newHeap.Get(), heapBytes))) {
-                chosenHeap->streamedAccount = budget->Account();
+                chosenHeap->streamedAccount = budget;
             }
             chosenHeap->device = device;
             chosenHeap->heap = std::move(newHeap);
@@ -991,12 +991,6 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
         if (!lease) { created.Reset(); chosenHeap->Free(chosenOffset, alignedSize); return E_OUTOFMEMORY; }
         const HRESULT privHr = created->SetPrivateDataInterface(kPlacedUmaHeapLeaseGuid, lease.Get());
         if (FAILED(privHr)) { created.Reset(); return privHr; }
-        // Preserve the post-create DXGI refresh cadence independently of placement diagnostics.
-        if (createdNewHeap) {
-            if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-                (void)budget->MayGrowStreamedHeaps(0ull);
-            }
-        }
         outCreated = std::move(created);
         if (outNeedsZeroClear) *outNeedsZeroClear = isRecycled;
         if (outPlacedBytes) *outPlacedBytes = alignedSize;
@@ -1035,7 +1029,7 @@ void PlacedUmaTextureHeapPool::PruneExpired(ID3D12Device* device) noexcept
                         ++emptyCount;
                     }
                 }
-                if (!ScarlettVramBudget::ShouldKeepSpareEmptySubHeap(emptyCount)) {
+                if (physical_budget::ShouldReleaseEmptySubHeap(emptyCount)) {
                     droppedSpares[p] = std::move(it->second->warmSpares[p]);
                     pruned = true;
                 }
@@ -1108,11 +1102,6 @@ PlacedUmaTextureHeapPool::ActiveHeapCapacity PlacedUmaTextureHeapPool::SnapshotA
         snapshot.standard64kBytes += capacityOf(pools[static_cast<size_t>(PoolKind::Std64K)]);
     }
     return snapshot;
-}
-
-UINT64 PlacedUmaTextureHeapPool::LiveHeapFreeBytes() noexcept
-{
-    return LiveHeapFreeBytesFor(nullptr, nullptr);
 }
 
 UINT64 PlacedUmaTextureHeapPool::LiveHeapFreeBytesFor(
@@ -1703,11 +1692,11 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
         return;
     }
     bool allowBurstDrain = true;
-    if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+    if (const auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
         const auto bSnap = budget->SnapshotStats();
-        const bool localLow = (bSnap.dxgiLocalBudgetBytes == 0ull) ||
-            (bSnap.dxgiLocalUsageBytes * 100ull < bSnap.dxgiLocalBudgetBytes * 75ull);
-        allowBurstDrain = localLow && !budget->IsSrvCacheUnderPressure();
+        const bool localLow = (bSnap.dedicatedBytes == 0ull) ||
+            (bSnap.totalCardTrackedBytes * 100ull < bSnap.dedicatedBytes * 75ull);
+        allowBurstDrain = localLow;
     }
     const size_t batchLimit = allowBurstDrain ? 512u : 256u;
     const size_t maxUploadsPerRun = allowBurstDrain ? 96u : 48u;

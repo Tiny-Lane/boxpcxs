@@ -264,7 +264,7 @@ struct ScarlettResourcePlacementRequest {
     // Optional hard override (0 = dynamic from availableLocalUploadHeadroomBytes, or
     // kDirectGpuUploadMaxBytes fallback when no live headroom sample is supplied).
     uint64_t maxDirectGpuUploadBytes = 0;
-    // Remaining local VRAM upload headroom (after safety reserve) from DXGI / ScarlettVramBudget.
+    // Remaining local VRAM upload headroom (after safety reserve) from the physical account.
     std::optional<uint64_t> availableLocalUploadHeadroomBytes;
     // Optional title-requested heap properties (e.g., CreateCommittedResource).
     std::optional<D3D12_HEAP_PROPERTIES> requestedHeapProperties;

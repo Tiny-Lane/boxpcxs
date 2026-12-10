@@ -2875,7 +2875,7 @@ void RegisterUmaJournalAndRangesCases(std::vector<pc_compat::test_runner::CaseSp
             ScarlettDevice title{};
             title.vtable = GetScarlettDeviceVTable();
             title.desktop = device;
-            title.vramBudget = std::make_shared<ScarlettVramBudget>();
+            title.vramBudget = std::make_shared<PhysicalMemoryAccount>();
             title.lifecycleState = std::make_shared<ResourceLifecycleState>();
             title.lifecycleState->vramBudget = title.vramBudget;
             return pc_compat::tests::memory::CheckH09TitleHeapClasses(title);

@@ -74,7 +74,7 @@ bool ScarlettDescriptorBridge::PrepareUavShadow(
     shadow.Reset();
     if (sourceNative && shadowTwinLifeGuard_) {
         shadow = memory::ResourceAliasManager::Instance().GetOrCreateShadowUavTwin(
-            device_.Get(), shadowTwinLifeGuard_, ScarlettVramBudget::GetPrimaryInstance(),
+            device_.Get(), shadowTwinLifeGuard_, PhysicalMemoryAccount::GetPrimaryAccount(),
             sourceNative, shadowDesc);
     }
     if (!shadow) {

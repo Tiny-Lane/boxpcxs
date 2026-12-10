@@ -89,7 +89,6 @@ struct UnregComputePsoTracker {
     static constexpr size_t kCapacity = 16u;
     struct Slot {
         const void* titlePso = nullptr;
-        UINT creationSlot = 0u;
         bool hasHash = false;
         std::array<unsigned char, 16> shaderHash{};
         UINT64 hits = 0ull;
@@ -125,7 +124,6 @@ struct UnregComputePsoTracker {
                 if (count < kCapacity) {
                     auto& s = slots[count++];
                     s.titlePso = titlePso;
-                    s.creationSlot = creationSlot;
                     s.hasHash = hasHash;
                     s.shaderHash = hash;
                     s.hits = 1ull;

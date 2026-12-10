@@ -106,8 +106,6 @@ struct HostedUmaTexture {
 // - Never destroys D3D12 COM objects while holding its internal lock.
 class TextureContentStore final {
 public:
-    static constexpr UINT64 kMinKeptCapBytes = 128ull * 1024ull * 1024ull;
-
     static TextureContentStore& Instance() noexcept
     {
         static auto* s_inst = new TextureContentStore();

@@ -800,19 +800,23 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   `arena_refresh_telemetry` reports `recordingWindows(hit=... pagesAvoided=...)`
   for avoided recording-time window preparation, not skipped GPU uploads.
   Consecutive dirty subpages are read as one span, with per-piece fallback
-  on a failed span. Failed WriteWatch probes back off for 250 ms (or until
-  the mapping generation changes); every such refresh still reads the full
-  page. `retrySuppressed`, `submitRetrySuppressed` and `coalescedReads`
-  distinguish avoided queries/reads from actual clean-page skips.
+  on a failed span. Failed WriteWatch probes back off progressively
+  (2 s, 8 s, then 30 s; pages classified as not-applicable stay backed off
+  until the PFN, identity kind, or XMem tracking state changes); every such
+  refresh still reads the full page. In `arena_refresh_telemetry`,
+  `retrySuppressed`, `submitRetrySuppressed` and `coalescedReads`
+  distinguish avoided queries/reads from actual clean-page skips (the
+  same-named `retrySuppressed` in `slot_memory_telemetry` is a separate
+  counter).
 
-BVH-enabled translated shaders use the completion status of the recognized
-BVH build. That status is published after the build's submission fence.
-Ambient estimation is opt-in. Auto mode runs while BVH traversal is unavailable.
-Screen-probe resolve checks the primary SRV and, when it cannot use that view,
-looks for a same-size depth plane in the bound depth table. It rejects stencil
-and transitions the selected depth subresources through the compute texture
-state tracker. In `ambient_fallback_telemetry`, `depthFb` counts fallback
-selections and `resFail` is the sum of `imgFail` and `depthFail`.
+BVH build completion status is published after the build's submission
+fence and is used for telemetry only; per-dispatch empty-BVH publication
+does not read it. `USER_BVH_EMPTY` is published when hardware ray tracing
+replaces the software BVH (unlifted software-BVH shaders then take the
+empty branch without reading title memory) or when the translated page
+directory is unavailable; otherwise translated shaders traverse the
+software BVH with address-level miss and fault publication for absent
+pages. There is no runtime ambient estimation pass.
 
 With phase profiling enabled, `phase_profile_exec` reports command-list reuse
 fence waits, descriptor mirror synchronization and upload synchronization as

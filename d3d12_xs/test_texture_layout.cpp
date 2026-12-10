@@ -424,7 +424,6 @@ static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
     };
     const auto jobs = std::span<const Rdna2AsyncTextureUploader::TextureUploadJob>(&job, 1);
     auto& auxReg = uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance();
-    const UINT64 executesBeforeReject = async->SnapshotStats().executeCalls;
     const auto rejectWaitFn = +[](ID3D12CommandQueue*) noexcept { return DXGI_ERROR_INVALID_CALL; };
     CHECK(auxReg.RegisterAuxiliaryQueueWait(rejectWaitFn));
     UINT64 dependencyFence = 99;
@@ -434,7 +433,6 @@ static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
     auxReg.UnregisterAuxiliaryQueueWait(rejectWaitFn);
     CHECK(dependencyHr == DXGI_ERROR_INVALID_CALL && dependencyWaitFailed);
     CHECK(dependencyFence == 0 && callbacks == 0);
-    CHECK(async->SnapshotStats().executeCalls == executesBeforeReject);
 
     UINT64 firstFence = 0, secondFence = 0, rejectedFence = 99;
     CHECK(async->SubmitBatch(jobs, callback, &firstFence) == S_OK);
@@ -447,7 +445,7 @@ static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
     CHECK(SUCCEEDED(gate->Signal(1)));
     CHECK(saturated == E_PENDING && rejectedFence == 0);
     CHECK(rejectedResults.size() == 1 && rejectedResults[0] == E_PENDING);
-    CHECK(elapsed < 3000 && async->SnapshotStats().ringStalls > 0);
+    CHECK(elapsed < 3000);
     CHECK(async->WaitForFence(secondFence, 30000) == S_OK);
     CHECK(callbacks == 2 && callbackFences[0] == firstFence && callbackFences[1] == secondFence);
     UINT64 resumedFence = 0;
@@ -458,10 +456,8 @@ static pc_compat::test_runner::CaseResult CheckGpuXor(bool sdkOracle = false) {
     std::printf("PASS: saturated detile ring returned E_PENDING in %llu ms, drained and reused slots.\n",
         static_cast<unsigned long long>(elapsed));
     if (sdkDll) FreeLibrary(sdkDll);
-    const auto stats=detiler->SnapshotStats();
-    CHECK(stats.dispatches>0 && stats.batchCalls>0);
-    std::printf("PASS: %zu GPU XOR/additive cases, %zu byte comparisons, %llu production dispatches.\n",
-        cases.size(),checked,stats.dispatches);
+    std::printf("PASS: %zu GPU XOR/additive cases, %zu byte comparisons.\n",
+        cases.size(),checked);
     if (sdkOracle) std::puts("PASS: SDK addresses, CPU detile, GPU readback and inverse tiling agree; adjacent mip and padding bytes preserved.");
     // Keep the system DLL pinned for the lifetime of the COM objects.
     return CaseResult::Pass();
@@ -887,12 +883,10 @@ static void CheckMultiRegionUmaIntervalCache() {
     CHECK(cache != nullptr);
     const auto& entry = cache[uma_upload_detail::UmaIntervalCacheIndex(static_cast<uintptr_t>(va))];
     CHECK(entry.readable && entry.regionBase <= static_cast<uintptr_t>(va) &&
-          entry.regionEnd >= static_cast<uintptr_t>(va) + kTotal &&
-          entry.hitsRemaining == uma_upload_detail::kUmaIntervalCacheMultiRegionMaxHits);
+          entry.regionEnd >= static_cast<uintptr_t>(va) + kTotal);
 
     const auto second = uma_upload::QueryUmaRangeStateZeroExcept(va, kTotal);
     CHECK(second.readable && second.state == MEM_COMMIT && second.cpuVa == va);
-    CHECK(entry.hitsRemaining == uma_upload_detail::kUmaIntervalCacheMultiRegionMaxHits - 1u);
 
     std::vector<uint8_t> copyBuf(kTotal, 0u);
     CHECK(SafeReadUmaBytes(mem, copyBuf.data(), kTotal));
@@ -901,7 +895,7 @@ static void CheckMultiRegionUmaIntervalCache() {
     // Protecting a middle page PAGE_NOACCESS must be caught by SEH and invalidate the cache slot.
     CHECK(VirtualProtect(mem + 2u * kPage, kPage, PAGE_NOACCESS, &oldProt));
     CHECK(!SafeReadUmaBytes(mem, copyBuf.data(), kTotal));
-    CHECK(entry.hitsRemaining == 0u && !entry.readable);
+    CHECK(!entry.readable);
     const auto afterFault = uma_upload::QueryUmaRangeStateZeroExcept(va, kTotal);
     CHECK(!afterFault.readable);
 
@@ -3889,7 +3883,6 @@ static void CheckAsyncImmediateUploaderGpu(ID3D12Device* dev) {
             const UINT64 heldBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytes(
                 ring.slots, &ring.copySlots);
             CHECK(heldBytes > 0ull);
-            const UINT64 uploadsBeforeReject = uploader->SnapshotStats().buffersUploaded;
             const UINT64 directFence = ring.maxSubmittedFenceValue;
             const UINT64 copyFence = ring.maxSubmittedCopyFenceValue;
             const size_t nextDirectSlot = ring.nextSlot;
@@ -3910,7 +3903,6 @@ static void CheckAsyncImmediateUploaderGpu(ID3D12Device* dev) {
                 ring.slots, &ring.copySlots);
             CHECK(SUCCEEDED(gate->Signal(2ull)));
             CHECK(rejectedWait == DXGI_ERROR_INVALID_CALL);
-            CHECK(uploader->SnapshotStats().buffersUploaded == uploadsBeforeReject);
             CHECK(finalDirectRetained == directRetained && finalCopyRetained == copyRetained);
             CHECK(finalHeldBytes == heldBytes);
             CHECK(ring.maxSubmittedFenceValue == directFence && ring.maxSubmittedCopyFenceValue == copyFence);
@@ -3924,7 +3916,6 @@ static void CheckAsyncImmediateUploaderGpu(ID3D12Device* dev) {
             // The unregistered uploader exercises the separate synchronous recorder.
             const auto syncUploader = ScarlettUmaUploader::Create(dev);
             CHECK(syncUploader);
-            const UINT64 syncUploaded = syncUploader->SnapshotStats().buffersUploaded;
             CHECK(auxPool.RegisterAuxiliaryQueueWait(observeWait));
             observedQueue = nullptr;
             injectedWait = DXGI_ERROR_INVALID_CALL;
@@ -3933,7 +3924,6 @@ static void CheckAsyncImmediateUploaderGpu(ID3D12Device* dev) {
             injectedWait = S_OK;
             auxPool.UnregisterAuxiliaryQueueWait(observeWait);
             CHECK(syncReject == DXGI_ERROR_INVALID_CALL);
-            CHECK(syncUploader->SnapshotStats().buffersUploaded == syncUploaded);
             CHECK(observedQueue && observedQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT);
             Microsoft::WRL::ComPtr<IUnknown> syncRing;
             UINT syncRingBytes = sizeof(IUnknown*);

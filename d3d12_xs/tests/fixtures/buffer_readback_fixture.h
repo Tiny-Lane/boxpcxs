@@ -360,22 +360,20 @@ inline bool VerifyTextureSubresourceU32(
 class ScopedVirtualAlloc final {
 public:
     ScopedVirtualAlloc() noexcept = default;
-    explicit ScopedVirtualAlloc(void* ptr, size_t sizeBytes = 0u) noexcept
-        : ptr_(ptr), sizeBytes_(sizeBytes) {}
+    explicit ScopedVirtualAlloc(void* ptr) noexcept
+        : ptr_(ptr) {}
     ~ScopedVirtualAlloc() noexcept { Reset(); }
 
     ScopedVirtualAlloc(const ScopedVirtualAlloc&) = delete;
     ScopedVirtualAlloc& operator=(const ScopedVirtualAlloc&) = delete;
 
     ScopedVirtualAlloc(ScopedVirtualAlloc&& other) noexcept
-        : ptr_(std::exchange(other.ptr_, nullptr)),
-          sizeBytes_(std::exchange(other.sizeBytes_, 0u)) {}
+        : ptr_(std::exchange(other.ptr_, nullptr)) {}
     ScopedVirtualAlloc& operator=(ScopedVirtualAlloc&& other) noexcept
     {
         if (this != &other) {
             Reset();
             ptr_ = std::exchange(other.ptr_, nullptr);
-            sizeBytes_ = std::exchange(other.sizeBytes_, 0u);
         }
         return *this;
     }
@@ -391,7 +389,6 @@ public:
         if (!ptr_) {
             return false;
         }
-        sizeBytes_ = bytes;
         return true;
     }
 
@@ -413,7 +410,6 @@ public:
         if (!ptr_) {
             return false;
         }
-        sizeBytes_ = bytes;
         return true;
     }
 
@@ -423,7 +419,6 @@ public:
             ::VirtualFree(ptr_, 0u, MEM_RELEASE);
             ptr_ = nullptr;
         }
-        sizeBytes_ = 0u;
     }
 
     [[nodiscard]] void* Get() const noexcept { return ptr_; }
@@ -439,7 +434,6 @@ public:
 
 private:
     void* ptr_ = nullptr;
-    size_t sizeBytes_ = 0u;
 };
 
 } // namespace pc_compat::test_fixtures

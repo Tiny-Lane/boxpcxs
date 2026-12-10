@@ -299,7 +299,6 @@ void TestUnknownMetadataPreservesLegacyBehavior() noexcept {
         headroom.inPlaceAddressWriteCombined = true;
         headroom.availableLocalUploadHeadroomBytes = 256ull * 1024ull * 1024ull;
         headroom.maxSingleDirectUploadBytes = 64ull * 1024ull * 1024ull;
-        headroom.dynamicLargeBufferSpillBytes = 16ull * 1024ull * 1024ull;
 
         // Large CPU-backed write-only pool picks InPlaceZeroCopyL0.
         ScarlettResourcePlacementRequest inPlaceReq{};
@@ -425,7 +424,6 @@ void TestDiscreteGpuOptimalBandwidthStaysInL1() noexcept {
         headroom.inPlaceAddressSupported = true;
         headroom.availableLocalUploadHeadroomBytes = 128ull * 1024ull * 1024ull;
         headroom.maxSingleDirectUploadBytes = 64ull * 1024ull * 1024ull;
-        headroom.dynamicLargeBufferSpillBytes = 16ull * 1024ull * 1024ull;
 
         ScarlettXMemRegionMetadata meta{};
         meta.hasXMemFlags = true;
@@ -466,9 +464,9 @@ void TestDiscreteGpuOptimalBandwidthStaysInL1() noexcept {
         CHECK(dec.preferL1ForGpuOptimalBandwidth);
         CHECK(dec.strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
 
-        // Production evaluator derives exhaustion from the *same* headroom as
-        // pressure and placement. Unknown local budget and exact fit must not
-        // be interpreted as an exhausted L1 budget.
+        // No budget observation exists: exhaustion comes solely from the
+        // caller-provided request flag. Unknown local budget (flag false)
+        // must not be interpreted as an exhausted L1 budget.
         req.localVramBudgetExhausted = false;
         GpuUploadHeadroomState headroom{};
         headroom.hasBudget = true;
@@ -476,14 +474,10 @@ void TestDiscreteGpuOptimalBandwidthStaysInL1() noexcept {
         headroom.inPlaceAddressSupported = true;
         CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
               ScarlettBackingStrategy::DefaultL1);
-        headroom.hasLocalBudget = true;
-        headroom.availableLocalHeadroomBytes = req.byteSize;
-        CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
-              ScarlettBackingStrategy::DefaultL1);
-        headroom.availableLocalHeadroomBytes--;
+        req.localVramBudgetExhausted = true;
         CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
               ScarlettBackingStrategy::InPlaceZeroCopyL0);
-        headroom.nonLocalUnderPressure = true;
+        req.nonLocalUnderPressure = true;
         CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
               ScarlettBackingStrategy::DefaultL1);
     }
@@ -571,7 +565,6 @@ void TestInPlaceAndSyntheticUavSafetyBoundaries() noexcept {
         headroom.inPlaceAddressUavSupported = true;
         headroom.inPlaceFileMappingUavSupported = false;
         headroom.inPlacePlacedBufferUavSupported = true;
-        headroom.dynamicLargeBufferSpillBytes = 16ull * 1024ull * 1024ull;
 
         const auto defaultEnv = BuildPlacementEnvironmentFromHeadroom(
             headroom, ScarlettInPlaceHeapMode::Auto, /*staticGraphicsInPlaceEnabled=*/true);
@@ -773,7 +766,6 @@ void TestInPlaceAndSyntheticUavSafetyBoundaries() noexcept {
         headroom.inPlaceFileMappingSupported = true;
         headroom.inPlaceFileMappingWriteCombined = true;
         headroom.inPlacePlacedBufferUavSupported = false;
-        headroom.dynamicLargeBufferSpillBytes = 16ull * 1024ull * 1024ull;
 
         ScarlettResourcePlacementRequest roReq{};
         roReq.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -1070,69 +1062,11 @@ void TestPlacedResourcePolicyDelta() noexcept {
     CHECK(eval(req).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
 }
 
-void TestInPlaceImportedBytes() noexcept {
-    ScarlettInPlaceHeapTelemetry telemetry;
-    telemetry.RecordCreated(65536ull, ScarlettInPlaceHeapSource::Address);
-    telemetry.RecordCreated(131072ull, ScarlettInPlaceHeapSource::FileMapping);
-    telemetry.RecordDestroyed(65536ull);
-    auto snap = telemetry.Snapshot();
-    CHECK(snap.inPlaceHeapBytes == 196608ull);
-    CHECK(snap.inPlaceHeapLiveBytes == 131072ull);
-    CHECK(snap.inPlaceHeapPeakBytes == 196608ull);
-    telemetry.RecordDestroyed(131072ull);
-    snap = telemetry.Snapshot();
-    CHECK(snap.inPlaceHeapLiveBytes == 0ull);
-    CHECK(snap.inPlaceHeapBytes == 196608ull);
-    CHECK(snap.inPlaceHeapPeakBytes == 196608ull);
-}
-
-HMODULE TryLoadXMemModule(const std::wstring& explicitPath, std::wstring* outResolvedPath) {
-    if (!explicitPath.empty()) {
-        HMODULE mod = ::LoadLibraryW(explicitPath.c_str());
-        if (mod && outResolvedPath) *outResolvedPath = explicitPath;
-        return mod;
-    }
-    if (HMODULE existing = ::GetModuleHandleW(L"xmem.dll")) {
-        if (outResolvedPath) *outResolvedPath = L"xmem.dll";
-        return existing;
-    }
-    std::vector<std::wstring> candidates;
-    wchar_t exeBuf[MAX_PATH]{};
-    const DWORD exeLen = ::GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
-    if (exeLen > 0u && exeLen < MAX_PATH) {
-        std::wstring exeDir(exeBuf, exeLen);
-        const size_t slash = exeDir.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) {
-            exeDir.resize(slash + 1u);
-            candidates.push_back(exeDir + L"xmem.dll");
-            candidates.push_back(exeDir + L"..\\bin\\xmem.dll");
-            candidates.push_back(exeDir + L"..\\..\\bin\\xmem.dll");
-            candidates.push_back(exeDir + L"..\\..\\xmem\\build\\xmem.dll");
-            candidates.push_back(exeDir + L"..\\..\\..\\xmem\\build\\xmem.dll");
-        }
-    }
-    candidates.push_back(L"xmem.dll");
-    candidates.push_back(L"..\\bin\\xmem.dll");
-    candidates.push_back(L"..\\..\\bin\\xmem.dll");
-    candidates.push_back(L"..\\..\\xmem\\build\\xmem.dll");
-    candidates.push_back(L"boxpcxs\\bin\\xmem.dll");
-    candidates.push_back(L"boxpcxs\\xmem\\build\\xmem.dll");
-
-    for (const auto& candidate : candidates) {
-        if (HMODULE mod = ::LoadLibraryW(candidate.c_str())) {
-            if (outResolvedPath) *outResolvedPath = candidate;
-            return mod;
-        }
-    }
-    return nullptr;
-}
-
 test_runner::CaseResult TestLiveXMemMetadata(const test_runner::CaseContext& ctx) {
     const int before = g_failures;
     const std::string& xmemUtf8 = ctx.options ? ctx.options->xmemPath : std::string{};
     const std::wstring xmemWide = test_runner::Utf8ToWide(xmemUtf8);
-    std::wstring resolvedPath;
-    HMODULE dll = TryLoadXMemModule(xmemWide, &resolvedPath);
+    HMODULE dll = test_fixtures::TryLoadXMemModule(xmemWide);
     if (!dll) {
         if (!xmemUtf8.empty()) {
             return test_runner::CaseResult::Fail("failed to load explicit xmem.dll: " + xmemUtf8);
@@ -1665,10 +1599,10 @@ test_runner::CaseResult TestAliasPoolHeapGpuOracles(const test_runner::CaseConte
             CHECK(ScarlettResource::SetNativeAliasBackingTopology(
                 standaloneBuf.Get(),
                 AliasBackingTopologyInfo{
-                    AliasBackingTopology::MultiReplicaShared, sid0, t0.aliasTopologyGen + 1ull}));
+                    AliasBackingTopology::AliasPoolGpuOwned, sid0, t0.aliasTopologyGen + 1ull}));
             AliasBackingTopologyInfo t1{};
             CHECK(ScarlettResource::TryGetNativeAliasBackingTopology(standaloneBuf.Get(), t1));
-            CHECK(t1.topology == AliasBackingTopology::MultiReplicaShared);
+            CHECK(t1.topology == AliasBackingTopology::AliasPoolGpuOwned);
             CHECK(t1.physicalStorageId == sid0);
             CHECK(t1.aliasTopologyGen == 2ull);
             CHECK(t1.aliasHeapOffset == 0ull);
@@ -2014,7 +1948,7 @@ test_runner::CaseResult TestAliasPoolStep2Regressions(const test_runner::CaseCon
         auto proxy = ScarlettResource::AcquireFromResource(lazyRes.Get());
         CHECK(proxy != nullptr);
         CHECK(!proxy->IsAliasedPoolCandidate());
-        CHECK(proxy->BackingTopology() == AliasBackingTopology::SinglePhysicalBacking);
+        CHECK(proxy->SnapshotAliasBackingTopology().topology == AliasBackingTopology::SinglePhysicalBacking);
         CHECK(proxy->MayMaterializeProjectedBuffer());
         ID3D12Resource* nat = proxy->EnsureNative();
         CHECK(nat != nullptr);
@@ -2023,8 +1957,8 @@ test_runner::CaseResult TestAliasPoolStep2Regressions(const test_runner::CaseCon
         CHECK(fctx->sawProjectedEnabledInFamily);
         CHECK(fctx->fnCalls == 1);
         CHECK(!proxy->IsAliasedPoolResource());
-        CHECK(proxy->BackingTopology() == AliasBackingTopology::SinglePhysicalBacking);
-        CHECK(proxy->AliasHeapOffset() == 0ull);
+        CHECK(proxy->SnapshotAliasBackingTopology().topology == AliasBackingTopology::SinglePhysicalBacking);
+        CHECK(proxy->SnapshotAliasBackingTopology().aliasHeapOffset == 0ull);
         CHECK(!ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(lazyRes.Get()));
         CHECK(!ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(nat));
         const auto fallbackTopo = ScarlettResource::QueryResourceOrProxyAliasBackingTopology(nat);
@@ -2103,7 +2037,7 @@ test_runner::CaseResult TestAliasPoolStep2Regressions(const test_runner::CaseCon
         CHECK(tnat != nullptr);
         CHECK(tctx->fnCalls == 1);
         CHECK(!tproxy->IsAliasedPoolResource());
-        CHECK(tproxy->BackingTopology() == AliasBackingTopology::SinglePhysicalBacking);
+        CHECK(tproxy->SnapshotAliasBackingTopology().topology == AliasBackingTopology::SinglePhysicalBacking);
         CHECK(!ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(lazyTex.Get()));
         CHECK(!ScarlettResource::IsResourceOrProxyAliasPoolGpuOwned(tnat));
     }
@@ -3193,8 +3127,6 @@ int wmain(int argc, wchar_t** argv) {
          "Resource creation capability fallback ladder", &WrapVoidCase<TestResourceCreationCapabilityFallback>},
         {"placed_resource_policy_delta", "policy", nullptr, kDepCpu, true, false, false,
          "Placed resource policy delta checks", &WrapVoidCase<TestPlacedResourcePolicyDelta>},
-        {"inplace_imported_bytes", "policy", nullptr, kDepCpu, true, false, false,
-         "InPlace imported bytes accounting telemetry", &WrapVoidCase<TestInPlaceImportedBytes>},
         {"readonly_non_inplace_l0", "policy", nullptr, kDepCpu, true, false, false,
          "Read-only non-InPlace L0 routing safety", &WrapVoidCase<TestReadOnlyNonInPlaceL0Routing>},
         {"gpu_owned_alias_pool_policy", "alias_pool", nullptr, kDepCpu, true, false, false,

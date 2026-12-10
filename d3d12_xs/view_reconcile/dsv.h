@@ -35,8 +35,6 @@ inline const D3D12_DEPTH_STENCIL_VIEW_DESC* ReconcileDesktopDsvDesc(
             if (!unwrapped) {
                 return finish(nullptr);
             }
-        } else {
-            diag.requestedFormat = snapshot.Format;
         }
     }
 
@@ -53,15 +51,12 @@ inline const D3D12_DEPTH_STENCIL_VIEW_DESC* ReconcileDesktopDsvDesc(
             }
         }
         outDesc.Format = mapped;
-        diag.resolvedFormat = outDesc.Format;
-        diag.modified = (outDesc.Format != snapshot.Format);
         diag.unsupportedOnDevice = (outDesc.Format != DXGI_FORMAT_UNKNOWN && !SupportsDepthStencil(device, outDesc.Format));
         return finish(&outDesc);
     }
 
     const D3D12_RESOURCE_DESC resDesc = unwrapped->GetDesc();
     const DXGI_FORMAT resFmt = resDesc.Format;
-    diag.nativeResourceFormat = resFmt;
 
     const DXGI_FORMAT reqFmt = hasInput
         ? TranslateScarlettFormatToDesktop(snapshot.Format, ScarlettFormatUse::DepthStencil)
@@ -77,7 +72,6 @@ inline const D3D12_DEPTH_STENCIL_VIEW_DESC* ReconcileDesktopDsvDesc(
         resolvedFmt = reqFmt;
     }
 
-    diag.resolvedFormat = resolvedFmt;
     diag.unsupportedOnDevice =
         ((resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) ||
         (resolvedFmt == DXGI_FORMAT_UNKNOWN) ||
@@ -88,8 +82,6 @@ inline const D3D12_DEPTH_STENCIL_VIEW_DESC* ReconcileDesktopDsvDesc(
             return finish(nullptr);
         }
         SynthesizeDsvDesc(resDesc, resolvedFmt, outDesc);
-        diag.synthesizedNullDesc = true;
-        diag.modified = true;
         return finish(&outDesc);
     }
 
@@ -98,9 +90,6 @@ inline const D3D12_DEPTH_STENCIL_VIEW_DESC* ReconcileDesktopDsvDesc(
     bool dimChanged = false;
     bool boundsClamped = false;
     ReconcileDsvDimensionAndBounds(resDesc, resolvedFmt, outDesc, dimChanged, boundsClamped);
-    diag.dimensionReconciled = dimChanged;
-    diag.boundsClamped = boundsClamped;
-    diag.modified = (outDesc.Format != snapshot.Format) || dimChanged || boundsClamped;
     return finish(&outDesc);
 }
 

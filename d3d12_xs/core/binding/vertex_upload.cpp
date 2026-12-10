@@ -42,13 +42,12 @@ HRESULT VertexBufferStagingPool::ReserveUploadSlice(
             ((static_cast<UINT64>(byteCount) + kChunkAlign - 1ull) / kChunkAlign) * kChunkAlign);
 
         // Try to recycle an idle persistently-mapped chunk (COM refcount == 1 -> no in-flight keepAlive).
-        const UINT64 maxReuseCap = (std::max)(allocBytes * 4ull, 4ull * 1024ull * 1024ull);
         size_t bestIdx = (std::numeric_limits<size_t>::max)();
         UINT64 bestCap = (std::numeric_limits<UINT64>::max)();
         for (size_t i = 0u; i < recycledChunks.size(); ++i) {
             auto& cand = recycledChunks[i];
             if (!cand.resource || !cand.mapped || cand.ownerDevice != device.Get() ||
-                cand.capacity < allocBytes || cand.capacity > maxReuseCap) {
+                cand.capacity < allocBytes) {
                 continue;
             }
             if (pool_core::IsComExclusivelyOwned(cand.resource.Get()) && cand.capacity < bestCap) {

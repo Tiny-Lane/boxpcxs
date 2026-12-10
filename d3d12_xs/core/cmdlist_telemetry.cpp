@@ -67,7 +67,7 @@ OpenListOptTelemetry g_openListOptTelemetry{};
 
 bool IsPhaseProfileEnabledFast() noexcept
 {
-    // Enabled() already caches known env vars and honors ShouldBypassEnvVarCache().
+    // Enabled() already caches known env vars.
     return Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
 }
 
@@ -227,18 +227,12 @@ const std::wstring& GetTelemetryFilePathCachedRef() noexcept
 
 const std::wstring& ResolveTelemetryFilePath(std::wstring& uncachedStorage) noexcept
 {
-    if (ShouldBypassEnvVarCache()) {
-        uncachedStorage = ReadTelemetryFilePathUncached();
-        return uncachedStorage;
-    }
+    static_cast<void>(uncachedStorage);
     return GetTelemetryFilePathCachedRef();
 }
 
 bool TelemetryFileEnabled() noexcept
 {
-    if (ShouldBypassEnvVarCache()) {
-        return !ReadTelemetryFilePathUncached().empty();
-    }
     static const bool s_enabled = !GetTelemetryFilePathCachedRef().empty();
     return s_enabled;
 }
@@ -1581,9 +1575,7 @@ InProcessTelemetryCollector& GetTelemetryCollector() noexcept
     static shutdown_detail::ProcessTerminationStorage<InProcessTelemetryCollector> s_collector(
         g_telemetryProcessTerminating, []() noexcept {
             // Keep the cached path alive through ordinary collector cleanup.
-            if (!ShouldBypassEnvVarCache()) {
-                static_cast<void>(GetTelemetryFilePathCachedRef());
-            }
+            static_cast<void>(GetTelemetryFilePathCachedRef());
             return InProcessTelemetryCollector{};
         });
     static const bool s_atexitArmed = []() noexcept {
@@ -1602,9 +1594,7 @@ InProcessTelemetryCollector& GetTelemetryCollector() noexcept
 
 bool ShouldCollectTelemetryFileSamples() noexcept
 {
-    // Dynamic config may attach a file later; preserve the pre-toggle history in that mode.
-    static const bool s_collect =
-        ShouldBypassEnvVarCache() || !GetTelemetryFilePathCachedRef().empty();
+    static const bool s_collect = !GetTelemetryFilePathCachedRef().empty();
     return s_collect;
 }
 

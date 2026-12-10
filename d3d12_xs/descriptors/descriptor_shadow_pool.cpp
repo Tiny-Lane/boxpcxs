@@ -88,11 +88,6 @@ bool CreateMappedShaderTableBuffer(
 
 } // namespace
 
-UINT64 ScarlettDescriptorBridge::TrimUnalignedRawBufferShadows(UINT64 targetBytes) const noexcept
-{
-    return unalignedRawShadows_.TrimTo(targetBytes);
-}
-
 ScarlettDescriptorBridge::OverflowDescriptorCache*
 ScarlettDescriptorBridge::EnsureOverflowDescriptorCache() const noexcept
 {
@@ -1034,7 +1029,7 @@ void ScarlettDescriptorBridge::Heap::RestoreDeferredTexPendingBits(UINT word, ui
 void ScarlettDescriptorBridge::Heap::SetDeferredTexNoAccess(UINT index) const noexcept
 {
     const UINT directSlots = DirectVisibleCount();
-    if (index >= directSlots || directSlots == 0u) return;
+    if (index >= directSlots) return;
     const UINT word = index >> 6u;
     std::atomic<uint64_t>* bits = deferredTexNoAccessBitsPtr_.load(std::memory_order_acquire);
     std::atomic<uint64_t>* l0Bits = deferredTexNoAccessL0BitsPtr_.load(std::memory_order_acquire);

@@ -426,14 +426,6 @@ public:
         return true;
     }
 
-    template <typename PointT>
-    static void CollectActiveTitleQueueFencePoints(
-        ID3D12Device* filterDevice,
-        std::vector<PointT>& outFences) noexcept
-    {
-        static_cast<void>(TryCollectActiveTitleQueueFencePoints(filterDevice, outFences));
-    }
-
     static void SetAlwaysOnSubmitObserver(AlwaysOnSubmitObserverFn fn) noexcept;
 
     // ExecuteCommandLists is void: a failed marker does not undo execution.

@@ -383,9 +383,6 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
         // references at their next lookup/store once the generation moves.
         BumpGraphicsRootVaStableCacheGeneration();
         device_detail::DestroyDeviceFastState(self);
-        if (self->vramBudget) {
-            self->vramBudget->RegisterReclaimCallback(nullptr, nullptr);
-        }
         if (self->srvBacking) {
             self->srvBacking->SetTextureEvictionCallback(nullptr, nullptr);
             self->srvBacking->SetLiveNativeViewCountsCallback(nullptr, nullptr);
@@ -1095,9 +1092,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
         view->computeRegistry = self->computeRegistry;
         view->rootSignatureCatalog = self->rootSignatureCatalog;
     }
-    if ((graphicsBinding || computeBinding || desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
-        (pc_compat::translated_shader_cache::SlotMemoryOptInEnabledByEnv() ||
-         IsTranslatedBvhRaytracingEnabled())) {
+    if (graphicsBinding || computeBinding || desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
         if (device_detail::DeviceFastState* fastState = device_detail::GetOrCreateDeviceFastState(self)) {
             view->translatedPageDirectory = fastState->EnsureTranslatedPageDirectory(self);
             // When native DXR 1.1 HW-RT is active, XboxBvhBuilder builds host
@@ -1107,7 +1102,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
             const bool hwRtReplacesSwBvh =
                 self->desktop && pc_compat::hwrt::IsHwRtActiveForDevice(self->desktop.Get());
             view->bvhRaytracingActive =
-                IsTranslatedBvhRaytracingEnabled() &&
                 !hwRtReplacesSwBvh &&
                 (view->translatedPageDirectory != nullptr);
         }
@@ -1735,7 +1729,7 @@ HRESULT STDMETHODCALLTYPE CreateHeapWithOomRecovery(
                 using pc_compat::PhysicalAllocationLeaseTag;
                 if (!PhysicalAllocationLeaseTag::HasLeaseTag(heapObj.Get())) {
                     (void)PhysicalAllocationLeaseTag::TagWholeHeap(
-                        self->vramBudget->Account(), heapObj.Get(),
+                        self->vramBudget, heapObj.Get(),
                         pc_compat::PhysicalMemoryPool::Copies, pc_compat::PhysicalBackingConsumer::TitleBacking);
                 }
             } else if (actualDesc.SizeInBytes > 0ull) {

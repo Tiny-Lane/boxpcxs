@@ -781,10 +781,7 @@ bool IsOffscreenTextureBakeDraw(
     const cache::TranslatedGraphicsPlan& plan) noexcept
 {
     const UINT effectiveRtvCount = EffectivePlanRtvCount(plan);
-    const UINT boundRtvCount = (std::min)(
-        list.clearAttachments.count,
-        static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-    const UINT bindRtvCount = (std::min)(boundRtvCount, effectiveRtvCount);
+    const UINT bindRtvCount = (std::min)(list.clearAttachments.count, effectiveRtvCount);
     if (bindRtvCount == 0u) {
         return false;
     }
@@ -869,9 +866,7 @@ ID3D12Resource* FindDepthlessOffscreenBakeRtv(
     if (plan.dsvFormat != DXGI_FORMAT_UNKNOWN && list.clearAttachments.depth.resource != nullptr) {
         return nullptr;
     }
-    const UINT bindRtvCount = (std::min)(
-        (std::min)(list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
-        EffectivePlanRtvCount(plan));
+    const UINT bindRtvCount = (std::min)(list.clearAttachments.count, EffectivePlanRtvCount(plan));
     if (bindRtvCount == 0u) {
         return nullptr;
     }
@@ -1173,9 +1168,7 @@ void SyncBoundCrossFormatAliasTwinsForGfxDraw(
     const auto& plan = state.plan;
     std::array<ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> excluded{};
     UINT excludedCount = 0u;
-    const UINT bindRtvCount = (std::min)(
-        (std::min)(list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
-        EffectivePlanRtvCount(plan));
+    const UINT bindRtvCount = (std::min)(list.clearAttachments.count, EffectivePlanRtvCount(plan));
     for (UINT i = 0u; i < bindRtvCount; ++i) {
         if (plan.rtvFormats[i] != DXGI_FORMAT_UNKNOWN && list.clearAttachments.color[i].resource) {
             excluded[excludedCount++] = list.clearAttachments.color[i].resource.Get();
@@ -3217,7 +3210,7 @@ void BindTranslatedOutputAndRasterStateImpl(
         const UINT effectiveRtvCount = EffectivePlanRtvCount(plan);
         const UINT boundRtvCount = (std::min)(
             list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-        UINT bindRtvCount = (std::min)(boundRtvCount, effectiveRtvCount);
+        UINT bindRtvCount = (std::min)(list.clearAttachments.count, effectiveRtvCount);
         bool usedNullRtvPlaceholder = false;
         for (UINT i = 0u; i < bindRtvCount; ++i) {
             if (plan.rtvFormats[i] == DXGI_FORMAT_UNKNOWN) {
@@ -3778,9 +3771,7 @@ bool RetainTranslatedGraphicsBindings(
     if (strideBuffer && !RetainResource(list, strideBuffer)) {
         return false;
     }
-    const UINT bindRtvCount = (std::min)(
-        (std::min)(list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
-        EffectivePlanRtvCount(plan));
+    const UINT bindRtvCount = (std::min)(list.clearAttachments.count, EffectivePlanRtvCount(plan));
     for (UINT i = 0u; i < bindRtvCount; ++i) {
         if (list.clearAttachments.color[i].resource &&
             !RetainResource(list, list.clearAttachments.color[i].resource.Get())) {
@@ -3962,7 +3953,7 @@ bool PrepareTranslatedGraphicsState(
         const UINT effectiveRtvCount = EffectivePlanRtvCount(*plan);
         const UINT boundRtvCount = (std::min)(
             list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-        const UINT checkRtvCount = (std::min)(boundRtvCount, effectiveRtvCount);
+        const UINT checkRtvCount = (std::min)(list.clearAttachments.count, effectiveRtvCount);
         const auto traceMismatch = [&](const char* reason, UINT slot, DXGI_FORMAT boundFmt,
                                        DXGI_FORMAT planFmt, bool hasRes, bool hasHandle) noexcept {
             if (outReason) {
@@ -4284,9 +4275,7 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     if (!reg.HasActiveTwins()) {
         return;
     }
-    const UINT bindRtvCount = (std::min)(
-        (std::min)(list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
-        EffectivePlanRtvCount(plan));
+    const UINT bindRtvCount = (std::min)(list.clearAttachments.count, EffectivePlanRtvCount(plan));
     for (UINT i = 0u; i < bindRtvCount; ++i) {
         if (plan.rtvFormats[i] != DXGI_FORMAT_UNKNOWN && list.clearAttachments.color[i].resource) {
             reg.MarkSourceWritten(list.clearAttachments.color[i].resource.Get());

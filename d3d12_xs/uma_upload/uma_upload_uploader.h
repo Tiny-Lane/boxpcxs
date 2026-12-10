@@ -293,7 +293,6 @@ private:
         cfg.policy.maxTotalBytes = 16ull * kTextureStagingChunkBytes;
         cfg.policy.maxEntryBytes = kTextureStagingChunkBytes;
         cfg.policy.bucketAlignBytes = 64ull * 1024ull;
-        cfg.policy.maxReuseMultiplier = 1u;
         cfg.policy.budgetKind = pool_core::PoolBudgetKind::Staging;
         return cfg;
     }

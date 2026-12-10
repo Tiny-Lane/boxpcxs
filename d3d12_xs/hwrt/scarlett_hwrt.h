@@ -162,8 +162,6 @@ struct HwRtTelemetrySnapshot {
 };
 
 // Runtime feature gates & device capability queries.
-[[nodiscard]] bool IsHwRtEnabledByEnv() noexcept;
-[[nodiscard]] bool IsHwRtRayQueryLiftEnabledByEnv() noexcept;
 [[nodiscard]] bool IsHwRtRefitEnabledByEnv() noexcept;
 [[nodiscard]] bool DeviceSupportsHwRtTier11(ID3D12Device* device) noexcept;
 [[nodiscard]] bool IsHwRtActiveForDevice(ID3D12Device* device) noexcept;
@@ -181,7 +179,6 @@ struct HwRtTelemetrySnapshot {
 // Lifecycle hooks called on PresentX, XMem unmap eviction, and device teardown.
 void NotifyHwRtFramePresented(uint64_t frameIndex) noexcept;
 void NotifyHwRtRangeUnmapped(uint64_t consoleVa, uint64_t byteSize) noexcept;
-uint64_t TrimHwRtIdleStaging(uint64_t targetBytes) noexcept;
 void ReleaseHwRtResourcesForDevice(ID3D12Device* device) noexcept;
 
 struct ResolvedHostBuffer {

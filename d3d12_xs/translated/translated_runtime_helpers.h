@@ -28,18 +28,6 @@
 
 namespace pc_compat::translated_detail {
 
-[[nodiscard]] inline bool ShouldBypassTranslatedEnvCache() noexcept
-{
-    // Cache environment lookups uniformly unless dynamic config was opted in
-    // before the first translated environment lookup.
-    static const bool s_dynamicConfig = []() noexcept -> bool {
-        wchar_t value[2]{};
-        return ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_DYNAMIC_CONFIG", value, 2u) == 1u &&
-               value[0] == L'1';
-    }();
-    return s_dynamicConfig;
-}
-
 struct SystemCompilerProc {
     HRESULT status = E_FAIL;
     decltype(&D3DCompile) compile = nullptr;

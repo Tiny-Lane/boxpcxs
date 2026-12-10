@@ -9,7 +9,7 @@
 #include "../memory/scarlett_writable_buffer_use.h"
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_registry.h"
-#include "../scarlett_vram_budget.h"
+#include "../memory/scarlett_physical_budget.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../../common/pc_compat_config.h"
@@ -178,7 +178,7 @@ HwRtBackingCounters& BackingCounters(HwRtBackingKind kind) noexcept
 }
 
 // Attach at placed/committed HWRT buffer allocations for HWRT-local memory telemetry.
-// Physical VRAM accounting into ScarlettVramBudget is owned by CardBufferHeapPool
+// Physical VRAM accounting into PhysicalMemoryAccount is owned by CardBufferHeapPool
 // (TagSubHeap + RecordSubHeapPieceAlloc) and TagCommittedResource (zero double-counting).
 class HwRtBackingTelemetryTag final : public IUnknown {
 public:
@@ -1152,7 +1152,7 @@ public:
                 IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
             return {};
         }
-        if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+        if (auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
             static_cast<void>(budget->TagCommittedResource(
                 device, created.Get(), heap, pc_compat::PhysicalMemoryPool::Upload, outBucket));
         }
@@ -1323,7 +1323,6 @@ struct BlasDependencies {
 // and, subsequently, the submitted batch hold this object, not just resource.
 struct HostAsEntry final : Microsoft::WRL::RuntimeClass<
     Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
-    uint64_t consoleVa = 0ull;
     uint64_t aliasConsoleVa = 0ull;
     uint64_t sizeBytes = 0ull;
     D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
@@ -1336,7 +1335,6 @@ struct HostAsEntry final : Microsoft::WRL::RuntimeClass<
     std::shared_ptr<CompactionReadbackBatch> compactionReadback;
     size_t compactionSlot = 0u;
     uint32_t geomCount = 0u;
-    uint32_t instanceCount = 0u;
     std::atomic<uint64_t> lastTouchedFrame{0ull};
     std::shared_ptr<const BlasDependencies> blasDependencies;
     bool queuedForRecycle = false; // asMutex_; aliases enqueue a TLAS backing only once.
@@ -1464,7 +1462,7 @@ public:
 
     void AttachDevice(ID3D12Device* device) noexcept
     {
-        if (!device || !IsHwRtEnabledByEnv() || !CheckDeviceTier11(device)) {
+        if (!device || !CheckDeviceTier11(device)) {
             return;
         }
         std::lock_guard<std::mutex> lock(initMutex_);
@@ -1507,7 +1505,7 @@ public:
         if (outDummyTlasGpuVa) {
             *outDummyTlasGpuVa = 0ull;
         }
-        if (!device || !IsHwRtEnabledByEnv() || !CheckDeviceTier11(device)) {
+        if (!device || !CheckDeviceTier11(device)) {
             return false;
         }
         AttachDevice(device);
@@ -1526,7 +1524,7 @@ public:
     HwRtTelemetrySnapshot SnapshotTelemetry() const noexcept
     {
         HwRtTelemetrySnapshot snap{};
-        snap.active = IsHwRtEnabledByEnv() && tier11Supported_.load(std::memory_order_acquire);
+        snap.active = tier11Supported_.load(std::memory_order_acquire);
         snap.initOk = initOk_.load(std::memory_order_acquire);
         snap.initFails = initFailCount_.load(std::memory_order_relaxed);
         snap.blasBuilds = blasBuildCount_.load(std::memory_order_relaxed);
@@ -1591,7 +1589,7 @@ public:
     {
         XboxPrebuildInfo result{256ull, 256ull, 256ull};
         if (!FastSehCopyCurrentProcessMemory(outInfo, &result, sizeof(result)) ||
-            !inputs || !IsHwRtEnabledByEnv()) return;
+            !inputs) return;
 
         ComPtr<ID3D12Device5> dev5;
         {
@@ -1676,7 +1674,7 @@ public:
         const XboxBatchedBuildDesc2* descs) noexcept
     try
     {
-        if (!xboxCmdList || numDescs == 0u || !IsHwRtEnabledByEnv()) return;
+        if (!xboxCmdList || numDescs == 0u) return;
 
         ScarlettCommandList* scList = nullptr;
         ComPtr<ID3D12GraphicsCommandList4> list4;
@@ -1741,9 +1739,6 @@ public:
     {
         if (numDescs == 0u) return S_OK;
         if (!xboxCmdList || !descs || numDescs > kMaxBuildsPerCall) return E_INVALIDARG;
-        // In the intentionally disabled mode the title's fallback needs no DXR work.
-        if (!IsHwRtEnabledByEnv()) return S_OK;
-
         ScarlettCommandList* scList = nullptr;
         ComPtr<ID3D12GraphicsCommandList4> list4;
         if (!UnwrapXboxCmdListSeh(xboxCmdList, scList, list4) || !list4) return E_INVALIDARG;
@@ -1804,7 +1799,7 @@ public:
         uint32_t mode) noexcept
     try
     {
-        if (!xboxCmdList || destVa == 0ull || srcVa == 0ull || !IsHwRtEnabledByEnv()) return;
+        if (!xboxCmdList || destVa == 0ull || srcVa == 0ull) return;
 
         ScarlettCommandList* scList = nullptr;
         ComPtr<ID3D12GraphicsCommandList4> list4;
@@ -1912,7 +1907,6 @@ public:
         }
         auto dstEntry = Microsoft::WRL::Make<HostAsEntry>();
         if (!dstEntry) return;
-        dstEntry->consoleVa = destVa;
         dstEntry->aliasConsoleVa = TryAliasConsoleVa(destVa);
         dstEntry->sizeBytes = dstLease ? dstLease->SizeBytes() : dstBytes;
         dstEntry->gpuVa = dstGpuVa;
@@ -1922,7 +1916,6 @@ public:
         dstEntry->allowUpdate = srcEntry->allowUpdate;
         dstEntry->allowCompaction = srcEntry->allowCompaction && !compact;
         dstEntry->geomCount = srcEntry->geomCount;
-        dstEntry->instanceCount = srcEntry->instanceCount;
         dstEntry->lastTouchedFrame = srcEntry->isTlas
             ? hwrtActiveFrame_.load(std::memory_order_relaxed)
             : currentFrame_.load(std::memory_order_relaxed);
@@ -1947,7 +1940,7 @@ public:
         D3D12_GPU_VIRTUAL_ADDRESS& outGpuVa) noexcept
     {
         outGpuVa = 0ull;
-        if (!device || !IsHwRtEnabledByEnv() || !CheckDeviceTier11(device)) {
+        if (!device || !CheckDeviceTier11(device)) {
             return false;
         }
         AttachDevice(device);
@@ -2176,11 +2169,6 @@ public:
         }
     }
     catch (...) {
-    }
-
-    uint64_t TrimIdleStaging(uint64_t targetBytes) noexcept
-    {
-        return uploadLeasePool_.TrimReadyTo(targetBytes);
     }
 
 private:
@@ -3436,7 +3424,6 @@ private:
                 restoreSanitized();
                 return E_OUTOFMEMORY;
             }
-            destEntry->consoleVa = req.destVa;
             destEntry->aliasConsoleVa = TryAliasConsoleVa(req.destVa);
             destEntry->sizeBytes = destLease->SizeBytes();
             destEntry->gpuVa = destLease->GpuVa();
@@ -3717,7 +3704,6 @@ private:
             [this](uint64_t needed) noexcept { TrimIdleBackingOnOom(needed); });
         auto entry = Microsoft::WRL::Make<HostAsEntry>();
         if (entry && tlasRes) {
-            entry->consoleVa = req.destVa;
             entry->aliasConsoleVa = TryAliasConsoleVa(req.destVa);
             entry->sizeBytes = tlasBucketBytes;
             entry->gpuVa = tlasRes->GetGPUVirtualAddress();
@@ -3725,7 +3711,6 @@ private:
             entry->isTlas = true;
             entry->allowUpdate = (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) != 0;
             entry->allowCompaction = allowCompaction;
-            entry->instanceCount = inputs.NumDescs;
             entry->lastTouchedFrame.store(hwrtActiveFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
             if (inputs.NumDescs != 0u) entry->blasDependencies = std::move(dependencies);
         }
@@ -3897,7 +3882,7 @@ void __stdcall ApiBuildSingle(
     uint32_t numPostbuild,
     const XboxPostbuildDesc* postbuild) noexcept
 {
-    if (!xboxCmdList || !desc || !IsHwRtEnabledByEnv()) return;
+    if (!xboxCmdList || !desc) return;
     XboxBatchedBuildDesc2 batched{};
     if (!FastSehCopyCurrentProcessMemory(&batched.desc, desc, sizeof(batched.desc))) {
         ScarlettCommandList* scList = nullptr;
@@ -3969,30 +3954,6 @@ const BoxPcXsHwRtApiV1 kHwRtApiV1{
 
 } // namespace
 
-bool IsHwRtEnabledByEnv() noexcept
-{
-    static const bool s_enabled = []() noexcept -> bool {
-        wchar_t val[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_HW_RT", val, static_cast<DWORD>(std::size(val)));
-        return !(len == 1u && val[0] == L'0');
-    }();
-    return s_enabled;
-}
-
-bool IsHwRtRayQueryLiftEnabledByEnv() noexcept
-{
-    static const bool s_enabled = []() noexcept -> bool {
-        wchar_t val[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_HW_RT_LIFT", val, static_cast<DWORD>(std::size(val)));
-        if (len == 1u && val[0] == L'0') return false;
-        if (len == 1u && val[0] == L'1') return true;
-        return IsHwRtEnabledByEnv();
-    }();
-    return s_enabled;
-}
-
 bool IsHwRtRefitEnabledByEnv() noexcept
 {
     static const bool s_enabled = []() noexcept -> bool {
@@ -4011,7 +3972,7 @@ bool DeviceSupportsHwRtTier11(ID3D12Device* device) noexcept
 
 bool IsHwRtActiveForDevice(ID3D12Device* device) noexcept
 {
-    return IsHwRtEnabledByEnv() && DeviceSupportsHwRtTier11(device);
+    return DeviceSupportsHwRtTier11(device);
 }
 
 HwRtTelemetrySnapshot SnapshotHwRtTelemetry() noexcept
@@ -4036,11 +3997,6 @@ void NotifyHwRtFramePresented(uint64_t frameIndex) noexcept
 void NotifyHwRtRangeUnmapped(uint64_t consoleVa, uint64_t byteSize) noexcept
 {
     ScarlettHwRtManager::Instance().OnRangeUnmapped(consoleVa, byteSize);
-}
-
-uint64_t TrimHwRtIdleStaging(uint64_t targetBytes) noexcept
-{
-    return ScarlettHwRtManager::Instance().TrimIdleStaging(targetBytes);
 }
 
 void ReleaseHwRtResourcesForDevice(ID3D12Device* device) noexcept

@@ -70,8 +70,6 @@ inline ScarlettFrameTimingMode SelectScarlettFrameTimingMode() noexcept
 class ScarlettFrameTiming {
 public:
     static constexpr UINT OriginEvent = 0;
-    static constexpr UINT VBlankEvent = 1;
-    static constexpr UINT FlipEvent = 2;
     static constexpr UINT EventCount = 3;
     static constexpr UINT WaitFlagAllowMissed = 1u;
     static constexpr UINT WaitFlagTokenOnTimeout = 2u;

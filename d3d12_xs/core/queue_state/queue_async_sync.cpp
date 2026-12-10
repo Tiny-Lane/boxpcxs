@@ -1764,9 +1764,6 @@ bool OrderedAsyncSubmitLane::TryEnqueuePresent(
             return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_PRESENT", value, 2u) == 1u &&
                    value[0] == L'1';
         };
-        if (ShouldBypassEnvVarCache()) {
-            return readEnv();
-        }
         static const bool s_cached = readEnv();
         return s_cached;
     };

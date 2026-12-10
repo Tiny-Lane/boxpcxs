@@ -1,5 +1,5 @@
 #include "../scarlett_descriptor_bridge.h"
-#include "../scarlett_vram_budget.h"
+#include "../memory/scarlett_physical_budget.h"
 #include "../core/translated_gfx/direct_bindless_shadow_sync.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../uma_upload/uma_upload_memory.h"
@@ -1118,9 +1118,8 @@ try
     //   Tier 1: 2D textures <= 2 MiB (ped eyes, irises, lips, brows, phone UI, 1K skin/decals).
     //   Tier 2: 2D textures <= 6 MiB (2K BC7 ped skin/jumpsuit/hoodie, 5.33 MiB).
     // Excludes non-2D (3D/Cube/2DArray) and > 6 MiB 4K world textures so composite bakes
-    // always render real skin/eyes/clothing/UI on frame 1 even when steady srvTex sits near
-    // 1,760-1,790 MiB; EnforceHardSrvTextureCeiling inside srv_backing_uma_texture.cpp
-    // smoothly evicts cold prior-scene textures to enforce srvTex <= 1,800 MiB.
+    // always render real skin/eyes/clothing/UI on frame 1. No SRV texture ceiling
+    // evicts cold prior-scene textures; kept entries are retained without a cap.
     constexpr UINT kMaxBakeCreatesPerFlush = 2048u;
     constexpr UINT64 kBakeTier1MaxBytes = 2ull * 1024ull * 1024ull;
     constexpr UINT64 kBakeTier2MaxBytes = 6ull * 1024ull * 1024ull;
@@ -1244,7 +1243,7 @@ try
                     : (totalCreated + tier1Synced);
             }
         }
-        // Step 4 (Tier 2): Drain 2D 2..6 MiB ped/jumpsuit/hoodie textures (EnforceHardSrvTextureCeiling evicts cold prior-scene textures).
+        // Step 4 (Tier 2): Drain 2D 2..6 MiB ped/jumpsuit/hoodie textures (cold prior-scene textures retained; no ceiling eviction).
         if (totalCreated < createBudget && !qpcExpired &&
             heap->deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
             const LONGLONG remTicks = remainingQpcTicks();

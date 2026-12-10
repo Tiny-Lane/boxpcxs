@@ -389,9 +389,8 @@ void DeferredMirrorTestDecoder::Attach(Bridge& bridge) noexcept
             return true;
         }, this);
     bridge.SetDeferredUmaTexMaterializeCallback(
-        [](void* context, const Bridge::DeferredUmaTexMirrorDesc&, bool,
+        [](void*, const Bridge::DeferredUmaTexMirrorDesc&, bool,
            Microsoft::WRL::ComPtr<ID3D12Resource>&, D3D12_SHADER_RESOURCE_VIEW_DESC&) noexcept {
-            ++static_cast<DeferredMirrorTestDecoder*>(context)->deferredProbes;
             return S_FALSE; // The texture remains unavailable until streaming completes.
         }, this);
 }

@@ -36,6 +36,15 @@ PROBE_SCHEMA = "2"
 SLOTS = {"command-list-close": range(10), "external-upscale-post": range(10, 12),
          "translated-compute-post": range(12, 16), "exposure-draw-post": range(16, 18)}
 RAW_SLOTS = {"uav_small": range(12, 14), "uav_volume": range(14, 16), "exposure_rt": range(16, 18)}
+# Slot layout must stay identical to ScarlettPassProbeCapture in
+# scarlett_present_capture.h (close 10, external 2, small 2, volume 2, exposure 2).
+assert SLOTS["command-list-close"] == range(10)
+assert SLOTS["external-upscale-post"] == range(10, 12)
+assert SLOTS["translated-compute-post"] == range(12, 16)
+assert SLOTS["exposure-draw-post"] == range(16, 18)
+assert RAW_SLOTS["uav_small"] == range(12, 14)
+assert RAW_SLOTS["uav_volume"] == range(14, 16)
+assert RAW_SLOTS["exposure_rt"] == range(16, 18)
 
 
 PRESENT_SCHEMA_FIELD = "present-readback-schema"

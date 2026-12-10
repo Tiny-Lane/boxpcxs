@@ -8,7 +8,10 @@ int main()
     if (!SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES", L"184,187") ||
         !SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", L".")) return 1;
     constexpr UINT exhausted = Probe::kMaxProbesPerFrame;
-    static_assert(Probe::kCloseProbeSlots == 10u && Probe::kExternalProbeSlots == 2u && exhausted == 12u);
+    static_assert(Probe::kCloseProbeSlots == 10u && Probe::kExternalProbeSlots == 2u &&
+        Probe::kSmallComputeSlots == 2u && Probe::kVolumeComputeSlots == 2u &&
+        Probe::kExposureProbeSlots == 2u && Probe::kFirstComputeSlot == 12u &&
+        Probe::kExposureProbeSlot == 16u && exhausted == 18u);
     const auto expect = [](pc_compat::ScarlettCaptureFrame frame, Kind kind, UINT expected) {
         const UINT actual = Probe::ReserveProbe(frame, kind);
         if (actual == expected) return true;
@@ -27,8 +30,17 @@ int main()
         !expect({184u, 7388u}, Kind::External, exhausted) ||
         !expect({184u, 7388u}, Kind::Close, exhausted) ||
         !expect({187u, 7390u}, Kind::External, 10u) ||
-        !expect({187u, 7390u}, Kind::Close, 0u)) return 1;
-    std::puts("PASS: configured scenes reserve 10 close + 2 external slots without raising the 12-slot cap");
+        !expect({187u, 7390u}, Kind::Close, 0u) ||
+        !expect({187u, 7390u}, Kind::SmallCompute, 12u) ||
+        !expect({187u, 7390u}, Kind::SmallCompute, 13u) ||
+        !expect({187u, 7390u}, Kind::SmallCompute, exhausted) ||
+        !expect({187u, 7390u}, Kind::VolumeCompute, 14u) ||
+        !expect({187u, 7390u}, Kind::VolumeCompute, 15u) ||
+        !expect({187u, 7390u}, Kind::VolumeCompute, exhausted) ||
+        !expect({187u, 7390u}, Kind::Exposure, 16u) ||
+        !expect({187u, 7390u}, Kind::Exposure, 17u) ||
+        !expect({187u, 7390u}, Kind::Exposure, exhausted)) return 1;
+    std::puts("PASS: configured scenes reserve 10 close + 2 external + 2 small-compute + 2 volume-compute + 2 exposure slots without raising the 18-slot cap");
 
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -48,7 +60,9 @@ int main()
         Probe::CloseColorSubresource(desc, 3u, 0u, 0u, 1u) != UINT_MAX ||
         Probe::CloseColorSubresource(desc, 1u, 1u, 0u, 1u) != UINT_MAX) return 1;
     desc.DepthOrArraySize = 2u;
-    if (Probe::CloseColorSubresource(desc, 1u, 0u, 1u, 1u) != UINT_MAX) return 1;
+    // Array slice 1 of mip 1 is subresource 1 + 1 * MipLevels(3) = 4; slice 2 is out of range.
+    if (Probe::CloseColorSubresource(desc, 1u, 0u, 1u, 1u) != 4u ||
+        Probe::CloseColorSubresource(desc, 1u, 0u, 2u, 1u) != UINT_MAX) return 1;
     std::puts("PASS: close probe follows the selected Texture2D color mip and leaves array/plane expansion off");
     return 0;
 }

@@ -218,7 +218,6 @@ void DecodePendingRawTransaction(
     uint16_t reqVaShardTag,
     uint64_t decodeVaEpoch,
     uint64_t decodeTopologyEpoch,
-    const std::atomic<uint64_t>& deferredVaSlotCount,
     TrackConcreteFn&& trackConcrete,
     InternTokenFn&& internToken,
     BuildStampFn&& buildStamp,
@@ -273,8 +272,7 @@ void DecodePendingRawTransaction(
     if (xrayOn) ::QueryPerformanceCounter(&tXr3);
     if (matRes.ok && matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
         trackDeferred(matRes.deferredUmaTex.titleAddr, heap ? heapId : 0ull, heap ? slot : 0u, seq);
-    } else if (matRes.ok && matRes.umaFallbackBufTitleVa != 0ull &&
-               deferredVaSlotCount.load(std::memory_order_relaxed) < 32768ull) {
+    } else if (matRes.ok && matRes.umaFallbackBufTitleVa != 0ull) {
         const bool trackLocalSlot = heap && (slot < heap->DirectVisibleCount());
         trackDeferred(matRes.umaFallbackBufTitleVa,
                       trackLocalSlot ? heapId : 0ull,
@@ -867,7 +865,6 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         [mirror] { return mirror; },
         &heap, heap.heapId_, slotIndex, snapSeq,
         reqVaShardTag, decodeVaEpoch, decodeTopologyEpoch,
-        deferredVaSlotCount_,
         [this](const PendingRawWriteRequest& r, uint16_t shard, uint64_t epoch) noexcept {
             return TrackConcretePendingRawVa(r, shard, epoch);
         },
@@ -1450,7 +1447,6 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
         [this] { return cpuCopyMirrorEnabled_.load(std::memory_order_acquire); },
         nullptr, 0ull, 0u, seq,
         reqVaShardTag, histVaEpoch, histTopologyEpoch,
-        deferredVaSlotCount_,
         [this](const PendingRawWriteRequest& r, uint16_t shard, uint64_t epoch) noexcept {
             return TrackConcretePendingRawVa(r, shard, epoch);
         },
@@ -3240,8 +3236,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             }
         }
     } else if (effectivePendingSeq != 0ull && effectiveValid && effGen != 0u &&
-               effKind == kCpuMirrorKindSrv &&
-               deferredVaSlotCount_.load(std::memory_order_relaxed) < 32768ull) {
+               effKind == kCpuMirrorKindSrv) {
         if (const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
             if (const auto rec = store->Lookup(effectiveTok.view.recordId, effGen);
                 rec && rec->kind == kCpuMirrorKindSrv) {

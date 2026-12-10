@@ -7,7 +7,7 @@
 // and cross-thread CBV active sharing, root pool concurrent retirement,
 // scatter-mapped root SRV/UAV views and refresh, overlapping/multi-writer root
 // buffer aliases, backward MEM_MAPPED + RO-split root pool walk, UAV-SRV
-// disjoint suffix GPU readback, runtime gpuWritten/warm-SRV floor eviction,
+// disjoint suffix GPU readback, runtime gpuWritten eviction,
 // and the 500k/294912 split-heap descriptor allocator wide-zone isolation
 // contract (formerly Phase 11A, 26, and Phase 30 Parts H/I/K/N7b/N7c/N7e/N8).
 
@@ -21,7 +21,7 @@ int RunAliasNativeCharge()
     constexpr UINT64 bytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     ComPtr<ID3D12Device> device;
     if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H08 needs a D3D12 device");
-    auto budget = std::make_shared<ScarlettVramBudget>();
+    auto budget = std::make_shared<PhysicalMemoryAccount>();
     const auto life = std::make_shared<int>(0);
     const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
@@ -34,7 +34,7 @@ int RunAliasNativeCharge()
         return ReturnTestBlocked("H08 source buffer unavailable");
     auto& aliases = memory::ResourceAliasManager::Instance();
     const auto counts = [&]() {
-        return std::array<UINT64, 2>{pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).PoolBytes(
+        return std::array<UINT64, 2>{budget->Snapshot().PoolBytes(
             PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card),
             budget->SnapshotLiveSubBreakdown().intL1AliasMgrBytes};
     };
@@ -61,66 +61,6 @@ int RunAliasNativeCharge()
     return ok ? kTestRcPass : kTestRcFail;
 }
 
-// Two registered pools, one ordinary 64 KiB zeroed title span. Only native
-// metadata/COM ownership changes; there is no application command submission.
-int RunCrossPoolIdleSweep()
-{
-    using namespace pc_compat::scarlett_compute;
-    Microsoft::WRL::ComPtr<ID3D12Device> device;
-    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H10 needs a D3D12 device");
-    constexpr UINT64 bytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    constexpr UINT64 tile = 1024ull * 1024ull;
-    struct Block {
-        void* p;
-        ~Block() { if (p) VirtualFree(p, 0, MEM_RELEASE); }
-    } block{VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)};
-    if (!block.p) return ReturnTestBlocked("H10 title span unavailable");
-    const UINT64 va = reinterpret_cast<UINT64>(block.p);
-    UmaRootBufferPool a(tile, 64ull * tile), b(tile, 64ull * tile);
-    ResolvedRootGpuVa prior{}, writable{}, other{};
-    if (!a.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_SRV, prior) || !prior.resource)
-        return kTestRcFail;
-    const UINT64 oldBytes = a.GetStats().activeBytes;
-    // A normal same-span SRV -> UAV re-materialization leaves the old native
-    // alive through its existing consumer. A quiet B must not hide A's retired list.
-    if (!a.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_UAV, writable) ||
-        !writable.resource || writable.resource.Get() == prior.resource.Get() ||
-        !b.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_SRV, other) || !other.resource)
-        return kTestRcFail;
-    other = {};
-    b.Clear();
-    const auto retained = a.GetStats().retiredBuffers;
-    const UINT64 heldFreed = SweepIdleUmaRootPoolsToBudget(false, 0ull);
-    const auto during = a.GetStats().retiredBuffers;
-    prior = {};
-    const UINT64 idleFreed = SweepIdleUmaRootPoolsToBudget(false, 0ull);
-    const auto after = a.GetStats();
-    const bool retiredOk = oldBytes != 0ull && retained == 1 && during == 1 && heldFreed == 0ull &&
-        idleFreed == oldBytes && after.retiredBuffers == 0 && after.activeBuffers == 1;
-    writable = {};
-    a.Clear();
-
-    // Same ownership rule for ordinary active trimming. One retained handle
-    // survives the first sweep; with no owner the per-pool target may trim it.
-    if (!a.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_SRV, prior) || !prior.resource ||
-        !b.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_SRV, other) || !other.resource)
-        return kTestRcFail;
-    other = {};
-    b.Clear();
-    const UINT64 activeBytes = a.GetStats().activeBytes;
-    const UINT64 heldActiveFreed = SweepIdleUmaRootPoolsToBudget(true, bytes);
-    const bool activeRetained = heldActiveFreed == 0ull && a.GetStats().activeBuffers == 1;
-    prior = {};
-    const UINT64 idleActiveFreed = SweepIdleUmaRootPoolsToBudget(true, bytes);
-    const bool activeOk = activeBytes > bytes && activeRetained && idleActiveFreed == activeBytes &&
-        a.GetStats().activeBuffers == 0;
-    const bool ok = retiredOk && activeOk;
-    std::printf("%s: H10 retired=%llu/%llu/%llu freed=%llu/%llu expected=%llu "
-        "activeFreed=%llu/%llu expected=%llu\n", ok ? "PASS" : "FAIL", retained, during,
-        after.retiredBuffers, heldFreed, idleFreed, oldBytes, heldActiveFreed, idleActiveFreed, activeBytes);
-    return ok ? kTestRcPass : kTestRcFail;
-}
-
 int RunAliasBufferFootprint()
 {
     using Microsoft::WRL::ComPtr;
@@ -129,7 +69,7 @@ int RunAliasBufferFootprint()
     if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H11 needs a D3D12 device");
     auto registry = ScarlettResourceAddressRegistry::Create();
     if (!registry) return ReturnTestBlocked("H11 needs an address registry");
-    auto budget = std::make_shared<ScarlettVramBudget>();
+    auto budget = std::make_shared<PhysicalMemoryAccount>();
     const auto life = std::make_shared<int>(0);
     const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, logical, 1u, 1u, 1u,
         DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
@@ -147,7 +87,7 @@ int RunAliasBufferFootprint()
     if (!registry->ResolveAny(va, resolved) || !resolved.native || !resolved.exactBase)
         return kTestRcFail;
     const auto counts = [&]() {
-        return std::array<UINT64, 2>{pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).PoolBytes(
+        return std::array<UINT64, 2>{budget->Snapshot().PoolBytes(
             PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), budget->SnapshotLiveSubBreakdown().intL1AliasMgrBytes};
     };
     const auto nativeDesc = resolved.native->GetDesc();
@@ -181,11 +121,11 @@ int RunTwinAllocationOwner()
     if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
         !(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D))
         return ReturnTestBlocked("H12 needs a native RGB9E5 texture");
-    auto a = std::make_shared<ScarlettVramBudget>(), b = std::make_shared<ScarlettVramBudget>();
+    auto a = std::make_shared<PhysicalMemoryAccount>(), b = std::make_shared<PhysicalMemoryAccount>();
     struct RestorePrimary {
-        std::shared_ptr<ScarlettVramBudget> prior;
-        ~RestorePrimary() { ScarlettVramBudget::SetPrimaryInstance(prior); }
-    } restore{ScarlettVramBudget::GetPrimaryInstance()};
+        std::shared_ptr<PhysicalMemoryAccount> prior;
+        ~RestorePrimary() { PhysicalMemoryAccount::SetPrimaryAccount(prior); }
+    } restore{PhysicalMemoryAccount::GetPrimaryAccount()};
     auto& twins = srv_backing::CrossFormatAliasTwinRegistry::Instance();
     struct Entry {
         srv_backing::CrossFormatAliasTwinRegistry& twins;
@@ -196,8 +136,8 @@ int RunTwinAllocationOwner()
         DXGI_FORMAT_R32_UINT, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
     const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-    const auto create = [&](const std::shared_ptr<ScarlettVramBudget>& owner, Entry& e) {
-        ScarlettVramBudget::SetPrimaryInstance(owner);
+    const auto create = [&](const std::shared_ptr<PhysicalMemoryAccount>& owner, Entry& e) {
+        PhysicalMemoryAccount::SetPrimaryAccount(owner);
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &srcDesc,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&e.source)))) return false;
         D3D12_RESOURCE_DESC view{};
@@ -206,8 +146,8 @@ int RunTwinAllocationOwner()
     };
     if (!create(a, first) || !create(b, second)) return kTestRcFail;
     const auto counts = [&]() {
-        return std::array<UINT64, 2>{pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*a).PoolBytes(
-            PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*b).PoolBytes(
+        return std::array<UINT64, 2>{a->Snapshot().PoolBytes(
+            PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), b->Snapshot().PoolBytes(
             PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card)};
     };
     const auto expected = first.twin->GetDesc();
@@ -679,11 +619,9 @@ int RunRootPoolConcurrentRetirement()
     }
     start.store(true, std::memory_order_release);
     for (auto& thread : workers) thread.join();
-    const auto stats = pool.GetStats();
-    const bool ok = successes.load() >= 48u && invalid.load() == 0 && stats.evictions > 0;
-    std::printf("%s: ROOT-RETIRE concurrent lookup successes=%u invalid=%u evictions=%llu\n",
-                ok ? "PASS" : "FAIL", successes.load(), invalid.load(),
-                static_cast<unsigned long long>(stats.evictions));
+    const bool ok = successes.load() >= 48u && invalid.load() == 0;
+    std::printf("%s: ROOT-RETIRE concurrent lookup successes=%u invalid=%u\n",
+                ok ? "PASS" : "FAIL", successes.load(), invalid.load());
     return ok ? 0 : 1;
 }
 
@@ -1957,7 +1895,7 @@ int RunDescriptorAllocator500kWideZone()
 // Historical ID: Phase 30 Parts H (R17), I (R18/R19), N7b (R25), N7c (R25c), N7e (R25d), and N8 (R26).
 // UmaRootBufferPool backward MEM_MAPPED + RO-split walk, UAV-SRV disjoint suffix
 // real-GPU readback, dead unmapped gpuWritten eviction, 1 MiB centered runtime SRV
-// window, MEM_RESERVE/decommit gpuWritten survival across >10k useSeq, and warm pure-SRV floor.
+// window, and MEM_RESERVE/decommit gpuWritten survival across >10k useSeq.
 int RunRootPoolMemMappedSplitAndEviction()
 {
     using Microsoft::WRL::ComPtr;
@@ -2070,8 +2008,6 @@ int RunRootPoolMemMappedSplitAndEviction()
             r2 = {};
             r3 = {};
             r4 = {};
-            // Exercise SweepIdleUmaRootPoolsToBudget on a registered 1 MiB runtime pool cleanly.
-            (void)pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(true);
             if (!exactSpan || stats.misses != 1ull || stats.activeBuffers != 1ull || stats.boundsRecoveries != 0ull) {
                 std::printf("FAIL: PHASE30 Part H backward MEM_MAPPED/RO-split walk fragmented "
                     "(ok=%u%u%u%u same=%u rem3=0x%llX rem4=0x%llX misses=%llu active=%llu bounds=%llu)\n",
@@ -2243,14 +2179,13 @@ int RunRootPoolMemMappedSplitAndEviction()
             ResolvedRootGpuVa checkLive{};
             const bool liveOk = pool.Resolve(fx.device.Get(), reinterpret_cast<UINT64>(blkLive),
                 D3D12_ROOT_PARAMETER_TYPE_SRV, checkLive) && checkLive.resource.Get() == livePtr;
-            if (!liveOk || st.activeBuffers != 2ull || st.activeBytes > kPoolCap || st.evictions < 1ull) {
+            if (!liveOk || st.activeBuffers != 2ull || st.activeBytes > kPoolCap) {
                 std::printf("FAIL: PHASE30 Part N7b dead unmapped gpuWritten eviction failed "
-                    "(liveOk=%u active=%llu bytes=%llu cap=%llu evict=%llu)\n",
+                    "(liveOk=%u active=%llu bytes=%llu cap=%llu)\n",
                     liveOk ? 1u : 0u,
                     static_cast<unsigned long long>(st.activeBuffers),
                     static_cast<unsigned long long>(st.activeBytes),
-                    static_cast<unsigned long long>(kPoolCap),
-                    static_cast<unsigned long long>(st.evictions));
+                    static_cast<unsigned long long>(kPoolCap));
                 return 1;
             }
         }
@@ -2295,8 +2230,10 @@ int RunRootPoolMemMappedSplitAndEviction()
         {
             // Part N7e (R25d):
             // UmaRootBufferPool MUST NEVER evict live mapped or MEM_RESERVE/isDemandReserve
-            // gpuWritten entries (even after >10k useSeq advances and tight runtime budget
-            // sweeps) while still reclaiming genuinely MEM_FREE dead gpuWritten scratch.
+            // gpuWritten entries, even after >10k useSeq advances. There is no budget sweep:
+            // dead MEM_FREE reclamation happens only under pool-capacity pressure on insertion
+            // (covered in Part N7b), so this part verifies lookup survival of the live,
+            // demand-reserve, and decommitted entries only.
             using pc_compat::scarlett_compute::ResolvedRootGpuVa;
             using pc_compat::scarlett_compute::UmaRootBufferPool;
             constexpr SIZE_T kN7eAlloc2m = 2u * 1024u * 1024u;
@@ -2366,9 +2303,6 @@ int RunRootPoolMemMappedSplitAndEviction()
             VirtualFree(n7eFreed, 0, MEM_RELEASE);
             n7ePoolGuard.d = nullptr;
 
-            (void)pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(true, kN7eTile1m);
-            const auto rtStats = rtPool.GetStats();
-
             ResolvedRootGpuVa chkLive{}, chkDemand{}, chkDecommit{};
             const bool liveKept = rtPool.Resolve(fx.device.Get(), n7eVaLive,
                 D3D12_ROOT_PARAMETER_TYPE_SRV, chkLive) && chkLive.resource.Get() == liveResPtr;
@@ -2376,91 +2310,16 @@ int RunRootPoolMemMappedSplitAndEviction()
                 D3D12_ROOT_PARAMETER_TYPE_UAV, 4096ull, chkDemand) && chkDemand.resource.Get() == demandResPtr;
             const bool decommitKept = rtPool.ResolveWithBounds(nullptr, 0ull, fx.device.Get(), n7eVaDecommit,
                 D3D12_ROOT_PARAMETER_TYPE_UAV, 4096ull, chkDecommit) && chkDecommit.resource.Get() == decommitResPtr;
-            if (!liveKept || !demandKept || !decommitKept ||
-                rtStats.activeBuffers != 3ull || rtStats.evictions < 2ull) {
+            if (!liveKept || !demandKept || !decommitKept) {
                 std::printf("FAIL: PHASE30 Part N7e runtime gpuWritten survival failed "
-                    "(live=%u demand=%u decommit=%u active=%llu evict=%llu)\n",
-                    liveKept ? 1u : 0u, demandKept ? 1u : 0u, decommitKept ? 1u : 0u,
-                    static_cast<unsigned long long>(rtStats.activeBuffers),
-                    static_cast<unsigned long long>(rtStats.evictions));
+                    "(live=%u demand=%u decommit=%u)\n",
+                    liveKept ? 1u : 0u, demandKept ? 1u : 0u, decommitKept ? 1u : 0u);
                 return 1;
             }
         }
 
-        {
-            // Part N8 (R26):
-            // UmaRootBufferPool warm pure-SRV floor: when non-evictable gpuWritten
-            // entries exceed targetBytes, SweepIdleUmaRootPoolsToBudget(true, target)
-            // MUST preserve warm pure-SRV entries up to min(target, 48 MiB) instead of
-            // collapsing pure-SRVs to 0 MiB (~186/frame miss storm).
-            using pc_compat::scarlett_compute::ResolvedRootGpuVa;
-            using pc_compat::scarlett_compute::UmaRootBufferPool;
-            constexpr SIZE_T kN8Alloc2m = 2u * 1024u * 1024u;
-            constexpr UINT64 kN8Tile1m = 1ull * 1024ull * 1024ull;
-            const auto alignUp1mN8 = [](void* p) noexcept -> UINT64 {
-                const UINT64 v = reinterpret_cast<UINT64>(p);
-                return (v + (kN8Tile1m - 1ull)) & ~(kN8Tile1m - 1ull);
-            };
-            void* n8Uav0 = VirtualAlloc(nullptr, kN8Alloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            void* n8Uav1 = VirtualAlloc(nullptr, kN8Alloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            void* n8Uav2 = VirtualAlloc(nullptr, kN8Alloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            void* n8Srv0 = VirtualAlloc(nullptr, kN8Alloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            void* n8Srv1 = VirtualAlloc(nullptr, kN8Alloc2m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            struct N8PoolGuard {
-                void* a; void* b; void* c; void* d; void* e;
-                ~N8PoolGuard() {
-                    if (a) VirtualFree(a, 0, MEM_RELEASE);
-                    if (b) VirtualFree(b, 0, MEM_RELEASE);
-                    if (c) VirtualFree(c, 0, MEM_RELEASE);
-                    if (d) VirtualFree(d, 0, MEM_RELEASE);
-                    if (e) VirtualFree(e, 0, MEM_RELEASE);
-                }
-            } n8Guard{n8Uav0, n8Uav1, n8Uav2, n8Srv0, n8Srv1};
-            if (!n8Uav0 || !n8Uav1 || !n8Uav2 || !n8Srv0 || !n8Srv1) return 2;
 
-            const UINT64 n8VaUav0 = alignUp1mN8(n8Uav0);
-            const UINT64 n8VaUav1 = alignUp1mN8(n8Uav1);
-            const UINT64 n8VaUav2 = alignUp1mN8(n8Uav2);
-            const UINT64 n8VaSrv0 = alignUp1mN8(n8Srv0);
-            const UINT64 n8VaSrv1 = alignUp1mN8(n8Srv1);
-
-            UmaRootBufferPool n8Pool(kN8Tile1m, 64ull * 1024ull * 1024ull);
-            ID3D12Resource* n8Srv1Ptr = nullptr;
-            {
-                ResolvedRootGpuVa o0{}, o1{}, o2{}, s0{}, s1{};
-                const bool okN8 =
-                    n8Pool.Resolve(fx.device.Get(), n8VaUav0, D3D12_ROOT_PARAMETER_TYPE_UAV, o0) && o0.resource &&
-                    n8Pool.Resolve(fx.device.Get(), n8VaUav1, D3D12_ROOT_PARAMETER_TYPE_UAV, o1) && o1.resource &&
-                    n8Pool.Resolve(fx.device.Get(), n8VaUav2, D3D12_ROOT_PARAMETER_TYPE_UAV, o2) && o2.resource &&
-                    n8Pool.Resolve(fx.device.Get(), n8VaSrv0, D3D12_ROOT_PARAMETER_TYPE_SRV, s0) && s0.resource &&
-                    n8Pool.Resolve(fx.device.Get(), n8VaSrv1, D3D12_ROOT_PARAMETER_TYPE_SRV, s1) && s1.resource;
-                if (!okN8 || n8Pool.GetStats().activeBuffers != 5ull) {
-                    std::printf("FAIL: PHASE30 Part N8 initial resolves failed (ok=%u active=%llu)\n",
-                        okN8 ? 1u : 0u, static_cast<unsigned long long>(n8Pool.GetStats().activeBuffers));
-                    return 1;
-                }
-                n8Srv1Ptr = s1.resource.Get();
-            }
-            // Sweep with target = 2 MiB: 3x ~1.06 MiB gpuWritten (~3.19 MiB) > 2 MiB, while
-            // 2x ~1.06 MiB pure-SRVs (~2.13 MiB) > minWarmPureSrvBytes (2 MiB). Exactly 1
-            // older pure-SRV (n8Srv0) evicts; n8Srv1 MUST survive warm (never collapsed to 0!).
-            (void)pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(true, 2ull * kN8Tile1m);
-            const auto n8St = n8Pool.GetStats();
-            ResolvedRootGpuVa chkSrv1{};
-            const bool srv1Preserved =
-                n8Pool.Resolve(fx.device.Get(), n8VaSrv1, D3D12_ROOT_PARAMETER_TYPE_SRV, chkSrv1) &&
-                chkSrv1.resource.Get() == n8Srv1Ptr;
-            if (!srv1Preserved || n8St.activeBuffers != 4ull || n8St.evictions != 1ull) {
-                std::printf("FAIL: PHASE30 Part N8 warm pure-SRV floor failed "
-                    "(srv1Preserved=%u active=%llu evict=%llu)\n",
-                    srv1Preserved ? 1u : 0u,
-                    static_cast<unsigned long long>(n8St.activeBuffers),
-                    static_cast<unsigned long long>(n8St.evictions));
-                return 1;
-            }
-        }
-
-    std::puts("PASS: UmaRootBufferPool MEM_MAPPED walk, UAV-SRV suffix GPU readback, dead-unmapped eviction, 1MiB centered window, MEM_RESERVE survival, and warm pure-SRV floor verified");
+    std::puts("PASS: UmaRootBufferPool MEM_MAPPED walk, UAV-SRV suffix GPU readback, dead-unmapped eviction, 1MiB centered window, and MEM_RESERVE survival verified");
     return kTestRcPass;
 }
 
@@ -2475,10 +2334,6 @@ void RegisterRootBindingAndDescriptorsCases(std::vector<pc_compat::test_runner::
         "h08-native-alias-charge", "memory", "alias,retirement", kDepGpu, false, false, false,
         "Native alias retains exactly one allocation charge from creation to final COM release",
         &RunAliasNativeCharge));
-    cases.push_back(MakeCaseSpec(
-        "h10-cross-pool-idle-sweep", "memory", "root,retirement", kDepGpu, false, false, false,
-        "Clearing a second registered pool cannot mask retained or subsequently idle work",
-        &RunCrossPoolIdleSweep));
     cases.push_back(MakeCaseSpec(
         "h11-alias-buffer-footprint", "memory", "alias,allocation", kDepGpu, false, false, false,
         "Small committed UAV backing and shadow charge native allocation without widening the guest span",
@@ -2521,7 +2376,7 @@ void RegisterRootBindingAndDescriptorsCases(std::vector<pc_compat::test_runner::
         []() { return RunMultiWriterBufferAliases(); }));
     cases.push_back(MakeCaseSpec(
         "root-pool-mem-mapped-split-and-eviction", "descriptors", "root,uma", kDepGpu, true, true, false,
-        "UmaRootBufferPool MEM_MAPPED walk, UAV-SRV suffix GPU readback, eviction, centered window, and warm pure-SRV floor",
+        "UmaRootBufferPool MEM_MAPPED walk, UAV-SRV suffix GPU readback, eviction, centered window, and MEM_RESERVE survival",
         []() { return RunRootPoolMemMappedSplitAndEviction(); }));
 }
 

@@ -42,8 +42,8 @@ namespace page_dir_detail {
 inline void AdoptDirectoryGpuBacking(Microsoft::WRL::ComPtr<ID3D12Resource>& slot,
     Microsoft::WRL::ComPtr<ID3D12Resource>&& created, UINT64 allocationBytes) noexcept
 {
-    pool_core::AttachVramBudgetTag(created.Get(), allocationBytes, pool_core::PoolBudgetKind::Internal,
-        ScarlettVramBudget::StagingSub::Other, ScarlettVramBudget::InternalL1Sub::PageDir);
+    pool_core::AttachPhysicalAccountTag(created.Get(), allocationBytes, pool_core::PoolBudgetKind::Internal,
+        PhysicalMemoryAccount::StagingSub::Other, PhysicalMemoryAccount::InternalL1Sub::PageDir);
     slot = std::move(created);
 }
 
@@ -934,7 +934,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 32ull * 1024ull * 1024ull,
                 8ull * 1024ull * 1024ull,
                 64ull * 1024ull,
-                4u,
                 pool_core::PoolBudgetKind::Staging,
             },
         }};
@@ -949,7 +948,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 8ull * 1024ull * 1024ull,
                 8ull * 1024ull * 1024ull,
                 64ull * 1024ull,
-                4u,
                 pool_core::PoolBudgetKind::Staging,
             },
         }};

@@ -63,7 +63,7 @@ public:
         // TryAcquirePlacement returns false so each resource uses its own memory.
         bool allowShare = true;
         // Optional callback invoked for each newly created ID3D12Heap (e.g. to
-        // tag PhysicalMemoryPool::AliasPool via ScarlettVramBudget::TagWholeHeap).
+        // tag PhysicalMemoryPool::AliasPool via PhysicalMemoryAccount::TagWholeHeap).
         HRESULT (*onHeapCreated)(void* ctx, ID3D12Heap* heap) noexcept = nullptr;
         void* ctx = nullptr;
     };

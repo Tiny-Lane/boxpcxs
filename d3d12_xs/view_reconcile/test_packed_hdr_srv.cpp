@@ -105,7 +105,7 @@ void CheckStandInResource(
     CHECK(output.Shader4ComponentMapping == D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(5, 1, 5, 0));
 
     CHECK(ReconcileDesktopSrvDesc(device, source.Get(), nullptr, output, kRgb9e5, &diag));
-    CHECK(diag.synthesizedNullDesc && output.Format == expectedFormat);
+    CHECK(output.Format == expectedFormat);
     CHECK(output.Shader4ComponentMapping == D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 1, 2, 5));
 
     // Reject RGB9E5 stand-in when the title resource itself was not RGB9E5.
@@ -220,19 +220,6 @@ void CheckStandIn(ID3D12Device& device)
     badE5Uav.Texture2DArray.ArraySize = 2u;
     CHECK(ReconcileDesktopUavDesc(device, r32Tex.Get(), &badE5Uav, desktopUav, kUint, &diag));
     CHECK(diag.unsupportedOnDevice && desktopUav.Format == kRgb9e5);
-
-    // Verify forbidden raw bit-copy matrix blocking R9G9B9E5/R32_* <-> float stand-ins.
-    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kUint, kR11G11B10));
-    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kR11G11B10, kUint));
-    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(DXGI_FORMAT_R32_TYPELESS, kR11G11B10));
-    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kRgb9e5, kR11G11B10));
-    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kUint, kFloat));
-    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kRgb9e5, kFloat));
-    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kUint, kFloatTypeless));
-    CHECK(!view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kUint, kRgb9e5));
-    CHECK(!view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kRgb9e5, kUint));
-    CHECK(!view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kR11G11B10, kR11G11B10));
-    CHECK(!view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kFloat, kFloat));
 
     // Verify MapRgb9e5StandInComponents forces alpha=1 on every lane reading memory component 3.
     CHECK(view_reconcile_detail::MapRgb9e5StandInComponents(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) ==
@@ -372,7 +359,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
         D3D12_SHADER_RESOURCE_VIEW_DESC output{};
         ScarlettViewReconcileResult diag{};
         CHECK(ReconcileDesktopSrvDesc(device, res.Get(), &input, output, v.origFmt, &diag, false));
-        CHECK(diag.usesDirectCrossFormatCast && !diag.requiresCrossFormatSrvBacking && !diag.unsupportedOnDevice);
+        CHECK(!diag.requiresCrossFormatSrvBacking && !diag.unsupportedOnDevice);
         CHECK(output.Format == v.viewFmt);
 
         // Resolve helper returns source directly with zero twin allocation.
@@ -442,7 +429,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
     D3D12_SHADER_RESOURCE_VIEW_DESC placedOut{};
     ScarlettViewReconcileResult placedDiag{};
     CHECK(ReconcileDesktopSrvDesc(device, placedRes.Get(), &placedIn, placedOut, kUint, &placedDiag, false));
-    CHECK(placedDiag.usesDirectCrossFormatCast && !placedDiag.requiresCrossFormatSrvBacking);
+    CHECK(!placedDiag.requiresCrossFormatSrvBacking);
     device.CreateShaderResourceView(placedRes.Get(), &placedOut, cpuAt(2u));
     keptResources.push_back(std::move(placedRes));
 
@@ -479,7 +466,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
             D3D12_SHADER_RESOURCE_VIEW_DESC u32Out{};
             ScarlettViewReconcileResult u32Diag{};
             CHECK(ReconcileDesktopSrvDesc(device, srvRes.Get(), &u32View, u32Out, kRgb9e5, &u32Diag, false));
-            CHECK(u32Diag.usesDirectCrossFormatCast && !u32Diag.unsupportedOnDevice);
+            CHECK(!u32Diag.unsupportedOnDevice);
             device.CreateShaderResourceView(srvRes.Get(), &u32Out, cpuAt(3u));
             keptResources.push_back(std::move(srvRes));
         }
@@ -544,7 +531,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
             D3D12_SHADER_RESOURCE_VIEW_DESC e5Out{};
             ScarlettViewReconcileResult e5Diag{};
             CHECK(ReconcileDesktopSrvDesc(device, volRes.Get(), &e5Srv, e5Out, kUint, &e5Diag, false));
-            CHECK(e5Diag.usesDirectCrossFormatCast && !e5Diag.requiresCrossFormatSrvBacking && !e5Diag.unsupportedOnDevice);
+            CHECK(!e5Diag.requiresCrossFormatSrvBacking && !e5Diag.unsupportedOnDevice);
             device.CreateShaderResourceView(volRes.Get(), &e5Out, cpuAt(4u + slotIdx));
 
             D3D12_RESOURCE_BARRIER b{};
@@ -644,7 +631,7 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
     ScarlettViewReconcileResult lazyDiag{};
     CHECK(ReconcileDesktopSrvDesc(device, lazyProxyRes.Get(), &lazyView, lazyOut, DXGI_FORMAT_UNKNOWN, &lazyDiag, false));
     CHECK(!lazyProxy->IsMaterialized());
-    CHECK(lazyDiag.usesDirectCrossFormatCast && !lazyDiag.requiresCrossFormatSrvBacking && !lazyDiag.unsupportedOnDevice);
+    CHECK(!lazyDiag.requiresCrossFormatSrvBacking && !lazyDiag.unsupportedOnDevice);
     CHECK(!lazyCtx.materialized);
     CHECK(ScarlettResource::Unwrap(lazyProxyRes.Get()) != nullptr);
     CHECK(lazyCtx.materialized && lazyProxy->IsMaterialized() && lazyProxy->IsPackedHdrCastable());
@@ -800,11 +787,9 @@ void CheckGpuLightingView(ID3D12Device& device, ID3D12InfoQueue* iq, HMODULE d3d
                     actual[1] = D3D12_RESOURCE_STATE_COMMON;
                     const auto full = std::span<const D3D12_RESOURCE_STATES>(actual);
                     constexpr auto unknown = static_cast<D3D12_RESOURCE_STATES>(UINT_MAX);
-                    const auto unsupported = registry.GetStats().skippedUnsupported;
                     CHECK(sync({unknown, {}}) == 0u && sync({unknown, full.first(slices - 1u)}) == 0u);
                     actual.back() = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE; // illegal on this compute list
                     CHECK(sync({unknown, full}) == 0u);
-                    CHECK(registry.GetStats().skippedUnsupported == unsupported + 3u);
                     actual.back() = uavState;
                     CHECK(sync({unknown, full}) == 1u && sync({unknown, full}) == 0u);
                     // A guessed ALL_SUBRESOURCES barrier or failed restoration is a debug error.
@@ -970,12 +955,10 @@ void CheckProxyBackingAndLazyMap(ID3D12Device& device)
     ComPtr<ID3D12Resource> lazyUp;
     CHECK(SUCCEEDED(ScarlettResource::CreateLazy(
         upSpec, 0ull, 4096ull, false, IID_PPV_ARGS(lazyUp.GetAddressOf()))));
-    const UINT64 allocsBefore = ScarlettResource::SnapshotStats().lazyBackingAllocs;
     void* upPtr = nullptr;
     CHECK(SUCCEEDED(lazyUp->Map(0u, nullptr, &upPtr)) && upPtr != nullptr);
     auto* upProxy = ScarlettResource::TryFromResource(lazyUp.Get());
     CHECK(upProxy && upProxy->IsMaterialized());
-    CHECK(ScarlettResource::SnapshotStats().lazyBackingAllocs == allocsBefore);
     lazyUp->Unmap(0u, nullptr);
 }
 

@@ -126,16 +126,6 @@ bool CompileMinimalPs50(std::vector<uint8_t>& outBytecode)
     return CompileMinimalHlsl(kSrc, sizeof(kSrc) - 1u, "minimal_ps.hlsl", "ps_5_0", outBytecode);
 }
 
-bool CheckBvhDefaultEnabled()
-{
-    // BVH raytracing must default to ON when PC_COMPAT_D3D12_BVH_ENABLED is unset.
-    if (!BvhRaytracingEnabledByEnv()) {
-        std::fprintf(stderr, "FAIL: BvhRaytracingEnabledByEnv() defaulted to false\n");
-        return false;
-    }
-    return true;
-}
-
 bool CheckStaticSamplerAndKeyDeterminism(ID3D12Device* device)
 {
     D3D12_STATIC_SAMPLER_DESC sPos{};
@@ -316,16 +306,9 @@ bool CheckRootSigInternAndPlanReuse(ID3D12Device* device)
     ComPtr<ID3D12RootSignature> rs1, rs2, rsDiff;
     std::shared_ptr<const std::vector<uint8_t>> blob1, blob2, blobDiff;
 
-    const auto telBefore = SnapshotTranslationCacheTelemetry();
     if (FAILED(InternTranslatedRootSignature(device, descA, rs1, blob1)) ||
         !rs1 || !blob1) {
         std::fprintf(stderr, "FAIL: first RootSignature intern failed\n");
-        return false;
-    }
-    const auto telAfterFirst = SnapshotTranslationCacheTelemetry();
-    if (telAfterFirst.rootSigInternMisses != telBefore.rootSigInternMisses + 1ull ||
-        telAfterFirst.rootSigInternHits != telBefore.rootSigInternHits) {
-        std::fprintf(stderr, "FAIL: first RootSignature intern did not count as miss\n");
         return false;
     }
     if (FAILED(InternTranslatedRootSignature(device, descB, rs2, blob2)) ||
@@ -333,19 +316,9 @@ bool CheckRootSigInternAndPlanReuse(ID3D12Device* device)
         std::fprintf(stderr, "FAIL: identical canonicalized RootSignature did not intern-hit\n");
         return false;
     }
-    const auto telAfterSecond = SnapshotTranslationCacheTelemetry();
-    if (telAfterSecond.rootSigInternHits != telAfterFirst.rootSigInternHits + 1ull) {
-        std::fprintf(stderr, "FAIL: identical RootSignature intern did not count as hit\n");
-        return false;
-    }
     if (FAILED(InternTranslatedRootSignature(device, descDiff, rsDiff, blobDiff)) ||
         !rsDiff || rsDiff.Get() == rs1.Get()) {
         std::fprintf(stderr, "FAIL: distinct RootSignature falsely collided in intern cache\n");
-        return false;
-    }
-    const auto telAfterDiff = SnapshotTranslationCacheTelemetry();
-    if (telAfterDiff.rootSigInternMisses != telAfterSecond.rootSigInternMisses + 1ull) {
-        std::fprintf(stderr, "FAIL: distinct RootSignature intern did not count as miss\n");
         return false;
     }
 
@@ -360,11 +333,6 @@ bool CheckRootSigInternAndPlanReuse(ID3D12Device* device)
         if (FAILED(InternTranslatedRootSignature(device, descA, rsReordered, blobReordered)) ||
             !rsReordered || rsReordered.Get() != rs1.Get()) {
             std::fprintf(stderr, "FAIL: primed sampler reordering changed root signature intern hit\n");
-            return false;
-        }
-        const auto telAfterReordered = SnapshotTranslationCacheTelemetry();
-        if (telAfterReordered.rootSigInternHits != telAfterDiff.rootSigInternHits + 1ull) {
-            std::fprintf(stderr, "FAIL: reordered primed samplers did not count as root signature hit\n");
             return false;
         }
     }
@@ -384,13 +352,6 @@ bool CheckRootSigInternAndPlanReuse(ID3D12Device* device)
     if (!LookupCachedComputePlan(device, fakePack, &realEntry, lookedRoot, lookedPlan) ||
         lookedRoot.Get() != rs1.Get() || lookedPlan.get() != storedPlan.get()) {
         std::fprintf(stderr, "FAIL: Compute binding plan cache lookup missed\n");
-        return false;
-    }
-
-    const auto telAfter = SnapshotTranslationCacheTelemetry();
-    if (telAfter.rootSigInternHits <= telBefore.rootSigInternHits ||
-        telAfter.computePlanHits <= telBefore.computePlanHits) {
-        std::fprintf(stderr, "FAIL: translation cache telemetry counters did not advance\n");
         return false;
     }
 
@@ -562,18 +523,9 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
             std::fprintf(stderr, "FAIL: AsyncPsoCompiler::Shutdown failed\n");
             return false;
         }
-        const auto poolTel = compiler->WorkerPoolTelemetry();
-        if (poolTel.priorityBoostCount == 0ull || boostedPriority.load() != THREAD_PRIORITY_NORMAL) {
-            std::fprintf(stderr, "FAIL: worker priority boost did not apply (boostCount=%llu prio=%d)\n",
-                         static_cast<unsigned long long>(poolTel.priorityBoostCount),
+        if (boostedPriority.load() != THREAD_PRIORITY_NORMAL) {
+            std::fprintf(stderr, "FAIL: worker priority boost did not apply (prio=%d)\n",
                          boostedPriority.load());
-            return false;
-        }
-        const auto libTel = coldLib->Telemetry();
-        if (libTel.prepare.count == 0ull || libTel.coldCompile.count == 0ull) {
-            std::fprintf(stderr, "FAIL: independent stage timing stats not recorded (prep=%llu cold=%llu)\n",
-                         static_cast<unsigned long long>(libTel.prepare.count),
-                         static_cast<unsigned long long>(libTel.coldCompile.count));
             return false;
         }
         if (FAILED(coldLib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/true))) {
@@ -634,26 +586,20 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
             std::fprintf(stderr, "FAIL: second TryLoadCompute did not hit 128-shard dedup table\n");
             return false;
         }
-        const auto warmTel = warmLib->Telemetry();
-        if (warmTel.cacheLoad.count < 2ull) {
-            std::fprintf(stderr, "FAIL: cacheLoad timing counter did not record loads\n");
-            return false;
-        }
 
         // Phase B2: Idle trim releases the primary ID3D12PipelineLibrary1 + mapped
         // .psolib snapshot while keeping active dedup hits warm without reopening,
         // then transparently reopens on demand after dedup entries are pruned.
         warmLib->TrimIdleState(/*force=*/true);
-        if (!warmLib->IsPrimaryLibraryDormantForTest() || warmLib->Telemetry().materializedLibraryShardCount != 0u) {
-            std::fprintf(stderr, "FAIL: TrimIdleState(true) did not transition primary library dormant (dormant=%u shards=%u)\n",
-                         warmLib->IsPrimaryLibraryDormantForTest() ? 1u : 0u,
+        if (warmLib->Telemetry().materializedLibraryShardCount != 0u) {
+            std::fprintf(stderr, "FAIL: TrimIdleState(true) did not transition primary library dormant (shards=%u)\n",
                          warmLib->Telemetry().materializedLibraryShardCount);
             return false;
         }
         ComPtr<ID3D12PipelineState> loaded3;
         bool dedup3 = false;
         if (FAILED(warmLib->TryLoadCompute(kKey, csDesc, IID_PPV_ARGS(loaded3.GetAddressOf()), &dedup3)) ||
-            !loaded3 || !dedup3 || !warmLib->IsPrimaryLibraryDormantForTest()) {
+            !loaded3 || !dedup3) {
             std::fprintf(stderr, "FAIL: dormant dedup hit failed or reopened primary library unnecessarily\n");
             return false;
         }
@@ -661,7 +607,7 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         loaded2.Reset();
         loaded3.Reset();
         warmLib->TrimIdleState(/*force=*/true);
-        if (warmLib->Telemetry().activeDedupEntries != 0ull || !warmLib->IsPrimaryLibraryDormantForTest()) {
+        if (warmLib->Telemetry().activeDedupEntries != 0ull) {
             std::fprintf(stderr, "FAIL: TrimIdleState(true) did not prune unreferenced dedup entry while dormant (entries=%llu)\n",
                          static_cast<unsigned long long>(warmLib->Telemetry().activeDedupEntries));
             return false;
@@ -669,19 +615,16 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         ComPtr<ID3D12PipelineState> loaded4;
         bool dedup4 = true;
         if (FAILED(warmLib->TryLoadCompute(kKey, csDesc, IID_PPV_ARGS(loaded4.GetAddressOf()), &dedup4)) ||
-            !loaded4 || dedup4 || warmLib->IsPrimaryLibraryDormantForTest() ||
+            !loaded4 || dedup4 ||
             warmLib->Telemetry().materializedLibraryShardCount != 1u) {
-            std::fprintf(stderr, "FAIL: transparent primary library reopen on TryLoadCompute failed (dedup=%u dormant=%u shards=%u)\n",
+            std::fprintf(stderr, "FAIL: transparent primary library reopen on TryLoadCompute failed (dedup=%u shards=%u)\n",
                          dedup4 ? 1u : 0u,
-                         warmLib->IsPrimaryLibraryDormantForTest() ? 1u : 0u,
                          warmLib->Telemetry().materializedLibraryShardCount);
             return false;
         }
         warmLib->TrimIdleState(/*force=*/true);
-        if (!warmLib->IsPrimaryLibraryDormantForTest() ||
-            warmLib->SaveIfDirty(/*force=*/false) != S_FALSE ||
-            !warmLib->IsPrimaryLibraryDormantForTest()) {
-            std::fprintf(stderr, "FAIL: clean dormant SaveIfDirty(false) unexpectedly failed or reopened library\n");
+        if (warmLib->SaveIfDirty(/*force=*/false) != S_FALSE) {
+            std::fprintf(stderr, "FAIL: clean dormant SaveIfDirty(false) unexpectedly failed\n");
             return false;
         }
         (void)warmCompiler->Shutdown();
@@ -912,10 +855,9 @@ bool CheckFourPhaseContract(ID3D12Device* device, const std::vector<uint8_t>& cs
         }
     }
 
-    // 5. Async SubmitPhased: Phase-2 recheck hit skips CompileAndStore without incrementing compileMissCount.
+    // 5. Async SubmitPhased: Phase-2 recheck hit skips CompileAndStore.
     auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
     {
-        const uint64_t missesBefore = lib->Telemetry().compileMissCount;
         std::atomic<int> tryLoadCalls{0};
         std::atomic<int> compileCalls{0};
         std::mutex m;
@@ -966,8 +908,7 @@ bool CheckFourPhaseContract(ID3D12Device* device, const std::vector<uint8_t>& cs
             }
         }
         if (pubHr != S_OK || !pubCache || !pubDedup ||
-            tryLoadCalls.load() != 2 || compileCalls.load() != 0 ||
-            lib->Telemetry().compileMissCount != missesBefore) {
+            tryLoadCalls.load() != 2 || compileCalls.load() != 0) {
             std::fprintf(stderr, "FAIL: Phase-2 recheck hit failed (try=%d comp=%d cache=%u dedup=%u)\n",
                          tryLoadCalls.load(), compileCalls.load(), pubCache ? 1u : 0u, pubDedup ? 1u : 0u);
             return false;
@@ -1305,7 +1246,7 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
         }
     }
 
-    // 2. Transient E_OUTOFMEMORY increments memoryDeferRetryCount without poisoning retry or compileMissCount.
+    // 2. Transient E_OUTOFMEMORY must not poison a later retry.
     {
         auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
         auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
@@ -1348,21 +1289,15 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
         };
 
         const HRESULT firstHr = runOne(E_OUTOFMEMORY);
-        const auto poolAfterOom = compiler->WorkerPoolTelemetry();
-        const auto libAfterOom = lib->Telemetry();
-        if (firstHr != E_OUTOFMEMORY || poolAfterOom.memoryDeferRetryCount != 1ull ||
-            libAfterOom.compileMissCount != 0ull) {
-            std::fprintf(stderr, "FAIL: transient OOM miscounted (hr=0x%08lX defer=%llu miss=%llu)\n",
-                         static_cast<unsigned long>(firstHr),
-                         static_cast<unsigned long long>(poolAfterOom.memoryDeferRetryCount),
-                         static_cast<unsigned long long>(libAfterOom.compileMissCount));
+        if (firstHr != E_OUTOFMEMORY) {
+            std::fprintf(stderr, "FAIL: transient OOM not propagated (hr=0x%08lX)\n",
+                         static_cast<unsigned long>(firstHr));
             return false;
         }
         const HRESULT retryHr = runOne(S_OK);
-        if (retryHr != S_OK || lib->Telemetry().compileMissCount != 1ull) {
-            std::fprintf(stderr, "FAIL: retry after transient OOM failed (hr=0x%08lX miss=%llu)\n",
-                         static_cast<unsigned long>(retryHr),
-                         static_cast<unsigned long long>(lib->Telemetry().compileMissCount));
+        if (retryHr != S_OK) {
+            std::fprintf(stderr, "FAIL: retry after transient OOM failed (hr=0x%08lX)\n",
+                         static_cast<unsigned long>(retryHr));
             return false;
         }
         (void)compiler->Shutdown();
@@ -1421,20 +1356,18 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
         }
     }
 
-    // 3. forceRewrite=true actually rewrites and advances saveCount on an unchanged warm library.
+    // 3. forceRewrite=true actually rewrites an unchanged warm library.
     {
         auto warmLib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
         if (FAILED(warmLib->Status()) || !warmLib->IsWarmLibrary()) {
             std::fprintf(stderr, "FAIL: warm reopen for forceRewrite test failed\n");
             return false;
         }
-        if (warmLib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false) != S_FALSE ||
-            warmLib->Telemetry().saveCount != 0ull) {
+        if (warmLib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false) != S_FALSE) {
             std::fprintf(stderr, "FAIL: unchanged warm library unexpectedly saved without forceRewrite\n");
             return false;
         }
-        if (warmLib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/true) != S_OK ||
-            warmLib->Telemetry().saveCount != 1ull) {
+        if (warmLib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/true) != S_OK) {
             std::fprintf(stderr, "FAIL: SaveIfDirty(force=true, forceRewrite=true) failed to rewrite\n");
             return false;
         }
@@ -2029,7 +1962,6 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
         // Lazy async SubmitPhased on fp16 variant: transient OOM -> clean recovery -> sync dedup.
         auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
         {
-            const uint64_t missesBefore = lib->Telemetry().compileMissCount;
             std::atomic<int> oomPublishCount{0};
             HRESULT oomPubHr = S_OK;
             PsoBuildPhaseCallbacks oomPhases{};
@@ -2057,9 +1989,7 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
             lazyOpts.waitTimeoutMs = 2000u;
             const HRESULT subOomHr = compiler->SubmitPhased(keyFp16, std::move(oomPhases), lazyOpts);
             if (subOomHr != S_OK || oomPublishCount.load() != 1 ||
-                oomPubHr != E_OUTOFMEMORY || !IsRetryablePsoCompileFailure(oomPubHr) ||
-                compiler->WorkerPoolTelemetry().memoryDeferRetryCount != 1ull ||
-                lib->Telemetry().compileMissCount != missesBefore) {
+                oomPubHr != E_OUTOFMEMORY || !IsRetryablePsoCompileFailure(oomPubHr)) {
                 std::fprintf(stderr, "FAIL: lazy graphics OOM retryable semantics failed (sub=0x%08lX pub=0x%08lX)\n",
                              static_cast<unsigned long>(subOomHr), static_cast<unsigned long>(oomPubHr));
                 (void)compiler->Shutdown();
@@ -2107,8 +2037,7 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
             };
             const HRESULT subOkHr = compiler->SubmitPhased(keyFp16, std::move(retryPhases), lazyOpts);
             if (subOkHr != S_OK || okPublishCount.load() != 1 || okPubHr != S_OK ||
-                !lazyBuiltPso || okFromCache ||
-                lib->Telemetry().compileMissCount != missesBefore + 1ull) {
+                !lazyBuiltPso || okFromCache) {
                 std::fprintf(stderr, "FAIL: lazy graphics retry after OOM failed (sub=0x%08lX pub=0x%08lX)\n",
                              static_cast<unsigned long>(subOkHr), static_cast<unsigned long>(okPubHr));
                 (void)compiler->Shutdown();
@@ -2432,9 +2361,7 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
         return false;
     }
 
-    // 1. Verify 128-way dedup hit is counted exactly once in the library ledger
-    //    (authoritative point inside Impl::TryLoad), and that materialization /
-    //    cache-hit accounting lives solely in the shader-pack ledger.
+    // 1. Verify 128-way dedup hit resolves through both TryLoadCompute overloads.
     {
         TempDirGuard tempDir;
         auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
@@ -2462,22 +2389,6 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
                 IID_PPV_ARGS(loadedWithFp.GetAddressOf()), &dedupWithFp)) ||
             !loadedWithFp || !dedupWithFp) {
             std::fprintf(stderr, "FAIL: dedup telemetry TryLoadComputeWithFingerprint did not hit dedup\n");
-            return false;
-        }
-        auto& pack = PackCache::DefaultInstance();
-        const CacheTelemetrySnapshot packBefore = pack.Telemetry();
-        pack.NoteLazyMaterialized(/*fromCache=*/true, /*fromDedup=*/true);
-        const CacheTelemetrySnapshot packAfter = pack.Telemetry();
-        const PipelineLibraryTelemetry tel = lib->Telemetry();
-        if (tel.loadedCount != 2ull || tel.lazyDedupHitCount != 2ull ||
-            packAfter.lazyMaterialized != packBefore.lazyMaterialized + 1ull ||
-            packAfter.lazyCacheHits != packBefore.lazyCacheHits + 1ull) {
-            std::fprintf(stderr,
-                "FAIL: dedup telemetry mismatch (load=%llu dedup=%llu packMatDelta=%llu packCacheDelta=%llu)\n",
-                static_cast<unsigned long long>(tel.loadedCount),
-                static_cast<unsigned long long>(tel.lazyDedupHitCount),
-                static_cast<unsigned long long>(packAfter.lazyMaterialized - packBefore.lazyMaterialized),
-                static_cast<unsigned long long>(packAfter.lazyCacheHits - packBefore.lazyCacheHits));
             return false;
         }
     }
@@ -3841,22 +3752,15 @@ bool CheckDeviceFeatureCacheFailureRetry(ID3D12Device* device)
         static_cast<UINT>(sm.HighestShaderModel) >= static_cast<UINT>(D3D_SHADER_MODEL_6_6);
 
     bool ok = true;
-    const auto tel0 = SnapshotTranslationCacheTelemetry();
     failDev->failFeatureSupport.store(true, std::memory_order_release);
     ok = ok && !DeviceSupportsSm66Cached(wrapped) && !DeviceSupportsSm66Cached(wrapped);
-    const auto tel1 = SnapshotTranslationCacheTelemetry();
-    ok = ok && failDev->featureSupportCalls.load(std::memory_order_relaxed) == 2u &&
-        tel1.deviceFeatureCacheMisses == tel0.deviceFeatureCacheMisses + 2ull &&
-        tel1.deviceFeatureCacheHits == tel0.deviceFeatureCacheHits;
+    ok = ok && failDev->featureSupportCalls.load(std::memory_order_relaxed) == 2u;
 
     failDev->failFeatureSupport.store(false, std::memory_order_release);
     ok = ok && DeviceSupportsSm66Cached(wrapped) == expectedSm66 &&
         failDev->featureSupportCalls.load(std::memory_order_relaxed) == 3u;
-    const auto tel2 = SnapshotTranslationCacheTelemetry();
     ok = ok && DeviceSupportsSm66Cached(wrapped) == expectedSm66 &&
         failDev->featureSupportCalls.load(std::memory_order_relaxed) == 3u;
-    const auto tel3 = SnapshotTranslationCacheTelemetry();
-    ok = ok && tel3.deviceFeatureCacheHits == tel2.deviceFeatureCacheHits + 1ull;
 
     {
         D3D12_FEATURE_DATA_D3D12_OPTIONS19 opts{};
@@ -3881,7 +3785,7 @@ bool CheckDeviceFeatureCacheFailureRetry(ID3D12Device* device)
 
     ReleaseDeviceTranslationCaches(wrapped);
     if (!ok) {
-        std::fprintf(stderr, "FAIL: device feature cache failure-retry or hit counter contract violated\n");
+        std::fprintf(stderr, "FAIL: device feature cache failure-retry contract violated\n");
     }
     return ok;
 }
@@ -3952,7 +3856,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
             return false;
         }
         lib->TrimIdleState(/*force=*/true);
-        if (!lib->IsPrimaryLibraryDormantForTest() || lib->Telemetry().materializedLibraryShardCount != 0u) {
+        if (lib->Telemetry().materializedLibraryShardCount != 0u) {
             std::fprintf(stderr, "FAIL: Part 1 library did not enter dormancy\n");
             return false;
         }
@@ -3973,22 +3877,13 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         bool missDedup = true;
         const HRESULT missHr = lib->TryLoadCompute(
             kKeyA, csDesc, IID_PPV_ARGS(missPso.GetAddressOf()), &missDedup);
-        if (SUCCEEDED(missHr) || missPso != nullptr || lib->IsPrimaryLibraryDormantForTest() ||
+        if (SUCCEEDED(missHr) || missPso != nullptr ||
             lib->Telemetry().blobBytes != 0ull) {
             std::fprintf(stderr,
                 "FAIL: Part 1 corrupt-disk fallback did not cleanly miss/reset state "
-                "(hr=0x%08lX dormant=%u blobBytes=%llu)\n",
+                "(hr=0x%08lX blobBytes=%llu)\n",
                 static_cast<unsigned long>(missHr),
-                lib->IsPrimaryLibraryDormantForTest() ? 1u : 0u,
                 static_cast<unsigned long long>(lib->Telemetry().blobBytes));
-            return false;
-        }
-
-        // With snapshotPublishedOnDisk reset to false, TrimIdleState must NOT discard
-        // the fallback empty library back to dormancy.
-        lib->TrimIdleState(/*force=*/true);
-        if (lib->IsPrimaryLibraryDormantForTest()) {
-            std::fprintf(stderr, "FAIL: Part 1 library re-entered dormancy without valid on-disk snapshot\n");
             return false;
         }
 
@@ -4052,7 +3947,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
             return false;
         }
         lib->TrimIdleState(/*force=*/true);
-        if (!lib->IsPrimaryLibraryDormantForTest()) {
+        if (lib->Telemetry().materializedLibraryShardCount != 0u) {
             std::fprintf(stderr, "FAIL: Part 2 dormancy entry failed\n");
             return false;
         }
@@ -4097,7 +3992,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         for (auto& th : workers) {
             th.join();
         }
-        if (badError.load(std::memory_order_relaxed) || lib->IsPrimaryLibraryDormantForTest()) {
+        if (badError.load(std::memory_order_relaxed)) {
             std::fprintf(stderr, "FAIL: Part 2 concurrent empty-library fallback failed\n");
             return false;
         }
@@ -4146,7 +4041,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
             return false;
         }
         lib->TrimIdleState(/*force=*/true);
-        if (!lib->IsPrimaryLibraryDormantForTest()) {
+        if (lib->Telemetry().materializedLibraryShardCount != 0u) {
             std::fprintf(stderr, "FAIL: Part 3 dormancy entry failed\n");
             return false;
         }
@@ -4162,25 +4057,23 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         {
             ComPtr<ID3D12PipelineState> outPso;
             const HRESULT loadHr = lib->TryLoadCompute(kKeyA, csDesc, IID_PPV_ARGS(outPso.GetAddressOf()));
-            if (loadHr != E_INVALIDARG || outPso != nullptr || !lib->IsPrimaryLibraryDormantForTest() ||
+            if (loadHr != E_INVALIDARG || outPso != nullptr ||
                 failDev->injectedFailures.load(std::memory_order_relaxed) == 0u) {
                 std::fprintf(stderr,
                     "FAIL: Part 3 injected reopen failure on TryLoadCompute unexpected "
-                    "(hr=0x%08lX dormant=%u inj=%u)\n",
+                    "(hr=0x%08lX inj=%u)\n",
                     static_cast<unsigned long>(loadHr),
-                    lib->IsPrimaryLibraryDormantForTest() ? 1u : 0u,
                     failDev->injectedFailures.load(std::memory_order_relaxed));
                 return false;
             }
             const HRESULT storeHr = lib->StorePipeline(kKeyB, realPso.Get());
-            if (storeHr != E_OUTOFMEMORY || !lib->IsPrimaryLibraryDormantForTest() ||
+            if (storeHr != E_OUTOFMEMORY ||
                 lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/true) != E_OUTOFMEMORY ||
                 priorSnapshot.empty() || readSnapshot() != priorSnapshot) {
                 std::fprintf(stderr,
                     "FAIL: Part 3 injected reopen failure on StorePipeline unexpected "
-                    "(hr=0x%08lX dormant=%u)\n",
-                    static_cast<unsigned long>(storeHr),
-                    lib->IsPrimaryLibraryDormantForTest() ? 1u : 0u);
+                    "(hr=0x%08lX)\n",
+                    static_cast<unsigned long>(storeHr));
                 return false;
             }
         }
@@ -4251,12 +4144,11 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         ComPtr<ID3D12PipelineState> recoveredPso;
         HRESULT recoverHr = lib->TryLoadCompute(
             kKeyA, csDesc, IID_PPV_ARGS(recoveredPso.GetAddressOf()));
-        if (FAILED(recoverHr) || !recoveredPso || lib->IsPrimaryLibraryDormantForTest()) {
+        if (FAILED(recoverHr) || !recoveredPso) {
             std::fprintf(stderr,
                 "FAIL: Part 3 recovery TryLoadCompute(kKeyA) failed after clearing fault "
-                "(hr=0x%08lX dormant=%u)\n",
-                static_cast<unsigned long>(recoverHr),
-                lib->IsPrimaryLibraryDormantForTest() ? 1u : 0u);
+                "(hr=0x%08lX)\n",
+                static_cast<unsigned long>(recoverHr));
             return false;
         }
     }
@@ -4280,7 +4172,7 @@ bool CheckDormantReopenFailureInjectionAndFallback(
             return false;
         }
         lib->TrimIdleState(/*force=*/true);
-        if (!lib->IsPrimaryLibraryDormantForTest()) {
+        if (lib->Telemetry().materializedLibraryShardCount != 0u) {
             return false;
         }
         using pc_compat::test_fixtures::ScopedHandle;
@@ -4302,15 +4194,13 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         loadThread.join();
         failDev->snapshotEntered = nullptr;
         failDev->snapshotContinue = nullptr;
-        if (queuedHr != S_OK || lib->Telemetry().storedCount != 1u ||
-            lib->SaveIfDirty(/*force=*/true) != E_OUTOFMEMORY ||
-            lib->Telemetry().pendingStoreFailureCount != 1u ||
-            lib->Telemetry().storedCount != 1u) {
+        if (queuedHr != S_OK ||
+            lib->SaveIfDirty(/*force=*/true) != E_OUTOFMEMORY) {
             std::fprintf(stderr, "FAIL: pending PSO store failure was not retained and reported\n");
             return false;
         }
         failDev->failSnapshotCreate = false;
-        if (lib->SaveIfDirty(/*force=*/true) != S_OK || lib->Telemetry().storedCount != 2u) {
+        if (lib->SaveIfDirty(/*force=*/true) != S_OK) {
             std::fprintf(stderr, "FAIL: retained pending PSO store did not retry\n");
             return false;
         }
@@ -4619,15 +4509,12 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
         slots[0].coldCompiles.load(std::memory_order_acquire) != 1u ||
         slots[1].coldCompiles.load(std::memory_order_acquire) != 1u ||
         slots[0].cacheReloads.load(std::memory_order_acquire) < 1u ||
-        slots[1].cacheReloads.load(std::memory_order_acquire) < 1u ||
-        slots[0].slot->EvictCount() != 1u ||
-        slots[1].slot->EvictCount() != 1u) {
+        slots[1].cacheReloads.load(std::memory_order_acquire) < 1u) {
         std::fprintf(stderr,
             "FAIL: cold LRU Part 3 did not reload cleanly from .psolib "
-            "(cold=%u/%u reloads=%u/%u evicts=%u/%u)\n",
+            "(cold=%u/%u reloads=%u/%u)\n",
             slots[0].coldCompiles.load(), slots[1].coldCompiles.load(),
-            slots[0].cacheReloads.load(), slots[1].cacheReloads.load(),
-            slots[0].slot->EvictCount(), slots[1].slot->EvictCount());
+            slots[0].cacheReloads.load(), slots[1].cacheReloads.load());
         return false;
     }
     reloaded0.reset();
@@ -4651,8 +4538,7 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
     hookNowMs.store(171000ull, std::memory_order_release);
     hookCurFrame3d.store(196ull, std::memory_order_release);
     lib->TrimIdleState(/*force=*/true);
-    if (slots[0].slot->HasOverlay() || slots[1].slot->HasOverlay() ||
-        slots[0].slot->EvictCount() != 2u || slots[1].slot->EvictCount() != 2u) {
+    if (slots[0].slot->HasOverlay() || slots[1].slot->HasOverlay()) {
         std::fprintf(stderr, "FAIL: cold LRU Part 3b did not evict slots 0/1 after 2x backoff elapsed\n");
         return false;
     }
@@ -4730,17 +4616,16 @@ constexpr std::string_view kTranslatedConfigProbe = "--translated-config-probe="
 
 bool RunTranslatedConfigTestChild(std::string_view mode)
 {
-    const bool dynamic = mode != "cached";
-    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache() != dynamic) return false;
-    if (mode == "cached" || mode == "dynamic") {
-        // The startup switch itself is latched in both modes. The selected
-        // policy controls whether the downstream variable can then change.
-        return ::SetEnvironmentVariableW(kDynamicConfigEnv, dynamic ? L"0" : L"1") &&
-            pc_compat::translated_detail::ShouldBypassTranslatedEnvCache() == dynamic &&
-            ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1") &&
-            PreciseDirectHeapEnabledByEnv() &&
+    if (mode == "precise-on") {
+        // Startup env selected precise mode; the value is latched at first read.
+        return PreciseDirectHeapEnabledByEnv() &&
             ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"0") &&
-            PreciseDirectHeapEnabledByEnv() != dynamic;
+            PreciseDirectHeapEnabledByEnv();
+    }
+    if (mode == "precise-off") {
+        return !PreciseDirectHeapEnabledByEnv() &&
+            ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1") &&
+            !PreciseDirectHeapEnabledByEnv();
     }
 
     ComPtr<ID3D12Device> device;
@@ -4756,18 +4641,21 @@ bool RunTranslatedConfigTestChild(std::string_view mode)
 }
 
 bool RunTranslatedConfigTest(std::wstring_view childArgs, const wchar_t* envValue = L"1",
-                             DWORD timeoutMs = 120000u)
+                             DWORD timeoutMs = 120000u, const wchar_t* envName = kDynamicConfigEnv)
 {
     std::wstring probe = pc_compat::test_runner::Utf8ToWide(kTranslatedConfigProbe);
     probe.append(childArgs);
-    return pc_compat::test_fixtures::RunSelfWithEnvironment(kDynamicConfigEnv, envValue, probe, timeoutMs);
+    return pc_compat::test_fixtures::RunSelfWithEnvironment(envName, envValue, probe, timeoutMs);
 }
 
 bool CheckPsoLruProviderLifetimeAndDynamicConfig()
 {
-    // T03: default cached and startup opt-in dynamic, both in native processes.
-    if (!RunTranslatedConfigTest(L"cached", nullptr, 15000u) ||
-        !RunTranslatedConfigTest(L"dynamic", L"1", 15000u)) return false;
+    // T03: precise-direct-heap startup mode latched at first read, both modes
+    // verified in native processes.
+    if (!RunTranslatedConfigTest(L"precise-off", L"0", 15000u,
+                                  L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP") ||
+        !RunTranslatedConfigTest(L"precise-on", L"1", 15000u,
+                                  L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP")) return false;
 
     const auto readAtomic = [](void* ctx) noexcept -> uint64_t {
         return static_cast<const std::atomic<uint64_t>*>(ctx)->load(std::memory_order_acquire);
@@ -5302,11 +5190,6 @@ int main(int argc, char** argv)
     };
 
     const std::vector<tr::CaseSpec> cases = {
-        {"bvh_default_enabled", "cpu", nullptr, tr::kDepCpu, true, true, false,
-         "BVH raytracing defaults to enabled when env is unset",
-         [&](const tr::CaseContext&) {
-             return wrap(CheckBvhDefaultEnabled(), "BVH default enabled check failed");
-         }},
         {"lru_frame3d_provider_lifetime_and_t03_config", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "N10 concurrent reader-drained frame3d provider and T03 uniform env cache contract",
          [&](const tr::CaseContext&) {

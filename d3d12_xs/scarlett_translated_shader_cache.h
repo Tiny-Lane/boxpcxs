@@ -199,53 +199,10 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     return enabled;
 }
 
+// Root-indexed view resolution is not wired up; the feature stays rejected.
 [[nodiscard]] inline bool RootIndexedViewsOptInEnabledByEnv() noexcept
 {
-    static const bool enabled = []() noexcept {
-        wchar_t value[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_ROOT_INDEXED_VIEWS", value, static_cast<DWORD>(std::size(value)));
-        return len == 1u && value[0] == L'1';
-    }();
-    return enabled;
-}
-
-[[nodiscard]] inline bool HwRtRayQueryLiftEnabledByEnv() noexcept
-{
-    const auto readEnv = []() noexcept -> bool {
-        wchar_t liftVal[8]{};
-        const DWORD liftLen = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_HW_RT_LIFT", liftVal, static_cast<DWORD>(std::size(liftVal)));
-        if (liftLen == 1u && liftVal[0] == L'0') return false;
-        if (liftLen == 1u && liftVal[0] == L'1') return true;
-        wchar_t hwVal[8]{};
-        const DWORD hwLen = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_HW_RT", hwVal, static_cast<DWORD>(std::size(hwVal)));
-        return !(hwLen == 1u && hwVal[0] == L'0');
-    };
-    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
-        return readEnv();
-    }
-    static const bool enabled = readEnv();
-    return enabled;
-}
-
-// Single source of truth for translated software BVH traversal.
-// Defaults ON so real BVH raytracing supplies indirect lighting; disable
-// explicitly via PC_COMPAT_D3D12_BVH_ENABLED=0.
-[[nodiscard]] inline bool BvhRaytracingEnabledByEnv() noexcept
-{
-    const auto readEnv = []() noexcept -> bool {
-        wchar_t value[16]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_BVH_ENABLED", value, static_cast<DWORD>(std::size(value)));
-        return !(len == 1u && value[0] == L'0');
-    };
-    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
-        return readEnv();
-    }
-    static const bool enabled = readEnv();
-    return enabled;
+    return false;
 }
 
 // USER_BVH_EMPTY is a dispatch-wide opt-out, not proof about any specific
@@ -258,19 +215,6 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     return !traversalEnabled;
 }
 
-// Optional override: compile graphics/mesh cold misses synchronously on first bind
-// (default OFF; disk PipelineLibrary cache hits always resolve inline in <1ms).
-[[nodiscard]] inline bool LazyTranslatedPsoSyncOnFirstBind() noexcept
-{
-    static const bool syncOnBind = []() noexcept {
-        wchar_t value[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_LAZY_PSO_SYNC_ON_BIND", value, static_cast<DWORD>(std::size(value)));
-        return len == 1u && value[0] == L'1';
-    }();
-    return syncOnBind;
-}
-
 // Environment gate for isolated A/B verification on packs carrying
 // kFeatPreciseDirectHeapClass. Defaults ON; "0" forces legacy kFeatDirectHeap semantics.
 [[nodiscard]] inline bool PreciseDirectHeapEnabledByEnv() noexcept
@@ -281,9 +225,6 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
             L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", value, static_cast<DWORD>(std::size(value)));
         return !(len == 1u && value[0] == L'0');
     };
-    if (pc_compat::translated_detail::ShouldBypassTranslatedEnvCache()) {
-        return readEnv();
-    }
     static const bool enabled = readEnv();
     return enabled;
 }
@@ -1554,7 +1495,7 @@ try
             return v.kind == 1u && IsHwRtTlasRootSlot(v.slot);
         });
     if ((anyStageHasHwRt || anyHwRtTlasView) &&
-        (!HwRtRayQueryLiftEnabledByEnv() || !DeviceSupportsRaytracingTier11Cached(device))) {
+        (!DeviceSupportsRaytracingTier11Cached(device))) {
         return DXGI_ERROR_UNSUPPORTED;
     }
 

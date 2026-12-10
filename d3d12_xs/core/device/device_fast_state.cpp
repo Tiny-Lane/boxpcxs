@@ -923,10 +923,6 @@ bool TryReclaimVramOnOom(ScarlettDevice* self) noexcept
     if (!self || !self->vramBudget || !self->srvBacking) {
         return false;
     }
-    try {
-        self->vramBudget->RefreshMemoryInfo(true);
-    } catch (...) {
-    }
     self->srvBacking->PurgeKeptTextures();
     self->srvBacking->TrimUmaBuffersTo(16ull * 1024ull * 1024ull);
     self->srvBacking->DrainRetiredResources();
@@ -935,7 +931,7 @@ bool TryReclaimVramOnOom(ScarlettDevice* self) noexcept
 
 __declspec(noinline) void LogDeviceFatalFailureSlow(
     ID3D12Device* desktopDevice,
-    const pc_compat::ScarlettVramBudget* vramBudget,
+    const pc_compat::PhysicalMemoryAccount* vramBudget,
     const char* methodName,
     HRESULT hr,
     void* callerReturnAddr,
@@ -969,30 +965,28 @@ __declspec(noinline) void LogDeviceFatalFailureSlow(
         totalPageMB = static_cast<double>(mem.ullTotalPageFile) / kMiB;
     }
 
-    double dxgiLocalMB = 0.0;
-    double dxgiBudgetMB = 0.0;
-    double dxgiNonLocalMB = 0.0;
+    double cardTrackedMB = 0.0;
+    double dedicatedMB = 0.0;
+    double pcTrackedMB = 0.0;
     double srvTexMB = 0.0;
     double umaL1MB = 0.0;
     double stagingMB = 0.0;
-    UINT64 reclaims = 0ull;
     try {
-        std::shared_ptr<pc_compat::ScarlettVramBudget> primaryBudget;
-        const pc_compat::ScarlettVramBudget* budgetPtr = vramBudget;
+        std::shared_ptr<pc_compat::PhysicalMemoryAccount> primaryBudget;
+        const pc_compat::PhysicalMemoryAccount* budgetPtr = vramBudget;
         if (!budgetPtr) {
-            primaryBudget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
+            primaryBudget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount();
             budgetPtr = primaryBudget.get();
         }
         if (budgetPtr) {
             constexpr double kMiB = 1024.0 * 1024.0;
             const auto snap = budgetPtr->SnapshotStats();
-            dxgiLocalMB = static_cast<double>(snap.dxgiLocalUsageBytes) / kMiB;
-            dxgiBudgetMB = static_cast<double>(snap.dxgiLocalBudgetBytes) / kMiB;
-            dxgiNonLocalMB = static_cast<double>(snap.dxgiNonLocalUsageBytes) / kMiB;
+            cardTrackedMB = static_cast<double>(snap.totalCardTrackedBytes) / kMiB;
+            dedicatedMB = static_cast<double>(snap.dedicatedBytes) / kMiB;
+            pcTrackedMB = static_cast<double>(snap.totalPcTrackedBytes) / kMiB;
             srvTexMB = static_cast<double>(snap.liveSrvTexL1Bytes) / kMiB;
             umaL1MB = static_cast<double>(snap.liveUmaL1Bytes) / kMiB;
             stagingMB = static_cast<double>(snap.liveStagingL0Bytes) / kMiB;
-            reclaims = snap.reclaimTriggers;
         }
     } catch (...) {
     }
@@ -1001,8 +995,8 @@ __declspec(noinline) void LogDeviceFatalFailureSlow(
     const int n = std::snprintf(
         line, sizeof(line),
         "[pc_compat][device_fail] #%u tid=%lu method=%s hr=0x%08lX devRemoved=0x%08lX "
-        "callerRva=0x%llX retried=%u dxgi=%.1f/%.1fMB nonLocal=%.1fMB srvTex=%.1fMB "
-        "umaL1=%.1fMB stg=%.1fMB reclaims=%llu availPhys=%.0f/%.0fMB availPage=%.0f/%.0fMB\r\n",
+        "callerRva=0x%llX retried=%u cardTracked=%.1f/%.1fMB pcTracked=%.1fMB srvTex=%.1fMB "
+        "umaL1=%.1fMB stg=%.1fMB availPhys=%.0f/%.0fMB availPage=%.0f/%.0fMB\r\n",
         static_cast<unsigned>(idx + 1u),
         static_cast<unsigned long>(GetCurrentThreadId()),
         methodName ? methodName : "unknown",
@@ -1010,8 +1004,7 @@ __declspec(noinline) void LogDeviceFatalFailureSlow(
         static_cast<DWORD>(removedReason),
         static_cast<unsigned long long>(callerRva),
         retriedAfterOom ? 1u : 0u,
-        dxgiLocalMB, dxgiBudgetMB, dxgiNonLocalMB, srvTexMB, umaL1MB, stagingMB,
-        static_cast<unsigned long long>(reclaims),
+        cardTrackedMB, dedicatedMB, pcTrackedMB, srvTexMB, umaL1MB, stagingMB,
         availPhysMB, totalPhysMB, availPageMB, totalPageMB);
     if (n <= 0) {
         return;
@@ -1431,11 +1424,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateRootSignature(
         }
     }
     return hr;
-}
-
-bool IsTranslatedBvhRaytracingEnabled() noexcept
-{
-    return pc_compat::translated_shader_cache::BvhRaytracingEnabledByEnv();
 }
 
 bool EnsureHeapRegisteredWithPageDirectory(

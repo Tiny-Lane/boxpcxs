@@ -1734,7 +1734,7 @@ HRESULT CreateCommittedWithOomFallback(
     const D3D12_HEAP_PROPERTIES& gpuUploadFallbackHeap, D3D12_RESOURCE_STATES gpuUploadFallbackState,
     const D3D12_RESOURCE_DESC& scarlettDesc, D3D12_RESOURCE_DESC& nativeDesc,
     const D3D12_CLEAR_VALUE* effectiveClear, UINT64 /*estBytes*/, bool isUmaDevice,
-    pc_compat::ScarlettVramBudget* budget, pc_compat::ScarlettSrvBackingResolver* srvBacking,
+    pc_compat::PhysicalMemoryAccount* budget, pc_compat::ScarlettSrvBackingResolver* srvBacking,
     ComPtr<ID3D12Resource>& outCreated) noexcept
 {
     bool reclaimedForOom = false;
@@ -1768,7 +1768,6 @@ HRESULT CreateCommittedWithOomFallback(
         if (hr == E_OUTOFMEMORY && heap.Type == D3D12_HEAP_TYPE_DEFAULT) {
             if (!reclaimedForOom && budget) {
                 reclaimedForOom = true;
-                budget->RefreshMemoryInfo(true);
                 if (srvBacking) {
                     // Cache-only trim on OOM (strictly unreferenced kept caches, zero live eviction).
                     srvBacking->PurgeKeptTextures();
@@ -2112,22 +2111,6 @@ HRESULT MaterializeColdUmaBufferFamily(void* rawCtx, pc_compat::ScarlettResource
     return hr;
 }
 
-// Eager and deferred DEFAULT buffers must honor the same title bandwidth class.
-bool ShouldSpillCommittedBufferToL0(
-    const pc_compat::ScarlettVramBudget& budget, ID3D12Device& device,
-    const D3D12_RESOURCE_DESC& plannedBuffer,
-    const pc_compat::ScarlettPlacementDecision& placement) noexcept
-{
-    // Reserve the independent heap footprint, not the title VA span. Ordinary buffers
-    // use the cheap 64 KiB sizing rule; unavailable driver data never grants zero bytes.
-    const UINT64 footprint = pc_compat::physical_budget::GetCommittedAllocationBytes(&device, plannedBuffer);
-    const UINT64 bytes = footprint == UINT64_MAX ? plannedBuffer.Width : (std::max)(plannedBuffer.Width, footprint);
-    using Admission = pc_compat::ScarlettVramBudget::BufferL1Admission;
-    const auto admission = placement.preferL1ForGpuOptimalBandwidth
-        ? Admission::GpuOptimal : Admission::Placeable;
-    return !budget.MayPlaceInL1(bytes, admission) && !budget.IsNonLocalUnderPressure(bytes);
-}
-
 HRESULT MaterializeLazyUmaResource(
     void* rawCtx, pc_compat::ScarlettResource& self,
     pc_compat::ScarlettResourceMaterialization& result) noexcept
@@ -2176,7 +2159,7 @@ HRESULT MaterializeLazyUmaResource(
          (ctx->requestedHeapProperties->Type != D3D12_HEAP_TYPE_UPLOAD &&
           ctx->requestedHeapProperties->Type != D3D12_HEAP_TYPE_READBACK));
     const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(
-        ctx->desktopDevice.Get(), budget.get(), 8ull * 1024ull * 1024ull);
+        ctx->desktopDevice.Get());
     auto placement = pc_compat::EvaluateScarlettResourcePlacementFromHeadroom(
         headroom, placeReq,
         allowLazyInPlace ? pc_compat::ScarlettInPlaceHeapMode::Auto : pc_compat::ScarlettInPlaceHeapMode::Disabled,
@@ -2248,7 +2231,7 @@ HRESULT MaterializeLazyUmaResource(
             placeReq.xmem = pc_compat::QueryScarlettXMemRegionMetadata(self.TitleAddress(), ctx->titleMetadataBytes);
         }
         const auto fallbackHeadroom = pc_compat::QueryDynamicGpuUploadHeadroom(
-            ctx->desktopDevice.Get(), budget.get(), 8ull * 1024ull * 1024ull);
+            ctx->desktopDevice.Get());
         placement = pc_compat::EvaluateScarlettResourcePlacementFromHeadroom(
             fallbackHeadroom, placeReq, pc_compat::ScarlettInPlaceHeapMode::Disabled, false, false,
             ctx->hasCachedArch ? &ctx->cachedArch : nullptr);
@@ -2286,7 +2269,7 @@ HRESULT MaterializeLazyUmaResource(
                 if (budget) {
                     budgetHooks.ctx = budget.get();
                     budgetHooks.onHeapCreated = +[](void* bctx, ID3D12Heap* h) noexcept -> HRESULT {
-                        auto* b = static_cast<pc_compat::ScarlettVramBudget*>(bctx);
+                        auto* b = static_cast<pc_compat::PhysicalMemoryAccount*>(bctx);
                         return b ? b->TagWholeHeap(
                                        h, pc_compat::PhysicalMemoryPool::AliasPool,
                                        pc_compat::PhysicalBackingConsumer::AliasPool)
@@ -2328,14 +2311,6 @@ HRESULT MaterializeLazyUmaResource(
         result.aliasBackingTopology = pc_compat::AliasBackingTopology::SinglePhysicalBacking;
         result.physicalStorageId = pc_compat::ScarlettResource::AllocatePhysicalStorageId();
         result.aliasHeapOffset = 0ull;
-        if (isBuffer && !ctx->isGpuOwnedAliasPool && !isRtOrDs &&
-            heap.Type == D3D12_HEAP_TYPE_DEFAULT && !ctx->isUmaDevice && budget &&
-            ShouldSpillCommittedBufferToL0(*budget, *ctx->desktopDevice.Get(), native, placement)) {
-            heap = kSharedL0HeapProps;
-            initialState = D3D12_RESOURCE_STATE_COMMON;
-            spilledNonRtToL0 = true;
-        }
-
         D3D12_HEAP_PROPERTIES fallbackHeap = ctx->baseHeap;
         D3D12_RESOURCE_STATES fallbackInitialState = ctx->baseInitialState;
         if (heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD && isBuffer && !isRtOrDs && !explicitTitleUav &&
@@ -3156,8 +3131,8 @@ void FlushPendDecGapXrayIfDue(const pc_compat::ScarlettDescriptorBridge* descrip
         return static_cast<double>(v) / (1024.0 * 1024.0);
     };
     UINT64 intL1Total = 0ull, intL1Gup = 0ull, geoCard = 0ull, stgTotal = 0ull, hwRtLive = 0ull;
-    pc_compat::ScarlettVramBudget::LiveSubBreakdown subBr{};
-    if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+    pc_compat::PhysicalMemoryAccount::LiveSubBreakdown subBr{};
+    if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
         intL1Total = budget->LiveInternalL1Bytes();
         intL1Gup = budget->LivePooledGpuUploadBytes();
         geoCard = budget->LiveGeometryCardBytes();
@@ -4658,8 +4633,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         pc_compat::EvaluateScarlettResourcePlacement(
             self->desktop.Get(),
             placeReq,
-            self->vramBudget.get(),
-            8ull * 1024ull * 1024ull,
             pc_compat::StaticGraphicsInPlaceEnabled(),
             /*inPlaceUavOptIn=*/false,
             self->cachedFeatures.initialized ? &knownArch : nullptr);
@@ -4780,7 +4753,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         // InPlace path declined or failed: re-evaluate with InPlace disabled so
         // CreateCommittedResource never receives InPlace-specific L0 CUSTOM heap/initialState.
         const auto fallbackHeadroom = pc_compat::QueryDynamicGpuUploadHeadroom(
-            self->desktop.Get(), self->vramBudget.get(), 8ull * 1024ull * 1024ull);
+            self->desktop.Get());
         placement = pc_compat::EvaluateScarlettResourcePlacementFromHeadroom(
             fallbackHeadroom,
             placeReq,
@@ -5008,13 +4981,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     }
 
     bool spilledNonRtToL0 = false;
-    if (isBuffer && !isRtOrDs && !xmemResInfo.isGpuOwnedAliasPool &&
-        heap.Type == D3D12_HEAP_TYPE_DEFAULT && !self->cachedFeatures.isUma &&
-        self->vramBudget && ShouldSpillCommittedBufferToL0(*self->vramBudget, *self->desktop.Get(), native, placement)) {
-        heap = kSharedL0HeapProps;
-        initialState = D3D12_RESOURCE_STATE_COMMON;
-        spilledNonRtToL0 = true;
-    }
 
     ComPtr<ID3D12Resource> nativeResource;
     D3D12_CLEAR_VALUE nativeClear{};

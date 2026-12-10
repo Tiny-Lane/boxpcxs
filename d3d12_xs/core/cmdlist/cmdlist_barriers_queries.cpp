@@ -1219,7 +1219,7 @@ HRESULT RecordFrameValue64(ScarlettCommandList* self, UINT_PTR address, UINT64 v
     bool resolvedIsWritable = false;
     const UINT64 resolvedAliasAddr = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
     if (self->hasFrameWrites) {
-        skipNativeFrameWrites = self->frameWrites.IsCpuFallback();
+        skipNativeFrameWrites = self->frameWrites.IsOpenFailed();
     } else {
         SIZE_T regionSize = 0u;
         bool isXmemUma = false;
@@ -1231,7 +1231,7 @@ HRESULT RecordFrameValue64(ScarlettCommandList* self, UINT_PTR address, UINT64 v
     }
     HRESULT hr = skipNativeFrameWrites ? DXGI_ERROR_UNSUPPORTED : self->PrepareFrameWrites(address);
     if (SUCCEEDED(hr)) {
-        if (self->frameWrites.IsCpuFallback()) {
+        if (self->frameWrites.IsOpenFailed()) {
             hr = DXGI_ERROR_UNSUPPORTED;
         } else {
             FlushPendingBarriersIfAny(self);
@@ -1296,7 +1296,6 @@ HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT compar
     return S_OK;
 }
 
-constexpr UINT kMaxClearRects = 4096u;
 constexpr UINT kStackClearRects = 64u;
 
 HRESULT CopyAndValidateClearRects(
@@ -1310,7 +1309,7 @@ HRESULT CopyAndValidateClearRects(
     if (rectCount == 0u) {
         return S_OK;
     }
-    if (!rects || rectCount > kMaxClearRects) {
+    if (!rects) {
         return E_INVALIDARG;
     }
     D3D12_RECT* dst = nullptr;
@@ -2438,6 +2437,9 @@ HRESULT ScarlettCommandList::PrepareFrameWrites(UINT_PTR address)
     if (hasFrameWrites) {
         return S_OK;
     }
+    if (frameWrites.IsOpenFailed()) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     MEMORY_BASIC_INFORMATION region{};
     if (!VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region))) {
         return E_INVALIDARG;
@@ -2476,7 +2478,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteFrameMarkerX(ScarlettCommandLis
     bool writableKnown = false;
     bool isWritable = false;
     if (self->hasFrameWrites) {
-        skipNative = self->frameWrites.IsCpuFallback();
+        skipNative = self->frameWrites.IsOpenFailed();
     } else {
         SIZE_T regionSize = 0u;
         bool isXmemUma = false;
@@ -2490,7 +2492,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteFrameMarkerX(ScarlettCommandLis
     HRESULT hr = skipNative ? DXGI_ERROR_UNSUPPORTED : self->PrepareFrameWrites(address);
     bool needsDeferredPublish = false;
     if (SUCCEEDED(hr)) {
-        if (self->frameWrites.IsCpuFallback()) {
+        if (self->frameWrites.IsOpenFailed()) {
             hr = DXGI_ERROR_UNSUPPORTED;
         } else {
             FlushPendingBarriersIfAny(self);

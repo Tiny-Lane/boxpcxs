@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../scarlett_gpu_written_tracker.h"
-#include "../scarlett_vram_budget.h"
+#include "scarlett_physical_budget.h"
 #include <new>
 #include <utility>
 
@@ -16,7 +16,7 @@ public:
     using RetireResourceFn = void (*)(void*, ID3D12Resource*) noexcept;
 
     static HRESULT Attach(ID3D12Object* backing,
-                          const std::shared_ptr<ScarlettVramBudget>& budget,
+                          const std::shared_ptr<PhysicalMemoryAccount>& budget,
                           UINT64 bytes, bool isL1) noexcept
     {
         if (!budget || !bytes) return E_INVALIDARG;
@@ -25,7 +25,7 @@ public:
 
     // Internal GPU buffers use the same lifetime tag but a separate budget bucket.
     static HRESULT AttachInternalL1(ID3D12Object* backing,
-                                    const std::shared_ptr<ScarlettVramBudget>& budget,
+                                    const std::shared_ptr<PhysicalMemoryAccount>& budget,
                                     UINT64 bytes) noexcept
     {
         if (!budget || !bytes) return E_INVALIDARG;
@@ -35,7 +35,7 @@ public:
     // Placed and imported resources may carry a native retirement callback
     // without a separate allocation charge (their heap owns that charge).
     static HRESULT AttachResource(ID3D12Resource* resource,
-                                  const std::shared_ptr<ScarlettVramBudget>& budget,
+                                  const std::shared_ptr<PhysicalMemoryAccount>& budget,
                                   UINT64 bytes, bool isL1,
                                   std::shared_ptr<void> retireOwner,
                                   RetireResourceFn retireFn) noexcept
@@ -54,7 +54,7 @@ public:
     // A committed alias with its own budget carries both its AliasMgr charge and
     // writer identity to final native Release. Placed/imported writer tags stay uncharged.
     static HRESULT AttachAliasGpuWriteTracking(ID3D12Resource* resource,
-                                              const std::shared_ptr<ScarlettVramBudget>& budget,
+                                              const std::shared_ptr<PhysicalMemoryAccount>& budget,
                                               UINT64 bytes) noexcept
     {
         if (!resource) return E_INVALIDARG;
@@ -87,7 +87,7 @@ public:
 
 private:
     static HRESULT AttachImpl(ID3D12Object* backing,
-                              const std::shared_ptr<ScarlettVramBudget>& budget,
+                              const std::shared_ptr<PhysicalMemoryAccount>& budget,
                               UINT64 bytes, bool isL1,
                               ID3D12Resource* resource,
                               std::shared_ptr<void> retireOwner,
@@ -130,7 +130,7 @@ private:
             if (charge != Charge::Title) {
                 budget->RecordInternalL1Alloc(chargeBytes);
                 if (charge == Charge::Alias)
-                    budget->RecordInternalL1SubAlloc(ScarlettVramBudget::InternalL1Sub::AliasMgr, chargeBytes);
+                    budget->RecordInternalL1SubAlloc(PhysicalMemoryAccount::InternalL1Sub::AliasMgr, chargeBytes);
                 else
                     budget->RecordConsumerAlloc(PhysicalBackingConsumer::Staging, place, chargeBytes);
             } else {
@@ -142,7 +142,7 @@ private:
         return S_OK;
     }
 
-    ScarlettBackingBudgetTag(std::shared_ptr<ScarlettVramBudget> budget,
+    ScarlettBackingBudgetTag(std::shared_ptr<PhysicalMemoryAccount> budget,
                              UINT64 bytes, UINT64 chargedBytes, bool isL1, ID3D12Resource* resource,
                              std::shared_ptr<void> retireOwner, RetireResourceFn retireFn,
                              Charge charge) noexcept
@@ -160,7 +160,7 @@ private:
             if (charge_ != Charge::Title) {
                 budget_->RecordInternalL1Free(chargedBytes_);
                 if (charge_ == Charge::Alias)
-                    budget_->RecordInternalL1SubFree(ScarlettVramBudget::InternalL1Sub::AliasMgr, chargedBytes_);
+                    budget_->RecordInternalL1SubFree(PhysicalMemoryAccount::InternalL1Sub::AliasMgr, chargedBytes_);
                 else
                     budget_->RecordConsumerFree(PhysicalBackingConsumer::Staging, place, chargedBytes_);
             } else {
@@ -170,7 +170,7 @@ private:
         }
     }
     std::atomic<ULONG> refs_{1u};
-    std::shared_ptr<ScarlettVramBudget> budget_;
+    std::shared_ptr<PhysicalMemoryAccount> budget_;
     UINT64 bytes_ = 0;
     UINT64 chargedBytes_ = 0;
     bool isL1_ = false;

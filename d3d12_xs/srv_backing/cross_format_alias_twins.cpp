@@ -2,7 +2,7 @@
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../memory/scarlett_texture_readback.h"
 #include "../scarlett_gpu_written_tracker.h"
-#include "../scarlett_vram_budget.h"
+#include "../memory/scarlett_physical_budget.h"
 #include "../view_reconcile/packed_hdr.h"
 #include "../core/cmdlist/cmdlist_core_internal.h"
 
@@ -488,7 +488,7 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         return false;
     }
     entry.cacheOwned = true;
-    entry.chargeOwner = ScarlettVramBudget::GetPrimaryInstance();
+    entry.chargeOwner = PhysicalMemoryAccount::GetPrimaryAccount();
     if (entry.chargeOwner && twinL1Bytes > 0ull) {
         entry.chargeOwner->RecordInternalL1Alloc(twinL1Bytes);
         entry.accountedTwinL1Bytes = twinL1Bytes;

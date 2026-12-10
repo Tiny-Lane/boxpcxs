@@ -104,7 +104,7 @@ public:
         prefix_.state141 = initialState.state141;
         prefix_.cached544 = initialState.cached544;
         prefix_.cached554 = initialState.cached554;
-        SetFastLimit(nullptr);
+        prefix_.fastLimit = nullptr;
         return true;
     }
 
@@ -126,7 +126,7 @@ private:
         // the cursor and can leave behind a value unrelated to this allocation.
         const auto begin = reinterpret_cast<std::uintptr_t>(storage_);
         const auto cursor = reinterpret_cast<std::uintptr_t>(prefix_.cursor);
-        if (!storage_ || prefix_.fastLimit != expectedFastLimit_ || cursor < begin) {
+        if (!storage_ || prefix_.fastLimit != nullptr || cursor < begin) {
             return false;
         }
         const auto bytes = cursor - begin;
@@ -137,16 +137,9 @@ private:
         return true;
     }
 
-    void SetFastLimit(const std::uint32_t* limit) noexcept
-    {
-        expectedFastLimit_ = limit;
-        prefix_.fastLimit = limit;
-    }
-
     ScarlettCommandListPrefix prefix_{};
     std::uint32_t* storage_ = nullptr;
     std::size_t capacityDwords_ = 0;
-    const std::uint32_t* expectedFastLimit_ = nullptr;
 };
 
 static_assert(std::is_standard_layout_v<ScarlettCommandStream>);

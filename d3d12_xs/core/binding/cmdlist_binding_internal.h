@@ -278,8 +278,6 @@ struct OptSpecialUdHelper {
 
     static bool ResolveViewAddress(
         void* raw, uint8_t tableSlot, uint32_t dwordOffset, uint64_t& outTitleVa) noexcept;
-    static bool ResolveViewBias(
-        void* raw, uint8_t rootSlot, uint32_t& outBiasBytes) noexcept;
     static bool ResolveRootAddress(
         void* raw, uint8_t rootSlot, uint64_t& outTitleVa) noexcept;
 };

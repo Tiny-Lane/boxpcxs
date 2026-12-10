@@ -59,7 +59,6 @@
 #include <vector>
 
 namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
-UINT64 TrimIdleCmdListStagingPools(UINT64 targetUploadBytes, UINT64 targetReadbackBytes) noexcept;
 void ReleaseCmdListStagingPoolsForDevice(ID3D12Device* device) noexcept;
 } // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal
 
@@ -68,10 +67,6 @@ using MirrorSyncClockMsFn = UINT64 (*)() noexcept;
 MirrorSyncClockMsFn SetMirrorSyncClockMsProvider(MirrorSyncClockMsFn fn) noexcept;
 void ResetMirrorSyncCadenceState() noexcept;
 } // namespace pc_compat::d3d12_internal::queue_state_detail
-
-namespace pc_compat::scarlett_compute {
-UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget, UINT64 pressureTargetBytes = 0ull) noexcept;
-} // namespace pc_compat::scarlett_compute
 
 namespace pc_compat::uma_coherency_test {
 
@@ -148,12 +143,10 @@ ULONG ProbeComRefCount(IUnknown* obj) noexcept;
 
 // RAII VirtualAlloc guard with optional RO-guard disarm on exit.
 // Allocation/free core is delegated to test_fixtures::ScopedVirtualAlloc;
-// ptr/bytes mirror mem_ for callers that read .ptr directly, and the disarm
-// step in Release (VirtualProtect, then DisarmRange, before freeing) is retained.
+// ptr/bytes mirror mem_ for callers that read .ptr directly.
 struct ScopedVirtualMem {
     void* ptr = nullptr;
     SIZE_T bytes = 0u;
-    bool disarmRoGuard = false;
 
     ScopedVirtualMem() = default;
     ScopedVirtualMem(const ScopedVirtualMem&) = delete;
@@ -162,8 +155,7 @@ struct ScopedVirtualMem {
     bool Allocate(
         SIZE_T allocBytes,
         DWORD allocType = MEM_RESERVE | MEM_COMMIT,
-        DWORD protect = PAGE_READWRITE,
-        bool disarmOnExit = false) noexcept
+        DWORD protect = PAGE_READWRITE) noexcept
     {
         Release();
         if (!mem_.Allocate(allocBytes, allocType, protect)) {
@@ -171,7 +163,6 @@ struct ScopedVirtualMem {
         }
         ptr = mem_.Get();
         bytes = allocBytes;
-        disarmRoGuard = disarmOnExit;
         return true;
     }
 
@@ -180,16 +171,9 @@ struct ScopedVirtualMem {
         if (!ptr) {
             return;
         }
-        if (disarmRoGuard && bytes > 0u) {
-            DWORD oldProt = 0u;
-            VirtualProtect(ptr, bytes, PAGE_READWRITE, &oldProt);
-            pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(
-                reinterpret_cast<UINT64>(ptr), bytes);
-        }
         mem_.Reset();
         ptr = nullptr;
         bytes = 0u;
-        disarmRoGuard = false;
     }
 
     ~ScopedVirtualMem() noexcept { Release(); }
@@ -332,7 +316,6 @@ struct MirroredHeapFixture {
 struct DeferredMirrorTestDecoder {
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     ID3D12Resource* buffer = nullptr;
-    UINT deferredProbes = 0u;
 
     void Attach(Bridge& bridge) noexcept;
     static HRESULT StageTexture(Bridge& bridge, SIZE_T slot) noexcept;

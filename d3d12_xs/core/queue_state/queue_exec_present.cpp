@@ -26,10 +26,6 @@
 #include "../gpu_pass_profiler.h"
 #include "../../uma_upload/uma_auxiliary_queue_wait.h"
 
-namespace pc_compat::scarlett_compute {
-UINT64 SweepIdleUmaRootPoolsToBudget(bool trimActiveToBudget, UINT64 pressureTargetBytes = 0ull) noexcept;
-} // namespace pc_compat::scarlett_compute
-
 namespace pc_compat::d3d12_internal {
 
 using namespace queue_state_detail;
@@ -1818,11 +1814,11 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
     if (FAILED(hr)) {
         LogDeviceRemovedOnce(self, "PresentX", hr, count, 0ull);
     }
-    std::shared_ptr<pc_compat::ScarlettVramBudget> budget = self->vramBudget.lock();
+    std::shared_ptr<pc_compat::PhysicalMemoryAccount> budget = self->vramBudget.lock();
     if (!budget) {
-        budget = LookupVramBudgetForSharedState(self->activePassShared.get());
+        budget = LookupPhysicalAccountForSharedState(self->activePassShared.get());
         if (!budget) {
-            budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
+            budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount();
         }
         if (budget) {
             self->vramBudget = budget;
@@ -1833,23 +1829,6 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         if (timePresent) {
             QueryPerformanceCounter(&reclaimStart);
         }
-        budget->RefreshMemoryInfo(false);
-        const auto preSweepBudget = budget->SnapshotStats();
-        const UINT64 dxgiBudgetPctUnit = preSweepBudget.dxgiLocalBudgetBytes / 100ull;
-        const bool hardTrimUmaRoot =
-            (dxgiBudgetPctUnit > 0ull && preSweepBudget.dxgiLocalUsageBytes >= dxgiBudgetPctUnit * 86ull) ||
-            (dxgiBudgetPctUnit == 0ull && budget->IsL1UnderPressure());
-        const bool softTrimUmaRoot =
-            !hardTrimUmaRoot &&
-            dxgiBudgetPctUnit > 0ull &&
-            preSweepBudget.dxgiLocalUsageBytes >= dxgiBudgetPctUnit * 84ull;
-        constexpr UINT64 kUmaRootSoftPressureTargetBytes = 112ull * 1024ull * 1024ull;
-        if (pc_compat::scarlett_compute::SweepIdleUmaRootPoolsToBudget(
-                hardTrimUmaRoot || softTrimUmaRoot,
-                softTrimUmaRoot ? kUmaRootSoftPressureTargetBytes : 0ull) >=
-            (4ull * 1024ull * 1024ull)) {
-            budget->RefreshMemoryInfo(true);
-        }
         const UINT64 curMaintFrame = self->activePassShared
             ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
             : pc_compat::srv_backing::UmaTextureRecencyTracker::Instance().CurrentFrame();
@@ -1859,9 +1838,8 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             self->activePassShared,
             srvBackingHold.get(),
             descriptorsHold.get(),
-            budget.get(),
+            budget,
             curMaintFrame);
-        budget->TriggerReclaimIfNeeded(0ull);
         if (timePresent) {
             QueryPerformanceCounter(&reclaimEnd);
         }
@@ -1928,19 +1906,16 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
             const char* umaMode = vs.isUma ? (vs.isCacheCoherentUma ? "ccUMA" : "UMA") : "discrete";
             pc_compat::Trace("[pc_compat][vram] #%llu mode=%s L1=%.1fMB L0=%.1fMB lazy=%.1fMB srvTex=%.1fMB "
-                             "dxgiLocal=%.1f/%.1fMB dxgiNonLocal=%.1f/%.1fMB targetL1=%.1fMB reclaims=%llu",
+                             "cardTracked=%.1f/%.1fMB pcTracked=%.1fMB",
                              static_cast<unsigned long long>(frameIdx),
                              umaMode,
                              static_cast<double>(vs.liveUmaL1Bytes) * kInvMiB,
                              static_cast<double>(vs.liveUmaL0Bytes) * kInvMiB,
                              static_cast<double>(vs.liveLazyDeferredUmaBytes) * kInvMiB,
                              static_cast<double>(vs.liveSrvTexL1Bytes) * kInvMiB,
-                             static_cast<double>(vs.dxgiLocalUsageBytes) * kInvMiB,
-                             static_cast<double>(vs.dxgiLocalBudgetBytes) * kInvMiB,
-                             static_cast<double>(vs.dxgiNonLocalUsageBytes) * kInvMiB,
-                             static_cast<double>(vs.dxgiNonLocalBudgetBytes) * kInvMiB,
-                             static_cast<double>(vs.targetL1Bytes) * kInvMiB,
-                             static_cast<unsigned long long>(vs.reclaimTriggers));
+                             static_cast<double>(vs.totalCardTrackedBytes) * kInvMiB,
+                             static_cast<double>(vs.dedicatedBytes) * kInvMiB,
+                             static_cast<double>(vs.totalPcTrackedBytes) * kInvMiB);
         }
     }
     pc_compat::ScarlettCaptureFrame confirmedCaptureFrame{};
@@ -3271,28 +3246,16 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                                 }
                             }
                         }
-                        if (allowDeferredUmaTex) {
-                            std::shared_ptr<pc_compat::ScarlettVramBudget> budget = self->vramBudget.lock();
-                            if (!budget) {
-                                budget = LookupVramBudgetForSharedState(self->activePassShared.get());
-                                if (!budget) {
-                                    budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
-                                }
-                            }
-                            if (budget && budget->IsSrvCacheUnderPressure()) {
-                                allowDeferredUmaTex = false;
-                            }
-                        }
+                        // No budget-pressure gate: deferred UMA texture upgrades
+                        // are not throttled by memory accounting.
                     }
 
                     // Mirror raw-memcpy'd descriptor slots ONLY in placed shader-visible heaps
                     // collected in the single-pass SubmissionAccessEnvelope (P03), keeping
                     // deferred UMA texture upgrades decoupled and budgeted via allowDeferredUmaTex.
-                    constexpr UINT kUnthrottledDirectVisibleSlots = (std::numeric_limits<UINT>::max)();
                     pc_compat::ScarlettDescriptorBridge::MirroredHeapSubmissionSyncOptions syncOpts{};
                     syncOpts.queryWriteWatch = queryWwFn;
                     syncOpts.hasWriteWatch = hasWwFn;
-                    syncOpts.maxFallbackPrefixSlots = kUnthrottledDirectVisibleSlots;
                     syncOpts.allowDeferredUmaTex = allowDeferredUmaTex;
                     if (needSyncAllHeaps) {
                         syncOpts.touchedVisibleHeaps = {};
@@ -4338,7 +4301,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                             tlExecScratch.PushUniqueKeepAlive(lease);
                         }
                         result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-                            self->submission, native, timestamps, keepAlive, true, allListDevicesValidated,
+                            self->submission, native, timestamps, keepAlive, allListDevicesValidated,
                             /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr,
                             completionFenceOut, &readbackOrder.nativeExecuted, prologueCount,
                             [](const void* context, UINT64 fenceValue) noexcept {
@@ -5518,30 +5481,29 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<double>(asyncTel.orderedAdmissionMutexHoldTicks) * msPerTick));
         }
 
-        std::shared_ptr<pc_compat::ScarlettVramBudget> budget =
-            pc_compat::ScarlettVramBudget::GetPrimaryInstance();
+        std::shared_ptr<pc_compat::PhysicalMemoryAccount> budget =
+            pc_compat::PhysicalMemoryAccount::GetPrimaryAccount();
         if (!budget) {
-            budget = LookupVramBudgetForSharedState(nullptr);
+            budget = LookupPhysicalAccountForSharedState(nullptr);
         }
         if (budget) {
             const auto vs = budget->SnapshotStats();
             constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
             const char* umaMode = vs.isUma ? (vs.isCacheCoherentUma ? "ccUMA" : "UMA") : "discrete";
             // Keep the legacy process-wide active pool gauge distinct from the
-            // native heaps still charged to this budget.
+            // native heaps still charged to this account.
             const UINT64 processActivePlacedTexHeapBytes =
                 pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapCapacityBytes();
             appendFmt(std::snprintf(
                 line, sizeof(line),
-                "[pc_compat][vram_snapshot] mode=%s gpuUploadHeap=%u dxgiLocalUsageMB=%.1f dxgiLocalBudgetMB=%.1f "
-                "dxgiNonLocalUsageMB=%.1f srvTexMB=%.1f umaL1MB=%.1f internalL1MB=%.1f "
+                "[pc_compat][vram_snapshot] mode=%s gpuUploadHeap=%u cardTrackedMB=%.1f pcTrackedMB=%.1f "
+                "srvTexMB=%.1f umaL1MB=%.1f internalL1MB=%.1f "
                 "stagingMB=%.1f gpuUploadPoolsMB=%.1f placedTexHeapMB=%.1f inPlaceHeapMB=%.1f "
-                "reclaims=%llu avgKeepAlivePerExec=%.1f budgetPlacedTexHeapMB=%.1f\n",
+                "avgKeepAlivePerExec=%.1f budgetPlacedTexHeapMB=%.1f\n",
                 umaMode,
                 vs.gpuUploadHeapSupported ? 1u : 0u,
-                static_cast<double>(vs.dxgiLocalUsageBytes) * kInvMiB,
-                static_cast<double>(vs.dxgiLocalBudgetBytes) * kInvMiB,
-                static_cast<double>(vs.dxgiNonLocalUsageBytes) * kInvMiB,
+                static_cast<double>(vs.totalCardTrackedBytes) * kInvMiB,
+                static_cast<double>(vs.totalPcTrackedBytes) * kInvMiB,
                 static_cast<double>(vs.liveSrvTexL1Bytes) * kInvMiB,
                 static_cast<double>(vs.liveUmaL1Bytes) * kInvMiB,
                 static_cast<double>(vs.liveInternalL1Bytes) * kInvMiB,
@@ -5549,7 +5511,6 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<double>(vs.livePooledGpuUploadBytes) * kInvMiB,
                 static_cast<double>(processActivePlacedTexHeapBytes) * kInvMiB,
                 static_cast<double>(vs.liveInPlaceHeapBytes) * kInvMiB,
-                static_cast<unsigned long long>(vs.reclaimTriggers),
                 avgKeepAlive,
                 static_cast<double>(vs.budgetPlacedTexHeapBytes) * kInvMiB));
         } else {

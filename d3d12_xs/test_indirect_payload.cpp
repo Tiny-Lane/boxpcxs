@@ -288,12 +288,6 @@ int TestPhysicalBudgetStreamedAccountingCpu()
         CHECK(placed.streamedHeapFreeBytes == 24ull * kMiB);
         CHECK(placed.PoolBytes(pool, card) == 40ull * kMiB);
         CHECK(placed.TotalBytes(card) == 64ull * kMiB);
-        const ResourceClassBreakdown c = placed.ComputeCardClassBreakdown(placed.TotalBytes(card));
-        CHECK(c.titleDemandBytes == 40ull * kMiB);
-        CHECK(c.cacheBytes == 24ull * kMiB);
-        CHECK(c.placeableBytes == 0ull);
-        CHECK(c.requiredBytes == 0ull);
-        CHECK(c.unattributedCardBytes == 0ull);
 
         acct.AddPoolBytes(pool, card, 80ull * kMiB); // independent committed storage
         acct.AddLogicalSrvTextureBytes(80ull * kMiB);
@@ -305,10 +299,6 @@ int TestPhysicalBudgetStreamedAccountingCpu()
         CHECK(mixed.StreamedAllocationBytes(card) == 144ull * kMiB);
         CHECK(acct.StreamedAllocationBytes(card) == 144ull * kMiB);
         CHECK(mixed.TotalBytes(card) == 144ull * kMiB);
-        const auto mixedClasses = mixed.ComputeCardClassBreakdown(mixed.TotalBytes(card));
-        CHECK(mixedClasses.titleDemandBytes == 120ull * kMiB);
-        CHECK(mixedClasses.cacheBytes == 24ull * kMiB);
-        CHECK(mixedClasses.unattributedCardBytes == 0ull);
 
         acct.SubLogicalSrvTextureBytes(120ull * kMiB);
         const PhysicalMemorySnapshot unbound = acct.Snapshot();
@@ -348,23 +338,6 @@ int TestPhysicalBudgetStreamedAccountingCpu()
         CHECK(snap.StreamedAllocationBytes(pc) == 80ull * kMiB);
         CHECK(acct.StreamedAllocationBytes(pc) == 80ull * kMiB);
         CHECK(snap.streamedHeapFreeBytes == 24ull * kMiB);
-    }
-
-    // Kept-cache reclassification is bounded by occupied Streamed/Card bytes.
-    {
-        PhysicalMemoryAccount acct{};
-        acct.AddPoolBytes(PhysicalMemoryPool::Streamed, PhysicalMemoryPlace::Card, 40ull * kMiB);
-        acct.AddPoolBytes(PhysicalMemoryPool::Geometry, PhysicalMemoryPlace::Card, 30ull * kMiB);
-        acct.SetKeptCacheBytes(80ull * kMiB);
-
-        const PhysicalMemorySnapshot snap = acct.Snapshot();
-        const ResourceClassBreakdown c =
-            snap.ComputeCardClassBreakdown(snap.TotalBytes(PhysicalMemoryPlace::Card));
-        CHECK(c.cacheBytes == 40ull * kMiB);
-        CHECK(c.titleDemandBytes == 30ull * kMiB);
-        CHECK(c.placeableBytes == 0ull);
-        CHECK(c.requiredBytes == 0ull);
-        CHECK(c.unattributedCardBytes == 0ull);
     }
 
     return 0;

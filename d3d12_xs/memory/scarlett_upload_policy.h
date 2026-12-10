@@ -7,7 +7,7 @@
 
 #include "scarlett_memory_domains.h"
 #include "../scarlett_gpu_shared_memory.h"
-#include "../scarlett_vram_budget.h"
+#include "scarlett_physical_budget.h"
 
 #include <cstdint>
 
@@ -15,15 +15,13 @@ namespace pc_compat {
 
 static_assert(kScarlettInPlaceMinBytes == ScarlettInPlaceHeap::kAlignmentBytes,
               "kScarlettInPlaceMinBytes must match ScarlettInPlaceHeap::kAlignmentBytes");
-static_assert(kScarlettDefaultLargeBufferSpillBytes == ScarlettVramBudget::kLargeBufferThresholdBytes,
-              "kScarlettDefaultLargeBufferSpillBytes must match ScarlettVramBudget::kLargeBufferThresholdBytes");
+static_assert(kScarlettDefaultLargeBufferSpillBytes == 16ull * 1024ull * 1024ull,
+              "kScarlettDefaultLargeBufferSpillBytes must be 16 MiB");
 
 struct GpuUploadHeadroomState {
     bool hardwareSupported = false;
     bool hasBudget = false;
-    bool hasLocalBudget = false;
     bool localVramUnderPressure = false;
-    bool nonLocalUnderPressure = false;
     bool isUma = false;
     bool isCacheCoherentUma = false;
     bool inPlaceAddressSupported = false;
@@ -34,11 +32,9 @@ struct GpuUploadHeadroomState {
     bool inPlaceFileMappingUavSupported = false;
     bool inPlacePlacedBufferUavSupported = false;
     uint64_t availableLocalUploadHeadroomBytes = 0;
-    uint64_t availableLocalHeadroomBytes = 0;
     uint64_t maxSingleDirectUploadBytes = 0;
     uint64_t maxBarStagingBudgetBytes = 0;
     uint64_t maxBarCopyBytes = 0;
-    uint64_t dynamicLargeBufferSpillBytes = 0;
 };
 
 // Checks PC_COMPAT_GPU_UPLOAD_HEAP environment toggle (enabled unless explicitly set to "0").
@@ -92,9 +88,7 @@ inline bool SupportsDiscreteGpuUploadHeap(ID3D12Device* device) noexcept
 
 // Query local headroom for BAR/GPU_UPLOAD and pressure and caps for staging/in-place placement.
 inline GpuUploadHeadroomState QueryDynamicGpuUploadHeadroom(
-    ID3D12Device* device,
-    const ScarlettVramBudget* budget = nullptr,
-    uint64_t barSlabBytes = 8ull * 1024ull * 1024ull) noexcept
+    ID3D12Device* device) noexcept
 {
     GpuUploadHeadroomState state{};
     state.hardwareSupported = SupportsDiscreteGpuUploadHeap(device);
@@ -114,36 +108,6 @@ inline GpuUploadHeadroomState QueryDynamicGpuUploadHeadroom(
         state.inPlacePlacedBufferUavSupported = inPlaceCaps.supportsPlacedBufferUav;
     }
 
-    std::shared_ptr<ScarlettVramBudget> primaryHold;
-    const ScarlettVramBudget* activeBudget = budget;
-    if (!activeBudget) {
-        primaryHold = ScarlettVramBudget::GetPrimaryInstance();
-        activeBudget = primaryHold.get();
-    }
-    if (!activeBudget) {
-        return state;
-    }
-
-    const auto dyn = activeBudget->ComputeDynamicBudgetThresholds(barSlabBytes);
-    state.isUma = dyn.isUma;
-    state.isCacheCoherentUma = dyn.isCacheCoherentUma;
-    state.hasLocalBudget = dyn.hasLocalBudget;
-    state.hasBudget = dyn.hasLocalBudget || dyn.hasNonLocalBudget;
-    if (!state.hasBudget) {
-        return state;
-    }
-
-    state.localVramUnderPressure = dyn.localUnderPressure;
-    state.nonLocalUnderPressure = dyn.nonLocalUnderPressure;
-    state.availableLocalHeadroomBytes = dyn.availableLocalHeadroomBytes;
-    state.dynamicLargeBufferSpillBytes = dyn.largeBufferSpillBytes;
-
-    if (state.hardwareSupported) {
-        state.availableLocalUploadHeadroomBytes = dyn.availableLocalUploadHeadroomBytes;
-        state.maxSingleDirectUploadBytes = dyn.directUploadMaxBytes;
-        state.maxBarStagingBudgetBytes = dyn.barStagingBudgetBytes;
-        state.maxBarCopyBytes = dyn.barCopyMaxBytes;
-    }
     return state;
 }
 
@@ -208,39 +172,20 @@ inline ScarlettPlacementDecision EvaluateScarlettResourcePlacementFromHeadroom(
         env.gpuUploadPolicyEnabled = gpuUploadAllowed;
     }
 
-    ScarlettResourcePlacementRequest effectiveRequest = request;
-    // Use the same budget observation for exhaustion and placement. A non-local-only
-    // observation must not turn an unknown local budget into zero headroom.
-    effectiveRequest.localVramBudgetExhausted = request.localVramBudgetExhausted ||
-        (!headroom.isUma && headroom.hasLocalBudget &&
-         request.byteSize > headroom.availableLocalHeadroomBytes);
-    if (headroom.hasBudget) {
-        effectiveRequest.localVramUnderPressure =
-            effectiveRequest.localVramUnderPressure || headroom.localVramUnderPressure;
-        effectiveRequest.nonLocalUnderPressure =
-            effectiveRequest.nonLocalUnderPressure || headroom.nonLocalUnderPressure;
-        if (!effectiveRequest.availableLocalUploadHeadroomBytes.has_value()) {
-            effectiveRequest.availableLocalUploadHeadroomBytes =
-                headroom.availableLocalUploadHeadroomBytes;
-        }
-        if (effectiveRequest.largeBufferSpillBytes == 0ull) {
-            effectiveRequest.largeBufferSpillBytes = headroom.dynamicLargeBufferSpillBytes;
-        }
-    }
-    return DecideScarlettResourcePlacement(effectiveRequest, env);
+    // No budget observation exists: placement requests keep exactly the
+    // caller-provided pressure/budget fields.
+    return DecideScarlettResourcePlacement(request, env);
 }
 
-// Unified device+budget placement entry point wrapping DecideScarlettResourcePlacement.
+// Unified device placement entry point wrapping DecideScarlettResourcePlacement.
 inline ScarlettPlacementDecision EvaluateScarlettResourcePlacement(
     ID3D12Device* device,
     const ScarlettResourcePlacementRequest& request,
-    const ScarlettVramBudget* budget = nullptr,
-    uint64_t barSlabBytes = 8ull * 1024ull * 1024ull,
     bool staticGraphicsInPlaceEnabled = false,
     bool inPlaceUavOptIn = false,
     const MemoryArchitecture* knownArchitecture = nullptr) noexcept
 {
-    const auto headroom = QueryDynamicGpuUploadHeadroom(device, budget, barSlabBytes);
+    const auto headroom = QueryDynamicGpuUploadHeadroom(device);
     return EvaluateScarlettResourcePlacementFromHeadroom(
         headroom, request, QueryScarlettInPlaceHeapMode(),
         staticGraphicsInPlaceEnabled, inPlaceUavOptIn, knownArchitecture);

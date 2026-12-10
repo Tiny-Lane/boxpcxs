@@ -57,7 +57,7 @@ void LogDeviceRemovedOnce(
     ScarlettCommandQueue* queue, const char* operation, HRESULT hr,
     UINT count, UINT64 frameToken) noexcept;
 
-std::shared_ptr<pc_compat::ScarlettVramBudget> LookupVramBudgetForSharedState(
+std::shared_ptr<pc_compat::PhysicalMemoryAccount> LookupPhysicalAccountForSharedState(
     const ActivePassSharedState* shared) noexcept;
 
 inline bool OrderedAsyncSubmitEnabledUncached() noexcept
@@ -69,9 +69,6 @@ inline bool OrderedAsyncSubmitEnabledUncached() noexcept
 
 inline bool OrderedAsyncSubmitEnabled() noexcept
 {
-    if (ShouldBypassEnvVarCache()) {
-        return OrderedAsyncSubmitEnabledUncached();
-    }
     static const bool s_cached = OrderedAsyncSubmitEnabledUncached();
     return s_cached;
 }
@@ -103,9 +100,6 @@ inline uint32_t OrderedAsyncSubmitMaxDepthUncached() noexcept
 
 inline uint32_t OrderedAsyncSubmitMaxDepth() noexcept
 {
-    if (ShouldBypassEnvVarCache()) {
-        return OrderedAsyncSubmitMaxDepthUncached();
-    }
     static const uint32_t s_cached = OrderedAsyncSubmitMaxDepthUncached();
     return s_cached;
 }

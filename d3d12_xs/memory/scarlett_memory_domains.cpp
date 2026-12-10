@@ -319,15 +319,7 @@ bool CanUseDirectGpuUploadHeap(const ScarlettResourcePlacementRequest& request,
         return false;
     }
     if (request.uploadPathOnly) {
-        if (!env.hasLiveBudget) {
-            return true;
-        }
-        if (request.localVramUnderPressure || !request.availableLocalUploadHeadroomBytes.has_value()) {
-            return false;
-        }
-        const uint64_t headroom = *request.availableLocalUploadHeadroomBytes;
-        const uint64_t maxSingle = env.maxSingleDirectUploadBytes;
-        return request.byteSize <= headroom && request.byteSize <= maxSingle;
+        return true;
     }
     if (!effectiveCpuWriteFrequent || request.hasTitleAddress || request.localVramUnderPressure) {
         return false;
@@ -888,7 +880,7 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
         if (env.architecture.uma && isBuffer && !effectiveGpuWrite) {
             const bool preferUmaWriteBack =
                 env.architecture.cacheCoherentUma &&
-                (requestedUpload || decision.xmemSemantics.cpuCacheable || env.hasLiveBudget);
+                (requestedUpload || decision.xmemSemantics.cpuCacheable);
             if (preferUmaWriteBack) {
                 return finishShared(
                     ScarlettBackingStrategy::UmaWriteBackL0, MemoryPool::SharedLocal,

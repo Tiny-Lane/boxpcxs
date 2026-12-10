@@ -866,9 +866,9 @@ int RunDirectCbvRoGuardColdSkipAndMutation()
     }
 
     // 1. Initial sync establishes mirror sigs/hashes, then 3 clean submits must arm all 3 CBV pages RO.
-    (void)fx.bridge->SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, fx.visSlotCount, false});
+    (void)fx.bridge->SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
     for (int s = 0; s < 3; ++s) {
-        const UINT synced = fx.bridge->SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, fx.visSlotCount, false});
+        const UINT synced = fx.bridge->SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
         if (synced != 0u) {
             std::printf("FAIL: PHASE18 expected 0 synced on clean pass %d, got %u\n", s, synced);
             return 1;
@@ -889,7 +889,7 @@ int RunDirectCbvRoGuardColdSkipAndMutation()
     }
 
     // 2. Clean 4th submit hits O(1) cold-armed fast exit with 0 synced and pages still RO.
-    if (fx.bridge->SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, fx.visSlotCount, false}) != 0u) {
+    if (fx.bridge->SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false}) != 0u) {
         std::puts("FAIL: PHASE18 clean O(1) pass returned non-zero");
         return 1;
     }
@@ -898,7 +898,7 @@ int RunDirectCbvRoGuardColdSkipAndMutation()
     //    while cold cbvPages[1..2] remain PAGE_READONLY!
     const uint32_t mutatedWord = 0x18ABCDEFu;
     std::memcpy(cbvPages[0].ptr, &mutatedWord, sizeof(mutatedWord));
-    const UINT refreshedShared = fx.bridge->SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, fx.visSlotCount, false});
+    const UINT refreshedShared = fx.bridge->SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
     if (refreshedShared != 2u) {
         std::printf("FAIL: PHASE18 expected 2 refreshed slots sharing cbvPages[0], got %u\n", refreshedShared);
         return 1;
@@ -918,7 +918,7 @@ int RunDirectCbvRoGuardColdSkipAndMutation()
         std::puts("FAIL: PHASE18 CBV erase failed");
         return 1;
     }
-    (void)fx.bridge->SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, fx.visSlotCount, false});
+    (void)fx.bridge->SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
     {
         MEMORY_BASIC_INFORMATION mbi2{};
         if (VirtualQuery(cbvPages[2].ptr, &mbi2, sizeof(mbi2)) == 0u ||
@@ -1387,9 +1387,9 @@ int RunMirrorRoUnarmedFastSkipAndMutation()
     }
 
     // 1. Initial sync + 2 quiet submits arm all direct-visible mirror blocks -> unarmed list becomes empty.
-    (void)bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false});
+    (void)bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
     for (int s = 0; s < 2; ++s) {
-        if (bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false}) != 0u) {
+        if (bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false}) != 0u) {
             std::printf("FAIL: PHASE20 expected 0 synced on quiet pass %d\n", s);
             return 1;
         }
@@ -1402,7 +1402,7 @@ int RunMirrorRoUnarmedFastSkipAndMutation()
     }
 
     // 2. Clean submit on 0-iteration O(unarmed) fast path returns 0 and keeps all blocks armed.
-    if (bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false}) != 0u ||
+    if (bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false}) != 0u ||
         visHeap->MirrorRoArmedCount() != expectedBlocks || visHeap->MirrorRoUnarmedCount() != 0u) {
         std::puts("FAIL: PHASE20 0-iteration O(unarmed) fast path failed");
         return 1;
@@ -1410,7 +1410,7 @@ int RunMirrorRoUnarmedFastSkipAndMutation()
 
     // 3. Raw CPU memcpy into armed block 0 triggers VEH disarm on block 0.
     std::memcpy(visMem.ptr + 0u * sizeof(Bridge::CpuMirrorToken), &cpuToks[0], sizeof(Bridge::CpuMirrorToken));
-    const UINT s3 = bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false});
+    const UINT s3 = bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
     if (s3 < 1u || visHeap->MirrorRoArmedCount() != (expectedBlocks - 1u) || visHeap->MirrorRoUnarmedCount() != 1u) {
         std::printf("FAIL: PHASE20 block 0 VEH mutation failed (synced=%u armed=%llu unarmed=%zu)\n",
             s3, static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
@@ -1421,7 +1421,7 @@ int RunMirrorRoUnarmedFastSkipAndMutation()
     // 4. Raw CPU memcpy into already-unarmed block 0 (slot 1) MUST be caught by the O(unarmed)
     //    fast path while remaining direct-visible blocks stay PAGE_READONLY armed!
     std::memcpy(visMem.ptr + 1u * sizeof(Bridge::CpuMirrorToken), &cpuToks[1], sizeof(Bridge::CpuMirrorToken));
-    const UINT s4 = bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false});
+    const UINT s4 = bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
     if (s4 < 1u || visHeap->MirrorRoArmedCount() != (expectedBlocks - 1u) || visHeap->MirrorRoUnarmedCount() != 1u) {
         std::printf("FAIL: PHASE20 O(unarmed) fast path missed unarmed block 0 write (synced=%u armed=%llu unarmed=%zu)\n",
             s4, static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
@@ -1432,7 +1432,7 @@ int RunMirrorRoUnarmedFastSkipAndMutation()
     // 5. Raw CPU memcpy into armed block 2 (slot 2 * 2048 = 4096) breaks out of O(unarmed) fast path
     //    via VEH fault, syncs slot 4096, and updates summary to (expectedBlocks - 2) armed / 2 unarmed!
     std::memcpy(visMem.ptr + (2u * 2048u) * sizeof(Bridge::CpuMirrorToken), &cpuToks[0], sizeof(Bridge::CpuMirrorToken));
-    const UINT s5 = bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false});
+    const UINT s5 = bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
     if (s5 < 1u || visHeap->MirrorRoArmedCount() != (expectedBlocks - 2u) || visHeap->MirrorRoUnarmedCount() != 2u) {
         std::printf("FAIL: PHASE20 armed block 2 VEH breakout failed (synced=%u armed=%llu unarmed=%zu)\n",
             s5, static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
@@ -1478,7 +1478,7 @@ int RunMirrorRoUnarmedFastSkipAndMutation()
     constexpr UINT kViewAddressSlot = 2u;
     const auto publishMirror = [&](const Bridge::CpuMirrorToken& token) {
         std::memcpy(visMem.ptr + kViewAddressSlot * sizeof(token), &token, sizeof(token));
-        return bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false}) != 0u;
+        return bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false}) != 0u;
     };
     if (!publishMirror(cpuToks[3])) {
         std::puts("FAIL: PHASE20 mirror before first t251 binding");
@@ -1754,9 +1754,9 @@ int RunWbAvx2HashAndMirrorFastPath()
             }
             std::memcpy(visMem.ptr, &cpuToks[0], sizeof(Bridge::CpuMirrorToken));
             // Sync + 2 quiet submits arm all direct-visible blocks.
-            (void)bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false});
-            (void)bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false});
-            (void)bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false});
+            (void)bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
+            (void)bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
+            (void)bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
             const uint64_t armedBefore = visHeap->MirrorRoArmedCount();
             if (armedBefore < 4ull || visHeap->MirrorRoUnarmedCount() != 0u) {
                 std::printf("FAIL: PHASE21 Part C expected >=4 armed / 0 unarmed, got %llu / %zu\n",
@@ -1766,7 +1766,7 @@ int RunWbAvx2HashAndMirrorFastPath()
             // Clear token sig on slot 0 (inside armed block 0) -> sets anySigCleared + forceDirtyBits[0].
             // O(unarmed + forceDirty) fast path must re-sync slot 0 while keeping all blocks armed!
             visHeap->ClearLastSyncedTokenSig(0u, true);
-            const UINT resynced = bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false});
+            const UINT resynced = bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
             if (resynced < 1u || visHeap->MirrorRoArmedCount() != armedBefore || visHeap->MirrorRoUnarmedCount() != 0u) {
                 std::printf("FAIL: PHASE21 Part C armed forceDirty resync failed (resynced=%u armed=%llu/%llu unarmed=%zu)\n",
                     resynced, static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
@@ -1777,7 +1777,7 @@ int RunWbAvx2HashAndMirrorFastPath()
             // keep all other armed blocks armed via CollectFaultPagesOverlapRangesSince!
             std::memcpy(visMem.ptr + (2u * 2048u) * sizeof(Bridge::CpuMirrorToken),
                 &cpuToks[0], sizeof(Bridge::CpuMirrorToken));
-            const UINT faultSynced = bridge.SyncTouchedMirroredHeapsForSubmission({nullptr, nullptr, visSlots, false});
+            const UINT faultSynced = bridge.SyncTouchedMirroredHeapsForSubmission({.queryWriteWatch = nullptr, .hasWriteWatch = nullptr, .allowDeferredUmaTex = false});
             if (faultSynced < 1u || visHeap->MirrorRoArmedCount() != (armedBefore - 1ull) ||
                 visHeap->MirrorRoUnarmedCount() != 1u) {
                 std::printf("FAIL: PHASE22 targeted fault disarm failed (synced=%u armed=%llu/%llu unarmed=%zu)\n",
@@ -1842,7 +1842,6 @@ int RunWbAvx2HashAndMirrorFastPath()
                     liveSh1.Reset();
                     liveSh2.Reset();
                     bridge.ForgetMirroredResource(buf0.Get(), true, false);
-                    (void)bridge.TrimUnalignedRawBufferShadows(65536ull);
                     if (!bridge.AcquireUnalignedRawBufferShadow(buf0.Get(), 36ull, 4096ull, false, liveSh3) || !liveSh3) {
                         std::puts("FAIL: PHASE24 live UnalignedRawBufferShadowPool recycled Acquire failed");
                         return 1;
@@ -1907,7 +1906,6 @@ int RunWbAvx2HashAndMirrorFastPath()
                         return 1;
                     }
                     liveSh6M.Reset();
-                    (void)bridge.TrimUnalignedRawBufferShadows(0ull);
                 }
 
                 Bridge::DeferredUmaTexMirrorDesc arrSrgb{};
@@ -1951,7 +1949,7 @@ int RunWbAvx2HashAndMirrorFastPath()
 // Historical ID: Phase 30 Parts B (Bug #1A-7 / R15), C & C2 (Bug #1A-8b / #1A-9), and N7d (R25c).
 // Projected 80B struct 24B GPU-written gap preservation under RO-guard, aligned
 // and unaligned shared-tail 4 KiB OS page WriteWatch guards, and RO-guarded
-// writable completion qword + unconditional work heartbeat monotonicity.
+// writable completion qword.
 int RunRoGuardProjectedGapAndUnalignedTail()
 {
     using Microsoft::WRL::ComPtr;
@@ -2221,19 +2219,7 @@ int RunRoGuardProjectedGapAndUnalignedTail()
     }
 
         {
-            // Part N7d (R25c FastQueryWritableCompletionQword RO-guard hardening +
-            // unconditional work heartbeat monotonicity).
-            const UINT64 hbBefore =
-                pc_compat::d3d12_internal::GetPhaseProfileCounters().unconditionalWorkHeartbeat.load();
-            pc_compat::d3d12_internal::NoteUnconditionalWorkHeartbeat(3ull);
-            const UINT64 hbAfter =
-                pc_compat::d3d12_internal::GetPhaseProfileCounters().unconditionalWorkHeartbeat.load();
-            if (hbAfter < hbBefore + 3ull) {
-                std::printf("FAIL: PHASE30 Part N7d unconditionalWorkHeartbeat did not advance (%llu -> %llu)\n",
-                    static_cast<unsigned long long>(hbBefore),
-                    static_cast<unsigned long long>(hbAfter));
-                return 1;
-            }
+            // Part N7d (R25c FastQueryWritableCompletionQword RO-guard hardening).
 
             void* pagePtr = VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             struct PageGuard {
@@ -2278,7 +2264,7 @@ int RunRoGuardProjectedGapAndUnalignedTail()
             }
         }
 
-    std::puts("PASS: RO-guard projected 24B gap preservation, aligned/unaligned shared-tail WW guards, and completion qword/heartbeat verified");
+    std::puts("PASS: RO-guard projected 24B gap preservation, aligned/unaligned shared-tail WW guards, and completion qword verified");
     return kTestRcPass;
 }
 

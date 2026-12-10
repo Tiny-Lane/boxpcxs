@@ -270,12 +270,11 @@ inline void SetDecodedBufferMeta(
     UINT numElements,
     UINT stride,
     D3D12_BUFFER_SRV_FLAGS flags,
-    UINT64 resolvedOffset,
-    bool isTaggedFallback) noexcept
+    UINT64 resolvedOffset) noexcept
 {
     if (outBufMeta) {
         *outBufMeta = {titleAddr, resByteSize, firstElement, numElements,
-                       stride, static_cast<UINT>(flags), resolvedOffset, isTaggedFallback};
+                       stride, static_cast<UINT>(flags), resolvedOffset};
     }
 }
 
@@ -3191,12 +3190,10 @@ private:
         if (FAILED(mapHr) || !mapped) {
             return FAILED(mapHr) ? mapHr : E_FAIL;
         }
-        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+        if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
             static_cast<void>(budget->TagCommittedResource(
                 device, created.Get(), heap, pc_compat::PhysicalMemoryPool::Upload,
                 kSlabBytes, pc_compat::PhysicalBackingConsumer::SparseGeometry));
-            static_cast<void>(budget->ApplyResidencyPriority(
-                device, created.Get(), pc_compat::ResourceBudgetClass::Cache));
         }
         outRes = std::move(created);
         outMapped = static_cast<std::byte*>(mapped);
@@ -4314,7 +4311,6 @@ HRESULT ScarlettSrvBackingResolver::DecodeNullBufferSrv(
     ScarlettDescriptorBridge::NativeSrv& out) noexcept
 {
     const UINT numElements = srv_backing::ReadU32(viewBuf, 0x18);
-    const UINT stride = srv_backing::ReadU32(viewBuf, 0x1C);
     const auto flags = static_cast<D3D12_BUFFER_SRV_FLAGS>(srv_backing::ReadU32(viewBuf, 0x20));
     DXGI_FORMAT viewFmt = srv_backing::TranslateScarlettSrvFormat(rawViewFmt);
     const auto finishNull = [&](Microsoft::WRL::ComPtr<ID3D12Resource> res, DXGI_FORMAT fmt,
@@ -4330,31 +4326,14 @@ HRESULT ScarlettSrvBackingResolver::DecodeNullBufferSrv(
     };
 
     if ((flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) {
-        // Desktop D3D12 allows R32_TYPELESS + RAW on a null resource or fallback buffer;
-        // bind the zeroed fallback buffer to keep RAW ByteAddressBuffer reads valid on all tiers.
-        Microsoft::WRL::ComPtr<ID3D12Resource> fallback;
-        const HRESULT fbHr = GetOrCreateFallbackBuffer(fallback);
-        if (FAILED(fbHr) || !fallback) {
-            return FAILED(fbHr) ? fbHr : E_FAIL;
-        }
-        const UINT maxElems = static_cast<UINT>(kFallbackBufferBytes / 4ull);
-        return finishNull(std::move(fallback), DXGI_FORMAT_R32_TYPELESS,
-                          (std::max)(1u, (std::min)(numElements ? numElements : 1u, maxElems)),
-                          0u, D3D12_BUFFER_SRV_FLAG_RAW);
+        out.resource.Reset();
+        out.useDefaultDesc = false;
+        out.desc = MakeNullRawBufferSrvDesc(mapping);
+        bufNullDesc_.fetch_add(1u, std::memory_order_relaxed);
+        return S_OK;
     }
 
     if (viewFmt == DXGI_FORMAT_UNKNOWN) {
-        // Desktop D3D12 Debug Layer forbids Format == DXGI_FORMAT_UNKNOWN with pResource == nullptr.
-        if (stride > 0u && stride <= D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES &&
-            stride <= kFallbackBufferBytes) {
-            Microsoft::WRL::ComPtr<ID3D12Resource> fallback;
-            if (SUCCEEDED(GetOrCreateFallbackBuffer(fallback)) && fallback) {
-                const UINT maxElems = static_cast<UINT>((std::max)(1ull, kFallbackBufferBytes / stride));
-                return finishNull(std::move(fallback), DXGI_FORMAT_UNKNOWN,
-                                  (std::max)(1u, (std::min)(numElements ? numElements : 1u, maxElems)),
-                                  stride, D3D12_BUFFER_SRV_FLAG_NONE);
-            }
-        }
         return finishNull(nullptr, DXGI_FORMAT_R32_UINT, 1u, 0u, D3D12_BUFFER_SRV_FLAG_NONE);
     }
 
@@ -4682,7 +4661,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     const UINT64 viewByteSpan = static_cast<UINT64>(effectiveNumElements) * static_cast<UINT64>(elemBytes);
     const auto finishBufferSrv = [&](Microsoft::WRL::ComPtr<ID3D12Resource> res,
                                      UINT64 descFirstElem, UINT descNumElems, UINT metaNumElems,
-                                     UINT64 resolvedOffset, bool isFallback,
+                                     UINT64 resolvedOffset,
                                      std::atomic<UINT64>& counter,
                                      ScarlettDescriptorBridge::UmaBackingSpan backing = {}) noexcept -> HRESULT {
         out.resource = std::move(res);
@@ -4693,7 +4672,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
         out.desc.Buffer = {descFirstElem, descNumElems, effectiveStride, effectiveFlags};
         srv_backing::SetDecodedBufferMeta(
             outBufMeta, titleAddr, resByteSize, effectiveFirstElement, metaNumElems,
-            effectiveStride, effectiveFlags, resolvedOffset, isFallback);
+            effectiveStride, effectiveFlags, resolvedOffset);
         if (outBufMeta) outBufMeta->umaBacking = std::move(backing);
         const auto& hint = srv_backing::ThreadLocalBufferPrePeekHint();
         if (hint.outResourceIsNativeUnwrapped) {
@@ -4782,7 +4761,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 recordBufRegXray();
                 const HRESULT hr = finishBufferSrv(
                     std::move(resolved.native), nativeStart / elemBytes, static_cast<UINT>(count),
-                    static_cast<UINT>(count), resolved.offset, false,
+                    static_cast<UINT>(count), resolved.offset,
                     resolved.exactBase ? bufExact_ : bufInterval_);
                 if (outBufMeta) {
                     outBufMeta->projectedTitleVa = titleAddr + localStart;
@@ -4810,7 +4789,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                             return finishBufferSrv(
                                 std::move(resolved.native),
                                 effectiveFirstElement + (resolved.offset / elemBytes),
-                                effectiveNumElements, effectiveNumElements, resolved.offset, false,
+                                effectiveNumElements, effectiveNumElements, resolved.offset,
                                 resolved.exactBase ? bufExact_ : bufInterval_);
                         }
                         // Unaligned offset into a registered DEFAULT/UPLOAD buffer (including 12-byte
@@ -4845,7 +4824,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                             srv_backing::SetDecodedBufferMeta(
                                 outBufMeta, titleAddr, resByteSize, effectiveFirstElement,
                                 effectiveNumElements, effectiveStride, effectiveFlags,
-                                resolved.offset, false);
+                                resolved.offset);
                             (resolved.exactBase ? bufExact_ : bufInterval_).fetch_add(1u, std::memory_order_relaxed);
                             recordBufRegXray();
                             return S_OK;
@@ -4903,7 +4882,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                                         return finishBufferSrv(
                                             nat,
                                             effectiveFirstElement + (resolved.offset / elemBytes),
-                                            effectiveNumElements, effectiveNumElements, resolved.offset, false,
+                                            effectiveNumElements, effectiveNumElements, resolved.offset,
                                             resolved.exactBase ? bufExact_ : bufInterval_);
                                     }
                                     if (canUnalignedRawShadow) {
@@ -4926,7 +4905,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                                         srv_backing::SetDecodedBufferMeta(
                                             outBufMeta, titleAddr, resByteSize, effectiveFirstElement,
                                             effectiveNumElements, effectiveStride, effectiveFlags,
-                                            resolved.offset, false);
+                                            resolved.offset);
                                         (resolved.exactBase ? bufExact_ : bufInterval_).fetch_add(1u, std::memory_order_relaxed);
                                         recordBufRegXray();
                                         return S_OK;
@@ -4970,7 +4949,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
         out.desc.Buffer = {taggedFirstElement, 1u, effectiveStride, effectiveFlags};
         srv_backing::SetDecodedBufferMeta(
             outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements,
-            effectiveStride, effectiveFlags, 0ull, true);
+            effectiveStride, effectiveFlags, 0ull);
         if (prePeekHint.outResourceIsNativeUnwrapped) {
             *prePeekHint.outResourceIsNativeUnwrapped = true;
         }
@@ -5037,7 +5016,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                     slabBuf) {
                     return finishBufferSrv(
                         std::move(slabBuf), slabFirstElem, effectiveNumElems, effectiveNumElems,
-                        0ull, false, bufUmaUpload_, std::move(slabBacking));
+                        0ull, bufUmaUpload_, std::move(slabBacking));
                 }
             } else {
                 slabSpanProbedUnreadable = true;
@@ -5066,7 +5045,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 srv_backing::QueryUmaRangeStateFastCached(cpuWindowAddr, static_cast<size_t>(sliceBytes)).readable) {
                 Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
                 if (SUCCEEDED(GetOrCreateUploadBuffer(cpuWindowAddr, sliceBytes, uploadBuf)) && uploadBuf) {
-                    return finishBufferSrv(std::move(uploadBuf), 0ull, count, count, 0ull, false, bufUmaUpload_,
+                    return finishBufferSrv(std::move(uploadBuf), 0ull, count, count, 0ull, bufUmaUpload_,
                         ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(cpuWindowAddr, sliceBytes));
                 }
             }
@@ -5082,7 +5061,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 if (SUCCEEDED(GetOrCreateUploadBuffer(cpuBaseAddr, neededBytes, uploadBuf)) && uploadBuf) {
                     return finishBufferSrv(
                         std::move(uploadBuf), effectiveFirstElement, effectiveNumElements,
-                        effectiveNumElements, 0ull, false, bufUmaUpload_,
+                        effectiveNumElements, 0ull, bufUmaUpload_,
                         ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(
                             cpuBaseAddr + effectiveFirstElement * static_cast<UINT64>(elemBytes), viewByteSpan));
                 }
@@ -5108,7 +5087,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
                 if (SUCCEEDED(GetOrCreateUploadBuffer(cpuWindowAddr, sliceBytes, uploadBuf)) && uploadBuf) {
                     return finishBufferSrv(
-                        std::move(uploadBuf), 0ull, effectiveNumElems, effectiveNumElems, 0ull, false, bufUmaUpload_,
+                        std::move(uploadBuf), 0ull, effectiveNumElems, effectiveNumElems, 0ull, bufUmaUpload_,
                         ScarlettDescriptorBridge::UmaBackingSpan::FromBytes(cpuWindowAddr, sliceBytes));
                 }
             }
@@ -5123,20 +5102,10 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             xray.bufTagCnt.fetch_add(1ull, std::memory_order_relaxed);
             if (dt > 0LL) xray.bufTagTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
         }
-        bufFallback_.fetch_add(1u, std::memory_order_relaxed);
         return S_OK;
     }
 
-    // Emergency fallback if the tag buffer is unavailable or has no suitable slot.
-    Microsoft::WRL::ComPtr<ID3D12Resource> fallback;
-    const HRESULT fbHr = GetOrCreateFallbackBuffer(fallback);
-    if (FAILED(fbHr) || !fallback) {
-        return FAILED(fbHr) ? fbHr : E_FAIL;
-    }
-    const UINT maxElems = static_cast<UINT>((std::max)(1ull, kFallbackBufferBytes / elemBytes));
-    return finishBufferSrv(
-        std::move(fallback), 0ull, (std::min)(effectiveNumElements, maxElems),
-        effectiveNumElements, 0ull, true, bufFallback_);
+    return E_FAIL;
 }
 
 HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(

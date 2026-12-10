@@ -1490,7 +1490,10 @@ public:
         if (!device || !allocationBase) {
             return E_INVALIDARG;
         }
-        if (inPlaceHeap_.IsOpen() || cpuFallback_) {
+        if (openFailed_) {
+            return openFailureHr_;
+        }
+        if (inPlaceHeap_.IsOpen()) {
             return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
         }
         MEMORY_BASIC_INFORMATION region{};
@@ -1546,7 +1549,7 @@ public:
                 const D3D12_HEAP_DESC heapDesc = inPlaceHeap_.Heap()->GetDesc();
                 if (heapDesc.SizeInBytes == region.RegionSize) {
                     inPlaceHeap_.CommitDeferredTelemetry();
-                    if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+                    if (const auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
                         const UINT64 bytes = static_cast<UINT64>(region.RegionSize);
                         budget->RecordInPlaceHeapAlloc(bytes);
                         inPlaceBudgetWeak_ = budget;
@@ -1555,7 +1558,6 @@ public:
                     deviceIdentity_.Swap(deviceIdentity);
                     cpuBase_ = reinterpret_cast<std::uintptr_t>(allocationBase);
                     regionBytes_ = region.RegionSize;
-                    cpuFallback_ = false;
                     return S_OK;
                 }
                 const bool pageWc =
@@ -1583,11 +1585,11 @@ public:
             ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(
                 nativeDiagnostics_.failureReason, nativeDiagnostics_.hr);
         }
-        deviceIdentity_.Swap(deviceIdentity);
-        cpuBase_ = reinterpret_cast<std::uintptr_t>(allocationBase);
-        regionBytes_ = isCommitted ? region.RegionSize : 0;
-        cpuFallback_ = true;
-        return S_OK;
+        const HRESULT failureHr = FAILED(nativeDiagnostics_.hr)
+            ? nativeDiagnostics_.hr : DXGI_ERROR_UNSUPPORTED;
+        openFailed_ = true;
+        openFailureHr_ = failureHr;
+        return failureHr;
     }
 
     // Record on the original open list in command order. The buffer enters
@@ -1597,14 +1599,9 @@ public:
     HRESULT RecordWrite(ID3D12GraphicsCommandList* list, std::uintptr_t titleAddress, UINT32 value) const
     {
         UINT64 offset;
-        std::uintptr_t resolvedCpuAddress = 0;
-        const HRESULT validation = ValidateWrite(list, titleAddress, sizeof(value), offset, &resolvedCpuAddress);
+        const HRESULT validation = ValidateWrite(list, titleAddress, sizeof(value), offset);
         if (FAILED(validation)) {
             return validation;
-        }
-        if (cpuFallback_) {
-            *reinterpret_cast<volatile UINT32*>(resolvedCpuAddress) = value;
-            return S_OK;
         }
 
         Transition(list, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1621,14 +1618,9 @@ public:
                           std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& recordingUploads) const
     {
         UINT64 offset;
-        std::uintptr_t resolvedCpuAddress = 0;
-        HRESULT hr = ValidateWrite(list, titleAddress, sizeof(value), offset, &resolvedCpuAddress);
+        HRESULT hr = ValidateWrite(list, titleAddress, sizeof(value), offset);
         if (FAILED(hr)) {
             return hr;
-        }
-        if (cpuFallback_) {
-            *reinterpret_cast<volatile UINT64*>(resolvedCpuAddress) = value;
-            return S_OK;
         }
 
         std::byte* ringMapped = nullptr;
@@ -1655,13 +1647,13 @@ public:
     // The bridge must remain alive until the queue retains these references.
     [[nodiscard]] std::array<IUnknown*, 2> SubmissionObjects() const noexcept
     {
-        if (cpuFallback_) {
-            return {deviceIdentity_.Get(), deviceIdentity_.Get()};
+        if (!inPlaceHeap_.IsOpen()) {
+            return {nullptr, nullptr};
         }
         return inPlaceHeap_.SubmissionObjects();
     }
 
-    [[nodiscard]] bool IsCpuFallback() const noexcept { return cpuFallback_; }
+    [[nodiscard]] bool IsOpenFailed() const noexcept { return openFailed_; }
     [[nodiscard]] const ScarlettInPlaceHeapOpenDiagnostics& LastNativeDiagnostics() const noexcept
     {
         return nativeDiagnostics_;
@@ -1673,22 +1665,17 @@ private:
         return scarlett_inplace_detail::IsPageWritable(protect);
     }
 
-    static std::uintptr_t ResolveUmaAlias(std::uintptr_t address) noexcept
-    {
-        return static_cast<std::uintptr_t>(mapped_identity::TranslateAlias(static_cast<UINT64>(address)));
-    }
-
     HRESULT ValidateWrite(ID3D12GraphicsCommandList* list, std::uintptr_t address,
-                          UINT64 bytes, UINT64& offset, std::uintptr_t* resolvedCpuAddress = nullptr) const
+                          UINT64 bytes, UINT64& offset) const
     {
-        if (!list || (!inPlaceHeap_.IsOpen() && !cpuFallback_) || address < cpuBase_) {
+        if (!list || !inPlaceHeap_.IsOpen() || address < cpuBase_) {
             return E_INVALIDARG;
         }
         offset = address - cpuBase_;
         if (offset % bytes != 0 || !scarlett_recording::detail::IsDirectOrCompute(list->GetType())) {
             return E_INVALIDARG;
         }
-        if (!cpuFallback_ && offset > regionBytes_ - bytes) {
+        if (offset > regionBytes_ - bytes) {
             return E_INVALIDARG;
         }
         Microsoft::WRL::ComPtr<IUnknown> listDevice;
@@ -1698,32 +1685,6 @@ private:
         }
         if (listDevice.Get() != deviceIdentity_.Get()) {
             return E_INVALIDARG;
-        }
-        if (!cpuFallback_) {
-            return S_OK;
-        }
-        std::uintptr_t effective = address;
-        MEMORY_BASIC_INFORMATION targetRegion{};
-        bool ok = VirtualQuery(reinterpret_cast<const void*>(effective), &targetRegion, sizeof(targetRegion)) != 0 &&
-                  targetRegion.AllocationBase == reinterpret_cast<const void*>(cpuBase_) &&
-                  targetRegion.State == MEM_COMMIT && IsWritableProtection(targetRegion.Protect);
-        if (!ok) {
-            const std::uintptr_t alias = ResolveUmaAlias(address);
-            if (alias != address) {
-                effective = alias;
-                ok = VirtualQuery(reinterpret_cast<const void*>(effective), &targetRegion, sizeof(targetRegion)) != 0 &&
-                     targetRegion.State == MEM_COMMIT && IsWritableProtection(targetRegion.Protect);
-            }
-        }
-        if (!ok || targetRegion.RegionSize < bytes) {
-            return E_INVALIDARG;
-        }
-        const auto targetBase = reinterpret_cast<std::uintptr_t>(targetRegion.BaseAddress);
-        if (effective < targetBase || effective - targetBase > targetRegion.RegionSize - bytes) {
-            return E_INVALIDARG;
-        }
-        if (resolvedCpuAddress) {
-            *resolvedCpuAddress = effective;
         }
         return S_OK;
     }
@@ -1766,7 +1727,7 @@ private:
         const D3D12_RANGE noRead{0, 0};
         hr = ring->Map(0, &noRead, &mapped);
         if (FAILED(hr) || !mapped) return FAILED(hr) ? hr : E_FAIL;
-        pool_core::AttachVramBudgetTag(
+        pool_core::AttachPhysicalAccountTag(
             ring.Get(), kWrite64RingBytes, pool_core::PoolBudgetKind::Staging);
         write64Ring_.Swap(ring);
         outMapped = static_cast<std::byte*>(mapped);
@@ -1776,7 +1737,7 @@ private:
 
     Microsoft::WRL::ComPtr<IUnknown> deviceIdentity_;
     ScarlettInPlaceHeap inPlaceHeap_;
-    std::weak_ptr<ScarlettVramBudget> inPlaceBudgetWeak_;
+    std::weak_ptr<PhysicalMemoryAccount> inPlaceBudgetWeak_;
     UINT64 accountedInPlaceBytes_ = 0ull;
     mutable std::mutex write64RingMutex_;
     mutable Microsoft::WRL::ComPtr<ID3D12Resource> write64Ring_;
@@ -1784,7 +1745,8 @@ private:
     mutable std::atomic<UINT64> write64RingCursor_{0};
     std::uintptr_t cpuBase_ = 0;
     SIZE_T regionBytes_ = 0;
-    bool cpuFallback_ = false;
+    bool openFailed_ = false;
+    HRESULT openFailureHr_ = DXGI_ERROR_UNSUPPORTED;
     ScarlettInPlaceHeapOpenDiagnostics nativeDiagnostics_{};
 };
 

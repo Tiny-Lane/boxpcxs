@@ -407,7 +407,6 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
                                                     std::span<ID3D12CommandList* const> lists,
                                                     std::span<ScarlettTimestampReadback* const> batches,
                                                     std::span<IUnknown* const> keepAlive,
-                                                    bool allowHostMonotonicFastPath,
                                                     bool listDevicesPrevalidated,
                                                     bool keepAliveAlreadyDeduplicated,
                                                     SubmissionTimings* timings)
@@ -445,7 +444,6 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
         lists,
         batches,
         retained,
-        allowHostMonotonicFastPath,
         listDevicesPrevalidated,
         keepAliveAlreadyDeduplicated,
         timings);
@@ -455,7 +453,6 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
                                                     std::span<ID3D12CommandList* const> lists,
                                                     std::span<ScarlettTimestampReadback* const> batches,
                                                     std::vector<IUnknown*>& keepAliveInOut,
-                                                    bool allowHostMonotonicFastPath,
                                                     bool listDevicesPrevalidated,
                                                     bool keepAliveAlreadyDeduplicated,
                                                     SubmissionTimings* timings,
@@ -492,100 +489,6 @@ HRESULT ScarlettTimestampReadback::SubmitAndPublish(ScarlettCommandSubmission& s
     };
 
     const std::size_t origKeepAliveSize = keepAliveInOut.size();
-    // Never substitute a host timestamp for a recorded native query.
-    const bool hostMonotonicOnly = std::none_of(batches.begin(), batches.end(), [](const auto* batch) {
-        return batch && batch->activeChunkCount_ != 0;
-    });
-    if (allowHostMonotonicFastPath && hostMonotonicOnly) {
-        const uint64_t gatherStart = timings ? QueryTicks() : 0ull;
-        static thread_local std::vector<std::uintptr_t> tlHostMonotonicTargets;
-        tlHostMonotonicTargets.clear();
-        struct HostTargetsGuard {
-            std::vector<std::uintptr_t>& targets;
-            ~HostTargetsGuard() noexcept
-            {
-                if (targets.capacity() > 1024u) {
-                    std::vector<std::uintptr_t>{}.swap(targets);
-                } else {
-                    targets.clear();
-                }
-            }
-        } hostGuard{tlHostMonotonicTargets};
-        try {
-            for (std::size_t i = 0; i < lists.size(); ++i) {
-                const auto* batch = batches[i];
-                if (!batch || !batch->HasTimestamps()) {
-                    continue;
-                }
-                if (batch->list_.Get() != lists[i] ||
-                    std::find(batches.begin(), batches.begin() + i, batch) != batches.begin() + i) {
-                    keepAliveInOut.resize(origKeepAliveSize);
-                    if (timings) {
-                        const uint64_t gatherEnd = QueryTicks();
-                        if (gatherEnd >= gatherStart) {
-                            timings->timestampPublishTicks += (gatherEnd - gatherStart);
-                        }
-                    }
-                    return E_INVALIDARG;
-                }
-                if (!batch->hostMonotonicTargets_.empty()) {
-                    tlHostMonotonicTargets.insert(tlHostMonotonicTargets.end(),
-                                                  batch->hostMonotonicTargets_.begin(),
-                                                  batch->hostMonotonicTargets_.end());
-                }
-            }
-        } catch (const std::bad_alloc&) {
-            keepAliveInOut.resize(origKeepAliveSize);
-            if (timings) {
-                const uint64_t gatherEnd = QueryTicks();
-                if (gatherEnd >= gatherStart) {
-                    timings->timestampPublishTicks += (gatherEnd - gatherStart);
-                }
-            }
-            return E_OUTOFMEMORY;
-        } catch (const std::length_error&) {
-            keepAliveInOut.resize(origKeepAliveSize);
-            if (timings) {
-                const uint64_t gatherEnd = QueryTicks();
-                if (gatherEnd >= gatherStart) {
-                    timings->timestampPublishTicks += (gatherEnd - gatherStart);
-                }
-            }
-            return E_OUTOFMEMORY;
-        }
-        if (timings) {
-            const uint64_t gatherEnd = QueryTicks();
-            if (gatherEnd >= gatherStart) {
-                timings->timestampPublishTicks += (gatherEnd - gatherStart);
-            }
-        }
-
-        if (tlHostMonotonicTargets.empty()) {
-            return execute(completionValue);
-        }
-        const HRESULT hr = execute(completionValue);
-        if (FAILED(hr)) {
-            return hr;
-        }
-
-        const uint64_t pubStart = timings ? QueryTicks() : 0ull;
-        UINT64 timestamp = AllocateHostMonotonicTimestamps(tlHostMonotonicTargets.size());
-        HRESULT publishHr = S_OK;
-        for (const std::uintptr_t address : tlHostMonotonicTargets) {
-            if (!WriteTimestampGuarded(address, timestamp++)) {
-                publishHr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
-                break;
-            }
-        }
-        MemoryBarrier();
-        if (timings) {
-            const uint64_t pubEnd = QueryTicks();
-            if (pubEnd >= pubStart) {
-                timings->timestampPublishTicks += (pubEnd - pubStart);
-            }
-        }
-        return publishHr;
-    }
 
     const uint64_t preVerifyStart = timings ? QueryTicks() : 0ull;
     std::vector<Publication> publications;

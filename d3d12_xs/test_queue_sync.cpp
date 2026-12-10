@@ -1176,7 +1176,7 @@ static bool TestPhysicalLayoutSubmission(ID3D12Device& device, HMODULE xmem)
     const auto submitTimestamp = [&] {
         std::vector<IUnknown*> keep{directAlloc.Get(), upload.Get(), output.Get(), readback.Get()};
         return pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-            directSubmission, timestampLists, timestampBatches, keep, false, false, false,
+            directSubmission, timestampLists, timestampBatches, keep, false, false,
             nullptr, &fence, &executed, 0u, nullptr, nullptr, leases);
     };
     if (map(alias, 1u, nullptr) != alias || map(alias, 1u, pfns + 1u) != alias ||

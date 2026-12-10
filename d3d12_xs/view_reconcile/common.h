@@ -14,21 +14,11 @@
 namespace pc_compat {
 
 struct ScarlettViewReconcileResult {
-    DXGI_FORMAT requestedFormat = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT nativeResourceFormat = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT resolvedFormat = DXGI_FORMAT_UNKNOWN;
-    bool modified = false;
-    bool synthesizedNullDesc = false;
     bool descReadFailed = false;
     bool unsupportedOnDevice = false;
     bool requiresTypelessResource = false;
-    bool boundsClamped = false;
-    bool dimensionReconciled = false;
-    bool componentMappingSanitized = false;
     // The reconciled descriptor has the requested format and needs a typed twin.
     bool requiresCrossFormatSrvBacking = false;
-    // The reconciled descriptor uses Relaxed Format Casting directly on the source resource.
-    bool usesDirectCrossFormatCast = false;
 };
 
 namespace view_reconcile_detail {
@@ -36,11 +26,6 @@ namespace view_reconcile_detail {
 // GDKX 261000 gen9/d3d12_xs.h: D3D12XBOX_BUFFER_SRV_FLAG_STRIDED_TYPED /
 // D3D12XBOX_BUFFER_UAV_FLAG_STRIDED_TYPED = 0x2.
 inline constexpr UINT kScarlettBufferFlagStridedTyped = 0x2u;
-
-inline bool CopyBytesSafeSeh(void* dst, const void* src, SIZE_T bytes) noexcept
-{
-    return scarlett_format_policy_detail::CopyBytesSafeSehPolicy(dst, src, bytes);
-}
 
 template <typename T>
 inline bool ReadDescSafe(const T* src, T& out) noexcept

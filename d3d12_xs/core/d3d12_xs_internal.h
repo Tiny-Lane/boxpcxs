@@ -29,7 +29,7 @@
 #include "../uma_upload/uma_upload_layout.h"
 #include "../uma_upload/uma_upload_uploader.h"
 #include "../uma_upload/uma_upload_recorder.h"
-#include "../scarlett_vram_budget.h"
+#include "../memory/scarlett_physical_budget.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_indirect_clamp.h"
 #include "cmdlist/cmdlist_texture_states.h"
@@ -100,18 +100,6 @@ __declspec(noinline) inline bool FastSehCopyCurrentProcessMemory(
     }
 }
 
-inline bool ShouldBypassEnvVarCache() noexcept
-{
-    // Cache env lookups uniformly across all processes (zero exe-name branching).
-    // Runtime env toggles opt in at startup via PC_COMPAT_D3D12_DYNAMIC_CONFIG=1.
-    static const bool s_dynamicConfig = []() noexcept -> bool {
-        wchar_t value[2]{};
-        return ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_DYNAMIC_CONFIG", value, 2u) == 1u &&
-               value[0] == L'1';
-    }();
-    return s_dynamicConfig;
-}
-
 constexpr uint64_t EnvVarNameHash(const wchar_t* s) noexcept
 {
     uint64_t h = 14695981039346656037ull;
@@ -138,9 +126,6 @@ inline bool Enabled(const wchar_t* variable) noexcept
 {
     if (!variable) {
         return false;
-    }
-    if (ShouldBypassEnvVarCache()) {
-        return EnabledUncached(variable);
     }
 #define PC_COMPAT_KNOWN_ENV_CASE(NAME_LITERAL)                                                     \
     case EnvVarNameHash(NAME_LITERAL):                                                             \
@@ -599,7 +584,6 @@ struct DesktopRuntime {
 
 const DesktopRuntime& Runtime() noexcept;
 
-DXGI_FORMAT ResolveFeatureQueryFormat(DXGI_FORMAT format, bool forDepthStencil, bool forUav) noexcept;
 DXGI_FORMAT TranslateScarlettFormatToDesktop(DXGI_FORMAT format, ScarlettFormatUse use) noexcept;
 void MarkScarlettClearResource(IUnknown* object);
 bool IsWritableCompletionQword(UINT64 resolvedAddress) noexcept;
@@ -1132,7 +1116,7 @@ struct ScarlettCommandQueue {
     pc_compat::ScarlettCommandSubmission submission{
         desktop.Get(), true};
     ComPtr<IDXGIFactory2> cachedDxgiFactory{};
-    std::weak_ptr<pc_compat::ScarlettVramBudget> vramBudget{};
+    std::weak_ptr<pc_compat::PhysicalMemoryAccount> vramBudget{};
     std::weak_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking{};
     std::weak_ptr<pc_compat::ScarlettDescriptorBridge> descriptors{};
     // A failed internal dependency cannot be skipped: later signals would
@@ -1309,7 +1293,7 @@ struct ScarlettCommandList {
     ComPtr<ID3D12Fence> translatedSubmitFence;
     UINT64 translatedSubmitValue = 0;
     UINT64 submittedRecordingGeneration = 0;
-    struct NativeRecordingSpare {
+    struct {
         ComPtr<ID3D12GraphicsCommandList> list;
         ComPtr<ID3D12Fence> fence;
         UINT64 value = 0;
@@ -2611,7 +2595,7 @@ struct ResourceLifecycleState {
     ResourceLifecycleState(const ResourceLifecycleState&) = delete;
     ResourceLifecycleState& operator=(const ResourceLifecycleState&) = delete;
 
-    std::weak_ptr<pc_compat::ScarlettVramBudget> vramBudget;
+    std::weak_ptr<pc_compat::PhysicalMemoryAccount> vramBudget;
     std::weak_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
     std::weak_ptr<ActivePassSharedState> activePassShared;
     std::weak_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;
@@ -2620,7 +2604,6 @@ struct ResourceLifecycleState {
     std::unique_ptr<pc_compat::ColdWritableBufferFamilies> writableBufferFamilies;
 };
 
-bool IsTranslatedBvhRaytracingEnabled() noexcept;
 bool EnsureHeapRegisteredWithPageDirectory(
     pc_compat::ScarlettTranslatedPageDirectory* dir,
     pc_compat::ScarlettDescriptorBridge* descriptors,
@@ -2681,7 +2664,7 @@ struct ScarlettDevice {
     std::shared_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;
     std::shared_ptr<ActivePassSharedState> activePassShared;
     CachedDeviceFeatures cachedFeatures{};
-    std::shared_ptr<pc_compat::ScarlettVramBudget> vramBudget;
+    std::shared_ptr<pc_compat::PhysicalMemoryAccount> vramBudget;
     std::shared_ptr<ResourceLifecycleState> lifecycleState;
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
     // Keep the primed static sampler table alive for this device.

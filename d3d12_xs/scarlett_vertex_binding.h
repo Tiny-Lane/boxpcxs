@@ -1,7 +1,7 @@
 #pragma once
 
 #include "scarlett_pipeline_binding.h"
-#include "scarlett_vram_budget.h"
+#include "memory/scarlett_physical_budget.h"
 #include "memory/scarlett_resource_pool_core.h"
 
 #include <algorithm>
@@ -104,7 +104,7 @@ struct VertexBufferStagingPool {
         if (bytes == 0u) {
             return;
         }
-        if (auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+        if (auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
             budget->RecordStagingAlloc(bytes);
         }
     }
@@ -114,7 +114,7 @@ struct VertexBufferStagingPool {
         if (bytes == 0u || pool_core::IsProcessShuttingDown()) {
             return;
         }
-        if (auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+        if (auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
             budget->RecordStagingFree(bytes);
         }
     }
@@ -172,7 +172,7 @@ struct VertexBufferStagingPool {
             static_cast<void>(TrimRecycledChunks(0u));
             return;
         }
-        if (auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+        if (auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
             if (budget->SnapshotStats().liveStagingL0Bytes >= kImmediateIdleTrimStagingBytes) {
                 static_cast<void>(TrimRecycledChunks(0u));
             }

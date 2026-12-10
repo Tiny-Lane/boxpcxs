@@ -6,8 +6,8 @@
 // Layer regression oracles.
 //
 // Header-only: include directly in any test TU linked against d3d12_xs inputs and
-// register with RegisterC03P05BarriersStateOracleCases(cases) or invoke
-// RunAllC03P05BarriersStateOracles(). Requires zero extra static .lib dependencies.
+// register with RegisterC03P05BarriersStateOracleCases(cases).
+// Requires zero extra static .lib dependencies.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -2565,36 +2565,6 @@ inline void RegisterC03P05BarriersStateOracleCases(
         "P05 GPU + Debug Layer readback for fixed-function dedup, boundaries, Reset/ClearState/clobber-epoch replay",
         &RunP05FixedFunctionDedupBoundaryReplayClobberGpu,
     });
-}
-
-inline int RunAllC03P05BarriersStateOracles(bool requireGpu = false)
-{
-    using namespace pc_compat::test_runner;
-    std::vector<CaseSpec> cases;
-    RegisterC03P05BarriersStateOracleCases(cases);
-    RunOptions opts{};
-    opts.requireGpu = requireGpu;
-    bool anyFail = false;
-    bool anyBlocked = false;
-    for (const auto& c : cases) {
-        CaseContext ctx{};
-        ctx.options = &opts;
-        ctx.caseId = c.id;
-        ctx.deps = c.deps;
-        ctx.mandatory = c.mandatory;
-        ctx.requireGpu = requireGpu;
-        const CaseResult res = c.run(ctx);
-        std::printf("[%s] %s: %s\n", CaseOutcomeName(res.outcome), c.id, res.reason.c_str());
-        if (res.outcome == CaseOutcome::Fail) {
-            anyFail = true;
-        } else if (res.outcome == CaseOutcome::Blocked) {
-            anyBlocked = true;
-        }
-    }
-    if (anyFail) {
-        return 1;
-    }
-    return anyBlocked ? 2 : 0;
 }
 
 } // namespace pc_compat::tests::c03_p05_oracles

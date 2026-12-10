@@ -1368,8 +1368,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         pc_compat::gpu_pass_profiler::ResolveLease(self->gpuPassProfileLease.Get(), self->desktop.Get());
     }
     if (side && side->activeQueryPool && side->activeQuerySlot != UINT32_MAX &&
-        !side->activeQueryResolved && SUCCEEDED(self->recordingStatus) &&
-        !g_cmdListGpuActiveShuttingDown.load(std::memory_order_acquire)) {
+        !side->activeQueryResolved && SUCCEEDED(self->recordingStatus)) {
         const bool hasWork = (dirty & kDirtyDrawOrIndirect) != 0u;
         const bool is3dList =
             hasWork && self->activePassShared &&
@@ -1405,19 +1404,14 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             self->computeRecording.AppendSubmissionObjects(objects);
             AppendRecordedSideSubmissionObjects(self, objects);
             if (self->dynamicTableLeasesGeneration == self->recordingGeneration) {
-                // Producers hold each lease uniquely; keep this cold-path
-                // first-occurrence dedup so a snapshot never appends the
-                // same lease's retained resources twice.
-                std::unordered_set<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease*>
-                    seenLeases;
-                seenLeases.reserve(self->dynamicTableLeases.size());
+                // Producers hold each lease uniquely (all writes go through
+                // the AppendDynamicTableLease* entrances), so no dedup set
+                // is needed before appending retained resources.
                 for (const auto& table : self->dynamicTableLeases) {
                     if (!table) {
                         continue;
                     }
-                    if (seenLeases.insert(table.Get()).second) {
-                        table->AppendRetainedResources(objects);
-                    }
+                    table->AppendRetainedResources(objects);
                 }
             }
             AppendWritableBufferBackingLayouts(objects, self->recordedJoinedLayouts, /*joinedOnly=*/true);
@@ -1547,18 +1541,17 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             const double availPhysMB = memOk ? (static_cast<double>(mem.ullAvailPhys) / (1024.0 * 1024.0)) : -1.0;
             const double availPageMB = memOk ? (static_cast<double>(mem.ullAvailPageFile) / (1024.0 * 1024.0)) : -1.0;
             const double totalPageMB = memOk ? (static_cast<double>(mem.ullTotalPageFile) / (1024.0 * 1024.0)) : -1.0;
-            double dxgiUsageMB = -1.0;
-            double dxgiBudgetMB = -1.0;
-            double dxgiNonLocalMB = -1.0;
+            double cardTrackedMB = -1.0;
+            double dedicatedMB = -1.0;
+            double pcTrackedMB = -1.0;
             double srvTexMB = -1.0;
             double umaL1MB = -1.0;
             double stagingMB = -1.0;
-            if (auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
-                budget->RefreshMemoryInfo(true);
-                const auto snap = budget->SnapshotStats();
-                dxgiUsageMB = static_cast<double>(snap.dxgiLocalUsageBytes) / (1024.0 * 1024.0);
-                dxgiBudgetMB = static_cast<double>(snap.dxgiLocalBudgetBytes) / (1024.0 * 1024.0);
-                dxgiNonLocalMB = static_cast<double>(snap.dxgiNonLocalUsageBytes) / (1024.0 * 1024.0);
+            if (auto account = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
+                const auto snap = account->SnapshotStats();
+                cardTrackedMB = static_cast<double>(snap.totalCardTrackedBytes) / (1024.0 * 1024.0);
+                dedicatedMB = static_cast<double>(snap.dedicatedBytes) / (1024.0 * 1024.0);
+                pcTrackedMB = static_cast<double>(snap.totalPcTrackedBytes) / (1024.0 * 1024.0);
                 srvTexMB = static_cast<double>(snap.liveSrvTexL1Bytes) / (1024.0 * 1024.0);
                 umaL1MB = static_cast<double>(snap.liveUmaL1Bytes) / (1024.0 * 1024.0);
                 stagingMB = static_cast<double>(snap.liveStagingL0Bytes) / (1024.0 * 1024.0);
@@ -1574,7 +1567,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 "[pc_compat][close_failure] #%u tid=%lu list=%p hr=0x%08lX recStatus=0x%08lX "
                 "devRemoved=0x%08lX firstFail=%s@0x%X(rva=0x%llX,hr=0x%08lX) "
                 "recGen=%llu "
-                "dxgi=%.1f/%.1fMB nonLocal=%.1fMB srvTex=%.1fMB umaL1=%.1fMB stg=%.1fMB "
+                "cardTracked=%.1f/%.1fMB pcTracked=%.1fMB srvTex=%.1fMB umaL1=%.1fMB stg=%.1fMB "
                 "availPhys=%.0fMB availPage=%.0f/%.0fMB\r\n",
                 static_cast<unsigned>(failIdx + 1u), static_cast<unsigned long>(GetCurrentThreadId()),
                 static_cast<void*>(self), static_cast<DWORD>(hr), static_cast<DWORD>(self->recordingStatus),
@@ -1582,7 +1575,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 firstFailOp, firstFailSlot, static_cast<unsigned long long>(firstFailRva),
                 static_cast<DWORD>(firstFailHr),
                 static_cast<unsigned long long>(self->recordingGeneration),
-                dxgiUsageMB, dxgiBudgetMB, dxgiNonLocalMB, srvTexMB, umaL1MB, stagingMB,
+                cardTrackedMB, dedicatedMB, pcTrackedMB, srvTexMB, umaL1MB, stagingMB,
                 availPhysMB, availPageMB, totalPageMB);
             AppendCloseFailLogLine(msg, n);
             if (dev && FAILED(removedReason)) {
@@ -2127,7 +2120,7 @@ HRESULT ResetCommandListWithInitialState(
         (self->activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) > 0u ||
          self->activePassShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) > 0u ||
          self->activePassShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed) > 0u);
-    if (activeQueryRelevant && !g_cmdListGpuActiveShuttingDown.load(std::memory_order_acquire)) {
+    if (activeQueryRelevant) {
         if (CommandListCoreSideState* const activeSide = GetOrCreateSideState(self)) {
             if (!activeSide->hasListType) {
                 activeSide->listType = self->desktop->GetType();
@@ -2959,9 +2952,8 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantsX(
     MarkListDirtyFast(self, kDirtyGraphicsRootC32);
     ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
         self, rootParameterIndex, num32BitValues, pSrcData, destOffsetIn32BitValues);
-    constexpr UINT maxDwords = pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam;
-    static_assert(maxDwords == 64u);
-    if (SUCCEEDED(self->recordingStatus) && num32BitValues && destOffsetIn32BitValues < maxDwords) {
+    // Upstream staging guarantees destOffset < 64 on any successful non-empty write.
+    if (SUCCEEDED(self->recordingStatus) && num32BitValues) {
         self->InvalidateTranslatedGraphicsArgument(rootParameterIndex);
     }
 }
@@ -3005,8 +2997,7 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantX(
     const UINT32 val = static_cast<UINT32>(srcData);
     ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
         self, rootParameterIndex, 1u, &val, destOffsetIn32BitValues);
-    constexpr UINT maxDwords = pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam;
-    if (SUCCEEDED(self->recordingStatus) && destOffsetIn32BitValues < maxDwords) {
+    if (SUCCEEDED(self->recordingStatus)) {
         self->InvalidateTranslatedGraphicsArgument(rootParameterIndex);
     }
 }

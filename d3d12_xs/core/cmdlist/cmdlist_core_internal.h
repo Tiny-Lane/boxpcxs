@@ -300,12 +300,10 @@ struct CmdListGpuActiveLease final : IUnknown {
 };
 
 // Single-definition shared state owned by cmdlist_side_state.cpp.
-extern std::atomic<bool> g_cmdListGpuActiveShuttingDown;
 extern std::atomic<uint32_t> g_listsWithPendingBarriers;
 
 // Per-command-list side-state registry and GPU active-time query pool accessors (cmdlist_side_state.cpp).
 std::shared_ptr<CmdListGpuActivePool> GetOrCreateCmdListGpuActivePool(ScarlettCommandList* self) noexcept;
-void DetachCmdListGpuActivePoolsOnExit() noexcept;
 
 CommandListCoreSideState* FindSideState(const ScarlettCommandList* list) noexcept;
 CommandListCoreSideState* GetOrCreateSideState(const ScarlettCommandList* list) noexcept;

@@ -22,7 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace pc_compat { class ScarlettVramBudget; }
+namespace pc_compat { namespace physical_budget { class PhysicalMemoryAccount; } }
 
 namespace pc_compat::srv_backing {
 
@@ -748,7 +748,7 @@ private:
         std::atomic<bool> stagingReadyCompute{false};
         // Immutable after registration. Replacing the current primary later
         // cannot redirect this allocation's charges or retirement to another budget.
-        std::shared_ptr<ScarlettVramBudget> chargeOwner;
+        std::shared_ptr<physical_budget::PhysicalMemoryAccount> chargeOwner;
         UINT64 accountedTwinL1Bytes = 0ull;
         std::atomic<UINT64> accountedStagingDirectL1Bytes{0ull};
         std::atomic<UINT64> accountedStagingComputeL1Bytes{0ull};

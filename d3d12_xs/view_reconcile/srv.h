@@ -169,8 +169,6 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
             if (!unwrapped) {
                 return finish(nullptr);
             }
-        } else {
-            diag.requestedFormat = snapshot.Format;
         }
     }
 
@@ -189,14 +187,9 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
                                   const D3D12_RESOURCE_DESC* bufferResDesc) noexcept {
         outDesc = src;
         const UINT sanitizedMap = SanitizeShader4ComponentMapping(outDesc.Shader4ComponentMapping);
-        const bool mapChanged = (sanitizedMap != outDesc.Shader4ComponentMapping);
         outDesc.Shader4ComponentMapping = sanitizedMap;
-        diag.componentMappingSanitized = mapChanged;
         if (outDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
-            const bool fmtChanged = (outDesc.Format != DXGI_FORMAT_UNKNOWN);
             outDesc.Format = DXGI_FORMAT_UNKNOWN;
-            diag.resolvedFormat = outDesc.Format;
-            diag.modified = mapChanged || fmtChanged;
             return finish(&outDesc);
         }
         if (outDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
@@ -204,28 +197,21 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
             const bool isStridedTyped =
                 ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) && !isRaw;
             const bool isStructured = (outDesc.Buffer.StructureByteStride != 0u) && !isRaw && !isStridedTyped;
-            bool boundsClamped = false;
-            bool strideFixed = false;
             if (isRaw) {
                 // Raw buffer SRVs require DXGI_FORMAT_R32_TYPELESS, StructureByteStride == 0,
                 // and 4-byte DWORD-aligned FirstElement (1 element = 1 DWORD).
                 outDesc.Format = DXGI_FORMAT_R32_TYPELESS;
                 if (outDesc.Buffer.StructureByteStride != 0u) {
                     outDesc.Buffer.StructureByteStride = 0u;
-                    strideFixed = true;
                 }
                 if ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) {
                     outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
                 }
                 // Preserve the literal title range; its writer pairs a legal RAW descriptor with nullptr.
                 if (bufferResDesc && !IsExplicitEmptyRawBufferView(src)) {
-                    boundsClamped = ClampBufferRange(
-                        bufferResDesc->Width, 4u, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements) ||
-                        boundsClamped;
+                    ClampBufferRange(
+                        bufferResDesc->Width, 4u, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements);
                 }
-                diag.resolvedFormat = outDesc.Format;
-                diag.boundsClamped = boundsClamped;
-                diag.modified = (outDesc.Format != src.Format) || mapChanged || strideFixed || boundsClamped;
                 return finish(&outDesc);
             }
             if (isStridedTyped) {
@@ -236,8 +222,6 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
                 if (typedFmt == DXGI_FORMAT_UNKNOWN || elemBytes == 0u) {
                     outDesc.Format = typedFmt;
                     outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-                    diag.resolvedFormat = typedFmt;
-                    diag.modified = true;
                     diag.unsupportedOnDevice = true;
                     return finish(&outDesc);
                 }
@@ -256,39 +240,28 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
                 } else if (resolved.rawSpanEmpty) {
                     diag.unsupportedOnDevice = true;
                 }
-                diag.resolvedFormat = outDesc.Format;
-                diag.boundsClamped = resolved.boundsClamped;
-                diag.modified = true;
                 return finish(&outDesc);
             }
             if (isStructured) {
                 // Structured buffers require DXGI_FORMAT_UNKNOWN.
                 outDesc.Format = DXGI_FORMAT_UNKNOWN;
                 if (bufferResDesc) {
-                    boundsClamped = ClampBufferRange(
+                    ClampBufferRange(
                         bufferResDesc->Width, outDesc.Buffer.StructureByteStride,
                         outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements);
                 }
-                diag.resolvedFormat = outDesc.Format;
-                diag.boundsClamped = boundsClamped;
-                diag.modified = (outDesc.Format != src.Format) || mapChanged || boundsClamped;
                 return finish(&outDesc);
             }
             outDesc.Format = resolveTypedSrvFormat(outDesc.Format);
             if (bufferResDesc) {
                 const UINT elemBytes = GetUncompressedDxgiFormatBytes(outDesc.Format);
-                boundsClamped = ClampBufferRange(
+                ClampBufferRange(
                     bufferResDesc->Width, elemBytes, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements);
             }
-            diag.resolvedFormat = outDesc.Format;
-            diag.boundsClamped = boundsClamped;
-            diag.modified = (outDesc.Format != src.Format) || mapChanged || boundsClamped;
             diag.unsupportedOnDevice = (outDesc.Format != DXGI_FORMAT_UNKNOWN &&
                                         !SupportsShaderResource(device, outDesc.Format));
             return finish(&outDesc);
         }
-        diag.resolvedFormat = outDesc.Format;
-        diag.modified = mapChanged;
         return finish(&outDesc);
     };
 
@@ -328,19 +301,14 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
             outDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         }
         const UINT sanitizedMap = SanitizeShader4ComponentMapping(outDesc.Shader4ComponentMapping);
-        const bool mapChanged = (sanitizedMap != outDesc.Shader4ComponentMapping);
         outDesc.Shader4ComponentMapping = sanitizedMap;
-        const bool planeChanged = ReconcileSrvPlaneSlice(outDesc);
-        diag.resolvedFormat = outDesc.Format;
-        diag.componentMappingSanitized = mapChanged;
-        diag.modified = (outDesc.Format != snapshot.Format) || planeChanged || mapChanged;
+        ReconcileSrvPlaneSlice(outDesc);
         diag.unsupportedOnDevice = (outDesc.Format != DXGI_FORMAT_UNKNOWN && !SupportsShaderResource(device, outDesc.Format));
         return finish(&outDesc);
     }
 
     const D3D12_RESOURCE_DESC resDesc = unwrapped->GetDesc();
     const DXGI_FORMAT resFmt = resDesc.Format;
-    diag.nativeResourceFormat = resFmt;
 
     if (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         if (!hasInput) {
@@ -367,7 +335,6 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         // Resource was created with Relaxed Format Casting naming both R32_UINT and
         // R9G9B9E5_SHAREDEXP: bind directly on the source resource with zero alias twin.
         resolvedFmt = logicalViewFmt;
-        diag.usesDirectCrossFormatCast = true;
     } else if (hdrMode == PackedHdrSrvMode::BitCopy || hdrMode == PackedHdrSrvMode::Unsupported) {
         // Keep the shader-visible type even if the source cannot supply this view.
         resolvedFmt = logicalViewFmt;
@@ -431,7 +398,6 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         }
     }
 
-    diag.resolvedFormat = resolvedFmt;
     diag.unsupportedOnDevice =
         hdrMode == PackedHdrSrvMode::Unsupported ||
         (hdrMode == PackedHdrSrvMode::BitCopy && !CanCopyPackedHdrSrv(resDesc)) ||
@@ -456,10 +422,7 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         SynthesizeSrvDesc(resDesc, resolvedFmt, outDesc);
         if (forceE5AlphaOne) {
             outDesc.Shader4ComponentMapping = MapRgb9e5StandInComponents(outDesc.Shader4ComponentMapping);
-            diag.componentMappingSanitized = true;
         }
-        diag.synthesizedNullDesc = true;
-        diag.modified = true;
         return finish(&outDesc);
     }
 
@@ -468,17 +431,12 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
     const UINT sanitizedMap = forceE5AlphaOne
         ? MapRgb9e5StandInComponents(outDesc.Shader4ComponentMapping)
         : SanitizeShader4ComponentMapping(outDesc.Shader4ComponentMapping);
-    const bool mapChanged = (sanitizedMap != outDesc.Shader4ComponentMapping);
     outDesc.Shader4ComponentMapping = sanitizedMap;
 
     bool dimChanged = false;
     bool boundsClamped = false;
     ReconcileSrvDimensionAndBounds(resDesc, resolvedFmt, outDesc, dimChanged, boundsClamped);
-    const bool planeChanged = ReconcileSrvPlaneSlice(outDesc);
-    diag.dimensionReconciled = dimChanged;
-    diag.boundsClamped = boundsClamped;
-    diag.componentMappingSanitized = mapChanged;
-    diag.modified = (outDesc.Format != snapshot.Format) || dimChanged || boundsClamped || planeChanged || mapChanged;
+    ReconcileSrvPlaneSlice(outDesc);
     return finish(&outDesc);
 }
 

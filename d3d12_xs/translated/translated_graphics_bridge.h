@@ -563,7 +563,6 @@ public:
         const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler,
         const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
         PublishCallback publish,
-        bool syncOnMiss = translated_shader_cache::LazyTranslatedPsoSyncOnFirstBind(),
         FatalHrCallback onFatalHr = {},
         PendingKeyCallback onPendingKey = {}) noexcept;
 

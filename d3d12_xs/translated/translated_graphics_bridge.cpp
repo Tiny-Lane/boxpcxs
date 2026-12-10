@@ -2836,7 +2836,6 @@ HRESULT LazyGraphicsPsoMaterializer::MaterializeOnFirstBind(
     const std::shared_ptr<cache::AsyncPsoCompiler>& compiler,
     const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
     PublishCallback publish,
-    bool syncOnMiss,
     FatalHrCallback onFatalHr,
     PendingKeyCallback onPendingKey) noexcept
 try
@@ -2844,7 +2843,6 @@ try
     if (!device || !spec || !spec->primaryEntry || !pack.IsLoaded()) {
         return E_INVALIDARG;
     }
-
     auto prepared = std::make_shared<PreparedGraphicsPso>();
     auto preparePhase = [this, device, &pack, spec, prepared](
                             cache::TranslatedPipelineLibrary* activeLib) -> HRESULT {
@@ -2914,7 +2912,7 @@ try
     }
 
     // Cold miss path: route through AsyncPsoCompiler::SubmitPhased (high/normal
-    // priority async by default, or sync=true inline coalesced when syncOnMiss).
+    // priority async).
     const uint64_t jobKey = cache::detail::Fnv1a64Update(
         14695981039346656037ull,
         prepared->cacheKey.data(), prepared->cacheKey.size() * sizeof(wchar_t));
@@ -2924,7 +2922,7 @@ try
     // Actual draw demand already has a bounded outer wait. The worker
     // submission must not spend a second frame-budget wait inside it.
     uint32_t waitTimeoutMs = 0u;
-    if (!syncOnMiss && !criticalDemand) {
+    if (!criticalDemand) {
         const uint64_t remUs = cache::RemainingFramePsoWaitBudgetUs(screenPassPriority);
         if (remUs > 0ull) {
             const uint64_t remMs = (remUs + 999ull) / 1000ull;
@@ -2970,7 +2968,7 @@ try
     execOpts.priority = isHighPriority
         ? cache::PsoCompilePriority::High
         : cache::PsoCompilePriority::Normal;
-    execOpts.sync = syncOnMiss;
+    execOpts.sync = false;
     execOpts.isScreenPass = isHighPriority;
     execOpts.isHeavyOrSlow = false;
     execOpts.waitTimeoutMs = waitTimeoutMs;

@@ -64,7 +64,6 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Clock = pso_internal::Clock;
 using pso_internal::PipelineNameHash;
-using pc_compat::translated_detail::ShouldBypassTranslatedEnvCache;
 
 thread_local uint32_t t_inIdleTrimHookDepth = 0u;
 
@@ -183,9 +182,6 @@ bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
     const auto readEnv = []() noexcept {
         return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE");
     };
-    if (ShouldBypassTranslatedEnvCache()) {
-        return readEnv();
-    }
     static const bool allow = readEnv();
     return allow;
 }
@@ -228,12 +224,10 @@ uint32_t ResolveConfiguredLibraryShardCount(size_t payloadBytes) noexcept
         }
         return policy;
     };
-    const ShardPolicy policy = ShouldBypassTranslatedEnvCache()
-        ? compute()
-        : [&]() noexcept -> const ShardPolicy& {
-              static const ShardPolicy cached = compute();
-              return cached;
-          }();
+    const ShardPolicy& policy = [&]() noexcept -> const ShardPolicy& {
+        static const ShardPolicy cached = compute();
+        return cached;
+    }();
     if (policy.explicitOverride != 0u) {
         return policy.explicitOverride;
     }
@@ -2111,11 +2105,6 @@ void TranslatedPipelineLibrary::TrimIdleState(bool force) noexcept
     impl_->PruneUnreferencedDedupPsos();
 }
 
-bool TranslatedPipelineLibrary::IsPrimaryLibraryDormantForTest() const noexcept
-{
-    return impl_->primaryLibraryDormant.load(std::memory_order_acquire);
-}
-
 void AdvancePsoLruClockMs(uint64_t nowMs) noexcept
 {
     if (nowMs != 0ull) {
@@ -2131,9 +2120,6 @@ uint64_t CurrentPsoLruClockMs() noexcept
 
 bool ColdPsoLruEvictionEnabled() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSO_LRU_EVICT");
-    }
     static const bool enabled =
         pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSO_LRU_EVICT");
     return enabled;
@@ -2141,11 +2127,6 @@ bool ColdPsoLruEvictionEnabled() noexcept
 
 uint64_t ColdPsoLruIdleThresholdMs() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        return ReadClampedEnvU64(
-            L"PC_COMPAT_D3D12_PSO_LRU_IDLE_MS",
-            kDefaultColdPsoLruIdleMs, kMinColdPsoLruIdleMs, kMaxColdPsoLruIdleMs);
-    }
     static const uint64_t cached = ReadClampedEnvU64(
         L"PC_COMPAT_D3D12_PSO_LRU_IDLE_MS",
         kDefaultColdPsoLruIdleMs, kMinColdPsoLruIdleMs, kMaxColdPsoLruIdleMs);
@@ -2154,13 +2135,6 @@ uint64_t ColdPsoLruIdleThresholdMs() noexcept
 
 uint64_t ColdPsoLruIdleThresholdFrames() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        const uint64_t val = ReadClampedEnvU64(
-            L"PC_COMPAT_D3D12_PSO_LRU_IDLE_FRAMES",
-            kDefaultColdPsoLruIdleFrames, kMinColdPsoLruIdleFrames, kMaxColdPsoLruIdleFrames);
-        pc_compat::scarlett_pipeline::SetPsoLruIdleThresholdFrames(val);
-        return val;
-    }
     static const uint64_t cached = []() noexcept {
         const uint64_t val = ReadClampedEnvU64(
             L"PC_COMPAT_D3D12_PSO_LRU_IDLE_FRAMES",
@@ -2179,11 +2153,6 @@ uint64_t ColdTemplateIdleThresholdFrames() noexcept
 
 size_t ColdPsoLruMinResidentSlots() noexcept
 {
-    if (ShouldBypassTranslatedEnvCache()) {
-        return static_cast<size_t>(ReadClampedEnvU64(
-            L"PC_COMPAT_D3D12_PSO_LRU_MIN_RESIDENT",
-            kDefaultColdPsoLruMinResident, 0ull, kMaxColdPsoLruMinResident));
-    }
     static const size_t cached = static_cast<size_t>(ReadClampedEnvU64(
         L"PC_COMPAT_D3D12_PSO_LRU_MIN_RESIDENT",
         kDefaultColdPsoLruMinResident, 0ull, kMaxColdPsoLruMinResident));

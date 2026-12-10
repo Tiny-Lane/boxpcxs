@@ -199,19 +199,6 @@ const DesktopRuntime& Runtime() noexcept
     return runtime;
 }
 
-DXGI_FORMAT ResolveFeatureQueryFormat(DXGI_FORMAT format, bool forDepthStencil, bool forUav) noexcept
-{
-    switch (format) {
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-        return DXGI_FORMAT_UNKNOWN;
-    default:
-        return pc_compat::ResolveScarlettQueryFormat(format, forDepthStencil, forUav);
-    }
-}
-
 DXGI_FORMAT TranslateScarlettFormatToDesktop(DXGI_FORMAT format, ScarlettFormatUse use) noexcept
 {
     static_assert(static_cast<int>(ScarlettFormatUse::Resource) == static_cast<int>(pc_compat::ScarlettFormatUse::Resource) &&
@@ -902,10 +889,10 @@ void WriteCrashForensicsReport(EXCEPTION_POINTERS* ep, const char* sourceTag) no
     }
 
     bool hasVramStats = false;
-    pc_compat::ScarlettVramBudget::Stats vramStats{};
+    pc_compat::PhysicalMemoryAccount::Stats vramStats{};
     try {
-        if (auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
-            vramStats = budget->SnapshotStats();
+        if (auto account = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
+            vramStats = account->SnapshotStats();
             hasVramStats = true;
         }
     } catch (...) {
@@ -915,16 +902,14 @@ void WriteCrashForensicsReport(EXCEPTION_POINTERS* ep, const char* sourceTag) no
         constexpr double kMiB = 1024.0 * 1024.0;
         AppendCrashFmt(
             buf, sizeof(buf), pos,
-            "VRAM dxgiLocal=%.1f/%.1fMB dxgiNonLocal=%.1f/%.1fMB srvTex=%.1fMB umaL1=%.1fMB umaL0=%.1fMB staging=%.1fMB reclaims=%llu\r\n",
-            static_cast<double>(vramStats.dxgiLocalUsageBytes) / kMiB,
-            static_cast<double>(vramStats.dxgiLocalBudgetBytes) / kMiB,
-            static_cast<double>(vramStats.dxgiNonLocalUsageBytes) / kMiB,
-            static_cast<double>(vramStats.dxgiNonLocalBudgetBytes) / kMiB,
+            "VRAM cardTracked=%.1fMB pcTracked=%.1fMB srvTex=%.1fMB umaL1=%.1fMB umaL0=%.1fMB staging=%.1fMB kept=%.1fMB\r\n",
+            static_cast<double>(vramStats.totalCardTrackedBytes) / kMiB,
+            static_cast<double>(vramStats.totalPcTrackedBytes) / kMiB,
             static_cast<double>(vramStats.liveSrvTexL1Bytes) / kMiB,
             static_cast<double>(vramStats.liveUmaL1Bytes) / kMiB,
             static_cast<double>(vramStats.liveUmaL0Bytes) / kMiB,
             static_cast<double>(vramStats.liveStagingL0Bytes) / kMiB,
-            static_cast<unsigned long long>(vramStats.reclaimTriggers));
+            static_cast<double>(vramStats.keptCacheBytes) / kMiB);
     } else {
         AppendCrashFmt(buf, sizeof(buf), pos, "VRAM unavailable\r\n");
     }
@@ -1357,17 +1342,15 @@ CachedDeviceFeatures CachedDeviceFeatures::Query(ID3D12Device* device) noexcept
 
     CachedDeviceFeaturesPod pod{};
     bool cacheHit = false;
-    if (!ShouldBypassEnvVarCache()) {
-        AcquireSRWLockShared(&s_featLock);
-        for (size_t i = 0u; i < s_featCount; ++i) {
-            if (s_featCache[i].valid && luidEq(s_featCache[i].adapterLuid, adapterLuid)) {
-                pod = s_featCache[i];
-                cacheHit = true;
-                break;
-            }
+    AcquireSRWLockShared(&s_featLock);
+    for (size_t i = 0u; i < s_featCount; ++i) {
+        if (s_featCache[i].valid && luidEq(s_featCache[i].adapterLuid, adapterLuid)) {
+            pod = s_featCache[i];
+            cacheHit = true;
+            break;
         }
-        ReleaseSRWLockShared(&s_featLock);
     }
+    ReleaseSRWLockShared(&s_featLock);
 
     if (cacheHit) {
         out.depthBoundsSupported = pod.depthBoundsSupported;
@@ -1410,25 +1393,23 @@ CachedDeviceFeatures CachedDeviceFeatures::Query(ID3D12Device* device) noexcept
     if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &opt16, sizeof(opt16)))) {
         out.gpuUploadHeapSupported = opt16.GPUUploadHeapSupported != FALSE;
     }
-    if (!ShouldBypassEnvVarCache()) {
-        pod = CachedDeviceFeaturesPod{
-            adapterLuid, out.depthBoundsSupported, out.isUma, out.isCacheCoherentUma,
-            out.gpuUploadHeapSupported, out.dedicatedVideoMemoryBytes, out.sharedSystemMemoryBytes,
-            out.vrsTier, out.vrsAdditionalShadingRates, out.vrsSumCombinerSupported, true};
-        AcquireSRWLockExclusive(&s_featLock);
-        bool exists = false;
-        for (size_t i = 0u; i < s_featCount; ++i) {
-            if (luidEq(s_featCache[i].adapterLuid, adapterLuid)) {
-                s_featCache[i] = pod;
-                exists = true;
-                break;
-            }
+    pod = CachedDeviceFeaturesPod{
+        adapterLuid, out.depthBoundsSupported, out.isUma, out.isCacheCoherentUma,
+        out.gpuUploadHeapSupported, out.dedicatedVideoMemoryBytes, out.sharedSystemMemoryBytes,
+        out.vrsTier, out.vrsAdditionalShadingRates, out.vrsSumCombinerSupported, true};
+    AcquireSRWLockExclusive(&s_featLock);
+    bool exists = false;
+    for (size_t i = 0u; i < s_featCount; ++i) {
+        if (luidEq(s_featCache[i].adapterLuid, adapterLuid)) {
+            s_featCache[i] = pod;
+            exists = true;
+            break;
         }
-        if (!exists && s_featCount < s_featCache.size()) {
-            s_featCache[s_featCount++] = pod;
-        }
-        ReleaseSRWLockExclusive(&s_featLock);
     }
+    if (!exists && s_featCount < s_featCache.size()) {
+        s_featCache[s_featCount++] = pod;
+    }
+    ReleaseSRWLockExclusive(&s_featLock);
     out.initialized = true;
     return out;
 }

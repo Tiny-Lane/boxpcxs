@@ -84,95 +84,14 @@ inline std::atomic<uint64_t>& IdleFramesThreshold() noexcept
     return s_idleFrames;
 }
 
-// A07 phase-1 measurement only: these counters record the existing entry
-// points as they are. They do not normalize observation entries and do not
-// change idle thresholds, slot touches, or provider priority.
-struct PsoLruTelemetryState {
-    std::atomic<uint64_t> observeCalls{0ull};
-    std::atomic<uint64_t> sampleCalls{0ull};
-    std::atomic<uint64_t> sampleViaProviderCalls{0ull};
-    std::atomic<uint64_t> observeTicks{0ull};
-    std::atomic<uint64_t> sampleTicks{0ull};
-    std::atomic<uint64_t> firstDemandCompiles{0ull};
-    std::atomic<uint64_t> reloadAfterEvictionCompiles{0ull};
-    std::atomic<uint64_t> cacheHitTouches{0ull};
-    std::atomic<uint64_t> loadSharedHits{0ull};
-    std::atomic<uint64_t> variantHits{0ull};
-    // Timing stays off until explicitly enabled so QPC cost is opt-in only.
-    std::atomic<bool> timingEnabled{false};
-};
-
-inline PsoLruTelemetryState& Telemetry() noexcept
-{
-    static PsoLruTelemetryState s_state;
-    return s_state;
-}
-
-inline uint64_t TelemetryNowTicks() noexcept
-{
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    return static_cast<uint64_t>(now.QuadPart);
-}
-
 } // namespace lru_detail
-
-struct PsoLruTelemetrySnapshot {
-    uint64_t observeCalls = 0ull;
-    uint64_t sampleCalls = 0ull;
-    uint64_t sampleViaProviderCalls = 0ull;
-    uint64_t observeTicks = 0ull;
-    uint64_t sampleTicks = 0ull;
-    uint64_t firstDemandCompiles = 0ull;
-    uint64_t reloadAfterEvictionCompiles = 0ull;
-    uint64_t cacheHitTouches = 0ull;
-    uint64_t loadSharedHits = 0ull;
-    uint64_t variantHits = 0ull;
-    bool timingEnabled = false;
-};
-
-[[nodiscard]] inline PsoLruTelemetrySnapshot SnapshotPsoLruTelemetry() noexcept
-{
-    auto& telemetry = lru_detail::Telemetry();
-    PsoLruTelemetrySnapshot snapshot{};
-    snapshot.observeCalls = telemetry.observeCalls.load(std::memory_order_relaxed);
-    snapshot.sampleCalls = telemetry.sampleCalls.load(std::memory_order_relaxed);
-    snapshot.sampleViaProviderCalls =
-        telemetry.sampleViaProviderCalls.load(std::memory_order_relaxed);
-    snapshot.observeTicks = telemetry.observeTicks.load(std::memory_order_relaxed);
-    snapshot.sampleTicks = telemetry.sampleTicks.load(std::memory_order_relaxed);
-    snapshot.firstDemandCompiles =
-        telemetry.firstDemandCompiles.load(std::memory_order_relaxed);
-    snapshot.reloadAfterEvictionCompiles =
-        telemetry.reloadAfterEvictionCompiles.load(std::memory_order_relaxed);
-    snapshot.cacheHitTouches = telemetry.cacheHitTouches.load(std::memory_order_relaxed);
-    snapshot.loadSharedHits = telemetry.loadSharedHits.load(std::memory_order_relaxed);
-    snapshot.variantHits = telemetry.variantHits.load(std::memory_order_relaxed);
-    snapshot.timingEnabled = telemetry.timingEnabled.load(std::memory_order_relaxed);
-    return snapshot;
-}
-
-inline void SetPsoLruTelemetryTimingEnabled(bool enabled) noexcept
-{
-    lru_detail::Telemetry().timingEnabled.store(enabled, std::memory_order_relaxed);
-}
 
 inline void ObservePsoLruFrame3d(uint64_t scene3dFrame) noexcept
 {
-    auto& telemetry = lru_detail::Telemetry();
-    telemetry.observeCalls.fetch_add(1ull, std::memory_order_relaxed);
-    const bool timed = telemetry.timingEnabled.load(std::memory_order_relaxed);
-    const uint64_t started = timed ? lru_detail::TelemetryNowTicks() : 0ull;
     uint64_t cur = lru_detail::Frame3dCounter().load(std::memory_order_relaxed);
     while (scene3dFrame > cur &&
            !lru_detail::Frame3dCounter().compare_exchange_weak(
                cur, scene3dFrame, std::memory_order_relaxed)) {
-    }
-    if (timed) {
-        const uint64_t ended = lru_detail::TelemetryNowTicks();
-        if (ended >= started) {
-            telemetry.observeTicks.fetch_add(ended - started, std::memory_order_relaxed);
-        }
     }
 }
 
@@ -198,10 +117,6 @@ inline PsoLruFrame3dProvider SetPsoLruFrame3dProvider(
 
 [[nodiscard]] inline uint64_t CurrentPsoLruFrame3d() noexcept
 {
-    auto& telemetry = lru_detail::Telemetry();
-    telemetry.sampleCalls.fetch_add(1ull, std::memory_order_relaxed);
-    const bool timed = telemetry.timingEnabled.load(std::memory_order_relaxed);
-    const uint64_t started = timed ? lru_detail::TelemetryNowTicks() : 0ull;
     auto& state = lru_detail::ProviderState();
     uint64_t value = 0ull;
     if (!state.hasProvider.load(std::memory_order_acquire)) {
@@ -210,18 +125,11 @@ inline PsoLruFrame3dProvider SetPsoLruFrame3dProvider(
         AcquireSRWLockShared(&state.lock);
         const PsoLruFrame3dProvider active = state.current;
         if (active.readFrame3d) {
-            telemetry.sampleViaProviderCalls.fetch_add(1ull, std::memory_order_relaxed);
             value = active.readFrame3d(active.context);
         } else {
             value = lru_detail::Frame3dCounter().load(std::memory_order_relaxed);
         }
         ReleaseSRWLockShared(&state.lock);
-    }
-    if (timed) {
-        const uint64_t ended = lru_detail::TelemetryNowTicks();
-        if (ended >= started) {
-            telemetry.sampleTicks.fetch_add(ended - started, std::memory_order_relaxed);
-        }
     }
     return value;
 }
@@ -532,7 +440,6 @@ public:
                 return false;
             }
             uint64_t attempt = 0u;
-            bool reloadAfterEviction = false;
             try {
                 std::function<HRESULT(uint64_t)> callback;
                 {
@@ -543,15 +450,8 @@ public:
                     }
                     attempt = ++lazyCompileAttempt;
                     lazyCompileScheduled.store(true, std::memory_order_release);
-                    reloadAfterEviction = evictCount.load(std::memory_order_relaxed) > 0u;
                     callback = lazyCompileCallback;
                 }
-                // First demand has evictCount == 0; later scheduled attempts
-                // after an idle eviction are reloads. Classification only.
-                auto& telemetry = lru_detail::Telemetry();
-                (reloadAfterEviction ? telemetry.reloadAfterEvictionCompiles
-                                     : telemetry.firstDemandCompiles)
-                    .fetch_add(1ull, std::memory_order_relaxed);
                 const HRESULT hr = callback(attempt);
                 if (FAILED(hr)) {
                     FinishLazyCompileFailure(attempt, hr);
@@ -702,8 +602,6 @@ public:
 
         void Touch(uint64_t nowMs, uint64_t frame3d = UINT64_MAX) noexcept
         {
-            // Production Touch() is the desktopGfxCache hit path only.
-            lru_detail::Telemetry().cacheHitTouches.fetch_add(1ull, std::memory_order_relaxed);
             if (nowMs != 0ull) {
                 lastUsedMs.store(nowMs, std::memory_order_relaxed);
             }
@@ -719,11 +617,6 @@ public:
         [[nodiscard]] uint64_t LastUsedFrame3d() const noexcept
         {
             return lastUsedFrame3d.load(std::memory_order_relaxed);
-        }
-
-        [[nodiscard]] uint32_t EvictCount() const noexcept
-        {
-            return evictCount.load(std::memory_order_relaxed);
         }
 
         [[nodiscard]] std::shared_ptr<const TranslatedOverlay> LoadShared(
@@ -742,7 +635,6 @@ public:
                 const uint64_t f3d = (frame3d == UINT64_MAX) ? CurrentPsoLruFrame3d() : frame3d;
                 lastUsedFrame3d.store(f3d, std::memory_order_relaxed);
             }
-            lru_detail::Telemetry().loadSharedHits.fetch_add(1ull, std::memory_order_relaxed);
             return latest;
         }
 
@@ -899,17 +791,11 @@ public:
                     }
                     if (sameFormats) {
                         // Existing overlay returned without invoking a factory.
-                        lru_detail::Telemetry().variantHits.fetch_add(
-                            1ull, std::memory_order_relaxed);
                         return base;
                     }
                 }
                 const auto it = targetVariants.find(sig);
                 if (it != targetVariants.end()) {
-                    if (it->second.overlay) {
-                        lru_detail::Telemetry().variantHits.fetch_add(
-                            1ull, std::memory_order_relaxed);
-                    }
                     return it->second.overlay;
                 }
                 if (targetVariants.size() >= kMaxTargetVariantsPerSlot) {
@@ -999,8 +885,6 @@ public:
                         const uint64_t f3d = (frame3d == UINT64_MAX) ? CurrentPsoLruFrame3d() : frame3d;
                         lastUsedFrame3d.store(f3d, std::memory_order_relaxed);
                     }
-                    lru_detail::Telemetry().variantHits.fetch_add(
-                        1ull, std::memory_order_relaxed);
                     return base;
                 }
             }
@@ -1019,26 +903,16 @@ public:
                 }
                 if (latest->isRectListVariant) {
                     if (!hasRequestedSig || planMatchesSig(*latest->plan, normalizedSig)) {
-                        lru_detail::Telemetry().variantHits.fetch_add(
-                            1ull, std::memory_order_relaxed);
                         return latest;
                     }
                 }
                 if (!hasRequestedSig) {
                     if (rectListBaseAttempted) {
-                        if (rectListBaseVariant) {
-                            lru_detail::Telemetry().variantHits.fetch_add(
-                                1ull, std::memory_order_relaxed);
-                        }
                         return rectListBaseVariant;
                     }
                 } else {
                     const auto it = rectListTargetVariants.find(normalizedSig);
                     if (it != rectListTargetVariants.end()) {
-                        if (it->second.overlay) {
-                            lru_detail::Telemetry().variantHits.fetch_add(
-                                1ull, std::memory_order_relaxed);
-                        }
                         return it->second.overlay;
                     }
                     if (rectListTargetVariants.size() >= kMaxTargetVariantsPerSlot) {
@@ -1211,8 +1085,6 @@ private:
         std::mutex mutex;
         std::unordered_map<const void*, std::shared_ptr<const Binding>> bindings;
         std::atomic<bool> idleTrimHookRegistered{false};
-        std::atomic<uint64_t> cumulativeEvictedSlots{0ull};
-        std::atomic<uint64_t> cumulativeEvictedPipelines{0ull};
     };
 
 public:
@@ -1372,19 +1244,6 @@ public:
         return !state_->idleTrimHookRegistered.exchange(true, std::memory_order_acq_rel);
     }
 
-    // Resident cumulative counterpart to the per-call ColdEvictionStats.
-    // residentBefore is only meaningful per EvictColdOverlays call and stays
-    // zero here; only the evicted slot and pipeline totals accumulate.
-    [[nodiscard]] ColdEvictionStats CumulativeColdEvictionStats() const noexcept
-    {
-        ColdEvictionStats stats{};
-        stats.evictedSlots = static_cast<size_t>(
-            state_->cumulativeEvictedSlots.load(std::memory_order_relaxed));
-        stats.evictedPipelines = static_cast<size_t>(
-            state_->cumulativeEvictedPipelines.load(std::memory_order_relaxed));
-        return stats;
-    }
-
     // Evicts cold graphics overlays idle for >= idleThresholdFrames (3D frames)
     // and >= idleThresholdMs (wall clock), scaled by per-slot reload backoff
     // (1x / 2x / 4x), while never evicting before 3D frames begin (curFrame3d == 0),
@@ -1471,15 +1330,6 @@ public:
                     dropped, stats.evictedPipelines)) {
                 ++stats.evictedSlots;
             }
-        }
-        // Resident cumulative: updated even when trace output is disabled.
-        if (stats.evictedSlots > 0u) {
-            state_->cumulativeEvictedSlots.fetch_add(
-                static_cast<uint64_t>(stats.evictedSlots), std::memory_order_relaxed);
-        }
-        if (stats.evictedPipelines > 0u) {
-            state_->cumulativeEvictedPipelines.fetch_add(
-                static_cast<uint64_t>(stats.evictedPipelines), std::memory_order_relaxed);
         }
         // Release dropped COM pipeline references outside all registry and slot locks.
         dropped.clear();

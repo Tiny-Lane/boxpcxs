@@ -3,7 +3,7 @@
 #include "../../common/pc_compat_hash.h"
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_registry.h"
-#include "../scarlett_vram_budget.h"
+#include "scarlett_physical_budget.h"
 #include "scarlett_backing_budget.h"
 #include "scarlett_resource_pool_core.h"
 
@@ -641,7 +641,7 @@ public:
     template <typename InitUploadFn>
     bool MaterializeUmaUavBacking(
         ID3D12Device* device, const std::shared_ptr<void>& lifeGuard,
-        const std::shared_ptr<ScarlettVramBudget>& budget, ScarlettResourceAddressRegistry* registry,
+        const std::shared_ptr<PhysicalMemoryAccount>& budget, ScarlettResourceAddressRegistry* registry,
         UINT64 titleAddr, D3D12_RESOURCE_DIMENSION expectedDim, const D3D12_RESOURCE_DESC& desc,
         UINT64 allocBytes, const wchar_t* debugName, InitUploadFn&& initUpload, bool* outReused = nullptr) noexcept
     {
@@ -689,7 +689,7 @@ public:
 
     Microsoft::WRL::ComPtr<ID3D12Resource> GetOrCreateShadowUavTwin(
         ID3D12Device* device, const std::shared_ptr<void>& lifeGuard,
-        const std::shared_ptr<ScarlettVramBudget>& budget,
+        const std::shared_ptr<PhysicalMemoryAccount>& budget,
         ID3D12Resource* sourceNative, const D3D12_RESOURCE_DESC& shadowDesc) noexcept
     {
         if (!device || !sourceNative) return nullptr;
@@ -893,7 +893,7 @@ private:
     // The guest window/cache span is logical. An ordinary committed buffer
     // consumes a whole native allocation, even if its descriptor is only 4 KiB.
     static HRESULT AttachCommittedUavWriter(ID3D12Device* device, ID3D12Resource* resource,
-        const std::shared_ptr<ScarlettVramBudget>& budget, UINT64 knownBytes) noexcept
+        const std::shared_ptr<PhysicalMemoryAccount>& budget, UINT64 knownBytes) noexcept
     {
         if (!budget) return ScarlettBackingBudgetTag::AttachGpuWriteTracking(resource);
         const auto desc = resource->GetDesc();

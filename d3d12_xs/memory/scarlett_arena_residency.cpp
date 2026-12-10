@@ -1,5 +1,5 @@
 #include "scarlett_page_directory_internal.h"
-#include "../scarlett_vram_budget.h"
+#include "scarlett_physical_budget.h"
 #include "scarlett_backing_budget.h"
 
 namespace pc_compat {
@@ -425,7 +425,7 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
                         D3D12_RESOURCE_STATE_COMMON, nullptr,
                         IID_PPV_ARGS(gpuBuf.GetAddressOf()))) && gpuBuf) {
                     (void)gpuBuf->SetName(L"ScarlettSlotMemory_ArenaGpu");
-                    const auto budget = ScarlettVramBudget::GetPrimaryInstance();
+                    const auto budget = PhysicalMemoryAccount::GetPrimaryAccount();
                     if (!budget || SUCCEEDED(ScarlettBackingBudgetTag::AttachInternalL1(
                             gpuBuf.Get(), budget, arenaBytes))) {
                         cpuMem = ::VirtualAlloc(

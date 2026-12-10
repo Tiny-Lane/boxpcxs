@@ -2,7 +2,7 @@
 #include "../../scarlett_fence_wait.h"
 #include "../d3d12_xs_internal.h"
 
-#include "../../scarlett_vram_budget.h"
+#include "../../memory/scarlett_physical_budget.h"
 #include "../../overlay/f1_control_panel.h"
 #include "../../translated/menu_pso_prewarm.h"
 #include "../../translated/translated_runtime_helpers.h"
@@ -275,18 +275,12 @@ struct ScarlettPresenter::OverlayRuntime {
         data.umaCacheHits = ext.umaCacheHits;
         data.umaCacheMisses = ext.umaCacheMisses;
 
-        if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-            const auto vs = budget->SnapshotStats();
-            data.vramLocalUsageBytes = (vs.dxgiLocalUsageBytes > 0ull)
-                ? vs.dxgiLocalUsageBytes
-                : vs.totalCardTrackedBytes;
-            data.vramLocalBudgetBytes = (vs.dxgiLocalBudgetBytes > 0ull)
-                ? vs.dxgiLocalBudgetBytes
-                : vs.dedicatedBytes;
-            data.vramNonLocalUsageBytes = (vs.dxgiNonLocalUsageBytes > 0ull)
-                ? vs.dxgiNonLocalUsageBytes
-                : vs.totalPcTrackedBytes;
-            data.vramNonLocalBudgetBytes = vs.dxgiNonLocalBudgetBytes;
+        if (const auto account = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
+            const auto vs = account->SnapshotStats();
+            data.vramLocalUsageBytes = vs.totalCardTrackedBytes;
+            data.vramLocalBudgetBytes = vs.dedicatedBytes;
+            data.vramNonLocalUsageBytes = vs.totalPcTrackedBytes;
+            data.vramNonLocalBudgetBytes = 0ull;
             data.pooledGpuUploadBytes = vs.livePooledGpuUploadBytes;
             data.systemStagingBytes = vs.liveStagingL0Bytes;
         }

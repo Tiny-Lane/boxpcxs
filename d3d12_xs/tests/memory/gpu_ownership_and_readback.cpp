@@ -31,26 +31,26 @@ int RunPageDirectoryNativeOwner()
     ComPtr<ID3D12Device> device;
     if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("H13 needs a D3D12 device");
     struct RestoreBudget {
-        std::shared_ptr<ScarlettVramBudget> prior = ScarlettVramBudget::GetPrimaryInstance();
-        ~RestoreBudget() { ScarlettVramBudget::SetPrimaryInstance(prior); }
+        std::shared_ptr<PhysicalMemoryAccount> prior = PhysicalMemoryAccount::GetPrimaryAccount();
+        ~RestoreBudget() { PhysicalMemoryAccount::SetPrimaryAccount(prior); }
     } restore;
-    auto a = std::make_shared<ScarlettVramBudget>(), b = std::make_shared<ScarlettVramBudget>();
+    auto a = std::make_shared<PhysicalMemoryAccount>(), b = std::make_shared<PhysicalMemoryAccount>();
     constexpr UINT64 bytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     const D3D12_HEAP_PROPERTIES hp = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
     const D3D12_RESOURCE_DESC desc = test_fixtures::BufferDesc(bytes);
-    const auto create = [&](const std::shared_ptr<ScarlettVramBudget>& owner, ComPtr<ID3D12Resource>& slot) {
+    const auto create = [&](const std::shared_ptr<PhysicalMemoryAccount>& owner, ComPtr<ID3D12Resource>& slot) {
         ComPtr<ID3D12Resource> resource;
         if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource)))) return false;
         const auto actual = resource->GetDesc();
         const UINT64 physical = device->GetResourceAllocationInfo(0u, 1u, &actual).SizeInBytes;
         if (physical != bytes) return false;
-        ScarlettVramBudget::SetPrimaryInstance(owner);
+        PhysicalMemoryAccount::SetPrimaryAccount(owner);
         page_dir_detail::AdoptDirectoryGpuBacking(slot, std::move(resource), physical);
         return !!slot;
     };
-    const auto counts = [](const std::shared_ptr<ScarlettVramBudget>& budget) {
-        return std::array<UINT64, 2>{pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget).PoolBytes(
+    const auto counts = [](const std::shared_ptr<PhysicalMemoryAccount>& budget) {
+        return std::array<UINT64, 2>{budget->Snapshot().PoolBytes(
             PhysicalMemoryPool::Bind, PhysicalMemoryPlace::Card), budget->SnapshotLiveSubBreakdown().intL1PageDirBytes};
     };
     ComPtr<ID3D12Resource> dirA, dirB;
@@ -99,14 +99,14 @@ int RunPageDirectoryRecyclerCharge()
     ComPtr<ID3D12Device> device;
     if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("PageDir staging device unavailable");
     struct RestorePrimaryBudget {
-        std::shared_ptr<ScarlettVramBudget> previous = ScarlettVramBudget::GetPrimaryInstance();
-        ~RestorePrimaryBudget() { ScarlettVramBudget::SetPrimaryInstance(previous); }
+        std::shared_ptr<PhysicalMemoryAccount> previous = PhysicalMemoryAccount::GetPrimaryAccount();
+        ~RestorePrimaryBudget() { PhysicalMemoryAccount::SetPrimaryAccount(previous); }
     } restoreBudget;
-    const auto budget = std::make_shared<ScarlettVramBudget>();
-    if (!budget->Account()) return kTestRcFail;
-    ScarlettVramBudget::SetPrimaryInstance(budget);
+    const auto budget = std::make_shared<PhysicalMemoryAccount>();
+    if (!budget) return kTestRcFail;
+    PhysicalMemoryAccount::SetPrimaryAccount(budget);
     const auto charged = [&](UINT64 bytes) {
-        const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
+        const auto snap = budget->Snapshot();
         return snap.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc) == bytes &&
                snap.TotalBytes(PhysicalMemoryPlace::Pc) == bytes &&
                snap.TotalBytes(PhysicalMemoryPlace::Card) == 0ull;
@@ -120,7 +120,7 @@ int RunPageDirectoryRecyclerCharge()
         config.heapType = type;
         config.initialState = state;
         config.persistentMap = map;
-        config.policy = {1u, kCapacity, kCapacity, kCapacity, 4u, PoolBudgetKind::Staging};
+        config.policy = {1u, kCapacity, kCapacity, kCapacity, PoolBudgetKind::Staging};
         PooledBufferRecycler recycler(config);
         const auto matchesNative = [&](const PooledBufferRecycler::AcquiredBuffer& buffer) {
             if (!buffer.resource || !buffer.lease || buffer.capacityBytes != kCapacity ||
@@ -195,11 +195,11 @@ int RunOneShotUmaStagingCharge()
     }
     ScarlettCommandList list(std::move(native), allocator.Get(), false, nullptr);
     struct RestorePrimaryBudget {
-        std::shared_ptr<ScarlettVramBudget> previous = ScarlettVramBudget::GetPrimaryInstance();
-        ~RestorePrimaryBudget() { ScarlettVramBudget::SetPrimaryInstance(previous); }
+        std::shared_ptr<PhysicalMemoryAccount> previous = PhysicalMemoryAccount::GetPrimaryAccount();
+        ~RestorePrimaryBudget() { PhysicalMemoryAccount::SetPrimaryAccount(previous); }
     } restoreBudget;
-    const auto budget = std::make_shared<ScarlettVramBudget>();
-    ScarlettVramBudget::SetPrimaryInstance(budget);
+    const auto budget = std::make_shared<PhysicalMemoryAccount>();
+    PhysicalMemoryAccount::SetPrimaryAccount(budget);
 
     // Exercise the real CPU mirror-to-placed-footprint staging path without
     // submitting GPU work. The title source must stay lazy throughout.
@@ -240,7 +240,7 @@ int RunOneShotUmaStagingCharge()
         return kTestRcFail;
     }
     const auto accountMatches = [&](UINT64 bytes) {
-        const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
+        const auto snap = budget->Snapshot();
         return snap.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc) == bytes &&
                snap.ConsumerBytes(PhysicalBackingConsumer::Staging, PhysicalMemoryPlace::Pc) == bytes &&
                snap.TotalBytes(PhysicalMemoryPlace::Pc) == bytes &&
@@ -292,16 +292,16 @@ int RunNativeReadbackStagingCharge()
     constexpr UINT64 kLargeNativeBytes = 4259840ull;
     ComPtr<ID3D12Device> device;
     if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("readback staging device unavailable");
-    const auto prior = ScarlettVramBudget::GetPrimaryInstance();
-    const auto budget = std::make_shared<ScarlettVramBudget>();
-    if (!budget->Account()) return kTestRcFail;
-    ScarlettVramBudget::SetPrimaryInstance(budget);
+    const auto prior = PhysicalMemoryAccount::GetPrimaryAccount();
+    const auto budget = std::make_shared<PhysicalMemoryAccount>();
+    if (!budget) return kTestRcFail;
+    PhysicalMemoryAccount::SetPrimaryAccount(budget);
     const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
         cmdlist3d::uma_internal::ReleaseCmdListStagingPoolsForDevice(device.Get());
-        ScarlettVramBudget::SetPrimaryInstance(prior);
+        PhysicalMemoryAccount::SetPrimaryAccount(prior);
     });
     const auto charged = [&](UINT64 bytes) {
-        const auto snap = pc_compat::ScarlettVramBudgetTestAccess::SnapshotPhysicalAccount(*budget);
+        const auto snap = budget->Snapshot();
         return snap.PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc) == bytes &&
                snap.TotalBytes(PhysicalMemoryPlace::Pc) == bytes &&
                snap.TotalBytes(PhysicalMemoryPlace::Card) == 0ull &&
@@ -1817,8 +1817,7 @@ int RunUavWidthClampAndDecommitGuard()
             //    must NOT falsely confirm writability or stale-cache MEM_PRIVATE across VirtualFree(MEM_DECOMMIT)
             //    into capFail; decommitted tail rejects cleanly with deltaCapFail == 0 and resumes after re-commit.
             // 2) FlushDeferredTexturesForBake drains Tier 1 (<= 2 MiB) & Tier 2 (<= 6 MiB) ped/UI 2D textures
-            //    even when LiveSrvTextureBytes() is at 1,795 MiB (no premature 1,760/1,790 MiB abort before
-            //    EnforceHardSrvTextureCeiling can evict cold prior-scene textures), while still keeping > 6 MiB pending.
+            //    even when LiveSrvTextureBytes() is at 1,795 MiB, while still keeping > 6 MiB pending.
             constexpr SIZE_T kN9Bytes = 128u * 1024u;
             void* n9Mem = VirtualAlloc(nullptr, kN9Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             struct N9MemGuard {

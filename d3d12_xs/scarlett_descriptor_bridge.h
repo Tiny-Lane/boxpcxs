@@ -61,24 +61,10 @@ struct NeutralTextureUpload;
 
 inline std::atomic<uint64_t> g_bridgeHeapGeneration{1ull};
 
-// Per-slot-bucket invalidation counters for SRV descriptor write deduplication.
-constexpr size_t kSrvSlotInvBucketCount = 16384u;
-inline std::array<std::atomic<uint32_t>, kSrvSlotInvBucketCount> g_srvSlotInvBuckets{};
-
-inline size_t SrvSlotInvBucketIndex(SIZE_T destination) noexcept
+// Retained as a no-op compatibility entry point for out-of-partition callers;
+// the per-slot invalidation buckets it formerly incremented had no production reader.
+inline void NoteSrvSlotInvalidated(SIZE_T) noexcept
 {
-    const UINT64 x = static_cast<UINT64>(destination) >> 5u;
-    return static_cast<size_t>((x ^ (x >> 12u)) & (kSrvSlotInvBucketCount - 1u));
-}
-
-inline void NoteSrvSlotInvalidated(SIZE_T destination) noexcept
-{
-    g_srvSlotInvBuckets[SrvSlotInvBucketIndex(destination)].fetch_add(1u, std::memory_order_release);
-}
-
-inline uint32_t LoadSrvSlotInvGen(SIZE_T destination) noexcept
-{
-    return g_srvSlotInvBuckets[SrvSlotInvBucketIndex(destination)].load(std::memory_order_acquire);
 }
 
 inline uint64_t HeapGeneration() noexcept
@@ -570,8 +556,6 @@ public:
                                          bool allowUav,
                                          ComPtr<ID3D12Resource>& outShadow) const noexcept;
 
-    // Counts bytes owned by the cache. Active references can keep usage above target.
-    UINT64 TrimUnalignedRawBufferShadows(UINT64 targetBytes) const noexcept;
     memory::UnalignedRawShadowCache::PoolStats SnapshotUnalignedRawShadowStats() const noexcept {
         return unalignedRawShadows_.SnapshotStats();
     }
@@ -1114,9 +1098,9 @@ public:
                                   bool fromHighEnd = false,
                                   AllocationFailure* failure = nullptr,
                                   bool allowWideZoneSpill = true) noexcept;
-        void ReleaseDynamicSlice(UINT first, UINT count) noexcept;
         void ReleaseLeaseSlice(UINT first, UINT count,
                                DynamicTableLease* lease) noexcept;
+        void ReleaseDynamicSlice(UINT first, UINT count) noexcept;
         // Caller holds mutex. Exact largest contiguous interval, not a
         // historical failed request or a scan of the descriptor bitmap.
         UINT LargestFreeRunLocked() const noexcept;
@@ -1706,19 +1690,8 @@ public:
             return {static_cast<SIZE_T>(cpuRanges_[1].At(index))};
         }
 
-        void InvalidateWriteMemo(UINT index) const noexcept
+        void InvalidateWriteMemo(UINT) const noexcept
         {
-            if (type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-                // Title WriteShaderResourceViewX targets only the exposed CPU handle
-                // (cpuRanges_[0] Xbox CPU alias or cpuRanges_[1] staging); cpuRanges_[2]
-                // is the internal shader-visible CPU handle never handed to the title.
-                for (size_t r = 0u; r < 2u; ++r) {
-                    const auto& range = cpuRanges_[r];
-                    if (index < range.count) {
-                        descriptor_bridge_detail::NoteSrvSlotInvalidated(static_cast<SIZE_T>(range.At(index)));
-                    }
-                }
-            }
         }
 
         void SetEncodedStride(UINT index, UINT encoded) noexcept
@@ -2819,7 +2792,6 @@ public:
     struct MirroredHeapSubmissionSyncOptions {
         QueryWriteWatchFn queryWriteWatch = nullptr;
         HasWriteWatchFn hasWriteWatch = nullptr;
-        UINT maxFallbackPrefixSlots = 65536u;
         bool allowDeferredUmaTex = true;
         std::span<ID3D12DescriptorHeap* const> touchedVisibleHeaps{};
         bool syncAllWhenEmpty = true;
@@ -4836,7 +4808,7 @@ private:
                         D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
                     return false;
                 }
-                pc_compat::pool_core::AttachVramBudgetTag(
+                pc_compat::pool_core::AttachPhysicalAccountTag(
                     created.Get(), allocWidth, pc_compat::pool_core::PoolBudgetKind::Internal);
                 createdIsPlaced = false;
                 committed_.fetch_add(1ull, std::memory_order_relaxed);
@@ -5215,7 +5187,7 @@ private:
                 hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
                 ComPtr<ID3D12Heap> freshHeap;
                 if (SUCCEEDED(device->CreateHeap(&hd, IID_PPV_ARGS(freshHeap.GetAddressOf()))) && freshHeap) {
-                    pc_compat::pool_core::AttachVramBudgetTag(
+                    pc_compat::pool_core::AttachPhysicalAccountTag(
                         freshHeap.Get(), newChunkBytes, pc_compat::pool_core::PoolBudgetKind::Internal);
                     std::unique_lock<descriptor_bridge_detail::SrwLock> lock(placedHeapLock_);
                     if (placedDevice_ == device && placedHeapBytes_ + newChunkBytes <= kMaxPlacedHeapBytes) {

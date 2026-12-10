@@ -90,7 +90,6 @@ int TestRealGpuDxr11Init(FARPROC const procs[12])
     }
 
     // Force fresh FXC /O3 /WX compile of all internal HWRT compute shaders.
-    ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_HW_RT", L"1");
     ::SetEnvironmentVariableW(L"PC_COMPAT_PSO_CACHE_DIR", nullptr);
 
     HMODULE d3d12Xs = TryLoadD3D12XsSibling();

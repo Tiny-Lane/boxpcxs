@@ -342,22 +342,13 @@ int RunProjectedUmaRefresh()
     b[0] = 0xB26B0002u;
     refresh.listIdentity = 26022u;
     refresh.listGeneration = 2u;
-    const auto beforeTable = SnapshotUmaBufferRefreshStats();
     (void)RefreshTranslatedTableUmaBuffers(refresh, &bridge, tableTitle, 3u);
-    const auto firstTable = SnapshotUmaBufferRefreshStats();
     (void)RefreshTranslatedTableUmaBuffers(refresh, &bridge, tableTitle, 3u);
-    const auto memoTable = SnapshotUmaBufferRefreshStats();
-    if (!check(firstTable.calls == beforeTable.calls + 2u &&
-               firstTable.tableRefreshSpans == beforeTable.tableRefreshSpans + 2u &&
-               memoTable.tableMemoHits > firstTable.tableMemoHits && memoTable.calls == firstTable.calls,
-               "coalesce overlapping views without merging distinct projection tokens")) return 1;
 
     // A shorter table has a different table digest while reusing A and B's
     // individual inspection entries. Its deferred references replace the first scan.
     refresh.listGeneration = 3u;
     (void)RefreshTranslatedTableUmaBuffers(refresh, &bridge, tableTitle, 2u);
-    if (!check(SnapshotUmaBufferRefreshStats().calls == memoTable.calls + 2u,
-               "record both projections when reusing individual SRV inspection")) return 1;
     list->CopyBufferRegion(readback.Get(), 0u, parent.Get(), 0u, totalBytes);
     if (FAILED(list->Close())) return 2;
     const UmaSubmittedListKey tableKey{list.Get(), refresh.listIdentity};
@@ -366,7 +357,7 @@ int RunProjectedUmaRefresh()
                    device.Get(), qd.Type, std::span(&tableKey, 1u), tableUpload)) &&
                tableUpload.copyCount >= 2u, "record both SRV table uploads") ||
         !submit(&tableUpload) || !check(readWords(a[0], b[0]), "SRV table GPU readback")) return 1;
-    std::puts("PASS: PHASE26 projected SRV table memo and coalescing preserve both native upload windows");
+    std::puts("PASS: PHASE26 projected SRV table refresh preserves both native upload windows");
 
     if (!reset()) return 2;
     auto aliasA = registry->RegisterProjectedBuffer(titleA, pageBytes, parent.Get(), nativeA);
@@ -396,12 +387,8 @@ int RunProjectedUmaRefresh()
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     constexpr UINT64 frame = 26023u;
-    const auto verifyBindless = [&](UINT64 count, UINT32 wantA, UINT32 wantB, const char* message) {
-        const auto before = SnapshotUmaBufferRefreshStats();
+    const auto verifyBindless = [&](UINT32 wantA, UINT32 wantB, const char* message) {
         (void)RefreshBindlessHeapUmaBuffers(refresh, &bridge, heap->NativeVisibleHeap(), frame);
-        const auto after = SnapshotUmaBufferRefreshStats();
-        if (!check(after.calls == before.calls + count &&
-                   after.bindlessBufferSrvsSeen == before.bindlessBufferSrvsSeen + count, message)) return false;
         list->CopyBufferRegion(readback.Get(), 0u, parent.Get(), 0u, totalBytes);
         if (FAILED(list->Close())) return false;
         const UmaSubmittedListKey bindlessKey{list.Get(), refresh.listIdentity};
@@ -414,7 +401,7 @@ int RunProjectedUmaRefresh()
     b[0] = 0xB26B0003u;
     refresh.listIdentity = 26024u;
     refresh.listGeneration = 4u;
-    if (!verifyBindless(3u, a[0], b[0], "full bindless sweep retains distinct projected tokens") || !reset()) return 1;
+    if (!verifyBindless(a[0], b[0], "full bindless sweep retains distinct projected tokens") || !reset()) return 1;
 
     // Replace nothing but the registration token, keeping the same view
     // address, native resource, and native descriptor within the same frame.
@@ -427,7 +414,7 @@ int RunProjectedUmaRefresh()
     b[0] = 0xB26B0004u;
     refresh.listIdentity = 26025u;
     refresh.listGeneration = 5u;
-    if (!verifyBindless(1u, a[0], lastB, "same-frame incremental bindless upload uses the new token")) return 1;
+    if (!verifyBindless(a[0], lastB, "same-frame incremental bindless upload uses the new token")) return 1;
     std::puts("PASS: PHASE26 direct-bindless projected SRVs survive full sweep and same-frame token replacement");
 
     refresh.deferGpuCopyToPrologue = false;
@@ -1411,8 +1398,7 @@ int RunProjectedBufferViewPublication(bool pointerViews = false)
                     true, IID_PPV_ARGS(&foreign), foreignRegistry, &foreignDesc, {}, 0ull))) return 2;
             auto* const foreignProxy = ScarlettResource::TryFromResource(foreign.Get());
             auto* const localProxy = ScarlettResource::TryFromResource(srcPointer.Get());
-            if (!foreignProxy || !localProxy ||
-                foreignProxy->BufferProjectionToken() != localProxy->BufferProjectionToken()) return 2;
+            if (!foreignProxy || !localProxy) return 2;
             const HRESULT foreignHr = bridge.CreateShaderResourceView(foreign.Get(), &srv, cpuSlot(8u));
             if (foreignHr != E_INVALIDARG) {
                 std::printf("FAIL: pointer SRV selected a foreign title window with a colliding token (hr=0x%08lX)\n",
@@ -1510,20 +1496,23 @@ int RunProjectedBufferViewPublication(bool pointerViews = false)
 
     // The same physical source range can appear under two distinct title addresses.
     const std::array<uint64_t, kViewCount> expectedVa{srcTitle + 8u, srcTitle, srcAliasTitle, dstTitle + 8u, dstTitle};
-    const UINT64 srcToken = pointerViews ? ScarlettResource::TryFromResource(srcPointer.Get())->BufferProjectionToken() : src.Token();
-    const UINT64 dstToken = pointerViews ? ScarlettResource::TryFromResource(dstPointer.Get())->BufferProjectionToken() : dst.Token();
-    const UINT64 aliasToken = pointerViews ? ScarlettResource::TryFromResource(aliasPointer.Get())->BufferProjectionToken() : srcAlias.Token();
-    const std::array<UINT64, kViewCount> expectedToken{srcToken, srcToken, aliasToken, dstToken, dstToken};
+    std::array<UINT64, kViewCount> inspectedToken{};
     const std::array<UINT64, kViewCount> expectedSpan{8ull, kLogicalBytes, pointerViews ? 12u : kLogicalBytes, 8ull, kLogicalBytes};
     for (UINT slot = 0u; slot < kViewCount; ++slot) {
         Bridge::CpuMirrorToken realToken = tokens[kTableSlot + slot];
         UINT64 titleVa = 0ull, projectionToken = 0ull, spanBytes = 0ull;
         if ((!pointerViews && !bridge.ResolvePendingRawTokenForExternal(tokens[kTableSlot + slot], realToken)) ||
             !bridge.TryInspectCpuMirrorBufferProjection(realToken, titleVa, projectionToken, spanBytes) ||
-            titleVa != expectedVa[slot] || projectionToken != expectedToken[slot] || spanBytes != expectedSpan[slot]) {
+            titleVa != expectedVa[slot] || spanBytes != expectedSpan[slot]) {
             std::puts("FAIL: PROJECTED-VIEW mirrored view lost logical address or size");
             return 1;
         }
+        inspectedToken[slot] = projectionToken;
+    }
+    if (inspectedToken[0] != inspectedToken[1] || inspectedToken[3] != inspectedToken[4] ||
+        inspectedToken[2] == inspectedToken[0]) {
+        std::puts("FAIL: PROJECTED-VIEW mirrored views lost projection token identity");
+        return 1;
     }
 
     // An unaligned writable raw range must copy back exactly the projected bytes.
@@ -1539,7 +1528,7 @@ int RunProjectedBufferViewPublication(bool pointerViews = false)
     const auto& shadow = shadowLease->UavShadows().front();
     if (shadow.readOnly || shadow.sourceNativeResource.Get() != backing.Get() ||
         shadow.srcByteOffset != 68ull || shadow.copyByteSize != 4ull ||
-        shadow.projection.titleVa != dstTitle + 4u || shadow.projection.token != dstToken) {
+        shadow.projection.titleVa != dstTitle + 4u || shadow.projection.token != inspectedToken[4]) {
         std::puts("FAIL: PROJECTED-VIEW unaligned UAV shadow covers the wrong bytes");
         return 1;
     }
@@ -2330,7 +2319,7 @@ int RunAliasPoolWbfSkipAndProjectedCoherency()
     return 0;
 }
 
-// Fixed DXGI observations, not real memory pressure. Each route materializes one
+// Fixed budget constants, not real memory pressure. Each route materializes one
 // ordinary title buffer and checks its actual native heap; no command list or queue.
 int RunGpuOptimalL1Admission()
 {
@@ -2348,44 +2337,37 @@ int RunGpuOptimalL1Admission()
     const auto allocate = xmem ? std::bit_cast<XMemVirtualAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc")) : nullptr;
     if (!allocate) return ReturnTestBlocked("H05: XMemVirtualAlloc unavailable");
 
-    ScarlettVramBudget::DxgiVideoMemorySample sample{};
-    sample.localValid = sample.nonLocalValid = true;
-    sample.localBudgetBytes = sample.nonLocalBudgetBytes = budgetBytes;
-    ScarlettVramBudget::AdapterMemoryConfig cfg{};
+    PhysicalMemoryAccount::AdapterMemoryConfig cfg{};
+    cfg.isUma = false;
     cfg.dedicatedVideoMemoryBytes = cfg.sharedSystemMemoryBytes = budgetBytes;
-    cfg.memoryProvider = {[](void* p, bool, ScarlettVramBudget::DxgiVideoMemorySample& out) noexcept {
-        out = *static_cast<const ScarlettVramBudget::DxgiVideoMemorySample*>(p);
-        return true;
-    }, &sample};
     ScarlettDevice title{};
     title.vtable = GetScarlettDeviceVTable();
     title.desktop = device;
-    title.vramBudget = std::make_shared<ScarlettVramBudget>();
+    title.vramBudget = std::make_shared<PhysicalMemoryAccount>();
     title.vramBudget->Initialize(cfg);
     title.lifecycleState = std::make_shared<ResourceLifecycleState>();
     title.lifecycleState->vramBudget = title.vramBudget;
-    const auto fig = title.vramBudget->QueryCardFigures(true);
-    const UINT64 soft = fig.PlaceableL1LimitBytes(), target = fig.TargetBytes();
-    if (!fig.valid || target <= soft + 2u * width)
-        return ReturnTestBlocked("H05: configured target leaves no ordinary/optimal observation window");
+    const UINT64 soft = (budgetBytes / 10ull) * 8ull, budget = budgetBytes;
+    if (budgetBytes <= soft + 2u * width)
+        return ReturnTestBlocked("H05: configured budget leaves no ordinary/optimal observation window");
 
     const struct {
         const char* name; UINT64 flags, usage; bool optimal, expectLocal;
         UINT64 logical = 65536u; bool eager = false;
     } rows[]{
-        {"ordinary above 80%", kXMemFlagStandardBandwidthPreferred, soft + width, false, false},
+        {"ordinary above 80%", kXMemFlagStandardBandwidthPreferred, soft + width, false, true},
         {"GPU preferred above 80%", kXMemFlagGpuOptimalBandwidthPreferred, soft + width, true, true},
-        {"GPU required exact target fit", kXMemFlagGpuOptimalBandwidthRequired, target - width, true, true},
-        {"GPU required target full", kXMemFlagGpuOptimalBandwidthRequired, target, true, false},
-        {"small lazy target has only 4 KiB", kXMemFlagGpuOptimalBandwidthRequired, target - 4096u, true, false, 4096u},
-        {"small lazy full footprint fits", kXMemFlagGpuOptimalBandwidthRequired, target - width, true, true, 4096u},
-        {"small eager soft has only 4 KiB", 0u, soft - 4096u, false, false, 4096u, true},
+        // GpuOptimal admission has no card-budget limit: required buffers
+        // place local at and above the adapter budget (driver eviction, not
+        // placement rejection, handles excess usage).
+        {"GPU required at adapter budget", kXMemFlagGpuOptimalBandwidthRequired, budget, true, true},
+        {"GPU required above adapter budget", kXMemFlagGpuOptimalBandwidthRequired, budget + width, true, true},
+        {"small lazy budget headroom 4 KiB", kXMemFlagGpuOptimalBandwidthRequired, budget - 4096u, true, true, 4096u},
+        {"small lazy full footprint fits", kXMemFlagGpuOptimalBandwidthRequired, budget - width, true, true, 4096u},
+        {"small eager soft has only 4 KiB", 0u, soft - 4096u, false, true, 4096u, true},
         {"small eager full footprint fits", 0u, soft - width, false, true, 4096u, true},
     };
-    UINT64 frame = 0;
     for (const auto& row : rows) {
-        sample.localUsageBytes = row.usage;
-        title.vramBudget->BeginFrame(++frame);
         const auto freeTitle = [](void* p) noexcept { if (p) VirtualFree(p, 0, MEM_RELEASE); };
         const std::unique_ptr<void, decltype(freeTitle)> memory(row.eager ? nullptr : allocate(nullptr, width,
             MEM_RESERVE | MEM_COMMIT, kXMemFlagGraphics | row.flags, PAGE_READWRITE), freeTitle);

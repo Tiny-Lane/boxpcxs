@@ -2742,11 +2742,11 @@ private:
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
             IID_PPV_ARGS(outBuf.GetAddressOf()));
         if (SUCCEEDED(hr) && outBuf) {
-            if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+            if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
                 // Keep the existing host staging budget bucket for both pooled and
                 // standalone READBACK resources. The last native ref owns the charge.
                 (void)pc_compat::PhysicalAllocationLeaseTag::TagCommittedResource(
-                    budget->Account(), device, outBuf.Get(), heap, pc_compat::PhysicalMemoryPool::Upload);
+                    budget, device, outBuf.Get(), heap, pc_compat::PhysicalMemoryPool::Upload);
             }
         }
         return hr;
@@ -2914,7 +2914,7 @@ struct UmaCopyStagingSlab {
     UINT64 cursor = 0ull;
     UINT64 lastUsedSeq = 0ull;
     bool isGpuUploadHeap = false;
-    std::weak_ptr<pc_compat::ScarlettVramBudget> budgetWeak;
+    std::weak_ptr<pc_compat::PhysicalMemoryAccount> budgetWeak;
     bool accountedInBudget = false;
 
     ~UmaCopyStagingSlab() noexcept
@@ -2945,9 +2945,8 @@ public:
     static constexpr UINT64 kInitialSlabBytes = 1ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxSlabBytes = 8ull * 1024ull * 1024ull;
     static constexpr UINT64 kSlabGranularityBytes = 64ull * 1024ull;
-    static constexpr UINT64 kFallbackBarCopyBytes = 64ull * 1024ull;
-    static constexpr UINT64 kMaxOneShotBarCopyBytes = 64ull * 1024ull * 1024ull;
-    static constexpr UINT64 kFallbackMaxBarBudgetBytes = 16ull * 1024ull * 1024ull;
+    static constexpr UINT64 kBarCopyBytes = 64ull * 1024ull;
+    static constexpr UINT64 kMaxBarBudgetBytes = 16ull * 1024ull * 1024ull;
     static constexpr size_t kMaxIdleSlabsToKeep = 2u;
 
     static UmaCopyStagingPool& Instance() noexcept
@@ -2973,32 +2972,20 @@ public:
         if (!device || sizeBytes == 0ull) {
             return false;
         }
-        const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(device, nullptr, kMaxSlabBytes);
+        const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(device);
         const UINT64 effectiveAlign = (alignment > 16ull) ? alignment : 16ull;
         if (sizeBytes > kMaxSlabBytes) {
-            const bool tryOneShotBar =
-                allowBar &&
-                headroom.hardwareSupported &&
-                headroom.hasBudget &&
-                !headroom.localVramUnderPressure &&
-                sizeBytes <= kMaxOneShotBarCopyBytes &&
-                sizeBytes <= headroom.maxSingleDirectUploadBytes &&
-                sizeBytes <= headroom.availableLocalUploadHeadroomBytes;
             bool usedOneShotBar = false;
-            if (!CreateOneShotStaging(device, sizeBytes, tryOneShotBar,
+            if (!CreateOneShotStaging(device, sizeBytes, false,
                                       outResource, outMapped, outNeedsUnmap, usedOneShotBar)) {
                 return false;
             }
-            auto& stagedBytes = usedOneShotBar ? g_umaCopySyncTelemetry.barCopyBytes
-                                               : g_umaCopySyncTelemetry.systemCopyBytes;
-            stagedBytes.fetch_add(sizeBytes, std::memory_order_relaxed);
+            g_umaCopySyncTelemetry.systemCopyBytes.fetch_add(sizeBytes, std::memory_order_relaxed);
             return true;
         }
 
-        const UINT64 dynamicMaxBarCopyBytes =
-            headroom.hasBudget ? headroom.maxBarCopyBytes : kFallbackBarCopyBytes;
-        const UINT64 dynamicMaxBarBudgetBytes =
-            headroom.hasBudget ? headroom.maxBarStagingBudgetBytes : kFallbackMaxBarBudgetBytes;
+        const UINT64 dynamicMaxBarCopyBytes = kBarCopyBytes;
+        const UINT64 dynamicMaxBarBudgetBytes = kMaxBarBudgetBytes;
         const bool preferBar =
             allowBar &&
             headroom.hardwareSupported &&
@@ -3058,11 +3045,7 @@ public:
         if (!chosen && preferBar &&
             targetSlabBytes <= dynamicMaxBarBudgetBytes &&
             barBytes <= dynamicMaxBarBudgetBytes - targetSlabBytes) {
-            if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
-                canCreateBar = budget->HasLocalUploadRoom(targetSlabBytes);
-            } else if (!headroom.hasBudget) {
-                canCreateBar = true;
-            }
+            canCreateBar = true;
         }
         if (!chosen && !canCreateBar && systemFallback) {
             chosen = systemFallback;
@@ -3234,7 +3217,7 @@ private:
         slab->capacity = slabBytes;
         slab->cursor = 0ull;
         slab->isGpuUploadHeap = usedGpuUpload;
-        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+        if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
             if (usedGpuUpload) {
                 budget->RecordPooledGpuUploadAlloc(slabBytes);
             } else {
@@ -3276,13 +3259,13 @@ private:
         if (FAILED(buffer->Map(0u, &emptyRange, &mappedPtr)) || !mappedPtr) {
             return false;
         }
-        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+        if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
             // A dedicated buffer bypasses the slab owner. Track its committed
             // footprint until recordings and any other native references are released.
             const auto pool = usedGpuUpload ? pc_compat::PhysicalMemoryPool::Bind
                                             : pc_compat::PhysicalMemoryPool::Upload;
             (void)pc_compat::PhysicalAllocationLeaseTag::TagCommittedResource(
-                budget->Account(), device, buffer.Get(), pool, 0ull,
+                budget, device, buffer.Get(), pool, 0ull,
                 pc_compat::PhysicalBackingConsumer::Staging);
         }
         outResource = std::move(buffer);
@@ -3714,7 +3697,6 @@ bool AcquireSmallBufferReadback(ID3D12Device* device, UINT64 bytes,
     return SmallReadbackStagingPool::Instance().AcquireSlice(device, bytes, buffer, offset);
 }
 
-std::atomic<bool> g_cmdListGpuActiveShuttingDown{false};
 std::atomic<uint32_t> g_listsWithPendingBarriers{0u};
 
 CmdListGpuActivePool::~CmdListGpuActivePool()
@@ -3797,7 +3779,7 @@ ULONG STDMETHODCALLTYPE CmdListGpuActiveLease::Release() noexcept
 
 std::shared_ptr<CmdListGpuActivePool> GetOrCreateCmdListGpuActivePool(ScarlettCommandList* self) noexcept
 {
-    if (!self || !self->desktop || g_cmdListGpuActiveShuttingDown.load(std::memory_order_acquire)) {
+    if (!self || !self->desktop) {
         return nullptr;
     }
     ID3D12Device* dev = self->cachedDesktopDevice.Get();
@@ -3892,20 +3874,6 @@ std::shared_ptr<CmdListGpuActivePool> GetOrCreateCmdListGpuActivePool(ScarlettCo
         return {};
     }
     return pool;
-}
-
-void DetachCmdListGpuActivePoolsOnExit() noexcept
-{
-    g_cmdListGpuActiveShuttingDown.store(true, std::memory_order_release);
-    SrwExclusiveGuard lock(g_cmdListGpuActivePoolLock);
-    for (const auto& weak : g_cmdListGpuActivePools) {
-        const auto p = weak.lock();
-        if (!p) continue;
-        p->failed = true;
-        p->mappedReadback = nullptr;
-        static_cast<void>(p->readback.Detach());
-        static_cast<void>(p->queryHeap.Detach());
-    }
 }
 
 CommandListCoreSideState* FindSideState(const ScarlettCommandList* list) noexcept
@@ -9577,13 +9545,6 @@ bool HotDebugTraceEnabled() noexcept
 } // namespace copy_detail
 
 namespace cmdlist3d::uma_internal {
-
-UINT64 TrimIdleCmdListStagingPools(UINT64 targetUploadBytes, UINT64 targetReadbackBytes) noexcept
-{
-    const UINT64 freedUpload = UmaCopyStagingPool::Instance().TrimIdle(targetUploadBytes);
-    const UINT64 freedReadback = SmallReadbackStagingPool::Instance().TrimToBytes(targetReadbackBytes);
-    return freedUpload + freedReadback;
-}
 
 void ReleaseCmdListStagingPoolsForDevice(ID3D12Device* device) noexcept
 {

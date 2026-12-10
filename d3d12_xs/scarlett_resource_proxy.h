@@ -206,7 +206,6 @@ struct WritableBufferFamilyPlan;
 enum class AliasBackingTopology : uint8_t {
     SinglePhysicalBacking = 0,
     AliasPoolGpuOwned = 1,
-    MultiReplicaShared = 2,
 };
 
 struct AliasBackingTopologyInfo {
@@ -325,12 +324,7 @@ public:
     [[nodiscard]] UINT64 TitleRegistrationRegistryId() const noexcept { return registry_ ? registry_->RegistryId() : 0ull; }
 
     struct Stats {
-        UINT64 gpuVaCalls = 0;
-        UINT64 titleAddressHits = 0;
-        UINT64 lazyBackingAllocs = 0;
         UINT64 lazyBackingBytes = 0;
-        UINT64 mapCalls = 0;
-        UINT64 lazyResourcesCreated = 0;
         UINT64 lazyResourcesMaterialized = 0;
     };
 
@@ -526,7 +520,6 @@ public:
             delete wrapper;
             return E_OUTOFMEMORY;
         }
-        sLazyResourcesCreated_.fetch_add(1ull, std::memory_order_relaxed);
         *out = wrapper->Interface(iid);
         return S_OK;
     }
@@ -662,12 +655,7 @@ public:
     static Stats SnapshotStats() noexcept
     {
         return Stats{
-            sGpuVaCalls_.load(std::memory_order_relaxed),
-            sTitleAddressHits_.load(std::memory_order_relaxed),
-            sLazyBackingAllocs_.load(std::memory_order_relaxed),
             sLazyBackingBytes_.load(std::memory_order_relaxed),
-            sMapCalls_.load(std::memory_order_relaxed),
-            sLazyResourcesCreated_.load(std::memory_order_relaxed),
             sLazyResourcesMaterialized_.load(std::memory_order_relaxed),
         };
     }
@@ -762,17 +750,6 @@ public:
         UINT sz = sizeof(tag);
         return SUCCEEDED(native->GetPrivateData(kAliasedPoolResourceGuid, &sz, &tag)) &&
                sz == sizeof(tag) && tag != 0u;
-    }
-
-    [[nodiscard]] AliasBackingTopology BackingTopology() const noexcept
-    {
-        return static_cast<AliasBackingTopology>(
-            aliasBackingTopology_.load(std::memory_order_acquire));
-    }
-
-    [[nodiscard]] uint64_t AliasHeapOffset() const noexcept
-    {
-        return aliasHeapOffset_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] AliasBackingTopologyInfo SnapshotAliasBackingTopology() const noexcept
@@ -1035,11 +1012,6 @@ public:
         return nativeMaterialized_.load(std::memory_order_acquire) && nativeBufferOrigin_.has_value();
     }
 
-    [[nodiscard]] UINT64 BufferProjectionToken() const noexcept
-    {
-        return HasBufferProjection() ? registration_.Token() : 0ull;
-    }
-
     struct NativeBufferBinding {
         Microsoft::WRL::ComPtr<ID3D12Resource> native;
         std::optional<UINT64> origin;
@@ -1191,7 +1163,6 @@ public:
 
     HRESULT STDMETHODCALLTYPE Map(UINT subresource, const D3D12_RANGE* readRange, void** data) noexcept override
     {
-        sMapCalls_.fetch_add(1, std::memory_order_relaxed);
         // Load isDefaultHeap_ (acquire) BEFORE preserveTitleAddressIdentity_ (acquire) to
         // pair with EnsureNative()'s release-store order (preserveTitleAddressIdentity_ then isDefaultHeap_).
         const bool isDefault = IsDefaultHeap();
@@ -1412,12 +1383,10 @@ public:
 
     D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() noexcept override
     {
-        sGpuVaCalls_.fetch_add(1, std::memory_order_relaxed);
         if (!IsDefaultHeap() && !preserveTitleAddressIdentity_.load(std::memory_order_acquire) && IsMaterialized()) {
             return native_->GetGPUVirtualAddress();
         }
         if (titleAddress_ != 0) {
-            sTitleAddressHits_.fetch_add(1, std::memory_order_relaxed);
             return titleAddress_;
         }
         if (void* existing = ownedBacking_.load(std::memory_order_acquire)) {
@@ -1829,7 +1798,6 @@ private:
                     result = nullptr;
                 } else {
                     ownedBacking_.store(result, std::memory_order_release);
-                    sLazyBackingAllocs_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
@@ -2014,12 +1982,7 @@ private:
     inline static std::atomic<MappedTextureReadbackForgetFn> sMappedTexReadbackForgetHook_{nullptr};
     inline static std::atomic<MappedTextureMapBeginFn> sMappedTexMapBeginHook_{nullptr};
     inline static std::atomic<MappedTextureUnmapCommitFn> sMappedTexUnmapCommitHook_{nullptr};
-    inline static std::atomic<UINT64> sGpuVaCalls_{0};
-    inline static std::atomic<UINT64> sTitleAddressHits_{0};
-    inline static std::atomic<UINT64> sLazyBackingAllocs_{0};
     inline static std::atomic<UINT64> sLazyBackingBytes_{0};
-    inline static std::atomic<UINT64> sMapCalls_{0};
-    inline static std::atomic<UINT64> sLazyResourcesCreated_{0};
     inline static std::atomic<UINT64> sLazyResourcesMaterialized_{0};
     inline static std::atomic<uint64_t> sNextPhysicalStorageId_{0};
     inline static std::atomic<UINT64> sTexMapTotal_{0};

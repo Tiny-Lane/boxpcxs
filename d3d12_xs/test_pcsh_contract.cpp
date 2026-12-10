@@ -748,10 +748,10 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
         ok = Check("valid resource-kind texture read record", validKind, Expected::Load) && ok;
     }
 
-    // This case is isolated with dynamic config on. Both classification branches
-    // must observe actual environment changes within this child process.
-    if (!pc_compat::translated_detail::ShouldBypassTranslatedEnvCache() ||
-        !::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1")) return false;
+    // Isolated in a child process whose startup environment selects the
+    // precise-direct-heap mode; the mode is latched at first read.
+    const bool preciseEnabled = PreciseDirectHeapEnabledByEnv();
+    if (preciseEnabled) {
     const uint32_t tableOnly = kFeatDirectHeap | kFeatSlotStrides | kFeatPreciseDirectHeapClass;
     ok = !UsesDirectResourceHeap(tableOnly) && !UsesDirectResourceHeapUav(tableOnly) &&
          !UsesDirectResourceHeapBufferRead(tableOnly) && !UsesDirectResourceHeapTextureRead(tableOnly) &&
@@ -880,14 +880,23 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
     ok = (MergeStageFeatureMasks(tableOnly, kFeatDirectHeap) & kFeatPreciseDirectHeapClass) == 0u &&
          (MergeStageFeatureMasks(tableOnly, sampOnly) & kFeatPreciseDirectHeapClass) != 0u && ok;
 
-    // A/B env override: PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP=0 restores legacy semantics.
-    if (!::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"0")) return false;
-    ok = UsesDirectResourceHeap(tableOnly) && UsesDirectResourceHeapUav(tableOnly) &&
-         UsesDirectSamplerHeap(tableOnly) && NeedsBindlessHeapUmaRefresh(tableOnly) && ok;
-    tableUavPlan.featureMask = tableOnly;
-    tableUavPlan.cs.featureMask = tableOnly;
-    const auto legacyFallback = ClassifyComputeResourceAccess(tableUavPlan, tableUavPsv);
-    ok = legacyFallback.opaqueBufferUavAccess && legacyFallback.opaqueUavOrdering && ok;
+    } else {
+        // Legacy semantics under startup env PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP=0.
+        const uint32_t tableOnly = kFeatDirectHeap | kFeatSlotStrides | kFeatPreciseDirectHeapClass;
+        ok = UsesDirectResourceHeap(tableOnly) && UsesDirectResourceHeapUav(tableOnly) &&
+             UsesDirectSamplerHeap(tableOnly) && NeedsBindlessHeapUmaRefresh(tableOnly) && ok;
+        pc_compat::ComputePsv0Counts tableUavPsv{};
+        tableUavPsv.parsed = true;
+        tableUavPsv.dxilOpsParsed = true;
+        tableUavPsv.hasDirectHeapOp = true;
+        tableUavPsv.hasBufferUavWriteOp = true;
+        TranslatedComputePlan tableUavPlan{};
+        tableUavPlan.featureMask = tableOnly;
+        tableUavPlan.cs.featureMask = tableOnly;
+        tableUavPlan.cs.userData.emplace_back().rootKind = kRootKindTable;
+        const auto legacyFallback = ClassifyComputeResourceAccess(tableUavPlan, tableUavPsv);
+        ok = legacyFallback.opaqueBufferUavAccess && legacyFallback.opaqueUavOrdering && ok;
+    }
 
     std::printf("%s precise direct heap classification and A/B fallback\n", ok ? "PASS" : "FAIL");
     return ok;
@@ -1374,10 +1383,13 @@ int main(int argc, char** argv)
              return wrap(TestGraphicsResourceAccess(), "graphics resource access failed");
          }},
         {"precise_direct_heap_classification", "cpu", nullptr, tr::kDepCpu, true, true, false,
-         "Precise direct-heap feature flags, T03 dynamic config contract, and A/B fallback",
+         "Precise direct-heap feature flags and A/B fallback",
          [&](const tr::CaseContext&) {
              return wrap(pc_compat::test_fixtures::RunSelfWithEnvironment(
-                             L"PC_COMPAT_D3D12_DYNAMIC_CONFIG", L"1",
+                             L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1",
+                             tr::Utf8ToWide(kPreciseClassificationProbe), 15000u) &&
+                         pc_compat::test_fixtures::RunSelfWithEnvironment(
+                             L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"0",
                              tr::Utf8ToWide(kPreciseClassificationProbe), 15000u),
                          "precise direct heap classification failed");
          }},

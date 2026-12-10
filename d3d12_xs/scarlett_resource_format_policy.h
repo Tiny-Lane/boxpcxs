@@ -98,10 +98,7 @@ static_assert(static_cast<UINT>(DXGI_FORMAT_A4B4G4R4_UNORM) == 191u);
 
 // Verified GDKX 261000 Xbox vs Desktop D3D12 flag/state/layout constants.
 inline constexpr UINT kScarlettResourceFlagRaytracingAccelerationStructure = 0x80u;
-inline constexpr UINT kScarlettResourceFlagForceDccOrHtile = 0x100u;
 inline constexpr UINT kScarlettHeapFlagAllowIndirectBuffers = 0x2u;
-inline constexpr UINT kScarlettResourceStatePresent = 0x100000u;
-inline constexpr UINT kScarlettResourceStatePreserveMask = 0x7E000000u;
 inline constexpr UINT kScarlettBarrierLayoutVideoQueueCommon = 30u;
 inline constexpr UINT kScarlettBarrierLayoutPresent = 31u;
 inline constexpr UINT kScarlettBarrierLayoutDirectGenericReadComputeAccessible = 32u;

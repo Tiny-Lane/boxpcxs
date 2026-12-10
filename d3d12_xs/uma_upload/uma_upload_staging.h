@@ -46,7 +46,7 @@ inline HRESULT ScarlettUmaUploader::CreateUploadStagingBuffer(
         &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
         IID_PPV_ARGS(outStaging.GetAddressOf()));
     if (SUCCEEDED(hr) && outStaging) {
-        pool_core::AttachVramBudgetTag(
+        pool_core::AttachPhysicalAccountTag(
             outStaging.Get(),
             (std::max)(bytes, 64ull * 1024ull),
             pool_core::PoolBudgetKind::Staging);

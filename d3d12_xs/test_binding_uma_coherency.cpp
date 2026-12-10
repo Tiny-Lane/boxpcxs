@@ -26,14 +26,6 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], pc_compat::tests::kDepthPreSyncChild) == 0)
         return pc_compat::tests::RunDepthPreSyncChild();
 
-    if (argc == 2) {
-        const std::string_view arg(argv[1]);
-        if (arg.starts_with(pc_compat::tests::memory::kResidencyPriorityProbe)) {
-            return pc_compat::tests::memory::RunResidencyPriorityProbe(
-                arg.substr(pc_compat::tests::memory::kResidencyPriorityProbe.size()));
-        }
-    }
-
     std::vector<CaseSpec> cases;
     cases.reserve(100u);
     RegisterUmaJournalAndRangesCases(cases);

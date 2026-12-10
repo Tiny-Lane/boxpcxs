@@ -6,7 +6,7 @@
 // ExecuteIndirect consumer readback, CPU-authored UMA indirect records, mixed
 // XMem CPU/GPU indirect ownership, projected indirect first-touch & logical
 // bounds, multi-slice D16 / D32S8 / D24S8 depth twins (with stencil preservation,
-// divergent plane states, and compute-queue rejection telemetry), dual same-size
+// divergent plane states, and compute-queue rejection), dual same-size
 // DSV isolation, and cross-queue Compute->Direct GPU readback (formerly BugB and BugD).
 
 namespace pc_compat::uma_coherency_test {
@@ -77,12 +77,10 @@ int RunUniformQuadSampleMask()
     if (!binding || !binding->translatedOverlay.Slot()) {
         return 2;
     }
-    unsigned variantCreates = 0;
     binding->translatedOverlay.Slot()->SetTargetVariantFactory(
         [&](const Registry::TranslatedOverlay& base, const Registry::GraphicsTargetSignature& sig)
             -> std::shared_ptr<const Registry::TranslatedOverlay> {
             if (!sig.sampleMaskOverride || sig.sampleCount != 1u) return {};
-            ++variantCreates;
             auto variant = std::make_shared<Registry::TranslatedOverlay>();
             auto maskedDesc = desc;
             maskedDesc.SampleMask = *sig.sampleMaskOverride;
@@ -119,8 +117,7 @@ int RunUniformQuadSampleMask()
         return 1;
     }
     setMask(list.get(), UINT64_MAX);
-    if (ResolveDemandedGraphicsPipeline(*list, *binding).pipeline != masked.pipeline ||
-        variantCreates != 1u) {
+    if (ResolveDemandedGraphicsPipeline(*list, *binding).pipeline != masked.pipeline) {
         std::puts("FAIL: QUAD-MASK identical effective coverage missed the variant cache");
         return 1;
     }
@@ -1041,15 +1038,13 @@ int RunDepthTwinD16Multislice()
             std::puts("FAIL: BUG-D D16 6-slice RecordUavShadowPostSync returned false");
             return 1;
         }
-        // Out-of-bounds slice span must fail cleanly without partial copies and increment blitFailures.
+        // Out-of-bounds slice span must fail cleanly without partial copies.
         ScarlettDescriptorBridge::UavShadowEntry oobEntry = entry;
         oobEntry.subresource = 4u;
         oobEntry.arraySliceCount = 4u;
-        const uint64_t failsBefore = ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry().blitFailures;
         if (fx.bridge->RecordUavShadowPostSync(cmd.Get(), oobEntry, D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered) ||
-            ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry().blitFailures <= failsBefore) {
-            std::puts("FAIL: BUG-D out-of-bounds multi-slice depth shadow did not fail with telemetry");
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered)) {
+            std::puts("FAIL: BUG-D out-of-bounds multi-slice depth shadow did not fail cleanly");
             return 1;
         }
 
@@ -1092,7 +1087,7 @@ int RunDepthTwinD16Multislice()
         }
     }
 
-    std::puts("PASS: 6-slice D16_UNORM depth twin GPU readback and OOB slice telemetry verified");
+    std::puts("PASS: 6-slice D16_UNORM depth twin GPU readback verified");
     return kTestRcPass;
 }
 
@@ -1290,7 +1285,7 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
         return ReturnTestBlocked("BUG-D D24S8 fixture init failed");
     }
 
-    // Oracle D3: D24_UNORM_S8_UINT (R24G8_TYPELESS) compute-queue rejection + telemetry,
+    // Oracle D3: D24_UNORM_S8_UINT (R24G8_TYPELESS) compute-queue rejection,
     //            AND direct-queue RecordD24Seed + RecordBlit with INDEPENDENT plane-0/plane-1 states
     //            verifying both written depth and preserved stencil on GPU readback.
     {
@@ -1335,7 +1330,7 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
             return 2;
         }
 
-        // D3a: Compute-queue D24S8 must fail cleanly and record blitFailures telemetry.
+        // D3a: Compute-queue D24S8 must fail cleanly.
         {
             ComPtr<ID3D12GraphicsCommandList> compCmd;
             if (FAILED(fx.computeAlloc->Reset()) ||
@@ -1357,7 +1352,6 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
             d24Entry.isDepthStencil = true;
             std::vector<ComPtr<ID3D12Resource>> keepAlive;
             bool clobbered = false;
-            const uint64_t failsBefore = ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry().blitFailures;
             const bool preOk = fx.bridge->RecordUavShadowPreSync(compCmd.Get(), d24Entry,
                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered);
             const bool postOk = fx.bridge->RecordUavShadowPostSync(compCmd.Get(), d24Entry,
@@ -1365,12 +1359,10 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
             const bool directBlitOk = blitPass->RecordBlit(compCmd.Get(), depthTex.Get(), twinTex.Get(),
                 0u, 0u, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, D3D12_RESOURCE_STATE_COMMON);
-            const uint64_t failsAfter = ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry().blitFailures;
             (void)compCmd->Close();
-            if (preOk || postOk || directBlitOk || failsAfter < failsBefore + 3ull) {
-                std::printf("FAIL: BUG-D compute-queue D24S8 did not fail with telemetry (pre=%u post=%u blit=%u fails=%llu->%llu)\n",
-                    preOk ? 1u : 0u, postOk ? 1u : 0u, directBlitOk ? 1u : 0u,
-                    static_cast<unsigned long long>(failsBefore), static_cast<unsigned long long>(failsAfter));
+            if (preOk || postOk || directBlitOk) {
+                std::printf("FAIL: BUG-D compute-queue D24S8 did not fail cleanly (pre=%u post=%u blit=%u)\n",
+                    preOk ? 1u : 0u, postOk ? 1u : 0u, directBlitOk ? 1u : 0u);
                 return 1;
             }
         }
@@ -2221,7 +2213,7 @@ void RegisterDepthTwinsAndPsoIndirectCases(std::vector<pc_compat::test_runner::C
         []() { return RunIndirectProjectedBoundsAndFirstTouch(); }));
     cases.push_back(MakeCaseSpec(
         "depth-twin-d16-multislice", "rendering", "depth-twins", kDepGpu, true, true, false,
-        "6-slice D16_UNORM multi-slice depth twin GPU readback and OOB slice telemetry",
+        "6-slice D16_UNORM multi-slice depth twin GPU readback",
         []() { return RunDepthTwinD16Multislice(); }));
     cases.push_back(MakeCaseSpec(
         "depth-twin-d32s8-stencil-preserve", "rendering", "depth-twins", kDepGpu, true, true, false,
@@ -2229,7 +2221,7 @@ void RegisterDepthTwinsAndPsoIndirectCases(std::vector<pc_compat::test_runner::C
         []() { return RunDepthTwinD32S8StencilPreserve(); }));
     cases.push_back(MakeCaseSpec(
         "depth-twin-d24s8-planes-and-compute-reject", "rendering", "depth-twins", kDepGpu, true, true, false,
-        "D24_UNORM_S8_UINT compute-queue rejection telemetry and divergent-plane depth+stencil preservation",
+        "D24_UNORM_S8_UINT compute-queue rejection and divergent-plane depth+stencil preservation",
         []() { return RunDepthTwinD24S8PlanesAndComputeReject(); }));
     cases.push_back(MakeCaseSpec(
         "depth-twin-pipeline-statistics-isolation", "diagnostics", "", kDepGpu, false, true, true,

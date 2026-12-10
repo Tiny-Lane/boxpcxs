@@ -8,7 +8,6 @@ namespace pc_compat {
 
 // Matches ScarlettDescriptorBridge::EncodeBufferStride ABI kind bits.
 inline constexpr UINT kHalfViewStrideUnsignedIntFlag = 1u << 31u;
-inline constexpr UINT kHalfViewStrideSignedIntFlag = kHalfViewStrideUnsignedIntFlag | (1u << 30u);
 
 enum class HalfViewFormatKind : uint8_t {
     NotApplicable = 0u,
@@ -18,12 +17,7 @@ enum class HalfViewFormatKind : uint8_t {
 };
 
 struct HalfViewReinterpretInfo {
-    HalfViewFormatKind kind = HalfViewFormatKind::NotApplicable;
-    DXGI_FORMAT originalFormat = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT effectiveFormat = DXGI_FORMAT_UNKNOWN;
     UINT encodedStride = 0u;
-    bool reinterpreted = false;
-    bool inexact = false;
 };
 
 // Maps 16-bit float or signed integer typed-buffer formats to the same-layout
@@ -136,29 +130,22 @@ inline bool TryReinterpretBufferSrvForHalfView(
 
     const DXGI_FORMAT srcFmt = TranslateScarlettFormatToDesktop(
         inOutDesc.Format, ScarlettFormatUse::ShaderResource);
-    info.originalFormat = srcFmt;
-    info.effectiveFormat = srcFmt;
-    info.kind = ClassifyHalfViewTypedBufferFormat(srcFmt);
+    const HalfViewFormatKind kind = ClassifyHalfViewTypedBufferFormat(srcFmt);
 
-    if (info.kind == HalfViewFormatKind::ReinterpretedToUint) {
+    if (kind == HalfViewFormatKind::ReinterpretedToUint) {
         const DXGI_FORMAT twin = ResolveHalfViewUnsignedTwinFormat(srcFmt);
         inOutDesc.Format = twin;
         inOutDesc.Shader4ComponentMapping =
             SanitizeShader4ComponentMapping(inOutDesc.Shader4ComponentMapping);
-        info.effectiveFormat = twin;
         info.encodedStride = EncodeHalfViewUnsignedBufferStride(twin);
-        info.reinterpreted = true;
         return finish(true);
     }
 
-    if (info.kind == HalfViewFormatKind::AlreadyExactUnsigned) {
+    if (kind == HalfViewFormatKind::AlreadyExactUnsigned) {
         info.encodedStride = EncodeHalfViewUnsignedBufferStride(srcFmt);
         return finish(false);
     }
 
-    if (info.kind == HalfViewFormatKind::InexactConversion) {
-        info.inexact = true;
-    }
     return finish(false);
 }
 
@@ -183,27 +170,20 @@ inline bool TryReinterpretBufferUavForHalfView(
 
     const DXGI_FORMAT srcFmt = view_reconcile_detail::StripSrgbDxgiFormat(
         TranslateScarlettFormatToDesktop(inOutDesc.Format, ScarlettFormatUse::UnorderedAccess));
-    info.originalFormat = srcFmt;
-    info.effectiveFormat = srcFmt;
-    info.kind = ClassifyHalfViewTypedBufferFormat(srcFmt);
+    const HalfViewFormatKind kind = ClassifyHalfViewTypedBufferFormat(srcFmt);
 
-    if (info.kind == HalfViewFormatKind::ReinterpretedToUint) {
+    if (kind == HalfViewFormatKind::ReinterpretedToUint) {
         const DXGI_FORMAT twin = ResolveHalfViewUnsignedTwinFormat(srcFmt);
         inOutDesc.Format = twin;
-        info.effectiveFormat = twin;
         info.encodedStride = EncodeHalfViewUnsignedBufferStride(twin);
-        info.reinterpreted = true;
         return finish(true);
     }
 
-    if (info.kind == HalfViewFormatKind::AlreadyExactUnsigned) {
+    if (kind == HalfViewFormatKind::AlreadyExactUnsigned) {
         info.encodedStride = EncodeHalfViewUnsignedBufferStride(srcFmt);
         return finish(false);
     }
 
-    if (info.kind == HalfViewFormatKind::InexactConversion) {
-        info.inexact = true;
-    }
     return finish(false);
 }
 

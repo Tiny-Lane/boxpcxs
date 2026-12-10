@@ -141,7 +141,6 @@ public:
                                     std::span<ID3D12CommandList* const> lists,
                                     std::span<ScarlettTimestampReadback* const> batches,
                                     std::span<IUnknown* const> keepAlive = {},
-                                    bool allowHostMonotonicFastPath = false,
                                     bool listDevicesPrevalidated = false,
                                     bool keepAliveAlreadyDeduplicated = false,
                                     SubmissionTimings* timings = nullptr);
@@ -153,7 +152,6 @@ public:
                                     std::span<ID3D12CommandList* const> lists,
                                     std::span<ScarlettTimestampReadback* const> batches,
                                     std::vector<IUnknown*>& keepAliveInOut,
-                                    bool allowHostMonotonicFastPath = false,
                                     bool listDevicesPrevalidated = false,
                                     bool keepAliveAlreadyDeduplicated = false,
                                     SubmissionTimings* timings = nullptr,

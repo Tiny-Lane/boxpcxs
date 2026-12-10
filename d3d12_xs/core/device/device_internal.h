@@ -169,7 +169,7 @@ inline bool IsFatalDeviceFailureHr(HRESULT hr) noexcept
 
 __declspec(noinline) void LogDeviceFatalFailureSlow(
     ID3D12Device* desktopDevice,
-    const pc_compat::ScarlettVramBudget* vramBudget,
+    const pc_compat::PhysicalMemoryAccount* vramBudget,
     const char* methodName,
     HRESULT hr,
     void* callerReturnAddr,

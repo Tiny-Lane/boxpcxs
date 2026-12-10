@@ -798,15 +798,6 @@ bool OptSpecialUdHelper::ResolveViewAddress(
     return true;
 }
 
-bool OptSpecialUdHelper::ResolveViewBias(
-    void* raw, uint8_t rootSlot, uint32_t& outBiasBytes) noexcept
-{
-    outBiasBytes = 0u;
-    static_cast<void>(raw);
-    static_cast<void>(rootSlot);
-    return true;
-}
-
 bool OptSpecialUdHelper::ResolveRootAddress(
     void* raw, uint8_t rootSlot, uint64_t& outTitleVa) noexcept
 {

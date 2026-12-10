@@ -712,7 +712,6 @@ bool TryRecordTranslatedComputeOptimized(
     pc_compat::translated_shader_cache::SpecialUserDataContext specialCtx{};
     specialCtx.context = &specialHelper;
     specialCtx.resolveViewAddress = &OptSpecialUdHelper::ResolveViewAddress;
-    specialCtx.resolveViewBias = &OptSpecialUdHelper::ResolveViewBias;
     specialCtx.resolveRootAddress = &OptSpecialUdHelper::ResolveRootAddress;
     specialCtx.dispatchThreadsX = rawThreadsX;
     specialCtx.bvhEmpty = pc_compat::translated_shader_cache::BvhEmptyUserData(bvhTraversalEnabled);

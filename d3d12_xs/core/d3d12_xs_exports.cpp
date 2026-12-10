@@ -1361,26 +1361,25 @@ HRESULT CreateXboxDevice(
             return E_OUTOFMEMORY;
         }
         const CachedDeviceFeatures cachedFeatures = CachedDeviceFeatures::Query(desktopDevice.Get());
-        std::shared_ptr<pc_compat::ScarlettVramBudget> vramBudget;
+        std::shared_ptr<pc_compat::PhysicalMemoryAccount> physicalAccount;
         try {
-            vramBudget = std::make_shared<pc_compat::ScarlettVramBudget>();
+            physicalAccount = std::make_shared<pc_compat::PhysicalMemoryAccount>();
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         }
         {
-            pc_compat::ScarlettVramBudget::AdapterMemoryConfig budgetConfig{};
-            budgetConfig.isUma = cachedFeatures.isUma;
-            budgetConfig.isCacheCoherentUma = cachedFeatures.isCacheCoherentUma;
-            budgetConfig.gpuUploadHeapSupported = cachedFeatures.gpuUploadHeapSupported;
-            budgetConfig.dedicatedVideoMemoryBytes = cachedFeatures.dedicatedVideoMemoryBytes;
-            budgetConfig.sharedSystemMemoryBytes = cachedFeatures.sharedSystemMemoryBytes;
-            budgetConfig.adapter3 = cachedFeatures.adapter3;
-            vramBudget->Initialize(budgetConfig);
+            pc_compat::PhysicalMemoryAccount::AdapterMemoryConfig accountConfig{};
+            accountConfig.isUma = cachedFeatures.isUma;
+            accountConfig.isCacheCoherentUma = cachedFeatures.isCacheCoherentUma;
+            accountConfig.gpuUploadHeapSupported = cachedFeatures.gpuUploadHeapSupported;
+            accountConfig.dedicatedVideoMemoryBytes = cachedFeatures.dedicatedVideoMemoryBytes;
+            accountConfig.sharedSystemMemoryBytes = cachedFeatures.sharedSystemMemoryBytes;
+            physicalAccount->Initialize(accountConfig);
         }
-        pc_compat::ScarlettVramBudget::SetPrimaryInstance(vramBudget);
+        pc_compat::PhysicalMemoryAccount::SetPrimaryAccount(physicalAccount);
         pc_compat::uma_upload::RegisterAsyncImmediateUploader(umaUploader);
         srvBacking->SetTextureUploader(&pc_compat::ScarlettUmaUploader::UploadTextureCallback, umaUploader.get());
-        srvBacking->SetVramBudget(vramBudget);
+        srvBacking->SetPhysicalAccount(physicalAccount);
         srvBacking->SetLazyWorldTextures(true);
         std::shared_ptr<ActivePassSharedState> activePassShared;
         std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
@@ -1482,20 +1481,18 @@ HRESULT CreateXboxDevice(
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         }
-        lifecycleState->vramBudget = vramBudget;
+        lifecycleState->vramBudget = physicalAccount;
         lifecycleState->descriptors = descriptors;
         lifecycleState->activePassShared = activePassShared;
         lifecycleState->srvBacking = srvBacking;
 
-        const auto budgetStats = vramBudget->SnapshotStats();
-        pc_compat::Trace("[pc_compat] Scarlett runtime diagnostics translatedOnly=%u indirectClamp=%u lazyTex=%u uma=%u ccUma=%u vramMB=%llu sharedMB=%llu targetL1MB=%llu",
+        pc_compat::Trace("[pc_compat] Scarlett runtime diagnostics translatedOnly=%u indirectClamp=%u lazyTex=%u uma=%u ccUma=%u vramMB=%llu sharedMB=%llu",
             1u, indirectClampPass ? 1u : 0u,
             srvBacking->LazyWorldTextures() ? 1u : 0u,
             cachedFeatures.isUma ? 1u : 0u,
             cachedFeatures.isCacheCoherentUma ? 1u : 0u,
             static_cast<unsigned long long>(cachedFeatures.dedicatedVideoMemoryBytes / (1024ull * 1024ull)),
-            static_cast<unsigned long long>(cachedFeatures.sharedSystemMemoryBytes / (1024ull * 1024ull)),
-            static_cast<unsigned long long>(budgetStats.targetL1Bytes / (1024ull * 1024ull)));
+            static_cast<unsigned long long>(cachedFeatures.sharedSystemMemoryBytes / (1024ull * 1024ull)));
         auto* view = new (std::nothrow) ScarlettDevice{
             pc_compat::d3d12_internal::GetScarlettDeviceVTable(),
             0u, 1u, 0ull, 0x1u, {},
@@ -1506,7 +1503,7 @@ HRESULT CreateXboxDevice(
             std::move(computeRegistry), std::move(rootSignatureCatalog),
             std::move(resourceRegistry), std::move(umaUploader), std::move(addressRanges), std::move(srvBacking),
             std::move(activePassShared),
-            cachedFeatures, std::move(vramBudget), std::move(lifecycleState), std::move(indirectClampPass),
+            cachedFeatures, std::move(physicalAccount), std::move(lifecycleState), std::move(indirectClampPass),
             std::move(primedStaticSamplerRoots)};
         if (!view) {
             return E_OUTOFMEMORY;
@@ -1541,40 +1538,6 @@ HRESULT CreateXboxDevice(
                         return true;
                     }
                     return false;
-                },
-                view->lifecycleState.get());
-        }
-        if (view->vramBudget && view->lifecycleState) {
-            view->vramBudget->RegisterReclaimCallback(
-                [](void* ctx, UINT64 targetSrvTexBytes, bool l0Pressure) {
-                    if (!ctx) {
-                        return;
-                    }
-                    auto* state = static_cast<ResourceLifecycleState*>(ctx);
-                    if (auto backing = state->srvBacking.lock()) {
-                        const UINT64 trimTarget =
-                            pc_compat::ScarlettVramBudget::ComputeReclaimTrimTargetBytes(targetSrvTexBytes);
-                        const UINT64 evictedTextureBytes = backing->TrimTextureCacheToTotalBudget(trimTarget);
-                        const bool traceReclaim = pc_compat::TraceEnabled();
-                        const UINT64 retiredTextureBytes =
-                            traceReclaim ? backing->RetiredTextureBytes() : 0ull;
-                        const UINT64 drainedBytes = backing->DrainRetiredResources();
-                        if (traceReclaim) {
-                            const UINT64 placedHeapBytes =
-                                pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance()
-                                    .LiveHeapCapacityBytes();
-                            pc_compat::Trace(
-                                "[pc_compat][srv_reclaim] activeTextureBytes=%llu evictedTextureBytes=%llu "
-                                "retiredTextureBytesBeforeDrain=%llu drainedCacheBytes=%llu "
-                                "processPlacedHeapCapacityBytes=%llu",
-                                backing->LiveUmaTextureBytes(), evictedTextureBytes, retiredTextureBytes,
-                                drainedBytes, placedHeapBytes);
-                        }
-                        if (l0Pressure) {
-                            constexpr UINT64 kL0BufferTrimTarget = 32ull * 1024ull * 1024ull;
-                            backing->TrimUmaBuffersTo(kL0BufferTrimTarget);
-                        }
-                    }
                 },
                 view->lifecycleState.get());
         }

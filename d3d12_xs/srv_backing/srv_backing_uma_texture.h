@@ -963,7 +963,6 @@ public:
     {
         return SnapshotActiveHeapCapacity().TotalBytes();
     }
-    UINT64 LiveHeapFreeBytes() noexcept;
     // Scoped variant: nullptr device/account matches any. Account filtering
     // uses the parent heap's tagged streamedAccount (untagged heaps only
     // match a null account filter).
@@ -1052,8 +1051,6 @@ private:
 };
 
 // Counters for the live allocation-side maintenance path.
-inline std::atomic<UINT64> g_allocationSmoothTrimCount{0ull};
-inline std::atomic<UINT64> g_allocationSmoothTrimBytes{0ull};
 
 // Returns the D3D12 typeless family for a DXGI_FORMAT, or DXGI_FORMAT_UNKNOWN if none.
 // Used to prevent invalid cross-codec block-compressed casts (e.g. BC1 <-> BC4 or BC3 <-> BC5/BC7)
@@ -1108,7 +1105,7 @@ bool TryNormalizeSmallBcDimensions(
 struct CpuUmaPurgePostWork {
     void (*evictionFn)(void*, ID3D12Resource*) = nullptr;
     void* evictionCtx = nullptr;
-    std::shared_ptr<ScarlettVramBudget> budget;
+    std::shared_ptr<PhysicalMemoryAccount> budget;
     UINT64 droppedTexBytes = 0ull;
     UINT64 droppedBufBytes = 0ull;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> evictedKeepAlive;

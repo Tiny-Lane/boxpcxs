@@ -6,7 +6,7 @@
 
 #include "../../common/srw_lock.h"
 #include "../scarlett_fence_wait.h"
-#include "../scarlett_vram_budget.h"
+#include "scarlett_physical_budget.h"
 #include "sparse_copy_publication.h"
 #include "../uma_upload/uma_auxiliary_queue_wait.h"
 #include "scarlett_resource_pool_core.h"
@@ -106,19 +106,6 @@ inline PhysicalMemoryPool ToPhysicalMemoryPool(CardBufferBudgetPool poolKind) no
     }
 }
 
-inline constexpr ResourceBudgetClass ResidencyClassForCardPool(CardBufferBudgetPool poolKind) noexcept
-{
-    switch (poolKind) {
-    case CardBufferBudgetPool::RayTracing:
-        return ResourceBudgetClass::Required;
-    case CardBufferBudgetPool::Geometry:
-        return ResourceBudgetClass::TitleDemand;
-    case CardBufferBudgetPool::Other:
-    default:
-        return ResourceBudgetClass::Placeable;
-    }
-}
-
 inline constexpr PhysicalBackingConsumer ConsumerForCardPool(CardBufferBudgetPool poolKind) noexcept
 {
     switch (poolKind) {
@@ -135,7 +122,7 @@ inline constexpr PhysicalBackingConsumer ConsumerForCardPool(CardBufferBudgetPoo
 inline void RecordCardSubHeapPieceAlloc(
     CardBufferBudgetPool poolKind,
     UINT64 bytes,
-    std::weak_ptr<ScarlettVramBudget>& outBudgetWeak,
+    std::weak_ptr<PhysicalMemoryAccount>& outBudgetWeak,
     bool& outAccounted) noexcept
 {
     outAccounted = false;
@@ -143,7 +130,7 @@ inline void RecordCardSubHeapPieceAlloc(
     if (bytes == 0ull) {
         return;
     }
-    const auto budget = ScarlettVramBudget::GetPrimaryInstance();
+    const auto budget = PhysicalMemoryAccount::GetPrimaryAccount();
     if (!budget) {
         return;
     }
@@ -156,7 +143,7 @@ inline void RecordCardSubHeapPieceAlloc(
 inline void RecordCardSubHeapPieceFree(
     CardBufferBudgetPool poolKind,
     UINT64 bytes,
-    std::weak_ptr<ScarlettVramBudget>& budgetWeak,
+    std::weak_ptr<PhysicalMemoryAccount>& budgetWeak,
     bool& accounted) noexcept
 {
     if (!accounted || bytes == 0ull) {
@@ -258,7 +245,7 @@ public:
         UINT64 offsetBytes_ = 0ull;
         UINT64 sizeBytes_ = 0ull;
         CardBufferBudgetPool poolKind_ = CardBufferBudgetPool::Other;
-        std::weak_ptr<ScarlettVramBudget> budgetWeak_;
+        std::weak_ptr<PhysicalMemoryAccount> budgetWeak_;
         bool budgetAccounted_ = false;
     };
 
@@ -362,8 +349,6 @@ public:
             };
 
             {
-                bool elevatePickedHeap = false;
-                ID3D12Heap* pickedRawHeap = nullptr;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     if (tryPickFullestLocked(outHeap, outOffset)) {
@@ -371,18 +356,10 @@ public:
                         if (poolKind == CardBufferBudgetPool::RayTracing && outHeap &&
                             !outHeap->elevatedRequired && outHeap->heap) {
                             outHeap->elevatedRequired = true;
-                            elevatePickedHeap = true;
-                            pickedRawHeap = outHeap->heap.Get();
                         }
                     }
                 }
                 if (outHeap) {
-                    if (elevatePickedHeap && pickedRawHeap) {
-                        if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-                            static_cast<void>(budget->ApplyResidencyPriority(
-                                device, pickedRawHeap, ResourceBudgetClass::Required));
-                        }
-                    }
                     return true;
                 }
             }
@@ -402,11 +379,9 @@ public:
             if (FAILED(device->CreateHeap(&heapDesc, IID_PPV_ARGS(newD3dHeap.GetAddressOf()))) || !newD3dHeap) {
                 return false;
             }
-            const auto resClass = ResidencyClassForCardPool(poolKind);
-            if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+            if (const auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
                 static_cast<void>(budget->TagSubHeap(
                     newD3dHeap.Get(), PhysicalMemoryPlace::Card, kHeapBytes, ConsumerForCardPool(poolKind)));
-                static_cast<void>(budget->ApplyResidencyPriority(device, newD3dHeap.Get(), resClass));
             }
             auto newBlock = std::make_shared<HeapBlock>();
             newBlock->heap = std::move(newD3dHeap);
@@ -665,12 +640,10 @@ public:
             std::lock_guard<std::mutex> lock(pool->mutex);
             ++pool->committedFallbacks;
         }
-        if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+        if (const auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
             static_cast<void>(budget->TagCommittedResource(
                 device, committed.Get(), heapProps, ToPhysicalMemoryPool(poolKind),
                 alignedBytes, ConsumerForCardPool(poolKind)));
-            static_cast<void>(budget->ApplyResidencyPriority(
-                device, committed.Get(), ResidencyClassForCardPool(poolKind)));
         }
         outResource = std::move(committed);
         return S_OK;
@@ -790,7 +763,7 @@ private:
         UINT64 offsetBytes_ = 0ull;
         UINT64 sizeBytes_ = 0ull;
         CardBufferBudgetPool poolKind_ = CardBufferBudgetPool::Other;
-        std::weak_ptr<ScarlettVramBudget> budgetWeak_;
+        std::weak_ptr<PhysicalMemoryAccount> budgetWeak_;
         bool budgetAccounted_ = false;
         bool attached_ = false;
     };
@@ -1122,12 +1095,10 @@ public:
                     nullptr, IID_PPV_ARGS(ownBuf.GetAddressOf()))) || !ownBuf) {
                 return false;
             }
-            if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+            if (const auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
                 static_cast<void>(budget->TagCommittedResource(
                     device_, ownBuf.Get(), hp, PhysicalMemoryPool::Upload,
                     rd.Width, PhysicalBackingConsumer::Staging));
-                static_cast<void>(budget->ApplyResidencyPriority(
-                    device_, ownBuf.Get(), ResourceBudgetClass::Cache));
             }
             void* mapped = nullptr;
             constexpr D3D12_RANGE kReadNone{0u, 0u};
@@ -1648,12 +1619,10 @@ private:
         writtenMonotonic_ = 0ull;
         flushedMonotonic_ = 0ull;
         retiredMonotonic_ = 0ull;
-        if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+        if (const auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
             static_cast<void>(budget->TagCommittedResource(
                 device_, uploadRing_.Get(), hp, PhysicalMemoryPool::Upload,
                 kUploadRingBytes, PhysicalBackingConsumer::Staging));
-            static_cast<void>(budget->ApplyResidencyPriority(
-                device_, uploadRing_.Get(), ResourceBudgetClass::Cache));
         }
         return true;
     }

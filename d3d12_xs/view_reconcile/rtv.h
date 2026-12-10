@@ -36,8 +36,6 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
             if (!unwrapped) {
                 return finish(nullptr);
             }
-        } else {
-            diag.requestedFormat = snapshot.Format;
         }
     }
 
@@ -61,28 +59,26 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
             outDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         } else if (outDesc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
                    !SupportsRenderTarget(device, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
-            outDesc.Format = SupportsRenderTarget(device, kRgb9e5PreferredStandIn)
-                ? kRgb9e5PreferredStandIn
-                : kRgb9e5FallbackStandIn;
+            if (SupportsRenderTarget(device, kRgb9e5PreferredStandIn)) {
+                outDesc.Format = kRgb9e5PreferredStandIn;
+            } else if (SupportsRenderTarget(device, kRgb9e5FallbackStandIn)) {
+                outDesc.Format = kRgb9e5FallbackStandIn;
+            } else {
+                diag.unsupportedOnDevice = true;
+            }
         }
-        bool planeSanitized = false;
         if (outDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D && outDesc.Texture2D.PlaneSlice != 0u) {
             outDesc.Texture2D.PlaneSlice = 0u;
-            planeSanitized = true;
         } else if (outDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY &&
                    outDesc.Texture2DArray.PlaneSlice != 0u) {
             outDesc.Texture2DArray.PlaneSlice = 0u;
-            planeSanitized = true;
         }
-        diag.resolvedFormat = outDesc.Format;
-        diag.modified = (outDesc.Format != snapshot.Format) || planeSanitized;
         diag.unsupportedOnDevice = (outDesc.Format != DXGI_FORMAT_UNKNOWN && !SupportsRenderTarget(device, outDesc.Format));
         return finish(&outDesc);
     }
 
     const D3D12_RESOURCE_DESC resDesc = unwrapped->GetDesc();
     const DXGI_FORMAT resFmt = resDesc.Format;
-    diag.nativeResourceFormat = resFmt;
 
     if (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         if (!hasInput) {
@@ -96,15 +92,11 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
                 outDesc.Format = concrete;
             }
         }
-        bool boundsClamped = false;
         if (outDesc.ViewDimension == D3D12_RTV_DIMENSION_BUFFER) {
             const UINT elemBytes = GetUncompressedDxgiFormatBytes(outDesc.Format);
-            boundsClamped = ClampBufferRange(
+            ClampBufferRange(
                 resDesc.Width, elemBytes, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements);
         }
-        diag.resolvedFormat = outDesc.Format;
-        diag.boundsClamped = boundsClamped;
-        diag.modified = (outDesc.Format != snapshot.Format) || boundsClamped;
         return finish(&outDesc);
     }
 
@@ -161,7 +153,6 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
         }
     }
 
-    diag.resolvedFormat = resolvedFmt;
     diag.unsupportedOnDevice =
         packedHdrRtvMismatch ||
         ((resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) ||
@@ -172,8 +163,6 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
             return finish(nullptr);
         }
         SynthesizeRtvDesc(resDesc, resolvedFmt, outDesc);
-        diag.synthesizedNullDesc = true;
-        diag.modified = true;
         return finish(&outDesc);
     }
 
@@ -182,9 +171,6 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
     bool dimChanged = false;
     bool boundsClamped = false;
     ReconcileRtvDimensionAndBounds(resDesc, outDesc, dimChanged, boundsClamped);
-    diag.dimensionReconciled = dimChanged;
-    diag.boundsClamped = boundsClamped;
-    diag.modified = (outDesc.Format != snapshot.Format) || dimChanged || boundsClamped;
     return finish(&outDesc);
 }
 

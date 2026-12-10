@@ -470,14 +470,6 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
     return true;
 }
 
-inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSlice(
-    UINT first, UINT count) noexcept
-{
-    if (!count || first < base) return;
-    std::lock_guard lock(mutex);
-    ReleaseDynamicSliceLocked(first, count);
-}
-
 inline void ScarlettDescriptorBridge::DynamicTablePool::UnlinkActiveLease(
     DynamicTableLease* lease) noexcept
 {
@@ -534,6 +526,14 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseLeaseSlice(
         std::lock_guard lock(mutex);
         ReleaseDynamicSliceLocked(first, count);
     }
+}
+
+inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSlice(
+    UINT first, UINT count) noexcept
+{
+    if (!count || first < base) return;
+    std::lock_guard lock(mutex);
+    ReleaseDynamicSliceLocked(first, count);
 }
 
 inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSliceLocked(

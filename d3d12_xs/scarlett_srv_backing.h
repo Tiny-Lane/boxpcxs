@@ -6,7 +6,7 @@
 #include "uma_upload/uma_upload_layout.h"
 #include "uma_upload/uma_upload_uploader.h"
 #include "uma_upload/uma_upload_recorder.h"
-#include "scarlett_vram_budget.h"
+#include "memory/scarlett_physical_budget.h"
 #include "../xg_xs/rdna2_tiling.h"
 #include "srv_backing/dead_va_sweep_cursor.h"
 #include "srv_backing/kept_trim_policy.h"
@@ -69,7 +69,6 @@ struct DecodedBufferMeta {
     UINT stride = 0u;
     UINT flags = 0u;
     UINT64 resolvedOffset = 0u;
-    bool isTaggedFallback = false;
     UINT64 projectedTitleVa = 0ull;
     UINT64 projectionToken = 0ull;
     ScarlettDescriptorBridge::UmaBackingSpan umaBacking{};
@@ -173,10 +172,10 @@ public:
         liveNativeViewCountsCtx_ = ctx;
     }
 
-    void SetVramBudget(std::shared_ptr<ScarlettVramBudget> budget) noexcept
+    void SetPhysicalAccount(std::shared_ptr<PhysicalMemoryAccount> budget) noexcept
     {
-        std::shared_ptr<ScarlettVramBudget> oldBudget;
-        std::shared_ptr<ScarlettVramBudget> newBudget;
+        std::shared_ptr<PhysicalMemoryAccount> oldBudget;
+        std::shared_ptr<PhysicalMemoryAccount> newBudget;
         UINT64 committedTexBytes = 0ull;
         UINT64 committedStagingBytes = 0ull;
         {
@@ -228,15 +227,12 @@ public:
         return liveUmaBufferBytes_.load(std::memory_order_relaxed);
     }
 
-    UINT64 TrimTextureCacheToTotalBudget(UINT64 targetBytes) noexcept;
     // Lossless Class::Cache maintenance: detaches dead/unmapped VA bindings (including
-    // pinned/1D/cube/3D/HDR once unmapped) and trims ONLY unreferenced kept textures
-    // down to keptCapBytes. Pass precomputedDecision to reuse the caller's single
-    // ComputeKeptCacheTrimDecision evaluation without redundant budget queries.
+    // pinned/1D/cube/3D/HDR once unmapped). Forced purge passes a zero cap;
+    // budgeted maintenance passes UINT64_MAX (no kept cap exists).
     UINT64 TrimKeptTexturesToBudget(
         UINT64 keptCapBytes,
-        UINT64 curFrame = 0ull,
-        const CacheTrimDecision* precomputedDecision = nullptr) noexcept;
+        UINT64 curFrame = 0ull) noexcept;
     // Explicit cache purge for OOM recovery. A budgeted target of zero is not a purge.
     UINT64 PurgeKeptTextures(UINT64 curFrame = 0ull) noexcept;
     UINT64 KeptTextureBytes() const noexcept;
@@ -301,10 +297,8 @@ private:
     static constexpr UINT kMaxUmaTextureDepthOrArray = 256u;
     static constexpr size_t kRetiredRingMaxCount = 64u;
     static constexpr UINT64 kRetiredRingMaxBytes = 32ull * 1024ull * 1024ull;
-    static constexpr UINT64 kFallbackBufferBytes = 65536ull;
     static constexpr UINT64 kTagBufferBytes = 512ull << 20u;
     static constexpr size_t kMaxTagBufEntries = 131072u;
-    static constexpr UINT64 kSrvCapRefreshThresholdBytes = 16ull * 1024ull * 1024ull;
     static constexpr UINT kMaxCbvBytes = 65536u;
     static constexpr UINT kMaxPlaceholderArraySlices = 64u;
     static constexpr UINT kMaxPlaceholderCubeCount = 12u;
@@ -456,7 +450,6 @@ private:
                                     Microsoft::WRL::ComPtr<ID3D12Resource>& out,
                                     bool allowPhysical = true,
                                     const UploadBufferCacheTestHooks* testHooks = nullptr) noexcept;
-    HRESULT GetOrCreateFallbackBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     enum class TagBufferKind { None, Reserved, CommittedL0, CommittedDefault };
     struct TagBufferCreation {
         TagBufferKind kind = TagBufferKind::None;
@@ -490,8 +483,7 @@ private:
         bool* outNeedsZeroClear = nullptr,
         UINT64* outPlacedBytes = nullptr) noexcept;
     UINT64 TrimKeptTexturesForMode(
-        UINT64 keptCapBytes, UINT64 curFrame,
-        const CacheTrimDecision* precomputedDecision, srv_backing::KeptTrimMode mode) noexcept;
+        UINT64 keptCapBytes, UINT64 curFrame, srv_backing::KeptTrimMode mode) noexcept;
     void InsertOrReuseUmaTexture(const UmaTextureKey& key,
                                  std::shared_ptr<srv_backing::HostedUmaTexture> hosted,
                                  bool isNewlyAllocated,
@@ -569,9 +561,7 @@ private:
     UINT64 retiredBytes_ = 0;
     UINT64 retiredTextureBytes_ = 0;
     UINT64 retiredBufferBytes_ = 0;
-    std::shared_ptr<ScarlettVramBudget> vramBudget_;
-    UINT64 bytesMaterializedSinceCapRefresh_ = 0;
-    Microsoft::WRL::ComPtr<ID3D12Resource> fallbackBuffer_;
+    std::shared_ptr<PhysicalMemoryAccount> vramBudget_;
     Microsoft::WRL::ComPtr<ID3D12Resource> tagBuffer_;
     std::unordered_map<TagBufKey, uint32_t, TagBufKeyHash> tagBufIds_;
     std::deque<TagBufKey> tagBufOrder_;
@@ -600,7 +590,6 @@ private:
     std::atomic<UINT64> bufExact_{0};
     std::atomic<UINT64> bufInterval_{0};
     std::atomic<UINT64> bufUmaUpload_{0};
-    std::atomic<UINT64> bufFallback_{0};
     std::atomic<UINT64> tagBufWraparounds_{0};
     std::atomic<bool> tagBufWrapLogged_{false};
     std::atomic<UINT64> texExact_{0};

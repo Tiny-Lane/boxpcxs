@@ -78,7 +78,6 @@ public:
             return E_INVALIDARG;
         }
         device_ = device;
-        listType_ = listType;
 
         D3D12_COMMAND_QUEUE_DESC qDesc{};
         qDesc.Type = listType;
@@ -219,7 +218,6 @@ public:
 
 private:
     ID3D12Device* device_ = nullptr;
-    D3D12_COMMAND_LIST_TYPE listType_ = D3D12_COMMAND_LIST_TYPE_DIRECT;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator_;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list_;

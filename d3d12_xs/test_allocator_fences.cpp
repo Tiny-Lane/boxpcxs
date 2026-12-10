@@ -4,7 +4,6 @@
 #include "scarlett_command_submission.h"
 #include "scarlett_timestamp_readback.h"
 #include "scarlett_vertex_binding.h"
-#include "scarlett_vram_budget.h"
 #include "memory/scarlett_resource_pool_core.h"
 #include "core/gpu_pass_profiler.h"
 #include "core/queue_state/queue_value_index.h"
@@ -63,99 +62,6 @@ bool TestGpuPassProfileStartupConfig() {
     }
     std::puts("PASS: GPU pass profile startup unset/0/1 and first-read caching");
     return true;
-}
-
-bool TestDxgiPollEpoch() {
-    using pc_compat::ScarlettVramBudget;
-    constexpr UINT64 kMiB = ScarlettVramBudget::kMiB;
-    constexpr UINT64 kGiB = ScarlettVramBudget::kGiB;
-    constexpr UINT64 kBudget = 8ull * kGiB;
-    constexpr UINT64 kLimit = (kBudget / 10ull) * 8ull;
-    constexpr auto kGateTimeout = std::chrono::seconds(2);
-
-    const auto run = [&](bool reinitialize) {
-        struct Provider {
-            std::atomic<UINT> calls{0u};
-            std::binary_semaphore started{0};
-            std::binary_semaphore finish{0};
-        } provider;
-        ScarlettVramBudget::AdapterMemoryConfig config{};
-        config.memoryProvider = {
-            +[](void* opaque, bool isUma, ScarlettVramBudget::DxgiVideoMemorySample& sample) noexcept {
-                auto& provider = *static_cast<Provider*>(opaque);
-                const UINT call = provider.calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                sample.localValid = true;
-                sample.localBudgetBytes = kBudget;
-                sample.localUsageBytes = isUma ? 7ull * kGiB : 5ull * kGiB;
-                if (call == 2u) {
-                    sample.localUsageBytes = kLimit - 64ull * kMiB;
-                    provider.started.release();
-                    provider.finish.acquire();
-                }
-                return true;
-            },
-            &provider};
-        ScarlettVramBudget budget;
-        budget.Initialize(config);
-        const UINT64 initialLooks = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(budget, false).looks;
-        if (!reinitialize && !budget.MayPlaceInL1(32ull * kMiB)) return false;
-        budget.BeginFrame(1ull);
-        bool firstPublished = false;
-        bool nextTooLarge = true;
-        bool nextFits = false;
-        std::jthread first([&] {
-            firstPublished = budget.RefreshMemoryInfo(false);
-            if (!reinitialize && firstPublished) {
-                // From 64 MiB of actual room, 48 MiB was booked during the
-                // query. The 32 MiB from before the query should be retired.
-                nextTooLarge = budget.MayPlaceInL1(32ull * kMiB);
-                nextFits = budget.MayPlaceInL1(16ull * kMiB);
-            }
-        });
-        if (!provider.started.try_acquire_for(kGateTimeout)) {
-            provider.finish.release();
-            return false;
-        }
-        std::binary_semaphore otherDone{0};
-        bool duplicatePublished = false;
-        bool forcedDuplicatePublished = false;
-        bool grantedWhilePending = false;
-        std::jthread other([&] {
-            if (reinitialize) {
-                // Same queryFn and ctx, but a new adapter configuration.
-                config.isUma = true;
-                budget.Initialize(config);
-            } else {
-                duplicatePublished = budget.RefreshMemoryInfo(false);
-                forcedDuplicatePublished = budget.RefreshMemoryInfo(true);
-                grantedWhilePending = budget.MayPlaceInL1(48ull * kMiB);
-            }
-            otherDone.release();
-        });
-        const bool otherCompletedWhilePending = otherDone.try_acquire_for(kGateTimeout);
-        provider.finish.release();
-        first.join();
-        other.join();
-
-        const auto calls = provider.calls.load(std::memory_order_relaxed);
-        const auto newLooks = pc_compat::ScarlettVramBudgetTestAccess::SnapshotEventCounters(budget, false).looks - initialLooks;
-        if (!otherCompletedWhilePending || newLooks != 1ull) return false;
-        if (reinitialize) {
-            return calls == 3u && !firstPublished && budget.QueryCardFigures(false).usedBytes == 7ull * kGiB;
-        }
-        return calls == 2u && firstPublished && !duplicatePublished && !forcedDuplicatePublished &&
-            grantedWhilePending && !nextTooLarge && nextFits;
-    };
-
-    const bool coalesced = run(false);
-    const bool replaced = run(true);
-    std::puts(coalesced
-        ? "[H06] one ordinary DXGI sample; 48 MiB granted in flight retained, stale 32 MiB retired"
-        : "[H06] duplicate poll or incorrect placement reservations");
-    std::puts(replaced
-        ? "[H06] old sample from reused provider context discarded after Initialize"
-        : "[H06] old sample could publish after reinitialization");
-    return coalesced && replaced;
 }
 
 bool TestReclaimTokenDetachRace() {
@@ -238,8 +144,8 @@ bool TestQueueValueIndex() {
 
 bool TestNativeTimestampGpuReplay(ID3D12Device* dev, pc_compat::ScarlettCommandSubmission& submission) {
     // A closed native GPU timestamp query recording can execute twice without Reset,
-    // and passing allowHostMonotonicFastPath=true must NEVER substitute host ticks
-    // for a recorded native ID3D12QueryHeap query.
+    // and publication must NEVER substitute host ticks for a recorded native
+    // ID3D12QueryHeap query.
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     if (!dev ||
@@ -260,11 +166,11 @@ bool TestNativeTimestampGpuReplay(ID3D12Device* dev, pc_compat::ScarlettCommandS
     pc_compat::ScarlettTimestampReadback* batches[]{&recording};
     std::vector<IUnknown*> keepAlive;
     const HRESULT firstHr = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-        submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/false);
+        submission, lists, batches, keepAlive);
     const UINT64 firstTicks = ticks;
     keepAlive.clear();
     const HRESULT secondHr = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-        submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/true);
+        submission, lists, batches, keepAlive);
     const bool ok = SUCCEEDED(firstHr) && SUCCEEDED(secondHr) &&
         firstTicks != 0 && ticks >= firstTicks && SUCCEEDED(submission.Drain());
     std::puts(ok ? "PASS: closed native GPU timestamp recording replays and republishes GPU query data"
@@ -341,11 +247,11 @@ bool TestHostMonotonicTimestampReplay(ID3D12Device* dev, pc_compat::ScarlettComm
     pc_compat::ScarlettTimestampReadback* batches[]{&recording};
     std::vector<IUnknown*> keepAlive;
     const HRESULT firstHr = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-        submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/true);
+        submission, lists, batches, keepAlive);
     const UINT64 firstTicks = ticks;
     keepAlive.clear();
     const HRESULT secondHr = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-        submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/true);
+        submission, lists, batches, keepAlive);
     const bool ok = SUCCEEDED(firstHr) && SUCCEEDED(secondHr) &&
         firstTicks != 0 && ticks > firstTicks && SUCCEEDED(submission.Drain());
     std::puts(ok ? "PASS: host-monotonic submission-boundary timestamp recording replays"
@@ -381,7 +287,7 @@ bool TestTimestampWriteFaultPropagation(ID3D12Device* dev, pc_compat::ScarlettCo
     UINT64 failedMarker = 0;
     bool failedExecuted = false;
     const HRESULT fastWriteHr = fastReady ? pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-        submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/true,
+        submission, lists, batches, keepAlive,
         false, false, nullptr, &failedMarker, &failedExecuted) : E_FAIL;
     bool ok = fastWriteHr == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) &&
         failedExecuted && failedMarker != 0 && SUCCEEDED(submission.Drain());
@@ -400,7 +306,7 @@ bool TestTimestampWriteFaultPropagation(ID3D12Device* dev, pc_compat::ScarlettCo
             UINT64 nativeMarker = 0;
             bool nativeExecuted = false;
             const HRESULT nativeHr = nativeReady ? pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-                submission, lists, batches, keepAlive, /*allowHostMonotonicFastPath=*/false,
+                submission, lists, batches, keepAlive,
                 false, false, nullptr, &nativeMarker, &nativeExecuted) : E_FAIL;
             ok &= (nativeHr == E_POINTER && !nativeExecuted && nativeMarker == 0 && SUCCEEDED(submission.Drain()));
         }
@@ -1327,7 +1233,6 @@ bool TestResourcePoolCoreSuite(ID3D12Device* dev, ID3D12CommandQueue* sharedQueu
         cfg.policy.maxTotalBytes = 256ull * 1024ull;
         cfg.policy.maxEntryBytes = 128ull * 1024ull;
         cfg.policy.bucketAlignBytes = 64ull * 1024ull;
-        cfg.policy.maxReuseMultiplier = 2u;
         cfg.policy.budgetKind = PoolBudgetKind::Staging;
         PooledBufferRecycler recycler(cfg);
 
@@ -1449,11 +1354,6 @@ int main(int argc, char** argv) {
          "GPU pass profile startup unset/0/1 and first-read caching (T03)",
          [&](const tr::CaseContext&) {
              return wrap(TestGpuPassProfileStartupConfig(), "isolated GPU pass profile startup config failed");
-         }},
-        {"h06-dxgi-poll-epoch-cpu", "cpu", "h06,budget", tr::kDepCpu, true, true, false,
-         "Concurrent DXGI budget polls publish once and preserve allocations booked during a sample",
-         [&](const tr::CaseContext&) {
-             return wrap(TestDxgiPollEpoch(), "DXGI budget epoch or placement reservations failed");
          }},
         {"reclaim_token_race", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "Concurrent reclaim token detach race safety",

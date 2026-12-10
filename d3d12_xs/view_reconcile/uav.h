@@ -164,8 +164,6 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
             if (!unwrapped) {
                 return finish(nullptr);
             }
-        } else {
-            diag.requestedFormat = snapshot.Format;
         }
     }
 
@@ -184,9 +182,13 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
                 fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
             } else if (fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
                        !SupportsTypedUavStore(device, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
-                fmt = SupportsTypedUavStore(device, kRgb9e5PreferredStandIn)
-                    ? kRgb9e5PreferredStandIn
-                    : kRgb9e5FallbackStandIn;
+                if (SupportsTypedUavStore(device, kRgb9e5PreferredStandIn)) {
+                    fmt = kRgb9e5PreferredStandIn;
+                } else if (SupportsTypedUavStore(device, kRgb9e5FallbackStandIn)) {
+                    fmt = kRgb9e5FallbackStandIn;
+                } else {
+                    diag.unsupportedOnDevice = true;
+                }
             }
         }
         if (fmt == DXGI_FORMAT_R16_UNORM &&
@@ -205,15 +207,12 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
             const bool isStridedTyped =
                 ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) && !isRaw;
             const bool isStructured = (outDesc.Buffer.StructureByteStride != 0u) && !isRaw && !isStridedTyped;
-            bool boundsClamped = false;
-            bool strideFixed = false;
             if (isRaw) {
                 // Callers that can copy the exact range to an offset-zero shadow
                 // preserve the title's byte start until that shadow is prepared.
                 outDesc.Format = DXGI_FORMAT_R32_TYPELESS;
                 if (outDesc.Buffer.StructureByteStride != 0u) {
                     outDesc.Buffer.StructureByteStride = 0u;
-                    strideFixed = true;
                 }
                 if ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) {
                     outDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
@@ -221,16 +220,11 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
                 const bool emptyRaw = IsExplicitEmptyRawBufferView(src);
                 if (!emptyRaw && !deferRawBufferAlignment && (outDesc.Buffer.FirstElement & 3ull) != 0ull) {
                     outDesc.Buffer.FirstElement &= ~3ull;
-                    boundsClamped = true;
                 }
                 if (bufferResDesc && !emptyRaw) {
-                    boundsClamped = ClampBufferRange(
-                        bufferResDesc->Width, 4u, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements) ||
-                        boundsClamped;
+                    ClampBufferRange(
+                        bufferResDesc->Width, 4u, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements);
                 }
-                diag.resolvedFormat = outDesc.Format;
-                diag.boundsClamped = boundsClamped;
-                diag.modified = (outDesc.Format != src.Format) || strideFixed || boundsClamped;
                 return finish(&outDesc);
             }
             if (isStridedTyped) {
@@ -241,8 +235,6 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
                 if (fmt == DXGI_FORMAT_UNKNOWN || elemBytes == 0u) {
                     outDesc.Format = fmt;
                     outDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
-                    diag.resolvedFormat = fmt;
-                    diag.modified = true;
                     diag.unsupportedOnDevice = true;
                     return finish(&outDesc);
                 }
@@ -262,37 +254,27 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
                 } else if (resolved.rawSpanEmpty) {
                     diag.unsupportedOnDevice = true;
                 }
-                diag.resolvedFormat = outDesc.Format;
-                diag.boundsClamped = resolved.boundsClamped;
-                diag.modified = true;
                 return finish(&outDesc);
             }
             if (isStructured) {
                 outDesc.Format = DXGI_FORMAT_UNKNOWN;
                 if (bufferResDesc) {
-                    boundsClamped = ClampBufferRange(
+                    ClampBufferRange(
                         bufferResDesc->Width, outDesc.Buffer.StructureByteStride,
                         outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements);
                 }
-                diag.resolvedFormat = outDesc.Format;
-                diag.boundsClamped = boundsClamped;
-                diag.modified = (outDesc.Format != src.Format) || boundsClamped;
                 return finish(&outDesc);
             }
             const DXGI_FORMAT fmt = resolveTypedUavFormat(outDesc.Format, false);
             outDesc.Format = fmt;
             if (bufferResDesc) {
                 const UINT elemBytes = GetUncompressedDxgiFormatBytes(outDesc.Format);
-                boundsClamped = ClampBufferRange(
+                ClampBufferRange(
                     bufferResDesc->Width, elemBytes, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements);
             }
-            diag.resolvedFormat = fmt;
-            diag.boundsClamped = boundsClamped;
-            diag.modified = (outDesc.Format != src.Format) || boundsClamped;
             diag.unsupportedOnDevice = (fmt != DXGI_FORMAT_UNKNOWN && !SupportsTypedUavStore(device, fmt));
             return finish(&outDesc);
         }
-        diag.resolvedFormat = outDesc.Format;
         return finish(&outDesc);
     };
 
@@ -306,15 +288,12 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
         outDesc = snapshot;
         const DXGI_FORMAT fmt = resolveTypedUavFormat(outDesc.Format, true);
         outDesc.Format = fmt;
-        diag.resolvedFormat = fmt;
-        diag.modified = (outDesc.Format != snapshot.Format);
         diag.unsupportedOnDevice = (fmt != DXGI_FORMAT_UNKNOWN && !SupportsTypedUavStore(device, fmt));
         return finish(&outDesc);
     }
 
     const D3D12_RESOURCE_DESC resDesc = unwrapped->GetDesc();
     const DXGI_FORMAT resFmt = resDesc.Format;
-    diag.nativeResourceFormat = resFmt;
 
     if (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         if (!hasInput) {
@@ -399,7 +378,6 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
         }
     }
 
-    diag.resolvedFormat = resolvedFmt;
     diag.unsupportedOnDevice =
         packedHdrUavMismatch ||
         ((resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) ||
@@ -415,8 +393,6 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
             return finish(nullptr);
         }
         SynthesizeUavDesc(resDesc, resolvedFmt, outDesc);
-        diag.synthesizedNullDesc = true;
-        diag.modified = true;
         return finish(&outDesc);
     }
 
@@ -425,9 +401,6 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
     bool dimChanged = false;
     bool boundsClamped = false;
     ReconcileUavDimensionAndBounds(resDesc, outDesc, dimChanged, boundsClamped);
-    diag.dimensionReconciled = dimChanged;
-    diag.boundsClamped = boundsClamped;
-    diag.modified = (outDesc.Format != snapshot.Format) || dimChanged || boundsClamped;
     return finish(&outDesc);
 }
 
@@ -474,11 +447,18 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
     case DXGI_FORMAT_B8G8R8X8_UNORM:
     case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
         return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-        return (!device || view_reconcile_detail::SupportsTypedUavStore(
-                               *device, view_reconcile_detail::kRgb9e5PreferredStandIn))
-            ? view_reconcile_detail::kRgb9e5PreferredStandIn
-            : view_reconcile_detail::kRgb9e5FallbackStandIn;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: {
+        if (!device ||
+            view_reconcile_detail::SupportsTypedUavStore(
+                *device, view_reconcile_detail::kRgb9e5PreferredStandIn)) {
+            return view_reconcile_detail::kRgb9e5PreferredStandIn;
+        }
+        if (view_reconcile_detail::SupportsTypedUavStore(
+                *device, view_reconcile_detail::kRgb9e5FallbackStandIn)) {
+            return view_reconcile_detail::kRgb9e5FallbackStandIn;
+        }
+        return viewFormat;
+    }
     default:
         return viewFormat;
     }
@@ -520,11 +500,17 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
     case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
     case DXGI_FORMAT_B8G8R8X8_TYPELESS:
         return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-        return view_reconcile_detail::SupportsTypedUavStore(
-                   device, view_reconcile_detail::kRgb9e5PreferredStandIn)
-            ? view_reconcile_detail::kRgb9e5PreferredStandIn
-            : view_reconcile_detail::kRgb9e5FallbackStandIn;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: {
+        if (view_reconcile_detail::SupportsTypedUavStore(
+                device, view_reconcile_detail::kRgb9e5PreferredStandIn)) {
+            return view_reconcile_detail::kRgb9e5PreferredStandIn;
+        }
+        if (view_reconcile_detail::SupportsTypedUavStore(
+                device, view_reconcile_detail::kRgb9e5FallbackStandIn)) {
+            return view_reconcile_detail::kRgb9e5FallbackStandIn;
+        }
+        return format;
+    }
     default:
         break;
     }

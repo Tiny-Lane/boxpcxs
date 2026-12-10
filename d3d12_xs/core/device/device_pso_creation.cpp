@@ -438,8 +438,7 @@ uint32_t EffectiveTranslatedRejectFeatureMask(ScarlettDevice* self) noexcept
 {
     uint32_t mask = pc_compat::translated_shader_cache::kRejectFeatureMaskWithStrides &
         ~pc_compat::translated_shader_cache::kFeatHalfViews;
-    if ((pc_compat::translated_shader_cache::SlotMemoryOptInEnabledByEnv() ||
-         IsTranslatedBvhRaytracingEnabled()) && self && self->desktop) {
+    if (self && self->desktop) {
         device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
         if (fast && fast->IsTranslatedSlotMemoryReadyForPsoGate(self)) {
             mask &= ~pc_compat::translated_shader_cache::kFeatSlotMemory;
@@ -1104,7 +1103,6 @@ try
                                 static_cast<DWORD>(hr));
                         }
                     },
-                    pc_compat::translated_shader_cache::LazyTranslatedPsoSyncOnFirstBind(),
                     onFatal,
                     [weakSlot, weakCompiler, attempt](const std::wstring& key) {
                         if (const auto target = weakSlot.lock()) {

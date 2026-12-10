@@ -4,7 +4,7 @@
 #include "scarlett_write_watch_journal.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_resource_proxy.h"
-#include "../scarlett_vram_budget.h"
+#include "scarlett_physical_budget.h"
 #include "../uma_upload/uma_upload_layout.h"
 #include "../uma_upload/uma_upload_memory.h"
 
@@ -2688,7 +2688,7 @@ struct MappedTexReadbackEntry {
     ID3D12Device* deviceRaw = nullptr;
     ID3D12Resource* nativeRaw = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Resource> readbackBuffer;
-    std::shared_ptr<ScarlettVramBudget> budget;
+    std::shared_ptr<PhysicalMemoryAccount> budget;
     void* mappedPtr = nullptr;
     UINT64 bufferBytes = 0ull;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -3167,7 +3167,7 @@ void* MappedTextureReadbackHub::AcquireMappedPtr(
         (static_cast<UINT>(scarlettDesc.Flags) & static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0u;
     entry->needsInitialCopy = true;
     entry->forgotten = false;
-    if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+    if (auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
         budget->RecordStagingAlloc(paddedBytes);
         entry->budget = std::move(budget);
     }

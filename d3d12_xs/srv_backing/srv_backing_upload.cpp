@@ -24,7 +24,7 @@ struct CbvUploadSlab {
     std::byte* mapped = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0;
     UINT capacityBytes = kMinBytes;
-    std::shared_ptr<ScarlettVramBudget> budget;
+    std::shared_ptr<PhysicalMemoryAccount> budget;
     bool gpuUpload = false, accounted = false;
     std::mutex mutex;
     std::vector<Range> free;
@@ -39,7 +39,7 @@ struct CbvUploadSlab {
         }
     }
 
-    HRESULT Init(ID3D12Device* device, std::shared_ptr<ScarlettVramBudget> b, UINT desiredBytes)
+    HRESULT Init(ID3D12Device* device, std::shared_ptr<PhysicalMemoryAccount> b, UINT desiredBytes)
     {
         capacityBytes = (std::min)(kMaxBytes, (std::max)(kMinBytes, static_cast<UINT>(AlignUp256(desiredBytes))));
         const UINT totalBlocks = capacityBytes / kBlockBytes;
@@ -70,11 +70,9 @@ struct CbvUploadSlab {
         placementReq.cpuWriteFrequent = true;
         placementReq.isLongLivedPool = true;
         placementReq.uploadPathOnly = true;
-        const auto placement = EvaluateScarlettResourcePlacement(
-            device, placementReq, budget.get(), capacityBytes);
+        const auto placement = EvaluateScarlettResourcePlacement(device, placementReq);
         HRESULT hr = E_FAIL;
-        if (placement.strategy == ScarlettBackingStrategy::DiscreteGpuUploadBar &&
-            (!budget || budget->HasLocalUploadRoom(capacityBytes))) {
+        if (placement.strategy == ScarlettBackingStrategy::DiscreteGpuUploadBar) {
             hr = create(D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON);
             gpuUpload = SUCCEEDED(hr);
         }
@@ -300,7 +298,7 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
                         desiredSlabBytes = (std::max)(desiredSlabBytes, doubled);
                     }
                     lock.unlock();
-                    std::shared_ptr<ScarlettVramBudget> budget;
+                    std::shared_ptr<PhysicalMemoryAccount> budget;
                     { std::lock_guard<std::mutex> rLock(mutex_); budget = vramBudget_; }
                     auto newSlab = std::make_shared<srv_backing::CbvUploadSlab>();
                     const HRESULT hr = newSlab->Init(rawDevice, std::move(budget), desiredSlabBytes);
@@ -431,20 +429,6 @@ void ScarlettSrvBackingResolver::RetireResourceLocked(
         retiredResources_.push_back(RetiredResource{std::move(res), bytes, isTexture});
         retiredBytes_ += bytes;
         (isTexture ? retiredTextureBytes_ : retiredBufferBytes_) += bytes;
-        if (!isTexture && retiredBufferBytes_ > 8ull * 1024ull * 1024ull) {
-            for (auto it = retiredResources_.begin(); it != retiredResources_.end();) {
-                if (!it->isTexture && (!it->resource || pool_core::IsComExclusivelyOwned(it->resource.Get()))) {
-                    const UINT64 b = it->bytes;
-                    retiredBytes_ = (retiredBytes_ >= b) ? (retiredBytes_ - b) : 0ull;
-                    retiredBufferBytes_ = (retiredBufferBytes_ >= b) ? (retiredBufferBytes_ - b) : 0ull;
-                    if (droppedBufBytesOut) *droppedBufBytesOut += b;
-                    pushDropped(std::move(it->resource));
-                    it = retiredResources_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
         while (retiredResources_.size() > kRetiredRingMaxCount ||
                (retiredResources_.size() > 1u && retiredBytes_ > kRetiredRingMaxBytes)) {
             auto& front = retiredResources_.front();
@@ -468,7 +452,7 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaBuffersTo(UINT64 targetBytes) noexcept
     void* evictionCtx = nullptr;
     LiveNativeViewCountsFn liveCountsFn = nullptr;
     void* liveCountsCtx = nullptr;
-    std::shared_ptr<ScarlettVramBudget> budget;
+    std::shared_ptr<PhysicalMemoryAccount> budget;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> evictedKeepAlive, droppedRetired;
     UINT64 evictedBytes = 0ull, droppedTexBytes = 0ull, droppedBufBytes = 0ull;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> probeRes;
@@ -791,7 +775,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
 
     TextureEvictionFn evictionFn = nullptr;
     void* evictionCtx = nullptr;
-    std::shared_ptr<ScarlettVramBudget> budget;
+    std::shared_ptr<PhysicalMemoryAccount> budget;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> evictedKeepAlive, droppedRetired;
     UINT64 droppedTexBytes = 0ull, droppedBufBytes = 0ull;
     Microsoft::WRL::ComPtr<ID3D12Resource> unusedCreated;
@@ -853,13 +837,8 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             buffer = it->second.resource;
             unusedCreated = std::move(created);
         } else {
-            const bool nonLocalPressure = budget && budget->IsNonLocalUnderPressure();
-            const bool stagingPressure = budget && (budget->StagingBytes() >= 96ull * 1024ull * 1024ull);
             const UINT64 effectiveBufCap = (std::min)(
-                kMaxTotalUmaBufferBytes,
-                nonLocalPressure ? (8ull * 1024ull * 1024ull)
-                                 : (stagingPressure ? (16ull * 1024ull * 1024ull)
-                                                    : (32ull * 1024ull * 1024ull)));
+                kMaxTotalUmaBufferBytes, 32ull * 1024ull * 1024ull);
             while (!umaBufferLru_.empty() && umaUploadBytes_ + accountedBytes > effectiveBufCap) {
                 const UmaBufferKey vk = umaBufferLru_.back();
                 umaBufferLru_.pop_back();
@@ -899,36 +878,6 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     if (budget && droppedTexBytes) budget->RecordSrvTextureFree(droppedTexBytes);
     out = std::move(buffer);
     recordXray(false);
-    return S_OK;
-}
-
-HRESULT ScarlettSrvBackingResolver::GetOrCreateFallbackBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
-{
-    out.Reset();
-    if (ID3D12Resource* existing = std::atomic_ref<ID3D12Resource*>(*fallbackBuffer_.GetAddressOf()).load(std::memory_order_acquire)) {
-        out = existing;
-        return S_OK;
-    }
-    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
-    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kFallbackBufferBytes, 1, 1, 1,
-                                   DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-    Microsoft::WRL::ComPtr<ID3D12Resource> created;
-    const HRESULT hr = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(created.GetAddressOf()));
-    if (FAILED(hr) || !created) return FAILED(hr) ? hr : E_FAIL;
-    pool_core::AttachVramBudgetTag(created.Get(), (std::max)(kFallbackBufferBytes, 64ull * 1024ull), pool_core::PoolBudgetKind::Staging);
-    void* mapped = nullptr;
-    const D3D12_RANGE noRead{0, 0};
-    if (SUCCEEDED(created->Map(0, &noRead, &mapped)) && mapped) {
-        std::memset(mapped, 0, static_cast<size_t>(kFallbackBufferBytes));
-        const D3D12_RANGE written{0, static_cast<SIZE_T>(kFallbackBufferBytes)};
-        created->Unmap(0, &written);
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!fallbackBuffer_) {
-        std::atomic_ref<ID3D12Resource*>(*fallbackBuffer_.GetAddressOf()).store(created.Detach(), std::memory_order_release);
-    }
-    out = fallbackBuffer_;
     return S_OK;
 }
 
@@ -1015,7 +964,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreatePlaceholderTexture(
         static_cast<UINT16>(slices), 1, createFmt, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
         isDepthTypeless ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE};
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
-    std::shared_ptr<ScarlettVramBudget> budget;
+    std::shared_ptr<PhysicalMemoryAccount> budget;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         budget = vramBudget_;
@@ -1033,11 +982,29 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreatePlaceholderTexture(
     if (budget) {
         // Fallback textures use native storage but are outside the hosted SRV cache.
         (void)PhysicalAllocationLeaseTag::TagCommittedResource(
-            budget->Account(), device_.Get(), tex.Get(), heap,
+            budget, device_.Get(), tex.Get(), heap,
             PhysicalMemoryPool::Streamed, 0ull, PhysicalBackingConsumer::StreamedTexture);
     }
-    (void)srv_backing::UploadNeutralGrayTextureMips(
+    HRESULT uploadHr = srv_backing::UploadNeutralGrayTextureMips(
         this, device_.Get(), tex.Get(), desc, 0u, desc.MipLevels, actualFmt);
+    if (uploadHr != S_OK && createFmt != DXGI_FORMAT_R8G8B8A8_UNORM) {
+        // Formats without a neutral-gray pattern degrade to R8G8B8A8_UNORM,
+        // mirroring the creation-failure path above.
+        actualFmt = createFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.Format = createFmt; desc.Flags = D3D12_RESOURCE_FLAG_NONE; desc.Width = 1ull; desc.Height = 1u;
+        tex.Reset();
+        hr = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(tex.GetAddressOf()));
+        if (FAILED(hr) || !tex) return FAILED(hr) ? hr : E_FAIL;
+        if (budget) {
+            (void)PhysicalAllocationLeaseTag::TagCommittedResource(
+                budget, device_.Get(), tex.Get(), heap,
+                PhysicalMemoryPool::Streamed, 0ull, PhysicalBackingConsumer::StreamedTexture);
+        }
+        uploadHr = srv_backing::UploadNeutralGrayTextureMips(
+            this, device_.Get(), tex.Get(), desc, 0u, desc.MipLevels, actualFmt);
+    }
+    if (uploadHr != S_OK) return FAILED(uploadHr) ? uploadHr : E_FAIL;
     const PlaceholderKey finalKey{static_cast<UINT>(dim), static_cast<UINT>(createFmt), slices};
     {
         auto& shard = placeholderShards_[shardIdx(finalKey)];
@@ -1087,8 +1054,6 @@ constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock(uint32_t rgb7 = 64u) 
     writeBits(0u, 1u);    // P1
     return out;
 }
-
-std::atomic<bool> g_neutralGrayAnySubmitted{false};
 
 #ifdef BOXPCXS_TEST_FAULT_INJECTION
 // Explicit test-only Signal failure state for initial and recovery Signals.
@@ -1205,9 +1170,6 @@ struct NeutralGrayUploadCtx {
             publishedStatus = hr;
             publishedPending.store(true, std::memory_order_release);
         }
-        // Failed Signals must also invalidate the global async-upload wait shortcut.
-        g_neutralGrayAnySubmitted.store(true, std::memory_order_release);
-        uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
         return hr;
     }
 
@@ -1807,7 +1769,6 @@ public:
             uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().RegisterAuxiliaryQueueWait(
                 &QueueNeutralGrayGpuWaitLatest, uma_upload::kDomainTexture,
                 &QueueNeutralGrayGpuWaitFiltered);
-            EnsureReservedTileAsyncSubmitHook();
             waitHookRegistered_.store(true, std::memory_order_release);
         }
         return owners_.GetOrCreate(owner);
@@ -1827,7 +1788,7 @@ public:
 
     HRESULT QueueGpuWaitLatest(ID3D12CommandQueue* consumerQueue) const noexcept
     {
-        if (!consumerQueue || !g_neutralGrayAnySubmitted.load(std::memory_order_acquire)) return S_OK;
+        if (!consumerQueue) return S_OK;
         return owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
             return ctx.QueueGpuWaitIfPending(consumerQueue);
         });
@@ -1837,7 +1798,7 @@ public:
         ID3D12CommandQueue* consumerQueue,
         const uma_upload::ConsumerResourceWaitFilter* filter) const noexcept
     {
-        if (!consumerQueue || !g_neutralGrayAnySubmitted.load(std::memory_order_acquire)) return S_OK;
+        if (!consumerQueue) return S_OK;
         return owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
             return ctx.QueueGpuWaitIfPending(consumerQueue, filter);
         });
@@ -1845,7 +1806,7 @@ public:
 
     HRESULT WaitForIdle(ID3D12Device* device) noexcept
     {
-        if (!device || !g_neutralGrayAnySubmitted.load(std::memory_order_acquire)) return S_OK;
+        if (!device) return S_OK;
         const IUnknown* const devId = ResolveComIdentityPtr(device);
         return owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
             return ctx.WaitForIdleIfDevice(device, devId);
@@ -2142,17 +2103,6 @@ HRESULT QueueNeutralGrayGpuWaitFiltered(
     const uma_upload::ConsumerResourceWaitFilter* filter) noexcept
 {
     return NeutralGrayUploaderPool::Instance().QueueGpuWaitFiltered(consumerQueue, filter);
-}
-
-void EnsureReservedTileAsyncSubmitHook() noexcept
-{
-    static std::atomic<bool> s_registered{false};
-    if (!s_registered.load(std::memory_order_acquire)) {
-        uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance().RegisterAsyncSubmitNotify([]() noexcept {
-            uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
-        });
-        s_registered.store(true, std::memory_order_release);
-    }
 }
 
 HRESULT CopyOverlappingTextureMips(
