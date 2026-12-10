@@ -117,12 +117,13 @@ int PrepareExecutableFile(const std::filesystem::path& source, const std::filesy
         // Pre-size the file to let NTFS allocate a contiguous extent before streaming writes.
         LARGE_INTEGER targetSize{};
         targetSize.QuadPart = static_cast<LONGLONG>(bytes.size());
-        if (SetFilePointerEx(file.value, targetSize, nullptr, FILE_BEGIN) &&
-            SetEndOfFile(file.value)) {
-            LARGE_INTEGER zero{};
-            if (!SetFilePointerEx(file.value, zero, nullptr, FILE_BEGIN))
-                return ReportFailure(L"Seek prepared image", Win32Failure());
-        }
+        // Pre-sizing is an allocation hint only; the write position must be
+        // rewound unconditionally so a failed hint cannot leave a zero hole.
+        (void)(SetFilePointerEx(file.value, targetSize, nullptr, FILE_BEGIN) &&
+            SetEndOfFile(file.value));
+        LARGE_INTEGER zero{};
+        if (!SetFilePointerEx(file.value, zero, nullptr, FILE_BEGIN))
+            return ReportFailure(L"Seek prepared image", Win32Failure());
         const auto writeSpan = [&](const uint8_t* ptr, size_t length) -> bool {
             size_t writtenTotal = 0;
             while (writtenTotal < length) {
