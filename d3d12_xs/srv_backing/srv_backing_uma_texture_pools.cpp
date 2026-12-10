@@ -2344,6 +2344,15 @@ bool HashResidentMipRange128(
                 // streaming is still incomplete; keep private until populated.
                 return false;
             }
+            if (!layout.volume && mip.inMipTail &&
+                (layout.pattern2d != nullptr || layout.xorEquation != nullptr)) {
+                // XOR/pattern tail segments span the whole shared tile; the
+                // segment scan above cannot prove this mip itself non-zero.
+                bool exactScan = false;
+                if (!ScanPackedTailMipHasNonZeroBytesSeh(layout, s, m, srcBaseVa, &exactScan) || !exactScan) {
+                    return false;
+                }
+            }
             anyNonZero = true;
             const uint64_t tag = (static_cast<uint64_t>(s) << 32u) | static_cast<uint64_t>(m);
             accLo = pc_compat::hash::SplitMix64(accLo ^ subLo ^ (tag * 0x9E3779B185EBCA87ull));

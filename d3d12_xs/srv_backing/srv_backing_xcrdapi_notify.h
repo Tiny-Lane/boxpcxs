@@ -820,6 +820,7 @@ inline __declspec(noinline) bool DetileSubresourceToScratchSeh(
 
 // Detiles a single 2D packed-tail mip into a thread-local scratch buffer under SEH
 // and returns true iff that specific mip contains at least one non-zero byte.
+// Non-volume layouts only: volume callers must use per-depth raw scans.
 // Distinguishes all-zero coarse mips (e.g. mip 4) sharing a 64 KiB packed XOR tail tile
 // with another populated mip (e.g. mip 8) so UploadNonZeroSubresourcesOnly never overwrites
 // neutral-gray-seeded distant mips with (0,0,0,0).
@@ -848,7 +849,9 @@ inline bool ScanPackedTailMipHasNonZeroBytesSeh(
     const size_t linearBytes = rowBytes * static_cast<size_t>(mip.heightElements);
     constexpr size_t kMaxPackedTailScratchBytes = 256u * 1024u;
     if (linearBytes == 0u || linearBytes > kMaxPackedTailScratchBytes) {
-        return true;
+        // Fail closed: an unscannable mip is treated as unreadable/zero so
+        // callers keep neutral-gray protection instead of assuming content.
+        return false;
     }
     const size_t sliceOff = static_cast<size_t>(slice) * layout.arrayStrideBytes;
     const size_t srcOff = sliceOff + mip.offsetBytes;
@@ -868,7 +871,7 @@ inline bool ScanPackedTailMipHasNonZeroBytesSeh(
         try {
             s_tailScratch.resize(linearBytes);
         } catch (...) {
-            return true;
+            return false;
         }
     }
     const auto* srcPtr = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(readVa));
@@ -954,7 +957,7 @@ inline bool HasAnyZeroOrUnreadableMipOrSlice(
             // Tail tile has some non-zero bytes: verify EACH individual mip in [tailStart .. endMip)
             // so an all-zero mip sharing the 64 KiB packed tail tile with a populated coarser mip
             // (e.g. mip 4 zero while mip 8 non-zero) still triggers per-subresource neutral-gray protection.
-            if (packedShared2DTail && (endMip - tailStart) > 1u) {
+            if (packedShared2DTail) {
                 for (UINT m = tailStart; m < endMip; ++m) {
                     if (!ScanPackedTailMipHasNonZeroBytesSeh(layout, slice, m, baseVa)) {
                         return true;
