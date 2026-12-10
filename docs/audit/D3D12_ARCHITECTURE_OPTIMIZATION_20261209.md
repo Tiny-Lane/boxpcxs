@@ -27,7 +27,7 @@
 
 ### 3.2 A02/R128：资源粒度代次与统一身份（第一、二阶段已实施）
 
-实施状态（2026-12-10）：`SummaryPlanCache` 已改为跨代次局部证明准入（捕获完整性 + 排除未登记负依赖 + 逐条目当前登记事实 + 窗口代次复核），`SummaryDedup` 已增加锚定跨代次返回（写入代次等于捕获代次方可复用，分发省略），`SimpleTableCache` 已增加构建完整性标记与逐跨度复核证明；三项计划证明、两项去重证明与三项表证明计数进入遥测，P02 子测试 7、8、9 覆盖命中、本地变更、未登记负依赖、锚点缺失与外部写入。净收益待同版本同场景复测：基线工作树（`3ef96f8`）与现行套件墙钟不可直接归因（现行套件含新增子测试工作量），须以游戏/演示场景 `planAttr` 无关失效、`attrRegRepeeksTotal`、`attrUnrelatedRescanBytes` 与证明开销对照决定保留或删除证明路径；R128 后续优先实现真正的资源粒度失效（登记级局部代次事件），减少跨代次反复遍历，不得继续堆叠证明路径。下列合同继续约束其余消费者，独立评估前不得一并替换。
+实施状态（2026-12-10）：`SummaryPlanCache` 已改为跨代次局部证明准入（捕获完整性 + 排除未登记负依赖 + 逐条目当前登记事实 + 窗口代次复核），`SummaryDedup` 已增加锚定跨代次返回（写入代次等于捕获代次方可复用，分发省略），`SimpleTableCache` 已增加构建完整性标记与逐跨度复核证明；三项计划证明、两项去重证明与三项表证明计数进入遥测，P02 子测试 7、8、9 覆盖命中、本地变更、未登记负依赖、锚点缺失与外部写入。净收益待同版本同场景复测：基线工作树（`3ef96f8`）与现行套件墙钟不可直接归因（现行套件含新增子测试工作量）；演示 `uma-tiled`、`descriptor-churn` 与游戏加载阶段三项证明均为零激活（演示帧间无无关登记变更，游戏加载截面 `planAttr` 无关失效亦为零），须以游戏完整场景的 `planAttr` 无关失效、`attrRegRepeeksTotal`、`attrUnrelatedRescanBytes` 与证明开销对照决定保留或删除证明路径；R128 后续优先实现登记级局部失效事件，减少跨代次反复遍历，不得继续堆叠证明路径。下列合同继续约束其余消费者，独立评估前不得一并替换。
 
 **现役源码证据：**
 
@@ -60,6 +60,8 @@
 | 合计 | 六类固定槽位，不包含 scratch arrays 和 vector 动态分配 | 4,928 |
 
 `SimpleTableCacheEntry` 与 `SummaryPlanCacheEntry` 各有 `vector<CoalescedBufferSpan>`；`TokenInspectCacheEntry`、`CmdListBindingCache::Entry` 与 `RootVaLookupCache::Entry` 重复保存部分 native resource、title VA、binding token、offset/length 及 registry 代次。现役摘要与通用表路径分别在 `uma_buffer_refresh_tables.cpp:626–641,895–939` 和 `:1178–1196,1644–1685` 读取/写入缓存计划。槽位数是源码静态容量，不能视为有效条目数、分配字节数或实测浪费量。
+
+**观测现状（2026-12-10 实测）：** TokenInspect 命中/未命中/回填、CmdListBinding 未命中/插入/槽驱逐与六类缓存占用、span 元素与容量、存活线程数均已进入遥测。演示场景六类缓存近乎未用（`tokI=0`、占用为零）；游戏加载截面 `listCache(miss=2127 ins=2127 evict=2123)`（2129 次调用），即 4 列表槽在多列表交替录制下持续轮换驱逐，列表绑定缓存的实际命中窗口极小，容量/共享决策须以完整场景该计数与重建次数为准。
 
 **改造建议（P1 设计/量测）：** 在 §3.2 身份与依赖合同建立后，考虑以不可变、按精确访问范围生成的 plan payload 共享 `CoalescedBufferSpan` 和公共资源事实；摘要键、token digest、list recording generation 等仍按入口分别维护轻量索引。先用现有缓存命中、碰撞、存活条目、vector capacity/实际字节、线程数和重建次数统计确定重叠率，再决定共享、限额或容量调整。没有证明工作集收益前保持现有容量，不另增全局强引用缓存。弱引用必须在使用前 pin；列表去重只能复用已证明录制/登记事实，不得被通用 plan 命中替代。验证跨 list replay、非零 relativeSlotStart、部分范围、pending raw、镜像版本变化、外部写入、registry/设备地址复用及不同线程的并发录制。验收指标为每线程/全进程 cache bytes、重建次数、锁和分配开销、CPU P95 与 GPU 内容一致性。
 
