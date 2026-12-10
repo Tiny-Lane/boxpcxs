@@ -134,9 +134,15 @@ void ScarlettTranslatedPageDirectory::Impl::UpdateFastHeapCacheLocked(
             slot.slotCount.store(state.slotCount, std::memory_order_relaxed);
             slot.publishedCopyCount.store(state.publishedCopyCount, std::memory_order_relaxed);
             slot.heap.store(state.visibleHeap, std::memory_order_release);
+            uint64_t occupied = 0ull;
+            for (const auto& s : fastHeapCache) {
+                if (s.heap.load(std::memory_order_relaxed) != nullptr) ++occupied;
+            }
+            if (occupied > fastHeapCachePeakCount) fastHeapCachePeakCount = occupied;
             return;
         }
     }
+    fastHeapCacheDropCount.fetch_add(1ull, std::memory_order_relaxed);
 }
 
 void ScarlettTranslatedPageDirectory::Impl::RemoveFastHeapCacheLocked(
@@ -745,6 +751,7 @@ ScarlettTranslatedPageDirectory::Impl::TryBuildFastHeapBindingLockFree(
             break;
         }
     }
+    heapFastMissCount.fetch_add(1ull, std::memory_order_relaxed);
     return {};
 }
 
@@ -1350,6 +1357,7 @@ bool ScarlettTranslatedPageDirectory::IsHeapRegisteredFast(
             return slot.slotCount.load(std::memory_order_relaxed) >= 2u;
         }
     }
+    impl_->heapFastMissCount.fetch_add(1ull, std::memory_order_relaxed);
     return false;
 }
 
@@ -1837,6 +1845,12 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
         s.arenaMirrorCommittedBytes += arena.mirrorCommittedBytes;
     }
     s.boundHeapCount = static_cast<uint32_t>(m.heaps.size());
+    for (const auto& slot : m.fastHeapCache) {
+        if (slot.heap.load(std::memory_order_relaxed) != nullptr) ++s.fastHeapCacheCount;
+    }
+    s.fastHeapCachePeakCount = static_cast<uint32_t>(m.fastHeapCachePeakCount);
+    s.fastHeapCacheDropCount = m.fastHeapCacheDropCount.load(std::memory_order_relaxed);
+    s.heapFastMissCount = m.heapFastMissCount.load(std::memory_order_relaxed);
     s.faultsDrained = m.faultsDrained;
     s.faultPagesMapped = m.faultPagesMapped;
     s.faultArenaRefreshes = m.faultArenaRefreshes;

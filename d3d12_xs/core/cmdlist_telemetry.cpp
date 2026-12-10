@@ -875,7 +875,7 @@ private:
                     "[pc_compat][slot_memory_telemetry] init=%u ready=%u cpuFault=%u synced=%u "
                     "copies=%u active=%u titleBufs=%u arenas=%u pages=%u arenaPages=%u heaps=%u "
                     "faultsDrained=%llu faultPages=%llu dirSyncs=%llu dirChunks=%llu "
-                    "arenaUploads=%llu dwordsMerged=%llu openedWr=%llu unreg=%llu bvhReady=%u pendingFaults=%u residentFaultArena=%u faultRefresh=%llu faultRetry=%llu arenaRead4k=%llu arenaSkip4k=%llu arenaReadFail=%llu retrySuppressed=%llu submitRefresh=%llu submitRefreshFail=%llu arenaMirrorReservedBytes=%llu arenaMirrorCommittedBytes=%llu arenaGpuBytes=%llu arenaRetiredGpuBytes=%llu uploadSnapshotDecommittedBytes=%llu\n",
+                    "arenaUploads=%llu dwordsMerged=%llu openedWr=%llu unreg=%llu bvhReady=%u pendingFaults=%u residentFaultArena=%u faultRefresh=%llu faultRetry=%llu arenaRead4k=%llu arenaSkip4k=%llu arenaReadFail=%llu retrySuppressed=%llu submitRefresh=%llu submitRefreshFail=%llu arenaMirrorReservedBytes=%llu arenaMirrorCommittedBytes=%llu arenaGpuBytes=%llu arenaRetiredGpuBytes=%llu uploadSnapshotDecommittedBytes=%llu fastHeap=%u/%u fastHeapDrop=%llu heapFastMiss=%llu\n",
                     sm.initialized ? 1u : 0u, sm.runtimeWiringReady ? 1u : 0u,
                     sm.faultBufferCpuMapped ? 1u : 0u, sm.gpuDirectorySynced ? 1u : 0u,
                     sm.copyCount, sm.activeCopyCount, sm.titleBufferCopyCount, sm.arenaCount,
@@ -888,7 +888,9 @@ private:
                     ull(sm.arenaRefreshPiecesSkipped), ull(sm.arenaRefreshReadFailures), ull(sm.arenaReadRetrySuppressed),
                     ull(sm.arenaSubmitRefreshPages), ull(sm.arenaSubmitRefreshFailures),
                     ull(sm.arenaMirrorReservedBytes), ull(sm.arenaMirrorCommittedBytes),
-                    ull(sm.arenaGpuBytes), ull(sm.arenaRetiredGpuBytes), ull(sm.uploadSnapshotDecommittedBytes)));
+                    ull(sm.arenaGpuBytes), ull(sm.arenaRetiredGpuBytes), ull(sm.uploadSnapshotDecommittedBytes),
+                    sm.fastHeapCacheCount, sm.fastHeapCachePeakCount,
+                    ull(sm.fastHeapCacheDropCount), ull(sm.heapFastMissCount)));
                 appendFmt(std::snprintf(
                     line, sizeof(line),
                     "[pc_compat][arena_refresh_telemetry] initialSnapshots=%llu initialRead4k=%llu existingRead4k=%llu readCalls=%llu submitInitial=%llu submitExisting=%llu "

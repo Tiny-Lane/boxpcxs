@@ -1018,6 +1018,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint64_t arenaSubmitRetryExhaustions = 0ull;
     uint64_t titleBuffersOpenedForWrite = 0ull;
     uint64_t titleBuffersUnregistered = 0ull;
+    uint64_t fastHeapCachePeakCount = 0ull;
+    mutable std::atomic<uint64_t> fastHeapCacheDropCount{0ull};
+    mutable std::atomic<uint64_t> heapFastMissCount{0ull};
 };
 
 } // namespace pc_compat

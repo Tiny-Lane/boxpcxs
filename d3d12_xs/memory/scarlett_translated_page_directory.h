@@ -252,6 +252,10 @@ public:
         uint64_t arenaMirrorReservedBytes = 0ull;
         uint64_t arenaMirrorCommittedBytes = 0ull;
         uint32_t boundHeapCount = 0u;
+        uint32_t fastHeapCacheCount = 0u;
+        uint32_t fastHeapCachePeakCount = 0u;
+        uint64_t fastHeapCacheDropCount = 0ull;
+        uint64_t heapFastMissCount = 0ull;
         uint64_t faultsDrained = 0ull;
         uint64_t faultPagesMapped = 0ull;
         uint64_t faultArenaRefreshes = 0ull;
