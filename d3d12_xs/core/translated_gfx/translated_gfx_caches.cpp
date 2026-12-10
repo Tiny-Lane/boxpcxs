@@ -1406,8 +1406,9 @@ static void SyncTranslatedTableUmaTexturesImpl(
         }
         // Same-frame skip covers both uploaded and verified all-zero textures (avoiding repeated
         // full-memory hashing/zero-scans across command lists when xcrdapiWriteEpoch and xmemMapGen
-        // are unchanged); BC cross-frame skip strictly requires uploaded == true so an all-zero BC
-        // texture still re-checks on the next frame if CPU later writes pixels.
+        // are unchanged). Cross-frame content is always digest-verified below: the global write
+        // epoch does not observe direct CPU writes that bypass RecordCpuWriteRange, so an
+        // epoch-only cross-frame skip would keep stale bytes indefinitely.
         const bool uploadedFull = sameMeta && cohEntry.uploaded && cohEntry.minUploadedMip == 0u;
         const bool verifiedAllZeroFull = sameMeta && !cohEntry.uploaded && cohEntry.hasDigest &&
             cohEntry.digestBytes > 0ull && cohEntry.digestBytes == cohEntry.totalBytes;
@@ -1418,19 +1419,6 @@ static void SyncTranslatedTableUmaTexturesImpl(
                 cohEntry.lastCheckedFrame == recencyFrame &&
                 cohEntry.xcrdapiWriteEpoch == curXcrdapiEpoch &&
                 (!fromResourceRegistry || cohEntry.lastCheckedXmemGen == getXmemMapGen())) {
-                g_tableUmaProf.cohFastHit.fetch_add(1ull, std::memory_order_relaxed);
-                noteClean(true);
-                return;
-            }
-            const bool allowBcCrossFrame = uploadedFull &&
-                (fromResourceRegistry ? allowCrossListSameFrame : !cohEntry.isPinned);
-            if (allowBcCrossFrame &&
-                pc_compat::IsBlockCompressedDxgiFormat(scarlettDesc.Format) &&
-                cohEntry.xcrdapiWriteEpoch == curXcrdapiEpoch &&
-                cohEntry.lastCheckedXmemGen == getXmemMapGen()) {
-                if (recencyFrame != 0ull) {
-                    coherencyCache.NoteCheckedFrame(rawRes, recencyFrame, curXcrdapiEpoch, getXmemMapGen());
-                }
                 g_tableUmaProf.cohFastHit.fetch_add(1ull, std::memory_order_relaxed);
                 noteClean(true);
                 return;
