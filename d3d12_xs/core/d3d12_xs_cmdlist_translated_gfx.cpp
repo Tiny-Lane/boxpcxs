@@ -61,8 +61,7 @@ try {
         if (exposureShaped && view.planeSlice == 0u) {
             UINT64 shaderLo = 0ull;
             std::memcpy(&shaderLo, shader.data(), sizeof(shaderLo));
-            Probe::WriteExposureRejected(frame, "shader-digest-mismatch", desc, view.format, view.mipSlice,
-                UINT_MAX, S_OK, shaderLo);
+            Probe::WriteExposureMismatch(frame, desc, view.format, view.mipSlice, shaderLo);
         }
         return;
     }

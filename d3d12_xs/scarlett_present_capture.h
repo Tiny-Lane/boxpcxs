@@ -1489,6 +1489,32 @@ struct ScarlettPassProbeCapture final {
             static_cast<unsigned long long>(shaderLo));
     }
 
+    // Records each distinct non-matching shader digest once per scene (cap 8)
+    // so the actual exposure-writer digest can be identified from the probe
+    // output instead of guessing it from historical artifacts.
+    static void WriteExposureMismatch(ScarlettCaptureFrame frame, const D3D12_RESOURCE_DESC& desc,
+        DXGI_FORMAT view, UINT mip, UINT64 shaderLo) noexcept {
+        const UINT index = FrameSlot(frame.scene);
+        if (index >= kMaxTargetFrames) return;
+        static constexpr UINT kMismatchCap = 8u;
+        static std::array<std::atomic<UINT>, kMaxTargetFrames> counts{};
+        static std::array<std::array<std::atomic<UINT64>, kMismatchCap>, kMaxTargetFrames> seen{};
+        for (UINT i = 0u; i < kMismatchCap; ++i) {
+            if (seen[index][i].load(std::memory_order_relaxed) == shaderLo &&
+                shaderLo != 0ull) {
+                return;
+            }
+        }
+        const UINT slot = counts[index].fetch_add(1u, std::memory_order_relaxed);
+        if (slot >= kMismatchCap) return;
+        seen[index][slot].store(shaderLo, std::memory_order_relaxed);
+        WriteProbeLine(OutputDir(), frame.scene,
+            "exposure-mismatch scene=%u present=%llu base-size=%llux%u native-format=%u view-format=%u mip=%u shader=0x%016llX",
+            frame.scene, frame.present, desc.Width, desc.Height,
+            static_cast<UINT>(desc.Format), static_cast<UINT>(view), mip,
+            static_cast<unsigned long long>(shaderLo));
+    }
+
     struct ProbeTarget {
         Microsoft::WRL::ComPtr<ID3D12Resource> readback;
         Microsoft::WRL::ComPtr<ID3D12Resource> retainedExposureSource;
