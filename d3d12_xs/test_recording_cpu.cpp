@@ -481,13 +481,39 @@ bool TestGraphicsPendingPromotion()
 bool TestTranslatedDispatchGeometry()
 {
     using pc_compat::scarlett_compute::ValidateTranslatedDispatchGroups;
+    using pc_compat::scarlett_compute::WideDispatchSegmentBaseX;
+    using pc_compat::scarlett_compute::WideDispatchSegmentCountX;
+    using pc_compat::scarlett_compute::WideDispatchSegmentSizeX;
     // Legal large producer grids must not be limited by an arbitrary work budget.
     constexpr UINT axis = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    // Wide-X decomposition (P04): host-legal segments tile the full extent.
+    const auto tilesExact = [](UINT groupsX) noexcept {
+        UINT64 total = 0ull;
+        for (UINT i = 0u; i < WideDispatchSegmentCountX(groupsX); ++i) {
+            const UINT size = WideDispatchSegmentSizeX(groupsX, i);
+            if (size == 0u || size > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
+                WideDispatchSegmentBaseX(i) + size > groupsX) {
+                return false;
+            }
+            total += size;
+        }
+        return total == groupsX;
+    };
     return ValidateTranslatedDispatchGroups(8192, 4096, 1) == nullptr &&
         ValidateTranslatedDispatchGroups(axis, 1, 1) == nullptr &&
         ValidateTranslatedDispatchGroups(axis + 1, 1, 1) != nullptr &&
         ValidateTranslatedDispatchGroups(1, axis + 1, 1) != nullptr &&
-        ValidateTranslatedDispatchGroups(1, 1, axis + 1) != nullptr;
+        ValidateTranslatedDispatchGroups(1, 1, axis + 1) != nullptr &&
+        WideDispatchSegmentCountX(0u) == 0u &&
+        WideDispatchSegmentCountX(axis) == 1u &&
+        WideDispatchSegmentCountX(axis + 1u) == 2u &&
+        WideDispatchSegmentSizeX(axis + 1u, 1u) == 1u &&
+        WideDispatchSegmentBaseX(1u) == axis &&
+        WideDispatchSegmentCountX(1048576u) == 17u &&
+        WideDispatchSegmentSizeX(1048576u, 16u) == 16u &&
+        WideDispatchSegmentBaseX(16u) == 1048560u &&
+        tilesExact(1u) && tilesExact(axis) && tilesExact(axis + 1u) &&
+        tilesExact(1048576u) && tilesExact(70000u);
 }
 
 bool TestFallbackSamplerReuse()
