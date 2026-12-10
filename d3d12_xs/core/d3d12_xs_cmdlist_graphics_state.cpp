@@ -390,7 +390,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDepthBoundsX(ScarlettCommandList*
 // Report the recording failure through Close and queue validation.
 void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsState258X(ScarlettCommandList* self, UINT value)
 {
-    if (value <= 1) {
+    if (value == 0) {
         if (pc_compat::TraceEnabled()) {
             static std::atomic<uint64_t> s_state258NoopTrace{0};
             if (pc_compat::ShouldSampleHotTrace(s_state258NoopTrace, FAILED(self->recordingStatus))) {

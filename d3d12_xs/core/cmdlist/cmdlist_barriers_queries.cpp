@@ -3846,10 +3846,11 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
         self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
-    if (hasHeapCount && index >= heapCount) {
+    if (hasHeapType && !IsQueryTypeCompatibleWithHeapType(type, heapType)) {
+        self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
-    if (hasHeapType && !IsQueryTypeCompatibleWithHeapType(type, heapType)) {
+    if (hasHeapCount && index >= heapCount) {
         self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
@@ -3913,10 +3914,11 @@ void STDMETHODCALLTYPE VTableEndQueryX(
         self->RecordFailure("EndQueryX", 0xE8, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
-    if (hasHeapCount && index >= heapCount) {
+    if (hasHeapType && !IsQueryTypeCompatibleWithHeapType(type, heapType)) {
+        self->RecordFailure("EndQueryX", 0xE8, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
-    if (hasHeapType && !IsQueryTypeCompatibleWithHeapType(type, heapType)) {
+    if (hasHeapCount && index >= heapCount) {
         self->RecordFailure("EndQueryX", 0xE8, _ReturnAddress(), E_INVALIDARG, rawType, index);
         return;
     }
@@ -3986,12 +3988,18 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
         return;
     }
 
+    if (hasHeapType && !IsQueryTypeCompatibleWithHeapType(type, heapType)) {
+        rejectResolve(E_INVALIDARG);
+        return;
+    }
+
     // Clamp the resolved range to the heap's recorded query count. The
     // destination capacity checks below keep operating on the clamped
     // byte count and still reject the whole remaining batch.
     UINT effectiveNumQueries = numQueries;
     if (hasHeapCount) {
         if (startIndex >= heapCount) {
+            rejectResolve(E_INVALIDARG);
             return;
         }
         effectiveNumQueries = (std::min)(numQueries, heapCount - startIndex);
@@ -4018,11 +4026,6 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
          totalBytes > dstBinding.logicalBytes - alignedDestinationBufferOffset)) {
         // Resolving past the title view must leave its neighboring native projections untouched.
         g_queryPredCounters.resolveSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
-        return;
-    }
-
-    if (hasHeapType && !IsQueryTypeCompatibleWithHeapType(type, heapType)) {
-        rejectResolve(E_INVALIDARG);
         return;
     }
 

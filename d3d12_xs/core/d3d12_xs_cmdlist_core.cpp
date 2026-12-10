@@ -1651,11 +1651,14 @@ constexpr UINT kScarlettResetFlagMinimalState = 1u;
 constexpr UINT kScarlettResetFlagDontSyncOnClear = 2u;
 constexpr UINT kScarlettResetFlagDontSyncOnCopy = 4u;
 constexpr UINT kScarlettResetFlagForceHighPrecisionGuardband = 8u;
+// Flags 1/2/4 only relax reset/sync work, so accepting and ignoring them is a
+// safe superset. Flag 8 requests higher guardband precision, which desktop
+// D3D12 cannot express; it is excluded from the known mask so ResetX fails
+// visibly instead of silently lowering precision.
 constexpr UINT kScarlettResetFlagsKnownMask =
     kScarlettResetFlagMinimalState |
     kScarlettResetFlagDontSyncOnClear |
-    kScarlettResetFlagDontSyncOnCopy |
-    kScarlettResetFlagForceHighPrecisionGuardband;
+    kScarlettResetFlagDontSyncOnCopy;
 
 bool UsesNativeOnlyStandardRecording(const ScarlettCommandList* self) noexcept
 {
@@ -3337,6 +3340,7 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
             std::span<const CommandListTextureStates::AttachmentRange>(keep).first(keepCount));
     }
     self->desktop->ExecuteBundle(nativeBundle.Get());
+    cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*self);
     if (self->desktopGfxCache.cmdList != nullptr) {
         self->desktopGfxCache.InvalidatePso();
         self->desktopGfxCache.InvalidateHeapsAndRoot();
