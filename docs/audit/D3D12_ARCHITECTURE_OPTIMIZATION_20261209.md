@@ -87,28 +87,17 @@
 
 `play_performance_20261211_015652_130` 与 `verify_phaseprof_20261210_003` 共同指明了当前限制菜单与 3D 帧率的**三大头号 CPU/同步瓶颈**（3D 帧耗时 `1,064 ms` 而 GPU 实际仅执行 `241 ms / 22.7%`；局内暂停菜单 `0` 3D 帧仍卡在 `9.51 FPS / 105.1 ms`）：
 
-#### 3.8.1 [P0 头号瓶颈] `HeldQueueHub` CPU 侧扣留代替原生 GPU `ID3D12CommandQueue::Wait`（锁死 `maxLag=0`）
-- **源码证据与行为契约差距**：
-  1. **跨队列 Title Fence 等待被降级为 CPU 挂起**：在 `d3d12_xs/core/queue_state/queue_exec_present.cpp:1400–1461`（`CheckTitleFenceWait`）中，生产者队列在 `SignalImmediate` 时**已经向其原生 `ID3D12CommandQueue` 下发了 `Signal(nativeFence, V)`**；但当消费者队列调用 `Wait(titleFence, V)` 且此时 CPU 读到 `nativeFence->GetCompletedValue() < V`（GPU 仍在执行生产者批次）时，现行代码不是向消费者原生队列直接下发原生 GPU `ID3D12CommandQueue::Wait(nativeFence, V)`，而是返回 `S_FALSE` **把消费者队列后续所有提交与 `Present` 扣留在 CPU `HeldQueueHub` 中**！
-  2. **`WriteFrameMarkerX` / `WriteValueBottomOfPipe` 用 CPU 退役 `publication` Fence 覆盖原生 GPU 生产者 Fence**：`play_performance` 全程执行 `frame_markers = 41,979` 次。在 `d3d12_xs/core/cmdlist/cmdlist_barriers_queries.cpp:1228, 2488` 与 `d3d12_xs/core/queue_state/queue_async_sync.cpp:475–479, 572–583` 中，所有 UMA 标记写入一律置 `needsDeferredPublish = true`，`GpuValueSyncHub::RecordBatchWrites` 用后台 CPU retire 线程回写完成后才触发的 `publication` Fence 覆盖了已提交的原生 GPU `(producerFence, producerFenceValue)`，且 `CheckValueWait`（`:572–579`）在 `publicationStatus != nullptr` 时无条件返回 `Hold`。这迫使每次跨队列/帧尾标记同步都必须经历“GPU 跑完 -> OS 事件唤醒后台 CPU 线程 -> CPU 回写发布 -> 唤醒 `HeldQueueHub` 排空”的完整 CPU-GPU 乒乓往返，直接将 `fences(... maxLag=0)` 锁死为 `0`。
-  3. **全局 `HasAnyHeld()` 过度阻塞与分段缺失**：`PresentX`（`queue_exec_present.cpp:1552`）检查全局 `HasAnyHeld()` 而非当前队列自身的 `heldOpCount` 且被动等待 `WaitForRetained`，同时录制期对受监视同步地址的 `WriteFrameMarkerX` 尚未做段切分（`prefixSplits=0`）。
-- **可执行设计与防死锁硬约束（`CrossQueueWriteSerializer` / `QueueWritebackTimeline` 协同契约）**：
-  - **核心防死锁红线（见 `queue_async_sync.h:94–96, 363–405` 与 `queue_async_sync.cpp:2454–2560`）**：全局 `CrossQueueWriteSerializer` 在每次原生 `ExecuteCommandLists` 提交时建立跨队列写序时间线。**严禁**对“生产者尚未向原生 `ID3D12CommandQueue` 提交 `Signal`（如 wait-before-signal 未来生产者，或生产者队列自身正被 `HeldQueueHub` 挂起）”的等待下发原生 `Queue::Wait`，否则消费者后续提交推进 `CrossQueueWriteSerializer` 写序栅栏后会反向阻塞生产者提交，形成跨队列循环死锁！
-  - **安全充要条件与实现**：
-    1. 在 `d3d12_xs/scarlett_fence.h`（`ScarlettFence`）原子追踪**已实际提交至原生 D3D12 队列或 CPU `Signal` 的最新值**（初始化为创建初值，在 `SignalImmediate` 原生 `queue->Signal` 成功后与 `ScarlettFence::Signal` 成功后更新，若检测到标题非单调回退 `Signal` 则同步回写当前上界）：当消费者队列执行 `Wait(fence, V)` 且当前消费者队列未被挂起时，只要 `V` **已被原生 `Signal` 提交**（因此该原生 `Signal` 必定排在消费者未来任何 `CrossQueueWriteSerializer` 步之前，无循环依赖！），立即调用消费者原生队列 `Wait(nativeFence, V)` 并返回 `S_OK`；仅当 `V` 尚未被原生 `Signal` 时才返回 `S_FALSE` 进入 `HeldQueueHub`（且一旦挂起的生产者排空发出原生 `Signal(V)`，即可立即以原生 `Queue::Wait` 释放消费者队列，无需空等生产者 GPU 执行完毕）。
-    2. 将 `GpuValueSyncHub`（`queue_async_sync.h:106–111`、`queue_async_sync.cpp:474–482, 558–638`）条目拆分为**已提交原生 GPU 生产者进度 `(producerGpuFence, producerGpuFenceValue)`** 与 **CPU 可见写回进度 `(publicationFence, publicationValue, publicationStatus)`**：因为 `RecordBatchWrites` 仅在生产者批次已完成原生队列提交并打上 `producerGpuFence` 后调用，当消费者队列执行 `CheckValueWait` 且待完成槽值已满足 `ValueWaitSatisfiedByValue` 时，直接通过 `outFenceWaits` 向消费者原生队列注入 `Wait(producerGpuFence, producerGpuFenceValue)` 放行 GPU 流水线（严禁在 `publicationStatus != nullptr` 时一刀切返回 `S_FALSE`），同时将该批次的 `publication` 依赖挂载至消费者队列的 `QueueWritebackTimeline` 仅门控消费者后续对 CPU 可见的 `Signal`（`CheckSignalPublication`）与读回发布。
-    3. `PresentX`（`queue_exec_present.cpp:1552`）仅检查当前呈现队列自身是否存在挂起项（而非全局 `HasAnyHeld()`）并主动推进就绪队列排空。
-  - **验收条件**：`test_queue_sync` 及 C01/C06/WAIT-01 全门禁通过（完整保留 wait-before-signal 未来生产者防死锁、非单调 Fence rewind、不可读地址 `ERROR_NOACCESS` 与 CPU `CompletionAddress`/读回可见性语义）；实机暂停菜单 `held` 等待趋近 `0`、菜单帧率突破 10 FPS 瓶颈，3D 场景 `maxLag >= 1` 且 `gpu_busy_pct` 显著提升。
+#### 3.8.1 [P0] 延迟写回与等待关键路径
 
-#### 3.8.2 [P0 热路径瓶颈] 每 `Present` 帧全量 64 分片 Bindless 堆遍历与单次 Dispatch 双重表扫描
-- **源码证据与实测数据**：
-  - `play_performance` 记录 `bindless(scans=9,584, bufSrvs=1,405,314)`、`cpu_mirror_telemetry: bSweep(frm=386, inc=9,198)`（3D 阶段每帧 `27.6–30.7` 次 Bindless 扫描，暂停菜单每帧 `2.66` 次，`verify_phaseprof_003` 中菜单仅 `bindlessUma` 一项即占 **`13.4–14.6 ms/Present`**）。
-  - 在 `d3d12_xs/descriptors/descriptor_mirror_stores.cpp:3619–3653`（`CollectDirectBufferSrvViewsForFrame`）中，每当进入新 `Present` 帧（`prevFrame != frameKey`）即强制 `runFullSweep = true`，加锁遍历 100 万槽描述符堆的全部 **64 个 `viewStripes_` + `uavShadowSlots_` + `rawTwinShadowSlots_`**，在 16K 哈希表中重新去重并反查资源注册表，即便该帧没有任何 Bindless 缓冲区描述符发生改写！
-  - 此外，`d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp:1247–1435` 在单次 Compute Dispatch 的 UserData 解析与 UMA 刷新阶段对同一绑定表重复扫描两次。
-- **可执行设计与验收**：
-  - 在每个描述符堆维护**增量式活跃 Bindless UMA 缓冲区集合**（仅在槽位写入/清除 Buffer SRV/UAV、资源退役或 XMem VA 重映射时增删合并区间并推进堆级变更代次）：若自上一帧以来该集合代次与对应 XMem 写观察代次未变，新 `Present` 帧直接 O(1) 复用已合并区间快照，彻底消除每帧 64 分片全堆空扫；
-  - 合并单次 Dispatch 内 UserData 解析与表级 UMA 刷新的表槽扫描结果；
-  - **验收条件**：`mirror_and_bindless_views` 与 P02 一致性门禁通过，静止暂停菜单 `bindlessUma` 自用耗时下降 `80%+`。
+`CheckTitleFenceWait` 仅在单 GPU 生产者的精确标题值已有提交凭据时，允许消费者等待私有单调退休 marker。同值重复 Signal 保留第一份凭据，较早值、回退、多生产者、共享 fence 和未知未来值仍检查原生完成。实机复核时要分开统计已提交值的快路命中和未来生产者挂起时间。
+
+`WriteFrameMarkerX` / `WriteValueBottomOfPipe` 仍可产生需要 CPU 读回发布的值。现有 `GpuValueSyncHub::CheckValueWait` 对此等待发布完成。只有证明消费者 GPU 依赖可由已提交 marker 满足，且后续 CPU 可见 Signal、读回及错误传播仍受 publication 顺序保护，才能独立推进 GPU 等待。保留不可读地址、future producer、设备移除、非单调 fence 和跨队列有序写回门禁。使用已有 Held Queue 诊断按同场景测量生产者就绪、CPU 发布、队列排空及 Present 的时间差。
+
+#### 3.8.2 [P0] Bindless UMA 活跃视图与 Dispatch 表读取
+
+`CollectDirectBufferSrvViewsForFrame` 用活动位图跳过空分片。活动分片和 shadow 视图仍需枚举，绑定不变时 CPU 也可写同一缓冲区。跨帧复用范围时要首先证明描述符代次、shadow 发布、XMem 重映射和写观察覆盖。保留脏槽溢出时全扫，并用原生 GPU 读回复核无重新绑定的 CPU 更新。
+
+`core/d3d12_xs_cmdlist_binding.cpp` 的用户数据解析与 UMA 刷新仍各自消费绑定表信息。在同次录制、相同内容代次和映射证明下，评估合用已知访问集。性能验收固定菜单和 3D 场景实际工作量，先用阶段计时分离枚举与底层刷新，再以关闭插桩的 Release 对照。
 
 #### 3.8.3 热路径过滤、范围证明与重复门控收敛
 1. **[P0] 按纹理形状猜测离屏烘焙同步**：`d3d12_xs/core/d3d12_xs_cmdlist_translated_gfx.cpp:779–904, 1883–1890, 2434–2439, 4037–4053`（`IsOffscreenTextureBakeDraw` / `FindDepthlessOffscreenBakeRtv`）与 `descriptors/descriptor_pending_commit.cpp:1107–1192, 1269–1359` 依赖 RT 尺寸/格式白名单、16:9/方形比例及表长 `<=64` 启发式决定是否同步刷出延迟纹理；需将必需同步收敛至真实有效读取槽、描述符内容代次与 backing readiness，启发式与时间预算仅控制后台预取。
@@ -120,7 +109,7 @@
 | 优先级 | 开发方向 | 准入与交付 |
 | --- | --- | --- |
 | **P0（视觉与流式正确性）** | 手机离屏 RT 同 VA 别名隔离、室内 HWRT 三角形真实法线/体纹理布局、跨 VA 共享纹理死锁与 `R137` | 详见[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) §1.1–§1.3：单变量 GPU oracle 与实机固定镜头像素验收。 |
-| **P0（解锁菜单与 3D 帧率）** | `HeldQueueHub` 转原生 GPU `Queue::Wait`、增量 Bindless UMA 集合、`Present` A06 维护时间片限额、`UnalignedRawBufferShadowPool` 解除 48 MiB 悬崖 | §3.8.1、§3.8.2、§3.5、§3.4(4)：开启 `PHASE_PROFILE=1` 验证自用耗时下降后，在无插桩 Release 同路线三次 A/B 验收菜单与 3D `P50/P95/P99` 及 `gpu_busy_pct`。 |
+| **P0（解锁菜单与 3D 帧率）** | CPU 延迟写回等待、Bindless UMA 活跃视图刷新、`Present` A06 维护时间片限额、`UnalignedRawBufferShadowPool` 解除 48 MiB 悬崖 | §3.8.1、§3.8.2、§3.5、§3.4(4)：开启 `PHASE_PROFILE=1` 验证自用耗时下降后，在无插桩 Release 同路线三次 A/B 验收菜单与 3D `P50/P95/P99` 及 `gpu_busy_pct`。 |
 | **P0/P1（绑定与租约热路径）** | UI `maxLag=0` 单帧租约保活、Compute 无纹理表摘要快跳、`BoundedRootView` CPU 模板缓存、离屏烘焙/表前缀范围证明 | §3.4(1–3)、§3.8.3：静止菜单每帧新租约分配趋近 `0`，`sumSrcRej` 与 `rootSrvCache miss` 大幅收敛。 |
 | **P1/P2（UMA/HWRT/PSO 收敛）** | `CmdListBindingCache` 原地推进、提交空代次无锁快跳、`RefreshUnwrappedUmaBufferRange`、UAV 自重叠前置剪枝、HWRT Scratch 子分配、`.psolib` 小分片 | §3.3、§3.7、§3.5(2)：全量 Strict 门禁通过，不引入任何生命周期或跨队列退役回归。 |
 

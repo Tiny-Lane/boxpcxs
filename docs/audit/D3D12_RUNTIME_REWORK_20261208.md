@@ -7,14 +7,11 @@
 ### 1.1 手机屏幕/离屏 UI 内容无法渲染（P0）
 - **实机现象与遥测证据**：`play_performance_20261211_015652_130`（`577.78s`，`rec_fail=0, close_fail=0, gfxSkip=0, rtv_mismatch=0`）反馈游戏内手机屏幕内容无法正常显示；`alias_pool_telemetry` 记录 `pl=367(rt=178, nrt=189)`、**`vaRej=31`、`late=3/2`、`fb=33/35.7MB`**，且 `translated_3d_diag` 记录 **`aliasTwinCreated=0, aliasTwinCopied=0`**。
 - **源码证据与行为契约缺口**：
-  1. **同 VA 放置离屏 RenderTarget 与采样纹理被物理隔离及过早物化（直接命中 `vaRej=31, fb=33/35.7MB, aliasTwinCreated=0`）**：
-     - **物理堆剔除**：在 Scarlett `0x2404` GPU 专属别名池（`d3d12_xs/memory/scarlett_memory_domains.cpp:799–809`，零 CPU 上传，只读纹理像素完全来自同址 GPU 写入目标）中，标题常在同一 `titleVa` 同时放置离屏 `ALLOW_RENDER_TARGET` 资源与采样用 `Flags == NONE` 纹理。`d3d12_xs/memory/scarlett_alias_pool_heap.h:1368–1373, 1548–1580` 对页对齐 VA 重叠候选仅保留单个 `bestIdx` 放入共享 `ID3D12Heap`，其余全部标为 `sameVaConflict`（`vaRej=31`）剔除，并在 `d3d12_xs/core/d3d12_xs_device_resources.cpp:2360–2362`（`RecordStandaloneFallback`）回退为物理隔离的独立 `CreateCommittedResource`（`fb=33/35.7MB`）。
-     - **过早物化阻断延迟重定向**：当标题先对未物化的同址只读别名纹理 `sr`（`sr->IsAliasedPoolCandidate() == true`，见 `d3d12_xs/scarlett_resource_proxy.h:792`）调用 `CreateShaderResourceView`、后创建同址 `RenderTarget` 时，`d3d12_xs/descriptors/descriptor_writes.cpp:248–266` 的 `shouldDefer` 未包含 `sr->IsAliasedPoolCandidate()`，导致 `sr` 在同址 `RenderTarget` 尚未登记前就被立即物化为空白独立 `CommittedResource` 并固化为静态 `NativeView`，后续绘制永远不再走 `MaterializeCpuMirrorTokenIntoSlot`（`descriptor_materialization.cpp:2411`）的 `ResolvePlacedGpuAliasTargetForSrv` 重定向。
-     - **跨格式别名 Twin 门控遗漏**：对比 `d3d12_xs/srv_backing/srv_backing_decode.cpp:5305–5320`（允许 `NeedsCrossFormatGpuAliasTwin` 命中同址 GPU 目标），`descriptor_writes.cpp:170–176`（`ResolvePlacedGpuAliasTargetForSrv`）遗漏了 `srv_backing::NeedsCrossFormatGpuAliasTwin(target.desc.Format, desiredFmt, target.scarlettDesc.Format, target.desc.SampleDesc.Count, /*isGpuWrittenTarget=*/true)` 分支，导致跨格式同址放置 SRV 在进入 `ReconcileDesktopSrvDesc(..., /*allowCrossFormatSrvBacking=*/true)` 前就被直接拒绝（解释了实机 `aliasTwinCreated=0`）。此外 `descriptor_materialization.cpp:2440–2487` 的 `resolvedRedirectSrvState == 2` 快路径在目标指针与格式未变时跳过子资源驻留复核。
+  1. **同 VA 离屏 RT 与采样纹理的实机验收**：镜像 SRV 在绑定时解析当前 RT，跨格式路径仍需校验原生布局并复用 GPU twin。独立 `placed-alias-late-rt-srv` 在 RTX 4070 覆盖同格式、跨格式、非零 mip 与 writer 换代。手机实机仍需确认该绘制是否经过镜像表、原生直绑堆或其他入口，并读回绑定纹理及屏幕。物理池拒绝重叠放置只说明使用了独立 backing，不能单凭池计数判断画面根因。
   2. **`R137` 动态根常量索引描述符视图默认关闭与指令覆盖缺口**：UI 图集、手机界面贴图阵列与部件材质广泛使用 `s_load_dwordx4/x8` 动态偏移加载 `T#`/`V#` 描述符。当前 `d3d12_xs/scarlett_translated_shader_cache.h:204–212` 中 `GraphicsRootIndexedViewsEnabled()` 默认返回 `false`（除非显式设置 `PC_COMPAT_D3D12_GRAPHICS_ROOT_INDEXED_VIEWS=1`），Compute 阶段的 `rootIndexedViews` 尚未接线；`tools/shader_cache_transcoder/crates/victory-shader/src/resource.rs:609–643`（`root_indexed_view`）仅匹配 `s_lshl_b32`，漏掉了 `resource_address.rs:114–118` 折叠生成的融合指令 `s_lshl1_add_u32..s_lshl4_add_u32`、`s_and_b32` 打包子索引掩码与 `s_mul_i32`；同时 `d3d12_xs/translated/translated_root_indexed_views.h:230–260` 在根常量位未写（`ConstantUnbound`）或越界（`TargetOutOfRange`）时直接中止整份动态计划，而非按硬件语义取确定性 `0` / 绑定同维度空描述符。
   3. **3D 透视/倾斜 `RECTLIST` 零容差 `W` 相等门控与 GS 签名链接边界**：`d3d12_xs/translated/translated_rectlist.cpp:1175–1213` 要求三顶点 `w0 == w1 == w2`（`FCMP_OEQ` 零浮点容差）且屏幕轴对齐，若手持 3D 手机或倾斜 UI 组件对带透视/旋转矩形使用 `RECTLIST`，第 4 顶点合成失效退化为单三角；此外 `:254–296`（`NormalizeRowInterpolationModes` / `SignatureInterpolationMode`）将含 `int` 或 `nointerpolation` 标量的整行 4 分量统一改成 `constant`，若 VS `OSG1` 同行存在 `Linear` 浮点分量可导致 VS-GS 签名链接不匹配（GS `ISG1` 应保持与 VS `OSG1` 一致，仅在 `OSG1` 覆写）。
 - **可执行设计与关闭条件**：
-  - 在 `descriptor_writes.cpp:258–266` 将未物化的 `sr->IsAliasedPoolCandidate()` 纳入 `shouldDefer`（统一走 `RecordLazyShaderResourceView` 延迟到绑定时重定向），在 `descriptor_writes.cpp:170–176`（`ResolvePlacedGpuAliasTargetForSrv`）对齐 `srv_backing_decode.cpp:5310–5316` 补齐 `NeedsCrossFormatGpuAliasTwin` 准入，并在 `ScarlettAliasPoolHeap` / `d3d12_xs_device_resources.cpp` 复核同 VA 兼容资源共享堆偏移放置；
+  - 固定手机镜头并对齐同一次 Draw 的有效 SRV、RT 写入、资源与映射代次及像素读回。重叠物理放置需要独立证明 D3D12 alias barrier 和双视图生命周期。
   - 补齐 `victory-shader` 对 `s_lshl1..4_add_u32` / 掩码索引的识别、未写根字零值/越界空描述符回退及 Compute 接线，经 GPU 回归验证后默认开启 `R137`；
   - 为 `RECTLIST` 补齐 GS `ISG1 == VS OSG1` 签名保持与实机手机镜头顶点/RT 探针核验；新增“先对 `0x2404` 别名池 `Flags=NONE` 纹理创建同格式/跨格式 SRV、后在同 `titleVa` 创建并渲染 `ALLOW_RENDER_TARGET`、最终绘制采样读回像素”的独立 GPU 单测，并以实机掏出手机正常渲染屏幕 UI、零 Debug Layer 错误且 `rec_fail=0` 关闭。
 
@@ -34,7 +31,7 @@
   - 独立单测断言斜射盒体房间 BLAS 的提升后 `(p1-p0)x(p2-p0)` 等于真实墙面法线且 `GetResourceAllocationInfo == ComputeExactAliasPoolXboxSpanBytes`；固定存档同镜头重拍会见室与书架帧，红绿亮点与间接光粗噪点消失。
 
 ### 1.3 墙壁贴图流式滞后与角色脸颈材质串用（P0）
-- **实机现象与遥测证据**：`play_performance_20261211_015652_130` 反馈墙壁高清贴图加载迟缓及角色脸颈贴图串用；遥测记录 `uma_material_telemetry: asyncDetileSubmitted=81,244, asyncDetileCompleted=81,244, mipUpgradesOk=21,526, texStore(live=42,546/51,144, shr=8,598), invalidations=50,668`（后台解铺队列零积压，但跨 VA 内容共享纹理达 **`8,598` 张**）。除 3D 帧率 ~1 FPS（见架构报告 §3.8）将引擎帧驱动流式状态机拉慢 30–60 倍及 `XCRDAPI` I/O 串行（见系统审计 §2.3）外，D3D12 纹理一致性层存在两处直接阻断流式贴图更新的正确性缺陷：
+- **实机现象与遥测证据**：`play_performance_20261211_015652_130` 反馈墙壁高清贴图加载迟缓及角色脸颈贴图串用；遥测记录 `uma_material_telemetry: asyncDetileSubmitted=81,244, asyncDetileCompleted=81,244, mipUpgradesOk=21,526, texStore(live=42,546/51,144, shr=8,598), invalidations=50,668`（后台解铺队列零积压，但跨 VA 内容共享纹理达 **`8,598` 张**）。帧率、归档 I/O 与纹理一致性分别取证。以下源码路径可阻断纹理更新，仍须同实际流式请求和绑定视图关联。
 - **源码证据与行为契约缺口**：
   1. **【P0 主根因】全 Mip 跨 VA 内容共享纹理的“绘制期—后台复查”双向跳过死锁**：
      - `d3d12_xs/srv_backing/srv_backing_uma_texture.cpp:200`（`MakeTextureContentKey`）在 `allocatedBaseMip == 0` 时将 `titleAddr` 置 `0`，使初始字节相同的两个不同流式槽位 `VA_A`、`VA_B`（如通用低频占位墙壁或模板角色脸/颈槽位）共用同一个 `ID3D12Resource*`（`IsResourceShared == true`）；但 `UmaTextureCoherencyCache` 与 `UmaStreamingRecheckRegistry` 均按 `ID3D12Resource*` 1:1 建键，在 `:1296–1311` 命中共享复用时仅保留首个 `VA_A`，从未登记 `VA_B`。
@@ -48,6 +45,13 @@
 
 ### 1.4 曝光探针与多平面输出边界（P2）
 - **源码证据与残余范围**：`play_performance_20261211_015652_130` 中 `present_planes_telemetry` 全程 `twoPlane=6,834, compose2=6,834, dxgiAccepted3d=369, hdrOverlay=0` 正常合成。残余项为：1) Gbuffer/曝光诊断探针对 `<320x180` 或非单层目标的过滤属纯诊断合同，核对不改变真实渲染；2) P13 编码域预乘 alpha 在 HDR10 PQ 输出下对 `overlay.a == 0` 像素（`d3d12_xs/core/queue_state/scarlett_present_impl.cpp:1350–1361` `PSCompose2Plane`）未像 `PSBlendHdr10Overlay` 那样短路直通原场景值，以及 P11 物理 HDR 跨屏切换时的白电平需在实际 HDR 显示器上验证。
+
+
+### 1.5 运行中设备挂起（P0）
+
+- `verify_audit_current_performance_20261211/retry_fsr` 运行 533.422 秒后退出。系统先记录两次 NVIDIA 153。首个进程内错误是 Direct Queue `Signal` 返回 `DXGI_ERROR_DEVICE_REMOVED`，设备原因为 `DXGI_ERROR_DEVICE_HUNG`，标题随后在 RVA `0x2474606` 触发 `INT3`。本轮 DRED 及同步诊断处于关闭状态，提交环只能定位末批队列和列表。失败侧车的 `Signal token` 是标题 fence 值，不能与提交环的帧令牌配对。
+- 三次历史同类故障的 DRED 都停在 Direct 列表第 2/468 个 `ExecuteIndirect`。其中 `indoor-fixed` 与 `streaming-recheck-resume` 的同步环按原生列表及录制代次对齐，均为 `CS_BatchCullPreSkinnedMeshlets_Prev_b589f3cd_Wrapped` 的单条 Compute Dispatch，转换记录 12 字节、无计数缓冲、scratch 偏移 12。PageFault VA 为零。本轮仍需以有效 DRED 对齐，历史轨迹未记录实际三个组数。
+- 在独立同配置诊断运行启用现有 DRED 和同步环。按该 PSO 核对原始与转换后的三个组数、参数源与前序 UAV 写入物理区间、Native 列表代次及屏障。用同地址数据与工作量裁决失效、越界或顺序缺口，保留原 TDR 配置及实际 Draw/Dispatch 次数。
 
 ## 2. 描述符、纹理与物理资源合同残余
 
