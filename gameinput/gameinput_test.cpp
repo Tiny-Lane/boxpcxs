@@ -587,6 +587,274 @@ void TestVirtualReadingCallbacks() {
     SetMenuPrewarmHoldHookForTest(nullptr);
 }
 
+class MockNativeInput final : public IGameInput {
+public:
+    static constexpr GameInputCallbackToken kReadingToken = 1u;
+    static constexpr GameInputCallbackToken kDeviceToken = 2u;
+    bool failRegistration = false;
+    std::atomic<bool> failUnregister{false};
+    std::atomic<bool> readingStopped{false};
+    std::atomic<unsigned> readingUnregisters{0};
+    std::atomic<GameInputCallbackToken> lastStopped{0};
+    GameInputReadingCallback readingCallback = nullptr;
+    void* readingContext = nullptr;
+    IGameInputDevice* physicalDevice = nullptr;
+    HANDLE callbackReturned = nullptr;
+    HANDLE providerReleased = nullptr;
+    std::atomic<DWORD> emitterThread{0};
+    std::atomic<bool> selfDrained{false};
+
+    void EmitReading(IGameInputReading* reading) {
+        if (readingCallback && !readingStopped.load()) {
+            emitterThread.store(GetCurrentThreadId());
+            readingCallback(kReadingToken, readingContext, reading, false);
+            emitterThread.store(0);
+            if (callbackReturned) SetEvent(callbackReturned);
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2u; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        if (providerReleased) SetEvent(providerReleased);
+        return 1u;
+    }
+    uint64_t STDMETHODCALLTYPE GetCurrentTimestamp() override { return clock_.fetch_add(100u); }
+    HRESULT STDMETHODCALLTYPE GetCurrentReading(GameInputKind, IGameInputDevice*, IGameInputReading**) override {
+        return GAMEINPUT_E_READING_NOT_FOUND;
+    }
+    HRESULT STDMETHODCALLTYPE GetNextReading(IGameInputReading*, GameInputKind, IGameInputDevice*, IGameInputReading**) override {
+        return GAMEINPUT_E_READING_NOT_FOUND;
+    }
+    HRESULT STDMETHODCALLTYPE GetPreviousReading(IGameInputReading*, GameInputKind, IGameInputDevice*, IGameInputReading**) override {
+        return GAMEINPUT_E_READING_NOT_FOUND;
+    }
+    HRESULT STDMETHODCALLTYPE GetTemporalReading(uint64_t, IGameInputDevice*, IGameInputReading**) override {
+        return GAMEINPUT_E_READING_NOT_FOUND;
+    }
+    HRESULT STDMETHODCALLTYPE RegisterReadingCallback(IGameInputDevice* device, GameInputKind, float, void* context,
+        GameInputReadingCallback callback, GameInputCallbackToken* token) override {
+        EXPECT_TRUE(device == nullptr || device == physicalDevice);
+        if (failRegistration) return E_FAIL;
+        readingCallback = callback;
+        readingContext = context;
+        *token = kReadingToken;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE RegisterDeviceCallback(IGameInputDevice*, GameInputKind, GameInputDeviceStatus,
+        GameInputEnumerationKind enumeration, void* context, GameInputDeviceCallback callback,
+        GameInputCallbackToken* token) override {
+        if (enumeration == GameInputBlockingEnumeration) {
+            // Deliberately write the token after the synchronous notification.
+            callback(kDeviceToken, context, physicalDevice, GetCurrentTimestamp(),
+                GameInputDeviceConnected, GameInputDeviceStatus{});
+        }
+        *token = kDeviceToken;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE RegisterGuideButtonCallback(IGameInputDevice*, void*, GameInputGuideButtonCallback, GameInputCallbackToken*) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE RegisterKeyboardLayoutCallback(IGameInputDevice*, void*, GameInputKeyboardLayoutCallback,
+        GameInputCallbackToken*) override { return E_NOTIMPL; }
+    void STDMETHODCALLTYPE StopCallback(GameInputCallbackToken token) override {
+        lastStopped.store(token);
+        if (token == kReadingToken) readingStopped.store(true);
+    }
+    bool STDMETHODCALLTYPE UnregisterCallback(GameInputCallbackToken token, uint64_t) override {
+        if (token == kDeviceToken) return true;
+        if (token != kReadingToken) return false;
+        ++readingUnregisters;
+        if (failUnregister.exchange(false)) return false;
+        if (callbackReturned) {
+            if (emitterThread.load() == GetCurrentThreadId()) {
+                selfDrained.store(true);
+                return false;
+            }
+            if (WaitForSingleObject(callbackReturned, 2000) != WAIT_OBJECT_0) return false;
+        }
+        readingCallback = nullptr;
+        readingContext = nullptr;
+        return true;
+    }
+    HRESULT STDMETHODCALLTYPE CreateDispatcher(IGameInputDispatcher**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateAggregateDevice(GameInputKind, IGameInputDevice**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE FindDeviceFromId(APP_LOCAL_DEVICE_ID const*, IGameInputDevice**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE FindDeviceFromObject(IUnknown*, IGameInputDevice**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE FindDeviceFromPlatformHandle(HANDLE, IGameInputDevice**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE FindDeviceFromPlatformString(LPCWSTR, IGameInputDevice**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnableOemDeviceSupport(uint16_t, uint16_t, uint8_t, uint8_t) override { return E_NOTIMPL; }
+    void STDMETHODCALLTYPE SetFocusPolicy(GameInputFocusPolicy) override {}
+
+private:
+    std::atomic<uint64_t> clock_{1000u};
+};
+
+struct MergedReadingNotifications {
+    IGameInput* input = nullptr;
+    HANDLE nativeArrived = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE virtualArrived = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE allowVirtualReturn = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    unsigned calls = 0;
+    std::array<IGameInputDevice*, 2> devices{};
+    std::array<GameInputCallbackToken, 2> tokens{};
+    std::array<uint64_t, 2> timestamps{};
+    bool selfUnregistered = true;
+
+    ~MergedReadingNotifications() {
+        for (auto* device : devices) if (device) device->Release();
+        for (auto event : {nativeArrived, virtualArrived, allowVirtualReturn}) if (event) CloseHandle(event);
+    }
+};
+
+void CALLBACK OnMergedReading(GameInputCallbackToken token, void* context, IGameInputReading* reading, bool) {
+    auto& notice = *static_cast<MergedReadingNotifications*>(context);
+    const unsigned index = notice.calls++;
+    if (index >= notice.devices.size()) return;
+    reading->GetDevice(&notice.devices[index]);
+    notice.tokens[index] = token;
+    notice.timestamps[index] = reading->GetTimestamp();
+    if (index == 0u) {
+        SetEvent(notice.nativeArrived);
+    } else {
+        notice.input->StopCallback(GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE);
+        notice.selfUnregistered = notice.input->UnregisterCallback(GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE, 0u);
+        SetEvent(notice.virtualArrived);
+        WaitForSingleObject(notice.allowVirtualReturn, 3000);
+    }
+}
+
+void TestMixedReadingCallbacks() {
+    using namespace pc_compat_gameinput;
+    MockNativeInput native;
+    MergedReadingNotifications merged;
+    ReadingNotification explicitVirtual;
+    ReadingNotification failed;
+    if (!merged.nativeArrived || !merged.virtualArrived || !merged.allowVirtualReturn ||
+        !explicitVirtual.arrived || !failed.arrived) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    const auto release = [](auto* value) { value->Release(); };
+    const std::unique_ptr<IGameInput, decltype(release)> input(new GameInputProxy(&native), release);
+    merged.input = input.get();
+    IGameInputReading* seed = nullptr;
+    EXPECT_EQ(input->GetCurrentReading(GameInputKindGamepad, nullptr, &seed), S_OK);
+    if (!seed) return;
+    IGameInputDevice* virtualDevice = nullptr;
+    seed->GetDevice(&virtualDevice);
+    seed->Release();
+    const std::unique_ptr<IGameInputDevice, decltype(release)> ownedVirtual(virtualDevice, release);
+    const std::unique_ptr<VirtualGamepadDevice, decltype(release)> physical(new VirtualGamepadDevice(), release);
+    native.physicalDevice = physical.get();
+
+    GameInputCallbackToken explicitToken = 0u;
+    EXPECT_EQ(input->RegisterReadingCallback(virtualDevice, GameInputKindGamepad, 0.0f,
+        &explicitVirtual, OnVirtualReading, &explicitToken), S_OK);
+    EXPECT_EQ(explicitToken, MockNativeInput::kReadingToken);
+    native.failRegistration = true;
+    GameInputCallbackToken rejectedToken = 99u;
+    EXPECT_EQ(input->RegisterReadingCallback(nullptr, GameInputKindGamepad, 0.0f,
+        &failed, OnVirtualReading, &rejectedToken), E_FAIL);
+    EXPECT_EQ(rejectedToken, GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE);
+    native.failRegistration = false;
+    GameInputCallbackToken mergedToken = 0u;
+    EXPECT_EQ(input->RegisterReadingCallback(nullptr, GameInputKindGamepad, 0.0f,
+        &merged, OnMergedReading, &mergedToken), S_OK);
+    EXPECT_TRUE(mergedToken != explicitToken && mergedToken != GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE);
+
+    struct DeviceNotification {
+        IGameInput* input;
+        GameInputCallbackToken token = 0;
+        unsigned called = 0;
+        bool selfUnregistered = true;
+    } deviceNotice{input.get()};
+    const auto deviceCallback = +[](GameInputCallbackToken token, void* context, IGameInputDevice*, uint64_t,
+        GameInputDeviceStatus, GameInputDeviceStatus) {
+        auto& notice = *static_cast<DeviceNotification*>(context);
+        notice.token = token;
+        ++notice.called;
+        notice.input->StopCallback(GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE);
+        notice.selfUnregistered = notice.input->UnregisterCallback(GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE, 0u);
+    };
+    GameInputCallbackToken deviceToken = 0u;
+    EXPECT_EQ(input->RegisterDeviceCallback(nullptr, GameInputKindGamepad, GameInputDeviceConnected,
+        GameInputBlockingEnumeration, &deviceNotice, deviceCallback, &deviceToken), S_OK);
+    EXPECT_TRUE(deviceToken != MockNativeInput::kDeviceToken && deviceToken == deviceNotice.token);
+    EXPECT_EQ(deviceNotice.called, 1u);
+    EXPECT_TRUE(!deviceNotice.selfUnregistered);
+    EXPECT_EQ(native.lastStopped.load(), MockNativeInput::kDeviceToken);
+    EXPECT_TRUE(input->UnregisterCallback(deviceToken, 0u));
+
+    auto* reading = new VirtualGamepadReading(physical.get(), 1u, native.GetCurrentTimestamp(), {});
+    native.EmitReading(reading);
+    reading->Release();
+    EXPECT_EQ(WaitForSingleObject(merged.nativeArrived, 2000), WAIT_OBJECT_0);
+    SetMenuPrewarmHoldHookForTest(&MockMenuHoldHook);
+    g_mockMenuHoldActive.store(true, std::memory_order_release);
+    EXPECT_EQ(WaitForSingleObject(explicitVirtual.arrived, 2000), WAIT_OBJECT_0);
+    EXPECT_EQ(WaitForSingleObject(merged.virtualArrived, 2000), WAIT_OBJECT_0);
+    EXPECT_EQ(native.lastStopped.load(), MockNativeInput::kReadingToken);
+    EXPECT_TRUE(!merged.selfUnregistered);
+
+    native.failUnregister.store(true);
+    EXPECT_TRUE(!input->UnregisterCallback(mergedToken, 0u));
+    EXPECT_TRUE(!input->UnregisterCallback(mergedToken, 0u));
+    SetEvent(merged.allowVirtualReturn);
+    EXPECT_TRUE(input->UnregisterCallback(mergedToken, 2000000u));
+    EXPECT_EQ(native.readingUnregisters.load(), 2u);
+    EXPECT_TRUE(input->UnregisterCallback(explicitToken, UINT64_MAX));
+    EXPECT_EQ(merged.calls, 2u);
+    EXPECT_EQ(failed.calls.load(), 0u);
+    EXPECT_EQ(merged.tokens[0], mergedToken);
+    EXPECT_EQ(merged.tokens[1], mergedToken);
+    EXPECT_EQ(merged.devices[0], physical.get());
+    EXPECT_EQ(merged.devices[1], virtualDevice);
+    EXPECT_TRUE(merged.timestamps[0] <= merged.timestamps[1]);
+    g_mockMenuHoldActive.store(false, std::memory_order_release);
+    SetMenuPrewarmHoldHookForTest(nullptr);
+}
+
+void CALLBACK ReleaseInputFromNativeReading(GameInputCallbackToken, void* context, IGameInputReading*, bool) {
+    static_cast<IGameInput*>(context)->Release();
+}
+
+void TestFinalReleaseFromNativeReading() {
+    using namespace pc_compat_gameinput;
+    MockNativeInput native;
+    const auto close = [](void* value) { CloseHandle(value); };
+    const std::unique_ptr<void, decltype(close)> returned(CreateEventW(nullptr, TRUE, FALSE, nullptr), close);
+    const std::unique_ptr<void, decltype(close)> released(CreateEventW(nullptr, TRUE, FALSE, nullptr), close);
+    if (!returned || !released) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    native.callbackReturned = returned.get();
+    native.providerReleased = released.get();
+    const auto release = [](auto* value) { value->Release(); };
+    const std::unique_ptr<VirtualGamepadDevice, decltype(release)> physical(new VirtualGamepadDevice(), release);
+    native.physicalDevice = physical.get();
+    const std::unique_ptr<IGameInputReading, decltype(release)> reading(
+        new VirtualGamepadReading(physical.get(), 1u, native.GetCurrentTimestamp(), {}), release);
+    const auto liveBefore = g_liveComObjects.load();
+    auto* input = new GameInputProxy(&native);
+    const HRESULT hr = input->RegisterReadingCallback(physical.get(), GameInputKindGamepad, 0.0f,
+        input, ReleaseInputFromNativeReading, nullptr);
+    EXPECT_EQ(hr, S_OK);
+    if (FAILED(hr)) {
+        SetEvent(returned.get());
+        input->Release();
+        return;
+    }
+    native.EmitReading(reading.get());
+    EXPECT_EQ(WaitForSingleObject(released.get(), 3000), WAIT_OBJECT_0);
+    EXPECT_TRUE(!native.selfDrained.load());
+    EXPECT_EQ(native.readingUnregisters.load(), 1u);
+    const auto deadline = GetTickCount64() + 3000u;
+    while (g_liveComObjects.load() > liveBefore && GetTickCount64() < deadline) Sleep(1);
+    EXPECT_TRUE(g_liveComObjects.load() <= liveBefore);
+}
+
 } // namespace
 
 int main() {
@@ -605,7 +873,7 @@ int main() {
     TestLiveCommandParsing();
     TestLiveInputController(tempDir);
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_DISABLE", nullptr);
-    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY", L"1");
+    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_SCRIPT", L"0:A:60000");
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_XINPUT", L"0");
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_KB", L"0");
@@ -616,6 +884,8 @@ int main() {
     TestXInputDisconnectBackoff();
     TestCurrentReadingCacheAndHoldTransition();
     TestVirtualReadingCallbacks();
+    TestMixedReadingCallbacks();
+    TestFinalReleaseFromNativeReading();
 
     if (g_failures == 0) {
         std::printf("[PASS] gameinput_test: all assertions passed.\n");

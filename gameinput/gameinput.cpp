@@ -1290,6 +1290,22 @@ public:
             WaitForThreadpoolTimerCallbacks(readingTimer_, TRUE);
             CloseThreadpoolTimer(readingTimer_);
         }
+        for (const auto& callback : callbacks_) {
+            {
+                std::lock_guard lock(callback->ownerMutex);
+                callback->owner = nullptr;
+            }
+            if (callback->nativeToken != GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE) {
+                real_->StopCallback(callback->nativeToken);
+                if (!real_->UnregisterCallback(callback->nativeToken, UINT64_MAX)) {
+                    // Keep an inert context readable if a provider cannot drain its callback.
+                    callback->pending.clear();
+                    callback->undrained = callback;
+                }
+            }
+        }
+        callbacks_.clear();
+        if (releaseWork_) CloseThreadpoolWork(releaseWork_);
         if (liveController_) liveController_->Stop();
         if (currentReading_) currentReading_->Release();
         if (virtualDev_) virtualDev_->Release();
@@ -1442,12 +1458,21 @@ public:
 
     HRESULT STDMETHODCALLTYPE RegisterReadingCallback(IGameInputDevice* dev, GameInputKind kind, float thresh, void* ctx, GameInputReadingCallback cb, GameInputCallbackToken* tok) override {
         auto* native = NativeInput();
-        if (!native) return RegisterVirtualReadingCallback(dev, kind, thresh, ctx, cb, tok);
-        if (dev && dev == virtualDev_) {
-            if (tok) *tok = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
-            return E_NOTIMPL;
-        }
-        return native->RegisterReadingCallback(dev, kind, thresh, ctx, cb, tok);
+        if (native && !virtualDev_) return native->RegisterReadingCallback(dev, kind, thresh, ctx, cb, tok);
+        if (tok) *tok = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
+        if (!cb || !std::isfinite(thresh) || thresh < 0.0f) return E_INVALIDARG;
+        const bool useNative = native && (!dev || dev != virtualDev_);
+        if (!useNative && (!virtualDev_ || (dev && dev != virtualDev_))) return GAMEINPUT_E_DEVICE_NOT_FOUND;
+        const bool useVirtual = virtualDev_ && (!dev || dev == virtualDev_) && (kind & GameInputKindGamepad) != 0;
+        std::shared_ptr<CallbackRegistration> registration;
+        HRESULT hr = NewCallback(useNative, useVirtual, registration);
+        if (FAILED(hr)) return hr;
+        registration->reading = cb;
+        registration->context = ctx;
+        registration->threshold = thresh;
+        return CompleteRegistration(registration, tok, useNative, [&](GameInputCallbackToken* token) {
+            return native->RegisterReadingCallback(dev, kind, thresh, registration.get(), &OnNativeReading, token);
+        });
     }
 
     HRESULT STDMETHODCALLTYPE RegisterDeviceCallback(
@@ -1455,25 +1480,34 @@ public:
         GameInputEnumerationKind enumKind, void* ctx, GameInputDeviceCallback cb,
         GameInputCallbackToken* tok) override {
         auto* native = NativeInput();
-        if (!native) return RegisterVirtualDeviceCallback(dev, kind, filter, enumKind, ctx, cb, tok);
-        // A virtual device is not a valid host GameInput device pointer.
-        if (virtualDev_ && dev == virtualDev_) {
-            if (tok) *tok = 0;
-            return E_NOTIMPL;
-        }
-        GameInputCallbackToken token = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
-        const HRESULT hr = native->RegisterDeviceCallback(dev, kind, filter, enumKind, ctx, cb, &token);
-        if (tok) *tok = token;
+        if (native && !virtualDev_) return native->RegisterDeviceCallback(dev, kind, filter, enumKind, ctx, cb, tok);
+        if (tok) *tok = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
+        if (!cb || enumKind < GameInputNoEnumeration || enumKind > GameInputBlockingEnumeration) return E_INVALIDARG;
+        const bool useNative = native && (!dev || dev != virtualDev_);
+        const bool useVirtual = virtualDev_ && (!dev || dev == virtualDev_);
+        if (!useNative && !useVirtual) return GAMEINPUT_E_DEVICE_NOT_FOUND;
+        std::shared_ptr<CallbackRegistration> registration;
+        HRESULT hr = NewCallback(useNative, false, registration);
         if (FAILED(hr)) return hr;
-        if (virtualDev_ && cb && token != GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE && !dev &&
-            (kind & GameInputKindGamepad) != 0 &&
-            (filter & GameInputDeviceConnected) != 0 &&
-            enumKind != GameInputNoEnumeration) {
-            cb(token, ctx, virtualDev_, NextTimestamp(),
-               static_cast<GameInputDeviceStatus>(GameInputDeviceConnected | GameInputDeviceInputEnabled),
-               GameInputDeviceNoStatus);
-            pc_compat::Trace("[pc_compat][gameinput] notified virtual gamepad connected");
+        registration->device = cb;
+        registration->context = ctx;
+        const ProxyCallbackReference keepAlive(this);
+        hr = CompleteRegistration(registration, tok, useNative, [&](GameInputCallbackToken* token) {
+            return native->RegisterDeviceCallback(dev, kind, filter, enumKind, registration.get(), &OnNativeDevice, token);
+        });
+        if (FAILED(hr) || !useVirtual || enumKind == GameInputNoEnumeration || (kind & GameInputKindGamepad) == 0) return hr;
+        const auto status = virtualDev_->GetDeviceStatus();
+        if ((status & filter) == 0) return hr;
+        {
+            std::lock_guard lock(callbacksMutex_);
+            if (registration->stopped) return hr;
+            registration->invokingThread = GetCurrentThreadId();
         }
+        {
+            LocalCallbackScope call(this, registration->token);
+            cb(registration->token, ctx, virtualDev_, NextTimestamp(), status, GameInputDeviceNoStatus);
+        }
+        FinishLocalInvocation(*registration);
         return hr;
     }
 
@@ -1491,32 +1525,73 @@ public:
             if (tok) *tok = 0;
             return E_NOTIMPL;
         }
-        return native->RegisterKeyboardLayoutCallback(dev, ctx, cb, tok);
+        if (!virtualDev_) return native->RegisterKeyboardLayoutCallback(dev, ctx, cb, tok);
+        if (tok) *tok = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
+        if (!cb) return E_INVALIDARG;
+        std::shared_ptr<CallbackRegistration> registration;
+        const HRESULT hr = NewCallback(true, false, registration);
+        if (FAILED(hr)) return hr;
+        registration->keyboard = cb;
+        registration->context = ctx;
+        return CompleteRegistration(registration, tok, true, [&](GameInputCallbackToken* token) {
+            return native->RegisterKeyboardLayoutCallback(dev, registration.get(), &OnNativeKeyboard, token);
+        });
     }
 
     void STDMETHODCALLTYPE StopCallback(GameInputCallbackToken tok) override {
-        if (auto* native = NativeInput()) {
+        auto* native = NativeInput();
+        if (native && !virtualDev_) {
             native->StopCallback(tok);
             return;
         }
-        const auto token = ResolveLocalCallbackToken(tok);
-        std::lock_guard lock(callbacksMutex_);
-        if (const auto it = FindReadingCallbackLocked(token); it != readingCallbacks_.end()) {
-            it->stopped = true;
-        }
-        // Virtual device enumeration has only its initial notification.
+        std::vector<PendingNativeReading> discarded;
+        std::unique_lock lock(callbacksMutex_);
+        const auto it = FindCallbackLocked(ResolveLocalCallbackToken(tok));
+        if (it == callbacks_.end()) return;
+        const auto registration = *it;
+        registration->stopped = true;
+        registration->pending.swap(discarded);
+        StopNativeLocked(lock, *registration);
     }
     bool STDMETHODCALLTYPE UnregisterCallback(GameInputCallbackToken tok, uint64_t timeoutUs) override {
-        if (auto* native = NativeInput()) return native->UnregisterCallback(tok, timeoutUs);
+        auto* native = NativeInput();
+        if (native && !virtualDev_) return native->UnregisterCallback(tok, timeoutUs);
         const auto token = ResolveLocalCallbackToken(tok);
+        if (LocalCallbackScope::Invoking(this, token)) return false;
+        using namespace std::chrono;
+        const auto now = steady_clock::now();
+        const auto maxUs = duration_cast<microseconds>(steady_clock::time_point::max() - now);
+        const auto deadline = now + microseconds((std::min)(timeoutUs, static_cast<uint64_t>(maxUs.count())));
         std::unique_lock lock(callbacksMutex_);
-        if (const auto it = FindReadingCallbackLocked(token); it != readingCallbacks_.end()) {
-            // The pre-v4 SDK permits StopCallback from inside the invocation.
-            if (it->invokingThread == GetCurrentThreadId()) return false;
-            it->stopped = true;
-            return RemoveCallbackLocked(lock, readingCallbacks_, token, timeoutUs);
+        const auto it = FindCallbackLocked(token);
+        if (it == callbacks_.end() || (*it)->opening || (*it)->unregistering) return false;
+        const auto registration = *it;
+        registration->stopped = true;
+        registration->unregistering = true;
+        if (!callbacksCv_.wait_until(lock, deadline, [&] { return !registration->stopInProgress; })) {
+            registration->unregistering = false;
+            return false;
         }
-        return RemoveCallbackLocked(lock, deviceCallbacks_, token, timeoutUs);
+        const auto nativeToken = registration->nativeToken;
+        if (nativeToken != GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE) {
+            const auto remaining = duration_cast<microseconds>(deadline - steady_clock::now()).count();
+            lock.unlock();
+            const bool drained = native->UnregisterCallback(nativeToken,
+                remaining > 0 ? static_cast<uint64_t>(remaining) : 0u);
+            lock.lock();
+            if (!drained) {
+                registration->unregistering = false;
+                return false;
+            }
+            registration->nativeToken = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
+        }
+        if (!callbacksCv_.wait_until(lock, deadline, [&] { return registration->invokingThread == 0; })) {
+            registration->unregistering = false;
+            return false;
+        }
+        callbacks_.erase(FindCallbackLocked(token));
+        lock.unlock();
+        return true;
     }
     HRESULT STDMETHODCALLTYPE CreateDispatcher(IGameInputDispatcher** d) override {
         // The OS dispatcher supplies scheduling without exposing physical device readings.
@@ -1562,117 +1637,264 @@ public:
 private:
     IGameInput* NativeInput() const noexcept { return isolatePhysical_ ? nullptr : real_; }
 
-    struct DeviceCallbackRegistration {
-        GameInputCallbackToken token;
-        DWORD invokingThread;
+    struct ReadingRelease {
+        void operator()(IGameInputReading* reading) const noexcept { reading->Release(); }
+    };
+    using ReadingRef = std::unique_ptr<IGameInputReading, ReadingRelease>;
+
+    struct PendingNativeReading {
+        ReadingRef reading;
+        uint64_t timestamp;
+        bool overrun;
     };
 
-    struct ReadingCallbackRegistration {
+    struct CallbackRegistration {
+        // The provider uses the stable record as callback context. The owner
+        // lock lets teardown detach it before draining a native registration.
+        std::mutex ownerMutex;
+        GameInputProxy* owner = nullptr;
+        std::shared_ptr<CallbackRegistration> undrained;
         GameInputCallbackToken token = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
+        GameInputCallbackToken nativeToken = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
         DWORD invokingThread = 0;
-        GameInputReadingCallback callback = nullptr;
         void* context = nullptr;
+        GameInputReadingCallback reading = nullptr;
+        GameInputDeviceCallback device = nullptr;
+        GameInputKeyboardLayoutCallback keyboard = nullptr;
         float threshold = 0.0f;
+        bool opening = true;
+        bool unregistering = false;
+        bool nativeStopIssued = false;
+        bool stopInProgress = false;
+        bool sampleVirtual = false;
         bool stopped = false;
         bool overrun = false;
+        uint64_t lastTimestamp = 0;
         uint64_t seenSequence = 0;
         GameInputGamepadState reported{};
+        std::vector<PendingNativeReading> pending;
     };
 
-    // Synchronous enumeration can nest inside a reading callback, so CURRENT
-    // follows the innermost invocation on this thread.
+    // Blocking device enumeration can nest in another callback. CURRENT
+    // follows the innermost call, while an explicit unregister must reject
+    // any active outer callback on this thread as well.
     struct LocalCallbackScope {
-        explicit LocalCallbackScope(const GameInputProxy* input, GameInputCallbackToken token) noexcept
-            : previous(current) {
-            current = {input, token};
+        LocalCallbackScope(const GameInputProxy* owner, GameInputCallbackToken callbackToken) noexcept
+            : input(owner), token(callbackToken), previous(current) {
+            current = this;
         }
         ~LocalCallbackScope() { current = previous; }
-        struct Invocation {
-            const GameInputProxy* input;
-            GameInputCallbackToken token;
-        };
-        Invocation previous;
-        inline static thread_local Invocation current{nullptr, GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE};
+        static bool Invoking(const GameInputProxy* input, GameInputCallbackToken token) noexcept {
+            for (auto* call = current; call; call = call->previous) {
+                if (call->input == input && call->token == token) return true;
+            }
+            return false;
+        }
+        const GameInputProxy* input;
+        GameInputCallbackToken token;
+        const LocalCallbackScope* previous;
+        inline static thread_local const LocalCallbackScope* current = nullptr;
+    };
+
+    struct ProxyCallbackReference {
+        explicit ProxyCallbackReference(GameInputProxy* owner) noexcept : input(owner) { input->AddRef(); }
+        ~ProxyCallbackReference() { input->Release(); }
+        GameInputProxy* input;
     };
 
     GameInputCallbackToken ResolveLocalCallbackToken(GameInputCallbackToken token) const noexcept {
         if (token != GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE) return token;
-        const auto invocation = LocalCallbackScope::current;
-        return invocation.input == this ? invocation.token : GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
+        const auto* invocation = LocalCallbackScope::current;
+        return invocation && invocation->input == this ?
+            invocation->token : GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
     }
 
-    using ReadingCallbacks = std::vector<ReadingCallbackRegistration>;
-    ReadingCallbacks::iterator FindReadingCallbackLocked(GameInputCallbackToken token) noexcept {
-        return std::find_if(readingCallbacks_.begin(), readingCallbacks_.end(),
-            [token](const auto& callback) { return callback.token == token; });
+    using CallbackRegistrations = std::vector<std::shared_ptr<CallbackRegistration>>;
+    CallbackRegistrations::iterator FindCallbackLocked(GameInputCallbackToken token) noexcept {
+        return std::find_if(callbacks_.begin(), callbacks_.end(),
+            [token](const auto& callback) { return callback->token == token; });
     }
 
-    HRESULT RegisterVirtualDeviceCallback(
-        IGameInputDevice* dev, GameInputKind kind, GameInputDeviceStatus filter,
-        GameInputEnumerationKind enumeration, void* context, GameInputDeviceCallback callback,
-        GameInputCallbackToken* output) {
-        if (output) *output = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
-        if (!callback || enumeration < GameInputNoEnumeration || enumeration > GameInputBlockingEnumeration)
-            return E_INVALIDARG;
-        if (!virtualDev_ || (dev && dev != virtualDev_)) return GAMEINPUT_E_DEVICE_NOT_FOUND;
+    static HRESULT CallbackSystemError() noexcept {
+        const DWORD error = GetLastError();
+        return error ? HRESULT_FROM_WIN32(error) : E_OUTOFMEMORY;
+    }
 
-        const auto status = virtualDev_->GetDeviceStatus();
-        const bool notify = enumeration != GameInputNoEnumeration &&
-            (kind & GameInputKindGamepad) != 0 && (status & filter) != 0;
-        GameInputCallbackToken token;
+    HRESULT NewCallback(bool useNative, bool useVirtual, std::shared_ptr<CallbackRegistration>& registration) {
         try {
+            registration = std::make_shared<CallbackRegistration>();
             std::lock_guard lock(callbacksMutex_);
             if (nextCallbackToken_ == GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE) return E_OUTOFMEMORY;
-            token = nextCallbackToken_++;
-            deviceCallbacks_.push_back({token, notify ? GetCurrentThreadId() : 0});
-            if (output) *output = token;
+            if (useVirtual && !readingTimer_) {
+                readingTimer_ = CreateThreadpoolTimer(&ReadingTimerCallback, this, nullptr);
+                if (!readingTimer_) return CallbackSystemError();
+            }
+            if (useNative && !releaseWork_) {
+                releaseWork_ = CreateThreadpoolWork(&ReleaseAfterNativeCallback, this, nullptr);
+                if (!releaseWork_) return CallbackSystemError();
+            }
+            registration->owner = this;
+            registration->token = nextCallbackToken_++;
+            registration->sampleVirtual = useVirtual;
+            callbacks_.push_back(registration);
+            return S_OK;
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         }
-        if (notify) {
-            // Match the existing shim's initial enumeration on registration.
-            // The client may drop its last proxy reference while handling it.
-            AddRef();
-            {
-                LocalCallbackScope invocation(this, token);
-                callback(token, context, virtualDev_, NextTimestamp(), status, GameInputDeviceNoStatus);
-            }
-            {
-                std::lock_guard lock(callbacksMutex_);
-                const auto it = std::find_if(deviceCallbacks_.begin(), deviceCallbacks_.end(),
-                    [token](const auto& e) { return e.token == token; });
-                if (it != deviceCallbacks_.end()) it->invokingThread = 0;
-            }
-            callbacksCv_.notify_all();
-            Release();
+    }
+
+    template<class RegisterNative>
+    HRESULT CompleteRegistration(const std::shared_ptr<CallbackRegistration>& registration,
+        GameInputCallbackToken* output, bool useNative, RegisterNative registerNative) {
+        const ProxyCallbackReference keepAlive(this);
+        GameInputCallbackToken nativeToken = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
+        HRESULT hr = useNative ? registerNative(&nativeToken) : S_OK;
+        if (useNative && SUCCEEDED(hr) && nativeToken == GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE) hr = E_UNEXPECTED;
+        std::unique_lock lock(callbacksMutex_);
+        if (nativeToken != GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE) registration->nativeToken = nativeToken;
+        if (FAILED(hr)) registration->stopped = true;
+        if (registration->stopped) StopNativeLocked(lock, *registration);
+        registration->opening = false;
+        if (FAILED(hr)) {
+            lock.unlock();
+            // Normally SDK failure yields no token. Retain the stopped record
+            // until a provider that returned a token has drained it.
+            UnregisterCallback(registration->token, UINT64_MAX);
+            return hr;
         }
-        return S_OK;
+        if (registration->sampleVirtual && !registration->stopped) {
+            std::lock_guard sampleLock(sampleMutex_);
+            const auto& snapshot = SampleAndAdvanceLocked(IsMenuPrewarmHoldingInput());
+            registration->seenSequence = snapshot.seq;
+            registration->reported = snapshot.state;
+            if (!readingTimerPending_) ScheduleReadingTimerLocked();
+        }
+        if (output) *output = registration->token;
+        return hr;
     }
 
-    template<class Registrations>
-    bool RemoveCallbackLocked(std::unique_lock<std::mutex>& lock, Registrations& callbacks,
-        GameInputCallbackToken token, uint64_t timeoutUs) {
-        const auto lookup = [&] {
-            return std::find_if(callbacks.begin(), callbacks.end(),
-                [token](const auto& entry) { return entry.token == token; });
-        };
-        auto it = lookup();
-        if (it == callbacks.end() || it->invokingThread == GetCurrentThreadId()) return false;
-        const auto ready = [&] {
-            const auto registration = lookup();
-            return registration == callbacks.end() || registration->invokingThread == 0;
-        };
-        using namespace std::chrono;
-        const auto now = steady_clock::now();
-        const auto maxUs = duration_cast<microseconds>(steady_clock::time_point::max() - now);
-        const auto remaining = microseconds((std::min)(timeoutUs, static_cast<uint64_t>(maxUs.count())));
-        if (!callbacksCv_.wait_until(lock, now + remaining, ready)) return false;
-        it = lookup();
-        if (it == callbacks.end()) return false;
-        callbacks.erase(it);
-        return true;
+    void StopNativeLocked(std::unique_lock<std::mutex>& lock, CallbackRegistration& registration) noexcept {
+        const auto nativeToken = registration.nativeToken;
+        if (nativeToken == GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE || registration.nativeStopIssued ||
+            registration.unregistering) return;
+        registration.nativeStopIssued = true;
+        registration.stopInProgress = true;
+        lock.unlock();
+        NativeInput()->StopCallback(nativeToken);
+        lock.lock();
+        registration.stopInProgress = false;
+        callbacksCv_.notify_all();
     }
 
+    bool TryRetainForCallback() noexcept {
+        ULONG refs = ref_.load(std::memory_order_acquire);
+        while (refs != 0) {
+            if (ref_.compare_exchange_weak(refs, refs + 1,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) return true;
+        }
+        return false;
+    }
+
+    static void CALLBACK ReleaseAfterNativeCallback(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WORK) noexcept {
+        HoldModuleThroughCallback(instance);
+        delete static_cast<GameInputProxy*>(context);
+    }
+
+    static void HoldModuleThroughCallback(PTP_CALLBACK_INSTANCE instance) noexcept {
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&g_liveComObjects), &module)) {
+            FreeLibraryWhenCallbackReturns(instance, module);
+        }
+    }
+
+    template<class Invoke>
+    static void DispatchNative(GameInputCallbackToken token, void* context, Invoke invoke) noexcept {
+        auto& registration = *static_cast<CallbackRegistration*>(context);
+        GameInputProxy* input;
+        {
+            std::lock_guard lock(registration.ownerMutex);
+            input = registration.owner;
+            if (!input || !input->TryRetainForCallback()) return;
+        }
+        bool stopped;
+        {
+            std::lock_guard lock(input->callbacksMutex_);
+            // Blocking enumeration can invoke the callback before the SDK has
+            // returned the registration token to the caller.
+            if (registration.opening) registration.nativeToken = token;
+            stopped = registration.stopped;
+        }
+        if (!stopped) {
+            LocalCallbackScope call(input, registration.token);
+            invoke(*input, registration);
+        }
+        if (--input->ref_ == 0) {
+            // Draining the SDK synchronously here would wait on this callback.
+            SubmitThreadpoolWork(input->releaseWork_);
+        }
+    }
+
+    static void CALLBACK OnNativeReading(GameInputCallbackToken token, void* context,
+        IGameInputReading* reading, bool overrun) {
+        if (!reading) return;
+        DispatchNative(token, context, [&](GameInputProxy& input, CallbackRegistration& registration) {
+            if (!registration.sampleVirtual) {
+                registration.reading(registration.token, registration.context, reading, overrun);
+                return;
+            }
+            input.QueueNativeReading(registration, reading, overrun);
+        });
+    }
+
+    static void CALLBACK OnNativeDevice(GameInputCallbackToken token, void* context, IGameInputDevice* device,
+        uint64_t timestamp, GameInputDeviceStatus current, GameInputDeviceStatus previous) {
+        DispatchNative(token, context, [&](GameInputProxy&, CallbackRegistration& registration) {
+            registration.device(registration.token, registration.context, device, timestamp, current, previous);
+        });
+    }
+
+    static void CALLBACK OnNativeKeyboard(GameInputCallbackToken token, void* context, IGameInputDevice* device,
+        uint64_t timestamp, uint32_t current, uint32_t previous) {
+        DispatchNative(token, context, [&](GameInputProxy&, CallbackRegistration& registration) {
+            registration.keyboard(registration.token, registration.context, device, timestamp, current, previous);
+        });
+    }
+
+    void QueueNativeReading(CallbackRegistration& registration, IGameInputReading* reading, bool overrun) noexcept {
+        constexpr size_t kMaxPendingNativeReadings = 64;
+        reading->AddRef();
+        PendingNativeReading pending{ReadingRef(reading), reading->GetTimestamp(), overrun};
+        ReadingRef discarded;
+        std::lock_guard lock(callbacksMutex_);
+        if (registration.stopped) return;
+        auto& queue = registration.pending;
+        if (pending.timestamp < registration.lastTimestamp ||
+            (queue.size() == kMaxPendingNativeReadings && pending.timestamp < queue.front().timestamp)) {
+            registration.overrun = true;
+            return;
+        }
+        if (queue.size() == kMaxPendingNativeReadings) {
+            discarded = std::move(queue.front().reading);
+            queue.erase(queue.begin());
+            registration.overrun = true;
+        }
+        try {
+            const auto insertion = std::upper_bound(queue.begin(), queue.end(), pending.timestamp,
+                [](uint64_t timestamp, const PendingNativeReading& value) { return timestamp < value.timestamp; });
+            queue.insert(insertion, std::move(pending));
+        } catch (const std::bad_alloc&) {
+            registration.overrun = true;
+        }
+    }
+
+    void FinishLocalInvocation(CallbackRegistration& registration) noexcept {
+        {
+            std::lock_guard lock(callbacksMutex_);
+            registration.invokingThread = 0;
+        }
+        callbacksCv_.notify_all();
+    }
     static HRESULT UnknownDevice(IGameInputDevice** d) noexcept {
         if (!d) return E_POINTER;
         *d = nullptr;
@@ -1685,70 +1907,22 @@ private:
         bool xinputConnected = false;
     };
 
-    HRESULT RegisterVirtualReadingCallback(IGameInputDevice* dev, GameInputKind kind, float threshold,
-        void* context, GameInputReadingCallback callback, GameInputCallbackToken* output) {
-        if (output) *output = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
-        if (!callback || !std::isfinite(threshold) || threshold < 0.0f) return E_INVALIDARG;
-        if (!virtualDev_ || (dev && dev != virtualDev_)) return GAMEINPUT_E_DEVICE_NOT_FOUND;
-
-        std::lock_guard callbackLock(callbacksMutex_);
-        if (nextCallbackToken_ == GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE) return E_OUTOFMEMORY;
-        ReadingCallbackRegistration registration{};
-        registration.token = nextCallbackToken_;
-        registration.callback = callback;
-        registration.context = context;
-        registration.threshold = threshold;
-        registration.stopped = (kind & GameInputKindGamepad) == 0;
-        if (!registration.stopped) {
-            std::lock_guard sampleLock(sampleMutex_);
-            const Snapshot& current = SampleAndAdvanceLocked(IsMenuPrewarmHoldingInput());
-            // Only changes after registration are delivered.
-            registration.seenSequence = current.seq;
-            registration.reported = current.state;
-        }
-        try {
-            readingCallbacks_.push_back(registration);
-        } catch (const std::bad_alloc&) {
-            return E_OUTOFMEMORY;
-        }
-        if (!registration.stopped && !readingTimer_) {
-            readingTimer_ = CreateThreadpoolTimer(&ReadingTimerCallback, this, nullptr);
-            if (!readingTimer_) {
-                const DWORD error = GetLastError();
-                readingCallbacks_.pop_back();
-                return error ? HRESULT_FROM_WIN32(error) : E_OUTOFMEMORY;
-            }
-        }
-        ++nextCallbackToken_;
-        if (output) *output = registration.token;
-        if (!registration.stopped && !readingTimerPending_) ScheduleReadingTimerLocked();
-        return S_OK;
-    }
-
     static void CALLBACK ReadingTimerCallback(PTP_CALLBACK_INSTANCE instance, void* context, PTP_TIMER) noexcept {
         auto* self = static_cast<GameInputProxy*>(context);
-        auto references = self->ref_.load(std::memory_order_acquire);
-        do {
-            if (references == 0) return; // The destructor is already draining the timer.
-        } while (!self->ref_.compare_exchange_weak(references, references + 1,
-            std::memory_order_acq_rel, std::memory_order_acquire));
+        if (!self->TryRetainForCallback()) return;
         self->DispatchVirtualReadings();
         if (--self->ref_ == 0) {
             // A client may release its final reference in its callback. Finish
             // this invocation before draining other callbacks in the destructor.
-            HMODULE module = nullptr;
-            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                    reinterpret_cast<LPCWSTR>(&g_liveComObjects), &module)) {
-                FreeLibraryWhenCallbackReturns(instance, module);
-            }
+            HoldModuleThroughCallback(instance);
             DisassociateCurrentThreadFromCallback(instance);
             delete self;
         }
     }
-
     bool HasReadingCallbacksLocked() const noexcept {
-        return std::any_of(readingCallbacks_.begin(), readingCallbacks_.end(),
-            [](const auto& registration) { return !registration.stopped; });
+        return std::any_of(callbacks_.begin(), callbacks_.end(), [](const auto& registration) {
+            return registration->sampleVirtual && !registration->opening && !registration->stopped;
+        });
     }
 
     void ScheduleReadingTimerLocked() noexcept {
@@ -1782,52 +1956,70 @@ private:
             std::lock_guard sampleLock(sampleMutex_);
             throughSequence = SampleAndAdvanceLocked(IsMenuPrewarmHoldingInput()).seq;
         }
-        for (;;) {
-            ReadingCallbackRegistration invocation{};
-            IGameInputReading* reading = nullptr;
+        for (size_t delivered = 0; delivered < kHistoryCapacity; ++delivered) {
+            std::shared_ptr<CallbackRegistration> selected;
+            ReadingRef reading;
+            bool overrun = false;
             {
                 std::lock_guard callbackLock(callbacksMutex_);
                 std::lock_guard sampleLock(sampleMutex_);
                 const uint64_t oldest = HistoryAt(0).seq;
-                auto* selected = static_cast<ReadingCallbackRegistration*>(nullptr);
                 const Snapshot* chosen = nullptr;
-                for (auto& registration : readingCallbacks_) {
-                    if (registration.stopped || registration.seenSequence >= throughSequence) continue;
-                    if (registration.seenSequence + 1 < oldest) {
-                        registration.seenSequence = oldest - 1;
-                        registration.overrun = true;
+                uint64_t timestamp = UINT64_MAX;
+                for (const auto& registration : callbacks_) {
+                    if (!registration->sampleVirtual || registration->opening || registration->stopped) continue;
+                    if (!registration->pending.empty() &&
+                        (!selected || registration->pending.front().timestamp < timestamp)) {
+                        selected = registration;
+                        timestamp = registration->pending.front().timestamp;
+                        chosen = nullptr;
                     }
-                    for (auto sequence = registration.seenSequence + 1; sequence <= throughSequence; ++sequence) {
+                    if (registration->seenSequence >= throughSequence) continue;
+                    if (registration->seenSequence + 1 < oldest) {
+                        registration->seenSequence = oldest - 1;
+                        registration->overrun = true;
+                    }
+                    for (auto sequence = registration->seenSequence + 1; sequence <= throughSequence; ++sequence) {
                         const auto& sample = HistoryAt(static_cast<size_t>(sequence - oldest));
-                        if (registration.overrun || ReadingChanged(
-                                sample.state, registration.reported, registration.threshold)) {
-                            if (!chosen || sample.seq < chosen->seq) {
-                                selected = &registration;
-                                chosen = &sample;
+                        if (registration->overrun || ReadingChanged(
+                                sample.state, registration->reported, registration->threshold)) {
+                            // A provider can publish a late event from before a
+                            // reading already delivered by the other provider.
+                            if (sample.ts >= registration->lastTimestamp) {
+                                if (!selected || sample.ts < timestamp) {
+                                    selected = registration;
+                                    timestamp = sample.ts;
+                                    chosen = &sample;
+                                }
+                                break;
                             }
-                            break;
+                            registration->overrun = true;
                         }
-                        registration.seenSequence = sequence;
+                        registration->seenSequence = sequence;
                     }
                 }
-                if (!chosen || FAILED(MakeReadingLocked(*chosen, &reading))) break;
-                selected->seenSequence = chosen->seq;
-                selected->reported = chosen->state;
+                if (!selected) break;
+                if (chosen) {
+                    IGameInputReading* value = nullptr;
+                    if (FAILED(MakeReadingLocked(*chosen, &value))) break;
+                    reading.reset(value);
+                    selected->seenSequence = chosen->seq;
+                    selected->reported = chosen->state;
+                } else {
+                    reading = std::move(selected->pending.front().reading);
+                    overrun = selected->pending.front().overrun;
+                    selected->pending.erase(selected->pending.begin());
+                }
+                selected->lastTimestamp = timestamp;
                 selected->invokingThread = GetCurrentThreadId();
-                invocation = *selected;
+                overrun = overrun || selected->overrun;
                 selected->overrun = false;
             }
             {
-                LocalCallbackScope call(this, invocation.token);
-                invocation.callback(invocation.token, invocation.context, reading, invocation.overrun);
+                LocalCallbackScope call(this, selected->token);
+                selected->reading(selected->token, selected->context, reading.get(), overrun);
             }
-            reading->Release();
-            {
-                std::lock_guard lock(callbacksMutex_);
-                const auto it = FindReadingCallbackLocked(invocation.token);
-                if (it != readingCallbacks_.end()) it->invokingThread = 0;
-            }
-            callbacksCv_.notify_all();
+            FinishLocalInvocation(*selected);
         }
         std::lock_guard lock(callbacksMutex_);
         if (HasReadingCallbacksLocked()) ScheduleReadingTimerLocked();
@@ -1965,10 +2157,10 @@ private:
     LiveInputController* liveController_ = nullptr;
     std::mutex callbacksMutex_;
     std::condition_variable callbacksCv_;
-    std::vector<DeviceCallbackRegistration> deviceCallbacks_;
-    ReadingCallbacks readingCallbacks_;
+    CallbackRegistrations callbacks_;
     GameInputCallbackToken nextCallbackToken_ = 1;
     PTP_TIMER readingTimer_ = nullptr;
+    PTP_WORK releaseWork_ = nullptr;
     bool readingTimerPending_ = false;
     std::atomic<uint64_t> lastTs_{0};
     std::mutex sampleMutex_;
