@@ -1326,6 +1326,7 @@ UINT RefreshTranslatedTableUmaBuffers(
     }
     if (!ctx.forceRescan && versionQuiescent) {
         size_t hitWay = ThreadLocalScratch::kSimpleTableCacheWays;
+        size_t staleProofWay = ThreadLocalScratch::kSimpleTableCacheWays;
         for (size_t way = 0u; way < ThreadLocalScratch::kSimpleTableCacheWays; ++way) {
             const auto& cand = tls.tableCache[cacheSetBase + way];
             if (cand.valid &&
@@ -1335,10 +1336,88 @@ UINT RefreshTranslatedTableUmaBuffers(
                 cand.tokenDigestLo == tokenDigestLo &&
                 cand.tokenDigestHi == tokenDigestHi &&
                 cand.bridgeGeneration == curBridgeGen &&
-                cand.registryMutationEpoch == curRegistryEpoch &&
                 (!cand.hasPendingRaw || cand.pendingHistoryEpoch == curMirrorVer.history)) {
-                hitWay = way;
-                break;
+                if (cand.registryMutationEpoch == curRegistryEpoch) {
+                    hitWay = way;
+                    break;
+                }
+                if (staleProofWay == ThreadLocalScratch::kSimpleTableCacheWays) {
+                    staleProofWay = way;
+                }
+            }
+        }
+        // Cross-epoch local proof: identical content keys with a stale
+        // registry epoch may reuse the entry when its spans still match
+        // current registration facts. Eligibility was built completeness;
+        // the stored epoch is never rewritten by a proof hit.
+        bool tableLocalProofHit = false;
+        if (hitWay == ThreadLocalScratch::kSimpleTableCacheWays &&
+            staleProofWay < ThreadLocalScratch::kSimpleTableCacheWays) {
+            const auto& cand = tls.tableCache[cacheSetBase + staleProofWay];
+            bool disqualified = !cand.proofEligible || cand.spans.empty();
+            for (const auto& sp : cand.spans) {
+                if (sp.bindingToken == 0ull) disqualified = true;
+            }
+            if (disqualified) {
+                g_stats.tablePlanLocalProofDisqualified.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                bool proofOk = true;
+                tls.tablePinnedLifetimes.clear();
+                try {
+                    if (tls.tablePinnedLifetimes.capacity() < cand.lifetimes.size()) {
+                        tls.tablePinnedLifetimes.reserve(cand.lifetimes.size());
+                    }
+                    for (const auto& wk : cand.lifetimes) {
+                        auto sp = wk.lock();
+                        if (!sp) {
+                            proofOk = false;
+                            break;
+                        }
+                        tls.tablePinnedLifetimes.push_back(std::move(sp));
+                    }
+                } catch (...) {
+                    proofOk = false;
+                }
+                if (proofOk) {
+                    for (const auto& sp : cand.spans) {
+                        ScarlettResourceAddressRegistry::SpanMetadata meta{};
+                        if (sp.isProjectedBuffer) {
+                            if (sp.begin > UINT64_MAX - sp.baseAddress ||
+                                !ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(
+                                    sp.res, sp.baseAddress + sp.begin, meta, sp.bindingToken) ||
+                                !meta.isProjectedBuffer || meta.baseAddress == 0ull ||
+                                meta.backingBytes == 0ull || meta.offset >= meta.backingBytes ||
+                                meta.baseAddress != sp.baseAddress ||
+                                meta.backingBytes != sp.backingBytes ||
+                                meta.token != sp.bindingToken ||
+                                meta.nativeBaseOffset != sp.nativeBaseOffset ||
+                                meta.offset != sp.begin) {
+                                proofOk = false;
+                                break;
+                            }
+                        } else if (!ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(sp.res, meta) ||
+                                   meta.baseAddress != sp.baseAddress ||
+                                   meta.backingBytes != sp.backingBytes ||
+                                   meta.token != sp.bindingToken) {
+                            proofOk = false;
+                            break;
+                        }
+                    }
+                }
+                tls.tablePinnedLifetimes.clear();
+                if (proofOk) {
+                    const auto v = descriptors->ReadMirrorMetadataVersion();
+                    proofOk = v.topology == curMirrorVer.topology &&
+                              v.records == curMirrorVer.records &&
+                              (!cand.hasPendingRaw || v.history == curMirrorVer.history) &&
+                              ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch;
+                }
+                if (proofOk) {
+                    hitWay = staleProofWay;
+                    tableLocalProofHit = true;
+                } else {
+                    g_stats.tablePlanLocalProofFailures.fetch_add(1ull, std::memory_order_relaxed);
+                }
             }
         }
         if (hitWay < ThreadLocalScratch::kSimpleTableCacheWays) {
@@ -1375,6 +1454,9 @@ UINT RefreshTranslatedTableUmaBuffers(
                 g_resetEpoch.load(std::memory_order_acquire) == curResetEpoch) {
                 g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
                 g_stats.tablePlanHits.fetch_add(1ull, std::memory_order_relaxed);
+                if (tableLocalProofHit) {
+                    g_stats.tablePlanLocalProofHits.fetch_add(1ull, std::memory_order_relaxed);
+                }
                 if (profEnabled) {
                     g_stats.profTblScanTicks.fetch_add(UmaQpcNow() - profTblStart, std::memory_order_relaxed);
                 }
@@ -1408,6 +1490,9 @@ UINT RefreshTranslatedTableUmaBuffers(
                 ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch) {
                 g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
                 g_stats.tablePlanHits.fetch_add(1ull, std::memory_order_relaxed);
+                if (tableLocalProofHit) {
+                    g_stats.tablePlanLocalProofHits.fetch_add(1ull, std::memory_order_relaxed);
+                }
                 if (profEnabled) {
                     g_stats.profTblScanTicks.fetch_add(UmaQpcNow() - profTblStart, std::memory_order_relaxed);
                 }
@@ -1484,6 +1569,7 @@ UINT RefreshTranslatedTableUmaBuffers(
     }
     bool needsSpanSort = false;
     bool cacheable = versionQuiescent && copiedCount == scanLimit && !ctx.forceRescan;
+    bool buildComplete = true;
     const bool useTokenCache = versionQuiescent && !ctx.forceRescan;
     bool sawPendingRaw = false;
     UINT64 localBufSrvs = 0ull;
@@ -1569,6 +1655,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                         }
                         ++localBufSrvs;
                         if (te.baseAddress == 0ull) {
+                            buildComplete = false;
                             if (cacheable) {
                                 planLifetimes.push_back(te.lifetime);
                             }
@@ -1613,6 +1700,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                 token, srvDesc, res, (cacheable || useTokenCache) ? &lifetime : nullptr, &projection);
             if (inspectStatus == Bridge::BufferSrvInspectStatus::UnresolvedLazy) {
                 cacheable = false;
+                buildComplete = false;
                 continue;
             }
             if (inspectStatus != Bridge::BufferSrvInspectStatus::ResolvedBuffer || !res) {
@@ -1708,6 +1796,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                 }
             }
             if (baseAddr == 0ull) {
+                buildComplete = false;
                 if (useTokenCache && !lifetime.expired()) {
                     if (ThreadLocalScratch::kTokenInspectCacheWays > 1u) {
                         std::swap(tls.tokenInspectCache[tokSetBase], tls.tokenInspectCache[tokSetBase + 1u]);
@@ -1738,6 +1827,7 @@ UINT RefreshTranslatedTableUmaBuffers(
             }
 
             if (!isProjectedBuffer && !ComputeBufferSrvByteRange(srvDesc, widthVal, byteOffset, byteLen)) {
+                buildComplete = false;
                 continue;
             }
             const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
@@ -1867,6 +1957,7 @@ UINT RefreshTranslatedTableUmaBuffers(
             dstEntry.registryMutationEpoch = curRegistryEpoch;
             dstEntry.pendingHistoryEpoch = curMirrorVer.history;
             dstEntry.hasPendingRaw = sawPendingRaw;
+            dstEntry.proofEligible = cacheable && buildComplete;
             dstEntry.ClearLastRecorded();
             dstEntry.valid = true;
             insertedCacheEntry = &dstEntry;

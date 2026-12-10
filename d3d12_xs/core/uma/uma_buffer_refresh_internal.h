@@ -63,6 +63,9 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> tokenInspectFillsKind1{0ull};
     std::atomic<UINT64> tokenInspectFillsKind2{0ull};
     std::atomic<UINT64> tokenInspectLifetimeInvalidations{0ull};
+    std::atomic<UINT64> tablePlanLocalProofHits{0ull};
+    std::atomic<UINT64> tablePlanLocalProofDisqualified{0ull};
+    std::atomic<UINT64> tablePlanLocalProofFailures{0ull};
     std::atomic<UINT64> tlsThreadCount{0ull};
     std::atomic<UINT64> tlsThreadPeakCount{0ull};
     std::atomic<UINT64> gpuWrittenSkips{0ull};
@@ -807,6 +810,9 @@ struct ThreadLocalScratch {
         std::vector<std::weak_ptr<const void>> lifetimes;
         bool hasPendingRaw = false;
         bool valid = false;
+        // True only when every scanned SRV was fully accounted for at build
+        // time (no unresolved or registration-less negative dependencies).
+        bool proofEligible = false;
 
         void ClearLastRecorded() noexcept
         {

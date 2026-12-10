@@ -4100,6 +4100,9 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.tokenInspectFillsKind1 = g_stats.tokenInspectFillsKind1.load(std::memory_order_relaxed);
     s.tokenInspectFillsKind2 = g_stats.tokenInspectFillsKind2.load(std::memory_order_relaxed);
     s.tokenInspectLifetimeInvalidations = g_stats.tokenInspectLifetimeInvalidations.load(std::memory_order_relaxed);
+    s.tablePlanLocalProofHits = g_stats.tablePlanLocalProofHits.load(std::memory_order_relaxed);
+    s.tablePlanLocalProofDisqualified = g_stats.tablePlanLocalProofDisqualified.load(std::memory_order_relaxed);
+    s.tablePlanLocalProofFailures = g_stats.tablePlanLocalProofFailures.load(std::memory_order_relaxed);
     s.tlsThreadCount = g_stats.tlsThreadCount.load(std::memory_order_relaxed);
     s.tlsThreadPeakCount = g_stats.tlsThreadPeakCount.load(std::memory_order_relaxed);
     s.gpuWrittenSkips = g_stats.gpuWrittenSkips.load(std::memory_order_relaxed);
@@ -4223,7 +4226,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
         "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu sFail=%llu "
         "fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu ctx=%llu bind=%llu exp=%llu fgt=%llu]) "
-        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu) planProof(hit=%llu disq=%llu fail=%llu) dedupProof(hit=%llu disq=%llu) listCache(miss=%llu ins=%llu evict=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu) tlsOcc(threads=%llu/%llu simple=%llu plan=%llu tok=%llu list=%llu dedup=%llu rootVa=%llu spans=%llu/%llu)",
+        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu) planProof(hit=%llu disq=%llu fail=%llu) dedupProof(hit=%llu disq=%llu) listCache(miss=%llu ins=%llu evict=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu) tlsOcc(threads=%llu/%llu simple=%llu plan=%llu tok=%llu list=%llu dedup=%llu rootVa=%llu spans=%llu/%llu) tableProof(hit=%llu disq=%llu fail=%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -4308,7 +4311,10 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(occDedup),
         static_cast<unsigned long long>(occRootVa),
         static_cast<unsigned long long>(spanElems),
-        static_cast<unsigned long long>(spanCap));
+        static_cast<unsigned long long>(spanCap),
+        static_cast<unsigned long long>(s.tablePlanLocalProofHits),
+        static_cast<unsigned long long>(s.tablePlanLocalProofDisqualified),
+        static_cast<unsigned long long>(s.tablePlanLocalProofFailures));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;

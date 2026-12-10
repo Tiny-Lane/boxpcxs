@@ -2049,6 +2049,107 @@ int RunUmaTableCacheRoSubsetAndAvx2()
                 std::puts("FAIL: PHASE14 Part 2 new listGeneration did not re-record");
                 return 1;
             }
+
+            // Subtest 9 (A02): SimpleTableCache cross-epoch local proof.
+            // 9a: unrelated registration bumps the epoch; the cached entry's
+            // spans still match current registration facts, so the proof
+            // reuses it through the same-list omission path.
+            void* unrelMem = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!unrelMem) return 1;
+            struct VoidMemGuard { void* p; ~VoidMemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } unrelGuard{unrelMem};
+            ComPtr<ID3D12Resource> unrelBuf;
+            if (FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &bd,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(unrelBuf.GetAddressOf())))) {
+                return 1;
+            }
+            auto regUnrel = reg->Register(reinterpret_cast<UINT64>(unrelMem), 4096ull, unrelBuf.Get());
+            if (!regUnrel.Valid()) {
+                std::puts("FAIL: PHASE14 Part 2 subtest 9a unrelated registration failed");
+                return 1;
+            }
+            {
+                const auto b = SnapshotUmaBufferRefreshStats();
+                (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
+                const auto a = SnapshotUmaBufferRefreshStats();
+                if (a.tablePlanLocalProofHits != b.tablePlanLocalProofHits + 1ull ||
+                    a.tablePlanMisses != b.tablePlanMisses || a.calls != b.calls) {
+                    std::puts("FAIL: PHASE14 Part 2 subtest 9a cross-epoch proof did not reuse the table entry");
+                    return 1;
+                }
+            }
+            // 9c: superseding registration for srvBuf fails the proof closed
+            // and rebuilds with the new span.
+            void* newMem = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!newMem) return 1;
+            VoidMemGuard newGuard{newMem};
+            auto regNew = reg->Register(reinterpret_cast<UINT64>(newMem), 4096ull, srvBuf.Get());
+            if (!regNew.Valid()) {
+                std::puts("FAIL: PHASE14 Part 2 subtest 9c replacement registration failed");
+                return 1;
+            }
+            {
+                const auto b = SnapshotUmaBufferRefreshStats();
+                (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
+                const auto a = SnapshotUmaBufferRefreshStats();
+                if (a.tablePlanLocalProofFailures != b.tablePlanLocalProofFailures + 1ull ||
+                    a.tablePlanLocalProofHits != b.tablePlanLocalProofHits ||
+                    a.tablePlanMisses != b.tablePlanMisses + 1ull) {
+                    std::puts("FAIL: PHASE14 Part 2 subtest 9c superseded token did not fail the proof closed");
+                    return 1;
+                }
+            }
+            // 9d: a resolved-but-unregistered SRV is a negative dependency;
+            // the rebuilt entry is ineligible until the buffer registers.
+            void* negMem = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!negMem) return 1;
+            VoidMemGuard negGuard{negMem};
+            ComPtr<ID3D12Resource> negBuf;
+            if (FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &bd,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(negBuf.GetAddressOf())))) {
+                return 1;
+            }
+            struct NegBufCleanup {
+                ID3D12Resource* r;
+                ~NegBufCleanup() { if (r) ForgetUmaRefreshedBuffer(r); }
+            } negClean{negBuf.Get()};
+            if (FAILED(bridge.CreateShaderResourceView(negBuf.Get(), &srvDesc,
+                    {static_cast<SIZE_T>(cpuBase + inc)}))) {
+                return 1;
+            }
+            bridge.CopyDescriptorsSimple(
+                1u, {static_cast<SIZE_T>(visBase + inc)}, {static_cast<SIZE_T>(cpuBase + inc)},
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
+            auto regUnrel2 = reg->Register(reinterpret_cast<UINT64>(unrelMem), 4096ull, unrelBuf.Get());
+            if (!regUnrel2.Valid()) {
+                std::puts("FAIL: PHASE14 Part 2 subtest 9d second unrelated registration failed");
+                return 1;
+            }
+            {
+                const auto b = SnapshotUmaBufferRefreshStats();
+                (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
+                const auto a = SnapshotUmaBufferRefreshStats();
+                if (a.tablePlanLocalProofDisqualified != b.tablePlanLocalProofDisqualified + 1ull ||
+                    a.tablePlanLocalProofHits != b.tablePlanLocalProofHits) {
+                    std::puts("FAIL: PHASE14 Part 2 subtest 9d negative dependency did not disqualify the proof");
+                    return 1;
+                }
+            }
+            auto regNeg = reg->Register(reinterpret_cast<UINT64>(negMem), 4096ull, negBuf.Get());
+            if (!regNeg.Valid()) {
+                std::puts("FAIL: PHASE14 Part 2 subtest 9d negative buffer registration failed");
+                return 1;
+            }
+            {
+                const auto b = SnapshotUmaBufferRefreshStats();
+                (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
+                const auto a = SnapshotUmaBufferRefreshStats();
+                if (a.tablePlanMisses != b.tablePlanMisses + 1ull ||
+                    a.attrPlanInvalidLocal <= b.attrPlanInvalidLocal) {
+                    std::puts("FAIL: PHASE14 Part 2 subtest 9d registered buffer did not enter the rebuilt plan");
+                    return 1;
+                }
+            }
         }
     }
 
