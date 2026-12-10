@@ -213,12 +213,61 @@ PVOID VirtualAllocImpl(
     if (replacePlaceholder && (flAllocationType & kXboxReplacePlaceholder)) {
         // Xbox associates physical pages in a later XMemMapPhysicalPages call.
         // Keep the address range reserved so the page views can replace it.
+        // The request may cover any subrange of an external placeholder;
+        // split the surrounding placeholder segments off first (managed
+        // pool regions keep the exact-whole-region requirement).
+        const auto base = reinterpret_cast<uintptr_t>(lpAddress);
+        const uintptr_t reqEnd = base + dwSize;
         MEMORY_BASIC_INFORMATION region{};
-        if (VirtualQuery(lpAddress, &region, sizeof(region)) && region.State == MEM_RESERVE &&
-            region.BaseAddress == lpAddress && region.RegionSize == dwSize) {
-            auto& state = State();
+        bool valid = dwSize != 0u && reqEnd >= base &&
+            VirtualQuery(lpAddress, &region, sizeof(region)) && region.State == MEM_RESERVE;
+        uintptr_t segStart = 0;
+        uintptr_t segEnd = 0;
+        SIZE_T alignedSize = 0;
+        auto& state = State();
+        if (valid) {
+            segStart = reinterpret_cast<uintptr_t>(region.BaseAddress);
+            segEnd = segStart + region.RegionSize;
+            alignedSize = AlignUp(dwSize, kPage4KiB);
+            valid = base >= segStart && reqEnd <= segEnd &&
+                (reqEnd == segEnd || base + alignedSize <= segEnd);
+        }
+        bool managed = false;
+        if (valid) {
             SrwUniqueLock guard(state.mappingLock);
-            const auto base = reinterpret_cast<uintptr_t>(lpAddress);
+            for (const auto& [regionBase, placeholder] : state.placeholderRegions) {
+                if (base >= regionBase && base < regionBase + placeholder.totalSize) {
+                    managed = true;
+                    break;
+                }
+            }
+        }
+        if (valid && managed) {
+            valid = base == segStart && reqEnd == segEnd;
+        }
+        if (valid) {
+            bool splitPerformed = false;
+            if (segStart < base) {
+                if (!VirtualFree(reinterpret_cast<void*>(segStart), base - segStart,
+                                 MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                    valid = false;
+                } else {
+                    splitPerformed = true;
+                }
+            }
+            if (valid && reqEnd < segEnd) {
+                if (!VirtualFree(lpAddress, alignedSize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                    if (splitPerformed) {
+                        VirtualFree(reinterpret_cast<void*>(segStart), segEnd - segStart,
+                                    MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+                    }
+                    valid = false;
+                }
+            }
+        }
+        if (valid) {
+            SrwUniqueLock guard(state.mappingLock);
+            EraseOverlappingRegionsLocked(state, base, dwSize);
             // External split placeholders are owned by Win32, not the managed page pool.
             state.virtualRegions[base] = VirtualRegionRecord{
                 base, dwSize, 0, flAllocationType, flProtect, true, false, xmemFlags};

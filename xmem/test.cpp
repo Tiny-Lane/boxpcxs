@@ -1351,6 +1351,29 @@ bool TestGdkxAttributesAndRegionMetadata(HMODULE xmem, const XMemExports& api) {
     CHECK(api.XMemMapPhysicalPages(extBase, 1u, nullptr) == extBase, "external placeholder unmap failed");
     CHECK(VirtualFree(extBase, 0, MEM_RELEASE) != FALSE, "external placeholder release failed");
 
+    // Physical MEM_REPLACE_PLACEHOLDER may cover a subrange of an external
+    // placeholder: the surrounding segments are split off and preserved.
+    auto* subBase = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, 2u * kPage64KiB, MEM_RESERVE | kReservePlaceholder, 0x7ull, PAGE_NOACCESS));
+    CHECK(subBase != nullptr, "subrange placeholder reserve failed");
+    uint8_t* const subSecond = subBase + kPage64KiB;
+    CHECK(api.XMemVirtualAlloc(
+              subSecond, kPage64KiB, MEM_RESERVE | kReplacePlaceholder | kXboxMem64kPages,
+              0x27ull, kStaticProtect) == subSecond,
+          "external placeholder subrange replace failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(subSecond + 128u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED &&
+          meta.xmemFlags == 0x27ull,
+          "subrange placeholder metadata mismatch");
+    CHECK(api.XMemVirtualAlloc(
+              subBase + 2u * kPage64KiB, kPage64KiB,
+              MEM_RESERVE | kReplacePlaceholder | kXboxMem64kPages, 0x27ull, kStaticProtect) == nullptr &&
+          GetLastError() == ERROR_INVALID_ADDRESS,
+          "placeholder replace outside the reservation must fail");
+    CHECK(VirtualFree(subBase, 0, MEM_RELEASE) != FALSE,
+          "subrange placeholder cleanup failed");
+
     auto* poolA = static_cast<uint8_t*>(api.XMemVirtualAlloc(
         nullptr, 2u * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
     auto* poolB = static_cast<uint8_t*>(api.XMemVirtualAlloc(

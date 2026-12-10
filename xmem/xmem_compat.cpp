@@ -3042,10 +3042,13 @@ BOOL WINAPI XMemCompatQueryRegionMetadata(
         // must remain a MEM_RESERVE MEM_PRIVATE reservation inside expectedBase..expectedEnd.
         if (!vaHasOwnPendingUnmap) {
             const uintptr_t allocBase = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+            // Split placeholder parts keep the original allocation base, which
+            // may precede a subrange record's expected base.
             if (mbi.State != MEM_RESERVE ||
                 mbi.Type != MEM_PRIVATE ||
-                allocBase < expectedBase ||
-                allocBase - expectedBase >= expectedSize) {
+                va < expectedBase ||
+                va - expectedBase >= expectedSize ||
+                allocBase > va) {
                 resetOut();
                 return FALSE;
             }
