@@ -12,6 +12,7 @@ use windows::core::{Interface, PCSTR};
 use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
+use crate::native::{HwStage, RootType};
 
 pub struct Host {
     pub device: ID3D12Device,
@@ -60,6 +61,290 @@ fn target_format(e: &SigElement) -> DXGI_FORMAT {
 
 fn err(e: windows::core::Error) -> String {
     e.message().to_string()
+}
+
+struct TranslatedRootLayout {
+    parameters: Vec<D3D12_ROOT_PARAMETER1>,
+    // Descriptor table parameters point into this storage until serialization.
+    _ranges: Vec<D3D12_DESCRIPTOR_RANGE1>,
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+}
+
+impl TranslatedRootLayout {
+    fn new(stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)]) -> Result<Self, String> {
+        if stages.is_empty() {
+            return Err("translated root signature has no stages".into());
+        }
+        let mut root_cost = 0;
+        let mut parameters = Vec::with_capacity(stages.len());
+        for &(shader, visibility) in stages {
+            let dwords = shader.user_data_dwords().max(1);
+            root_cost += u64::from(dwords);
+            parameters.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: super::USER_DATA_SPACE,
+                        Num32BitValues: dwords,
+                    },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
+
+        // Keep the same slot and kind order as SynthesizeTranslatedRootSignatureWithStrides.
+        let mut views: Vec<_> = stages
+            .iter()
+            .flat_map(|(shader, _)| {
+                let cbvs = shader
+                    .root_cbvs
+                    .iter()
+                    .map(|&slot| (slot, D3D12_ROOT_PARAMETER_TYPE_CBV));
+                let srvs = shader
+                    .root_srvs
+                    .iter()
+                    .map(|&slot| (slot, D3D12_ROOT_PARAMETER_TYPE_SRV));
+                let uavs = shader
+                    .root_uavs
+                    .iter()
+                    .map(|&slot| (slot, D3D12_ROOT_PARAMETER_TYPE_UAV));
+                cbvs.chain(srvs).chain(uavs)
+            })
+            .collect();
+        views.sort_unstable_by_key(|&(slot, kind)| (slot, kind.0));
+        views.dedup();
+
+        let has_vertex = stages.iter().any(|(shader, _)| shader.stage == HwStage::Vs);
+        let graphics = has_vertex || stages.iter().any(|(shader, _)| shader.stage == HwStage::Ms);
+        let mut compute_bias_slots = [false; super::SLOT_VIEW_ADDRESSES as usize];
+        if let [(shader, _)] = stages
+            && shader.stage == HwStage::Cs
+        {
+            for entry in &shader.user_data {
+                if entry.root == RootType::Other(super::USER_VIEW_BIAS)
+                    && let Some(bounded) = compute_bias_slots.get_mut(usize::from(entry.slot))
+                {
+                    *bounded = true;
+                }
+            }
+        }
+
+        // A single range per bounded view, with capacity fixed before storing pointers.
+        let mut ranges = Vec::with_capacity(views.len());
+        for (slot, kind) in views {
+            let register = u32::from(slot);
+            let tlas = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                && (super::SLOT_TLAS_BASE..=super::SLOT_TLAS_MAX).contains(&slot);
+            let bounded = kind != D3D12_ROOT_PARAMETER_TYPE_CBV
+                && !tlas
+                && slot < super::SLOT_VIEW_ADDRESSES
+                && (graphics || compute_bias_slots[usize::from(slot)]);
+            let parameter = if bounded {
+                ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
+                        D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                    } else {
+                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                    },
+                    NumDescriptors: 1,
+                    BaseShaderRegister: register,
+                    RegisterSpace: super::ROOT_CBV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                });
+                root_cost += 1;
+                D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: &ranges[ranges.len() - 1],
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                }
+            } else {
+                root_cost += 2;
+                D3D12_ROOT_PARAMETER1 {
+                    ParameterType: kind,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: register,
+                            RegisterSpace: super::ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                }
+            };
+            parameters.push(parameter);
+        }
+
+        // The runtime serializes the same root constants and rejects an oversized
+        // signature. It does not change b0 into a root CBV when the cost exceeds 64.
+        if root_cost > 64 {
+            return Err(format!(
+                "translated root signature costs {root_cost} DWORDs (limit 64)"
+            ));
+        }
+        let mut flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        if has_vertex {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        }
+        Ok(Self {
+            parameters,
+            _ranges: ranges,
+            flags,
+        })
+    }
+}
+
+#[cfg(test)]
+mod root_layout_tests {
+    use super::*;
+    use crate::emit::UserData;
+
+    fn stage(stage: HwStage) -> HostShader {
+        HostShader {
+            stage,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            direct_heap: Default::default(),
+            table_access: Default::default(),
+            table_spans: Default::default(),
+            tlas_bindings: Vec::new(),
+            hw_rt_ray_query: false,
+            slot_memory_read_only: false,
+            raw_uav_tail_masks: Default::default(),
+        }
+    }
+
+    fn check_range(parameter: &D3D12_ROOT_PARAMETER1, slot: u8, kind: D3D12_DESCRIPTOR_RANGE_TYPE) {
+        assert_eq!(
+            parameter.ParameterType,
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
+        );
+        // SAFETY: the asserted discriminator selects DescriptorTable. The layout
+        // owns the range for the duration of this check.
+        let table = unsafe { parameter.Anonymous.DescriptorTable };
+        assert_eq!(table.NumDescriptorRanges, 1);
+        let range = unsafe { *table.pDescriptorRanges };
+        assert_eq!(range.RangeType, kind);
+        assert_eq!(range.BaseShaderRegister, u32::from(slot));
+        assert_eq!(range.RegisterSpace, crate::emit::ROOT_CBV_SPACE);
+        assert_eq!(range.NumDescriptors, 1);
+        assert_eq!(range.OffsetInDescriptorsFromTableStart, 0);
+        assert_eq!(
+            range.Flags,
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+        );
+    }
+
+    #[test]
+    fn translated_graphics_root_layout_matches_stage_order_and_view_kinds() {
+        let mut vertex = stage(HwStage::Vs);
+        let mut pixel = stage(HwStage::Ps);
+        vertex.root_cbvs = vec![3];
+        pixel.root_cbvs = vec![3];
+        pixel.root_srvs = vec![crate::emit::SLOT_STRIDES, crate::emit::SLOT_TLAS_BASE, 3];
+        pixel.root_uavs = vec![3];
+        let layout = TranslatedRootLayout::new(&[
+            (&vertex, D3D12_SHADER_VISIBILITY_VERTEX),
+            (&pixel, D3D12_SHADER_VISIBILITY_PIXEL),
+        ])
+        .unwrap();
+        let params = &layout.parameters;
+        assert_eq!(params.len(), 7);
+        assert_eq!(params[0].ShaderVisibility, D3D12_SHADER_VISIBILITY_VERTEX);
+        assert_eq!(params[1].ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
+        for (index, kind, slot) in [
+            (2, D3D12_ROOT_PARAMETER_TYPE_CBV, 3),
+            (
+                5,
+                D3D12_ROOT_PARAMETER_TYPE_SRV,
+                crate::emit::SLOT_TLAS_BASE,
+            ),
+            (6, D3D12_ROOT_PARAMETER_TYPE_SRV, crate::emit::SLOT_STRIDES),
+        ] {
+            assert_eq!(params[index].ParameterType, kind);
+            // SAFETY: the asserted discriminator selects Descriptor.
+            let desc = unsafe { params[index].Anonymous.Descriptor };
+            assert_eq!(desc.ShaderRegister, u32::from(slot));
+            assert_eq!(desc.RegisterSpace, crate::emit::ROOT_CBV_SPACE);
+            assert_eq!(desc.Flags, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE);
+        }
+        check_range(&params[3], 3, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+        check_range(&params[4], 3, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+        assert!(
+            layout
+                .flags
+                .contains(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
+        );
+
+        vertex.stage = HwStage::Ms;
+        let mesh = TranslatedRootLayout::new(&[(&vertex, D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+        assert!(
+            !mesh
+                .flags
+                .contains(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
+        );
+    }
+
+    #[test]
+    fn translated_compute_root_layout_enforces_root_constant_budget() {
+        let mut compute = stage(HwStage::Cs);
+        let view_bias = RootType::Other(crate::emit::USER_VIEW_BIAS);
+        compute.user_data = [
+            (59, 0, RootType::Constants),
+            (0, 4, view_bias),
+            (1, 6, view_bias),
+        ]
+        .into_iter()
+        .map(|(index, slot, root)| UserData {
+            index,
+            slot,
+            root,
+            dword: 0,
+        })
+        .collect();
+        compute.root_cbvs = vec![2];
+        compute.root_uavs = vec![6, 4];
+        let layout = TranslatedRootLayout::new(&[(&compute, D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+        let params = &layout.parameters;
+        assert_eq!(
+            params[0].ParameterType,
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+        );
+        // SAFETY: this root parameter holds Constants as asserted above.
+        assert_eq!(unsafe { params[0].Anonymous.Constants.Num32BitValues }, 60);
+        check_range(&params[2], 4, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+        check_range(&params[3], 6, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+        assert!(
+            !layout
+                .flags
+                .contains(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)
+        );
+
+        // An ordinary SRV has no view-bias marker and adds two DWORDs.
+        compute.root_srvs = vec![5];
+        assert_eq!(
+            TranslatedRootLayout::new(&[(&compute, D3D12_SHADER_VISIBILITY_ALL)])
+                .err()
+                .as_deref(),
+            Some("translated root signature costs 66 DWORDs (limit 64)"),
+        );
+    }
 }
 
 impl Host {
@@ -143,48 +428,7 @@ impl Host {
         &self,
         stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
     ) -> Result<ID3D12RootSignature, String> {
-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = stages
-            .iter()
-            .map(|&(s, vis)| D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Constants: D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: 0,
-                        RegisterSpace: super::USER_DATA_SPACE,
-                        Num32BitValues: s.user_data_dwords().max(1),
-                    },
-                },
-                ShaderVisibility: vis,
-            })
-            .collect();
-        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV.
-        let mut views: Vec<(u8, u8)> = stages
-            .iter()
-            .flat_map(|(s, _)| {
-                let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
-                let srvs = s.root_srvs.iter().map(|&r| (r, 1));
-                cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
-            })
-            .collect();
-        views.sort_unstable();
-        views.dedup();
-        for (slot, kind) in views {
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: match kind {
-                    1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    2 => D3D12_ROOT_PARAMETER_TYPE_UAV,
-                    _ => D3D12_ROOT_PARAMETER_TYPE_CBV,
-                },
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: u32::from(slot),
-                        RegisterSpace: super::ROOT_CBV_SPACE,
-                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
-                    },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            });
-        }
+        let layout = TranslatedRootLayout::new(stages)?;
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
         // SAFETY: the feature query writes the structure of the given size.
         // Older runtimes may not recognize OPTIONS19; that means no support.
@@ -222,13 +466,11 @@ impl Host {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
                 Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                    NumParameters: params.len() as u32,
-                    pParameters: params.as_ptr(),
+                    NumParameters: layout.parameters.len() as u32,
+                    pParameters: layout.parameters.as_ptr(),
                     NumStaticSamplers: samplers.len() as u32,
                     pStaticSamplers: samplers.as_ptr(),
-                    Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-                        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    Flags: layout.flags,
                 },
             },
         };
