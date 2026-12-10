@@ -1901,6 +1901,22 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
                 return CaseResult::Fail("P05 DepthBounds dedup or cached List1 reuse mismatch");
             }
         }
+
+        // 0x258 SetPixelShaderDepthForceZOrderX: legal BOOL values record
+        // list state and must never fail recording (D3D-08 regression).
+        ScarlettCommandList::SetGraphicsState258X(list.get(), 1u);
+        if (!list->pixelShaderDepthForceZOrder || FAILED(list->recordingStatus)) {
+            return CaseResult::Fail("P05 0x258 TRUE was rejected or not recorded as state");
+        }
+        ScarlettCommandList::SetGraphicsState258X(list.get(), 0u);
+        ScarlettCommandList::SetGraphicsState258X(list.get(), 0xFFFFFFFFu);
+        if (!list->pixelShaderDepthForceZOrder || FAILED(list->recordingStatus)) {
+            return CaseResult::Fail("P05 0x258 FALSE/TRUE(-1) transitions mismatch");
+        }
+        ScarlettCommandList::SetGraphicsState258X(list.get(), 0u);
+        if (list->pixelShaderDepthForceZOrder || FAILED(list->recordingStatus)) {
+            return CaseResult::Fail("P05 0x258 FALSE was not recorded as state");
+        }
     }
 
     // --- Phase B: Hardware fallback (!depthBoundsSupported) & Invalid Input Rejection ---
@@ -2009,8 +2025,15 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
             return CaseResult::Fail("P05 RestoreDesktopGraphicsAndHeapsAfterInternalBlit did not invalidate dedup");
         }
 
-        // C4. ClearState (vtable 0x58) invalidates cache.
+        // C4. ClearState (vtable 0x58) invalidates cache and resets 0x258 state.
+        ScarlettCommandList::SetGraphicsState258X(list.get(), 1u);
+        if (!list->pixelShaderDepthForceZOrder) {
+            return CaseResult::Fail("P05 0x258 state lost before ClearState check");
+        }
         fnClearState(list.get(), nullptr);
+        if (list->pixelShaderDepthForceZOrder) {
+            return CaseResult::Fail("P05 ClearState did not reset 0x258 state");
+        }
         const auto cl0 = SnapshotFixedFunctionDedupTelemetry();
         ScarlettCommandList::SetStencilRefX(list.get(), 0x33u);
         ScarlettCommandList::SetBlendFactorX(list.get(), bf);
@@ -2021,12 +2044,16 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
         }
 
         // C5. Close + Reset (vtable 0x50) advances recordingGeneration and invalidates cache.
+        ScarlettCommandList::SetGraphicsState258X(list.get(), 1u);
         const UINT64 gen0 = list->recordingGeneration;
         if (FAILED(ScarlettCommandList::Close(list.get())) ||
             FAILED(gpu.allocator->Reset()) ||
             FAILED(fnReset(list.get(), gpu.allocator.Get(), nullptr)) ||
             list->recordingGeneration <= gen0) {
             return CaseResult::Fail("P05 Close + Reset failed or did not advance recordingGeneration");
+        }
+        if (list->pixelShaderDepthForceZOrder) {
+            return CaseResult::Fail("P05 Close + Reset did not reset 0x258 state");
         }
         const auto rs0 = SnapshotFixedFunctionDedupTelemetry();
         ScarlettCommandList::SetStencilRefX(list.get(), 0x33u);
@@ -2052,10 +2079,17 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
             "}\n";
         static constexpr char kPs[] =
             "float4 main() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }\n";
+        // 0x258 oracle PS: writes SV_Depth explicitly; desktop late-Z is
+        // mandated for SV_Depth output, matching ForceZOrder=TRUE semantics.
+        static constexpr char kPsDepth[] =
+            "struct PSOut { float4 color : SV_Target; float depth : SV_Depth; };\n"
+            "PSOut main() { PSOut o; o.color = float4(0.0, 1.0, 0.0, 1.0); o.depth = 0.75; return o; }\n";
         std::vector<uint8_t> vsBc;
         std::vector<uint8_t> psBc;
+        std::vector<uint8_t> psDepthBc;
         if (!detail::CompileTestHlsl(kVs, "p05_vs.hlsl", "main", "vs_5_0", vsBc, reason) ||
-            !detail::CompileTestHlsl(kPs, "p05_ps.hlsl", "main", "ps_5_0", psBc, reason)) {
+            !detail::CompileTestHlsl(kPs, "p05_ps.hlsl", "main", "ps_5_0", psBc, reason) ||
+            !detail::CompileTestHlsl(kPsDepth, "p05_ps_depth.hlsl", "main", "ps_5_0", psDepthBc, reason)) {
             return ctx.requireGpu ? CaseResult::Fail(reason) : CaseResult::Blocked(reason);
         }
 
@@ -2104,6 +2138,18 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
         if (FAILED(gpu.device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(gfxPso.GetAddressOf())))) {
             return CaseResult::Blocked("P05 graphics PSO creation failed");
         }
+        ComPtr<ID3D12PipelineState> depthPso;
+        {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC depthDesc = psoDesc;
+            depthDesc.PS = {psDepthBc.data(), psDepthBc.size()};
+            depthDesc.DepthStencilState.DepthEnable = TRUE;
+            depthDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            depthDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            depthDesc.DepthStencilState.StencilEnable = FALSE;
+            if (FAILED(gpu.device->CreateGraphicsPipelineState(&depthDesc, IID_PPV_ARGS(depthPso.GetAddressOf())))) {
+                return CaseResult::Blocked("P05 depth-writing PSO creation failed");
+            }
+        }
 
         ComPtr<ID3D12DescriptorHeap> rtvHeap;
         ComPtr<ID3D12DescriptorHeap> dsvHeap;
@@ -2114,6 +2160,7 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
         ComPtr<ID3D12Resource> drawRt;
         ComPtr<ID3D12Resource> drawDs;
         ComPtr<ID3D12Resource> readbackBuf;
+        ComPtr<ID3D12Resource> depthReadbackBuf;
         D3D12_CLEAR_VALUE rtClear{};
         rtClear.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         rtClear.Color[2] = 1.0f;
@@ -2133,7 +2180,10 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
                 D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, &dsClear, drawDs, cleanup, true)) ||
             FAILED(gpu.CreateBuffer(
                 D3D12_HEAP_TYPE_READBACK, 4096u, D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_FLAG_NONE, readbackBuf, cleanup))) {
+                D3D12_RESOURCE_FLAG_NONE, readbackBuf, cleanup)) ||
+            FAILED(gpu.CreateBuffer(
+                D3D12_HEAP_TYPE_READBACK, 4096u, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, depthReadbackBuf, cleanup))) {
             return CaseResult::Blocked("P05 GPU draw resource creation failed");
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -2185,6 +2235,16 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
         ScarlettCommandList::SetBlendFactorX(list.get(), bfGreen);
         list->desktop->DrawInstanced(3u, 1u, 0u, 0u);
 
+        // Draw 3 (0x258 oracle): SV_Depth-writing PS under ForceZOrder=TRUE
+        // must record without failure and write depth 0.75 in the scissor rect.
+        ScarlettCommandList::SetGraphicsState258X(list.get(), 1u);
+        list->desktop->SetPipelineState(depthPso.Get());
+        list->desktop->DrawInstanced(3u, 1u, 0u, 0u);
+        ScarlettCommandList::SetGraphicsState258X(list.get(), 0u);
+        if (list->pixelShaderDepthForceZOrder || FAILED(list->recordingStatus)) {
+            return CaseResult::Fail("P05 0x258 TRUE around depth draw broke recording state");
+        }
+
         list->textureStates.RestoreResource(*list->desktop.Get(), drawRt.Get());
         list->textureStates.RestoreResource(*list->desktop.Get(), drawDs.Get());
 
@@ -2202,6 +2262,22 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
         list->desktop->CopyTextureRegion(&dLoc, 0u, 0u, 0u, &sLoc, nullptr);
         detail::EmitNativeTransition(
             list->desktop.Get(), drawRt.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+
+        const D3D12_RESOURCE_DESC dsDesc = drawDs->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpDepth{};
+        UINT dsRows = 0u;
+        UINT64 dsRowBytes = 0ull;
+        UINT64 dsTotalBytes = 0ull;
+        gpu.device->GetCopyableFootprints(&dsDesc, 0u, 1u, 0ull, &fpDepth, &dsRows, &dsRowBytes, &dsTotalBytes);
+        detail::EmitNativeTransition(
+            list->desktop.Get(), drawDs.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const D3D12_TEXTURE_COPY_LOCATION dDepthLoc = detail::MakeFootprintCopyLoc(depthReadbackBuf.Get(), fpDepth);
+        const D3D12_TEXTURE_COPY_LOCATION sDepthLoc = detail::MakeSubresourceCopyLoc(drawDs.Get(), 0u);
+        list->desktop->CopyTextureRegion(&dDepthLoc, 0u, 0u, 0u, &sDepthLoc, nullptr);
+        detail::EmitNativeTransition(
+            list->desktop.Get(), drawDs.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
 
         if (FAILED(ScarlettCommandList::Close(list.get()))) {
@@ -2235,6 +2311,26 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
         }
         if (botRightPx != std::array<uint8_t, 4u>{0u, 0u, 255u, 255u}) {
             return CaseResult::Fail("P05 bottom-right clipped pixel mismatch (scissor clipping failed)");
+        }
+
+        std::vector<uint8_t> depthBytes(static_cast<size_t>(dsTotalBytes), 0u);
+        if (!gpu.ReadbackBytes(depthReadbackBuf.Get(), 0u, depthBytes.data(), depthBytes.size())) {
+            return CaseResult::Fail("P05 0x258 depth readback failed");
+        }
+        {
+            const size_t off = static_cast<size_t>(1u) * fpDepth.Footprint.RowPitch + static_cast<size_t>(5u) * 4u;
+            uint32_t packed = 0u;
+            std::memcpy(&packed, depthBytes.data() + off, sizeof(packed));
+            const uint32_t depth24 = packed & 0xFFFFFFu;
+            const uint32_t expected24 = static_cast<uint32_t>(0.75f * 16777215.0f);
+            const uint32_t delta = depth24 > expected24 ? depth24 - expected24 : expected24 - depth24;
+            if (delta > 2u) {
+                char failMsg[160]{};
+                std::snprintf(failMsg, sizeof(failMsg),
+                    "P05 0x258 SV_Depth mismatch packed=0x%08X depth24=0x%06X expected=0x%06X",
+                    packed, depth24, expected24);
+                return CaseResult::Fail(failMsg);
+            }
         }
     }
 

@@ -387,22 +387,22 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDepthBoundsX(ScarlettCommandList*
 
 
 
-// Report the recording failure through Close and queue validation.
+// SetPixelShaderDepthForceZOrderX (0x258): any nonzero BOOL requests
+// late-Z pixel depth ordering for subsequent draws. Desktop D3D12 exposes
+// no per-list command for this; the state is retained on the list (reset by
+// Reset/ClearState). Pixel shaders that write SV_Depth already force late-Z
+// on desktop hardware, which is the documented use of this state.
 void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsState258X(ScarlettCommandList* self, UINT value)
 {
-    if (value == 0) {
-        if (pc_compat::TraceEnabled()) {
-            static std::atomic<uint64_t> s_state258NoopTrace{0};
-            if (pc_compat::ShouldSampleHotTrace(s_state258NoopTrace, FAILED(self->recordingStatus))) {
-                pc_compat::Trace("[pc_compat] Scarlett graphics state 0x258 diagnostic-noop list=%p pso=%p value=%u status=0x%08lX",
-                                 self, self->graphicsPipelineIdentity, value, static_cast<DWORD>(self->recordingStatus));
-            }
+    self->pixelShaderDepthForceZOrder = value != 0u;
+    if (pc_compat::TraceEnabled()) {
+        static std::atomic<uint64_t> s_state258Trace{0};
+        if (pc_compat::ShouldSampleHotTrace(s_state258Trace, self->pixelShaderDepthForceZOrder)) {
+            pc_compat::Trace("[pc_compat] Scarlett graphics state 0x258 force-z-order list=%p pso=%p raw=%u state=%u status=0x%08lX",
+                             self, self->graphicsPipelineIdentity, value,
+                             self->pixelShaderDepthForceZOrder ? 1u : 0u,
+                             static_cast<DWORD>(self->recordingStatus));
         }
-        return;
-    }
-    const HRESULT hr = E_INVALIDARG;
-    if (SUCCEEDED(self->recordingStatus)) {
-        self->RecordFailure("SetGraphicsState258X", 0x258, _ReturnAddress(), hr, value);
     }
 }
 

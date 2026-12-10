@@ -2127,6 +2127,12 @@ struct ScarlettCommandList {
     bool hasLastDepthBounds = false;
     FLOAT lastDepthBoundsMin = 0.0f;
     FLOAT lastDepthBoundsMax = 1.0f;
+    // SetPixelShaderDepthForceZOrderX (0x258): late-Z forcing is a
+    // recording-state property of the list; desktop D3D12 has no per-list
+    // equivalent command, so the value is retained for lifecycle and for
+    // translated-draw decisions. Shaders that write SV_Depth already force
+    // late-Z on desktop hardware.
+    bool pixelShaderDepthForceZOrder = false;
     UINT lastStencilRef = 0u;
     std::array<FLOAT, 4> lastBlendFactor{1.0f, 1.0f, 1.0f, 1.0f};
     CachedDeviceFeatures cachedFeatures{};

@@ -2114,6 +2114,7 @@ HRESULT ResetCommandListWithInitialState(
         self->lastDepthBoundsMin = 0.0f;
         self->lastDepthBoundsMax = 1.0f;
     }
+    self->pixelShaderDepthForceZOrder = false;
     self->lastStencilRef = 0u;
     self->lastBlendFactor = {1.0f, 1.0f, 1.0f, 1.0f};
     if (!self->stream.Reset({})) {
@@ -2243,6 +2244,7 @@ void STDMETHODCALLTYPE VTableClearState(
     self->hasLastDepthBounds = false;
     self->lastDepthBoundsMin = 0.0f;
     self->lastDepthBoundsMax = 1.0f;
+    self->pixelShaderDepthForceZOrder = false;
     self->lastStencilRef = 0u;
     self->lastBlendFactor = {1.0f, 1.0f, 1.0f, 1.0f};
     self->vertexBufferStaging.pendingVbValidMask = 0u;
