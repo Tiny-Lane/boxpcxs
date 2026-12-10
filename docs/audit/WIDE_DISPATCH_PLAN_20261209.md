@@ -1,7 +1,7 @@
 # 宽派发（Wide Dispatch）实施方案
 
 > 关联条目：`D3D12_RUNTIME_REWORK_20261208.md` P04-WideDispatch。
-> 状态：第一阶段（宿主分段分解工具）已实施；转码器 ABI、宿主录制分段、间接展开与包再生待后续阶段。
+> 状态：第一阶段（宿主分段分解工具）已实施；第二阶段（转码器 ABI 发射）已在 vicebox 隔离分支 `wide-dispatch-abi`（提交 `50d0b7c`）实施，待主检出无关改动收口后合入；第三阶段宿主直接分段已接线（能力门控，未再生包不触发）；间接展开与包再生待后续阶段。
 
 ## 1. 问题与现行边界
 
@@ -51,9 +51,14 @@ Xbox 侧组数上限与桌面宿主上限不同：X 轴组数可达 `1048576`（
 
 1. （已完成）宿主分段分解工具与定向断言（`test_recording_cpu.cpp`
    `TestTranslatedDispatchGeometry` 覆盖边界 65535/65536 与最大值 1048576  tiling）。
-2. vicebox 转码器 ABI：新增偏移根字、组 ID 发射点加法、包特性位与发射测试
-   （仓库独立提交，不触及工作树无关改动）。
-3. 本仓根签名合成预留偏移根字与预算守卫；直接路径分段录制（环境开关门控）。
+2. （已实施，待合入）vicebox 转码器 ABI：偏移根字 `USER_DISPATCH_GROUP_OFFSET_X`
+   （0x109）已在隔离分支发射（组 ID 与计数部分组路径），包用户数据中出现该根字即为能力门；
+   主检出另有无关未提交改动，合入须在其收口后进行。
+3. （已接线）本仓宿主侧：根字常量与填充通道（`kUserDispatchGroupOffsetX`、
+   `SpecialUserDataContext::dispatchGroupOffsetX`）、直接路径分段录制
+   （`core/d3d12_xs_cmdlist_binding.cpp`，能力由计划用户数据中根字存在性决定，
+   未再生的包不触发）。根签名合成的预算预留与现行用户数据块一致，无需额外逻辑：
+   根字随包用户数据条目进入用户数据块，成本守卫仍为 `markParameter`。
 4. 间接转换着色器展开与桌面签名 CONSTANT 项；更新 `test_indirect_payload` 宽轴记账。
 5. 包再生（`.pcshp`）与 PSO 预热；宽轴 GPU 验证：直接与间接
    `Dispatch(65536,1,1)`、`Dispatch(1048576,1,1)` 内核写回
