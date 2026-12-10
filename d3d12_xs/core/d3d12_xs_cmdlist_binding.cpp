@@ -3007,6 +3007,11 @@ void ScarlettCommandList::DispatchCommon(
     if (threadGroupCountX == 0u || threadGroupCountY == 0u || threadGroupCountZ == 0u) {
         return;
     }
+    // Pending title/post-dispatch barriers must not survive a dispatch
+    // boundary: they are otherwise flushed only at graphics preparation,
+    // seal, or close, leaving compute-to-compute dependencies without an
+    // intervening barrier in the native stream (C05-Indoor flicker).
+    cmdlist_core_detail::FlushPendingBarriersIfAny(self);
     const void* const curTitlePso = self->computeRecording.ActiveTitlePso();
 
     HRESULT demandPsoHr = S_FALSE;
@@ -3205,6 +3210,8 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         RestoreTextureStates();
     }
+    // Same dispatch-boundary barrier rule as DispatchCommon.
+    cmdlist_core_detail::FlushPendingBarriersIfAny(this);
     // The outer recorder invalidates native state when a clamp really runs.
     // Appending to an existing batch emits no clamp, so its bindings may survive.
     // The outer indirect recorder resolves demand before recording any clamp
