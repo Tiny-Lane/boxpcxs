@@ -1,7 +1,7 @@
 #include "scarlett_memory_domains.h"
 #include "scarlett_mapped_identity.h"
 
-#include "../../page_audit_ring.h"
+#include "../../common/page_audit_ring.h"
 #include "../../common/title_hooks_abi.h"
 #include "../../xmem/xmem_region_metadata.h"
 
@@ -13,8 +13,6 @@ namespace pc_compat {
 namespace {
 
 constexpr uint64_t kUnbounded = (std::numeric_limits<uint64_t>::max)();
-constexpr uint64_t kDirectGpuUploadMaxBytes = 4ull * 1024ull * 1024ull;
-constexpr uint64_t kDirectGpuUploadHeadroomPercent = 25ull;
 
 #ifdef PAGE_GRAPHICS_NOACCESS
 static_assert(kPageGraphicsNoAccess == PAGE_GRAPHICS_NOACCESS,
@@ -104,10 +102,6 @@ ScarlettXMemBandwidthHint DecodeBandwidthHintFromFlags(uint64_t flags) noexcept 
     }
 }
 
-constexpr uint64_t Percent(uint64_t bytes, uint64_t percent) noexcept {
-    return (bytes / 100) * percent + (bytes % 100) * percent / 100;
-}
-
 D3D12_HEAP_PROPERTIES Heap(D3D12_HEAP_TYPE type, uint32_t nodeIndex) noexcept {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = type;
@@ -180,13 +174,6 @@ MemoryUse ClassifyScarlettResourceUseEffective(const ScarlettResourcePlacementRe
     return MemoryUse::GpuResource;
 }
 
-uint64_t ComputeDynamicDirectGpuUploadLimit(uint64_t availableLocalUploadHeadroomBytes) noexcept {
-    if (availableLocalUploadHeadroomBytes == 0) {
-        return 0;
-    }
-    return Percent(availableLocalUploadHeadroomBytes, kDirectGpuUploadHeadroomPercent);
-}
-
 bool TrySelectInPlaceZeroCopy(const ScarlettResourcePlacementRequest& request,
                               const ScarlettPlacementEnvironment& env,
                               const ScarlettXMemSemantics& xmemSem,
@@ -210,10 +197,8 @@ bool TrySelectInPlaceZeroCopy(const ScarlettResourcePlacementRequest& request,
         (xmemSem.isDemandCommit && !xmemSem.isCommittedKnown)) {
         return false;
     }
-    // Discrete-GPU GPU-optimal-bandwidth allocations stay in L1/DEFAULT unless
-    // local VRAM is exhausted and non-local memory has room.
-    if (preferL1ForGpuOptimalBandwidth &&
-        !(request.localVramBudgetExhausted && !request.nonLocalUnderPressure)) {
+    // Respect the title's GPU-optimal bandwidth hint on discrete adapters.
+    if (preferL1ForGpuOptimalBandwidth) {
         return false;
     }
 
@@ -281,14 +266,8 @@ bool TrySelectInPlaceZeroCopy(const ScarlettResourcePlacementRequest& request,
         return false;
     }
 
-    const uint64_t spillThreshold = (request.largeBufferSpillBytes > 0ull)
-        ? request.largeBufferSpillBytes
-        : kScarlettDefaultLargeBufferSpillBytes;
     const bool baseBenefits =
-        request.isLongLivedPool ||
-        request.byteSize >= spillThreshold ||
-        request.localVramUnderPressure ||
-        request.nonLocalUnderPressure;
+        request.isLongLivedPool || request.byteSize >= kScarlettDefaultLargeBufferSpillBytes;
     const bool xmemBenefits =
         !preferL1ForGpuOptimalBandwidth &&
         xmemSem.gpuReadOnlyKnown &&
@@ -318,30 +297,9 @@ bool CanUseDirectGpuUploadHeap(const ScarlettResourcePlacementRequest& request,
     if (effectiveGpuWrite || effectiveCpuReadback || request.byteSize == 0ull) {
         return false;
     }
-    if (request.uploadPathOnly) {
-        return true;
-    }
-    if (!effectiveCpuWriteFrequent || request.hasTitleAddress || request.localVramUnderPressure) {
-        return false;
-    }
-    uint64_t limit = 0;
-    if (request.availableLocalUploadHeadroomBytes.has_value()) {
-        const uint64_t headroom = *request.availableLocalUploadHeadroomBytes;
-        limit = ComputeDynamicDirectGpuUploadLimit(headroom);
-        if (limit == 0 || request.byteSize > headroom) {
-            return false;
-        }
-        if (env.maxSingleDirectUploadBytes != 0ull) {
-            limit = (std::min)(limit, env.maxSingleDirectUploadBytes);
-        }
-        if (request.maxDirectGpuUploadBytes != 0) {
-            limit = (std::min)(limit, request.maxDirectGpuUploadBytes);
-        }
-    } else {
-        limit = request.maxDirectGpuUploadBytes ? request.maxDirectGpuUploadBytes
-                                                : kDirectGpuUploadMaxBytes;
-    }
-    return request.byteSize <= limit;
+    // Staging-only requests may have a title address, but still consume the same BAR aperture.
+    return (request.uploadPathOnly || (effectiveCpuWriteFrequent && !request.hasTitleAddress)) &&
+        request.byteSize <= (std::min)(env.maxSingleDirectUploadBytes, kScarlettDirectGpuUploadMaxBytes);
 }
 
 PfnXMemCompatQueryRegionMetadata ResolveXMemQueryRegionMetadataFn() noexcept
@@ -894,9 +852,7 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
                     D3D12_RESOURCE_STATE_COMMON, false);
             }
         }
-        if (requestedUpload && !request.hasTitleAddress &&
-            (!decision.preferL1ForGpuOptimalBandwidth ||
-             (request.localVramBudgetExhausted && !request.nonLocalUnderPressure))) {
+        if (requestedUpload && !request.hasTitleAddress && !decision.preferL1ForGpuOptimalBandwidth) {
             return finishShared(
                 ScarlettBackingStrategy::SystemUploadHeap, MemoryPool::SharedTransfer,
                 Heap(D3D12_HEAP_TYPE_UPLOAD, node), D3D12_RESOURCE_STATE_GENERIC_READ, false);
@@ -934,31 +890,14 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
         break;
     }
 
-    if (!env.architecture.uma && env.hasLiveBudget) {
-        const auto spillToSharedL0 = [&]() noexcept {
-            decision.strategy = ScarlettBackingStrategy::SharedNonLocalL0;
-            decision.placement.primaryPool = MemoryPool::SharedLocal;
-            decision.placement.primary = CustomHeap(
-                D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_MEMORY_POOL_L0, node);
-        };
-        const uint64_t spillThreshold = (request.largeBufferSpillBytes > 0ull)
-            ? request.largeBufferSpillBytes
-            : kScarlettDefaultLargeBufferSpillBytes;
-        if (isRtOrDs || decision.preferL1ForGpuOptimalBandwidth) {
-            if (request.localVramBudgetExhausted && !request.nonLocalUnderPressure) {
-                spillToSharedL0();
-            }
-        } else {
-            const bool prefersNonLocalSize =
-                isBuffer && effectiveCpuWriteFrequent && request.byteSize >= spillThreshold;
-            const bool shouldSpillL0 =
-                (request.localVramBudgetExhausted || request.localVramUnderPressure ||
-                 prefersNonLocalSize) &&
-                (!request.nonLocalUnderPressure || request.localVramBudgetExhausted);
-            if (shouldSpillL0) {
-                spillToSharedL0();
-            }
-        }
+    // Large, CPU-updated buffers can use discrete non-local memory without a pressure sample.
+    if (!env.architecture.uma && isBuffer && !isRtOrDs &&
+        !decision.preferL1ForGpuOptimalBandwidth && effectiveCpuWriteFrequent &&
+        request.byteSize >= kScarlettDefaultLargeBufferSpillBytes) {
+        decision.strategy = ScarlettBackingStrategy::SharedNonLocalL0;
+        decision.placement.primaryPool = MemoryPool::SharedLocal;
+        decision.placement.primary = CustomHeap(
+            D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_MEMORY_POOL_L0, node);
     }
 
     return decision;
@@ -1066,8 +1005,7 @@ const StreamingPageGlobals& GetStreamingPageGlobals() noexcept {
     static const auto globals = []() noexcept {
         StreamingPageGlobals result{};
         const auto* hooks = BoxPcXsLoadTitleHooksFromEnv();
-        if (!hooks || hooks->structSize < sizeof(BoxPcXsTitleHooksV1) ||
-            !hooks->queryStreamingPageGlobals ||
+        if (!BOXPCXS_TITLE_HOOK_HAS(hooks, queryStreamingPageGlobals) ||
             !hooks->queryStreamingPageGlobals(
                 &result.tablePointer, &result.cpuBase, &result.gpuBase, &result.regionBytes)) {
             return StreamingPageGlobals{};

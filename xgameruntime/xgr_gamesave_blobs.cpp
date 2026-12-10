@@ -18,7 +18,45 @@ struct UpdateReservation
         std::lock_guard<std::mutex> lock(state.mutex);
         update->inFlight = false;
     }
+
+    HRESULT Commit() const {
+        const HRESULT hr = CommitUpdateToDisk(update.get());
+        if (FAILED(hr)) return hr;
+        // Only this reservation can access the pending inputs until it clears
+        // inFlight. Free the blob storage before taking the handle-table mutex.
+        update->pendingOps.clear();
+        update->opOrder.clear();
+        update->pendingBytes = 0;
+        auto& state = GetGameSaveState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        update->submitted = true;
+        return hr;
+    }
 };
+
+HRESULT ReserveUpdate(void* handle, std::shared_ptr<UpdateReservation>& reservation) noexcept
+{
+    try {
+        auto& state = GetGameSaveState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        const auto it = state.updates.find(handle);
+        if (it == state.updates.end()) return E_INVALIDARG;
+        if (it->second->submitted || it->second->inFlight) return kHrGameSaveHandleExpired;
+        reservation = std::make_shared<UpdateReservation>(it->second);
+        it->second->inFlight = true;
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+}
+
+std::shared_ptr<const GameSaveContainerHandleObj> FindContainer(void* handle)
+{
+    auto& state = GetGameSaveState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto it = state.containers.find(handle);
+    return it != state.containers.end() ? it->second : nullptr;
+}
 } // namespace
 
 std::uint64_t WINAPI GameSaveEnumerateBlobInfoByName(StubObject*, void* container,
@@ -31,12 +69,8 @@ std::uint64_t WINAPI GameSaveEnumerateBlobInfoByName(StubObject*, void* containe
     std::vector<BlobDiskEntry> items;
     std::string containerName;
     {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.containers.count(container) == 0) {
-            return static_cast<std::uint64_t>(E_INVALIDARG);
-        }
-        const auto& cont = state.containers.at(container);
+        const auto cont = FindContainer(container);
+        if (!cont) return static_cast<std::uint64_t>(E_INVALIDARG);
         containerName = cont->containerName;
         GameSaveDiskLock diskLock(cont->rootDir);
         if (FAILED(diskLock.Status())) return static_cast<std::uint64_t>(diskLock.Status());
@@ -104,13 +138,11 @@ std::uint64_t WINAPI GameSaveReadBlobDataSync(StubObject*, void* container, cons
     std::string containerName;
     HRESULT hr = S_OK;
     {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.containers.count(container) == 0) {
+        const auto cont = FindContainer(container);
+        if (!cont) {
             *countOfBlobs = 0;
             return static_cast<std::uint64_t>(E_INVALIDARG);
         }
-        const auto& cont = state.containers.at(container);
         containerName = cont->containerName;
         hr = ReadBlobsFromContainerDir(cont->containerDir, blobNames, *countOfBlobs, blobs);
     }
@@ -148,14 +180,8 @@ std::uint64_t WINAPI GameSaveReadBlobDataAsync(StubObject*, void* container, con
         if (!ValidBlobName(blobNames[i])) return static_cast<std::uint64_t>(E_INVALIDARG);
         names.emplace_back(blobNames[i]);
     }
-    std::shared_ptr<GameSaveContainerHandleObj> cont;
-    {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        const auto it = state.containers.find(container);
-        if (it == state.containers.end()) return static_cast<std::uint64_t>(E_INVALIDARG);
-        cont = it->second;
-    }
+    auto cont = FindContainer(container);
+    if (!cont) return static_cast<std::uint64_t>(E_INVALIDARG);
     return static_cast<std::uint64_t>(StartGameSaveAsync(GameSaveOperationKind::Read, async,
         [cont = std::move(cont), names = std::move(names)](GameSaveAsyncOperation& res) {
             std::vector<const char*> namePointers;
@@ -281,21 +307,17 @@ std::uint64_t WINAPI GameSaveSubmitBlobDelete(StubObject*, void* update, const c
 
 std::uint64_t WINAPI GameSaveSubmitUpdate(StubObject*, void* update)
 {
-    auto& state = GetGameSaveState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    if (state.updates.count(update) == 0) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    const auto& upd = state.updates.at(update);
-    if (upd->inFlight) return static_cast<std::uint64_t>(kHrGameSaveHandleExpired);
-    const std::string containerName = upd->containerName;
-    const std::size_t opCount = upd->opOrder.size();
-    const HRESULT hr = CommitUpdateToDisk(upd.get());
+    std::shared_ptr<UpdateReservation> reservation;
+    const HRESULT reserveHr = ReserveUpdate(update, reservation);
+    if (FAILED(reserveHr)) return static_cast<std::uint64_t>(reserveHr);
+    const auto& upd = *reservation->update;
+    const std::size_t opCount = upd.opOrder.size();
+    const HRESULT hr = reservation->Commit();
     if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 32) {
             Trace("GameSave::SubmitUpdate container=%s ops=%zu -> 0x%08lX",
-                  containerName.c_str(), opCount, static_cast<unsigned long>(hr));
+                  upd.containerName.c_str(), opCount, static_cast<unsigned long>(hr));
         }
     }
     return static_cast<std::uint64_t>(hr);
@@ -305,23 +327,13 @@ std::uint64_t WINAPI GameSaveSubmitUpdateAsync(StubObject*, void* update, XAsync
 {
     if (!async) return static_cast<std::uint64_t>(E_INVALIDARG);
     std::shared_ptr<UpdateReservation> reservation;
-    {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        const auto it = state.updates.find(update);
-        if (it == state.updates.end()) return static_cast<std::uint64_t>(E_INVALIDARG);
-        if (it->second->submitted || it->second->inFlight)
-            return static_cast<std::uint64_t>(kHrGameSaveHandleExpired);
-        reservation = std::make_shared<UpdateReservation>(it->second);
-        it->second->inFlight = true;
-    }
+    const HRESULT hr = ReserveUpdate(update, reservation);
+    if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
     // Begin failure or cancellation destroys the reservation without I/O.
     // Accepted work owns the update even if the caller closes its handle.
     return static_cast<std::uint64_t>(StartGameSaveAsync(GameSaveOperationKind::Submit, async,
         [reservation = std::move(reservation)](GameSaveAsyncOperation&) {
-            auto& state = GetGameSaveState();
-            std::lock_guard<std::mutex> lock(state.mutex);
-            return CommitUpdateToDisk(reservation->update.get());
+            return reservation->Commit();
         }));
 }
 

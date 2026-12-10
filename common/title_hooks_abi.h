@@ -8,6 +8,7 @@
 #endif
 
 #include <windows.h>
+#include "win32_module_pinning.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -15,9 +16,9 @@
 // modules (boxpcxs) from optional title-specific hot-patch / hook DLLs
 // loaded dynamically at runtime via PC_COMPAT_TITLE_HOOKS_DLL.
 //
-// Loader-lock rule: never invoke LoadLibraryW inside DllMain. Generic modules
-// load PC_COMPAT_TITLE_HOOKS_DLL lazily on their first API call outside DllMain
-// (or accept explicit registration via PcCompatFfxRegisterTitleHooks).
+// The native Host installs startup hooks before deferred title TLS and entry.
+// Standalone modules load the optional provider at their first applicable
+// call outside DllMain. Successful providers stay mapped for process lifetime.
 
 inline constexpr uint32_t kBoxPcXsTitleHooksAbiVersion = 1u;
 
@@ -158,47 +159,64 @@ struct BoxPcXsTitleHooksV1 {
         const uint64_t** tablePointer, const uint64_t** cpuBase,
         const uint64_t** gpuBase, const uint64_t** regionBytes);
     HRESULT (__cdecl* reserveDisplayMemory)(SIZE_T bytes, void** memory);
-    // Take the current thread's last verified writeback. The full address and
-    // byte length must match. Each request invalidates the pending notification.
-    int (__cdecl* takeCpuBufferWriteback)(
-        uint64_t titleAddress, size_t bytes, void* destination);
 };
+
+#define BOXPCXS_TITLE_HOOK_HAS(hooks, field) \
+    ((hooks) && (hooks)->structSize >= offsetof(BoxPcXsTitleHooksV1, field) + sizeof((hooks)->field) && \
+     (hooks)->field)
 
 using PfnBoxPcXsGetTitleHooksV1 =
     const BoxPcXsTitleHooksV1* (__cdecl*)(uint32_t requestedAbiVersion);
 using PfnPcCompatFfxRegisterTitleHooks =
     int (__cdecl*)(const BoxPcXsFfxTitleHooksV1* hooks);
 
+// Title providers submit exact expected/replacement bytes to the same writer as
+// the CPU ISA VEH. A provider never mutates live title code directly.
+inline constexpr char kBoxPcXsWriteTitleCodeExport[] = "BoxPcXsWriteTitleCodeV1";
+struct BoxPcXsTitleCodePatchV1 {
+    void* target;
+    const void* expected;
+    const void* replacement;
+    SIZE_T length;
+};
+using PfnBoxPcXsWriteTitleCode = BOOL (WINAPI*)(const BoxPcXsTitleCodePatchV1*, SIZE_T) noexcept;
+
+inline PfnBoxPcXsWriteTitleCode BoxPcXsFindTitleCodeWriter() noexcept
+{
+    HMODULE xmem = nullptr;
+    if (!::GetModuleHandleExW(0, L"xmem.dll", &xmem)) return nullptr;
+    const auto writer = reinterpret_cast<PfnBoxPcXsWriteTitleCode>(
+        ::GetProcAddress(xmem, kBoxPcXsWriteTitleCodeExport));
+    const bool pinned = writer && pc_compat::PinModuleContainingAddress(xmem);
+    ::FreeLibrary(xmem);
+    return pinned ? writer : nullptr;
+}
+
 // Safe helper to load an optional title-hooks DLL outside DllMain via
-// PC_COMPAT_TITLE_HOOKS_DLL. Returns nullptr when unset or unavailable.
+// PC_COMPAT_TITLE_HOOKS_DLL. The returned callbacks and title code branches
+// can outlive the caller's LoadLibrary reference, so retain them for process lifetime.
 inline const BoxPcXsTitleHooksV1* BoxPcXsLoadTitleHooksFromEnv() noexcept
 {
-    wchar_t pathBuf[1024]{};
-    const DWORD len = ::GetEnvironmentVariableW(
-        L"PC_COMPAT_TITLE_HOOKS_DLL",
-        pathBuf,
-        static_cast<DWORD>(sizeof(pathBuf) / sizeof(pathBuf[0])));
-    if (len == 0u || len >= (sizeof(pathBuf) / sizeof(pathBuf[0]))) {
-        return nullptr;
-    }
-    pathBuf[len] = L'\0';
-    HMODULE mod = ::GetModuleHandleW(pathBuf);
-    if (!mod) {
-        mod = ::LoadLibraryW(pathBuf);
-    }
-    if (!mod) {
-        return nullptr;
-    }
-    auto getFn = reinterpret_cast<PfnBoxPcXsGetTitleHooksV1>(
-        ::GetProcAddress(mod, "BoxPcXsGetTitleHooksV1"));
-    if (!getFn) {
-        return nullptr;
-    }
-    const BoxPcXsTitleHooksV1* hooks = getFn(kBoxPcXsTitleHooksAbiVersion);
-    if (!hooks ||
-        hooks->abiVersion != kBoxPcXsTitleHooksAbiVersion ||
-        hooks->structSize < offsetof(BoxPcXsTitleHooksV1, queryStreamingPageGlobals)) {
-        return nullptr;
-    }
-    return hooks;
+    static const BoxPcXsTitleHooksV1* const validated = []() noexcept -> const BoxPcXsTitleHooksV1* {
+        wchar_t pathBuf[1024]{};
+        constexpr DWORD pathCapacity = sizeof(pathBuf) / sizeof(pathBuf[0]);
+        const DWORD len = ::GetEnvironmentVariableW(
+            L"PC_COMPAT_TITLE_HOOKS_DLL", pathBuf, pathCapacity);
+        if (len == 0u || len >= pathCapacity) return nullptr;
+
+        // Hold an ordinary reference while calling and validating the optional provider.
+        const HMODULE module = ::LoadLibraryW(pathBuf);
+        if (!module) return nullptr;
+        const auto getFn = reinterpret_cast<PfnBoxPcXsGetTitleHooksV1>(
+            ::GetProcAddress(module, "BoxPcXsGetTitleHooksV1"));
+        const auto* hooks = getFn ? getFn(kBoxPcXsTitleHooksAbiVersion) : nullptr;
+        if (!hooks || hooks->abiVersion != kBoxPcXsTitleHooksAbiVersion ||
+            hooks->structSize < offsetof(BoxPcXsTitleHooksV1, queryStreamingPageGlobals) ||
+            !pc_compat::PinModuleContainingAddress(module)) {
+            hooks = nullptr;
+        }
+        ::FreeLibrary(module);
+        return hooks;
+    }();
+    return validated;
 }

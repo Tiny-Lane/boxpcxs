@@ -5,7 +5,7 @@
 #include "../uma/uma_budget_trim.h"
 #include "../../memory/scarlett_memory_domains.h"
 #include "../../scarlett_gpu_written_tracker.h"
-#include "../../scarlett_sha256.h"
+#include "../../../common/sha256.h"
 
 #include <bit>
 #include <cstdio>

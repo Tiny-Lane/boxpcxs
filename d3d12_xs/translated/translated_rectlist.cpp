@@ -14,6 +14,8 @@
 namespace pc_compat::translated_gfx {
 namespace {
 
+constexpr uint32_t kRectListVertexCount = 6u;
+
 inline uint32_t ReadU32Le(const uint8_t* p) noexcept
 {
     uint32_t v = 0u;
@@ -207,6 +209,7 @@ uint8_t MapSystemValueToDxilSemanticKind(uint32_t sysVal) noexcept
     case 3u: return 7u;  // SV_CullDistance -> CullDistance
     case 4u: return 4u;  // SV_RenderTargetArrayIndex -> RenderTargetArrayIndex
     case 5u: return 5u;  // SV_ViewportArrayIndex -> ViewportArrayIndex
+    case 7u: return 10u; // SV_PrimitiveID -> PrimitiveID
     default: return 0u;
     }
 }
@@ -248,6 +251,16 @@ uint8_t ElementInterpolationMode(const RectListSignatureElement& elem) noexcept
     return 2u; // Linear
 }
 
+uint8_t SignatureInterpolationMode(const RectListSignature& sig,
+                                   const RectListSignatureElement& element, bool isOutput) noexcept
+{
+    // A PS can pack a nointerpolation float alongside SV_PrimitiveID. GS output
+    // must use one mode for that row; its input remains compatible with the VS.
+    if (isOutput && sig.primitiveIdOutput &&
+        element.registerIndex == sig.primitiveIdOutput->registerIndex) return 1u;
+    return ElementInterpolationMode(element);
+}
+
 bool ElementUsesIntegerOps(const RectListSignatureElement& elem) noexcept
 {
     return elem.componentType == 1u || elem.componentType == 2u;
@@ -287,7 +300,8 @@ std::vector<uint8_t> BuildSignatureChunkPayload(
     const RectListSignature& sig,
     bool isOutput)
 {
-    const uint32_t count = static_cast<uint32_t>(sig.elements.size());
+    const uint32_t inputCount = static_cast<uint32_t>(sig.elements.size());
+    const uint32_t count = inputCount + (isOutput && sig.primitiveIdOutput ? 1u : 0u);
     std::vector<uint8_t> out;
     out.reserve(8u + static_cast<size_t>(count) * 32u + 128u);
     AppendU32Le(out, count);
@@ -299,7 +313,7 @@ std::vector<uint8_t> BuildSignatureChunkPayload(
 
     std::unordered_map<std::string, uint32_t> nameOffsets;
     for (uint32_t i = 0u; i < count; ++i) {
-        const auto& e = sig.elements[i];
+        const auto& e = i < inputCount ? sig.elements[i] : *sig.primitiveIdOutput;
         uint32_t nameOff = 0u;
         const auto it = nameOffsets.find(e.semanticName);
         if (it != nameOffsets.end()) {
@@ -332,19 +346,41 @@ std::vector<uint8_t> BuildSignatureChunkPayload(
         std::memcpy(out.data() + entryOff + 28u, &minPrec, 4u);
     }
 
+    if (count > inputCount) {
+        // Signature metadata indices follow declaration order. DXBC chunks
+        // sort the packed records by register and starting component instead.
+        const auto& primitive = *sig.primitiveIdOutput;
+        const auto beforePrimitive = [&](const RectListSignatureElement& e) {
+            return e.registerIndex < primitive.registerIndex ||
+                (e.registerIndex == primitive.registerIndex &&
+                 std::countr_zero(e.mask) < std::countr_zero(primitive.mask));
+        };
+        const auto insertion = std::find_if_not(sig.elements.begin(), sig.elements.end(), beforePrimitive);
+        const size_t index = static_cast<size_t>(insertion - sig.elements.begin());
+        if (index < inputCount) {
+            std::array<uint8_t, 32u> record{};
+            auto* first = out.data() + tableStart + index * record.size();
+            auto* last = out.data() + tableStart + inputCount * record.size();
+            std::memcpy(record.data(), last, record.size());
+            std::memmove(first + record.size(), first, last - first);
+            std::memcpy(first, record.data(), record.size());
+        }
+    }
+
     PadTo4(out);
     return out;
 }
 
 // Computes exact input-scalar -> output-scalar dependency bitmask table.
-// - SV_Position x, y, w drive corner selection (c1, c2), so they influence
-//   every non-flat float output scalar (including SV_Position itself).
+// - SV_Position x, y, w drive corner selection. Every interpolant uses the
+//   selected vertex order, including integer and flat declared outputs.
 // - Every active scalar influences its own corresponding output scalar.
 struct DependencyTable {
-    uint32_t maxScalarCount = 0u;  // Used by !dx.viewIdState
-    uint32_t psvScalarCount = 0u;  // vectorCount * 4, used by PSV0
+    uint32_t inputScalars = 0u;   // Highest used input scalar plus one.
+    uint32_t outputScalars = 0u;  // Includes an optional GS-generated primitive ID.
+    uint32_t outputVectors = 0u;  // Full PSV0 output register rows.
     uint32_t dwordsPerInput = 0u;
-    std::vector<uint32_t> maskTable; // psvScalarCount * dwordsPerInput
+    std::vector<uint32_t> maskTable; // (sig.vectorCount * 4) * dwordsPerInput
 };
 
 DependencyTable BuildDependencyTable(const RectListSignature& sig)
@@ -360,13 +396,20 @@ DependencyTable BuildDependencyTable(const RectListSignature& sig)
             maxScalar = endScalar;
         }
     }
-    dt.maxScalarCount = maxScalar;
-    dt.psvScalarCount = sig.vectorCount * 4u;
-    dt.dwordsPerInput = (dt.psvScalarCount + 31u) / 32u;
-    if (dt.dwordsPerInput == 0u) {
-        dt.dwordsPerInput = 1u;
+    dt.inputScalars = maxScalar;
+    dt.outputScalars = maxScalar;
+    dt.outputVectors = sig.vectorCount;
+    if (sig.primitiveIdOutput) {
+        const auto& primitive = *sig.primitiveIdOutput;
+        uint8_t startCol = 0u;
+        uint8_t cols = 0u;
+        DecodeMaskSpan(primitive.mask, startCol, cols);
+        dt.outputScalars = std::max(dt.outputScalars, primitive.registerIndex * 4u + startCol + cols);
+        dt.outputVectors = std::max(dt.outputVectors, primitive.registerIndex + 1u);
     }
-    dt.maskTable.assign(static_cast<size_t>(dt.psvScalarCount) * dt.dwordsPerInput, 0u);
+    dt.dwordsPerInput = (dt.outputVectors * 4u + 31u) / 32u;
+    const uint32_t paddedInputScalars = sig.vectorCount * 4u;
+    dt.maskTable.assign(static_cast<size_t>(paddedInputScalars) * dt.dwordsPerInput, 0u);
 
     std::vector<uint32_t> interpOutMask(dt.dwordsPerInput, 0u);
     const auto setBit = [](uint32_t* words, uint32_t bitIndex) noexcept {
@@ -374,17 +417,14 @@ DependencyTable BuildDependencyTable(const RectListSignature& sig)
     };
 
     for (const auto& e : sig.elements) {
-        const bool isFlat = ElementIsFlatProvoking(e);
         for (uint8_t c = 0u; c < 4u; ++c) {
             if ((e.mask & (1u << c)) == 0u) {
                 continue;
             }
             const uint32_t scalarIdx = e.registerIndex * 4u + static_cast<uint32_t>(c);
-            if (scalarIdx < dt.psvScalarCount) {
+            if (scalarIdx < paddedInputScalars) {
                 setBit(dt.maskTable.data() + static_cast<size_t>(scalarIdx) * dt.dwordsPerInput, scalarIdx);
-                if (!isFlat) {
-                    setBit(interpOutMask.data(), scalarIdx);
-                }
+                setBit(interpOutMask.data(), scalarIdx);
             }
         }
     }
@@ -399,7 +439,7 @@ DependencyTable BuildDependencyTable(const RectListSignature& sig)
                 continue;
             }
             const uint32_t inIdx = posBase + comp;
-            if (inIdx < dt.psvScalarCount) {
+            if (inIdx < paddedInputScalars) {
                 uint32_t* row = dt.maskTable.data() + static_cast<size_t>(inIdx) * dt.dwordsPerInput;
                 for (uint32_t w = 0u; w < dt.dwordsPerInput; ++w) {
                     row[w] |= interpOutMask[w];
@@ -454,10 +494,12 @@ std::vector<uint8_t> BuildPsv0ChunkPayload(
     };
     static_assert(sizeof(PsvSigElem) == 16u);
 
-    const auto makeSigElems = [&]() {
+    const auto makeSigElems = [&](bool isOutput) {
         std::vector<PsvSigElem> list;
-        list.reserve(sig.elements.size());
-        for (const auto& e : sig.elements) {
+        const size_t count = sig.elements.size() + (isOutput && sig.primitiveIdOutput ? 1u : 0u);
+        list.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& e = i < sig.elements.size() ? sig.elements[i] : *sig.primitiveIdOutput;
             PsvSigElem pe{};
             const uint8_t semKind = MapSystemValueToDxilSemanticKind(e.systemValueType);
             pe.semanticName = (semKind == 0u) ? internStr(e.semanticName) : 0u;
@@ -471,7 +513,7 @@ std::vector<uint8_t> BuildPsv0ChunkPayload(
                 (cols & 0x0Fu) | ((startCol & 0x03u) << 4u) | 0x40u);
             pe.semanticKind = semKind;
             pe.componentType = static_cast<uint8_t>(e.componentType);
-            pe.interpMode = ElementInterpolationMode(e);
+            pe.interpMode = SignatureInterpolationMode(sig, e, isOutput);
             pe.dynIdxAndStream = static_cast<uint8_t>((e.stream & 0x03u) << 4u);
             pe.reserved = 0u;
             list.push_back(pe);
@@ -479,8 +521,8 @@ std::vector<uint8_t> BuildPsv0ChunkPayload(
         return list;
     };
 
-    const std::vector<PsvSigElem> inElems = makeSigElems();
-    const std::vector<PsvSigElem> outElems = makeSigElems();
+    const std::vector<PsvSigElem> inElems = makeSigElems(false);
+    const std::vector<PsvSigElem> outElems = makeSigElems(true);
     const uint32_t entryNameOff = internStr("main");
     PadTo4(strTable);
 
@@ -495,17 +537,17 @@ std::vector<uint8_t> BuildPsv0ChunkPayload(
     AppendU32Le(out, 1u);          // GS.OutputPositionPresent = 1
     AppendU32Le(out, 0u);          // MinimumExpectedWaveLaneCount
     AppendU32Le(out, 0xFFFFFFFFu); // MaximumExpectedWaveLaneCount
-    // Bytes 24..27: ShaderStage=2 (Geometry), UsesViewID=0, MaxVertexCount=4
+    // Bytes 24..27: ShaderStage=2 (Geometry), UsesViewID=0, MaxVertexCount.
     out.push_back(2u);
     out.push_back(0u);
-    AppendU16Le(out, 4u);
+    AppendU16Le(out, static_cast<uint16_t>(kRectListVertexCount));
     // Bytes 28..31: SigInputElements, SigOutputElements, SigPatchConstOrPrimElements, SigInputVectors
     out.push_back(static_cast<uint8_t>(inElems.size()));
     out.push_back(static_cast<uint8_t>(outElems.size()));
     out.push_back(0u);
     out.push_back(static_cast<uint8_t>(sig.vectorCount));
     // Bytes 32..35: SigOutputVectors[0..3]
-    out.push_back(static_cast<uint8_t>(sig.vectorCount));
+    out.push_back(static_cast<uint8_t>(deps.outputVectors));
     out.push_back(0u);
     out.push_back(0u);
     out.push_back(0u);
@@ -696,23 +738,20 @@ std::vector<uint8_t> EmitRectListGsBitcode(
     const DependencyTable& deps,
     uint64_t shaderFlags)
 {
-    bool hasIntElements = false;
-    for (const auto& e : sig.elements) {
-        if (ElementUsesIntegerOps(e)) {
-            hasIntElements = true;
-            break;
-        }
-    }
+    const uint32_t inputCount = static_cast<uint32_t>(sig.elements.size());
+    const uint32_t outputCount = inputCount + (sig.primitiveIdOutput ? 1u : 0u);
+    const bool hasPrimitiveId = sig.primitiveIdOutput.has_value();
+    const bool hasIntInputs = std::ranges::any_of(sig.elements, ElementUsesIntegerOps);
+    const bool hasIntOutputs = hasIntInputs || hasPrimitiveId;
 
     // Build !dx.viewIdState payload:
     //   [numInputs, numOutputs0, depWords..., 0, 0, 0]
-    const uint32_t viewIdScalars = deps.maxScalarCount;
-    const uint32_t viewIdWordsPerIn = (viewIdScalars > 0u) ? ((viewIdScalars + 31u) / 32u) : 1u;
+    const uint32_t viewIdWordsPerIn = (deps.outputScalars + 31u) / 32u;
     std::vector<uint64_t> viewIdState;
-    viewIdState.reserve(2u + static_cast<size_t>(viewIdScalars) * viewIdWordsPerIn + 3u);
-    viewIdState.push_back(viewIdScalars);
-    viewIdState.push_back(viewIdScalars);
-    for (uint32_t inIdx = 0u; inIdx < viewIdScalars; ++inIdx) {
+    viewIdState.reserve(2u + static_cast<size_t>(deps.inputScalars) * viewIdWordsPerIn + 3u);
+    viewIdState.push_back(deps.inputScalars);
+    viewIdState.push_back(deps.outputScalars);
+    for (uint32_t inIdx = 0u; inIdx < deps.inputScalars; ++inIdx) {
         const size_t rowOff = static_cast<size_t>(inIdx) * deps.dwordsPerInput;
         for (uint32_t w = 0u; w < viewIdWordsPerIn; ++w) {
             viewIdState.push_back(deps.maskTable[rowOff + w]);
@@ -743,9 +782,10 @@ std::vector<uint8_t> EmitRectListGsBitcode(
         kTyPtrLoadI32  = 16u,
         kTyFnStoreI32  = 17u,
         kTyPtrStoreI32 = 18u,
-        kTyI64         = 19u,
+        kTyFnPrimitive = 19u,
+        kTyPtrPrimitive = 20u,
     };
-    const uint32_t tyI64 = hasIntElements ? kTyI64 : 15u;
+    const uint32_t tyI64 = hasPrimitiveId ? 21u : (hasIntInputs ? 19u : 15u);
     const uint32_t numTypes = tyI64 + (shaderFlags != 0ull ? 1u : 0u);
 
     // Fixed Function Value IDs.
@@ -754,15 +794,17 @@ std::vector<uint8_t> EmitRectListGsBitcode(
     constexpr uint32_t kValStoreF32      = 2u;
     constexpr uint32_t kValEmitStream    = 3u;
     constexpr uint32_t kValCutStream     = 4u;
-    constexpr uint32_t kValLoadI32       = 5u;
-    constexpr uint32_t kValStoreI32      = 6u;
-    uint32_t nextValId = hasIntElements ? 7u : 5u;
+    uint32_t nextValId = 5u;
+    const uint32_t valLoadI32 = hasIntInputs ? nextValId++ : 0u;
+    const uint32_t valStoreI32 = hasIntOutputs ? nextValId++ : 0u;
+    const uint32_t valPrimitiveId = hasPrimitiveId ? nextValId++ : 0u;
 
     // Collect all unique i32 and i8 constants needed by metadata and IR body.
     std::vector<uint32_t> i32Needed = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 8u, 97u, 98u};
+    if (hasPrimitiveId) i32Needed.push_back(108u);
     std::vector<uint8_t> i8Needed = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 9u, 11u, 12u};
-    for (uint32_t i = 0u; i < static_cast<uint32_t>(sig.elements.size()); ++i) {
-        const auto& e = sig.elements[i];
+    for (uint32_t i = 0u; i < outputCount; ++i) {
+        const auto& e = i < inputCount ? sig.elements[i] : *sig.primitiveIdOutput;
         uint8_t startCol = 0u;
         uint8_t cols = 0u;
         DecodeMaskSpan(e.mask, startCol, cols);
@@ -822,11 +864,15 @@ std::vector<uint8_t> EmitRectListGsBitcode(
     w.EmitRecord(21u, {0u, kTyVoid, kTyI32, kTyI8});                               // 12: emitStream/cutStream
     w.EmitRecord(8u, {kTyFnStreamOp, 0u});                                         // 13: ptr
     w.EmitRecord(11u, {viewIdState.size(), kTyI32});                               // 14: [N x i32]
-    if (hasIntElements) {
+    if (hasIntOutputs) {
         w.EmitRecord(21u, {0u, kTyI32, kTyI32, kTyI32, kTyI32, kTyI8, kTyI32});    // 15: loadInput.i32
         w.EmitRecord(8u, {kTyFnLoadI32, 0u});                                      // 16: ptr
         w.EmitRecord(21u, {0u, kTyVoid, kTyI32, kTyI32, kTyI32, kTyI8, kTyI32});   // 17: storeOutput.i32
         w.EmitRecord(8u, {kTyFnStoreI32, 0u});                                     // 18: ptr
+    }
+    if (hasPrimitiveId) {
+        w.EmitRecord(21u, {0u, kTyI32, kTyI32});                                   // 19: primitiveID.i32
+        w.EmitRecord(8u, {kTyFnPrimitive, 0u});                                    // 20: ptr
     }
     if (shaderFlags != 0ull) {
         w.EmitRecord(7u, {64u});                                                   // tyI64: i64
@@ -846,10 +892,9 @@ std::vector<uint8_t> EmitRectListGsBitcode(
     emitFuncDecl(kTyFnStoreF32, 1u, 2u);
     emitFuncDecl(kTyFnStreamOp, 1u, 2u);
     emitFuncDecl(kTyFnStreamOp, 1u, 2u);
-    if (hasIntElements) {
-        emitFuncDecl(kTyFnLoadI32, 1u, 1u);
-        emitFuncDecl(kTyFnStoreI32, 1u, 2u);
-    }
+    if (hasIntInputs) emitFuncDecl(kTyFnLoadI32, 1u, 1u);
+    if (hasIntOutputs) emitFuncDecl(kTyFnStoreI32, 1u, 2u);
+    if (hasPrimitiveId) emitFuncDecl(kTyFnPrimitive, 1u, 1u);
 
     // CONSTANTS_BLOCK (id=11)
     w.EnterSubblock(11u, 4u);
@@ -874,8 +919,9 @@ std::vector<uint8_t> EmitRectListGsBitcode(
     w.EmitRecord(1u, {kTyFloat});
     w.EmitRecord(2u, {}); // 0.0f
     const uint32_t valFloat0 = nextValId++;
-    w.EmitRecord(6u, {0x3F800000u}); // 1.0f
-    const uint32_t valFloat1 = nextValId++;
+    w.EmitRecord(1u, {kTyI1});
+    w.EmitRecord(4u, {EncodeSignedVbr(1)});
+    const uint32_t valTrue = nextValId++;
     w.EmitRecord(1u, {kTyViewIdArray});
     w.EmitRecord(22u, viewIdState);
     const uint32_t valViewIdArr = nextValId++;
@@ -953,40 +999,46 @@ std::vector<uint8_t> EmitRectListGsBitcode(
     const uint32_t mdViewIdVal = mdVal(kTyViewIdArray, valViewIdArr);
     const uint32_t mdViewIdNode = mdNode({mdViewIdVal + 1u});
 
-    // Entry point signature elements list (identical for GS input and GS output).
-    std::vector<uint32_t> sigElemRefsPlus1;
-    sigElemRefsPlus1.reserve(sig.elements.size());
-    for (uint32_t i = 0u; i < static_cast<uint32_t>(sig.elements.size()); ++i) {
-        const auto& e = sig.elements[i];
-        uint8_t startCol = 0u;
-        uint8_t cols = 0u;
-        DecodeMaskSpan(e.mask, startCol, cols);
-        const uint32_t localUsageMask = static_cast<uint32_t>((e.mask >> startCol) & 0x0Fu);
+    // Existing interpolants retain the VS registers. Primitive ID is output only.
+    const auto emitSignature = [&](bool isOutput) {
+        const uint32_t count = isOutput ? outputCount : inputCount;
+        std::vector<uint32_t> elements;
+        elements.reserve(count);
+        for (uint32_t i = 0u; i < count; ++i) {
+            const auto& e = i < inputCount ? sig.elements[i] : *sig.primitiveIdOutput;
+            uint8_t startCol = 0u;
+            uint8_t cols = 0u;
+            DecodeMaskSpan(e.mask, startCol, cols);
+            const uint32_t localUsageMask = static_cast<uint32_t>((e.mask >> startCol) & 0x0Fu);
 
-        const uint32_t mdSemName = mdStr(e.semanticName);
-        const uint32_t mdSemIdxList = mdNode({mdI32(e.semanticIndex) + 1u});
-        const uint32_t mdExtProps = mdNode({mdI32(3u) + 1u, mdI32(localUsageMask) + 1u});
-        const uint32_t mdElem = mdNode({
-            mdI32(i) + 1u,
-            mdSemName + 1u,
-            mdI8(MapComponentTypeToDxil(e.componentType)) + 1u,
-            mdI8(MapSystemValueToDxilSemanticKind(e.systemValueType)) + 1u,
-            mdSemIdxList + 1u,
-            mdI8(ElementInterpolationMode(e)) + 1u,
-            mdI32(1u) + 1u,
-            mdI8(cols) + 1u,
-            mdI32(e.registerIndex) + 1u,
-            mdI8(startCol) + 1u,
-            mdExtProps + 1u,
-        });
-        sigElemRefsPlus1.push_back(mdElem + 1u);
-    }
-    const uint32_t mdSigList = mdNodeVec(sigElemRefsPlus1);
-    const uint32_t mdSigsTuple = mdNode({mdSigList + 1u, mdSigList + 1u, 0u});
+            const uint32_t mdSemName = mdStr(e.semanticName);
+            const uint32_t mdSemIdxList = mdNode({mdI32(e.semanticIndex) + 1u});
+            const uint32_t mdExtProps = mdNode({mdI32(3u) + 1u, mdI32(localUsageMask) + 1u});
+            const uint32_t mdElem = mdNode({
+                mdI32(i) + 1u,
+                mdSemName + 1u,
+                mdI8(MapComponentTypeToDxil(e.componentType)) + 1u,
+                mdI8(MapSystemValueToDxilSemanticKind(e.systemValueType)) + 1u,
+                mdSemIdxList + 1u,
+                mdI8(SignatureInterpolationMode(sig, e, isOutput)) + 1u,
+                mdI32(1u) + 1u,
+                mdI8(cols) + 1u,
+                mdI32(e.registerIndex) + 1u,
+                mdI8(startCol) + 1u,
+                mdExtProps + 1u,
+            });
+            elements.push_back(mdElem + 1u);
+        }
+        return mdNodeVec(elements);
+    };
+    const uint32_t mdInputs = emitSignature(false);
+    const uint32_t mdOutputs = hasPrimitiveId ? emitSignature(true) : mdInputs;
+    const uint32_t mdSigsTuple = mdNode({mdInputs + 1u, mdOutputs + 1u, 0u});
 
-    // GS properties: !{i32 1, !{i32 3 (Tri), i32 4 (MaxV), i32 1 (Mask), i32 5 (TriStrip), i32 1 (Inst)}}
+    // GS properties: Triangle input, two cut strips of three vertices, one stream and one instance.
     const uint32_t mdGsState = mdNode({
-        mdI32(3u) + 1u, mdI32(4u) + 1u, mdI32(1u) + 1u, mdI32(5u) + 1u, mdI32(1u) + 1u});
+        mdI32(3u) + 1u, mdI32(kRectListVertexCount) + 1u,
+        mdI32(1u) + 1u, mdI32(5u) + 1u, mdI32(1u) + 1u});
     uint32_t mdProps = 0u;
     if (shaderFlags != 0ull) {
         const uint32_t mdFlagsVal = mdVal(tyI64, valShaderFlags);
@@ -1024,10 +1076,9 @@ std::vector<uint8_t> EmitRectListGsBitcode(
     emitSym(kValStoreF32, "dx.op.storeOutput.f32");
     emitSym(kValEmitStream, "dx.op.emitStream");
     emitSym(kValCutStream, "dx.op.cutStream");
-    if (hasIntElements) {
-        emitSym(kValLoadI32, "dx.op.loadInput.i32");
-        emitSym(kValStoreI32, "dx.op.storeOutput.i32");
-    }
+    if (hasIntInputs) emitSym(valLoadI32, "dx.op.loadInput.i32");
+    if (hasIntOutputs) emitSym(valStoreI32, "dx.op.storeOutput.i32");
+    if (hasPrimitiveId) emitSym(valPrimitiveId, "dx.op.primitiveID.i32");
     w.ExitBlock();
 
     // FUNCTION_BLOCK (id=12) for @main
@@ -1106,130 +1157,96 @@ std::vector<uint8_t> EmitRectListGsBitcode(
         }
     }
 
-    // 2. Compute safe 2D NDC coordinates q[v] = pos[v].xy / safeW(pos[v].w).
-    uint32_t qx[3]{};
-    uint32_t qy[3]{};
-    for (uint32_t v = 0u; v < 3u; ++v) {
-        const uint32_t wZero = emitCmp(posVals[v][3], valFloat0, 1u); // FCMP_OEQ
-        const uint32_t safeW = emitSelect(wZero, valFloat1, posVals[v][3]);
-        qx[v] = emitBinOp(posVals[v][0], safeW, 4u); // FDIV
-        qy[v] = emitBinOp(posVals[v][1], safeW, 4u); // FDIV
+    constexpr uint32_t kFloatAdd = 0u, kFloatSubtract = 1u;
+    constexpr uint32_t kAnd = 10u, kOr = 11u, kXor = 12u;
+    const auto cmpEqual = [&](uint32_t lhs, uint32_t rhs) { return emitCmp(lhs, rhs, 1u); };
+    const auto both = [&](uint32_t lhs, uint32_t rhs) { return emitBinOp(lhs, rhs, kAnd); };
+    const auto invert = [&](uint32_t value) { return emitBinOp(value, valTrue, kXor); };
+
+    // Equal positive w keeps clip-space and screen-space rectangle edges equivalent.
+    // Degenerate/non-rectangular input still emits the original triangle.
+    uint32_t rectangle = emitCmp(posVals[0][3], valFloat0, 2u); // FCMP_OGT
+    for (uint32_t v = 1u; v < 3u; ++v) {
+        rectangle = both(rectangle, cmpEqual(posVals[0][3], posVals[v][3]));
+    }
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        for (uint32_t j = i + 1u; j < 3u; ++j) {
+            const auto sameX = cmpEqual(posVals[i][0], posVals[j][0]);
+            const auto sameY = cmpEqual(posVals[i][1], posVals[j][1]);
+            rectangle = both(rectangle, invert(both(sameX, sameY)));
+        }
+    }
+    uint32_t corner[3]{};
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const uint32_t a = (i + 1u) % 3u, b = (i + 2u) % 3u;
+        const auto sameXa = cmpEqual(posVals[i][0], posVals[a][0]);
+        const auto sameYb = cmpEqual(posVals[i][1], posVals[b][1]);
+        const auto sameXb = cmpEqual(posVals[i][0], posVals[b][0]);
+        const auto sameYa = cmpEqual(posVals[i][1], posVals[a][1]);
+        const auto matchesA = both(sameXa, sameYb);
+        const auto matchesB = both(sameXb, sameYa);
+        corner[i] = both(rectangle, emitBinOp(matchesA, matchesB, kOr));
+        for (uint32_t j = 0u; j < i; ++j) {
+            corner[i] = both(corner[i], invert(corner[j]));
+        }
     }
 
-    // 3. Compute dot products at corners 0, 1, 2.
-    const auto emitDot = [&](uint32_t ax, uint32_t ay, uint32_t bx, uint32_t by) -> uint32_t {
-        const uint32_t px = emitBinOp(ax, bx, 2u); // FMUL
-        const uint32_t py = emitBinOp(ay, by, 2u); // FMUL
-        return emitBinOp(px, py, 0u);              // FADD
-    };
-    const uint32_t e01x = emitBinOp(qx[1], qx[0], 1u); // FSUB
-    const uint32_t e01y = emitBinOp(qy[1], qy[0], 1u);
-    const uint32_t e02x = emitBinOp(qx[2], qx[0], 1u);
-    const uint32_t e02y = emitBinOp(qy[2], qy[0], 1u);
-    const uint32_t d0 = emitDot(e01x, e01y, e02x, e02y);
-
-    const uint32_t e12x = emitBinOp(qx[2], qx[1], 1u);
-    const uint32_t e12y = emitBinOp(qy[2], qy[1], 1u);
-    const uint32_t e10x = emitBinOp(qx[0], qx[1], 1u);
-    const uint32_t e10y = emitBinOp(qy[0], qy[1], 1u);
-    const uint32_t d1 = emitDot(e12x, e12y, e10x, e10y);
-
-    const uint32_t e20x = emitBinOp(qx[0], qx[2], 1u);
-    const uint32_t e20y = emitBinOp(qy[0], qy[2], 1u);
-    const uint32_t e21x = emitBinOp(qx[1], qx[2], 1u);
-    const uint32_t e21y = emitBinOp(qy[1], qy[2], 1u);
-    const uint32_t d2 = emitDot(e20x, e20y, e21x, e21y);
-
-    // 4. Select right-angle corner: c1 = (d1 < d0) & (d1 <= d2), c2 = (d2 < d0) & (d2 < d1).
-    const uint32_t d1LtD0 = emitCmp(d1, d0, 4u); // FCMP_OLT
-    const uint32_t d1LeD2 = emitCmp(d1, d2, 5u); // FCMP_OLE
-    const uint32_t c1 = emitBinOp(d1LtD0, d1LeD2, 10u); // AND
-
-    const uint32_t d2LtD0 = emitCmp(d2, d0, 4u); // FCMP_OLT
-    const uint32_t d2LtD1 = emitCmp(d2, d1, 4u); // FCMP_OLT
-    const uint32_t c2 = emitBinOp(d2LtD0, d2LtD1, 10u); // AND
-
-    // 5. Prepare 4 emitted vertex values for every signature element & component.
     struct OutComponent {
-        uint32_t elemId = 0u;
-        uint8_t localCol = 0u;
-        bool isInt = false;
-        uint32_t val[4]{};
+        uint32_t elemId;
+        uint8_t localCol;
+        bool isInt;
+        std::array<uint32_t, kRectListVertexCount> values;
     };
     std::vector<OutComponent> outputs;
-    outputs.reserve(sig.elements.size() * 4u);
-
-    for (uint32_t i = 0u; i < static_cast<uint32_t>(sig.elements.size()); ++i) {
+    outputs.reserve(static_cast<size_t>(outputCount) * 4u);
+    for (uint32_t i = 0u; i < inputCount; ++i) {
         const auto& e = sig.elements[i];
-        uint8_t startCol = 0u;
-        uint8_t cols = 0u;
-        DecodeMaskSpan(e.mask, startCol, cols);
+        const auto startCol = static_cast<uint8_t>(std::countr_zero(e.mask));
         const bool isInt = ElementUsesIntegerOps(e);
-        const bool isFlat = ElementIsFlatProvoking(e);
-
         for (uint8_t c = 0u; c < 4u; ++c) {
-            if ((e.mask & (1u << c)) == 0u) {
-                continue;
+            if ((e.mask & (1u << c)) == 0u) continue;
+            const auto localCol = static_cast<uint8_t>(c - startCol);
+            std::array<uint32_t, 3> input{};
+            for (uint32_t v = 0u; v < input.size(); ++v) {
+                input[v] = i == posElemId ? posVals[v][c] :
+                    emitCallVal(isInt ? kTyFnLoadI32 : kTyFnLoadF32,
+                                isInt ? valLoadI32 : kValLoadF32,
+                                {cI32_4, i32ValIds.at(i), cI32_0, i8ValIds.at(localCol), vtxVals[v]});
             }
-            const uint8_t localCol = static_cast<uint8_t>(c - startCol);
-            OutComponent oc{};
-            oc.elemId = i;
-            oc.localCol = localCol;
-            oc.isInt = isInt;
-
-            if (isFlat) {
-                const uint32_t v0 = isInt
-                    ? emitCallVal(kTyFnLoadI32, kValLoadI32,
-                        {cI32_4, i32ValIds.at(i), cI32_0, i8ValIds.at(localCol), cI32_0})
-                    : emitCallVal(kTyFnLoadF32, kValLoadF32,
-                        {cI32_4, i32ValIds.at(i), cI32_0, i8ValIds.at(localCol), cI32_0});
-                oc.val[0] = v0;
-                oc.val[1] = v0;
-                oc.val[2] = v0;
-                oc.val[3] = v0;
-            } else {
-                uint32_t inV[3]{};
-                if (i == posElemId) {
-                    inV[0] = posVals[0][c];
-                    inV[1] = posVals[1][c];
-                    inV[2] = posVals[2][c];
-                } else {
-                    for (uint32_t v = 0u; v < 3u; ++v) {
-                        inV[v] = emitCallVal(kTyFnLoadF32, kValLoadF32,
-                            {cI32_4, i32ValIds.at(i), cI32_0, i8ValIds.at(localCol), vtxVals[v]});
-                    }
+            uint32_t fourth = input[0];
+            if (!isInt) {
+                for (uint32_t k = 0u; k < 3u; ++k) {
+                    const auto sum = emitBinOp(input[(k + 1u) % 3u], input[(k + 2u) % 3u], kFloatAdd);
+                    const auto opposite = emitBinOp(sum, input[k], kFloatSubtract);
+                    fourth = emitSelect(corner[k], opposite, fourth);
                 }
-                const uint32_t vc20 = emitSelect(c2, inV[2], inV[0]);
-                const uint32_t vc   = emitSelect(c1, inV[1], vc20);
-                const uint32_t va01 = emitSelect(c2, inV[0], inV[1]);
-                const uint32_t va   = emitSelect(c1, inV[2], va01);
-                const uint32_t vb12 = emitSelect(c2, inV[1], inV[2]);
-                const uint32_t vb   = emitSelect(c1, inV[0], vb12);
-                const uint32_t sumAb = emitBinOp(va, vb, 0u);  // FADD
-                const uint32_t v3    = emitBinOp(sumAb, vc, 1u); // FSUB
-                oc.val[0] = vc;
-                oc.val[1] = va;
-                oc.val[2] = vb;
-                oc.val[3] = v3;
             }
-            outputs.push_back(oc);
+            // Both triangles use vertex 0 as provoking vertex, including for
+            // floating-point nointerpolation inputs declared by the pixel shader.
+            const auto third = emitSelect(corner[0], fourth, input[2]);
+            const auto fifth = emitSelect(corner[1], input[2], fourth);
+            const auto sixthForFirst = emitSelect(corner[0], input[2], input[1]);
+            const auto sixth = emitSelect(corner[1], fourth, sixthForFirst);
+            outputs.push_back({i, localCol, isInt, {input[0], input[1], third, input[0], fifth, sixth}});
         }
     }
+    if (hasPrimitiveId) {
+        const auto id = emitCallVal(kTyFnPrimitive, valPrimitiveId, {i32ValIds.at(108u)});
+        outputs.push_back({inputCount, 0u, true, {id, id, id, id, id, id}});
+    }
 
-    // 6. Emit 4-vertex TriangleStrip [vc, va, vb, v3] on stream 0, then CutStream(0).
-    for (uint32_t outV = 0u; outV < 4u; ++outV) {
-        for (const auto& oc : outputs) {
-            if (oc.isInt) {
-                emitCallVoid(kTyFnStoreI32, kValStoreI32,
-                    {cI32_5, i32ValIds.at(oc.elemId), cI32_0, i8ValIds.at(oc.localCol), oc.val[outV]});
-            } else {
-                emitCallVoid(kTyFnStoreF32, kValStoreF32,
-                    {cI32_5, i32ValIds.at(oc.elemId), cI32_0, i8ValIds.at(oc.localCol), oc.val[outV]});
-            }
+    for (uint32_t vertex = 0u; vertex < kRectListVertexCount; ++vertex) {
+        for (const auto& component : outputs) {
+            emitCallVoid(component.isInt ? kTyFnStoreI32 : kTyFnStoreF32,
+                         component.isInt ? valStoreI32 : kValStoreF32,
+                         {cI32_5, i32ValIds.at(component.elemId), cI32_0,
+                          i8ValIds.at(component.localCol), component.values[vertex]});
         }
         emitCallVoid(kTyFnStreamOp, kValEmitStream, {cI32_97, cI8_0});
+        if (vertex == 2u) {
+            emitCallVoid(kTyFnStreamOp, kValCutStream, {cI32_98, cI8_0});
+        }
     }
-    emitCallVoid(kTyFnStreamOp, kValCutStream, {cI32_98, cI8_0});
     w.EmitRecord(10u, {}); // FUNC_CODE_INST_RET (void)
     w.ExitBlock();
 
@@ -1242,9 +1259,11 @@ std::vector<uint8_t> EmitRectListGsBitcode(
 uint64_t ComputeRectListSignatureHash(const RectListSignature& signature) noexcept
 {
     uint64_t h = pc_compat::hash::kFnv1a64OffsetBasis;
-    const uint32_t count = static_cast<uint32_t>(signature.elements.size());
+    const uint32_t inputCount = static_cast<uint32_t>(signature.elements.size());
+    const uint32_t count = inputCount + (signature.primitiveIdOutput ? 1u : 0u);
     h = pc_compat::hash::Fnv1a64Update(h, &count, sizeof(count));
-    for (const auto& e : signature.elements) {
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& e = i < inputCount ? signature.elements[i] : *signature.primitiveIdOutput;
         const uint32_t nameLen = static_cast<uint32_t>(e.semanticName.size());
         h = pc_compat::hash::Fnv1a64Update(h, &nameLen, sizeof(nameLen));
         if (nameLen > 0u) {
@@ -1357,7 +1376,7 @@ try
     }
     const auto& pos = outSignature.elements[static_cast<size_t>(posIndex)];
     if (pos.componentType != 3u || (pos.mask & 0x0Bu) != 0x0Bu) {
-        // SV_Position must provide float x, y, w for 2D NDC corner detection.
+        // SV_Position must provide float x, y, w for clip-space corner detection.
         outSignature = {};
         return false;
     }
@@ -1373,113 +1392,47 @@ catch (...) {
     return false;
 }
 
-void AnnotateFlatElementsFromPsDxil(
-    std::span<const uint8_t> psDxil,
-    RectListSignature& inOutSignature) noexcept
-try
+namespace {
+
+// The rasterizer does not synthesize SV_PrimitiveID for the pixel shader when
+// a geometry shader is present. Use the PS register and emit the input
+// rectangle's primitive ID for all six vertices.
+bool ConfigureRectListPixelOutputs(
+    std::span<const uint8_t> psDxil, RectListSignature& sig)
 {
-    if (!inOutSignature.Valid() || psDxil.empty()) {
-        return;
-    }
-    std::span<const uint8_t> psv;
-    if (!FindDxbcChunk(psDxil, "PSV0", psv) || psv.size() < 40u) {
-        return;
-    }
-    const uint32_t infoSize = ReadU32Le(psv.data());
-    if (infoSize < 36u || static_cast<size_t>(infoSize) > psv.size() - 4u) {
-        return;
-    }
-    const uint8_t* info = psv.data() + 4u;
-    if (info[24] != 0u) { // Stage::Pixel == 0
-        return;
-    }
-    const uint8_t sigInputCount = info[28];
-    if (sigInputCount == 0u) {
-        return;
+    if (psDxil.empty()) return true;
+    std::span<const uint8_t> inputs;
+    if (!FindDxbcChunk(psDxil, "ISG1", inputs) || inputs.size() < 8u) return false;
+    const uint32_t count = ReadU32Le(inputs.data());
+    const size_t offset = ReadU32Le(inputs.data() + 4u);
+    constexpr size_t kParamBytes = 32u;
+    if (offset < 8u || offset > inputs.size() || count > (inputs.size() - offset) / kParamBytes) {
+        return false;
     }
 
-    size_t pos = 4u + static_cast<size_t>(infoSize);
-    if (pos + 4u > psv.size()) {
-        return;
-    }
-    const uint32_t resCount = ReadU32Le(psv.data() + pos);
-    pos += 4u;
-    if (resCount > 0u) {
-        if (pos + 4u > psv.size()) {
-            return;
-        }
-        const uint32_t resElemSize = ReadU32Le(psv.data() + pos);
-        pos += 4u;
-        const size_t resBytes = static_cast<size_t>(resCount) * static_cast<size_t>(resElemSize);
-        if (resElemSize == 0u || resBytes > psv.size() - pos) {
-            return;
-        }
-        pos += resBytes;
-    }
-    if (pos + 4u > psv.size()) {
-        return;
-    }
-    const uint32_t strTableSize = ReadU32Le(psv.data() + pos);
-    pos += 4u;
-    if (strTableSize > psv.size() - pos) {
-        return;
-    }
-    pos += strTableSize;
-    if (pos + 4u > psv.size()) {
-        return;
-    }
-    const uint32_t semIdxCount = ReadU32Le(psv.data() + pos);
-    pos += 4u;
-    if (semIdxCount > (psv.size() - pos) / 4u) {
-        return;
-    }
-    pos += static_cast<size_t>(semIdxCount) * 4u;
-    if (pos + 4u > psv.size()) {
-        return;
-    }
-    const uint32_t sigElemSize = ReadU32Le(psv.data() + pos);
-    pos += 4u;
-    if (sigElemSize < 16u ||
-        static_cast<size_t>(sigInputCount) > (psv.size() - pos) / sigElemSize) {
-        return;
-    }
-
-    bool modified = false;
-    for (uint32_t i = 0u; i < sigInputCount; ++i) {
-        const uint8_t* pe = psv.data() + pos + static_cast<size_t>(i) * sigElemSize;
-        const uint8_t rows = pe[8];
-        const uint8_t startRow = pe[9];
-        const uint8_t colsAndStart = pe[10];
-        const uint8_t interpMode = pe[13];
-        if (interpMode != 1u || rows == 0u || (colsAndStart & 0x40u) == 0u) {
-            continue;
-        }
-        const uint8_t cols = colsAndStart & 0x0Fu;
-        const uint8_t startCol = (colsAndStart >> 4u) & 0x03u;
-        const uint8_t psMask = static_cast<uint8_t>(((1u << cols) - 1u) << startCol);
-
-        for (auto& vsElem : inOutSignature.elements) {
-            if (vsElem.systemValueType == 1u) {
-                continue;
-            }
-            if (vsElem.registerIndex >= startRow &&
-                vsElem.registerIndex < static_cast<uint32_t>(startRow) + rows &&
-                (vsElem.mask & psMask) != 0u) {
-                if (!vsElem.flatProvoking) {
-                    vsElem.flatProvoking = true;
-                    modified = true;
-                }
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto* input = inputs.data() + offset + i * kParamBytes;
+        if (ReadU32Le(input + 12u) != D3D_NAME_PRIMITIVE_ID) continue;
+        const auto row = ReadU32Le(input + 20u);
+        if (row == UINT32_MAX) continue; // No packed input to link.
+        const auto mask = static_cast<uint8_t>(input[24u] & 0x0Fu);
+        if (row >= 32u || !std::has_single_bit(mask) ||
+            ReadU32Le(input + 16u) != D3D_REGISTER_COMPONENT_UINT32 ||
+            ReadU32Le(input + 8u) != 0u || sig.primitiveIdOutput) return false;
+        for (const auto& e : sig.elements) {
+            if (e.registerIndex == row && ((e.mask & mask) != 0u || e.systemValueType == D3D_NAME_POSITION)) {
+                return false;
             }
         }
+        sig.primitiveIdOutput = RectListSignatureElement{
+            "SV_PrimitiveID", 0u, D3D_NAME_PRIMITIVE_ID, D3D_REGISTER_COMPONENT_UINT32,
+            row, mask, 0u, 0u, true};
     }
-    if (modified) {
-        NormalizeRowInterpolationModes(inOutSignature);
-        inOutSignature.canonicalHash = ComputeRectListSignatureHash(inOutSignature);
-    }
+    sig.canonicalHash = ComputeRectListSignatureHash(sig);
+    return true;
 }
-catch (...) {
-    // Non-fatal refinement: leave signature unchanged.
-}
+
+} // namespace
 
 bool SynthesizeRectListGsDxil(
     const RectListSignature& signature,
@@ -1490,6 +1443,11 @@ try
     if (!signature.Valid()) {
         return false;
     }
+    uint32_t outputScalars = signature.primitiveIdOutput ? 1u : 0u;
+    for (const auto& element : signature.elements) {
+        outputScalars += std::popcount(element.mask);
+    }
+    if (outputScalars * kRectListVertexCount > 1024u) return false;
 
     const DependencyTable deps = BuildDependencyTable(signature);
     uint64_t shaderFlags = 0ull;
@@ -1591,11 +1549,8 @@ std::shared_ptr<const RectListGsBlob> RectListGsCache::GetOrSynthesize(
 try
 {
     RectListSignature sig{};
-    if (!ParseVsOutputSignatureFromDxil(vsDxil, sig)) {
+    if (!ParseVsOutputSignatureFromDxil(vsDxil, sig) || !ConfigureRectListPixelOutputs(psDxil, sig)) {
         return {};
-    }
-    if (!psDxil.empty()) {
-        AnnotateFlatElementsFromPsDxil(psDxil, sig);
     }
     const uint64_t key = sig.canonicalHash;
 
@@ -1613,7 +1568,9 @@ try
     }
 
     auto blob = std::make_shared<RectListGsBlob>();
-    blob->signatureHash = key;
+    // The PSO / .gpr cache identity must change when the generated shader body changes.
+    blob->signatureHash = pc_compat::hash::Fnv1a64Update(
+        pc_compat::hash::kFnv1a64OffsetBasis, dxil.data(), dxil.size());
     blob->dxil = std::move(dxil);
 
     std::unique_lock lock(impl_->mutex);

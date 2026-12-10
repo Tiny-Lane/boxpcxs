@@ -1,5 +1,6 @@
 #include "rdna2_detile_cs.h"
-#include "compute_wave32_dxil.h"
+#include "rdna2_detile_wave32.generated.h"
+#include "rdna2_detile_compat.generated.h"
 
 #include "../../common/pc_compat_config.h"
 #include "../scarlett_fence_wait.h"
@@ -10,7 +11,6 @@
 #include "../uma_upload/uma_texture_transfer_plan.h"
 
 #include <d3d12sdklayers.h>
-#include <d3dcompiler.h>
 
 #include <algorithm>
 #include <array>
@@ -93,266 +93,6 @@ pool_core::PooledBufferRecycler::Config MakeUavRecyclerConfig() noexcept
     return cfg;
 }
 
-// Clean-room cs_5_0 compute shader for RDNA2 1D/2D/Array/Cube/3D swizzle detiling.
-// Matches uma_upload_detail::DetileSubresourceToStaging / rdna2::Pattern::encode and
-// rdna2::Pattern3D::encode for additive modes, and rdna2::XorEquation for
-// measured GF(2) modes, including mip-tails and 1/2/4/8/16-byte elements.
-constexpr char kRdna2DetileHlsl[] = R"hlsl(
-cbuffer DetileParams : register(b0)
-{
-    uint g_widthElems;
-    uint g_heightElems;
-    uint g_dstRowPitch;
-    uint g_tilesX;
-    uint g_tilesY;
-    uint g_inMipTail;
-    uint g_srcLimitBytes;
-    uint g_dstLimitBytes;
-    uint g_depthSlices;
-    uint g_dstSlicePitch;
-    uint g_elemBytesAndFlags;
-    uint g_xCount;
-    uint g_yCount;
-    uint g_zCount;
-    uint g_xBitsPacked;
-    uint g_yBitsPacked;
-    uint g_zBitsPacked;
-    uint g_tailX;
-    uint g_tailY;
-    uint g_tailBaseBytes;
-    uint g_slabStrideBytes;
-    uint g_xorArraySlice;
-    uint2 g_xorPadding;
-    uint4 g_xorMasks[4];
-};
-
-ByteAddressBuffer g_src : register(t0);
-RWByteAddressBuffer g_dst : register(u0);
-
-uint EncodeBitsBranchless(uint coord, uint packedBits)
-{
-    uint encoded = 0u;
-    [unroll]
-    for (uint i = 0u; i < 8u; ++i)
-    {
-        uint bitPos = (packedBits >> (i * 4u)) & 0xFu;
-        encoded |= ((coord >> i) & 1u) << bitPos;
-    }
-    return encoded;
-}
-
-uint XorPair(uint coord, uint masks)
-{
-    return ((0u - (coord & 1u)) & (masks & 0xFFFFu)) ^
-           ((0u - ((coord >> 1u) & 1u)) & (masks >> 16u));
-}
-uint XorX(uint coord)
-{
-    return XorPair(coord, g_xorMasks[0].x) ^ XorPair(coord >> 2u, g_xorMasks[0].y) ^
-           XorPair(coord >> 4u, g_xorMasks[0].z) ^ XorPair(coord >> 6u, g_xorMasks[0].w) ^
-           XorPair(coord >> 8u, g_xorMasks[1].x) ^ XorPair(coord >> 10u, g_xorMasks[1].y);
-}
-uint XorY(uint coord)
-{
-    return XorPair(coord, g_xorMasks[1].z) ^ XorPair(coord >> 2u, g_xorMasks[1].w) ^
-           XorPair(coord >> 4u, g_xorMasks[2].x) ^ XorPair(coord >> 6u, g_xorMasks[2].y) ^
-           XorPair(coord >> 8u, g_xorMasks[2].z) ^ XorPair(coord >> 10u, g_xorMasks[2].w);
-}
-uint XorZ(uint coord)
-{
-    return XorPair(coord, g_xorMasks[3].x) ^ XorPair(coord >> 2u, g_xorMasks[3].y) ^
-           XorPair(coord >> 4u, g_xorMasks[3].z) ^ XorPair(coord >> 6u, g_xorMasks[3].w);
-}
-
-bool ComputeYzBaseElems(
-    uint y, uint z, uint is3d, uint isThin3d,
-    out uint outYzBaseElems, out uint outYzBits, out uint outTileElems,
-    out uint outXc, out uint outSlabBaseBytes)
-{
-    outXc = min(g_xCount, 8u);
-    uint yc = min(g_yCount, 8u);
-    uint zc = (is3d != 0u) ? min(g_zCount, 8u) : 0u;
-    bool tail = g_inMipTail != 0u;
-    bool volume = is3d != 0u || isThin3d != 0u;
-    outTileElems = 1u << (outXc + yc + zc);
-    outSlabBaseBytes = volume ? ((z >> zc) * g_slabStrideBytes) : 0u;
-    outYzBaseElems = tail ? 0u : ((y >> yc) * g_tilesX * outTileElems);
-    outYzBits = 0u;
-    if ((g_elemBytesAndFlags & 0x800u) != 0u)
-    {
-        uint addressZ = volume ? z : g_xorArraySlice;
-        uint yy = y + (tail ? g_tailY : 0u);
-        outYzBits = XorY(yy) ^ XorZ(addressZ);
-    }
-    else
-    {
-        uint ly = tail ? (y + g_tailY) : (y & ((1u << yc) - 1u));
-        outYzBits = EncodeBitsBranchless(ly, g_yBitsPacked);
-        if (is3d != 0u)
-            outYzBits |= EncodeBitsBranchless(z & ((1u << zc) - 1u), g_zBitsPacked);
-    }
-    return tail || (g_tilesX != 0u && (is3d == 0u || g_tilesY != 0u));
-}
-
-uint ComputeSrcByteOffsetFromYz(
-    uint x, uint yzBaseElems, uint yzBits, uint tileElems,
-    uint xc, uint elemBytes, uint slabBaseBytes)
-{
-    bool tail = g_inMipTail != 0u;
-    uint tx = tail ? 0u : (x >> xc);
-    uint result = 0xFFFFFFFFu;
-    if ((g_elemBytesAndFlags & 0x800u) != 0u)
-    {
-        uint xx = x + (tail ? g_tailX : 0u);
-        uint localBytes = XorX(xx) ^ yzBits;
-        if (localBytes < tileElems * elemBytes)
-            result = slabBaseBytes + (yzBaseElems + tx * tileElems) * elemBytes + localBytes;
-    }
-    else
-    {
-        uint lx = tail ? (x + g_tailX) : (x & ((1u << xc) - 1u));
-        uint inTile = EncodeBitsBranchless(lx, g_xBitsPacked) | yzBits;
-        uint inSlabBytes = (yzBaseElems + tx * tileElems + inTile) * elemBytes;
-        if (inSlabBytes >= g_tailBaseBytes)
-            result = slabBaseBytes + (inSlabBytes - g_tailBaseBytes);
-    }
-    return result;
-}
-
-[numthreads(8, 4, 1)]
-void main(uint3 dtid : SV_DispatchThreadID)
-{
-    uint y = dtid.y;
-    uint z = dtid.z;
-    if (y >= g_heightElems || z >= g_depthSlices) return;
-
-    uint elemBytes = g_elemBytesAndFlags & 0xFFu;
-    uint is3d = (g_elemBytesAndFlags & 0x100u);
-    uint expandB4G4R4A4 = (g_elemBytesAndFlags & 0x200u);
-    uint isThin3d = (g_elemBytesAndFlags & 0x400u);
-    uint dstRowBase = z * g_dstSlicePitch + y * g_dstRowPitch;
-    uint yzBaseElems = 0u, yzBits = 0u, tileElems = 0u, xc = 0u, slabBaseBytes = 0u;
-    bool addrValid = ComputeYzBaseElems(y, z, is3d, isThin3d, yzBaseElems, yzBits, tileElems, xc, slabBaseBytes);
-
-    if (expandB4G4R4A4 != 0u)
-    {
-        uint x = dtid.x;
-        if (x >= g_widthElems) return;
-        uint dstOff = dstRowBase + x * 4u;
-        if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 4u)
-        {
-            uint srcOff = addrValid ? ComputeSrcByteOffsetFromYz(x, yzBaseElems, yzBits, tileElems, xc, 2u, slabBaseBytes) : 0xFFFFFFFFu;
-            uint packed = (srcOff <= g_srcLimitBytes && (g_srcLimitBytes - srcOff) >= 2u)
-                ? ((g_src.Load(srcOff & ~3u) >> ((srcOff & 2u) * 8u)) & 0xFFFFu) : 0u;
-            uint b4 = (packed >> 0u) & 0xFu;
-            uint g4 = (packed >> 4u) & 0xFu;
-            uint r4 = (packed >> 8u) & 0xFu;
-            uint a4 = (packed >> 12u) & 0xFu;
-            uint rgba = ((r4 << 4u) | r4)
-                      | (((g4 << 4u) | g4) << 8u)
-                      | (((b4 << 4u) | b4) << 16u)
-                      | (((a4 << 4u) | a4) << 24u);
-            g_dst.Store(dstOff, rgba);
-        }
-    }
-    else if (elemBytes == 16u)
-    {
-        uint x = dtid.x;
-        if (x >= g_widthElems) return;
-        uint dstOff = dstRowBase + x * 16u;
-        if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 16u)
-        {
-            uint srcOff = addrValid ? ComputeSrcByteOffsetFromYz(x, yzBaseElems, yzBits, tileElems, xc, 16u, slabBaseBytes) : 0xFFFFFFFFu;
-            uint4 val = (srcOff <= g_srcLimitBytes && (g_srcLimitBytes - srcOff) >= 16u)
-                ? g_src.Load4(srcOff) : uint4(0u, 0u, 0u, 0u);
-            g_dst.Store4(dstOff, val);
-        }
-    }
-    else if (elemBytes == 8u)
-    {
-        uint x = dtid.x;
-        if (x >= g_widthElems) return;
-        uint dstOff = dstRowBase + x * 8u;
-        if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 8u)
-        {
-            uint srcOff = addrValid ? ComputeSrcByteOffsetFromYz(x, yzBaseElems, yzBits, tileElems, xc, 8u, slabBaseBytes) : 0xFFFFFFFFu;
-            uint2 val = (srcOff <= g_srcLimitBytes && (g_srcLimitBytes - srcOff) >= 8u)
-                ? g_src.Load2(srcOff) : uint2(0u, 0u);
-            g_dst.Store2(dstOff, val);
-        }
-    }
-    else if (elemBytes == 4u)
-    {
-        uint x = dtid.x;
-        if (x >= g_widthElems) return;
-        uint dstOff = dstRowBase + x * 4u;
-        if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 4u)
-        {
-            uint srcOff = addrValid ? ComputeSrcByteOffsetFromYz(x, yzBaseElems, yzBits, tileElems, xc, 4u, slabBaseBytes) : 0xFFFFFFFFu;
-            uint val = (srcOff <= g_srcLimitBytes && (g_srcLimitBytes - srcOff) >= 4u)
-                ? g_src.Load(srcOff) : 0u;
-            g_dst.Store(dstOff, val);
-        }
-    }
-    else if (elemBytes == 2u)
-    {
-        uint wordX = dtid.x;
-        uint x0 = wordX * 2u;
-        if (x0 >= g_widthElems) return;
-        uint dstOff = dstRowBase + wordX * 4u;
-        if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 4u)
-        {
-            uint s0 = addrValid ? ComputeSrcByteOffsetFromYz(x0, yzBaseElems, yzBits, tileElems, xc, 2u, slabBaseBytes) : 0xFFFFFFFFu;
-            uint aligned0 = s0 & ~3u;
-            bool ok0 = (s0 <= g_srcLimitBytes) && ((g_srcLimitBytes - s0) >= 2u);
-            uint word0 = ok0 ? g_src.Load(aligned0) : 0u;
-            uint v0 = ok0 ? ((word0 >> ((s0 & 2u) * 8u)) & 0xFFFFu) : 0u;
-            uint v1 = 0u;
-            if (x0 + 1u < g_widthElems && addrValid)
-            {
-                uint s1 = ComputeSrcByteOffsetFromYz(x0 + 1u, yzBaseElems, yzBits, tileElems, xc, 2u, slabBaseBytes);
-                if (s1 <= g_srcLimitBytes && (g_srcLimitBytes - s1) >= 2u)
-                {
-                    uint aligned1 = s1 & ~3u;
-                    uint word1 = (ok0 && aligned1 == aligned0) ? word0 : g_src.Load(aligned1);
-                    v1 = (word1 >> ((s1 & 2u) * 8u)) & 0xFFFFu;
-                }
-            }
-            g_dst.Store(dstOff, v0 | (v1 << 16u));
-        }
-    }
-    else if (elemBytes == 1u)
-    {
-        uint wordX = dtid.x;
-        uint x0 = wordX * 4u;
-        if (x0 >= g_widthElems) return;
-        uint dstOff = dstRowBase + wordX * 4u;
-        if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 4u)
-        {
-            uint packed = 0u;
-            uint cachedAligned = 0xFFFFFFFFu;
-            uint cachedWord = 0u;
-            [unroll]
-            for (uint k = 0u; k < 4u; ++k)
-            {
-                if (x0 + k < g_widthElems && addrValid)
-                {
-                    uint sk = ComputeSrcByteOffsetFromYz(x0 + k, yzBaseElems, yzBits, tileElems, xc, 1u, slabBaseBytes);
-                    if (sk < g_srcLimitBytes)
-                    {
-                        uint aligned = sk & ~3u;
-                        if (aligned != cachedAligned) { cachedAligned = aligned; cachedWord = g_src.Load(aligned); }
-                        uint bk = (cachedWord >> ((sk & 3u) * 8u)) & 0xFFu;
-                        packed |= (bk << (k * 8u));
-                    }
-                }
-            }
-            g_dst.Store(dstOff, packed);
-        }
-    }
-}
-)hlsl";
-
 constexpr UINT32 kDetileFlag3D = 0x100u;
 constexpr UINT32 kDetileFlagExpandB4G4R4A4 = 0x200u;
 constexpr UINT32 kDetileFlagThin3D = 0x400u;
@@ -419,20 +159,6 @@ struct CachedBlob {
     HRESULT status = E_FAIL;
     std::vector<uint8_t> bytes;
 };
-
-const CachedBlob& GetCompiledDetileBytecode() noexcept
-{
-    static const CachedBlob kCached = []() noexcept -> CachedBlob {
-        CachedBlob out{};
-        constexpr UINT kFlags =
-            D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS;
-        out.status = translated_detail::CompileOrLoadCachedDxbc(
-            "rdna2_detile_cs50", kRdna2DetileHlsl, sizeof(kRdna2DetileHlsl) - 1u,
-            "main", "cs_5_0", kFlags, nullptr, out.bytes) ? S_OK : E_FAIL;
-        return out;
-    }();
-    return kCached;
-}
 
 const CachedBlob& GetSerializedDetileRootSignature() noexcept
 {
@@ -779,12 +505,10 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
     std::condition_variable cv;
     bool completed = false;
     bool building = false;
-    bool usedWave32 = false;
     HRESULT status = E_PENDING;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12RootSignature> rootSignature;
     ComPtr<ID3D12PipelineState> pipelineState;
-    ComPtr<ID3D12PipelineState> extendedPipelineState;
 
     static std::shared_ptr<SharedDevicePsoEntry> AcquireOrCreate(ID3D12Device* dev, bool& outIsBuilder) noexcept
     {
@@ -839,7 +563,6 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
         HRESULT hr = S_OK;
         ComPtr<ID3D12RootSignature> rs;
         ComPtr<ID3D12PipelineState> pso;
-        bool builtWave32 = false;
         const CachedBlob& rsBlob = GetSerializedDetileRootSignature();
         if (FAILED(rsBlob.status) || rsBlob.bytes.empty()) {
             hr = FAILED(rsBlob.status) ? rsBlob.status : E_FAIL;
@@ -847,23 +570,20 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
             hr = device->CreateRootSignature(0u, rsBlob.bytes.data(), rsBlob.bytes.size(), IID_PPV_ARGS(rs.GetAddressOf()));
             if (SUCCEEDED(hr) && !rs) hr = E_FAIL;
         }
-        if (SUCCEEDED(hr) && QueryDetileDeviceWave32Sm66(device.Get())) {
-            if (SUCCEEDED(CreateDetileComputePso(device.Get(), rs.Get(),
-                    compute_wave32::kRdna2DetileWave32Dxil, sizeof(compute_wave32::kRdna2DetileWave32Dxil), pso))) {
-                builtWave32 = true;
-            } else {
-                pso.Reset();
-            }
+        // Both profiles implement exactly the same addressing. Choose once per
+        // device so XOR, thin volumes and mip tails never need a second PSO.
+        if (SUCCEEDED(hr) && QueryDetileDeviceWave32Sm66(device.Get()) &&
+            FAILED(CreateDetileComputePso(device.Get(), rs.Get(),
+                kRdna2DetileWave32Dxil, sizeof(kRdna2DetileWave32Dxil), pso))) {
+            pso.Reset();
         }
         if (SUCCEEDED(hr) && !pso) {
-            const auto& bc = GetCompiledDetileBytecode();
-            hr = (FAILED(bc.status) || bc.bytes.empty())
-                ? (FAILED(bc.status) ? bc.status : E_FAIL)
-                : CreateDetileComputePso(device.Get(), rs.Get(), bc.bytes.data(), bc.bytes.size(), pso);
+            hr = CreateDetileComputePso(device.Get(), rs.Get(),
+                kRdna2DetileDxbc, sizeof(kRdna2DetileDxbc), pso);
         }
         {
             std::lock_guard<std::mutex> l(mutex);
-            if (SUCCEEDED(hr)) { rootSignature = std::move(rs); pipelineState = std::move(pso); usedWave32 = builtWave32; }
+            if (SUCCEEDED(hr)) { rootSignature = std::move(rs); pipelineState = std::move(pso); }
             status = hr;
             building = false;
             completed = true;
@@ -872,28 +592,6 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
         return hr;
     }
 
-    ID3D12PipelineState* EnsureExtendedPipelineState() noexcept
-    {
-        ComPtr<ID3D12Device> dev;
-        ComPtr<ID3D12RootSignature> rs;
-        {
-            std::lock_guard<std::mutex> l(mutex);
-            if (extendedPipelineState) return extendedPipelineState.Get();
-            if (!usedWave32 && pipelineState) { extendedPipelineState = pipelineState; return extendedPipelineState.Get(); }
-            dev = device;
-            rs = rootSignature;
-        }
-        if (!dev || !rs) return nullptr;
-        const auto& bc = GetCompiledDetileBytecode();
-        if (FAILED(bc.status) || bc.bytes.empty()) return nullptr;
-        ComPtr<ID3D12PipelineState> built;
-        if (FAILED(CreateDetileComputePso(dev.Get(), rs.Get(), bc.bytes.data(), bc.bytes.size(), built))) {
-            return nullptr;
-        }
-        std::lock_guard<std::mutex> l(mutex);
-        if (!extendedPipelineState) extendedPipelineState = std::move(built);
-        return extendedPipelineState.Get();
-    }
 };
 
 // ---------------------------------------------------------------------------
@@ -940,7 +638,6 @@ Rdna2DetileCs::~Rdna2DetileCs() noexcept
     ready_.store(false, std::memory_order_release);
     uploadRecycler_.Clear();
     uavRecycler_.Clear();
-    extendedPipelineState_.Reset();
     pipelineState_.Reset();
     rootSignature_.Reset();
     sharedPsoEntry_.reset();
@@ -960,7 +657,6 @@ HRESULT Rdna2DetileCs::Initialize(ID3D12Device* device) noexcept
         device_ = entry->device;
         rootSignature_ = entry->rootSignature;
         pipelineState_ = entry->pipelineState;
-        usingWave32_.store(entry->usedWave32, std::memory_order_release);
         sharedPsoEntry_ = std::move(entry);
         (isBuilder ? psoCompilations_ : psoCacheHits_).fetch_add(1u, std::memory_order_relaxed);
         ready_.store(true, std::memory_order_release);
@@ -969,16 +665,6 @@ HRESULT Rdna2DetileCs::Initialize(ID3D12Device* device) noexcept
 }
 
 bool Rdna2DetileCs::IsReady() const noexcept { return ready_.load(std::memory_order_acquire); }
-
-ID3D12PipelineState* Rdna2DetileCs::ResolveDispatchPipelineState(bool needsExtended) noexcept
-{
-    if (!needsExtended || !usingWave32_.load(std::memory_order_acquire)) return pipelineState_.Get();
-    std::lock_guard<std::mutex> lock(initMutex_);
-    if (!extendedPipelineState_ && sharedPsoEntry_) {
-        extendedPipelineState_ = sharedPsoEntry_->EnsureExtendedPipelineState();
-    }
-    return extendedPipelineState_.Get();
-}
 
 HRESULT Rdna2DetileCs::AcquireUploadBuffer(
     UINT64 bytes, pool_core::PooledBufferRecycler::AcquiredBuffer& out) noexcept
@@ -1033,7 +719,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
         UINT firstSub = 0u, count = 0u;
         bool allSubs = false, is3d = false, isThick3d = false, isThin3d = false;
-        bool needsExtended = false, expandB4 = false, skipVal = false, valid = true;
+        bool expandB4 = false, skipVal = false, valid = true;
         const ScarlettTextureLayout* layout = nullptr;
         const void* cpuSrc = nullptr;
         UINT32 xBits = 0u, yBits = 0u, zBits = 0u;
@@ -1106,7 +792,6 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         item.is3d = layout.volume;
         item.isThick3d = (layout.volume && layout.pattern3d != nullptr);
         item.isThin3d = (layout.volume && layout.pattern2d != nullptr);
-        item.needsExtended = item.isThin3d || (layout.xorEquation != nullptr);
         item.expandB4 = uma_upload_detail::IsB4G4R4A4Expansion(req.scarlettDesc->Format, nativeDesc.Format);
         const UINT nativeMips = nativeDesc.MipLevels;
         const UINT totalSubs = nativeMips * (item.is3d ? 1u : static_cast<UINT>(nativeDesc.DepthOrArraySize));
@@ -1156,7 +841,6 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         bool spanOk = true;
         for (UINT i = 0u; i < item.count; ++i) {
             const auto& mip = layout.mips[(item.firstSub + i) % nativeMips];
-            if (mip.inMipTail) item.needsExtended = true;
             const UINT expDepth = item.is3d ? mip.realDepth : 1u;
             const UINT64 expRow = static_cast<UINT64>(mip.widthElements) * dstElemBytes;
             if (numRows[i] != mip.heightElements || rowSizes[i] != expRow ||
@@ -1298,11 +982,9 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
 
     UINT64 succeededCount = 0ull;
     if (readyCount > 0u && totalWaveCount > 0u) {
-        bool needExt = false;
         size_t maxBarriers = 0u;
         for (const auto& it : prepared) {
             if (!it.valid) continue;
-            needExt |= it.needsExtended;
             maxBarriers += 1u + (it.currentState != D3D12_RESOURCE_STATE_COPY_DEST ? (it.allSubs ? 1u : it.count) : 0u);
         }
         const auto failAllValid = [&](DetileRejectReason reason, HRESULT hr) noexcept {
@@ -1313,14 +995,12 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             }
             return hr;
         };
-        ID3D12PipelineState* pso = ResolveDispatchPipelineState(needExt);
-        if (!pso) return failAllValid(DetileRejectReason::NotReady, E_FAIL);
         std::vector<D3D12_RESOURCE_BARRIER> barriers;
         try { retainedResources.reserve(retainedResources.size() + readyCount * 2u + 3u); barriers.reserve(maxBarriers); }
         catch (...) { return failAllValid(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY); }
 
         list.SetComputeRootSignature(rootSignature_.Get());
-        list.SetPipelineState(pso);
+        list.SetPipelineState(pipelineState_.Get());
 
         struct PatKey {
             UINT32 flags = 0u, xc = 0u, yc = 0u, zc = 0u, xb = 0u, yb = 0u, zb = 0u;

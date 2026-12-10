@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../../xmem/xmem_region_metadata.h"
-#include "../../xg_xs/rdna2_tiling.h"
+#include "../../common/rdna2/rdna2_tiling.h"
 #include "../uma_upload/uma_upload_layout.h"
 #include "../uma_upload/uma_upload_memory.h"
 

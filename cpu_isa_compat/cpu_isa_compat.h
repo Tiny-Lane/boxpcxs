@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 
+struct BoxPcXsTitleCodePatchV1;
+
 namespace pc_compat::cpu_isa {
 
 inline constexpr size_t kMaxLoggedRvas = 32u;
@@ -113,6 +115,7 @@ Mode ParseModeEnv() noexcept;
 bool ParseForceEnableEnv() noexcept;
 
 std::array<uint8_t, 32> Sha256(const uint8_t* data, size_t len) noexcept;
+bool WriteVerifiedCodePatches(const BoxPcXsTitleCodePatchV1* patches, size_t count) noexcept;
 bool PatchLeafFunctionInPlace(
     void* targetAddr,
     size_t funcSize,

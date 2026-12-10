@@ -31,7 +31,7 @@ use `0x100 | mode`. Addressable layouts include Linear, 2D `256B_S/D`,
 explicit modes fail creation with `E_NOTIMPL` and a null output, except
 for the layout-only cases below. BC1 through BC7 use 4x4 blocks, including
 partial edge blocks; uncompressed paths include RGBA8, BGRA8, R8, R16F, RGBA16F,
-depth/stencil, and planar YUV formats. See `rdna2_tiling.h` for the complete
+depth/stencil, and planar YUV formats. See `common/rdna2/rdna2_tiling.h` for the complete
 DXGI mapping.
 
 Offsets are relative to the start of the resource. X and Y are element
@@ -58,7 +58,7 @@ shared tail base; coordinate addressing still applies the tail X/Y origin.
 Remaining unverified tail placements, layout cases and size-based swizzle
 thresholds need platform validation.
 
-`xg_xs_abi.h` matches the GDKX `XG_RESOURCE_LAYOUT`, `XG_PLANE_LAYOUT` (`0x18`
+`common/rdna2/xg_xs_abi.h` matches the GDKX `XG_RESOURCE_LAYOUT`, `XG_PLANE_LAYOUT` (`0x18`
 plane offset, `0x6c8` plane stride), and `XG_MIPLEVEL_LAYOUT` (`0x70` mip
 stride) layouts via `static_assert`. `GetMipLevelOffsetBytes` (`0x28`) takes
 `(plane, mip)`. `GetResourceTiling` (`0x50`) is implemented for 64 KiB tiled
@@ -87,7 +87,7 @@ to tileSize / blockD (matching GDKX 261000). Gen9 XOR equations cover 11-bit
 X/Y and 8-bit Z/slice masks (including z[7] = 0x0100 for 3D 1B/2B 64KB_S_X).
 For 3D D_X at 8/16 bytes per element the reference exposes no address equation;
 local address queries return XG_INVALID_OFFSET and copies fail E_NOTIMPL.
-CPU subresource copies in rdna2_microtile_simd.h and rdna2_fast_transfer.h
+CPU subresource copies in `common/rdna2/transfer.cpp`
 exploit the compile-time verified 256-byte atomic micro-tile invariant with
 SSE2/AVX2 micro-tile kernels (including Morton 64KB_Z_X), macro-tile hoisted
 XOR bases, write-sequential linear row streaming on detile, and single-memcpy
@@ -105,8 +105,8 @@ The legacy 2D non-XOR Z geometry is not claimed to be hardware-validated.
 `GetSwizzlePatternInfo` returns the Gen9 equation index and block geometry
 for the verified dimension/mode/element-size combinations, with an invalid
 index for linear and unverified equations. `d3d12_xs` UMA/SRV CPU and GPU
-detilers share these equations and mip-tail geometry via
-`common/rdna2_layout_core.h`.
+detilers share these equations and mip-tail geometry via `common/rdna2/layout_core.h`.
+D3D12 CPU upload and readback use the same bounded transfer implementation as XG.
 `XGSuggestSwizzleMode` supports `NONE`, `OPTIMIZE_FOR_PERFORMANCE`, and
 `OPTIMIZE_FOR_MEMORY_FOOTPRINT`. Unsupported descriptors can still produce a
 failed factory call with a null output.

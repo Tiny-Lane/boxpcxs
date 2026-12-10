@@ -1,5 +1,5 @@
 // CPU-only output transition and HDR reference-white controls.
-#include "../d3d12_xs/scarlett_present.h"
+#include "../../scarlett_present.h"
 
 #include <cmath>
 #include <cstdio>
@@ -15,14 +15,7 @@ using pc_compat::scarlett_present_detail::SelectPresentOutputFormat;
 constexpr DXGI_FORMAT kScRgb = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr DXGI_FORMAT kSdr = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr PresentOutputColor kKnownSdr{true, false};
-constexpr PresentOutputColor kHdr160{true, true, SdrWhiteNitsFromDisplayConfig(2000u)};
-constexpr PresentOutputColor kHdr300{true, true, SdrWhiteNitsFromDisplayConfig(3750u)};
-
-static_assert(SdrWhiteNitsFromDisplayConfig(0u) == 200.0f);
-static_assert(SdrWhiteNitsFromDisplayConfig(1000u) == 80.0f);
-static_assert(kHdr160.sdrWhiteNits == 160.0f && kHdr300.sdrWhiteNits == 300.0f);
 static_assert(SelectPresentOutputFormat(kScRgb, kKnownSdr) == kSdr);
-static_assert(SelectPresentOutputFormat(kScRgb, kHdr160) == kScRgb);
 static_assert(SelectPresentOutputFormat(kScRgb, {}) == kScRgb);
 
 bool Check(bool passed, const char* label) noexcept
@@ -45,6 +38,20 @@ double EncodePq(double nits) noexcept
 
 int main()
 {
+    // The zero-level path reads the configured fallback once at runtime.
+    if (!Check(SetEnvironmentVariableW(L"PC_COMPAT_HDR_PAPER_WHITE", L"200") != FALSE &&
+               SdrWhiteNitsFromDisplayConfig(0u) == 200.0f &&
+               SdrWhiteNitsFromDisplayConfig(1000u) == 80.0f,
+               "configured fallback and scRGB white levels")) {
+        return 1;
+    }
+    const PresentOutputColor kHdr160{true, true, SdrWhiteNitsFromDisplayConfig(2000u)};
+    const PresentOutputColor kHdr300{true, true, SdrWhiteNitsFromDisplayConfig(3750u)};
+    if (!Check(kHdr160.sdrWhiteNits == 160.0f && kHdr300.sdrWhiteNits == 300.0f &&
+               SelectPresentOutputFormat(kScRgb, kHdr160) == kScRgb,
+               "HDR white levels and FP16 output")) {
+        return 1;
+    }
     int monitorAIdentity = 0;
     int monitorBIdentity = 0;
     const auto monitorA = reinterpret_cast<HMONITOR>(&monitorAIdentity);

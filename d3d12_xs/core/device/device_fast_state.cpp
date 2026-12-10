@@ -6,7 +6,7 @@
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../../scarlett_resource_bridge.h"
-#include "../../scarlett_sha256.h"
+#include "../../../common/sha256.h"
 #include "../../srv_backing/srv_backing_uma_texture.h"
 #include "../../srv_backing/srv_backing_upload.h"
 #include "../../hwrt/scarlett_hwrt.h"
@@ -484,15 +484,10 @@ std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> NativeDevi
                 const bool sweepAllCompute = menuPrewarmArmed &&
                     pc_compat::translated_shader_cache::ShouldSweepAllComputePackEntries(warmLib);
                 if (pack.IsLoaded()) {
-                    uint32_t computeRejectMask =
-                        pc_compat::translated_shader_cache::kRejectFeatureMaskWithMemory &
-                        ~pc_compat::translated_shader_cache::kFeatHalfViews;
-                    if (pc_compat::translated_shader_cache::RootIndexedViewsOptInEnabledByEnv()) {
-                        computeRejectMask &= ~pc_compat::translated_shader_cache::kFeatRootIndexedViews;
-                    }
                     pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
                         .StartKnownComputePrewarm(
-                            desktop, pack, translatedLib, asyncPsoCompiler, computeRejectMask,
+                            desktop, pack, translatedLib, asyncPsoCompiler,
+                            pc_compat::translated_shader_cache::kTranslatedComputeCreationRejectMask,
                             [this]() noexcept {
                                 pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global()
                                     .NotifyFeederFinished(this, /*isGraphics=*/false);

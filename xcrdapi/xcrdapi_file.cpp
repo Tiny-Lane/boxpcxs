@@ -80,10 +80,18 @@ StorageFile::StorageFile(StorageFactory* factory, std::wstring path, HANDLE hand
     , m_handle(handle)
     , m_ioMode(ResolveIoMode()) {
     if (m_handle != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER fileSize{};
-        if (GetFileSizeEx(m_handle, &fileSize) && fileSize.QuadPart >= 0) {
-            m_cachedFileSize = static_cast<UINT64>(fileSize.QuadPart);
+        // The archive is opened with read-only sharing; its identity and size are stable until Close.
+        if (GetFileInformationByHandle(m_handle, &m_fileInfo)) {
+            m_fileInfoStatus = S_OK;
+            m_cachedFileSize = (static_cast<UINT64>(m_fileInfo.nFileSizeHigh) << 32u) | m_fileInfo.nFileSizeLow;
             m_hasCachedFileSize = true;
+        } else {
+            m_fileInfoStatus = LastWin32ErrorAsHResult();
+            LARGE_INTEGER fileSize{};
+            if (GetFileSizeEx(m_handle, &fileSize) && fileSize.QuadPart >= 0) {
+                m_cachedFileSize = static_cast<UINT64>(fileSize.QuadPart);
+                m_hasCachedFileSize = true;
+            }
         }
     }
 }
@@ -200,27 +208,18 @@ const std::wstring& StorageFile::Path() const noexcept {
     return m_path;
 }
 
-HRESULT StorageFile::QueryFileInformation(_Out_ BY_HANDLE_FILE_INFORMATION* info) noexcept {
+HRESULT StorageFile::QueryFileInformation(_Out_ BY_HANDLE_FILE_INFORMATION* info) const noexcept {
     if (!info) {
         return E_INVALIDARG;
     }
-    std::memset(info, 0, sizeof(*info));
-
-    if (!TryBeginIo()) {
+    *info = {};
+    if ((m_ioState.load(std::memory_order_acquire) & kClosedBit) != 0ULL) {
         return E_DSTORAGE_FILE_NOT_OPEN;
     }
-    struct IoGuard {
-        StorageFile* self;
-        ~IoGuard() { self->EndIo(); }
-    } guard{this};
-
-    if (m_handle == INVALID_HANDLE_VALUE) {
-        return E_DSTORAGE_FILE_NOT_OPEN;
+    if (SUCCEEDED(m_fileInfoStatus)) {
+        *info = m_fileInfo;
     }
-    if (!GetFileInformationByHandle(m_handle, info)) {
-        return LastWin32ErrorAsHResult();
-    }
-    return S_OK;
+    return m_fileInfoStatus;
 }
 
 HANDLE StorageFile::SelectReadHandle(bool& synchronous, bool& direct) noexcept {

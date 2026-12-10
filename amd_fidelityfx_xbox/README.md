@@ -19,7 +19,8 @@ Verified against the Xbox Scarlett `ffx_api` ABI (`amd_fidelityfx_loader_xbox.dl
 - **Xbox GPU Memory Usage V2 Query**: `0x00010009` -> handled cleanly with device unwrap and memory estimate.
 - **Struct Layouts**: `FfxApiResource` (`0x30`), `ffxCreateContextDescUpscale` (`0x30`), and `ffxDispatchDescUpscale` (`0x1B0`) match PC `ffx_api` v1.x byte-for-byte (enforced via `static_assert`).
 - **Resource & Command List Unwrapping**: Uses `../common/scarlett_native_unwrap.h`, notifies `IScarlettExternalPassNotifier` before/after native compute passes, respects `d3d12_xs`'s `D3D12_RESOURCE_STATE_COMMON` resting invariant, sanitizes Scarlett-only DXGI formats (`116..120`), and transparently stages non-UAV / `_SRGB` output targets through a cached UAV scratch texture.
-- **Off Descriptor Lifetime**: `IScarlettExternalRecordingLifetime` pins each fallback descriptor pair and its resources for closed-list replay and GPU retirement. With a raw native command list, immutable pairs are cached by source and destination view identity until context destruction. Raw-list callers keep their context and textures alive through their last GPU use.
+- **Recording lifetime** uses `IScarlettExternalRecordingLifetime` for SDK contexts, scratch textures, and fallback descriptor bindings. A wrapped list retains the SDK context across close, replay, and submission retirement. Destroy closes the public handle immediately. The final recording reference destroys the SDK context. Wrapped devices use the PC SDK allocator and shim message callback because the caller can release guest callbacks when destroy returns. Raw-list callers keep their context and textures alive through their last GPU use.
+- **Native resource views** decode RGB9E5 data in `R32_TYPELESS` or `R32_UINT` storage through an `R32_UINT` SRV into `RGBA16F` for the SDK. The same conversion path samples the D24S8 depth plane through `R24_UNORM_X8_TYPELESS` into `R32_FLOAT`. Wrapped output and conversion scratch allocations are tagged in the D3D12 `Upscaler` memory pool.
 - **Title Hook Delegation (`ffx_xbox_game_hook.{h,cpp}`)**: Delegates title-specific upscaler gates, RT pool expansion, and internal render-resolution globals to an optional `BoxPcXsFfxTitleHooksV1` provider registered via `PcCompatFfxRegisterTitleHooks` (`@11`) or loaded lazily outside `DllMain` from `PC_COMPAT_TITLE_HOOKS_DLL`.
 - **Runtime Control (`ffx_xbox_control.{h,cpp}`)**: Preserves exact `@1..@5` Xbox export ordinal parity and exposes direct C APIs `@6..@11` plus private `ffxConfigure`/`ffxQuery` descriptors (`0x50434301..0x50434304`) for zero-link `GetProcAddress` integration from runtime control panels.
 - **Zero Static Imports**: Neither replacement DLL statically imports `d3d12.dll`, `d3dcompiler_47.dll`, or `amd_fidelityfx_dx12.dll`.
@@ -30,11 +31,16 @@ Verified against the Xbox Scarlett `ffx_api` ABI (`amd_fidelityfx_loader_xbox.dl
 pwsh -NoProfile -File .\build.ps1
 ```
 
+Use `-WarpOnly` to run the offline and WARP regressions with the D3D12 Debug Layer. `-SkipTests` builds the DLLs and export tables through the same incremental Ninja graph.
+
+## Shared settings
+
+The `[Upscaler]` section in `pc_compat_settings.ini` owns `upscalerMode`, `upscalerQuality`, `fsrSharpness`, `forceFallback`, `hookGame`, and `rtPoolOverrideMb`. The launcher selects this file through `PC_COMPAT_CONFIG_PATH`. `PC_COMPAT_ROOT` also resolves a shared configuration path. The bridge still reads `[Launcher]` `fsrSharpness` when the canonical key is absent. Live controls save only the keys they change. The HUD queries the loader for live status once the DLL loads.
+
 ## Runtime Environment Variables
 
 - `PC_COMPAT_D3D12_FSR_DLL_PATH`: explicit file or directory path to PC `amd_fidelityfx_dx12.dll`.
-- `PC_COMPAT_UPSCALER_CONFIG`: optional path to INI config (default `<exeDir>\pc_compat_upscaler.ini`).
-- `PC_COMPAT_UPSCALER_MODE`: case-insensitive `Auto` | `FSR` | `Off` | `Bypass` (default `Auto`; canonical shared env var with `pc_compat_config.h`; also accepts `None`/`0` for `Off`, `1`/`on` for `FSR`, and `passthrough` for `Bypass`).
+- `PC_COMPAT_UPSCALER_MODE` accepts case-insensitive `Auto`, `FSR`, `Off`, or `Bypass`. `Auto` uses the shared INI, or defaults to the provider's automatic FSR mode when unset. `None` and `0` select `Off`, `1` and `on` select `FSR`, and `passthrough` selects `Bypass`.
 - `PC_COMPAT_UPSCALER_QUALITY`: case-insensitive `Native` (1.0x) | `Quality` (1.5x, default) | `Balanced` (1.7x) | `Performance` (2.0x) | `UltraPerformance` (3.0x) (canonical shared env var with `pc_compat_config.h`; INI aliases `native_aa` and `ultra_performance` are also accepted).
 - `PC_COMPAT_FSR_SHARPNESS`: `default` or float in `[0.0, 1.0]`.
 - `PC_COMPAT_FSR_XBOX_HOOK_GAME`: `1` (default) or `0` to disable registered title upscaler hooks.

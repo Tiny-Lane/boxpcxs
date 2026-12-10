@@ -104,7 +104,9 @@ HRESULT BuildStub(const GUID& iid, const char* tag, void** out) noexcept
         object->vtable = DisplayModeVtable();
     } else if (SameGuid(iid, kIidGameUi) || SameGuid(iid, kIidGameUiClass)) {
         object->vtable = UiVtable();
-    } else if (SameGuid(iid, kIidPackage) || SameGuid(iid, kIidGameAccessibility)) {
+    } else if (SameGuid(iid, kIidPackage)) {
+        object->vtable = PackageVtable();
+    } else if (SameGuid(iid, kIidGameAccessibility)) {
         object->vtable = StubVtable();
     } else {
         HeapFree(GetProcessHeap(), 0, object);
@@ -205,7 +207,7 @@ bool Enabled(const wchar_t* name) noexcept
 bool EnsureReal() noexcept
 {
     // Retry the deferred hosted-title installation outside loader attach.
-    InstallSystemProfileHooks();
+    InitializeTitleHooks();
     std::call_once(g_initOnce, [] {
         wchar_t path[MAX_PATH]{};
         constexpr wchar_t suffix[] = L"\\xgameruntime.dll";
@@ -241,12 +243,18 @@ HRESULT WINAPI DllCanUnloadNow(void)
 
 extern "C" {
 
+void WINAPI BoxPcXsInitializeXgrTitleV1() noexcept
+{
+    xgr::InitializeTitleHooks();
+}
+
 // SDK 261000 static runtime library symbol signatures, not guessed register lists.
 HRESULT WINAPI QueryApiImpl(const GUID& apiId, const GUID& iid, void** out)
 {
     using namespace xgr;
     if (!out) return E_POINTER;
     *out = nullptr;
+    InitializeTitleHooks();
     const bool probe = !QuietEnabled();
     char iidText[80]{};
     if (probe) FormatIid(&iid, iidText, sizeof(iidText));
@@ -314,9 +322,9 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(module);
-        xgr::InstallSystemProfileHooks();
-    } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
-        xgr::RemoveSystemProfileHooks();
+        xgr::InstallNativeSystemProfileOnAttach();
+    } else if (reason == DLL_PROCESS_DETACH && reserved != nullptr) {
+        xgr::TraceTitleHookSummary();
     }
     return TRUE;
 }

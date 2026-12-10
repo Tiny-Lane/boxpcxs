@@ -1,5 +1,5 @@
 // CPU-only regression for the destination rectangle used by Present composition.
-#include "../d3d12_xs/scarlett_present.h"
+#include "../../scarlett_present.h"
 
 #include <cstdio>
 

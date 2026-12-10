@@ -1,6 +1,7 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../view_reconcile/packed_hdr_backing.h"
 #include "../core/translated_gfx/direct_bindless_shadow_sync.h"
+#include "../../common/telemetry_file.h"
 
 namespace pc_compat {
 namespace {
@@ -60,21 +61,7 @@ void LogUnalignedRawSrvNullDiag(
         static_cast<unsigned long long>(matRes.projectionToken),
         static_cast<unsigned long long>(matRes.knownTitleVa));
     ::OutputDebugStringA(buf);
-    wchar_t path[1024]{};
-    constexpr wchar_t kSuffix[] = L".descriptors.txt";
-    constexpr DWORD kCap = static_cast<DWORD>(std::size(path) - std::size(kSuffix));
-    const DWORD len = ::GetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", path, kCap);
-    if (len > 0u && len < kCap) {
-        std::memcpy(path + len, kSuffix, sizeof(kSuffix));
-        HANDLE file = ::CreateFileW(
-            path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file != INVALID_HANDLE_VALUE) {
-            DWORD written = 0u;
-            ::WriteFile(file, buf, static_cast<DWORD>(std::strlen(buf)), &written, nullptr);
-            ::CloseHandle(file);
-        }
-    }
+    (void)AppendTelemetryFile(L".descriptors.txt", buf);
 }
 
 template <typename AttachShadowFn>

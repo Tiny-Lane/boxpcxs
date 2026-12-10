@@ -14,6 +14,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace pc_compat {
 
@@ -256,8 +257,11 @@ template <class OnEntry>
 inline void ForEachIniEntry(
     std::string_view content,
     bool stripInlineComments,
-    OnEntry&& onEntry) noexcept
+    OnEntry&& onEntry)
 {
+    if (content.starts_with("\xEF\xBB\xBF")) {
+        content.remove_prefix(3);
+    }
     std::string_view currentSection{};
     std::size_t pos = 0;
     while (pos < content.size()) {
@@ -655,9 +659,15 @@ inline void ApplyEnvOverrides(RuntimeConfig& cfg)
     }
 }
 
-inline std::string SerializeConfigIni(const RuntimeConfig& cfg)
+inline std::string SerializeConfigIni(const RuntimeConfig& cfg, bool saveUpscaler = true)
 {
     try {
+        char upscaler[128]{};
+        if (saveUpscaler) {
+            std::snprintf(upscaler, sizeof(upscaler),
+                "[Upscaler]\r\nupscalerMode=%s\r\nupscalerQuality=%s\r\n\r\n",
+                UpscalerModeToString(cfg.upscalerMode), UpscalerQualityToString(cfg.upscalerQuality));
+        }
         char buf[1280]{};
         const int n = std::snprintf(
             buf, sizeof(buf),
@@ -665,10 +675,7 @@ inline std::string SerializeConfigIni(const RuntimeConfig& cfg)
             "[Console]\r\n"
             "consoleProfile=%s\r\n"
             "\r\n"
-            "[Upscaler]\r\n"
-            "upscalerMode=%s\r\n"
-            "upscalerQuality=%s\r\n"
-            "\r\n"
+            "%s"
             "[Overlay]\r\n"
             "overlayEnabled=%d\r\n"
             "overlayShowPerfGraph=%d\r\n"
@@ -683,8 +690,7 @@ inline std::string SerializeConfigIni(const RuntimeConfig& cfg)
             "[ShaderPrewarm]\r\n"
             "menuPrewarmMode=%s\r\n",
             ConsoleProfileToString(cfg.consoleProfile),
-            UpscalerModeToString(cfg.upscalerMode),
-            UpscalerQualityToString(cfg.upscalerQuality),
+            upscaler,
             cfg.overlayEnabled ? 1 : 0,
             cfg.overlayShowPerfGraph ? 1 : 0,
             cfg.overlayShowCpuGpu ? 1 : 0,
@@ -750,7 +756,118 @@ inline void ParseConfigIni(std::string_view content, RuntimeConfig& cfg) noexcep
         });
 }
 
-inline bool SaveConfig(const RuntimeConfig& cfg, const std::wstring* customPath = nullptr)
+namespace detail {
+
+// Absence is valid for a first save. An unreadable existing file must never be replaced.
+inline bool ReadConfigIniFile(const std::wstring& path, std::string& content, bool& exists)
+{
+    content.clear();
+    exists = false;
+    if (path.empty()) return true;
+    ScopedWinHandle file(CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (file.handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    exists = true;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file.handle, &size) || size.QuadPart < 0 || size.QuadPart > 1024LL * 1024LL) {
+        return false;
+    }
+    content.resize(static_cast<std::size_t>(size.QuadPart));
+    DWORD offset = 0;
+    while (offset < content.size()) {
+        DWORD count = 0;
+        if (!ReadFile(file.handle, content.data() + offset,
+                      static_cast<DWORD>(content.size() - offset), &count, nullptr) || count == 0) {
+            return false;
+        }
+        offset += count;
+    }
+    return true;
+}
+
+inline std::string MergeConfigIni(std::string_view existing, std::string_view changes)
+{
+    if (existing.empty()) return std::string(changes);
+    struct Entry {
+        std::string_view section, key, value;
+        bool written = false;
+    };
+    std::vector<Entry> entries;
+    ForEachIniEntry(changes, false, [&](auto section, auto key, auto value) {
+        entries.push_back({section, key, value});
+    });
+    const std::size_t firstNewline = existing.find('\n');
+    const std::string_view eol = firstNewline != std::string_view::npos &&
+        firstNewline > 0 && existing[firstNewline - 1] != '\r' ? "\n" : "\r\n";
+    std::string result;
+    result.reserve(existing.size() + changes.size());
+    if (existing.starts_with("\xEF\xBB\xBF")) {
+        result.append(existing.substr(0, 3));
+        existing.remove_prefix(3);
+    }
+    const auto endLine = [&] {
+        if (!result.empty() && result.back() != '\n') result.append(eol);
+    };
+    const auto appendMissingKeys = [&](std::string_view section) {
+        for (auto& entry : entries) {
+            if (!entry.written && EqualsIgnoreCaseAscii(entry.section, section)) {
+                endLine();
+                result.append(entry.key).append("=").append(entry.value).append(eol);
+                entry.written = true;
+            }
+        }
+    };
+
+    std::string_view section;
+    while (!existing.empty()) {
+        const auto newline = existing.find('\n');
+        const auto length = newline == std::string_view::npos ? existing.size() : newline + 1;
+        const auto raw = existing.substr(0, length);
+        existing.remove_prefix(length);
+        const auto line = TrimAscii(raw);
+        if (line.size() >= 2 && line.front() == '[' && line.back() == ']') {
+            appendMissingKeys(section);
+            section = TrimAscii(line.substr(1, line.size() - 2));
+        } else if (!line.empty() && line.front() != '#' && line.front() != ';') {
+            const auto eq = line.find('=');
+            if (eq != std::string_view::npos) {
+                const auto key = TrimAscii(line.substr(0, eq));
+                bool managed = false;
+                for (auto& entry : entries) {
+                    if (!EqualsIgnoreCaseAscii(section, entry.section) ||
+                        !EqualsIgnoreCaseAscii(key, entry.key)) continue;
+                    const auto rhs = line.substr(eq + 1);
+                    const auto value = TrimAscii(rhs.substr(0, rhs.find_first_of("#;")));
+                    const auto offset = static_cast<std::size_t>(value.data() - raw.data());
+                    result.append(raw.substr(0, offset)).append(entry.value);
+                    result.append(raw.substr(offset + value.size()));
+                    entry.written = true;
+                    managed = true;
+                    break;
+                }
+                // The replacement above already copied the line, including comments and EOL.
+                if (managed) continue;
+            }
+        }
+        result.append(raw);
+    }
+    appendMissingKeys(section);
+    for (const auto& entry : entries) {
+        if (entry.written) continue;
+        endLine();
+        result.append(eol).append("[").append(entry.section).append("]").append(eol);
+        appendMissingKeys(entry.section);
+    }
+    return result;
+}
+
+} // namespace detail
+
+inline bool SaveConfigIni(std::string_view changes, const std::wstring* customPath = nullptr)
 {
     try {
         const std::wstring targetPath =
@@ -763,10 +880,25 @@ inline bool SaveConfig(const RuntimeConfig& cfg, const std::wstring* customPath 
             return false;
         }
 
-        const std::string payload = SerializeConfigIni(cfg);
-        if (payload.empty()) {
+        if (changes.empty()) {
             return false;
         }
+        // All runtime DLLs merge under the same process-scoped mutex. Lock the entire
+        // read/modify/replace transaction so simultaneous writes retain both sets of keys.
+        const std::wstring mutexName = L"Local\\BoxPcXs.RuntimeConfig." + std::to_wstring(GetCurrentProcessId());
+        detail::ScopedWinHandle mutex(CreateMutexW(nullptr, FALSE, mutexName.c_str()));
+        if (!mutex.handle) return false;
+        const DWORD wait = WaitForSingleObject(mutex.handle, INFINITE);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) return false;
+        struct MutexRelease {
+            HANDLE handle;
+            ~MutexRelease() { ReleaseMutex(handle); }
+        } release{mutex.handle};
+        std::string existing;
+        bool exists = false;
+        if (!detail::ReadConfigIniFile(targetPath, existing, exists)) return false;
+        const std::string payload = detail::MergeConfigIni(existing, changes);
+        if (payload.size() > 1024u * 1024u) return false;
 
         static volatile LONG s_saveSeq = 0;
         const LONG seq = InterlockedIncrement(&s_saveSeq);
@@ -801,7 +933,7 @@ inline bool SaveConfig(const RuntimeConfig& cfg, const std::wstring* customPath 
             totalWritten += chunkWritten;
         }
         if (writeOk) {
-            (void)FlushFileBuffers(file.handle);
+            writeOk = FlushFileBuffers(file.handle) != FALSE;
         }
         file.Reset();
 
@@ -820,6 +952,12 @@ inline bool SaveConfig(const RuntimeConfig& cfg, const std::wstring* customPath 
     }
 }
 
+inline bool SaveConfig(const RuntimeConfig& cfg, const std::wstring* customPath = nullptr,
+                       bool saveUpscaler = true)
+{
+    return SaveConfigIni(SerializeConfigIni(cfg, saveUpscaler), customPath);
+}
+
 inline bool LoadConfig(RuntimeConfig& outConfig, const std::wstring* customPath = nullptr,
                        bool applyEnvOverrides = true)
 {
@@ -828,40 +966,10 @@ inline bool LoadConfig(RuntimeConfig& outConfig, const std::wstring* customPath 
         const std::wstring targetPath =
             (customPath && !customPath->empty()) ? *customPath : ResolveConfigFilePath();
 
-        bool loadedFromDisk = false;
-        if (!targetPath.empty()) {
-            detail::ScopedWinHandle file(CreateFileW(
-                targetPath.c_str(), GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-            if (file.handle != INVALID_HANDLE_VALUE) {
-                LARGE_INTEGER fileSize{};
-                if (GetFileSizeEx(file.handle, &fileSize) != 0 && fileSize.QuadPart >= 0 &&
-                    fileSize.QuadPart <= 1024LL * 1024LL) {
-                    const std::size_t bytes = static_cast<std::size_t>(fileSize.QuadPart);
-                    std::string buffer(bytes, '\0');
-                    DWORD totalRead = 0;
-                    bool readOk = true;
-                    while (totalRead < bytes) {
-                        DWORD chunkRead = 0;
-                        if (ReadFile(file.handle, buffer.data() + totalRead,
-                                     static_cast<DWORD>(bytes - totalRead), &chunkRead, nullptr) == 0) {
-                            readOk = false;
-                            break;
-                        }
-                        if (chunkRead == 0) {
-                            break;
-                        }
-                        totalRead += chunkRead;
-                    }
-                    if (readOk) {
-                        buffer.resize(totalRead);
-                        ParseConfigIni(buffer, outConfig);
-                        loadedFromDisk = true;
-                    }
-                }
-            }
-        }
+        std::string content;
+        bool exists = false;
+        const bool loadedFromDisk = detail::ReadConfigIniFile(targetPath, content, exists) && exists;
+        if (loadedFromDisk) ParseConfigIni(content, outConfig);
 
         if (applyEnvOverrides) {
             ApplyEnvOverrides(outConfig);
@@ -902,53 +1010,29 @@ inline ConfigStoreState& GetConfigStore() noexcept
 
 inline RuntimeConfig GetRuntimeConfig()
 {
-    try {
-        auto& store = detail::GetConfigStore();
-        bool wasInitialized = false;
-        RuntimeConfig copy{};
-        {
-            detail::ScopedSrwShared sharedLock(store.lock);
-            if (store.initialized) {
-                copy = store.cached;
-                wasInitialized = true;
-            }
-        }
-        if (wasInitialized) {
-            ApplyEnvOverrides(copy);
-            return copy;
-        }
-
-        RuntimeConfig loaded = LoadConfigOrDefault(nullptr, false);
-        RuntimeConfig result{};
-        {
-            detail::ScopedSrwExclusive exclusiveLock(store.lock);
-            if (!store.initialized) {
-                store.cached = loaded;
-                store.initialized = true;
-            }
-            result = store.cached;
-        }
-        ApplyEnvOverrides(result);
-        return result;
-    } catch (...) {
-        RuntimeConfig fallback{};
-        ApplyEnvOverrides(fallback);
-        return fallback;
+    auto& store = detail::GetConfigStore();
+    {
+        detail::ScopedSrwShared sharedLock(store.lock);
+        if (store.initialized) return store.cached;
     }
+    detail::ScopedSrwExclusive exclusiveLock(store.lock);
+    if (!store.initialized) {
+        store.cached = LoadConfigOrDefault();
+        store.initialized = true;
+    }
+    return store.cached;
 }
 
 inline bool UpdateRuntimeConfig(const RuntimeConfig& cfg, bool saveToDisk = true,
-                                const std::wstring* customPath = nullptr)
+                                const std::wstring* customPath = nullptr, bool saveUpscaler = true)
 {
     try {
         auto& store = detail::GetConfigStore();
-        {
-            detail::ScopedSrwExclusive exclusiveLock(store.lock);
-            store.cached = cfg;
-            store.initialized = true;
-        }
+        detail::ScopedSrwExclusive exclusiveLock(store.lock);
+        store.cached = cfg;
+        store.initialized = true;
         if (saveToDisk) {
-            return SaveConfig(cfg, customPath);
+            return SaveConfig(cfg, customPath, saveUpscaler);
         }
         return true;
     } catch (...) {
@@ -956,17 +1040,11 @@ inline bool UpdateRuntimeConfig(const RuntimeConfig& cfg, bool saveToDisk = true
     }
 }
 
-inline ConsoleProfile GetActiveConsoleProfile()
+inline ConsoleProfile GetActiveConsoleProfile() noexcept
 {
-    try {
-        ConsoleProfile envProfile = ConsoleProfile::XSX;
-        if (HasConsoleProfileEnvOverride(&envProfile)) {
-            return envProfile;
-        }
-        return GetRuntimeConfig().consoleProfile;
-    } catch (...) {
-        return ConsoleProfile::XSX;
-    }
+    // Hardware identity is fixed after first use. F1 profile changes take effect on restart.
+    static const ConsoleProfile profile = GetRuntimeConfig().consoleProfile;
+    return profile;
 }
 
 inline ConsoleHardwareSpecs GetActiveConsoleHardwareSpecs()

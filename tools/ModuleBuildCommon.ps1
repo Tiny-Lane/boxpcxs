@@ -119,34 +119,18 @@ function Reset-BoxPcXsBuildDir {
 function Get-BoxPcXsMsvcDepsPrefixBytes {
     <#
     .SYNOPSIS
-        Detects and caches the raw byte prefix emitted by cl.exe /showIncludes.
+        Detects the raw byte prefix emitted by cl.exe /showIncludes.
     .DESCRIPTION
-        Ninja matches msvc_deps_prefix against cl.exe stdout as raw bytes. On localized Windows
-        installations (e.g. Simplified Chinese CP936), the prefix is non-ASCII ANSI bytes rather
-        than UTF-8. Probing cl.exe once per (ClPath, LastWriteTimeUtc) and caching the exact raw
-        bytes avoids invalidating incremental builds across runs.
+        Ninja matches msvc_deps_prefix against raw cl.exe output. The same localized cl.exe can
+        emit different bytes across shells and code pages, so probe in the current build host.
+        The writer leaves build.ninja untouched when the resulting bytes are unchanged.
     #>
     param(
         [Parameter(Mandatory)][string]$ClPath,
         [Parameter(Mandatory)][string]$CacheDir
     )
 
-    $clItem = Get-Item -LiteralPath $ClPath
-    $metaKey = "$ClPath|$($clItem.LastWriteTimeUtc.Ticks)"
-    $metaPath = Join-Path $CacheDir '.msvc_deps_prefix.meta'
-    $binPath = Join-Path $CacheDir '.msvc_deps_prefix.bin'
-
-    if ((Test-Path -LiteralPath $metaPath -PathType Leaf) -and (Test-Path -LiteralPath $binPath -PathType Leaf)) {
-        $cachedMeta = [System.IO.File]::ReadAllText($metaPath, [System.Text.Encoding]::ASCII).Trim()
-        if ($cachedMeta -eq $metaKey) {
-            $cachedBytes = [System.IO.File]::ReadAllBytes($binPath)
-            if ($cachedBytes.Length -gt 0) {
-                return ,$cachedBytes
-            }
-        }
-    }
-
-    $probeDir = Join-Path $CacheDir '.deps_probe'
+    $probeDir = Join-Path $CacheDir ('.deps_probe_' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
     try {
         $probeH = Join-Path $probeDir 'probe_hdr.h'
@@ -218,13 +202,10 @@ function Get-BoxPcXsMsvcDepsPrefixBytes {
             $prefixBytes = [System.Text.Encoding]::ASCII.GetBytes('Note: including file:')
         }
 
-        [System.IO.File]::WriteAllBytes($binPath, $prefixBytes)
-        [System.IO.File]::WriteAllText($metaPath, $metaKey, [System.Text.Encoding]::ASCII)
         return ,$prefixBytes
     } finally {
-        if (Test-Path -LiteralPath $probeDir -PathType Container) {
-            Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
+        Remove-Item -LiteralPath $probeH, $probeCpp -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $probeDir -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -272,6 +253,17 @@ function Write-BoxPcXsNinjaFileIfChanged {
     $shouldWrite = $true
     if (Test-Path -LiteralPath $ninjaFile -PathType Leaf) {
         $existingBytes = [System.IO.File]::ReadAllBytes($ninjaFile)
+        # Ninja hashes the compiler command, not its dependency parser prefix.
+        # A previous encoding mismatch can leave otherwise-valid records with zero includes.
+        $previousPrefix = [regex]::Match([Text.Encoding]::Latin1.GetString($existingBytes),
+            '(?m)^msvc_deps_prefix = ([^\r\n]*)')
+        if ($previousPrefix.Success -and
+            $previousPrefix.Groups[1].Value -cne [Text.Encoding]::Latin1.GetString($MsvcDepsPrefixBytes)) {
+            $depsLog = Join-Path $BuildDir '.ninja_deps'
+            if (Test-Path -LiteralPath $depsLog -PathType Leaf) {
+                Remove-Item -LiteralPath $depsLog -Force
+            }
+        }
         if ($existingBytes.Length -eq $ninjaBytes.Length) {
             $same = $true
             for ($i = 0; $i -lt $ninjaBytes.Length; $i++) {

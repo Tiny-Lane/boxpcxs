@@ -489,6 +489,13 @@ HRESULT GetLocalAsyncStatusOnly(XAsyncBlockLayout* async) noexcept
     return status;
 }
 
+HRESULT StartLocalStatusOperation(XAsyncBlockLayout* async, const char* identity) noexcept
+{
+    auto op = std::unique_ptr<StatusOnlyOperation>(new (std::nothrow) StatusOnlyOperation(S_OK, 0));
+    if (!op) return E_OUTOFMEMORY;
+    return StartLocalAsyncOperation(async, identity, identity, std::move(op), false);
+}
+
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr,
                                 std::size_t resultSize) noexcept
 {

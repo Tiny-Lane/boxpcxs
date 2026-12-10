@@ -30,8 +30,6 @@ $ErrorActionPreference = 'Stop'
 $compatRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $compatRoot 'tools\ModuleBuildCommon.ps1')
 
-# Use the shared JSON dependency compiler instead of localized /showIncludes.
-
 $staticLibs = [ordered]@{
     'imgui.lib' = @(
         '..\..\third_party\imgui\imgui.cpp',
@@ -44,6 +42,7 @@ $staticLibs = [ordered]@{
 }
 
 $dllDirectSources = @(
+    '..\..\common\rdna2\transfer.cpp',
     '..\descriptors\descriptor_heaps.cpp',
     '..\descriptors\descriptor_cbv_lifetime.cpp',
     '..\descriptors\descriptor_materialization.cpp',
@@ -136,6 +135,7 @@ $dllLinkLibs = @(
 )
 
 $extraCflagsBySrc = @{
+    '..\compute\rdna2_detile_cs.cpp' = '/I.'
     '..\overlay\f1_control_panel.cpp' = '/I..\..\third_party\imgui'
     '..\..\third_party\imgui\imgui.cpp' = '/I..\..\third_party\imgui'
     '..\..\third_party\imgui\imgui_draw.cpp' = '/I..\..\third_party\imgui'
@@ -149,10 +149,16 @@ $extraCflagsBySrc = @{
 
 $testSpecs = @(
     @{ Exe = 'd3d12_xs_recording_cpu_test.exe'; Src = '..\test_recording_cpu.cpp'; Gate = 'cpu'; Requires = @('cpu'); StructuredRunner = $false; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_pass_probe_slots_test.exe'; Src = '..\tests\present\test_pass_probe_slots.cpp'; Gate = 'cpu'; Requires = @('cpu'); StructuredRunner = $false; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_present_destination_rect_test.exe'; Src = '..\tests\present\test_present_destination_rect.cpp'; Gate = 'cpu'; Requires = @('cpu'); StructuredRunner = $false; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_present_diagnostics_test.exe'; Src = '..\tests\present\test_present_diagnostics.cpp'; Gate = 'cpu'; Requires = @('cpu'); StructuredRunner = $false; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_present_hdr_policy_test.exe'; Src = '..\tests\present\test_present_hdr_policy.cpp'; Gate = 'cpu'; Requires = @('cpu'); StructuredRunner = $false; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_present_plane_trace_test.exe'; Src = '..\tests\present\test_present_plane_trace.cpp'; Gate = 'cpu'; Requires = @('cpu'); StructuredRunner = $false; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_present_studio_range_test.exe'; Src = '..\tests\present\test_present_studio_range.cpp'; Gate = 'cpu'; Requires = @('cpu'); StructuredRunner = $false; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_uma_write_watch_cpu_test.exe'; Src = '..\test_uma_write_watch_cpu.cpp'; Gate = 'cpu'; Requires = @('cpu'); OptionalDeps = @('xmem'); StructuredRunner = $true; Deps = @('obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Gate = 'gpu'; Requires = @('gpu'); OptionalDeps = @('xmem', 'sdk'); StructuredRunner = $true; RuntimeDll = $true; Deps = @('obj\rdna2_detile_cs.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Gate = 'gpu'; Requires = @('gpu'); OptionalDeps = @('xmem', 'sdk'); StructuredRunner = $true; RuntimeDll = $true; Deps = @('obj\transfer.obj', 'obj\rdna2_detile_cs.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_packed_hdr_srv_test.exe'; Src = '..\view_reconcile\test_packed_hdr_srv.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; Deps = @('obj\scarlett_resource_registry.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_arena_residency.obj', 'obj\scarlett_arena_transfer.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_writable_buffer_family.obj', 'obj\scarlett_writable_buffer_initialization.obj', 'obj\scarlett_writable_buffer_publication.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj', 'obj\scarlett_command_submission.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; Deps = @('obj\transfer.obj', 'obj\scarlett_translated_page_directory.obj', 'obj\scarlett_arena_residency.obj', 'obj\scarlett_arena_transfer.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_writable_buffer_family.obj', 'obj\scarlett_writable_buffer_initialization.obj', 'obj\scarlett_writable_buffer_publication.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj', 'obj\scarlett_command_submission.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_placement_policy_test.exe'; Src = '..\test_placement_policy.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; Deps = @('obj\scarlett_memory_domains.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_pcsh_contract_test.exe'; Src = '..\test_pcsh_contract.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj', 'obj\translated_rectlist.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_pso_pipeline_test.exe'; Src = '..\test_pso_pipeline.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj', 'obj\translated_pipeline_library.obj', 'obj\translated_pso_scheduler.obj', 'obj\menu_pso_prewarm.obj'); SysLibs = @() }
@@ -181,6 +187,7 @@ $testSpecs = @(
         SysLibs = @('user32.lib')
     }
     @{ Exe = 'd3d12_xs_writable_alias_gpu_test.exe'; Src = '..\test_writable_alias_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
+    @{ Exe = 'd3d12_xs_pass_probe_rtv_mip_gpu_test.exe'; Src = '..\tests\present\test_pass_probe_rtv_mip_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_present_hdr_overlay_test.exe'; Src = '..\test_present_hdr_overlay.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
     @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; RuntimeDll = $true; Deps = @(); SysLibs = @() }
 )
@@ -239,7 +246,7 @@ if ($Deploy -or $testsNeedDll) {
     $buildDll = $true
 }
 if (-not $SkipBuild -or $Deploy) {
-    Initialize-BoxPcXsVsEnv -CompatRoot $compatRoot -VsInstallPath $VsInstallPath -VcVars $VcVars | Out-Null
+    $vsInfo = Initialize-BoxPcXsVsEnv -CompatRoot $compatRoot -VsInstallPath $VsInstallPath -VcVars $VcVars -PassThru
     $ninjaExe = Resolve-BoxPcXsNinja
 }
 
@@ -252,18 +259,24 @@ function Get-ObjPath {
     return "obj\${base}${ObjectSuffix}.obj"
 }
 
-$compileHelper = '..\..\tools\Invoke-MsvcNinjaCompile.ps1'
-
 $sbBody = [System.Text.StringBuilder]::new(32768)
 [void]$sbBody.AppendLine(@'
-cflags = /nologo /W4 /WX /O2 /Gy /MT /EHsc /std:c++20
+cflags = /nologo /showIncludes /W4 /WX /O2 /Gy /MT /EHsc /std:c++20
 extra_cflags =
 syslibs =
 
 rule cxx
   deps = msvc
-  command = pwsh.exe -NoProfile -File ..\..\tools\Invoke-MsvcNinjaCompile.ps1 -Source $in -Object $out $cflags $extra_cflags
+  command = cl.exe $cflags $extra_cflags /Fo$out /c $in
   description = CXX $in
+
+rule detile_dxil
+  command = dxc.exe -E main -T cs_6_6 -O3 -Ges -WX -Qstrip_reflect -D DETILE_WAVE32=1 -Fh $out -Vn kRdna2DetileWave32Dxil $in
+  description = DXC $in (Wave32)
+
+rule detile_dxbc
+  command = fxc.exe /nologo /E main /T cs_5_1 /O3 /Ges /WX /Qstrip_reflect /Fh $out /Vn kRdna2DetileDxbc $in
+  description = FXC $in (SM 5.1)
 
 rule ar
   command = lib.exe /nologo /out:$out @$out.rsp
@@ -276,6 +289,7 @@ rule link_dll
   rspfile = $out.rsp
   rspfile_content = $in_newline
   description = LINK $out
+  restat = 1
 
 rule link_exe
   command = link.exe /nologo /OUT:$out /INCREMENTAL:NO @$out.rsp $syslibs
@@ -291,6 +305,9 @@ rule dumpbin_imports
   command = dumpbin.exe /nologo /imports /out:$out $in
   description = IMPORTS $out
 
+build rdna2_detile_wave32.generated.h: detile_dxil ..\compute\rdna2_detile.hlsl
+build rdna2_detile_compat.generated.h: detile_dxbc ..\compute\rdna2_detile.hlsl
+
 '@)
 
 $emittedObjs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -302,7 +319,10 @@ function Add-CompileEdge {
     )
     $obj = if ($ObjectPath) { $ObjectPath } else { Get-ObjPath -SrcRelPath $SrcRelPath }
     if ($emittedObjs.Add($obj)) {
-        [void]$sbBody.AppendLine("build ${obj}: cxx $SrcRelPath | $compileHelper")
+        $generatedHeaders = if ($SrcRelPath -eq '..\compute\rdna2_detile_cs.cpp') {
+            ' | rdna2_detile_wave32.generated.h rdna2_detile_compat.generated.h'
+        } else { '' }
+        [void]$sbBody.AppendLine("build ${obj}: cxx $SrcRelPath$generatedHeaders")
         $edgeCflags = if ($ExtraCflags) { $ExtraCflags } elseif ($extraCflagsBySrc.ContainsKey($SrcRelPath)) { $extraCflagsBySrc[$SrcRelPath] } else { $null }
         if ($edgeCflags) {
             [void]$sbBody.AppendLine("  extra_cflags = $edgeCflags")
@@ -373,7 +393,8 @@ foreach ($spec in $testSpecs) {
 if (-not $SkipBuild) {
     $Jobs = Resolve-BoxPcXsBuildJobs -Jobs $Jobs
     $buildDir = Reset-BoxPcXsBuildDir -BuildDir $buildDir -Clean:$Clean
-    Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $sbBody.ToString()
+    $prefixBytes = Get-BoxPcXsMsvcDepsPrefixBytes -ClPath $vsInfo.ClPath -CacheDir $buildDir
+    Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $sbBody.ToString() -MsvcDepsPrefixBytes $prefixBytes
 
     $targets = [System.Collections.Generic.List[string]]::new()
     if ($buildDll) {

@@ -13,7 +13,8 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
   `FILE_SHARE_READ`, `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`) with
   `Close()` and `GetHandle()`. Close drains active I/O
   before releasing the original and reopened handles. `PC_COMPAT_XCRDAPI_IO`
-  selects the mode for each opened file.
+  selects the mode for each opened file. Archive identity and size are
+  captured once when the read-only file is opened.
   - `handles` (default) caches up to 64 synchronous positioned handles per
     file, one for each I/O thread that claims a slot.
   - `overlapped` shares one reopened asynchronous handle and uses one event per thread.
@@ -42,8 +43,12 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
 - **Compression Pipeline (Hardware Order: RFC 1950 Zlib -> BCPack)**:
   1. **Uncompressed (`NONE`)**: positioned Win32 overlapped file reads and
      memory-to-memory copies.
+     XMem reads and writes first resolve the whole requested range. Mixed
+     direct and aliased mappings are transferred in proven subranges, with
+     staging for file I/O and overlapping memory copies. Each successful
+     virtual write publishes one logical notification to the push consumer.
+     Pull publication starts only when a consumer requests a drain.
   2. **Zlib (`ZlibDecompress = 1`)**: real RFC 1950 decompression via the
-     self-contained `third_party\fast_inflate\fast_inflate.h` +
      `third_party\libdeflate\lib\libdeflate.lib`, enforcing RFC 1950 header
      validation, full-stream Adler-32 verification, and exact `DestinationSize`
      matching with zero writes on error. Each worker reuses its libdeflate
@@ -58,16 +63,18 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
      `PC_COMPAT_XCRDAPI_BCPACK_DECODE=0` fallback switch) and safe neutral
      placeholder fallback on error or disabled decode when
      `PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK=1`. Mapped compressed memory
-     sources feed the decoder directly. Overlapping ranges and physical-page
-     destinations use output staging. `PC_COMPAT_XCRDAPI_BCPACK_SCALAR=1`
+     sources feed the decoder directly when contiguous. Overlapping, split and
+     physical-page destinations use output staging. `PC_COMPAT_XCRDAPI_BCPACK_SCALAR=1`
      forces scalar decoding for parity checks. The v3 disk cache identifies
      archives by volume serial, file ID, size, and modification time.
      Title launchers enable the persistent cache by supplying an absolute
      application-owned path in `PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR`. The cache
      is off when this path is absent or when `PC_COMPAT_XCRDAPI_BCPACK_CACHE=0`.
      `PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_MB` sets the cap in MiB (default
-     `4096` MiB). Reads work
-     without the SDK. To avoid persisting incorrect blocks, v3 writes require
+     `4096` MiB). Cache hits validate the CRC in write-back worker scratch
+     before publishing any bytes to the destination. SDK decode uses the
+     same scratch so persistence never reads write-combined guest pages.
+     Reads work without the SDK. To avoid persisting incorrect blocks, v3 writes require
      successful local SDK decoding. On cache misses, the default (automatic)
      policy uses the standalone BC1/3/4/5 decoder and the installed Gen9
      `BCPack.dll` for BC6H/BC7. Set
@@ -136,7 +143,7 @@ The source manifest and archives are not modified.
 
 All build outputs and temporary files remain strictly inside `build\`. Third-party
 decompression dependencies are self-contained under
-`third_party\fast_inflate\` and `third_party\libdeflate\`.
+`third_party\libdeflate\`.
 
 ## File Read Trace
 

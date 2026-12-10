@@ -1840,12 +1840,20 @@ bool TestScarlettDeviceAbi(const LoadedExports& api)
             {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 512, 64, 1, 9, DXGI_FORMAT_BC7_UNORM, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0x10000ull, 0x10000ull},
             {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, 512, 1, 9, DXGI_FORMAT_BC1_UNORM, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0xF000ull, 0xF000ull},
             {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 16, 16, 6, 5, DXGI_FORMAT_BC7_UNORM, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0x6000ull, 0x6000ull},
-            // 64 KiB Standard Swizzle 3D textures (matching ttdb_graphics.ttpf TEX[200]/[575]/[901]).
+            // 64 KiB placement for 3D streaming payloads (ttdb_graphics.ttpf TEX[200]/[575]/[901]).
             {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 256, 32, 8, 1, DXGI_FORMAT_R16_FLOAT, 0, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0x40000ull, 0x40000ull},
             {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 256, 32, 8, 1, DXGI_FORMAT_R16_FLOAT, 0, static_cast<D3D12_TEXTURE_LAYOUT>(0x105), 0x40000ull, 0x40000ull},
             {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 256, 32, 8, 1, DXGI_FORMAT_R16_FLOAT, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0x40000ull, 0x40000ull},
             {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 32, 64, 32, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0x80000ull, 0x80000ull},
             {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 32, 32, 32, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0x40000ull, 0x40000ull},
+            // The non-power-of-two shape distinguishes thick 4 KiB, thick 64 KiB and thin 64 KiB addressing.
+            {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 129, 33, 17, 1, DXGI_FORMAT_R16_FLOAT, 0, D3D12_TEXTURE_LAYOUT_UNKNOWN, 0x70000ull, 0x70000ull},
+            {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 129, 33, 17, 1, DXGI_FORMAT_R16_FLOAT, 0, static_cast<D3D12_TEXTURE_LAYOUT>(0x105), 0x70000ull, 0x70000ull},
+            {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 129, 33, 17, 1, DXGI_FORMAT_R16_FLOAT, 0, static_cast<D3D12_TEXTURE_LAYOUT>(0x109), 0xA0000ull, 0xA0000ull},
+            {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 129, 33, 17, 1, DXGI_FORMAT_R16_FLOAT, 0, static_cast<D3D12_TEXTURE_LAYOUT>(0x111), 0xA0000ull, 0xA0000ull},
+            {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 129, 33, 17, 1, DXGI_FORMAT_R16_FLOAT, 0, static_cast<D3D12_TEXTURE_LAYOUT>(0x11A), 0xA0000ull, 0xA0000ull},
+            {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 129, 33, 17, 1, DXGI_FORMAT_R16_FLOAT, 0, static_cast<D3D12_TEXTURE_LAYOUT>(0x118), 0x110000ull, 0x110000ull},
+            {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 129, 33, 17, 1, DXGI_FORMAT_R16_FLOAT, 0, static_cast<D3D12_TEXTURE_LAYOUT>(0x11B), 0x110000ull, 0x110000ull},
         };
         for (const auto& tc : cases) {
             D3D12_RESOURCE_DESC tex{};
@@ -1867,6 +1875,17 @@ bool TestScarlettDeviceAbi(const LoadedExports& api)
                 std::fprintf(stderr, "FAIL: Scarlett tiled allocation dim=%u %llux%ux%u mips=%u fmt=%u returned (%llu, %llu), expected [%llu..%llu]\n",
                              static_cast<UINT>(tc.dimension), tc.width, tc.height, tc.depthOrArray, tc.mips, static_cast<UINT>(tc.format),
                              info.SizeInBytes, info.Alignment, tc.minExpectedBytes, tc.maxExpectedBytes);
+                passed = false;
+            }
+        }
+        D3D12_RESOURCE_DESC variableVolume{
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0, 129, 33, 17, 1, DXGI_FORMAT_R16_FLOAT,
+            {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+        for (UINT layout : {0x10Cu, 0x10Du, 0x10Eu, 0x10Fu, 0x11Cu, 0x11Du, 0x11Eu, 0x11Fu}) {
+            variableVolume.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(layout);
+            D3D12_RESOURCE_ALLOCATION_INFO info{};
+            if (allocationInfo(&info, device, 1, 1, &variableVolume) != &info || info.SizeInBytes != UINT64_MAX) {
+                std::fprintf(stderr, "FAIL: unsupported variable volume swizzle 0x%X returned a footprint\n", layout);
                 passed = false;
             }
         }

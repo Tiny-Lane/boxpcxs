@@ -5,9 +5,12 @@
 #include "translated_gfx/translated_gfx_internal.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../translated/menu_pso_prewarm.h"
+#include "../translated/graphics_warm_record.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_root_signature_cache.h"
+
+#include <fstream>
 
 
 namespace pc_compat::d3d12_internal {
@@ -1319,26 +1322,6 @@ HRESULT CreateXboxDevice(
                 pc_compat::Trace("[pc_compat][static-sampler-prime] count=%zu hr=0x%08lX",
                     primedStaticSamplerRoots.size(), static_cast<unsigned long>(primeHr));
             }
-            // The mapped launcher explicitly requests a prewarm-only child.
-            // It uses the same executable identity, runtime and adapter as
-            // gameplay, but never returns a device to game logic.
-            wchar_t hostWarmManifest[32768]{};
-            const DWORD hostWarmLen = GetEnvironmentVariableW(
-                L"PC_COMPAT_D3D12_HOST_PREWARM_MANIFEST", hostWarmManifest,
-                static_cast<DWORD>(std::size(hostWarmManifest)));
-            if (hostWarmLen != 0u) {
-                // Both warm entry points require the deterministic sampler
-                // prime to succeed. Never certify a different sampler setup.
-                const HRESULT warmHr = FAILED(primeHr) ? primeHr :
-                    (hostWarmLen < std::size(hostWarmManifest)
-                        ? pc_compat::translated_shader_cache::RunHostComputePrewarm(
-                            desktopDevice.Get(), pack, std::filesystem::path(hostWarmManifest))
-                        : E_INVALIDARG);
-                primedStaticSamplerRoots.clear();
-                nativeCacheLease.Reset();
-                desktopDevice.Reset();
-                ExitProcess(SUCCEEDED(warmHr) ? 0u : 1u);
-            }
             resourceRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
             if (!resourceRegistry) {
                 return E_OUTOFMEMORY;
@@ -1626,11 +1609,8 @@ try
     hr = graphics
         ? pc_compat::translated_gfx::RunHostGraphicsPrewarm(device.Get(), pack, std::filesystem::path(manifest))
         : RunHostComputePrewarm(device.Get(), pack, std::filesystem::path(manifest));
-    // Release the native device before reporting process success: a driver
-    // may finish persisting its cache during teardown.
-    samplerRoots.clear();
-    ReleaseDeviceTranslationCaches(device.Get());
-    device.Reset();
+    // The sampler roots and per-device caches are destroyed before the
+    // native device. Its teardown may finish persisting the driver cache.
     return hr;
 }
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
@@ -1645,6 +1625,31 @@ extern "C" HRESULT WINAPI BoxPcXsPrewarmGraphicsV1(const wchar_t* manifest) noex
 {
     return RunHostPrewarm(manifest, true);
 }
+
+// Report only index metadata. Listing targets must work without an adapter
+// and must use the same parser, fingerprint and feature policy as gameplay.
+extern "C" HRESULT WINAPI BoxPcXsListPrewarmPackV1(const wchar_t* output) noexcept
+try
+{
+    using namespace pc_compat::translated_shader_cache;
+    if (!output || !*output) return E_INVALIDARG;
+    auto& pack = PackCache::DefaultInstance();
+    if (!pack.IsLoaded() || pack.PackFingerprint() == 0u) return E_FAIL;
+    std::ofstream report(std::filesystem::path(output), std::ios::binary | std::ios::trunc);
+    if (!report) return E_FAIL;
+    report << "PACK_FINGERPRINT " << pack.PackFingerprint() << '\n';
+    for (size_t i = 0; i < pack.EntryCount(); ++i) {
+        const auto& entry = pack.EntryAt(i);
+        if (entry.stage != static_cast<uint32_t>(Stage::Compute) ||
+            (entry.featureMask & kTranslatedComputeCreationRejectMask) != 0u) continue;
+        report << "TARGET " << pc_compat::translated_gfx::warm::Hex(entry.sourceSha256) << ' '
+            << entry.recordSize << ' ' << ((entry.featureMask & kFeatStaticSamplers) != 0u) << '\n';
+    }
+    report.close();
+    return report ? S_OK : E_FAIL;
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+catch (...) { return E_FAIL; }
 
 extern "C" BOOL WINAPI BoxPcXsIsMenuPrewarmHoldingInputV1() noexcept
 {
@@ -1779,3 +1784,13 @@ static_assert(std::is_same_v<decltype(&D3D12ConfigureVirtualMemoryX),
                              PFN_D3D12_CONFIGURE_VIRTUAL_MEMORY_X>);
 static_assert(std::is_same_v<decltype(&D3D12XboxCreateDevice),
                              PFN_D3D12_XBOX_CREATE_DEVICE>);
+
+extern "C" HRESULT WINAPI BoxPcXsTagUpscalerResourceV1(
+    ID3D12Device* device, ID3D12Resource* resource) noexcept
+{
+    if (!device || !resource) return E_INVALIDARG;
+    const auto memory = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount();
+    if (!memory) return S_FALSE;
+    return memory->TagCommittedResource(device, resource, pc_compat::PhysicalMemoryPool::Upscaler,
+                                        0ull, pc_compat::PhysicalBackingConsumer::Upscaler);
+}

@@ -2752,7 +2752,7 @@ try
     D3D12_RESOURCE_DESC resolvedScarlettDesc = scarlettDesc;
     if (resolvedScarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
         (is1dTexture && resolvedScarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)) {
-        const XG_SWIZZLE_MODE resolvedMode = ResolveScarlettSwizzleMode(scarlettDesc, srcFmtInfo);
+        const XG_SWIZZLE_MODE resolvedMode = ResolveScarlettSwizzleMode(scarlettDesc);
         resolvedScarlettDesc.Layout = (resolvedMode == XG_SWIZZLE_MODE_LINEAR)
             ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
             : static_cast<D3D12_TEXTURE_LAYOUT>(srv_backing::kExplicitSwizzleFlag + static_cast<UINT>(resolvedMode));

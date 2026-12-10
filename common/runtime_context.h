@@ -14,6 +14,11 @@ namespace pc_compat::runtime_context {
 inline constexpr char kTitleModuleExport[] = "BoxPcXsGetTitleModuleV1";
 using QueryTitleModuleFn = HMODULE (WINAPI*)() noexcept;
 
+// Optional compatibility-module entry points invoked before hosted title TLS/entry.
+inline constexpr char kInitializeXMemTitleExport[] = "BoxPcXsInitializeXMemTitleV1";
+inline constexpr char kInitializeXgrTitleExport[] = "BoxPcXsInitializeXgrTitleV1";
+using InitializeTitleFn = void (WINAPI*)() noexcept;
+
 [[nodiscard]] inline HMODULE ProcessModule() noexcept
 {
     return GetModuleHandleW(nullptr);

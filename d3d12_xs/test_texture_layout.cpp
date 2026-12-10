@@ -2947,6 +2947,40 @@ static void CheckTextureTransferPlanGpu(ID3D12Device* dev) {
     const D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
 
+    // Match the actual volume upload range to its title placement footprint.
+    // This odd shape makes the three distinct swizzle geometries observable.
+    const D3D12_RESOURCE_DESC volumeNative{
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0u, 129u, 33u, 17u, 1u,
+        DXGI_FORMAT_R16_FLOAT, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    Microsoft::WRL::ComPtr<ID3D12Resource> volume;
+    CHECK(SUCCEEDED(dev->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &volumeNative,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(volume.GetAddressOf()))));
+    for (const auto mode : {XG_SWIZZLE_MODE_INVALID, XG_SWIZZLE_MODE_4KB_S,
+                           XG_SWIZZLE_MODE_64KB_S, XG_SWIZZLE_MODE_64KB_S_T,
+                           XG_SWIZZLE_MODE_64KB_D_X, XG_SWIZZLE_MODE_64KB_Z_X,
+                           XG_SWIZZLE_MODE_64KB_R_X, XG_SWIZZLE_MODE_VAR_S,
+                           XG_SWIZZLE_MODE_VAR_S_X}) {
+        auto volumeScarlett = volumeNative;
+        if (mode != XG_SWIZZLE_MODE_INVALID) {
+            volumeScarlett.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(rdna2::kExplicitSwizzleFlag | mode);
+        }
+        D3D12_RESOURCE_ALLOCATION_INFO allocation{};
+        uma_upload_detail::UmaTextureTransferPlan volumePlan{};
+        const bool allocOk = QueryScarlettTiledAllocation(volumeScarlett, allocation);
+        const HRESULT hr = uma_upload_detail::BuildUmaTextureTransferPlan(
+            *dev, *volume.Get(), volumeScarlett, &volumeNative, nullptr, 0u, 1u,
+            kMaxSingleUploadBytes, false, true, volumePlan);
+        if (rdna2::isVariableSwizzleMode(mode)) {
+            CHECK(!allocOk && hr == DXGI_ERROR_UNSUPPORTED);
+            continue;
+        }
+        CHECK(allocOk && hr == S_OK);
+        CHECK(volumePlan.layout->swizzleMode == (mode == XG_SWIZZLE_MODE_INVALID ? XG_SWIZZLE_MODE_4KB_S : mode));
+        CHECK(allocation.SizeInBytes == rdna2::align(volumePlan.layout->totalSizeBytes, allocation.Alignment));
+        CHECK(volumePlan.spans[0].umaOffsetBytes == 0u);
+        CHECK(volumePlan.spans[0].storage.SpanBytes() == volumePlan.layout->totalSizeBytes);
+    }
+
     // 1. Swizzled 64KB_S_X 2D array with mip tail + exact digest parity + subset range
     D3D12_RESOURCE_DESC swizNative{};
     swizNative.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -4062,7 +4096,7 @@ static void CheckTiled1dParity() {
                 D3D12_RESOURCE_DIMENSION_TEXTURE1D, 0ull, 256ull, 1u, 1u, 1u,
                 DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
                 D3D12_RESOURCE_FLAG_NONE};
-            CHECK(ResolveScarlettSwizzleMode(undef1d, rdna2::describe(undef1d.Format)) == XG_SWIZZLE_MODE_LINEAR);
+            CHECK(ResolveScarlettSwizzleMode(undef1d) == XG_SWIZZLE_MODE_LINEAR);
             ScarlettTextureLayout undefLay{};
             CHECK(ComputeScarlettTextureLayout(undef1d, undefLay) == S_OK);
             CHECK(undefLay.swizzleMode == XG_SWIZZLE_MODE_LINEAR && undefLay.pattern2d == nullptr && undefLay.totalSizeBytes == 1024u);
@@ -4071,7 +4105,7 @@ static void CheckTiled1dParity() {
                 D3D12_RESOURCE_DIMENSION_TEXTURE1D, 0ull, 256ull, 1u, 1u, 1u,
                 DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
                 D3D12_RESOURCE_FLAG_NONE};
-            CHECK(ResolveScarlettSwizzleMode(std1d, rdna2::describe(std1d.Format)) == XG_SWIZZLE_MODE_64KB_S);
+            CHECK(ResolveScarlettSwizzleMode(std1d) == XG_SWIZZLE_MODE_64KB_S);
 
             const XG_SWIZZLE_MODE modes1d[] = {
                 XG_SWIZZLE_MODE_256B_S, XG_SWIZZLE_MODE_256B_D,

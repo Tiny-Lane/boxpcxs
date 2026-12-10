@@ -1,4 +1,4 @@
-#include "../common/rdna2_layout_core.h"
+#include "../common/rdna2/transfer.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -370,11 +370,13 @@ void verifyLayoutCoreAndTransferBoundaries() {
                 }
             }
             // Tail base underflow and truncated buffer must fail cleanly.
+            std::fill(rgba.begin(), rgba.end(), std::byte{0x7F});
             td.tailBaseBytes = ms.offsetBytes + 256u;
             CHECK((!rdna2::transferTiled2DSubresource<false, true>(pat, td, subBuf.data(), rgba.data())));
             td.tailBaseBytes = ms.offsetBytes;
             td.tiledCapacityBytes = subBuf.size() - 1u;
             CHECK((!rdna2::transferTiled2DSubresource<false, true>(pat, td, subBuf.data(), rgba.data())));
+            CHECK(std::all_of(rgba.begin(), rgba.end(), [](std::byte byte) { return byte == std::byte{0x7F}; }));
             // Unaligned synthetic tailX (= 1, not a multiple of contigElems=8) must stay bit-exact.
             std::vector<std::byte> fullTile(pat.tileBytes, std::byte{0});
             rdna2::Tiled2DTransferDesc unaligned{};

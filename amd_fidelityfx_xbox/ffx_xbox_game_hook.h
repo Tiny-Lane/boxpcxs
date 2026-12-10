@@ -19,7 +19,7 @@ struct FsrRuntimeConfigSnapshot {
 };
 
 // Pure kernel32-only config loader (safe inside DllMain): reads optional INI file
-// (PC_COMPAT_UPSCALER_CONFIG or <exeDir>/pc_compat_upscaler.ini) then applies
+// ([Upscaler] in the shared pc_compat_settings.ini) then applies
 // environment variable overrides (PC_COMPAT_UPSCALER_MODE, PC_COMPAT_UPSCALER_QUALITY,
 // PC_COMPAT_FSR_SHARPNESS, PC_COMPAT_FSR_XBOX_FORCE_FALLBACK,
 // PC_COMPAT_FSR_XBOX_HOOK_GAME, PC_COMPAT_FSR_RT_POOL_MB).
@@ -34,13 +34,6 @@ bool RegisterFfxTitleHooks(const BoxPcXsFfxTitleHooksV1* hooks) noexcept;
 void EnsureFfxTitleHooksLoadedOutsideDllMain() noexcept;
 
 const BoxPcXsFfxTitleHooksV1* GetRegisteredFfxTitleHooks() noexcept;
-
-// Safe inside DllMain: initializes config and installs already-registered hooks
-// (never calls LoadLibrary inside DllMain).
-bool TryInstallGameFsrSelectionHook() noexcept;
-
-// Restores original patched bytes on explicit FreeLibrary detach.
-void UninstallGameFsrSelectionHook() noexcept;
 
 bool IsGameFsrSelectionHookInstalled() noexcept;
 bool IsGameRtPoolHookInstalled() noexcept;
@@ -66,7 +59,7 @@ void RequestPendingHistoryReset() noexcept;
 bool ApplyControlUpdate(const FfxConfigureDescPcCompatControl& ctrl) noexcept;
 void UpdateConfiguredQualityPreset(FsrQualityPreset preset) noexcept;
 
-bool SaveCurrentFsrConfigToFile() noexcept;
+bool SaveCurrentFsrConfigToFile(uint32_t mask) noexcept;
 
 void CopyConfigPathUtf8(char* outBuf, size_t outCap) noexcept;
 

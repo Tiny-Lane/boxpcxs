@@ -11,6 +11,8 @@
 #endif
 #include <windows.h>
 
+#include "win32_file_path.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -94,14 +96,23 @@ inline bool AppendTelemetryBytes(
     if (!ResolveTelemetryFilePath(suffix, path, std::size(path))) {
         return false;
     }
-    const HANDLE file = ::CreateFileW(
-        path,
-        FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+    const auto openAppend = [](const wchar_t* target) noexcept {
+        return ::CreateFileW(target, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    HANDLE file = INVALID_HANDLE_VALUE;
+    if (std::wcslen(path) < MAX_PATH) {
+        file = openAppend(path);
+    } else {
+        // Runtime DLLs can be hosted by processes without a longPathAware manifest.
+        try {
+            std::error_code error;
+            const auto extended = ExtendedWin32FilePath(path, error);
+            if (!error && !extended.empty()) file = openAppend(extended.c_str());
+        } catch (...) {
+            return false;
+        }
+    }
     if (file == INVALID_HANDLE_VALUE) {
         return false;
     }

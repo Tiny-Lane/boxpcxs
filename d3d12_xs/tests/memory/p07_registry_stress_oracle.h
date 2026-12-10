@@ -1007,7 +1007,6 @@ inline pc_compat::test_runner::CaseResult RunM05R08P08BudgetAttributionAndReside
     using pc_compat::PhysicalBackingConsumer;
     using pc_compat::PhysicalMemoryPlace;
     using pc_compat::PhysicalMemoryPool;
-    using pc_compat::ResourceBudgetClass;
     using pc_compat::ScarlettBackingBudgetTag;
     using pc_compat::PhysicalMemoryAccount;
     using pc_compat::test_runner::CaseResult;

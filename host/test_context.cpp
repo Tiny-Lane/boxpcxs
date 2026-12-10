@@ -66,5 +66,11 @@ int main()
     }
     parse(maximum, true, kMaxTargets, "maximum supported batch");
     parse(maximum + b, false, 0, "oversized batch");
+    std::istringstream persistent(maximum + b);
+    Check(ParseManifest(persistent, targets, kMaxPersistentTargets) &&
+        targets.size() == kMaxTargets + 1, "single library writer accepts a full stage");
+    std::istringstream duplicate(maximum + b + "\n" + b);
+    Check(!ParseManifest(duplicate, targets, kMaxPersistentTargets) && targets.empty(),
+        "full stage rejects duplicate identities beyond the driver batch boundary");
     return failures ? 1 : 0;
 }

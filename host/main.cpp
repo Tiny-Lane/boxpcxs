@@ -31,19 +31,21 @@ int RunModule(const std::filesystem::path& path, int argc, wchar_t** argv)
     const auto entry = reinterpret_cast<TitleEntry>(
         GetProcAddress(module, "BoxPcXsTitleMainV1"));
     if (!entry) return ReportFailure(L"BoxPcXsTitleMainV1", Win32Failure());
+    InitializeTitleRuntime();
     // Keep the module mapped for the process lifetime. A title may still
     // have TLS destructors or worker threads after its entry returns.
     return entry(argc, argv);
 }
 
-int WarmPipelines(const std::filesystem::path& pack, const std::filesystem::path& manifest, bool graphics)
+int WarmPipelines(const std::filesystem::path& pack, const std::filesystem::path& manifest,
+                  const char* exportName, const wchar_t* operation, bool listing = false)
 {
     if (pc_compat::runtime_context::TitleModule())
         return ReportFailure(L"Warm mode requires a title-free host", E_UNEXPECTED);
     const auto absolutePack = std::filesystem::absolute(pack);
     const auto absoluteManifest = std::filesystem::absolute(manifest);
     if (!std::filesystem::is_regular_file(absolutePack) ||
-        !std::filesystem::is_regular_file(absoluteManifest))
+        (!listing && !std::filesystem::is_regular_file(absoluteManifest)))
         return ReportFailure(L"Pack or manifest", HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
     if (!SetEnvironmentVariableW(L"PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK", absolutePack.c_str()))
         return ReportFailure(L"Select shader pack", Win32Failure());
@@ -57,13 +59,12 @@ int WarmPipelines(const std::filesystem::path& pack, const std::filesystem::path
     const auto module = LoadLibraryExW(dll.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!module) return ReportFailure(L"d3d12_xs.dll", Win32Failure());
-    const auto warm = reinterpret_cast<PrewarmEntry>(GetProcAddress(module,
-        graphics ? "BoxPcXsPrewarmGraphicsV1" : "BoxPcXsPrewarmComputeV1"));
+    const auto warm = reinterpret_cast<PrewarmEntry>(GetProcAddress(module, exportName));
     if (!warm) return ReportFailure(L"Host prewarm export", Win32Failure());
     const HRESULT hr = warm(absoluteManifest.c_str());
     // The prewarm export has joined compiler workers and released the device
     // before returning. Leave the compatibility module resident until exit.
-    return FAILED(hr) ? ReportFailure(graphics ? L"Graphics prewarm" : L"Compute prewarm", hr) : 0;
+    return FAILED(hr) ? ReportFailure(operation, hr) : 0;
 }
 
 } // namespace
@@ -89,21 +90,28 @@ try
         return RunModule(argv[2], argc - 2, argv + 2);
     if (argc == 3 && _wcsicmp(argv[1], L"inspect") == 0)
         return InspectImage(argv[2]);
-    if (argc == 3 && _wcsicmp(argv[1], L"play-exe") == 0)
-        return LaunchExecutable(argv[2]);
+    const auto titleArguments = [&](int first) {
+        if (first < argc && std::wcscmp(argv[first], L"--") == 0) ++first;
+        return TitleArguments(argv + first, static_cast<size_t>(argc - first));
+    };
+    if (argc >= 3 && _wcsicmp(argv[1], L"play-exe") == 0)
+        return LaunchExecutable(argv[2], titleArguments(3));
     if (argc == 4 && _wcsicmp(argv[1], L"prepare-exe") == 0)
         return PrepareExecutableFile(argv[2], argv[3]);
-    if (argc == 4 && _wcsicmp(argv[1], L"run-prepared-exe") == 0)
-        return RunPreparedExecutable(*g_title, argv[2], argv[3]);
+    if (argc >= 4 && _wcsicmp(argv[1], L"run-prepared-exe") == 0)
+        return RunPreparedExecutable(*g_title, argv[2], argv[3], titleArguments(4));
     if (argc == 4 && _wcsicmp(argv[1], L"warm") == 0)
-        return WarmPipelines(argv[2], argv[3], false);
+        return WarmPipelines(argv[2], argv[3], "BoxPcXsPrewarmComputeV1", L"Compute prewarm");
     if (argc == 4 && _wcsicmp(argv[1], L"warm-gfx") == 0)
-        return WarmPipelines(argv[2], argv[3], true);
+        return WarmPipelines(argv[2], argv[3], "BoxPcXsPrewarmGraphicsV1", L"Graphics prewarm");
+    if (argc == 4 && _wcsicmp(argv[1], L"warm-list") == 0)
+        return WarmPipelines(argv[2], argv[3], "BoxPcXsListPrewarmPackV1", L"Prewarm pack listing", true);
     std::fwprintf(stderr, L"Usage: boxpcxs-host play-module <title.dll> [args...]\n"
                          L"       boxpcxs-host inspect <image.exe|image.dll>\n"
-                         L"       boxpcxs-host play-exe <native.exe>\n"
+                         L"       boxpcxs-host play-exe <native.exe> [-- args...]\n"
                          L"       boxpcxs-host warm <pack.pcshp> <targets.txt>\n"
-                         L"       boxpcxs-host warm-gfx <pack.pcshp> <targets.txt>\n");
+                         L"       boxpcxs-host warm-gfx <pack.pcshp> <targets.txt>\n"
+                         L"       boxpcxs-host warm-list <pack.pcshp> <output.txt>\n");
     return 2;
 }
 catch (const std::exception& e) {

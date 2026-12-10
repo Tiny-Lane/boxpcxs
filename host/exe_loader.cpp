@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cwchar>
 #include "../common/runtime_context.h"
+#include "../common/title_hooks_abi.h"
 #include <cstdio>
 #include <vector>
 
@@ -36,14 +37,48 @@ struct PreparedFile {
     }
 };
 
-// Every argument here is a file path or fixed mode name. Windows filenames
-// cannot contain quotes; quote all paths and double trailing backslashes.
-std::wstring Quote(std::wstring value)
-{
-    const auto end = value.find_last_not_of(L'\\');
-    const size_t trailing = end == std::wstring::npos ? value.size() : value.size() - end - 1;
-    return L"\"" + value + std::wstring(trailing, L'\\') + L"\"";
 }
+
+std::wstring QuoteWindowsArgument(std::wstring_view argument)
+{
+    std::wstring quoted = L"\"";
+    size_t backslashes = 0;
+    for (const wchar_t ch : argument) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        // Windows CRT quoting treats runs of backslashes differently before a quote.
+        quoted.append(ch == L'"' ? backslashes * 2 + 1 : backslashes, L'\\');
+        quoted.push_back(ch);
+        backslashes = 0;
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted.push_back(L'"');
+    return quoted;
+}
+
+void InitializeTitleRuntime() noexcept
+{
+    using namespace pc_compat::runtime_context;
+    const auto initialize = [](const wchar_t* dll, const char* exportName) noexcept {
+        if (const HMODULE module = GetModuleHandleW(dll)) {
+            if (const auto init = reinterpret_cast<InitializeTitleFn>(GetProcAddress(module, exportName))) {
+                init();
+            }
+        }
+    };
+    initialize(L"xmem.dll", kInitializeXMemTitleExport);
+    initialize(L"xgameruntime.dll", kInitializeXgrTitleExport);
+
+    const HMODULE ffx = GetModuleHandleW(L"amd_fidelityfx_loader_xbox.dll");
+    const auto registerFfx = ffx ? reinterpret_cast<PfnPcCompatFfxRegisterTitleHooks>(
+        GetProcAddress(ffx, "PcCompatFfxRegisterTitleHooks")) : nullptr;
+    if (registerFfx) {
+        if (const auto* hooks = BoxPcXsLoadTitleHooksFromEnv(); hooks && hooks->ffx) {
+            (void)registerFfx(hooks->ffx);
+        }
+    }
 }
 
 HMODULE TitleMapping::Load(const std::filesystem::path& source, const std::filesystem::path& original)
@@ -152,7 +187,7 @@ int PrepareExecutableFile(const std::filesystem::path& source, const std::filesy
     return 0;
 }
 
-int LaunchExecutable(const std::filesystem::path& path)
+int LaunchExecutable(const std::filesystem::path& path, TitleArguments arguments)
 {
     const auto source = std::filesystem::absolute(path);
     // Generate a unique bpx-*.tmp filename beside the source without the MAX_PATH
@@ -181,8 +216,14 @@ int LaunchExecutable(const std::filesystem::path& path)
     const DWORD length = GetModuleFileNameW(pc_compat::runtime_context::ProcessModule(),
         executable, static_cast<DWORD>(std::size(executable)));
     if (!length || length >= std::size(executable)) return ReportFailure(L"Host path", Win32Failure());
-    std::wstring command = Quote(executable) + L" run-prepared-exe " +
-        Quote(source.native()) + L" " + Quote(prepared.path.native());
+    std::wstring command = QuoteWindowsArgument(executable) + L" run-prepared-exe " +
+        QuoteWindowsArgument(source.native()) + L" " + QuoteWindowsArgument(prepared.path.native());
+    if (!arguments.empty()) {
+        command.append(L" --");
+        for (const auto* argument : arguments) {
+            command.append(L" ").append(QuoteWindowsArgument(argument));
+        }
+    }
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION info{};
@@ -200,7 +241,7 @@ int LaunchExecutable(const std::filesystem::path& path)
 }
 
 int RunPreparedExecutable(TitleMapping& mapping, const std::filesystem::path& original,
-                          const std::filesystem::path& prepared)
+                          const std::filesystem::path& prepared, TitleArguments arguments)
 {
     // Validate that the derivative is exactly the checked loader preparation
     // of the original image via read-only memory mappings (zero 2x image heap copy).
@@ -228,8 +269,9 @@ int RunPreparedExecutable(TitleMapping& mapping, const std::filesystem::path& or
         return ReportFailure(L"Validate native entry", E_FAIL);
     if (FAILED(hr = BindExecutableTls(loaded)))
         return ReportFailure(L"Bind title static TLS", hr);
-    if (FAILED(hr = BindTitleIdentityImports(mapping)))
+    if (FAILED(hr = BindTitleIdentityImports(mapping, arguments)))
         return ReportFailure(L"Bind title identity", hr);
+    InitializeTitleRuntime();
     // Start on a separate native thread with the stack reservation from the
     // original PE. Windows provides its TEB and TLS storage. The prepared
     // image deferred its process-attach list; deliver it once here before

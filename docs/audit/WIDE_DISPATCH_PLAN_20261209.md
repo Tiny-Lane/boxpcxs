@@ -19,6 +19,6 @@ Xbox Compute X 轴组数可达 1048576，桌面 D3D12 单轴上限为 65535。�
 
 ## 3. 候选包复现与验收
 
-生产 Shader Pack 尚未替换；旧候选包与预热产物已清理，按需再生。使用 `vicebox/tools/shader_cache_transcoder/build_and_translate.ps1` 的 `-OutDir` 输出独立候选包，保留现行参数（RawViewsBase 500000、HalfViews、RectGs、AutoLinkMeshSuffix），核对条目、失败及半视图清单。以 `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK` 指定候选包执行同条件 Demo；使用 `boxpcxs-runner/pipeline/precompile_shaders/Precompile-Shaders.ps1` 完成 Compute 和 `-Graphics` 预热。构建、转译、预热合计最多 8 物理核心。
+生产 Shader Pack 尚未替换；旧候选包与预热产物已清理，按需再生。使用 `boxpcxs/tools/shader_cache_transcoder/build_and_translate.ps1`，通过 `-Manifest vicebox/runner-manifest.json` 读取输入和生产参数，通过 `-OutDir` 输出独立候选包。核对条目、失败及半视图清单后，以 `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK` 指定候选包执行同条件 Demo，并使用 `boxpcxs-runner/pipeline/precompile_shaders/Precompile-Shaders.ps1` 完成 Compute 和 `-Graphics` 预热。构建、转译、预热合计最多 8 物理核心。
 
 以同版本宿主、包、根签名及驱动完成前述端到端专项、Strict GPU/XMem/SDK 与 Demo 像素对照后才决定部署。历史候选回执见 `3b47fce`、`3ec70e1`；当前无需保存完成事项或已删除的临时产物索引。

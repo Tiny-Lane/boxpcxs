@@ -5,6 +5,8 @@
 #include <XPersistentLocalStorage.h>
 #include <XNetworking.h>
 #include <XUser.h>
+#include <XPackage.h>
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -61,24 +63,36 @@ bool CheckStorageAndNetworking(HMODULE mod)
         const wchar_t* path;
         ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
     } cleanup{unique};
-    CHECK(SetEnvironmentVariableW(L"TMP", unique));
-    CHECK(SetEnvironmentVariableW(L"TEMP", unique));
+    const auto local = std::filesystem::path(unique) / L"local";
+    const auto transient = std::filesystem::path(unique) / L"transient";
+    const auto legacy = transient / L"pc_compat_pls";
+    CHECK(std::filesystem::create_directories(legacy));
+    std::ofstream(legacy / L"old.bin", std::ios::binary) << "old";
+    CHECK(SetEnvironmentVariableW(L"LOCALAPPDATA", local.c_str()));
+    CHECK(SetEnvironmentVariableW(L"TEMP", transient.c_str()));
+    CHECK(SetEnvironmentVariableW(L"TMP", transient.c_str()));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PLS_DIR", nullptr));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", L"SDK_TEST"));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_LEGACY_STORAGE_ROOT", transient.c_str()));
     size_t size = 0, used = 0;
     CHECK(pathSize(obj, &size) == S_OK && size > 0);
     std::vector<char> buf(size);
     CHECK(path(obj, size - 1, buf.data(), &used) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
     CHECK(used == size);
     CHECK(path(obj, size, buf.data(), &used) == S_OK && used == size);
-    const auto storage = std::filesystem::path(unique) / L"pc_compat_pls";
+    const auto storage = local / L"BoxPCXS" / L"SDK_TEST" / L"pls";
     CHECK(std::filesystem::is_directory(storage));
+    CHECK(std::filesystem::is_regular_file(storage / L"old.bin"));
+    CHECK(std::filesystem::is_regular_file(legacy / L"old.bin"));
+    CHECK(std::filesystem::remove(legacy / L"old.bin"));
     struct { XPersistentLocalStorageSpaceInfo value; uint64_t guard; } info{{}, 0x12345678abcdefULL};
-    CHECK(space(obj, &info.value) == S_OK && info.value.usedBytes == 0);
+    CHECK(space(obj, &info.value) == S_OK && info.value.usedBytes == 3);
     {
         std::ofstream f(storage / L"fixture.bin", std::ios::binary);
         f.write("12345678", 8);
         CHECK(f.good());
     }
-    CHECK(space(obj, &info.value) == S_OK && info.value.usedBytes == 8);
+    CHECK(space(obj, &info.value) == S_OK && info.value.usedBytes == 11);
     CHECK(info.guard == 0x12345678abcdefULL);
     CHECK(info.value.availableFreeBytes == info.value.totalFreeBytes);
     CHECK(info.value.totalBytes == info.value.totalFreeBytes + info.value.usedBytes);
@@ -122,6 +136,7 @@ bool CheckAsyncQueue(HMODULE mod)
     const auto dispatch = Slot<bool(WINAPI*)(void*, XTaskQueueHandle, XTaskQueuePort, uint32_t)>(api, 0x80);
     const auto close = Slot<void(WINAPI*)(void*, XTaskQueueHandle)>(api, 0x88);
     const auto status = Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, bool)>(api, 0x18);
+    const auto resultSize = Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, size_t*)>(api, 0x20);
     const auto add = Slot<HRESULT(WINAPI*)(void*, XUserAddOptions, XAsyncBlock*)>(users, 0x38);
     const auto result = Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, XUserHandle*)>(users, 0x40);
     XTaskQueueHandle queue{};
@@ -145,9 +160,85 @@ bool CheckAsyncQueue(HMODULE mod)
     CHECK(add(users, static_cast<XUserAddOptions>(0), &pollOnly) == S_OK);
     CHECK(status(api, &pollOnly, false) == S_OK);
     CHECK(result(users, &pollOnly, &user) == S_OK);
+
+    // SDK 261000 callers pass the real buffer size to slot 0x90.
+    const auto picture = Slot<HRESULT(WINAPI*)(void*, XUserHandle, XUserGamerPictureSize, XAsyncBlock*)>(users, 0x80);
+    const auto pictureSize = Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, size_t*)>(users, 0x88);
+    const auto pictureResult = Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, size_t, void*, size_t*)>(users, 0x90);
+    XAsyncBlock image{};
+    image.queue = queue;
+    CHECK(picture(users, user, XUserGamerPictureSize::Small, &image) == S_OK);
+    size_t bytes = 17;
+    CHECK(resultSize(api, &image, &bytes) == E_PENDING);
+    CHECK(pictureSize(users, &image, &bytes) == E_PENDING && bytes == 0);
+    CHECK(dispatch(api, queue, XTaskQueuePort::Work, 1000));
+    CHECK(resultSize(api, &image, &bytes) == S_OK && bytes >= 33);
+    size_t pictureBytes = 0;
+    CHECK(pictureSize(users, &image, &pictureBytes) == S_OK && pictureBytes == bytes);
+    std::vector<unsigned char> imageBytes(bytes + 1, 0xcc);
+    size_t used = 1;
+    CHECK(pictureResult(users, &image, bytes - 1, imageBytes.data(), &used) ==
+          HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    CHECK(used == 0 && imageBytes.front() == 0xcc);
+    CHECK(pictureResult(users, &image, bytes, imageBytes.data(), &used) == S_OK && used == bytes);
+    constexpr std::array<unsigned char, 8> pngSignature{0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+    CHECK(std::equal(pngSignature.begin(), pngSignature.end(), imageBytes.begin()));
+    CHECK(!std::memcmp(imageBytes.data() + 12, "IHDR", 4));
+    CHECK(imageBytes[19] == 32 && imageBytes[23] == 32 && imageBytes.back() == 0xcc);
+    CHECK(pictureResult(users, &image, bytes, imageBytes.data(), &used) == E_INVALIDARG);
     close(api, queue);
     CHECK(Slot<ULONG(WINAPI*)(void*)>(users, 0x10)(users) == 0);
     Slot<ULONG(WINAPI*)(void*)>(api, 0x10)(api);
+    return true;
+}
+
+bool CheckPackage(HMODULE mod)
+{
+    using QueryFn = HRESULT(WINAPI*)(const GUID&, const GUID&, void**);
+    const auto query = reinterpret_cast<QueryFn>(GetProcAddress(mod, "QueryApiImpl"));
+    constexpr GUID packageApi{0xaf406016,0xe850,0x4aa8,{0xa8,0x8d,0x2f,0x3d,0xcb,0x9d,0xac,0x7e}};
+    void* obj = nullptr;
+    CHECK(query(packageApi, xgr::kIidPackage, &obj) == S_OK && obj);
+    const auto packaged = Slot<bool(WINAPI*)(void*)>(obj, 0x20);
+    const auto packageId = Slot<HRESULT(WINAPI*)(void*, size_t, char*)>(obj, 0x18);
+    const auto find = Slot<HRESULT(WINAPI*)(void*, const char*, uint32_t, XPackageChunkSelector*,
+                                          XPackageChunkAvailability*)>(obj, 0x60);
+    const auto mount = Slot<HRESULT(WINAPI*)(void*, const char*, XAsyncBlock*)>(obj, 0x128);
+    const auto result = Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, XPackageMountHandle*)>(obj, 0x130);
+    const auto pathSize = Slot<HRESULT(WINAPI*)(void*, XPackageMountHandle, size_t*)>(obj, 0xC0);
+    const auto path = Slot<HRESULT(WINAPI*)(void*, XPackageMountHandle, size_t, char*)>(obj, 0xC8);
+    const auto close = Slot<void(WINAPI*)(void*, XPackageMountHandle)>(obj, 0xD0);
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ROOT", nullptr));
+    CHECK(!packaged(obj));
+    const auto root = std::filesystem::current_path();
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ROOT", root.c_str()));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", L"SDK_TEST"));
+    CHECK(packaged(obj));
+    char id[XPACKAGE_IDENTIFIER_MAX_LENGTH]{};
+    CHECK(packageId(obj, 3, id) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    CHECK(packageId(obj, sizeof(id), id) == S_OK && std::string_view(id) == "SDK_TEST");
+    XPackageChunkSelector selector{};
+    selector.type = XPackageChunkSelectorType::Chunk;
+    XPackageChunkAvailability availability{};
+    CHECK(find(obj, "missing", 1, &selector, &availability) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    CHECK(availability == XPackageChunkAvailability::Unavailable);
+    CHECK(find(obj, id, 1, &selector, &availability) == S_OK);
+    CHECK(availability == XPackageChunkAvailability::Ready);
+    XAsyncBlock async{};
+    XPackageMountHandle handle{};
+    CHECK(mount(obj, id, &async) == S_OK);
+    CHECK(result(obj, &async, &handle) == S_OK && handle);
+    size_t bytes = 0;
+    CHECK(pathSize(obj, handle, &bytes) == S_OK && bytes == root.u8string().size() + 1);
+    std::u8string buffer(bytes, u8'\0');
+    CHECK(path(obj, handle, bytes - 1, reinterpret_cast<char*>(buffer.data())) ==
+          HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    CHECK(path(obj, handle, bytes, reinterpret_cast<char*>(buffer.data())) == S_OK);
+    buffer.resize(bytes - 1);
+    CHECK(buffer == root.u8string());
+    close(obj, handle);
+    CHECK(pathSize(obj, handle, &bytes) == E_HANDLE);
+    CHECK(Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj) == 0);
     return true;
 }
 
@@ -188,6 +279,7 @@ int main()
     if (!runtime.runtimeVersion.major || !runtime.availableVersion.major) return 7;
     if (!CheckStorageAndNetworking(mod)) return 8;
     if (!CheckAsyncQueue(mod)) return 9;
+    if (!CheckPackage(mod)) return 10;
     FreeLibrary(mod);
     std::puts("[PASS] XGameRuntime GDKX SDK layouts, exports and typed XSystem calls");
     return 0;

@@ -1,5 +1,5 @@
 #pragma once
-// Optimized CPU RDNA2 tile/detile transfer kernels for xg_xs.
+// Optimized CPU RDNA2 tile/detile transfer kernels.
 //
 // Exploits the invariant (verified at compile time across every additive and
 // Gen9 GF(2) XOR table entry) that every 256-byte micro-tile is atomic and
@@ -9,7 +9,7 @@
 // high-bit XOR hoisted outside the tile loop; partial NPOT/mip-tail edges
 // use precomputed local LUTs with fixed contiguous-run chunk copies.
 
-#include "../common/rdna2_layout_core.h"
+#include "transfer.h"
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -18,6 +18,20 @@
 #include <emmintrin.h>
 #include <immintrin.h>
 #include <intrin.h>
+
+namespace rdna2::transfer_detail {
+
+template <bool Into, size_t Bytes>
+__forceinline void copyFixed(TiledBytePtr<Into> tiledBase, LinearBytePtr<Into> linearBase,
+                             size_t tiledOff, size_t linearOff) noexcept {
+    if constexpr (Into) {
+        std::memcpy(tiledBase + tiledOff, linearBase + linearOff, Bytes);
+    } else {
+        std::memcpy(linearBase + linearOff, tiledBase + tiledOff, Bytes);
+    }
+}
+
+} // namespace rdna2::transfer_detail
 
 namespace rdna2::fast_transfer {
 

@@ -1,4 +1,5 @@
 #include "core/d3d12_xs_internal.h"
+#include "core/cmdlist/cmdlist_barriers_state.h"
 #include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/device/device_internal.h"
 #include "core/queue_state/queue_state_internal.h"
@@ -3351,15 +3352,7 @@ bool RunPhysicalBudgetCpuOracle() noexcept {
     budget->Initialize(cfg);
 
     // 2. Verify the real pool classification.
-    using pc_compat::ClassifyPoolBudgetClass;
     using pc_compat::PhysicalMemoryPool;
-    using pc_compat::ResourceBudgetClass;
-    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::RayTracing) == ResourceBudgetClass::Required);
-    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::Geometry) == ResourceBudgetClass::TitleDemand);
-    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::AliasPool) == ResourceBudgetClass::Required);
-    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::Textures) == ResourceBudgetClass::Required);
-    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::Copies) == ResourceBudgetClass::Placeable);
-    static_assert(ClassifyPoolBudgetClass(PhysicalMemoryPool::Bind) == ResourceBudgetClass::Placeable);
 
     // 3. Verify staging symmetric alloc/free accounting.
     budget->RecordStagingAlloc(130ull * 1024ull * 1024ull);
@@ -4691,6 +4684,7 @@ bool RunHwRtProjectedSlabResolveAndPostbuildGpuOracle(ID3D12Device& device) noex
         }
         const D3D12_GPU_VIRTUAL_ADDRESS slabBaseVa = slabBuf->GetGPUVirtualAddress();
         if (slabBaseVa == 0ull) return false;
+        TestTrackerRetireTag::Attach(slabBuf.Get());
 
         const D3D12_RANGE noRead{0u, 0u};
         void* mapped = nullptr;
@@ -4858,12 +4852,35 @@ bool RunHwRtProjectedSlabResolveAndPostbuildGpuOracle(ID3D12Device& device) noex
             return false;
         }
 
-        // (5) EmitPostbuildInfos (COMPACTED_SIZE): must write to nativeBaseOffset + 512 and leave offset 0 untouched.
+        // (5) A queued title barrier must run before Postbuild changes UAV to
+        // COPY_DEST. The pass restores UAV and owns only the 8 written bytes.
+        using namespace pc_compat::d3d12_internal;
+        auto* side = cmdlist_core_detail::GetOrCreateSideState(scList.get());
+        if (!side) return false;
+        const auto toUav = translated_detail::MakeTransitionBarrier(
+            slabBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cmdlist_barrier_state::NoteStatefulResourceTransition(*scList, slabBuf.Get(),
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_BARRIER_FLAG_NONE);
+        cmdlist_core_detail::EnqueueNativeBarrier(scList.get(), *side, toUav);
+        CHECK(side->pendingBarrierCount != 0u);
+        auto& written = GpuWrittenResourceTracker::Instance();
+        const auto epochBefore = written.QueryWriteEpoch(slabBuf.Get());
+        constexpr uint64_t kCpuPostbuildSentinel = 0xcebacebacebacebaull;
+        std::memcpy(static_cast<uint8_t*>(rawTitleMem) + 512u, &kCpuPostbuildSentinel, sizeof(uint64_t));
         const pc_compat::hwrt::XboxPostbuildDesc pbDesc{directTitleVa + 512ull, 0u, 0u};
-        pc_compat::hwrt::EmitPostbuildInfos(&device, scList.get(), list4.Get(), 0ull, kRawPostbuildSize, &pbDesc, 1u);
+        pc_compat::hwrt::EmitPostbuildInfos(&device, scList.get(), 0ull, kRawPostbuildSize, &pbDesc, 1u);
+        const auto restored = cmdlist_barrier_state::QueryResourceHostState(*scList, slabBuf.Get());
+        CHECK(side->pendingBarrierCount == 0u && restored.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        CHECK(written.QueryWriteEpoch(slabBuf.Get()) > epochBefore &&
+              written.IsRangeWritten(slabBuf.Get(), kDirectNativeOrigin + 512ull, sizeof(uint64_t)) &&
+              !written.IsRangeWritten(slabBuf.Get(), 0ull, sizeof(uint64_t)));
+        uint64_t cpuPostbuild = 0ull;
+        std::memcpy(&cpuPostbuild, static_cast<const uint8_t*>(rawTitleMem) + 512u, sizeof(cpuPostbuild));
+        CHECK(cpuPostbuild == kCpuPostbuildSentinel);
 
         const D3D12_RESOURCE_BARRIER toCopySrc = translated_detail::MakeTransitionBarrier(
-            slabBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            slabBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list4->ResourceBarrier(1u, &toCopySrc);
         list4->CopyResource(rbBuf.Get(), slabBuf.Get());
         if (!submitAndWait(2ull)) return false;
@@ -4881,9 +4898,6 @@ bool RunHwRtProjectedSlabResolveAndPostbuildGpuOracle(ID3D12Device& device) noex
             (static_cast<uint64_t>(rbWords[pbWordIdx + 1u]) << 32u);
         rbBuf->Unmap(0u, &noRead);
 
-        uint64_t cpuPostbuild = 0ull;
-        std::memcpy(&cpuPostbuild, static_cast<const uint8_t*>(rawTitleMem) + 512u, sizeof(cpuPostbuild));
-
         lazyProxy.Reset();
         projReg.Reset();
         scList.reset();
@@ -4891,8 +4905,7 @@ bool RunHwRtProjectedSlabResolveAndPostbuildGpuOracle(ID3D12Device& device) noex
         return offset0Lo == kSentinelWord &&
                offset0Hi == kSentinelWord &&
                gpuRefreshed == kRefreshMagic &&
-               gpuPostbuild == expectedPostbuildSize &&
-               cpuPostbuild == expectedPostbuildSize;
+               gpuPostbuild == expectedPostbuildSize;
     } catch (...) {
         return false;
     }
@@ -5276,8 +5289,7 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
               afterEmptyRange.activeAsEntries == beforeRevoke.activeAsEntries);
         hwrt::NotifyHwRtRangeUnmapped(0ull, UINT64_MAX);
         const auto afterRevoke = hwrt::SnapshotHwRtTelemetry();
-        CHECK(afterRevoke.memory.ownersSampled &&
-              afterRevoke.memory.activeAsEntries == 0ull && afterRevoke.deferredBlasPending == 0ull);
+        CHECK(afterRevoke.memory.ownersSampled && afterRevoke.memory.activeAsEntries == 0ull);
         std::puts("PASS: HWRT full metadata invalidation revoked every title AS binding");
         CHECK(afterRevoke.initOk && surviving.Reset() == 0u && !hwrt::SnapshotHwRtTelemetry().initOk);
         std::puts("PASS: TLAS and serialized BLAS survived a sibling Scarlett device release; final release retired HWRT");

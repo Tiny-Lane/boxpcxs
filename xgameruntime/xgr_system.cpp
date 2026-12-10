@@ -147,7 +147,6 @@ static_assert(std::is_same_v<decltype(&::SetThreadIdealProcessorEx), SetThreadId
 static_assert(std::is_same_v<decltype(&::SetThreadIdealProcessor), SetThreadIdealProcessorFn>);
 
 pc_compat::iat_patch::PatchTable<64> g_affinityHookedSlots{};
-std::atomic<bool> g_hooksInstalled{false};
 bool g_affinityHooksInstalled = false;
 
 SetThreadGroupAffinityFn g_origSetThreadGroupAffinity = nullptr;
@@ -458,7 +457,7 @@ void PatchAffinityImports(HMODULE mod,
     pc_compat::iat_patch::WalkModuleImports(
         mod,
         [](const char* dllName) noexcept { return IsThreadAffinityImportDll(dllName); },
-        [&](const char*, const char* fnName, void** slot) noexcept {
+        [&](const char*, const char* fnName, void** slot) noexcept -> HRESULT {
             if (std::strcmp(fnName, "SetThreadGroupAffinity") == 0) {
                 if (g_affinityHookedSlots.PatchSlot(
                         slot, reinterpret_cast<void*>(&HookedSetThreadGroupAffinity),
@@ -484,6 +483,7 @@ void PatchAffinityImports(HMODULE mod,
                     ++affinityCounts.setIdeal;
                 }
             }
+            return S_OK;
         });
 }
 
@@ -503,63 +503,65 @@ void** AnalyticsInfoVtable() noexcept
     return table;
 }
 
-void InstallSystemProfileHooks() noexcept
+void InstallNativeSystemProfileOnAttach() noexcept
 {
-    if (g_hooksInstalled.load(std::memory_order_acquire)) return;
-    const HMODULE mainMod = pc_compat::runtime_context::TitleModule();
-    if (!mainMod) return; // Hosted module not yet mapped; retry after load.
-    // Claim installation once; the first title API may arrive on several
-    // threads when the initial DLL attach had no title image.
-    if (g_hooksInstalled.exchange(true, std::memory_order_acq_rel)) return;
-    using ProfileInstalledFn = BOOL(WINAPI*)();
-    const HMODULE xmem = GetModuleHandleW(L"xmem.dll");
-    const auto profileInstalled = xmem ? reinterpret_cast<ProfileInstalledFn>(
-        GetProcAddress(xmem, "XMemCompatHasSystemProfileHooks")) : nullptr;
-    if (!profileInstalled || !profileInstalled()) {
+    if (!pc_compat::runtime_context::HostQuery()) {
         pc_compat::system_profile::Install();
-    }
-    const bool wantAffinityHooks = !Enabled(L"PC_COMPAT_XGR_NO_AFFINITY_HOOKS");
-    if (!wantAffinityHooks) {
-        return;
-    }
-    AffinityInstallCounts affinityCounts{};
-    PatchAffinityImports(mainMod, affinityCounts);
-
-    const HMODULE binkMod = GetModuleHandleW(L"Bink2Scarlett.dll");
-    if (binkMod && binkMod != mainMod) {
-        PatchAffinityImports(binkMod, affinityCounts);
-    }
-
-    const std::size_t totalAffinitySlots = affinityCounts.setGroup + affinityCounts.setMask +
-                                           affinityCounts.setIdealEx + affinityCounts.setIdeal;
-    g_affinityHooksInstalled = (totalAffinitySlots > 0);
-    if (g_affinityHooksInstalled) {
-        WORD wideGroup = 0;
-        KAFFINITY wideMask = 0;
-        const bool haveWide = ResolveWideGroupAffinity(0, wideGroup, wideMask);
-        // If the calling thread was already pinned to a narrow console mask before DLL attach,
-        // release it to the full process affinity mask now.
-        GROUP_AFFINITY curAff{};
-        if (haveWide && GetThreadGroupAffinity(GetCurrentThread(), &curAff) != 0 &&
-            (curAff.Group != wideGroup || ShouldWidenAffinityMask(curAff.Mask, wideMask))) {
-            GROUP_AFFINITY widened{};
-            widened.Mask = wideMask;
-            widened.Group = wideGroup;
-            (void)::SetThreadGroupAffinity(GetCurrentThread(), &widened, nullptr);
-        }
-        if (!QuietEnabled()) {
-            Trace("AffinityHooks installed slots=%zu (SetGroup=%zu SetMask=%zu SetIdealEx=%zu SetIdeal=%zu) procMask=0x%llX cpus=%u",
-                  totalAffinitySlots, affinityCounts.setGroup, affinityCounts.setMask,
-                  affinityCounts.setIdealEx, affinityCounts.setIdeal,
-                  static_cast<unsigned long long>(wideMask),
-                  static_cast<unsigned>(std::popcount(static_cast<std::uint64_t>(wideMask))));
-        }
     }
 }
 
-void RemoveSystemProfileHooks() noexcept
+void InitializeTitleHooks() noexcept
 {
-    pc_compat::system_profile::Remove();
+    const HMODULE mainMod = pc_compat::runtime_context::TitleModule();
+    if (!mainMod) return; // Hosted module not yet mapped; retry after load.
+
+    // Hosted entry and first-API paths share this completion barrier. The loader
+    // attach path only installs the profile and never waits for this initializer.
+    static const bool initialized = [mainMod]() noexcept {
+        pc_compat::system_profile::Install();
+        if (Enabled(L"PC_COMPAT_XGR_NO_AFFINITY_HOOKS") ||
+            !pc_compat::PinModuleContainingAddress(&g_affinityHookedSlots)) {
+            return true;
+        }
+        AffinityInstallCounts affinityCounts{};
+        PatchAffinityImports(mainMod, affinityCounts);
+
+        const HMODULE binkMod = GetModuleHandleW(L"Bink2Scarlett.dll");
+        if (binkMod && binkMod != mainMod) {
+            PatchAffinityImports(binkMod, affinityCounts);
+        }
+
+        const std::size_t totalAffinitySlots = affinityCounts.setGroup + affinityCounts.setMask +
+                                               affinityCounts.setIdealEx + affinityCounts.setIdeal;
+        g_affinityHooksInstalled = (totalAffinitySlots > 0);
+        if (g_affinityHooksInstalled) {
+            WORD wideGroup = 0;
+            KAFFINITY wideMask = 0;
+            const bool haveWide = ResolveWideGroupAffinity(0, wideGroup, wideMask);
+            // Release any console-width mask the title put on the calling thread.
+            GROUP_AFFINITY curAff{};
+            if (haveWide && GetThreadGroupAffinity(GetCurrentThread(), &curAff) != 0 &&
+                (curAff.Group != wideGroup || ShouldWidenAffinityMask(curAff.Mask, wideMask))) {
+                GROUP_AFFINITY widened{};
+                widened.Mask = wideMask;
+                widened.Group = wideGroup;
+                (void)::SetThreadGroupAffinity(GetCurrentThread(), &widened, nullptr);
+            }
+            if (!QuietEnabled()) {
+                Trace("AffinityHooks installed slots=%zu (SetGroup=%zu SetMask=%zu SetIdealEx=%zu SetIdeal=%zu) procMask=0x%llX cpus=%u",
+                      totalAffinitySlots, affinityCounts.setGroup, affinityCounts.setMask,
+                      affinityCounts.setIdealEx, affinityCounts.setIdeal,
+                      static_cast<unsigned long long>(wideMask),
+                      static_cast<unsigned>(std::popcount(static_cast<std::uint64_t>(wideMask))));
+            }
+        }
+        return true;
+    }();
+    (void)initialized;
+}
+
+void TraceTitleHookSummary() noexcept
+{
     if (g_affinityHooksInstalled && !QuietEnabled()) {
         const LONG64 gc = g_affinityTelemetry.groupCalls;
         const LONG64 gw = g_affinityTelemetry.groupWidened;
@@ -574,22 +576,6 @@ void RemoveSystemProfileHooks() noexcept
                   static_cast<long long>(iec), static_cast<long long>(ic));
         }
     }
-    g_affinityHookedSlots.RestoreAll();
-    g_origSetThreadGroupAffinity = nullptr;
-    g_origSetThreadAffinityMask = nullptr;
-    g_origSetThreadIdealProcessorEx = nullptr;
-    g_origSetThreadIdealProcessor = nullptr;
-    g_affinityTelemetry.groupCalls = 0;
-    g_affinityTelemetry.groupWidened = 0;
-    g_affinityTelemetry.maskCalls = 0;
-    g_affinityTelemetry.maskWidened = 0;
-    g_affinityTelemetry.idealExCalls = 0;
-    g_affinityTelemetry.idealCalls = 0;
-    g_affinityTelemetry.idealRrCounter = 0;
-    g_affinityTelemetry.seenCount = 0;
-    std::memset(g_affinityTelemetry.seenKeys, 0, sizeof(g_affinityTelemetry.seenKeys));
-    g_hooksInstalled = false;
-    g_affinityHooksInstalled = false;
 }
 
 } // namespace xgr

@@ -82,6 +82,9 @@ struct __declspec(novtable) IScarlettExternalPassNotifier : public IUnknown {
     // D3D12_RESOURCE_STATE_COMMON between passes, FALSE if the caller tracks
     // native D3D12 resource states directly.
     virtual BOOL STDMETHODCALLTYPE UsesCommonRestingResourceState() const noexcept = 0;
+    // Zero output dimensions identify auxiliary reactive-mask output for capture only.
+    // The final slot is kept for ABI parity with older bridges. The active resource
+    // scope and recording lifetime interface own the actual resource references.
     virtual void STDMETHODCALLTYPE OnExternalUpscaleOutput(
         ID3D12Resource* colorIn,
         ID3D12Resource* outputOut,
@@ -121,6 +124,9 @@ struct __declspec(novtable) IScarlettExternalPassResourceScope : public IUnknown
 struct __declspec(novtable) IScarlettExternalRecordingLifetime : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE RetainExternalRecordingObject(IUnknown* object) noexcept = 0;
 };
+
+// Optional d3d12_xs export. The allocation tag lives with the native resource.
+using PfnBoxPcXsTagUpscalerResourceV1 = HRESULT(WINAPI*)(ID3D12Device*, ID3D12Resource*) noexcept;
 
 namespace detail {
 

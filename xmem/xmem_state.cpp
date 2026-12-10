@@ -1,4 +1,5 @@
 #include "xmem_internal.h"
+#include "../common/pc_compat_config.h"
 
 #include <dxgi.h>
 #include <emmintrin.h>
@@ -12,46 +13,69 @@ namespace pc_compat::xmem {
 
 ActiveSplitWindow g_activeSplit{};
 std::atomic<uint64_t> g_xmemMappingGen{1ull};
+std::atomic<uint64_t> g_xmemMappingBatchSeq{0ull}; // Odd while mappingLock protects an active batch.
 std::atomic<uint64_t> g_xmemPhysicalFreeSeq{0ull}; // Odd while PFNs are being withdrawn.
 
 namespace {
 
+constexpr uint32_t kSectionSlotBits = 10u;
+constexpr uint32_t kMaxSectionEpochSlots = 1u << kSectionSlotBits;
+constexpr uint32_t kSectionSlotMask = kMaxSectionEpochSlots - 1u;
+constexpr size_t kSectionEpochChunkCount = 1024u; // 4 GiB before conservative same-section aliasing.
+constexpr size_t kSectionEpochChunkMask = kSectionEpochChunkCount - 1u;
+constexpr uint32_t kNoFreeSectionSlot = kMaxSectionEpochSlots;
+
 struct SectionEpochSlot {
-    std::atomic<uint64_t> bulkEpoch{1ull};
+    std::atomic<uint32_t> id{0u};
+    std::atomic<uint64_t> bulkEpoch{0ull};
     std::atomic<uint64_t> chunkEpochs[kSectionEpochChunkCount]{};
+    uint32_t nextFree = 0u;
+    uint32_t generation = 0u;
 };
 
 SectionEpochSlot g_sectionEpochSlots[kMaxSectionEpochSlots]{};
-std::atomic<uint32_t> g_nextSectionEpochId{0u};
+SrwLock g_sectionSlotPoolLock;
+uint32_t g_freeSectionHead = kNoFreeSectionSlot;
+uint32_t g_unusedSectionSlot = 0u;
+std::atomic<uint64_t> g_sectionEpochReset{0u};
 
 inline SectionEpochSlot& SlotForSectionEpochId(uint32_t sectionSlotId) noexcept {
-    const size_t idx = static_cast<size_t>((sectionSlotId - 1u) & (kMaxSectionEpochSlots - 1u));
-    return g_sectionEpochSlots[idx];
+    return g_sectionEpochSlots[sectionSlotId & kSectionSlotMask];
+}
+
+uint32_t AllocateSectionEpochSlotId() noexcept {
+    SrwUniqueLock guard(g_sectionSlotPoolLock);
+    uint32_t index = g_freeSectionHead;
+    if (index != kNoFreeSectionSlot) {
+        g_freeSectionHead = g_sectionEpochSlots[index].nextFree;
+    } else {
+        if (g_unusedSectionSlot == kMaxSectionEpochSlots) return 0u;
+        index = g_unusedSectionSlot++;
+    }
+    auto& slot = g_sectionEpochSlots[index];
+    const uint32_t id = (++slot.generation << kSectionSlotBits) | index;
+    slot.id.store(id, std::memory_order_release);
+    return id;
+}
+
+void ReleaseSectionEpochSlotId(uint32_t id) noexcept {
+    if (id == 0u) return;
+    SrwUniqueLock guard(g_sectionSlotPoolLock);
+    auto& slot = SlotForSectionEpochId(id);
+    slot.id.store(0u, std::memory_order_release);
+    // Retire the slot before generation wrap so no stale ABI token can match it again.
+    if (slot.generation < ((std::numeric_limits<uint32_t>::max)() >> kSectionSlotBits)) {
+        slot.nextFree = g_freeSectionHead;
+        g_freeSectionHead = id & kSectionSlotMask;
+    }
 }
 
 } // namespace
 
-uint32_t AllocateSectionEpochSlotId() noexcept {
-    uint32_t id = g_nextSectionEpochId.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-    if (id == 0u) {
-        id = g_nextSectionEpochId.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-        if (id == 0u) {
-            id = 1u;
-        }
-    }
-    SlotForSectionEpochId(id).bulkEpoch.fetch_add(1ull, std::memory_order_acq_rel);
-    return id;
-}
-
-void BumpSectionEpochBulk(uint32_t sectionSlotId) noexcept {
+void SectionBlock::BumpPageMapEpoch(UINT64 sectionOffset, SIZE_T byteCount) noexcept {
+    if (byteCount == 0u) return;
     if (sectionSlotId == 0u) {
-        return;
-    }
-    SlotForSectionEpochId(sectionSlotId).bulkEpoch.fetch_add(1ull, std::memory_order_acq_rel);
-}
-
-void BumpSectionEpochRange(uint32_t sectionSlotId, UINT64 sectionOffset, SIZE_T byteCount) noexcept {
-    if (sectionSlotId == 0u || byteCount == 0u) {
+        overflowMapEpoch.fetch_add(1ull, std::memory_order_release);
         return;
     }
     auto& slot = SlotForSectionEpochId(sectionSlotId);
@@ -71,24 +95,27 @@ void BumpSectionEpochRange(uint32_t sectionSlotId, UINT64 sectionOffset, SIZE_T 
     }
 }
 
-void BumpAllSectionEpochsBulk() noexcept {
-    for (size_t i = 0u; i < kMaxSectionEpochSlots; ++i) {
-        g_sectionEpochSlots[i].bulkEpoch.fetch_add(1ull, std::memory_order_acq_rel);
-    }
-}
-
 uint64_t ReadSectionEpochRangeSum(
     uint32_t sectionSlotId, UINT32 firstChunk, UINT32 chunkCount) noexcept {
     if (sectionSlotId == 0u || chunkCount == 0u || chunkCount > kSectionEpochMaxQueryChunks) {
         return 0ull;
     }
     const auto& slot = SlotForSectionEpochId(sectionSlotId);
-    uint64_t sum = slot.bulkEpoch.load(std::memory_order_acquire);
+    if (slot.id.load(std::memory_order_acquire) != sectionSlotId) return 0ull;
+    uint64_t sum = 1u + slot.bulkEpoch.load(std::memory_order_acquire) +
+                   g_sectionEpochReset.load(std::memory_order_acquire);
     for (UINT32 i = 0u; i < chunkCount; ++i) {
         sum += slot.chunkEpochs[static_cast<size_t>((static_cast<uint64_t>(firstChunk) + i) & kSectionEpochChunkMask)]
                    .load(std::memory_order_acquire);
     }
-    return sum;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return slot.id.load(std::memory_order_acquire) == sectionSlotId ? sum : 0ull;
+}
+
+uint64_t SectionBlock::QueryPageMapEpoch(UINT64 sectionOffset) const noexcept {
+    return sectionSlotId != 0u
+        ? ReadSectionEpochRangeSum(sectionSlotId, static_cast<UINT32>(sectionOffset >> kSectionEpochChunkShift), 1u)
+        : overflowMapEpoch.load(std::memory_order_acquire) + g_sectionEpochReset.load(std::memory_order_acquire);
 }
 
 namespace {
@@ -668,7 +695,7 @@ void SnapshotSectionAccounting(XMEM_COMPAT_MEMORY_ACCOUNTING& out) noexcept {
 }
 
 SectionBlock::~SectionBlock() noexcept {
-    BumpSectionEpochBulk(sectionSlotId);
+    ReleaseSectionEpochSlotId(sectionSlotId);
     if (auto* view = persistentView.load(std::memory_order_relaxed)) {
         UnmapViewOfFile(view);
     }
@@ -694,27 +721,6 @@ SectionBlock::SectionBlock(HANDLE h, SIZE_T bytes, bool isDemandCommit) noexcept
         g_sectionCommittedBytes.fetch_add(bytes, std::memory_order_relaxed);
     } else {
         g_demandSectionBytes.fetch_add(bytes, std::memory_order_relaxed);
-    }
-    {
-        const size_t pages64k = (bytes > 0u)
-            ? ((bytes / kPage64KiB) + ((bytes % kPage64KiB) != 0u ? 1u : 0u))
-            : 1u;
-        size_t stripes = 1u;
-        while (stripes < pages64k && stripes < kMaxMapEpochStripeCount) {
-            stripes <<= 1u;
-        }
-        try {
-            auto ep = std::make_unique<std::atomic<uint64_t>[]>(stripes);
-            for (size_t i = 0u; i < stripes; ++i) {
-                ep[i].store(0ull, std::memory_order_relaxed);
-            }
-            stripeMapEpochs = std::move(ep);
-            mapEpochStripeCount = stripes;
-            mapEpochStripeMask = stripes - 1u;
-        } catch (...) {
-            mapEpochStripeCount = 1u;
-            mapEpochStripeMask = 0u;
-        }
     }
     if (isDemandCommit && bytes > 0u) {
         // Windows commits 4 KiB pages, including the VEH fallback. Keep the
@@ -893,8 +899,28 @@ uint8_t* SectionBlock::EnsurePersistentView() noexcept {
     return view;
 }
 
+namespace {
+thread_local ScopedMappingBatch* g_threadMappingBatch = nullptr;
+}
+
+ScopedMappingBatch::ScopedMappingBatch() noexcept {
+    g_xmemMappingBatchSeq.fetch_add(1ull, std::memory_order_seq_cst);
+    g_threadMappingBatch = this;
+}
+
+void ScopedMappingBatch::Finish() noexcept {
+    if (g_threadMappingBatch != this) return;
+    g_threadMappingBatch = nullptr;
+    if (bumpCount_ != 0u) BumpMappingGeneration();
+    g_xmemMappingBatchSeq.fetch_add(1ull, std::memory_order_release);
+}
+
 void BumpMappingGeneration() noexcept {
-    g_xmemMappingGen.fetch_add(1ull, std::memory_order_release);
+    if (g_threadMappingBatch) {
+        ++g_threadMappingBatch->bumpCount_;
+    } else {
+        g_xmemMappingGen.fetch_add(1ull, std::memory_order_release);
+    }
 }
 
 int8_t RegisterFastPlaceholderPoolLocked(
@@ -1147,7 +1173,7 @@ void ResetAllFastPlaceholderPoolsLocked() noexcept {
     g_retiredFastPoolBuffers.clear();
     g_nonFastPlaceholderPoolCount.store(0u, std::memory_order_release);
     g_placeholderPoolTopoGen.fetch_add(1ull, std::memory_order_release);
-    BumpAllSectionEpochsBulk();
+    g_sectionEpochReset.fetch_add(1ull, std::memory_order_release);
     BumpMappingGeneration();
 }
 
@@ -2163,19 +2189,11 @@ UINT64 QueryMaxDiscreteVramBytes() noexcept {
 
 void XMemState::InitWorkingSetQuotas() noexcept {
     const DWORD savedErr = GetLastError();
-    char profileBuf[32]{};
-    const DWORD len = GetEnvironmentVariableA("PC_COMPAT_CONSOLE_PROFILE", profileBuf, static_cast<DWORD>(sizeof(profileBuf)));
+    const auto specs = GetActiveConsoleHardwareSpecs();
     SetLastError(savedErr);
 
-    bool isXss = false;
-    if (len > 0u && len < sizeof(profileBuf)) {
-        if (_stricmp(profileBuf, "XSS") == 0 || _stricmp(profileBuf, "Lockhart") == 0) {
-            isXss = true;
-        }
-    }
-
-    const UINT64 profileGameLimit =
-        (isXss ? kXMemXssGameLimitMiB : kXMemXsxGameLimitMiB) * kMiB;
+    const bool isXss = specs.profile == ConsoleProfile::XSS;
+    const UINT64 profileGameLimit = specs.titleMemoryBytes;
     const UINT64 profileGpuOptLimit =
         (isXss ? kXMemXssGameLimitMiB : kXMemXsxGpuOptLimitMiB) * kMiB;
 

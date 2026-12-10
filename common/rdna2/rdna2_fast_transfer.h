@@ -1,5 +1,5 @@
 #pragma once
-// Optimized CPU RDNA2 macro-tile / mip-tail transfer loops for xg_xs.
+// Optimized CPU RDNA2 macro-tile / mip-tail transfer loops.
 // Uses compile-time LUTs and SSE2/AVX2 256-byte micro-tile kernels from
 // rdna2_microtile_simd.h, with write-sequential linear row streaming on
 // detile for >=16B-contiguous modes and single-memcpy linear pass-through.
@@ -572,29 +572,12 @@ inline void dispatch3D(
 
 // Fast additive 2D transfer (replaces per-row scalar chunking with 256B SSE2 micro-tiles).
 template <bool Into>
-inline bool transferTiled2DFast(
+inline void transferTiled2DFast(
     const FastPattern2D& pat,
     const Tiled2DTransferDesc& d,
     TiledBytePtr<Into> tiledBase,
     LinearBytePtr<Into> linearBase) noexcept
 {
-    if (!tiledBase || !linearBase || d.linearElemBytes != pat.bpe) return false;
-    if (!transfer_detail::validateLinearSpan(
-            d.widthElements, d.heightElements, d.depthSlices,
-            d.linearElemBytes, d.linearRowPitchBytes, d.linearSlicePitchBytes, d.linearCapacityBytes)) {
-        return false;
-    }
-    if (d.inMipTail) {
-        if (d.widthElements > pat.tileW || d.heightElements > pat.tileH ||
-            d.tailX > pat.tileW - d.widthElements || d.tailY > pat.tileH - d.heightElements) {
-            return false;
-        }
-    } else {
-        if (d.pitchElements < d.widthElements || (d.pitchElements & pat.xMask) != 0u) {
-            return false;
-        }
-    }
-
     const UINT microXShift = static_cast<UINT>(std::countr_zero(kMicroBlock256_2D[pat.bpeShift][0]));
     const UINT microYShift = static_cast<UINT>(std::countr_zero(kMicroBlock256_2D[pat.bpeShift][1]));
     uint16_t microX[16]{}, microY[16]{};
@@ -612,34 +595,16 @@ inline bool transferTiled2DFast(
         pat.bpe, pat.xShift, pat.yShift, pat.tileBytesShift,
         microXShift, microYShift, pat.contigElems, pat.contigBytes,
         microX, microY, pat.xByte, pat.yByte);
-    return true;
 }
 
 // Fast additive 3D transfer (uses SSE2 4x4x4 for 4B and tile-outer LUT chunking otherwise).
 template <bool Into>
-inline bool transferTiled3DFast(
+inline void transferTiled3DFast(
     const FastPattern3D& pat,
     const Tiled3DTransferDesc& d,
     TiledBytePtr<Into> tiledBase,
     LinearBytePtr<Into> linearBase) noexcept
 {
-    if (!tiledBase || !linearBase || d.linearElemBytes != pat.bpe) return false;
-    if (!transfer_detail::validateLinearSpan(
-            d.widthElements, d.heightElements, d.depthSlices,
-            d.linearElemBytes, d.linearRowPitchBytes, d.linearSlicePitchBytes, d.linearCapacityBytes)) {
-        return false;
-    }
-    if (d.inMipTail) {
-        if (d.widthElements > pat.tileW || d.heightElements > pat.tileH ||
-            d.tailX > pat.tileW - d.widthElements || d.tailY > pat.tileH - d.heightElements) {
-            return false;
-        }
-    } else {
-        if (d.pitchElements < d.widthElements || (d.pitchElements & pat.xMask) != 0u) {
-            return false;
-        }
-    }
-
     const UINT microXShift = static_cast<UINT>(std::countr_zero(kMicroBlock256_3D[pat.bpeShift][0]));
     const UINT microYShift = static_cast<UINT>(std::countr_zero(kMicroBlock256_3D[pat.bpeShift][1]));
     const UINT microZShift = static_cast<UINT>(std::countr_zero(kMicroBlock256_3D[pat.bpeShift][2]));
@@ -660,41 +625,18 @@ inline bool transferTiled3DFast(
         pat.bpe, pat.xShift, pat.yShift, pat.zShift, pat.tileBytesShift,
         microXShift, microYShift, microZShift, pat.contigElems,
         microX, microY, microZ, pat.xByte, pat.yByte, pat.zByte);
-    return true;
 }
 
 // Fast GF(2) XOR transfer for 2D, 2D Array, Thin 3D (64KB_Z_X / 64KB_R_X), and Thick 3D.
 template <bool Into>
-inline bool transferXorFast(
+inline void transferXorFast(
     const XorEquation& eq,
+    const FastXorEntry& kernel,
     const XorTransferDesc& d,
     TiledBytePtr<Into> tiledBase,
     LinearBytePtr<Into> linearBase) noexcept
 {
-    const FastXorEntry* fe = fastXorFor(&eq);
-    if (!fe || !tiledBase || !linearBase ||
-        d.srcElemBytes != fe->bpe || d.linearElemBytes != fe->bpe ||
-        d.tileW != fe->tileW || d.tileH != fe->tileH || d.tileD != fe->tileD ||
-        d.tileBytes != fe->tileBytes) {
-        return transferXorSubresource<Into>(eq, d, tiledBase, linearBase);
-    }
-    if (!transfer_detail::validateLinearSpan(
-            d.widthElements, d.heightElements, d.depthSlices,
-            d.linearElemBytes, d.linearRowPitchBytes, d.linearSlicePitchBytes, d.linearCapacityBytes)) {
-        return false;
-    }
-    if (!d.volume && d.depthSlices != 1u) return false;
-    if (d.inMipTail) {
-        if (d.widthElements > fe->tileW || d.heightElements > fe->tileH ||
-            d.tailX > fe->tileW - d.widthElements || d.tailY > fe->tileH - d.heightElements) {
-            return false;
-        }
-    } else {
-        if (d.pitchElements < d.widthElements || (d.pitchElements & (fe->tileW - 1u)) != 0u) {
-            return false;
-        }
-    }
-
+    const auto* fe = &kernel;
     if (eq.dimension == XG_RESOURCE_DIMENSION_TEXTURE2D) {
         detail::dispatch2D<Into>(
             fe->micro2d, tiledBase, linearBase, &eq,
@@ -715,7 +657,6 @@ inline bool transferXorFast(
             fe->microXShift, fe->microYShift, fe->microZShift, fe->contigElems,
             fe->microX, fe->microY, fe->microZ, fe->xLocal, fe->yLocal, fe->zLocal);
     }
-    return true;
 }
 
 } // namespace rdna2::fast_transfer

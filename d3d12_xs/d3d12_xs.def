@@ -6,5 +6,7 @@ EXPORTS
     D3D12XboxCreateDevice
     BoxPcXsPrewarmComputeV1
     BoxPcXsPrewarmGraphicsV1
+    BoxPcXsListPrewarmPackV1
     BoxPcXsHwRtQueryApiV1
     BoxPcXsIsMenuPrewarmHoldingInputV1
+    BoxPcXsTagUpscalerResourceV1

@@ -259,7 +259,9 @@ private:
     ComPtr<ID3D12Resource> native_;
 };
 
-class MockScarlettCommandList final : public pc_compat::IScarlettExternalPassNotifier {
+class MockScarlettCommandList final
+    : public pc_compat::IScarlettExternalPassNotifier,
+      public pc_compat::IScarlettExternalRecordingLifetime {
 public:
     MockScarlettCommandList(ID3D12GraphicsCommandList* native, BOOL commonResting)
         : native_(native), commonResting_(commonResting) {}
@@ -279,8 +281,13 @@ public:
             AddRef();
             return S_OK;
         }
+        if (IsEqualIID(iid, pc_compat::kScarlettExternalRecordingLifetimeIid)) {
+            *out = static_cast<pc_compat::IScarlettExternalRecordingLifetime*>(this);
+            AddRef();
+            return S_OK;
+        }
         if (IsEqualIID(iid, __uuidof(IUnknown))) {
-            *out = static_cast<IUnknown*>(this);
+            *out = static_cast<pc_compat::IScarlettExternalPassNotifier*>(this);
             AddRef();
             return S_OK;
         }
@@ -305,6 +312,18 @@ public:
         ++afterCount;
     }
     BOOL STDMETHODCALLTYPE UsesCommonRestingResourceState() const noexcept override { return commonResting_; }
+
+    HRESULT STDMETHODCALLTYPE RetainExternalRecordingObject(IUnknown* object) noexcept override
+    {
+        try {
+            retainedObjects.emplace_back(object);
+            return S_OK;
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+    }
+
+    std::vector<ComPtr<IUnknown>> retainedObjects;
     void STDMETHODCALLTYPE OnExternalUpscaleOutput(
         ID3D12Resource* colorIn,
         ID3D12Resource* outputOut,
@@ -1153,13 +1172,16 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
 
     const ScopedEnvVar guardMode(L"PC_COMPAT_UPSCALER_MODE");
     const ScopedEnvVar guardQuality(L"PC_COMPAT_UPSCALER_QUALITY");
-    const ScopedEnvVar guardConfig(L"PC_COMPAT_UPSCALER_CONFIG");
+    const ScopedEnvVar guardConfig(L"PC_COMPAT_CONFIG_PATH");
     const ScopedEnvVar guardForceFallback(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK");
+    const ScopedEnvVar guardSharpness(L"PC_COMPAT_FSR_SHARPNESS");
     const ScopedEnvVar guardBenchmarkOff(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF");
     const ScopedEnvVar guardTelemetry(L"PC_COMPAT_TELEMETRY_FILE");
 
     const std::filesystem::path loaderPath = buildDir / L"amd_fidelityfx_loader_xbox.dll";
-    const std::wstring nonexistentIni = (buildDir / L"nonexistent_upscaler_env_test.ini").wstring();
+    const auto config = buildDir / L"upscaler_shared_config_test.ini";
+    std::error_code ec;
+    std::filesystem::remove(config, ec);
 
     struct EnvCase {
         const char* name;
@@ -1192,7 +1214,7 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
             L"auto", L"Balanced", nullptr,
             pc_compat::ffx_xbox::FsrControlMode::Auto,
             pc_compat::ffx_xbox::FsrQualityPreset::Balanced,
-            0u, L"FSR",
+            0u, L"auto",
         },
         {
             "bypass_preserved_with_perf_and_force_fallback",
@@ -1206,7 +1228,7 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
             nullptr, nullptr, nullptr,
             pc_compat::ffx_xbox::FsrControlMode::Auto,
             pc_compat::ffx_xbox::FsrQualityPreset::Quality,
-            0u, L"FSR",
+            0u, L"",
         },
     };
 
@@ -1214,7 +1236,8 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
         CHECK(::GetModuleHandleW(L"amd_fidelityfx_loader_xbox.dll") == nullptr);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", nullptr) != FALSE);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF", nullptr) != FALSE);
-        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_CONFIG", nonexistentIni.c_str()) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_CONFIG_PATH", config.c_str()) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FSR_SHARPNESS", nullptr) != FALSE);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", tc.upscalerMode) != FALSE);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_QUALITY", tc.upscalerQuality) != FALSE);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK", tc.forceFallback) != FALSE);
@@ -1234,13 +1257,44 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
                 CHECK(status.configuredQuality == static_cast<uint32_t>(tc.expectedQuality));
                 CHECK(status.forceFallback == tc.expectedForceFallback);
             }
-            const std::wstring syncedEnvMode = ReadEnvString(L"PC_COMPAT_UPSCALER_MODE");
-            CHECK(syncedEnvMode == tc.expectedEnvModeAfterAttach);
+            CHECK(ReadEnvString(L"PC_COMPAT_UPSCALER_MODE") == tc.expectedEnvModeAfterAttach);
             CHECK(::FreeLibrary(mod) != FALSE);
         }
         CHECK(::GetModuleHandleW(L"amd_fidelityfx_loader_xbox.dll") == nullptr);
         std::printf("  [env:%s] verified.\n", tc.name);
     }
+
+    constexpr char kSharedSettings[] =
+        "[Upscaler]\nupscalerMode=Off\nupscalerQuality=Balanced\n"
+        "fsrSharpness=0.27\nrtPoolOverrideMb=640\n[Launcher]\nfsrSharpness=0.51\n";
+    std::ofstream(config, std::ios::binary) << kSharedSettings;
+    CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", L"Auto") != FALSE);
+    LoadedShim shim;
+    CHECK(shim.Load(loaderPath));
+    if (shim.mod) {
+        using namespace pc_compat::ffx_xbox;
+        FfxQueryDescPcCompatStatus result{};
+        result.header.type = kFfxApiQueryDescTypePcCompatStatus;
+        result.structSize = sizeof(result);
+        CHECK(shim.Query(nullptr, &result.header) == FFX_API_RETURN_OK);
+        CHECK(result.configuredMode == static_cast<uint32_t>(FsrControlMode::Off));
+        CHECK(result.configuredQuality == static_cast<uint32_t>(FsrQualityPreset::Balanced));
+        CHECK(std::abs(result.sharpnessOverride - 0.27f) < 1e-5f);
+
+        FfxConfigureDescPcCompatControl change{};
+        change.header.type = kFfxApiConfigureDescTypePcCompatControl;
+        change.structSize = sizeof(change);
+        change.updateMask = kFsrControlUpdateSharpness | kFsrControlUpdatePersistConfig;
+        change.sharpnessOverride = -1.0f;
+        CHECK(shim.Configure(nullptr, &change.header) == FFX_API_RETURN_OK);
+        std::ifstream file(config, std::ios::binary);
+        const std::string saved((std::istreambuf_iterator<char>(file)), {});
+        CHECK(saved.find("fsrSharpness=default") != std::string::npos);
+        CHECK(saved.find("rtPoolOverrideMb=640") != std::string::npos);
+        CHECK(saved.find("[Launcher]\nfsrSharpness=0.51") != std::string::npos);
+        CHECK(ReadEnvString(L"PC_COMPAT_UPSCALER_MODE") == L"Auto");
+    }
+    std::filesystem::remove(config, ec);
 }
 
 void RunQueryTests(const LoadedShim& shim, ID3D12Device* hwDevice)
@@ -1331,9 +1385,12 @@ void RunUpscaleEndToEndTest(
     bool nonUavOutputRt,
     bool expectRealPcSdk,
     bool omitDepthAndMv = false,
-    bool useTypelessDepthStencil = false,
-    float frameTimeDeltaMs = 16.6667f)
+    DXGI_FORMAT depthStorage = DXGI_FORMAT_R32_FLOAT,
+    float frameTimeDeltaMs = 16.6667f,
+    bool destroyBeforeSubmit = false,
+    bool packedHdr = false)
 {
+    const bool useTypelessDepthStencil = depthStorage != DXGI_FORMAT_R32_FLOAT;
     std::printf("[TEST %s] adapter='%ls' mocks=%d nonUavRt=%d omitDepthMv=%d typelessDS=%d...\n",
                 label, gpu.adapterName.c_str(), useScarlettMocks ? 1 : 0, nonUavOutputRt ? 1 : 0,
                 omitDepthAndMv ? 1 : 0, useTypelessDepthStencil ? 1 : 0);
@@ -1342,6 +1399,33 @@ void RunUpscaleEndToEndTest(
     constexpr uint32_t kRenderH = 180u;
     constexpr uint32_t kDisplayW = 480u;
     constexpr uint32_t kDisplayH = 270u;
+
+    ComPtr<ID3D12Resource> castableColor;
+    if (packedHdr) {
+        ComPtr<ID3D12Device10> device10;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS12 caps{};
+        if (FAILED(gpu.device.As(&device10)) || FAILED(gpu.device->CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12, &caps, sizeof(caps))) || !caps.RelaxedFormatCastingSupported) {
+            std::printf("  Skipped RGB9E5 cast case, adapter lacks relaxed format casting.\n");
+            return;
+        }
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC1 desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = kRenderW;
+        desc.Height = kRenderH;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.SampleDesc.Count = 1u;
+        const DXGI_FORMAT castable[] = {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_FLOAT,
+                                       DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP};
+        CHECK(SUCCEEDED(device10->CreateCommittedResource3(
+            &props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr,
+            _countof(castable), castable, IID_PPV_ARGS(&castableColor))));
+        if (!castableColor) return;
+    }
 
     ComPtr<MockScarlettDevice> mockDev;
     void* deviceArg = gpu.device.Get();
@@ -1419,11 +1503,11 @@ void RunUpscaleEndToEndTest(
         ? D3D12_RESOURCE_STATE_COMMON
         : (nonUavOutputRt ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-    auto texColor = gpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                    D3D12_RESOURCE_FLAG_NONE, inputRestState);
+    auto texColor = castableColor ? std::move(castableColor) : gpu.CreateTex2D(
+        kRenderW, kRenderH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, inputRestState);
     auto texDepth = gpu.CreateTex2D(
         kRenderW, kRenderH,
-        useTypelessDepthStencil ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R32_FLOAT,
+        depthStorage,
         useTypelessDepthStencil ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE,
         inputRestState);
     auto texMv = gpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R16G16_FLOAT,
@@ -1439,18 +1523,31 @@ void RunUpscaleEndToEndTest(
     std::vector<float> depthData;
     std::vector<uint8_t> reactData;
     BuildTestPatternData(kRenderW, kRenderH, hdrData, depthData, mvData, reactData);
-    gpu.UploadTex2D(texColor.Get(), inputRestState, hdrData.data(), kRenderW * 8u, kRenderH);
+    if (packedHdr) {
+        // The reference pattern is in [0, 2), so exponent 16 uses mantissas in units of 1/256.
+        std::vector<uint32_t> packed(static_cast<size_t>(kRenderW) * kRenderH);
+        for (size_t i = 0; i < packed.size(); ++i) {
+            const auto r = static_cast<uint32_t>(std::lround(HalfToFloat(hdrData[i * 4u]) * 256.0f));
+            const auto g = static_cast<uint32_t>(std::lround(HalfToFloat(hdrData[i * 4u + 1u]) * 256.0f));
+            const auto b = static_cast<uint32_t>(std::lround(HalfToFloat(hdrData[i * 4u + 2u]) * 256.0f));
+            packed[i] = (16u << 27u) | (b << 18u) | (g << 9u) | r;
+        }
+        gpu.UploadTex2D(texColor.Get(), inputRestState, packed.data(), kRenderW * 4u, kRenderH);
+    } else {
+        gpu.UploadTex2D(texColor.Get(), inputRestState, hdrData.data(), kRenderW * 8u, kRenderH);
+    }
     if (!useTypelessDepthStencil) {
         gpu.UploadTex2D(texDepth.Get(), inputRestState, depthData.data(), kRenderW * 4u, kRenderH);
     } else {
-        // Clear D32_FLOAT_S8X24_UINT plane to Reverse-Z depth 0.5
+        // Clear only the depth plane to Reverse-Z depth 0.5.
         D3D12_DESCRIPTOR_HEAP_DESC dsvHd{};
         dsvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
         dsvHd.NumDescriptors = 1u;
         ComPtr<ID3D12DescriptorHeap> dsvHeap;
         CHECK(SUCCEEDED(gpu.device->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvHeap))));
         D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
-        dsvDesc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        dsvDesc.Format = depthStorage == DXGI_FORMAT_R24G8_TYPELESS
+            ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
         gpu.device->CreateDepthStencilView(texDepth.Get(), &dsvDesc, dsvHeap->GetCPUDescriptorHandleForHeapStart());
         gpu.ResetList();
@@ -1507,6 +1604,7 @@ void RunUpscaleEndToEndTest(
         // Populate resources using exact Xbox states (0xC for inputs, 0x2 for output/reactive)
         disp.color.resource = useScarlettMocks ? static_cast<void*>(mColor.Get()) : static_cast<void*>(texColor.Get());
         disp.color.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        if (packedHdr) disp.color.description.format = FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP;
         if (!omitDepthAndMv) {
             disp.depth.resource = useScarlettMocks ? static_cast<void*>(mDepth.Get()) : static_cast<void*>(texDepth.Get());
             disp.depth.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
@@ -1534,7 +1632,13 @@ void RunUpscaleEndToEndTest(
         disp.viewSpaceToMetersFactor = 0.0f;
 
         CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_OK);
+        if (destroyBeforeSubmit && frame + 1u == kNumFrames) {
+            CHECK(mCmd && !mCmd->retainedObjects.empty());
+            CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+            CHECK(ctx == nullptr);
+        }
         gpu.ExecuteAndWait();
+        if (mCmd) mCmd->retainedObjects.clear();
     }
 
     if (useScarlettMocks) {
@@ -1548,11 +1652,7 @@ void RunUpscaleEndToEndTest(
         CHECK(mCmd->lastOutputFmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
         CHECK(mCmd->lastOutW == kDisplayW);
         CHECK(mCmd->lastOutH == kDisplayH);
-        if (nonUavOutputRt) {
-            CHECK(mCmd->lastKeepAliveScratch != nullptr);
-        } else {
-            CHECK(mCmd->lastKeepAliveScratch == nullptr);
-        }
+        CHECK(mCmd->lastKeepAliveScratch == nullptr);
         CHECK(mColor->unwrapCount.load() == kNumFrames);
         if (!omitDepthAndMv) {
             CHECK(mDepth->unwrapCount.load() == kNumFrames);
@@ -1574,7 +1674,7 @@ void RunUpscaleEndToEndTest(
     CHECK(stats.darkMean < 0.30f);
     CHECK(stats.brightMean > stats.darkMean * 5.0f);
 
-    CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    if (ctx) CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
     CHECK(ctx == nullptr);
 
     const uint32_t dbgErrors = gpu.DrainDebugErrors(label);
@@ -2754,8 +2854,13 @@ void RunOffDescriptorRecordingLifetimeTest(const LoadedShim& shim, D3D12Harness&
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    const bool warpOnly = argc == 2 && std::strcmp(argv[1], "--warp-only") == 0;
+    if (argc > 1 && !warpOnly) {
+        std::fprintf(stderr, "Usage: scarlett_ffx_xbox_shim_test.exe [--warp-only]\n");
+        return 2;
+    }
     wchar_t exeBuf[MAX_PATH]{};
     ::GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
     const std::filesystem::path buildDir = std::filesystem::path(exeBuf).parent_path();
@@ -2782,8 +2887,8 @@ int main()
 
     // Real HW GPU + D3D12 Debug Layer
     D3D12Harness hwGpu;
-    const bool hasHw = hwGpu.Init(false, true);
-    CHECK(hasHw);
+    const bool hasHw = !warpOnly && hwGpu.Init(false, true);
+    if (!warpOnly) CHECK(hasHw);
     if (hasHw) {
         RunQueryTests(loaderShim, hwGpu.device.Get());
         RunUpscaleEndToEndTest("3A_HW_DIRECT", loaderShim, hwGpu, false, false, true);
@@ -2801,7 +2906,7 @@ int main()
             CHECK(telAfter3B.find("last_fail_stage=none ") != std::string::npos);
             CHECK(ExtractTelemetryValue(telAfter3B, "dt_ms") == "16.67");
         }
-        RunUpscaleEndToEndTest("3C_HW_UPSCALER_COMPANION_TYPELESS_DS", upscalerShim, hwGpu, true, false, true, false, true, 989.11f);
+        RunUpscaleEndToEndTest("3C_HW_UPSCALER_COMPANION_TYPELESS_DS", upscalerShim, hwGpu, true, false, true, false, DXGI_FORMAT_R32G8X24_TYPELESS, 989.11f);
         {
             const std::string telAfter3C = ReadTextFile(telSiblingFile);
             CHECK(telAfter3C.find("depth_fmt=19 ") != std::string::npos);
@@ -2816,7 +2921,7 @@ int main()
             forceOn.updateMask = pc_compat::ffx_xbox::kFsrControlUpdateForceFallback;
             forceOn.forceFallback = 1u;
             CHECK(loaderShim.Configure(nullptr, &forceOn.header) == FFX_API_RETURN_OK);
-            RunUpscaleEndToEndTest("3E_HW_FORCE_FALLBACK_COLOR_ONLY", loaderShim, hwGpu, true, false, false, true, false);
+            RunUpscaleEndToEndTest("3E_HW_FORCE_FALLBACK_COLOR_ONLY", loaderShim, hwGpu, true, false, false, true);
             pc_compat::ffx_xbox::FfxConfigureDescPcCompatControl forceOff{};
             forceOff.header.type = pc_compat::ffx_xbox::kFfxApiConfigureDescTypePcCompatControl;
             forceOff.structSize = sizeof(forceOff);
@@ -2832,11 +2937,11 @@ int main()
     CHECK(hasWarp);
     if (hasWarp) {
         RunUpscaleEndToEndTest("4_WARP_FALLBACK", loaderShim, warpGpu, true, false, false);
-        RunUpscaleEndToEndTest("5_WARP_COLOR_ONLY_FALLBACK", loaderShim, warpGpu, true, true, false, true, false);
+        RunUpscaleEndToEndTest("5_WARP_COLOR_ONLY_FALLBACK", loaderShim, warpGpu, true, true, false, true);
     }
 
-    // Verify final sibling telemetry_ffx_xbox.txt content
-    {
+    // Verify the counters from the combined hardware and WARP sequence above.
+    if (hasHw) {
         std::printf("[TEST 6] Sibling telemetry_ffx_xbox.txt verification...\n");
         CHECK(std::filesystem::is_regular_file(telSiblingFile, fsEc));
         const std::string telFinal = ReadTextFile(telSiblingFile);
@@ -2880,9 +2985,19 @@ int main()
 
     if (hasWarp) {
         RunDynamicResFallbackAndConcurrencyTest(loaderShim, warpGpu);
+        if (warpOnly) {
+            RunUpscaleEndToEndTest("9_WARP_D24_RELEASE_BEFORE_SUBMIT", loaderShim, warpGpu, true, false, true,
+                                   false, DXGI_FORMAT_R24G8_TYPELESS, 16.6667f, true);
+            RunUpscaleEndToEndTest("9_WARP_PACKED_HDR", loaderShim, warpGpu, true, false, true,
+                                   false, DXGI_FORMAT_R32_FLOAT, 16.6667f, false, true);
+        }
     }
 
     if (hasHw) {
+        RunUpscaleEndToEndTest("9_HW_D24_RELEASE_BEFORE_SUBMIT", loaderShim, hwGpu, true, false, true,
+                               false, DXGI_FORMAT_R24G8_TYPELESS, 16.6667f, true);
+        RunUpscaleEndToEndTest("9_HW_PACKED_HDR", loaderShim, hwGpu, true, false, true,
+                               false, DXGI_FORMAT_R32_FLOAT, 16.6667f, false, true);
         RunNonCommonInputStateAndReactiveMaskTest("9A_HW_NON_COMMON_STATES_AND_REACTIVE", loaderShim, hwGpu);
         RunFsrVsBypassPixelParityAndProbeLogTest("9B_HW_FSR_VS_BYPASS_PARITY_AND_PROBE", loaderShim, hwGpu, telDir);
         RunRestoreFailureFailClosedTest("9C_HW_RESTORE_FAILURE_FAIL_CLOSED", loaderShim, hwGpu, telSiblingFile);

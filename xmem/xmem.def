@@ -1,46 +1,53 @@
 LIBRARY xmem
 EXPORTS
-    XMemAlloc
-    XMemAllocDefault
-    XMemAllocatePhysicalPages
-    XMemFree
-    XMemFreeDefault
-    XMemFreePhysicalPages
-    XMemGetWorkingSetStatistics
-    XMemIsToolsMemAvailable
-    XMemMapPhysicalPages
-    XMemMapPhysicalPagesScatter
-    XMemTransferMemory
-    XMemVirtualAlloc
-    XMemVirtualQuery
-    XMemCompatQueryPhysicalPageSpan
-    XMemCompatWritePhysicalPages
-    XMemCompatReadPhysicalPages
-    XMemCompatEnumMappedRangesForPhysicalPages
-    XMemCompatTranslateAliasAddress
-    XMemCompatUpdateGpuPageMappingsV2
-    XMemCompatQueryUmaRange
-    XMemCompatGetMappingGeneration
-    XMemCompatTryGetStableMappingGeneration
-    XMemCompatGetLogicalPoolPeerGeneration
-    XMemCompatOpenStaticGraphicsView
-    XMemCompatQueryMappedIdentity
-    XMemCompatQueryMappedIdentityRange
-    XMemCompatQueryPhysicalAliases
-    XMemCompatQueryPhysicalAliasesBatch
-    XMemCompatQueryPhysicalLayoutBatch
-    XMemCompatAcquireDirectPhysicalLayoutLease
-    XMemCompatWithPhysicalLayoutLeases
-    XMemCompatWriteLeasedPhysicalRangeRuns
-    XMemCompatReleasePhysicalLayoutLease
-    XMemCompatQuerySectionRangeEpoch
-    XMemCompatIsSectionRangeUnchanged
-    XMemCompatWriteMappedChecked
-    XMemCompatWriteMappedCheckedRuns
-    XMemCompatCommitMappedRange
-    XMemCompatQueryWriteWatch
-    XMemCompatHasWriteWatch
-    XMemCompatQueryRegionMetadata
-    XMemCompatQueryMemoryAccounting
-    XMemCompatHasSystemProfileHooks
-    g_xmemPageAuditRing DATA
+    ; Preserve the runtime ordinals used before adding hosted initialization.
+    XMemAlloc @1
+    XMemAllocDefault @2
+    XMemAllocatePhysicalPages @3
+    XMemCompatAcquireDirectPhysicalLayoutLease @4
+    XMemCompatCommitMappedRange @5
+    XMemCompatEnumMappedRangesForPhysicalPages @6
+    XMemCompatGetLogicalPoolPeerGeneration @7
+    XMemCompatGetMappingGeneration @8
+    XMemCompatHasSystemProfileHooks @9
+    XMemCompatHasWriteWatch @10
+    XMemCompatIsSectionRangeUnchanged @11
+    XMemCompatOpenStaticGraphicsView @12
+    XMemCompatQueryMappedIdentity @13
+    XMemCompatQueryMappedIdentityRange @14
+    XMemCompatQueryMemoryAccounting @15
+    XMemCompatQueryPageGuardInfo @16
+    XMemCompatQueryPageGuardInfoBatch @17
+    XMemCompatQueryPageGuardInfoBatchV2 @18
+    XMemCompatQueryPageGuardInfoEx @19
+    XMemCompatQueryPhysicalAliases @20
+    XMemCompatQueryPhysicalAliasesBatch @21
+    XMemCompatQueryPhysicalLayoutBatch @22
+    XMemCompatQueryPhysicalPageSpan @23
+    XMemCompatQueryRegionMetadata @24
+    XMemCompatQuerySectionRangeEpoch @25
+    XMemCompatQueryUmaRange @26
+    XMemCompatQueryWriteWatch @27
+    XMemCompatReadPhysicalPages @28
+    XMemCompatReleasePhysicalLayoutLease @29
+    XMemCompatTranslateAliasAddress @30
+    XMemCompatTryGetStableMappingGeneration @31
+    XMemCompatUpdateGpuPageMappingsV2 @32
+    XMemCompatWithPhysicalLayoutLeases @33
+    XMemCompatWriteLeasedPhysicalRangeRuns @34
+    XMemCompatWriteMappedChecked @35
+    XMemCompatWriteMappedCheckedRuns @36
+    XMemCompatWritePhysicalPages @37
+    XMemFree @38
+    XMemFreeDefault @39
+    XMemFreePhysicalPages @40
+    XMemGetWorkingSetStatistics @41
+    XMemIsToolsMemAvailable @42
+    XMemMapPhysicalPages @43
+    XMemMapPhysicalPagesScatter @44
+    XMemTransferMemory @45
+    XMemVirtualAlloc @46
+    XMemVirtualQuery @47
+    g_xmemPageAuditRing @48 DATA
+    BoxPcXsInitializeXMemTitleV1 @49 PRIVATE
+    BoxPcXsWriteTitleCodeV1 @50 PRIVATE

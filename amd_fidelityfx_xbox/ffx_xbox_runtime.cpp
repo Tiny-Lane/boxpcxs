@@ -60,7 +60,6 @@ constexpr UINT kFallbackDescriptorPairs = 64u;
 
 struct TelemetryCounters {
     std::atomic<uint32_t> attached{0};
-    std::atomic<uint32_t> gameHookInstalled{0};
     std::atomic<uint64_t> createSdkOk{0};
     std::atomic<uint64_t> createFallbackOk{0};
     std::atomic<uint64_t> createFail{0};
@@ -558,40 +557,6 @@ bool IsFfxDisableAutoExposureEnabled() noexcept
 {
     static const bool kEnabled = ParseEnvBool(L"PC_COMPAT_FFX_DISABLE_AUTO_EXPOSURE", false);
     return kEnabled;
-}
-
-// Keeps process-wide PC_COMPAT_UPSCALER_MODE in sync with resolved shim state so
-// downstream readers (pc_compat_config.h / F1 panel) observe the active mode when
-// launched without an explicit non-Auto override or after a live control update.
-void SyncPcCompatUpscalerModeEnv(FsrControlMode mode, bool allowOverwriteNonAuto) noexcept
-{
-    if (!allowOverwriteNonAuto) {
-        wchar_t current[64]{};
-        const DWORD length = ::GetEnvironmentVariableW(
-            L"PC_COMPAT_UPSCALER_MODE", current, static_cast<DWORD>(ARRAYSIZE(current)));
-        if (length != 0u) {
-            if (length >= ARRAYSIZE(current)) {
-                return;
-            }
-            const wchar_t* begin = current;
-            const wchar_t* end = current + length;
-            while (begin < end && (*begin == L' ' || *begin == L'\t' || *begin == L'\r' || *begin == L'\n')) {
-                ++begin;
-            }
-            while (end > begin && (end[-1] == L' ' || end[-1] == L'\t' || end[-1] == L'\r' || end[-1] == L'\n')) {
-                --end;
-            }
-            constexpr size_t kAutoLen = 4u;
-            const size_t trimmedLen = static_cast<size_t>(end - begin);
-            if (trimmedLen != 0u && (trimmedLen != kAutoLen || _wcsnicmp(begin, L"Auto", kAutoLen) != 0)) {
-                return;
-            }
-        }
-    }
-    const wchar_t* target = (mode == FsrControlMode::Off || mode == FsrControlMode::Bypass)
-        ? L"Off"
-        : L"FSR";
-    ::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", target);
 }
 
 bool IsForceFallbackEnabled() noexcept
@@ -1370,8 +1335,9 @@ FfxApiResource BuildRefreshedFfxResourceFromDesc(
         case DXGI_FORMAT_R24G8_TYPELESS:
         case DXGI_FORMAT_D24_UNORM_S8_UINT:
         case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-            out.description.format = FFX_API_SURFACE_FORMAT_R32_UINT;
-            out.description.usage |= FFX_API_RESOURCE_USAGE_DEPTHTARGET | FFX_API_RESOURCE_USAGE_STENCILTARGET;
+            // This format has no direct SDK SRV representation. The dispatch
+            // path must first sample the depth plane into a standalone R32_FLOAT.
+            out.description.format = FFX_API_SURFACE_FORMAT_UNKNOWN;
             break;
         case DXGI_FORMAT_R16_TYPELESS:
         case DXGI_FORMAT_D16_UNORM:
@@ -1561,42 +1527,65 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
 }
 )";
 
-struct CompiledFallbackShader {
-    HRESULT status = E_FAIL;
-    std::vector<uint8_t> bytecode;
-};
-
-const CompiledFallbackShader& GetFallbackUpscaleShader() noexcept
+constexpr const char kInputUnpackHlsl[] = R"(
+cbuffer Params : register(b0)
 {
-    static const CompiledFallbackShader kShader = []() -> CompiledFallbackShader {
-        CompiledFallbackShader res{};
-        const auto& procs = GetSystemD3DProcs();
-        if (FAILED(procs.status) || !procs.compile) {
-            return res;
-        }
-        ComPtr<ID3DBlob> code;
-        ComPtr<ID3DBlob> err;
-        res.status = procs.compile(
-            kFallbackUpscaleHlsl,
-            sizeof(kFallbackUpscaleHlsl) - 1u,
-            "ffx_xbox_fallback.hlsl",
-            nullptr,
-            nullptr,
-            "CSMain",
-            "cs_5_0",
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0u,
-            &code,
-            &err);
-        if (SUCCEEDED(res.status) && code && code->GetBufferSize() > 0u) {
-            const auto* bytes = static_cast<const uint8_t*>(code->GetBufferPointer());
-            res.bytecode.assign(bytes, bytes + code->GetBufferSize());
-        } else {
-            res.status = E_FAIL;
-        }
-        return res;
-    }();
-    return kShader;
+    uint gWidth;
+    uint gHeight;
+};
+#if defined(PACKED_HDR)
+Texture2D<uint> gInput : register(t0);
+RWTexture2D<float4> gOutput : register(u0);
+#else
+Texture2D<float> gInput : register(t0);
+RWTexture2D<float> gOutput : register(u0);
+#endif
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= gWidth || tid.y >= gHeight)
+        return;
+#if defined(PACKED_HDR)
+    const uint packed = gInput.Load(int3(tid.xy, 0));
+    const uint3 mantissa = (packed.xxx >> uint3(0, 9, 18)) & 511u;
+    const float scale = exp2(float(packed >> 27) - 24.0);
+    gOutput[tid.xy] = float4(float3(mantissa) * scale, 1.0);
+#else
+    gOutput[tid.xy] = gInput.Load(int3(tid.xy, 0));
+#endif
+}
+)";
+
+ComPtr<ID3DBlob> CompileFfxComputeShader(const char* source, size_t bytes, const char* name,
+                                          const D3D_SHADER_MACRO* defines = nullptr) noexcept
+{
+    const auto& procs = GetSystemD3DProcs();
+    ComPtr<ID3DBlob> code;
+    if (SUCCEEDED(procs.status) && procs.compile) {
+        (void)procs.compile(source, bytes, name, defines, nullptr, "CSMain", "cs_5_0",
+                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &code, nullptr);
+    }
+    return code;
+}
+
+ID3DBlob* GetInputUnpackShader(bool packedHdr) noexcept
+{
+    if (packedHdr) {
+        static constexpr D3D_SHADER_MACRO defines[] = {{"PACKED_HDR", "1"}, {nullptr, nullptr}};
+        static const auto shader = CompileFfxComputeShader(
+            kInputUnpackHlsl, sizeof(kInputUnpackHlsl) - 1u, "ffx_xbox_packed_hdr_unpack.hlsl", defines);
+        return shader.Get();
+    }
+    static const auto shader = CompileFfxComputeShader(
+        kInputUnpackHlsl, sizeof(kInputUnpackHlsl) - 1u, "ffx_xbox_depth_unpack.hlsl");
+    return shader.Get();
+}
+
+bool NeedsPackedHdrUnpack(DXGI_FORMAT storage, uint32_t formatHint) noexcept
+{
+    return (storage == DXGI_FORMAT_R32_TYPELESS || storage == DXGI_FORMAT_R32_UINT) &&
+           formatHint == FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP;
 }
 
 // ---------------------------------------------------------------------------
@@ -1689,15 +1678,13 @@ private:
     ComPtr<ID3D12Resource> finalOutput_;
 };
 
-HRESULT PinFallbackRecordingLeaseModule() noexcept
+HRESULT PinFfxRecordingLeaseModule() noexcept
 {
     // A submitted or replayable Scarlett recording can release the binding
     // after the FFX caller destroys its context and unloads the loader DLL.
     static const HRESULT status = []() noexcept {
-        HMODULE pinned = nullptr;
-        return ::GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(&PinFallbackRecordingLeaseModule), &pinned)
+        return pc_compat::PinModuleContainingAddress(
+            reinterpret_cast<const void*>(&PinFfxRecordingLeaseModule))
             ? S_OK : HRESULT_FROM_WIN32(::GetLastError());
     }();
     return status;
@@ -1739,9 +1726,58 @@ HRESULT GetFallbackNativeResourceIdentity(ID3D12Resource* resource, uint64_t& id
     return resource->SetPrivateData(tag.guid, sizeof(identity), &identity);
 }
 
-struct ShimUpscaleContext {
+struct ShimUpscaleContext final : IUnknown {
     static constexpr uint64_t kMagic = 0x58424F5846465833ull; // "XBOXFFX3"
 
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override { return ReleaseContext(); }
+
+    ULONG ReleaseContext(ffxReturnCode_t* immediateStatus = nullptr,
+                         const ffxAllocationCallbacks* immediateCallbacks = nullptr) noexcept
+    {
+        const ULONG remaining = refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (remaining == 0u) {
+            if (pcContext) {
+                const auto* callbacks = createdWithMemCb
+                    ? (immediateCallbacks ? immediateCallbacks : &savedMemCb) : nullptr;
+                const ffxReturnCode_t rc = runtime->ffx.DestroyContext(&pcContext, callbacks);
+                if (immediateStatus) *immediateStatus = rc;
+                if (rc != FFX_API_RETURN_OK) RecordTelemetryError(rc, "destroy_pc_sdk");
+            }
+            delete this;
+        }
+        return remaining;
+    }
+
+    HRESULT RetainForPcDispatch(bool wrapped, IScarlettExternalRecordingLifetime* lifetime,
+                                ID3D12Resource* scratch = nullptr) noexcept
+    {
+        if (!wrapped) return S_OK; // Raw D3D12 callers own submission synchronization.
+        // A native device using guest allocation callbacks cannot be retired on a wrapped
+        // list: callback user data may cease to exist when the public context is destroyed.
+        if (!lifetime || createdWithMemCb || usesGuestMessageCallback) return E_NOINTERFACE;
+        const HRESULT pinHr = PinFfxRecordingLeaseModule();
+        if (FAILED(pinHr)) return pinHr;
+        const HRESULT retainHr = lifetime->RetainExternalRecordingObject(this);
+        if (FAILED(retainHr) || !scratch) return retainHr;
+        return lifetime->RetainExternalRecordingObject(scratch);
+    }
+
+    std::atomic<ULONG> refs{1u};
     uint64_t magic = kMagic;
     const PcFfxRuntime* runtime = nullptr;
     ffxContext pcContext = nullptr;
@@ -1759,6 +1795,7 @@ struct ShimUpscaleContext {
     bool isWarpAdapter = false;
     bool fallbackAllowed = false;
     bool createdWithMemCb = false;
+    bool usesGuestMessageCallback = false;
     bool passProbeEnabled = false;
     std::wstring passProbeLogPath;
     std::atomic<uint64_t> passProbeSeq{0u};
@@ -1768,6 +1805,13 @@ struct ShimUpscaleContext {
     std::mutex mutex;
     ComPtr<ID3D12Resource> uavScratch;
     D3D12_RESOURCE_DESC uavScratchDesc{};
+    struct InputScratch {
+        ComPtr<ID3D12Resource> texture;
+        D3D12_RESOURCE_DESC desc{};
+    };
+    InputScratch depthInput;
+    std::array<InputScratch, 2u> packedColorInputs;
+    PfnBoxPcXsTagUpscalerResourceV1 tagUpscalerResource = nullptr;
     // The SDK requires the translated create chain to stay live until destroy.
     ffxCreateContextDescUpscale pcCreateDesc{};
     ffxCreateBackendDX12Desc pcBackendDesc{};
@@ -1779,19 +1823,20 @@ struct ShimUpscaleContext {
     uint32_t lastDispatchedUpscaleH = 0u;
 
     // Lazy fallback compute pipeline (only created if fallback dispatch is actually invoked)
-    bool fallbackPipelineInitAttempted = false;
-    bool fallbackPipelineReady = false;
-    ComPtr<ID3D12RootSignature> fallbackRootSig;
+    ComPtr<ID3D12RootSignature> computeRootSig;
     ComPtr<ID3D12PipelineState> fallbackPso;
+    ComPtr<ID3D12PipelineState> depthUnpackPso;
+    ComPtr<ID3D12PipelineState> hdrUnpackPso;
     UINT fallbackDescInc = 0u;
     std::vector<std::shared_ptr<FallbackDescriptorPage>> fallbackDescriptorPages;
     std::shared_ptr<FallbackDescriptorPage> nativeFallbackLastPage;
     std::map<std::pair<uint64_t, uint64_t>, ComPtr<FallbackDispatchBinding>> nativeFallbackBindings;
 
-    bool EnsureUavScratchLocked(uint32_t width, uint32_t height, DXGI_FORMAT fmt) noexcept
+    bool EnsureUpscalerTextureLocked(ComPtr<ID3D12Resource>& scratch, D3D12_RESOURCE_DESC& desc,
+                                      uint32_t width, uint32_t height, DXGI_FORMAT fmt,
+                                      D3D12_RESOURCE_STATES initialState) noexcept
     {
-        if (uavScratch && uavScratchDesc.Width == width &&
-            uavScratchDesc.Height == height && uavScratchDesc.Format == fmt) {
+        if (scratch && desc.Width == width && desc.Height == height && desc.Format == fmt) {
             return true;
         }
         if (!nativeDevice || width == 0u || height == 0u || fmt == DXGI_FORMAT_UNKNOWN) {
@@ -1812,30 +1857,26 @@ struct ShimUpscaleContext {
 
         ComPtr<ID3D12Resource> created;
         if (FAILED(nativeDevice->CreateCommittedResource(
-                &heap, D3D12_HEAP_FLAG_NONE, &rd,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                IID_PPV_ARGS(&created)))) {
+                &heap, D3D12_HEAP_FLAG_NONE, &rd, initialState, nullptr, IID_PPV_ARGS(&created)))) {
             return false;
         }
-        uavScratch = std::move(created);
-        uavScratchDesc = rd;
+        if (tagUpscalerResource) {
+            const HRESULT tagHr = tagUpscalerResource(nativeDevice.Get(), created.Get());
+            if (FAILED(tagHr)) {
+                TracePrintf("[pc_compat][ffx_xbox] scratch accounting failed hr=0x%08X.\n",
+                            static_cast<unsigned>(tagHr));
+            }
+        }
+        scratch = std::move(created);
+        desc = rd;
         return true;
     }
 
-    bool EnsureFallbackPipelineLocked() noexcept
+    bool EnsureComputeRootLocked() noexcept
     {
-        if (fallbackPipelineInitAttempted) {
-            return fallbackPipelineReady;
-        }
-        fallbackPipelineInitAttempted = true;
-        if (!nativeDevice) {
-            return false;
-        }
+        if (computeRootSig) return true;
         const auto& procs = GetSystemD3DProcs();
-        const auto& shader = GetFallbackUpscaleShader();
-        if (FAILED(procs.status) || !procs.serializeRootSig || FAILED(shader.status) || shader.bytecode.empty()) {
-            return false;
-        }
+        if (!nativeDevice || FAILED(procs.status) || !procs.serializeRootSig) return false;
 
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -1882,33 +1923,34 @@ struct ShimUpscaleContext {
         }
         if (FAILED(nativeDevice->CreateRootSignature(
                 0u, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
-                IID_PPV_ARGS(&fallbackRootSig)))) {
-            return false;
-        }
-
-        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
-        psoDesc.pRootSignature = fallbackRootSig.Get();
-        psoDesc.CS.pShaderBytecode = shader.bytecode.data();
-        psoDesc.CS.BytecodeLength = shader.bytecode.size();
-        if (FAILED(nativeDevice->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&fallbackPso)))) {
+                IID_PPV_ARGS(&computeRootSig)))) {
             return false;
         }
 
         fallbackDescInc = nativeDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        fallbackPipelineReady = true;
         return true;
     }
 
-    HRESULT AcquireFallbackBindingLocked(
-        IScarlettExternalRecordingLifetime* recordingLifetime,
-        ID3D12Resource* srcColor, const D3D12_RESOURCE_DESC& srcDesc,
-        ID3D12Resource* dstUavTarget, const D3D12_RESOURCE_DESC& dstDesc,
+    bool EnsureComputePipelineLocked(ComPtr<ID3D12PipelineState>& pso, ID3DBlob* shader) noexcept
+    {
+        if (pso) return true;
+        if (!shader || !EnsureComputeRootLocked()) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = computeRootSig.Get();
+        desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+        return SUCCEEDED(nativeDevice->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
+    }
+
+    HRESULT AcquireComputeBindingLocked(
+        IScarlettExternalRecordingLifetime* recordingLifetime, ID3D12PipelineState* pso,
+        ID3D12Resource* srcColor, DXGI_FORMAT srvFormat,
+        ID3D12Resource* dstUavTarget, DXGI_FORMAT uavFormat,
         ID3D12Resource* finalOutput,
         ComPtr<FallbackDispatchBinding>& out) noexcept
     try {
         std::pair<uint64_t, uint64_t> nativeKey{};
         if (recordingLifetime) {
-            const HRESULT hr = PinFallbackRecordingLeaseModule();
+            const HRESULT hr = PinFfxRecordingLeaseModule();
             if (FAILED(hr)) return hr;
         } else {
             HRESULT hr = GetFallbackNativeResourceIdentity(srcColor, nativeKey.first);
@@ -1962,8 +2004,8 @@ struct ShimUpscaleContext {
         // resource if present. Its application-owned textures stay unretained.
         binding.Attach(new (std::nothrow) FallbackDispatchBinding(
             page, pair,
-            recordingLifetime ? fallbackRootSig.Get() : nullptr,
-            recordingLifetime ? fallbackPso.Get() : nullptr,
+            recordingLifetime ? computeRootSig.Get() : nullptr,
+            recordingLifetime ? pso : nullptr,
             recordingLifetime ? srcColor : nullptr,
             recordingLifetime || dstUavTarget != finalOutput ? dstUavTarget : nullptr,
             recordingLifetime ? finalOutput : nullptr));
@@ -1981,14 +2023,14 @@ struct ShimUpscaleContext {
         const D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = binding->CpuStart(fallbackDescInc);
         const D3D12_CPU_DESCRIPTOR_HANDLE uavCpu{srvCpu.ptr + fallbackDescInc};
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-        srvDesc.Format = ResolveSrvCompatibleFormat(srcDesc.Format);
+        srvDesc.Format = srvFormat;
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvDesc.Texture2D.MipLevels = 1u;
         nativeDevice->CreateShaderResourceView(srcColor, &srvDesc, srvCpu);
 
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-        uavDesc.Format = ResolveUavCompatibleFormat(dstDesc.Format);
+        uavDesc.Format = uavFormat;
         uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         uavDesc.Texture2D.MipSlice = 0u;
         nativeDevice->CreateUnorderedAccessView(dstUavTarget, nullptr, &uavDesc, uavCpu);
@@ -2004,7 +2046,7 @@ struct ShimUpscaleContext {
         ID3D12GraphicsCommandList* cmdList,
         IScarlettExternalRecordingLifetime* recordingLifetime,
         ID3D12Resource* srcColor,
-        const D3D12_RESOURCE_DESC& srcDesc,
+        const D3D12_RESOURCE_DESC& srcDesc, DXGI_FORMAT srcViewFormat,
         D3D12_RESOURCE_STATES srcRestingState,
         ID3D12Resource* dstUavTarget,
         const D3D12_RESOURCE_DESC& dstDesc,
@@ -2018,13 +2060,16 @@ struct ShimUpscaleContext {
         float sharpness,
         bool emitTrailingUavBarrier) noexcept
     {
-        if (!cmdList || !srcColor || !dstUavTarget || !EnsureFallbackPipelineLocked()) {
+        static const auto shader = CompileFfxComputeShader(
+            kFallbackUpscaleHlsl, sizeof(kFallbackUpscaleHlsl) - 1u, "ffx_xbox_fallback.hlsl");
+        if (!cmdList || !srcColor || !dstUavTarget || !EnsureComputePipelineLocked(fallbackPso, shader.Get())) {
             return E_NOTIMPL;
         }
 
         ComPtr<FallbackDispatchBinding> binding;
-        const HRESULT bindingHr = AcquireFallbackBindingLocked(
-            recordingLifetime, srcColor, srcDesc, dstUavTarget, dstDesc, finalOutput, binding);
+        const HRESULT bindingHr = AcquireComputeBindingLocked(
+            recordingLifetime, fallbackPso.Get(), srcColor, srcViewFormat,
+            dstUavTarget, ResolveUavCompatibleFormat(dstDesc.Format), finalOutput, binding);
         if (FAILED(bindingHr)) return bindingHr;
 
         std::array<D3D12_RESOURCE_BARRIER, 2> enterBarriers{};
@@ -2065,7 +2110,7 @@ struct ShimUpscaleContext {
 
         ID3D12DescriptorHeap* heaps[] = {binding->Heap()};
         cmdList->SetDescriptorHeaps(1u, heaps);
-        cmdList->SetComputeRootSignature(fallbackRootSig.Get());
+        cmdList->SetComputeRootSignature(computeRootSig.Get());
         cmdList->SetPipelineState(fallbackPso.Get());
         cmdList->SetComputeRoot32BitConstants(0u, 8u, consts, 0u);
         cmdList->SetComputeRootDescriptorTable(1u, binding->GpuStart(fallbackDescInc));
@@ -2085,6 +2130,72 @@ struct ShimUpscaleContext {
             cmdList->ResourceBarrier(enterCount, enterBarriers.data());
         }
         return S_OK;
+    }
+
+    HRESULT UnpackInputLocked(ID3D12GraphicsCommandList* cmdList,
+                              IScarlettExternalRecordingLifetime* recordingLifetime,
+                              pc_compat::IScarlettExternalPassResourceScope* resourceScope,
+                              ID3D12Resource* source, const D3D12_RESOURCE_DESC& desc,
+                              D3D12_RESOURCE_STATES sourceState, bool packedHdr,
+                              InputScratch& scratch) noexcept
+    {
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1u ||
+            (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+            return E_INVALIDARG;
+        }
+        auto& pso = packedHdr ? hdrUnpackPso : depthUnpackPso;
+        if (!EnsureComputePipelineLocked(pso, GetInputUnpackShader(packedHdr))) return E_NOTIMPL;
+
+        const auto width = static_cast<UINT>(desc.Width);
+        const auto height = desc.Height;
+        constexpr auto readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const auto outputFormat = packedHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R32_FLOAT;
+        if (!EnsureUpscalerTextureLocked(scratch.texture, scratch.desc, width, height, outputFormat, readState)) {
+            return E_OUTOFMEMORY;
+        }
+
+        ComPtr<FallbackDispatchBinding> binding;
+        // Sample D24 as normalized depth and unpack RGB9E5 numerically using its R32_UINT view.
+        // Neither source can be handed to the SDK using only its native DXGI description.
+        const auto inputFormat = packedHdr ? DXGI_FORMAT_R32_UINT : ResolveSrvCompatibleFormat(desc.Format);
+        HRESULT hr = AcquireComputeBindingLocked(
+            recordingLifetime, pso.Get(), source, inputFormat,
+            scratch.texture.Get(), outputFormat, nullptr, binding);
+        if (FAILED(hr)) return hr;
+
+        const pc_compat::ExternalPassResourceBinding sourceBinding{
+            source, 0u, readState, sourceState, FALSE,
+        };
+        if (resourceScope) {
+            hr = resourceScope->BeginExternalPassResources(1u, &sourceBinding);
+            if (FAILED(hr)) return hr;
+        }
+
+        std::array<D3D12_RESOURCE_BARRIER, 2u> barriers{};
+        UINT count = 1u;
+        barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barriers[0].Transition = {scratch.texture.Get(), 0u, readState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        if (!resourceScope && !IsD3D12StateComputeReadable(sourceState)) {
+            barriers[count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barriers[count++].Transition = {source, 0u, sourceState, readState};
+        }
+        cmdList->ResourceBarrier(count, barriers.data());
+
+        ID3D12DescriptorHeap* heaps[] = {binding->Heap()};
+        const UINT constants[] = {width, height};
+        cmdList->SetDescriptorHeaps(1u, heaps);
+        cmdList->SetComputeRootSignature(computeRootSig.Get());
+        cmdList->SetPipelineState(pso.Get());
+        cmdList->SetComputeRoot32BitConstants(0u, _countof(constants), constants, 0u);
+        cmdList->SetComputeRootDescriptorTable(1u, binding->GpuStart(fallbackDescInc));
+        cmdList->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+
+        // The UAV-to-SRV transition makes the unpack visible to the SDK dispatch.
+        for (UINT i = 0; i != count; ++i) {
+            std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+        }
+        cmdList->ResourceBarrier(count, barriers.data());
+        return resourceScope ? resourceScope->EndExternalPassResources() : S_OK;
     }
 };
 
@@ -2245,6 +2356,16 @@ ffxReturnCode_t ShimFfxCreateContext(
 
     wrapper->runtime = GetPcFfxRuntime();
     wrapper->nativeDevice = nativeDevice;
+    // The accounting object belongs to d3d12_xs, not this DLL's copy of its headers.
+    if (wasWrappedDevice) {
+        if (const HMODULE d3d12Xs = ::GetModuleHandleW(L"d3d12_xs.dll")) {
+            const auto tag = reinterpret_cast<PfnBoxPcXsTagUpscalerResourceV1>(
+                ::GetProcAddress(d3d12Xs, "BoxPcXsTagUpscalerResourceV1"));
+            if (tag && pc_compat::PinModuleContainingAddress(reinterpret_cast<const void*>(tag))) {
+                wrapper->tagUpscalerResource = tag;
+            }
+        }
+    }
     wrapper->maxRenderWidth = srcUpscale->maxRenderSize.width;
     wrapper->maxRenderHeight = srcUpscale->maxRenderSize.height;
     wrapper->maxUpscaleWidth = srcUpscale->maxUpscaleSize.width;
@@ -2263,11 +2384,10 @@ ffxReturnCode_t ShimFfxCreateContext(
     g_telemetry.lastRawCreateFlags.store(srcUpscale->flags, std::memory_order_relaxed);
     g_telemetry.lastCreateFlags.store(wrapper->createFlags, std::memory_order_relaxed);
     InitializeFsrControlConfig();
-    SyncPcCompatUpscalerModeEnv(GetFsrRuntimeConfigSnapshot().mode, false);
     RecordBootRenderResolutionBounds(
         wrapper->maxRenderWidth, wrapper->maxRenderHeight,
         wrapper->maxUpscaleWidth, wrapper->maxUpscaleHeight);
-    if (memCb) {
+    if (memCb && !wasWrappedDevice) {
         wrapper->createdWithMemCb = true;
         wrapper->savedMemCb = *memCb;
     }
@@ -2310,8 +2430,11 @@ ffxReturnCode_t ShimFfxCreateContext(
         pcUpscale.maxUpscaleSize = srcUpscale->maxUpscaleSize;
         pcUpscale.maxRenderSize.width = wrapper->pcMaxRenderWidth;
         pcUpscale.maxRenderSize.height = wrapper->pcMaxRenderHeight;
-        // Always hook the lightweight message callback when caller omits one so SDK warnings/errors are counted.
-        pcUpscale.fpMessage = srcUpscale->fpMessage ? srcUpscale->fpMessage : &ShimFfxMessageCallback;
+        // Wrapped SDK state can outlive the public guest handle and its callbacks.
+        // Keep the SDK allocator and diagnostics PC-owned when using the wrapped device.
+        wrapper->usesGuestMessageCallback = !wasWrappedDevice && srcUpscale->fpMessage;
+        pcUpscale.fpMessage = wrapper->usesGuestMessageCallback
+            ? srcUpscale->fpMessage : &ShimFfxMessageCallback;
 
         ffxContext pcCtx = nullptr;
         const ffxReturnCode_t rc = wrapper->runtime->ffx.CreateContext(
@@ -2409,19 +2532,12 @@ ffxReturnCode_t ShimFfxDestroyContext(
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
 
-    ffxReturnCode_t rc = FFX_API_RETURN_OK;
-    if (ctx->pcContext != nullptr && ctx->runtime && ctx->runtime->IsReady()) {
-        const ffxAllocationCallbacks* destroyMemCb =
-            memCb ? memCb : (ctx->createdWithMemCb ? &ctx->savedMemCb : nullptr);
-        rc = ctx->runtime->ffx.DestroyContext(&ctx->pcContext, destroyMemCb);
-        if (rc != FFX_API_RETURN_OK) {
-            RecordTelemetryError(rc, "destroy_pc_sdk");
-        }
-    }
-
     ctx->magic = 0ull;
-    delete ctx;
     *context = nullptr;
+    // Wrapped recordings (including a replayable closed list) now own all outstanding
+    // references. A synchronous last release reports errors to the caller as before.
+    ffxReturnCode_t rc = FFX_API_RETURN_OK;
+    ctx->ReleaseContext(&rc, memCb);
     g_telemetry.destroyOk.fetch_add(1u, std::memory_order_relaxed);
     MaybeFlushTelemetryFile(true);
     return rc;
@@ -2443,9 +2559,6 @@ ffxReturnCode_t ShimFfxConfigureImpl(
         const auto* ctrl = reinterpret_cast<const FfxConfigureDescPcCompatControl*>(desc);
         if (!ApplyControlUpdate(*ctrl)) {
             return FFX_API_RETURN_ERROR_PARAMETER;
-        }
-        if ((ctrl->updateMask & kFsrControlUpdateMode) != 0u) {
-            SyncPcCompatUpscalerModeEnv(GetFsrRuntimeConfigSnapshot().mode, true);
         }
         MaybeFlushTelemetryFile(true);
         return FFX_API_RETURN_OK;
@@ -2862,9 +2975,11 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
 
     ComPtr<pc_compat::IScarlettExternalPassNotifier> notifier;
     ComPtr<pc_compat::IScarlettExternalPassResourceScope> resourceScope;
+    ComPtr<IScarlettExternalRecordingLifetime> recordingLifetime;
     if (wrappedCmd) {
         pc_compat::QueryScarlettExternalPassNotifier(src->commandList, notifier);
         pc_compat::QueryScarlettExternalPassResourceScope(src->commandList, resourceScope);
+        pc_compat::QueryScarlettExternalRecordingLifetime(src->commandList, recordingLifetime);
     }
     pc_compat::ScopedExternalNativeComputePass passScope(notifier.Get());
     const bool forceCommon = (notifier && notifier->UsesCommonRestingResourceState() != FALSE);
@@ -2895,6 +3010,12 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
         ? FFX_API_RESOURCE_STATE_COMMON
         : (src->outReactive.state ? src->outReactive.state : FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
 
+    const auto opaqueDesc = nativeOpaque->GetDesc();
+    const auto preDesc = nativePre->GetDesc();
+    const auto outDesc = nativeOut->GetDesc();
+    const bool unpackOpaque = NeedsPackedHdrUnpack(opaqueDesc.Format, src->colorOpaqueOnly.description.format);
+    const bool unpackPre = NeedsPackedHdrUnpack(preDesc.Format, src->colorPreUpscale.description.format);
+
     ffxReturnCode_t rc = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
     const char* failStage = "reactive_pc_sdk";
     uint32_t effOpaqueState = opaqueState;
@@ -2903,18 +3024,43 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
     const uint64_t probeStartTicks = ctx->passProbeEnabled ? QueryQpcNow() : 0ull;
     {
         std::lock_guard<std::mutex> ctxLock(ctx->mutex);
+        if (FAILED(ctx->RetainForPcDispatch(wrappedCmd, recordingLifetime.Get()))) {
+            g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
+            RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "reactive_context_lease");
+            FlushAfterDispatch(true);
+            return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+        }
+        auto& opaqueScratch = ctx->packedColorInputs[0];
+        const bool shareScratch = unpackOpaque && nativeOpaque.Get() == nativePre.Get();
+        auto& preScratch = ctx->packedColorInputs[unpackOpaque && !shareScratch ? 1u : 0u];
+        if ((unpackOpaque && FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime.Get(),
+                 resourceScope.Get(), nativeOpaque.Get(), opaqueDesc, FfxStateToD3D12State(opaqueState),
+                 true, opaqueScratch))) ||
+            (unpackPre && !shareScratch && FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime.Get(),
+                 resourceScope.Get(), nativePre.Get(), preDesc, FfxStateToD3D12State(preState),
+                 true, preScratch)))) {
+            g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
+            RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "reactive_packed_hdr_unpack");
+            FlushAfterDispatch(true);
+            return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+        }
         std::array<pc_compat::ExternalPassResourceBinding, 3u> hostBindings{};
-        hostBindings[0] = {
-            nativeOpaque.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            FfxStateToD3D12State(opaqueState), FALSE,
-        };
-        hostBindings[1] = {
-            nativePre.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            FfxStateToD3D12State(preState), FALSE,
-        };
-        hostBindings[2] = {
+        UINT hostBindCount = 0u;
+        if (!unpackOpaque) {
+            hostBindings[hostBindCount++] = {
+                nativeOpaque.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                FfxStateToD3D12State(opaqueState), FALSE,
+            };
+        }
+        if (!unpackPre) {
+            hostBindings[hostBindCount++] = {
+                nativePre.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                FfxStateToD3D12State(preState), FALSE,
+            };
+        }
+        hostBindings[hostBindCount++] = {
             nativeOut.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             FfxStateToD3D12State(outState), TRUE,
@@ -2923,7 +3069,7 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
         bool scopeBeginFailed = false;
         if (resourceScope) {
             const HRESULT beginHr = resourceScope->BeginExternalPassResources(
-                static_cast<UINT>(hostBindings.size()), hostBindings.data());
+                hostBindCount, hostBindings.data());
             if (SUCCEEDED(beginHr)) {
                 usingHostScope = true;
             } else {
@@ -2942,20 +3088,26 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
                 effPreState = FFX_API_RESOURCE_STATE_COMPUTE_READ;
                 effOutState = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
             } else {
-                effOpaqueState = stateGuard.PrepareInput(nativeOpaque.Get(), opaqueState);
-                effPreState = stateGuard.PrepareInput(nativePre.Get(), preState);
+                effOpaqueState = unpackOpaque ? FFX_API_RESOURCE_STATE_COMPUTE_READ
+                    : stateGuard.PrepareInput(nativeOpaque.Get(), opaqueState);
+                effPreState = unpackPre ? FFX_API_RESOURCE_STATE_COMPUTE_READ
+                    : stateGuard.PrepareInput(nativePre.Get(), preState);
                 effOutState = stateGuard.PrepareUavOutput(nativeOut.Get(), outState, true);
             }
 
             ffxDispatchDescUpscaleGenerateReactiveMask pcDesc = *src;
             pcDesc.header.pNext = nullptr;
             pcDesc.commandList = nativeCmdList.Get();
-            pcDesc.colorOpaqueOnly = BuildRefreshedFfxResource(
-                nativeOpaque.Get(), effOpaqueState, false, false, src->colorOpaqueOnly.description.format);
-            pcDesc.colorPreUpscale = BuildRefreshedFfxResource(
-                nativePre.Get(), effPreState, false, false, src->colorPreUpscale.description.format);
-            pcDesc.outReactive = BuildRefreshedFfxResource(
-                nativeOut.Get(), effOutState, false, true, src->outReactive.description.format);
+            pcDesc.colorOpaqueOnly = BuildRefreshedFfxResourceFromDesc(
+                unpackOpaque ? opaqueScratch.texture.Get() : nativeOpaque.Get(),
+                unpackOpaque ? opaqueScratch.desc : opaqueDesc, effOpaqueState,
+                false, false, src->colorOpaqueOnly.description.format);
+            pcDesc.colorPreUpscale = BuildRefreshedFfxResourceFromDesc(
+                unpackPre ? preScratch.texture.Get() : nativePre.Get(),
+                unpackPre ? preScratch.desc : preDesc, effPreState,
+                false, false, src->colorPreUpscale.description.format);
+            pcDesc.outReactive = BuildRefreshedFfxResourceFromDesc(
+                nativeOut.Get(), outDesc, effOutState, false, true, src->outReactive.description.format);
 
             if (!usingHostScope) {
                 stateGuard.Enter(nativeCmdList.Get());
@@ -3004,6 +3156,9 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
     }
     if (rc == FFX_API_RETURN_OK) {
         g_telemetry.dispatchReactiveOk.fetch_add(1u, std::memory_order_relaxed);
+        if (notifier && nativeOut) {
+            notifier->OnExternalUpscaleOutput(nativePre.Get(), nativeOut.Get(), outDesc.Format, 0u, 0u, nullptr);
+        }
     } else {
         g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
         RecordTelemetryError(rc, failStage);
@@ -3055,9 +3210,11 @@ ffxReturnCode_t ShimFfxDispatch(
 
     ComPtr<pc_compat::IScarlettExternalPassNotifier> notifier;
     ComPtr<pc_compat::IScarlettExternalPassResourceScope> resourceScope;
+    ComPtr<IScarlettExternalRecordingLifetime> recordingLifetime;
     if (wrappedCmd) {
         pc_compat::QueryScarlettExternalPassNotifier(src->commandList, notifier);
         pc_compat::QueryScarlettExternalPassResourceScope(src->commandList, resourceScope);
+        pc_compat::QueryScarlettExternalRecordingLifetime(src->commandList, recordingLifetime);
     }
     pc_compat::ScopedExternalNativeComputePass passScope(notifier.Get());
     const bool forceCommon = (notifier && notifier->UsesCommonRestingResourceState() != FALSE);
@@ -3193,7 +3350,6 @@ ffxReturnCode_t ShimFfxDispatch(
     bool bypassUsed = false;
     ffxReturnCode_t dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
     const char* dispatchFailStage = "dispatch_fallback";
-    ComPtr<ID3D12Resource> scratchKeepAlive;
     const uint64_t probeStartTicks = ctx->passProbeEnabled ? QueryQpcNow() : 0ull;
     uint32_t probeEffColorState = colorFfxState;
     uint32_t probeEffDepthState = depthFfxState;
@@ -3210,16 +3366,34 @@ ffxReturnCode_t ShimFfxDispatch(
     float probeMvScaleY = src->motionVectorScale.y;
     {
         std::lock_guard<std::mutex> ctxLock(ctx->mutex);
+        const bool unpackColor = NeedsPackedHdrUnpack(colorDesc.Format, src->color.description.format);
+        ID3D12Resource* dispatchColor = nativeColor.Get();
+        const D3D12_RESOURCE_DESC* colorDispatchDesc = &colorDesc;
+        if (unpackColor) {
+            auto& converted = ctx->packedColorInputs[0];
+            if ((wrappedCmd && !recordingLifetime) ||
+                FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime.Get(),
+                    resourceScope.Get(), nativeColor.Get(), colorDesc, FfxStateToD3D12State(colorFfxState),
+                    true, converted))) {
+                g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
+                RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "dispatch_packed_hdr_unpack");
+                FlushAfterDispatch(true);
+                return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+            }
+            dispatchColor = converted.texture.Get();
+            colorDispatchDesc = &converted.desc;
+        }
+        const D3D12_RESOURCE_STATES dispatchColorState = unpackColor
+            ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : FfxStateToD3D12State(colorFfxState);
 
         ID3D12Resource* uavTarget = nativeOutput.Get();
         const D3D12_RESOURCE_DESC* uavTargetDesc = &outputDesc;
         uint32_t uavTargetFfxState = outputFfxState;
         if (!outputSupportsUav) {
             const DXGI_FORMAT scratchFmt = ResolveUavCompatibleFormat(outputDesc.Format);
-            if (!ctx->EnsureUavScratchLocked(
-                    static_cast<uint32_t>(outputDesc.Width),
-                    outputDesc.Height,
-                    scratchFmt)) {
+            if (!ctx->EnsureUpscalerTextureLocked(ctx->uavScratch, ctx->uavScratchDesc,
+                    static_cast<uint32_t>(outputDesc.Width), outputDesc.Height, scratchFmt,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) {
                 g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
                 RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "dispatch_scratch");
                 FlushAfterDispatch(true);
@@ -3227,7 +3401,6 @@ ffxReturnCode_t ShimFfxDispatch(
             }
             uavTarget = ctx->uavScratch.Get();
             uavTargetDesc = &ctx->uavScratchDesc;
-            scratchKeepAlive = ctx->uavScratch;
             uavTargetFfxState = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
             usingScratchOutput = true;
         }
@@ -3337,8 +3510,15 @@ ffxReturnCode_t ShimFfxDispatch(
                         };
                     }
                 };
-                addHostBinding(nativeColor.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, colorFfxState, false);
-                addHostBinding(nativeDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthFfxState, false);
+                const DXGI_FORMAT depthFormat = SanitizeScarlettDxgiFormat(depthDesc.Format);
+                const bool unpackDepth = depthFormat == DXGI_FORMAT_R24G8_TYPELESS ||
+                    depthFormat == DXGI_FORMAT_D24_UNORM_S8_UINT || depthFormat == DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+                if (!unpackColor) {
+                    addHostBinding(dispatchColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, colorFfxState, false);
+                }
+                if (!unpackDepth) {
+                    addHostBinding(nativeDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthFfxState, false);
+                }
                 addHostBinding(nativeMv.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvFfxState, false);
                 addHostBinding(nativeExposure.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, exposureFfxState, false);
                 addHostBinding(nativeReactive.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, reactiveFfxState, false);
@@ -3347,6 +3527,22 @@ ffxReturnCode_t ShimFfxDispatch(
                     addHostBinding(uavTarget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uavTargetFfxState, true);
                 }
                 bool usingHostScope = false;
+                const HRESULT retainHr = ctx->RetainForPcDispatch(
+                    wrappedCmd, recordingLifetime.Get(), usingScratchOutput ? uavTarget : nullptr);
+                if (FAILED(retainHr)) {
+                    g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
+                    RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "dispatch_pc_sdk_context_lease");
+                    FlushAfterDispatch(true);
+                    return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                }
+                if (unpackDepth && FAILED(ctx->UnpackInputLocked(nativeCmdList.Get(), recordingLifetime.Get(),
+                        resourceScope.Get(), nativeDepth.Get(), depthDesc, FfxStateToD3D12State(depthFfxState),
+                        false, ctx->depthInput))) {
+                    g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
+                    RecordTelemetryError(FFX_API_RETURN_ERROR_RUNTIME_ERROR, "dispatch_pc_sdk_depth_unpack");
+                    FlushAfterDispatch(true);
+                    return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+                }
                 if (resourceScope) {
                     const HRESULT beginHr = resourceScope->BeginExternalPassResources(hostBindCount, hostBindings.data());
                     if (SUCCEEDED(beginHr)) {
@@ -3362,10 +3558,10 @@ ffxReturnCode_t ShimFfxDispatch(
 
                 if (!scopeStateFailed) {
                 ScopedFfxResourceStates stateGuard;
-                const uint32_t effColorState = usingHostScope
+                const uint32_t effColorState = usingHostScope || unpackColor
                     ? FFX_API_RESOURCE_STATE_COMPUTE_READ
-                    : stateGuard.PrepareInput(nativeColor.Get(), colorFfxState);
-                const uint32_t effDepthState = usingHostScope
+                    : stateGuard.PrepareInput(dispatchColor, colorFfxState);
+                const uint32_t effDepthState = usingHostScope || unpackDepth
                     ? FFX_API_RESOURCE_STATE_COMPUTE_READ
                     : stateGuard.PrepareInput(nativeDepth.Get(), depthFfxState);
                 const uint32_t effMvState = usingHostScope
@@ -3397,9 +3593,11 @@ ffxReturnCode_t ShimFfxDispatch(
                 pcDispatch.commandList = nativeCmdList.Get();
 
                 pcDispatch.color = BuildRefreshedFfxResourceFromDesc(
-                    nativeColor.Get(), colorDesc, effColorState, false, false, src->color.description.format);
+                    dispatchColor, *colorDispatchDesc, effColorState, false, false, src->color.description.format);
                 pcDispatch.depth = BuildRefreshedFfxResourceFromDesc(
-                    nativeDepth.Get(), depthDesc, effDepthState, true, false, src->depth.description.format);
+                    unpackDepth ? ctx->depthInput.texture.Get() : nativeDepth.Get(),
+                    unpackDepth ? ctx->depthInput.desc : depthDesc, effDepthState,
+                    true, false, src->depth.description.format);
                 pcDispatch.motionVectors = BuildRefreshedFfxResourceFromDesc(
                     nativeMv.Get(), mvDesc, effMvState, false, false, src->motionVectors.description.format);
                 if (nativeExposure) {
@@ -3595,18 +3793,16 @@ ffxReturnCode_t ShimFfxDispatch(
 
         if (!dispatchSucceeded && !scopeStateFailed && (bypassRequested || fallbackAllowedForDispatch)) {
             // Explicit bypass mode (UpscalerMode=Off/Bypass) or gated fallback (forceFallback / WARP / unsupported GPU)
-            ComPtr<IScarlettExternalRecordingLifetime> recordingLifetime;
-            if (wrappedCmd) {
-                pc_compat::QueryScarlettExternalRecordingLifetime(src->commandList, recordingLifetime);
-            }
-            const D3D12_RESOURCE_STATES colorRest = FfxStateToD3D12State(colorFfxState);
+            const D3D12_RESOURCE_STATES colorRest = dispatchColorState;
             const D3D12_RESOURCE_STATES uavRest = FfxStateToD3D12State(uavTargetFfxState);
             std::array<pc_compat::ExternalPassResourceBinding, 2u> fbBindings{};
             UINT fbBindCount = 0u;
-            fbBindings[fbBindCount++] = {
-                nativeColor.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, colorRest, FALSE,
-            };
+            if (!unpackColor) {
+                fbBindings[fbBindCount++] = {
+                    dispatchColor, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, colorRest, FALSE,
+                };
+            }
             if (!usingScratchOutput) {
                 fbBindings[fbBindCount++] = {
                     uavTarget, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -3639,8 +3835,9 @@ ffxReturnCode_t ShimFfxDispatch(
                 fbHr = ctx->RecordFallbackUpscaleLocked(
                     nativeCmdList.Get(),
                     recordingLifetime.Get(),
-                    nativeColor.Get(),
-                    colorDesc,
+                    dispatchColor,
+                    *colorDispatchDesc,
+                    ResolveSrvCompatibleFormat(colorDispatchDesc->Format),
                     fbColorState,
                     uavTarget,
                     *uavTargetDesc,
@@ -3681,7 +3878,7 @@ ffxReturnCode_t ShimFfxDispatch(
                 dispatchFailStage = "dispatch_fallback_binding";
                 TracePrintf("[pc_compat][ffx_xbox] fallback descriptor binding failed hr=0x%08X.\n",
                             static_cast<unsigned>(fbHr));
-            } else if (!scopeStateFailed && colorDesc.Format == outputDesc.Format) {
+            } else if (!scopeStateFailed && !unpackColor && colorDesc.Format == outputDesc.Format) {
                 // Last-resort safe copy fallback if shader compiler is unavailable
                 const D3D12_RESOURCE_STATES outRest = FfxStateToD3D12State(outputFfxState);
                 std::array<pc_compat::ExternalPassResourceBinding, 2u> copyBindings{
@@ -3756,7 +3953,6 @@ ffxReturnCode_t ShimFfxDispatch(
                     }
                     if (!scopeStateFailed) {
                         usingScratchOutput = false;
-                        scratchKeepAlive.Reset();
                         dispatchSucceeded = true;
                     }
                 }
@@ -3837,7 +4033,7 @@ ffxReturnCode_t ShimFfxDispatch(
                 outputDesc.Format,
                 upscaleW,
                 upscaleH,
-                usingScratchOutput ? scratchKeepAlive.Get() : nullptr);
+                nullptr);
         }
         FlushAfterDispatch(forceFlush);
         return FFX_API_RETURN_OK;
@@ -3880,9 +4076,6 @@ void LogShimTelemetrySummary(const char* reason) noexcept
 void OnProcessAttach() noexcept
 {
     InitializeFsrControlConfig();
-    const bool hooked = TryInstallGameFsrSelectionHook();
-    SyncPcCompatUpscalerModeEnv(GetFsrRuntimeConfigSnapshot().mode, false);
-    g_telemetry.gameHookInstalled.store(hooked ? 1u : 0u, std::memory_order_relaxed);
     g_telemetry.attached.store(1u, std::memory_order_relaxed);
     WriteAttachTelemetryOnce();
 }
@@ -3921,16 +4114,13 @@ ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc)
 
 } // extern "C"
 
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         ::DisableThreadLibraryCalls(instance);
         pc_compat::ffx_xbox::OnProcessAttach();
     } else if (reason == DLL_PROCESS_DETACH) {
         pc_compat::ffx_xbox::LogShimTelemetrySummary("process_detach");
-        if (reserved == nullptr) {
-            pc_compat::ffx_xbox::UninstallGameFsrSelectionHook();
-        }
     }
     return TRUE;
 }

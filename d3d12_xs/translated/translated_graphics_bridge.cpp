@@ -2,14 +2,13 @@
 #include "graphics_warm_record.h"
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
-#include "../../common/compute_warm_manifest.h"
 #include "../../common/win32_file_path.h"
 #include <fstream>
 #include <cstdio>
 
 #include "../scarlett_compute_binding.h"
 #include "../scarlett_descriptor_bridge.h"
-#include "../scarlett_sha256.h"
+#include "../../common/sha256.h"
 #include "../scarlett_sync_diagnostics.h"
 
 #include <chrono>
@@ -1395,102 +1394,12 @@ HRESULT CreateNativeGraphicsPso(
     return hr;
 }
 
-bool CanUseStandaloneRectListGs(
-    const cache::PackCache::PreparedGraphicsTemplate& tmpl) noexcept
-{
-    const auto& ps = tmpl.psDxil;
-    if (ps.empty()) {
-        return true;
-    }
-    if (ps.size() < 32u || std::memcmp(ps.data(), "DXBC", 4u) != 0) {
-        return false;
-    }
-    const uint32_t chunks = cache::detail::ReadU32(ps.data() + 28u);
-    if (chunks > (ps.size() - 32u) / 4u) {
-        return false;
-    }
-    for (size_t i = 0u; i < chunks; ++i) {
-        const size_t offset = cache::detail::ReadU32(ps.data() + 32u + i * 4u);
-        if (offset > ps.size() - 16u ||
-            std::memcmp(ps.data() + offset, "ISG1", 4u) != 0) {
-            continue;
-        }
-        const auto* signature = ps.data() + offset + 8u;
-        const size_t bytes = cache::detail::ReadU32(ps.data() + offset + 4u);
-        if (bytes < 8u || bytes > ps.size() - offset - 8u) {
-            return false;
-        }
-        const size_t elements = cache::detail::ReadU32(signature);
-        const size_t first = cache::detail::ReadU32(signature + 4u);
-        constexpr size_t kIsg1ElementBytes = 32u;
-        if (first > bytes || elements > (bytes - first) / kIsg1ElementBytes) {
-            return false;
-        }
-        for (size_t element = 0u; element < elements; ++element) {
-            const auto* param = signature + first + element * kIsg1ElementBytes;
-            if (cache::detail::ReadU32(param + 12u) == D3D_NAME_PRIMITIVE_ID) {
-                return false;
-            }
-        }
-
-        RectListSignature vsSignature{};
-        if (!ParseVsOutputSignatureFromDxil(tmpl.primaryDxil, vsSignature)) {
-            return false;
-        }
-        const uint64_t standaloneHash = vsSignature.canonicalHash;
-        AnnotateFlatElementsFromPsDxil(ps, vsSignature);
-        return vsSignature.canonicalHash == standaloneHash;
-    }
-    return false;
-}
-
-std::shared_ptr<const RectListGsBlob> LoadPackedRectListGs(
-    const cache::PackCache& pack,
-    const cache::PackIndexEntry& vs,
-    const cache::PackIndexEntry* ps,
-    const cache::PackCache::PreparedGraphicsTemplate& tmpl)
-{
-    // PCSH stage 2 contains synthesized geometry shaders. A paired record can
-    // include the PS primitive ID input, which the standalone VS record lacks.
-    constexpr auto geometryStage = static_cast<cache::Stage>(2u);
-    constexpr char pairDomain[] = "PCSH-RECT-PAIR-1";
-    constexpr size_t domainBytes = sizeof(pairDomain) - 1u;
-    std::array<uint8_t, domainBytes + 64u> pairBytes{};
-    std::memcpy(pairBytes.data(), pairDomain, domainBytes);
-    std::memcpy(pairBytes.data() + domainBytes, vs.sourceSha256.data(), vs.sourceSha256.size());
-    if (ps) {
-        std::memcpy(pairBytes.data() + domainBytes + vs.sourceSha256.size(),
-                    ps->sourceSha256.data(), ps->sourceSha256.size());
-    }
-    const auto pairKey = ComputeSha256Array(pairBytes.data(), pairBytes.size());
-    const auto* entry = pack.FindIndexEntry(geometryStage, pairKey);
-    if (!entry && CanUseStandaloneRectListGs(tmpl)) {
-        entry = pack.FindIndexEntry(geometryStage, vs.sourceSha256);
-    }
-    cache::TranslatedShaderRecord record{};
-    if (!entry || !pack.LoadRecordFromEntry(*entry, record) ||
-        record.sourceSha256 != entry->sourceSha256 || record.dxil.empty()) {
-        return {};
-    }
-    auto result = std::make_shared<RectListGsBlob>();
-    // Keep pipeline-library keys specific to the selected GS bytecode.
-    result->signatureHash = cache::detail::Fnv1a64Update(
-        14695981039346656037ull, record.dxil.data(), record.dxil.size());
-    result->dxil = std::move(record.dxil);
-    return result;
-}
-
 bool AttachRectListGs(
-    const cache::PackCache& pack,
-    const LazyGraphicsPsoSpec& spec,
     const cache::PackCache::PreparedGraphicsTemplate& tmpl,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
     std::shared_ptr<const RectListGsBlob>& outGsBlob)
 {
-    auto gsBlob = LoadPackedRectListGs(pack, *spec.primaryEntry, spec.psEntry, tmpl);
-    if (!gsBlob) {
-        gsBlob = AcquireGlobalRectListGsCache().GetOrSynthesize(tmpl.primaryDxil, tmpl.psDxil);
-    }
+    auto gsBlob = AcquireGlobalRectListGsCache().GetOrSynthesize(tmpl.primaryDxil, tmpl.psDxil);
     if (!gsBlob || !gsBlob->Valid()) {
         return false;
     }
@@ -2325,7 +2234,7 @@ try
          IsXboxRectListTopologyType(spec->desc.PrimitiveTopologyType));
     if (wantRectList) {
         if (!AttachRectListGs(
-                pack, *spec, *outPrepared.tmpl, outPrepared.desc, outPrepared.rectListGs)) {
+                *outPrepared.tmpl, outPrepared.desc, outPrepared.rectListGs)) {
             return DXGI_ERROR_UNSUPPORTED;
         }
         outPrepared.isRectListVariant = true;
@@ -3095,10 +3004,14 @@ HRESULT ReadGraphicsReplay(const std::filesystem::path& path, const cache::PackC
     if (record.hasPixel) spec.psEntry = pack.FindIndexEntry(cache::Stage::Pixel, record.pixel);
     if (!spec.primaryEntry || (record.hasPixel && !spec.psEntry))
         return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    const uint32_t features = spec.primaryEntry->featureMask |
+        (spec.psEntry ? spec.psEntry->featureMask : 0u);
+    if ((features & cache::kFeatRootIndexedViews) != 0u &&
+        !cache::GraphicsRootIndexedViewsEnabled()) return DXGI_ERROR_UNSUPPORTED;
     return S_OK;
 }
 
-HRESULT BindGraphicsReplay(ID3D12Device* device, GraphicsReplay& target, const cache::PackCache& pack,
+HRESULT BindGraphicsReplay(ID3D12Device* device, GraphicsReplay& target,
     std::shared_ptr<const cache::PackCache::PreparedGraphicsTemplate> tmpl,
     const cache::TranslatedPipelineLibrary* library,
     bool allowCrossPackRebind = false)
@@ -3141,12 +3054,11 @@ HRESULT BindGraphicsReplay(ID3D12Device* device, GraphicsReplay& target, const c
     desc.GS = {};
     uint64_t effectiveGsIdentity = record.gsIdentity;
     if (record.rect) {
-        if (!AttachRectListGs(pack, spec, *target.prepared.tmpl, desc, target.prepared.rectListGs)) {
+        if (!AttachRectListGs(*target.prepared.tmpl, desc, target.prepared.rectListGs)) {
             return DXGI_ERROR_UNSUPPORTED;
         }
-        if (!allowCrossPackRebind && target.prepared.rectListGs->signatureHash != record.gsIdentity) {
-            return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
-        }
+        // Compatibility with .gpr files recorded before GS generation was unified:
+        // retain the captured fixed state, but key any lookup on the newly generated code.
         effectiveGsIdentity = target.prepared.rectListGs->signatureHash;
         target.prepared.isRectListVariant = true;
         target.prepared.rectListGsSignatureHash = effectiveGsIdentity;
@@ -3411,7 +3323,7 @@ try
                         }
                         auto tmpl = store->GetOrPrepareTemplate(device.Get(), pack, target->spec);
                         prepHr = BindGraphicsReplay(
-                            device.Get(), *target, pack, std::move(tmpl),
+                            device.Get(), *target, std::move(tmpl),
                             activeLib ? activeLib : library.get(), allowCrossPackRebind);
                         if (FAILED(prepHr) && IsStaleGraphicsReplayBindHr(prepHr)) {
                             target->staleRecord = true;
@@ -3487,14 +3399,14 @@ HRESULT RunHostGraphicsPrewarm(ID3D12Device* device, const cache::PackCache& pac
 try
 {
     if (!device || !pack.IsLoaded()) return E_INVALIDARG;
-    cache::ScopedDeviceTranslationCacheCleanup cacheCleanup(device);
-
     std::error_code pathError;
     const auto manifestPath = pc_compat::ExtendedWin32FilePath(manifest, pathError);
     if (pathError) return HRESULT_FROM_WIN32(pathError.value());
     std::ifstream input(manifestPath, std::ios::binary);
-    std::vector<pc_compat::compute_warm::TargetIdentity> identities;
-    if (!input || !pc_compat::compute_warm::ParseManifest(input, identities))
+    std::vector<compute_warm::TargetIdentity> identities;
+    const bool persist = cache::pso_internal::WantsHostPrewarmLibrary();
+    if (!input || !compute_warm::ParseManifest(input, identities,
+            persist || library ? compute_warm::kMaxPersistentTargets : compute_warm::kMaxTargets))
         return E_INVALIDARG;
     input.close();
 
@@ -3526,21 +3438,23 @@ try
         L"PC_COMPAT_D3D12_HOST_PREWARM_REKEY", rekeyEnv, static_cast<DWORD>(std::size(rekeyEnv)));
     const bool allowCrossPackRebind = hasSourceGprDir || (rekeyLen == 1u && rekeyEnv[0] == L'1');
 
-    if (!library) {
-        wchar_t usePsolib[8]{};
-        const DWORD useLen = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB", usePsolib, static_cast<DWORD>(std::size(usePsolib)));
-        if (useLen == 1u && usePsolib[0] == L'1' && !baseCacheDir.empty()) {
-            auto opened = std::make_shared<cache::TranslatedPipelineLibrary>(device, baseCacheDir);
-            if (SUCCEEDED(opened->Status())) {
-                library = std::move(opened);
-            }
-        }
+    if (persist && !library) {
+        if (baseCacheDir.empty()) return E_INVALIDARG;
+        library = std::make_shared<cache::TranslatedPipelineLibrary>(device, baseCacheDir);
+        if (FAILED(library->Status())) return library->Status();
+        if (!library->CanPersistToDisk()) return HRESULT_FROM_WIN32(ERROR_BUSY);
     }
     const auto packDirectory = GraphicsWarmDirectoryForPack(baseCacheDir, pack);
-    std::vector<std::shared_ptr<GraphicsReplay>> targets;
-    targets.reserve(identities.size());
+    cache::pso_internal::HostPrewarmReport report(manifestPath, identities.size());
+    if (!report.Ready()) return E_FAIL;
+    auto templateStore = std::make_shared<GraphicsTemplateStore>();
+    ComPtr<ID3D12Device> deviceKeep(device);
+    // Join outstanding submissions before destroying callback state on error.
+    // The controller parallelizes Graphics across independently isolated processes.
+    cache::AsyncPsoCompiler compiler(library, 1u, /*dedicatedHost=*/true);
+
     for (const auto& id : identities) {
+        report.Acquire();
         auto target = std::make_shared<GraphicsReplay>();
         std::error_code ec;
         std::filesystem::path path;
@@ -3553,36 +3467,14 @@ try
         if (path.empty()) {
             path = packDirectory / (id.hex + ".gpr");
         }
-        const HRESULT hr = ReadGraphicsReplay(path, pack, *target);
-        if (FAILED(hr)) return hr;
-        targets.push_back(std::move(target));
-    }
-
-    auto resultPath = manifestPath;
-    resultPath += L".result";
-    std::ofstream result(resultPath, std::ios::binary | std::ios::trunc);
-    if (!result) return E_FAIL;
-    result << "HOST_BEGIN pid=" << GetCurrentProcessId() << " targets=" << targets.size() << '\n' << std::flush;
-    const auto start = std::chrono::steady_clock::now();
-    HRESULT firstFailure = S_OK;
-
-    auto compiler = std::make_shared<cache::AsyncPsoCompiler>(library, 0u);
-    auto templateStore = std::make_shared<GraphicsTemplateStore>();
-    ComPtr<ID3D12Device> deviceKeep(device);
-    std::mutex doneMutex;
-    std::condition_variable doneCv;
-    size_t remaining = targets.size();
-    bool streamOk = true;
-
-    for (size_t i = 0u; i < targets.size(); ++i) {
-        auto target = targets[i];
+        const HRESULT readHr = ReadGraphicsReplay(path, pack, *target);
+        if (FAILED(readHr)) {
+            report.Record(id.hex, readHr, false, false, 0.0);
+            continue;
+        }
         auto elapsedMs = std::make_shared<std::atomic<double>>(0.0);
         std::wstring jobKey(cache::kHostGraphicsPrewarmJobKeyPrefix);
-        jobKey.append(std::to_wstring(i));
-        jobKey.push_back(L'_');
-        for (char c : target->id) {
-            jobKey.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
-        }
+        jobKey.append(id.hex.begin(), id.hex.end());
         cache::PsoBuildPhaseCallbacks phases = MakeGraphicsReplayPhases(
             target,
             deviceKeep,
@@ -3591,11 +3483,10 @@ try
                 cache::TranslatedPipelineLibrary* activeLib) -> HRESULT {
                 auto tmpl = templateStore->GetOrPrepareTemplate(deviceKeep.Get(), pack, target->spec);
                 return BindGraphicsReplay(
-                    deviceKeep.Get(), *target, pack, std::move(tmpl),
+                    deviceKeep.Get(), *target, std::move(tmpl),
                     activeLib ? activeLib : library.get(), allowCrossPackRebind);
             },
-            [target, elapsedMs, &doneMutex, &doneCv, &remaining,
-             &firstFailure, &result, &streamOk, &pack, baseCacheDir, allowCrossPackRebind](
+            [target, elapsedMs, &report, &pack, baseCacheDir, allowCrossPackRebind](
                 HRESULT hr, ComPtr<ID3D12PipelineState> pso,
                 bool loadedFromCache, bool) {
                 if (SUCCEEDED(hr) && pso && allowCrossPackRebind &&
@@ -3608,18 +3499,10 @@ try
                         target->prepared.isRectListVariant,
                         target->prepared.rectListGsSignatureHash);
                 }
-                const std::lock_guard lock(doneMutex);
-                const double ms = elapsedMs->load(std::memory_order_relaxed);
-                if (SUCCEEDED(hr) && pso) {
-                    const char* status = loadedFromCache ? "cached" : "warmed";
-                    result << "RESULT " << target->id << ' ' << status << ' ' << ms << '\n' << std::flush;
-                } else {
-                    if (SUCCEEDED(firstFailure)) firstFailure = FAILED(hr) ? hr : E_FAIL;
-                    result << "RESULT " << target->id << " failed " << ms << '\n' << std::flush;
-                }
-                if (!result) streamOk = false;
-                if (remaining > 0u) --remaining;
-                if (remaining == 0u) doneCv.notify_all();
+                const bool ready = pso != nullptr;
+                pso.Reset();
+                target->prepared = {};
+                report.Record(target->id, hr, ready, loadedFromCache, elapsedMs->load(std::memory_order_relaxed));
             },
             elapsedMs,
             /*emitSyncDiag=*/false,
@@ -3631,36 +3514,11 @@ try
         execOpts.isHeavyOrSlow = false;
         execOpts.waitTimeoutMs = 0u;
         AppendGraphicsShaderKeys(execOpts, &target->spec);
-        const HRESULT subHr = compiler->SubmitPhased(
+        const HRESULT subHr = compiler.SubmitPhased(
             std::move(jobKey), std::move(phases), execOpts);
-        if (FAILED(subHr)) {
-            const std::lock_guard lock(doneMutex);
-            if (SUCCEEDED(firstFailure)) firstFailure = subHr;
-            result << "RESULT " << target->id << " failed 0\n" << std::flush;
-            if (!result) streamOk = false;
-            if (remaining > 0u) --remaining;
-            if (remaining == 0u) doneCv.notify_all();
-        }
+        if (FAILED(subHr)) report.Record(id.hex, subHr, false, false, 0.0);
     }
-    {
-        std::unique_lock lock(doneMutex);
-        doneCv.wait(lock, [&] { return remaining == 0u; });
-    }
-    const HRESULT stopHr = compiler->Shutdown();
-    if (FAILED(stopHr) && SUCCEEDED(firstFailure)) firstFailure = stopHr;
-    if (library) {
-        const HRESULT saveHr = library->SaveIfDirty(true);
-        if (FAILED(saveHr) && SUCCEEDED(firstFailure)) firstFailure = saveHr;
-    }
-    templateStore->Clear();
-    targets.clear();
-    compiler.reset();
-    library.reset();
-    if (!streamOk) return E_FAIL;
-    result << "HOST_END elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - start).count()
-        << " hr=" << static_cast<uint32_t>(firstFailure) << '\n' << std::flush;
-    return result ? firstFailure : E_FAIL;
+    return report.Finish(compiler);
 }
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 catch (...) { return E_FAIL; }

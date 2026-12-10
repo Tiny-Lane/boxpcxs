@@ -1,12 +1,14 @@
 #include "scarlett_hwrt.h"
 
 #include "../core/binding/root_buffer_range.h"
+#include "../core/cmdlist/cmdlist_barriers_state.h"
 #include "../core/cmdlist/cmdlist_core_internal.h"
 #include "../core/d3d12_xs_internal.h"
 #include "../core/uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../memory/scarlett_sparse_buffer_pool.h"
 #include "../memory/scarlett_writable_buffer_use.h"
+#include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_registry.h"
 #include "../memory/scarlett_physical_budget.h"
@@ -24,11 +26,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -103,6 +105,8 @@ using Microsoft::WRL::ComPtr;
 using pc_compat::d3d12_internal::FastSehCopyCurrentProcessMemory;
 using pc_compat::d3d12_internal::ScarlettCommandList;
 using pc_compat::d3d12_internal::ScarlettDevice;
+namespace cmdlist = pc_compat::d3d12_internal::cmdlist_core_detail;
+namespace barrier_state = pc_compat::d3d12_internal::cmdlist_barrier_state;
 
 // Console geometry compression formats used by XboxBvhBuilder inputs.
 constexpr uint32_t kConsoleMeshletIndexFormat = 53u; // DXGI_FORMAT_R16_TYPELESS
@@ -114,10 +118,6 @@ constexpr uint32_t kConsoleQuant24VertexFormat = 16u; // DXGI_FORMAT_R32G32_FLOA
 constexpr uint32_t kMaxFinitePosBits = 0x501502F9u;
 constexpr uint32_t kQuietNanBits = 0x7FC00000u;
 
-// Per-frame build pacing budgets to stay strictly below Windows 2s TDR on streaming bursts.
-constexpr uint32_t kMaxBlasBuildsPerFrame = 256u;
-constexpr uint64_t kMaxBlasInputBytesPerFrame = 64ull * 1024ull * 1024ull;
-constexpr uint32_t kMaxBlasRefitsPerFrame = 2048u;
 constexpr uint32_t kMaxSanitizeDispatchElements = 65535u * 64u;
 
 // Bound the owned snapshot for each public build call before recording any work.
@@ -129,6 +129,7 @@ constexpr uint32_t kMaxPostbuildInfoPerBuild = 16u;
 
 // Lease pool parameters (fence-retired via IsComExclusivelyOwned).
 constexpr uint64_t kMinLeaseBytes = 64ull * 1024ull;
+constexpr size_t kMaxInFlightBufferLeases = kMaxBuildsPerCall;
 constexpr uint64_t kMaxLeaseSpareBytes = 12ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxUploadLeaseSpareBytes = 4ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxTlasLeaseSpareBytes = 12ull * 1024ull * 1024ull;
@@ -184,6 +185,7 @@ class HwRtBackingTelemetryTag final : public IUnknown {
 public:
     static void Attach(ID3D12Device& device, ID3D12Resource& resource, HwRtBackingKind kind) noexcept
     {
+        if (!HwRtMemoryTelemetryEnabled()) return;
         const auto desc = resource.GetDesc();
         const uint64_t bytes = device.GetResourceAllocationInfo(1u, 1u, &desc).SizeInBytes;
         if (bytes == 0ull || bytes == UINT64_MAX) {
@@ -956,29 +958,6 @@ catch (...) {
     return E_FAIL;
 }
 
-uint64_t SaturatingAddBytes(uint64_t total, uint64_t bytes) noexcept
-{
-    return total + (std::min)(bytes, UINT64_MAX - total);
-}
-
-uint64_t EstimateBuildInputBytes(const OwnedBuildRequest& req) noexcept
-{
-    uint64_t total = 0ull;
-    for (const auto& g : req.geometries) {
-        if (g.isTriangles) {
-            const uint64_t idxBytes = (MapConsoleIndexFormat(g.indexFormat) == DXGI_FORMAT_R16_UINT) ? 2ull : 4ull;
-            const uint64_t vStride = (g.vertexFormat == kConsoleQuant24VertexFormat)
-                ? 12ull
-                : (std::max)(g.vertexStride & 0x7FFFull, 12ull);
-            total = SaturatingAddBytes(total, static_cast<uint64_t>(g.indexCount) * idxBytes);
-            total = SaturatingAddBytes(total, static_cast<uint64_t>(g.vertexCount) * vStride);
-        } else {
-            total = SaturatingAddBytes(total, g.aabbBytes);
-        }
-    }
-    return total;
-}
-
 __declspec(noinline) ID3D12Device* UnwrapXboxDeviceRawSeh(void* rawDevice) noexcept
 {
     if (!rawDevice || reinterpret_cast<uintptr_t>(rawDevice) < 0x10000u) {
@@ -1009,48 +988,43 @@ ComPtr<ID3D12Device> UnwrapXboxDeviceSeh(void* rawDevice) noexcept
     return dev;
 }
 
-__declspec(noinline) ID3D12GraphicsCommandList4* UnwrapXboxCmdListRawSeh(
-    void* rawList,
-    ScarlettCommandList*& outScarlett) noexcept
+__declspec(noinline) ScarlettCommandList* FindScarlettCommandListSeh(void* rawList) noexcept
 {
-    outScarlett = nullptr;
     if (!rawList || reinterpret_cast<uintptr_t>(rawList) < 0x10000u) {
         return nullptr;
     }
     __try {
         const void* vt = *static_cast<const void* const*>(rawList);
-        if (pc_compat::d3d12_internal::IsScarlettCommandListVTable(vt)) {
-            auto* sc = static_cast<ScarlettCommandList*>(rawList);
-            if (!sc->desktop || sc->closed) {
-                return nullptr;
-            }
-            ID3D12GraphicsCommandList4* list4 = nullptr;
-            if (SUCCEEDED(sc->desktop->QueryInterface(
-                    __uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&list4))) && list4) {
-                outScarlett = sc;
-                return list4;
-            }
-            return nullptr;
-        }
         // A bare native list has no recording/fence owner for translated AS
         // suballocations or scratch. Do not emit work that cannot be retained.
-        return nullptr;
+        return pc_compat::d3d12_internal::IsScarlettCommandListVTable(vt)
+            ? static_cast<ScarlettCommandList*>(rawList) : nullptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outScarlett = nullptr;
         return nullptr;
     }
 }
 
-bool UnwrapXboxCmdListSeh(
-    void* rawList,
-    ScarlettCommandList*& outScarlett,
-    ComPtr<ID3D12GraphicsCommandList4>& outList4) noexcept
+struct HwRtRecording
 {
-    outScarlett = nullptr;
-    outList4.Reset();
-    outList4.Attach(UnwrapXboxCmdListRawSeh(rawList, outScarlett));
-    return outList4 != nullptr;
-}
+    ComPtr<ID3D12GraphicsCommandList4> native;
+    ComPtr<IScarlettExternalPassNotifier> notifier;
+
+    HRESULT Open(ScarlettCommandList* list) noexcept
+    {
+        if (!list || !list->desktop || list->closed) return E_INVALIDARG;
+        if (FAILED(list->recordingStatus)) return list->recordingStatus;
+        const auto type = cmdlist::GetCachedListType(list);
+        if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+            return E_INVALIDARG;
+        }
+        const HRESULT nativeHr = list->desktop.As(&native);
+        if (FAILED(nativeHr)) return nativeHr;
+        // HWRT's native pointer remains inside the owning DLL and the recording.
+        // Reuse the same entry flush and exit invalidation as external native compute.
+        return ScarlettCommandList::QueryInterface(list, kScarlettExternalPassNotifierIid,
+            reinterpret_cast<void**>(notifier.GetAddressOf()));
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Power-of-2 Fence-Retired LeasePool (via IsComExclusivelyOwned)
@@ -1115,7 +1089,7 @@ public:
         ComPtr<ID3D12Resource> created;
         if (heapType_ == D3D12_HEAP_TYPE_DEFAULT) {
             // P1-M4: Sub-allocate scratch/remap/decode/TLAS DEFAULT buffers from shared
-            // 64 MiB CardBufferHeapPool (RayTracing is ResourceBudgetClass::Required - never refused).
+            // 64 MiB CardBufferHeapPool with RayTracing attribution.
             HRESULT hr = pc_compat::memory::CardBufferHeapPool::Instance().CreatePlacedBuffer(
                 device, outBucket, flags_, initState_,
                 pc_compat::memory::CardBufferBudgetPool::RayTracing, created);
@@ -1169,10 +1143,14 @@ public:
     {
         if (!res) return;
         std::lock_guard<std::mutex> lock(mutex_);
-        SweepCompletedLocked();
         if (pool_core::IsComExclusivelyOwned(res.Get())) {
             InsertReadyLocked(std::move(res), bucket);
-        } else if (inFlight_.size() < 512u) {
+        } else {
+            // A recording can introduce thousands of temporary leases. Sweep on
+            // pressure and regular acquisition/Present instead of scanning all
+            // outstanding recordings for every returned buffer in the batch.
+            if (inFlight_.size() >= kMaxInFlightBufferLeases) SweepCompletedLocked();
+            if (inFlight_.size() >= kMaxInFlightBufferLeases) return;
             try {
                 inFlight_.push_back(Entry{bucket, 0ull, std::move(res)});
             } catch (...) {
@@ -1412,13 +1390,6 @@ struct AsMapBinding {
     TlasTitleBinding tlasTitle;
 };
 
-struct DeferredBlasEntry {
-    OwnedBuildRequest req;
-    bool isRefit = false;
-    uint64_t inputBytes = 0ull;
-    uint64_t aliasConsoleVa = 0ull;
-};
-
 // ---------------------------------------------------------------------------
 // ScarlettHwRtManager (process-wide native DXR 1.1 state)
 // ---------------------------------------------------------------------------
@@ -1540,7 +1511,6 @@ public:
         snap.blasEmptySkipped = blasEmptySkipCount_.load(std::memory_order_relaxed);
         snap.blasFixupRollbacks = blasFixupRollbackCount_.load(std::memory_order_relaxed);
         snap.tlasRemapTableDrops = tlasRemapTableDropCount_.load(std::memory_order_relaxed);
-        snap.deferredBlasPending = deferredBlasPendingCount_.load(std::memory_order_relaxed);
         snap.slabResolved = slabResolvedCount_.load(std::memory_order_relaxed);
         const auto slabStats = asSlabPool_.SnapshotStats();
         snap.asSlabBackingBytes = slabStats.slabBackingBytes;
@@ -1676,17 +1646,18 @@ public:
     {
         if (!xboxCmdList || numDescs == 0u) return;
 
-        ScarlettCommandList* scList = nullptr;
-        ComPtr<ID3D12GraphicsCommandList4> list4;
-        if (!UnwrapXboxCmdListSeh(xboxCmdList, scList, list4) || !list4) return;
-        const auto listType = list4->GetType();
-        if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-            scList->RecordFailure("XboxBvhBuilder::BuildBatched2", 0u, _ReturnAddress(), E_INVALIDARG, numDescs);
+        auto* const scList = FindScarlettCommandListSeh(xboxCmdList);
+        if (!scList) return;
+        HwRtRecording recording;
+        const HRESULT recordingHr = recording.Open(scList);
+        if (FAILED(recordingHr)) {
+            scList->RecordFailure("XboxBvhBuilder::BuildBatched2", 0u, _ReturnAddress(), recordingHr, numDescs);
             return;
         }
+        auto* const list4 = recording.native.Get();
 
-        // Snapshot the whole call before recording a prefix or deferring any of
-        // its builds. Neither path may reread caller-owned descriptor arrays.
+        // Snapshot the whole call before recording its first build. The call
+        // can share caller-owned descriptor arrays with later recordings.
         std::vector<OwnedBuildRequest> requests;
         const HRESULT captureHr = CaptureBatchedBuildRequests(descs, numDescs, requests);
         if (FAILED(captureHr)) {
@@ -1705,28 +1676,19 @@ public:
             dev5 = device5_;
         }
 
-        bool boundInternalCs = false;
-        std::vector<OwnedBuildRequest> blasRun;
-        for (auto& req : requests) {
-            if (!req.isTlas) {
-                blasRun.push_back(std::move(req));
-            } else {
-                if (!blasRun.empty()) {
-                    ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4.Get(), blasRun, boundInternalCs);
-                    blasRun.clear();
-                }
-                DrainDeferredBlasBacklog(dev.Get(), dev5.Get(), scList, list4.Get(), boundInternalCs);
-                ExecuteTlasBuild(dev.Get(), dev5.Get(), scList, list4.Get(), req, boundInternalCs);
-            }
+        ScopedExternalNativeComputePass pass(recording.notifier.Get());
+        cmdlist::MarkListDirty(scList, cmdlist::kDirtyCompute);
+        scList->NotifyIndirectClampBarrierOrWrite(nullptr, /*marksUnrestoredDefaultWrite=*/false);
+        const std::span<const OwnedBuildRequest> orderedRequests(requests);
+        size_t blasStart = 0u;
+        for (size_t i = 0u; i < orderedRequests.size(); ++i) {
+            const auto& req = orderedRequests[i];
+            if (!req.isTlas) continue;
+            ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4, orderedRequests.subspan(blasStart, i - blasStart));
+            ExecuteTlasBuild(dev.Get(), dev5.Get(), scList, list4, req);
+            blasStart = i + 1u;
         }
-        if (!blasRun.empty()) {
-            ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4.Get(), blasRun, boundInternalCs);
-        }
-        if (boundInternalCs && scList) {
-            scList->computeRecording.InvalidateDesktopPipeline();
-            scList->desktopGfxCache.InvalidatePso();
-            scList->NotifyIndirectClampBarrierOrWrite(nullptr);
-        }
+        ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4, orderedRequests.subspan(blasStart));
     }
     catch (...) {
     }
@@ -1739,13 +1701,11 @@ public:
     {
         if (numDescs == 0u) return S_OK;
         if (!xboxCmdList || !descs || numDescs > kMaxBuildsPerCall) return E_INVALIDARG;
-        ScarlettCommandList* scList = nullptr;
-        ComPtr<ID3D12GraphicsCommandList4> list4;
-        if (!UnwrapXboxCmdListSeh(xboxCmdList, scList, list4) || !list4) return E_INVALIDARG;
-        const auto listType = list4->GetType();
-        if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-            return E_INVALIDARG;
-        }
+        auto* const scList = FindScarlettCommandListSeh(xboxCmdList);
+        HwRtRecording recording;
+        const HRESULT recordingHr = recording.Open(scList);
+        if (FAILED(recordingHr)) return recordingHr;
+        auto* const list4 = recording.native.Get();
 
         ComPtr<ID3D12Device> dev;
         const HRESULT deviceHr = list4->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()));
@@ -1773,13 +1733,10 @@ public:
             if (FAILED(requestHr)) return requestHr;
             blasRun.push_back(std::move(req));
         }
-        bool boundInternalCs = false;
-        const HRESULT buildHr = ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4.Get(), blasRun, boundInternalCs);
-        if (boundInternalCs && scList) {
-            scList->computeRecording.InvalidateDesktopPipeline();
-            scList->desktopGfxCache.InvalidatePso();
-            scList->NotifyIndirectClampBarrierOrWrite(nullptr);
-        }
+        ScopedExternalNativeComputePass pass(recording.notifier.Get());
+        cmdlist::MarkListDirty(scList, cmdlist::kDirtyCompute);
+        scList->NotifyIndirectClampBarrierOrWrite(nullptr, /*marksUnrestoredDefaultWrite=*/false);
+        const HRESULT buildHr = ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4, blasRun);
         if (FAILED(buildHr)) {
             scList->RecordFailure("XboxBvhBuilder::RehydrateBatched2", 0u, _ReturnAddress(), buildHr, numDescs);
         }
@@ -1801,52 +1758,16 @@ public:
     {
         if (!xboxCmdList || destVa == 0ull || srcVa == 0ull) return;
 
-        ScarlettCommandList* scList = nullptr;
-        ComPtr<ID3D12GraphicsCommandList4> list4;
-        if (!UnwrapXboxCmdListSeh(xboxCmdList, scList, list4) || !list4) return;
+        auto* const scList = FindScarlettCommandListSeh(xboxCmdList);
+        HwRtRecording recording;
+        if (FAILED(recording.Open(scList))) return;
+        auto* const list4 = recording.native.Get();
 
         ComPtr<ID3D12Device> dev;
         if (FAILED(list4->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) || !dev) return;
         AttachDevice(dev.Get());
 
         const uint64_t srcAliasVa = TryAliasConsoleVa(srcVa);
-        // If srcVa is currently waiting in the deferred BLAS backlog, build it immediately!
-        {
-            OwnedBuildRequest promoted{};
-            bool foundWaiting = false;
-            {
-                std::lock_guard<std::mutex> lock(budgetMutex_);
-                auto it = deferredBlasMap_.find(srcVa);
-                if (it == deferredBlasMap_.end() && srcAliasVa != 0ull) {
-                    it = deferredBlasMap_.find(srcAliasVa);
-                }
-                if (it != deferredBlasMap_.end()) {
-                    promoted = std::move(it->second.req);
-                    deferredBlasMap_.erase(it);
-                    deferredBlasPendingCount_.store(
-                        static_cast<uint64_t>(deferredBlasMap_.size()), std::memory_order_relaxed);
-                    foundWaiting = true;
-                }
-            }
-            if (foundWaiting) {
-                ComPtr<ID3D12Device5> dev5;
-                {
-                    std::lock_guard<std::mutex> lock(initMutex_);
-                    dev5 = device5_;
-                }
-                if (dev5) {
-                    bool boundCs = false;
-                    std::vector<OwnedBuildRequest> one;
-                    one.push_back(std::move(promoted));
-                    ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4.Get(), one, boundCs, /*forceAll=*/true);
-                    if (boundCs && scList) {
-                        scList->computeRecording.InvalidateDesktopPipeline();
-                        scList->desktopGfxCache.InvalidatePso();
-                        scList->NotifyIndirectClampBarrierOrWrite(nullptr);
-                    }
-                }
-            }
-        }
 
         ComPtr<HostAsEntry> srcEntry;
         {
@@ -1922,6 +1843,7 @@ public:
         dstEntry->blasDependencies = srcEntry->blasDependencies;
         if (!RetainOnCmdList(scList, srcEntry.Get()) || !RetainOnCmdList(scList, dstEntry.Get())) return;
 
+        ScopedExternalNativeComputePass pass(recording.notifier.Get());
         list4->CopyRaytracingAccelerationStructure(dstGpuVa, srcEntry->gpuVa, copyMode);
         const D3D12_RESOURCE_BARRIER uavB = translated_detail::MakeUavBarrier(dstEntry->resource.Get());
         list4->ResourceBarrier(1u, &uavB);
@@ -2025,13 +1947,6 @@ public:
             }
         }
 
-        {
-            std::lock_guard<std::mutex> lock(budgetMutex_);
-            budgetBuildsThisFrame_ = 0u;
-            budgetBytesThisFrame_ = 0ull;
-            budgetRefitsThisFrame_ = 0u;
-        }
-
         uavLeasePool_.Sweep(curFrame, kIdleLeaseTrimFrames);
         uploadLeasePool_.Sweep(curFrame, kIdleLeaseTrimFrames);
         tlasLeasePool_.Sweep(curFrame, kIdleLeaseTrimFrames);
@@ -2091,7 +2006,7 @@ public:
                 }
             }
             // P1-M4: Trim excess empty AsSlabs (keep 1 spare) and empty CardBufferHeapPool heaps
-            // (keep 1 spare). RayTracing is ResourceBudgetClass::Required - ZERO forced live BLAS eviction.
+            // (keep 1 spare). Live BLAS remain owned by recordings and address bindings.
             asSlabPool_.TrimEmptySlabs(pc_compat::memory::AsSlabPool::kMaxSpareEmptySlabs);
             if (device_) {
                 static_cast<void>(pc_compat::memory::CardBufferHeapPool::Instance().TrimEmptyHeaps(
@@ -2107,15 +2022,12 @@ public:
     {
         if (consoleVa == 0ull && byteSize == UINT64_MAX) {
             // A page-table update reached XMem, but its changed ranges could
-            // not be collected. Revoke every title address and deferred job
-            // without creating new recycle records on this recovery path.
+            // not be collected. Revoke every title address without creating
+            // new recycle records on this recovery path.
             // Recordings and submissions still own their immutable versions.
-            std::scoped_lock lock(asMutex_, budgetMutex_);
+            std::unique_lock lock(asMutex_);
             asMap_.clear();
             retiredAs_.clear();
-            deferredBlasOrder_.clear();
-            deferredBlasMap_.clear();
-            deferredBlasPendingCount_.store(0ull, std::memory_order_relaxed);
             // A later TLAS build must not use the old BLAS address table.
             blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
             return;
@@ -2151,21 +2063,6 @@ public:
         }
         if (aliasEvicts != 0ull) {
             unmapAliasEvictCount_.fetch_add(aliasEvicts, std::memory_order_relaxed);
-        }
-        {
-            std::lock_guard<std::mutex> lock(budgetMutex_);
-            for (auto it = deferredBlasMap_.begin(); it != deferredBlasMap_.end();) {
-                const bool directHit = inRange(it->first);
-                const bool cachedAliasHit = !directHit && inRange(it->second.aliasConsoleVa);
-                const bool liveAliasHit = !directHit && !cachedAliasHit && inRange(TryAliasConsoleVa(it->first));
-                if (directHit || cachedAliasHit || liveAliasHit) {
-                    it = deferredBlasMap_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            deferredBlasPendingCount_.store(
-                static_cast<uint64_t>(deferredBlasMap_.size()), std::memory_order_relaxed);
         }
     }
     catch (...) {
@@ -2203,7 +2100,7 @@ private:
 
     // Genuine WDDM OOM relief only: drains the pending TLAS recycle cache, trims idle
     // scratch/TLAS/upload lease pools, and drops empty AsSlabs & CardBufferHeapPool spares.
-    // NEVER forcefully evicts live BLASes (RayTracing is ResourceBudgetClass::Required).
+    // Live BLAS allocations remain owned by recordings and title bindings.
     void TrimIdleBackingOnOom(uint64_t /*neededBytes*/) noexcept
     try
     {
@@ -2494,12 +2391,6 @@ private:
             retiredAs_.clear();
         }
         {
-            std::lock_guard<std::mutex> lock(budgetMutex_);
-            deferredBlasOrder_.clear();
-            deferredBlasMap_.clear();
-            deferredBlasPendingCount_.store(0ull, std::memory_order_relaxed);
-        }
-        {
             std::lock_guard<std::mutex> lock(remapCacheMutex_);
             if (pool_core::IsProcessShuttingDown()) {
                 static_cast<void>(cachedRemapTableBuf_.Detach());
@@ -2551,7 +2442,8 @@ public:
         ScarlettCommandList* scList,
         uint64_t consoleVa,
         uint64_t requiredBytes,
-        ResolvedHostBuffer& out) noexcept
+        ResolvedHostBuffer& out,
+        bool forWrite = false) noexcept
     {
         out = {};
         if (consoleVa < 0x10000ull || requiredBytes == 0ull || !scList || !scList->resourceRegistry) {
@@ -2586,27 +2478,34 @@ public:
             return false;
         }
 
-        if (!RetainOnCmdList(scList, entry.native.Get())) return false;
+        if (forWrite) {
+            // Postbuild overwrites this byte range. Avoid uploading stale title
+            // memory over previously recorded writes to the same backing.
+            out.titleProxy = std::move(entry.proxy);
+            out.titleOffsetBytes = entry.offset;
+        } else {
+            if (!RetainOnCmdList(scList, entry.native.Get())) return false;
 
-        // Refresh UMA dirty CPU writes inline before our sanitize/remap CS reads the buffer.
-        pc_compat::d3d12_internal::UmaBufferRefreshContext refreshCtx{};
-        refreshCtx.device = device;
-        refreshCtx.cmdList = scList->desktop.Get();
-        refreshCtx.transferResources = &scList->transferResources;
-        refreshCtx.resourceRegistry = scList->resourceRegistry.get();
-        refreshCtx.listKey = scList;
-        refreshCtx.listIdentity = scList->bindingIdentity;
-        refreshCtx.listGeneration =
-            scList->recordingGeneration ^ (scList->cpuCopyMutationEpoch * 0x9E3779B97F4A7C15ull);
-        refreshCtx.frameKey = scList->activePassShared
-            ? (scList->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
-            : 0ull;
-        refreshCtx.computeRecording = &scList->computeRecording;
-        refreshCtx.deferGpuCopyToPrologue = false;
-        refreshCtx.deferSyncToSubmit = false;
-        const uint64_t expectedBindingToken = entry.isProjectedBuffer ? entry.token : 0ull;
-        static_cast<void>(pc_compat::d3d12_internal::RefreshRegisteredUmaBufferAtVa(
-            refreshCtx, entry.native.Get(), effectiveConsoleVa, requiredBytes, expectedBindingToken));
+            // Refresh dirty UMA CPU writes before our sanitize/remap CS reads the buffer.
+            pc_compat::d3d12_internal::UmaBufferRefreshContext refreshCtx{};
+            refreshCtx.device = device;
+            refreshCtx.cmdList = scList->desktop.Get();
+            refreshCtx.transferResources = &scList->transferResources;
+            refreshCtx.resourceRegistry = scList->resourceRegistry.get();
+            refreshCtx.listKey = scList;
+            refreshCtx.listIdentity = scList->bindingIdentity;
+            refreshCtx.listGeneration =
+                scList->recordingGeneration ^ (scList->cpuCopyMutationEpoch * 0x9E3779B97F4A7C15ull);
+            refreshCtx.frameKey = scList->activePassShared
+                ? (scList->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+                : 0ull;
+            refreshCtx.computeRecording = &scList->computeRecording;
+            refreshCtx.deferGpuCopyToPrologue = false;
+            refreshCtx.deferSyncToSubmit = false;
+            const uint64_t expectedBindingToken = entry.isProjectedBuffer ? entry.token : 0ull;
+            static_cast<void>(pc_compat::d3d12_internal::RefreshRegisteredUmaBufferAtVa(
+                refreshCtx, entry.native.Get(), effectiveConsoleVa, requiredBytes, expectedBindingToken));
+        }
 
         if (entry.nativeBaseOffset != 0ull) {
             slabResolvedCount_.fetch_add(1ull, std::memory_order_relaxed);
@@ -2665,47 +2564,84 @@ public:
         uint64_t resultMaxSize,
         const std::vector<std::pair<uint64_t, uint32_t>>& descs) noexcept
     {
-        if (descs.empty() || !list4) return;
+        if (descs.empty()) return;
         const uint64_t toldSize = AlignUp256(resultMaxSize);
-        ComPtr<ID3D12GraphicsCommandList2> list2;
-        static_cast<void>(list4->QueryInterface(IID_PPV_ARGS(list2.GetAddressOf())));
+        D3D12_FEATURE_DATA_D3D12_OPTIONS3 options{};
+        const auto listType = cmdlist::GetCachedListType(scList);
+        const bool canWriteImmediate = SUCCEEDED(device->CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))) &&
+            (options.WriteBufferImmediateSupportFlags & (1u << listType)) != 0u;
+        ComPtr<ID3D12Resource> sizeUpload;
+        const auto copyResult = [&](const ResolvedHostBuffer& dst, ID3D12Resource* src, uint64_t bytes) noexcept {
+            // The copy stages an unpredicated postbuild query result. CopyBufferRegion
+            // obeys the title predicate, so suspend it for this internal copy only.
+            const auto* side = cmdlist::FindSideState(scList);
+            if (side && side->predicationBuffer) {
+                list4->SetPredication(nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            }
+            list4->CopyBufferRegion(dst.resource.Get(), dst.offsetBytes, src, 0ull, bytes);
+            if (side && side->predicationBuffer) {
+                list4->SetPredication(side->predicationBuffer, side->predicationOffset, side->predicationOp);
+            }
+        };
 
         for (const auto& [destVa, infoType] : descs) {
-            if (destVa < 0x10000ull) continue;
-            if (infoType == 0u || infoType == 3u) {
-                // COMPACTED_SIZE / CURRENT_SIZE: write 256-byte-aligned toldSize to GPU + CPU UMA.
-                ResolvedHostBuffer resolved{};
-                if (list2 && ResolveConsoleBuffer(device, scList, destVa, 8ull, resolved) &&
-                    resolved.resource) {
-                    D3D12_HEAP_PROPERTIES hp{};
-                    if (SUCCEEDED(pc_compat::GetBufferBackingHeapProperties(*resolved.resource.Get(), &hp, nullptr)) &&
-                        hp.Type != D3D12_HEAP_TYPE_UPLOAD && hp.Type != D3D12_HEAP_TYPE_GPU_UPLOAD) {
-                        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2]{
-                            {resolved.gpuVa + 0ull, static_cast<UINT32>(toldSize & 0xFFFFFFFFull)},
-                            {resolved.gpuVa + 4ull, static_cast<UINT32>(toldSize >> 32u)}
-                        };
-                        list2->WriteBufferImmediate(2u, params, nullptr);
-                    }
+            const bool sizeInfo = infoType == 0u || infoType == 3u;
+            if (destVa < 0x10000ull || (!sizeInfo && (infoType != 2u || asGpuVa == 0ull))) continue;
+            const uint64_t bytes = sizeInfo ? 8ull : 16ull;
+            ResolvedHostBuffer resolved{};
+            if (!ResolveConsoleBuffer(device, scList, destVa, bytes, resolved, /*forWrite=*/true)) continue;
+            D3D12_HEAP_PROPERTIES heap{};
+            if (FAILED(pc_compat::GetBufferBackingHeapProperties(*resolved.resource.Get(), &heap, nullptr))) continue;
+            const bool uploadHeap = heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD;
+            const auto* proxy = ScarlettResource::TryFromResource(resolved.titleProxy.Get());
+            const bool publishTitleSize = sizeInfo && proxy && proxy->ActiveCpuAddress();
+            const bool writeImmediate = sizeInfo && canWriteImmediate && !publishTitleSize &&
+                (resolved.gpuVa & 3ull) == 0ull;
+
+            // CPU-visible sizes use the existing fence-ordered readback publisher
+            // with the same immutable upload payload used by the GPU copy.
+            if (sizeInfo && (!writeImmediate || uploadHeap)) {
+                if (uploadHeap && !publishTitleSize) continue;
+                if (!sizeUpload) sizeUpload = UploadCpuStage(device, scList, &toldSize, sizeof(toldSize));
+                if (!sizeUpload) continue;
+            }
+            const auto publishSize = [&]() noexcept {
+                if (publishTitleSize) {
+                    static_cast<void>(cmdlist::TryQueueBufferCpuReadback(scList, nullptr, resolved.titleProxy.Get(),
+                        resolved.resource.Get(), resolved.titleOffsetBytes, resolved.offsetBytes, bytes,
+                        {.stagedUpload = sizeUpload.Get(), .knownDstHeap = &heap}));
                 }
-                // Also mirror into CPU-writable UMA memory when directly accessible.
-                uint64_t probe = 0ull;
-                if (pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(destVa, &probe, sizeof(probe))) {
-                    static_cast<void>(pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
-                        &toldSize, reinterpret_cast<void*>(static_cast<uintptr_t>(destVa)), sizeof(toldSize)));
-                }
-            } else if (infoType == 2u) {
-                // SERIALIZATION (16 bytes).
-                ResolvedHostBuffer resolved{};
-                if (!ResolveConsoleBuffer(device, scList, destVa, 16ull, resolved) || !resolved.resource) continue;
-                D3D12_HEAP_PROPERTIES hp{};
-                if (FAILED(pc_compat::GetBufferBackingHeapProperties(*resolved.resource.Get(), &hp, nullptr)) ||
-                    hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD) {
-                    continue;
-                }
-                uint64_t bucket = 0ull;
-                ComPtr<ID3D12Resource> pbBuf = uavLeasePool_.Acquire(device, 256ull, bucket);
-                if (!pbBuf) continue;
-                if (!RetainOnCmdList(scList, pbBuf.Get())) continue;
+            };
+            if (uploadHeap) {
+                if (sizeInfo) publishSize();
+                continue;
+            }
+
+            uint64_t bucket = 0ull;
+            ComPtr<ID3D12Resource> pbBuf;
+            if (!sizeInfo) {
+                pbBuf = uavLeasePool_.Acquire(device, 256ull, bucket);
+                if (!pbBuf || !RetainOnCmdList(scList, pbBuf.Get())) continue;
+            }
+            if (heap.Type == D3D12_HEAP_TYPE_READBACK && !RetainOnCmdList(scList, resolved.resource.Get())) continue;
+            barrier_state::ExternalPassResourceSnapshot state{};
+            // State belongs to the whole native buffer, which can be a slab shared
+            // by multiple title allocations. Mark ownership only for the written bytes.
+            const barrier_state::ExternalPassResourceRequest request{
+                resolved.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST};
+            if (FAILED(barrier_state::TransitionResourceForExternalPass(*scList, request, state))) continue;
+
+            if (writeImmediate) {
+                const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2]{
+                    {resolved.gpuVa, static_cast<UINT32>(toldSize)},
+                    {resolved.gpuVa + sizeof(UINT32), static_cast<UINT32>(toldSize >> 32u)}
+                };
+                list4->WriteBufferImmediate(2u, params, nullptr);
+            } else if (sizeInfo) {
+                copyResult(resolved, sizeUpload.Get(), bytes);
+            } else {
                 const D3D12_RESOURCE_BARRIER toUav = translated_detail::MakeTransitionBarrier(
                     pbBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 list4->ResourceBarrier(1u, &toUav);
@@ -2716,12 +2652,21 @@ public:
                 const D3D12_RESOURCE_BARRIER toCopy = translated_detail::MakeTransitionBarrier(
                     pbBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 list4->ResourceBarrier(1u, &toCopy);
-                list4->CopyBufferRegion(resolved.resource.Get(), resolved.offsetBytes, pbBuf.Get(), 0ull, 16ull);
+                copyResult(resolved, pbBuf.Get(), bytes);
                 const D3D12_RESOURCE_BARRIER toCommon = translated_detail::MakeTransitionBarrier(
                     pbBuf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
                 list4->ResourceBarrier(1u, &toCommon);
                 uavLeasePool_.TrackInFlight(std::move(pbBuf), bucket);
             }
+            GpuWrittenResourceTracker::Instance().MarkWritten(
+                resolved.resource.Get(), resolved.offsetBytes, resolved.offsetBytes + bytes);
+            scList->NotifyIndirectClampBarrierOrWrite(resolved.resource.Get(), /*marksUnrestoredDefaultWrite=*/false);
+            const HRESULT restoreHr = barrier_state::RestoreResourceAfterExternalPass(*scList, state);
+            if (FAILED(restoreHr)) {
+                scList->RecordFailure("XboxBvhBuilder::PostbuildInfo", 0u, _ReturnAddress(), restoreHr, destVa, infoType);
+                return;
+            }
+            publishSize();
         }
     }
 
@@ -2784,126 +2729,18 @@ private:
         list4->ResourceBarrier(1u, &toCommon);
     }
 
-    void DrainDeferredBlasBacklog(
-        ID3D12Device* device,
-        ID3D12Device5* dev5,
-        ScarlettCommandList* scList,
-        ID3D12GraphicsCommandList4* list4,
-        bool& boundInternalCs) noexcept
-    try
-    {
-        std::vector<OwnedBuildRequest> admitted;
-        {
-            std::lock_guard<std::mutex> lock(budgetMutex_);
-            std::deque<uint64_t> remaining;
-            bool buildsStopped = false;
-            bool refitsStopped = false;
-            while (!deferredBlasOrder_.empty()) {
-                const uint64_t key = deferredBlasOrder_.front();
-                deferredBlasOrder_.pop_front();
-                auto it = deferredBlasMap_.find(key);
-                if (it == deferredBlasMap_.end()) continue;
-                const bool isRefit = it->second.isRefit;
-                const uint64_t bytes = it->second.inputBytes;
-                bool& stopped = isRefit ? refitsStopped : buildsStopped;
-                bool fits = false;
-                if (!stopped) {
-                    if (isRefit) {
-                        fits = (budgetRefitsThisFrame_ < kMaxBlasRefitsPerFrame);
-                    } else {
-                        fits = (budgetBuildsThisFrame_ == 0u) ||
-                               (budgetBuildsThisFrame_ < kMaxBlasBuildsPerFrame &&
-                                budgetBytesThisFrame_ <= kMaxBlasInputBytesPerFrame &&
-                                bytes <= kMaxBlasInputBytesPerFrame - budgetBytesThisFrame_);
-                    }
-                }
-                if (fits) {
-                    if (isRefit) {
-                        ++budgetRefitsThisFrame_;
-                    } else {
-                        ++budgetBuildsThisFrame_;
-                        budgetBytesThisFrame_ = SaturatingAddBytes(budgetBytesThisFrame_, bytes);
-                    }
-                    admitted.push_back(std::move(it->second.req));
-                    deferredBlasMap_.erase(it);
-                } else {
-                    stopped = true;
-                    remaining.push_back(key);
-                }
-            }
-            deferredBlasOrder_.swap(remaining);
-            deferredBlasPendingCount_.store(
-                static_cast<uint64_t>(deferredBlasMap_.size()), std::memory_order_relaxed);
-        }
-        if (!admitted.empty()) {
-            ExecuteBlasBatch(device, dev5, scList, list4, admitted, boundInternalCs, /*forceAll=*/true);
-        }
-    }
-    catch (...) {
-    }
-
     HRESULT ExecuteBlasBatch(
         ID3D12Device* device,
         ID3D12Device5* dev5,
         ScarlettCommandList* scList,
         ID3D12GraphicsCommandList4* list4,
-        std::vector<OwnedBuildRequest>& batch,
-        bool& boundInternalCs,
-        bool forceAll = false) noexcept
+        std::span<const OwnedBuildRequest> batch) noexcept
     try
     {
         if (batch.empty()) return S_OK;
 
-        // Apply per-frame build pacing budget (never deferring builds with postbuild requests).
-        std::vector<OwnedBuildRequest> active;
-        active.reserve(batch.size());
-        for (auto& req : batch) {
-            if (req.destVa == 0ull || req.geometries.empty()) continue;
-            const bool isRefit =
-                !req.isRehydrate &&
-                (req.flags & static_cast<uint32_t>(
-                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)) != 0u &&
-                IsHwRtRefitEnabledByEnv();
-            const uint64_t estBytes = EstimateBuildInputBytes(req);
-            if (forceAll || !req.postbuild.empty()) {
-                active.push_back(std::move(req));
-                continue;
-            }
-            bool fits = false;
-            {
-                std::lock_guard<std::mutex> lock(budgetMutex_);
-                if (isRefit) {
-                    fits = (budgetRefitsThisFrame_ < kMaxBlasRefitsPerFrame);
-                    if (fits) ++budgetRefitsThisFrame_;
-                } else {
-                    fits = (budgetBuildsThisFrame_ == 0u) ||
-                           (budgetBuildsThisFrame_ < kMaxBlasBuildsPerFrame &&
-                            budgetBytesThisFrame_ <= kMaxBlasInputBytesPerFrame &&
-                            estBytes <= kMaxBlasInputBytesPerFrame - budgetBytesThisFrame_);
-                    if (fits) {
-                        ++budgetBuildsThisFrame_;
-                        budgetBytesThisFrame_ = SaturatingAddBytes(budgetBytesThisFrame_, estBytes);
-                    }
-                }
-                if (!fits) {
-                    const uint64_t key = req.destVa;
-                    const uint64_t aliasVa = TryAliasConsoleVa(key);
-                    auto it = deferredBlasMap_.find(key);
-                    if (it != deferredBlasMap_.end()) {
-                        it->second = DeferredBlasEntry{std::move(req), isRefit, estBytes, aliasVa};
-                    } else {
-                        deferredBlasOrder_.push_back(key);
-                        deferredBlasMap_.emplace(key, DeferredBlasEntry{std::move(req), isRefit, estBytes, aliasVa});
-                    }
-                    deferredBlasPendingCount_.store(
-                        static_cast<uint64_t>(deferredBlasMap_.size()), std::memory_order_relaxed);
-                }
-            }
-            if (fits) active.push_back(std::move(req));
-        }
-
-        if (active.empty()) return S_OK;
-
+        // Geometry can be updated, recycled, or unmapped after this recording.
+        // Resolve all live inputs on the list that received the request.
         // Global UAV barrier before reading GPU-produced geometry (e.g., skinned VBs).
         const D3D12_RESOURCE_BARRIER preUav = translated_detail::MakeUavBarrier(nullptr);
         list4->ResourceBarrier(1u, &preUav);
@@ -2912,14 +2749,15 @@ private:
         constexpr uint32_t flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION |
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-        const size_t slots = static_cast<size_t>(std::count_if(active.begin(), active.end(), [](const auto& req) {
+        const size_t slots = static_cast<size_t>(std::count_if(batch.begin(), batch.end(), [](const auto& req) {
             return (req.flags & flags) == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
         }));
         auto compaction = slots ? BeginCompactionCapture(device, scList, list4, slots, leasedUavBuffers)
                                 : CompactionCapture{};
         HRESULT result = S_OK;
-        for (const auto& req : active) {
-            const HRESULT hr = ExecuteSingleBlas(device, dev5, scList, list4, req, leasedUavBuffers, boundInternalCs,
+        for (const auto& req : batch) {
+            if (req.destVa == 0ull || req.geometries.empty()) continue;
+            const HRESULT hr = ExecuteSingleBlas(device, dev5, scList, list4, req, leasedUavBuffers,
                 (req.flags & flags) == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
                     ? &compaction : nullptr);
             if (req.isRehydrate && FAILED(hr)) {
@@ -2949,7 +2787,6 @@ private:
         ID3D12GraphicsCommandList4* list4,
         const OwnedBuildRequest& req,
         std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>>& leasedUavBuffers,
-        bool& boundInternalCs,
         CompactionCapture* compaction) noexcept
     try
     {
@@ -2990,7 +2827,6 @@ private:
             list4->SetComputeRootShaderResourceView(1u, alignedSrc);
             list4->SetComputeRootUnorderedAccessView(2u, dstBuf->GetGPUVirtualAddress());
             list4->Dispatch((count + 63u) / 64u, 1u, 1u);
-            boundInternalCs = true;
             sanitizedUavToRead.push_back(dstBuf.Get());
             outDstVa = dstBuf->GetGPUVirtualAddress();
             return true;
@@ -3500,8 +3336,7 @@ private:
         ID3D12Device5* dev5,
         ScarlettCommandList* scList,
         ID3D12GraphicsCommandList4* list4,
-        const OwnedBuildRequest& req,
-        bool& boundInternalCs) noexcept
+        const OwnedBuildRequest& req) noexcept
     try
     {
         if (req.destVa == 0ull) return;
@@ -3669,7 +3504,6 @@ private:
                     list4->SetComputeRootShaderResourceView(2u, tableBuf->GetGPUVirtualAddress());
                     list4->SetComputeRootUnorderedAccessView(3u, remappedInstBuf->GetGPUVirtualAddress());
                     list4->Dispatch((numInstances + 63u) / 64u, 1u, 1u);
-                    boundInternalCs = true;
 
                     const D3D12_RESOURCE_BARRIER toRead = translated_detail::MakeTransitionBarrier(
                         remappedInstBuf.Get(),
@@ -3819,13 +3653,6 @@ private:
     std::atomic<uint64_t> cachedRemapBlasVersion_{0ull};
     std::shared_ptr<const BlasDependencies> cachedRemapDependencies_;
 
-    std::mutex budgetMutex_;
-    uint32_t budgetBuildsThisFrame_ = 0u;
-    uint64_t budgetBytesThisFrame_ = 0ull;
-    uint32_t budgetRefitsThisFrame_ = 0u;
-    std::deque<uint64_t> deferredBlasOrder_;
-    std::unordered_map<uint64_t, DeferredBlasEntry> deferredBlasMap_;
-
     std::atomic<bool> tier11Supported_{false};
     std::atomic<bool> initOk_{false};
     std::atomic<uint64_t> initFailCount_{0ull};
@@ -3846,7 +3673,6 @@ private:
     std::atomic<uint64_t> blasEmptySkipCount_{0ull};
     std::atomic<uint64_t> blasFixupRollbackCount_{0ull};
     std::atomic<uint64_t> tlasRemapTableDropCount_{0ull};
-    std::atomic<uint64_t> deferredBlasPendingCount_{0ull};
     std::atomic<uint64_t> slabResolvedCount_{0ull};
     std::atomic<uint64_t> unmapAliasEvictCount_{0ull};
     std::atomic<uint64_t> tlasRemapCacheHitCount_{0ull};
@@ -3885,9 +3711,7 @@ void __stdcall ApiBuildSingle(
     if (!xboxCmdList || !desc) return;
     XboxBatchedBuildDesc2 batched{};
     if (!FastSehCopyCurrentProcessMemory(&batched.desc, desc, sizeof(batched.desc))) {
-        ScarlettCommandList* scList = nullptr;
-        ComPtr<ID3D12GraphicsCommandList4> list4;
-        if (UnwrapXboxCmdListSeh(xboxCmdList, scList, list4)) {
+        if (auto* const scList = FindScarlettCommandListSeh(xboxCmdList)) {
             scList->RecordFailure("XboxBvhBuilder::BuildSingle", 0u, _ReturnAddress(),
                 HRESULT_FROM_WIN32(ERROR_NOACCESS));
         }
@@ -4056,22 +3880,24 @@ bool ResolveConsoleBuffer(
 void EmitPostbuildInfos(
     ID3D12Device* device,
     void* scarlettCmdList,
-    ID3D12GraphicsCommandList4* list4,
     D3D12_GPU_VIRTUAL_ADDRESS asGpuVa,
     uint64_t resultMaxSize,
     const XboxPostbuildDesc* descs,
     uint32_t numDescs) noexcept
 {
-    if (!descs || numDescs == 0u) return;
+    if (!device || !descs || numDescs == 0u) return;
     try {
+        auto* const list = static_cast<ScarlettCommandList*>(scarlettCmdList);
+        HwRtRecording recording;
+        if (FAILED(recording.Open(list))) return;
         std::vector<std::pair<uint64_t, uint32_t>> pairs;
         pairs.reserve(numDescs);
         for (uint32_t i = 0u; i < numDescs; ++i) {
             pairs.emplace_back(descs[i].destBuffer, descs[i].infoType);
         }
+        ScopedExternalNativeComputePass pass(recording.notifier.Get());
         ScarlettHwRtManager::Instance().EmitPostbuildInfos(
-            device, static_cast<ScarlettCommandList*>(scarlettCmdList),
-            list4, asGpuVa, resultMaxSize, pairs);
+            device, list, recording.native.Get(), asGpuVa, resultMaxSize, pairs);
     } catch (...) {
     }
 }

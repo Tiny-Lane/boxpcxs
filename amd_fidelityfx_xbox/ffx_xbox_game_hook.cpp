@@ -24,6 +24,7 @@
 #include "ffx_xbox_game_hook.h"
 #include "../common/pc_compat_config.h"
 #include "../common/runtime_context.h"
+#include "../common/win32_module_pinning.h"
 
 namespace pc_compat::ffx_xbox {
 
@@ -38,7 +39,6 @@ struct ControlState {
     std::atomic<bool>     hookGame{true};
     std::atomic<uint32_t> sharpnessBits{0xBF800000u}; // -1.0f = game default
     std::atomic<bool>     pendingHistoryReset{false};
-    std::atomic<bool>     initialized{false};
     std::atomic<uint32_t> rtPoolOverrideMb{0u}; // 0 = auto
     std::atomic<uint32_t> activeRtPoolPages{0u};
     std::atomic<bool>     rtPoolHookInstalled{false};
@@ -46,8 +46,6 @@ struct ControlState {
     std::atomic<uint32_t> bootMaxRenderH{0u};
     std::atomic<uint32_t> bootDisplayW{0u};
     std::atomic<uint32_t> bootDisplayH{0u};
-    std::mutex            configFileMutex;
-    wchar_t               configPathW[1024]{};
 };
 
 ControlState g_ctrl{};
@@ -64,7 +62,6 @@ bool IsBenchmarkUpscalerLockedOff() noexcept
 
 std::mutex                                  g_titleHooksMutex;
 std::atomic<const BoxPcXsFfxTitleHooksV1*>  g_titleHooks{nullptr};
-std::atomic<bool>                           g_titleHooksEnvProbed{false};
 
 void __cdecl HostGetConfig(BoxPcXsFfxConfigViewV1* outConfig) noexcept
 {
@@ -153,15 +150,15 @@ bool ParseModeString(std::string_view text, FsrControlMode& outMode) noexcept
     if (t.empty()) {
         return false;
     }
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(t, "auto")) {
+        outMode = FsrControlMode::Auto;
+        return true;
+    }
     pc_compat::UpscalerMode commonMode = pc_compat::UpscalerMode::Off;
     if (pc_compat::ParseUpscalerMode(t, commonMode)) {
         outMode = (commonMode == pc_compat::UpscalerMode::FSR)
             ? FsrControlMode::Fsr
             : FsrControlMode::Off;
-        return true;
-    }
-    if (pc_compat::detail::EqualsIgnoreCaseAscii(t, "auto")) {
-        outMode = FsrControlMode::Auto;
         return true;
     }
     if (pc_compat::detail::EqualsIgnoreCaseAscii(t, "fsr3") ||
@@ -185,7 +182,7 @@ bool ParseModeString(std::string_view text, FsrControlMode& outMode) noexcept
 
 // Parses case-insensitive quality presets emitted by pc_compat_settings.ini /
 // launch_mapped.ps1 (Native, Quality, Balanced, Performance, UltraPerformance)
-// as well as pc_compat_upscaler.ini names (native_aa, ultra_performance) and 0..4.
+// as well as SDK names (native_aa, ultra_performance) and 0..4.
 bool ParseQualityString(std::string_view text, FsrQualityPreset& outQuality) noexcept
 {
     const std::string_view t = pc_compat::detail::TrimAscii(text);
@@ -235,15 +232,14 @@ void ApplyConfigKeyValue(std::string_view key, std::string_view val) noexcept
     if (key.empty() || val.empty()) {
         return;
     }
-    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "mode")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "upscalerMode")) {
         FsrControlMode m = FsrControlMode::Auto;
         if (ParseModeString(val, m)) {
             g_ctrl.mode.store(static_cast<uint32_t>(m), std::memory_order_relaxed);
         }
         return;
     }
-    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "quality") ||
-        pc_compat::detail::EqualsIgnoreCaseAscii(key, "quality_preset")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "upscalerQuality")) {
         FsrQualityPreset q = FsrQualityPreset::Quality;
         if (ParseQualityString(val, q)) {
             g_ctrl.quality.store(static_cast<uint32_t>(q), std::memory_order_relaxed);
@@ -253,7 +249,7 @@ void ApplyConfigKeyValue(std::string_view key, std::string_view val) noexcept
         }
         return;
     }
-    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "sharpness")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "fsrSharpness")) {
         if (pc_compat::detail::EqualsIgnoreCaseAscii(val, "default") ||
             pc_compat::detail::EqualsIgnoreCaseAscii(val, "game") ||
             pc_compat::detail::EqualsIgnoreCaseAscii(val, "auto")) {
@@ -261,101 +257,71 @@ void ApplyConfigKeyValue(std::string_view key, std::string_view val) noexcept
         } else {
             float f = 0.0f;
             const auto res = std::from_chars(val.data(), val.data() + val.size(), f);
-            if (res.ec == std::errc{} && res.ptr != val.data()) {
+            if (res.ec == std::errc{} && res.ptr == val.data() + val.size()) {
                 StoreSharpnessOverride(f);
             }
         }
         return;
     }
-    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "force_fallback")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "forceFallback")) {
         bool b = false;
         if (pc_compat::ParseBoolValue(val, b)) {
             g_ctrl.forceFallback.store(b, std::memory_order_relaxed);
         }
         return;
     }
-    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "hook_game")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "hookGame")) {
         bool b = true;
         if (pc_compat::ParseBoolValue(val, b)) {
             g_ctrl.hookGame.store(b, std::memory_order_relaxed);
         }
         return;
     }
-    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "rt_pool_mb")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "rtPoolOverrideMb")) {
         unsigned long mb = 0ul;
         const auto res = std::from_chars(val.data(), val.data() + val.size(), mb, 10);
-        if (res.ec == std::errc{} && res.ptr != val.data() && mb >= 297ul && mb <= 1008ul) {
+        if (res.ec == std::errc{} && res.ptr == val.data() + val.size() && (mb == 0ul || (mb >= 297ul && mb <= 1008ul))) {
             g_ctrl.rtPoolOverrideMb.store(static_cast<uint32_t>(mb), std::memory_order_relaxed);
         }
         return;
     }
 }
 
-void ResolveConfigPath() noexcept
+const std::wstring& GetConfigPath() noexcept
 {
-    wchar_t envBuf[960]{};
-    const DWORD envLen = ::GetEnvironmentVariableW(
-        L"PC_COMPAT_UPSCALER_CONFIG", envBuf, static_cast<DWORD>(ARRAYSIZE(envBuf)));
-    if (envLen > 0u && envLen < ARRAYSIZE(envBuf)) {
-        envBuf[envLen] = L'\0';
-        std::memcpy(g_ctrl.configPathW, envBuf, (envLen + 1u) * sizeof(wchar_t));
-        return;
-    }
-
-    wchar_t exeBuf[960]{};
-    const DWORD exeLen = pc_compat::runtime_context::TitlePath(exeBuf, static_cast<DWORD>(ARRAYSIZE(exeBuf)));
-    if (exeLen == 0u || exeLen >= ARRAYSIZE(exeBuf)) {
-        return;
-    }
-    size_t dirLen = 0u;
-    for (size_t i = exeLen; i > 0u; --i) {
-        if (exeBuf[i - 1u] == L'\\' || exeBuf[i - 1u] == L'/') {
-            dirLen = i;
-            break;
-        }
-    }
-    constexpr wchar_t kIniName[] = L"pc_compat_upscaler.ini";
-    constexpr size_t kIniLen = ARRAYSIZE(kIniName); // includes null
-    if (dirLen > 0u && dirLen + kIniLen <= ARRAYSIZE(g_ctrl.configPathW)) {
-        std::memcpy(g_ctrl.configPathW, exeBuf, dirLen * sizeof(wchar_t));
-        std::memcpy(g_ctrl.configPathW + dirLen, kIniName, kIniLen * sizeof(wchar_t));
-    }
+    static const std::wstring path = pc_compat::ResolveConfigFilePath();
+    return path;
 }
 
 void LoadIniFileIfPresent() noexcept
 {
-    if (g_ctrl.configPathW[0] == L'\0') {
-        return;
+    try {
+        std::string ini;
+        bool exists = false;
+        if (!pc_compat::detail::ReadConfigIniFile(GetConfigPath(), ini, exists) || !exists) {
+            return;
+        }
+        bool hasUpscalerSharpness = false;
+        std::string_view legacySharpness;
+        pc_compat::detail::ForEachIniEntry(
+            ini, true,
+            [&](std::string_view section, std::string_view key, std::string_view val) noexcept {
+                using pc_compat::detail::EqualsIgnoreCaseAscii;
+                const bool isSharpness = EqualsIgnoreCaseAscii(key, "fsrSharpness");
+                if (EqualsIgnoreCaseAscii(section, "Upscaler")) {
+                    hasUpscalerSharpness |= isSharpness;
+                    ApplyConfigKeyValue(key, val);
+                } else if (isSharpness &&
+                           (section.empty() || EqualsIgnoreCaseAscii(section, "Launcher"))) {
+                    legacySharpness = val;
+                }
+            });
+        if (!hasUpscalerSharpness) {
+            ApplyConfigKeyValue("fsrSharpness", legacySharpness);
+        }
+    } catch (...) {
+        // Invalid or unavailable persisted settings leave the built-in defaults.
     }
-    pc_compat::detail::ScopedWinHandle h(::CreateFileW(
-        g_ctrl.configPathW,
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr));
-    if (h.handle == INVALID_HANDLE_VALUE) {
-        return;
-    }
-    char buf[4096]{};
-    DWORD bytesRead = 0u;
-    const BOOL ok = ::ReadFile(h.handle, buf, static_cast<DWORD>(sizeof(buf) - 1u), &bytesRead, nullptr);
-    h.Reset();
-    if (!ok || bytesRead == 0u) {
-        return;
-    }
-    pc_compat::detail::ForEachIniEntry(
-        std::string_view(buf, bytesRead),
-        false,
-        [](std::string_view section, std::string_view key, std::string_view val) noexcept {
-            const bool inFsrSection = section.empty() ||
-                pc_compat::detail::EqualsIgnoreCaseAscii(section, "fsr") ||
-                pc_compat::detail::EqualsIgnoreCaseAscii(section, "upscaler");
-            if (inFsrSection) {
-                ApplyConfigKeyValue(key, val);
-            }
-        });
 }
 
 void LoadEnvVar(const wchar_t* name, std::string_view keyName) noexcept
@@ -366,7 +332,8 @@ void LoadEnvVar(const wchar_t* name, std::string_view keyName) noexcept
     }
     const std::string ascii = pc_compat::detail::WideToAsciiLossy(raw);
     const std::string_view trimmed = pc_compat::detail::TrimAscii(ascii);
-    if (!trimmed.empty()) {
+    // CLI "Auto" defers to the persisted mode, as it does for the other runtime readers.
+    if (keyName != "upscalerMode" || !pc_compat::detail::EqualsIgnoreCaseAscii(trimmed, "Auto")) {
         ApplyConfigKeyValue(keyName, trimmed);
     }
 }
@@ -375,23 +342,21 @@ void LoadEnvVar(const wchar_t* name, std::string_view keyName) noexcept
 
 void InitializeFsrControlConfig() noexcept
 {
-    if (g_ctrl.initialized.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-    ResolveConfigPath();
-    LoadIniFileIfPresent();
-    // Environment variables always override INI so launcher CLI flags take precedence.
-    // Canonical upscaler env vars shared with pc_compat_config.h (no legacy FSR aliases).
-    LoadEnvVar(L"PC_COMPAT_UPSCALER_MODE", "mode");
-    LoadEnvVar(L"PC_COMPAT_UPSCALER_QUALITY", "quality");
-    LoadEnvVar(L"PC_COMPAT_FSR_SHARPNESS", "sharpness");
-    LoadEnvVar(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK", "force_fallback");
-    LoadEnvVar(L"PC_COMPAT_FSR_XBOX_HOOK_GAME", "hook_game");
-    LoadEnvVar(L"PC_COMPAT_FSR_RT_POOL_MB", "rt_pool_mb");
-    if (IsBenchmarkUpscalerLockedOff()) {
-        g_ctrl.mode.store(static_cast<uint32_t>(FsrControlMode::Off), std::memory_order_relaxed);
-        g_ctrl.hookGame.store(false, std::memory_order_relaxed);
-    }
+    static const bool initialized = []() noexcept {
+        LoadIniFileIfPresent();
+        LoadEnvVar(L"PC_COMPAT_UPSCALER_MODE", "upscalerMode");
+        LoadEnvVar(L"PC_COMPAT_UPSCALER_QUALITY", "upscalerQuality");
+        LoadEnvVar(L"PC_COMPAT_FSR_SHARPNESS", "fsrSharpness");
+        LoadEnvVar(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK", "forceFallback");
+        LoadEnvVar(L"PC_COMPAT_FSR_XBOX_HOOK_GAME", "hookGame");
+        LoadEnvVar(L"PC_COMPAT_FSR_RT_POOL_MB", "rtPoolOverrideMb");
+        if (IsBenchmarkUpscalerLockedOff()) {
+            g_ctrl.mode.store(static_cast<uint32_t>(FsrControlMode::Off), std::memory_order_relaxed);
+            g_ctrl.hookGame.store(false, std::memory_order_relaxed);
+        }
+        return true;
+    }();
+    (void)initialized;
 }
 
 bool RegisterFfxTitleHooks(const BoxPcXsFfxTitleHooksV1* hooks) noexcept
@@ -410,11 +375,18 @@ bool RegisterFfxTitleHooks(const BoxPcXsFfxTitleHooksV1* hooks) noexcept
     if (hooks->structSize < sizeof(BoxPcXsFfxTitleHooksV1)) {
         return false;
     }
-    g_titleHooks.store(hooks, std::memory_order_release);
-    if (hooks->tryInstall) {
-        return hooks->tryInstall(&g_ffxHostApi) != 0;
+    if (!pc_compat::runtime_context::TitleModule()) {
+        return false;
     }
-    return true;
+    if (g_titleHooks.load(std::memory_order_relaxed) == hooks) {
+        return true;
+    }
+    if (!pc_compat::PinModuleContainingAddress(&g_ffxHostApi)) {
+        return false;
+    }
+    const bool installed = !hooks->tryInstall || hooks->tryInstall(&g_ffxHostApi) != 0;
+    g_titleHooks.store(hooks, std::memory_order_release);
+    return installed;
 }
 
 void EnsureFfxTitleHooksLoadedOutsideDllMain() noexcept
@@ -422,7 +394,7 @@ void EnsureFfxTitleHooksLoadedOutsideDllMain() noexcept
     if (g_titleHooks.load(std::memory_order_acquire) != nullptr) {
         return;
     }
-    if (g_titleHooksEnvProbed.exchange(true, std::memory_order_acq_rel)) {
+    if (!pc_compat::runtime_context::TitleModule()) {
         return;
     }
     const BoxPcXsTitleHooksV1* table = BoxPcXsLoadTitleHooksFromEnv();
@@ -434,25 +406,6 @@ void EnsureFfxTitleHooksLoadedOutsideDllMain() noexcept
 const BoxPcXsFfxTitleHooksV1* GetRegisteredFfxTitleHooks() noexcept
 {
     return g_titleHooks.load(std::memory_order_acquire);
-}
-
-bool TryInstallGameFsrSelectionHook() noexcept
-{
-    InitializeFsrControlConfig();
-    const BoxPcXsFfxTitleHooksV1* th = g_titleHooks.load(std::memory_order_acquire);
-    if (!th || !th->tryInstall) {
-        return false;
-    }
-    return th->tryInstall(&g_ffxHostApi) != 0;
-}
-
-void UninstallGameFsrSelectionHook() noexcept
-{
-    const BoxPcXsFfxTitleHooksV1* th = g_titleHooks.load(std::memory_order_acquire);
-    if (th && th->uninstall) {
-        th->uninstall();
-    }
-    g_ctrl.rtPoolHookInstalled.store(false, std::memory_order_release);
 }
 
 bool IsGameFsrSelectionHookInstalled() noexcept
@@ -588,70 +541,50 @@ bool ApplyControlUpdate(const FfxConfigureDescPcCompatControl& ctrl) noexcept
         g_ctrl.pendingHistoryReset.store(true, std::memory_order_release);
     }
     if ((mask & kFsrControlUpdatePersistConfig) != 0u) {
-        (void)SaveCurrentFsrConfigToFile();
+        return SaveCurrentFsrConfigToFile(mask);
     }
     return true;
 }
 
-bool SaveCurrentFsrConfigToFile() noexcept
+bool SaveCurrentFsrConfigToFile(uint32_t mask) noexcept
 {
-    std::lock_guard<std::mutex> lock(g_ctrl.configFileMutex);
-    if (g_ctrl.configPathW[0] == L'\0') {
-        ResolveConfigPath();
-        if (g_ctrl.configPathW[0] == L'\0') {
-            return false;
+    if (IsBenchmarkUpscalerLockedOff()) {
+        return false;
+    }
+    try {
+        const auto snap = GetFsrRuntimeConfigSnapshot();
+        std::string changes = "[Upscaler]\n";
+        // Persist only the explicitly changed keys. A launch-time override of RT pool size,
+        // quality, or sharpness must not leak to disk when a different setting changes.
+        if ((mask & kFsrControlUpdateMode) != 0u) {
+            changes.append("upscalerMode=").append(FsrControlModeName(snap.mode)).append("\n");
         }
-    }
-    const FsrRuntimeConfigSnapshot snap = GetFsrRuntimeConfigSnapshot();
-    char content[512]{};
-    int n = 0;
-    if (snap.sharpnessOverride < 0.0f) {
-        n = std::snprintf(
-            content, sizeof(content),
-            "[fsr]\n"
-            "mode=%s\n"
-            "quality=%s\n"
-            "sharpness=default\n"
-            "force_fallback=%u\n"
-            "hook_game=%u\n",
-            FsrControlModeName(snap.mode),
-            FsrQualityPresetName(snap.quality),
-            snap.forceFallback ? 1u : 0u,
-            snap.hookGame ? 1u : 0u);
-    } else {
-        n = std::snprintf(
-            content, sizeof(content),
-            "[fsr]\n"
-            "mode=%s\n"
-            "quality=%s\n"
-            "sharpness=%.3f\n"
-            "force_fallback=%u\n"
-            "hook_game=%u\n",
-            FsrControlModeName(snap.mode),
-            FsrQualityPresetName(snap.quality),
-            static_cast<double>(snap.sharpnessOverride),
-            snap.forceFallback ? 1u : 0u,
-            snap.hookGame ? 1u : 0u);
-    }
-    if (n <= 0) {
+        if ((mask & kFsrControlUpdateQuality) != 0u) {
+            changes.append("upscalerQuality=").append(
+                pc_compat::UpscalerQualityToString(static_cast<pc_compat::UpscalerQuality>(snap.quality)))
+                .append("\n");
+        }
+        if ((mask & kFsrControlUpdateSharpness) != 0u) {
+            changes.append("fsrSharpness=");
+            if (snap.sharpnessOverride < 0.0f) {
+                changes.append("default");
+            } else {
+                char number[16]{};
+                const auto [end, error] = std::to_chars(number, number + sizeof(number),
+                    snap.sharpnessOverride, std::chars_format::fixed, 6);
+                if (error != std::errc{}) return false;
+                changes.append(number, end);
+            }
+            changes.push_back('\n');
+        }
+        if ((mask & kFsrControlUpdateForceFallback) != 0u) {
+            changes.append(snap.forceFallback ? "forceFallback=1\n" : "forceFallback=0\n");
+        }
+        const auto& path = GetConfigPath();
+        return !path.empty() && pc_compat::SaveConfigIni(changes, &path);
+    } catch (...) {
         return false;
     }
-    HANDLE h = ::CreateFileW(
-        g_ctrl.configPathW,
-        GENERIC_WRITE,
-        FILE_SHARE_READ,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    const DWORD byteLen = static_cast<DWORD>(std::min<size_t>(static_cast<size_t>(n), sizeof(content) - 1u));
-    DWORD written = 0u;
-    const BOOL ok = ::WriteFile(h, content, byteLen, &written, nullptr);
-    ::CloseHandle(h);
-    return ok != FALSE && written == byteLen;
 }
 
 void CopyConfigPathUtf8(char* outBuf, size_t outCap) noexcept
@@ -660,13 +593,13 @@ void CopyConfigPathUtf8(char* outBuf, size_t outCap) noexcept
         return;
     }
     outBuf[0] = '\0';
-    std::lock_guard<std::mutex> lock(g_ctrl.configFileMutex);
-    if (g_ctrl.configPathW[0] == L'\0') {
+    const auto& path = GetConfigPath();
+    if (path.empty()) {
         std::snprintf(outBuf, outCap, "none");
         return;
     }
     const int n = ::WideCharToMultiByte(
-        CP_UTF8, 0u, g_ctrl.configPathW, -1, outBuf, static_cast<int>(outCap), nullptr, nullptr);
+        CP_UTF8, 0u, path.c_str(), -1, outBuf, static_cast<int>(outCap), nullptr, nullptr);
     if (n <= 0) {
         std::snprintf(outBuf, outCap, "none");
     }

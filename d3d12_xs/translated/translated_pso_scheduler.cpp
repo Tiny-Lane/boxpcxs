@@ -1,7 +1,6 @@
 #include "translated_pipeline_library.h"
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
-#include "../../common/compute_warm_manifest.h"
 #include "../scarlett_sync_diagnostics.h"
 
 #include <algorithm>
@@ -453,7 +452,8 @@ unsigned ComputeHoldColdWorkerCap(unsigned hw, unsigned steadyCold) noexcept
 
 WorkerAllocation ComputeWorkerAllocation(
     unsigned explicitCount,
-    const std::shared_ptr<TranslatedPipelineLibrary>& library) noexcept
+    const std::shared_ptr<TranslatedPipelineLibrary>& library,
+    bool dedicatedHost) noexcept
 {
     WorkerAllocation alloc{};
     alloc.limitedHostRam = pso_internal::IsHostRamLimited();
@@ -464,7 +464,7 @@ WorkerAllocation ComputeWorkerAllocation(
         alloc.coldWorkers = (std::clamp)(explicitCount, 1u, 64u);
         alloc.holdColdWorkers = alloc.coldWorkers;
         alloc.screenWorkers = 0u;
-        alloc.cacheLoadWorkers = (alloc.coldWorkers >= 2u)
+        alloc.cacheLoadWorkers = (!dedicatedHost && alloc.coldWorkers >= 2u)
             ? (std::clamp)(alloc.coldWorkers / 2u, 1u, 8u)
             : 0u;
         return alloc;
@@ -497,6 +497,13 @@ WorkerAllocation ComputeWorkerAllocation(
         alloc.holdColdWorkers = ComputeHoldColdWorkerCap(hw, alloc.coldWorkers);
     }
 
+    // A dedicated child services every phase in the same bounded worker pool.
+    // The runner budgets this pool across all active child processes.
+    if (dedicatedHost) {
+        alloc.coldWorkers = (std::min)(alloc.coldWorkers, 8u);
+        alloc.holdColdWorkers = alloc.coldWorkers;
+        return alloc;
+    }
     alloc.screenWorkers = (hw > 4u) ? 2u : 1u;
     if (warmLib) {
         alloc.cacheLoadWorkers = (std::clamp)(hw / 6u, 2u, 4u);
@@ -1054,9 +1061,9 @@ struct AsyncPsoCompiler::Impl {
     std::once_flag stopOnce;
     HRESULT shutdownResult = S_FALSE;
 
-    Impl(std::shared_ptr<TranslatedPipelineLibrary> cache, unsigned workerCount)
+    Impl(std::shared_ptr<TranslatedPipelineLibrary> cache, unsigned workerCount, bool dedicatedHost)
         : library(std::move(cache)),
-          alloc(ComputeWorkerAllocation(workerCount, library))
+          alloc(ComputeWorkerAllocation(workerCount, library, dedicatedHost))
     {
         maxColdHeavyBackground = (std::max)(size_t{1u}, static_cast<size_t>(alloc.coldWorkers / 4u));
         maxColdHeavyForeground = (std::max)(size_t{1u}, static_cast<size_t>(alloc.coldWorkers / 2u));
@@ -2667,8 +2674,8 @@ struct AsyncPsoCompiler::Impl {
 };
 
 AsyncPsoCompiler::AsyncPsoCompiler(std::shared_ptr<TranslatedPipelineLibrary> library,
-                                   unsigned workerCount)
-    : impl_(std::make_unique<Impl>(std::move(library), workerCount))
+                                   unsigned workerCount, bool dedicatedHost)
+    : impl_(std::make_unique<Impl>(std::move(library), workerCount, dedicatedHost))
 {
 }
 
@@ -3650,93 +3657,62 @@ HRESULT RunHostComputePrewarm(
 try
 {
     if (!device || !pack.IsLoaded() || !manifest.is_absolute()) return E_INVALIDARG;
-    ScopedDeviceTranslationCacheCleanup cacheCleanup(device);
-
-    // Optionally open the shared .psolib when requested via environment variable
-    // while keeping isolated driver-cache warming (library == nullptr) default.
-    if (!library) {
-        wchar_t usePsolib[8]{};
-        const DWORD useLen = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB", usePsolib, static_cast<DWORD>(std::size(usePsolib)));
-        if (useLen == 1u && usePsolib[0] == L'1') {
-            wchar_t cacheDirBuf[32768]{};
-            const DWORD dirLen = GetEnvironmentVariableW(
-                L"PC_COMPAT_D3D12_PSO_CACHE_DIR", cacheDirBuf, static_cast<DWORD>(std::size(cacheDirBuf)));
-            std::filesystem::path cacheDir = (dirLen > 0u && dirLen < std::size(cacheDirBuf))
-                ? std::filesystem::path(cacheDirBuf)
-                : std::filesystem::path(detail::ResolveDefaultPackPath()).parent_path();
-            if (!cacheDir.empty()) {
-                auto opened = std::make_shared<TranslatedPipelineLibrary>(device, cacheDir);
-                if (SUCCEEDED(opened->Status())) {
-                    library = std::move(opened);
-                }
-            }
-        }
-    }
-
+    const bool persist = pso_internal::WantsHostPrewarmLibrary();
     std::ifstream input(manifest, std::ios::binary);
     if (!input) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-    struct Target {
-        std::string sha;
-        const PackIndexEntry* entry = nullptr;
-        std::shared_ptr<LazyComputePsoHandle> handle;
-        bool done = false;
-    };
-    std::vector<Target> targets;
-    std::vector<pc_compat::compute_warm::TargetIdentity> identities;
-    if (!pc_compat::compute_warm::ParseManifest(input, identities)) return E_INVALIDARG;
-    targets.reserve(identities.size());
-    for (auto& identity : identities) {
+    std::vector<compute_warm::TargetIdentity> identities;
+    if (!compute_warm::ParseManifest(input, identities,
+            persist || library ? compute_warm::kMaxPersistentTargets : compute_warm::kMaxTargets))
+        return E_INVALIDARG;
+    input.close();
+    std::vector<const PackIndexEntry*> entries;
+    entries.reserve(identities.size());
+    for (const auto& identity : identities) {
         const auto* entry = pack.FindIndexEntry(Stage::Compute, identity.sha);
         if (!entry) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-        targets.push_back({std::move(identity.hex), entry});
+        entries.push_back(entry);
     }
-    input.close();
-
-    auto resultPath = manifest;
-    resultPath += L".result";
-    std::ofstream result(resultPath, std::ios::binary | std::ios::trunc);
-    if (!result) return E_FAIL;
-    result << "HOST_BEGIN pid=" << GetCurrentProcessId() << " targets=" << targets.size() << '\n' << std::flush;
-
-    auto compiler = std::make_shared<AsyncPsoCompiler>(library, 0u);
-    size_t remaining = targets.size();
-    HRESULT firstFailure = S_OK;
-    const auto start = Clock::now();
-    for (auto& target : targets) {
-        LazyComputeDescriptor desc{target.entry, ComPtr<ID3D12Device>(device), &pack, library, compiler};
-        target.handle = std::make_shared<LazyComputePsoHandle>(std::move(desc));
-        target.handle->PromotePrewarmOnBind();
+    // Optionally open the shared .psolib when requested via environment variable
+    // while keeping isolated driver-cache warming (library == nullptr) default.
+    if (persist && !library) {
+        wchar_t cacheDirBuf[32768]{};
+        const DWORD dirLen = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_PSO_CACHE_DIR", cacheDirBuf, static_cast<DWORD>(std::size(cacheDirBuf)));
+        const auto cacheDir = (dirLen > 0u && dirLen < std::size(cacheDirBuf))
+            ? std::filesystem::path(cacheDirBuf)
+            : std::filesystem::path(detail::ResolveDefaultPackPath()).parent_path();
+        if (cacheDir.empty()) return E_INVALIDARG;
+        library = std::make_shared<TranslatedPipelineLibrary>(device, cacheDir);
+        if (FAILED(library->Status())) return library->Status();
+        if (!library->CanPersistToDisk()) return HRESULT_FROM_WIN32(ERROR_BUSY);
     }
-    while (remaining != 0u) {
-        for (auto& target : targets) {
-            if (target.done) continue;
-            HRESULT hr = S_FALSE;
-            auto built = target.handle->Resolve(false, nullptr, &hr);
-            if (built) {
-                result << "RESULT " << target.sha
-                    << (built->loadedFromCache ? " cached " : " warmed ")
-                    << static_cast<double>(built->nativeCompileUs) / 1000.0 << '\n' << std::flush;
-            } else if (FAILED(hr) && hr != E_PENDING) {
-                if (SUCCEEDED(firstFailure)) firstFailure = hr;
-                result << "RESULT " << target.sha << " failed 0\n" << std::flush;
-            } else {
-                continue;
-            }
-            target.done = true;
-            --remaining;
-        }
-        if (!result) return E_FAIL;
-        if (remaining) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    pso_internal::HostPrewarmReport report(manifest, identities.size());
+    if (!report.Ready()) return E_FAIL;
+    // Construct the compiler last so exceptional exits join workers before
+    // the report stream, target list and completion state are destroyed.
+    AsyncPsoCompiler compiler(library, 0u, /*dedicatedHost=*/true);
+    for (size_t i = 0; i < identities.size(); ++i) {
+        report.Acquire();
+        const std::string_view identity = identities[i].hex;
+        auto elapsed = std::make_shared<uint64_t>(0u);
+        const auto finish = [&report, identity, elapsed](HRESULT hr, ComPtr<ID3D12PipelineState> built,
+                                                        bool cached, bool) {
+            const bool ready = built != nullptr;
+            built.Reset();
+            report.Record(identity, hr, ready, cached, static_cast<double>(*elapsed) / 1000.0);
+        };
+        ComputePsoPhaseOptions phaseOptions{};
+        phaseOptions.allowStaticSamplerDiskCache = !library || library->StaticSamplerDiskCacheAllowed();
+        phaseOptions.recordSlowHistory = false;
+        phaseOptions.outCompileUs = elapsed.get();
+        auto phases = MakeComputePsoPhases(ComPtr<ID3D12Device>(device), &pack, entries[i],
+            std::make_shared<PreparedComputePso>(), ComputePsoStorePolicy::OnlyWhenDiskEligible,
+            phaseOptions, {}, finish);
+        std::wstring key(identity.begin(), identity.end());
+        const HRESULT submitHr = compiler.SubmitPhased(std::move(key), std::move(phases), {});
+        if (FAILED(submitHr)) finish(submitHr, {}, false, false);
     }
-    const HRESULT stopHr = compiler->Shutdown();
-    if (FAILED(stopHr) && SUCCEEDED(firstFailure)) firstFailure = stopHr;
-    targets.clear();
-    compiler.reset();
-    library.reset();
-    result << "HOST_END elapsed_ms=" << pso_internal::ElapsedUs(start) / 1000u
-        << " hr=" << static_cast<uint32_t>(firstFailure) << '\n' << std::flush;
-    return result ? firstFailure : E_FAIL;
+    return report.Finish(compiler);
 }
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 catch (...) { return E_FAIL; }

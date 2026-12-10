@@ -74,7 +74,7 @@ __declspec(allocate(".CRT$XLB")) extern const PIMAGE_TLS_CALLBACK fixtureTlsHook
 
 // A real MSVC executable (normal CRT startup), not a DLL with an entry
 // renamed to look like a title. Check the native loader's OS services.
-int wmain()
+int wmain(int argc, wchar_t** argv)
 {
     using namespace pc_compat::runtime_context;
     const auto host = GetModuleHandleW(L"boxpcxs-host.exe");
@@ -98,6 +98,13 @@ int wmain()
         !std::strstr(sourceA, "host_test_title.exe") ||
         !std::wcsstr(GetCommandLineW(), L"host_test_title.exe") ||
         !std::strstr(GetCommandLineA(), "host_test_title.exe")) return 12;
+    if (argc > 1) {
+        if (argc != 5 || std::wcscmp(argv[1], L"--host-fixture") != 0 ||
+            std::wcscmp(argv[2], L"a b") != 0 || std::wcscmp(argv[3], L"a\"b\\") != 0 ||
+            *argv[4] != L'\0' || !std::wcsstr(GetCommandLineW(), L"\"a b\"") ||
+            !std::strstr(GetCommandLineA(), "\"a b\"")) return 13;
+        std::puts("PASS title arguments with whitespace, quotes, trailing backslash and empty value");
+    }
     ULONG_PTR low{}, high{};
     GetCurrentThreadStackLimits(&low, &high);
     MEMORY_BASIC_INFORMATION stack{};

@@ -1,5 +1,5 @@
 #include "../scarlett_translated_shader_cache.h"
-#include "../scarlett_sha256.h"
+#include "../../common/sha256.h"
 
 #include <algorithm>
 #include <array>
@@ -1366,6 +1366,7 @@ const PackIndexEntry* PackCache::FindMatchingEntry(
         RecordShaderAudit_(sha256, stage, 0u, 0u, false, outRejectOrMissAudit);
         return nullptr;
     }
+    if (stage == Stage::Compute) rejectFeatureMask |= kFeatRootIndexedViews;
     const uint32_t rejectedBits = entry->featureMask & (rejectFeatureMask | ~kKnownPcshFeatures);
     if (rejectedBits != 0u) {
         findFeatureRejects_.fetch_add(1ull, std::memory_order_relaxed);
@@ -1751,6 +1752,11 @@ try
     if (!device || entry.stage != static_cast<uint32_t>(Stage::Compute)) {
         return E_INVALIDARG;
     }
+    // Host prewarm and lazy jobs can address the index directly. Enforce the
+    // same binding restriction before returning even a cached compute plan.
+    if ((entry.featureMask & kFeatRootIndexedViews) != 0u) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     // Fast reuse path: share immutable binding plan & interned root signature,
     // loading only DXIL bytes from the memory-mapped PCSH record.
     Microsoft::WRL::ComPtr<ID3D12RootSignature> cachedRoot;
@@ -1790,7 +1796,7 @@ try
     plan->featureMask = rec.featureMask;
     plan->viewHeapLimit = rec.viewHeapLimit;
     plan->rawViewsBase = rec.rawViewsBase;
-    plan->threadGroupDimensions = detail::ParseComputeDxilPsv0ThreadGroupDimensions(rec.dxil);
+    plan->threadGroupDimensions = plan->cs.psv0.threadGroupDimensions;
     plan->sourceSha256 = rec.sourceSha256;
     plan->strides = strides;
     plan->memory = memory;

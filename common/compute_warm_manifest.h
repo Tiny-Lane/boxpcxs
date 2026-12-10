@@ -5,21 +5,23 @@
 #include <cstdint>
 #include <istream>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 
 namespace pc_compat::compute_warm {
 
-// A worker owns a bounded set of exact source identities. Parse the entire
-// manifest before creating any PSO; malformed or duplicate entries must not
-// produce a partially successful batch.
+// Independent driver-cache workers own small batches. A dedicated library
+// writer can consume a complete pack through a bounded compiler queue.
 inline constexpr size_t kMaxTargets = 40;
+inline constexpr size_t kMaxPersistentTargets = 250000;
 struct TargetIdentity {
     std::string hex;
     std::array<uint8_t, 32> sha{};
 };
 
-inline bool ParseManifest(std::istream& input, std::vector<TargetIdentity>& output)
+inline bool ParseManifest(std::istream& input, std::vector<TargetIdentity>& output,
+                          size_t limit = kMaxTargets)
 {
     output.clear();
     std::vector<TargetIdentity> parsed;
@@ -32,9 +34,7 @@ inline bool ParseManifest(std::istream& input, std::vector<TargetIdentity>& outp
         const auto count = static_cast<size_t>(input.gcount()) - (input.eof() ? 0u : 1u);
         if (hex.size() != count) return false;
         if (!hex.empty() && hex.back() == '\r') hex.pop_back();
-        if (hex.size() != 64 || parsed.size() == kMaxTargets ||
-            std::any_of(parsed.begin(), parsed.end(),
-                [&](const auto& item) { return item.hex == hex; })) return false;
+        if (hex.size() != 64 || parsed.size() == limit) return false;
         TargetIdentity target{std::move(hex)};
         const auto digit = [](char c) -> int {
             if (c >= '0' && c <= '9') return c - '0';
@@ -49,6 +49,11 @@ inline bool ParseManifest(std::istream& input, std::vector<TargetIdentity>& outp
         parsed.push_back(std::move(target));
     }
     if (!input.eof() || input.bad() || input.gcount() != 0 || parsed.empty()) return false;
+    std::vector<std::string_view> keys;
+    keys.reserve(parsed.size());
+    for (const auto& target : parsed) keys.push_back(target.hex);
+    std::sort(keys.begin(), keys.end());
+    if (std::adjacent_find(keys.begin(), keys.end()) != keys.end()) return false;
     output = std::move(parsed);
     return true;
 }

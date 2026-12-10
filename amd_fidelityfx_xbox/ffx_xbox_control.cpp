@@ -215,8 +215,8 @@ bool ApplyGameResolutionScaleLive(
         }
     }
 
-    if (persistConfig) {
-        (void)SaveCurrentFsrConfigToFile();
+    if (persistConfig && !SaveCurrentFsrConfigToFile(kFsrControlUpdateQuality)) {
+        return false;
     }
     if (outState) {
         (void)QueryGameResolutionScaleState(*outState);
@@ -239,8 +239,8 @@ bool ApplyGameQualityPresetLive(
     // so re-store the exact requested preset right after applying the live scale).
     const bool ok = ApplyGameResolutionScaleLive(scale, false, nullptr);
     UpdateConfiguredQualityPreset(preset);
-    if (persistConfig) {
-        (void)SaveCurrentFsrConfigToFile();
+    if (persistConfig && !SaveCurrentFsrConfigToFile(kFsrControlUpdateQuality)) {
+        return false;
     }
     if (outState) {
         (void)QueryGameResolutionScaleState(*outState);

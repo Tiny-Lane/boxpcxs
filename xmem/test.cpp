@@ -2104,6 +2104,21 @@ bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api
     CHECK(getMapGen() > genBeforeB && isSecUnchanged(&tokA) == TRUE,
           "Phase 12A unrelated section remap must not invalidate tokA");
 
+    // Keep enough independent sections alive to exceed the old modulo-64 registry twice.
+    ULONG_PTR unrelatedPfns[129]{};
+    for (auto& pfn : unrelatedPfns) {
+        ULONG_PTR one = 1u;
+        CHECK(api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &one, &pfn) && one == 1u,
+              "Phase 12A unrelated live section allocation failed");
+    }
+    for (auto& pfn : unrelatedPfns) {
+        void* address = aliasA;
+        CHECK(api.XMemMapPhysicalPagesScatter(&address, 1u, &pfn) && isSecUnchanged(&tokA) &&
+              api.XMemMapPhysicalPagesScatter(&address, 1u, nullptr) && isSecUnchanged(&tokA) &&
+              api.XMemFreePhysicalPages(1u, &pfn) && isSecUnchanged(&tokA),
+              "Phase 12A independent SectionBlock invalidated a live token");
+    }
+
     // Capture the current public generation so the old fast path would hit
     // during the callback, after the new alias is installed but before commit.
     CHECK(querySecEpoch(vaA, kPagesA * kPage64KiB, &tokA) &&

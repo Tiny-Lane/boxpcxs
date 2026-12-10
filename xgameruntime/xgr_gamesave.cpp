@@ -139,14 +139,10 @@ std::uint64_t WINAPI GameSaveGetContainerInfo(StubObject*, void* provider, const
     }
     std::filesystem::path containerDir;
     ContainerDiskSnapshot snap;
-    HRESULT snapshotHr = S_OK;
+    std::filesystem::path rootDir;
+    HRESULT snapshotHr = ResolveProviderRoot(provider, rootDir);
+    if (FAILED(snapshotHr)) return static_cast<std::uint64_t>(snapshotHr);
     {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.providers.count(provider) == 0) {
-            return static_cast<std::uint64_t>(E_INVALIDARG);
-        }
-        const auto& rootDir = state.providers.at(provider)->rootDir;
         GameSaveDiskLock diskLock(rootDir);
         if (FAILED(diskLock.Status())) return static_cast<std::uint64_t>(diskLock.Status());
         containerDir = rootDir / EncodeFsName(name);
@@ -188,13 +184,10 @@ std::uint64_t WINAPI GameSaveEnumerateContainerInfoByName(StubObject*, void* pro
         return static_cast<std::uint64_t>(E_INVALIDARG);
     }
     std::vector<ContainerDiskSnapshot> items;
+    std::filesystem::path rootDir;
+    const HRESULT rootHr = ResolveProviderRoot(provider, rootDir);
+    if (FAILED(rootHr)) return static_cast<std::uint64_t>(rootHr);
     {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.providers.count(provider) == 0) {
-            return static_cast<std::uint64_t>(E_INVALIDARG);
-        }
-        const auto& rootDir = state.providers.at(provider)->rootDir;
         GameSaveDiskLock diskLock(rootDir);
         if (FAILED(diskLock.Status())) return static_cast<std::uint64_t>(diskLock.Status());
         std::error_code ec;
@@ -259,25 +252,28 @@ std::uint64_t WINAPI GameSaveCreateContainer(StubObject*, void* provider, const 
     if (!ValidContainerName(name)) {
         return static_cast<std::uint64_t>(kHrGameSaveInvalidContainerName);
     }
-    auto& state = GetGameSaveState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    if (state.providers.count(provider) == 0) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    const auto& rootDir = state.providers.at(provider)->rootDir;
-    GameSaveDiskLock diskLock(rootDir);
-    if (FAILED(diskLock.Status())) return static_cast<std::uint64_t>(diskLock.Status());
+    std::filesystem::path rootDir;
+    const HRESULT hr = ResolveProviderRoot(provider, rootDir);
+    if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
     const auto containerDir = rootDir / EncodeFsName(name);
-    std::error_code ec;
-    std::filesystem::create_directories(containerDir, ec);
-    if (ec) return static_cast<std::uint64_t>(HRESULT_FROM_WIN32(ec.value()));
+    {
+        GameSaveDiskLock diskLock(rootDir);
+        if (FAILED(diskLock.Status())) return static_cast<std::uint64_t>(diskLock.Status());
+        std::error_code ec;
+        std::filesystem::create_directories(containerDir, ec);
+        if (ec) return static_cast<std::uint64_t>(HRESULT_FROM_WIN32(ec.value()));
+    }
     auto obj = std::make_shared<GameSaveContainerHandleObj>();
     obj->rootDir = rootDir;
     obj->containerDir = containerDir;
     obj->containerName = name;
-    const auto handle = state.AllocateHandle();
-    state.containers.emplace(handle, std::move(obj));
-    *outContainer = handle;
+    {
+        auto& state = GetGameSaveState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        const auto handle = state.AllocateHandle();
+        state.containers.emplace(handle, std::move(obj));
+        *outContainer = handle;
+    }
     if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {

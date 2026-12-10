@@ -13,6 +13,7 @@
 #include "../memory/scarlett_writable_buffer_publication.h"
 #include "../memory/scarlett_writable_buffer_use.h"
 #include "../scarlett_gpu_written_tracker.h"
+#include "../../common/telemetry_file.h"
 
 #include <algorithm>
 #include <array>
@@ -93,25 +94,14 @@ inline bool HasAnyVbCloseRefreshNeeded(const ScarlettCommandList* self) noexcept
     return false;
 }
 
-void AppendCloseFailLogLine(const char* msg, int len) noexcept
+template <size_t Size>
+void AppendCloseFailLogLine(const char (&msg)[Size], int len) noexcept
 {
-    if (!msg || len <= 0) {
-        return;
-    }
+    if (len <= 0) return;
     OutputDebugStringA(msg);
-    wchar_t telPath[MAX_PATH]{};
-    const DWORD tlen = GetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", telPath, MAX_PATH - 20u);
-    if (tlen > 0u && tlen < MAX_PATH - 20u) {
-        wchar_t failPath[MAX_PATH]{};
-        std::swprintf(failPath, MAX_PATH, L"%ls.close_fail.txt", telPath);
-        HANDLE fh = CreateFileW(failPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (fh != INVALID_HANDLE_VALUE) {
-            DWORD written = 0u;
-            WriteFile(fh, msg, static_cast<DWORD>(len), &written, nullptr);
-            CloseHandle(fh);
-        }
-    }
+    // snprintf returns the full length even when the output buffer was truncated.
+    const size_t bytes = (std::min)(static_cast<size_t>(len), Size - 1u);
+    (void)AppendTelemetryBytes(L".close_fail.txt", msg, bytes);
 }
 
 struct PooledNativeCommandList {
@@ -645,7 +635,7 @@ void LogComputeBufferAliasFailure(
         static_cast<UINT>(hasStandaloneLayout(failure.peer.resource)),
         static_cast<UINT>(hasFamilyLayout(failure.peer.resource)), static_cast<UINT>(peer.isProjectedBuffer),
         coverageDetails);
-    AppendCloseFailLogLine(msg, (std::min)(n, static_cast<int>(sizeof(msg) - 1u)));
+    AppendCloseFailLogLine(msg, n);
 }
 
 void ScarlettCommandList::RecordFailure(const char* opName, UINT slot, void* caller, HRESULT hr,
@@ -798,33 +788,18 @@ public:
         DXGI_FORMAT outputFmt,
         UINT outW,
         UINT outH,
-        ID3D12Resource* keepAliveScratch) noexcept override
+        ID3D12Resource*) noexcept override
     {
         if (!owner_) {
             return;
         }
-        const auto retain = [this](ID3D12Resource* res) noexcept {
-            if (!res) {
-                return;
-            }
-            try {
-                owner_->clearResources.emplace_back(res);
-            } catch (...) {
-            }
-        };
-        retain(colorIn);
-        if (outputOut != colorIn) {
-            retain(outputOut);
-        }
-        if (keepAliveScratch != colorIn && keepAliveScratch != outputOut) {
-            retain(keepAliveScratch);
-        }
-        MarkListDirty(owner_, kDirtyClearRes);
-        if (outputOut) {
-            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(outputOut, 0ull, UINT64_MAX);
-        }
+        // The external resource scope owns retention and publication of GPU writes.
+        // This notification only publishes pass metadata and optional capture.
         if (owner_->activePassShared && outputOut) {
-            owner_->activePassShared->RecordExternalUpscaleOutput(colorIn, outputOut, outputFmt, outW, outH);
+            const bool reactiveMask = outW == 0u && outH == 0u;
+            if (!reactiveMask) {
+                owner_->activePassShared->RecordExternalUpscaleOutput(colorIn, outputOut, outputFmt, outW, outH);
+            }
             if (pc_compat::ScarlettPassProbeCapture::IsEnabled() &&
                 owner_->desktop && !owner_->closed &&
                 owner_->desktop->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -856,7 +831,7 @@ public:
                             probeScope));
                     if (probeBracketed) {
                         if (auto probeLease = pc_compat::ScarlettPassProbeCapture::TryRecordExternalUpscale(
-                                dev, owner_->desktop.Get(), frame, colorIn, outputOut, outputFmt)) {
+                                dev, owner_->desktop.Get(), frame, colorIn, outputOut, outputFmt, reactiveMask)) {
                             try {
                                 owner_->gbufferDrawBeforeLeases.push_back(std::move(probeLease));
                             } catch (...) {

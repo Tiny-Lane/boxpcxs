@@ -1,7 +1,9 @@
 #pragma once
 #include <windows.h>
 #include <filesystem>
+#include <span>
 #include <string>
+#include <string_view>
 #include <atomic>
 
 namespace boxpcxs::host {
@@ -20,7 +22,10 @@ struct TitleMapping {
 
 int InspectImage(const std::filesystem::path& path);
 int PrepareExecutableFile(const std::filesystem::path& source, const std::filesystem::path& destination);
-int LaunchExecutable(const std::filesystem::path& path);
+using TitleArguments = std::span<wchar_t* const>;
+std::wstring QuoteWindowsArgument(std::wstring_view argument);
+void InitializeTitleRuntime() noexcept;
+int LaunchExecutable(const std::filesystem::path& path, TitleArguments arguments);
 int RunPreparedExecutable(TitleMapping& mapping, const std::filesystem::path& original,
-                          const std::filesystem::path& prepared);
+                          const std::filesystem::path& prepared, TitleArguments arguments);
 }

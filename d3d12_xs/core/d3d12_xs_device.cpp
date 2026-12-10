@@ -4,7 +4,6 @@
 #include "../scarlett_resource_bridge.h"
 #include "../hwrt/scarlett_hwrt.h"
 #include "../memory/scarlett_backing_budget.h"
-#include "../../xg_xs/xg_xs_abi.h"
 
 #include <limits>
 
@@ -147,141 +146,6 @@ bool LookupCommandSignatureMeta(
     return SUCCEEDED(signature->GetPrivateData(kCommandSignatureMetaGuid, &size, &outMeta)) &&
         size == sizeof(outMeta);
 }
-
-namespace {
-
-bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
-                                  D3D12_RESOURCE_ALLOCATION_INFO& out) noexcept
-{
-    if (desc.SampleDesc.Count != 1u || desc.SampleDesc.Quality != 0u) {
-        return false;
-    }
-    const UINT encodedLayout = static_cast<UINT>(desc.Layout);
-    const bool nonRtDs =
-        (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                       D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0u;
-
-    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-        if (desc.MipLevels != 1u) {
-            return false;
-        }
-        const rdna2::Format fmt = rdna2::describe(desc.Format);
-        if (fmt.bytes == 0u || !std::has_single_bit(fmt.bytes) || fmt.bytes > 16u || fmt.texels != 1u) {
-            return false;
-        }
-        using scarlett_format_policy_detail::SafeMulU64;
-        const auto volumeBytes = [elementBytes = fmt.bytes](UINT64 w, UINT64 h, UINT64 d) noexcept {
-            return SafeMulU64(SafeMulU64(w, h), SafeMulU64(d, elementBytes));
-        };
-        // The allocation entry validates nonzero Gen9 volume extents first.
-        const UINT64 rawBytes = volumeBytes(desc.Width, desc.Height, desc.DepthOrArraySize);
-        if (rawBytes == UINT64_MAX) return false;
-        const bool explicit64KiB =
-            (encodedLayout >= (0x100u | XG_SWIZZLE_MODE_64KB_Z) &&
-             encodedLayout <= (0x100u | XG_SWIZZLE_MODE_64KB_R_X) &&
-             !(encodedLayout >= (0x100u | XG_SWIZZLE_MODE_4KB_Z_X) &&
-               encodedLayout <= (0x100u | XG_SWIZZLE_MODE_4KB_R_X))) ||
-            desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
-        // Title callers may force Layout=0x105 (4KB_S) on TEXTURE3D before querying
-        // GetResourceAllocationInfo, even when Alignment=0 (>64 KiB) promotes to 64 KiB 3D tiling.
-        const bool promoted3dLayout =
-            desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
-            (encodedLayout >= (0x100u | XG_SWIZZLE_MODE_4KB_Z) &&
-             encodedLayout <= (0x100u | XG_SWIZZLE_MODE_4KB_R)) ||
-            (encodedLayout >= (0x100u | XG_SWIZZLE_MODE_4KB_Z_X) &&
-             encodedLayout <= (0x100u | XG_SWIZZLE_MODE_4KB_R_X));
-        const bool implicit64KiB =
-            promoted3dLayout &&
-            (desc.Alignment == 0u ||
-             desc.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT ||
-             (desc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
-              rawBytes > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)) &&
-            nonRtDs;
-        if (!explicit64KiB && !implicit64KiB) {
-            return false;
-        }
-        // D3D12 Standard Swizzle / ttdb_graphics 64 KiB 3D tile shapes (width x height x depth)
-        // for 1/2/4/8/16 B/elem. Explicit 64KB_S / 64KB_S_X uses RDNA2 tile64KiB_3D (2B = 32x32x32).
-        const bool explicit64kS =
-            encodedLayout == (0x100u | XG_SWIZZLE_MODE_64KB_S) ||
-            encodedLayout == (0x100u | XG_SWIZZLE_MODE_64KB_S_X);
-        const UINT idx = static_cast<UINT>(std::countr_zero(fmt.bytes));
-        constexpr UINT kTileW[5] = {64u, 64u, 32u, 32u, 16u};
-        constexpr UINT kTileH[5] = {32u, 32u, 32u, 16u, 16u};
-        constexpr UINT kTileD[5] = {32u, 16u, 16u, 16u, 16u};
-        const UINT tileW = explicit64kS ? rdna2::tile64KiB_3D[idx].width() : kTileW[idx];
-        const UINT tileH = explicit64kS ? rdna2::tile64KiB_3D[idx].height() : kTileH[idx];
-        const UINT tileD = explicit64kS ? rdna2::tile64KiB_3D[idx].depth() : kTileD[idx];
-        const auto tileExtent = [](UINT64 extent, UINT tile) noexcept {
-            return SafeMulU64(1ull + (extent - 1ull) / tile, tile);
-        };
-        const UINT64 bytes = volumeBytes(tileExtent(desc.Width, tileW),
-            tileExtent(desc.Height, tileH), tileExtent(desc.DepthOrArraySize, tileD));
-        if (bytes == UINT64_MAX || bytes == 0u || bytes % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT != 0u) {
-            return false;
-        }
-        out = {bytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
-        return true;
-    }
-
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-        desc.Alignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
-        return false;
-    }
-
-    const bool explicit4KiB =
-        (encodedLayout >= (0x100u | XG_SWIZZLE_MODE_4KB_Z) &&
-         encodedLayout <= (0x100u | XG_SWIZZLE_MODE_4KB_R)) ||
-        (encodedLayout >= (0x100u | XG_SWIZZLE_MODE_4KB_Z_X) &&
-         encodedLayout <= (0x100u | XG_SWIZZLE_MODE_4KB_R_X));
-    const bool implicit4KiB =
-        desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
-        nonRtDs;
-    if (!explicit4KiB && !implicit4KiB) {
-        return false;
-    }
-    if (pc_compat::uma_upload_detail::IsDepthOrMultiPlaneFormat(desc.Format) ||
-        desc.Width == 0ull || desc.Width > pc_compat::uma_upload_detail::kMaxTextureDimension ||
-        desc.Height == 0u || desc.Height > pc_compat::uma_upload_detail::kMaxTextureDimension ||
-        desc.DepthOrArraySize == 0u || desc.DepthOrArraySize > pc_compat::uma_upload_detail::kMaxTextureArrayOrDepth) {
-        return false;
-    }
-
-    const rdna2::Format fmt = rdna2::describe(desc.Format);
-    if (fmt.bytes == 0u || !std::has_single_bit(fmt.bytes) || fmt.bytes > 16u || fmt.texels == 0u) {
-        return false;
-    }
-
-    const UINT width = static_cast<UINT>(desc.Width);
-    const UINT height = desc.Height;
-    const UINT slices = static_cast<UINT>(desc.DepthOrArraySize);
-    const UINT maxMips = static_cast<UINT>(std::bit_width((std::max)(width, height)));
-    const UINT mipLevels = desc.MipLevels ? static_cast<UINT>(desc.MipLevels) : maxMips;
-    if (mipLevels == 0u || mipLevels > maxMips || mipLevels > XG_MAX_MIPS) {
-        return false;
-    }
-
-    const rdna2::Pattern& pattern = rdna2::tile4KiB[static_cast<UINT>(std::countr_zero(fmt.bytes))];
-    const XG_SWIZZLE_MODE swizzleMode = explicit4KiB
-        ? static_cast<XG_SWIZZLE_MODE>(encodedLayout & 0xFFu)
-        : XG_SWIZZLE_MODE_4KB_S;
-    const auto chain = rdna2::planTiledMipChain(
-        mipLevels, width, height, fmt,
-        pattern.pitchWidth, pattern.pitchHeight, 1u,
-        /*thick=*/false, /*volume=*/false, swizzleMode);
-    if (!chain.valid) {
-        return false;
-    }
-    const UINT64 sliceBytes = static_cast<UINT64>(chain.slabStrideBytes);
-    const UINT64 bytes = sliceBytes * static_cast<UINT64>(slices);
-    if (bytes == 0ull || bytes % D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT != 0ull) {
-        return false;
-    }
-    out = {bytes, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT};
-    return true;
-}
-
-} // namespace
 
 void RegisterPrimaryDesktopDeviceForCrashForensics(ID3D12Device* device) noexcept;
 void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept;
@@ -454,7 +318,8 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
 {
     if (!HasValidScarlettResourceShape(requestedDesc) ||
         requestedDesc.SampleDesc.Count > D3D12_MAX_MULTISAMPLE_SAMPLE_COUNT ||
-        (requestedDesc.Alignment && !std::has_single_bit(requestedDesc.Alignment))) {
+        (requestedDesc.Alignment && !std::has_single_bit(requestedDesc.Alignment)) ||
+        rdna2::isVariableSwizzleMode(rdna2::decodeExplicitTextureLayout(static_cast<UINT>(requestedDesc.Layout)))) {
         return {UINT64_MAX, 0ull};
     }
     // Streamed archive reads use this size before creating a desktop resource.
@@ -467,7 +332,7 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
         requestedDesc.Flags, requestedDesc.Dimension) & ~D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY;
     desktopDesc.Flags = originalFlags;
     bool usePackedHdrTitleFootprint = false;
-    if (desktopDesc.Layout > D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) {
+    if (hasTiledAllocation || desktopDesc.Layout > D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) {
         desktopDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     }
     if (desktopDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
@@ -520,33 +385,15 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
                              static_cast<unsigned long long>(result.SizeInBytes), static_cast<unsigned long long>(result.Alignment),
                              static_cast<unsigned long long>(newBytes), static_cast<unsigned long long>(newAlign));
         };
-        if (requestedDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-            requestedDesc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
-            // Streamed 4 KiB tiled 2D textures must match Scarlett RDNA2 exact page counts
-            // (e.g. 128x128 BC1 mips=8 = 0x3000 vs desktop 0x4000) so RDS5 chunk reads never overrun.
-            if (result.SizeInBytes != tiledAllocation.SizeInBytes ||
-                result.Alignment != tiledAllocation.Alignment) {
-                static std::atomic<UINT> s_tiledAllocTraceCount{0u};
-                const UINT traceIndex = s_tiledAllocTraceCount.fetch_add(1u, std::memory_order_relaxed);
-                if (traceIndex < 64u) {
-                    traceTiledAdjust(traceIndex, tiledAllocation.SizeInBytes, tiledAllocation.Alignment);
-                }
-                result = tiledAllocation;
+        if (result.SizeInBytes != tiledAllocation.SizeInBytes || result.Alignment != tiledAllocation.Alignment) {
+            static std::atomic<UINT> s_tiledAllocTraceCount{0u};
+            const UINT traceIndex = s_tiledAllocTraceCount.fetch_add(1u, std::memory_order_relaxed);
+            if (traceIndex < 64u) {
+                traceTiledAdjust(traceIndex, tiledAllocation.SizeInBytes, tiledAllocation.Alignment);
             }
-        } else {
-            const UINT64 effectiveAlignment = (std::max)(result.Alignment, tiledAllocation.Alignment);
-            const UINT64 minBytes = effectiveAlignment
-                ? ((tiledAllocation.SizeInBytes + effectiveAlignment - 1ull) & ~(effectiveAlignment - 1ull))
-                : tiledAllocation.SizeInBytes;
-            if (result.SizeInBytes < minBytes || result.Alignment < effectiveAlignment) {
-                static std::atomic<UINT> s_tiledAlloc3dTraceCount{0u};
-                const UINT traceIndex = s_tiledAlloc3dTraceCount.fetch_add(1u, std::memory_order_relaxed);
-                const UINT64 finalBytes = (std::max)(result.SizeInBytes, minBytes);
-                if (traceIndex < 64u || requestedDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-                    traceTiledAdjust(traceIndex, finalBytes, effectiveAlignment);
-                }
-                result = {finalBytes, effectiveAlignment};
-            }
+            // This is the title's tiled allocation. Desktop allocations for
+            // the replacement resource are accounted for separately.
+            result = tiledAllocation;
         }
     }
     if (desktopDesc.Flags != originalFlags) {

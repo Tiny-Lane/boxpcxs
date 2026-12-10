@@ -2972,26 +2972,19 @@ public:
         if (!device || sizeBytes == 0ull) {
             return false;
         }
-        const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(device);
         const UINT64 effectiveAlign = (alignment > 16ull) ? alignment : 16ull;
         if (sizeBytes > kMaxSlabBytes) {
-            bool usedOneShotBar = false;
-            if (!CreateOneShotStaging(device, sizeBytes, false,
-                                      outResource, outMapped, outNeedsUnmap, usedOneShotBar)) {
+            if (!CreateOneShotStaging(device, sizeBytes, outResource, outMapped)) {
                 return false;
             }
+            outNeedsUnmap = true;
             g_umaCopySyncTelemetry.systemCopyBytes.fetch_add(sizeBytes, std::memory_order_relaxed);
             return true;
         }
 
-        const UINT64 dynamicMaxBarCopyBytes = kBarCopyBytes;
-        const UINT64 dynamicMaxBarBudgetBytes = kMaxBarBudgetBytes;
         const bool preferBar =
-            allowBar &&
-            headroom.hardwareSupported &&
-            !headroom.localVramUnderPressure &&
-            dynamicMaxBarBudgetBytes >= kInitialSlabBytes &&
-            sizeBytes <= dynamicMaxBarCopyBytes;
+            allowBar && sizeBytes <= kBarCopyBytes &&
+            pc_compat::SupportsDiscreteGpuUploadHeap(pc_compat::QueryCachedMemoryArchitecture(device));
         std::lock_guard<std::mutex> lock(mutex_);
         ++useSeq_;
 
@@ -3041,35 +3034,31 @@ public:
         const UINT64 targetSlabBytes =
             (std::min)(kMaxSlabBytes, (std::max)(roundedSize, nextSlabBytes_));
 
-        bool canCreateBar = false;
-        if (!chosen && preferBar &&
-            targetSlabBytes <= dynamicMaxBarBudgetBytes &&
-            barBytes <= dynamicMaxBarBudgetBytes - targetSlabBytes) {
-            canCreateBar = true;
-        }
-        if (!chosen && !canCreateBar && systemFallback) {
-            chosen = systemFallback;
-            chosenOffset = systemOffset;
-        }
         if (!chosen) {
-            auto created = CreateSlab(device, targetSlabBytes, canCreateBar);
-            if (!created) {
-                return false;
+            static_assert(kMaxSlabBytes <= kMaxBarBudgetBytes);
+            const auto account = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount();
+            const bool canCreateBar = preferBar && barBytes <= kMaxBarBudgetBytes - targetSlabBytes &&
+                targetSlabBytes <= pc_compat::AvailableTrackedBarUploadBytes(account.get());
+            if (!canCreateBar && systemFallback) {
+                chosen = systemFallback;
+                chosenOffset = systemOffset;
+            } else {
+                auto created = CreateSlab(device, targetSlabBytes, canCreateBar, account);
+                if (!created) {
+                    return false;
+                }
+                if (nextSlabBytes_ < kMaxSlabBytes) {
+                    const UINT64 grown = (std::max)(nextSlabBytes_, targetSlabBytes);
+                    nextSlabBytes_ = (grown <= (kMaxSlabBytes / 2ull)) ? (grown * 2ull) : kMaxSlabBytes;
+                }
+                try {
+                    slabs_.push_back(std::move(created));
+                } catch (...) {
+                    return false;
+                }
+                chosen = slabs_.back().get();
+                chosenOffset = 0ull;
             }
-            if (created->isGpuUploadHeap) {
-                barBytes += created->capacity;
-            }
-            if (nextSlabBytes_ < kMaxSlabBytes) {
-                const UINT64 grown = (std::max)(nextSlabBytes_, targetSlabBytes);
-                nextSlabBytes_ = (grown <= (kMaxSlabBytes / 2ull)) ? (grown * 2ull) : kMaxSlabBytes;
-            }
-            try {
-                slabs_.push_back(std::move(created));
-            } catch (...) {
-                return false;
-            }
-            chosen = slabs_.back().get();
-            chosenOffset = 0ull;
         }
 
         outResource = chosen->buffer;
@@ -3080,23 +3069,6 @@ public:
         auto& stagedBytes = chosen->isGpuUploadHeap ? g_umaCopySyncTelemetry.barCopyBytes
                                                    : g_umaCopySyncTelemetry.systemCopyBytes;
         stagedBytes.fetch_add(sizeBytes, std::memory_order_relaxed);
-
-        if (barBytes > dynamicMaxBarBudgetBytes) {
-            for (auto it = slabs_.begin(); it != slabs_.end() && barBytes > dynamicMaxBarBudgetBytes;) {
-                const auto& s = *it;
-                if (s && s.get() != chosen && s->deviceKey == device && s->isGpuUploadHeap && s->buffer &&
-                    s->cursor == 0ull && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get())) {
-                    const UINT64 cap = s->capacity;
-                    it = slabs_.erase(it);
-                    barBytes = (barBytes >= cap) ? (barBytes - cap) : 0ull;
-                    if (idleCount > 0u) {
-                        --idleCount;
-                    }
-                } else {
-                    ++it;
-                }
-            }
-        }
 
         if (idleCount > kMaxIdleSlabsToKeep) {
             size_t dropped = 0u;
@@ -3150,12 +3122,9 @@ private:
     static HRESULT CreateUploadBuffer(
         ID3D12Device* device,
         UINT64 widthBytes,
-        bool tryGpuUpload,
-        ComPtr<ID3D12Resource>& outBuf,
-        bool& outUsedGpuUpload) noexcept
+        D3D12_HEAP_TYPE heapType,
+        ComPtr<ID3D12Resource>& outBuf) noexcept
     {
-        outBuf.Reset();
-        outUsedGpuUpload = false;
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         desc.Width = widthBytes;
@@ -3167,39 +3136,28 @@ private:
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-        if (tryGpuUpload) {
-            D3D12_HEAP_PROPERTIES gpuHeap{};
-            gpuHeap.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
-            gpuHeap.CreationNodeMask = 1u;
-            gpuHeap.VisibleNodeMask = 1u;
-            if (SUCCEEDED(device->CreateCommittedResource(
-                    &gpuHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                    D3D12_RESOURCE_STATE_COMMON, nullptr,
-                    IID_PPV_ARGS(outBuf.GetAddressOf()))) && outBuf) {
-                outUsedGpuUpload = true;
-                return S_OK;
-            }
-            outBuf.Reset();
-        }
-
-        D3D12_HEAP_PROPERTIES uploadHeap{};
-        uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        uploadHeap.CreationNodeMask = 1u;
-        uploadHeap.VisibleNodeMask = 1u;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = heapType;
+        heap.CreationNodeMask = 1u;
+        heap.VisibleNodeMask = 1u;
+        const auto initialState = heapType == D3D12_HEAP_TYPE_GPU_UPLOAD
+            ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_GENERIC_READ;
         return device->CreateCommittedResource(
-            &uploadHeap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-            IID_PPV_ARGS(outBuf.GetAddressOf()));
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
+            IID_PPV_ARGS(outBuf.ReleaseAndGetAddressOf()));
     }
 
     static std::unique_ptr<UmaCopyStagingSlab> CreateSlab(
-        ID3D12Device* device, UINT64 slabBytes, bool tryGpuUpload) noexcept
+        ID3D12Device* device, UINT64 slabBytes, bool tryGpuUpload,
+        const std::shared_ptr<pc_compat::PhysicalMemoryAccount>& account) noexcept
     {
         ComPtr<ID3D12Resource> buffer;
-        bool usedGpuUpload = false;
-        if (FAILED(CreateUploadBuffer(device, slabBytes, tryGpuUpload,
-                                      buffer, usedGpuUpload)) || !buffer) {
-            return nullptr;
+        const bool usedGpuUpload = tryGpuUpload && SUCCEEDED(
+            CreateUploadBuffer(device, slabBytes, D3D12_HEAP_TYPE_GPU_UPLOAD, buffer)) && buffer;
+        if (!usedGpuUpload) {
+            if (FAILED(CreateUploadBuffer(device, slabBytes, D3D12_HEAP_TYPE_UPLOAD, buffer)) || !buffer) {
+                return nullptr;
+            }
         }
         void* mappedPtr = nullptr;
         const D3D12_RANGE emptyRange{0, 0};
@@ -3217,13 +3175,13 @@ private:
         slab->capacity = slabBytes;
         slab->cursor = 0ull;
         slab->isGpuUploadHeap = usedGpuUpload;
-        if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
+        if (account) {
             if (usedGpuUpload) {
-                budget->RecordPooledGpuUploadAlloc(slabBytes);
+                account->RecordPooledGpuUploadAlloc(slabBytes);
             } else {
-                budget->RecordStagingAlloc(slabBytes);
+                account->RecordStagingAlloc(slabBytes);
             }
-            slab->budgetWeak = budget;
+            slab->budgetWeak = account;
             slab->accountedInBudget = true;
         }
         if (usedGpuUpload) {
@@ -3237,21 +3195,15 @@ private:
     static bool CreateOneShotStaging(
         ID3D12Device* device,
         UINT64 sizeBytes,
-        bool tryGpuUpload,
         ComPtr<ID3D12Resource>& outResource,
-        std::byte*& outMapped,
-        bool& outNeedsUnmap,
-        bool& outUsedGpuUpload) noexcept
+        std::byte*& outMapped) noexcept
     {
-        outUsedGpuUpload = false;
         if (sizeBytes > UINT64_MAX - 4095ull) {
             return false;
         }
         const UINT64 allocWidth = (sizeBytes + 4095ull) & ~4095ull;
         ComPtr<ID3D12Resource> buffer;
-        bool usedGpuUpload = false;
-        if (FAILED(CreateUploadBuffer(device, allocWidth, tryGpuUpload,
-                                      buffer, usedGpuUpload)) || !buffer) {
+        if (FAILED(CreateUploadBuffer(device, allocWidth, D3D12_HEAP_TYPE_UPLOAD, buffer)) || !buffer) {
             return false;
         }
         void* mappedPtr = nullptr;
@@ -3262,16 +3214,12 @@ private:
         if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
             // A dedicated buffer bypasses the slab owner. Track its committed
             // footprint until recordings and any other native references are released.
-            const auto pool = usedGpuUpload ? pc_compat::PhysicalMemoryPool::Bind
-                                            : pc_compat::PhysicalMemoryPool::Upload;
             (void)pc_compat::PhysicalAllocationLeaseTag::TagCommittedResource(
-                budget, device, buffer.Get(), pool, 0ull,
+                budget, device, buffer.Get(), pc_compat::PhysicalMemoryPool::Upload, 0ull,
                 pc_compat::PhysicalBackingConsumer::Staging);
         }
         outResource = std::move(buffer);
         outMapped = static_cast<std::byte*>(mappedPtr);
-        outNeedsUnmap = true;
-        outUsedGpuUpload = usedGpuUpload;
         return true;
     }
 

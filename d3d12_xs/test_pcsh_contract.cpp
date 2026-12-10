@@ -1,6 +1,6 @@
 #include "scarlett_translated_shader_cache.h"
 #include "translated/translated_pipeline_library.h"
-#include "scarlett_sha256.h"
+#include "../common/sha256.h"
 #include "translated/compute_resource_access.h"
 #include "translated/graphics_resource_access.h"
 #include "translated/translated_rectlist.h"
@@ -19,6 +19,8 @@
 namespace {
 using namespace pc_compat::translated_shader_cache;
 constexpr char kPreciseClassificationProbe[] = "--pcsh-precise-classification-probe";
+constexpr char kGraphicsRootIndexOnProbe[] = "--pcsh-graphics-root-index-on";
+constexpr char kGraphicsRootIndexOffProbe[] = "--pcsh-graphics-root-index-off";
 constexpr size_t kHeader = 48u;
 constexpr size_t kIndex = 68u;
 constexpr size_t kPayload = kHeader + 2u * kIndex;
@@ -1307,10 +1309,100 @@ bool CheckRectListSignatureHash()
     return ComputeRectListSignatureHash(sig) == 0xa384fcd5ec0bef39ull;
 }
 
+bool CheckRectListPrimitiveIdSignature()
+{
+    const auto makeSignature = [](bool pixel) {
+        constexpr size_t chunk = 36u;
+        constexpr size_t payload = chunk + 8u;
+        constexpr size_t first = payload + 8u;
+        constexpr size_t stride = 32u;
+        constexpr char names[] = "SV_Position\0TEXCOORD\0SV_PrimitiveID\0";
+        const uint32_t count = pixel ? 4u : 3u;
+        const auto strings = first + count * stride;
+        std::vector<uint8_t> data(strings + sizeof(names));
+        std::memcpy(data.data(), "DXBC", 4u);
+        Put(data, 20u, 1u);
+        Put(data, 24u, static_cast<uint32_t>(data.size()));
+        Put(data, 28u, 1u);
+        Put(data, 32u, static_cast<uint32_t>(chunk));
+        std::memcpy(data.data() + chunk, pixel ? "ISG1" : "OSG1", 4u);
+        Put(data, chunk + 4u, static_cast<uint32_t>(data.size() - payload));
+        Put(data, payload, count);
+        Put(data, payload + 4u, 8u);
+        std::memcpy(data.data() + strings, names, sizeof(names));
+        const auto putElement = [&](uint32_t i, uint32_t name, uint32_t semanticIndex,
+                                    D3D_NAME semantic, D3D_REGISTER_COMPONENT_TYPE component,
+                                    uint32_t reg, uint8_t mask) {
+            const size_t element = first + i * stride;
+            Put(data, element + 4u, static_cast<uint32_t>(strings - payload) + name);
+            Put(data, element + 8u, semanticIndex);
+            Put(data, element + 12u, static_cast<uint32_t>(semantic));
+            Put(data, element + 16u, static_cast<uint32_t>(component));
+            Put(data, element + 20u, reg);
+            Put(data, element + 24u, mask);
+        };
+        putElement(0u, 0u, 0u, D3D_NAME_POSITION, D3D_REGISTER_COMPONENT_FLOAT32, 0u, 15u);
+        putElement(1u, 12u, 0u, D3D_NAME_UNDEFINED, D3D_REGISTER_COMPONENT_FLOAT32, 1u, 1u);
+        if (pixel) {
+            // DXC packs PrimitiveID alongside the nointerpolation TEXCOORD0.
+            putElement(2u, 21u, 0u, D3D_NAME_PRIMITIVE_ID, D3D_REGISTER_COMPONENT_UINT32, 1u, 2u);
+        }
+        putElement(count - 1u, 12u, 1u, D3D_NAME_UNDEFINED, D3D_REGISTER_COMPONENT_FLOAT32, 2u, 3u);
+        return data;
+    };
+    const auto vs = makeSignature(false);
+    const auto ps = makeSignature(true);
+    pc_compat::translated_gfx::RectListGsCache cache;
+    const auto plain = cache.GetOrSynthesize(vs);
+    const auto pair = cache.GetOrSynthesize(vs, ps);
+    if (!plain || !pair || pair->signatureHash == plain->signatureHash ||
+        cache.GetOrSynthesize(vs, ps) != pair) return false;
+    std::span<const uint8_t> isg, osg, psv;
+    return detail::FindDxbcChunk(pair->dxil, "ISG1", isg) && detail::ReadU32(isg.data()) == 3u &&
+        detail::FindDxbcChunk(pair->dxil, "OSG1", osg) && detail::ReadU32(osg.data()) == 4u &&
+        detail::ReadU32(osg.data() + 8u + 2u * 32u + 12u) == D3D_NAME_PRIMITIVE_ID &&
+        detail::FindDxbcChunk(pair->dxil, "PSV0", psv) && psv[4u + 26u] == 6u;
+}
+
+bool CheckGraphicsRootIndexGate(bool expectedEnabled)
+{
+    if (GraphicsRootIndexedViewsEnabled() != expectedEnabled) return false;
+    auto bytes = MakePack();
+    std::vector<uint8_t> source(32u);
+    std::memcpy(source.data(), "DXBC", 4u);
+    Put(source, 20u, 1u);
+    Put(source, 24u, 32u);
+    const auto sha = pc_compat::ComputeSha256Array(source.data(), source.size());
+    std::memcpy(bytes.data() + kHeader, sha.data(), sha.size());
+    std::memset(bytes.data() + kHeader + kIndex, 0xFF, 32u);
+    std::memcpy(bytes.data() + kPayload + 56u, sha.data(), sha.size());
+    Put(bytes, kHeader + 52u, kFeatRootIndexedViews);
+    Put(bytes, kPayload + 104u, kFeatRootIndexedViews);
+    TempFile file;
+    PackCache pack;
+    const D3D12_SHADER_BYTECODE shader{source.data(), source.size()};
+    ShaderAuditEntry audit{};
+    if (!file.Write(bytes) || !pack.Open(file.path) ||
+        pack.FindMatchingEntry(Stage::Compute, shader, 0u, &audit) ||
+        audit.rejectedFeatureBits != kFeatRootIndexedViews) return false;
+    pack.Close();
+    Put(bytes, kHeader + 48u, static_cast<uint32_t>(Stage::Vertex));
+    Put(bytes, kPayload + 8u, static_cast<uint32_t>(Stage::Vertex));
+    if (!file.Write(bytes) || !pack.Open(file.path)) return false;
+    const uint32_t rejectMask = GraphicsRootIndexedViewsEnabled() ? 0u : kFeatRootIndexedViews;
+    return (pack.FindMatchingEntry(Stage::Vertex, shader, rejectMask) != nullptr) == expectedEnabled;
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string_view(argv[1]) == kPreciseClassificationProbe) {
         return TestPreciseDirectHeapClassification(MakePack()) ? 0 : 1;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == kGraphicsRootIndexOnProbe) {
+        return CheckGraphicsRootIndexGate(true) ? 0 : 1;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == kGraphicsRootIndexOffProbe) {
+        return CheckGraphicsRootIndexGate(false) ? 0 : 1;
     }
     namespace tr = pc_compat::test_runner;
 
@@ -1356,6 +1448,21 @@ int main(int argc, char** argv)
          "RectList signature FNV-1a fixed vectors (empty and two-element)",
          [&](const tr::CaseContext&) {
              return wrap(CheckRectListSignatureHash(), "rectlist signature hash failed");
+         }},
+        {"rectlist_primitive_id", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "RECTLIST GS synthesis and packed PrimitiveID output signature",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckRectListPrimitiveIdSignature(), "rectlist PrimitiveID synthesis failed");
+         }},
+        {"graphics_root_index_gate", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Root-indexed graphics opt-in leaves the compute PCSH gate closed",
+         [&](const tr::CaseContext&) {
+             constexpr wchar_t env[] = L"PC_COMPAT_D3D12_GRAPHICS_ROOT_INDEXED_VIEWS";
+             return wrap(pc_compat::test_fixtures::RunSelfWithEnvironment(
+                             env, L"1", tr::Utf8ToWide(kGraphicsRootIndexOnProbe), 15000u) &&
+                         pc_compat::test_fixtures::RunSelfWithEnvironment(
+                             env, L"0", tr::Utf8ToWide(kGraphicsRootIndexOffProbe), 15000u),
+                         "graphics/compute root-indexed view gates failed");
          }},
         {"pack_and_record_validation", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "PCSH pack header v1, record v1 rejection, and v2/v3/v4 trailer validation",

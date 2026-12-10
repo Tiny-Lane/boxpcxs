@@ -729,15 +729,27 @@ inline pc_compat::test_runner::CaseResult RunC06ConcurrentRemapAndVirtualProtect
                 (detail::g_oraclePublishFaultCount.load(std::memory_order_relaxed) - faultBeforeE);
             const uint64_t faultDeltaE =
                 detail::g_oraclePublishFaultCount.load(std::memory_order_relaxed) - faultBeforeE;
+            const bool cacheClearedE = detail::g_oraclePublishCacheClearedAfterFault.load(std::memory_order_acquire);
+            const UINT64 roValueE = *reinterpret_cast<const volatile UINT64*>(
+                static_cast<const std::byte*>(pageE) + 65536ull);
+            const UINT64 rwValueE = *reinterpret_cast<const volatile UINT64*>(
+                static_cast<const std::byte*>(pageE) + 65528ull);
             if (!submittedE || hrE != HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) ||
                 statusE != HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) || pubE != 0ull || rejectedE != 1ull ||
-                (faultDeltaE == 1ull &&
-                 !detail::g_oraclePublishCacheClearedAfterFault.load(std::memory_order_acquire)) ||
-                *reinterpret_cast<const volatile UINT64*>(static_cast<const std::byte*>(pageE) + 65536ull) !=
-                    0x0B0B0B0B0B0B0B0Bull ||
-                *reinterpret_cast<const volatile UINT64*>(static_cast<const std::byte*>(pageE) + 65528ull) != kEInVal) {
+                (faultDeltaE == 1ull && !cacheClearedE) ||
+                roValueE != 0x0B0B0B0B0B0B0B0Bull || rwValueE != kEInVal) {
                 (void)::VirtualProtect(granule1E, 65536u, PAGE_READWRITE, &oldProt);
-                return CaseResult::Fail("First-QWORD-of-readonly-granule write was not rejected in C06 Part E");
+                // Distinguish an actual write from a completion/status race or a missing gate call.
+                char message[256]{};
+                std::snprintf(message, sizeof(message),
+                    "C06 Part E RO rejection: submit=%u hr=0x%08lX status=0x%08lX pub=%llu "
+                    "rejected=%llu fault=%llu cacheCleared=%u ro=0x%llX rw=0x%llX",
+                    static_cast<unsigned>(submittedE), static_cast<unsigned long>(hrE),
+                    static_cast<unsigned long>(statusE), static_cast<unsigned long long>(pubE),
+                    static_cast<unsigned long long>(rejectedE), static_cast<unsigned long long>(faultDeltaE),
+                    static_cast<unsigned>(cacheClearedE), static_cast<unsigned long long>(roValueE),
+                    static_cast<unsigned long long>(rwValueE));
+                return CaseResult::Fail(message);
             }
         }
         {

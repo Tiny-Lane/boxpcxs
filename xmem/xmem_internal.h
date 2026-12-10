@@ -18,7 +18,7 @@
 
 #include "../common/srw_lock.h"
 #include "../debug_trace.h"
-#include "../page_audit_ring.h"
+#include "../common/page_audit_ring.h"
 #include "xmem_write_watch.h"
 #include "xmem_region_metadata.h"
 #include "xmem_defer_unmap.h"
@@ -51,7 +51,6 @@ inline constexpr UINT64 kGiB = 1024ull * 1024ull * 1024ull;
 inline constexpr UINT64 kXMemMinGameBudgetMiB = 4096ull;
 inline constexpr UINT64 kXMemMaxGameBudgetMiB = 32768ull;
 inline constexpr UINT64 kXMemXssGameLimitMiB = 8192ull;
-inline constexpr UINT64 kXMemXsxGameLimitMiB = 13824ull;
 inline constexpr UINT64 kXMemXsxGpuOptLimitMiB = 10240ull;
 inline constexpr UINT64 kXMemMinGpuOptBudgetMiB = 3584ull;
 inline constexpr SIZE_T kMinAllocAlignment = 64u;
@@ -449,10 +448,7 @@ struct HeapAllocRecord {
     bool hasWriteWatch = false;
 };
 
-inline constexpr size_t kMaxSectionEpochSlots = 64u;
 inline constexpr uint32_t kSectionEpochChunkShift = 22u; // 4 MiB per chunk
-inline constexpr size_t kSectionEpochChunkCount = 1024u; // 4 GiB direct coverage before modulo wrap
-inline constexpr size_t kSectionEpochChunkMask = kSectionEpochChunkCount - 1u;
 inline constexpr UINT32 kSectionEpochMaxQueryChunks = 64u; // Up to 256 MiB contiguous section span
 
 struct XMemCompatSectionRangeEpoch {
@@ -464,16 +460,10 @@ struct XMemCompatSectionRangeEpoch {
     UINT64 mappingGen;
 };
 
-uint32_t AllocateSectionEpochSlotId() noexcept;
-void BumpSectionEpochBulk(uint32_t sectionSlotId) noexcept;
-void BumpSectionEpochRange(uint32_t sectionSlotId, UINT64 sectionOffset, SIZE_T byteCount) noexcept;
-void BumpAllSectionEpochsBulk() noexcept;
 uint64_t ReadSectionEpochRangeSum(
     uint32_t sectionSlotId, UINT32 firstChunk, UINT32 chunkCount) noexcept;
 
 struct SectionBlock {
-    static constexpr size_t kMaxMapEpochStripeCount = 4096u;
-
     HANDLE handle = nullptr;
     SIZE_T totalBytes = 0;
     bool demandCommit = false;
@@ -484,11 +474,7 @@ struct SectionBlock {
     std::atomic<uint8_t*> persistentView{nullptr};
     std::mutex viewInitMutex;
     UINT64 physicalFreeSerial = 0ull; // Guarded by XMemState::physicalLock.
-    std::atomic<uint64_t> bulkMapEpoch{1ull};
-    size_t mapEpochStripeCount = 1u;
-    size_t mapEpochStripeMask = 0u;
-    std::unique_ptr<std::atomic<uint64_t>[]> stripeMapEpochs;
-    std::atomic<uint64_t> fallbackStripeEpoch{0ull};
+    std::atomic<uint64_t> overflowMapEpoch{1ull}; // Conservative fallback after slot exhaustion.
 
     SectionBlock(HANDLE h, SIZE_T bytes, bool isDemandCommit = false) noexcept;
     ~SectionBlock() noexcept;
@@ -496,33 +482,8 @@ struct SectionBlock {
     SectionBlock(const SectionBlock&) = delete;
     SectionBlock& operator=(const SectionBlock&) = delete;
 
-    void BumpPageMapEpoch(UINT64 sectionOffset, SIZE_T byteCount) noexcept {
-        if (byteCount == 0u) {
-            return;
-        }
-        BumpSectionEpochRange(sectionSlotId, sectionOffset, byteCount);
-        const uint64_t firstPage = sectionOffset >> 16u;
-        const uint64_t lastPage = (sectionOffset + static_cast<UINT64>(byteCount) - 1ull) >> 16u;
-        const uint64_t pageCount = (lastPage >= firstPage) ? (lastPage - firstPage + 1ull) : 1ull;
-        auto* stripes = stripeMapEpochs.get();
-        if (!stripes || pageCount >= mapEpochStripeCount) {
-            bulkMapEpoch.fetch_add(1ull, std::memory_order_release);
-            return;
-        }
-        for (uint64_t i = 0ull; i < pageCount; ++i) {
-            stripes[static_cast<size_t>((firstPage + i) & mapEpochStripeMask)]
-                .fetch_add(1ull, std::memory_order_release);
-        }
-    }
-
-    uint64_t QueryPageMapEpoch(UINT64 sectionOffset) const noexcept {
-        const auto* stripes = stripeMapEpochs.get();
-        const uint64_t stripeVal = stripes
-            ? stripes[static_cast<size_t>((sectionOffset >> 16u) & mapEpochStripeMask)]
-                  .load(std::memory_order_acquire)
-            : fallbackStripeEpoch.load(std::memory_order_acquire);
-        return bulkMapEpoch.load(std::memory_order_acquire) + stripeVal;
-    }
+    void BumpPageMapEpoch(UINT64 sectionOffset, SIZE_T byteCount) noexcept;
+    uint64_t QueryPageMapEpoch(UINT64 sectionOffset) const noexcept;
 
     bool AreSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCount) const noexcept;
     void MarkSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCount) noexcept;
@@ -996,6 +957,7 @@ void EnsureTitleHooksLoadedOutsideDllMain() noexcept;
 // --- xmem_state.cpp ---
 extern ActiveSplitWindow g_activeSplit;
 extern std::atomic<uint64_t> g_xmemMappingGen;
+extern std::atomic<uint64_t> g_xmemMappingBatchSeq;
 extern std::atomic<uint64_t> g_xmemPhysicalFreeSeq;
 
 // Bounded by the 32-bit active/peer masks. Titles reserve more than 16 placeholder
@@ -1006,6 +968,24 @@ static_assert((kMaxFastPlaceholderPools & (kMaxFastPlaceholderPools - 1u)) == 0u
               "fast-pool MRU indexing requires a power-of-two table");
 
 void BumpMappingGeneration() noexcept;
+
+// Hold mappingLock exclusively through Finish(). Stable readers reject the
+// in-flight transaction and the thread publishes its writes at one generation.
+class ScopedMappingBatch {
+public:
+    ScopedMappingBatch() noexcept;
+    ~ScopedMappingBatch() noexcept { Finish(); }
+    ScopedMappingBatch(const ScopedMappingBatch&) = delete;
+    ScopedMappingBatch& operator=(const ScopedMappingBatch&) = delete;
+
+    void Finish() noexcept;
+    uint64_t PublishedDelta() const noexcept { return bumpCount_ != 0u; }
+    uint64_t CoalescedBumps() const noexcept { return bumpCount_ - PublishedDelta(); }
+
+private:
+    friend void BumpMappingGeneration() noexcept;
+    uint64_t bumpCount_ = 0;
+};
 int8_t RegisterFastPlaceholderPoolLocked(
     XMemState& state,
     uintptr_t baseAddr,
@@ -1275,8 +1255,7 @@ bool MapContiguousRunLocked(
     const MapRequest* request,
     MapFailure& outFailure,
     bool commitOnMap = true,
-    PlaceholderRegion* knownRegion = nullptr,
-    bool bumpMappingGen = true) noexcept;
+    PlaceholderRegion* knownRegion = nullptr) noexcept;
 
 // --- xmem_virtual.cpp ---
 void ReconcileVirtualRegionsLocked(XMemState& state) noexcept;

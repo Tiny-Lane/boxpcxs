@@ -1,12 +1,13 @@
 LIBRARY xgameruntime
 EXPORTS
-    DllCanUnloadNow PRIVATE
-    InitializeApiImpl
-    InitializeApiImplEx
-    InitializeApiImplEx2
-    QueryApiImpl
-    UninitializeApiImpl
-    XErrorReport
-    XSystemGetAnalyticsInfo
-    XSystemGetDeviceType
-    XSystemGetRuntimeInfo
+    DllCanUnloadNow @1 PRIVATE
+    BoxPcXsInitializeXgrTitleV1 @11 PRIVATE
+    InitializeApiImpl @2
+    InitializeApiImplEx @3
+    InitializeApiImplEx2 @4
+    QueryApiImpl @5
+    UninitializeApiImpl @6
+    XErrorReport @7
+    XSystemGetAnalyticsInfo @8
+    XSystemGetDeviceType @9
+    XSystemGetRuntimeInfo @10

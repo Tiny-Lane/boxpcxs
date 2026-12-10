@@ -347,7 +347,7 @@ CHECK_SPECIAL_DEVICE(0x450, D3D12Device11_Function_Table, QueryBVHStatsCPUX, HRE
 #else
 #include "d3d12_xs_abi.h"
 #include "scarlett_frame_timing.h"
-#include "../xg_xs/xg_xs_abi.h"
+#include "../common/rdna2/xg_xs_abi.h"
 #include "../xcrdapi/dstorage_xs_abi.h"
 
 using namespace pc_compat;

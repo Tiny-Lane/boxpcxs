@@ -2,7 +2,6 @@
 #include "xcrdapi_bcpack_cache.h"
 #include "../debug_trace.h"
 
-#include "fast_inflate.h"
 #include "libdeflate.h"
 #include "scarlett_bcpack_decoder.h"
 
@@ -220,17 +219,51 @@ bool FillBcPackPlaceholderBlocks(DSTORAGE_BCPACK_MODE mode, bool white, uint8_t*
     return true;
 }
 
-void* TranslateAliasPtr(const XMemPhysicalBridge& bridge, void* ptr) noexcept {
-    if (!ptr || !bridge.translateAlias) {
-        return ptr;
-    }
-    const UINT64 raw = reinterpret_cast<UINT64>(ptr);
-    const UINT64 alias = bridge.translateAlias(raw);
-    return (alias != 0ull) ? reinterpret_cast<void*>(static_cast<uintptr_t>(alias)) : ptr;
+template<class Byte>
+Byte* ResolveContiguousGuestSpan(const XMemPhysicalBridge& bridge, Byte* ptr, size_t bytes) noexcept {
+    const auto va = reinterpret_cast<UINT64>(ptr);
+    if (!va || bytes > UINTPTR_MAX - va) return nullptr;
+    if (!bridge.queryUmaRange) return ptr;
+
+    UINT64 cpu = va;
+    const DWORD state = bridge.queryUmaRange(va, bytes, &cpu);
+    if (state == MEM_COMMIT) return reinterpret_cast<Byte*>(cpu);
+    // Unmanaged addresses keep native Win32 validation for I/O and guarded copies.
+    return state == 0 ? ptr : nullptr;
 }
 
-const void* TranslateAliasPtr(const XMemPhysicalBridge& bridge, const void* ptr) noexcept {
-    return TranslateAliasPtr(bridge, const_cast<void*>(ptr));
+template<class Byte, class Transfer>
+bool TransferGuestSpan(const XMemPhysicalBridge& bridge, Byte* ptr, size_t bytes,
+                       Transfer transfer) noexcept {
+    const auto begin = reinterpret_cast<UINT64>(ptr);
+    if (!begin || bytes > UINTPTR_MAX - begin) return false;
+    if (auto* direct = ResolveContiguousGuestSpan(bridge, ptr, bytes)) {
+        return transfer(direct, 0u, bytes);
+    }
+
+    // The fast map uses 64 KiB pages. Slow pools can split those pages into
+    // 4 KiB direct and alias spans, so probe that granularity only when needed.
+    constexpr UINT64 kFastPage = 64ull * 1024ull;
+    constexpr UINT64 kSlowPage = 4ull * 1024ull;
+    const UINT64 end = begin + bytes;
+    for (UINT64 va = begin; va < end;) {
+        const size_t chunk = static_cast<size_t>((std::min)(end - va, kFastPage - va % kFastPage));
+        auto* addr = reinterpret_cast<Byte*>(va);
+        if (auto* direct = ResolveContiguousGuestSpan(bridge, addr, chunk)) {
+            if (!transfer(direct, static_cast<size_t>(va - begin), chunk)) return false;
+            va += chunk;
+            continue;
+        }
+        if (chunk <= kSlowPage - va % kSlowPage) return false;
+        const UINT64 chunkEnd = va + chunk;
+        while (va < chunkEnd) {
+            const size_t sub = static_cast<size_t>((std::min)(chunkEnd - va, kSlowPage - va % kSlowPage));
+            auto* cpu = ResolveContiguousGuestSpan(bridge, reinterpret_cast<Byte*>(va), sub);
+            if (!cpu || !transfer(cpu, static_cast<size_t>(va - begin), sub)) return false;
+            va += sub;
+        }
+    }
+    return true;
 }
 
 bool IsReadFileBufferAccessError(HRESULT hr) noexcept {
@@ -752,19 +785,14 @@ void StorageQueue::ExecuteRequest(
                                 (entry.cancelled ? 32u : 0u);
             std::memset(rec.head16, 0, sizeof(rec.head16));
             if (SUCCEEDED(result) && entry.destinationSize > 0u) {
-                const uint8_t* sampleSrc = nullptr;
-                size_t sampleAvail = 0u;
+                const size_t size = (std::min<size_t>)(entry.destinationSize, sizeof(rec.head16));
                 if (directAuditSample) {
-                    sampleSrc = directAuditSample;
-                    sampleAvail = entry.destinationSize;
+                    (void)TrySafeMemcpyToDest(rec.head16, directAuditSample, size, nullptr);
                 } else if (entry.options.DestinationIsPhysicalPages == 0u && entry.destination) {
-                    sampleSrc = static_cast<const uint8_t*>(TranslateAliasPtr(reqBridge, entry.destination));
-                    sampleAvail = entry.destinationSize;
-                }
-                if (sampleSrc && sampleAvail > 0u) {
-                    const size_t n = (std::min<size_t>)(sampleAvail, sizeof(rec.head16));
-                    DWORD ignoredExc = 0u;
-                    TrySafeMemcpyToDest(rec.head16, sampleSrc, n, &ignoredExc);
+                    (void)TransferGuestSpan(reqBridge, static_cast<const uint8_t*>(entry.destination), size,
+                        [&](const uint8_t* src, size_t off, size_t count) noexcept {
+                            return TrySafeMemcpyToDest(rec.head16 + off, src, count, nullptr);
+                        });
                 }
             }
             std::memset(rec.fileName, 0, sizeof(rec.fileName));
@@ -783,15 +811,9 @@ void StorageQueue::ExecuteRequest(
             IsWriteNotifyActive()) {
             if (entry.options.DestinationIsPhysicalPages == 0u) {
                 if (entry.destination != nullptr) {
-                    XcrdapiWriteRange batch[2]{};
-                    size_t batchCount = 0u;
-                    const uint64_t writeBytes = static_cast<uint64_t>(entry.destinationSize);
-                    batch[batchCount++] = XcrdapiWriteRange{entry.destination, writeBytes};
-                    void* const aliasDst = TranslateAliasPtr(reqBridge, entry.destination);
-                    if (aliasDst != nullptr && aliasDst != entry.destination) {
-                        batch[batchCount++] = XcrdapiWriteRange{aliasDst, writeBytes};
-                    }
-                    NotifyCompletedWriteRanges(batch, batchCount);
+                    // Publish the logical write once. Consumers resolve any mapped peers.
+                    const XcrdapiWriteRange completed{entry.destination, entry.destinationSize};
+                    NotifyCompletedWriteRanges(&completed, 1u);
                 }
             } else if (reqBridge.enumMappedRanges != nullptr && !entry.destPageArray.empty()) {
                 // Batch physical-page mapped ranges on the stack so multi-view
@@ -898,40 +920,37 @@ void StorageQueue::ExecuteRequest(
             TraceRead(entry, "copy-cancelled", entry.destination, 0, S_OK);
             return S_OK;
         }
-        void* targetDst = TranslateAliasPtr(reqBridge, entry.destination);
+        void* targetDst = entry.destination;
         DWORD excCode = 0u;
-        if (!TrySafeMemcpyToDest(targetDst, data, size, &excCode)) {
-            if (cancelledFlag.load(std::memory_order_acquire)) {
-                TraceRead(entry, "copy-cancelled-av", entry.destination, 0, S_OK);
-                return S_OK;
-            }
-            const UINT64 rawDst = reinterpret_cast<UINT64>(entry.destination);
-            const UINT64 aliasDst = reqBridge.translateAlias ? reqBridge.translateAlias(rawDst) : rawDst;
-            void* retryDst = (aliasDst != 0ull)
-                ? reinterpret_cast<void*>(static_cast<uintptr_t>(aliasDst))
-                : entry.destination;
-            if (retryDst != targetDst && TrySafeMemcpyToDest(retryDst, data, size, &excCode)) {
-                TraceRead(entry, "copy-end", retryDst, size, S_OK);
-                return S_OK;
-            }
+        if (!TransferGuestSpan(reqBridge, static_cast<uint8_t*>(entry.destination), size,
+                [&](uint8_t* target, size_t offset, size_t count) noexcept {
+                    if (offset == 0u) targetDst = target;
+                    return TrySafeMemcpyToDest(target, data + offset, count, &excCode);
+                })) {
             if (cancelledFlag.load(std::memory_order_acquire)) {
                 TraceRead(entry, "copy-cancelled-av", entry.destination, 0, S_OK);
                 return S_OK;
             }
             MEMORY_BASIC_INFORMATION mbi{};
             VirtualQuery(entry.destination, &mbi, sizeof(mbi));
-            pc_compat::Trace("[pc_compat][xcrdapi] writeDestination AV exc=0x%08lX file=%ls off=0x%llX dst=%p len=0x%X tag=0x%llX mbiState=0x%lX prot=0x%lX alloc=%p regSize=0x%zX type=0x%lX alias=0x%llX",
+            pc_compat::Trace("[pc_compat][xcrdapi] writeDestination AV exc=0x%08lX file=%ls off=0x%llX dst=%p len=0x%X tag=0x%llX mbiState=0x%lX prot=0x%lX alloc=%p regSize=0x%zX type=0x%lX firstWrite=%p",
                              excCode, FileBasename(entryFilename),
                              static_cast<unsigned long long>(entry.fileOffset),
                              entry.destination, size,
                              static_cast<unsigned long long>(entry.cancellationTag),
                              mbi.State, mbi.Protect, mbi.AllocationBase, mbi.RegionSize, mbi.Type,
-                             static_cast<unsigned long long>(aliasDst));
+                             targetDst);
             TraceRead(entry, "copy-av", entry.destination, 0, E_DSTORAGE_ACCESS_VIOLATION);
             return E_DSTORAGE_ACCESS_VIOLATION;
         }
         TraceRead(entry, "copy-end", targetDst, size, S_OK);
         return S_OK;
+    };
+    const auto readGuestSource = [&](uint8_t* buffer) noexcept {
+        return TransferGuestSpan(reqBridge, static_cast<const uint8_t*>(entry.source), entry.sourceSize,
+            [&](const uint8_t* src, size_t offset, size_t count) noexcept {
+                return TrySafeMemcpyToDest(buffer + offset, src, count, nullptr);
+            });
     };
 
     if (FAILED(hr)) {
@@ -982,55 +1001,43 @@ void StorageQueue::ExecuteRequest(
                 finish(E_DSTORAGE_INVALID_FILE_HANDLE, false, "null file handle");
                 return;
             }
-            if (dstIsPhys) {
-                uint8_t* rawOutPtr = rawScratch.out.Ensure(entry.sourceSize);
-                if (!rawOutPtr) {
-                    finish(E_OUTOFMEMORY, false, "physical dest staging allocation failed");
-                    return;
-                }
-                hr = readFile(rawOutPtr);
-                if (FAILED(hr)) {
-                    finish(hr, false, "file read failed");
-                    return;
-                }
-                directAuditSample = rawOutPtr;
-                hr = writeDestination(rawOutPtr, entry.destinationSize);
-                finish(hr, false, FAILED(hr) ? "physical page write failed" : nullptr);
+            if (cancelledFlag.load(std::memory_order_acquire)) {
+                TraceRead(entry, "read-cancelled", entry.destination, 0, S_OK);
+                finish(S_OK, false, nullptr);
                 return;
-            } else {
-                if (cancelledFlag.load(std::memory_order_acquire)) {
-                    TraceRead(entry, "read-cancelled", entry.destination, 0, S_OK);
-                    finish(S_OK, false, nullptr);
-                    return;
-                }
-                uint8_t* directDst = static_cast<uint8_t*>(TranslateAliasPtr(reqBridge, entry.destination));
-                hr = readFile(directDst);
-                if (FAILED(hr)) {
+            }
+            if (!dstIsPhys) {
+                auto* directDst = ResolveContiguousGuestSpan(reqBridge,
+                    static_cast<uint8_t*>(entry.destination), entry.destinationSize);
+                if (directDst) {
+                    hr = readFile(directDst);
                     if (cancelledFlag.load(std::memory_order_acquire)) {
                         TraceRead(entry, "read-cancelled", entry.destination, 0, S_OK);
                         finish(S_OK, false, nullptr);
                         return;
                     }
-                    if (IsReadFileBufferAccessError(hr)) {
-                        uint8_t* rawOutPtr = rawScratch.out.Ensure(entry.sourceSize);
-                        if (!rawOutPtr) {
-                            finish(E_OUTOFMEMORY, false, "uncompressed file fallback staging allocation failed");
-                            return;
-                        }
-                        hr = readFile(rawOutPtr);
-                        if (FAILED(hr)) {
-                            finish(hr, false, "file read failed");
-                            return;
-                        }
-                        directAuditSample = rawOutPtr;
-                        hr = writeDestination(rawOutPtr, entry.destinationSize);
-                        finish(hr, false, FAILED(hr) ? "destination write failed" : nullptr);
+                    if (!IsReadFileBufferAccessError(hr)) {
+                        if (SUCCEEDED(hr)) directAuditSample = directDst;
+                        finish(hr, false, FAILED(hr) ? "file read failed" : nullptr);
                         return;
                     }
                 }
-                finish(hr, false, FAILED(hr) ? "file read failed" : nullptr);
+            }
+            // File I/O requires one CPU span. Stage once for a physical or split destination.
+            uint8_t* rawOutPtr = rawScratch.out.Ensure(entry.sourceSize);
+            if (!rawOutPtr) {
+                finish(E_OUTOFMEMORY, false, "file output staging allocation failed");
                 return;
             }
+            hr = readFile(rawOutPtr);
+            if (SUCCEEDED(hr)) {
+                directAuditSample = rawOutPtr;
+                hr = writeDestination(rawOutPtr, entry.destinationSize);
+                finish(hr, false, FAILED(hr) ? "destination write failed" : nullptr);
+            } else {
+                finish(hr, false, "file read failed");
+            }
+            return;
         } else {
             if (srcIsPhys) {
                 if (!reqBridge.Available()) {
@@ -1060,53 +1067,35 @@ void StorageQueue::ExecuteRequest(
                     finish(S_OK, false, nullptr);
                     return;
                 }
-                const void* srcPtr = TranslateAliasPtr(reqBridge, entry.source);
-                if (dstIsPhys) {
-                    uint8_t* stagePtr = rawScratch.stage.Ensure(entry.sourceSize);
-                    if (!stagePtr) {
-                        finish(E_OUTOFMEMORY, false, "memory-to-physical staging allocation failed");
-                        return;
-                    }
-                    DWORD srcExc = 0u;
-                    if (!TrySafeMemcpyToDest(stagePtr, srcPtr, entry.sourceSize, &srcExc)) {
-                        if (cancelledFlag.load(std::memory_order_acquire)) {
-                            finish(S_OK, false, nullptr);
-                            return;
-                        }
-                        const void* retrySrc = TranslateAliasPtr(reqBridge, entry.source);
-                        if (retrySrc == srcPtr || !TrySafeMemcpyToDest(stagePtr, retrySrc, entry.sourceSize, &srcExc)) {
-                            finish(E_DSTORAGE_ACCESS_VIOLATION, false, "memory-to-physical source access violation");
-                            return;
-                        }
-                    }
-                    directAuditSample = stagePtr;
-                    hr = writeDestination(stagePtr, entry.destinationSize);
-                    finish(hr, false, FAILED(hr) ? "physical page write failed" : nullptr);
-                    return;
-                }
-                void* dstPtr = TranslateAliasPtr(reqBridge, entry.destination);
-                DWORD excCode = 0u;
-                if (!TrySafeMemmove(dstPtr, srcPtr, entry.sourceSize, &excCode)) {
-                    if (cancelledFlag.load(std::memory_order_acquire)) {
+                if (!dstIsPhys) {
+                    const auto* directSrc = ResolveContiguousGuestSpan(reqBridge,
+                        static_cast<const uint8_t*>(entry.source), entry.sourceSize);
+                    auto* directDst = ResolveContiguousGuestSpan(reqBridge,
+                        static_cast<uint8_t*>(entry.destination), entry.destinationSize);
+                    if (directSrc && directDst &&
+                        TrySafeMemmove(directDst, directSrc, entry.sourceSize, nullptr)) {
+                        directAuditSample = directDst;
                         finish(S_OK, false, nullptr);
                         return;
                     }
-                    void* retryDst = TranslateAliasPtr(reqBridge, entry.destination);
-                    const void* retrySrc = TranslateAliasPtr(reqBridge, entry.source);
-                    if ((retryDst == dstPtr && retrySrc == srcPtr) ||
-                        !TrySafeMemmove(retryDst, retrySrc, entry.sourceSize, &excCode)) {
-                        if (cancelledFlag.load(std::memory_order_acquire)) {
-                            finish(S_OK, false, nullptr);
-                            return;
-                        }
-                        pc_compat::Trace("[pc_compat][xcrdapi] memmove AV exc=0x%08lX src=%p(alias=%p) dst=%p(alias=%p) len=0x%X tag=0x%llX",
-                                         excCode, entry.source, retrySrc, entry.destination, retryDst,
-                                         entry.sourceSize, static_cast<unsigned long long>(entry.cancellationTag));
-                        finish(E_DSTORAGE_ACCESS_VIOLATION, false, "memory-to-memory copy access violation");
-                        return;
-                    }
                 }
-                finish(S_OK, false, nullptr);
+                // Preserve memmove semantics between split spans by capturing the source first.
+                uint8_t* stagePtr = rawScratch.stage.Ensure(entry.sourceSize);
+                if (!stagePtr) {
+                    finish(E_OUTOFMEMORY, false, "memory source staging allocation failed");
+                    return;
+                }
+                if (!readGuestSource(stagePtr)) {
+                    if (cancelledFlag.load(std::memory_order_acquire)) {
+                        finish(S_OK, false, nullptr);
+                    } else {
+                        finish(E_DSTORAGE_ACCESS_VIOLATION, false, "memory source access violation");
+                    }
+                    return;
+                }
+                directAuditSample = stagePtr;
+                hr = writeDestination(stagePtr, entry.destinationSize);
+                finish(hr, false, FAILED(hr) ? "destination write failed" : nullptr);
                 return;
             }
         }
@@ -1122,90 +1111,65 @@ void StorageQueue::ExecuteRequest(
         return;
     }
 
-    // Phase 2 persistent raw BCPack disk cache:
-    // On HIT, read decoded RDNA2 BC blocks directly from cache data.bin into destination,
-    // skipping BOTH source archive ReadFile AND CPU rANS decode.
+    const bool sdkBcPack = useBcPack && IsBcPackSdkRequested(entry.options.BcpackMode);
     bool hasCacheKey = false;
     BcPackCacheKey cacheKey{};
     if (useBcPack && isFile && entry.file && IsBcPackDecodeEnabled()) {
         uint8_t cacheCodec = 0u;
+        const auto mode = static_cast<uint8_t>(entry.options.BcpackMode);
+        auto& cache = BcPackDiskCache::Get();
         if (MapBcPackModeToScarlettCodec(entry.options.BcpackMode, cacheCodec) &&
-            pc_compat::CanDecodeBcPackCodec(cacheCodec) &&
-            BcPackDiskCache::Get().IsEnabled()) {
+            pc_compat::CanDecodeBcPackCodec(cacheCodec) && cache.CanUseCodec(mode, sdkBcPack)) {
             BY_HANDLE_FILE_INFORMATION fileInfo{};
             if (SUCCEEDED(entry.file->QueryFileInformation(&fileInfo))) {
                 const uint64_t fileSize =
-                    (static_cast<uint64_t>(fileInfo.nFileSizeHigh) << 32u) |
-                    static_cast<uint64_t>(fileInfo.nFileSizeLow);
-                const uint64_t fileMtime =
-                    (static_cast<uint64_t>(fileInfo.ftLastWriteTime.dwHighDateTime) << 32u) |
-                    static_cast<uint64_t>(fileInfo.ftLastWriteTime.dwLowDateTime);
+                    (static_cast<uint64_t>(fileInfo.nFileSizeHigh) << 32u) | fileInfo.nFileSizeLow;
                 const uint64_t fileId =
-                    (static_cast<uint64_t>(fileInfo.nFileIndexHigh) << 32u) |
-                    static_cast<uint64_t>(fileInfo.nFileIndexLow);
-                // File identity avoids false hits between same-named archives.
-                // Fail open on filesystems that do not provide an identity.
-                if (fileId != 0u && entry.fileOffset <= fileSize &&
-                    static_cast<uint64_t>(entry.sourceSize) <= (fileSize - entry.fileOffset)) {
+                    (static_cast<uint64_t>(fileInfo.nFileIndexHigh) << 32u) | fileInfo.nFileIndexLow;
+                // Fail open when a filesystem does not report a distinct archive identity.
+                if (fileId != 0u && entry.fileOffset <= fileSize && entry.sourceSize <= fileSize - entry.fileOffset) {
                     cacheKey.archiveFileId       = fileId;
                     cacheKey.archiveVolumeSerial = fileInfo.dwVolumeSerialNumber;
                     cacheKey.fileOffset          = entry.fileOffset;
                     cacheKey.fileSize            = fileSize;
-                    cacheKey.fileMtime           = fileMtime;
+                    cacheKey.fileMtime           =
+                        (static_cast<uint64_t>(fileInfo.ftLastWriteTime.dwHighDateTime) << 32u) |
+                        fileInfo.ftLastWriteTime.dwLowDateTime;
                     cacheKey.srcSize             = entry.sourceSize;
                     cacheKey.dstSize             = entry.destinationSize;
                     cacheKey.intermediateSize    = useZlib ? entry.intermediateSize : 0u;
                     cacheKey.decoderVersion      = BcPackDiskCache::kDecoderVersion;
-                    cacheKey.bcpackMode          = static_cast<uint8_t>(entry.options.BcpackMode);
+                    cacheKey.bcpackMode          = mode;
                     cacheKey.flags               = useZlib ? 1u : 0u;
                     hasCacheKey                  = true;
 
-                    if (!dstIsPhys) {
-                        if (cancelledFlag.load(std::memory_order_acquire)) {
-                            TraceRead(entry, "cache-cancelled", entry.destination, 0, S_OK);
-                            finish(S_OK, false, nullptr);
-                            return;
-                        }
-                        uint8_t* directDst = static_cast<uint8_t*>(TranslateAliasPtr(reqBridge, entry.destination));
-                        bool cacheAccessErr = false;
-                        if (BcPackDiskCache::Get().TryReadHit(
-                                cacheKey, directDst, entry.destinationSize, scratch.ioEvent, &cacheAccessErr)) {
-                            finish(S_OK, false, nullptr);
-                            return;
-                        }
-                        if (cacheAccessErr) {
-                            if (cancelledFlag.load(std::memory_order_acquire)) {
-                                finish(S_OK, false, nullptr);
-                                return;
-                            }
-                            uint8_t* rawOutPtr = rawScratch.out.Ensure(entry.destinationSize);
-                            if (rawOutPtr && BcPackDiskCache::Get().TryReadHit(
-                                    cacheKey, rawOutPtr, entry.destinationSize, scratch.ioEvent, nullptr)) {
-                                directAuditSample = rawOutPtr;
-                                hr = writeDestination(rawOutPtr, entry.destinationSize);
-                                finish(hr, false, FAILED(hr) ? "destination write failed" : nullptr);
-                                return;
-                            }
-                        }
-                    } else {
-                        uint8_t* rawOutPtr = rawScratch.out.Ensure(entry.destinationSize);
-                        if (rawOutPtr && BcPackDiskCache::Get().TryReadHit(
-                                cacheKey, rawOutPtr, entry.destinationSize, scratch.ioEvent, nullptr)) {
-                            directAuditSample = rawOutPtr;
-                            hr = writeDestination(rawOutPtr, entry.destinationSize);
-                            finish(hr, false, FAILED(hr) ? "destination write failed" : nullptr);
-                            return;
-                        }
+                    if (cancelledFlag.load(std::memory_order_acquire)) {
+                        finish(S_OK, false, nullptr);
+                        return;
+                    }
+                    auto* buffer = cache.TryReadHit(cacheKey, scratch.ioEvent,
+                        [](void* ctx, UINT32 size) noexcept {
+                            return static_cast<RawScratchBuf*>(ctx)->Ensure(size);
+                        }, &rawScratch.out);
+                    if (buffer) {
+                        // Only validated bytes reach guest memory, which can be write-combined.
+                        directAuditSample = buffer;
+                        hr = writeDestination(buffer, entry.destinationSize);
+                        finish(hr, false, FAILED(hr) ? "destination write failed" : nullptr);
+                        return;
                     }
                 }
             }
         }
     }
 
+    const auto* directGuestSrc = (isFile || srcIsPhys) ? nullptr : ResolveContiguousGuestSpan(
+        reqBridge, static_cast<const uint8_t*>(entry.source), entry.sourceSize);
+    const bool stageSource = directGuestSrc == nullptr;
     // Reserve both buffers at once. A chained request never holds the input
     // allocation while waiting for capacity for its intermediate BC stream.
     const UINT64 stagingBytes =
-        ((isFile || srcIsPhys) ? static_cast<UINT64>(entry.sourceSize) : 0u) +
+        (stageSource ? static_cast<UINT64>(entry.sourceSize) : 0u) +
         ((useZlib && useBcPack) ? entry.intermediateSize : 0u);
     auto* stagingBudget = m_factory ? &m_factory->GetStagingBudget() : nullptr;
     if (stagingBudget && !stagingBudget->Acquire(stagingBytes)) {
@@ -1227,9 +1191,9 @@ void StorageQueue::ExecuteRequest(
     }
 
     const size_t srcLen = entry.sourceSize;
-    const uint8_t* srcPtr = nullptr;
+    const uint8_t* srcPtr = directGuestSrc;
     bool hasSourceStage = false;
-    if (isFile || srcIsPhys) {
+    if (stageSource) {
         if (isFile && !entry.file) {
             finish(E_DSTORAGE_INVALID_FILE_HANDLE, false, "null file handle");
             return;
@@ -1250,18 +1214,19 @@ void StorageQueue::ExecuteRequest(
                 finish(hr, false, "compressed source file read failed");
                 return;
             }
-        } else if (!reqBridge.readPages(entry.srcPageArray.data(), entry.srcPageArray.size(),
-                                        entry.srcPageOffset, stagePtr, srcLen)) {
-            finish(E_DSTORAGE_ACCESS_VIOLATION, false, "physical compressed source read failed");
-            return;
+        } else {
+            const bool readOk = srcIsPhys ? reqBridge.readPages(entry.srcPageArray.data(), entry.srcPageArray.size(),
+                entry.srcPageOffset, stagePtr, srcLen) != FALSE : readGuestSource(stagePtr);
+            if (!readOk) {
+                if (cancelledFlag.load(std::memory_order_acquire)) {
+                    finish(S_OK, false, nullptr);
+                } else {
+                    finish(E_DSTORAGE_ACCESS_VIOLATION, false, "compressed source read failed");
+                }
+                return;
+            }
         }
         srcPtr = stagePtr;
-    } else {
-        if (!entry.source) {
-            finish(E_DSTORAGE_ACCESS_VIOLATION, false, "null memory source pointer");
-            return;
-        }
-        srcPtr = static_cast<const uint8_t*>(TranslateAliasPtr(reqBridge, entry.source));
     }
 
     const auto releaseSourceStage = [&]() noexcept {
@@ -1271,13 +1236,14 @@ void StorageQueue::ExecuteRequest(
             lease.Release(srcLen);
         }
     };
-    const bool mappedMemorySource = !isFile && !srcIsPhys;
+    const bool mappedMemorySource = !stageSource;
     const auto inflate = [&](UINT32 outputSize, uint8_t* dst) {
         if (!mappedMemorySource) return DecompressZlibStrictRaw(srcPtr, srcLen, outputSize, dst);
         HRESULT result = E_FAIL;
         if (!TryDecompressZlibRawSEH(srcPtr, srcLen, outputSize, dst, &result, nullptr)) {
-            const auto* retry = static_cast<const uint8_t*>(TranslateAliasPtr(reqBridge, entry.source));
-            if (retry != srcPtr) TryDecompressZlibRawSEH(retry, srcLen, outputSize, dst, &result, nullptr);
+            const auto* retry = ResolveContiguousGuestSpan(
+                reqBridge, static_cast<const uint8_t*>(entry.source), srcLen);
+            if (retry && retry != srcPtr) TryDecompressZlibRawSEH(retry, srcLen, outputSize, dst, &result, nullptr);
         }
         return result;
     };
@@ -1316,7 +1282,7 @@ void StorageQueue::ExecuteRequest(
                 diag, &wasRealDecode, &decodeElapsedUs, &fault);
             // v3 stores reference-decoded bytes only. Native decoding is
             // still available, but its partial parity must not poison v3.
-            if (wasRealDecode && hasCacheKey && IsBcPackSdkRequested(entry.options.BcpackMode)) {
+            if (wasRealDecode && hasCacheKey && sdkBcPack) {
                 BcPackDiskCache::Get().EnqueueWrite(cacheKey, dst, entry.destinationSize, decodeElapsedUs);
             }
             return result;
@@ -1330,7 +1296,12 @@ void StorageQueue::ExecuteRequest(
             const bool overlap = mappedBcSource && !dstIsPhys &&
                 (srcAddress <= dstAddress ? dstAddress - srcAddress < bcSrcLen
                                           : srcAddress - dstAddress < entry.destinationSize);
-            if (!dstIsPhys && !overlap) return decode(source, dst, fault);
+            // SDK output may be consumed by CRC or persistence and must stay write-back.
+            if (dst && !sdkBcPack && !overlap) {
+                const auto result = decode(source, dst, fault);
+                if (SUCCEEDED(result)) directAuditSample = dst;
+                return result;
+            }
 
             uint8_t* buffer = rawScratch.out.Ensure(entry.destinationSize);
             if (!buffer) return E_OUTOFMEMORY;
@@ -1344,15 +1315,19 @@ void StorageQueue::ExecuteRequest(
             finish(S_OK, false, nullptr);
             return;
         }
-        auto* dst = dstIsPhys ? nullptr : static_cast<uint8_t*>(TranslateAliasPtr(reqBridge, entry.destination));
+        const auto resolveDst = [&] {
+            return dstIsPhys || sdkBcPack ? nullptr : ResolveContiguousGuestSpan(
+                reqBridge, static_cast<uint8_t*>(entry.destination), entry.destinationSize);
+        };
+        auto* dst = resolveDst();
         bool fault = false;
         hr = decodeToDestination(bcSrc, dst, fault);
         if (fault && !cancelledFlag.load(std::memory_order_acquire)) {
             const auto* retrySrc = mappedBcSource
-                ? static_cast<const uint8_t*>(TranslateAliasPtr(reqBridge, entry.source)) : bcSrc;
-            auto* retryDst = dstIsPhys ? nullptr
-                : static_cast<uint8_t*>(TranslateAliasPtr(reqBridge, entry.destination));
-            if (retrySrc != bcSrc || retryDst != dst) hr = decodeToDestination(retrySrc, retryDst, fault);
+                ? ResolveContiguousGuestSpan(reqBridge, static_cast<const uint8_t*>(entry.source), bcSrcLen)
+                : bcSrc;
+            auto* retryDst = resolveDst();
+            if (retrySrc && (retrySrc != bcSrc || retryDst != dst)) hr = decodeToDestination(retrySrc, retryDst, fault);
         }
         if (hr == E_DSTORAGE_ACCESS_VIOLATION && cancelledFlag.load(std::memory_order_acquire)) hr = S_OK;
         const bool codecError = FAILED(hr) && hr != E_DSTORAGE_ACCESS_VIOLATION && hr != E_OUTOFMEMORY;
@@ -1386,11 +1361,33 @@ void StorageQueue::ExecuteRequest(
 
 namespace {
 
+struct ResolvedRequestSpans {
+    UINT64 destination = 0u;
+    UINT64 source = 0u;
+};
+
+template<typename EntryT>
+ResolvedRequestSpans ResolveRequestSpans(const EntryT& entry, const XMemPhysicalBridge& bridge) noexcept {
+    ResolvedRequestSpans spans{};
+    if (entry.cancelled || FAILED(entry.preError)) return spans;
+    if (!entry.options.DestinationIsPhysicalPages && entry.destinationSize) {
+        spans.destination = reinterpret_cast<UINT64>(ResolveContiguousGuestSpan(
+            bridge, static_cast<const uint8_t*>(entry.destination), entry.destinationSize));
+    }
+    if (entry.options.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY &&
+        !entry.options.SourceIsPhysicalPages && entry.sourceSize) {
+        spans.source = reinterpret_cast<UINT64>(ResolveContiguousGuestSpan(
+            bridge, static_cast<const uint8_t*>(entry.source), entry.sourceSize));
+    }
+    return spans;
+}
+
 template <typename EntryT>
-bool EntriesConflictWithBridge(
+bool EntriesOverlap(
     const EntryT& a,
+    const ResolvedRequestSpans& aSpans,
     const EntryT& b,
-    const XMemPhysicalBridge& bridge) noexcept {
+    const ResolvedRequestSpans& bSpans) noexcept {
     if (a.cancelled || b.cancelled || FAILED(a.preError) || FAILED(b.preError)) {
         return false;
     }
@@ -1409,7 +1406,8 @@ bool EntriesConflictWithBridge(
         return (u1 < u2) ? ((u2 - u1) < static_cast<UINT64>(len1))
                          : ((u1 - u2) < static_cast<UINT64>(len2));
     };
-    auto vaOverlap = [&bridge, &rangesOverlap](const void* p1, UINT32 s1, const void* p2, UINT32 s2) noexcept {
+    auto vaOverlap = [&rangesOverlap](const void* p1, UINT32 s1, UINT64 alias1,
+                                     const void* p2, UINT32 s2, UINT64 alias2) noexcept {
         if (!p1 || !p2 || s1 == 0u || s2 == 0u) {
             return false;
         }
@@ -1418,16 +1416,9 @@ bool EntriesConflictWithBridge(
         if (rangesOverlap(raw1, s1, raw2, s2)) {
             return true;
         }
-        if (bridge.translateAlias) {
-            const UINT64 norm1 = bridge.translateAlias(raw1);
-            const UINT64 norm2 = bridge.translateAlias(raw2);
-            const UINT64 eff1 = (norm1 != 0ull) ? norm1 : raw1;
-            const UINT64 eff2 = (norm2 != 0ull) ? norm2 : raw2;
-            if ((eff1 != raw1 || eff2 != raw2) && rangesOverlap(eff1, s1, eff2, s2)) {
-                return true;
-            }
-        }
-        return false;
+        // A split request can touch a peer on any covered page. Keep FIFO order
+        // unless both requests provide contiguous spans we can compare directly.
+        return !alias1 || !alias2 || rangesOverlap(alias1, s1, alias2, s2);
     };
 
     auto pfnOverlap = [&rangesOverlap](const std::vector<ULONG_PTR>& v1, UINT16 offset1, UINT32 size1,
@@ -1450,7 +1441,8 @@ bool EntriesConflictWithBridge(
     };
 
     if (!aDstPhys && !bDstPhys) {
-        if (vaOverlap(a.destination, a.destinationSize, b.destination, b.destinationSize)) {
+        if (vaOverlap(a.destination, a.destinationSize, aSpans.destination,
+                      b.destination, b.destinationSize, bSpans.destination)) {
             return true;
         }
     } else if (aDstPhys && bDstPhys) {
@@ -1463,7 +1455,8 @@ bool EntriesConflictWithBridge(
     const bool aMemSrc = (a.options.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY);
     const bool bMemSrc = (b.options.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY);
     if (aMemSrc) {
-        if (!aSrcPhys && !bDstPhys && vaOverlap(a.source, a.sourceSize, b.destination, b.destinationSize)) {
+        if (!aSrcPhys && !bDstPhys && vaOverlap(a.source, a.sourceSize, aSpans.source,
+            b.destination, b.destinationSize, bSpans.destination)) {
             return true;
         }
         if (aSrcPhys && bDstPhys && pfnOverlap(a.srcPageArray, a.srcPageOffset, a.sourceSize,
@@ -1472,7 +1465,8 @@ bool EntriesConflictWithBridge(
         }
     }
     if (bMemSrc) {
-        if (!bSrcPhys && !aDstPhys && vaOverlap(b.source, b.sourceSize, a.destination, a.destinationSize)) {
+        if (!bSrcPhys && !aDstPhys && vaOverlap(b.source, b.sourceSize, bSpans.source,
+            a.destination, a.destinationSize, aSpans.destination)) {
             return true;
         }
         if (bSrcPhys && aDstPhys && pfnOverlap(b.srcPageArray, b.srcPageOffset, b.sourceSize,
@@ -1801,9 +1795,17 @@ bool StorageQueue::CanDispatchFromSubmittedLocked() const noexcept {
 
 void StorageQueue::DispatchPendingLocked(bool fromPoolWorker) noexcept {
     const bool hasPool = HasContinuousPoolLocked();
-    const XMemPhysicalBridge bridge = ResolveXMemPhysicalBridge();
+    const XMemPhysicalBridge bridge = hasPool ? ResolveXMemPhysicalBridge() : XMemPhysicalBridge{};
 
     m_dispatchScratch.clear();
+    // The mapping can change between dispatch passes. Resolve each unfinished
+    // slot at most once per pass instead of scanning its full range per pair.
+    std::array<ResolvedRequestSpans, kMaxUnfinishedWindow> spans;
+    if (hasPool && (m_pendingReqCount > 0u || !m_submitted.empty())) {
+        for (size_t i = 0u; i < m_unfinishedReqs.size(); ++i) {
+            spans[i] = ResolveRequestSpans(m_unfinishedReqs[i]->entry, bridge);
+        }
+    }
 
     if (hasPool && m_pendingReqCount > 0u) {
         for (size_t i = 0u; i < m_unfinishedReqs.size();) {
@@ -1816,12 +1818,13 @@ void StorageQueue::DispatchPendingLocked(bool fromPoolWorker) noexcept {
                 candidate->skippedCancelled = true;
                 candidate->state = SlotState::Done;
                 --m_pendingReqCount;
+                std::move(spans.data() + i + 1u, spans.data() + m_unfinishedReqs.size(), spans.data() + i);
                 m_unfinishedReqs.erase(m_unfinishedReqs.begin() + static_cast<ptrdiff_t>(i));
                 continue;
             }
             bool conflict = false;
             for (size_t j = 0u; j < i; ++j) {
-                if (EntriesConflictWithBridge(m_unfinishedReqs[j]->entry, candidate->entry, bridge)) {
+                if (EntriesOverlap(m_unfinishedReqs[j]->entry, spans[j], candidate->entry, spans[i])) {
                     conflict = true;
                     break;
                 }
@@ -1866,13 +1869,15 @@ void StorageQueue::DispatchPendingLocked(bool fromPoolWorker) noexcept {
             m_inFlight.push_back(std::move(slotPtr));
         } else {
             bool conflict = false;
-            for (const InFlightSlot* existing : m_unfinishedReqs) {
-                if (EntriesConflictWithBridge(existing->entry, slot->entry, bridge)) {
+            const auto slotSpans = ResolveRequestSpans(slot->entry, bridge);
+            for (size_t i = 0u; i < m_unfinishedReqs.size(); ++i) {
+                if (EntriesOverlap(m_unfinishedReqs[i]->entry, spans[i], slot->entry, slotSpans)) {
                     conflict = true;
                     break;
                 }
             }
             m_inFlight.push_back(std::move(slotPtr));
+            spans[m_unfinishedReqs.size()] = slotSpans;
             m_unfinishedReqs.push_back(slot);
             if (!conflict) {
                 slot->state = SlotState::Running;

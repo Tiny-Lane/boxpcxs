@@ -254,21 +254,8 @@ uint32_t ComputeCrc32c(const uint8_t* data, size_t len) noexcept {
     return HasSse42() ? ComputeCrc32cHw(data, len) : ComputeCrc32cScalar(data, len);
 }
 
-bool TryComputeCrc32cSEH(const uint8_t* data, size_t len, uint32_t* outCrc) noexcept {
-    __try {
-        *outCrc = ComputeCrc32c(data, len);
-        return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
-                GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER
-                                                              : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
-}
-
-bool IsReadAccessError(DWORD err) noexcept {
-    return err == ERROR_NOACCESS ||
-           err == ERROR_INVALID_USER_BUFFER ||
-           err == ERROR_PARTIAL_COPY;
+constexpr uint32_t CacheCodecBit(uint8_t mode) noexcept {
+    return mode < 32u ? uint32_t{1} << mode : 0u;
 }
 
 bool WriteAllToHandle(HANDLE h, const void* buf, size_t bytes) noexcept {
@@ -433,28 +420,19 @@ public:
         }
     }
 
-    bool IsEnabled() const noexcept {
-        return m_enabled.load(std::memory_order_acquire);
+    bool CanUseCodec(uint8_t mode, bool allowWrite) const noexcept {
+        return m_enabled.load(std::memory_order_acquire) &&
+            ((m_cachedCodecMask.load(std::memory_order_acquire) & CacheCodecBit(mode)) != 0u ||
+             (allowWrite && !m_capReached.load(std::memory_order_relaxed)));
     }
 
-    bool TryReadHit(
+    uint8_t* TryReadHit(
         const BcPackCacheKey& key,
-        uint8_t* dst,
-        UINT32 dstSize,
         HANDLE overlapEvent,
-        bool* outAccessError) noexcept {
-        if (outAccessError) {
-            *outAccessError = false;
-        }
-        if (!m_enabled.load(std::memory_order_acquire) || !dst || dstSize == 0u) {
-            return false;
-        }
-
-        if (m_entryCount.load(std::memory_order_acquire) == 0ULL) {
-            m_misses.fetch_add(1u, std::memory_order_relaxed);
-            MaybeLogTelemetry(false);
-            return false;
-        }
+        BcPackDiskCache::AcquireScratchFn acquireScratch,
+        void* scratchContext) noexcept {
+        const UINT32 dstSize = key.dstSize;
+        if (dstSize == 0u || !CanUseCodec(key.bcpackMode, false)) return nullptr;
 
         const KeyFingerprint128 fp = ComputeKeyFingerprint(key);
         IndexShard& shard = m_shards[static_cast<size_t>(fp.lo) & kIndexShardMask];
@@ -471,22 +449,25 @@ public:
         if (!found || entry.payloadSize != dstSize) {
             m_misses.fetch_add(1u, std::memory_order_relaxed);
             MaybeLogTelemetry(false);
-            return false;
+            return nullptr;
         }
 
         const HANDLE hRead = m_dataReadHandle;
         if (hRead == INVALID_HANDLE_VALUE) {
             m_misses.fetch_add(1u, std::memory_order_relaxed);
-            return false;
+            return nullptr;
         }
 
         if (!overlapEvent) {
             overlapEvent = GetThreadLocalScratch().ioEvent;
             if (!overlapEvent) {
                 m_misses.fetch_add(1u, std::memory_order_relaxed);
-                return false;
+                return nullptr;
             }
         }
+
+        uint8_t* dst = acquireScratch(scratchContext, dstSize);
+        if (!dst) return nullptr;
 
         UINT32 totalRead = 0u;
         UINT64 curOffset = entry.payloadOffset;
@@ -498,52 +479,29 @@ public:
 
             const DWORD toRead = static_cast<DWORD>((std::min<UINT32>)(dstSize - totalRead, 0x40000000u));
             DWORD bytesRead = 0u;
-            const BOOL ok = ReadFile(hRead, dst + totalRead, toRead, &bytesRead, &ov);
-            if (!ok) {
-                const DWORD err = GetLastError();
-                if (err == ERROR_IO_PENDING) {
-                    if (!GetOverlappedResult(hRead, &ov, &bytesRead, TRUE)) {
-                        const DWORD ovErr = GetLastError();
-                        if (outAccessError && IsReadAccessError(ovErr)) {
-                            *outAccessError = true;
-                        }
-                        m_misses.fetch_add(1u, std::memory_order_relaxed);
-                        return false;
-                    }
-                } else {
-                    if (outAccessError && IsReadAccessError(err)) {
-                        *outAccessError = true;
-                    }
-                    m_misses.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
-                }
+            if (!ReadFile(hRead, dst + totalRead, toRead, &bytesRead, &ov) &&
+                (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult(hRead, &ov, &bytesRead, TRUE))) {
+                m_misses.fetch_add(1u, std::memory_order_relaxed);
+                return nullptr;
             }
             if (bytesRead == 0u) {
                 m_misses.fetch_add(1u, std::memory_order_relaxed);
-                return false;
+                return nullptr;
             }
             totalRead += bytesRead;
             curOffset += bytesRead;
         }
 
-        uint32_t actualCrc = 0u;
-        if (!TryComputeCrc32cSEH(dst, static_cast<size_t>(dstSize), &actualCrc)) {
-            if (outAccessError) {
-                *outAccessError = true;
-            }
+        if (ComputeCrc32c(dst, dstSize) != entry.payloadCrc32c) {
             m_misses.fetch_add(1u, std::memory_order_relaxed);
-            return false;
-        }
-        if (actualCrc != entry.payloadCrc32c) {
-            m_misses.fetch_add(1u, std::memory_order_relaxed);
-            return false;
+            return nullptr;
         }
 
         m_hits.fetch_add(1u, std::memory_order_relaxed);
         m_hitBytes.fetch_add(dstSize, std::memory_order_relaxed);
         m_savedUs.fetch_add(entry.decodeUs, std::memory_order_relaxed);
         MaybeLogTelemetry(false);
-        return true;
+        return dst;
     }
 
     void EnqueueWrite(
@@ -850,13 +808,15 @@ private:
         m_capReached.store(maxDataEnd >= maxBytes, std::memory_order_relaxed);
 
         size_t entryCount = 0u;
+        uint32_t codecMask = 0u;
         for (size_t s = 0u; s < kIndexShardCount; ++s) {
             AcquireSRWLockExclusive(&m_shards[s].lock);
             m_shards[s].map = std::move(loadedShards[s]);
             entryCount += m_shards[s].map.size();
+            for (const auto& entry : m_shards[s].map) codecMask |= CacheCodecBit(entry.first.bcpackMode);
             ReleaseSRWLockExclusive(&m_shards[s].lock);
         }
-        m_entryCount.store(static_cast<uint64_t>(entryCount), std::memory_order_release);
+        m_cachedCodecMask.store(codecMask, std::memory_order_release);
 
         {
             std::lock_guard<std::mutex> wlock(m_writeMutex);
@@ -922,7 +882,7 @@ private:
             shard.map.clear();
             ReleaseSRWLockExclusive(&shard.lock);
         }
-        m_entryCount.store(0ULL, std::memory_order_release);
+        m_cachedCodecMask.store(0u, std::memory_order_release);
 
         {
             std::lock_guard<std::mutex> wlock(m_writeMutex);
@@ -1046,17 +1006,13 @@ private:
         ce.payloadCrc32c = payloadCrc;
         ce.decodeUs      = item.decodeUs;
 
-        bool inserted = false;
         AcquireSRWLockExclusive(&shard.lock);
         try {
-            auto res = shard.map.insert_or_assign(item.key, ce);
-            inserted = res.second;
+            shard.map.insert_or_assign(item.key, ce);
+            m_cachedCodecMask.fetch_or(CacheCodecBit(item.key.bcpackMode), std::memory_order_release);
         } catch (...) {
         }
         ReleaseSRWLockExclusive(&shard.lock);
-        if (inserted) {
-            m_entryCount.fetch_add(1ULL, std::memory_order_release);
-        }
 
         m_writes.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -1075,7 +1031,7 @@ private:
     uint64_t m_dataWriteOffset = 0ULL;
 
     std::array<IndexShard, kIndexShardCount> m_shards{};
-    std::atomic<uint64_t> m_entryCount{0ULL};
+    std::atomic<uint32_t> m_cachedCodecMask{0u};
 
     std::mutex m_writeMutex;
     std::condition_variable m_writeCv;
@@ -1115,17 +1071,16 @@ void BcPackDiskCache::OnPoolRelease() noexcept {
     GetImpl().OnPoolRelease();
 }
 
-bool BcPackDiskCache::IsEnabled() const noexcept {
-    return GetImpl().IsEnabled();
+bool BcPackDiskCache::CanUseCodec(uint8_t mode, bool allowWrite) const noexcept {
+    return GetImpl().CanUseCodec(mode, allowWrite);
 }
 
-bool BcPackDiskCache::TryReadHit(
+uint8_t* BcPackDiskCache::TryReadHit(
     const BcPackCacheKey& key,
-    uint8_t* dst,
-    UINT32 dstSize,
     HANDLE overlapEvent,
-    bool* outAccessError) noexcept {
-    return GetImpl().TryReadHit(key, dst, dstSize, overlapEvent, outAccessError);
+    AcquireScratchFn acquireScratch,
+    void* scratchContext) noexcept {
+    return GetImpl().TryReadHit(key, overlapEvent, acquireScratch, scratchContext);
 }
 
 void BcPackDiskCache::EnqueueWrite(

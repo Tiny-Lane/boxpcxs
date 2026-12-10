@@ -1,5 +1,7 @@
 #include "cpu_isa_compat.h"
 #include "../common/runtime_context.h"
+#include "../common/sha256.h"
+#include "../common/title_hooks_abi.h"
 
 #include <immintrin.h>
 #include <intrin.h>
@@ -62,6 +64,17 @@ std::atomic_flag g_dynPatchLock = ATOMIC_FLAG_INIT;
 // until the replacement bytes and original page protection are published cleanly.
 std::atomic<uintptr_t> g_dynPatchInFlightAddr{0u};
 
+struct CodePatchLock {
+    CodePatchLock() noexcept {
+        while (g_dynPatchLock.test_and_set(std::memory_order_acquire)) {
+            _mm_pause();
+        }
+    }
+    ~CodePatchLock() noexcept {
+        g_dynPatchLock.clear(std::memory_order_release);
+    }
+};
+
 using NtGetNextThreadFn = LONG(NTAPI*)(
     HANDLE ProcessHandle,
     HANDLE ThreadHandle,
@@ -70,6 +83,16 @@ using NtGetNextThreadFn = LONG(NTAPI*)(
     ULONG Flags,
     PHANDLE NewThreadHandle);
 std::atomic<NtGetNextThreadFn> g_ntGetNextThread{nullptr};
+
+void ResolveThreadEnumerator() noexcept {
+    if (!g_ntGetNextThread.load(std::memory_order_acquire)) {
+        if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+            g_ntGetNextThread.store(
+                reinterpret_cast<NtGetNextThreadFn>(GetProcAddress(ntdll, "NtGetNextThread")),
+                std::memory_order_release);
+        }
+    }
+}
 
 constexpr size_t kMaxSuspendThreads = 1024u;
 struct SuspendedThreadList {
@@ -345,73 +368,6 @@ bool QueryModulePeBounds(HMODULE module, uintptr_t& outBase, size_t& outSizeOfIm
     return static_cast<bool>(range);
 }
 
-// Standalone FIPS 180-4 SHA-256 (zero external DLL dependencies; safe under DllMain loader lock).
-constexpr std::array<uint32_t, 64> kSha256K = {
-    0x428A2F98u, 0x71374491u, 0xB5C0FBCFu, 0xE9B5DBA5u, 0x3956C25Bu, 0x59F111F1u, 0x923F82A4u, 0xAB1C5ED5u,
-    0xD807AA98u, 0x12835B01u, 0x243185BEu, 0x550C7DC3u, 0x72BE5D74u, 0x80DEB1FEu, 0x9BDC06A7u, 0xC19BF174u,
-    0xE49B69C1u, 0xEFBE4786u, 0x0FC19DC6u, 0x240CA1CCu, 0x2DE92C6Fu, 0x4A7484AAu, 0x5CB0A9DCu, 0x76F988DAu,
-    0x983E5152u, 0xA831C66Du, 0xB00327C8u, 0xBF597FC7u, 0xC6E00BF3u, 0xD5A79147u, 0x06CA6351u, 0x14292967u,
-    0x27B70A85u, 0x2E1B2138u, 0x4D2C6DFCu, 0x53380D13u, 0x650A7354u, 0x766A0ABBu, 0x81C2C92Eu, 0x92722C85u,
-    0xA2BFE8A1u, 0xA81A664Bu, 0xC24B8B70u, 0xC76C51A3u, 0xD192E819u, 0xD6990624u, 0xF40E3585u, 0x106AA070u,
-    0x19A4C116u, 0x1E376C08u, 0x2748774Cu, 0x34B0BCB5u, 0x391C0CB3u, 0x4ED8AA4Au, 0x5B9CCA4Fu, 0x682E6FF3u,
-    0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u, 0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u, 0xC67178F2u,
-};
-
-constexpr uint32_t Rotr32(uint32_t x, uint32_t n) noexcept {
-    return (x >> n) | (x << (32u - n));
-}
-
-void Sha256Transform(uint32_t state[8], const uint8_t block[64]) noexcept {
-    uint32_t w[64]{};
-    for (size_t i = 0; i < 16; ++i) {
-        w[i] = (static_cast<uint32_t>(block[i * 4u + 0u]) << 24u) |
-               (static_cast<uint32_t>(block[i * 4u + 1u]) << 16u) |
-               (static_cast<uint32_t>(block[i * 4u + 2u]) << 8u) |
-               (static_cast<uint32_t>(block[i * 4u + 3u]));
-    }
-    for (size_t i = 16; i < 64; ++i) {
-        const uint32_t s0 = Rotr32(w[i - 15], 7) ^ Rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        const uint32_t s1 = Rotr32(w[i - 2], 17) ^ Rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-
-    uint32_t a = state[0];
-    uint32_t b = state[1];
-    uint32_t c = state[2];
-    uint32_t d = state[3];
-    uint32_t e = state[4];
-    uint32_t f = state[5];
-    uint32_t g = state[6];
-    uint32_t h = state[7];
-
-    for (size_t i = 0; i < 64; ++i) {
-        const uint32_t S1 = Rotr32(e, 6) ^ Rotr32(e, 11) ^ Rotr32(e, 25);
-        const uint32_t ch = (e & f) ^ ((~e) & g);
-        const uint32_t temp1 = h + S1 + ch + kSha256K[i] + w[i];
-        const uint32_t S0 = Rotr32(a, 2) ^ Rotr32(a, 13) ^ Rotr32(a, 22);
-        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        const uint32_t temp2 = S0 + maj;
-
-        h = g;
-        g = f;
-        f = e;
-        e = d + temp1;
-        d = c;
-        c = b;
-        b = a;
-        a = temp1 + temp2;
-    }
-
-    state[0] += a;
-    state[1] += b;
-    state[2] += c;
-    state[3] += d;
-    state[4] += e;
-    state[5] += f;
-    state[6] += g;
-    state[7] += h;
-}
-
 // Isolated streaming zero helpers: noinline guarantees VEX code never leaks into SSE2-only paths,
 // and Win64 ABI ensures the faulting context (saved/restored by kernel) is never corrupted.
 __declspec(noinline) void StreamZeroLine64Avx(void* alignedLine64) noexcept {
@@ -567,8 +523,8 @@ void ResumeAndCloseOtherThreadsLocked() noexcept {
 // and synchronizes via GetThreadContext so no core retains pre-patch fetched bytes in
 // its front-end/DSB pipeline (even under Hyper-V where FlushProcessWriteBuffers does
 // not guarantee serializing concurrent guest Ring-3 instruction fetch).
-bool SuspendOtherThreadsLocked(uintptr_t patchAddr, size_t patchLen, bool& outInteriorConflict) noexcept {
-    outInteriorConflict = false;
+template <class Conflicts>
+bool SuspendOtherThreadsLocked(Conflicts conflicts) noexcept {
     g_suspendedThreads.count = 0u;
 
     const NtGetNextThreadFn ntGetNextThread = g_ntGetNextThread.load(std::memory_order_acquire);
@@ -578,10 +534,12 @@ bool SuspendOtherThreadsLocked(uintptr_t patchAddr, size_t patchLen, bool& outIn
 
     const HANDLE selfProc = GetCurrentProcess();
     const DWORD selfTid = GetCurrentThreadId();
+    constexpr LONG kNoMoreThreads = static_cast<LONG>(0x8000001Au); // STATUS_NO_MORE_ENTRIES
     bool ok = true;
 
-    // Up to two passes so any thread spawned during pass 1 is also stopped before patching.
-    for (int pass = 0; pass < 2 && ok; ++pass) {
+    // Recheck until a full pass finds no new thread. Each additional pass
+    // either consumes a slot in the bounded suspended-thread list or aborts.
+    while (ok) {
         bool foundNew = false;
         HANDLE cur = nullptr;
         bool curStored = false;
@@ -598,6 +556,7 @@ bool SuspendOtherThreadsLocked(uintptr_t patchAddr, size_t patchLen, bool& outIn
                 CloseHandle(cur);
             }
             if (status < 0 || next == nullptr) {
+                ok = status == kNoMoreThreads;
                 cur = nullptr;
                 curStored = false;
                 break;
@@ -625,9 +584,11 @@ bool SuspendOtherThreadsLocked(uintptr_t patchAddr, size_t patchLen, bool& outIn
             }
 
             if (SuspendThread(next) == static_cast<DWORD>(-1)) {
-                // Thread already terminated; advance cursor and close on next step.
+                DWORD exitCode = STILL_ACTIVE;
+                ok = GetExitCodeThread(next, &exitCode) && exitCode != STILL_ACTIVE;
                 cur = next;
                 curStored = false;
+                if (!ok) break;
                 continue;
             }
 
@@ -652,10 +613,16 @@ bool SuspendOtherThreadsLocked(uintptr_t patchAddr, size_t patchLen, bool& outIn
         alignas(16) CONTEXT ctx{};
         for (size_t i = 0u; i < g_suspendedThreads.count; ++i) {
             ctx.ContextFlags = CONTEXT_CONTROL;
-            if (GetThreadContext(g_suspendedThreads.handles[i], &ctx)) {
+            const HANDLE thread = g_suspendedThreads.handles[i];
+            if (GetThreadContext(thread, &ctx)) {
                 const uintptr_t thRip = static_cast<uintptr_t>(ctx.Rip);
-                if (thRip > patchAddr && thRip < patchAddr + patchLen) {
-                    outInteriorConflict = true;
+                if (conflicts(thRip)) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                DWORD exitCode = STILL_ACTIVE;
+                if (!GetExitCodeThread(thread, &exitCode) || exitCode == STILL_ACTIVE) {
                     ok = false;
                     break;
                 }
@@ -679,6 +646,46 @@ bool IsExecutableCodeProtect(DWORD protect) noexcept {
            base == PAGE_EXECUTE_READ ||
            base == PAGE_EXECUTE_READWRITE ||
            base == PAGE_EXECUTE_WRITECOPY;
+}
+
+// The caller holds CodePatchLock and has prepared all replacement bytes. Keep
+// other threads quiescent through the write, instruction-cache flush and RX restore.
+bool IsExecutableCodeRange(uintptr_t address, size_t size) noexcept {
+    MEMORY_BASIC_INFORMATION region{};
+    return size && VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region)) == sizeof(region) &&
+        region.State == MEM_COMMIT && IsExecutableCodeProtect(region.Protect) &&
+        size <= region.RegionSize - (address - reinterpret_cast<uintptr_t>(region.BaseAddress));
+}
+
+void RestoreCodeProtection(void* address, size_t size, DWORD protection) noexcept {
+    DWORD ignored = 0;
+    if (!VirtualProtect(address, size, protection, &ignored)) {
+        (void)VirtualProtect(address, size, protection, &ignored);
+    }
+}
+
+template <class Write>
+bool WriteQuiescentCodeLocked(uintptr_t address, size_t size, Write write) noexcept {
+    if (!IsExecutableCodeRange(address, size)) return false;
+    auto* const dst = reinterpret_cast<uint8_t*>(address);
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(dst, size, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        return false;
+    }
+
+    const bool suspended = SuspendOtherThreadsLocked([&](uintptr_t rip) noexcept {
+        return rip > address && rip - address < size;
+    });
+    const bool applied = suspended && write(dst);
+    if (applied) {
+        FlushInstructionCache(GetCurrentProcess(), dst, size);
+    }
+    RestoreCodeProtection(dst, size, oldProtect);
+    if (suspended) {
+        ResumeAndCloseOtherThreadsLocked();
+    }
+    // An applied branch already owns its trampoline even if restoring RX failed.
+    return applied;
 }
 
 void EmitMultiByteNops(uint8_t* dst, size_t len) noexcept {
@@ -753,14 +760,6 @@ AtomicPatchOutcome TryAtomicPatchBytes16Locked(
     }
 
     const uintptr_t aligned16 = patchAddr & ~static_cast<uintptr_t>(15u);
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<LPCVOID>(aligned16), &mbi, sizeof(mbi)) != sizeof(mbi)) {
-        return AtomicPatchOutcome::FailedPermanent;
-    }
-    if (mbi.State != MEM_COMMIT || !IsExecutableCodeProtect(mbi.Protect)) {
-        return AtomicPatchOutcome::FailedPermanent;
-    }
-
     uint8_t curBytes[16]{};
     if (!SafeReadBytesSeh(curBytes, reinterpret_cast<const void*>(aligned16), sizeof(curBytes))) {
         return AtomicPatchOutcome::FailedPermanent;
@@ -769,34 +768,18 @@ AtomicPatchOutcome TryAtomicPatchBytes16Locked(
         return AtomicPatchOutcome::AlreadyChanged;
     }
 
-    DWORD oldProt = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(aligned16), 16u, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        return AtomicPatchOutcome::FailedPermanent;
-    }
-
     // Stop all other threads in kernel mode before modifying multi-byte code so no core
     // can splice old opcode prefixes (e.g. 0F 01) with new replacement bytes across XMC.
     // No heap, CRT, or loader-lock calls occur while threads are suspended.
     g_dynPatchInFlightAddr.store(patchAddr, std::memory_order_release);
 
-    AtomicPatchOutcome outcome = AtomicPatchOutcome::FailedPermanent;
-    bool interiorConflict = false;
-    if (SuspendOtherThreadsLocked(patchAddr, len, interiorConflict)) {
-        if (SafeWriteBytesSeh(reinterpret_cast<void*>(patchAddr), replacement, len)) {
-            g_dynPatchedSites.RecordLocked(patchAddr);
-            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(patchAddr), len);
-            outcome = AtomicPatchOutcome::PatchedNow;
-        }
-        ResumeAndCloseOtherThreadsLocked();
-    }
-
-    DWORD ignoredProt = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(aligned16), 16u, oldProt, &ignoredProt) &&
-        !VirtualProtect(reinterpret_cast<void*>(aligned16), 16u, oldProt, &ignoredProt)) {
-        outcome = AtomicPatchOutcome::FailedPermanent;
-    }
+    const bool applied = WriteQuiescentCodeLocked(patchAddr, len, [&](uint8_t* dst) noexcept {
+        if (!SafeWriteBytesSeh(dst, replacement, len)) return false;
+        g_dynPatchedSites.RecordLocked(patchAddr);
+        return true;
+    });
     g_dynPatchInFlightAddr.store(0u, std::memory_order_release);
-    return outcome;
+    return applied ? AtomicPatchOutcome::PatchedNow : AtomicPatchOutcome::FailedPermanent;
 }
 
 bool TryAtomicPatchBytes16(
@@ -816,11 +799,8 @@ bool TryAtomicPatchBytes16(
         return false;
     }
 
-    while (g_dynPatchLock.test_and_set(std::memory_order_acquire)) {
-        _mm_pause();
-    }
+    const CodePatchLock lock;
     const AtomicPatchOutcome outcome = TryAtomicPatchBytes16Locked(patchAddr, expected, replacement, len);
-    g_dynPatchLock.clear(std::memory_order_release);
     if (outcome == AtomicPatchOutcome::FailedPermanent) {
         g_unpatchableSites.Record(patchAddr);
     }
@@ -2947,43 +2927,47 @@ bool ParseForceEnableEnv() noexcept {
 }
 
 std::array<uint8_t, 32> Sha256(const uint8_t* data, size_t len) noexcept {
-    uint32_t state[8] = {
-        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
-        0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
-    };
+    return pc_compat::ComputeSha256Array(data, len);
+}
 
-    size_t offset = 0;
-    while (len - offset >= 64u) {
-        Sha256Transform(state, data + offset);
-        offset += 64u;
+bool WriteVerifiedCodePatches(const BoxPcXsTitleCodePatchV1* patches, size_t count) noexcept {
+    constexpr size_t kMaxPatches = 16;
+    if (!patches || !count || count > kMaxPatches) return false;
+    ResolveThreadEnumerator();
+    const CodePatchLock lock;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& patch = patches[i];
+        if (!patch.expected || !patch.replacement ||
+            !IsExecutableCodeRange(reinterpret_cast<uintptr_t>(patch.target), patch.length) ||
+            std::memcmp(patch.target, patch.expected, patch.length) != 0) return false;
     }
-
-    uint8_t tail[128]{};
-    const size_t rem = len - offset;
-    if (rem > 0u) {
-        std::memcpy(tail, data + offset, rem);
+    DWORD protections[kMaxPatches]{};
+    size_t writable = 0;
+    for (; writable < count; ++writable) {
+        const auto& patch = patches[writable];
+        if (!VirtualProtect(patch.target, patch.length, PAGE_EXECUTE_READWRITE, &protections[writable])) break;
     }
-    tail[rem] = 0x80u;
-
-    const size_t totalPadLen = (rem < 56u) ? 64u : 128u;
-    const uint64_t bitLen = static_cast<uint64_t>(len) * 8ULL;
-    for (size_t i = 0; i < 8u; ++i) {
-        tail[totalPadLen - 1u - i] = static_cast<uint8_t>((bitLen >> (i * 8u)) & 0xFFu);
+    const bool suspended = writable == count && SuspendOtherThreadsLocked([&](uintptr_t rip) noexcept {
+        for (size_t i = 0; i < count; ++i) {
+            const auto address = reinterpret_cast<uintptr_t>(patches[i].target);
+            if (rip > address && rip - address < patches[i].length) return true;
+        }
+        return false;
+    });
+    if (suspended) {
+        for (size_t i = 0; i < count; ++i) {
+            const auto& patch = patches[i];
+            std::memcpy(patch.target, patch.replacement, patch.length);
+            FlushInstructionCache(GetCurrentProcess(), patch.target, patch.length);
+        }
     }
-
-    Sha256Transform(state, tail);
-    if (totalPadLen == 128u) {
-        Sha256Transform(state, tail + 64u);
+    // Several patches may share a page. Unwind permissions in reverse order.
+    while (writable != 0) {
+        const auto& patch = patches[--writable];
+        RestoreCodeProtection(patch.target, patch.length, protections[writable]);
     }
-
-    std::array<uint8_t, 32> digest{};
-    for (size_t i = 0; i < 8u; ++i) {
-        digest[i * 4u + 0u] = static_cast<uint8_t>((state[i] >> 24u) & 0xFFu);
-        digest[i * 4u + 1u] = static_cast<uint8_t>((state[i] >> 16u) & 0xFFu);
-        digest[i * 4u + 2u] = static_cast<uint8_t>((state[i] >> 8u) & 0xFFu);
-        digest[i * 4u + 3u] = static_cast<uint8_t>(state[i] & 0xFFu);
-    }
-    return digest;
+    if (suspended) ResumeAndCloseOtherThreadsLocked();
+    return suspended;
 }
 
 bool PatchLeafFunctionInPlace(
@@ -3004,31 +2988,17 @@ bool PatchLeafFunctionInPlace(
     }
 
     const uintptr_t addr = reinterpret_cast<uintptr_t>(targetAddr);
-    if (!IsRangeAccessible(addr, funcSize, false)) {
-        return false;
-    }
-    const auto digest = Sha256(reinterpret_cast<const uint8_t*>(addr), funcSize);
-    if (std::memcmp(digest.data(), expectedSha256, 32u) != 0) {
-        return false;
-    }
-
-    DWORD oldProtect = 0;
-    if (!VirtualProtect(targetAddr, funcSize, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        return false;
-    }
-
-    auto* dst = static_cast<uint8_t*>(targetAddr);
-    std::memcpy(dst, patchBytes, patchLen);
-    if (patchLen < funcSize) {
-        std::memset(dst + patchLen, 0xCC, funcSize - patchLen);
-    }
-
-    FlushInstructionCache(GetCurrentProcess(), targetAddr, funcSize);
-
-    DWORD ignoredProtect = 0;
-    if (!VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect) &&
-        !VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect)) {
-        return false;
+    ResolveThreadEnumerator();
+    {
+        const CodePatchLock lock;
+        if (!IsRangeAccessible(addr, funcSize, false)) return false;
+        const auto digest = Sha256(reinterpret_cast<const uint8_t*>(addr), funcSize);
+        if (std::memcmp(digest.data(), expectedSha256, 32u) != 0) return false;
+        if (!WriteQuiescentCodeLocked(addr, funcSize, [&](uint8_t* dst) noexcept {
+                std::memcpy(dst, patchBytes, patchLen);
+                std::memset(dst + patchLen, 0xCC, funcSize - patchLen);
+                return true;
+            })) return false;
     }
 
     if (outPatchSize) {
@@ -3081,7 +3051,7 @@ bool PatchByteSitesInPlace(
     const BytePatchSite* sites,
     size_t siteCount,
     uint64_t logRva,
-    size_t* outPatchedSites) noexcept {
+    size_t* outPatchedSites) noexcept try {
     if (outPatchedSites) {
         *outPatchedSites = 0;
     }
@@ -3090,39 +3060,37 @@ bool PatchByteSitesInPlace(
     }
 
     const uintptr_t addr = reinterpret_cast<uintptr_t>(targetAddr);
-    if (!IsRangeAccessible(addr, funcSize, false)) {
-        return false;
-    }
-    const auto* code = reinterpret_cast<const uint8_t*>(addr);
-    for (size_t i = 0u; i < siteCount; ++i) {
-        const auto& site = sites[i];
-        if (site.length == 0u || site.length > sizeof(site.expected) ||
-            site.offset > funcSize || funcSize - site.offset < site.length ||
-            std::memcmp(code + site.offset, site.expected, site.length) != 0) {
-            return false;
+    ResolveThreadEnumerator();
+    {
+        const CodePatchLock lock;
+        if (!IsRangeAccessible(addr, funcSize, false)) return false;
+        const auto* code = reinterpret_cast<const uint8_t*>(addr);
+        size_t pending = 0;
+        std::vector<uint8_t> original;
+        for (size_t i = 0; i < siteCount; ++i) {
+            const auto& site = sites[i];
+            if (site.length == 0u || site.length > sizeof(site.expected) ||
+                site.offset > funcSize || funcSize - site.offset < site.length) return false;
+            if (std::memcmp(code + site.offset, site.expected, site.length) == 0) {
+                ++pending;
+                continue;
+            }
+            // A VEH patch can already have installed these exact bytes. Reconstruct
+            // only known replaced sites before checking the original full-function hash.
+            if (std::memcmp(code + site.offset, site.replacement, site.length) != 0) return false;
+            if (original.empty()) original.assign(code, code + funcSize);
+            std::memcpy(original.data() + site.offset, site.expected, site.length);
         }
-    }
-    const auto digest = Sha256(code, funcSize);
-    if (std::memcmp(digest.data(), expectedSha256, 32u) != 0) {
-        return false;
-    }
-
-    DWORD oldProtect = 0;
-    if (!VirtualProtect(targetAddr, funcSize, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        return false;
-    }
-
-    auto* dst = static_cast<uint8_t*>(targetAddr);
-    for (size_t i = 0u; i < siteCount; ++i) {
-        std::memcpy(dst + sites[i].offset, sites[i].replacement, sites[i].length);
-    }
-
-    FlushInstructionCache(GetCurrentProcess(), targetAddr, funcSize);
-
-    DWORD ignoredProtect = 0;
-    if (!VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect) &&
-        !VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect)) {
-        return false;
+        const auto digest = Sha256(original.empty() ? code : original.data(), funcSize);
+        if (std::memcmp(digest.data(), expectedSha256, 32u) != 0) return false;
+        if (pending != 0 && !WriteQuiescentCodeLocked(addr, funcSize, [&](uint8_t* dst) noexcept {
+                for (size_t i = 0; i < siteCount; ++i) {
+                    const auto& site = sites[i];
+                    std::memcpy(dst + site.offset, site.replacement, site.length);
+                    g_dynPatchedSites.RecordLocked(addr + site.offset);
+                }
+                return true;
+            })) return false;
     }
 
     if (outPatchedSites) {
@@ -3135,6 +3103,7 @@ bool PatchByteSitesInPlace(
         siteCount);
     return true;
 }
+catch (...) { return false; }
 
 bool TryInstallByteSitesPatchInModule(
     HMODULE module,
@@ -3181,6 +3150,8 @@ bool TryInstallSse4aInsertqSitesInModule(
         return false;
     }
 
+    ResolveThreadEnumerator();
+    const CodePatchLock lock;
     std::vector<size_t> matchedIndices(siteCount);
     std::vector<uintptr_t> matchedAddrs(siteCount);
     std::vector<size_t> matchedLens(siteCount);
@@ -3311,33 +3282,17 @@ bool TryInstallSse4aInsertqSitesInModule(
             ++groupEnd;
         }
 
-        void* const spanPtr = reinterpret_cast<void*>(spanStart);
-        const size_t spanLen = static_cast<size_t>(spanEnd - spanStart);
-        DWORD oldSiteProt = 0;
-        if (VirtualProtect(spanPtr, spanLen, PAGE_EXECUTE_READWRITE, &oldSiteProt)) {
-            uintptr_t minWrite = pending[groupStart].siteAddr;
-            uintptr_t maxWrite = pending[groupStart].siteAddr + pending[groupStart].insnLen;
+        const uintptr_t minWrite = pending[groupStart].siteAddr;
+        const uintptr_t maxWrite = pending[groupEnd - 1].siteAddr + pending[groupEnd - 1].insnLen;
+        (void)WriteQuiescentCodeLocked(minWrite, maxWrite - minWrite, [&](uint8_t*) noexcept {
             for (size_t k = groupStart; k < groupEnd; ++k) {
                 std::memcpy(reinterpret_cast<void*>(pending[k].siteAddr),
                             pending[k].patchBuf.data(), pending[k].insnLen);
-                const uintptr_t wEnd = pending[k].siteAddr + pending[k].insnLen;
-                if (wEnd > maxWrite) {
-                    maxWrite = wEnd;
-                }
+                g_dynPatchedSites.RecordLocked(pending[k].siteAddr);
                 ++patchedCount;
             }
-            FlushInstructionCache(
-                GetCurrentProcess(),
-                reinterpret_cast<LPCVOID>(minWrite),
-                static_cast<size_t>(maxWrite - minWrite));
-            DWORD ignoredProt = 0;
-            if (!VirtualProtect(spanPtr, spanLen, oldSiteProt, &ignoredProt) &&
-                !VirtualProtect(spanPtr, spanLen, oldSiteProt, &ignoredProt)) {
-                // Sites are already patched and may jump into the trampoline;
-                // report failure without freeing it.
-                return false;
-            }
-        }
+            return true;
+        });
         groupStart = groupEnd;
     }
 
@@ -3412,13 +3367,7 @@ void Initialize() noexcept {
     g_dynPatchedSites.Reset();
     g_unpatchableSites.Reset();
     InvalidateThreadWritableCache();
-    if (g_ntGetNextThread.load(std::memory_order_acquire) == nullptr) {
-        if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
-            g_ntGetNextThread.store(
-                reinterpret_cast<NtGetNextThreadFn>(GetProcAddress(ntdll, "NtGetNextThread")),
-                std::memory_order_release);
-        }
-    }
+    ResolveThreadEnumerator();
 
     if (g_activeMode == Mode::Off) {
         SetLastError(savedError);

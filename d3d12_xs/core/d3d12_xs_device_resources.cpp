@@ -881,11 +881,7 @@ HRESULT ReserveScarlettDisplayMemory(SIZE_T bytes, void** memory) noexcept
     }
     *memory = nullptr;
     const BoxPcXsTitleHooksV1* hooks = BoxPcXsLoadTitleHooksFromEnv();
-    if (!hooks ||
-        hooks->abiVersion != kBoxPcXsTitleHooksAbiVersion ||
-        hooks->structSize < offsetof(BoxPcXsTitleHooksV1, reserveDisplayMemory) +
-                                sizeof(hooks->reserveDisplayMemory) ||
-        !hooks->reserveDisplayMemory) {
+    if (!BOXPCXS_TITLE_HOOK_HAS(hooks, reserveDisplayMemory)) {
         return E_NOTIMPL;
     }
     return hooks->reserveDisplayMemory(bytes, memory);
@@ -2155,16 +2151,15 @@ HRESULT MaterializeLazyUmaResource(
         isBuffer && placeReq.hasTitleAddress && !ctx->isGpuOwnedAliasPool &&
         !isRtOrDs && !explicitTitleUav &&
         !self.HasBufferProjection() &&
+        pc_compat::QueryScarlettInPlaceHeapMode() != pc_compat::ScarlettInPlaceHeapMode::Disabled &&
         (!ctx->requestedHeapProperties.has_value() ||
          (ctx->requestedHeapProperties->Type != D3D12_HEAP_TYPE_UPLOAD &&
           ctx->requestedHeapProperties->Type != D3D12_HEAP_TYPE_READBACK));
-    const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(
-        ctx->desktopDevice.Get());
-    auto placement = pc_compat::EvaluateScarlettResourcePlacementFromHeadroom(
-        headroom, placeReq,
+    auto placement = pc_compat::EvaluateScarlettResourcePlacement(
+        ctx->desktopDevice.Get(), placeReq,
         allowLazyInPlace ? pc_compat::ScarlettInPlaceHeapMode::Auto : pc_compat::ScarlettInPlaceHeapMode::Disabled,
+        budget.get(),
         allowLazyInPlace && pc_compat::StaticGraphicsInPlaceEnabled(),
-        false,
         ctx->hasCachedArch ? &ctx->cachedArch : nullptr);
 
     if (allowLazyInPlace && placement.strategy == pc_compat::ScarlettBackingStrategy::InPlaceZeroCopyL0) {
@@ -2230,10 +2225,9 @@ HRESULT MaterializeLazyUmaResource(
         if (!mappingStillCurrent()) {
             placeReq.xmem = pc_compat::QueryScarlettXMemRegionMetadata(self.TitleAddress(), ctx->titleMetadataBytes);
         }
-        const auto fallbackHeadroom = pc_compat::QueryDynamicGpuUploadHeadroom(
-            ctx->desktopDevice.Get());
-        placement = pc_compat::EvaluateScarlettResourcePlacementFromHeadroom(
-            fallbackHeadroom, placeReq, pc_compat::ScarlettInPlaceHeapMode::Disabled, false, false,
+        placement = pc_compat::EvaluateScarlettResourcePlacement(
+            ctx->desktopDevice.Get(), placeReq, pc_compat::ScarlettInPlaceHeapMode::Disabled,
+            budget.get(), false,
             ctx->hasCachedArch ? &ctx->cachedArch : nullptr);
     }
 
@@ -2254,7 +2248,6 @@ HRESULT MaterializeLazyUmaResource(
     ComPtr<ID3D12Resource> created;
     bool placedInAliasPool = false;
     bool attemptedAliasPool = false;
-    bool spilledNonRtToL0 = false;
     uint64_t aliasHeapStorageId = 0ull;
     if (const uint64_t aliasCandId = ctx->aliasCandidateId.exchange(0ull, std::memory_order_acq_rel);
         aliasCandId != 0ull && ctx->aliasPool) {
@@ -2394,7 +2387,8 @@ HRESULT MaterializeLazyUmaResource(
                 br.nonRtTexBytes.fetch_add(actualBytes, std::memory_order_relaxed);
                 GetUmaL1LiveTracker().Record(created.Get(), UmaLiveKind::NonRtTex, actualBytes);
             }
-        } else if (spilledNonRtToL0) {
+        } else if (placement.strategy == pc_compat::ScarlettBackingStrategy::SharedNonLocalL0 &&
+                   pc_compat::IsGpuOnlyNonLocalBufferHeap(actualHeap)) {
             br.l0SpillBytes.fetch_add(actualBytes, std::memory_order_relaxed);
             GetUmaL1LiveTracker().Record(created.Get(), UmaLiveKind::L0Spill, actualBytes);
         }
@@ -4633,8 +4627,8 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         pc_compat::EvaluateScarlettResourcePlacement(
             self->desktop.Get(),
             placeReq,
+            pc_compat::QueryScarlettInPlaceHeapMode(), self->vramBudget.get(),
             pc_compat::StaticGraphicsInPlaceEnabled(),
-            /*inPlaceUavOptIn=*/false,
             self->cachedFeatures.initialized ? &knownArch : nullptr);
 
     const bool isReadbackHeap =
@@ -4752,14 +4746,12 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         }
         // InPlace path declined or failed: re-evaluate with InPlace disabled so
         // CreateCommittedResource never receives InPlace-specific L0 CUSTOM heap/initialState.
-        const auto fallbackHeadroom = pc_compat::QueryDynamicGpuUploadHeadroom(
-            self->desktop.Get());
-        placement = pc_compat::EvaluateScarlettResourcePlacementFromHeadroom(
-            fallbackHeadroom,
+        placement = pc_compat::EvaluateScarlettResourcePlacement(
+            self->desktop.Get(),
             placeReq,
             pc_compat::ScarlettInPlaceHeapMode::Disabled,
+            self->vramBudget.get(),
             /*staticGraphicsInPlaceEnabled=*/false,
-            /*inPlaceUavOptIn=*/false,
             self->cachedFeatures.initialized ? &knownArch : nullptr);
     }
 
@@ -4980,8 +4972,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         }
     }
 
-    bool spilledNonRtToL0 = false;
-
     ComPtr<ID3D12Resource> nativeResource;
     D3D12_CLEAR_VALUE nativeClear{};
     const D3D12_CLEAR_VALUE* effectiveClear = ResolveEffectiveScarlettClearValue(native, desc, clear, nativeClear);
@@ -5032,7 +5022,8 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     br.nonRtTexBytes.fetch_add(actualBytes, std::memory_order_relaxed);
                     GetUmaL1LiveTracker().Record(nativeResource.Get(), UmaLiveKind::NonRtTex, actualBytes);
                 }
-            } else if (spilledNonRtToL0) {
+            } else if (placement.strategy == pc_compat::ScarlettBackingStrategy::SharedNonLocalL0 &&
+                       pc_compat::IsGpuOnlyNonLocalBufferHeap(actualHeap)) {
                 br.l0SpillBytes.fetch_add(actualBytes, std::memory_order_relaxed);
                 GetUmaL1LiveTracker().Record(nativeResource.Get(), UmaLiveKind::L0Spill, actualBytes);
             }

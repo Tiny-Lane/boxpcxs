@@ -67,6 +67,7 @@ bool ParseShaderPsv0Counts(std::span<const uint8_t> dxil, ComputePsv0Counts& out
 enum class Stage : uint32_t {
     Pixel = 0u,
     Vertex = 1u,
+    Geometry = 2u, // Legacy PCSH packs can contain pre-generated RECTLIST stages.
     Compute = 5u,
     Mesh = 13u,
 };
@@ -175,15 +176,13 @@ inline constexpr uint32_t kRejectFeatureMaskWithStrides =
     kDefaultRejectFeatureMask &
     ~(kFeatSlotStrides | kFeatSlotTableStrides | kFeatSlotViewAddresses | kFeatSpecialUserData);
 
-// Opt-in masks for callers that establish verified page directory / fault
-// bindings (kFeatSlotMemory) and/or bind-time root-indexed descriptor resolution
-// (kFeatRootIndexedViews). Never use unconditionally without runtime support.
+// For callers with a verified page directory/fault binding.
 inline constexpr uint32_t kRejectFeatureMaskWithMemory =
     kRejectFeatureMaskWithStrides & ~kFeatSlotMemory;
-inline constexpr uint32_t kRejectFeatureMaskWithRootIndexedViews =
-    kRejectFeatureMaskWithStrides & ~kFeatRootIndexedViews;
-inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
-    kRejectFeatureMaskWithStrides & ~(kFeatSlotMemory | kFeatRootIndexedViews);
+// Compute PSO creation is independent of slot-memory backing, which recording
+// validates before submitting work. Indexed graphics tables have no compute binder.
+inline constexpr uint32_t kTranslatedComputeCreationRejectMask =
+    kRejectFeatureMaskWithMemory & ~kFeatHalfViews;
 
 // Explicit opt-in gates for kFeatSlotMemory and kFeatRootIndexedViews.
 // kFeatSlotMemory defaults ON (override with PC_COMPAT_D3D12_SLOT_MEMORY=0)
@@ -199,10 +198,16 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     return enabled;
 }
 
-// Root-indexed view resolution is not wired up; the feature stays rejected.
-[[nodiscard]] inline bool RootIndexedViewsOptInEnabledByEnv() noexcept
+// Only graphics recording implements the indexed-table binding transaction.
+// Keep the R137 GPU validation path opt-in while its coverage is incomplete.
+[[nodiscard]] inline bool GraphicsRootIndexedViewsEnabled() noexcept
 {
-    return false;
+    static const bool enabled = []() noexcept {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_GRAPHICS_ROOT_INDEXED_VIEWS", value, 2u) == 1u &&
+               value[0] == L'1';
+    }();
+    return enabled;
 }
 
 // USER_BVH_EMPTY is a dispatch-wide opt-out, not proof about any specific

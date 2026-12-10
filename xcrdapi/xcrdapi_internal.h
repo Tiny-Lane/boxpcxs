@@ -2,7 +2,7 @@
 
 #include "dstorage_xs_abi.h"
 #include "xcrdapi_write_notify.h"
-#include "../page_audit_ring.h"
+#include "../common/page_audit_ring.h"
 
 #include <algorithm>
 #include <array>
@@ -106,12 +106,12 @@ struct XMemPhysicalBridge {
     using ReadPagesFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, void*, SIZE_T);
     using MappedRangeCallbackFn = void(WINAPI*)(UINT64, UINT64, void*);
     using EnumMappedRangesFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, SIZE_T, MappedRangeCallbackFn, void*);
-    using TranslateAliasFn = UINT64(WINAPI*)(UINT64);
+    using QueryUmaRangeFn = DWORD(WINAPI*)(UINT64, SIZE_T, UINT64*);
     QuerySpanFn querySpan = nullptr;
     WritePagesFn writePages = nullptr;
     ReadPagesFn readPages = nullptr;
     EnumMappedRangesFn enumMappedRanges = nullptr;
-    TranslateAliasFn translateAlias = nullptr;
+    QueryUmaRangeFn queryUmaRange = nullptr;
 
     bool Available() const noexcept {
         return querySpan && writePages && readPages;
@@ -195,7 +195,7 @@ public:
     HANDLE STDMETHODCALLTYPE GetHandle() override;
 
     const std::wstring& Path() const noexcept;
-    HRESULT QueryFileInformation(_Out_ BY_HANDLE_FILE_INFORMATION* info) noexcept;
+    HRESULT QueryFileInformation(_Out_ BY_HANDLE_FILE_INFORMATION* info) const noexcept;
     HRESULT ReadRange(UINT64 offset, UINT32 size, uint8_t* dst, HANDLE overlapEvent,
                       UINT32& totalRead) noexcept;
 
@@ -224,6 +224,8 @@ private:
     std::array<ReadHandleSlot, 64> m_readHandles{};
     UINT64 m_cachedFileSize = 0ULL;
     bool m_hasCachedFileSize = false;
+    BY_HANDLE_FILE_INFORMATION m_fileInfo{};
+    HRESULT m_fileInfoStatus = E_DSTORAGE_FILE_NOT_OPEN;
     bool m_closedDone = false;
 };
 

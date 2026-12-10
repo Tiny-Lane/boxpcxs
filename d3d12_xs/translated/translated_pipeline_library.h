@@ -425,7 +425,7 @@ public:
 
     // Pass zero for the hardware-based default. The compiler retains the library.
     explicit AsyncPsoCompiler(std::shared_ptr<TranslatedPipelineLibrary> library,
-                              unsigned workerCount = 0);
+                              unsigned workerCount = 0, bool dedicatedHost = false);
     ~AsyncPsoCompiler();
     AsyncPsoCompiler(const AsyncPsoCompiler&) = delete;
     AsyncPsoCompiler& operator=(const AsyncPsoCompiler&) = delete;

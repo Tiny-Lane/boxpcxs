@@ -17,11 +17,10 @@ $ErrorActionPreference = 'Stop'
 $compatRoot     = Split-Path -Parent $PSScriptRoot
 . (Join-Path $compatRoot 'tools\ModuleBuildCommon.ps1')
 
-$fastInflateDir = Join-Path $compatRoot 'third_party\fast_inflate'
 $libdeflateInc  = Join-Path $compatRoot 'third_party\libdeflate\include'
 $libdeflateLib  = Join-Path $compatRoot 'third_party\libdeflate\lib\libdeflate.lib'
 
-foreach ($reqPath in @($libdeflateLib, (Join-Path $fastInflateDir 'fast_inflate.h'), (Join-Path $libdeflateInc 'libdeflate.h'))) {
+foreach ($reqPath in @($libdeflateLib, (Join-Path $libdeflateInc 'libdeflate.h'))) {
     if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf)) {
         throw "Required pc_compat third-party dependency not found: $reqPath"
     }
@@ -39,7 +38,6 @@ $buildDir = Reset-BoxPcXsBuildDir -BuildDir $buildDir -Clean:$Clean
 
 $relRoot = if ($Lane) { '..\..' } else { '..' }
 $relCompat = if ($Lane) { '..\..\..' } else { '..\..' }
-$relFastInflate = "$relCompat\third_party\fast_inflate"
 $relLibdeflateInc = "$relCompat\third_party\libdeflate\include"
 $relLibdeflateLib = "$relCompat\third_party\libdeflate\lib\libdeflate.lib"
 
@@ -96,7 +94,7 @@ foreach ($src in $normalSources) {
     $dllObjs.Add($obj)
     $implicitDeps = if ($src -eq 'scarlett_bcpack_decoder.cpp') { " | $relRoot\scarlett_bcpack_tables.h $relRoot\scarlett_bcpack_decoder.h" } else { '' }
     [void]$sbBody.AppendLine("build ${obj}: cxx $relRoot\$src$implicitDeps")
-    [void]$sbBody.AppendLine("  extra_cflags = /I$relFastInflate /I$relLibdeflateInc")
+    [void]$sbBody.AppendLine("  extra_cflags = /I$relLibdeflateInc")
 }
 [void]$sbBody.AppendLine("build obj\scarlett_bcpack_avx2.obj: cxx $relRoot\scarlett_bcpack_avx2.cpp | $relRoot\scarlett_bcpack_decoder.cpp $relRoot\scarlett_bcpack_tables.h $relRoot\scarlett_bcpack_decoder.h")
 [void]$sbBody.AppendLine('  extra_cflags = /arch:AVX2')

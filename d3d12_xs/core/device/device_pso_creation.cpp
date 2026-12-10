@@ -4,12 +4,16 @@
 #include "../../../common/pc_compat_hash.h"
 #include "../../material/scarlett_stream_parser.h"
 #include "../../scarlett_resource_format_policy.h"
-#include "../../scarlett_sha256.h"
+#include "../../../common/sha256.h"
 #include "../../scarlett_sync_diagnostics.h"
 
+#include <array>
 #include <climits>
 #include <cstdio>
+#include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace pc_compat::d3d12_internal {
 
@@ -194,27 +198,52 @@ constexpr GUID kScarlettComputePsoProxyIid = {
 // The original title bytecode may point into a temporary deserialize buffer.
 // Intern immutable copies by content so repeated title PSOs do not retain
 // thousands of duplicate shader blobs. Weak entries never keep bytecode alive.
-std::shared_ptr<const std::vector<uint8_t>> RetainPsoBytes(const void* data, size_t size)
+using PsoDigest = std::array<uint8_t, 32>;
+constexpr size_t kPsoInternPruneInterval = 1024u;
+
+std::shared_ptr<const std::vector<uint8_t>> RetainPsoBytes(
+    const void* data, size_t size, const PsoDigest* matchedDigest = nullptr)
 {
     if (!size) return {};
     if (!data) throw std::invalid_argument("null PSO bytes");
-    std::array<uint8_t, 32> digest{};
-    pc_compat::ComputeSha256(data, size, digest.data());
-    const std::string key(reinterpret_cast<const char*>(digest.data()), digest.size());
-    static std::mutex mutex;
-    static std::unordered_map<std::string, std::weak_ptr<const std::vector<uint8_t>>> cache;
-    std::lock_guard lock(mutex);
-    if (const auto it = cache.find(key); it != cache.end()) {
-        if (auto held = it->second.lock()) return held;
-    }
-    if (cache.size() >= 16384u) {
-        for (auto it = cache.begin(); it != cache.end();) {
-            if (it->second.expired()) it = cache.erase(it); else ++it;
+    const PsoDigest digest = matchedDigest ? *matchedDigest : pc_compat::ComputeSha256Array(data, size);
+    struct DigestHash {
+        size_t operator()(const PsoDigest& key) const noexcept
+        {
+            size_t value = 0;
+            std::memcpy(&value, key.data(), sizeof(value));
+            return value;
         }
+    };
+    struct Shard {
+        std::mutex mutex;
+        std::unordered_multimap<PsoDigest, std::weak_ptr<const std::vector<uint8_t>>, DigestHash> entries;
+        size_t nextPrune = kPsoInternPruneInterval;
+    };
+    static std::array<Shard, 16> shards;
+    auto& shard = shards[digest.back() % shards.size()];
+    std::lock_guard lock(shard.mutex);
+    const auto [begin, end] = shard.entries.equal_range(digest);
+    for (auto it = begin; it != end;) {
+        auto held = it->second.lock();
+        if (!held) {
+            it = shard.entries.erase(it);
+            continue;
+        }
+        // A pack match may hash just the DXBC container. GetComputeDesc
+        // returns all original bytes, including any padding after it.
+        if (held->size() == size && (!matchedDigest || std::memcmp(held->data(), data, size) == 0)) {
+            return held;
+        }
+        ++it;
+    }
+    if (shard.entries.size() >= shard.nextPrune) {
+        std::erase_if(shard.entries, [](const auto& entry) { return entry.second.expired(); });
+        shard.nextPrune = shard.entries.size() + kPsoInternPruneInterval;
     }
     const auto* bytes = static_cast<const uint8_t*>(data);
     auto held = std::make_shared<const std::vector<uint8_t>>(bytes, bytes + size);
-    cache.insert_or_assign(key, held);
+    shard.entries.emplace(digest, held);
     return held;
 }
 
@@ -227,12 +256,14 @@ public:
     explicit AsyncComputePsoIdentity(
         ID3D12PipelineState* native, ID3D12Device* device = nullptr,
         std::weak_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> registry = {},
-        const D3D12_COMPUTE_PIPELINE_STATE_DESC* original = nullptr) noexcept
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC* original = nullptr,
+        const PsoDigest* matchedShaderDigest = nullptr) noexcept
         : native_(native), desktopDevice_(device), registry_(std::move(registry))
     {
         if (!original) return;
         try {
-            originalShader_ = RetainPsoBytes(original->CS.pShaderBytecode, original->CS.BytecodeLength);
+            originalShader_ = RetainPsoBytes(original->CS.pShaderBytecode, original->CS.BytecodeLength,
+                                             matchedShaderDigest);
             originalCache_ = RetainPsoBytes(original->CachedPSO.pCachedBlob, original->CachedPSO.CachedBlobSizeInBytes);
             originalRoot_ = original->pRootSignature;
             originalDesc_ = *original;
@@ -434,7 +465,7 @@ bool AsyncTranslatedPsoEnabled() noexcept
     return enabled;
 }
 
-uint32_t EffectiveTranslatedRejectFeatureMask(ScarlettDevice* self) noexcept
+uint32_t EffectiveTranslatedGraphicsRejectFeatureMask(ScarlettDevice* self) noexcept
 {
     uint32_t mask = pc_compat::translated_shader_cache::kRejectFeatureMaskWithStrides &
         ~pc_compat::translated_shader_cache::kFeatHalfViews;
@@ -451,18 +482,10 @@ uint32_t EffectiveTranslatedRejectFeatureMask(ScarlettDevice* self) noexcept
             }
         }
     }
-    if (pc_compat::translated_shader_cache::RootIndexedViewsOptInEnabledByEnv()) {
+    if (pc_compat::translated_shader_cache::GraphicsRootIndexedViewsEnabled()) {
         mask &= ~pc_compat::translated_shader_cache::kFeatRootIndexedViews;
     }
     return mask;
-}
-
-// PSO creation validates and compiles bytecode. The recorder separately
-// checks slot-memory backing before submitting work that uses the page directory.
-uint32_t TranslatedComputeCreationRejectMask(ScarlettDevice* self) noexcept
-{
-    return EffectiveTranslatedRejectFeatureMask(self) &
-        ~pc_compat::translated_shader_cache::kFeatSlotMemory;
 }
 
 void TraceTranslatedShaderAudit(
@@ -521,7 +544,7 @@ try
     const auto* entry = pack.FindMatchingEntry(
         pc_compat::translated_shader_cache::Stage::Compute,
         desc.CS,
-        TranslatedComputeCreationRejectMask(self),
+        pc_compat::translated_shader_cache::kTranslatedComputeCreationRejectMask,
         &audit);
     if (!entry) {
         TraceTranslatedShaderAudit(sourceSlot == 0x218u ? "0x218" : "0x1F0", audit);
@@ -537,7 +560,7 @@ try
     // Defer DXIL disk read, root signature synthesis, and native compute PSO
     // creation until first bind/dispatch via LazyComputePsoRegistry.
     auto* proxy = new (std::nothrow) AsyncComputePsoIdentity(
-        nullptr, self->desktop.Get(), self->computeRegistry, &desc);
+        nullptr, self->desktop.Get(), self->computeRegistry, &desc, &entry->sourceSha256);
     if (!proxy) {
         return E_OUTOFMEMORY;
     }
@@ -591,7 +614,7 @@ HRESULT TryCreateTranslatedComputeFallback(
     device_detail::PopulateComputeTranslationOptions(
         self, desc.pRootSignature, desc.CS, callerRva,
         options, fastRootStorage, rootBlobStorage, rootSha256Storage);
-    options.rejectFeatureMask = TranslatedComputeCreationRejectMask(self);
+    options.rejectFeatureMask = pc_compat::translated_shader_cache::kTranslatedComputeCreationRejectMask;
     if (outRootBlobSize) {
         *outRootBlobSize = options.serializedRootSignatureSize;
     }
@@ -1170,7 +1193,7 @@ HRESULT ResolveTranslatedGraphicsPackEntries(
         pack.NoteGfxSchedRejectStage();
         return DXGI_ERROR_UNSUPPORTED;
     }
-    const uint32_t rejectMask = EffectiveTranslatedRejectFeatureMask(self);
+    const uint32_t rejectMask = EffectiveTranslatedGraphicsRejectFeatureMask(self);
     pc_compat::translated_shader_cache::ShaderAuditEntry audit{};
     const pc_compat::translated_shader_cache::PackIndexEntry* psEntry = nullptr;
     static const bool auditMissingPair = Enabled(L"PC_COMPAT_D3D12_SHADER_AUDIT");

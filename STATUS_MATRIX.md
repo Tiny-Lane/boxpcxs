@@ -10,7 +10,7 @@ The 2026-12-03 Batch 3 integration baseline passed the aggregate build at `b8845
 | `xcrdapi` | `XCRDAPI.dll` | DirectStorage (`DStorageGetFactory`, `IDStorageFactoryX*`/`QueueX*`/`FileX`/`StatusArrayX`), RFC 1950 Zlib + 6-codec AVX2 BCPack | Passing (`xcrdapi_test.exe`) |
 | `xg_xs` | `xg_xs.dll` | RDNA2 Linear / 256B / 4KB / 64KB 1D/2D/3D texture layout computer and CPU tile/detile | Passing (`xg_xs_test.exe`) |
 | `xmem` | `xmem.dll` | 13 GDKX exports + compat extensions (placeholder scatter map, section-indexed DirectStorage aliases, deferred unmap, write-watch, lazy title-hooks loader) | Passing (`xmem_test.exe`, 24/24 exports; fast-pool overflow, alias enumeration and unmap covered) |
-| `xgameruntime` | `xgameruntime.dll` | GDK runtime (`XAsync`, `XUser`, `XGameSave`, `XSystem`, `XPackage` via `PC_COMPAT_PACKAGE_ID`) | Passing on Batch 3 integration (`xgr_sdk_abi_test.exe`, `test_gameui.exe`, `test_gamesave.exe`, `test_gamesave_storage.exe`, `xgr_smoke_test.exe`) |
+| `xgameruntime` | `xgameruntime.dll` | GDK runtime, persistent local saves and PLS, and base-package queries and mounts using the Runner's package ID and mapped root | SDK ABI, GameUI, save persistence, storage recovery and smoke gates in [xgameruntime/build.ps1](xgameruntime/build.ps1). |
 | `gameinput` | `GameInput.dll` | GameInput v0/v1, XInput pass-through, keyboard/mouse mapping, scripted input | Passing (`gameinput_test.exe`) |
 | `acphal` | `AcpHal.dll` | 9 exports: APU shared heap, SHAPE context pool, Scarlett/Desktop command queue | Passing (`acphal_test.exe`, `desktop/acphal_test.exe`) |
 | `chad` | `chad.dll` | 5 exports: XDSP/CHAD session, stream limit, CPU overlap-add convolution | Passing (`chad_test.exe`) |

@@ -52,9 +52,12 @@ constexpr size_t kShardCount = 64u;
 static_assert((kShardCount & (kShardCount - 1u)) == 0u);
 constexpr UINT64 kMaxRadixWalkPages = 4096ull;
 
+void StampResolvedDirectStorageSpan(UINT64 va, UINT64 bytes, bool includeAliases) noexcept;
+
 void OnUnifiedXcrdapiRangeWritten(uint64_t va, uint64_t byteSize) noexcept
 {
-    MarkDirectStorageDirtyRange(static_cast<UINT64>(va), static_cast<UINT64>(byteSize));
+    // The shared push consumer has already resolved the alias spans.
+    StampResolvedDirectStorageSpan(va, byteSize, false);
 }
 
 void OnUnifiedXcrdapiOverflow() noexcept
@@ -3280,78 +3283,41 @@ void StampRadixRangeChunkedExistingLeaves(
     }
 }
 
+void StampResolvedDirectStorageSpan(UINT64 va, UINT64 bytes, bool includeAliases) noexcept
+{
+    if (va < 0x10000ull || bytes == 0ull) return;
+    auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+    auto& radix = pc_compat::UmaPageEpochRadix::SharedInstance();
+    pc_compat::UmaPageEpochRadix::ScopedStamp stamp(radix);
+    const uint64_t epoch = stamp.Epoch();
+    const auto mark = [&](UINT64 start, UINT64 count) noexcept {
+        const UINT64 end = count <= UINT64_MAX - start ? start + count : UINT64_MAX;
+        const UINT64 firstPage = start & ~(kTitlePageBytes - 1ull);
+        const UINT64 lastPage = (end - 1ull) & ~(kTitlePageBytes - 1ull);
+        const UINT64 pages = ((lastPage - firstPage) >> kLargePageShift) + 1ull;
+        // Stamp existing leaves in bounded chunks instead of allocating journal
+        // state for every address in a large streaming request.
+        StampRadixRangeChunkedExistingLeaves(radix, start, end, epoch);
+        if (pages <= kMaxRadixWalkPages) {
+            roGuard.DisarmRange(firstPage, pages << kLargePageShift);
+        } else {
+            roGuard.DisarmAll();
+            if (pc_compat::IsAddressInStreamingPagePool(start, count)) radix.StampGlobal(epoch);
+        }
+    };
+    mark(va, bytes);
+    if (includeAliases && !srv_backing::VisitXcrdapiWriteAliases(va, bytes, mark)) {
+        roGuard.DisarmAll();
+        radix.StampGlobal(epoch);
+    }
+    g_stats.directStorageDirtyMarks.fetch_add(1ull, std::memory_order_relaxed);
+}
+
 } // namespace
 
 void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept
 {
-    if (titleOrCpuVa < 0x10000ull || sizeBytes == 0ull) {
-        return;
-    }
-    const UINT64 end = (sizeBytes <= UINT64_MAX - titleOrCpuVa)
-        ? (titleOrCpuVa + sizeBytes)
-        : UINT64_MAX;
-    const UINT64 firstPage = titleOrCpuVa & ~(kTitlePageBytes - 1ull);
-    const UINT64 lastPage = (end - 1ull) & ~(kTitlePageBytes - 1ull);
-
-    auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
-    auto& radix = pc_compat::UmaPageEpochRadix::SharedInstance();
-    {
-        pc_compat::UmaPageEpochRadix::ScopedStamp stamp(radix);
-        const uint64_t epoch = stamp.Epoch();
-
-        // Stamp ONLY already-allocated L2 leaves overlapping [titleOrCpuVa, end) in
-        // <= 256 MiB chunks so large (> 256 MiB) ranges never trigger a process-wide
-        // StampGlobal storm across unrelated WriteWatch buffers.
-        StampRadixRangeChunkedExistingLeaves(radix, titleOrCpuVa, end, epoch);
-
-        const UINT64 spanPages64k = ((lastPage - firstPage) >> kLargePageShift) + 1ull;
-        if (spanPages64k > kMaxRadixWalkPages) {
-            roGuard.DisarmAll();
-            const bool spanFits = (spanPages64k <= (UINT64_MAX >> kLargePageShift));
-            if (spanFits && pc_compat::IsAddressInStreamingPagePool(firstPage, spanPages64k << kLargePageShift)) {
-                radix.StampGlobal(epoch);
-            }
-        } else {
-            const UINT64 spanBytes = spanPages64k << kLargePageShift;
-            roGuard.DisarmRange(firstPage, spanBytes);
-            const bool maybeStreaming = pc_compat::IsAddressInStreamingPagePool(firstPage, spanBytes);
-            UINT64 directCpu = firstPage;
-            const bool directContig =
-                !maybeStreaming &&
-                spanBytes <= SIZE_MAX &&
-                pc_compat::mapped_identity::QueryUmaRange(firstPage, static_cast<SIZE_T>(spanBytes), &directCpu) == MEM_COMMIT &&
-                directCpu == firstPage;
-            if (!directContig) {
-                for (UINT64 page = firstPage; ; ) {
-                    UINT64 canonicalKey = page;
-                    uint64_t poolAPage = 0ull;
-                    uint64_t poolBPage = 0ull;
-                    if (maybeStreaming) {
-                        canonicalKey = pc_compat::CanonicalizeStreamingPageAddress(page);
-                        if (canonicalKey != page && canonicalKey >= 0x10000ull) {
-                            radix.StampRangeExistingLeavesOnly(canonicalKey, kTitlePageBytes, epoch);
-                        }
-                        static_cast<void>(pc_compat::ResolveStreamingPoolPeerPages(page, poolAPage, poolBPage));
-                    }
-                    const UINT64 cpuAlias = pc_compat::TranslateScarlettUmaAlias(page);
-                    if (cpuAlias >= 0x10000ull) {
-                        const UINT64 cpuAliasPage = cpuAlias & ~(kTitlePageBytes - 1ull);
-                        if (cpuAliasPage != page && cpuAliasPage != canonicalKey) {
-                            radix.StampRangeExistingLeavesOnly(cpuAliasPage, kTitlePageBytes, epoch);
-                        }
-                        if (cpuAliasPage != page && cpuAliasPage != poolAPage && cpuAliasPage != poolBPage) {
-                            roGuard.DisarmRange(cpuAliasPage, kTitlePageBytes);
-                        }
-                    }
-                    if (page >= lastPage || page > UINT64_MAX - kTitlePageBytes) {
-                        break;
-                    }
-                    page += kTitlePageBytes;
-                }
-            }
-        }
-    }
-    g_stats.directStorageDirtyMarks.fetch_add(1ull, std::memory_order_relaxed);
+    StampResolvedDirectStorageSpan(titleOrCpuVa, sizeBytes, true);
 }
 
 bool PreDrainXmemWriteWatchForReadback(

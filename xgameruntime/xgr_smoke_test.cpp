@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -125,10 +126,13 @@ bool WaitEvent(HANDLE ev)
 
 } // namespace
 
-int main()
+int wmain(int argc, wchar_t** argv)
 {
+    CHECK(argc <= 2);
+    const wchar_t* bootOverride = argc == 2 ? argv[1] : nullptr;
     SetEnvironmentVariableW(L"PC_COMPAT_XGR_QUIET", L"1");
-    const auto tempIni = std::filesystem::temp_directory_path() / L"pc_compat_cfg_smoke" /
+    const auto tempIni = std::filesystem::temp_directory_path() /
+                         (L"pc_compat_cfg_smoke_" + std::to_wstring(GetCurrentProcessId())) /
                          L"pc_compat_settings.ini";
     std::error_code ec;
     std::filesystem::remove_all(tempIni.parent_path(), ec);
@@ -138,6 +142,19 @@ int main()
 
     // 0. Verify pc_compat_config.h atomic Save/Load round-trip and env override
     {
+        constexpr std::string_view launcher = "[Launcher]\n"
+            "resolutionScale=.67\nfsrSharpness=.50\nvsync=0\ntranslatedShaderPack=shaders.pcshp\n"
+            "psoCacheDir=cache\nshaderPrewarm=1\ngpuUploadHeap=1\ninPlaceHeap=auto\n"
+            "lazyTranslatedPso=1\nnoDebugger=1\ndebugLayer=0\ntraceLog=0\n"
+            "runTimeout=600s\ngameInputScript=inputs.txt\n";
+        std::filesystem::create_directories(tempIni.parent_path());
+        {
+            std::ofstream existing(tempIni, std::ios::binary);
+            existing << "\xEF\xBB\xBF# keep this comment\n[Upscaler]\n"
+                        "upscalerMode = Off ; keep inline comment\nrtPoolOverrideMb=480\n"
+                     << launcher;
+            CHECK(existing.good());
+        }
         pc_compat::RuntimeConfig saved{};
         saved.consoleProfile = pc_compat::ConsoleProfile::XSS;
         saved.upscalerMode = pc_compat::UpscalerMode::FSR;
@@ -153,6 +170,15 @@ int main()
         saved.overlayShowConsoleProfile = true;
         CHECK(pc_compat::SaveConfig(saved, &tempIniPath));
         CHECK(std::filesystem::is_regular_file(tempIni));
+        {
+            std::string ini;
+            bool exists = false;
+            CHECK(pc_compat::detail::ReadConfigIniFile(tempIniPath, ini, exists) && exists);
+            CHECK(ini.starts_with("\xEF\xBB\xBF# keep this comment\n"));
+            CHECK(ini.find(launcher) != std::string::npos);
+            CHECK(ini.find("upscalerMode = FSR ; keep inline comment\n") != std::string::npos);
+            CHECK(ini.find("rtPoolOverrideMb=480\n") != std::string::npos);
+        }
 
         pc_compat::RuntimeConfig loaded{};
         CHECK(pc_compat::LoadConfig(loaded, &tempIniPath, false));
@@ -168,8 +194,15 @@ int main()
         CHECK(pc_compat::LoadConfig(loaded, &tempIniPath, true));
         CHECK(loaded.consoleProfile == pc_compat::ConsoleProfile::XSX);
         SetEnvironmentVariableW(L"PC_COMPAT_CONSOLE_PROFILE", nullptr);
+
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_OVERLAY_ENABLED", L"1"));
+        CHECK(pc_compat::GetRuntimeConfig().overlayEnabled);
+        CHECK(pc_compat::UpdateRuntimeConfig(saved, false));
+        CHECK(!pc_compat::GetRuntimeConfig().overlayEnabled);
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_OVERLAY_ENABLED", nullptr));
     }
 
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CONSOLE_PROFILE", bootOverride));
     HMODULE mod = LoadLibraryW(L"xgameruntime.dll");
     CHECK(mod != nullptr);
 
@@ -268,19 +301,17 @@ int main()
         XAsyncBlock ab{};
         ab.context = ev;
         ab.callback = &SignalEventCb;
-        CHECK(Slot<HRESULT(WINAPI*)(void*, void*, std::uint32_t, std::uint32_t, XAsyncBlock*)>(
-                  users, 0x80)(users, userHandle, 0, 0, &ab) == S_OK);
+        CHECK(Slot<HRESULT(WINAPI*)(void*, void*, std::uint32_t, XAsyncBlock*)>(
+                  users, 0x80)(users, userHandle, 0, &ab) == S_OK);
         CHECK(WaitEvent(ev));
         std::size_t picBytes = 0;
         CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, std::size_t*)>(users, 0x88)(users, &ab, &picBytes) == S_OK);
-        CHECK(picBytes == 32u * 32u * 4u);
+        CHECK(picBytes >= 33);
         std::vector<std::uint8_t> pixels(picBytes);
-        std::uint32_t fmt = 99;
-        std::uint32_t w = 0;
-        std::uint32_t h = 0;
-        CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, void*, std::uint32_t*, std::uint32_t*, void*)>(
-                  users, 0x90)(users, &ab, &fmt, &w, &h, pixels.data()) == S_OK);
-        CHECK(fmt == 0 && w == 32 && h == 32 && pixels[0] == 236 && pixels[3] == 255);
+        std::size_t used = 0;
+        CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, std::size_t, void*, std::size_t*)>(
+                  users, 0x90)(users, &ab, pixels.size(), pixels.data(), &used) == S_OK);
+        CHECK(used == picBytes && pixels[0] == 0x89 && pixels[3] == 'G');
     }
 
     // Token & signature
@@ -337,6 +368,8 @@ int main()
     }
 
     // 4. PersistentLocalStorage
+    const auto testPls = tempIni.parent_path() / L"pls";
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PLS_DIR", testPls.c_str()));
     void* pls = queryIid(kIidPls);
     CHECK(pls != nullptr);
     {
@@ -432,8 +465,7 @@ int main()
                   gameUi, 0x70)(gameUi, &aborted, E_FAIL, nullptr) == E_ABORT);
         SetEnvironmentVariableW(L"PC_COMPAT_XGR_UI_ABORT", nullptr);
         // Unassigned slots fail visibly instead of reporting stub success.
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  pkg, 0x18)(pkg, 0, 0, 0) == E_NOTIMPL);
+        CHECK(!Slot<bool(WINAPI*)(void*)>(pkg, 0x20)(pkg));
         CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
                   acc, 0x18)(acc, 0, 0, 0) == E_NOTIMPL);
         CHECK(Slot<FnRef>(gameUi, 0x10)(gameUi) == 0);
@@ -484,10 +516,11 @@ int main()
         using FnGetAnalytics =
             XSystemAnalyticsInfoTest*(WINAPI*)(void*, XSystemAnalyticsInfoTest*);
 
-        auto verifyProfile = [&](const wchar_t* envVal, std::uint32_t expectDevType,
-                                 DWORD expectRegMode, const char* expectForm,
-                                 std::uint64_t expectTotalMem) -> bool {
-            SetEnvironmentVariableW(L"PC_COMPAT_CONSOLE_PROFILE", envVal);
+        auto verifyProfile = [&](const pc_compat::ConsoleHardwareSpecs& specs) -> bool {
+            const auto expectDevType = static_cast<std::uint32_t>(specs.deviceType);
+            const auto expectRegMode = specs.consoleModeRegValue;
+            const auto expectForm = specs.analyticsForm;
+            const auto expectTotalMem = specs.totalMemoryBytes;
             if (getDeviceType() != expectDevType) {
                 return false;
             }
@@ -530,15 +563,16 @@ int main()
             return true;
         };
 
-        // From saved INI (XSS) with no env override:
-        CHECK(verifyProfile(nullptr, 6u, 0x60u, "Xbox Series S",
-                            10ULL * 1024ULL * 1024ULL * 1024ULL));
-        // Env override -> XSX (Anaconda, 16 GiB):
-        CHECK(verifyProfile(L"XSX", 7u, 0x64u, "Xbox Series X",
-                            16ULL * 1024ULL * 1024ULL * 1024ULL));
-        // Env override -> XSS (Lockhart, 10 GiB):
-        CHECK(verifyProfile(L"XSS", 6u, 0x60u, "Xbox Series S",
-                            10ULL * 1024ULL * 1024ULL * 1024ULL));
+        auto profile = pc_compat::ConsoleProfile::XSS; // Saved INI and Auto default.
+        if (bootOverride) {
+            (void)pc_compat::ParseConsoleProfile(pc_compat::detail::WideToAsciiLossy(bootOverride), profile);
+        }
+        const auto specs = pc_compat::GetConsoleHardwareSpecs(profile);
+        CHECK(verifyProfile(specs));
+        // A live environment mutation cannot change the advertised boot hardware.
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CONSOLE_PROFILE",
+            profile == pc_compat::ConsoleProfile::XSS ? L"XSX" : L"XSS"));
+        CHECK(verifyProfile(specs));
 
         const XSystemRuntimeInfoTest rtInfo = getRuntime();
         CHECK(rtInfo.runtimeVersion.major >= 10 && rtInfo.runtimeVersion.build >= 26100);

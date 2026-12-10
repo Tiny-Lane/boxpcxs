@@ -16,8 +16,7 @@ bool MapContiguousRunLocked(
     const MapRequest* request,
     MapFailure& outFailure,
     bool commitOnMap,
-    PlaceholderRegion* knownRegion,
-    bool bumpMappingGen) noexcept {
+    PlaceholderRegion* knownRegion) noexcept {
     const auto& api = Api();
     if (runPages == 0 || firstPage.pageSize == 0 ||
         runPages > (std::numeric_limits<SIZE_T>::max)() / firstPage.pageSize) {
@@ -175,9 +174,7 @@ bool MapContiguousRunLocked(
             if (IsCpuReadableProtect(firstPage.win32Protect)) {
                 SetFastPoolMappedBitsLocked(region->baseAddr, targetAddr, slotSize, region->fastPoolSlot);
             }
-            if (bumpMappingGen) {
-                BumpMappingGeneration();
-            }
+            BumpMappingGeneration();
             if (IsXMemAuditEnabled()) {
                 const bool isScatter = (request && request->api && std::strcmp(request->api, "scatter") == 0);
                 RecordXMemAudit(
@@ -255,9 +252,7 @@ bool MapContiguousRunLocked(
                 if (firstPage.section) {
                     firstPage.section->BumpPageMapEpoch(firstPage.sectionOffset, slotSize);
                 }
-                if (bumpMappingGen) {
-                    BumpMappingGeneration();
-                }
+                BumpMappingGeneration();
                 if (request && IsXMemTraceEnabled()) {
                     TracePhysicalMappingLocked(state, "map", mapping, request);
                 }
@@ -319,9 +314,7 @@ bool MapContiguousRunLocked(
     if (firstPage.section) {
         firstPage.section->BumpPageMapEpoch(firstPage.sectionOffset, slotSize);
     }
-    if (bumpMappingGen) {
-        BumpMappingGeneration();
-    }
+    BumpMappingGeneration();
     if (request && IsXMemTraceEnabled()) {
         TracePhysicalMappingLocked(state, "map", mapping, request);
     }
@@ -381,33 +374,6 @@ bool HasDuplicatePfns(const ULONG_PTR* pageArray, ULONG_PTR count) {
     }
     return false;
 }
-
-// Collapse multiple internal BumpMappingGeneration() calls within one
-// XMemMapPhysicalPages / XMemMapPhysicalPagesScatter call (under mappingLock
-// exclusive) into a single release increment on scope exit.
-struct ScopedBatchGenBump {
-    uint64_t mappedRuns = 0ull;
-
-    ScopedBatchGenBump() noexcept = default;
-
-    void NoteMappedRun() noexcept {
-        ++mappedRuns;
-    }
-
-    void Flush() noexcept {
-        if (mappedRuns > 0ull) {
-            BumpMappingGeneration();
-            mappedRuns = 0ull;
-        }
-    }
-
-    ~ScopedBatchGenBump() noexcept {
-        Flush();
-    }
-
-    ScopedBatchGenBump(const ScopedBatchGenBump&) = delete;
-    ScopedBatchGenBump& operator=(const ScopedBatchGenBump&) = delete;
-};
 
 // physicalLock serializes free transactions. A stable public-generation
 // reader must not treat the old generation as proof while PFNs are changing.
@@ -1062,7 +1028,7 @@ PVOID WINAPI XMemMapPhysicalPages(
         }
     }
     SrwUniqueLock guard(state.mappingLock);
-    ScopedBatchGenBump batchGen;
+    ScopedMappingBatch batchGen;
 
     uintptr_t curAddr = reinterpret_cast<uintptr_t>(VirtualAddress);
     if (!PageArray) {
@@ -1074,6 +1040,7 @@ PVOID WINAPI XMemMapPhysicalPages(
             lastError.Return(failure.error ? failure.error : GetLastError());
                 return nullptr;
         }
+        batchGen.Finish();
         FinalizeEmptyDeferredRegionsUnlocking(state, guard);
         return VirtualAddress;
     }
@@ -1258,7 +1225,7 @@ PVOID WINAPI XMemMapPhysicalPages(
         MapFailure failure{};
         if (!MapContiguousRunLocked(
                 state, curAddr, firstPage, runPages, &request, failure, commitOnMap,
-                cachedRegion, /*bumpMappingGen=*/false)) {
+                cachedRegion)) {
             const DWORD err = failure.error ? failure.error : GetLastError();
             rollbackNewlyMapped();
             lastError.Return(err);
@@ -1266,12 +1233,11 @@ PVOID WINAPI XMemMapPhysicalPages(
         }
         const SIZE_T runBytes = static_cast<SIZE_T>(runPages) * firstPage.pageSize;
         pushRollback(curAddr, runBytes);
-        batchGen.NoteMappedRun();
         mappedPages += runPages;
         curAddr += runBytes;
         i += runPages;
     }
-    batchGen.Flush();
+    batchGen.Finish();
     FinalizeEmptyDeferredRegionsUnlocking(state, guard);
     {
         if (PageArray && NumberOfPages >= 0x4000u && g_xmemPageAuditRing.linearBase == 0ull) {
@@ -1357,7 +1323,7 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
         }
     }
     SrwUniqueLock guard(state.mappingLock);
-    ScopedBatchGenBump batchGen;
+    ScopedMappingBatch batchGen;
 
     if (!PageArray) {
         for (ULONG_PTR i = 0; i < NumberOfPages;) {
@@ -1370,6 +1336,7 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
             }
             i += unmappedRun;
         }
+        batchGen.Finish();
         FinalizeEmptyDeferredRegionsUnlocking(state, guard);
         return TRUE;
     }
@@ -1508,18 +1475,17 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
         MapFailure failure{};
         if (!MapContiguousRunLocked(
                 state, addr, firstPage, runPages, &request, failure, /*commitOnMap=*/true,
-                cachedRegion, /*bumpMappingGen=*/false)) {
+                cachedRegion)) {
             const DWORD err = failure.error ? failure.error : GetLastError();
             rollbackNewlyMapped();
             return lastError.Return(err);
         }
         const SIZE_T runBytes = static_cast<SIZE_T>(runPages) * firstPage.pageSize;
         pushRollback(addr, runBytes);
-        batchGen.NoteMappedRun();
         mappedPages += runPages;
         i += runPages;
     }
-    batchGen.Flush();
+    batchGen.Finish();
     FinalizeEmptyDeferredRegionsUnlocking(state, guard);
     if (IsXMemTraceEnabled()) {
         static std::atomic<UINT64> s_smapOk{0};
@@ -1955,7 +1921,7 @@ BOOL QueryPageGuardInfoBatchImpl(
 
 extern "C" {
 
-__declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfoBatch(
+BOOL WINAPI XMemCompatQueryPageGuardInfoBatch(
     UINT64 startPageVa64k,
     UINT32 maxPages,
     XMemCompatPageGuardBatchEntry* outEntries,
@@ -1965,7 +1931,7 @@ __declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfoBatch(
         startPageVa64k, maxPages, outEntries, outCount, outMappingGeneration);
 }
 
-__declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfoBatchV2(
+BOOL WINAPI XMemCompatQueryPageGuardInfoBatchV2(
     UINT64 startPageVa64k,
     UINT32 maxPages,
     XMemCompatPageGuardBatchEntryV2* outEntries,
@@ -1975,7 +1941,7 @@ __declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfoBatchV2(
         startPageVa64k, maxPages, outEntries, outCount, outMappingGeneration);
 }
 
-__declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfoEx(
+BOOL WINAPI XMemCompatQueryPageGuardInfoEx(
     UINT64 pageVa64k,
     UINT64* outPhysicalId,
     UINT64* outAliasPages64k,
@@ -1989,7 +1955,7 @@ __declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfoEx(
         outWritableAliasCount, outSectionMapEpoch, outMappingGeneration, outFailReason);
 }
 
-__declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfo(
+BOOL WINAPI XMemCompatQueryPageGuardInfo(
     UINT64 pageVa64k,
     UINT64* outPhysicalId,
     UINT64* outPeerPageVa64k,

@@ -2,137 +2,66 @@ param(
     [string]$VcVars,
     [switch]$SkipTests,
     [switch]$Clean,
+    [ValidateRange(1, 256)]
+    [int]$Jobs = [Math]::Min(8, [Math]::Max(1, [Environment]::ProcessorCount -shr 1)),
     [string]$VsInstallPath
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$parentDir = Split-Path -Parent $PSScriptRoot
-. (Join-Path $parentDir 'tools\ModuleBuildCommon.ps1')
+$compatRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $compatRoot 'tools\ModuleBuildCommon.ps1')
+$vsInfo = Initialize-BoxPcXsVsEnv -CompatRoot $compatRoot -VsInstallPath $VsInstallPath -VcVars $VcVars -PassThru
+$ninjaExe = Resolve-BoxPcXsNinja
+$Jobs = Resolve-BoxPcXsBuildJobs -Jobs $Jobs
+$buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build') -Clean:$Clean
 
-# Preserve existing build directory on -Clean because xmem uses -Clean as a force-rebuild flag.
-$buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build')
-
-function Get-LatestWriteTimeUtc {
-    param([string[]]$Paths)
-    $latest = [DateTime]::MinValue
-    foreach ($p in $Paths) {
-        if (Test-Path -LiteralPath $p -PathType Leaf) {
-            $t = (Get-Item -LiteralPath $p).LastWriteTimeUtc
-            if ($t -gt $latest) {
-                $latest = $t
-            }
-        }
-    }
-    return $latest
-}
+# CPU ISA owns its archive and its tests. Its build graph checks headers before XMem links.
+$cpuIsaScript = Join-Path $compatRoot 'cpu_isa_compat\build.ps1'
+& $cpuIsaScript -Jobs $Jobs -SkipTests -VsInstallPath $VsInstallPath -VcVars $VcVars
 
 Invoke-BoxPcXsWithBuildTempEnv -TempDir $buildDir -Action {
-    $resolvedVsInstallPath = Resolve-BoxPcXsVsInstallPath -VsInstallPath $VsInstallPath -VcVars $VcVars
-    Initialize-BoxPcXsVsEnv -CompatRoot $parentDir -VsInstallPath $resolvedVsInstallPath | Out-Null
+    $prefixBytes = Get-BoxPcXsMsvcDepsPrefixBytes -ClPath $vsInfo.ClPath -CacheDir $buildDir
+    $ninjaBody = @'
+cflags = /nologo /showIncludes /W4 /WX /O2 /Gy /MT /EHsc /std:c++20
 
-    $cpuIsaDir = Join-Path $parentDir 'cpu_isa_compat'
-    $cpuIsaBuildScript = Join-Path $cpuIsaDir 'build.ps1'
-    $cpuIsaLib = Join-Path $cpuIsaDir 'build\cpu_isa_compat.lib'
-    $cpuIsaSourcesLatest = Get-LatestWriteTimeUtc @(
-        (Join-Path $cpuIsaDir 'cpu_isa_compat.cpp'),
-        (Join-Path $cpuIsaDir 'cpu_isa_compat.h')
-    )
-    if ($Clean -or -not (Test-Path -LiteralPath $cpuIsaLib -PathType Leaf) -or
-        (Get-Item -LiteralPath $cpuIsaLib).LastWriteTimeUtc -lt $cpuIsaSourcesLatest) {
-        # The CPU ISA module owns its tests. XMem builds only the library dependency.
-        $cpuIsaArgs = @{ SkipTests = $true }
-        if ($resolvedVsInstallPath) {
-            $cpuIsaArgs.VsInstallPath = $resolvedVsInstallPath
-        }
-        & $cpuIsaBuildScript @cpuIsaArgs
-    }
-    if (-not (Test-Path -LiteralPath $cpuIsaLib -PathType Leaf)) {
-        throw "Expected cpu_isa_compat static library at $cpuIsaLib."
-    }
+rule cxx
+  deps = msvc
+  command = cl.exe $cflags /Fo$out /c $in
+  description = CXX $in
 
-    $dllSources = @(
-        'xmem_audit.cpp',
-        'xmem_defer_unmap.cpp',
-        'xmem_state.cpp',
-        'xmem_placeholder.cpp',
-        'xmem_physical.cpp',
-        'xmem_virtual.cpp',
-        'xmem_compat.cpp',
-        'xmem.cpp'
-    )
-    $sharedHeaders = @(
-        (Join-Path $PSScriptRoot 'xmem_internal.h'),
-        (Join-Path $PSScriptRoot 'xmem_defer_unmap.h'),
-        (Join-Path $PSScriptRoot 'xmem_write_watch.h'),
-        (Join-Path $PSScriptRoot 'xmem_region_metadata.h'),
-        (Join-Path $parentDir 'debug_trace.h'),
-        (Join-Path $parentDir 'common\iat_patch.h'),
-        (Join-Path $parentDir 'common\system_profile_hooks.h'),
-        (Join-Path $parentDir 'common\runtime_context.h'),
-        (Join-Path $parentDir 'common\pc_compat_config.h'),
-        (Join-Path $parentDir 'common\srw_lock.h'),
-        (Join-Path $parentDir 'common\scarlett_page_mapping_abi.h'),
-        (Join-Path $parentDir 'page_audit_ring.h'),
-        (Join-Path $cpuIsaDir 'cpu_isa_compat.h')
-    )
-    $latestHeaderTime = Get-LatestWriteTimeUtc $sharedHeaders
+rule link_dll
+  command = link.exe /nologo /DLL /OPT:REF /DEF:..\xmem.def /OUT:$out /IMPLIB:xmem.lib /INCREMENTAL:NO @$out.rsp kernel32.lib
+  rspfile = $out.rsp
+  rspfile_content = $in_newline
+  description = LINK $out
 
-    Push-Location -LiteralPath $buildDir
-    try {
-        $toCompile = @()
-        $objFiles = @()
-        foreach ($src in $dllSources) {
-            $srcPath = Join-Path $PSScriptRoot $src
-            $objName = [System.IO.Path]::ChangeExtension($src, '.obj')
-            $objPath = Join-Path $buildDir $objName
-            $objFiles += $objName
-            $needCompile = $Clean -or -not (Test-Path -LiteralPath $objPath -PathType Leaf)
-            if (-not $needCompile) {
-                $objTime = (Get-Item -LiteralPath $objPath).LastWriteTimeUtc
-                $srcTime = (Get-Item -LiteralPath $srcPath).LastWriteTimeUtc
-                if ($srcTime -gt $objTime -or $latestHeaderTime -gt $objTime) {
-                    $needCompile = $true
-                }
-            }
-            if ($needCompile) {
-                $toCompile += "..\$src"
-            }
-        }
+rule link_exe
+  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO $in kernel32.lib
+  description = LINK $out
 
-        if ($toCompile.Count -gt 0) {
-            Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments (@('/nologo', '/MP', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/c') + $toCompile)
-        }
+rule dumpbin_exports
+  command = dumpbin.exe /nologo /exports /out:$out $in
+  description = EXPORTS $out
 
-        $dllPath = Join-Path $buildDir 'xmem.dll'
-        $defPath = Join-Path $PSScriptRoot 'xmem.def'
-        $latestLinkInput = Get-LatestWriteTimeUtc (@($defPath, $cpuIsaLib) + ($objFiles | ForEach-Object { Join-Path $buildDir $_ }))
-        $needLink = $Clean -or -not (Test-Path -LiteralPath $dllPath -PathType Leaf) -or
-                    ((Get-Item -LiteralPath $dllPath).LastWriteTimeUtc -lt $latestLinkInput)
-        if ($needLink) {
-            $linkArgs = @(
-                '/nologo', '/DLL', '/OPT:REF', '/DEF:..\xmem.def',
-                '/OUT:xmem.dll', '/IMPLIB:xmem.lib', '/INCREMENTAL:NO'
-            ) + $objFiles + @('..\..\cpu_isa_compat\build\cpu_isa_compat.lib', 'kernel32.lib')
-            Invoke-BoxPcXsChecked -Executable 'link.exe' -Arguments $linkArgs
-            & dumpbin.exe /nologo /exports xmem.dll | Set-Content -LiteralPath (Join-Path $buildDir 'xmem_exports.txt') -Encoding ASCII
-            if ($LASTEXITCODE -ne 0) {
-                throw "dumpbin.exe failed with exit code $LASTEXITCODE."
-            }
-        }
+build obj\xmem_audit.obj: cxx ..\xmem_audit.cpp
+build obj\xmem_defer_unmap.obj: cxx ..\xmem_defer_unmap.cpp
+build obj\xmem_state.obj: cxx ..\xmem_state.cpp
+build obj\xmem_placeholder.obj: cxx ..\xmem_placeholder.cpp
+build obj\xmem_physical.obj: cxx ..\xmem_physical.cpp
+build obj\xmem_virtual.obj: cxx ..\xmem_virtual.cpp
+build obj\xmem_compat.obj: cxx ..\xmem_compat.cpp
+build obj\xmem.obj: cxx ..\xmem.cpp
+build xmem.dll: link_dll obj\xmem_audit.obj obj\xmem_defer_unmap.obj obj\xmem_state.obj obj\xmem_placeholder.obj obj\xmem_physical.obj obj\xmem_virtual.obj obj\xmem_compat.obj obj\xmem.obj ..\..\cpu_isa_compat\build\cpu_isa_compat.lib | ..\xmem.def
+build xmem_exports.txt: dumpbin_exports xmem.dll
+build obj\test.obj: cxx ..\test.cpp
+build xmem_test.exe: link_exe obj\test.obj
 
-        if (-not $SkipTests) {
-            $testExe = Join-Path $buildDir 'xmem_test.exe'
-            $testSrc = Join-Path $PSScriptRoot 'test.cpp'
-            $testInputsLatest = Get-LatestWriteTimeUtc @($testSrc, (Join-Path $parentDir 'common\scarlett_page_mapping_abi.h'), (Join-Path $PSScriptRoot 'xmem_write_watch.h'), (Join-Path $PSScriptRoot 'xmem_region_metadata.h'))
-            $needTestBuild = $Clean -or -not (Test-Path -LiteralPath $testExe -PathType Leaf) -or
-                             ((Get-Item -LiteralPath $testExe).LastWriteTimeUtc -lt $testInputsLatest)
-            if ($needTestBuild) {
-                Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/Fo:test.obj', '/Fe:xmem_test.exe', '..\test.cpp', '/link', '/INCREMENTAL:NO', 'kernel32.lib') -FailureMessage 'cl.exe (xmem_test.exe) failed'
-            }
-        }
-    } finally {
-        Pop-Location
-    }
+default xmem_exports.txt
+'@
+    Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $ninjaBody -MsvcDepsPrefixBytes $prefixBytes
+    $targets = @('xmem_exports.txt')
+    if (-not $SkipTests) { $targets += 'xmem_test.exe' }
+    Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets $targets
 }

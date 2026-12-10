@@ -1,7 +1,9 @@
 #include "pe_image.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 using namespace boxpcxs::host;
@@ -28,7 +30,7 @@ void WriteAt(std::vector<uint8_t>& bytes, size_t offset, const T& value)
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc != 2) return 1;
+    if (argc != 2 && argc != 3) return 1;
     std::vector<uint8_t> source;
     PeImage info{};
     if (FAILED(ReadPe(argv[1], source, info))) return 2;
@@ -131,5 +133,41 @@ int wmain(int argc, wchar_t** argv)
     before = prepared;
     Check(FAILED(PrepareExecutable(prepared, original)) && prepared == before,
           "already prepared DLL rejected without mutation");
+    if (argc == 3 && failures == 0) {
+        bool changedExecuteSection = false;
+        bool compactImports = false;
+        auto compactHeader = nt;
+        auto& imports = compactHeader.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        for (size_t i = 0; i < info.sectionCount; ++i) {
+            const size_t position = sectionOffset + i * sizeof(IMAGE_SECTION_HEADER);
+            auto candidate = ReadAt<IMAGE_SECTION_HEADER>(source, position);
+            if (candidate.Characteristics & IMAGE_SCN_MEM_EXECUTE) {
+                changedExecuteSection = changedExecuteSection || (candidate.Characteristics & IMAGE_SCN_CNT_CODE) != 0;
+                candidate.Characteristics &= ~IMAGE_SCN_CNT_CODE;
+                WriteAt(source, position, candidate);
+            }
+            if (imports.VirtualAddress >= candidate.VirtualAddress &&
+                imports.VirtualAddress - candidate.VirtualAddress < candidate.SizeOfRawData) {
+                const size_t offsetInSection = imports.VirtualAddress - candidate.VirtualAddress;
+                const size_t available = candidate.SizeOfRawData - offsetInSection;
+                const size_t start = candidate.PointerToRawData + offsetInSection;
+                const size_t count = (std::min)(available / sizeof(IMAGE_IMPORT_DESCRIPTOR),
+                                               imports.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR) + 1);
+                for (size_t j = 0; j < count; ++j) {
+                    const size_t relative = j * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+                    if (ReadAt<IMAGE_IMPORT_DESCRIPTOR>(source, start + relative).Name == 0) {
+                        imports.Size = static_cast<DWORD>(relative);
+                        compactImports = j != 0;
+                        break;
+                    }
+                }
+            }
+        }
+        WriteAt(source, offset, compactHeader);
+        std::ofstream output(std::filesystem::path(argv[2]), std::ios::binary);
+        output.write(reinterpret_cast<const char*>(source.data()), static_cast<std::streamsize>(source.size()));
+        Check(changedExecuteSection && output.good(), "fixture with executable sections lacking IMAGE_SCN_CNT_CODE");
+        Check(compactImports, "fixture with import directory size excluding its terminator");
+    }
     return failures ? 1 : 0;
 }

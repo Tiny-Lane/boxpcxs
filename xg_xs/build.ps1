@@ -46,12 +46,13 @@ rule dumpbin_exports
   command = dumpbin.exe /nologo /exports /out:$out $in
   description = EXPORTS $out
 
-build obj\xg_xs.obj: cxx ..\xg_xs.cpp | ..\rdna2_fast_transfer.h ..\rdna2_microtile_simd.h ..\rdna2_xor_equations.h ..\rdna2_tiling.h ..\xg_xs_abi.h ..\..\common\rdna2_layout_core.h
-build xg_xs.dll: link_dll obj\xg_xs.obj | ..\xg_xs.def
+build obj\rdna2_transfer.obj: cxx ..\..\common\rdna2\transfer.cpp
+build obj\xg_xs.obj: cxx ..\xg_xs.cpp
+build xg_xs.dll: link_dll obj\xg_xs.obj obj\rdna2_transfer.obj | ..\xg_xs.def
 build xg_xs_exports.txt: dumpbin_exports xg_xs.dll
 
 build obj\test.obj: cxx ..\test.cpp
-build xg_xs_test.exe: link_exe obj\test.obj
+build xg_xs_test.exe: link_exe obj\test.obj obj\rdna2_transfer.obj
 
 default xg_xs.dll xg_xs_exports.txt
 '@

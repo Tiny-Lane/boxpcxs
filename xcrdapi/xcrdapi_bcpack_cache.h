@@ -46,18 +46,16 @@ public:
     void OnPoolAcquire() noexcept;
     void OnPoolRelease() noexcept;
 
-    bool IsEnabled() const noexcept;
+    bool CanUseCodec(uint8_t mode, bool allowWrite) const noexcept;
 
-    // Thread-safe concurrent lock-free overlapped ReadFile from data.bin directly into dst.
-    // Returns true ONLY on exact key match + complete read + CRC32C match.
-    // Fail-open on any miss/I/O/CRC error. Sets *outAccessError = true if ReadFile or CRC
-    // hit a caller buffer access error.
-    bool TryReadHit(
+    // Allocate worker-local write-back scratch only after an exact key match.
+    // Returns that buffer only after a complete, CRC-verified read.
+    using AcquireScratchFn = uint8_t* (*)(void*, UINT32) noexcept;
+    uint8_t* TryReadHit(
         const BcPackCacheKey& key,
-        uint8_t* dst,
-        UINT32 dstSize,
         HANDLE overlapEvent,
-        bool* outAccessError = nullptr) noexcept;
+        AcquireScratchFn acquireScratch,
+        void* scratchContext) noexcept;
 
     // Non-blocking async enqueue of decoded raw RDNA2 BC blocks for background persistence.
     // Copies src[0..srcSize) safely (SEH-guarded) into a bounded queue; silently drops

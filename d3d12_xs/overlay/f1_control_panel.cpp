@@ -1369,18 +1369,19 @@ bool F1ControlPanel::IsPanelOpen() const noexcept
     return panelOpen_.load(std::memory_order_acquire);
 }
 
-RuntimeConfig F1ControlPanel::GetCurrentConfig() const noexcept
+UpscalerMode F1ControlPanel::GetDisplayedUpscalerModeLocked() const noexcept
 {
-    try {
-        ScopedPanelLock lock(this, mutex_);
-        RuntimeConfig config = config_;
-        if (IsBenchmarkUpscalerOff()) {
-            config.upscalerMode = UpscalerMode::Off;
-        }
-        return config;
-    } catch (...) {
-        return RuntimeConfig{};
+    if (IsBenchmarkUpscalerOff()) {
+        return UpscalerMode::Off;
     }
+    if (!fsrStatusValid_) {
+        return config_.upscalerMode;
+    }
+    // The provider is authoritative once loaded. In particular, its live Auto mode
+    // enables FSR even when the overlay first saw the default before DLL load.
+    const auto mode = static_cast<ffx_xbox::FsrControlMode>(fsrStatus_.configuredMode);
+    return mode == ffx_xbox::FsrControlMode::Auto || mode == ffx_xbox::FsrControlMode::Fsr
+        ? UpscalerMode::FSR : UpscalerMode::Off;
 }
 
 void F1ControlPanel::PollHotkeysLocked() noexcept
@@ -1603,19 +1604,12 @@ void F1ControlPanel::ApplyLiveUpscalerLocked(const F1PanelFrameData& data,
             ctrl.resetHistory = 1u;
         }
         ctrl.updateMask = mask;
-        if (mask != 0u) {
-            try {
-                (void)ffx_xbox::ApplyFsrXboxControl(ctrl);
-            } catch (...) {
-            }
-        }
-
+        const bool applied = mask == 0u || ffx_xbox::ApplyFsrXboxControl(ctrl);
         if (updateMode) {
-            try {
-                lastSaveOk_ = UpdateRuntimeConfig(config_, true);
-            } catch (...) {
-                lastSaveOk_ = false;
-            }
+            (void)UpdateRuntimeConfig(config_, false);
+        }
+        if ((mask & ffx_xbox::kFsrControlUpdatePersistConfig) != 0u) {
+            lastSaveOk_ = applied;
             lastSaveTickMs_ = ::GetTickCount64();
         }
 
@@ -1831,7 +1825,7 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
     // Upscaler provider and render -> output resolution.
     if (config_.overlayShowUpscaler) {
         const bool upscalerLocked = IsBenchmarkUpscalerOff();
-        const auto mode = upscalerLocked ? UpscalerMode::Off : config_.upscalerMode;
+        const auto mode = GetDisplayedUpscalerModeLocked();
         const bool useFsrStatus = !upscalerLocked && fsrStatusValid_;
         const uint32_t renW = (useFsrStatus && fsrStatus_.renderWidth > 0u)
             ? fsrStatus_.renderWidth
@@ -2049,7 +2043,7 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
             ImGui::TextDisabled("Upscaler Off (benchmark)");
         }
         ImGui::BeginDisabled(upscalerLocked);
-        int modeInt = static_cast<int>(upscalerLocked ? UpscalerMode::Off : config_.upscalerMode);
+        int modeInt = static_cast<int>(GetDisplayedUpscalerModeLocked());
         bool modeChanged = false;
 
         if (ImGui::RadioButton("Off##up_off", &modeInt, static_cast<int>(UpscalerMode::Off))) {
@@ -2144,7 +2138,7 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
 
         if (cfgDirty) {
             try {
-                lastSaveOk_ = UpdateRuntimeConfig(config_, true);
+                lastSaveOk_ = UpdateRuntimeConfig(config_, true, nullptr, false);
             } catch (...) {
                 lastSaveOk_ = false;
             }

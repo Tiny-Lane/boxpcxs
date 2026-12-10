@@ -1,4 +1,5 @@
 #include "title_identity.h"
+#include "../common/iat_patch.h"
 #include "../common/runtime_context.h"
 #include <algorithm>
 #include <cstring>
@@ -73,81 +74,51 @@ FARPROC Replacement(const char* name) noexcept
     if (!std::strcmp(name, "GetCommandLineA")) return reinterpret_cast<FARPROC>(&TitleCommandA);
     return nullptr;
 }
+
+bool ToAnsi(const std::wstring& wide, std::string& ansi)
+{
+    const int length = WideCharToMultiByte(CP_ACP, 0, wide.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (length <= 0) return false;
+    ansi.resize(static_cast<size_t>(length));
+    if (!WideCharToMultiByte(CP_ACP, 0, wide.c_str(), -1, ansi.data(), length, nullptr, nullptr)) return false;
+    ansi.pop_back();
+    return true;
+}
 }
 
-HRESULT BindTitleIdentityImports(TitleMapping& mapping) noexcept
+HRESULT BindTitleIdentityImports(TitleMapping& mapping, TitleArguments arguments) noexcept
 try
 {
-    const auto image = pc_compat::runtime_context::QueryImageRange(mapping.Query());
-    if (!image || state) return E_UNEXPECTED;
+    const HMODULE module = mapping.Query();
+    if (!module || state) return E_UNEXPECTED;
     state = new Identity;
     state->title = &mapping;
-    auto& pathA = state->pathA;
-    const auto& path = mapping.originalPath;
-    const int count = WideCharToMultiByte(CP_ACP, 0, path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (count <= 0) return E_FAIL;
-    pathA.resize(static_cast<size_t>(count));
-    if (!WideCharToMultiByte(CP_ACP, 0, path.c_str(), -1, pathA.data(), count, nullptr, nullptr))
-        return E_FAIL;
-    pathA.pop_back();
-    state->commandW = L"\"" + path + L"\"";
-    state->commandA = "\"" + pathA + "\"";
+    state->commandW = QuoteWindowsArgument(mapping.originalPath);
+    for (const auto* argument : arguments) {
+        state->commandW.append(L" ").append(QuoteWindowsArgument(argument));
+    }
+    if (!ToAnsi(mapping.originalPath, state->pathA) || !ToAnsi(state->commandW, state->commandA)) return E_FAIL;
 
-    const auto* base = reinterpret_cast<const uint8_t*>(image.base);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) return S_OK;
-    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    const auto fits = [&](uint64_t rva, size_t bytes) {
-        return rva <= image.size && bytes <= image.size - static_cast<size_t>(rva);
-    };
-    const auto stringAt = [&](uint64_t rva) -> const char* {
-        if (!fits(rva, 1)) return nullptr;
-        const auto* str = reinterpret_cast<const char*>(base + rva);
-        return std::memchr(str, 0, image.size - static_cast<size_t>(rva)) ? str : nullptr;
-    };
-    if (!dir.VirtualAddress && !dir.Size) return S_OK;
-    if (!fits(dir.VirtualAddress, dir.Size)) return E_INVALIDARG;
-    const auto* descriptors = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
     size_t bound = 0;
-    for (size_t d = 0; d < dir.Size / sizeof(*descriptors); ++d) {
-        const auto& desc = descriptors[d];
-        if (!desc.Name) {
-            std::printf("HOST_TITLE_IDENTITY imports=%zu\n", bound);
-            std::fflush(stdout);
-            return S_OK;
-        }
-        const auto* name = stringAt(desc.Name);
-        if (!name) return E_INVALIDARG;
-        if (!IsIdentityLibrary(name)) continue;
-        // A bound IAT cannot serve as its own lookup-name table.
-        if (!desc.OriginalFirstThunk || !desc.FirstThunk) continue;
-        for (size_t i = 0;; ++i) {
-            const uint64_t lookup = uint64_t(desc.OriginalFirstThunk) + i * sizeof(IMAGE_THUNK_DATA64);
-            const uint64_t slotRva = uint64_t(desc.FirstThunk) + i * sizeof(IMAGE_THUNK_DATA64);
-            if (!fits(lookup, sizeof(IMAGE_THUNK_DATA64)) || !fits(slotRva, sizeof(IMAGE_THUNK_DATA64)))
-                return E_INVALIDARG;
-            const auto* thunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + lookup);
-            const auto entry = thunk->u1.AddressOfData;
-            if (!entry) break;
-            if (IMAGE_SNAP_BY_ORDINAL64(entry)) continue;
-            if (!fits(entry, sizeof(WORD) + 1)) return E_INVALIDARG;
-            const auto* fn = stringAt(entry + sizeof(WORD));
-            if (!fn) return E_INVALIDARG;
+    const HRESULT result = pc_compat::iat_patch::WalkModuleImports(module, IsIdentityLibrary,
+        [&](const char*, const char* fn, void** slot) noexcept -> HRESULT {
             const auto target = Replacement(fn);
-            if (!target) continue;
-            auto* slot = reinterpret_cast<ULONGLONG*>(image.base + slotRva);
+            if (!target) return S_OK;
             DWORD protection = 0;
             if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection))
                 return HRESULT_FROM_WIN32(GetLastError());
-            *slot = reinterpret_cast<ULONGLONG>(target);
+            *slot = reinterpret_cast<void*>(target);
             DWORD ignored = 0;
             if (!VirtualProtect(slot, sizeof(*slot), protection, &ignored))
                 return HRESULT_FROM_WIN32(GetLastError());
             ++bound;
-        }
+            return S_OK;
+        });
+    if (SUCCEEDED(result)) {
+        std::printf("HOST_TITLE_IDENTITY imports=%zu\n", bound);
+        std::fflush(stdout);
     }
-    return E_INVALIDARG; // Import directory must include its terminator.
+    return result;
 }
 catch (...) { return E_FAIL; }
 }

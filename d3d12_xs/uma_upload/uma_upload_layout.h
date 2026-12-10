@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../common/rdna2_layout_core.h"
+#include "../../common/rdna2/layout_core.h"
 
 #include <d3d12.h>
 
@@ -29,50 +29,35 @@ inline constexpr XG_RESOURCE_DIMENSION ToXgResourceDimension(D3D12_RESOURCE_DIME
     }
 }
 
-// Decode Xbox Scarlett D3D12_RESOURCE_DESC::Layout into an XG_SWIZZLE_MODE.
-inline constexpr XG_SWIZZLE_MODE DecodeScarlettSwizzleMode(D3D12_TEXTURE_LAYOUT layout) noexcept
-{
-    // UNKNOWN is resolved using the resource descriptor below. An explicit
-    // undefined or unrecognised layout must never be interpreted as linear.
-    return rdna2::decodeExplicitTextureLayout(static_cast<UINT>(layout));
-}
-
-// Descriptor-aware swizzle resolution for ComputeScarlettTextureLayout.
-// Keeps ROW_MAJOR strictly linear, preserves explicit 0x100..0x11F / 64KB_STANDARD_SWIZZLE
-// modes, and resolves D3D12_TEXTURE_LAYOUT_UNKNOWN for all D3D12 UMA/SRV consumers.
+// This describes the physical payload, independent of placement alignment:
+// an explicit 4 KiB volume or an implicit non-attachment texture still uses
+// the 4 KiB address equation when allocated on a 64 KiB boundary.
 inline constexpr XG_SWIZZLE_MODE ResolveScarlettSwizzleMode(
-    const D3D12_RESOURCE_DESC& scarlettDesc,
-    const rdna2::Format& format) noexcept
+    const D3D12_RESOURCE_DESC& desc) noexcept
 {
-    static_cast<void>(format);
-    if (scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
-        (scarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
-         scarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)) {
-        // Verified against official GDKX 261000 gen9/xg_xs.dll: TEXTURE1D with
-        // UNKNOWN or 64KB_UNDEFINED_SWIZZLE resolves to LINEAR.
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+        (desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+         desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)) {
+        // These 1D descriptors are linear in the GDKX 261000 oracle.
         return XG_SWIZZLE_MODE_LINEAR;
     }
-    if (scarlettDesc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) {
-        return DecodeScarlettSwizzleMode(scarlettDesc.Layout);
+    if (desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) {
+        return rdna2::decodeExplicitTextureLayout(static_cast<UINT>(desc.Layout));
     }
-    if (scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-        (scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-         scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)) {
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
         return XG_SWIZZLE_MODE_LINEAR;
     }
-    if ((scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u) {
+    if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u) {
         return XG_SWIZZLE_MODE_64KB_Z_X;
     }
-    if ((scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0u) {
+    if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0u) {
         return XG_SWIZZLE_MODE_64KB_R_X;
     }
     return XG_SWIZZLE_MODE_4KB_S;
 }
 
 namespace uma_upload_detail {
-
-inline constexpr UINT kMaxTextureDimension = rdna2::kMaxTextureDimension;
-inline constexpr UINT kMaxTextureArrayOrDepth = rdna2::kMaxTextureArrayOrDepth;
 
 inline constexpr bool IsDepthOrMultiPlaneFormat(DXGI_FORMAT format) noexcept
 {
@@ -90,6 +75,35 @@ inline bool IsB4G4R4A4Expansion(DXGI_FORMAT scarlettFormat, DXGI_FORMAT nativeFo
            (nativeFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
             nativeFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
             nativeFormat == DXGI_FORMAT_R8G8B8A8_TYPELESS);
+}
+
+inline rdna2::LayoutStatus ResolveTexturePlan(
+    const D3D12_RESOURCE_DESC& scarlettDesc, bool allowMetadataOnly,
+    rdna2::ValidatedTextureExtents& extents, rdna2::Format& format, rdna2::SwizzlePlan& swizzlePlan) noexcept
+{
+    const XG_RESOURCE_DIMENSION xgDim = ToXgResourceDimension(scarlettDesc.Dimension);
+    if ((scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
+        IsDepthOrMultiPlaneFormat(scarlettDesc.Format)) {
+        return rdna2::LayoutStatus::UnsupportedDepthOrMultiPlane;
+    }
+
+    const rdna2::LayoutStatus extStatus = rdna2::validateTextureExtents(
+        xgDim, scarlettDesc.Width, scarlettDesc.Height,
+        static_cast<UINT>(scarlettDesc.DepthOrArraySize),
+        static_cast<UINT>(scarlettDesc.MipLevels),
+        scarlettDesc.SampleDesc.Count, scarlettDesc.SampleDesc.Quality,
+        /*allowZeroSampleCount=*/true, extents);
+    if (extStatus != rdna2::LayoutStatus::Ok) {
+        return extStatus;
+    }
+
+    format = rdna2::describe(scarlettDesc.Format);
+    if (!rdna2::isValidElementBytes(format.bytes) || format.texels == 0u) {
+        return rdna2::LayoutStatus::UnsupportedFormat;
+    }
+
+    return rdna2::resolveSwizzlePlan(xgDim, ResolveScarlettSwizzleMode(scarlettDesc),
+        format.bytes, allowMetadataOnly, swizzlePlan);
 }
 
 } // namespace uma_upload_detail
@@ -200,7 +214,7 @@ struct ScarlettTextureLayout {
 
 // Canonical D3D12 UMA/SRV layout for verified additive and GF(2) equations.
 // Shares extent validation, swizzle resolution, and linear/tiled mip planning
-// with xg_xs via common/rdna2_layout_core.h.
+// with xg_xs via common/rdna2/layout_core.h.
 inline HRESULT ComputeScarlettTextureLayoutDetailed(const D3D12_RESOURCE_DESC& scarlettDesc,
                                                     ScarlettTextureLayout& outLayout,
                                                     rdna2::LayoutStatus* outStatus) noexcept
@@ -213,38 +227,17 @@ inline HRESULT ComputeScarlettTextureLayoutDetailed(const D3D12_RESOURCE_DESC& s
     };
     if (outStatus) *outStatus = rdna2::LayoutStatus::Ok;
 
-    const XG_RESOURCE_DIMENSION xgDim = ToXgResourceDimension(scarlettDesc.Dimension);
-    if ((scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
-        uma_upload_detail::IsDepthOrMultiPlaneFormat(scarlettDesc.Format)) {
-        return fail(rdna2::LayoutStatus::UnsupportedDepthOrMultiPlane);
-    }
-
     rdna2::ValidatedTextureExtents extents{};
-    const rdna2::LayoutStatus extStatus = rdna2::validateTextureExtents(
-        xgDim, scarlettDesc.Width, scarlettDesc.Height,
-        static_cast<UINT>(scarlettDesc.DepthOrArraySize),
-        static_cast<UINT>(scarlettDesc.MipLevels),
-        scarlettDesc.SampleDesc.Count, scarlettDesc.SampleDesc.Quality,
-        /*allowZeroSampleCount=*/true, extents);
-    if (extStatus != rdna2::LayoutStatus::Ok) {
-        return fail(extStatus);
-    }
-
-    const rdna2::Format format = rdna2::describe(scarlettDesc.Format);
-    if (!rdna2::isValidElementBytes(format.bytes) || format.texels == 0u) {
-        return fail(rdna2::LayoutStatus::UnsupportedFormat);
-    }
-
-    const XG_SWIZZLE_MODE mode = ResolveScarlettSwizzleMode(scarlettDesc, format);
-    // Require an exact verified addressing mode (never accept layout-only
-    // metadata-unavailable swizzles on the D3D12 upload/detile path; tiled
-    // TEXTURE1D uses verified thin-2D addressing at y == 0).
+    rdna2::Format format{};
     rdna2::SwizzlePlan swizzlePlan{};
-    const rdna2::LayoutStatus swzStatus = rdna2::resolveSwizzlePlan(
-        xgDim, mode, format.bytes, /*allowMetadataOnly=*/false, swizzlePlan);
-    if (swzStatus != rdna2::LayoutStatus::Ok) {
-        return fail(swzStatus);
+    // Transfers require an exact address equation. Allocation may use
+    // geometry-only modes when XG has layout metadata but no address equation.
+    const auto status = uma_upload_detail::ResolveTexturePlan(
+        scarlettDesc, false, extents, format, swizzlePlan);
+    if (status != rdna2::LayoutStatus::Ok) {
+        return fail(status);
     }
+    const auto mode = swizzlePlan.mode;
 
     outLayout.dimension = scarlettDesc.Dimension;
     outLayout.swizzleMode = mode;
@@ -343,6 +336,54 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
                                             ScarlettTextureLayout& outLayout) noexcept
 {
     return ComputeScarlettTextureLayoutDetailed(scarlettDesc, outLayout, nullptr);
+}
+
+// The title's tiled allocation covers the same physical payload as upload.
+// Placement size is rounded separately, so 64 KiB placement does not imply
+// a 64 KiB swizzle. Host resource placement has its own size query.
+inline bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
+                                         D3D12_RESOURCE_ALLOCATION_INFO& out) noexcept
+{
+    const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const bool small2D = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        desc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    if ((!volume && !small2D) || desc.SampleDesc.Count != 1u ||
+        (volume && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+         (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0u)) {
+        return false;
+    }
+    rdna2::ValidatedTextureExtents extents{};
+    rdna2::Format format{};
+    rdna2::SwizzlePlan plan{};
+    if (uma_upload_detail::ResolveTexturePlan(desc, true, extents, format, plan) != rdna2::LayoutStatus::Ok ||
+        !plan.tiled || (small2D && plan.baseAlignmentBytes != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) ||
+        (volume && format.texels != 1u)) {
+        return false;
+    }
+
+    const auto chain = rdna2::planTiledMipChain(extents.mipLevels, extents.width, extents.height,
+        format, plan.blockW, plan.blockH, plan.blockD, plan.pattern3d != nullptr, volume, plan.mode);
+    size_t payloadBytes = 0u;
+    if (!chain.valid || !rdna2::computeTotalSizeBytes(chain.slabStrideBytes,
+            rdna2::computeTotalSlabs(extents.depthOrArray, plan.blockD), payloadBytes)) {
+        return false;
+    }
+    const UINT64 requestedAlignment = desc.Alignment ? desc.Alignment :
+        D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    if (requestedAlignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
+        requestedAlignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
+        return false;
+    }
+    const UINT64 mip0Bytes = UINT64(extents.width) * extents.height * extents.depthOrArray * format.bytes;
+    // Preserve the Scarlett small-alignment volume limit without reinterpreting
+    // its physical tile geometry. Small 2D streaming allocations use exact pages.
+    const UINT64 placement = volume && mip0Bytes > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
+        ? D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
+        : (std::max)(requestedAlignment, UINT64(plan.baseAlignmentBytes));
+    if (payloadBytes > UINT64_MAX - (placement - 1u)) return false;
+    out = {rdna2::align(payloadBytes, placement), placement};
+    return true;
 }
 
 // Builds a mip-clamped Scarlett D3D12_RESOURCE_DESC starting at baseMip.

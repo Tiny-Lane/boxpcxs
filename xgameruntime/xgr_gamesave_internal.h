@@ -100,7 +100,7 @@ struct GameSaveUpdateHandleObj
     std::unordered_map<std::string, GameSavePendingBlobOp> pendingOps;
     std::size_t pendingBytes{0};
     bool submitted{false};
-    bool inFlight{false}; // Reserved while native async submit owns the update.
+    bool inFlight{false}; // Pins the immutable inputs while sync/async commit is in flight.
 };
 
 struct GameSaveBlobPayload
@@ -160,8 +160,8 @@ struct GameSaveState
     }
 };
 
-// Per-provider cross-process storage serialization. The in-process state
-// mutex is always acquired before this lock when both are required.
+// Per-provider storage serialization across threads and processes. Never
+// acquire this lock while holding the in-process handle-table mutex.
 class GameSaveDiskLock
 {
     HANDLE file_{INVALID_HANDLE_VALUE};
@@ -215,7 +215,7 @@ HRESULT PackBlobsIntoCallerBuffer(const std::vector<GameSaveBlobPayload>& blobs,
 HRESULT ReadBlobsFromContainerDir(const std::filesystem::path& containerDir,
                                   const char** blobNames, std::uint32_t countOfBlobs,
                                   std::vector<GameSaveBlobPayload>& outBlobs);
-HRESULT CommitUpdateToDisk(GameSaveUpdateHandleObj* upd);
+HRESULT CommitUpdateToDisk(const GameSaveUpdateHandleObj* upd);
 HRESULT CreateProviderHandle(std::uint64_t userId, const char* scid, std::filesystem::path& outRoot,
                              void** outProvider);
 HRESULT ResolveGameSaveUserId(void* user, std::uint64_t& userId) noexcept;

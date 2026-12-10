@@ -10,6 +10,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include "runtime_context.h"
 
 namespace pc_compat::iat_patch {
 
@@ -79,51 +81,56 @@ private:
 };
 
 template <class DllFilter, class ImportVisitor>
-inline void WalkModuleImports(HMODULE mod, DllFilter&& matchDll, ImportVisitor&& onImport) noexcept
+inline HRESULT WalkModuleImports(HMODULE mod, DllFilter&& matchDll, ImportVisitor&& onImport) noexcept
 {
-    if (!mod) {
-        return;
-    }
-    auto* base = reinterpret_cast<std::uint8_t*>(mod);
+    const auto image = runtime_context::QueryImageRange(mod);
+    if (!image) return E_INVALIDARG;
+    auto* base = reinterpret_cast<std::uint8_t*>(image.base);
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
-        return;
-    }
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE ||
-        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return;
-    }
-    const IMAGE_DATA_DIRECTORY& impDir =
-        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (impDir.VirtualAddress == 0 || impDir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
-        return;
-    }
+    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) return S_OK;
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress && !dir.Size) return S_OK;
 
-    const auto* desc =
-        reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + impDir.VirtualAddress);
-    for (; desc->Name != 0; ++desc) {
-        const char* dllName = reinterpret_cast<const char*>(base + desc->Name);
-        if (!matchDll(dllName)) {
-            continue;
-        }
-        if (desc->OriginalFirstThunk == 0 || desc->FirstThunk == 0) {
-            continue;
-        }
-        const auto* ilt =
-            reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc->OriginalFirstThunk);
-        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
-        for (; ilt->u1.AddressOfData != 0; ++ilt, ++iat) {
-            if (IMAGE_SNAP_BY_ORDINAL64(ilt->u1.Ordinal)) {
-                continue;
+    const auto fits = [&](uint64_t rva, size_t bytes) noexcept {
+        return rva <= image.size && bytes <= image.size - static_cast<size_t>(rva);
+    };
+    const auto stringAt = [&](uint64_t rva) noexcept -> const char* {
+        if (!fits(rva, 1)) return nullptr;
+        const auto* str = reinterpret_cast<const char*>(base + rva);
+        return std::memchr(str, 0, image.size - static_cast<size_t>(rva)) ? str : nullptr;
+    };
+    if (!dir.VirtualAddress || !fits(dir.VirtualAddress, dir.Size)) return E_INVALIDARG;
+
+    const auto* descriptors = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    const size_t descriptorCount = dir.Size / sizeof(*descriptors);
+    for (size_t i = 0; i <= descriptorCount; ++i) {
+        const uint64_t descriptorRva = uint64_t(dir.VirtualAddress) + i * sizeof(*descriptors);
+        if (!fits(descriptorRva, sizeof(*descriptors))) return E_INVALIDARG;
+        const auto& descriptor = descriptors[i];
+        // Some linkers exclude the terminating descriptor from the directory size.
+        if (!descriptor.Name) return S_OK;
+        if (i == descriptorCount) return E_INVALIDARG;
+        const auto* dllName = stringAt(descriptor.Name);
+        if (!dllName) return E_INVALIDARG;
+        if (!matchDll(dllName) || !descriptor.OriginalFirstThunk || !descriptor.FirstThunk) continue;
+        for (size_t j = 0;; ++j) {
+            const uint64_t lookup = uint64_t(descriptor.OriginalFirstThunk) + j * sizeof(IMAGE_THUNK_DATA64);
+            const uint64_t slotRva = uint64_t(descriptor.FirstThunk) + j * sizeof(IMAGE_THUNK_DATA64);
+            if (!fits(lookup, sizeof(IMAGE_THUNK_DATA64)) || !fits(slotRva, sizeof(IMAGE_THUNK_DATA64))) {
+                return E_INVALIDARG;
             }
-            const auto* importByName =
-                reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + ilt->u1.AddressOfData);
-            const char* fnName = reinterpret_cast<const char*>(importByName->Name);
-            void** slot = reinterpret_cast<void**>(&iat->u1.Function);
-            onImport(dllName, fnName, slot);
+            const auto entry = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + lookup)->u1.AddressOfData;
+            if (!entry) break;
+            if (IMAGE_SNAP_BY_ORDINAL64(entry)) continue;
+            if (!fits(entry, sizeof(WORD) + 1)) return E_INVALIDARG;
+            const auto* fnName = stringAt(entry + sizeof(WORD));
+            if (!fnName) return E_INVALIDARG;
+            const HRESULT result = onImport(dllName, fnName, reinterpret_cast<void**>(base + slotRva));
+            if (FAILED(result)) return result;
         }
     }
+    return E_INVALIDARG;
 }
 
 } // namespace pc_compat::iat_patch

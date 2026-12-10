@@ -382,83 +382,25 @@ GpuPageMapBatchScratch& GetThreadLocalGpuBatchScratch() noexcept {
     return s_scratch;
 }
 
-// Collapse multiple internal BumpMappingGeneration() calls inside a single
-// XMemCompatUpdateGpuPageMappings batch (which holds mappingLock exclusively)
-// into at most 1 external XMemCompatGetMappingGeneration() increment, while
-// keeping XMemCompatGetMappingGeneration() lock-free and strictly monotonic.
-std::atomic<uint64_t> g_compatBatchSeq{0ull};       // even = idle, odd = batch active
-std::atomic<uint64_t> g_compatBatchFrozenGen{0ull}; // stable published gen during batch
-std::atomic<uint64_t> g_compatGenSuppressed{0ull};  // cumulative internal bumps absorbed
-
-bool TryObserveMappingGeneration(bool allowFrozen, UINT64& generation) noexcept {
-    const uint64_t freeSequence = allowFrozen ? 0ull : g_xmemPhysicalFreeSeq.load(std::memory_order_acquire);
+bool TryObserveMappingGeneration(UINT64& generation) noexcept {
+    const uint64_t freeSequence = g_xmemPhysicalFreeSeq.load(std::memory_order_acquire);
     if ((freeSequence & 1ull) != 0ull) {
         return false;
     }
-    const uint64_t sequence = g_compatBatchSeq.load(std::memory_order_acquire);
-    const bool inBatch = (sequence & 1ull) != 0ull;
-    if (inBatch && !allowFrozen) {
+    const uint64_t sequence = g_xmemMappingBatchSeq.load(std::memory_order_acquire);
+    if ((sequence & 1ull) != 0ull) {
         return false;
     }
 
-    uint64_t observed = 0ull;
-    if (inBatch) {
-        observed = g_compatBatchFrozenGen.load(std::memory_order_acquire);
-    } else {
-        const uint64_t raw = g_xmemMappingGen.load(std::memory_order_acquire);
-        const uint64_t suppressed = g_compatGenSuppressed.load(std::memory_order_acquire);
-        observed = (raw >= suppressed) ? (raw - suppressed) : 0ull;
-    }
-    // Raw and suppressed are only a coherent pair within the same batch phase.
+    const uint64_t observed = g_xmemMappingGen.load(std::memory_order_acquire);
     std::atomic_thread_fence(std::memory_order_acquire);
-    if (g_compatBatchSeq.load(std::memory_order_acquire) != sequence ||
-        (!allowFrozen && g_xmemPhysicalFreeSeq.load(std::memory_order_acquire) != freeSequence)) {
+    if (g_xmemMappingBatchSeq.load(std::memory_order_acquire) != sequence ||
+        g_xmemPhysicalFreeSeq.load(std::memory_order_acquire) != freeSequence) {
         return false;
     }
     generation = observed;
     return true;
 }
-
-struct ScopedBatchMappingGenCoalescer {
-    uint64_t rawBefore = 0ull;
-    uint64_t supBefore = 0ull;
-    uint64_t seq0 = 0ull;
-    uint64_t publishedDelta = 0ull;
-    uint64_t suppressedBumps = 0ull;
-    bool finished = false;
-
-    ScopedBatchMappingGenCoalescer() noexcept {
-        rawBefore = g_xmemMappingGen.load(std::memory_order_acquire);
-        supBefore = g_compatGenSuppressed.load(std::memory_order_relaxed);
-        const uint64_t pubBefore = (rawBefore >= supBefore) ? (rawBefore - supBefore) : 0ull;
-        g_compatBatchFrozenGen.store(pubBefore, std::memory_order_relaxed);
-        seq0 = g_compatBatchSeq.load(std::memory_order_relaxed);
-        // seq_cst ensures any reader observing a later g_xmemMappingGen bump sees seq != seq0.
-        g_compatBatchSeq.store(seq0 + 1ull, std::memory_order_seq_cst);
-    }
-
-    void Finish() noexcept {
-        if (finished) {
-            return;
-        }
-        finished = true;
-        const uint64_t rawAfter = g_xmemMappingGen.load(std::memory_order_acquire);
-        const uint64_t rawDelta = (rawAfter >= rawBefore) ? (rawAfter - rawBefore) : 0ull;
-        if (rawDelta > 1ull) {
-            suppressedBumps = rawDelta - 1ull;
-            publishedDelta = 1ull;
-            g_compatGenSuppressed.store(supBefore + suppressedBumps, std::memory_order_release);
-        } else {
-            suppressedBumps = 0ull;
-            publishedDelta = rawDelta;
-        }
-        g_compatBatchSeq.store(seq0 + 2ull, std::memory_order_release);
-    }
-
-    ~ScopedBatchMappingGenCoalescer() noexcept {
-        Finish();
-    }
-};
 
 bool HasOverlappingActiveMappingLocked(
     const XMemState& state,
@@ -1782,7 +1724,7 @@ BOOL WINAPI XMemCompatIsSectionRangeUnchanged(const XMemCompatSectionRangeEpoch*
     UINT64 observedGen = 0ull;
     // A mapping batch can freeze the public generation, and a physical
     // withdrawal advances it only after updating the affected sections.
-    if (!TryObserveMappingGeneration(/*allowFrozen=*/false, observedGen)) {
+    if (!TryObserveMappingGeneration(observedGen)) {
         return FALSE;
     }
     // Some ordinary map operations publish the global generation after
@@ -1791,7 +1733,7 @@ BOOL WINAPI XMemCompatIsSectionRangeUnchanged(const XMemCompatSectionRangeEpoch*
         token->sectionSlotId, token->firstChunk, token->chunkCount);
     UINT64 afterGen = 0ull;
     return (curSum != 0ull && curSum == token->expectedEpochSum &&
-            TryObserveMappingGeneration(/*allowFrozen=*/false, afterGen) && afterGen == observedGen) ? TRUE : FALSE;
+            TryObserveMappingGeneration(afterGen) && afterGen == observedGen) ? TRUE : FALSE;
 }
 
 BOOL WINAPI XMemCompatWriteMappedChecked(UINT64 titleVa, UINT64 cpuVa, UINT64 identity,
@@ -2073,9 +2015,7 @@ DWORD WINAPI XMemCompatQueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCp
 }
 
 UINT64 WINAPI XMemCompatGetMappingGeneration() {
-    UINT64 generation = 0ull;
-    while (!TryObserveMappingGeneration(/*allowFrozen=*/true, generation)) {}
-    return generation;
+    return g_xmemMappingGen.load(std::memory_order_acquire);
 }
 
 BOOL WINAPI XMemCompatTryGetStableMappingGeneration(UINT64* outGeneration) {
@@ -2083,24 +2023,24 @@ BOOL WINAPI XMemCompatTryGetStableMappingGeneration(UINT64* outGeneration) {
         return FALSE;
     }
     *outGeneration = 0ull;
-    return TryObserveMappingGeneration(/*allowFrozen=*/false, *outGeneration) ? TRUE : FALSE;
+    return TryObserveMappingGeneration(*outGeneration) ? TRUE : FALSE;
 }
 
 UINT64 WINAPI XMemCompatGetLogicalPoolPeerGeneration(UINT64 address) {
-    const uint64_t seq0 = g_compatBatchSeq.load(std::memory_order_acquire);
+    const uint64_t seq0 = g_xmemMappingBatchSeq.load(std::memory_order_acquire);
     if ((seq0 & 1ull) != 0ull) {
         return 0ull;
     }
     const UINT64 peerGen = QueryLogicalPoolPeerGenerationLockFree(address);
     std::atomic_thread_fence(std::memory_order_acquire);
-    if (g_compatBatchSeq.load(std::memory_order_acquire) != seq0) {
+    if (g_xmemMappingBatchSeq.load(std::memory_order_acquire) != seq0) {
         return 0ull;
     }
     if (peerGen != 0ull) {
         return peerGen;
     }
     UINT64 stableMapGen = 0ull;
-    if (!TryObserveMappingGeneration(/*allowFrozen=*/false, stableMapGen)) {
+    if (!TryObserveMappingGeneration(stableMapGen)) {
         return 0ull;
     }
     return 0x8000000000000000ull | (stableMapGen & 0x7FFFFFFFFFFFFFFFull);
@@ -2457,7 +2397,7 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
     // Pass 2: Skip no-op remaps/unmaps, coalesce contiguous MAP / UNMAP runs within each
     // placeholder reservation, and coalesce all internal generation bumps into at most 1
     // published XMemCompatGetMappingGeneration() increment for the entire batch.
-    ScopedBatchMappingGenCoalescer batchGenGuard;
+    ScopedMappingBatch batchGenGuard;
 
     struct PendingMapRun {
         uintptr_t startVa = 0;
@@ -2697,8 +2637,8 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
                 static_cast<unsigned long long>(inputUnmapPages),
                 static_cast<unsigned long long>(unmapRuns),
                 static_cast<unsigned long long>(noopUnmapPages),
-                static_cast<unsigned long long>(batchGenGuard.publishedDelta),
-                static_cast<unsigned long long>(batchGenGuard.suppressedBumps));
+                static_cast<unsigned long long>(batchGenGuard.PublishedDelta()),
+                static_cast<unsigned long long>(batchGenGuard.CoalescedBumps()));
         }
     }
     return TRUE;

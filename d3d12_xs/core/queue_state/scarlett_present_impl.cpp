@@ -204,7 +204,6 @@ struct ScarlettPresenter::OverlayRuntime {
     static_assert(ScarlettPresenter::kCopySlotCount == F1ControlPanel::kDefaultFramesInFlight);
 
     F1ControlPanel f1Panel{};
-    bool initialUpscalerSynced = false;
 
     static void OnF1UpscalerChanged(
         UpscalerMode mode,
@@ -224,8 +223,7 @@ struct ScarlettPresenter::OverlayRuntime {
 
     static F1PanelFrameData BuildFrameData(
         ScarlettPresenter& self,
-        UINT64 waitTicks,
-        OverlayRuntime& rt) noexcept
+        UINT64 waitTicks) noexcept
     {
         double rawFrameMs = 0.0;
         const double emaFrameMs = self.AdvancePresentTiming(rawFrameMs);
@@ -283,22 +281,6 @@ struct ScarlettPresenter::OverlayRuntime {
             data.vramNonLocalBudgetBytes = 0ull;
             data.pooledGpuUploadBytes = vs.livePooledGpuUploadBytes;
             data.systemStagingBytes = vs.liveStagingL0Bytes;
-        }
-
-        if (!rt.initialUpscalerSynced) {
-            const RuntimeConfig cfg = rt.f1Panel.GetCurrentConfig();
-            if (cfg.upscalerMode == UpscalerMode::FSR) {
-                ffx_xbox::FfxConfigureDescPcCompatControl ctrl{};
-                ctrl.updateMask = ffx_xbox::kFsrControlUpdateMode;
-                ctrl.mode = static_cast<uint32_t>(ffx_xbox::FsrControlMode::Fsr);
-                static_cast<void>(ffx_xbox::ApplyFsrXboxControl(ctrl));
-            } else {
-                ffx_xbox::FfxConfigureDescPcCompatControl ctrl{};
-                ctrl.updateMask = ffx_xbox::kFsrControlUpdateMode;
-                ctrl.mode = static_cast<uint32_t>(ffx_xbox::FsrControlMode::Off);
-                static_cast<void>(ffx_xbox::ApplyFsrXboxControl(ctrl));
-            }
-            rt.initialUpscalerSynced = true;
         }
 
         data.outputWidth = self.width_;
@@ -413,7 +395,7 @@ void ScarlettPresenter::RenderOverlayOrRefreshTiming(
     if (overlayRuntime_ && overlayRuntime_->f1Panel.PollHotkeysAndShouldRender(
             window_, prewarmBannerActive, &OverlayRuntime::OnPrewarmSkipRequested, nullptr)) {
         const F1PanelFrameData panelData =
-            OverlayRuntime::BuildFrameData(*this, waitTicks, *overlayRuntime_);
+            OverlayRuntime::BuildFrameData(*this, waitTicks);
         if (swapchainHdrActive_ && swapchainColorSpace_ == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
             if (SUCCEEDED(PrepareHdr10Overlay())) {
                 const auto layerRtv = BeginHdr10Overlay(commands, backbuffer, currentState);
@@ -2002,7 +1984,6 @@ HRESULT ScarlettPresenter::PrepareCommands(ID3D12CommandQueue* queue)
         composeRuntime_.reset();
         if (overlayRuntime_) {
             overlayRuntime_->f1Panel.Shutdown();
-            overlayRuntime_->initialUpscalerSynced = false;
         }
         device_ = std::move(device);
         queue_ = queue;

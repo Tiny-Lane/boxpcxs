@@ -34,6 +34,14 @@ checks. A plain module build and `build_all.ps1 -Modules d3d12_xs` still build
 and run the full suite. DLL checks keep the MSVC/Ninja header dependencies and
 the restricted desktop static imports in the build and staging paths.
 
+`-Gate cpu` includes the Present destination, acceptance telemetry, HDR
+switching, plane trace, studio range and PassProbe slot tests. `-Gate gpu`
+includes the headless PassProbe readback fixture. It validates native mip and
+format footprints, exact texels and capture retirement on a real D3D12 fence.
+The fixture creates a private capture directory and removes it on success.
+For an inspectable capture, pass an empty output directory with `-TestArgs`
+when selecting `d3d12_xs_pass_probe_rtv_mip_gpu_test.exe`. [Present test sources](../d3d12_xs/tests/present)
+
 `-Gate quick` runs the normal default cases except those explicitly marked
 `slow`. The four slow cases exercise the real suspend, command-list reset,
 allocator reset and urgent compute PSO timeout/recovery deadlines. Quick still
@@ -105,7 +113,7 @@ These modes require both the XMem library and a native D3D12 device.
 
 The descriptor mirror determines whether a structured UAV has a separate counter from the resource supplied to `CreateUnorderedAccessView`. A zero counter offset is valid for a present counter. The Compute table scan treats writer coverage as incomplete when an actual counter could be written and tracks the primary buffer's range independently. [Microsoft D3D12 UAV counters](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters) · [Descriptor scan regression](../d3d12_xs/test_binding_uma_coherency.cpp)
 
-PCSH bit 21 records that a Compute shader performs no store or atomic through its SlotMemory page directory. The runtime still classifies writes through ordinary table, root and direct heap UAVs. It also preserves ordering for page-directory access and fault feedback. Older packages with bit 2 alone retain conservative write coverage. [Runtime Compute access classification](../d3d12_xs/translated/compute_resource_access.h) · [Transcoder PCSH schema](../../vicebox/tools/shader_cache_transcoder/README.md)
+PCSH bit 21 records that a Compute shader performs no store or atomic through its SlotMemory page directory. The runtime still classifies writes through ordinary table, root and direct heap UAVs. It also preserves ordering for page-directory access and fault feedback. Older packages with bit 2 alone retain conservative write coverage. [Runtime Compute access classification](../d3d12_xs/translated/compute_resource_access.h) · [Transcoder PCSH schema](../tools/shader_cache_transcoder/README.md)
 
 ## Command-list recording modules
 
@@ -187,7 +195,12 @@ that cannot be refit in place. A copy can use the measured size once the build
 recording has been reset or released and its final GPU submission fence has
 completed. Until then, the allocation uses the source capacity. The build and
 copy recordings retain their acceleration structures and dependencies through
-GPU retirement. Guest postbuild size writes continue to use the existing ABI.
+GPU retirement. A BLAS resolves its geometry on the recording that received
+the request, while its input VA still describes the title's intended geometry.
+HWRT enters the native compute scope after flushing queued title barriers.
+Guest postbuild output temporarily takes the destination's native `COPY_DEST`
+state, restores its previous state, and marks the exact written slab range.
+Registered CPU mirrors publish postbuild sizes through the submission fence.
 Releasing one wrapper leaves its siblings' native cache state usable. The
 last wrapper drains the shared state before a new owner can take over the
 same native identity. Menu prewarm completion notifications carry the
@@ -251,6 +264,10 @@ UAV flag before accepting a nonzero mask. This metadata changes lease
 materialization without changing DXIL or the native root signature.
 
 Runtime and offline compilation share the PCSH preparation path and v5 Pipeline Library file contract. On-disk `.psolib` cache files use stable adapter-identity naming rather than per-boot volatile adapter LUIDs, while individual pipeline entry keys use the SHA-256 of the serialized host root signature, ordered translated DXIL, and fixed pipeline state. Earlier file versions and guest-derived keys are not reused. Static-sampler PSOs are eligible for `.psolib` disk-cache reuse across verified adapters (including NVIDIA) because static samplers are primed deterministically at device startup. Opt out via `PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0`. Compute usage history and slow-compile identities guide bounded background prewarm.
+
+The graphics runtime and graphics prewarm synthesize the same `RECTLIST` geometry shader from the translated VS and PS signatures. Two triangles share the title's provoking vertex and the input primitive ID. The runtime expands axis-aligned rectangles with equal positive clip-space `w` and preserves the original triangle for other input. The generated GS bytecode identifies pipeline library entries, so old graphics capture records use the current generator when replayed.
+
+`PC_COMPAT_D3D12_GRAPHICS_ROOT_INDEXED_VIEWS=1` enables PCSH root-indexed view bindings for graphics PSO creation and replay during R137 validation. Compute PSO creation and prewarm reject this feature until Compute recording supports indexed-table transactions.
 
 Graphics history records contain the final native fixed state, source shader
 identities and host root/DXIL identity, rather than only shader pairs. Records
@@ -492,17 +509,6 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   publications leaving 175 free slots with a largest run of 111. It verifies that
   a different 164-slot request succeeds after coalescing and reads the original
   and replacement descriptors from both the primary and RAW banks.
-- To diagnose fragmentation, start the title with
-  `PC_COMPAT_D3D12_POOL_TRACE_PATH` set to a new binary path in an existing
-  directory. Set `PC_COMPAT_D3D12_POOL_TRACE_HEAP_ID` to the heap ID from pool
-  telemetry. The default is 1. The selected heap records ordered allocation
-  attempts and releases in a file capped at 48 MiB, with a saturation flag
-  marking a truncated capture. After the title exits, run
-  `python ./tools/replay_descriptor_pool.py <trace.bin>` from BoxPCXS.
-  Replay verifies original slot addresses before simulating small-hole
-  best-fit. A test fit for an originally failed request counts as an
-  opportunity and is immediately freed because its real lifetime is unknown.
-  The candidate stops if any originally successful request cannot fit.
 - Queue submission tracks the GPU completion fence independently of CPU
   timestamp publication. A CPU publication error after execution preserves
   command-list reuse and cross-queue ordering. Timestamp-bearing closed lists
@@ -626,16 +632,16 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   be copied retain the direct-copy path.
 - Translated texture uploads share staging and subresource validation in
   `core/uma/uma_texture_ahead.cpp`. Present polls that upload path and runs
-  budget maintenance through `core/uma/uma_budget_trim.cpp` and
-  `core/uma/scarlett_vram_budget.cpp`. UMA buffer dirty refresh is split across
+  idle-pool maintenance through `core/uma/uma_budget_trim.cpp`.
+  UMA buffer dirty refresh is split across
   `core/uma/uma_buffer_refresh.cpp`, `core/uma/uma_buffer_refresh_state.cpp`,
   and `core/uma/uma_buffer_refresh_tables.cpp`.
-  The budget tracks standalone SRV backing through committed resource leases
+  `PhysicalMemoryAccount` tracks standalone SRV backing through committed resource leases
   in their D3D12 heap memory pool. Each placed-texture parent heap contributes
   its entire capacity once, split between occupied spans and reusable space.
   Native charges stay with the creation account until final COM release.
-  `LiveSrvTextureBytes` measures unique hosted SRV cache usage, and reusable
-  placed-heap space remains the input for the cache reclaim threshold.
+  `LiveSrvTextureBytes` measures unique hosted SRV cache usage. Empty parent
+  heaps are released independently from live placed-texture leases.
   Both ahead COPY and async GPU detile ring acquisition use the common
   `WaitForFenceProgress` helper outside the ring mutex. A saturated ring has
   a 250 ms acquisition budget per copy request or coalesced compute wave;
@@ -646,6 +652,12 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   before release; it is not a bounded optional upload request. The
   `--gpu-xor` texture-layout regression holds a real native queue behind a
   fence, fills both slots, checks backpressure, then drains and reuses them.
+- On discrete GPUs, CPU-written buffers of at least 16 MiB can use GPU-only
+  non-local L0 once committed placement is selected. GPU-optimal XMem allocations
+  and GPU-owned alias pools keep L1 placement. Direct `GPU_UPLOAD` requests,
+  including upload-only staging, cap each allocation at 4 MiB. New optional
+  BAR allocations also consult a 256 MiB soft limit on tracked pooled and tagged
+  BAR bytes. Dedicated copies above the staging slab size use system `UPLOAD`.
 - The Scarlett device reports Enhanced Barriers as unsupported in `OPTIONS12`.
   The command-list `ResourceBarrierX` slot at `0x460` uses the legacy barrier
   translator for default flags and `PREVENT_PIPELINE_SYNC`. Per-barrier
@@ -824,7 +836,7 @@ subsets of submission preparation time.
 
 ## Unified Runtime Subsystems
 
-- **UMA texture transfers & RDNA2 layout core**: `common/rdna2_layout_core.h`
+- **UMA texture transfers and RDNA2 layout** — `common/rdna2/` defines the shared mip planner, address equations and bounded SIMD tile transfers. Allocation rounds the resulting title payload size to the requested placement alignment. The upload and readback walks address only the physical payload. Ninja builds the single GPU detile shader into SM 6.6 Wave32 and SM 5.1 bytecode. Device warmup builds one PSO for all supported addressing modes.
   is the single authoritative layout, validation, GF(2) XOR equation/inverse,
   linear/tiled mip-chain planner, and zero-allocation CPU tile/detile core
   shared by `xg_xs` and `d3d12_xs`. `uma_upload/uma_texture_transfer_plan.h`

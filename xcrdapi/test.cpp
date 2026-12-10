@@ -271,9 +271,6 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
     const auto registerCb = reinterpret_cast<RegisterCbFn>(
         GetProcAddress(GetModuleHandleW(L"XCRDAPI.dll"), "XcrdapiRegisterWriteNotifyCallback"));
     if (!Check(drain != nullptr && registerCb != nullptr, "write notification exports")) return false;
-    uint64_t firstCursor = 0ull;
-    drain(nullptr, 0u, &firstCursor);
-    uint64_t secondCursor = firstCursor;
     struct PushCapture {
         std::atomic<uint32_t> plainHits{0u};
         std::atomic<uint32_t> zlibHits{0u};
@@ -313,6 +310,17 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
 
     if (ok) {
         XcrdapiWriteRange first[16]{}, second[16]{};
+        uint64_t firstCursor = 0ull;
+        ok = Check(drain(first, ARRAYSIZE(first), &firstCursor) == 0u,
+                   "push registration does not activate pull ring publication");
+        uint64_t secondCursor = firstCursor;
+        ResetEvent(doneEvent);
+        fileQueue->EnqueueRequest(&rPlain);
+        fileQueue->EnqueueRequest(&rZlib);
+        fileQueue->EnqueueSetEvent(doneEvent);
+        fileQueue->Submit();
+        ok = ok && Check(WaitForSingleObject(doneEvent, 5000u) == WAIT_OBJECT_0,
+                         "pull notification fixture completes");
         const auto n1 = drain(first, ARRAYSIZE(first), &firstCursor);
         const auto n2 = drain(second, ARRAYSIZE(second), &secondCursor);
         bool sawPlain = false, sawZlib = false;
@@ -322,7 +330,7 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
             sawZlib |= first[i].destVa == dstZlib.data() && first[i].byteSize == dstZlib.size();
             same &= first[i].destVa == second[i].destVa && first[i].byteSize == second[i].byteSize;
         }
-        ok = Check(sawPlain && sawZlib && same &&
+        ok = ok && Check(sawPlain && sawZlib && same &&
                    drain(first, ARRAYSIZE(first), &firstCursor) == 0u,
                    "completed storage writes visible to independent ring consumers");
     }
@@ -463,6 +471,68 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
                                "deferred physical-page Zlib destination snapshot at Submit()");
                     pFree(1u, &pfn);
                 }
+                using ReserveFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
+                using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+                const auto reserve = reinterpret_cast<ReserveFn>(GetProcAddress(xmemDll, "XMemVirtualAlloc"));
+                const auto map = reinterpret_cast<MapFn>(GetProcAddress(xmemDll, "XMemMapPhysicalPages"));
+                constexpr size_t kPage = 64u * 1024u;
+                constexpr DWORD kReserve64K = MEM_RESERVE | 0x20400000u;
+                auto* poolA = reserve ? static_cast<uint8_t*>(
+                    reserve(nullptr, 2u * kPage, kReserve64K, 0x21u, PAGE_READWRITE)) : nullptr;
+                auto* poolB = reserve ? static_cast<uint8_t*>(
+                    reserve(nullptr, 2u * kPage, kReserve64K, 0x03u, PAGE_READWRITE)) : nullptr;
+                ULONG_PTR pfns[3]{};
+                ULONG_PTR count = ARRAYSIZE(pfns);
+                // Ordinary 64 KiB physical pages, matching the virtual reserve size.
+                const bool allocated = pAlloc && pFree && pAlloc(0x180ull, &count, pfns);
+                const bool mappedB = allocated && count == ARRAYSIZE(pfns) && poolA && poolB && map &&
+                    map(poolB, 2u, pfns) == poolB;
+                const bool mapped = mappedB && map(poolA + kPage, 1u, pfns + 2) == poolA + kPage;
+                if (!mapped) {
+                    std::fprintf(stderr, "mixed VA fixture: poolA=%p poolB=%p pfnCount=%llu allocated=%d mappedB=%d error=%lu\n",
+                        static_cast<void*>(poolA), static_cast<void*>(poolB), static_cast<unsigned long long>(count),
+                        allocated, mappedB, GetLastError());
+                }
+                ok = ok && Check(mapped, "mixed direct/alias placement fixture");
+                if (mapped) {
+                    // Pool A's first page aliases B; its direct second page must
+                    // win over the contiguous but unrelated second page of B.
+                    std::memset(poolB + kPage, 0x6A, kPage);
+                    std::vector<uint8_t> mixedData(2u * kPage, 0x43u);
+                    std::memset(mixedData.data() + kPage, 0x91, kPage);
+                    DSTORAGE_REQUEST mixed{};
+                    mixed.Options.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
+                    mixed.Source = mixedData.data();
+                    mixed.SourceSize = static_cast<UINT32>(mixedData.size());
+                    mixed.Destination = poolA;
+                    mixed.DestinationSize = mixed.SourceSize;
+                    pushCapture.plainPtr = poolA;
+                    pushCapture.zlibPtr = poolB;
+                    pushCapture.expectedBytes = mixedData.size();
+                    pushCapture.plainHits.store(0u, std::memory_order_relaxed);
+                    pushCapture.zlibHits.store(0u, std::memory_order_relaxed);
+                    ok = ok && Check(registerCb(&PushCapture::OnWrite, &pushCapture) != FALSE,
+                                     "register mixed range notification callback");
+                    ResetEvent(doneEvent);
+                    memQueue->EnqueueRequest(&mixed);
+                    memQueue->EnqueueStatus(sa.Get(), 8u);
+                    memQueue->EnqueueSetEvent(doneEvent);
+                    memQueue->Submit();
+                    const bool done = WaitForSingleObject(doneEvent, 5000u) == WAIT_OBJECT_0;
+                    registerCb(nullptr, nullptr);
+                    ok = ok && Check(done && sa->GetHResult(8u) == S_OK &&
+                        std::memcmp(poolB, mixedData.data(), kPage) == 0 &&
+                        std::memcmp(poolA + kPage, mixedData.data() + kPage, kPage) == 0 &&
+                        std::all_of(poolB + kPage, poolB + 2u * kPage, [](uint8_t byte) { return byte == 0x6Au; }) &&
+                        pushCapture.plainHits.load(std::memory_order_relaxed) == 1u &&
+                        pushCapture.zlibHits.load(std::memory_order_relaxed) == 0u,
+                        "split virtual destination writes exact direct/alias spans with one logical notification");
+                }
+                if (poolA && map) map(poolA, 2u, nullptr);
+                if (poolB && map) map(poolB, 2u, nullptr);
+                if (poolA) VirtualFree(poolA, 0u, MEM_RELEASE);
+                if (poolB) VirtualFree(poolB, 0u, MEM_RELEASE);
+                if (allocated) pFree(count, pfns);
                 FreeLibrary(xmemDll);
             }
         }

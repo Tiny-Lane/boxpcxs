@@ -152,7 +152,6 @@ struct HwRtTelemetrySnapshot {
     uint64_t blasEmptySkipped = 0ull;
     uint64_t blasFixupRollbacks = 0ull;
     uint64_t tlasRemapTableDrops = 0ull;
-    uint64_t deferredBlasPending = 0ull;
     uint64_t slabResolved = 0ull;
     uint64_t asSlabBackingBytes = 0ull;
     uint64_t asSlabLiveBytes = 0ull;
@@ -183,8 +182,10 @@ void ReleaseHwRtResourcesForDevice(ID3D12Device* device) noexcept;
 
 struct ResolvedHostBuffer {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+    Microsoft::WRL::ComPtr<ID3D12Resource> titleProxy;
     D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
     uint64_t offsetBytes = 0ull;
+    uint64_t titleOffsetBytes = 0ull;
     uint64_t remainingBytes = 0ull;
 };
 
@@ -209,7 +210,6 @@ struct ResolvedHostBuffer {
 void EmitPostbuildInfos(
     ID3D12Device* device,
     void* scarlettCmdList,
-    ID3D12GraphicsCommandList4* list4,
     D3D12_GPU_VIRTUAL_ADDRESS asGpuVa,
     uint64_t resultMaxSize,
     const XboxPostbuildDesc* descs,

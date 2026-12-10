@@ -236,8 +236,7 @@ try
     const auto* sections = IMAGE_FIRST_SECTION(nt);
     for (unsigned s = 0; s < nt->FileHeader.NumberOfSections; ++s) {
         const auto& section = sections[s];
-        if ((section.Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE)) !=
-            (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE)) continue;
+        if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
         const size_t size = (std::min)(section.Misc.VirtualSize, section.SizeOfRawData);
         auto* code = reinterpret_cast<uint8_t*>(image.base + section.VirtualAddress);
         if (!Within(image, reinterpret_cast<uintptr_t>(code), size)) return BadImage;

@@ -2086,7 +2086,8 @@ struct ScarlettPassProbeCapture final {
 
     static Microsoft::WRL::ComPtr<IUnknown> TryRecordExternalUpscale(
         ID3D12Device* dev, ID3D12GraphicsCommandList* cmd, ScarlettCaptureFrame frame,
-        ID3D12Resource* colorIn, ID3D12Resource* outputOut, DXGI_FORMAT outputFmt) noexcept
+        ID3D12Resource* colorIn, ID3D12Resource* outputOut, DXGI_FORMAT outputFmt,
+        bool reactiveMask = false) noexcept
     {
         // A single texture cannot provide two distinct diagnostic samples.
         if (!dev || !cmd || !colorIn || !outputOut || colorIn == outputOut) return {};
@@ -2097,9 +2098,11 @@ struct ScarlettPassProbeCapture final {
         lease->frame = frame;
         lease->probeSeq = seq;
         lease->nativeList = reinterpret_cast<uintptr_t>(cmd);
-        lease->phase = "external-upscale-post";
-        const HRESULT hr0 = RecordOneTarget(*dev, *cmd, *colorIn, DXGI_FORMAT_UNKNOWN, "fsr_in", false, 0u, lease->targets[0]);
-        const HRESULT hr1 = RecordOneTarget(*dev, *cmd, *outputOut, outputFmt, "fsr_out", false, 0u, lease->targets[1]);
+        lease->phase = reactiveMask ? "external-reactive-post" : "external-upscale-post";
+        const HRESULT hr0 = RecordOneTarget(*dev, *cmd, *colorIn, DXGI_FORMAT_UNKNOWN,
+            reactiveMask ? "fsr_reactive_in" : "fsr_in", false, 0u, lease->targets[0]);
+        const HRESULT hr1 = RecordOneTarget(*dev, *cmd, *outputOut, outputFmt,
+            reactiveMask ? "fsr_reactive_out" : "fsr_out", false, 0u, lease->targets[1]);
         if (FAILED(hr0) && FAILED(hr1)) {
             delete lease;
             return {};

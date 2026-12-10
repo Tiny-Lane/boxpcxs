@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 
 namespace xgr {
 
@@ -106,8 +107,33 @@ HRESULT GetLocalAsyncResult(XAsyncBlockLayout* async, const void* identity,
 HRESULT GetLocalAsyncResultSize(XAsyncBlockLayout* async, const void* identity,
                                 std::size_t* resultSize) noexcept;
 HRESULT GetLocalAsyncStatusOnly(XAsyncBlockLayout* async) noexcept;
+HRESULT StartLocalStatusOperation(XAsyncBlockLayout* async, const char* identity) noexcept;
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr = S_OK,
                                 std::size_t resultSize = 0) noexcept;
+
+// Fixed SDK result payloads share the same native completion and identity
+// checks as the variable-size providers.
+template <typename T>
+HRESULT StartLocalValueResult(XAsyncBlockLayout* async, const char* identity, T value) noexcept
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    struct Operation final : LocalAsyncOperation {
+        T value;
+        explicit Operation(T sent) noexcept : value(sent) {}
+        HRESULT Run(std::size_t& size) override {
+            size = sizeof(T);
+            return S_OK;
+        }
+        HRESULT GetResult(void* buffer, std::size_t size) override {
+            if (!buffer || size < sizeof(T)) return E_INVALIDARG;
+            std::memcpy(buffer, &value, sizeof(T));
+            return S_OK;
+        }
+    };
+    auto operation = std::unique_ptr<Operation>(new (std::nothrow) Operation(value));
+    if (!operation) return E_OUTOFMEMORY;
+    return StartLocalAsyncOperation(async, identity, identity, std::move(operation), false);
+}
 void** AllocateTracedVtable() noexcept;
 void** StubVtable() noexcept;
 bool IsGameSaveHandle(const void* candidate) noexcept;
@@ -120,12 +146,14 @@ void** Users2Vtable() noexcept;     // xgr_user.cpp
 void** GameSaveVtable() noexcept;   // xgr_gamesave.cpp
 void** NetworkingVtable() noexcept; // xgr_services.cpp
 void** PlsVtable() noexcept;        // xgr_services.cpp
+void** PackageVtable() noexcept;    // xgr_package.cpp
 void** StoreVtable() noexcept;      // xgr_services.cpp
 void** AnalyticsInfoVtable() noexcept; // xgr_system.cpp
 void** DisplayModeVtable() noexcept;   // xgameruntime.cpp
 
 // Main-module IAT hooks for GDK XSystemGetDeviceType / console memory reporting (xgr_system.cpp).
-void InstallSystemProfileHooks() noexcept;
-void RemoveSystemProfileHooks() noexcept;
+void InstallNativeSystemProfileOnAttach() noexcept;
+void InitializeTitleHooks() noexcept;
+void TraceTitleHookSummary() noexcept;
 
 } // namespace xgr

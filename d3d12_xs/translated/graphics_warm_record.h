@@ -1,6 +1,6 @@
 #pragma once
 #include "translated_graphics_bridge.h"
-#include "../scarlett_sha256.h"
+#include "../../common/sha256.h"
 #include <span>
 #include <cstring>
 

@@ -63,41 +63,6 @@ enum class PhysicalHeapBackingKind : uint8_t {
     Count = 6u,
 };
 
-// Distinct temporal read windows inside one Present maintenance envelope (A06).
-// Criteria within the same mutation-free phase may share one PhaseReadView;
-// observations across trim/poll/drain mutation boundaries MUST NOT be merged.
-enum class MaintenanceReadPhase : uint8_t {
-    PrePresentSweep = 0u,       // P0: queue_exec_present root-pool check before maintenance
-    AsyncUploadPoll = 1u,       // P1: pre/post PollTranslatedAsyncUploads staging reads
-    StreamingRecheck = 2u,      // P2: owner-scoped burst-drain gate for streaming rechecks
-    PreKeptTrim = 3u,           // P3: pre-TrimKeptTexturesToBudget owner kept + heap-free read
-    PostKeptPreStaging = 4u,    // P4: post-kept-trim / pre-staging-trim figures + cold plan
-    RetiredAndStagingTrim = 5u, // P5: retired grace drain + staging pool trims
-    PostStagingInternalL1 = 6u, // P6: post-staging-trim Bind/Card check (after BAR/detile frees)
-    PostMaintenanceReclaim = 7u,// Tail: TriggerReclaimIfNeeded after smooth maintenance
-    Count = 8u,
-};
-
-static constexpr size_t kMaintenanceReadPhaseCount =
-    static_cast<size_t>(MaintenanceReadPhase::Count);
-
-// 4-class unified VRAM policy, ordered from first-to-reclaim to never-refused.
-enum class ResourceBudgetClass : uint8_t {
-    // Reclaimed first: unreferenced kept mip/texture caches + empty sub-allocator
-    // heaps (always keeping 1 spare).
-    Cache = 0u,
-    // Placed in L1 while used + placedSince + bytes <= 80% * budget, else L0.
-    // Pools: Copies, Bind.
-    Placeable = 1u,
-    // Bounded by title streaming: ZERO forced eviction of live resources.
-    // Pools: Streamed, Geometry.
-    TitleDemand = 2u,
-    // NEVER refused.
-    // Pools: Textures, AliasPool, RayTracing, FedHeap, Upload, ReadBack, Upscaler, Diagnostics.
-    Required = 3u,
-    Count = 4u,
-};
-
 // Per-consumer backing ownership category (R08) attached alongside pool leases so
 // physical ownership across title backing, tiled families, shadow/root/staging/recycler
 // pools, alias pool, sparse geometry, streamed textures, HWRT, and upscaler can be
@@ -213,28 +178,6 @@ inline PhysicalMemoryPlace ClassifyHeapPlace(const D3D12_HEAP_PROPERTIES& props)
     return PhysicalMemoryPlace::Pc;
 }
 
-constexpr ResourceBudgetClass ClassifyPoolBudgetClass(PhysicalMemoryPool pool) noexcept
-{
-    switch (pool) {
-    case PhysicalMemoryPool::Streamed:
-    case PhysicalMemoryPool::Geometry:
-        return ResourceBudgetClass::TitleDemand;
-    case PhysicalMemoryPool::Copies:
-    case PhysicalMemoryPool::Bind:
-        return ResourceBudgetClass::Placeable;
-    case PhysicalMemoryPool::Textures:
-    case PhysicalMemoryPool::AliasPool:
-    case PhysicalMemoryPool::RayTracing:
-    case PhysicalMemoryPool::FedHeap:
-    case PhysicalMemoryPool::Upload:
-    case PhysicalMemoryPool::ReadBack:
-    case PhysicalMemoryPool::Upscaler:
-    case PhysicalMemoryPool::Diagnostics:
-    default:
-        return ResourceBudgetClass::Required;
-    }
-}
-
 constexpr const char* PhysicalMemoryPoolName(PhysicalMemoryPool pool) noexcept
 {
     switch (pool) {
@@ -250,17 +193,6 @@ constexpr const char* PhysicalMemoryPoolName(PhysicalMemoryPool pool) noexcept
     case PhysicalMemoryPool::ReadBack: return "read_back";
     case PhysicalMemoryPool::Diagnostics: return "diagnostics";
     case PhysicalMemoryPool::AliasPool: return "alias_pool";
-    default: return "unknown";
-    }
-}
-
-constexpr const char* ResourceBudgetClassName(ResourceBudgetClass cls) noexcept
-{
-    switch (cls) {
-    case ResourceBudgetClass::Cache: return "cache";
-    case ResourceBudgetClass::Placeable: return "placeable";
-    case ResourceBudgetClass::TitleDemand: return "demand";
-    case ResourceBudgetClass::Required: return "required";
     default: return "unknown";
     }
 }
@@ -703,6 +635,13 @@ public:
     [[nodiscard]] UINT64 LivePooledGpuUploadBytes() const noexcept
     {
         return livePooledGpuUploadBytes_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] UINT64 LiveTrackedBarUploadBytes() const noexcept
+    {
+        // Bind-tagged BAR allocations are a subset of all tagged BAR allocations.
+        // Pooled slabs account separately through RecordPooledGpuUploadAlloc.
+        return SatAddU64(LivePooledGpuUploadBytes(), barUploadTaggedBytes_.load(std::memory_order_acquire));
     }
 
     HRESULT TagCommittedResource(
@@ -1613,9 +1552,7 @@ inline HRESULT PhysicalMemoryAccount::TagStreamedSubHeap(
 namespace pc_compat {
 using physical_budget::ClassifyHeapBackingKind;
 using physical_budget::ClassifyHeapPlace;
-using physical_budget::ClassifyPoolBudgetClass;
 using physical_budget::DriverVsInternalDelta;
-using physical_budget::MaintenanceReadPhase;
 using physical_budget::PhysicalAccountMetrics;
 using physical_budget::PhysicalAllocationLeaseTag;
 using physical_budget::PhysicalBackingConsumer;
@@ -1626,7 +1563,5 @@ using physical_budget::PhysicalMemoryPlace;
 using physical_budget::PhysicalMemoryPool;
 using physical_budget::PhysicalMemoryPoolName;
 using physical_budget::PhysicalMemorySnapshot;
-using physical_budget::ResourceBudgetClass;
-using physical_budget::ResourceBudgetClassName;
 using physical_budget::ShouldReleaseEmptySubHeap;
 }  // namespace pc_compat

@@ -1,4 +1,5 @@
 #include "xgr_internal.h"
+#include "xgr_title_storage.h"
 
 #include <cstdio>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <unordered_set>
 #include <XPersistentLocalStorage.h>
 #include <XNetworking.h>
+#include <XStore.h>
 
 namespace xgr {
 
@@ -85,31 +87,28 @@ bool WINAPI NetworkingUnregisterConnectivityHintChanged(StubObject*, XTaskQueueR
 // There is no artificial console quota: report the real host storage budget.
 struct PlsDirectory
 {
-    wchar_t wide[MAX_PATH]{};
-    char utf8[MAX_PATH * 4]{};
-    std::size_t size = 0;
+    std::filesystem::path path;
+    std::u8string utf8;
 };
 
 HRESULT ResolvePlsDirectory(PlsDirectory& dir) noexcept
 {
-    constexpr wchar_t suffix[] = L"pc_compat_pls";
-    const DWORD len = GetTempPathW(MAX_PATH, dir.wide);
-    if (!len) return HRESULT_FROM_WIN32(GetLastError());
-    if (len >= MAX_PATH || len + _countof(suffix) > MAX_PATH)
-        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-    std::memcpy(dir.wide + len, suffix, sizeof(suffix));
-    if (!CreateDirectoryW(dir.wide, nullptr)) {
-        const DWORD error = GetLastError();
-        if (error != ERROR_ALREADY_EXISTS) return HRESULT_FROM_WIN32(error);
+    try {
+        std::filesystem::path visiblePath;
+        const HRESULT hr = ResolveTitleStorage(L"PC_COMPAT_PLS_DIR", L"pls", L"pc_compat_pls", visiblePath);
+        if (FAILED(hr)) return hr;
+        std::error_code ec;
+        dir.path = pc_compat::ExtendedWin32FilePath(visiblePath, ec);
+        if (ec) return HRESULT_FROM_WIN32(ec.value());
+        std::filesystem::create_directories(dir.path, ec);
+        if (ec) return HRESULT_FROM_WIN32(ec.value());
+        dir.utf8 = visiblePath.u8string();
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_FAIL;
     }
-    const DWORD attributes = GetFileAttributesW(dir.wide);
-    if (attributes == INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32(GetLastError());
-    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
-    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, dir.wide, -1,
-                                         dir.utf8, static_cast<int>(sizeof(dir.utf8)), nullptr, nullptr);
-    if (!size) return HRESULT_FROM_WIN32(GetLastError());
-    dir.size = static_cast<std::size_t>(size);
-    return S_OK;
 }
 
 HRESULT WINAPI PlsGetPathSize(StubObject*, std::size_t* pathSize)
@@ -118,7 +117,7 @@ HRESULT WINAPI PlsGetPathSize(StubObject*, std::size_t* pathSize)
     *pathSize = 0;
     PlsDirectory dir{};
     const HRESULT hr = ResolvePlsDirectory(dir);
-    if (SUCCEEDED(hr)) *pathSize = dir.size;
+    if (SUCCEEDED(hr)) *pathSize = dir.utf8.size() + 1;
     return hr;
 }
 
@@ -128,10 +127,11 @@ HRESULT WINAPI PlsGetPath(StubObject*, std::size_t pathSize, char* path, std::si
     PlsDirectory dir{};
     const HRESULT hr = ResolvePlsDirectory(dir);
     if (FAILED(hr)) return hr;
-    if (pathUsed) *pathUsed = dir.size;
-    if (!path || pathSize < dir.size)
+    const auto required = dir.utf8.size() + 1;
+    if (pathUsed) *pathUsed = required;
+    if (!path || pathSize < required)
         return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-    std::memcpy(path, dir.utf8, dir.size);
+    std::memcpy(path, dir.utf8.c_str(), required);
     return S_OK;
 }
 
@@ -143,13 +143,13 @@ HRESULT WINAPI PlsGetSpaceInfo(StubObject*, XPersistentLocalStorageSpaceInfo* ou
     const HRESULT hr = ResolvePlsDirectory(dir);
     if (FAILED(hr)) return hr;
     ULARGE_INTEGER available{};
-    if (!GetDiskFreeSpaceExW(dir.wide, &available, nullptr, nullptr))
+    if (!GetDiskFreeSpaceExW(dir.path.c_str(), &available, nullptr, nullptr))
         return HRESULT_FROM_WIN32(GetLastError());
     try {
         std::error_code ec;
         std::uint64_t used = 0;
         const std::filesystem::recursive_directory_iterator end;
-        std::filesystem::recursive_directory_iterator it(dir.wide, ec);
+        std::filesystem::recursive_directory_iterator it(dir.path, ec);
         while (!ec && it != end) {
             const auto status = it->symlink_status(ec);
             if (ec) break;
@@ -193,18 +193,11 @@ FakeStoreHandle g_fakeStoreContext{0x53544358u, 1u}; // 'STCX'
 FakeStoreHandle g_fakeStoreLicense{0x53544C43u, 2u}; // 'STLC'
 volatile LONG64 g_nextStoreToken = 100;
 
-struct FakeStoreGameLicense
-{
-    char skuStoreId[18];
-    bool isActive;
-    bool isTrialOwnedByThisUser;
-    bool isDiscLicense;
-    bool isTrial;
-    std::uint8_t pad0[2];
-    std::uint32_t trialTimeRemainingInSeconds;
-    char trialUniqueId[64];
-    std::int64_t expirationDate;
-};
+constexpr char kAcquirePackageLicenseIdentity[] = "XStoreAcquireLicenseForPackage";
+constexpr char kAcquireDurableLicenseIdentity[] = "XStoreAcquireLicenseForDurables";
+constexpr char kGameLicenseIdentity[] = "XStoreQueryGameLicense";
+constexpr char kAddOnLicensesIdentity[] = "XStoreQueryAddOnLicenses";
+constexpr char kPackageUpdatesIdentity[] = "XStoreQueryGameAndDlcPackageUpdates";
 
 std::uint64_t WINAPI StoreCreateContext(StubObject*, void* /*user*/, void** outContext)
 {
@@ -244,23 +237,17 @@ std::uint64_t WINAPI StoreAcquireLicenseForPackageAsync(StubObject*, void* /*ctx
                   async ? reinterpret_cast<void*>(async->callback) : nullptr);
         }
     }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async));
+    return static_cast<std::uint64_t>(
+        StartLocalValueResult(async, kAcquirePackageLicenseIdentity, &g_fakeStoreLicense));
 }
 
-std::uint64_t WINAPI StoreAcquireLicenseResult(StubObject*, XAsyncBlockLayout* /*async*/,
-                                               void** outLicense)
+template <const char* Identity>
+HRESULT WINAPI StoreAcquireLicenseResult(StubObject*, XAsyncBlockLayout* async,
+                                        XStoreLicenseHandle* outLicense) noexcept
 {
-    if (!outLicense) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
-    *outLicense = &g_fakeStoreLicense;
-    if (!QuietEnabled()) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 16) {
-            Trace("Store::AcquireLicenseResult -> FakeStoreLicense=%p", *outLicense);
-        }
-    }
-    return S_OK;
+    if (!outLicense) return E_POINTER;
+    *outLicense = nullptr;
+    return GetLocalAsyncResult(async, Identity, sizeof(*outLicense), outLicense);
 }
 
 std::uint64_t WINAPI StoreIsLicenseValid(StubObject*, void* license)
@@ -286,57 +273,41 @@ std::uint64_t WINAPI StoreQueryGameLicenseAsync(StubObject*, void* /*ctx*/,
                   async ? reinterpret_cast<void*>(async->callback) : nullptr);
         }
     }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async));
+    XStoreGameLicense license{};
+    std::memcpy(license.skuStoreId, "0001", sizeof("0001"));
+    license.isActive = true;
+    return static_cast<std::uint64_t>(StartLocalValueResult(async, kGameLicenseIdentity, license));
 }
 
-std::uint64_t WINAPI StoreQueryGameLicenseResult(StubObject*, XAsyncBlockLayout* /*async*/,
-                                                 FakeStoreGameLicense* outLicense)
+HRESULT WINAPI StoreQueryGameLicenseResult(StubObject*, XAsyncBlockLayout* async,
+                                          XStoreGameLicense* outLicense) noexcept
 {
-    if (!outLicense) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
-    std::memset(outLicense, 0, sizeof(*outLicense));
-    std::memcpy(outLicense->skuStoreId, "0001", 5);
-    outLicense->isActive = true;
-    outLicense->isTrialOwnedByThisUser = false;
-    outLicense->isDiscLicense = false;
-    outLicense->isTrial = false;
-    if (!QuietEnabled()) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 8) {
-            Trace("Store::QueryGameLicenseResult -> isActive=1");
-        }
-    }
-    return S_OK;
+    if (!outLicense) return E_POINTER;
+    return GetLocalAsyncResult(async, kGameLicenseIdentity, sizeof(*outLicense), outLicense);
 }
 
-std::uint64_t WINAPI StoreQueryAddOnLicensesAsync(StubObject*, void* /*ctx*/,
-                                                  XAsyncBlockLayout* async)
+template <const char* Identity>
+HRESULT WINAPI StoreQueryEmptyListAsync(StubObject*, XStoreContextHandle, XAsyncBlockLayout* async) noexcept
 {
-    if (!QuietEnabled()) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 8) {
-            Trace("Store::QueryAddOnLicensesAsync async=%p cb=%p", static_cast<void*>(async),
-                  async ? reinterpret_cast<void*>(async->callback) : nullptr);
-        }
-    }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async));
+    return StartLocalStatusOperation(async, Identity);
 }
 
-std::uint64_t WINAPI StoreQueryAddOnLicensesResultCount(StubObject*, XAsyncBlockLayout* /*async*/,
-                                                        std::uint32_t* outCount)
+template <const char* Identity>
+HRESULT WINAPI StoreQueryEmptyListResultCount(StubObject*, XAsyncBlockLayout* async,
+                                             std::uint32_t* outCount) noexcept
 {
-    if (!outCount) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
-    *outCount = 0u;
-    return S_OK;
+    if (!outCount) return E_POINTER;
+    *outCount = 0;
+    std::size_t size = 0;
+    return GetLocalAsyncResultSize(async, Identity, &size);
 }
 
-std::uint64_t WINAPI StoreQueryAddOnLicensesResult(StubObject*, XAsyncBlockLayout* /*async*/,
-                                                   std::uint32_t /*count*/, void* /*outLicenses*/)
+template <const char* Identity, typename Entry>
+HRESULT WINAPI StoreQueryEmptyListResult(StubObject*, XAsyncBlockLayout* async,
+                                        std::uint32_t count, Entry*) noexcept
 {
-    return S_OK;
+    if (count) return E_INVALIDARG;
+    return GetLocalAsyncResult(async, Identity, 0, nullptr);
 }
 
 std::uint64_t WINAPI StorePackageIdHelper(StubObject*, const char* inId, std::size_t bufSize,
@@ -401,7 +372,8 @@ std::uint64_t WINAPI StoreAcquireLicenseForDurablesAsync(StubObject*, void* /*ct
                   async ? reinterpret_cast<void*>(async->callback) : nullptr);
         }
     }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async));
+    return static_cast<std::uint64_t>(
+        StartLocalValueResult(async, kAcquireDurableLicenseIdentity, &g_fakeStoreLicense));
 }
 
 } // namespace
@@ -452,21 +424,25 @@ void** StoreVtable() noexcept
         slots[0x20 / sizeof(void*)] = reinterpret_cast<void*>(&StoreCloseHandle);
         slots[0x80 / sizeof(void*)] = reinterpret_cast<void*>(&StoreProductsQueryHasMorePages);
         slots[0xA0 / sizeof(void*)] = reinterpret_cast<void*>(&StoreAcquireLicenseForPackageAsync);
-        slots[0xA8 / sizeof(void*)] = reinterpret_cast<void*>(&StoreAcquireLicenseResult);
+        slots[0xA8 / sizeof(void*)] = reinterpret_cast<void*>(&StoreAcquireLicenseResult<kAcquirePackageLicenseIdentity>);
         slots[0xB0 / sizeof(void*)] = reinterpret_cast<void*>(&StoreIsLicenseValid);
         slots[0xB8 / sizeof(void*)] = reinterpret_cast<void*>(&StoreCloseHandle);
         slots[0xE0 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryGameLicenseAsync);
         slots[0xE8 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryGameLicenseResult);
-        slots[0x1B8 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryAddOnLicensesAsync);
-        slots[0x1C0 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryAddOnLicensesResultCount);
-        slots[0x1C8 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryAddOnLicensesResult);
+        slots[0xF0 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryEmptyListAsync<kAddOnLicensesIdentity>);
+        slots[0xF8 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryEmptyListResultCount<kAddOnLicensesIdentity>);
+        slots[0x100 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryEmptyListResult<kAddOnLicensesIdentity, XStoreAddonLicense>);
+        // SDK package updates have different slots and an independent result identity.
+        slots[0x1B8 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryEmptyListAsync<kPackageUpdatesIdentity>);
+        slots[0x1C0 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryEmptyListResultCount<kPackageUpdatesIdentity>);
+        slots[0x1C8 / sizeof(void*)] = reinterpret_cast<void*>(&StoreQueryEmptyListResult<kPackageUpdatesIdentity, XStorePackageUpdate>);
         slots[0x208 / sizeof(void*)] = reinterpret_cast<void*>(&StorePackageIdHelper);
         slots[0x210 / sizeof(void*)] = reinterpret_cast<void*>(&StoreRegisterLicenseCallback);
         slots[0x218 / sizeof(void*)] = reinterpret_cast<void*>(&StoreUnregisterLicenseCallback);
         slots[0x220 / sizeof(void*)] = reinterpret_cast<void*>(&StoreRegisterLicenseCallback);
         slots[0x228 / sizeof(void*)] = reinterpret_cast<void*>(&StoreUnregisterLicenseCallback);
         slots[0x238 / sizeof(void*)] = reinterpret_cast<void*>(&StoreAcquireLicenseForDurablesAsync);
-        slots[0x240 / sizeof(void*)] = reinterpret_cast<void*>(&StoreAcquireLicenseResult);
+        slots[0x240 / sizeof(void*)] = reinterpret_cast<void*>(&StoreAcquireLicenseResult<kAcquireDurableLicenseIdentity>);
         FinalizeReadOnlyVtable(slots);
         return slots;
     }();

@@ -3,8 +3,10 @@
 #include "iat_patch.h"
 #include "pc_compat_config.h"
 #include "runtime_context.h"
+#include "win32_module_pinning.h"
 #include "../debug_trace.h"
 
+#include <atomic>
 #include <iterator>
 
 namespace pc_compat::system_profile {
@@ -30,6 +32,7 @@ RegQueryValueExWFn g_origRegQueryValueExW = nullptr;
 RegCloseKeyFn g_origRegCloseKey = nullptr;
 GlobalMemoryStatusExFn g_origGlobalMemoryStatusEx = nullptr;
 iat_patch::PatchTable<64> g_hookedSlots{};
+std::atomic<bool> g_profileInstalled{false};
 
 bool EnvironmentFlagEnabled(const wchar_t* name) noexcept
 {
@@ -172,59 +175,68 @@ bool IsSysInfoImportDll(const char* dllName) noexcept
 
 } // namespace
 
-// Only the already-mapped main image is touched during DLL_PROCESS_ATTACH.
+// Claim process-wide ownership without waiting under the loader lock. The event's
+// creator owns the IAT for the process lifetime, including late DLL attachment.
 inline void Install() noexcept
 {
-    if (!g_hookedSlots.Empty() || EnvironmentFlagEnabled(L"PC_COMPAT_XGR_NO_SYSTEM_HOOKS")) {
+    if (EnvironmentFlagEnabled(L"PC_COMPAT_XGR_NO_SYSTEM_HOOKS")) {
         return;
     }
     const HMODULE mod = runtime_context::TitleModule();
     if (!mod) {
         return;
     }
+    wchar_t ownerName[64]{};
+    std::swprintf(ownerName, std::size(ownerName), L"Local\\BoxPcXs.SystemProfile.%lu",
+                  static_cast<unsigned long>(GetCurrentProcessId()));
+    const HANDLE owner = CreateEventW(nullptr, TRUE, FALSE, ownerName);
+    if (!owner) return;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(owner);
+        return;
+    }
+    bool pinned = false;
+    const auto patch = [&](void** slot, void* replacement, void** original) noexcept {
+        if (!pinned) pinned = PinModuleContainingAddress(&g_hookedSlots);
+        if (pinned) (void)g_hookedSlots.PatchSlot(slot, replacement, original);
+    };
     iat_patch::WalkModuleImports(
         mod,
         [](const char* dllName) noexcept {
             return IsRegistryImportDll(dllName) || IsSysInfoImportDll(dllName);
         },
-        [](const char* dllName, const char* fnName, void** slot) noexcept {
+        [&](const char* dllName, const char* fnName, void** slot) noexcept -> HRESULT {
             if (IsRegistryImportDll(dllName)) {
                 if (std::strcmp(fnName, "RegOpenKeyW") == 0) {
-                    (void)g_hookedSlots.PatchSlot(slot, reinterpret_cast<void*>(&HookedRegOpenKeyW),
-                                                  reinterpret_cast<void**>(&g_origRegOpenKeyW));
+                    patch(slot, reinterpret_cast<void*>(&HookedRegOpenKeyW),
+                          reinterpret_cast<void**>(&g_origRegOpenKeyW));
                 } else if (std::strcmp(fnName, "RegOpenKeyExW") == 0) {
-                    (void)g_hookedSlots.PatchSlot(slot, reinterpret_cast<void*>(&HookedRegOpenKeyExW),
-                                                  reinterpret_cast<void**>(&g_origRegOpenKeyExW));
+                    patch(slot, reinterpret_cast<void*>(&HookedRegOpenKeyExW),
+                          reinterpret_cast<void**>(&g_origRegOpenKeyExW));
                 } else if (std::strcmp(fnName, "RegQueryValueExW") == 0) {
-                    (void)g_hookedSlots.PatchSlot(slot, reinterpret_cast<void*>(&HookedRegQueryValueExW),
-                                                  reinterpret_cast<void**>(&g_origRegQueryValueExW));
+                    patch(slot, reinterpret_cast<void*>(&HookedRegQueryValueExW),
+                          reinterpret_cast<void**>(&g_origRegQueryValueExW));
                 } else if (std::strcmp(fnName, "RegCloseKey") == 0) {
-                    (void)g_hookedSlots.PatchSlot(slot, reinterpret_cast<void*>(&HookedRegCloseKey),
-                                                  reinterpret_cast<void**>(&g_origRegCloseKey));
+                    patch(slot, reinterpret_cast<void*>(&HookedRegCloseKey),
+                          reinterpret_cast<void**>(&g_origRegCloseKey));
                 }
             }
             if (IsSysInfoImportDll(dllName)) {
                 if (std::strcmp(fnName, "GlobalMemoryStatusEx") == 0) {
-                    (void)g_hookedSlots.PatchSlot(slot, reinterpret_cast<void*>(&HookedGlobalMemoryStatusEx),
-                                                  reinterpret_cast<void**>(&g_origGlobalMemoryStatusEx));
+                    patch(slot, reinterpret_cast<void*>(&HookedGlobalMemoryStatusEx),
+                          reinterpret_cast<void**>(&g_origGlobalMemoryStatusEx));
                 }
             }
+            return S_OK;
         });
+    // Keep the ownership handle only when an IAT slot retains this module.
+    if (g_hookedSlots.Empty()) CloseHandle(owner);
+    else g_profileInstalled.store(true, std::memory_order_release);
 }
 
 inline bool Installed() noexcept
 {
-    return !g_hookedSlots.Empty();
-}
-
-inline void Remove() noexcept
-{
-    g_hookedSlots.RestoreAll();
-    g_origRegOpenKeyW = nullptr;
-    g_origRegOpenKeyExW = nullptr;
-    g_origRegQueryValueExW = nullptr;
-    g_origRegCloseKey = nullptr;
-    g_origGlobalMemoryStatusEx = nullptr;
+    return g_profileInstalled.load(std::memory_order_acquire);
 }
 
 } // namespace pc_compat::system_profile

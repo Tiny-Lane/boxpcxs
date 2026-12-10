@@ -7,6 +7,7 @@
 #include "../scarlett_srv_backing.h"
 #include "../srv_backing/srv_backing_layout.h"
 #include "../srv_backing/srv_backing_xcrdapi_notify.h"
+#include "../../common/telemetry_file.h"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -250,23 +251,6 @@ inline bool IsUdPhaseProfileEnabled() noexcept
         return len > 0u && buf[0] != '0';
     }();
     return s_enabled;
-}
-
-void AppendDescriptorTelemetryLine(const char* line) noexcept
-{
-    wchar_t path[1024]{};
-    constexpr wchar_t kSuffix[] = L".descriptors.txt";
-    constexpr DWORD kCap = static_cast<DWORD>(std::size(path) - std::size(kSuffix));
-    const DWORD len = ::GetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", path, kCap);
-    if (len == 0u || len >= kCap) return;
-    std::memcpy(path + len, kSuffix, sizeof(kSuffix));
-    HANDLE file = ::CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file != INVALID_HANDLE_VALUE) {
-        DWORD written = 0u;
-        ::WriteFile(file, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
-        ::CloseHandle(file);
-    }
 }
 
 struct UdPopProfCounters {
@@ -1217,7 +1201,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 captured ? allocationFailure.freeRuns : 0u,
                 static_cast<unsigned long>(::GetCurrentThreadId()), detail);
             ::OutputDebugStringA(buf);
-            AppendDescriptorTelemetryLine(buf);
+            (void)AppendTelemetryFile(L".descriptors.txt", buf);
         }
         return hr;
     };

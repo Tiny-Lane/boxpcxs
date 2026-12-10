@@ -1957,7 +1957,7 @@ HRESULT PrepareDeferredUmaTextureRequest(
          resolved.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)) {
         const rdna2::Format fmtInfo = rdna2::describe(resolved.Format);
         if (fmtInfo.bytes && fmtInfo.texels) {
-            const XG_SWIZZLE_MODE mode = ResolveScarlettSwizzleMode(resolved, fmtInfo);
+            const XG_SWIZZLE_MODE mode = ResolveScarlettSwizzleMode(resolved);
             resolved.Layout = (mode == XG_SWIZZLE_MODE_LINEAR)
                 ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
                 : static_cast<D3D12_TEXTURE_LAYOUT>(kExplicitSwizzleFlag + static_cast<UINT>(mode));

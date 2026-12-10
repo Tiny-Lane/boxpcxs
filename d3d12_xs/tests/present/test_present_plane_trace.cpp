@@ -1,5 +1,5 @@
 // CPU-only prepared Present trace policy and legacy log-prefix regression.
-#include "../d3d12_xs/scarlett_present.h"
+#include "../../scarlett_present.h"
 
 #include <cstdio>
 #include <string_view>

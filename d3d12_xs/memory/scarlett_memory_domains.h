@@ -44,6 +44,7 @@ inline constexpr uint64_t kHostCommitGrowthReserveBytes = 2ull * kHostCommitRese
 inline constexpr uint64_t kScarlettInPlaceMinBytes = 64ull * 1024ull;
 inline constexpr uint64_t kScarlettInPlaceMaxBytes = 512ull * 1024ull * 1024ull;
 inline constexpr uint64_t kScarlettDefaultLargeBufferSpillBytes = 16ull * 1024ull * 1024ull;
+inline constexpr uint64_t kScarlettDirectGpuUploadMaxBytes = 4ull * 1024ull * 1024ull;
 
 // Official GDKX 261000 XMemFlags bit constants (xbox/include/xmem.h).
 // Bandwidth flags share bit 7 (0x80), so always compare after masking with
@@ -260,24 +261,12 @@ struct ScarlettResourcePlacementRequest {
     bool cpuWriteFrequent = false;
     bool cpuReadback = false;
     bool gpuWrite = false;
-    bool localVramUnderPressure = false;
-    // Optional hard override (0 = dynamic from availableLocalUploadHeadroomBytes, or
-    // kDirectGpuUploadMaxBytes fallback when no live headroom sample is supplied).
-    uint64_t maxDirectGpuUploadBytes = 0;
-    // Remaining local VRAM upload headroom (after safety reserve) from the physical account.
-    std::optional<uint64_t> availableLocalUploadHeadroomBytes;
     // Optional title-requested heap properties (e.g., CreateCommittedResource).
     std::optional<D3D12_HEAP_PROPERTIES> requestedHeapProperties;
     // Hint that the resource is a long-lived pool or streaming buffer.
     bool isLongLivedPool = false;
-    // True when non-local (L0) system memory is under DXGI budget pressure.
-    bool nonLocalUnderPressure = false;
-    // True when local VRAM budget cannot fit this allocation even after target reclaim.
-    bool localVramBudgetExhausted = false;
     // True for buffer upload-path selection (returns an upload-capable strategy rather than DEFAULT).
     bool uploadPathOnly = false;
-    // Optional dynamic large-buffer spill threshold from live budget (0 = kScarlettDefaultLargeBufferSpillBytes).
-    uint64_t largeBufferSpillBytes = 0;
     // Optional GDKX 261000 XMem flags, protection, memory type, and physical mapping category.
     ScarlettXMemRegionMetadata xmem{};
 };
@@ -298,8 +287,7 @@ struct ScarlettPlacementEnvironment {
     // Explicit caller/policy opt-in required before routing UAV/PAGE_GRAPHICS_READWRITE into L0 in-place.
     bool inPlaceUavOptIn = false;
     bool staticGraphicsInPlaceEnabled = false;
-    bool hasLiveBudget = false;
-    uint64_t maxSingleDirectUploadBytes = 0;
+    uint64_t maxSingleDirectUploadBytes = kScarlettDirectGpuUploadMaxBytes;
 };
 
 struct MemoryPlacement {

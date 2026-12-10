@@ -12,11 +12,14 @@
 #include <new>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -41,17 +44,26 @@ bool IsMenuPrewarmHoldingInput() noexcept {
         return overrideFn() != FALSE;
     }
     static std::atomic<PFN_BoxPcXsIsMenuPrewarmHoldingInputV1> s_d3d12QueryFn{nullptr};
+    static std::atomic<ULONGLONG> s_nextProbeMs{0};
     auto fn = s_d3d12QueryFn.load(std::memory_order_acquire);
     if (!fn) {
-        HMODULE d3d12Mod = GetModuleHandleW(L"d3d12_xs.dll");
-        if (!d3d12Mod) {
+        const ULONGLONG now = GetTickCount64();
+        auto nextProbe = s_nextProbeMs.load(std::memory_order_relaxed);
+        if (now < nextProbe ||
+            !s_nextProbeMs.compare_exchange_strong(nextProbe, now + 40, std::memory_order_relaxed)) {
             return false;
         }
+        HMODULE d3d12Mod = nullptr;
+        if (!GetModuleHandleExW(0, L"d3d12_xs.dll", &d3d12Mod)) return false;
         fn = reinterpret_cast<PFN_BoxPcXsIsMenuPrewarmHoldingInputV1>(
             GetProcAddress(d3d12Mod, "BoxPcXsIsMenuPrewarmHoldingInputV1"));
-        if (!fn) {
-            return false;
-        }
+        // The cached function pointer must remain valid after dropping the probe reference.
+        HMODULE pinned = nullptr;
+        const bool available = fn && GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(d3d12Mod), &pinned);
+        FreeLibrary(d3d12Mod);
+        if (!available) return false;
         s_d3d12QueryFn.store(fn, std::memory_order_release);
     }
     return fn() != FALSE;
@@ -118,10 +130,12 @@ constexpr WORD kXInputX             = 0x4000;
 constexpr WORD kXInputY             = 0x8000;
 
 std::mutex g_sysMutex;
+bool g_triedSystemModule = false;
 HMODULE g_sysMod = nullptr;
 PFN_GameInputCreate g_realCreate = nullptr;
 PFN_DllCanUnloadNow g_realCanUnload = nullptr;
 PFN_DllGetClassObject g_realGetClass = nullptr;
+std::atomic<size_t> g_liveComObjects{0};
 
 std::once_flag g_xinputOnce;
 PFN_XInputGetState g_xinputGetState = nullptr;
@@ -150,13 +164,14 @@ PFN_XInputGetState EnsureXInputLoaded() noexcept {
 
 bool EnsureRealLoaded() noexcept {
     std::lock_guard<std::mutex> lock(g_sysMutex);
-    if (g_sysMod) return g_realCreate != nullptr;
+    if (g_triedSystemModule) return g_realCreate != nullptr;
+    g_triedSystemModule = true;
     wchar_t sysDir[MAX_PATH]{};
     const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
-    if (!n || n >= MAX_PATH - 16) return false;
-    std::wstring path(sysDir, n);
-    path += L"\\GameInput.dll";
-    g_sysMod = LoadLibraryW(path.c_str());
+    constexpr wchar_t suffix[] = L"\\GameInput.dll";
+    if (!n || n > MAX_PATH - _countof(suffix)) return false;
+    std::memcpy(sysDir + n, suffix, sizeof(suffix));
+    g_sysMod = LoadLibraryW(sysDir);
     if (!g_sysMod) return false;
     g_realCreate = reinterpret_cast<PFN_GameInputCreate>(GetProcAddress(g_sysMod, "GameInputCreate"));
     g_realCanUnload = reinterpret_cast<PFN_DllCanUnloadNow>(GetProcAddress(g_sysMod, "DllCanUnloadNow"));
@@ -257,8 +272,22 @@ bool Utf8ToWide(const std::string& utf8, std::wstring& outWide) {
     return true;
 }
 
-bool ReadUtf8File(const std::wstring& path, size_t maxBytes, std::wstring& outText) {
+bool ReadUtf8Bytes(HANDLE file, size_t totalBytes, std::wstring& outText) {
     outText.clear();
+    std::string raw(totalBytes, '\0');
+    size_t offset = 0;
+    while (offset < totalBytes) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(totalBytes - offset, 65536u));
+        DWORD got = 0;
+        if (!ReadFile(file, raw.data() + offset, chunk, &got, nullptr) || got == 0) {
+            return false;
+        }
+        offset += got;
+    }
+    return Utf8ToWide(raw, outText);
+}
+
+bool ReadUtf8File(const std::wstring& path, size_t maxBytes, std::wstring& outText) {
     if (path.empty()) return false;
     HANDLE hFile = CreateFileW(
         path.c_str(),
@@ -269,32 +298,14 @@ bool ReadUtf8File(const std::wstring& path, size_t maxBytes, std::wstring& outTe
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return false;
+    const std::unique_ptr<void, decltype(&CloseHandle)> file(hFile, CloseHandle);
 
     LARGE_INTEGER fileSize{};
     if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < 0 ||
         static_cast<uint64_t>(fileSize.QuadPart) > maxBytes) {
-        CloseHandle(hFile);
         return false;
     }
-
-    const size_t totalBytes = static_cast<size_t>(fileSize.QuadPart);
-    std::string raw(totalBytes, '\0');
-    size_t offset = 0;
-    bool readOk = true;
-    while (offset < totalBytes) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(totalBytes - offset, 65536u));
-        DWORD got = 0;
-        if (!ReadFile(hFile, raw.data() + offset, chunk, &got, nullptr)) {
-            readOk = false;
-            break;
-        }
-        if (got == 0) break;
-        offset += got;
-    }
-    CloseHandle(hFile);
-    if (!readOk) return false;
-    raw.resize(offset);
-    return Utf8ToWide(raw, outText);
+    return ReadUtf8Bytes(file.get(), static_cast<size_t>(fileSize.QuadPart), outText);
 }
 
 DWORD ParseNonNegativeDword(const std::wstring& s, DWORD fallback) noexcept {
@@ -572,143 +583,126 @@ bool ParseLiveCommandText(const std::wstring& text, LiveCommand& outCmd) {
 
 class LiveInputController {
 public:
-    LiveInputController() = default;
+    // Configuration is immutable once GetVirtualConfig finishes initialization.
+    void Configure(std::wstring path) { filePath_ = std::move(path); }
+    bool IsConfigured() const noexcept { return !filePath_.empty(); }
 
-    void Configure(std::wstring path, ULONGLONG pollIntervalMs = 40ull) {
-        AcquireSRWLockExclusive(&lock_);
-        filePath_ = std::move(path);
-        pollIntervalMs_ = pollIntervalMs;
-        lastPollTickMs_ = 0;
-        hasPolledOnce_ = false;
-        hasFileMeta_ = false;
-        lastWriteTime_ = {};
-        lastFileSize_ = 0;
-        hasSeq_ = false;
-        lastSeq_ = 0;
-        active_ = false;
-        expireTickMs_ = 0;
-        state_ = {};
-        ReleaseSRWLockExclusive(&lock_);
+    bool Start() noexcept {
+        if (!IsConfigured()) return false;
+        std::lock_guard guard(timerMutex_);
+        if (timerUsers_ == 0) {
+            timer_ = CreateThreadpoolTimer(&TimerCallback, this, nullptr);
+            if (!timer_) {
+                pc_compat::Trace("[pc_compat][gameinput] cannot start live-input polling: %lu", GetLastError());
+                return false;
+            }
+            // A negative FILETIME is a relative delay, in 100ns units.
+            FILETIME now{0xffffffffu, 0xffffffffu};
+            SetThreadpoolTimer(timer_, &now, 40, 0);
+        }
+        ++timerUsers_;
+        return true;
     }
 
-    bool IsConfigured() const noexcept {
-        AcquireSRWLockShared(&lock_);
-        const bool configured = !filePath_.empty();
-        ReleaseSRWLockShared(&lock_);
-        return configured;
+    void Stop() noexcept {
+        std::lock_guard guard(timerMutex_);
+        if (--timerUsers_ != 0) return;
+        // Only COM Release performs shutdown. Never wait for callbacks in DllMain.
+        SetThreadpoolTimer(timer_, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(timer_, TRUE);
+        CloseThreadpoolTimer(timer_);
+        timer_ = nullptr;
     }
 
     void Sample(ULONGLONG nowTickMs, GameInputGamepadState& outState, uint64_t& outSeq, bool& outActive) noexcept {
         outState = {};
         outSeq = 0;
         outActive = false;
+        if (!IsConfigured()) return;
 
-        bool needPoll = false;
-        AcquireSRWLockShared(&lock_);
-        if (filePath_.empty()) {
-            ReleaseSRWLockShared(&lock_);
-            return;
+        AcquireSRWLockExclusive(&stateLock_);
+        if (pending_) {
+            // Start the pulse on its first eligible read. The menu-prewarm gate
+            // can keep sampling paused without consuming or expiring a new pulse.
+            active_ = pendingCommand_.kind == LiveCommandKind::Hold && pendingCommand_.durationMs != 0;
+            state_ = active_ ? TokenSpecToGamepadState(pendingCommand_.spec) : GameInputGamepadState{};
+            expireTickMs_ = nowTickMs + pendingCommand_.durationMs;
+            pending_ = false;
         }
-        if (!hasPolledOnce_ || nowTickMs < lastPollTickMs_ || (nowTickMs - lastPollTickMs_) >= pollIntervalMs_) {
-            needPoll = true;
-        } else {
-            FillSnapshotLocked(nowTickMs, outState, outSeq, outActive);
-            ReleaseSRWLockShared(&lock_);
-            return;
-        }
-        ReleaseSRWLockShared(&lock_);
-
-        if (needPoll) {
-            AcquireSRWLockExclusive(&lock_);
-            if (!filePath_.empty() &&
-                (!hasPolledOnce_ || nowTickMs < lastPollTickMs_ || (nowTickMs - lastPollTickMs_) >= pollIntervalMs_)) {
-                PollLocked(nowTickMs);
-            }
-            FillSnapshotLocked(nowTickMs, outState, outSeq, outActive);
-            ReleaseSRWLockExclusive(&lock_);
-        }
+        outSeq = lastSeq_;
+        outActive = active_ && nowTickMs < expireTickMs_;
+        if (outActive) outState = state_;
+        ReleaseSRWLockExclusive(&stateLock_);
     }
+
+#ifdef PC_COMPAT_GAMEINPUT_UNIT_TEST
+    void PollForTest() { Poll(); }
+#endif
 
 private:
-    void FillSnapshotLocked(ULONGLONG nowTickMs, GameInputGamepadState& outState, uint64_t& outSeq, bool& outActive) const noexcept {
-        outSeq = lastSeq_;
-        if (active_ && nowTickMs < expireTickMs_) {
-            outState = state_;
-            outActive = true;
-        } else {
-            outState = {};
-            outActive = false;
+    static void CALLBACK TimerCallback(PTP_CALLBACK_INSTANCE, void* context, PTP_TIMER) noexcept {
+        auto& controller = *static_cast<LiveInputController*>(context);
+        // Slow storage can outlast the poll interval. Do not pile up file readers.
+        if (!TryAcquireSRWLockExclusive(&controller.pollLock_)) return;
+        try {
+            controller.Poll();
+        } catch (const std::bad_alloc&) {
+            // Leave metadata unpublished and let the next tick retry.
         }
+        ReleaseSRWLockExclusive(&controller.pollLock_);
     }
 
-    void PollLocked(ULONGLONG nowTickMs) noexcept {
-        hasPolledOnce_ = true;
-        lastPollTickMs_ = nowTickMs;
+    void Poll() {
+        // The handle pins the file selected by the atomic rename. Denying
+        // concurrent writers also protects readers of hand-edited live files.
+        HANDLE handle = CreateFileW(filePath_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return;
+        const std::unique_ptr<void, decltype(&CloseHandle)> file(handle, CloseHandle);
+        BY_HANDLE_FILE_INFORMATION meta{};
+        if (!GetFileInformationByHandle(file.get(), &meta)) return;
+        if (hasFileMeta_ &&
+            meta.dwVolumeSerialNumber == lastMeta_.dwVolumeSerialNumber &&
+            meta.nFileIndexHigh == lastMeta_.nFileIndexHigh && meta.nFileIndexLow == lastMeta_.nFileIndexLow &&
+            meta.nFileSizeHigh == lastMeta_.nFileSizeHigh && meta.nFileSizeLow == lastMeta_.nFileSizeLow &&
+            CompareFileTime(&meta.ftLastWriteTime, &lastMeta_.ftLastWriteTime) == 0) return;
 
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (!GetFileAttributesExW(filePath_.c_str(), GetFileExInfoStandard, &fad)) {
-            return;
-        }
-        const ULONGLONG fileSize =
-            (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | static_cast<ULONGLONG>(fad.nFileSizeLow);
-        const bool metaChanged =
-            !hasFileMeta_ ||
-            fad.ftLastWriteTime.dwLowDateTime != lastWriteTime_.dwLowDateTime ||
-            fad.ftLastWriteTime.dwHighDateTime != lastWriteTime_.dwHighDateTime ||
-            fileSize != lastFileSize_;
-        if (!metaChanged) {
-            return;
-        }
-
+        constexpr DWORD kMaxLiveFileBytes = 64u * 1024u;
         std::wstring text;
-        constexpr size_t kMaxLiveFileBytes = 64u * 1024u;
-        if (!ReadUtf8File(filePath_, kMaxLiveFileBytes, text)) {
-            return;
-        }
+        LiveCommand command{};
+        if (meta.nFileSizeHigh != 0 || meta.nFileSizeLow > kMaxLiveFileBytes ||
+            !ReadUtf8Bytes(file.get(), meta.nFileSizeLow, text) ||
+            !ParseLiveCommandText(text, command)) return;
 
+        // An unreadable or partial command must remain eligible for a retry,
+        // even when the next attempt has the same timestamp and byte length.
         hasFileMeta_ = true;
-        lastWriteTime_ = fad.ftLastWriteTime;
-        lastFileSize_ = fileSize;
-
-        LiveCommand cmd{};
-        if (!ParseLiveCommandText(text, cmd)) {
-            return;
-        }
-        if (cmd.hasSeq) {
-            if (hasSeq_ && cmd.seq <= lastSeq_) {
-                return;
+        lastMeta_ = meta;
+        AcquireSRWLockExclusive(&stateLock_);
+        if (!command.hasSeq || !hasSeq_ || command.seq > lastSeq_) {
+            if (command.hasSeq) {
+                hasSeq_ = true;
+                lastSeq_ = command.seq;
             }
-            hasSeq_ = true;
-            lastSeq_ = cmd.seq;
+            pendingCommand_ = command;
+            pending_ = true;
         }
-
-        if (cmd.kind == LiveCommandKind::Clear) {
-            active_ = false;
-            expireTickMs_ = 0;
-            state_ = {};
-        } else if (cmd.kind == LiveCommandKind::Hold) {
-            if (cmd.durationMs == 0) {
-                active_ = false;
-                expireTickMs_ = 0;
-                state_ = {};
-            } else {
-                state_ = TokenSpecToGamepadState(cmd.spec);
-                expireTickMs_ = nowTickMs + static_cast<ULONGLONG>(cmd.durationMs);
-                active_ = true;
-            }
-        }
+        ReleaseSRWLockExclusive(&stateLock_);
     }
 
-    mutable SRWLOCK lock_ = SRWLOCK_INIT;
     std::wstring filePath_;
-    ULONGLONG pollIntervalMs_ = 40ull;
-    ULONGLONG lastPollTickMs_ = 0;
-    bool hasPolledOnce_ = false;
+    std::mutex timerMutex_;
+    PTP_TIMER timer_ = nullptr;
+    size_t timerUsers_ = 0;
+    SRWLOCK pollLock_ = SRWLOCK_INIT;
     bool hasFileMeta_ = false;
-    FILETIME lastWriteTime_{};
-    ULONGLONG lastFileSize_ = 0;
+    BY_HANDLE_FILE_INFORMATION lastMeta_{};
+
+    SRWLOCK stateLock_ = SRWLOCK_INIT;
     bool hasSeq_ = false;
     uint64_t lastSeq_ = 0;
+    bool pending_ = false;
+    LiveCommand pendingCommand_{};
     bool active_ = false;
     ULONGLONG expireTickMs_ = 0;
     GameInputGamepadState state_{};
@@ -728,6 +722,7 @@ bool IsScriptEventActive(const ScriptEvent& ev, ULONGLONG elapsed) noexcept {
 
 struct VirtualInputConfig {
     bool enabled = false;
+    bool virtualOnly = false;
     bool kbEnabled = false;
     bool mouseEnabled = false;
     bool mouseTrap = false;
@@ -744,18 +739,16 @@ bool EnvCharEquals(const wchar_t* name, wchar_t ch) noexcept {
 
 void LoadVirtualConfigInto(VirtualInputConfig& cfg) {
     cfg.startTick = GetTickCount64();
+    cfg.virtualOnly = EnvCharEquals(L"PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY", L'1');
 
     if (EnvCharEquals(L"PC_COMPAT_GAMEINPUT_DISABLE", L'1')) {
         cfg.xinputEnabled = false;
         return;
     }
-    if (EnvCharEquals(L"PC_COMPAT_GAMEINPUT_XINPUT", L'0')) {
-        cfg.xinputEnabled = false;
-    }
-
-    cfg.kbEnabled = !EnvCharEquals(L"PC_COMPAT_GAMEINPUT_KB", L'0');
-    cfg.enabled = cfg.kbEnabled;
-    cfg.mouseEnabled = EnvCharEquals(L"PC_COMPAT_GAMEINPUT_MOUSE", L'1');
+    cfg.xinputEnabled = !cfg.virtualOnly && !EnvCharEquals(L"PC_COMPAT_GAMEINPUT_XINPUT", L'0');
+    cfg.kbEnabled = !cfg.virtualOnly && !EnvCharEquals(L"PC_COMPAT_GAMEINPUT_KB", L'0');
+    cfg.enabled = cfg.virtualOnly || cfg.kbEnabled;
+    cfg.mouseEnabled = cfg.kbEnabled && EnvCharEquals(L"PC_COMPAT_GAMEINPUT_MOUSE", L'1');
     cfg.mouseTrap = EnvCharEquals(L"PC_COMPAT_GAMEINPUT_MOUSE_TRAP", L'1');
 
     // Script syntax (comma- or newline-separated, '#' comments supported):
@@ -783,7 +776,7 @@ void LoadVirtualConfigInto(VirtualInputConfig& cfg) {
     const std::wstring liveFileEnv = TrimWhitespace(ReadEnvWString(L"PC_COMPAT_GAMEINPUT_LIVE_FILE"));
     if (!liveFileEnv.empty()) {
         cfg.enabled = true;
-        cfg.liveController.Configure(liveFileEnv, 40ull);
+        cfg.liveController.Configure(liveFileEnv);
     }
 
     if (cfg.xinputEnabled && EnsureXInputLoaded() != nullptr) {
@@ -1108,7 +1101,9 @@ public:
         displayName_.data = kName;
         info_.displayName = &displayName_;
         info_.gamepadInfo = &gpInfo_;
+        g_liveComObjects.fetch_add(1);
     }
+    ~VirtualGamepadDevice() { g_liveComObjects.fetch_sub(1); }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -1183,9 +1178,11 @@ public:
     VirtualGamepadReading(VirtualGamepadDevice* dev, uint64_t seq, uint64_t ts, GameInputGamepadState st)
         : dev_(dev), seq_(seq), ts_(ts), state_(st) {
         if (dev_) dev_->AddRef();
+        g_liveComObjects.fetch_add(1);
     }
     ~VirtualGamepadReading() {
         if (dev_) dev_->Release();
+        g_liveComObjects.fetch_sub(1);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -1250,19 +1247,26 @@ private:
 class GameInputProxy final : public IGameInput {
 public:
     explicit GameInputProxy(IGameInput* real) : real_(real) {
-        if (GetVirtualConfig().enabled) {
+        auto& config = GetVirtualConfig();
+        isolatePhysical_ = config.virtualOnly;
+        if (config.enabled) {
             virtualDev_ = new VirtualGamepadDevice();
+            liveController_ = &config.liveController;
+            if (!liveController_->Start()) liveController_ = nullptr;
             pc_compat::Trace("[pc_compat][gameinput] virtual gamepad armed script=%zu live=%u kb=%u mouse=%u xinput=%u",
-                GetVirtualConfig().script.size(),
-                GetVirtualConfig().liveController.IsConfigured() ? 1u : 0u,
-                GetVirtualConfig().kbEnabled ? 1u : 0u,
-                GetVirtualConfig().mouseEnabled ? 1u : 0u,
-                (GetVirtualConfig().xinputEnabled && EnsureXInputLoaded() != nullptr) ? 1u : 0u);
+                config.script.size(),
+                liveController_ ? 1u : 0u,
+                config.kbEnabled ? 1u : 0u,
+                config.mouseEnabled ? 1u : 0u,
+                (config.xinputEnabled && EnsureXInputLoaded() != nullptr) ? 1u : 0u);
         }
+        g_liveComObjects.fetch_add(1);
     }
     ~GameInputProxy() {
+        if (liveController_) liveController_->Stop();
         if (virtualDev_) virtualDev_->Release();
         if (real_) real_->Release();
+        g_liveComObjects.fetch_sub(1);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -1285,7 +1289,7 @@ public:
     }
 
     uint64_t STDMETHODCALLTYPE GetCurrentTimestamp() override {
-        return real_->GetCurrentTimestamp();
+        return real_ ? real_->GetCurrentTimestamp() : NextTimestamp();
     }
 
     HRESULT STDMETHODCALLTYPE GetCurrentReading(GameInputKind kind, IGameInputDevice* dev, IGameInputReading** reading) override {
@@ -1312,7 +1316,8 @@ public:
                 return MakeReading(snap, reading);
             }
         }
-        const HRESULT hr = real_->GetCurrentReading(kind, dev, reading);
+        auto* native = NativeInput();
+        const HRESULT hr = native ? native->GetCurrentReading(kind, dev, reading) : GAMEINPUT_E_READING_NOT_FOUND;
         if (allowVirtual && IsReadingUnavailable(hr)) {
             return MakeReading(snap, reading);
         }
@@ -1339,8 +1344,10 @@ public:
         if (IsMenuPrewarmHoldingInput()) {
             return GAMEINPUT_E_READING_NOT_FOUND;
         }
+        auto* native = NativeInput();
+        if (!native) return GAMEINPUT_E_READING_NOT_FOUND;
         if (!virtualDev_ || dev || !(kind & GameInputKindGamepad))
-            return real_->GetNextReading(refReading, kind, dev, reading);
+            return native->GetNextReading(refReading, kind, dev, reading);
 
         // A native reference cannot be used to fabricate a virtual successor.
         // Compare timestamps with the real stream and return the earlier candidate.
@@ -1358,7 +1365,7 @@ public:
                 }
             }
         }
-        const HRESULT hr = real_->GetNextReading(refReading, kind, dev, reading);
+        const HRESULT hr = native->GetNextReading(refReading, kind, dev, reading);
         if (!candidate.seq || (FAILED(hr) && !IsReadingUnavailable(hr))) return hr;
         if (SUCCEEDED(hr) && *reading && (*reading)->GetTimestamp() <= candidate.ts) return hr;
         if (*reading) { (*reading)->Release(); *reading = nullptr; }
@@ -1382,7 +1389,8 @@ public:
                 return GAMEINPUT_E_READING_NOT_FOUND;
             return MakeReading(HistoryAt(static_cast<size_t>(seq - oldest - 1)), reading);
         }
-        return real_->GetPreviousReading(refReading, kind, dev, reading);
+        auto* native = NativeInput();
+        return native ? native->GetPreviousReading(refReading, kind, dev, reading) : GAMEINPUT_E_READING_NOT_FOUND;
     }
 
     HRESULT STDMETHODCALLTYPE GetTemporalReading(uint64_t ts, IGameInputDevice* dev, IGameInputReading** reading) override {
@@ -1400,35 +1408,39 @@ public:
         if (IsMenuPrewarmHoldingInput()) {
             return GAMEINPUT_E_READING_NOT_FOUND;
         }
-        return real_->GetTemporalReading(ts, dev, reading);
+        auto* native = NativeInput();
+        return native ? native->GetTemporalReading(ts, dev, reading) : GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
     }
 
     HRESULT STDMETHODCALLTYPE RegisterReadingCallback(IGameInputDevice* dev, GameInputKind kind, float thresh, void* ctx, GameInputReadingCallback cb, GameInputCallbackToken* tok) override {
-        if (virtualDev_ && dev == virtualDev_) {
+        auto* native = NativeInput();
+        if (!native || (virtualDev_ && dev == virtualDev_)) {
             if (tok) *tok = 0;
             return E_NOTIMPL;
         }
-        return real_->RegisterReadingCallback(dev, kind, thresh, ctx, cb, tok);
+        return native->RegisterReadingCallback(dev, kind, thresh, ctx, cb, tok);
     }
 
     HRESULT STDMETHODCALLTYPE RegisterDeviceCallback(
         IGameInputDevice* dev, GameInputKind kind, GameInputDeviceStatus filter,
         GameInputEnumerationKind enumKind, void* ctx, GameInputDeviceCallback cb,
         GameInputCallbackToken* tok) override {
+        auto* native = NativeInput();
+        if (!native) return RegisterVirtualDeviceCallback(dev, kind, filter, enumKind, ctx, cb, tok);
         // A virtual device is not a valid host GameInput device pointer.
         if (virtualDev_ && dev == virtualDev_) {
             if (tok) *tok = 0;
             return E_NOTIMPL;
         }
-        const HRESULT hr = real_->RegisterDeviceCallback(dev, kind, filter, enumKind, ctx, cb, tok);
+        GameInputCallbackToken token = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
+        const HRESULT hr = native->RegisterDeviceCallback(dev, kind, filter, enumKind, ctx, cb, &token);
+        if (tok) *tok = token;
         if (FAILED(hr)) return hr;
-        if (virtualDev_ && cb &&
-            (dev == nullptr || dev == virtualDev_) &&
+        if (virtualDev_ && cb && token != GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE && !dev &&
             (kind & GameInputKindGamepad) != 0 &&
             (filter & GameInputDeviceConnected) != 0 &&
             enumKind != GameInputNoEnumeration) {
-            const GameInputCallbackToken t = tok ? *tok : 0;
-            cb(t, ctx, virtualDev_, NextTimestamp(),
+            cb(token, ctx, virtualDev_, NextTimestamp(),
                static_cast<GameInputDeviceStatus>(GameInputDeviceConnected | GameInputDeviceInputEnabled),
                GameInputDeviceNoStatus);
             pc_compat::Trace("[pc_compat][gameinput] notified virtual gamepad connected");
@@ -1445,21 +1457,33 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE RegisterKeyboardLayoutCallback(IGameInputDevice* dev, void* ctx, GameInputKeyboardLayoutCallback cb, GameInputCallbackToken* tok) override {
-        if (virtualDev_ && dev == virtualDev_) {
+        auto* native = NativeInput();
+        if (!native || (virtualDev_ && dev == virtualDev_)) {
             if (tok) *tok = 0;
             return E_NOTIMPL;
         }
-        return real_->RegisterKeyboardLayoutCallback(dev, ctx, cb, tok);
+        return native->RegisterKeyboardLayoutCallback(dev, ctx, cb, tok);
     }
 
     void STDMETHODCALLTYPE StopCallback(GameInputCallbackToken tok) override {
-        real_->StopCallback(tok);
+        if (auto* native = NativeInput()) native->StopCallback(tok);
+        // The virtual controller has one initial status notification and no physical disconnects.
     }
     bool STDMETHODCALLTYPE UnregisterCallback(GameInputCallbackToken tok, uint64_t timeoutUs) override {
-        return real_->UnregisterCallback(tok, timeoutUs);
+        if (auto* native = NativeInput()) return native->UnregisterCallback(tok, timeoutUs);
+        return UnregisterVirtualDeviceCallback(tok, timeoutUs);
     }
-    HRESULT STDMETHODCALLTYPE CreateDispatcher(IGameInputDispatcher** d) override { return real_->CreateDispatcher(d); }
-    HRESULT STDMETHODCALLTYPE CreateAggregateDevice(GameInputKind k, IGameInputDevice** d) override { return real_->CreateAggregateDevice(k, d); }
+    HRESULT STDMETHODCALLTYPE CreateDispatcher(IGameInputDispatcher** d) override {
+        // The OS dispatcher supplies scheduling without exposing physical device readings.
+        if (real_) return real_->CreateDispatcher(d);
+        if (!d) return E_POINTER;
+        *d = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE CreateAggregateDevice(GameInputKind k, IGameInputDevice** d) override {
+        auto* native = NativeInput();
+        return native ? native->CreateAggregateDevice(k, d) : UnknownDevice(d);
+    }
     HRESULT STDMETHODCALLTYPE FindDeviceFromId(APP_LOCAL_DEVICE_ID const* id, IGameInputDevice** d) override {
         if (!d) return E_POINTER;
         if (virtualDev_ && id && std::memcmp(id, &virtualDev_->GetDeviceInfo()->deviceId, sizeof(*id)) == 0) {
@@ -1467,15 +1491,103 @@ public:
             virtualDev_->AddRef();
             return S_OK;
         }
-        return real_->FindDeviceFromId(id, d);
+        auto* native = NativeInput();
+        return native ? native->FindDeviceFromId(id, d) : UnknownDevice(d);
     }
-    HRESULT STDMETHODCALLTYPE FindDeviceFromObject(IUnknown* obj, IGameInputDevice** d) override { return real_->FindDeviceFromObject(obj, d); }
-    HRESULT STDMETHODCALLTYPE FindDeviceFromPlatformHandle(HANDLE h, IGameInputDevice** d) override { return real_->FindDeviceFromPlatformHandle(h, d); }
-    HRESULT STDMETHODCALLTYPE FindDeviceFromPlatformString(LPCWSTR s, IGameInputDevice** d) override { return real_->FindDeviceFromPlatformString(s, d); }
-    HRESULT STDMETHODCALLTYPE EnableOemDeviceSupport(uint16_t v, uint16_t p, uint8_t i, uint8_t c) override { return real_->EnableOemDeviceSupport(v, p, i, c); }
-    void STDMETHODCALLTYPE SetFocusPolicy(GameInputFocusPolicy policy) override { real_->SetFocusPolicy(policy); }
+    HRESULT STDMETHODCALLTYPE FindDeviceFromObject(IUnknown* obj, IGameInputDevice** d) override {
+        auto* native = NativeInput();
+        return native ? native->FindDeviceFromObject(obj, d) : UnknownDevice(d);
+    }
+    HRESULT STDMETHODCALLTYPE FindDeviceFromPlatformHandle(HANDLE h, IGameInputDevice** d) override {
+        auto* native = NativeInput();
+        return native ? native->FindDeviceFromPlatformHandle(h, d) : UnknownDevice(d);
+    }
+    HRESULT STDMETHODCALLTYPE FindDeviceFromPlatformString(LPCWSTR s, IGameInputDevice** d) override {
+        auto* native = NativeInput();
+        return native ? native->FindDeviceFromPlatformString(s, d) : UnknownDevice(d);
+    }
+    HRESULT STDMETHODCALLTYPE EnableOemDeviceSupport(uint16_t v, uint16_t p, uint8_t i, uint8_t c) override {
+        auto* native = NativeInput();
+        return native ? native->EnableOemDeviceSupport(v, p, i, c) : E_NOTIMPL;
+    }
+    void STDMETHODCALLTYPE SetFocusPolicy(GameInputFocusPolicy policy) override {
+        if (real_) real_->SetFocusPolicy(policy);
+    }
 
 private:
+    IGameInput* NativeInput() const noexcept { return isolatePhysical_ ? nullptr : real_; }
+
+    struct DeviceCallbackRegistration {
+        GameInputCallbackToken token;
+        DWORD invokingThread;
+    };
+
+    HRESULT RegisterVirtualDeviceCallback(
+        IGameInputDevice* dev, GameInputKind kind, GameInputDeviceStatus filter,
+        GameInputEnumerationKind enumeration, void* context, GameInputDeviceCallback callback,
+        GameInputCallbackToken* output) {
+        if (output) *output = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
+        if (!callback || enumeration < GameInputNoEnumeration || enumeration > GameInputBlockingEnumeration)
+            return E_INVALIDARG;
+        if (!virtualDev_ || (dev && dev != virtualDev_)) return GAMEINPUT_E_DEVICE_NOT_FOUND;
+
+        const auto status = virtualDev_->GetDeviceStatus();
+        const bool notify = enumeration != GameInputNoEnumeration &&
+            (kind & GameInputKindGamepad) != 0 && (status & filter) != 0;
+        GameInputCallbackToken token;
+        try {
+            std::lock_guard lock(deviceCallbacksMutex_);
+            token = nextDeviceCallbackToken_++;
+            deviceCallbacks_.push_back({token, notify ? GetCurrentThreadId() : 0});
+            if (output) *output = token;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        if (notify) {
+            // Match the existing shim's initial enumeration on registration.
+            // The client may drop its last proxy reference while handling it.
+            AddRef();
+            callback(token, context, virtualDev_, NextTimestamp(), status, GameInputDeviceNoStatus);
+            {
+                std::lock_guard lock(deviceCallbacksMutex_);
+                const auto it = std::find_if(deviceCallbacks_.begin(), deviceCallbacks_.end(),
+                    [token](const auto& e) { return e.token == token; });
+                if (it != deviceCallbacks_.end()) it->invokingThread = 0;
+            }
+            deviceCallbacksCv_.notify_all();
+            Release();
+        }
+        return S_OK;
+    }
+
+    bool UnregisterVirtualDeviceCallback(GameInputCallbackToken token, uint64_t timeoutUs) {
+        std::unique_lock lock(deviceCallbacksMutex_);
+        const auto lookup = [&] {
+            return std::find_if(deviceCallbacks_.begin(), deviceCallbacks_.end(),
+                [token](const auto& entry) { return entry.token == token; });
+        };
+        auto it = lookup();
+        if (it == deviceCallbacks_.end() || it->invokingThread == GetCurrentThreadId()) return false;
+        const auto ready = [&] {
+            const auto registration = lookup();
+            return registration == deviceCallbacks_.end() || registration->invokingThread == 0;
+        };
+        using namespace std::chrono;
+        const auto now = steady_clock::now();
+        const auto maxUs = duration_cast<microseconds>(steady_clock::time_point::max() - now);
+        const auto remaining = microseconds((std::min)(timeoutUs, static_cast<uint64_t>(maxUs.count())));
+        if (!deviceCallbacksCv_.wait_until(lock, now + remaining, ready)) return false;
+        it = lookup();
+        if (it == deviceCallbacks_.end()) return false;
+        deviceCallbacks_.erase(it);
+        return true;
+    }
+
+    static HRESULT UnknownDevice(IGameInputDevice** d) noexcept {
+        if (!d) return E_POINTER;
+        *d = nullptr;
+        return GAMEINPUT_E_DEVICE_NOT_FOUND;
+    }
     struct Snapshot {
         GameInputGamepadState state{};
         uint64_t seq = 0;
@@ -1593,6 +1705,12 @@ private:
     std::atomic<ULONG> ref_{1};
     IGameInput* real_ = nullptr;
     VirtualGamepadDevice* virtualDev_ = nullptr;
+    bool isolatePhysical_ = false;
+    LiveInputController* liveController_ = nullptr;
+    std::mutex deviceCallbacksMutex_;
+    std::condition_variable deviceCallbacksCv_;
+    std::vector<DeviceCallbackRegistration> deviceCallbacks_;
+    GameInputCallbackToken nextDeviceCallbackToken_ = 1;
     std::atomic<uint64_t> lastTs_{0};
     std::atomic<bool> wasVirtualActive_{false};
     std::mutex sampleMutex_;
@@ -1613,33 +1731,49 @@ private:
 extern "C" {
 
 HRESULT WINAPI GameInputCreate(IGameInput** gameInput) {
+    using namespace pc_compat_gameinput;
     if (!gameInput) return E_POINTER;
     *gameInput = nullptr;
-    if (!pc_compat_gameinput::EnsureRealLoaded()) return E_FAIL;
     IGameInput* real = nullptr;
-    const HRESULT hr = pc_compat_gameinput::g_realCreate(&real);
-    if (FAILED(hr)) return hr;
-    if (!real) return E_UNEXPECTED;
-    // Always expose the GDKX ABI, including when virtual input is disabled.
     try {
-        *gameInput = new pc_compat_gameinput::GameInputProxy(real);
+        const auto& config = GetVirtualConfig();
+        HRESULT hr = E_FAIL;
+        if (EnsureRealLoaded()) {
+            hr = g_realCreate(&real);
+            if (FAILED(hr) && real) {
+                real->Release();
+                real = nullptr;
+            }
+            if (SUCCEEDED(hr) && !real) hr = E_UNEXPECTED;
+        }
+        if (!real && !config.enabled) return hr;
+        // Always expose the GDKX ABI, including when virtual input is disabled.
+        *gameInput = new GameInputProxy(real);
         return S_OK;
     } catch (const std::bad_alloc&) {
-        real->Release();
+        if (real) real->Release();
         return E_OUTOFMEMORY;
     }
 }
 
 HRESULT WINAPI DllCanUnloadNow() {
-    return (pc_compat_gameinput::EnsureRealLoaded() && pc_compat_gameinput::g_realCanUnload)
-        ? pc_compat_gameinput::g_realCanUnload()
-        : S_FALSE;
+    using namespace pc_compat_gameinput;
+    if (g_liveComObjects.load() != 0) return S_FALSE;
+    PFN_DllCanUnloadNow realCanUnload = nullptr;
+    {
+        std::lock_guard lock(g_sysMutex);
+        realCanUnload = g_realCanUnload;
+    }
+    return realCanUnload ? realCanUnload() : S_OK;
 }
 
 HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
-    return (pc_compat_gameinput::EnsureRealLoaded() && pc_compat_gameinput::g_realGetClass)
-        ? pc_compat_gameinput::g_realGetClass(rclsid, riid, ppv)
-        : CLASS_E_CLASSNOTAVAILABLE;
+    using namespace pc_compat_gameinput;
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (EnvCharEquals(L"PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY", L'1')) return CLASS_E_CLASSNOTAVAILABLE;
+    return (EnsureRealLoaded() && g_realGetClass)
+        ? g_realGetClass(rclsid, riid, ppv) : CLASS_E_CLASSNOTAVAILABLE;
 }
 
 } // extern "C"

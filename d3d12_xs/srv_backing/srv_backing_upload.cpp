@@ -70,7 +70,8 @@ struct CbvUploadSlab {
         placementReq.cpuWriteFrequent = true;
         placementReq.isLongLivedPool = true;
         placementReq.uploadPathOnly = true;
-        const auto placement = EvaluateScarlettResourcePlacement(device, placementReq);
+        const auto placement = EvaluateScarlettResourcePlacement(
+            device, placementReq, ScarlettInPlaceHeapMode::Disabled, budget.get());
         HRESULT hr = E_FAIL;
         if (placement.strategy == ScarlettBackingStrategy::DiscreteGpuUploadBar) {
             hr = create(D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON);

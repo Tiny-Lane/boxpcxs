@@ -2,6 +2,7 @@
 
 #include "uma_upload_layout.h"
 #include "uma_subresource_transfer.h"
+#include "../../common/rdna2/transfer.h"
 
 #include <algorithm>
 #include <bit>
@@ -17,39 +18,8 @@ namespace uma_upload_detail {
 // Packed staging is an explicit representation, never inferred from buffer length.
 enum class SubresourceSource { Physical, Packed };
 
-// Out-of-line fallback only when a caller synthesizes a custom Pattern outside
-// the standard precomputed RDNA2 tables; keeps TransferSubresource's stack frame
-// tiny on the SEH-guarded linear path.
-template <bool Into>
-inline __declspec(noinline) bool TransferTiled2DCustomPattern(
-    const rdna2::Pattern& pat, UINT bpeShift, const rdna2::Tiled2DTransferDesc& td,
-    rdna2::TiledBytePtr<Into> tiled, rdna2::LinearBytePtr<Into> linear, bool expand) noexcept
-{
-    const rdna2::FastPattern2D built = rdna2::buildFastPattern2D(pat, bpeShift);
-    if constexpr (!Into) {
-        if (expand) return rdna2::transferTiled2DSubresource<false, true>(built, td, tiled, linear);
-    } else {
-        static_cast<void>(expand);
-    }
-    return rdna2::transferTiled2DSubresource<Into, false>(built, td, tiled, linear);
-}
-
-template <bool Into>
-inline __declspec(noinline) bool TransferTiled3DCustomPattern(
-    const rdna2::Pattern3D& pat, UINT bpeShift, const rdna2::Tiled3DTransferDesc& td,
-    rdna2::TiledBytePtr<Into> tiled, rdna2::LinearBytePtr<Into> linear, bool expand) noexcept
-{
-    const rdna2::FastPattern3D built = rdna2::buildFastPattern3D(pat, bpeShift);
-    if constexpr (!Into) {
-        if (expand) return rdna2::transferTiled3DSubresource<false, true>(built, td, tiled, linear);
-    } else {
-        static_cast<void>(expand);
-    }
-    return rdna2::transferTiled3DSubresource<Into, false>(built, td, tiled, linear);
-}
-
 // The storage walker is direction independent and backed by the shared RDNA2
-// CPU transfer core in common/rdna2_layout_core.h (zero heap allocations).
+// CPU transfer core (zero heap allocations).
 // Into=true writes only active elements into an existing tiled allocation,
 // preserving padding and neighbours.
 template<bool Into>
@@ -126,6 +96,7 @@ inline bool TransferSubresource(const ScarlettTextureLayout& layout,
         td.srcElemBytes = srcElemBytes;
         td.linearElemBytes = dstElemBytes;
         td.tiledSlabStrideBytes = storage.strideBytes;
+        td.tiledSlabLimitBytes = storage.segmentBytes;
         td.tiledCapacityBytes = umaSubBytes;
         td.linearRowPitchBytes = dstRowPitch;
         td.linearSlicePitchBytes = dstSlicePitch;
@@ -177,8 +148,6 @@ inline bool TransferSubresource(const ScarlettTextureLayout& layout,
     if (!rdna2::isValidElementBytes(srcElemBytes)) {
         return false;
     }
-    const UINT bpeShift = static_cast<UINT>(std::countr_zero(srcElemBytes));
-
     // Swizzled thick 3D RDNA2 path (including 3D mip-tails and depth-slab grouping).
     if (layout.pattern3d) {
         rdna2::Tiled3DTransferDesc td{};
@@ -206,7 +175,7 @@ inline bool TransferSubresource(const ScarlettTextureLayout& layout,
             }
             return rdna2::transferTiled3DSubresource<Into, false>(*fast3d, td, umaSubData, dstSubBase);
         }
-        return TransferTiled3DCustomPattern<Into>(*layout.pattern3d, bpeShift, td, umaSubData, dstSubBase, expandB4G4R4A4);
+        return false;
     }
 
     // Swizzled 2D / 1D / thin 3D RDNA2 path (including 2D mip-tail with exact tailX/tailY).
@@ -241,7 +210,7 @@ inline bool TransferSubresource(const ScarlettTextureLayout& layout,
         }
         return rdna2::transferTiled2DSubresource<Into, false>(*fast2d, td, umaSubData, dstSubBase);
     }
-    return TransferTiled2DCustomPattern<Into>(*layout.pattern2d, bpeShift, td, umaSubData, dstSubBase, expandB4G4R4A4);
+    return false;
 }
 
 inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout, UINT level,

@@ -7,7 +7,6 @@
 #include "uma_upload/uma_upload_uploader.h"
 #include "uma_upload/uma_upload_recorder.h"
 #include "memory/scarlett_physical_budget.h"
-#include "../xg_xs/rdna2_tiling.h"
 #include "srv_backing/dead_va_sweep_cursor.h"
 #include "srv_backing/kept_trim_policy.h"
 #include "srv_backing/srv_backing_formats.h"

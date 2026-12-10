@@ -6,6 +6,8 @@
 
 #include "../../common/pc_compat_config.h"
 #include "../../common/pc_compat_hash.h"
+#include "../memory/scarlett_mapped_identity.h"
+#include "../memory/scarlett_memory_domains.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "srv_backing_layout.h"
 #include "../uma_upload/uma_upload_detile.h"
@@ -51,6 +53,71 @@ struct XcrdapiNotifyStats {
     bool connected = false;
 };
 
+// Visit additional address spans for one write. Both texture and buffer dirty
+// tracking consume this observation so neither re-queries XMem for the same alias.
+template<class Visitor>
+bool VisitXcrdapiWriteAliases(uint64_t va, uint64_t bytes, Visitor visit) noexcept
+{
+    if (bytes == 0ull || bytes > UINT64_MAX - va) return false;
+    constexpr uint64_t kFastPage = 64ull * 1024ull;
+    constexpr uint64_t kSlowPage = 4ull * 1024ull;
+    const auto streamingCanonicalSpan = [](uint64_t start, uint64_t end) noexcept -> uint64_t {
+        uint64_t firstA = 0, firstB = 0, lastA = 0, lastB = 0;
+        const uint64_t startPage = start & ~(kFastPage - 1ull);
+        const uint64_t endPage = (end - 1ull) & ~(kFastPage - 1ull);
+        if (!ResolveStreamingPoolPeerPages(start, firstA, firstB) || firstA < 0x10000ull ||
+            !ResolveStreamingPoolPeerPages(end - 1ull, lastA, lastB) || lastA < firstA) {
+            return 0ull;
+        }
+        if (firstA == startPage && lastA == endPage) return start;
+        if (firstB != startPage || lastB != endPage || lastA - firstA != lastB - firstB) return 0ull;
+        return firstA + (start - firstB);
+    };
+    const uint64_t end = va + bytes;
+    const bool maybeStreaming = IsAddressInStreamingPagePool(va, bytes);
+    const uint64_t canonical = maybeStreaming ? streamingCanonicalSpan(va, end) : 0ull;
+    if (canonical && canonical != va) visit(canonical, bytes);
+
+    UINT64 cpu = va;
+    const DWORD state = mapped_identity::QueryUmaRange(va, static_cast<SIZE_T>(bytes), &cpu);
+    if (state == MEM_COMMIT && cpu != va && cpu != canonical) {
+        visit(cpu, bytes);
+    }
+    if (state != MEM_RESERVE && (!maybeStreaming || canonical)) return true;
+    // A range that crosses a pool boundary or contains mixed mappings needs
+    // smaller observations. Very large writes invalidate consumers conservatively.
+    if (bytes > 256ull * 1024ull * 1024ull) return false;
+
+    for (uint64_t start = va; start < end;) {
+        const uint64_t count = (std::min)(end - start, kFastPage - start % kFastPage);
+        const uint64_t chunkEnd = start + count;
+        const uint64_t canon = canonical ? canonical + (start - va)
+            : (maybeStreaming ? streamingCanonicalSpan(start, chunkEnd) : 0ull);
+        if (!canonical && canon && canon != start) visit(canon, count);
+        if (state == MEM_RESERVE) {
+            const auto emit = [&](uint64_t base, uint64_t size, uint64_t peer) noexcept {
+                if (peer != base && (!canon || peer != canon + (base - start))) visit(peer, size);
+            };
+            UINT64 peer = start;
+            const DWORD part = mapped_identity::QueryUmaRange(start, static_cast<SIZE_T>(count), &peer);
+            if (part == MEM_COMMIT) {
+                emit(start, count, peer);
+            } else if (part == MEM_RESERVE && count > kSlowPage - start % kSlowPage) {
+                for (uint64_t sub = start; sub < chunkEnd;) {
+                    const uint64_t size = (std::min)(chunkEnd - sub, kSlowPage - sub % kSlowPage);
+                    UINT64 subPeer = sub;
+                    if (mapped_identity::QueryUmaRange(sub, static_cast<SIZE_T>(size), &subPeer) == MEM_COMMIT) {
+                        emit(sub, size, subPeer);
+                    }
+                    sub += size;
+                }
+            }
+        }
+        start = chunkEnd;
+    }
+    return true;
+}
+
 class XcrdapiDirtyRangeTracker final {
 public:
     static constexpr size_t kPageTableSize = 16384u;
@@ -90,15 +157,15 @@ public:
     {
         const auto prevRange = extraRangeListener_.load(std::memory_order_acquire);
         const bool hadRange = prevRange != nullptr;
-        if (onRange && prevRange != onRange) {
-            extraRangeListener_.store(onRange, std::memory_order_release);
-        }
         if (onInvalidate && extraInvalidateListener_.load(std::memory_order_relaxed) != onInvalidate) {
             extraInvalidateListener_.store(onInvalidate, std::memory_order_release);
         }
+        if (onRange && prevRange != onRange) {
+            extraRangeListener_.store(onRange, std::memory_order_release);
+        }
         // If XCRDAPI writes were already recorded before this listener registered,
         // conservatively invalidate the secondary tracker once so early writes are not missed.
-        if (!hadRange && onInvalidate && globalEpoch_.load(std::memory_order_acquire) > 0ull) {
+        if (!hadRange && onInvalidate && nextEpoch_.load(std::memory_order_acquire) > 0ull) {
             onInvalidate();
         }
     }
@@ -108,7 +175,7 @@ public:
     uint32_t DrainThrottled(bool force = false) noexcept
     {
         EnsureConnected();
-        if (callbackConnected_.load(std::memory_order_acquire) && !force) {
+        if (callbackConnected_.load(std::memory_order_acquire)) {
             return 0u;
         }
         PfnXcrdapiDrainCompletedWriteRanges fn = drainFn_.load(std::memory_order_acquire);
@@ -142,22 +209,25 @@ private:
     void RecordCompletedRange(uint64_t va, uint64_t sz) noexcept
     {
         const uint64_t epoch = nextEpoch_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-        MarkRangeWithAlias(va, sz, epoch);
+        MarkRangeWithAlias(va, sz, epoch, extraRangeListener_.load(std::memory_order_acquire),
+            extraInvalidateListener_.load(std::memory_order_acquire));
         AtomicMaxRelease(globalEpoch_, epoch);
         drainedRanges_.fetch_add(1ull, std::memory_order_relaxed);
         drainedBytes_.fetch_add(sz, std::memory_order_relaxed);
-        if (const auto listener = extraRangeListener_.load(std::memory_order_acquire)) {
-            listener(va, sz);
-        }
     }
 
-    void MarkRangeWithAlias(uint64_t va, uint64_t sz, uint64_t epoch) noexcept
+    void MarkRangeWithAlias(uint64_t va, uint64_t sz, uint64_t epoch,
+                            XcrdapiExtraRangeListenerFn onRange,
+                            XcrdapiExtraInvalidateListenerFn onInvalidate) noexcept
     {
-        const uint64_t aliasedVa = TranslateScarlettUmaAlias(va);
-        const uint64_t canonicalVa = (aliasedVa != 0ull) ? aliasedVa : va;
-        MarkRangePages(va, sz, epoch);
-        if (canonicalVa != va) {
-            MarkRangePages(canonicalVa, sz, epoch);
+        const auto apply = [&](uint64_t address, uint64_t size) noexcept {
+            MarkRangePages(address, size, epoch);
+            if (onRange) onRange(address, size);
+        };
+        apply(va, sz);
+        if (!VisitXcrdapiWriteAliases(va, sz, apply)) {
+            AtomicMaxRelease(bulkResetEpoch_, epoch);
+            if (onInvalidate) onInvalidate();
         }
     }
 
@@ -206,10 +276,7 @@ private:
                     continue;
                 }
                 batchBytes += sz;
-                MarkRangeWithAlias(va, sz, epoch);
-                if (rangeListener) {
-                    rangeListener(va, sz);
-                }
+                MarkRangeWithAlias(va, sz, epoch, rangeListener, invListener);
             }
             AtomicMaxRelease(globalEpoch_, epoch);
             drainedRanges_.fetch_add(n, std::memory_order_relaxed);
@@ -336,16 +403,11 @@ private:
                 ::GetProcAddress(hMod, "XcrdapiRegisterWriteNotifyCallback"));
             const auto drainFn = reinterpret_cast<PfnXcrdapiDrainCompletedWriteRanges>(
                 ::GetProcAddress(hMod, "XcrdapiDrainCompletedWriteRanges"));
-            if (drainFn != nullptr) {
-                drainFn_.store(drainFn, std::memory_order_release);
-            }
             if (regFn != nullptr && regFn(&OnPushWriteNotify, nullptr) != FALSE) {
-                if (drainFn != nullptr) {
-                    DrainFromRing(drainFn, true);
-                }
                 callbackConnected_.store(true, std::memory_order_release);
             } else if (drainFn != nullptr) {
                 DrainFromRing(drainFn, true);
+                drainFn_.store(drainFn, std::memory_order_release);
             } else {
                 checkedModule_.store(hMod, std::memory_order_release);
             }

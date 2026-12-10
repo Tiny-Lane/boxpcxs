@@ -189,6 +189,11 @@ void EnsureTitleHooksLoadedOutsideDllMain() noexcept {
     if (g_titleHooksInitialized.load(std::memory_order_acquire)) {
         return;
     }
+    // An optional provider may call XMem from its installation callback.
+    // Keep recursive calls on that thread out of initialization while other
+    // threads still wait for the complete publication.
+    thread_local bool installingOnThisThread = false;
+    if (installingOnThisThread) return;
     std::lock_guard<std::mutex> lock(g_titleHooksInitMutex);
     if (g_titleHooksInitialized.load(std::memory_order_relaxed)) {
         return;
@@ -201,10 +206,9 @@ void EnsureTitleHooksLoadedOutsideDllMain() noexcept {
         SetLastError(savedError);
         return;
     }
+    installingOnThisThread = true;
     pc_compat::system_profile::Install();
     pc_compat::cpu_isa::RefreshTitleImageRange(mainExe);
-    g_titleHooksInitialized.store(true, std::memory_order_release);
-
     const BoxPcXsTitleHooksV1* hooks = BoxPcXsLoadTitleHooksFromEnv();
     if (hooks) {
         if (hooks->installCpuIsaPatches) {
@@ -234,9 +238,13 @@ void EnsureTitleHooksLoadedOutsideDllMain() noexcept {
                 &HostRecordAuditEvent,
                 &HostTraceLine,
             };
-            hooks->installXMemProbes(mainExe, &xmemHost);
+            if (pc_compat::PinModuleContainingAddress(&xmemHost)) {
+                hooks->installXMemProbes(mainExe, &xmemHost);
+            }
         }
-        if (hooks->ffx) {
+        // Hosted mode registers FFX independently so a title without XMem imports
+        // still installs its startup hooks before TLS and entry execute.
+        if (!pc_compat::runtime_context::HostQuery() && hooks->ffx) {
             if (HMODULE ffxMod = GetModuleHandleW(L"amd_fidelityfx_loader_xbox.dll")) {
                 auto regFn = reinterpret_cast<PfnPcCompatFfxRegisterTitleHooks>(
                     GetProcAddress(ffxMod, "PcCompatFfxRegisterTitleHooks"));
@@ -246,6 +254,8 @@ void EnsureTitleHooksLoadedOutsideDllMain() noexcept {
             }
         }
     }
+    g_titleHooksInitialized.store(true, std::memory_order_release);
+    installingOnThisThread = false;
     SetLastError(savedError);
 }
 
@@ -595,8 +605,26 @@ BOOL WINAPI XMemIsToolsMemAvailable(VOID) {
     return FALSE;
 }
 
+void WINAPI BoxPcXsInitializeXMemTitleV1() noexcept {
+    EnsureTitleHooksLoadedOutsideDllMain();
+}
+
 BOOL WINAPI XMemCompatHasSystemProfileHooks() noexcept {
+    // Preserve the named/ordinal ABI for older xgameruntime builds. Current
+    // installers claim process ownership without consulting each other.
     return pc_compat::system_profile::Installed() ? TRUE : FALSE;
+}
+
+BOOL WINAPI BoxPcXsWriteTitleCodeV1(const BoxPcXsTitleCodePatchV1* patches, SIZE_T count) noexcept {
+    const auto title = pc_compat::runtime_context::TitleImageRange();
+    if (!patches || count == 0 || count > 16) return FALSE;
+    for (SIZE_T i = 0; i < count; ++i) {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(patches[i].target);
+        if (!title.Contains(address) || patches[i].length > title.size - (address - title.base)) {
+            return FALSE;
+        }
+    }
+    return pc_compat::cpu_isa::WriteVerifiedCodePatches(patches, count);
 }
 
 } // extern "C"
@@ -604,7 +632,9 @@ BOOL WINAPI XMemCompatHasSystemProfileHooks() noexcept {
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReasonForCall, LPVOID lpReserved) {
     if (ulReasonForCall == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
-        pc_compat::system_profile::Install();
+        if (!pc_compat::runtime_context::HostQuery()) {
+            pc_compat::system_profile::Install();
+        }
         InitXMemDiagFlags();
         pc_compat::cpu_isa::Initialize();
         InstallTransientSplitVeh();
@@ -612,7 +642,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReasonForCall, LPVOID lpReserved)
         RemoveTransientSplitVeh();
         pc_compat::cpu_isa::Shutdown();
         if (lpReserved == nullptr) {
-            pc_compat::system_profile::Remove();
             ShutdownAndDestroyState();
         }
     }

@@ -132,7 +132,6 @@ public:
         void* onSkipPrewarmUserData = nullptr) noexcept;
 
     [[nodiscard]] bool IsPanelOpen() const noexcept;
-    [[nodiscard]] RuntimeConfig GetCurrentConfig() const noexcept;
 
     // Renders compact telemetry overlay and/or F1 control panel onto rtv.
     // When the F1 panel is closed AND overlayEnabled is false, returns S_OK immediately
@@ -164,6 +163,7 @@ private:
     void DetachWindowHook() noexcept;
     void PollHotkeysLocked() noexcept;
     void PollFallbackInputLocked(UINT width, UINT height) noexcept;
+    [[nodiscard]] UpscalerMode GetDisplayedUpscalerModeLocked() const noexcept;
     void RefreshLiveStatusLocked(bool force) noexcept;
     void RefreshProcessMemoryLocked() noexcept;
     void PushFrameTimingSampleLocked(double frameMs) noexcept;

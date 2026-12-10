@@ -210,7 +210,7 @@ void TestLiveInputController(const std::wstring& tempDir) {
     DeleteFileW(livePath.c_str());
 
     LiveInputController ctrl;
-    ctrl.Configure(livePath, 40ull);
+    ctrl.Configure(livePath);
     EXPECT_TRUE(ctrl.IsConfigured());
 
     GameInputGamepadState st{};
@@ -228,11 +228,11 @@ void TestLiveInputController(const std::wstring& tempDir) {
     // Write SEQ 1 HOLD 300 A
     EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 1\nHOLD 300 A\n", &syntheticFt));
 
-    // Poll before 40ms cadence -> still throttled
+    // Sampling never polls the file, even when a pending command is on disk.
     ctrl.Sample(1020, st, seq, active);
     EXPECT_TRUE(!active);
 
-    // Poll at >= 40ms cadence -> picks up SEQ 1
+    ctrl.PollForTest();
     ctrl.Sample(1050, st, seq, active);
     EXPECT_TRUE(active);
     EXPECT_EQ(seq, 1ull);
@@ -246,11 +246,13 @@ void TestLiveInputController(const std::wstring& tempDir) {
     EXPECT_EQ(st.buttons, GameInputGamepadNone);
 
     // Re-poll unchanged file -> must NOT re-trigger
+    ctrl.PollForTest();
     ctrl.Sample(1450, st, seq, active);
     EXPECT_TRUE(!active);
 
     // Identical button A with monotonic SEQ 2 -> MUST re-trigger cleanly!
     EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 2\nHOLD 250 A\n", &syntheticFt));
+    ctrl.PollForTest();
     ctrl.Sample(1500, st, seq, active);
     EXPECT_TRUE(active);
     EXPECT_EQ(seq, 2ull);
@@ -262,11 +264,13 @@ void TestLiveInputController(const std::wstring& tempDir) {
 
     // Stale SEQ 2 rewritten with new timestamp -> MUST be ignored!
     EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 2\nHOLD 250 A\n", &syntheticFt));
+    ctrl.PollForTest();
     ctrl.Sample(1900, st, seq, active);
     EXPECT_TRUE(!active);
 
     // Combo command SEQ 3
     EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 3\nHOLD 5000 LUP+A+RX=0.6\n", &syntheticFt));
+    ctrl.PollForTest();
     ctrl.Sample(2000, st, seq, active);
     EXPECT_TRUE(active);
     EXPECT_EQ(seq, 3ull);
@@ -276,12 +280,27 @@ void TestLiveInputController(const std::wstring& tempDir) {
 
     // CLEAR immediately releases live override
     EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 4\nCLEAR\n", &syntheticFt));
+    ctrl.PollForTest();
     ctrl.Sample(2050, st, seq, active);
     EXPECT_TRUE(!active);
     EXPECT_EQ(seq, 4ull);
     EXPECT_EQ(st.buttons, GameInputGamepadNone);
     EXPECT_NEAR(st.leftThumbstickY, 0.0f);
     EXPECT_NEAR(st.rightThumbstickX, 0.0f);
+
+    // Repair a malformed pulse in place with the same file size and write time.
+    EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 5\nHOLD 1000 ?\n", &syntheticFt));
+    ctrl.PollForTest();
+    ctrl.Sample(2100, st, seq, active);
+    EXPECT_TRUE(!active);
+    EXPECT_EQ(seq, 4ull);
+    syntheticFt -= 10000000ull;
+    EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 5\nHOLD 1000 B\n", &syntheticFt));
+    ctrl.PollForTest();
+    ctrl.Sample(2150, st, seq, active);
+    EXPECT_TRUE(active);
+    EXPECT_EQ(seq, 5ull);
+    EXPECT_EQ(st.buttons, GameInputGamepadB);
 
     // Concurrent reader stress test with SRWLOCK
     std::atomic<bool> stop{false};
@@ -298,7 +317,7 @@ void TestLiveInputController(const std::wstring& tempDir) {
             }
         });
     }
-    for (uint64_t s = 5; s <= 15; ++s) {
+    for (uint64_t s = 6; s <= 15; ++s) {
         char buf[64]{};
         if ((s & 1u) == 1u) {
             std::snprintf(buf, sizeof(buf), "SEQ %llu\nHOLD 1000 RT+LLEFT\n", static_cast<unsigned long long>(s));
@@ -306,10 +325,28 @@ void TestLiveInputController(const std::wstring& tempDir) {
             std::snprintf(buf, sizeof(buf), "SEQ %llu\nCLEAR\n", static_cast<unsigned long long>(s));
         }
         WriteBytesFile(livePath, buf, &syntheticFt);
+        ctrl.PollForTest();
         Sleep(2);
     }
     stop.store(true, std::memory_order_relaxed);
     for (auto& t : readers) t.join();
+
+    // A real worker should pick up input that arrives after it starts. Wait for
+    // the sequence rather than making assumptions about thread scheduling.
+    if (ctrl.Start()) {
+        EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 16\nHOLD 100 B\n", &syntheticFt));
+        const ULONGLONG deadline = GetTickCount64() + 2000;
+        do {
+            Sleep(5);
+            ctrl.Sample(6000, st, seq, active);
+        } while (seq != 16 && GetTickCount64() < deadline);
+        EXPECT_EQ(seq, 16ull);
+        EXPECT_TRUE(active);
+        EXPECT_EQ(st.buttons, GameInputGamepadB);
+        ctrl.Stop();
+    } else {
+        EXPECT_TRUE(false);
+    }
 
     DeleteFileW(livePath.c_str());
 }

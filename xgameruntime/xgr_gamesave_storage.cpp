@@ -1,5 +1,5 @@
 #include "xgr_gamesave_internal.h"
-#include "../common/win32_file_path.h"
+#include "xgr_title_storage.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -68,25 +68,6 @@ int HexNibble(char ch) noexcept
         return ch - 'a' + 10;
     }
     return -1;
-}
-
-std::filesystem::path ResolveGameSaveRootDir()
-{
-    const DWORD needed = GetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", nullptr, 0);
-    if (needed > 1) {
-        std::wstring buf(static_cast<std::size_t>(needed), L'\0');
-        const DWORD got = GetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", buf.data(), needed);
-        if (got > 0 && got < needed) {
-            buf.resize(static_cast<std::size_t>(got));
-            return std::filesystem::path(buf);
-        }
-    }
-    wchar_t tmp[MAX_PATH]{};
-    const DWORD len = GetTempPathW(static_cast<DWORD>(sizeof(tmp) / sizeof(tmp[0])), tmp);
-    if (len > 0 && len < (sizeof(tmp) / sizeof(tmp[0])) - 24) {
-        return std::filesystem::path(tmp) / L"pc_compat_gamesave";
-    }
-    return std::filesystem::path(L"C:\\Temp\\pc_compat_gamesave");
 }
 
 std::int64_t FileTimeToUnixSeconds(FILETIME ft) noexcept
@@ -294,13 +275,19 @@ HRESULT ComputeContainerSize(const std::filesystem::path& committedDir, std::uin
     return FsError(ec);
 }
 
-HRESULT ComputeDirectorySize(const std::filesystem::path& rootDir, std::uint64_t& total)
+HRESULT ComputeDirectorySize(const std::filesystem::path& rootDir, std::uint64_t& total,
+                             const std::wstring& omitContainer = {})
 {
     total = 0;
     std::error_code ec;
     for (auto it = std::filesystem::directory_iterator(rootDir, ec);
          !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-        if (IsInternalGameSaveEntry(it->path().filename().wstring())) continue;
+        const auto name = it->path().filename().wstring();
+        if (IsInternalGameSaveEntry(name)) continue;
+        if (!omitContainer.empty() &&
+            CompareStringOrdinal(name.c_str(), -1, omitContainer.c_str(), -1, TRUE) == CSTR_EQUAL) {
+            continue;
+        }
         if (!it->is_directory(ec)) {
             if (ec) break;
             continue;
@@ -725,27 +712,28 @@ HRESULT ReadBlobsFromContainerDir(const std::filesystem::path& containerDir,
     return S_OK;
 }
 
-HRESULT CommitUpdateToDisk(GameSaveUpdateHandleObj* upd)
+HRESULT CommitUpdateToDisk(const GameSaveUpdateHandleObj* upd)
 {
-    if (upd->submitted) return kHrGameSaveHandleExpired;
-    // The caller holds GameSaveState::mutex; the provider lock additionally
-    // serializes quota accounting, publication and reclamation across processes.
+    // The update reservation pins its inputs. The disk lock serializes quota,
+    // publication and reclamation within this provider only.
     GameSaveDiskLock diskLock(upd->containerDir.parent_path());
     if (FAILED(diskLock.Status())) return diskLock.Status();
     std::filesystem::path oldDir;
     HRESULT hr = ResolveCommittedContainer(upd->containerDir, oldDir);
     if (FAILED(hr)) return hr;
 
-    std::uint64_t providerUsed = 0;
-    hr = ComputeDirectorySize(upd->containerDir.parent_path(), providerUsed);
-    if (FAILED(hr)) return hr;
-    std::uint64_t containerUsed = 0;
-    hr = ComputeContainerSize(oldDir, containerUsed);
+    std::uint64_t otherContainersUsed = 0;
+    hr = ComputeDirectorySize(upd->containerDir.parent_path(), otherContainersUsed,
+                              upd->containerDir.filename().wstring());
     if (FAILED(hr)) return hr;
 
     // Compute the final logical size using replacement/delete semantics,
     // including the case-insensitive physical filenames on Windows.
-    std::unordered_map<std::wstring, std::uint64_t> sizes;
+    struct BlobFootprint {
+        std::uint64_t bytes;
+        std::wstring unchangedFilename;
+    };
+    std::unordered_map<std::wstring, BlobFootprint> sizes;
     std::error_code ec;
     auto physicalKey = [](std::wstring name) {
         for (auto& ch : name) if (ch >= L'A' && ch <= L'Z') ch += L'a' - L'A';
@@ -761,7 +749,8 @@ HRESULT CommitUpdateToDisk(GameSaveUpdateHandleObj* upd)
         }
         const auto bytes = it->file_size(ec);
         if (ec) break;
-        sizes.insert_or_assign(physicalKey(name), bytes);
+        const auto inserted = sizes.emplace(physicalKey(name), BlobFootprint{bytes, name}).second;
+        if (!inserted) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
     if (ec) return FsError(ec);
     for (const auto& blobName : upd->opOrder) {
@@ -770,17 +759,16 @@ HRESULT CommitUpdateToDisk(GameSaveUpdateHandleObj* upd)
         if (op.isDelete) sizes.erase(key);
         else {
             if (op.data.size() > kGameSaveMaxBlobBytes) return kHrGameSaveUpdateTooBig;
-            sizes.insert_or_assign(key, op.data.size());
+            sizes.insert_or_assign(key, BlobFootprint{op.data.size(), {}});
         }
     }
     std::uint64_t finalSize = 0;
     for (const auto& entry : sizes) {
-        if (entry.second > static_cast<std::uint64_t>(kFakeGameSaveQuotaBytes) - finalSize)
+        if (entry.second.bytes > static_cast<std::uint64_t>(kFakeGameSaveQuotaBytes) - finalSize)
             return kHrGameSaveQuotaExceeded;
-        finalSize += entry.second;
+        finalSize += entry.second.bytes;
     }
-    if (providerUsed < containerUsed) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    if (providerUsed - containerUsed > static_cast<std::uint64_t>(kFakeGameSaveQuotaBytes) - finalSize)
+    if (otherContainersUsed > static_cast<std::uint64_t>(kFakeGameSaveQuotaBytes) - finalSize)
         return kHrGameSaveQuotaExceeded;
 
     // Create a private immutable generation. Only publishing __gs_current
@@ -799,23 +787,22 @@ HRESULT CommitUpdateToDisk(GameSaveUpdateHandleObj* upd)
         }
     } guard{stage};
 
-    // Clone existing blobs, then apply the entire write/delete set in staging.
-    // Copy via checked writes so all data is flushed before the manifest moves.
-    for (auto it = std::filesystem::directory_iterator(oldDir, ec);
-         !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-        const auto name = it->path().filename().wstring();
-        if (IsInternalGameSaveEntry(name)) continue;
-        if (!it->is_regular_file(ec)) {
-            if (ec) break;
+    // Unchanged generations are immutable, so NTFS can share those bytes.
+    // Filesystems without hard links still use checked copies.
+    for (const auto& entry : sizes) {
+        const auto& name = entry.second.unchangedFilename;
+        if (name.empty()) continue;
+        const auto source = oldDir / name;
+        const auto destination = stage / name;
+        if (CreateHardLinkW(destination.c_str(), source.c_str(), nullptr)) {
             continue;
         }
         std::vector<std::uint8_t> bytes;
-        hr = ReadWholeFile(it->path(), bytes);
+        hr = ReadWholeFile(source, bytes);
         if (FAILED(hr)) return hr;
-        hr = WriteFileAtomically(stage / name, bytes.data(), bytes.size());
+        hr = WriteFileAtomically(destination, bytes.data(), bytes.size());
         if (FAILED(hr)) return hr;
     }
-    if (ec) return FsError(ec);
     for (const auto& blobName : upd->opOrder) {
         const auto& op = upd->pendingOps.at(blobName);
         const auto target = stage / EncodeFsName(blobName);
@@ -847,10 +834,6 @@ HRESULT CommitUpdateToDisk(GameSaveUpdateHandleObj* upd)
     if (FAILED(hr)) return hr;
 
     guard.published = true;
-    upd->submitted = true;
-    upd->pendingOps.clear();
-    upd->opOrder.clear();
-    upd->pendingBytes = 0;
     ReclaimGenerations(upd->containerDir, stage);
     return S_OK;
 }
@@ -890,12 +873,14 @@ HRESULT CreateProviderHandle(std::uint64_t userId, const char* scid, std::filesy
     for (auto& ch : configuration) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
     std::error_code ec;
     // Staged files and the generation manifest share the provider's extended path.
-    const auto base = pc_compat::ExtendedWin32FilePath(ResolveGameSaveRootDir(), ec);
+    std::filesystem::path configuredBase;
+    hr = ResolveTitleStorage(L"PC_COMPAT_GAMESAVE_DIR", L"gamesave", L"pc_compat_gamesave",
+                             configuredBase);
+    if (FAILED(hr)) return hr;
+    const auto base = pc_compat::ExtendedWin32FilePath(std::move(configuredBase), ec);
     if (ec) return FsError(ec);
     outRoot = base / L"__gs_namespaces" / std::to_wstring(userId) /
         EncodeFsName(configuration);
-    auto& state = GetGameSaveState();
-    std::lock_guard<std::mutex> lock(state.mutex);
     std::filesystem::create_directories(outRoot, ec);
     if (ec) return FsError(ec);
     GameSaveDiskLock diskLock(outRoot);
@@ -926,6 +911,8 @@ HRESULT CreateProviderHandle(std::uint64_t userId, const char* scid, std::filesy
     auto obj = std::make_shared<GameSaveProviderHandleObj>();
     obj->rootDir = outRoot;
     obj->scid = std::move(configuration);
+    auto& state = GetGameSaveState();
+    std::lock_guard<std::mutex> lock(state.mutex);
     const auto handle = state.AllocateHandle();
     state.providers.emplace(handle, std::move(obj));
     *outProvider = handle;

@@ -1,5 +1,8 @@
 #pragma once
 
+// Standalone FIPS 180-4 SHA-256 for shader caches and title byte verification.
+// The implementation allocates no dynamic storage and imports no Windows DLLs.
+
 #include <array>
 #include <cstddef>
 #include <cstdint>

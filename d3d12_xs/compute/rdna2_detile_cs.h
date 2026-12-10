@@ -25,8 +25,8 @@ namespace uma_upload { struct ConsumerResourceWaitFilter; }
 // GPU RDNA2 detiler: verified additive S/D and measured GF(2) X/T modes,
 // including 2D arrays/cubemaps, thin/thick 3D textures, mip-tails,
 // 1/2/4/8/16-byte elements, and B4G4R4A4->RGBA8 expansion.
-// Dynamically loads System32 d3dcompiler_47.dll and d3d12.dll (zero static link
-// dependency on d3dcompiler.lib or d3d12.lib).
+// Both shader profiles are compiled by the build. Only root signature
+// serialization uses the dynamically loaded system d3d12.dll.
 class Rdna2DetileCs final {
 public:
     static constexpr UINT64 kDefaultMinGpuDetileBytes = 2ull * 1024ull;
@@ -106,16 +106,13 @@ private:
 
     HRESULT AcquireUploadBuffer(UINT64 bytes, pool_core::PooledBufferRecycler::AcquiredBuffer& out) noexcept;
     HRESULT AcquireUavBuffer(UINT64 bytes, pool_core::PooledBufferRecycler::AcquiredBuffer& out) noexcept;
-    ID3D12PipelineState* ResolveDispatchPipelineState(bool needsExtended) noexcept;
 
     std::mutex initMutex_;
     std::atomic<bool> ready_{false};
-    std::atomic<bool> usingWave32_{false};
     std::shared_ptr<SharedDevicePsoEntry> sharedPsoEntry_;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipelineState_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> extendedPipelineState_;
 
     pool_core::PooledBufferRecycler uploadRecycler_;
     pool_core::PooledBufferRecycler uavRecycler_;

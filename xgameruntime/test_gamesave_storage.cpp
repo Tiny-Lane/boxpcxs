@@ -29,7 +29,6 @@ static DWORD Inject(StorageTestPoint point, const fs::path& path)
 
 static HRESULT Commit(GameSaveUpdateHandleObj& u)
 {
-    std::lock_guard<std::mutex> lock(GetGameSaveState().mutex);
     return CommitUpdateToDisk(&u);
 }
 static GameSaveUpdateHandleObj Update(const fs::path& logical, bool replacement)
@@ -129,7 +128,6 @@ int wmain(int argc, wchar_t** argv)
         const HRESULT hr = Commit(u);
         storageTestHook = nullptr;
         CHECK(hr == HRESULT_FROM_WIN32(c.expected));
-        CHECK(!u.submitted);
         CHECK(StateMatches(logical,false));
     }
     // Actual child-process interruption before and after manifest publication.

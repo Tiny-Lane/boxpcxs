@@ -1,5 +1,6 @@
 #include "xgr_internal.h"
 
+#include <array>
 #include <cstring>
 #include <XUser.h>
 
@@ -28,6 +29,27 @@ constexpr char kFakeSigStr[] = "offline_pc_compat_signature";
 constexpr char kFakeGamertag[] = "Player";
 constexpr std::size_t kTokSigBufBytes =
     sizeof(FakeTokenAndSignatureData) + sizeof(kFakeTokenStr) + sizeof(kFakeSigStr);
+constexpr char kAddUserIdentity[] = "XUserAdd";
+constexpr char kResolvePrivilegeIdentity[] = "XUserResolvePrivilegeWithUi";
+constexpr char kTokenIdentity[] = "XUserGetTokenAndSignature";
+constexpr char kGamerPictureIdentity[] = "XUserGetGamerPicture";
+
+struct TokenResultOperation final : LocalAsyncOperation {
+    HRESULT Run(std::size_t& resultSize) override {
+        resultSize = kTokSigBufBytes;
+        return S_OK;
+    }
+    HRESULT GetResult(void* buffer, std::size_t size) override {
+        if (!buffer || size < kTokSigBufBytes) return E_INVALIDARG;
+        char* token = static_cast<char*>(buffer) + sizeof(FakeTokenAndSignatureData);
+        char* signature = token + sizeof(kFakeTokenStr);
+        std::memcpy(token, kFakeTokenStr, sizeof(kFakeTokenStr));
+        std::memcpy(signature, kFakeSigStr, sizeof(kFakeSigStr));
+        const FakeTokenAndSignatureData result{sizeof(kFakeTokenStr), sizeof(kFakeSigStr), token, signature};
+        std::memcpy(buffer, &result, sizeof(result));
+        return S_OK;
+    }
+};
 
 std::uint64_t WINAPI UsersDuplicateHandle(StubObject*, void*, void** outUser)
 {
@@ -58,15 +80,17 @@ std::uint64_t WINAPI UsersAddAsync(StubObject*, std::uint32_t options, XAsyncBlo
               options, static_cast<void*>(async),
               async ? reinterpret_cast<void*>(async->callback) : nullptr);
     }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async));
+    return static_cast<std::uint64_t>(StartLocalValueResult(async, kAddUserIdentity, &g_fakeUser));
 }
 
-std::uint64_t WINAPI UsersAddResult(StubObject*, XAsyncBlockLayout*, void** newUser)
+std::uint64_t WINAPI UsersAddResult(StubObject*, XAsyncBlockLayout* async, void** newUser)
 {
     if (!newUser) {
         return static_cast<std::uint64_t>(E_POINTER);
     }
-    *newUser = &g_fakeUser;
+    *newUser = nullptr;
+    const HRESULT hr = GetLocalAsyncResult(async, kAddUserIdentity, sizeof(*newUser), newUser);
+    if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
     if (!QuietEnabled()) {
         Trace("Users::XUserAddResult -> FakeUser=%p", *newUser);
     }
@@ -173,12 +197,12 @@ std::uint64_t WINAPI UsersResolvePrivilegeWithUiAsync(StubObject*, void*, std::u
     if (!QuietEnabled()) {
         Trace("Users::XUserResolvePrivilegeWithUiAsync priv=0x%X -> virtual ok", priv);
     }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async));
+    return static_cast<std::uint64_t>(StartLocalStatusOperation(async, kResolvePrivilegeIdentity));
 }
 
-std::uint64_t WINAPI UsersResolvePrivilegeWithUiResult(StubObject*, XAsyncBlockLayout*)
+std::uint64_t WINAPI UsersResolvePrivilegeWithUiResult(StubObject*, XAsyncBlockLayout* async)
 {
-    return S_OK;
+    return static_cast<std::uint64_t>(GetLocalAsyncResult(async, kResolvePrivilegeIdentity, 0, nullptr));
 }
 
 std::uint64_t WINAPI UsersGetTokenAndSignatureAsync(StubObject*, void*, std::uint32_t,
@@ -190,40 +214,27 @@ std::uint64_t WINAPI UsersGetTokenAndSignatureAsync(StubObject*, void*, std::uin
         Trace("Users::XUserGetTokenAndSignatureAsync method=%s url=%s -> virtual ok",
               method ? method : "(null)", url ? url : "(null)");
     }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async));
+    auto op = std::unique_ptr<TokenResultOperation>(new (std::nothrow) TokenResultOperation);
+    if (!op) return static_cast<std::uint64_t>(E_OUTOFMEMORY);
+    return static_cast<std::uint64_t>(StartLocalAsyncOperation(
+        async, kTokenIdentity, kTokenIdentity, std::move(op), false));
 }
 
-std::uint64_t WINAPI UsersGetTokenAndSignatureResultSize(StubObject*, XAsyncBlockLayout*,
+std::uint64_t WINAPI UsersGetTokenAndSignatureResultSize(StubObject*, XAsyncBlockLayout* async,
                                                          std::size_t* bufferSize)
 {
-    if (!bufferSize) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
-    *bufferSize = kTokSigBufBytes;
-    return S_OK;
+    return static_cast<std::uint64_t>(GetLocalAsyncResultSize(async, kTokenIdentity, bufferSize));
 }
 
-std::uint64_t WINAPI UsersGetTokenAndSignatureResult(StubObject*, XAsyncBlockLayout*,
+std::uint64_t WINAPI UsersGetTokenAndSignatureResult(StubObject*, XAsyncBlockLayout* async,
                                                      std::size_t bufferSize, void* buffer,
                                                      void** ptrToBuffer, std::size_t* bufferUsed)
 {
-    if (!buffer || !ptrToBuffer || bufferSize < kTokSigBufBytes) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    auto* hdr = static_cast<FakeTokenAndSignatureData*>(buffer);
-    char* tokDst = reinterpret_cast<char*>(hdr + 1);
-    char* sigDst = tokDst + sizeof(kFakeTokenStr);
-    std::memcpy(tokDst, kFakeTokenStr, sizeof(kFakeTokenStr));
-    std::memcpy(sigDst, kFakeSigStr, sizeof(kFakeSigStr));
-    hdr->tokenSize = sizeof(kFakeTokenStr);
-    hdr->signatureSize = sizeof(kFakeSigStr);
-    hdr->token = tokDst;
-    hdr->signature = sigDst;
-    *ptrToBuffer = hdr;
-    if (bufferUsed) {
-        *bufferUsed = kTokSigBufBytes;
-    }
-    return S_OK;
+    if (!ptrToBuffer) return static_cast<std::uint64_t>(E_POINTER);
+    *ptrToBuffer = nullptr;
+    const HRESULT hr = GetLocalAsyncResult(async, kTokenIdentity, bufferSize, buffer, bufferUsed);
+    if (SUCCEEDED(hr)) *ptrToBuffer = buffer;
+    return static_cast<std::uint64_t>(hr);
 }
 
 std::uint64_t WINAPI UsersBoolSlot110(StubObject*, void*, std::uint8_t)
@@ -234,83 +245,60 @@ std::uint64_t WINAPI UsersBoolSlot110(StubObject*, void*, std::uint8_t)
 // ---------------------------------------------------------------------------
 // Gamer picture (IUsers 0x80/0x88/0x90).
 //
-// The account picker asks the title to fetch the profile image. Without it the
-// row has no artwork and the composited layer stays empty, which is exactly the
-// flat background seen in the capture. Hand out a tiny opaque RGBA image so the
-// caller gets a legal size and buffer instead of a failed await.
+// Supply the signed-in profile's offline artwork through the same typed XAsync
+// buffer contract as the Xbox SDK wrapper.
 // ---------------------------------------------------------------------------
 
-constexpr std::uint32_t kGamerPictureEdge = 32;
-constexpr std::size_t kGamerPictureBytes =
-    static_cast<std::size_t>(kGamerPictureEdge) * kGamerPictureEdge * 4u;
+// A 32x32 RGBA tile encoded as PNG. Supply an encoded image through the
+// SDK buffer API so callers can pass it directly to their texture decoder.
+constexpr std::array<std::uint8_t, 116> kGamerPicture{
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x73, 0x7a, 0x7a, 0xf4, 0x00, 0x00, 0x00,
+    0x3b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0xed, 0xd7, 0x31, 0x15, 0x00,
+    0x20, 0x0c, 0x43, 0xc1, 0x8a, 0x43, 0x1a, 0x0a, 0xd1, 0x11, 0x0f, 0xf0,
+    0xaa, 0xa2, 0x0c, 0x37, 0xfc, 0xcc, 0xb7, 0xa6, 0x92, 0xdc, 0xc9, 0xaa,
+    0x67, 0xed, 0x33, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x3f, 0x80, 0xc9, 0x7b, 0xfe, 0x00,
+    0xd1, 0x62, 0xf4, 0xef, 0x67, 0x94, 0x53, 0x85, 0x00, 0x00, 0x00, 0x00,
+    0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+};
 
-const std::uint8_t* GamerPicturePixels() noexcept
-{
-    static std::uint8_t* s_pixels = []() noexcept -> std::uint8_t* {
-        auto* buffer = static_cast<std::uint8_t*>(VirtualAlloc(
-            nullptr, kGamerPictureBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        if (!buffer) {
-            return nullptr;
-        }
-        // Flat neutral accent with a light border so the tile is visible even
-        // against the menu background.
-        for (std::uint32_t y = 0; y < kGamerPictureEdge; ++y) {
-            for (std::uint32_t x = 0; x < kGamerPictureEdge; ++x) {
-                const bool border = x == 0 || y == 0 || x + 1 == kGamerPictureEdge ||
-                                    y + 1 == kGamerPictureEdge;
-                std::uint8_t* pixel =
-                    buffer + (static_cast<std::size_t>(y) * kGamerPictureEdge + x) * 4u;
-                pixel[0] = border ? 236 : 68;
-                pixel[1] = border ? 236 : 132;
-                pixel[2] = border ? 236 : 210;
-                pixel[3] = 255;
-            }
-        }
-        return buffer;
-    }();
-    return s_pixels;
-}
+struct GamerPictureOperation final : LocalAsyncOperation {
+    HRESULT Run(std::size_t& resultSize) override {
+        resultSize = kGamerPicture.size();
+        return S_OK;
+    }
+    HRESULT GetResult(void* buffer, std::size_t size) override {
+        if (!buffer || size < kGamerPicture.size()) return E_INVALIDARG;
+        std::memcpy(buffer, kGamerPicture.data(), kGamerPicture.size());
+        return S_OK;
+    }
+};
 
-std::uint64_t WINAPI UsersGetGamerPictureAsync(StubObject*, void*, std::uint32_t,
-                                               std::uint32_t, XAsyncBlockLayout* async)
+HRESULT WINAPI UsersGetGamerPictureAsync(StubObject*, XUserHandle, XUserGamerPictureSize,
+                                        XAsyncBlockLayout* async) noexcept
 {
     if (!QuietEnabled()) {
-        Trace("Users::XUserGetGamerPictureAsync -> virtual %ux%u", kGamerPictureEdge,
-              kGamerPictureEdge);
+        Trace("Users::XUserGetGamerPictureAsync -> %zu-byte PNG", kGamerPicture.size());
     }
-    if (!async) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async));
+    auto op = std::unique_ptr<GamerPictureOperation>(new (std::nothrow) GamerPictureOperation);
+    if (!op) return E_OUTOFMEMORY;
+    return StartLocalAsyncOperation(async, kGamerPictureIdentity, kGamerPictureIdentity,
+                                    std::move(op));
 }
 
-std::uint64_t WINAPI UsersGetGamerPictureResultSize(StubObject*, XAsyncBlockLayout*,
-                                                    std::size_t* bufferSize)
+HRESULT WINAPI UsersGetGamerPictureResultSize(StubObject*, XAsyncBlockLayout* async,
+                                             std::size_t* bufferSize) noexcept
 {
-    if (!bufferSize) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
-    *bufferSize = kGamerPictureBytes;
-    return S_OK;
+    return GetLocalAsyncResultSize(async, kGamerPictureIdentity, bufferSize);
 }
 
-// Result layout: (async, format-out, width-out, height-out, pixels).
-std::uint64_t WINAPI UsersGetGamerPictureResult(StubObject*, XAsyncBlockLayout*, void* format,
-                                                std::uint32_t* width, std::uint32_t* height,
-                                                void* pixels)
+// The Xbox SDK 261000 wrapper passes the actual byte count and output address.
+HRESULT WINAPI UsersGetGamerPictureResult(StubObject*, XAsyncBlockLayout* async, std::size_t size,
+                                         void* pixels, std::size_t* used) noexcept
 {
-    if (!format || !width || !height || !pixels) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    *static_cast<std::uint32_t*>(format) = 0; // XUserGamerPictureFormat::Rgba
-    *width = kGamerPictureEdge;
-    *height = kGamerPictureEdge;
-    std::memcpy(pixels, GamerPicturePixels(), kGamerPictureBytes);
-    if (!QuietEnabled()) {
-        Trace("Users::XUserGetGamerPictureResult -> %ux%u rgba", kGamerPictureEdge,
-              kGamerPictureEdge);
-    }
-    return S_OK;
+    return GetLocalAsyncResult(async, kGamerPictureIdentity, size, pixels, used);
 }
 
 std::uint64_t WINAPI UsersRegisterForChangeEvent(StubObject*, void*, void*, void*,

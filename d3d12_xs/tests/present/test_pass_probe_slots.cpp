@@ -1,5 +1,5 @@
 // CPU-only check of the production pass-probe reservation policy.
-#include "../d3d12_xs/scarlett_present_capture.h"
+#include "../../scarlett_present_capture.h"
 
 int main()
 {

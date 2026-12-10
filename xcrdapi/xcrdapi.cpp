@@ -128,8 +128,8 @@ XMemPhysicalBridge ResolveXMemPhysicalBridge() noexcept {
         GetProcAddress(xmem, "XMemCompatReadPhysicalPages"));
     resolved.enumMappedRanges = reinterpret_cast<XMemPhysicalBridge::EnumMappedRangesFn>(
         GetProcAddress(xmem, "XMemCompatEnumMappedRangesForPhysicalPages"));
-    resolved.translateAlias = reinterpret_cast<XMemPhysicalBridge::TranslateAliasFn>(
-        GetProcAddress(xmem, "XMemCompatTranslateAliasAddress"));
+    resolved.queryUmaRange = reinterpret_cast<XMemPhysicalBridge::QueryUmaRangeFn>(
+        GetProcAddress(xmem, "XMemCompatQueryUmaRange"));
 
     if (!resolved.Available()) {
         return resolved;
@@ -232,7 +232,6 @@ struct WriteNotifySlot {
     uint64_t byteSize = 0ull;
 };
 
-std::atomic<bool> g_writeNotifyActive{false};
 std::atomic<bool> g_writeNotifyRingActive{false};
 std::atomic<bool> g_writeNotifyCallbackActive{false};
 std::atomic<uint64_t> g_writeNotifyWriteSeq{0ull};
@@ -244,13 +243,6 @@ void* g_writeNotifyCallbackCtx = nullptr;
 
 SRWLOCK g_writeNotifySharedCursorLock = SRWLOCK_INIT;
 uint64_t g_writeNotifySharedCursor = 0ull;
-
-void UpdateWriteNotifyActiveFlagLocked() noexcept {
-    const bool active =
-        g_writeNotifyRingActive.load(std::memory_order_acquire) ||
-        g_writeNotifyCallbackActive.load(std::memory_order_acquire);
-    g_writeNotifyActive.store(active, std::memory_order_release);
-}
 
 uint32_t DrainWriteNotifyRingFromCursor(
     XcrdapiWriteRange* outRanges,
@@ -283,14 +275,15 @@ uint32_t DrainWriteNotifyRingFromCursor(
 } // namespace
 
 bool IsWriteNotifyActive() noexcept {
-    return g_writeNotifyActive.load(std::memory_order_acquire);
+    return g_writeNotifyCallbackActive.load(std::memory_order_acquire) ||
+        g_writeNotifyRingActive.load(std::memory_order_acquire);
 }
 
 void NotifyCompletedWriteRanges(const XcrdapiWriteRange* ranges, size_t count) noexcept {
-    if (!ranges || count == 0u || !g_writeNotifyActive.load(std::memory_order_acquire)) {
+    if (!ranges || count == 0u) {
         return;
     }
-    if (g_writeNotifyRingActive.load(std::memory_order_relaxed)) {
+    if (g_writeNotifyRingActive.load(std::memory_order_acquire)) {
         AcquireSRWLockExclusive(&g_writeNotifyRingLock);
         uint64_t seq = g_writeNotifyWriteSeq.load(std::memory_order_relaxed);
         for (size_t i = 0u; i < count; ++i) {
@@ -330,10 +323,6 @@ extern "C" BOOL WINAPI XcrdapiRegisterWriteNotifyCallback(
     xcrdapi_internal::g_writeNotifyCallback = callback;
     xcrdapi_internal::g_writeNotifyCallbackCtx = callback ? userContext : nullptr;
     xcrdapi_internal::g_writeNotifyCallbackActive.store(callback != nullptr, std::memory_order_release);
-    if (callback != nullptr) {
-        xcrdapi_internal::g_writeNotifyRingActive.store(true, std::memory_order_release);
-    }
-    xcrdapi_internal::UpdateWriteNotifyActiveFlagLocked();
     ReleaseSRWLockExclusive(&xcrdapi_internal::g_writeNotifyCallbackLock);
     return TRUE;
 }
@@ -342,10 +331,8 @@ extern "C" uint32_t WINAPI XcrdapiDrainCompletedWriteRanges(
     XcrdapiWriteRange* outRanges,
     uint32_t maxRanges,
     uint64_t* ioCursor) {
-    if (!xcrdapi_internal::g_writeNotifyRingActive.load(std::memory_order_acquire)) {
-        xcrdapi_internal::g_writeNotifyRingActive.store(true, std::memory_order_release);
-        xcrdapi_internal::g_writeNotifyActive.store(true, std::memory_order_release);
-    }
+    // Only a pull consumer opts in to ring publication. Push users never take its writer lock.
+    xcrdapi_internal::g_writeNotifyRingActive.store(true, std::memory_order_release);
     if (!outRanges || maxRanges == 0u) {
         if (ioCursor) {
             *ioCursor = xcrdapi_internal::g_writeNotifyWriteSeq.load(std::memory_order_acquire);

@@ -1,6 +1,5 @@
-#include "../common/rdna2_layout_core.h"
+#include "../common/rdna2/transfer.h"
 #include "../debug_trace.h"
-#include "rdna2_fast_transfer.h"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -9,9 +8,7 @@
 
 namespace {
 constexpr UINT MaxDimension = rdna2::kMaxTextureDimension;
-constexpr UINT MaxArray = rdna2::kMaxTextureArrayOrDepth;
 constexpr UINT LinearAlignment = rdna2::kLinearAlignment;
-constexpr UINT DepthStencilBind = 0x40;
 constexpr UINT ExplicitSwizzle = rdna2::kExplicitSwizzleFlag;
 
 // Gen9 PC tools expose separate luma and chroma storage planes. P016 and
@@ -127,74 +124,6 @@ constexpr XG_PLANE_USAGE planeUsageFor(DXGI_FORMAT format, UINT planeIndex) noex
     }
 }
 
-XG_SWIZZLE_MODE suggest(const XG_RESOURCE_DESC& desc, rdna2::Format format,
-                        UINT flags = XG_SUGGEST_SWIZZLE_MODE_FLAG_NONE) {
-    if (!format.bytes || !desc.Width || !desc.Height ||
-        desc.Width > MaxDimension || desc.Height > MaxDimension ||
-        !desc.ArraySize || desc.ArraySize > MaxArray ||
-        desc.SampleCount != 1u || (desc.BindFlags & DepthStencilBind)) {
-        return XG_SWIZZLE_MODE_LINEAR;
-    }
-
-    const bool optimizeMemory = (flags == XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT);
-    const bool isTiledLayout =
-        (desc.EncodedSwizzle == XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE ||
-         desc.EncodedSwizzle == XG_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE);
-
-    if (desc.Dimension == XG_RESOURCE_DIMENSION_TEXTURE3D) {
-        if (isTiledLayout) {
-            return XG_SWIZZLE_MODE_64KB_S;
-        }
-        const auto elementsWide = (desc.Width + format.texels - 1u) / format.texels;
-        const auto elementsHigh = (desc.Height + format.texels - 1u) / format.texels;
-        const uint64_t bytes = static_cast<uint64_t>(elementsWide) * elementsHigh * desc.ArraySize * format.bytes;
-        if (optimizeMemory) {
-            if (bytes >= 262144u) return XG_SWIZZLE_MODE_64KB_S;
-            if (bytes >= 4096u) return XG_SWIZZLE_MODE_4KB_S;
-            if (bytes >= 256u) return XG_SWIZZLE_MODE_256B_S;
-            return XG_SWIZZLE_MODE_LINEAR;
-        }
-        if (bytes >= 65536u) return XG_SWIZZLE_MODE_64KB_S;
-        if (bytes >= 4096u) return XG_SWIZZLE_MODE_4KB_S;
-        return XG_SWIZZLE_MODE_LINEAR;
-    }
-
-    if (desc.Dimension != XG_RESOURCE_DIMENSION_TEXTURE2D) {
-        return XG_SWIZZLE_MODE_LINEAR;
-    }
-
-    const bool depthStencil =
-        ((desc.BindFlags & XG12_RESOURCE_MISC_ALLOW_DEPTH_STENCIL) != 0u) || rdna2::isDepthFormat(desc.Format);
-    if (isTiledLayout) {
-        // A D32 format alone does not request depth-target layout: the SDK
-        // uses ordinary 64KB_D for D32 reserved textures without depth flags.
-        const bool depthTarget = depthStencil && (desc.Format != DXGI_FORMAT_D32_FLOAT ||
-            (desc.BindFlags & XG12_RESOURCE_MISC_ALLOW_DEPTH_STENCIL));
-        if (depthTarget) return XG_SWIZZLE_MODE_64KB_Z;
-        return (desc.EncodedSwizzle == XG_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
-            ? XG_SWIZZLE_MODE_64KB_S
-            : XG_SWIZZLE_MODE_64KB_D;
-    }
-
-    const auto elementsWide = (desc.Width + format.texels - 1u) / format.texels;
-    const auto elementsHigh = (desc.Height + format.texels - 1u) / format.texels;
-    const uint64_t bytes = static_cast<uint64_t>(elementsWide) * elementsHigh * format.bytes;
-    if (depthStencil) {
-        if (optimizeMemory) {
-            return (bytes >= 262144u) ? XG_SWIZZLE_MODE_64KB_Z : XG_SWIZZLE_MODE_4KB_Z;
-        }
-        return (bytes >= 65536u) ? XG_SWIZZLE_MODE_64KB_Z : XG_SWIZZLE_MODE_4KB_Z;
-    }
-    if (optimizeMemory) {
-        if (bytes >= 262144u) return XG_SWIZZLE_MODE_64KB_D;
-        if (bytes >= 4096u || format.texels > 1u) return XG_SWIZZLE_MODE_4KB_S;
-        if (bytes >= 256u) return XG_SWIZZLE_MODE_256B_D;
-        return XG_SWIZZLE_MODE_LINEAR;
-    }
-    if (bytes >= 65536u) return XG_SWIZZLE_MODE_64KB_D;
-    if (bytes >= 4096u || format.texels > 1u) return XG_SWIZZLE_MODE_4KB_S;
-    return XG_SWIZZLE_MODE_LINEAR;
-}
 class Texture final : public IXGTextureAddressComputer {
 public:
     struct PlaneState {
@@ -926,7 +855,7 @@ private:
             td.tailY = ps.mipTailY[level];
             td.volume = volume_;
             td.inMipTail = (mip.IsMipTail != 0u);
-            return rdna2::fast_transfer::transferXorFast<Into>(*ps.xorEq, td, tiledBuf + base, linearBuf)
+            return rdna2::transferXorSubresource<Into>(*ps.xorEq, td, tiledBuf + base, linearBuf)
                 ? S_OK : reject(E_INVALIDARG, "xor-transfer-failed");
         }
         if (ps.fast3d) {
@@ -945,7 +874,7 @@ private:
             td.tailX = ps.mipTailX[level];
             td.tailY = ps.mipTailY[level];
             td.inMipTail = (mip.IsMipTail != 0u);
-            return rdna2::fast_transfer::transferTiled3DFast<Into>(*ps.fast3d, td, tiledBuf + base, linearBuf)
+            return rdna2::transferTiled3DSubresource<Into>(*ps.fast3d, td, tiledBuf + base, linearBuf)
                 ? S_OK : reject(E_INVALIDARG, "tiled-3d-transfer-failed");
         }
         if (!ps.fast2d) {
@@ -975,7 +904,7 @@ private:
         td.tailX = ps.mipTailX[level];
         td.tailY = ps.mipTailY[level];
         td.inMipTail = (mip.IsMipTail != 0u);
-        return rdna2::fast_transfer::transferTiled2DFast<Into>(*ps.fast2d, td, tiledBuf + base, linearBuf)
+        return rdna2::transferTiled2DSubresource<Into>(*ps.fast2d, td, tiledBuf + base, linearBuf)
             ? S_OK : reject(E_INVALIDARG, "tiled-2d-transfer-failed");
     }
 
@@ -1011,10 +940,10 @@ HRESULT WINAPI XGCreateTextureComputer(const XG_RESOURCE_DESC* desc, IXGTextureA
     bool tiledResource = false;
     const UINT rawLayout = desc->EncodedSwizzle;
     if (rawLayout == XG_TEXTURE_LAYOUT_UNKNOWN) {
-        mode = linearVideo ? XG_SWIZZLE_MODE_LINEAR : suggest(*desc, format, XG_SUGGEST_SWIZZLE_MODE_FLAG_NONE);
+        mode = linearVideo ? XG_SWIZZLE_MODE_LINEAR : rdna2::suggestXgSwizzle(*desc, format, XG_SUGGEST_SWIZZLE_MODE_FLAG_NONE);
     } else if (rawLayout == XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE) {
         tiledResource = true;
-        mode = suggest(*desc, format, XG_SUGGEST_SWIZZLE_MODE_FLAG_NONE);
+        mode = rdna2::suggestXgSwizzle(*desc, format, XG_SUGGEST_SWIZZLE_MODE_FLAG_NONE);
     } else {
         mode = rdna2::decodeExplicitTextureLayout(rawLayout);
         if (mode == XG_SWIZZLE_MODE_INVALID) {
@@ -1073,6 +1002,6 @@ HRESULT WINAPI XGSuggestSwizzleMode(const XG_RESOURCE_DESC* desc, UINT flags, UI
         return E_INVALIDARG;
     }
     *mode = ExplicitSwizzle | (isLinearVideoFormat(desc->Format) ? XG_SWIZZLE_MODE_LINEAR :
-        suggest(*desc, rdna2::describe(desc->Format), flags));
+        rdna2::suggestXgSwizzle(*desc, rdna2::describe(desc->Format), flags));
     return S_OK;
 }

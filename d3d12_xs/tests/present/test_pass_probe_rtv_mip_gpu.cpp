@@ -1,7 +1,7 @@
 // Headless native fixture for production RTV, depth and UAV probe footprints,
 // readback and retirement. The synthetic bucket is not a PresentX event.
-#include "../d3d12_xs/tests/fixtures/buffer_readback_fixture.h"
-#include "../d3d12_xs/scarlett_present_capture.h"
+#include "../fixtures/buffer_readback_fixture.h"
+#include "../../scarlett_present_capture.h"
 
 #include <array>
 #include <bit>
@@ -221,8 +221,20 @@ void CheckNumericSidecar(const std::filesystem::path& output)
 
 int wmain(int argc, wchar_t** argv)
 {
-    Require(argc == 2, "usage: test_pass_probe_rtv_mip_gpu <empty private output directory>");
-    const std::filesystem::path output = std::filesystem::absolute(argv[1]);
+    Require(argc <= 2, "usage: test_pass_probe_rtv_mip_gpu [empty private output directory]");
+    const bool ownsOutput = argc == 1;
+    std::filesystem::path output;
+    if (ownsOutput) {
+        // Parallel gate runs own separate directories. Keep the files if an
+        // assertion fails, and clean them after all readback checks pass.
+        output = std::filesystem::temp_directory_path() /
+            (L"boxpcxs_pass_probe_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+             std::to_wstring(GetTickCount64()));
+        Require(std::filesystem::create_directory(output), "create private gate capture directory");
+    } else {
+        output = std::filesystem::absolute(argv[1]);
+    }
+    std::printf("pass probe captures: %ls\n", output.c_str());
     Require(std::filesystem::is_directory(output) && std::filesystem::is_empty(output),
             "private capture directory must already exist and be empty");
     Require(SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES", L"1") &&
@@ -411,5 +423,10 @@ int wmain(int argc, wchar_t** argv)
     CheckComputeRaw(output, L"pass_f0001_p1_s17_exposure_rt.raw", rtvWords);
     CheckNumericSidecar(output);
     std::puts("PASS: native 1x1 float, RGB9E5, D24S8, R32_UINT array and selected volume slice");
+    if (ownsOutput) {
+        std::error_code cleanupError;
+        std::filesystem::remove_all(output, cleanupError);
+        Require(!cleanupError, "clean private gate capture directory");
+    }
     return 0;
 }

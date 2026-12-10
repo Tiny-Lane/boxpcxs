@@ -699,6 +699,7 @@ bool TestMwaitxAndRdpruDynamicPatching() {
         0x31u, 0xC0u,                   // xor eax, eax
         0x0Fu, 0x01u, 0xFBu,            // mwaitx
         0xC3u,                          // ret
+        0x0Fu, 0x01u, 0xFAu,            // another descriptor site never reached by the VEH
     };
     std::memcpy(page.base, kWaitSeq, sizeof(kWaitSeq));
 
@@ -726,6 +727,21 @@ bool TestMwaitxAndRdpruDynamicPatching() {
               "Expected MONITORX and MWAITX to dynamically patch on first fault");
         CHECK(after.mwaitxVehHitCount == before.mwaitxVehHitCount + 2ULL,
               "Expected zero subsequent VEH hits after MONITORX/MWAITX dynamic patch");
+
+        constexpr BytePatchSite sites[] = {
+            {4u, 3u, {0x0Fu, 0x01u, 0xFAu}, {0x0Fu, 0x1Fu, 0x00u}},
+            {9u, 3u, {0x0Fu, 0x01u, 0xFBu}, {0xF3u, 0x90u, 0x90u}},
+            {13u, 3u, {0x0Fu, 0x01u, 0xFAu}, {0x0Fu, 0x1Fu, 0x00u}},
+        };
+        const auto digest = Sha256(kWaitSeq, sizeof(kWaitSeq));
+        size_t patched = 0;
+        CHECK(PatchByteSitesInPlace(page.base, sizeof(kWaitSeq), digest.data(), sites,
+                                   _countof(sites), 0, &patched) && patched == _countof(sites) &&
+              std::memcmp(page.base + 13u, sites[2].replacement, sites[2].length) == 0,
+              "Static batch must verify the original SHA-256 after VEH and patch untouched sites");
+        CHECK(PatchByteSitesInPlace(page.base, sizeof(kWaitSeq), digest.data(), sites,
+                                   _countof(sites), 0, &patched) && patched == _countof(sites),
+              "Already-applied static descriptor must be idempotent");
     }
 
     if (!cpu.hasRdpru) {

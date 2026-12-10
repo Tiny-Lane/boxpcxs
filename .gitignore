@@ -2,11 +2,10 @@
 /bin/
 /cache/
 build/
-build_ninja/
+build_*/
 obj/
-**/build/
-**/build_ninja/
-**/obj/
+__pycache__/
+*.py[cod]
 
 # Compiler, linker, and Ninja artifacts
 *.obj

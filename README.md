@@ -9,7 +9,7 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 | Directory | Output | Role |
 | --- | --- | --- |
 | `host/` | `boxpcxs-host.exe` | Native DLL/EXE host loader and title-free Compute/Graphics PSO prewarm workers |
-| `common/` | Headers only | Shared contracts (`title_hooks_abi.h`, `scarlett_native_unwrap.h`, `pc_compat_config.h`, `runtime_context.h`, `rdna2_layout_core.h`, `system_profile_hooks.h`) |
+| `common/` | Shared C++ contracts and algorithms | Runtime and title-hook contracts, hardware profile, and shared RDNA2 texture layout and CPU transfer code (`rdna2/`) |
 | `cpu_isa_compat/` | `cpu_isa_compat.lib` | AMD Zen2/Scarlett ISA compat (`CLZERO`, `MONITORX`/`MWAITX`, `SSE4a`, `CLWB`, `RDPRU`, `RDPID`) |
 | `xmem/` | `xmem.dll` | GDKX virtual/physical memory, placeholder scatter mapping, deferred unmap, write-watch, stats |
 | `xcrdapi/` | `XCRDAPI.dll` | Xbox DirectStorage (`IDStorageFactoryX*`/`QueueX*`/`FileX`/`StatusArrayX`), RFC 1950 Zlib + 6-codec AVX2 BCPack |
@@ -25,15 +25,15 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 | `d3d12_xs/` | `d3d12_xs.dll` | Scarlett command, memory, descriptor and PCSH pipeline translation |
 | `xbox_bvh_builder/` | `XboxBvhBuilder.dll` | Xbox BVH builder ABI forwarding to the D3D12 shim's HWRT service |
 | `tools/` | PowerShell & Python helpers | Build toolchain setup, Ninja MSVC dependency wrapper, shared module build helpers, and trace analysis (see `tools/` below) |
-| `third_party/` | Vendored deps | `libdeflate`, `fast_inflate`, `fidelityfx` (v1.1.4 MIT), `imgui`, `opus` |
+| `third_party/` | Vendored deps | `libdeflate`, `fidelityfx` (v1.1.4 MIT), `imgui`, `opus` |
 
 ### `tools/`
 
 | Tool | Role |
 | --- | --- |
 | `Import-VsDevEnv.ps1` | Discovers and imports the Visual Studio x64 MSVC and Windows SDK toolchain environment into PowerShell |
-| `Invoke-MsvcNinjaCompile.ps1` | Wraps `cl.exe /sourceDependencies` to emit locale-independent ASCII include dependencies for Ninja |
 | `ModuleBuildCommon.ps1` | Shared PowerShell build helpers for Ninja/MSVC module scripts |
+| [`shader_cache_transcoder/`](tools/shader_cache_transcoder/README.md) | Standalone offline Rust tool for generating `PCSHPK01` packs from title shader inputs |
 | `Setup-LocalGamingServices.ps1` | Configures `HKLM:\SOFTWARE\Microsoft\GamingServices\ForceUseLocalServices` (`-Status` / `-Disable`) for local `xgameruntime.dll` shim loading |
 | `inspect_indirect_trace.py` | Offline analyzer (with `--self-test`) for v2 D3D12 sync diagnostic rings (`*.sync.bin`) covering indirect dispatch events |
 
@@ -56,6 +56,10 @@ Staged runtime artifacts are written to `bin\` (ignored by Git).
 CPU ISA unit tests run through `cpu_isa_compat`. The `xmem` test exercises ISA
 handler installation through the loaded DLL. `-SkipTests` also skips compiling
 the host and FidelityFX test fixtures.
+
+## GameInput automation
+
+Set `PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY=1` to limit device enumeration and input readings to the scripted virtual controller. The shim retains the system GameInput dispatcher and clock when available. `PC_COMPAT_GAMEINPUT_SCRIPT` accepts inline timed events, and `PC_COMPAT_GAMEINPUT_SCRIPT_FILE` loads the same format from a file at startup. For `PC_COMPAT_GAMEINPUT_LIVE_FILE`, publish each sequenced `HOLD` or `CLEAR` command by atomically replacing the file. The background reader validates the command, and the first eligible title read starts its duration. The Runner uses this path for passive playtests. [GameInput implementation](gameinput/gameinput.cpp)
 
 ## Hosted Runtime (`boxpcxs-host.exe`)
 
@@ -92,4 +96,8 @@ Title-specific launch adapters, scenarios and validation workloads live in the c
 - [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner) -- target-agnostic runner, GDKX mapped-package launcher, diagnostic collector, offline PSO precompiler, and automated test framework
 - [Tiny-Lane/xbox-voxel-demo](https://github.com/Tiny-Lane/xbox-voxel-demo) -- pure Windows/Xbox Scarlett deterministic 3D voxel workload and stress benchmark
 - [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner) -- declarative `runner-manifest.json` and cooperative `BoxPcXsTitleHooksV1` adapter for `xbox-voxel-demo`
-- [Tiny-Lane/vicebox](https://github.com/Tiny-Lane/vicebox) -- Americas (`game_scarlett_master.exe` v1.0.2.1) runtime hooks (`BoxPcXsTitleHooksV1`), WPF launcher GUI, and isolated GPL-3.0 offline `PCSHPK01` shader transcoder
+- [Tiny-Lane/vicebox](https://github.com/Tiny-Lane/vicebox) -- Americas (`game_scarlett_master.exe` v1.0.2.1) runtime hooks (`BoxPcXsTitleHooksV1`), WPF launcher GUI, and title manifest
+
+## Licensing
+
+BoxPCXS uses [Apache-2.0](LICENSE). The standalone offline shader transcoder uses [GPL-3.0-or-later](tools/shader_cache_transcoder/LICENSE). [License notices](NOTICE)

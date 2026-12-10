@@ -923,14 +923,13 @@ private:
                     "blasBuilds=%llu blasRefits=%llu tlasBuilds=%llu rehydrates=%llu copies=%llu "
                     "bindHits=%llu bindDummyFallback=%llu bindFails=%llu "
                     "blasGeoms=%llu blasSkip=%llu blasEmpty=%llu fixupRollbacks=%llu "
-                    "remapDrops=%llu deferredBlas=%llu slab=%llu\n",
+                    "remapDrops=%llu slab=%llu\n",
                     hwrt.active ? 1u : 0u, hwrt.initOk ? 1u : 0u, ull(hwrt.initFails),
                     ull(hwrt.blasBuilds), ull(hwrt.blasRefits), ull(hwrt.tlasBuilds),
                     ull(hwrt.rehydrates), ull(hwrt.copies),
                     ull(hwrt.bindHits), ull(hwrt.bindDummyFallback), ull(hwrt.bindFails),
                     ull(hwrt.blasGeomsBuilt), ull(hwrt.blasGeomsSkipped), ull(hwrt.blasEmptySkipped),
-                    ull(hwrt.blasFixupRollbacks), ull(hwrt.tlasRemapTableDrops),
-                    ull(hwrt.deferredBlasPending), ull(hwrt.slabResolved)));
+                    ull(hwrt.blasFixupRollbacks), ull(hwrt.tlasRemapTableDrops), ull(hwrt.slabResolved)));
                 const auto& memory = hwrt.memory;
                 if (memory.enabled) {
                     appendFmt(std::snprintf(
