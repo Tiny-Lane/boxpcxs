@@ -1371,6 +1371,34 @@ int RunPendingRawActiveLeaseEviction()
             return 1;
         }
     }
+    {
+        constexpr UINT altSlot = tableSlot + 34u;
+        const SIZE_T altTable = base + SIZE_T{altSlot} * increment;
+        if (FAILED(bridge.CreateShaderResourceView(original.Get(), &raw, {altTable}, true))) return 2;
+        D3D12_GPU_DESCRIPTOR_HANDLE hNarrow{}, hWide{};
+        ComPtr<Bridge::DynamicTableLease> leaseNarrow, leaseWide;
+        if (FAILED(bridge.ResolveGpuTableForTranslated(altTable, 1u, hNarrow, nullptr, nullptr, nullptr,
+                &leaseNarrow, true)) || !leaseNarrow || leaseNarrow->Count() != 1u ||
+            FAILED(bridge.ResolveGpuTableForTranslated(altTable, 2u, hWide, nullptr, nullptr, nullptr,
+                &leaseWide, true)) || !leaseWide || leaseWide->Count() != 2u) {
+            std::puts("FAIL: alternating-size fixture did not publish both exact leases");
+            return 1;
+        }
+        // The content table can hide a lost source way, so require the source fast path as well.
+        const auto checkSize = [&](UINT count, const Bridge::DynamicTableLease* expected) {
+            const auto before = bridge.GetCpuMirrorStats().tableMutGenReuseHits;
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+            ComPtr<Bridge::DynamicTableLease> reused;
+            return SUCCEEDED(bridge.ResolveGpuTableForTranslated(altTable, count, gpu, nullptr, nullptr,
+                nullptr, &reused, true)) && reused.Get() == expected &&
+                bridge.GetCpuMirrorStats().tableMutGenReuseHits == before + 1ull;
+        };
+        if (!checkSize(1u, leaseNarrow.Get()) || !checkSize(2u, leaseWide.Get()) ||
+            !checkSize(1u, leaseNarrow.Get())) {
+            std::puts("FAIL: alternating table sizes evicted an active exact-size source way");
+            return 1;
+        }
+    }
     std::puts("PASS: pending raw active lease survives unrelated eviction (exact & prefix) and preserves each GPU publication across source changes");
     return 0;
 }

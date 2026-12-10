@@ -41,7 +41,7 @@ pool_core::PooledBufferRecycler::Config MakeUploadRecyclerConfig() noexcept
     cfg.persistentMap = true;
     cfg.policy.maxEntries = 16u;
     cfg.policy.maxTotalBytes = 32ull * 1024ull * 1024ull;
-    cfg.policy.maxEntryBytes = 8ull * 1024ull * 1024ull;
+    cfg.policy.maxEntryBytes = cfg.policy.maxTotalBytes;
     cfg.policy.bucketAlignBytes = 64ull * 1024ull;
     cfg.policy.budgetKind = pool_core::PoolBudgetKind::Staging;
     return cfg;
@@ -87,7 +87,7 @@ pool_core::PooledBufferRecycler::Config MakeUavRecyclerConfig() noexcept
     cfg.persistentMap = false;
     cfg.policy.maxEntries = 16u;
     cfg.policy.maxTotalBytes = 32ull * 1024ull * 1024ull;
-    cfg.policy.maxEntryBytes = 8ull * 1024ull * 1024ull;
+    cfg.policy.maxEntryBytes = cfg.policy.maxTotalBytes;
     cfg.policy.bucketAlignBytes = 64ull * 1024ull;
     cfg.policy.budgetKind = pool_core::PoolBudgetKind::Internal;
     return cfg;
@@ -1136,12 +1136,10 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
     return (succeededCount > 0ull) ? S_OK : ((requestCount == 1u) ? singleItemHr : DXGI_ERROR_UNSUPPORTED);
 }
 
-UINT64 Rdna2DetileCs::TrimIdleChunks(bool dropActiveIfIdle, UINT64* outFreedUavBytes) noexcept
+UINT64 Rdna2DetileCs::TrimIdleBuffers() noexcept
 {
-    const UINT64 target = dropActiveIfIdle ? 0ull : (2ull * 1024ull * 1024ull);
-    const UINT64 freedUpload = uploadRecycler_.TrimToBytes(target);
-    const UINT64 freedUav = uavRecycler_.TrimToBytes(target);
-    if (outFreedUavBytes) *outFreedUavBytes = freedUav;
+    const UINT64 freedUpload = uploadRecycler_.TrimToBytes(0ull);
+    (void)uavRecycler_.TrimToBytes(0ull);
     return freedUpload;
 }
 
@@ -1332,7 +1330,7 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
     nextFenceValue_ = 1ull;
     lastSubmittedFence_.store(0ull, std::memory_order_release);
     lastCompletedFence_.store(0ull, std::memory_order_release);
-    lastSubmitTickMs_.store(0ull, std::memory_order_release);
+    stagingIdleSinceMs_ = 0ull;
     executeCalls_.store(0ull, std::memory_order_release);
     ready_.store(true, std::memory_order_release);
     return S_OK;
@@ -1409,7 +1407,6 @@ void Rdna2AsyncTextureUploader::DispatchCompletedCallbacks(CompletedCallbacks& c
 size_t Rdna2AsyncTextureUploader::PollCompleted() noexcept
 {
     CompletedCallbacks callbacks{};
-    std::shared_ptr<Rdna2DetileCs> idleDetiler;
     size_t completedCount = 0u;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1417,24 +1414,26 @@ size_t Rdna2AsyncTextureUploader::PollCompleted() noexcept
         const UINT64 raw = fence_->GetCompletedValue();
         const bool removed = (raw == UINT64_MAX);
         completedCount = CollectCompletedLocked(removed ? 0ull : raw, removed, callbacks);
-        const bool anyInFlight = std::any_of(ring_.begin(), ring_.end(),
-            [](const RingSlot& s) noexcept { return s.inFlight; });
-        if (!anyInFlight && detiler_) idleDetiler = detiler_;
     }
     DispatchCompletedCallbacks(callbacks);
-    if (idleDetiler) {
-        const UINT64 lastSubmit = lastSubmitTickMs_.load(std::memory_order_acquire);
-        const bool longIdle = (lastSubmit != 0ull) && ((GetTickCount64() - lastSubmit) >= 2000ull);
-        if (completedCount > 0u || longIdle) static_cast<void>(idleDetiler->TrimIdleChunks(longIdle));
-    }
     return completedCount;
 }
 
-UINT64 Rdna2AsyncTextureUploader::TrimIdleStaging(bool dropActiveIfIdle) noexcept
+UINT64 Rdna2AsyncTextureUploader::TrimIdleStaging(UINT64 nowMs) noexcept
 {
-    std::shared_ptr<Rdna2DetileCs> local;
-    { std::lock_guard<std::mutex> lock(mutex_); local = detiler_; }
-    return local ? local->TrimIdleChunks(dropActiveIfIdle) : 0ull;
+    std::shared_ptr<Rdna2DetileCs> detiler;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!detiler_ || stagingIdleSinceMs_ == UINT64_MAX ||
+            std::any_of(ring_.begin(), ring_.end(), [](const RingSlot& slot) { return slot.inFlight; })) {
+            return 0ull;
+        }
+        if (stagingIdleSinceMs_ == 0ull) stagingIdleSinceMs_ = nowMs;
+        if (nowMs < stagingIdleSinceMs_ + 2000ull) return 0ull;
+        stagingIdleSinceMs_ = UINT64_MAX;
+        detiler = detiler_;
+    }
+    return detiler->TrimIdleBuffers();
 }
 
 HRESULT Rdna2AsyncTextureUploader::WaitForFence(UINT64 fenceValue, DWORD timeoutMs) noexcept
@@ -1669,6 +1668,7 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                         result = hr;
                         break;
                     }
+                    stagingIdleSinceMs_ = 0ull;
                     const HRESULT recHr = detiler_->RecordTextureDetileUploadBatch(
                         *slot.list.Get(), reqs.data(), reqs.size(), slot.retainedResources, jobResults.data());
                     size_t okCount = 0u;
@@ -1741,7 +1741,6 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                     nextSlotCursor_ = (slotIdx + 1u) % ring_.size();
                     executeCalls_.fetch_add(1u, std::memory_order_relaxed);
                     lastSubmittedFence_.store(fenceVal, std::memory_order_release);
-                    lastSubmitTickMs_.store(GetTickCount64(), std::memory_order_release);
                     signaledFence = fenceVal;
                     result = S_OK;
                     break;

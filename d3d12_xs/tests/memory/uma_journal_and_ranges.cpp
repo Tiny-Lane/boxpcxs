@@ -6,7 +6,7 @@
 // Behavioral coverage: UMA memoization (Win32 & XMem WriteWatch), span
 // coalescing, WC streaming hash parity, windowed/physical SRV backing,
 // >4 MiB ring partial-range replay, DirectStorage wakeup reclaim, WB hash
-// and SimpleTableCache, and out-of-order deferred GPU-write journal +
+// and token inspection, and out-of-order deferred GPU-write journal +
 // generation parity (formerly Phase 7A, 13A, 14, and Phase 30 Parts A/E/F).
 
 namespace pc_compat::uma_coherency_test {
@@ -287,13 +287,12 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
     const UINT ordinaryFirst = refresh();
     const auto afterScan = SnapshotUmaBufferRefreshStats();
     const UINT ordinarySecond = refresh();
-    const auto afterMemo = SnapshotUmaBufferRefreshStats();
+    const auto afterRepeat = SnapshotUmaBufferRefreshStats();
     if (ordinaryFirst != 0u || ordinarySecond != 0u ||
         afterScan.tableBufferSrvsSeen != beforeOrdinary.tableBufferSrvsSeen + 2u ||
-        afterScan.tableMemoHits != beforeOrdinary.tableMemoHits ||
-        afterMemo.tableBufferSrvsSeen != afterScan.tableBufferSrvsSeen ||
-        afterMemo.tableMemoHits != afterScan.tableMemoHits + 1u) {
-        std::puts("FAIL: DEMO-PERF-01 ordinary SRV table memo");
+        afterRepeat.tableBufferSrvsSeen != afterScan.tableBufferSrvsSeen + 2u ||
+        afterRepeat.tokenInspectHits != afterScan.tokenInspectHits + 2u) {
+        std::puts("FAIL: DEMO-PERF-01 ordinary SRV token reuse");
         return 1;
     }
     std::array<Bridge::CpuMirrorToken, kMaxTableScanSlots> preScanned{};
@@ -312,15 +311,15 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
         std::span<const Bridge::CpuMirrorToken>(preScanned.data(), wideScan.prefixTokenCount));
     const auto afterWide = SnapshotUmaBufferRefreshStats();
     (void)RefreshTranslatedTableUmaBuffers(ctx1, &bridge, wideBase, resolvedWideCount);
-    const auto afterWideMemo = SnapshotUmaBufferRefreshStats();
+    const auto afterWideDirect = SnapshotUmaBufferRefreshStats();
     if (resolvedWideCount != kTailSrvSlot + 1u ||
         afterWide.tableBufferSrvsSeen != beforeWide.tableBufferSrvsSeen + 1u ||
-        afterWideMemo.tableMemoHits != afterWide.tableMemoHits + 1u ||
-        afterWideMemo.tableBufferSrvsSeen != afterWide.tableBufferSrvsSeen) {
+        afterWideDirect.tableBufferSrvsSeen != afterWide.tableBufferSrvsSeen + 1u ||
+        afterWideDirect.tokenInspectHits != afterWide.tokenInspectHits + 1u) {
         std::puts("FAIL: DEMO-PERF-01 narrowed wide table dropped an SRV or disagreed with the direct scan");
         return 1;
     }
-    std::puts("PASS: DEMO-PERF-01 narrowed wide table retains the tail SRV and shares the direct-scan memo");
+    std::puts("PASS: DEMO-PERF-01 narrowed wide table retains the tail SRV in both scanned and direct paths");
     constexpr UINT kMediumTableCount = 257u;
     const DescriptorTableScan mediumScan = ScanDescriptorTableTokens(
         tableBase, kMediumTableCount, false, preScanned);
@@ -337,12 +336,12 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
     const UINT mediumFirst = refreshMediumPreScanned();
     const auto afterMediumScan = SnapshotUmaBufferRefreshStats();
     const UINT mediumSecond = refreshMediumPreScanned();
-    const auto afterMediumMemo = SnapshotUmaBufferRefreshStats();
+    const auto afterMediumRepeat = SnapshotUmaBufferRefreshStats();
     if (mediumFirst != 0u || mediumSecond != 0u ||
         afterMediumScan.tableBufferSrvsSeen != beforeMediumPrefix.tableBufferSrvsSeen + 2u ||
-        afterMediumMemo.tableBufferSrvsSeen != afterMediumScan.tableBufferSrvsSeen ||
-        afterMediumMemo.tableMemoHits != afterMediumScan.tableMemoHits + 1u) {
-        std::puts("FAIL: DEMO-PERF-01 257-token pre-scan and UMA memo");
+        afterMediumRepeat.tableBufferSrvsSeen != afterMediumScan.tableBufferSrvsSeen + 2u ||
+        afterMediumRepeat.tokenInspectHits != afterMediumScan.tokenInspectHits + 2u) {
+        std::puts("FAIL: DEMO-PERF-01 257-token pre-scan and SRV inspection");
         return 1;
     }
     const DescriptorTableScan fullScan = ScanDescriptorTableTokens(
@@ -360,13 +359,12 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
     const UINT preScannedFirst = refreshPreScanned();
     const auto afterPreScannedScan = SnapshotUmaBufferRefreshStats();
     const UINT preScannedSecond = refreshPreScanned();
-    const auto afterPreScannedMemo = SnapshotUmaBufferRefreshStats();
+    const auto afterPreScannedRepeat = SnapshotUmaBufferRefreshStats();
     if (preScannedFirst != 0u || preScannedSecond != 0u ||
         afterPreScannedScan.tableBufferSrvsSeen != beforePreScanned.tableBufferSrvsSeen + 2u ||
-        afterPreScannedScan.tableMemoHits != beforePreScanned.tableMemoHits ||
-        afterPreScannedMemo.tableBufferSrvsSeen != afterPreScannedScan.tableBufferSrvsSeen ||
-        afterPreScannedMemo.tableMemoHits != afterPreScannedScan.tableMemoHits + 1u) {
-        std::puts("FAIL: DEMO-PERF-01 512-token pre-scan and UMA memo");
+        afterPreScannedRepeat.tableBufferSrvsSeen != afterPreScannedScan.tableBufferSrvsSeen + 2u ||
+        afterPreScannedRepeat.tokenInspectHits != afterPreScannedScan.tokenInspectHits + 2u) {
+        std::puts("FAIL: DEMO-PERF-01 512-token pre-scan and SRV inspection");
         return 1;
     }
 
@@ -383,9 +381,9 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
     memory[kCpuPageBytes / sizeof(uint32_t)] = kStatic;
     const UINT synced1 = refresh();
     const auto afterRegister = SnapshotUmaBufferRefreshStats();
-    if (synced1 != 1u || afterRegister.tableMemoHits != afterPreScannedMemo.tableMemoHits ||
-        afterRegister.tableRefreshSpans != afterPreScannedMemo.tableRefreshSpans + 1u) {
-        std::puts("FAIL: DEMO-PERF-01 registry mutation did not invalidate both SRV memos");
+    if (synced1 != 1u || afterRegister.tokenInspectHits != afterPreScannedRepeat.tokenInspectHits ||
+        afterRegister.tableRefreshSpans != afterPreScannedRepeat.tableRefreshSpans + 1u) {
+        std::puts("FAIL: DEMO-PERF-01 registry mutation did not invalidate the prior SRV token results");
         return 1;
     }
 
@@ -456,7 +454,7 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
         std::puts("FAIL: DEMO-PERF-01 newly registered CPU data did not reach the GPU");
         return 1;
     }
-    std::printf("PASS: DEMO-PERF-01 ordinary table memo hits +1, registry epoch %llu -> %llu, GPU=0x%08X\n",
+    std::printf("PASS: DEMO-PERF-01 ordinary SRV token reuse, registry epoch %llu -> %llu, GPU=0x%08X\n",
                 static_cast<unsigned long long>(beforeRegister),
                 static_cast<unsigned long long>(registry->MutationEpoch()), gpuVal1);
 
@@ -1505,7 +1503,7 @@ int RunDirectStorageWakeupAndGpuWrittenReclaim()
     return 0;
 }
 
-// Historical ID: Phase 13A (fast WB hash, handle-agnostic SimpleTableCache, and >4 MiB XMem WW ring).
+// Historical ID: Phase 13A (fast WB hash, handle-agnostic SRV inspection, and >4 MiB XMem WW ring).
 int RunWbHashTableCacheAndLargeWwRing()
 {
     using namespace pc_compat::d3d12_internal;
@@ -1555,7 +1553,7 @@ int RunWbHashTableCacheAndLargeWwRing()
         return ReturnTestSkip("PHASE13A no D3D12 device");
     }
 
-    // Part 2: SimpleTableCache hits across distinct titleHandle addresses with identical SRV tokens.
+    // Part 2: Identical SRV tokens reuse inspection across distinct title handles.
     {
         using Bridge = pc_compat::ScarlettDescriptorBridge;
         const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1651,12 +1649,12 @@ int RunWbHashTableCacheAndLargeWwRing()
             tCtx.deferSyncToSubmit = true;
 
             (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, handleA, 4u);
-            const UINT64 memoBefore = SnapshotUmaBufferRefreshStats().tableMemoHits;
+            const auto before = SnapshotUmaBufferRefreshStats();
             (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, handleB, 4u);
-            const UINT64 memoAfter = SnapshotUmaBufferRefreshStats().tableMemoHits;
-            if (memoAfter != memoBefore + 1ull) {
-                std::printf("FAIL: PHASE13A SimpleTableCache missed identical SRV tokens across distinct titleHandle (%llu -> %llu)\n",
-                    static_cast<unsigned long long>(memoBefore), static_cast<unsigned long long>(memoAfter));
+            const auto after = SnapshotUmaBufferRefreshStats();
+            if (after.tokenInspectHits != before.tokenInspectHits + 1ull ||
+                after.listCacheHits != before.listCacheHits + 1ull) {
+                std::puts("FAIL: PHASE13A copied SRV token did not reuse inspection and deferred binding");
                 return 1;
             }
         }
@@ -1836,11 +1834,11 @@ int RunWbHashTableCacheAndLargeWwRing()
         }
     }
 
-    std::puts("PASS: PHASE13A fast WB hash, SimpleTableCache handle-agnostic memo, and >4MiB O(dirty) WW ring + MEM_RESERVE skip verified");
+    std::puts("PASS: PHASE13A fast WB hash, handle-agnostic SRV inspection, and >4MiB O(dirty) WW ring + MEM_RESERVE skip verified");
     return 0;
 }
 
-// Historical ID: Phase 14 (AVX2 WC hash, SimpleTableCache same-list skip, non-gap-merge, RO-split WB).
+// Historical ID: Phase 14 (AVX2 WC hash, deferred table refresh reuse, non-gap-merge, RO-split WB).
 int RunUmaTableCacheRoSubsetAndAvx2()
 {
     using namespace pc_compat::d3d12_internal;
@@ -1899,8 +1897,8 @@ int RunUmaTableCacheRoSubsetAndAvx2()
         return ReturnTestSkip("PHASE14 no D3D12 device");
     }
 
-    // Part 2: SimpleTableCache same-list repeat skip, ForgetUmaListRefs invalidation,
-    // and immunity to unrelated heap-epoch bumps.
+    // Part 2: Token inspection and deferred binding reuse across repeated
+    // table scans, including invalidation after list Forget and registry updates.
     {
         using Bridge = pc_compat::ScarlettDescriptorBridge;
         const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1992,28 +1990,24 @@ int RunUmaTableCacheRoSubsetAndAvx2()
             tCtx.deferGpuCopyToPrologue = true;
             tCtx.deferSyncToSubmit = true;
 
-            // Call 1 (miss): populates SimpleTableCache and records 1 deferred ref.
-            const auto st0 = SnapshotUmaBufferRefreshStats();
+            // The token result and deferred binding may both be reused on
+            // the same list, but every scan still checks the current table.
+            const auto beforeFirst = SnapshotUmaBufferRefreshStats();
             (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
-            const auto st1 = SnapshotUmaBufferRefreshStats();
-            if (st1.calls != st0.calls + 1ull) {
+            const auto afterFirst = SnapshotUmaBufferRefreshStats();
+            if (afterFirst.calls != beforeFirst.calls + 1ull) {
                 std::puts("FAIL: PHASE14 Part 2 initial table scan did not record buffer ref");
                 return 1;
             }
-
-            // Call 2 (same list/gen): MUST hit same-list repeat skip (memo +1, calls +0).
             (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
-            const auto st2 = SnapshotUmaBufferRefreshStats();
-            if (st2.tableMemoHits != st1.tableMemoHits + 1ull || st2.calls != st1.calls) {
-                std::printf("FAIL: PHASE14 Part 2 same-list skip failed (memo %llu->%llu calls %llu->%llu)\n",
-                    static_cast<unsigned long long>(st1.tableMemoHits),
-                    static_cast<unsigned long long>(st2.tableMemoHits),
-                    static_cast<unsigned long long>(st1.calls),
-                    static_cast<unsigned long long>(st2.calls));
+            const auto afterRepeat = SnapshotUmaBufferRefreshStats();
+            if (afterRepeat.tokenInspectHits != afterFirst.tokenInspectHits + 1ull ||
+                afterRepeat.listCacheHits != afterFirst.listCacheHits + 1ull) {
+                std::puts("FAIL: PHASE14 Part 2 repeat lost the token and list binding");
                 return 1;
             }
 
-            // Unrelated CreateHeap bumps curMirrorVer.heaps: SimpleTableCache MUST stay hot!
+            // An unrelated heap allocation leaves the token record current.
             Bridge::HeapOptions extraOpts{};
             extraOpts.xboxCpu = {extraCpuBase, inc};
             extraOpts.mirrorXboxCpu = true;
@@ -2022,38 +2016,41 @@ int RunUmaTableCacheRoSubsetAndAvx2()
                 return 1;
             }
             (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
-            const auto st3 = SnapshotUmaBufferRefreshStats();
-            if (st3.tableMemoHits != st2.tableMemoHits + 1ull || st3.calls != st2.calls) {
-                std::puts("FAIL: PHASE14 Part 2 unrelated CreateHeap evicted SimpleTableCache");
+            const auto afterHeap = SnapshotUmaBufferRefreshStats();
+            if (afterHeap.tokenInspectHits != afterRepeat.tokenInspectHits + 1ull ||
+                afterHeap.listCacheHits != afterRepeat.listCacheHits + 1ull) {
+                std::puts("FAIL: PHASE14 Part 2 unrelated heap invalidated the token or list binding");
                 return 1;
             }
 
-            // ForgetUmaListRefs MUST invalidate same-list repeat skip so buffer is re-recorded!
+            const auto hasSpan = [&](ID3D12Resource* resource, UINT64 titleBase) {
+                SubmissionUmaPlan plan{};
+                const UmaSubmittedListKey keys[] = {{tCtx.listKey, tCtx.listIdentity, tCtx.listGeneration}};
+                BuildSubmissionUmaPlan(device.Get(), keys, false, plan);
+                return std::any_of(plan.entries.begin(), plan.entries.end(), [&](const auto& entry) {
+                    return entry.nativeBuffer == resource && entry.titleBaseAddr == titleBase &&
+                        entry.begin == 0ull && entry.end == 4096ull;
+                });
+            };
+
             ForgetUmaListRefs(tCtx.listKey);
-            (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
-            const auto st4 = SnapshotUmaBufferRefreshStats();
-            if (st4.tableMemoHits != st3.tableMemoHits + 1ull || st4.calls != st3.calls + 1ull) {
-                std::printf("FAIL: PHASE14 Part 2 ForgetUmaListRefs did not re-record (memo %llu->%llu calls %llu->%llu)\n",
-                    static_cast<unsigned long long>(st3.tableMemoHits),
-                    static_cast<unsigned long long>(st4.tableMemoHits),
-                    static_cast<unsigned long long>(st3.calls),
-                    static_cast<unsigned long long>(st4.calls));
+            if (hasSpan(srvBuf.Get(), reinterpret_cast<UINT64>(srvMem))) {
+                std::puts("FAIL: PHASE14 Part 2 ForgetUmaListRefs retained an old binding");
                 return 1;
             }
-
-            // New listGeneration MUST also re-record into the bucket while keeping table memo hit!
+            (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
+            if (!hasSpan(srvBuf.Get(), reinterpret_cast<UINT64>(srvMem))) {
+                std::puts("FAIL: PHASE14 Part 2 Forgotten list did not re-record the buffer");
+                return 1;
+            }
             tCtx.listGeneration = 2ull;
             (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
-            const auto st5 = SnapshotUmaBufferRefreshStats();
-            if (st5.tableMemoHits != st4.tableMemoHits + 1ull || st5.calls != st4.calls + 1ull) {
-                std::puts("FAIL: PHASE14 Part 2 new listGeneration did not re-record");
+            if (!hasSpan(srvBuf.Get(), reinterpret_cast<UINT64>(srvMem))) {
+                std::puts("FAIL: PHASE14 Part 2 new list generation did not record the buffer");
                 return 1;
             }
 
-            // Subtest 9 (A02): SimpleTableCache cross-epoch local proof.
-            // 9a: unrelated registration bumps the epoch; the cached entry's
-            // spans still match current registration facts, so the proof
-            // reuses it through the same-list omission path.
+            // A registry epoch change revalidates the binding on the next scan.
             void* unrelMem = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (!unrelMem) return 1;
             struct VoidMemGuard { void* p; ~VoidMemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } unrelGuard{unrelMem};
@@ -2064,42 +2061,32 @@ int RunUmaTableCacheRoSubsetAndAvx2()
             }
             auto regUnrel = reg->Register(reinterpret_cast<UINT64>(unrelMem), 4096ull, unrelBuf.Get());
             if (!regUnrel.Valid()) {
-                std::puts("FAIL: PHASE14 Part 2 subtest 9a unrelated registration failed");
+                std::puts("FAIL: PHASE14 Part 2 unrelated registration failed");
                 return 1;
             }
-            {
-                const auto b = SnapshotUmaBufferRefreshStats();
-                (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
-                const auto a = SnapshotUmaBufferRefreshStats();
-                if (a.tablePlanLocalProofHits != b.tablePlanLocalProofHits + 1ull ||
-                    a.tablePlanMisses != b.tablePlanMisses || a.calls != b.calls) {
-                    std::puts("FAIL: PHASE14 Part 2 subtest 9a cross-epoch proof did not reuse the table entry");
-                    return 1;
-                }
+            const auto beforeEpoch = SnapshotUmaBufferRefreshStats();
+            (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
+            if (SnapshotUmaBufferRefreshStats().tokenInspectMisses != beforeEpoch.tokenInspectMisses + 1ull ||
+                !hasSpan(srvBuf.Get(), reinterpret_cast<UINT64>(srvMem))) {
+                std::puts("FAIL: PHASE14 Part 2 registry epoch did not revalidate the existing binding");
+                return 1;
             }
-            // 9c: superseding registration for srvBuf fails the proof closed
-            // and rebuilds with the new span.
+
+            // A newer registration of the same resource must use its new VA.
             void* newMem = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (!newMem) return 1;
             VoidMemGuard newGuard{newMem};
             auto regNew = reg->Register(reinterpret_cast<UINT64>(newMem), 4096ull, srvBuf.Get());
             if (!regNew.Valid()) {
-                std::puts("FAIL: PHASE14 Part 2 subtest 9c replacement registration failed");
+                std::puts("FAIL: PHASE14 Part 2 replacement registration failed");
                 return 1;
             }
-            {
-                const auto b = SnapshotUmaBufferRefreshStats();
-                (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
-                const auto a = SnapshotUmaBufferRefreshStats();
-                if (a.tablePlanLocalProofFailures != b.tablePlanLocalProofFailures + 1ull ||
-                    a.tablePlanLocalProofHits != b.tablePlanLocalProofHits ||
-                    a.tablePlanMisses != b.tablePlanMisses + 1ull) {
-                    std::puts("FAIL: PHASE14 Part 2 subtest 9c superseded token did not fail the proof closed");
-                    return 1;
-                }
+            (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
+            if (!hasSpan(srvBuf.Get(), reinterpret_cast<UINT64>(newMem))) {
+                std::puts("FAIL: PHASE14 Part 2 replacement VA did not enter the submission plan");
+                return 1;
             }
-            // 9d: a resolved-but-unregistered SRV is a negative dependency;
-            // the rebuilt entry is ineligible until the buffer registers.
+            // An ordinary SRV gains an UMA span when its backing registers.
             void* negMem = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (!negMem) return 1;
             VoidMemGuard negGuard{negMem};
@@ -2120,35 +2107,19 @@ int RunUmaTableCacheRoSubsetAndAvx2()
                 1u, {static_cast<SIZE_T>(visBase + inc)}, {static_cast<SIZE_T>(cpuBase + inc)},
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
-            auto regUnrel2 = reg->Register(reinterpret_cast<UINT64>(unrelMem), 4096ull, unrelBuf.Get());
-            if (!regUnrel2.Valid()) {
-                std::puts("FAIL: PHASE14 Part 2 subtest 9d second unrelated registration failed");
+            if (hasSpan(negBuf.Get(), reinterpret_cast<UINT64>(negMem))) {
+                std::puts("FAIL: PHASE14 Part 2 unregistered buffer entered the submission plan");
                 return 1;
-            }
-            {
-                const auto b = SnapshotUmaBufferRefreshStats();
-                (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
-                const auto a = SnapshotUmaBufferRefreshStats();
-                if (a.tablePlanLocalProofDisqualified != b.tablePlanLocalProofDisqualified + 1ull ||
-                    a.tablePlanLocalProofHits != b.tablePlanLocalProofHits) {
-                    std::puts("FAIL: PHASE14 Part 2 subtest 9d negative dependency did not disqualify the proof");
-                    return 1;
-                }
             }
             auto regNeg = reg->Register(reinterpret_cast<UINT64>(negMem), 4096ull, negBuf.Get());
             if (!regNeg.Valid()) {
-                std::puts("FAIL: PHASE14 Part 2 subtest 9d negative buffer registration failed");
+                std::puts("FAIL: PHASE14 Part 2 ordinary buffer registration failed");
                 return 1;
             }
-            {
-                const auto b = SnapshotUmaBufferRefreshStats();
-                (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
-                const auto a = SnapshotUmaBufferRefreshStats();
-                if (a.tablePlanMisses != b.tablePlanMisses + 1ull ||
-                    a.attrPlanInvalidLocal <= b.attrPlanInvalidLocal) {
-                    std::puts("FAIL: PHASE14 Part 2 subtest 9d registered buffer did not enter the rebuilt plan");
-                    return 1;
-                }
+            (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 4u);
+            if (!hasSpan(negBuf.Get(), reinterpret_cast<UINT64>(negMem))) {
+                std::puts("FAIL: PHASE14 Part 2 registered buffer did not enter the submission plan");
+                return 1;
             }
         }
     }
@@ -2423,7 +2394,7 @@ int RunUmaTableCacheRoSubsetAndAvx2()
     // Raw-device fixture bypasses ScarlettDevice teardown; release process-global
     // UMA prologue/staging references so later Debug Layer device creation works.
     pc_compat::d3d12_internal::ForgetUmaBufferPrologueDevice(device.Get());
-    std::puts("PASS: PHASE14 AVX2 WC hash, SimpleTableCache same-list skip, non-gap-merge, RO-split WB, and mixed hot/cold O(1) armed-subset skip verified");
+    std::puts("PASS: PHASE14 AVX2 WC hash, deferred table refresh reuse, non-gap-merge, RO-split WB, and mixed hot/cold O(1) armed-subset skip verified");
     return 0;
 }
 
@@ -2914,11 +2885,11 @@ void RegisterUmaJournalAndRangesCases(std::vector<pc_compat::test_runner::CaseSp
         []() { return RunDirectStorageWakeupAndGpuWrittenReclaim(); }));
     cases.push_back(MakeCaseSpec(
         "uma-wb-hash-table-cache-large-ww-ring", "memory", "uma,ranges,write-watch", kGpuXmemDeps, true, true, false,
-        "Fast WB hash parity, SimpleTableCache handle-agnostic memo, and >4 MiB XMem WW ring",
+        "Fast WB hash parity, handle-agnostic SRV inspection, and >4 MiB XMem WW ring",
         []() { return RunWbHashTableCacheAndLargeWwRing(); }));
     cases.push_back(MakeCaseSpec(
         "uma-table-cache-ro-subset-avx2", "memory", "uma,ranges,ro-guard", kDepGpu, true, true, false,
-        "AVX2 WC hash, SimpleTableCache same-list skip, non-gap-merge, and RO-split WB",
+        "AVX2 WC hash, deferred table refresh reuse, non-gap-merge, and RO-split WB",
         []() { return RunUmaTableCacheRoSubsetAndAvx2(); }));
     cases.push_back(MakeCaseSpec(
         "uma-journal-out-of-order-and-gen-parity", "memory", "uma,journal", kDepGpu, true, true, false,

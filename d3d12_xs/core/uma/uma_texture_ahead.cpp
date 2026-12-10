@@ -39,7 +39,6 @@ namespace {
 
 constexpr UINT64 kDefaultStagingChunkBytes = 4ull * 1024ull * 1024ull;
 constexpr UINT64 kMaxPooledStagingTotalBytes = 16ull * 1024ull * 1024ull;
-constexpr UINT64 kAutoIdleStagingFloorBytes = 4ull * 1024ull * 1024ull;
 constexpr size_t kMaxPooledStagingChunks = 4u;
 constexpr UINT64 kStagingAlignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
 constexpr UINT kMaxDedupSubresourcesPerTexture = 256u;
@@ -1499,6 +1498,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatchSingle(
                     auto& candidate = ring_[idx];
                     if (!candidate.inFlight && !candidate.recording) {
                         candidate.recording = true;
+                        stagingIdleSinceMs_ = 0ull;
                         nextSlotCursor_ = (idx + 1u) % kRingSize;
                         claimedIdx = idx;
                         acquireHr = S_OK;
@@ -1683,7 +1683,6 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatchSingle(
 size_t UmaTextureAheadUploader::PollCompleted() noexcept
 {
     CompletedCallbacks readyCallbacks{};
-    bool anyActive = false;
     {
         std::lock_guard<std::mutex> lock(ringMutex_);
         if (!fence_) {
@@ -1692,39 +1691,30 @@ size_t UmaTextureAheadUploader::PollCompleted() noexcept
         const UINT64 rawCompleted = fence_->GetCompletedValue();
         const bool deviceRemoved = (rawCompleted == UINT64_MAX);
         CollectCompletedLocked(deviceRemoved ? 0ull : rawCompleted, deviceRemoved, readyCallbacks);
-        for (const auto& s : ring_) {
-            if (s.inFlight || s.recording) {
-                anyActive = true;
-                break;
-            }
-        }
     }
     const size_t count = readyCallbacks.count;
     DispatchCallbacks(readyCallbacks);
-    if (count > 0u && !anyActive) {
-        static_cast<void>(TrimIdleStaging(kAutoIdleStagingFloorBytes));
-    }
     return count;
 }
 
-UINT64 UmaTextureAheadUploader::TrimIdleStaging(UINT64 keepFloorBytes) noexcept
+UINT64 UmaTextureAheadUploader::TrimIdleStaging(UINT64 nowMs) noexcept
 {
-    const UINT64 effectiveFloor = (std::min)(keepFloorBytes, kAutoIdleStagingFloorBytes);
     std::shared_ptr<MappedUploadChunk> droppedActive;
-    UINT64 unpooledFreedBytes = 0ull;
     {
-        std::lock_guard<std::mutex> lock(stagingMutex_);
-        if (activeStagingChunk_ && activeStagingChunk_.use_count() == 1 &&
-            (effectiveFloor == 0ull || activeStagingChunk_->capacityBytes > effectiveFloor)) {
-            if (!activeStagingChunk_->pooled) {
-                unpooledFreedBytes = activeStagingChunk_->capacityBytes;
-            }
-            droppedActive = std::move(activeStagingChunk_);
-            activeStagingOffset_ = 0ull;
+        std::lock_guard<std::mutex> ringLock(ringMutex_);
+        if (stagingIdleSinceMs_ == UINT64_MAX ||
+            std::any_of(ring_.begin(), ring_.end(), [](const RingSlot& slot) { return slot.inFlight || slot.recording; })) {
+            return 0ull;
         }
+        if (stagingIdleSinceMs_ == 0ull) stagingIdleSinceMs_ = nowMs;
+        if (nowMs < stagingIdleSinceMs_ + 2000ull) return 0ull;
+        stagingIdleSinceMs_ = UINT64_MAX;
+        std::lock_guard<std::mutex> lock(stagingMutex_);
+        droppedActive = std::move(activeStagingChunk_);
+        activeStagingOffset_ = 0ull;
     }
     droppedActive.reset();
-    return unpooledFreedBytes + stagingPool_.TrimToBytes(effectiveFloor);
+    return stagingPool_.TrimToBytes(0ull);
 }
 
 HRESULT UmaTextureAheadUploader::Shutdown(DWORD timeoutMs) noexcept
@@ -1760,7 +1750,11 @@ HRESULT UmaTextureAheadUploader::Shutdown(DWORD timeoutMs) noexcept
         unretiredUploads_.reset();
     }
     DispatchCallbacks(remaining);
-    static_cast<void>(TrimIdleStaging());
+    {
+        std::lock_guard<std::mutex> lock(stagingMutex_);
+        activeStagingChunk_.reset();
+        activeStagingOffset_ = 0ull;
+    }
     stagingPool_.Clear();
     return S_OK;
 }
@@ -2817,14 +2811,28 @@ void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept
     pc_compat::uma_upload::RegisterTranslatedAsyncUploadHooks(hooks);
 }
 
-void PollTranslatedAsyncUploads() noexcept
+size_t PollTranslatedAsyncUploads() noexcept
 {
+    size_t completed = 0u;
     static_cast<void>(TranslatedAsyncUploadManager::Instance().VisitActive(
-        [](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
-            if (det) static_cast<void>(det->PollCompleted());
-            if (copy) static_cast<void>(copy->PollCompleted());
+        [&](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
+            if (det) completed += det->PollCompleted();
+            if (copy) completed += copy->PollCompleted();
             return S_OK;
         }));
+    return completed;
+}
+
+UINT64 TrimIdleTranslatedAsyncUploadStaging(UINT64 nowMs) noexcept
+{
+    UINT64 released = 0ull;
+    static_cast<void>(TranslatedAsyncUploadManager::Instance().VisitActive(
+        [&](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
+            if (det) released += det->TrimIdleStaging(nowMs);
+            if (copy) released += copy->TrimIdleStaging(nowMs);
+            return S_OK;
+        }));
+    return released;
 }
 
 } // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal

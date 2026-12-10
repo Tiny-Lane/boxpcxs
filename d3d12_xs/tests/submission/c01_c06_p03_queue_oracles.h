@@ -717,6 +717,9 @@ inline pc_compat::test_runner::CaseResult RunC06ConcurrentRemapAndVirtualProtect
         }
         {
             const pc_compat::DeferredCompletionWrite64 outWrite{vaE + 65536ull, kEOutVal};
+            const auto guardBefore = roGuard.QueryPageState(vaE + 65536ull);
+            MEMORY_BASIC_INFORMATION beforeRegion{};
+            (void)::VirtualQuery(granule1E, &beforeRegion, sizeof(beforeRegion));
             const uint64_t gateRejectBeforeE = detail::g_oraclePublishGateRejectCount.load(std::memory_order_relaxed);
             const uint64_t faultBeforeE = detail::g_oraclePublishFaultCount.load(std::memory_order_relaxed);
             HRESULT hrE = E_FAIL;
@@ -738,17 +741,22 @@ inline pc_compat::test_runner::CaseResult RunC06ConcurrentRemapAndVirtualProtect
                 statusE != HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) || pubE != 0ull || rejectedE != 1ull ||
                 (faultDeltaE == 1ull && !cacheClearedE) ||
                 roValueE != 0x0B0B0B0B0B0B0B0Bull || rwValueE != kEInVal) {
-                (void)::VirtualProtect(granule1E, 65536u, PAGE_READWRITE, &oldProt);
                 // Distinguish an actual write from a completion/status race or a missing gate call.
-                char message[256]{};
+                MEMORY_BASIC_INFORMATION afterRegion{};
+                (void)::VirtualQuery(granule1E, &afterRegion, sizeof(afterRegion));
+                (void)::VirtualProtect(granule1E, 65536u, PAGE_READWRITE, &oldProt);
+                char message[384]{};
                 std::snprintf(message, sizeof(message),
                     "C06 Part E RO rejection: submit=%u hr=0x%08lX status=0x%08lX pub=%llu "
-                    "rejected=%llu fault=%llu cacheCleared=%u ro=0x%llX rw=0x%llX",
+                    "rejected=%llu fault=%llu cacheCleared=%u ro=0x%llX rw=0x%llX "
+                    "guard=%u pfn=%u epoch=%llu protect=0x%lX->0x%lX allocation=%p",
                     static_cast<unsigned>(submittedE), static_cast<unsigned long>(hrE),
                     static_cast<unsigned long>(statusE), static_cast<unsigned long long>(pubE),
                     static_cast<unsigned long long>(rejectedE), static_cast<unsigned long long>(faultDeltaE),
                     static_cast<unsigned>(cacheClearedE), static_cast<unsigned long long>(roValueE),
-                    static_cast<unsigned long long>(rwValueE));
+                    static_cast<unsigned long long>(rwValueE), static_cast<unsigned>(guardBefore.armed),
+                    guardBefore.pfnSlot, static_cast<unsigned long long>(guardBefore.epoch),
+                    beforeRegion.Protect, afterRegion.Protect, beforeRegion.AllocationBase);
                 return CaseResult::Fail(message);
             }
         }
@@ -1168,14 +1176,14 @@ inline pc_compat::test_runner::CaseResult RunP03SubmissionEnvelopeAndTransientLe
         p1.hasValueWaits = false;
         p2.accessEnvelope.touchedMirroredHeaps = {heapB, heapA};
         p2.hasValueWaits = true;
-        if (!p1.MergeFrom(std::move(p2))) {
-            return CaseResult::Fail("QueueSubmissionPacket::MergeFrom failed");
+        if (!p1.MergeOrderedAsync(std::move(p2))) {
+            return CaseResult::Fail("QueueSubmissionPacket::MergeOrderedAsync failed");
         }
         if (p1.accessEnvelope.touchedMirroredHeaps.size() != 2u ||
             p1.accessEnvelope.touchedMirroredHeaps[0] != heapA ||
             p1.accessEnvelope.touchedMirroredHeaps[1] != heapB ||
             !p1.hasValueWaits) {
-            return CaseResult::Fail("QueueSubmissionPacket::MergeFrom lost envelope/sync fields");
+            return CaseResult::Fail("QueueSubmissionPacket::MergeOrderedAsync lost envelope/sync fields");
         }
     }
 

@@ -22,10 +22,7 @@
 
 namespace pc_compat::translated_shader_cache {
 
-class PackCache;
-struct PackIndexEntry;
 struct StaticSamplerSpec;
-struct TranslatedComputePlan;
 
 // Canonical 10-word representation of a normalized desktop static sampler
 // state (filter, address U/V/W, MipLODBias bits, MaxAnisotropy, comparison,
@@ -77,9 +74,6 @@ struct TranslationCacheTelemetry {
     uint64_t rootSigInternHits = 0ull;
     uint64_t rootSigInternMisses = 0ull;
     uint64_t rootSigInternEntries = 0ull;
-    uint64_t computePlanHits = 0ull;
-    uint64_t computePlanMisses = 0ull;
-    uint64_t computePlanEntries = 0ull;
     uint64_t deviceFeatureCacheHits = 0ull;
     uint64_t deviceFeatureCacheMisses = 0ull;
 };
@@ -113,22 +107,7 @@ HRESULT InternTranslatedRootSignature(
     Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRoot,
     std::shared_ptr<const std::vector<uint8_t>>& outSerializedBlob) noexcept;
 
-// Immutable compute binding plan + root signature reuse cache keyed by
-// (device, pack, pack-entry).
-[[nodiscard]] bool LookupCachedComputePlan(
-    ID3D12Device* device,
-    const PackCache* pack,
-    const PackIndexEntry* entry,
-    Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRoot,
-    std::shared_ptr<const TranslatedComputePlan>& outPlan) noexcept;
-void StoreCachedComputePlan(
-    ID3D12Device* device,
-    const PackCache* pack,
-    const PackIndexEntry* entry,
-    const Microsoft::WRL::ComPtr<ID3D12RootSignature>& root,
-    const std::shared_ptr<const TranslatedComputePlan>& plan) noexcept;
-
-// Releases all cached COM root signatures, compute plans, feature flags, and
+// Releases all cached COM root signatures, feature flags, and
 // primed sampler metadata associated with a device before device teardown.
 void ReleaseDeviceTranslationCaches(ID3D12Device* device) noexcept;
 

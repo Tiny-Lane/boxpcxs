@@ -2229,11 +2229,9 @@ int RunRootPoolMemMappedSplitAndEviction()
 
         {
             // Part N7e (R25d):
-            // UmaRootBufferPool MUST NEVER evict live mapped or MEM_RESERVE/isDemandReserve
-            // gpuWritten entries, even after >10k useSeq advances. There is no budget sweep:
-            // dead MEM_FREE reclamation happens only under pool-capacity pressure on insertion
-            // (covered in Part N7b), so this part verifies lookup survival of the live,
-            // demand-reserve, and decommitted entries only.
+            // Runtime age sweeps must retain live, demand-reserve, or decommitted UAV
+            // contents and held SRVs. Only dead GPU-written and cold GPU-idle SRV
+            // backings can be discarded.
             using pc_compat::scarlett_compute::ResolvedRootGpuVa;
             using pc_compat::scarlett_compute::UmaRootBufferPool;
             constexpr SIZE_T kN7eAlloc2m = 2u * 1024u * 1024u;
@@ -2265,10 +2263,11 @@ int RunRootPoolMemMappedSplitAndEviction()
             const UINT64 n7eVaFreed = alignUp1m(n7eFreed);
             const UINT64 n7eVaSrv = alignUp1m(n7eSrv);
 
-            UmaRootBufferPool rtPool(kN7eTile1m, 64ull * 1024ull * 1024ull);
+            UmaRootBufferPool rtPool;
             ID3D12Resource* liveResPtr = nullptr;
             ID3D12Resource* demandResPtr = nullptr;
             ID3D12Resource* decommitResPtr = nullptr;
+            ResolvedRootGpuVa heldSrv{};
             {
                 ResolvedRootGpuVa rLive{}, rDemand{}, rDecommit{}, rFreed{}, rSrv{};
                 const bool okInit =
@@ -2290,18 +2289,24 @@ int RunRootPoolMemMappedSplitAndEviction()
                 liveResPtr = rLive.resource.Get();
                 demandResPtr = rDemand.resource.Get();
                 decommitResPtr = rDecommit.resource.Get();
-                // Advance useSeq_ by > 10,000 hits (exceeding old buggy 8192 age threshold).
-                for (UINT iter = 0u; iter < 10000u; ++iter) {
-                    ResolvedRootGpuVa rBump{};
-                    (void)rtPool.Resolve(fx.device.Get(), n7eVaSrv,
-                        D3D12_ROOT_PARAMETER_TYPE_SRV, rBump);
-                }
+                heldSrv = std::move(rSrv);
             }
             // Transition n7eVaDecommit -> MEM_RESERVE (must survive!) and n7eFreed -> MEM_FREE (must evict!).
             VirtualFree(reinterpret_cast<void*>(static_cast<uintptr_t>(n7eVaDecommit)),
                 static_cast<SIZE_T>(kN7eTile1m), MEM_DECOMMIT);
             VirtualFree(n7eFreed, 0, MEM_RELEASE);
             n7ePoolGuard.d = nullptr;
+
+            if (rtPool.TrimColdEntries(2000ull) != 0ull || rtPool.TrimColdEntries(4000ull) != 0ull ||
+                rtPool.TrimColdEntries(6000ull) == 0ull || rtPool.GetStats().activeBuffers != 4ull) {
+                std::puts("FAIL: PHASE30 Part N7e age sweep did not release only the deallocated root binding");
+                return 1;
+            }
+            heldSrv = {};
+            if (rtPool.TrimColdEntries(8000ull) == 0ull || rtPool.GetStats().activeBuffers != 3ull) {
+                std::puts("FAIL: PHASE30 Part N7e age sweep did not release the cold GPU-idle SRV");
+                return 1;
+            }
 
             ResolvedRootGpuVa chkLive{}, chkDemand{}, chkDecommit{};
             const bool liveKept = rtPool.Resolve(fx.device.Get(), n7eVaLive,

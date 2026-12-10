@@ -531,9 +531,6 @@ try
         !AsyncTranslatedPsoEnabled() || !IsEqualIID(iid, __uuidof(ID3D12PipelineState))) {
         return S_FALSE;
     }
-    const pc_compat::ComputeShaderInspection inspection = preInspection
-        ? *preInspection
-        : pc_compat::InspectComputeShader(desc.CS);
     // Compile by bytecode identity, never by a shader-family exclusion list.
     // BVH availability is resolved by the runtime bindings, not a dummy PSO.
     auto& pack = ObservedTranslatedPack();
@@ -548,6 +545,14 @@ try
         &audit);
     if (!entry) {
         TraceTranslatedShaderAudit(sourceSlot == 0x218u ? "0x218" : "0x1F0", audit);
+        return S_FALSE;
+    }
+    // The exact source SHA and pack feature mask decide translation. Still
+    // retain the original HASH chunk used to identify BVH build dispatches.
+    const auto inspection = preInspection
+        ? *preInspection
+        : pc_compat::InspectComputeShaderContainer(desc.CS);
+    if (!inspection.hasValidDxbcHeader) {
         return S_FALSE;
     }
     device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
@@ -1255,14 +1260,10 @@ HRESULT CreateAndSchedulePendingTranslatedGraphicsPso(
 bool TryExtractDeserializedComputeDxbc(
     const void* desc,
     std::vector<unsigned char>& outDxbc,
-    pc_compat::ComputeShaderInspection& outInspection,
-    UINT64& outQ1,
-    UINT64& outQ2) noexcept
+    pc_compat::ComputeShaderInspection& outInspection) noexcept
 {
     outDxbc.clear();
     outInspection = {};
-    outQ1 = 0ull;
-    outQ2 = 0ull;
     if (!desc) {
         return false;
     }
@@ -1276,8 +1277,6 @@ bool TryExtractDeserializedComputeDxbc(
     } else {
         return false;
     }
-    outQ1 = q[1];
-    outQ2 = q[2];
 
     struct CandidateSlice {
         UINT64 ptr;
@@ -1334,13 +1333,14 @@ bool TryExtractDeserializedComputeDxbc(
                                totalSize)) {
                     continue;
                 }
-                size_t foundOff = 0u;
-                size_t foundSize = 0u;
-                pc_compat::ComputeShaderInspection info{};
-                if (pc_compat::FindEmbeddedDxbcComputeContainer(fullDxbc, foundOff, foundSize, info) &&
-                    foundOff == 0u && foundSize == totalSize) {
+                if (std::memcmp(fullDxbc.data() + 24u, &totalSize, sizeof(totalSize)) != 0) {
+                    continue;
+                }
+                const auto info = pc_compat::InspectComputeShaderContainer(
+                    {fullDxbc.data(), fullDxbc.size()});
+                if (info.hasValidDxbcHeader) {
                     outDxbc = std::move(fullDxbc);
-                    outInspection = std::move(info);
+                    outInspection = info;
                     return true;
                 }
             }
@@ -2047,60 +2047,54 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
     const bool translatedPackLoaded = ObservedTranslatedPack().IsLoaded();
     void* const callerAddr = _ReturnAddress();
     const uint64_t callerRva = static_cast<uint64_t>(ResolveCallerRva(callerAddr));
-    UINT64 probedQ1 = 0ull;
-    UINT64 probedQ2 = 0ull;
-    {
-        std::vector<unsigned char> extractedDxbc;
-        pc_compat::ComputeShaderInspection extractedInfo{};
-        if (TryExtractDeserializedComputeDxbc(desc, extractedDxbc, extractedInfo, probedQ1, probedQ2)) {
-            const bool desktopPassthrough =
-                extractedInfo.disposition == pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough;
-            if (desktopPassthrough || translatedPackLoaded) {
-                D3D12_COMPUTE_PIPELINE_STATE_DESC translatedDesc{};
-                translatedDesc.pRootSignature = *desc;
-                translatedDesc.CS = {extractedDxbc.data(), extractedDxbc.size()};
-                if (!desktopPassthrough && translatedPackLoaded) {
-                    const HRESULT asyncHr =
-                        TryCreateAsyncTranslatedCompute(self, translatedDesc, 0x218u, iid, out, &extractedInfo);
-                    if (asyncHr != S_FALSE) {
-                        return asyncHr;
-                    }
-                }
-                pc_compat::ComputeTranslationResult tr{};
-                bool regFailed = false;
-                const HRESULT trHr = TryCreateTranslatedComputeFallback(
-                    self, translatedDesc, 0x218u, "DeserializeComputePipelineStateX(translated)",
-                    callerAddr, callerRva, iid, out, tr, nullptr, &regFailed);
-                if (regFailed) {
-                    return trHr;
-                }
-                if (SUCCEEDED(trHr) && *out) {
-                    if (translatedPackLoaded) {
-                        static std::atomic<uint64_t> packHits{0};
-                        static std::atomic<uint64_t> packFallbacks{0};
-                        TraceTranslatedPack("0x218", tr.usedTranslatedShaderCache ? "hit" : "replacement",
-                            trHr, tr.usedTranslatedShaderCache ? packHits : packFallbacks);
-                    }
-                    static std::atomic<UINT> s_deser218CatalogHits{0};
-                    const UINT hitSeq = s_deser218CatalogHits.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                    if (hitSeq <= 256u && pc_compat::TraceEnabled()) {
-                        char hashHex[33]{};
-                        FormatComputeHashHex(tr.inspection.hasHashChunk, tr.inspection.shaderHash, hashHex);
-                        pc_compat::Trace(
-                            "[pc_compat] Scarlett compute deserialize 0x218 pso=%p root=%p mock=0 repl=%u "
-                            "hash=%s -> 0x%08lX (hit=%u)",
-                            *out, *desc, tr.usedTranslatedShaderCache ? 1u : 0u,
-                            hashHex,
-                            static_cast<DWORD>(trHr), hitSeq);
-                    }
-                    return trHr;
-                }
-                // Return E_NOTIMPL on miss so the title falls back to 0x1F0 container creation.
-                return E_NOTIMPL;
-            }
+    std::vector<unsigned char> extractedDxbc;
+    pc_compat::ComputeShaderInspection extractedInfo{};
+    if (!TryExtractDeserializedComputeDxbc(desc, extractedDxbc, extractedInfo)) {
+        return E_NOTIMPL;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC translatedDesc{};
+    translatedDesc.pRootSignature = *desc;
+    translatedDesc.CS = {extractedDxbc.data(), extractedDxbc.size()};
+    if (translatedPackLoaded) {
+        const HRESULT asyncHr =
+            TryCreateAsyncTranslatedCompute(self, translatedDesc, 0x218u, iid, out, &extractedInfo);
+        if (asyncHr != S_FALSE) {
+            return asyncHr;
         }
     }
-    return E_NOTIMPL;
+    pc_compat::ComputeTranslationResult tr{};
+    bool regFailed = false;
+    const HRESULT trHr = TryCreateTranslatedComputeFallback(
+        self, translatedDesc, 0x218u, "DeserializeComputePipelineStateX(translated)",
+        callerAddr, callerRva, iid, out, tr, nullptr, &regFailed);
+    if (regFailed) {
+        return trHr;
+    }
+    if (FAILED(trHr) || !*out) {
+        // Return E_NOTIMPL on miss so the title falls back to 0x1F0 container creation.
+        return E_NOTIMPL;
+    }
+    if (translatedPackLoaded) {
+        static std::atomic<uint64_t> packHits{0};
+        static std::atomic<uint64_t> packFallbacks{0};
+        TraceTranslatedPack("0x218", tr.usedTranslatedShaderCache ? "hit" : "replacement",
+            trHr, tr.usedTranslatedShaderCache ? packHits : packFallbacks);
+    }
+    static std::atomic<UINT> s_deser218CatalogHits{0};
+    if (pc_compat::TraceEnabled()) {
+        const UINT hitSeq = s_deser218CatalogHits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (hitSeq <= 256u) {
+            char hashHex[33]{};
+            FormatComputeHashHex(tr.inspection.hasHashChunk, tr.inspection.shaderHash, hashHex);
+            pc_compat::Trace(
+                "[pc_compat] Scarlett compute deserialize 0x218 pso=%p root=%p mock=0 repl=%u "
+                "hash=%s -> 0x%08lX (hit=%u)",
+                *out, *desc, tr.usedTranslatedShaderCache ? 1u : 0u,
+                hashHex,
+                static_cast<DWORD>(trHr), hitSeq);
+        }
+    }
+    return trHr;
 }
 
 // The Xbox entry creates a derived PSO from a source and state overrides.

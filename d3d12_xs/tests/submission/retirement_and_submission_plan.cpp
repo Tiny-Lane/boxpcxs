@@ -4,6 +4,8 @@
 #include "../../memory/page_directory_test_access.h"
 #include "c01_c06_p03_queue_oracles.h"
 
+#include <source_location>
+
 // Behavioral coverage: native backing & slot/arena submission retirement,
 // deferred UMA prologue across lists and queues, device teardown COM cache
 // cleanup, command-list/allocator retention release on Reset, unified
@@ -678,6 +680,11 @@ int RunDeferredUmaPrologueCrossListAndQueue()
 {
     using Microsoft::WRL::ComPtr;
     using namespace pc_compat::d3d12_internal;
+    const auto fail = [](std::source_location location = std::source_location::current()) {
+        std::printf("FAIL: UMA-PROLOGUE-01 prerequisite at %s:%u\n",
+            location.file_name(), static_cast<unsigned>(location.line()));
+        return 1;
+    };
     struct UmaForgetGuard {
         ID3D12Resource* res = nullptr;
         ~UmaForgetGuard() { if (res) ForgetUmaRefreshedBuffer(res); }
@@ -693,23 +700,23 @@ int RunDeferredUmaPrologueCrossListAndQueue()
     directDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ComPtr<ID3D12CommandQueue> directQueue;
     if (FAILED(device->CreateCommandQueue(&directDesc, IID_PPV_ARGS(directQueue.GetAddressOf())))) {
-        return 1;
+        return fail();
     }
     D3D12_COMMAND_QUEUE_DESC computeDesc{};
     computeDesc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
     ComPtr<ID3D12CommandQueue> computeQueue;
     if (FAILED(device->CreateCommandQueue(&computeDesc, IID_PPV_ARGS(computeQueue.GetAddressOf())))) {
-        return 1;
+        return fail();
     }
     ComPtr<ID3D12Fence> directFence;
     ComPtr<ID3D12Fence> computeFence;
     if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(directFence.GetAddressOf()))) ||
         FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(computeFence.GetAddressOf())))) {
-        return 1;
+        return fail();
     }
     HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!fenceEvt) {
-        return 1;
+        return fail();
     }
     test_fixtures::ScopedHandle evtGuard{fenceEvt};
     struct DevicePrologueGuard {
@@ -726,7 +733,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
     constexpr UINT64 kBufBytes = 65536ull;
     void* cpuMem = VirtualAlloc(nullptr, kBufBytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
     if (!cpuMem) {
-        return 1;
+        return fail();
     }
     struct MemGuard { void* p; ~MemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } memGuard{cpuMem};
     auto* words = static_cast<uint32_t*>(cpuMem);
@@ -751,7 +758,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(defBuf.GetAddressOf()))) ||
         FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf())))) {
-        return 1;
+        return fail();
     }
     pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(defBuf.Get());
     UmaForgetGuard forgetGuard{defBuf.Get()};
@@ -762,7 +769,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
         FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocB.GetAddressOf()))) ||
         FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocA.Get(), nullptr, IID_PPV_ARGS(listA.GetAddressOf()))) ||
         FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocB.Get(), nullptr, IID_PPV_ARGS(listB.GetAddressOf())))) {
-        return 1;
+        return fail();
     }
 
     // Case 1: listB refreshes first (staging into prologue), listA refreshes second (sees clean)
@@ -796,7 +803,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
     }
     listA->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, 8ull);
     if (FAILED(listA->Close()) || FAILED(listB->Close())) {
-        return 1;
+        return fail();
     }
 
     UmaBufferPrologueUpload prologue1;
@@ -812,13 +819,13 @@ int RunDeferredUmaPrologueCrossListAndQueue()
     if (FAILED(directQueue->Signal(directFence.Get(), 1ull)) ||
         FAILED(directFence->SetEventOnCompletion(1ull, fenceEvt)) ||
         WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
-        return 1;
+        return fail();
     }
     prologue1 = {};
     void* mapped = nullptr;
     uint32_t outWords[2] = {};
     D3D12_RANGE rr{0u, 8u};
-    if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return 1;
+    if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return fail();
     std::memcpy(outWords, mapped, sizeof(outWords));
     D3D12_RANGE wr{0u, 0u};
     rbBuf->Unmap(0u, &wr);
@@ -832,7 +839,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
     // waits via WaitForCrossQueueUmaBufferUploads and reads the updated bytes.
     words[0] = 0xCAFEBABEu;
     words[1] = 0xDEADBEEFu;
-    if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) return 1;
+    if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) return fail();
     ctxA.listGeneration = 2ull;
     const auto rA2 = RefreshUmaBufferRange(
         ctxA, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 0ull, kBufBytes);
@@ -841,7 +848,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
         return 1;
     }
     listA->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, 8ull);
-    if (FAILED(listA->Close())) return 1;
+    if (FAILED(listA->Close())) return fail();
 
     UmaBufferPrologueUpload prologue2;
     if (PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_COMPUTE, prologue2) != S_OK ||
@@ -853,7 +860,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
     ID3D12CommandList* compBatch[] = {prologue2.list.Get()};
     computeQueue->ExecuteCommandLists(1u, compBatch);
     FinishUmaBufferPrologueUpload(prologue2, /*nativeExecuted=*/true);
-    if (FAILED(computeQueue->Signal(computeFence.Get(), 1ull))) return 1;
+    if (FAILED(computeQueue->Signal(computeFence.Get(), 1ull))) return fail();
     NoteUmaBufferPrologueSubmitted(device.Get(), computeQueue.Get(), computeFence.Get(), 1ull);
 
     if (FAILED(WaitForCrossQueueUmaBufferUploads(device.Get(), directQueue.Get()))) {
@@ -865,10 +872,10 @@ int RunDeferredUmaPrologueCrossListAndQueue()
     if (FAILED(directQueue->Signal(directFence.Get(), 2ull)) ||
         FAILED(directFence->SetEventOnCompletion(2ull, fenceEvt)) ||
         WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
-        return 1;
+        return fail();
     }
     prologue2 = {};
-    if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return 1;
+    if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return fail();
     std::memcpy(outWords, mapped, sizeof(outWords));
     rbBuf->Unmap(0u, &wr);
     if (outWords[0] != 0xCAFEBABEu || outWords[1] != 0xDEADBEEFu) {
@@ -884,11 +891,11 @@ int RunDeferredUmaPrologueCrossListAndQueue()
         ComPtr<ID3D12Resource> ephemeralBuf;
         if (FAILED(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(ephemeralBuf.GetAddressOf())))) {
-            return 1;
+            return fail();
         }
         pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(ephemeralBuf.Get());
         if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) {
-            return 1;
+            return fail();
         }
         ctxA.listGeneration = 3ull;
         const auto rEph = RefreshUmaBufferRange(
@@ -900,7 +907,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
         ForgetUmaRefreshedBuffer(ephemeralBuf.Get());
         ephemeralBuf.Reset();
         if (FAILED(listA->Close())) {
-            return 1;
+            return fail();
         }
         UmaBufferPrologueUpload prologue3;
         const HRESULT hr3 = PrepareUmaBufferPrologueUpload(
@@ -920,31 +927,67 @@ int RunDeferredUmaPrologueCrossListAndQueue()
         constexpr UINT64 secondPage = 4096ull;
         constexpr uint32_t preserved = 0xA170A170u;
         constexpr uint32_t newest = 0xB290B290u;
+        auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+        const UINT64 cpuVa = reinterpret_cast<UINT64>(cpuMem);
+        const auto guardBefore = roGuard.QueryPageState(cpuVa);
+        const auto seqBefore = roGuard.CurrentFaultLogSeq();
+        MEMORY_BASIC_INFORMATION protectionBefore{};
+        VirtualQuery(cpuMem, &protectionBefore, sizeof(protectionBefore));
         words[0] = preserved;
         words[secondPage / sizeof(uint32_t)] = 0xAA55AA55u;
-        if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) return 1;
+        if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) return fail();
         ++ctxA.listGeneration;
         const auto stage = [&] {
             return RefreshUmaBufferRange(ctxA, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem),
-                kBufBytes, 0ull, kBufBytes).status == UmaBufferRefreshStatus::SyncedDefaultHeap;
+                kBufBytes, 0ull, kBufBytes);
         };
         UmaBufferPrologueUpload rejected;
-        if (!stage() || PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
-                rejected) != S_OK || !rejected.list) {
+        const auto statsBefore = SnapshotUmaBufferRefreshStats();
+        const auto firstStage = stage();
+        const HRESULT firstHr = firstStage.status == UmaBufferRefreshStatus::SyncedDefaultHeap
+            ? PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, rejected)
+            : E_UNEXPECTED;
+        if (firstHr != S_OK || !rejected.list) {
             FinishUmaBufferPrologueUpload(rejected, /*nativeExecuted=*/false);
+            const auto statsAfter = SnapshotUmaBufferRefreshStats();
+            const auto guardAfter = roGuard.QueryPageState(cpuVa);
+            MEMORY_BASIC_INFORMATION protectionAfter{};
+            VirtualQuery(cpuMem, &protectionAfter, sizeof(protectionAfter));
+            const auto rec = uma_refresh_detail::FindBufferRecord(defBuf.Get());
+            const auto domain = rec ? static_cast<unsigned>(rec->domain) : UINT_MAX;
+            std::printf("FAIL: UMA-PROLOGUE-01 retry initial snapshot status=%u prepare=0x%08lX "
+                        "domain=%u summary=%d va=%p epoch=%llu/%llu guard=%d/%d protect=%lX/%lX "
+                        "skip(ro=%llu ww=%llu h=%llu shared=%llu) cpu=%08X/%08X\n",
+                static_cast<unsigned>(firstStage.status), static_cast<unsigned long>(firstHr),
+                domain, rec && rec->roSummaryAllCleanArmed, cpuMem,
+                static_cast<unsigned long long>(seqBefore),
+                static_cast<unsigned long long>(roGuard.CurrentFaultLogSeq()),
+                guardBefore.armed, guardAfter.armed, protectionBefore.Protect, protectionAfter.Protect,
+                static_cast<unsigned long long>(statsAfter.roGuardCleanSkips - statsBefore.roGuardCleanSkips),
+                static_cast<unsigned long long>(statsAfter.writeWatchSkips - statsBefore.writeWatchSkips),
+                static_cast<unsigned long long>(statsAfter.hashSkips - statsBefore.hashSkips),
+                static_cast<unsigned long long>(statsAfter.sharedLockHits - statsBefore.sharedLockHits),
+                words[0], words[secondPage / sizeof(uint32_t)]);
             return 1;
         }
 
         words[secondPage / sizeof(uint32_t)] = newest;
         ++ctxA.listGeneration;
-        const bool stagedNewerSnapshot = stage();
+        const auto secondStage = stage();
         FinishUmaBufferPrologueUpload(rejected, /*nativeExecuted=*/false);
-        if (!stagedNewerSnapshot) return 1;
+        if (secondStage.status != UmaBufferRefreshStatus::SyncedDefaultHeap) {
+            std::printf("FAIL: UMA-PROLOGUE-01 retry newer snapshot status=%u pending=%d\n",
+                static_cast<unsigned>(secondStage.status), HasPendingUmaBufferPrologueUploads() ? 1 : 0);
+            return 1;
+        }
         rejected = {};
         UmaBufferPrologueUpload retry;
-        if (PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
-                retry) != S_OK || !retry.list) {
+        const HRESULT retryHr =
+            PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, retry);
+        if (retryHr != S_OK || !retry.list) {
             FinishUmaBufferPrologueUpload(retry, /*nativeExecuted=*/false);
+            std::printf("FAIL: UMA-PROLOGUE-01 restored snapshot prepare=0x%08lX\n",
+                static_cast<unsigned long>(retryHr));
             return 1;
         }
 
@@ -952,7 +995,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
         listA->CopyBufferRegion(rbBuf.Get(), sizeof(uint32_t), defBuf.Get(), secondPage, sizeof(uint32_t));
         if (FAILED(listA->Close())) {
             FinishUmaBufferPrologueUpload(retry, /*nativeExecuted=*/false);
-            return 1;
+            return fail();
         }
         ID3D12CommandList* retryBatch[]{retry.list.Get(), listA.Get()};
         directQueue->ExecuteCommandLists(static_cast<UINT>(std::size(retryBatch)), retryBatch);
@@ -960,8 +1003,8 @@ int RunDeferredUmaPrologueCrossListAndQueue()
         submitLock.unlock();
         if (FAILED(directQueue->Signal(directFence.Get(), 3ull)) ||
             FAILED(directFence->SetEventOnCompletion(3ull, fenceEvt)) ||
-            WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) return 1;
-        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return 1;
+            WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) return fail();
+        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return fail();
         std::memcpy(outWords, mapped, sizeof(outWords));
         rbBuf->Unmap(0u, &wr);
         UmaBufferPrologueUpload afterSubmit;
@@ -998,7 +1041,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
             pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(placedBuf.Get());
             words[0] = 0x51A7ED01u;
             words[1] = 0x51A7ED02u;
-            if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) return 1;
+            if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) return fail();
             ++ctxA.listGeneration;
             const auto rPlaced = RefreshUmaBufferRange(
                 ctxA, placedBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 0ull, kBufBytes);
@@ -1007,7 +1050,7 @@ int RunDeferredUmaPrologueCrossListAndQueue()
                 return 1;
             }
             listA->CopyBufferRegion(rbBuf.Get(), 0ull, placedBuf.Get(), 0ull, 8ull);
-            if (FAILED(listA->Close())) return 1;
+            if (FAILED(listA->Close())) return fail();
             UmaBufferPrologueUpload placedPrologue;
             if (PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, placedPrologue) != S_OK ||
                 !placedPrologue.list) {
@@ -1020,8 +1063,8 @@ int RunDeferredUmaPrologueCrossListAndQueue()
             FinishUmaBufferPrologueUpload(placedPrologue, /*nativeExecuted=*/true);
             if (FAILED(directQueue->Signal(directFence.Get(), 4ull)) ||
                 FAILED(directFence->SetEventOnCompletion(4ull, fenceEvt)) ||
-                WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) return 1;
-            if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return 1;
+                WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) return fail();
+            if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return fail();
             std::memcpy(outWords, mapped, sizeof(outWords));
             rbBuf->Unmap(0u, &wr);
             if (outWords[0] != 0x51A7ED01u || outWords[1] != 0x51A7ED02u) {
@@ -1038,11 +1081,11 @@ int RunDeferredUmaPrologueCrossListAndQueue()
         ComPtr<ID3D12Resource> lateInPlaceBuf;
         if (FAILED(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(lateInPlaceBuf.GetAddressOf())))) {
-            return 1;
+            return fail();
         }
         UmaForgetGuard lateForget{lateInPlaceBuf.Get()};
         pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(lateInPlaceBuf.Get());
-        if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) return 1;
+        if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) return fail();
         ++ctxA.listGeneration;
         words[0] = 0xDEAD0001u;
         const auto rLate = RefreshUmaBufferRange(
@@ -1054,9 +1097,9 @@ int RunDeferredUmaPrologueCrossListAndQueue()
         const UINT32 inPlaceTag = pc_compat::d3d12_internal::kScarlettInPlaceBufferTag;
         if (FAILED(lateInPlaceBuf->SetPrivateData(
                 pc_compat::d3d12_internal::kScarlettInPlaceBufferGuid, sizeof(inPlaceTag), &inPlaceTag))) {
-            return 1;
+            return fail();
         }
-        if (FAILED(listA->Close())) return 1;
+        if (FAILED(listA->Close())) return fail();
         UmaBufferPrologueUpload latePrologue;
         const HRESULT lateHr = PrepareUmaBufferPrologueUpload(
             device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, latePrologue);
@@ -2048,7 +2091,48 @@ int RunSubmissionPlanAndAliasFastSkip()
         }
     }
 
-    std::puts("PASS: PhaseB P0-R1 unified UMA plan, P0-R2 GPU write journal, P0-R3 list binding cache, and P0-R5 exact two-sided alias identity verified");
+    // Separate title-resource registries can issue identical token and epoch
+    // values for the same native resource but describe different alias sets.
+    {
+        auto isolated = ScarlettResourceAddressRegistry::Create();
+        auto overlapping = ScarlettResourceAddressRegistry::Create();
+        if (!isolated || !overlapping) {
+            return ReturnTestBlocked("PhaseB P0-R5 registry isolation setup failed");
+        }
+        auto isolatedSource = isolated->Register(titleVaA, kTitleBytes, peerBufA.Get(), &regDesc);
+        auto isolatedPeer = isolated->Register(titleVaB, kTitleBytes, aliasPoolBuf.Get(), &regDesc);
+        auto overlappingSource = overlapping->Register(titleVaA, kTitleBytes, peerBufA.Get(), &regDesc);
+        auto overlappingPeer = overlapping->Register(titleVaA, kTitleBytes, aliasPoolBuf.Get(), &regDesc);
+        if (!isolatedSource.Valid() || !isolatedPeer.Valid() ||
+            !overlappingSource.Valid() || !overlappingPeer.Valid() ||
+            isolatedSource.Token() != overlappingSource.Token() ||
+            isolated->BufferMutationEpoch() != overlapping->BufferMutationEpoch()) {
+            std::puts("FAIL: PhaseB P0-R5 registry isolation did not align token and epoch");
+            return 1;
+        }
+        const ComputeBufferAliasWriter writer{peerBufA.Get(), 0ull, kTitleBytes, nullptr};
+        compatCl->resourceRegistry = isolated;
+        if (FAILED(PrepareComputeUavCrossAliasCopies(compatCl.get(), std::span(&writer, 1u), copies, &aliasFail)) ||
+            !copies.empty()) {
+            std::puts("FAIL: PhaseB P0-R5 registry isolation unexpectedly found an independent peer");
+            return 1;
+        }
+        ComPtr<ID3D12GraphicsCommandList> anotherNative = nativeCl;
+        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> anotherList(
+            new ScarlettCommandList(std::move(anotherNative), cmdAlloc.Get(), false, nullptr),
+            &ScarlettCommandList::Release);
+        anotherList->resourceRegistry = overlapping;
+        const HRESULT aliasHr =
+            PrepareComputeUavCrossAliasCopies(anotherList.get(), std::span(&writer, 1u), copies, &aliasFail);
+        if (FAILED(aliasHr) || copies.size() != 1u || copies[0].destination.Get() != aliasPoolBuf.Get() ||
+            copies[0].srcOffset != 0ull || copies[0].dstOffset != 0ull || copies[0].bytes != kTitleBytes) {
+            std::printf("FAIL: PhaseB P0-R5 independent registry suppressed a real alias copy (hr=0x%08lX copies=%zu)\n",
+                static_cast<unsigned long>(aliasHr), copies.size());
+            return 1;
+        }
+    }
+
+    std::puts("PASS: PhaseB UMA submission, GPU write journal, binding cache, and exact alias identity across registries verified");
     return 0;
 }
 

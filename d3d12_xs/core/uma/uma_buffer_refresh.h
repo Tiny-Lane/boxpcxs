@@ -172,9 +172,6 @@ struct UmaBufferRefreshStats {
     UINT64 tokenInspectFillsKind1 = 0ull;
     UINT64 tokenInspectFillsKind2 = 0ull;
     UINT64 tokenInspectLifetimeInvalidations = 0ull;
-    UINT64 tablePlanLocalProofHits = 0ull;
-    UINT64 tablePlanLocalProofDisqualified = 0ull;
-    UINT64 tablePlanLocalProofFailures = 0ull;
     UINT64 tlsThreadCount = 0ull;
     UINT64 tlsThreadPeakCount = 0ull;
     UINT64 gpuWrittenSkips = 0ull;
@@ -185,7 +182,6 @@ struct UmaBufferRefreshStats {
     UINT64 directStorageDirtyMarks = 0ull;
     UINT64 tableScans = 0ull;
     UINT64 tableBufferSrvsSeen = 0ull;
-    UINT64 tableMemoHits = 0ull;
     UINT64 tableSrvDedup = 0ull;
     UINT64 tableRefreshSpans = 0ull;
     UINT64 bindlessHeapScans = 0ull;
@@ -222,27 +218,10 @@ struct UmaBufferRefreshStats {
     UINT64 summarySpanRefreshFailed = 0ull;
     UINT64 summaryPlanHits = 0ull;
     UINT64 summaryPlanMisses = 0ull;
-    UINT64 summaryPlanLocalProofHits = 0ull;
-    UINT64 summaryPlanLocalProofDisqualified = 0ull;
-    UINT64 summaryPlanLocalProofFailures = 0ull;
-    UINT64 summaryDedupLocalProofHits = 0ull;
-    UINT64 summaryDedupLocalProofDisqualified = 0ull;
-    UINT64 tablePlanHits = 0ull;
-    UINT64 tablePlanMisses = 0ull;
-    UINT64 rootVaCacheHits = 0ull;
-    UINT64 rootVaCacheMisses = 0ull;
+    UINT64 summaryPlanAdmissions = 0ull;
     UINT64 attrDedupInvalidExternalWrite = 0ull;
-    UINT64 attrDedupInvalidLocal = 0ull;
-    UINT64 attrDedupInvalidUnrelated = 0ull;
-    UINT64 attrPlanInvalidExternalWrite = 0ull;
-    UINT64 attrPlanInvalidLocal = 0ull;
-    UINT64 attrPlanInvalidUnrelated = 0ull;
     UINT64 attrListBindInvalidLocal = 0ull;
     UINT64 attrListBindInvalidUnrelated = 0ull;
-    UINT64 attrRegRepeeksTotal = 0ull;
-    UINT64 attrRegRepeeksUnrelated = 0ull;
-    UINT64 attrPlanRescanBytes = 0ull;
-    UINT64 attrUnrelatedRescanBytes = 0ull;
     UINT64 deferredRegistryRecordFailures = 0ull;
     UINT64 deferredRegistryCollectMismatches = 0ull;
 };
@@ -316,67 +295,12 @@ constexpr UINT UmaTableScanLimit(UINT tableCount) noexcept
     return tableCount < kMaxTableScanSlots ? tableCount : kMaxTableScanSlots;
 }
 
-// The digest and sorted SRV indices describe exactly scanLimit tokens in the
+// The sorted SRV indices describe exactly scanLimit tokens in the
 // caller's snapshot. A zero scanLimit means there is no hint.
 struct PreScannedTableUmaHint {
     UINT scanLimit = 0u;
-    UINT64 tokenDigestLo = 0ull;
-    UINT64 tokenDigestHi = 0ull;
     std::span<const uint16_t> srvTokenIndices{};
 };
-
-// Exact SRV/LazySrv token-digest helpers shared with RefreshTranslatedTableUmaBuffers
-// so table scanners can construct PreScannedTableUmaHint in a single pass.
-inline void InitUmaSrvTokenDigest(
-    UINT copiedCount, UINT scanLimit, UINT64& outLo, UINT64& outHi) noexcept
-{
-    outLo = 0xCBF29CE484222325ull ^ static_cast<UINT64>(copiedCount);
-    outHi = 0x9E3779B97F4A7C15ull ^ (static_cast<UINT64>(scanLimit) << 16u);
-}
-
-inline void AccumulateUmaSrvTokenDigest(
-    UINT slotIndex,
-    const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken& token,
-    UINT64& ioLo,
-    UINT64& ioHi) noexcept
-{
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    UINT64 w0 = 0ull;
-    UINT64 w1 = 0ull;
-    UINT64 w3 = 0ull;
-    const uint32_t pendingContentId = static_cast<uint32_t>(token.view.reserved >> 32u);
-    if (Bridge::IsPendingRawToken(token) && pendingContentId != 0u) {
-        // Canonicalize interned PendingRaw SRVs by (kind, contentId, contentHash) so
-        // transient staging heapId / slotIndex / localSeq churn does not thrash TableMemo.
-        // Non-PendingRaw tokens always carry non-zero gen in bits [4..31], so keeping
-        // bits [4..31] zero here keeps the two key spaces strictly disjoint.
-        w0 = (static_cast<UINT64>(slotIndex) << 32u) | static_cast<UINT64>(token.kindAndGen & 0xFu);
-        w1 = (static_cast<UINT64>(Bridge::kPendingRawRecordFlag) << 32u) |
-             static_cast<UINT64>(pendingContentId);
-        w3 = static_cast<UINT64>(pendingContentId);
-    } else {
-        w0 = (static_cast<UINT64>(slotIndex) << 32u) | static_cast<UINT64>(token.kindAndGen);
-        w1 = (static_cast<UINT64>(token.view.recordId) << 32u) |
-             static_cast<UINT64>(token.view.encodedStride);
-        w3 = token.view.reserved;
-    }
-    ioLo = (ioLo ^ w0) * 0x100000001B3ull;
-    ioLo = (ioLo ^ w1) * 0x100000001B3ull;
-    ioLo = (ioLo ^ token.view.contentHash) * 0x100000001B3ull;
-    ioLo = (ioLo ^ w3) * 0x100000001B3ull;
-    ioHi = (ioHi ^ (w1 + 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
-    ioHi = (ioHi ^ (token.view.contentHash ^ (w0 >> 17u))) * 0x94D049BB133111EBull;
-}
-
-inline void FinalizeUmaSrvTokenDigest(UINT64& ioLo, UINT64& ioHi) noexcept
-{
-    ioLo ^= ioLo >> 33u;
-    ioLo *= 0xFF51AFD7ED558CCDull;
-    ioLo ^= ioLo >> 33u;
-    ioHi ^= ioHi >> 31u;
-    ioHi *= 0xC4CEB9FE1A85EC53ull;
-    ioHi ^= ioHi >> 31u;
-}
 
 // Incremental P02 UMA refresh driven directly by a P01 TableResourceAccessSummary.
 // Returns true if handled cleanly (including O(1) per-list summaryId dedup or zero-read

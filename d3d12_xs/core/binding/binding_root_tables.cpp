@@ -601,24 +601,25 @@ bool ResolveComputeRootGpuVa(
         ctx->registryEpoch = registryEpoch;
     }
 
-    const auto bindNative = [&](ComPtr<ID3D12Resource> resource, const D3D12_RESOURCE_DESC& desc,
-                                UINT64 offset, UINT64 remainingBytes, D3D12_GPU_VIRTUAL_ADDRESS gpuVa,
-                                UINT64 projectionToken) noexcept {
-        out.resource = std::move(resource);
-        out.desc = desc;
+    const auto bindNative = [&](const ComputeRootVaResolveContext::NativeRootMicroEntry& binding) noexcept {
+        out.resource = binding.resource;
+        out.desc = binding.desc;
+        const UINT64 remainingBytes = binding.remainingBytes;
         out.remainingBytes = remainingBytes;
-        out.gpuVirtualAddress = gpuVa;
-        out.hasProjectedBinding = projectionToken != 0ull;
+        out.gpuVirtualAddress = binding.gpuVa;
+        out.hasProjectedBinding = binding.isProjectedBuffer;
         const bool isCbv = paramType == D3D12_ROOT_PARAMETER_TYPE_CBV;
         const bool staged = isCbv && TryStageNativeRootCbv(ctx->desktopDevice, titleVa, paramType, out);
-        if (!isCbv || (projectionToken && !staged)) {
+        if (!isCbv || (binding.isProjectedBuffer && !staged)) {
             UmaBufferRefreshContext refreshCtx{};
             FillComputeRootRefreshContext(ctx, refreshCtx);
             constexpr UINT64 kMaxCbvBytes = UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT} * 4ull * sizeof(UINT32);
             const UINT64 refreshBytes = isCbv ? (std::min)(remainingBytes, kMaxCbvBytes) : remainingBytes;
-            (void)RefreshRegisteredUmaBufferAtVa(
-                refreshCtx, out.resource.Get(), titleVa, refreshBytes, projectionToken);
+            (void)RefreshUmaBufferRange(
+                refreshCtx, out.resource.Get(), binding.baseAddress, binding.backingBytes,
+                binding.offset, refreshBytes, binding.token, binding.nativeBaseOffset, binding.isProjectedBuffer);
             if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+                const UINT64 offset = binding.nativeBaseOffset + binding.offset;
                 if (refreshCtx.deferSyncToSubmit && refreshCtx.listKey != nullptr) {
                     const UINT64 gpuWriteGen = (refreshCtx.listRecordingGeneration != 0ull)
                         ? refreshCtx.listRecordingGeneration
@@ -641,7 +642,7 @@ bool ResolveComputeRootGpuVa(
     for (UINT mi = 0u; canUseRegistryCache && mi < ctx->nativeMicroCount; ++mi) {
         const auto& m = ctx->nativeMicroCache[mi];
         if (m.titleVa == titleVa && m.paramType == paramType) {
-            return bindNative(m.resource, m.desc, m.resourceOffset, m.remainingBytes, m.gpuVa, m.projectionToken);
+            return bindNative(m);
         }
     }
 
@@ -779,13 +780,15 @@ bool ResolveComputeRootGpuVa(
         rememberVaDecision(nativeDecision);
     }
     const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpuVa + nativeOffset;
-    const UINT64 projectionToken = resolved.isProjectedBuffer ? resolved.token : 0ull;
+    ComputeRootVaResolveContext::NativeRootMicroEntry binding{
+        titleVa, paramType, resolved.baseAddress, resolved.backingBytes, resolved.offset,
+        resolved.nativeBaseOffset, remainingBytes, resolved.token, gpuVa,
+        resolved.desc, std::move(resolved.native), resolved.isProjectedBuffer};
     if (canUseRegistryCache && ctx->nativeMicroCount < ctx->nativeMicroCache.size() &&
         ctx->registry->BufferMutationEpoch() == registryEpoch) {
-        ctx->nativeMicroCache[ctx->nativeMicroCount++] = ComputeRootVaResolveContext::NativeRootMicroEntry{
-            titleVa, paramType, nativeOffset, remainingBytes, gpuVa, resolved.desc, resolved.native, projectionToken};
+        ctx->nativeMicroCache[ctx->nativeMicroCount++] = binding;
     }
-    return bindNative(std::move(resolved.native), resolved.desc, nativeOffset, remainingBytes, gpuVa, projectionToken);
+    return bindNative(binding);
 }
 
 void FormatComputeShaderHash32(

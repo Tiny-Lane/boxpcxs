@@ -556,8 +556,6 @@ try
             UINT64 remaining = 0ull;
             UINT64 nativeOffset = 0ull;
             D3D12_GPU_VIRTUAL_ADDRESS baseGpu = 0ull;
-            UINT64 resolvedToken = 0ull;
-            bool resolvedIsProjected = false;
             bool resolvedFromStable = false;
             ComPtr<ID3D12Resource> resolvedNative;
             if (canTryResolve && meta.hasNative && (bufferEpoch & 1ull) == 0ull) {
@@ -593,8 +591,6 @@ try
                         remaining = stableRemaining;
                         nativeOffset = stableNativeOffset;
                         baseGpu = stable.baseGpuVa;
-                        resolvedToken = stable.token;
-                        resolvedIsProjected = stable.isProjectedBuffer;
                         resolvedFromStable = true;
                         resolvedNative = stable.native;
                         if (stable.bufferEpoch != bufferEpoch) {
@@ -630,8 +626,6 @@ try
                     resolvedDesc, entry.offset, entry.backingBytes, entry.nativeBaseOffset);
                 nativeOffset = entry.nativeBaseOffset + entry.offset;
                 baseGpu = entry.native->GetGPUVirtualAddress();
-                resolvedToken = entry.token;
-                resolvedIsProjected = entry.isProjectedBuffer;
                 resolvedNative = entry.native;
                 const D3D12_GPU_VIRTUAL_ADDRESS slowGpuVa = baseGpu + nativeOffset;
                 if (baseGpu && slowGpuVa >= baseGpu && (slowGpuVa % alignBytes) == 0ull &&
@@ -669,6 +663,14 @@ try
                         GraphicsRootVaStableCache::ReverseEntry{
                             true, static_cast<uint32_t>(stableSlot)};
                 }
+                // A proxy may have been materialized or the winning
+                // registration changed since the metadata pre-filter.
+                meta.baseAddress = entry.baseAddress;
+                meta.backingBytes = entry.backingBytes;
+                meta.offset = entry.offset;
+                meta.token = entry.token;
+                meta.nativeBaseOffset = entry.nativeBaseOffset;
+                meta.isProjectedBuffer = entry.isProjectedBuffer;
             }
             const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpu + nativeOffset;
             if (!baseGpu || gpuVa < baseGpu || (gpuVa % alignBytes) != 0ull) {
@@ -679,7 +681,6 @@ try
             out.remainingBytes = remaining;
             out.desc = resolvedDesc;
             out.isUmaPoolBacked = false;
-            const UINT64 projectionToken = resolvedIsProjected ? resolvedToken : 0ull;
             if (type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
                 ComPtr<ID3D12Device> devHold;
                 if (TryStageNativeRootCbv(
@@ -705,23 +706,26 @@ try
                 constexpr UINT64 kMaxCbvBytes =
                     UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT} * 4ull * sizeof(UINT32);
                 const UINT64 refreshBytes = (std::min)(out.remainingBytes, kMaxCbvBytes);
-                (void)RefreshRegisteredUmaBufferAtVa(
+                (void)RefreshUmaBufferRange(
                     MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
-                    out.resource.Get(), lookupVa, refreshBytes, projectionToken);
+                    out.resource.Get(), meta.baseAddress, meta.backingBytes, meta.offset, refreshBytes,
+                    meta.token, meta.nativeBaseOffset, meta.isProjectedBuffer);
                 return true;
             }
             if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
                 ComPtr<ID3D12Device> devHold;
-                (void)RefreshRegisteredUmaBufferAtVa(
+                (void)RefreshUmaBufferRange(
                     MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
-                    out.resource.Get(), lookupVa, out.remainingBytes, projectionToken);
+                    out.resource.Get(), meta.baseAddress, meta.backingBytes, meta.offset, out.remainingBytes,
+                    meta.token, meta.nativeBaseOffset, meta.isProjectedBuffer);
                 return true;
             }
             if (type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
                 ComPtr<ID3D12Device> devHold;
-                (void)RefreshRegisteredUmaBufferAtVa(
+                (void)RefreshUmaBufferRange(
                     MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
-                    out.resource.Get(), lookupVa, out.remainingBytes, projectionToken);
+                    out.resource.Get(), meta.baseAddress, meta.backingBytes, meta.offset, out.remainingBytes,
+                    meta.token, meta.nativeBaseOffset, meta.isProjectedBuffer);
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
                     out.resource.Get(), nativeOffset, nativeOffset + remaining);
                 return true;
@@ -2933,9 +2937,10 @@ try
                 if (clampedIbBytes >= indexBytes && baseGpu && nativeOffset <= UINT64_MAX - baseGpu &&
                     (baseGpu + nativeOffset) % indexBytes == 0u && RetainResource(list, entry.native.Get())) {
                     ComPtr<ID3D12Device> devHold;
-                    if (const auto refreshRes = RefreshRegisteredUmaBufferAtVa(
+                    if (const auto refreshRes = RefreshUmaBufferRange(
                         MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
-                        entry.native.Get(), titleIb.BufferLocation, clampedIbBytes); refreshRes.recordedGpuCopy) {
+                        entry.native.Get(), entry.baseAddress, entry.backingBytes, entry.offset, clampedIbBytes,
+                        entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer); refreshRes.recordedGpuCopy) {
                         list.NotifyIndirectClampBarrierOrWrite(entry.native.Get());
                     }
                     outIbView.BufferLocation = baseGpu + nativeOffset;
@@ -3059,9 +3064,10 @@ try
                     if (clampedVbBytes > 0u && baseGpu && nativeOffset <= UINT64_MAX - baseGpu &&
                         RetainResource(list, entry.native.Get())) {
                         ComPtr<ID3D12Device> devHold;
-                        if (const auto refreshRes = RefreshRegisteredUmaBufferAtVa(
+                        if (const auto refreshRes = RefreshUmaBufferRange(
                             MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
-                            entry.native.Get(), titleView.BufferLocation, clampedVbBytes); refreshRes.recordedGpuCopy) {
+                            entry.native.Get(), entry.baseAddress, entry.backingBytes, entry.offset, clampedVbBytes,
+                            entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer); refreshRes.recordedGpuCopy) {
                             list.NotifyIndirectClampBarrierOrWrite(entry.native.Get());
                         }
                         if (!list.computeRecording.PrepareNativeVertexRead(list.desktop.Get(), entry.native.Get())) {

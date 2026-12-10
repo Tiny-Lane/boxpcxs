@@ -2573,9 +2573,8 @@ static int CheckPageDirectoryXmemAbaRoGuardPublish(const PageDirRunContext& ctx,
     CHECK(*reinterpret_cast<uint32_t*>(raw) == snapshots[0]);
     CHECK(!PageDirectoryTestAccess::UnmapArenaPage(fresh, rawPage));
 
-    // A certified single-alias XMem MEM_MAPPED page arms RO-guard safely
-    // via XMemCompatQueryPageGuardInfo (<=2 aliases certified; >2 aliases
-    // fail closed), skips unchanged re-reads, and catches CPU writes via VEH.
+    // A certified single-alias XMem MEM_MAPPED page arms the read-only guard,
+    // skips unchanged reads and catches CPU writes through the exception handler.
     if (ScarlettReadOnlyPageGuard::IsEnabled()) {
         const auto roInit = fresh.SnapshotStats();
         CHECK(roInit.arenaGuardPreArms >= 1u);

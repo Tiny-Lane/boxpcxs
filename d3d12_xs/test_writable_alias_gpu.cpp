@@ -5376,9 +5376,10 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
 
     PhysicalFixture physical;
     FamilyFixture fixture{device, physical};
-    alignas(256) std::array<std::byte, 512> asKeys{};
+    alignas(256) std::array<std::byte, 768> asKeys{};
     const UINT64 blas = reinterpret_cast<UINT64>(asKeys.data());
     const UINT64 secondBlas = blas + 256ull;
+    const UINT64 thirdBlas = secondBlas + 256ull;
     const UINT64 guestAabbs = reinterpret_cast<UINT64>(inaccessible);
     constexpr size_t offset = 64u;
     constexpr size_t stride = 32u;
@@ -5466,11 +5467,30 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     const auto postRegistration = fixture.registry->Register(postVa, postBytes, postOutput.Get());
     CHECK(postRegistration.Valid());
     const hwrt::XboxPostbuildDesc post{postVa, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION, 0u};
+    auto cpuAabbs = aabbs;
+    cpuAabbs.data[1] = reinterpret_cast<UINT64>(arena.data() + offset);
+    const hwrt::XboxGeometryDesc* cpuGeometryPointers[]{&cpuAabbs};
     auto build = legalEntry;
     build.desc.destVa = secondBlas;
-    build.numPostbuildInfoDescs = 1;
-    build.postbuildInfoDescs = &post;
-    api->buildBatched2(replay.list.get(), 1u, &build);
+    build.desc.inputs.descs = reinterpret_cast<UINT64>(cpuGeometryPointers);
+    build.desc.inputs.flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    auto independent = legalEntry;
+    independent.desc.destVa = thirdBlas;
+    auto refit = build;
+    refit.desc.sourceVa = secondBlas;
+    refit.desc.inputs.flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    refit.numPostbuildInfoDescs = 1u;
+    refit.postbuildInfoDescs = &post;
+    // Two independent slab slices can build together. The in-place update and
+    // its serialization query depend on the first writer. Both builds of the
+    // updated BLAS also snapshot their CPU inputs into the batch upload page.
+    const std::array slabBuilds{build, independent, refit};
+    const auto beforeBuilds = hwrt::SnapshotHwRtTelemetry();
+    api->buildBatched2(replay.list.get(), static_cast<UINT>(slabBuilds.size()), slabBuilds.data());
+    const auto afterBuilds = hwrt::SnapshotHwRtTelemetry();
+    const UINT64 expectedRefits = hwrt::IsHwRtRefitEnabledByEnv() ? 1u : 0u;
+    CHECK(afterBuilds.blasBuilds - beforeBuilds.blasBuilds == slabBuilds.size() - expectedRefits &&
+          afterBuilds.blasRefits - beforeBuilds.blasRefits == expectedRefits);
 
     const auto toSource = translated_detail::MakeTransitionBarrier(postOutput.Get(),
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -5488,7 +5508,7 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     std::memcpy(&result, value, sizeof(result));
     readback->Unmap(0u, &noWrite);
     CHECK(result.SerializedSizeInBytes > 0u && result.NumBottomLevelAccelerationStructurePointers == 0u);
-    std::puts("PASS: HWRT rejects invalid spans and incomplete arrays before recording, and submits valid projected AABBs");
+    std::puts("PASS: HWRT rejects malformed batches and completes projected AABB builds, refit, and serialization");
     return true;
 }
 
@@ -6817,15 +6837,15 @@ bool RunPlacedHeapFreeCreditOracle(ID3D12Device& device) {
     PhysicalMemoryAccount::SetPrimaryAccount(budget);
     ComPtr<ID3D12Resource> reportPin;
     CHECK(pool.TryCreatePlacedTexture(&device, desc, reportPin, &allocation) == S_OK && reportPin);
-    const UINT64 nativeCapacity = budget->SnapshotStats().budgetPlacedTexHeapBytes;
+    const UINT64 nativeCapacity = budget->StreamedHeapTotalBytes();
     CHECK(nativeCapacity == srv_backing::kPlacedUmaPoolHeapBytes);
-    CHECK(changedPrimary->SnapshotStats().budgetPlacedTexHeapBytes == 0ull);
+    CHECK(changedPrimary->StreamedHeapTotalBytes() == 0ull);
     CHECK(pool.LiveHeapCapacityBytes() == nativeCapacity);
     pool.ReleaseForDevice(&device);
     CHECK(pool.LiveHeapCapacityBytes() == 0ull);
-    CHECK(budget->SnapshotStats().budgetPlacedTexHeapBytes == nativeCapacity);
+    CHECK(budget->StreamedHeapTotalBytes() == nativeCapacity);
     reportPin.Reset();
-    CHECK(budget->SnapshotStats().budgetPlacedTexHeapBytes == 0ull);
+    CHECK(budget->StreamedHeapTotalBytes() == 0ull);
     std::printf("[placed-budget-telemetry] active registry 0 while owner retained %llu bytes; final COM release 0\n",
                 nativeCapacity);
     return true;

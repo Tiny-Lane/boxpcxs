@@ -4066,9 +4066,6 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.tokenInspectFillsKind1 = g_stats.tokenInspectFillsKind1.load(std::memory_order_relaxed);
     s.tokenInspectFillsKind2 = g_stats.tokenInspectFillsKind2.load(std::memory_order_relaxed);
     s.tokenInspectLifetimeInvalidations = g_stats.tokenInspectLifetimeInvalidations.load(std::memory_order_relaxed);
-    s.tablePlanLocalProofHits = g_stats.tablePlanLocalProofHits.load(std::memory_order_relaxed);
-    s.tablePlanLocalProofDisqualified = g_stats.tablePlanLocalProofDisqualified.load(std::memory_order_relaxed);
-    s.tablePlanLocalProofFailures = g_stats.tablePlanLocalProofFailures.load(std::memory_order_relaxed);
     s.tlsThreadCount = g_stats.tlsThreadCount.load(std::memory_order_relaxed);
     s.tlsThreadPeakCount = g_stats.tlsThreadPeakCount.load(std::memory_order_relaxed);
     s.gpuWrittenSkips = g_stats.gpuWrittenSkips.load(std::memory_order_relaxed);
@@ -4079,7 +4076,6 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.directStorageDirtyMarks = g_stats.directStorageDirtyMarks.load(std::memory_order_relaxed);
     s.tableScans = g_stats.tableScans.load(std::memory_order_relaxed);
     s.tableBufferSrvsSeen = g_stats.tableBufferSrvsSeen.load(std::memory_order_relaxed);
-    s.tableMemoHits = g_stats.tableMemoHits.load(std::memory_order_relaxed);
     s.tableSrvDedup = g_stats.tableSrvDedup.load(std::memory_order_relaxed);
     s.tableRefreshSpans = g_stats.tableRefreshSpans.load(std::memory_order_relaxed);
     s.bindlessHeapScans = g_stats.bindlessHeapScans.load(std::memory_order_relaxed);
@@ -4116,27 +4112,10 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.summarySpanRefreshFailed = g_stats.summarySpanRefreshFailed.load(std::memory_order_relaxed);
     s.summaryPlanHits = g_stats.summaryPlanHits.load(std::memory_order_relaxed);
     s.summaryPlanMisses = g_stats.summaryPlanMisses.load(std::memory_order_relaxed);
-    s.summaryPlanLocalProofHits = g_stats.summaryPlanLocalProofHits.load(std::memory_order_relaxed);
-    s.summaryPlanLocalProofDisqualified = g_stats.summaryPlanLocalProofDisqualified.load(std::memory_order_relaxed);
-    s.summaryPlanLocalProofFailures = g_stats.summaryPlanLocalProofFailures.load(std::memory_order_relaxed);
-    s.summaryDedupLocalProofHits = g_stats.summaryDedupLocalProofHits.load(std::memory_order_relaxed);
-    s.summaryDedupLocalProofDisqualified = g_stats.summaryDedupLocalProofDisqualified.load(std::memory_order_relaxed);
-    s.tablePlanHits = g_stats.tablePlanHits.load(std::memory_order_relaxed);
-    s.tablePlanMisses = g_stats.tablePlanMisses.load(std::memory_order_relaxed);
-    s.rootVaCacheHits = g_stats.rootVaCacheHits.load(std::memory_order_relaxed);
-    s.rootVaCacheMisses = g_stats.rootVaCacheMisses.load(std::memory_order_relaxed);
+    s.summaryPlanAdmissions = g_stats.summaryPlanAdmissions.load(std::memory_order_relaxed);
     s.attrDedupInvalidExternalWrite = g_stats.attrDedupInvalidExternalWrite.load(std::memory_order_relaxed);
-    s.attrDedupInvalidLocal = g_stats.attrDedupInvalidLocal.load(std::memory_order_relaxed);
-    s.attrDedupInvalidUnrelated = g_stats.attrDedupInvalidUnrelated.load(std::memory_order_relaxed);
-    s.attrPlanInvalidExternalWrite = g_stats.attrPlanInvalidExternalWrite.load(std::memory_order_relaxed);
-    s.attrPlanInvalidLocal = g_stats.attrPlanInvalidLocal.load(std::memory_order_relaxed);
-    s.attrPlanInvalidUnrelated = g_stats.attrPlanInvalidUnrelated.load(std::memory_order_relaxed);
     s.attrListBindInvalidLocal = g_stats.attrListBindInvalidLocal.load(std::memory_order_relaxed);
     s.attrListBindInvalidUnrelated = g_stats.attrListBindInvalidUnrelated.load(std::memory_order_relaxed);
-    s.attrRegRepeeksTotal = g_stats.attrRegRepeeksTotal.load(std::memory_order_relaxed);
-    s.attrRegRepeeksUnrelated = g_stats.attrRegRepeeksUnrelated.load(std::memory_order_relaxed);
-    s.attrPlanRescanBytes = g_stats.attrPlanRescanBytes.load(std::memory_order_relaxed);
-    s.attrUnrelatedRescanBytes = g_stats.attrUnrelatedRescanBytes.load(std::memory_order_relaxed);
     s.deferredRegistryRecordFailures = g_stats.deferredRegistryRecordFailures.load(std::memory_order_relaxed);
     s.deferredRegistryCollectMismatches = g_stats.deferredRegistryCollectMismatches.load(std::memory_order_relaxed);
     return s;
@@ -4151,16 +4130,9 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
     constexpr double kMiB = 1024.0 * 1024.0;
     // Current-thread TLS occupancy only (other threads are represented by
     // the registered thread count, not by sampling their caches here).
-    UINT64 occSimple = 0ull, occPlan = 0ull, occTok = 0ull, occList = 0ull;
-    UINT64 occDedup = 0ull, occRootVa = 0ull, spanElems = 0ull, spanCap = 0ull;
+    UINT64 occPlan = 0ull, occTok = 0ull, occList = 0ull;
+    UINT64 occDedup = 0ull, spanElems = 0ull, spanCap = 0ull;
     if (const ThreadLocalScratch* tls = PeekTlsScratch()) {
-        for (const auto& e : tls->tableCache) {
-            if (e.valid) {
-                ++occSimple;
-                spanElems += e.spans.size();
-                spanCap += e.spans.capacity();
-            }
-        }
         for (const auto& e : tls->summaryPlanCache) {
             if (e.valid) {
                 ++occPlan;
@@ -4180,9 +4152,6 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
                 if (sd.gen == ls.entryGen) ++occDedup;
             }
         }
-        for (const auto& e : tls->rootVaCache.entries) {
-            if (e.valid) ++occRootVa;
-        }
     }
     const int n = std::snprintf(
         outBuf, outBufBytes,
@@ -4190,9 +4159,12 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "skip(ww=%llu wwDirty=%llu gpuOnly=%llu roClean=%llu roFault=%llu hash=%llu memo=%llu lCache=%llu gpuWr=%llu zero=%llu) "
         "opt(lazy=%llu/%llu radixKB=%.1f) "
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
-        "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu sFail=%llu "
+        "tableOpt(dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu sFail=%llu "
         "fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu ctx=%llu bind=%llu exp=%llu fgt=%llu]) "
-        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu) planProof(hit=%llu disq=%llu fail=%llu) dedupProof(hit=%llu disq=%llu) listCache(miss=%llu ins=%llu evict=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu) tlsOcc(threads=%llu/%llu simple=%llu plan=%llu tok=%llu list=%llu dedup=%llu rootVa=%llu spans=%llu/%llu) tableProof(hit=%llu disq=%llu fail=%llu)",
+        "sumPlan(hit=%llu miss=%llu admit=%llu dedupWrite=%llu) "
+        "listCache(invalid=%llu/%llu miss=%llu ins=%llu evict=%llu) "
+        "defReg(recFail=%llu mism=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu) "
+        "tlsOcc(threads=%llu/%llu plan=%llu tok=%llu list=%llu dedup=%llu spans=%llu/%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -4217,7 +4189,6 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.bindlessHeapScans),
         static_cast<unsigned long long>(s.bindlessBufferSrvsSeen),
         static_cast<unsigned long long>(s.errors),
-        static_cast<unsigned long long>(s.tableMemoHits),
         static_cast<unsigned long long>(s.tableSrvDedup),
         static_cast<unsigned long long>(s.tableRefreshSpans),
         static_cast<unsigned long long>(s.summaryDedupHits),
@@ -4237,32 +4208,15 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.summaryFbForgetOrReset),
         static_cast<unsigned long long>(s.summaryPlanHits),
         static_cast<unsigned long long>(s.summaryPlanMisses),
-        static_cast<unsigned long long>(s.tablePlanHits),
-        static_cast<unsigned long long>(s.tablePlanMisses),
-        static_cast<unsigned long long>(s.rootVaCacheHits),
-        static_cast<unsigned long long>(s.rootVaCacheMisses),
+        static_cast<unsigned long long>(s.summaryPlanAdmissions),
         static_cast<unsigned long long>(s.attrDedupInvalidExternalWrite),
-        static_cast<unsigned long long>(s.attrDedupInvalidLocal),
-        static_cast<unsigned long long>(s.attrDedupInvalidUnrelated),
-        static_cast<unsigned long long>(s.attrPlanInvalidExternalWrite),
-        static_cast<unsigned long long>(s.attrPlanInvalidLocal),
-        static_cast<unsigned long long>(s.attrPlanInvalidUnrelated),
         static_cast<unsigned long long>(s.attrListBindInvalidLocal),
         static_cast<unsigned long long>(s.attrListBindInvalidUnrelated),
-        static_cast<unsigned long long>(s.attrRegRepeeksTotal),
-        static_cast<unsigned long long>(s.attrRegRepeeksUnrelated),
-        static_cast<unsigned long long>(s.attrPlanRescanBytes),
-        static_cast<unsigned long long>(s.attrUnrelatedRescanBytes),
-        static_cast<unsigned long long>(s.deferredRegistryRecordFailures),
-        static_cast<unsigned long long>(s.deferredRegistryCollectMismatches),
-        static_cast<unsigned long long>(s.summaryPlanLocalProofHits),
-        static_cast<unsigned long long>(s.summaryPlanLocalProofDisqualified),
-        static_cast<unsigned long long>(s.summaryPlanLocalProofFailures),
-        static_cast<unsigned long long>(s.summaryDedupLocalProofHits),
-        static_cast<unsigned long long>(s.summaryDedupLocalProofDisqualified),
         static_cast<unsigned long long>(s.listCacheMisses),
         static_cast<unsigned long long>(s.listCacheInserts),
         static_cast<unsigned long long>(s.listSlotEvictions),
+        static_cast<unsigned long long>(s.deferredRegistryRecordFailures),
+        static_cast<unsigned long long>(s.deferredRegistryCollectMismatches),
         static_cast<unsigned long long>(s.tokenInspectHits),
         static_cast<unsigned long long>(s.tokenInspectMisses),
         static_cast<unsigned long long>(s.tokenInspectFillsKind1),
@@ -4270,17 +4224,12 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.tokenInspectLifetimeInvalidations),
         static_cast<unsigned long long>(s.tlsThreadCount),
         static_cast<unsigned long long>(s.tlsThreadPeakCount),
-        static_cast<unsigned long long>(occSimple),
         static_cast<unsigned long long>(occPlan),
         static_cast<unsigned long long>(occTok),
         static_cast<unsigned long long>(occList),
         static_cast<unsigned long long>(occDedup),
-        static_cast<unsigned long long>(occRootVa),
         static_cast<unsigned long long>(spanElems),
-        static_cast<unsigned long long>(spanCap),
-        static_cast<unsigned long long>(s.tablePlanLocalProofHits),
-        static_cast<unsigned long long>(s.tablePlanLocalProofDisqualified),
-        static_cast<unsigned long long>(s.tablePlanLocalProofFailures));
+        static_cast<unsigned long long>(spanCap));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;

@@ -5,8 +5,9 @@
 #include <vector>
 
 namespace pc_compat {
+namespace {
 
-ComputeShaderInspection InspectComputeShader(const D3D12_SHADER_BYTECODE& bytecode)
+ComputeShaderInspection Inspect(const D3D12_SHADER_BYTECODE& bytecode, bool classifyDxil)
 {
     ComputeShaderInspection info{};
     if (!bytecode.pShaderBytecode || bytecode.BytecodeLength < 32u) {
@@ -30,6 +31,10 @@ ComputeShaderInspection InspectComputeShader(const D3D12_SHADER_BYTECODE& byteco
     info.hasEmbeddedRootSignature = chunks.rts0Chunk.size() >= 24u;
 
     if (!chunks.dxilChunk.empty()) {
+        if (!classifyDxil) {
+            info.format = ComputeBytecodeFormat::UnknownContainer;
+            return info;
+        }
         bool bitcodeParsed = false;
         std::string targetTriple;
         std::vector<std::string> xboxIntrinsics;
@@ -77,6 +82,18 @@ ComputeShaderInspection InspectComputeShader(const D3D12_SHADER_BYTECODE& byteco
     info.format = ComputeBytecodeFormat::UnknownContainer;
     info.disposition = ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
     return info;
+}
+
+} // namespace
+
+ComputeShaderInspection InspectComputeShader(const D3D12_SHADER_BYTECODE& bytecode)
+{
+    return Inspect(bytecode, true);
+}
+
+ComputeShaderInspection InspectComputeShaderContainer(const D3D12_SHADER_BYTECODE& bytecode) noexcept
+{
+    return Inspect(bytecode, false);
 }
 
 } // namespace pc_compat

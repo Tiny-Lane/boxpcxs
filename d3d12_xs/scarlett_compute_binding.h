@@ -201,6 +201,8 @@ public:
         UINT64 tileBytes = kDefaultTileBytes, UINT64 maxPoolBytes = 0ull) noexcept;
     ~UmaRootBufferPool() noexcept;
 
+    UINT64 TrimColdEntries(UINT64 nowMs, bool allocationFailed = false) noexcept;
+
     UmaRootBufferPool(const UmaRootBufferPool&) = delete;
     UmaRootBufferPool& operator=(const UmaRootBufferPool&) = delete;
 
@@ -247,6 +249,7 @@ private:
     static constexpr size_t kCbvCacheSize = 64u;
 
     UINT64 ComputeSrvTileExtraTailBytes() const noexcept;
+    UINT64 NextUseStamp() noexcept;
     UINT64 ComputeSrvMinLookaheadBytes() const noexcept;
     UINT64 ComputeMaxSpeculativeSrvMergeBytes() const noexcept;
     bool NeedsSpeculativeSrvExpand(
@@ -288,6 +291,7 @@ private:
 
     UINT64 tileBytes_ = kDefaultTileBytes;
     UINT64 maxPoolBytes_ = kDefaultMaxPoolBytes;
+    bool hasExplicitCapacity_ = false;
     mutable std::shared_mutex mutex_;
     std::array<std::mutex, 64> creationLocks_;
     ID3D12Device* ownerDevice_ = nullptr;
@@ -302,6 +306,7 @@ private:
     } published_; // only while holding mutex_
     std::atomic<UINT64> epoch_{1ull};
     std::atomic<UINT64> useSeq_{0ull};
+    std::atomic<UINT64> lastColdTrimMs_{0ull};
     std::atomic<UINT64> hits_{0ull};
     UINT64 misses_ = 0ull;
     UINT64 initialUploads_ = 0ull;

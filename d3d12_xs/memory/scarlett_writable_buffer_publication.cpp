@@ -784,7 +784,7 @@ ReadbackPublicationValidationResult ValidateReadbackPublicationTarget(
                     (baseProtect == PAGE_READONLY || baseProtect == PAGE_EXECUTE_READ);
                 const bool writableAlloc =
                     (allocProtect == PAGE_READWRITE || allocProtect == PAGE_EXECUTE_READWRITE);
-                if (!(readableNow && writableAlloc && roState.armed)) {
+                if (!(readableNow && writableAlloc && roState.OwnsProtection(mbi))) {
                     // An exact, direct-mapped differential publishes only changed bytes.
                     // Let Publish check those bytes so an untouched read-only neighbor
                     // does not suppress a valid delta. Leased writes use independent

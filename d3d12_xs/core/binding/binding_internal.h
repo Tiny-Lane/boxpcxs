@@ -153,12 +153,16 @@ struct ComputeRootVaResolveContext {
     struct NativeRootMicroEntry {
         UINT64 titleVa = 0ull;
         D3D12_ROOT_PARAMETER_TYPE paramType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        UINT64 resourceOffset = 0ull;
+        UINT64 baseAddress = 0ull;
+        UINT64 backingBytes = 0ull;
+        UINT64 offset = 0ull;
+        UINT64 nativeBaseOffset = 0ull;
         UINT64 remainingBytes = 0ull;
+        UINT64 token = 0ull;
         D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
         D3D12_RESOURCE_DESC desc{};
         ComPtr<ID3D12Resource> resource;
-        UINT64 projectionToken = 0ull;
+        bool isProjectedBuffer = false;
     };
     std::array<NativeRootMicroEntry, 4> nativeMicroCache{};
     UINT nativeMicroCount = 0u;

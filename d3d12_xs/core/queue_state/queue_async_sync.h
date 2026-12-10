@@ -185,7 +185,7 @@ public:
     HRESULT WaitForRetained(
         const ScarlettCommandQueue* queue = nullptr,
         const ScarlettCommandList* list = nullptr,
-        const ID3D12CommandAllocator* allocator = nullptr) noexcept;
+        const pc_compat::ScarlettCommandAllocator* allocator = nullptr) noexcept;
 
     void ReleaseReadyQueues(bool forceAll) noexcept;
 

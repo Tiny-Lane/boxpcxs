@@ -775,6 +775,7 @@ bool HeldQueueHub::TryEnqueueExecBatch(
             op.flags = flags;
             hr = op.CaptureLists(end - start, lists + start);
             if (FAILED(hr)) break;
+            op.CaptureHeldAllocators();
             const auto waits = RecordedCmdListValueWaits(static_cast<const ScarlettCommandList*>(lists[start]));
             op.waits.assign(waits.begin(), waits.end());
             for (const auto& wait : op.waits) sync_diag::Note(sync_diag::Hold,
@@ -808,6 +809,7 @@ bool HeldQueueHub::TryEnqueueExecBatch(
             throw std::bad_alloc{};
         }
         for (auto& op : prepared) {
+            op.RetainHeldResetReferences();
             state.ops.push_back(std::move(op));
             if (sync_diag::ActiveRing()) {
                 const auto& packet = state.ops.back();
@@ -851,14 +853,20 @@ bool HeldQueueHub::TryEnqueueExecBatch(
 HRESULT HeldQueueHub::WaitForRetained(
     const ScarlettCommandQueue* queue,
     const ScarlettCommandList* list,
-    const ID3D12CommandAllocator* allocator) noexcept
+    const pc_compat::ScarlettCommandAllocator* allocator) noexcept
 {
     const auto queueStatus = [queue]() noexcept {
         return queue ? queue->dependencyFailure.load(std::memory_order_acquire) : S_OK;
     };
     HRESULT removed = S_OK;
     if (IsDeviceRemovedObserved(&removed)) return removed;
-    if (!HasAnyHeld()) return queueStatus();
+    // The ordered lane has already flushed targeted Reset calls. Most
+    // recordings do not use the held lane and need no scheduler scan.
+    if ((list && list->heldPacketRefs.load(std::memory_order_acquire) == 0u) ||
+        (allocator && !allocator->HasHeldPackets())) {
+        return queueStatus();
+    }
+    if (!list && !allocator && !HasAnyHeld()) return queueStatus();
     if (!EnsureHeldQueuePolling()) return E_FAIL;
     // Wait with a 15s no-progress idle timeout (preserving deadlock detection
     // without false-positive timeouts during 5-12s P0 scene-cut GPU frames)
@@ -2210,7 +2218,7 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                             }
                             OrderedAsyncOp merged = std::move(ops_.front());
                             ops_.pop_front();
-                            if (!op.MergeFrom(std::move(merged))) {
+                            if (!op.MergeOrderedAsync(std::move(merged))) {
                                 ops_.push_front(std::move(merged));
                                 break;
                             }
@@ -3134,7 +3142,7 @@ void NoteHeldQueueProgress() noexcept
     HeldQueueHub::Instance().NoteProgress();
 }
 
-HRESULT FlushOrderedAsyncSubmissionsForAllocator(const ID3D12CommandAllocator* allocator) noexcept
+HRESULT FlushOrderedAsyncSubmissionsForAllocator(const pc_compat::ScarlettCommandAllocator* allocator) noexcept
 {
     if (!allocator) return E_INVALIDARG;
     if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {

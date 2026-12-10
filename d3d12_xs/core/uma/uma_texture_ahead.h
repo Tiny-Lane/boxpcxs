@@ -116,7 +116,7 @@ public:
         bool* outDependencyWaitFailed = nullptr) noexcept;
 
     size_t PollCompleted() noexcept;
-    UINT64 TrimIdleStaging(UINT64 keepFloorBytes = 0ull) noexcept;
+    UINT64 TrimIdleStaging(UINT64 nowMs) noexcept;
     // On an unconfirmed marker, keep the stopped ring alive for a retry.
     HRESULT Shutdown(DWORD timeoutMs = 5000u) noexcept;
 
@@ -204,6 +204,7 @@ private:
     std::unique_ptr<UnretiredUploads> unretiredUploads_;
     size_t nextSlotCursor_ = 0u;
     UINT64 nextFenceValue_ = 1ull;
+    UINT64 stagingIdleSinceMs_ = 0ull; // guarded by ringMutex_
     std::atomic<UINT64> lastSubmittedFence_{0ull};
     std::atomic<UINT64> lastCompletedFence_{0ull};
 
@@ -217,6 +218,7 @@ private:
 // directly to Rdna2AsyncTextureUploader (GPU Compute detile) and UmaTextureAheadUploader
 // (async DMA Copy queue), with automatic registration at DLL init and GPU-side fence waits.
 void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept;
-void PollTranslatedAsyncUploads() noexcept;
+size_t PollTranslatedAsyncUploads() noexcept;
+UINT64 TrimIdleTranslatedAsyncUploadStaging(UINT64 nowMs) noexcept;
 
 } // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal

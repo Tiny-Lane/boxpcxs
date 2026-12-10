@@ -1064,7 +1064,7 @@ private:
                         "workers(cache=%u cold=%u screen=%u) queues(cache=%u cold=%u screen=%u) "
                         "mem(lim=%u commit=%u mod=%u) slowThr=%u boost=%llu defer=%llu "
                         "hits(load=%llu dedup=%llu store=%llu miss=%llu coalesced=%llu) dedupActive=%llu "
-                        "intern(rsHit=%llu rsMiss=%llu rsEnt=%llu planHit=%llu planMiss=%llu planEnt=%llu) "
+                        "intern(rsHit=%llu rsMiss=%llu rsEnt=%llu) "
                         "stageUs(queue=%llu/%llu/%llu prep=%llu/%llu/%llu cache=%llu/%llu/%llu cold=%llu/%llu/%llu memThr=%llu/%llu/%llu)\n",
                         libTel.warmOnDisk ? 1u : 0u, libTel.warmCacheServing ? 1u : 0u, libTel.materializedLibraryShardCount,
                         poolTel.cacheLoadWorkers, poolTel.coldCompileWorkers, poolTel.screenWorkers,
@@ -1075,7 +1075,6 @@ private:
                         ull(libTel.loadedCount), ull(libTel.lazyDedupHitCount), ull(libTel.storedCount),
                         ull(libTel.compileMissCount), ull(libTel.inFlightCoalescedCount), ull(libTel.activeDedupEntries),
                         ull(internTel.rootSigInternHits), ull(internTel.rootSigInternMisses), ull(internTel.rootSigInternEntries),
-                        ull(internTel.computePlanHits), ull(internTel.computePlanMisses), ull(internTel.computePlanEntries),
                         ull(libTel.queueWait.count), ull(libTel.queueWait.totalUs), ull(libTel.queueWait.maxUs),
                         ull(libTel.prepare.count), ull(libTel.prepare.totalUs), ull(libTel.prepare.maxUs),
                         ull(libTel.cacheLoad.count), ull(libTel.cacheLoad.totalUs), ull(libTel.cacheLoad.maxUs),

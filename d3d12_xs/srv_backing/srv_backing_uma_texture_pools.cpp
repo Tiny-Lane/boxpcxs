@@ -389,14 +389,17 @@ void UmaStreamingRecheckRegistry::RegisterOrUpdate(const StreamingRecheckEntry& 
 }
 
 void UmaStreamingRecheckRegistry::UpdateProbedState(
-    ID3D12Resource* resource, uint64_t xcrdapiEpoch, UINT64 xmemGen, UINT64 tickMs) noexcept
+    ID3D12Resource* resource, uint64_t xcrdapiEpoch, UINT64 xmemGen, UINT64 tickMs,
+    UINT8 noProgressProbes) noexcept
 {
     if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
     StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
         auto& e = entries_[it->second];
+        if (e.lastProbedTickMs > tickMs) return;
         e.lastProbedXcrdapiEpoch = xcrdapiEpoch; e.lastProbedXmemGen = xmemGen; e.lastProbedTickMs = tickMs;
+        e.noProgressProbes = noProgressProbes;
     }
 }
 
@@ -1625,13 +1628,14 @@ void PlacedUmaTextureRecheckRegistry::RegisterOrUpdate(const PlacedUmaTextureRec
 void PlacedUmaTextureRecheckRegistry::UpdateState(
     ID3D12Resource* resource, UINT uploadedMinMip, bool uploaded,
     UINT8 postUploadLooks, UINT64 nextWatchFrame,
-    uint64_t xcrdapiEpoch, UINT64 xmemGen, UINT64 tickMs) noexcept
+    uint64_t xcrdapiEpoch, UINT64 xmemGen, UINT64 tickMs, UINT8 noProgressProbes) noexcept
 {
     if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
     StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
     if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
         auto& e = entries_[it->second];
+        if (e.lastProbedTickMs > tickMs) return;
         e.uploadedMinMip = uploadedMinMip;
         e.uploaded = uploaded;
         e.postUploadLooks = postUploadLooks;
@@ -1639,6 +1643,7 @@ void PlacedUmaTextureRecheckRegistry::UpdateState(
         e.lastProbedXcrdapiEpoch = xcrdapiEpoch;
         e.lastProbedXmemGen = xmemGen;
         e.lastProbedTickMs = tickMs;
+        e.noProgressProbes = noProgressProbes;
     }
 }
 
@@ -1691,16 +1696,9 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
         counters_.emptyFastSkips.fetch_add(1ull, std::memory_order_relaxed);
         return;
     }
-    bool allowBurstDrain = true;
-    if (const auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
-        const auto bSnap = budget->SnapshotStats();
-        const bool localLow = (bSnap.dedicatedBytes == 0ull) ||
-            (bSnap.totalCardTrackedBytes * 100ull < bSnap.dedicatedBytes * 75ull);
-        allowBurstDrain = localLow;
-    }
-    const size_t batchLimit = allowBurstDrain ? 512u : 256u;
-    const size_t maxUploadsPerRun = allowBurstDrain ? 96u : 48u;
-    const UINT64 budgetMsPerRun = allowBurstDrain ? 8ull : 4ull;
+    constexpr size_t batchLimit = 512u;
+    constexpr size_t maxUploadsPerRun = 96u;
+    constexpr UINT64 budgetMsPerRun = 8ull;
 
     std::vector<PlacedUmaTextureRecheckEntry> batch;
     UINT64 batchTicket = 0ull;
@@ -1765,8 +1763,10 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
             xcrdapiTracker.WasRangeWrittenSince(entry.titleAddr, entry.totalBytes, entry.lastProbedXcrdapiEpoch) ||
             (entry.aliasAddr != 0ull && entry.aliasAddr != entry.titleAddr &&
              xcrdapiTracker.WasRangeWrittenSince(entry.aliasAddr, entry.totalBytes, entry.lastProbedXcrdapiEpoch));
+        const bool xmemChanged = effectiveXmemGen != 0ull && effectiveXmemGen != entry.lastProbedXmemGen;
+        const bool sourceChanged = xcrdapiDirty || xmemChanged;
         if (entry.uploaded && entry.uploadedMinMip == 0u) {
-            if (effectiveFrame != 0ull && entry.nextWatchFrame != 0ull && effectiveFrame < entry.nextWatchFrame) {
+            if (!xcrdapiDirty && effectiveFrame != 0ull && effectiveFrame < entry.nextWatchFrame) {
                 continue;
             }
             if (!xcrdapiDirty) {
@@ -1782,9 +1782,9 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
                 continue;
             }
         } else {
-            const bool xmemChanged = (effectiveXmemGen != 0ull && effectiveXmemGen != entry.lastProbedXmemGen);
-            const bool fallbackElapsed = (entry.lastProbedTickMs == 0ull || curMs >= entry.lastProbedTickMs + 50ull);
-            if (!xcrdapiDirty && !xmemChanged && !fallbackElapsed) continue;
+            const bool fallbackElapsed = entry.lastProbedTickMs == 0ull ||
+                curMs >= entry.lastProbedTickMs + StreamingRecheckDelayMs(entry.noProgressProbes);
+            if (!sourceChanged && !fallbackElapsed) continue;
         }
 
         ++outTelemetry.checks;
@@ -1908,7 +1908,8 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
         const UINT64 nextFrame = (nowFullUploaded && effectiveFrame != 0ull)
             ? (effectiveFrame + kPostUploadDelays[0]) : 0ull;
         UpdateState(entry.resource, newMinMip, nowFullUploaded, nextLooks, nextFrame,
-                    curXcrdapiEpoch, effectiveXmemGen, curMs);
+                    curXcrdapiEpoch, effectiveXmemGen, curMs,
+                    NextStreamingRecheckBackoff(entry.noProgressProbes, sourceChanged, didUpload));
     }
 }
 

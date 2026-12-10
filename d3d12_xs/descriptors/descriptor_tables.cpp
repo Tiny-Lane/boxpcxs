@@ -446,10 +446,6 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromSrv(
         }
         return info;
     }
-    if (isHalfSlot) {
-        info.unresolved = 2u; // Unresolved buffer SRV
-        return info;
-    }
     using F = d3d12_internal::ResourceAccessFlags;
     uint16_t flags = d3d12_internal::ResourceAccessFlagBits(F::ReadSrv);
     ID3D12Resource* effectiveRes = retainedRes;
@@ -470,6 +466,10 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromSrv(
     }
     if (!effectiveRes) {
         // Verified NULL buffer SRV (matches InspectCpuMirrorBufferSrvEx -> NotBuffer).
+        return info;
+    }
+    if (isHalfSlot) {
+        info.unresolved = 2u; // The real buffer view needs exact HalfView range inspection.
         return info;
     }
     info.nativeBuffer = effectiveRes;
@@ -1252,6 +1252,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         requiredSpan = clampedCount;
     }
     directLimit = matchedHeap->DirectVisibleCount();
+    bool sawWiderSourceLease = false;
 
     const auto publishTable = [&](UINT base, UINT count) noexcept {
         outGpu.ptr = matchedHeap->gpuRanges_[1].At(base);
@@ -2125,6 +2126,37 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         const bool tokenCanRematerialize = isPendingRaw ||
                             tokenKind == kCpuMirrorKindLazySrv || tokenKind == kCpuMirrorKindLazyUav ||
                             tokenKind == kCpuMirrorKindDeferredUmaTex;
+                        const auto noteUnresolvedAccess = [&]() noexcept {
+                            if (!accessSummary) return;
+                            accessSummary->hasDynamicOrUnresolvedSlot = true;
+                            if (accessSummary->hasUnresolvedBufferSrv ||
+                                (tokenKind != kCpuMirrorKindSrv && tokenKind != kCpuMirrorKindLazySrv)) {
+                                return;
+                            }
+                            if (isPendingRaw) {
+                                uint8_t fastClass = PendingRawHistoryStore::kFastClassUnknown;
+                                CpuMirrorToken ready{};
+                                if (pendingRawHistory_.TryFastInspectBufferSrv(
+                                        curTokens[i].view.reserved, *this, fastClass, ready) &&
+                                    fastClass == PendingRawHistoryStore::kFastClassNotBuffer) {
+                                    accessSummary->hasPendingRaw = true;
+                                    ++accessSummary->pendingRawSlotCount;
+                                    accessSummary->hasCompletePendingVaGuards = false;
+                                    return;
+                                }
+                            } else if (const auto record = LookupCpuMirrorViewRecord(curTokens[i])) {
+                                const auto dimension = record->srv.ViewDimension;
+                                if ((!record->useDefaultDesc && dimension != D3D12_SRV_DIMENSION_UNKNOWN &&
+                                     dimension != D3D12_SRV_DIMENSION_BUFFER) ||
+                                    (tokenKind == kCpuMirrorKindSrv && !record->resource &&
+                                     !record->uavShadow.sourceNativeResource && record->projection.token == 0ull &&
+                                     record->umaFallbackBufTitleVa.load(std::memory_order_acquire) == 0ull)) {
+                                    return;
+                                }
+                            }
+                            // An unavailable record or cached decode failure can still resolve to a buffer.
+                            accessSummary->hasUnresolvedBufferSrv = true;
+                        };
                         // Prefer the content-keyed, 2-way, 64-stripe OverflowDescriptorCache for
                         // all non-CBV, non-half-view mirrored tokens so dynamic leases never mutate
                         // direct-visible slots in place or contend on ViewStripe mutexes even when
@@ -2213,14 +2245,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     }
                                 } else {
                                     if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
-                                    if (accessSummary) {
-                                        accessSummary->hasDynamicOrUnresolvedSlot = true;
-                                        if (tokenCanRematerialize && !uavToken &&
-                                            tokenKind != kCpuMirrorKindDeferredUmaTex &&
-                                            tokenKind != kCpuMirrorKindCbv) {
-                                            accessSummary->hasUnresolvedBufferSrv = true;
-                                        }
-                                    }
+                                    noteUnresolvedAccess();
                                 }
                                 if (found == stripe.views.end() || !found->second ||
                                     (uavToken && !found->second->unordered)) {
@@ -2269,13 +2294,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     return recordBufferSrvFailure(relIdx, srcSlot, curTokens[i], {"staging-token-failed"});
                                 }
                                 if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
-                                if (accessSummary) {
-                                    accessSummary->hasDynamicOrUnresolvedSlot = true;
-                                    if (!uavToken && tokenKind != kCpuMirrorKindDeferredUmaTex &&
-                                        tokenKind != kCpuMirrorKindCbv) {
-                                        accessSummary->hasUnresolvedBufferSrv = true;
-                                    }
-                                }
+                                noteUnresolvedAccess();
                                 if (planCapture) planCapture->captureValid = false;
                                 noteMissingCoverage();
                                 chunkViewAddrs[i] = 0ull;
@@ -2487,13 +2506,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     const UINT64 tPost0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
                                     if (ovHitFailed) {
                                         if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
-                                        if (accessSummary) {
-                                            accessSummary->hasDynamicOrUnresolvedSlot = true;
-                                            if (!uavToken && tokenKind != kCpuMirrorKindDeferredUmaTex &&
-                                                tokenKind != kCpuMirrorKindCbv) {
-                                                accessSummary->hasUnresolvedBufferSrv = true;
-                                            }
-                                        }
+                                        noteUnresolvedAccess();
                                         if (planCapture) planCapture->captureValid = false;
                                         noteMissingCoverage();
                                         chunkViewAddrs[i] = 0ull;
@@ -3026,13 +3039,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     }
                                 }
                                 if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
-                                if (accessSummary) {
-                                    accessSummary->hasDynamicOrUnresolvedSlot = true;
-                                    if (!uavToken && tokenKind != kCpuMirrorKindDeferredUmaTex &&
-                                        tokenKind != kCpuMirrorKindCbv) {
-                                        accessSummary->hasUnresolvedBufferSrv = true;
-                                    }
-                                }
+                                noteUnresolvedAccess();
                                 if (planCapture) planCapture->captureValid = false;
                                 noteMissingCoverage();
                                 chunkViewAddrs[i] = 0ull;
@@ -3366,9 +3373,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             for (const auto& way : shareTables->srcSets[srcSetIdx]) {
                 if (!way.lease || way.keyLo != uint64_t{index}) continue;
                 if (!way.fastReuseEligible) { noteMiss(1u); continue; }
-                if (way.count > clampedCount) {
-                    cpuMirrorStats_.drawTableMismatchRebuilds.fetch_add(1ull, std::memory_order_relaxed);
-                }
+                sawWiderSourceLease |= way.count > clampedCount;
                 if (way.count != clampedCount || way.maxUavShadowRelSlot > clampedCount ||
                     way.hasHalfView || way.rawUavDwordMask != tailMask ||
                     (requireViewAddr && !way.lease->viewAddresses_)) {
@@ -3926,7 +3931,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             // Wider cached leases serve shorter requests only for
                             // validated pending-publication candidates (P0-1C);
                             // otherwise rebuild at the exact requested size.
-                            cpuMirrorStats_.drawTableMismatchRebuilds.fetch_add(1ull, std::memory_order_relaxed);
+                            sawWiderSourceLease = true;
                             continue;
                         }
                         if (way.count < clampedCount) { sawPrefixShort = true; continue; }
@@ -4217,6 +4222,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
 
         auto lease = leaseExactTable(clampedCount);
         if (!lease) return recordResolveFailure(failureReason, E_OUTOFMEMORY, clampedCount);
+        // A wider candidate only caused a rebuild if neither share path found an exact lease.
+        if (sawWiderSourceLease) {
+            cpuMirrorStats_.drawTableMismatchRebuilds.fetch_add(1ull, std::memory_order_relaxed);
+        }
 
         const UINT leaseBase = lease->BaseIndex();
         const bool allNeedRawTwin = matchedHeap->HasRawTwinStaging() &&
@@ -4768,34 +4777,24 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             if (publishEpochsCurrent()) {
                                 auto& srcWays = shareTables->srcSets[srcSetIdx];
                                 size_t srcWay = kWays, emptyWay = kWays, staleWay = kWays;
-                                size_t sameIdxSameHalfWay = kWays, sameIdxOtherWay = kWays;
-                                UINT sameIdxSameHalfCount = UINT_MAX, sameIdxOtherCount = UINT_MAX;
                                 for (size_t w = 0u; w < kWays; ++w) {
                                     const auto& way = srcWays[w];
                                     if (!way.lease) { if (emptyWay == kWays) emptyWay = w; continue; }
-                                    if (way.keyLo == uint64_t{index} && way.count <= clampedCount &&
-                                        way.keyHi == firstKeyMix && way.lease->activeSlotKeys_.size() >= way.count &&
+                                    // Exact-size readers need both bindings to remain discoverable.
+                                    // Keep the source index hash so guarded PendingRaw prefixes still work.
+                                    if (way.keyLo == uint64_t{index} && way.count == clampedCount &&
+                                        way.keyHi == firstKeyMix && way.rawUavDwordMask == tailMask &&
+                                        way.lease->activeSlotKeys_.size() >= clampedCount &&
                                         std::memcmp(way.lease->activeSlotKeys_.data(), slotKeys.data(),
-                                                    static_cast<size_t>(way.count) * sizeof(DynamicTablePool::ActiveSlotKey)) == 0) {
+                                                    static_cast<size_t>(clampedCount) * sizeof(DynamicTablePool::ActiveSlotKey)) == 0) {
                                         srcWay = w;
                                         break;
                                     }
                                     if (staleWay == kWays && wayNeedsReplacement(way)) staleWay = w;
-                                    if (way.keyLo == uint64_t{index}) {
-                                        if (way.hasHalfView == curHasHalfView && way.count < sameIdxSameHalfCount) {
-                                            sameIdxSameHalfCount = way.count;
-                                            sameIdxSameHalfWay = w;
-                                        } else if (way.hasHalfView != curHasHalfView && way.count < sameIdxOtherCount) {
-                                            sameIdxOtherCount = way.count;
-                                            sameIdxOtherWay = w;
-                                        }
-                                    }
                                 }
                                 if (srcWay == kWays) {
                                     if (emptyWay < kWays) srcWay = emptyWay;
                                     else if (staleWay < kWays) srcWay = staleWay;
-                                    else if (sameIdxSameHalfWay < kWays) srcWay = sameIdxSameHalfWay;
-                                    else if (sameIdxOtherWay < kWays) srcWay = sameIdxOtherWay;
                                     else {
                                         srcWay = static_cast<size_t>(shareTables->srcNextWay[srcSetIdx]++ & (kWays - 1u));
                                         pool.shareDiag_.srcEvicts.fetch_add(1ull, std::memory_order_relaxed);
@@ -5327,6 +5326,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         return (index < directLimit) ? returnDirectVisible(directLimit - index)
                                      : recordResolveFailure("nonmirror_overflow_oom", E_OUTOFMEMORY);
     }
+    if (sawWiderSourceLease) {
+        cpuMirrorStats_.drawTableMismatchRebuilds.fetch_add(1ull, std::memory_order_relaxed);
+    }
     const UINT dynBase = lease->BaseIndex();
     std::vector<uint32_t> leaseStrides;
     try {
@@ -5376,7 +5378,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 size_t srcWay = kWays, emptyWay = kWays;
                 for (size_t w = 0u; w < kWays; ++w) {
                     if (!srcWays[w].lease) { if (emptyWay == kWays) emptyWay = w; continue; }
-                    if (srcWays[w].keyLo == uint64_t{index} && srcWays[w].count <= clampedCount) {
+                    if (srcWays[w].keyLo == uint64_t{index} && srcWays[w].count == clampedCount &&
+                        srcWays[w].rawUavDwordMask == tailMask) {
                         srcWay = w;
                         break;
                     }

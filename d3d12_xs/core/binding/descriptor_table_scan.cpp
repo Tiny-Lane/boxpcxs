@@ -28,11 +28,6 @@ try
     Bridge::CpuMirrorToken chunk[kChunkTokens];
     const auto* const srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
 
-    const UINT umaCap = UmaTableScanLimit(tableCount);
-    UINT64 umaH0 = 0ull;
-    UINT64 umaH1 = 0ull;
-    InitUmaSrvTokenDigest(umaCap, umaCap, umaH0, umaH1);
-
     for (UINT offset = 0u; offset < tableCount; offset += (std::min)(kChunkTokens, tableCount - offset)) {
         const UINT chunkCount = (std::min)(kChunkTokens, tableCount - offset);
         const SIZE_T byteCount = static_cast<SIZE_T>(chunkCount) * sizeof(Bridge::CpuMirrorToken);
@@ -91,10 +86,6 @@ try
                     // the UMA window from 256 to as many as 512 slots.
                     if (slotIdx < kMaxTableScanSlots) {
                         res.umaSrvIndices.push_back(static_cast<uint16_t>(slotIdx));
-                        if (slotIdx < umaCap) {
-                            AccumulateUmaSrvTokenDigest(slotIdx, tok, umaH0, umaH1);
-                            ++res.umaHintSrvCount;
-                        }
                     }
                 } else if (kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
                     res.hasDeferredUmaTexToken = true;
@@ -112,12 +103,6 @@ try
     res.valid = true;
     res.viewsCollected = collectViewTokens;
     res.scannedCount = tableCount;
-    if (!res.hasNonTokenNonZero) {
-        FinalizeUmaSrvTokenDigest(umaH0, umaH1);
-        res.umaHintScanLimit = umaCap;
-        res.umaHintDigestLo = umaH0;
-        res.umaHintDigestHi = umaH1;
-    }
 }
 catch (...) {
     res.ResetPreservingCapacity();
@@ -155,35 +140,9 @@ static bool BuildOptTableUmaHint(
     }
     outHint.scanLimit = scanLimit;
     const std::span<const uint16_t> srvIndices(scan->umaSrvIndices);
-    if (scan->umaHintScanLimit == scanLimit) {
-        outHint.tokenDigestLo = scan->umaHintDigestLo;
-        outHint.tokenDigestHi = scan->umaHintDigestHi;
-        outHint.srvTokenIndices = srvIndices.first(scan->umaHintSrvCount);
-        return true;
-    }
-    if (srvIndices.empty()) {
-        return true;
-    }
-    // Different limit than the scan digest: recompute from the same prefix
-    // snapshot (no second title read). The limit seed is part of the digest
-    // input range, so the scan digest cannot be truncated to this limit.
-    UINT64 hLo = 0ull;
-    UINT64 hHi = 0ull;
-    InitUmaSrvTokenDigest(scanLimit, scanLimit, hLo, hHi);
-    UINT count = 0u;
-    for (const uint16_t idx : srvIndices) {
-        if (idx >= scanLimit) {
-            break;
-        }
-        AccumulateUmaSrvTokenDigest(idx, preScannedTokens[idx], hLo, hHi);
-        ++count;
-    }
-    if (count > 0u) {
-        FinalizeUmaSrvTokenDigest(hLo, hHi);
-    }
-    outHint.tokenDigestLo = hLo;
-    outHint.tokenDigestHi = hHi;
-    outHint.srvTokenIndices = srvIndices.first(count);
+    // A narrower snapshot only needs the corresponding prefix of sorted indices.
+    const auto end = std::lower_bound(srvIndices.begin(), srvIndices.end(), scanLimit);
+    outHint.srvTokenIndices = srvIndices.first(static_cast<size_t>(end - srvIndices.begin()));
     return true;
 }
 

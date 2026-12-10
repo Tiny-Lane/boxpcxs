@@ -1024,7 +1024,8 @@ uint64_t MixXmemProofDigest(
     return (h != 0ull) ? h : 1ull;
 }
 
-bool IsPageExactlyReadWrite64K(uint64_t pageAddr, DWORD* outProtect = nullptr) noexcept {
+bool IsPageExactlyReadWrite64K(uint64_t pageAddr, DWORD* outProtect = nullptr,
+    uint64_t* outPrivateAllocation = nullptr) noexcept {
     if (outProtect) {
         *outProtect = 0u;
     }
@@ -1054,10 +1055,14 @@ bool IsPageExactlyReadWrite64K(uint64_t pageAddr, DWORD* outProtect = nullptr) n
     if (outProtect) {
         *outProtect = mbi.Protect;
     }
+    if (outPrivateAllocation) {
+        *outPrivateAllocation = mbi.Type == MEM_PRIVATE
+            ? reinterpret_cast<uintptr_t>(mbi.AllocationBase) : 0ull;
+    }
     return true;
 }
 
-void RestorePageReadWriteIfReadOnly(uint64_t pageAddr) noexcept {
+void RestorePageReadWriteIfReadOnly(uint64_t pageAddr, uint64_t protectionIdentity) noexcept {
     // Walk the full 64 KiB page by VMA chunks so split sub-page protections
     // cannot leave any 4 KiB slice stuck PAGE_READONLY after disarm.
     const uint64_t endAddr = pageAddr + ScarlettReadOnlyPageGuard::kPageBytes;
@@ -1075,6 +1080,8 @@ void RestorePageReadWriteIfReadOnly(uint64_t pageAddr) noexcept {
             : UINT64_MAX;
         const uint64_t stepEnd = (std::min)(endAddr, (std::max)(regEnd, cur + kSubPageBytesRo));
         if (mbi.State == MEM_COMMIT &&
+            (mbi.Type != MEM_PRIVATE ||
+             protectionIdentity == reinterpret_cast<uintptr_t>(mbi.AllocationBase)) &&
             (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) == 0u &&
             (mbi.Protect & 0xFFu) == PAGE_READONLY) {
             const DWORD restoreProt = PAGE_READWRITE | (mbi.Protect & PAGE_WRITECOMBINE);
@@ -1315,7 +1322,7 @@ ScarlettReadOnlyPageGuard::Slot* ScarlettReadOnlyPageGuard::FindOrClaimSlotLocke
         reusable->peerPageAddr.store(0ull, std::memory_order_relaxed);
         reusable->lastFaultTick.store(0ull, std::memory_order_relaxed);
         reusable->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
-        reusable->xmemProofDigest.store(0ull, std::memory_order_relaxed);
+        reusable->protectionIdentity.store(0ull, std::memory_order_relaxed);
         reusable->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
         reusable->lastVehFaultEpoch.store(0ull, std::memory_order_relaxed);
         reusable->pageAddr.store(pageAddr, std::memory_order_release);
@@ -1456,6 +1463,13 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
             (mbi.Protect & PAGE_GUARD) != 0u) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // A released private allocation can leave an old page marker at the
+        // same VA. Its protection belongs to the current allocation owner.
+        if (mbi.Type == MEM_PRIVATE &&
+            slot->protectionIdentity.load(std::memory_order_acquire) !=
+                reinterpret_cast<uintptr_t>(mbi.AllocationBase)) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
 
         const DWORD baseProt = mbi.Protect & 0xFFu;
         const DWORD restoreProt = PAGE_READWRITE | (mbi.Protect & PAGE_WRITECOMBINE);
@@ -1590,7 +1604,8 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
             DecrementSaturating(self.armedCount_);
             for (size_t i = 0u; i < ringPeerCount; ++i) {
                 if (peerTransitioned[i]) {
-                    RestorePageReadWriteIfReadOnly(ringPeers[i]);
+                    RestorePageReadWriteIfReadOnly(ringPeers[i],
+                        ringSlots[i]->protectionIdentity.load(std::memory_order_relaxed));
                 }
             }
             g_roVehDisarmInFlight.fetch_sub(1u, std::memory_order_release);
@@ -1637,8 +1652,10 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
     // An arbitrary mapped section may have additional writable VAs that
     // are invisible to this two-address guard. Unknown-PFN guards are
     // valid only for private memory, not guessed physical aliases.
+    const uint64_t expectedPrivateAllocation = maskedPfn == kUnknownPfnSlot
+        ? QueryPrivateGuardableAllocationBase(primaryPage) : 0ull;
     if (maskedPfn == kUnknownPfnSlot &&
-        (peerPage != 0ull || QueryPrivateGuardableAllocationBase(primaryPage) == 0ull)) {
+        (peerPage != 0ull || expectedPrivateAllocation == 0ull)) {
         return false;
     }
 
@@ -1669,9 +1686,16 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
     const uint64_t curMeta = primarySlot->meta.load(std::memory_order_acquire);
     const uint64_t curState = RoState(curMeta);
     const uint32_t curPfn = RoPfn(curMeta);
+    const bool samePrivateAllocation = expectedPrivateAllocation == 0ull ||
+        expectedPrivateAllocation == primarySlot->protectionIdentity.load(std::memory_order_relaxed);
+    // VirtualFree/recommit or external VirtualProtect can leave the same
+    // AllocationBase writable while the old guard slot still says armed.
+    const bool stalePrivateArm = curState == kRoStateArmed && curPfn == maskedPfn &&
+        samePrivateAllocation && expectedPrivateAllocation != 0ull &&
+        !IsPrivatePageStillClean(primaryPage, expectedPrivateAllocation, RoEpoch(curMeta));
     uint32_t carryFaults = 0u;
     uint64_t backedOffProbeTick = 0ull;
-    if (curState != kRoStateEmpty && curPfn == maskedPfn) {
+    if (curState != kRoStateEmpty && curPfn == maskedPfn && samePrivateAllocation && !stalePrivateArm) {
         if (curState == kRoStateArmed) {
             const uint64_t existingPeer = primarySlot->peerPageAddr.load(std::memory_order_acquire);
             bool needProtectPeer = false;
@@ -1685,7 +1709,9 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
                 }
             }
             DWORD existingPeerOrigProt = 0u;
-            if (needProtectPeer && IsPageExactlyReadWrite64K(peerPage, &existingPeerOrigProt)) {
+            uint64_t existingPeerAllocation = 0ull;
+            if (needProtectPeer && IsPageExactlyReadWrite64K(
+                    peerPage, &existingPeerOrigProt, &existingPeerAllocation)) {
                 if (armedCount_.load(std::memory_order_relaxed) >= kMaxArmedRoPages) {
                     DisarmSinglePageLocked(table, primaryPage, true);
                     if (existingPeer != 0ull && existingPeer != peerPage) {
@@ -1728,7 +1754,7 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
                 UmaPageEpochRadix::SharedInstance().EnsureRangeAllocated(peerPage, kPageBytes);
                 newPeerSlot->peerPageAddr.store(primaryPage, std::memory_order_relaxed);
                 newPeerSlot->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
-                newPeerSlot->xmemProofDigest.store(0ull, std::memory_order_relaxed);
+                newPeerSlot->protectionIdentity.store(existingPeerAllocation, std::memory_order_relaxed);
                 newPeerSlot->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
                 newPeerSlot->pageAddr.store(peerPage, std::memory_order_release);
                 newPeerSlot->meta.store(curMeta, std::memory_order_release);
@@ -1812,7 +1838,7 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
                 : 0u;
         }
     } else if (curState == kRoStateArmed) {
-        // PFN changed while slot was armed: disarm old protection before re-arming.
+        // Discard an older mapping's marker before attempting to re-arm.
         DisarmSinglePageLocked(table, primaryPage, true);
         if (peerPage != 0ull) {
             DisarmSinglePageLocked(table, peerPage, true);
@@ -1826,7 +1852,8 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
     }
 
     DWORD primaryOrigProt = 0u;
-    if (!IsPageExactlyReadWrite64K(primaryPage, &primaryOrigProt)) {
+    uint64_t privateAllocation = 0ull;
+    if (!IsPageExactlyReadWrite64K(primaryPage, &primaryOrigProt, &privateAllocation)) {
         releaseLocks();
         return false;
     }
@@ -1834,13 +1861,14 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
     uint64_t activePeer = 0ull;
     Slot* peerSlot = nullptr;
     DWORD peerOrigProt = 0u;
+    uint64_t peerAllocation = 0ull;
     if (peerPage != 0ull) {
         if (Slot* existingPeerSlot = FindSlotLockFree(table, peerPage)) {
             if (RoState(existingPeerSlot->meta.load(std::memory_order_acquire)) == kRoStateArmed) {
                 DisarmSinglePageLocked(table, peerPage, true);
             }
         }
-        if (IsPageExactlyReadWrite64K(peerPage, &peerOrigProt)) {
+        if (IsPageExactlyReadWrite64K(peerPage, &peerOrigProt, &peerAllocation)) {
             Slot* const excludedPrimarySlot[] = {primarySlot};
             peerSlot = FindOrClaimSlotLocked(
                 table, peerPage, armNowTick, excludedPrimarySlot, 1u);
@@ -1878,7 +1906,7 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
     }
     primarySlot->peerPageAddr.store(activePeer, std::memory_order_relaxed);
     primarySlot->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
-    primarySlot->xmemProofDigest.store(0ull, std::memory_order_relaxed);
+    primarySlot->protectionIdentity.store(privateAllocation, std::memory_order_relaxed);
     primarySlot->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
     // Pre-allocate radix leaves outside VEH so write faults stamp strictly wait-free.
     UmaPageEpochRadix::SharedInstance().EnsureRangeAllocated(primaryPage, kPageBytes);
@@ -1893,7 +1921,7 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
     if (peerSlot && activePeer != 0ull) {
         peerSlot->peerPageAddr.store(primaryPage, std::memory_order_relaxed);
         peerSlot->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
-        peerSlot->xmemProofDigest.store(0ull, std::memory_order_relaxed);
+        peerSlot->protectionIdentity.store(peerAllocation, std::memory_order_relaxed);
         peerSlot->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
         peerSlot->pageAddr.store(activePeer, std::memory_order_release);
         peerSlot->meta.store(armedMeta, std::memory_order_release);
@@ -2091,8 +2119,10 @@ bool ScarlettReadOnlyPageGuard::IsPrivatePageStillClean(
         (addr - base) > (mbi.RegionSize - kPageBytes)) {
         return false;
     }
-    // Re-check lock-free epoch after VirtualQuery to close any concurrent VEH race.
-    return IsPageStillClean(primaryPage, kUnknownPfnSlot, expectedEpoch);
+    // Re-check the guard identity and epoch after VirtualQuery.
+    const PageGuardState state = QueryPageState(primaryPage);
+    return state.OwnsProtection(mbi) && state.pfnSlot == kUnknownPfnSlot &&
+        state.epoch == expectedEpoch;
 }
 
 uint64_t ScarlettReadOnlyPageGuard::ComputeAliasSetHash(
@@ -2390,7 +2420,7 @@ bool ScarlettReadOnlyPageGuard::TryArmPagesRing(
             }
             claimedSlots[i]->peerPageAddr.store(nextPeer, std::memory_order_relaxed);
             claimedSlots[i]->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
-            claimedSlots[i]->xmemProofDigest.store(0ull, std::memory_order_relaxed);
+            claimedSlots[i]->protectionIdentity.store(0ull, std::memory_order_relaxed);
             claimedSlots[i]->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
             claimedSlots[i]->pageAddr.store(pages[i], std::memory_order_release);
             claimedSlots[i]->meta.store(armedMeta, std::memory_order_release);
@@ -2813,7 +2843,8 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousSingleAliasCore(
         }
         slot->peerPageAddr.store(0ull, std::memory_order_relaxed);
         slot->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
-        slot->xmemProofDigest.store(0ull, std::memory_order_relaxed);
+        slot->protectionIdentity.store(lockedMbi.Type == MEM_PRIVATE
+            ? reinterpret_cast<uintptr_t>(lockedMbi.AllocationBase) : 0ull, std::memory_order_relaxed);
         slot->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
         const uint64_t armedMeta = PackRoMeta(kRoStateArmed, carryFaults[k], maskedPfns[k], armedEpoch);
         expectedMetas[k] = armedMeta;
@@ -3206,7 +3237,7 @@ bool ScarlettReadOnlyPageGuard::TryVerifyXmemMappedPageLockFree(
     }
     const uint64_t expectedDigest = MixXmemProofDigest(
         expectedPhysicalId, expectedSectionMapEpoch, expectedAliasCount, expectedAliasSetHash);
-    if (slot->xmemProofDigest.load(std::memory_order_relaxed) != expectedDigest ||
+    if (slot->protectionIdentity.load(std::memory_order_relaxed) != expectedDigest ||
         slot->meta.load(std::memory_order_acquire) != meta1) {
         return false;
     }
@@ -3234,7 +3265,7 @@ void ScarlettReadOnlyPageGuard::PublishXmemVerifiedProof(
             RoPfn(curMeta) == maskedPfn &&
             RoEpoch(curMeta) == expectedEpoch &&
             fastSlot->xmemProofEpoch.load(std::memory_order_acquire) == expectedEpoch &&
-            fastSlot->xmemProofDigest.load(std::memory_order_relaxed) == proofDigest &&
+            fastSlot->protectionIdentity.load(std::memory_order_relaxed) == proofDigest &&
             fastSlot->xmemVerifiedGen.load(std::memory_order_acquire) >= verifiedGen) {
             return;
         }
@@ -3249,10 +3280,10 @@ void ScarlettReadOnlyPageGuard::PublishXmemVerifiedProof(
             RoEpoch(curMeta) == expectedEpoch) {
             if (slot->xmemProofEpoch.load(std::memory_order_relaxed) != expectedEpoch) {
                 slot->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
-                slot->xmemProofDigest.store(proofDigest, std::memory_order_relaxed);
+                slot->protectionIdentity.store(proofDigest, std::memory_order_relaxed);
                 slot->xmemProofEpoch.store(expectedEpoch, std::memory_order_release);
             }
-            if (slot->xmemProofDigest.load(std::memory_order_relaxed) == proofDigest) {
+            if (slot->protectionIdentity.load(std::memory_order_relaxed) == proofDigest) {
                 const uint64_t prevGen = slot->xmemVerifiedGen.load(std::memory_order_relaxed);
                 if (verifiedGen > prevGen) {
                     slot->xmemVerifiedGen.store(verifiedGen, std::memory_order_release);
@@ -3315,7 +3346,7 @@ bool ScarlettReadOnlyPageGuard::IsXmemMappedPageStillClean(
     const uint64_t slotGen = slot->xmemVerifiedGen.load(std::memory_order_acquire);
     if (slotGen >= curGen &&
         slot->xmemProofEpoch.load(std::memory_order_acquire) == expectedEpoch &&
-        slot->xmemProofDigest.load(std::memory_order_relaxed) == expectedDigest &&
+        slot->protectionIdentity.load(std::memory_order_relaxed) == expectedDigest &&
         slot->meta.load(std::memory_order_acquire) == meta1) {
         inOutObservedGlobalMapGen = slotGen;
         return true;
@@ -3523,6 +3554,9 @@ ScarlettReadOnlyPageGuard::PageGuardState ScarlettReadOnlyPageGuard::QueryPageSt
     out.pfnSlot = RoPfn(meta);
     out.epoch = RoEpoch(meta);
     out.lastVehFaultEpoch = slot->lastVehFaultEpoch.load(std::memory_order_acquire);
+    if (out.armed) {
+        out.privateAllocationBase = slot->protectionIdentity.load(std::memory_order_relaxed);
+    }
     return out;
 }
 
@@ -3585,7 +3619,8 @@ void ScarlettReadOnlyPageGuard::DisarmSinglePageLocked(
                 const uint64_t peerPage = slot->peerPageAddr.load(std::memory_order_acquire);
                 RecordFaultLogEntry(pageAddr, (peerPage != pageAddr) ? peerPage : 0ull);
             }
-            RestorePageReadWriteIfReadOnly(pageAddr);
+            RestorePageReadWriteIfReadOnly(pageAddr,
+                slot->protectionIdentity.load(std::memory_order_relaxed));
             g_roVehDisarmInFlight.fetch_sub(1u, std::memory_order_release);
             return;
         }
@@ -3597,7 +3632,10 @@ void ScarlettReadOnlyPageGuard::DisarmAndForceRestoreLocked(
     Slot* table, uint64_t pageAddr, bool bumpEpoch, bool forceRestoreRw) noexcept {
     DisarmSinglePageLocked(table, pageAddr, bumpEpoch, false);
     if (forceRestoreRw && pageAddr >= 0x10000ull) {
-        RestorePageReadWriteIfReadOnly(pageAddr);
+        if (const Slot* slot = FindSlotLockFree(table, pageAddr)) {
+            RestorePageReadWriteIfReadOnly(pageAddr,
+                slot->protectionIdentity.load(std::memory_order_relaxed));
+        }
     }
 }
 

@@ -4,6 +4,7 @@
 #include "queue_recorded_sync.h"
 
 #include "../uma/uma_access_summary.h"
+#include "../../scarlett_command_allocator.h"
 
 #include <algorithm>
 #include <atomic>
@@ -29,9 +30,11 @@ struct QueueSubmissionPacket {
     // captured once at packet admission so queue prep avoids redundant walks.
     std::vector<UINT64> recordingGenerations;
     std::vector<ID3D12CommandList*> nativeLists;
-    // The retained lists already own these allocators. Keep only the
-    // identities needed to find pending work during allocator Reset.
-    std::vector<const ID3D12CommandAllocator*> allocators;
+    struct RecordingAllocator {
+        ID3D12CommandAllocator* identity = nullptr;
+        ComPtr<ScarlettCommandAllocator> heldRef;
+    };
+    std::vector<RecordingAllocator> allocators;
     std::vector<ComPtr<IUnknown>> recordingOwners;
     // NEW-Q-2: per-list bound-descriptor-heap snapshot captured in the same
     // pass as the touched-heap set, so submit-time prep consumes owner/direct
@@ -67,8 +70,46 @@ struct QueueSubmissionPacket {
     }
     ~QueueSubmissionPacket() noexcept { ReleaseReferences(); }
 
+    // Resolve the optional wrapper before taking the scheduler mutex.
+    void CaptureHeldAllocators() noexcept
+    {
+        for (auto& allocator : allocators) {
+            (void)allocator.identity->QueryInterface(IID_PPV_ARGS(allocator.heldRef.GetAddressOf()));
+        }
+    }
+
+    // Called with the scheduler mutex before publishing a retained recording.
+    // The count stays live through native submission and discard.
+    void RetainHeldResetReferences() noexcept
+    {
+        for (const auto& allocator : allocators) {
+            if (allocator.heldRef) allocator.heldRef->RetainHeldPacket();
+        }
+        for (auto* raw : lists) {
+            static_cast<ScarlettCommandList*>(raw)->heldPacketRefs.fetch_add(1u, std::memory_order_release);
+        }
+        for (const auto& owner : recordingOwners) {
+            reinterpret_cast<ScarlettCommandList*>(owner.Get())->heldPacketRefs.fetch_add(
+                1u, std::memory_order_release);
+        }
+        heldResetReferences_ = true;
+    }
+
     void ReleaseReferences() noexcept
     {
+        if (heldResetReferences_) {
+            for (const auto& allocator : allocators) {
+                if (allocator.heldRef) allocator.heldRef->ReleaseHeldPacket();
+            }
+            for (auto* raw : lists) {
+                static_cast<ScarlettCommandList*>(raw)->heldPacketRefs.fetch_sub(1u, std::memory_order_release);
+            }
+            for (const auto& owner : recordingOwners) {
+                reinterpret_cast<ScarlettCommandList*>(owner.Get())->heldPacketRefs.fetch_sub(
+                    1u, std::memory_order_release);
+            }
+            heldResetReferences_ = false;
+        }
         for (void* list : lists) ScarlettCommandList::Release(list);
         lists.clear();
         recordingGenerations.clear();
@@ -117,7 +158,7 @@ struct QueueSubmissionPacket {
                 const UINT64 recGen = list->recordingGeneration;
                 recordingGenerations.push_back(recGen);
                 nativeLists.push_back(list->desktop.Get());
-                if (list->allocator) allocators.push_back(list->allocator.Get());
+                if (list->allocator) allocators.push_back({list->allocator.Get(), {}});
                 if (list->recordingOwner) recordingOwners.emplace_back(
                     reinterpret_cast<IUnknown*>(list->recordingOwner));
                 // NEW-Q-2: one bound-heap pass fills the submit-time snapshot and
@@ -154,7 +195,9 @@ struct QueueSubmissionPacket {
         return S_OK;
     }
 
-    bool MergeFrom(QueueSubmissionPacket&& other) noexcept
+    // Only the ordered async lane coalesces recordings. Held packets retain
+    // their wait boundaries and transfer the Reset counts with Swap().
+    bool MergeOrderedAsync(QueueSubmissionPacket&& other) noexcept
     {
         try {
             lists.reserve(lists.size() + other.lists.size());
@@ -230,7 +273,9 @@ struct QueueSubmissionPacket {
 
     bool References(const ID3D12CommandAllocator* allocator) const noexcept
     {
-        return std::find(allocators.begin(), allocators.end(), allocator) != allocators.end();
+        return std::any_of(allocators.begin(), allocators.end(), [allocator](const auto& recorded) {
+            return recorded.identity == allocator;
+        });
     }
 
 protected:
@@ -251,7 +296,11 @@ protected:
         swap(fenceValue, other.fenceValue);
         swap(hasValueWaits, other.hasValueWaits);
         swap(needsSyncAllMirroredHeaps, other.needsSyncAllMirroredHeaps);
+        swap(heldResetReferences_, other.heldResetReferences_);
     }
+
+private:
+    bool heldResetReferences_ = false;
 };
 
 // Internal submission entries that consume the immutable recording snapshot

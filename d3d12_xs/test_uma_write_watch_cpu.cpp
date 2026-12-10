@@ -295,6 +295,21 @@ int TestRoGuardDisarmAndCoherency()
     CHECK(guard.TryArmPage(second, 0u, unknown, secondEpoch));
     CHECK(guard.IsPrivatePageStillClean(first, first, firstEpoch));
     CHECK(guard.IsPrivatePageStillClean(second, first, secondEpoch));
+
+    // Removing OS protection without a VEH fault leaves the old metadata
+    // behind. Re-arming the same allocation must protect it with a new epoch.
+    DWORD oldProtection = 0u;
+    CHECK(VirtualProtect(memory.ptr, guardPage, PAGE_READWRITE, &oldProtection));
+    CHECK((oldProtection & 0xFFu) == PAGE_READONLY);
+    CHECK(!guard.IsPrivatePageStillClean(first, first, firstEpoch));
+    memory.ptr[0] = 7;
+    uint64_t rearmedEpoch = 0ull;
+    CHECK(guard.TryArmPage(first, 0u, unknown, rearmedEpoch));
+    CHECK(rearmedEpoch != firstEpoch);
+    CHECK(!guard.IsPageStillClean(first, unknown, firstEpoch));
+    CHECK(guard.IsPrivatePageStillClean(first, first, rearmedEpoch));
+    firstEpoch = rearmedEpoch;
+
     const uint64_t oldFaultSeq = guard.CurrentFaultLogSeq();
     guard.DisarmAll();
     CHECK(!guard.IsPageStillClean(first, unknown, firstEpoch));

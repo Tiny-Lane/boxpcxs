@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cwchar>
 #include <mutex>
+#include <new>
 
 namespace pc_compat::xmem {
 

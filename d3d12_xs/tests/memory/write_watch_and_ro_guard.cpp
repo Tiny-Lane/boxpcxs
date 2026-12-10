@@ -1169,8 +1169,8 @@ int RunTokenInspectCacheAndRoBackoff()
             return 1;
         }
 
-        // Pass 2: mutate ONLY slot 2 (bufB -> bufC) to force SimpleTableCache miss while
-        // unchanged slots 0 (bufA) & 1 (tex) hit TokenInspectCache! Also mutate bufA & bufC contents.
+        // Pass 2: mutate slot 2 (bufB -> bufC) while reusing inspection for
+        // unchanged slots 0 (bufA) and 1 (texture). Also mutate bufA and bufC contents.
         bridge.CopyDescriptorsSimple(
             1u, {static_cast<SIZE_T>(visBase + 2ull * inc)}, {static_cast<SIZE_T>(cpuBase + 3ull * inc)},
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);

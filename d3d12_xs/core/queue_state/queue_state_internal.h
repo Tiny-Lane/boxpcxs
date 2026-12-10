@@ -5,6 +5,8 @@
 
 #include <memory>
 
+namespace pc_compat { class ScarlettCommandAllocator; }
+
 namespace pc_compat::d3d12_internal::queue_state_detail {
 
 inline std::atomic<HRESULT> g_observedDeviceRemovedReason{S_OK};
@@ -130,6 +132,6 @@ OrderedAsyncSubmitTelemetry SnapshotOrderedAsyncSubmitTelemetry() noexcept;
 } // namespace pc_compat::d3d12_internal::queue_state_detail
 
 namespace pc_compat::d3d12_internal {
-HRESULT FlushOrderedAsyncSubmissionsForAllocator(const ID3D12CommandAllocator* allocator) noexcept;
+HRESULT FlushOrderedAsyncSubmissionsForAllocator(const pc_compat::ScarlettCommandAllocator* allocator) noexcept;
 void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept;
 } // namespace pc_compat::d3d12_internal

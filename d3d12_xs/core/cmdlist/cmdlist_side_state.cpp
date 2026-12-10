@@ -1407,6 +1407,14 @@ bool IsScarlettUmaRangeAccessibleCached(
 // have ZERO XMem physical aliases (and optionally zero overlapping D3D12 registry buffers).
 // Works for BOTH single-binding and multi-binding/projected buffers across bounded ring
 // offsets AND full-buffer unbounded writes (up to 1 GiB) with zero COM refs.
+// Registry epochs and binding tokens are local to their registry. Include its
+// identity whenever a cached alias result relies on title registrations.
+struct AliasRegistryVersion {
+    UINT64 id = 0ull;
+    UINT64 bufferEpoch = 0ull;
+    bool operator==(const AliasRegistryVersion&) const noexcept = default;
+};
+
 class XMemNoPhysicalAliasChunkCache final {
 public:
     static constexpr UINT64 kChunkBytes = 4ull * 1024ull * 1024ull;
@@ -1938,7 +1946,7 @@ public:
 
     CheckResult LookupChunk(
         UINT64 chunkBegin, UINT64 chunkEnd,
-        UINT64 bufMutEpoch, UINT64 curXmemMapGen,
+        AliasRegistryVersion registryVersion, UINT64 curXmemMapGen,
         const ID3D12Resource* excludeNative) const noexcept
     {
         CheckResult out{};
@@ -1972,7 +1980,7 @@ public:
                     out.aliasSpans = e.aliasSpans;
                     if (excludeNative != nullptr &&
                         e.noRegistryOverlap &&
-                        e.regBufMutEpoch == bufMutEpoch &&
+                        e.registryVersion == registryVersion &&
                         e.regExcludeNative == excludeNative) {
                         out.registryUnaliased = true;
                     }
@@ -1983,7 +1991,7 @@ public:
             out.xmemUnaliased = true;
             if (excludeNative != nullptr &&
                 e.noRegistryOverlap &&
-                e.regBufMutEpoch == bufMutEpoch &&
+                e.registryVersion == registryVersion &&
                 e.regExcludeNative == excludeNative) {
                 out.registryUnaliased = true;
             }
@@ -1995,7 +2003,7 @@ public:
     CheckResult LookupRange(
         UINT64 firstAligned, UINT64 lastAligned,
         UINT64 bindingBase, UINT64 bindEnd,
-        UINT64 bufMutEpoch, UINT64 curXmemMapGen,
+        AliasRegistryVersion registryVersion, UINT64 curXmemMapGen,
         const ID3D12Resource* excludeNative,
         UINT64 queryStart = 0ull, UINT64 queryEnd = 0ull,
         SpanList* outClippedSpans = nullptr) const noexcept
@@ -2013,10 +2021,10 @@ public:
             const UINT64 cBegin = (std::max)(a, bindingBase);
             const UINT64 cEnd = (std::min)(a + kChunkBytes, bindEnd);
             UINT64 spanOrigin = cBegin;
-            auto hit = LookupChunk(cBegin, cEnd, bufMutEpoch, curXmemMapGen, excludeNative);
+            auto hit = LookupChunk(cBegin, cEnd, registryVersion, curXmemMapGen, excludeNative);
             if (!hit.allXmemCached && (cBegin != a || cEnd != a + kChunkBytes) &&
                 a >= 0x10000ull && a <= UINT64_MAX - kChunkBytes) {
-                auto alignedHit = LookupChunk(a, a + kChunkBytes, 0ull, curXmemMapGen, nullptr);
+                auto alignedHit = LookupChunk(a, a + kChunkBytes, {}, curXmemMapGen, nullptr);
                 if (alignedHit.allXmemCached) {
                     hit = std::move(alignedHit);
                     hit.registryUnaliased = false;
@@ -2065,13 +2073,13 @@ public:
         UINT64 chunkBegin, UINT64 chunkEnd,
         UINT64 curXmemMapGen,
         const CmdXMemSectionEpochSet* secEpochs,
-        UINT64 regBufMutEpoch,
+        AliasRegistryVersion registryVersion,
         const ID3D12Resource* regExcludeNative,
         bool noRegistryOverlap) noexcept
     {
         StoreChunkInternal(
             chunkBegin, chunkEnd, kChunkUnaliased, curXmemMapGen, secEpochs,
-            regBufMutEpoch, regExcludeNative, noRegistryOverlap, {});
+            registryVersion, regExcludeNative, noRegistryOverlap, {});
     }
 
     void StoreChunkHasAlias(
@@ -2081,14 +2089,14 @@ public:
     {
         StoreChunkInternal(
             chunkBegin, chunkEnd, kChunkHasAlias, curXmemMapGen, secEpochs,
-            0ull, nullptr, false, {});
+            {}, nullptr, false, {});
     }
 
     void StoreChunkWithAliases(
         UINT64 chunkBegin, UINT64 chunkEnd,
         UINT64 curXmemMapGen,
         const CmdXMemSectionEpochSet* secEpochs,
-        UINT64 regBufMutEpoch,
+        AliasRegistryVersion registryVersion,
         const ID3D12Resource* regExcludeNative,
         bool noRegistryOverlap,
         SpanList&& chunkSpans) noexcept
@@ -2106,7 +2114,7 @@ public:
         }
         StoreChunkInternal(
             chunkBegin, chunkEnd, kChunkHasAlias, curXmemMapGen, secEpochs,
-            regBufMutEpoch, regExcludeNative, noRegistryOverlap, std::move(ptr));
+            registryVersion, regExcludeNative, noRegistryOverlap, std::move(ptr));
     }
 
 private:
@@ -2115,7 +2123,7 @@ private:
         uint8_t status,
         UINT64 curXmemMapGen,
         const CmdXMemSectionEpochSet* secEpochs,
-        UINT64 regBufMutEpoch,
+        AliasRegistryVersion registryVersion,
         const ID3D12Resource* regExcludeNative,
         bool noRegistryOverlap,
         SpanListPtr aliasSpans) noexcept
@@ -2138,7 +2146,7 @@ private:
             entry.sectionEpochs = *secEpochs;
             entry.hasSectionEpoch = true;
         }
-        entry.regBufMutEpoch = regBufMutEpoch;
+        entry.registryVersion = registryVersion;
         entry.regExcludeNative = regExcludeNative;
         const bool canCacheNoReg = (status == kChunkUnaliased) || (status == kChunkHasAlias && aliasSpans != nullptr);
         entry.noRegistryOverlap = canCacheNoReg && (regExcludeNative != nullptr) && noRegistryOverlap;
@@ -2163,7 +2171,7 @@ private:
         UINT64 chunkEnd = 0ull;
         UINT64 xmemMapGen = 0ull;
         CmdXMemSectionEpochSet sectionEpochs{};
-        UINT64 regBufMutEpoch = 0ull;
+        AliasRegistryVersion registryVersion{};
         const ID3D12Resource* regExcludeNative = nullptr;
         SpanListPtr aliasSpans{};
         bool hasSectionEpoch = false;
@@ -5562,6 +5570,7 @@ HRESULT CollectBufferAliasTargets(
     if (outSectionEpochs) *outSectionEpochs = {};
     if (outRanXmemQuery) *outRanXmemQuery = false;
     const bool profEnabled = IsPhaseProfileEnabledFast();
+    const AliasRegistryVersion registryVersion{registry.RegistryId(), expectedRegistryEpoch};
     const UINT64 queryBytes = window.end - window.begin;
     UINT64 firstAligned = 0ull;
     UINT64 lastAligned = 0ull;
@@ -5618,7 +5627,7 @@ HRESULT CollectBufferAliasTargets(
         registry.BufferMutationEpoch() == expectedRegistryEpoch) {
         rangeHit = chunkCache.LookupRange(
             firstAligned, lastAligned, bindingBase, bindEnd,
-            expectedRegistryEpoch, expectedXmemMapGen, excludeNative,
+            registryVersion, expectedXmemMapGen, excludeNative,
             titleStart, titleEnd, &cachedRangeSpans);
         if (rangeHit.allXmemCached) {
             if (!rangeHit.usedSectionEpoch && outUsedGlobalXmemMapGen) {
@@ -5658,7 +5667,7 @@ HRESULT CollectBufferAliasTargets(
                     if (hasSec || expectedXmemMapGen != 0ull) {
                         chunkCache.StoreChunk(
                             cBegin, cEnd, expectedXmemMapGen,
-                            hasSec ? &secSet : nullptr, expectedRegistryEpoch, excludeNative, true);
+                            hasSec ? &secSet : nullptr, registryVersion, excludeNative, true);
                     }
                     if (outSectionEpochs && hasSec) {
                         *outSectionEpochs = secSet;
@@ -5731,7 +5740,7 @@ HRESULT CollectBufferAliasTargets(
                 chunkCache.StoreChunk(
                     cBegin, cEnd, expectedXmemMapGen,
                     secValid ? &secSet : nullptr,
-                    allowRegOverlapCache ? expectedRegistryEpoch : 0ull,
+                    registryVersion,
                     allowRegOverlapCache ? excludeNative : nullptr,
                     noRegOv);
                 if (outStoredSecSet && secValid) {
@@ -5752,7 +5761,7 @@ HRESULT CollectBufferAliasTargets(
             chunkCache.StoreChunkWithAliases(
                 cBegin, cEnd, expectedXmemMapGen,
                 secValidForAllAliases ? &combinedSecSet : nullptr,
-                allowRegOverlapCache ? expectedRegistryEpoch : 0ull,
+                registryVersion,
                 allowRegOverlapCache ? excludeNative : nullptr,
                 noRegOv, std::move(localSpans));
             if (outStoredSecSet && secValidForAllAliases) {
@@ -5835,11 +5844,11 @@ HRESULT CollectBufferAliasTargets(
             const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
             UINT64 spanOrigin = cBegin;
             auto cHit = chunkCache.LookupChunk(
-                cBegin, cEnd, expectedRegistryEpoch, expectedXmemMapGen, excludeNative);
+                cBegin, cEnd, registryVersion, expectedXmemMapGen, excludeNative);
             if (!cHit.allXmemCached && (cBegin != a || cEnd != a + XMemNoPhysicalAliasChunkCache::kChunkBytes) &&
                 a >= 0x10000ull && a <= UINT64_MAX - XMemNoPhysicalAliasChunkCache::kChunkBytes) {
                 auto alignedHit = chunkCache.LookupChunk(
-                    a, a + XMemNoPhysicalAliasChunkCache::kChunkBytes, 0ull, expectedXmemMapGen, nullptr);
+                    a, a + XMemNoPhysicalAliasChunkCache::kChunkBytes, {}, expectedXmemMapGen, nullptr);
                 if (alignedHit.allXmemCached) {
                     cHit = std::move(alignedHit);
                     spanOrigin = a;
@@ -6020,12 +6029,12 @@ HRESULT CollectBufferAliasTargets(
                                 chunkCache.StoreChunk(
                                     cBegin, cEnd, expectedXmemMapGen,
                                     !chunkSecSet.Empty() ? &chunkSecSet : nullptr,
-                                    expectedRegistryEpoch, excludeNative, true);
+                                    registryVersion, excludeNative, true);
                             } else {
                                 chunkCache.StoreChunkWithAliases(
                                     cBegin, cEnd, expectedXmemMapGen,
                                     !chunkSecSet.Empty() ? &chunkSecSet : nullptr,
-                                    expectedRegistryEpoch, excludeNative, true, std::move(clampedSpans));
+                                    registryVersion, excludeNative, true, std::move(clampedSpans));
                             }
                         }
                     }
@@ -6119,7 +6128,7 @@ std::optional<bool> HasOverlappingBufferAliasPeek(
     if (XMemNoPhysicalAliasChunkCache::ComputeSingleClampedChunk(
             titleBase, width, titleBase, width, chunkBegin, chunkEnd)) {
         const auto hit = XMemNoPhysicalAliasChunkCache::Instance().LookupChunk(
-            chunkBegin, chunkEnd, registryEpoch, curXmemMapGen, selfNative);
+            chunkBegin, chunkEnd, {registry.RegistryId(), registryEpoch}, curXmemMapGen, selfNative);
         if (hit.allXmemCached) {
             if (hit.xmemUnaliased || hit.registryUnaliased) {
                 if (registry.BufferMutationEpoch() != registryEpoch ||
@@ -6168,7 +6177,7 @@ std::optional<bool> HasOverlappingBufferAliasPeek(
         const bool hasSec = QueryCmdXMemSectionEpochSet(chunkBegin, chunkEnd - chunkBegin, secSet);
         XMemNoPhysicalAliasChunkCache::Instance().StoreChunk(
             chunkBegin, chunkEnd, curXmemMapGen,
-            hasSec ? &secSet : nullptr, registryEpoch, selfNative, !found);
+            hasSec ? &secSet : nullptr, {registry.RegistryId(), registryEpoch}, selfNative, !found);
     }
     return found;
 }
@@ -6603,7 +6612,7 @@ struct CrossAliasListSkipCache {
         UINT64 windowEnd = UINT64_MAX;
         UINT64 recordingGen = 0ull;
         UINT64 prefixCount = 0ull;
-        UINT64 bufMutEpoch = 0ull;
+        AliasRegistryVersion registryVersion{};
         UINT64 sideDestroyEpoch = 0ull;
         UINT64 xmemMapGen = 0ull;
         CmdXMemSectionEpochSet sectionEpochs{};
@@ -6625,7 +6634,7 @@ struct CrossAliasListSkipCache {
         const ScarlettCommandList* list, const ID3D12Resource* native,
         UINT64 winBegin, UINT64 winEnd,
         UINT64 recordingGen, UINT64 prefixCount,
-        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 xmemMapGen,
+        AliasRegistryVersion registryVersion, UINT64 sideDestroyEpoch, UINT64 xmemMapGen,
         bool* outUsedSectionEpoch = nullptr,
         CmdXMemSectionEpochSet* outSectionEpochs = nullptr) const noexcept
     {
@@ -6642,7 +6651,7 @@ struct CrossAliasListSkipCache {
                     if (outUsedSectionEpoch) *outUsedSectionEpoch = true;
                     return true;
                 }
-                if (e.bufMutEpoch == bufMutEpoch) {
+                if (e.registryVersion == registryVersion) {
                     if (e.hasSectionEpoch) {
                         if (e.sectionEpochs.AllUnchanged()) {
                             if (outUsedSectionEpoch) *outUsedSectionEpoch = true;
@@ -6663,7 +6672,7 @@ struct CrossAliasListSkipCache {
         const ScarlettCommandList* list, const ID3D12Resource* native,
         UINT64 winBegin, UINT64 winEnd,
         UINT64 recordingGen, UINT64 prefixCount,
-        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 xmemMapGen,
+        AliasRegistryVersion registryVersion, UINT64 sideDestroyEpoch, UINT64 xmemMapGen,
         bool checkEpochs, const CmdXMemSectionEpochSet* sectionEpochs = nullptr) noexcept
     {
         const bool hasSec = sectionEpochs && !sectionEpochs->Empty();
@@ -6682,7 +6691,7 @@ struct CrossAliasListSkipCache {
                  (winBegin <= ways[w].windowBegin && winEnd >= ways[w].windowEnd))) {
                 ways[w].windowBegin = winBegin;
                 ways[w].windowEnd = winEnd;
-                ways[w].bufMutEpoch = bufMutEpoch;
+                ways[w].registryVersion = registryVersion;
                 ways[w].xmemMapGen = xmemMapGen;
                 ways[w].checkEpochs = checkEpochs;
                 ways[w].hasSectionEpoch = hasSec;
@@ -6692,7 +6701,7 @@ struct CrossAliasListSkipCache {
         }
         const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
         ways[victim] = Entry{
-            list, native, listId, winBegin, winEnd, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+            list, native, listId, winBegin, winEnd, recordingGen, prefixCount, registryVersion, sideDestroyEpoch,
             xmemMapGen, hasSec ? *sectionEpochs : CmdXMemSectionEpochSet{}, hasSec, checkEpochs};
     }
 };
@@ -6713,7 +6722,7 @@ public:
         UINT64 srcToken = 0ull;
         UINT64 windowBegin = 0ull;
         UINT64 windowEnd = UINT64_MAX;
-        UINT64 bufMutEpoch = 0ull;
+        AliasRegistryVersion registryVersion{};
         UINT64 xmemMapGen = 0ull;
         CmdXMemSectionEpochSet srcSectionEpochs{};
         CmdXMemSectionEpochSet dstSectionEpochs{};
@@ -6738,7 +6747,7 @@ public:
     bool Lookup(
         const ID3D12Resource* srcNative, UINT64 srcToken,
         UINT64 winBegin, UINT64 winEnd,
-        UINT64 bufMutEpoch, UINT64 xmemMapGen, Entry& outEntry,
+        AliasRegistryVersion registryVersion, UINT64 xmemMapGen, Entry& outEntry,
         bool* outUsedSectionEpoch = nullptr) const noexcept
     {
         if (!srcNative || srcToken == 0ull) {
@@ -6754,7 +6763,7 @@ public:
                 if (e.status == 0u ||
                     e.srcNative != srcNative ||
                     e.srcToken != srcToken ||
-                    e.bufMutEpoch != bufMutEpoch) {
+                    e.registryVersion != registryVersion) {
                     continue;
                 }
                 const bool windowMatches = (e.status == kNoAlias)
@@ -6815,6 +6824,7 @@ public:
         auto& ways = shard.sets[setIdx];
         for (size_t w = 0u; w < kWays; ++w) {
             if (ways[w].srcNative == entry.srcNative && ways[w].srcToken == entry.srcToken &&
+                ways[w].registryVersion.id == entry.registryVersion.id &&
                 ((ways[w].windowBegin == entry.windowBegin && ways[w].windowEnd == entry.windowEnd) ||
                  (entry.status == kNoAlias && entry.windowBegin <= ways[w].windowBegin &&
                   entry.windowEnd >= ways[w].windowEnd))) {
@@ -8279,11 +8289,11 @@ struct ComputeAliasSnapshot {
                 const UINT64 cBegin = (std::max)(a, meta.baseAddress);
                 const UINT64 cEnd = (std::min)(a + XMemNoPhysicalAliasChunkCache::kChunkBytes, bindEnd);
                 UINT64 spanOrigin = cBegin;
-                auto cHit = chunkCache.LookupChunk(cBegin, cEnd, 0ull, 0ull, nullptr);
+                auto cHit = chunkCache.LookupChunk(cBegin, cEnd, {}, 0ull, nullptr);
                 if (!cHit.allXmemCached && (cBegin != a || cEnd != a + XMemNoPhysicalAliasChunkCache::kChunkBytes) &&
                     a >= 0x10000ull && a <= UINT64_MAX - XMemNoPhysicalAliasChunkCache::kChunkBytes) {
                     auto alignedHit = chunkCache.LookupChunk(
-                        a, a + XMemNoPhysicalAliasChunkCache::kChunkBytes, 0ull, 0ull, nullptr);
+                        a, a + XMemNoPhysicalAliasChunkCache::kChunkBytes, {}, 0ull, nullptr);
                     if (alignedHit.allXmemCached && alignedHit.usedSectionEpoch) {
                         cHit = std::move(alignedHit);
                         spanOrigin = a;
@@ -8413,7 +8423,7 @@ struct ComputeAliasSnapshot {
                     }
                 }
                 if (TryGetStableAliasMappingGeneration() == gen) {
-                    chunkCache.StoreChunk(cBegin, cEnd, gen, secValid ? &secSet : nullptr, 0ull, nullptr, false);
+                    chunkCache.StoreChunk(cBegin, cEnd, gen, secValid ? &secSet : nullptr, {}, nullptr, false);
                 }
             } else {
                 CmdXMemSectionEpochSet combinedSet{};
@@ -8422,7 +8432,7 @@ struct ComputeAliasSnapshot {
                 if (TryGetStableAliasMappingGeneration() == gen) {
                     chunkCache.StoreChunkWithAliases(
                         cBegin, cEnd, gen, secAll ? &combinedSet : nullptr,
-                        0ull, nullptr, false, std::move(localSpans));
+                        {}, nullptr, false, std::move(localSpans));
                 }
             }
             return true;
@@ -8547,6 +8557,7 @@ HRESULT BuildComputeUavAliasPlan(
     if (outUsedGlobalXmemMapGen) *outUsedGlobalXmemMapGen = false;
     if (outRanXmemQuery) *outRanXmemQuery = false;
     auto& registry = *list->resourceRegistry;
+    const AliasRegistryVersion registryVersion{registry.RegistryId(), bufMutEpoch};
     auto& sharedAliasCache = BufferAliasMetaCache::Instance();
     const UINT64 recGen = list->recordingGeneration;
     const UINT64 prefixCount = static_cast<UINT64>(list->recordingPrefixes.size());
@@ -8587,7 +8598,7 @@ HRESULT BuildComputeUavAliasPlan(
         bool skipUsedSecEpoch = false;
         CmdXMemSectionEpochSet skipSecEpochs{};
         if (!snapshot && tls.crossAliasSkipCache.Contains(
-                list, source, window.begin, window.end, recGen, prefixCount, bufMutEpoch,
+                list, source, window.begin, window.end, recGen, prefixCount, registryVersion,
                 sideDestroyEpoch, curXmemMapGen, &skipUsedSecEpoch, &skipSecEpochs)) {
             if (!skipUsedSecEpoch && outUsedGlobalXmemMapGen) {
                 *outUsedGlobalXmemMapGen = true;
@@ -8601,7 +8612,7 @@ HRESULT BuildComputeUavAliasPlan(
                                         const CmdXMemSectionEpochSet* secEpochs = nullptr) noexcept {
             if (!snapshot) {
                 tls.crossAliasSkipCache.Insert(
-                    list, source, winBegin, winEnd, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                    list, source, winBegin, winEnd, recGen, prefixCount, registryVersion, sideDestroyEpoch,
                     curXmemMapGen, checkEpochs, secEpochs);
             }
         };
@@ -8642,7 +8653,7 @@ HRESULT BuildComputeUavAliasPlan(
         BufferAliasMetaCache::Entry cacheHit{};
         bool cacheUsedSectionEpoch = false;
         const bool hasCacheHit = cacheable && sharedAliasCache.Lookup(
-            source, meta.token, cacheWinBegin, cacheWinEnd, bufMutEpoch, curXmemMapGen,
+            source, meta.token, cacheWinBegin, cacheWinEnd, registryVersion, curXmemMapGen,
             cacheHit, &cacheUsedSectionEpoch);
         if (hasCacheHit) {
             if (!cacheUsedSectionEpoch && outUsedGlobalXmemMapGen) {
@@ -8788,7 +8799,7 @@ HRESULT BuildComputeUavAliasPlan(
             cached.srcToken = meta.token;
             cached.windowBegin = cacheWinBegin;
             cached.windowEnd = cacheWinEnd;
-            cached.bufMutEpoch = bufMutEpoch;
+            cached.registryVersion = registryVersion;
             cached.xmemMapGen = curXmemMapGen;
             if (hasSrcSectionEpochs) {
                 cached.srcSectionEpochs = srcSectionEpochs;

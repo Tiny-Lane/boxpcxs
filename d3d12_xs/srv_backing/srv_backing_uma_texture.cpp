@@ -2303,25 +2303,32 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     const UINT64 nextFrame = (effectiveFrame != 0ull) ? (effectiveFrame + kPostUploadRecheckDelays[nextLooks]) : 0ull;
                     recheckReg.AdvancePostUploadWatch(res, nextLooks, nextFrame, curXcrdapiEpoch, curXmemGen, curMs);
                 };
-                if (targetSatisfied && entry.postUploadWatch) {
-                    if (effectiveFrame != 0ull && entry.nextRecheckFrame != 0ull && effectiveFrame < entry.nextRecheckFrame) continue;
-                    if (!IsUmaRangeXcrdapiDirty(xcrdapiTracker, entry.titleAddr, heldSpanBytes,
-                                                 entry.lastProbedXcrdapiEpoch, entry.aliasAddr)) {
-                        advancePostUploadWatch(entry.resource, false);
-                        continue;
-                    }
-                }
                 const bool xcrdapiDirty = IsUmaRangeXcrdapiDirty(
                     xcrdapiTracker, entry.titleAddr, dirtyProbeBytes, entry.lastProbedXcrdapiEpoch, entry.aliasAddr);
+                if (targetSatisfied && entry.postUploadWatch && !xcrdapiDirty) {
+                    if (effectiveFrame == 0ull || effectiveFrame >= entry.nextRecheckFrame) {
+                        advancePostUploadWatch(entry.resource, false);
+                    }
+                    continue;
+                }
                 const bool xmemChanged = (curXmemGen != 0ull && curXmemGen != entry.lastProbedXmemGen);
-                const bool fallbackElapsed = (entry.lastProbedTickMs == 0ull || curMs >= entry.lastProbedTickMs + 50ull);
-                if (!targetSatisfied && !xcrdapiDirty && !xmemChanged && !fallbackElapsed) continue;
+                const bool sourceChanged = xcrdapiDirty || xmemChanged;
+                const bool fallbackElapsed = entry.lastProbedTickMs == 0ull ||
+                    curMs >= entry.lastProbedTickMs + srv_backing::StreamingRecheckDelayMs(entry.noProgressProbes);
+                if (!targetSatisfied && !sourceChanged && !fallbackElapsed) continue;
 
                 ++outTelemetry.checks;
-                srv_backing::UmaStreamingRecheckRegistry::Instance().UpdateProbedState(
-                    entry.resource, curXcrdapiEpoch, curXmemGen, curMs);
+                const size_t upgradesBefore = upgradesDone;
+                const auto finishProbe = [&] {
+                    recheckRegistry.UpdateProbedState(entry.resource, curXcrdapiEpoch, curXmemGen, curMs,
+                        srv_backing::NextStreamingRecheckBackoff(entry.noProgressProbes, sourceChanged,
+                            targetSatisfied || upgradesDone > upgradesBefore));
+                };
                 ScarlettTextureLayout fullLayout{};
-                if (pc_compat::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, fullLayout) != S_OK) continue;
+                if (pc_compat::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, fullLayout) != S_OK) {
+                    finishProbe();
+                    continue;
+                }
                 const auto expectedDim = static_cast<D3D12_RESOURCE_DIMENSION>(entry.lookupKey.dimension);
                 const UINT64 resWidth = static_cast<UINT64>(entry.lookupKey.width);
                 const UINT resHeight = entry.lookupKey.height;
@@ -2335,7 +2342,10 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                 srv_backing::ProbeMipOnDemandActiveBase(fullLayout, expectedDim, resWidth, resHeight, entry.isBcCreateFmt,
                     cohEntry.titleAddr, targetBaseMip, newBaseMip, newResolvedVa, newAnyMapped, &newHeldBytes,
                     &IsRangeForeignTextureCallback, &foreignCtx);
-                if (!newAnyMapped) continue;
+                if (!newAnyMapped) {
+                    finishProbe();
+                    continue;
+                }
 
                 bool allCommittedZero = false;
                 if (cohEntry.allocatedBaseMip > 0u && newBaseMip < cohEntry.allocatedBaseMip) {
@@ -2359,7 +2369,10 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                 UploadTextureFn upFn = nullptr;
                 void* upCtx = nullptr;
                 srv_backing::UmaTextureLifecycleHelper::SnapshotUploader(*self, upFn, upCtx);
-                if (!upFn) continue;
+                if (!upFn) {
+                    finishProbe();
+                    continue;
+                }
 
                 if (newBaseMip != cohEntry.allocatedBaseMip &&
                     (newBaseMip < cohEntry.allocatedBaseMip || (cohEntry.uploaded && newBaseMip > cohEntry.allocatedBaseMip))) {
@@ -2484,6 +2497,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                         }
                     }
                 }
+                finishProbe();
             }
         });
     if (!hosted || !hosted->resource) return;

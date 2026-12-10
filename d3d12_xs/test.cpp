@@ -552,6 +552,8 @@ bool TestScarlettGpuOnlyIndexBufferView(void* device, const FARPROC* deviceVtabl
 bool TestScarlettFenceHeldRecordingGeneration(void* device, ID3D12Device* desktop,
                                            const FARPROC* vtable, IUnknown* queue)
 {
+    using CreateAllocator = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE,
+        REFIID, void**);
     using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
     using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
@@ -561,9 +563,11 @@ bool TestScarlettFenceHeldRecordingGeneration(void* device, ID3D12Device* deskto
     using FenceOp = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
 
     ComPtr<ID3D12CommandAllocator> alloc[2];
-    for (auto& a : alloc) {
-        if (FAILED(desktop->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(a.GetAddressOf()))))
-            return false;
+    const auto createAlloc = std::bit_cast<CreateAllocator>(vtable[0x48 / sizeof(FARPROC)]);
+    if (FAILED(createAlloc(device, D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc[0].GetAddressOf()))) ||
+        FAILED(desktop->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                               IID_PPV_ARGS(alloc[1].GetAddressOf())))) {
+        return false;
     }
     auto buffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
         D3D12_HEAP_PROPERTIES heap{};
@@ -626,14 +630,27 @@ bool TestScarlettFenceHeldRecordingGeneration(void* device, ID3D12Device* deskto
         }
         returned.store(true, std::memory_order_release);
     });
+    // The retained allocator must also wait for native submission and the
+    // tracked fence. The list resets onto different command memory.
+    std::atomic<bool> allocatorReturned{false};
+    HRESULT allocatorHr = E_FAIL;
+    std::thread allocatorReset([&] {
+        allocatorHr = alloc[0]->Reset();
+        allocatorReturned.store(true, std::memory_order_release);
+    });
     const ULONGLONG start = GetTickCount64();
-    while (!returned.load(std::memory_order_acquire) && GetTickCount64() - start < 100u) Sleep(1);
+    while (!returned.load(std::memory_order_acquire) &&
+           !allocatorReturned.load(std::memory_order_acquire) &&
+           GetTickCount64() - start < 100u) Sleep(1);
     // An unresolved title fence now keeps the recording in the scheduler,
     // rather than placing an unsignaled wait in the global GPU write chain.
     // Until detached recording ownership exists, Reset must preserve it.
-    bool ok = !returned.load(std::memory_order_acquire) && done->GetCompletedValue() == 0;
+    bool ok = !returned.load(std::memory_order_acquire) &&
+        !allocatorReturned.load(std::memory_order_acquire) && done->GetCompletedValue() == 0;
     ok &= SUCCEEDED(gate->Signal(1));
     submitter.join();
+    allocatorReset.join();
+    ok &= SUCCEEDED(allocatorHr);
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event) return false;
     const bool completed = SUCCEEDED(secondHr) && SUCCEEDED(done->SetEventOnCompletion(1, event)) &&
@@ -649,7 +666,7 @@ bool TestScarlettFenceHeldRecordingGeneration(void* device, ID3D12Device* deskto
             ok &= actual == pattern;
         } else ok = false;
     } else ok = false;
-    std::puts(ok ? "PASS: held title fence preserves recording through Reset and both GPU copies"
+    std::puts(ok ? "PASS: held title fence preserves both Reset boundaries and both GPU copies"
                  : "FAIL: held title fence reset or GPU data");
     return ok;
 }

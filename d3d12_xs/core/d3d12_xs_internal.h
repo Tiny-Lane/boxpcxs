@@ -692,7 +692,8 @@ inline bool FastQueryWritableCompletionQword(
     const uint64_t curMapGen = pc_compat::mapped_identity::MappingGeneration();
     auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
     const uint64_t curRoSeq = roGuard.CurrentFaultLogSeq();
-    const bool pageRoArmed = roGuard.QueryPageState(resolvedAddress & ~65535ull).armed;
+    const auto pageGuard = roGuard.QueryPageState(resolvedAddress & ~65535ull);
+    const bool pageRoArmed = pageGuard.armed;
 
     auto* cache = ThreadWritableCompletionCache();
     WritableCompletionRegionCacheEntry* const entry =
@@ -739,7 +740,7 @@ inline bool FastQueryWritableCompletionQword(
             (baseProtect == PAGE_READONLY || baseProtect == PAGE_EXECUTE_READ);
         const bool writableAlloc =
             (allocProtect == PAGE_READWRITE || allocProtect == PAGE_EXECUTE_READWRITE);
-        if (readableNow && writableAlloc && pageRoArmed) {
+        if (readableNow && writableAlloc && pageGuard.OwnsProtection(region)) {
             roGuarded = true;
         } else {
             if (entry && resolvedAddress >= entry->regionBase && resolvedAddress < entry->regionEnd) {
@@ -1310,6 +1311,7 @@ struct ScarlettCommandList {
     // while referencing any prefix, so Reset cannot discard a pending segment.
     std::vector<ComPtr<IUnknown>> recordingPrefixes;
     ScarlettCommandList* recordingOwner = nullptr;
+    std::atomic<uint32_t> heldPacketRefs{0};
     std::vector<ComPtr<IUnknown>> segmentObjects;
     std::vector<std::shared_ptr<XMemCompatPhysicalLayoutLease>> recordedJoinedLayouts;
 

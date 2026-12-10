@@ -189,12 +189,12 @@ bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
 // Configurable read-only ID3D12PipelineLibrary1 shard count. Spreading loads
 // across multiple read-only libraries created over the same mapped snapshot
 // bytes avoids single-library driver mutex serialization during startup prewarm.
-// Small snapshots (< 4 MiB) and very large snapshots (>= 256 MiB) stay
-// single-shard by default to avoid multi-hundred-MiB driver library commit
-// duplication, and idle shards / dormant primary libraries are released once
-// startup loading subsides.
+// Keep small snapshots single-shard and cap sharding of large snapshots
+// according to available RAM. The driver can duplicate library commit across
+// shards, which are released once startup loading subsides.
 constexpr size_t kMinPayloadBytesForAutoShards = 4u * 1024u * 1024u;
-constexpr size_t kLargePayloadBytesForSingleShard = 256u * 1024u * 1024u;
+constexpr size_t kShardingRamCheckBytes = 256u * 1024u * 1024u;
+constexpr size_t kLargePayloadBytesForSingleShard = 768u * 1024u * 1024u;
 constexpr uint64_t kReadOnlyShardIdleReleaseMs = 5000ull;
 constexpr uint64_t kPrimaryLibraryIdleReleaseMs = 3000ull;
 
@@ -231,11 +231,17 @@ uint32_t ResolveConfiguredLibraryShardCount(size_t payloadBytes) noexcept
     if (policy.explicitOverride != 0u) {
         return policy.explicitOverride;
     }
-    if (payloadBytes < kMinPayloadBytesForAutoShards) {
+    if (payloadBytes < kMinPayloadBytesForAutoShards ||
+        payloadBytes >= kLargePayloadBytesForSingleShard || policy.autoDefault == 1u) {
         return 1u;
     }
-    if (payloadBytes >= kLargePayloadBytesForSingleShard) {
-        return 1u;
+    if (payloadBytes >= kShardingRamCheckBytes) {
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        constexpr uint64_t kMinAvailablePhysBytes = 16ull * 1024ull * 1024ull * 1024ull;
+        if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < kMinAvailablePhysBytes) {
+            return 1u;
+        }
     }
     return policy.autoDefault;
 }

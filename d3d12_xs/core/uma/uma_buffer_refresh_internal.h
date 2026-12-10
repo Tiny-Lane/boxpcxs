@@ -63,9 +63,6 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> tokenInspectFillsKind1{0ull};
     std::atomic<UINT64> tokenInspectFillsKind2{0ull};
     std::atomic<UINT64> tokenInspectLifetimeInvalidations{0ull};
-    std::atomic<UINT64> tablePlanLocalProofHits{0ull};
-    std::atomic<UINT64> tablePlanLocalProofDisqualified{0ull};
-    std::atomic<UINT64> tablePlanLocalProofFailures{0ull};
     std::atomic<UINT64> tlsThreadCount{0ull};
     std::atomic<UINT64> tlsThreadPeakCount{0ull};
     std::atomic<UINT64> gpuWrittenSkips{0ull};
@@ -75,7 +72,6 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> directStorageDirtyMarks{0ull};
     std::atomic<UINT64> tableScans{0ull};
     std::atomic<UINT64> tableBufferSrvsSeen{0ull};
-    std::atomic<UINT64> tableMemoHits{0ull};
     std::atomic<UINT64> tableSrvDedup{0ull};
     std::atomic<UINT64> tableRefreshSpans{0ull};
     std::atomic<UINT64> bindlessHeapScans{0ull};
@@ -126,27 +122,10 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> summarySpanRefreshFailed{0ull};
     std::atomic<UINT64> summaryPlanHits{0ull};
     std::atomic<UINT64> summaryPlanMisses{0ull};
-    std::atomic<UINT64> summaryPlanLocalProofHits{0ull};
-    std::atomic<UINT64> summaryPlanLocalProofDisqualified{0ull};
-    std::atomic<UINT64> summaryPlanLocalProofFailures{0ull};
-    std::atomic<UINT64> summaryDedupLocalProofHits{0ull};
-    std::atomic<UINT64> summaryDedupLocalProofDisqualified{0ull};
-    std::atomic<UINT64> tablePlanHits{0ull};
-    std::atomic<UINT64> tablePlanMisses{0ull};
-    std::atomic<UINT64> rootVaCacheHits{0ull};
-    std::atomic<UINT64> rootVaCacheMisses{0ull};
+    std::atomic<UINT64> summaryPlanAdmissions{0ull};
     std::atomic<UINT64> attrDedupInvalidExternalWrite{0ull};
-    std::atomic<UINT64> attrDedupInvalidLocal{0ull};
-    std::atomic<UINT64> attrDedupInvalidUnrelated{0ull};
-    std::atomic<UINT64> attrPlanInvalidExternalWrite{0ull};
-    std::atomic<UINT64> attrPlanInvalidLocal{0ull};
-    std::atomic<UINT64> attrPlanInvalidUnrelated{0ull};
     std::atomic<UINT64> attrListBindInvalidLocal{0ull};
     std::atomic<UINT64> attrListBindInvalidUnrelated{0ull};
-    std::atomic<UINT64> attrRegRepeeksTotal{0ull};
-    std::atomic<UINT64> attrRegRepeeksUnrelated{0ull};
-    std::atomic<UINT64> attrPlanRescanBytes{0ull};
-    std::atomic<UINT64> attrUnrelatedRescanBytes{0ull};
     std::atomic<UINT64> deferredRegistryRecordFailures{0ull};
     std::atomic<UINT64> deferredRegistryCollectMismatches{0ull};
 };
@@ -766,8 +745,6 @@ struct ThreadLocalScratch {
         UINT64 bindingToken = 0ull;
         UINT64 nativeBaseOffset = 0ull;
         bool isProjectedBuffer = false;
-
-        [[nodiscard]] bool operator==(const CoalescedBufferSpan& other) const noexcept = default;
     };
 
     struct FastResAccumSlot {
@@ -782,43 +759,6 @@ struct ThreadLocalScratch {
         uint16_t spanCount = 0u;
         uint8_t valid = 0u;
         uint8_t coversFullBuffer = 0u;
-    };
-
-    static constexpr size_t kSimpleTableCacheSets = 512u;
-    static constexpr size_t kSimpleTableCacheWays = 4u;
-    static constexpr size_t kSimpleTableCacheEntries = kSimpleTableCacheSets * kSimpleTableCacheWays;
-    static_assert((kSimpleTableCacheSets & (kSimpleTableCacheSets - 1u)) == 0u);
-    struct SimpleTableCacheEntry {
-        struct RecordedListSlot {
-            const void* listKey = nullptr;
-            UINT64 listIdentity = 0ull;
-            UINT64 listGen = 0ull;
-            UINT64 forgetEpoch = 0ull;
-            ID3D12Device* device = nullptr;
-        };
-        UINT64 resetEpoch = 0ull;
-        UINT scanLimit = 0u;
-        UINT srvTokenCount = 0u;
-        UINT64 tokenDigestLo = 0ull;
-        UINT64 tokenDigestHi = 0ull;
-        UINT64 bridgeGeneration = 0ull;
-        UINT64 registryMutationEpoch = 0ull;
-        UINT64 pendingHistoryEpoch = 0ull;
-        std::array<RecordedListSlot, 2u> lastRecorded{};
-        uint8_t lastRecordedNext = 0u;
-        std::vector<CoalescedBufferSpan> spans;
-        std::vector<std::weak_ptr<const void>> lifetimes;
-        bool hasPendingRaw = false;
-        bool valid = false;
-        // True only when every scanned SRV was fully accounted for at build
-        // time (no unresolved or registration-less negative dependencies).
-        bool proofEligible = false;
-
-        void ClearLastRecorded() noexcept
-        {
-            lastRecorded = {};
-            lastRecordedNext = 0u;
-        }
     };
 
     static constexpr size_t kSummaryPlanCacheSets = 256u;
@@ -962,27 +902,6 @@ struct ThreadLocalScratch {
         }
     };
 
-    struct RootVaLookupCache {
-        static constexpr size_t kSlots = 64u;
-        static_assert((kSlots & (kSlots - 1u)) == 0u);
-        struct Entry {
-            const ID3D12Resource* nativeBuffer = nullptr;
-            UINT64 titleVa = 0ull;
-            UINT64 expectedBindingToken = 0ull;
-            UINT64 registryInstanceGen = 0ull;
-            UINT64 registryEpoch = 0ull;
-            UINT64 resetEpoch = 0ull;
-            UINT64 baseAddress = 0ull;
-            UINT64 backingBytes = 0ull;
-            UINT64 offset = 0ull;
-            UINT64 token = 0ull;
-            UINT64 nativeBaseOffset = 0ull;
-            bool isProjectedBuffer = false;
-            bool valid = false;
-        };
-        std::array<Entry, kSlots> entries{};
-    };
-
     std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kMaxTableScanSlots> tableTokens{};
     std::array<uint16_t, kMaxTableScanSlots> tableSrvIndices{};
     std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
@@ -990,16 +909,14 @@ struct ThreadLocalScratch {
     uint32_t inspectedSrvCurGen = 0u;
     std::array<FastResAccumSlot, kFastResMapSlots> fastResMap{};
     uint32_t fastResMapGen = 0u;
-    std::array<SimpleTableCacheEntry, kSimpleTableCacheEntries> tableCache{};
     std::array<SummaryPlanCacheEntry, kSummaryPlanCacheEntries> summaryPlanCache{};
+    std::array<UINT64, kSummaryPlanCacheSets> summaryPlanSeen{};
     std::array<TokenInspectCacheEntry, kTokenInspectCacheEntries> tokenInspectCache{};
     TlsRegistryInstanceTracker registryTracker{};
     CmdListBindingCache listBindingCache{};
-    RootVaLookupCache rootVaCache{};
     std::vector<CoalescedBufferSpan> tableSpans;
     std::vector<std::shared_ptr<const void>> tablePinnedLifetimes;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> tableHeldResources;
-    std::vector<std::weak_ptr<const void>> tablePlanLifetimes;
     std::vector<pc_compat::ScarlettDescriptorBridge::DirectBufferSrvEntry> bindlessEntries;
 
     ID3D12Device* cachedDescIncDevice = nullptr;

@@ -687,7 +687,6 @@ public:
         UINT64 liveHwRtL1Bytes = 0ull;
         UINT64 totalCardTrackedBytes = 0ull;
         UINT64 totalPcTrackedBytes = 0ull;
-        UINT64 budgetPlacedTexHeapBytes = 0ull;
         UINT64 keptCacheBytes = 0ull;
         UINT64 streamedHeapFreeBytes = 0ull;
         bool gpuUploadHeapSupported = false;
@@ -714,7 +713,6 @@ public:
         out.liveHwRtL1Bytes = snap.PoolBytes(PhysicalMemoryPool::RayTracing, PhysicalMemoryPlace::Card);
         out.totalCardTrackedBytes = snap.TotalBytes(PhysicalMemoryPlace::Card);
         out.totalPcTrackedBytes = snap.TotalBytes(PhysicalMemoryPlace::Pc);
-        out.budgetPlacedTexHeapBytes = snap.streamedHeapTotalBytes;
         out.keptCacheBytes = snap.keptCacheBytes;
         out.streamedHeapFreeBytes = snap.streamedHeapFreeBytes;
         out.gpuUploadHeapSupported = gpuUploadHeapSupported_;

@@ -57,9 +57,9 @@ int main(int argc, char** argv)
     cfg.acceptXmemFlag = true;
     cfg.beforeRun = [](const RunOptions& opts, uint32_t, const std::vector<size_t>&) -> CaseResult {
         SetXmemOverridePath(opts.xmemPath);
-        using TableCache = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
-        std::printf("SimpleTableCache storage: %zu bytes/thread; entry %zu bytes (radix=%zu bytes)\n",
-            sizeof(TableCache::tableCache), sizeof(TableCache::SimpleTableCacheEntry),
+        using Scratch = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
+        std::printf("UMA refresh scratch: %zu bytes/thread (radix=%zu bytes)\n",
+            sizeof(Scratch),
             pc_compat::UmaPageEpochRadix::SharedInstance().EstimatedMemoryBytes());
         return CaseResult::Pass();
     };

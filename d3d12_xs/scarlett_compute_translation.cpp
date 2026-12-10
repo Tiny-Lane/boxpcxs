@@ -1,9 +1,7 @@
 #include "scarlett_compute_translation.h"
 #include "compute/compute_internal.h"
 
-#include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <utility>
 
 using Microsoft::WRL::ComPtr;
@@ -38,46 +36,6 @@ bool ParseComputeShaderPsv0Counts(
     }
     return translated_shader_cache::ParseShaderPsv0Counts(
         {static_cast<const uint8_t*>(bytecode.pShaderBytecode), bytecode.BytecodeLength}, outCounts);
-}
-
-bool FindEmbeddedDxbcComputeContainer(
-    std::span<const unsigned char> blob,
-    size_t& outOffset,
-    size_t& outSize,
-    ComputeShaderInspection& outInspection)
-{
-    outOffset = 0u;
-    outSize = 0u;
-    outInspection = {};
-    if (blob.size() < 32u) {
-        return false;
-    }
-    const size_t maxScanOffset = (std::min)(blob.size() - 32u, size_t{4096u});
-    for (size_t off = 0u; off <= maxScanOffset; off += 4u) {
-        if (std::memcmp(blob.data() + off, "DXBC", 4u) != 0) {
-            continue;
-        }
-        UINT32 version = 0u;
-        UINT32 totalSize = 0u;
-        UINT32 chunkCount = 0u;
-        if (!compute_detail::ReadPod(blob, off + 20u, version) ||
-            !compute_detail::ReadPod(blob, off + 24u, totalSize) ||
-            !compute_detail::ReadPod(blob, off + 28u, chunkCount) ||
-            version != 1u || totalSize < 32u || !compute_detail::ContainsRange(blob.size(), off, totalSize) ||
-            chunkCount == 0u || chunkCount > 64u) {
-            continue;
-        }
-        const D3D12_SHADER_BYTECODE bytecode{blob.data() + off, totalSize};
-        ComputeShaderInspection info = InspectComputeShader(bytecode);
-        if (info.hasValidDxbcHeader) {
-            ParseComputeShaderPsv0Counts(bytecode, info.psv0);
-            outOffset = off;
-            outSize = totalSize;
-            outInspection = std::move(info);
-            return true;
-        }
-    }
-    return false;
 }
 
 HRESULT CreateTranslatedComputePipelineState(

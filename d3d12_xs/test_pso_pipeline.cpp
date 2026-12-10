@@ -269,7 +269,7 @@ bool CheckStaticSamplerAndKeyDeterminism(ID3D12Device* device)
     return true;
 }
 
-bool CheckRootSigInternAndPlanReuse(ID3D12Device* device)
+bool CheckRootSigIntern(ID3D12Device* device)
 {
     D3D12_STATIC_SAMPLER_DESC samplerA{};
     samplerA.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -337,30 +337,13 @@ bool CheckRootSigInternAndPlanReuse(ID3D12Device* device)
         }
     }
 
-    // Verify Compute Binding Plan reuse cache.
-    const auto* fakePack = reinterpret_cast<const PackCache*>(uintptr_t{0x1000u});
-    PackIndexEntry realEntry{};
-    realEntry.stage = static_cast<uint32_t>(Stage::Compute);
-    realEntry.recordOffset = 128ull;
-    realEntry.recordSize = 256u;
-    auto storedPlan = std::make_shared<TranslatedComputePlan>();
-    storedPlan->allStaticSamplersPrimed = true;
-    StoreCachedComputePlan(device, fakePack, &realEntry, rs1, storedPlan);
-
-    ComPtr<ID3D12RootSignature> lookedRoot;
-    std::shared_ptr<const TranslatedComputePlan> lookedPlan;
-    if (!LookupCachedComputePlan(device, fakePack, &realEntry, lookedRoot, lookedPlan) ||
-        lookedRoot.Get() != rs1.Get() || lookedPlan.get() != storedPlan.get()) {
-        std::fprintf(stderr, "FAIL: Compute binding plan cache lookup missed\n");
-        return false;
-    }
-
-    // Verify ReleaseDeviceTranslationCaches cleans all device entries cleanly.
+    // Clearing the cache must make the still-live prior root a cold miss.
     ReleaseDeviceTranslationCaches(device);
-    lookedRoot.Reset();
-    lookedPlan.reset();
-    if (LookupCachedComputePlan(device, fakePack, &realEntry, lookedRoot, lookedPlan)) {
-        std::fprintf(stderr, "FAIL: Compute plan cache retained entry after device release\n");
+    ComPtr<ID3D12RootSignature> rsCold;
+    std::shared_ptr<const std::vector<uint8_t>> blobCold;
+    if (FAILED(InternTranslatedRootSignature(device, descA, rsCold, blobCold)) ||
+        !rsCold || !blobCold || blobCold.get() == blob1.get()) {
+        std::fprintf(stderr, "FAIL: RootSignature cache retained an entry after device release\n");
         return false;
     }
     return true;
@@ -5202,11 +5185,11 @@ int main(int argc, char** argv)
              return wrap(CheckStaticSamplerAndKeyDeterminism(device.Get()),
                          "static sampler and key determinism failed");
          }},
-        {"root_sig_intern_and_plan_reuse", "gpu", nullptr, tr::kDepGpu, true, true, false,
-         "Root signature interning and compute plan reuse",
+        {"root_sig_intern", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Root signature interning and device cache cleanup",
          [&](const tr::CaseContext&) {
-             return wrap(CheckRootSigInternAndPlanReuse(device.Get()),
-                         "root sig intern and plan reuse failed");
+             return wrap(CheckRootSigIntern(device.Get()),
+                         "root signature intern or device cleanup failed");
          }},
         {"device_feature_cache_failure_retry", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Unified device feature cache: failed queries retry, definite answers hit",

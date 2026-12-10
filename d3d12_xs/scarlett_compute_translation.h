@@ -71,16 +71,13 @@ struct ComputeTranslationResult {
 };
 
 ComputeShaderInspection InspectComputeShader(const D3D12_SHADER_BYTECODE& bytecode);
+// Reads container metadata (including the guest HASH chunk) for an exact
+// PCSH hit. DXIL target classification is only needed for native fallback.
+ComputeShaderInspection InspectComputeShaderContainer(const D3D12_SHADER_BYTECODE& bytecode) noexcept;
 
 bool ParseComputeShaderPsv0Counts(
     const D3D12_SHADER_BYTECODE& bytecode,
     ComputePsv0Counts& outCounts) noexcept;
-
-bool FindEmbeddedDxbcComputeContainer(
-    std::span<const unsigned char> blob,
-    size_t& outOffset,
-    size_t& outSize,
-    ComputeShaderInspection& outInspection);
 
 HRESULT SanitizeEmbeddedRootSignature(
     const D3D12_SHADER_BYTECODE& bytecode,

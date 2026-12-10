@@ -1876,7 +1876,6 @@ public:
     [[nodiscard]] std::vector<MeshShaderPair> SnapshotMissingMeshPairs() const noexcept;
 
     bool LoadRecordFromEntry(const PackIndexEntry& entry, TranslatedShaderRecord& out) const noexcept;
-    bool LoadDxilFromEntry(const PackIndexEntry& entry, std::vector<uint8_t>& outDxil) const noexcept;
     // Prime all distinct normalized sampler states in deterministic pack order,
     // before any translated PSO is built. Keep returned roots for device lifetime.
     HRESULT PrimeStaticSamplers(ID3D12Device* device,

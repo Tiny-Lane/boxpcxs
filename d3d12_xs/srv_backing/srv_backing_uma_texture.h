@@ -10,6 +10,7 @@
 #include "srv_backing_resident_mips.h"
 #include "srv_backing_texture_store.h"
 #include "../uma_upload/uma_auxiliary_queue_wait.h"
+#include <algorithm>
 #include <array>
 #include <span>
 
@@ -472,6 +473,20 @@ private:
 
 UINT64 QueryXMemMappingGenerationSrv() noexcept;
 
+// A source notification bypasses these idle deadlines. They only limit speculative
+// scans for bytes written without an XMem or XCRDAPI notification.
+inline UINT64 StreamingRecheckDelayMs(UINT8 noProgressProbes) noexcept
+{
+    constexpr UINT64 delays[] = {50ull, 50ull, 100ull, 200ull, 500ull};
+    return delays[(std::min)(static_cast<size_t>(noProgressProbes), std::size(delays) - 1u)];
+}
+
+inline UINT8 NextStreamingRecheckBackoff(UINT8 noProgressProbes, bool sourceChanged, bool progressed) noexcept
+{
+    if (progressed) return 0u;
+    return sourceChanged ? 1u : (std::min)(static_cast<UINT8>(noProgressProbes + 1u), UINT8{4u});
+}
+
 struct StreamingRecheckEntry {
     void* owner = nullptr;
     ID3D12Resource* resource = nullptr;
@@ -489,6 +504,7 @@ struct StreamingRecheckEntry {
     UINT8 recheckLooks = 0u;
     UINT64 nextRecheckFrame = 0ull;
     bool postUploadWatch = false;
+    UINT8 noProgressProbes = 0u;
 };
 
 // Phase-1 A05 instrumentation: outcome of one StreamingRecheckCursor::Collect call.
@@ -643,7 +659,8 @@ public:
         ID3D12Resource* resource,
         uint64_t xcrdapiEpoch,
         UINT64 xmemGen,
-        UINT64 tickMs) noexcept;
+        UINT64 tickMs,
+        UINT8 noProgressProbes) noexcept;
     void AdvancePostUploadWatch(
         ID3D12Resource* resource,
         UINT8 nextLooks,
@@ -716,6 +733,7 @@ struct PlacedUmaTextureRecheckEntry {
     bool uploaded = false;
     UINT8 postUploadLooks = 0u;
     UINT64 nextWatchFrame = 0ull;
+    UINT8 noProgressProbes = 0u;
 };
 
 struct StreamingRecheckTelemetry;
@@ -738,7 +756,8 @@ public:
         UINT64 nextWatchFrame,
         uint64_t xcrdapiEpoch,
         UINT64 xmemGen,
-        UINT64 tickMs) noexcept;
+        UINT64 tickMs,
+        UINT8 noProgressProbes = 0u) noexcept;
     void EraseByResource(ID3D12Resource* resource) noexcept;
     void EraseByOwner(void* owner) noexcept;
     void RunForOwner(

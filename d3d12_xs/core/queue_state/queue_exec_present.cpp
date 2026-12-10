@@ -1814,6 +1814,21 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
     if (FAILED(hr)) {
         LogDeviceRemovedOnce(self, "PresentX", hr, count, 0ull);
     }
+    pc_compat::ScarlettCaptureFrame confirmedCaptureFrame{};
+    bool had3dActivityThisFrame = false;
+    UINT64 telemetry3dDraws = 0ull;
+    if (SUCCEEDED(hr) && self->activePassShared) {
+        const UINT64 mesh = self->activePassShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed);
+        const UINT64 draws = self->activePassShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed);
+        had3dActivityThisFrame = mesh > 0u || draws >= 8u;
+        telemetry3dDraws = mesh > 0u ? mesh : draws;
+        if (had3dActivityThisFrame) {
+            const UINT scene = self->activePassShared->scene3dFramesPresented.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (selectedCaptureFrame.present) {
+                confirmedCaptureFrame = {scene, self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull};
+            }
+        }
+    }
     std::shared_ptr<pc_compat::PhysicalMemoryAccount> budget = self->vramBudget.lock();
     if (!budget) {
         budget = LookupPhysicalAccountForSharedState(self->activePassShared.get());
@@ -1834,10 +1849,14 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             : pc_compat::srv_backing::UmaTextureRecencyTracker::Instance().CurrentFrame();
         auto srvBackingHold = self->srvBacking.lock();
         auto descriptorsHold = self->descriptors.lock();
+        // CreateCommandQueue retains its owning ScarlettDevice in guestDevice.
+        const auto* guest = reinterpret_cast<const ScarlettDevice*>(self->guestDevice.Get());
+        auto* rootBuffers = (guest && guest->computeRegistry) ? &guest->computeRegistry->UmaRootBuffers() : nullptr;
         cmdlist3d::uma_internal::MaybeRunPresentSmoothVramMaintenance(
             self->activePassShared,
             srvBackingHold.get(),
             descriptorsHold.get(),
+            rootBuffers,
             budget,
             curMaintFrame);
         if (timePresent) {
@@ -1918,23 +1937,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
                              static_cast<double>(vs.totalPcTrackedBytes) * kInvMiB);
         }
     }
-    pc_compat::ScarlettCaptureFrame confirmedCaptureFrame{};
     if (SUCCEEDED(hr) && self->activePassShared) {
-        const UINT64 trMeshForTelemetry =
-            self->activePassShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed);
-        const UINT64 tr3dForTelemetry =
-            self->activePassShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed);
-        const bool had3dActivityThisFrame =
-            (trMeshForTelemetry > 0u) ||
-            (tr3dForTelemetry >= 8u);
-        const UINT64 telemetry3dDraws =
-            (trMeshForTelemetry > 0u) ? trMeshForTelemetry : tr3dForTelemetry;
-        if (had3dActivityThisFrame) {
-            const UINT scene = self->activePassShared->scene3dFramesPresented.fetch_add(1u, std::memory_order_relaxed) + 1u;
-            if (selectedCaptureFrame.present) {
-                confirmedCaptureFrame = {scene, self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull};
-            }
-        }
         RecordPresentTelemetry(
             telemetry3dDraws,
             had3dActivityThisFrame,
@@ -5499,7 +5502,7 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 "[pc_compat][vram_snapshot] mode=%s gpuUploadHeap=%u cardTrackedMB=%.1f pcTrackedMB=%.1f "
                 "srvTexMB=%.1f umaL1MB=%.1f internalL1MB=%.1f "
                 "stagingMB=%.1f gpuUploadPoolsMB=%.1f placedTexHeapMB=%.1f inPlaceHeapMB=%.1f "
-                "avgKeepAlivePerExec=%.1f budgetPlacedTexHeapMB=%.1f\n",
+                "avgKeepAlivePerExec=%.1f accountPlacedTexHeapMB=%.1f\n",
                 umaMode,
                 vs.gpuUploadHeapSupported ? 1u : 0u,
                 static_cast<double>(vs.totalCardTrackedBytes) * kInvMiB,
@@ -5512,7 +5515,7 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<double>(processActivePlacedTexHeapBytes) * kInvMiB,
                 static_cast<double>(vs.liveInPlaceHeapBytes) * kInvMiB,
                 avgKeepAlive,
-                static_cast<double>(vs.budgetPlacedTexHeapBytes) * kInvMiB));
+                static_cast<double>(budget->StreamedHeapTotalBytes()) * kInvMiB));
         } else {
             appendFmt(std::snprintf(
                 line, sizeof(line),

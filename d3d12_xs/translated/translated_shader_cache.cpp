@@ -1484,51 +1484,6 @@ catch (...) {
     return false;
 }
 
-bool PackCache::LoadDxilFromEntry(const PackIndexEntry& entry, std::vector<uint8_t>& outDxil) const noexcept
-try
-{
-    outDxil.clear();
-    if (!IsLoaded()) {
-        return false;
-    }
-    std::vector<uint8_t> ownedRaw;
-    std::span<const uint8_t> rawSpan;
-    if (!AcquirePackRecordSpan(file_, mappedView_, fileSize_, entry, ownedRaw, rawSpan)) {
-        return false;
-    }
-    ParsedPcshRecordLayout layout{};
-    if (!ParsePcshRecordHeaderLayout(rawSpan, static_cast<Stage>(entry.stage), layout) ||
-        layout.targetFlags != header_.targetFlags ||
-        layout.viewHeapLimit != header_.viewHeapLimit ||
-        layout.rawViewsBase != header_.rawViewsBase ||
-        layout.featureMask != entry.featureMask ||
-        (layout.featureMask & ~kKnownPcshFeatures) != 0u ||
-        ((layout.featureMask & kFeatHwRtRayQuery) != 0u && !header_.HasHwRtRayQuery()) ||
-        ((layout.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
-        ((layout.featureMask & kPreciseDirectHeapSubBits) != 0u &&
-         (layout.featureMask & kFeatPreciseDirectHeapClass) == 0u) ||
-        ((layout.featureMask & kResourceKindDirectHeapBits) != 0u && !header_.HasResourceKindClass()) ||
-        ((layout.featureMask & (kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead)) != 0u &&
-         (layout.featureMask & kFeatDirectResourceHeapRead) == 0u) ||
-        ((layout.featureMask & (kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav)) != 0u &&
-         (layout.featureMask & kFeatDirectResourceHeapUav) == 0u) ||
-        std::memcmp(rawSpan.data() + 56u, entry.sourceSha256.data(), 32u) != 0 ||
-        std::memcmp(rawSpan.data() + 88u, entry.sourceDxbcHash.data(), 16u) != 0) {
-        return false;
-    }
-    const std::span<const uint8_t> dxilSlice = rawSpan.subspan(layout.dxilOffset, layout.dxilSize);
-    if (!ValidateDxilContainerStage(dxilSlice, static_cast<Stage>(entry.stage))) {
-        return false;
-    }
-    outDxil.assign(dxilSlice.begin(), dxilSlice.end());
-    bytesRead_.fetch_add(layout.dxilSize, std::memory_order_relaxed);
-    return true;
-}
-catch (...) {
-    outDxil.clear();
-    return false;
-}
-
 HRESULT PackCache::PrimeStaticSamplers(ID3D12Device* device,
     std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>>& roots) const noexcept
 try
@@ -1753,21 +1708,9 @@ try
         return E_INVALIDARG;
     }
     // Host prewarm and lazy jobs can address the index directly. Enforce the
-    // same binding restriction before returning even a cached compute plan.
+    // same binding restriction as the normal pack lookup.
     if ((entry.featureMask & kFeatRootIndexedViews) != 0u) {
         return DXGI_ERROR_UNSUPPORTED;
-    }
-    // Fast reuse path: share immutable binding plan & interned root signature,
-    // loading only DXIL bytes from the memory-mapped PCSH record.
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> cachedRoot;
-    std::shared_ptr<const TranslatedComputePlan> cachedPlan;
-    if (LookupCachedComputePlan(device, this, &entry, cachedRoot, cachedPlan)) {
-        if (LoadDxilFromEntry(entry, outDxil)) {
-            outRootSig = std::move(cachedRoot);
-            outPlan = std::move(cachedPlan);
-            return S_OK;
-        }
-        outDxil.clear();
     }
     TranslatedShaderRecord rec{};
     if (!LoadRecordFromEntry(entry, rec)) {
@@ -1806,10 +1749,8 @@ try
             return E_OUTOFMEMORY;
         }
     }
-    std::shared_ptr<const TranslatedComputePlan> constPlan = std::move(plan);
-    StoreCachedComputePlan(device, this, &entry, rs, constPlan);
     outRootSig = std::move(rs);
-    outPlan = std::move(constPlan);
+    outPlan = std::move(plan);
     outDxil = std::move(rec.dxil);
     return S_OK;
 }

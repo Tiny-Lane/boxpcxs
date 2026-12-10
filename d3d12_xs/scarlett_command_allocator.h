@@ -140,11 +140,26 @@ public:
         std::uint32_t threshold = kDefaultRebuildResetThreshold;
     };
 
-    using PreResetFlushFn = HRESULT (*)(const ID3D12CommandAllocator* allocator) noexcept;
+    using PreResetFlushFn = HRESULT (*)(const ScarlettCommandAllocator* allocator) noexcept;
 
     static void SetPreResetFlushCallback(PreResetFlushFn fn) noexcept
     {
         PreResetFlushSlot().store(fn, std::memory_order_release);
+    }
+
+    void RetainHeldPacket() noexcept
+    {
+        heldPacketRefs_.fetch_add(1u, std::memory_order_release);
+    }
+
+    void ReleaseHeldPacket() noexcept
+    {
+        heldPacketRefs_.fetch_sub(1u, std::memory_order_release);
+    }
+
+    bool HasHeldPackets() const noexcept
+    {
+        return heldPacketRefs_.load(std::memory_order_acquire) != 0u;
     }
 
     static std::uint32_t RebuildResetThreshold() noexcept
@@ -383,7 +398,7 @@ public:
     HRESULT STDMETHODCALLTYPE Reset() noexcept override
     {
         if (const PreResetFlushFn preResetFlush = PreResetFlushSlot().load(std::memory_order_acquire)) {
-            const HRESULT flushHr = preResetFlush(static_cast<const ID3D12CommandAllocator*>(this));
+            const HRESULT flushHr = preResetFlush(this);
             if (FAILED(flushHr)) return flushHr;
         }
 
@@ -766,6 +781,7 @@ private:
     static constexpr std::size_t kMaxDebugNameChars = 96u;
 
     std::atomic<ULONG> refs_{1};
+    std::atomic<uint32_t> heldPacketRefs_{0};
     mutable SRWLOCK nativeLock_ = SRWLOCK_INIT;
     Microsoft::WRL::ComPtr<IUnknown> guestDevice_;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> native_;

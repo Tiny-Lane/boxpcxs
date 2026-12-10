@@ -95,7 +95,7 @@ public:
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedResources,
         HRESULT* outResults = nullptr) noexcept;
 
-    UINT64 TrimIdleChunks(bool dropActiveIfIdle = false, UINT64* outFreedUavBytes = nullptr) noexcept;
+    UINT64 TrimIdleBuffers() noexcept;
     Stats SnapshotStats() const noexcept;
 
 private:
@@ -227,7 +227,7 @@ public:
         bool* outDependencyWaitFailed = nullptr) noexcept;
 
     size_t PollCompleted() noexcept;
-    UINT64 TrimIdleStaging(bool dropActiveIfIdle = true) noexcept;
+    UINT64 TrimIdleStaging(UINT64 nowMs) noexcept;
     HRESULT WaitForFence(UINT64 fenceValue, DWORD timeoutMs = INFINITE) noexcept;
     HRESULT QueueGpuWait(ID3D12CommandQueue* consumerQueue, UINT64 targetFenceValue = 0ull) noexcept;
     HRESULT QueueGpuWaitFiltered(
@@ -293,7 +293,7 @@ private:
     std::atomic<UINT64> lastSubmittedFence_{0u};
     std::atomic<UINT64> lastCompletedFence_{0u};
     std::atomic<UINT64> executeCalls_{0u};
-    std::atomic<UINT64> lastSubmitTickMs_{0u};
+    UINT64 stagingIdleSinceMs_ = 0ull; // guarded by mutex_
 };
 
 } // namespace pc_compat

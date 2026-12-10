@@ -838,9 +838,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             buffer = it->second.resource;
             unusedCreated = std::move(created);
         } else {
-            const UINT64 effectiveBufCap = (std::min)(
-                kMaxTotalUmaBufferBytes, 32ull * 1024ull * 1024ull);
-            while (!umaBufferLru_.empty() && umaUploadBytes_ + accountedBytes > effectiveBufCap) {
+            while (!umaBufferLru_.empty() && umaUploadBytes_ + accountedBytes > kMaxTotalUmaBufferBytes) {
                 const UmaBufferKey vk = umaBufferLru_.back();
                 umaBufferLru_.pop_back();
                 if (const auto vit = umaBuffers_.find(vk); vit != umaBuffers_.end()) {

@@ -332,6 +332,10 @@ inline test_runner::CaseResult RunUmaCopyPartialCompletion(const test_runner::Ca
         detileUploader->PollCompleted() != 0u || !detileCallbackFences.empty()) {
         return CaseResult::Fail("Detile Signal failure must propagate, publish no fence, and retain its slot");
     }
+    if (detileUploader->TrimIdleStaging(1000ull) != 0ull ||
+        detileUploader->TrimIdleStaging(4000ull) != 0ull) {
+        return CaseResult::Fail("Idle trimming cannot release staging retained by an unsignaled detile slot");
+    }
     UINT64 detileCrossFence = 0ull;
     if (detileUploader->SubmitBatch(detileJobs, detileCallback, &detileCrossFence, nullptr) != S_OK ||
         detileCrossFence == 0ull || detileUploader->PollCompleted() != 0u ||
@@ -362,6 +366,11 @@ inline test_runner::CaseResult RunUmaCopyPartialCompletion(const test_runner::Ca
         detileUploader->WaitForFence(detileResumeFence, 30000u) != S_OK ||
         detileCallbackFences.size() != 2u || detileCallbackFences[1] != detileResumeFence) {
         return CaseResult::Fail("Detile ring must accept new work after the orphan slot retires");
+    }
+    if (detileUploader->TrimIdleStaging(4000ull) != 0ull ||
+        detileUploader->TrimIdleStaging(5999ull) != 0ull ||
+        detileUploader->TrimIdleStaging(6000ull) == 0ull) {
+        return CaseResult::Fail("Completed detile staging must stay reusable until the idle interval elapses");
     }
     detileUploader->Shutdown();
 

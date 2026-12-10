@@ -210,6 +210,13 @@ public:
         uint32_t pfnSlot = kUnknownPfnSlot;
         uint64_t epoch = 0ull;
         uint64_t lastVehFaultEpoch = 0ull;
+        uint64_t privateAllocationBase = 0ull;
+
+        [[nodiscard]] bool OwnsProtection(const MEMORY_BASIC_INFORMATION& region) const noexcept {
+            return armed && (region.Type != MEM_PRIVATE ||
+                (privateAllocationBase != 0ull &&
+                 privateAllocationBase == reinterpret_cast<uintptr_t>(region.AllocationBase)));
+        }
     };
 
     struct XmemMappedPageGuardProof {
@@ -428,7 +435,8 @@ private:
         std::atomic<uint64_t> meta{0ull};
         std::atomic<uint64_t> lastFaultTick{0ull};
         std::atomic<uint64_t> xmemProofEpoch{0ull};
-        std::atomic<uint64_t> xmemProofDigest{0ull};
+        // XMem proof digest for mapped pages, allocation base for private pages.
+        std::atomic<uint64_t> protectionIdentity{0ull};
         std::atomic<uint64_t> xmemVerifiedGen{0ull};
         std::atomic<uint64_t> lastVehFaultEpoch{0ull};
     };

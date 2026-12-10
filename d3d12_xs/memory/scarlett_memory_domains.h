@@ -34,7 +34,6 @@ enum class MemoryPool : uint8_t {
     GpuPrivate, CpuPrivate, SharedLocal, SharedTransfer, SrvTexture, Count
 };
 
-enum class MemoryPressure : uint8_t { None, Soft, Hard, Emergency };
 
 // Keep host commit for title allocations and already submitted work.
 inline constexpr uint64_t kHostCommitReserveBytes = 512ull * 1024ull * 1024ull;

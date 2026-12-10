@@ -64,8 +64,6 @@ using Microsoft::WRL::ComPtr;
 
 constexpr size_t kRootSigShardCount = 32u;
 constexpr size_t kMaxRootSigsPerShard = 256u; // 8,192 total interned root signatures
-constexpr size_t kPlanShardCount = 32u;
-constexpr size_t kMaxPlansPerShard = 256u;    // 8,192 total cached compute plans
 
 bool RootSigCacheEnabled() noexcept
 {
@@ -353,66 +351,6 @@ bool EncodeRootSignatureContentKey(
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// Immutable Compute Binding Plan Reuse Cache (32-way sharded)
-// ---------------------------------------------------------------------------
-
-struct ComputePlanKey {
-    ID3D12Device* device = nullptr;
-    const PackCache* pack = nullptr;
-    const PackIndexEntry* entry = nullptr;
-    uint64_t recordOffset = 0ull;
-    uint32_t recordSize = 0u;
-
-    bool operator==(const ComputePlanKey& o) const noexcept = default;
-};
-
-struct ComputePlanKeyHash {
-    size_t operator()(const ComputePlanKey& k) const noexcept
-    {
-        uint64_t h = detail::kFnv1a64OffsetBasis;
-        const uintptr_t d = reinterpret_cast<uintptr_t>(k.device);
-        const uintptr_t p = reinterpret_cast<uintptr_t>(k.pack);
-        const uintptr_t e = reinterpret_cast<uintptr_t>(k.entry);
-        h = detail::Fnv1a64Update(h, &d, sizeof(d));
-        h = detail::Fnv1a64Update(h, &p, sizeof(p));
-        h = detail::Fnv1a64Update(h, &e, sizeof(e));
-        h = detail::Fnv1a64Update(h, &k.recordOffset, sizeof(k.recordOffset));
-        h = detail::Fnv1a64Update(h, &k.recordSize, sizeof(k.recordSize));
-        return static_cast<size_t>(h);
-    }
-};
-
-struct CachedComputePlanEntry {
-    ComPtr<ID3D12RootSignature> root;
-    std::shared_ptr<const TranslatedComputePlan> plan;
-};
-
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324)
-#endif
-struct alignas(64) ComputePlanShard {
-    std::shared_mutex mutex;
-    std::unordered_map<ComputePlanKey, CachedComputePlanEntry, ComputePlanKeyHash> entries;
-};
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-struct ComputePlanPool {
-    std::array<ComputePlanShard, kPlanShardCount> shards;
-    std::atomic<uint64_t> hits{0ull};
-    std::atomic<uint64_t> misses{0ull};
-    std::atomic<uint64_t> activeEntries{0ull};
-};
-
-ComputePlanPool& GlobalComputePlanPool() noexcept
-{
-    static ComputePlanPool pool;
-    return pool;
-}
-
 bool IsLowerHexDigit(wchar_t ch) noexcept
 {
     return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f');
@@ -423,14 +361,10 @@ bool IsLowerHexDigit(wchar_t ch) noexcept
 TranslationCacheTelemetry SnapshotTranslationCacheTelemetry() noexcept
 {
     const auto& rootPool = GlobalRootSigInternPool();
-    const auto& planPool = GlobalComputePlanPool();
     return {
         rootPool.hits.load(std::memory_order_relaxed),
         rootPool.misses.load(std::memory_order_relaxed),
         rootPool.activeEntries.load(std::memory_order_relaxed),
-        planPool.hits.load(std::memory_order_relaxed),
-        planPool.misses.load(std::memory_order_relaxed),
-        planPool.activeEntries.load(std::memory_order_relaxed),
         GlobalDeviceFeatureCache().hits.load(std::memory_order_relaxed),
         GlobalDeviceFeatureCache().misses.load(std::memory_order_relaxed)
     };
@@ -623,62 +557,6 @@ catch (...) {
     return E_FAIL;
 }
 
-bool LookupCachedComputePlan(
-    ID3D12Device* device,
-    const PackCache* pack,
-    const PackIndexEntry* entry,
-    ComPtr<ID3D12RootSignature>& outRoot,
-    std::shared_ptr<const TranslatedComputePlan>& outPlan) noexcept
-{
-    outRoot.Reset();
-    outPlan.reset();
-    if (!device || !pack || !entry || !RootSigCacheEnabled()) {
-        return false;
-    }
-    const ComputePlanKey key{device, pack, entry, entry->recordOffset, entry->recordSize};
-    auto& pool = GlobalComputePlanPool();
-    auto& shard = pool.shards[ComputePlanKeyHash{}(key) % kPlanShardCount];
-    const std::shared_lock lock(shard.mutex);
-    const auto it = shard.entries.find(key);
-    if (it != shard.entries.end() && it->second.root && it->second.plan) {
-        outRoot = it->second.root;
-        outPlan = it->second.plan;
-        pool.hits.fetch_add(1ull, std::memory_order_relaxed);
-        return true;
-    }
-    pool.misses.fetch_add(1ull, std::memory_order_relaxed);
-    return false;
-}
-
-void StoreCachedComputePlan(
-    ID3D12Device* device,
-    const PackCache* pack,
-    const PackIndexEntry* entry,
-    const ComPtr<ID3D12RootSignature>& root,
-    const std::shared_ptr<const TranslatedComputePlan>& plan) noexcept
-try
-{
-    if (!device || !pack || !entry || !root || !plan || !RootSigCacheEnabled()) {
-        return;
-    }
-    const ComputePlanKey key{device, pack, entry, entry->recordOffset, entry->recordSize};
-    auto& pool = GlobalComputePlanPool();
-    auto& shard = pool.shards[ComputePlanKeyHash{}(key) % kPlanShardCount];
-    const std::unique_lock lock(shard.mutex);
-    if (shard.entries.size() >= kMaxPlansPerShard) {
-        const size_t removed = shard.entries.size();
-        shard.entries.clear();
-        pool.activeEntries.fetch_sub(removed, std::memory_order_relaxed);
-    }
-    const auto [it, inserted] = shard.entries.try_emplace(key, CachedComputePlanEntry{root, plan});
-    (void)it;
-    if (inserted) {
-        pool.activeEntries.fetch_add(1ull, std::memory_order_relaxed);
-    }
-}
-catch (...) {
-}
-
 void ReleaseDeviceTranslationCaches(ID3D12Device* device) noexcept
 {
     if (!device) {
@@ -710,24 +588,6 @@ void ReleaseDeviceTranslationCaches(ID3D12Device* device) noexcept
         }
         if (removedTotal > 0u) {
             rootPool.activeEntries.fetch_sub(removedTotal, std::memory_order_relaxed);
-        }
-    }
-    {
-        auto& planPool = GlobalComputePlanPool();
-        size_t removedTotal = 0u;
-        for (auto& shard : planPool.shards) {
-            const std::unique_lock lock(shard.mutex);
-            for (auto it = shard.entries.begin(); it != shard.entries.end();) {
-                if (it->first.device == device) {
-                    it = shard.entries.erase(it);
-                    ++removedTotal;
-                } else {
-                    ++it;
-                }
-            }
-        }
-        if (removedTotal > 0u) {
-            planPool.activeEntries.fetch_sub(removedTotal, std::memory_order_relaxed);
         }
     }
 }
