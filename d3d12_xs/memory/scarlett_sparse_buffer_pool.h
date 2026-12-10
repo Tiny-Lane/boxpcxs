@@ -859,6 +859,11 @@ public:
     {
         failNextUnmapEnqueueForTest_ = true;
     }
+
+    static void FailNextConsumerSnapshotAdoptionForTest(bool fail = true) noexcept
+    {
+        failNextConsumerSnapshotAdoptionForTest_ = fail;
+    }
 #endif
 
     struct PendingTileMap {
@@ -1718,11 +1723,50 @@ private:
         return true;
     }
 
+    // Commit the dependency set before publishing Complete. A failed
+    // allocation must leave the original points intact and the unmap
+    // unproven. Retain points already collected during a failed snapshot:
+    // a later provider snapshot need not contain an earlier consumer.
+    static bool AdoptCompleteConsumerSnapshotLocked(
+        DeferredTileUnmap& deferred,
+        const std::vector<uma_upload::ConsumerQueueFencePoint>& freshFences,
+        bool* outMatchesFresh = nullptr) noexcept
+    {
+        if (outMatchesFresh) *outMatchesFresh = false;
+        try {
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+            if (std::exchange(failNextConsumerSnapshotAdoptionForTest_, false)) {
+                throw std::bad_alloc{};
+            }
+#endif
+            auto nextFences = freshFences;
+            bool matchesFresh = true;
+            for (const auto& prior : deferred.consumerFences) {
+                if (!prior.fence || prior.value == 0ull) continue;
+                const auto it = std::find_if(nextFences.begin(), nextFences.end(),
+                    [&](const auto& point) noexcept {
+                        return point.fence.Get() == prior.fence.Get();
+                    });
+                if (it == nextFences.end()) {
+                    nextFences.push_back(prior);
+                    matchesFresh = false;
+                } else if (it->value < prior.value) {
+                    it->value = prior.value;
+                    matchesFresh = false;
+                }
+            }
+            deferred.consumerFences.swap(nextFences);
+            deferred.consumerSnapshotStatus = uma_upload::ConsumerFenceSnapshotStatus::Complete;
+            if (outMatchesFresh) *outMatchesFresh = matchesFresh;
+            return true;
+        } catch (...) {
+            deferred.consumerSnapshotStatus = uma_upload::ConsumerFenceSnapshotStatus::Failed;
+            return false;
+        }
+    }
+
     void PromoteCompletedDeferredUnmapsLocked() noexcept
     {
-        // Entries collected without a complete consumer proof (Empty/Failed)
-        // retain their dependency. Re-collect once per promotion pass and
-        // adopt the fresh complete snapshot for unresolved entries only.
         bool hasUnresolved = false;
         for (const auto& deferred : deferredUnmaps_) {
             if (deferred.consumerSnapshotStatus !=
@@ -1731,49 +1775,34 @@ private:
                 break;
             }
         }
-        // Single-pass memo (NEW-RES-10): entries adopting the fresh snapshot
-        // share identical fence copies; compute its completion once and
-        // reuse it for those entries below. No result survives this pass.
-        std::vector<char> adoptedFlags;
-        bool haveFreshCompleted = false;
+
+        // Re-collect once per pass. Entries whose dependencies are identical
+        // to the fresh set can share its completion result (NEW-RES-10).
+        // Merge/adopt during compaction, without an extra per-entry flags vector.
+        std::vector<uma_upload::ConsumerQueueFencePoint> freshFences;
+        bool haveFreshSnapshot = false;
         bool freshCompleted = false;
         if (hasUnresolved && device_) {
-            std::vector<uma_upload::ConsumerQueueFencePoint> freshFences;
-            const auto freshStatus =
+            haveFreshSnapshot =
                 uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance()
-                    .TryCollectActiveConsumerQueueFences(device_, freshFences);
-            if (freshStatus == uma_upload::ConsumerFenceSnapshotStatus::Complete) {
-                try {
-                    adoptedFlags.assign(deferredUnmaps_.size(), 0);
-                    for (size_t i = 0u; i < deferredUnmaps_.size(); ++i) {
-                        auto& deferred = deferredUnmaps_[i];
-                        if (deferred.consumerSnapshotStatus !=
-                                uma_upload::ConsumerFenceSnapshotStatus::Complete) {
-                            deferred.consumerSnapshotStatus = freshStatus;
-                            deferred.consumerFences = freshFences;
-                            adoptedFlags[i] = 1;
-                        }
-                    }
-                    freshCompleted =
-                        uma_upload::AreConsumerQueueFencesCompleted(freshFences);
-                    haveFreshCompleted = true;
-                } catch (...) {
-                    // Allocation failure leaves entries unresolved for a later pass.
-                    adoptedFlags.clear();
-                    haveFreshCompleted = false;
-                }
+                    .TryCollectActiveConsumerQueueFences(device_, freshFences) ==
+                uma_upload::ConsumerFenceSnapshotStatus::Complete;
+            if (haveFreshSnapshot) {
+                freshCompleted = uma_upload::AreConsumerQueueFencesCompleted(freshFences);
             }
         }
         size_t write = 0u;
         for (size_t i = 0u; i < deferredUnmaps_.size(); ++i) {
             auto& deferred = deferredUnmaps_[i];
-            const bool fencesCompleted =
-                (haveFreshCompleted && i < adoptedFlags.size() && adoptedFlags[i] != 0)
-                    ? freshCompleted
-                    : uma_upload::AreConsumerQueueFencesCompleted(deferred.consumerFences);
+            bool matchesFresh = false;
+            if (haveFreshSnapshot && deferred.consumerSnapshotStatus !=
+                    uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                AdoptCompleteConsumerSnapshotLocked(deferred, freshFences, &matchesFresh);
+            }
             if (deferred.consumerSnapshotStatus !=
                     uma_upload::ConsumerFenceSnapshotStatus::Failed &&
-                fencesCompleted &&
+                (matchesFresh ? freshCompleted :
+                    uma_upload::AreConsumerQueueFencesCompleted(deferred.consumerFences)) &&
                 AppendPendingUnmapLocked(
                     deferred.resource, deferred.startTile, deferred.tileCount, deferred.retiredTiles, {})) {
                 continue;
@@ -2201,17 +2230,13 @@ private:
                     uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance()
                         .TryCollectActiveConsumerQueueFences(device_, freshFences);
                 if (freshStatus == uma_upload::ConsumerFenceSnapshotStatus::Complete) {
-                    try {
-                        for (auto& deferred : deferredUnmaps_) {
-                            if (deferred.consumerSnapshotStatus !=
-                                    uma_upload::ConsumerFenceSnapshotStatus::Complete) {
-                                deferred.consumerSnapshotStatus = freshStatus;
-                                deferred.consumerFences = freshFences;
-                            }
+                    for (auto& deferred : deferredUnmaps_) {
+                        if (deferred.consumerSnapshotStatus !=
+                                uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                            // Failed adoption preserves Failed, so shutdown
+                            // cannot emit a NULL mapping without its proof.
+                            AdoptCompleteConsumerSnapshotLocked(deferred, freshFences);
                         }
-                    } catch (...) {
-                        // Allocation failure leaves entries unresolved; the
-                        // proven check below fails shutdown into quarantine.
                     }
                 }
             }
@@ -2330,6 +2355,7 @@ private:
 #if defined(BOXPCXS_TEST_FAULT_INJECTION)
     inline static thread_local HRESULT nextSignalFailureForTest_ = S_OK;
     inline static thread_local bool failNextUnmapEnqueueForTest_ = false;
+    inline static thread_local bool failNextConsumerSnapshotAdoptionForTest_ = false;
 #endif
     UINT64 nextFenceValue_ = 1ull;
     UINT64 emittedFenceValue_ = 0ull;

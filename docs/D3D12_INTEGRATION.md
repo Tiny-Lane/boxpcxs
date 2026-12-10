@@ -320,12 +320,23 @@ can submit a marker on the same queue and retire references after completion.
 
 A SparseBuffer keeps its chunk mapped and its lease charged until the queue
 accepts ownership of the NULL mapping. Unmap enqueue is transactional across
-the operation and ownership records. Teardown drains accepted unmaps after
-their consumer fences and retains resources and leases while completion is
-pending. A final owner with unresolved GPU references retains them for the
-process lifetime. [Sparse queue and buffer](../d3d12_xs/memory/scarlett_sparse_buffer_pool.h) · [GPU regression](../d3d12_xs/tests/resources/c04_sparse_cross_queue_oracles.h)
+the operation and ownership records. When an incomplete consumer-fence
+snapshot is retried, the queue constructs the replacement dependency set
+before publishing its Complete status, retaining any earlier known fence
+points and their maximum values. If allocation fails, the original points
+and tile lease remain held and the snapshot stays Failed. Both idle
+promotion and shutdown use this same adoption rule; neither can emit the
+NULL mapping on a failed proof. The completion result for an identical
+fresh dependency set may be reused within the current drain only.
+Teardown drains accepted unmaps after their consumer fences and retains
+resources and leases while completion is pending. A final owner with
+unresolved GPU references retains them for the process lifetime.
+The C04 GPU regression injects snapshot-adoption failure on idle promotion
+and shutdown, checks that unmaps do not occur prematurely, and verifies
+the original tile bytes after the gated consumer completes.
+[Sparse queue and buffer](../d3d12_xs/memory/scarlett_sparse_buffer_pool.h) · [GPU regression](../d3d12_xs/tests/resources/c04_sparse_cross_queue_oracles.h)
 
-Each live sparse geometry slice indexes the complete 64 KiB page span of its source and reserves space for its retirement record. A failed registration rolls back every published page entry. Unmapping any part of a slice withdraws the slice before descriptor purge, removes its full index span and transfers it to the retirement list without an allocation. The arena keeps the old bytes and physical pin until the frame, time, copy, descriptor and consumer fence gates are all satisfied. [Sparse geometry pool](../d3d12_xs/srv_backing/srv_backing_decode.cpp) · [Sparse geometry GPU test](../d3d12_xs/test_writable_alias_gpu.cpp)
+Each live sparse geometry slice indexes the complete 64 KiB page span of its source and reserves space for its retirement record. A failed registration rolls back every published page entry. Unmapping any part of a slice withdraws the slice before descriptor purge, removes its full index span and transfers it to the retirement list without an allocation. The arena keeps the old bytes and physical pin until the copy fence, descriptor purge, consumer fence and staged-upload-use gates are satisfied; retirement does not depend on an artificial frame or elapsed-time grace period. [Sparse geometry pool](../d3d12_xs/srv_backing/srv_backing_decode.cpp) · [Sparse geometry GPU test](../d3d12_xs/test_writable_alias_gpu.cpp)
 
 Static geometry also retains the slice while its initial upload is staged. The decoder takes the use before making the slice visible to withdrawal, the pending Copy takes it before the decoder returns, and the native slot takes it before Execute. A slice can return to the free list when its retirement record is the only holder and the other gates have passed.
 

@@ -358,21 +358,25 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             ID3D12Device* dev = nullptr;
             ID3D12Fence* fence = nullptr;
             std::atomic<UINT64> value{0ull};
+            std::atomic<bool> failSnapshot{false};
         };
         static ProviderState s_provider{};
         s_provider.dev = dev;
         s_provider.fence = directFence.Get();
         s_provider.value.store(0ull, std::memory_order_release);
+        s_provider.failSnapshot.store(false, std::memory_order_release);
 
-        const auto providerFn = +[](ID3D12Device* d, std::vector<ConsumerQueueFencePoint>& out) noexcept {
-            if (d != s_provider.dev || !s_provider.fence) return;
+        const auto providerFn = +[](ID3D12Device* d, std::vector<ConsumerQueueFencePoint>& out) noexcept -> bool {
+            if (d != s_provider.dev || !s_provider.fence) return true;
             const UINT64 v = s_provider.value.load(std::memory_order_acquire);
             if (v > 0ull) {
                 try {
                     out.push_back(ConsumerQueueFencePoint{s_provider.fence, v});
                 } catch (...) {
+                    return false;
                 }
             }
+            return !s_provider.failSnapshot.load(std::memory_order_acquire);
         };
         auto& waitReg = UmaAuxiliaryQueueWaitRegistry::Instance();
         if (!waitReg.RegisterConsumerQueueFenceProvider(providerFn)) {
@@ -382,6 +386,8 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         }
         auto unregProvider = [&]() noexcept {
             s_provider.value.store(0ull, std::memory_order_release);
+            s_provider.failSnapshot.store(false, std::memory_order_release);
+            SparseCopyQueue::FailNextConsumerSnapshotAdoptionForTest(false);
             waitReg.UnregisterConsumerQueueFenceProvider(providerFn);
         };
 
@@ -508,10 +514,30 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             ::CloseHandle(waitEv);
             return fail("C04 Oracle D gated Direct read failed");
         }
-        s_provider.value.store(consumerFenceIdle, std::memory_order_release);
+        // A failed initial collection carries no consumer point. The next
+        // complete collection finds the gated Direct read, but adopting the
+        // snapshot fails before publication. Neither failure may unmap it.
+        s_provider.value.store(0ull, std::memory_order_release);
+        s_provider.failSnapshot.store(true, std::memory_order_release);
         SparseCopyQueueStats idleBefore{};
         copyQueue->AccumulateStats(idleBefore);
-        copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, leaseNew);
+        const bool idleUnmapQueued = copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, leaseNew);
+        s_provider.value.store(consumerFenceIdle, std::memory_order_release);
+        s_provider.failSnapshot.store(false, std::memory_order_release);
+        SparseCopyQueue::FailNextConsumerSnapshotAdoptionForTest();
+        copyQueue->PollAndFlushPending();
+        SparseCopyQueueStats failedAdoption{};
+        copyQueue->AccumulateStats(failedAdoption);
+        if (!idleUnmapQueued || failedAdoption.deferredUnmapsPending != 1u ||
+            failedAdoption.tileUnmapOps != idleBefore.tileUnmapOps || leaseNew.use_count() < 2) {
+            static_cast<void>(gateFence->Signal(2ull));
+            static_cast<void>(waitFence(directFence.Get(), consumerFenceIdle));
+            unregProvider();
+            copyQueue->Shutdown();
+            ::CloseHandle(waitEv);
+            return fail("C04 Oracle D failed snapshot adoption published Complete or lost the tile lease");
+        }
+        // A successful retry must still wait for the actual consumer.
         copyQueue->PollAndFlushPending();
         SparseCopyQueueStats idleMid{};
         copyQueue->AccumulateStats(idleMid);
@@ -523,7 +549,8 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
             ::CloseHandle(waitEv);
             return fail("C04 Oracle D unmapped prematurely while consumer fence was still incomplete");
         }
-        if (FAILED(gateFence->Signal(2ull)) || FAILED(waitFence(directFence.Get(), consumerFenceIdle))) {
+        if (FAILED(gateFence->Signal(2ull)) || FAILED(waitFence(directFence.Get(), consumerFenceIdle)) ||
+            !verifyReadbackDword(rbOld.Get(), kTileBytes, 0x55667788u)) {
             unregProvider();
             copyQueue->Shutdown();
             ::CloseHandle(waitEv);
@@ -619,6 +646,75 @@ inline pc_compat::test_runner::CaseResult RunC04SparseCrossQueueAndP08Oracle(
         if (FAILED(retireQueue.FlushAndWaitCpu()) || retireQueue.EmittedFenceForRetirement() != 1ull ||
             FAILED(retireQueue.Shutdown())) {
             return failRetirement("C04 Oracle F reopened queue failed to unmap the test tile");
+        }
+
+        // Oracle G: a partial original snapshot already knows a consumer.
+        // A failed adoption at shutdown must retain the lease and its
+        // original point. Even a later complete, empty snapshot must not
+        // discard that point (e.g. its provider no longer reports it).
+        if (!waitReg.RegisterConsumerQueueFenceProvider(providerFn)) {
+            copyQueue->Shutdown();
+            ::CloseHandle(waitEv);
+            return fail("C04 Oracle G provider registration failed");
+        }
+        const auto failShutdownSnapshot = [&](const char* message) {
+            static_cast<void>(gateFence->Signal(4ull));
+            static_cast<void>(waitFence(directFence.Get(), directFenceSeq));
+            unregProvider();
+            static_cast<void>(copyQueue->Shutdown());
+            ::CloseHandle(waitEv);
+            return fail(message);
+        };
+        auto shutdownTiles = CardBufferHeapPool::Instance().AcquireTiles(
+            dev, kTileBytes, CardBufferBudgetPool::Geometry);
+        if (!shutdownTiles || !copyQueue->QueueTileMap(reservedBuf, 0u, shutdownTiles) ||
+            !stagePattern(0ull, kTileBytes, 0x89ABCDEFu) ||
+            FAILED(copyQueue->FlushAndWaitCpu())) {
+            return failShutdownSnapshot("C04 Oracle G seed mapping failed");
+        }
+        const UINT64 shutdownConsumer = ++directFenceSeq;
+        if (!submitDirectCopy(reservedBuf.Get(), 0ull, rbOld.Get(), kTileBytes,
+                              shutdownConsumer, true, 4ull)) {
+            return failShutdownSnapshot("C04 Oracle G gated consumer failed");
+        }
+        s_provider.value.store(shutdownConsumer, std::memory_order_release);
+        s_provider.failSnapshot.store(true, std::memory_order_release);
+        std::weak_ptr<const CardBufferHeapPool::TileLease> shutdownTilesHold = shutdownTiles;
+        if (!copyQueue->QueueTileUnmap(reservedBuf, 0u, 1u, shutdownTiles)) {
+            return failShutdownSnapshot("C04 Oracle G failed to retain partial snapshot");
+        }
+        shutdownTiles.reset();
+        s_provider.value.store(0ull, std::memory_order_release);
+        s_provider.failSnapshot.store(false, std::memory_order_release);
+        SparseCopyQueueStats shutdownBefore{};
+        copyQueue->AccumulateStats(shutdownBefore);
+        SparseCopyQueue::FailNextConsumerSnapshotAdoptionForTest();
+        const HRESULT failedSnapshotShutdown = copyQueue->Shutdown(0u);
+        SparseCopyQueueStats shutdownFailed{};
+        copyQueue->AccumulateStats(shutdownFailed);
+        if (failedSnapshotShutdown != E_FAIL || shutdownTilesHold.expired() ||
+            shutdownFailed.deferredUnmapsPending != 1u ||
+            shutdownFailed.tileUnmapOps != shutdownBefore.tileUnmapOps) {
+            return failShutdownSnapshot("C04 Oracle G failed adoption permitted shutdown unmap");
+        }
+        const HRESULT pendingSnapshotShutdown = copyQueue->Shutdown(0u);
+        SparseCopyQueueStats shutdownPending{};
+        copyQueue->AccumulateStats(shutdownPending);
+        if (pendingSnapshotShutdown != HRESULT_FROM_WIN32(ERROR_TIMEOUT) ||
+            shutdownTilesHold.expired() ||
+            shutdownPending.deferredUnmapsPending != 1u ||
+            shutdownPending.tileUnmapOps != shutdownBefore.tileUnmapOps) {
+            return failShutdownSnapshot("C04 Oracle G complete retry discarded the original consumer point");
+        }
+        if (FAILED(gateFence->Signal(4ull)) || FAILED(waitFence(directFence.Get(), shutdownConsumer)) ||
+            !verifyReadbackDword(rbOld.Get(), kTileBytes, 0x89ABCDEFu) ||
+            FAILED(copyQueue->Shutdown()) || !shutdownTilesHold.expired()) {
+            return failShutdownSnapshot("C04 Oracle G failed to retire after real consumer completion");
+        }
+        unregProvider();
+        if (!copyQueue->Initialize()) {
+            ::CloseHandle(waitEv);
+            return fail("C04 Oracle G failed to reopen copy queue");
         }
     }
 
