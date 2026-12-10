@@ -778,6 +778,68 @@ struct UmaTextureLifecycleHelper {
         bool isEagerPath = false;
     };
 
+    // True when any bound VA of cachedTex other than skipA/skipB was written
+    // since epoch. Snapshots bound addresses under mutex_ without holding it
+    // during tracker queries.
+    static bool AnyOtherBoundVaXcrdapiDirty(
+        ScarlettSrvBackingResolver& self, ID3D12Resource* cachedTex, UINT64 bytes,
+        uint64_t sinceEpoch, UINT64 skipA, UINT64 skipB) noexcept
+    {
+        std::vector<UINT64> boundVas;
+        {
+            std::lock_guard<std::mutex> lock(self.mutex_);
+            for (const auto& kv : self.umaTextures_) {
+                if (kv.second.resource.Get() == cachedTex &&
+                    kv.first.address != skipA && kv.first.address != skipB) {
+                    try { boundVas.push_back(kv.first.address); } catch (...) { break; }
+                }
+            }
+        }
+        auto& tracker = XcrdapiDirtyRangeTracker::Instance();
+        for (const UINT64 va : boundVas) {
+            if (IsUmaRangeXcrdapiDirty(tracker, va, bytes, sinceEpoch)) return true;
+        }
+        return false;
+    }
+
+    // COW-detaches the single VA binding identified by key from a shared
+    // content-store texture, mirroring NotifyUmaTextureCpuWrite. Returns true
+    // when the binding was detached and the caller must re-resolve the VA.
+    static bool DetachSharedBindingForWrite(
+        ScarlettSrvBackingResolver& self, const ScarlettSrvBackingResolver::UmaTextureKey& key,
+        ID3D12Resource* cachedTex) noexcept
+    {
+        std::shared_ptr<HostedUmaTexture> detached;
+        {
+            std::lock_guard<std::mutex> lock(self.mutex_);
+            const auto it = self.umaTextures_.find(key);
+            if (it == self.umaTextures_.end() || it->second.resource.Get() != cachedTex ||
+                !it->second.hosted || !it->second.hosted->IsShared()) {
+                return false;
+            }
+            detached = std::move(it->second.hosted);
+            self.EraseUmaTextureNodeLocked(it);
+            EraseAuxCachesOnEvictLocked(self, key, cachedTex, /*becameUnreferenced=*/false);
+        }
+        const UINT64 curFrame = UmaTextureRecencyTracker::Instance().CurrentFrame();
+        const auto budget = SnapshotBudget(self);
+        const UINT64 keptCap = ResolveKeptCapForBudget(budget);
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> dropped;
+        UINT64 droppedBytes = 0ull;
+        bool unref = false, kept = false;
+        TextureContentStore::Instance().ReleaseBinding(
+            detached, curFrame, keptCap, /*allowKeep=*/true, dropped, droppedBytes, unref, kept);
+        dropped.clear();
+        if (budget) {
+            if (droppedBytes > 0ull) budget->RecordSrvTextureFree(droppedBytes);
+            SyncBudgetKeptCacheBytes(&self, budget);
+        }
+        std::lock_guard<std::mutex> lock(self.mutex_);
+        self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotLiveBytes(&self);
+        self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
+        return true;
+    }
+
     static void RefreshCachedCoherency(
         ScarlettSrvBackingResolver& self, Microsoft::WRL::ComPtr<ID3D12Resource>& cachedTexRef,
         const CoherencyRefreshContext& ctx) noexcept
@@ -808,8 +870,18 @@ struct UmaTextureLifecycleHelper {
             const UINT64 ownedSpanBytes = (cohEntry.heldBytes > 0ull) ? cohEntry.heldBytes : cohEntry.totalBytes;
             const UINT64 xcrdapiProbeBytes = (cohEntry.allocatedBaseMip > effectiveWantedBaseMip)
                 ? cohEntry.totalBytes : ownedSpanBytes;
-            const bool xcrdapiDirty = IsUmaRangeXcrdapiDirty(
+            bool xcrdapiDirty = IsUmaRangeXcrdapiDirty(
                 xcrdapiTracker, cohEntry.titleAddr, xcrdapiProbeBytes, cohEntry.xcrdapiWriteEpoch);
+            if (!xcrdapiDirty && ctx.lookupKey.address != 0ull &&
+                ctx.lookupKey.address != cohEntry.titleAddr) {
+                xcrdapiDirty = IsUmaRangeXcrdapiDirty(
+                    xcrdapiTracker, ctx.lookupKey.address, xcrdapiProbeBytes, cohEntry.xcrdapiWriteEpoch);
+            }
+            if (!xcrdapiDirty && TextureContentStore::Instance().IsResourceShared(cachedTex)) {
+                xcrdapiDirty = AnyOtherBoundVaXcrdapiDirty(
+                    self, cachedTex, xcrdapiProbeBytes, cohEntry.xcrdapiWriteEpoch,
+                    cohEntry.titleAddr, ctx.lookupKey.address);
+            }
             const bool xmemChanged = (curXmemGen != 0ull && curXmemGen != cohEntry.lastCheckedXmemGen);
             const bool wantFinerThanAllocated = (effectiveWantedBaseMip < cohEntry.allocatedBaseMip);
             if (!wantFinerThanAllocated && !xcrdapiDirty && !xmemChanged && cohEntry.uploaded) return;
@@ -950,20 +1022,44 @@ struct UmaTextureLifecycleHelper {
             }
             return;
         }
-        // Protect shared immutable content-store textures from in-place mutation; COW detach
-        // occurs cleanly via NotifyUmaTextureCpuWrite when CPU bytes diverge.
+        // Protect shared immutable content-store textures from in-place mutation.
+        // Query every bound VA: a write published to the requested VA detaches
+        // only that binding (peer VAs keep the clean texture); a write to any
+        // other bound VA leaves the checked frame stale so it is re-probed.
         if (TextureContentStore::Instance().IsResourceShared(cachedTex)) {
-            const UINT64 curCohFrame = UmaTextureRecencyTracker::Instance().CurrentFrame();
-            if (curCohFrame != 0ull && curCohFrame != cohEntry.lastCheckedFrame) {
-                UmaTextureCoherencyCache::Instance().NoteCheckedFrame(cachedTex, curCohFrame);
+            auto& sharedTracker = XcrdapiDirtyRangeTracker::Instance();
+            const UINT64 reqVa = ctx.lookupKey.address;
+            const bool reqDirty = reqVa != 0ull && IsUmaRangeXcrdapiDirty(
+                sharedTracker, reqVa, cohEntry.totalBytes, cohEntry.xcrdapiWriteEpoch);
+            const bool cohDirty = reqVa != cohEntry.titleAddr && IsUmaRangeXcrdapiDirty(
+                sharedTracker, cohEntry.titleAddr, cohEntry.totalBytes, cohEntry.xcrdapiWriteEpoch);
+            if (reqDirty && DetachSharedBindingForWrite(self, ToUmaTextureKey(ctx.lookupKey), cachedTex)) {
+                cachedTexRef.Reset();
+                return;
+            }
+            if (!reqDirty && !cohDirty &&
+                AnyOtherBoundVaXcrdapiDirty(self, cachedTex, cohEntry.totalBytes,
+                    cohEntry.xcrdapiWriteEpoch, cohEntry.titleAddr, reqVa)) {
+                return;
+            }
+            if (!reqDirty && !cohDirty) {
+                const UINT64 curCohFrame = UmaTextureRecencyTracker::Instance().CurrentFrame();
+                if (curCohFrame != 0ull && curCohFrame != cohEntry.lastCheckedFrame) {
+                    UmaTextureCoherencyCache::Instance().NoteCheckedFrame(cachedTex, curCohFrame);
+                }
             }
             return;
         }
         if (ctx.isEagerPath && ctx.minResidentMip != 0u && cohEntry.minUploadedMip <= ctx.minResidentMip) return;
         auto& xcrdapiTracker = XcrdapiDirtyRangeTracker::Instance();
         if (ctx.isEagerPath) xcrdapiTracker.DrainThrottled();
-        const bool xcrdapiDirty = IsUmaRangeXcrdapiDirty(
+        bool xcrdapiDirty = IsUmaRangeXcrdapiDirty(
             xcrdapiTracker, cohEntry.titleAddr, cohEntry.totalBytes, cohEntry.xcrdapiWriteEpoch);
+        if (!xcrdapiDirty && ctx.lookupKey.address != 0ull &&
+            ctx.lookupKey.address != cohEntry.titleAddr) {
+            xcrdapiDirty = IsUmaRangeXcrdapiDirty(
+                xcrdapiTracker, ctx.lookupKey.address, cohEntry.totalBytes, cohEntry.xcrdapiWriteEpoch);
+        }
         const UINT64 curCohFrame = UmaTextureRecencyTracker::Instance().CurrentFrame();
         if (ctx.isEagerPath) {
             if (!xcrdapiDirty && curCohFrame != 0ull && cohEntry.lastCheckedFrame == curCohFrame &&
@@ -1809,12 +1905,18 @@ void ScarlettSrvBackingResolver::NotifyUmaTextureCpuWrite(UINT64 titleAddr, UINT
         if (umaTextures_.empty()) return;
         const auto collectRange = [&](UINT64 baseVa) noexcept {
             const UINT64 endVa = (baseVa <= UINT64_MAX - effectiveSpan) ? (baseVa + effectiveSpan) : UINT64_MAX;
-            UmaTextureKey low{};
-            low.address = baseVa;
-            for (auto it = umaTextures_.lower_bound(low);
+            // Scan from the map head so bindings whose base precedes the write
+            // but whose span overlaps it are collected too; the 64-entry cap
+            // applies after the overlap filter.
+            for (auto it = umaTextures_.begin();
                  it != umaTextures_.end() && it->first.address < endVa && matched.size() < 64u;
                  ++it) {
                 if (!it->second.resource) continue;
+                const UINT64 span = it->second.bytes;
+                const UINT64 candEnd = (span > 0ull && it->first.address <= UINT64_MAX - span)
+                    ? (it->first.address + span) : UINT64_MAX;
+                if (span > 0ull && candEnd <= baseVa) continue;
+                if (span == 0ull && it->first.address < baseVa) continue;
                 try { matched.push_back({it->first, it->second.resource, 0ull}); } catch (...) { break; }
             }
         };
@@ -3139,7 +3241,9 @@ try
         srv_backing::UmaTextureShardedReadCache::Instance().Lookup(req.lookupKey, outResource) && outResource) {
         srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(outResource.Get());
         srv_backing::UmaTextureLifecycleHelper::RefreshCachedCoherency(*this, outResource, deferredCohCtx);
-        return S_OK;
+        if (outResource) return S_OK;
+        // Shared binding was COW-detached for a dirty write; fall through to
+        // creation so the requested VA resolves to freshly uploaded content.
     }
 
     HRESULT waitHr = E_FAIL;
