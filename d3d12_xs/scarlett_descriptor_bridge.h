@@ -771,6 +771,9 @@ public:
         UINT64 fastReuseAttempts = 0;
         UINT64 fastReuseCbvHits = 0;
         UINT64 fastReuseTokenCmpHits = 0;
+        UINT64 fastReuseProbeAttempts = 0;
+        UINT64 fastReuseProbeRoHits = 0;
+        UINT64 fastReuseTokenCmpNoBufferRejects = 0;
         UINT64 fastReuseMissNoSrcWay = 0;
         UINT64 fastReuseMissNotEligible = 0;
         UINT64 fastReuseMissHasTitleCbv = 0;
@@ -3612,6 +3615,9 @@ private:
         std::atomic<UINT64> fastReuseAttempts{0ull};
         std::atomic<UINT64> fastReuseCbvHits{0ull};
         std::atomic<UINT64> fastReuseTokenCmpHits{0ull};
+        std::atomic<UINT64> fastReuseProbeAttempts{0ull};
+        std::atomic<UINT64> fastReuseProbeRoHits{0ull};
+        std::atomic<UINT64> fastReuseTokenCmpNoBufferRejects{0ull};
         std::atomic<UINT64> fastReuseMissNoSrcWay{0ull};
         std::atomic<UINT64> fastReuseMissNotEligible{0ull};
         std::atomic<UINT64> fastReuseMissHasTitleCbv{0ull};

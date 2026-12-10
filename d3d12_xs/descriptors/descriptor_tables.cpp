@@ -3303,6 +3303,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         } selfTimer{udProfEnabled ? &cpuMirrorStats_.fastReuseSelfTicks : nullptr,
                     udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull};
         cpuMirrorStats_.fastReuseAttempts.fetch_add(1ull, std::memory_order_relaxed);
+        if (reuseOnly) {
+            cpuMirrorStats_.fastReuseProbeAttempts.fetch_add(1ull, std::memory_order_relaxed);
+        }
         // A caller that already sampled the attempt-start stamp for the same
         // (index, clampedCount) span passes it in; other spans and the
         // post-candidate re-samples below keep their own observations.
@@ -3398,6 +3401,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 if (way.fastReuseUsesTokenCmp &&
                     (way.lease->activeTokenSnapshot_.size() < clampedCount ||
                      (!tokenCmpBufferOk && !(allowPreScannedTokenCmp && preScannedCmpUsable)))) {
+                    cpuMirrorStats_.fastReuseTokenCmpNoBufferRejects.fetch_add(1ull, std::memory_order_relaxed);
                     noteMiss(2u);
                     continue;
                 }
@@ -3632,6 +3636,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         cpuMirrorStats_.tableMutGenReuseHits.fetch_add(1ull, std::memory_order_relaxed);
         if (matchedTokenCmp) {
             cpuMirrorStats_.fastReuseTokenCmpHits.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        if (reuseOnly && !matchedTokenCmp) {
+            cpuMirrorStats_.fastReuseProbeRoHits.fetch_add(1ull, std::memory_order_relaxed);
         }
         if (matchedHasTitleCbv) {
             cpuMirrorStats_.fastReuseCbvHits.fetch_add(1ull, std::memory_order_relaxed);

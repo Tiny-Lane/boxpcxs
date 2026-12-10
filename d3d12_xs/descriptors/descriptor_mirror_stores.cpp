@@ -3211,6 +3211,8 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
     COPY_STAT(fastNotBufferSkips); COPY_STAT(touchedHeapSyncSkips); COPY_STAT(bgTexUpgradeDrains);
     COPY_STAT(drawTableSizeAnomalies); COPY_STAT(drawTableMismatchRebuilds);
     COPY_STAT(fastReuseAttempts); COPY_STAT(fastReuseCbvHits); COPY_STAT(fastReuseTokenCmpHits);
+    COPY_STAT(fastReuseProbeAttempts); COPY_STAT(fastReuseProbeRoHits);
+    COPY_STAT(fastReuseTokenCmpNoBufferRejects);
     COPY_STAT(fastReuseMissNoSrcWay); COPY_STAT(fastReuseMissNotEligible);
     COPY_STAT(fastReuseMissHasTitleCbv); COPY_STAT(fastReuseMissCbvChanged);
     COPY_STAT(fastReuseMissMutGen); COPY_STAT(fastReuseMissTokenMismatch);
@@ -3274,7 +3276,7 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 "mirrorBreak(cbv=%.2fms[%llu/%llu/%llu roSkip=%llu reb=%llu] rebind=%.2fms pend=%.2fms defDrain=%.2fms scan=%.2fms[f=%llu/%llu fd=%llu fdb=%llu] samp=%.2fms roArm=%llu/%llu) "
                 "slots(maxDir=%llu minOvf=%llu maxOvf=%llu dirCnt=%llu ovfCnt=%llu) "
                 "journal(mutGenReuse=%llu[tokCmp=%llu] cbvHits=%llu shardInvReuse=%llu fastNotBuf=%llu untouchedSkip=%llu bgTex=%llu) "
-                "fastMiss(att=%llu noSrc=%llu notElig=%llu cbv=%llu cbvChg=%llu mut=%llu tokDiff=%llu ro[un=%llu gm=%llu bv=%llu xm=%llu pf=%llu] ep=%llu rng=%llu ret=%llu pub[un=%llu cbv=%llu] bf=%llu self=%.2fms) "
+                "fastMiss(att=%llu noSrc=%llu notElig=%llu cbv=%llu cbvChg=%llu mut=%llu tokDiff=%llu ro[un=%llu gm=%llu bv=%llu xm=%llu pf=%llu] ep=%llu rng=%llu ret=%llu pub[un=%llu cbv=%llu] bf=%llu self=%.2fms probe[att=%llu ro=%llu tokNoBuf=%llu]) "
                 "bplan(hit=%llu cbvPatch=%llu miss=%llu pub=%llu) accSum(built=%llu reused=%llu)\n",
                 ms(cpuMirrorStats_.xrayPopHitLockTicks), ms(cpuMirrorStats_.xrayPopHitPostTicks),
                 ms(cpuMirrorStats_.xrayPopHitPostMarkTicks), ms(cpuMirrorStats_.xrayPopHitPostShdTicks),
@@ -3337,6 +3339,8 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 cnt(cpuMirrorStats_.fastReuseMissRangeOrFlags), cnt(cpuMirrorStats_.fastReuseMissLeaseRetired),
                 cnt(cpuMirrorStats_.fastReusePublishRoUnarmed), cnt(cpuMirrorStats_.fastReusePublishHasTitleCbv),
                 cnt(cpuMirrorStats_.fastReuseBackfillUpgrades), ms(cpuMirrorStats_.fastReuseSelfTicks),
+                cnt(cpuMirrorStats_.fastReuseProbeAttempts), cnt(cpuMirrorStats_.fastReuseProbeRoHits),
+                cnt(cpuMirrorStats_.fastReuseTokenCmpNoBufferRejects),
                 cnt(cpuMirrorStats_.bindingPlanHits), cnt(cpuMirrorStats_.bindingPlanCbvPatchHits),
                 cnt(cpuMirrorStats_.bindingPlanMisses), cnt(cpuMirrorStats_.bindingPlanPublishes),
                 cnt(cpuMirrorStats_.accessSummaryBuilt), cnt(cpuMirrorStats_.accessSummaryReused));
@@ -3392,6 +3396,9 @@ size_t ScarlettDescriptorBridge::FormatFastReuseDiagSummary(char* buf, size_t ca
     const unsigned long long tokCmpHits = cnt(cpuMirrorStats_.fastReuseTokenCmpHits);
     const unsigned long long cbvHits = cnt(cpuMirrorStats_.fastReuseCbvHits);
     const unsigned long long attempts = cnt(cpuMirrorStats_.fastReuseAttempts);
+    const unsigned long long probeAttempts = cnt(cpuMirrorStats_.fastReuseProbeAttempts);
+    const unsigned long long probeRoHits = cnt(cpuMirrorStats_.fastReuseProbeRoHits);
+    const unsigned long long tokNoBufRejects = cnt(cpuMirrorStats_.fastReuseTokenCmpNoBufferRejects);
     const unsigned long long noSrc = cnt(cpuMirrorStats_.fastReuseMissNoSrcWay);
     const unsigned long long notElig = cnt(cpuMirrorStats_.fastReuseMissNotEligible);
     const unsigned long long cbvLim = cnt(cpuMirrorStats_.fastReuseMissHasTitleCbv);
@@ -3411,7 +3418,7 @@ size_t ScarlettDescriptorBridge::FormatFastReuseDiagSummary(char* buf, size_t ca
     const double usPer1k = (attempts > 0ull) ? (selfMs * 1000.0 * scale1k) : 0.0;
     const unsigned long long roTot = roUn + roGeom + roBlkVer + roXmem + roPf;
     const int n = std::snprintf(buf, cap,
-        "[pc_compat][desc_p01] mutGenReuse=%llu(tokCmp=%llu cbv=%llu) attempts=%llu self=%.2fms(%.2fus/1k) "
+        "[pc_compat][desc_p01] mutGenReuse=%llu(tokCmp=%llu cbv=%llu) attempts=%llu probe[att=%llu ro=%llu tokNoBuf=%llu] self=%.2fms(%.2fus/1k) "
         "miss(noSrc=%llu notElig=%llu cbvLim=%llu cbvChg=%llu mutGen=%llu tokDiff=%llu "
         "ro[un=%llu geom=%llu blkVer=%llu xmem=%llu pf=%llu] epoch=%llu rng=%llu ret=%llu) "
         "pub(roUn=%llu cbvLim=%llu backfill=%llu) "
@@ -3420,7 +3427,7 @@ size_t ScarlettDescriptorBridge::FormatFastReuseDiagSummary(char* buf, size_t ca
         "[pc_compat][desc_p01_per1k] hit=%.1f(tokCmp=%.1f cbv=%.1f) "
         "noSrc=%.1f notElig=%.1f cbvLim=%.1f cbvChg=%.1f mutGen=%.1f tokDiff=%.1f "
         "ro=%.1f(un=%.1f geom=%.1f blkVer=%.1f xmem=%.1f pf=%.1f) epoch=%.1f rng=%.1f ret=%.1f selfUs=%.2f\n",
-        hits, tokCmpHits, cbvHits, attempts, selfMs, usPer1k,
+        hits, tokCmpHits, cbvHits, attempts, probeAttempts, probeRoHits, tokNoBufRejects, selfMs, usPer1k,
         noSrc, notElig, cbvLim, cbvChg, mutGen, tokDiff,
         roUn, roGeom, roBlkVer, roXmem, roPf, ep, rng, ret,
         cnt(cpuMirrorStats_.fastReusePublishRoUnarmed), cnt(cpuMirrorStats_.fastReusePublishHasTitleCbv),
