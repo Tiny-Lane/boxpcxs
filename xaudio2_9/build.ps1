@@ -23,7 +23,7 @@ $buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build') -C
 $prefixBytes = Get-BoxPcXsMsvcDepsPrefixBytes -ClPath $vsInfo.ClPath -CacheDir $buildDir
 
 $ninjaBody = @'
-cflags = /nologo /showIncludes /W4 /WX /O2 /Gy /MT /EHsc /std:c++20
+cflags = /nologo /showIncludes /W4 /WX /O2 /Gy /MT /EHsc /std:c++20 /I..\..\audio_backend\include
 extra_cflags =
 
 rule cxx
@@ -43,17 +43,25 @@ rule link_exe
   rspfile_content = $in_newline
   description = LINK $out
 
+rule link_timer_fixture
+  command = link.exe /nologo /DLL /OUT:$out /IMPLIB:timer_fixture\AcpHal.lib /INCREMENTAL:NO $in
+  description = LINK $out
+
 rule dumpbin_exports
   command = dumpbin.exe /nologo /exports /out:$out $in
   description = EXPORTS $out
 
 build obj\xaudio2_9_shim.obj: cxx ..\xaudio2_9_shim.cpp
   extra_cflags = /Z7
-build XAudio2_9.dll | XAudio2_9.pdb: link_dll obj\xaudio2_9_shim.obj | ..\XAudio2_9.def
+build obj\audio_shared_host_client.obj: cxx ..\..\audio_backend\src\audio_shared_host_client.cpp
+  extra_cflags = /Z7
+build XAudio2_9.dll | XAudio2_9.pdb: link_dll obj\xaudio2_9_shim.obj obj\audio_shared_host_client.obj | ..\XAudio2_9.def
 build xaudio2_9_exports.txt: dumpbin_exports XAudio2_9.dll
 
+build obj\test_timer_provider.obj: cxx ..\test_timer_provider.cpp
+build timer_fixture\AcpHal.dll: link_timer_fixture obj\test_timer_provider.obj
 build obj\test.obj: cxx ..\test.cpp
-build xaudio2_9_test.exe: link_exe obj\test.obj
+build xaudio2_9_test.exe: link_exe obj\test.obj || timer_fixture\AcpHal.dll
 
 default XAudio2_9.dll xaudio2_9_exports.txt
 '@

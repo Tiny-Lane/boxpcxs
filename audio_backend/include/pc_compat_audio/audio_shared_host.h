@@ -5,6 +5,7 @@
 #include "audio_sink.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <shared_mutex>
 
@@ -93,7 +94,14 @@ struct PcCompatAudioSharedHostV1 {
 
     int32_t (__stdcall* GetTelemetrySnapshot)(PcCompatAudioTelemetrySnapshot* outSnapshot);
     void*   (__stdcall* GetHostIdentity)();
+
+    // Optional V1 tail. The provider owns the timer reference until Release.
+    uint32_t (__stdcall* AcquireTimerResolution1ms)() noexcept;
+    void     (__stdcall* ReleaseTimerResolution1ms)() noexcept;
 };
+
+inline constexpr std::size_t kPcCompatAudioSharedHostV1BaseSize =
+    offsetof(PcCompatAudioSharedHostV1, AcquireTimerResolution1ms);
 
 using PFN_PcCompatAudioGetSharedHost = const PcCompatAudioSharedHostV1* (__stdcall*)(uint32_t requestedAbiVersion);
 

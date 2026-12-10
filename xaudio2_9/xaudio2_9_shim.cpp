@@ -14,6 +14,7 @@ struct SHARED_SHAPE_CONTEXTS;
 
 #include "../common/audio_rt_common.h"
 #include "../common/win32_module_pinning.h"
+#include "pc_compat_audio/audio_shared_host.h"
 
 #include <atomic>
 #include <cstdint>
@@ -126,7 +127,18 @@ UINT32 ResolvePreferredMasteringSampleRate() noexcept {
 class XAudio2CompatWrapper final : public IXAudio2 {
 public:
     explicit XAudio2CompatWrapper(IXAudio2* inner) noexcept
-        : inner_(inner), refCount_(1u), timerAcquired_(pc_compat::audio_rt::AcquireAudioTimerResolution1ms()) {}
+        : inner_(inner), refCount_(1u) {
+        const DWORD savedError = GetLastError();
+        // The resolver pins the optional provider before exposing callbacks.
+        const auto* host = pc_compat::audio::ResolveProcessSharedAudioHost();
+        if (host && host->abiSize >= sizeof(*host) &&
+            host->AcquireTimerResolution1ms && host->ReleaseTimerResolution1ms) {
+            (void)timer_.Acquire(host->AcquireTimerResolution1ms, host->ReleaseTimerResolution1ms);
+        } else {
+            (void)timer_.Acquire();
+        }
+        SetLastError(savedError);
+    }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvInterface) override {
         if (!ppvInterface) {
@@ -153,7 +165,6 @@ public:
             if (inner) {
                 inner->Release();
             }
-            if (timerAcquired_) pc_compat::audio_rt::ReleaseAudioTimerResolution1ms();
             delete this;
         }
         return next;
@@ -270,7 +281,7 @@ public:
 private:
     IXAudio2* inner_;
     std::atomic<ULONG> refCount_;
-    const bool timerAcquired_;
+    pc_compat::audio_rt::AudioTimerResolutionLease timer_;
 };
 
 HRESULT WrapCreatedXAudio2(HRESULT hr, IXAudio2** ppXAudio2) noexcept {

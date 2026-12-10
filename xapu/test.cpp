@@ -1,4 +1,6 @@
 #include "xapu_abi.h"
+#include "../acphal/acphal_abi.h"
+#include "../chad/chad_abi.h"
 #include "pc_compat_audio/audio_decoders.h"
 #include "../audio_backend/tests/opus_test_packet.h"
 #include "pc_compat_audio/audio_shared_host.h"
@@ -611,12 +613,12 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
     const HMODULE acpHal = LoadLibraryW(acpHalPath.c_str());
     const HMODULE chadDll = LoadLibraryW(chadPath.c_str());
     CHECK(acpHal != nullptr && chadDll != nullptr);
-    using PFN_AcpCreate = HRESULT(STDAPICALLTYPE*)(void**);
-    using PFN_ChadConnect = HRESULT(STDAPICALLTYPE*)(void*, UINT32, UINT32, UINT32, UINT32, HANDLE*);
-    using PFN_ChadDisconnect = HRESULT(STDAPICALLTYPE*)(HANDLE);
-    const auto acpCreate = load<PFN_AcpCreate>(acpHal, "AcpHalCreate");
-    const auto chadConnect = load<PFN_ChadConnect>(chadDll, "XDspConnectWithMaximumStreamLimit");
-    const auto chadDisconnect = load<PFN_ChadDisconnect>(chadDll, "XDspDisconnect");
+    const auto acpCreate = load<PFN_AcpHalCreate>(acpHal, "AcpHalCreate");
+    const auto chadConnect = load<PFN_XDspConnectWithMaximumStreamLimit>(chadDll, "XDspConnectWithMaximumStreamLimit");
+    const auto chadActivate = load<PFN_XDspActivate>(chadDll, "XDspActivate");
+    const auto chadSubmit = load<PFN_XDspSubmitCommand>(chadDll, "XDspSubmitCommand");
+    const auto chadDeactivate = load<PFN_XDspDeactivate>(chadDll, "XDspDeactivate");
+    const auto chadDisconnect = load<PFN_XDspDisconnect>(chadDll, "XDspDisconnect");
 
     int prioAfterXapu = 0;
     int prioAfterAcp  = 0;
@@ -630,29 +632,31 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
         prioAfterXapu = GetThreadPriority(GetCurrentThread());
 
         // Trigger AcpHal.dll BoostAudioThreadPriorityOnce() on the SAME thread
-        struct MinimalVtbl {
-            HRESULT (STDAPICALLTYPE* Connect)(void*, UINT32, UINT32);
-            HRESULT (STDAPICALLTYPE* Disconnect)(void*);
-            HRESULT (STDAPICALLTYPE* SubmitCommand)(void*, UINT32, UINT32, UINT32, const void*, UINT32);
-            void*   r3;
-            void*   r4;
-            void    (STDAPICALLTYPE* Destroy)(void*);
-        };
-        struct MinimalObj { const MinimalVtbl* vt; };
-        void* halRaw = nullptr;
-        CHECK(acpCreate(&halRaw) == S_OK && halRaw != nullptr);
-        auto* hal = static_cast<MinimalObj*>(halRaw);
-        CHECK(hal->vt->Connect(hal, 64u, 64u) == S_OK);
+        ScarlettAcpHal* hal = nullptr;
+        CHECK(acpCreate(&hal) == S_OK && hal != nullptr);
+        CHECK(hal->vtable->Connect(hal, 64u, 64u) == S_OK);
         const UINT32 dummyPayload = 0u;
-        CHECK(hal->vt->SubmitCommand(hal, 2u, 0u, 0xFFFFFFFFu, &dummyPayload, 0u) == S_OK);
+        CHECK(hal->vtable->SubmitCommand(hal, 2u, 0u, 0xFFFFFFFFu, &dummyPayload, 0u) == S_OK);
         prioAfterAcp = GetThreadPriority(GetCurrentThread());
-        (void)hal->vt->Disconnect(hal);
-        hal->vt->Destroy(hal);
+        CHECK(hal->vtable->Disconnect(hal) == S_OK);
+        hal->vtable->Destroy(hal);
 
-        // Trigger chad.dll BoostAudioThreadPriorityOnce() on the SAME thread
+        // CHAD's boost runs during submission, after the session is connected.
+        constexpr UINT32 kBlock = 256u;
+        alignas(16) std::array<float, kBlock * 2u + 1u> pcm{};
+        pcm.back() = 1.0f;
         HANDLE cSess = nullptr;
-        CHECK(chadConnect(nullptr, 0u, 2u, 16u, 1u, &cSess) == S_OK && cSess != nullptr);
+        CHECK(chadConnect(pcm.data(), static_cast<UINT32>(sizeof(pcm)), 1u, 1u, 1u, &cSess) == S_OK);
+        const ::XDspActivateConfig cfg{1u, 0u, kBlock, 1u, 1u, &pcm.back()};
+        ::XDspStreamStatus* status = nullptr;
+        HANDLE stream = nullptr;
+        CHECK(chadActivate(cSess, &cfg, &status, &stream) == S_OK && status && stream);
+        const ::XDspSubmitCommandDesc desc{1.0f, 1.0f, pcm.data(), pcm.data() + kBlock, nullptr};
+        UINT32 commandId = 0u;
+        CHECK(chadSubmit(stream, &desc, &commandId) == S_OK);
+        CHECK(commandId != 0u && status->lastProcessedCommandSequence == commandId);
         prioAfterChad = GetThreadPriority(GetCurrentThread());
+        CHECK(chadDeactivate(stream) == S_OK);
         CHECK(chadDisconnect(cSess) == S_OK);
     });
     audioWorker.join();

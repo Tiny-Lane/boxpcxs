@@ -88,11 +88,11 @@ struct ProcessTimerResolution1ms {
     }
 };
 
-inline bool AcquireAudioTimerResolution1ms() noexcept {
-    return ProcessTimerResolution1ms::Instance().Acquire();
+inline uint32_t WINAPI AcquireAudioTimerResolution1ms() noexcept {
+    return ProcessTimerResolution1ms::Instance().Acquire() ? 1u : 0u;
 }
 
-inline void ReleaseAudioTimerResolution1ms() noexcept {
+inline void WINAPI ReleaseAudioTimerResolution1ms() noexcept {
     ProcessTimerResolution1ms::Instance().Release();
 }
 
@@ -105,20 +105,22 @@ public:
     AudioTimerResolutionLease(const AudioTimerResolutionLease&) = delete;
     AudioTimerResolutionLease& operator=(const AudioTimerResolutionLease&) = delete;
 
-    bool Acquire() noexcept {
-        if (!acquired_) acquired_ = AcquireAudioTimerResolution1ms();
-        return acquired_;
+    bool Acquire(
+        decltype(&AcquireAudioTimerResolution1ms) acquire = &AcquireAudioTimerResolution1ms,
+        decltype(&ReleaseAudioTimerResolution1ms) release = &ReleaseAudioTimerResolution1ms) noexcept {
+        if (!release_ && acquire && release && acquire()) release_ = release;
+        return release_ != nullptr;
     }
 
     void Reset() noexcept {
-        if (acquired_) {
-            acquired_ = false;
-            ReleaseAudioTimerResolution1ms();
+        if (auto release = release_) {
+            release_ = nullptr;
+            release();
         }
     }
 
 private:
-    bool acquired_ = false;
+    decltype(&ReleaseAudioTimerResolution1ms) release_ = nullptr;
 };
 
 // Protect the game's audio mixer thread from starvation by heavy D3D12 render threads.

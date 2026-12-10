@@ -8,6 +8,7 @@
 
 #include "pc_compat_audio/audio_backend.h"
 #include "pc_compat_audio/audio_shared_host.h"
+#include "../../common/audio_rt_common.h"
 #include "../../common/pc_compat_config.h"
 
 #include <algorithm>
@@ -123,6 +124,8 @@ const PcCompatAudioSharedHostV1 kSharedHostV1Table = {
     &AbiReportSubsystemActivity,
     &AbiGetTelemetrySnapshot,
     &AbiGetHostIdentity,
+    &audio_rt::AcquireAudioTimerResolution1ms,
+    &audio_rt::ReleaseAudioTimerResolution1ms,
 };
 
 } // namespace

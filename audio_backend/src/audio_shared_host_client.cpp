@@ -28,7 +28,7 @@ const PcCompatAudioSharedHostV1* ResolveProcessSharedAudioHost() noexcept {
         GetProcAddress(module, "PcCompatAudioGetSharedHost"));
     const auto* shared = getter ? getter(kPcCompatAudioSharedHostAbiVersion) : nullptr;
     if (shared && shared->abiVersion == kPcCompatAudioSharedHostAbiVersion &&
-        shared->abiSize >= sizeof(PcCompatAudioSharedHostV1) &&
+        shared->abiSize >= kPcCompatAudioSharedHostV1BaseSize &&
         pc_compat::PinModuleContainingAddress(module)) {
         provider.store(shared, std::memory_order_release);
     } else {

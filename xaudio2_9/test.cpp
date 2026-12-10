@@ -284,6 +284,41 @@ void TestMasteringVoiceAndTiming(HMODULE shim) {
     CHECK(fnX3d && SUCCEEDED(fnX3d(0x3u, 343.5f, x3dHandle)), "X3DAudioInitialize forwarded");
 }
 
+void TestSharedTimerLease(HMODULE shim) {
+    if (GetModuleHandleW(L"AcpHal.dll")) {
+        CHECK(false, "standalone XAudio2 did not load AcpHal");
+        return;
+    }
+    const HMODULE provider = LoadLibraryW(L"timer_fixture\\AcpHal.dll");
+    CHECK(provider != nullptr, "loaded timer provider fixture");
+    if (!provider) return;
+
+    using CountTimerCalls = uint32_t(WINAPI*)(BOOL releases);
+    const auto count = reinterpret_cast<CountTimerCalls>(GetProcAddress(provider, "PcCompatTestTimerCalls"));
+    const auto create = reinterpret_cast<PFN_XAudio2Create>(GetProcAddress(shim, "XAudio2Create"));
+    if (!count || !create) {
+        CHECK(false, "resolved fixture counter and XAudio2Create");
+        FreeLibrary(provider);
+        return;
+    }
+
+    IXAudio2* engines[3]{};
+    for (IXAudio2*& engine : engines) {
+        CHECK(SUCCEEDED(create(&engine, 0u, XAUDIO2_DEFAULT_PROCESSOR)) && engine,
+              "created an XAudio2 engine with timer provider available");
+    }
+    CHECK(count(FALSE) == 3u && count(TRUE) == 0u, "each live engine consulted the shared lease provider");
+    CHECK(FreeLibrary(provider), "released the test's provider reference before freeing engines");
+    const bool retained = GetModuleHandleW(L"AcpHal.dll") == provider;
+    CHECK(retained, "callback provider remains resident for outstanding leases");
+    for (IXAudio2* engine : engines) {
+        if (engine) engine->Release();
+    }
+    if (retained) {
+        CHECK(count(TRUE) == 2u, "only the two successful timer acquisitions were released");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -329,6 +364,7 @@ int main() {
                 CHECK(after.underruns <= before.underruns, "1ms timer underruns <= baseline underruns");
             }
         }
+        TestSharedTimerLease(shim);
         FreeLibrary(shim);
     }
 
