@@ -4395,7 +4395,9 @@ bool TryQueueBufferCpuReadback(
         return false;
     }
     D3D12_HEAP_PROPERTIES dstHeap{};
-    if (FAILED(GetBufferBackingHeapProperties(*dstNative, &dstHeap, nullptr))) {
+    if (options.knownDstHeap) {
+        dstHeap = *options.knownDstHeap;
+    } else if (FAILED(GetBufferBackingHeapProperties(*dstNative, &dstHeap, nullptr))) {
         return false;
     }
     const bool isReadbackHeap = (dstHeap.Type == D3D12_HEAP_TYPE_READBACK);

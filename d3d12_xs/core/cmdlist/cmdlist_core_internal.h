@@ -545,6 +545,9 @@ struct BufferReadbackOptions {
     ID3D12Resource* stagedUpload = nullptr;
     UINT64 stagedUploadOffset = 0ull;
     std::shared_ptr<const PredicatedBufferCopyResult> predicateResult;
+    // Caller-validated destination heap properties for the same native
+    // resource; heap type cannot change between validation and queueing.
+    const D3D12_HEAP_PROPERTIES* knownDstHeap = nullptr;
 };
 std::shared_ptr<const PredicatedBufferCopyResult> PreparePredicatedBufferCopyResult(ScarlettCommandList& self) noexcept;
 bool TryQueueBufferCpuReadback(

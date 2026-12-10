@@ -4091,7 +4091,8 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
             } else {
                 TryQueueBufferCpuReadback(
                     self, side, rawDstRes, dstNative,
-                    alignedDestinationBufferOffset, nativeOffset, totalBytes, {.forceSmallDefault = true});
+                    alignedDestinationBufferOffset, nativeOffset, totalBytes,
+                    {.forceSmallDefault = true, .knownDstHeap = &dstHeap});
             }
         }
         g_queryPredCounters.resolveDirect.fetch_add(1ull, std::memory_order_relaxed);
