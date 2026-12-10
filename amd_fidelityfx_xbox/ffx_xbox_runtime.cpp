@@ -37,6 +37,7 @@
 #include "ffx_xbox_runtime.h"
 #include "ffx_xbox_control.h"
 #include "ffx_xbox_game_hook.h"
+#include "ffx_xbox_pass_probe.h"
 #include "ffx_xbox_fallback_upscale.generated.h"
 #include "ffx_xbox_depth_unpack.generated.h"
 #include "ffx_xbox_hdr_unpack.generated.h"
@@ -1141,100 +1142,6 @@ struct ScopedFfxResourceStates {
     ~ScopedFfxResourceStates() noexcept { Exit(); }
 };
 
-bool ResolvePassProbeLogPath(std::wstring& outPath) noexcept try
-{
-    outPath.clear();
-    auto hasNonEmptyEnabled = [](const wchar_t* name) noexcept -> bool {
-        wchar_t val[128]{};
-        const DWORD n = ::GetEnvironmentVariableW(name, val, static_cast<DWORD>(ARRAYSIZE(val)));
-        if (n == 0u || n >= ARRAYSIZE(val)) {
-            return false;
-        }
-        val[n] = L'\0';
-        return _wcsicmp(val, L"0") != 0 && _wcsicmp(val, L"false") != 0 && _wcsicmp(val, L"off") != 0;
-    };
-    if (!hasNonEmptyEnabled(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES") &&
-        !hasNonEmptyEnabled(L"PC_COMPAT_FFX_PROBE_LOG")) {
-        return false;
-    }
-    auto tryDirEnv = [](const wchar_t* name, std::wstring& dirOut) -> bool {
-        wchar_t buf[512]{};
-        const DWORD n = ::GetEnvironmentVariableW(name, buf, static_cast<DWORD>(ARRAYSIZE(buf)));
-        if (n == 0u || n >= ARRAYSIZE(buf)) {
-            return false;
-        }
-        DWORD trimmed = n;
-        while (trimmed > 0u && (buf[trimmed - 1u] == L'\\' || buf[trimmed - 1u] == L'/')) {
-            --trimmed;
-        }
-        if (trimmed == 0u) {
-            return false;
-        }
-        buf[trimmed] = L'\0';
-        if (trimmed < MAX_PATH) {
-            static_cast<void>(::CreateDirectoryW(buf, nullptr));
-        } else {
-            std::error_code error;
-            const auto extended = ExtendedWin32FilePath(buf, error);
-            if (!error && !extended.empty()) {
-                static_cast<void>(::CreateDirectoryW(extended.c_str(), nullptr));
-            }
-        }
-        dirOut.assign(buf, trimmed);
-        return true;
-    };
-    std::wstring dir;
-    if (!tryDirEnv(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", dir) &&
-        !tryDirEnv(L"PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR", dir) &&
-        !tryDirEnv(L"PC_COMPAT_D3D12_CAPTURE_PRESENT_DIR", dir)) {
-        wchar_t telBuf[512]{};
-        const DWORD tn = ::GetEnvironmentVariableW(
-            L"PC_COMPAT_TELEMETRY_FILE", telBuf, static_cast<DWORD>(ARRAYSIZE(telBuf)));
-        if (tn > 0u && tn < ARRAYSIZE(telBuf)) {
-            const std::filesystem::path p(std::wstring(telBuf, tn));
-            const auto parent = p.parent_path();
-            if (!parent.empty()) {
-                dir = parent.wstring();
-            }
-        }
-    }
-    if (dir.empty()) {
-        return false;
-    }
-    outPath = dir + L"\\ffx_dispatch_probe.log";
-    return true;
-} catch (...) {
-    outPath.clear();
-    return false;
-}
-
-void AppendPassProbeLogLine(const std::wstring& path, const char* line) noexcept
-{
-    if (path.empty() || !line || line[0] == '\0') {
-        return;
-    }
-    static std::mutex s_probeLogMutex;
-    std::lock_guard<std::mutex> lock(s_probeLogMutex);
-    static_cast<void>(AppendTelemetryBytesToPath(path.c_str(), line, std::strlen(line)));
-}
-
-uint64_t QueryQpcNow() noexcept
-{
-    LARGE_INTEGER li{};
-    ::QueryPerformanceCounter(&li);
-    return li.QuadPart > 0 ? static_cast<uint64_t>(li.QuadPart) : 0ull;
-}
-
-double QpcDeltaToUs(uint64_t deltaTicks) noexcept
-{
-    static const double kTicksToUs = []() noexcept -> double {
-        LARGE_INTEGER freq{};
-        ::QueryPerformanceFrequency(&freq);
-        return freq.QuadPart > 0 ? (1000000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
-    }();
-    return static_cast<double>(deltaTicks) * kTicksToUs;
-}
-
 FfxApiResource BuildRefreshedFfxResourceFromDesc(
     ID3D12Resource* nativeRes,
     const D3D12_RESOURCE_DESC& d,
@@ -1523,10 +1430,16 @@ D3D12_SHADER_BYTECODE GetInputUnpackShader(bool packedHdr) noexcept
         : D3D12_SHADER_BYTECODE{kFfxDepthUnpackDxbc, sizeof(kFfxDepthUnpackDxbc)};
 }
 
-bool NeedsPackedHdrUnpack(DXGI_FORMAT storage, uint32_t formatHint) noexcept
+bool NeedsPackedHdrUnpack(DXGI_FORMAT storage, const FfxApiResource& input) noexcept
 {
-    return (storage == DXGI_FORMAT_R32_TYPELESS || storage == DXGI_FORMAT_R32_UINT) &&
-           formatHint == FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP;
+    if (storage != DXGI_FORMAT_R32_TYPELESS && storage != DXGI_FORMAT_R32_UINT) return false;
+    const uint32_t formatHint = input.description.format;
+    if (formatHint != FFX_API_SURFACE_FORMAT_UNKNOWN) {
+        return formatHint == FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP;
+    }
+    // Both packed HDR and ordinary R32 resources can use this storage. Only
+    // the title view's format distinguishes them when FFX gets no hint.
+    return QueryScarlettOriginalResourceFormat(input.resource) == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
 }
 
 // ---------------------------------------------------------------------------
@@ -2080,6 +1993,7 @@ struct ShimUpscaleContext final : IUnknown {
                               InputScratch& scratch) noexcept
     {
         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1u ||
+            desc.SampleDesc.Count != 1u ||
             (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
             return E_INVALIDARG;
         }
@@ -2877,15 +2791,15 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
     const auto opaqueDesc = nativeOpaque->GetDesc();
     const auto preDesc = nativePre->GetDesc();
     const auto outDesc = nativeOut->GetDesc();
-    const bool unpackOpaque = NeedsPackedHdrUnpack(opaqueDesc.Format, src->colorOpaqueOnly.description.format);
-    const bool unpackPre = NeedsPackedHdrUnpack(preDesc.Format, src->colorPreUpscale.description.format);
+    const bool unpackOpaque = NeedsPackedHdrUnpack(opaqueDesc.Format, src->colorOpaqueOnly);
+    const bool unpackPre = NeedsPackedHdrUnpack(preDesc.Format, src->colorPreUpscale);
 
     ffxReturnCode_t rc = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
     const char* failStage = "reactive_pc_sdk";
     uint32_t effOpaqueState = opaqueState;
     uint32_t effPreState = preState;
     uint32_t effOutState = outState;
-    const uint64_t probeStartTicks = ctx->passProbeEnabled ? QueryQpcNow() : 0ull;
+    const uint64_t probeStartTicks = ctx->passProbeEnabled ? ReadPassProbeTicks() : 0ull;
     {
         std::lock_guard<std::mutex> ctxLock(ctx->mutex);
         if (FAILED(ctx->RetainForPcDispatch(wrappedCmd, recordingLifetime))) {
@@ -2997,8 +2911,7 @@ ffxReturnCode_t DispatchGenerateReactiveMask(
     }
     if (ctx->passProbeEnabled) {
         const uint64_t seq = ctx->passProbeSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        const uint64_t endTicks = QueryQpcNow();
-        const double recUs = (endTicks >= probeStartTicks) ? QpcDeltaToUs(endTicks - probeStartTicks) : 0.0;
+        const double recUs = PassProbeElapsedUs(probeStartTicks);
         char line[512]{};
         std::snprintf(
             line, sizeof(line),
@@ -3079,21 +2992,18 @@ ffxReturnCode_t ShimFfxDispatch(
     pc_compat::ScopedExternalNativeComputePass passScope(notifier);
     const bool forceCommon = (notifier && notifier->UsesCommonRestingResourceState() != FALSE);
 
-    auto unwrapOpt = [](const FfxApiResource& r, ComPtr<ID3D12Resource>& out) noexcept {
+    auto unwrap = [](const FfxApiResource& r, ComPtr<ID3D12Resource>& out) noexcept {
         bool wrapped = false;
-        if (r.resource && pc_compat::UnwrapScarlettNativeResource(r.resource, out, &wrapped) && out) {
-            if (wrapped) {
-                g_telemetry.unwrappedResources.fetch_add(1u, std::memory_order_relaxed);
-            }
-            return true;
+        if (!pc_compat::UnwrapScarlettNativeResource(r.resource, out, &wrapped)) return false;
+        if (wrapped) {
+            g_telemetry.unwrappedResources.fetch_add(1u, std::memory_order_relaxed);
         }
-        out.Reset();
-        return false;
+        return true;
     };
 
     ComPtr<ID3D12Resource> nativeColor;
     ComPtr<ID3D12Resource> nativeOutput;
-    if (!unwrapOpt(src->color, nativeColor) || !unwrapOpt(src->output, nativeOutput)) {
+    if (!unwrap(src->color, nativeColor) || !unwrap(src->output, nativeOutput)) {
         TracePrintf("[pc_compat][ffx_xbox] ffxDispatch missing required color (%p) or output (%p)\n",
                     src->color.resource, src->output.resource);
         g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
@@ -3107,11 +3017,19 @@ ffxReturnCode_t ShimFfxDispatch(
     ComPtr<ID3D12Resource> nativeExposure;
     ComPtr<ID3D12Resource> nativeReactive;
     ComPtr<ID3D12Resource> nativeTc;
-    unwrapOpt(src->depth, nativeDepth);
-    unwrapOpt(src->motionVectors, nativeMv);
-    unwrapOpt(src->exposure, nativeExposure);
-    unwrapOpt(src->reactive, nativeReactive);
-    unwrapOpt(src->transparencyAndComposition, nativeTc);
+    const auto unwrapOptional = [&](const FfxApiResource& r, ComPtr<ID3D12Resource>& out) noexcept {
+        return !r.resource || unwrap(r, out);
+    };
+    if (!unwrapOptional(src->depth, nativeDepth) || !unwrapOptional(src->motionVectors, nativeMv) ||
+        !unwrapOptional(src->exposure, nativeExposure) || !unwrapOptional(src->reactive, nativeReactive) ||
+        !unwrapOptional(src->transparencyAndComposition, nativeTc)) {
+        // Absence is legal. A supplied guest resource that failed to unwrap
+        // must never survive in the descriptor copied to the desktop SDK.
+        g_telemetry.dispatchFail.fetch_add(1u, std::memory_order_relaxed);
+        RecordTelemetryError(FFX_API_RETURN_ERROR_PARAMETER, "dispatch_unwrap_optional_res");
+        FlushAfterDispatch(true);
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
 
     const D3D12_RESOURCE_DESC colorDesc = nativeColor->GetDesc();
     const D3D12_RESOURCE_DESC outputDesc = nativeOutput->GetDesc();
@@ -3210,7 +3128,7 @@ ffxReturnCode_t ShimFfxDispatch(
     bool bypassUsed = false;
     ffxReturnCode_t dispatchErr = FFX_API_RETURN_ERROR_RUNTIME_ERROR;
     const char* dispatchFailStage = "dispatch_fallback";
-    const uint64_t probeStartTicks = ctx->passProbeEnabled ? QueryQpcNow() : 0ull;
+    const uint64_t probeStartTicks = ctx->passProbeEnabled ? ReadPassProbeTicks() : 0ull;
     uint32_t probeEffColorState = colorFfxState;
     uint32_t probeEffDepthState = depthFfxState;
     uint32_t probeEffMvState = mvFfxState;
@@ -3224,9 +3142,9 @@ ffxReturnCode_t ShimFfxDispatch(
     float probeJitterY = src->jitterOffset.y;
     float probeMvScaleX = src->motionVectorScale.x;
     float probeMvScaleY = src->motionVectorScale.y;
+    const bool unpackColor = NeedsPackedHdrUnpack(colorDesc.Format, src->color);
     {
         std::lock_guard<std::mutex> ctxLock(ctx->mutex);
-        const bool unpackColor = NeedsPackedHdrUnpack(colorDesc.Format, src->color.description.format);
         ID3D12Resource* dispatchColor = nativeColor.Get();
         const D3D12_RESOURCE_DESC* colorDispatchDesc = &colorDesc;
         if (unpackColor) {
@@ -3460,18 +3378,12 @@ ffxReturnCode_t ShimFfxDispatch(
                     true, false, src->depth.description.format);
                 pcDispatch.motionVectors = BuildRefreshedFfxResourceFromDesc(
                     nativeMv.Get(), mvDesc, effMvState, false, false, src->motionVectors.description.format);
-                if (nativeExposure) {
-                    pcDispatch.exposure = BuildRefreshedFfxResource(
-                        nativeExposure.Get(), effExposureState, false, false, src->exposure.description.format);
-                }
-                if (nativeReactive) {
-                    pcDispatch.reactive = BuildRefreshedFfxResource(
-                        nativeReactive.Get(), effReactiveState, false, false, src->reactive.description.format);
-                }
-                if (nativeTc) {
-                    pcDispatch.transparencyAndComposition = BuildRefreshedFfxResource(
-                        nativeTc.Get(), effTcState, false, false, src->transparencyAndComposition.description.format);
-                }
+                pcDispatch.exposure = BuildRefreshedFfxResource(
+                    nativeExposure.Get(), effExposureState, false, false, src->exposure.description.format);
+                pcDispatch.reactive = BuildRefreshedFfxResource(
+                    nativeReactive.Get(), effReactiveState, false, false, src->reactive.description.format);
+                pcDispatch.transparencyAndComposition = BuildRefreshedFfxResource(
+                    nativeTc.Get(), effTcState, false, false, src->transparencyAndComposition.description.format);
                 pcDispatch.output = BuildRefreshedFfxResourceFromDesc(
                     uavTarget, *uavTargetDesc, effOutState, false, true, src->output.description.format);
 
@@ -3822,8 +3734,7 @@ ffxReturnCode_t ShimFfxDispatch(
 
     if (ctx->passProbeEnabled) {
         const uint64_t seq = ctx->passProbeSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        const uint64_t endTicks = QueryQpcNow();
-        const double recUs = (endTicks >= probeStartTicks) ? QpcDeltaToUs(endTicks - probeStartTicks) : 0.0;
+        const double recUs = PassProbeElapsedUs(probeStartTicks);
         const char* modeLabel = dispatchSucceeded
             ? (usedPcSdk ? "pc_sdk" : (bypassUsed ? "bypass" : "fallback"))
             : "fail";

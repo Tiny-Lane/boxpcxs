@@ -60,7 +60,8 @@ build ffx_xbox_hdr_unpack.generated.h: ffx_dxbc ..\ffx_xbox_input_unpack.hlsl
 build obj\ffx_xbox_runtime.obj: cxx ..\ffx_xbox_runtime.cpp | ffx_xbox_fallback_upscale.generated.h ffx_xbox_depth_unpack.generated.h ffx_xbox_hdr_unpack.generated.h
 build obj\ffx_xbox_game_hook.obj: cxx ..\ffx_xbox_game_hook.cpp
 build obj\ffx_xbox_control.obj: cxx ..\ffx_xbox_control.cpp
-build amd_fidelityfx_loader_xbox.dll: link_dll obj\ffx_xbox_runtime.obj obj\ffx_xbox_game_hook.obj obj\ffx_xbox_control.obj | ..\amd_fidelityfx_loader_xbox.def
+build obj\ffx_xbox_pass_probe.obj: cxx ..\ffx_xbox_pass_probe.cpp
+build amd_fidelityfx_loader_xbox.dll: link_dll obj\ffx_xbox_runtime.obj obj\ffx_xbox_game_hook.obj obj\ffx_xbox_control.obj obj\ffx_xbox_pass_probe.obj | ..\amd_fidelityfx_loader_xbox.def
   def = ..\amd_fidelityfx_loader_xbox.def
   implib = amd_fidelityfx_loader_xbox.lib
 build loader_exports.txt: dumpbin_exports amd_fidelityfx_loader_xbox.dll

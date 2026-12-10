@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <wrl/client.h>
+#include <utility>
 
 namespace pc_compat {
 
@@ -76,6 +77,13 @@ inline constexpr GUID kScarlettExternalRecordingLifetimeIid = {
 inline constexpr GUID kScarlettExternalPassContextIid = {
     0x7E3B9A14u, 0x2C81u, 0x4D5Au,
     {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x07u},
+};
+
+// Read-only ID3D12Object private data on a Scarlett resource proxy. The
+// underlying native allocation can have a different, typeless storage format.
+inline constexpr GUID kScarlettOriginalResourceFormatGuid = {
+    0x7E3B9A14u, 0x2C81u, 0x4D5Au,
+    {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x08u},
 };
 
 // Optional notification interface queried from ScarlettCommandList via
@@ -162,27 +170,33 @@ inline bool TryQueryScarlettExternalPassContext(
     auto* unknown = static_cast<IUnknown*>(commandList);
     void* raw = nullptr;
     const HRESULT hr = unknown->QueryInterface(kScarlettExternalPassContextIid, &raw);
+    ScarlettExternalPassBindings bindings;
     if (SUCCEEDED(hr)) {
         if (!raw) return false;
-        out.context.Attach(static_cast<IScarlettExternalPassContext*>(raw));
+        bindings.context.Attach(static_cast<IScarlettExternalPassContext*>(raw));
         ExternalPassCommandListView view{};
-        if (FAILED(out.context->AcquirePassView(&view))) return false;
-        out.native.Attach(view.native);
-        out.notifier = view.notifier;
-        out.resourceScope = view.resourceScope;
-        out.recordingLifetime = view.recordingLifetime;
-        return out.native && out.notifier && out.recordingLifetime;
-    }
-    if (hr != E_NOINTERFACE) return false;
+        const HRESULT viewHr = bindings.context->AcquirePassView(&view);
+        bindings.native.Attach(view.native);
+        if (FAILED(viewHr) || !bindings.native || !view.notifier || !view.recordingLifetime) return false;
+        bindings.notifier = view.notifier;
+        bindings.resourceScope = view.resourceScope;
+        bindings.recordingLifetime = view.recordingLifetime;
+    } else {
+        if (hr != E_NOINTERFACE) return false;
 
-    // A raw desktop list has no pass interfaces. An older wrapped list must
-    // not silently enter the desktop path and lose its recording ownership.
-    const HRESULT notifierHr = unknown->QueryInterface(kScarlettExternalPassNotifierIid, &raw);
-    if (SUCCEEDED(notifierHr) && raw) {
-        static_cast<IScarlettExternalPassNotifier*>(raw)->Release();
+        // A raw desktop list has no pass interfaces. Older wrapped lists
+        // still need their recording ownership and cannot use this fallback.
+        raw = nullptr;
+        const HRESULT notifierHr = unknown->QueryInterface(kScarlettExternalPassNotifierIid, &raw);
+        if (SUCCEEDED(notifierHr) && raw) {
+            static_cast<IScarlettExternalPassNotifier*>(raw)->Release();
+        }
+        if (notifierHr != E_NOINTERFACE ||
+            FAILED(unknown->QueryInterface(IID_PPV_ARGS(bindings.native.GetAddressOf()))) ||
+            !bindings.native) return false;
     }
-    return notifierHr == E_NOINTERFACE &&
-        SUCCEEDED(unknown->QueryInterface(IID_PPV_ARGS(out.native.GetAddressOf()))) && out.native;
+    out = std::move(bindings);
+    return true;
 }
 
 // Optional d3d12_xs export. The allocation tag lives with the native resource.
@@ -281,22 +295,16 @@ inline bool QueryScarlettExternalPassNotifier(
     return false;
 }
 
-inline bool QueryScarlettExternalPassResourceScope(
-    void* maybeWrapped,
-    Microsoft::WRL::ComPtr<IScarlettExternalPassResourceScope>& outScope) noexcept
+inline DXGI_FORMAT QueryScarlettOriginalResourceFormat(void* resource) noexcept
 {
-    outScope.Reset();
-    if (!maybeWrapped) {
-        return false;
+    Microsoft::WRL::ComPtr<ID3D12Object> object;
+    if (!resource || FAILED(static_cast<IUnknown*>(resource)->QueryInterface(IID_PPV_ARGS(&object))) || !object) {
+        return DXGI_FORMAT_UNKNOWN;
     }
-    void* raw = nullptr;
-    const HRESULT hr = static_cast<IUnknown*>(maybeWrapped)->QueryInterface(
-        kScarlettExternalPassResourceScopeIid, &raw);
-    if (SUCCEEDED(hr) && raw != nullptr) {
-        outScope.Attach(static_cast<IScarlettExternalPassResourceScope*>(raw));
-        return true;
-    }
-    return false;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT size = sizeof(format);
+    return SUCCEEDED(object->GetPrivateData(kScarlettOriginalResourceFormatGuid, &size, &format)) &&
+        size == sizeof(format) ? format : DXGI_FORMAT_UNKNOWN;
 }
 
 inline bool QueryScarlettExternalRecordingLifetime(

@@ -224,9 +224,10 @@ private:
     ComPtr<ID3D12Device> native_;
 };
 
-class MockScarlettResource final : public IUnknown {
+class MockScarlettResource final : public ID3D12Object {
 public:
-    explicit MockScarlettResource(ID3D12Resource* native) : native_(native) {}
+    explicit MockScarlettResource(ID3D12Resource* native, DXGI_FORMAT original = DXGI_FORMAT_UNKNOWN)
+        : native_(native), original_(original) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
     {
@@ -234,12 +235,13 @@ public:
         *out = nullptr;
         if (IsEqualIID(iid, pc_compat::kScarlettNativeResourceUnwrapIid)) {
             ++unwrapCount;
+            if (!native_) return E_FAIL;
             *out = native_.Get();
             native_->AddRef();
             return S_OK;
         }
-        if (IsEqualIID(iid, __uuidof(IUnknown))) {
-            *out = static_cast<IUnknown*>(this);
+        if (IsEqualIID(iid, __uuidof(IUnknown)) || IsEqualIID(iid, __uuidof(ID3D12Object))) {
+            *out = static_cast<ID3D12Object*>(this);
             AddRef();
             return S_OK;
         }
@@ -252,12 +254,26 @@ public:
         if (r == 0u) delete this;
         return r;
     }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* size, void* data) override
+    {
+        if (!IsEqualGUID(guid, pc_compat::kScarlettOriginalResourceFormatGuid)) return DXGI_ERROR_NOT_FOUND;
+        if (!size || !data || *size < sizeof(original_)) return E_INVALIDARG;
+        ++formatQueryCount;
+        *size = sizeof(original_);
+        std::memcpy(data, &original_, *size);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return E_NOTIMPL; }
 
     std::atomic<uint32_t> unwrapCount{0u};
+    std::atomic<uint32_t> formatQueryCount{0u};
 
 private:
     std::atomic<ULONG> refs_{1u};
     ComPtr<ID3D12Resource> native_;
+    DXGI_FORMAT original_;
 };
 
 class MockScarlettCommandList final
@@ -297,10 +313,15 @@ public:
     {
         if (!out) return E_POINTER;
         ++unwrapCount;
+        *out = {};
+        if (FAILED(viewResult)) return viewResult;
         native_->AddRef();
-        *out = {native_.Get(), this, nullptr, this};
+        *out = {native_.Get(), this, nullptr, omitRecordingLifetime ? nullptr : this};
         return S_OK;
     }
+
+    HRESULT viewResult = S_OK;
+    bool omitRecordingLifetime = false;
 
     void STDMETHODCALLTYPE OnBeforeExternalNativeCompute() noexcept override
     {
@@ -798,7 +819,7 @@ struct D3D12Harness {
 
     ComPtr<ID3D12Resource> CreateTex2DMips(
         uint32_t w, uint32_t h, uint16_t mipLevels, DXGI_FORMAT fmt,
-        D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState)
+        D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState, UINT samples = 1u)
     {
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -809,7 +830,7 @@ struct D3D12Harness {
         rd.DepthOrArraySize = 1u;
         rd.MipLevels = mipLevels;
         rd.Format = fmt;
-        rd.SampleDesc.Count = 1u;
+        rd.SampleDesc.Count = samples;
         rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         rd.Flags = flags;
 
@@ -1580,7 +1601,8 @@ void RunUpscaleEndToEndTest(
     ComPtr<MockScarlettResource> mColor, mDepth, mMv, mReact, mOutput;
     ComPtr<MockScarlettCommandList> mCmd;
     if (useScarlettMocks) {
-        mColor.Attach(new MockScarlettResource(texColor.Get()));
+        mColor.Attach(new MockScarlettResource(texColor.Get(),
+            packedHdr ? DXGI_FORMAT_R9G9B9E5_SHAREDEXP : DXGI_FORMAT_R16G16B16A16_FLOAT));
         mDepth.Attach(new MockScarlettResource(texDepth.Get()));
         mMv.Attach(new MockScarlettResource(texMv.Get()));
         mReact.Attach(new MockScarlettResource(texReactive.Get()));
@@ -1616,7 +1638,10 @@ void RunUpscaleEndToEndTest(
         // Populate resources using exact Xbox states (0xC for inputs, 0x2 for output/reactive)
         disp.color.resource = useScarlettMocks ? static_cast<void*>(mColor.Get()) : static_cast<void*>(texColor.Get());
         disp.color.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
-        if (packedHdr) disp.color.description.format = FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP;
+        // Exercise both the caller hint and the original format on the proxy.
+        if (packedHdr && (!useScarlettMocks || frame % 2u == 0u)) {
+            disp.color.description.format = FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP;
+        }
         if (!omitDepthAndMv) {
             disp.depth.resource = useScarlettMocks ? static_cast<void*>(mDepth.Get()) : static_cast<void*>(texDepth.Get());
             disp.depth.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
@@ -1667,6 +1692,7 @@ void RunUpscaleEndToEndTest(
         CHECK(mCmd->lastOutH == kDisplayH);
         CHECK(mCmd->lastKeepAliveScratch == nullptr);
         CHECK(mColor->unwrapCount.load() == kNumFrames);
+        CHECK(mColor->formatQueryCount.load() == (packedHdr ? kNumFrames / 2u : 0u));
         if (!omitDepthAndMv) {
             CHECK(mDepth->unwrapCount.load() == kNumFrames);
             CHECK(mMv->unwrapCount.load() == kNumFrames);
@@ -1693,6 +1719,32 @@ void RunUpscaleEndToEndTest(
     const uint32_t dbgErrors = gpu.DrainDebugErrors(label);
     std::printf("  D3D12 Debug Layer errors: %u\n", dbgErrors);
     CHECK(dbgErrors == 0u);
+}
+
+void RunExternalPassBindingsTests(D3D12Harness& gpu)
+{
+    std::printf("[TEST 4A] Failed external pass queries clear all bindings.\n");
+    ComPtr<MockScarlettCommandList> list;
+    list.Attach(new MockScarlettCommandList(gpu.cmdList.Get(), TRUE));
+    pc_compat::ScarlettExternalPassBindings bindings;
+    const auto cleared = [&] {
+        return !bindings.context && !bindings.native && !bindings.notifier &&
+            !bindings.resourceScope && !bindings.recordingLifetime;
+    };
+
+    CHECK(pc_compat::TryQueryScarlettExternalPassContext(list.Get(), bindings));
+    CHECK(bindings.native.Get() == gpu.cmdList.Get() && bindings.recordingLifetime);
+    list->viewResult = E_FAIL;
+    CHECK(!pc_compat::TryQueryScarlettExternalPassContext(list.Get(), bindings));
+    CHECK(cleared());
+
+    list->viewResult = S_OK;
+    list->omitRecordingLifetime = true;
+    CHECK(!pc_compat::TryQueryScarlettExternalPassContext(list.Get(), bindings));
+    CHECK(cleared());
+
+    CHECK(pc_compat::TryQueryScarlettExternalPassContext(gpu.cmdList.Get(), bindings));
+    CHECK(!bindings.context && bindings.native.Get() == gpu.cmdList.Get());
 }
 
 std::string ReadTextFile(const std::filesystem::path& path)
@@ -2104,6 +2156,26 @@ void RunNonCommonInputStateAndReactiveMaskTest(
     reactDesc.cutoffThreshold = 0.2f;
     reactDesc.binaryValue = 0.9f;
     reactDesc.flags = 0u;
+    D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS msaa{
+        DXGI_FORMAT_R32_UINT, 2u, D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0u,
+    };
+    if (SUCCEEDED(hwGpu.device->CheckFeatureSupport(
+            D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &msaa, sizeof(msaa))) && msaa.NumQualityLevels > 0u) {
+        auto multisampledColor = hwGpu.CreateTex2DMips(
+            kRenderW, kRenderH, 1u, msaa.Format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, msaa.SampleCount);
+        if (multisampledColor) {
+            ComPtr<MockScarlettResource> multisampledProxy;
+            multisampledProxy.Attach(new MockScarlettResource(
+                multisampledColor.Get(), DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
+            auto unsupported = reactDesc;
+            unsupported.colorOpaqueOnly.resource = multisampledProxy.Get();
+            CHECK(shim.Dispatch(&ctx, &unsupported.header) == FFX_API_RETURN_ERROR_RUNTIME_ERROR);
+            std::puts("  Verified multisampled RGB9E5 input rejected before unpack.");
+        }
+    } else {
+        std::puts("  Skipped multisampled RGB9E5 input without R32_UINT MSAA support.");
+    }
     CHECK(shim.Dispatch(&ctx, &reactDesc.header) == FFX_API_RETURN_OK);
     hwGpu.ExecuteAndWait();
 
@@ -2138,6 +2210,25 @@ void RunNonCommonInputStateAndReactiveMaskTest(
         disp.cameraFar = 0.15f;
         disp.cameraFovAngleVertical = 1.0471976f;
         disp.viewSpaceToMetersFactor = 1.0f;
+        if (frame == 0u) {
+            ComPtr<MockScarlettResource> failedProxy;
+            failedProxy.Attach(new MockScarlettResource(nullptr));
+            constexpr FfxApiResource ffxDispatchDescUpscale::* fields[] = {
+                &ffxDispatchDescUpscale::depth,
+                &ffxDispatchDescUpscale::motionVectors,
+                &ffxDispatchDescUpscale::exposure,
+                &ffxDispatchDescUpscale::reactive,
+                &ffxDispatchDescUpscale::transparencyAndComposition,
+            };
+            const auto retained = mCmd->retainedObjects.size();
+            for (const auto field : fields) {
+                auto rejected = disp;
+                (rejected.*field).resource = failedProxy.Get();
+                CHECK(shim.Dispatch(&ctx, &rejected.header) == FFX_API_RETURN_ERROR_PARAMETER);
+            }
+            CHECK(mCmd->retainedObjects.size() == retained);
+            std::puts("  Verified all five supplied but unwrappable inputs rejected before recording.");
+        }
         CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_OK);
         hwGpu.ExecuteAndWait();
     }
@@ -2960,6 +3051,7 @@ int main(int argc, char** argv)
     const bool hasWarp = warpGpu.Init(true, true);
     CHECK(hasWarp);
     if (hasWarp) {
+        RunExternalPassBindingsTests(warpGpu);
         RunUpscaleEndToEndTest("4_WARP_FALLBACK", loaderShim, warpGpu, true, false, false);
         RunUpscaleEndToEndTest("5_WARP_COLOR_ONLY_FALLBACK", loaderShim, warpGpu, true, true, false, true);
     }

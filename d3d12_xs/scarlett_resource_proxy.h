@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <optional>
@@ -1125,16 +1126,29 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* bytes, void* data) noexcept override
     {
+        if (IsEqualGUID(guid, kScarlettOriginalResourceFormatGuid)) {
+            if (!bytes) return E_INVALIDARG;
+            const UINT capacity = data ? *bytes : 0u;
+            *bytes = sizeof(scarlettDesc_.Format);
+            if (!data) return S_OK;
+            if (capacity < *bytes) return DXGI_ERROR_MORE_DATA;
+            // Report the format of this wrapper, even when multiple title
+            // resources share the same materialized native allocation.
+            std::memcpy(data, &scarlettDesc_.Format, *bytes);
+            return S_OK;
+        }
         return privateData_.GetPrivateData(guid, bytes, data);
     }
 
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT bytes, const void* data) noexcept override
     {
+        if (IsEqualGUID(guid, kScarlettOriginalResourceFormatGuid)) return E_INVALIDARG;
         return privateData_.SetPrivateData(guid, bytes, data);
     }
 
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown* value) noexcept override
     {
+        if (IsEqualGUID(guid, kScarlettOriginalResourceFormatGuid)) return E_INVALIDARG;
         return privateData_.SetPrivateDataInterface(guid, value);
     }
 
