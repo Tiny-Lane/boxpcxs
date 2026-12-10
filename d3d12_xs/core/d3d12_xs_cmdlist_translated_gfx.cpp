@@ -37,7 +37,7 @@ void CaptureExposureRtvImpl(ScarlettCommandList& list, const std::array<uint8_t,
                             ID3D12PipelineState* pso) noexcept
 try {
     using Probe = ScarlettPassProbeCapture;
-    if (!Probe::IsExposureShader(shader) || !list.activePassShared) return;
+    if (!list.activePassShared) return;
     const auto frame = list.activePassShared->NextCaptureFrame();
     if (!Probe::IsTarget3dFrame(frame.scene)) return;
     const auto& view = list.clearAttachments.color[0];
@@ -60,6 +60,13 @@ try {
     const auto state = list.textureStates.Lookup(resource, view.mipSlice);
     if (state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
         Probe::WriteExposureRejected(frame, "rtv-state", desc, view.format, view.mipSlice, state);
+        return;
+    }
+    if (!Probe::IsExposureShader(shader)) {
+        UINT64 shaderLo = 0ull;
+        std::memcpy(&shaderLo, shader.data(), sizeof(shaderLo));
+        Probe::WriteExposureRejected(frame, "shader-digest-mismatch", desc, view.format, view.mipSlice,
+            UINT_MAX, S_OK, shaderLo);
         return;
     }
     ScarlettResourceAddressRegistry::SpanMetadata meta{};

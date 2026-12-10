@@ -1476,16 +1476,17 @@ struct ScarlettPassProbeCapture final {
 
     static void WriteExposureRejected(ScarlettCaptureFrame frame, const char* reason,
         const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT view, UINT mip,
-        UINT state = UINT_MAX, HRESULT hr = S_OK) noexcept {
+        UINT state = UINT_MAX, HRESULT hr = S_OK, UINT64 shaderLo = 0ull) noexcept {
         const UINT index = FrameSlot(frame.scene);
         static std::array<std::atomic<bool>, kMaxTargetFrames> reported{};
         if (index >= kMaxTargetFrames || reported[index].exchange(true, std::memory_order_relaxed)) return;
         WriteProbeLine(OutputDir(), frame.scene,
             "exposure-reject scene=%u present=%llu reason=%s base-size=%llux%u layers=%u mips=%u "
-            "sample-count=%u native-format=%u view-format=%u mip=%u state=0x%X hr=0x%08lX",
+            "sample-count=%u native-format=%u view-format=%u mip=%u state=0x%X hr=0x%08lX shader=0x%016llX",
             frame.scene, frame.present, reason, desc.Width, desc.Height, static_cast<UINT>(desc.DepthOrArraySize),
             static_cast<UINT>(desc.MipLevels), desc.SampleDesc.Count, static_cast<UINT>(desc.Format),
-            static_cast<UINT>(view), mip, state, static_cast<DWORD>(hr));
+            static_cast<UINT>(view), mip, state, static_cast<DWORD>(hr),
+            static_cast<unsigned long long>(shaderLo));
     }
 
     struct ProbeTarget {
