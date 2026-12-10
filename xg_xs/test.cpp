@@ -329,7 +329,9 @@ void verifyLayoutCoreAndTransferBoundaries() {
         }
         // 6b. 2D additive mip tail with non-zero tailBaseBytes + B4G4R4A4 expansion + unaligned tailX fallback.
         {
-            const auto& pat = rdna2::kFast4KiB_D[1]; // 2B/elem, 64x32 tile
+            const auto* layout = rdna2::geometryFastPattern2D(XG_SWIZZLE_MODE_4KB_D, 2u);
+            CHECK(layout != nullptr);
+            const auto& pat = *layout;
             const auto chain = rdna2::planTiledMipChain(6u, 64u, 64u, {2u, 1u},
                 pat.tileW, pat.tileH, 1u, false, false, XG_SWIZZLE_MODE_4KB_D);
             CHECK(chain.valid && chain.tail.first < 6u);
@@ -394,7 +396,9 @@ void verifyLayoutCoreAndTransferBoundaries() {
         }
         // 6c. 3D thick additive mip tail + B4G4R4A4 expansion + truncation guard.
         {
-            const auto& pat3 = rdna2::kFast4KiB_3D[1]; // 2B/elem, 8x16x16 tile
+            const auto* layout = rdna2::geometryFastPattern3D(XG_SWIZZLE_MODE_4KB_S, 2u);
+            CHECK(layout != nullptr);
+            const auto& pat3 = *layout;
             const auto chain = rdna2::planTiledMipChain(4u, 16u, 32u, {2u, 1u},
                 pat3.tileW, pat3.tileH, pat3.tileD, true, true, XG_SWIZZLE_MODE_4KB_S);
             CHECK(chain.valid && chain.tail.first < 4u);
@@ -2260,7 +2264,7 @@ int main(int argc, char** argv) {
             const DXGI_FORMAT xorFmts[] = {
                 DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
                 DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-                DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM,
+                DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM,
                 DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM
             };
             const XG_SWIZZLE_MODE xorModes[] = {

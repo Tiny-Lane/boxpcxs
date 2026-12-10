@@ -10,7 +10,6 @@
 // use precomputed local LUTs with fixed contiguous-run chunk copies.
 
 #include "transfer.h"
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -178,167 +177,6 @@ struct FastXorEntry {
     uint16_t zLocal[32]{};
 };
 
-constexpr UINT computeXorContigElems(const XorEquation& eq, UINT bpeShift, UINT xShift) noexcept {
-    UINT otherBitsMask = 0u;
-    for (UINT i = 0u; i < 11u; ++i) otherBitsMask |= eq.y[i];
-    for (UINT i = 0u; i < 8u; ++i) otherBitsMask |= eq.z[i];
-    UINT contigBits = 0u;
-    while (contigBits < xShift) {
-        const UINT expectedBit = 1u << (bpeShift + contigBits);
-        if (eq.x[contigBits] != expectedBit || (otherBitsMask & expectedBit) != 0u) {
-            break;
-        }
-        bool hitElsewhere = false;
-        for (UINT j = 0u; j < 11u; ++j) {
-            if (j != contigBits && (eq.x[j] & expectedBit) != 0u) {
-                hitElsewhere = true;
-                break;
-            }
-        }
-        if (hitElsewhere) break;
-        ++contigBits;
-    }
-    return 1u << contigBits;
-}
-
-constexpr FastXorEntry buildFastXorEntry(const XorEquation& eq) noexcept {
-    FastXorEntry out{};
-    const auto mode = static_cast<XG_SWIZZLE_MODE>(eq.mode);
-    const UINT bpeShift = static_cast<UINT>(std::countr_zero(eq.bytes));
-    out.bpe = static_cast<uint8_t>(eq.bytes);
-    out.bpeShift = static_cast<uint8_t>(bpeShift);
-    if (eq.dimension == XG_RESOURCE_DIMENSION_TEXTURE2D) {
-        const auto* fp = geometryFastPattern2D(mode, eq.bytes);
-        out.xShift = static_cast<uint8_t>(fp->xShift);
-        out.yShift = static_cast<uint8_t>(fp->yShift);
-        out.zShift = 0u;
-        out.tileW = fp->tileW;
-        out.tileH = fp->tileH;
-        out.tileD = 1u;
-        out.tileBytes = fp->tileBytes;
-        out.tileBytesShift = fp->tileBytesShift;
-        out.microXShift = static_cast<uint8_t>(std::countr_zero(kMicroBlock256_2D[bpeShift][0]));
-        out.microYShift = static_cast<uint8_t>(std::countr_zero(kMicroBlock256_2D[bpeShift][1]));
-        out.microZShift = 0u;
-        out.micro2d = classifyMicro2D(eq.bytes, eq.x, eq.y);
-    } else {
-        const auto* fp = geometryFastPattern3D(mode, eq.bytes);
-        out.xShift = static_cast<uint8_t>(fp->xShift);
-        out.yShift = static_cast<uint8_t>(fp->yShift);
-        out.zShift = static_cast<uint8_t>(fp->zShift);
-        out.tileW = fp->tileW;
-        out.tileH = fp->tileH;
-        out.tileD = fp->tileD;
-        out.tileBytes = fp->tileBytes;
-        out.tileBytesShift = fp->tileBytesShift;
-        out.microXShift = static_cast<uint8_t>(std::countr_zero(kMicroBlock256_3D[bpeShift][0]));
-        out.microYShift = static_cast<uint8_t>(std::countr_zero(kMicroBlock256_3D[bpeShift][1]));
-        out.microZShift = static_cast<uint8_t>(std::countr_zero(kMicroBlock256_3D[bpeShift][2]));
-        out.micro3d = classifyMicro3D(eq.bytes, eq.x, eq.y, eq.z);
-    }
-    const UINT ce = computeXorContigElems(eq, bpeShift, out.xShift);
-    out.contigElems = static_cast<uint8_t>(ce);
-    out.contigBytes = static_cast<uint8_t>(ce * eq.bytes);
-    for (UINT mx = 0u; mx < out.tileW; ++mx) {
-        out.xLocal[mx] = static_cast<uint16_t>(XorEquation::contribution(mx, eq.x, out.xShift));
-    }
-    for (UINT my = 0u; my < out.tileH; ++my) {
-        out.yLocal[my] = static_cast<uint16_t>(XorEquation::contribution(my, eq.y, out.yShift));
-    }
-    for (UINT mz = 0u; mz < out.tileD; ++mz) {
-        out.zLocal[mz] = static_cast<uint16_t>(XorEquation::contribution(mz, eq.z, out.zShift));
-    }
-    const UINT numMicroX = out.tileW >> out.microXShift;
-    const UINT numMicroY = out.tileH >> out.microYShift;
-    const UINT numMicroZ = out.tileD >> out.microZShift;
-    for (UINT bx = 0u; bx < numMicroX; ++bx) {
-        out.microX[bx] = out.xLocal[bx << out.microXShift];
-    }
-    for (UINT by = 0u; by < numMicroY; ++by) {
-        out.microY[by] = out.yLocal[by << out.microYShift];
-    }
-    for (UINT bz = 0u; bz < numMicroZ; ++bz) {
-        out.microZ[bz] = out.zLocal[bz << out.microZShift];
-    }
-    return out;
-}
-
-inline constexpr size_t kGen9XorCount = sizeof(kGen9XorEquations) / sizeof(kGen9XorEquations[0]);
-
-constexpr std::array<FastXorEntry, kGen9XorCount> buildAllFastXorEntries() noexcept {
-    std::array<FastXorEntry, kGen9XorCount> table{};
-    for (size_t i = 0u; i < kGen9XorCount; ++i) {
-        table[i] = buildFastXorEntry(kGen9XorEquations[i]);
-    }
-    return table;
-}
-
-inline constexpr auto kFastXorTable = buildAllFastXorEntries();
-
-constexpr const FastXorEntry* fastXorFor(const XorEquation* eq) noexcept {
-    if (!eq) return nullptr;
-    const ptrdiff_t idx = eq - kGen9XorEquations;
-    if (idx < 0 || static_cast<size_t>(idx) >= kGen9XorCount) return nullptr;
-    return &kFastXorTable[static_cast<size_t>(idx)];
-}
-
-// Compile-time proof that EVERY Gen9 XOR equation and additive 2D/3D pattern
-// satisfies the 256-byte atomic micro-tile invariant (low bits strictly < 256,
-// high/pipe/bank/slice XOR bits strictly multiples of 256) and that every 2D
-// mode maps to a dedicated SSE2 micro-tile kernel.
-constexpr bool verifyMicroTileInvariants() noexcept {
-    for (size_t i = 0u; i < kGen9XorCount; ++i) {
-        const auto& eq = kGen9XorEquations[i];
-        const auto& fe = kFastXorTable[i];
-        if (eq.dimension == XG_RESOURCE_DIMENSION_TEXTURE2D && fe.micro2d == Micro2DKind::Generic) {
-            return false;
-        }
-        for (UINT b = 0u; b < fe.microXShift; ++b) {
-            if (eq.x[b] >= 256u) return false;
-        }
-        for (UINT b = fe.microXShift; b < 11u; ++b) {
-            if ((eq.x[b] & 0xFFu) != 0u) return false;
-        }
-        for (UINT b = 0u; b < fe.microYShift; ++b) {
-            if (eq.y[b] >= 256u) return false;
-        }
-        for (UINT b = fe.microYShift; b < 11u; ++b) {
-            if ((eq.y[b] & 0xFFu) != 0u) return false;
-        }
-        for (UINT b = 0u; b < fe.microZShift; ++b) {
-            if (eq.z[b] >= 256u) return false;
-        }
-        for (UINT b = fe.microZShift; b < 8u; ++b) {
-            if ((eq.z[b] & 0xFFu) != 0u) return false;
-        }
-    }
-    const auto check2DTable = [](const Pattern (&tbl)[5]) constexpr noexcept -> bool {
-        for (UINT s = 0u; s < 5u; ++s) {
-            if (classifyPattern2D(tbl[s], s) == Micro2DKind::Generic) return false;
-            const UINT mx = static_cast<UINT>(std::countr_zero(kMicroBlock256_2D[s][0]));
-            const UINT my = static_cast<UINT>(std::countr_zero(kMicroBlock256_2D[s][1]));
-            for (UINT b = 0u; b < mx; ++b) {
-                if ((tbl[s].xBits[b] + s) >= 8u) return false;
-            }
-            for (UINT b = mx; b < tbl[s].xCount; ++b) {
-                if ((tbl[s].xBits[b] + s) < 8u) return false;
-            }
-            for (UINT b = 0u; b < my; ++b) {
-                if ((tbl[s].yBits[b] + s) >= 8u) return false;
-            }
-            for (UINT b = my; b < tbl[s].yCount; ++b) {
-                if ((tbl[s].yBits[b] + s) < 8u) return false;
-            }
-        }
-        return true;
-    };
-    return check2DTable(tile256B_S) && check2DTable(tile256B_D) &&
-           check2DTable(tile4KiB_S) && check2DTable(tile4KiB_D) &&
-           check2DTable(tile64KiB_S) && check2DTable(tile64KiB_D);
-}
-static_assert(verifyMicroTileInvariants(),
-              "All RDNA2 2D/3D swizzle modes must preserve atomic 256-byte micro-tiles");
-
 // ---------------------------------------------------------------------------
 // SSE2 256-byte micro-tile kernels (Into=true tiles linear->tiled; Into=false detiles)
 // ---------------------------------------------------------------------------
@@ -402,6 +240,37 @@ __forceinline void xfer32Avx2(TiledBytePtr<Into> tiled, LinearBytePtr<Into> line
     } else {
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(linear),
                             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tiled)));
+    }
+}
+
+template <bool Into>
+__forceinline void transferMicroCol64Avx2(
+    TiledBytePtr<Into> tiled, LinearBytePtr<Into> linear, size_t pitch) noexcept {
+    // A 256B microtile holds four 64B columns of four 16B blocks.
+    // Transpose two rows at a time using the 128-bit halves of AVX2 registers.
+    for (size_t row = 0u; row < 4u; row += 2u) {
+        auto l0 = linear + row * pitch;
+        auto l1 = l0 + pitch;
+        auto column = tiled + row * 16u;
+        if constexpr (Into) {
+            const __m256i r0lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(l0));
+            const __m256i r0hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(l0 + 32u));
+            const __m256i r1lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(l1));
+            const __m256i r1hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(l1 + 32u));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(column), _mm256_permute2x128_si256(r0lo, r1lo, 0x20));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(column + 64u), _mm256_permute2x128_si256(r0lo, r1lo, 0x31));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(column + 128u), _mm256_permute2x128_si256(r0hi, r1hi, 0x20));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(column + 192u), _mm256_permute2x128_si256(r0hi, r1hi, 0x31));
+        } else {
+            const __m256i c0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(column));
+            const __m256i c1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(column + 64u));
+            const __m256i c2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(column + 128u));
+            const __m256i c3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(column + 192u));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(l0), _mm256_permute2x128_si256(c0, c1, 0x20));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(l0 + 32u), _mm256_permute2x128_si256(c2, c3, 0x20));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(l1), _mm256_permute2x128_si256(c0, c1, 0x31));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(l1 + 32u), _mm256_permute2x128_si256(c2, c3, 0x31));
+        }
     }
 }
 

@@ -1,8 +1,7 @@
 #pragma once
 // Optimized CPU RDNA2 macro-tile / mip-tail transfer loops.
 // Uses compile-time LUTs and SSE2/AVX2 256-byte micro-tile kernels from
-// rdna2_microtile_simd.h, with write-sequential linear row streaming on
-// detile for >=16B-contiguous modes and single-memcpy linear pass-through.
+// rdna2_microtile_simd.h.
 
 #include "rdna2_microtile_simd.h"
 
@@ -49,13 +48,8 @@ inline void copyTileRectLut2D(
     }
 }
 
-// Transfer one 2D macro-tile (full or partial edge or mip-tail) using the
-// write-sequential strategy:
-// - Tile (Into=true): writes 256-byte sequential micro-tiles into the tiled
-//   macro-tile (1 tiled write stream) using SSE2/AVX2 micro-tile kernels.
-// - Detile (Into=false): for >=16B-contiguous X runs, streams one linear row
-//   at a time (1 linear write stream, avoiding strided LFB/4K-aliasing stalls);
-//   for Morton/sub-16B modes, uses the SSE2 register-unpack micro-tile kernels.
+// Transfer complete, aligned 256-byte micro-tiles in both directions.
+// Use exact LUT spans for partial rows, edge tiles and unaligned mip tails.
 template <bool Into, Micro2DKind Kind, bool UseAvx2 = false>
 inline void transferMacroTile2D(
     TiledBytePtr<Into> tilePtr,
@@ -69,44 +63,6 @@ inline void transferMacroTile2D(
     const uint16_t* xLocal, const uint16_t* yLocal,
     UINT macroXor) noexcept
 {
-    if constexpr (!Into && (
-        Kind == Micro2DKind::Linear16x16_1B ||
-        Kind == Micro2DKind::Split128_32Bx8 ||
-        Kind == Micro2DKind::Quad64_32Bx8 ||
-        Kind == Micro2DKind::Col64_64Bx4 ||
-        Kind == Micro2DKind::Disp64Bx4_8B ||
-        Kind == Micro2DKind::Z64Bx4_8B ||
-        Kind == Micro2DKind::Disp64Bx4_16B)) {
-        const UINT xEnd = originX + activeW;
-        const UINT yEnd = originY + activeH;
-        const bool alignedOrigin = (originX & (contigElems - 1u)) == 0u;
-        if (alignedOrigin) {
-            const UINT fullEnd = originX + (activeW & ~(contigElems - 1u));
-            for (UINT my = originY; my < yEnd; ++my) {
-                const UINT yXor = macroXor ^ yLocal[my];
-                auto linRow = linTileBase + static_cast<size_t>(my - originY) * rowPitch;
-                size_t linX = 0u;
-                if constexpr (Kind == Micro2DKind::Disp64Bx4_16B) {
-                    for (UINT mx = originX; mx < fullEnd; mx += 2u, linX += 32u) {
-                        if constexpr (UseAvx2) {
-                            xfer32Avx2<false>(tilePtr + (yXor ^ xLocal[mx]), linRow + linX);
-                        } else {
-                            xfer32<false>(tilePtr + (yXor ^ xLocal[mx]), linRow + linX);
-                        }
-                    }
-                } else {
-                    for (UINT mx = originX; mx < fullEnd; mx += contigElems, linX += 16u) {
-                        xfer16<false>(tilePtr + (yXor ^ xLocal[mx]), linRow + linX);
-                    }
-                }
-                for (UINT mx = fullEnd; mx < xEnd; ++mx, linX += bpe) {
-                    copySpan<false>(tilePtr + (yXor ^ xLocal[mx]), linRow + linX, bpe);
-                }
-            }
-            return;
-        }
-    }
-
     const UINT microW = 1u << microXShift;
     const UINT microH = 1u << microYShift;
     const size_t microWBytes = static_cast<size_t>(microW) * bpe;
@@ -129,16 +85,14 @@ inline void transferMacroTile2D(
         const UINT rowXor = macroXor ^ microY[baseBy + by];
         auto linStrip = linTileBase + static_cast<size_t>(by << microYShift) * rowPitch;
         for (UINT bx = 0u; bx < fullMicroX; ++bx) {
-            if constexpr (UseAvx2 && Kind == Micro2DKind::Disp64Bx4_16B) {
-                transferMicroDisp16BAvx2<Into>(
-                    tilePtr + (rowXor ^ microX[baseBx + bx]),
-                    linStrip + static_cast<size_t>(bx) * microWBytes,
-                    rowPitch);
+            auto tiledMicro = tilePtr + (rowXor ^ microX[baseBx + bx]);
+            auto linearMicro = linStrip + static_cast<size_t>(bx) * microWBytes;
+            if constexpr (UseAvx2 && Kind == Micro2DKind::Col64_64Bx4) {
+                transferMicroCol64Avx2<Into>(tiledMicro, linearMicro, rowPitch);
+            } else if constexpr (UseAvx2 && Kind == Micro2DKind::Disp64Bx4_16B) {
+                transferMicroDisp16BAvx2<Into>(tiledMicro, linearMicro, rowPitch);
             } else {
-                transferMicroTile2D<Into, Kind>(
-                    tilePtr + (rowXor ^ microX[baseBx + bx]),
-                    linStrip + static_cast<size_t>(bx) * microWBytes,
-                    rowPitch);
+                transferMicroTile2D<Into, Kind>(tiledMicro, linearMicro, rowPitch);
             }
         }
     }
@@ -256,46 +210,37 @@ inline void dispatch2D(
     const uint16_t* microX, const uint16_t* microY,
     const uint16_t* xLocal, const uint16_t* yLocal) noexcept
 {
-#define XG_DISPATCH_2D(K)     case K:         run2DLoop<Into, K>(             tiledBase, linearBase, xorEq, width, height, depthSlices,             pitchElements, tailX, tailY, inMipTail, arraySlice, volume,             tiledSliceStrideBytes, linearRowPitchBytes, linearSlicePitchBytes,             bpe, xShift, yShift, tileBytesShift, microXShift, microYShift,             contigElems, contigBytes, microX, microY, xLocal, yLocal);         break
-
-    switch (kind) {
-    XG_DISPATCH_2D(Micro2DKind::Linear16x16_1B);
-    XG_DISPATCH_2D(Micro2DKind::Disp16x16_1B);
-    XG_DISPATCH_2D(Micro2DKind::Morton16x16_1B);
-    XG_DISPATCH_2D(Micro2DKind::Split128_32Bx8);
-    XG_DISPATCH_2D(Micro2DKind::Morton16x8_2B);
-    XG_DISPATCH_2D(Micro2DKind::Quad64_32Bx8);
-    XG_DISPATCH_2D(Micro2DKind::Morton8x8_4B);
-    XG_DISPATCH_2D(Micro2DKind::Col64_64Bx4);
-    XG_DISPATCH_2D(Micro2DKind::Disp64Bx4_8B);
-    XG_DISPATCH_2D(Micro2DKind::Z64Bx4_8B);
-    case Micro2DKind::Disp64Bx4_16B:
-        if (hasRuntimeAvx2()) {
-            run2DLoop<Into, Micro2DKind::Disp64Bx4_16B, true>(
-                tiledBase, linearBase, xorEq, width, height, depthSlices,
-                pitchElements, tailX, tailY, inMipTail, arraySlice, volume,
-                tiledSliceStrideBytes, linearRowPitchBytes, linearSlicePitchBytes,
-                bpe, xShift, yShift, tileBytesShift, microXShift, microYShift,
-                contigElems, contigBytes, microX, microY, xLocal, yLocal);
-        } else {
-            run2DLoop<Into, Micro2DKind::Disp64Bx4_16B, false>(
-                tiledBase, linearBase, xorEq, width, height, depthSlices,
-                pitchElements, tailX, tailY, inMipTail, arraySlice, volume,
-                tiledSliceStrideBytes, linearRowPitchBytes, linearSlicePitchBytes,
-                bpe, xShift, yShift, tileBytesShift, microXShift, microYShift,
-                contigElems, contigBytes, microX, microY, xLocal, yLocal);
-        }
-        break;
-    default:
-        run2DLoop<Into, Micro2DKind::Generic>(
+    const auto run = [&]<Micro2DKind Kind, bool UseAvx2 = false>() noexcept {
+        run2DLoop<Into, Kind, UseAvx2>(
             tiledBase, linearBase, xorEq, width, height, depthSlices,
             pitchElements, tailX, tailY, inMipTail, arraySlice, volume,
             tiledSliceStrideBytes, linearRowPitchBytes, linearSlicePitchBytes,
             bpe, xShift, yShift, tileBytesShift, microXShift, microYShift,
             contigElems, contigBytes, microX, microY, xLocal, yLocal);
+    };
+
+    switch (kind) {
+    case Micro2DKind::Linear16x16_1B: run.template operator()<Micro2DKind::Linear16x16_1B>(); break;
+    case Micro2DKind::Disp16x16_1B:   run.template operator()<Micro2DKind::Disp16x16_1B>(); break;
+    case Micro2DKind::Morton16x16_1B: run.template operator()<Micro2DKind::Morton16x16_1B>(); break;
+    case Micro2DKind::Split128_32Bx8: run.template operator()<Micro2DKind::Split128_32Bx8>(); break;
+    case Micro2DKind::Morton16x8_2B:  run.template operator()<Micro2DKind::Morton16x8_2B>(); break;
+    case Micro2DKind::Quad64_32Bx8:   run.template operator()<Micro2DKind::Quad64_32Bx8>(); break;
+    case Micro2DKind::Morton8x8_4B:   run.template operator()<Micro2DKind::Morton8x8_4B>(); break;
+    case Micro2DKind::Disp64Bx4_8B:   run.template operator()<Micro2DKind::Disp64Bx4_8B>(); break;
+    case Micro2DKind::Z64Bx4_8B:      run.template operator()<Micro2DKind::Z64Bx4_8B>(); break;
+    case Micro2DKind::Col64_64Bx4:
+        if (hasRuntimeAvx2()) run.template operator()<Micro2DKind::Col64_64Bx4, true>();
+        else run.template operator()<Micro2DKind::Col64_64Bx4>();
+        break;
+    case Micro2DKind::Disp64Bx4_16B:
+        if (hasRuntimeAvx2()) run.template operator()<Micro2DKind::Disp64Bx4_16B, true>();
+        else run.template operator()<Micro2DKind::Disp64Bx4_16B>();
+        break;
+    default:
+        run.template operator()<Micro2DKind::Generic>();
         break;
     }
-#undef XG_DISPATCH_2D
 }
 
 // Fast 3D macro-tile helper (LUT + contiguous chunks, plus SSE2 4x4x4 for 4B).
