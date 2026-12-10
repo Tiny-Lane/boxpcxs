@@ -25,7 +25,9 @@
 
 **不再扩大低收益设计的准入条件：** 当前描述符决策（演示表探查约 1.5 ms、游戏快路径 0.00 ms）、Present 上传/异步排空等待（0.00 ms）、纹理复查（持锁约 91 ms / 207 s、全匹配）、PSO LRU（预热后 3,640 命中、0 未命中）、普通 Present（HDR overlay 创建 0 次、平面描述每次两次）均不足以支持额外重构。A01/A03/A04/A05/A07/A09 仅在对应工作负载出现显著成本时重新审查；A08 仅在门禁队头空槽可量化时评估，保持主机半核与 GPU/XMem 背压约束。根表及提交镜像扫描在现有 60 帧演示中均为 0 次，提交镜像扫描总耗时 0.14 ms，亦按实测门控。这里记录的是工程准入边界而非已完成事项。
 
-### 3.2 A02/R128：资源粒度代次与统一身份（第一阶段）
+### 3.2 A02/R128：资源粒度代次与统一身份（第一、二阶段已实施）
+
+实施状态（2026-12-10）：`SummaryPlanCache` 已改为跨代次局部证明准入（捕获完整性 + 排除未登记负依赖 + 逐条目当前登记事实 + 窗口代次复核），`SummaryDedup` 已增加锚定跨代次返回（写入代次等于捕获代次方可复用，分发省略）；三项计划证明与两项去重证明计数进入遥测，P02 子测试 7、8 覆盖命中、本地变更、未登记负依赖、锚点缺失与外部写入。下列合同继续约束其余消费者，独立评估前不得一并替换。
 
 **现役源码证据：**
 
@@ -40,7 +42,7 @@
 2. 将**稳定绑定事实**和**动态内容/执行事实**分开认证。registry 绑定代次保护登记、注销、重绑定、逻辑窗口/native origin、alias family 和映射身份；内容写入/dirty、GPU ownership、实际 producer fence 与录制/登记代次继续由各自现役机制保护。只有改变绑定事实的事件才推进对应 binding proof，不能把每次普通 CPU/GPU 数据写入都升级为结构计划失效，也不能因结构计划命中省去实际 dirty/ownership 检查。`scarlett_resource_registry.h::RegistryId/BufferMutationEpoch` 的实例身份及奇偶 writer 协议继续保留，不用裸地址、指针相等或内容 hash 代替身份证明。
 3. 明确正、负依赖与区间。`uma_buffer_refresh_tables.cpp::DoesSummaryCaptureMatchSpans`、`TryRefreshTableUmaBuffersFromSummaryImpl` 会跳过 `UnregisteredAtCapture`、非 ReadSrv、GPU-owned alias pool 等不同类别；尤其未登记时得到的空计划需要覆盖“后来被登记/物化”的负依赖。仅证实已有 span 未变不足以证明空结果或整个表计划仍完整。对 projected/alias family 需同时认证实际 native backing、绑定 token、逻辑范围、投影偏移及物理映射；对 unresolved/pending/lazy 或没有可认证负依赖的情况继续使用全局复核。避免为每个 token 新增一份永久所有权或每次命中遍历整个 registry。
 4. 全局代次仍作为拓扑变化、并发 writer、未知依赖及捕获失败的保守复核和回退入口。依赖集合完整且局部证明仍有效才跨无关全局变化复用；保持 mirror/lease/reset/forget、捕获前后复验和 backing pin，发布新计划前复核同一依赖窗口。`SummaryPlanCache` 的跨列表计划命中只复用结构 span；`SummaryDedup` 的列表登记跳过还需要实际 recording generation、list generation/外部写入、deferred registry 仍有效的独立证明，不能以局部 binding 代次代替。非零 relativeSlotStart 当前不使用这两类 slot-0 缓存，维持范围键隔离。
-5. 先替换 UMA 摘要/plan 准入，再独立评估 Root VA、CmdList 及 alias planner 的可共享部分；不把所有消费者打包成一次 registry/ABI 重构。优先利用现有 registry 的局部身份、绑定 token、稳定读视图和失效设施；先实现小范围可回退的方案，不同时引入另一套全局资源表。
+5. UMA 摘要/plan 准入与锚定去重已替换；Root VA、CmdList 及 alias planner 的可共享部分仍独立评估，不打包成一次 registry/ABI 重构。优先利用现有 registry 的局部身份、绑定 token、稳定读视图和失效设施；先实现小范围可回退的方案，不同时引入另一套全局资源表。
 6. 验收无关 Buffer 注册及写入、实际相关内容写入但绑定不变、交叉区间、同 VA 重映射、旧 token、未登记到已登记（含空计划）、lazy 首次物化、alias family 改变、正在进行的 XMem 批量 remap、多 queue GPU ownership、捕获与提交间修改、资源销毁后 replay、登记失败后的同步回退。以现有 P02/R09、R137 图形索引和 mixed ownership oracle 为起点，补同工作量真实 GPU byte/像素对照。量测 plan hit/miss（区分冷/冲突/已归因失效）、实际消除的 registry 查询、复查/重扫字节、新 proof 的检查和写入更新成本、CPU P95/P99 与分项内存峰值；以净成本及正确性决定是否扩展。
 
 ### 3.3 UMA TLS 缓存分层与计划共享（新续审，独立于 R128 的表示层机会）
