@@ -7,6 +7,7 @@
 #include "../../translated/menu_pso_prewarm.h"
 #include "../../translated/translated_runtime_helpers.h"
 #include "../../../debug_trace.h"
+#include "../../../common/pc_compat_hash.h"
 
 #include <climits>
 #include <cmath>
@@ -1075,10 +1076,10 @@ uint64_t ScarlettPresenter::ComputePresentPlaneSignature(
     const ID3D12Resource* source1, const D3D12_RESOURCE_DESC& desc1,
     UINT bbW, UINT bbH, DXGI_FORMAT bbFmt, bool useCompose) noexcept
 {
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = pc_compat::hash::kFnv1a64OffsetBasis;
     auto mix = [&h](uint64_t v) noexcept {
         h ^= v;
-        h *= 1099511628211ull;
+        h *= pc_compat::hash::kFnv1a64Prime;
     };
     mix(planeCount);
     mix(useCompose ? 1ull : 0ull);

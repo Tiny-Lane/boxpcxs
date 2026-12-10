@@ -1,4 +1,5 @@
 #include "translated_rectlist.h"
+#include "../../common/pc_compat_hash.h"
 
 #include <algorithm>
 #include <bit>
@@ -42,16 +43,6 @@ inline void PadTo4(std::vector<uint8_t>& out)
     while ((out.size() & 3u) != 0u) {
         out.push_back(0u);
     }
-}
-
-inline uint64_t Fnv1a64Update(uint64_t h, const void* data, size_t len) noexcept
-{
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0u; i < len; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= 1099511628211ull;
-    }
-    return h;
 }
 
 // ---------------------------------------------------------------------------
@@ -1250,24 +1241,24 @@ std::vector<uint8_t> EmitRectListGsBitcode(
 
 uint64_t ComputeRectListSignatureHash(const RectListSignature& signature) noexcept
 {
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = pc_compat::hash::kFnv1a64OffsetBasis;
     const uint32_t count = static_cast<uint32_t>(signature.elements.size());
-    h = Fnv1a64Update(h, &count, sizeof(count));
+    h = pc_compat::hash::Fnv1a64Update(h, &count, sizeof(count));
     for (const auto& e : signature.elements) {
         const uint32_t nameLen = static_cast<uint32_t>(e.semanticName.size());
-        h = Fnv1a64Update(h, &nameLen, sizeof(nameLen));
+        h = pc_compat::hash::Fnv1a64Update(h, &nameLen, sizeof(nameLen));
         if (nameLen > 0u) {
-            h = Fnv1a64Update(h, e.semanticName.data(), nameLen);
+            h = pc_compat::hash::Fnv1a64Update(h, e.semanticName.data(), nameLen);
         }
-        h = Fnv1a64Update(h, &e.semanticIndex, sizeof(e.semanticIndex));
-        h = Fnv1a64Update(h, &e.systemValueType, sizeof(e.systemValueType));
-        h = Fnv1a64Update(h, &e.componentType, sizeof(e.componentType));
-        h = Fnv1a64Update(h, &e.registerIndex, sizeof(e.registerIndex));
-        h = Fnv1a64Update(h, &e.mask, sizeof(e.mask));
-        h = Fnv1a64Update(h, &e.minPrecision, sizeof(e.minPrecision));
-        h = Fnv1a64Update(h, &e.stream, sizeof(e.stream));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.semanticIndex, sizeof(e.semanticIndex));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.systemValueType, sizeof(e.systemValueType));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.componentType, sizeof(e.componentType));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.registerIndex, sizeof(e.registerIndex));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.mask, sizeof(e.mask));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.minPrecision, sizeof(e.minPrecision));
+        h = pc_compat::hash::Fnv1a64Update(h, &e.stream, sizeof(e.stream));
         const uint8_t flat = e.flatProvoking ? 1u : 0u;
-        h = Fnv1a64Update(h, &flat, sizeof(flat));
+        h = pc_compat::hash::Fnv1a64Update(h, &flat, sizeof(flat));
     }
     return h;
 }

@@ -1058,12 +1058,8 @@ struct AsyncPsoCompiler::Impl {
     struct ShaderKeyHash {
         size_t operator()(const std::array<uint8_t, 32>& key) const noexcept
         {
-            uint64_t h = 14695981039346656037ull;
-            for (const uint8_t byte : key) {
-                h ^= byte;
-                h *= 1099511628211ull;
-            }
-            return static_cast<size_t>(h);
+            return static_cast<size_t>(detail::Fnv1a64Update(
+                detail::kFnv1a64OffsetBasis, key.data(), key.size()));
         }
     };
     // Shader digests of cold jobs currently executing, by digest -> worker count

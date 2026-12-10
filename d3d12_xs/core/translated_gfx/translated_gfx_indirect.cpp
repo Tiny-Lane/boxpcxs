@@ -12,6 +12,7 @@
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../translated/compute_resource_access.h"
 #include "../../translated/graphics_resource_access.h"
+#include "../../../common/pc_compat_hash.h"
 
 #include <cwchar>
 
@@ -1296,13 +1297,8 @@ try
     }
 
     auto& sigCache = GetTranslatedComputeIndirectSigCache();
-    uint64_t descHash = 14695981039346656037ull;
-    const auto* const descBytes = reinterpret_cast<const uint8_t*>(descs.data());
     const size_t descByteCount = static_cast<size_t>(descCount) * sizeof(D3D12_INDIRECT_ARGUMENT_DESC);
-    for (size_t bi = 0u; bi < descByteCount; ++bi) {
-        descHash ^= static_cast<uint64_t>(descBytes[bi]);
-        descHash *= 1099511628211ull;
-    }
+    const uint64_t descHash = pc_compat::hash::Fnv1a64Bytes(descs.data(), descByteCount);
 
     constexpr size_t kTlsSigCacheSlots = 8u;
     struct TlsSigCache {
