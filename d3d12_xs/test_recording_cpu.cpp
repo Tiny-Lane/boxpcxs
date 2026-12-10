@@ -526,6 +526,31 @@ bool TestTranslatedDispatchGeometry()
         !WideDispatchSegmentationApplies(70000u, 0u, 1u, true);
 }
 
+bool TestRootIndexedDescriptorIndexFailClosed()
+{
+    using RivSpec = pc_compat::translated_shader_cache::RootIndexedViewSpec;
+    const auto evaluateRiv = [](const RivSpec& specArg, uint32_t value) noexcept {
+        return pc_compat::translated_shader_cache::TranslatedStagePlan::
+            EvaluateRootIndexedDescriptorIndex(specArg, value);
+    };
+    constexpr uint32_t kOverflow = (std::numeric_limits<uint32_t>::max)();
+    RivSpec spec{};
+    spec.byteOffset = 64u;
+    spec.shift = 5u;
+    const bool okIndex = evaluateRiv(spec, 3u) == 5u;
+    const bool wrapRejected = evaluateRiv(spec, 0xFFFFFFFFu) == kOverflow;
+    spec.shift = 33u;
+    const bool shiftRejected = evaluateRiv(spec, 1u) == kOverflow;
+    spec.shift = 5u;
+    spec.byteOffset = 48u;
+    const bool unalignedRejected = evaluateRiv(spec, 0u) == kOverflow;
+    if (!okIndex || !wrapRejected || !shiftRejected || !unalignedRejected) {
+        return false;
+    }
+    std::puts("PASS Root-indexed descriptor evaluation rejects wrap, excess shift, and unaligned offsets");
+    return true;
+}
+
 bool TestFallbackSamplerReuse()
 {
     using Microsoft::WRL::ComPtr;
@@ -763,7 +788,8 @@ int main(int argc, char** argv)
     std::puts("PASS descriptor token, table bounds, shadow LRU, and binding version regressions");
     if (!TestGraphicsIndirectResourceAccess() || !TestDeferredUmaTextureAliasCoverage() ||
         !TestGraphicsWarmRecord() || !TestGraphicsPendingPromotion() ||
-        !TestTranslatedDispatchGeometry() || !TestGrowth() || !TestPacking() ||
+        !TestTranslatedDispatchGeometry() || !TestRootIndexedDescriptorIndexFailClosed() ||
+        !TestGrowth() || !TestPacking() ||
         !TestFallbackSamplerReuse() || !TestRetentionIndex() ||
         !TestDepthPlaneSentinelAndPendingInvariants()) {
         std::puts("recording CPU regression FAILED");

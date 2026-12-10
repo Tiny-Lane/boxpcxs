@@ -421,6 +421,21 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         out = dword < count ? words[dword] : 0u;
         return true;
     };
+    // Root-indexed view selection must not invent a zero constant: if the
+    // title never staged the addressed dword, the constant is unbound and
+    // the collector rejects the draw instead of indexing the base view.
+    const auto getConstDwordStrict = [&](uint8_t slot, uint32_t dword, uint32_t& out) noexcept -> bool {
+        if (dword >= scarlett_compute::StagedRootConstants::kMaxDwordsPerParam || !ctx.constants) {
+            return false;
+        }
+        const UINT32* words = nullptr;
+        UINT count = 0;
+        if (!ctx.constants->TryGetPadded(slot, words, count) || dword >= count) {
+            return false;
+        }
+        out = words[dword];
+        return true;
+    };
 
     bool anyStageUsesMemoryBase = false;
     bool anyStageHasRootIndexedViews = false;
@@ -581,7 +596,7 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         RootIndexedViewPlan rivPlan{};
         const char* rivCollectErr = nullptr;
         const auto collectStatus = CollectRootIndexedViewPlan(
-            activeStagePtrs.data(), stageCount, getConstDword, getTableHandle, rivPlan, &rivCollectErr);
+            activeStagePtrs.data(), stageCount, getConstDwordStrict, getTableHandle, rivPlan, &rivCollectErr);
         if (collectStatus != RootIndexedCollectStatus::Ok) {
             auto& counter = (collectStatus == RootIndexedCollectStatus::ConstantUnbound ||
                              collectStatus == RootIndexedCollectStatus::TableUnbound)

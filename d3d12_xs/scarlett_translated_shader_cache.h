@@ -658,13 +658,24 @@ struct TranslatedStagePlan {
     }
 
     // Evaluates the view-heap descriptor offset relative to table base for one
-    // RootIndexedViewSpec using 32-bit wrapping byte-offset arithmetic (32B/view).
+    // RootIndexedViewSpec (32B/view). Out-of-range shifts, unaligned byte
+    // addresses, and results above the descriptor-index range return the
+    // UINT32_MAX sentinel so the collector rejects the draw instead of
+    // silently truncating to a neighbouring descriptor.
     [[nodiscard]] static constexpr uint32_t EvaluateRootIndexedDescriptorIndex(
         const RootIndexedViewSpec& spec, uint32_t constantValue) noexcept
     {
-        const uint32_t shift = static_cast<uint32_t>(spec.shift) & 31u;
-        const uint32_t byteAddr = spec.byteOffset + (constantValue << shift);
-        return byteAddr / 32u;
+        if (static_cast<uint32_t>(spec.shift) > 31u) {
+            return (std::numeric_limits<uint32_t>::max)();
+        }
+        const uint64_t byteAddr =
+            static_cast<uint64_t>(spec.byteOffset) +
+            (static_cast<uint64_t>(constantValue) << static_cast<uint32_t>(spec.shift));
+        const uint64_t relIndex = byteAddr / 32u;
+        if (byteAddr % 32u != 0u || relIndex >= (std::numeric_limits<uint32_t>::max)()) {
+            return (std::numeric_limits<uint32_t>::max)();
+        }
+        return static_cast<uint32_t>(relIndex);
     }
 };
 
