@@ -387,7 +387,7 @@ void TestMenuPrewarmHoldGateAndScriptClock() {
     uint64_t liveSeq = 99ull;
     ULONGLONG elapsedMs = 0ull;
     const GameInputGamepadState heldSt = SampleVirtualState(
-        mouseTracker, sampleClk, 100000ull, xinputConn, scriptSt, liveSt, liveSeq, elapsedMs);
+        mouseTracker, sampleClk, 100000ull, IsMenuPrewarmHoldingInput(), xinputConn, scriptSt, liveSt, liveSeq, elapsedMs);
     EXPECT_EQ(heldSt.buttons, GameInputGamepadNone);
     EXPECT_EQ(scriptSt.buttons, GameInputGamepadNone);
     EXPECT_EQ(liveSt.buttons, GameInputGamepadNone);
@@ -396,6 +396,86 @@ void TestMenuPrewarmHoldGateAndScriptClock() {
 
     g_mockMenuHoldActive.store(false, std::memory_order_release);
     EXPECT_TRUE(!IsMenuPrewarmHoldingInput());
+    SetMenuPrewarmHoldHookForTest(nullptr);
+}
+
+std::atomic<unsigned> g_xinputCalls{0};
+std::atomic<DWORD> g_xinputResult{ERROR_DEVICE_NOT_CONNECTED};
+
+DWORD WINAPI MockXInputGetState(DWORD slot, pc_compat_gameinput::XInputStateCompat* state) {
+    if (slot != 0) return ERROR_BAD_ARGUMENTS;
+    g_xinputCalls.fetch_add(1, std::memory_order_relaxed);
+    state->Gamepad.wButtons = pc_compat_gameinput::kXInputA;
+    return g_xinputResult.load(std::memory_order_relaxed);
+}
+
+void TestXInputDisconnectBackoff() {
+    using namespace pc_compat_gameinput;
+    XInputSlotProbe probe;
+    std::atomic<unsigned> successfulReads{0};
+    std::array<std::thread, 4> readers;
+    for (auto& reader : readers) {
+        reader = std::thread([&] {
+            XInputStateCompat state{};
+            for (unsigned i = 0; i < 2500; ++i) {
+                if (probe.Read(&MockXInputGetState, 1000 + i, state)) {
+                    successfulReads.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& reader : readers) reader.join();
+    EXPECT_EQ(g_xinputCalls.load(), 1u);
+    EXPECT_EQ(successfulReads.load(), 0u);
+
+    XInputStateCompat state{};
+    g_xinputResult.store(ERROR_SUCCESS);
+    EXPECT_TRUE(!probe.Read(&MockXInputGetState, 750'999, state));
+    EXPECT_EQ(g_xinputCalls.load(), 1u);
+    EXPECT_TRUE(probe.Read(&MockXInputGetState, 751'000, state));
+    EXPECT_EQ(state.Gamepad.wButtons, kXInputA);
+    EXPECT_TRUE(probe.Read(&MockXInputGetState, 759'000, state));
+    EXPECT_EQ(g_xinputCalls.load(), 3u);
+
+    g_xinputResult.store(ERROR_DEVICE_NOT_CONNECTED);
+    EXPECT_TRUE(!probe.Read(&MockXInputGetState, 767'000, state));
+    EXPECT_TRUE(!probe.Read(&MockXInputGetState, 775'000, state));
+    EXPECT_EQ(g_xinputCalls.load(), 4u);
+}
+
+void TestCurrentReadingCacheAndHoldTransition() {
+    using namespace pc_compat_gameinput;
+    GameInputProxy input(nullptr);
+    SetMenuPrewarmHoldHookForTest(&MockMenuHoldHook);
+    IGameInputReading* first = nullptr;
+    EXPECT_EQ(input.GetCurrentReading(GameInputKindGamepad, nullptr, &first), S_OK);
+    if (!first) return;
+    bool reused = false;
+    for (unsigned i = 0; i < 256 && !reused; ++i) {
+        IGameInputReading* repeated = nullptr;
+        EXPECT_EQ(input.GetCurrentReading(GameInputKindGamepad, nullptr, &repeated), S_OK);
+        reused = repeated == first;
+        first->Release();
+        first = repeated;
+        if (!first) return;
+    }
+    EXPECT_TRUE(reused);
+
+    g_mockMenuHoldActive.store(true, std::memory_order_release);
+    IGameInputReading* held = nullptr;
+    EXPECT_EQ(input.GetCurrentReading(GameInputKindGamepad, nullptr, &held), S_OK);
+    GameInputGamepadState state{};
+    EXPECT_TRUE(first->GetGamepadState(&state));
+    EXPECT_EQ(state.buttons, GameInputGamepadA);
+    if (held) {
+        EXPECT_TRUE(held != first);
+        EXPECT_TRUE(held->GetSequenceNumber(GameInputKindGamepad) > first->GetSequenceNumber(GameInputKindGamepad));
+        EXPECT_TRUE(held->GetGamepadState(&state));
+        EXPECT_EQ(state.buttons, GameInputGamepadNone);
+        held->Release();
+    }
+    first->Release();
+    g_mockMenuHoldActive.store(false, std::memory_order_release);
     SetMenuPrewarmHoldHookForTest(nullptr);
 }
 
@@ -416,7 +496,14 @@ int main() {
     TestLongUtf8ScriptFile(tempDir);
     TestLiveCommandParsing();
     TestLiveInputController(tempDir);
+    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_DISABLE", nullptr);
+    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY", L"1");
+    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_SCRIPT", L"0:A:60000");
+    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_SCRIPT_FILE", nullptr);
+    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_LIVE_FILE", nullptr);
     TestMenuPrewarmHoldGateAndScriptClock();
+    TestXInputDisconnectBackoff();
+    TestCurrentReadingCacheAndHoldTransition();
 
     if (g_failures == 0) {
         std::printf("[PASS] gameinput_test: all assertions passed.\n");

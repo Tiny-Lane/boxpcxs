@@ -808,15 +808,37 @@ void NormalizeStickWithDeadzone(SHORT rawX, SHORT rawY, float deadzone, float& o
     outY = std::clamp(ny * k, -1.0f, 1.0f);
 }
 
-bool SampleXInput(GameInputGamepadState& out) noexcept {
+class XInputSlotProbe {
+public:
+    bool Read(PFN_XInputGetState getState, uint64_t nowUs, XInputStateCompat& state) noexcept {
+        if (nowUs < retryUs_.load(std::memory_order_relaxed)) return false;
+        // Several GameInput proxies may share slot zero. Probe it once per
+        // disconnected interval even when their first samples race.
+        std::lock_guard lock(mutex_);
+        if (nowUs < retryUs_.load(std::memory_order_relaxed)) return false;
+        const DWORD result = getState(0, &state);
+        if (result == ERROR_DEVICE_NOT_CONNECTED) {
+            constexpr uint64_t kDisconnectRetryUs = 750'000;
+            retryUs_.store(nowUs + kDisconnectRetryUs, std::memory_order_relaxed);
+        }
+        return result == ERROR_SUCCESS;
+    }
+
+private:
+    std::mutex mutex_;
+    std::atomic<uint64_t> retryUs_{0};
+};
+
+bool SampleXInput(GameInputGamepadState& out, uint64_t nowUs) noexcept {
     out = {};
     const auto& cfg = GetVirtualConfig();
     if (!cfg.xinputEnabled) return false;
     PFN_XInputGetState fn = EnsureXInputLoaded();
     if (!fn) return false;
 
+    static XInputSlotProbe slot;
     XInputStateCompat xs{};
-    if (fn(0, &xs) != ERROR_SUCCESS) {
+    if (!slot.Read(fn, nowUs, xs)) {
         return false;
     }
 
@@ -918,6 +940,7 @@ GameInputGamepadState SampleVirtualState(
     MouseLookTracker& mouseTracker,
     ScriptHoldClock& holdClock,
     uint64_t nowUs,
+    bool menuPrewarmHeld,
     bool& outXinputConnected,
     GameInputGamepadState& outScriptState,
     GameInputGamepadState& outLiveState,
@@ -926,7 +949,6 @@ GameInputGamepadState SampleVirtualState(
     GameInputGamepadState scriptSt{};
     auto& cfg = GetVirtualConfig();
     const ULONGLONG now = GetTickCount64();
-    const bool menuPrewarmHeld = IsMenuPrewarmHoldingInput();
     const ULONGLONG elapsed = holdClock.AdvanceAndComputeElapsed(now, cfg.startTick, menuPrewarmHeld);
     outElapsedMs = elapsed;
     if (menuPrewarmHeld) {
@@ -964,7 +986,7 @@ GameInputGamepadState SampleVirtualState(
     outLiveSeq = liveSeq;
 
     GameInputGamepadState xinputSt{};
-    outXinputConnected = SampleXInput(xinputSt);
+    outXinputConnected = SampleXInput(xinputSt, nowUs);
 
     GameInputGamepadState kbSt{};
     bool mouseUpdated = false;
@@ -1264,6 +1286,7 @@ public:
     }
     ~GameInputProxy() {
         if (liveController_) liveController_->Stop();
+        if (currentReading_) currentReading_->Release();
         if (virtualDev_) virtualDev_->Release();
         if (real_) real_->Release();
         g_liveComObjects.fetch_sub(1);
@@ -1295,31 +1318,30 @@ public:
     HRESULT STDMETHODCALLTYPE GetCurrentReading(GameInputKind kind, IGameInputDevice* dev, IGameInputReading** reading) override {
         if (!reading) return E_POINTER;
         *reading = nullptr;
-        const bool menuHeld = IsMenuPrewarmHoldingInput();
-        if (virtualDev_ && dev == virtualDev_) {
-            if ((kind & GameInputKindGamepad) == 0) return GAMEINPUT_E_READING_NOT_FOUND;
-            return MakeReading(SampleAndAdvance(), reading);
-        }
-        const bool allowVirtual = virtualDev_ && !dev && (kind & GameInputKindGamepad) != 0;
-        if (menuHeld) {
-            if (allowVirtual) {
-                return MakeReading(SampleAndAdvance(), reading);
-            }
-            return GAMEINPUT_E_READING_NOT_FOUND;
-        }
+        const bool virtualDeviceRequested = virtualDev_ && dev == virtualDev_;
+        const bool allowVirtual = virtualDev_ && (!dev || virtualDeviceRequested) &&
+            (kind & GameInputKindGamepad) != 0;
+        auto* native = NativeInput();
         Snapshot snap{};
         if (allowVirtual) {
-            snap = SampleAndAdvance();
-            const bool active = IsStateActive(snap.state);
-            const bool wasActive = wasVirtualActive_.exchange(active, std::memory_order_relaxed);
-            if (active || snap.xinputConnected || wasActive) {
-                return MakeReading(snap, reading);
+            std::lock_guard lock(sampleMutex_);
+            const bool menuHeld = IsMenuPrewarmHoldingInput();
+            const auto& current = SampleAndAdvanceLocked(menuHeld);
+            if (virtualDeviceRequested || menuHeld) return MakeReadingLocked(current, reading);
+            const bool active = IsStateActive(current.state);
+            const bool wasActive = wasVirtualActive_;
+            wasVirtualActive_ = active;
+            if (active || current.xinputConnected || wasActive || !native) {
+                return MakeReadingLocked(current, reading);
             }
+            snap = current;
+        } else if (virtualDeviceRequested || IsMenuPrewarmHoldingInput()) {
+            return GAMEINPUT_E_READING_NOT_FOUND;
         }
-        auto* native = NativeInput();
         const HRESULT hr = native ? native->GetCurrentReading(kind, dev, reading) : GAMEINPUT_E_READING_NOT_FOUND;
         if (allowVirtual && IsReadingUnavailable(hr)) {
-            return MakeReading(snap, reading);
+            std::lock_guard lock(sampleMutex_);
+            return MakeReadingLocked(snap, reading);
         }
         return hr;
     }
@@ -1334,20 +1356,19 @@ public:
                 return GAMEINPUT_E_READING_NOT_FOUND;
             const uint64_t seq = refReading->GetSequenceNumber(GameInputKindGamepad);
             std::lock_guard<std::mutex> lock(sampleMutex_);
-            SampleAndAdvanceLocked();
+            SampleAndAdvanceLocked(IsMenuPrewarmHoldingInput());
             if (seq < HistoryAt(0).seq) return GAMEINPUT_E_REFERENCE_READING_TOO_OLD;
             if (seq >= HistoryAt(historyCount_ - 1).seq) return GAMEINPUT_E_READING_NOT_FOUND;
             const auto& next = HistoryAt(static_cast<size_t>(seq - HistoryAt(0).seq + 1));
-            wasVirtualActive_.store(IsStateActive(next.state), std::memory_order_relaxed);
-            return MakeReading(next, reading);
-        }
-        if (IsMenuPrewarmHoldingInput()) {
-            return GAMEINPUT_E_READING_NOT_FOUND;
+            wasVirtualActive_ = IsStateActive(next.state);
+            return MakeReadingLocked(next, reading);
         }
         auto* native = NativeInput();
         if (!native) return GAMEINPUT_E_READING_NOT_FOUND;
-        if (!virtualDev_ || dev || !(kind & GameInputKindGamepad))
+        if (!virtualDev_ || dev || !(kind & GameInputKindGamepad)) {
+            if (IsMenuPrewarmHoldingInput()) return GAMEINPUT_E_READING_NOT_FOUND;
             return native->GetNextReading(refReading, kind, dev, reading);
+        }
 
         // A native reference cannot be used to fabricate a virtual successor.
         // Compare timestamps with the real stream and return the earlier candidate.
@@ -1355,7 +1376,8 @@ public:
         const uint64_t ts = refReading->GetTimestamp();
         {
             std::lock_guard<std::mutex> lock(sampleMutex_);
-            SampleAndAdvanceLocked();
+            if (IsMenuPrewarmHoldingInput()) return GAMEINPUT_E_READING_NOT_FOUND;
+            SampleAndAdvanceLocked(false);
             for (size_t i = 0; i < historyCount_; ++i) {
                 const auto& entry = HistoryAt(i);
                 if (entry.ts > ts && (entry.xinputConnected || IsStateActive(entry.state) ||
@@ -1369,7 +1391,8 @@ public:
         if (!candidate.seq || (FAILED(hr) && !IsReadingUnavailable(hr))) return hr;
         if (SUCCEEDED(hr) && *reading && (*reading)->GetTimestamp() <= candidate.ts) return hr;
         if (*reading) { (*reading)->Release(); *reading = nullptr; }
-        return MakeReading(candidate, reading);
+        std::lock_guard lock(sampleMutex_);
+        return MakeReadingLocked(candidate, reading);
     }
 
     HRESULT STDMETHODCALLTYPE GetPreviousReading(IGameInputReading* refReading, GameInputKind kind, IGameInputDevice* dev, IGameInputReading** reading) override {
@@ -1387,7 +1410,7 @@ public:
             if (seq < oldest) return GAMEINPUT_E_REFERENCE_READING_TOO_OLD;
             if (seq == oldest || seq > HistoryAt(historyCount_ - 1).seq)
                 return GAMEINPUT_E_READING_NOT_FOUND;
-            return MakeReading(HistoryAt(static_cast<size_t>(seq - oldest - 1)), reading);
+            return MakeReadingLocked(HistoryAt(static_cast<size_t>(seq - oldest - 1)), reading);
         }
         auto* native = NativeInput();
         return native ? native->GetPreviousReading(refReading, kind, dev, reading) : GAMEINPUT_E_READING_NOT_FOUND;
@@ -1400,7 +1423,7 @@ public:
             std::lock_guard<std::mutex> lock(sampleMutex_);
             for (size_t i = 0; i < historyCount_; ++i) {
                 const auto& entry = HistoryAt(i);
-                if (entry.ts == ts) return MakeReading(entry, reading);
+                if (entry.ts == ts) return MakeReadingLocked(entry, reading);
                 if (entry.ts > ts) break;
             }
             return GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
@@ -1608,24 +1631,42 @@ private:
             ++historyCount_;
         }
     }
-    HRESULT MakeReading(const Snapshot& snap, IGameInputReading** reading) noexcept {
-        *reading = new (std::nothrow) VirtualGamepadReading(virtualDev_, snap.seq, snap.ts, snap.state);
-        return *reading ? S_OK : E_OUTOFMEMORY;
+    HRESULT MakeReadingLocked(const Snapshot& snap, IGameInputReading** reading) noexcept {
+        if (currentReading_ && currentReading_->GetSequenceNumber(GameInputKindGamepad) == snap.seq) {
+            currentReading_->AddRef();
+            *reading = currentReading_;
+            return S_OK;
+        }
+        auto* result = new (std::nothrow) VirtualGamepadReading(virtualDev_, snap.seq, snap.ts, snap.state);
+        if (!result) return E_OUTOFMEMORY;
+        if (snap.seq == HistoryAt(historyCount_ - 1).seq) {
+            // Keep only the newest immutable reading. A retained COM reference
+            // remains valid after the next sample replaces this cache entry.
+            if (currentReading_) currentReading_->Release();
+            result->AddRef();
+            currentReading_ = result;
+        }
+        *reading = result;
+        return S_OK;
     }
     static bool IsReadingUnavailable(HRESULT hr) noexcept {
         return hr == GAMEINPUT_E_READING_NOT_FOUND || hr == GAMEINPUT_E_DEVICE_NOT_FOUND;
     }
 
-    uint64_t NextTimestamp() noexcept {
-        uint64_t now = real_ ? real_->GetCurrentTimestamp() : 0;
-        if (now == 0) {
-            LARGE_INTEGER qpc{}, freq{};
-            QueryPerformanceCounter(&qpc);
+    static uint64_t SteadyMicroseconds() noexcept {
+        static const double microsecondsPerTick = [] {
+            LARGE_INTEGER freq{};
             QueryPerformanceFrequency(&freq);
-            if (freq.QuadPart > 0) {
-                now = static_cast<uint64_t>((static_cast<double>(qpc.QuadPart) * 1000000.0) / static_cast<double>(freq.QuadPart));
-            }
-        }
+            return 1000000.0 / static_cast<double>(freq.QuadPart);
+        }();
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        return static_cast<uint64_t>(static_cast<double>(qpc.QuadPart) * microsecondsPerTick);
+    }
+
+    uint64_t NextTimestamp() noexcept {
+        const uint64_t realTimestamp = real_ ? real_->GetCurrentTimestamp() : 0;
+        const uint64_t now = realTimestamp ? realTimestamp : SteadyMicroseconds();
         uint64_t prev = lastTs_.load(std::memory_order_relaxed);
         while (true) {
             const uint64_t next = (now > prev) ? now : (prev + 1ull);
@@ -1635,15 +1676,21 @@ private:
         }
     }
 
-    Snapshot SampleAndAdvanceLocked() noexcept {
-        const uint64_t nowTs = NextTimestamp();
+    const Snapshot& SampleAndAdvanceLocked(bool menuHeld) noexcept {
+        constexpr uint64_t kRefreshIntervalUs = 8000; // ~125 Hz baseline refresh
+        const uint64_t sampleUs = SteadyMicroseconds();
+        const bool refreshDue = !historyCount_ || sampleUs - lastSampleUs_ >= kRefreshIntervalUs;
+        if (!refreshDue && menuHeld == holdClock_.wasHeld) return HistoryAt(historyCount_ - 1);
+        // Prewarm hold/release takes effect immediately, even within a poll
+        // window, so the title cannot see an old held button during startup.
+        lastSampleUs_ = sampleUs;
         bool xinputConnected = false;
         GameInputGamepadState scriptSt{};
         GameInputGamepadState liveSt{};
         uint64_t liveSeq = 0;
         ULONGLONG elapsedMs = 0;
         const GameInputGamepadState st = SampleVirtualState(
-            mouseTracker_, holdClock_, nowTs, xinputConnected, scriptSt, liveSt, liveSeq, elapsedMs);
+            mouseTracker_, holdClock_, sampleUs, menuHeld, xinputConnected, scriptSt, liveSt, liveSeq, elapsedMs);
         auto traceState = [&](const char* kind, const GameInputGamepadState& cur,
                               const GameInputGamepadState& prev, bool hasSeq, uint64_t seq) noexcept {
             if (IsStateActive(cur)) {
@@ -1679,18 +1726,11 @@ private:
             lastLiveState_ = liveSt;
             lastLiveSeq_ = liveSeq;
         }
-        constexpr uint64_t kRefreshIntervalUs = 8000ull; // ~125 Hz baseline refresh
         const Snapshot last = historyCount_ ? HistoryAt(historyCount_ - 1) : Snapshot{};
-        if (!last.seq || !AreStatesEqual(st, last.state) || xinputConnected != last.xinputConnected ||
-            (nowTs >= last.ts && (nowTs - last.ts) >= kRefreshIntervalUs)) {
-            PushSnapshot(Snapshot{st, last.seq + 1, nowTs, xinputConnected});
+        if (refreshDue || !AreStatesEqual(st, last.state) || xinputConnected != last.xinputConnected) {
+            PushSnapshot(Snapshot{st, last.seq + 1, NextTimestamp(), xinputConnected});
         }
         return HistoryAt(historyCount_ - 1);
-    }
-
-    Snapshot SampleAndAdvance() noexcept {
-        std::lock_guard<std::mutex> lock(sampleMutex_);
-        return SampleAndAdvanceLocked();
     }
 
     bool IsVirtualReading(IGameInputReading* r) const noexcept {
@@ -1712,8 +1752,10 @@ private:
     std::vector<DeviceCallbackRegistration> deviceCallbacks_;
     GameInputCallbackToken nextDeviceCallbackToken_ = 1;
     std::atomic<uint64_t> lastTs_{0};
-    std::atomic<bool> wasVirtualActive_{false};
     std::mutex sampleMutex_;
+    bool wasVirtualActive_ = false;
+    uint64_t lastSampleUs_ = 0;
+    VirtualGamepadReading* currentReading_ = nullptr;
     MouseLookTracker mouseTracker_{};
     ScriptHoldClock holdClock_{};
     // Fixed storage: bounded memory, no allocation or shifting on sampling.
