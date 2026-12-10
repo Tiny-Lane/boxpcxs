@@ -887,6 +887,136 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         }
     }
 
+    // Subtest 8: anchored SummaryDedup cross-epoch return (A02 second phase).
+    // The dedup entry was written at the capture epoch, so the plan proof
+    // also proves the deferred refs recorded at write time; without the
+    // anchor only normal dispatch may reuse the proven plan.
+    {
+        ScopedVirtualMem memU8[3];
+        ComPtr<ID3D12Resource> bufU8[3];
+        for (auto& m : memU8) {
+            if (!m.Allocate(kBufBytes)) {
+                return CaseResult::Fail("VirtualAlloc failed for Subtest 8 buffers");
+            }
+        }
+        for (auto& b : bufU8) {
+            if (FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device, kBufBytes, false, b))) {
+                return CaseResult::Fail("CreateDefaultBuffer failed for Subtest 8 buffers");
+            }
+        }
+        int listKeyStorage8 = 8;
+        const void* const listKey8 = &listKeyStorage8;
+        struct Subtest8Cleanup {
+            const void* lk;
+            ID3D12Resource* r[3];
+            ~Subtest8Cleanup() noexcept
+            {
+                ForgetUmaListRefs(lk);
+                for (ID3D12Resource* p : r) {
+                    ForgetUmaRefreshedBuffer(p);
+                    pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(p);
+                }
+            }
+        } s8Clean{listKey8, {bufU8[0].Get(), bufU8[1].Get(), bufU8[2].Get()}};
+
+        UmaBufferRefreshContext ctx8 = ctx1;
+        ctx8.listKey = listKey8;
+        ctx8.listIdentity = 8108ull;
+        ctx8.listGeneration = 1ull;
+        ctx8.listRecordingGeneration = 1ull;
+
+        auto makeSumB = [&](UINT64 epoch) {
+            TableResourceAccessSummary s{};
+            s.summaryId = NextTableResourceAccessSummaryId();
+            s.mirrorTopologyVersion = mirrorVer.topology;
+            s.mirrorRecordsVersion = mirrorVer.records;
+            s.mirrorHistoryVersion = mirrorVer.history;
+            s.registryBufferMutationEpoch = epoch;
+            s.coveredSlotCount = 4u;
+            s.bufferReadCount = 1u;
+            BufferAccessEntry e{};
+            e.nativeBuffer = bufB.Get();
+            e.bindingToken = regB.Token();
+            e.titleBaseAddr = memB.Address();
+            e.backingBytes = kBufBytes;
+            e.byteOffset = 0ull;
+            e.byteLength = 4096ull;
+            e.relativeSlot = 0u;
+            e.flags = static_cast<uint16_t>(
+                ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
+                ResourceAccessFlagBits(ResourceAccessFlags::ResolvedBacking));
+            s.bufferEntries = {e};
+            return s;
+        };
+        auto bumpEpoch = [&](int idx) {
+            return registry->Register(memU8[idx].Address(), kBufBytes, bufU8[idx].Get()).Valid();
+        };
+
+        // 8a: anchored dedup return after an unrelated epoch bump.
+        TableResourceAccessSummary sum8 = makeSumB(registry->BufferMutationEpoch());
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sum8, 4u) || !bumpEpoch(0)) {
+            return CaseResult::Fail("Subtest 8a warm bind or unrelated registration failed");
+        }
+        {
+            const auto b = SnapshotUmaBufferRefreshStats();
+            if (!TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sum8, 4u)) {
+                return CaseResult::Fail("Subtest 8a anchored dedup bind failed");
+            }
+            const auto a = SnapshotUmaBufferRefreshStats();
+            if (a.summaryDedupLocalProofHits <= b.summaryDedupLocalProofHits ||
+                a.summaryDedupHits <= b.summaryDedupHits ||
+                a.summaryFirstBinds != b.summaryFirstBinds) {
+                return CaseResult::Fail("Subtest 8a did not take the anchored dedup return");
+            }
+            SubmissionUmaPlan plan8{};
+            const UmaSubmittedListKey keys8[] = {{listKey8, 8108ull, 1ull}};
+            BuildSubmissionUmaPlan(device, keys8, false, plan8);
+            bool foundRange = false;
+            for (const auto& e : plan8.entries) {
+                if (e.nativeBuffer == bufB.Get() && e.begin == 0ull && e.end == 4096ull) foundRange = true;
+            }
+            if (!foundRange) {
+                return CaseResult::Fail("Subtest 8a deferred refs missing after anchored dedup return");
+            }
+        }
+
+        // 8b: capture epoch older than the dedup write epoch -> anchor absent,
+        // the proven plan still dispatches normally.
+        {
+            TableResourceAccessSummary sumQ = makeSumB(registry->BufferMutationEpoch());
+            if (!bumpEpoch(1) ||
+                !TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sumQ, 4u) ||
+                !bumpEpoch(2)) {
+                return CaseResult::Fail("Subtest 8b warm bind or unrelated registration failed");
+            }
+            const auto b = SnapshotUmaBufferRefreshStats();
+            if (!TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sumQ, 4u)) {
+                return CaseResult::Fail("Subtest 8b unanchored dedup bind failed");
+            }
+            const auto a = SnapshotUmaBufferRefreshStats();
+            if (a.summaryDedupLocalProofDisqualified <= b.summaryDedupLocalProofDisqualified ||
+                a.summaryDedupLocalProofHits != b.summaryDedupLocalProofHits ||
+                a.summaryFirstBinds <= b.summaryFirstBinds) {
+                return CaseResult::Fail("Subtest 8b did not disqualify the missing anchor and dispatch");
+            }
+        }
+
+        // 8d: listGeneration change (external CPU write) still wins over dedup.
+        {
+            UmaBufferRefreshContext ctxExt = ctx8;
+            ctxExt.listGeneration = 2ull;
+            const auto b = SnapshotUmaBufferRefreshStats();
+            if (!TryRefreshTableUmaBuffersFromSummary(ctxExt, &bridge, &sum8, 4u)) {
+                return CaseResult::Fail("Subtest 8d external-write bind failed");
+            }
+            const auto a = SnapshotUmaBufferRefreshStats();
+            if (a.attrDedupInvalidExternalWrite <= b.attrDedupInvalidExternalWrite ||
+                a.summaryDedupLocalProofHits != b.summaryDedupLocalProofHits) {
+                return CaseResult::Fail("Subtest 8d external write did not bypass the dedup proof");
+            }
+        }
+    }
+
     const auto stOracleEnd = SnapshotUmaBufferRefreshStats();
     const UINT64 fbTotalDelta = stOracleEnd.summaryFallbacks - stOracleBegin.summaryFallbacks;
     const UINT64 fbBucketSumDelta =

@@ -124,6 +124,8 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> summaryPlanLocalProofHits{0ull};
     std::atomic<UINT64> summaryPlanLocalProofDisqualified{0ull};
     std::atomic<UINT64> summaryPlanLocalProofFailures{0ull};
+    std::atomic<UINT64> summaryDedupLocalProofHits{0ull};
+    std::atomic<UINT64> summaryDedupLocalProofDisqualified{0ull};
     std::atomic<UINT64> tablePlanHits{0ull};
     std::atomic<UINT64> tablePlanMisses{0ull};
     std::atomic<UINT64> rootVaCacheHits{0ull};

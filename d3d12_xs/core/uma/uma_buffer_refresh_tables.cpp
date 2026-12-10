@@ -772,6 +772,26 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
         if (localProofHit) {
             g_stats.summaryPlanLocalProofHits.fetch_add(1ull, std::memory_order_relaxed);
         }
+        // Anchored dedup return: the stale dedup entry was written at the
+        // capture epoch, so its recorded deferred refs are exactly the
+        // capture-derived spans the local proof just revalidated. Without
+        // the anchor, a superseded-then-restored registration could leave
+        // the bucket holding refs the proof cannot see.
+        if (localProofHit && hadStaleDedup) {
+            const bool anchored = summary->registryBufferMutationEpoch != 0ull &&
+                prevDedupEpoch == summary->registryBufferMutationEpoch;
+            if (!anchored) {
+                g_stats.summaryDedupLocalProofDisqualified.fetch_add(1ull, std::memory_order_relaxed);
+            } else if (isMirrorStillCurrent() &&
+                       ctx.resourceRegistry->BufferMutationEpoch() == curRegEpoch &&
+                       g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEpoch &&
+                       g_resetEpoch.load(std::memory_order_acquire) == curResetEpoch) {
+                g_stats.summaryDedupHits.fetch_add(1ull, std::memory_order_relaxed);
+                g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
+                g_stats.summaryDedupLocalProofHits.fetch_add(1ull, std::memory_order_relaxed);
+                return true;
+            }
+        }
         if (hadStaleDedup) {
             bool hasBaseline = false;
             const bool matchesCapture = DoesSummaryCaptureMatchSpans(

@@ -4128,6 +4128,8 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.summaryPlanLocalProofHits = g_stats.summaryPlanLocalProofHits.load(std::memory_order_relaxed);
     s.summaryPlanLocalProofDisqualified = g_stats.summaryPlanLocalProofDisqualified.load(std::memory_order_relaxed);
     s.summaryPlanLocalProofFailures = g_stats.summaryPlanLocalProofFailures.load(std::memory_order_relaxed);
+    s.summaryDedupLocalProofHits = g_stats.summaryDedupLocalProofHits.load(std::memory_order_relaxed);
+    s.summaryDedupLocalProofDisqualified = g_stats.summaryDedupLocalProofDisqualified.load(std::memory_order_relaxed);
     s.tablePlanHits = g_stats.tablePlanHits.load(std::memory_order_relaxed);
     s.tablePlanMisses = g_stats.tablePlanMisses.load(std::memory_order_relaxed);
     s.rootVaCacheHits = g_stats.rootVaCacheHits.load(std::memory_order_relaxed);
@@ -4164,7 +4166,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
         "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu sFail=%llu "
         "fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu ctx=%llu bind=%llu exp=%llu fgt=%llu]) "
-        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu) planProof(hit=%llu disq=%llu fail=%llu) listCache(miss=%llu ins=%llu evict=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu)",
+        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu) planProof(hit=%llu disq=%llu fail=%llu) dedupProof(hit=%llu disq=%llu) listCache(miss=%llu ins=%llu evict=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -4230,6 +4232,8 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.summaryPlanLocalProofHits),
         static_cast<unsigned long long>(s.summaryPlanLocalProofDisqualified),
         static_cast<unsigned long long>(s.summaryPlanLocalProofFailures),
+        static_cast<unsigned long long>(s.summaryDedupLocalProofHits),
+        static_cast<unsigned long long>(s.summaryDedupLocalProofDisqualified),
         static_cast<unsigned long long>(s.listCacheMisses),
         static_cast<unsigned long long>(s.listCacheInserts),
         static_cast<unsigned long long>(s.listSlotEvictions),
