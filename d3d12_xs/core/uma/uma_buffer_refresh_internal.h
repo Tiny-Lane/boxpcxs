@@ -12,6 +12,7 @@
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../../scarlett_descriptor_bridge.h"
 #include "../../scarlett_gpu_written_tracker.h"
+#include "../../../xmem/xmem_region_metadata.h"
 
 #include <algorithm>
 #include <array>
@@ -176,14 +177,7 @@ struct RoBlockState {
     uint8_t faultBackoff = 0u;
 };
 
-struct XmemSectionRangeEpochToken {
-    UINT32 sectionSlotId = 0u;
-    UINT32 firstChunk = 0u;
-    UINT32 chunkCount = 0u;
-    UINT32 reserved = 0u;
-    UINT64 expectedEpochSum = 0ull;
-    UINT64 mappingGen = 0ull;
-};
+using XmemSectionRangeEpochToken = XMemCompatSectionRangeEpoch;
 
 struct XmemMultiSectionRangeEpochToken {
     static constexpr UINT32 kMaxSpans = 4u;

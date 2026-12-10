@@ -217,7 +217,7 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
         // The caller made an empty view, not a default view. Never materialize, project or retain its backing.
         const auto empty = MakeNullRawBufferSrvDesc(input.Shader4ComponentMapping);
         return Write<&ID3D12Device::CreateShaderResourceView>(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, nullptr, &empty);
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, {}, nullptr, &empty);
     }
     ScarlettResource* sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
     ScarlettResource::NativeBufferBinding nativeBinding;
@@ -226,7 +226,7 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
         if (sr) nativeBinding = sr->SnapshotNativeBufferBinding();
         if (!nativeBinding.origin) {
             return Write<&ID3D12Device::CreateShaderResourceView>(
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, {},
                 nativeBinding.native ? nativeBinding.native.Get() : resource, desc);
         }
     }
@@ -310,7 +310,8 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
             *device_.Get(), resource, reconciled.Format, packedHdrTwin, usedDirectCast) ? packedHdrTwin.Get() : nullptr;
     }
     return Write<&ID3D12Device::CreateShaderResourceView>(
-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, desc);
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest,
+        {TextureViewTitleAddress(sr)}, resource, desc);
 }
 
 HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* resource, ID3D12Resource* counter,
@@ -323,7 +324,7 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
         (!resource || resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
         const auto empty = MakeNullRawBufferUavDesc();
         return Write<&ID3D12Device::CreateUnorderedAccessView>(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, nullptr, nullptr, &empty);
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, {}, nullptr, nullptr, &empty);
     }
     if (!resource && (!desc || counter)) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
@@ -371,7 +372,7 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
     }
     if (!resource) {
         return Write<&ID3D12Device::CreateUnorderedAccessView>(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, counter, desc);
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, {}, resource, counter, desc);
     }
 
     const bool needsShadow = NeedsUavShadow(resDesc, desc, uavDiag);
@@ -381,7 +382,8 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* effectiveDesc =
             ClampUavDescToResource(resDesc, desc, clampedDesc);
         return Write<&ID3D12Device::CreateUnorderedAccessView>(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, counter, effectiveDesc);
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest,
+            {TextureViewTitleAddress(sr)}, resource, counter, effectiveDesc);
     }
 
     ComPtr<ID3D12Resource> shadow;
@@ -399,6 +401,7 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
     }
     auto entry = BuildUavShadowEntry(std::move(shadow), resource, resDesc,
         hasRawSnapshot ? &rawSnapshot : desc, shadowDesc);
+    entry.projection.titleVa = TextureViewTitleAddress(sr);
     return WriteUavWithShadow(dest, std::move(entry), counter, shadowDesc, stride);
 }
 
@@ -491,7 +494,7 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
         sr->PlannedNativeDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         const auto empty = MakeNullRawBufferSrvDesc(rawCopy.Shader4ComponentMapping);
         return Write<&ID3D12Device::CreateShaderResourceView>(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, nullptr, &empty);
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, {}, nullptr, &empty);
     }
     if (desc && !hasRawDesc) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
@@ -616,7 +619,7 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
         sr->PlannedNativeDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         const auto empty = MakeNullRawBufferUavDesc();
         return Write<&ID3D12Device::CreateUnorderedAccessView>(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, nullptr, nullptr, &empty);
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, {}, nullptr, nullptr, &empty);
     }
     if (desc && !hasRawDesc) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);

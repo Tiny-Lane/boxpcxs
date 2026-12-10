@@ -453,10 +453,8 @@ uint64_t ScarlettDescriptorBridge::HashMirrorViewKey(const MirrorViewKey& key) n
         (static_cast<uint64_t>(key.descLen) << 16u) | (uint64_t{key.eagerEncodedStride} << 32u));
     mix(static_cast<uint64_t>(key.primaryPtr));
     mix(static_cast<uint64_t>(key.counterPtr));
-    if (key.projection.token) {
-        mix(key.projection.token);
-        mix(key.projection.titleVa);
-    }
+    if (key.projection.token) mix(key.projection.token);
+    if (key.projection.titleVa) mix(key.projection.titleVa);
     if (key.projection.counterToken) mix(key.projection.counterToken);
     if (key.shadowCopyBytes) {
         mix(key.shadowSrcOffset);
@@ -2112,7 +2110,8 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
                           UINT64 umaFallbackBufTitleVa,
                           UINT64 initialTitleVa,
                           UINT64 projectionToken,
-                          const UmaBackingSpan& umaBacking) const noexcept
+                          const UmaBackingSpan& umaBacking,
+                          UINT64 textureTitleAddr) const noexcept
 {
     static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) <= 64u);
     outToken = {};
@@ -2146,7 +2145,7 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
     // A structured view can normalize to the same desktop RAW descriptor as
     // an explicit RAW view. Their shader-visible strides still differ.
     key.eagerEncodedStride = encodedStride;
-    if (projectionToken) key.projection = {initialTitleVa, projectionToken};
+    key.projection = {projectionToken ? initialTitleVa : textureTitleAddr, projectionToken};
     key.umaBackingRange = {umaBacking.begin, umaBacking.end};
     key.sparsePiece = umaBacking.retired.get();
     D3D12_SHADER_RESOURCE_VIEW_DESC norm{};
@@ -2171,7 +2170,8 @@ bool ScarlettDescriptorBridge::InternUavMirrorToken(ID3D12Resource* resource, ID
                           bool referencedByPendingRaw,
                           UINT64 initialTitleVa,
                           UINT64 projectionToken, UINT64 counterProjectionToken,
-                          bool protectFromCapacityEviction) const noexcept
+                          bool protectFromCapacityEviction,
+                          UINT64 textureTitleAddr) const noexcept
 {
     static_assert(sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) <= 64u);
     outToken = {};
@@ -2179,7 +2179,7 @@ bool ScarlettDescriptorBridge::InternUavMirrorToken(ID3D12Resource* resource, ID
     if (!store) return false;
     MirrorViewKey key{kCpuMirrorKindUav, desc == nullptr, reinterpret_cast<uintptr_t>(resource), reinterpret_cast<uintptr_t>(counter)};
     key.eagerEncodedStride = encodedStride;
-    key.projection = {projectionToken ? initialTitleVa : 0ull, projectionToken, counterProjectionToken};
+    key.projection = {projectionToken ? initialTitleVa : textureTitleAddr, projectionToken, counterProjectionToken};
     D3D12_UNORDERED_ACCESS_VIEW_DESC norm{};
     PopulateMirrorViewKeyDesc(key, desc, norm, [](const auto& d) noexcept { return NormalizeUavDesc(d); });
     const auto res = store->Intern(
@@ -2960,6 +2960,23 @@ bool ScarlettDescriptorBridge::TryRevalidateCpuMirrorSrvResource(
         outViewDimension = record->srv.ViewDimension;
         outResource = binding.native;
         return true;
+    }
+    if (record->kind == kCpuMirrorKindDeferredUmaTex && record->deferredUmaTex) {
+        // Revalidate the existing backing without triggering a deferred allocation.
+        const auto evictionEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
+        const auto mappingEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        ComPtr<ID3D12Resource> resource;
+        if (TryInvokeDeferredTexMat(
+                deferredTexMatFn_, deferredTexMatLock_, deferredTexMatCtx_,
+                *record->deferredUmaTex, false, resource, desc) &&
+            resource.Get() == expectedRawRes && desc.ViewDimension != D3D12_SRV_DIMENSION_UNKNOWN &&
+            evictionEpoch == deferredTexEvictEpoch_.load(std::memory_order_acquire) &&
+            mappingEpoch == vaTopologyEpoch_.load(std::memory_order_acquire)) {
+            outViewDimension = desc.ViewDimension;
+            outResource = std::move(resource);
+            return true;
+        }
     }
     return false;
 }

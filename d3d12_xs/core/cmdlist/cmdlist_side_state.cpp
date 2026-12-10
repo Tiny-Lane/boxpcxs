@@ -221,19 +221,11 @@ struct FastXMemReadbackProbe {
     bool gpuOptimalFromReservation = false;
 };
 
-struct CmdXMemSectionEpochToken {
-    UINT32 sectionSlotId = 0u;
-    UINT32 firstChunk = 0u;
-    UINT32 chunkCount = 0u;
-    UINT32 reserved = 0u;
-    UINT64 expectedEpochSum = 0ull;
-    UINT64 mappingGen = 0ull;
-};
-static_assert(sizeof(CmdXMemSectionEpochToken) == 32u);
+using CmdXMemSectionEpochToken = XMemCompatSectionRangeEpoch;
 
 struct CmdXMemSectionEpochApi {
-    using PfnQuery = BOOL(WINAPI*)(UINT64, SIZE_T, CmdXMemSectionEpochToken*);
-    using PfnIsUnchanged = BOOL(WINAPI*)(const CmdXMemSectionEpochToken*);
+    using PfnQuery = decltype(&XMemCompatQuerySectionRangeEpoch);
+    using PfnIsUnchanged = decltype(&XMemCompatIsSectionRangeUnchanged);
     PfnQuery query = nullptr;
     PfnIsUnchanged isUnchanged = nullptr;
 };

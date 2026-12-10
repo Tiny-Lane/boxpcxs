@@ -2,6 +2,7 @@
 
 #include "scarlett_memory_domains.h"
 #include "scarlett_page_epochs.h"
+#include "../../common/pc_compat_hash.h"
 #include "../../xmem/xmem_region_metadata.h"
 
 #include <algorithm>
@@ -1006,21 +1007,14 @@ constexpr uint64_t RoEpoch(uint64_t meta) noexcept {
     return (meta >> kRoEpochShift) & kRoEpochMask;
 }
 
-uint64_t SplitMix64Ro(uint64_t x) noexcept {
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31u);
-}
-
 uint64_t MixXmemProofDigest(
     uint64_t physicalId,
     uint64_t sectionMapEpoch,
     uint32_t aliasCount,
     uint64_t aliasSetHash) noexcept {
-    uint64_t h = SplitMix64Ro(physicalId ^ 0xA0761D6478BD642Full);
-    h = SplitMix64Ro(h ^ sectionMapEpoch);
-    h = SplitMix64Ro(h ^ (aliasSetHash ^ (static_cast<uint64_t>(aliasCount) << 56u)));
+    uint64_t h = hash::SplitMix64(physicalId ^ 0xA0761D6478BD642Full);
+    h = hash::SplitMix64(h ^ sectionMapEpoch);
+    h = hash::SplitMix64(h ^ (aliasSetHash ^ (static_cast<uint64_t>(aliasCount) << 56u)));
     return (h != 0ull) ? h : 1ull;
 }
 
@@ -1179,11 +1173,11 @@ ScarlettReadOnlyPageGuard& ScarlettReadOnlyPageGuard::SharedInstance() noexcept 
 }
 
 size_t ScarlettReadOnlyPageGuard::SetIndexForPage(uint64_t pageAddr) noexcept {
-    return static_cast<size_t>(SplitMix64Ro(pageAddr >> 16u)) & (kSets - 1u);
+    return static_cast<size_t>(hash::SplitMix64(pageAddr >> 16u)) & (kSets - 1u);
 }
 
 size_t ScarlettReadOnlyPageGuard::ArmLockIndexForPage(uint64_t pageAddr) noexcept {
-    return static_cast<size_t>(SplitMix64Ro(pageAddr >> 16u)) & (kArmLockStripes - 1u);
+    return static_cast<size_t>(hash::SplitMix64(pageAddr >> 16u)) & (kArmLockStripes - 1u);
 }
 
 void ScarlettReadOnlyPageGuard::RecordFaultLogPage(uint64_t page64k) noexcept {

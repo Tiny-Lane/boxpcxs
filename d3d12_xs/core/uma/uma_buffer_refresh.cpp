@@ -4994,15 +4994,7 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
 
 namespace {
 
-struct UmaXMemPageIdentityAbi {
-    UINT64 cpuVa;
-    UINT64 physicalPfn;
-};
-
-using PfnUmaQueryMappedIdentityRange = BOOL(WINAPI*)(
-    UINT64 startTitleVa, SIZE_T totalBytes,
-    UmaXMemPageIdentityAbi* outPages, UINT32 maxPages,
-    UINT32* outPageCount, UINT64* outMappingGen);
+using PfnUmaQueryMappedIdentityRange = decltype(&XMemCompatQueryMappedIdentityRange);
 
 PfnUmaQueryMappedIdentityRange ResolveUmaQueryMappedIdentityRange() noexcept
 {
@@ -5140,7 +5132,7 @@ void BuildSubmissionUmaPlan(
     outPlan.mappingGen = QueryXMemMappingGenerationFast();
     if (buildReadbackWaitRanges && !outPlan.entries.empty()) {
         const auto queryIdentityRange = ResolveUmaQueryMappedIdentityRange();
-        std::array<UmaXMemPageIdentityAbi, 64u> pageIdentities{};
+        std::array<XMemCompatPageIdentityEntry, 64u> pageIdentities{};
         std::vector<pc_compat::ReadbackPublicationRange> physScratch;
         auto& outRanges = outPlan.readbackWaitRanges;
         try {

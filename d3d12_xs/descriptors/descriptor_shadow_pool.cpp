@@ -2637,10 +2637,12 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
         auto* shadowPtr = unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr;
         if constexpr (unordered) {
             hasMirrorToken = InternUavMirrorToken(resource, counter, desc, encodedStride, mirrorToken, shadowPtr,
-                false, projection.titleVa, projection.token, projection.counterToken);
+                false, projection.token ? projection.titleVa : 0ull, projection.token,
+                projection.counterToken, true, projection.token ? 0ull : projection.titleVa);
         } else {
             hasMirrorToken = InternSrvMirrorToken(resource, desc, encodedStride, mirrorToken, shadowPtr,
-                SrvMirrorTokenUsage::Title, 0ull, projection.titleVa, projection.token, umaBacking);
+                SrvMirrorTokenUsage::Title, 0ull, projection.token ? projection.titleVa : 0ull,
+                projection.token, umaBacking, projection.token ? 0ull : projection.titleVa);
         }
         if (hasMirrorToken) mirrorEvictEpoch = cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire);
         else zeroMirrorAlias = true;
@@ -2829,20 +2831,17 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     return writeHr;
 }
 
-HRESULT ScarlettDescriptorBridge::WriteTrackedView(const Span& span, ID3D12Resource* resource,
-    ID3D12Resource* counter, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc)
-{
-    return WriteTrackedViewImpl(span, resource, counter, desc, {}, 0u, {});
-}
-
-HRESULT ScarlettDescriptorBridge::WriteTrackedView(const Span& span, ID3D12Resource* resource,
-    ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc)
-{
-    return WriteTrackedViewImpl(span, resource, counter, desc, {}, 0u, {});
-}
+// The descriptor write dispatcher instantiates these calls in other translation units.
+template HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl<D3D12_SHADER_RESOURCE_VIEW_DESC>(
+    const Span&, ID3D12Resource*, ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*,
+    UavShadowEntry, UINT, BufferViewProjection, const UmaBackingSpan&);
+template HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl<D3D12_UNORDERED_ACCESS_VIEW_DESC>(
+    const Span&, ID3D12Resource*, ID3D12Resource*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*,
+    UavShadowEntry, UINT, BufferViewProjection, const UmaBackingSpan&);
 
 HRESULT ScarlettDescriptorBridge::WriteLooseSrv(D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* resource,
-    const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, UavShadowEntry shadow, UINT encodedStrideOverride) noexcept
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, UavShadowEntry shadow, UINT encodedStrideOverride,
+    UINT64 textureTitleAddr) noexcept
 {
     const UINT encodedStride = encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc);
     D3D12_SHADER_RESOURCE_VIEW_DESC rawConvertedDesc{};
@@ -2856,7 +2855,8 @@ HRESULT ScarlettDescriptorBridge::WriteLooseSrv(D3D12_CPU_DESCRIPTOR_HANDLE dest
         }
     } else {
         CpuMirrorToken token{};
-        if (!InternSrvMirrorToken(resource, desc, encodedStride, token, shadow.shadowResource ? &shadow : nullptr)) {
+        if (!InternSrvMirrorToken(resource, desc, encodedStride, token, shadow.shadowResource ? &shadow : nullptr,
+                                  SrvMirrorTokenUsage::Title, 0ull, 0ull, 0ull, {}, textureTitleAddr)) {
             return E_OUTOFMEMORY;
         }
         if (!descriptor_bridge_detail::SehCopyMemory(mirrorDest, &token, sizeof(token))) {
@@ -3535,7 +3535,8 @@ HRESULT ScarlettDescriptorBridge::WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE
         const UINT encodedStride = (encodedStrideOverride != 0u) ? encodedStrideOverride : ViewStride(desc);
         CpuMirrorToken mirrorTok{};
         if (!InternUavMirrorToken(
-                shadowEntry.shadowResource.Get(), counter, desc, encodedStride, mirrorTok, &shadowEntry)) {
+                shadowEntry.shadowResource.Get(), counter, desc, encodedStride, mirrorTok, &shadowEntry,
+                false, 0ull, 0ull, 0ull, true, shadowEntry.projection.titleVa)) {
             return E_OUTOFMEMORY;
         }
         if (!descriptor_bridge_detail::SehCopyMemory(
@@ -3619,7 +3620,8 @@ HRESULT ScarlettDescriptorBridge::PublishShadowUavSlotLocked(
     CpuMirrorToken mirrorTok{};
     const bool useMirror = cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_;
     const bool hasTok = useMirror && InternUavMirrorToken(
-        view->resource.Get(), counter, desc, encodedStride, mirrorTok, &shadow);
+        view->resource.Get(), counter, desc, encodedStride, mirrorTok, &shadow,
+        false, 0ull, 0ull, 0ull, true, shadow.projection.titleVa);
     try {
         // Keep RAW shadow backing separate from the ordinary UAV and its
         // counter. Complete all fallible metadata updates before visible copy.

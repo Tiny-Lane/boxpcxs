@@ -1636,13 +1636,15 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                     static_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(descBytes),
                     encodedStride, mirrorTok,
                     unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr,
-                    false, projection.titleVa, projection.token, projection.counterToken);
+                    false, projection.token ? projection.titleVa : 0ull, projection.token,
+                    projection.counterToken, true, projection.token ? 0ull : projection.titleVa);
             } else {
                 hasTok = InternSrvMirrorToken(
                     boundRes, static_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(descBytes),
                     encodedStride, mirrorTok,
                     unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr,
-                    SrvMirrorTokenUsage::Title, 0ull, projection.titleVa, projection.token);
+                    SrvMirrorTokenUsage::Title, 0ull, projection.token ? projection.titleVa : 0ull,
+                    projection.token, {}, projection.token ? 0ull : projection.titleVa);
             }
             if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
                 return false;
@@ -1739,7 +1741,8 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             const HRESULT projectionHr = PrepareProjectedSrv(binding, rawDesc, projectedView);
             if (FAILED(projectionHr)) continue;
             const bool projected = projectionHr == S_OK;
-            const auto projection = projectedView.Projection();
+            const auto projection = projected ? projectedView.Projection() :
+                BufferViewProjection{TextureViewTitleAddress(sr.Get())};
             D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
             ScarlettViewReconcileResult srvDiag{};
             const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = projected ? &projectedView.srvDesc :
@@ -1799,7 +1802,8 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
         const HRESULT projectionHr = PrepareProjectedUav(binding, counterBinding, rawDesc, projectedView);
         if (FAILED(projectionHr)) continue;
         const bool projected = projectionHr == S_OK;
-        const auto projection = projectedView.Projection();
+        const auto projection = projected ? projectedView.Projection() :
+            BufferViewProjection{TextureViewTitleAddress(sr.Get())};
         if (projected) counterNative = projectedView.counter.Get();
         const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
         const bool deferRawBufferAlignment =
@@ -1860,6 +1864,7 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
         UavShadowEntry shadowEntry = BuildUavShadowEntry(
             std::move(shadowResource), nativeRes, resDesc,
             cand.uav.hasRawDesc ? &cand.uav.rawDesc : effDesc, shadowUavDesc);
+        shadowEntry.projection = projection;
         std::shared_ptr<const NativeView> displacedView;
         std::lock_guard viewLock(heap.ViewStripe(cand.slot).mutex);
         std::unique_lock heapLock(heap.heapMutex_);
@@ -2347,6 +2352,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                     cachedNative, false,
                     rec->resolvedLazySrvUseDefault ? nullptr : &rec->resolvedLazySrvDesc, nullptr);
             }
+            if (outProjection) outProjection->titleVa = TextureViewTitleAddress(sr.Get());
             outRetainedRes = cachedNative;
             outEncodedStride =
                 reinterpretedHalf ? halfInfo.encodedStride : rec->resolvedLazySrvEncodedStride;
@@ -2465,6 +2471,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                         if (outTitleVa) {
                             *outTitleVa = 0ull;
                         }
+                        if (outProjection) {
+                            outProjection->titleVa = TextureViewTitleAddress(gpuAliasProxy.Get());
+                        }
                         outRetainedRes = nativeRes;
                         outEncodedStride =
                             reinterpretedHalf ? halfInfo.encodedStride : rec->resolvedRedirectEncodedStride;
@@ -2525,7 +2534,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             PrepareProjectedSrv(binding, lazySrvInputDesc, projectedView);
         if (FAILED(projectionHr)) return false;
         const bool projected = projectionHr == S_OK;
-        const BufferViewProjection projection = projected ? projectedView.Projection() : rec->projection;
+        const BufferViewProjection projection = projected ? projectedView.Projection() :
+            BufferViewProjection{TextureViewTitleAddress(redirectedAlias ? gpuAliasProxy.Get() : sr.Get())};
         D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
         ScarlettViewReconcileResult srvDiag{};
         const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = projected ? &projectedView.srvDesc :
@@ -2746,6 +2756,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                     cachedNative, true, nullptr,
                     rec->resolvedLazyUavUseDefault ? nullptr : &rec->resolvedLazyUavDesc);
             }
+            if (outProjection) outProjection->titleVa = TextureViewTitleAddress(sr.Get());
             outRetainedRes = cachedNative;
             outRetainedCounter = cachedCounter;
             outEncodedStride =
@@ -2767,7 +2778,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         const HRESULT projectionHr = PrepareProjectedUav(binding, counterBinding, rawDesc, projectedView);
         if (FAILED(projectionHr)) return false;
         const bool projected = projectionHr == S_OK;
-        const BufferViewProjection projection = projected ? projectedView.Projection() : rec->projection;
+        const BufferViewProjection projection = projected ? projectedView.Projection() :
+            BufferViewProjection{TextureViewTitleAddress(sr.Get())};
         if (projected) counterNative = projectedView.counter.Get();
         const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
         const bool deferRawBufferAlignment =
@@ -2894,6 +2906,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             *outShadowEntry = BuildUavShadowEntry(
                 shadowResource, nativeRes, resDesc,
                 rec->useDefaultDesc ? effDesc : &rec->uav, shadowUavDesc);
+            outShadowEntry->projection = projection;
         }
         if (writeRawTwin) {
             WriteRawTwinUavToHandles(
@@ -2907,6 +2920,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (outTitleVa) {
             *outTitleVa = lazyUavTitleVa;
         }
+        if (outProjection) *outProjection = projection;
         outRetainedRes = std::move(shadowResource);
         outRetainedCounter = effectiveCounter;
         outEncodedStride = encodedStride;
@@ -3009,6 +3023,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (outTitleVa) {
             *outTitleVa = defTitleAddr;
         }
+        if (outProjection) outProjection->titleVa = defTitleAddr;
         outRetainedRes = std::move(res);
         outEncodedStride = 0u;
         if (outOverflowMeta) {
@@ -3363,6 +3378,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 if (preMatDeferredOk && preMatDeferredRes) {
                     WriteDeferredSrvToSlotLocked(heap, slot, preMatDeferredRes.Get(), preMatDeferredSrv);
                     retainedRes = std::move(preMatDeferredRes);
+                    projection.titleVa = deferredTitleAddr;
                     encodedStride = 0u;
                     cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
                     materializedOk = true;

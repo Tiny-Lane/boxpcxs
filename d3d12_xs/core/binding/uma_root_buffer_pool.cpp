@@ -374,7 +374,7 @@ std::array<UINT, 3> ResolveTranslatedComputeThreadGroupDimensionsBySha256(
     if (const auto* entry = pack.FindIndexEntry(translated_shader_cache::Stage::Compute, sourceSha256)) {
         translated_shader_cache::TranslatedShaderRecord rec{};
         if (pack.LoadRecordFromEntry(*entry, rec)) {
-            dims = ParseComputeDxilPsv0ThreadGroupDimensions(rec.dxil);
+            dims = ParseComputeDxilPsv0ThreadGroupDimensions(rec.dxil.Bytes());
         }
     }
     try {

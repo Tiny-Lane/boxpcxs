@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 
 #include "../common/inline_flat_map.h"
+#include "../common/pc_compat_hash.h"
 #include "../common/srw_lock.h"
 #include "descriptors/descriptor_seh.h"
 #include "descriptors/dirty_slot_tracker.h"
@@ -47,6 +48,8 @@
 #include <vector>
 
 namespace pc_compat {
+
+using hash::SplitMix64;
 
 class ScarlettResourceAddressRegistry;
 struct DescriptorBridgeTestAccess;
@@ -336,11 +339,20 @@ private:
     };
 
     struct BufferViewProjection {
+        // A texture can carry its guest base for CPU access summaries with both tokens zero.
         UINT64 titleVa;
         UINT64 token;
         UINT64 counterToken;
         bool operator==(const BufferViewProjection&) const noexcept = default;
     };
+
+    static UINT64 TextureViewTitleAddress(const ScarlettResource* resource) noexcept
+    {
+        if (!resource) return 0ull;
+        const auto dimension = resource->ScarlettDesc().Dimension;
+        return dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN || dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            ? 0ull : resource->TitleAddress();
+    }
 
     struct MirrorViewRecord;
 
@@ -2967,7 +2979,7 @@ public:
         if (!desc) {
             return E_INVALIDARG;
         }
-        return Write<&ID3D12Device::CreateSampler>(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, dest, desc);
+        return Write<&ID3D12Device::CreateSampler>(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, dest, {}, desc);
     }
 
     // Scarlett device slot 0x1E8. The title's extended sampler layout requires
@@ -3105,14 +3117,6 @@ private:
 
     void CopyViewMetadata(const Span& dest, const Span& source) const;
 
-    HRESULT WriteTrackedView(const Span& span,
-                             ID3D12Resource* resource, ID3D12Resource* counter,
-                             const D3D12_SHADER_RESOURCE_VIEW_DESC* desc);
-
-    HRESULT WriteTrackedView(const Span& span,
-                             ID3D12Resource* resource, ID3D12Resource* counter,
-                             const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc);
-
     template<class Desc>
     HRESULT WriteTrackedViewImpl(const Span& span,
                                  ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc,
@@ -3121,7 +3125,8 @@ private:
 
     HRESULT WriteLooseSrv(D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* resource,
                           const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-                          UavShadowEntry shadow, UINT encodedStrideOverride) noexcept;
+                          UavShadowEntry shadow, UINT encodedStrideOverride,
+                          UINT64 textureTitleAddr = 0ull) noexcept;
 
     void MaterializeRange(Heap& heap, UINT index, UINT count) const;
 
@@ -3418,7 +3423,8 @@ private:
     UINT RefreshDirectTitleCbvsLocked(Heap& heap) const noexcept;
 
     template<auto Method, class... Args>
-    HRESULT Write(D3D12_DESCRIPTOR_HEAP_TYPE type, D3D12_CPU_DESCRIPTOR_HANDLE dest, Args... args)
+    HRESULT Write(D3D12_DESCRIPTOR_HEAP_TYPE type, D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                  BufferViewProjection projection, Args... args)
     {
         BridgeSharedLockGuard lock(*this);
         const Span span = FindCpu(type, dest.ptr, 1);
@@ -3430,7 +3436,7 @@ private:
                           sizeof...(Args) == 2u) {
                 auto writeLooseSrv = [&](ID3D12Resource* resource,
                                          const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) noexcept -> HRESULT {
-                    return WriteLooseSrv(dest, resource, desc, {}, 0u);
+                    return WriteLooseSrv(dest, resource, desc, {}, 0u, projection.titleVa);
                 };
                 return writeLooseSrv(args...);
             } else if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateUnorderedAccessView)> &&
@@ -3452,7 +3458,8 @@ private:
                         CpuMirrorToken mirrorTok{};
                         const UavShadowEntry* shadowPtr =
                             unalignedShadow.shadowResource ? &unalignedShadow : nullptr;
-                        if (!InternUavMirrorToken(resource, counter, desc, encodedStride, mirrorTok, shadowPtr)) {
+                        if (!InternUavMirrorToken(resource, counter, desc, encodedStride, mirrorTok, shadowPtr,
+                                                  false, 0ull, 0ull, 0ull, true, projection.titleVa)) {
                             return E_OUTOFMEMORY;
                         }
                         if (!descriptor_bridge_detail::SehCopyMemory(
@@ -3496,14 +3503,14 @@ private:
         if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateShaderResourceView)> &&
                       sizeof...(Args) == 2u) {
             auto writeSrv = [&](ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
-                return WriteTrackedView(span, resource, nullptr, desc);
+                return WriteTrackedViewImpl(span, resource, nullptr, desc, {}, 0u, projection);
             };
             return writeSrv(args...);
         } else if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateUnorderedAccessView)> &&
                              sizeof...(Args) == 3u) {
             auto writeUav = [&](ID3D12Resource* resource, ID3D12Resource* counter,
                                 const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) {
-                return WriteTrackedView(span, resource, counter, desc);
+                return WriteTrackedViewImpl(span, resource, counter, desc, {}, 0u, projection);
             };
             return writeUav(args...);
         }
@@ -3845,14 +3852,6 @@ private:
                    (descLen == 0u || std::memcmp(descBytes.data(), other.descBytes.data(), descLen) == 0);
         }
     };
-
-    static uint64_t SplitMix64(uint64_t x) noexcept
-    {
-        x += 0x9E3779B97F4A7C15ull;
-        x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ull;
-        x = (x ^ (x >> 27u)) * 0x94D049BB133111EBull;
-        return x ^ (x >> 31u);
-    }
 
     static uint64_t HashMirrorViewKey(const MirrorViewKey& key) noexcept;
 
@@ -4341,7 +4340,8 @@ private:
                               UINT64 umaFallbackBufTitleVa = 0ull,
                               UINT64 initialTitleVa = 0ull,
                               UINT64 projectionToken = 0ull,
-                              const UmaBackingSpan& umaBacking = {}) const noexcept;
+                              const UmaBackingSpan& umaBacking = {},
+                              UINT64 textureTitleAddr = 0ull) const noexcept;
 
     bool InternUavMirrorToken(ID3D12Resource* resource,
                               ID3D12Resource* counter,
@@ -4353,7 +4353,8 @@ private:
                               UINT64 initialTitleVa = 0ull,
                               UINT64 projectionToken = 0ull,
                               UINT64 counterProjectionToken = 0ull,
-                              bool protectFromCapacityEviction = true) const noexcept;
+                              bool protectFromCapacityEviction = true,
+                              UINT64 textureTitleAddr = 0ull) const noexcept;
 
     bool InternLazySrvMirrorToken(const std::shared_ptr<ScarlettResourceLazyHandle>& lazyHandle,
                                   const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc,

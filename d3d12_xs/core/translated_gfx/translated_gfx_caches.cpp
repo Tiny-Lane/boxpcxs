@@ -1920,16 +1920,14 @@ bool IsTextureSummaryLiveUmaSourceCurrent(
         pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
         if (list.resourceRegistry->ResolveByNative(entry.resource, regEntry) &&
             regEntry.baseAddress != 0ull && regEntry.backingBytes > 0ull) {
-            return entry.titleAddr >= regEntry.baseAddress &&
-                (entry.titleAddr - regEntry.baseAddress) < regEntry.backingBytes;
+            return entry.titleAddr == regEntry.baseAddress;
         }
     }
     if (list.srvBacking) {
         pc_compat::ScarlettSrvBackingResolver::UmaTextureMeta umaMeta{};
         if (list.srvBacking->ResolveUmaTextureByNative(entry.resource, umaMeta) &&
             umaMeta.titleAddress != 0ull && umaMeta.backingBytes > 0ull) {
-            return entry.titleAddr >= umaMeta.titleAddress &&
-                (entry.titleAddr - umaMeta.titleAddress) < umaMeta.backingBytes;
+            return entry.titleAddr == umaMeta.titleAddress;
         }
     }
     return false;
@@ -2057,6 +2055,11 @@ void SyncTranslatedTableUmaTextures(
         accessSummary->coveredSlotCount >= static_cast<UINT>(rangeEnd64) &&
         !accessSummary->hasDynamicOrUnresolvedSlot &&
         list.descriptors;
+    // The mirror proof is enough for tables with no texture views.
+    if (summaryCandidate && !accessSummary->hasTextureSrvOrUav &&
+        list.descriptors->IsAccessSummaryMirrorCurrent(lease, *accessSummary)) {
+        return;
+    }
     const UINT64 curRegTexEpoch = list.resourceRegistry
         ? list.resourceRegistry->TextureMutationEpoch() : 0ull;
     const bool summaryOwned = summaryCandidate &&

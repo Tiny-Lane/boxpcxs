@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../../common/pc_compat_hash.h"
+
 #include <d3d12.h>
 
 #include <atomic>
@@ -40,13 +42,7 @@ inline bool HasAvx2Runtime() noexcept
 #endif
 }
 
-inline uint64_t SplitMix64(uint64_t x) noexcept
-{
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31u);
-}
+using pc_compat::hash::SplitMix64;
 
 struct UmaDetileTelemetry {
     std::atomic<UINT64> gpuHits{0ull};

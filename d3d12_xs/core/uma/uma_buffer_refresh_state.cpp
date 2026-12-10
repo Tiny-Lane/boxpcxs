@@ -850,10 +850,9 @@ UINT64 QueryXMemMappingGenerationFast() noexcept
 
 namespace {
 
-using PfnQueryXMemSectionRangeEpoch = BOOL(WINAPI*)(
-    UINT64 startVa, SIZE_T totalBytes, XmemSectionRangeEpochToken* outEpoch);
-using PfnIsXMemSectionRangeUnchanged = BOOL(WINAPI*)(const XmemSectionRangeEpochToken* token);
-using PfnQueryXMemRegionMetadata = BOOL(WINAPI*)(UINT64 address, XMEM_COMPAT_REGION_METADATA* outMetadata);
+using PfnQueryXMemSectionRangeEpoch = decltype(&XMemCompatQuerySectionRangeEpoch);
+using PfnIsXMemSectionRangeUnchanged = decltype(&XMemCompatIsSectionRangeUnchanged);
+using PfnQueryXMemRegionMetadata = decltype(&XMemCompatQueryRegionMetadata);
 
 struct XMemSectionEpochApi {
     PfnQueryXMemSectionRangeEpoch query = nullptr;

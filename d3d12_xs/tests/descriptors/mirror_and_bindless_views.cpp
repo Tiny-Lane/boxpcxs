@@ -2016,6 +2016,127 @@ int CheckCapacityRetainedSrvGpuReadback(
     return 0;
 }
 
+// Two guest textures wrapping one desktop texture must keep distinct address facts.
+int RunTextureSummaryViewAddress()
+{
+    using Bridge = ScarlettDescriptorBridge;
+    using Microsoft::WRL::ComPtr;
+    constexpr auto kHeapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    constexpr UINT kLogicalSlots = 128u;
+    constexpr UINT kOverflowSlot = 80u;
+    constexpr std::array<UINT64, 2> titleAddresses{0x10200000ull, 0x20200000ull};
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("Texture summary D3D12 device");
+
+    const D3D12_HEAP_PROPERTIES properties{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 32u, 32u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM,
+        {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> native;
+    if (FAILED(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&native)))) {
+        return ReturnTestBlocked("Texture summary backing resource");
+    }
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    if (!registry) return ReturnTestBlocked("Texture summary resource registry");
+    std::array<ComPtr<ID3D12Resource>, titleAddresses.size()> guest;
+    for (size_t i = 0u; i < guest.size(); ++i) {
+        if (FAILED(ScarlettResource::Wrap(
+                native.Get(), titleAddresses[i], 65536ull, true, IID_PPV_ARGS(&guest[i]), registry))) {
+            return ReturnTestBlocked("Texture summary guest proxies");
+        }
+    }
+
+    if (!registry->HasMultipleNativeBindings(native.Get())) {
+        std::puts("FAIL: texture summary test did not register both guest addresses");
+        return 1;
+    }
+
+    std::array<Bridge::CpuMirrorToken, kLogicalSlots> tokens{};
+    const auto titleBase = reinterpret_cast<UINT64>(tokens.data());
+    const UINT increment = device->GetDescriptorHandleIncrementSize(kHeapType);
+    Bridge bridge(device.Get(), registry);
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(63u, 0u);
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {titleBase, increment};
+    options.xboxGpu = {titleBase, increment};
+    options.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+        kHeapType, kLogicalSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (increment != sizeof(tokens[0]) || FAILED(bridge.CreateHeap(heapDesc, options, heap)) ||
+        !heap || kOverflowSlot < heap->DirectVisibleCount()) {
+        return ReturnTestBlocked("Texture summary mirror heap");
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = desc.Format;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1u;
+    for (size_t i = 0u; i < guest.size(); ++i) {
+        if (FAILED(bridge.CreateShaderResourceView(guest[i].Get(), &srv,
+                {static_cast<SIZE_T>(titleBase + i * increment)})) ||
+            tokens[i].magic != Bridge::kCpuMirrorTokenMagic) {
+            std::puts("FAIL: texture summary mirror publication");
+            return 1;
+        }
+        tokens[kOverflowSlot + i] = tokens[i];
+    }
+    if (tokens[0].view.recordId == tokens[1].view.recordId) {
+        std::puts("FAIL: texture mirrors conflated two guest addresses");
+        return 1;
+    }
+
+    const auto checkSummary = [&](UINT firstSlot, ID3D12Resource* sidecar) {
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        ComPtr<Bridge::DynamicTableLease> lease;
+        UINT gpuSlot = 0u;
+        if (FAILED(bridge.ResolveGpuTableForTranslated(titleBase + UINT64{firstSlot} * increment,
+                static_cast<UINT>(guest.size()), gpu, nullptr, &gpuSlot, nullptr, &lease, true)) || !lease) {
+            return false;
+        }
+        const auto summary = lease->ResourceAccessSummary();
+        if (!summary || !summary->hasCompleteTextureAccess || summary->textureEntries.size() != guest.size()) {
+            return false;
+        }
+        for (size_t i = 0u; i < guest.size(); ++i) {
+            const auto& entry = summary->textureEntries[i];
+            if (entry.slot != i || entry.titleAddr != titleAddresses[i] ||
+                entry.resource != native.Get() || !entry.viewKnown) {
+                return false;
+            }
+        }
+
+        if (!sidecar) return true;
+        // This GPU sidecar still carries only the title addresses required by
+        // shader-visible buffer and acceleration-structure views.
+        const D3D12_RANGE readRange{
+            gpuSlot * sizeof(UINT64), (gpuSlot + guest.size()) * sizeof(UINT64)};
+        const D3D12_RANGE noWrite{};
+        void* mapped = nullptr;
+        if (FAILED(sidecar->Map(0u, &readRange, &mapped)) || !mapped) return false;
+        const auto* addresses = static_cast<const UINT64*>(mapped) + gpuSlot;
+        const bool textureGpuAddressIsEmpty = addresses[0] == 0ull && addresses[1] == 0ull;
+        sidecar->Unmap(0u, &noWrite);
+        return textureGpuAddressIsEmpty;
+    };
+
+    if (!checkSummary(0u, nullptr)) {
+        std::puts("FAIL: texture summary lost its address without the view-address sidecar");
+        return 1;
+    }
+    auto* sidecar = bridge.AcquireLiveViewAddressBufferForNativeHeap(heap->NativeVisibleHeap());
+    if (!sidecar || !checkSummary(kOverflowSlot, sidecar)) {
+        std::puts("FAIL: copied texture summary or shader view-address sidecar");
+        return 1;
+    }
+    std::puts("PASS: mirrored textures preserve each guest address with and without the shader sidecar");
+    return 0;
+}
+
 // Mirrored eager SRV capacity retention GPU readback oracle.
 int RunMirroredEagerSrvCapacity()
 {
@@ -4766,6 +4887,7 @@ struct DeferredTextureScheduleFixture {
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> textures;
     std::unique_ptr<Bridge> bridge;
     std::unique_ptr<Bridge::Heap> heap;
+    bool allowResidentLookup = false;
     bool remapDuringMaterialization = false;
     bool remapped = false;
 
@@ -4824,7 +4946,7 @@ struct DeferredTextureScheduleFixture {
                 Microsoft::WRL::ComPtr<ID3D12Resource>& resource,
                 D3D12_SHADER_RESOURCE_VIEW_DESC& srv) noexcept -> HRESULT {
                 auto& self = *static_cast<DeferredTextureScheduleFixture*>(context);
-                if (!allowCreate) return S_FALSE;
+                if (!allowCreate && !self.allowResidentLookup) return S_FALSE;
                 resource = self.textures[deferred.titleAddr == self.TitleVa(1u) ? 1u : 0u];
                 srv = self.ViewDesc();
                 if (self.remapDuringMaterialization) {
@@ -4905,6 +5027,45 @@ int RunDeferredTextureScheduleResume()
         !Fixture::Access::TakeDeferredTexture(*fx.heap, high + 1u) ||
         Fixture::Access::TakeDeferredTexture(*fx.heap, low + 1u)) {
         std::puts("FAIL: repeated low-word retries starved the saved readable word");
+        return 1;
+    }
+    return kTestRcPass;
+}
+
+int RunDeferredTextureMirrorRevalidation()
+{
+    using Fixture = DeferredTextureScheduleFixture;
+    using Microsoft::WRL::ComPtr;
+    Fixture fx;
+    if (!fx.Init()) return ReturnTestBlocked("Deferred texture revalidation fixture initialization failed");
+
+    Fixture::Bridge::CpuMirrorToken token{};
+    if (!Fixture::Access::InternTitleDeferredUmaTexToken(*fx.bridge, fx.DeferredDesc(0u), token)) {
+        std::puts("FAIL: deferred texture token setup");
+        return 1;
+    }
+    D3D12_SRV_DIMENSION dimension{};
+    ComPtr<ID3D12Resource> resource;
+    const auto revalidate = [&](UINT texture) {
+        return fx.bridge->TryRevalidateCpuMirrorSrvResource(
+            token, fx.textures[texture].Get(), dimension, resource);
+    };
+
+    // The fast path only looks up an existing texture. A lookup raced by
+    // a VA remap must fail even if the callback returns the expected pointer.
+    if (revalidate(0u) || resource) {
+        std::puts("FAIL: deferred texture revalidation materialized a missing backing");
+        return 1;
+    }
+    fx.allowResidentLookup = true;
+    if (!revalidate(0u) || resource.Get() != fx.textures[0].Get() || dimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+        revalidate(1u) || resource) {
+        std::puts("FAIL: deferred texture revalidation accepted the wrong backing or lost a live backing");
+        return 1;
+    }
+    fx.remapDuringMaterialization = true;
+    if (revalidate(0u) || !fx.remapped || resource) {
+        std::puts("FAIL: deferred texture revalidation crossed a VA remap");
         return 1;
     }
     return kTestRcPass;
@@ -5012,6 +5173,10 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "Mirrored eager stride publication",
         []() { return RunMirroredEagerStridePublication(); }));
     cases.push_back(MakeCaseSpec(
+        "mirror-texture-summary-view-address", "descriptors", "mirror,textures,tables", kDepGpu, true, true, false,
+        "Distinct guest texture address summaries for one desktop resource",
+        &RunTextureSummaryViewAddress));
+    cases.push_back(MakeCaseSpec(
         "mirror-eager-srv-capacity", "descriptors", "mirror", kDepGpu, true, true, false,
         "Mirrored eager SRV capacity",
         []() { return RunMirroredEagerSrvCapacity(); }));
@@ -5055,6 +5220,10 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "deferred-texture-schedule-resume", "descriptors", "mirror,textures", kDepGpu, true, true, false,
         "Budgeted deferred texture drain resumes before wrapping to newly queued lower words",
         &RunDeferredTextureScheduleResume));
+    cases.push_back(MakeCaseSpec(
+        "mirror-deferred-texture-revalidation", "descriptors", "mirror,textures", kDepGpu, true, true, false,
+        "Resident deferred texture revalidation rejects stale mappings and never allocates",
+        &RunDeferredTextureMirrorRevalidation));
     cases.push_back(MakeCaseSpec(
         "mirrored-deferred-texture-remap-guard", "descriptors", "mirror,textures", kDepGpu, true, true, false,
         "Copied pending texture keeps its published view while materialization crosses a VA invalidation",

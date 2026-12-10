@@ -413,28 +413,11 @@ UINT64 ResolveCpuVaWithoutVirtualQuery(
     return target;
 }
 
-struct XMemCompatWriteRunAbi {
-    UINT64 offsetInPage;
-    const void* src;
-    SIZE_T bytes;
-};
-
-struct XMemCompatPageIdentityEntryAbi {
-    UINT64 cpuVa;
-    UINT64 physicalPfn;
-};
-
-using WriteMappedCheckedRunsFn = BOOL(WINAPI*)(
-    UINT64 pageTitleVa, UINT64 pageCpuVa, UINT64 pageIdentity, SIZE_T pageSpanBytes,
-    const XMemCompatWriteRunAbi* runs, SIZE_T runCount);
-using CommitMappedRangeFn = BOOL(WINAPI*)(UINT64 cpuVa, SIZE_T bytes);
-using QueryMappedIdentityRangeFn = BOOL(WINAPI*)(
-    UINT64 startTitleVa, SIZE_T totalBytes,
-    XMemCompatPageIdentityEntryAbi* outPages, UINT32 maxPages,
-    UINT32* outPageCount, UINT64* outMappingGen);
-using QuerySectionRangeEpochFn = BOOL(WINAPI*)(
-    UINT64 startVa, SIZE_T totalBytes, ReadbackSectionRangeEpoch* outEpoch);
-using IsSectionRangeUnchangedFn = BOOL(WINAPI*)(const ReadbackSectionRangeEpoch* token);
+using WriteMappedCheckedRunsFn = decltype(&XMemCompatWriteMappedCheckedRuns);
+using CommitMappedRangeFn = decltype(&XMemCompatCommitMappedRange);
+using QueryMappedIdentityRangeFn = decltype(&XMemCompatQueryMappedIdentityRange);
+using QuerySectionRangeEpochFn = decltype(&XMemCompatQuerySectionRangeEpoch);
+using IsSectionRangeUnchangedFn = decltype(&XMemCompatIsSectionRangeUnchanged);
 
 struct ReadbackXmemExtraApi {
     WriteMappedCheckedRunsFn writeRuns = nullptr;
@@ -894,7 +877,7 @@ bool VerifyReadbackSubSpanStillMappedWritable(
 
     if (!xmemGenUnchanged && extraApi.queryIdentityRange &&
         subPageCount64 > 0ull && subSpanBytes <= (std::numeric_limits<SIZE_T>::max)()) {
-        XMemCompatPageIdentityEntryAbi batchEntries[kMaxBatchIdentityPages]{};
+        XMemCompatPageIdentityEntry batchEntries[kMaxBatchIdentityPages]{};
         UINT64 cur = subRawStart;
         UINT64 rem = subSpanBytes;
         while (rem > 0ull) {
@@ -1235,7 +1218,7 @@ bool PlacedBufferReadback::RevalidateTemplateForCurrentGeneration(UINT64 expecte
             }
             return false;
         }
-        XMemCompatPageIdentityEntryAbi batchEntries[kMaxRevalPages]{};
+        XMemCompatPageIdentityEntry batchEntries[kMaxRevalPages]{};
         UINT32 gotPages = 0u;
         UINT64 batchGen = 0ull;
         if (!extraApi.queryIdentityRange(
@@ -1366,7 +1349,7 @@ try
     if (extraApi.queryIdentityRange && api.write &&
         expectedPages > 0u && expectedPages <= kMaxBatchCapturePages &&
         span <= (std::numeric_limits<SIZE_T>::max)()) {
-        XMemCompatPageIdentityEntryAbi batchEntries[kMaxBatchCapturePages]{};
+        XMemCompatPageIdentityEntry batchEntries[kMaxBatchCapturePages]{};
         UINT32 gotPages = 0u;
         UINT64 batchGen = 0ull;
         const UINT64 idStart = profEnabled ? ReadbackQpcNow() : 0ull;
@@ -2453,7 +2436,7 @@ HRESULT PlacedBufferReadback::Publish(
             // Coalesce all differential runs targeting the same physical 64 KiB page
             // into ONE XMemCompatWriteMappedCheckedRuns call (1 mappingLock + 1 physicalLock
             // + 1 QueryMappedIdentityLocked per page instead of 1 per 4-byte run!).
-            static thread_local std::vector<XMemCompatWriteRunAbi> tlPageRuns;
+            static thread_local std::vector<XMemCompatWriteRun> tlPageRuns;
             tlPageRuns.clear();
             UINT64 batchPageIdx = UINT64_MAX;
             UINT64 batchFirstRaw = 0ull;
@@ -2518,7 +2501,7 @@ HRESULT PlacedBufferReadback::Publish(
                             batchTotalBytes = 0ull;
                         }
                         try {
-                            tlPageRuns.push_back(XMemCompatWriteRunAbi{
+                            tlPageRuns.push_back(XMemCompatWriteRun{
                                 raw - batchFirstRaw, src, static_cast<SIZE_T>(chunk)});
                         } catch (...) {
                             if (!flushPageBatch() || !copyRun(raw, src, chunk)) {

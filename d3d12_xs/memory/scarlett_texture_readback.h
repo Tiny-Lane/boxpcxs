@@ -19,26 +19,14 @@
 #include <vector>
 
 #include "scarlett_readback_ranges.h"
-
-struct XMemCompatPhysicalLayoutLease;
+#include "../../xmem/xmem_region_metadata.h"
 
 namespace pc_compat {
 
 class ScarlettResource;
 
-struct ReadbackSectionRangeEpoch {
-    UINT32 sectionSlotId = 0u;
-    UINT32 firstChunk = 0u;
-    UINT32 chunkCount = 0u;
-    UINT32 reserved = 0u;
-    UINT64 expectedEpochSum = 0ull;
-    UINT64 mappingGen = 0ull;
-};
-
-struct ReadbackPageSnapshot {
-    UINT64 cpuVa = 0;
-    UINT64 physicalPfn = 0; // zero: not managed by xmem physical allocator
-};
+using ReadbackSectionRangeEpoch = XMemCompatSectionRangeEpoch;
+using ReadbackPageSnapshot = XMemCompatPageIdentityEntry;
 
 struct PlacedBufferPublishInfo {
     UINT64 copiedBytes = 0ull;

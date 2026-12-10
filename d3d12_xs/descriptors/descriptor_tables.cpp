@@ -662,10 +662,8 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
             texEntry.titleAddr = slotInfo.textureTitleAddr;
             texEntry.nativeDesc = slotInfo.nativeDesc;
             texEntry.isUav = slotInfo.hasUavParse;
-            // Decode the publication-time view facts encoded by
-            // BuildSlotBufferAccessFromSrv/FromUav. Slots that never went
-            // through those builders (deferred UMA texture placeholders)
-            // keep dimension Unknown and therefore stay viewKnown=false.
+            // Decode the view window saved when the native slot was published.
+            // Unknown dimensions keep viewKnown false and force exact token inspection.
             const UINT64 dimValue = slotInfo.titleBaseAddr;
             const bool dimValid = dimValue <= static_cast<UINT64>(
                 d3d12_internal::TextureViewDimension::RaytracingAccelerationStructure);
@@ -2225,7 +2223,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                   nv.resource.Get(), nv.counter.Get(), nv.uav, emptySh, nv.projection)
                                             : BuildSlotBufferAccessFromSrv(
                                                   nv.resource.Get(), nv.srv, emptySh, nv.projection, isHalfSlot);
-                                        if (mappedVa) sInfo.textureTitleAddr = chunkViewAddrs[i];
                                         const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                             sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                         AppendSlotAccessToSummary(
@@ -2555,7 +2552,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         }
                                         if (hitBufAccess.nativeBuffer != nullptr || hitBufAccess.unresolved != 0u ||
                                             hitBufAccess.isTextureView != 0u) {
-                                            if (hitTitleVa != 0ull) hitBufAccess.textureTitleAddr = hitTitleVa;
                                             AppendSlotAccessToSummary(
                                                 static_cast<uint16_t>(relIdx), hitBufAccess,
                                                 summaryReg, snapRegQuiescent, *accessSummary);
@@ -2735,22 +2731,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         slotBufAccess = BuildSlotBufferAccessFromUav(
                                             retainedRes.Get(), retainedCounter.Get(), publishedUavDesc,
                                             shadowEntry, publishedProjection);
-                                    } else if (effKind == kCpuMirrorKindDeferredUmaTex) {
-                                        if (retainedRes) {
-                                            slotBufAccess.isTextureView = 1u;
-                                            slotBufAccess.textureResource = retainedRes.Get();
-                                            slotBufAccess.textureTitleAddr = mappedVa ? chunkViewAddrs[i] : 0ull;
-                                            slotBufAccess.nativeDesc = retainedRes->GetDesc();
-                                            slotBufAccess.hasNativeDesc = true;
-                                        }
-                                        if (ovMatMeta.suppressOverflowCache) slotBufAccess.unresolved = 1u;
                                     } else {
                                         slotBufAccess = BuildSlotBufferAccessFromSrv(
                                             retainedRes.Get(), publishedSrvDesc, shadowEntry,
                                             publishedProjection, isHalfSlot);
+                                        if (effKind == kCpuMirrorKindDeferredUmaTex && ovMatMeta.suppressOverflowCache) {
+                                            slotBufAccess.unresolved = 1u;
+                                        }
                                     }
                                 }
-                                if (mappedVa) slotBufAccess.textureTitleAddr = chunkViewAddrs[i];
                                 if (scratchBit != UINT32_MAX && !ovMatMeta.suppressOverflowCache && sweepWasIdle) {
                                     const uint16_t fillVaShard = ovMatMeta.hasPendingVaEpoch
                                         ? ovMatMeta.pendingVaShard : kPendingRawVaShardGlobal;
@@ -3119,7 +3108,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     : BuildSlotBufferAccessFromSrv(
                                           slotNativeView->resource.Get(), slotNativeView->srv, emptySh,
                                           slotNativeView->projection, isHalfSlot);
-                                if (mappedVa) sInfo.textureTitleAddr = chunkViewAddrs[i];
                                 const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                     sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                 AppendSlotAccessToSummary(

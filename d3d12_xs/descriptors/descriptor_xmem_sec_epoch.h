@@ -13,21 +13,13 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "../../xmem/xmem_region_metadata.h"
+
 namespace pc_compat::descriptor_xmem_detail {
 
-struct MirrorXMemSectionRangeEpoch {
-    UINT32 sectionSlotId = 0u;
-    UINT32 firstChunk = 0u;
-    UINT32 chunkCount = 0u;
-    UINT32 reserved = 0u;
-    UINT64 expectedEpochSum = 0ull;
-    UINT64 mappingGen = 0ull;
-};
-
-using PfnMirrorQueryXMemSectionRangeEpoch = BOOL(WINAPI*)(
-    UINT64 startVa, SIZE_T totalBytes, MirrorXMemSectionRangeEpoch* outEpoch);
-using PfnMirrorIsXMemSectionRangeUnchanged = BOOL(WINAPI*)(
-    const MirrorXMemSectionRangeEpoch* token);
+using MirrorXMemSectionRangeEpoch = XMemCompatSectionRangeEpoch;
+using PfnMirrorQueryXMemSectionRangeEpoch = decltype(&XMemCompatQuerySectionRangeEpoch);
+using PfnMirrorIsXMemSectionRangeUnchanged = decltype(&XMemCompatIsSectionRangeUnchanged);
 
 struct MirrorXMemSectionEpochApi {
     PfnMirrorQueryXMemSectionRangeEpoch query = nullptr;
