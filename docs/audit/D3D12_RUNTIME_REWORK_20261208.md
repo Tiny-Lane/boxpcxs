@@ -20,7 +20,6 @@
 
 | 编号 | 问题 | 待完成工作 |
 | --- | --- | --- |
-| C02 残余 | 真实同 VA reservation 销毁与重分配、旧 recording lease 的 GPU 对照未完成 | 真实 GPU 对照通过后关闭，保留在途保活与 PFN 失效 |
 | 完整纹理共享写入 | 完整纹理跨 VA 内容复用与 XCRDAPI dirty 驱动的写时分离尚无独立读回验收；`RefreshCachedCoherency` 的共享资源分支未对全部绑定 VA 查询 dirty epoch（`allocatedBaseMip > 0` 时仅查询单个 `cohEntry.titleAddr`，等于 0 时在共享分支仅记录检查帧后返回），`NotifyUmaTextureCpuWrite` 以写入起点用 `lower_bound` 收集绑定，基址早于写入起点但字节区间与写入范围相交的纹理不在收集范围内；已注册的额外 XCRDAPI 监听仅记录缓冲区的 dirty 页范围，不通知纹理解析器 | 以两份内容相同的完整 BC 纹理为起点，仅修改其中一份的内部字节范围并发布正式 XCRDAPI 写入事件，从两个标题绑定分别读回修改后的内容与原内容，并覆盖基址早于写入起点的相交情形 |
 | C03-CopyMemoryOrder | LArp 对照 D3D-03 的 64 MiB 上限问题已处理；`0x1F0` 仍在录制期执行 CPU 复制，队列尾写在 GPU 完成后发布，单侧 backing 与 CPU/GPU 混合范围存在旧值风险 | 按实际 backing 使用有序 GPU Copy 或可分段提交延期，并保留映射 lease 与原位置顺序；用同一范围上的录制先后顺序及跨 CPU/GPU 生产者对照验收 |
 | C03-PipelineStatistics | D24S8 内部 seed 与回写可进入 Stats 区间；隔离实验保留在 `audit-fix/pipeline-stats` 分支 | 分段汇总真实统计，同时保留遮挡计数与标题锁存谓词 |
@@ -38,6 +37,8 @@
 | P11 物理 HDR 跨屏 | 输出能力与白电平实现存在，物理 HDR 跨屏未验收 | 以有能力测试机作同尺寸显示器能力切换验证 |
 | GPU oracle 残余 | VirtualQuery 失败无注入接缝；`ResolveContiguousCpuRange` 失败转入 `QueryUmaRange` 的分支未覆盖；3D fixture 未比较 footprint 非零 Z，array+shrink 与恒等组合未覆盖 | 补注入接缝、该分支对照与逐 Z slice 断言 |
 | P05 残余验证 | 固定功能状态在内部 pass、bundle 与 reset 交错后的恢复、重播未完成验证 | 补齐对应回归并量化原生调用与 CPU 时间 |
+
+注：C02 残余已于 2026-12-10 关闭。页面目录用例（`test_page_directory_refresh.cpp` Case 3 C02 段）在同一场景内完成整预留释放、同虚拟地址以不同物理页重分配并写入哨兵字节，再以销毁前取得的录制引用提交并经 GPU 读回确认新身份字节完整发布且无撕裂残留；真实虚拟地址销毁与重分配、旧录制引用在途保活与物理页失效三项均有直接证据。注：精确地址占位符重分配在当前 XMem 层直返地址无效，本用例以普通预留参数在同地址重分配并已通过；占位符精确地址路径另行登记核查，不属本条关闭范围。
 
 ## 3. LArp 对照遗留与复验
 
@@ -57,7 +58,7 @@ C03-CopyMemoryOrder 和 D3D-08 已分别并入上表同名条目；下表仅列�
 | 编号 | 当前证据 | 修复与验收边界 |
 | --- | --- | --- |
 | R116（P0，已修复合入） | 原证据：`descriptor_tables.cpp` 纯 TokenCmp 分支跳过调用方预扫前的 `initialMutStamp` 比对，重新取样后只复验新值，一次写入在两次取样之间发生时旧租约可能按新代次被信任。 | 已随确定批次修复合入（`4a7f8b7`：扫描前采样 mutation stamp 并在桥内复验，信任窗口关闭结论见 `62693f7`），不再登记为活跃问题。 |
-| C10-DeferredRegistry（P0，静态可达，未实测） | `uma_buffer_refresh_state.cpp:145–169,444,497–527,554–599` 满 1024 时无条件淘汰最旧 64；权威 refs/gpuWrites 只受 registry 强 bucket 持有，TLS/list 是 weak，`uma_buffer_refresh.cpp:4951–4969` 提交 miss 直接略过，可能丢刷新或所有权信息。另有 `lastTouchSeq` 非原子，collect 以 bucket 共享锁写、registry eviction 以另一把锁读。 | 权威非空且可重放 bucket 随 recording/list 生命周期保活，容量治理仅清无主或证明无效项；将 touch 改为同同步域或原子。验超过 1024 个仍活跃列表的首提和重放、两队列并发，逐项核对读回与 ownership。 |
+| C10-DeferredRegistry（代码缺陷已修复，容量矩阵待补测） | 原证据：满 1024 时无条件淘汰最旧 64；`lastTouchSeq` 非原子跨同步域读写；提交未命中与记录失败静默略过。 | 现行实现已修复三项：容量治理仅移除无外部强引用且无有效引用与 GPU 写入的桶，权威桶不再因上限淘汰（登记表可越上限，`uma_buffer_refresh_state.cpp` 容量治理段）；`lastTouchSeq` 已原子化，年龄仅作提示且删除前在桶独占模式下复核；延迟登记失败改为计数并回退立即同步，收集身份不匹配计数入遥测（`defReg` 段），命令列表最终释放时调用 `ForgetUmaListRefs` 清除延迟登记。残余：超过 1024 个仍活跃列表的首提与重放、双队列并发及逐项读回所有权的专项矩阵仍未补齐，补齐前本条不关闭。 |
 | C11-QueryKeepAlive（P1，已修复合入） | 原证据：`RetainQueryHeapDedup` 吞保活容器分配失败或 side 缺失且登记发生在原生录制之后。 | 已随确定批次修复合入：现行代码在录制原生 query 前完成保活登记，失败返回可见失败（`cmdlist_barriers_queries.cpp` BeginQueryX 等四处调用点），不再登记为活跃问题。独立缺口 NEW-MINE2-3（堆类型组合未校验）见清理计划。
 | Voxel Present（P1，已归因并修复） | 同为 Release/XSS/FSR Off、60 帧/60 Present 的 `uma-tex-tiled -Present` 两份观测：`20261210-013220-413` DLL `bcd43d60…`、XMem `082f3aac…`、源码身份未知；`20261210-013234-322` DLL `7b668c4c…`、XMem `806c48f4…`、dirty `c2d3bb9`。PC exit 0、Xbox 冷热均 exit 1、descriptor_errors 236、Xbox 帧哈希 `f298f63b3891eb6c`，与 PC 样本差 147091/518400。后续模式矩阵确认缺陷与 Present 标志无关：`uma-tex-tiled` 无 Present 同样失败，`uma-tiled -Present` 通过。根因为非 UMA 的 UPLOAD 缓冲区常量缓冲区令牌（gpuVa/alignedSize 有效、titleAddr/titleSize 为零）在绑定计划键计算时被提前跳过，未进入 cbvSlotMask；计划重放复制捕获时的空槽位后又未按掩码补写该槽位，GPU 读到空常量缓冲区（首帧因捕获路径直接物化而通过，第 1 帧起常量缓冲区标签贡献为零）。 | 已在 `descriptor_tables.cpp` 修复：原生令牌与直接令牌走同一掩码/槽位键处理（标题后备条件同时要求 titleAddr 与 titleSize 非零），且计划重放补丁循环按 gpuVa/alignedSize 补写直接描述符。验收：`uma-tex-tiled -Present`、`uma-tex-tiled`、`uma-tiled -Present`、`uma-tiled` 四组合均 exit 0，帧哈希 `4b24bb11530c879e` 与既有基线一致；快速门禁 15 套件 322 用例全部通过。原始回执仍在项目下 `xbox-voxel-demo-runner/results/20261210-013220-413/report.json`、`xbox-voxel-demo-runner/results/20261210-013234-322/report.json`。 |
 | R117-DebugCreate（P1，已归因并修复） | 最小复现客户例二分结论：`uma-table-cache-ro-subset-avx2` 的第一部分（CPU 哈希）、第二部分（12_0 设备创建销毁、Bridge 镜像、SimpleTableCache）与第三部分布防本身均不触发；触发点为第三部分 `ExecuteSubmissionUmaPlan` 经 `SyncBufferRangeNow` 暂存后，进程全局 PendingUmaBufferUploadHub 与 TLS 暂存环持有该测试裸设备的引用，且测试路径从未调用 `ForgetUmaBufferPrologueDevice`（生产 ScarlettDevice 拆解时调用），其后启用调试层的硬件创建返回 `0x887A0007`。已排除 VEH 处理器（失败窗口内未被调用）、保护页布防/扩大解除、blit 传递缓存与模块卸载。 | 已修复：`DirectQueueFixture` 与 `MirroredHeapFixture` 析构、`DebugGpuContext` 析构及 `RunUmaTableCacheRoSubsetAndAvx2` 结束前补调用 `ForgetUmaBufferPrologueDevice(device)`。验收：三元组（前置 + 守卫 + 哨兵）中调试层硬件创建恢复 `0x00000000`，完整套件 111 项通过。后续新增裸设备序言用例必须遵循同一清理模式。 |
