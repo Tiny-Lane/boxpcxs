@@ -4,6 +4,7 @@
 
 #include "cmdlist/cmdlist_core_internal.h"
 #include "cmdlist/cmdlist_barriers_state.h"
+#include "uma/uma_buffer_refresh.h"
 #include "gpu_pass_profiler.h"
 #include "../scarlett_present_capture.h"
 #include "../scarlett_command_allocator.h"
@@ -1098,6 +1099,30 @@ ULONG STDMETHODCALLTYPE ScarlettCommandList::AddRef(void* list)
     return static_cast<ScarlettCommandList*>(list)->refs.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
+std::atomic<int> ScarlettCommandList::s_dynamicTableLeaseAppendFailureCountdownForTest{-1};
+
+void ScarlettCommandList::ArmDynamicTableLeaseAppendFailureForTest(int countdown) noexcept
+{
+    s_dynamicTableLeaseAppendFailureCountdownForTest.store(
+        countdown >= 0 ? countdown : -1, std::memory_order_relaxed);
+}
+
+bool ScarlettCommandList::ConsumeDynamicTableLeaseAppendFailureForTest() noexcept
+{
+    int cur = s_dynamicTableLeaseAppendFailureCountdownForTest.load(std::memory_order_relaxed);
+    while (cur >= 0) {
+        if (cur == 0) {
+            s_dynamicTableLeaseAppendFailureCountdownForTest.store(-1, std::memory_order_relaxed);
+            return true;
+        }
+        if (s_dynamicTableLeaseAppendFailureCountdownForTest.compare_exchange_weak(
+                cur, cur - 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return false;
+        }
+    }
+    return false;
+}
+
 ULONG STDMETHODCALLTYPE ScarlettCommandList::Release(void* list)
 {
     const auto self = static_cast<ScarlettCommandList*>(list);
@@ -1117,6 +1142,12 @@ ULONG STDMETHODCALLTYPE ScarlettCommandList::Release(void* list)
         if (CommandListCoreSideState* const side = FindSideState(self)) {
             side->DetachAllocatorReclaimToken();
         }
+        // Deferred UMA refs are keyed by this list. Submitted work already
+        // collected its refs at submission time, and the final reference
+        // cannot drop while a recording is held, so forgetting here cannot
+        // discard pending submission content; it only stops authoritative
+        // buckets outliving their owner list.
+        ForgetUmaListRefs(self);
         DestroySideState(self);
         if (self->activePassShared &&
             self->activePassShared.use_count() > 1 &&

@@ -1696,6 +1696,11 @@ struct ScarlettCommandList {
     // lease object pointer only: distinct lease objects are never merged,
     // even when they describe the same table. Returns the existing index
     // for a duplicate, UINT_MAX for a null lease or allocation failure.
+    // Test-only allocation-failure injection for the push_back below
+    // (countdown of appends remaining before failure; -1 disarmed).
+    static void ArmDynamicTableLeaseAppendFailureForTest(int countdown) noexcept;
+    static bool ConsumeDynamicTableLeaseAppendFailureForTest() noexcept;
+    static std::atomic<int> s_dynamicTableLeaseAppendFailureCountdownForTest;
     UINT AppendDynamicTableLeaseUnique(
         ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease> lease) noexcept
     {
@@ -1749,6 +1754,9 @@ struct ScarlettCommandList {
             return UINT_MAX;
         }
         const auto newIndex = static_cast<UINT>(dynamicTableLeases.size());
+        if (ConsumeDynamicTableLeaseAppendFailureForTest()) {
+            return UINT_MAX;
+        }
         try {
             dynamicTableLeases.push_back(std::move(lease));
         } catch (...) {
@@ -1763,6 +1771,29 @@ struct ScarlettCommandList {
             }
         }
         return newIndex;
+    }
+
+    // Append with retention fallback for post-dispatch handoff: the unique
+    // append receives a copy, so its failure leaves the caller's lease alive
+    // for direct append into the submission-visible container (the caller
+    // pre-reserved capacity before recording). Returns false only if
+    // retention failed twice; the lease then remains with the caller.
+    [[nodiscard]] bool AppendDynamicTableLeaseRetainingOnFailure(
+        ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>& lease) noexcept
+    {
+        if (!lease) {
+            return true;
+        }
+        if (AppendDynamicTableLeaseUnique(lease) != UINT_MAX) {
+            return true;
+        }
+        ClearDynamicTableLeaseIndex();
+        try {
+            dynamicTableLeases.push_back(std::move(lease));
+        } catch (...) {
+            return false;
+        }
+        return true;
     }
 
     void RollbackDynamicTableLeases(std::size_t count) noexcept

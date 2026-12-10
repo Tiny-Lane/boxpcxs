@@ -2163,6 +2163,53 @@ private:
             copyQueue_.Get(), copyFence_.Get(), device_, emittedFenceValue_,
             signaledFenceValue_, timeoutMs, &SignalCopyFence);
 
+        // Deferred unmaps collected without a complete consumer proof must be
+        // re-proved at shutdown (mirrors PromoteCompletedDeferredUnmapsLocked):
+        // adopt a fresh complete snapshot for unresolved entries only. Entries
+        // still Failed afterwards are not proven and must not be unmapped;
+        // failing hr here routes to quarantine, which retains their leases.
+        if (device_ && !deferredUnmaps_.empty()) {
+            bool hasUnresolved = false;
+            for (const auto& deferred : deferredUnmaps_) {
+                if (deferred.consumerSnapshotStatus !=
+                        uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                    hasUnresolved = true;
+                    break;
+                }
+            }
+            if (hasUnresolved) {
+                std::vector<uma_upload::ConsumerQueueFencePoint> freshFences;
+                const auto freshStatus =
+                    uma_upload::UmaAuxiliaryQueueWaitRegistry::Instance()
+                        .TryCollectActiveConsumerQueueFences(device_, freshFences);
+                if (freshStatus == uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                    try {
+                        for (auto& deferred : deferredUnmaps_) {
+                            if (deferred.consumerSnapshotStatus !=
+                                    uma_upload::ConsumerFenceSnapshotStatus::Complete) {
+                                deferred.consumerSnapshotStatus = freshStatus;
+                                deferred.consumerFences = freshFences;
+                            }
+                        }
+                    } catch (...) {
+                        // Allocation failure leaves entries unresolved; the
+                        // proven check below fails shutdown into quarantine.
+                    }
+                }
+            }
+        }
+        bool deferredUnproven = false;
+        for (const auto& deferred : deferredUnmaps_) {
+            if (deferred.consumerSnapshotStatus ==
+                uma_upload::ConsumerFenceSnapshotStatus::Failed) {
+                deferredUnproven = true;
+                break;
+            }
+        }
+        if (deferredUnproven && SUCCEEDED(hr)) {
+            hr = E_FAIL;
+        }
+
         const auto waitForUnmaps = [&](const auto& unmaps, auto fencePoints) noexcept {
             for (const auto& unmap : unmaps) {
                 for (const auto& point : unmap.*fencePoints) {

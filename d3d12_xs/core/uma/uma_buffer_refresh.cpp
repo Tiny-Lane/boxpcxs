@@ -4782,23 +4782,28 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
                                     if (bindingToken != 0ull && ctx.resourceRegistry) {
                                         fastBinding.registry = ctx.resourceRegistry->weak_from_this();
                                     }
-                                    RecordListDeferredBufferRefWithBucket(
+                                    const bool recorded = RecordListDeferredBufferRefWithBucket(
                                         listCacheSlot->bucketOpaque, ctx.device, ctx.listKey,
                                         ctx.listIdentity, bucketGeneration,
                                         rec, e.nativeBuffer, titleBaseAddr, backingBytes,
                                         offsetBytes, endBytes, ctx.requireGpuReadOnlyUpload, fastBinding);
-                                    if (offsetBytes <= e.coveredEnd && endBytes >= e.coveredBegin) {
-                                        e.coveredBegin = (std::min)(e.coveredBegin, offsetBytes);
-                                        e.coveredEnd = (std::max)(e.coveredEnd, endBytes);
-                                    } else {
-                                        e.coveredBegin = offsetBytes;
-                                        e.coveredEnd = endBytes;
+                                    if (recorded) {
+                                        if (offsetBytes <= e.coveredEnd && endBytes >= e.coveredBegin) {
+                                            e.coveredBegin = (std::min)(e.coveredBegin, offsetBytes);
+                                            e.coveredEnd = (std::max)(e.coveredEnd, endBytes);
+                                        } else {
+                                            e.coveredBegin = offsetBytes;
+                                            e.coveredEnd = endBytes;
+                                        }
+                                        g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                                        g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+                                        g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                                        result.status = UmaBufferRefreshStatus::UpToDate;
+                                        return result;
                                     }
-                                    g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
-                                    g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
-                                    g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
-                                    result.status = UmaBufferRefreshStatus::UpToDate;
-                                    return result;
+                                    // Recording failed: fall through to the
+                                    // general path (eventually immediate sync)
+                                    // instead of reporting the range covered.
                                 }
                             }
                             listCacheSlot->slotGen[cacheSlotIdx] = 0u;
@@ -4960,11 +4965,17 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
             ? (offsetBytes + rangeBytes)
             : clampedSpan;
         std::weak_ptr<void> fallbackBucket;
-        RecordListDeferredBufferRefWithBucket(
-            listCacheSlot ? listCacheSlot->bucketOpaque : fallbackBucket,
-            ctx.device, ctx.listKey, ctx.listIdentity, bucketGeneration,
-            rec, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, endBytes,
-            ctx.requireGpuReadOnlyUpload, binding);
+        if (!RecordListDeferredBufferRefWithBucket(
+                listCacheSlot ? listCacheSlot->bucketOpaque : fallbackBucket,
+                ctx.device, ctx.listKey, ctx.listIdentity, bucketGeneration,
+                rec, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, endBytes,
+                ctx.requireGpuReadOnlyUpload, binding)) {
+            // Deferred registration failed; sync immediately rather than
+            // reporting the range covered and losing the refresh.
+            return SyncBufferRangeNow(
+                ctx, rec, binding, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, rangeBytes,
+                /*preDrainedRadixEpoch=*/0ull);
+        }
         storeListCacheEntry(0u, clampedSpan, offsetBytes, endBytes);
         g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
         result.status = UmaBufferRefreshStatus::UpToDate;

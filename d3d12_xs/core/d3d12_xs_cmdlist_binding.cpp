@@ -2544,7 +2544,11 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
             RecordListDeferredLeaseUavWrites(
                 tableRefreshCtx.device, self, self->bindingIdentity,
                 self->recordingGeneration, boundLeasePtr);
-            self->AppendDynamicTableLeaseUnique(std::move(boundLease));
+            if (!self->AppendDynamicTableLeaseRetainingOnFailure(boundLease)) {
+                // The dispatch is already recorded; failing retention must be
+                // visible rather than silently dropping the keep-alive lease.
+                self->RecordFailure("DispatchX", 0u, nullptr, E_OUTOFMEMORY);
+            }
         }
         TraceIndirectProducer(*self, activePso ? activePso->shaderHash.data() : nullptr,
             nativeWriters.data(), static_cast<UINT>(nativeWriters.size()), nullptr, 0u, true, false);

@@ -129,6 +129,8 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> attrRegRepeeksUnrelated{0ull};
     std::atomic<UINT64> attrPlanRescanBytes{0ull};
     std::atomic<UINT64> attrUnrelatedRescanBytes{0ull};
+    std::atomic<UINT64> deferredRegistryRecordFailures{0ull};
+    std::atomic<UINT64> deferredRegistryCollectMismatches{0ull};
 };
 
 [[nodiscard]] inline bool IsUmaPhaseProfileEnabled() noexcept
@@ -1049,7 +1051,7 @@ bool InitializeBufferRecordLocked(
     bool& outWholeGpuWrittenSkip) noexcept;
 
 // Deferred per-command-list reference recording (O(1) recording-time hot path).
-void RecordListDeferredBufferRefWithBucket(
+[[nodiscard]] bool RecordListDeferredBufferRefWithBucket(
     std::weak_ptr<void>& ioBucketOpaque,
     ID3D12Device* device,
     const void* listKey,

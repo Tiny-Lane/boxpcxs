@@ -225,6 +225,8 @@ struct UmaBufferRefreshStats {
     UINT64 attrRegRepeeksUnrelated = 0ull;
     UINT64 attrPlanRescanBytes = 0ull;
     UINT64 attrUnrelatedRescanBytes = 0ull;
+    UINT64 deferredRegistryRecordFailures = 0ull;
+    UINT64 deferredRegistryCollectMismatches = 0ull;
 };
 
 // Environment gate: PC_COMPAT_UMA_BUFFER_REFRESH (default enabled; "0" disables).

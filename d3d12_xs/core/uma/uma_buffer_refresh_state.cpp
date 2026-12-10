@@ -676,6 +676,13 @@ public:
                     // The bucket shared lock admits multiple concurrent collectors, so update the age hint with an atomic store.
                     bucket->lastTouchSeq.store(seq, std::memory_order_relaxed);
                 }
+            } else {
+                // Bucket exists for this list key but belongs to another
+                // identity/generation/device: its content is correctly not
+                // collected, and the mismatch is counted for visibility.
+                // (No bucket at all is the expected case for lists that
+                // never recorded deferred refs and is not counted.)
+                uma_refresh_detail::g_stats.deferredRegistryCollectMismatches.fetch_add(1ull, std::memory_order_relaxed);
             }
             ReleaseSRWLockShared(&bucket->lock);
         }
@@ -1937,7 +1944,7 @@ bool InitializeBufferRecordLocked(
     return true;
 }
 
-void RecordListDeferredBufferRefWithBucket(
+bool RecordListDeferredBufferRefWithBucket(
     std::weak_ptr<void>& ioBucketOpaque,
     ID3D12Device* device,
     const void* listKey,
@@ -1964,7 +1971,11 @@ void RecordListDeferredBufferRefWithBucket(
     bucket = ListDeferredRefRegistry::Instance().AcquireExclusiveBucketForRecording(
         device, listKey, listIdentity, std::move(bucket));
     if (!bucket) {
-        return;
+        // The caller must fall back to immediate sync instead of reporting
+        // the range covered: dropping the deferred ref silently would lose
+        // the refresh at submission time.
+        g_stats.deferredRegistryRecordFailures.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
     }
     ioBucketOpaque = bucket;
     if (bucket->listIdentity != listIdentity || bucket->listGeneration != listGeneration ||
@@ -1976,6 +1987,7 @@ void RecordListDeferredBufferRefWithBucket(
     bucket->AddOrMergeLocked(record, nativeBuffer, titleBaseAddr, backingBytes, begin, end,
         requireGpuReadOnlyUpload, binding);
     ReleaseSRWLockExclusive(&bucket->lock);
+    return true;
 }
 
 void CollectSubmissionBatchForLists(
@@ -4102,6 +4114,8 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.attrRegRepeeksUnrelated = g_stats.attrRegRepeeksUnrelated.load(std::memory_order_relaxed);
     s.attrPlanRescanBytes = g_stats.attrPlanRescanBytes.load(std::memory_order_relaxed);
     s.attrUnrelatedRescanBytes = g_stats.attrUnrelatedRescanBytes.load(std::memory_order_relaxed);
+    s.deferredRegistryRecordFailures = g_stats.deferredRegistryRecordFailures.load(std::memory_order_relaxed);
+    s.deferredRegistryCollectMismatches = g_stats.deferredRegistryCollectMismatches.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -4120,7 +4134,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
         "tableOpt(memo=%llu dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu sFail=%llu "
         "fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu ctx=%llu bind=%llu exp=%llu fgt=%llu]) "
-        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu)",
+        "planAttr(hm=%llu/%llu,%llu/%llu,%llu/%llu d=%llu/%llu/%llu p=%llu/%llu/%llu lb=%llu/%llu pk=%llu/%llu rb=%llu/%llu defReg(recFail=%llu mism=%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -4180,7 +4194,9 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.attrRegRepeeksTotal),
         static_cast<unsigned long long>(s.attrRegRepeeksUnrelated),
         static_cast<unsigned long long>(s.attrPlanRescanBytes),
-        static_cast<unsigned long long>(s.attrUnrelatedRescanBytes));
+        static_cast<unsigned long long>(s.attrUnrelatedRescanBytes),
+        static_cast<unsigned long long>(s.deferredRegistryRecordFailures),
+        static_cast<unsigned long long>(s.deferredRegistryCollectMismatches));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;
