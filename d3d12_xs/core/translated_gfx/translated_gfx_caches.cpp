@@ -395,6 +395,13 @@ struct TableUmaProfCounters {
     std::atomic<UINT64> revalidateHits{0ull};
     std::atomic<UINT64> revalidateFallbacks{0ull};
     std::atomic<UINT64> summarySourceRejects{0ull};
+    // Face-texture defect-6 evidence (diagnostic only, no behavior change):
+    // compare the summary view's own title address against the registration
+    // the upload source was resolved from.
+    std::atomic<UINT64> viewAddrChecked{0ull};
+    std::atomic<UINT64> viewAddrNativeMismatch{0ull};
+    std::atomic<UINT64> viewAddrBaseMismatch{0ull};
+    std::atomic<UINT64> viewAddrUnresolved{0ull};
 };
 
 TableUmaProfCounters g_tableUmaProf{};
@@ -1285,7 +1292,8 @@ static void SyncTranslatedTableUmaTexturesImpl(
     // identically; only the way the resource/view was obtained differs.
     const auto syncUmaTextureResource = [&](ID3D12Resource* rawRes,
                                             const D3D12_RESOURCE_DESC& nativeDesc,
-                                            bool tokenNeedsTexMut) noexcept {
+                                            bool tokenNeedsTexMut,
+                                            UINT64 viewTitleAddr = 0ull) noexcept {
         if (!recencyFrameSynced) {
             recencyFrame = SyncRecencyFrameForTranslatedDraw(list);
             recencyFrameSynced = true;
@@ -1331,6 +1339,20 @@ static void SyncTranslatedTableUmaTexturesImpl(
                 backingBytes = umaMeta.backingBytes;
                 scarlettDesc = umaMeta.scarlettDesc;
                 hasUmaSource = true;
+            }
+        }
+
+        if (viewTitleAddr != 0ull && list.resourceRegistry) {
+            g_tableUmaProf.viewAddrChecked.fetch_add(1ull, std::memory_order_relaxed);
+            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry byAddr{};
+            pc_compat::ScarlettResourceAddressRegistry::ResolveOptions vaOpts{};
+            vaOpts.preferredDimension = nativeDesc.Dimension;
+            if (!list.resourceRegistry->ResolveAny(viewTitleAddr, byAddr, vaOpts)) {
+                g_tableUmaProf.viewAddrUnresolved.fetch_add(1ull, std::memory_order_relaxed);
+            } else if (byAddr.native.Get() != rawRes) {
+                g_tableUmaProf.viewAddrNativeMismatch.fetch_add(1ull, std::memory_order_relaxed);
+            } else if (hasUmaSource && titleBaseAddr != byAddr.baseAddress) {
+                g_tableUmaProf.viewAddrBaseMismatch.fetch_add(1ull, std::memory_order_relaxed);
             }
         }
 
@@ -1771,7 +1793,7 @@ static void SyncTranslatedTableUmaTexturesImpl(
                 g_tableUmaProf.seenHit.fetch_add(1ull, std::memory_order_relaxed);
                 continue;
             }
-            syncUmaTextureResource(rawRes, entry.nativeDesc, summaryNeedsTexMut);
+            syncUmaTextureResource(rawRes, entry.nativeDesc, summaryNeedsTexMut, entry.titleAddr);
         }
         return;
     }
@@ -2602,7 +2624,7 @@ bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) n
         "[pc_compat][tbl_uma_prof] tex=%.2fms buf=%.2fms calls=%llu tblHit=%llu seenHit=%llu "
         "bufTokSkip=%llu tokDedup=%llu nonTexHit=%llu inspect=%llu cohHit=%llu "
         "allZero=%llu unread=%llu hash=%llu up=%llu sum=%llu sumFb=%llu "
-        "revalHit=%llu revalFb=%llu sumSrcRej=%llu\n",
+        "revalHit=%llu revalFb=%llu sumSrcRej=%llu vaChk=%llu vaNatMis=%llu vaBaseMis=%llu vaUnres=%llu\n",
         loadMs(g_tableUmaProf.computeTexTicks),
         loadMs(g_tableUmaProf.computeBufTicks),
         loadUll(g_tableUmaProf.texCalls),
@@ -2621,7 +2643,11 @@ bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) n
         loadUll(g_tableUmaProf.summaryFallbacks),
         loadUll(g_tableUmaProf.revalidateHits),
         loadUll(g_tableUmaProf.revalidateFallbacks),
-        loadUll(g_tableUmaProf.summarySourceRejects));
+        loadUll(g_tableUmaProf.summarySourceRejects),
+        loadUll(g_tableUmaProf.viewAddrChecked),
+        loadUll(g_tableUmaProf.viewAddrNativeMismatch),
+        loadUll(g_tableUmaProf.viewAddrBaseMismatch),
+        loadUll(g_tableUmaProf.viewAddrUnresolved));
     return n > 0;
 }
 
