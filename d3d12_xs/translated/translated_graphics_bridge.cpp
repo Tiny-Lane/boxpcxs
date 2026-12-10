@@ -1,5 +1,6 @@
 #include "translated_graphics_bridge.h"
 #include "graphics_warm_record.h"
+#include "translated_pso_cache_entries.h"
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
 #include "../../common/win32_file_path.h"
@@ -424,16 +425,7 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     // title never staged the addressed dword, the constant is unbound and
     // the collector rejects the draw instead of indexing the base view.
     const auto getConstDwordStrict = [&](uint8_t slot, uint32_t dword, uint32_t& out) noexcept -> bool {
-        if (dword >= scarlett_compute::StagedRootConstants::kMaxDwordsPerParam || !ctx.constants) {
-            return false;
-        }
-        const UINT32* words = nullptr;
-        UINT count = 0;
-        if (!ctx.constants->TryGetPadded(slot, words, count) || dword >= count) {
-            return false;
-        }
-        out = words[dword];
-        return true;
+        return ctx.constants && ctx.constants->TryGetWrittenDword(slot, dword, out);
     };
 
     bool anyStageUsesMemoryBase = false;
@@ -1399,7 +1391,7 @@ bool AttachRectListGs(
     D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
     std::shared_ptr<const RectListGsBlob>& outGsBlob)
 {
-    auto gsBlob = AcquireGlobalRectListGsCache().GetOrSynthesize(tmpl.primaryDxil, tmpl.psDxil);
+    auto gsBlob = AcquireGlobalRectListGsCache().GetOrSynthesize(tmpl.primaryDxil.Bytes(), tmpl.psDxil.Bytes());
     if (!gsBlob || !gsBlob->Valid()) {
         return false;
     }
@@ -1996,7 +1988,7 @@ struct GraphicsTemplateStore {
         mutable std::shared_mutex mutex;
         std::unordered_map<
             GraphicsTemplateKey,
-            std::shared_ptr<const cache::PackCache::PreparedGraphicsTemplate>,
+            cache::detail::PsoCacheEntry<std::shared_ptr<const cache::PackCache::PreparedGraphicsTemplate>>,
             GraphicsTemplateKeyHash>
             entries;
     };
@@ -2025,7 +2017,8 @@ struct GraphicsTemplateStore {
             std::shared_lock lock(shard.mutex);
             const auto it = shard.entries.find(key);
             if (it != shard.entries.end()) {
-                return it->second;
+                it->second.Touch();
+                return it->second.value;
             }
         }
         // Misses are serialized only within one of 32 shards. Recheck before
@@ -2033,7 +2026,8 @@ struct GraphicsTemplateStore {
         // of the same shader pair must not create duplicate native objects.
         std::unique_lock lock(shard.mutex);
         if (const auto it = shard.entries.find(key); it != shard.entries.end()) {
-            return it->second;
+            it->second.Touch();
+            return it->second.value;
         }
         cache::PackCache::PreparedGraphicsTemplate raw{};
         const HRESULT hr = pack.PrepareGraphicsTemplateFromEntries(
@@ -2044,10 +2038,10 @@ struct GraphicsTemplateStore {
         }
         auto candidate = std::make_shared<const cache::PackCache::PreparedGraphicsTemplate>(std::move(raw));
         if (shard.entries.size() >= maxPerShard) {
-            shard.entries.clear();
+            cache::detail::EvictOnePsoCacheEntry(shard.entries);
         }
         const auto [it, inserted] = shard.entries.try_emplace(key, std::move(candidate));
-        return it->second;
+        return it->second.value;
     }
     catch (...) {
         return nullptr;
@@ -2223,7 +2217,7 @@ try
     outPrepared.desc.GS = {};
     if (spec->isMesh) {
         outPrepared.desc.PrimitiveTopologyType = cache::detail::ResolveMeshOutputTopologyType(
-            outPrepared.tmpl->primaryDxil, outPrepared.desc.PrimitiveTopologyType);
+            outPrepared.tmpl->primaryDxil.Bytes(), outPrepared.desc.PrimitiveTopologyType);
     } else {
         outPrepared.desc.PrimitiveTopologyType = cache::detail::SanitizeGraphicsPrimitiveTopologyType(
             outPrepared.desc.PrimitiveTopologyType);

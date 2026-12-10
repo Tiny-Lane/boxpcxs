@@ -4,6 +4,7 @@
 #include "translated/compute_resource_access.h"
 #include "translated/graphics_resource_access.h"
 #include "translated/translated_rectlist.h"
+#include "translated/translated_pso_cache_entries.h"
 #include "test_common_runner.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/environment_process_fixture.h"
@@ -17,6 +18,7 @@
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -29,6 +31,12 @@ constexpr size_t kIndex = 68u;
 constexpr size_t kPayload = kHeader + 2u * kIndex;
 constexpr size_t kDxil = 68u;
 constexpr size_t kRecord = 108u + 16u + kDxil;
+
+DxilBytecode MakeOwnedTestDxil(std::vector<uint8_t> bytes)
+{
+    const auto storage = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+    return DxilBytecode(storage, *storage);
+}
 
 template<typename T>
 void Put(std::vector<uint8_t>& bytes, size_t offset, T value)
@@ -287,7 +295,7 @@ bool TestGraphicsResourceAccess()
         record.stage = kind;
         record.featureMask = kFeatSlotStrides | kFeatSlotTableStrides | kFeatRootIndexedViews;
         record.userData.emplace_back().rootKind = kRootKindTable;
-        record.dxil = MakePsv0(kind, 4u); // Raw SRV
+        record.dxil = MakeOwnedTestDxil(MakePsv0(kind, 4u)); // Raw SRV
         stage = MakeTranslatedStagePlan(record, 0u);
         ok = stage.psv0.parsed && stage.psv0.srvCount == 1u && ok;
         auto access = ClassifyGraphicsUavAccess(plan);
@@ -429,6 +437,50 @@ bool Check(const char* name, const std::vector<uint8_t>& bytes, Expected expecte
     std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
     return ok;
 }
+
+bool CheckMappedDxilLifetime()
+{
+    const auto bytes = MakePack();
+    TempFile file;
+    PackCache pack;
+    if (!file.path[0] || !file.Write(bytes) || !pack.Open(file.path)) return false;
+    std::array<uint8_t, 32> sha{};
+    sha[0] = 1u;
+    const auto* entry = pack.FindIndexEntry(Stage::Compute, sha);
+    TranslatedShaderRecord first{}, second{};
+    if (!entry || !pack.LoadRecordFromEntry(*entry, first) || !pack.LoadRecordFromEntry(*entry, second) ||
+        first.dxil.size() != kDxil || first.dxil.data() != second.dxil.data()) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(first.dxil.data(), &region, sizeof(region)) ||
+        region.State != MEM_COMMIT || region.Type != MEM_MAPPED) {
+        return false;
+    }
+    const auto expected = std::span<const uint8_t>(bytes).subspan(kPayload + 124u, kDxil);
+    DxilBytecode retained = std::move(first.dxil);
+    pack.Close();
+    second = {};
+    // A prepared PSO can still read the original file bytes after cache
+    // teardown. This is a mapped range, not a heap copy in the record.
+    return first.dxil.empty() &&
+        std::equal(retained.Bytes().begin(), retained.Bytes().end(), expected.begin(), expected.end());
+}
+
+bool CheckPsoCacheSecondChance()
+{
+    std::unordered_map<int, detail::PsoCacheEntry<int>> entries;
+    entries.try_emplace(1, 11);
+    entries.try_emplace(2, 22);
+    entries.try_emplace(3, 33);
+    detail::EvictOnePsoCacheEntry(entries);
+    if (entries.size() != 2u) return false;
+    const int active = entries.begin()->first;
+    entries.at(active).Touch();
+    detail::EvictOnePsoCacheEntry(entries);
+    return entries.size() == 1u && entries.contains(active) && entries.at(active).value == 11 * active;
+}
+
 bool CheckCanonicalLookup()
 {
     auto bytes = MakePack();
@@ -1195,8 +1247,8 @@ bool CheckExactHostPsoIdentity()
     // Cache identity must survive allocations/processes, but change when
     // host code, root layout, shader stage, or fixed state changes.
     TranslatedShaderRecord a{}, b{};
-    a.dxil = {1u, 2u, 3u};
-    b.dxil = a.dxil;
+    a.dxil = MakeOwnedTestDxil({1u, 2u, 3u});
+    b.dxil = MakeOwnedTestDxil({1u, 2u, 3u});
     const uint8_t root[] = {4u, 5u, 6u};
     const uint8_t changedRoot[] = {4u, 5u, 7u};
     StageSynthesisInput sa[] = {{&a, D3D12_SHADER_VISIBILITY_ALL}};
@@ -1204,7 +1256,7 @@ bool CheckExactHostPsoIdentity()
     const auto identity = HostPipelineIdentity(root, sizeof(root), sa);
     bool stable = identity == HostPipelineIdentity(root, sizeof(root), sb) &&
         identity != HostPipelineIdentity(changedRoot, sizeof(changedRoot), sa);
-    b.dxil[0] ^= 1u;
+    b.dxil = MakeOwnedTestDxil({0u, 2u, 3u});
     stable = stable && identity != HostPipelineIdentity(root, sizeof(root), sb);
     b.dxil = a.dxil;
     sb[0].visibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -1575,6 +1627,12 @@ int main(int argc, char** argv)
          [&](const tr::CaseContext&) {
              return wrap(CheckExactHostPsoIdentity(), "exact host PSO identity failed");
          }},
+        {"mapped_dxil_lifetime", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Two loads share one mapped DXIL range that survives PackCache close",
+         [&](const tr::CaseContext&) { return wrap(CheckMappedDxilLifetime(), "mapped DXIL lifetime failed"); }},
+        {"pso_cache_second_chance", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Capacity eviction retains recently used entries",
+         [&](const tr::CaseContext&) { return wrap(CheckPsoCacheSecondChance(), "PSO second-chance eviction failed"); }},
         {"stable_pipeline_library_contract", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "Stable pipeline library header validation and stale temp sweep",
          [&](const tr::CaseContext&) {

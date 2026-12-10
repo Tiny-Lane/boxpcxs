@@ -154,6 +154,7 @@ inline constexpr uint32_t kPreciseDirectHeapSubBits =
     kFeatDirectSamplerHeap | kResourceKindDirectHeapBits;
 inline constexpr uint32_t kPreciseDirectHeapFeatureBits =
     kFeatPreciseDirectHeapClass | kPreciseDirectHeapSubBits;
+inline constexpr uint32_t kBvhEmptyBranchTargetFlag = 1u << 3u;
 inline constexpr uint32_t kPreciseDirectHeapTargetFlag = 1u << 4u;
 inline constexpr uint32_t kResourceKindClassTargetFlag = 1u << 5u;
 inline constexpr uint32_t kHwRtRayQueryTargetFlag = 1u << 6u;
@@ -400,6 +401,10 @@ struct PackHeader {
     {
         return (targetFlags & pc_compat::kHalfViewsTargetFlag) != 0u;
     }
+    [[nodiscard]] bool HasBvhEmptyBranch() const noexcept
+    {
+        return (targetFlags & kBvhEmptyBranchTargetFlag) != 0u;
+    }
     [[nodiscard]] bool HasPreciseDirectHeap() const noexcept
     {
         return (targetFlags & kPreciseDirectHeapTargetFlag) != 0u;
@@ -508,6 +513,27 @@ struct HwRtTlasBinding {
     uint32_t tableDword = 0u; // Dword offset within the table holding the TLAS descriptor
 };
 
+// An immutable DXIL range pins its backing mapping or owned file read. Keep
+// the range with the prepared PSO so native descriptors remain valid through
+// cache eviction, async compilation, and PackCache teardown.
+class DxilBytecode {
+public:
+    DxilBytecode() noexcept = default;
+
+    template<class Owner>
+    DxilBytecode(const std::shared_ptr<Owner>& storage, std::span<const uint8_t> bytes) noexcept
+        : data_(storage, bytes.data()), size_(bytes.size()) {}
+
+    [[nodiscard]] const uint8_t* data() const noexcept { return data_.get(); }
+    [[nodiscard]] size_t size() const noexcept { return data_ ? size_ : 0u; }
+    [[nodiscard]] bool empty() const noexcept { return size() == 0u; }
+    [[nodiscard]] std::span<const uint8_t> Bytes() const noexcept { return {data(), size()}; }
+
+private:
+    std::shared_ptr<const uint8_t> data_;
+    size_t size_ = 0u;
+};
+
 struct TranslatedShaderRecord {
     Stage stage = Stage::Compute;
     uint32_t targetFlags = 0u;
@@ -523,7 +549,7 @@ struct TranslatedShaderRecord {
     std::vector<uint8_t> rootSrvs;
     std::vector<uint8_t> rootUavs;
     std::vector<RootIndexedViewSpec> rootIndexedViews;
-    std::vector<uint8_t> dxil;
+    DxilBytecode dxil;
     std::vector<TranslatedTableSpan> tableSpans;
     std::vector<pc_compat::HalfViewPlace> halfViews;
     std::vector<HwRtTlasBinding> tlasBindings;
@@ -603,25 +629,16 @@ struct TranslatedStagePlan {
         return false;
     }
 
-    // Evaluates the view-heap descriptor offset relative to table base for one
-    // RootIndexedViewSpec (32B/view). Out-of-range shifts, unaligned byte
-    // addresses, and results above the descriptor-index range return the
-    // UINT32_MAX sentinel so the collector rejects the draw instead of
-    // silently truncating to a neighbouring descriptor.
+    // Victory emits a wrapping i32 byte address and a logical right shift by
+    // five. Match that calculation before the caller checks the table span.
     [[nodiscard]] static constexpr uint32_t EvaluateRootIndexedDescriptorIndex(
         const RootIndexedViewSpec& spec, uint32_t constantValue) noexcept
     {
         if (static_cast<uint32_t>(spec.shift) > 31u) {
             return (std::numeric_limits<uint32_t>::max)();
         }
-        const uint64_t byteAddr =
-            static_cast<uint64_t>(spec.byteOffset) +
-            (static_cast<uint64_t>(constantValue) << static_cast<uint32_t>(spec.shift));
-        const uint64_t relIndex = byteAddr / 32u;
-        if (byteAddr % 32u != 0u || relIndex >= (std::numeric_limits<uint32_t>::max)()) {
-            return (std::numeric_limits<uint32_t>::max)();
-        }
-        return static_cast<uint32_t>(relIndex);
+        const uint32_t byteAddr = spec.byteOffset + (constantValue << spec.shift);
+        return byteAddr >> 5u;
     }
 };
 
@@ -631,7 +648,7 @@ inline TranslatedStagePlan MakeTranslatedStagePlan(TranslatedShaderRecord& recor
             std::move(record.userData), std::move(record.tableSpans),
             std::move(record.rootIndexedViews), std::move(record.halfViews),
             std::move(record.tlasBindings)};
-    ParseShaderPsv0Counts(record.dxil, plan.psv0);
+    ParseShaderPsv0Counts(record.dxil.Bytes(), plan.psv0);
     return plan;
 }
 
@@ -1886,8 +1903,8 @@ public:
     struct PreparedGraphicsTemplate {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> translatedRoot;
         std::shared_ptr<const TranslatedGraphicsPlan> basePlanTemplate;
-        std::vector<uint8_t> primaryDxil;
-        std::vector<uint8_t> psDxil;
+        DxilBytecode primaryDxil;
+        DxilBytecode psDxil;
     };
 
     static std::shared_ptr<const TranslatedGraphicsPlan> CloneGraphicsPlanWithFixedState(
@@ -1907,7 +1924,7 @@ public:
         const PackIndexEntry& entry,
         Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
         std::shared_ptr<const TranslatedComputePlan>& outPlan,
-        std::vector<uint8_t>& outDxil) const noexcept;
+        DxilBytecode& outDxil) const noexcept;
 
     void NoteExternalComputePsoResult(bool ok, bool fromLib) const noexcept;
     void NoteExternalGraphicsPsoResult(bool isMesh, bool ok, bool fromLib) const noexcept;
@@ -1952,8 +1969,7 @@ private:
         ShaderAuditEntry* outSnapshot) const noexcept;
 
     HANDLE file_ = INVALID_HANDLE_VALUE;
-    HANDLE fileMapping_ = nullptr;
-    const uint8_t* mappedView_ = nullptr;
+    std::shared_ptr<const uint8_t> mappedView_;
     uint64_t fileSize_ = 0ull;
     PackHeader header_{};
     uint64_t packFingerprint_ = 0ull;

@@ -785,6 +785,36 @@ bool ParsePcshRecordHeaderLayout(
     return true;
 }
 
+bool ParseIndexedPcshRecordLayout(
+    std::span<const uint8_t> raw,
+    const PackHeader& header,
+    const PackIndexEntry& entry,
+    ParsedPcshRecordLayout& layout) noexcept
+{
+    if (!ParsePcshRecordHeaderLayout(raw, static_cast<Stage>(entry.stage), layout)) {
+        return false;
+    }
+    // Sampler priming and shader/PSO loads must agree with the same index.
+    const uint32_t features = layout.featureMask;
+    return layout.targetFlags == header.targetFlags &&
+        layout.viewHeapLimit == header.viewHeapLimit &&
+        layout.rawViewsBase == header.rawViewsBase &&
+        features == entry.featureMask &&
+        (features & ~kKnownPcshFeatures) == 0u &&
+        ((features & kFeatHalfViews) == 0u || header.HasHalfViews()) &&
+        ((features & kFeatHwRtRayQuery) == 0u || header.HasHwRtRayQuery()) &&
+        ((features & kFeatBvhEmptyBranch) == 0u || header.HasBvhEmptyBranch()) &&
+        ((features & kPreciseDirectHeapFeatureBits) == 0u || header.HasPreciseDirectHeap()) &&
+        ((features & kPreciseDirectHeapSubBits) == 0u || (features & kFeatPreciseDirectHeapClass) != 0u) &&
+        ((features & kResourceKindDirectHeapBits) == 0u || header.HasResourceKindClass()) &&
+        ((features & (kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead)) == 0u ||
+         (features & kFeatDirectResourceHeapRead) != 0u) &&
+        ((features & (kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav)) == 0u ||
+         (features & kFeatDirectResourceHeapUav) != 0u) &&
+        std::memcmp(raw.data() + 56u, entry.sourceSha256.data(), entry.sourceSha256.size()) == 0 &&
+        std::memcmp(raw.data() + 88u, entry.sourceDxbcHash.data(), entry.sourceDxbcHash.size()) == 0;
+}
+
 bool AcquirePackRecordSpan(
     HANDLE file,
     const uint8_t* mappedView,
@@ -793,11 +823,11 @@ bool AcquirePackRecordSpan(
     std::vector<uint8_t>& ownedRaw,
     std::span<const uint8_t>& outSpan)
 {
-    if (entry.recordSize < kRecordHeaderBytes || entry.recordSize > kMaxRecordBytes) {
+    if (entry.recordSize < kRecordHeaderBytes || entry.recordSize > kMaxRecordBytes ||
+        entry.recordOffset > fileSize || entry.recordSize > fileSize - entry.recordOffset) {
         return false;
     }
-    if (mappedView && entry.recordOffset <= fileSize &&
-        entry.recordSize <= fileSize - entry.recordOffset) {
+    if (mappedView) {
         outSpan = std::span<const uint8_t>(mappedView + entry.recordOffset, entry.recordSize);
         return true;
     }
@@ -810,14 +840,10 @@ bool AcquirePackRecordSpan(
 }
 
 bool ParsePcshRecord(std::span<const uint8_t> raw, Stage expectedStage,
-                     TranslatedShaderRecord& out) noexcept
+                     const ParsedPcshRecordLayout& layout,
+                     TranslatedShaderRecord& out, std::span<const uint8_t>& dxil) noexcept
 try
 {
-    out = {};
-    ParsedPcshRecordLayout layout{};
-    if (!ParsePcshRecordHeaderLayout(raw, expectedStage, layout)) {
-        return false;
-    }
     const uint8_t* p = raw.data();
     out.stage = expectedStage;
     out.targetFlags = layout.targetFlags;
@@ -877,7 +903,6 @@ try
         off += 12u;
     }
 
-    out.dxil.assign(p + layout.dxilOffset, p + layout.trailerOffset);
     const bool allowResourceKindClass = (layout.targetFlags & kResourceKindClassTargetFlag) != 0u;
     const bool allowRawTailProof = expectedStage == Stage::Compute && allowResourceKindClass &&
         layout.rawViewsBase != 0u &&
@@ -1009,10 +1034,12 @@ try
             }
         }
     }
-    if (!ValidateDxilContainerStage(out.dxil, expectedStage)) {
+    const auto payload = raw.subspan(layout.dxilOffset, layout.dxilSize);
+    if (!ValidateDxilContainerStage(payload, expectedStage)) {
         out = {};
         return false;
     }
+    dxil = payload;
     return true;
 }
 catch (...) {
@@ -1145,8 +1172,7 @@ PackCache& PackCache::DefaultInstance() noexcept
 
 PackCache::PackCache(PackCache&& other) noexcept
     : file_(other.file_),
-      fileMapping_(other.fileMapping_),
-      mappedView_(other.mappedView_),
+      mappedView_(std::move(other.mappedView_)),
       fileSize_(other.fileSize_),
       header_(other.header_),
       packFingerprint_(other.packFingerprint_),
@@ -1154,8 +1180,6 @@ PackCache::PackCache(PackCache&& other) noexcept
       audit_(std::move(other.audit_))
 {
     other.file_ = INVALID_HANDLE_VALUE;
-    other.fileMapping_ = nullptr;
-    other.mappedView_ = nullptr;
     other.fileSize_ = 0ull;
     other.packFingerprint_ = 0ull;
 }
@@ -1269,11 +1293,10 @@ try
         if (mapping) {
             const void* view = MapViewOfFile(
                 mapping, FILE_MAP_READ, 0u, 0u, static_cast<size_t>(totalBytes));
+            // The view retains the section after its mapping handle is closed.
+            CloseHandle(mapping);
             if (view) {
-                fileMapping_ = mapping;
-                mappedView_ = static_cast<const uint8_t*>(view);
-            } else {
-                CloseHandle(mapping);
+                mappedView_.reset(static_cast<const uint8_t*>(view), &UnmapViewOfFile);
             }
         }
     }
@@ -1286,14 +1309,7 @@ catch (...) {
 
 void PackCache::Close() noexcept
 {
-    if (mappedView_) {
-        UnmapViewOfFile(mappedView_);
-        mappedView_ = nullptr;
-    }
-    if (fileMapping_) {
-        CloseHandle(fileMapping_);
-        fileMapping_ = nullptr;
-    }
+    mappedView_.reset();
     if (file_ != INVALID_HANDLE_VALUE) {
         CloseHandle(file_);
         file_ = INVALID_HANDLE_VALUE;
@@ -1444,38 +1460,29 @@ catch (...) {
 bool PackCache::LoadRecordFromEntry(const PackIndexEntry& entry, TranslatedShaderRecord& out) const noexcept
 try
 {
+    out = {};
     if (!IsLoaded()) {
         return false;
     }
     std::vector<uint8_t> ownedRaw;
     std::span<const uint8_t> rawSpan;
-    if (!AcquirePackRecordSpan(file_, mappedView_, fileSize_, entry, ownedRaw, rawSpan)) {
+    if (!AcquirePackRecordSpan(file_, mappedView_.get(), fileSize_, entry, ownedRaw, rawSpan)) {
         return false;
     }
     bytesRead_.fetch_add(entry.recordSize, std::memory_order_relaxed);
-    // Every consumer (including lazy PSO template preparation) must validate
-    // the record against the index used for lookup and feature gating.
-    if (!ParsePcshRecord(rawSpan, static_cast<Stage>(entry.stage), out) ||
-        out.targetFlags != header_.targetFlags ||
-        out.viewHeapLimit != header_.viewHeapLimit ||
-        out.rawViewsBase != header_.rawViewsBase ||
-        (out.featureMask & ~kKnownPcshFeatures) != 0u ||
-        ((out.featureMask & kFeatHalfViews) != 0u && !header_.HasHalfViews()) ||
-        ((out.featureMask & kFeatHwRtRayQuery) != 0u && !header_.HasHwRtRayQuery()) ||
-        ((out.featureMask & kFeatBvhEmptyBranch) != 0u && (header_.targetFlags & 8u) == 0u) ||
-        ((out.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
-        ((out.featureMask & kPreciseDirectHeapSubBits) != 0u &&
-         (out.featureMask & kFeatPreciseDirectHeapClass) == 0u) ||
-        ((out.featureMask & kResourceKindDirectHeapBits) != 0u && !header_.HasResourceKindClass()) ||
-        ((out.featureMask & (kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead)) != 0u &&
-         (out.featureMask & kFeatDirectResourceHeapRead) == 0u) ||
-        ((out.featureMask & (kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav)) != 0u &&
-         (out.featureMask & kFeatDirectResourceHeapUav) == 0u) ||
-        out.sourceSha256 != entry.sourceSha256 ||
-        out.sourceDxbcHash != entry.sourceDxbcHash ||
-        out.featureMask != entry.featureMask) {
+    std::span<const uint8_t> dxil;
+    ParsedPcshRecordLayout layout{};
+    if (!ParseIndexedPcshRecordLayout(rawSpan, header_, entry, layout) ||
+        !ParsePcshRecord(rawSpan, static_cast<Stage>(entry.stage), layout, out, dxil)) {
         out = {};
         return false;
+    }
+    if (ownedRaw.empty()) {
+        out.dxil = DxilBytecode(mappedView_, dxil);
+    } else {
+        // Retain the file read itself when no mapped view is available.
+        const auto storage = std::make_shared<const std::vector<uint8_t>>(std::move(ownedRaw));
+        out.dxil = DxilBytecode(storage, dxil);
     }
     return true;
 }
@@ -1504,29 +1511,11 @@ try
     for (const auto& entry : index_) {
         if ((entry.featureMask & kFeatStaticSamplers) == 0u) continue;
         std::span<const uint8_t> rawSpan;
-        if (!AcquirePackRecordSpan(file_, mappedView_, fileSize_, entry, ownedRaw, rawSpan)) {
+        if (!AcquirePackRecordSpan(file_, mappedView_.get(), fileSize_, entry, ownedRaw, rawSpan)) {
             return E_FAIL;
         }
         ParsedPcshRecordLayout layout{};
-        if (!ParsePcshRecordHeaderLayout(rawSpan, static_cast<Stage>(entry.stage), layout) ||
-            layout.targetFlags != header_.targetFlags ||
-            layout.viewHeapLimit != header_.viewHeapLimit ||
-            layout.rawViewsBase != header_.rawViewsBase ||
-            layout.featureMask != entry.featureMask ||
-            (layout.featureMask & ~kKnownPcshFeatures) != 0u ||
-            ((layout.featureMask & kFeatHalfViews) != 0u && !header_.HasHalfViews()) ||
-            ((layout.featureMask & kFeatHwRtRayQuery) != 0u && !header_.HasHwRtRayQuery()) ||
-            ((layout.featureMask & kFeatBvhEmptyBranch) != 0u && (header_.targetFlags & 8u) == 0u) ||
-            ((layout.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
-            ((layout.featureMask & kPreciseDirectHeapSubBits) != 0u &&
-             (layout.featureMask & kFeatPreciseDirectHeapClass) == 0u) ||
-            ((layout.featureMask & kResourceKindDirectHeapBits) != 0u && !header_.HasResourceKindClass()) ||
-            ((layout.featureMask & (kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead)) != 0u &&
-             (layout.featureMask & kFeatDirectResourceHeapRead) == 0u) ||
-            ((layout.featureMask & (kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav)) != 0u &&
-             (layout.featureMask & kFeatDirectResourceHeapUav) == 0u) ||
-            std::memcmp(rawSpan.data() + 56u, entry.sourceSha256.data(), 32u) != 0 ||
-            std::memcmp(rawSpan.data() + 88u, entry.sourceDxbcHash.data(), 16u) != 0) {
+        if (!ParseIndexedPcshRecordLayout(rawSpan, header_, entry, layout)) {
             return E_FAIL;
         }
         const size_t sampOff = static_cast<size_t>(kRecordHeaderBytes) +
@@ -1698,12 +1687,12 @@ HRESULT PackCache::PrepareComputeFromEntry(
     const PackIndexEntry& entry,
     Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
     std::shared_ptr<const TranslatedComputePlan>& outPlan,
-    std::vector<uint8_t>& outDxil) const noexcept
+    DxilBytecode& outDxil) const noexcept
 try
 {
     outRootSig.Reset();
     outPlan.reset();
-    outDxil.clear();
+    outDxil = {};
     if (!device || entry.stage != static_cast<uint32_t>(Stage::Compute)) {
         return E_INVALIDARG;
     }
@@ -1901,7 +1890,7 @@ try
     // Phase 1: Prepare (immutable root signature, binding plan, and DXIL).
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs;
     std::shared_ptr<const TranslatedComputePlan> plan;
-    std::vector<uint8_t> dxil;
+    DxilBytecode dxil;
     HRESULT hr = PrepareComputeFromEntry(device, *entry, rs, plan, dxil);
     if (hr != S_OK || !rs || !plan || dxil.empty()) {
         computePsoFailed_.fetch_add(1ull, std::memory_order_relaxed);

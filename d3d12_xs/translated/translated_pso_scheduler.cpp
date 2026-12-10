@@ -2742,7 +2742,7 @@ try
     }
     ComPtr<ID3D12RootSignature> root;
     std::shared_ptr<const TranslatedComputePlan> plan;
-    std::vector<uint8_t> dxil;
+    DxilBytecode dxil;
     const HRESULT prepHr = pack.PrepareComputeFromEntry(device, entry, root, plan, dxil);
     if (FAILED(prepHr) || !root || !plan || dxil.empty()) {
         return FAILED(prepHr) ? prepHr : E_FAIL;

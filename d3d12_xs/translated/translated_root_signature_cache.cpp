@@ -1,5 +1,6 @@
 #include "translated_root_signature_cache.h"
 #include "../scarlett_translated_shader_cache.h"
+#include "translated_pso_cache_entries.h"
 #include "translated_runtime_helpers.h"
 
 #include <algorithm>
@@ -223,7 +224,7 @@ struct InternedRootEntry {
 #endif
 struct alignas(64) RootSigShard {
     std::shared_mutex mutex;
-    std::unordered_map<RootSigKey, InternedRootEntry, RootSigKeyHash> entries;
+    std::unordered_map<RootSigKey, detail::PsoCacheEntry<InternedRootEntry>, RootSigKeyHash> entries;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -489,9 +490,10 @@ try
         // Key equality already pins device identity, and the entry's root keeps
         // its owning device alive; Scarlett teardown clears per-device entries
         // before releasing the device (ReleaseDeviceTranslationCaches).
-        if (it != shard.entries.end() && it->second.root && it->second.serializedBlob) {
-            outRoot = it->second.root;
-            outSerializedBlob = it->second.serializedBlob;
+        if (it != shard.entries.end()) {
+            it->second.Touch();
+            outRoot = it->second.value.root;
+            outSerializedBlob = it->second.value.serializedBlob;
             pool.hits.fetch_add(1ull, std::memory_order_relaxed);
             return S_OK;
         }
@@ -522,26 +524,25 @@ try
         auto& shard = pool.shards[static_cast<size_t>(key.hash) % kRootSigShardCount];
         const std::unique_lock lock(shard.mutex);
         const auto existing = shard.entries.find(key);
-        if (existing != shard.entries.end() && existing->second.root &&
-            existing->second.serializedBlob) {
-            outRoot = existing->second.root;
-            outSerializedBlob = existing->second.serializedBlob;
+        if (existing != shard.entries.end()) {
+            existing->second.Touch();
+            outRoot = existing->second.value.root;
+            outSerializedBlob = existing->second.value.serializedBlob;
             pool.hits.fetch_add(1ull, std::memory_order_relaxed);
             return S_OK;
         }
         if (shard.entries.size() >= kMaxRootSigsPerShard) {
-            const size_t removed = shard.entries.size();
-            shard.entries.clear();
-            pool.activeEntries.fetch_sub(removed, std::memory_order_relaxed);
+            detail::EvictOnePsoCacheEntry(shard.entries);
+            pool.activeEntries.fetch_sub(1ull, std::memory_order_relaxed);
         }
-        auto [it, inserted] = shard.entries.insert_or_assign(
+        auto [it, inserted] = shard.entries.try_emplace(
             std::move(key), InternedRootEntry{created, serialized});
         if (inserted) {
             pool.activeEntries.fetch_add(1ull, std::memory_order_relaxed);
             pool.misses.fetch_add(1ull, std::memory_order_relaxed);
         }
-        outRoot = it->second.root;
-        outSerializedBlob = it->second.serializedBlob;
+        outRoot = it->second.value.root;
+        outSerializedBlob = it->second.value.serializedBlob;
         return S_OK;
     }
 

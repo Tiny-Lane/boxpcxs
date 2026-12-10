@@ -392,10 +392,10 @@ public:
     static constexpr UINT kMaxDwordsPerParam = D3D12_MAX_ROOT_COST;
 
     struct Slot {
-        bool bound = false;
-        UINT dwordCount = 0u;
+        uint64_t writtenMask = 0u;
         std::array<UINT32, kMaxDwordsPerParam> values{};
     };
+    static_assert(kMaxDwordsPerParam == 64u);
 
     HRESULT Stage(UINT paramIndex, std::span<const UINT32> src, UINT destOffset) noexcept
     {
@@ -413,24 +413,33 @@ public:
             if (!entry) return E_OUTOFMEMORY;
             slot = entry.get();
         }
-        slot->bound = true;
+        // The nonempty span check keeps the shift in [0, 63], including a full write.
+        const uint64_t srcMask = UINT64_MAX >> (kMaxDwordsPerParam - src.size());
+        slot->writtenMask |= srcMask << destOffset;
         std::memcpy(slot->values.data() + destOffset, src.data(), src.size_bytes());
-        slot->dwordCount = (std::max)(slot->dwordCount, destOffset + static_cast<UINT>(src.size()));
         return S_OK;
     }
 
     bool TryGetPadded(UINT paramIndex, const UINT32*& outPtr, UINT& outStagedCount) const noexcept
     {
-        const Slot* slot = paramIndex >= kMaxParams ? nullptr :
-            (paramIndex < inlineSlots_.size() ? &inlineSlots_[paramIndex] :
-                extendedSlots_[paramIndex - inlineSlots_.size()].get());
-        if (!slot || !slot->bound) {
+        const Slot* slot = FindSlot(paramIndex);
+        if (!slot || slot->writtenMask == 0u) {
             outPtr = nullptr;
             outStagedCount = 0u;
             return false;
         }
         outPtr = slot->values.data();
-        outStagedCount = slot->dwordCount;
+        outStagedCount = static_cast<UINT>(std::bit_width(slot->writtenMask));
+        return true;
+    }
+
+    bool TryGetWrittenDword(UINT paramIndex, UINT dword, UINT32& outValue) const noexcept
+    {
+        const Slot* slot = FindSlot(paramIndex);
+        if (!slot || dword >= kMaxDwordsPerParam || (slot->writtenMask & (uint64_t{1} << dword)) == 0u) {
+            return false;
+        }
+        outValue = slot->values[dword];
         return true;
     }
 
@@ -441,6 +450,13 @@ public:
     }
 
 private:
+    const Slot* FindSlot(UINT paramIndex) const noexcept
+    {
+        if (paramIndex >= kMaxParams) return nullptr;
+        return paramIndex < inlineSlots_.size() ? &inlineSlots_[paramIndex] :
+            extendedSlots_[paramIndex - inlineSlots_.size()].get();
+    }
+
     // Keep the common low slots allocation-free. High slots allocate only when
     // used, instead of multiplying the 64-DWORD matrix by four per command list.
     static constexpr UINT kInlineParams = 32u;

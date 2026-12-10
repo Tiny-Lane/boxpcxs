@@ -500,7 +500,7 @@ struct MaterializedComputePso {
 struct PreparedComputePso {
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
     std::shared_ptr<const TranslatedComputePlan> plan;
-    std::vector<uint8_t> dxil;
+    DxilBytecode dxil;
     std::wstring cacheKey;
     uint64_t descFingerprint = 0ull;
     std::array<uint8_t, 32> sourceSha256{};

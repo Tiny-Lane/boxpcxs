@@ -517,28 +517,31 @@ bool TestTranslatedDispatchGeometry()
         !WideDispatchSegmentationApplies(70000u, 0u, 1u, true);
 }
 
-bool TestRootIndexedDescriptorIndexFailClosed()
+bool TestRootIndexedDescriptorIndexMatchesVictory()
 {
     using RivSpec = pc_compat::translated_shader_cache::RootIndexedViewSpec;
     const auto evaluateRiv = [](const RivSpec& specArg, uint32_t value) noexcept {
         return pc_compat::translated_shader_cache::TranslatedStagePlan::
             EvaluateRootIndexedDescriptorIndex(specArg, value);
     };
-    constexpr uint32_t kOverflow = (std::numeric_limits<uint32_t>::max)();
+    constexpr uint32_t kInvalidShift = (std::numeric_limits<uint32_t>::max)();
     RivSpec spec{};
     spec.byteOffset = 64u;
     spec.shift = 5u;
     const bool okIndex = evaluateRiv(spec, 3u) == 5u;
-    const bool wrapRejected = evaluateRiv(spec, 0xFFFFFFFFu) == kOverflow;
+    const bool wrappedIndex = evaluateRiv(spec, 0xFFFFFFFFu) == 1u;
     spec.shift = 33u;
-    const bool shiftRejected = evaluateRiv(spec, 1u) == kOverflow;
+    const bool shiftRejected = evaluateRiv(spec, 1u) == kInvalidShift;
     spec.shift = 5u;
     spec.byteOffset = 48u;
-    const bool unalignedRejected = evaluateRiv(spec, 0u) == kOverflow;
-    if (!okIndex || !wrapRejected || !shiftRejected || !unalignedRejected) {
+    const bool unalignedIndex = evaluateRiv(spec, 0u) == 1u;
+    spec.shift = 0u;
+    spec.byteOffset = 0u;
+    const bool largeIndex = evaluateRiv(spec, 0xFFFFFFFFu) == 0x07FFFFFFu;
+    if (!okIndex || !wrappedIndex || !shiftRejected || !unalignedIndex || !largeIndex) {
         return false;
     }
-    std::puts("PASS Root-indexed descriptor evaluation rejects wrap, excess shift, and unaligned offsets");
+    std::puts("PASS Root-indexed descriptor evaluation matches Victory wrapping and truncation");
     return true;
 }
 
@@ -617,6 +620,10 @@ bool TestTitleRootSlotBoundaries()
     for (uint32_t i = 0; i < slots.size(); ++i) {
         const UINT32 value = 0x12340000u + slots[i];
         if (FAILED(constants.Stage(slots[i], std::span(&value, 1u), 63u))) return false;
+        UINT32 strict = 0u;
+        if (constants.TryGetWrittenDword(slots[i], 0u, strict) ||
+            !constants.TryGetWrittenDword(slots[i], 63u, strict) || strict != value ||
+            constants.TryGetWrittenDword(slots[i], 64u, strict)) return false;
         plan.userData.push_back({i, slots[i], kRootKindConstants, 0u, 63u});
     }
     const UINT32 bad = 0xDEADBEEFu;
@@ -642,7 +649,9 @@ bool TestTitleRootSlotBoundaries()
     for (const UINT slot : slots) {
         const UINT32* data = nullptr;
         UINT size = 0;
-        if (constants.TryGetPadded(slot, data, size)) return false;
+        UINT32 strict = 0u;
+        if (constants.TryGetPadded(slot, data, size) ||
+            constants.TryGetWrittenDword(slot, 63u, strict)) return false;
     }
     return true;
 }
@@ -779,7 +788,7 @@ int main(int argc, char** argv)
     std::puts("PASS descriptor token, table bounds, shadow LRU, and binding version regressions");
     if (!TestGraphicsIndirectResourceAccess() || !TestDeferredUmaTextureAliasCoverage() ||
         !TestGraphicsWarmRecord() || !TestGraphicsPendingPromotion() ||
-        !TestTranslatedDispatchGeometry() || !TestRootIndexedDescriptorIndexFailClosed() ||
+        !TestTranslatedDispatchGeometry() || !TestRootIndexedDescriptorIndexMatchesVictory() ||
         !TestGrowth() || !TestPacking() ||
         !TestFallbackSamplerReuse() || !TestRetentionIndex() ||
         !TestDepthPlaneSentinelAndPendingInvariants()) {
