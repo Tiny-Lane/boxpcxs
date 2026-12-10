@@ -12,41 +12,21 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
+
+#include "../common/title_hooks_abi.h"
 
 struct BoxPcXsTitleCodePatchV1;
 
 namespace pc_compat::cpu_isa {
 
 inline constexpr size_t kMaxLoggedRvas = 32u;
-inline constexpr size_t kSse4aWindowBytes = 24u;
+inline constexpr size_t kSse4aWindowBytes = sizeof(BoxPcXsSse4aInsertqSiteV1::window);
 inline constexpr size_t kSse4aWindowPreBytes = 8u;
 
-struct BytePatchSite {
-    size_t  offset = 0u;
-    uint8_t length = 0u;
-    uint8_t expected[8]{};
-    uint8_t replacement[8]{};
-};
-
-struct LeafReplacementSpec {
-    uint64_t       rva = 0ULL;
-    size_t         funcSize = 0u;
-    const uint8_t* expectedSha256 = nullptr; // 32 bytes
-    const uint8_t* avxPatch = nullptr;
-    size_t         avxPatchSize = 0u;
-    const uint8_t* sse2Patch = nullptr;
-    size_t         sse2PatchSize = 0u;
-};
-
-struct Sse4aInsertqSiteDescriptor {
-    uint64_t rva = 0ULL;
-    size_t   insnLen = 0u;
-    uint8_t  dstIdx = 0u;
-    uint8_t  srcIdx = 0u;
-    uint8_t  imm0 = 0u;
-    uint8_t  imm1 = 0u;
-    uint8_t  window[kSse4aWindowBytes]{};
-};
+using BytePatchSite = BoxPcXsBytePatchSiteV1;
+using LeafReplacementSpec = BoxPcXsLeafReplacementSpecV1;
+using Sse4aInsertqSiteDescriptor = BoxPcXsSse4aInsertqSiteV1;
 
 enum class Mode : uint8_t {
     Auto = 0,  // Plan 1 hot-patch + Plan 2 VEH fallback
@@ -145,14 +125,12 @@ bool TryInstallByteSitesPatchInModule(
     uint64_t rva,
     size_t funcSize,
     const uint8_t expectedSha256[32],
-    const BytePatchSite* sites,
-    size_t siteCount,
+    std::span<const BytePatchSite> sites,
     size_t* outPatchedSites = nullptr) noexcept;
 
 bool TryInstallSse4aInsertqSitesInModule(
     HMODULE module,
-    const Sse4aInsertqSiteDescriptor* sites,
-    size_t siteCount,
+    std::span<const Sse4aInsertqSiteDescriptor> sites,
     size_t* outPatchedSites = nullptr,
     void** outTrampolinePage = nullptr) noexcept;
 

@@ -1129,16 +1129,6 @@ bool CopyMappedBytesGuarded(UINT64 cpuVa, const void* src, SIZE_T bytes) noexcep
 
 } // namespace
 
-extern "C" {
-
-struct XMemCompatWriteRun {
-    UINT64 offsetInPage;
-    const void* src;
-    SIZE_T bytes;
-};
-
-} // extern "C"
-
 namespace {
 
 bool CopyMappedRunsGuarded(UINT64 baseCpuVa, const XMemCompatWriteRun* runs, SIZE_T runCount) noexcept {
@@ -1238,11 +1228,6 @@ PVOID WINAPI XMemCompatOpenStaticGraphicsView(UINT64 address, SIZE_T bytes) {
         return view;
     }
 }
-
-struct XMemCompatPageIdentityEntry {
-    UINT64 cpuVa;
-    UINT64 physicalPfn;
-};
 
 // Internal bridge; caller splits ranges at 64 KiB boundaries.
 int WINAPI XMemCompatQueryMappedIdentity(UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64* identity) {

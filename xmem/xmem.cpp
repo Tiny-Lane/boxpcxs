@@ -5,9 +5,7 @@
 #include "../cpu_isa_compat/cpu_isa_compat.h"
 
 #include <cstdlib>
-#include <cstring>
 #include <mutex>
-#include <vector>
 
 using namespace pc_compat::xmem;
 
@@ -24,16 +22,8 @@ int __cdecl HostTryInstallLeafPatch(
     if (!spec) {
         return 0;
     }
-    pc_compat::cpu_isa::LeafReplacementSpec s{};
-    s.rva = spec->rva;
-    s.funcSize = spec->funcSize;
-    s.expectedSha256 = spec->expectedSha256;
-    s.avxPatch = spec->avxPatch;
-    s.avxPatchSize = spec->avxPatchSize;
-    s.sse2Patch = spec->sse2Patch;
-    s.sse2PatchSize = spec->sse2PatchSize;
     return pc_compat::cpu_isa::TryInstallLeafPatchInModule(
-               module, s, static_cast<pc_compat::cpu_isa::IsaKind>(isaKind), outPatchSize)
+               module, *spec, static_cast<pc_compat::cpu_isa::IsaKind>(isaKind), outPatchSize)
         ? 1
         : 0;
 }
@@ -49,15 +39,8 @@ int __cdecl HostTryInstallByteSitesPatch(
     if (!sites || siteCount == 0u) {
         return 0;
     }
-    std::vector<pc_compat::cpu_isa::BytePatchSite> converted(siteCount);
-    for (size_t i = 0u; i < siteCount; ++i) {
-        converted[i].offset = sites[i].offset;
-        converted[i].length = sites[i].length;
-        std::memcpy(converted[i].expected, sites[i].expected, sizeof(converted[i].expected));
-        std::memcpy(converted[i].replacement, sites[i].replacement, sizeof(converted[i].replacement));
-    }
     return pc_compat::cpu_isa::TryInstallByteSitesPatchInModule(
-               module, rva, funcSize, expectedSha256, converted.data(), converted.size(), outPatchedSites)
+               module, rva, funcSize, expectedSha256, {sites, siteCount}, outPatchedSites)
         ? 1
         : 0;
 }
@@ -71,18 +54,8 @@ int __cdecl HostTryInstallSse4aInsertqSites(
     if (!sites || siteCount == 0u) {
         return 0;
     }
-    std::vector<pc_compat::cpu_isa::Sse4aInsertqSiteDescriptor> converted(siteCount);
-    for (size_t i = 0u; i < siteCount; ++i) {
-        converted[i].rva = sites[i].rva;
-        converted[i].insnLen = sites[i].insnLen;
-        converted[i].dstIdx = sites[i].dstIdx;
-        converted[i].srcIdx = sites[i].srcIdx;
-        converted[i].imm0 = sites[i].imm0;
-        converted[i].imm1 = sites[i].imm1;
-        std::memcpy(converted[i].window, sites[i].window, sizeof(converted[i].window));
-    }
     return pc_compat::cpu_isa::TryInstallSse4aInsertqSitesInModule(
-               module, converted.data(), converted.size(), outPatchedSites, outTrampolinePage)
+               module, {sites, siteCount}, outPatchedSites, outTrampolinePage)
         ? 1
         : 0;
 }

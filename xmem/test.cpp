@@ -1609,14 +1609,9 @@ static bool TestPhysicalSectionAccounting(HMODULE dll, const XMemExports& api) {
 }
 
 static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& api) {
-    struct WriteRun {
-        UINT64 offsetInPage;
-        const void* src;
-        SIZE_T bytes;
-    };
-    using QueryIdentityFn = int(WINAPI*)(UINT64, UINT64, SIZE_T, UINT64*);
-    using WriteRunsFn = BOOL(WINAPI*)(UINT64, UINT64, UINT64, SIZE_T, const WriteRun*, SIZE_T);
-    using CommitRangeFn = BOOL(WINAPI*)(UINT64, SIZE_T);
+    using QueryIdentityFn = decltype(&XMemCompatQueryMappedIdentity);
+    using WriteRunsFn = decltype(&XMemCompatWriteMappedCheckedRuns);
+    using CommitRangeFn = decltype(&XMemCompatCommitMappedRange);
     using QueryPgExFn = decltype(&XMemCompatQueryPageGuardInfoEx);
     using QueryPgBatchFn = decltype(&XMemCompatQueryPageGuardInfoBatchV2);
     using QueryAcctFn = BOOL(WINAPI*)(XMEM_COMPAT_MEMORY_ACCOUNTING*);
@@ -1654,7 +1649,7 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
     const uint32_t w0 = 0x11223344u;
     const uint32_t w1 = 0x55667788u;
     const uint32_t w2 = 0x99AABBCCu;
-    const WriteRun runs[3] = {
+    const XMemCompatWriteRun runs[3] = {
         {0u, &w0, sizeof(w0)},
         {64u, &w1, sizeof(w1)},
         {kPage64KiB - 4u, &w2, sizeof(w2)},
@@ -1671,7 +1666,7 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
 
     // Out-of-bounds run must reject atomically before writing any run.
     const uint32_t badVal = 0xDEADBEEFu;
-    const WriteRun badRuns[2] = {
+    const XMemCompatWriteRun badRuns[2] = {
         {16u, &badVal, sizeof(badVal)},
         {kPage64KiB - 2u, &badVal, sizeof(badVal)},
     };
@@ -1780,12 +1775,7 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
 }
 
 bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& api) {
-    struct PageIdentityEntry {
-        UINT64 cpuVa;
-        UINT64 physicalPfn;
-    };
-    using QueryIdentityRangeFn = BOOL(WINAPI*)(
-        UINT64, SIZE_T, PageIdentityEntry*, UINT32, UINT32*, UINT64*);
+    using QueryIdentityRangeFn = decltype(&XMemCompatQueryMappedIdentityRange);
     using QueryPgBatchV2Fn = decltype(&XMemCompatQueryPageGuardInfoBatchV2);
     using QueryPgExFn = decltype(&XMemCompatQueryPageGuardInfoEx);
     using GetGenFn = decltype(&XMemCompatGetMappingGeneration);
@@ -1801,7 +1791,7 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
           "missing Phase 11A XMemCompat* exports");
 
     // 1) Null / invalid argument checks.
-    PageIdentityEntry idBuf[8]{};
+    XMemCompatPageIdentityEntry idBuf[8]{};
     UINT32 pageCount = 0u;
     UINT64 mapGen = 0ull;
     CHECK(queryIdRange(0ull, kPage64KiB, idBuf, 8u, &pageCount, &mapGen) == FALSE && pageCount == 0u,
@@ -2042,17 +2032,8 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
 }
 
 bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api) {
-    struct SectionRangeEpoch {
-        UINT32 sectionSlotId;
-        UINT32 firstChunk;
-        UINT32 chunkCount;
-        UINT32 reserved;
-        UINT64 expectedEpochSum;
-        UINT64 mappingGen;
-    };
-    using QuerySectionRangeEpochFn = BOOL(WINAPI*)(
-        UINT64 startVa, SIZE_T totalBytes, SectionRangeEpoch* outEpoch);
-    using IsSectionRangeUnchangedFn = BOOL(WINAPI*)(const SectionRangeEpoch* token);
+    using QuerySectionRangeEpochFn = decltype(&XMemCompatQuerySectionRangeEpoch);
+    using IsSectionRangeUnchangedFn = decltype(&XMemCompatIsSectionRangeUnchanged);
     using GetMappingGenFn = UINT64(WINAPI*)();
 
     QuerySectionRangeEpochFn querySecEpoch = nullptr;
@@ -2088,7 +2069,7 @@ bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api
           "Phase 12A initial map failed");
 
     const UINT64 vaA = reinterpret_cast<UINT64>(baseA);
-    SectionRangeEpoch tokA{};
+    XMemCompatSectionRangeEpoch tokA{};
     CHECK(querySecEpoch(0ull, kPage64KiB, &tokA) == FALSE &&
           querySecEpoch(vaA, 0u, &tokA) == FALSE &&
           isSecUnchanged(nullptr) == FALSE &&
@@ -2130,7 +2111,7 @@ bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api
           tokA.mappingGen == getMapGen() && isSecUnchanged(&tokA),
           "Phase 12A re-capture before batch failed");
     struct BatchObservation {
-        const SectionRangeEpoch* token;
+        const XMemCompatSectionRangeEpoch* token;
         IsSectionRangeUnchangedFn isUnchanged;
         GetMappingGenFn getGen;
         UINT64 callbackBegin = 0ull;
@@ -2182,16 +2163,16 @@ bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api
           "Phase 12A baseA unmap failed");
     CHECK(isSecUnchanged(&tokA) == FALSE,
           "Phase 12A unmapping baseA must invalidate tokA");
-    SectionRangeEpoch unmappedTok{};
+    XMemCompatSectionRangeEpoch unmappedTok{};
     CHECK(querySecEpoch(vaA, kPagesA * kPage64KiB, &unmappedTok) == FALSE,
           "Phase 12A querySecEpoch must reject unmapped range");
 
     const UINT64 vaB = reinterpret_cast<UINT64>(baseB);
-    SectionRangeEpoch tokB{};
+    XMemCompatSectionRangeEpoch tokB{};
     CHECK(querySecEpoch(vaB, kPagesB * kPage64KiB, &tokB) &&
           isSecUnchanged(&tokB) && api.XMemFreePhysicalPages(1u, pfnsB),
           "Phase 12A physical withdrawal test setup failed");
-    SectionRangeEpoch liveTok{}, freedTok{};
+    XMemCompatSectionRangeEpoch liveTok{}, freedTok{};
     CHECK(!isSecUnchanged(&tokB) && !querySecEpoch(vaB, kPage64KiB, &freedTok) &&
           querySecEpoch(vaB + kPage64KiB, kPage64KiB, &liveTok) && isSecUnchanged(&liveTok),
           "Phase 12A capture must reject a freed PFN even when its OS view remains mapped");
@@ -2378,14 +2359,7 @@ bool TestDirectPhysicalLayoutLease(HMODULE xmem, const XMemExports& api) {
 }
 
 bool TestPhase13aExternalMappingBoundsLockFree(HMODULE xmem, const XMemExports& api) {
-    struct PageIdentityEntry {
-        UINT64 cpuVa;
-        UINT64 physicalPfn;
-    };
-    using QueryIdentityRangeFn = BOOL(WINAPI*)(
-        UINT64 startTitleVa, SIZE_T totalBytes,
-        PageIdentityEntry* outPages, UINT32 maxPages,
-        UINT32* outPageCount, UINT64* outMappingGen);
+    using QueryIdentityRangeFn = decltype(&XMemCompatQueryMappedIdentityRange);
 
     QueryIdentityRangeFn queryIdRange = nullptr;
     CHECK(ResolveSymbol(xmem, "XMemCompatQueryMappedIdentityRange", queryIdRange),
@@ -2408,7 +2382,7 @@ bool TestPhase13aExternalMappingBoundsLockFree(HMODULE xmem, const XMemExports& 
     CHECK(privMem != nullptr, "Phase 13A MEM_PRIVATE alloc failed");
 
     // 1. Overlapping the external active mapping MUST resolve its physical PFN accurately.
-    PageIdentityEntry idBuf[4]{};
+    XMemCompatPageIdentityEntry idBuf[4]{};
     UINT32 pageCount = 0u;
     UINT64 mapGen = 0ull;
     const UINT64 extVa = reinterpret_cast<UINT64>(extMapped);
@@ -2439,14 +2413,7 @@ bool TestPhase13aExternalMappingBoundsLockFree(HMODULE xmem, const XMemExports& 
 }
 
 bool TestPhase21LogicalPoolPeerGenAndContiguousIdentity(HMODULE xmem, const XMemExports& api) {
-    struct PageIdentityEntry {
-        UINT64 cpuVa;
-        UINT64 physicalPfn;
-    };
-    using QueryIdentityRangeFn = BOOL(WINAPI*)(
-        UINT64 startTitleVa, SIZE_T totalBytes,
-        PageIdentityEntry* outPages, UINT32 maxPages,
-        UINT32* outPageCount, UINT64* outMappingGen);
+    using QueryIdentityRangeFn = decltype(&XMemCompatQueryMappedIdentityRange);
     using QueryMetaFn = PfnXMemCompatQueryRegionMetadata;
     using PeerGenFn = PfnXMemCompatGetLogicalPoolPeerGeneration;
 
@@ -2556,7 +2523,7 @@ bool TestPhase21LogicalPoolPeerGenAndContiguousIdentity(HMODULE xmem, const XMem
     CHECK(VirtualFree(extPh, 0u, MEM_RELEASE) == TRUE, "Phase 21 external placeholder release failed");
 
     // 3. Contiguous direct-mapping fast path in XMemCompatQueryMappedIdentityRange (aligned + sub-page).
-    PageIdentityEntry idBuf[8]{};
+    XMemCompatPageIdentityEntry idBuf[8]{};
     UINT32 pageCount = 0u;
     UINT64 mapGen = 0ull;
     CHECK(queryIdRange(vaA + 0x1234ull, 3u * kPage64KiB, idBuf, 8u, &pageCount, &mapGen) == TRUE &&

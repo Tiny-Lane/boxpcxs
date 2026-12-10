@@ -452,15 +452,6 @@ inline constexpr uint32_t kSectionEpochChunkShift = 22u; // 4 MiB per chunk
 inline constexpr size_t kSectionEpochChunkBytes = size_t{1} << kSectionEpochChunkShift;
 inline constexpr UINT32 kSectionEpochMaxQueryChunks = 64u; // Up to 256 MiB contiguous section span
 
-struct XMemCompatSectionRangeEpoch {
-    UINT32 sectionSlotId;
-    UINT32 firstChunk;
-    UINT32 chunkCount;
-    UINT32 reserved;
-    UINT64 expectedEpochSum;
-    UINT64 mappingGen;
-};
-
 uint64_t ReadSectionEpochRangeSum(
     uint32_t sectionSlotId, UINT32 firstChunk, UINT32 chunkCount) noexcept;
 

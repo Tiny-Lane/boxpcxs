@@ -7,8 +7,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <stddef.h>
 
-/* Public C-ABI declarations for xmem.dll read-only region metadata queries.
+/* Public C-ABI declarations for xmem.dll mapping observations and transfers.
  * Downstream callers (e.g. d3d12_xs) may include this header from C or C++,
  * or resolve XMemCompatQueryRegionMetadata via GetProcAddress(hXmem, ...). */
 
@@ -89,6 +90,43 @@ UINT64 WINAPI XMemCompatTranslateAliasAddress(UINT64 address);
 int WINAPI XMemCompatQueryMappedIdentity(UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64* identity);
 BOOL WINAPI XMemCompatWriteMappedChecked(
     UINT64 titleVa, UINT64 cpuVa, UINT64 identity, const void* src, SIZE_T bytes);
+
+typedef struct XMemCompatWriteRun {
+    UINT64 offsetInPage;
+    const void* src;
+    SIZE_T bytes;
+} XMemCompatWriteRun;
+
+/* Validates the mapping identity and every run before publishing the writes. */
+BOOL WINAPI XMemCompatWriteMappedCheckedRuns(
+    UINT64 pageTitleVa, UINT64 pageCpuVa, UINT64 pageIdentity, SIZE_T pageSpanBytes,
+    const XMemCompatWriteRun* runs, SIZE_T runCount);
+BOOL WINAPI XMemCompatCommitMappedRange(UINT64 cpuVa, SIZE_T bytes);
+
+typedef struct XMemCompatPageIdentityEntry {
+    UINT64 cpuVa;
+    UINT64 physicalPfn; /* zero for ordinary non-pool memory */
+} XMemCompatPageIdentityEntry;
+
+/* Observes all pages in a title range at one mapping generation. */
+BOOL WINAPI XMemCompatQueryMappedIdentityRange(
+    UINT64 startTitleVa, SIZE_T totalBytes, XMemCompatPageIdentityEntry* outPages,
+    UINT32 maxPages, UINT32* outPageCount, UINT64* outMappingGen);
+
+typedef struct XMemCompatSectionRangeEpoch {
+    UINT32 sectionSlotId;
+    UINT32 firstChunk;
+    UINT32 chunkCount;
+    UINT32 reserved;
+    UINT64 expectedEpochSum;
+    UINT64 mappingGen;
+} XMemCompatSectionRangeEpoch;
+
+/* Captures 4 MiB chunk epochs for a contiguous range in one section.
+ * Revalidation is lock-free and treats a retired slot as stale. */
+BOOL WINAPI XMemCompatQuerySectionRangeEpoch(
+    UINT64 startTitleVa, SIZE_T totalBytes, XMemCompatSectionRangeEpoch* outEpoch);
+BOOL WINAPI XMemCompatIsSectionRangeUnchanged(const XMemCompatSectionRangeEpoch* token);
 
 typedef struct XMemCompatPageGuardBatchEntryV2 {
     UINT64 physicalId;
@@ -272,9 +310,28 @@ static_assert(sizeof(XMEM_COMPAT_REGION_METADATA) == 48u,
 static_assert(sizeof(XMemCompatPhysicalLayoutSpan) == 48u,
               "XMemCompatPhysicalLayoutSpan must remain a 48-byte C-ABI struct");
 static_assert(sizeof(XMemCompatPageGuardBatchEntryV2) == 32u);
+static_assert(sizeof(XMemCompatWriteRun) == 3u * sizeof(UINT64) &&
+              offsetof(XMemCompatWriteRun, src) == 8u &&
+              offsetof(XMemCompatWriteRun, bytes) == 16u);
+static_assert(sizeof(XMemCompatPageIdentityEntry) == 16u &&
+              offsetof(XMemCompatPageIdentityEntry, physicalPfn) == 8u);
+static_assert(sizeof(XMemCompatSectionRangeEpoch) == 32u &&
+              offsetof(XMemCompatSectionRangeEpoch, expectedEpochSum) == 16u &&
+              offsetof(XMemCompatSectionRangeEpoch, mappingGen) == 24u);
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(XMEM_COMPAT_REGION_METADATA) == 48u,
                "XMEM_COMPAT_REGION_METADATA must remain a packed 48-byte C-ABI struct");
 _Static_assert(sizeof(XMemCompatPhysicalLayoutSpan) == 48u,
                "XMemCompatPhysicalLayoutSpan must remain a 48-byte C-ABI struct");
+_Static_assert(sizeof(XMemCompatWriteRun) == 24u &&
+               offsetof(XMemCompatWriteRun, src) == 8u &&
+               offsetof(XMemCompatWriteRun, bytes) == 16u,
+               "XMemCompatWriteRun ABI");
+_Static_assert(sizeof(XMemCompatPageIdentityEntry) == 16u &&
+               offsetof(XMemCompatPageIdentityEntry, physicalPfn) == 8u,
+               "XMemCompatPageIdentityEntry ABI");
+_Static_assert(sizeof(XMemCompatSectionRangeEpoch) == 32u &&
+               offsetof(XMemCompatSectionRangeEpoch, expectedEpochSum) == 16u &&
+               offsetof(XMemCompatSectionRangeEpoch, mappingGen) == 24u,
+               "XMemCompatSectionRangeEpoch ABI");
 #endif

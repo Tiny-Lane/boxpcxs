@@ -23,34 +23,43 @@
 inline constexpr uint32_t kBoxPcXsTitleHooksAbiVersion = 1u;
 
 struct BoxPcXsBytePatchSiteV1 {
-    size_t  offset;
-    uint8_t length;
-    uint8_t expected[8];
-    uint8_t replacement[8];
+    size_t  offset = 0u;
+    uint8_t length = 0u;
+    uint8_t expected[8]{};
+    uint8_t replacement[8]{};
 };
 
 struct BoxPcXsLeafReplacementSpecV1 {
-    uint64_t       rva;
-    size_t         funcSize;
-    const uint8_t* expectedSha256; // 32 bytes
-    const uint8_t* avxPatch;
-    size_t         avxPatchSize;
-    const uint8_t* sse2Patch;
-    size_t         sse2PatchSize;
+    uint64_t       rva = 0ull;
+    size_t         funcSize = 0u;
+    const uint8_t* expectedSha256 = nullptr; // 32 bytes
+    const uint8_t* avxPatch = nullptr;
+    size_t         avxPatchSize = 0u;
+    const uint8_t* sse2Patch = nullptr;
+    size_t         sse2PatchSize = 0u;
 };
 
 struct BoxPcXsSse4aInsertqSiteV1 {
-    uint64_t rva;
-    size_t   insnLen;
-    uint8_t  dstIdx;
-    uint8_t  srcIdx;
-    uint8_t  imm0;
-    uint8_t  imm1;
-    uint8_t  window[24];
+    uint64_t rva = 0ull;
+    size_t   insnLen = 0u;
+    uint8_t  dstIdx = 0u;
+    uint8_t  srcIdx = 0u;
+    uint8_t  imm0 = 0u;
+    uint8_t  imm1 = 0u;
+    uint8_t  window[24]{};
 };
+
+static_assert(sizeof(BoxPcXsBytePatchSiteV1) == 32u &&
+              offsetof(BoxPcXsBytePatchSiteV1, replacement) == 17u);
+static_assert(sizeof(BoxPcXsLeafReplacementSpecV1) == 56u &&
+              offsetof(BoxPcXsLeafReplacementSpecV1, expectedSha256) == 16u);
+static_assert(sizeof(BoxPcXsSse4aInsertqSiteV1) == 48u &&
+              offsetof(BoxPcXsSse4aInsertqSiteV1, window) == 20u);
 
 struct BoxPcXsCpuIsaHostApiV1 {
     uint32_t structSize;
+    // The caller owns descriptor storage. Keep it and its pointed-to bytes
+    // readable and stable until the host call returns.
     int (__cdecl* tryInstallLeafPatch)(
         HMODULE module,
         const BoxPcXsLeafReplacementSpecV1* spec,

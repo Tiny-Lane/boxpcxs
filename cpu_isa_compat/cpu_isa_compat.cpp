@@ -3181,8 +3181,7 @@ bool TryInstallByteSitesPatchInModule(
     uint64_t rva,
     size_t funcSize,
     const uint8_t expectedSha256[32],
-    const BytePatchSite* sites,
-    size_t siteCount,
+    std::span<const BytePatchSite> sites,
     size_t* outPatchedSites) noexcept {
     if (outPatchedSites) {
         *outPatchedSites = 0;
@@ -3196,13 +3195,13 @@ bool TryInstallByteSitesPatchInModule(
         return false;
     }
     void* const targetAddr = reinterpret_cast<void*>(base + static_cast<uintptr_t>(rva));
-    return PatchByteSitesInPlace(targetAddr, funcSize, expectedSha256, sites, siteCount, rva, outPatchedSites);
+    return PatchByteSitesInPlace(
+        targetAddr, funcSize, expectedSha256, sites.data(), sites.size(), rva, outPatchedSites);
 }
 
 bool TryInstallSse4aInsertqSitesInModule(
     HMODULE module,
-    const Sse4aInsertqSiteDescriptor* sites,
-    size_t siteCount,
+    std::span<const Sse4aInsertqSiteDescriptor> sites,
     size_t* outPatchedSites,
     void** outTrampolinePage) noexcept {
     if (outPatchedSites) {
@@ -3211,7 +3210,8 @@ bool TryInstallSse4aInsertqSitesInModule(
     if (outTrampolinePage) {
         *outTrampolinePage = nullptr;
     }
-    if (!sites || siteCount == 0u || siteCount > kSse4aMaxSitesPerPage) {
+    const size_t siteCount = sites.size();
+    if (siteCount == 0u || siteCount > kSse4aMaxSitesPerPage) {
         return false;
     }
 
