@@ -1,24 +1,21 @@
 # 宽派发 ABI 与剩余验证
 
-> 关联：[D3D12 运行时问题](D3D12_RUNTIME_REWORK_20261208.md)。本文只维护现行跨仓合同及未完成的专项验证，历史实施与回执由 Git 保存。
+> 基线：`boxpcxs@add5751`、`vicebox@e5299c7`（2026-12-11）。关联：[D3D12 运行时问题](D3D12_RUNTIME_REWORK_20261208.md)。本文只维护现行跨仓合同及尚未完成的专项验证，已完成实现与历史候选回执由 Git 保存。
 
-## 1. 现行 ABI
+## 1. 现行跨仓 ABI 合同
 
-Xbox Compute X 轴组数可达 1048576，桌面 D3D12 单轴上限为 65535。转码器 victory-shader 在用户数据中发射 `USER_DISPATCH_GROUP_OFFSET_X`（0x109），该根字存在即为能力门。组 ID 和由其派生的线程 ID 须使用段基址加段内组 ID；`USER_DISPATCH_THREADS_X` 的部分末组限制仍采用全局坐标。根签名成本守卫必须覆盖新增 DWORD。
+Xbox Compute X 轴组数可达 `1048576`，桌面 D3D12 单轴上限为 `65535`。转码器 `victory-shader` 在用户数据中发射 `USER_DISPATCH_GROUP_OFFSET_X`（`0x109`），该根字存在即为能力门。组 ID 和由其派生的线程 ID 须使用段基址加段内组 ID；`USER_DISPATCH_THREADS_X` 的部分末组限制仍采用全局坐标。根签名成本守卫必须覆盖新增 DWORD。
 
-宿主 `translated/compute_dispatch_geometry.h` 提供 `WideDispatchSegmentCountX`、`WideDispatchSegmentBaseX`、`WideDispatchSegmentSizeX`。1048576 个组分为 17 段（末段 16）。`core/d3d12_xs_cmdlist_binding.cpp` 仅在能力根字存在且 Y/Z 合法时循环直接派发，逐段写偏移；非能力宽轴请求整次拒绝。
+宿主 `d3d12_xs/translated/compute_dispatch_geometry.h` 提供 `WideDispatchSegmentCountX`、`WideDispatchSegmentBaseX`、`WideDispatchSegmentSizeX`（`1048576` 组分为 `17` 段，末段 `16`）。`d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp` 仅在能力根字存在且 Y/Z 合法时循环直接派发并逐段写入偏移；非能力宽轴请求整次拒绝。
 
-间接路径在 `core/translated_gfx/translated_gfx_indirect.cpp` 中仅对无前缀、无标题常量参数且具有偏移根字的纯 Compute 派发启用宽展开。转换着色器 `translated/translated_indirect_shader.h` 按固定 17 个槽位生成 16 字节记录，布局为 [group-offset CONSTANT][Dispatch XYZ]，即 DWORD0=段基址、DWORD1–3=组数，未使用槽位置零；同步扩大目标步长与计数。依据 [DirectX-Specs / Indirect Drawing / Validation](https://microsoft.github.io/DirectX-Specs/d3d/IndirectDrawing.html#validation)，draw/dispatch 参数必须是签名最后一项，间接记录字节顺序必须与签名一致。签名参数顺序与转换记录已统一为上述布局，进程内签名缓存按描述符哈希与逐字节比较自动失效，磁盘 DXBC 缓存按源码哈希生成新键。宽分段签名已在真实设备创建成功（`retirement_and_submission_plan.cpp` BUG-A 用例扩展覆盖）；尚缺 Debug Layer 校验与真实分段 shader 经该签名执行后的组索引读回，不得仅凭转换缓冲内容通过或候选包预热成功判定宽展开可用。
+间接路径在 `d3d12_xs/core/translated_gfx/translated_gfx_indirect.cpp` 中仅对无前缀、无标题常量参数且具有偏移根字的纯 Compute 派发启用宽展开；转换着色器 `d3d12_xs/translated/translated_indirect_shader.h` 按固定 `17` 槽位生成 `16` 字节记录 `[segmentBaseX, groupsX, groupsY, groupsZ]`，未使用槽位置零，无宽展开能力时任一轴超过 `65535` 均整条置零（`07c5c78` 已落地转换与间接负载单测）。
 
-## 2. 尚需解决的正确性边界
+## 2. 尚需完成的正确性与准入验证
 
-- 间接转换以实际组数为准。无宽展开能力时，任一轴超过 65535 会生成零组记录。宽展开只接受有效 X 不超过 1048576 且 Y/Z 均不超过 65535 的记录。验证旧包、标题常量或前缀签名仍须使用其真实记录布局，并检查超限请求未产生部分输出。
-- Native Compute 记录器 `core/binding/compute_recording.cpp::TryRecordNativeDispatch` 单轴上限校验已实施（`84cb143`）：有效组数任一轴超过 65535 整次拒绝，不进入原生派发，也不破坏 thread-dimension 换算后的合法派发；尚缺 65536 组整次拒绝且无部分输出的定向 GPU 用例。
-- 直接与间接使用含偏移根字的专用包执行 65535、65536、1048576 组，读取 `SV_GroupID.x`、`SV_DispatchThreadID.x` 派生结果，断言跨段边界连续、无重复/遗漏。覆盖 count buffer 有/无、多个源记录的 17 段展开和未使用零组、部分末组、Y/Z 及根预算不足、无能力包、非纯派发签名、直接宽派发后窄派发和多次 ExecuteIndirect 后用户数据恢复（原生 ExecuteIndirect 会将修改的根常量重置为零）。实际签名创建、命令执行、根字时序、错误传播及数据回读均为验收项；CPU 分解及转换缓冲的定向断言不能替代实际 shader 执行。
-- 网格派发保留现有宿主安全边界：直接超限跳过，间接超限清零。只有真实负载出现 `translated-invalid-mesh-dispatch` 或可量化的宽网格需求才评估扩展；届时由转码器 `Input::MeshGroup` 先加偏移再乘步长，宿主直接及间接路径共同核对组 ID、根成本、签名与 GPU 输出。
+- **Native Compute 单轴超限拒绝 GPU 读回单测**：`d3d12_xs/core/binding/compute_recording.cpp:769–773`（`TryRecordNativeDispatch`）单轴 `> 65535` 整次拒绝代码已就绪，但尚缺定向 GPU 执行单测——需覆盖 `(65536, 1, 1)`、`(1, 65536, 1)`、`(1, 1, 65536)` 及 `kScarlettDispatchFlagThreadDimensions` 换算后达 `65536` 组的请求，断言返回 `StrictRejected`（`"axis-thread-groups-exceeded"`）且 GPU UAV 目标缓冲读回完全为零（无 `65535` 截断部分写入），并附合法正例对照。
+- **候选 Shader Pack 端到端录制与 GPU 索引连续性验证**：使用含偏移根字的 Victory 候选包从正常命令列表入口执行直接及间接宽派发（`65535`、`65536`、`1048576` 组及部分末组），在 Debug Layer 下读回 `SV_GroupID.x` 与 `SV_DispatchThreadID.x` 派生输出，核对跨段边界无重复/无遗漏，并覆盖根预算不足、无能力旧包、带前缀/标题常量间接签名（验证真实记录布局下超限请求无部分输出）、直接宽派发后接窄派发及多次 `ExecuteIndirect` 后的根字恢复。
+- **宽网格派发触发边界（按需重开）**：网格派发维持现有宿主安全边界（直接超限跳过、间接超限清零）。仅在真实标题负载出现 `translated-invalid-mesh-dispatch` 或可量化宽网格需求时，再由 `victory-shader` `Input::MeshGroup` 与宿主直接/间接路径同步评估扩展。
 
-## 3. 候选包复现与验收
+## 3. 生产包切换与验收门禁
 
-生产 Shader Pack 尚未替换；旧候选包与预热产物已清理，按需再生。使用 `boxpcxs/tools/shader_cache_transcoder/build_and_translate.ps1`，通过 `-Manifest vicebox/runner-manifest.json` 读取输入和生产参数，通过 `-OutDir` 输出独立候选包。核对条目、失败及半视图清单后，以 `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK` 指定候选包执行同条件 Demo，并使用 `boxpcxs-runner/pipeline/precompile_shaders/Precompile-Shaders.ps1` 完成 Compute 和 `-Graphics` 预热。构建、转译、预热合计最多 8 物理核心。
-
-以同版本宿主、包、根签名及驱动完成前述端到端专项、Strict GPU/XMem/SDK 与 Demo 像素对照后才决定部署。历史候选回执见 `3b47fce`、`3ec70e1`；当前无需保存完成事项或已删除的临时产物索引。
+生产 Shader Pack 尚未替换。再生候选包时通过 `boxpcxs/tools/shader_cache_transcoder/build_and_translate.ps1 -Manifest vicebox/runner-manifest.json -OutDir <dir>` 输出独立候选包，使用 `boxpcxs-runner/pipeline/precompile_shaders/Precompile-Shaders.ps1` 完成 Compute 与 `-Graphics` 预热（构建、转译、预热并发合计最多 8 物理核心）。仅在同版本宿主、候选包、根签名与驱动通过上述端到端专项、Strict GPU/XMem/SDK 门禁与实机/Demo 像素对照后，才切换生产包。
