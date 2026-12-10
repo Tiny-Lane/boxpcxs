@@ -287,6 +287,59 @@ inline __m128 FlushDenormalSse(__m128 v) noexcept {
     return _mm_and_ps(v, mask);
 }
 
+// Pack the even and odd time samples as the real and imaginary inputs of the half-size FFT.
+// The output may alias the FFT workspace, provided both arrays have m + 1 elements.
+void RealFftForwardPacked(float* re, float* im, float* outRe, float* outIm,
+                          uint32_t m, const SharedRealFftPlan& plan, float scale) noexcept
+{
+    Radix2FftUnscaled(re, im, m, plan.bitRev.data(), plan.fwdRe.data(), plan.fwdIm.data(), false);
+    const float dc = re[0] + im[0], nyquist = re[0] - im[0];
+    outRe[0] = dc * scale;
+    outRe[m] = nyquist * scale;
+    outIm[0] = outIm[m] = 0.0f;
+
+    const uint32_t half = m / 2u;
+    outRe[half] = re[half] * scale;
+    outIm[half] = -im[half] * scale;
+    for (uint32_t k = 1; k < half; ++k) {
+        const uint32_t j = m - k;
+        const float er = 0.5f * (re[k] + re[j]);
+        const float ei = 0.5f * (im[k] - im[j]);
+        const float or_ = 0.5f * (im[k] + im[j]);
+        const float oi = 0.5f * (re[j] - re[k]);
+        const float ck = plan.rfftRe[k], sk = plan.rfftIm[k];
+        const float tr = ck * or_ - sk * oi;
+        const float ti = ck * oi + sk * or_;
+        outRe[k] = (er + tr) * scale;
+        outIm[k] = (ei + ti) * scale;
+        outRe[j] = (er - tr) * scale;
+        outIm[j] = (ti - ei) * scale;
+    }
+}
+
+void RealFftInversePacked(float* re, float* im, uint32_t m, const SharedRealFftPlan& plan) noexcept
+{
+    const float dc = re[0], nyquist = re[m];
+    re[0] = 0.5f * (dc + nyquist);
+    im[0] = 0.5f * (dc - nyquist);
+    im[m / 2u] = -im[m / 2u];
+    for (uint32_t k = 1; k < m / 2u; ++k) {
+        const uint32_t j = m - k;
+        const float er = 0.5f * (re[k] + re[j]);
+        const float ei = 0.5f * (im[k] - im[j]);
+        const float dr = 0.5f * (re[k] - re[j]);
+        const float di = 0.5f * (im[k] + im[j]);
+        const float ck = plan.rfftRe[k], sk = plan.rfftIm[k];
+        const float or_ = ck * dr + sk * di;
+        const float oi = ck * di - sk * dr;
+        re[k] = er - oi;
+        im[k] = ei + or_;
+        re[j] = er + oi;
+        im[j] = or_ - ei;
+    }
+    Radix2FftUnscaled(re, im, m, plan.bitRev.data(), plan.invRe.data(), plan.invIm.data(), true);
+}
+
 // Fused Real-FFT unpack + complex multiply by pre-scaled irFft + inverse Real-FFT repack in-place.
 void RealFftConvolveInPlace(
     float*       zr,
@@ -365,6 +418,29 @@ void RealFftConvolveInPlace(
     }
 }
 } // namespace
+
+// Keep the frequency accumulators in registers across the active partitions. The last
+// Nyquist bin is handled separately by the caller along with the scalar fallback.
+__declspec(noinline) void ChadXdspBackend::AccumulatePartitionsAvx2(
+    float* outRe, float* outIm, uint32_t bins, const PartitionSpectrumView* active, size_t count) noexcept
+{
+    for (uint32_t k = 0; k < bins; k += 8u) {
+        __m256 re = _mm256_setzero_ps();
+        __m256 im = _mm256_setzero_ps();
+        for (size_t p = 0; p < count; ++p) {
+            const auto& part = active[p];
+            const __m256 gain = _mm256_set1_ps(part.gain);
+            const __m256 ar = _mm256_loadu_ps(part.inputRe + k);
+            const __m256 ai = _mm256_loadu_ps(part.inputIm + k);
+            const __m256 br = _mm256_mul_ps(_mm256_loadu_ps(part.filterRe + k), gain);
+            const __m256 bi = _mm256_mul_ps(_mm256_loadu_ps(part.filterIm + k), gain);
+            re = _mm256_add_ps(re, _mm256_fmsub_ps(ar, br, _mm256_mul_ps(ai, bi)));
+            im = _mm256_add_ps(im, _mm256_fmadd_ps(ar, bi, _mm256_mul_ps(ai, br)));
+        }
+        _mm256_storeu_ps(outRe + k, re);
+        _mm256_storeu_ps(outIm + k, im);
+    }
+}
 
 ChadXdspBackend::~ChadXdspBackend() {
     Disconnect();
@@ -487,35 +563,36 @@ AudioStatus ChadXdspBackend::Activate(
         if (slot->irCoeffs.size() > (enableEnvelope ? size_t{slot->blockSamples} : std::max<size_t>(2048u, size_t{slot->blockSamples} * 4u)) && slot->blockSamples >= 2u) {
             const size_t block = slot->blockSamples;
             if ((block & (block - 1u)) != 0u || block < 2u) return AudioStatus::InvalidArg;
-            const uint32_t n = slot->blockSamples * 2u;
+            const uint32_t m = slot->blockSamples;
             const size_t parts = (slot->irCoeffs.size() + block - 1u) / block;
-            const size_t bins = parts * n;
+            const size_t bins = size_t{m} + 1u;
             slot->partitionCount = parts;
-            slot->fftPlan = GetCachedRealFftPlan(n * 2u);
+            slot->fftPlan = GetCachedRealFftPlan(m * 2u);
             const auto& plan = *slot->fftPlan;
-            slot->partitionIrRe.resize(bins);
-            slot->partitionIrIm.resize(bins);
+            slot->partitionIrRe.resize(parts * bins);
+            slot->partitionIrIm.resize(parts * bins);
             slot->partitionHistoryCount = parts + (enableEnvelope ? 1u : 0u);
-            const size_t historyBins = slot->partitionHistoryCount * n * slot->channels;
+            const size_t historyBins = slot->partitionHistoryCount * bins * slot->channels;
             slot->partitionHistoryRe.resize(historyBins);
             slot->partitionHistoryIm.resize(historyBins);
             slot->partitionHistoryActive.resize(slot->partitionHistoryCount * slot->channels);
             if (enableEnvelope) slot->partitionGains.assign(parts, 1.0f);
-            slot->fftBufRe.resize(n);
-            slot->fftBufIm.resize(n);
+            slot->fftBufRe.resize(bins);
+            slot->fftBufIm.resize(bins);
             slot->overlapTail.resize(block * slot->channels);
             for (size_t p = 0; p < parts; ++p) {
                 const auto first = slot->irCoeffs.begin() + static_cast<ptrdiff_t>(p * block);
                 const auto count = std::min(block, slot->irCoeffs.size() - p * block);
                 if (std::all_of(first, first + count, [](float x) { return x == 0.0f; })) continue;
                 slot->nonzeroPartitions.push_back(p);
-                float* re = slot->partitionIrRe.data() + p * n;
-                float* im = slot->partitionIrIm.data() + p * n;
-                std::copy_n(first, count, re);
-                Radix2FftUnscaled(re, im, n, plan.bitRev.data(), plan.fwdRe.data(), plan.fwdIm.data(), false);
-                const float scale = 1.0f / static_cast<float>(n);
-                for (size_t k = 0; k < n; ++k) { re[k] *= scale; im[k] *= scale; }
+                float* re = slot->partitionIrRe.data() + p * bins;
+                float* im = slot->partitionIrIm.data() + p * bins;
+                for (size_t k = 0; k < count; ++k) {
+                    ((k & 1u) == 0u ? re : im)[k / 2u] = first[k];
+                }
+                RealFftForwardPacked(re, im, re, im, m, plan, 1.0f / static_cast<float>(m));
             }
+            slot->activePartitions.resize(slot->nonzeroPartitions.size());
             std::vector<float>().swap(slot->irCoeffs); // Spectra now own the full filter.
         } else if (!slot->irCoeffs.empty()) {
             slot->overlapTail.assign(slot->irCoeffs.size() * static_cast<size_t>(slot->channels), 0.0f);
@@ -543,45 +620,11 @@ AudioStatus ChadXdspBackend::Activate(
                         slot->fftBufIm[i >> 1u] = slot->irCoeffs[i];
                     }
                 }
-                Radix2FftUnscaled(
-                    slot->fftBufRe.data(),
-                    slot->fftBufIm.data(),
-                    m,
-                    plan.bitRev.data(),
-                    plan.fwdRe.data(),
-                    plan.fwdIm.data(),
-                    false);
-
-                const float invM = 1.0f / static_cast<float>(m);
-                slot->irFftRe[0] = (slot->fftBufRe[0] + slot->fftBufIm[0]) * invM;
-                slot->irFftIm[0] = 0.0f;
-                slot->irFftRe[m] = (slot->fftBufRe[0] - slot->fftBufIm[0]) * invM;
-                slot->irFftIm[m] = 0.0f;
-                const uint32_t halfM = m >> 1u;
-                slot->irFftRe[halfM] = slot->fftBufRe[halfM] * invM;
-                slot->irFftIm[halfM] = -slot->fftBufIm[halfM] * invM;
-                for (uint32_t k = 1u; k < halfM; ++k) {
-                    const uint32_t j = m - k;
-                    const float zkr = slot->fftBufRe[k], zki = slot->fftBufIm[k];
-                    const float zjr = slot->fftBufRe[j], zji = slot->fftBufIm[j];
-                    const float er = 0.5f * (zkr + zjr);
-                    const float ei = 0.5f * (zki - zji);
-                    const float or_ = 0.5f * (zki + zji);
-                    const float oi = 0.5f * (zjr - zkr);
-                    const float ck = plan.rfftRe[k];
-                    const float sk = plan.rfftIm[k];
-                    const float tr = ck * or_ - sk * oi;
-                    const float ti = ck * oi + sk * or_;
-                    slot->irFftRe[k] = (er + tr) * invM;
-                    slot->irFftIm[k] = (ei + ti) * invM;
-                    slot->irFftRe[j] = (er - tr) * invM;
-                    slot->irFftIm[j] = (ti - ei) * invM;
-                }
+                RealFftForwardPacked(slot->fftBufRe.data(), slot->fftBufIm.data(), slot->irFftRe.data(),
+                                     slot->irFftIm.data(), m, plan, 1.0f / static_cast<float>(m));
             }
         }
     }
-
-    slot->scratchOut.resize(static_cast<size_t>(slot->blockSamples) * slot->channels, 0.0f);
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (!connected_) {
@@ -677,9 +720,10 @@ void ChadXdspBackend::ProcessStreamAudio(
     if (slot.partitionCount != 0u) {
         outUsedConvolution = true;
         const size_t historyCount = slot.partitionHistoryCount;
-        const uint32_t n = frames * 2u;
+        const uint32_t bins = frames + 1u;
         const auto& plan = *slot.fftPlan;
         const size_t head = slot.partitionHead;
+        const bool useAvx2 = frames >= 8u && CpuHasAvx2Fma();
         bool gainChanged = false;
         for (size_t p = 0; p < slot.partitionGains.size(); ++p) {
             const float gain = envelope ? envelope[p] : 1.0f;
@@ -690,48 +734,79 @@ void ChadXdspBackend::ProcessStreamAudio(
         for (uint32_t c = 0; c < ch; ++c) {
             const size_t historyBase = size_t{c} * historyCount;
             const size_t index = historyBase + head;
-            float* xr = slot.partitionHistoryRe.data() + index * n;
-            float* xi = slot.partitionHistoryIm.data() + index * n;
+            float* xr = slot.partitionHistoryRe.data() + index * bins;
+            float* xi = slot.partitionHistoryIm.data() + index * bins;
             bool nonzero = false;
-            for (uint32_t i = 0; i < frames; ++i) {
-                const float sample = dsp::Sanitize(inF[planarLayout ? size_t{c} * frames + i : size_t{i} * ch + c]);
-                xr[i] = sample;
-                nonzero |= sample != 0.0f;
+            const size_t stride = planarLayout ? 1u : ch;
+            const float* input = inF + (planarLayout ? size_t{c} * frames : c);
+            for (uint32_t i = 0; i < frames / 2u; ++i) {
+                xr[i] = dsp::Sanitize(input[size_t{2u * i} * stride]);
+                xi[i] = dsp::Sanitize(input[size_t{2u * i + 1u} * stride]);
+                nonzero |= xr[i] != 0.0f || xi[i] != 0.0f;
             }
             slot.partitionHistoryActive[index] = nonzero;
             if (nonzero) {
-                std::fill(xr + frames, xr + n, 0.0f);
-                std::fill(xi, xi + n, 0.0f);
-                Radix2FftUnscaled(xr, xi, n, plan.bitRev.data(), plan.fwdRe.data(), plan.fwdIm.data(), false);
+                std::fill(xr + frames / 2u, xr + frames, 0.0f);
+                std::fill(xi + frames / 2u, xi + frames, 0.0f);
+                RealFftForwardPacked(xr, xi, xr, xi, frames, plan, 1.0f);
             }
             float* yr = slot.fftBufRe.data();
             float* yi = slot.fftBufIm.data();
             auto convolve = [&](size_t at) {
-                std::fill_n(yr, n, 0.0f);
-                std::fill_n(yi, n, 0.0f);
-                bool hasSpectrum = false;
+                size_t activeCount = 0;
                 for (size_t p : slot.nonzeroPartitions) {
                     const size_t hist = historyBase + (at + historyCount - p) % historyCount;
                     const float gain = envelope ? envelope[p] : 1.0f;
                     if (!slot.partitionHistoryActive[hist] || gain == 0.0f) continue;
-                    hasSpectrum = true;
-                    const float* ar = slot.partitionHistoryRe.data() + hist * n;
-                    const float* ai = slot.partitionHistoryIm.data() + hist * n;
-                    const float* br = slot.partitionIrRe.data() + p * n;
-                    const float* bi = slot.partitionIrIm.data() + p * n;
-                    const __m128 g = _mm_set1_ps(gain);
-                    for (uint32_t k = 0; k < n; k += 4u) {
-                        const __m128 a = _mm_loadu_ps(ar+k), b = _mm_loadu_ps(ai+k);
-                        __m128 r = _mm_loadu_ps(br+k), i = _mm_loadu_ps(bi+k);
-                        if (gain != 1.0f) { r = _mm_mul_ps(r,g); i = _mm_mul_ps(i,g); }
-                        _mm_storeu_ps(yr+k, _mm_add_ps(_mm_loadu_ps(yr+k), _mm_sub_ps(_mm_mul_ps(a,r), _mm_mul_ps(b,i))));
-                        _mm_storeu_ps(yi+k, _mm_add_ps(_mm_loadu_ps(yi+k), _mm_add_ps(_mm_mul_ps(a,i), _mm_mul_ps(b,r))));
+                    slot.activePartitions[activeCount++] = {
+                        slot.partitionHistoryRe.data() + hist * bins,
+                        slot.partitionHistoryIm.data() + hist * bins,
+                        slot.partitionIrRe.data() + p * bins,
+                        slot.partitionIrIm.data() + p * bins,
+                        gain
+                    };
+                }
+                if (activeCount == 0u) {
+                    std::fill_n(yr, frames, 0.0f);
+                    std::fill_n(yi, frames, 0.0f);
+                    return;
+                }
+                if (useAvx2) {
+                    AccumulatePartitionsAvx2(yr, yi, frames, slot.activePartitions.data(), activeCount);
+                } else {
+                    for (uint32_t k = 0; k + 4u <= frames; k += 4u) {
+                        __m128 real = _mm_setzero_ps();
+                        __m128 imag = _mm_setzero_ps();
+                        for (size_t p = 0; p < activeCount; ++p) {
+                            const auto& part = slot.activePartitions[p];
+                            const __m128 gain = _mm_set1_ps(part.gain);
+                            const __m128 ar = _mm_loadu_ps(part.inputRe + k);
+                            const __m128 ai = _mm_loadu_ps(part.inputIm + k);
+                            const __m128 br = _mm_mul_ps(_mm_loadu_ps(part.filterRe + k), gain);
+                            const __m128 bi = _mm_mul_ps(_mm_loadu_ps(part.filterIm + k), gain);
+                            real = _mm_add_ps(real, _mm_sub_ps(_mm_mul_ps(ar, br), _mm_mul_ps(ai, bi)));
+                            imag = _mm_add_ps(imag, _mm_add_ps(_mm_mul_ps(ar, bi), _mm_mul_ps(ai, br)));
+                        }
+                        _mm_storeu_ps(yr + k, real);
+                        _mm_storeu_ps(yi + k, imag);
                     }
                 }
-                if (hasSpectrum) {
-                    Radix2FftUnscaled(yr, yi, n, plan.bitRev.data(), plan.invRe.data(), plan.invIm.data(), true);
-                    anyTransform = true;
+                // Power-of-two blocks leave only the Nyquist bin, except for the two-sample fallback.
+                for (uint32_t k = frames & ~3u; k < bins; ++k) {
+                    float real = 0.0f;
+                    float imag = 0.0f;
+                    for (size_t p = 0; p < activeCount; ++p) {
+                        const auto& part = slot.activePartitions[p];
+                        const float br = part.filterRe[k] * part.gain;
+                        const float bi = part.filterIm[k] * part.gain;
+                        real += part.inputRe[k] * br - part.inputIm[k] * bi;
+                        imag += part.inputRe[k] * bi + part.inputIm[k] * br;
+                    }
+                    yr[k] = real;
+                    yi[k] = imag;
                 }
+                RealFftInversePacked(yr, yi, frames, plan);
+                anyTransform = true;
             };
             float* tail = slot.overlapTail.data() + size_t{c} * frames;
             // Keep one extra input spectrum when envelopes are supported.
@@ -739,14 +814,17 @@ void ChadXdspBackend::ProcessStreamAudio(
             // overlap tail. Unchanged gains retain the normal fast path.
             if (gainChanged) {
                 convolve((head + historyCount - 1u) % historyCount);
-                std::copy_n(yr + frames, frames, tail);
+                for (uint32_t i = 0; i < frames; ++i) {
+                    tail[i] = ((i & 1u) == 0u ? yr : yi)[(frames + i) / 2u];
+                }
             }
             convolve(head);
             for (uint32_t i = 0; i < frames; ++i) {
-                const float y = dsp::FlushDenormal((tail[i] + yr[i]) * p0);
+                const float* packed = (i & 1u) == 0u ? yr : yi;
+                const float y = dsp::FlushDenormal((tail[i] + packed[i / 2u]) * p0);
                 outF[planarLayout ? size_t{c} * frames + i : size_t{i} * ch + c] = y;
                 outHasNonZero |= std::fabs(y) > 1e-6f;
-                tail[i] = yr[frames + i];
+                tail[i] = packed[(frames + i) / 2u];
             }
             anyTransform |= nonzero;
         }
@@ -1094,7 +1172,6 @@ AudioStatus ChadXdspBackend::SubmitSingleStreamFast(
     } else {
         ++passthroughCommands_;
     }
-    ++slot->commandsSubmitted;
     ++totalCommandsSubmitted_;
     totalFramesProcessed_ += frames;
     if (outHasNonZero) {
@@ -1182,11 +1259,6 @@ AudioStatus ChadXdspBackend::SubmitCommand(
             completedCmdId = slot.nextCommandId++;
         }
 
-        const size_t ringSlot = static_cast<size_t>(slot.commandsSubmitted % kXDspCommandRingCapacity);
-        slot.ring[ringSlot] = CommandRecord{
-            completedCmdId, frames, p0, p1, commandDesc.inputBuffer, commandDesc.outputBuffer
-        };
-        ++slot.commandsSubmitted;
         ++totalCommandsSubmitted_;
         totalFramesProcessed_ += frames;
 

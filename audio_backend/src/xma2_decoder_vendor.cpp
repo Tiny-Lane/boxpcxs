@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <emmintrin.h>
+#include <intrin.h>
 #include <new>
 #include <vector>
 
@@ -432,18 +433,29 @@ struct BitReaderMSB {
     const uint8_t* data = nullptr;
     int totalBits = 0;
     int pos = 0;
+    int windowStart = -64;
+    uint64_t window = 0;
 
     int bitsLeft() const noexcept { return totalBits - pos; }
 
-    uint32_t peekBits(int n) const noexcept {
-        if (n <= 0) return 0;
-        uint32_t v = 0;
-        for (int i = 0; i < n; ++i) {
-            int p = pos + i;
-            uint32_t b = (p < totalBits) ? ((data[p >> 3] >> (7 - (p & 7))) & 1u) : 0u;
-            v = (v << 1) | b;
+    uint32_t peekBits(int n) noexcept {
+        const int present = std::min(n, bitsLeft());
+        if (present <= 0) return 0;
+        if (pos < windowStart || pos - windowStart + present > 64) {
+            const int firstByte = pos / 8;
+            const int bytes = (totalBits + 7) / 8 - firstByte;
+            uint64_t raw = 0;
+            if (bytes >= 8) {
+                std::memcpy(&raw, data + firstByte, sizeof(raw));
+            } else {
+                std::memcpy(&raw, data + firstByte, bytes);
+            }
+            window = _byteswap_uint64(raw);
+            windowStart = firstByte * 8;
         }
-        return v;
+        // Packet ends can fall inside the last byte. Preserve zero fill past that bit.
+        const uint64_t leftAligned = window << (pos - windowStart);
+        return static_cast<uint32_t>(leftAligned >> (64 - present)) << (n - present);
     }
 
     uint32_t getBits(int n) noexcept {
@@ -471,7 +483,15 @@ struct HuffNode {
 };
 
 struct HuffTable {
+    static constexpr int kPrefixBits = 9;
+
+    struct PrefixEntry {
+        int16_t node;
+        uint8_t consumedBits;
+    };
+
     std::vector<HuffNode> nodes;
+    std::array<PrefixEntry, 1 << kPrefixBits> prefixes{};
 
     void initFromLengths(const uint8_t* lens, int lenStride, const void* syms, int symSize, int symStride, int count, int symOffset) {
         nodes.clear();
@@ -499,10 +519,28 @@ struct HuffTable {
             nodes[cur].sym = sym;
             code += (1ULL << (32 - len));
         }
+
+        // Short codes finish at a leaf. Long codes resume at the node following the prefix.
+        for (int prefix = 0; prefix < static_cast<int>(prefixes.size()); ++prefix) {
+            int cur = 0;
+            int consumed = 0;
+            while (consumed < kPrefixBits && cur >= 0 && !nodes[cur].isLeaf) {
+                const int bit = (prefix >> (kPrefixBits - 1 - consumed)) & 1;
+                cur = nodes[cur].child[bit];
+                ++consumed;
+            }
+            prefixes[prefix] = {static_cast<int16_t>(cur), static_cast<uint8_t>(consumed)};
+        }
     }
 
     int32_t decode(BitReaderMSB& br) const noexcept {
         int cur = 0;
+        const PrefixEntry first = prefixes[br.peekBits(kPrefixBits)];
+        if (br.bitsLeft() >= first.consumedBits) {
+            br.skipBits(first.consumedBits);
+            cur = first.node;
+            if (cur < 0) return -999999;
+        }
         while (!nodes[cur].isLeaf) {
             if (br.bitsLeft() <= 0) return -999999;
             int bit = static_cast<int>(br.getBit1());
@@ -512,6 +550,26 @@ struct HuffTable {
         return nodes[cur].sym;
     }
 };
+
+static void ConvertPcm16(const float* input, size_t count, int16_t* output) noexcept {
+    const __m128 scale = _mm_set1_ps(32768.0f);
+    const __m128 low = _mm_set1_ps(-32768.0f);
+    const __m128 high = _mm_set1_ps(32767.0f);
+    const auto convert4 = [&](const float* samples) {
+        const __m128 scaled = _mm_mul_ps(_mm_loadu_ps(samples), scale);
+        const __m128 clamped = _mm_min_ps(high, _mm_max_ps(low, scaled));
+        return _mm_cvtps_epi32(_mm_and_ps(clamped, _mm_cmpord_ps(clamped, clamped)));
+    };
+    size_t i = 0;
+    for (; count - i >= 8; i += 8) {
+        const __m128i packed = _mm_packs_epi32(convert4(input + i), convert4(input + i + 4));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + i), packed);
+    }
+    for (; i < count; ++i) {
+        const float value = std::clamp(input[i] * 32768.0f, -32768.0f, 32767.0f);
+        output[i] = std::isnan(value) ? 0 : static_cast<int16_t>(std::lrintf(value));
+    }
+}
 
 struct XmaStaticTables {
     HuffTable sfVlc;
@@ -785,15 +843,29 @@ struct Xma2StreamState {
     }
 
     void appendBits(const uint8_t* src, int startBit, int nBits) {
-        for (int i = 0; i < nBits; ++i) {
-            int sPos = startBit + i;
-            uint8_t b = (src[sPos >> 3] >> (7 - (sPos & 7))) & 1u;
-            int dByte = bitBufBits >> 3;
-            int dBit = 7 - (bitBufBits & 7);
-            if (dByte >= static_cast<int>(bitBuf.size())) bitBuf.push_back(0);
-            if (b) bitBuf[dByte] |= static_cast<uint8_t>(1u << dBit);
-            bitBufBits++;
+        if (nBits <= 0) return;
+        const int endBit = startBit + nBits;
+        bitBuf.resize((bitBufBits + nBits + 7) / 8);
+        BitReaderMSB reader{src, endBit, startBit};
+        int dstByte = bitBufBits / 8;
+        if (const int dstOffset = bitBufBits % 8; dstOffset != 0) {
+            const int copied = std::min(8 - dstOffset, nBits);
+            bitBuf[dstByte++] |= static_cast<uint8_t>(reader.getBits(copied) << (8 - dstOffset - copied));
         }
+        const int wholeBytes = reader.bitsLeft() / 8;
+        const uint8_t* source = src + reader.pos / 8;
+        if (const int srcOffset = reader.pos % 8; srcOffset == 0) {
+            std::memcpy(bitBuf.data() + dstByte, source, wholeBytes);
+        } else {
+            for (int i = 0; i < wholeBytes; ++i) {
+                bitBuf[dstByte + i] = static_cast<uint8_t>((source[i] << srcOffset) | (source[i + 1] >> (8 - srcOffset)));
+            }
+        }
+        reader.skipBits(wholeBytes * 8);
+        if (const int tail = reader.bitsLeft(); tail != 0) {
+            bitBuf[dstByte + wholeBytes] = static_cast<uint8_t>(reader.getBits(tail) << (8 - tail));
+        }
+        bitBufBits += nBits;
     }
 
     bool decodeOneFrame(const XmaStaticTables& tbl, BitReaderMSB& br, int frameLenBits) {
@@ -1252,10 +1324,7 @@ struct Xma2StreamState {
 
         const size_t avail = floatOut.size() - skipSamp;
         outPcm.resize(avail);
-        for (size_t i = 0; i < avail; ++i) {
-            float v = std::clamp(floatOut[skipSamp + i] * 32768.0f, -32768.0f, 32767.0f);
-            outPcm[i] = static_cast<int16_t>(std::lrintf(v));
-        }
+        if (avail != 0u) ConvertPcm16(floatOut.data() + skipSamp, avail, outPcm.data());
         return true;
     }
 
@@ -1551,10 +1620,7 @@ struct Xma2StreamState {
         const size_t skipSamp = skipFrames * static_cast<size_t>(channels);
         const size_t avail = (floatOut.size() > skipSamp) ? (floatOut.size() - skipSamp) : 0u;
         outPcm.resize(avail);
-        for (size_t i = 0; i < avail; ++i) {
-            const float v = std::clamp(floatOut[skipSamp + i] * 32768.0f, -32768.0f, 32767.0f);
-            outPcm[i] = static_cast<int16_t>(std::lrintf(v));
-        }
+        if (avail != 0u) ConvertPcm16(floatOut.data() + skipSamp, avail, outPcm.data());
         return true;
     }
 

@@ -198,7 +198,7 @@ struct Session {
           resultReadyEvent(readyEvent),
           resultSlots(std::make_unique<ResultSlot[]>(resultCap)),
           resultCapacity(resultCap),
-          streamCredits(cfg.maxContexts, 0u),
+          streamCredits(std::make_unique<std::atomic<uint32_t>[]>(cfg.maxContexts)),
           submitLocks(std::make_unique<std::mutex[]>(cfg.maxContexts)),
           unorderedResults((cfg.flags & XAPU_CONNECT_OPT_DISABLE_FIFO_ORDERING) != 0u),
           fastVoices(std::make_unique<VoiceState[]>(kFastVoiceSlots)) {
@@ -415,16 +415,16 @@ struct Session {
     // Admission happens before any command side effects. A successful command
     // owns one credit until its result has been consumed.
     bool TryAdmitCommand(uint32_t voiceIndex) noexcept {
-        std::lock_guard lock(mutex);
+        // The per-stream submission lock serializes increments. Result consumers
+        // can only return credits, so admission does not need the result-ring lock.
         auto& used = streamCredits[voiceIndex];
-        if (used >= config.maxChannelsOrSlots) return false;
-        ++used;
+        if (used.load(std::memory_order_relaxed) >= config.maxChannelsOrSlots) return false;
+        used.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
 
     void ReturnCommandCredit(uint32_t voiceIndex) noexcept {
-        std::lock_guard lock(mutex);
-        --streamCredits[voiceIndex];
+        streamCredits[voiceIndex].fetch_sub(1u, std::memory_order_relaxed);
     }
 
     // FIFO mode publishes the global contiguous prefix. Unordered mode only
@@ -495,7 +495,7 @@ struct Session {
     HANDLE resultReadyEvent = nullptr;
     std::unique_ptr<ResultSlot[]> resultSlots;
     size_t resultCapacity = 0u;
-    std::vector<uint32_t> streamCredits;
+    std::unique_ptr<std::atomic<uint32_t>[]> streamCredits;
     std::unique_ptr<std::mutex[]> submitLocks;
     const bool unorderedResults;
     std::vector<size_t> freeResults, readyResults, streamHeads, streamTails;
@@ -1946,11 +1946,11 @@ HRESULT WINAPI XApuDequeueResult(XAPU_HANDLE handle, XAPU_RESULT* outResult) {
     const size_t index = session->unorderedResults ? session->readyResults[session->resultHead] : session->resultHead;
     auto& slot = session->resultSlots[index];
     if (!copyBytes(outResult, &slot.result, sizeof(*outResult))) return E_INVALIDARG;
-    --session->streamCredits[slot.result.voiceIndex];
     slot.state = kSlotEmpty;
     if (session->unorderedResults) session->freeResults.push_back(index);
     session->resultHead = (session->resultHead + 1u) % session->resultCapacity;
     --session->resultLen;
     --session->readyCount;
+    session->ReturnCommandCredit(slot.result.voiceIndex);
     return S_OK;
 }

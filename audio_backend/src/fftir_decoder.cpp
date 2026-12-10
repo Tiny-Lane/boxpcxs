@@ -180,25 +180,4 @@ AudioStatus DecodeFftIrToFloat(
     return AudioStatus::Ok;
 }
 
-AudioStatus DecodeFftIrToInt16(
-    const uint8_t*        data,
-    size_t                dataBytes,
-    uint32_t              validSampleCount,
-    std::vector<int16_t>& outPcm,
-    DecodeResult*         outInfo)
-{
-    outPcm.clear();
-    std::vector<float> floatIr;
-    const AudioStatus st = DecodeFftIrToFloat(data, dataBytes, validSampleCount, floatIr, outInfo);
-    if (!Succeeded(st)) {
-        return st;
-    }
-    outPcm.resize(floatIr.size());
-    for (size_t i = 0; i < floatIr.size(); ++i) {
-        const float scaled = std::clamp(floatIr[i] * 32767.0f, -32768.0f, 32767.0f);
-        outPcm[i] = static_cast<int16_t>(std::lrintf(scaled));
-    }
-    return AudioStatus::Ok;
-}
-
 } // namespace pc_compat::audio

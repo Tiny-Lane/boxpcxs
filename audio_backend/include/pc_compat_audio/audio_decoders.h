@@ -88,13 +88,6 @@ AudioStatus DecodeFftIrToFloat(
     DecodeResult*       outInfo = nullptr,
     bool                normalize = true);
 
-AudioStatus DecodeFftIrToInt16(
-    const uint8_t*        data,
-    size_t                dataBytes,
-    uint32_t              validSampleCount,
-    std::vector<int16_t>& outPcm,
-    DecodeResult*         outInfo = nullptr);
-
 // Codec 5: Xbox Media Audio 2 (XMA2, 2048-byte packets, 512-sample WMA Pro MDCT frames).
 struct Xma2HardwareDecodeCursor {
     uint32_t bitOffset        = 0u;    // Bit offset in current buffer (0 = packet 0 firstOff; >=32 = exact bit offset)

@@ -295,6 +295,34 @@ void TestDecoders() {
         EXPECT(combined == wholeOut);
     }
 
+    // Move the first frame across the packet boundary at every possible bit offset.
+    // The second packet begins with the continuation and then carries the second frame.
+    for (uint32_t firstPart = 15u; firstPart < 32u; ++firstPart) {
+        constexpr uint32_t payloadBits = 2044u * 8u;
+        const uint32_t secondPart = 32u - firstPart;
+        std::array<uint8_t, 4096> spanning{};
+        const auto writeHeader = [&](size_t packet, uint32_t offset) {
+            const uint32_t header = (1u << 26u) | (offset << 11u);
+            for (uint32_t byte = 0; byte < 4u; ++byte) {
+                spanning[packet + byte] = static_cast<uint8_t>(header >> (24u - 8u * byte));
+            }
+        };
+        const auto copyFrameBits = [&](size_t packet, uint32_t dest, uint32_t source, uint32_t count) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t bit = (validXma[4u + (source + i) / 8u] >> (7u - (source + i) % 8u)) & 1u;
+                spanning[packet + 4u + (dest + i) / 8u] |= static_cast<uint8_t>(bit << (7u - (dest + i) % 8u));
+            }
+        };
+        writeHeader(0u, payloadBits - firstPart);
+        writeHeader(2048u, secondPart);
+        copyFrameBits(0u, payloadBits - firstPart, 0u, firstPart);
+        copyFrameBits(2048u, 0u, firstPart, secondPart);
+        copyFrameBits(2048u, secondPart, 32u, 32u);
+        std::vector<int16_t> result;
+        EXPECT(Succeeded(DecodeXma2ToInt16(spanning.data(), spanning.size(), 32000u, 1u, 0u, result)));
+        EXPECT(result == xmaOut);
+    }
+
     std::vector<uint8_t> shortXma(512u, 0xAAu);
     EXPECT(DecodeXma2ToInt16(shortXma.data(), shortXma.size(), 32000u, 1u, 0u, xmaOut) == AudioStatus::MalformedData);
 
@@ -452,150 +480,6 @@ void TestAudioMixBusAndOfflineSink() {
     ++gPassed;
 }
 
-void TestAcpShapeBackend() {
-    std::printf("--- Test 4: AcpShapeBackend (APU VA<->APU mapping, 350 SHAPE contexts and DSP) ---\n");
-    AcpShapeBackend acp;
-    AudioMixBus bus(48000u);
-    OfflineCaptureSink sink(48000u);
-    acp.AttachMixBus(&bus, true);
-
-
-    void* bufA = nullptr;
-    ApuAddress apuA = 0u;
-    void* bufB = nullptr;
-    ApuAddress apuB = 0u;
-    EXPECT(Succeeded(acp.ApuAlloc(&bufA, &apuA, 8192u, 2048u, kApuAllocNonCached)));
-    EXPECT(Succeeded(acp.ApuAlloc(&bufB, &apuB, 8192u, 64u, kApuAllocCached)));
-    EXPECT(bufA != nullptr && apuA >= kApuAddressBaseDefault && (apuA % 2048u) == 0u);
-    EXPECT(acp.IsVirtualAddressValid(bufA));
-    EXPECT(acp.MapVirtualAddress(static_cast<uint8_t*>(bufA) + 123u) == apuA + 123u);
-    EXPECT(acp.MapApuAddress(apuA + 123u) == static_cast<uint8_t*>(bufA) + 123u);
-    EXPECT(acp.MapVirtualAddress(static_cast<uint8_t*>(bufA) + 8192u) == kApuInvalidAddress);
-
-    std::array<uint8_t, 512> extMem{};
-    constexpr ApuAddress kExtApu = 0x50000000u;
-    EXPECT(Succeeded(acp.RegisterExternalMapping(extMem.data(), kExtApu, static_cast<uint32_t>(extMem.size()))));
-    EXPECT(acp.MapVirtualAddress(extMem.data() + 77u) == kExtApu + 77u);
-    EXPECT(acp.MapApuAddress(kExtApu + 77u) == extMem.data() + 77u);
-    EXPECT(Succeeded(acp.UnregisterExternalMapping(extMem.data())));
-    EXPECT(!acp.IsVirtualAddressValid(extMem.data()));
-
-    ShapeContextCounts counts{};
-    counts.numSrcContexts  = 350u;
-    counts.numEqContexts   = 350u;
-    counts.numFiltContexts = 350u;
-    counts.numDmaContexts  = 350u;
-    counts.numPcmContexts  = 350u;
-    counts.numXmaContexts  = 350u;
-    EXPECT(Succeeded(acp.AllocateShapeContexts(counts)));
-    EXPECT(acp.GetXmaContext(349u) != nullptr);
-    EXPECT(acp.GetXmaContext(350u) == nullptr);
-    EXPECT(acp.GetShapeContextApuAddress(AcpShapeContextType::Xma, 349u) != kApuInvalidAddress);
-    EXPECT((reinterpret_cast<uintptr_t>(acp.GetXmaContext(0u)) % 64u) == 0u);
-
-    EXPECT(Succeeded(acp.Connect(4096u, 4096u)));
-    std::memset(bufA, 0x5Au, 1024u);
-    std::memset(bufB, 0x00u, 1024u);
-    AcpDmaCommandData dmaCmd{apuA, apuB, 1024u, 0u};
-    EXPECT(Succeeded(acp.SubmitDesktopCommand(AcpCmdDma, 1001u, 0u, &dmaCmd)));
-    EXPECT(std::memcmp(bufA, bufB, 1024u) == 0);
-
-    std::vector<float> pcmTone;
-    GenerateSineInterleaved(pcmTone, 1024u, 2u, 48000u, 523.25, 0.5f);
-    std::memcpy(bufA, pcmTone.data(), 1024u * 2u * sizeof(float));
-    std::memset(bufB, 0, 1024u * 2u * sizeof(float));
-
-    ShapePcmContext* pcmCtx = acp.GetPcmContext(0u);
-    pcmCtx->apuInputBuffer = apuA;
-    pcmCtx->apuOutputBuffer = apuB;
-    pcmCtx->inputBufferBytes = 1024u * 2u * sizeof(float);
-    pcmCtx->outputBufferBytes = 1024u * 2u * sizeof(float);
-    pcmCtx->sampleFormat = 1u;
-    pcmCtx->channelCount = 2u;
-
-    AcpShapeCommandData shapeCmd{acp.GetShapeContextApuAddress(AcpShapeContextType::Pcm, 0u), 0u,
-                                 static_cast<uint32_t>(AcpShapeContextType::Pcm), 0u};
-    EXPECT(Succeeded(acp.SubmitDesktopCommand(AcpCmdShapeProcess, 1002u, 0u, &shapeCmd)));
-    EXPECT(std::memcmp(bufA, bufB, 1024u * 2u * sizeof(float)) == 0);
-
-    EXPECT(Succeeded(sink.PullFromBus(bus, 1024u)));
-    EXPECT(sink.AnalyzeWaveform().rmsL > 0.25f);
-    EXPECT(sink.MeasureFrequencyMagnitudeGoertzel(523.25f, 0u) > 0.35f);
-
-    std::vector<float> src24k;
-    GenerateSineInterleaved(src24k, 512u, 1u, 24000u, 440.0, 0.6f);
-    std::memcpy(bufA, src24k.data(), 512u * sizeof(float));
-    ShapeSrcContext* srcCtx = acp.GetSrcContext(0u);
-    srcCtx->inputSampleRate = 24000u;
-    srcCtx->outputSampleRate = 48000u;
-    srcCtx->channelCount = 1u;
-    srcCtx->apuInputBuffer = apuA;
-    srcCtx->inputBufferBytes = 512u * sizeof(float);
-    srcCtx->apuOutputBuffer = apuB;
-    srcCtx->outputBufferBytes = 1024u * sizeof(float);
-    uint32_t srcBytes = 0u;
-    EXPECT(Succeeded(acp.ProcessShapeContext(AcpShapeContextType::Src, 0u, &srcBytes)));
-    EXPECT(srcBytes == 1024u * sizeof(float));
-
-    // SHAPE XMA context real 2048-byte XMA2 packet decode via APU addresses
-    const std::vector<uint8_t> xmaPkt = BuildValidMonoXma2Packet();
-    std::memcpy(bufA, xmaPkt.data(), xmaPkt.size());
-    std::memset(bufB, 0xCC, 2048u);
-    ShapeXmaContext* xmaCtx = acp.GetXmaContext(1u);
-    xmaCtx->apuInputBuffer0 = apuA;
-    xmaCtx->inputBuffer0Bytes = static_cast<uint32_t>(xmaPkt.size());
-    xmaCtx->apuOutputBuffer = apuB;
-    xmaCtx->outputBufferBytes = 2048u;
-    xmaCtx->validFlags = 1u;
-    xmaCtx->sampleRateAndChannels = 32000u | (1u << 24u);
-    uint32_t xmaOutBytes = 0u;
-    EXPECT(Succeeded(acp.ProcessShapeContext(AcpShapeContextType::Xma, 1u, &xmaOutBytes)));
-    EXPECT(xmaCtx->errorStatus == 0u);
-    EXPECT(xmaOutBytes == 448u * sizeof(int16_t));
-    EXPECT(xmaCtx->outputBufferWriteOffsetBytes == 448u * sizeof(int16_t));
-
-    // SHAPE FILT biquad context (gain=0.5 pass-through filter)
-    std::array<float, 16> filtSamples{};
-    filtSamples.fill(0.8f);
-    std::memcpy(bufA, filtSamples.data(), filtSamples.size() * sizeof(float));
-    ShapeFiltContext* filtCtx = acp.GetFiltContext(0u);
-    filtCtx->b0 = 0.5f;
-    filtCtx->reserved[0] = apuA;
-    filtCtx->reserved[1] = static_cast<uint32_t>(filtSamples.size() * sizeof(float));
-    EXPECT(Succeeded(acp.ProcessShapeContext(AcpShapeContextType::Filt, 0u)));
-    EXPECT(std::fabs(static_cast<const float*>(bufA)[4] - 0.4f) < 1e-4f);
-
-    // SHAPE EQ 3-band context (+6 dB across all bands)
-    std::array<float, 64> eqSamples{};
-    eqSamples.fill(0.25f);
-    std::memcpy(bufA, eqSamples.data(), eqSamples.size() * sizeof(float));
-    ShapeEqContext* eqCtx = acp.GetEqContext(0u);
-    eqCtx->bandEnableMask = 7u;
-    eqCtx->lowGainDb = 6.0206f;
-    eqCtx->midGainDb = 6.0206f;
-    eqCtx->highGainDb = 6.0206f;
-    eqCtx->lowFreqHz = 250.0f;
-    eqCtx->highFreqHz = 4000.0f;
-    eqCtx->apuStateBuffer = apuA;
-    eqCtx->reserved[0] = static_cast<uint32_t>(eqSamples.size() * sizeof(float));
-    EXPECT(Succeeded(acp.ProcessShapeContext(AcpShapeContextType::Eq, 0u)));
-    EXPECT(std::fabs(static_cast<const float*>(bufA)[60] - 0.50f) < 0.02f);
-
-    const AcpShapeStats stats = acp.GetStats();
-    EXPECT(stats.dmaBytesTransferred >= 1024u);
-    EXPECT(stats.pcmFramesProcessed >= 1024u);
-    EXPECT(stats.xmaFramesDecoded >= 448u);
-    EXPECT(stats.srcFramesProcessed >= 1024u);
-    EXPECT(stats.filtFramesProcessed >= 16u);
-    EXPECT(stats.eqFramesProcessed >= 64u);
-
-    EXPECT(Succeeded(acp.ApuFree(bufA)));
-    EXPECT(Succeeded(acp.ApuFree(bufB)));
-    acp.Disconnect();
-    acp.ReleaseShapeContexts();
-    ++gPassed;
-}
-
 void TestChadXdspBackend() {
     std::printf("--- Test 6: ChadXdspBackend (30 streams, limit enforcement, overlap-add convolution) ---\n");
     ChadXdspBackend chad;
@@ -737,7 +621,6 @@ void TestWasapiProbeAndHostIntegration() {
         AudioBackendHost host;
         AudioBackendHostConfig cfg{};
         cfg.outputSampleRate = 48000u;
-        cfg.tapAcpShapeToMixBus = true;
         EXPECT(Succeeded(host.InitializeOffline(cfg)));
 
         const PcmStreamHandle bink = host.CreateDirectPcmStream(48000u, 2u, MixBusId::BinkVideo, 8192u, 0.30f);
@@ -843,18 +726,25 @@ void TestSharedHostAndFftOverlapAdd() {
         XDspStreamStatus* denseStatus = nullptr;
         XDspStreamId denseId = kInvalidXDspStreamId;
         EXPECT(Succeeded(chad.Activate(&denseCfg, &denseStatus, denseId)));
+        // Envelope-capable streams partition an IR as soon as it exceeds one block.
+        XDspStreamId partitionedId = kInvalidXDspStreamId;
+        EXPECT(Succeeded(chad.Activate(&denseCfg, nullptr, partitionedId, true)));
 
         std::vector<float> blkA(1024u), blkB(1024u), outA(1024u), outB(1024u);
+        std::vector<float> partA(1024u), partB(1024u);
         for (size_t i = 0; i < 1024u; ++i) {
             blkA[i] = std::cos(0.11f * static_cast<float>(i));
             blkB[i] = std::sin(0.23f * static_cast<float>(i));
         }
         EXPECT(Succeeded(chad.SubmitCommand(denseId, XDspSubmitCommandDesc{1.0f, 0.0f, blkA.data(), outA.data(), 0u})));
         EXPECT(Succeeded(chad.SubmitCommand(denseId, XDspSubmitCommandDesc{1.0f, 0.0f, blkB.data(), outB.data(), 0u})));
+        EXPECT(Succeeded(chad.SubmitCommand(partitionedId, XDspSubmitCommandDesc{1.0f, 0.0f, blkA.data(), partA.data(), 0u})));
+        EXPECT(Succeeded(chad.SubmitCommand(partitionedId, XDspSubmitCommandDesc{1.0f, 0.0f, blkB.data(), partB.data(), 0u})));
 
         std::vector<float> combinedIn = blkA;
         combinedIn.insert(combinedIn.end(), blkB.begin(), blkB.end());
         float maxConvErr = 0.0f;
+        float maxPartitionedErr = 0.0f;
         for (size_t n = 0; n < 2048u; ++n) {
             double ref = 0.0;
             const size_t maxK = std::min(n + 1u, denseIr.size());
@@ -862,9 +752,13 @@ void TestSharedHostAndFftOverlapAdd() {
                 ref += static_cast<double>(combinedIn[n - k]) * static_cast<double>(denseIr[k]);
             }
             const float got = (n < 1024u) ? outA[n] : outB[n - 1024u];
+            const float gotPartitioned = (n < 1024u) ? partA[n] : partB[n - 1024u];
             maxConvErr = std::max(maxConvErr, static_cast<float>(std::fabs(ref - static_cast<double>(got))));
+            maxPartitionedErr = std::max(maxPartitionedErr,
+                static_cast<float>(std::fabs(ref - static_cast<double>(gotPartitioned))));
         }
         EXPECT(maxConvErr < 1e-4f);
+        EXPECT(maxPartitionedErr < 1e-4f);
         EXPECT(Succeeded(chad.Disconnect()));
     }
 
@@ -1072,7 +966,6 @@ int main() {
     TestLockFreeRingBuffer();
     TestDecoders();
     TestAudioMixBusAndOfflineSink();
-    TestAcpShapeBackend();
     TestChadXdspBackend();
     TestWasapiProbeAndHostIntegration();
     TestSharedHostAndFftOverlapAdd();

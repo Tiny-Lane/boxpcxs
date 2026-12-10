@@ -80,16 +80,6 @@ AudioHostController& AudioHostController::Instance() noexcept
     return *lifetime.controller;
 }
 
-audio::AcpShapeBackend& AudioHostController::AcpShape()
-{
-    if (auto* const cached = cachedAcpShape_.load(std::memory_order_acquire)) {
-        return *cached;
-    }
-    auto& backend = sharedHost_.Host().AcpShape();
-    cachedAcpShape_.store(&backend, std::memory_order_release);
-    return backend;
-}
-
 const audio::PcCompatAudioSharedHostV1* AudioHostController::GetSharedHostAbi(uint32_t requestedAbiVersion)
 {
     if (requestedAbiVersion != audio::kPcCompatAudioSharedHostAbiVersion || !PinAcpHalProvider()) {
@@ -107,36 +97,43 @@ void AudioHostController::ReportAcpHalActivity(
         audio::PcCompatAudioSubsysAcpHal, framesDecoded, nonZeroFrames, activeVoices);
 }
 
-void AudioHostController::TapDecodedInt16IfEnabled(
-    uint32_t       voiceIdx,
-    const int16_t* pcm,
-    uint32_t       frameCount,
-    uint32_t       sampleRate,
-    uint32_t       channels)
+audio::PcmStreamHandle AudioHostController::GetTapStream(uint32_t voiceIdx, uint32_t sampleRate, uint32_t channels)
 {
-    if (!pcm || frameCount == 0u || channels == 0u || !tapOffloadEnabled_.load(std::memory_order_relaxed)) {
-        return;
+    if (!IsTapOffloadEnabled()) {
+        return audio::kInvalidPcmStreamHandle;
     }
-    audio::PcmStreamHandle streamHandle = audio::kInvalidPcmStreamHandle;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!tapOffloadEnabled_.load(std::memory_order_relaxed)) return;
-        auto& slot = tapStreams_[voiceIdx];
-        if (slot == audio::kInvalidPcmStreamHandle) {
-            slot = sharedHost_.CreatePcmStream(
-                sampleRate ? sampleRate : audio::kDefaultSampleRate,
-                channels,
-                audio::MixBusId::Sfx,
-                48000u,
-                1.0f);
-            if (slot != audio::kInvalidPcmStreamHandle) {
-                tapStreamCount_.fetch_add(1u, std::memory_order_relaxed);
-            }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!IsTapOffloadEnabled()) {
+        return audio::kInvalidPcmStreamHandle;
+    }
+    auto& slot = tapStreams_[voiceIdx];
+    if (slot == audio::kInvalidPcmStreamHandle) {
+        slot = sharedHost_.CreatePcmStream(sampleRate ? sampleRate : audio::kDefaultSampleRate,
+                                           channels, audio::MixBusId::Sfx, 48000u, 1.0f);
+        if (slot != audio::kInvalidPcmStreamHandle) {
+            tapStreamCount_.fetch_add(1u, std::memory_order_relaxed);
         }
-        streamHandle = slot;
     }
+    return slot;
+}
+
+void AudioHostController::TapDecodedInt16IfEnabled(
+    uint32_t voiceIdx, const int16_t* pcm, uint32_t frameCount, uint32_t sampleRate, uint32_t channels)
+{
+    if (!pcm || frameCount == 0u || channels == 0u) return;
+    const auto streamHandle = GetTapStream(voiceIdx, sampleRate, channels);
     if (streamHandle != audio::kInvalidPcmStreamHandle) {
         (void)sharedHost_.PushPcmStreamInt16(streamHandle, pcm, frameCount);
+    }
+}
+
+void AudioHostController::TapDecodedFloatIfEnabled(
+    uint32_t voiceIdx, const float* pcm, uint32_t frameCount, uint32_t sampleRate, uint32_t channels)
+{
+    if (!pcm || frameCount == 0u || channels == 0u) return;
+    const auto streamHandle = GetTapStream(voiceIdx, sampleRate, channels);
+    if (streamHandle != audio::kInvalidPcmStreamHandle) {
+        (void)sharedHost_.PushPcmStreamFloat(streamHandle, pcm, frameCount);
     }
 }
 
@@ -160,18 +157,6 @@ void AudioHostController::ReleaseTapVoice(uint32_t voiceIdx)
     if (streamHandle != audio::kInvalidPcmStreamHandle) {
         (void)sharedHost_.DestroyPcmStream(streamHandle);
     }
-}
-
-audio::AudioStatus AudioHostController::EnsureBackendShapeContexts()
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-    audio::AcpShapeBackend& backend = AcpShape();
-    if (backend.GetDmaContext(0u) && backend.GetPcmContext(0u) && backend.GetXmaContext(0u)) {
-        return audio::AudioStatus::Ok;
-    }
-    return backend.AllocateShapeContexts({
-        .numDmaContexts = 1u, .numPcmContexts = 1u, .numXmaContexts = 1u
-    });
 }
 
 HRESULT AudioHostController::OnSessionConnected()

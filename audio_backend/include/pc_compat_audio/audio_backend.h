@@ -1,6 +1,5 @@
 #pragma once
 
-#include "acp_shape_backend.h"
 #include "audio_decoders.h"
 #include "audio_mixer.h"
 #include "audio_ring_buffer.h"
@@ -16,7 +15,6 @@ namespace pc_compat::audio {
 struct AudioBackendHostConfig {
     uint32_t outputSampleRate      = kDefaultSampleRate;
     bool     allowHeadlessFallback = true;
-    bool     tapAcpShapeToMixBus   = false;
 };
 
 class AudioBackendHost {
@@ -37,8 +35,6 @@ public:
     AudioMixBus&       MixBus() noexcept { return *mixBus_; }
     const AudioMixBus& MixBus() const noexcept { return *mixBus_; }
 
-    AcpShapeBackend&       AcpShape() noexcept { return acpShape_; }
-    const AcpShapeBackend& AcpShape() const noexcept { return acpShape_; }
 
     IAudioSink*         ActiveSink() noexcept { return sink_.get(); }
     WasapiAudioSink*    WasapiSink() noexcept { return wasapiSink_; }
@@ -54,7 +50,6 @@ public:
 private:
     bool                         initialized_ = false;
     std::unique_ptr<AudioMixBus> mixBus_;
-    AcpShapeBackend              acpShape_;
     std::unique_ptr<IAudioSink>  sink_;
     WasapiAudioSink*             wasapiSink_  = nullptr;
     OfflineCaptureSink*          offlineSink_ = nullptr;

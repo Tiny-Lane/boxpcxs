@@ -229,11 +229,7 @@ HRESULT ShapeContextManager::SubmitTyped(T* array, UINT32 count, void* context, 
         // Configuration lives in the caller's mapped descriptor.
         return S_OK;
     }
-    const HRESULT hr = ShapeResult(AudioHostController::Instance().EnsureBackendShapeContexts());
-    if (FAILED(hr)) {
-        return hr;
-    }
-    return Process(array[index], AudioHostController::Instance().AcpShape(), pinned, outputBytes);
+    return Process(array[index], pinned, outputBytes);
 }
 
 HRESULT ShapeContextManager::Allocate(ACP_SHAPE_CONTEXTS* contextData)
@@ -340,10 +336,10 @@ bool ShapeContextManager::IsAllocated() const noexcept
 
 HRESULT ShapeContextManager::Submit(const ACP_SHAPE_COMMAND_DATA& command, bool process, UINT32& outputBytes)
 {
-    const auto type = static_cast<audio::AcpShapeContextType>(command.contextType);
-    if (type != audio::AcpShapeContextType::Dma &&
-        type != audio::AcpShapeContextType::Pcm &&
-        type != audio::AcpShapeContextType::Xma) {
+    const UINT32 type = command.contextType;
+    if (type != ACP_SHAPE_CONTEXT_TYPE_DMA &&
+        type != ACP_SHAPE_CONTEXT_TYPE_PCM &&
+        type != ACP_SHAPE_CONTEXT_TYPE_XMA) {
         return E_NOTIMPL;
     }
     if (command.flags != 0u) {
@@ -365,13 +361,13 @@ HRESULT ShapeContextManager::Submit(const ACP_SHAPE_COMMAND_DATA& command, bool 
     const UINT32 index = command.contextIndex;
     try {
         switch (type) {
-        case audio::AcpShapeContextType::Dma:
+        case ACP_SHAPE_CONTEXT_TYPE_DMA:
             return SubmitTyped(active_.aDmaContexts, active_.numDmaContexts,
                                context, index, process, pinned, outputBytes);
-        case audio::AcpShapeContextType::Pcm:
+        case ACP_SHAPE_CONTEXT_TYPE_PCM:
             return SubmitTyped(active_.aPcmContexts, active_.numPcmContexts,
                                context, index, process, pinned, outputBytes);
-        case audio::AcpShapeContextType::Xma:
+        case ACP_SHAPE_CONTEXT_TYPE_XMA:
             return SubmitTyped(active_.aXmaContexts, active_.numXmaContexts,
                                context, index, process, pinned, outputBytes);
         default:
@@ -994,46 +990,42 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
 
 namespace {
 
-audio::AcpShapeBackend::ApuRangeResolver MakePinnedResolver(const ApuHeapManager::PinnedRanges& pinned) noexcept
+uint8_t* FindPinnedAudioBuffer(const ApuHeapManager::PinnedRanges& pinned, APU_ADDRESS address, UINT32 bytes) noexcept
 {
-    // Use the live heap's lookup under the caller's range pin for every DMA/PCM/XMA access.
-    return {&pinned, [](const void* context, audio::ApuAddress address, uint32_t bytes, void** out) noexcept {
-        const auto& ranges = *static_cast<const ApuHeapManager::PinnedRanges*>(context);
-        const AllocRecord* allocation = ranges.Find(address, bytes);
-        if (!allocation || allocation->shapeContext) return false;
-        *out = reinterpret_cast<void*>(allocation->virtStart + (address - allocation->apuStart));
-        return true;
-    }};
+    // The pin keeps the validated allocation alive through the copy or decode.
+    const AllocRecord* allocation = pinned.Find(address, bytes);
+    if (!allocation || allocation->shapeContext) return nullptr;
+    return reinterpret_cast<uint8_t*>(allocation->virtStart + (address - allocation->apuStart));
 }
+
+// Command processing and Scarlett hardware voices have independent mix streams.
+constexpr uint32_t kShapePcmTapVoice = 0x10000u;
+constexpr uint32_t kShapeXmaTapVoice = 0x20000u;
 
 } // namespace
 
-HRESULT ShapeContextManager::Process(SHAPE_DMA_CONTEXT& context, audio::AcpShapeBackend& backend,
+HRESULT ShapeContextManager::Process(SHAPE_DMA_CONTEXT& context,
                                      const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes)
 {
     if (context.flags != 0u) {
         return E_NOTIMPL;
     }
-    audio::ShapeDmaContext& staged = *backend.GetDmaContext(0u);
-    staged = {.transferSizeInBytes = context.transferSizeInBytes};
-    if (staged.transferSizeInBytes != 0u) {
-        const AllocRecord* srcRec = pinned.Find(context.apuSourceAddress, staged.transferSizeInBytes);
-        const AllocRecord* dstRec = pinned.Find(context.apuDestAddress, staged.transferSizeInBytes);
-        if (!srcRec || srcRec->shapeContext || !dstRec || dstRec->shapeContext) {
+    const UINT32 transferBytes = context.transferSizeInBytes;
+    if (transferBytes != 0u) {
+        const uint8_t* src = FindPinnedAudioBuffer(pinned, context.apuSourceAddress, transferBytes);
+        uint8_t* dst = FindPinnedAudioBuffer(pinned, context.apuDestAddress, transferBytes);
+        if (!src || !dst) {
             return E_INVALIDARG;
         }
-        staged.apuSourceAddress = context.apuSourceAddress;
-        staged.apuDestAddress = context.apuDestAddress;
+        std::memmove(dst, src, transferBytes);
     }
-    const auto resolver = MakePinnedResolver(pinned);
-    const HRESULT hr = ShapeResult(backend.ProcessShapeContext(audio::AcpShapeContextType::Dma, 0u,
-                                                               &outputBytes, &resolver));
-    context.bytesTransferred = staged.bytesTransferred;
-    context.status = staged.status;
-    return hr;
+    context.bytesTransferred = transferBytes;
+    context.status = 0u;
+    outputBytes = transferBytes;
+    return S_OK;
 }
 
-HRESULT ShapeContextManager::Process(SHAPE_PCM_CONTEXT& context, audio::AcpShapeBackend& backend,
+HRESULT ShapeContextManager::Process(SHAPE_PCM_CONTEXT& context,
                                      const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes)
 {
     if (context.sampleFormat > 1u || context.flags != 0u || context.loopCount != 0u) {
@@ -1043,7 +1035,8 @@ HRESULT ShapeContextManager::Process(SHAPE_PCM_CONTEXT& context, audio::AcpShape
         return E_INVALIDARG;
     }
     const UINT32 sampleBytes = context.sampleFormat == 0u ? sizeof(int16_t) : sizeof(float);
-    const UINT32 frameBytes = sampleBytes * (std::max)(1u, context.channelCount);
+    const UINT32 channels = (std::max)(1u, context.channelCount);
+    const UINT32 frameBytes = sampleBytes * channels;
     if (context.readOffsetBytes > context.inputBufferBytes || context.readOffsetBytes % frameBytes ||
         context.inputBufferBytes % frameBytes || context.outputBufferBytes % frameBytes ||
         context.outputBufferBytes == 0u) {
@@ -1054,27 +1047,39 @@ HRESULT ShapeContextManager::Process(SHAPE_PCM_CONTEXT& context, audio::AcpShape
     if (context.apuOutputBuffer < inputEnd && context.apuInputBuffer < outputEnd) {
         return E_INVALIDARG;
     }
-    const AllocRecord* inRec = pinned.Find(context.apuInputBuffer, context.inputBufferBytes);
-    const AllocRecord* outRec = pinned.Find(context.apuOutputBuffer, context.outputBufferBytes);
-    if (!inRec || inRec->shapeContext || !outRec || outRec->shapeContext) {
+    const uint8_t* input = FindPinnedAudioBuffer(pinned, context.apuInputBuffer, context.inputBufferBytes);
+    uint8_t* output = FindPinnedAudioBuffer(pinned, context.apuOutputBuffer, context.outputBufferBytes);
+    if (!input || !output) {
         return E_INVALIDARG;
     }
-    audio::ShapePcmContext& staged = *backend.GetPcmContext(0u);
-    staged = {
-        .apuInputBuffer = context.apuInputBuffer, .apuOutputBuffer = context.apuOutputBuffer,
-        .inputBufferBytes = context.inputBufferBytes, .outputBufferBytes = context.outputBufferBytes,
-        .sampleFormat = context.sampleFormat, .channelCount = context.channelCount,
-        .readOffsetBytes = context.readOffsetBytes, .writeOffsetBytes = context.writeOffsetBytes
-    };
-    const auto resolver = MakePinnedResolver(pinned);
-    const HRESULT hr = ShapeResult(backend.ProcessShapeContext(audio::AcpShapeContextType::Pcm, 0u, &outputBytes, &resolver));
-    context.readOffsetBytes = staged.readOffsetBytes;
-    context.writeOffsetBytes = staged.writeOffsetBytes;
-    context.status = staged.status;
-    return hr;
+    const UINT32 available = context.inputBufferBytes - context.readOffsetBytes;
+    outputBytes = 0u;
+    if (available != 0u) {
+        input += context.readOffsetBytes;
+        auto& host = AudioHostController::Instance();
+        if (host.IsTapOffloadEnabled()) {
+            const auto codec = context.sampleFormat == 0u ? audio::CodecId::Pcm16 : audio::CodecId::PcmFloat32;
+            std::vector<float> samples;
+            audio::DecodeResult decoded{};
+            const auto status = audio::DecodeUnifiedToFloat(
+                codec, input, available, audio::kDefaultSampleRate, channels, 0u, samples, &decoded);
+            if (!audio::Succeeded(status)) {
+                context.status = 2u;
+                return ShapeResult(status);
+            }
+            host.TapDecodedFloatIfEnabled(kShapePcmTapVoice, samples.data(), decoded.framesDecoded,
+                                          audio::kDefaultSampleRate, channels);
+        }
+        outputBytes = (std::min)(available, context.outputBufferBytes);
+        std::memcpy(output, input, outputBytes);
+        context.readOffsetBytes += outputBytes;
+        context.writeOffsetBytes = outputBytes;
+    }
+    context.status = 0u;
+    return S_OK;
 }
 
-HRESULT ShapeContextManager::Process(SHAPE_XMA_CONTEXT& context, audio::AcpShapeBackend& backend,
+HRESULT ShapeContextManager::Process(SHAPE_XMA_CONTEXT& context,
                                      const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes)
 {
     if (context.validFlags > 1u || context.inputBuffer0ReadOffsetBits != 0u ||
@@ -1093,23 +1098,28 @@ HRESULT ShapeContextManager::Process(SHAPE_XMA_CONTEXT& context, audio::AcpShape
         context.outputBufferBytes % (sizeof(int16_t) * (std::max)(1u, channels))) {
         return E_INVALIDARG;
     }
-    const AllocRecord* inRec = pinned.Find(context.apuInputBuffer0, context.inputBuffer0Bytes);
-    const AllocRecord* outRec = pinned.Find(context.apuOutputBuffer, context.outputBufferBytes);
-    if (!inRec || inRec->shapeContext || !outRec || outRec->shapeContext) {
+    const uint8_t* input = FindPinnedAudioBuffer(pinned, context.apuInputBuffer0, context.inputBuffer0Bytes);
+    uint8_t* output = FindPinnedAudioBuffer(pinned, context.apuOutputBuffer, context.outputBufferBytes);
+    if (!input || !output) {
         return E_INVALIDARG;
     }
-    audio::ShapeXmaContext& staged = *backend.GetXmaContext(0u);
-    staged = {
-        .apuInputBuffer0 = context.apuInputBuffer0,
-        .inputBuffer0Bytes = context.inputBuffer0Bytes, .outputBufferBytes = context.outputBufferBytes,
-        .validFlags = context.validFlags, .sampleRateAndChannels = context.sampleRateAndChannels
-    };
-    staged.apuOutputBuffer = context.apuOutputBuffer;
-    const auto resolver = MakePinnedResolver(pinned);
-    const HRESULT hr = ShapeResult(backend.ProcessShapeContext(audio::AcpShapeContextType::Xma, 0u, &outputBytes, &resolver));
-    context.outputBufferWriteOffsetBytes = staged.outputBufferWriteOffsetBytes;
-    context.errorStatus = staged.errorStatus;
-    return hr;
+    const UINT32 sampleRate = rate != 0u ? rate : 32000u;
+    const UINT32 channelCount = (std::max)(1u, channels);
+    std::vector<int16_t> pcm;
+    audio::DecodeResult decoded{};
+    const auto status = audio::DecodeXma2ToInt16(input, context.inputBuffer0Bytes, sampleRate, channelCount,
+                                               0u, pcm, &decoded);
+    if (!audio::Succeeded(status)) {
+        context.errorStatus = 3u;
+        return ShapeResult(status);
+    }
+    outputBytes = static_cast<UINT32>((std::min)(pcm.size() * sizeof(int16_t), size_t{context.outputBufferBytes}));
+    if (outputBytes != 0u) std::memcpy(output, pcm.data(), outputBytes);
+    context.outputBufferWriteOffsetBytes = outputBytes;
+    context.errorStatus = 0u;
+    AudioHostController::Instance().TapDecodedInt16IfEnabled(kShapeXmaTapVoice, pcm.data(), decoded.framesDecoded,
+                                                           sampleRate, channelCount);
+    return S_OK;
 }
 
 } // namespace pc_compat::acphal_internal

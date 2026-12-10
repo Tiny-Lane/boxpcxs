@@ -204,7 +204,6 @@ AudioStatus ProcessSharedAudioHost::EnsureInitializedLocked(PcCompatAudioOutputM
     AudioBackendHostConfig cfg{};
     cfg.outputSampleRate = kDefaultSampleRate;
     cfg.allowHeadlessFallback = true;
-    cfg.tapAcpShapeToMixBus = OffloadTapToMixBusEnabledFromEnv();
 
     if (mode == PcCompatAudioOutputWasapi) {
         const AudioStatus st = host_->InitializeWithWasapi(cfg);
@@ -264,7 +263,6 @@ AudioStatus ProcessSharedAudioHost::ActivateWasapiIfAuto() {
         AudioBackendHostConfig cfg{};
         cfg.outputSampleRate = kDefaultSampleRate;
         cfg.allowHeadlessFallback = true;
-        cfg.tapAcpShapeToMixBus = OffloadTapToMixBusEnabledFromEnv();
         if (outputMode_ == PcCompatAudioOutputOffline) {
             wasapiActivated_ = false;
             const AudioStatus st = host_->InitializeOffline(cfg);
@@ -288,12 +286,6 @@ AudioStatus ProcessSharedAudioHost::ActivateWasapiIfAuto() {
         needAutoUpgrade_.store(false, std::memory_order_release);
     }
     return st;
-}
-
-AudioBackendHost& ProcessSharedAudioHost::Host() {
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    EnsureHostAllocatedLocked();
-    return *host_;
 }
 
 bool ProcessSharedAudioHost::IsInitialized() const noexcept {

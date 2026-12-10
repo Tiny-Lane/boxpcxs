@@ -2,7 +2,6 @@
 
 #include "audio_types.h"
 
-#include <array>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -87,13 +86,12 @@ public:
     ChadXdspStats GetStats() const;
 
 private:
-    struct CommandRecord {
-        uint32_t    commandId     = 0u;
-        uint32_t    framesWritten = 0u;
-        float       param0        = 0.0f;
-        float       param1        = 0.0f;
-        const void* inputBuffer   = nullptr;
-        void*       outputBuffer  = nullptr;
+    struct PartitionSpectrumView {
+        const float* inputRe;
+        const float* inputIm;
+        const float* filterRe;
+        const float* filterIm;
+        float gain;
     };
 
     struct StreamSlot {
@@ -104,7 +102,6 @@ private:
         uint32_t           processType       = 1u;
         bool               polarFormat       = false;
         uint32_t           nextCommandId     = 1u;
-        uint64_t           commandsSubmitted = 0u;
         XDspStreamStatus   status{1u, 0u, 0u, 0u};
 
         std::vector<float> irCoeffs;
@@ -122,8 +119,7 @@ private:
         std::vector<float> fftBufRe;
         std::vector<float> fftBufIm;
         std::vector<float> convOutScratch;
-        // Long-IR uniform partitioned convolution. Spectra are 2*blockSamples
-        // complex bins; all per-submit scratch and delay-line storage is preallocated.
+        // Long-IR uniform partitioned convolution. Each real spectrum has blockSamples + 1 bins.
         size_t partitionCount = 0u;
         size_t partitionHead = 0u;
         size_t partitionHistoryCount = 0u;
@@ -132,9 +128,11 @@ private:
         std::vector<float> partitionHistoryRe, partitionHistoryIm;
         std::vector<uint8_t> partitionHistoryActive;
         std::vector<size_t> nonzeroPartitions;
-
-        std::array<CommandRecord, kXDspCommandRingCapacity> ring{};
+        std::vector<PartitionSpectrumView> activePartitions;
     };
+
+    static void AccumulatePartitionsAvx2(float* outRe, float* outIm, uint32_t bins,
+                                         const PartitionSpectrumView* active, size_t count) noexcept;
 
     static void ProcessStreamAudio(
         StreamSlot&  slot,

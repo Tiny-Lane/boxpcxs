@@ -35,7 +35,6 @@ $hostSources = @(
     '..\src\audio_mixer.cpp',
     '..\src\audio_sink_offline.cpp',
     '..\src\audio_sink_wasapi.cpp',
-    '..\src\acp_shape_backend.cpp',
     '..\src\audio_backend_host.cpp',
     '..\src\audio_shared_host.cpp'
 )

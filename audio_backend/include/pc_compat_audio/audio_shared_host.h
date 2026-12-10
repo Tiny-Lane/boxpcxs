@@ -131,7 +131,6 @@ public:
     // Activates WASAPI on demand if currently in Auto standby (no-op in Offline or already Wasapi).
     AudioStatus ActivateWasapiIfAuto();
 
-    AudioBackendHost& Host();
     bool              IsInitialized() const noexcept;
     PcCompatAudioOutputMode GetOutputMode() const noexcept;
     SinkState         GetSinkState() const noexcept;

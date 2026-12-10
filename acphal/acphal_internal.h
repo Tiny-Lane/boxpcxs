@@ -20,10 +20,6 @@ namespace pc_compat::acphal_internal {
 
 namespace audio = ::pc_compat::audio;
 
-static_assert(ACP_SHAPE_CONTEXT_TYPE_DMA == static_cast<UINT32>(audio::AcpShapeContextType::Dma));
-static_assert(ACP_SHAPE_CONTEXT_TYPE_PCM == static_cast<UINT32>(audio::AcpShapeContextType::Pcm));
-static_assert(ACP_SHAPE_CONTEXT_TYPE_XMA == static_cast<UINT32>(audio::AcpShapeContextType::Xma));
-
 inline constexpr size_t kDefaultCachedHeapBytes    = 64u * 1024u * 1024u;
 inline constexpr size_t kDefaultNonCachedHeapBytes = 1u * 1024u * 1024u;
 inline constexpr uint32_t kMaxSingleAllocBytes     = 1024u * 1024u * 1024u;
@@ -70,24 +66,24 @@ class AudioHostController
 public:
     static AudioHostController& Instance() noexcept;
 
-    audio::AcpShapeBackend& AcpShape();
     const audio::PcCompatAudioSharedHostV1* GetSharedHostAbi(uint32_t requestedAbiVersion);
     bool IsTapOffloadEnabled() const noexcept { return tapOffloadEnabled_.load(std::memory_order_relaxed); }
     void ReportAcpHalActivity(uint64_t framesDecoded, uint64_t nonZeroFrames, uint32_t activeVoices) noexcept;
     void TapDecodedInt16IfEnabled(uint32_t voiceIdx, const int16_t* pcm, uint32_t frameCount,
                                   uint32_t sampleRate, uint32_t channels);
+    void TapDecodedFloatIfEnabled(uint32_t voiceIdx, const float* pcm, uint32_t frameCount,
+                                  uint32_t sampleRate, uint32_t channels);
     void ReleaseTapVoice(uint32_t voiceIdx);
-    audio::AudioStatus EnsureBackendShapeContexts();
     HRESULT OnSessionConnected();
     void OnSessionDisconnected();
 
 private:
     AudioHostController() = default;
     ~AudioHostController() = default;
+    audio::PcmStreamHandle GetTapStream(uint32_t voiceIdx, uint32_t sampleRate, uint32_t channels);
 
     std::mutex mutex_;
     audio::ProcessSharedAudioHost sharedHost_;
-    std::atomic<audio::AcpShapeBackend*> cachedAcpShape_{nullptr};
     std::atomic<bool> tapOffloadEnabled_{false};
     std::atomic<uint32_t> tapStreamCount_{0u};
     std::unordered_map<uint32_t, audio::PcmStreamHandle> tapStreams_;
@@ -217,12 +213,9 @@ private:
     HRESULT SubmitTyped(T* array, UINT32 count, void* context, UINT32 index, bool process,
                         const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes);
 
-    HRESULT Process(SHAPE_DMA_CONTEXT& context, audio::AcpShapeBackend& backend,
-                    const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes);
-    HRESULT Process(SHAPE_PCM_CONTEXT& context, audio::AcpShapeBackend& backend,
-                    const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes);
-    HRESULT Process(SHAPE_XMA_CONTEXT& context, audio::AcpShapeBackend& backend,
-                    const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes);
+    HRESULT Process(SHAPE_DMA_CONTEXT& context, const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes);
+    HRESULT Process(SHAPE_PCM_CONTEXT& context, const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes);
+    HRESULT Process(SHAPE_XMA_CONTEXT& context, const ApuHeapManager::PinnedRanges& pinned, UINT32& outputBytes);
 
     template <typename T>
     static HRESULT AllocContextArray(UINT32 count, T** outArray);

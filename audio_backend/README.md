@@ -13,7 +13,6 @@ AcpHal, CHAD and XAPU use CPU audio decoding and DSP. The Windows x64 build sepa
   - `audio_decoders.h` — Unified decoder API (`OpusStreamDecoder`, PCM16, FFT-IR, XMA2, Opus pages, unified dispatch).
   - `audio_mixer.h` — 48 kHz floating-point `AudioMixBus` (1/2/4/5.1/7.1 downmix, Linear & Hermite4 resampler, constant-power pan, bus hierarchy, soft limiter, direct PCM streams).
   - `audio_sink.h` — `IAudioSink`, real Windows `WasapiAudioSink` (shared-mode event-driven + headless fallback), and `OfflineCaptureSink` (RMS/peak/DC/Goertzel analyzer + WAV export).
-  - `acp_shape_backend.h` — `AcpShapeBackend` (APU VA<->APU interval map, SHAPE context staging and software DMA/PCM/XMA/SRC/FILT/EQ execution).
   - `chad_xdsp_backend.h` — `ChadXdspBackend` (30..4096 concurrent XDSP streams, real overlap-add convolution & gain DSP, 16-byte `XDspStreamStatus` completion).
   - `audio_backend.h` — Umbrella header & `AudioBackendHost` unified coordinator.
 - `src/` — Modular implementation files and cleanly ported read-only decoder cores.
@@ -25,7 +24,7 @@ AcpHal, CHAD and XAPU use CPU audio decoding and DSP. The Windows x64 build sepa
 | Component | Implementation | Role in `audio_backend` |
 | --- | --- | --- |
 | RFC 6716 Opus Reference Decoder (CELT + SILK + Hybrid) | `../third_party/opus/opus_rfc6716_vendor.cpp` | `OpusStreamDecoder`, `DecodeOpusPagesToFloat` |
-| XMA2 (WMA Pro 512-sample MDCT) Decoder | `src/xma2_decoder_vendor.cpp` | `DecodeXma2ToInt16/Float`, `AcpShapeBackend` XMA contexts |
+| XMA2 (WMA Pro 512-sample MDCT) Decoder | `src/xma2_decoder_vendor.cpp` | `DecodeXma2ToInt16/Float`, AcpHal XMA contexts |
 | 2048-pt Real Half-Spectrum FFT-IR Decoder | `src/fftir_decoder.cpp` | `DecodeFftIrToFloat/Int16`, `ChadXdspBackend` mode 2 |
 | 4-point Cubic Hermite Resampler (`Hermite4`) & Soft-Knee Limiter (`SoftLimit`) | `src/audio_mixer.cpp` | `dsp::Hermite4` from `audio_dsp.h` and mixer `dsp::SoftLimit` |
 
