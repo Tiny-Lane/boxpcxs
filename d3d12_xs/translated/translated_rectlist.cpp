@@ -919,6 +919,10 @@ std::vector<uint8_t> EmitRectListGsBitcode(
     w.EmitRecord(1u, {kTyFloat});
     w.EmitRecord(2u, {}); // 0.0f
     const uint32_t valFloat0 = nextValId++;
+    w.EmitRecord(6u, {std::bit_cast<uint32_t>(0x1p-22f)});
+    const uint32_t valEdgeTolerance = nextValId++;
+    w.EmitRecord(6u, {std::bit_cast<uint32_t>(std::numeric_limits<float>::infinity())});
+    const uint32_t valFloatInf = nextValId++;
     w.EmitRecord(1u, {kTyI1});
     w.EmitRecord(4u, {EncodeSignedVbr(1)});
     const uint32_t valTrue = nextValId++;
@@ -1157,34 +1161,51 @@ std::vector<uint8_t> EmitRectListGsBitcode(
         }
     }
 
-    constexpr uint32_t kFloatAdd = 0u, kFloatSubtract = 1u;
+    constexpr uint32_t kFloatAdd = 0u, kFloatSubtract = 1u, kFloatMultiply = 2u;
     constexpr uint32_t kAnd = 10u, kOr = 11u, kXor = 12u;
     const auto cmpEqual = [&](uint32_t lhs, uint32_t rhs) { return emitCmp(lhs, rhs, 1u); };
     const auto both = [&](uint32_t lhs, uint32_t rhs) { return emitBinOp(lhs, rhs, kAnd); };
     const auto invert = [&](uint32_t value) { return emitBinOp(value, valTrue, kXor); };
 
     // Equal positive w keeps clip-space and screen-space rectangle edges equivalent.
+    // Compare edges within a few float rounding steps in NDC. At a 16K viewport
+    // this is at most half a raster subpixel, so the comparison tolerates roundoff
+    // while still distinguishing visibly oblique edges.
     // Degenerate/non-rectangular input still emits the original triangle.
-    uint32_t rectangle = emitCmp(posVals[0][3], valFloat0, 2u); // FCMP_OGT
+    const uint32_t w0 = posVals[0][3];
+    const auto positiveW = emitCmp(w0, valFloat0, 2u); // FCMP_OGT
+    const auto finiteW = emitCmp(w0, valFloatInf, 4u); // FCMP_OLT
+    uint32_t rectangle = both(positiveW, finiteW);
     for (uint32_t v = 1u; v < 3u; ++v) {
-        rectangle = both(rectangle, cmpEqual(posVals[0][3], posVals[v][3]));
+        rectangle = both(rectangle, cmpEqual(w0, posVals[v][3]));
     }
+    const auto tolerance = emitBinOp(w0, valEdgeTolerance, kFloatMultiply);
+    const auto negativeTolerance = emitBinOp(valFloat0, tolerance, kFloatSubtract);
+    const auto matchEdge = [&](uint32_t a, uint32_t b) {
+        const auto delta = emitBinOp(a, b, kFloatSubtract);
+        const auto aboveLowerBound = emitCmp(negativeTolerance, delta, 5u); // FCMP_OLE
+        const auto belowUpperBound = emitCmp(delta, tolerance, 5u);
+        return both(aboveLowerBound, belowUpperBound);
+    };
+    struct SharedEdge {
+        uint32_t x;
+        uint32_t y;
+    };
+    SharedEdge sharedEdges[3][3]{};
     for (uint32_t i = 0u; i < 3u; ++i) {
         for (uint32_t j = i + 1u; j < 3u; ++j) {
-            const auto sameX = cmpEqual(posVals[i][0], posVals[j][0]);
-            const auto sameY = cmpEqual(posVals[i][1], posVals[j][1]);
-            rectangle = both(rectangle, invert(both(sameX, sameY)));
+            const SharedEdge edge{
+                matchEdge(posVals[i][0], posVals[j][0]),
+                matchEdge(posVals[i][1], posVals[j][1])};
+            sharedEdges[i][j] = sharedEdges[j][i] = edge;
+            rectangle = both(rectangle, invert(both(edge.x, edge.y)));
         }
     }
     uint32_t corner[3]{};
     for (uint32_t i = 0u; i < 3u; ++i) {
         const uint32_t a = (i + 1u) % 3u, b = (i + 2u) % 3u;
-        const auto sameXa = cmpEqual(posVals[i][0], posVals[a][0]);
-        const auto sameYb = cmpEqual(posVals[i][1], posVals[b][1]);
-        const auto sameXb = cmpEqual(posVals[i][0], posVals[b][0]);
-        const auto sameYa = cmpEqual(posVals[i][1], posVals[a][1]);
-        const auto matchesA = both(sameXa, sameYb);
-        const auto matchesB = both(sameXb, sameYa);
+        const auto matchesA = both(sharedEdges[i][a].x, sharedEdges[i][b].y);
+        const auto matchesB = both(sharedEdges[i][b].x, sharedEdges[i][a].y);
         corner[i] = both(rectangle, emitBinOp(matchesA, matchesB, kOr));
         for (uint32_t j = 0u; j < i; ++j) {
             corner[i] = both(corner[i], invert(corner[j]));

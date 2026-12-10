@@ -5,7 +5,10 @@
 #include "translated/graphics_resource_access.h"
 #include "translated/translated_rectlist.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/environment_process_fixture.h"
+#include "rectlist_oracle_vs.generated.h"
+#include "rectlist_oracle_ps.generated.h"
 
 #include <dxgi1_4.h>
 #include <array>
@@ -1364,6 +1367,139 @@ bool CheckRectListPrimitiveIdSignature()
         detail::FindDxbcChunk(pair->dxil, "PSV0", psv) && psv[4u + 26u] == 6u;
 }
 
+pc_compat::test_runner::CaseResult CheckRectListCoverage()
+{
+    namespace fixture = pc_compat::test_fixtures;
+    using pc_compat::test_runner::CaseResult;
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::translated_gfx;
+
+    ComPtr<ID3D12Device> device;
+    if (!fixture::CreateWarpD3D12Device(device)) {
+        return CaseResult::Blocked("cannot create WARP device for RECTLIST coverage");
+    }
+    RectListGsCache gsCache;
+    const auto gs = gsCache.GetOrSynthesize(kRectListOracleVs, kRectListOraclePs);
+    if (!gs) return CaseResult::Fail("RECTLIST fixture GS synthesis failed");
+
+    const auto serializeRoot = std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12SerializeRootSignature"));
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    ComPtr<ID3DBlob> rootBlob;
+    ComPtr<ID3D12RootSignature> root;
+    if (!serializeRoot || FAILED(serializeRoot(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBlob, nullptr)) ||
+        FAILED(device->CreateRootSignature(0u, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
+                                           IID_PPV_ARGS(&root)))) {
+        return CaseResult::Fail("RECTLIST fixture root signature creation failed");
+    }
+
+    constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
+    pipeline.pRootSignature = root.Get();
+    pipeline.VS = {kRectListOracleVs, sizeof(kRectListOracleVs)};
+    pipeline.PS = {kRectListOraclePs, sizeof(kRectListOraclePs)};
+    ApplyRectListPsoFixedState(pipeline, gs->Bytecode());
+    pipeline.SampleMask = UINT_MAX;
+    pipeline.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pipeline.RasterizerState.DepthClipEnable = TRUE;
+    pipeline.BlendState.RenderTarget[0] = {
+        FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+        D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP,
+        D3D12_COLOR_WRITE_ENABLE_ALL};
+    pipeline.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    pipeline.NumRenderTargets = 1;
+    pipeline.RTVFormats[0] = format;
+    pipeline.SampleDesc.Count = 1u;
+    ComPtr<ID3D12PipelineState> pso;
+    const HRESULT psoHr = device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&pso));
+    if (FAILED(psoHr)) {
+        std::printf("RECTLIST WARP PSO creation HRESULT 0x%08lX\n", static_cast<unsigned long>(psoHr));
+        return CaseResult::Fail("RECTLIST fixture PSO creation failed");
+    }
+
+    constexpr UINT width = 32u, height = 16u;
+    const auto targetDesc = fixture::Texture2DDesc(width, height, format, 1u, 1u,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    const auto targetHeap = fixture::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1u};
+    ComPtr<ID3D12Resource> target;
+    ComPtr<ID3D12Resource> readback;
+    ComPtr<ID3D12DescriptorHeap> rtvHeap;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 bytes = 0u;
+    device->GetCopyableFootprints(&targetDesc, 0u, 1u, 0u, &footprint, nullptr, nullptr, &bytes);
+    if (FAILED(device->CreateCommittedResource(&targetHeap, D3D12_HEAP_FLAG_NONE,
+            &targetDesc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&target))) ||
+        FAILED(fixture::CreateCommittedBuffer(device.Get(), D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST, bytes, readback)) ||
+        FAILED(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtvHeap)))) {
+        return CaseResult::Fail("RECTLIST fixture target or readback creation failed");
+    }
+
+    const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+    fixture::CommandQueueFixture queue;
+    if (FAILED(queue.Initialize(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, false))) {
+        return CaseResult::Fail("RECTLIST fixture command list creation failed");
+    }
+    auto* list = queue.List();
+    constexpr D3D12_VIEWPORT viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
+    constexpr D3D12_RECT rect{0, 0, LONG(width), LONG(height)};
+    constexpr float clear[4]{};
+    list->SetGraphicsRootSignature(root.Get());
+    list->SetPipelineState(pso.Get());
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list->RSSetViewports(1u, &viewport);
+    list->RSSetScissorRects(1u, &rect);
+    list->OMSetRenderTargets(1u, &rtv, FALSE, nullptr);
+    list->ClearRenderTargetView(rtv, clear, 0u, nullptr);
+    list->DrawInstanced(6u, 1u, 0u, 0u);
+    const auto barrier = fixture::TransitionBarrier(target.Get(),
+        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1u, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dst.PlacedFootprint = footprint;
+    list->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+    if (FAILED(queue.SubmitAndWait())) return CaseResult::Fail("RECTLIST fixture draw failed");
+
+    const D3D12_RANGE range{0u, static_cast<SIZE_T>(bytes)};
+    void* mapped = nullptr;
+    if (FAILED(readback->Map(0u, &range, &mapped)) || !mapped) {
+        return CaseResult::Fail("RECTLIST fixture readback map failed");
+    }
+    const auto pixel = [&](UINT x, UINT y) {
+        std::array<uint8_t, 4> rgba;
+        const auto* base = static_cast<const uint8_t*>(mapped) + footprint.Offset;
+        std::memcpy(rgba.data(), base + y * footprint.Footprint.RowPitch + x * 4u, rgba.size());
+        return rgba;
+    };
+
+    // Both left-hand triangles must agree on front-face direction, provoking tag,
+    // interpolated coordinate and primitive ID. The right-hand triangle has a
+    // different primitive ID and must not fill the upper-right probe pixel.
+    const auto winding = pixel(5u, 9u)[0];
+    bool ok = winding == 255u || winding == 64u;
+    for (UINT y = 4u; y < 12u; ++y) {
+        const uint8_t t = static_cast<uint8_t>(((2u * (y - 4u) + 1u) * 255u + 8u) / 16u);
+        const std::array<uint8_t, 4> expected{winding, 255u, t, 255u};
+        for (UINT x = 4u; x < 12u; ++x) {
+            const auto actual = pixel(x, y);
+            if (actual != expected && ok) {
+                std::printf("RECTLIST pixel (%u,%u) expected %d/%d/%d/%d, got %d/%d/%d/%d\n", x, y,
+                    expected[0], expected[1], expected[2], expected[3], actual[0], actual[1], actual[2], actual[3]);
+                ok = false;
+            }
+        }
+    }
+    constexpr std::array<uint8_t, 4> empty{};
+    ok = ok && pixel(3u, 8u) == empty && pixel(12u, 8u) == empty && pixel(26u, 5u) == empty &&
+        pixel(23u, 10u) == std::array<uint8_t, 4>{winding, 255u, 191u, 255u};
+    constexpr D3D12_RANGE noWrites{};
+    readback->Unmap(0u, &noWrites);
+    return ok ? CaseResult::Pass() : CaseResult::Fail("RECTLIST coverage, winding or interpolation mismatch");
+}
+
 bool CheckGraphicsRootIndexGate(bool expectedEnabled)
 {
     if (GraphicsRootIndexedViewsEnabled() != expectedEnabled) return false;
@@ -1454,6 +1590,9 @@ int main(int argc, char** argv)
          [&](const tr::CaseContext&) {
              return wrap(CheckRectListPrimitiveIdSignature(), "rectlist PrimitiveID synthesis failed");
          }},
+        {"rectlist_coverage", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "RECTLIST one-ULP coverage, winding, vertex payload and triangle fallback on WARP",
+         [](const tr::CaseContext&) { return CheckRectListCoverage(); }},
         {"graphics_root_index_gate", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "Root-indexed graphics opt-in leaves the compute PCSH gate closed",
          [&](const tr::CaseContext&) {

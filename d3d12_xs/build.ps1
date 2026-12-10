@@ -136,6 +136,7 @@ $dllLinkLibs = @(
 
 $extraCflagsBySrc = @{
     '..\compute\rdna2_detile_cs.cpp' = '/I.'
+    '..\test_pcsh_contract.cpp' = '/I.'
     '..\overlay\f1_control_panel.cpp' = '/I..\..\third_party\imgui'
     '..\..\third_party\imgui\imgui.cpp' = '/I..\..\third_party\imgui'
     '..\..\third_party\imgui\imgui_draw.cpp' = '/I..\..\third_party\imgui'
@@ -270,9 +271,9 @@ rule cxx
   command = cl.exe $cflags $extra_cflags /Fo$out /c $in
   description = CXX $in
 
-rule detile_dxil
-  command = dxc.exe -E main -T cs_6_6 -O3 -Ges -WX -Qstrip_reflect -D DETILE_WAVE32=1 -Fh $out -Vn kRdna2DetileWave32Dxil $in
-  description = DXC $in (Wave32)
+rule dxil_header
+  command = dxc.exe -E $entry -T $target -O3 -Ges -WX -Qstrip_reflect $defines -Fh $out -Vn $symbol $in
+  description = DXC $in ($entry $target)
 
 rule detile_dxbc
   command = fxc.exe /nologo /E main /T cs_5_1 /O3 /Ges /WX /Qstrip_reflect /Fh $out /Vn kRdna2DetileDxbc $in
@@ -305,8 +306,21 @@ rule dumpbin_imports
   command = dumpbin.exe /nologo /imports /out:$out $in
   description = IMPORTS $out
 
-build rdna2_detile_wave32.generated.h: detile_dxil ..\compute\rdna2_detile.hlsl
+build rdna2_detile_wave32.generated.h: dxil_header ..\compute\rdna2_detile.hlsl
+  entry = main
+  target = cs_6_6
+  defines = -D DETILE_WAVE32=1
+  symbol = kRdna2DetileWave32Dxil
 build rdna2_detile_compat.generated.h: detile_dxbc ..\compute\rdna2_detile.hlsl
+
+build rectlist_oracle_vs.generated.h: dxil_header ..\tests\rendering\rectlist_coverage.hlsl
+  entry = VSMain
+  target = vs_6_0
+  symbol = kRectListOracleVs
+build rectlist_oracle_ps.generated.h: dxil_header ..\tests\rendering\rectlist_coverage.hlsl
+  entry = PSMain
+  target = ps_6_0
+  symbol = kRectListOraclePs
 
 '@)
 
@@ -319,9 +333,11 @@ function Add-CompileEdge {
     )
     $obj = if ($ObjectPath) { $ObjectPath } else { Get-ObjPath -SrcRelPath $SrcRelPath }
     if ($emittedObjs.Add($obj)) {
-        $generatedHeaders = if ($SrcRelPath -eq '..\compute\rdna2_detile_cs.cpp') {
-            ' | rdna2_detile_wave32.generated.h rdna2_detile_compat.generated.h'
-        } else { '' }
+        $generatedHeaders = switch ($SrcRelPath) {
+            '..\compute\rdna2_detile_cs.cpp' { ' | rdna2_detile_wave32.generated.h rdna2_detile_compat.generated.h' }
+            '..\test_pcsh_contract.cpp' { ' | rectlist_oracle_vs.generated.h rectlist_oracle_ps.generated.h' }
+            default { '' }
+        }
         [void]$sbBody.AppendLine("build ${obj}: cxx $SrcRelPath$generatedHeaders")
         $edgeCflags = if ($ExtraCflags) { $ExtraCflags } elseif ($extraCflagsBySrc.ContainsKey($SrcRelPath)) { $extraCflagsBySrc[$SrcRelPath] } else { $null }
         if ($edgeCflags) {
