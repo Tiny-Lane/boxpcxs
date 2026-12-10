@@ -939,7 +939,8 @@ void CopyTextureRegionCommon(
                         pc_compat::ScarlettResource::UnwrapIfMaterialized(srcSnap.pResource));
                 }
             }
-            if (copy_detail::TryRecordPlacedReadback(self, side, dstSnap, dstX, dstY, dstZ,
+            if (dstProxy && dstProxy->ActiveCpuAddress() &&
+                copy_detail::TryRecordPlacedReadback(self, side, dstSnap, dstX, dstY, dstZ,
                                                       srcSnap, hasBox ? &boxSnap : nullptr, hr)) {
                 if (FAILED(hr)) {
                     self->RecordFailure(
