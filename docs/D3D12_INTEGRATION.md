@@ -456,8 +456,10 @@ Translated graphics and compute recordings identify heaps used for direct resour
 The descriptor mirror maintains direct Buffer SRV candidate slots as views
 change. Each recording owns its deferred upload registrations independently.
 An earlier recording in the same frame may be abandoned or submitted later.
-The submission prologue observes the current bytes using the retained
-registrations and applies the existing ownership checks.
+Recordings on the same worker can reference one immutable range plan while
+the heap and registration observations agree. The existing submission
+batch deduplicates those shared plans, validates current bindings and
+observes current CPU bytes using its usual GPU ownership checks.
 [Bindless mirror](../d3d12_xs/descriptors/descriptor_mirror_stores.cpp) · [UMA registration](../d3d12_xs/core/uma/uma_buffer_refresh_tables.cpp)
 
 When the descriptor guard or XMem layout validation reports `ERROR_BUSY`, submission reserves its position in the native queue and releases the queue mutex between attempts. The prepared lists, UMA prologues, and completion work stay together. Each attempt recaptures the live descriptor references. Later Execute, Signal and Wait operations on that queue wait for the reservation while fence collection can continue. A rejected stale layout still returns `ERROR_RETRY` before native execution. Continuous contention times out after five seconds. [Native submission](../d3d12_xs/core/queue_state/scarlett_command_submission.cpp)
