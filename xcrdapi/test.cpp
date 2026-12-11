@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -337,6 +338,61 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
         ok = ok && Check(sawPlain && sawZlib && same &&
                    drain(first, ARRAYSIZE(first), &firstCursor) == 0u,
                    "completed storage writes visible to independent ring consumers");
+    }
+
+    if (ok) {
+        // A request can still own a destination after cancellation. Hold it
+        // inside the real write callback while a second write targets its prefix.
+        struct CancelledWriterGate {
+            void* destination = nullptr;
+            HANDLE entered = nullptr;
+            HANDLE release = nullptr;
+            HANDLE nextWrite = nullptr;
+            static void WINAPI OnWrite(void* destVa, uint64_t byteSize, void* context) noexcept {
+                auto& gate = *static_cast<CancelledWriterGate*>(context);
+                if (destVa != gate.destination) return;
+                if (byteSize == 32u) {
+                    SetEvent(gate.nextWrite);
+                } else {
+                    SetEvent(gate.entered);
+                    WaitForSingleObject(gate.release, 5000u);
+                }
+            }
+        } gate{dstPlain.data(), CreateEventW(nullptr, TRUE, FALSE, nullptr),
+            CreateEventW(nullptr, TRUE, FALSE, nullptr), CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        const bool registered = gate.entered && gate.release && gate.nextWrite &&
+            registerCb(&CancelledWriterGate::OnWrite, &gate);
+        ok = Check(registered, "register in-flight cancellation test gate");
+        if (registered) {
+            DSTORAGE_REQUEST first = rPlain;
+            first.CancellationTag = 0xA11u;
+            ResetEvent(doneEvent);
+            fileQueue->EnqueueRequest(&first);
+            fileQueue->Submit();
+            const bool entered = WaitForSingleObject(gate.entered, 5000u) == WAIT_OBJECT_0;
+            bool held = false;
+            if (entered) {
+                fileQueue->CancelRequestsWithTag(UINT64_MAX, first.CancellationTag);
+                DSTORAGE_REQUEST next = rPlain;
+                next.FileOffset += 1u;
+                next.SourceSize = next.DestinationSize = 32u;
+                fileQueue->EnqueueRequest(&next);
+                fileQueue->Submit();
+                held = WaitForSingleObject(gate.nextWrite, 100u) == WAIT_TIMEOUT;
+            }
+            SetEvent(gate.release);
+            fileQueue->EnqueueSetEvent(doneEvent);
+            fileQueue->Submit();
+            const bool drained = WaitForSingleObject(doneEvent, 5000u) == WAIT_OBJECT_0;
+            registerCb(nullptr, nullptr);
+            ok = Check(entered && held && drained &&
+                     WaitForSingleObject(gate.nextWrite, 0u) == WAIT_OBJECT_0 &&
+                     std::memcmp(dstPlain.data(), plain.data() + 1u, 32u) == 0,
+                     "cancelled in-flight writer protects overlapping destination until completion");
+        }
+        if (gate.entered) CloseHandle(gate.entered);
+        if (gate.release) CloseHandle(gate.release);
+        if (gate.nextWrite) CloseHandle(gate.nextWrite);
     }
 
     if (ok) {
@@ -841,31 +897,37 @@ static int ProbeBcPackSdk() {
     return allOk ? 0 : 1;
 }
 
-// Replay file requests through the real queue/cache implementation. The TSV
-// contains UTF-8 path, mode, offset, compressed size, output size, intermediate
-// size and zlib flag. Cache-only verification intentionally makes the SDK
-// unavailable: a cache miss must fail, not quietly decode again.
-static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativeParity = false,
-                             bool automatic = false, bool nativeQueue = false) {
+enum class BcPackReplayMode {
+    SdkRecache, AutoRecache, CacheOnly, NativeCacheParity, NativeQueueParity, AutoQueueParity,
+};
+
+// The TSV describes real file requests. Cache-only verification hides the SDK.
+// Queue verification independently decodes the same bytes with the SDK after
+// each measured wave, with SDK and disk-cache policy applied only to the DLL.
+static int ReplayBcPackCache(const char* manifest, BcPackReplayMode replayMode) {
+    const bool nativeQueue = replayMode == BcPackReplayMode::NativeQueueParity;
+    const bool autoQueue = replayMode == BcPackReplayMode::AutoQueueParity;
+    const bool verifyQueue = nativeQueue || autoQueue;
+    const bool nativeParity = replayMode == BcPackReplayMode::NativeCacheParity;
+    const bool cacheOnly = replayMode == BcPackReplayMode::CacheOnly || nativeParity;
+    const bool automatic = replayMode == BcPackReplayMode::AutoRecache || autoQueue;
     std::ifstream input(manifest);
     if (!input) { std::fprintf(stderr, "Cannot open replay manifest\n"); return 1; }
     wchar_t cacheDir[32768]{};
     const DWORD dirLen = GetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR", cacheDir, ARRAYSIZE(cacheDir));
-    if (!nativeQueue && (!dirLen || dirLen >= ARRAYSIZE(cacheDir))) {
+    if (!verifyQueue && (!dirLen || dirLen >= ARRAYSIZE(cacheDir))) {
         std::fprintf(stderr, "Set an explicit cache directory before replay\n"); return 1;
     }
-    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE", nativeQueue ? L"0" : L"1");
+    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE", verifyQueue ? L"0" : L"1");
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_DECODE", L"1");
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK", L"0");
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_SDK", nativeQueue ? L"0" : (automatic ? nullptr : L"1"));
     if (cacheOnly) SetEnvironmentVariableW(L"GameDKXboxLatest", nullptr);
-    // In queue parity mode the compatibility DLL cannot use the SDK or cache.
-    // Only this test process uses the SDK to calculate the independent oracle.
-    const HMODULE sdk = nativeQueue ? LoadBcPackSdk() : nullptr;
+    const HMODULE sdk = verifyQueue ? LoadBcPackSdk() : nullptr;
     const auto sdkDecode = sdk ? reinterpret_cast<SdkBcPackDecompress>(GetProcAddress(sdk, "BCPackDecompress")) : nullptr;
-    if (nativeQueue && !sdkDecode) {
+    if (verifyQueue && !sdkDecode) {
         if (sdk) FreeLibrary(sdk);
-        std::fprintf(stderr, "SDK oracle unavailable for native queue parity\n");
+        std::fprintf(stderr, "SDK oracle unavailable for queue parity\n");
         return 1;
     }
     const auto dllPath = GetModuleDirectory() + L"\\XCRDAPI.dll";
@@ -874,6 +936,9 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
     const auto getFac = reinterpret_cast<PFN_DSTORAGE_GET_FACTORY>(GetProcAddress(dll, "DStorageGetFactory"));
     size_t ok = 0, failed = 0;
     size_t nativeOk[8]{}, nativeFailed[8]{};
+    std::vector<double> queueWaveMs;
+    uint64_t queueOutputBytes = 0;
+    double queueElapsedMs = 0.0;
     {
         ComPtr<IDStorageFactoryX2> factory;
         ComPtr<IDStorageQueueX2> queue;
@@ -882,78 +947,69 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
         qd.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
         qd.Capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
         qd.Priority = DSTORAGE_PRIORITY_NORMAL;
+        qd.Options.AutoSubmitDisabled = 1u;
+        // Each request has its own ordered status. Multiple independent
+        // requests reach the worker pool before the single completion event.
+        constexpr UINT kWaveRequests = 32u;
+        static_assert(2u * kWaveRequests + 1u <= DSTORAGE_MIN_QUEUE_CAPACITY);
+        const UINT waveLimit = verifyQueue ? kWaveRequests : 1u;
         const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!event || !getFac || FAILED(getFac(IID_PPV_ARGS(factory.GetAddressOf()))) ||
             FAILED(factory->CreateQueue1(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
-            FAILED(factory->CreateStatusArray(1u, "BcPackReplay", IID_PPV_ARGS(status.GetAddressOf())))) {
+            FAILED(factory->CreateStatusArray(waveLimit, "BcPackReplay", IID_PPV_ARGS(status.GetAddressOf())))) {
             if (event) CloseHandle(event);
             return 1;
         }
         std::string line, currentPath;
         ComPtr<IDStorageFileX> file;
-        std::vector<uint8_t> output, compressed, intermediate, actual;
+        std::vector<uint8_t> compressed, intermediate, actual;
         std::ifstream archive;
-        while (std::getline(input, line)) {
-            std::istringstream row(line);
-            std::string path;
-            UINT mode = 0, source = 0, dest = 0, mid = 0, zlib = 0;
-            UINT64 offset = 0;
-            if (!std::getline(row, path, '\t') ||
-                !(row >> mode >> offset >> source >> dest >> mid >> zlib) ||
-                !source || !dest || zlib > 1u || mode < 1u || mode > 7u || mode == 2u) {
-                ++failed;
-                continue;
-            }
-            if (path != currentPath || !file) {
-                file.Reset();
-                const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
-                                                  static_cast<int>(path.size()), nullptr, 0);
-                if (n <= 0) { ++failed; continue; }
-                std::wstring wide(static_cast<size_t>(n), L'\0');
-                MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
-                                    static_cast<int>(path.size()), wide.data(), n);
-                if (FAILED(factory->OpenFile(wide.c_str(), IID_PPV_ARGS(file.GetAddressOf())))) {
-                    ++failed; continue;
-                }
-                if (nativeParity || nativeQueue) {
-                    archive.close();
-                    archive.clear();
-                    archive.open(std::filesystem::path(wide), std::ios::binary);
-                    if (!archive) { file.Reset(); ++failed; continue; }
-                }
-                currentPath = path;
-            }
-            output.resize(dest);
-            DSTORAGE_REQUEST req{};
-            req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-            req.Options.BcpackMode = static_cast<DSTORAGE_BCPACK_MODE>(mode);
-            req.Options.ZlibDecompress = zlib;
-            req.File = file.Get();
-            req.FileOffset = offset;
-            req.SourceSize = source;
-            req.DestinationSize = dest;
-            req.IntermediateSize = mid;
-            req.Destination = output.data();
+        struct ReplayRequest {
+            DSTORAGE_REQUEST desc{};
+            std::vector<uint8_t> output;
+        };
+        std::array<ReplayRequest, kWaveRequests> wave;
+        UINT waveCount = 0;
+        const auto submitWave = [&]() {
+            if (!waveCount) return true;
             ResetEvent(event);
-            queue->EnqueueRequest(&req);
-            queue->EnqueueStatus(status.Get(), 0u);
+            for (UINT i = 0; i < waveCount; ++i) {
+                queue->EnqueueRequest(&wave[i].desc);
+                queue->EnqueueStatus(status.Get(), i);
+            }
             queue->EnqueueSetEvent(event);
+            const auto started = std::chrono::steady_clock::now();
             queue->Submit();
             if (WaitForSingleObject(event, 30000u) != WAIT_OBJECT_0) {
                 std::fprintf(stderr, "Replay timed out after %zu requests\n", ok + failed);
                 ++failed;
-                break;
+                return false;
             }
-            const HRESULT hr = status->GetHResult(0u);
-            if (hr != S_OK) {
-                ++failed;
-                if (failed <= 20u) std::fprintf(stderr, "Replay mode=%u offset=%llu hr=%08lX\n",
-                    mode, static_cast<unsigned long long>(offset), static_cast<DWORD>(hr));
-                DSTORAGE_ERROR_RECORD err{};
-                queue->RetrieveErrorRecord(&err);
-            } else {
+            if (verifyQueue) {
+                const double elapsed = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - started).count();
+                queueWaveMs.push_back(elapsed);
+                queueElapsedMs += elapsed;
+            }
+            for (UINT i = 0; i < waveCount; ++i) {
+                const auto& [req, output] = wave[i];
+                const UINT mode = static_cast<UINT>(req.Options.BcpackMode);
+                const UINT64 offset = req.FileOffset;
+                const UINT source = req.SourceSize;
+                const UINT dest = req.DestinationSize;
+                const UINT mid = req.IntermediateSize;
+                const HRESULT hr = status->GetHResult(i);
+                if (hr != S_OK) {
+                    ++failed;
+                    if (failed <= 20u) std::fprintf(stderr, "Replay mode=%u offset=%llu hr=%08lX\n",
+                        mode, static_cast<unsigned long long>(offset), static_cast<DWORD>(hr));
+                    DSTORAGE_ERROR_RECORD err{};
+                    queue->RetrieveErrorRecord(&err);
+                    continue;
+                }
                 ++ok;
-                if (nativeParity || nativeQueue) {
+                if (verifyQueue) queueOutputBytes += dest;
+                if (nativeParity || verifyQueue) {
                     compressed.resize(source);
                     actual.resize(dest);
                     archive.clear();
@@ -964,7 +1020,7 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                     if (archive.read(reinterpret_cast<char*>(compressed.data()), source)) {
                         const uint8_t* payload = compressed.data();
                         size_t payloadSize = source;
-                        if (zlib) {
+                        if (req.Options.ZlibDecompress) {
                             intermediate.resize(mid);
                             auto* inflater = libdeflate_alloc_decompressor();
                             size_t actualMid = 0;
@@ -976,8 +1032,8 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                             payload = inflated ? intermediate.data() : nullptr;
                             payloadSize = mid;
                         }
-                        decoded = payload && (nativeQueue
-                            ? SUCCEEDED(sdkDecode(mode, actual.data(), dest, payload, payloadSize))
+                        decoded = payload && (verifyQueue
+                            ? sdkDecode(mode, actual.data(), dest, payload, payloadSize) == S_OK
                             : pc_compat::DecodeScarlettBcPackChunkInto(payload, payloadSize,
                                 static_cast<uint8_t>(mode * 4u), actual.data(), dest, &decodeInfo));
                         same = decoded && actual == output;
@@ -1002,7 +1058,56 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                     ++(same ? nativeOk[mode] : nativeFailed[mode]);
                 }
             }
+            waveCount = 0;
+            return true;
+        };
+
+        bool replayOk = true;
+        while (std::getline(input, line)) {
+            std::istringstream row(line);
+            std::string path;
+            UINT mode = 0, source = 0, dest = 0, mid = 0, zlib = 0;
+            UINT64 offset = 0;
+            if (!std::getline(row, path, '\t') ||
+                !(row >> mode >> offset >> source >> dest >> mid >> zlib) ||
+                !source || !dest || zlib > 1u || mode < 1u || mode > 7u || mode == 2u) {
+                ++failed;
+                continue;
+            }
+            if (path != currentPath || !file) {
+                if (!submitWave()) { replayOk = false; break; }
+                file.Reset();
+                const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                                  static_cast<int>(path.size()), nullptr, 0);
+                if (n <= 0) { ++failed; continue; }
+                std::wstring wide(static_cast<size_t>(n), L'\0');
+                MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                    static_cast<int>(path.size()), wide.data(), n);
+                if (FAILED(factory->OpenFile(wide.c_str(), IID_PPV_ARGS(file.GetAddressOf())))) {
+                    ++failed; continue;
+                }
+                if (nativeParity || verifyQueue) {
+                    archive.close();
+                    archive.clear();
+                    archive.open(std::filesystem::path(wide), std::ios::binary);
+                    if (!archive) { file.Reset(); ++failed; continue; }
+                }
+                currentPath = path;
+            }
+            auto& [req, output] = wave[waveCount++];
+            output.assign(dest, 0xA5u);
+            req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+            req.Options.BcpackMode = static_cast<DSTORAGE_BCPACK_MODE>(mode);
+            req.Options.ZlibDecompress = zlib;
+            req.File = file.Get();
+            req.FileOffset = offset;
+            req.SourceSize = source;
+            req.DestinationSize = dest;
+            req.IntermediateSize = mid;
+            req.Destination = output.data();
+            if (waveCount == waveLimit && !submitWave()) { replayOk = false; break; }
         }
+        if (replayOk) (void)submitWave();
         queue->Close();
         queue.Reset(); // drains the bounded cache writer
         file.Reset();
@@ -1010,13 +1115,23 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
     }
     FreeLibrary(dll);
     if (sdk) FreeLibrary(sdk);
+    const char* queueMode = nativeQueue ? "native queue verification" : "automatic queue verification";
     std::printf("BCPack %s: success=%zu failed=%zu\n",
-        nativeQueue ? "native queue verification" : (cacheOnly ? "cache-only verification" : "replay"), ok, failed);
-    if (nativeParity || nativeQueue) {
+        verifyQueue ? queueMode : (cacheOnly ? "cache-only verification" : "replay"), ok, failed);
+    if (!queueWaveMs.empty()) {
+        std::sort(queueWaveMs.begin(), queueWaveMs.end());
+        const double mib = static_cast<double>(queueOutputBytes) / (1024.0 * 1024.0);
+        std::printf("BCPack %s submit-to-event: waves=%zu elapsed_ms=%.2f p50_ms=%.2f p95_ms=%.2f output_mib_s=%.2f\n",
+            nativeQueue ? "native" : "automatic", queueWaveMs.size(), queueElapsedMs,
+            queueWaveMs[(queueWaveMs.size() - 1u) / 2u],
+            queueWaveMs[(queueWaveMs.size() * 95u + 99u) / 100u - 1u], mib * 1000.0 / queueElapsedMs);
+    }
+    if (nativeParity || verifyQueue) {
         size_t mismatches = 0;
         for (unsigned mode = 1; mode <= 7; ++mode) {
             if (nativeOk[mode] || nativeFailed[mode])
-                std::printf("Native BC%u parity: %zu passed, %zu failed\n", mode, nativeOk[mode], nativeFailed[mode]);
+                std::printf("%s BC%u parity: %zu passed, %zu failed\n", autoQueue ? "Automatic" : "Native",
+                    mode, nativeOk[mode], nativeFailed[mode]);
             mismatches += nativeFailed[mode];
         }
         if (mismatches) return 1;
@@ -1026,11 +1141,12 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--sdk-bcpack") == 0) return ProbeBcPackSdk();
-    if (argc == 3 && std::strcmp(argv[1], "--recache") == 0) return ReplayBcPackCache(argv[2], false);
-    if (argc == 3 && std::strcmp(argv[1], "--recache-auto") == 0) return ReplayBcPackCache(argv[2], false, false, true);
-    if (argc == 3 && std::strcmp(argv[1], "--verify-cache") == 0) return ReplayBcPackCache(argv[2], true);
-    if (argc == 3 && std::strcmp(argv[1], "--verify-native-cache") == 0) return ReplayBcPackCache(argv[2], true, true);
-    if (argc == 3 && std::strcmp(argv[1], "--verify-native-queue") == 0) return ReplayBcPackCache(argv[2], false, false, false, true);
+    if (argc == 3 && std::strcmp(argv[1], "--recache") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::SdkRecache);
+    if (argc == 3 && std::strcmp(argv[1], "--recache-auto") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::AutoRecache);
+    if (argc == 3 && std::strcmp(argv[1], "--verify-cache") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::CacheOnly);
+    if (argc == 3 && std::strcmp(argv[1], "--verify-native-cache") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::NativeCacheParity);
+    if (argc == 3 && std::strcmp(argv[1], "--verify-native-queue") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::NativeQueueParity);
+    if (argc == 3 && std::strcmp(argv[1], "--verify-auto-queue") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::AutoQueueParity);
     const std::wstring dir = GetModuleDirectory();
     const std::wstring dllPath = dir + L"\\XCRDAPI.dll";
 

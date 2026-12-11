@@ -759,6 +759,7 @@ void StorageQueue::ExecuteRequest(
 
     auto finish = [&](HRESULT result, bool isDecompErr, const char* msg) {
         TraceRead(entry, "finish", nullptr, 0, result);
+        const bool cancelled = cancelledFlag.load(std::memory_order_relaxed);
         if (auto* const auditEntries = reinterpret_cast<pc_compat::XcrdapiAuditEntry*>(
                 static_cast<uintptr_t>(g_xcrdapiAuditRing.entriesAddress.load(std::memory_order_acquire)))) {
             const uint64_t seq = g_xcrdapiAuditRing.writeSeq.fetch_add(1ull, std::memory_order_relaxed);
@@ -782,7 +783,7 @@ void StorageQueue::ExecuteRequest(
                                 (isFile ? 4u : 0u) |
                                 (useZlib ? 8u : 0u) |
                                 (useBcPack ? 16u : 0u) |
-                                (entry.cancelled ? 32u : 0u);
+                                (cancelled ? 32u : 0u);
             std::memset(rec.head16, 0, sizeof(rec.head16));
             if (SUCCEEDED(result) && entry.destinationSize > 0u) {
                 const size_t size = (std::min<size_t>)(entry.destinationSize, sizeof(rec.head16));
@@ -805,8 +806,7 @@ void StorageQueue::ExecuteRequest(
             m_factory->OnRequestFinish(m_desc.Priority, isFile, useDecomp, result, isDecompErr);
         }
         if (SUCCEEDED(result) &&
-            !entry.cancelled &&
-            !cancelledFlag.load(std::memory_order_relaxed) &&
+            !cancelled &&
             entry.destinationSize > 0u &&
             IsWriteNotifyActive()) {
             if (entry.options.DestinationIsPhysicalPages == 0u) {
@@ -1362,7 +1362,7 @@ void StorageQueue::ExecuteRequest(
 StorageQueue::ResolvedRequestSpans StorageQueue::ResolveRequestSpans(
     const QueueEntry& entry, const XMemPhysicalBridge& bridge) noexcept {
     ResolvedRequestSpans spans{};
-    if (entry.cancelled || FAILED(entry.preError)) return spans;
+    if (FAILED(entry.preError)) return spans;
     if (!entry.options.DestinationIsPhysicalPages && entry.destinationSize) {
         spans.destination = reinterpret_cast<UINT64>(ResolveContiguousGuestSpan(
             bridge, static_cast<const uint8_t*>(entry.destination), entry.destinationSize));
@@ -1383,7 +1383,7 @@ bool EntriesOverlap(
     const SpansT& aSpans,
     const EntryT& b,
     const SpansT& bSpans) noexcept {
-    if (a.cancelled || b.cancelled || FAILED(a.preError) || FAILED(b.preError)) {
+    if (FAILED(a.preError) || FAILED(b.preError)) {
         return false;
     }
 
@@ -1821,7 +1821,7 @@ void StorageQueue::DispatchPendingLocked(bool fromPoolWorker) noexcept {
                 ++i;
                 continue;
             }
-            if (candidate->entry.cancelled || candidate->cancelFlag.load(std::memory_order_acquire)) {
+            if (candidate->cancelFlag.load(std::memory_order_acquire)) {
                 candidate->skippedCancelled = true;
                 candidate->state = SlotState::Done;
                 --m_pendingReqCount;

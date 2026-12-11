@@ -643,7 +643,8 @@ void STDMETHODCALLTYPE StorageQueue::CancelRequestsWithTag(UINT64 mask, UINT64 v
     for (auto& slotPtr : m_inFlight) {
         if (slotPtr && slotPtr->entry.kind == EntryKind::Request &&
             ((slotPtr->entry.cancellationTag & mask) == value)) {
-            slotPtr->entry.cancelled = true;
+            // The worker can still be reading or writing this range. Retain
+            // the in-flight dependency until OnSlotCompleted retires the slot.
             slotPtr->cancelFlag.store(true, std::memory_order_release);
             if (slotPtr->state == SlotState::Pending) {
                 cancelledPendingInFlight = true;

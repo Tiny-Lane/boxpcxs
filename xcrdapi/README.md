@@ -39,7 +39,8 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
     `E_DSTORAGE_STAGING_BUFFER_TOO_SMALL`.
   - Supports `EnqueueRequest`, `EnqueueStatus`, `EnqueueSignal(ID3D12Fence*)`,
     `EnqueueSetEvent(HANDLE)`, `Submit`, `CancelRequestsWithTag`, `Close`,
-    `GetErrorEvent`, `RetrieveErrorRecord`, `Query`, and `Query1`.
+    `GetErrorEvent`, `RetrieveErrorRecord`, `Query`, and `Query1`. Cancelling a
+    running request keeps its overlapping ranges ordered until the worker finishes.
   - Enforces queue capacity bounds (`128..8192`), half-capacity auto-submit
     (configurable via `DSTORAGE_QUEUE_OPTIONS::AutoSubmitDisabled`), and
     `DSTORAGE_PRIORITY_REALTIME` for memory-sourced queues.
@@ -110,19 +111,20 @@ compressed-data differential checks, run `build\\xcrdapi_test.exe --sdk-bcpack`
 against the locally installed Gen9 PC tools. Set
 `PC_COMPAT_XCRDAPI_BCPACK_SCALAR=1` before a separate invocation to check the
 scalar path. All 42 SDK-compressed generated cases pass in both scalar and
-AVX2 paths, including all BC6H/BC7 modes and mixed-mode streams. An independent
-real-source replay of 5,671 previously cached requests matched 5,629 native
-outputs byte-for-byte (BC1 5102/5102, BC3 4/4, BC5 122/122, BC6H 0/8,
-BC7 401/435) before the BC6H Mode 2 endpoint bit-placement fix. A fresh replay
-of all 443 advanced-codec requests from 37 archives after that fix matches
-BC6H 8/8. Correcting BC7 endpoint and primary-index predictor dictionary
-entries brings BC7 from 401/435 to 435/435 against SDK-decoded bytes, with
-all SDK and cache-only requests succeeding. The full 5,671-request corpus
-from 47 archives now passes both standalone parity and cache-disabled native
-storage queue parity against independent SDK decoding (BC1 5102/5102,
-BC3 4/4, BC5 122/122, BC6H 8/8, BC7 435/435; no BC4 archive requests).
+AVX2 paths, including all BC6H/BC7 modes and mixed-mode streams. The
+5,705-request replay from 48 archives passed cache-disabled native storage
+queue parity against independent SDK decoding (BC1 5107/5107, BC3 4/4,
+BC5 122/122, BC6H 8/8, BC7 464/464). The archive corpus has no BC4 requests.
 Keep the automatic reference backend for BC6H/BC7 until live scene validation
 is complete. A successful native decode alone is not proof of parity.
+
+Use `--verify-native-queue <manifest>` and `--verify-auto-queue <manifest>`
+with the same archive replay and `PC_COMPAT_XCRDAPI_WORKERS` for a decoder
+comparison. Both queue modes disable the BCPack disk cache and placeholders,
+submit up to 32 independent requests from the same archive per wave, and
+compare every result with the SDK. Reported `submit-to-event` P50/P95 cover
+wave completion, with SDK oracle work outside the timed interval. Compare
+separate runs at the same OS file-cache state.
 
 To populate and verify a v3 cache offline from an exported request index
 manifest without launching the application, use Python 3 and the built test
