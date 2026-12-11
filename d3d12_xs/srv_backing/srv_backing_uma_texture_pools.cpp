@@ -169,6 +169,23 @@ void UmaTextureCoherencyCache::LowerWantedBaseMip(ID3D12Resource* res, UINT want
     }
 }
 
+bool UmaTextureCoherencyCache::MoveSource(
+    ID3D12Resource* res, UINT64 oldVa, UINT64 newVa, uint64_t& writeEpoch) noexcept
+{
+    auto& shard = shards_[ShardIndex(res)];
+    ExclusiveSrwLockGuard guard(shard.lock);
+    const auto it = shard.entries.find(res);
+    if (it == shard.entries.end() || it->second.titleAddr != oldVa) return false;
+    auto& entry = it->second;
+    // The digest describes the native content. Its last validation frame
+    // and mapping generation belong to the detached VA.
+    entry.titleAddr = newVa;
+    entry.lastCheckedFrame = 0ull;
+    entry.lastCheckedXmemGen = 0ull;
+    writeEpoch = entry.xcrdapiWriteEpoch;
+    return true;
+}
+
 void UmaTextureCoherencyCache::Erase(ID3D12Resource* res) noexcept
 {
     if (!res) return;
@@ -388,30 +405,49 @@ void UmaStreamingRecheckRegistry::RegisterOrUpdate(const StreamingRecheckEntry& 
     }
 }
 
-void UmaStreamingRecheckRegistry::UpdateProbedState(
-    ID3D12Resource* resource, uint64_t xcrdapiEpoch, UINT64 xmemGen, UINT64 tickMs,
-    UINT8 noProgressProbes) noexcept
+void UmaStreamingRecheckRegistry::MoveSource(
+    ID3D12Resource* resource, UINT64 oldVa, const UmaTextureLookupKey& key, uint64_t writeEpoch) noexcept
 {
-    if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
     StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
-    if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
+    const auto it = indexByRes_.find(resource);
+    if (it == indexByRes_.end()) return;
+    auto& e = entries_[it->second];
+    if (e.titleAddr != oldVa) return;
+    e.titleAddr = key.address;
+    e.lookupKey = key;
+    e.aliasAddr = 0ull; // Resolve the new alias without holding the resolver lock.
+    e.lastProbedXcrdapiEpoch = (std::min)(e.lastProbedXcrdapiEpoch, writeEpoch);
+    e.lastProbedXmemGen = 0ull;
+    e.lastProbedTickMs = 0ull;
+    e.recheckLooks = 0u;
+    e.nextRecheckFrame = 0ull;
+    e.noProgressProbes = 0u;
+}
+
+void UmaStreamingRecheckRegistry::UpdateProbedState(
+    const StreamingRecheckEntry& entry, uint64_t xcrdapiEpoch, UINT64 xmemGen, UINT64 tickMs,
+    UINT8 noProgressProbes) noexcept
+{
+    ExclusiveSrwLockGuard guard(lock_);
+    StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
+    if (const auto it = indexByRes_.find(entry.resource); it != indexByRes_.end()) {
         auto& e = entries_[it->second];
-        if (e.lastProbedTickMs > tickMs) return;
+        if (e.lookupKey != entry.lookupKey || e.lastProbedTickMs > tickMs) return;
         e.lastProbedXcrdapiEpoch = xcrdapiEpoch; e.lastProbedXmemGen = xmemGen; e.lastProbedTickMs = tickMs;
         e.noProgressProbes = noProgressProbes;
     }
 }
 
 void UmaStreamingRecheckRegistry::AdvancePostUploadWatch(
-    ID3D12Resource* resource, UINT8 nextLooks, UINT64 nextFrame,
+    const StreamingRecheckEntry& entry, UINT8 nextLooks, UINT64 nextFrame,
     uint64_t xcrdapiEpoch, UINT64 xmemGen, UINT64 tickMs) noexcept
 {
-    if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
     StreamingRecheckHoldTimer holdTimer(counters_.holdStats, false);
-    if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
+    if (const auto it = indexByRes_.find(entry.resource); it != indexByRes_.end()) {
         auto& e = entries_[it->second];
+        if (e.lookupKey != entry.lookupKey || e.lastProbedTickMs > tickMs) return;
         e.postUploadWatch = true; e.recheckLooks = nextLooks; e.nextRecheckFrame = nextFrame;
         e.lastProbedXcrdapiEpoch = xcrdapiEpoch; e.lastProbedXmemGen = xmemGen; e.lastProbedTickMs = tickMs;
     }
@@ -448,7 +484,8 @@ void UmaStreamingRecheckRegistry::DrainPendingRebindVas(void* owner, std::vector
     pendingRebindVas_.resize(writeIdx);
 }
 
-void UmaStreamingRecheckRegistry::EraseByResource(ID3D12Resource* resource) noexcept
+void UmaStreamingRecheckRegistry::EraseByResource(
+    ID3D12Resource* resource, const UmaTextureLookupKey* expectedKey) noexcept
 {
     if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
@@ -456,6 +493,7 @@ void UmaStreamingRecheckRegistry::EraseByResource(ID3D12Resource* resource) noex
     const auto it = indexByRes_.find(resource);
     if (it == indexByRes_.end()) return;
     const size_t idx = it->second;
+    if (expectedKey && entries_[idx].lookupKey != *expectedKey) return;
     indexByRes_.erase(it);
     const size_t lastIdx = entries_.size() - 1u;
     if (idx != lastIdx) {

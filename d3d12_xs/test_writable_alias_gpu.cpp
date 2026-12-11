@@ -7265,6 +7265,74 @@ bool RunKeptCacheNativePressureOracle(ID3D12Device& device) {
     return true;
 }
 
+bool RunSharedTextureSourceRetargetOracle(ID3D12Device& device)
+{
+    const auto desc = test_fixtures::Texture2DDesc(128u, 128u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 1u);
+    ScarlettTextureLayout layout{};
+    CHECK(ComputeScarlettTextureLayout(desc, layout) == S_OK && layout.pattern2d &&
+          layout.totalSizeBytes >= srv_backing::kMipOnDemandMinTotalBytes);
+    test_fixtures::ScopedVirtualAlloc a, b;
+    CHECK(a.Allocate(layout.totalSizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) &&
+          b.Allocate(layout.totalSizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    constexpr int original = 0x27, changed = 0x4D;
+    std::memset(a.Get(), original, layout.totalSizeBytes);
+    std::memset(b.Get(), original, layout.totalSizeBytes);
+    auto uploader = ScarlettUmaUploader::Create(&device);
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, nullptr);
+    test_fixtures::CommandQueueFixture queue;
+    CHECK(uploader && resolver && SUCCEEDED(queue.Initialize(&device)));
+    resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, uploader.get());
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        resolver->Clear();
+        srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    });
+
+    ScarlettSrvBackingResolver::DeferredUmaTextureDesc aView{};
+    aView.isDeferred = true;
+    aView.titleAddr = a.Address();
+    aView.backingBytes = layout.totalSizeBytes;
+    aView.scarlettDesc = desc;
+    aView.createFmt = aView.viewFmt = desc.Format;
+    aView.expectedDim = desc.Dimension;
+    aView.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+    aView.width = static_cast<UINT>(desc.Width);
+    aView.height = desc.Height;
+    aView.depthOrArray = desc.DepthOrArraySize;
+    aView.mipLevels = desc.MipLevels;
+    aView.srvMipLevels = desc.MipLevels;
+    auto bView = aView;
+    bView.titleAddr = b.Address();
+    ComPtr<ID3D12Resource> aInitial, bInitial, aChanged, bAfter;
+    CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(aView, aInitial) == S_OK && aInitial &&
+          resolver->MaterializeDeferredUmaTextureAndUpload(bView, bInitial) == S_OK &&
+          aInitial.Get() == bInitial.Get());
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, bInitial.Get(), 0u, 0x27272727u, "shared initial mip"));
+
+    std::memset(a.Get(), changed, layout.totalSizeBytes);
+    srv_backing::XcrdapiDirtyRangeTracker::Instance().RecordCpuWriteRange(a.Address(), layout.totalSizeBytes);
+    CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(aView, aChanged) == S_OK &&
+          aChanged && aChanged.Get() != aInitial.Get());
+    CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(bView, bAfter) == S_OK &&
+          bAfter.Get() == bInitial.Get());
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, aChanged.Get(), 0u, 0x4D4D4D4Du, "detached A uses new bytes"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, bAfter.Get(), 0u, 0x27272727u, "surviving B retains original bytes"));
+
+    srv_backing::UmaTextureCoherencyEntry coherency{};
+    CHECK(srv_backing::UmaTextureCoherencyCache::Instance().Lookup(bAfter.Get(), coherency) &&
+          coherency.titleAddr == b.Address());
+    auto& rechecks = srv_backing::UmaStreamingRecheckRegistry::Instance();
+    std::vector<srv_backing::StreamingRecheckEntry> collected;
+    rechecks.CollectBatch(resolver.get(), 8u, collected);
+    CHECK(std::any_of(collected.begin(), collected.end(), [&](const auto& entry) noexcept {
+        return entry.resource == bAfter.Get() && entry.titleAddr == b.Address() &&
+            entry.lookupKey.address == b.Address();
+    }));
+    std::vector<UINT64> rebind;
+    rechecks.DrainPendingRebindVas(resolver.get(), rebind);
+    CHECK(std::find(rebind.begin(), rebind.end(), a.Address()) != rebind.end());
+    return true;
+}
+
 // Historical R25: Lossless kept-only texture cache & dead-VA detach (P0-M2, zero forced live evictions).
 bool RunLosslessKeptTextureCacheOracle(ID3D12Device& device) {
     constexpr UINT64 kTexBytes = 1024ull * 1024ull; // 512x512 RGBA8 = 1 MiB
@@ -8135,6 +8203,9 @@ std::vector<CaseSpec> BuildCaseRegistry()
         [](ID3D12Device& dev) { return RunPlacedTextureHeapPoolOracle(dev); }, "texture-layout"));
     cases.push_back(makeGpu("lossless-kept-cache", "Lossless kept-only texture cache & dead-VA detach",
         [](ID3D12Device& dev) { return RunLosslessKeptTextureCacheOracle(dev); }, "lossless-reclaim"));
+    cases.push_back(makeGpu("shared-texture-source-retarget",
+        "Copy-on-write retargets the remaining UMA binding without changing its GPU pixels",
+        [](ID3D12Device& dev) { return RunSharedTextureSourceRetargetOracle(dev); }, "texture-alias,streaming-recheck"));
     cases.push_back(makeGpu("transient-ring-probe", "Partial-overlap transient ring routing & zero-TTL non-XMem probe",
         [](ID3D12Device& dev) { return RunTransientRingAndNonXmemProbeOracle(dev); }, "texture-layout"));
     cases.push_back(makeGpu("tiled-tex1d-layout-and-readback",

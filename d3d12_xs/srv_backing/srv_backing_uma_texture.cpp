@@ -268,25 +268,25 @@ struct UmaTextureLifecycleHelper {
         return true;
     }
 
-    static void EraseAuxCachesOnEvictLocked(
+    static void UnlinkBindingCachesLocked(
         ScarlettSrvBackingResolver& self, const ScarlettSrvBackingResolver::UmaTextureKey& victimKey,
-        ID3D12Resource* victimRes, bool becameUnreferenced) noexcept
+        ID3D12Resource* victimRes, bool hasSharedBindings) noexcept
     {
         UmaTextureShardedReadCache::Instance().EraseIfMatch(MakeLookupKey(&self, victimKey), victimRes);
-        if (becameUnreferenced) {
-            UmaTextureMetaByNativeCache::Instance().EraseIfMatch(
-                self.umaTextureResolverEpoch_.load(std::memory_order_relaxed), victimRes);
-            UmaTextureCoherencyCache::Instance().Erase(victimRes);
-            UmaStreamingRecheckRegistry::Instance().EraseByResource(victimRes);
-            uma_upload::NotifySubresourceDedupInvalidated(victimRes);
-            self.umaTexturesByNative_.erase(victimRes);
-            self.umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
-        } else if (const auto mit = self.umaTexturesByNative_.find(victimRes);
-                   mit != self.umaTexturesByNative_.end() && mit->second.titleAddress == victimKey.address) {
-            // Re-point native metadata at a surviving VA binding sharing victimRes.
+        if (!hasSharedBindings) return;
+        if (const auto mit = self.umaTexturesByNative_.find(victimRes);
+            mit != self.umaTexturesByNative_.end() && mit->second.titleAddress == victimKey.address) {
+            // Publish the surviving source before ReleaseBinding makes it
+            // eligible for an in-place refresh as the sole owner.
             for (const auto& kv : self.umaTextures_) {
-                if (kv.second.resource.Get() == victimRes) {
+                if (kv.second.resource.Get() == victimRes && kv.first.address != victimKey.address) {
                     mit->second.titleAddress = kv.first.address;
+                    uint64_t writeEpoch = 0ull;
+                    if (UmaTextureCoherencyCache::Instance().MoveSource(
+                            victimRes, victimKey.address, kv.first.address, writeEpoch)) {
+                        UmaStreamingRecheckRegistry::Instance().MoveSource(
+                            victimRes, victimKey.address, MakeLookupKey(&self, kv.first), writeEpoch);
+                    }
                     UmaTextureMetaByNativeCache::Instance().Insert(
                         self.umaTextureResolverEpoch_.load(std::memory_order_relaxed), victimRes, mit->second);
                     self.umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
@@ -294,6 +294,18 @@ struct UmaTextureLifecycleHelper {
                 }
             }
         }
+    }
+
+    static void EraseUnreferencedTextureCachesLocked(ScarlettSrvBackingResolver& self,
+                                                     ID3D12Resource* resource) noexcept
+    {
+        UmaTextureMetaByNativeCache::Instance().EraseIfMatch(
+            self.umaTextureResolverEpoch_.load(std::memory_order_relaxed), resource);
+        UmaTextureCoherencyCache::Instance().Erase(resource);
+        UmaStreamingRecheckRegistry::Instance().EraseByResource(resource);
+        uma_upload::NotifySubresourceDedupInvalidated(resource);
+        self.umaTexturesByNative_.erase(resource);
+        self.umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
     }
 
     static void CompleteFreedResourcesAccounting(
@@ -315,6 +327,15 @@ struct UmaTextureLifecycleHelper {
     {
         return {lk.address, lk.dimension, lk.width, lk.height,
                 lk.depthOrArray, lk.mipLevels, lk.createFormat, lk.scarlettFormat, lk.layout};
+    }
+
+    static bool IsUnsharedSourceCurrent(ID3D12Resource* resource, UINT64 titleAddr) noexcept
+    {
+        if (TextureContentStore::Instance().IsResourceShared(resource)) return false;
+        // A batch may have collected the source before a shared binding was
+        // detached. Check the source after observing the current share count.
+        UmaTextureCoherencyEntry current{};
+        return UmaTextureCoherencyCache::Instance().Lookup(resource, current) && current.titleAddr == titleAddr;
     }
 
     static std::shared_ptr<PhysicalMemoryAccount> SnapshotAccount(ScarlettSrvBackingResolver& self) noexcept
@@ -629,6 +650,7 @@ struct UmaTextureLifecycleHelper {
                 it->second.hosted = newHosted;
                 it->second.bytes = upVramBytes;
                 it->second.bindingToken = ++self.nextTextureBindingToken_;
+                UnlinkBindingCachesLocked(self, key, req.oldResource, displacedHosted && displacedHosted->IsShared());
                 if (sidecarOk) {
                     UmaTextureShardedReadCache::Instance().Insert(req.lookupKey, upgradedTex);
                 }
@@ -665,16 +687,11 @@ struct UmaTextureLifecycleHelper {
             if (oldUnreferenced && displacedOld) {
                 {
                     std::lock_guard<std::mutex> lock(self.mutex_);
-                    self.umaTexturesByNative_.erase(req.oldResource);
-                    UmaTextureMetaByNativeCache::Instance().EraseIfMatch(resolverEpoch, req.oldResource);
-                    self.umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
-                    UmaTextureCoherencyCache::Instance().Erase(req.oldResource);
-                    UmaStreamingRecheckRegistry::Instance().EraseByResource(req.oldResource);
+                    EraseUnreferencedTextureCachesLocked(self, req.oldResource);
                     self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotLiveBytes(&self);
                     self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
                 }
                 if (evictFn) evictFn(evictCtx, displacedOld.Get());
-                uma_upload::NotifySubresourceDedupInvalidated(displacedOld.Get());
             } else {
                 std::lock_guard<std::mutex> lock(self.mutex_);
                 self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotLiveBytes(&self);
@@ -810,7 +827,7 @@ struct UmaTextureLifecycleHelper {
             }
             detached = std::move(it->second.hosted);
             self.EraseUmaTextureNodeLocked(it);
-            EraseAuxCachesOnEvictLocked(self, key, cachedTex, /*becameUnreferenced=*/false);
+            UnlinkBindingCachesLocked(self, key, cachedTex, true);
         }
         const UINT64 curFrame = UmaTextureRecencyTracker::Instance().CurrentFrame();
         const auto budget = SnapshotAccount(self);
@@ -824,6 +841,8 @@ struct UmaTextureLifecycleHelper {
             if (droppedBytes > 0ull) budget->RecordSrvTextureFree(droppedBytes);
             SyncBudgetKeptCacheBytes(&self, budget);
         }
+        UmaStreamingRecheckRegistry::Instance().EnqueuePendingRebindVa(
+            &self, key.address, TranslateScarlettUmaAliasCached(key.address));
         std::lock_guard<std::mutex> lock(self.mutex_);
         self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotLiveBytes(&self);
         self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
@@ -1040,6 +1059,11 @@ struct UmaTextureLifecycleHelper {
             }
             return;
         }
+        // A binding may have become the sole owner after the coherency lookup.
+        // Reload the migrated source before sampling bytes from that binding.
+        if (ctx.lookupKey.address != cohEntry.titleAddr &&
+            (!UmaTextureCoherencyCache::Instance().Lookup(cachedTex, cohEntry) ||
+             ctx.lookupKey.address != cohEntry.titleAddr)) return;
         if (ctx.isEagerPath && ctx.minResidentMip != 0u && cohEntry.minUploadedMip <= ctx.minResidentMip) return;
         auto& xcrdapiTracker = XcrdapiDirtyRangeTracker::Instance();
         if (ctx.isEagerPath) xcrdapiTracker.DrainThrottled();
@@ -1062,6 +1086,7 @@ struct UmaTextureLifecycleHelper {
             const bool needDynamicRefresh = isDynamicFmt && (curCohFrame == 0ull || cohEntry.lastCheckedFrame != curCohFrame);
             if (!needUpgrade && !needDynamicRefresh && !xcrdapiDirty) return;
         }
+        if (!IsUnsharedSourceCurrent(cachedTex, cohEntry.titleAddr)) return;
         UINT64 probeVa = 0ull;
         bool readable = false;
         ResolveUmaProbeAddressWithAlias(cohEntry.titleAddr, static_cast<size_t>(cohEntry.totalBytes), probeVa, readable);
@@ -1731,6 +1756,8 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesForMode(
                         dc.key, std::move(vit->second.resource),
                         std::move(vit->second.hosted), vit->second.bytes};
                     EraseUmaTextureNodeLocked(vit);
+                    srv_backing::UmaTextureLifecycleHelper::UnlinkBindingCachesLocked(
+                        *this, db.key, db.res.Get(), db.hosted && db.hosted->IsShared());
                     try { detached.push_back(std::move(db)); } catch (...) { break; }
                 }
             }
@@ -1751,7 +1778,7 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesForMode(
                 ++detachedCount;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    srv_backing::UmaTextureLifecycleHelper::EraseAuxCachesOnEvictLocked(*this, db.key, db.res.Get(), becameUnref);
+                    if (becameUnref) srv_backing::UmaTextureLifecycleHelper::EraseUnreferencedTextureCachesLocked(*this, db.res.Get());
                     if (becameUnref && evictionFn && db.res) {
                         try { evictedKeepAlive.push_back(db.res); } catch (...) {}
                     }
@@ -1907,7 +1934,7 @@ void ScarlettSrvBackingResolver::NotifyUmaTextureCpuWrite(UINT64 titleAddr, UINT
             if (it->second.hosted && it->second.hosted->IsShared()) {
                 auto sharedHosted = std::move(it->second.hosted);
                 EraseUmaTextureNodeLocked(it);
-                srv_backing::UmaTextureLifecycleHelper::EraseAuxCachesOnEvictLocked(*this, m.key, m.res.Get(), /*becameUnreferenced=*/false);
+                srv_backing::UmaTextureLifecycleHelper::UnlinkBindingCachesLocked(*this, m.key, m.res.Get(), true);
                 try {
                     cowDetachedHosted.push_back(std::move(sharedHosted));
                     cowRebindVas.emplace_back(m.key.address, m.aliasVa);
@@ -2178,10 +2205,12 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     for (auto it = self->umaTextures_.lower_bound(low);
                          it != self->umaTextures_.end() && it->first.address == targetAddr;) {
                         auto eraseIt = it++;
-                        try {
-                            removed.push_back({eraseIt->first, std::move(eraseIt->second.resource), std::move(eraseIt->second.hosted), eraseIt->second.bytes});
-                        } catch (...) {}
+                        PurgedItem item{eraseIt->first, std::move(eraseIt->second.resource),
+                            std::move(eraseIt->second.hosted), eraseIt->second.bytes};
                         self->EraseUmaTextureNodeLocked(eraseIt);
+                        srv_backing::UmaTextureLifecycleHelper::UnlinkBindingCachesLocked(
+                            *self, item.key, item.res.Get(), item.hosted && item.hosted->IsShared());
+                        try { removed.push_back(std::move(item)); } catch (...) {}
                     }
                 };
                 purgeOneAddr(addr);
@@ -2202,7 +2231,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     try { drops.push_back(item.res); } catch (...) {}
                 }
                 std::lock_guard<std::mutex> lock(self->mutex_);
-                srv_backing::UmaTextureLifecycleHelper::EraseAuxCachesOnEvictLocked(*self, item.key, item.res.Get(), unref);
+                if (unref) srv_backing::UmaTextureLifecycleHelper::EraseUnreferencedTextureCachesLocked(*self, item.res.Get());
                 if (unref && self->textureEvictionFn_ && item.res) {
                     try { outWork.evictedKeepAlive.push_back(item.res); } catch (...) {}
                 }
@@ -2262,12 +2291,16 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     break;
                 }
                 const auto& entry = candidates[i];
+                const auto eraseRecheck = [&]() noexcept {
+                    recheckRegistry.EraseByResource(entry.resource, &entry.lookupKey);
+                };
                 srv_backing::UmaTextureCoherencyEntry cohEntry{};
                 if (!srv_backing::UmaTextureCoherencyCache::Instance().Lookup(entry.resource, cohEntry) ||
                     cohEntry.totalBytes == 0ull || cohEntry.titleAddr == 0ull) {
-                    srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(entry.resource);
+                    eraseRecheck();
                     continue;
                 }
+                if (cohEntry.titleAddr != entry.titleAddr) continue;
                 Microsoft::WRL::ComPtr<ID3D12Resource> cachedTexRef;
                 if (!srv_backing::UmaTextureShardedReadCache::Instance().Lookup(entry.lookupKey, cachedTexRef) ||
                     cachedTexRef.Get() != entry.resource) {
@@ -2280,34 +2313,33 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     }
                 }
                 if (!cachedTexRef || cachedTexRef.Get() != entry.resource) {
-                    srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(entry.resource);
+                    eraseRecheck();
                     continue;
                 }
                 const UINT targetBaseMip = (std::min)(entry.minResidentMip, cohEntry.wantedBaseMip);
                 const bool targetSatisfied = cohEntry.uploaded &&
                     cohEntry.allocatedBaseMip <= targetBaseMip && cohEntry.minUploadedMip <= targetBaseMip;
                 if (targetSatisfied && !entry.postUploadWatch) {
-                    srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(entry.resource);
+                    eraseRecheck();
                     continue;
                 }
                 const UINT64 heldSpanBytes = (cohEntry.heldBytes > 0ull) ? cohEntry.heldBytes
                     : ((entry.heldBytes > 0ull) ? entry.heldBytes : entry.totalBytes);
                 const UINT64 dirtyProbeBytes = (cohEntry.allocatedBaseMip > targetBaseMip) ? entry.totalBytes : heldSpanBytes;
-                const auto advancePostUploadWatch = [&](ID3D12Resource* res, bool armInitial) noexcept {
-                    auto& recheckReg = srv_backing::UmaStreamingRecheckRegistry::Instance();
+                const auto advancePostUploadWatch = [&](bool armInitial) noexcept {
                     const UINT8 nextLooks = armInitial ? 0u : static_cast<UINT8>(entry.recheckLooks + 1u);
                     if (!armInitial && nextLooks >= kPostUploadRecheckDelays.size()) {
-                        recheckReg.EraseByResource(res);
+                        eraseRecheck();
                         return;
                     }
                     const UINT64 nextFrame = (effectiveFrame != 0ull) ? (effectiveFrame + kPostUploadRecheckDelays[nextLooks]) : 0ull;
-                    recheckReg.AdvancePostUploadWatch(res, nextLooks, nextFrame, curXcrdapiEpoch, curXmemGen, curMs);
+                    recheckRegistry.AdvancePostUploadWatch(entry, nextLooks, nextFrame, curXcrdapiEpoch, curXmemGen, curMs);
                 };
                 const bool xcrdapiDirty = IsUmaRangeXcrdapiDirty(
                     xcrdapiTracker, entry.titleAddr, dirtyProbeBytes, entry.lastProbedXcrdapiEpoch, entry.aliasAddr);
                 if (targetSatisfied && entry.postUploadWatch && !xcrdapiDirty) {
                     if (effectiveFrame == 0ull || effectiveFrame >= entry.nextRecheckFrame) {
-                        advancePostUploadWatch(entry.resource, false);
+                        advancePostUploadWatch(false);
                     }
                     continue;
                 }
@@ -2320,7 +2352,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                 ++outTelemetry.checks;
                 const size_t upgradesBefore = upgradesDone;
                 const auto finishProbe = [&] {
-                    recheckRegistry.UpdateProbedState(entry.resource, curXcrdapiEpoch, curXmemGen, curMs,
+                    recheckRegistry.UpdateProbedState(entry, curXcrdapiEpoch, curXmemGen, curMs,
                         srv_backing::NextStreamingRecheckBackoff(entry.noProgressProbes, sourceChanged,
                             targetSatisfied || upgradesDone > upgradesBefore));
                 };
@@ -2390,8 +2422,8 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                         if (upOut.uploadedOk) { ++outTelemetry.upgrades; ++upgradesDone; }
                     }
                 } else if (cohEntry.allocatedBaseMip > 0u) {
-                    if (!allCommittedZero && !srv_backing::TextureContentStore::Instance().IsResourceShared(cachedTexRef.Get()) &&
-                        (!cohEntry.uploaded || xcrdapiDirty)) {
+                    if (!allCommittedZero && (!cohEntry.uploaded || xcrdapiDirty) &&
+                        srv_backing::UmaTextureLifecycleHelper::IsUnsharedSourceCurrent(cachedTexRef.Get(), entry.titleAddr)) {
                         const bool isProdUp =
                             (upFn == &ScarlettUmaUploader::UploadTextureCallback && upCtx != nullptr);
                         const bool stillHasZeroSubres =
@@ -2439,10 +2471,10 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                                     ++upgradesDone;
                                     if (cohEntry.allocatedBaseMip <= targetBaseMip) {
                                         if (!entry.postUploadWatch) {
-                                            if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes)) advancePostUploadWatch(entry.resource, true);
-                                            else srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(entry.resource);
+                                            if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes)) advancePostUploadWatch(true);
+                                            else eraseRecheck();
                                         } else {
-                                            advancePostUploadWatch(entry.resource, false);
+                                            advancePostUploadWatch(false);
                                         }
                                     }
                                 }
@@ -2450,8 +2482,8 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                         }
                     }
                 } else {
-                    if (srv_backing::TextureContentStore::Instance().IsResourceShared(cachedTexRef.Get())) {
-                        srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(cachedTexRef.Get());
+                    if (!srv_backing::UmaTextureLifecycleHelper::IsUnsharedSourceCurrent(cachedTexRef.Get(), entry.titleAddr)) {
+                        eraseRecheck();
                         continue;
                     }
                     UINT64 probeVa = 0ull;
@@ -2472,9 +2504,9 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                                 (postCoh.uploaded && postCoh.minUploadedMip <= targetBaseMip);
                             if (fullyPopulated) {
                                 if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes) && !entry.postUploadWatch) {
-                                    advancePostUploadWatch(cachedTexRef.Get(), true);
+                                    advancePostUploadWatch(true);
                                 } else {
-                                    srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(cachedTexRef.Get());
+                                    eraseRecheck();
                                 }
                             }
                             ++outTelemetry.upgrades;
@@ -2491,7 +2523,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                             *cachedTexRef.Get(), cohEntry, fullLayout, minProbeVa, targetBaseMip, newMinMip,
                             fullDigest, false, false, effectiveFrame, curXcrdapiEpoch, upFn, upCtx, &didReupload);
                         if (didReupload) {
-                            if (newMinMip <= targetBaseMip) srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(cachedTexRef.Get());
+                            if (newMinMip <= targetBaseMip) eraseRecheck();
                             ++outTelemetry.upgrades;
                             ++upgradesDone;
                         }

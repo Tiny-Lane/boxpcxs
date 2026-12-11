@@ -362,6 +362,7 @@ public:
                           uint64_t xcrdapiWriteEpoch = UINT64_MAX,
                           UINT64 xmemGen = UINT64_MAX) noexcept;
     void LowerWantedBaseMip(ID3D12Resource* res, UINT wantedBaseMip) noexcept;
+    bool MoveSource(ID3D12Resource* res, UINT64 oldVa, UINT64 newVa, uint64_t& writeEpoch) noexcept;
     void Erase(ID3D12Resource* res) noexcept;
 
     // Updates digest/upload fields of an existing entry in place without touching
@@ -655,14 +656,16 @@ public:
     static UmaStreamingRecheckRegistry& Instance() noexcept;
 
     void RegisterOrUpdate(const StreamingRecheckEntry& entry) noexcept;
+    void MoveSource(ID3D12Resource* resource, UINT64 oldVa, const UmaTextureLookupKey& key,
+                    uint64_t writeEpoch) noexcept;
     void UpdateProbedState(
-        ID3D12Resource* resource,
+        const StreamingRecheckEntry& entry,
         uint64_t xcrdapiEpoch,
         UINT64 xmemGen,
         UINT64 tickMs,
         UINT8 noProgressProbes) noexcept;
     void AdvancePostUploadWatch(
-        ID3D12Resource* resource,
+        const StreamingRecheckEntry& entry,
         UINT8 nextLooks,
         UINT64 nextFrame,
         uint64_t xcrdapiEpoch,
@@ -670,7 +673,7 @@ public:
         UINT64 tickMs) noexcept;
     void EnqueuePendingRebindVa(void* owner, UINT64 titleVa, UINT64 aliasVa = 0ull) noexcept;
     void DrainPendingRebindVas(void* owner, std::vector<UINT64>& outRebindVas) noexcept;
-    void EraseByResource(ID3D12Resource* resource) noexcept;
+    void EraseByResource(ID3D12Resource* resource, const UmaTextureLookupKey* expectedKey = nullptr) noexcept;
     void EraseByOwner(void* owner) noexcept;
     UINT64 CollectBatch(void* owner, size_t maxCount, std::vector<StreamingRecheckEntry>& out) noexcept;
     void ResumeBatch(void* owner, UINT64 ticket, std::span<const StreamingRecheckEntry> unvisited) noexcept;
