@@ -3004,27 +3004,20 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootDescriptorTableX(
         return;
     }
     self->computeRecording.StageDescriptorTable(rootParameterIndex, baseDescriptor);
-    if (!pc_compat::TraceEnabled()) {
+    // Logging must not resolve and materialize pending slots before a consumer uses them.
+    if (!pc_compat::TraceEnabled() || self->computeRecording.ActiveRoot()) {
         return;
     }
-    const auto& activeRoot = self->computeRecording.ActiveRoot();
-    D3D12_GPU_DESCRIPTOR_HANDLE nativeGpu{};
-    ID3D12DescriptorHeap* visibleHeap = nullptr;
-    const bool resolved = self->descriptors &&
-        SUCCEEDED(self->descriptors->ResolveGpu(baseDescriptor, 1u, nativeGpu, &visibleHeap)) &&
-        visibleHeap != nullptr;
-    if (!activeRoot || !resolved) {
-        static std::atomic<UINT64> staged118Count{0};
-        UINT64 sample = 0;
-        if (ShouldSampleTrace(staged118Count, sample)) {
-            const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-            pc_compat::Trace("[pc_compat] Scarlett compute staged slot=0x118 list=%p pso=%p rva=0x%llX "
-                             "p=%u desc=0x%llX resolved=%u -> 0x00000000 (sample=%llu)",
-                             self, self->computeRecording.ActiveTitlePso(),
-                             static_cast<unsigned long long>(rva), rootParameterIndex,
-                             static_cast<unsigned long long>(baseDescriptor), resolved ? 1u : 0u,
-                             static_cast<unsigned long long>(sample));
-        }
+    static std::atomic<UINT64> staged118Count{0};
+    UINT64 sample = 0;
+    if (ShouldSampleTrace(staged118Count, sample)) {
+        const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
+        pc_compat::Trace("[pc_compat] Scarlett compute staged slot=0x118 list=%p pso=%p rva=0x%llX "
+                         "p=%u desc=0x%llX root=missing (sample=%llu)",
+                         self, self->computeRecording.ActiveTitlePso(),
+                         static_cast<unsigned long long>(rva), rootParameterIndex,
+                         static_cast<unsigned long long>(baseDescriptor),
+                         static_cast<unsigned long long>(sample));
     }
 }
 
