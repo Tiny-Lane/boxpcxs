@@ -15,6 +15,8 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <stdexcept>
+#include <vector>
 
 #include "../../xmem/xmem_region_metadata.h"
 #include "../../xmem/xmem_write_watch.h"
@@ -188,6 +190,52 @@ inline HRESULT WithPhysicalLayoutLeases(
         GetProcAddress(module, "XMemCompatWithPhysicalLayoutLeases"));
     if (!submit) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     return submit(leases.data(), static_cast<UINT32>(leases.size()), operation, context);
+}
+
+// Share the layout and reverse-alias wire contract. A nonzero generation is
+// the caller's existing proof. A capacity retry must stay on the same mapping
+// generation, even when the caller starts without an observation.
+template <typename Span>
+HRESULT ReadPhysicalBatch(
+    BOOL(WINAPI* query)(const XMemCompatPhysicalAliasQuery*, UINT32, Span*, UINT32,
+                       XMemCompatPhysicalAliasSlice*, UINT32*, UINT64*),
+    std::span<const XMemCompatPhysicalAliasQuery> windows,
+    std::vector<Span>& spans,
+    std::vector<XMemCompatPhysicalAliasSlice>& slices,
+    UINT64& generation) noexcept
+try {
+    if (!query || windows.empty()) return E_INVALIDARG;
+    if (windows.size() > UINT32_MAX || spans.size() > UINT32_MAX) return E_BOUNDS;
+    slices.resize(windows.size());
+    Span empty{};
+    UINT64 expectedGeneration = generation;
+    for (;;) {
+        UINT32 required = 0u;
+        UINT64 observed = 0ull;
+        const BOOL ok = query(windows.data(), static_cast<UINT32>(windows.size()), spans.empty() ? &empty : spans.data(),
+            static_cast<UINT32>(spans.size()), slices.data(), &required, &observed);
+        if (!observed || (expectedGeneration && observed != expectedGeneration)) {
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
+        if (ok) {
+            if (required > spans.size()) return E_UNEXPECTED;
+            for (const auto& slice : slices) {
+                if (slice.firstSpan > required || slice.spanCount > required - slice.firstSpan) {
+                    return E_UNEXPECTED;
+                }
+            }
+            spans.resize(required);
+            generation = observed;
+            return S_OK;
+        }
+        if (required <= spans.size()) return E_FAIL;
+        expectedGeneration = observed;
+        spans.resize(required);
+    }
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (const std::length_error&) {
+    return E_OUTOFMEMORY;
 }
 
 // Translates Xbox dual-mapped virtual alias pools (e.g. GPU Pool B -> CPU Pool A) via xmem.dll.

@@ -614,6 +614,13 @@ inline pc_compat::test_runner::CaseResult RunP07DomainSplitEpochAndMultiBindingO
         if (!trMin.Valid() || !trMidA.Valid() || !trMidB.Valid() || !trMax.Valid()) {
             return CaseResult::Fail("Bounds test texture registration failed");
         }
+        // All small textures are more than 256 buckets from the query start.
+        // Exact owner exclusion still applies on the sparse scan.
+        if (!reg->HasForeignTextureInRange(0ull, 0ull, 0x40000000ull, 0x60200001ull) ||
+            reg->HasForeignTextureInRange(0x60200000ull, 0ull, 0x40000000ull, 0x60200001ull) ||
+            reg->HasForeignTextureInRange(0ull, 0ull, 0x40000000ull, 0x60200000ull)) {
+            return CaseResult::Fail("Sparse texture overlap missed a small registration beyond the original scan window");
+        }
         if (reg->ResolveExactBaseGpuTarget(
                 0x60100000ull, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64u, 64u, 1u, 1u, texOut) ||
             !reg->ResolveExactBaseGpuTarget(

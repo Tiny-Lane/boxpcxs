@@ -2,7 +2,7 @@
 
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_proxy.h"
-#include "../../xmem/xmem_region_metadata.h"
+#include "scarlett_mapped_identity.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -1007,44 +1007,6 @@ private:
         }
     }
 
-    static bool ExecuteLayoutBatch(
-        PhysicalLayoutBatchFn batchFn,
-        const std::vector<XMemCompatPhysicalAliasQuery>& queries,
-        std::vector<XMemCompatPhysicalLayoutSpan>& outSpans,
-        std::vector<XMemCompatPhysicalAliasSlice>& outSlices,
-        UINT64& outObservedGen) noexcept
-    {
-        outSpans.clear();
-        outSlices.clear();
-        outObservedGen = 0ull;
-        if (!batchFn || queries.empty()) return false;
-        try {
-            outSlices.resize(queries.size());
-            UINT32 required = 0u;
-            UINT64 mapGen = 0ull;
-            batchFn(queries.data(), static_cast<UINT32>(queries.size()),
-                    nullptr, 0u, outSlices.data(), &required, &mapGen);
-            if (mapGen == 0ull || required > 524288u) return false;
-            if (required == 0u) {
-                for (auto& sl : outSlices) sl = XMemCompatPhysicalAliasSlice{0u, 0u};
-                outObservedGen = mapGen;
-                return true;
-            }
-            outSpans.resize(required);
-            UINT32 req2 = required;
-            UINT64 mapGen2 = 0ull;
-            if (!batchFn(queries.data(), static_cast<UINT32>(queries.size()),
-                         outSpans.data(), required, outSlices.data(), &req2, &mapGen2) ||
-                mapGen2 == 0ull) {
-                return false;
-            }
-            outObservedGen = mapGen2;
-            return true;
-        } catch (...) {
-            return false;
-        }
-    }
-
     void RecordPlacedCounters(const D3D12_RESOURCE_DESC& desc) noexcept
     {
         placedCount_.fetch_add(1ull, std::memory_order_relaxed);
@@ -1265,7 +1227,7 @@ private:
             std::vector<XMemCompatPhysicalLayoutSpan> spans;
             std::vector<XMemCompatPhysicalAliasSlice> slices;
             UINT64 obsGen = 0ull;
-            if (!ExecuteLayoutBatch(batchFn, queries, spans, slices, obsGen)) {
+            if (FAILED(mapped_identity::ReadPhysicalBatch(batchFn, queries, spans, slices, obsGen))) {
                 if (vaConflictKnown) {
                     sameVaRejectedCount_.fetch_add(1ull, std::memory_order_relaxed);
                 } else {
@@ -1587,7 +1549,7 @@ private:
             std::vector<XMemCompatPhysicalLayoutSpan> spans;
             std::vector<XMemCompatPhysicalAliasSlice> slices;
             UINT64 mapGen = 0ull;
-            if (!ExecuteLayoutBatch(batchFn, queries, spans, slices, mapGen)) {
+            if (FAILED(mapped_identity::ReadPhysicalBatch(batchFn, queries, spans, slices, mapGen))) {
                 busyCount_.fetch_add(1ull, std::memory_order_relaxed);
                 EraseCandidateUnlocked(seedCandidateId);
                 return false;

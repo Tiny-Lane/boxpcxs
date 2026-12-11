@@ -1264,6 +1264,31 @@ Microsoft::WRL::ComPtr<ID3D12Device> TryCreateD3D12TestDevice() noexcept {
     return {};
 }
 
+void TestPhysicalBatchCapacityRetryKeepsGeneration() noexcept {
+    struct RemapBetweenAttempts {
+        static BOOL WINAPI Query(
+            const XMemCompatPhysicalAliasQuery*, UINT32, XMemCompatPhysicalLayoutSpan* spans,
+            UINT32 capacity, XMemCompatPhysicalAliasSlice* slices, UINT32* required, UINT64* generation)
+        {
+            *required = 1u;
+            *generation = capacity == 0u ? 11ull : 12ull;
+            if (capacity == 0u) return FALSE;
+            spans[0] = {};
+            slices[0] = {0u, 1u};
+            return TRUE;
+        }
+    };
+    const XMemCompatPhysicalAliasQuery window{0x100000000ull, 65536u};
+    std::vector<XMemCompatPhysicalLayoutSpan> spans;
+    std::vector<XMemCompatPhysicalAliasSlice> slices;
+    UINT64 generation = 0ull;
+    // A successful second fetch must still fail if the sizing observation
+    // belonged to a different mapping generation.
+    CHECK(pc_compat::mapped_identity::ReadPhysicalBatch(&RemapBetweenAttempts::Query,
+        {&window, 1u}, spans, slices, generation) == HRESULT_FROM_WIN32(ERROR_RETRY));
+    CHECK(generation == 0ull);
+}
+
 test_runner::CaseResult TestDiscreteUploadPlacementGpu(const test_runner::CaseContext&) {
     const int before = g_failures;
     auto device = TryCreateD3D12TestDevice();
@@ -3097,6 +3122,9 @@ int wmain(int argc, wchar_t** argv) {
          "Read-only non-InPlace L0 routing safety", &WrapVoidCase<TestReadOnlyNonInPlaceL0Routing>},
         {"gpu_owned_alias_pool_policy", "alias_pool", nullptr, kDepCpu, true, false, false,
          "GPU-owned alias-pool metadata and placement", &WrapVoidCase<TestGpuOwnedAliasPoolMetadataAndPlacement>},
+        {"physical_batch_capacity_retry", "alias_pool", nullptr, kDepCpu, true, false, false,
+         "Capacity negotiation cannot publish an XMem layout from a different generation",
+         &WrapVoidCase<TestPhysicalBatchCapacityRetryKeepsGeneration>},
         {"discrete_upload_placement_gpu", "policy", nullptr, kDepGpu, true, false, false,
          "Device placement of L0 streaming and BAR upload buffers", &TestDiscreteUploadPlacementGpu},
         {"alias_pool_gpu", "alias_pool", nullptr, kDepGpu, true, false, false,

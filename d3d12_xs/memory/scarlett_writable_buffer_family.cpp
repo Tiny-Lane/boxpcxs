@@ -117,30 +117,6 @@ UINT64 LogicalBytes(const Registry::SpanMetadata& binding) noexcept
     return (std::min)(binding.scarlettDesc.Width, binding.backingBytes);
 }
 
-template<typename Function, typename Span>
-HRESULT ReadPhysicalBatch(Function query, UINT64 generation, std::span<const Window> windows,
-    std::vector<Span>& spans, std::vector<Slice>& slices)
-{
-    if (windows.size() > UINT32_MAX || spans.size() > UINT32_MAX) return E_BOUNDS;
-    slices.resize(windows.size());
-    for (;;) {
-        UINT32 required = 0u;
-        UINT64 observed = 0ull;
-        const BOOL ok = query(windows.data(), static_cast<UINT32>(windows.size()), spans.data(),
-            static_cast<UINT32>(spans.size()), slices.data(), &required, &observed);
-        if (observed != generation) return HRESULT_FROM_WIN32(ERROR_RETRY);
-        if (ok) {
-            if (required > spans.size() || std::any_of(slices.begin(), slices.end(), [required](const Slice& s) {
-                    return s.firstSpan > required || s.spanCount > required - s.firstSpan;
-                })) return E_UNEXPECTED;
-            spans.resize(required);
-            return S_OK;
-        }
-        if (required <= spans.size()) return E_FAIL;
-        spans.resize(required);
-    }
-}
-
 struct FamilyDiscovery {
     decltype(&XMemCompatQueryPhysicalAliasesBatch) queryAliases;
     decltype(&XMemCompatQueryPhysicalLayoutBatch) queryLayout;
@@ -166,7 +142,7 @@ struct FamilyDiscovery {
                 windows.push_back({members[i].baseAddress, LogicalBytes(members[i])});
             }
             const auto frontier = std::span<const Window>{windows}.subspan(begin);
-            HRESULT hr = ReadPhysicalBatch(queryAliases, generation, frontier, aliases, slices);
+            HRESULT hr = mapped_identity::ReadPhysicalBatch(queryAliases, frontier, aliases, slices, generation);
             if (FAILED(hr)) return hr;
             for (const auto& window : frontier) {
                 // Identical VA intervals need no XMem reverse-index edge.
@@ -182,7 +158,7 @@ struct FamilyDiscovery {
         if (members.size() == 1u) return S_FALSE;
 
         std::vector<XMemCompatPhysicalLayoutSpan> layout;
-        HRESULT hr = ReadPhysicalBatch(queryLayout, generation, windows, layout, slices);
+        HRESULT hr = mapped_identity::ReadPhysicalBatch(queryLayout, windows, layout, slices, generation);
         if (FAILED(hr)) return hr;
         std::vector<WritableBufferAliasWindow> inputs;
         inputs.reserve(windows.size());

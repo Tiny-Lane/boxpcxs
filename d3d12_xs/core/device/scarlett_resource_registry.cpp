@@ -2219,11 +2219,6 @@ bool ScarlettResourceAddressRegistry::HasForeignTextureInRange(
 
     const UINT64 firstBucket = rangeStart >> kBucketShift;
     const UINT64 lastBucket = (rangeEnd - 1ull) >> kBucketShift;
-    constexpr UINT64 kMaxScanBuckets = 256ull;
-    const UINT64 clampedLast = (lastBucket > firstBucket + kMaxScanBuckets)
-        ? (firstBucket + kMaxScanBuckets)
-        : lastBucket;
-
     auto isForeignOverlap = [&](const SpanItem& item) noexcept -> bool {
         const D3D12_RESOURCE_DIMENSION dim = item.Dimension();
         if (dim == D3D12_RESOURCE_DIMENSION_UNKNOWN || dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -2238,7 +2233,15 @@ bool ScarlettResourceAddressRegistry::HasForeignTextureInRange(
             : (item.baseAddress + item.backingBytes);
         return item.baseAddress < rangeEnd && itemEnd > rangeStart;
     };
-    for (UINT64 b = firstBucket; b <= clampedLast; ++b) {
+    // A sparse window can overlap a small texture far beyond its first bucket.
+    // Walk the registrations when there are fewer of them than range buckets.
+    if (lastBucket - firstBucket >= entriesByToken_.size()) {
+        for (const auto& [token, entry] : entriesByToken_) {
+            if (isForeignOverlap(MakeSpanItem(entry))) return true;
+        }
+        return false;
+    }
+    for (UINT64 b = firstBucket; b <= lastBucket; ++b) {
         const BucketView bucket = bucketTable_.Find(b);
         for (size_t i = 0u; i < bucket.count; ++i) {
             if (isForeignOverlap(bucket.items[i])) {
