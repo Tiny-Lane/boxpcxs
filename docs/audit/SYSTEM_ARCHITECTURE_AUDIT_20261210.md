@@ -1,6 +1,6 @@
 # BoxPCXS 全系统架构边界、冗余链路与性能优化审计报告
 
-> 源码基线为 `boxpcxs@0881f7d`、`boxpcxs-runner@2b5ae70`、`vicebox@328c3d4`、`xbox-voxel-demo@bff964a`、`xbox-voxel-demo-runner@4bd48fe`（2026-12-11）。
+> 源码基线为 `boxpcxs@f92b3cf`、`boxpcxs-runner@3097740`、`vicebox@328c3d4`、`xbox-voxel-demo@bff964a`、`xbox-voxel-demo-runner@4bd48fe`（2026-12-11）。
 > **职责边界：** 本文仅维护跨五仓全系统（宿主/CPU ISA/公共契约、XMem/XCRDAPI、FidelityFX 桥接与 `d3d12_xs` 编译耦合、`victory-shader` 与 PCSH 契约、音频栈/GDK/GameInput、构建与 Runner 诊断工具链）**尚未完成的架构调整项、冗余链路与性能优化方向**；已完成项均已移除。D3D12 内部实机渲染/流式正确性、Queue/Descriptor/UMA/HWRT 热路径性能与宽派发专项分别由 [D3D12 运行时问题](D3D12_RUNTIME_REWORK_20261208.md)、[D3D12 架构优化](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)、[宽派发专项](WIDE_DISPATCH_PLAN_20261209.md) 独立维护，本文与其零重复登记。
 
 ---
@@ -24,48 +24,38 @@
 ## 2. 虚拟/物理内存、DirectStorage 与归档 I/O 链路（XMem / XCRDAPI）
 
 ### 2.1 [P1] `XCRDAPI` SDK `BCPack.dll` 全局锁串行与无锁原生 BC6H/BC7 切换门禁
-- **源码证据**：`boxpcxs/xcrdapi/xcrdapi_decompress.cpp:67-110, 438-443`（`BCPack.dll::BCPackDecompress` 无实例句柄且 SDK 未承诺并发重入，`TryDecodeBcPackIntoSEH` 以全局 `SRWLOCK g_sdkBcPackLock` 串行化冷缓存 BC6H/BC7 解压；无锁 clean-room BC6H/BC7 rANS 解码核位于 `scarlett_bcpack_decoder.cpp:2870-2881`，已通过 472 条真实归档请求逐字节对照）。
-- **可执行设计与验收**：保持 SDK 模式下的互斥保护；在关闭 `BcPackDiskCache` 与占位回退的相同实机流式镜头下，使用 `--sdk-bcpack` 与 `--verify-native-queue` 完成真实归档全量 BC6H/BC7 逐字节一致性、多线程吞吐与队列延迟对照后，将默认后端切换至无锁原生解码核。
+- `BCPack.dll::BCPackDecompress` 没有实例句柄和已知重入合同，SDK 后端仍需互斥。原生后端经过 5,705 条真实归档请求的独立 SDK 逐字节对照（含 BC6H 8 条、BC7 464 条），每波最多 32 个请求。
+- `vicebox/runner/build/audit_followup_20261211/bcpack-warm-abba-*.log` 六次交替回放（同 472 条热文件、2 worker、41 波）逐字节全部通过。Native 累计完成 `657.94–677.86ms`、P95 `53.86–55.81ms`、吞吐 `116.28–119.80 MiB/s`；Auto `3711.47–3799.15ms`、P95 `328.77–339.79ms`、吞吐 `20.75–21.24 MiB/s`。原生平均吞吐约 5.59 倍。默认切换以同实机流式路线、关闭磁盘缓存和占位的 A/B 为准，关联归档请求、解压队列延迟、CPU 负载、纹理绑定和实际到达时间；保留 SDK 兼容后端，不为低频异常请求新增通用串行层。复验入口及样本见 [XCRDAPI 说明](../../xcrdapi/README.md)。
 
-### 2.2 [P1] `XMem` `mappingLock` 锁外按需提交、只读虚拟区锁拆分与扁平页槽值表化
-- **源码证据**：
-  - `boxpcxs/xmem/xmem_physical.cpp` 在排他 `state.mappingLock` 内仍执行 `BatchCommitDemandSectionsLocked` 与首次 `EnsurePersistentView`；`xmem_internal.h` / `xmem_compat.cpp` 的只读 `state.virtualRegions` 查询仍共用 `mappingLock`。
-  - `PlaceholderRegion::mappedPageViews` 存储 `ActiveMappingTable::const_iterator`，未映射 64 KiB 池页及 `VisitLogicalPoolAliasesLocked` / `VisitPhysicalRangeLocked` 仍回退 `state.activeMappings.upper_bound` 红黑树查找。
-- **可执行设计与验收**：
-  - 固定 `pinnedSections` 生命周期后，将 `BatchCommitDemandSections` 与首次 `EnsurePersistentView` 前移至获取排他 `mappingLock` 之前，并将 `state.virtualRegions` 拆至独立 `virtualRegionLock`（严禁将 `SectionBlock::EnsurePersistentView` 改为滑动窗口视图，以保护无锁写出指针生命周期并避免 VAD/TLB 抖动）；
-  - 将 64 KiB 托管池 `mappedPageViews` 升级为内联 PFN/Section/保护标志的扁平值数组 `PoolPageSlot[]`，未映射槽 O(1) 直接判空，`xmem_test.exe` 全绿。
+### 2.2 [P1] `XMem` `mappingLock` 锁外按需提交
+
+`xmem_physical.cpp` 在排他 `mappingLock` 内仍执行 `BatchCommitDemandSectionsLocked` 与首次 `EnsurePersistentView`。固定 `pinnedSections` 生命周期后评估前移调用，保持持久映射、故障回滚和发布次序。测量实际锁等待及 VA 重映射后的回收。
 
 ### 2.3 [P1] DirectStorage 邻接小读
 
 `xcrdapi_file.cpp::ReadFileAt` 已使用显式偏移。默认 `handles` 使用线程独立句柄，`overlapped` 共享异步句柄。评估默认模式前先采集同一归档、相同并发与冷缓存的吞吐、队列延迟及句柄开销。
 
-`xcrdapi_decompress.cpp` 逐请求读取邻接范围。只有轨迹显示小读成本显著时才尝试同文件、同优先级的有界合并，保留逐请求错误、短读、取消和完成顺序。
+`xcrdapi_decompress.cpp` 逐请求读取。现有 5,705 条与 472 条回放清单按源大小不超过 64 KiB、偏移严格相邻分别只找到 2 对与 0 对。清单未包含实机入队顺序。只有实机相同优先级、同文件且同批的邻接读显示可测收益时再引入合并，保留逐请求短读、取消、错误与完成顺序。
 
-### 2.4 [P2] 三套 TLS UMA 区间缓存统一（每线程 `309 KiB -> <= 96 KiB`）与 `XMem` 巨型文件拆分
-- **源码证据**：
-  - `d3d12_xs/uma_upload/uma_upload_memory.h:417-437`（`20 KiB`）与 `d3d12_xs/srv_backing/srv_backing_layout.h:136-156, 280-304`（`160 KiB + 129 KiB = 289 KiB`）构成每线程 `309 KiB` 重复 TLS 页区间缓存；`xmem/xmem_state.cpp` 的 `t_fastUmaMru` 仅 1 槽，在流式 Pool A / Pool B 双池交替查询间互相驱逐。
-  - `xmem/xmem_compat.cpp`、`xmem_state.cpp`、`xmem_physical.cpp` 与 `xmem_internal.h` 单文件体量过大。
-- **可执行设计与验收**：将 `t_fastUmaMru` 扩为 4 槽，合并 `d3d12_xs` 双套 TLS UMA 缓存为 `d3d12_xs/memory/` 单一组件（每线程 TLS `<= 96 KiB`）；按职责将 `xmem` 拆分为 `fast_pools`、`veh_faults`、`gpu_page_mappings`、`layout_lease`、`metadata_watch` 独立 TU。
+### 2.4 [P2] `XMem` 编译单元边界
+
+`xmem_compat.cpp`、`xmem_state.cpp`、`xmem_physical.cpp` 与 `xmem_internal.h` 仍集中多种职责。按快池、故障处理、GPU 页映射、布局租约和元数据观察拆分时，保留现有锁序和映射代次合同。
 
 ---
 
-## 3. 图形外部桥接（FidelityFX）与 `d3d12_xs` 编译架构耦合
+## 3. `d3d12_xs` 编译依赖
 
-### 3.1 [P2] FidelityFX 运行时编译单元边界
+### 3.1 [P2] `d3d12_xs` 描述符与 UMA 上传头文件
 
-`amd_fidelityfx_xbox/ffx_xbox_runtime.cpp` 仍集中管理 SDK 上下文、外部资源状态、输入解包和回退派发。拆分时以调用职责为界，保持资源租约、状态恢复和队列退役顺序。探针写入由专用编译单元处理。
-
-### 3.2 [P2] `d3d12_xs` 巨型头文件高扇出包含解耦
-- **源码证据**：`boxpcxs/d3d12_xs/core/d3d12_xs_internal.h:17, 28-31` 与 `d3d12_xs/scarlett_present.h:20, 487-492`——`scarlett_present_capture.h`（109 KB 抓帧诊断实现）因 `ScarlettPresenter::CopySlot` 按值内嵌 `std::array<ScarlettPresentCapture, 3> captures` 及 `PushRecentOpTrace` 内联引用被传递包含进 80+ 个 TU（实际仅 7 个生产 `.cpp` 与 2 个测试 `.cpp` 消费）；`scarlett_descriptor_bridge.h`（316 KB）被 54 个 TU 包含；`uma_upload/*.h`（209 KB 纯 `inline`，0 个 `.cpp`）被 43~69 个 TU 包含。
-- **可执行设计与验收**：拆出轻量 POD 头 `scarlett_capture_types.h`（仅含 `ScarlettCaptureFrame`、`ScarlettGbufferCaptureDsvView` 与 `ScarlettPresentCapture` 前置声明），将 `ScarlettPresenter::CopySlot::captures` 改为延迟分配的 `std::unique_ptr<std::array<ScarlettPresentCapture, 3>>` 并将 `PushRecentOpTrace` 下沉至 `d3d12_xs_cmdlist_core.cpp`，切断 `scarlett_present.h -> scarlett_present_capture.h`（同时移除 `d3d12_xs_cmdlist_graphics_state.cpp:3` 的无用包含）；后续分步下沉 `uma_upload.cpp` 与 `descriptor_bridge_internal.h`。修改抓帧实现时增量重编 `.obj` 数下降 `85%+`。
+`scarlett_descriptor_bridge.h` 与 `uma_upload/*.h` 仍经多个模块传递包含。用 `ninja -t deps` 选择高扇出、低调用频度的实现下沉，保留已证明能内联快退的关闭路径。每次拆分对照实际重编对象、原生导出和消费测试。
 
 ---
 
 ## 4. 离线着色器转译器（`victory-shader`）与运行时 PCSH 管线契约
 
-### 4.1 [P1] PCSH 自产 DXIL 显式原子元数据增补与 Buffer/Texture 原子精确判别
-- **源码证据**：`boxpcxs/d3d12_xs/translated/translated_shader_cache.cpp`（`DxilWriteScanner` / `ScanDxilWrites`）在加载自产 `.pcshp` 着色器时仍需运行时扫描 DXIL Bitcode 识别 UAV 写与原子操作，且 `atomic_ = true` 仅记录布尔值，未在操作码层区分 Buffer 与 Texture 原子目标。
-- **可执行设计与验收**：在 PCSH 记录头与 `victory-shader` 发射端增补已验证的显式 UAV 写 / Buffer 原子 / Texture 原子位掩码，使自产 PCSH 条目省去运行时 `ScanDxilWrites` Bitcode 扫描（仅外部裸 DXIL 保留 `dxbc_bitcode_parser.cpp` 后备），以真实 Buffer/Texture 原子着色器校验屏障与 GPU 输出一致性。（注：`victory-shader` 中 `ray_query.rs` 三角形真实法线与 `resource.rs` `s_lshl1..4_add_u32` 动态视图修复统一在[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) §1.1–§1.2 追踪。）
+### 4.1 [P1] 旧 Pack 切换到含 UAV 写入证明的记录
+
+旧 Pack 仍依赖兼容 Bitcode 扫描。全量重译后验证输出目标、着色器范围与实际场景，再用相同冷暖缓存测量 PSO 准备耗时。发射合同见 [PCSH 说明](../../tools/shader_cache_transcoder/README.md)。
 
 ---
 
@@ -79,9 +69,7 @@
 
 `xgr_services.cpp::PlsGetSpaceInfo` 枚举目录树以反映标题绕过 PLS 直接写盘产生的变化。先采样实机调用频率与 I/O 耗时。缓存空间计数需要覆盖运行期配置切换、外部写入、重命名与删除，并保持移动文件后查询立即可见。
 
-### 5.3 [P2] 标题线程 MMCSS 与音频定时器加载顺序
-
-`common/audio_rt_common.h::BoostAudioThreadPriorityOnce` 为标题线程注册 MMCSS。释放必须发生在注册的同一 OS 线程，且 CHAD 可动态卸载。先以跨线程 fiber 删除、线程退出及卸载测试验证生命周期，再引入自动解绑。
+### 5.3 [P2] 音频定时器加载顺序
 
 XAudio2 若在 AcpHal 加载前取得本地定时器租约，会直到该引擎释放时归还给原所有者。新租约可使用共享后端。只在实测证明重叠时间有成本时评估无错配迁移。
 
@@ -93,15 +81,9 @@ XAudio2 若在 AcpHal 加载前取得本地定时器租约，会直到该引擎�
 - **实测边界与源码证据**：对 `boxpcxs-runner/diag/launch_diag.cpp` 与 `boxpcxs-runner/mapped/launch_mapped.ps1` 崩溃守护模式的开销评估，必须在相同 Shader Pack、`.psolib` 状态与实际工作量的 Release 条件下分别单变量测量 Win32 调试堆（`_NO_DEBUG_HEAP=1`）与 `PC_COMPAT_TRACE` 的独立影响，并验证致命 AV、栈溢出与退出事件完整捕获（`WM_CLOSE` 15 秒宽限期超时后结束子进程与映射目录清理继续独立保持验证）。
 - **冷启动 Upscaler Off 断点**：`verify_audit_current_performance_20261211` 在 13.875 秒触发标题 `INT3` 并以 `0x80000003` 退出，设备移除原因为 `S_OK`。该地址与 12 月 9 日 `startup-allocator-new` 和 `game_control_prev_xmem_20261209` 的崩溃日志一致。同套 DLL、Shader Pack 和存档副本以 FSR Quality 重试后进入 3D。Off 的 FFX 快照显示 `rt_pool_hook=0 rt_pool_mb=0`，FSR 重试显示 `1/384`。`host/exe_loader.cpp::InitializeTitleRuntime` 只为已加载的 FFX DLL 注册标题钩子。复验两种冷启动的 DLL 加载、RT 池分配和标题分配器余量时序，再决定注册入口的调整。
 
-### 6.3 [P1/P2] 派生 EXE 每次启动重复 SHA-256/重写与全镜像 `std::memcmp` 缺页扫描收敛
-- **源码证据**：
-  - `boxpcxs-runner/mapped/launch_mapped.ps1:686-696, 840-864` 每次启动对 `176.4 MiB` 主程序计算双端 SHA-256 并新建随机 `bpx-<guid>.tmp` 重写派生镜像、退出即删。
-  - `boxpcxs/host/exe_loader.cpp:246-255` 与 `boxpcxs/host/pe_image.cpp:301-338`（`ValidatePreparedExecutable`）对两份 `176.4 MiB` 映射视图做整文件 `std::memcmp`（约 `352.8 MiB` 顺序映射页扫描）。
-- **可执行设计与验收**：持久化复用派生镜像时必须严格绑定源镜像强身份、宿主补丁器版本、原子替换回滚、并发实例隔离及同目录 DLL 搜索等价性（严禁仅凭时间戳跳过内容完整性保证）。
+### 6.3 [P2] 派生 EXE 缓存命中的内容证明
 
-### 6.4 [P2] PSO 预热独立诊断入口 `precompile_shaders.exe` 收敛
-- **源码证据**：`boxpcxs-runner/pipeline/precompile_shaders/Precompile-Shaders.ps1:58-66, 118-222` 常规预热已走 `boxpcxs-host.exe` 导出，但 `-Adapter`、`-Warp`、`-Force`、`-ForceSave`、`-Inspect`、`-IncludeStaticSamplers`、`-BuildOnly` 分支仍回退单独编译直接链接 `d3d12_xs/translated/*.cpp` 私有源码的 `precompile_shaders.exe`。
-- **可执行设计与验收**：在 `boxpcxs-host` 预热导出契约补齐显式适配器选择、WARP、强制重编与只读 `Inspect` 参数后，退役独立 `precompile_shaders.exe` 构建链路。
+`host/exe_loader.cpp::RunPreparedExecutable` 在持有源镜像与派生镜像的读锁时验证一次完整文件。若冷缺页仍占显著启动时间，再评估如何在原子替换、篡改恢复和并行启动下复用不可变文件身份。时间戳不能代替字节证明。
 
 ---
 
