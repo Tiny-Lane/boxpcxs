@@ -78,16 +78,18 @@
 
 - `binding_root_tables.cpp:235–379`（`BindingDecisionCache`）与 `d3d12_xs_cmdlist_translated_gfx.cpp:378–485, 4323–4333`（`GraphicsRootVaStableCache`，每线程最多 64 条强引用，设备释放推进代次见 `d3d12_xs_device.cpp:248`）语义不同不强行合并；补长期空闲线程与设备析构下的强引用及时释放验证。
 
-### 3.7 PSO 库分片降级、HWRT DEFAULT 子分配与 UAV Cross-Alias / 保活热点
+### 3.7 PSO 库加载、HWRT DEFAULT 子分配与 UAV Cross-Alias / 保活热点
 
-1. **`.psolib > 256 MiB` 低可用物理内存单分片降级与后备解析器**：
-   - **源码证据**：`d3d12_xs/translated/translated_pipeline_library.cpp:238–243`、`d3d12_xs/compute/dxbc_bitcode_parser.cpp`。
-   - **问题与设计**：当单个 `.psolib` 超过 `256 MiB` 且系统当时 `ullAvailPhys < 16 GiB`（在游戏进程自身占用 `13–17+ GB` Working Set 的 32 GB 机器上极易触发）时，现行逻辑将并行 `ID3D12PipelineLibrary` 分片数直接降为 `shards = 1`，导致所有 PSO worker 串行争抢单把库锁；应改为按独立小分片文件（每分片封顶如 `64–128 MiB`，按需映射/卸载）维持多线程并发加载，而非退化为单锁大库。
+1. **`.psolib` 单库实例回退的冷热加载成本**：
+   - **源码证据**：`translated_pipeline_library.cpp::ResolveConfiguredLibraryShardCount` 在自动模式下对小于 4 MiB、达到 768 MiB，或达到 256 MiB 且可用物理内存低于 16 GiB（含查询失败）的库回退到单实例。按名称散列的 128 个锁桶与 `TryLoad` 的共享库读锁仍存在；回退减少的是可供并行加载的原生库实例，不能据此认定所有 worker 在应用层串行。单实例内的驱动竞争须实测。
+   - **重开条件**：用现有 `PC_COMPAT_D3D12_PSOLIB_SHARDS` 在内存充足时比较 `1` 与 `2`，固定同一可执行文件、Pack、库快照和重放清单，各用独立进程恢复相同起点。分别测同工作量加载墙钟、cache 命中/重编译与峰值提交；热库比较不要混入冷编译。仅当差异超过 A/A 波动且确认为原生库加载瓶颈，再考虑独立小分片文件。若要重开准备阶段的重复哈希优化，先分离 `Fingerprint*Desc`、固定状态和其余准备开销，并证明同进程指纹与磁盘键完全一致；现有 `pso_pipeline_telemetry.stageUs.prep` 汇总 Compute/Graphics，不能证明哈希主导，也不能作为重写转译器的依据。
 2. **HWRT 几何净化和跨批次 Scratch 成本。** 几何净化仍逐 build 获取 DEFAULT UAV 租约并转换状态。测量 BLAS 同一批次实际 scratch 桶内区间利用率、净化租约、原生分配和屏障次数。净化子分配须保留每次构建的真实输入区间及 GPU 写入顺序，以链式构建、更新和紧缩读回验收。
 
-### 3.8 队列同步架构与菜单 ~10 FPS / 3D ~1 FPS（GPU 利用率 22.7%）主关键路径
+### 3.8 局内暂停与真实 3D 的提交、绑定及 GPU 供给
 
-`audit_followup_20261211/game` 在 `713.19–757.97s` 的暂停窗口完成 728 次 Present（`16.26 FPS`），3D 计数恒定。每次 Present 平均约 84 次原生直接绘制、266 次原生 Compute、338.5 次描述符分配、42 次延迟登记旧代次不匹配；`presentWaits held` 增量恰为 728，辅助 GPU Wait 增量为零。该次关闭阶段计时。暂停截图里的 `255.5ms / 27%` 匹配此前累计的 3D GPU 活跃统计，阶段耗时需直接采样。历史带阶段计时的暂停结果见 §3.1。
+[历史局内暂停时间线](../../../vicebox/runner/build/audit_followup_20261211/game/telemetry_timeline.jsonl) 的 `713.19–757.97s` 窗口中，3D 计数保持 493，但增加 728 次 Present（`16.26 FPS`）。每次 Present 平均约 84 次原生直接绘制、266 次原生 Compute、338.5 次描述符分配及 42 次延迟登记旧代次不匹配。该窗口关闭阶段计时；两端累计 3D GPU 活跃均为 `255.52ms / 27.4%`，不能拿来估算暂停本身的 GPU 开销。静止前端菜单与局内暂停的工作量不同，不可互作基线。历史插桩仅支持优先核查暂停期间的 Held 和 Bindless UMA（§3.1），不能与该窗口直接作性能对比。
+
+**下一次复测**：同一套 Release 可执行文件、DLL/XMem、Pack 和已预热库，用同一存档、镜头和输入顺序覆盖正常游玩、局内暂停、恢复游玩。运行器复用现有场景的 `pause_menu_check`（`passive/playtest.py --scenario <场景> --enable-pause-check --wait-compute-prewarm`）；无法自动到达同一暂停点时先补齐存档或输入，不用前端代替。先在无调试器、Trace/阶段计时/同步诊断全关下做 A/A，每个暂停窗口至少 15 秒、跨至少三个遥测区间且 3D 计数不变；游玩窗口至少 30 个真实 3D 帧，并核对每帧原生 Draw、Compute、两类 Indirect 与流式事件。之后仅加 `--phase-profile` 重跑同一路线，对照相邻快照增量：暂停按每 Present、游玩按每真实 3D 帧统计 `a03_submit_metrics.presentWaits.held`、`compute_subphase`（`udResolve/tblUma/bindlessUma/matDirty`）、`phase_profile_exec.mirrorSync`、描述符分配和 A06 子步骤。Held 生产者须在需要时另开短程同步诊断。性能变更只以不插桩的同工作量 Release A/B 验收，改善必须超过 A/A 波动；分位数使用窗口内逐帧样本，无逐帧样本只报告窗口均值，不能用累计分位数作差。
 
 #### 3.8.1 [P0] 延迟写回与等待关键路径
 
@@ -146,6 +148,6 @@
 | **P0/P1（UI 及长尾）** | §3.4(1) 静止 UI 跨帧复用覆盖率；§3.5 A06 普通维护退出帧关键路径 | 静止且绑定不变的菜单每帧新租约趋近 0，`allocs/Present`、原生 CopyDescriptors 次数及 P95/P99 下降；常规维护预算与真实紧急回收分开。 |
 | **P0/P1（每次 Dispatch CPU 成本）** | §3.2 未决槽回退成本、结构与数据代次、§3.8.2 Bindless 增量集合和表读取、§3.4(2–3) Root 模板/Shadow 池 | 以摘要命中率、每次扫描及分配次数、`udResolve/tblUma/bindlessUma/mirrorSync/postShd` 下降验收；不得以遗漏合法槽、全局失效或跳过脏写代替优化。 |
 | **P1（剩余运行热路径）** | §3.3 空代次快跳与桶回收；§3.5 A06 子步骤及 HWRT 子分配；§3.8.3 离屏同步证明和几何解析复用 | 优先删除重复调用/状态，GPU readback、跨队列退休、资源记账一致；原有诊断保留必要采样且正常关闭路径无新增成本。 |
-| **P2（启动、编译、外围结构）** | §3.7 PSO 小分片及[系统审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md) 的编译耦合和启动优化 | 独立验证启动/编译指标，不占用帧率主线优先级；已通过预热的实机以真实 3D/菜单帧耗时为目标。 |
+| **P2（启动、编译、外围结构）** | §3.7 PSO 库加载归因及[系统审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md) 的编译耦合和启动优化 | 独立验证启动/编译指标，不占用帧率主线优先级；已通过预热的实机以真实 3D/菜单帧耗时为目标。 |
 
 任一改动若引起资源身份误复用、GPU byte/像素退化、`rec_fail/close_fail > 0`、lease/Fence 提前释放或设备移除，立即停止扩大并回退隔离。所有构建、转译与预热并发合计严禁超过主机物理核心的一半（8 核）。
