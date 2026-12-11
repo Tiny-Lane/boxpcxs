@@ -840,6 +840,16 @@ struct ThreadLocalScratch {
             UINT coveredLimit = 0u;
             uint32_t gen = 0u;
         };
+        struct BindlessAccessStamp {
+            ID3D12DescriptorHeap* heap = nullptr;
+            UINT64 heapGeneration = 0ull;
+            UINT64 heapEpoch = 0ull;
+            UINT64 registryId = 0ull;
+            UINT64 registryEpoch = 0ull;
+            UINT64 cpuReclaimEpoch = 0ull;
+
+            bool operator==(const BindlessAccessStamp&) const noexcept = default;
+        };
         struct ListSlot {
             ID3D12Device* device = nullptr;
             const void* listKey = nullptr;
@@ -852,6 +862,7 @@ struct ThreadLocalScratch {
             std::array<uint32_t, kSlots> slotGen{};
             std::array<Entry, kSlots> entries{};
             std::array<SummaryDedupEntry, kSummaryDedupSlots> summaryDedup{};
+            BindlessAccessStamp bindlessAccess{};
 
             void ResetForList(
                 ID3D12Device* dev, const void* key, UINT64 id, UINT64 gen,
@@ -864,6 +875,7 @@ struct ThreadLocalScratch {
                 resetEpoch = curResetEp;
                 forgetEpoch = curForgetEp;
                 bucketOpaque.reset();
+                bindlessAccess = {};
                 ++entryGen;
                 if (entryGen == 0u) {
                     slotGen.fill(0u);

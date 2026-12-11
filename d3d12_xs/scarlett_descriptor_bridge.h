@@ -406,6 +406,7 @@ private:
         std::recursive_mutex mutex;
         std::unordered_map<UINT, std::shared_ptr<const NativeView>> views;
         std::vector<UINT> titleCbvSlots;
+        std::vector<UINT> bufferSrvSlots;
         uint32_t bufferSrvCount = 0u; // Protected by mutex; the heap mask publishes nonempty stripes.
         std::atomic<uint32_t> cbvSnapshotCount{0u};
         std::atomic<uint32_t> titleCbvCount{0u};
@@ -794,10 +795,6 @@ public:
         UINT64 bindingPlanPublishes = 0;
         UINT64 accessSummaryBuilt = 0;
         UINT64 accessSummaryReused = 0;
-        UINT64 bindlessSweepOverflow = 0;
-        UINT64 bindlessSweepFrame = 0;
-        UINT64 bindlessSweepZero = 0;
-        UINT64 bindlessIncDrains = 0;
         UINT64 uavShadowRetainFailures = 0;
         UINT64 poolPressureDrains = 0;
         UINT64 profUdSetupTicks = 0;
@@ -1896,6 +1893,7 @@ public:
             if (it == rawTwinShadowSlots_.end()) {
                 return false;
             }
+            if (IsBindlessReadOnlyShadow(it->second)) BumpBindlessDirectBufferEpoch(index);
             RetireUavShadowLocked(std::move(it->second.shadowResource));
             rawTwinShadowSlots_.erase(it);
             if (bridgeRawTwinShadowEpoch_ != nullptr) {
@@ -1910,6 +1908,7 @@ public:
             if (!uavShadowSlots_.empty()) {
                 const auto it = uavShadowSlots_.find(index);
                 if (it != uavShadowSlots_.end()) {
+                    if (IsBindlessReadOnlyShadow(it->second)) BumpBindlessDirectBufferEpoch(index);
                     RetireUavShadowLocked(std::move(it->second.shadowResource));
                     uavShadowSlots_.erase(it);
                     erased = true;
@@ -1956,19 +1955,29 @@ public:
         // Caller holds the view stripe; the heap lock serializes metadata readers.
         void ClearSlotViewMetadata(UINT index) noexcept;
 
+        static bool IsBindlessReadOnlyShadow(const UavShadowEntry& entry) noexcept
+        {
+            return entry.readOnly && entry.sourceNativeResource && entry.copyByteSize != 0ull;
+        }
+
         void SetUavShadowLocked(UINT index, UavShadowEntry&& entry)
         {
+            const bool added = IsBindlessReadOnlyShadow(entry);
             auto [it, inserted] = uavShadowSlots_.try_emplace(index, std::move(entry));
+            const bool removed = !inserted && IsBindlessReadOnlyShadow(it->second);
             if (!inserted) {
                 RetireUavShadowLocked(std::move(it->second.shadowResource));
                 it->second = std::move(entry);
             }
             SyncUavShadowCountLocked();
+            if (added || removed) BumpBindlessDirectBufferEpoch(index);
         }
 
         void SetRawTwinShadowLocked(UINT index, UavShadowEntry&& entry)
         {
+            const bool added = IsBindlessReadOnlyShadow(entry);
             auto [it, inserted] = rawTwinShadowSlots_.try_emplace(index, std::move(entry));
+            const bool removed = !inserted && IsBindlessReadOnlyShadow(it->second);
             if (!inserted) {
                 RetireUavShadowLocked(std::move(it->second.shadowResource));
                 it->second = std::move(entry);
@@ -1977,6 +1986,7 @@ public:
                 bridgeRawTwinShadowEpoch_->fetch_add(1ull, std::memory_order_release);
             }
             SyncUavShadowCountLocked();
+            if (added || removed) BumpBindlessDirectBufferEpoch(index);
         }
 
         void SyncLazySlotCountsLocked(bool bumpDirectEpoch = false) noexcept
@@ -2410,29 +2420,20 @@ public:
         mutable std::atomic<LONGLONG> lastNoAccessRetryQpc_{0LL};
         std::atomic<uint64_t>* shaderVisibleDeferredTexNoAccessCounter_ = nullptr;
         mutable std::unique_ptr<PendingStripe[]> pendingRawStripes_;
-        mutable std::atomic<uint64_t> lastBindlessBufferRefreshFrame_{0ull};
         static_assert(kNativeViewStripeCount % 64u == 0u);
         std::array<std::atomic<uint64_t>, kNativeViewStripeCount / 64u> directBufferSrvStripes_{};
-        mutable std::mutex dirtyDirectBufferMutex_;
-        mutable std::vector<UINT> dirtyDirectBufferSlots_;
-        mutable std::vector<uint64_t> dirtyDirectBufferBits_;
-        mutable std::atomic<uint32_t> dirtyDirectBufferCount_{0u};
-        mutable std::atomic<bool> dirtyDirectBufferOverflow_{false};
         mutable descriptor_bridge_detail::SrwLock vaRebindDirtyMutex_;
         mutable std::vector<UINT> vaRebindDirtySlots_;
         mutable std::vector<uint64_t> vaRebindDirtyBits_;
         mutable std::atomic<uint32_t> vaRebindDirtyCount_{0u};
         mutable std::atomic<uint32_t> vaRebindInFlight_{0u};
 
-        void ClearQueuedDirectBufferSlots() const noexcept
+        void BumpBindlessDirectBufferEpoch(UINT slot) const noexcept
         {
-            for (const UINT slot : dirtyDirectBufferSlots_) {
-                dirtyDirectBufferBits_[slot / 64u] = 0ull;
+            if (visibleWorkEpochs_ && slot < DirectVisibleCount()) {
+                visibleWorkEpochs_->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
             }
-            dirtyDirectBufferCount_.store(0u, std::memory_order_release);
         }
-
-        void EnqueueDirectBufferRefreshSlot(UINT slot) const noexcept;
 
         void UpdateDirectBufferSrvStripeLocked(UINT slot, NativeViewStripe& stripe, bool added) noexcept
         {
@@ -2440,10 +2441,21 @@ public:
             const uint64_t bit = uint64_t{1} << (stripeIndex % 64u);
             auto& mask = directBufferSrvStripes_[stripeIndex / 64u];
             if (added) {
+                try {
+                    stripe.bufferSrvSlots.push_back(slot);
+                } catch (const std::bad_alloc&) {
+                    // The count preserves exact coverage. Readers can walk the stripe if the index is incomplete.
+                }
                 if (++stripe.bufferSrvCount == 1u) mask.fetch_or(bit, std::memory_order_release);
-            } else if (--stripe.bufferSrvCount == 0u) {
-                mask.fetch_and(~bit, std::memory_order_release);
+            } else {
+                if (const auto found = std::find(stripe.bufferSrvSlots.begin(), stripe.bufferSrvSlots.end(), slot);
+                    found != stripe.bufferSrvSlots.end()) {
+                    *found = stripe.bufferSrvSlots.back();
+                    stripe.bufferSrvSlots.pop_back();
+                }
+                if (--stripe.bufferSrvCount == 0u) mask.fetch_and(~bit, std::memory_order_release);
             }
+            BumpBindlessDirectBufferEpoch(slot);
         }
     };
 
@@ -2828,13 +2840,10 @@ public:
     // buffer shadow is newly registered/updated on visibleHeap.
     uint64_t BindlessDirectBufferEpoch(ID3D12DescriptorHeap* visibleHeap) const noexcept;
 
-    // Collects materialized direct-visible BUFFER SRV views in visibleHeap for bindless
-    // UMA buffer refresh (shaders carrying kFeatSlotStrides / dynamic heap buffer indexing).
-    // Performs at most one full non-empty-stripe sweep per (heap, frameKey), plus incremental
-    // drains of direct-visible buffer SRVs newly materialized within the same frame.
-    UINT CollectDirectBufferSrvViewsForFrame(
+    // Collects the live direct buffer candidates without publishing readiness for
+    // any recording. Each recorder must register its own deferred UMA dependencies.
+    HRESULT CollectDirectBufferSrvViews(
         ID3D12DescriptorHeap* visibleHeap,
-        UINT64 frameKey,
         std::vector<DirectBufferSrvEntry>& outEntries) const noexcept;
 
     struct MirroredHeapSubmissionSyncOptions {
@@ -3659,10 +3668,6 @@ private:
         std::atomic<UINT64> bindingPlanPublishes{0ull};
         std::atomic<UINT64> accessSummaryBuilt{0ull};
         std::atomic<UINT64> accessSummaryReused{0ull};
-        std::atomic<UINT64> bindlessSweepOverflow{0ull};
-        std::atomic<UINT64> bindlessSweepFrame{0ull};
-        std::atomic<UINT64> bindlessSweepZero{0ull};
-        std::atomic<UINT64> bindlessIncDrains{0ull};
         std::atomic<UINT64> uavShadowRetainFailures{0ull};
         std::atomic<UINT64> profUdSetupTicks{0ull};
         std::atomic<UINT64> profUdSyncTicks{0ull};

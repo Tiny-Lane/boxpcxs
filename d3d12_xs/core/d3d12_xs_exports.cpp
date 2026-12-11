@@ -1435,9 +1435,6 @@ HRESULT CreateXboxDevice(
                         if (!resource) {
                             return false;
                         }
-                        if (pc_compat::GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(resource)) {
-                            return false;
-                        }
                         auto* reg = static_cast<pc_compat::ScarlettResourceAddressRegistry*>(ctx);
                         if (reg) {
                             pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};

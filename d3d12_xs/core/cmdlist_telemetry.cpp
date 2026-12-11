@@ -1179,15 +1179,13 @@ private:
                         "[pc_compat][cpu_mirror_telemetry] tableSyncs=%llu cbv=%llu srv=%llu uav=%llu "
                         "lazy=%llu null=%llu bindlessPages=%llu bindlessSlots=%llu ww=%llu "
                         "resOom=%llu resInv=%llu resDir=%llu resDyn=%llu poolDrain=%llu "
-                        "bSweep(ovf=%llu frm=%llu z=%llu inc=%llu) "
                         "srvReuse(cand=%llu hit=%llu pCand=%llu pHit=%llu) "
                         "journal(mutGenReuse=%llu shardInvReuse=%llu fastNotBuf=%llu untouchedSkip=%llu bgTex=%llu tblAnom=%llu tblRebuild=%llu)\n",
                         ull(ms.tableSyncs), ull(ms.cbvMirrored), ull(ms.srvMirrored), ull(ms.uavMirrored),
                         ull(ms.lazyMirrored), ull(ms.nullSlots), ull(ms.bindlessPages), ull(ms.bindlessSlots),
                         ull(ms.writeWatchActive), ull(ms.resolveOom), ull(ms.resolveInv),
                         ull(ms.resolveDirectInPlace), ull(ms.resolveDynLease), ull(ms.poolPressureDrains),
-                        ull(ms.bindlessSweepOverflow), ull(ms.bindlessSweepFrame), ull(ms.bindlessSweepZero),
-                        ull(ms.bindlessIncDrains), ull(ms.srvTableReuseCandidates), ull(ms.srvTableReuseHits),
+                        ull(ms.srvTableReuseCandidates), ull(ms.srvTableReuseHits),
                         ull(ms.pendingSrvTableCandidates), ull(ms.pendingSrvTableReuseHits),
                         ull(ms.tableMutGenReuseHits), ull(ms.shardInvReuseHits),
                         ull(ms.fastNotBufferSkips), ull(ms.touchedHeapSyncSkips),

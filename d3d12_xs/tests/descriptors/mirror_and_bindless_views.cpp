@@ -3616,15 +3616,17 @@ int RunDirectBindlessTypedSrvRefresh()
         return SUCCEEDED(bridge.CreateShaderResourceView(buffer.Get(), &srv, handle(slot), true));
     };
     std::vector<Bridge::DirectBufferSrvEntry> views;
-    constexpr UINT64 frame = 1ull;
-    if (bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame, views) != 0u ||
+    const auto collect = [&](size_t expected) {
+        return bridge.CollectDirectBufferSrvViews(visibleHeap, views) == S_OK && views.size() == expected;
+    };
+    if (!collect(0u) ||
         !write(narrowSlot, DXGI_FORMAT_R16_UINT, 0ull) ||
         !write(wideSlot, DXGI_FORMAT_R32_UINT, 0ull) ||
         !write(duplicateSlot, DXGI_FORMAT_R16_UINT, 0ull) ||
-        bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame, views) != 2u ||
+        !collect(2u) ||
         !std::any_of(views.begin(), views.end(), [](const auto& v) { return v.srv.Format == DXGI_FORMAT_R16_UINT; }) ||
         !std::any_of(views.begin(), views.end(), [](const auto& v) { return v.srv.Format == DXGI_FORMAT_R32_UINT; })) {
-        std::puts("FAIL: typed bindless refresh did not deduplicate only exact same-frame views");
+        std::puts("FAIL: typed bindless collection did not deduplicate only exact views");
         return 1;
     }
     bridge.Invalidate(type, handle(duplicateSlot).ptr, 1u);
@@ -3632,24 +3634,23 @@ int RunDirectBindlessTypedSrvRefresh()
     // Slot 1 and slot 513 share a stripe. Retiring one must leave the stripe
     // active. Slot 65 is in a different mask word and must survive its removal.
     bridge.Invalidate(type, handle(narrowSlot).ptr, 1u);
-    if (!write(otherStripeSlot, DXGI_FORMAT_R32_UINT, 8ull) ||
-        bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame + 1ull, views) != 2u) {
-        std::puts("FAIL: a live bindless buffer stripe disappeared during a frame refresh");
+    if (!write(otherStripeSlot, DXGI_FORMAT_R32_UINT, 8ull) || !collect(2u)) {
+        std::puts("FAIL: a live bindless buffer stripe disappeared during collection");
         return 1;
     }
     bridge.Invalidate(type, handle(wideSlot).ptr, 1u);
-    if (bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame + 2ull, views) != 1u ||
-        views.front().slot != otherStripeSlot) {
+    if (!collect(1u) || views.front().slot != otherStripeSlot) {
         std::puts("FAIL: retiring the final buffer in one stripe affected a different stripe");
         return 1;
     }
 
     auto& gpuWrites = GpuWrittenResourceTracker::Instance();
     gpuWrites.MarkWritten(buffer.Get());
-    const UINT gpuOwnedViews = bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame + 3ull, views);
+    // A view authored while the resource is GPU owned remains in the structural
+    // access set, so later ownership reclaim can expose its CPU bytes.
+    const bool skippedGpuOwned = write(narrowSlot, DXGI_FORMAT_R16_UINT, 0ull) && collect(0u);
     gpuWrites.ForgetResource(buffer.Get());
-    if (gpuOwnedViews != 0u ||
-        bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame + 4ull, views) != 1u) {
+    if (!skippedGpuOwned || !collect(2u)) {
         std::puts("FAIL: typed bindless refresh ignored the current GPU ownership");
         return 1;
     }

@@ -1,5 +1,6 @@
 #include "uma_coherency_common.h"
 #include "../fixtures/buffer_readback_fixture.h"
+#include "../fixtures/guard_clock_fixture.h"
 
 // Behavioral coverage: projected UMA buffer refresh, projected buffer copies,
 // projected compute readbacks (standard XMem, leased, retired page, protected
@@ -401,7 +402,23 @@ int RunProjectedUmaRefresh()
     b[0] = 0xB26B0003u;
     refresh.listIdentity = 26024u;
     refresh.listGeneration = 4u;
-    if (!verifyBindless(frame, a[0], b[0], "full bindless sweep retains distinct projected tokens") || !reset()) return 1;
+    {
+        ComPtr<ID3D12CommandAllocator> abandonedAllocator;
+        ComPtr<ID3D12GraphicsCommandList> abandonedList;
+        if (FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&abandonedAllocator))) ||
+            FAILED(device->CreateCommandList(0u, qd.Type, abandonedAllocator.Get(), nullptr,
+                IID_PPV_ARGS(&abandonedList)))) return 2;
+        const auto forget = test_fixtures::MakeScopeExit([&] { ForgetUmaListRefs(abandonedList.Get()); });
+        UmaBufferRefreshContext abandoned = refresh;
+        abandoned.cmdList = abandonedList.Get();
+        abandoned.listKey = abandonedList.Get();
+        abandoned.listIdentity = 26027u;
+        (void)RefreshBindlessHeapUmaBuffers(abandoned, &bridge, heap->NativeVisibleHeap(), frame);
+        if (FAILED(abandonedList->Close())) return 2;
+        // Only B submits. A's same-frame scan cannot publish B's pending upload.
+        if (!verifyBindless(frame, a[0], b[0], "bindless consumer submits ahead of first recorder") ||
+            !reset()) return 1;
+    }
 
     // Replace nothing but the registration token, keeping the same view
     // address, native resource, and native descriptor within the same frame.
@@ -409,12 +426,12 @@ int RunProjectedUmaRefresh()
     if (!check(publishDecoded(1u, titleA, nativeA, aliasA.Token()) &&
                bridge.BindlessDirectBufferEpoch(heap->NativeVisibleHeap()) != epoch,
                "same-native projected token change marks the direct slot dirty")) return 1;
-    const UINT32 lastB = b[0];
     a[0] = 0xA26A0005u;
     b[0] = 0xB26B0004u;
+    const UINT32 lastB = b[0];
     refresh.listIdentity = 26025u;
     refresh.listGeneration = 5u;
-    if (!verifyBindless(frame, a[0], lastB, "same-frame incremental bindless upload uses the new token") || !reset()) return 1;
+    if (!verifyBindless(frame, a[0], lastB, "same-frame bindless upload uses current ranges and token") || !reset()) return 1;
 
     // A descriptor can remain unchanged while the title edits its source bytes.
     // The new-frame sweep must still check such buffers for UMA refresh work.

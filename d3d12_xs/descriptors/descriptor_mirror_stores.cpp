@@ -1978,16 +1978,11 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     if (oldIsDirectBufSrv != newIsDirectBufSrv) {
         heap.UpdateDirectBufferSrvStripeLocked(index, stripe, newIsDirectBufSrv);
     }
-    if (newIsDirectBufSrv) {
-        const bool sameDirectBufSrv =
-            oldIsDirectBufSrv && oldRes == newRes && oldView && entry->second &&
-            oldView->projection == entry->second->projection &&
-            std::memcmp(&oldView->srv, &entry->second->srv, sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC)) == 0;
-        if (!sameDirectBufSrv && !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(newRes)) {
-            // Deduplicate by slot until collection. Only the collector can
-            // compare live source, view format, byte range and projection.
-            heap.EnqueueDirectBufferRefreshSlot(index);
-        }
+    if (oldIsDirectBufSrv && newIsDirectBufSrv &&
+        (oldRes != newRes || oldView->projection != committedView->projection ||
+         oldView->viewAddressSourceOffset != committedView->viewAddressSourceOffset ||
+         std::memcmp(&oldView->srv, &committedView->srv, sizeof(committedView->srv)) != 0)) {
+        heap.BumpBindlessDirectBufferEpoch(index);
     }
     return oldView;
 }
@@ -2058,7 +2053,8 @@ auto ScarlettDescriptorBridge::ResetNativeViewLocked(Heap& heap, UINT index) con
 
 bool ScarlettDescriptorBridge::IsBindlessUmaBufferCandidate(ID3D12Resource* res) const noexcept
 {
-    if (!res || GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(res)) return false;
+    // GPU ownership can change while the descriptor stays bound.
+    if (!res) return false;
     if (bindlessBufFilterFn_.load(std::memory_order_acquire) != nullptr) {
         BindlessBufferUmaFilterFn fn = nullptr;
         void* ctx = nullptr;
@@ -3243,8 +3239,6 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
     COPY_STAT(bindingPlanHits); COPY_STAT(bindingPlanCbvPatchHits);
     COPY_STAT(bindingPlanMisses); COPY_STAT(bindingPlanPublishes);
     COPY_STAT(accessSummaryBuilt); COPY_STAT(accessSummaryReused);
-    COPY_STAT(bindlessSweepOverflow);
-    COPY_STAT(bindlessSweepFrame); COPY_STAT(bindlessSweepZero); COPY_STAT(bindlessIncDrains);
     COPY_STAT(uavShadowRetainFailures);
     out.poolPressureDrains = DynamicTablePool::s_pressureDrainCount.load(std::memory_order_relaxed);
     COPY_STAT(profUdSetupTicks); COPY_STAT(profUdSyncTicks); COPY_STAT(profUdSyncDirTicks);
@@ -3498,51 +3492,18 @@ uint64_t ScarlettDescriptorBridge::BindlessDirectBufferEpoch(
     return val;
 }
 
-UINT ScarlettDescriptorBridge::CollectDirectBufferSrvViewsForFrame(
-    ID3D12DescriptorHeap* visibleHeap, UINT64 frameKey,
+HRESULT ScarlettDescriptorBridge::CollectDirectBufferSrvViews(
+    ID3D12DescriptorHeap* visibleHeap,
     std::vector<DirectBufferSrvEntry>& outEntries) const noexcept
 try
 {
     outEntries.clear();
-    if (!visibleHeap) return 0u;
-    const uint64_t heapGeneration = descriptor_bridge_detail::HeapGeneration();
-    struct CleanObservation {
-        const ScarlettDescriptorBridge* bridge = nullptr;
-        ID3D12DescriptorHeap* heap = nullptr;
-        uint64_t frame = 0ull;
-        uint64_t epoch = 0ull;
-        uint64_t generation = 0ull;
-        std::shared_ptr<const Heap::VisibleWorkEpochs> epochs;
-    };
-    static thread_local std::array<CleanObservation, 4u> observations{};
-    auto& clean = observations[(reinterpret_cast<uintptr_t>(visibleHeap) >> 4u) & 3u];
-    if (frameKey && clean.bridge == this && clean.heap == visibleHeap &&
-        clean.frame == frameKey && clean.generation == heapGeneration &&
-        clean.epochs->bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == clean.epoch &&
-        descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
-        return 0u;
-    }
+    if (!visibleHeap) return S_FALSE;
     BridgeSharedLockGuard lock(*this);
     const Heap* matchedHeap = FindVisibleViewHeap(
         heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)], visibleHeap);
-    if (!matchedHeap || !matchedHeap->visibleWorkEpochs_) return 0u;
+    if (!matchedHeap) return S_FALSE;
     const UINT directSlots = matchedHeap->DirectVisibleCount();
-    const auto& epochs = matchedHeap->visibleWorkEpochs_;
-    const uint64_t startBindlessEpoch = epochs->bindlessDirectBufferEpoch_.load(std::memory_order_acquire);
-    const auto rememberClean = [&]() noexcept {
-        if (frameKey && matchedHeap->dirtyDirectBufferCount_.load(std::memory_order_acquire) == 0u &&
-            !matchedHeap->dirtyDirectBufferOverflow_.load(std::memory_order_acquire) &&
-            epochs->bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch &&
-            descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
-            clean = {this, visibleHeap, frameKey, startBindlessEpoch, heapGeneration, epochs};
-        }
-    };
-    if (frameKey && matchedHeap->lastBindlessBufferRefreshFrame_.load(std::memory_order_acquire) == frameKey &&
-        matchedHeap->dirtyDirectBufferCount_.load(std::memory_order_acquire) == 0u &&
-        !matchedHeap->dirtyDirectBufferOverflow_.load(std::memory_order_acquire)) {
-        rememberClean();
-        return 0u;
-    }
     // Exact identity is required: a hash collision must not hide a distinct buffer interval.
     constexpr size_t kDedupSize = 16384u;
     struct DedupSlot {
@@ -3565,15 +3526,7 @@ try
                                      const D3D12_SHADER_RESOURCE_VIEW_DESC& srv,
                                      BufferProjectionRange projection) {
         if (gpuWrites.IsWholeResourceWritten(resource.Get())) return false;
-        try {
-            outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv, projection});
-        } catch (...) {
-            // Collection can already have drained the dirty queue. Retry from
-            // the live mirror and invalidate earlier clean observations.
-            matchedHeap->dirtyDirectBufferOverflow_.store(true, std::memory_order_release);
-            epochs->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
-            throw;
-        }
+        outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv, projection});
         return true;
     };
     const auto appendUnique = [&](UINT slot, const ComPtr<ID3D12Resource>& resource,
@@ -3632,113 +3585,44 @@ try
             : BufferProjectionRange{};
         appendUnique(slot, shadow.sourceNativeResource, BuildRawSrvDescFromUavShadow(shadow), projection);
     };
-    bool runFullSweep = false;
-    if (matchedHeap->dirtyDirectBufferOverflow_.exchange(false, std::memory_order_acq_rel)) {
-        runFullSweep = true;
-        cpuMirrorStats_.bindlessSweepOverflow.fetch_add(1ull, std::memory_order_relaxed);
-        if (frameKey != 0ull) matchedHeap->lastBindlessBufferRefreshFrame_.store(frameKey, std::memory_order_release);
-    } else if (frameKey == 0ull) {
-        runFullSweep = true;
-        cpuMirrorStats_.bindlessSweepZero.fetch_add(1ull, std::memory_order_relaxed);
-    } else {
-        const uint64_t prevFrame = matchedHeap->lastBindlessBufferRefreshFrame_.load(std::memory_order_acquire);
-        if (prevFrame != frameKey &&
-            matchedHeap->lastBindlessBufferRefreshFrame_.exchange(frameKey, std::memory_order_acq_rel) != frameKey) {
-            runFullSweep = true;
-            cpuMirrorStats_.bindlessSweepFrame.fetch_add(1ull, std::memory_order_relaxed);
-        }
-    }
-    if (runFullSweep) {
-        {
-            std::lock_guard<std::mutex> dirtyLock(matchedHeap->dirtyDirectBufferMutex_);
-            matchedHeap->ClearQueuedDirectBufferSlots();
-            matchedHeap->dirtyDirectBufferSlots_.clear();
-        }
-        // CPU bytes can change with the same descriptor and topology. Keep
-        // the frame refresh and visit only stripes with live candidates.
-        // Writes after the queue clear above remain queued if a stripe snapshot misses them.
-        for (UINT word = 0u; word < kNativeViewStripeCount / 64u; ++word) {
-            uint64_t stripes = matchedHeap->directBufferSrvStripes_[word].load(std::memory_order_acquire);
-            while (stripes != 0ull) {
-                const UINT stripeIndex = word * 64u + static_cast<UINT>(std::countr_zero(stripes));
-                stripes &= stripes - 1ull;
-                auto& stripe = matchedHeap->viewStripes_[stripeIndex];
-                std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
-                for (const auto& kv : stripe.views) {
-                    if (kv.first >= directSlots || !kv.second) continue;
-                    appendView(kv.first, *kv.second);
+    // The mirror owns the descriptor records. The index contains only slot
+    // identities and updates on publication or removal, independently of frames.
+    for (UINT word = 0u; word < kNativeViewStripeCount / 64u; ++word) {
+        uint64_t stripes = matchedHeap->directBufferSrvStripes_[word].load(std::memory_order_acquire);
+        while (stripes != 0ull) {
+            const UINT stripeIndex = word * 64u + static_cast<UINT>(std::countr_zero(stripes));
+            stripes &= stripes - 1ull;
+            auto& stripe = matchedHeap->viewStripes_[stripeIndex];
+            std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
+            if (stripe.bufferSrvSlots.size() == stripe.bufferSrvCount) {
+                for (const UINT slot : stripe.bufferSrvSlots) {
+                    const auto it = stripe.views.find(slot);
+                    if (it != stripe.views.end() && it->second) appendView(slot, *it->second);
+                }
+            } else {
+                // A failed index allocation does not hide a live descriptor.
+                for (const auto& [slot, view] : stripe.views) {
+                    if (slot < directSlots && view) appendView(slot, *view);
                 }
             }
         }
-        if (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
-            std::shared_lock heapLock(matchedHeap->heapMutex_);
-            const auto collectShadowMap = [&](const std::unordered_map<UINT, UavShadowEntry>& shadowMap) {
-                for (const auto& kv : shadowMap) {
-                    if (kv.first >= directSlots) continue;
-                    appendShadow(kv.first, kv.second);
-                }
-            };
-            collectShadowMap(matchedHeap->uavShadowSlots_);
-            collectShadowMap(matchedHeap->rawTwinShadowSlots_);
-        }
-        rememberClean();
-        return static_cast<UINT>(outEntries.size());
     }
-    if (matchedHeap->dirtyDirectBufferCount_.load(std::memory_order_acquire) == 0u) {
-        rememberClean();
-        return 0u;
-    }
-    thread_local std::vector<UINT> dirtySlots;
-    dirtySlots.clear();
-    {
-        std::lock_guard<std::mutex> dirtyLock(matchedHeap->dirtyDirectBufferMutex_);
-        matchedHeap->ClearQueuedDirectBufferSlots();
-        dirtySlots.swap(matchedHeap->dirtyDirectBufferSlots_);
-    }
-    if (dirtySlots.empty()) return 0u;
-    cpuMirrorStats_.bindlessIncDrains.fetch_add(1ull, std::memory_order_relaxed);
-    const bool hasAnyShadow = matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u;
-    size_t dirtyShadowCount = 0u;
-    for (UINT slot : dirtySlots) {
-        // The dirty queue admits only direct visible slots. Keep the shadow
-        // subset in its consumed prefix instead of walking the queue twice.
-        if (hasAnyShadow && matchedHeap->HasMetaBit(slot)) {
-            dirtySlots[dirtyShadowCount++] = slot;
-        }
-        const UINT stripeIndex = slot & (kNativeViewStripeCount - 1u);
-        const uint64_t stripeBit = uint64_t{1} << (stripeIndex % 64u);
-        if ((matchedHeap->directBufferSrvStripes_[stripeIndex / 64u].load(std::memory_order_acquire) & stripeBit) == 0ull) {
-            continue;
-        }
-        auto& stripe = matchedHeap->viewStripes_[stripeIndex];
-        std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
-        const auto it = stripe.views.find(slot);
-        if (it != stripe.views.end() && it->second) {
-            appendView(slot, *it->second);
-        }
-    }
-    if (dirtyShadowCount != 0u) {
+    if (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
         std::shared_lock heapLock(matchedHeap->heapMutex_);
-        const bool hasRawTwins = !matchedHeap->rawTwinShadowSlots_.empty();
-        const auto collectShadowSlot = [&](const std::unordered_map<UINT, UavShadowEntry>& shadowMap, UINT slot) {
-            const auto found = shadowMap.find(slot);
-            if (found != shadowMap.end()) appendShadow(slot, found->second);
-        };
-        for (size_t i = 0u; i < dirtyShadowCount; ++i) {
-            const UINT slot = dirtySlots[i];
-            collectShadowSlot(matchedHeap->uavShadowSlots_, slot);
-            if (hasRawTwins) {
-                collectShadowSlot(matchedHeap->rawTwinShadowSlots_, slot);
+        const auto collectShadowMap = [&](const auto& shadowMap) {
+            for (const auto& [slot, shadow] : shadowMap) {
+                if (slot < directSlots) appendShadow(slot, shadow);
             }
-        }
+        };
+        collectShadowMap(matchedHeap->uavShadowSlots_);
+        collectShadowMap(matchedHeap->rawTwinShadowSlots_);
     }
-    rememberClean();
-    return static_cast<UINT>(outEntries.size());
+    return S_OK;
 }
 catch (...)
 {
     outEntries.clear();
-    return 0u;
+    return E_OUTOFMEMORY;
 }
 
 UINT ScarlettDescriptorBridge::DrainHeapDirectWorkLocked(

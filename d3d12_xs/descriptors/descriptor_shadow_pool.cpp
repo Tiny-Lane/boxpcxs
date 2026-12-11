@@ -1401,39 +1401,6 @@ void ScarlettDescriptorBridge::Heap::FinalizeLastSyncedTokenNonZeroRange(UINT st
     }
 }
 
-void ScarlettDescriptorBridge::Heap::EnqueueDirectBufferRefreshSlot(UINT slot) const noexcept
-{
-    if (!visible_ || type_ != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-        slot >= DirectVisibleCount() || dirtyDirectBufferOverflow_.load(std::memory_order_relaxed)) return;
-    auto bumpEpoch = [&]() noexcept {
-        if (visibleWorkEpochs_) visibleWorkEpochs_->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
-    };
-    try {
-        std::lock_guard<std::mutex> lock(dirtyDirectBufferMutex_);
-        if (dirtyDirectBufferOverflow_.load(std::memory_order_relaxed)) return;
-        if (dirtyDirectBufferBits_.empty()) {
-            dirtyDirectBufferBits_.resize((static_cast<size_t>(DirectVisibleCount()) + 63u) / 64u, 0ull);
-        }
-        uint64_t& word = dirtyDirectBufferBits_[slot / 64u];
-        const uint64_t bit = uint64_t{1} << (slot % 64u);
-        if ((word & bit) != 0ull) return;
-        if (dirtyDirectBufferSlots_.size() >= 4096u) {
-            ClearQueuedDirectBufferSlots();
-            dirtyDirectBufferSlots_.clear();
-            dirtyDirectBufferOverflow_.store(true, std::memory_order_release);
-            bumpEpoch();
-            return;
-        }
-        dirtyDirectBufferSlots_.push_back(slot);
-        word |= bit;
-        dirtyDirectBufferCount_.store(static_cast<uint32_t>(dirtyDirectBufferSlots_.size()), std::memory_order_release);
-        bumpEpoch();
-    } catch (const std::bad_alloc&) {
-        dirtyDirectBufferOverflow_.store(true, std::memory_order_release);
-        bumpEpoch();
-    }
-}
-
 // --- Shadow, UAV sync, bridge destruction, and layout helpers ---
 
 UINT ScarlettDescriptorBridge::EncodeBufferStride(DXGI_FORMAT format, UINT structuredStride, bool raw) noexcept
@@ -3425,6 +3392,9 @@ void ScarlettDescriptorBridge::CopyHeapMetadata(const Span& dest, const Span& so
                     if (!srcHadPrimary && dBit && !dest.heap->uavShadowSlots_.empty()) {
                         if (const auto dit = dest.heap->uavShadowSlots_.find(dstIdx); dit != dest.heap->uavShadowSlots_.end()) {
                             dest.heap->RetireUavShadowLocked(std::move(dit->second.shadowResource));
+                            if (dest.heap->IsBindlessReadOnlyShadow(dit->second)) {
+                                dest.heap->BumpBindlessDirectBufferEpoch(dstIdx);
+                            }
                             dest.heap->uavShadowSlots_.erase(dit);
                             uavModified = true;
                         }

@@ -1285,6 +1285,38 @@ UINT RefreshBindlessHeapUmaBuffers(
         return 0u;
     }
     auto& tls = *tlsPtr;
+    UmaBufferRefreshContext localCtx = ctx;
+    if (localCtx.frameKey == 0ull) localCtx.frameKey = frameKey;
+    if (localCtx.listKey == nullptr) localCtx.listKey = ctx.cmdList;
+    const bool registersDeferredRanges =
+        localCtx.deferSyncToSubmit && !localCtx.forceRescan && localCtx.listIdentity != 0ull;
+    const UINT64 generation = localCtx.listRecordingGeneration != 0ull
+        ? localCtx.listRecordingGeneration : localCtx.listGeneration;
+    const auto snapshot = [&]() noexcept {
+        return ThreadLocalScratch::CmdListBindingCache::BindlessAccessStamp{
+            visibleHeap, pc_compat::descriptor_bridge_detail::HeapGeneration(),
+            descriptors->BindlessDirectBufferEpoch(visibleHeap),
+            ctx.resourceRegistry->RegistryId(), ctx.resourceRegistry->BufferMutationEpoch(),
+            pc_compat::GpuWrittenResourceTracker::Instance().CpuReclaimEpoch()};
+    };
+    ThreadLocalScratch::CmdListBindingCache::ListSlot* listSlot = nullptr;
+    ThreadLocalScratch::CmdListBindingCache::BindlessAccessStamp observed{};
+    UINT64 resetEpoch = 0ull;
+    UINT64 forgetEpoch = 0ull;
+    if (registersDeferredRanges) {
+        observed = snapshot();
+        resetEpoch = g_resetEpoch.load(std::memory_order_acquire);
+        forgetEpoch = g_listForgetEpoch.load(std::memory_order_acquire);
+        listSlot = &tls.listBindingCache.AcquireListSlot(
+            localCtx.device, localCtx.listKey, localCtx.listIdentity, generation, resetEpoch, forgetEpoch);
+        if (observed.heapEpoch != 0ull && (observed.registryEpoch & 1ull) == 0ull &&
+            listSlot->bindlessAccess == observed) {
+            // The recorded bucket will sample CPU bytes again at submission.
+            // A different list does not own these references even in the same frame.
+            return 0u;
+        }
+        listSlot->bindlessAccess = {};
+    }
     struct BindlessScratchGuard {
         ThreadLocalScratch& s;
         ~BindlessScratchGuard() noexcept
@@ -1296,16 +1328,19 @@ UINT RefreshBindlessHeapUmaBuffers(
 
     tls.bindlessEntries.clear();
     tls.tableSpans.clear();
-    const UINT collected = descriptors->CollectDirectBufferSrvViewsForFrame(
-        visibleHeap, frameKey, tls.bindlessEntries);
-    if (collected == 0u) {
+    const HRESULT collectHr = descriptors->CollectDirectBufferSrvViews(visibleHeap, tls.bindlessEntries);
+    if (collectHr != S_OK) {
+        if (FAILED(collectHr)) g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
         return 0u;
     }
-    g_stats.bindlessHeapScans.fetch_add(1ull, std::memory_order_relaxed);
-    g_stats.bindlessBufferSrvsSeen.fetch_add(static_cast<UINT64>(collected), std::memory_order_relaxed);
+    if (!tls.bindlessEntries.empty()) {
+        g_stats.bindlessHeapScans.fetch_add(1ull, std::memory_order_relaxed);
+        g_stats.bindlessBufferSrvsSeen.fetch_add(tls.bindlessEntries.size(), std::memory_order_relaxed);
+    }
 
     const uint32_t mapGen = tls.NextFastResMapGen();
     bool needsSpanSort = false;
+    bool allRecorded = true;
     try {
         ID3D12Resource* prevRes = nullptr;
         UINT64 prevFirstElem = 0ull;
@@ -1323,6 +1358,8 @@ UINT RefreshBindlessHeapUmaBuffers(
                 if (ResolveProjectedSrvSpan(*ctx.resourceRegistry, res, entry.projection, projected)) {
                     tls.tableSpans.push_back(projected);
                     needsSpanSort = true;
+                } else {
+                    allRecorded = false;
                 }
                 continue;
             }
@@ -1410,13 +1447,6 @@ UINT RefreshBindlessHeapUmaBuffers(
     }
 
     const size_t mergedSpanCount = CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
-    UmaBufferRefreshContext localCtx = ctx;
-    if (localCtx.frameKey == 0ull && frameKey != 0ull) {
-        localCtx.frameKey = frameKey;
-    }
-    if (localCtx.listKey == nullptr) {
-        localCtx.listKey = ctx.cmdList;
-    }
     UINT syncedCount = 0u;
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const auto& merged = tls.tableSpans[idx];
@@ -1428,6 +1458,14 @@ UINT RefreshBindlessHeapUmaBuffers(
         if (r.DidSync()) {
             ++syncedCount;
         }
+        if (r.status != UmaBufferRefreshStatus::UpToDate) allRecorded = false;
+    }
+    if (listSlot && allRecorded && observed.heapEpoch != 0ull && (observed.registryEpoch & 1ull) == 0ull &&
+        observed == snapshot() && listSlot->listKey == localCtx.listKey &&
+        listSlot->listIdentity == localCtx.listIdentity && listSlot->bucketGen == generation &&
+        listSlot->resetEpoch == resetEpoch && resetEpoch == g_resetEpoch.load(std::memory_order_acquire) &&
+        listSlot->forgetEpoch == forgetEpoch && forgetEpoch == g_listForgetEpoch.load(std::memory_order_acquire)) {
+        listSlot->bindlessAccess = observed;
     }
     return syncedCount;
 }

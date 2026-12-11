@@ -67,7 +67,6 @@ void ScarlettDescriptorBridge::UpdateSlotShadowLocked(
             }
         }
         if (enqueueBufRefresh) {
-            heap.EnqueueDirectBufferRefreshSlot(slot);
             d3d12_internal::translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
         }
     } else if (heap.HasMetaBit(slot) &&
@@ -97,7 +96,6 @@ void ScarlettDescriptorBridge::AttachRawTwinShadowLocked(
             }
         }
         if (enqueueBufRefresh) {
-            heap.EnqueueDirectBufferRefreshSlot(slot);
             d3d12_internal::translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
         }
     } else if (heap.HasMetaBit(slot) &&
