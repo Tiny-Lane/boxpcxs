@@ -2248,6 +2248,10 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     const IUnknown* ptr = nullptr;
                     uint32_t gen = 0u;
                 };
+                struct LeaseScanEntry {
+                    pc_compat::ScarlettDescriptorBridge::DynamicTableLease* table = nullptr;
+                    pc_compat::ScarlettDescriptorBridge::DynamicTableLease::UnresolvedUavPublication unresolved{};
+                };
                 std::vector<ID3D12CommandList*> native;
                 std::vector<uint8_t> decayAfter;
                 std::vector<ScarlettCommandList*> guardedLists;
@@ -2280,6 +2284,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 std::vector<ID3D12Resource*> mappedTexWrites;
                 std::vector<const ID3D12Resource*> consumerWaitResources;
                 std::vector<IUnknown*> leaseResourcesScratch;
+                std::vector<LeaseScanEntry> leaseScan;
                 void BeginKeepAliveDedup()
                 {
                     keepAliveDedupActive = false;
@@ -2485,6 +2490,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     resetVec(mappedTexWrites, 64u);
                     resetVec(consumerWaitResources, 4096u);
                     resetVec(leaseResourcesScratch, 4096u);
+                    resetVec(leaseScan, 256u);
                 }
             };
             static thread_local ExecScratch tlExecScratch;
@@ -2717,11 +2723,8 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 // the vector), so leases within one list are already unique
                 // by object identity and no per-list hash set is needed here.
                 // Cross-list dedup remains PushUniqueTransientLease's job.
-                struct LeaseScanEntry {
-                    pc_compat::ScarlettDescriptorBridge::DynamicTableLease* table = nullptr;
-                    pc_compat::ScarlettDescriptorBridge::DynamicTableLease::UnresolvedUavPublication unresolved{};
-                };
-                std::vector<LeaseScanEntry> leaseScan;
+                auto& leaseScan = tlExecScratch.leaseScan;
+                leaseScan.clear();
                 bool hasRetiredUmaBacking = false;
                 if (list->dynamicTableLeasesGeneration == recGen) {
                     for (const auto& table : list->dynamicTableLeases) {
@@ -2732,7 +2735,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                             hasRetiredUmaBacking = true;
                             break;
                         }
-                        leaseScan.push_back(LeaseScanEntry{
+                        leaseScan.push_back(ExecScratch::LeaseScanEntry{
                             table.Get(), table->FirstUnresolvedUavPublication()});
                     }
                 }
