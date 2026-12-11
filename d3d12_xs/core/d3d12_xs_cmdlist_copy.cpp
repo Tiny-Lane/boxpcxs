@@ -1114,9 +1114,10 @@ void CopyTextureRegionCommon(
                         const DXGI_FORMAT dstFmt = (dstNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
                             ? dstNativeLoc.PlacedFootprint.Footprint.Format
                             : dstDesc.Format;
+                        const auto srcDesc = srcNative->GetDesc();
                         const DXGI_FORMAT srcFmt = (srcNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
                             ? srcNativeLoc.PlacedFootprint.Footprint.Format
-                            : srcNative->GetDesc().Format;
+                            : srcDesc.Format;
                         const auto computeDstWrittenBox = [&](D3D12_BOX& outBox) noexcept -> const D3D12_BOX* {
                             if (hasBox) {
                                 UINT srcB = 0u, srcDim = 1u, dstB = 0u, dstDim = 1u;
@@ -1142,6 +1143,27 @@ void CopyTextureRegionCommon(
                                     return &outBox;
                                 }
                             }
+                            if (srcNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+                                dstNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+                                const auto srcInfo = pc_compat::native_transfer::detail::ClassifyCopyFormat(srcFmt);
+                                const auto dstInfo = pc_compat::native_transfer::detail::ClassifyCopyFormat(dstFmt);
+                                if (srcInfo.elementBytes && srcInfo.elementBytes == dstInfo.elementBytes &&
+                                    srcInfo.blockDim == 1u && dstInfo.blockDim == 1u &&
+                                    !srcInfo.isDepth && !dstInfo.isDepth && srcDesc.SampleDesc.Count == 1u &&
+                                    ((srcDesc.Flags | dstDesc.Flags) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) {
+                                    UINT w = 1u, h = 1u, d = 1u;
+                                    UINT dstW = 1u, dstH = 1u, dstD = 1u;
+                                    ComputeSubresourceMipExtent(srcDesc, srcNativeLoc.SubresourceIndex, w, h, d);
+                                    ComputeSubresourceMipExtent(dstDesc, dstNativeLoc.SubresourceIndex, dstW, dstH, dstD);
+                                    // Null copies the selected source mip, not the rest of the destination.
+                                    if (dstX <= dstW && dstY <= dstH && dstZ <= dstD &&
+                                        w <= dstW - dstX && h <= dstH - dstY && d <= dstD - dstZ) {
+                                        if (w == dstW && h == dstH && d == dstD) return nullptr;
+                                        outBox = {dstX, dstY, dstZ, dstX + w, dstY + h, dstZ + d};
+                                        return &outBox;
+                                    }
+                                }
+                            }
                             if (dstX == 0u && dstY == 0u && dstZ == 0u) {
                                 return nullptr;
                             }
@@ -1163,7 +1185,7 @@ void CopyTextureRegionCommon(
                                 srcNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
                                 hr = RecordBufferMediatedTextureRegionCopy(
                                     self, side, dstNative, dstDesc, dstNativeLoc.SubresourceIndex,
-                                    dstX, dstY, dstZ, srcNative, srcNative->GetDesc(), srcNativeLoc.SubresourceIndex,
+                                    dstX, dstY, dstZ, srcNative, srcDesc, srcNativeLoc.SubresourceIndex,
                                     hasBox ? &boxSnap : nullptr);
                             }
                             if (SUCCEEDED(hr)) {

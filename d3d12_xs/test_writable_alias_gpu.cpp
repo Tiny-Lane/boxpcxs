@@ -7862,6 +7862,93 @@ bool RunKeptCacheNativePressureOracle(ID3D12Device& device) {
     return true;
 }
 
+bool RunAliasTwinCopySourceMipOracle(ID3D12Device& device)
+{
+    constexpr uint32_t kPrimary = 0x11111111u, kTwin = 0x22222222u, kNew = 0x33333333u;
+    const auto dstDesc = test_fixtures::Texture2DDesc(2u, 2u, DXGI_FORMAT_R32_UINT);
+    auto srcDesc = dstDesc;
+    srcDesc.MipLevels = 2u; // mip 1 is 1x1, unlike the base mip and both aliases.
+    const auto heap = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const auto makeTexture = [&](const auto& desc, ComPtr<ID3D12Resource>& out) {
+        return SUCCEEDED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(out.GetAddressOf())));
+    };
+    ComPtr<ID3D12Resource> primary, twin, source, primaryProxy, twinProxy, readback;
+    test_fixtures::CommandQueueFixture queue;
+    test_fixtures::ScopedVirtualAlloc title;
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    CHECK(registry && SUCCEEDED(queue.Initialize(&device)) &&
+          title.Allocate(kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) &&
+          makeTexture(dstDesc, primary) && makeTexture(dstDesc, twin) && makeTexture(srcDesc, source));
+    CHECK(SUCCEEDED(ScarlettResource::Wrap(primary.Get(), title.Address(), kPage, true,
+              IID_PPV_ARGS(primaryProxy.GetAddressOf()), registry, &dstDesc)) &&
+          SUCCEEDED(ScarlettResource::Wrap(twin.Get(), title.Address(), kPage, true,
+              IID_PPV_ARGS(twinProxy.GetAddressOf()), registry, &dstDesc)));
+    CHECK(test_fixtures::SeedTextureSubresourceU32(queue, source.Get(), 1u, kNew));
+
+    D3D12_TEXTURE_COPY_LOCATION read{nullptr, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    UINT64 readBytes = 0u;
+    device.GetCopyableFootprints(&dstDesc, 0u, 1u, 0u, &read.PlacedFootprint, nullptr, nullptr, &readBytes);
+    CHECK(SUCCEEDED(test_fixtures::CreateCommittedBuffer(
+        &device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readBytes, readback)));
+    read.pResource = readback.Get();
+    const auto verify = [&](ID3D12Resource* texture, UINT x, uint32_t sentinel, const char* label) {
+        CHECK(SUCCEEDED(queue.BeginRecording()));
+        auto barrier = test_fixtures::TransitionBarrier(texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const D3D12_TEXTURE_COPY_LOCATION loc{texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        queue.List()->ResourceBarrier(1u, &barrier);
+        queue.List()->CopyTextureRegion(&read, 0u, 0u, 0u, &loc, nullptr);
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        queue.List()->ResourceBarrier(1u, &barrier);
+        CHECK(SUCCEEDED(queue.SubmitAndWait(10000u)));
+        void* mapped = nullptr;
+        CHECK(SUCCEEDED(readback->Map(0u, nullptr, &mapped)) && mapped);
+        constexpr D3D12_RANGE noWrite{0u, 0u};
+        const auto unmap = test_fixtures::MakeScopeExit([&] { readback->Unmap(0u, &noWrite); });
+        for (UINT y = 0u; y < 2u; ++y) {
+            const auto* row = reinterpret_cast<const uint32_t*>(static_cast<const std::byte*>(mapped) +
+                read.PlacedFootprint.Offset + UINT64(y) * read.PlacedFootprint.Footprint.RowPitch);
+            for (UINT col = 0u; col < 2u; ++col) {
+                const uint32_t want = y == 0u && col == x ? kNew : sentinel;
+                if (row[col] != want) {
+                    std::fprintf(stderr, "%s dstX=%u texel(%u,%u) got=%08X expected=%08X\n", label, x, col, y, row[col], want);
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    const D3D12_BOX full{0u, 0u, 0u, 1u, 1u, 1u};
+    bool twinOk = true;
+    for (const D3D12_BOX* box : {&full, static_cast<const D3D12_BOX*>(nullptr)}) {
+        for (UINT x : {0u, 1u}) {
+            CHECK(test_fixtures::SeedTextureSubresourceU32(queue, primary.Get(), 0u, kPrimary) &&
+                  test_fixtures::SeedTextureSubresourceU32(queue, twin.Get(), 0u, kTwin) &&
+                  SUCCEEDED(queue.BeginRecording()));
+            std::unique_ptr<ScarlettCommandList, ReleaseRecording> list(
+                new ScarlettCommandList(ComPtr<ID3D12GraphicsCommandList>(queue.List()), queue.Allocator(), false, nullptr));
+            list->resourceRegistry = registry;
+            const CommandListTextureStates::StateRequest states[]{
+                {primary.Get(), 0u, D3D12_RESOURCE_STATE_COPY_DEST},
+                {twin.Get(), 0u, D3D12_RESOURCE_STATE_COPY_DEST},
+                {source.Get(), 1u, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+            CHECK(SUCCEEDED(list->textureStates.EnsureBatch(*queue.List(), device, states)));
+            D3D12_TEXTURE_COPY_LOCATION src{source.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            src.SubresourceIndex = 1u;
+            const D3D12_TEXTURE_COPY_LOCATION dst{primaryProxy.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            ScarlettCommandList::CopyTextureRegionX(list.get(), &dst, x, 0u, 0u, &src, box);
+            list->textureStates.Restore(*queue.List());
+            CHECK(SUCCEEDED(list->recordingStatus) && SUCCEEDED(queue.SubmitAndWait(10000u)));
+            CHECK(verify(primary.Get(), x, kPrimary, "primary"));
+            const bool ok = verify(twin.Get(), x, kTwin, box ? "explicit box twin" : "null box twin");
+            if (box) CHECK(ok);
+            twinOk &= ok;
+        }
+    }
+    return twinOk;
+}
+
 bool RunTextureViewPfnRemapOracle(ID3D12Device& device, const char* xmemPath)
 {
     PhysicalFixture physical;
@@ -9448,6 +9535,9 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("linear-only-3d-uav-readback",
         "MappedTextureReadbackHub linear-only 3D UAV enrollment & bindless re-copy",
         [](ID3D12Device& dev) { return RunLinearOnly3dUavReadbackOracle(dev); }, "tiled-tex1d-visual,gpu-readback"));
+    cases.push_back(makeGpu("alias-twin-copy-source-mip",
+        "A null copy region mirrors only the copied source mip extent onto a placed twin",
+        [](ID3D12Device& dev) { return RunAliasTwinCopySourceMipOracle(dev); }, "texture-alias,gpu-readback"));
     cases.push_back(makeGpu("alias-twin-recording-retirement",
         "Close and abandoned title Release discard HDR twin recording metadata; no GPU submission",
         [](ID3D12Device& dev) { return RunAliasTwinRecordingRetirementOracle(dev); }, "texture-alias,lifetime"));
