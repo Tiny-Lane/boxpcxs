@@ -1403,10 +1403,9 @@ struct TranslatedPipelineLibrary::Impl {
                 }
                 libraryLock.lock();
             }
-            // names cannot change while the shared library lock above is
-            // held continuously; reuse this single lookup for the
-            // read-only-shard retry decision below.
-            const bool nameKnownOnDisk = names.contains(key);
+            // Failed reopen leaves libraryLock unlocked. Otherwise the shared
+            // lock protects this lookup through the read-only-shard retry.
+            const bool nameKnownOnDisk = !reopenFailed && names.contains(key);
             if (reopenFailed || !library || (!snapshot && !nameKnownOnDisk)) {
                 hr = E_INVALIDARG;
             } else {
