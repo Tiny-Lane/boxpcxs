@@ -844,6 +844,43 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
                     ScarlettInPlaceHeapCpuPagePropertyName(diagnostics.cpuPageProperty),
                     diagnostics.heapIsWriteCombined ? 1 : 0,
                     diagnostics.cpuReadbackSafe ? 1 : 0);
+
+                const auto backing = shm.SubmissionObjects();
+                ComPtr<ID3D12Resource> target;
+                CHECK(backing[1] && SUCCEEDED(backing[1]->QueryInterface(IID_PPV_ARGS(&target))));
+                const auto address = reinterpret_cast<UINT_PTR>(shmPage.ptr);
+                constexpr UINT64 kFirstValue = 0xBA9876543210FEDCull;
+                constexpr UINT64 kFillValue = 0x123456789ABCDE00ull;
+                constexpr UINT64 kPageSlots = kPage / sizeof(UINT64);
+                std::vector<ComPtr<ID3D12Resource>> firstUploads;
+                CHECK(SUCCEEDED(allocator->Reset()) && SUCCEEDED(cmdList->Reset(allocator.Get(), nullptr)));
+                CHECK(SUCCEEDED(shm.RecordWrite64(cmdList.Get(), address, kFirstValue, firstUploads)));
+                test_fixtures::RecordCopyCommonBufferToReadback(
+                    cmdList.Get(), rbBuf.Get(), 0u, target.Get(), 0u, sizeof(UINT64));
+                CHECK(SUCCEEDED(cmdList->Close()) && submitAndWait());
+                UINT64 observed = 0;
+                CHECK(SUCCEEDED(test_fixtures::ReadbackBufferBytes(rbBuf.Get(), 0u, &observed, sizeof(observed))) &&
+                      observed == kFirstValue);
+
+                // Keep the completed first recording replayable while another
+                // recording advances past the end of its original upload page.
+                std::vector<ComPtr<ID3D12Resource>> fillUploads;
+                test_fixtures::CommandQueueFixture fill;
+                CHECK(SUCCEEDED(fill.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT, false)));
+                for (UINT64 i = 0; i < kPageSlots; ++i) {
+                    CHECK(SUCCEEDED(shm.RecordWrite64(
+                        fill.List(), address + sizeof(UINT64), kFillValue + i, fillUploads)));
+                }
+                test_fixtures::RecordCopyCommonBufferToReadback(
+                    fill.List(), rbBuf.Get(), sizeof(UINT64), target.Get(), sizeof(UINT64), sizeof(UINT64));
+                CHECK(SUCCEEDED(fill.SubmitAndWait()));
+                CHECK(SUCCEEDED(test_fixtures::ReadbackBufferBytes(rbBuf.Get(), sizeof(UINT64), &observed, sizeof(observed))) &&
+                      observed == kFillValue + kPageSlots - 1u);
+                CHECK(submitAndWait());
+                CHECK(SUCCEEDED(test_fixtures::ReadbackBufferBytes(rbBuf.Get(), 0u, &observed, sizeof(observed))) &&
+                      observed == kFirstValue);
+                CHECK(firstUploads.size() == 1u && fillUploads.size() == 2u);
+                std::puts("PASS: native QWORD marker retained its source bytes across upload-page advance and replay");
             } else {
                 CHECK(FAILED(diagnostics.hr) &&
                       diagnostics.failureReason != ScarlettInPlaceHeapFailureReason::None);

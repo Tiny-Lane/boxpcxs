@@ -1461,17 +1461,12 @@ class ScarlettGpuSharedMemory {
 public:
     static constexpr SIZE_T kPageBytes = scarlett_inplace_detail::kInPlacePageBytes;
     static constexpr SIZE_T kMaxNativeSharedHeapBytes = 4u * 1024u * 1024u;
-    static constexpr UINT64 kWrite64RingBytes = kPageBytes;
 
     ~ScarlettGpuSharedMemory() noexcept
     {
-        if (write64Ring_ && mappedWrite64Ring_.load(std::memory_order_acquire) != nullptr) {
-            if (!pool_core::IsProcessShuttingDown() && pool_core::IsComExclusivelyOwned(write64Ring_.Get())) {
-                write64Ring_->Unmap(0u, nullptr);
-            }
-        }
-        mappedWrite64Ring_.store(nullptr, std::memory_order_release);
-        pool_core::SafeReleaseComOnTeardown(write64Ring_);
+        // Closed recordings may still own a persistently mapped upload page.
+        // Final resource release also ends its CPU mapping.
+        pool_core::SafeReleaseComOnTeardown(write64Upload_);
         static_cast<void>(inPlaceHeap_.ResetAndRelease());
         if (accountedInPlaceBytes_ != 0ull && !pool_core::IsProcessShuttingDown()) {
             if (auto budget = inPlaceBudgetWeak_.lock()) {
@@ -1623,22 +1618,15 @@ public:
             return hr;
         }
 
-        std::byte* ringMapped = nullptr;
-        hr = EnsureWrite64Ring(ringMapped);
+        ID3D12Resource* source = nullptr;
+        UINT64 sourceOffset = 0;
+        hr = StageWrite64(value, recordingUploads, source, sourceOffset);
         if (FAILED(hr)) {
             return hr;
         }
-        const UINT64 slotOffset =
-            write64RingCursor_.fetch_add(sizeof(UINT64), std::memory_order_relaxed) & (kWrite64RingBytes - 1ull);
-        std::memcpy(ringMapped + slotOffset, &value, sizeof(value));
-        try {
-            recordingUploads.push_back(write64Ring_);
-        } catch (const std::bad_alloc&) {
-            return E_OUTOFMEMORY;
-        }
 
         Transition(list, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyBufferRegion(inPlaceHeap_.Resource(), offset, write64Ring_.Get(), slotOffset, sizeof(value));
+        list->CopyBufferRegion(inPlaceHeap_.Resource(), offset, source, sourceOffset, sizeof(value));
         Transition(list, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         return S_OK;
     }
@@ -1698,17 +1686,33 @@ private:
         list->ResourceBarrier(1, &barrier);
     }
 
-    HRESULT EnsureWrite64Ring(std::byte*& outMapped) const noexcept
+    HRESULT StageWrite64(UINT64 value,
+                         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& recordingUploads,
+                         ID3D12Resource*& outSource, UINT64& outOffset) const
     {
-        outMapped = mappedWrite64Ring_.load(std::memory_order_acquire);
-        if (outMapped != nullptr) {
-            return S_OK;
+        std::lock_guard<std::mutex> lock(write64UploadMutex_);
+        // Retain a different upload page after reaching the end. Even a
+        // completed recording can replay its old source bytes.
+        if (!write64Upload_ || write64UploadOffset_ == kPageBytes) {
+            const HRESULT hr = CreateWrite64Upload();
+            if (FAILED(hr)) return hr;
         }
-        std::lock_guard<std::mutex> lock(write64RingMutex_);
-        outMapped = mappedWrite64Ring_.load(std::memory_order_relaxed);
-        if (outMapped != nullptr) {
-            return S_OK;
+        try {
+            if (recordingUploads.empty() || recordingUploads.back().Get() != write64Upload_.Get()) {
+                recordingUploads.push_back(write64Upload_);
+            }
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
         }
+        outSource = write64Upload_.Get();
+        outOffset = write64UploadOffset_;
+        std::memcpy(mappedWrite64Upload_ + outOffset, &value, sizeof(value));
+        write64UploadOffset_ += sizeof(value);
+        return S_OK;
+    }
+
+    HRESULT CreateWrite64Upload() const noexcept
+    {
         Microsoft::WRL::ComPtr<ID3D12Device> device;
         HRESULT hr = deviceIdentity_.As(&device);
         if (FAILED(hr) || !device) {
@@ -1717,21 +1721,21 @@ private:
         const D3D12_HEAP_PROPERTIES heap{
             D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         const D3D12_RESOURCE_DESC desc{
-            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kWrite64RingBytes, 1u, 1u, 1u,
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kPageBytes, 1u, 1u, 1u,
             DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-        Microsoft::WRL::ComPtr<ID3D12Resource> ring;
+        Microsoft::WRL::ComPtr<ID3D12Resource> upload;
         hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&ring));
-        if (FAILED(hr) || !ring) return FAILED(hr) ? hr : E_FAIL;
+                                             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
+        if (FAILED(hr) || !upload) return FAILED(hr) ? hr : E_FAIL;
         void* mapped = nullptr;
         const D3D12_RANGE noRead{0, 0};
-        hr = ring->Map(0, &noRead, &mapped);
+        hr = upload->Map(0, &noRead, &mapped);
         if (FAILED(hr) || !mapped) return FAILED(hr) ? hr : E_FAIL;
         pool_core::AttachPhysicalAccountTag(
-            ring.Get(), kWrite64RingBytes, pool_core::PoolBudgetKind::Staging);
-        write64Ring_.Swap(ring);
-        outMapped = static_cast<std::byte*>(mapped);
-        mappedWrite64Ring_.store(outMapped, std::memory_order_release);
+            upload.Get(), kPageBytes, pool_core::PoolBudgetKind::Staging);
+        write64Upload_.Swap(upload);
+        mappedWrite64Upload_ = static_cast<std::byte*>(mapped);
+        write64UploadOffset_ = 0;
         return S_OK;
     }
 
@@ -1739,10 +1743,10 @@ private:
     ScarlettInPlaceHeap inPlaceHeap_;
     std::weak_ptr<PhysicalMemoryAccount> inPlaceBudgetWeak_;
     UINT64 accountedInPlaceBytes_ = 0ull;
-    mutable std::mutex write64RingMutex_;
-    mutable Microsoft::WRL::ComPtr<ID3D12Resource> write64Ring_;
-    mutable std::atomic<std::byte*> mappedWrite64Ring_{nullptr};
-    mutable std::atomic<UINT64> write64RingCursor_{0};
+    mutable std::mutex write64UploadMutex_;
+    mutable Microsoft::WRL::ComPtr<ID3D12Resource> write64Upload_;
+    mutable std::byte* mappedWrite64Upload_ = nullptr;
+    mutable UINT64 write64UploadOffset_ = 0;
     std::uintptr_t cpuBase_ = 0;
     SIZE_T regionBytes_ = 0;
     bool openFailed_ = false;
