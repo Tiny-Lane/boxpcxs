@@ -1783,9 +1783,11 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesForMode(
     UINT64 targetKeptBytes = keptCapBytes;
     bool shouldReleaseEmptySpares = policy.forced;
     const size_t droppedBefore = immediateDrops.size() + retireDrops.size();
-    srv_backing::TextureContentStore::Instance().TrimKeptForOwner(
-        this, targetKeptBytes, effectiveFrame, policy.minSafeDropAgeFrames,
-        immediateDrops, immediateDropBytes, retireDrops);
+    if (targetKeptBytes != (std::numeric_limits<UINT64>::max)()) {
+        srv_backing::TextureContentStore::Instance().TrimKeptForOwner(
+            this, targetKeptBytes, effectiveFrame, policy.minSafeDropAgeFrames,
+            immediateDrops, immediateDropBytes, retireDrops);
+    }
     const size_t keptDroppedCount = (immediateDrops.size() + retireDrops.size()) - droppedBefore;
     UINT64 keptDroppedTotalBytes = immediateDropBytes;
     if (!retireDrops.empty()) {
@@ -1837,7 +1839,8 @@ UINT64 ScarlettSrvBackingResolver::DrainRetiredResources() noexcept
     }
     toRelease.clear();
     srv_backing::UmaUploadRecyclePool::Instance().TrimTo(this, 0ull);
-    (void)uma_upload::TrimIdleImmediateUploaders(5000ull);
+    // Idle immediate uploaders are trimmed by TrimKept in the same
+    // maintenance pass; repeating it here only rescanned the registry.
     srv_backing::UmaTextureLifecycleHelper::CompleteFreedResourcesAccounting(
         device_.Get(), budget, drainedTexBytes, drainedBufBytes, true);
     SyncBudgetKeptCacheBytes(this, budget);

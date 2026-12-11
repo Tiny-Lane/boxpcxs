@@ -383,7 +383,6 @@ void MaybeRunPresentSmoothVramMaintenance(
             } else if (effectiveFrame >= firstPending + delayFrames &&
                        (emergencyDrain ||
                         (firstPendingMs != 0ull && nowMs >= firstPendingMs + delayMs))) {
-                (void)PollTranslatedAsyncUploads();
                 const UINT64 drained = srvBacking->DrainRetiredResources();
                 if (drained > 0ull) {
                     GlobalUmaMaterialTelemetry().smoothRetiredDrainedBytes.fetch_add(

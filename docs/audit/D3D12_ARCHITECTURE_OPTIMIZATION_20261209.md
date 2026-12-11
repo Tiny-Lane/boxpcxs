@@ -69,7 +69,7 @@
 - **[P1] 普通维护退出帧关键路径。** 最新会话的 A06 仍为 1470 次、11.118s、最大 137.754ms，而全程仅回收 0.1MiB cold texture、91.1MiB staging、0.5MiB retired。各统计单位不同，需采样子步骤，不能将全部耗时归给回收。以现有 fence 退休、uploader 和物理账户为所有者，将普通可延后回收、已完成 fence 轮询和预取调度与 Present 的必要发布/提交分开。优先删除重复扫描，再将可独立完成的普通维护交给现有退休机制或跨帧增量批；需要录制线程、GPU 依赖或 descriptor 发布的操作保留在正确线程及顺序点，真实紧急分配失败仍允许有界升级。验收常规维护 P95/P99、超预算次数、分配阻塞、回收与重传字节、锁竞争、驻留峰值及退出排空，禁止新增第二个预算或资源所有者。
 - **[P1] A06 子步骤的具体清理点（沿 §3.5 时间片统一执行）**：
   - `d3d12_xs/core/uma/uma_budget_trim.cpp:312–355` 已排序去重 `rebindTitleVas`，但每个 VA 单独调用 `descriptors/descriptor_views.cpp:1299–1394::NotifyTitleVaResourceCreated`，每次进入 `:1201–1295::NotifyRegistryVaMutated` 做别名翻译、shard 读/写锁、epoch 发布，然后逐个摘除/复查 deferred slot。对同一维护批已知完成的多个 VA/区间，按现有分片归并精确范围、重复 alias 与 slot，统一发布和 rebind；仅在同一可见性边界内合并，保留中间被消费者观察到的重绑、具体 token/PFN 复验和 OOM 保守回退。验证同一 shard 多 VA、跨 shard/别名、并发更新与旧 lease 在途；量化 `vaTopologyEpoch` 增量、锁次数、摘要失效及真实 GPU 读回。
-  - `uma_texture_ahead.cpp::PollCompletedAllActive` 在 Present 的常规维护门限前轮询所有活跃 uploader。量化多 owner 下 registry、initMutex、shared_ptr 和 fence 的开销。以现有在途任务及完成 fence 确认可跳过条件，保留跨 owner 发布及回调。
+  - `uma_texture_ahead.cpp::PollTranslatedAsyncUploads` 在 Present 的常规维护门限前轮询所有活跃 uploader。量化多 owner 下 registry、initMutex、shared_ptr 和 fence 的开销。以现有在途任务及完成 fence 确认可跳过条件，保留跨 owner 发布及回调。
 
 ### 3.6 R136：Root VA 强引用生命周期
 

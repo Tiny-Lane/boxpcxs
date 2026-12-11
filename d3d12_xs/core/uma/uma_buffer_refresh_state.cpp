@@ -538,7 +538,12 @@ public:
             std::vector<std::shared_ptr<ListDeferredBucket>> evicted;
             AcquireSRWLockExclusive(&lock_);
             try {
-                if (buckets_.size() >= kMaxCachedLists) {
+                // Insert first: a concurrent creator for the same key may
+                // already have inserted it, and the capacity scan below is
+                // only needed when this call actually grew the registry.
+                auto [insIt, inserted] = buckets_.try_emplace(listKey, created);
+                found = inserted ? std::move(created) : insIt->second;
+                if (inserted && buckets_.size() > kMaxCachedLists) {
                     // Capacity governance only reclaims buckets that are truly ownerless and hold no authoritative content: no strong reference
                     // beyond the registry itself, and refs are all stale or empty with no valid gpuWrites. Buckets still holding replayable
                     // refs/gpuWrites stay alive with the recording/list lifetime and are reclaimed by
@@ -586,8 +591,6 @@ public:
                         }
                     }
                 }
-                auto [insIt, inserted] = buckets_.try_emplace(listKey, created);
-                found = inserted ? std::move(created) : insIt->second;
             } catch (...) {
                 found.reset();
             }
