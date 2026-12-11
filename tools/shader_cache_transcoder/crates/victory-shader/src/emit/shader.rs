@@ -818,8 +818,7 @@ impl Shader {
         self.finish_with_usage().0
     }
 
-    /// The finished container along with exact surviving direct-heap usage and
-    /// per-table resource access flags.
+    /// The finished container along with surviving heap and UAV access facts.
     pub fn finish_with_usage(
         mut self,
     ) -> (
@@ -827,6 +826,7 @@ impl Shader {
         super::DirectHeapUsage,
         std::collections::BTreeMap<u8, u8>,
         std::collections::BTreeMap<u8, u8>,
+        Option<u8>,
     ) {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
@@ -1301,7 +1301,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        (container::build(&parts), direct_heap, table_access, raw_uav_tail_masks)
+        (container::build(&parts), direct_heap, table_access, raw_uav_tail_masks, used.uav_writes)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

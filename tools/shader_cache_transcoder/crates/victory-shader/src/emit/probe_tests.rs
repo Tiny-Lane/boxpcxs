@@ -42,6 +42,7 @@ fn probe() {
         hw_rt_ray_query: false,
         slot_memory_read_only: false,
         raw_uav_tail_masks: Default::default(),
+        uav_writes: None,
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(made) => made,

@@ -226,6 +226,7 @@ mod root_layout_tests {
             hw_rt_ray_query: false,
             slot_memory_read_only: false,
             raw_uav_tail_masks: Default::default(),
+            uav_writes: None,
         }
     }
 
@@ -817,6 +818,7 @@ pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
         hw_rt_ray_query: false,
         slot_memory_read_only: false,
         raw_uav_tail_masks: Default::default(),
+        uav_writes: None,
     })
 }
 

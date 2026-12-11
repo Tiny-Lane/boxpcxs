@@ -51,7 +51,7 @@ struct ComputePsv0Counts {
     bool dxilOpsParsed = false;
     bool hasBufferUavWriteOp = false;
     bool hasTextureUavWriteOp = false;
-    bool hasAtomicUavOp = false;
+    bool hasAtomicUavOp = false; // Legacy scan found an atomic with no target-kind proof.
     bool hasDirectHeapOp = false;
     bool hasUnknownUavOp = false;
     bool dxilOpsInvalid = false; // An included DXIL part failed inspection.
@@ -62,7 +62,8 @@ struct ComputePsv0Counts {
 namespace pc_compat::translated_shader_cache {
 
 // PSV0 resource declarations are shared across DXIL shader stages.
-bool ParseShaderPsv0Counts(std::span<const uint8_t> dxil, ComputePsv0Counts& outCounts) noexcept;
+bool ParseShaderPsv0Counts(std::span<const uint8_t> dxil, ComputePsv0Counts& outCounts,
+                          uint32_t pcshFeatures = 0u) noexcept;
 
 enum class Stage : uint32_t {
     Pixel = 0u,
@@ -157,6 +158,12 @@ inline constexpr uint32_t kFeatHwRtRayQuery                  = 1u << 20u;
 inline constexpr uint32_t kFeatSlotMemoryReadOnly            = 1u << 21u;
 inline constexpr uint32_t kFeatHwRtTrianglePositions         = 1u << 22u;
 inline constexpr uint32_t kFeatHwRtDynamicTlas                = 1u << 23u;
+// Victory supplies this proof from actual optimized DXIL instructions.
+// The per-kind write bits include atomics to that kind of annotated resource.
+inline constexpr uint32_t kFeatUavWriteKinds                  = 1u << 24u;
+inline constexpr uint32_t kFeatBufferUavWrite                 = 1u << 25u;
+inline constexpr uint32_t kFeatTextureUavWrite                = 1u << 26u;
+inline constexpr uint32_t kUavWriteKindBits = kFeatBufferUavWrite | kFeatTextureUavWrite;
 inline constexpr uint32_t kHwRtQueryFeatures = kFeatHwRtRayQuery | kFeatHwRtDynamicTlas;
 inline constexpr uint32_t kResourceKindDirectHeapBits =
     kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead |
@@ -175,7 +182,8 @@ inline constexpr uint32_t kKnownPcshFeatures = kFeatSlotStrides | kFeatSlotTable
     kFeatSlotMemory | kFeatSpecialUserData | kFeatRootIndexedViews | kFeatDirectHeap |
     kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews |
     kFeatBvhEmptyBranch | kPreciseDirectHeapFeatureBits | kFeatSlotViewAddresses |
-    kHwRtQueryFeatures | kFeatSlotMemoryReadOnly | kFeatHwRtTrianglePositions;
+    kHwRtQueryFeatures | kFeatSlotMemoryReadOnly | kFeatHwRtTrianglePositions |
+    kFeatUavWriteKinds | kUavWriteKindBits;
 
 // Features requiring auxiliary host buffers not yet wired in the standard fast path.
 inline constexpr uint32_t kDefaultRejectFeatureMask =
@@ -662,7 +670,7 @@ inline TranslatedStagePlan MakeTranslatedStagePlan(TranslatedShaderRecord& recor
             std::move(record.userData), std::move(record.tableSpans),
             std::move(record.rootIndexedViews), std::move(record.halfViews),
             std::move(record.tlasBindings)};
-    ParseShaderPsv0Counts(record.dxil.Bytes(), plan.psv0);
+    ParseShaderPsv0Counts(record.dxil.Bytes(), plan.psv0, record.featureMask);
     return plan;
 }
 

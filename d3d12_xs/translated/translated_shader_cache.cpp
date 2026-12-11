@@ -42,9 +42,8 @@ public:
 
     bool Scan(ComputePsv0Counts& counts) noexcept
     {
-        if (bytes_.size() < 4u || bytes_.size() > (std::numeric_limits<size_t>::max)() / 8u ||
-            bytes_.size() % 4u != 0u ||
-            std::memcmp(bytes_.data(), "BC\xC0\xDE", 4u) != 0 ||
+        // ReadDxilBitcode has already checked the envelope and magic.
+        if (bytes_.size() > (std::numeric_limits<size_t>::max)() / 8u ||
             !ReadBlock(kTopLevel, 2u, bytes_.size() * 8u, 0u) ||
             !sawModule_ || !sawVersion_ || !sawSymtab_ || functionBodies_ == 0u ||
             pendingExternals_.any() || functionBodies_ != expectedBodies_) {
@@ -499,34 +498,38 @@ bool FindUniqueDxilProgram(std::span<const uint8_t> container,
     return true;
 }
 
-bool ScanDxilWrites(std::span<const uint8_t> part, ComputePsv0Counts& counts) noexcept
+std::span<const uint8_t> ReadDxilBitcode(std::span<const uint8_t> part) noexcept
 {
     constexpr size_t kBitcodeHeaderOffset = 8u;
     constexpr size_t kBitcodeHeaderSize = 16u;
     if (part.size() < kBitcodeHeaderOffset + kBitcodeHeaderSize ||
         std::memcmp(part.data() + kBitcodeHeaderOffset, "DXIL", 4u) != 0 ||
         part.size() % 4u != 0u || detail::ReadU32(part.data() + 4u) != part.size() / 4u) {
-        return false;
+        return {};
     }
     const uint32_t program = detail::ReadU32(part.data());
     const uint32_t stage = program >> 16u;
     const uint32_t version = detail::ReadU32(part.data() + 12u);
     if ((stage != 0u && stage != 1u && stage != 5u && stage != 13u) ||
         (program & 0xFFF0u) != 0x60u || version < 0x100u || version > 0x108u) {
-        return false;
+        return {};
     }
     const auto payload = part.subspan(kBitcodeHeaderOffset);
     const size_t offset = detail::ReadU32(payload.data() + 8u);
     const size_t size = detail::ReadU32(payload.data() + 12u);
-    return offset == kBitcodeHeaderSize && size == payload.size() - offset &&
-        DxilWriteScanner(payload.subspan(offset, size)).Scan(counts);
+    if (offset != kBitcodeHeaderSize || size != payload.size() - offset || size < 4u ||
+        detail::ReadU32(payload.data() + offset) != 0xDEC04342u) {
+        return {};
+    }
+    return payload.subspan(offset, size);
 }
 
 } // namespace
 
 bool ParseShaderPsv0Counts(
     std::span<const uint8_t> dxil,
-    ComputePsv0Counts& outCounts) noexcept
+    ComputePsv0Counts& outCounts,
+    uint32_t pcshFeatures) noexcept
 {
     outCounts = {};
     if (dxil.size() < 32u || detail::ReadU32(dxil.data() + 20u) != 1u) {
@@ -540,11 +543,22 @@ bool ParseShaderPsv0Counts(
     }
     ComputePsv0Counts counts{};
     const auto publish = [&]() noexcept {
+        const bool hasWriteProof = (pcshFeatures & kFeatUavWriteKinds) != 0u;
         std::span<const uint8_t> program;
         if (FindUniqueDxilProgram(dxil.first(containerSize), program)) {
             if (program.data()) {
-                counts.dxilOpsParsed = ScanDxilWrites(program, counts);
+                const auto bitcode = ReadDxilBitcode(program);
+                if (!bitcode.empty() && hasWriteProof) {
+                    counts.dxilOpsParsed = true;
+                    counts.hasBufferUavWriteOp = (pcshFeatures & kFeatBufferUavWrite) != 0u;
+                    counts.hasTextureUavWriteOp = (pcshFeatures & kFeatTextureUavWrite) != 0u;
+                    counts.hasDirectHeapOp = (pcshFeatures & kFeatDirectHeap) != 0u;
+                } else if (!bitcode.empty()) {
+                    counts.dxilOpsParsed = DxilWriteScanner(bitcode).Scan(counts);
+                }
                 counts.dxilOpsInvalid = !counts.dxilOpsParsed;
+            } else {
+                counts.dxilOpsInvalid = hasWriteProof;
             }
         } else {
             counts.dxilOpsInvalid = true;
@@ -801,6 +815,7 @@ bool ParseIndexedPcshRecordLayout(
         layout.rawViewsBase == header.rawViewsBase &&
         features == entry.featureMask &&
         (features & ~kKnownPcshFeatures) == 0u &&
+        ((features & kUavWriteKindBits) == 0u || (features & kFeatUavWriteKinds) != 0u) &&
         ((features & kFeatHalfViews) == 0u || header.HasHalfViews()) &&
         ((features & kHwRtQueryFeatures) == 0u || header.HasHwRtRayQuery()) &&
         ((features & kFeatHwRtDynamicTlas) == 0u ||

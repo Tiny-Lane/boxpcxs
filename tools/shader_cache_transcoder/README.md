@@ -148,3 +148,10 @@ Identical through step 6 (`u8 dxil[dxilByteSize]`), followed by:
 9. `halfViewCount` half-view place entries (8 B each: `u8 rootSlot, u8 0, u16 0, u32 dwordOffset`, strictly ascending by `(rootSlot, dwordOffset)`)
 
 `PCSHPK01` pack headers remain version 1, while the runtime strictly requires `PCSH` record versions v2-v4 (v1 records are rejected).
+
+Record and index `featureMask` bit 24 indicates that Victory classified the UAV
+writes of the optimized DXIL. Bits 25 and 26 respectively identify buffer and
+texture writes, including atomics resolved from the DXIL handle annotation.
+Bit 24 with both kind bits clear proves no writes. Without bit 24, the runtime
+continues to inspect the Bitcode. The proof preserves the record layout and
+requires a runtime that recognizes these feature bits.

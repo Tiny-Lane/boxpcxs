@@ -116,6 +116,9 @@ pub(crate) struct Usage {
     pub direct_heap_bits: u8,
     /// Union of [`Module::table_origins`] per root table slot on reached instructions.
     pub table_access: std::collections::BTreeMap<u8, u8>,
+    /// UAV write classes from the emitted operations. An opaque effect leaves
+    /// the shader unclassified for the runtime's legacy inspection.
+    pub uav_writes: Option<u8>,
 }
 
 /// [`HOIST`]: instructions moved before their loop, since the start.
@@ -1920,7 +1923,7 @@ impl Module {
 
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
-        let mut u = Usage::default();
+        let mut u = Usage { uav_writes: Some(0), ..Usage::default() };
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
         let double = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Double;
@@ -1944,11 +1947,46 @@ impl Module {
                     u.int64 |= wide(self.type_of(v));
                     u.doubles |= double(self.type_of(v));
                 });
+                // LLVM pointer stores and atomics emitted here target groupshared
+                // memory. An unfamiliar writable pointer cannot prove UAV absence.
+                if let Op::Store(ptr, _) | Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _) = &inst.op
+                    && !matches!(self.types[self.type_of(*ptr).0 as usize], TypeDef::Ptr(_, 3))
+                {
+                    u.uav_writes = None;
+                }
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
-                let name = self.funcs[*f as usize].name.as_str();
+                let function = &self.funcs[*f as usize];
+                let name = function.name.as_str();
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if let Some(writes) = u.uav_writes {
+                    use super::super::{UAV_WRITE_BUFFER, UAV_WRITE_TEXTURE};
+                    let class = match name.split('.').next().unwrap_or_default() {
+                        "bufferStore" | "rawBufferStore" | "rawBufferVectorStore" | "bufferUpdateCounter" =>
+                            Some(UAV_WRITE_BUFFER),
+                        "textureStore" | "textureStoreSample" | "writeSamplerFeedback" |
+                        "writeSamplerFeedbackBias" | "writeSamplerFeedbackLevel" | "writeSamplerFeedbackGrad" =>
+                            Some(UAV_WRITE_TEXTURE),
+                        "atomicBinOp" | "atomicCompareExchange" => {
+                            // Both operations take the annotated resource immediately
+                            // after the DXIL opcode. The same opcode services textures
+                            // and buffers, so the operation name alone is insufficient.
+                            match args.get(1).and_then(|&h| annotation(h)).map(|(kind, _)| kind & 0x10ff) {
+                                Some(0x100a..=0x100c) => Some(UAV_WRITE_BUFFER),
+                                Some(0x1001..=0x1009) => Some(UAV_WRITE_TEXTURE),
+                                _ => None,
+                            }
+                        }
+                        "barrier" | "discard" | "emitIndices" | "setMeshOutputCounts" |
+                        "storeOutput" | "storePatchConstant" | "storePrimitiveOutput" |
+                        "storeVertexOutput" | "allocateRayQuery" => Some(0),
+                        _ if name.starts_with("rayQuery_") => Some(0),
+                        _ if function.name.starts_with("dx.op.") && effect(function) != Effect::Writes => Some(0),
+                        _ => None,
+                    };
+                    u.uav_writes = class.map(|class| writes | class);
+                }
                 if name.starts_with("wave") || name.starts_with("quad") {
                     u.wave_ops = true;
                 } else if name == "createHandleFromHeap" {

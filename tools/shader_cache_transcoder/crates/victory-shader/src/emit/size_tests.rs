@@ -81,6 +81,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
         raw_uav_tail_masks: lowered.raw_uav_tail_masks,
+        uav_writes: lowered.uav_writes,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

@@ -202,6 +202,7 @@ pub(super) fn build_compute_shader(
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
         raw_uav_tail_masks: lowered.raw_uav_tail_masks,
+        uav_writes: lowered.uav_writes,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();

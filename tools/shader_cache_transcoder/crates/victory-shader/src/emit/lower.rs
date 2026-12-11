@@ -185,6 +185,7 @@ pub(crate) struct Lowered {
     pub table_access: BTreeMap<u8, u8>,
     /// Conservative raw UAV DWORD offsets modulo 32 bytes, by root table slot.
     pub raw_uav_tail_masks: BTreeMap<u8, u8>,
+    pub uav_writes: Option<u8>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -2941,7 +2942,8 @@ impl<'a> Lower<'a> {
         let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
         #[cfg(test)]
         let barrier_modes = self.s.m.barrier_modes();
-        let (dxil, direct_heap, table_access, mut raw_uav_tail_masks) = self.s.finish_with_usage();
+        let (dxil, direct_heap, table_access, mut raw_uav_tail_masks, uav_writes) =
+            self.s.finish_with_usage();
         raw_uav_tail_masks.retain(|slot, _| !self.raw_uav_tail_excluded.contains(slot));
         Ok(Lowered {
             wave_size,
@@ -2956,6 +2958,7 @@ impl<'a> Lower<'a> {
             direct_heap,
             table_access,
             raw_uav_tail_masks,
+            uav_writes,
             #[cfg(test)]
             nonuniform_handles,
             #[cfg(test)]

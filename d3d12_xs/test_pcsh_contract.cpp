@@ -236,6 +236,26 @@ bool TestDxilUavWrites()
             access.HasUnknownBufferWrites(true, true) != access.mayWriteBufferUav ||
             access.HasUnknownTextureWrites(true, true) != access.mayWriteTextureUav) return false;
     }
+
+    // The legacy opcode cannot identify an atomic's resource kind. The PCSH
+    // producer proved the kind from its annotated handle before serialization.
+    for (const uint32_t write : {kFeatBufferUavWrite, kFeatTextureUavWrite, kUavWriteKindBits}) {
+        TranslatedShaderRecord record{};
+        record.stage = Stage::Compute;
+        record.featureMask = kFeatUavWriteKinds | kFeatDirectHeap | write;
+        record.dxil = MakeOwnedTestDxil(MakeDxilAccessFixture("dx.op.atomicBinOp.i32"));
+        plan.cs = MakeTranslatedStagePlan(record, 0u);
+        const auto& proof = plan.cs.psv0;
+        const auto access = ClassifyComputeResourceAccess(plan, proof);
+        if (!proof.parsed || !proof.dxilOpsParsed || !proof.hasDirectHeapOp || proof.hasAtomicUavOp ||
+            access.mayWriteBufferUav != ((write & kFeatBufferUavWrite) != 0u) ||
+            access.mayWriteTextureUav != ((write & kFeatTextureUavWrite) != 0u)) return false;
+    }
+    plan.cs = {};
+    if (!ParseShaderPsv0Counts(MakeDxilAccessFixture(""), counts, kFeatUavWriteKinds | kFeatDirectHeap) ||
+        !counts.dxilOpsParsed || counts.hasBufferUavWriteOp || counts.hasTextureUavWriteOp) return false;
+    if (!ParseShaderPsv0Counts(MakePsv0(Stage::Compute, 0u, 0u, 0u), counts, kFeatUavWriteKinds) ||
+        !counts.dxilOpsInvalid || counts.dxilOpsParsed) return false;
     const auto missingSymbol = MakeDxilAccessFixture("dx.op.rawBufferStore.i32", true);
     const auto unsupportedRecord = MakeDxilAccessFixture("", false, 48u);
     auto malformed = MakeDxilAccessFixture("");
@@ -1341,6 +1361,13 @@ bool CheckPackAndRecordValidation(const std::vector<uint8_t>& baseline)
     Put(unknown, kHeader + 52u, 1u << 31u);
     Put(unknown, kPayload + 104u, 1u << 31u);
     ok = Check("unknown feature even when index matches", unknown, Expected::RejectRecord) && ok;
+    auto writes = baseline;
+    Put(writes, kHeader + 52u, kFeatUavWriteKinds | kFeatBufferUavWrite);
+    Put(writes, kPayload + 104u, kFeatUavWriteKinds | kFeatBufferUavWrite);
+    ok = Check("PCSH typed UAV write proof", writes, Expected::Load) && ok;
+    Put(writes, kHeader + 52u, kFeatBufferUavWrite);
+    Put(writes, kPayload + 104u, kFeatBufferUavWrite);
+    ok = Check("PCSH UAV write kind without proof", writes, Expected::RejectRecord) && ok;
     return ok;
 }
 

@@ -240,6 +240,7 @@ mod tests {
             shader.m.terminate(run, Term::Br(done));
             shader.m.terminate(done, Term::Ret);
             assert_eq!(shader.m.raw_uav_tail_masks().get(&1).copied(), expected);
+            assert_eq!(shader.m.usage().uav_writes, Some(crate::emit::UAV_WRITE_BUFFER));
         }
     }
 }

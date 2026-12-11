@@ -13,7 +13,7 @@ use victory_shader::emit::{
     SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, StaticSampler, USER_RT_GEOMETRY_HEAP_BASE,
     TABLE_ACCESS_BUFFER_SRV, TABLE_ACCESS_BUFFER_UAV, TABLE_ACCESS_CBV, TABLE_ACCESS_CLASSIFIED,
     TABLE_ACCESS_DYNAMIC_SPAN, TABLE_ACCESS_KIND_MASK, TABLE_ACCESS_TEXTURE_SRV,
-    TABLE_ACCESS_TEXTURE_UAV, TableSpanMap, USER_BVH_EMPTY,
+    TABLE_ACCESS_TEXTURE_UAV, TableSpanMap, UAV_WRITE_BUFFER, UAV_WRITE_TEXTURE, USER_BVH_EMPTY,
 };
 use victory_shader::{Container, HwStage, RootType, ShaderError};
 #[cfg(test)]
@@ -58,6 +58,9 @@ const FEAT_HW_RT_RAYQUERY: u32 = 1 << 20;
 const FEAT_SLOT_MEMORY_READ_ONLY: u32 = 1 << 21;
 const FEAT_HW_RT_TRIANGLE_POSITIONS: u32 = 1 << 22;
 const FEAT_HW_RT_DYNAMIC_TLAS: u32 = 1 << 23;
+const FEAT_UAV_WRITE_KINDS: u32 = 1 << 24;
+const FEAT_BUFFER_UAV_WRITE: u32 = 1 << 25;
+const FEAT_TEXTURE_UAV_WRITE: u32 = 1 << 26;
 
 const MIN_SYNTHETIC_ROOT_SLOT: u8 = SLOT_VIEW_ADDRESSES;
 
@@ -432,6 +435,15 @@ fn compute_feature_mask(shader: &HostShader) -> u32 {
     }
     if shader.direct_heap.resource_heap_texture_uav {
         mask |= FEAT_DIRECT_RESOURCE_HEAP_TEXTURE_UAV;
+    }
+    if let Some(writes) = shader.uav_writes {
+        mask |= FEAT_UAV_WRITE_KINDS;
+        if writes & UAV_WRITE_BUFFER != 0 {
+            mask |= FEAT_BUFFER_UAV_WRITE;
+        }
+        if writes & UAV_WRITE_TEXTURE != 0 {
+            mask |= FEAT_TEXTURE_UAV_WRITE;
+        }
     }
     mask
 }
@@ -1300,7 +1312,7 @@ fn main() {
 
     let mut by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
-    let mut feat_counts = [0usize; 24];
+    let mut feat_counts = [0usize; 27];
     let mut clean_no_special_by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut clean_without_mem_by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut direct_heap_by_stage: BTreeMap<u32, StageDirectHeapStats> = BTreeMap::new();
@@ -1539,6 +1551,9 @@ fn main() {
         "SLOT_MEMORY_READ_ONLY",
         "HW_RT_TRIANGLE_POSITIONS (t218..t229)",
         "HW_RT_DYNAMIC_TLAS (t217)",
+        "UAV_WRITE_KINDS",
+        "BUFFER_UAV_WRITE",
+        "TEXTURE_UAV_WRITE",
     ];
     let _ = writeln!(&mut report, "\nFeature Mask Counts (across {} translated shaders):", records.len());
     for (bit, name) in feat_names.iter().enumerate() {
@@ -1629,6 +1644,7 @@ mod tests {
         hw_rt_ray_query: false,
         slot_memory_read_only: false,
         raw_uav_tail_masks: Default::default(),
+        uav_writes: None,
         }
     }
 
@@ -1657,6 +1673,26 @@ mod tests {
         assert_eq!(u32_le(&bytes, 4), Some(PCSH_RECORD_VERSION));
         assert_eq!(u32_le(&bytes, 52), Some(shader.dxil.len() as u32));
         assert_eq!(bytes.len(), 108 + shader.dxil.len());
+    }
+
+    #[test]
+    fn encode_pcsh_record_preserves_precise_uav_write_kinds() {
+        let mut shader = dummy_host_shader(Vec::new());
+        for (proof, expected) in [
+            (None, 0),
+            (Some(0), FEAT_UAV_WRITE_KINDS),
+            (Some(UAV_WRITE_BUFFER), FEAT_UAV_WRITE_KINDS | FEAT_BUFFER_UAV_WRITE),
+            (Some(UAV_WRITE_TEXTURE), FEAT_UAV_WRITE_KINDS | FEAT_TEXTURE_UAV_WRITE),
+            (Some(UAV_WRITE_BUFFER | UAV_WRITE_TEXTURE),
+                FEAT_UAV_WRITE_KINDS | FEAT_BUFFER_UAV_WRITE | FEAT_TEXTURE_UAV_WRITE),
+        ] {
+            shader.uav_writes = proof;
+            let (mask, bytes) = encode_pcsh_record([0; 32], [0; 16], 32 << 8, 999_999, 0, &shader);
+            let write_bits = FEAT_UAV_WRITE_KINDS | FEAT_BUFFER_UAV_WRITE | FEAT_TEXTURE_UAV_WRITE;
+            assert_eq!(mask & write_bits, expected);
+            assert_eq!(u32_le(&bytes, 4), Some(PCSH_RECORD_VERSION));
+            assert_eq!(u32_le(&bytes, 104), Some(mask));
+        }
     }
 
     #[test]

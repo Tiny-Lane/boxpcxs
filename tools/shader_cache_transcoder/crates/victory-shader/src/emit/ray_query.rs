@@ -12514,7 +12514,7 @@ mod tests {
             }
             s.m.terminate(load, Term::Br(done));
             s.m.terminate(done, Term::Ret);
-            let (mut dxil, usage, tables, _) = s.finish_with_usage();
+            let (mut dxil, usage, tables, _, _) = s.finish_with_usage();
             assert!(!usage.resource_heap_read());
             assert_eq!(usage.dynamic_tlas_geometry, dynamic);
             if dynamic {

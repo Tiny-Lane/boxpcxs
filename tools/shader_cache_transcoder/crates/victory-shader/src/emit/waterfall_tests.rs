@@ -92,6 +92,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
         raw_uav_tail_masks: lowered.raw_uav_tail_masks,
+        uav_writes: lowered.uav_writes,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -402,6 +403,7 @@ fn immediate_sampler_chosen_by_control_flow() {
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
         raw_uav_tail_masks: lowered.raw_uav_tail_masks,
+        uav_writes: lowered.uav_writes,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())

@@ -491,6 +491,9 @@ pub const fn classify_table_props(props0: u32) -> u8 {
     }
 }
 
+pub const UAV_WRITE_BUFFER: u8 = 1;
+pub const UAV_WRITE_TEXTURE: u8 = 2;
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -544,6 +547,9 @@ pub struct HostShader {
     /// Possible DWORD offsets of raw UAV accesses modulo 32 bytes, by table.
     /// Absent without a useful proof covering all raw UAV uses of the table.
     pub raw_uav_tail_masks: std::collections::BTreeMap<u8, u8>,
+    /// Surviving `UAV_WRITE_*` classes, including typed atomic targets.
+    /// `None` leaves inspection to the consumer for unclassified or external code.
+    pub uav_writes: Option<u8>,
 }
 
 impl HostShader {
@@ -1803,6 +1809,7 @@ fn emit_program_plain(
         hw_rt_ray_query: l.hw_rt_ray_query,
         slot_memory_read_only: l.slot_memory_read_only,
         raw_uav_tail_masks: l.raw_uav_tail_masks,
+        uav_writes: l.uav_writes,
     };
     Ok((shader, wave_size))
 }
@@ -2672,6 +2679,7 @@ mod tests {
             hw_rt_ray_query: false,
             slot_memory_read_only: false,
             raw_uav_tail_masks: Default::default(),
+            uav_writes: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2692,6 +2700,7 @@ mod tests {
             hw_rt_ray_query: false,
             slot_memory_read_only: false,
             raw_uav_tail_masks: Default::default(),
+            uav_writes: None,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3325,6 +3334,7 @@ mod tests {
             hw_rt_ray_query: l.hw_rt_ray_query,
             slot_memory_read_only: l.slot_memory_read_only,
             raw_uav_tail_masks: l.raw_uav_tail_masks,
+            uav_writes: l.uav_writes,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3486,6 +3496,7 @@ mod tests {
             hw_rt_ray_query: l.hw_rt_ray_query,
             slot_memory_read_only: l.slot_memory_read_only,
             raw_uav_tail_masks: l.raw_uav_tail_masks,
+            uav_writes: l.uav_writes,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3601,6 +3612,7 @@ mod atomic_tests {
                 &resource::track(&p, &native.layout, native.stage, None).unwrap(),
             )
             .unwrap();
+            assert_eq!(shader.uav_writes, Some(UAV_WRITE_TEXTURE));
             let container = Container::parse(&shader.dxil).unwrap();
             let features = u64::from_le_bytes(
                 container
@@ -4058,6 +4070,7 @@ mod barycentric_tests {
             hw_rt_ray_query: false,
             slot_memory_read_only: false,
             raw_uav_tail_masks: Default::default(),
+            uav_writes: None,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

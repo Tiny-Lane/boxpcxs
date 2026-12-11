@@ -158,6 +158,7 @@ fn lowered_counted(
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
         raw_uav_tail_masks: lowered.raw_uav_tail_masks,
+        uav_writes: lowered.uav_writes,
     })
 }
 
@@ -353,6 +354,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
         raw_uav_tail_masks: lowered.raw_uav_tail_masks,
+        uav_writes: lowered.uav_writes,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1581,6 +1583,7 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
         hw_rt_ray_query: lowered.hw_rt_ray_query,
         slot_memory_read_only: lowered.slot_memory_read_only,
         raw_uav_tail_masks: lowered.raw_uav_tail_masks,
+        uav_writes: lowered.uav_writes,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).unwrap_or_else(|e| panic!("DXIL validation: {e}"));
@@ -1904,6 +1907,7 @@ fn single_warp_wave32_and_paired_lds_emit_group_sync_barrier() {
             hw_rt_ray_query: lowered.hw_rt_ray_query,
             slot_memory_read_only: lowered.slot_memory_read_only,
             raw_uav_tail_masks: lowered.raw_uav_tail_masks,
+            uav_writes: lowered.uav_writes,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             v.validate(&mut sh.dxil.clone()).expect("DXIL validation");

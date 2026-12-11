@@ -796,6 +796,7 @@ fn link_bindings_match_includes_direct_heap() {
         hw_rt_ray_query: false,
         slot_memory_read_only: false,
         raw_uav_tail_masks: Default::default(),
+        uav_writes: None,
     };
     let mut other = base.clone();
     assert!(link::bindings_match(&base, &other));
@@ -885,7 +886,7 @@ fn shader_gvn_merge_preserves_resource_heap_origin_and_masks_flags() {
     );
     s.m.terminate(b, Term::Ret);
 
-    let (dxil, usage, table_access, _) = s.finish_with_usage();
+    let (dxil, usage, table_access, _, _) = s.finish_with_usage();
     assert_ne!(sfi0_flags(&dxil) & SFI0_RESOURCE_HEAP, 0);
     assert_eq!(sfi0_flags(&dxil) & SFI0_SAMPLER_HEAP, 0);
     assert_eq!(
