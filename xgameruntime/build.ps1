@@ -2,6 +2,8 @@ param(
     [switch]$Clean,
     [ValidateRange(1, 256)]
     [int]$Jobs = [Math]::Min(8, [Math]::Max(1, [Environment]::ProcessorCount -shr 1)),
+    [Alias('DeployToBin')]
+    [switch]$Deploy,
     [string]$VcVars,
     [string]$VsInstallPath,
     [string]$GdkRoot = (Join-Path ${env:ProgramFiles(x86)} 'Microsoft GDK\261000'),
@@ -105,3 +107,7 @@ if (-not $SkipTests) {
 
 Get-Content -LiteralPath (Join-Path $buildDir 'exports.txt') | Select-Object -Skip 3
 Write-Output ("OK " + (Join-Path $buildDir 'xgameruntime.dll'))
+
+if ($Deploy) {
+    Copy-BoxPcXsArtifactsToBin -CompatRoot $compatRoot -BuildDir $buildDir -Artifacts @('xgameruntime.dll') -ModuleName 'xgameruntime'
+}

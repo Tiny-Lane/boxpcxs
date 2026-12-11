@@ -2,6 +2,8 @@ param(
     [switch]$Clean,
     [ValidateRange(1, 256)]
     [int]$Jobs = [Math]::Min(8, [Math]::Max(1, [Environment]::ProcessorCount -shr 1)),
+    [Alias('DeployToBin')]
+    [switch]$Deploy,
     [Alias('SkipTest')]
     [switch]$SkipTests,
     [switch]$WarpOnly,
@@ -91,4 +93,8 @@ default amd_fidelityfx_loader_xbox.dll amd_fidelityfx_upscaler_xbox.dll loader_e
         $testArgs = if ($WarpOnly) { @('--warp-only') } else { @() }
         Invoke-BoxPcXsChecked -Executable (Join-Path $buildDir 'scarlett_ffx_xbox_shim_test.exe') -Arguments $testArgs
     }
+}
+
+if ($Deploy) {
+    Copy-BoxPcXsArtifactsToBin -CompatRoot $compatRoot -BuildDir $buildDir -Artifacts @('amd_fidelityfx_loader_xbox.dll', 'amd_fidelityfx_upscaler_xbox.dll') -ModuleName 'amd_fidelityfx_xbox'
 }

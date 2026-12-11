@@ -3,6 +3,8 @@ param(
     [switch]$Clean,
     [ValidateRange(1, 256)]
     [int]$Jobs = [Math]::Min(8, [Math]::Max(1, [Environment]::ProcessorCount -shr 1)),
+    [Alias('DeployToBin')]
+    [switch]$Deploy,
     [string]$VcVars,
     [switch]$SkipTests,
     [string]$VsInstallPath
@@ -79,4 +81,8 @@ default XboxBvhBuilder.dll xbox_bvh_builder_exports.txt xbox_bvh_builder_imports
     if (-not $SkipTests) {
         Invoke-BoxPcXsTests -BuildDir $buildDir -Executables @('xbox_bvh_builder_test.exe')
     }
+}
+
+if ($Deploy) {
+    Copy-BoxPcXsArtifactsToBin -CompatRoot $compatRoot -BuildDir $buildDir -Artifacts @('XboxBvhBuilder.dll') -ModuleName 'xbox_bvh_builder'
 }

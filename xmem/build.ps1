@@ -4,6 +4,8 @@ param(
     [switch]$Clean,
     [ValidateRange(1, 256)]
     [int]$Jobs = [Math]::Min(8, [Math]::Max(1, [Environment]::ProcessorCount -shr 1)),
+    [Alias('DeployToBin')]
+    [switch]$Deploy,
     [string]$VsInstallPath
 )
 
@@ -64,4 +66,8 @@ default xmem_exports.txt
     $targets = @('xmem_exports.txt')
     if (-not $SkipTests) { $targets += 'xmem_test.exe' }
     Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets $targets
+}
+
+if ($Deploy) {
+    Copy-BoxPcXsArtifactsToBin -CompatRoot $compatRoot -BuildDir $buildDir -Artifacts @('xmem.dll') -ModuleName 'xmem'
 }
