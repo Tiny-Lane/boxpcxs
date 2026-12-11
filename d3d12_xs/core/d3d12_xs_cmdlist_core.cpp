@@ -60,6 +60,43 @@ void ScarlettCommandList::RecordRecentOpTrace(
     slot.y = y;
     slot.z = z;
     slot.detail = detail;
+    if (activePassShared && sync_diag::UiTraceRequested() && pixelSha8) {
+        const auto frame = activePassShared->NextCaptureFrame();
+        if (sync_diag::IsUiTraceFrame(frame.scene, frame.present)) {
+            UINT64 shader = 0, pixel = 0;
+            std::memcpy(&shader, slot.shaPrefix.data(), sizeof(shader));
+            std::memcpy(&pixel, pixelSha8, sizeof(pixel));
+            const UINT64 list = sync_diag::Ptr(desktop.Get());
+            const auto pair = [](UINT32 lo, UINT32 hi) noexcept {
+                return UINT64(lo) | (UINT64(hi) << 32u);
+            };
+            sync_diag::NoteUi(sync_diag::UiDraw, frame.present, list, recordingGeneration,
+                UINT64(seq) | (UINT64(kind) << 32u), shader, pair(x, y), pair(z, flags));
+            sync_diag::NoteUi(sync_diag::UiTarget, list, recordingGeneration, seq, pixel,
+                sync_diag::Ptr(nativePso),
+                sync_diag::Ptr(desktopGfxCache.boundRtvCount ? desktopGfxCache.boundRtvResources[0] : nullptr),
+                desktopGfxCache.boundRtvCount);
+            for (UINT i = 0u; i < desktopGfxCache.boundScissorCount; ++i) {
+                const auto& r = desktopGfxCache.boundScissors[i];
+                sync_diag::NoteUi(sync_diag::UiScissor, list, recordingGeneration, seq, i,
+                    pair(static_cast<UINT32>(r.left), static_cast<UINT32>(r.top)),
+                    pair(static_cast<UINT32>(r.right), static_cast<UINT32>(r.bottom)), 1u);
+            }
+            for (UINT i = 0u; i < lastScissorCount && i < lastScissors.size(); ++i) {
+                const auto& r = lastScissors[i];
+                sync_diag::NoteUi(sync_diag::UiScissor, list, recordingGeneration, seq, i,
+                    pair(static_cast<UINT32>(r.left), static_cast<UINT32>(r.top)),
+                    pair(static_cast<UINT32>(r.right), static_cast<UINT32>(r.bottom)), 0u);
+            }
+            for (UINT i = 0u; i < desktopGfxCache.boundViewportCount; ++i) {
+                const auto& v = desktopGfxCache.boundViewports[i];
+                sync_diag::NoteUi(sync_diag::UiViewport, list, recordingGeneration, seq, i,
+                    pair(std::bit_cast<UINT32>(v.TopLeftX), std::bit_cast<UINT32>(v.TopLeftY)),
+                    pair(std::bit_cast<UINT32>(v.Width), std::bit_cast<UINT32>(v.Height)),
+                    pair(std::bit_cast<UINT32>(v.MinDepth), std::bit_cast<UINT32>(v.MaxDepth)));
+            }
+        }
+    }
     if (pc_compat::ScarlettGbufferCapture::TraceRecordingFrame(activePassShared
             ? activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u : 0u)) {
         UINT64 sha = 0;

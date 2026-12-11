@@ -36,16 +36,30 @@ using namespace cmdlist_binding_detail;
 
 namespace {
 
-void CaptureComputeProbeTargets(ScarlettCommandList& list, const uint8_t* sha,
+void CaptureComputeProbeTargets(ScarlettCommandList& list,
+                                const ScarlettPassProbeCapture::ShaderDigest& digest,
                                 std::span<const TextureViewAccess> views) noexcept
 try {
     using Probe = ScarlettPassProbeCapture;
     if (views.empty() || !list.activePassShared || !list.cachedDesktopDevice ||
         !list.textureStates.HasTrackedResources() || !Probe::WantsComputeTargets()) return;
     const auto frame = list.activePassShared->NextCaptureFrame();
-    if (!Probe::IsTarget3dFrame(frame.scene)) return;
+    if (!Probe::IsTarget3dFrame(frame.scene) || !Probe::MatchesComputeShader(digest)) return;
     UINT64 shader = 0ull;
-    std::memcpy(&shader, sha, sizeof(shader));
+    std::memcpy(&shader, digest.data(), sizeof(shader));
+    // Keep actual resolved SRV/UAV identities even when the resource cannot
+    // be read back within the bounded capture budget.
+    UINT bindingCount = 0u;
+    for (const auto& view : views) {
+        if (!view.resource) continue;
+        if (bindingCount++ >= 64u) break;
+        ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        if (list.resourceRegistry) (void)list.resourceRegistry->TryPeekByNativeMetadata(view.resource.Get(), meta);
+        sync_diag::Note(sync_diag::ProbeComputeBinding, sync_diag::Ptr(list.desktop.Get()),
+            list.recordingGeneration, shader, sync_diag::Ptr(view.resource.Get()), meta.token,
+            UINT64(view.firstMip) | (UINT64(view.firstSlice) << 32u),
+            UINT64(view.firstW) | (UINT64(view.write) << 32u) | (UINT64(view.plane) << 40u));
+    }
     bool sampledSmall = false, sampledVolume = false;
     for (const auto& view : views) {
         ID3D12Resource* const resource = view.resource.Get();
@@ -54,7 +68,9 @@ try {
         const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if ((!volume && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) || view.firstMip >= 32u) continue;
         auto& sampled = volume ? sampledVolume : sampledSmall;
-        const UINT maxEdge = volume ? 512u : 16u;
+        // Permit a full-size selected 2D irradiance target, still limited
+        // by RecordOneTarget's byte cap and two per-kind slots.
+        const UINT maxEdge = volume ? 512u : 2048u;
         if (sampled || (desc.Width >> view.firstMip) > maxEdge || (desc.Height >> view.firstMip) > maxEdge) continue;
         const DXGI_FORMAT format = view.uavFormat == DXGI_FORMAT_UNKNOWN ? desc.Format : view.uavFormat;
         if (!Probe::IsSupportedProbeFormat(format) || format == DXGI_FORMAT_R32_TYPELESS) continue;
@@ -71,7 +87,8 @@ try {
             list.gbufferDrawBeforeLeases.reserve(list.gbufferDrawBeforeLeases.size() + 1u);
         }
         if (auto lease = Probe::TryRecordComputeTarget(*list.cachedDesktopDevice.Get(), *list.desktop.Get(),
-                frame, *resource, format, subresource, view.firstW, volume, meta.token, epoch, shader)) {
+                frame, *resource, format, subresource, view.firstW, volume, meta.token, epoch, shader,
+                &digest, list.recentOpTotal)) {
             list.gbufferDrawBeforeLeases.push_back(std::move(lease));
             sampled = true;
         }
@@ -2492,7 +2509,7 @@ bool TryRecordTranslatedComputeOptimized(
                     self->mappedTexReadbackWrites, texture.resource.Get());
             }
         }
-        CaptureComputeProbeTargets(*self, plan.sourceSha256.data(), textureViews);
+        CaptureComputeProbeTargets(*self, plan.sourceSha256, textureViews);
     }
     if (access.mayWriteBufferUav) {
         auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();

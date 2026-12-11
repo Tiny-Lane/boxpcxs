@@ -47,7 +47,15 @@ enum Kind : UINT32 {
     // Deferred frame-value write: args are (reason, queue, address,
     // publication fence, publication value, is64Bit, 1). Joinable with
     // event 88 by (publication fence, publication value).
-    DeferredValueWrite = 89
+    DeferredValueWrite = 89,
+    // Resolved compute texture view: list, recording, shader prefix, native,
+    // registration token, mip/slice, W slice/write/plane.
+    ProbeComputeBinding = 90,
+    // Graphics table evidence: list, recording, op/root/slot, native, title
+    // VA, view window, format/dimension/flags. Coverage explicitly marks gaps.
+    ProbeGraphicsTexture = 91, ProbeGraphicsBuffer = 92, ProbeGraphicsCoverage = 93,
+    // Early-UI ring, independent of the rolling 3D ring.
+    UiDraw = 94, UiTarget = 95, UiScissor = 96, UiViewport = 97
 };
 
 // Native submission history must retain the producer of a stalled marker
@@ -120,6 +128,37 @@ inline UINT64 Ptr(const void* p) noexcept { return reinterpret_cast<UINT64>(p); 
 inline Ring* ActiveRing() noexcept { static Ring* const ring = Open(); return ring; }
 inline bool IsActive() noexcept { return ActiveRing() != nullptr; }
 
+inline bool UiTraceRequested() noexcept
+{
+    static const bool enabled = []() noexcept {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_CAPTURE_UI_TRACE", value, 2u) == 1u &&
+            value[0] == L'1';
+    }();
+    return enabled;
+}
+
+inline bool IsUiTraceFrame(UINT scene, UINT64 present) noexcept
+{
+    // A sampled early UI interval is preserved separately; later 3D traffic
+    // cannot evict the terms/setup draws. No GPU work or file I/O per draw.
+    return UiTraceRequested() && scene == 1u && present && (present & 31ull) == 1ull;
+}
+
+inline Ring* UiRing() noexcept
+{
+    static Ring* const ring = []() noexcept -> Ring* {
+        if (!UiTraceRequested()) return nullptr;
+        wchar_t path[32768]{};
+        const DWORD n = GetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", path, 32768);
+        if (!n || n >= 32750) return nullptr;
+        constexpr wchar_t suffix[] = L".ui.bin";
+        for (size_t i = 0; i < sizeof(suffix) / sizeof(wchar_t); ++i) path[n + i] = suffix[i];
+        return OpenBuffer<kCapacity>(path, 2u);
+    }();
+    return ring;
+}
+
 inline bool GeometryBindingsRequested() noexcept
 {
     static const bool enabled = []() noexcept {
@@ -155,6 +194,17 @@ inline bool WriteEntry(Entry& row, LONG64 seq, UINT64 tick, UINT32 tid, UINT32 k
     for (UINT i = 0; i < 7u; ++i) row.args[i] = args[i];
     InterlockedExchange64(&row.sequence, seq);
     return true;
+}
+
+inline void NoteUi(Kind kind, UINT64 a=0, UINT64 b=0, UINT64 c=0, UINT64 d=0,
+                   UINT64 e=0, UINT64 f=0, UINT64 g=0) noexcept
+{
+    auto* ring = UiRing();
+    if (!ring) return;
+    const LONG64 seq = InterlockedIncrement64(&ring->next);
+    auto& row = ring->entries[(static_cast<UINT64>(seq)-1) % kCapacity];
+    const UINT64 args[]{a,b,c,d,e,f,g};
+    WriteEntry(row, seq, GetTickCount64(), GetCurrentThreadId(), kind, args);
 }
 
 struct CaptureWindow {

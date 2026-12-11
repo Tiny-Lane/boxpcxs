@@ -1141,6 +1141,23 @@ struct ScarlettPassProbeCapture final {
         return enabled && IsEnabled();
     }
 
+    // Restrict the existing compute slots to a named producer when requested.
+    // A malformed nonempty selector matches nothing rather than capturing an
+    // unrelated dispatch. The full digest follows the PCSH source identity.
+    static bool MatchesComputeShader(const ShaderDigest& shader) noexcept {
+        struct Selector {
+            bool enabled = false;
+            std::optional<ShaderDigest> digest;
+        };
+        static const Selector selected = []() noexcept {
+            wchar_t raw[65]{};
+            const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_COMPUTE_SHADER", raw,
+                static_cast<DWORD>(std::size(raw)));
+            return Selector{len != 0u, ParseExposureDigest(raw, len)};
+        }();
+        return !selected.enabled || (selected.digest && shader == *selected.digest);
+    }
+
     static bool IsSelectedGraphicsShader(const ShaderDigest& shader) noexcept {
         static const auto selected = []() noexcept -> std::optional<ShaderDigest> {
             wchar_t raw[65]{};
@@ -1779,7 +1796,9 @@ struct ScarlettPassProbeCapture final {
     static Microsoft::WRL::ComPtr<IUnknown> TryRecordComputeTarget(
         ID3D12Device& dev, ID3D12GraphicsCommandList& cmd, ScarlettCaptureFrame frame,
         ID3D12Resource& resource, DXGI_FORMAT format, UINT subresource, UINT z, bool volume,
-        UINT64 bindingToken, UINT64 writeEpoch, UINT64 shader) noexcept
+        UINT64 bindingToken, UINT64 writeEpoch, UINT64 shader,
+        const ShaderDigest* digest = nullptr, UINT writerOp = UINT_MAX,
+        const void* writerPso = nullptr) noexcept
     {
         const UINT seq = ReserveProbe(frame, volume ? ProbeKind::VolumeCompute : ProbeKind::SmallCompute);
         if (seq == kMaxProbesPerFrame) return {};
@@ -1798,6 +1817,13 @@ struct ScarlettPassProbeCapture final {
         target.sourceBindingToken = bindingToken;
         target.sourceWriteEpoch = writeEpoch;
         target.shader = shader;
+        if (digest) {
+            target.writerDigest = *digest;
+            target.writerOp = writerOp;
+            target.writerPso = reinterpret_cast<uintptr_t>(writerPso);
+        }
+        // Retain the actual native UAV independently of the descriptor table.
+        target.retainedExposureSource = &resource;
         Microsoft::WRL::ComPtr<IUnknown> out;
         out.Attach(lease);
         return out;

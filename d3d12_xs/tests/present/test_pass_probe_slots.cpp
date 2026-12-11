@@ -7,8 +7,19 @@ int main()
     using Kind = Probe::ProbeKind;
     if (!SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES", L"184,187") ||
         !SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", L".") ||
-        !SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXTERNAL", L"0")) return 1;
-    if (!Probe::IsEnabled() || Probe::WantsExternalTargets()) return 1;
+        !SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXTERNAL", L"0") ||
+        !SetEnvironmentVariableW(L"PC_COMPAT_D3D12_CAPTURE_UI_TRACE", L"1") ||
+        !SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_COMPUTE_SHADER",
+            L"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")) return 1;
+    if (!Probe::IsEnabled() || Probe::WantsExternalTargets() ||
+        !pc_compat::sync_diag::IsUiTraceFrame(1u, 33ull) ||
+        pc_compat::sync_diag::IsUiTraceFrame(1u, 34ull) ||
+        pc_compat::sync_diag::IsUiTraceFrame(2u, 33ull)) return 1;
+    auto sha = Probe::ParseExposureDigest(
+        L"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 64u);
+    if (!sha || !Probe::MatchesComputeShader(*sha)) return 1;
+    sha->back() ^= 1u;
+    if (Probe::MatchesComputeShader(*sha)) return 1;
     constexpr UINT exhausted = Probe::kMaxProbesPerFrame;
     static_assert(Probe::kCloseProbeSlots == 10u && Probe::kGeneralCloseProbeSlots == 9u &&
         Probe::kReservedHdrCloseSlot == 9u && Probe::kReservedHdrCloseSlots == 1u &&

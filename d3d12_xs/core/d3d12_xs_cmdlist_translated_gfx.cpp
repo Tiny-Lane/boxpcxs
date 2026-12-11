@@ -1467,6 +1467,56 @@ void TraceGeometryRead(TranslatedResolvers& state, UINT target, GeometryReadKind
         state.list.recordingGeneration, binding, sync_diag::Ptr(&buffer), begin, begin + bytes, baseVa + begin);
 }
 
+void TraceProbeGraphicsTable(TranslatedResolvers& state,
+    const ScarlettDescriptorBridge::DynamicTableLease* lease, UINT rootSlot, UINT span,
+    std::span<const uint32_t> indices = {}) noexcept
+{
+    if (!state.plan.hasPs || !state.list.activePassShared) return;
+    const auto frame = state.list.activePassShared->NextCaptureFrame();
+    const bool ui = sync_diag::IsUiTraceFrame(frame.scene, frame.present);
+    const bool selected = ScarlettPassProbeCapture::IsSelectedGraphicsShader(state.plan.psSha256) &&
+        ScarlettPassProbeCapture::IsTarget3dFrame(frame.scene) && sync_diag::IsActive();
+    if (!ui && !selected) return;
+    const auto note = ui ? &sync_diag::NoteUi : &sync_diag::Note;
+    const UINT op = state.list.recentOpTotal - (state.isIndirect ? 1u : 0u);
+    const UINT64 list = sync_diag::Ptr(state.list.desktop.Get());
+    const UINT64 gen = state.list.recordingGeneration;
+    const auto* summary = lease ? lease->ResourceAccessSummary().get() : nullptr;
+    const auto inScope = [&](UINT slot) noexcept {
+        return slot < span && (indices.empty() ||
+            std::find(indices.begin(), indices.end(), slot) != indices.end());
+    };
+    const auto packedSlot = [&](UINT slot) noexcept {
+        return UINT64(op) | (UINT64(rootSlot & 0xffu) << 32u) | (UINT64(slot) << 40u);
+    };
+    UINT count = 0u;
+    bool truncated = false;
+    if (summary) {
+        for (const auto& e : summary->textureEntries) {
+            if (!inScope(e.slot)) continue;
+            if (count++ >= 64u) { truncated = true; break; }
+            note(sync_diag::ProbeGraphicsTexture, list, gen, packedSlot(e.slot),
+                sync_diag::Ptr(e.resource), e.titleAddr,
+                UINT64(e.firstMipLevel) | (UINT64(e.firstArraySlice) << 32u),
+                UINT64(e.viewFormat) | (UINT64(e.viewDimension) << 32u) |
+                    (UINT64(e.isUav) << 40u) | (UINT64(e.viewKnown) << 41u) |
+                    (UINT64(e.planeSlice) << 48u));
+        }
+        for (const auto& e : summary->bufferEntries) {
+            if (!inScope(e.relativeSlot)) continue;
+            if (count++ >= 64u) { truncated = true; break; }
+            note(sync_diag::ProbeGraphicsBuffer, list, gen, packedSlot(e.relativeSlot),
+                sync_diag::Ptr(e.nativeBuffer), e.titleBaseAddr,
+                e.nativeBaseOffset + e.byteOffset, e.byteLength);
+        }
+    }
+    note(sync_diag::ProbeGraphicsCoverage, list, gen, packedSlot(0u), frame.present, span, count,
+        UINT64(summary != nullptr) |
+        (UINT64(summary && summary->hasCompleteTextureAccess) << 1u) |
+        (UINT64(summary && summary->HasUnresolvedBufferSrvs()) << 2u) |
+        (UINT64(truncated) << 3u));
+}
+
 void TraceGeometryTable(TranslatedResolvers& state,
                         const ScarlettDescriptorBridge::DynamicTableLease* lease,
                         UINT rootSlot, UINT span, std::span<const uint32_t> indices = {}) noexcept
@@ -1935,8 +1985,11 @@ try
         resolvedCount = (std::min)(resolvedCount, lease->Count());
         refreshAccessLease = lease.Get();
     }
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && tableMayAccessBufferSrv) {
-        TraceGeometryTable(state, lease.Get(), request.tableSlot, resolvedCount);
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        TraceProbeGraphicsTable(state, lease.Get(), request.tableSlot, resolvedCount);
+        if (tableMayAccessBufferSrv) {
+            TraceGeometryTable(state, lease.Get(), request.tableSlot, resolvedCount);
+        }
     }
     // For a materialized bounded table, take one fresh snapshot for texture,
     // buffer and alias consumers. Larger or unreadable spans use their existing scans.
@@ -2560,6 +2613,7 @@ try
             return false;
         }
     }
+    TraceProbeGraphicsTable(state, retainedLease, req.tableSlot, out.resolvedSpan, req.relativeIndices);
     TraceGeometryTable(state, retainedLease, req.tableSlot, out.resolvedSpan, req.relativeIndices);
     return true;
 }
