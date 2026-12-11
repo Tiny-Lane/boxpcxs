@@ -1406,6 +1406,46 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
         }
     }
 
+    {
+        TempDirGuard directory;
+        if (directory.path.empty()) return false;
+        using DiskMode = TranslatedPipelineLibrary::DiskMode;
+        constexpr wchar_t previousKey[] = L"C_previous_prewarm_snapshot";
+        constexpr wchar_t replacementKey[] = L"C_replacement_prewarm_snapshot";
+        const auto absent = directory.path / L"readonly-absent";
+        {
+            TranslatedPipelineLibrary inspector(device, absent, 0u, 0u, true, DiskMode::ReadOnly);
+            if (FAILED(inspector.Status()) || inspector.CanPersistToDisk() ||
+                inspector.SaveIfDirty(true, true) != S_FALSE || std::filesystem::exists(absent)) {
+                std::fprintf(stderr, "FAIL: read-only prewarm created a cache directory\n");
+                return false;
+            }
+        }
+        {
+            TranslatedPipelineLibrary original(device, directory.path);
+            if (FAILED(original.Status()) || original.StorePipeline(previousKey, realPso.Get()) != S_OK ||
+                original.SaveIfDirty(true, true) != S_OK) return false;
+        }
+        auto canRead = [&](const wchar_t* key) {
+            TranslatedPipelineLibrary inspector(device, directory.path, 0u, 0u, true, DiskMode::ReadOnly);
+            ComPtr<ID3D12PipelineState> pso;
+            return inspector.TryLoadCompute(key, csDesc, IID_PPV_ARGS(pso.GetAddressOf())) == S_OK && pso;
+        };
+        for (const bool commit : {false, true}) {
+            TranslatedPipelineLibrary replacement(device, directory.path, 0u, 0u, false, DiskMode::DeferredPublish);
+            if (FAILED(replacement.Status()) || replacement.StorePipeline(replacementKey, realPso.Get()) != S_OK ||
+                replacement.SaveIfDirty(true, true) != S_FALSE || !canRead(previousKey) || canRead(replacementKey) ||
+                (commit && replacement.PublishPrewarmSnapshot() != S_OK)) {
+                std::fprintf(stderr, "FAIL: forced prewarm did not preserve the previous snapshot until commit\n");
+                return false;
+            }
+        }
+        if (canRead(previousKey) || !canRead(replacementKey)) {
+            std::fprintf(stderr, "FAIL: explicit prewarm publish did not atomically replace the snapshot\n");
+            return false;
+        }
+    }
+
     // Read what a second instance sees after an interrupted legacy append
     // followed by a successful immediate observation in the writer.
     {

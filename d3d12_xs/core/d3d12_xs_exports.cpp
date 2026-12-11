@@ -10,7 +10,9 @@
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_root_signature_cache.h"
 
+#include <climits>
 #include <fstream>
+#include <string_view>
 
 
 namespace pc_compat::d3d12_internal {
@@ -1593,12 +1595,49 @@ try
     using namespace pc_compat::d3d12_internal;
     using namespace pc_compat::translated_shader_cache;
     if (!manifest || !*manifest) return E_INVALIDARG;
+    // These process-local settings belong to the dedicated prewarm worker.
+    // Gameplay keeps the regular high-performance device selection path.
+    wchar_t operation[16]{};
+    const DWORD operationLength = GetEnvironmentVariableW(
+        L"PC_COMPAT_D3D12_HOST_PREWARM_MODE", operation, static_cast<DWORD>(std::size(operation)));
+    HostComputePrewarmMode mode = HostComputePrewarmMode::Warm;
+    if (operationLength != 0u) {
+        if (graphics || operationLength >= std::size(operation)) return E_INVALIDARG;
+        const std::wstring_view value(operation, operationLength);
+        if (value == L"inspect") mode = HostComputePrewarmMode::Inspect;
+        else if (value == L"force") mode = HostComputePrewarmMode::Force;
+        else if (value == L"force-save") mode = HostComputePrewarmMode::ForceSave;
+        else return E_INVALIDARG;
+    }
     const auto& rt = Runtime();
     if (!rt.createDevice) return rt.D3D12UnavailableStatus();
+    wchar_t adapterName[16]{};
+    const DWORD adapterLength = GetEnvironmentVariableW(
+        L"PC_COMPAT_D3D12_HOST_PREWARM_ADAPTER", adapterName, static_cast<DWORD>(std::size(adapterName)));
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    if (adapterLength != 0u) {
+        if (adapterLength >= std::size(adapterName)) return E_INVALIDARG;
+        const std::wstring_view selection(adapterName, adapterLength);
+        Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+        HRESULT adapterHr = CreateDxgiFactory4(rt, factory);
+        if (FAILED(adapterHr)) return adapterHr;
+        if (selection == L"warp") {
+            adapterHr = factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter));
+        } else {
+            uint64_t index = 0u;
+            for (const wchar_t digit : selection) {
+                if (digit < L'0' || digit > L'9') return E_INVALIDARG;
+                index = index * 10u + static_cast<unsigned>(digit - L'0');
+                if (index > UINT_MAX) return E_INVALIDARG;
+            }
+            adapterHr = factory->EnumAdapters1(static_cast<UINT>(index), adapter.GetAddressOf());
+        }
+        if (FAILED(adapterHr) || !adapter) return FAILED(adapterHr) ? adapterHr : E_FAIL;
+    }
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     D3D_FEATURE_LEVEL level{};
     bool warp = false;
-    HRESULT hr = CreateBestDesktopDevice(rt, nullptr, device, level, warp);
+    HRESULT hr = CreateBestDesktopDevice(rt, adapter.Get(), device, level, warp);
     if (FAILED(hr) || !device) return FAILED(hr) ? hr : E_FAIL;
     ScopedDeviceTranslationCacheCleanup cacheCleanup(device.Get());
     auto& pack = PackCache::DefaultInstance();
@@ -1606,9 +1645,14 @@ try
     std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>> samplerRoots;
     hr = pack.PrimeStaticSamplers(device.Get(), samplerRoots);
     if (FAILED(hr)) return hr;
+    wchar_t staticSamplerDisk[2]{};
+    const bool requireStaticSamplerDisk = GetEnvironmentVariableW(
+        L"PC_COMPAT_D3D12_HOST_PREWARM_STATIC_SAMPLER_DISK", staticSamplerDisk,
+        static_cast<DWORD>(std::size(staticSamplerDisk))) == 1u && staticSamplerDisk[0] == L'1';
     hr = graphics
         ? pc_compat::translated_gfx::RunHostGraphicsPrewarm(device.Get(), pack, std::filesystem::path(manifest))
-        : RunHostComputePrewarm(device.Get(), pack, std::filesystem::path(manifest));
+        : RunHostComputePrewarm(device.Get(), pack, std::filesystem::path(manifest), mode,
+                                requireStaticSamplerDisk);
     // The sampler roots and per-device caches are destroyed before the
     // native device. Its teardown may finish persisting the driver cache.
     return hr;

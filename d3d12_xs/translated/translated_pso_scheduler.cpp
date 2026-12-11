@@ -3653,16 +3653,20 @@ HRESULT RunHostComputePrewarm(
     ID3D12Device* device,
     const PackCache& pack,
     const std::filesystem::path& manifest,
-    std::shared_ptr<TranslatedPipelineLibrary> library) noexcept
+    HostComputePrewarmMode mode,
+    bool requireStaticSamplerDiskCache) noexcept
 try
 {
     if (!device || !pack.IsLoaded() || !manifest.is_absolute()) return E_INVALIDARG;
     const bool persist = pso_internal::WantsHostPrewarmLibrary();
+    const bool inspect = mode == HostComputePrewarmMode::Inspect;
+    const bool replace = mode == HostComputePrewarmMode::Force || mode == HostComputePrewarmMode::ForceSave;
+    if ((replace && !persist) || (requireStaticSamplerDiskCache && !(persist || inspect))) return E_INVALIDARG;
     std::ifstream input(manifest, std::ios::binary);
     if (!input) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     std::vector<compute_warm::TargetIdentity> identities;
     if (!compute_warm::ParseManifest(input, identities,
-            persist || library ? compute_warm::kMaxPersistentTargets : compute_warm::kMaxTargets))
+            persist || inspect ? compute_warm::kMaxPersistentTargets : compute_warm::kMaxTargets))
         return E_INVALIDARG;
     input.close();
     std::vector<const PackIndexEntry*> entries;
@@ -3674,7 +3678,8 @@ try
     }
     // Optionally open the shared .psolib when requested via environment variable
     // while keeping isolated driver-cache warming (library == nullptr) default.
-    if (persist && !library) {
+    std::shared_ptr<TranslatedPipelineLibrary> library;
+    if (persist || inspect) {
         wchar_t cacheDirBuf[32768]{};
         const DWORD dirLen = GetEnvironmentVariableW(
             L"PC_COMPAT_D3D12_PSO_CACHE_DIR", cacheDirBuf, static_cast<DWORD>(std::size(cacheDirBuf)));
@@ -3682,15 +3687,21 @@ try
             ? std::filesystem::path(cacheDirBuf)
             : std::filesystem::path(detail::ResolveDefaultPackPath()).parent_path();
         if (cacheDir.empty()) return E_INVALIDARG;
-        library = std::make_shared<TranslatedPipelineLibrary>(device, cacheDir);
+        using DiskMode = TranslatedPipelineLibrary::DiskMode;
+        const auto diskMode = inspect ? DiskMode::ReadOnly : replace ? DiskMode::DeferredPublish : DiskMode::Normal;
+        library = std::make_shared<TranslatedPipelineLibrary>(device, cacheDir, 0u, 0u,
+            mode != HostComputePrewarmMode::Force, diskMode);
         if (FAILED(library->Status())) return library->Status();
-        if (!library->CanPersistToDisk()) return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if (persist && !inspect && !library->CanPersistToDisk()) return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if (requireStaticSamplerDiskCache && !library->StaticSamplerDiskCacheAllowed()) return E_NOTIMPL;
     }
-    pso_internal::HostPrewarmReport report(manifest, identities.size());
+    pso_internal::HostPrewarmReport report(manifest, identities.size(), inspect);
     if (!report.Ready()) return E_FAIL;
     // Construct the compiler last so exceptional exits join workers before
     // the report stream, target list and completion state are destroyed.
     AsyncPsoCompiler compiler(library, 0u, /*dedicatedHost=*/true);
+    PsoBuildExecutionOptions execution{};
+    execution.inspectOnly = inspect;
     for (size_t i = 0; i < identities.size(); ++i) {
         report.Acquire();
         const std::string_view identity = identities[i].hex;
@@ -3709,10 +3720,10 @@ try
             std::make_shared<PreparedComputePso>(), ComputePsoStorePolicy::OnlyWhenDiskEligible,
             phaseOptions, {}, finish);
         std::wstring key(identity.begin(), identity.end());
-        const HRESULT submitHr = compiler.SubmitPhased(std::move(key), std::move(phases), {});
+        const HRESULT submitHr = compiler.SubmitPhased(std::move(key), std::move(phases), execution);
         if (FAILED(submitHr)) finish(submitHr, {}, false, false);
     }
-    return report.Finish(compiler);
+    return report.Finish(compiler, replace ? library.get() : nullptr);
 }
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 catch (...) { return E_FAIL; }

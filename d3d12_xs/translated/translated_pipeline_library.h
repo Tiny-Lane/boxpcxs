@@ -244,6 +244,7 @@ struct PsoWorkerPoolTelemetry {
 
 class TranslatedPipelineLibrary {
 public:
+    enum class DiskMode : uint8_t { Normal, ReadOnly, DeferredPublish };
     // Zero driverVersion queries the selected adapter; D3D12 also validates native blobs.
     // An empty cacheDirectory keeps the pipeline library in memory.
     // The cache directory has one writer. Other instances can read the
@@ -251,7 +252,7 @@ public:
     // Pass openExisting = false to start from a clean empty library (e.g. --force rebuild).
     TranslatedPipelineLibrary(ID3D12Device* device, const std::filesystem::path& cacheDirectory,
                               uint64_t driverVersion = 0, uint32_t flags = 0,
-                              bool openExisting = true);
+                              bool openExisting = true, DiskMode diskMode = DiskMode::Normal);
     ~TranslatedPipelineLibrary();
     TranslatedPipelineLibrary(const TranslatedPipelineLibrary&) = delete;
     TranslatedPipelineLibrary& operator=(const TranslatedPipelineLibrary&) = delete;
@@ -259,6 +260,9 @@ public:
     [[nodiscard]] HRESULT Status() const noexcept;
     [[nodiscard]] const std::filesystem::path& Path() const noexcept;
     [[nodiscard]] bool CanPersistToDisk() const noexcept;
+    // A forced prewarm replaces the previous snapshot only after all targets
+    // and their queued library stores have succeeded.
+    HRESULT PublishPrewarmSnapshot() noexcept;
     [[nodiscard]] PipelineLibraryTelemetry Telemetry() const noexcept;
     [[nodiscard]] bool StaticSamplerDiskCacheAllowed() const noexcept;
     [[nodiscard]] bool IsWarmLibrary() const noexcept;
@@ -575,9 +579,10 @@ HRESULT BuildComputePsoUnified(
 // Explicit prewarm-only process: use the same device, root synthesis and
 // compiler as gameplay, without returning a device to the title. The caller
 // must terminate the dedicated prewarm process after releasing the device.
+enum class HostComputePrewarmMode : uint8_t { Warm, Inspect, Force, ForceSave };
 HRESULT RunHostComputePrewarm(ID3D12Device* device, const PackCache& pack,
-                              const std::filesystem::path& manifest,
-                              std::shared_ptr<TranslatedPipelineLibrary> library = nullptr) noexcept;
+                              const std::filesystem::path& manifest, HostComputePrewarmMode mode,
+                              bool requireStaticSamplerDiskCache) noexcept;
 
 // Per-PSO lazy compute materializer with atomic fast path and per-entry mutex
 // (never holds a global lock during driver PSO compilation).

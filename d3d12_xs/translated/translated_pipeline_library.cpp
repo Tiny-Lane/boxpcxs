@@ -825,6 +825,7 @@ struct TranslatedPipelineLibrary::Impl {
     std::filesystem::path path;
     FileHandle writerLease;
     HRESULT writerStatus = S_FALSE;
+    DiskMode diskMode = DiskMode::Normal;
     PipelineCacheHeader header;
     HRESULT status = E_INVALIDARG;
     bool staticSamplerDiskCacheAllowed = false;
@@ -930,10 +931,12 @@ struct TranslatedPipelineLibrary::Impl {
                 return;
             }
             const auto root = path.parent_path();
-            writerStatus = AcquirePipelineCacheWriter(root, writerLease);
-            if (writerStatus == S_OK) {
-                (void)detail::SweepStalePipelineLibraryTempFiles(root);
-                warmCompute.writable = slowCompute.writable = true;
+            if (diskMode != DiskMode::ReadOnly) {
+                writerStatus = AcquirePipelineCacheWriter(root, writerLease);
+                if (writerStatus == S_OK && diskMode == DiskMode::Normal) {
+                    (void)detail::SweepStalePipelineLibraryTempFiles(root);
+                    warmCompute.writable = slowCompute.writable = true;
+                }
             }
             warmCompute.path = root / L"warm_compute_psos.txt";
             slowCompute.path = root / L"slow_compute_psos.txt";
@@ -1722,9 +1725,11 @@ TranslatedPipelineLibrary::TranslatedPipelineLibrary(
     const std::filesystem::path& cacheDirectory,
     uint64_t driverVersion,
     uint32_t flags,
-    bool openExisting)
+    bool openExisting,
+    DiskMode diskMode)
     : impl_(std::make_unique<Impl>())
 {
+    impl_->diskMode = diskMode;
     impl_->Open(device, cacheDirectory, driverVersion, flags, openExisting);
 }
 
@@ -1961,6 +1966,7 @@ catch (...) {
 HRESULT TranslatedPipelineLibrary::SaveIfDirty(bool force, bool forceRewrite) noexcept
 try
 {
+    if (impl_->diskMode != DiskMode::Normal) return S_FALSE;
     return impl_->Save(force, forceRewrite);
 }
 catch (const std::bad_alloc&) {
@@ -1969,6 +1975,17 @@ catch (const std::bad_alloc&) {
 catch (...) {
     return E_FAIL;
 }
+
+HRESULT TranslatedPipelineLibrary::PublishPrewarmSnapshot() noexcept
+try
+{
+    if (impl_->diskMode != DiskMode::DeferredPublish || !CanPersistToDisk()) return E_UNEXPECTED;
+    const HRESULT status = impl_->DrainPendingStores();
+    if (FAILED(status)) return status;
+    return impl_->Save(true, true);
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+catch (...) { return E_FAIL; }
 
 void TranslatedPipelineLibrary::RecordInFlightCoalesced() noexcept { impl_->inFlightCoalescedCount.fetch_add(1, std::memory_order_relaxed); }
 void TranslatedPipelineLibrary::RecordQueueWaitUs(uint64_t elapsedUs) noexcept { impl_->queueWaitTiming.Record(elapsedUs); }

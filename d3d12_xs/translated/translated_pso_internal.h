@@ -62,7 +62,8 @@ inline bool WantsHostPrewarmLibrary() noexcept
 // pipeline objects for the dedicated single-writer prewarm commands.
 class HostPrewarmReport {
 public:
-    HostPrewarmReport(const std::filesystem::path& manifest, size_t targets)
+    HostPrewarmReport(const std::filesystem::path& manifest, size_t targets, bool inspect = false)
+        : inspect_(inspect)
     {
         auto path = manifest;
         path += L".result";
@@ -80,14 +81,15 @@ public:
     void Record(std::string_view sha, HRESULT hr, bool hasPso, bool cached, double ms)
     {
         const bool ok = SUCCEEDED(hr) && hasPso;
+        const bool missing = inspect_ && hr == S_FALSE && !hasPso;
         const std::lock_guard lock(mutex_);
-        if (!ok && SUCCEEDED(firstFailure_)) firstFailure_ = FAILED(hr) ? hr : E_FAIL;
-        result_ << "RESULT " << sha << (ok ? (cached ? " cached " : " warmed ") : " failed ")
+        if (!ok && !missing && SUCCEEDED(firstFailure_)) firstFailure_ = FAILED(hr) ? hr : E_FAIL;
+        result_ << "RESULT " << sha << (missing ? " missing " : ok ? (cached ? " cached " : " warmed ") : " failed ")
             << ms << '\n' << std::flush;
         --inFlight_;
         ready_.notify_one();
     }
-    HRESULT Finish(AsyncPsoCompiler& compiler)
+    HRESULT Finish(AsyncPsoCompiler& compiler, TranslatedPipelineLibrary* stagedLibrary = nullptr)
     {
         {
             std::unique_lock lock(mutex_);
@@ -95,6 +97,10 @@ public:
         }
         const HRESULT stopped = compiler.Shutdown();
         if (FAILED(stopped) && SUCCEEDED(firstFailure_)) firstFailure_ = stopped;
+        if (stagedLibrary && SUCCEEDED(firstFailure_)) {
+            const HRESULT published = stagedLibrary->PublishPrewarmSnapshot();
+            if (FAILED(published)) firstFailure_ = published;
+        }
         result_ << "HOST_END elapsed_ms=" << ElapsedUs(start_) / 1000u
             << " hr=" << static_cast<uint32_t>(firstFailure_) << '\n' << std::flush;
         return result_ ? firstFailure_ : E_FAIL;
@@ -107,6 +113,7 @@ private:
     std::condition_variable ready_;
     size_t inFlight_ = 0u;
     HRESULT firstFailure_ = S_OK;
+    const bool inspect_;
 };
 
 struct ScopedBucketWaitSlice {
