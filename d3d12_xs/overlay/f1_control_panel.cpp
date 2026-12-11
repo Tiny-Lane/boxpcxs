@@ -1743,23 +1743,18 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
         hasAnyRow = true;
     }
 
-    // CPU / GPU ms and GPU utilization.
+    // Present-slot wait and available GPU timing for the current scene class.
     if (config_.overlayShowCpuGpu) {
-        char cpuBuf[32] = "N/A";
+        char waitBuf[32] = "N/A";
         char gpuBuf[48] = "N/A";
-        if (data.cpuMs > 0.0) {
-            std::snprintf(cpuBuf, sizeof(cpuBuf), "%.1f ms", data.cpuMs);
+        if (data.presentSlotWaitMs >= 0.0) {
+            std::snprintf(waitBuf, sizeof(waitBuf), "%.2f ms", data.presentSlotWaitMs);
         }
-        if (data.gpuMs > 0.0 && data.gpuBusyPct >= 0.0) {
-            const double pct = std::clamp(data.gpuBusyPct, 0.0, 100.0);
-            std::snprintf(gpuBuf, sizeof(gpuBuf), "%.1f ms (%.0f%%)", data.gpuMs, pct);
-        } else if (data.gpuMs > 0.0) {
-            std::snprintf(gpuBuf, sizeof(gpuBuf), "%.1f ms", data.gpuMs);
-        } else if (data.gpuBusyPct >= 0.0) {
-            const double pct = std::clamp(data.gpuBusyPct, 0.0, 100.0);
-            std::snprintf(gpuBuf, sizeof(gpuBuf), "%.0f%% busy", pct);
+        if (data.is3d && data.gpu3dBusyPct >= 0.0) {
+            const double pct = std::clamp(data.gpu3dBusyPct, 0.0, 100.0);
+            std::snprintf(gpuBuf, sizeof(gpuBuf), "%.1f ms (%.0f%%)", data.gpu3dActiveAvgMs, pct);
         }
-        ImGui::Text("CPU: %s  |  GPU: %s", cpuBuf, gpuBuf);
+        ImGui::Text("Slot wait: %s  |  %s: %s", waitBuf, data.is3d ? "GPU 3D avg" : "GPU UI", gpuBuf);
         hasAnyRow = true;
     }
 
@@ -2117,7 +2112,7 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
             struct OverlayCheck { const char* label; bool* flag; };
             const OverlayCheck checks[] = {
                 {"FPS & Frame Graph",  &config_.overlayShowPerfGraph},
-                {"CPU / GPU & Busy %", &config_.overlayShowCpuGpu},
+                {"Slot wait / GPU timing", &config_.overlayShowCpuGpu},
                 {"Draw / Disp / Mesh", &config_.overlayShowDraws},
                 {"DXGI VRAM & ReBAR",  &config_.overlayShowVram},
                 {"Process Memory",     &config_.overlayShowProcessMem},

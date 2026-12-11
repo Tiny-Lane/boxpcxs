@@ -51,9 +51,9 @@ struct F1PanelFrameData {
     // Frame timing and scene classification.
     double fps = 0.0;
     double frameMs = 0.0;
-    double cpuMs = 0.0;       // <= 0.0 hides or marks unavailable.
-    double gpuMs = 0.0;       // <= 0.0 hides or marks unavailable.
-    double gpuBusyPct = -1.0; // < 0.0 hides; >= 0.0 clamped to [0, 100].
+    double presentSlotWaitMs = -1.0; // Fence wait for this Present's copy slot only.
+    double gpu3dActiveAvgMs = 0.0;   // Process-wide average over completed 3D frames.
+    double gpu3dBusyPct = -1.0;     // < 0.0 marks unavailable.
     uint64_t frameIndex = 0u;
     bool is3d = false;
 

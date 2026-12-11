@@ -239,12 +239,9 @@ struct ScarlettPresenter::OverlayRuntime {
         if (emaFrameMs > 1e-4) {
             data.fps = 1000.0 / emaFrameMs;
         }
-        if (data.frameMs > 0.0) {
-            const UINT64 freq = ScarlettPresenter::QueryPerfFreqCachedPresenter();
-            const double waitMs = (freq > 0ull)
-                ? (static_cast<double>(waitTicks) * 1000.0 / static_cast<double>(freq))
-                : 0.0;
-            data.cpuMs = (data.frameMs > waitMs) ? (data.frameMs - waitMs) : 0.0;
+        const UINT64 freq = ScarlettPresenter::QueryPerfFreqCachedPresenter();
+        if (freq > 0ull) {
+            data.presentSlotWaitMs = static_cast<double>(waitTicks) * 1000.0 / static_cast<double>(freq);
         }
         data.frameIndex = (ext.frameIndex != 0u)
             ? ext.frameIndex
@@ -256,12 +253,13 @@ struct ScarlettPresenter::OverlayRuntime {
         data.gbufferDraws = ext.gbDraws;
         data.uiDraws = ext.uiDraws;
 
-        const GpuUtilizationSnapshot gpuSnap =
-            GetScarlettGpuTimestampProfile().GetUtilizationSnapshot3d();
-        if (gpuSnap.activeSubmitCount3d > 0ull) {
-            data.gpuMs = gpuSnap.activeGpuMs;
-            if (gpuSnap.frameSamples3d > 0ull) {
-                data.gpuBusyPct = gpuSnap.gpuBusyPct;
+        // These counters cover completed 3D work only. An ongoing UI frame
+        // must never display the preceding scene's average as its GPU time.
+        if (data.is3d) {
+            const auto gpuSnap = GetScarlettGpuTimestampProfile().GetUtilizationSnapshot3d();
+            if (gpuSnap.activeSubmitCount3d > 0ull && gpuSnap.frameSamples3d > 0ull) {
+                data.gpu3dActiveAvgMs = gpuSnap.activeGpuMs;
+                data.gpu3dBusyPct = gpuSnap.gpuBusyPct;
             }
         }
 

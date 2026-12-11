@@ -913,6 +913,11 @@ HRESULT HeldQueueHub::WaitForRetained(
     const auto references = [list, allocator](const QueueSubmissionPacket& packet) noexcept {
         return list ? packet.References(list) : allocator ? packet.References(allocator) : true;
     };
+    const auto matches = [list, allocator, &references](const HeldQueueState& state) noexcept {
+        if (!list && !allocator) return !state.ops.empty() || state.draining;
+        return (state.inFlight && references(*state.inFlight)) ||
+            std::any_of(state.ops.begin(), state.ops.end(), references);
+    };
     std::unique_lock lock(mutex_);
     for (;;) {
         if (IsDeviceRemovedObserved(&removed)) return removed;
@@ -920,16 +925,18 @@ HRESULT HeldQueueHub::WaitForRetained(
         const HRESULT status = queueStatus();
         if (FAILED(status)) return status;
         bool pending = false;
-        for (const auto& [candidate, state] : queues_) {
-            if (!state || (queue && candidate != queue)) continue;
-            const bool matches = (!list && !allocator)
-                ? (!state->ops.empty() || state->draining)
-                : ((state->inFlight && references(*state->inFlight)) ||
-                    std::any_of(state->ops.begin(), state->ops.end(), references));
-            if (!matches) continue;
-            const HRESULT failure = candidate->dependencyFailure.load(std::memory_order_acquire);
-            if (FAILED(failure)) return failure;
-            pending = true;
+        if (queue) {
+            // A queue-scoped wait already has the exact map key. Only list
+            // and allocator resets without a queue need a global scan.
+            const auto it = queues_.find(const_cast<ScarlettCommandQueue*>(queue));
+            pending = it != queues_.end() && it->second && matches(*it->second);
+        } else {
+            for (const auto& [candidate, state] : queues_) {
+                if (!state || !matches(*state)) continue;
+                const HRESULT failure = candidate->dependencyFailure.load(std::memory_order_acquire);
+                if (FAILED(failure)) return failure;
+                pending = true;
+            }
         }
         if (!pending) return S_OK;
         const auto now = std::chrono::steady_clock::now();

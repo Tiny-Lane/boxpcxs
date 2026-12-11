@@ -1576,14 +1576,14 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
     if (HeldQueueHub::Instance().HasRetainedWorkFor(self)) {
         // Present orders only its own queue and leaves a timed-out recording
         // retained for the producer to release later.
+        // This wait can dominate UI frames. Use the existing counters in
+        // Release telemetry so the wall time is available without tracing.
         g_presentHeldQueueWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
-        const UINT64 heldStart = timePresent ? queryPresentTicks() : 0ull;
+        const UINT64 heldStart = queryPresentTicks();
         const HRESULT flushHr = HeldQueueHub::Instance().WaitForRetained(self);
-        if (timePresent && heldStart != 0ull) {
-            const UINT64 heldEnd = queryPresentTicks();
-            if (heldEnd >= heldStart) {
-                g_presentHeldQueueWaitTicks.fetch_add(heldEnd - heldStart, std::memory_order_relaxed);
-            }
+        const UINT64 heldEnd = queryPresentTicks();
+        if (heldStart != 0ull && heldEnd >= heldStart) {
+            g_presentHeldQueueWaitTicks.fetch_add(heldEnd - heldStart, std::memory_order_relaxed);
         }
         if (FAILED(flushHr)) return flushHr;
     }
@@ -1591,13 +1591,11 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
     if (FAILED(dependencyHr)) return dependencyHr;
     g_presentWritebackWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
     {
-        const UINT64 wbStart = timePresent ? queryPresentTicks() : 0ull;
+        const UINT64 wbStart = queryPresentTicks();
         QueueWritebackTimeline::Instance().EnsureLanded(10u);
-        if (timePresent && wbStart != 0ull) {
-            const UINT64 wbEnd = queryPresentTicks();
-            if (wbEnd >= wbStart) {
-                g_presentWritebackWaitTicks.fetch_add(wbEnd - wbStart, std::memory_order_relaxed);
-            }
+        const UINT64 wbEnd = queryPresentTicks();
+        if (wbStart != 0ull && wbEnd >= wbStart) {
+            g_presentWritebackWaitTicks.fetch_add(wbEnd - wbStart, std::memory_order_relaxed);
         }
     }
     GpuValueSyncHub::Instance().CollectCompleted();
