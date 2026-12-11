@@ -4284,6 +4284,13 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.attrDedupInvalidExternalWrite = g_stats.attrDedupInvalidExternalWrite.load(std::memory_order_relaxed);
     s.attrListBindInvalidLocal = g_stats.attrListBindInvalidLocal.load(std::memory_order_relaxed);
     s.attrListBindInvalidUnrelated = g_stats.attrListBindInvalidUnrelated.load(std::memory_order_relaxed);
+    s.attrBindlessPlanRegMismatch = g_stats.attrBindlessPlanRegMismatch.load(std::memory_order_relaxed);
+    s.attrBindlessPlanRegRelated = g_stats.attrBindlessPlanRegRelated.load(std::memory_order_relaxed);
+    s.attrBindlessPlanRegUnrelated = g_stats.attrBindlessPlanRegUnrelated.load(std::memory_order_relaxed);
+    s.attrBindlessPlanRegUnknown = g_stats.attrBindlessPlanRegUnknown.load(std::memory_order_relaxed);
+    s.attrSummaryRegRelated = g_stats.attrSummaryRegRelated.load(std::memory_order_relaxed);
+    s.attrSummaryRegUnrelated = g_stats.attrSummaryRegUnrelated.load(std::memory_order_relaxed);
+    s.attrSummaryRegUnknown = g_stats.attrSummaryRegUnknown.load(std::memory_order_relaxed);
     s.deferredRegistryRecordFailures = g_stats.deferredRegistryRecordFailures.load(std::memory_order_relaxed);
     s.deferredRegistryCollectMismatches = g_stats.deferredRegistryCollectMismatches.load(std::memory_order_relaxed);
     {
@@ -4347,7 +4354,8 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu ctx=%llu bind=%llu exp=%llu fgt=%llu]) "
         "sumPlan(hit=%llu miss=%llu admit=%llu dedupWrite=%llu capture=%llu epochMiss=%llu) "
         "listCache(invalid=%llu/%llu miss=%llu ins=%llu evict=%llu) "
-        "defReg(recFail=%llu mism=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu) "
+        "defReg(recFail=%llu mism=%llu) bindlessAttr(regMis=%llu rel=%llu unrel=%llu unk=%llu) "
+        "summaryAttr(rel=%llu unrel=%llu unk=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu) "
         "tlsOcc(threads=%llu/%llu plan=%llu tok=%llu list=%llu dedup=%llu spans=%llu/%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
@@ -4403,6 +4411,13 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.listSlotEvictions),
         static_cast<unsigned long long>(s.deferredRegistryRecordFailures),
         static_cast<unsigned long long>(s.deferredRegistryCollectMismatches),
+        static_cast<unsigned long long>(s.attrBindlessPlanRegMismatch),
+        static_cast<unsigned long long>(s.attrBindlessPlanRegRelated),
+        static_cast<unsigned long long>(s.attrBindlessPlanRegUnrelated),
+        static_cast<unsigned long long>(s.attrBindlessPlanRegUnknown),
+        static_cast<unsigned long long>(s.attrSummaryRegRelated),
+        static_cast<unsigned long long>(s.attrSummaryRegUnrelated),
+        static_cast<unsigned long long>(s.attrSummaryRegUnknown),
         static_cast<unsigned long long>(s.tokenInspectHits),
         static_cast<unsigned long long>(s.tokenInspectMisses),
         static_cast<unsigned long long>(s.tokenInspectFillsKind1),

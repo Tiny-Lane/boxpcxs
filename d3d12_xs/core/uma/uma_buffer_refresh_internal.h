@@ -130,6 +130,13 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> attrDedupInvalidExternalWrite{0ull};
     std::atomic<UINT64> attrListBindInvalidLocal{0ull};
     std::atomic<UINT64> attrListBindInvalidUnrelated{0ull};
+    std::atomic<UINT64> attrBindlessPlanRegMismatch{0ull};
+    std::atomic<UINT64> attrBindlessPlanRegRelated{0ull};
+    std::atomic<UINT64> attrBindlessPlanRegUnrelated{0ull};
+    std::atomic<UINT64> attrBindlessPlanRegUnknown{0ull};
+    std::atomic<UINT64> attrSummaryRegRelated{0ull};
+    std::atomic<UINT64> attrSummaryRegUnrelated{0ull};
+    std::atomic<UINT64> attrSummaryRegUnknown{0ull};
     std::atomic<UINT64> deferredRegistryRecordFailures{0ull};
     std::atomic<UINT64> deferredRegistryCollectMismatches{0ull};
 };

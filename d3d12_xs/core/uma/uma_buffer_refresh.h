@@ -224,6 +224,13 @@ struct UmaBufferRefreshStats {
     UINT64 attrDedupInvalidExternalWrite = 0ull;
     UINT64 attrListBindInvalidLocal = 0ull;
     UINT64 attrListBindInvalidUnrelated = 0ull;
+    UINT64 attrBindlessPlanRegMismatch = 0ull;
+    UINT64 attrBindlessPlanRegRelated = 0ull;
+    UINT64 attrBindlessPlanRegUnrelated = 0ull;
+    UINT64 attrBindlessPlanRegUnknown = 0ull;
+    UINT64 attrSummaryRegRelated = 0ull;
+    UINT64 attrSummaryRegUnrelated = 0ull;
+    UINT64 attrSummaryRegUnknown = 0ull;
     UINT64 deferredRegistryRecordFailures = 0ull;
     UINT64 deferredRegistryCollectMismatches = 0ull;
 };

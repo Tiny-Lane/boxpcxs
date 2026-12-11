@@ -577,6 +577,11 @@ HRESULT TryRefreshTableUmaBuffersFromSummaryImpl(
         ID3D12Resource* prevUnprojectedRes = nullptr;
         ScarlettResourceAddressRegistry::SpanMetadata prevUnprojectedMeta{};
         bool prevUnprojectedFound = false;
+        // Attribution for capture-epoch rechecks that complete the loop:
+        // fallback returns inside the loop are not classified.
+        const bool summaryRegAttribution = !regEpochMatchesCapture;
+        bool summarySawUnknown = false;
+        bool summarySawDifferent = false;
         try {
             for (const auto& entry : summary->bufferEntries) {
                 if (!HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ReadSrv) ||
@@ -596,6 +601,9 @@ HRESULT TryRefreshTableUmaBuffersFromSummaryImpl(
                     entry.byteLength == 0ull;
                 if (regEpochMatchesCapture && isUnregisteredAtCapture) {
                     continue;
+                }
+                if (summaryRegAttribution && entry.bindingToken == 0ull) {
+                    summarySawUnknown = true;
                 }
 
                 UINT64 baseAddr = 0ull;
@@ -634,6 +642,14 @@ HRESULT TryRefreshTableUmaBuffersFromSummaryImpl(
                         meta.backingBytes == 0ull || meta.offset >= meta.backingBytes) {
                         return noteFallback(g_stats.summaryFbBindingStale);
                     }
+                    if (summaryRegAttribution &&
+                        (meta.token != entry.bindingToken ||
+                         (isResolvedAtCapture &&
+                          (meta.baseAddress != entry.titleBaseAddr ||
+                           meta.backingBytes != entry.backingBytes ||
+                           meta.nativeBaseOffset != entry.nativeBaseOffset)))) {
+                        summarySawDifferent = true;
+                    }
                     baseAddr = meta.baseAddress;
                     backingBytes = meta.backingBytes;
                     bindingToken = meta.token;
@@ -659,7 +675,16 @@ HRESULT TryRefreshTableUmaBuffersFromSummaryImpl(
                             prevUnprojectedMeta.backingBytes != 0ull;
                     }
                     if (!prevUnprojectedFound) {
+                        if (summaryRegAttribution && entry.bindingToken != 0ull) {
+                            summarySawDifferent = true;
+                        }
                         continue;
+                    }
+                    if (summaryRegAttribution && entry.bindingToken != 0ull &&
+                        (prevUnprojectedMeta.token != entry.bindingToken ||
+                         (entry.titleBaseAddr != 0ull && prevUnprojectedMeta.baseAddress != entry.titleBaseAddr) ||
+                         (entry.backingBytes != 0ull && prevUnprojectedMeta.backingBytes != entry.backingBytes))) {
+                        summarySawDifferent = true;
                     }
                     baseAddr = prevUnprojectedMeta.baseAddress;
                     backingBytes = prevUnprojectedMeta.backingBytes;
@@ -719,6 +744,15 @@ HRESULT TryRefreshTableUmaBuffersFromSummaryImpl(
             if (FAILED(hr)) return hr;
             if (hr == S_FALSE) return noteFallback(g_stats.summaryFbUnresolvedBufSrv);
             needsSpanSort = true;
+        }
+        if (summaryRegAttribution) {
+            if (summarySawUnknown) {
+                g_stats.attrSummaryRegUnknown.fetch_add(1ull, std::memory_order_relaxed);
+            } else if (summarySawDifferent) {
+                g_stats.attrSummaryRegRelated.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                g_stats.attrSummaryRegUnrelated.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
         if (!isMirrorStillCurrent()) {
             return noteFallback(g_stats.summaryFbMirrorEpoch);
@@ -1325,6 +1359,8 @@ UINT RefreshBindlessHeapUmaBuffers(
         listSlot->bindlessAccess = {};
         if (observed.heapEpoch != 0ull) state = descriptors->AcquireBindlessDirectBufferState(visibleHeap);
     }
+    std::shared_ptr<const BindlessDeferredAccessPlan> attributionOldPlan;
+    bool attributionActive = false;
     if (state) {
         // A stable heap has one builder across recording threads. Descriptor
         // writers do not take this lock and advance their own structure epoch.
@@ -1336,6 +1372,22 @@ UINT RefreshBindlessHeapUmaBuffers(
             if (RecordBindlessDeferredAccess(localCtx, listSlot->bucketOpaque, plan)) {
                 markRegistered();
                 return 0u;
+            }
+        }
+        if (state->plan && state->plan->stamp != observed) {
+            // Attribution only when the registry epoch is the sole stamp
+            // difference; every other difference already has its own cause.
+            const auto& oldStamp = state->plan->stamp;
+            if ((observed.registryEpoch & 1ull) == 0ull &&
+                oldStamp.heapIdentity == observed.heapIdentity &&
+                oldStamp.heapEpoch == observed.heapEpoch &&
+                oldStamp.registryId == observed.registryId &&
+                oldStamp.registryEpoch != observed.registryEpoch &&
+                oldStamp.resetEpoch == observed.resetEpoch &&
+                oldStamp.refLossEpoch == observed.refLossEpoch &&
+                oldStamp.requireGpuReadOnlyUpload == observed.requireGpuReadOnlyUpload) {
+                attributionOldPlan = state->plan;
+                attributionActive = true;
             }
         }
     }
@@ -1469,6 +1521,66 @@ UINT RefreshBindlessHeapUmaBuffers(
     }
 
     const size_t mergedSpanCount = CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
+    if (attributionActive && attributionOldPlan) {
+        // Classify this rebuild before any reuse decision: unrelated when
+        // the rebuilt span set is identical and every token is still
+        // current, unknown when a proof input is missing, related otherwise.
+        g_stats.attrBindlessPlanRegMismatch.fetch_add(1ull, std::memory_order_relaxed);
+        bool unknown = attributionOldPlan->refs.empty() || observed != snapshot();
+        bool unrelated = !unknown;
+        if (!unknown) {
+            for (const auto& ref : attributionOldPlan->refs) {
+                if (ref.binding.token == 0ull) {
+                    unknown = true;
+                    break;
+                }
+            }
+        }
+        if (!unknown) {
+            if (attributionOldPlan->refs.size() != mergedSpanCount) {
+                unrelated = false;
+            } else {
+                struct SpanKey {
+                    ID3D12Resource* native = nullptr;
+                    UINT64 base = 0ull;
+                    UINT64 backing = 0ull;
+                    UINT64 begin = 0ull;
+                    UINT64 end = 0ull;
+                    UINT64 token = 0ull;
+                    UINT64 nativeOff = 0ull;
+                    bool projected = false;
+                    auto operator<=>(const SpanKey&) const = default;
+                    bool operator==(const SpanKey&) const = default;
+                };
+                std::vector<SpanKey> oldKeys;
+                std::vector<SpanKey> newKeys;
+                oldKeys.reserve(attributionOldPlan->refs.size());
+                newKeys.reserve(mergedSpanCount);
+                for (const auto& ref : attributionOldPlan->refs) {
+                    oldKeys.push_back(SpanKey{ref.nativeBuffer, ref.titleBaseAddr, ref.backingBytes,
+                        ref.begin, ref.end, ref.binding.token, ref.binding.nativeBaseOffset,
+                        ref.binding.isProjectedBuffer});
+                    if (!ref.binding.IsCurrent(ref.nativeBuffer)) unrelated = false;
+                }
+                for (size_t i = 0u; i < mergedSpanCount; ++i) {
+                    const auto& span = tls.tableSpans[i];
+                    newKeys.push_back(SpanKey{span.res, span.baseAddress, span.backingBytes,
+                        span.begin, span.end, span.bindingToken, span.nativeBaseOffset,
+                        span.isProjectedBuffer});
+                }
+                std::sort(oldKeys.begin(), oldKeys.end());
+                std::sort(newKeys.begin(), newKeys.end());
+                if (oldKeys != newKeys) unrelated = false;
+            }
+        }
+        if (unknown) {
+            g_stats.attrBindlessPlanRegUnknown.fetch_add(1ull, std::memory_order_relaxed);
+        } else if (unrelated) {
+            g_stats.attrBindlessPlanRegUnrelated.fetch_add(1ull, std::memory_order_relaxed);
+        } else {
+            g_stats.attrBindlessPlanRegRelated.fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
     if (planLock.owns_lock() && observed.heapEpoch != 0ull && (observed.registryEpoch & 1ull) == 0ull) {
         try {
             auto plan = std::make_shared<BindlessDeferredAccessPlan>();
