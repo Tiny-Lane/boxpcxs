@@ -67,17 +67,24 @@ bool IsBcPackDecodeEnabled() noexcept {
 using SdkBcPackDecompress = HRESULT (__cdecl*)(size_t, void*, size_t, const void*, size_t);
 
 bool IsBcPackSdkRequested(DSTORAGE_BCPACK_MODE mode) noexcept {
-    // -1 = automatic, 0 = experimental native-only, 1 = reference-only.
+    // Unset or invalid = native decoder for every codec. The native decoder
+    // matched the SDK byte-for-byte on the full archived corpus (including
+    // BC6H/BC7) and measured faster in queue replay, so it is the default.
+    // 0 = native-only, 1 = reference-only, 2 = legacy automatic (BC6H/BC7 via
+    // the SDK, other codecs native), retained for A/B replay and SDK cache
+    // population.
     static const int policy = []() noexcept {
         wchar_t flag[8]{};
         if (GetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_SDK", flag, ARRAYSIZE(flag)) == 1u) {
             if (flag[0] == L'0') return 0;
             if (flag[0] == L'1') return 1;
+            if (flag[0] == L'2') return 2;
         }
         return -1;
     }();
-    if (policy >= 0) return policy == 1;
-    return mode == DSTORAGE_BCPACK_MODE_BC6H || mode == DSTORAGE_BCPACK_MODE_BC7;
+    if (policy == 0 || policy == 1) return policy == 1;
+    if (policy == 2) return mode == DSTORAGE_BCPACK_MODE_BC6H || mode == DSTORAGE_BCPACK_MODE_BC7;
+    return false;
 }
 
 SdkBcPackDecompress GetSdkBcPackDecompress() noexcept {

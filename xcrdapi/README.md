@@ -82,14 +82,17 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
      successful local SDK decoding. The writer deduplicates in-flight keys, with
      a limit of 64 payloads and 64 MiB across copies, queued items, and the
      current write. The last queue drains its requests before the writer
-     flushes accepted items and closes the cache. On cache misses, the default (automatic)
-     policy uses the standalone BC1/3/4/5 decoder and the installed Gen9
-     `BCPack.dll` for BC6H/BC7. Set
+     flushes accepted items and closes the cache. On cache misses, the default
+     policy uses the standalone decoder for every codec: it matched the SDK
+     byte-for-byte on the full archived corpus (including BC6H/BC7) and
+     measured faster in queue replay. Set
      `PC_COMPAT_XCRDAPI_BCPACK_SDK=1` to use the SDK for every codec,
-     or `=0` for experimental native-only decoding. The SDK backend is
+     `=2` for the legacy automatic policy (SDK for BC6H/BC7, standalone
+     decoder otherwise; retained for A/B replay and SDK cache population),
+     or `=0` for explicit native-only decoding. The SDK backend is
      resolved via `GameDKXboxLatest`, never falls back to incorrect native
      blocks on SDK failure, and does not ship SDK binaries. Without the SDK,
-     BC6H/BC7 cache misses report an error in automatic mode.
+     BC6H/BC7 cache misses report an error only in the `=1`/`=2` modes.
   - `PC_COMPAT_TRACE=1` includes per-I/O-mode read and fallback totals,
     per-codec decode and neutral totals, and peak compressed staging bytes
     when the last queue using the worker pool closes.
@@ -115,8 +118,10 @@ AVX2 paths, including all BC6H/BC7 modes and mixed-mode streams. The
 5,705-request replay from 48 archives passed cache-disabled native storage
 queue parity against independent SDK decoding (BC1 5107/5107, BC3 4/4,
 BC5 122/122, BC6H 8/8, BC7 464/464). The archive corpus has no BC4 requests.
-Keep the automatic reference backend for BC6H/BC7 until live scene validation
-is complete. A successful native decode alone is not proof of parity.
+The default backend is now the standalone decoder for BC6H/BC7 as well,
+backed by the byte-identical corpus parity and queue-replay measurements
+above; `PC_COMPAT_XCRDAPI_BCPACK_SDK=1`/`2` remain available as the explicit
+reference path. A successful native decode alone is not proof of parity.
 
 Use `--verify-native-queue <manifest>` and `--verify-auto-queue <manifest>`
 with the same archive replay and `PC_COMPAT_XCRDAPI_WORKERS` for a decoder

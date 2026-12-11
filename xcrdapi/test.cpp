@@ -921,7 +921,7 @@ static int ReplayBcPackCache(const char* manifest, BcPackReplayMode replayMode) 
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE", verifyQueue ? L"0" : L"1");
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_DECODE", L"1");
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK", L"0");
-    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_SDK", nativeQueue ? L"0" : (automatic ? nullptr : L"1"));
+    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_SDK", nativeQueue ? L"0" : (automatic ? L"2" : L"1"));
     if (cacheOnly) SetEnvironmentVariableW(L"GameDKXboxLatest", nullptr);
     const HMODULE sdk = verifyQueue ? LoadBcPackSdk() : nullptr;
     const auto sdkDecode = sdk ? reinterpret_cast<SdkBcPackDecompress>(GetProcAddress(sdk, "BCPackDecompress")) : nullptr;

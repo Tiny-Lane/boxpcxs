@@ -50,7 +50,7 @@ D3D12 内部问题仍由原有审计维护，以上为模块级取舍及依赖�
 
 ### 1.4 [P1] 配置解析与可变配置的跨 DLL 所有权
 
-- **源码证据**：`common/pc_compat_config.h:996–1048` 的 `GetConfigStore` 是 inline 函数内静态对象，独立 DLL 可各有缓存；`amd_fidelityfx_xbox/ffx_xbox_game_hook.cpp:292–358` 另行读取 INI、FFX 环境变量并发布原子控制；`d3d12_xs/overlay/f1_control_panel.cpp:1587–1616, 2136` 通过 FFX 控制调用更新另一端，同时维护本地配置。现有回调提供跨模块同步，此处是结构性重复，不认定为现有画面故障。相同 `PC_COMPAT_BENCHMARK_UPSCALER_OFF` 在 FFX :57、overlay :41 各实现严格单字符解析。
+- **源码证据**：`common/pc_compat_config.h:996–1048` 的 `GetConfigStore` 是 inline 函数内静态对象，独立 DLL 可各有缓存；`amd_fidelityfx_xbox/ffx_xbox_game_hook.cpp:292–358` 另行读取 INI、FFX 环境变量并发布原子控制；`d3d12_xs/overlay/f1_control_panel.cpp:1587–1616, 2136` 通过 FFX 控制调用更新另一端，同时维护本地配置。现有回调提供跨模块同步，此处是结构性重复，不认定为现有画面故障。`PC_COMPAT_BENCHMARK_UPSCALER_OFF` 的严格单字符解析已统一至 `pc_compat_config.h::IsBenchmarkUpscalerLockedOff()`（FFX 与 overlay 均调用公共函数）；剩余结构性问题是该结果按 DLL 静态缓存，环境变量在某 DLL 首次调用后被修改时可能在 DLL 间不一致。
 - **参考**：LARP `larp-core/src/switch.rs:16` 统一开关读取，`config.rs` 作为共享配置层；其单 Rust 进程结构与 Windows 多 DLL 不同。
 - **设计**：复用公共纯解析及字段优先级，明确启动不可变 profile、持久用户偏好、实际可变 FFX 控制的不同所有者。FFX 保持控制及对应字段持久化，UI 以现有版本化调用提交意图并按实际结果更新；不新增配置 DLL 或全局锁，不将严格 `1` 诊断开关悄然改为宽松布尔语义。仅在回归证实漂移时扩展现有快照 ABI。
 - **验收**：配置缺失/无效、env override/Auto、benchmark Off、F1 更新/保存失败、重启、独立加载；对照 UI、FFX snapshot 与实际模式；不增加正常录制/Present 热路径工作。
@@ -59,9 +59,9 @@ D3D12 内部问题仍由原有审计维护，以上为模块级取舍及依赖�
 
 ## 2. 虚拟/物理内存、DirectStorage 与归档 I/O 链路（XMem / XCRDAPI）
 
-### 2.1 [P1] `XCRDAPI` SDK `BCPack.dll` 全局锁串行与无锁原生 BC6H/BC7 切换门禁
-- `BCPack.dll::BCPackDecompress` 没有实例句柄和已知重入合同，SDK 后端仍需互斥。原生后端经过 5,705 条真实归档请求的独立 SDK 逐字节对照（含 BC6H 8 条、BC7 464 条），每波最多 32 个请求。 实施入口细化为 `xcrdapi/xcrdapi_decompress.cpp` 的 SDK 后端锁及 `scarlett_bcpack_decoder.cpp` 原生解码核；默认模式与回放由 `xcrdapi/README.md` 维护。只优化同模式的真实重复初始化/锁竞争，不直接删除 SDK 后端的串行保护。
-- `vicebox/runner/build/audit_followup_20261211/bcpack-warm-abba-*.log` 六次交替回放（同 472 条热文件、2 worker、41 波）逐字节全部通过。Native 累计完成 `657.94–677.86ms`、P95 `53.86–55.81ms`、吞吐 `116.28–119.80 MiB/s`；Auto `3711.47–3799.15ms`、P95 `328.77–339.79ms`、吞吐 `20.75–21.24 MiB/s`。原生平均吞吐约 5.59 倍。默认切换以同实机流式路线、关闭磁盘缓存和占位的 A/B 为准，关联归档请求、解压队列延迟、CPU 负载、纹理绑定和实际到达时间；保留 SDK 兼容后端，不为低频异常请求新增通用串行层。复验入口及样本见 [XCRDAPI 说明](../../xcrdapi/README.md)。
+### 2.1 [P1] `XCRDAPI` SDK `BCPack.dll` 全局锁串行与原生默认模式的实机复验
+- `BCPack.dll::BCPackDecompress` 没有实例句柄和已知重入合同，SDK 后端仍需互斥。原生后端经过 5,705 条真实归档请求的独立 SDK 逐字节对照（含 BC6H 8 条、BC7 464 条），每波最多 32 个请求。 实施入口细化为 `xcrdapi/xcrdapi_decompress.cpp` 的 SDK 后端锁及 `scarlett_bcpack_decoder.cpp` 原生解码核；默认模式与回放由 `xcrdapi/README.md` 维护。只优化同模式的真实重复初始化/锁竞争，不直接删除 SDK 后端的串行保护。默认原生模式不进入该锁；仅显式请求 SDK 的模式受串行化。
+- `vicebox/runner/build/audit_followup_20261211/bcpack-warm-abba-*.log` 六次交替回放（同 472 条热文件、2 worker、41 波）逐字节全部通过。Native 累计完成 `657.94–677.86ms`、P95 `53.86–55.81ms`、吞吐 `116.28–119.80 MiB/s`；Auto `3711.47–3799.15ms`、P95 `328.77–339.79ms`、吞吐 `20.75–21.24 MiB/s`。原生平均吞吐约 5.59 倍。默认模式已切换为原生解码（环境变量未设置时全部编码均走原生解码器；`PC_COMPAT_XCRDAPI_BCPACK_SDK=1` 为全量 SDK 对照，`=2` 为遗留自动策略，仅供 A/B 回放与 SDK 缓存填充），切换依据为上述 5,705 条逐字节对照与六次 ABBA 回放；同实机流式路线在关闭磁盘缓存和占位条件下的队列延迟、CPU 负载、纹理绑定与到达时间复验须在切换后补齐，补齐前本节不关闭。保留 SDK 兼容后端，不为低频异常请求新增通用串行层。复验入口及样本见 [XCRDAPI 说明](../../xcrdapi/README.md)。
 
 ### 2.2 [P1] `XMem` `mappingLock` 锁外按需提交
 

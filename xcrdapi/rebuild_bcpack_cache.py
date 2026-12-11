@@ -39,7 +39,7 @@ def main():
     parser.add_argument("--cache-dir", type=pathlib.Path, required=True)
     parser.add_argument("--exclude", type=pathlib.Path, action="append", default=[])
     parser.add_argument("--check-auto-advanced", action="store_true",
-                        help="replay only BC6H/BC7 using the automatic decoder policy")
+                        help="replay only BC6H/BC7 using the legacy automatic policy (SDK=2)")
     parser.add_argument("--check-native", action="store_true",
                         help="compare standalone decoder output with the verified cache")
     parser.add_argument("--check-native-queue", action="store_true",
