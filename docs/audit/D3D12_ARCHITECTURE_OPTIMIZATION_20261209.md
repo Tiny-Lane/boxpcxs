@@ -58,7 +58,7 @@
 
 - **最新实测问题（前端菜单/切场 `5–12 FPS` 与百毫秒卡顿直接来源）**：`7c764ba` 已合入静止菜单门控、Root 冷热裁剪与零页指数退避（`play_performance_20261211_015652_130` 中 `streaming_recheck_telemetry` 锁持有仅 `83.4ms + 11.3ms / 578s`，已非瓶颈），但 **`a06_maint_pass` 在 `Present` 同步路径仍耗时 `31.90s`（`2,443` 次，单次最高阻塞 `maxUs = 398.9ms`）**，在 `479.1..512.8s` 退回菜单及进场流式期集中触发 `443` 次 `keptTrim`（驱逐 `878.8 MB`）与 `50,668` 次纹理失效，且 `srvTexMB` 在 `2,496 MB` 附近出现反复驱逐重传抖动。
 - **可执行设计与物理记账残余（H04/P08/H04b）**：
-  1. `MaybeRunPresentSmoothVramMaintenance`（`core/uma/uma_budget_trim.cpp`）仍在 Present 同步路径；`hwrt_real_geometry_20261211/game` 的 `a06_maint_pass` 仍为 1,419 次、16.42s、单次最大 189.355ms。复用现有维护/退休游标，将常规维护切成有界工作量与时间片（初始目标 1.5–2.0ms/Present，在下一项可中断操作前检查时间；不可中断的 driver 调用单列耗时），余量留待后续帧，真实分配失败或紧急预算压力仍保留回收路径。先消除重复扫描、同资源反复裁剪和重上传，不再建立一套独立预算/维护调度器。按相同切场和暂停菜单 A/B 验收维护 P95/P99/最大耗时、每帧扫描量、回收字节、重上传次数及驻留峰值；必要时核查历史 `479..513s` 退回菜单时 38,014 次失效。
+  1. `MaybeRunPresentSmoothVramMaintenance`（`core/uma/uma_budget_trim.cpp`）仍在 Present 同步路径；`hwrt_real_geometry_20261211/game` 的 `a06_maint_pass` 仍为 1,419 次、16.42s、单次最大 189.355ms。Root 池外的常规子步骤复用现有维护/退休游标切分工作量与时间片（初始目标 1.5–2.0ms/Present，在下一项可中断操作前检查时间；不可中断的 driver 调用单列耗时），余量留待后续帧，真实分配失败或紧急预算压力仍保留回收路径。先消除重复扫描、同资源反复裁剪和重上传，不再建立一套独立预算/维护调度器。按相同切场和暂停菜单 A/B 验收维护 P95/P99/最大耗时、每帧扫描量、回收字节、重上传次数及驻留峰值；必要时核查历史 `479..513s` 退回菜单时 38,014 次失效。
   2. 父堆打标与扩容/重检仍按 primary account 单例解析（`srv_backing_uma_texture_pools.cpp:945–946, 1695`）、Kept 汇总仍按单 resolver 覆写账户（`srv_backing_uma_texture.cpp:203–209`），补同设备双 resolver 对照后收敛为 `(native device, physical account)` 归属；核对 `descriptor_shadow_pool.cpp:41–87::CreateMappedShaderTableBuffer`、`scarlett_writable_buffer_initialization.cpp:231–251::CreateCpuUpload` 与 HDR10 叠加层（`scarlett_present_impl.cpp:1717–1740`）挂牌归属。
 
 ### 3.6 R136：Root VA 强引用生命周期
@@ -83,10 +83,10 @@
 
 #### 3.8.1 [P0] 延迟写回与等待关键路径
 
-历史插桩暂停菜单 Held Queue 为 31.6–38.6ms/Present；整次 416.76s 会话累计 919 次等待、80.85s。精确已提交 title fence 已有原生退休 marker 快路，但 `queue_async_sync.cpp::GpuValueSyncHub::CheckValueWait`（:553–569）对未完成且具有 `publicationStatus` 的 producer 仍返回 S_FALSE。异常清理路径合并不改变这条正常提交路径。
+历史插桩暂停菜单 Held Queue 为 31.6–38.6 ms/Present。416.76 秒内累计 919 次等待、80.85 秒。按当前诊断的原生完成点和 CPU 发布点重新归因，确定等待来自 GPU 执行、CPU 发布或未知生产者。
 
-- **设计**：在现有 producer 索引与 `QueueWritebackTimeline` 中分别保留已提交的 GPU 生产者 marker 和 CPU publication 状态；仅对已证明满足比较值、生产者原生信号已提交且消费者后续 GPU 读依赖不需要 CPU 回写的 wait 下发原生 GPU Wait。CPU 可见 Signal、CompletionAddress、读回及错误传播继续遵守 publication 顺序。未知 future producer、非单调/共享/多生产者 fence、不完整写入证明继续进入现有调度路径。禁止为优化再造一套全局队列或 fence 缓存，禁止将尚未提交的生产者变成原生 Wait 造成 `CrossQueueWriteSerializer` 环路。
-- **验收**：用已有诊断区分 GPU 已提交但未完成、CPU 发布等待、未知生产者、排空和 Present 五类等待，按单位 Present/Dispatch 比较等待次数与自用耗时；静止暂停菜单优先压低 31.6–38.6ms 的等待热点，3D 同工作量比较 GPU active、帧间隔和 fence lag。保留 wait-before-signal、不可读地址、CPU publication 失败、设备移除、回退及跨队列写回测试，不能通过提前发布、减少实际工作或放宽 TDR 达标。
+- **原生等待边界。** RecordFrameValue64 和 WriteFrameMarkerX 进入延迟分支时，原生命令列表没有对应的写值命令。即使消费者只在 GPU 上使用该值，也必须等 CPU 写入。已提交且已证明满足比较值的原生写入可使用准确的 GPU fence。未知生产者、共享或多生产者 fence，以及具有 CPU 读取或错误传播依赖的操作，仍遵守原有顺序。将尚未提交的生产者转为原生 Wait 会引入 CrossQueueWriteSerializer 等待环。
+- **验收。** 使用同步事件 48 和 88 区分原生 fence 未完成与 CPU 待发布，并同既有未知生产者、排空和 Present 事件关联。采样用于确认阶段，等待墙钟使用独立计时。按同一静止菜单统计每 Present 的挂起次数与耗时，再以相同 3D 工作量比较 GPU active、帧间隔与 fence lag。验证 wait-before-signal、不可读地址、CPU 发布失败、设备移除和跨队列写回。
 
 #### 3.8.2 [P0] Bindless UMA 活跃视图与 Dispatch 表读取
 
@@ -106,7 +106,7 @@
 | 优先级 | 开发方向 | 准入与交付 |
 | --- | --- | --- |
 | **P0（稳定与画面）** | Device Hang、跨 VA 共享纹理无通知 COW、动态 TLAS 尾槽、手机离屏 UI 与 R137 | 按[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) §1 单变量定位，保留原实际 Draw/Dispatch 与 GPU 像素/byte 证据。新 HWRT 实机仍有红点和挂起，避免扩大几何快照成本直至完成归因。 |
-| **P0（GPU 供给）** | §3.8.1 GPU producer 与 CPU publication 分离 | 优先降低可归因的 Held Queue 等待，真实 3D 同负载 GPU 供给/帧耗时改善；保留 future producer 防死锁及 CPU 可见顺序。 |
+| **P0（GPU 供给）** | §3.8.1 Held Queue 等待归因 | 以相同工作量定位可消除的等待，保留未知生产者防死锁及 CPU 发布顺序。 |
 | **P0（UI 及长尾）** | §3.4(1) 静止 UI 描述符租约跨帧复用；§3.5 A06 常规维护分片 | 静止且绑定不变的菜单每帧新租约趋近 0，`allocs/Present`、原生 CopyDescriptors 次数及 P95/P99 下降；常规维护预算与真实紧急回收分开。 |
 | **P0/P1（每次 Dispatch CPU 成本）** | §3.2 摘要结构代次与数据代次、§3.8.2 Bindless 增量集合和表读取、§3.4(2–4) 纯 Buffer 快路/Root 模板/Shadow 池 | 以摘要命中率、每次扫描及分配次数、`udResolve/tblUma/bindlessUma/mirrorSync/postShd` 下降验收；不得以遗漏合法槽、全局失效或跳过脏写代替优化。 |
 | **P1（剩余运行热路径）** | §3.3 原地 Reset、空代次快跳及原生对象直通；§3.7 自重叠剪枝、租约临时空间及 HWRT 子分配；§3.8.3 离屏同步证明和几何解析复用 | 优先删除重复调用/状态，GPU readback、跨队列退休、资源记账一致；原有诊断保留必要采样且正常关闭路径无新增成本。 |
