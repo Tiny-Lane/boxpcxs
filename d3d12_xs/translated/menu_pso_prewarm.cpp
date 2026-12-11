@@ -168,12 +168,15 @@ struct MenuPrewarmCoordinator::Impl {
         ProgressReaderFn localReader;
         EndOfHoldFn localEndOfHold;
         MenuPrewarmOptions localOpts{};
+        // Feeder completion must precede the progress sample used to drain.
+        bool feedersDone = false;
         {
             const std::lock_guard lock(mutex);
             localCompiler = compiler;
             localReader = progressReader;
             localEndOfHold = onEndOfHold;
             localOpts = options;
+            feedersDone = computeFeederDone && graphicsFeederDone;
         }
 
         const uint64_t pollMs = (std::max)(uint64_t{5ull}, localOpts.pollIntervalMs);
@@ -206,7 +209,6 @@ struct MenuPrewarmCoordinator::Impl {
                 const uint64_t totalQueued = probe.computeQueued + probe.graphicsQueued;
                 const uint64_t totalCompleted = probe.computeCompleted + probe.graphicsCompleted;
                 const uint64_t totalOutstanding = probe.computeOutstanding + probe.graphicsOutstanding;
-                const bool feedersDone = computeFeederDone && graphicsFeederDone;
 
                 auto triggerRelease = [&](MenuPrewarmReleaseReason reason) noexcept {
                     finalReason = reason;
@@ -335,6 +337,7 @@ struct MenuPrewarmCoordinator::Impl {
                         first3dObserved.load(std::memory_order_acquire) ||
                         userSkipRequested.load(std::memory_order_acquire);
                 });
+            feedersDone = computeFeederDone && graphicsFeederDone;
         }
 
         if (shouldInvokeEndOfHold && localEndOfHold) {

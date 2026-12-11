@@ -4776,6 +4776,81 @@ bool CheckPsoLruProviderLifetimeAndDynamicConfig()
 
 } // namespace
 
+bool CheckMenuPsoPrewarmFeederSnapshot()
+{
+    const auto waitUntil = [](auto&& pred) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    };
+
+    for (const bool warm : {false, true}) {
+        const int owner = 0;
+        unsigned reads = 0u;
+        MenuPrewarmRawProgress progress{};
+        std::atomic<bool> ready{false};
+        std::atomic<unsigned> releases{0u};
+        MenuPrewarmCoordinator coord;
+        MenuPrewarmOptions opts{};
+        opts.mode = pc_compat::MenuPrewarmMode::On;
+        opts.warmLibrary = warm;
+        opts.settleMs = 0ull;
+        opts.pollIntervalMs = 5ull;
+        if (!coord.Arm(&owner, opts, {}, [&]() {
+                auto sample = progress;
+                if (++reads == 2u) { // First monitor read, after Arm's baseline read.
+                    // The monitor captured zero just before the feeders queued
+                    // their final work and published completion.
+                    progress.computeQueued = 1ull;
+                    progress.computeOutstanding = 1ull;
+                    coord.NotifyFeederFinished(&owner, false);
+                    coord.NotifyFeederFinished(&owner, true);
+                }
+                if (ready.load(std::memory_order_acquire)) {
+                    sample.computeOutstanding = 0ull;
+                    sample.computeReady = 1ull;
+                }
+                return sample;
+            }, [&](MenuPrewarmReleaseReason, uint64_t) {
+                releases.fetch_add(1u, std::memory_order_release);
+            })) {
+            return false;
+        }
+        if (!waitUntil([&] { return coord.Snapshot().state != MenuPrewarmState::Armed; })) {
+            std::fprintf(stderr, "FAIL: menu prewarm never saw the next progress sample\n");
+            return false;
+        }
+        const auto queued = coord.Snapshot();
+        if (queued.state != MenuPrewarmState::Holding || queued.computeOutstanding != 1ull ||
+            releases.load(std::memory_order_acquire) != 0u) {
+            std::fprintf(stderr, "FAIL: menu prewarm released on stale zero (warm=%d reason=%u)\n",
+                warm, static_cast<unsigned>(queued.releaseReason));
+            return false;
+        }
+        ready.store(true, std::memory_order_release);
+        if (!waitUntil([&] { return releases.load(std::memory_order_acquire) != 0u; }) ||
+            coord.Snapshot().releaseReason != MenuPrewarmReleaseReason::Drained ||
+            coord.Snapshot().computeCompleted != 1ull || releases.load(std::memory_order_acquire) != 1u) {
+            std::fprintf(stderr, "FAIL: menu prewarm did not release once after the queued PSO completed\n");
+            return false;
+        }
+
+        opts.expectComputeFeeder = false;
+        opts.expectGraphicsFeeder = false;
+        if (!coord.Arm(&owner, opts, {}, [] { return MenuPrewarmRawProgress{}; }) ||
+            !waitUntil([&] { return coord.Snapshot().state == MenuPrewarmState::Released; }) ||
+            coord.Snapshot().releaseReason != (warm ? MenuPrewarmReleaseReason::WarmFastSkipped
+                                                    : MenuPrewarmReleaseReason::Drained)) {
+            std::fprintf(stderr, "FAIL: re-armed idle menu prewarm did not release (warm=%d)\n", warm);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vector<uint8_t>& csBytecode)
 {
     struct ScopedEnv {
@@ -5305,6 +5380,11 @@ int main(int argc, char** argv)
          [&](const tr::CaseContext&) {
              return wrap(CheckColdGraphicsPsoLruEvictionAndReload(device.Get()),
                          "cold graphics PSO LRU eviction and reload failed");
+         }},
+        {"menu_pso_prewarm_feeder_snapshot", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Menu prewarm does not release on a progress sample taken before feeder completion",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckMenuPsoPrewarmFeederSnapshot(), "menu PSO prewarm feeder snapshot failed");
          }},
         {"menu_pso_prewarm_coordinator_and_boost", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Menu PSO prewarm state machine, worker boost, failsafes, and Tier-2 compute blob-warm",
