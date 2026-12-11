@@ -83,9 +83,6 @@
 2. **HWRT DEFAULT UAV 构建 Scratch / 几何净化批次子分配**：
    - **源码证据**：`d3d12_xs/hwrt/scarlett_hwrt.cpp`（原地 BLAS Refit 预构建尺寸缓存已在 `7c764ba` 完成）。
    - **问题与设计**：`play_performance_20261211_015652_130` 中 `blasBuilds=2,902, blasRefits=15,055, blasGeoms=85,971`。几何净化与构建 scratch 仍逐 build 获取 DEFAULT UAV 租约；按实际 GPU VA 依赖对同一批次互不重叠的构建合并子分配 arena 与净化阶段，以批量构建、链式构建及紧缩回读逐字节验收。
-3. **[P1] UAV Cross-Alias 多绑定自重叠 `AddRef` 前置剪枝与 `leaseScan` / 保活集复用**：
-   - **源码证据**：`d3d12_xs/core/device/scarlett_resource_registry.cpp:2505–2528`、`d3d12_xs/core/cmdlist/cmdlist_side_state.cpp:5453–5514`、`d3d12_xs/core/queue_state/queue_exec_present.cpp:2260–2474, 2702`、`d3d12_xs/core/queue_state/scarlett_command_submission.cpp:578–581`。
-   - **实测与设计**：`play_performance` 中 `uav_rb_prof` 记录 `aliasRej(t=316 se=241,861 w=1,306,183)`——多绑定资源在 `CollectOverlappingBufferAliasesLocked` 内先对同存储自重叠条目调 `TryFillResolved` 做 `ComPtr` 原子 `AddRef/Release`，随后才在 `ResolveBufferAliasTargets` 丢弃 `241,861` 次（`se`）。传入无锁 `BufferSelfOverlapFilter`（含跨 64 KiB 桶去重栈缓冲以保持 `se` 计数精确，且保留同资源不同偏移投影子区间的合法自拷贝）在 `TryFillResolved` 前直接剪枝，并将局部 `aliases` 向量迁入 `BufferAliasScratch`、将 `queue_exec_present.cpp:2702` 每列表局部 `std::vector<LeaseScanEntry> leaseScan` 并入 `tlExecScratch` 复用。若在 `Close()` 封存只读 `SealedRecordingKeepAlive`，必须同步覆盖 `AdmitWritableBufferUses` 与消费者 fence 检查，严禁混入单次提交作用域的 `transientLeases`。
 
 ### 3.8 队列同步架构与菜单 ~10 FPS / 3D ~1 FPS（GPU 利用率 22.7%）主关键路径
 
@@ -142,7 +139,7 @@
 | **P0（GPU 供给）** | §3.8.1 Held Queue 生产端分类、合法 native 写入及提交切分 | 以相同工作量降低可消除的等待，保留未知生产者防死锁、CPU 可见性和实际 producer 顺序。 |
 | **P0/P1（UI 及长尾）** | §3.4(1) 静止 UI 描述符租约跨帧复用；§3.5 A06 普通维护退出帧关键路径 | 静止且绑定不变的菜单每帧新租约趋近 0，`allocs/Present`、原生 CopyDescriptors 次数及 P95/P99 下降；常规维护预算与真实紧急回收分开。 |
 | **P0/P1（每次 Dispatch CPU 成本）** | §3.2 未决槽回退成本、结构与数据代次、§3.8.2 Bindless 增量集合和表读取、§3.4(2–3) Root 模板/Shadow 池 | 以摘要命中率、每次扫描及分配次数、`udResolve/tblUma/bindlessUma/mirrorSync/postShd` 下降验收；不得以遗漏合法槽、全局失效或跳过脏写代替优化。 |
-| **P1（剩余运行热路径）** | §3.3 空代次快跳与桶回收；§3.5 A06 子步骤、§3.7 自重叠剪枝、租约临时空间及 HWRT 子分配；§3.8.3 离屏同步证明和几何解析复用 | 优先删除重复调用/状态，GPU readback、跨队列退休、资源记账一致；原有诊断保留必要采样且正常关闭路径无新增成本。 |
+| **P1（剩余运行热路径）** | §3.3 空代次快跳与桶回收；§3.5 A06 子步骤及 HWRT 子分配；§3.8.3 离屏同步证明和几何解析复用 | 优先删除重复调用/状态，GPU readback、跨队列退休、资源记账一致；原有诊断保留必要采样且正常关闭路径无新增成本。 |
 | **P2（启动、编译、外围结构）** | §3.7 PSO 小分片及[系统审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md) 的编译耦合和启动优化 | 独立验证启动/编译指标，不占用帧率主线优先级；已通过预热的实机以真实 3D/菜单帧耗时为目标。 |
 
 任一改动若引起资源身份误复用、GPU byte/像素退化、`rec_fail/close_fail > 0`、lease/Fence 提前释放或设备移除，立即停止扩大并回退隔离。所有构建、转译与预热并发合计严禁超过主机物理核心的一半（8 核）。

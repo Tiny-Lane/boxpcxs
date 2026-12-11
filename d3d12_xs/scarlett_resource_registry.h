@@ -23,6 +23,7 @@ struct XMemCompatPhysicalLayoutLease;
 namespace pc_compat {
 
 class WritableBufferMigrationReservation;
+struct WritableBufferTileLayout;
 
 // Thread-safe address registry mapping Xbox Scarlett UMA title virtual
 // addresses to live unwrapped desktop ID3D12Resource objects.
@@ -67,6 +68,53 @@ public:
         UINT64 nativeBaseOffset = 0;
         // The registered window is authoritative even at native offset zero.
         bool isProjectedBuffer = false;
+    };
+
+    // Caller-owned single-threaded pre-filter for CollectOverlappingBufferAliases.
+    // Prunes registrations the caller would discard anyway as proven
+    // same-storage self-overlaps, before a COM AddRef and a result insertion
+    // are paid for them. Reset() before each collect; prunedCount is
+    // cumulative and callers diff it per collect so failed collects that the
+    // caller discards also discard their prune accounting.
+    struct BufferSelfOverlapFilter {
+        const ID3D12Resource* selfNative = nullptr;
+        const WritableBufferTileLayout* selfTiles = nullptr;
+        UINT64 querySrcOff = 0ull;
+        UINT64 prunedCount = 0ull;
+        std::array<UINT64, 16u> seenTokens{};
+        size_t seenCount = 0u;
+        std::vector<UINT64> overflowTokens;
+
+        void Reset(UINT64 srcOff) noexcept
+        {
+            querySrcOff = srcOff;
+            seenCount = 0u;
+            overflowTokens.clear();
+        }
+        [[nodiscard]] bool Seen(UINT64 token) const noexcept
+        {
+            const size_t inlineCount = (std::min)(seenCount, seenTokens.size());
+            for (size_t i = 0u; i < inlineCount; ++i) {
+                if (seenTokens[i] == token) return true;
+            }
+            for (const UINT64 seen : overflowTokens) {
+                if (seen == token) return true;
+            }
+            return false;
+        }
+        void Remember(UINT64 token) noexcept
+        {
+            if (seenCount < seenTokens.size()) {
+                seenTokens[seenCount] = token;
+            } else {
+                try {
+                    overflowTokens.push_back(token);
+                } catch (...) {
+                }
+            }
+            ++seenCount;
+        }
+        [[nodiscard]] bool IsSelfSameStorage(UINT64 ovSrcOff, UINT64 dstOff, UINT64 ovBytes) const noexcept;
     };
 
     // Lightweight POD metadata snapshot returned with ZERO COM AddRef/Release.
@@ -318,7 +366,7 @@ public:
     // the caller's original entries intact. S_OK includes an empty result.
     HRESULT CollectOverlappingBufferAliases(
         UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
-        std::vector<ResolvedEntry>& outAliases) const noexcept;
+        std::vector<ResolvedEntry>& outAliases, BufferSelfOverlapFilter* selfFilter = nullptr) const noexcept;
 
     class BufferAliasReadView final {
     public:
@@ -329,7 +377,7 @@ public:
             const ID3D12Resource* native, std::vector<SpanMetadata>& out) const noexcept;
         HRESULT CollectOverlappingBufferAliases(
             UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
-            std::vector<ResolvedEntry>& outAliases) const noexcept;
+            std::vector<ResolvedEntry>& outAliases, BufferSelfOverlapFilter* selfFilter = nullptr) const noexcept;
         bool TryPeekBufferRegistration(UINT64 token, SpanMetadata& out) const noexcept;
         // Includes deferred buffer registrations. The search is clipped to
         // logical bytes so allocation padding cannot connect two families.
@@ -702,7 +750,7 @@ private:
     void UpdateEntryDimensionLocked(const Entry& entry, D3D12_RESOURCE_DIMENSION prevDim) noexcept;
     HRESULT CollectOverlappingBufferAliasesLocked(
         UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
-        std::vector<ResolvedEntry>& outAliases) const noexcept;
+        std::vector<ResolvedEntry>& outAliases, BufferSelfOverlapFilter* selfFilter) const noexcept;
     template<typename Visit>
     void VisitOverlappingBufferSpansLocked(UINT64 rangeStart, UINT64 rangeEnd, Visit&& visit) const;
     static void FillSpanMetadata(const Entry& entry, UINT64 offset, bool exactBase, SpanMetadata& out) noexcept;

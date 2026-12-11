@@ -5010,6 +5010,11 @@ struct BufferAliasScratch {
     std::vector<XMemCompatPhysicalAliasSpan> spans;
     UINT32 count = 0u;
     std::span<const XMemCompatPhysicalAliasSpan> observed{};
+    // ResolveBufferAliasTargets scratch: collected aliases are released at
+    // function exit, so no native reference outlives the resolve; only the
+    // vector capacity is retained for the next call on this thread.
+    std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> aliases;
+    pc_compat::ScarlettResourceAddressRegistry::BufferSelfOverlapFilter selfFilter;
 
     HRESULT Capture(UINT64 titleBase, UINT64 bytes, UINT64 expectedMappingGeneration) noexcept
     {
@@ -5459,16 +5464,35 @@ HRESULT ResolveBufferAliasTargets(
     std::vector<BufferAliasTarget>& targets,
     const ID3D12Resource* selfResource = nullptr,
     const pc_compat::WritableBufferTileLayout* selfTiles = nullptr,
-    size_t* outSelfSkipped = nullptr) noexcept
+    size_t* outSelfSkipped = nullptr,
+    BufferAliasScratch* aliasScratch = nullptr) noexcept
 try
 {
     const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanResolveTicks);
-    std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> aliases;
+    std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> localAliases;
+    [[maybe_unused]] const struct AliasesClearGuard {
+        BufferAliasScratch* scratch = nullptr;
+        ~AliasesClearGuard() { if (scratch) scratch->aliases.clear(); }
+    } aliasesGuard{aliasScratch};
     const auto collect = [&](UINT64 srcOff, UINT64 aliasVa, UINT64 bytes, const ID3D12Resource* excluded) -> HRESULT {
+        auto& aliases = aliasScratch ? aliasScratch->aliases : localAliases;
         aliases.clear();
-        const HRESULT hr = view ? view->CollectOverlappingBufferAliases(aliasVa, bytes, excluded, aliases)
-            : registry.CollectOverlappingBufferAliases(aliasVa, bytes, excluded, aliases);
+        pc_compat::ScarlettResourceAddressRegistry::BufferSelfOverlapFilter* selfFilter = nullptr;
+        UINT64 prunedBefore = 0ull;
+        if (aliasScratch) {
+            auto& filter = aliasScratch->selfFilter;
+            filter.selfNative = selfResource;
+            filter.selfTiles = selfTiles;
+            filter.Reset(srcOff);
+            prunedBefore = filter.prunedCount;
+            selfFilter = &filter;
+        }
+        const HRESULT hr = view ? view->CollectOverlappingBufferAliases(aliasVa, bytes, excluded, aliases, selfFilter)
+            : registry.CollectOverlappingBufferAliases(aliasVa, bytes, excluded, aliases, selfFilter);
         if (FAILED(hr)) return hr;
+        if (selfFilter && outSelfSkipped) {
+            *outSelfSkipped += selfFilter->prunedCount - prunedBefore;
+        }
         for (auto& entry : aliases) {
             if (!entry.native) {
                 continue;
@@ -5638,7 +5662,7 @@ HRESULT CollectBufferAliasTargets(
             }
             const HRESULT resolveHr = ResolveBufferAliasTargets(
                 registry, nullptr, titleStart, window, excludeNative, cachedRangeSpans, targets,
-                selfResource, selfTiles, outSelfSkipped);
+                selfResource, selfTiles, outSelfSkipped, &aliasScratch);
             if (SUCCEEDED(resolveHr) &&
                 (registry.BufferMutationEpoch() != expectedRegistryEpoch ||
                  (!rangeHit.usedSectionEpoch && TryGetStableAliasMappingGeneration() != expectedXmemMapGen))) {
@@ -5872,7 +5896,7 @@ HRESULT CollectBufferAliasTargets(
         (void)anyCaptureRan;
         const HRESULT resolveHr = ResolveBufferAliasTargets(
             registry, nullptr, titleStart, window, excludeNative, combinedSpans, targets,
-            selfResource, selfTiles, outSelfSkipped);
+            selfResource, selfTiles, outSelfSkipped, &aliasScratch);
         if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
             targets.clear();
             return HRESULT_FROM_WIN32(ERROR_RETRY);
@@ -5996,7 +6020,7 @@ HRESULT CollectBufferAliasTargets(
             }
             const HRESULT resolveHr = ResolveBufferAliasTargets(
                 registry, nullptr, titleStart, window, excludeNative, clippedSpans, targets,
-                selfResource, selfTiles, outSelfSkipped);
+                selfResource, selfTiles, outSelfSkipped, &aliasScratch);
             if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
                 targets.clear();
                 return HRESULT_FROM_WIN32(ERROR_RETRY);
@@ -6067,7 +6091,7 @@ HRESULT CollectBufferAliasTargets(
 
     const auto observedSpans = aliasScratch.ObservedSpans();
     const HRESULT resolveHr = ResolveBufferAliasTargets(registry, nullptr, titleStart, window,
-        excludeNative, observedSpans, targets, selfResource, selfTiles, outSelfSkipped);
+        excludeNative, observedSpans, targets, selfResource, selfTiles, outSelfSkipped, &aliasScratch);
     if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
         targets.clear();
         return HRESULT_FROM_WIN32(ERROR_RETRY);
@@ -8706,7 +8730,7 @@ HRESULT BuildComputeUavAliasPlan(
                 const HRESULT collectHr = snapshot
                     ? ResolveBufferAliasTargets(registry, &snapshot->registry, titleStart, queryWindow,
                         excluded, snapshot->SpansForBinding(i, j), targets,
-                        source, selfTiles.get(), &selfPreSkipped)
+                        source, selfTiles.get(), &selfPreSkipped, &tls.aliasScratch)
                     : CollectBufferAliasTargets(registry, titleStart, queryWindow,
                         excluded, binding.baseAddress, bindingWidth,
                         bufMutEpoch, curXmemMapGen, tls.aliasScratch, targets, &bindingUsedGlobalMapGen,

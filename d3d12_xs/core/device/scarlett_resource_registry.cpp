@@ -1,5 +1,6 @@
 #include "../../scarlett_resource_registry.h"
 #include "../../memory/scarlett_mapped_identity.h"
+#include "../../memory/scarlett_writable_buffer_tiles.h"
 #include "../../memory/scarlett_writable_buffer_use.h"
 #include "../../scarlett_gpu_written_tracker.h"
 
@@ -2330,9 +2331,16 @@ bool ScarlettResourceAddressRegistry::HasOverlappingBufferAlias(
     return false;
 }
 
+bool ScarlettResourceAddressRegistry::BufferSelfOverlapFilter::IsSelfSameStorage(
+    UINT64 ovSrcOff, UINT64 dstOff, UINT64 ovBytes) const noexcept
+{
+    return ovSrcOff == dstOff ||
+        (selfTiles && selfTiles->MapsSameStorage(ovSrcOff, dstOff, ovBytes));
+}
+
 HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliases(
     UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
-    std::vector<ResolvedEntry>& outAliases) const noexcept
+    std::vector<ResolvedEntry>& outAliases, BufferSelfOverlapFilter* selfFilter) const noexcept
 {
     if (rangeStart >= 0x10000ull && rangeBytes > 0ull) {
         const UINT64 rangeEnd = (rangeBytes > UINT64_MAX - rangeStart)
@@ -2346,7 +2354,7 @@ HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliases(
     }
     ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
     return BufferAliasReadView(*this).CollectOverlappingBufferAliases(
-        rangeStart, rangeBytes, excludeNative, outAliases);
+        rangeStart, rangeBytes, excludeNative, outAliases, selfFilter);
 }
 
 HRESULT ScarlettResourceAddressRegistry::WithBufferAliasReadView(
@@ -2405,10 +2413,10 @@ catch (...) {
 
 HRESULT ScarlettResourceAddressRegistry::BufferAliasReadView::CollectOverlappingBufferAliases(
     UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
-    std::vector<ResolvedEntry>& outAliases) const noexcept
+    std::vector<ResolvedEntry>& outAliases, BufferSelfOverlapFilter* selfFilter) const noexcept
 {
     return registry_.CollectOverlappingBufferAliasesLocked(
-        rangeStart, rangeBytes, excludeNative, outAliases);
+        rangeStart, rangeBytes, excludeNative, outAliases, selfFilter);
 }
 
 bool ScarlettResourceAddressRegistry::BufferAliasReadView::TryPeekBufferRegistration(
@@ -2479,7 +2487,7 @@ HRESULT ScarlettResourceAddressRegistry::BufferAliasReadView::CollectOverlapping
 
 HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliasesLocked(
     UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
-    std::vector<ResolvedEntry>& outAliases) const noexcept
+    std::vector<ResolvedEntry>& outAliases, BufferSelfOverlapFilter* selfFilter) const noexcept
 {
     if (rangeStart < 0x10000ull || rangeBytes == 0ull) {
         return E_INVALIDARG;
@@ -2505,6 +2513,35 @@ HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliasesLocked(
     const auto visit = [&](const Entry& e) {
         if (!e.native || e.native == excludeNative) {
             return;
+        }
+        // Pre-prune proven same-storage self-overlaps. The guards reproduce
+        // the caller's pre-checks exactly; anything not reproduced here
+        // (including Width == 0, which the caller backfills via GetDesc)
+        // falls through to the unchanged resolution path below. A pruned
+        // token is remembered for this collect only, because one entry can
+        // be visited once per crossed bucket and must count once.
+        if (selfFilter != nullptr && e.native == selfFilter->selfNative &&
+            e.desc.Width != 0ull &&
+            e.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            (e.desc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) == 0u) {
+            const UINT64 dstBytes = e.nativeBaseOffset < e.desc.Width
+                ? (std::min)(e.backingBytes, e.desc.Width - e.nativeBaseOffset)
+                : 0ull;
+            if (dstBytes != 0ull && dstBytes <= UINT64_MAX - e.baseAddress) {
+                const UINT64 begin = (std::max)(rangeStart, e.baseAddress);
+                const UINT64 end = (std::min)(rangeEnd, e.baseAddress + dstBytes);
+                if (begin < end) {
+                    const UINT64 ovSrcOff = selfFilter->querySrcOff + (begin - rangeStart);
+                    const UINT64 dstOff = e.nativeBaseOffset + (begin - e.baseAddress);
+                    if (selfFilter->IsSelfSameStorage(ovSrcOff, dstOff, end - begin)) {
+                        if (!selfFilter->Seen(e.token)) {
+                            selfFilter->Remember(e.token);
+                            ++selfFilter->prunedCount;
+                        }
+                        return;
+                    }
+                }
+            }
         }
         for (const auto& existing : outAliases) {
             if (existing.token == e.token) {
