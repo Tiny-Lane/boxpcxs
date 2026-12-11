@@ -41,7 +41,8 @@ enum Kind : UINT32 {
     CaptureTitleScissorSet = 80,
     ReadbackStaleDrop = 81, UnscannedUavWriter = 82,
     CaptureGeometryReadBinding = 83, CaptureGeometryCoverage = 84,
-    CaptureSkinningWriteScope = 85
+    CaptureSkinningWriteScope = 85,
+    IndirectComputeProbe = 86, IndirectComputeSample = 87
 };
 
 // Native submission history must retain the producer of a stalled marker
@@ -268,7 +269,7 @@ inline void Note(Kind kind, UINT64 a=0, UINT64 b=0, UINT64 c=0, UINT64 d=0,
         if (seq >= window.first && seq <= window.last) {
             const LONG64 presentTail = window.presentTail.load(std::memory_order_acquire);
             if (!presentTail || seq <= presentTail ||
-                ((kind == IndirectBudgetSample || kind == IndirectMeshSample ||
+                ((kind == IndirectBudgetSample || kind == IndirectMeshSample || kind == IndirectComputeSample ||
                   kind == IndirectMeshStatistics || kind == IndirectMeshRasterStatistics) &&
                  c && (c == window.plane0Token || c == window.plane1Token))) {
                 PreserveEntry(*archive, seq, tick, tid, kind, args);

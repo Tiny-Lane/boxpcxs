@@ -57,7 +57,7 @@ void LogFirstExecuteDeviceRemovedTrap(
     HRESULT removedReason, UINT count, void* const* lists, UINT64 frameToken) noexcept;
 void LogDeviceRemovedOnce(
     ScarlettCommandQueue* queue, const char* operation, HRESULT hr,
-    UINT count, UINT64 frameToken) noexcept;
+    UINT count, const char* valueField = nullptr, UINT64 value = 0) noexcept;
 
 std::shared_ptr<pc_compat::PhysicalMemoryAccount> LookupPhysicalAccountForSharedState(
     const ActivePassSharedState* shared) noexcept;

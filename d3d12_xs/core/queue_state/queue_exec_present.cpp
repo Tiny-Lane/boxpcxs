@@ -1395,7 +1395,7 @@ HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 v
     if (FAILED(hr)) sync_diag::Note(sync_diag::TitleFenceSignal, sync_diag::Ptr(self),
         sync_diag::Ptr(fence), value, static_cast<UINT32>(hr));
     if (FAILED(hr)) {
-        LogDeviceRemovedOnce(self, "Signal", hr, 1u, value);
+        LogDeviceRemovedOnce(self, "Signal", hr, 1u, "fenceValue", value);
     }
     static std::atomic<uint64_t> s_signalTrace{0};
     if (pc_compat::ShouldSampleHotTrace(s_signalTrace, FAILED(hr))) {
@@ -1569,7 +1569,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         if (HeldQueueHub::Instance().HasAnyHeld()) {
             HeldQueueHub::Instance().ReleaseReadyQueues(/*forceAll=*/true);
         }
-        LogDeviceRemovedOnce(self, "PresentX", observedRemoved, count, 0ull);
+        LogDeviceRemovedOnce(self, "PresentX", observedRemoved, count);
         return observedRemoved;
     }
     if (HeldQueueHub::Instance().HasRetainedWorkFor(self)) {
@@ -1835,7 +1835,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         pc_compat::Trace("[pc_compat] Scarlett PresentX -> 0x%08lX", static_cast<DWORD>(hr));
     }
     if (FAILED(hr)) {
-        LogDeviceRemovedOnce(self, "PresentX", hr, count, 0ull);
+        LogDeviceRemovedOnce(self, "PresentX", hr, count);
     }
     pc_compat::ScarlettCaptureFrame confirmedCaptureFrame{};
     bool had3dActivityThisFrame = false;
@@ -4510,20 +4510,22 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                             if (auto* probe = completionFence
                                     ? list->indirectClampScratch->BudgetProbe(generation) : nullptr) {
                                 const auto nativeList = sync_diag::Ptr(list->desktop.Get());
-                                const bool sampledMesh = list->indirectClampScratch->HasMeshProbe();
+                                const auto probeKind = list->indirectClampScratch->ProbeKind();
                                 pc_compat::DeferredCompletionOptions diag{};
                                 diag.onGpuComplete = pc_compat::CompletionCallback::Create(
                                     [probe = ComPtr<ID3D12Resource>(probe), nativeList, generation, frameToken,
-                                     completionFence, sampledMesh]
+                                     completionFence, probeKind]
                                     (HRESULT status) noexcept {
                                         if (SUCCEEDED(status)) {
                                             using Clamp = pc_compat::ScarlettIndirectClampPass;
-                                            const bool hasStatistics = sampledMesh &&
+                                            using ProbeKind = Clamp::ArgumentProbeKind;
+                                            const bool hasStatistics = probeKind == ProbeKind::Mesh &&
                                                 probe->GetDesc().Width == Clamp::kMeshStatisticsBytes;
-                                            const SIZE_T argumentBytes = sampledMesh ? Clamp::kMeshProbeBytes : Clamp::kBudgetBytes;
+                                            const SIZE_T argumentBytes = probeKind == ProbeKind::None
+                                                ? Clamp::kBudgetBytes : Clamp::kArgumentProbeBytes;
                                             const D3D12_RANGE read{0u, hasStatistics ? Clamp::kMeshStatisticsBytes : argumentBytes};
                                             if (void* data = nullptr; SUCCEEDED(probe->Map(0u, &read, &data)) && data) {
-                                                std::array<UINT32, Clamp::kMeshProbeBytes / sizeof(UINT32)> words{};
+                                                std::array<UINT32, Clamp::kArgumentProbeBytes / sizeof(UINT32)> words{};
                                                 D3D12_QUERY_DATA_PIPELINE_STATISTICS1 statistics{};
                                                 std::memcpy(words.data(), data, argumentBytes);
                                                 if (hasStatistics) {
@@ -4535,10 +4537,16 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                                                 probe->Unmap(0u, &written);
                                                 sync_diag::Note(sync_diag::IndirectBudgetSample,
                                                     nativeList, generation, frameToken, words[0], words[1]);
-                                                if (sampledMesh) {
+                                                if (probeKind == ProbeKind::Mesh) {
                                                     sync_diag::Note(sync_diag::IndirectMeshSample,
                                                         nativeList, generation, frameToken, completionFence,
-                                                        UINT64(words[2]) | (UINT64(words[3]) << 32), words[4], words[5]);
+                                                        UINT64(words[2]) | (UINT64(words[5]) << 32), words[6], words[7]);
+                                                } else if (probeKind == ProbeKind::Compute) {
+                                                    sync_diag::Note(sync_diag::IndirectComputeSample,
+                                                        nativeList, generation, frameToken, completionFence,
+                                                        UINT64(words[2]) | (UINT64(words[5]) << 32),
+                                                        UINT64(words[3]) | (UINT64(words[6]) << 32),
+                                                        UINT64(words[4]) | (UINT64(words[7]) << 32));
                                                 }
                                                 if (hasStatistics) {
                                                     sync_diag::Note(sync_diag::IndirectMeshStatistics,
@@ -4739,7 +4747,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
         phase.execListsLastFailedHr.value.store(static_cast<UINT32>(result), std::memory_order_relaxed);
         RecordQueueDependencyFailure(self, result);
         const UINT64 trapStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-        LogDeviceRemovedOnce(self, "ExecuteCommandListsX", result, count, frameToken);
+        LogDeviceRemovedOnce(self, "ExecuteCommandListsX", result, count, "frameToken", frameToken);
         if (phaseProfileEnabled) {
             const UINT64 trapEnd = queryNowTicks();
             if (trapEnd >= trapStart) {

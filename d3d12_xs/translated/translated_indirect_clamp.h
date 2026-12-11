@@ -34,7 +34,7 @@ public:
     static constexpr UINT kFlagPreservePrefix = 1u << 2;
     static constexpr UINT kFlagXboxMeshX = 1u << 6;
     static constexpr UINT kFlagWideExpand = 1u << 29;
-    static constexpr UINT kFlagMeshProbe = 1u << 30;
+    static constexpr UINT kFlagArgumentProbe = 1u << 30;
     static constexpr UINT kXboxDispatchXArgumentBytes = 4u * sizeof(UINT);
     static constexpr UINT kXboxMeshXArgumentBytes = 4u * sizeof(UINT);
     static constexpr UINT kMaxRecordsPerCall = 64u * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -53,12 +53,15 @@ public:
     static constexpr UINT kLiveBatchTableBytes =
         kLiveBatchHeaderBytes + kMaxBatchJobs * kLiveBatchJobDescBytes;
     static constexpr UINT kBudgetBytes = 2u * sizeof(UINT32);
-    static constexpr UINT kMeshProbeBytes = kBudgetBytes + 4u * sizeof(UINT32);
+    // Budget counters followed by the source XYZ and converted XYZ.
+    static constexpr UINT kArgumentProbeBytes = kBudgetBytes + 6u * sizeof(UINT32);
     // ResolveQueryData requires an eight-byte aligned destination.
-    static constexpr UINT kMeshStatisticsOffset = kMeshProbeBytes;
+    static constexpr UINT kMeshStatisticsOffset = kArgumentProbeBytes;
     static_assert(kMeshStatisticsOffset % 8u == 0u);
     static constexpr UINT kMeshStatisticsBytes =
         kMeshStatisticsOffset + sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1);
+
+    enum class ArgumentProbeKind : uint8_t { None, Compute, Mesh };
 
     static constexpr UINT PayloadSizeBytes(IndirectArgumentKind kind) noexcept
     {
@@ -153,13 +156,13 @@ public:
             budgetProbe_ = probe;
             budgetProbeGeneration_ = RecordingGeneration();
         }
-        bool HasMeshProbe() const noexcept { return hasMeshProbe_; }
+        ArgumentProbeKind ProbeKind() const noexcept { return argumentProbeKind_; }
         void ContinueBudgetFrom(ListScratch& previous) noexcept
         {
             budget_.Swap(previous.budget_);
             std::swap(budgetNeedsReset_, previous.budgetNeedsReset_);
             std::swap(budgetInUav_, previous.budgetInUav_);
-            std::swap(hasMeshProbe_, previous.hasMeshProbe_);
+            std::swap(argumentProbeKind_, previous.argumentProbeKind_);
             budgetProbe_.Swap(previous.budgetProbe_);
             std::swap(budgetProbeGeneration_, previous.budgetProbeGeneration_);
             hasGlobalUavSync_ = previous.hasGlobalUavSync_;
@@ -509,7 +512,7 @@ public:
         UINT64 budgetProbeGeneration_ = 0ull;
         bool budgetNeedsReset_ = true;
         bool budgetInUav_ = false;
-        bool hasMeshProbe_ = false;
+        ArgumentProbeKind argumentProbeKind_ = ArgumentProbeKind::None;
         Microsoft::WRL::ComPtr<ID3D12Resource> batchJobTable_;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredBatchJobTables_;
         void* batchJobTableMapped_ = nullptr;
@@ -540,7 +543,7 @@ public:
     };
 
     explicit ScarlettIndirectClampPass(ID3D12Device* device, bool diagnosticBudget,
-                                       bool sampleMesh = false) noexcept;
+                                       bool argumentProbe = false) noexcept;
     ~ScarlettIndirectClampPass() noexcept = default;
     ScarlettIndirectClampPass(const ScarlettIndirectClampPass&) = delete;
     ScarlettIndirectClampPass& operator=(const ScarlettIndirectClampPass&) = delete;
@@ -573,8 +576,7 @@ public:
         UINT32 ownerThreadId,
         const LiveBatchInputSpec* extraInputs,
         UINT extraInputCount,
-        const BatchJob& firstJob,
-        bool dedicatedMeshProbe = false) noexcept;
+        const BatchJob& firstJob) noexcept;
 
     HRESULT AppendLiveBatchJob(
         ListScratch& scratch,
@@ -620,7 +622,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy_;
     UINT64 dummyGpuVa_ = 0ull;
     const bool diagnosticBudgetEnabled_;
-    const bool meshProbeEnabled_;
+    const bool argumentProbeEnabled_;
     std::atomic<bool> batchPipelineReady_{false};
     std::mutex batchPipelineMutex_;
     std::mutex poolMutex_;

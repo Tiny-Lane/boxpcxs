@@ -23,6 +23,7 @@ CAPTURE_CULL_WRITE_SCOPE = 75
 MESH_INPUT_USER_DATA, MESH_INPUT_TITLE_DESCRIPTOR = 78, 79
 INDIRECT_MESH_STATISTICS, INDIRECT_MESH_RASTER_STATISTICS = 76, 77
 CAPTURE_GEOMETRY_READ, CAPTURE_GEOMETRY_COVERAGE, CAPTURE_SELECTED_COMPUTE_WRITE = 83, 84, 85
+COMPUTE_PROBE, COMPUTE_SAMPLE = 86, 87
 LIST_BUDGET = 1 << 27
 MAX_RECORD_COST = 1 << 26
 COUNTED, SECOND_FLAG = 0x100, 0x200
@@ -179,6 +180,35 @@ def describe_frame(rows, token, recording, limit):
             ps, pso, rt0, dsv = pixel_binding
             print(f"  ps-prefix=0x{ps:016x} pso=0x{pso:x} rt0=0x{rt0:x} dsv=0x{dsv:x}")
     return recordings
+
+
+def describe_compute_samples(rows, token, recordings, resource, limit):
+    probes = []
+    latest_probe = {}
+    samples = {}
+    for seq, kind, args in rows:
+        if kind not in (COMPUTE_PROBE, COMPUTE_SAMPLE):
+            continue
+        key = args[:2]
+        if recordings is not None and key not in recordings:
+            continue
+        if kind == COMPUTE_PROBE:
+            latest_probe[key] = seq
+            if resource is None or resource == args[2]:
+                probes.append((seq, args))
+        elif key in latest_probe and (token is None or args[2] == token):
+            samples[latest_probe[key]] = args
+    for seq, (native, generation, source, offset, title_va, op, shader) in probes[-limit:]:
+        print(f"compute probe {seq}: list=0x{native:x}/{generation} op={op} "
+              f"shader-prefix=0x{shader:016x} source=0x{source:x}+0x{offset:x} title-va=0x{title_va:x}")
+        sample = samples.get(seq)
+        if sample is None:
+            print("  retirement sample unavailable")
+            continue
+        axes = sample[4:7]
+        source_xyz = tuple(axis & MASK32 for axis in axes)
+        converted_xyz = tuple(axis >> 32 for axis in axes)
+        print(f"  fence={sample[3]} source={source_xyz} converted={converted_xyz}")
 
 
 def describe_frame_mesh_samples(rows, token, recordings, limit):
@@ -498,6 +528,18 @@ def self_test():
     with redirect_stdout(output):
         describe_frame_geometry_bindings(geometry_rows, 15, {(3, 4)}, 1)
     assert "compute write 3 list=0x1/4 op=1 sha-prefix=8877665544332211" in output.getvalue()
+    compute_rows = [
+        (1, COMPUTE_PROBE, (1, 4, 0x55, 0x20, 0x19000, 5, 0x5a941e65cb1dcec7)),
+        (2, COMPUTE_SAMPLE, (1, 5, 8, 28, 33 | (5 << 32), 9 | (3 << 32), 3 | (2 << 32))),
+        (3, COMPUTE_SAMPLE, (1, 4, 8, 29, 33 | (5 << 32), 9 | (3 << 32), 3 | (2 << 32))),
+        (4, COMPUTE_PROBE, (1, 6, 0x55, 0x40, 0x19020, 7, 0x5a941e65cb1dcec7)),
+    ]
+    output = StringIO()
+    with redirect_stdout(output):
+        describe_compute_samples(compute_rows, None, None, 0x55, 2)
+    assert "fence=29 source=(33, 9, 3) converted=(5, 3, 2)" in output.getvalue()
+    assert "fence=28" not in output.getvalue()
+    assert "retirement sample unavailable" in output.getvalue()
     print("PASS: ring decoding, writer association, merge exclusions, pending work and native Mesh bindings")
 
 
@@ -529,7 +571,7 @@ def main():
     # Kinds 66/67 (UMA copyback markers) and 69/70 (modern Mesh) only exist in
     # the modern writer, so their presence settles the v2 meaning of 64/65 as
     # UMA. Without them (or a trusted --v2-schema) 64/65 stays ambiguous.
-    modern_events = (66, 67, INDIRECT_MESH_PROBE, INDIRECT_MESH_SAMPLE)
+    modern_events = (66, 67, INDIRECT_MESH_PROBE, INDIRECT_MESH_SAMPLE, COMPUTE_PROBE, COMPUTE_SAMPLE)
     has_modern = any(kind in modern_events for _, kind, _ in rows)
     if args.v2_schema == "legacy-mesh":
         legacy_mesh_events = version == 2
@@ -547,6 +589,7 @@ def main():
               "UMA); pass --v2-schema with the trusted writer build to interpret")
     for key, value in sorted(stats.items()):
         print(f"{key}: {value}")
+    recordings = None
     if args.frame_token is not None:
         recordings = describe_frame(rows, args.frame_token, args.recording, args.limit)
         describe_frame_mesh_samples(rows, args.frame_token, recordings, args.limit)
@@ -555,6 +598,7 @@ def main():
         describe_frame_hiz_bindings(rows, recordings, args.limit)
         consumers = [entry for entry in consumers if entry[1][:2] in recordings]
         pending = [entry for entry in pending if entry[1][:2] in recordings]
+    describe_compute_samples(rows, args.frame_token, recordings, args.resource, args.limit)
     print("Producer matches use recording order. Aliases, pointer reuse, producers outside "
           "the retained window and cross-queue ordering may change attribution.")
     for seq, a, writer, unknown in consumers[-args.limit:]:

@@ -420,7 +420,7 @@ void RecordQueueDependencyFailure(ScarlettCommandQueue* queue, HRESULT hr) noexc
         sync_diag::Note(sync_diag::DependencyFailure, sync_diag::Ptr(queue), static_cast<UINT32>(hr));
         pc_compat::Trace("[pc_compat] queue dependency failed queue=%p hr=0x%08lX",
                          static_cast<void*>(queue), static_cast<DWORD>(hr));
-        LogDeviceRemovedOnce(queue, "QueueDependency", hr, 0u, 0ull);
+        LogDeviceRemovedOnce(queue, "QueueDependency", hr, 0u);
     }
 }
 

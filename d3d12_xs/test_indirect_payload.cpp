@@ -603,6 +603,7 @@ int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
         65536u, 1u, 1u, 0u,          // invalid mesh axis
         1024u, 1024u, 1u, 0u,        // compute cost 2^26
         3u, 1u, 4u, 5u,              // remains valid after the former recording quota
+        33u, 9u, 3u, 0u,             // probe records nontrivial source and converted XYZ
     };
     ComPtr<ID3D12Resource> guardUpload, readback;
     CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, guardInput, sizeof(guardInput), guardUpload.GetAddressOf())));
@@ -623,7 +624,7 @@ int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
     guarded.dstArgsOffsetBytes = 16u;
     CHECK(SUCCEEDED(pass.Record(list, guard, guardUpload.Get(), nullptr, guarded)));
     guarded.kind = IndirectArgumentKind::DispatchMesh;
-    guarded.flags = ScarlettIndirectClampPass::kFlagMeshProbe;
+    guarded.flags = ScarlettIndirectClampPass::kFlagArgumentProbe;
     guarded.srcArgsOffsetBytes = 32u;
     guarded.dstArgsOffsetBytes = 32u;
     CHECK(SUCCEEDED(pass.Record(list, guard, guardUpload.Get(), nullptr, guarded)));
@@ -633,7 +634,8 @@ int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
     CHECK(SUCCEEDED(pass.BeginList(grown, 2u)));
     auto* originalBudget = guard.Budget();
     grown.ContinueBudgetFrom(guard);
-    CHECK(grown.Budget() == originalBudget && grown.HasMeshProbe());
+    using ProbeKind = ScarlettIndirectClampPass::ArgumentProbeKind;
+    CHECK(grown.Budget() == originalBudget && grown.ProbeKind() == ProbeKind::Mesh);
     ScarlettIndirectClampPass::BatchJob budgetJob{};
     budgetJob.source = guardUpload.Get();
     budgetJob.options = guarded;
@@ -662,15 +664,29 @@ int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
     // A new recording resets the budget even if the scratch is reused after GPU completion.
     CHECK(fx.BeginCommandList() == 0);
     CHECK(SUCCEEDED(pass.BeginList(grown, 3u)));
-    CHECK(!grown.HasMeshProbe());
+    CHECK(grown.ProbeKind() == ProbeKind::None);
     guarded.dstArgsOffsetBytes = 0u;
-    CHECK(SUCCEEDED(pass.Record(list, grown, guardUpload.Get(), nullptr, guarded)));
-    pass.FinalizeListToCommon(list, grown);
+    const ScarlettIndirectClampPass::BatchJob resetJob{guardUpload.Get(), nullptr, guarded};
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list, grown, 4u, 3u, thread, nullptr, 0u, resetJob)));
+    auto computeJob = resetJob;
+    computeJob.options.kind = IndirectArgumentKind::Dispatch;
+    computeJob.options.flags = ScarlettIndirectClampPass::kFlagArgumentProbe;
+    computeJob.options.dispatchFlags = 0x20u; // Thread dimensions, rounded up by the CS group size.
+    computeJob.options.threadGroupSize = {8u, 4u, 2u};
+    computeJob.options.srcArgsOffsetBytes = 80u;
+    computeJob.options.dstArgsOffsetBytes = 16u;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(grown, 4u, 3u, thread, computeJob)));
+    CHECK(grown.ProbeKind() == ProbeKind::Compute);
+    auto computeProbe = pass.CreateBudgetProbe();
+    CHECK(computeProbe);
+    pass.FinalizeListToCommon(list, grown, computeProbe.Get());
+    CHECK(grown.BudgetProbe(3u) == computeProbe.Get());
     RecordCopyCommonBufferToReadback(list, readback.Get(), 96u, grown.Arguments(), 0ull, 16u);
     RecordCopyCommonBufferToReadback(list, readback.Get(), 112u, grown.Budget(), 0ull, 8u);
+    RecordCopyCommonBufferToReadback(list, readback.Get(), 120u, grown.Arguments(), 16ull, 12u);
     CHECK(fx.SubmitAndWait() == 0);
 
-    const D3D12_RANGE readRange{0u, 128u};
+    const D3D12_RANGE readRange{0u, 132u};
     const D3D12_RANGE noWrite{0u, 0u};
     void* cpu = nullptr;
     CHECK(SUCCEEDED(readback->Map(0u, &readRange, &cpu)) && cpu != nullptr);
@@ -684,17 +700,30 @@ int TestIndirectQuotaGrowthAndResetGpu(IndirectPayloadGpuFixture& fx)
     CHECK(words[80u / 4u] == (1u << 27) + 3u && words[84u / 4u] == 3u);
     {
         void* probeData = nullptr;
-        const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kMeshProbeBytes};
+        const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kArgumentProbeBytes};
         CHECK(SUCCEEDED(budgetProbe->Map(0u, &probeRead, &probeData)) && probeData);
         const bool same = std::memcmp(probeData, words + 80u / 4u, ScarlettIndirectClampPass::kBudgetBytes) == 0;
-        const UINT expectedMeshProbe[]{65536u, 0u, 0u, 0u};
+        const UINT expectedMeshProbe[]{65536u, 0u, 0u, 0u, 0u, 0u};
         const bool meshSame = std::memcmp(static_cast<const UINT*>(probeData) + 2u,
                                           expectedMeshProbe, sizeof(expectedMeshProbe)) == 0;
         budgetProbe->Unmap(0u, &noWrite);
         CHECK(same && meshSame);
     }
     CHECK(std::memcmp(words + 96u / 4u, expectedReset, sizeof(expectedReset)) == 0);
-    CHECK(words[112u / 4u] == 3u && words[116u / 4u] == 0u);
+    CHECK(words[112u / 4u] == 3u + 5u * 3u * 2u * 64u && words[116u / 4u] == 0u);
+    {
+        void* probeData = nullptr;
+        const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kArgumentProbeBytes};
+        CHECK(SUCCEEDED(computeProbe->Map(0u, &probeRead, &probeData)) && probeData);
+        const auto* probeWords = static_cast<const UINT*>(probeData);
+        const UINT expectedSource[]{33u, 9u, 3u};
+        const UINT expectedConverted[]{5u, 3u, 2u};
+        const bool matched = std::memcmp(probeWords + 2u, expectedSource, sizeof(expectedSource)) == 0 &&
+            std::memcmp(probeWords + 5u, words + 120u / 4u, sizeof(expectedConverted)) == 0 &&
+            std::memcmp(probeWords + 5u, expectedConverted, sizeof(expectedConverted)) == 0;
+        computeProbe->Unmap(0u, &noWrite);
+        CHECK(matched);
+    }
     readback->Unmap(0u, &noWrite);
     return 0;
 }
@@ -1061,17 +1090,17 @@ int TestIndirectMeshLayoutsGpu(IndirectPayloadGpuFixture& fx)
         truncated.options.strideBytes = 16u; // After the 4-byte prefix, only a plain mesh payload fits.
         if (batched) {
             CHECK(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, truncated) == E_INVALIDARG);
-            mesh.options.flags |= ScarlettIndirectClampPass::kFlagMeshProbe;
+            mesh.options.flags |= ScarlettIndirectClampPass::kFlagArgumentProbe;
             mesh.options.maxRecords = 1u;
             CHECK(SUCCEEDED(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, mesh)));
             // The next job cannot overwrite the recording's already selected sample.
             mesh.options.srcArgsOffsetBytes += meshStride;
             mesh.options.dstArgsOffsetBytes += meshStride;
             CHECK(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, mesh) == E_INVALIDARG);
-            mesh.options.flags &= ~ScarlettIndirectClampPass::kFlagMeshProbe;
+            mesh.options.flags &= ~ScarlettIndirectClampPass::kFlagArgumentProbe;
             CHECK(SUCCEEDED(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, mesh)));
             appendedMeshProbe = pass.CreateBudgetProbe();
-            CHECK(appendedMeshProbe && meshScratch.HasMeshProbe());
+            CHECK(appendedMeshProbe && meshScratch.ProbeKind() == ScarlettIndirectClampPass::ArgumentProbeKind::Mesh);
         } else {
             CHECK(pass.Record(list, meshScratch, mesh.source, nullptr, truncated.options) == E_INVALIDARG);
             CHECK(SUCCEEDED(pass.Record(list, meshScratch, mesh.source, nullptr, mesh.options)));
@@ -1113,9 +1142,9 @@ int TestIndirectMeshLayoutsGpu(IndirectPayloadGpuFixture& fx)
     readback->Unmap(0u, &noWrite);
 
     void* probeData = nullptr;
-    const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kMeshProbeBytes};
+    const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kArgumentProbeBytes};
     CHECK(SUCCEEDED(appendedMeshProbe->Map(0u, &probeRead, &probeData)) && probeData != nullptr);
-    const UINT expectedAppendedMesh[]{7u, 7u, 1u, 1u};
+    const UINT expectedAppendedMesh[]{7u, 0u, 0u, 7u, 1u, 1u};
     const bool appendedMeshSame = std::memcmp(static_cast<const UINT*>(probeData) + 2u,
                                               expectedAppendedMesh, sizeof(expectedAppendedMesh)) == 0;
     appendedMeshProbe->Unmap(0u, &noWrite);

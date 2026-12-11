@@ -129,30 +129,39 @@ bool IndirectMeshProbeRequested() noexcept
     return enabled;
 }
 
+struct IndirectProbeShaderFilter {
+    bool enabled = false;
+    bool matchAny = false;
+    UINT64 prefix = 0u;
+
+    bool Matches(const uint8_t* sha) const noexcept
+    {
+        return enabled && (matchAny || (sha && pc_compat::gpu_pass_profiler::ShaPrefix64(sha) == prefix));
+    }
+};
+
+IndirectProbeShaderFilter ReadIndirectProbeShaderFilter(const wchar_t* name, bool allowAny) noexcept
+{
+    // Match the little-endian SHA prefix printed by the sync-ring reader.
+    wchar_t value[17]{};
+    const DWORD length = GetEnvironmentVariableW(name, value, 17u);
+    if (length == 0u) return {allowAny, allowAny, 0u};
+    if (length != 16u || std::wcsspn(value, L"0123456789abcdefABCDEF") != 16u) return {};
+    return {true, false, std::wcstoull(value, nullptr, 16)};
+}
+
 bool IndirectMeshProbeMatchesShader(const uint8_t* sha) noexcept
 {
-    // The selector uses the same little-endian SHA prefix printed in the
-    // capture reader. Keep an invalid selector from sampling an unrelated draw.
-    struct Filter {
-        DWORD length;
-        bool valid;
-        UINT64 prefix;
-    };
-    static const Filter filter = []() noexcept -> Filter {
-        wchar_t value[17]{};
-        const DWORD length = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_SHADER", value, 17u);
-        if (length == 0u) return {0u, true, 0u};
-        if (length != 16u || std::wcsspn(value, L"0123456789abcdefABCDEF") != 16u) {
-            return {length, false, 0u};
-        }
-        return {length, true, std::wcstoull(value, nullptr, 16)};
-    }();
-    if (filter.length == 0u) return true;
-    if (!filter.valid || !sha) return false;
-    UINT64 prefix = 0;
-    std::memcpy(&prefix, sha, sizeof(prefix));
-    return prefix == filter.prefix;
+    static const auto filter = ReadIndirectProbeShaderFilter(
+        L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE_SHADER", /*allowAny=*/true);
+    return filter.Matches(sha);
+}
+
+const IndirectProbeShaderFilter& IndirectComputeProbeFilter() noexcept
+{
+    static const auto filter = ReadIndirectProbeShaderFilter(
+        L"PC_COMPAT_D3D12_INDIRECT_COMPUTE_PROBE_SHADER", /*allowAny=*/false);
+    return filter;
 }
 
 bool IndirectMeshStatisticsRequested() noexcept
@@ -211,7 +220,6 @@ struct ResolvedIndirectBuffer {
     UINT64 gpuVa = 0ull;
     bool isUploadHeap = false;
     bool allowUav = false;
-    bool allowGpuWrite = false;
     bool recordedUmaGpuCopy = false;
     // End offset (native bytes) already covered by the initial refresh in
     // ResolveIndirectBufferResource; zero when no refresh was attempted.
@@ -375,8 +383,6 @@ try
                    heapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD;
     }
     const bool allowUav = !isUpload && ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
-    const bool allowGpuWrite = allowUav ||
-        (!isUpload && ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0));
     bool recordedUmaGpuCopy = false;
     UINT64 initialRefreshEnd = 0ull;
     bool hasInitialRefresh = false;
@@ -417,7 +423,6 @@ try
     out.gpuVa = baseGpuVa;
     out.isUploadHeap = isUpload;
     out.allowUav = allowUav;
-    out.allowGpuWrite = allowGpuWrite;
     out.recordedUmaGpuCopy = recordedUmaGpuCopy;
     out.initialRefreshEnd = initialRefreshEnd;
     out.hasInitialRefresh = hasInitialRefresh;
@@ -723,7 +728,7 @@ bool ClampIndirectChunk(
     UINT chunkRecords,
     UINT chunkRecordBase,
     bool allowBatchOpen,
-    bool sampleMesh,
+    bool sampleArgument,
     UINT64& outClampedOffset,
     bool& outAppendedClamp) noexcept
 {
@@ -748,7 +753,7 @@ bool ClampIndirectChunk(
 
     const UINT clampFlags =
         ctx.sig.clampBaseFlags | (ctx.hasCount ? IndirectConversion::kFlagHasCountBuffer : 0u) |
-        (sampleMesh ? IndirectConversion::kFlagMeshProbe : 0u);
+        (sampleArgument ? IndirectConversion::kFlagArgumentProbe : 0u);
     const UINT stride = ctx.sig.sigMeta.byteStride;
     const UINT dstStride = ctx.wideExpand ? IndirectConversion::kWideDstStrideBytes : stride;
     const UINT64 clampArgBytes = static_cast<UINT64>(chunkRecords) * stride;
@@ -1073,7 +1078,7 @@ bool ClampIndirectChunk(
         list.desktop.Get(), *list.indirectClampScratch, openEpoch,
         list.recordingGeneration, ownerTid,
         extraInputCount > 0u ? extraInputs.data() : nullptr, extraInputCount,
-        firstJob, false);
+        firstJob);
     list.computeRecording.InvalidateDesktopPipeline();
     list.desktopGfxCache.InvalidatePso();
     if (FAILED(openHr)) return false;
@@ -1133,7 +1138,7 @@ bool ExecuteClampedIndirectChunks(
     UINT64 totalRecords64,
     UINT64 hardCapRecords64,
     bool allowBatchOpen,
-    const uint8_t* meshSha,
+    const uint8_t* shaderSha,
     ExecuteChunkFn&& executeChunk,
     IndirectSkipBucket& outFailureBucket,
     bool& outHasRecordedChunk) noexcept
@@ -1154,19 +1159,27 @@ bool ExecuteClampedIndirectChunks(
         const UINT64 chunkArgBytes = static_cast<UINT64>(chunkCount) * chunkDstStride;
         UINT64 clampedOffset = 0ull;
         bool appendedClamp = false;
-        // Take one sample per recording for the selected 3D frame. The conversion
-        // shader sees the input at the same GPU command that writes the scratch record.
-        const bool sampleMesh =
-            clampCtx.sig.kind == pc_compat::IndirectArgumentKind::DispatchMesh &&
-            chunkCount == 1u && !clampCtx.hasCount && IndirectMeshProbeRequested() &&
-            sync_diag::ActiveRing() && list.activePassShared &&
-            pc_compat::ScarlettGbufferCapture::IsTarget3dFrame(list.activePassShared->NextCaptureFrame().scene) &&
-            IndirectMeshProbeMatchesShader(meshSha) &&
+        // Sample at most one single-record conversion per native recording.
+        // Appended jobs still capture their values at the original GPU conversion.
+        using ProbeKind = pc_compat::ScarlettIndirectClampPass::ArgumentProbeKind;
+        const bool singleArgument = chunkCount == 1u && !clampCtx.hasCount && !clampCtx.wideExpand;
+        const bool selectCompute = singleArgument && clampCtx.isComputeDispatch &&
+            IndirectComputeProbeFilter().Matches(shaderSha);
+        const bool selectMesh = singleArgument && clampCtx.sig.kind == pc_compat::IndirectArgumentKind::DispatchMesh &&
+            IndirectMeshProbeRequested();
+        const bool canSample = (selectCompute || selectMesh) && sync_diag::ActiveRing() &&
             (!list.indirectClampScratch || list.indirectClampScratch->RecordingGeneration() != list.recordingGeneration ||
-             !list.indirectClampScratch->HasMeshProbe());
+             list.indirectClampScratch->ProbeKind() == ProbeKind::None);
+        const auto* side = canSample && selectCompute ? cmdlist_core_detail::FindSideState(&list) : nullptr;
+        // A skipped predicated clamp can leave data from an earlier recording in its UAV.
+        const bool sampleCompute = canSample && selectCompute && !list.externalNativeUnwrapActive &&
+            (!side || !side->predicationBuffer);
+        const bool sampleMesh = canSample && selectMesh && list.activePassShared &&
+            IndirectMeshProbeMatchesShader(shaderSha) &&
+            pc_compat::ScarlettGbufferCapture::IsTarget3dFrame(list.activePassShared->NextCaptureFrame().scene);
         if (!ClampIndirectChunk(
                 list, clampCtx, chunkSrcOffset, chunkCount, static_cast<UINT>(chunkRecordBase),
-                allowBatchOpen, sampleMesh,
+                allowBatchOpen, sampleCompute || sampleMesh,
                 clampedOffset, appendedClamp)) {
             outFailureBucket = IndirectSkipBucket::ClampFail;
             return false;
@@ -1181,6 +1194,13 @@ bool ExecuteClampedIndirectChunks(
         if (!executeChunk(chunkCount, chunkRecordBase, chunkArgBytes, clampedOffset,
                 appendedClamp, sampleMesh, outFailureBucket)) {
             return false;
+        }
+        if (sampleCompute) {
+            const UINT64 payloadOffset = chunkSrcOffset + clampCtx.sig.payloadOffset;
+            sync_diag::Note(sync_diag::IndirectComputeProbe, sync_diag::Ptr(list.desktop.Get()),
+                list.recordingGeneration, sync_diag::Ptr(clampCtx.resolvedArg.resource.Get()),
+                payloadOffset, clampCtx.resolvedArg.TitleVaAtNativeOffset(payloadOffset),
+                list.recentOpTotal, pc_compat::gpu_pass_profiler::ShaPrefix64(shaderSha));
         }
         outHasRecordedChunk = true;
         remaining -= chunkCount;
@@ -1206,7 +1226,8 @@ try
     // The eager device, fast device and lazy command-list paths share one
     // configuration. Ordinary execution avoids budget atomics and readbacks.
     auto created = std::make_shared<pc_compat::ScarlettIndirectClampPass>(
-        device, sync_diag::ActiveRing() != nullptr, IndirectMeshProbeRequested());
+        device, sync_diag::ActiveRing() != nullptr,
+        IndirectMeshProbeRequested() || IndirectComputeProbeFilter().enabled);
     cache.cachedDevice = device;
     cache.cachedPass = created;
     return created;
@@ -1460,8 +1481,14 @@ void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
     }
     if (indirectClampScratch->NeedsFinalizeToCommon()) {
         static std::atomic_uint64_t probeSequence{0u};
-        const bool sampleBudget = sync_diag::ActiveRing() && (indirectClampScratch->HasMeshProbe() ||
-            (probeSequence.fetch_add(1u, std::memory_order_relaxed) & 31u) == 0u);
+        using ProbeKind = pc_compat::ScarlettIndirectClampPass::ArgumentProbeKind;
+        const auto probeKind = indirectClampScratch->ProbeKind();
+        const auto* side = probeKind == ProbeKind::Compute ? cmdlist_core_detail::FindSideState(this) : nullptr;
+        // A predicate bound after the recorded dispatch can also suppress the readback copy.
+        const bool allowCopy = probeKind != ProbeKind::Compute ||
+            (!externalNativeUnwrapActive && (!side || !side->predicationBuffer));
+        const bool sampleBudget = allowCopy && sync_diag::ActiveRing() &&
+            (probeKind != ProbeKind::None || (probeSequence.fetch_add(1u, std::memory_order_relaxed) & 31u) == 0u);
         ComPtr<ID3D12Resource> probe(indirectClampScratch->BudgetProbe(recordingGeneration));
         if (sampleBudget && !probe) {
             probe = indirectClampPass->CreateBudgetProbe();
@@ -1534,8 +1561,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
 
     const D3D12_COMMAND_LIST_TYPE listType = desktop->GetType();
     const bool isComputeDispatch = (kind == pc_compat::IndirectArgumentKind::Dispatch);
+    // A DEFAULT buffer can receive GPU copies even without UAV flags. Use the
+    // same heap test as the clamp pass when selecting the live-batch epoch.
     const bool allInputsGpuImmutableUpload =
-        !resolvedArg.allowGpuWrite && (!hasCount || !resolvedCount.allowGpuWrite);
+        resolvedArg.isUploadHeap && (!hasCount || resolvedCount.isUploadHeap);
     IndirectClampContext clampCtx{
         preparedSig, resolvedArg, resolvedCount, hasCount,
         isComputeDispatch, allInputsGpuImmutableUpload, countBytes, {1u, 1u, 1u}
@@ -1669,7 +1698,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         IndirectSkipBucket computeFailBucket = IndirectSkipBucket::ExecFail;
         bool computeHasRecordedChunk = false;
         const bool computeOk = ExecuteClampedIndirectChunks(
-            *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchOpen, nullptr,
+            *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchOpen, computePlan.sourceSha256.data(),
             [&](UINT chunkCount, UINT64, UINT64 chunkArgBytes, UINT64 clampedOffset,
                 bool appendedClamp, bool, IndirectSkipBucket& failBucket) noexcept -> bool {
                 bool mayMutateLiveBatchInputs = false;

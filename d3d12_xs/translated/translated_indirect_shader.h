@@ -159,9 +159,9 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     bool limited = false;
     if (active) {
         first.x = LoadInput(job.srcSlot, src);
-#ifdef INDIRECT_MESH_PROBE
-        const bool sampleMesh = (job.flags & (1u << 30)) != 0u;
-        const uint inputX = first.x;
+#ifdef INDIRECT_ARGUMENT_PROBE
+        const bool sampleArgument = (job.flags & (1u << 30)) != 0u;
+        uint3 input = uint3(first.x, 0u, 0u);
 #endif
         if (draw) {
             first.y = LoadInput(job.srcSlot, src + 4u);
@@ -190,6 +190,9 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
             }
         } else if (job.kind == 2u) {
             first.yz = uint2(LoadInput(job.srcSlot, src + 4u), LoadInput(job.srcSlot, src + 8u));
+#ifdef INDIRECT_ARGUMENT_PROBE
+            input.yz = first.yz;
+#endif
             uint dispatchFlags = job.dispatchFlags;
             if ((job.flags & kDispatchX) != 0u) {
                 dispatchFlags = LoadInput(job.srcSlot, src + 12u);
@@ -220,9 +223,10 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
             first.x = 0u;
             limited = true;
         }
-#ifdef INDIRECT_MESH_PROBE
-        if (sampleMesh) {
-            g_budget.Store4(8u, uint4(inputX, first.xyz));
+#ifdef INDIRECT_ARGUMENT_PROBE
+        if (sampleArgument) {
+            g_budget.Store3(8u, input);
+            g_budget.Store3(20u, first.xyz);
         }
 #endif
     }

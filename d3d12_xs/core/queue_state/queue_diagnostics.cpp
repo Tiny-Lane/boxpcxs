@@ -753,7 +753,8 @@ void LogDeviceRemovedOnce(
     const char* op,
     HRESULT opHr,
     UINT count,
-    UINT64 frameToken) noexcept
+    const char* valueField,
+    UINT64 value) noexcept
 {
     if (!self || !self->desktop) {
         return;
@@ -800,16 +801,18 @@ void LogDeviceRemovedOnce(
         }
     };
     appendMsg(
-        "[pc_compat][device_removed] op=%s hr=0x%08lX reason=0x%08lX(%s) queue=%p count=%u token=%llu "
-        "frames3d=%llu presents=%llu diag(dredEnv=%u dredActive=%u dredEff=%u syncDiag=%u) "
-        "tdr(q=%u lvl=%s:%lu del=%s:%lu ddi=%s:%lu)\r\n",
+        "[pc_compat][device_removed] op=%s hr=0x%08lX reason=0x%08lX(%s) queue=%p count=%u",
         op ? op : "unknown",
         static_cast<DWORD>(opHr),
         static_cast<DWORD>(reason),
         dred_dump::DeviceRemovedReasonName(reason),
         static_cast<void*>(self->desktop.Get()),
-        count,
-        static_cast<unsigned long long>(frameToken),
+        count);
+    // Title fence values and submission frame tokens belong to separate timelines.
+    if (valueField) appendMsg(" %s=%llu", valueField, static_cast<unsigned long long>(value));
+    appendMsg(
+        " frames3d=%llu presents=%llu diag(dredEnv=%u dredActive=%u dredEff=%u syncDiag=%u) "
+        "tdr(q=%u lvl=%s:%lu del=%s:%lu ddi=%s:%lu)\r\n",
         static_cast<unsigned long long>(framesPresented),
         static_cast<unsigned long long>(frameCounter),
         DredDiagnosticsEnabled() ? 1u : 0u,
