@@ -352,13 +352,14 @@ static bool TestDrainDependency(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE pr
 
 // The producer has submitted its GPU work, but CPU publication cannot occur
 // until a later host action. Synchronous Execute must not block on that write.
-enum class HeldBoundary { None, Suspend, ListReset, AllocatorReset, RevokeAddress, PausePublication };
+enum class HeldBoundary { None, Suspend, ListReset, AllocatorReset, RevokeAddress, PausePublication, NativeAfterDeferred };
 
 static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal,
                                         HeldBoundary boundary = HeldBoundary::None)
 {
     const bool revokeAddress = boundary == HeldBoundary::RevokeAddress;
     const bool pausePublication = boundary == HeldBoundary::PausePublication;
+    const bool nativeAfterDeferred = boundary == HeldBoundary::NativeAfterDeferred;
     SetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_SUBMIT", L"0");
     const HMODULE dll = LoadLibraryW(L"d3d12_xs.dll");
     const auto createDevice = dll ? std::bit_cast<PFN_D3D12_XBOX_CREATE_DEVICE>(
@@ -391,12 +392,14 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
         FAILED(std::bit_cast<CreateQueue>(vt[0x180 / sizeof(FARPROC)])(device.Get(), &compute,
             __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(producer.GetAddressOf())))) return false;
     ComPtr<ID3D12CommandAllocator> allocators[2];
-    const D3D12_COMMAND_LIST_TYPE types[]{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE};
+    const D3D12_COMMAND_LIST_TYPE types[]{
+        nativeAfterDeferred ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE};
     for (size_t i = 0; i < 2; ++i) {
         const ScarlettCommandListDesc desc{types[i], 6u, 1u, 0u};
         // Title compute lists can use a direct native backing to publish depth
         // planes. Allocate through the title device so the native types match.
-        const HRESULT allocHr = boundary == HeldBoundary::AllocatorReset || i == 1u
+        const HRESULT allocHr = boundary == HeldBoundary::AllocatorReset || types[i] == D3D12_COMMAND_LIST_TYPE_COMPUTE
             ? std::bit_cast<CreateAlloc>(vt[0x48 / sizeof(FARPROC)])(device.Get(), types[i],
                 IID_PPV_ARGS(allocators[i].GetAddressOf()))
             : desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(allocators[i].GetAddressOf()));
@@ -405,9 +408,16 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
                 allocators[i].Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
                 reinterpret_cast<void**>(lists[i].GetAddressOf())))) return false;
     }
-    auto* values = static_cast<volatile UINT64*>(VirtualAlloc(nullptr, 8u * 1024u * 1024u,
-        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    if (!values) return false;
+    // The CPU cell is valid, but the hardware import granule contains
+    // uncommitted pages, guaranteeing the real CPU publication path.
+    const SIZE_T reservedBytes = nativeAfterDeferred ? 8u * 1024u * 1024u : 64u * 1024u;
+    void* const reserved = VirtualAlloc(nullptr, reservedBytes, MEM_RESERVE, PAGE_READWRITE);
+    if (!reserved) return false;
+    auto* values = static_cast<volatile UINT64*>(VirtualAlloc(reserved, 4096u, MEM_COMMIT, PAGE_READWRITE));
+    if (!values) {
+        VirtualFree(reserved, 0u, MEM_RELEASE);
+        return false;
+    }
     ComPtr<ID3D12Fence> gate, done, published, publicationEntered;
     const auto* ct = *reinterpret_cast<const FARPROC* const*>(consumer.Get());
     const auto* pt = *reinterpret_cast<const FARPROC* const*>(producer.Get());
@@ -417,6 +427,60 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
               SUCCEEDED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done.GetAddressOf())));
     const auto producerSignal = std::bit_cast<FenceOp>(pt[0x80 / sizeof(FARPROC)]);
     const auto consumerSignal = std::bit_cast<FenceOp>(ct[0x80 / sizeof(FARPROC)]);
+    if (nativeAfterDeferred) {
+        using WriteValue32 = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT32, UINT, UINT);
+        constexpr UINT64 cpuValue = 0x1122334455667788ull;
+        constexpr UINT32 gpuValue = 0xA1B2C3D4u;
+        constexpr UINT64 expected = static_cast<UINT64>(gpuValue) << 32u | static_cast<UINT32>(cpuValue);
+        std::bit_cast<WriteValue>(pl[0x240 / sizeof(FARPROC)])(lists[1].Get(),
+            reinterpret_cast<UINT_PTR>(values), cpuValue, 0, 0);
+        auto& earlier = *reinterpret_cast<pc_compat::d3d12_internal::ScarlettCommandList*>(lists[1].Get());
+        // Committing the full allocation after recording the first write
+        // admits the exact hardware page for the second recording only.
+        const bool committed = VirtualAlloc(reserved, reservedBytes, MEM_COMMIT, PAGE_READWRITE) == reserved;
+        const size_t earlierDeferred = earlier.deferredCompletionWrites.size();
+        std::bit_cast<WriteValue32>(cl[0x238 / sizeof(FARPROC)])(lists[0].Get(),
+            reinterpret_cast<UINT_PTR>(values) + sizeof(UINT32), gpuValue, 0, 0);
+        auto& later = *reinterpret_cast<pc_compat::d3d12_internal::ScarlettCommandList*>(lists[0].Get());
+        const size_t laterDeferred = later.deferredCompletionWrites.size();
+        const size_t laterImports = later.transferResources.size();
+        const HRESULT earlierClose = std::bit_cast<Close>(pl[0x48 / sizeof(FARPROC)])(lists[1].Get());
+        const HRESULT laterClose = std::bit_cast<Close>(cl[0x48 / sizeof(FARPROC)])(lists[0].Get());
+        ok &= committed && earlierDeferred == 1u && laterDeferred == 0u && laterImports != 0u &&
+            SUCCEEDED(earlierClose) && SUCCEEDED(laterClose) && *values == 0ull;
+        HRESULT signalResult = E_PENDING;
+        HRESULT waitResult = E_PENDING;
+        UINT64 actual = *values;
+        if (ok) {
+            void* batch[]{lists[1].Get(), lists[0].Get()};
+            std::bit_cast<Execute>(pt[0x118 / sizeof(FARPROC)])(producer.Get(), 2u, batch, 0ull, 0u);
+            signalResult = producerSignal(producer.Get(), done.Get(), 1ull);
+            if (SUCCEEDED(signalResult)) waitResult = pc_compat::WaitForFenceProgress(done.Get(), 1ull, 5000u, desktop);
+            actual = *values;
+            ok = SUCCEEDED(signalResult) && waitResult == S_OK && actual == expected;
+        }
+        lists[0].Reset();
+        lists[1].Reset();
+        DWORD freeError = ERROR_SUCCESS;
+        if (ok) {
+            // Title-fence completion proves the bytes, but the native queue
+            // can keep its imported heaps until retirement runs.
+            producer.Reset();
+            if (!VirtualFree(reserved, 0u, MEM_RELEASE)) {
+                freeError = GetLastError();
+                ok = false;
+            }
+        }
+        if (!ok) {
+            std::printf("Marker oracle committed=%u deferred=%zu/%zu imports=%zu close=%08lX/%08lX "
+                "signal=%08lX wait=%08lX bytes=%016llX expected=%016llX freeError=%lu\n",
+                committed ? 1u : 0u, earlierDeferred, laterDeferred, laterImports,
+                static_cast<unsigned long>(earlierClose), static_cast<unsigned long>(laterClose),
+                static_cast<unsigned long>(signalResult), static_cast<unsigned long>(waitResult),
+                static_cast<unsigned long long>(actual), static_cast<unsigned long long>(expected), freeError);
+        }
+        return ok;
+    }
     auto* producerQueue = reinterpret_cast<pc_compat::d3d12_internal::ScarlettCommandQueue*>(producer.Get());
     const auto* consumerQueue = reinterpret_cast<
         const pc_compat::d3d12_internal::ScarlettCommandQueue*>(consumer.Get());
@@ -1486,6 +1550,17 @@ int main(int argc, char** argv)
              return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), false, HeldBoundary::PausePublication),
                  "PASS: GPU completed and the consumer stayed parked until CPU publication",
                  "FAIL: GPU completion and CPU publication were not independently ordered");
+         }},
+        {"scalar_publication_before_native_marker", "fence", nullptr, kDepGpu, false, false, false,
+         "One execute batch preserves an earlier CPU scalar before an overlapping native DWORD",
+         [](const CaseContext& ctx) {
+             auto* const device = FixtureDevice(ctx);
+             if (!pc_compat::ProbeScarlettInPlaceHeapCapabilities(device).supportsOpenFromAddress1) {
+                 return CaseResult::Skip("host does not support address subrange heaps");
+             }
+             return RunBoolCase(TestDeferredAddressProgress(device, false, HeldBoundary::NativeAfterDeferred),
+                 "PASS: native DWORD follows older CPU QWORD publication and preserves the other half",
+                 "FAIL: scalar publication and native marker were not ordered");
          }},
         {"deferred_title_signal", "fence", nullptr, kDepGpu, true, false, false,
          "Deferred title signals preserve publication order",

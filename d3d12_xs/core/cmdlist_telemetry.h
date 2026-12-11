@@ -122,6 +122,7 @@ void IncClearRtvs() noexcept;
 void IncClearDsvs() noexcept;
 void IncBarriers() noexcept;
 void IncCopyMem() noexcept;
+void NoteSubmittedImportedCopies(UINT64 count, UINT64 bytes) noexcept;
 void IncFrameMarkers() noexcept;
 void IncCompletions() noexcept;
 void IncTimestamps() noexcept;

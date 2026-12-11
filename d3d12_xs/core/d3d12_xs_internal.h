@@ -64,6 +64,7 @@ namespace pc_compat {
 
 class ColdWritableBufferFamilies;
 struct ComputeShaderInspection;
+struct ReadbackPublicationRange;
 
 inline constexpr UINT kMaxTrackedDescriptorBytes = 64u;
 
@@ -591,7 +592,6 @@ bool IsWritableCompletionQword(UINT64 resolvedAddress) noexcept;
 struct WritableCompletionRegionCacheEntry {
     UINT64 regionBase = 0ull;
     UINT64 regionEnd = 0ull;
-    SIZE_T regionSize = 0u;
     uint32_t hitsRemaining = 0u;
     uint64_t cacheEpoch = 0ull;
     uint64_t mappingGen = 0ull;
@@ -636,7 +636,6 @@ inline void InvalidateWritableCompletionCache(UINT64 resolvedAddress) noexcept
     WritableCompletionRegionCacheEntry& entry = cache[WritableCompletionCacheIndex(resolvedAddress)];
     entry.regionBase = 0ull;
     entry.regionEnd = 0ull;
-    entry.regionSize = 0u;
     entry.hitsRemaining = 0u;
     entry.cacheEpoch = 0ull;
     entry.mappingGen = 0ull;
@@ -650,14 +649,10 @@ inline void InvalidateWritableCompletionCache(UINT64 resolvedAddress) noexcept
 //   Tier 3: VirtualQuery slow-path only on first-seen/evicted/invalidated non-placeholder pages.
 inline bool FastQueryWritableCompletionQword(
     UINT64 resolvedAddress,
-    SIZE_T* outRegionSize = nullptr,
-    bool* outIsXmemUma = nullptr) noexcept
+    bool* outRequiresCpuPublication = nullptr) noexcept
 {
-    if (outRegionSize) {
-        *outRegionSize = 0u;
-    }
-    if (outIsXmemUma) {
-        *outIsXmemUma = false;
+    if (outRequiresCpuPublication) {
+        *outRequiresCpuPublication = false;
     }
     if (resolvedAddress == 0ull || (resolvedAddress % sizeof(UINT64)) != 0ull) {
         return false;
@@ -672,17 +667,14 @@ inline bool FastQueryWritableCompletionQword(
         UINT64 cpuVa = resolvedAddress;
         const DWORD xmemState = xmemApi.queryUmaRange(resolvedAddress, sizeof(UINT64), &cpuVa);
         if (xmemState == MEM_COMMIT) {
-            if (outIsXmemUma) {
-                *outIsXmemUma = true;
-            }
-            if (outRegionSize) {
-                *outRegionSize = (std::numeric_limits<SIZE_T>::max)();
+            if (outRequiresCpuPublication) {
+                *outRequiresCpuPublication = true;
             }
             return true;
         }
         if (xmemState == MEM_RESERVE) {
-            if (outIsXmemUma) {
-                *outIsXmemUma = true;
+            if (outRequiresCpuPublication) {
+                *outRequiresCpuPublication = true;
             }
             return false;
         }
@@ -709,9 +701,6 @@ inline bool FastQueryWritableCompletionQword(
         resolvedAddress < entry->regionEnd &&
         (entry->regionEnd - resolvedAddress) >= sizeof(UINT64)) {
         --entry->hitsRemaining;
-        if (outRegionSize) {
-            *outRegionSize = entry->regionSize;
-        }
         return true;
     }
 
@@ -766,14 +755,14 @@ inline bool FastQueryWritableCompletionQword(
     if (entry && !roGuarded) {
         entry->regionBase = segBase;
         entry->regionEnd = segEnd;
-        entry->regionSize = region.RegionSize;
         entry->hitsRemaining = kWritableCompletionCacheMaxHits;
         entry->cacheEpoch = WritableCompletionCacheGlobalEpoch().load(std::memory_order_acquire);
         entry->mappingGen = curMapGen;
         entry->roFaultSeq = roGuard.CurrentFaultLogSeq();
     }
-    if (outRegionSize) {
-        *outRegionSize = region.RegionSize;
+    if (outRequiresCpuPublication && roGuarded) {
+        // Only the deferred CPU publisher can disarm and notify this guard.
+        *outRequiresCpuPublication = true;
     }
     return true;
 }
@@ -1279,6 +1268,16 @@ struct TranslatedGraphicsReadyState {
     ID3D12Resource* strideBuffer = nullptr;
 };
 
+struct ScarlettUnregisteredCopy {
+    UINT64 sourceVa;
+    UINT64 destinationVa;
+    UINT64 bytes;
+};
+
+HRESULT ValidateUnregisteredCopyWindows(const ScarlettCommandList& list, const ScarlettUnregisteredCopy& copy,
+    UINT64& generation, std::vector<XMemCompatPhysicalAliasQuery>& windows,
+    std::vector<ReadbackPublicationRange>* physicalReads = nullptr) noexcept;
+
 struct ScarlettCommandList {
     pc_compat::ScarlettCommandStream stream;
     ComPtr<IUnknown> guestDevice;
@@ -1314,12 +1313,13 @@ struct ScarlettCommandList {
     std::atomic<uint32_t> heldPacketRefs{0};
     std::vector<ComPtr<IUnknown>> segmentObjects;
     std::vector<std::shared_ptr<XMemCompatPhysicalLayoutLease>> recordedJoinedLayouts;
+    std::vector<ScarlettUnregisteredCopy> recordedUnregisteredCopies;
 
     // The GPU completion fence does not cover CPU publication of readbacks.
     ComPtr<ID3D12Fence> translatedReadbackFence;
     UINT64 translatedReadbackValue = 0;
     ComPtr<ID3D12CommandAllocator> allocator;
-    pc_compat::ScarlettGpuSharedMemory frameWrites;
+    pc_compat::ScarlettFrameValueWriter frameWrites;
     std::vector<ComPtr<ID3D12Resource>> frameMarkerUploads;
     std::vector<pc_compat::DeferredCompletionWrite> deferredCompletionWrites;
     // CPU scratch may be sampled by a later submission prologue. Keep it
@@ -2125,7 +2125,6 @@ struct ScarlettCommandList {
     D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     using ExternalPassNotifierDeleter = void (*)(pc_compat::IScarlettExternalPassNotifier*) noexcept;
     std::unique_ptr<pc_compat::IScarlettExternalPassNotifier, ExternalPassNotifierDeleter> externalPassNotifier{nullptr, nullptr};
-    bool hasFrameWrites = false;
     std::atomic<ULONG> refs{1};
     HRESULT recordingStatus = S_OK;
     bool poolView = false;
@@ -2249,7 +2248,6 @@ struct ScarlettCommandList {
     static void STDMETHODCALLTYPE SetVertexBuffersX(ScarlettCommandList* self, UINT first, UINT count,
                                                       const D3D12_VERTEX_BUFFER_VIEW* views);
     static void STDMETHODCALLTYPE SetDescriptorHeapsX(ScarlettCommandList* self, UINT count, void* const* heaps);
-    HRESULT PrepareFrameWrites(UINT_PTR address);
     static void STDMETHODCALLTYPE WriteFrameMarkerX(ScarlettCommandList* self, UINT_PTR address, UINT32 value,
                                                    UINT mode, UINT flags);
     static void STDMETHODCALLTYPE WriteCompletionX(ScarlettCommandList* self, UINT_PTR address, UINT event,

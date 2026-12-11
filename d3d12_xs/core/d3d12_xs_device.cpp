@@ -948,7 +948,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
         view->computeRegistry = self->computeRegistry;
         view->rootSignatureCatalog = self->rootSignatureCatalog;
     }
-    if (graphicsBinding || computeBinding || desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+    if (graphicsBinding || computeBinding || desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE ||
+        desktopType == D3D12_COMMAND_LIST_TYPE_COPY) {
         if (device_detail::DeviceFastState* fastState = device_detail::GetOrCreateDeviceFastState(self)) {
             view->translatedPageDirectory = fastState->EnsureTranslatedPageDirectory(self);
             // When native DXR 1.1 HW-RT is active, XboxBvhBuilder builds host
@@ -958,7 +959,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
             const bool hwRtReplacesSwBvh =
                 self->desktop && pc_compat::hwrt::IsHwRtActiveForDevice(self->desktop.Get());
             view->bvhRaytracingActive =
-                !hwRtReplacesSwBvh &&
+                desktopType != D3D12_COMMAND_LIST_TYPE_COPY && !hwRtReplacesSwBvh &&
                 (view->translatedPageDirectory != nullptr);
         }
     }

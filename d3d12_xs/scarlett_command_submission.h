@@ -59,6 +59,12 @@ struct SubmissionLayoutAdmission {
     const WritableBufferMigrationReservation* migration = nullptr;
     std::span<const WritableBufferPredicateExecution> writableBufferPredicates{};
     const InitialBufferTileMapping* initialTiles = nullptr;
+    // Optional registration guard outside the XMem layout guard. Registry
+    // writers can acquire XMem while publishing a new physical binding.
+    HRESULT (*withBindings)(void*, HRESULT (*)(void*) noexcept, void*) noexcept = nullptr;
+    // Invoked immediately before ExecuteCommandLists, with any XMem layout
+    // guards held. The caller can recheck previously observed epochs here.
+    HRESULT (*validateUnderLayouts)(void*) noexcept = nullptr;
 };
 
 struct SubmissionTimings {

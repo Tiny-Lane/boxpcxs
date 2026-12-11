@@ -395,18 +395,30 @@ public:
         Point point;
         std::vector<pc_compat::ReadbackPublicationRange> ranges;
         std::vector<DeferredUmaSyncRange> sourcedRanges;
+        std::vector<pc_compat::ReadbackPublicationRange> nativeReads;
+        std::vector<pc_compat::ReadbackPublicationRange> nativeOutputs;
+        ComPtr<ID3D12Fence> nativeFence;
+        UINT64 nativeValue = 0ull;
         HRESULT error = S_OK;
+        Point NativePoint() const noexcept { return {nativeFence, nativeValue, {}}; }
+        bool Completed() const noexcept;
     };
 
     struct ReadbackOrderGuard {
         QueueWritebackTimeline* owner = nullptr;
         std::unique_lock<std::mutex> lock;
+        std::vector<RequiredCrossQueueFenceWait> nativeWaits;
         bool nativeExecuted = false;
 
         HRESULT Prepare(QueueWritebackTimeline& timeline, ID3D12Device* device,
-            const Point& point, std::span<const pc_compat::PlacedBufferReadback> readbacks,
-            bool consumesArenaUploads);
-        void Finish(bool attached, HRESULT status) noexcept;
+            ID3D12Fence* nativeQueueFence, const Point& point,
+            std::span<const pc_compat::PlacedBufferReadback> readbacks,
+            bool consumesArenaUploads,
+            std::span<const pc_compat::ReadbackPublicationRange> nativeCopyInputs = {},
+            std::span<const pc_compat::ReadbackPublicationRange> nativeCopyOutputs = {},
+            std::span<const pc_compat::DeferredCompletionWrite> scalarWrites = {});
+        void Finish(bool attached, HRESULT status, ID3D12Fence* nativeFence = nullptr,
+            UINT64 nativeValue = 0ull) noexcept;
         ~ReadbackOrderGuard();
     };
 
@@ -415,6 +427,7 @@ public:
     {
         return pendingReadbackCount_.load(std::memory_order_acquire) != 0u;
     }
+    void CollectCompletedReadbacks() noexcept;
 
     // Waits for any in-flight GPU->CPU readback publication on `device` (same-queue
     // OR cross-queue) produced by a DIFFERENT native resource whose physical/VA ranges

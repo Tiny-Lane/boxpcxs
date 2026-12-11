@@ -633,6 +633,24 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
             CHECK(ScarlettInPlaceHeapTelemetry::Instance().Snapshot().inPlaceHeapLiveCount ==
                   beforeLive.inPlaceHeapLiveCount);
 
+            // A view imported by address is a different driver path from
+            // importing its section handle. The title CopyMemory source is
+            // a mapped view, so probe that path with actual GPU readback.
+            ScarlettInPlaceHeap mappedAddressHeap;
+            const HRESULT mappedAddressHr = mappedAddressHeap.OpenFromAddress(
+                device, sectionView.view, kPage);
+            std::printf("Mapped source address import hr=0x%08lX\n",
+                        static_cast<unsigned long>(mappedAddressHr));
+            if (SUCCEEDED(mappedAddressHr)) {
+                const uint32_t mappedSourceWord = 0xA163F024u;
+                std::memcpy(sectionView.view, &mappedSourceWord, sizeof(mappedSourceWord));
+                uint32_t gpuMappedSourceWord = 0u;
+                CHECK(gpuReadDword(mappedAddressHeap.Resource(), 0ull, gpuMappedSourceWord));
+                CHECK(gpuMappedSourceWord == mappedSourceWord);
+                std::puts("PASS: address import read original mapped source bytes on the GPU");
+                CHECK(SUCCEEDED(mappedAddressHeap.ResetAndRelease()));
+            }
+
             // Sub-range test distinguishes Address1 support from Address0-only hosts.
             ScarlettInPlaceHeap subrangeHeap;
             ScarlettInPlaceHeapOpenOptions subOpts{};
@@ -828,39 +846,50 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
 
     {
         VirtualAllocGuard shmPage;
-        shmPage.ptr = VirtualAlloc(nullptr, kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        constexpr SIZE_T arenaBytes = 5u * 1024u * 1024u;
+        shmPage.ptr = VirtualAlloc(nullptr, arenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(shmPage.ptr != nullptr);
         const auto beforeShm = ScarlettInPlaceHeapTelemetry::Instance().Snapshot();
         {
-            ScarlettGpuSharedMemory shm;
-            const HRESULT openHr = shm.Open(device, shmPage.ptr);
-            CHECK(SUCCEEDED(openHr) == !shm.IsOpenFailed());
-            const auto& diagnostics = shm.LastNativeDiagnostics();
-            if (!shm.IsOpenFailed()) {
+            ScarlettFrameValueWriter writer;
+            ScarlettZeroCopyBufferBinding binding;
+            auto* const page = static_cast<std::byte*>(shmPage.ptr) + arenaBytes - kPage;
+            const D3D12_RESOURCE_DESC desc{
+                D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kPage, 1u, 1u, 1u,
+                DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            const HRESULT openHr = TryOpenScarlettInPlaceBuffer(*device, page, desc, &binding);
+            const auto& diagnostics = binding.Diagnostics();
+            if (SUCCEEDED(openHr)) {
                 CHECK(diagnostics.Succeeded());
                 CHECK(diagnostics.cpuReadbackSafe == !diagnostics.heapIsWriteCombined);
                 std::printf(
-                    "PASS: ScarlettGpuSharedMemory opened native heap (cpuPage=%s wc=%d readbackSafe=%d)\n",
+                    "PASS: frame marker imported one page inside a 5 MiB allocation (cpuPage=%s wc=%d readbackSafe=%d)\n",
                     ScarlettInPlaceHeapCpuPagePropertyName(diagnostics.cpuPageProperty),
                     diagnostics.heapIsWriteCombined ? 1 : 0,
                     diagnostics.cpuReadbackSafe ? 1 : 0);
 
-                const auto backing = shm.SubmissionObjects();
-                ComPtr<ID3D12Resource> target;
-                CHECK(backing[1] && SUCCEEDED(backing[1]->QueryInterface(IID_PPV_ARGS(&target))));
-                const auto address = reinterpret_cast<UINT_PTR>(shmPage.ptr);
+                auto* const target = binding.Resource();
+                CHECK(target && target->GetDesc().Width == kPage);
                 constexpr UINT64 kFirstValue = 0xBA9876543210FEDCull;
                 constexpr UINT64 kFillValue = 0x123456789ABCDE00ull;
                 constexpr UINT64 kPageSlots = kPage / sizeof(UINT64);
                 std::vector<ComPtr<ID3D12Resource>> firstUploads;
                 CHECK(SUCCEEDED(allocator->Reset()) && SUCCEEDED(cmdList->Reset(allocator.Get(), nullptr)));
-                CHECK(SUCCEEDED(shm.RecordWrite64(cmdList.Get(), address, kFirstValue, firstUploads)));
+                CHECK(SUCCEEDED(writer.Record(*device, *cmdList.Get(), *target, 0ull,
+                    kFirstValue, /*isDword=*/false, firstUploads)));
+                CHECK(SUCCEEDED(writer.Record(*device, *cmdList.Get(), *target, 20ull,
+                    0xA1B2C3D4u, /*isDword=*/true, firstUploads)));
                 test_fixtures::RecordCopyCommonBufferToReadback(
-                    cmdList.Get(), rbBuf.Get(), 0u, target.Get(), 0u, sizeof(UINT64));
+                    cmdList.Get(), rbBuf.Get(), 0u, target, 0u, sizeof(UINT64));
                 CHECK(SUCCEEDED(cmdList->Close()) && submitAndWait());
                 UINT64 observed = 0;
                 CHECK(SUCCEEDED(test_fixtures::ReadbackBufferBytes(rbBuf.Get(), 0u, &observed, sizeof(observed))) &&
                       observed == kFirstValue);
+                UINT64 cpuQword = 0ull;
+                UINT32 cpuDword = 0u;
+                std::memcpy(&cpuQword, page, sizeof(cpuQword));
+                std::memcpy(&cpuDword, page + 20u, sizeof(cpuDword));
+                CHECK(cpuQword == kFirstValue && cpuDword == 0xA1B2C3D4u);
 
                 // Keep the completed first recording replayable while another
                 // recording advances past the end of its original upload page.
@@ -868,11 +897,11 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
                 test_fixtures::CommandQueueFixture fill;
                 CHECK(SUCCEEDED(fill.Initialize(device, D3D12_COMMAND_LIST_TYPE_DIRECT, false)));
                 for (UINT64 i = 0; i < kPageSlots; ++i) {
-                    CHECK(SUCCEEDED(shm.RecordWrite64(
-                        fill.List(), address + sizeof(UINT64), kFillValue + i, fillUploads)));
+                    CHECK(SUCCEEDED(writer.Record(*device, *fill.List(), *target,
+                        sizeof(UINT64), kFillValue + i, /*isDword=*/false, fillUploads)));
                 }
                 test_fixtures::RecordCopyCommonBufferToReadback(
-                    fill.List(), rbBuf.Get(), sizeof(UINT64), target.Get(), sizeof(UINT64), sizeof(UINT64));
+                    fill.List(), rbBuf.Get(), sizeof(UINT64), target, sizeof(UINT64), sizeof(UINT64));
                 CHECK(SUCCEEDED(fill.SubmitAndWait()));
                 CHECK(SUCCEEDED(test_fixtures::ReadbackBufferBytes(rbBuf.Get(), sizeof(UINT64), &observed, sizeof(observed))) &&
                       observed == kFillValue + kPageSlots - 1u);
@@ -885,7 +914,7 @@ static int CheckInPlaceHeapCapabilityMatrix(const PageDirRunContext& ctx) {
                 CHECK(FAILED(diagnostics.hr) &&
                       diagnostics.failureReason != ScarlettInPlaceHeapFailureReason::None);
                 std::printf(
-                    "SKIP: ScarlettGpuSharedMemory native open failed (hr=0x%08lX reason=%s)\n",
+                    "SKIP: exact frame marker page import unavailable (hr=0x%08lX reason=%s)\n",
                     static_cast<unsigned long>(diagnostics.hr),
                     ScarlettInPlaceHeapFailureReasonName(diagnostics.failureReason));
                 CHECK(!requireHw);

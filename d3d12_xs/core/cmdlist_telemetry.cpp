@@ -423,10 +423,12 @@ public:
         std::atomic<UINT64> clearDsvs{0ull};
         std::atomic<UINT64> barriers{0ull};
         std::atomic<UINT64> copyMem{0ull};
+        std::atomic<UINT64> importedCopies{0ull};
+        std::atomic<UINT64> importedCopyBytes{0ull};
         std::atomic<UINT64> frameMarkers{0ull};
         std::atomic<UINT64> completions{0ull};
         std::atomic<UINT64> timestamps{0ull};
-        UINT64 pad_[6]{};
+        UINT64 pad_[4]{};
     };
 
     void IncRecordingFailures(UINT slot, HRESULT hr) noexcept
@@ -442,6 +444,11 @@ public:
     void IncClearDsvs() noexcept { CurrentStripe().clearDsvs.fetch_add(1ull, std::memory_order_relaxed); }
     void IncBarriers() noexcept { CurrentStripe().barriers.fetch_add(1ull, std::memory_order_relaxed); }
     void IncCopyMem() noexcept { CurrentStripe().copyMem.fetch_add(1ull, std::memory_order_relaxed); }
+    void NoteSubmittedImportedCopies(UINT64 count, UINT64 bytes) noexcept {
+        auto& stripe = CurrentStripe();
+        stripe.importedCopies.fetch_add(count, std::memory_order_relaxed);
+        stripe.importedCopyBytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
     void IncFrameMarkers() noexcept { CurrentStripe().frameMarkers.fetch_add(1ull, std::memory_order_relaxed); }
     void IncCompletions() noexcept { CurrentStripe().completions.fetch_add(1ull, std::memory_order_relaxed); }
     void IncTimestamps() noexcept { CurrentStripe().timestamps.fetch_add(1ull, std::memory_order_relaxed); }
@@ -1335,14 +1342,16 @@ private:
                 line, sizeof(line),
                 "[pc_compat][cmdlist_counters] closes=%llu close_fail=%llu rec_fail=%llu clear_rtv=%llu "
                 "clear_dsv=%llu barriers=%llu copy_mem=%llu frame_markers=%llu completions=%llu timestamps=%llu "
-                "rb_q=%llu rb_pub=%llu rb_drop=%llu rb_fail=%llu rb_big=%llu rb_bytes=%llu\n",
+                "rb_q=%llu rb_pub=%llu rb_drop=%llu rb_fail=%llu rb_big=%llu rb_bytes=%llu "
+                "copy_mem_native=%llu copy_mem_native_bytes=%llu\n",
                 ull(SumCounter(&CounterStripe::closes)), ull(SumCounter(&CounterStripe::closeFailures)),
                 ull(SumCounter(&CounterStripe::recordingFailures)), ull(SumCounter(&CounterStripe::clearRtvs)),
                 ull(SumCounter(&CounterStripe::clearDsvs)), ull(SumCounter(&CounterStripe::barriers)),
                 ull(SumCounter(&CounterStripe::copyMem)), ull(SumCounter(&CounterStripe::frameMarkers)),
                 ull(SumCounter(&CounterStripe::completions)), ull(SumCounter(&CounterStripe::timestamps)),
                 ull(rbStats.queued), ull(rbStats.published), ull(rbStats.droppedRemap),
-                ull(rbStats.failed), ull(rbStats.rejectedTooLarge), ull(rbStats.publishedBytes)));
+                ull(rbStats.failed), ull(rbStats.rejectedTooLarge), ull(rbStats.publishedBytes),
+                ull(SumCounter(&CounterStripe::importedCopies)), ull(SumCounter(&CounterStripe::importedCopyBytes))));
 
             const UINT64 firstFailure = firstRecordingFailure_.load(std::memory_order_relaxed);
             if (firstFailure) {
@@ -1691,6 +1700,10 @@ void IncClearRtvs() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetry
 void IncClearDsvs() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncClearDsvs>(); }
 void IncBarriers() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncBarriers>(); }
 void IncCopyMem() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncCopyMem>(); }
+void NoteSubmittedImportedCopies(UINT64 count, UINT64 bytes) noexcept
+{
+    if (ShouldCollectTelemetryFileSamples()) GetTelemetryCollector().NoteSubmittedImportedCopies(count, bytes);
+}
 void IncFrameMarkers() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncFrameMarkers>(); }
 void IncCompletions() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncCompletions>(); }
 void IncTimestamps() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncTimestamps>(); }

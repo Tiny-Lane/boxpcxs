@@ -1737,6 +1737,96 @@ bool RunOrderedCopyMemoryOracle(FamilyFixture& fixture, Queue& producer)
     return true;
 }
 
+bool RunUnregisteredCopyMemoryOracle(ID3D12Device& device, const char* xmemPath)
+{
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    constexpr SIZE_T copyBytes = 16u * 1024u;
+    constexpr UINT64 sourceOffset = kPage - copyBytes / 2u;
+    constexpr UINT64 destinationOffset = 0x1650ull;
+    constexpr std::array<size_t, 2u> sourcePages{0u, 2u};
+    PhysicalFixture physical;
+    CHECK(physical.Load(xmemPath) && physical.AllocatePages(3u) &&
+        physical.OpenWindow(kLeft, sourcePages) && physical.OpenWindow(kBridge, sourcePages));
+    FamilyFixture fixture{device, physical};
+    const std::unique_ptr<void, decltype([](void* p) { VirtualFree(p, 0u, MEM_RELEASE); })> privateMemory(
+        VirtualAlloc(nullptr, 2u * kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(privateMemory);
+    auto* const source = physical.Data(kLeft) + sourceOffset;
+    auto* const destination = static_cast<std::byte*>(privateMemory.get()) + destinationOffset;
+    std::vector<std::byte> expected(copyBytes, std::byte{0x12});
+    std::fill_n(source, copyBytes, std::byte{0x78});
+    std::fill_n(destination - 1u, copyBytes + 2u, std::byte{0x49});
+
+    Recording record;
+    CHECK(record.Open(fixture, type));
+    ScarlettCommandList::CopyMemoryToMemoryX(record.list.get(), reinterpret_cast<UINT64>(destination),
+        physical.Va(kLeft) + sourceOffset, copyBytes, 0u);
+    CHECK(SUCCEEDED(record.list->recordingStatus) && record.list->recordedJoinedLayouts.size() == 1u &&
+        record.list->recordedUnregisteredCopies.size() == 1u && record.list->transferResources.size() == 3u);
+    CHECK(std::all_of(destination, destination + copyBytes, [](std::byte b) { return b == std::byte{0x49}; }));
+
+    // Recorder retains the destination before the source. A GPU consumer in
+    // the same list must see the imported private bytes before any retirement.
+    ComPtr<ID3D12Resource> readback;
+    CHECK(SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+        BufferDesc(copyBytes), readback)));
+    record.Copy(readback.Get(), 0ull, record.list->transferResources.front().Get(), destinationOffset, copyBytes);
+    CHECK(record.Close());
+
+    Queue native;
+    CHECK(native.Initialize(device, type));
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, type, native.native, {}},
+        ScarlettCommandQueue::Release);
+    ComPtr<ID3D12Fence> fence;
+    const std::unique_ptr<void, decltype(&CloseHandle)> event(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    CHECK(event && SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    void* const lists[]{record.list.get()};
+    for (UINT64 point = 1ull; point <= 2ull; ++point) {
+        std::fill(expected.begin(), expected.end(), std::byte{static_cast<unsigned char>(0x40u + point)});
+        std::memcpy(source, expected.data(), copyBytes);
+        ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+        CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), point)) &&
+            SUCCEEDED(fence->SetEventOnCompletion(point, event.get())) &&
+            WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0 &&
+            CheckReadback(*readback.Get(), expected) && std::memcmp(destination, expected.data(), copyBytes) == 0 &&
+            destination[-1] == std::byte{0x49} && destination[copyBytes] == std::byte{0x49});
+    }
+
+    // The non-native DWORD producer targets an alias. A separate list in
+    // the same submitted array must publish it before the original GPU copy.
+    constexpr UINT32 marker = 0x782A45CDu;
+    Recording writer;
+    CHECK(writer.Open(fixture, type));
+    writer.list->poolView = true;
+    ScarlettCommandList::WriteFrameMarkerX(writer.list.get(), physical.Va(kBridge) + sourceOffset, marker, 0u, 0u);
+    CHECK(writer.list->deferredCompletionWrites.size() == 1u && writer.Close());
+    void* const ordered[]{writer.list.get(), record.list.get()};
+    std::memcpy(expected.data(), &marker, sizeof(marker));
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 2u, ordered, 0ull, 0u);
+    CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), 3ull)) &&
+        SUCCEEDED(fence->SetEventOnCompletion(3ull, event.get())) &&
+        WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0 &&
+        CheckReadback(*readback.Get(), expected) && std::memcmp(destination, expected.data(), copyBytes) == 0);
+
+    // A registration at a different VA still overlaps via the same PFNs.
+    auto registration = fixture.registry->Register(physical.Va(kBridge) + sourceOffset, copyBytes, readback.Get());
+    CHECK(registration.Valid());
+    UINT64 generation = 0ull;
+    std::vector<XMemCompatPhysicalAliasQuery> windows;
+    CHECK(ValidateUnregisteredCopyWindows(*record.list, record.list->recordedUnregisteredCopies.front(),
+        generation, windows) == DXGI_ERROR_UNSUPPORTED);
+    registration.Reset();
+
+    CHECK(physical.RemapPage(kLeft, 0u, 1u));
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+    DrainOrderedAsyncSubmitLaneForGlobalSync();
+    CHECK(queue->dependencyFailure.load(std::memory_order_acquire) == HRESULT_FROM_WIN32(ERROR_RETRY) &&
+        std::memcmp(destination, expected.data(), copyBytes) == 0);
+    std::puts("PASS: unregistered XMem CopyMemory preserves GPU order and CPU bytes across replay, and rejects stale physical storage");
+    return true;
+}
+
 bool RunPredicatedBufferCopyOracle(FamilyFixture& fixture)
 {
     using namespace cmdlist_core_detail;
@@ -9258,6 +9348,19 @@ std::vector<CaseSpec> BuildCaseRegistry()
         [](SuiteFixtureState& s) {
             return RunSeededAliasCase(s, [](FamilyFixture& f, Queue& p, Queue&) { return RunOrderedCopyMemoryOracle(f, p); });
         }));
+    cases.push_back(CaseSpec{
+        "unregistered-copy-memory", "alias", "copy-memory,gpu-readback", kDepGpu | kDepXmem, false, true, true,
+        "Ordered XMem-to-private CopyMemory visibility, physical aliases, and replay",
+        [](const CaseContext& ctx) -> CaseResult {
+            auto& state = *static_cast<SuiteFixtureState*>(ctx.userData);
+            if (const auto dep = CheckDepsForCase(ctx, state); dep.outcome != CaseOutcome::Pass) return dep;
+            const auto caps = ProbeScarlettInPlaceHeapCapabilities(state.device.Get());
+            if (!caps.supportsOpenFromAddress1 || caps.addressHeapIsWriteCombined) {
+                return CaseResult::Skip("requires a CPU-readable Address1 heap");
+            }
+            return WrapBoolResult(RunUnregisteredCopyMemoryOracle(*state.device.Get(),
+                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str()));
+        }});
     cases.push_back(makeAlias("expand", "Family expansion migration & registry cutover oracle",
         [](SuiteFixtureState& s) {
             return RunFreshAliasCase(s, [](FamilyFixture& f) { return RunExpansionMigrationOracle(f); });

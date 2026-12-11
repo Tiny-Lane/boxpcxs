@@ -2216,7 +2216,12 @@ bool ScarlettResourceAddressRegistry::HasForeignTextureInRange(
     }
     const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
     ScopedReadLock lock(sync_->stripes[stripeIdx]);
+    return HasForeignTextureInRangeLocked(ownerBaseVa, ownerAliasVa, rangeStart, rangeEnd);
+}
 
+bool ScarlettResourceAddressRegistry::HasForeignTextureInRangeLocked(
+    UINT64 ownerBaseVa, UINT64 ownerAliasVa, UINT64 rangeStart, UINT64 rangeEnd) const noexcept
+{
     const UINT64 firstBucket = rangeStart >> kBucketShift;
     const UINT64 lastBucket = (rangeEnd - 1ull) >> kBucketShift;
     auto isForeignOverlap = [&](const SpanItem& item) noexcept -> bool {
@@ -2486,6 +2491,14 @@ HRESULT ScarlettResourceAddressRegistry::BufferAliasReadView::CollectOverlapping
         return E_OUTOFMEMORY;
     }
     return S_OK;
+}
+
+bool ScarlettResourceAddressRegistry::BufferAliasReadView::HasResourceOverlap(UINT64 begin, UINT64 end) const noexcept
+{
+    if (begin >= end) return false;
+    bool buffer = false;
+    registry_.VisitOverlappingBufferSpansLocked(begin, end, [&](const Entry&) noexcept { buffer = true; });
+    return buffer || registry_.HasForeignTextureInRangeLocked(0ull, 0ull, begin, end);
 }
 
 HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliasesLocked(

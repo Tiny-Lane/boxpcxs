@@ -34,6 +34,66 @@ using namespace queue_sync_detail;
 
 namespace {
 
+// The ordinary descriptor admission remains active while we exclude raw
+// arena registrations for the imported copy's exact title windows.
+struct ImportedCopyAdmission {
+    SubmissionLayoutAdmission underlying;
+    ScarlettTranslatedPageDirectory* directory = nullptr;
+    const ScarlettResourceAddressRegistry* registry = nullptr;
+    std::span<const ReadbackPublicationRange> windows;
+    UINT64 mappingGeneration = 0ull;
+    UINT64 registryEpoch = 0ull;
+    std::unique_lock<std::mutex> arenaGuard;
+
+    SubmissionLayoutAdmission Callbacks() noexcept
+    {
+        auto callbacks = underlying;
+        callbacks.context = this;
+        callbacks.capture = [](void* context, std::vector<ComPtr<IUnknown>>& objects,
+                               std::vector<mapped_identity::PhysicalLayoutLease>& layouts) noexcept {
+            auto& proof = *static_cast<ImportedCopyAdmission*>(context);
+            const HRESULT hr = proof.directory
+                ? proof.directory->TryLockRawArenaCopyRanges(proof.windows, proof.arenaGuard) : S_OK;
+            if (FAILED(hr) || !proof.underlying.capture) return hr;
+            return proof.underlying.capture(proof.underlying.context, objects, layouts);
+        };
+        callbacks.release = [](void* context) noexcept {
+            auto& proof = *static_cast<ImportedCopyAdmission*>(context);
+            if (proof.underlying.release) proof.underlying.release(proof.underlying.context);
+            if (proof.arenaGuard) proof.arenaGuard.unlock();
+        };
+        callbacks.withBindings = [](void* context, HRESULT (*enqueue)(void*) noexcept, void* payload) noexcept {
+            const auto& proof = *static_cast<const ImportedCopyAdmission*>(context);
+            struct Callback {
+                const ImportedCopyAdmission& proof;
+                HRESULT (*enqueue)(void*) noexcept;
+                void* payload;
+            } callback{proof, enqueue, payload};
+            return proof.registry->WithBufferAliasReadView([](const auto& view, void* context) noexcept -> HRESULT {
+                const auto& call = *static_cast<const Callback*>(context);
+                // Unrelated registry churn does not invalidate these exact
+                // windows. Keep the reader stripe through the native enqueue.
+                if (call.proof.registry->MutationEpoch() != call.proof.registryEpoch) {
+                    for (const auto& range : call.proof.windows) {
+                        if (view.HasResourceOverlap(range.begin, range.end)) return DXGI_ERROR_UNSUPPORTED;
+                    }
+                }
+                return call.enqueue(call.payload);
+            }, &callback);
+        };
+        callbacks.validateUnderLayouts = [](void* context) noexcept {
+            const auto& proof = *static_cast<const ImportedCopyAdmission*>(context);
+            UINT64 generation = 0ull;
+            if (!mapped_identity::TryGetStableMappingGeneration(generation) ||
+                generation != proof.mappingGeneration) {
+                return HRESULT_FROM_WIN32(ERROR_RETRY);
+            }
+            return S_OK;
+        };
+        return callbacks;
+    }
+};
+
 struct MappedTextureSourceContext {
     std::span<ScarlettCommandList* const> lists;
     D3D12_COMMAND_LIST_TYPE queueType;
@@ -1302,6 +1362,9 @@ ULONG STDMETHODCALLTYPE ScarlettCommandQueue::Release(ScarlettCommandQueue* self
         // Keep the queue identity stable until native retirement is finished.
         const auto retiringQueue = self->desktop;
         delete self;
+        // Native retirement has drained. Release range-ledger fence/device
+        // references even when no subsequent list will invoke admission.
+        QueueWritebackTimeline::Instance().CollectCompletedReadbacks();
         CrossQueueWriteSerializer::Instance().ForgetQueue(retiringQueue.Get());
         ForgetUmaBufferPrologueQueue(retiringQueue.Get());
     }
@@ -2416,9 +2479,6 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         return;
                     }
                     PushUniqueKeepAlive(list.allocator.Get());
-                    if (list.hasFrameWrites) {
-                        for (auto* object : list.frameWrites.SubmissionObjects()) PushUniqueKeepAlive(object);
-                    }
                     if (!list.scratchArenaBlocks.empty()) {
                         for (const auto& block : list.scratchArenaBlocks) PushUniqueKeepAlive(block.lifetime.Get());
                     }
@@ -2521,6 +2581,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
             D3D12_COMMAND_LIST_TYPE queueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
             bool allListDevicesValidated = false;
             bool anyTimestamps = false;
+            bool anyImportedCopies = false;
             pc_compat::ScarlettDescriptorBridge* execDescriptors = nullptr;
             if (self->desktop) {
                 if (!self->submission.TryGetCachedDeviceAndType(queueDesktopDevice, queueType)) {
@@ -2789,7 +2850,6 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     sideStateClean &&
                     !listNeedsDecayAfter &&
                     list->recentOpTotal == 0u &&
-                    !list->hasFrameWrites &&
                     !list->slotMemoryUsedInList &&
                     !list->hasUnrestoredDefaultWrite &&
                     list->implicitTexReadStageMask == 0u &&
@@ -2878,6 +2938,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 }
                 native.push_back(packetPtr ? packetPtr->nativeLists[i] : list->desktop.Get());
                 submittedLists.push_back(list);
+                anyImportedCopies = anyImportedCopies || !list->recordedUnregisteredCopies.empty();
                 submittedRecGens.push_back(packetPtr ? packetPtr->recordingGenerations[i] : recGen);
                 listPlacedReadbackMarks.push_back(listPlacedReadbacks.empty() ? 0u : 1u);
                 decayAfter.push_back(listNeedsDecayAfter ? 1u : 0u);
@@ -3583,6 +3644,65 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 const bool hasMappedTexAfter = static_cast<bool>(mappedTexAfter.list);
                 const bool hasAnyAfterSnapshot =
                     hasRawArenaReadbacks || hasSelectiveUavAfter || hasMappedTexAfter;
+                ImportedCopyAdmission copyAdmission{};
+                std::vector<ReadbackPublicationRange> copiedVaWindows;
+                std::vector<ReadbackPublicationRange> nativeAccesses;
+                std::vector<ReadbackPublicationRange> nativeOutputs;
+                UINT64 importedCopies = 0ull;
+                UINT64 importedCopyBytes = 0ull;
+                if (SUCCEEDED(result)) {
+                    try {
+                        for (const auto& write : recordedValueWrites) {
+                            if (write.needsDeferredPublish) continue;
+                            const UINT64 bytes = write.is64Bit ? sizeof(UINT64) : sizeof(UINT32);
+                            nativeOutputs.push_back({write.resolvedAddress, write.resolvedAddress + bytes});
+                        }
+                        std::vector<XMemCompatPhysicalAliasQuery> aliases;
+                        const auto importLists = anyImportedCopies ? std::span(submittedLists) : std::span<ScarlettCommandList*>{};
+                        for (const auto* list : importLists) {
+                            if (list->recordedUnregisteredCopies.empty()) continue;
+                            const auto* owner = list->recordingOwner ? list->recordingOwner : list;
+                            const auto* registry = owner->resourceRegistry.get();
+                            auto* directory = list->translatedPageDirectory.get();
+                            if (!registry || (copyAdmission.registry &&
+                                (copyAdmission.registry != registry || copyAdmission.directory != directory))) {
+                                result = E_INVALIDARG;
+                                break;
+                            }
+                            if (!copyAdmission.registry) {
+                                copyAdmission.registry = registry;
+                                copyAdmission.directory = directory;
+                                copyAdmission.registryEpoch = registry->MutationEpoch();
+                            }
+                            for (const auto& copy : list->recordedUnregisteredCopies) {
+                                UINT64 generation = 0ull;
+                                aliases.clear();
+                                result = ValidateUnregisteredCopyWindows(*list, copy, generation, aliases, &nativeAccesses);
+                                if (FAILED(result)) break;
+                                if (copyAdmission.mappingGeneration && copyAdmission.mappingGeneration != generation) {
+                                    result = HRESULT_FROM_WIN32(ERROR_RETRY);
+                                    break;
+                                }
+                                copyAdmission.mappingGeneration = generation;
+                                for (const auto& window : aliases) {
+                                    const ReadbackPublicationRange range{
+                                        window.startTitleVa, window.startTitleVa + window.totalBytes};
+                                    copiedVaWindows.push_back(range);
+                                    if (window.startTitleVa != copy.destinationVa) nativeAccesses.push_back(range);
+                                }
+                                nativeOutputs.push_back({copy.destinationVa, copy.destinationVa + copy.bytes});
+                                ++importedCopies;
+                                importedCopyBytes += copy.bytes;
+                            }
+                            if (FAILED(result)) break;
+                        }
+                    } catch (const std::bad_alloc&) {
+                        result = E_OUTOFMEMORY;
+                    } catch (const std::length_error&) {
+                        result = E_OUTOFMEMORY;
+                    }
+                    copyAdmission.windows = copiedVaWindows;
+                }
                 const bool hasDeferredWrites = !deferredCompletionWrites.empty();
                 const bool hasPlacedReadbacks = !placedBufferReadbacks.empty();
                 const bool hasAsyncCompletionWork =
@@ -3733,9 +3853,14 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         result = FAILED(reserveHr) ? reserveHr : E_FAIL;
                     }
                 }
-                if (SUCCEEDED(result) && (hasPlacedReadbacks || slotMemory) && !IsDeviceRemovedObserved()) {
+                if (SUCCEEDED(result) && (hasPlacedReadbacks || hasDeferredWrites || slotMemory || !nativeOutputs.empty()) &&
+                    !IsDeviceRemovedObserved()) {
                     result = readbackOrder.Prepare(writebackTimeline, queueDesktopDevice,
-                        writebackPoint, placedBufferReadbacks, slotMemory != nullptr);
+                        ensureCurrentQueueFence(), writebackPoint, placedBufferReadbacks, slotMemory != nullptr,
+                        nativeAccesses, nativeOutputs, deferredCompletionWrites);
+                    if (SUCCEEDED(result) && !readbackOrder.nativeWaits.empty()) {
+                        result = EnqueueRequiredFenceWaits(self, readbackOrder.nativeWaits);
+                    }
                 }
                 if (phaseProfileEnabled && rbOrderStart != 0ull) {
                     const UINT64 rbOrderEnd = queryNowTicks();
@@ -4306,6 +4431,10 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     admission.extraWritableBufferUses = tlExecScratch.layoutObjects;
                     admission.writableBufferOwnership = tlExecScratch.writableBufferOwnership;
                     if (predicatedCopies) admission.writableBufferPredicates = *predicatedCopies;
+                    if (copyAdmission.registry) {
+                        copyAdmission.underlying = admission;
+                        admission = copyAdmission.Callbacks();
+                    }
                     struct ScopedSuppressAlwaysOnObserver {
                         bool prev = false;
                         ScopedSuppressAlwaysOnObserver() noexcept
@@ -4401,6 +4530,9 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     }
                 }
                 const bool submitted = readbackOrder.nativeExecuted;
+                if (submitted && importedCopies) {
+                    cmdlist_telemetry::NoteSubmittedImportedCopies(importedCopies, importedCopyBytes);
+                }
                 if (writebackReserved) {
                     if (submitted && completionAttached) {
                         for (size_t r = 0u; r < rawArenaReadbackCount; ++r) {
@@ -4475,7 +4607,9 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     }
                     writebackReserved = false;
                 }
-                readbackOrder.Finish(completionAttached, result);
+                readbackOrder.Finish(
+                    (!hasAsyncCompletionWork || completionAttached) && submitted && completionFence != 0ull,
+                    result, currentQueueFence, completionFence);
                 if (writebackSubmitLock.owns_lock()) {
                     writebackSubmitLock.unlock();
                 }
@@ -4828,9 +4962,12 @@ static void ExecuteCommandListsSynchronousDispatchImpl(ScarlettCommandQueue* sel
     }
     if (FAILED(self->dependencyFailure.load(std::memory_order_acquire)) || IsDeviceRemovedObserved()) return;
     bool anyWaits = false;
+    bool hasScalarPublicationCut = false;
     if (capturedPacket) {
         anyWaits = capturedPacket->hasValueWaits;
+        hasScalarPublicationCut = capturedPacket->hasScalarPublicationCut;
     } else {
+        bool hasDeferredScalarWrites = false;
         for (UINT i = 0u; i < count; ++i) {
             const void* vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
             if (IsScarlettCommandListVTable(vtable)) {
@@ -4842,11 +4979,15 @@ static void ExecuteCommandListsSynchronousDispatchImpl(ScarlettCommandQueue* sel
                     return;
                 }
                 anyWaits = anyWaits || !RecordedCmdListValueWaits(list).empty();
+                if (hasDeferredScalarWrites && !hasScalarPublicationCut) {
+                    hasScalarPublicationCut = queue_state_detail::NeedsScalarPublicationCut({lists, i}, *list);
+                }
+                hasDeferredScalarWrites |= !list->deferredCompletionWrites.empty();
             }
         }
     }
     auto& hub = HeldQueueHub::Instance();
-    if (!anyWaits && !hub.HasAnyHeld()) {
+    if (!anyWaits && !hasScalarPublicationCut && !hub.HasAnyHeld()) {
         if (capturedPacket) {
             queue_state_detail::ExecuteCommandListsImmediateFromPacket(self, *capturedPacket);
         } else {
@@ -4856,7 +4997,7 @@ static void ExecuteCommandListsSynchronousDispatchImpl(ScarlettCommandQueue* sel
     }
     if (hub.HasAnyHeld() && hub.TryEnqueueExecBatch(self, count, lists, frameToken, flags,
         /*requireHeld=*/true)) return;
-    if (!anyWaits) {
+    if (!anyWaits && !hasScalarPublicationCut) {
         if (capturedPacket) {
             queue_state_detail::ExecuteCommandListsImmediateFromPacket(self, *capturedPacket);
         } else {
@@ -4872,6 +5013,7 @@ static void ExecuteCommandListsSynchronousDispatchImpl(ScarlettCommandQueue* sel
         prefixWrites.clear();
         fenceWaits.clear();
         UINT splitIdx = count;
+        bool hasDeferredScalarWrites = false;
         for (UINT i = runStart; i < count; ++i) {
             const void* vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
             if (!IsScarlettCommandListVTable(vtable)) {
@@ -4880,7 +5022,9 @@ static void ExecuteCommandListsSynchronousDispatchImpl(ScarlettCommandQueue* sel
             const auto* list = static_cast<const ScarlettCommandList*>(lists[i]);
             const auto listWaits = RecordedCmdListValueWaits(list);
             // Native segments have independent submission/publication boundaries.
-            if (i > runStart && (list->recordingOwner || !list->recordingPrefixes.empty())) {
+            if (i > runStart && (list->recordingOwner || !list->recordingPrefixes.empty() ||
+                (hasDeferredScalarWrites &&
+                 queue_state_detail::NeedsScalarPublicationCut({lists + runStart, i - runStart}, *list)))) {
                 splitIdx = i;
                 break;
             }
@@ -4911,6 +5055,7 @@ static void ExecuteCommandListsSynchronousDispatchImpl(ScarlettCommandQueue* sel
                 }
                 const auto writes = RecordedCmdListValueWrites(list);
                 prefixWrites.insert(prefixWrites.end(), writes.begin(), writes.end());
+                hasDeferredScalarWrites |= !list->deferredCompletionWrites.empty();
             } catch (...) {
                 RecordQueueDependencyFailure(self, E_OUTOFMEMORY);
                 return;

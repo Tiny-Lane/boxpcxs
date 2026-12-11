@@ -12,6 +12,29 @@
 
 namespace pc_compat::d3d12_internal::queue_state_detail {
 
+// A host publication follows its producing segment's GPU work. An exact
+// native address consumer must run in a later batch to see that publication.
+inline bool NeedsScalarPublicationCut(std::span<void* const> prefix,
+                                      const ScarlettCommandList& candidate) noexcept
+{
+    // A C03 source can be a different VA for the same PFN. The submission
+    // resolves its current aliases and waits only for overlapping publications.
+    if (!candidate.recordedUnregisteredCopies.empty()) return true;
+    for (const auto& marker : RecordedCmdListValueWrites(&candidate)) {
+        if (marker.needsDeferredPublish) continue;
+        const UINT64 markerEnd = marker.resolvedAddress + (marker.is64Bit ? sizeof(UINT64) : sizeof(UINT32));
+        for (const void* raw : prefix) {
+            if (!raw || !IsScarlettCommandListVTable(*static_cast<const void* const*>(raw))) continue;
+            const auto& list = *static_cast<const ScarlettCommandList*>(raw);
+            for (const auto& write : list.deferredCompletionWrites) {
+                const UINT64 writeEnd = write.address + (write.isDword ? sizeof(UINT32) : sizeof(UINT64));
+                if (write.address < markerEnd && marker.resolvedAddress < writeEnd) return true;
+            }
+        }
+    }
+    return false;
+}
+
 // The scheduler owns these references until native submission has finished.
 // This is a retained recording packet extended with immutable recording
 // generations, pre-extracted native command lists, SubmissionAccessEnvelope,
@@ -54,6 +77,8 @@ struct QueueSubmissionPacket {
     ComPtr<ID3D12Fence> fence;
     UINT64 fenceValue = 0ull;
     bool hasValueWaits = false;
+    bool hasDeferredScalarWrites = false;
+    bool hasScalarPublicationCut = false;
     bool needsSyncAllMirroredHeaps = false;
 
     QueueSubmissionPacket() = default;
@@ -120,6 +145,8 @@ struct QueueSubmissionPacket {
         accessEnvelope.Clear();
         fence.Reset();
         hasValueWaits = false;
+        hasDeferredScalarWrites = false;
+        hasScalarPublicationCut = false;
         needsSyncAllMirroredHeaps = false;
     }
 
@@ -139,6 +166,8 @@ struct QueueSubmissionPacket {
             boundHeapsByList.reserve(count);
             accessEnvelope.Clear();
             hasValueWaits = false;
+            hasDeferredScalarWrites = false;
+            hasScalarPublicationCut = false;
             needsSyncAllMirroredHeaps = false;
             auto addTouchedHeap = [&](ID3D12DescriptorHeap* heap) {
                 if (!heap || needsSyncAllMirroredHeaps) return;
@@ -153,6 +182,10 @@ struct QueueSubmissionPacket {
                 if (!IsScarlettCommandListVTable(vtable)) return E_NOINTERFACE;
                 auto* list = static_cast<ScarlettCommandList*>(raw);
                 if (list->titleListType == D3D12_COMMAND_LIST_TYPE_BUNDLE) return DXGI_ERROR_INVALID_CALL;
+                if (hasDeferredScalarWrites && !hasScalarPublicationCut) {
+                    hasScalarPublicationCut = NeedsScalarPublicationCut(lists, *list);
+                }
+                hasDeferredScalarWrites |= !list->deferredCompletionWrites.empty();
                 ScarlettCommandList::AddRef(raw);
                 lists.push_back(raw);
                 const UINT64 recGen = list->recordingGeneration;
@@ -197,6 +230,15 @@ struct QueueSubmissionPacket {
 
     // Only the ordered async lane coalesces recordings. Held packets retain
     // their wait boundaries and transfer the Reset counts with Swap().
+    bool CanCoalescePublicationsWith(const QueueSubmissionPacket& other) const noexcept
+    {
+        if (hasScalarPublicationCut || other.hasScalarPublicationCut) return false;
+        if (!hasDeferredScalarWrites) return true;
+        return std::none_of(other.lists.begin(), other.lists.end(), [&](const void* raw) {
+            return NeedsScalarPublicationCut(lists, *static_cast<const ScarlettCommandList*>(raw));
+        });
+    }
+
     bool MergeOrderedAsync(QueueSubmissionPacket&& other) noexcept
     {
         try {
@@ -232,6 +274,7 @@ struct QueueSubmissionPacket {
         }
         other.boundHeapsByList.clear();
         hasValueWaits = hasValueWaits || other.hasValueWaits;
+        hasDeferredScalarWrites |= other.hasDeferredScalarWrites;
         if (other.needsSyncAllMirroredHeaps) {
             needsSyncAllMirroredHeaps = true;
             accessEnvelope.touchedMirroredHeaps.clear();
@@ -295,6 +338,8 @@ protected:
         fence.Swap(other.fence);
         swap(fenceValue, other.fenceValue);
         swap(hasValueWaits, other.hasValueWaits);
+        swap(hasDeferredScalarWrites, other.hasDeferredScalarWrites);
+        swap(hasScalarPublicationCut, other.hasScalarPublicationCut);
         swap(needsSyncAllMirroredHeaps, other.needsSyncAllMirroredHeaps);
         swap(heldResetReferences_, other.heldResetReferences_);
     }

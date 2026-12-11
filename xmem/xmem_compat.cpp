@@ -1524,6 +1524,53 @@ HRESULT WINAPI XMemCompatWithPhysicalLayoutLeases(
     return operation(context);
 }
 
+HRESULT WINAPI XMemCompatOpenLeasedPhysicalView(
+    const XMemCompatPhysicalLayoutLease* lease, UINT32 windowIndex, SIZE_T windowOffset,
+    void** outView, SIZE_T* outOffset, SIZE_T* outBytes) {
+    if (!outView || !outOffset || !outBytes) return E_POINTER;
+    *outView = nullptr;
+    *outOffset = *outBytes = 0u;
+    if (!lease || windowIndex >= lease->windows.size()) return E_INVALIDARG;
+    const auto& window = lease->windows[windowIndex];
+    if (windowOffset >= window.bytes) return E_INVALIDARG;
+
+    const UINT64 begin = window.titleVa + windowOffset;
+    const auto first = lease->spans.begin() + window.firstSpan;
+    const auto last = first + window.spanCount;
+    const auto span = std::upper_bound(first, last, begin,
+        [](UINT64 va, const auto& item) { return va < item.titleVa + item.bytes; });
+    if (span == last) return E_UNEXPECTED;
+
+    // Captured view boundaries need not coincide with section runs. Group
+    // adjacent spans that name consecutive bytes of the same section.
+    const auto& section = *span->section;
+    const UINT64 offset = span->sectionOffset + begin - span->titleVa;
+    UINT64 end = span->titleVa + span->bytes;
+    for (auto next = span + 1; next != last && next->section.get() == &section &&
+         next->sectionOffset == offset + end - begin; ++next) {
+        end += next->bytes;
+    }
+    const SIZE_T granularity = (std::max)(static_cast<SIZE_T>(kPage64KiB), Api().allocationGranularity);
+    const UINT64 aligned = offset - offset % granularity;
+    const SIZE_T delta = static_cast<SIZE_T>(offset - aligned);
+    const SIZE_T bytes = static_cast<SIZE_T>(end - begin);
+    const SIZE_T mapBytes = delta + bytes;
+    if (mapBytes > SIZE_MAX - (granularity - 1u)) return E_BOUNDS;
+    const SIZE_T rounded = ((mapBytes + granularity - 1u) / granularity) * granularity;
+    if (aligned > section.totalBytes || rounded > section.totalBytes - aligned) return E_BOUNDS;
+
+    // The lease retains the section. The independent OS view leaves the
+    // caller's guest VA free to remap. Admission still checks the lease before
+    // starting the GPU read, including a physical page free or reuse.
+    void* view = MapViewOfFile(section.handle, FILE_MAP_READ | FILE_MAP_WRITE,
+        static_cast<DWORD>(aligned >> 32u), static_cast<DWORD>(aligned), rounded);
+    if (!view) return HRESULT_FROM_WIN32(GetLastError());
+    *outView = view;
+    *outOffset = delta;
+    *outBytes = bytes;
+    return S_OK;
+}
+
 HRESULT WINAPI XMemCompatWriteLeasedPhysicalRangeRuns(
     const XMemCompatPhysicalLayoutLease* lease, UINT64 windowTitleVa,
     SIZE_T windowOffset, SIZE_T spanBytes, const XMemCompatLeasedPhysicalWriteRun* runs, SIZE_T runCount) try {

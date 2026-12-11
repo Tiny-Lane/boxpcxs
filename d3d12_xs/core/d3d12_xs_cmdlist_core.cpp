@@ -390,7 +390,6 @@ bool RecordedCmdListNeedsDecayAfter(const ScarlettCommandList* list) noexcept
         !list->segmentObjects.empty() ||
         list->slotMemoryUsedInList ||
         list->hasUnrestoredDefaultWrite ||
-        list->hasFrameWrites ||
         (list->indirectClampScratch != nullptr &&
          list->indirectClampScratch->NeedsFinalizeToCommon()) ||
         !list->scratchArenaBlocks.empty()) {
@@ -1472,7 +1471,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         dirty == 0u &&
         self->desktop != nullptr &&
         self->allocator != nullptr &&
-        !self->hasFrameWrites &&
         !self->timestamps.HasTimestamps() &&
         self->recentOpTotal == 0u &&
         self->activeDesktopDescriptorHeapCount == 0u &&
@@ -2004,6 +2002,7 @@ HRESULT ResetCommandListWithInitialState(
             self->externalPassNotifier.get())->DiscardActiveScopeOnReset();
     }
     self->recordedJoinedLayouts.clear();
+    self->recordedUnregisteredCopies.clear();
     ClearVectorCapped(self->writableBufferOwnership, 256u);
     ++self->indirectClampBarrierEpoch;
     // Release previous recording's dynamic descriptor leases immediately on Reset()
@@ -2028,6 +2027,7 @@ HRESULT ResetCommandListWithInitialState(
         !self->deferredCompletionWrites.empty()) {
         ClearVectorCapped(self->frameMarkerUploads, 8192u);
         ClearVectorCapped(self->deferredCompletionWrites, 8192u);
+        self->frameWrites.ResetDestination();
     }
     if ((dirty & kDirtyScratchArena) != 0u && !self->scratchArenaBlocks.empty()) {
         if (!recordingRetired) self->scratchArenaBlocks.clear();
@@ -2445,9 +2445,6 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         auto append = [&](const auto& v) {
             for (const auto& obj : v) if (obj) objects.push_back(obj.Get());
         };
-        if (self->hasFrameWrites) {
-            for (auto* obj : self->frameWrites.SubmissionObjects()) if (obj) objects.push_back(obj);
-        }
         for (const auto& block : self->scratchArenaBlocks)
             if (block.lifetime) objects.push_back(block.lifetime.Get());
         append(self->frameMarkerUploads);
@@ -2519,6 +2516,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         self->externalNativeUnwrapActive = false;
         prefix->titleListType = self->titleListType;
         prefix->recordedJoinedLayouts = std::move(self->recordedJoinedLayouts);
+        prefix->recordedUnregisteredCopies = std::move(self->recordedUnregisteredCopies);
         prefix->submittedRecordingGeneration = self->submittedRecordingGeneration;
         prefix->translatedSubmitFence = self->translatedSubmitFence;
         prefix->translatedSubmitValue = self->translatedSubmitValue;

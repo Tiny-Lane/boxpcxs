@@ -4,8 +4,10 @@
 #include "cmdlist_core_internal.h"
 #include "cmdlist_barriers_state.h"
 #include "../gpu_pass_profiler.h"
+#include "../queue_state/queue_state_internal.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../../scarlett_gpu_written_tracker.h"
+#include "../../scarlett_resource_bridge.h"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -1211,55 +1214,110 @@ HRESULT RetainClearResourceFast(
     return S_OK;
 }
 
-HRESULT RecordFrameValue64(ScarlettCommandList* self, UINT_PTR address, UINT64 value,
-                           bool& usedDeferredCpuFallback)
+HRESULT TryRecordNativeFrameValue(ScarlettCommandList& list, UINT64 address, UINT64 value, bool isDword)
 {
-    bool skipNativeFrameWrites = false;
-    bool resolvedWritableKnown = false;
-    bool resolvedIsWritable = false;
-    const UINT64 resolvedAliasAddr = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
-    if (self->hasFrameWrites) {
-        skipNativeFrameWrites = self->frameWrites.IsOpenFailed();
-    } else {
-        SIZE_T regionSize = 0u;
-        bool isXmemUma = false;
-        resolvedWritableKnown = true;
-        resolvedIsWritable = FastQueryWritableCompletionQword(resolvedAliasAddr, &regionSize, &isXmemUma);
-        if (!resolvedIsWritable || isXmemUma || regionSize > static_cast<SIZE_T>(4u) * 1024u * 1024u) {
-            skipNativeFrameWrites = true;
+    const UINT64 bytes = isDword ? sizeof(UINT32) : sizeof(UINT64);
+    const auto type = GetCachedListType(&list);
+    if (!list.poolView || !scarlett_recording::detail::IsDirectOrCompute(type)) return S_FALSE;
+    for (const auto& write : list.deferredCompletionWrites) {
+        const UINT64 olderBytes = write.isDword ? sizeof(UINT32) : sizeof(UINT64);
+        if (write.address < address + bytes && address < write.address + olderBytes) {
+            // The earlier value lands after GPU execution on this segment.
+            // Keep overlapping later writes in the same ordered publisher.
+            return S_FALSE;
         }
     }
-    HRESULT hr = skipNativeFrameWrites ? DXGI_ERROR_UNSUPPORTED : self->PrepareFrameWrites(address);
-    if (SUCCEEDED(hr)) {
-        if (self->frameWrites.IsOpenFailed()) {
-            hr = DXGI_ERROR_UNSUPPORTED;
-        } else {
-            FlushPendingBarriersIfAny(self);
-            hr = self->frameWrites.RecordWrite64(self->desktop.Get(), address, value, self->frameMarkerUploads);
-            if (SUCCEEDED(hr) && !self->frameMarkerUploads.empty()) {
-                MarkListDirty(self, kDirtyFrameWrites);
-            }
-        }
+
+    if (list.resourceRegistry) {
+        std::array<UINT64, 2u> window{address, address + bytes};
+        const HRESULT overlap = list.resourceRegistry->WithBufferAliasReadView(
+            [](const auto& view, void* context) noexcept -> HRESULT {
+                const auto& range = *static_cast<const std::array<UINT64, 2u>*>(context);
+                return view.HasResourceOverlap(range[0], range[1]) ? S_FALSE : S_OK;
+            }, &window);
+        // A separate native mirror may own these bytes, including a resource
+        // that is registered but has yet to materialize its native backing.
+        if (overlap != S_OK) return overlap;
     }
-    if (FAILED(hr)) {
-        const UINT64 resolved = resolvedAliasAddr
-            ? resolvedAliasAddr
-            : pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
-        const bool writable = resolvedWritableKnown ? resolvedIsWritable : IsWritableCompletionQword(resolved);
-        if (writable) {
+    if (list.translatedPageDirectory && list.translatedPageDirectory->HasRawArenaOverlap(address, bytes)) {
+        return S_FALSE;
+    }
+
+    ComPtr<ID3D12Device> device;
+    ID3D12Device* nativeDevice = list.cachedDesktopDevice.Get();
+    if (!nativeDevice) {
+        const HRESULT hr = list.desktop->GetDevice(IID_PPV_ARGS(&device));
+        if (FAILED(hr)) return hr;
+        nativeDevice = device.Get();
+    }
+    constexpr UINT64 pageBytes = ScarlettFrameValueWriter::kPageBytes;
+    const UINT64 page = address & ~(pageBytes - 1ull);
+    auto* destination = list.frameWrites.FindDestination(page);
+    if (!destination) {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) ||
+            region.Type != MEM_PRIVATE || !scarlett_inplace_detail::IsPageWritable(region.Protect)) return S_FALSE;
+
+        // The title keeps its private marker allocation alive through use and
+        // replay. Import just the containing native page, even inside a large
+        // Win32 allocation. Remappable views need a separate physical lease.
+        constexpr D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, pageBytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        ScarlettZeroCopyBufferBinding binding;
+        const HRESULT hr = TryOpenScarlettInPlaceBuffer(*nativeDevice, reinterpret_cast<const void*>(page),
+            desc, &binding, nullptr, false, {}, L"Scarlett frame marker");
+        if (FAILED(hr)) {
+            if (hr == E_OUTOFMEMORY || queue_state_detail::IsDeviceRemovedHResult(hr)) return hr;
+            return S_FALSE;
+        }
+        destination = binding.Resource();
+        if (!list.RetainTransferResource(destination)) return E_OUTOFMEMORY;
+        list.frameWrites.RememberDestination(page, destination);
+    }
+    FlushPendingBarriersIfAny(&list);
+    if (FAILED(list.recordingStatus)) return list.recordingStatus;
+    return list.frameWrites.Record(*nativeDevice, *list.desktop.Get(), *destination, address - page,
+        value, isDword, list.frameMarkerUploads);
+}
+
+HRESULT RecordFrameValue(ScarlettCommandList& list, UINT_PTR address, UINT64 value, bool isDword,
+                         UINT64& resolved, bool& deferred)
+{
+    const UINT64 bytes = isDword ? sizeof(UINT32) : sizeof(UINT64);
+    resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
+    if (!resolved || resolved % bytes != 0ull) return E_INVALIDARG;
+    bool needsCpuPublication = false;
+    if (!FastQueryWritableCompletionQword(resolved & ~7ull, &needsCpuPublication)) return E_INVALIDARG;
+
+    auto* side = GetOrCreateSideState(&list);
+    if (!side) return E_OUTOFMEMORY;
+    try {
+        side->recordedValueWrites.push_back({resolved, value, !isDword, false});
+        // Tracked XMem views need a physical write lease; guarded pages
+        // need the existing publisher to disarm and notify CPU observers.
+        const HRESULT native = needsCpuPublication
+            ? S_FALSE : TryRecordNativeFrameValue(list, resolved, value, isDword);
+        if (FAILED(native)) {
+            side->recordedValueWrites.pop_back();
+            return native;
+        }
+        if (native == S_FALSE) {
             try {
-                self->deferredCompletionWrites.emplace_back(resolved, value);
-                MarkListDirty(self, kDirtyFrameWrites);
-                usedDeferredCpuFallback = true;
-                hr = S_OK;
-            } catch (const std::bad_alloc&) {
-                hr = E_OUTOFMEMORY;
+                list.deferredCompletionWrites.emplace_back(resolved, value, isDword);
+            } catch (...) {
+                side->recordedValueWrites.pop_back();
+                throw;
             }
-        } else {
-            hr = E_INVALIDARG;
+            side->recordedValueWrites.back().needsDeferredPublish = true;
+            deferred = true;
         }
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (const std::length_error&) {
+        return E_OUTOFMEMORY;
     }
-    return hr;
+    MarkListDirty(&list, kDirtyFrameWrites);
+    return S_OK;
 }
 
 HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT comparison,
@@ -2429,35 +2487,6 @@ void ClearUnorderedAccessViewImpl(
 
 } // namespace
 
-HRESULT ScarlettCommandList::PrepareFrameWrites(UINT_PTR address)
-{
-    if (!address || !poolView || closed) {
-        return DXGI_ERROR_INVALID_CALL;
-    }
-    if (hasFrameWrites) {
-        return S_OK;
-    }
-    if (frameWrites.IsOpenFailed()) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    MEMORY_BASIC_INFORMATION region{};
-    if (!VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region))) {
-        return E_INVALIDARG;
-    }
-    ComPtr<ID3D12Device> device;
-    ID3D12Device* devPtr = cachedDesktopDevice.Get();
-    if (!devPtr) {
-        const HRESULT hr = desktop->GetDevice(IID_PPV_ARGS(device.GetAddressOf()));
-        if (FAILED(hr)) {
-            return hr;
-        }
-        devPtr = device.Get();
-    }
-    const HRESULT opened = frameWrites.Open(devPtr, region.AllocationBase);
-    hasFrameWrites = SUCCEEDED(opened);
-    return opened;
-}
-
 void STDMETHODCALLTYPE ScarlettCommandList::WriteFrameMarkerX(ScarlettCommandList* self, UINT_PTR address, UINT32 value,
                                                               UINT mode, UINT flags)
 {
@@ -2472,65 +2501,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteFrameMarkerX(ScarlettCommandLis
                             address, value, mode);
         return;
     }
-    const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
-    const UINT64 alignedQword = resolved & ~7ull;
-    bool skipNative = false;
-    bool writableKnown = false;
-    bool isWritable = false;
-    if (self->hasFrameWrites) {
-        skipNative = self->frameWrites.IsOpenFailed();
-    } else {
-        SIZE_T regionSize = 0u;
-        bool isXmemUma = false;
-        writableKnown = true;
-        isWritable = (resolved != 0ull && (resolved % sizeof(UINT32)) == 0ull) &&
-                     FastQueryWritableCompletionQword(alignedQword, &regionSize, &isXmemUma);
-        if (!isWritable || isXmemUma || regionSize > static_cast<SIZE_T>(4u) * 1024u * 1024u) {
-            skipNative = true;
-        }
-    }
-    HRESULT hr = skipNative ? DXGI_ERROR_UNSUPPORTED : self->PrepareFrameWrites(address);
-    bool needsDeferredPublish = false;
-    if (SUCCEEDED(hr)) {
-        if (self->frameWrites.IsOpenFailed()) {
-            hr = DXGI_ERROR_UNSUPPORTED;
-        } else {
-            FlushPendingBarriersIfAny(self);
-            hr = self->frameWrites.RecordWrite(self->desktop.Get(), address, value);
-            if (SUCCEEDED(hr)) {
-                MarkListDirty(self, kDirtyFrameWrites);
-            }
-        }
-    }
-    if (FAILED(hr)) {
-        const bool writable = writableKnown
-            ? isWritable
-            : (resolved != 0ull && (resolved % sizeof(UINT32)) == 0ull &&
-               IsWritableCompletionQword(alignedQword));
-        if (writable) {
-            try {
-                // Append beside the qwords and internal completion markers in recording order.
-                self->deferredCompletionWrites.emplace_back(resolved, value, true);
-                needsDeferredPublish = true;
-                MarkListDirty(self, kDirtyFrameWrites);
-                hr = S_OK;
-            } catch (const std::bad_alloc&) {
-                hr = E_OUTOFMEMORY;
-            }
-        } else {
-            hr = E_INVALIDARG;
-        }
-    }
-    if (SUCCEEDED(hr) && resolved != 0ull) {
-        if (CommandListCoreSideState* const side = GetOrCreateSideState(self)) {
-            try {
-                side->recordedValueWrites.push_back(
-                    ScarlettRecordedValueWrite{resolved, static_cast<UINT64>(value), false, needsDeferredPublish});
-            } catch (const std::bad_alloc&) {
-                hr = E_OUTOFMEMORY;
-            }
-        }
-    }
+    UINT64 resolved = 0ull;
+    bool deferred = false;
+    const HRESULT hr = RecordFrameValue(*self, address, value, /*isDword=*/true, resolved, deferred);
     if (FAILED(hr)) {
         self->RecordFailure("WriteFrameMarkerX", 0x238, _ReturnAddress(), hr, address, value, mode);
     }
@@ -2586,20 +2559,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteTimestampX(ScarlettCommandList*
         HRESULT hr = DXGI_ERROR_INVALID_CALL;
         if (!self->closed && (type == D3D12_COMMAND_LIST_TYPE_DIRECT ||
                               type == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
-            hr = RecordFrameValue64(self, address, word1, deferred);
-            if (SUCCEEDED(hr)) {
-                resolved = pc_compat::TranslateScarlettUmaAlias(address);
-                if (resolved != 0ull) {
-                    if (CommandListCoreSideState* const side = GetOrCreateSideState(self)) {
-                        try {
-                            side->recordedValueWrites.push_back(
-                                ScarlettRecordedValueWrite{resolved, word1, true, deferred});
-                        } catch (const std::bad_alloc&) {
-                            hr = E_OUTOFMEMORY;
-                        }
-                    }
-                }
-            }
+            hr = RecordFrameValue(*self, address, word1, /*isDword=*/false, resolved, deferred);
         }
         if (FAILED(hr)) {
             self->RecordFailure("WriteFrameValue64X", 0x240, _ReturnAddress(), hr, address, word2);

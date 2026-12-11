@@ -1,10 +1,12 @@
 #include "cmdlist/cmdlist_core_internal.h"
 #include "binding/root_buffer_range.h"
 #include "translated_gfx/direct_bindless_shadow_sync.h"
+#include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_memory_domains.h"
 #include "../memory/scarlett_texture_readback.h"
 #include "../scarlett_native_transfers.h"
 #include "../scarlett_gpu_written_tracker.h"
+#include "../scarlett_resource_bridge.h"
 #include "../srv_backing/srv_backing_formats.h"
 
 #include <atomic>
@@ -1509,6 +1511,130 @@ struct CopyMemoryRejection {
     UINT64 gpuEnd;
 };
 
+bool IsWritablePrivateCopyRange(UINT64 begin, UINT64 bytes) noexcept
+{
+    void* allocation = nullptr;
+    for (UINT64 cursor = begin; cursor < begin + bytes;) {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &region, sizeof(region)) ||
+            region.State != MEM_COMMIT || region.Type != MEM_PRIVATE ||
+            !scarlett_inplace_detail::IsPageWritable(region.Protect)) return false;
+        if (!allocation) allocation = region.AllocationBase;
+        if (allocation != region.AllocationBase) return false;
+        cursor = reinterpret_cast<UINT64>(region.BaseAddress) + region.RegionSize;
+    }
+    return true;
+}
+
+HRESULT InspectUnregisteredCopyWindows(const ScarlettResourceAddressRegistry* registry,
+    const ScarlettUnregisteredCopy& copy, UINT64& generation,
+    std::vector<XMemCompatPhysicalAliasQuery>& windows,
+    std::vector<ReadbackPublicationRange>* physicalReads) noexcept
+try {
+    const auto module = GetModuleHandleW(L"xmem.dll");
+    if (!module) return DXGI_ERROR_UNSUPPORTED;
+    const auto queryLayout = reinterpret_cast<decltype(&XMemCompatQueryPhysicalLayoutBatch)>(
+        GetProcAddress(module, "XMemCompatQueryPhysicalLayoutBatch"));
+    const auto queryAliases = reinterpret_cast<decltype(&XMemCompatQueryPhysicalAliasesBatch)>(
+        GetProcAddress(module, "XMemCompatQueryPhysicalAliasesBatch"));
+    windows.assign({{copy.sourceVa, copy.bytes}, {copy.destinationVa, copy.bytes}});
+    std::vector<XMemCompatPhysicalLayoutSpan> layout;
+    std::vector<XMemCompatPhysicalAliasSlice> slices;
+    HRESULT hr = mapped_identity::ReadPhysicalBatch(queryLayout, windows, layout, slices, generation);
+    if (FAILED(hr)) return hr;
+    const auto& source = slices[0];
+    UINT64 covered = 0ull;
+    for (const auto& span : std::span(layout).subspan(source.firstSpan, source.spanCount)) {
+        if (!span.firstPfn || !(span.flags & XMEM_COMPAT_PHYSICAL_LAYOUT_CPU_COMMITTED) ||
+            span.sourceOffset != covered || span.cpuVa != copy.sourceVa + covered) return DXGI_ERROR_UNSUPPORTED;
+        covered += span.bytes;
+        if (physicalReads) AppendReadbackPhysicalRange(*physicalReads, span.firstPfn, span.cpuVa, span.bytes);
+    }
+    if (covered != copy.bytes) return DXGI_ERROR_UNSUPPORTED;
+    const auto& destination = slices[1];
+    for (const auto& span : std::span(layout).subspan(destination.firstSpan, destination.spanCount)) {
+        if (span.firstPfn) return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    std::vector<XMemCompatPhysicalAliasSpan> aliases;
+    hr = mapped_identity::ReadPhysicalBatch(queryAliases, windows, aliases, slices, generation);
+    if (FAILED(hr)) return hr;
+    for (const auto& alias : aliases) windows.push_back({alias.aliasVa, alias.bytes});
+    if (!registry) return S_OK;
+
+    // Existing projections can contain the latest bytes on a backing other
+    // than the CPU pages. This includes deferred buffer registrations.
+    return registry->WithBufferAliasReadView(
+        [](const ScarlettResourceAddressRegistry::BufferAliasReadView& view, void* context) noexcept -> HRESULT {
+            const auto& ranges = *static_cast<const std::vector<XMemCompatPhysicalAliasQuery>*>(context);
+            for (const auto& range : ranges) {
+                if (view.HasResourceOverlap(range.startTitleVa, range.startTitleVa + range.totalBytes)) {
+                    return DXGI_ERROR_UNSUPPORTED;
+                }
+            }
+            return S_OK;
+        }, &windows);
+} catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+  catch (const std::length_error&) { return E_OUTOFMEMORY; }
+
+void DescribeUnregisteredXmemCopy(const ScarlettResourceAddressRegistry* registry,
+    UINT64 sourceVa, UINT64 destinationVa, UINT64 bytes, char* details, size_t capacity) noexcept
+{
+    // Inspect both exact byte ranges under one mapping generation. A zero VA
+    // lookup token does not establish that a physical alias is unregistered.
+    const auto module = GetModuleHandleW(L"xmem.dll");
+    if (!module || !sourceVa || !destinationVa || bytes > UINT64_MAX - sourceVa ||
+        bytes > UINT64_MAX - destinationVa) return;
+    const auto queryLayout = reinterpret_cast<decltype(&XMemCompatQueryPhysicalLayoutBatch)>(
+        GetProcAddress(module, "XMemCompatQueryPhysicalLayoutBatch"));
+    const auto queryAliases = reinterpret_cast<decltype(&XMemCompatQueryPhysicalAliasesBatch)>(
+        GetProcAddress(module, "XMemCompatQueryPhysicalAliasesBatch"));
+    const XMemCompatPhysicalAliasQuery windows[]{{sourceVa, bytes}, {destinationVa, bytes}};
+    std::vector<XMemCompatPhysicalLayoutSpan> layout;
+    std::vector<XMemCompatPhysicalAliasSpan> aliases;
+    std::vector<XMemCompatPhysicalAliasSlice> layoutSlices, aliasSlices;
+    UINT64 generation = 0ull;
+    HRESULT hr = mapped_identity::ReadPhysicalBatch(queryLayout, windows, layout, layoutSlices, generation);
+    if (SUCCEEDED(hr)) hr = mapped_identity::ReadPhysicalBatch(queryAliases, windows, aliases, aliasSlices, generation);
+    if (FAILED(hr)) {
+        std::snprintf(details, capacity, "xmemLayoutHr=0x%08lX", static_cast<DWORD>(hr));
+        return;
+    }
+    struct Observation {
+        UINT64 committedBytes = 0ull;
+        UINT64 firstPfn = 0ull;
+        bool hasRegisteredAlias = false;
+    } observed[2];
+    for (size_t i = 0; i < std::size(windows); ++i) {
+        const auto& slice = layoutSlices[i];
+        for (const auto& span : std::span(layout).subspan(slice.firstSpan, slice.spanCount)) {
+            if (!span.firstPfn || !(span.flags & XMEM_COMPAT_PHYSICAL_LAYOUT_CPU_COMMITTED)) continue;
+            if (!observed[i].firstPfn) observed[i].firstPfn = span.firstPfn;
+            observed[i].committedBytes += span.bytes;
+        }
+        const auto& aliasSlice = aliasSlices[i];
+        for (const auto& alias : std::span(aliases).subspan(aliasSlice.firstSpan, aliasSlice.spanCount)) {
+            if (!registry) break;
+            if (registry->HasOverlappingBufferAlias(alias.aliasVa, alias.bytes, nullptr) ||
+                registry->HasForeignTextureInRange(0ull, 0ull, alias.aliasVa, alias.aliasVa + alias.bytes)) {
+                observed[i].hasRegisteredAlias = true;
+                break;
+            }
+        }
+    }
+    UINT64 confirmed = 0ull;
+    if (!mapped_identity::TryGetStableMappingGeneration(confirmed) || confirmed != generation) {
+        std::snprintf(details, capacity, "xmemLayoutChanged=1");
+        return;
+    }
+    std::snprintf(details, capacity,
+        "srcToken=0x0 dstToken=0x0 xmemGen=%llu srcPhys=0x%llX/0x%llX/%u/%u dstPhys=0x%llX/0x%llX/%u/%u",
+        generation, observed[0].firstPfn, observed[0].committedBytes,
+        aliasSlices[0].spanCount, static_cast<UINT>(observed[0].hasRegisteredAlias),
+        observed[1].firstPfn, observed[1].committedBytes,
+        aliasSlices[1].spanCount, static_cast<UINT>(observed[1].hasRegisteredAlias));
+}
+
 HRESULT TryRecordRegisteredCopyMemory(
     ScarlettCommandList* self, UINT64 destinationVa, UINT64 sourceVa, UINT64 bytes,
     CopyMemoryRejection& rejection)
@@ -1622,7 +1748,134 @@ HRESULT TryRecordRegisteredCopyMemory(
         destinationProxy && destinationProxy->ActiveCpuAddress());
 }
 
+HRESULT TryRecordUnregisteredXmemCopy(ScarlettCommandList& list, const ScarlettUnregisteredCopy& copy)
+try
+{
+    std::vector<XMemCompatPhysicalAliasQuery> windows;
+    UINT64 generation = 0ull;
+    HRESULT hr = ValidateUnregisteredCopyWindows(list, copy, generation, windows);
+    if (FAILED(hr)) return hr;
+    const auto overlapsPriorWrite = [&](const auto& window) noexcept {
+        const UINT64 end = window.startTitleVa + window.totalBytes;
+        return std::any_of(list.deferredCompletionWrites.begin(), list.deferredCompletionWrites.end(), [&](const auto& write) {
+            const UINT64 wordBytes = write.isDword ? sizeof(UINT32) : sizeof(UINT64);
+            return write.address < end && (write.address >= window.startTitleVa ||
+                window.startTitleVa - write.address < wordBytes);
+        });
+    };
+    const bool needsEarlierPublication = std::any_of(windows.begin(), windows.end(), overlapsPriorWrite);
+
+    mapped_identity::PhysicalLayoutLease sourceLease;
+    hr = mapped_identity::AcquireDirectPhysicalLayoutLease(std::span(windows).first(1u), generation, sourceLease);
+    if (FAILED(hr)) return hr;
+
+    ComPtr<ID3D12Device> device = list.cachedDesktopDevice;
+    if (!device) {
+        hr = list.desktop->GetDevice(IID_PPV_ARGS(&device));
+        if (FAILED(hr)) return hr;
+    }
+    auto desc = D3D12_RESOURCE_DESC{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, copy.bytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    ScarlettZeroCopyBufferBinding destination;
+    hr = TryOpenScarlettInPlaceBuffer(*device.Get(), reinterpret_cast<const void*>(copy.destinationVa), desc,
+        &destination, nullptr, true, {}, L"Scarlett CopyMemory destination", false, SIZE_MAX);
+    if (FAILED(hr)) return hr;
+    const auto module = GetModuleHandleW(L"xmem.dll");
+    const auto open = module ? reinterpret_cast<decltype(&XMemCompatOpenLeasedPhysicalView)>(
+        GetProcAddress(module, "XMemCompatOpenLeasedPhysicalView")) : nullptr;
+    if (!open) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+
+    struct SourceRun {
+        ScarlettZeroCopyBufferBinding binding;
+        SIZE_T bytes = 0u;
+    };
+    std::vector<SourceRun> sources;
+    for (SIZE_T copied = 0u; copied < copy.bytes;) {
+        void* view = nullptr;
+        SIZE_T offset = 0u, bytes = 0u;
+        hr = open(sourceLease.get(), 0u, copied, &view, &offset, &bytes);
+        if (FAILED(hr)) return hr;
+        ComPtr<InPlaceBackingLease> backing;
+        backing.Attach(new (std::nothrow) InPlaceBackingLease(view));
+        if (!backing) {
+            UnmapViewOfFile(view);
+            return E_OUTOFMEMORY;
+        }
+        auto& run = sources.emplace_back();
+        desc.Width = bytes;
+        hr = TryOpenScarlettInPlaceBuffer(*device.Get(), static_cast<const std::byte*>(view) + offset, desc,
+            &run.binding, nullptr, false, {}, L"Scarlett CopyMemory source", false, SIZE_MAX, std::move(backing));
+        if (FAILED(hr)) return hr;
+        run.bytes = bytes;
+        copied += bytes;
+    }
+
+    if (needsEarlierPublication) {
+        // A deferred scalar can land only once its native prefix retires.
+        // Preserve this order even when the source is accessed through an alias.
+        if (list.standardView || list.externalNativeUsedInRecording) return DXGI_ERROR_UNSUPPORTED;
+        auto* const side = cmdlist_core_detail::GetOrCreateSideState(&list);
+        if (!side) return E_OUTOFMEMORY;
+        hr = cmdlist_core_detail::SealValuePrefix(&list, *side);
+        if (FAILED(hr)) return hr;
+    }
+
+    // Validate and retain all operands before recording any part of the
+    // transfer. Only the imported private views are pinned by the driver.
+    list.recordedJoinedLayouts.reserve(list.recordedJoinedLayouts.size() + 1u);
+    list.recordedUnregisteredCopies.reserve(list.recordedUnregisteredCopies.size() + 1u);
+    if (list.transferResources.max_size() - list.transferResources.size() <= sources.size()) return E_OUTOFMEMORY;
+    list.transferResources.reserve(list.transferResources.size() + sources.size() + 1u);
+    copy_detail::PrepareTransfers(&list);
+    if (FAILED(list.recordingStatus)) return list.recordingStatus;
+    auto* const dst = destination.Resource();
+    list.transferResources.emplace_back(dst);
+    for (const auto& run : sources) list.transferResources.emplace_back(run.binding.Resource());
+    auto* const desktop = list.desktop.Get();
+    using cmdlist_core_detail::CommonCopyBarrierContext;
+    CommonCopyBarrierContext destinationBarriers{};
+    destinationBarriers.AddKnownTransition(dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    CommonCopyBarrierContext::PreSync(desktop, dst, false, &destinationBarriers);
+    UINT64 dstOffset = destination.ByteOffsetInResource();
+    for (const auto& run : sources) {
+        auto* const src = run.binding.Resource();
+        CommonCopyBarrierContext sourceBarriers{};
+        sourceBarriers.AddKnownTransition(src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        CommonCopyBarrierContext::PreSync(desktop, src, true, &sourceBarriers);
+        desktop->CopyBufferRegion(dst, dstOffset, src, run.binding.ByteOffsetInResource(), run.bytes);
+        sourceBarriers.Restore(desktop);
+        dstOffset += run.bytes;
+    }
+    destinationBarriers.Restore(desktop);
+    list.recordedJoinedLayouts.push_back(std::move(sourceLease));
+    list.recordedUnregisteredCopies.push_back(copy);
+    list.NotifyIndirectClampBarrierOrWrite(nullptr);
+    copy_detail::NoteBufGpuSrc();
+    return S_OK;
+} catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+  catch (const std::length_error&) { return E_OUTOFMEMORY; }
+
 } // namespace
+
+HRESULT ValidateUnregisteredCopyWindows(const ScarlettCommandList& list, const ScarlettUnregisteredCopy& copy,
+    UINT64& generation, std::vector<XMemCompatPhysicalAliasQuery>& windows,
+    std::vector<ReadbackPublicationRange>* physicalReads) noexcept
+{
+    if (!copy.sourceVa || !copy.destinationVa || !copy.bytes || copy.bytes > UINT64_MAX - copy.sourceVa ||
+        copy.bytes > UINT64_MAX - copy.destinationVa || !IsWritablePrivateCopyRange(copy.destinationVa, copy.bytes)) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    const auto& registry = list.recordingOwner ? list.recordingOwner->resourceRegistry : list.resourceRegistry;
+    const HRESULT hr = InspectUnregisteredCopyWindows(registry.get(), copy, generation, windows, physicalReads);
+    if (FAILED(hr)) return hr;
+    for (const auto& window : windows) {
+        if (list.translatedPageDirectory && list.translatedPageDirectory->HasRawArenaOverlap(
+                window.startTitleVa, window.totalBytes)) return DXGI_ERROR_UNSUPPORTED;
+    }
+    return S_OK;
+}
 
 std::shared_ptr<const PredicatedBufferCopyResult> ScarlettCommandList::MarkBufferCopyWrite(
     ID3D12Resource* native, UINT64 begin, UINT64 end, bool conditional) noexcept
@@ -1904,16 +2157,21 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyMemoryToMemoryX(
     }
     HRESULT hr = S_OK;
     CopyMemoryRejection rejection;
+    bool rejectedUnregisteredXmem = false;
     if (sizeInBytes != 0ull) {
         hr = TryRecordRegisteredCopyMemory(self, dstAddress, srcAddress, sizeInBytes, rejection);
         if (hr == S_FALSE) {
             // Only proven CPU-only spans can publish during recording.
             if (copy_detail::IsUmaBackedCopyRange(srcAddress, sizeInBytes)) {
-                rejection = {"CopyMemoryToMemoryX: source-xmem-range"};
-                hr = E_NOTIMPL;
+                hr = TryRecordUnregisteredXmemCopy(*self, {srcAddress, dstAddress, sizeInBytes});
+                if (FAILED(hr)) {
+                    rejection = {"CopyMemoryToMemoryX: source-xmem-range"};
+                    rejectedUnregisteredXmem = true;
+                }
             } else if (copy_detail::IsUmaBackedCopyRange(dstAddress, sizeInBytes)) {
                 rejection = {"CopyMemoryToMemoryX: destination-xmem-range"};
                 hr = E_NOTIMPL;
+                rejectedUnregisteredXmem = true;
             } else {
                 hr = copy_detail::MirrorUmaCpuToCpu(dstAddress, 0ull, srcAddress, 0ull, sizeInBytes);
                 if (SUCCEEDED(hr)) {
@@ -1939,6 +2197,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyMemoryToMemoryX(
                     static_cast<unsigned long long>(rejection.gpuBegin),
                     static_cast<unsigned long long>(rejection.gpuEnd));
             }
+        }
+        if (rejectedUnregisteredXmem) {
+            DescribeUnregisteredXmemCopy(self->resourceRegistry.get(), srcAddress, dstAddress, sizeInBytes,
+                details, sizeof(details));
         }
         self->RecordFailure(operation, 0x1F0, _ReturnAddress(), hr, dstAddress, srcAddress, sizeInBytes, details);
     }

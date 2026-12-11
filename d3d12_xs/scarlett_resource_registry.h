@@ -379,6 +379,7 @@ public:
             UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
             std::vector<ResolvedEntry>& outAliases, BufferSelfOverlapFilter* selfFilter = nullptr) const noexcept;
         bool TryPeekBufferRegistration(UINT64 token, SpanMetadata& out) const noexcept;
+        bool HasResourceOverlap(UINT64 begin, UINT64 end) const noexcept;
         // Includes deferred buffer registrations. The search is clipped to
         // logical bytes so allocation padding cannot connect two families.
         HRESULT CollectOverlappingBufferWindows(UINT64 rangeStart, UINT64 rangeBytes,
@@ -714,6 +715,8 @@ private:
     void NoteExactBaseTextureInsertedLocked(UINT64 baseAddress) noexcept;
     void NoteExactBaseTextureRemovedLocked(UINT64 baseAddress) noexcept;
     void RecomputeExactBaseTextureBoundsLocked() noexcept;
+    bool HasForeignTextureInRangeLocked(UINT64 ownerBaseVa, UINT64 ownerAliasVa,
+        UINT64 rangeStart, UINT64 rangeEnd) const noexcept;
 
     template<typename MapT, typename KeyT>
     static void EraseIfEmptyLocked(MapT& map, const KeyT& key) noexcept

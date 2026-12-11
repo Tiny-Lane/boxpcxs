@@ -808,13 +808,19 @@ bool HeldQueueHub::TryEnqueueExecBatch(
     HRESULT hr = S_OK;
     try {
         for (UINT start = 0; start < count;) {
-            UINT end = start + 1;
+            const auto* first = static_cast<const ScarlettCommandList*>(lists[start]);
+            bool hasDeferredScalarWrites = first && IsScarlettCommandListVTable(
+                *static_cast<const void* const*>(lists[start])) && !first->deferredCompletionWrites.empty();
+            UINT end = start + 1u;
             while (end < count) {
                 const void* vtable = lists[end] ? *static_cast<const void* const*>(lists[end]) : nullptr;
-                if (!IsScarlettCommandListVTable(vtable) ||
-                    !RecordedCmdListValueWaits(static_cast<const ScarlettCommandList*>(lists[end])).empty() ||
-                    static_cast<const ScarlettCommandList*>(lists[end])->recordingOwner ||
-                    !static_cast<const ScarlettCommandList*>(lists[end])->recordingPrefixes.empty()) break;
+                if (!IsScarlettCommandListVTable(vtable)) break;
+                const auto* next = static_cast<const ScarlettCommandList*>(lists[end]);
+                if (!RecordedCmdListValueWaits(next).empty() || next->recordingOwner ||
+                    !next->recordingPrefixes.empty() ||
+                    (hasDeferredScalarWrites &&
+                     queue_state_detail::NeedsScalarPublicationCut({lists + start, end - start}, *next))) break;
+                hasDeferredScalarWrites |= !next->deferredCompletionWrites.empty();
                 ++end;
             }
             auto& op = prepared.emplace_back();
@@ -2226,7 +2232,7 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                                 next.frameToken != op.frameToken) {
                                 break;
                             }
-                            if (next.hasValueWaits) {
+                            if (next.hasValueWaits || !op.CanCoalescePublicationsWith(next)) {
                                 break;
                             }
                             bool duplicateList = false;
@@ -2733,14 +2739,20 @@ QueueWritebackTimeline& QueueWritebackTimeline::Instance()
 HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
     QueueWritebackTimeline& timeline,
     ID3D12Device* device,
+    ID3D12Fence* nativeQueueFence,
     const Point& point,
     std::span<const pc_compat::PlacedBufferReadback> readbacks,
-    bool consumesArenaUploads)
+    bool consumesArenaUploads,
+    std::span<const pc_compat::ReadbackPublicationRange> nativeCopyInputs,
+    std::span<const pc_compat::ReadbackPublicationRange> nativeCopyOutputs,
+    std::span<const pc_compat::DeferredCompletionWrite> scalarWrites)
 {
-    if (!device || (!readbacks.empty() && !point.fence)) return E_INVALIDARG;
+    const bool publishesCpu = !readbacks.empty() || !scalarWrites.empty();
+    if (!device || (publishesCpu && !point.fence)) return E_INVALIDARG;
     PendingReadbacks next{};
-    next.point = point;
+    if (publishesCpu) next.point = point;
     next.device = device;
+    next.nativeFence = nativeQueueFence;
     HRESULT hr = S_OK;
     for (const auto& rb : readbacks) {
         const size_t beforeCount = next.ranges.size();
@@ -2750,7 +2762,16 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
             next.sourcedRanges.push_back(DeferredUmaSyncRange{next.ranges[ri], srcNative});
         }
     }
-    if (!readbacks.empty() && next.ranges.empty()) return E_INVALIDARG;
+    for (const auto& write : scalarWrites) {
+        const UINT64 bytes = write.isDword ? sizeof(UINT32) : sizeof(UINT64);
+        if (!write.address || bytes > UINT64_MAX - write.address) return E_INVALIDARG;
+        const pc_compat::ReadbackPublicationRange range{write.address, write.address + bytes};
+        next.ranges.push_back(range);
+        next.sourcedRanges.push_back(DeferredUmaSyncRange{range, nullptr});
+    }
+    if (!nativeCopyInputs.empty()) next.nativeReads.assign(nativeCopyInputs.begin(), nativeCopyInputs.end());
+    if (!nativeCopyOutputs.empty()) next.nativeOutputs.assign(nativeCopyOutputs.begin(), nativeCopyOutputs.end());
+    if (publishesCpu && next.sourcedRanges.empty()) return E_INVALIDARG;
     std::sort(next.ranges.begin(), next.ranges.end(), [](const auto& a, const auto& b) {
         return a.begin < b.begin;
     });
@@ -2783,23 +2804,45 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
     lock = std::unique_lock<std::mutex>(timeline.readbackOrderMutex_);
     auto& pending = timeline.pendingReadbacks_;
     const UINT64 deadline = GetTickCount64() + 12000u;
-    for (;;) {
-        std::erase_if(pending, [](const auto& item) {
-            return SUCCEEDED(item.error) && pc_compat::CheckFenceProgress(
-                item.point.fence.Get(), item.point.value, item.device.Get(), item.point.status.get()) == S_OK;
+    const auto intersects = [](auto first, auto second) noexcept {
+        return std::any_of(first.begin(), first.end(), [&](const auto& range) {
+            return std::any_of(second.begin(), second.end(),
+                [&](const auto& prior) { return range.Overlaps(prior); });
         });
+    };
+    for (;;) {
+        nativeWaits.clear();
+        std::erase_if(pending, [](const auto& item) { return item.Completed(); });
         timeline.pendingReadbackCount_.store(pending.size(), std::memory_order_release);
         // Arena upload currently covers any dirty page. Other
         // readbacks need only wait for overlapping physical ranges.
         Point waitPoint;
         for (const auto& item : pending) {
             if (item.device.Get() != next.device.Get()) continue;
+            // An imported copy accesses the CPU-visible bytes on the GPU.
+            // Earlier CPU publications must land before that access starts,
+            // even when their native producer was on this same queue.
+            const bool overlapsCopy = intersects(nativeCopyInputs, std::span(item.ranges)) ||
+                intersects(nativeCopyOutputs, std::span(item.ranges));
+            const bool sameQueue = nativeQueueFence && item.nativeFence.Get() == nativeQueueFence;
+            const auto olderOutputs = std::span(item.nativeOutputs);
+            const auto olderReads = std::span(item.nativeReads);
+            const bool overlapsNative = (!olderOutputs.empty() &&
+                (consumesArenaUploads || intersects(std::span(next.ranges), olderOutputs))) ||
+                intersects(std::span(next.ranges), olderReads);
+            if (!sameQueue && (intersects(nativeCopyInputs, olderOutputs) ||
+                    intersects(nativeCopyOutputs, olderOutputs) || intersects(nativeCopyOutputs, olderReads))) {
+                if (FAILED(item.error)) {
+                    lock.unlock();
+                    return item.error;
+                }
+                if (!item.nativeFence || !item.nativeValue) return E_UNEXPECTED;
+                AddRequiredFenceWait(nativeWaits, item.nativeFence.Get(), item.nativeValue);
+            }
             // Same-queue overlapping readbacks execute and publish strictly in
             // FIFO order on that queue's single submission/retirement timeline;
             // only cross-queue overlaps or arena-upload consumers need a CPU wait.
-            if (!consumesArenaUploads &&
-                next.point.fence != nullptr &&
-                item.point.fence.Get() == next.point.fence.Get()) {
+            if (!consumesArenaUploads && !overlapsCopy && sameQueue) {
                 if (FAILED(item.error)) {
                     const HRESULT error = item.error;
                     lock.unlock();
@@ -2807,7 +2850,7 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
                 }
                 continue;
             }
-            bool overlaps = consumesArenaUploads;
+            bool overlaps = (consumesArenaUploads && item.point) || overlapsCopy;
             size_t a = 0, b = 0;
             while (!overlaps && a < item.ranges.size() && b < next.ranges.size()) {
                 const auto& old = item.ranges[a];
@@ -2816,21 +2859,21 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
                 else if (old.end <= now.begin) ++a;
                 else ++b;
             }
-            if (!overlaps) continue;
+            if (!overlaps && !overlapsNative) continue;
             if (FAILED(item.error)) {
                 const HRESULT error = item.error;
                 lock.unlock();
                 return error;
             }
-            hr = pc_compat::CheckFenceProgress(item.point.fence.Get(), item.point.value,
-                next.device.Get(), item.point.status.get());
+            Point wait = overlaps ? item.point : item.NativePoint();
+            hr = pc_compat::CheckFenceProgress(wait.fence.Get(), wait.value, next.device.Get(), wait.status.get());
             if (IsDeviceRemovedHResult(hr)) MarkDeviceRemovedObserved(hr);
             if (FAILED(hr)) {
                 lock.unlock();
                 return hr;
             }
             if (hr == S_FALSE) {
-                waitPoint = item.point;
+                waitPoint = std::move(wait);
                 break;
             }
         }
@@ -2853,12 +2896,27 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
     }
     // A read-only consumer holds the ordering lock through submission
     // but has no publication point of its own to insert in the ledger.
-    if (!readbacks.empty()) {
+    if (publishesCpu || !nativeCopyOutputs.empty()) {
         pending.push_back(std::move(next));
         timeline.pendingReadbackCount_.store(pending.size(), std::memory_order_release);
         owner = &timeline;
     }
     return S_OK;
+}
+
+bool QueueWritebackTimeline::PendingReadbacks::Completed() const noexcept
+{
+    if (FAILED(error)) return false;
+    if (point) return pc_compat::CheckFenceProgress(point.fence.Get(), point.value, device.Get(), point.status.get()) == S_OK;
+    return pc_compat::CheckFenceProgress(nativeFence.Get(), nativeValue, device.Get()) == S_OK;
+}
+
+void QueueWritebackTimeline::CollectCompletedReadbacks() noexcept
+{
+    if (!HasPendingReadbacks()) return;
+    std::lock_guard lock(readbackOrderMutex_);
+    std::erase_if(pendingReadbacks_, [](const auto& item) { return item.Completed(); });
+    pendingReadbackCount_.store(pendingReadbacks_.size(), std::memory_order_release);
 }
 
 HRESULT QueueWritebackTimeline::WaitForOverlappingReadbacks(
@@ -2871,10 +2929,7 @@ HRESULT QueueWritebackTimeline::WaitForOverlappingReadbacks(
     std::unique_lock<std::mutex> lock(readbackOrderMutex_);
     const UINT64 deadline = GetTickCount64() + 12000u;
     for (;;) {
-        std::erase_if(pendingReadbacks_, [](const auto& item) {
-            return SUCCEEDED(item.error) && pc_compat::CheckFenceProgress(
-                item.point.fence.Get(), item.point.value, item.device.Get(), item.point.status.get()) == S_OK;
-        });
+        std::erase_if(pendingReadbacks_, [](const auto& item) { return item.Completed(); });
         pendingReadbackCount_.store(pendingReadbacks_.size(), std::memory_order_release);
         Point waitPoint;
         for (const auto& item : pendingReadbacks_) {
@@ -2910,14 +2965,17 @@ HRESULT QueueWritebackTimeline::WaitForOverlappingReadbacks(
                     break;
                 }
             }
-            if (!overlaps) {
-                continue;
-            }
+            const bool overlapsNative = !overlaps && !item.nativeOutputs.empty() &&
+                std::any_of(consumerRanges.begin(), consumerRanges.end(), [&](const auto& now) {
+                    return std::any_of(item.nativeOutputs.begin(), item.nativeOutputs.end(),
+                        [&](const auto& old) { return now.range.Overlaps(old); });
+                });
+            if (!overlaps && !overlapsNative) continue;
             if (FAILED(item.error)) {
                 return item.error;
             }
-            const HRESULT hr = pc_compat::CheckFenceProgress(
-                item.point.fence.Get(), item.point.value, device, item.point.status.get());
+            Point wait = overlaps ? item.point : item.NativePoint();
+            const HRESULT hr = pc_compat::CheckFenceProgress(wait.fence.Get(), wait.value, device, wait.status.get());
             if (IsDeviceRemovedHResult(hr)) {
                 MarkDeviceRemovedObserved(hr);
             }
@@ -2925,7 +2983,7 @@ HRESULT QueueWritebackTimeline::WaitForOverlappingReadbacks(
                 return hr;
             }
             if (hr == S_FALSE) {
-                waitPoint = item.point;
+                waitPoint = std::move(wait);
                 break;
             }
         }
@@ -2949,10 +3007,16 @@ HRESULT QueueWritebackTimeline::WaitForOverlappingReadbacks(
     }
 }
 
-void QueueWritebackTimeline::ReadbackOrderGuard::Finish(bool attached, HRESULT status) noexcept
+void QueueWritebackTimeline::ReadbackOrderGuard::Finish(bool attached, HRESULT status,
+    ID3D12Fence* nativeFence, UINT64 nativeValue) noexcept
 {
     if (owner) {
-        if (!attached) {
+        if (attached) {
+            auto& pending = owner->pendingReadbacks_.back();
+            // Execute creates the completion fence lazily on the first batch.
+            pending.nativeFence = nativeFence;
+            pending.nativeValue = nativeValue;
+        } else {
             if (nativeExecuted) owner->pendingReadbacks_.back().error = FAILED(status) ? status : E_FAIL;
             else owner->pendingReadbacks_.pop_back();
             owner->pendingReadbackCount_.store(owner->pendingReadbacks_.size(), std::memory_order_release);

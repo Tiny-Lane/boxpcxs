@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -1454,304 +1455,108 @@ private:
     ScarlettInPlaceHeapOpenDiagnostics lastDiagnostics_{};
 };
 
-// Slot 0x238 (list, titleAddress, DWORD value, 0, 0) uses a CPU-visible
-// title-owned Win32 page. The Win32 page remains caller-owned.
-// D3D12 maps its backing memory through a separate GPU virtual address.
-class ScarlettGpuSharedMemory {
+// Marker values use monotonically allocated upload slots. Completed lists can
+// replay, so a slot is never changed while any recording still retains its page.
+class ScarlettFrameValueWriter {
 public:
     static constexpr SIZE_T kPageBytes = scarlett_inplace_detail::kInPlacePageBytes;
-    static constexpr SIZE_T kMaxNativeSharedHeapBytes = 4u * 1024u * 1024u;
 
-    ~ScarlettGpuSharedMemory() noexcept
+    ~ScarlettFrameValueWriter() noexcept
     {
-        // Closed recordings may still own a persistently mapped upload page.
-        // Final resource release also ends its CPU mapping.
-        pool_core::SafeReleaseComOnTeardown(write64Upload_);
-        static_cast<void>(inPlaceHeap_.ResetAndRelease());
-        if (accountedInPlaceBytes_ != 0ull && !pool_core::IsProcessShuttingDown()) {
-            if (auto budget = inPlaceBudgetWeak_.lock()) {
-                budget->RecordInPlaceHeapFree(accountedInPlaceBytes_);
-            }
-        }
-        accountedInPlaceBytes_ = 0ull;
-        inPlaceBudgetWeak_.reset();
+        pool_core::SafeReleaseComOnTeardown(writeUpload_);
     }
 
-    // Call once per allocation, with its exact Win32 base. Keep the allocation
-    // committed until every submission using it has retired and the last heap
-    // and resource references have been released. Serialize setup and teardown.
-    HRESULT Open(ID3D12Device* device, void* allocationBase)
+    // The command recording retains the native resource and its private-data
+    // heap lease. This single remembered page is a non-owning lookup hint.
+    ID3D12Resource* FindDestination(UINT64 page) const noexcept
     {
-        if (!device || !allocationBase) {
-            return E_INVALIDARG;
-        }
-        if (openFailed_) {
-            return openFailureHr_;
-        }
-        if (inPlaceHeap_.IsOpen()) {
-            return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
-        }
-        MEMORY_BASIC_INFORMATION region{};
-        if (!VirtualQuery(allocationBase, &region, sizeof(region)) ||
-            region.AllocationBase != allocationBase) {
-            return E_INVALIDARG;
-        }
-        if (region.Type != MEM_PRIVATE && region.Type != MEM_MAPPED) {
-            return E_INVALIDARG;
-        }
-        const bool isCommitted = region.State == MEM_COMMIT;
-        const bool isReservedBase = region.State == MEM_RESERVE;
-        if (!isCommitted && !isReservedBase) {
-            return E_INVALIDARG;
-        }
-        if (isCommitted && (region.BaseAddress != allocationBase ||
-                            !IsWritableProtection(region.Protect) ||
-                            region.RegionSize < sizeof(UINT64))) {
-            return E_INVALIDARG;
-        }
-
-        Microsoft::WRL::ComPtr<IUnknown> deviceIdentity;
-        HRESULT hr = device->QueryInterface(IID_PPV_ARGS(deviceIdentity.GetAddressOf()));
-        if (FAILED(hr)) {
-            return hr;
-        }
-
-        nativeDiagnostics_ = {};
-        nativeDiagnostics_.hr = DXGI_ERROR_UNSUPPORTED;
-        bool fallbackRecorded = false;
-        const bool canTryNative = isCommitted && region.RegionSize >= kPageBytes &&
-                                  region.RegionSize <= kMaxNativeSharedHeapBytes &&
-                                  (region.RegionSize % kPageBytes) == 0;
-        if (canTryNative) {
-            // Delegate native in-place heap opening to ScarlettInPlaceHeap with deferred
-            // telemetry so an unexpected heap size mismatch can unwind cleanly without
-            // recording a bogus Created/Destroyed pair or double-counting fallbacks.
-            ScarlettInPlaceHeapOpenOptions opts{};
-            opts.minHeapBytes = kPageBytes;
-            opts.maxHeapBytes = kMaxNativeSharedHeapBytes;
-            opts.allowUav = false;
-            opts.requireUav = false;
-            opts.requireWritableCpuPages = true;
-            opts.requireCpuReadbackSafe = false;
-            opts.allowSubrangeRounding = false;
-            opts.deferTelemetryCommit = true;
-            opts.debugName = L"ScarlettGpuSharedMemory";
-
-            const HRESULT openHr = inPlaceHeap_.OpenFromAddress(
-                device, allocationBase, region.RegionSize, opts);
-            nativeDiagnostics_ = inPlaceHeap_.LastDiagnostics();
-            if (SUCCEEDED(openHr) && inPlaceHeap_.IsOpen()) {
-                const D3D12_HEAP_DESC heapDesc = inPlaceHeap_.Heap()->GetDesc();
-                if (heapDesc.SizeInBytes == region.RegionSize) {
-                    inPlaceHeap_.CommitDeferredTelemetry();
-                    if (const auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
-                        const UINT64 bytes = static_cast<UINT64>(region.RegionSize);
-                        budget->RecordInPlaceHeapAlloc(bytes);
-                        inPlaceBudgetWeak_ = budget;
-                        accountedInPlaceBytes_ = bytes;
-                    }
-                    deviceIdentity_.Swap(deviceIdentity);
-                    cpuBase_ = reinterpret_cast<std::uintptr_t>(allocationBase);
-                    regionBytes_ = region.RegionSize;
-                    return S_OK;
-                }
-                const bool pageWc =
-                    scarlett_inplace_detail::IsPageWriteCombinedOrUncached(region.Protect);
-                scarlett_inplace_detail::PopulateHeapDescDiagnostics(
-                    heapDesc, pageWc, nativeDiagnostics_);
-                nativeDiagnostics_.hr = DXGI_ERROR_UNSUPPORTED;
-                nativeDiagnostics_.failureReason =
-                    ScarlettInPlaceHeapFailureReason::SizeOutOfRange;
-                static_cast<void>(inPlaceHeap_.ResetAndRelease());
-            } else {
-                // OpenFromAddress already recorded the fallback via FailOpen.
-                fallbackRecorded = true;
-                static_cast<void>(inPlaceHeap_.ResetAndRelease());
-            }
-        } else if (!isCommitted) {
-            nativeDiagnostics_.failureReason = ScarlettInPlaceHeapFailureReason::CpuSpanNotCommitted;
-        } else if ((region.RegionSize % kPageBytes) != 0u) {
-            nativeDiagnostics_.failureReason = ScarlettInPlaceHeapFailureReason::AlignmentRequired;
-        } else {
-            nativeDiagnostics_.failureReason = ScarlettInPlaceHeapFailureReason::SizeOutOfRange;
-        }
-
-        if (!fallbackRecorded) {
-            ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(
-                nativeDiagnostics_.failureReason, nativeDiagnostics_.hr);
-        }
-        const HRESULT failureHr = FAILED(nativeDiagnostics_.hr)
-            ? nativeDiagnostics_.hr : DXGI_ERROR_UNSUPPORTED;
-        openFailed_ = true;
-        openFailureHr_ = failureHr;
-        return failureHr;
+        return page == destinationPage_ ? destination_ : nullptr;
     }
 
-    // Record on the original open list in command order. The buffer enters
-    // and leaves this call in COMMON. The caller orders shared-page access
-    // across queues and uses the completion fence before CPU consumption or
-    // reuse of bytes touched by the GPU.
-    HRESULT RecordWrite(ID3D12GraphicsCommandList* list, std::uintptr_t titleAddress, UINT32 value) const
+    void RememberDestination(UINT64 page, ID3D12Resource* destination) noexcept
     {
-        UINT64 offset;
-        const HRESULT validation = ValidateWrite(list, titleAddress, sizeof(value), offset);
-        if (FAILED(validation)) {
-            return validation;
-        }
-
-        Transition(list, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        const HRESULT hr = scarlett_recording::WriteImmediate32(list, inPlaceHeap_.Resource(), offset, value);
-        Transition(list, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-        return hr;
+        destinationPage_ = page;
+        destination_ = destination;
     }
 
-    // Slot 0x250 writes one aligned QWORD. Store the upload in the current
-    // recording's resources before recording the copy. Include each upload
-    // in the queue's keepAlive for every submission that executes this list.
-    // Drop the recording's references on successful list Reset or destruction.
-    HRESULT RecordWrite64(ID3D12GraphicsCommandList* list, std::uintptr_t titleAddress, UINT64 value,
-                          std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& recordingUploads) const
+    void ResetDestination() noexcept
     {
-        UINT64 offset;
-        HRESULT hr = ValidateWrite(list, titleAddress, sizeof(value), offset);
-        if (FAILED(hr)) {
-            return hr;
-        }
+        RememberDestination(0ull, nullptr);
+    }
 
+    // Caller proves the marker address and retains the heap-backed buffer.
+    HRESULT Record(ID3D12Device& device, ID3D12GraphicsCommandList& list,
+                   ID3D12Resource& destination, UINT64 offset, UINT64 value, bool isDword,
+                   std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& recordingUploads) noexcept
+    {
         ID3D12Resource* source = nullptr;
-        UINT64 sourceOffset = 0;
-        hr = StageWrite64(value, recordingUploads, source, sourceOffset);
-        if (FAILED(hr)) {
-            return hr;
-        }
+        UINT64 sourceOffset = 0ull;
+        const HRESULT hr = Stage(device, value, recordingUploads, source, sourceOffset);
+        if (FAILED(hr)) return hr;
 
-        Transition(list, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyBufferRegion(inPlaceHeap_.Resource(), offset, source, sourceOffset, sizeof(value));
-        Transition(list, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {&destination, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        list.ResourceBarrier(1u, &barrier);
+        list.CopyBufferRegion(&destination, offset, source, sourceOffset, isDword ? sizeof(UINT32) : sizeof(UINT64));
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list.ResourceBarrier(1u, &barrier);
         return S_OK;
-    }
-
-    // Add both references to submission keepAlive alongside the allocator.
-    // The bridge must remain alive until the queue retains these references.
-    [[nodiscard]] std::array<IUnknown*, 2> SubmissionObjects() const noexcept
-    {
-        if (!inPlaceHeap_.IsOpen()) {
-            return {nullptr, nullptr};
-        }
-        return inPlaceHeap_.SubmissionObjects();
-    }
-
-    [[nodiscard]] bool IsOpenFailed() const noexcept { return openFailed_; }
-    [[nodiscard]] const ScarlettInPlaceHeapOpenDiagnostics& LastNativeDiagnostics() const noexcept
-    {
-        return nativeDiagnostics_;
     }
 
 private:
-    static bool IsWritableProtection(DWORD protect) noexcept
+    HRESULT Stage(ID3D12Device& device, UINT64 value,
+                  std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& recordingUploads,
+                  ID3D12Resource*& outSource, UINT64& outOffset) noexcept
     {
-        return scarlett_inplace_detail::IsPageWritable(protect);
-    }
-
-    HRESULT ValidateWrite(ID3D12GraphicsCommandList* list, std::uintptr_t address,
-                          UINT64 bytes, UINT64& offset) const
-    {
-        if (!list || !inPlaceHeap_.IsOpen() || address < cpuBase_) {
-            return E_INVALIDARG;
-        }
-        offset = address - cpuBase_;
-        if (offset % bytes != 0 || !scarlett_recording::detail::IsDirectOrCompute(list->GetType())) {
-            return E_INVALIDARG;
-        }
-        if (offset > regionBytes_ - bytes) {
-            return E_INVALIDARG;
-        }
-        Microsoft::WRL::ComPtr<IUnknown> listDevice;
-        const HRESULT ownerHr = list->GetDevice(IID_PPV_ARGS(listDevice.GetAddressOf()));
-        if (FAILED(ownerHr)) {
-            return ownerHr;
-        }
-        if (listDevice.Get() != deviceIdentity_.Get()) {
-            return E_INVALIDARG;
-        }
-        return S_OK;
-    }
-
-    void Transition(ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES before,
-                    D3D12_RESOURCE_STATES after) const
-    {
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = {inPlaceHeap_.Resource(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
-        list->ResourceBarrier(1, &barrier);
-    }
-
-    HRESULT StageWrite64(UINT64 value,
-                         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& recordingUploads,
-                         ID3D12Resource*& outSource, UINT64& outOffset) const
-    {
-        std::lock_guard<std::mutex> lock(write64UploadMutex_);
-        // Retain a different upload page after reaching the end. Even a
-        // completed recording can replay its old source bytes.
-        if (!write64Upload_ || write64UploadOffset_ == kPageBytes) {
-            const HRESULT hr = CreateWrite64Upload();
+        if (!writeUpload_ || writeUploadOffset_ == kPageBytes) {
+            const HRESULT hr = CreateUpload(device);
             if (FAILED(hr)) return hr;
         }
         try {
-            if (recordingUploads.empty() || recordingUploads.back().Get() != write64Upload_.Get()) {
-                recordingUploads.push_back(write64Upload_);
+            if (recordingUploads.empty() || recordingUploads.back().Get() != writeUpload_.Get()) {
+                recordingUploads.push_back(writeUpload_);
             }
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
+        } catch (const std::length_error&) {
+            return E_OUTOFMEMORY;
         }
-        outSource = write64Upload_.Get();
-        outOffset = write64UploadOffset_;
-        std::memcpy(mappedWrite64Upload_ + outOffset, &value, sizeof(value));
-        write64UploadOffset_ += sizeof(value);
+        outSource = writeUpload_.Get();
+        outOffset = writeUploadOffset_;
+        std::memcpy(mappedWriteUpload_ + outOffset, &value, sizeof(value));
+        writeUploadOffset_ += sizeof(value);
         return S_OK;
     }
 
-    HRESULT CreateWrite64Upload() const noexcept
+    HRESULT CreateUpload(ID3D12Device& device) noexcept
     {
-        Microsoft::WRL::ComPtr<ID3D12Device> device;
-        HRESULT hr = deviceIdentity_.As(&device);
-        if (FAILED(hr) || !device) {
-            return FAILED(hr) ? hr : E_FAIL;
-        }
         const D3D12_HEAP_PROPERTIES heap{
             D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         const D3D12_RESOURCE_DESC desc{
             D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kPageBytes, 1u, 1u, 1u,
             DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
         Microsoft::WRL::ComPtr<ID3D12Resource> upload;
-        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
+        HRESULT hr = device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
         if (FAILED(hr) || !upload) return FAILED(hr) ? hr : E_FAIL;
         void* mapped = nullptr;
         const D3D12_RANGE noRead{0, 0};
         hr = upload->Map(0, &noRead, &mapped);
         if (FAILED(hr) || !mapped) return FAILED(hr) ? hr : E_FAIL;
-        pool_core::AttachPhysicalAccountTag(
-            upload.Get(), kPageBytes, pool_core::PoolBudgetKind::Staging);
-        write64Upload_.Swap(upload);
-        mappedWrite64Upload_ = static_cast<std::byte*>(mapped);
-        write64UploadOffset_ = 0;
+        pool_core::AttachPhysicalAccountTag(upload.Get(), kPageBytes, pool_core::PoolBudgetKind::Staging);
+        writeUpload_.Swap(upload);
+        mappedWriteUpload_ = static_cast<std::byte*>(mapped);
+        writeUploadOffset_ = 0ull;
         return S_OK;
     }
 
-    Microsoft::WRL::ComPtr<IUnknown> deviceIdentity_;
-    ScarlettInPlaceHeap inPlaceHeap_;
-    std::weak_ptr<PhysicalMemoryAccount> inPlaceBudgetWeak_;
-    UINT64 accountedInPlaceBytes_ = 0ull;
-    mutable std::mutex write64UploadMutex_;
-    mutable Microsoft::WRL::ComPtr<ID3D12Resource> write64Upload_;
-    mutable std::byte* mappedWrite64Upload_ = nullptr;
-    mutable UINT64 write64UploadOffset_ = 0;
-    std::uintptr_t cpuBase_ = 0;
-    SIZE_T regionBytes_ = 0;
-    bool openFailed_ = false;
-    HRESULT openFailureHr_ = DXGI_ERROR_UNSUPPORTED;
-    ScarlettInPlaceHeapOpenDiagnostics nativeDiagnostics_{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> writeUpload_;
+    std::byte* mappedWriteUpload_ = nullptr;
+    UINT64 writeUploadOffset_ = 0ull;
+    UINT64 destinationPage_ = 0ull;
+    ID3D12Resource* destination_ = nullptr;
 };
 
 }  // namespace pc_compat

@@ -573,7 +573,9 @@ inline HRESULT TryOpenScarlettInPlaceBuffer(
     bool requireCpuReadbackSafe = false,
     std::shared_ptr<PhysicalMemoryAccount> budget = nullptr,
     const wchar_t* debugName = nullptr,
-    bool staticGraphicsView = false) noexcept
+    bool staticGraphicsView = false,
+    SIZE_T maxHeapBytes = ScarlettInPlaceHeapOpenOptions{}.maxHeapBytes,
+    Microsoft::WRL::ComPtr<InPlaceBackingLease> backingLease = {}) noexcept
 {
     if (!out) {
         return E_POINTER;
@@ -608,10 +610,10 @@ inline HRESULT TryOpenScarlettInPlaceBuffer(
     opts.allowUav = wantsUav;
     opts.requireUav = wantsUav;
     opts.requireCpuReadbackSafe = requireCpuReadbackSafe;
+    opts.maxHeapBytes = maxHeapBytes;
     opts.deferTelemetryCommit = true;
     opts.debugName = debugName;
 
-    Microsoft::WRL::ComPtr<InPlaceBackingLease> backingLease;
     if (staticGraphicsView) {
         // Do not enable GPU-write paths until their synchronization and remap
         // contracts are validated. No writable/UAV or readback buffer import.

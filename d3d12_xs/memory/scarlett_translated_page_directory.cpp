@@ -1768,6 +1768,46 @@ bool ScarlettTranslatedPageDirectory::UnregisterTitleBufferBinding(
     return true;
 }
 
+static bool HasHeldArenaOverlap(const auto& pages, uint64_t begin, uint64_t end) noexcept
+{
+    if (begin >= end || pages.empty()) return false;
+    constexpr auto shift = ScarlettTranslatedPageDirectory::kPageShift;
+    const uint64_t first = begin >> shift;
+    const uint64_t last = (end - 1ull) >> shift;
+    if (last - first >= pages.size()) {
+        return std::any_of(pages.begin(), pages.end(), [&](const auto& item) noexcept {
+            return item.first >= first && item.first <= last;
+        });
+    }
+    for (uint64_t page = first; page <= last; ++page) {
+        if (pages.contains(page)) return true;
+    }
+    return false;
+}
+
+bool ScarlettTranslatedPageDirectory::HasRawArenaOverlap(uint64_t address, uint64_t bytes) const noexcept
+{
+    if (!impl_ || !bytes) return false;
+    if (bytes > UINT64_MAX - address) return true;
+    std::lock_guard lock(impl_->mutex);
+    return HasHeldArenaOverlap(impl_->heldArenaPages, address, address + bytes);
+}
+
+HRESULT ScarlettTranslatedPageDirectory::TryLockRawArenaCopyRanges(
+    std::span<const ReadbackPublicationRange> windows, std::unique_lock<std::mutex>& guard) const noexcept
+{
+    if (!impl_ || windows.empty()) return S_OK;
+    std::unique_lock lock(impl_->mutex, std::try_to_lock);
+    if (!lock || impl_->pendingArenaAllocations) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    for (const auto& window : windows) {
+        if (HasHeldArenaOverlap(impl_->heldArenaPages, window.begin, window.end)) {
+            return E_NOTIMPL;
+        }
+    }
+    guard = std::move(lock);
+    return S_OK;
+}
+
 bool ScarlettTranslatedPageDirectory::IsWritableTitleBufferRange(
     uint64_t titleAddress, uint64_t byteLength, ID3D12Resource* nativeBuffer,
     uint64_t nativeOffset) const noexcept

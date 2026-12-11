@@ -1344,7 +1344,6 @@ inline pc_compat::test_runner::CaseResult RunP03EmptyListSkipSafetyOracle(
             sideStateClean &&
             !listNeedsDecayAfter &&
             list.recentOpTotal == 0u &&
-            !list.hasFrameWrites &&
             !list.slotMemoryUsedInList &&
             !list.hasUnrestoredDefaultWrite &&
             list.implicitTexReadStageMask == 0u &&

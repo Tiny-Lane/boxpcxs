@@ -256,6 +256,13 @@ HRESULT WINAPI XMemCompatWithPhysicalLayoutLeases(
     const XMemCompatPhysicalLayoutLease* const* leases, UINT32 leaseCount,
     XMemCompatPhysicalLayoutOperation operation, void* context);
 
+/* Maps the next contiguous section run of a leased window into an independent
+ * OS view. The caller owns the view (UnmapViewOfFile), imports at view + offset,
+ * advances by outBytes, and still validates the title lease before enqueue. */
+HRESULT WINAPI XMemCompatOpenLeasedPhysicalView(
+    const XMemCompatPhysicalLayoutLease* lease, UINT32 windowIndex, SIZE_T windowOffset,
+    void** outView, SIZE_T* outOffset, SIZE_T* outBytes);
+
 typedef struct XMemCompatLeasedPhysicalWriteRun {
     SIZE_T offsetInRange;
     const void* src;

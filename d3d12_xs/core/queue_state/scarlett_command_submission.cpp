@@ -574,6 +574,10 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     };
     UINT nativeCalls = 0;
     auto enqueueNative = [&]() noexcept -> HRESULT {
+        if (admission.validateUnderLayouts) {
+            const HRESULT validated = admission.validateUnderLayouts(admission.context);
+            if (FAILED(validated)) return validated;
+        }
         const auto uses = std::span(Pending().back().objects).subspan(count);
         const HRESULT hr = AdmitWritableBufferUses(uses, admission.extraWritableBufferUses,
             admission.writableBufferOwnership, *fence_.Get(), nextFenceValue, writableBufferFence_, admission.migration,
@@ -657,10 +661,17 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         pendingKeepAliveObjects_ += addedKeepAlive;
         AddPendingDeferredWrites(addedDeferredWrites);
         nextFenceValue = lastAttemptedValue_ + 1ull;
-        const HRESULT enqueueHr = layoutHandles.empty() ? enqueueNative() :
-            mapped_identity::WithPhysicalLayoutLeases(layoutHandles, [](void* context) noexcept -> HRESULT {
-                return (*static_cast<decltype(enqueueNative)*>(context))();
-            }, &enqueueNative);
+        auto enqueueUnderLayouts = [&]() noexcept {
+            return layoutHandles.empty() ? enqueueNative() :
+                mapped_identity::WithPhysicalLayoutLeases(layoutHandles, [](void* context) noexcept -> HRESULT {
+                    return (*static_cast<decltype(enqueueNative)*>(context))();
+                }, &enqueueNative);
+        };
+        const HRESULT enqueueHr = admission.withBindings
+            ? admission.withBindings(admission.context, [](void* context) noexcept {
+                return (*static_cast<decltype(enqueueUnderLayouts)*>(context))();
+            }, &enqueueUnderLayouts)
+            : enqueueUnderLayouts();
         if (FAILED(enqueueHr)) {
             // The admission gate has not issued any native work. Put the
             // prepared batch back in local ownership before releasing mutex_.

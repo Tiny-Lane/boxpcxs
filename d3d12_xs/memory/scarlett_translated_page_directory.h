@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -378,6 +379,11 @@ public:
     // resource, not an arena alias or an overlapping registered buffer.
     [[nodiscard]] bool IsWritableTitleBufferRange(uint64_t titleAddress, uint64_t byteLength,
         ID3D12Resource* nativeBuffer, uint64_t nativeOffset) const noexcept;
+    [[nodiscard]] bool HasRawArenaOverlap(uint64_t titleAddress, uint64_t byteLength) const noexcept;
+    // Hold the current raw-arena view stable through actual native enqueue.
+    // Submission retries contention without keeping its native queue lock.
+    HRESULT TryLockRawArenaCopyRanges(std::span<const ReadbackPublicationRange> windows,
+        std::unique_lock<std::mutex>& guard) const noexcept;
 
     // Prepared under the queue submission serializer. Its buffers finish in
     // COMMON, allowing it to share a native submission with the first consumer.

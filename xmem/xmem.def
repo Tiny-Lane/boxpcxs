@@ -49,3 +49,4 @@ EXPORTS
     g_xmemPageAuditRing @48 DATA
     BoxPcXsInitializeXMemTitleV1 @49 PRIVATE
     BoxPcXsWriteTitleCodeV1 @50 PRIVATE
+    XMemCompatOpenLeasedPhysicalView @51
