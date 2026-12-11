@@ -7985,7 +7985,7 @@ bool RunMixedUmaTextureAliasOracle(ID3D12Device& device, const char* xmemPath)
     return true;
 }
 
-bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device)
+bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = false, const char* xmemPath = nullptr)
 {
     using Bridge = ScarlettDescriptorBridge;
     auto registry = ScarlettResourceAddressRegistry::Create();
@@ -8002,11 +8002,27 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device)
     const auto packed = test_fixtures::Texture2DDesc(128u, 128u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 1u);
     ScarlettTextureLayout layout{};
     CHECK(ComputeScarlettTextureLayout(packed, layout) == S_OK);
+    PhysicalFixture physical;
     test_fixtures::ScopedVirtualAlloc a, b;
-    CHECK(a.Allocate(layout.totalSizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) &&
-          b.Allocate(layout.totalSizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    std::memset(a.Get(), 0x27, layout.totalSizeBytes);
-    std::memset(b.Get(), 0x27, layout.totalSizeBytes);
+    void* aBytes = nullptr;
+    void* bBytes = nullptr;
+    if (remap) {
+        constexpr std::array<size_t, 2u> aPages{0u, 1u}, bPages{2u, 3u}, replacement{4u, 5u};
+        CHECK(layout.totalSizeBytes <= 2u * kPage && physical.Load(xmemPath) && physical.AllocatePages(7u) &&
+              physical.OpenWindow(kLeft, aPages) && physical.OpenWindow(kBridge, bPages) &&
+              physical.OpenWindow(kRight, replacement));
+        aBytes = physical.Data(kLeft);
+        bBytes = physical.Data(kBridge);
+        std::memset(physical.Data(kRight), 0x63, 2u * kPage);
+    } else {
+        CHECK(a.Allocate(layout.totalSizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) &&
+              b.Allocate(layout.totalSizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        aBytes = a.Get();
+        bBytes = b.Get();
+    }
+    const UINT64 aVa = reinterpret_cast<UINT64>(aBytes), bVa = reinterpret_cast<UINT64>(bBytes);
+    std::memset(aBytes, 0x27, layout.totalSizeBytes);
+    std::memset(bBytes, 0x27, layout.totalSizeBytes);
 
     Bridge bridge(&device, registry);
     bridge.SetCpuCopyMirrorEnabled(true);
@@ -8082,7 +8098,7 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device)
         return SUCCEEDED(bridge.StagePendingRawWrite(tableTitle + UINT64{slot} * increment, false,
             &packed, static_cast<uint8_t>(sizeof(packed)), bytes.data(), static_cast<uint8_t>(bytes.size())));
     };
-    CHECK(writeView(0u, a.Address()) && writeView(1u, b.Address()));
+    CHECK(writeView(0u, aVa) && writeView(1u, bVa));
     const auto resolve = [&](ComPtr<Bridge::DynamicTableLease>& lease) {
         D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
         return SUCCEEDED(bridge.ResolveGpuTableForTranslated(tableTitle, 2u, gpu, nullptr, nullptr, nullptr, &lease, true)) && lease;
@@ -8094,21 +8110,82 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device)
     ID3D12Resource* const oldResource = oldSummary->textureEntries[0].resource;
     CHECK(oldResource && oldSummary->textureEntries[1].resource == oldResource);
 
-    // B changes after its SRV was published. Only production maintenance and
-    // descriptor resolution may observe that write, not a manual lookup of B.
-    std::memset(b.Get(), 0x63, layout.totalSizeBytes);
-    srv_backing::XcrdapiDirtyRangeTracker::Instance().RecordCpuWriteRange(b.Address(), layout.totalSizeBytes);
+    ComPtr<ID3D12Fence> readGate, readDone;
+    ComPtr<ID3D12Resource> oldPixels;
+    bool readPending = false;
+    const auto completeRead = [&]() noexcept {
+        return SUCCEEDED(readGate->Signal(1ull)) &&
+            SUCCEEDED(test_fixtures::WaitForNativeFence(
+                readDone.Get(), 1ull, 10000u, queue.FenceEvent(), &device));
+    };
+    const auto drainPendingRead = test_fixtures::MakeScopeExit([&]() noexcept {
+        if (readPending) (void)completeRead();
+    });
+    if (remap) {
+        auto copyDesc = oldResource->GetDesc();
+        copyDesc.Alignment = 0ull;
+        const auto heapProps = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        CHECK(SUCCEEDED(device.CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE,
+            &copyDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(oldPixels.GetAddressOf()))));
+        CHECK(SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(readGate.GetAddressOf()))) &&
+              SUCCEEDED(device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(readDone.GetAddressOf()))) &&
+              SUCCEEDED(queue.BeginRecording()));
+        auto source = test_fixtures::TransitionBarrier(
+            oldResource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        queue.List()->ResourceBarrier(1u, &source);
+        queue.List()->CopyResource(oldPixels.Get(), oldResource);
+        std::swap(source.Transition.StateBefore, source.Transition.StateAfter);
+        const D3D12_RESOURCE_BARRIER restore[]{source, test_fixtures::TransitionBarrier(
+            oldPixels.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)};
+        queue.List()->ResourceBarrier(static_cast<UINT>(std::size(restore)), restore);
+        CHECK(SUCCEEDED(queue.CloseIfOpen()) && SUCCEEDED(uploader->SyncPendingImmediateUploadsOnQueue(queue.Queue())) &&
+              SUCCEEDED(queue.Queue()->Wait(readGate.Get(), 1ull)));
+        ID3D12CommandList* const list = queue.List();
+        queue.Queue()->ExecuteCommandLists(1u, &list);
+        readPending = true;
+        CHECK(SUCCEEDED(queue.Queue()->Signal(readDone.Get(), 1ull)));
+    }
+
+    // Only production maintenance and descriptor resolution observe the
+    // change, while the recorded descriptor lease retains the old pixels.
+    auto& maintenance = srv_backing::StreamingRecheckResolverRegistry::Instance();
+    auto& dirty = srv_backing::XcrdapiDirtyRangeTracker::Instance();
     srv_backing::StreamingRecheckTelemetry telemetry{};
     std::vector<UINT64> rebind;
-    srv_backing::StreamingRecheckResolverRegistry::Instance().RunForOwner(resolver.get(), 1u, 0ull,
-        ::GetTickCount64(), rebind, telemetry);
-    CHECK(rebind.size() == 1u && rebind.front() == b.Address());
+    UINT64 generation = 0ull;
+    if (remap) {
+        const auto before = mapped_identity::QueryDirectPhysicalSpan(bVa, layout.totalSizeBytes);
+        const auto aSpan = mapped_identity::QueryDirectPhysicalSpan(aVa, layout.totalSizeBytes);
+        CHECK(aSpan.Valid() && before.Valid() && !aSpan.SamePhysicalBytes(before));
+        // A global generation bump outside the sampled source retains both bindings.
+        CHECK(physical.RemapPage(kRight, 0u, 6u) &&
+              mapped_identity::TryGetStableMappingGeneration(generation) && generation != before.mappingGeneration);
+        maintenance.RunForOwner(resolver.get(), 1u, generation, ::GetTickCount64(), rebind, telemetry);
+        CHECK(rebind.empty() && telemetry.checks == 0u);
+        const UINT64 writeEpoch = dirty.CurrentEpoch();
+        CHECK(physical.RemapPage(kBridge, 0u, 4u) && physical.RemapPage(kBridge, 1u, 5u));
+        const auto after = mapped_identity::QueryDirectPhysicalSpan(bVa, layout.totalSizeBytes);
+        CHECK(after.Valid() && !after.SamePhysicalBytes(before) &&
+              after.mappingGeneration != generation && dirty.CurrentEpoch() == writeEpoch);
+        generation = after.mappingGeneration;
+    } else {
+        std::memset(bBytes, 0x63, layout.totalSizeBytes);
+        dirty.RecordCpuWriteRange(bVa, layout.totalSizeBytes);
+    }
+    maintenance.RunForOwner(resolver.get(), 2u, generation, ::GetTickCount64(), rebind, telemetry);
+    CHECK(rebind.size() == 1u && rebind.front() == bVa);
     bridge.NotifyTitleVaResourceCreated(rebind.front(), 0ull);
     CHECK(resolve(newLease) && newLease.Get() != oldLease.Get());
     const auto newSummary = newLease->ResourceAccessSummary();
     CHECK(newSummary && newSummary->textureEntries.size() == 2u);
     ID3D12Resource* const updated = newSummary->textureEntries[1].resource;
     CHECK(newSummary->textureEntries[0].resource == oldResource && updated && updated != oldResource);
+    if (remap) {
+        CHECK(readDone->GetCompletedValue() == 0ull && completeRead());
+        readPending = false;
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(
+            queue, oldPixels.Get(), 0u, 0x27272727u, "GPU read queued before same-VA remap"));
+    }
     CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, oldResource, 0u, 0x27272727u, "old table lease and unchanged A pixels"));
     CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, updated, 0u, 0x63636363u, "new descriptor points to B pixels"));
     return true;
@@ -9126,6 +9203,11 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeAlias("texture-post-upload-watch-remap", "A backed-off UMA watch observes a same-VA PFN remap",
         [](SuiteFixtureState& state) {
             return RunPostUploadWatchPfnRemapOracle(*state.device.Get(),
+                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str());
+        }));
+    cases.push_back(makeAlias("shared-texture-pfn-remap", "A shared texture rebinds only the remapped title VA",
+        [](SuiteFixtureState& state) {
+            return RunSharedTextureDescriptorRebindOracle(*state.device.Get(), true,
                 state.xmemPath.empty() ? nullptr : state.xmemPath.c_str());
         }));
     cases.push_back(makeAlias("mixed-uma-texture-alias", "A peer window with a different tail keeps its own UMA pixels",

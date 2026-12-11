@@ -7,6 +7,7 @@
 #include "uma_upload/uma_upload_uploader.h"
 #include "uma_upload/uma_upload_recorder.h"
 #include "memory/scarlett_physical_budget.h"
+#include "memory/scarlett_mapped_identity.h"
 #include "srv_backing/dead_va_sweep_cursor.h"
 #include "srv_backing/kept_trim_policy.h"
 #include "srv_backing/srv_backing_formats.h"
@@ -370,6 +371,9 @@ private:
         std::list<UmaTextureKey>::iterator lruIt;
         // Non-downgradable while live; still participates in dead-VA retirement when unmapped.
         bool nonDowngradable = false;
+        // Exact direct mapping sampled with the hosted content. Retained per
+        // binding because equal payloads can come from different XMem pages.
+        mapped_identity::DirectPhysicalSpan sampledSourceMapping{};
     };
 
     struct RetiredResource {
@@ -489,6 +493,7 @@ private:
                                  bool isNewlyAllocated,
                                  bool isPinned,
                                  const UmaTextureMeta& meta,
+                                 const mapped_identity::DirectPhysicalSpan& sampledSourceMapping,
                                  Microsoft::WRL::ComPtr<ID3D12Resource>& outTex) noexcept;
     HRESULT GetOrCreatePlaceholderTexture(D3D12_RESOURCE_DIMENSION dim, DXGI_FORMAT fmt, UINT arraySlices,
                                           Microsoft::WRL::ComPtr<ID3D12Resource>& out,

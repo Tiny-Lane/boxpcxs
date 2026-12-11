@@ -408,6 +408,9 @@ void UmaStreamingRecheckRegistry::RegisterOrUpdate(const StreamingRecheckEntry& 
         if (entry.sharedWriteWatch && (!dst.sharedWriteWatch || dst.bindingToken != entry.bindingToken)) {
             dst.bindingToken = entry.bindingToken;
             dst.lastProbedXcrdapiEpoch = (std::min)(dst.lastProbedXcrdapiEpoch, entry.lastProbedXcrdapiEpoch);
+            // A transient native watch may describe a different source.
+            // Adopt only the mapping observed for this exact shared binding.
+            dst.lastProbedXmemGen = entry.lastProbedXmemGen;
             if (!dst.sharedWriteWatch) {
                 dst.sharedWriteWatch = true;
                 SwapEntriesLocked(it->second, --transientCount_);
