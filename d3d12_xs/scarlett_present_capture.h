@@ -1001,13 +1001,16 @@ struct ScarlettPassProbeCapture final {
     static constexpr UINT kMaxTargetFrames = 16u;
     static constexpr UINT kExternalProbeSlots = 2u;
     static constexpr UINT kCloseProbeSlots = 10u;
+    static constexpr UINT kGeneralCloseProbeSlots = kCloseProbeSlots - 1u;
+    static constexpr UINT kReservedHdrCloseSlot = kGeneralCloseProbeSlots;
+    static constexpr UINT kReservedHdrCloseSlots = 1u;
     static constexpr UINT kSmallComputeSlots = 2u;
     static constexpr UINT kVolumeComputeSlots = 2u;
     static constexpr UINT kFirstComputeSlot = kCloseProbeSlots + kExternalProbeSlots;
     static constexpr UINT kExposureProbeSlot = kFirstComputeSlot + kSmallComputeSlots + kVolumeComputeSlots;
     static constexpr UINT kExposureProbeSlots = 2u;
     static constexpr UINT kMaxProbesPerFrame = kExposureProbeSlot + kExposureProbeSlots;
-    enum class ProbeKind { Close, External, SmallCompute, VolumeCompute, Exposure };
+    enum class ProbeKind { Close, External, SmallCompute, VolumeCompute, Exposure, CloseHdr };
 
     using ShaderDigest = std::array<uint8_t, 32u>;
 
@@ -1133,6 +1136,7 @@ struct ScarlettPassProbeCapture final {
         // the existing scene's close or external-pair slots.
         struct Counters {
             std::atomic<UINT> close{0u};
+            std::atomic<UINT> closeHdr{0u};
             std::atomic<UINT> external{0u};
             std::atomic<UINT> smallCompute{0u};
             std::atomic<UINT> volumeCompute{0u};
@@ -1141,9 +1145,14 @@ struct ScarlettPassProbeCapture final {
         static std::array<Counters, kMaxTargetFrames> counters{};
         auto& counter = counters[slot];
         std::atomic<UINT>* used = &counter.close;
-        UINT first = 0u, limit = kCloseProbeSlots;
+        UINT first = 0u, limit = kGeneralCloseProbeSlots;
         switch (kind) {
         case ProbeKind::Close: break;
+        case ProbeKind::CloseHdr:
+            used = &counter.closeHdr;
+            first = kReservedHdrCloseSlot;
+            limit = kReservedHdrCloseSlots;
+            break;
         case ProbeKind::External:
             used = &counter.external;
             first = kCloseProbeSlots;
@@ -1811,6 +1820,47 @@ struct ScarlettPassProbeCapture final {
         return out;
     }
 
+    // Identities of external-upscale inputs reported on a command list during
+    // its current recording. Integer addresses only; never dereferenced.
+    // Lets the close-probe path reserve its dedicated slot for the composite
+    // list that feeds the external upscale input.
+    struct ExternalInputRecord {
+        uintptr_t cmd = 0;
+        ScarlettCaptureFrame frame{};
+        uintptr_t input = 0;
+    };
+    struct ExternalInputRegistry {
+        std::mutex lock;
+        std::array<ExternalInputRecord, 16u> records{};
+        UINT next = 0u;
+    };
+    static ExternalInputRegistry& ExternalInputs() noexcept
+    {
+        static ExternalInputRegistry registry;
+        return registry;
+    }
+    static void NoteExternalUpscaleInput(ID3D12GraphicsCommandList* cmd, ScarlettCaptureFrame frame,
+        ID3D12Resource* input) noexcept
+    {
+        auto& registry = ExternalInputs();
+        std::lock_guard guard(registry.lock);
+        registry.records[registry.next] = {reinterpret_cast<uintptr_t>(cmd), frame,
+            reinterpret_cast<uintptr_t>(input)};
+        registry.next = (registry.next + 1u) % 16u;
+    }
+    static bool WasNotifiedExternalInput(ID3D12GraphicsCommandList* cmd, ScarlettCaptureFrame frame,
+        ID3D12Resource* input) noexcept
+    {
+        auto& registry = ExternalInputs();
+        std::lock_guard guard(registry.lock);
+        const uintptr_t cmdAddr = reinterpret_cast<uintptr_t>(cmd);
+        const uintptr_t inputAddr = reinterpret_cast<uintptr_t>(input);
+        for (const auto& record : registry.records) {
+            if (record.cmd == cmdAddr && record.frame == frame && record.input == inputAddr) return true;
+        }
+        return false;
+    }
+
     static Microsoft::WRL::ComPtr<IUnknown> TryRecordExternalUpscale(
         ID3D12Device* dev, ID3D12GraphicsCommandList* cmd, ScarlettCaptureFrame frame,
         ID3D12Resource* colorIn, ID3D12Resource* outputOut, DXGI_FORMAT outputFmt,
@@ -1818,6 +1868,7 @@ struct ScarlettPassProbeCapture final {
     {
         // A single texture cannot provide two distinct diagnostic samples.
         if (!dev || !cmd || !colorIn || !outputOut || colorIn == outputOut) return {};
+        if (!reactiveMask) NoteExternalUpscaleInput(cmd, frame, colorIn);
         const UINT seq = ReserveProbe(frame, ProbeKind::External);
         if (seq == kMaxProbesPerFrame) return {};
         auto* lease = new (std::nothrow) ProbeLease();
@@ -1861,7 +1912,15 @@ struct ScarlettPassProbeCapture final {
         ID3D12Resource* dsv, DXGI_FORMAT dsvFmt, UINT depthSubresource) noexcept
     {
         if (!dev || !cmd || !rt0 || colorSubresource == UINT_MAX) return {};
-        const UINT seq = ReserveProbe(frame, ProbeKind::Close);
+        const bool isHdr = (rt0Fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || rt0Fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+                            rt0Fmt == DXGI_FORMAT_R11G11B10_FLOAT || rt0Fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+        // The composite list that already reported this RT as the external
+        // upscale input gets the reserved HDR slot; fall back to the general
+        // pool when that slot is already taken.
+        const bool wantsReservedHdr = rtCount == 1u && isHdr &&
+            WasNotifiedExternalInput(cmd, frame, rt0);
+        UINT seq = ReserveProbe(frame, wantsReservedHdr ? ProbeKind::CloseHdr : ProbeKind::Close);
+        if (seq == kMaxProbesPerFrame && wantsReservedHdr) seq = ReserveProbe(frame, ProbeKind::Close);
         if (seq == kMaxProbesPerFrame) return {};
         auto* lease = new (std::nothrow) ProbeLease();
         if (!lease) return {};
@@ -1871,8 +1930,6 @@ struct ScarlettPassProbeCapture final {
         lease->phase = "command-list-close";
         lease->draws = draws;
         lease->rtCount = rtCount;
-        const bool isHdr = (rt0Fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || rt0Fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
-                            rt0Fmt == DXGI_FORMAT_R11G11B10_FLOAT || rt0Fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
         const char* tag0 = (rtCount >= 2u) ? "gb_rt0" : (isHdr ? "hdr_rt" : "sdr_rt");
         HRESULT hr0 = RecordOneTarget(*dev, *cmd, *rt0, rt0Fmt, tag0, false, colorSubresource, lease->targets[0]);
         HRESULT hr1 = (dsv && depthSubresource != UINT_MAX && rtCount >= 2u)

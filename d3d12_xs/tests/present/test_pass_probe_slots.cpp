@@ -8,7 +8,9 @@ int main()
     if (!SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES", L"184,187") ||
         !SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", L".")) return 1;
     constexpr UINT exhausted = Probe::kMaxProbesPerFrame;
-    static_assert(Probe::kCloseProbeSlots == 10u && Probe::kExternalProbeSlots == 2u &&
+    static_assert(Probe::kCloseProbeSlots == 10u && Probe::kGeneralCloseProbeSlots == 9u &&
+        Probe::kReservedHdrCloseSlot == 9u && Probe::kReservedHdrCloseSlots == 1u &&
+        Probe::kExternalProbeSlots == 2u &&
         Probe::kSmallComputeSlots == 2u && Probe::kVolumeComputeSlots == 2u &&
         Probe::kExposureProbeSlots == 2u && Probe::kFirstComputeSlot == 12u &&
         Probe::kExposureProbeSlot == 16u && exhausted == 18u);
@@ -21,10 +23,12 @@ int main()
     };
     if (!expect({185u, 7388u}, Kind::External, exhausted) ||
         !expect({184u, 0u}, Kind::External, exhausted)) return 1;
-    for (UINT i = 0; i < 10u; ++i) {
+    for (UINT i = 0; i < 9u; ++i) {
         if (!expect({184u, 7387u}, Kind::Close, i)) return 1;
     }
     if (!expect({184u, 7387u}, Kind::Close, exhausted) ||
+        !expect({184u, 7387u}, Kind::CloseHdr, 9u) ||
+        !expect({184u, 7387u}, Kind::CloseHdr, exhausted) ||
         !expect({184u, 7387u}, Kind::External, 10u) ||
         !expect({184u, 7387u}, Kind::External, 11u) ||
         !expect({184u, 7388u}, Kind::External, exhausted) ||
@@ -39,8 +43,11 @@ int main()
         !expect({187u, 7390u}, Kind::VolumeCompute, exhausted) ||
         !expect({187u, 7390u}, Kind::Exposure, 16u) ||
         !expect({187u, 7390u}, Kind::Exposure, 17u) ||
-        !expect({187u, 7390u}, Kind::Exposure, exhausted)) return 1;
-    std::puts("PASS: configured scenes reserve 10 close + 2 external + 2 small-compute + 2 volume-compute + 2 exposure slots without raising the 18-slot cap");
+        !expect({187u, 7390u}, Kind::Exposure, exhausted) ||
+        !expect({187u, 7390u}, Kind::CloseHdr, 9u) ||
+        !expect({187u, 7390u}, Kind::CloseHdr, exhausted) ||
+        !expect({187u, 7390u}, Kind::Close, 1u)) return 1;
+    std::puts("PASS: configured scenes reserve 9 close + 1 reserved HDR close + 2 external + 2 small-compute + 2 volume-compute + 2 exposure slots without raising the 18-slot cap");
 
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
