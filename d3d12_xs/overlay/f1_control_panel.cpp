@@ -34,16 +34,6 @@ namespace pc_compat {
 
 namespace {
 
-bool IsBenchmarkUpscalerOff() noexcept
-{
-    static const bool locked = [] {
-        wchar_t value[2]{};
-        return ::GetEnvironmentVariableW(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF", value, 2u) == 1u &&
-               value[0] == L'1';
-    }();
-    return locked;
-}
-
 // Minimal Win32 PROCESS_MEMORY_COUNTERS_EX layout for dynamic K32GetProcessMemoryInfo lookup
 // (avoids static psapi.lib import so d3d12_xs.dll stays strictly within KERNEL32/USER32).
 struct PcCompatProcessMemoryCountersEx {
@@ -1371,7 +1361,7 @@ bool F1ControlPanel::IsPanelOpen() const noexcept
 
 UpscalerMode F1ControlPanel::GetDisplayedUpscalerModeLocked() const noexcept
 {
-    if (IsBenchmarkUpscalerOff()) {
+    if (IsBenchmarkUpscalerLockedOff()) {
         return UpscalerMode::Off;
     }
     if (!fsrStatusValid_) {
@@ -1576,7 +1566,7 @@ void F1ControlPanel::ApplyLiveUpscalerLocked(const F1PanelFrameData& data,
                                              bool updateSharpness,
                                              bool resetHistory) noexcept
 {
-    if (IsBenchmarkUpscalerOff()) {
+    if (IsBenchmarkUpscalerLockedOff()) {
         return;
     }
     try {
@@ -1819,7 +1809,7 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
 
     // Upscaler provider and render -> output resolution.
     if (config_.overlayShowUpscaler) {
-        const bool upscalerLocked = IsBenchmarkUpscalerOff();
+        const bool upscalerLocked = IsBenchmarkUpscalerLockedOff();
         const auto mode = GetDisplayedUpscalerModeLocked();
         const bool useFsrStatus = !upscalerLocked && fsrStatusValid_;
         const uint32_t renW = (useFsrStatus && fsrStatus_.renderWidth > 0u)
@@ -2033,7 +2023,7 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
         // -------------------------------------------------------------------------
         ImGui::TextColored(ImVec4(0.45f, 0.92f, 1.00f, 1.00f), "Live Upscaler");
 
-        const bool upscalerLocked = IsBenchmarkUpscalerOff();
+        const bool upscalerLocked = IsBenchmarkUpscalerLockedOff();
         if (upscalerLocked) {
             ImGui::TextDisabled("Upscaler Off (benchmark)");
         }

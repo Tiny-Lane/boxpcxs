@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "../common/pc_compat_config.h"
 #include "../common/scarlett_native_unwrap.h"
 #include "ffx_xbox_abi.h"
 #include "ffx_xbox_control.h"
@@ -1209,6 +1210,7 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
         pc_compat::ffx_xbox::FsrQualityPreset expectedQuality;
         uint32_t expectedForceFallback;
         const wchar_t* expectedEnvModeAfterAttach;
+        const wchar_t* benchmarkOff = nullptr;
     };
 
     const EnvCase cases[] = {
@@ -1247,12 +1249,33 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
             pc_compat::ffx_xbox::FsrQualityPreset::Quality,
             0u, L"",
         },
+        {
+            "benchmark_exact_one_locks_off",
+            L"FSR", nullptr, nullptr,
+            pc_compat::ffx_xbox::FsrControlMode::Off,
+            pc_compat::ffx_xbox::FsrQualityPreset::Quality,
+            0u, L"FSR", L"1",
+        },
+        {
+            "benchmark_true_does_not_lock",
+            L"FSR", nullptr, nullptr,
+            pc_compat::ffx_xbox::FsrControlMode::Fsr,
+            pc_compat::ffx_xbox::FsrQualityPreset::Quality,
+            0u, L"FSR", L"true",
+        },
+        {
+            "benchmark_padded_one_does_not_lock",
+            L"FSR", nullptr, nullptr,
+            pc_compat::ffx_xbox::FsrControlMode::Fsr,
+            pc_compat::ffx_xbox::FsrQualityPreset::Quality,
+            0u, L"FSR", L"1 ",
+        },
     };
 
     for (const EnvCase& tc : cases) {
         CHECK(::GetModuleHandleW(L"amd_fidelityfx_loader_xbox.dll") == nullptr);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", nullptr) != FALSE);
-        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF", nullptr) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF", tc.benchmarkOff) != FALSE);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_CONFIG_PATH", config.c_str()) != FALSE);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FSR_SHARPNESS", nullptr) != FALSE);
         CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", tc.upscalerMode) != FALSE);
@@ -1285,7 +1308,12 @@ void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
         "[Upscaler]\nupscalerMode=Off\nupscalerQuality=Balanced\n"
         "fsrSharpness=0.27\nrtPoolOverrideMb=640\n[Launcher]\nfsrSharpness=0.51\n";
     std::ofstream(config, std::ios::binary) << kSharedSettings;
+    CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF", nullptr) != FALSE);
     CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", L"Auto") != FALSE);
+    pc_compat::RuntimeConfig appSettings{};
+    appSettings.upscalerMode = pc_compat::UpscalerMode::FSR;
+    pc_compat::ApplyEnvOverrides(appSettings);
+    CHECK(appSettings.upscalerMode == pc_compat::UpscalerMode::FSR);
     LoadedShim shim;
     CHECK(shim.Load(loaderPath));
     if (shim.mod) {

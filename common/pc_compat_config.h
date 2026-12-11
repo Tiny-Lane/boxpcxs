@@ -516,6 +516,15 @@ inline bool ReadEnvWide(const wchar_t* name, std::wstring& outValue)
     }
 }
 
+inline bool ReadUpscalerModeEnvOverride(std::string& outValue) noexcept
+{
+    std::wstring raw;
+    if (!ReadEnvWide(L"PC_COMPAT_UPSCALER_MODE", raw)) return false;
+    outValue = WideToAsciiLossy(raw);
+    // Auto on the launch command line leaves the persisted mode in control.
+    return !EqualsIgnoreCaseAscii(TrimAscii(outValue), "Auto");
+}
+
 inline bool DirectoryExistsW(const std::wstring& path) noexcept
 {
     if (path.empty()) {
@@ -630,13 +639,11 @@ inline void ApplyEnvOverrides(RuntimeConfig& cfg)
         if (HasConsoleProfileEnvOverride(&envProfile)) {
             cfg.consoleProfile = envProfile;
         }
-        std::wstring raw;
-        if (detail::ReadEnvWide(L"PC_COMPAT_UPSCALER_MODE", raw)) {
-            const std::string value = detail::WideToAsciiLossy(raw);
-            if (!detail::EqualsIgnoreCaseAscii(detail::TrimAscii(value), "Auto")) {
-                (void)ParseUpscalerMode(value, cfg.upscalerMode);
-            }
+        std::string modeOverride;
+        if (detail::ReadUpscalerModeEnvOverride(modeOverride)) {
+            (void)ParseUpscalerMode(modeOverride, cfg.upscalerMode);
         }
+        std::wstring raw;
         if (detail::ReadEnvWide(L"PC_COMPAT_UPSCALER_QUALITY", raw)) {
             UpscalerQuality quality = cfg.upscalerQuality;
             if (ParseUpscalerQuality(detail::WideToAsciiLossy(raw), quality)) {
@@ -1050,6 +1057,17 @@ inline ConsoleProfile GetActiveConsoleProfile() noexcept
 inline ConsoleHardwareSpecs GetActiveConsoleHardwareSpecs()
 {
     return GetConsoleHardwareSpecs(GetActiveConsoleProfile());
+}
+
+[[nodiscard]] inline bool IsBenchmarkUpscalerLockedOff() noexcept
+{
+    // Startup diagnostics accept precisely one character and stay fixed in each DLL.
+    static const bool locked = [] {
+        wchar_t value[2]{};
+        return ::GetEnvironmentVariableW(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF", value, 2u) == 1u &&
+               value[0] == L'1';
+    }();
+    return locked;
 }
 
 // Shared Win32 environment-variable helpers so modules do not duplicate raw

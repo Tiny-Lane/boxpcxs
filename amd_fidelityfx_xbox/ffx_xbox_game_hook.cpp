@@ -50,16 +50,6 @@ struct ControlState {
 
 ControlState g_ctrl{};
 
-bool IsBenchmarkUpscalerLockedOff() noexcept
-{
-    static const bool locked = [] {
-        wchar_t value[2]{};
-        return ::GetEnvironmentVariableW(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF", value, 2u) == 1u &&
-            value[0] == L'1';
-    }();
-    return locked;
-}
-
 std::mutex                                  g_titleHooksMutex;
 std::atomic<const BoxPcXsFfxTitleHooksV1*>  g_titleHooks{nullptr};
 
@@ -242,10 +232,7 @@ void ApplyConfigKeyValue(std::string_view key, std::string_view val) noexcept
     if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "upscalerQuality")) {
         FsrQualityPreset q = FsrQualityPreset::Quality;
         if (ParseQualityString(val, q)) {
-            g_ctrl.quality.store(static_cast<uint32_t>(q), std::memory_order_relaxed);
-            if (!g_ctrl.bootQualityLocked.load(std::memory_order_relaxed)) {
-                g_ctrl.bootQuality.store(static_cast<uint32_t>(q), std::memory_order_relaxed);
-            }
+            UpdateConfiguredQualityPreset(q);
         }
         return;
     }
@@ -331,11 +318,7 @@ void LoadEnvVar(const wchar_t* name, std::string_view keyName) noexcept
         return;
     }
     const std::string ascii = pc_compat::detail::WideToAsciiLossy(raw);
-    const std::string_view trimmed = pc_compat::detail::TrimAscii(ascii);
-    // CLI "Auto" defers to the persisted mode, as it does for the other runtime readers.
-    if (keyName != "upscalerMode" || !pc_compat::detail::EqualsIgnoreCaseAscii(trimmed, "Auto")) {
-        ApplyConfigKeyValue(keyName, trimmed);
-    }
+    ApplyConfigKeyValue(keyName, pc_compat::detail::TrimAscii(ascii));
 }
 
 } // namespace
@@ -344,7 +327,10 @@ void InitializeFsrControlConfig() noexcept
 {
     static const bool initialized = []() noexcept {
         LoadIniFileIfPresent();
-        LoadEnvVar(L"PC_COMPAT_UPSCALER_MODE", "upscalerMode");
+        std::string modeOverride;
+        if (pc_compat::detail::ReadUpscalerModeEnvOverride(modeOverride)) {
+            ApplyConfigKeyValue("upscalerMode", modeOverride);
+        }
         LoadEnvVar(L"PC_COMPAT_UPSCALER_QUALITY", "upscalerQuality");
         LoadEnvVar(L"PC_COMPAT_FSR_SHARPNESS", "fsrSharpness");
         LoadEnvVar(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK", "forceFallback");
