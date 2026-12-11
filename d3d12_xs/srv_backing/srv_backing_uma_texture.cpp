@@ -3311,7 +3311,23 @@ HRESULT ScarlettSrvBackingResolver::LookupDeferredUmaTexture(
             kMaxUmaTextureDepthOrArray, req); FAILED(prepHr)) return prepHr;
     if (srv_backing::UmaTextureShardedReadCache::Instance().Lookup(req.lookupKey, outResource) && outResource) {
         srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(outResource.Get());
-        return S_OK;
+        // A read-only probe must observe dirty writes the same way the
+        // materialize path does; otherwise it short-circuits the caller's
+        // allowCreate=false check with stale shared content. Detachment
+        // reports via S_FALSE so the caller rebuilds with creation allowed.
+        auto& xcrdapiTracker = srv_backing::XcrdapiDirtyRangeTracker::Instance();
+        xcrdapiTracker.DrainThrottled();
+        const UINT minLodMipReq = static_cast<UINT>(std::floor(
+            (std::max)(0.0f, srv_backing::SanitizeMinLod(desc.minLodClamp))));
+        const UINT clampedMostDetailedReq = (desc.mostDetailedMip < req.effectiveMips) ? desc.mostDetailedMip : 0u;
+        const UINT minResidentMip = (std::min)(static_cast<UINT>(req.effectiveMips - 1u),
+            (std::max)(desc.minResidentMip, (std::max)(clampedMostDetailedReq, minLodMipReq)));
+        const srv_backing::UmaTextureLifecycleHelper::CoherencyRefreshContext refreshCtx{
+            req.lookupKey, req.expectedDim, req.resWidth, req.resHeight, req.resDepthOrArray,
+            req.effectiveMips, desc.createFmt, srv_backing::IsBlockCompressedFormat(desc.createFmt),
+            minResidentMip, xcrdapiTracker.CurrentEpoch(), true, false};
+        srv_backing::UmaTextureLifecycleHelper::RefreshCachedCoherency(*this, outResource, refreshCtx);
+        if (outResource) return S_OK;
     }
     outResource.Reset();
     return S_FALSE;
@@ -3353,27 +3369,44 @@ try
 
     HRESULT waitHr = E_FAIL;
     std::shared_ptr<srv_backing::UmaTextureInFlightTable::Entry> inFlightEntry;
-    if (!srv_backing::UmaTextureInFlightTable::Instance().AcquireOrWait(req.lookupKey, waitHr, outResource, inFlightEntry)) {
-        if (SUCCEEDED(waitHr) && outResource) {
-            srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(outResource.Get());
-            return S_OK;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!srv_backing::UmaTextureInFlightTable::Instance().AcquireOrWait(req.lookupKey, waitHr, outResource, inFlightEntry)) {
+            if (SUCCEEDED(waitHr) && outResource) {
+                srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(outResource.Get());
+                srv_backing::UmaTextureLifecycleHelper::RefreshCachedCoherency(*this, outResource, deferredCohCtx);
+                if (outResource) return S_OK;
+                // Detached by a dirty write: reacquire so creation below
+                // resolves this VA to freshly uploaded content.
+                continue;
+            }
+            outResource.Reset();
+            return FAILED(waitHr) ? waitHr : E_FAIL;
         }
+        break;
+    }
+    if (!inFlightEntry) {
         outResource.Reset();
-        return FAILED(waitHr) ? waitHr : E_FAIL;
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
     }
 
     HRESULT finalHr = E_FAIL;
     InFlightScopeGuard inFlightGuard{std::move(inFlightEntry), finalHr, outResource};
     UploadTextureFn customUploader = nullptr;
     void* customCtx = nullptr;
+    bool touchedHit = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (srv_backing::UmaTextureLifecycleHelper::TryTouchCachedLocked(*this, key, outResource)) {
+        touchedHit = srv_backing::UmaTextureLifecycleHelper::TryTouchCachedLocked(*this, key, outResource);
+        customUploader = uploadTextureFn_;
+        customCtx = uploadTextureCtx_;
+    }
+    if (touchedHit) {
+        srv_backing::UmaTextureLifecycleHelper::RefreshCachedCoherency(*this, outResource, deferredCohCtx);
+        if (outResource) {
             finalHr = S_OK;
             return finalHr;
         }
-        customUploader = uploadTextureFn_;
-        customCtx = uploadTextureCtx_;
+        // Detached after a dirty write; fall through to creation below.
     }
 
     ScarlettTextureLayout layout{};
