@@ -2436,10 +2436,38 @@ std::unique_ptr<ThreadLocalScratch>& TlsScratchStorage() noexcept
     return s_tls;
 }
 
+std::mutex g_tlsScratchRegistryMutex;
+std::vector<ThreadLocalScratch*> g_tlsScratchRegistry;
+
+void RegisterTlsScratch(ThreadLocalScratch* scratch) noexcept
+{
+    try {
+        std::lock_guard lock(g_tlsScratchRegistryMutex);
+        g_tlsScratchRegistry.push_back(scratch);
+    } catch (...) {
+    }
+}
+
+void UnregisterTlsScratch(ThreadLocalScratch* scratch) noexcept
+{
+    std::lock_guard lock(g_tlsScratchRegistryMutex);
+    const auto it = std::find(g_tlsScratchRegistry.begin(), g_tlsScratchRegistry.end(), scratch);
+    if (it != g_tlsScratchRegistry.end()) g_tlsScratchRegistry.erase(it);
+}
+
 struct TlsScratchExitGuard {
     bool counted = false;
+    ThreadLocalScratch* scratch = nullptr;
     ~TlsScratchExitGuard()
     {
+        // Runs before the thread-local scratch storage is destroyed, so the
+        // pending counters are still readable. Flush first, then unregister:
+        // a concurrent snapshot holding the registry lock either sums the
+        // pending values or reads them after they reached the globals.
+        if (scratch) {
+            FlushPendingHotStats(*scratch);
+            UnregisterTlsScratch(scratch);
+        }
         if (counted) {
             g_stats.tlsThreadCount.fetch_sub(1ull, std::memory_order_relaxed);
         }
@@ -2455,6 +2483,8 @@ ThreadLocalScratch* TryGetTlsScratch() noexcept
         if (slot) {
             static thread_local TlsScratchExitGuard s_guard;
             s_guard.counted = true;
+            s_guard.scratch = slot.get();
+            RegisterTlsScratch(slot.get());
             const UINT64 now = g_stats.tlsThreadCount.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
             UINT64 peak = g_stats.tlsThreadPeakCount.load(std::memory_order_relaxed);
             while (peak < now &&
@@ -2469,6 +2499,21 @@ ThreadLocalScratch* TryGetTlsScratch() noexcept
 ThreadLocalScratch* PeekTlsScratch() noexcept
 {
     return TlsScratchStorage().get();
+}
+
+void FlushPendingHotStats(ThreadLocalScratch& scratch) noexcept
+{
+    auto& pending = scratch.pendingHot;
+    const UINT64 calls = pending.calls.exchange(0ull, std::memory_order_relaxed);
+    if (calls) g_stats.calls.fetch_add(calls, std::memory_order_relaxed);
+    const UINT64 memoSkips = pending.memoSkips.exchange(0ull, std::memory_order_relaxed);
+    if (memoSkips) g_stats.memoSkips.fetch_add(memoSkips, std::memory_order_relaxed);
+    const UINT64 hits = pending.listCacheHits.exchange(0ull, std::memory_order_relaxed);
+    if (hits) g_stats.listCacheHits.fetch_add(hits, std::memory_order_relaxed);
+    const UINT64 misses = pending.listCacheMisses.exchange(0ull, std::memory_order_relaxed);
+    if (misses) g_stats.listCacheMisses.fetch_add(misses, std::memory_order_relaxed);
+    const UINT64 inserts = pending.listCacheInserts.exchange(0ull, std::memory_order_relaxed);
+    if (inserts) g_stats.listCacheInserts.fetch_add(inserts, std::memory_order_relaxed);
 }
 
 bool AppendListDeferredGpuWriteRanges(
@@ -4186,6 +4231,22 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.attrListBindInvalidUnrelated = g_stats.attrListBindInvalidUnrelated.load(std::memory_order_relaxed);
     s.deferredRegistryRecordFailures = g_stats.deferredRegistryRecordFailures.load(std::memory_order_relaxed);
     s.deferredRegistryCollectMismatches = g_stats.deferredRegistryCollectMismatches.load(std::memory_order_relaxed);
+    {
+        // Include not-yet-flushed per-thread hot counters. Holding the
+        // registry lock keeps every listed scratch alive for the sum; a
+        // flushing thread may briefly move a batch between the exchange and
+        // the global add, so totals can transiently lag by one batch but
+        // never lose or double-count.
+        std::lock_guard lock(g_tlsScratchRegistryMutex);
+        for (const ThreadLocalScratch* scratch : g_tlsScratchRegistry) {
+            const auto& pending = scratch->pendingHot;
+            s.calls += pending.calls.load(std::memory_order_relaxed);
+            s.memoSkips += pending.memoSkips.load(std::memory_order_relaxed);
+            s.listCacheHits += pending.listCacheHits.load(std::memory_order_relaxed);
+            s.listCacheMisses += pending.listCacheMisses.load(std::memory_order_relaxed);
+            s.listCacheInserts += pending.listCacheInserts.load(std::memory_order_relaxed);
+        }
+    }
     return s;
 }
 

@@ -4750,13 +4750,13 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
                             prevListBindRec = e.record.lock();
                         } else {
                             if (e.skipKind != 0u) {
-                                g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
-                                g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                                AddPendingHotCall(*tlsPtr);
+                                tlsPtr->pendingHot.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
                                 result.status = UmaBufferRefreshStatus::UpToDate;
                                 return result;
                             }
                             if (e.clampedSpan == 0ull || offsetBytes >= e.clampedSpan) {
-                                g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+                                AddPendingHotCall(*tlsPtr);
                                 result.status = UmaBufferRefreshStatus::SkippedInvalid;
                                 return result;
                             }
@@ -4764,9 +4764,9 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
                                 ? (offsetBytes + rangeBytes)
                                 : e.clampedSpan;
                             if (offsetBytes >= e.coveredBegin && endBytes <= e.coveredEnd) {
-                                g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
-                                g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
-                                g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                                AddPendingHotCall(*tlsPtr);
+                                tlsPtr->pendingHot.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+                                tlsPtr->pendingHot.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
                                 result.status = UmaBufferRefreshStatus::UpToDate;
                                 return result;
                             }
@@ -4776,8 +4776,8 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
                                     const uint8_t curSkip = rec->bindlessSkipKind.load(std::memory_order_acquire);
                                     if (curSkip != 0u) {
                                         e.skipKind = curSkip;
-                                        g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
-                                        g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                                        AddPendingHotCall(*tlsPtr);
+                                        tlsPtr->pendingHot.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
                                         result.status = UmaBufferRefreshStatus::UpToDate;
                                         return result;
                                     }
@@ -4801,9 +4801,9 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
                                             e.coveredBegin = offsetBytes;
                                             e.coveredEnd = endBytes;
                                         }
-                                        g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
-                                        g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
-                                        g_stats.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
+                                        AddPendingHotCall(*tlsPtr);
+                                        tlsPtr->pendingHot.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+                                        tlsPtr->pendingHot.listCacheHits.fetch_add(1ull, std::memory_order_relaxed);
                                         result.status = UmaBufferRefreshStatus::UpToDate;
                                         return result;
                                     }
@@ -4817,7 +4817,7 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
                     }
                 }
                 // Reached without a hit return: the eligible lookup missed.
-                g_stats.listCacheMisses.fetch_add(1ull, std::memory_order_relaxed);
+                tlsPtr->pendingHot.listCacheMisses.fetch_add(1ull, std::memory_order_relaxed);
             }
         }
     }
@@ -4846,7 +4846,11 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
-    g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+    if (tlsPtr) {
+        AddPendingHotCall(*tlsPtr);
+    } else {
+        g_stats.calls.fetch_add(1ull, std::memory_order_relaxed);
+    }
     if (ctx.isInPlace) {
         result.status = UmaBufferRefreshStatus::UpToDate;
         return result;
@@ -4874,6 +4878,7 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
         if (hadStaleListBindEpoch) {
             g_stats.attrListBindInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
         }
+        if (tlsPtr) FlushPendingHotStats(*tlsPtr);
         result.status = binding.IsCurrent(nativeBuffer)
             ? UmaBufferRefreshStatus::Error : UmaBufferRefreshStatus::SkippedInvalid;
         return result;
@@ -4916,7 +4921,11 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
         dst.isProjectedBuffer = isProjectedBuffer;
         dst.requireGpuReadOnlyUpload = ctx.requireGpuReadOnlyUpload;
         listCacheSlot->slotGen[cacheSlotIdx] = listCacheSlot->entryGen;
-        g_stats.listCacheInserts.fetch_add(1ull, std::memory_order_relaxed);
+        if (tlsPtr) {
+            tlsPtr->pendingHot.listCacheInserts.fetch_add(1ull, std::memory_order_relaxed);
+        } else {
+            g_stats.listCacheInserts.fetch_add(1ull, std::memory_order_relaxed);
+        }
     };
     if (const uint8_t skipKind = rec->bindlessSkipKind.load(std::memory_order_acquire); skipKind != 0u) {
         storeListCacheEntry(skipKind, 0ull, 0ull, 0ull);
@@ -4986,7 +4995,11 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
                 /*preDrainedRadixEpoch=*/0ull);
         }
         storeListCacheEntry(0u, clampedSpan, offsetBytes, endBytes);
-        g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+        if (tlsPtr) {
+            tlsPtr->pendingHot.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+        } else {
+            g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+        }
         result.status = UmaBufferRefreshStatus::UpToDate;
         result.recordedGpuCopy = false;
         return result;

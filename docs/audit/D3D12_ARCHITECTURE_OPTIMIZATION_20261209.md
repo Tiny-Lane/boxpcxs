@@ -42,7 +42,6 @@
 - **重开与收敛边界**：
   1. **未决槽回退的实机成本。** 摘要只重查请求范围内的未决槽。镜像身份或槽位内容仍不可证实时，继续保留完整范围回退。用相同流式阶段和工作量测 sum.fb/unres、实际 SRV 枚举、复制字节与 udResolve/tblUma/mirrorSync。若未决项仍主导，按缺失视图记录、pending alias、PFN remap 及窗口证明分别定位生产端。
   2. **[P0] 结构/数据代次与范围依赖收敛。** `core/binding/binding_root_tables.cpp`、`core/d3d12_xs_cmdlist_translated_gfx.cpp`、`core/cmdlist/cmdlist_side_state.cpp` 与 `descriptors/descriptor_tables.cpp` 共同消费 `BufferMutationEpoch`。先建立范围级失效归因，并在同工作量下选择有净收益的实施范围，按六项不变量推进“稳定结构绑定代次”与“动态数据脏写/GPU 所有权代次”分离：固化 registry token/窗口/PFN 身份、结构代次仅在登记/注销/重绑/remap 推进、绝不跳过 dirty/GPU ownership 检查、显式覆盖 `UnregisteredAtCapture` 空计划转已登记负依赖、未知/lazy 保守回退全局代次、不新增另一套全局强引用资源表，并通过交叉区间/remap/多队列 replay 的真实 GPU byte oracle。
-  3. **[P1] 高频统计写入聚合。** `d3d12_xs/core/uma/uma_buffer_refresh.cpp:4753–4806,4849::RefreshUmaBufferRangeImpl` 在 `skipKind`、覆盖范围命中、延迟登记成功等返回点逐次写入进程级 `g_stats.calls/listCacheHits/memoSkips`。旧基线 `calls=200,695,258`、`skip.lCache=184,902,876` 对应至少 3.856 亿次原子加法。对比 `uma_buffer_refresh_tables.cpp::RefreshTranslatedTableUmaBuffers` 已有的 `localTokenHits` 等局部聚合方式，优先在既有线程 scratch/调用批边界合并计数；`uma_buffer_refresh_state.cpp::SnapshotUmaBufferRefreshStats` 与 Overlay 保持累计统计语义，处理线程退出、错误、采样可见性。先做原计数/聚合单变量对照，保留必要错误、复制字节、fence 与 budget 实时数据，不能将诊断命中率当作缓存真实收益。
 
 ### 3.3 提交期 UMA 延迟登记空代次
 
@@ -144,7 +143,7 @@
 | **P0（物理资源与执行数据流）** | §3.8.4 统一资源访问合同，§3.2/§3.8.2 录制期同源访问计划；先收口 C03 的未登记物理区间 | 逐步替代重复解析与广域失效，真实 byte/pixel、跨队列和闭合重放通过，以每次 Draw/Dispatch 的 CPU 成本验收。 |
 | **P0（GPU 供给）** | §3.8.1 Held Queue 生产端分类、合法 native 写入及提交切分 | 以相同工作量降低可消除的等待，保留未知生产者防死锁、CPU 可见性和实际 producer 顺序。 |
 | **P0/P1（UI 及长尾）** | §3.4(1) 静止 UI 描述符租约跨帧复用；§3.5 A06 普通维护退出帧关键路径 | 静止且绑定不变的菜单每帧新租约趋近 0，`allocs/Present`、原生 CopyDescriptors 次数及 P95/P99 下降；常规维护预算与真实紧急回收分开。 |
-| **P0/P1（每次 Dispatch CPU 成本）** | §3.2 未决槽回退成本、结构与数据代次、统计聚合、§3.8.2 Bindless 增量集合和表读取、§3.4(2–3) Root 模板/Shadow 池 | 以摘要命中率、每次扫描及分配次数、`udResolve/tblUma/bindlessUma/mirrorSync/postShd` 下降验收；不得以遗漏合法槽、全局失效或跳过脏写代替优化。 |
+| **P0/P1（每次 Dispatch CPU 成本）** | §3.2 未决槽回退成本、结构与数据代次、§3.8.2 Bindless 增量集合和表读取、§3.4(2–3) Root 模板/Shadow 池 | 以摘要命中率、每次扫描及分配次数、`udResolve/tblUma/bindlessUma/mirrorSync/postShd` 下降验收；不得以遗漏合法槽、全局失效或跳过脏写代替优化。 |
 | **P1（剩余运行热路径）** | §3.3 空代次快跳与桶回收；§3.5 A06 子步骤、§3.7 自重叠剪枝、租约临时空间及 HWRT 子分配；§3.8.3 离屏同步证明和几何解析复用 | 优先删除重复调用/状态，GPU readback、跨队列退休、资源记账一致；原有诊断保留必要采样且正常关闭路径无新增成本。 |
 | **P2（启动、编译、外围结构）** | §3.7 PSO 小分片及[系统审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md) 的编译耦合和启动优化 | 独立验证启动/编译指标，不占用帧率主线优先级；已通过预热的实机以真实 3D/菜单帧耗时为目标。 |
 

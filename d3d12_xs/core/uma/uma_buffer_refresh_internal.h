@@ -900,6 +900,19 @@ struct ThreadLocalScratch {
         }
     };
 
+    // Hot UmaBufferRefreshStats fields accumulated per thread and flushed to
+    // g_stats in batches. Snapshot sums every registered scratch, so totals
+    // stay exact without paying cross-thread atomic contention per call.
+    // Error, byte-volume, fence-adjacent and attribution fields stay direct.
+    struct PendingHotStats {
+        std::atomic<UINT64> calls{0ull};
+        std::atomic<UINT64> memoSkips{0ull};
+        std::atomic<UINT64> listCacheHits{0ull};
+        std::atomic<UINT64> listCacheMisses{0ull};
+        std::atomic<UINT64> listCacheInserts{0ull};
+    };
+    PendingHotStats pendingHot{};
+
     std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kTableScanBatchSlots> tableTokens{};
     std::array<uint16_t, kTableScanBatchSlots> tableSrvIndices{};
     std::array<uint16_t, kTableScanBatchSlots> inspectedSrvIndices{};
@@ -932,6 +945,15 @@ struct ThreadLocalScratch {
     FastResAccumSlot* FindOrInsertFastResSlot(
         ID3D12Resource* res, uint32_t gen, bool& outInserted) noexcept;
 };
+
+void FlushPendingHotStats(ThreadLocalScratch& scratch) noexcept;
+
+inline void AddPendingHotCall(ThreadLocalScratch& scratch) noexcept
+{
+    if (scratch.pendingHot.calls.fetch_add(1ull, std::memory_order_relaxed) + 1ull >= 4096ull) {
+        FlushPendingHotStats(scratch);
+    }
+}
 
 extern std::atomic<UINT64> g_resetEpoch;
 extern std::atomic<UINT64> g_streamingPoolRemapEpoch;
