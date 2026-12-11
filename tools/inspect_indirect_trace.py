@@ -54,15 +54,32 @@ def entries(data):
 
 def describe_publication_waits(rows, limit):
     # DeferredValueWrite (89) args: reason, queue, address, publication
-    # fence, publication value, is64Bit, 1. Join with event 88 by
-    # (publication fence, publication value) to name the producer class.
+    # fence, publication value, is64Bit, 1. Join pending samples (88 and
+    # 48) by (publication fence, publication value). Every deferred write
+    # of one batch shares the publication point, and the pending samples
+    # carry no wait address, so a key with several reasons is reported as
+    # an explicit mix instead of attributing the wait to the last write.
     reasons = {}
     for seq, kind, fields in rows:
         if kind == DEFERRED_VALUE_WRITE:
             reason, _queue, _address, publication, pub_target, _is64, _flag = fields
-            reasons[(publication, pub_target)] = DEFERRED_REASONS.get(reason, f"reason-{reason}")
+            name = DEFERRED_REASONS.get(reason, f"reason-{reason}")
+            reasons.setdefault((publication, pub_target), Counter())[name] += 1
+
+    def producer_label(key):
+        counts = reasons.get(key)
+        if not counts:
+            return ""
+        if len(counts) == 1:
+            return next(iter(counts))
+        return "mixed(" + ",".join(
+            f"{name}={count}"
+            for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        ) + ")"
+
     samples = []
     stages = Counter()
+    producers = Counter()
     for seq, kind, fields in rows:
         if kind not in (SIGNAL_PUBLICATION_PENDING, VALUE_PUBLICATION_PENDING):
             continue
@@ -78,14 +95,21 @@ def describe_publication_waits(rows, limit):
         else:
             stage = "cpu-publication-incomplete"
         stages[stage] += 1
+        label = producer_label((publication, pub_target))
+        if label:
+            producers[label] += 1
         op = "value wait" if kind == VALUE_PUBLICATION_PENDING else "title signal"
         samples.append((seq, op, stage, queue, publication, pub_target, pub_completed,
                         native, gpu_target, gpu_completed))
     if not samples:
         return
     print("Publication blocker samples:", ", ".join(f"{stage}={count}" for stage, count in sorted(stages.items())))
+    if producers:
+        print("Publication producers:", ", ".join(
+            f"{label}={count}"
+            for label, count in sorted(producers.items(), key=lambda item: (-item[1], item[0]))))
     for seq, op, stage, queue, publication, pub_target, pub_completed, native, gpu_target, gpu_completed in samples[-limit:]:
-        reason = reasons.get((publication, pub_target), "") if op == "value wait" else ""
+        reason = producer_label((publication, pub_target))
         reason_suffix = f" producer={reason}" if reason else ""
         print(f"publication {seq}: {op} queue=0x{queue:x} stage={stage}{reason_suffix} "
               f"native=0x{native:x} completed={gpu_completed}/{gpu_target} "
@@ -600,6 +624,25 @@ def self_test():
     assert "publication-advanced=1" in report and "native-progress-unavailable=1" in report
     assert "device-removed=1" in report and "publication 5: value wait" in report
     assert "publication 2:" not in report
+    producer_output = StringIO()
+    with redirect_stdout(producer_output):
+        describe_publication_waits([
+            (1, DEFERRED_VALUE_WRITE, (1, 0xa, 0x1000, 0xb, 7, 1, 1)),
+            (2, DEFERRED_VALUE_WRITE, (1, 0xa, 0x1008, 0xb, 7, 1, 1)),
+            (3, DEFERRED_VALUE_WRITE, (4, 0xa, 0x1010, 0xb, 7, 1, 1)),
+            (4, VALUE_PUBLICATION_PENDING, (0xa, 0xb, 7, 6, 0xc, 12, 11)),
+            (5, SIGNAL_PUBLICATION_PENDING, (0xa, 0xb, 7, 6, 0xc, 12, 11)),
+            (6, DEFERRED_VALUE_WRITE, (2, 0xa, 0x1000, 0xd, 9, 1, 1)),
+            (7, VALUE_PUBLICATION_PENDING, (0xa, 0xd, 9, 6, 0xc, 12, 11)),
+        ], 20)
+    report = producer_output.getvalue()
+    assert "producer=mixed(xmem-or-protected=2,page-type=1)" in report
+    assert "producer=resource-overlap" in report
+    assert "mixed(xmem-or-protected=2,page-type=1)=2" in report
+    assert "resource-overlap=1" in report
+    signal_line = next(line for line in report.splitlines() if line.startswith("publication 5:"))
+    assert "title signal" in signal_line
+    assert "producer=mixed(xmem-or-protected=2,page-type=1)" in signal_line
     print("PASS: ring decoding, writer association, merge exclusions, pending work, Mesh bindings and publication phases")
 
 
