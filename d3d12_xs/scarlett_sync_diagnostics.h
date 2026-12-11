@@ -42,7 +42,8 @@ enum Kind : UINT32 {
     ReadbackStaleDrop = 81, UnscannedUavWriter = 82,
     CaptureGeometryReadBinding = 83, CaptureGeometryCoverage = 84,
     CaptureSkinningWriteScope = 85,
-    IndirectComputeProbe = 86, IndirectComputeSample = 87
+    IndirectComputeProbe = 86, IndirectComputeSample = 87,
+    ValuePublicationPending = 88
 };
 
 // Native submission history must retain the producer of a stalled marker

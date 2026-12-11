@@ -24,6 +24,7 @@ MESH_INPUT_USER_DATA, MESH_INPUT_TITLE_DESCRIPTOR = 78, 79
 INDIRECT_MESH_STATISTICS, INDIRECT_MESH_RASTER_STATISTICS = 76, 77
 CAPTURE_GEOMETRY_READ, CAPTURE_GEOMETRY_COVERAGE, CAPTURE_SELECTED_COMPUTE_WRITE = 83, 84, 85
 COMPUTE_PROBE, COMPUTE_SAMPLE = 86, 87
+SIGNAL_PUBLICATION_PENDING, VALUE_PUBLICATION_PENDING = 48, 88
 LIST_BUDGET = 1 << 27
 MAX_RECORD_COST = 1 << 26
 COUNTED, SECOND_FLAG = 0x100, 0x200
@@ -44,6 +45,36 @@ def entries(data):
         row = ENTRY.unpack_from(data, offset)
         if row[0] == seq:
             yield seq, row[3], row[4:]
+
+
+def describe_publication_waits(rows, limit):
+    samples = []
+    stages = Counter()
+    for seq, kind, fields in rows:
+        if kind not in (SIGNAL_PUBLICATION_PENDING, VALUE_PUBLICATION_PENDING):
+            continue
+        queue, publication, pub_target, pub_completed, native, gpu_target, gpu_completed = fields
+        if pub_completed == UNKNOWN_END or (native and gpu_completed == UNKNOWN_END):
+            stage = "device-removed"
+        elif pub_completed >= pub_target:
+            stage = "publication-advanced"
+        elif not native or not gpu_target:
+            stage = "native-progress-unavailable"
+        elif gpu_completed < gpu_target:
+            stage = "gpu-incomplete"
+        else:
+            stage = "cpu-publication-incomplete"
+        stages[stage] += 1
+        op = "value wait" if kind == VALUE_PUBLICATION_PENDING else "title signal"
+        samples.append((seq, op, stage, queue, publication, pub_target, pub_completed,
+                        native, gpu_target, gpu_completed))
+    if not samples:
+        return
+    print("Publication blocker samples:", ", ".join(f"{stage}={count}" for stage, count in sorted(stages.items())))
+    for seq, op, stage, queue, publication, pub_target, pub_completed, native, gpu_target, gpu_completed in samples[-limit:]:
+        print(f"publication {seq}: {op} queue=0x{queue:x} stage={stage} "
+              f"native=0x{native:x} completed={gpu_completed}/{gpu_target} "
+              f"cpu=0x{publication:x} completed={pub_completed}/{pub_target}")
 
 
 def merge_candidate(previous, current):
@@ -540,7 +571,21 @@ def self_test():
     assert "fence=29 source=(33, 9, 3) converted=(5, 3, 2)" in output.getvalue()
     assert "fence=28" not in output.getvalue()
     assert "retirement sample unavailable" in output.getvalue()
-    print("PASS: ring decoding, writer association, merge exclusions, pending work and native Mesh bindings")
+    publication_output = StringIO()
+    with redirect_stdout(publication_output):
+        describe_publication_waits([
+            (1, VALUE_PUBLICATION_PENDING, (0xa, 0xb, 7, 6, 0xc, 12, 11)),
+            (2, VALUE_PUBLICATION_PENDING, (0xa, 0xb, 7, 6, 0xc, 12, 12)),
+            (3, SIGNAL_PUBLICATION_PENDING, (0xa, 0xb, 7, 7, 0xc, 12, 12)),
+            (4, SIGNAL_PUBLICATION_PENDING, (0xa, 0xb, 7, 6, 0, 0, 0)),
+            (5, VALUE_PUBLICATION_PENDING, (0xa, 0xb, 7, 6, 0xc, 12, UNKNOWN_END)),
+        ], 2)
+    report = publication_output.getvalue()
+    assert "cpu-publication-incomplete=1" in report and "gpu-incomplete=1" in report
+    assert "publication-advanced=1" in report and "native-progress-unavailable=1" in report
+    assert "device-removed=1" in report and "publication 5: value wait" in report
+    assert "publication 2:" not in report
+    print("PASS: ring decoding, writer association, merge exclusions, pending work, Mesh bindings and publication phases")
 
 
 def main():
@@ -589,6 +634,7 @@ def main():
               "UMA); pass --v2-schema with the trusted writer build to interpret")
     for key, value in sorted(stats.items()):
         print(f"{key}: {value}")
+    describe_publication_waits(rows, args.limit)
     recordings = None
     if args.frame_token is not None:
         recordings = describe_frame(rows, args.frame_token, args.recording, args.limit)

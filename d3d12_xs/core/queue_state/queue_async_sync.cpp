@@ -166,12 +166,17 @@ struct ThreadBlockerHint {
     ComPtr<ID3D12Fence> fence;
     UINT64 value = 0ull;
     bool hasStatus = false;
+    // Set only for an opted-in sample of an address publication dependency.
+    ComPtr<ID3D12Fence> nativeFence;
+    UINT64 nativeValue = 0ull;
 
     void Reset() noexcept
     {
         fence.Reset();
         value = 0ull;
         hasStatus = false;
+        nativeFence.Reset();
+        nativeValue = 0ull;
     }
 };
 
@@ -458,18 +463,18 @@ void GpuValueSyncHub::RecordBatchWrites(
                     hr = E_INVALIDARG;
                     break;
                 }
-                if (w.needsDeferredPublish && !publication) {
+                if (w.needsDeferredPublish && (!publication || !publication.status)) {
                     hr = E_FAIL;
                     break;
                 }
                 Producer producer{
                     producerQueue,
-                    ComPtr<ID3D12Fence>(w.needsDeferredPublish ? publication.fence.Get() : producerFence),
-                    w.needsDeferredPublish ? publication.value : producerFenceValue,
-                    w.needsDeferredPublish ? publication.status : nullptr};
+                    ComPtr<ID3D12Fence>(producerFence),
+                    producerFenceValue,
+                    w.needsDeferredPublish ? publication : pc_compat::DeferredPublicationPoint{}};
                 index_.Record(w.resolvedAddress, w.value, w.is64Bit, producer);
                 if (w.needsDeferredPublish) sync_diag::Note(sync_diag::Producer, sync_diag::Ptr(producerQueue), w.resolvedAddress, w.value,
-                    sync_diag::Ptr(producer.fence.Get()), producer.fenceValue, w.is64Bit, w.needsDeferredPublish);
+                    sync_diag::Ptr(publication.fence.Get()), publication.value, w.is64Bit, w.needsDeferredPublish);
             }
         } catch (...) {
             hr = E_OUTOFMEMORY;
@@ -545,27 +550,34 @@ HRESULT GpuValueSyncHub::CheckValueWait(
     bool pending = false;
     std::array<bool, 2> pendingCell{};
     std::array<bool, 2> needsFence{};
-    std::array<UINT64, 2> completedValues{};
+    ID3D12Fence* lastFence = nullptr;
+    UINT64 completed = 0;
     for (size_t i = 0; i < count; ++i) {
         if (known[i]) {
             const auto& cell = cells[i];
             const auto& producer = cell.producer;
-            const HRESULT status = producer.publicationStatus
-                ? producer.publicationStatus->load(std::memory_order_acquire) : S_OK;
+            const auto& publication = producer.cpuPublication;
+            const HRESULT status = publication.status
+                ? publication.status->load(std::memory_order_acquire) : S_OK;
             if (FAILED(status)) return status;
-            const UINT64 completed = i == 1u && known[0] && cells[0].producer.fence.Get() == producer.fence.Get()
-                ? completedValues[0] : producer.fence->GetCompletedValue();
-            completedValues[i] = completed;
+            const auto [fence, target] = producer.ReadinessPoint();
+            if (fence != lastFence) {
+                lastFence = fence;
+                completed = fence->GetCompletedValue();
+            }
             if (completed == UINT64_MAX) {
                 MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
                 return DXGI_ERROR_DEVICE_REMOVED;
             }
-            if (completed < producer.fenceValue) {
-                // CPU publication is not guaranteed by native execution.
-                // Leave this consumer in the scheduler, never block the
-                // submitting thread or enqueue an unsignalable GPU wait.
-                if (producer.publicationStatus) {
-                    RecordActiveBlockerHint(producer.fence.Get(), producer.fenceValue, /*hasStatus=*/true);
+            if (completed < target) {
+                if (publication) {
+                    // Publication can fail and leave its fence unsignaled.
+                    // Keep the consumer in the scheduler so it sees that failure.
+                    RecordActiveBlockerHint(fence, target, /*hasStatus=*/true);
+                    if (g_tlActiveBlockerCapture && sync_diag::ActiveRing()) {
+                        g_tlActiveBlockerCapture->nativeFence = producer.nativeFence;
+                        g_tlActiveBlockerCapture->nativeValue = producer.nativeValue;
+                    }
                     return S_FALSE;
                 }
                 pending = true;
@@ -620,7 +632,7 @@ HRESULT GpuValueSyncHub::CheckValueWait(
         for (size_t i = 0; i < count; ++i) {
             if (!needsFence[i]) continue;
             const auto& producer = cells[i].producer;
-            AddRequiredFenceWait(outFenceWaits, producer.fence.Get(), producer.fenceValue);
+            AddRequiredFenceWait(outFenceWaits, producer.nativeFence.Get(), producer.nativeValue);
         }
     } catch (...) {
         return E_OUTOFMEMORY;
@@ -630,13 +642,14 @@ HRESULT GpuValueSyncHub::CheckValueWait(
 
 bool GpuValueSyncHub::IsRetired(const Producer& producer) noexcept
 {
-    if (!producer.fence || !producer.fenceValue) return false;
-    const UINT64 completed = producer.fence->GetCompletedValue();
-    if (completed == UINT64_MAX || completed < producer.fenceValue) return false;
+    const auto [fence, target] = producer.ReadinessPoint();
+    if (!fence || !target) return false;
+    const UINT64 completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX || completed < target) return false;
     // Failed CPU publications remain a dependency failure, not a value
     // that can be satisfied using stale memory after dropping the cell.
-    return !producer.publicationStatus ||
-        SUCCEEDED(producer.publicationStatus->load(std::memory_order_acquire));
+    const auto& status = producer.cpuPublication.status;
+    return !status || SUCCEEDED(status->load(std::memory_order_acquire));
 }
 
 void InvalidateRecordedValueProducers(UINT64 begin, UINT64 end) noexcept
@@ -1208,6 +1221,7 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
         bool shouldWakeWorker = false;
         bool parkedBlocked = false;
         RequiredCrossQueueFenceWait titleFenceWait{};
+        ThreadBlockerHint publicationSample;
         fenceWaits.clear();
         {
             ScopedBlockerCapture blockerCapture;
@@ -1257,7 +1271,9 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                     const bool expired = q.drainDeadline && GetTickCount64() >= q.drainDeadline;
                     if (!ready && !expired) {
                         const UINT64 now = GetTickCount64();
-                        if (q.lastBlockedLog == 0 || now - q.lastBlockedLog >= 100 || q.lastBlockedDepth != q.ops.size()) {
+                        const bool logBlocked = q.lastBlockedLog == 0 || now - q.lastBlockedLog >= 100 ||
+                            q.lastBlockedDepth != q.ops.size();
+                        if (logBlocked) {
                             q.lastBlockedLog = now;
                             q.lastBlockedDepth = q.ops.size();
                             sync_diag::Note(sync_diag::HeldBlocked, sync_diag::Ptr(queue), q.ops.size(),
@@ -1284,6 +1300,9 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                         const bool changed = wakeState.SetBlocker(
                             queue, watchFence.Get(), watchValue, watchHasStatus,
                             watchNeedsPolling, q.drainDeadline, releasedBlockerFence);
+                        if (logBlocked && blockerCapture.hint.nativeFence) {
+                            publicationSample = std::move(blockerCapture.hint);
+                        }
                         shouldWakeWorker = changed && !OrderedAsyncSubmitLane::IsOnWorkerThread();
                         q.draining = false;
                         cv_.notify_all();
@@ -1309,6 +1328,16 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
             }
         }
         releasedBlockerFence.Reset();
+        if (publicationSample.nativeFence) {
+            // Read GPU first so a later CPU sample can prove the GPU finished
+            // while publication was still pending. Both samples are diagnostic.
+            const UINT64 nativeCompleted = publicationSample.nativeFence->GetCompletedValue();
+            const UINT64 publicationCompleted = publicationSample.fence->GetCompletedValue();
+            sync_diag::Note(sync_diag::ValuePublicationPending,
+                sync_diag::Ptr(queue), sync_diag::Ptr(publicationSample.fence.Get()), publicationSample.value,
+                publicationCompleted, sync_diag::Ptr(publicationSample.nativeFence.Get()),
+                publicationSample.nativeValue, nativeCompleted);
+        }
         if (shouldWakeWorker) {
             wakeState.SignalWake();
         }
@@ -3020,10 +3049,11 @@ HRESULT QueueWritebackTimeline::CheckSignalPublication(ScarlettCommandQueue* que
         }
     }
     if (hr == S_FALSE && sample) {
+        const UINT64 gpuCompleted = gpuFence ? gpuFence->GetCompletedValue() : 0ull;
+        const UINT64 publicationCompleted = pending.fence->GetCompletedValue();
         sync_diag::Note(sync_diag::PublicationPending,
             sync_diag::Ptr(queue), sync_diag::Ptr(pending.fence.Get()), pending.value,
-            pending.fence->GetCompletedValue(), sync_diag::Ptr(gpuFence.Get()), gpuValue,
-            gpuFence ? gpuFence->GetCompletedValue() : 0);
+            publicationCompleted, sync_diag::Ptr(gpuFence.Get()), gpuValue, gpuCompleted);
         queue->submission.SampleDiagnosticProgress();
     }
     if (hr == S_FALSE) {

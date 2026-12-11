@@ -352,12 +352,13 @@ static bool TestDrainDependency(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE pr
 
 // The producer has submitted its GPU work, but CPU publication cannot occur
 // until a later host action. Synchronous Execute must not block on that write.
-enum class HeldBoundary { None, Suspend, ListReset, AllocatorReset, RevokeAddress };
+enum class HeldBoundary { None, Suspend, ListReset, AllocatorReset, RevokeAddress, PausePublication };
 
 static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal,
                                         HeldBoundary boundary = HeldBoundary::None)
 {
     const bool revokeAddress = boundary == HeldBoundary::RevokeAddress;
+    const bool pausePublication = boundary == HeldBoundary::PausePublication;
     SetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_SUBMIT", L"0");
     const HMODULE dll = LoadLibraryW(L"d3d12_xs.dll");
     const auto createDevice = dll ? std::bit_cast<PFN_D3D12_XBOX_CREATE_DEVICE>(
@@ -407,7 +408,7 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
     auto* values = static_cast<volatile UINT64*>(VirtualAlloc(nullptr, 8u * 1024u * 1024u,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!values) return false;
-    ComPtr<ID3D12Fence> gate, done, published;
+    ComPtr<ID3D12Fence> gate, done, published, publicationEntered;
     const auto* ct = *reinterpret_cast<const FARPROC* const*>(consumer.Get());
     const auto* pt = *reinterpret_cast<const FARPROC* const*>(producer.Get());
     const auto* cl = *reinterpret_cast<const FARPROC* const*>(lists[0].Get());
@@ -416,8 +417,7 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
               SUCCEEDED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done.GetAddressOf())));
     const auto producerSignal = std::bit_cast<FenceOp>(pt[0x80 / sizeof(FARPROC)]);
     const auto consumerSignal = std::bit_cast<FenceOp>(ct[0x80 / sizeof(FARPROC)]);
-    const auto* producerQueue = reinterpret_cast<
-        const pc_compat::d3d12_internal::ScarlettCommandQueue*>(producer.Get());
+    auto* producerQueue = reinterpret_cast<pc_compat::d3d12_internal::ScarlettCommandQueue*>(producer.Get());
     const auto* consumerQueue = reinterpret_cast<
         const pc_compat::d3d12_internal::ScarlettCommandQueue*>(consumer.Get());
     auto* const valueAddress = const_cast<UINT64*>(values);
@@ -430,10 +430,11 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
             reinterpret_cast<UINT_PTR>(values), 7, 0, 0);
         ok = SUCCEEDED(std::bit_cast<Close>(cl[0x48 / sizeof(FARPROC)])(lists[0].Get())) &&
              SUCCEEDED(std::bit_cast<Close>(pl[0x48 / sizeof(FARPROC)])(lists[1].Get()));
-        if (ok && revokeAddress) {
+        if (ok && (revokeAddress || pausePublication)) {
             // Submit the native producer behind a GPU fence so the CPU index
             // knows its publication is pending before the consumer executes.
-            ok = SUCCEEDED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(published.GetAddressOf()))) &&
+            auto& observed = revokeAddress ? published : publicationEntered;
+            ok = SUCCEEDED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(observed.GetAddressOf()))) &&
                 SUCCEEDED(producerQueue->desktop->Wait(gate.Get(), 1));
         } else if (ok) {
             ok = SUCCEEDED(std::bit_cast<FenceOp>(pt[0x88 / sizeof(FARPROC)])(producer.Get(), gate.Get(), 1));
@@ -445,6 +446,23 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
         if (revokeAddress) {
             ok = producerSignal(producer.Get(), published.Get(), 1) == S_OK &&
                 protection.Apply(valueAddress, sizeof(*valueAddress), PAGE_NOACCESS);
+        } else if (pausePublication) {
+            // Attach a latch to the exact native producer batch. Its callback
+            // starts after GPU completion and precedes the recorded title write.
+            auto& submission = producerQueue->submission;
+            const UINT64 marker = submission.LastSignaledValueSnapshot();
+            ID3D12Fence* const nativeFence = submission.CachedCompletionFenceRaw();
+            pc_compat::DeferredCompletionOptions latch{};
+            latch.onGpuComplete = pc_compat::CompletionCallback::Create(
+                [gate, publicationEntered](HRESULT hr) noexcept {
+                    if (SUCCEEDED(hr)) hr = publicationEntered->Signal(1);
+                    return FAILED(hr) ? hr : pc_compat::WaitForFenceProgress(gate.Get(), 2, 8000u);
+                });
+            ok = nativeFence && marker != 0 &&
+                submission.AttachDeferredCompletion(marker, std::move(latch)) == S_OK;
+            ok = SUCCEEDED(gate->Signal(1)) && ok &&
+                pc_compat::WaitForFenceProgress(nativeFence, marker, 3000u, desktop) == S_OK &&
+                pc_compat::WaitForFenceProgress(publicationEntered.Get(), 1, 3000u, desktop) == S_OK;
         }
         std::atomic<bool> returned{false};
         HRESULT signalHr = E_PENDING;
@@ -466,7 +484,7 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
         while (!returned.load(std::memory_order_acquire) && GetTickCount64() < deadline) Sleep(1);
         ok &= returned.load(std::memory_order_acquire) && done->GetCompletedValue() == 0 &&
             (revokeAddress ? published->GetCompletedValue() == 0 : *values == 0);
-        if (ok && boundary != HeldBoundary::None && !revokeAddress) {
+        if (ok && boundary != HeldBoundary::None && !revokeAddress && !pausePublication) {
             HRESULT hr = E_FAIL;
             if (boundary == HeldBoundary::Suspend)
                 hr = std::bit_cast<Suspend>(ct[0xB8 / sizeof(FARPROC)])(consumer.Get(), 0);
@@ -479,7 +497,11 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
         // Let the deferred write succeed. Its value cannot satisfy this wait,
         // so the consumer stays parked when access is revoked a second time.
         if (revokeAddress) ok &= protection.Restore();
-        const HRESULT releaseHr = gate->Signal(1);
+        if (ok && pausePublication) {
+            constexpr HRESULT timeout = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            ok = pc_compat::WaitForFenceProgress(done.Get(), 1, 75u, desktop) == timeout && *values == 0;
+        }
+        const HRESULT releaseHr = gate->Signal(pausePublication ? 2u : 1u);
         submitter.join();
         // No title queue API calls here: held work must progress on its own.
         const auto completeDeadline = GetTickCount64() + 3000;
@@ -1457,6 +1479,13 @@ int main(int argc, char** argv)
              return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), false, HeldBoundary::RevokeAddress),
                  "PASS: pending CPU publication kept the wait pending and revocation failed the consumer",
                  "FAIL: inaccessible address did not respect the pending CPU publication");
+         }},
+        {"gpu_complete_publication_pending", "fence", nullptr, kDepGpu, true, false, false,
+         "A completed native producer cannot release an address wait before CPU publication",
+         [](const CaseContext& ctx) {
+             return RunBoolCase(TestDeferredAddressProgress(FixtureDevice(ctx), false, HeldBoundary::PausePublication),
+                 "PASS: GPU completed and the consumer stayed parked until CPU publication",
+                 "FAIL: GPU completion and CPU publication were not independently ordered");
          }},
         {"deferred_title_signal", "fence", nullptr, kDepGpu, true, false, false,
          "Deferred title signals preserve publication order",

@@ -564,8 +564,11 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   A removed-device fence value (`UINT64_MAX`) is not a completed publication.
   Overlapping raw-arena CPU snapshots wait for publication with a bounded,
   device-removal-aware wait; a publication timeout alone is not a device hang.
-  Deferred 32-bit and 64-bit value writes use the CPU publication timeline
-  when registering producer dependencies, including same-queue waits.
+  A recorded 32-bit or 64-bit value producer retains its submitted GPU
+  completion point. If recording could not emit the native store, the
+  producer also retains the CPU publication point. Only CPU publication
+  can release that address wait, including on the same queue. A native
+  store can use the exact submitted GPU fence for cross-queue ordering.
   Typed publication points retain their fence and shared failure status
   separately from title-address writes. Both retirement paths publish through
   the same completion routine; callback or write failures do not signal the
@@ -656,9 +659,11 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   held dependencies, deferred publication, and arena validation failures.
   Events 44–51 include title fence readiness, failed signals, retained
   recording timeouts, blocked packet kinds, and publication commit/start/end.
-  Pending publication samples include the associated native GPU marker and
-  its completed value, rate-limited per queue. Ordinary successful signals
-  and successful value samples are not traced. The latest actual title
+  Pending signal publication (48) and held address dependencies (88) sample
+  the submitted GPU marker first and the CPU publication point second.
+  A completed GPU marker followed by a pending CPU point identifies a
+  publication stall at that sample. Ordinary successful signals and value
+  samples are not traced. The latest actual title
   reproduction reached 3D but timed out resetting a retained recording
   while a submitted GPU marker remained incomplete. This is not evidence
   of a stuck CPU writeback callback, nor proof of device removal.

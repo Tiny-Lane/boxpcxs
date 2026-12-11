@@ -17,6 +17,7 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace pc_compat::d3d12_internal::queue_sync_detail {
@@ -104,13 +105,6 @@ void ExecuteCommandListsSynchronousDispatch(
 
 class GpuValueSyncHub final {
 public:
-    struct Producer {
-        ScarlettCommandQueue* queue = nullptr;
-        ComPtr<ID3D12Fence> fence;
-        UINT64 fenceValue = 0;
-        std::shared_ptr<std::atomic<HRESULT>> publicationStatus;
-    };
-
     static GpuValueSyncHub& Instance() noexcept;
 
     void RecordBatchWrites(
@@ -131,6 +125,21 @@ public:
         std::vector<RequiredCrossQueueFenceWait>& outFenceWaits) noexcept;
 
 private:
+    struct Producer {
+        ScarlettCommandQueue* queue = nullptr;
+        ComPtr<ID3D12Fence> nativeFence;
+        UINT64 nativeValue = 0;
+        pc_compat::DeferredPublicationPoint cpuPublication;
+
+        // A deferred write has no native command that writes the value.
+        // Native completion can start publication, but cannot satisfy this wait.
+        std::pair<ID3D12Fence*, UINT64> ReadinessPoint() const noexcept
+        {
+            if (cpuPublication) return {cpuPublication.fence.Get(), cpuPublication.value};
+            return {nativeFence.Get(), nativeValue};
+        }
+    };
+
     static bool IsRetired(const Producer& producer) noexcept;
 
     SRWLOCK lock_ = SRWLOCK_INIT;
