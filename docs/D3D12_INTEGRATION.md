@@ -36,7 +36,7 @@ the restricted desktop static imports in the build and staging paths.
 
 `-Gate cpu` includes the Present destination, acceptance telemetry, HDR
 switching, plane trace, studio range and PassProbe slot tests. `-Gate gpu`
-includes the headless PassProbe readback fixture. A selected graphics SHA (`PC_COMPAT_D3D12_PASS_PROBE_GRAPHICS_SHADER`, full 64 hex characters) and the configured scene list select a single-RTV before/after draw pair on direct and indirect translated paths. Both snapshots retain the exact native RTV and retire together on one fence. The fixture checks different raw texels before and after a real native write. It validates native mip and
+includes the headless PassProbe readback fixture. A selected graphics SHA (`PC_COMPAT_D3D12_PASS_PROBE_GRAPHICS_SHADER`, full 64 hex characters) and the configured scene list select a single-RTV before/after draw pair on direct and indirect translated paths. Both snapshots retain the exact native RTV and retire together on one fence. FSR external input/output readbacks now require the separate explicit `PC_COMPAT_D3D12_PASS_PROBE_EXTERNAL=1` opt-in; otherwise only the HDR close-probe identity is observed, without inserting diagnostic barriers or copies. The fixture checks different raw texels before and after a real native write. It validates native mip and
 format footprints, exact texels and capture retirement on a real D3D12 fence.
 The fixture creates a private capture directory and removes it on success.
 For an inspectable capture, pass an empty output directory with `-TestArgs`

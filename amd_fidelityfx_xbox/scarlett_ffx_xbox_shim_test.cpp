@@ -2313,11 +2313,13 @@ void RunFsrVsBypassPixelParityAndProbeLogTest(
 
     const ScopedEnvVar guardFrames(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES");
     const ScopedEnvVar guardDir(L"PC_COMPAT_D3D12_PASS_PROBE_DIR");
+    const ScopedEnvVar guardFfxProbe(L"PC_COMPAT_FFX_PROBE_LOG");
     const std::filesystem::path probeLog = probeDir / L"ffx_dispatch_probe.log";
     std::error_code ec;
     std::filesystem::remove(probeLog, ec);
     CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES", L"1,2") != FALSE);
     CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", probeDir.c_str()) != FALSE);
+    CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FFX_PROBE_LOG", L"0") != FALSE);
 
     ComPtr<MockScarlettDevice> mockDev;
     mockDev.Attach(new MockScarlettDevice(hwGpu.device.Get()));
@@ -2398,14 +2400,29 @@ void RunFsrVsBypassPixelParityAndProbeLogTest(
         }
     };
 
-    // Pass A: Real PC FSR 3.1.4
-    runTwoFrames(mOutFsr.Get());
-
-    // Pass B: Legal Bypass
+    // A generic D3D12 frame capture must not turn FFX dispatch logging on.
     pc_compat::ffx_xbox::FfxConfigureDescPcCompatControl setBypass{};
     setBypass.header.type = pc_compat::ffx_xbox::kFfxApiConfigureDescTypePcCompatControl;
     setBypass.structSize = sizeof(setBypass);
     setBypass.updateMask = pc_compat::ffx_xbox::kFsrControlUpdateMode;
+    setBypass.mode = static_cast<uint32_t>(pc_compat::ffx_xbox::FsrControlMode::Off);
+    CHECK(shim.Configure(nullptr, &setBypass.header) == FFX_API_RETURN_OK);
+    runTwoFrames(mOutBypass.Get());
+    CHECK(!std::filesystem::exists(probeLog));
+    CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx == nullptr);
+
+    // Explicit diagnostic opt-in is resolved independently for the new context.
+    CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FFX_PROBE_LOG", L"1") != FALSE);
+    setBypass.mode = static_cast<uint32_t>(pc_compat::ffx_xbox::FsrControlMode::Fsr);
+    CHECK(shim.Configure(nullptr, &setBypass.header) == FFX_API_RETURN_OK);
+    CHECK(shim.CreateContext(&ctx, &createDesc.header, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx != nullptr);
+
+    // Pass A: Real PC FSR 3.1.4
+    runTwoFrames(mOutFsr.Get());
+
+    // Pass B: Legal Bypass
     setBypass.mode = static_cast<uint32_t>(pc_compat::ffx_xbox::FsrControlMode::Bypass);
     CHECK(shim.Configure(nullptr, &setBypass.header) == FFX_API_RETURN_OK);
     runTwoFrames(mOutBypass.Get());

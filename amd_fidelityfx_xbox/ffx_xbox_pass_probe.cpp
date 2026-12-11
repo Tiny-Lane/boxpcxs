@@ -20,8 +20,8 @@ bool ResolvePassProbeLogPath(std::wstring& outPath) noexcept try
         val[n] = L'\0';
         return _wcsicmp(val, L"0") != 0 && _wcsicmp(val, L"false") != 0 && _wcsicmp(val, L"off") != 0;
     };
-    if (!hasNonEmptyEnabled(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES") &&
-        !hasNonEmptyEnabled(L"PC_COMPAT_FFX_PROBE_LOG")) {
+    // Upstream D3D12 captures must not enable per-dispatch FFX logging.
+    if (!hasNonEmptyEnabled(L"PC_COMPAT_FFX_PROBE_LOG")) {
         return false;
     }
     auto tryDirEnv = [](const wchar_t* name, std::wstring& dirOut) -> bool {

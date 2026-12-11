@@ -880,6 +880,15 @@ public:
                 owner_->desktop->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
                 const auto frame = owner_->activePassShared->NextCaptureFrame();
                 if (pc_compat::ScarlettPassProbeCapture::IsTarget3dFrame(frame.scene)) {
+                    if (!pc_compat::ScarlettPassProbeCapture::WantsExternalTargets()) {
+                        // Keep only the HDR close-probe identity; do not insert
+                        // barriers, copies, or readback allocations for FSR.
+                        if (!reactiveMask && colorIn) {
+                            pc_compat::ScarlettPassProbeCapture::NoteExternalUpscaleInput(
+                                owner_->desktop.Get(), frame, colorIn);
+                        }
+                        return;
+                    }
                     ComPtr<ID3D12Device> devHold;
                     ID3D12Device* dev = owner_->cachedDesktopDevice.Get();
                     if (!dev && SUCCEEDED(owner_->desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {

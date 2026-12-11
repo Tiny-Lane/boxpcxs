@@ -1079,6 +1079,17 @@ struct ScarlettPassProbeCapture final {
         return IsEnabled() && FrameSlot(scene) < kMaxTargetFrames;
     }
 
+    // Upstream lighting captures do not implicitly request extra FSR copies.
+    // Keep the external pair independently opt-in for an explicit investigation.
+    static bool WantsExternalTargets() noexcept {
+        static const bool enabled = []() noexcept {
+            wchar_t raw[2]{};
+            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXTERNAL", raw,
+                static_cast<DWORD>(std::size(raw))) == 1u && raw[0] == L'1';
+        }();
+        return enabled && IsEnabled();
+    }
+
     static bool WantsComputeTargets() noexcept {
         static const bool enabled = []() noexcept {
             wchar_t raw[2]{};
@@ -1937,7 +1948,8 @@ struct ScarlettPassProbeCapture final {
         bool reactiveMask = false) noexcept
     {
         // A single texture cannot provide two distinct diagnostic samples.
-        if (!dev || !cmd || !colorIn || !outputOut || colorIn == outputOut) return {};
+        if (!WantsExternalTargets() || !dev || !cmd || !colorIn || !outputOut ||
+            colorIn == outputOut) return {};
         if (!reactiveMask) NoteExternalUpscaleInput(cmd, frame, colorIn);
         const UINT seq = ReserveProbe(frame, ProbeKind::External);
         if (seq == kMaxProbesPerFrame) return {};

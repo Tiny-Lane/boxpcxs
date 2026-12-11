@@ -239,6 +239,7 @@ int wmain(int argc, wchar_t** argv)
             "private capture directory must already exist and be empty");
     Require(SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_FRAMES", L"1") &&
             SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", output.c_str()) &&
+            SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXTERNAL", L"1") &&
             SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE", L"1") &&
             SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE_SHADER", kFixtureExposureDigest) &&
             SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_GRAPHICS_SHADER", kFixtureExposureDigest) &&

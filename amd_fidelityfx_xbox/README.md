@@ -48,6 +48,7 @@ The `[Upscaler]` section in `pc_compat_settings.ini` owns `upscalerMode`, `upsca
 - `PC_COMPAT_FSR_XBOX_HOOK_GAME`: `1` (default) or `0` to disable registered title upscaler hooks.
 - `PC_COMPAT_FSR_RT_POOL_MB`: optional demand-backed RT pool size in MiB when a title RT pool hook is active (default `960` on XSX/PC, `512` on XSS; clamped to `[297, 1008]`).
 - `PC_COMPAT_FSR_XBOX_TRACE=1` (or `PC_COMPAT_TRACE=1`): enables compact OutputDebugString trace & detach telemetry summary.
+- `PC_COMPAT_FFX_PROBE_LOG=1`: explicitly enables per-dispatch FFX probe logging. Generic D3D12 pass capture no longer enables this log; the normal runtime summary counters remain available.
 - `PC_COMPAT_FSR_XBOX_FORCE_FALLBACK=1`: forces the lightweight compute upscale fallback path for diagnostics.
 - `PC_COMPAT_FFX_DEBUG_CHECK=1`: enables PC FidelityFX SDK debug checking create flag (`FFX_UPSCALE_ENABLE_DEBUG_CHECKING`).
 - `PC_COMPAT_FFX_DISABLE_AUTO_EXPOSURE=1`: clears `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` on context creation.
