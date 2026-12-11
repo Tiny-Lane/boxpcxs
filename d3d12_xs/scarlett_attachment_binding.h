@@ -138,7 +138,7 @@ inline HRESULT BindScarlettAttachments(
                 return S_OK;
             }
             D3D12_RESOURCE_DESC desc{};
-            const HRESULT valid = scarlett_attachment_detail::ValidateAttachmentView(list, view, type, desc);
+            const HRESULT valid = scarlett_attachment_detail::ValidateAttachmentView(*device.Get(), view, type, desc);
             if (FAILED(valid)) {
                 return valid;
             }

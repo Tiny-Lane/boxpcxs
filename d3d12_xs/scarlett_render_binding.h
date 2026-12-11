@@ -36,35 +36,32 @@ using ScarlettClearResources = std::vector<Microsoft::WRL::ComPtr<ID3D12Resource
 
 namespace scarlett_attachment_detail {
 
-inline HRESULT ValidateAttachmentView(ID3D12GraphicsCommandList& list, const ScarlettClearView& view,
+// The binder already owns the device of the verified DIRECT command list.
+inline HRESULT ValidateAttachmentView(ID3D12Device& device, const ScarlettClearView& view,
                                       D3D12_DESCRIPTOR_HEAP_TYPE type,
                                       D3D12_RESOURCE_DESC& resourceDesc)
 {
-    if (list.GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !view.resource || !view.heap || !view.handle.ptr) {
+    if (!view.resource || !view.heap || !view.handle.ptr) {
         return E_INVALIDARG;
     }
     const auto heapDesc = view.heap->GetDesc();
     if (heapDesc.Type != type || heapDesc.Flags != D3D12_DESCRIPTOR_HEAP_FLAG_NONE) {
         return E_INVALIDARG;
     }
-    Microsoft::WRL::ComPtr<ID3D12Device> device;
     Microsoft::WRL::ComPtr<ID3D12Device> resourceDevice;
     Microsoft::WRL::ComPtr<ID3D12Device> heapDevice;
-    HRESULT hr = list.GetDevice(IID_PPV_ARGS(device.GetAddressOf()));
-    if (SUCCEEDED(hr)) {
-        hr = view.resource->GetDevice(IID_PPV_ARGS(resourceDevice.GetAddressOf()));
-    }
+    HRESULT hr = view.resource->GetDevice(IID_PPV_ARGS(resourceDevice.GetAddressOf()));
     if (SUCCEEDED(hr)) {
         hr = view.heap->GetDevice(IID_PPV_ARGS(heapDevice.GetAddressOf()));
     }
     if (FAILED(hr)) {
         return hr;
     }
-    if (device.Get() != resourceDevice.Get() || device.Get() != heapDevice.Get()) {
+    if (&device != resourceDevice.Get() || &device != heapDevice.Get()) {
         return E_INVALIDARG;
     }
     const auto start = view.heap->GetCPUDescriptorHandleForHeapStart().ptr;
-    const UINT stride = device->GetDescriptorHandleIncrementSize(type);
+    const UINT stride = device.GetDescriptorHandleIncrementSize(type);
     if (!start || !stride || view.handle.ptr < start ||
         (view.handle.ptr - start) % stride || (view.handle.ptr - start) / stride >= heapDesc.NumDescriptors) {
         return E_INVALIDARG;
