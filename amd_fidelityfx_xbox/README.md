@@ -12,7 +12,7 @@ Verified against the Xbox Scarlett `ffx_api` ABI (`amd_fidelityfx_loader_xbox.dl
   - `@3 ffxDestroyContext`
   - `@4 ffxDispatch`
   - `@5 ffxQuery`
-  - `@6..@11` extended control & hook registration APIs (`PcCompatFfxQueryStatus`, `PcCompatFfxApplyControl`, `PcCompatFfxQueryResolutionScale`, `PcCompatFfxSetResolutionScale`, `PcCompatFfxSetQualityPresetLive`, `PcCompatFfxRegisterTitleHooks`)
+  - Loader-only controls `@6 PcCompatFfxQueryStatus`, `@7 PcCompatFfxApplyControl`, `@8 PcCompatFfxQueryResolutionScale`, and `@11 PcCompatFfxRegisterTitleHooks`
 - **Xbox Backend Descriptor Type**: `0x01000002` -> translated to PC `FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12` (`0x00000002`) with COM unwrap via `pc_compat::kScarlettNativeDeviceUnwrapIid`.
 - **Xbox Upscale Version Extension**: `0x0001000B` (`ffxCreateContextDescUpscaleVersion`, e.g. `0x01001001`) -> stripped before forwarding to PC FSR 3.1.4.
 - **Xbox Global Debug v2**: `0x00000007` -> translated to PC `FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1` (`0x00000001`).
@@ -22,7 +22,7 @@ Verified against the Xbox Scarlett `ffx_api` ABI (`amd_fidelityfx_loader_xbox.dl
 - **Recording lifetime** uses `IScarlettExternalRecordingLifetime` for SDK contexts, scratch textures, and fallback descriptor bindings. A wrapped list retains the SDK context across close, replay, and submission retirement. Destroy closes the public handle immediately. The final recording reference destroys the SDK context. Wrapped devices use the PC SDK allocator and shim message callback because the caller can release guest callbacks when destroy returns. Raw-list callers keep their context and textures alive through their last GPU use.
 - **Native resource views** decode RGB9E5 data in `R32_TYPELESS` or `R32_UINT` storage through an `R32_UINT` SRV into `RGBA16F` for the SDK. The same conversion path samples the D24S8 depth plane through `R24_UNORM_X8_TYPELESS` into `R32_FLOAT`. Wrapped output and conversion scratch allocations are tagged in the D3D12 `Upscaler` memory pool.
 - **Title Hook Delegation (`ffx_xbox_game_hook.{h,cpp}`)**: Delegates title-specific upscaler gates, RT pool expansion, and internal render-resolution globals to an optional `BoxPcXsFfxTitleHooksV1` provider registered via `PcCompatFfxRegisterTitleHooks` (`@11`) or loaded lazily outside `DllMain` from `PC_COMPAT_TITLE_HOOKS_DLL`.
-- **Runtime Control (`ffx_xbox_control.{h,cpp}`)**: Preserves exact `@1..@5` Xbox export ordinal parity and exposes direct C APIs `@6..@11` plus private `ffxConfigure`/`ffxQuery` descriptors (`0x50434301..0x50434304`) for zero-link `GetProcAddress` integration from runtime control panels.
+- **Runtime Control (`ffx_xbox_control.{h,cpp}`)**: Runtime control panels resolve the loader controls with `GetProcAddress` or call the private `ffxConfigure`/`ffxQuery` descriptors (`0x50434301..0x50434304`).
 - **Zero Static Imports**: Neither replacement DLL statically imports `d3d12.dll`, `d3dcompiler_47.dll`, or `amd_fidelityfx_dx12.dll`.
 
 ## Build & Verify
@@ -32,6 +32,8 @@ pwsh -NoProfile -File .\build.ps1
 ```
 
 Use `-WarpOnly` to run the offline and WARP regressions with the D3D12 Debug Layer. `-SkipTests` builds the DLLs and export tables through the same incremental Ninja graph.
+
+The loader runtime owns SDK discovery, API dispatch, and context lifetime. `ffx_xbox_resources.cpp` translates formats and raw command-list states and creates accounted scratch textures. `ffx_xbox_compute.cpp` records native input unpack and spatial fallback passes and owns their descriptor leases. The context mutex covers their recording state and wrapped lists retain each binding through retirement. Only this compilation unit depends on the generated DXBC headers. `ffx_xbox_telemetry.cpp` owns telemetry publication and trace output.
 
 ## Shared settings
 
