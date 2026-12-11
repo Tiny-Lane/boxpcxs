@@ -382,8 +382,7 @@ void ScanTableAliasAccessInto(
         UINT64 elemBytes = 0ull;
         UINT64 beginBytes = 0ull;
         UINT64 rawSpanBytes = 0ull;
-        if (storedFacts != nullptr && storedFacts->resource == resource &&
-            storedFacts->relativeSlot == static_cast<uint16_t>(relativeSlot)) {
+        if (storedFacts != nullptr) {
             isBufferView = storedFacts->isBufferView;
             fetchedDesc = storedFacts->fetchedResourceDesc;
             resDesc = storedFacts->resourceDesc;
@@ -614,35 +613,23 @@ void ScanTableAliasAccessInto(
             publishedGap->hasPublicationToken = unresolved.hasToken;
         }
         const auto& publishedSummary = lease->ResourceAccessSummary();
-        // Both PublishedUavBindings and uavEntries are in ascending slot
-        // order, so one forward cursor matches in O(B+U) like the deferred
-        // GPU-write collector in uma_buffer_refresh_state.cpp. If the
-        // binding order ever breaks the contract, or a slot no longer fits
-        // the uint16 stored slot, the cursor is disabled for the remainder
-        // and appendUavWrite re-parses the view instead of reusing facts.
+        // Publication emits both arrays in ascending slot order. Match the
+        // immutable entries with one forward cursor, as in the deferred writer.
         size_t storedIdx = 0u;
-        UINT prevBindingSlot = 0u;
-        bool cursorValid = publishedSummary != nullptr;
         for (const auto& binding : lease->PublishedUavBindings()) {
             // Prefix reuse can expose fewer descriptors than the lease owns.
             if (binding.slot >= tableCount) break;
             const UavAccessEntry* storedFacts = nullptr;
-            if (cursorValid) {
-                if (binding.slot < prevBindingSlot || binding.slot > 0xFFFFu) {
-                    cursorValid = false;
-                } else {
-                    prevBindingSlot = binding.slot;
-                    const auto& storedEntries = publishedSummary->uavEntries;
-                    const uint16_t wantSlot = static_cast<uint16_t>(binding.slot);
-                    while (storedIdx < storedEntries.size() &&
-                           storedEntries[storedIdx].relativeSlot < wantSlot) {
-                        ++storedIdx;
-                    }
-                    if (storedIdx < storedEntries.size() &&
-                        storedEntries[storedIdx].relativeSlot == wantSlot &&
-                        storedEntries[storedIdx].resource == binding.resource) {
-                        storedFacts = &storedEntries[storedIdx];
-                    }
+            if (publishedSummary) {
+                const auto& storedEntries = publishedSummary->uavEntries;
+                while (storedIdx < storedEntries.size() &&
+                       storedEntries[storedIdx].relativeSlot < binding.slot) {
+                    ++storedIdx;
+                }
+                if (storedIdx < storedEntries.size() &&
+                    storedEntries[storedIdx].relativeSlot == binding.slot &&
+                    storedEntries[storedIdx].resource == binding.resource) {
+                    storedFacts = &storedEntries[storedIdx];
                 }
             }
             appendUavWrite(binding.resource, binding.desc, binding.counter != nullptr,

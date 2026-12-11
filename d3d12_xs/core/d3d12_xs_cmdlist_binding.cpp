@@ -1334,36 +1334,40 @@ bool TryRecordTranslatedComputeOptimized(
             }
             const uint8_t rawUavDwordMask = !samplerTable && !slotHasHalfViews
                 ? tableSpan.rawUavDwordMask : uint8_t{0u};
+            // This preparation visits buffer and texture UAVs in one pass.
+            constexpr uint8_t kAnyUavAccess = pc_compat::kPcshTableAccessBufferUav |
+                pc_compat::kPcshTableAccessTextureUav;
+            const auto requestedAccess = static_cast<uint8_t>(
+                (tableMayAccessBufferSrv ? pc_compat::kPcshTableAccessBufferSrv : 0u) |
+                (tableMayAccessTextureSrv ? pc_compat::kPcshTableAccessTextureSrv : 0u) |
+                (tableMayAccessUav ? kAnyUavAccess : 0u));
             failedRequestedCount = tableCount;
             failedHalfSpan = halfRequiredSpan;
-            auto commitResolvedTable =
-                [&](UINT resolvedHeapIdx,
-                    bool resolvedIsSampler,
-                    UINT resolvedSpan,
-                    bool resolvedCbvVerified,
-                    bool recordDispatchEntry) noexcept -> bool {
-                outHeapIndex = resolvedHeapIdx;
-                outIsSampler = resolvedIsSampler;
-                if (recordDispatchEntry && dispatchTableCount < dispatchTables.size()) {
-                    dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
-                        titleHandle, tableCount, resolvedHeapIdx, resolvedIsSampler,
-                        halfViewSig, resolvedSpan, resolvedCbvVerified, rawUavDwordMask};
-                }
-                return true;
-            };
+            OptResolvedTableInfo* reused = nullptr;
             for (UINT c = 0u; c < dispatchTableCount; ++c) {
-                if (dispatchTables[c].titleHandle == titleHandle &&
-                    dispatchTables[c].requestedCount == tableCount &&
-                    dispatchTables[c].halfViewSig == halfViewSig &&
-                    dispatchTables[c].rawUavDwordMask == rawUavDwordMask &&
-                    (!reqFullSpan || dispatchTables[c].resolvedCount >= tableCount) &&
-                    (dispatchTables[c].isSampler || !shaderMayReadCbv || dispatchTables[c].cbvVerified)) {
-                    return commitResolvedTable(
-                        dispatchTables[c].heapIndex, dispatchTables[c].isSampler,
-                        dispatchTables[c].resolvedCount, dispatchTables[c].cbvVerified,
-                        false);
+                auto& candidate = dispatchTables[c];
+                if (candidate.titleHandle == titleHandle &&
+                    candidate.requestedCount == tableCount &&
+                    candidate.halfViewSig == halfViewSig &&
+                    candidate.rawUavDwordMask == rawUavDwordMask &&
+                    (!reqFullSpan || candidate.resolvedCount >= tableCount) &&
+                    (candidate.isSampler || !shaderMayReadCbv || candidate.cbvVerified)) {
+                    reused = &candidate;
+                    break;
                 }
             }
+            uint8_t pendingAccess = requestedAccess;
+            if (reused != nullptr) {
+                pendingAccess &= static_cast<uint8_t>(~reused->preparedAccess);
+                if (reused->isSampler || pendingAccess == 0u) {
+                    outHeapIndex = reused->heapIndex;
+                    outIsSampler = reused->isSampler;
+                    return true;
+                }
+            }
+            const bool prepareBufferReads = (pendingAccess & pc_compat::kPcshTableAccessBufferSrv) != 0u;
+            const bool prepareTextureReads = (pendingAccess & pc_compat::kPcshTableAccessTextureSrv) != 0u;
+            const bool prepareUavAccess = (pendingAccess & kAnyUavAccess) != 0u;
 
             auto& scan = state.scratchScan;
             std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken,
@@ -1388,7 +1392,7 @@ bool TryRecordTranslatedComputeOptimized(
             // falls through to the scan + full resolve below, and every
             // other failure propagates without being downgraded to a miss.
             constexpr UINT kFastResolveMaxTableCount = 384u;
-            const bool canTryFastResolve = !samplerTable && !slotHasHalfViews &&
+            const bool canTryFastResolve = reused == nullptr && !samplerTable && !slotHasHalfViews &&
                 halfViewRelSlots.empty() && reqFullSpan && tableCount != 0u &&
                 tableCount <= kFastResolveMaxTableCount && rawUavDwordMask == 0u &&
                 !indexesGlobalHeap && !tableSpan.IsDynamicSpan() &&
@@ -1430,7 +1434,20 @@ bool TryRecordTranslatedComputeOptimized(
                     resolvedCount = 0u;
                 }
             }
-            if (!fastResolved && !fastFailurePropagates) {
+            if (reused != nullptr) {
+                // The earlier root slot proved the heap, span and lease, but
+                // it only prepared the kinds of accesses its shader used.
+                heapIdx = reused->heapIndex;
+                resolvedCount = reused->resolvedCount;
+                scan.ResetPreservingCapacity();
+                const bool needsTokenScan = !reused->lease ||
+                    (prepareUavAccess && !reused->lease->HasPublishedUavBindings());
+                if (needsTokenScan && descriptors->CpuCopyMirrorEnabled()) {
+                    ScanDescriptorTableTokensInto(titleHandle, resolvedCount, true, scanPrefix, scan);
+                    preScannedTokens = std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
+                        scanPrefix.data(), scan.prefixTokenCount);
+                }
+            } else if (!fastResolved && !fastFailurePropagates) {
                 pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion scanVersionBefore{};
                 bool scanVersionCaptured = false;
                 pc_compat::ScarlettDescriptorBridge::TableMutationStamp scanStampBefore{};
@@ -1481,50 +1498,47 @@ bool TryRecordTranslatedComputeOptimized(
             } else {
                 scan.ResetPreservingCapacity();
             }
-            if (FAILED(udTableResolveHr) || !visibleHeap) {
-                udFailSubcase = UdFailSubcase::TableResolve;
-                tableFailure = udTableResolveHr == E_OUTOFMEMORY ? "descriptor-lease-oom" : "descriptor-resolve";
-                return false;
-            }
             const bool isSampler = (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-            if (heapType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !isSampler) {
-                udFailSubcase = UdFailSubcase::TableLimit;
-                return false;
-            }
-            if (slotHasHalfViews && isSampler) {
-                udFailSubcase = UdFailSubcase::TableLimit;
-                return false;
-            }
-            const bool heapBound = isSampler
-                ? (visibleHeap == state.samplerHeap)
-                : (visibleHeap == state.viewHeap);
-            if (!heapBound) {
-                udFailSubcase = UdFailSubcase::TableHeapBound;
-                return false;
-            }
-            if (!isSampler && plan.viewHeapLimit != 0u && heapIdx >= plan.viewHeapLimit) {
-                udFailSubcase = UdFailSubcase::TableLimit;
-                return false;
+            if (reused == nullptr) {
+                if (FAILED(udTableResolveHr) || !visibleHeap) {
+                    udFailSubcase = UdFailSubcase::TableResolve;
+                    tableFailure = udTableResolveHr == E_OUTOFMEMORY ? "descriptor-lease-oom" : "descriptor-resolve";
+                    return false;
+                }
+                if ((heapType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !isSampler) ||
+                    (slotHasHalfViews && isSampler)) {
+                    udFailSubcase = UdFailSubcase::TableLimit;
+                    return false;
+                }
+                if (visibleHeap != (isSampler ? state.samplerHeap : state.viewHeap)) {
+                    udFailSubcase = UdFailSubcase::TableHeapBound;
+                    return false;
+                }
+                if (!isSampler && plan.viewHeapLimit != 0u && heapIdx >= plan.viewHeapLimit) {
+                    udFailSubcase = UdFailSubcase::TableLimit;
+                    return false;
+                }
             }
             AliasTableScanGap* scanGap = nullptr;
             // Keep the first gap observed by the production writer scan.
-            if (traceAliasScanGap && !isSampler && tableMayAccessUav && !aliasScanEvidence.gap.reason) {
+            if (traceAliasScanGap && !isSampler && prepareUavAccess && !aliasScanEvidence.gap.reason) {
                 scanGap = &aliasScanEvidence.gap;
                 aliasScanEvidence.titleHandle = titleHandle;
                 aliasScanEvidence.titleSlot = titleSlot;
                 aliasScanEvidence.heapIndex = heapIdx;
                 aliasScanEvidence.requested = tableCount;
                 aliasScanEvidence.resolved = resolvedCount;
-                aliasScanEvidence.hasLease = lease != nullptr;
+                aliasScanEvidence.hasLease = reused ? reused->lease != nullptr : lease != nullptr;
             }
-            if (!isSampler && tableMayAccessUav &&
+            if (!isSampler && prepareUavAccess &&
                 ((!reqFullSpan && shaderSpanDescriptors == 0u) ||
                  (resolvedCount < tableCount &&
-                  (!scan.valid || scan.hasNonTokenNonZero || resolvedCount < scan.populatedEnd)))) {
+                  (!scan.valid || scan.scannedCount < tableCount || scan.hasNonTokenNonZero ||
+                   resolvedCount < scan.populatedEnd)))) {
                 anyUnscannedViewTable = true;
                 if (scanGap) scanGap->Note("table-span-unproven");
             }
-            if (slotHasHalfViews) {
+            if (slotHasHalfViews && reused == nullptr) {
                 D3D12_CPU_DESCRIPTOR_HANDLE staging{};
                 const bool coversHalfViews = lease ? lease->Count() >= halfRequiredSpan :
                     descriptors->TryResolveGpuToStagingCpu(titleHandle, halfRequiredSpan, staging);
@@ -1541,7 +1555,7 @@ bool TryRecordTranslatedComputeOptimized(
                 }
             }
 
-            const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* storedLeasePtr = nullptr;
+            const auto* storedLeasePtr = reused ? reused->lease : nullptr;
             if (lease) {
                 storedLeasePtr = lease.Get();
                 if (self->AppendDynamicTableLeaseUnique(std::move(lease)) == UINT_MAX) {
@@ -1560,7 +1574,7 @@ bool TryRecordTranslatedComputeOptimized(
                 // Materialization can replace lazy/packed descriptors. A pre-resolve
                 // token snapshot must not drive barriers or resource ownership after
                 // the bridge has changed the slot's backing.
-                const bool rescanned = scan.valid && scan.NeedsPostResolveScan();
+                const bool rescanned = reused == nullptr && scan.valid && scan.NeedsPostResolveScan();
                 if (rescanned) {
                     ScanDescriptorTableTokensInto(titleHandle, resolvedCount, true, scanPrefix, scan);
                     preScannedTokens = scan.valid
@@ -1568,7 +1582,7 @@ bool TryRecordTranslatedComputeOptimized(
                             scanPrefix.data(), scan.prefixTokenCount)
                         : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
                 }
-                if (!scan.valid && tableMayAccessUav && !publishedUavs) {
+                if (!scan.valid && prepareUavAccess && !publishedUavs) {
                     anyUnscannedViewTable = true;
                     // A failed bulk read has no known failing relative slot.
                     if (scanGap) scanGap->Note(rescanned ? "post-resolve-scan-invalid" : "pre-resolve-scan-invalid");
@@ -1576,8 +1590,8 @@ bool TryRecordTranslatedComputeOptimized(
                 TraceHiZTable(*self, *descriptors, plan.sourceSha256.data(), titleSlot,
                     heapIdx, storedLeasePtr, preScannedTokens);
                 recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens, storedLeasePtr,
-                    tableMayAccessTextureSrv, tableMayAccessUav, scanGap);
-                if (publishedUavs) {
+                    prepareTextureReads, prepareUavAccess, scanGap);
+                if (publishedUavs && reused == nullptr) {
                     // Defer buffer UAV ownership to submission time (after this batch's UMA
                     // prologue) unconditionally for every dynamic lease carrying published UAVs
                     // (matching R34 full-lease submission publication without tableMayAccessUav
@@ -1585,7 +1599,7 @@ bool TryRecordTranslatedComputeOptimized(
                     RecordListDeferredLeaseUavWrites(
                         tableRefreshCtx.device, self, self->bindingIdentity,
                         self->recordingGeneration, storedLeasePtr);
-                } else if (tableMayAccessUav && scan.valid && !scan.uavTokens.empty()) {
+                } else if (!publishedUavs && prepareUavAccess && scan.valid && !scan.uavTokens.empty()) {
                     struct DirectUavSeenEntry {
                         const void* list = nullptr;
                         UINT64 recGen = 0ull;
@@ -1645,7 +1659,7 @@ bool TryRecordTranslatedComputeOptimized(
                             curReclaimEp, curMirrorEp};
                     }
                 }
-                if (isDirectVis && (tableMayAccessUav || tableMayAccessTextureSrv)) {
+                if (isDirectVis && (prepareUavAccess || prepareTextureReads)) {
                     addDirectUavShadowTable(titleHandle, resolvedCount);
                 }
                 const pc_compat::d3d12_internal::TableResourceAccessSummary* tableAccessSummary =
@@ -1654,10 +1668,18 @@ bool TryRecordTranslatedComputeOptimized(
                         : nullptr;
                 maybeRefreshTableUma(
                     titleHandle, resolvedCount, scan.valid ? &scan : nullptr, preScannedTokens,
-                    tableMayAccessBufferSrv, tableMayAccessTextureSrv, tableAccessSummary, storedLeasePtr);
+                    prepareBufferReads, prepareTextureReads, tableAccessSummary, storedLeasePtr);
             }
-            return commitResolvedTable(
-                heapIdx, isSampler, resolvedCount, cbvVerified, true);
+            if (reused != nullptr) {
+                reused->preparedAccess |= pendingAccess;
+            } else if (dispatchTableCount < dispatchTables.size()) {
+                dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
+                    titleHandle, tableCount, heapIdx, isSampler, halfViewSig, resolvedCount,
+                    cbvVerified, rawUavDwordMask, requestedAccess, storedLeasePtr};
+            }
+            outHeapIndex = heapIdx;
+            outIsSampler = isSampler;
+            return true;
     };
 
     bool udOk = false;
@@ -1860,6 +1882,7 @@ bool TryRecordTranslatedComputeOptimized(
     std::array<pc_compat::scarlett_compute::ResolvedRootGpuVa, kMaxRootDescs> resolvedVas{};
     std::array<D3D12_GPU_DESCRIPTOR_HANDLE, kMaxRootDescs> boundedTables{};
     bool hasUmaPoolRoots = false;
+    const size_t rootWriterBegin = aliasWriters.size();
     for (size_t i = 0u; i < plan.rootDescriptors.size(); ++i) {
         const auto& rd = plan.rootDescriptors[i];
         if (rd.titleSlot == pc_compat::translated_shader_cache::kSlotDynamicTlasRegister &&
@@ -2014,6 +2037,7 @@ bool TryRecordTranslatedComputeOptimized(
         if (rootUav) addAliasWriter(rootWriter);
         resolvedVas[i] = std::move(resolved);
     }
+    const size_t rootWriterCount = aliasWriters.size() - rootWriterBegin;
 
     if (descriptors && state.viewHeap && (indexesGlobalHeap || needsBindlessUmaRefresh)) {
         // Only true bindless compute shaders dynamically index
@@ -2481,11 +2505,14 @@ bool TryRecordTranslatedComputeOptimized(
                 gpuTracker.AdvanceWriteEpoch(bufUav);
             }
         }
-        // Ensure every resolved buffer UAV writer (< 64 MiB clamped span) is also registered
-        // for submission-time GpuWrittenResourceTracker + NoteSubmittedGpuWriteOnUmaBuffer
-        // publication (covers direct-table/bindless/unclamped-NumElements UAVs cleanly).
+        // Root UAVs use this fallback. A live direct table can need a whole-resource
+        // alias check while its descriptor proves only a subrange of writes. Table
+        // publication records that descriptor range, and shadow copy-back records
+        // the destination range it actually copies.
         constexpr UINT64 kMaxDeferredBufUavSpan = 64ull * 1024ull * 1024ull;
-        for (const auto& w : aliasWriters) {
+        const auto rootWriters = std::span<const ComputeBufferAliasWriter>{aliasWriters}
+            .subspan(rootWriterBegin, rootWriterCount);
+        for (const auto& w : rootWriters) {
             if (!w.resource || w.end <= w.begin) continue;
             UINT64 end = w.end;
             if (end == UINT64_MAX || (end - w.begin) >= kMaxDeferredBufUavSpan) {

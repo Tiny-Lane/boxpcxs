@@ -303,6 +303,9 @@ struct OptResolvedTableInfo {
     UINT resolvedCount = 0u;
     bool cbvVerified = false;
     uint8_t rawUavDwordMask = 0u;
+    uint8_t preparedAccess = 0u;
+    // The command-list recording retains the lease through this dispatch.
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr;
 };
 
 bool IsBvh4Constructor(

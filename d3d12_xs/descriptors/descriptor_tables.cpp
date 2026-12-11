@@ -636,7 +636,7 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromUav(
 }
 
 void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
-    uint16_t relSlot,
+    UINT relSlot,
     const SlotBufferAccessInfo& slotInfo,
     const ScarlettResourceAddressRegistry* registry,
     bool regQuiescent,
@@ -657,7 +657,7 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
             slotInfo.nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
         if (slotInfo.textureResource != nullptr && isTextureDesc) {
             d3d12_internal::TextureAccessEntry texEntry{};
-            texEntry.slot = static_cast<UINT>(relSlot);
+            texEntry.slot = relSlot;
             texEntry.resource = slotInfo.textureResource;
             texEntry.titleAddr = slotInfo.textureTitleAddr;
             texEntry.nativeDesc = slotInfo.nativeDesc;
@@ -2226,7 +2226,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                             sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                         AppendSlotAccessToSummary(
-                                            static_cast<uint16_t>(relIdx), sInfo,
+                                            relIdx, sInfo,
                                             summaryReg, snapRegQuiescent, *accessSummary);
                                         if (isBufSrv) {
                                             if (tokenKind == kCpuMirrorKindLazySrv) {
@@ -2553,7 +2553,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         if (hitBufAccess.nativeBuffer != nullptr || hitBufAccess.unresolved != 0u ||
                                             hitBufAccess.isTextureView != 0u) {
                                             AppendSlotAccessToSummary(
-                                                static_cast<uint16_t>(relIdx), hitBufAccess,
+                                                relIdx, hitBufAccess,
                                                 summaryReg, snapRegQuiescent, *accessSummary);
                                             if (d3d12_internal::HasResourceAccessFlag(
                                                     hitBufAccess.flags, d3d12_internal::ResourceAccessFlags::ReadSrv)) {
@@ -2921,7 +2921,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     if (slotBufAccess.nativeBuffer != nullptr || slotBufAccess.unresolved != 0u ||
                                         slotBufAccess.isTextureView != 0u) {
                                         AppendSlotAccessToSummary(
-                                            static_cast<uint16_t>(relIdx), slotBufAccess,
+                                            relIdx, slotBufAccess,
                                             summaryReg, snapRegQuiescent, *accessSummary);
                                         if (d3d12_internal::HasResourceAccessFlag(
                                                 slotBufAccess.flags, d3d12_internal::ResourceAccessFlags::ReadSrv)) {
@@ -3111,7 +3111,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                     sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                 AppendSlotAccessToSummary(
-                                    static_cast<uint16_t>(relIdx), sInfo,
+                                    relIdx, sInfo,
                                     summaryReg, snapRegQuiescent, *accessSummary);
                                 if (isBufSrv) {
                                     accessSummary->hasCompleteBufferSrvGuards = false;

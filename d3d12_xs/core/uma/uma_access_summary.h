@@ -62,7 +62,7 @@ struct BufferAccessEntry {
     UINT64 nativeBaseOffset       = 0ull; // Projected offset inside nativeBuffer
     UINT64 byteOffset             = 0ull; // View start byte offset within backing
     UINT64 byteLength             = 0ull; // View byte span (0 => UnboundedSpan)
-    uint16_t relativeSlot         = 0u;   // Slot index relative to table base
+    UINT relativeSlot             = 0u;   // Slot index relative to table base
     uint16_t flags                = 0u;   // Bitmask of ResourceAccessFlags
     uint32_t elementStride        = 0u;   // Structured/typed element byte stride (0 if raw/untyped)
 };
@@ -132,7 +132,7 @@ struct TextureAccessEntry {
 struct UavAccessEntry {
     ID3D12Resource* resource = nullptr;
     ID3D12Resource* counterBuffer = nullptr;
-    uint16_t relativeSlot = 0u;
+    UINT relativeSlot = 0u;
     bool isBufferView = false;
     bool fetchedResourceDesc = false;
     bool rangeValid = false;

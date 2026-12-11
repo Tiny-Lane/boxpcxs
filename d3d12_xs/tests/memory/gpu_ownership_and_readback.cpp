@@ -619,6 +619,248 @@ int RunPostDispatchUavBarriers()
     return 0;
 }
 
+int RunSharedComputeTableAccess()
+{
+    using namespace d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    using Bridge = ScarlettDescriptorBridge;
+    namespace cache = translated_shader_cache;
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("shared table needs a D3D12 device");
+    if (!cache::PreciseDirectHeapEnabledByEnv()) return ReturnTestSkip("exact PCSH access flags disabled");
+
+    // A native no-op PSO isolates recording-time resource preparation from shader translation.
+    std::vector<uint8_t> bytecode;
+    D3D12_ROOT_PARAMETER nativeParam{};
+    nativeParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    nativeParam.Constants.Num32BitValues = 2u;
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.NumParameters = 1u;
+    rootDesc.pParameters = &nativeParam;
+    auto root = std::make_shared<scarlett_compute::RootSignatureCatalog::Entry>();
+    auto pso = std::make_shared<scarlett_compute::ComputePipelineRegistry::Entry>();
+    if (!CompileOracleCs50("[numthreads(1,1,1)] void main() {}", bytecode) ||
+        !SerializeOracleRootSignature(device.Get(), rootDesc, root->root)) {
+        return ReturnTestBlocked("shared table native shader or root signature setup failed");
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root->root.Get();
+    psoDesc.CS = {bytecode.data(), bytecode.size()};
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso->pipeline)))) {
+        return ReturnTestBlocked("shared table native compute PSO creation failed");
+    }
+
+    constexpr UINT kHeapSlots = 4u;
+    constexpr UINT kSpan = 2u;
+    constexpr UINT kBufferBytes = 256u;
+    constexpr UINT kUavOffset = 64u;
+    constexpr UINT kUavBytes = 128u;
+    alignas(32) std::array<Bridge::CpuMirrorToken, kHeapSlots> tokens{};
+    const UINT64 titleBase = reinterpret_cast<UINT64>(tokens.data());
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto bridge = std::make_shared<Bridge>(device.Get());
+    bridge->SetCpuCopyMirrorEnabled(true);
+    bridge->SetTranslatedHeapLayout(kHeapSlots, 0u);
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {titleBase, inc};
+    options.xboxGpu = {titleBase, inc};
+    options.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHeapSlots,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> views;
+    if (inc != sizeof(Bridge::CpuMirrorToken) || FAILED(bridge->CreateHeap(heapDesc, options, views)) ||
+        !views || views->DirectVisibleCount() < kHeapSlots) {
+        return ReturnTestBlocked("shared table needs a direct-visible descriptor mirror");
+    }
+
+    const D3D12_HEAP_PROPERTIES hp = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    D3D12_RESOURCE_DESC textureDesc{};
+    textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    textureDesc.Width = textureDesc.Height = 4u;
+    textureDesc.DepthOrArraySize = textureDesc.MipLevels = 1u;
+    textureDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    textureDesc.SampleDesc.Count = 1u;
+    const auto bufferDesc = test_fixtures::BufferDesc(kBufferBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ComPtr<ID3D12Resource> texture, buffer;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &textureDesc,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&texture))) ||
+        FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&buffer)))) {
+        return ReturnTestBlocked("shared table resource creation failed");
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.FirstElement = kUavOffset / sizeof(uint32_t);
+    uav.Buffer.NumElements = kUavBytes / sizeof(uint32_t);
+    uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    const UINT64 titleHandle = titleBase + inc;
+    if (FAILED(bridge->CreateShaderResourceView(texture.Get(), nullptr, {titleHandle})) ||
+        FAILED(bridge->CreateUnorderedAccessView(buffer.Get(), nullptr, &uav, {titleHandle + inc}))) {
+        return ReturnTestBlocked("shared table descriptor writes failed");
+    }
+
+    auto plan = std::make_shared<cache::TranslatedComputePlan>();
+    plan->viewHeapLimit = kHeapSlots;
+    plan->cs.userDataDwords = 2u;
+    plan->cs.userData = {{0u, 0u, cache::kRootKindTable, 0u, 0u}, {1u, 1u, cache::kRootKindTable, 0u, 0u}};
+    plan->cs.tableSpans = {
+        {0u, false, kSpan, kPcshTableAccessClassified | kPcshTableAccessTextureSrv},
+        {1u, false, kSpan, kPcshTableAccessClassified | kPcshTableAccessBufferUav},
+    };
+    plan->cs.psv0.parsed = plan->cs.psv0.dxilOpsParsed = true;
+    plan->cs.psv0.uavCount = 1u;
+    plan->cs.psv0.hasBufferUavWriteOp = true;
+    root->params.resize(2u);
+    for (auto& param : root->params) param.tableDescriptorCount = kSpan;
+    pso->root = pso->translatedRoot = root->root;
+    pso->translatedPlan = plan;
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> desktop;
+    constexpr auto kListType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (FAILED(device->CreateCommandAllocator(kListType, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, kListType, allocator.Get(), nullptr, IID_PPV_ARGS(&desktop)))) {
+        return ReturnTestBlocked("shared table recording setup failed");
+    }
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+        new ScarlettCommandList(std::move(desktop), allocator.Get(), false, nullptr), &ScarlettCommandList::Release);
+    const auto* vtable = GetScarlettCommandListVTable(false, true, false);
+    if (!list->stream.Initialize(vtable, 64u)) return ReturnTestBlocked("shared table stream initialization failed");
+    list->descriptors = bridge;
+    list->activeDesktopDescriptorHeaps[0] = views->NativeVisibleHeap();
+    list->activeDesktopDescriptorHeapCount = 1u;
+    list->computeRecording.BindComputeRootSignature(root->root.Get(), root);
+    list->computeRecording.BindComputePipeline(pso, pso->pipeline.Get());
+    list->computeRecording.StageDescriptorTable(0u, titleHandle);
+    list->computeRecording.StageDescriptorTable(1u, titleHandle);
+
+    // Slot 0 has no writer. Only slot 1 can register the table UAV; no root descriptor
+    // or global-heap scan can independently discover it and make the old code pass.
+    using DispatchFn = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, UINT, UINT, UINT);
+    std::bit_cast<DispatchFn>(vtable[0x70u / sizeof(FARPROC)])(list.get(), 1u, 1u, 1u);
+    const auto* side = cmdlist_core_detail::FindSideState(list.get());
+    const bool targeted = side && side->pendingBarrierCount == 1u &&
+        side->pendingBarriers[0].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV &&
+        side->pendingBarriers[0].UAV.pResource == buffer.Get();
+    bool whole = false;
+    std::vector<GpuWrittenResourceTracker::ByteRange> writes;
+    const bool recorded = uma_refresh_detail::AppendListDeferredGpuWriteRanges(list.get(), list->bindingIdentity,
+        list->recordingGeneration, buffer.Get(), 0u, kBufferBytes, writes, whole);
+    // The alias hazard may cover the backing buffer. Its other bytes still belong to the CPU.
+    const bool exact = recorded && !whole && writes.size() == 1u &&
+        writes.front().begin == kUavOffset && writes.front().end == kUavOffset + kUavBytes;
+    const bool direct = list->hasUnleasedDirectViewTable && list->dynamicTableLeases.empty();
+    const HRESULT close = ScarlettCommandList::Close(list.get());
+    GpuWrittenResourceTracker::Instance().ForgetResource(buffer.Get());
+    if (!direct || !targeted || !exact || FAILED(close)) {
+        std::printf("FAIL: shared compute table direct=%u targeted=%u recorded=%u whole=%u exact=%u close=0x%08lX\n",
+            static_cast<UINT>(direct), static_cast<UINT>(targeted), static_cast<UINT>(recorded),
+            static_cast<UINT>(whole), static_cast<UINT>(exact), static_cast<unsigned long>(close));
+        return kTestRcFail;
+    }
+    std::puts("PASS: shared compute table preserves the second root's targeted UAV barrier and exact deferred ownership");
+    return kTestRcPass;
+}
+
+int RunWideTableSlotOwnership()
+{
+    using namespace d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    using Bridge = ScarlettDescriptorBridge;
+    constexpr UINT kTailUav = 65536u;
+    constexpr UINT kTailSrv = kTailUav + 1u;
+    constexpr UINT kSlots = kTailSrv + 1u;
+    constexpr UINT kBufferBytes = 256u;
+    constexpr UINT kViewBytes = 16u;
+    constexpr UINT kTailOffset = 128u;
+
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Resource> buffer;
+    const auto hp = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const auto desc = test_fixtures::BufferDesc(kBufferBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (!CreateOracleD3D12Device(device) ||
+        FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)))) {
+        return ReturnTestBlocked("wide table ownership needs a D3D12 buffer");
+    }
+
+    std::vector<Bridge::CpuMirrorToken> tokens(kSlots);
+    const SIZE_T titleBase = reinterpret_cast<SIZE_T>(tokens.data());
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const auto bridgeOwner = std::make_unique<Bridge>(device.Get());
+    auto& bridge = *bridgeOwner;
+    bridge.SetCpuCopyMirrorEnabled(true);
+    // Keep one full title table and enough space for its immutable lease.
+    bridge.SetTranslatedHeapLayout(kSlots * 2u, 0u);
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {titleBase, inc};
+    options.xboxGpu = {titleBase, inc};
+    options.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> views;
+    if (inc != sizeof(Bridge::CpuMirrorToken) || FAILED(bridge.CreateHeap(heapDesc, options, views)) || !views) {
+        return ReturnTestBlocked("wide table descriptor heap setup failed");
+    }
+    const auto slot = [&](UINT index) { return D3D12_CPU_DESCRIPTOR_HANDLE{titleBase + SIZE_T{index} * inc}; };
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.NumElements = kViewBytes / sizeof(UINT);
+    uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    if (FAILED(bridge.CreateUnorderedAccessView(buffer.Get(), nullptr, &uav, slot(0u)))) return kTestRcFail;
+    // Slot 65,536 refers to the same resource as slot zero, but a different range.
+    uav.Buffer.FirstElement = kTailOffset / sizeof(UINT);
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer = {uav.Buffer.FirstElement, uav.Buffer.NumElements, 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    if (FAILED(bridge.CreateUnorderedAccessView(buffer.Get(), nullptr, &uav, slot(kTailUav))) ||
+        FAILED(bridge.CreateShaderResourceView(buffer.Get(), &srv, slot(kTailSrv)))) return kTestRcFail;
+
+    D3D12_GPU_DESCRIPTOR_HANDLE table{};
+    ComPtr<Bridge::DynamicTableLease> lease;
+    const HRESULT hr = bridge.ResolveGpuTableForTranslated(titleBase, kSlots, table,
+        nullptr, nullptr, nullptr, &lease, true);
+    if (FAILED(hr) || !lease || lease->Count() != kSlots) {
+        std::printf("FAIL: wide table lease hr=0x%08lX count=%u\n",
+            static_cast<unsigned long>(hr), lease ? lease->Count() : 0u);
+        return kTestRcFail;
+    }
+    const auto& summary = lease->ResourceAccessSummary();
+    const bool fullSlots = summary && summary->coveredSlotCount == kSlots && summary->uavEntries.size() == 2u &&
+        summary->uavEntries[0].relativeSlot == 0u && summary->uavEntries[1].relativeSlot == kTailUav &&
+        std::any_of(summary->bufferEntries.begin(), summary->bufferEntries.end(), [](const auto& entry) {
+            return entry.relativeSlot == kTailSrv &&
+                HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ReadSrv);
+        });
+
+    const int listStorage = 0;
+    const void* const listKey = &listStorage;
+    constexpr UINT64 kIdentity = 31000ull;
+    RecordListDeferredLeaseUavWrites(device.Get(), listKey, kIdentity, 1u, lease.Get());
+    const UmaSubmittedListKey submitted{listKey, kIdentity};
+    PublishTestSubmissionGpuWrites(device.Get(), std::span(&submitted, 1u));
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    bool whole = false;
+    std::vector<GpuWrittenResourceTracker::ByteRange> writes;
+    const bool exact = tracker.GetRangeSnapshot(buffer.Get(), writes, whole) == S_OK && !whole &&
+        writes.size() == 2u && writes[0].begin == 0u && writes[0].end == kViewBytes &&
+        writes[1].begin == kTailOffset && writes[1].end == kTailOffset + kViewBytes;
+    ForgetUmaListRefs(listKey);
+    tracker.ForgetResource(buffer.Get());
+    if (!fullSlots || !exact) {
+        std::printf("FAIL: wide table fullSlots=%u exactDeferred=%u\n",
+            static_cast<UINT>(fullSlots), static_cast<UINT>(exact));
+        return kTestRcFail;
+    }
+    std::puts("PASS: wide table retains SRV and UAV slot identities above 65535 and publishes both write ranges");
+    return kTestRcPass;
+}
+
 // Parameterized concurrent CBV GPU readback (root wrap, table wrap, first-touch).
 int RunConcurrentCbvGpuReadback(bool wrap, bool tables = false)
 {
@@ -1954,6 +2196,14 @@ void RegisterGpuOwnershipAndReadbackCases(std::vector<pc_compat::test_runner::Ca
         "post-dispatch-uav-barriers", "memory", "gpu-ownership,uav", kDepGpu, true, true, false,
         "Post-dispatch UAV barriers GPU oracle",
         []() { return RunPostDispatchUavBarriers(); }));
+    cases.push_back(MakeCaseSpec(
+        "shared-compute-table-access", "memory", "gpu-ownership,uav", kDepGpu, true, true, false,
+        "Shared compute table preserves separately classified access preparation",
+        &RunSharedComputeTableAccess));
+    cases.push_back(MakeCaseSpec(
+        "wide-table-slot-ownership", "memory", "gpu-ownership,uav", kDepGpu, true, true, false,
+        "Wide descriptor leases preserve slot identity through GPU ownership publication",
+        &RunWideTableSlotOwnership));
     cases.push_back(MakeCaseSpec(
         "cbv-wrap-root-readback", "memory", "readback,cbv", kDepGpu, true, true, false,
         "Concurrent CBV wrap root GPU readback",

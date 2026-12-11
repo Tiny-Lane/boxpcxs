@@ -4444,7 +4444,7 @@ private:
         const BufferViewProjection& projection) noexcept;
 
     static void AppendSlotAccessToSummary(
-        uint16_t relSlot,
+        UINT relSlot,
         const SlotBufferAccessInfo& slotInfo,
         const ScarlettResourceAddressRegistry* registry,
         bool regQuiescent,

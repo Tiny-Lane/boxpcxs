@@ -2980,11 +2980,11 @@ void RecordListDeferredLeaseUavWrites(
             if (accessSummary) {
                 const auto& storedEntries = accessSummary->uavEntries;
                 while (storedIdx < storedEntries.size() &&
-                       storedEntries[storedIdx].relativeSlot < static_cast<uint16_t>(binding.slot)) {
+                       storedEntries[storedIdx].relativeSlot < binding.slot) {
                     ++storedIdx;
                 }
                 if (storedIdx < storedEntries.size() &&
-                    storedEntries[storedIdx].relativeSlot == static_cast<uint16_t>(binding.slot) &&
+                    storedEntries[storedIdx].relativeSlot == binding.slot &&
                     storedEntries[storedIdx].resource == binding.resource) {
                     storedFacts = &storedEntries[storedIdx];
                 }
