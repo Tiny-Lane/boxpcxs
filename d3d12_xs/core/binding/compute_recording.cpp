@@ -619,10 +619,13 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
                 return rejectOrMock("descriptor-heap-not-bound", &counters.skippedUnresolvedTable);
             }
             if (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && refreshTableUmaBuffers) {
-                refreshTableUmaBuffers(
+                const HRESULT refreshHr = refreshTableUmaBuffers(
                     refreshTableUmaBuffersContext, descriptors, stagedTables_[i].titleHandle, resolvedCount,
                     pendingTableLeases[i] ? pendingTableLeases[i]->ResourceAccessSummary().get() : nullptr,
                     pendingTableLeases[i].Get());
+                if (FAILED(refreshHr)) {
+                    return {DispatchOutcome::StrictRejected, refreshHr, "table-uma-refresh-failed"};
+                }
             }
             tableUsedDynamicLease[i] = (pendingTableLeases[i] != nullptr);
             if (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !tableUsedDynamicLease[i]) {

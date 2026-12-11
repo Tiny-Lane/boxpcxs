@@ -146,7 +146,7 @@ struct UavAccessEntry {
 // Fail-closed soundness contracts:
 //   - Contract A (`IsAccessSummaryMirrorCurrent`): P02 buffer-SRV mirror
 //     equivalence over immutable published lease bindings (`bufferSrvRecordGuards`,
-//     `hasUnresolvedBufferSrv`, `hasLazyBufferSrv`, plus P02 `BufferMutationEpoch`
+//     `hasLazyBufferSrv`, plus P02 `BufferMutationEpoch`
 //     re-peeking in `TryRefreshTableUmaBuffersFromSummaryImpl`).
 //   - Contract B (`IsAccessSummaryTextureSourceCurrent`): R142 current title UMA
 //     texture source validity for `SyncTranslatedTableUmaTextures` and `summaryNoTex`,
@@ -156,10 +156,8 @@ struct UavAccessEntry {
 //     `mirrorHistory`/pending-VA guards when `hasPendingRaw`, and quiescent
 //     unchanged `registryTextureMutationEpoch`.
 //   - General consumers fall back to exact scan when hasDynamicOrUnresolvedSlot == true.
-//   - Buffer-SRV UMA refresh (P02) may consume the summary whenever
-//     hasUnresolvedBufferSrv == false and IsAccessSummaryMirrorCurrent(...) holds;
-//     non-buffer NULL / texture / DeferredUmaTex / CBV slots do not poison
-//     hasUnresolvedBufferSrv.
+//   - P02 can consume certified buffer views outside the unresolved slots.
+//     Unresolved slots in the requested range require fresh token inspection.
 //   - When registryBufferMutationEpoch has advanced, P02 re-peeks bufferEntries
 //     via TryPeek*Metadata instead of falling back to a full descriptor scan.
 struct BufferSrvRecordGuard {
@@ -170,6 +168,18 @@ struct BufferSrvRecordGuard {
 struct PendingVaShardGuard {
     uint16_t vaShard = 0u;
     uint64_t vaEpoch = 0ull;
+};
+
+enum class UnresolvedBufferSrvReason : uint8_t {
+    PendingRaw,
+    MissingMirrorView,
+    MissingNativeView,
+    MissingSourceWindow,
+};
+
+struct UnresolvedBufferSrv {
+    UINT slot = 0u;
+    UnresolvedBufferSrvReason reason{};
 };
 
 struct TableResourceAccessSummary {
@@ -188,9 +198,13 @@ struct TableResourceAccessSummary {
     uint32_t coveredSlotCount             = 0u;   // == lease->Count()
     uint32_t bufferReadCount              = 0u;   // Count of ReadSrv entries in bufferEntries
     uint32_t pendingRawSlotCount           = 0u;   // Count of PendingRaw slots in [0, coveredSlotCount)
+    UINT64 sourceTableHandle               = 0ull; // Title GPU handle used to publish this summary
+    UINT64 sourceCpuHandle                 = 0ull; // First authored mirror slot, independent of the GPU handle
+    UINT64 sourceHeapGeneration            = 0ull;
+    UINT sourceCpuStride                   = 0u;
     bool hasPendingRaw                    = false;
     bool hasDynamicOrUnresolvedSlot       = false; // true => general consumer falls back to exact token scan
-    bool hasUnresolvedBufferSrv           = false; // true => P02 buffer-SRV refresh MUST fall back to exact scan
+    bool hasUnknownBufferSrvCoverage      = false; // per-slot classification could not be retained
     bool hasCompleteBufferBackingProof    = false; // At capture, every ReadSrv has an exact registered range or a negative registration proof
     bool hasLazyBufferSrv                 = false; // true => ReadSrv came from a materialized LazySrv handle
     bool hasCompleteBufferSrvGuards       = false; // true => every ReadSrv entry is guarded by bufferSrvRecordGuards
@@ -205,6 +219,8 @@ struct TableResourceAccessSummary {
 
     // Buffer accesses sorted by (nativeBuffer, bindingToken, byteOffset, relativeSlot).
     std::vector<BufferAccessEntry> bufferEntries;
+    // Unresolved buffer candidates in ascending descriptor-slot order.
+    std::vector<UnresolvedBufferSrv> unresolvedBufferSrvs;
     // Texture SRV/UAV accesses in ascending slot order (publication order).
     std::vector<TextureAccessEntry> textureEntries;
     // Published UAV parse facts in ascending relativeSlot order.
@@ -214,6 +230,22 @@ struct TableResourceAccessSummary {
     // Deduplicated per-shard VA epochs guarding all PendingRaw slots (buffer, texture, deferred-tex).
     std::vector<PendingVaShardGuard> pendingVaShardGuards;
     [[nodiscard]] bool HasBufferReads() const noexcept { return bufferReadCount != 0u; }
+    [[nodiscard]] bool HasUnresolvedBufferSrvs() const noexcept
+    {
+        return hasUnknownBufferSrvCoverage || !unresolvedBufferSrvs.empty();
+    }
+
+    void NoteUnresolvedBufferSrv(UINT slot, UnresolvedBufferSrvReason reason) noexcept
+    {
+        hasDynamicOrUnresolvedSlot = true;
+        if (hasUnknownBufferSrvCoverage) return;
+        try {
+            unresolvedBufferSrvs.push_back({slot, reason});
+        } catch (...) {
+            hasUnknownBufferSrvCoverage = true;
+            unresolvedBufferSrvs.clear();
+        }
+    }
 };
 
 using TableResourceAccessSummaryPtr = std::shared_ptr<const TableResourceAccessSummary>;

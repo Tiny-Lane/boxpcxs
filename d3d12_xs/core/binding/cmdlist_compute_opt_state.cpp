@@ -211,7 +211,7 @@ void ScopedFallbackComputeUavShadowSync::Finish(bool recordedNative) noexcept
     synced.clear();
 }
 
-void RefreshComputeTableUmaBuffersTrampoline(
+HRESULT RefreshComputeTableUmaBuffersTrampoline(
     void* context,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
@@ -221,16 +221,18 @@ void RefreshComputeTableUmaBuffersTrampoline(
 {
     const auto* refreshCtx = static_cast<const UmaBufferRefreshContext*>(context);
     if (!refreshCtx) {
-        return;
+        return S_OK;
     }
     if (refreshCtx->resourceRegistry) {
-        RefreshComputeTableUmaBuffersSmart(
+        const HRESULT hr = RefreshComputeTableUmaBuffersSmart(
             *refreshCtx, descriptors, titleHandle, tableCount, accessSummary, accessLease);
+        if (FAILED(hr)) return hr;
     }
     if (g_currentFallbackUavShadowSync && descriptors) {
         g_currentFallbackUavShadowSync->CollectAndPreSync(
             descriptors, titleHandle, tableCount);
     }
+    return S_OK;
 }
 
 void OptComputeListState::InvalidateBindFilter() noexcept

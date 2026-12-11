@@ -211,7 +211,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
 
         const auto stBefore = SnapshotUmaBufferRefreshStats();
         UINT synced = 99u;
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &zeroSum, 4u, &synced) || synced != 0u) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &zeroSum, 4u, &synced) != S_OK || synced != 0u) {
             return CaseResult::Fail("Zero-read summary did not succeed cleanly");
         }
         const auto stAfter = SnapshotUmaBufferRefreshStats();
@@ -277,7 +277,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         resolvedSum.bufferEntries = {e0, e1, e2, eAlias};
 
         const auto st0 = SnapshotUmaBufferRefreshStats();
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &resolvedSum, 4u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &resolvedSum, 4u) != S_OK) {
             return CaseResult::Fail("ResolvedBacking summary first bind failed");
         }
         const auto st1 = SnapshotUmaBufferRefreshStats();
@@ -298,7 +298,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         }
 
         // Second bind on same list must hit O(1) summaryDedupHits.
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &resolvedSum, 4u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &resolvedSum, 4u) != S_OK) {
             return CaseResult::Fail("ResolvedBacking summary repeat bind failed");
         }
         const auto st2 = SnapshotUmaBufferRefreshStats();
@@ -310,7 +310,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         UmaBufferRefreshContext ctx2 = ctx1;
         ctx2.listKey = listKey2;
         ctx2.listIdentity = 8102ull;
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &resolvedSum, 4u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &resolvedSum, 4u) != S_OK) {
             return CaseResult::Fail("Cross-list summaryPlanCache reuse failed");
         }
         SubmissionUmaPlan plan2{};
@@ -344,7 +344,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         tail.byteOffset = e2.byteOffset;
         tail.byteLength = e2.byteLength;
         const auto beforeCapture = SnapshotUmaBufferRefreshStats();
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &capture, capture.coveredSlotCount)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &capture, capture.coveredSlotCount) != S_OK) {
             return CaseResult::Fail("Wide captured summary bind failed");
         }
         const auto afterCapture = SnapshotUmaBufferRefreshStats();
@@ -358,8 +358,8 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         }
 
         ForgetUmaListRefs(listKey2);
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &capture, 1u, nullptr, nullptr,
-                                                  capture.coveredSlotCount - 1u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &capture, 1u, nullptr, nullptr,
+                                                  capture.coveredSlotCount - 1u) != S_OK) {
             return CaseResult::Fail("Wide captured summary tail slice failed");
         }
         SubmissionUmaPlan tailCapture{};
@@ -408,7 +408,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             ResourceAccessFlagBits(ResourceAccessFlags::ProjectedBuffer));
 
         unresSum.bufferEntries = {uUnproj, uProj};
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &unresSum, 2u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &unresSum, 2u) != S_OK) {
             return CaseResult::Fail("Unresolved unprojected+projected summary failed");
         }
         SubmissionUmaPlan planUnres{};
@@ -460,27 +460,24 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
                                  const char* label,
                                  UINT64 UmaBufferRefreshStats::*bucketField) -> bool {
             const auto b = SnapshotUmaBufferRefreshStats();
-            const bool handled = TryRefreshTableUmaBuffersFromSummary(testCtx, &bridge, &s, reqCount);
+            const HRESULT hr = TryRefreshTableUmaBuffersFromSummary(testCtx, &bridge, &s, reqCount);
             const auto a = SnapshotUmaBufferRefreshStats();
-            return !handled && (a.summaryFallbacks == b.summaryFallbacks + 1ull) &&
+            return hr == S_FALSE && (a.summaryFallbacks == b.summaryFallbacks + 1ull) &&
                    (a.*bucketField == b.*bucketField + 1ull) && label != nullptr;
         };
 
-        // P02-B: non-buffer unresolved slots (hasDynamicOrUnresolvedSlot) must NOT poison
-        // buffer-SRV refresh when hasUnresolvedBufferSrv is false; only hasUnresolvedBufferSrv
-        // fails closed into summaryFbUnresolvedBufSrv.
+        // Non-buffer unresolved slots have no effect on the buffer access proof.
         auto sDyn = makeValidSummary();
         sDyn.hasDynamicOrUnresolvedSlot = true;
-        sDyn.hasUnresolvedBufferSrv = false;
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &sDyn, 4u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &sDyn, 4u) != S_OK) {
             return CaseResult::Fail("Non-buffer hasDynamicOrUnresolvedSlot unexpectedly poisoned buffer-SRV refresh");
         }
 
         auto sUnresBuf = makeValidSummary();
-        sUnresBuf.hasUnresolvedBufferSrv = true;
+        sUnresBuf.hasUnknownBufferSrvCoverage = true;
         if (!checkFallback(ctx1, sUnresBuf, 4u, "unresolved-buf-srv",
                            &UmaBufferRefreshStats::summaryFbUnresolvedBufSrv)) {
-            return CaseResult::Fail("hasUnresolvedBufferSrv did not fail closed into summaryFbUnresolvedBufSrv");
+            return CaseResult::Fail("Missing buffer slot coverage did not request exact token scanning");
         }
 
         auto sShort = makeValidSummary();
@@ -528,18 +525,21 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         {
             using Bridge = pc_compat::ScarlettDescriptorBridge;
             constexpr UINT kSlots = 8u;
-            constexpr UINT kStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+            const UINT cpuStride =
+                device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            constexpr UINT kGpuStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+            constexpr UINT64 kGpuBase = 0x1200'0000'0000ull;
             ScopedVirtualMem heapMem;
-            if (!heapMem.Allocate(SIZE_T{kSlots} * kStride)) {
+            if (!heapMem.Allocate(SIZE_T{kSlots} * cpuStride)) {
                 return CaseResult::Fail("VirtualAlloc failed for RefreshScannedTableUmaBuffers lease test");
             }
             auto* const tokPtr = static_cast<Bridge::CpuMirrorToken*>(heapMem.ptr);
-            std::memset(tokPtr, 0, SIZE_T{kSlots} * kStride);
+            std::memset(tokPtr, 0, SIZE_T{kSlots} * cpuStride);
             const SIZE_T visBase = reinterpret_cast<SIZE_T>(tokPtr);
 
             Bridge::HeapOptions hOpts{};
-            hOpts.xboxCpu = {visBase, kStride};
-            hOpts.xboxGpu = {visBase, kStride};
+            hOpts.xboxCpu = {visBase, cpuStride};
+            hOpts.xboxGpu = {kGpuBase, kGpuStride};
             hOpts.mirrorXboxCpu = true;
             D3D12_DESCRIPTOR_HEAP_DESC hd{
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots,
@@ -550,7 +550,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             }
 
             // Slot 0: bogus LazySrv token -> ResolveGpuTableForTranslated(..., requireFullSpan=false)
-            // succeeds with hasUnresolvedBufferSrv == true on the lease summary.
+            // succeeds with an unresolved Buffer SRV on the lease summary.
             tokPtr[0].magic = Bridge::kCpuMirrorTokenMagic;
             tokPtr[0].kindAndGen = (1u << 4u) | Bridge::kCpuMirrorKindLazySrv;
             tokPtr[0].view.recordId = 0x7FFFFFFFu;
@@ -560,20 +560,21 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             D3D12_GPU_DESCRIPTOR_HANDLE dynGpu{};
             ComPtr<Bridge::DynamicTableLease> unresLease;
             if (FAILED(bridge.ResolveGpuTableForTranslated(
-                    visBase, 1u, dynGpu, nullptr, nullptr, nullptr, &unresLease, /*requireFullSpan=*/false)) ||
+                    kGpuBase, 1u, dynGpu, nullptr, nullptr, nullptr, &unresLease, /*requireFullSpan=*/false)) ||
                 !unresLease || !unresLease->ResourceAccessSummary() ||
-                !unresLease->ResourceAccessSummary()->hasUnresolvedBufferSrv) {
-                return CaseResult::Fail("Failed to build lease with hasUnresolvedBufferSrv=true");
+                !unresLease->ResourceAccessSummary()->HasUnresolvedBufferSrvs()) {
+                return CaseResult::Fail("Failed to build lease with an unresolved Buffer SRV");
             }
             const auto stScanUnres0 = SnapshotUmaBufferRefreshStats();
             static_cast<void>(cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
-                ctx1, &bridge, visBase, 1u, nullptr, {},
+                ctx1, &bridge, kGpuBase, 1u, nullptr, {},
                 unresLease->ResourceAccessSummary().get(), unresLease.Get()));
             const auto stScanUnres1 = SnapshotUmaBufferRefreshStats();
             if (stScanUnres1.summaryFallbacks <= stScanUnres0.summaryFallbacks ||
                 stScanUnres1.summaryFbUnresolvedBufSrv <= stScanUnres0.summaryFbUnresolvedBufSrv) {
                 return CaseResult::Fail("RefreshScannedTableUmaBuffers masked summaryFbUnresolvedBufSrv");
             }
+            unresLease.Reset();
 
             // Slot 1: valid buffer SRV with coveredSlotCount=1 requested with refreshCount=4 -> summaryFbRangeShort.
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
@@ -583,24 +584,99 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             srvDesc.Buffer.FirstElement = 0ull;
             srvDesc.Buffer.NumElements = static_cast<UINT>(kBufBytes / 4ull);
             srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-            bridge.CreateShaderResourceView(bufA.Get(), &srvDesc, {visBase + kStride});
+            bridge.CreateShaderResourceView(bufA.Get(), &srvDesc, {visBase + cpuStride});
+
+            ComPtr<Bridge::DynamicTableLease> splitLease;
+            if (FAILED(bridge.ResolveGpuTableForTranslated(
+                    kGpuBase, 2u, dynGpu, nullptr, nullptr, nullptr, &splitLease, /*requireFullSpan=*/false)) ||
+                !splitLease || !splitLease->ResourceAccessSummary()) {
+                return CaseResult::Fail("Failed to build two-slot summary with one unresolved SRV");
+            }
+            const auto& splitSummary = *splitLease->ResourceAccessSummary();
+            if (splitSummary.unresolvedBufferSrvs.size() != 1u || splitSummary.unresolvedBufferSrvs[0].slot != 0u ||
+                splitSummary.unresolvedBufferSrvs[0].reason != UnresolvedBufferSrvReason::MissingMirrorView ||
+                splitSummary.sourceTableHandle != kGpuBase ||
+                splitSummary.sourceCpuHandle != visBase || splitSummary.sourceCpuStride != cpuStride) {
+                return CaseResult::Fail("Summary lost the unknown slot or its actual CPU mirror address");
+            }
+            UmaBufferRefreshContext splitCtx = ctx1;
+            splitCtx.listKey = listKey3;
+            splitCtx.listIdentity = 8103ull;
+            const UmaSubmittedListKey splitKeys[] = {{listKey3, 8103ull, 1ull}};
+            ForgetUmaListRefs(listKey3);
+            const auto beforeSplit = SnapshotUmaBufferRefreshStats();
+            if (TryRefreshTableUmaBuffersFromSummary(splitCtx, &bridge, &splitSummary, 1u, nullptr,
+                    splitLease.Get(), 1u) != S_OK ||
+                SnapshotUmaBufferRefreshStats().tableScans != beforeSplit.tableScans) {
+                return CaseResult::Fail("Unknown slot outside the requested slice forced a token scan");
+            }
+            SubmissionUmaPlan splitPlan{};
+            BuildSubmissionUmaPlan(device, splitKeys, false, splitPlan);
+            ForgetUmaListRefs(listKey3);
+            if (splitPlan.entries.size() != 1u || splitPlan.entries[0].nativeBuffer != bufA.Get() ||
+                splitPlan.entries[0].begin != 0ull || splitPlan.entries[0].end != kBufBytes) {
+                return CaseResult::Fail("Certified slice did not register the known buffer's range");
+            }
+
+            // Recreate the missing slot with a valid overlapping SRV. The
+            // synthetic snapshot still describes only the other slot, whose
+            // real lease remains alive throughout the sparse refresh.
+            auto overlap = srvDesc;
+            overlap.Buffer.FirstElement = 1024ull;
+            overlap.Buffer.NumElements = 256u;
+            bridge.CreateShaderResourceView(bufA.Get(), &overlap, {visBase});
+            auto mixed = splitSummary;
+            mixed.requiresRetainingLease = false;
+            mixed.summaryId = NextTableResourceAccessSummaryId();
+            const auto currentMirror = bridge.ReadMirrorMetadataVersion();
+            mixed.mirrorDirectVersion = currentMirror.mirror;
+            mixed.mirrorTopologyVersion = currentMirror.topology;
+            mixed.mirrorRecordsVersion = currentMirror.records;
+            mixed.mirrorHistoryVersion = currentMirror.history;
+            // A content-shared lease can arrive from another table. Only its
+            // immutable buffer ranges can be reused without its source.
+            const auto beforeOtherSource = SnapshotUmaBufferRefreshStats();
+            if (TryRefreshTableUmaBuffersFromSummary(splitCtx, &bridge, &mixed, 2u, nullptr,
+                    nullptr, 0u, kGpuBase + kGpuStride) != S_FALSE ||
+                SnapshotUmaBufferRefreshStats().tableScans != beforeOtherSource.tableScans) {
+                return CaseResult::Fail("Hybrid refresh read unresolved slots at the wrong table handle");
+            }
+            const auto beforeMixed = SnapshotUmaBufferRefreshStats();
+            if (TryRefreshTableUmaBuffersFromSummary(splitCtx, &bridge, &mixed, 2u, nullptr,
+                    nullptr, 0u, kGpuBase) != S_OK) {
+                return CaseResult::Fail("Hybrid refresh did not inspect the newly available slot");
+            }
+            const auto afterMixed = SnapshotUmaBufferRefreshStats();
+            SubmissionUmaPlan mixedPlan{};
+            BuildSubmissionUmaPlan(device, splitKeys, false, mixedPlan);
+            ForgetUmaListRefs(listKey3);
+            if (afterMixed.tableBufferSrvsSeen != beforeMixed.tableBufferSrvsSeen + 1ull ||
+                afterMixed.summaryFallbacks != beforeMixed.summaryFallbacks || mixedPlan.entries.size() != 1u ||
+                mixedPlan.entries[0].nativeBuffer != bufA.Get() || mixedPlan.entries[0].begin != 0ull ||
+                mixedPlan.entries[0].end != kBufBytes) {
+                return CaseResult::Fail("Hybrid refresh rescanned proven slots or lost exact overlap coalescing");
+            }
+            // The eight-slot heap has only three dynamic slots. Keep each
+            // lease alive through consumption, then free it before the next fixture.
+            splitLease.Reset();
 
             ComPtr<Bridge::DynamicTableLease> shortLease;
             if (FAILED(bridge.ResolveGpuTableForTranslated(
-                    visBase + kStride, 1u, dynGpu, nullptr, nullptr, nullptr, &shortLease)) ||
+                    kGpuBase + kGpuStride, 1u, dynGpu, nullptr, nullptr, nullptr, &shortLease)) ||
                 !shortLease || !shortLease->ResourceAccessSummary() ||
                 shortLease->ResourceAccessSummary()->coveredSlotCount != 1u) {
                 return CaseResult::Fail("Failed to build 1-slot lease for summaryFbRangeShort test");
             }
             const auto stScanShort0 = SnapshotUmaBufferRefreshStats();
             static_cast<void>(cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
-                ctx1, &bridge, visBase + kStride, 4u, nullptr, {},
+                ctx1, &bridge, visBase + cpuStride, 4u, nullptr, {},
                 shortLease->ResourceAccessSummary().get(), shortLease.Get()));
             const auto stScanShort1 = SnapshotUmaBufferRefreshStats();
             if (stScanShort1.summaryFallbacks <= stScanShort0.summaryFallbacks ||
                 stScanShort1.summaryFbRangeShort <= stScanShort0.summaryFbRangeShort) {
                 return CaseResult::Fail("RefreshScannedTableUmaBuffers masked summaryFbRangeShort");
             }
+            shortLease.Reset();
 
             // The UINT twin changes format but keeps the exact byte window.
             // Consume its lease summary through the normal table refresh path.
@@ -611,18 +687,18 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             halfDesc.Buffer.FirstElement = kHalfFirstElement;
             halfDesc.Buffer.NumElements = kHalfElements;
             halfDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-            const SIZE_T halfHandle = visBase + 2u * kStride;
+            const SIZE_T halfHandle = visBase + 2u * cpuStride;
             bridge.CreateShaderResourceView(bufA.Get(), &halfDesc, {halfHandle});
             const uint32_t halfSlots[] = {0u};
             ComPtr<Bridge::DynamicTableLease> halfLease;
             if (FAILED(bridge.ResolveGpuTableForTranslated(
-                    halfHandle, 1u, dynGpu, nullptr, nullptr, nullptr, &halfLease,
+                    kGpuBase + 2u * kGpuStride, 1u, dynGpu, nullptr, nullptr, nullptr, &halfLease,
                     /*requireFullSpan=*/true, /*requireCbvSnapshot=*/false, halfSlots)) ||
                 !halfLease || !halfLease->ResourceAccessSummary()) {
                 return CaseResult::Fail("Failed to build HalfView lease summary");
             }
             const auto* halfSummary = halfLease->ResourceAccessSummary().get();
-            if (halfSummary->hasUnresolvedBufferSrv || halfSummary->bufferEntries.size() != 1u ||
+            if (halfSummary->HasUnresolvedBufferSrvs() || halfSummary->bufferEntries.size() != 1u ||
                 halfSummary->bufferEntries.front().elementStride != 2u) {
                 return CaseResult::Fail("Published HalfView buffer remained unresolved");
             }
@@ -630,7 +706,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             halfCtx.listKey = listKey3;
             halfCtx.listIdentity = 8103ull;
             const auto beforeNoLease = SnapshotUmaBufferRefreshStats();
-            if (TryRefreshTableUmaBuffersFromSummary(halfCtx, &bridge, halfSummary, 1u) ||
+            if (TryRefreshTableUmaBuffersFromSummary(halfCtx, &bridge, halfSummary, 1u) != S_FALSE ||
                 SnapshotUmaBufferRefreshStats().summaryFbBackingExpired != beforeNoLease.summaryFbBackingExpired + 1u) {
                 return CaseResult::Fail("Lease-backed summary accepted without its retaining lease");
             }
@@ -660,7 +736,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         }
         {
             const auto b = SnapshotUmaBufferRefreshStats();
-            const bool handled = TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &sStaleReg, 4u);
+            const bool handled = TryRefreshTableUmaBuffersFromSummary(ctx1, &bridge, &sStaleReg, 4u) == S_OK;
             const auto a = SnapshotUmaBufferRefreshStats();
             if (!handled || a.summaryFallbacks != b.summaryFallbacks) {
                 return CaseResult::Fail("Valid buffer under advanced BufferMutationEpoch failed to re-peek live");
@@ -675,6 +751,34 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         if (!checkFallback(ctx1, sBogusProj, 4u, "stale-proj-token",
                            &UmaBufferRefreshStats::summaryFbBindingStale)) {
             return CaseResult::Fail("Stale projected bindingToken under advanced BufferMutationEpoch did not fail closed into summaryFbBindingStale");
+        }
+
+        // Force the re-resolved plan branch. The second range passes plan
+        // construction but has a stale token when the native refresh runs.
+        auto partial = makeValidSummary();
+        partial.registryBufferMutationEpoch = registry->BufferMutationEpoch();
+        auto invalid = partial.bufferEntries.front();
+        invalid.bindingToken = UINT64_MAX;
+        invalid.relativeSlot = 1u;
+        invalid.byteOffset = 8192ull;
+        partial.bufferEntries.push_back(invalid);
+        ++partial.bufferReadCount;
+        auto partialCtx = ctx1;
+        partialCtx.listKey = listKey3;
+        partialCtx.listIdentity = 8103ull;
+        ForgetUmaListRefs(listKey3);
+        const auto beforePartial = SnapshotUmaBufferRefreshStats();
+        const HRESULT partialHr = TryRefreshTableUmaBuffersFromSummary(partialCtx, &bridge, &partial, 2u);
+        const auto afterPartial = SnapshotUmaBufferRefreshStats();
+        SubmissionUmaPlan partialPlan{};
+        const UmaSubmittedListKey partialKeys[] = {{listKey3, 8103ull, 1ull}};
+        BuildSubmissionUmaPlan(device, partialKeys, false, partialPlan);
+        ForgetUmaListRefs(listKey3);
+        if (partialHr != HRESULT_FROM_WIN32(ERROR_RETRY) ||
+            afterPartial.summarySpanRefreshFailed != beforePartial.summarySpanRefreshFailed + 1ull ||
+            partialPlan.entries.size() != 1u || partialPlan.entries[0].nativeBuffer != bufA.Get() ||
+            partialPlan.entries[0].begin != 0ull || partialPlan.entries[0].end != 4096ull) {
+            return CaseResult::Fail("Failed range was reported handled or discarded the earlier successful UMA registration");
         }
     }
 
@@ -773,7 +877,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         attrSum.bufferEntries = {eRegA, eUnreg2};
 
         // Warm summaryPlanCache, summaryDedup, and CmdListBindingCache at curEp.
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u) != S_OK) {
             return CaseResult::Fail("Subtest 6 initial summary bind failed");
         }
 
@@ -783,7 +887,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             UmaBufferRefreshContext ctxExt = ctx4;
             ctxExt.listGeneration = 2ull;
             const auto b = SnapshotUmaBufferRefreshStats();
-            if (!TryRefreshTableUmaBuffersFromSummary(ctxExt, &bridge, &attrSum, 4u)) {
+            if (TryRefreshTableUmaBuffersFromSummary(ctxExt, &bridge, &attrSum, 4u) != S_OK) {
                 return CaseResult::Fail("Subtest 6a external-write summary bind failed");
             }
             const auto a = SnapshotUmaBufferRefreshStats();
@@ -791,7 +895,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
                 return CaseResult::Fail("Intra-list listGeneration bump did not increment attrDedupInvalidExternalWrite");
             }
             // Re-warm summaryDedup at listGeneration=1 for 6b.
-            if (!TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u)) {
+            if (TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u) != S_OK) {
                 return CaseResult::Fail("Subtest 6a re-warm failed");
             }
         }
@@ -813,7 +917,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         }
         {
             const auto b = SnapshotUmaBufferRefreshStats();
-            if (!TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u)) {
+            if (TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u) != S_OK) {
                 return CaseResult::Fail("Subtest 6b unrelated-epoch summary bind failed");
             }
             const auto a = SnapshotUmaBufferRefreshStats();
@@ -830,7 +934,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         if (!regExtra2.Valid()) {
             return CaseResult::Fail("Subtest 6c local buffer registration failed");
         }
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u) ||
+        if (TryRefreshTableUmaBuffersFromSummary(ctx4, &bridge, &attrSum, 4u) != S_OK ||
             !hasDeferredSpan(bufA.Get(), memA.Address()) || !hasDeferredSpan(bufExtra2.Get(), memExtra2.Address())) {
             return CaseResult::Fail("Subtest 6c newly registered backing is missing from submission");
         }
@@ -883,7 +987,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             // of the same-list summary deduplication.
             ctx7.listGeneration = generation;
             ctx7.listRecordingGeneration = generation;
-            if (!TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumP, 4u)) {
+            if (TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumP, 4u) != S_OK) {
                 return CaseResult::Fail("Subtest 7 same-epoch summary bind failed");
             }
             const auto now = SnapshotUmaBufferRefreshStats();
@@ -898,7 +1002,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             return CaseResult::Fail("Subtest 7 replacement registration failed");
         }
         const auto beforeRebuild = SnapshotUmaBufferRefreshStats();
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumP, 4u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumP, 4u) != S_OK) {
             return CaseResult::Fail("Subtest 7 summary plan rebuild failed");
         }
         const auto afterRebuild = SnapshotUmaBufferRefreshStats();
@@ -952,7 +1056,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             ResourceAccessFlagBits(ResourceAccessFlags::ResolvedBacking));
         sum.bufferEntries = {entry};
 
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sum, 4u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sum, 4u) != S_OK) {
             return CaseResult::Fail("Subtest 8 initial summary bind failed");
         }
         // Register an unrelated span to advance the buffer epoch even though
@@ -968,13 +1072,13 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             return CaseResult::Fail("Subtest 8 unrelated registration failed");
         }
         const auto beforeRebuild = SnapshotUmaBufferRefreshStats();
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sum, 4u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sum, 4u) != S_OK) {
             return CaseResult::Fail("Subtest 8 new-epoch summary bind failed");
         }
         const auto afterRebuild = SnapshotUmaBufferRefreshStats();
         if (afterRebuild.summaryDedupHits != beforeRebuild.summaryDedupHits ||
             afterRebuild.summaryFirstBinds != beforeRebuild.summaryFirstBinds + 1ull ||
-            !TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sum, 4u) ||
+            TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sum, 4u) != S_OK ||
             SnapshotUmaBufferRefreshStats().summaryDedupHits != afterRebuild.summaryDedupHits + 1ull) {
             return CaseResult::Fail("Subtest 8 dedup did not revalidate its epoch");
         }
@@ -982,7 +1086,7 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         // Changing only the CPU-write generation also bypasses summary dedup.
         ctx8.listGeneration = 2ull;
         const auto beforeWrite = SnapshotUmaBufferRefreshStats();
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sum, 4u)) {
+        if (TryRefreshTableUmaBuffersFromSummary(ctx8, &bridge, &sum, 4u) != S_OK) {
             return CaseResult::Fail("Subtest 8 external-write summary bind failed");
         }
         const auto afterWrite = SnapshotUmaBufferRefreshStats();

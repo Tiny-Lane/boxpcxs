@@ -313,35 +313,27 @@ struct PreScannedTableUmaHint {
 };
 
 // Incremental P02 UMA refresh driven directly by a P01 TableResourceAccessSummary.
-// Returns true if handled cleanly (including O(1) per-list summaryId dedup or zero-read
-// skip); returns false (fail-closed) when summary is null/unresolved/stale so the caller
-// falls back to exact token scanning. relativeSlotStart selects the summary slot range
+// S_OK means the requested range was handled. S_FALSE permits exact token
+// fallback while it remains safe to extend the deferred range set. A failed HRESULT invalidates this
+// recording; it may already own work and the caller must not replay the table.
+// relativeSlotStart selects the summary slot range
 // [relativeSlotStart, relativeSlotStart + refreshCount); the default
 // 0 keeps existing full-table calls unchanged, and any non-zero start bypasses the
 // per-list summary dedup and the cross-list plan cache (both keyed for slot 0).
-[[nodiscard]] bool TryRefreshTableUmaBuffersFromSummary(
+// The summary supplies the CPU mirror source for fresh reads of unresolved
+// entries when its source is still the caller's base tableHandle. A retained
+// lease can be reused for byte-identical descriptors at another title handle.
+// initialMirrorProof certifies the same summary and retaining lease.
+[[nodiscard]] HRESULT TryRefreshTableUmaBuffersFromSummary(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     const TableResourceAccessSummary* summary,
     UINT refreshCount,
     UINT* outSyncedCount = nullptr,
     const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr,
-    UINT relativeSlotStart = 0u) noexcept;
-
-// Same entry point with a caller-certified initial mirror proof: when the
-// proof still matches the current mirror version, the initial
-// IsAccessSummaryMirrorCurrent certification is skipped. Mid/tail mirror,
-// registry and invalidation rechecks always apply; a proof mismatch simply
-// falls back to full certification.
-[[nodiscard]] bool TryRefreshTableUmaBuffersFromSummary(
-    const UmaBufferRefreshContext& ctx,
-    const pc_compat::ScarlettDescriptorBridge* descriptors,
-    const TableResourceAccessSummary* summary,
-    UINT refreshCount,
-    UINT* outSyncedCount,
-    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
-    const pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof,
-    UINT relativeSlotStart = 0u) noexcept;
+    UINT relativeSlotStart = 0u,
+    UINT64 tableHandle = 0ull,
+    const pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion* initialMirrorProof = nullptr) noexcept;
 
 // Shared basic UAV view parsing (element size, byte range, native-width
 // fetch on demand). Defined in uma_buffer_refresh_state.cpp; consumed by the

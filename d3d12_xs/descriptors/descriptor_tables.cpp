@@ -646,7 +646,8 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
         summary.hasDynamicOrUnresolvedSlot = true;
         summary.hasCompleteTextureAccess = false;
         if ((slotInfo.unresolved & 2u) != 0u) {
-            summary.hasUnresolvedBufferSrv = true;
+            summary.NoteUnresolvedBufferSrv(relSlot,
+                d3d12_internal::UnresolvedBufferSrvReason::MissingSourceWindow);
         }
         return;
     }
@@ -978,7 +979,7 @@ bool ScarlettDescriptorBridge::IsAccessSummaryMirrorCurrent(
     const DynamicTableLease* lease,
     const d3d12_internal::TableResourceAccessSummary& summary) const noexcept
 {
-    if (summary.summaryId == 0ull || summary.hasUnresolvedBufferSrv) {
+    if (summary.summaryId == 0ull) {
         return false;
     }
     const auto cur = ReadMirrorMetadataVersion();
@@ -1878,6 +1879,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             accessSummary->registryBufferMutationEpoch = snapRegBufEpoch;
             accessSummary->registryTextureMutationEpoch = snapRegTexEpoch;
             accessSummary->coveredSlotCount = leaseCount;
+            const auto& sourceCpuRange = matchedHeap->cpuRanges_[0];
+            if (matchedHeap->mirrorXboxCpu_ && sourceCpuRange.Valid() &&
+                sourceCpuRange.increment >= sizeof(CpuMirrorToken) &&
+                index < sourceCpuRange.count && leaseCount <= sourceCpuRange.count - index) {
+                accessSummary->sourceTableHandle = titleHandle;
+                accessSummary->sourceCpuHandle = sourceCpuRange.At(index);
+                accessSummary->sourceHeapGeneration = curMirrorVer.heaps;
+                accessSummary->sourceCpuStride = sourceCpuRange.increment;
+            }
             accessSummary->requiresRetainingLease = true;
             accessSummary->hasCompleteBufferSrvGuards = true;
             accessSummary->hasCompleteBufferBackingProof = snapRegQuiescent;
@@ -2115,8 +2125,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         const auto noteUnresolvedAccess = [&]() noexcept {
                             if (!accessSummary) return;
                             accessSummary->hasDynamicOrUnresolvedSlot = true;
-                            if (accessSummary->hasUnresolvedBufferSrv ||
-                                (tokenKind != kCpuMirrorKindSrv && tokenKind != kCpuMirrorKindLazySrv)) {
+                            if (tokenKind != kCpuMirrorKindSrv && tokenKind != kCpuMirrorKindLazySrv) {
                                 return;
                             }
                             if (isPendingRaw) {
@@ -2141,7 +2150,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 }
                             }
                             // An unavailable record or cached decode failure can still resolve to a buffer.
-                            accessSummary->hasUnresolvedBufferSrv = true;
+                            accessSummary->NoteUnresolvedBufferSrv(relIdx, isPendingRaw
+                                ? d3d12_internal::UnresolvedBufferSrvReason::PendingRaw
+                                : d3d12_internal::UnresolvedBufferSrvReason::MissingMirrorView);
                         };
                         // Prefer the content-keyed, 2-way, 64-stripe OverflowDescriptorCache for
                         // all non-CBV, non-half-view mirrored tokens so dynamic leases never mutate
@@ -3112,8 +3123,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             lease->NoteUnresolvedUavSlot(
                                 {relIdx, "native-copy-no-view", 0u, copiedSlotState, false, true});
                             if (accessSummary) {
-                                accessSummary->hasDynamicOrUnresolvedSlot = true;
-                                accessSummary->hasUnresolvedBufferSrv = true;
+                                accessSummary->NoteUnresolvedBufferSrv(relIdx,
+                                    d3d12_internal::UnresolvedBufferSrvReason::MissingNativeView);
                             }
                         }
                         chunkStrides[i] = stride;

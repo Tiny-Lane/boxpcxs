@@ -54,7 +54,7 @@ struct ScopedFallbackComputeUavShadowSync {
     void Finish(bool recordedNative) noexcept;
 };
 
-void RefreshComputeTableUmaBuffersTrampoline(
+HRESULT RefreshComputeTableUmaBuffersTrampoline(
     void* context,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,

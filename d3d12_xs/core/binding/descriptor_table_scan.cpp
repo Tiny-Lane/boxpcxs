@@ -137,7 +137,7 @@ static bool BuildOptTableUmaHint(
     return true;
 }
 
-UINT RefreshScannedTableUmaBuffers(
+HRESULT RefreshScannedTableUmaBuffers(
     const UmaBufferRefreshContext& context,
     const ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
@@ -153,16 +153,15 @@ UINT RefreshScannedTableUmaBuffers(
     // fallbacks before falling through to the token/hint refresh below.
     if (accessSummary != nullptr && lease != nullptr &&
         lease->ResourceAccessSummary().get() == accessSummary) {
-        UINT syncedCount = 0u;
-        if (TryRefreshTableUmaBuffersFromSummary(
-                context, descriptors, accessSummary, refreshCount, &syncedCount, lease, initialMirrorProof)) {
-            return syncedCount;
-        }
+        const HRESULT hr = TryRefreshTableUmaBuffersFromSummary(
+            context, descriptors, accessSummary, refreshCount, nullptr, lease, 0u, titleHandle, initialMirrorProof);
+        if (hr != S_FALSE) return hr;
     }
     PreScannedTableUmaHint hint{};
     const bool hasHint = BuildOptTableUmaHint(scan, refreshCount, preScannedTokens, hint);
-    return RefreshTranslatedTableUmaBuffers(
+    (void)RefreshTranslatedTableUmaBuffers(
         context, descriptors, titleHandle, refreshCount, preScannedTokens, hasHint ? &hint : nullptr);
+    return S_OK;
 }
 
 UINT ComputeTableUmaBufferRefreshCount(

@@ -54,7 +54,7 @@ bool CopyTitleTableBytes(void* dest, const void* source, SIZE_T bytes) noexcept;
 UmaBufferRefreshContext MakeBindingUmaRefreshContext(
     ScarlettCommandList& list, ID3D12Device* device, bool* recordedGpuCopy = nullptr) noexcept;
 
-void RefreshComputeTableUmaBuffersSmart(
+HRESULT RefreshComputeTableUmaBuffersSmart(
     const UmaBufferRefreshContext& context,
     const ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,

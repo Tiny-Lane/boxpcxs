@@ -640,7 +640,7 @@ public:
         return !retainedObjects_.empty() || !trackedUmaPoolStates_.empty();
     }
 
-    using RefreshTableUmaBuffersFn = void (*)(
+    using RefreshTableUmaBuffersFn = HRESULT (*)(
         void* context,
         const ScarlettDescriptorBridge* descriptors,
         UINT64 titleHandle,

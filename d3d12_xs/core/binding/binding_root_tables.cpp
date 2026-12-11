@@ -1132,7 +1132,7 @@ UINT64 ResolveWrittenAddressWindowBytes(
     return 0ull;
 }
 
-void RefreshComputeTableUmaBuffersSmart(
+HRESULT RefreshComputeTableUmaBuffersSmart(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
@@ -1142,13 +1142,14 @@ void RefreshComputeTableUmaBuffersSmart(
 {
     if (!ctx.resourceRegistry || !descriptors || !descriptors->CpuCopyMirrorEnabled() ||
         ctx.isInPlace || titleHandle < 0x10000ull || tableCount == 0u) {
-        return;
+        return S_OK;
     }
     // The lease's publication already establishes which views the table
     // contains. Read tokens only when that full-span proof is unavailable.
-    if (accessSummary && accessLease && accessLease->ResourceAccessSummary().get() == accessSummary &&
-        TryRefreshTableUmaBuffersFromSummary(ctx, descriptors, accessSummary, tableCount, nullptr, accessLease)) {
-        return;
+    if (accessSummary && accessLease && accessLease->ResourceAccessSummary().get() == accessSummary) {
+        const HRESULT hr = TryRefreshTableUmaBuffersFromSummary(
+            ctx, descriptors, accessSummary, tableCount, nullptr, accessLease, 0u, titleHandle);
+        if (hr != S_FALSE) return hr;
     }
     std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kTableScanBatchSlots> scanPrefix;
     const auto scan = cmdlist_binding_detail::ScanDescriptorTableTokens(
@@ -1158,7 +1159,7 @@ void RefreshComputeTableUmaBuffersSmart(
         ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
               scanPrefix.data(), scan.prefixTokenCount)
         : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
-    (void)cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
+    return cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
         ctx, descriptors, titleHandle, effectiveScan, &scan, preScanned);
 }
 

@@ -388,6 +388,15 @@ Static geometry also retains the slice while its initial upload is staged. The d
 
 ### Buffer projections
 
+Descriptor table leases retain the certified Buffer SRV ranges and the slots
+whose source or projection still needs verification. A refresh reuses the
+ranges in its requested interval and inspects only unresolved slots inside
+that interval. Sparse inspection requires the lease's original title table,
+CPU mirror stride and live heap generation. After recording an upload or copy,
+a later range failure propagates to the command list. The full scan remains
+available when the summary cannot establish coverage before recording.
+[UMA table refresh](../d3d12_xs/core/uma/uma_buffer_refresh_tables.cpp) · [GPU regression](../d3d12_xs/tests/memory/p02_r09_uma_access_oracles.h)
+
 For a registered title window, the native offset is the projection's origin plus the requested offset from the title base. The remaining range ends at the earlier of the logical window end and the native resource end. An explicit projection still has its own logical extent when its origin is zero. Root and IA access validate the resolved GPU address. Where the translated shader uses a bounded table, its descriptor uses the logical length. A direct root descriptor carries the GPU virtual address, so native hardware bounds cannot be inferred from that root parameter. [Registry](../d3d12_xs/scarlett_resource_registry.h) · [Microsoft root descriptors](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature)
 
 Translated graphics publishes the current input layout's consumed vertex buffer slots with each IA bind. An unbound slot is published as a zero vertex buffer view so it cannot inherit the preceding draw's native stream. Resource resolution is confined to the slots that the current layout consumes and the title has bound. [IA translation](../d3d12_xs/core/d3d12_xs_cmdlist_translated_gfx.cpp)

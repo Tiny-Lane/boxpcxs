@@ -1480,7 +1480,7 @@ void TraceGeometryTable(TranslatedResolvers& state,
         state.geometryTraceUnknown = true;
         return;
     }
-    state.geometryTraceUnknown |= summary->hasUnresolvedBufferSrv;
+    state.geometryTraceUnknown |= summary->HasUnresolvedBufferSrvs();
     for (const auto& entry : summary->bufferEntries) {
         if (!HasResourceAccessFlag(entry.flags, ResourceAccessFlags::ReadSrv) ||
             entry.relativeSlot >= span ||
@@ -1761,16 +1761,16 @@ try
     const Bridge::DynamicTableLease* refreshAccessLease = nullptr;
     auto refreshTableUmaBuffers = [&](UINT span,
                                       const cmdlist_binding_detail::DescriptorTableScan* optScan,
-                                      std::span<const Bridge::CpuMirrorToken> preTokens) noexcept {
+                                      std::span<const Bridge::CpuMirrorToken> preTokens) noexcept -> HRESULT {
         const UINT refreshCount =
             cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(optScan, span);
         if (refreshCount == 0u) {
-            return;
+            return S_OK;
         }
         ComPtr<ID3D12Device> devHold;
         const auto* const accessSummary =
             refreshAccessLease ? refreshAccessLease->ResourceAccessSummary().get() : nullptr;
-        (void)cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
+        return cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
             MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
             state.list.descriptors.get(), titleHandle, refreshCount, optScan, preTokens,
             accessSummary, refreshAccessLease);
@@ -1974,7 +1974,12 @@ try
         }
     }
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && tableMayAccessBufferSrv) {
-        refreshTableUmaBuffers(resolvedCount, postScan, postPreScanned);
+        const HRESULT hr = refreshTableUmaBuffers(resolvedCount, postScan, postPreScanned);
+        if (FAILED(hr)) {
+            state.lastTableResolveHr = hr;
+            state.list.RecordFailure("GraphicsTableUmaRefresh", 0u, nullptr, hr, titleHandle, resolvedCount);
+            return false;
+        }
     }
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && (tableMayAccessTextureSrv || tableMayAccessUav)) {
         const UINT aliasSpan = lease ? (std::min)(resolvedCount, lease->Count()) : resolvedCount;
@@ -2386,17 +2391,21 @@ try
                 ComPtr<ID3D12Device> devHold;
                 auto bufRefreshCtx =
                     MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads);
-                bool bufferHandled = false;
+                HRESULT bufferResult = S_FALSE;
                 if (retainedLease) {
                     if (const auto* const bufSummary =
                             retainedLease->ResourceAccessSummary().get()) {
-                        UINT syncedCount = 0u;
-                        bufferHandled = TryRefreshTableUmaBuffersFromSummary(
+                        bufferResult = TryRefreshTableUmaBuffersFromSummary(
                             bufRefreshCtx, state.list.descriptors.get(), bufSummary, 1u,
-                            &syncedCount, retainedLease, static_cast<UINT>(relIndex));
+                            nullptr, retainedLease, static_cast<UINT>(relIndex), req.titleHandle);
                     }
                 }
-                if (!bufferHandled) {
+                if (FAILED(bufferResult)) {
+                    state.lastTableResolveHr = bufferResult;
+                    state.list.RecordFailure("GraphicsTableUmaRefresh", 0u, nullptr, bufferResult, sourceHandle, 1u);
+                    return false;
+                }
+                if (bufferResult == S_FALSE) {
                     (void)RefreshTranslatedTableUmaBuffers(
                         bufRefreshCtx, state.list.descriptors.get(), sourceHandle, 1u, singleToken);
                 }
@@ -2526,10 +2535,15 @@ try
             ComPtr<ID3D12Device> devHold;
             const auto* const baseAccessSummary =
                 retainedLease ? retainedLease->ResourceAccessSummary().get() : nullptr;
-            (void)cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
+            const HRESULT hr = cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
                 MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
                 state.list.descriptors.get(), req.titleHandle, baseUmaCount, baseScanPtr, basePreScanned,
                 baseAccessSummary, retainedLease);
+            if (FAILED(hr)) {
+                state.lastTableResolveHr = hr;
+                state.list.RecordFailure("GraphicsTableUmaRefresh", 0u, nullptr, hr, req.titleHandle, baseUmaCount);
+                return false;
+            }
         }
         if (!syncAliasRange(req.titleHandle, resolvedBaseSpan, baseScanPtr, basePreScanned)) {
             return false;

@@ -765,9 +765,9 @@ bool TryRecordTranslatedComputeOptimized(
                                     const DescriptorTableScan* scan,
                                     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned,
                                     bool mayAccessBufSrv, bool mayAccessTexSrv,
-                                    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* accessLease) noexcept {
+                                    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* accessLease) noexcept -> HRESULT {
         if ((!mayAccessBufSrv && !mayAccessTexSrv) || !tableRefreshCtx.resourceRegistry || !descriptors) {
-            return;
+            return S_OK;
         }
         const auto* accessSummary = accessLease ? accessLease->ResourceAccessSummary().get() : nullptr;
         bool summaryNoTex = false;
@@ -790,7 +790,7 @@ bool TryRecordTranslatedComputeOptimized(
             ? ComputeTableUmaBufferRefreshCount(scan, resolvedCount)
             : 0u;
         if (!runTexSync && refreshCount == 0u) {
-            return;
+            return S_OK;
         }
         ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
         const bool profTblUma = cmdlist_telemetry::IsPhaseProfileEnabledFast();
@@ -823,9 +823,9 @@ bool TryRecordTranslatedComputeOptimized(
             if (profTblUma && texTicks != 0ull) {
                 AddComputeTblUmaSubTicks(texTicks, 0ull);
             }
-            return;
+            return S_OK;
         }
-        (void)RefreshScannedTableUmaBuffers(
+        const HRESULT refreshHr = RefreshScannedTableUmaBuffers(
             tableRefreshCtx, descriptors, titleHandle, refreshCount, scan, preScanned, accessSummary, accessLease,
             summaryNoTex ? &mirrorProof : nullptr);
         if (profTblUma) {
@@ -835,6 +835,7 @@ bool TryRecordTranslatedComputeOptimized(
                 (t2.QuadPart > t1.QuadPart) ? static_cast<UINT64>(t2.QuadPart - t1.QuadPart) : 0ull;
             AddComputeTblUmaSubTicks(texTicks, bufTicks);
         }
+        return refreshHr;
     };
     const bool hasDispatchThreadsXUd = prep
         ? prep->hasDispatchThreadsXUd
@@ -1653,9 +1654,13 @@ bool TryRecordTranslatedComputeOptimized(
                 if (isDirectVis && (prepareUavAccess || prepareTextureReads)) {
                     addDirectUavShadowTable(titleHandle, resolvedCount);
                 }
-                maybeRefreshTableUma(
+                const HRESULT refreshHr = maybeRefreshTableUma(
                     titleHandle, resolvedCount, scan.valid ? &scan : nullptr, preScannedTokens,
                     prepareBufferReads, prepareTextureReads, storedLeasePtr);
+                if (FAILED(refreshHr)) {
+                    self->RecordFailure("ComputeTableUmaRefresh", 0u, nullptr, refreshHr, titleHandle, resolvedCount);
+                    return false;
+                }
             }
             if (reused != nullptr) {
                 reused->preparedAccess |= pendingAccess;
@@ -1820,6 +1825,10 @@ bool TryRecordTranslatedComputeOptimized(
 
     if (!udOk) {
         self->RollbackDynamicTableLeases(leasesBefore);
+        if (FAILED(self->recordingStatus)) {
+            outReport = {Outcome::StrictRejected, self->recordingStatus, "table-uma-refresh-failed"};
+            return true;
+        }
         translatedCounters.skipUserData.fetch_add(1ull, std::memory_order_relaxed);
         switch (udFailSubcase) {
         case UdFailSubcase::Const:
@@ -2725,6 +2734,9 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
         exec.groupsX, exec.groupsY, exec.groupsZ,
         resolve, &resolveCtx, resolveCtx.umaPool, refresh, &tableRefreshCtx,
         exec.dispatchFlags);
+    if (FAILED(report.status) && std::strcmp(report.reason, "table-uma-refresh-failed") == 0) {
+        self->RecordFailure("NativeComputeTableUmaRefresh", 0u, nullptr, report.status);
+    }
     const bool recorded = report.outcome == Rec::DispatchOutcome::RecordedNative;
     fallbackShadowSync.Finish(recorded);
     if (recorded) {

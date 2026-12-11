@@ -77,7 +77,7 @@ UINT ComputeTableUmaBufferRefreshCount(
 // prefix if that scan cannot describe the full refresh window.
 // When accessSummary is supplied and valid, uses O(1) P02 summary dedup + direct
 // bufferEntries consumption before falling back to token scanning.
-UINT RefreshScannedTableUmaBuffers(
+[[nodiscard]] HRESULT RefreshScannedTableUmaBuffers(
     const UmaBufferRefreshContext& context,
     const ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
