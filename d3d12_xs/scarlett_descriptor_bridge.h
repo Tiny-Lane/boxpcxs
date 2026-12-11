@@ -2736,6 +2736,10 @@ public:
         UINT64 titleSizeBytes = 0ull,
         bool skipRegistryMutationNotify = false) noexcept;
 
+    // One maintenance publication boundary: strictly increasing, unique VA
+    // points. Preserve exact slot checks and sweep the template caches once.
+    UINT NotifyTitleVaResourcesCreated(std::span<const UINT64> sortedTitleVas) noexcept;
+
     // Leaf-only VA mutation notification invoked by ScarlettResourceAddressRegistry
     // under its write lock on Register/RegisterLazy/AttachNative/Unregister/Clear.
     // Acquires only pendingRawVaShards_ (strict leaf locks)
@@ -6068,8 +6072,10 @@ private:
                                           bool pendingRawOnly = false) noexcept;
     OverflowDescriptorCache* EnsureOverflowDescriptorCache() const noexcept;
     bool PurgeOverflowResource(ID3D12Resource* resource, ID3D12Resource* unwrappedAlt = nullptr) const noexcept;
+    UINT NotifyTitleVaResourcesCreatedImpl(std::span<const UINT64> titleVas,
+        UINT64 titleSizeBytes, bool skipRegistryMutationNotify) noexcept;
     void InvalidateOverflowPendingContentIds(const std::unordered_set<uint32_t>& contentIds,
-                                             UINT64 titleVa, UINT64 titleSizeBytes) const noexcept;
+        std::span<const UINT64> titleVas, UINT64 titleSizeBytes) const noexcept;
     void ClearOverflowDescriptorCache() const noexcept;
 
     // Persistent CPU-only DescriptorBindingPlan cache (P01-B):
@@ -6331,7 +6337,7 @@ private:
     DescriptorBindingPlanCache* EnsureBindingPlanCache() const noexcept;
     bool PurgeBindingPlanResource(ID3D12Resource* resource, ID3D12Resource* unwrappedAlt = nullptr) const noexcept;
     void InvalidateBindingPlanPendingContentIds(const std::unordered_set<uint32_t>& contentIds,
-                                                UINT64 titleVa, UINT64 titleSizeBytes) const noexcept;
+        std::span<const UINT64> titleVas, UINT64 titleSizeBytes) const noexcept;
     void ClearBindingPlanCache() const noexcept;
 
     bool GetOrCreateUnalignedRawBufferShadow(ID3D12Resource* srcRes,

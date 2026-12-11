@@ -3115,9 +3115,13 @@ int RunDirectBindlessMidClMaterialization()
     constexpr UINT kNumSlots = 512u;
     constexpr UINT kSlotLazyA = 150u;
     constexpr UINT kSlotRebindB = 152u;
+    constexpr UINT kSlotRebindC = 158u;
+    constexpr UINT kSlotUnrelated = 159u;
     constexpr UINT64 kCompactBytes = 256ull * 1024ull;
     constexpr UINT64 kTitleVaA = 0x814A205660ull;
     constexpr UINT64 kTitleVaB = 0x814A405660ull;
+    constexpr UINT64 kTitleVaC = kTitleVaB + 0x20000ull;
+    constexpr UINT64 kTitleVaUnrelated = kTitleVaB + 0x10000ull;
     constexpr UINT32 kMagic0 = 0xCAFE1234u;
     constexpr UINT32 kMagic1 = 0xBEEF5678u;
 
@@ -3181,10 +3185,14 @@ int RunDirectBindlessMidClMaterialization()
             std::memcpy(&srv, req.viewBytes, sizeof(srv));
             if (srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return false;
             out.ok = true;
-            out.resource = d.liveBuf ? d.liveBuf : d.fallbackBuf;
+            const bool unrelated = srv.Buffer.NumElements == kCompactBytes / 4ull - 2ull;
+            const bool second = srv.Buffer.NumElements == kCompactBytes / 4ull - 1ull;
+            auto* live = unrelated ? nullptr : d.liveBuf;
+            out.resource = live ? live : d.fallbackBuf;
             out.resourceIsNativeUnwrapped = true;
             out.srvDesc = srv;
-            out.umaFallbackBufTitleVa = d.liveBuf ? 0ull : d.titleVa;
+            out.umaFallbackBufTitleVa = live ? 0ull :
+                unrelated ? kTitleVaUnrelated : second ? kTitleVaC : d.titleVa;
             return true;
         }, &decoder);
 
@@ -3196,7 +3204,7 @@ int RunDirectBindlessMidClMaterialization()
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
     std::unique_ptr<Bridge::Heap> visHeap;
     if (FAILED(bridge.CreateHeap(heapDesc, opts, visHeap)) || !visHeap ||
-        visHeap->DirectVisibleCount() <= kSlotRebindB) {
+        visHeap->DirectVisibleCount() <= kSlotUnrelated) {
         std::puts("FAIL: PHASE28 visible heap creation failed");
         return 1;
     }
@@ -3283,6 +3291,20 @@ int RunDirectBindlessMidClMaterialization()
         return 1;
     }
     std::memcpy(&tokens[kSlotRebindB], &rawTokB, sizeof(rawTokB));
+    // Different token identities, two changed VAs across shards, and a live
+    // unrelated VA between them. A batch must not invalidate its bounding box.
+    const auto stageExtra = [&](UINT slot, UINT reduction) {
+        auto view = rawSrv;
+        view.Buffer.NumElements -= reduction;
+        Bridge::CpuMirrorToken token{};
+        if (FAILED(bridge.StagePendingRawWrite(reinterpret_cast<SIZE_T>(&token), false,
+                &lazyDesc, static_cast<uint8_t>(sizeof(lazyDesc)),
+                &view, static_cast<uint8_t>(sizeof(view)))) ||
+            !Bridge::IsPendingRawToken(token)) return false;
+        tokens[slot] = token;
+        return true;
+    };
+    if (!stageExtra(kSlotRebindC, 1u) || !stageExtra(kSlotUnrelated, 2u)) return 1;
     (void)bridge.SyncTouchedMirroredHeapsForSubmission({
         .queryWriteWatch = &DeferredMirrorTestDecoder::QueryWatch,
         .hasWriteWatch = &DeferredMirrorTestDecoder::HasWatch,
@@ -3295,6 +3317,14 @@ int RunDirectBindlessMidClMaterialization()
             static_cast<unsigned>(infoB.slotState), static_cast<void*>(infoB.resource.Get()));
         return 1;
     }
+
+    const auto slotResourceIs = [&](UINT slot, ID3D12Resource* expected) {
+        DescriptorBridgeTestAccess::DirectSlotInspection info{};
+        return DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, slot, info) &&
+            info.resource.Get() == expected;
+    };
+    if (!slotResourceIs(kSlotRebindC, zeroFallbackBuf.Get()) ||
+        !slotResourceIs(kSlotUnrelated, zeroFallbackBuf.Get())) return 1;
 
     // Calling MaterializeDirtyForVisibleHeap BEFORE producer runs must NOT materialize lazyBufA
     // and must populate TLS cleanObservations cleanly (returning 0).
@@ -3360,9 +3390,11 @@ int RunDirectBindlessMidClMaterialization()
         return 1;
     }
     decoder.liveBuf = nativeBufB.Get();
-    const UINT vaInvalidated = bridge.NotifyTitleVaResourceCreated(kTitleVaB, kCompactBytes);
-    if (vaInvalidated == 0u || !bridge.HasAnyShaderVisibleDirectWork()) {
-        std::printf("FAIL: PHASE28 NotifyTitleVaResourceCreated missed slot 152 (inv=%u work=%u)\n",
+    constexpr UINT64 rebindVas[]{kTitleVaB, kTitleVaC};
+    const UINT vaInvalidated = bridge.NotifyTitleVaResourcesCreated(rebindVas);
+    if (vaInvalidated < 2u || !bridge.HasAnyShaderVisibleDirectWork() ||
+        !slotResourceIs(kSlotUnrelated, zeroFallbackBuf.Get())) {
+        std::printf("FAIL: PHASE28 batched VA rebind missed a slot or invalidated an unrelated VA (inv=%u work=%u)\n",
             vaInvalidated, bridge.HasAnyShaderVisibleDirectWork() ? 1u : 0u);
         return 1;
     }
@@ -3390,8 +3422,9 @@ int RunDirectBindlessMidClMaterialization()
     //    TLS cleanObservations MUST invalidate on both lazyResourcesMaterialized and vaRebindDirtySlots_,
     //    upgrading BOTH slot 150 (lazy SRV) and slot 152 (copied pending-raw vaRebind) in the live GPU heap!
     const UINT upgradedNow = bridge.MaterializeDirtyForVisibleHeap(visibleNative);
-    if (upgradedNow < 2u) {
-        std::printf("FAIL: PHASE28 mid-CL MaterializeDirtyForVisibleHeap upgraded=%u (expected >= 2)\n", upgradedNow);
+    if (upgradedNow < 3u || !slotResourceIs(kSlotRebindC, nativeBufB.Get()) ||
+        !slotResourceIs(kSlotUnrelated, zeroFallbackBuf.Get())) {
+        std::printf("FAIL: PHASE28 mid-CL MaterializeDirtyForVisibleHeap upgraded=%u (expected >= 3 and exact rebinds)\n", upgradedNow);
         return 1;
     }
     if (!DescriptorBridgeTestAccess::InspectDirectVisibleSlot(bridge, visibleNative, kSlotLazyA, infoA) ||
@@ -3431,6 +3464,9 @@ int RunDirectBindlessMidClMaterialization()
     list->Dispatch(1u, 1u, 1u);
     list->SetComputeRootDescriptorTable(0u, {gpuStart.ptr + UINT64{kSlotRebindB} * nativeInc});
     list->SetComputeRootUnorderedAccessView(1u, outBuf->GetGPUVirtualAddress() + 16ull);
+    list->Dispatch(1u, 1u, 1u);
+    list->SetComputeRootDescriptorTable(0u, {gpuStart.ptr + UINT64{kSlotRebindC} * nativeInc});
+    list->SetComputeRootUnorderedAccessView(1u, outBuf->GetGPUVirtualAddress() + 32ull);
     list->Dispatch(1u, 1u, 1u);
 
     auto outToCopy = MakeTransitionBarrier(outBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -3565,7 +3601,8 @@ int RunDirectBindlessMidClMaterialization()
     gpuTracker.ForgetResource(outBuf.Get());
 
     if (outWords[0] != kMagic0 || outWords[1] != kMagic1 ||
-        outWords[4] != kMagic0 || outWords[5] != kMagic1) {
+        outWords[4] != kMagic0 || outWords[5] != kMagic1 ||
+        outWords[8] != kMagic0 || outWords[9] != kMagic1) {
         std::printf("FAIL: PHASE28 GPU readback mismatch (slot150=0x%08X,0x%08X slot152=0x%08X,0x%08X)\n",
             outWords[0], outWords[1], outWords[4], outWords[5]);
         return 1;

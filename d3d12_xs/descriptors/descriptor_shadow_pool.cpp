@@ -268,12 +268,34 @@ bool ScarlettDescriptorBridge::PurgeOverflowResource(
     return purged || purgedPlan;
 }
 
+namespace {
+
+// Callers supply either one range or a sorted set of exact VA points.
+// Never widen the span between disjoint points: unrelated templates survive.
+bool IsReboundTitleVa(UINT64 va, std::span<const UINT64> titleVas, UINT64 titleSizeBytes) noexcept
+{
+    if (!va || titleVas.empty()) return false;
+    if (titleSizeBytes != 0ull) {
+        const UINT64 base = titleVas.front();
+        return base && va >= base && va - base < titleSizeBytes;
+    }
+    return std::binary_search(titleVas.begin(), titleVas.end(), va);
+}
+
+bool HasReboundTitleVas(std::span<const UINT64> titleVas) noexcept
+{
+    return !titleVas.empty() && titleVas.back() != 0ull;
+}
+
+} // namespace
+
 void ScarlettDescriptorBridge::InvalidateOverflowPendingContentIds(
     const std::unordered_set<uint32_t>& contentIds,
-    UINT64 titleVa, UINT64 titleSizeBytes) const noexcept
+    std::span<const UINT64> titleVas, UINT64 titleSizeBytes) const noexcept
 {
-    if (contentIds.empty() && titleVa == 0ull) return;
-    InvalidateBindingPlanPendingContentIds(contentIds, titleVa, titleSizeBytes);
+    const bool hasVas = HasReboundTitleVas(titleVas);
+    if (contentIds.empty() && !hasVas) return;
+    InvalidateBindingPlanPendingContentIds(contentIds, titleVas, titleSizeBytes);
     auto* const ov = overflowDescriptorCachePtr_.load(std::memory_order_acquire);
     if (!ov) return;
     static_cast<void>(SweepOverflowCacheEntries(ov, [&](const OverflowDescriptorCache::Entry& e) noexcept {
@@ -281,14 +303,8 @@ void ScarlettDescriptorBridge::InvalidateOverflowPendingContentIds(
             const uint32_t cid = static_cast<uint32_t>(e.key0 & 0xFFFFFFFFull);
             if (contentIds.find(cid) != contentIds.end()) return true;
         }
-        if (titleVa != 0ull && e.titleVa != 0ull) {
-            if (titleSizeBytes == 0ull ? (e.titleVa == titleVa)
-                                       : (e.titleVa >= titleVa && e.titleVa - titleVa < titleSizeBytes)) {
-                return true;
-            }
-        }
-        return false;
-    }, nullptr, /*bumpSweepSeq=*/true, /*pendingRawOnly=*/(titleVa == 0ull)));
+        return IsReboundTitleVa(e.titleVa, titleVas, titleSizeBytes);
+    }, nullptr, /*bumpSweepSeq=*/true, /*pendingRawOnly=*/!hasVas));
 }
 
 void ScarlettDescriptorBridge::ClearOverflowDescriptorCache() const noexcept
@@ -448,10 +464,11 @@ bool ScarlettDescriptorBridge::PurgeBindingPlanResource(
 
 void ScarlettDescriptorBridge::InvalidateBindingPlanPendingContentIds(
     const std::unordered_set<uint32_t>& contentIds,
-    UINT64 titleVa, UINT64 titleSizeBytes) const noexcept
+    std::span<const UINT64> titleVas, UINT64 titleSizeBytes) const noexcept
 {
     auto* const cache = bindingPlanCachePtr_.load(std::memory_order_acquire);
-    if (!cache || (contentIds.empty() && titleVa == 0ull)) return;
+    const bool hasVas = HasReboundTitleVas(titleVas);
+    if (!cache || (contentIds.empty() && !hasVas)) return;
     static_cast<void>(SweepBindingPlanEntries(cache, [&](const DescriptorBindingPlanCache::PlanEntry& e) noexcept {
         if ((e.flags & DescriptorBindingPlanCache::kFlagHasPendingRaw) != 0u && !contentIds.empty()) {
             for (const auto& k : e.stableSlotKeys) {
@@ -461,24 +478,16 @@ void ScarlettDescriptorBridge::InvalidateBindingPlanPendingContentIds(
                 }
             }
         }
-        if (titleVa != 0ull) {
+        if (hasVas) {
             for (const uint64_t va : e.viewAddrs) {
-                if (va == 0ull) continue;
-                if (titleSizeBytes == 0ull ? (va == titleVa)
-                                           : (va >= titleVa && va - titleVa < titleSizeBytes)) {
-                    return true;
-                }
+                if (IsReboundTitleVa(va, titleVas, titleSizeBytes)) return true;
             }
             for (const auto& pub : e.pendingRawPublications) {
-                if (pub.titleVa == 0ull) continue;
-                if (titleSizeBytes == 0ull ? (pub.titleVa == titleVa)
-                                           : (pub.titleVa >= titleVa && pub.titleVa - titleVa < titleSizeBytes)) {
-                    return true;
-                }
+                if (IsReboundTitleVa(pub.titleVa, titleVas, titleSizeBytes)) return true;
             }
         }
         return false;
-    }, ~0ull, /*bumpSweepSeq=*/true, /*pendingRawOnly=*/(titleVa == 0ull)));
+    }, ~0ull, /*bumpSweepSeq=*/true, /*pendingRawOnly=*/!hasVas));
 }
 
 void ScarlettDescriptorBridge::ClearBindingPlanCache() const noexcept

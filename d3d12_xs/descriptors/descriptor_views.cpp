@@ -1298,17 +1298,39 @@ void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
 
 UINT ScarlettDescriptorBridge::NotifyTitleVaResourceCreated(
     UINT64 titleVa, UINT64 titleSizeBytes, bool skipRegistryMutationNotify) noexcept
+{
+    return NotifyTitleVaResourcesCreatedImpl({&titleVa, 1u}, titleSizeBytes, skipRegistryMutationNotify);
+}
+
+UINT ScarlettDescriptorBridge::NotifyTitleVaResourcesCreated(std::span<const UINT64> sortedTitleVas) noexcept
+{
+    if (sortedTitleVas.empty()) return 0u;
+    // Only distinct points can transfer map nodes without overlapping keys.
+    // Keep the exact existing path for a caller that has not normalized them.
+    if (std::adjacent_find(sortedTitleVas.begin(), sortedTitleVas.end(),
+            [](UINT64 a, UINT64 b) { return a >= b; }) != sortedTitleVas.end()) {
+        UINT invalidated = 0u;
+        for (const UINT64 va : sortedTitleVas) invalidated += NotifyTitleVaResourceCreated(va);
+        return invalidated;
+    }
+    return NotifyTitleVaResourcesCreatedImpl(sortedTitleVas, 0ull, false);
+}
+
+UINT ScarlettDescriptorBridge::NotifyTitleVaResourcesCreatedImpl(
+    std::span<const UINT64> titleVas, UINT64 titleSizeBytes, bool skipRegistryMutationNotify) noexcept
 try
 {
     if (!skipRegistryMutationNotify) {
-        NotifyRegistryVaMutated(titleVa, titleSizeBytes, false);
+        for (const UINT64 titleVa : titleVas) NotifyRegistryVaMutated(titleVa, titleSizeBytes, false);
     }
-    if (titleVa == 0ull || deferredVaSlotCount_.load(std::memory_order_acquire) == 0ull) {
-        return 0u;
-    }
-    // Detach only the affected VA nodes across overlapping 64-KiB page shards.
+    if (deferredVaSlotCount_.load(std::memory_order_acquire) == 0ull) return 0u;
+    // The caller has published all changes in the batch. Extract exact VA
+    // nodes, retaining the existing token checks and rematerialization rules.
+    // A nonzero size is used only by the single-range entry point.
     std::map<UINT64, std::unordered_set<DeferredVaSlotRef, DeferredVaSlotRefHash>> refs;
-    {
+    uint64_t removedKeys = 0ull;
+    for (const UINT64 titleVa : titleVas) {
+        if (!titleVa) continue;
         size_t firstShard = 0u;
         size_t shardCount = kDeferredVaShardCount;
         if (titleSizeBytes == 0ull) {
@@ -1324,7 +1346,6 @@ try
                 shardCount = static_cast<size_t>((lastPage - firstPage) + 1ull);
             }
         }
-        uint64_t removedKeys = 0ull;
         for (size_t step = 0u; step < shardCount; ++step) {
             auto& shard = deferredVaShards_[(firstShard + step) & (kDeferredVaShardCount - 1u)];
             {
@@ -1345,12 +1366,12 @@ try
                 ++removedKeys;
             }
         }
-        if (removedKeys != 0ull) {
-            uint64_t cur = deferredVaSlotCount_.load(std::memory_order_acquire);
-            while (!deferredVaSlotCount_.compare_exchange_weak(
-                cur, (cur > removedKeys) ? (cur - removedKeys) : 0ull,
-                std::memory_order_acq_rel, std::memory_order_acquire)) {}
-        }
+    }
+    if (removedKeys != 0ull) {
+        uint64_t cur = deferredVaSlotCount_.load(std::memory_order_acquire);
+        while (!deferredVaSlotCount_.compare_exchange_weak(
+            cur, (cur > removedKeys) ? (cur - removedKeys) : 0ull,
+            std::memory_order_acq_rel, std::memory_order_acquire)) {}
     }
     if (refs.empty()) {
         return 0u;
@@ -1454,9 +1475,12 @@ try
                         if (cid != 0u) resetContentIds.insert(cid);
                     }
                 }
+                InvalidateOverflowPendingContentIds(resetContentIds, titleVas, titleSizeBytes);
             } catch (const std::bad_alloc&) {
+                // Losing a content identity would allow a copied token to
+                // reuse an invalid backing at another VA. Purge both caches.
+                ClearOverflowDescriptorCache();
             }
-            InvalidateOverflowPendingContentIds(resetContentIds, titleVa, titleSizeBytes);
         }
         directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
     }

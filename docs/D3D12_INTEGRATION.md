@@ -193,7 +193,7 @@ content index proves that the retained range matches the current source.
 An in-place upload withdraws the previous content index.
 When the current source of a shared texture detaches, the remaining binding
 becomes its coherency and streaming source before the share count drops.
-The detached address is queued for descriptor rebind.
+The detached address is queued for descriptor rebind. Addresses published at the same maintenance boundary are sorted and deduplicated; the descriptor bridge revalidates each affected slot and sweeps its Overflow and BindingPlan caches once for the union of exact VA points and pending content IDs. Unrelated addresses between the points are not invalidated. Independent registry publications retain their single-address/range notification semantics.
 
 ## Pipeline creation
 

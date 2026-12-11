@@ -440,9 +440,9 @@ void MaybeRunPresentSmoothVramMaintenance(
             rebindTitleVas.erase(
                 std::unique(rebindTitleVas.begin(), rebindTitleVas.end()),
                 rebindTitleVas.end());
-            for (const UINT64 va : rebindTitleVas) {
-                descriptors->NotifyTitleVaResourceCreated(va, 0ull);
-            }
+            // The recheck producers have already published this batch. Sweep
+            // descriptor templates once, not once per changed texture VA.
+            descriptors->NotifyTitleVaResourcesCreated(rebindTitleVas);
         }
         if (descriptors) {
             ScopedMaintStepTimer slabPurgeTimer{a06Maint.slabPurgeQpcTicks, a06Maint.slabPurgeMaxQpcTicks, QueryMaintQpcTicks()};
