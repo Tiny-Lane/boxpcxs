@@ -7678,6 +7678,91 @@ bool RunTextureViewPfnRemapOracle(ID3D12Device& device, const char* xmemPath)
     return true;
 }
 
+bool RunPostUploadWatchPfnRemapOracle(ID3D12Device& device, const char* xmemPath)
+{
+    PhysicalFixture physical;
+    constexpr std::array<size_t, 2u> sourcePages{0u, 1u};
+    constexpr std::array<size_t, 1u> replacementPage{2u};
+    CHECK(physical.Load(xmemPath) && physical.AllocatePages(3u) &&
+          physical.OpenWindow(kLeft, sourcePages) && physical.OpenWindow(kBridge, sourcePages) &&
+          physical.OpenWindow(kRight, replacementPage));
+    std::memset(physical.Data(kLeft), 0x27, 2u * kPage);
+
+    auto uploader = ScarlettUmaUploader::Create(&device);
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, nullptr);
+    test_fixtures::CommandQueueFixture queue;
+    CHECK(uploader && resolver && SUCCEEDED(queue.Initialize(&device)));
+    resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, uploader.get());
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        resolver->Clear();
+        srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    });
+
+    ScarlettSrvBackingResolver::DeferredUmaTextureDesc view{};
+    view.isDeferred = true;
+    view.titleAddr = physical.Va(kBridge);
+    view.width = view.height = 128u;
+    view.depthOrArray = 1u;
+    constexpr UINT16 mipLevels = 2u;
+    view.mipLevels = mipLevels;
+    view.srvMipLevels = mipLevels;
+    view.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    view.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.createFmt = view.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    view.scarlettDesc = test_fixtures::Texture2DDesc(view.width, view.height, view.createFmt, mipLevels, 1u);
+    ScarlettTextureLayout layout{};
+    CHECK(ComputeScarlettTextureLayout(view.scarlettDesc, layout) == S_OK && layout.pattern2d &&
+          layout.totalSizeBytes <= 2u * kPage &&
+          layout.totalSizeBytes >= srv_backing::kMipOnDemandMinTotalBytes);
+    const size_t mip1Offset = layout.mips[1].offsetBytes;
+    const size_t mip1Bytes = layout.SubresourceBytes(layout.mips[1]);
+    CHECK(!layout.mips[1].inMipTail && mip1Bytes > 0u &&
+          mip1Offset + mip1Bytes <= kPage && mip1Offset + mip1Bytes <= layout.mips[0].offsetBytes);
+    // The 4 KiB tiled chain puts mip 1 first. Preserve every other byte of the remapped PFN.
+    std::memcpy(physical.Data(kRight), physical.Data(kLeft), kPage);
+    std::memset(physical.Data(kRight) + mip1Offset, 0x63, mip1Bytes);
+    view.backingBytes = layout.totalSizeBytes;
+    auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+    const UINT64 initialFrame = recency.CurrentFrame() + 8ull;
+    recency.UpdateCurrentFrame(initialFrame);
+    ComPtr<ID3D12Resource> native;
+    CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(view, native) == S_OK && native);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, native.Get(), 1u, 0x27272727u, "initial watched mip"));
+
+    auto& rechecks = srv_backing::UmaStreamingRecheckRegistry::Instance();
+    std::vector<srv_backing::StreamingRecheckEntry> entries;
+    rechecks.CollectBatch(resolver.get(), 1u, entries);
+    CHECK(entries.size() == 1u && entries[0].resource == native.Get() && entries[0].postUploadWatch &&
+          entries[0].nextRecheckFrame > initialFrame + 1ull && entries[0].lastProbedXmemGen != 0ull);
+    const auto initial = entries[0];
+    const auto before = mapped_identity::QueryDirectPhysicalSpan(view.titleAddr, kPage);
+    CHECK(physical.RemapPage(kBridge, 0u, 2u));
+    const auto after = mapped_identity::QueryDirectPhysicalSpan(view.titleAddr, kPage);
+    CHECK(before.Valid() && after.Valid() && before.firstPfn != after.firstPfn &&
+          after.mappingGeneration != initial.lastProbedXmemGen);
+    // This is a real remap of the same title VA, with no storage-write notification.
+    CHECK(srv_backing::XcrdapiDirtyRangeTracker::Instance().CurrentEpoch() == initial.lastProbedXcrdapiEpoch);
+    auto& maintenance = srv_backing::StreamingRecheckResolverRegistry::Instance();
+    srv_backing::StreamingRecheckTelemetry telemetry{};
+    std::vector<UINT64> rebind;
+    maintenance.RunForOwner(resolver.get(), initialFrame + 1ull, after.mappingGeneration,
+        ::GetTickCount64(), rebind, telemetry);
+    entries.clear();
+    rechecks.CollectBatch(resolver.get(), 1u, entries);
+    CHECK(telemetry.checks == 0u && entries.size() == 1u &&
+          entries[0].lastProbedXmemGen == initial.lastProbedXmemGen);
+    maintenance.RunForOwner(resolver.get(), initial.nextRecheckFrame, after.mappingGeneration,
+        ::GetTickCount64(), rebind, telemetry);
+    entries.clear();
+    rechecks.CollectBatch(resolver.get(), 1u, entries);
+    CHECK(telemetry.checks == 1u && entries.size() == 1u &&
+          entries[0].lastProbedXmemGen == after.mappingGeneration);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, native.Get(), 1u, 0x63636363u, "watch refreshes remapped mip"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, native.Get(), 0u, 0x27272727u, "watch preserves unchanged mip"));
+    CHECK(physical.Data(kLeft)[mip1Offset] == std::byte{0x27} && rebind.empty());
+    return true;
+}
+
 bool RunMixedUmaTextureAliasOracle(ID3D12Device& device, const char* xmemPath)
 {
     PhysicalFixture physical;
@@ -8857,6 +8942,11 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeAlias("texture-view-pfn-remap", "Materialized SRV uses its own source before and after a PFN remap",
         [](SuiteFixtureState& state) {
             return RunTextureViewPfnRemapOracle(*state.device.Get(),
+                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str());
+        }));
+    cases.push_back(makeAlias("texture-post-upload-watch-remap", "A backed-off UMA watch observes a same-VA PFN remap",
+        [](SuiteFixtureState& state) {
+            return RunPostUploadWatchPfnRemapOracle(*state.device.Get(),
                 state.xmemPath.empty() ? nullptr : state.xmemPath.c_str());
         }));
     cases.push_back(makeAlias("mixed-uma-texture-alias", "A peer window with a different tail keeps its own UMA pixels",

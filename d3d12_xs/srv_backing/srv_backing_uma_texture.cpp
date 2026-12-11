@@ -2341,21 +2341,46 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                 };
                 const bool xcrdapiDirty = IsUmaRangeXcrdapiDirty(
                     xcrdapiTracker, entry.titleAddr, dirtyProbeBytes, entry.lastProbedXcrdapiEpoch, entry.aliasAddr);
-                if (targetSatisfied && entry.postUploadWatch && !xcrdapiDirty) {
-                    if (effectiveFrame == 0ull || effectiveFrame >= entry.nextRecheckFrame) {
-                        advancePostUploadWatch(false);
-                    }
-                    continue;
-                }
                 const bool xmemChanged = (curXmemGen != 0ull && curXmemGen != entry.lastProbedXmemGen);
+                const bool watchMappingChange = targetSatisfied && entry.postUploadWatch && xmemChanged;
+                if (targetSatisfied && entry.postUploadWatch && !xcrdapiDirty) {
+                    if (effectiveFrame != 0ull && effectiveFrame < entry.nextRecheckFrame) continue;
+                    if (!watchMappingChange) {
+                        advancePostUploadWatch(false);
+                        continue;
+                    }
+                }
                 const bool sourceChanged = xcrdapiDirty || xmemChanged;
                 const bool fallbackElapsed = entry.lastProbedTickMs == 0ull ||
                     curMs >= entry.lastProbedTickMs + srv_backing::StreamingRecheckDelayMs(entry.noProgressProbes);
                 if (!targetSatisfied && !sourceChanged && !fallbackElapsed) continue;
+                if (watchMappingChange) {
+                    if (!xcrdapiDirty && entry.noProgressProbes != 0u && !fallbackElapsed) continue;
+                    // The public generation can stay unchanged during a batch.
+                    // Keep its observation pending until a stable upload samples it.
+                    UINT64 stableGeneration = 0ull;
+                    if (!mapped_identity::TryGetStableMappingGeneration(stableGeneration) ||
+                        stableGeneration != curXmemGen) continue;
+                }
 
                 ++outTelemetry.checks;
                 const size_t upgradesBefore = upgradesDone;
+                bool mappingUploadComplete = false;
                 const auto finishProbe = [&] {
+                    if (watchMappingChange) {
+                        UINT64 stableGeneration = 0ull;
+                        if (mappingUploadComplete && mapped_identity::TryGetStableMappingGeneration(stableGeneration) &&
+                            stableGeneration == curXmemGen) {
+                            advancePostUploadWatch(false);
+                        } else {
+                            // Back off on an unreadable source or failed upload without
+                            // consuming either of the observations still needing work.
+                            recheckRegistry.UpdateProbedState(entry, entry.lastProbedXcrdapiEpoch,
+                                entry.lastProbedXmemGen, curMs,
+                                srv_backing::NextStreamingRecheckBackoff(entry.noProgressProbes, false, false));
+                        }
+                        return;
+                    }
                     recheckRegistry.UpdateProbedState(entry, curXcrdapiEpoch, curXmemGen, curMs,
                         srv_backing::NextStreamingRecheckBackoff(entry.noProgressProbes, sourceChanged,
                             targetSatisfied || upgradesDone > upgradesBefore));
@@ -2426,7 +2451,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                         if (upOut.uploadedOk) { ++outTelemetry.upgrades; ++upgradesDone; }
                     }
                 } else if (cohEntry.allocatedBaseMip > 0u) {
-                    if (!allCommittedZero && (!cohEntry.uploaded || xcrdapiDirty) &&
+                    if (!allCommittedZero && (!cohEntry.uploaded || xcrdapiDirty || watchMappingChange) &&
                         srv_backing::UmaTextureLifecycleHelper::IsUnsharedSourceCurrent(cachedTexRef.Get(), entry.titleAddr)) {
                         const bool isProdUp =
                             (upFn == &ScarlettUmaUploader::UploadTextureCallback && upCtx != nullptr);
@@ -2473,7 +2498,8 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                                 if (reupHr == S_OK) {
                                     if (!cohEntry.uploaded) ++outTelemetry.upgrades;
                                     ++upgradesDone;
-                                    if (cohEntry.allocatedBaseMip <= targetBaseMip) {
+                                    mappingUploadComplete = true;
+                                    if (cohEntry.allocatedBaseMip <= targetBaseMip && !watchMappingChange) {
                                         if (!entry.postUploadWatch) {
                                             if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes)) advancePostUploadWatch(true);
                                             else eraseRecheck();
@@ -2499,14 +2525,16 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     if (readable) {
                         srv_backing::RefreshFullRangeUmaTextureCoherency(
                             *self->device_.Get(), *cachedTexRef.Get(), cohEntry, probeVa, targetBaseMip,
-                            fullDigest, !cohEntry.uploaded || xcrdapiDirty, effectiveFrame, curXcrdapiEpoch,
+                            fullDigest, !cohEntry.uploaded || xcrdapiDirty || watchMappingChange,
+                            effectiveFrame, curXcrdapiEpoch,
                             upFn, upCtx, &didReupload);
+                        mappingUploadComplete = didReupload;
                         if (didReupload) {
                             srv_backing::UmaTextureCoherencyEntry postCoh{};
                             const bool fullyPopulated =
                                 !srv_backing::UmaTextureCoherencyCache::Instance().Lookup(cachedTexRef.Get(), postCoh) ||
                                 (postCoh.uploaded && postCoh.minUploadedMip <= targetBaseMip);
-                            if (fullyPopulated) {
+                            if (fullyPopulated && !watchMappingChange) {
                                 if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes) && !entry.postUploadWatch) {
                                     advancePostUploadWatch(true);
                                 } else {
@@ -2527,7 +2555,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                             *cachedTexRef.Get(), cohEntry, fullLayout, minProbeVa, targetBaseMip, newMinMip,
                             fullDigest, false, false, effectiveFrame, curXcrdapiEpoch, upFn, upCtx, &didReupload);
                         if (didReupload) {
-                            if (newMinMip <= targetBaseMip) eraseRecheck();
+                            if (newMinMip <= targetBaseMip && !watchMappingChange) eraseRecheck();
                             ++outTelemetry.upgrades;
                             ++upgradesDone;
                         }
