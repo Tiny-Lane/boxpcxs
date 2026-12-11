@@ -1671,6 +1671,65 @@ bool RunWholeBufferCopyOracle(FamilyFixture& fixture, bool cpuStaged)
     return true;
 }
 
+bool RunOrderedCopyMemoryOracle(FamilyFixture& fixture, Queue& producer)
+{
+    constexpr UINT64 sourceOffset = 0x260ull;
+    constexpr UINT64 destinationOffset = kWindows[kBridge].nativeOrigin + sourceOffset + 4ull;
+    constexpr size_t markerBytes = 2u * sizeof(kGpuMarker);
+    constexpr size_t copyBytes = sizeof(kGpuMarker);
+    std::array<std::byte, markerBytes> original{};
+    for (size_t index = 0u; index < original.size(); ++index) {
+        original[index] = std::byte{static_cast<uint8_t>(0x10u + index)};
+    }
+    auto expected = original;
+    std::memmove(expected.data() + 4u, expected.data(), copyBytes);
+
+    ComPtr<ID3D12Resource> upload, gpuReadback;
+    CHECK(MakeUpload(fixture.device, original, upload) &&
+        SUCCEEDED(CreateBuffer(fixture.device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+            BufferDesc(expected.size()), gpuReadback)));
+    auto* const destCpu = fixture.physical.Data(kLeft) + destinationOffset;
+    std::array<std::byte, copyBytes> before{};
+    std::memcpy(before.data(), destCpu, before.size());
+    CHECK(std::memcmp(before.data(), expected.data() + 4u, before.size()) != 0);
+
+    Recording record;
+    CHECK(record.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    record.Copy(fixture.views[kBridge].Get(), sourceOffset, upload.Get(), 0ull, markerBytes);
+    // Two different title VAs project onto overlapping ranges of one GPU
+    // buffer. The preceding producer wrote its native bytes this recording.
+    ScarlettCommandList::CopyMemoryToMemoryX(record.list.get(),
+        fixture.physical.Va(kLeft) + destinationOffset,
+        fixture.physical.Va(kBridge) + sourceOffset, copyBytes, 0u);
+    const auto* const side = cmdlist_core_detail::FindSideState(record.list.get());
+    CHECK(SUCCEEDED(record.list->recordingStatus) && side && !side->placedBufferReadbacks.empty() &&
+        side->placedBufferReadbacks.back().destinationOffset == destinationOffset);
+    CHECK(std::memcmp(destCpu, before.data(), before.size()) == 0);
+    record.Copy(gpuReadback.Get(), 0ull, fixture.Parent(), kWindows[kBridge].nativeOrigin + sourceOffset, expected.size());
+    CHECK(record.Close());
+
+    // Submit and publish through the real queue so the CPU mirror remains
+    // unchanged until both GPU commands and their readback have completed.
+    const auto* const nativeQueue = producer.native.Get();
+    CHECK(nativeQueue);
+    const std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            producer.native, {}}, ScarlettCommandQueue::Release);
+    ComPtr<ID3D12Fence> fence;
+    const std::unique_ptr<void, decltype(&CloseHandle)> event(
+        CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    CHECK(event && SUCCEEDED(fixture.device.CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    void* const lists[]{record.list.get()};
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
+    CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), 1ull)) &&
+        SUCCEEDED(fence->SetEventOnCompletion(1ull, event.get())) &&
+        WaitForSingleObject(event.get(), 5000u) == WAIT_OBJECT_0 &&
+        CheckReadback(*gpuReadback.Get(), expected) &&
+        std::memcmp(destCpu, expected.data() + 4u, copyBytes) == 0);
+    std::puts("PASS: CopyMemory uses the earlier GPU producer, preserves overlap, and publishes the title range at completion");
+    return true;
+}
+
 bool RunPredicatedBufferCopyOracle(FamilyFixture& fixture)
 {
     using namespace cmdlist_core_detail;
@@ -8566,6 +8625,10 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeAlias("predicated-copy", "Predicated buffer copy oracle",
         [](SuiteFixtureState& s) {
             return RunFreshAliasCase(s, [](FamilyFixture& f) { return RunPredicatedBufferCopyOracle(f); });
+        }));
+    cases.push_back(makeAlias("ordered-copy-memory", "Ordered CopyMemory across overlapping UMA projections",
+        [](SuiteFixtureState& s) {
+            return RunSeededAliasCase(s, [](FamilyFixture& f, Queue& p, Queue&) { return RunOrderedCopyMemoryOracle(f, p); });
         }));
     cases.push_back(makeAlias("expand", "Family expansion migration & registry cutover oracle",
         [](SuiteFixtureState& s) {

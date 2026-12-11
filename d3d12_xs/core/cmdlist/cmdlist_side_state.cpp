@@ -4317,9 +4317,10 @@ bool TryQueueBufferCpuReadback(
         return false;
     }
     const bool isReadbackHeap = (dstHeap.Type == D3D12_HEAP_TYPE_READBACK);
-    const bool isSmallDefault =
-        (dstHeap.Type == D3D12_HEAP_TYPE_DEFAULT || dstHeap.Type == D3D12_HEAP_TYPE_CUSTOM) &&
-        (copyBytes <= kMaxSmallDefaultReadbackBytes ||
+    const bool isDefault =
+        dstHeap.Type == D3D12_HEAP_TYPE_DEFAULT || dstHeap.Type == D3D12_HEAP_TYPE_CUSTOM;
+    const bool isSmallDefault = isDefault &&
+        (options.requirePublication || copyBytes <= kMaxSmallDefaultReadbackBytes ||
          (options.forceSmallDefault && copyBytes <= kMaxForcedDefaultReadbackBytes));
     if (!options.stagedUpload && !isReadbackHeap && !isSmallDefault) {
         if (copyBytes >= (1024ull * 1024ull)) {
@@ -4327,7 +4328,7 @@ bool TryQueueBufferCpuReadback(
         }
         return false;
     }
-    if ((!options.stagedUpload && copyBytes > kMaxReadbackHeapPublishBytes) ||
+    if ((!options.requirePublication && !options.stagedUpload && copyBytes > kMaxReadbackHeapPublishBytes) ||
         copyBytes > static_cast<UINT64>((std::numeric_limits<UINT>::max)())) {
         return false;
     }
@@ -9440,30 +9441,24 @@ bool IsUmaBackedCopyRange(UINT64 address, UINT64 bytes) noexcept
     if (address == 0ull || bytes == 0ull || bytes > UINT64_MAX - address) {
         return false;
     }
-    // Plain CPU allocations resolve to themselves in one whole-range query.
-    UINT64 resolved = address;
-    if (mapped_identity::QueryUmaRange(address, static_cast<SIZE_T>(bytes), &resolved) != MEM_RESERVE &&
-        resolved == address) {
-        MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) &&
-            info.State == MEM_COMMIT && (info.Type == MEM_PRIVATE || info.Type == MEM_MAPPED)) {
-            return false;
-        }
+    // XMem returns MEM_COMMIT with the original VA for a directly mapped
+    // pool. Equal addresses do not prove CPU ownership of those bytes.
+    if (mapped_identity::QueryUmaRange(address, static_cast<SIZE_T>(bytes), nullptr) != 0u) {
+        return true;
     }
-    // Sparse or aliased ranges: any page the identity layer treats as a UMA
-    // reservation, or resolves to a different CPU address, is UMA-backed.
-    for (UINT64 cursor = address;;) {
-        const UINT64 pageLen = (std::min)(bytes - (cursor - address), 4096ull - (cursor & 4095ull));
-        UINT64 pageResolved = cursor;
-        const DWORD state = mapped_identity::QueryUmaRange(
-            cursor, static_cast<SIZE_T>(pageLen), &pageResolved);
-        if (state == MEM_RESERVE || (pageResolved != 0ull && pageResolved != cursor)) {
+    // The first VA can be outside XMem even if the range crosses a later
+    // mapping. Check each VM region using the existing XMem span query.
+    for (UINT64 cursor = address; cursor - address < bytes;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info))) return false;
+        const UINT64 base = reinterpret_cast<UINT64>(info.BaseAddress);
+        const UINT64 regionBytes = info.RegionSize - (cursor - base);
+        const UINT64 chunk = (std::min)(bytes - (cursor - address), regionBytes);
+        if ((cursor != address || chunk != bytes) &&
+            mapped_identity::QueryUmaRange(cursor, static_cast<SIZE_T>(chunk), nullptr) != 0u) {
             return true;
         }
-        cursor += pageLen;
-        if (cursor - address >= bytes) {
-            break;
-        }
+        cursor += chunk;
     }
     return false;
 }

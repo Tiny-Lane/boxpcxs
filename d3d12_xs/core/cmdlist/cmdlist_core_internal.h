@@ -546,6 +546,8 @@ struct BufferReadbackOptions {
     // Caller-validated destination heap properties for the same native
     // resource; heap type cannot change between validation and queueing.
     const D3D12_HEAP_PROPERTIES* knownDstHeap = nullptr;
+    // CopyMemory must publish the destination when the recording executes.
+    bool requirePublication = false;
 };
 std::shared_ptr<const PredicatedBufferCopyResult> PreparePredicatedBufferCopyResult(ScarlettCommandList& self) noexcept;
 bool TryQueueBufferCpuReadback(
