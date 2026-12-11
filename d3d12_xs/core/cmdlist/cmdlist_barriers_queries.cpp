@@ -4456,10 +4456,6 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
     if (!unwrapped) {
         return;
     }
-    auto& aliases = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    if (aliases.HasActiveTwins() && aliases.MayBeTrackedSource(unwrapped)) {
-        aliases.MarkSourceWritten(unwrapped);
-    }
     CommandListCoreSideState* const side = GetOrCreateSideState(self);
     const D3D12_COMMAND_LIST_TYPE listType =
         side ? GetCachedListTypeFromSide(self, *side) : GetCachedListType(self);
@@ -4473,6 +4469,7 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
         return;
     }
 
+    const auto states = self->textureStates.LookupStates(unwrapped);
     D3D12_DISCARD_REGION regionCopy{};
     std::array<D3D12_RECT, kStackClearRects> stackRects{};
     std::vector<D3D12_RECT> heapRects;
@@ -4481,71 +4478,73 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
         if (!FastSehCopyCurrentProcessMemory(&regionCopy, pRegion, sizeof(regionCopy))) {
             return;
         }
+        if (regionCopy.NumSubresources == 0u) {
+            return;
+        }
+        // With multiple mips, adjacent subresource indices refer to differently
+        // sized mips, even when the range crosses an array-slice or plane boundary.
+        if (regionCopy.NumRects != 0u &&
+            (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+             (desc.MipLevels > 1u && regionCopy.NumSubresources > 1u))) {
+            return;
+        }
+        size_t totalSubs = states.subresources.size();
+        if (totalSubs == 0u) {
+            ComPtr<ID3D12Device> devHold;
+            ID3D12Device* dev = self->cachedDesktopDevice.Get();
+            if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {
+                dev = devHold.Get();
+            }
+            if (!dev) {
+                return;
+            }
+            const UINT mips = desc.MipLevels > 0u ? static_cast<UINT>(desc.MipLevels) : 1u;
+            const UINT slices = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                ? 1u
+                : (desc.DepthOrArraySize > 0u ? static_cast<UINT>(desc.DepthOrArraySize) : 1u);
+            const UINT planes = pc_compat::scarlett_format_policy_detail::QueryFormatPlaneCount(*dev, desc.Format);
+            totalSubs = mips * slices * planes;
+        }
+        if (regionCopy.FirstSubresource >= totalSubs ||
+            regionCopy.NumSubresources > totalSubs - regionCopy.FirstSubresource) {
+            return;
+        }
         const D3D12_RECT* rectPtr = nullptr;
         if (FAILED(CopyAndValidateClearRects(
                 regionCopy.NumRects, regionCopy.pRects, stackRects, heapRects, rectPtr))) {
             return;
         }
         regionCopy.pRects = rectPtr;
-        if (regionCopy.NumRects > 0u && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-            return;
-        }
-        if (regionCopy.NumSubresources == 0u) {
-            return;
-        }
-        ComPtr<ID3D12Device> devHold;
-        ID3D12Device* dev = self->cachedDesktopDevice.Get();
-        if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {
-            dev = devHold.Get();
-        }
-        if (!dev) {
-            return;
-        }
-        const UINT mips = desc.MipLevels > 0u ? static_cast<UINT>(desc.MipLevels) : 1u;
-        const UINT slices = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-            ? 1u
-            : (desc.DepthOrArraySize > 0u ? static_cast<UINT>(desc.DepthOrArraySize) : 1u);
-        const UINT planes = pc_compat::scarlett_format_policy_detail::QueryFormatPlaneCount(*dev, desc.Format);
-        const UINT totalSubs = mips * slices * planes;
-        if (totalSubs == 0u ||
-            regionCopy.FirstSubresource >= totalSubs ||
-            regionCopy.NumSubresources > totalSubs - regionCopy.FirstSubresource) {
-            return;
-        }
         regionArg = &regionCopy;
     }
 
-    // Forward DiscardResource directly when the texture is already in a D3D12-legal
-    // discard state (RENDER_TARGET / DEPTH_WRITE / UNORDERED_ACCESS) in textureStates,
-    // or bracket aliased-pool RT/DS textures from COMMON so metadata is initialized cleanly.
-    if (self->textureStates.IsTracked(unwrapped) && !self->textureStates.HasMixedState(unwrapped)) {
-        const D3D12_RESOURCE_STATES curState = self->textureStates.Lookup(unwrapped);
-        if (curState == D3D12_RESOURCE_STATE_RENDER_TARGET ||
-            curState == D3D12_RESOURCE_STATE_DEPTH_WRITE ||
-            curState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-            FlushPendingBarriersIfAny(self);
-            if (!RetainTransferResourceDedup(*self, unwrapped)) {
-                self->RecordFailure("DiscardResourceX", 0x1B8, _ReturnAddress(), E_OUTOFMEMORY,
-                                    TraceArgValue(pResource));
-                return;
-            }
-            MarkListDirty(self, kDirtyTransfers | kDirtyNativeSegmentWork);
-            self->hasUnrestoredDefaultWrite = true;
-            self->desktop->DiscardResource(unwrapped, regionArg);
+    const auto attachmentState = ResolveAliasedDiscardState(desc, listType, D3D12_BARRIER_LAYOUT_COMMON);
+    const auto discardState = attachmentState == D3D12_RESOURCE_STATE_COMMON
+        ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        : attachmentState;
+    bool bracketFromCommon = false;
+    if (!states.subresources.empty()) {
+        // Desktop discard checks the selected mip/array/plane range. A mixed
+        // texture must never fall through to an all-subresources COMMON barrier.
+        if (!regionArg) {
+            return;
         }
-        return;
-    }
-
-    const bool isAliasedPool = proxy
-        ? proxy->IsAliasedPoolResource()
-        : pc_compat::ScarlettResource::IsNativeAliasedPoolResource(unwrapped);
-    if (!isAliasedPool || !HasClearRestoreCommonTag(unwrapped, side)) {
-        return;
-    }
-    const D3D12_RESOURCE_STATES discardState = ResolveAliasedDiscardState(
-        desc, listType, D3D12_BARRIER_LAYOUT_COMMON);
-    if (discardState == D3D12_RESOURCE_STATE_COMMON) {
-        return;
+        const auto selected = states.subresources.subspan(regionArg->FirstSubresource, regionArg->NumSubresources);
+        if (!std::all_of(selected.begin(), selected.end(),
+                [discardState](auto state) { return state == discardState; })) {
+            return;
+        }
+    } else if (states.uniform != discardState) {
+        if (attachmentState == D3D12_RESOURCE_STATE_COMMON || self->textureStates.IsTracked(unwrapped)) {
+            return;
+        }
+        const bool isAliasedPool = proxy
+            ? proxy->IsAliasedPoolResource()
+            : pc_compat::ScarlettResource::IsNativeAliasedPoolResource(unwrapped);
+        if (!isAliasedPool || !HasClearRestoreCommonTag(unwrapped, side)) {
+            return;
+        }
+        bracketFromCommon = true;
     }
     FlushPendingBarriersIfAny(self);
     if (!RetainTransferResourceDedup(*self, unwrapped)) {
@@ -4555,6 +4554,14 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
     }
     MarkListDirty(self, kDirtyTransfers | kDirtyNativeSegmentWork);
     self->hasUnrestoredDefaultWrite = true;
+    auto& aliases = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
+    if (aliases.HasActiveTwins() && aliases.MayBeTrackedSource(unwrapped)) {
+        aliases.MarkSourceWritten(unwrapped);
+    }
+    if (!bracketFromCommon) {
+        self->desktop->DiscardResource(unwrapped, regionArg);
+        return;
+    }
     D3D12_RESOURCE_BARRIER toDiscard{};
     toDiscard.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     toDiscard.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;

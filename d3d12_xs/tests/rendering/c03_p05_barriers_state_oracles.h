@@ -1301,6 +1301,139 @@ inline pc_compat::test_runner::CaseResult RunC03BarriersRtDsUavAliasCopySplitGpu
     return CaseResult::Pass("RT/DS/UAV/Split/Alias/Discard GPU readback + 0 Debug Layer errors");
 }
 
+inline pc_compat::test_runner::CaseResult RunC03DiscardMixedSubresourcesGpu(
+    const pc_compat::test_runner::CaseContext& ctx)
+{
+    using namespace pc_compat::d3d12_internal;
+    using cmdlist_core_detail::VTableDiscardResourceX;
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::test_runner::CaseResult;
+
+    detail::DebugGpuContext gpu;
+    std::string reason;
+    if (!gpu.Init(reason)) {
+        return ctx.requireGpu ? CaseResult::Fail(reason) : CaseResult::Blocked(reason);
+    }
+    detail::ResourceCleanupGuard cleanup;
+    auto list = gpu.CreateScarlettList();
+    if (!list) {
+        return CaseResult::Fail("ScarlettCommandList creation failed");
+    }
+
+    const D3D12_RESOURCE_DESC rtDesc{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0u, 4u, 4u, 1u, 3u,
+        DXGI_FORMAT_R8G8B8A8_UNORM, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    const auto alloc = gpu.device->GetResourceAllocationInfo(0u, 1u, &rtDesc);
+    const D3D12_HEAP_DESC heapDesc{
+        alloc.SizeInBytes,
+        {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u},
+        alloc.Alignment, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
+    ComPtr<ID3D12Heap> heap;
+    ComPtr<ID3D12Resource> rt;
+    ComPtr<ID3D12Resource> ds;
+    if (FAILED(gpu.device->CreateHeap(&heapDesc, IID_PPV_ARGS(heap.GetAddressOf()))) ||
+        FAILED(gpu.device->CreatePlacedResource(
+            heap.Get(), 0u, &rtDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(rt.GetAddressOf()))) ||
+        FAILED(gpu.CreateTexture2D(
+            4u, 4u, DXGI_FORMAT_D24_UNORM_S8_UINT, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, nullptr, ds, cleanup))) {
+        return CaseResult::Fail("Mixed discard texture creation failed");
+    }
+    MarkScarlettClearResource(rt.Get());
+    (void)pc_compat::ScarlettResource::MarkNativeAliasedPoolResource(rt.Get());
+    cleanup.Track(rt.Get());
+
+    ComPtr<ID3D12DescriptorHeap> rtvHeap;
+    const D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    if (FAILED(gpu.device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(rtvHeap.GetAddressOf())))) {
+        return CaseResult::Fail("Mixed discard RTV heap creation failed");
+    }
+    const auto mip0Rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    gpu.device->CreateRenderTargetView(rt.Get(), nullptr, mip0Rtv);
+
+    auto& native = *list->desktop.Get();
+    D3D12_RESOURCE_BARRIER activate{};
+    activate.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    activate.Aliasing = {nullptr, rt.Get()};
+    native.ResourceBarrier(1u, &activate);
+    VTableDiscardResourceX(list.get(), rt.Get(), nullptr);
+    if (!std::exchange(list->hasUnrestoredDefaultWrite, false) ||
+        FAILED(list->textureStates.Ensure(native, *gpu.device.Get(), *rt.Get(), 0u,
+                                          D3D12_RESOURCE_STATE_RENDER_TARGET))) {
+        return CaseResult::Fail("Placed RT initialization failed");
+    }
+    constexpr FLOAT kColor[4]{0.0f, 1.0f, 0.0f, 1.0f};
+    native.ClearRenderTargetView(mip0Rtv, kColor, 0u, nullptr);
+    const CommandListTextureStates::StateRequest prepare[]{
+        {rt.Get(), 0u, D3D12_RESOURCE_STATE_COMMON},
+        {rt.Get(), 1u, D3D12_RESOURCE_STATE_RENDER_TARGET},
+        {rt.Get(), 2u, D3D12_RESOURCE_STATE_RENDER_TARGET},
+        {ds.Get(), 1u, D3D12_RESOURCE_STATE_DEPTH_WRITE}};
+    if (FAILED(list->textureStates.EnsureBatch(native, *gpu.device.Get(), prepare)) ||
+        !list->textureStates.HasMixedState(rt.Get()) || !list->textureStates.HasMixedState(ds.Get())) {
+        return CaseResult::Fail("Failed to establish mixed mip and plane states");
+    }
+
+    const UINT64 stateEpoch = list->textureStates.Epoch();
+    const D3D12_RECT rect{0, 0, 1, 1};
+    const D3D12_DISCARD_REGION crossingMips{0u, nullptr, 0u, 3u};
+    const D3D12_DISCARD_REGION outOfBounds{0u, nullptr, 2u, 2u};
+    const D3D12_DISCARD_REGION mismatchedMipSizes{1u, &rect, 1u, 2u};
+    VTableDiscardResourceX(list.get(), rt.Get(), nullptr);
+    VTableDiscardResourceX(list.get(), rt.Get(), &crossingMips);
+    VTableDiscardResourceX(list.get(), rt.Get(), &outOfBounds);
+    VTableDiscardResourceX(list.get(), rt.Get(), &mismatchedMipSizes);
+    if (list->hasUnrestoredDefaultWrite) {
+        return CaseResult::Fail("Mixed discard recorded an invalid range");
+    }
+
+    const D3D12_DISCARD_REGION mip1{1u, &rect, 1u, 1u};
+    VTableDiscardResourceX(list.get(), rt.Get(), &mip1);
+    if (!std::exchange(list->hasUnrestoredDefaultWrite, false)) {
+        return CaseResult::Fail("Discard of an RT-writable mip was skipped");
+    }
+    const D3D12_DISCARD_REGION mipsWithoutRect{0u, nullptr, 1u, 2u};
+    VTableDiscardResourceX(list.get(), rt.Get(), &mipsWithoutRect);
+    if (!std::exchange(list->hasUnrestoredDefaultWrite, false)) {
+        return CaseResult::Fail("Rectangle-free discard of several writable mips was skipped");
+    }
+    const D3D12_DISCARD_REGION stencil{0u, nullptr, 1u, 1u};
+    VTableDiscardResourceX(list.get(), ds.Get(), &stencil);
+    if (!list->hasUnrestoredDefaultWrite || list->textureStates.Epoch() != stateEpoch) {
+        return CaseResult::Fail("Stencil-only discard was skipped or changed tracked states");
+    }
+
+    // Discarded pixels are undefined. Read the neighboring mip that must survive.
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 bytes = 0u;
+    gpu.device->GetCopyableFootprints(&rtDesc, 0u, 1u, 0u, &footprint, nullptr, nullptr, &bytes);
+    ComPtr<ID3D12Resource> readback;
+    if (FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_FLAG_NONE, readback, cleanup)) ||
+        FAILED(list->textureStates.Ensure(native, *gpu.device.Get(), *rt.Get(), 0u,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE))) {
+        return CaseResult::Fail("Mixed discard readback setup failed");
+    }
+    const auto dst = detail::MakeFootprintCopyLoc(readback.Get(), footprint);
+    const auto src = detail::MakeSubresourceCopyLoc(rt.Get(), 0u);
+    native.CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+    if (FAILED(ScarlettCommandList::Close(list.get()))) {
+        return CaseResult::Fail("Mixed discard command list close failed");
+    }
+    ID3D12CommandList* const submit[]{&native};
+    if (!gpu.SubmitAndWait(submit, 1u, reason) || !gpu.CheckNoDebugErrors(reason)) {
+        return CaseResult::Fail(reason);
+    }
+    std::array<uint8_t, 4u> pixel{};
+    if (!gpu.ReadbackBytes(readback.Get(), static_cast<SIZE_T>(footprint.Offset), pixel.data(), pixel.size()) ||
+        pixel != std::array<uint8_t, 4u>{0u, 255u, 0u, 255u}) {
+        return CaseResult::Fail("Regional discard changed pixels in the neighboring mip");
+    }
+    return CaseResult::Pass("Mixed mip and stencil-plane discard with neighboring mip readback");
+}
+
 // ---------------------------------------------------------------------------
 // Oracle 3 (GPU + Debug Layer + Readback):
 // C03 External-Pass Per-Resource State Query, Atomic Conflict Rollback,
@@ -2531,6 +2664,17 @@ inline void RegisterC03P05BarriersStateOracleCases(
         false,
         "C03/P04 GPU + Debug Layer readback for RT/DS/UAV/Depth-Twin/Split/Alias/Discard barriers",
         &RunC03BarriersRtDsUavAliasCopySplitGpu,
+    });
+    cases.push_back(CaseSpec{
+        "c03_discard_mixed_subresources_gpu",
+        "barriers",
+        "c03,rendering",
+        kDepGpu,
+        true,
+        false,
+        false,
+        "C03 GPU + Debug Layer regional discard of mixed-state mips and planes",
+        &RunC03DiscardMixedSubresourcesGpu,
     });
     cases.push_back(CaseSpec{
         "c03_external_pass_state_clobber_restore_gpu",
