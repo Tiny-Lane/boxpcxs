@@ -71,7 +71,7 @@
 ## 3. 命令录制、提交与查询合同残余
 
 ### 3.1 顺序、屏障与队列契约
-- **C03-CopyMemoryOrder（残余）：** 已登记的完整原生投影可有序复制并在 GPU 完成后发布目标 CPU 视图。`audit_followup_20261211/game/telemetry.txt.close_fail.txt` 在 124.43 秒、首个 3D Present 前记录了一次 16 KiB `CopyMemoryToMemoryX` 返回 `E_NOTIMPL`（调用方 `0x9796A0`）。侧车未区分整跨度登记、资源原生化与源所有权覆盖失败。先在失败处记录实际拒绝条件，再按该条件补齐混合来源或映射租约，并验证跨队列 fence 与重放。
+- **C03-CopyMemoryOrder（残余）。** `vicebox/runner/build/latest_audit_dev_20261211_161248_943/game/telemetry.txt.close_fail.txt` 重现标题 RVA `0x9796A0` 的 16 KiB 失败。两个 registry token 都为零，`TryRecordRegisteredCopyMemory` 走到 CPU-only 路径前的 `source-xmem-range` 拒绝，HRESULT 为 `E_NOTIMPL`。`IsUmaBackedCopyRange` 只证明读取跨度触及 XMem，尚未证明原生 buffer 投影或 CPU 所有权。补齐未登记映射源及目标的范围、PFN 与所有权证明，再复用有序提交、映射租约及发布机制。验证同列表和不同队列的先前写入、目标在完成前的可见性、重映射、重放与 GPU byte 读回。
 - **C03-PipelineStatistics（功能合同残余）：** 主线已具备 D24S8 内部 blit 与打开的 Pipeline Statistics 查询冲突时的 fail-closed 守卫（`cmdlist_core_internal.h::DepthTwinPipelineStatisticsConflict`）；若标题实际在合法统计区间内触发内部深度/模板同步，需按原命令顺序分段汇总真实统计并排除内部 pass。
 - **C06、Q3/Q4、R129 消费者等待与 R02/R151 退休排空证明：** 覆盖不透明命令与队列销毁期间的 native Signal 失败。跨队列等待优化见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.1，保留 copy、purge、upload-use 与消费者 fence 四项退休门。
 - **P05（残余）：** 尚缺固定功能去重缓存的 CPU 时间量化及与 Bundle 交错时的端到端像素断言。

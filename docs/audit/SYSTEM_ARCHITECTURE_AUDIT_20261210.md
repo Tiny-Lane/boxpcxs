@@ -79,6 +79,7 @@ XAudio2 若在 AcpHal 加载前取得本地定时器租约，会直到该引擎�
 
 ### 6.2 [P1] 同配置启动性能单变量隔离与标题退出行为
 - **实测边界与源码证据**：对 `boxpcxs-runner/diag/launch_diag.cpp` 与 `boxpcxs-runner/mapped/launch_mapped.ps1` 崩溃守护模式的开销评估，必须在相同 Shader Pack、`.psolib` 状态与实际工作量的 Release 条件下分别单变量测量 Win32 调试堆（`_NO_DEBUG_HEAP=1`）与 `PC_COMPAT_TRACE` 的独立影响，并验证致命 AV、栈溢出与退出事件完整捕获（`WM_CLOSE` 15 秒宽限期超时后结束子进程与映射目录清理继续独立保持验证）。
+- **无调试超时退役。** `vicebox/runner/build/latest_audit_dev_20261211_161248_943/game/report.txt` 在 200 秒超时后记录 `process_stopped=no`。`diag/launch_diag.cpp` 的无调试分支在请求终止后最多等 5 秒。`mapped/launch_mapped.ps1` 随即恢复 shim，四份 DLL 仍被占用或拒绝访问。进程退出后通过现有 `-CleanupOnly` 恢复并验证原文件哈希。Runner 需在确认退出后恢复映射目录，覆盖有界结束失败和后续清理，保留 200 秒运行窗口及真实退出状态。
 - **冷启动 Upscaler Off 断点**：`verify_audit_current_performance_20261211` 在 13.875 秒触发标题 `INT3` 并以 `0x80000003` 退出，设备移除原因为 `S_OK`。该地址与 12 月 9 日 `startup-allocator-new` 和 `game_control_prev_xmem_20261209` 的崩溃日志一致。同套 DLL、Shader Pack 和存档副本以 FSR Quality 重试后进入 3D。Off 的 FFX 快照显示 `rt_pool_hook=0 rt_pool_mb=0`，FSR 重试显示 `1/384`。`host/exe_loader.cpp::InitializeTitleRuntime` 只为已加载的 FFX DLL 注册标题钩子。复验两种冷启动的 DLL 加载、RT 池分配和标题分配器余量时序，再决定注册入口的调整。
 
 ### 6.3 [P2] 派生 EXE 缓存命中的内容证明
