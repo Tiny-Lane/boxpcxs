@@ -1456,6 +1456,56 @@ int RunProjectedBufferViewPublication(bool pointerViews = false)
         uav.Format = DXGI_FORMAT_R32_TYPELESS;
         uav.Buffer = {1u, 1u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_RAW};
         if (FAILED(bridge.CreateUnorderedAccessView(dstPointer.Get(), nullptr, &uav, cpuSlot(7u)))) return 1;
+
+        // The authored ranges fit the native parent but overrun the guest
+        // window. Record them before materialization to test the lazy paths.
+        constexpr UINT badSrvSlot = 9u, badUavSlot = 10u;
+        ComPtr<ID3D12Resource> lazyInvalid;
+        auto badSrv = srv;
+        badSrv.Format = DXGI_FORMAT_R32_UINT;
+        badSrv.Buffer = {0ull, 5u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
+        auto badUav = uav;
+        badUav.Format = DXGI_FORMAT_R32_UINT;
+        badUav.Buffer = {0ull, 5u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_NONE};
+        if (!makeLazy(shortTitle + 1024u, deferredAlias, lazyInvalid) ||
+            FAILED(bridge.CreateShaderResourceView(lazyInvalid.Get(), &badSrv, cpuSlot(badSrvSlot))) ||
+            FAILED(bridge.CreateUnorderedAccessView(lazyInvalid.Get(), nullptr, &badUav, cpuSlot(badUavSlot)))) return 2;
+        const auto badSrvToken = tokens[kTableSlot + badSrvSlot];
+        const auto badUavToken = tokens[kTableSlot + badUavSlot];
+        if ((badSrvToken.kindAndGen & 0xFu) != Bridge::kCpuMirrorKindLazySrv ||
+            (badUavToken.kindAndGen & 0xFu) != Bridge::kCpuMirrorKindLazyUav ||
+            ScarlettResource::TryFromResource(lazyInvalid.Get())->IsMaterialized() ||
+            ScarlettResource::Unwrap(lazyInvalid.Get()) != backing.Get()) return 1;
+
+        ComPtr<ID3D12Resource> inspected = backing;
+        D3D12_SHADER_RESOURCE_VIEW_DESC failedSrv = badSrv;
+        UINT64 sourceVa = shortTitle;
+        bridge.InspectCpuMirrorSrv(badSrvToken, failedSrv, inspected, &sourceVa);
+        const bool rejectedSrv = !inspected && sourceVa == 0ull &&
+            failedSrv.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN;
+        inspected = backing;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC failedUav = badUav;
+        const bool rejectedUav = bridge.InspectCpuMirrorUav(badUavToken, failedUav, inspected) ==
+            Bridge::UavMirrorInspection::Unresolved && !inspected && failedUav.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN;
+        Bridge::VerifiedMirrorViewFacts facts{};
+        UINT64 token = 0ull, span = 0ull;
+        if (!rejectedSrv || !rejectedUav ||
+            bridge.InspectCpuMirrorViewFacts(badSrvToken, facts) ||
+            bridge.InspectCpuMirrorViewFacts(badUavToken, facts) ||
+            bridge.TryInspectCpuMirrorBufferProjection(badSrvToken, sourceVa, token, span) ||
+            bridge.TryInspectCpuMirrorBufferProjection(badUavToken, sourceVa, token, span)) {
+            std::puts("FAIL: malformed lazy projection exposed its native parent");
+            return 1;
+        }
+
+        ComPtr<Bridge::DynamicTableLease> failedLease;
+        D3D12_GPU_DESCRIPTOR_HANDLE failedGpu{};
+        if (FAILED(bridge.ResolveGpuTableForTranslated(tableTitle + UINT64{badSrvSlot} * increment, 2u,
+                failedGpu, nullptr, nullptr, nullptr, &failedLease, true)) ||
+            !failedLease || !failedLease->HasUnresolvedSlot() || !failedLease->PublishedUavBindings().empty()) {
+            std::puts("FAIL: malformed lazy projection published a usable shader table view");
+            return 1;
+        }
     } else {
         srv.Buffer = {1u, 2u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
         writeView(srv, 0u, srcTitle + 4u, kLogicalBytes);

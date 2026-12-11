@@ -286,6 +286,7 @@ public:
     };
 
     bool ResolveUmaTextureByNative(ID3D12Resource* native, UmaTextureMeta& out) const noexcept;
+    bool ResolveUmaTextureByTitleVa(ID3D12Resource* native, UINT64 titleVa, UmaTextureMeta& out) const noexcept;
 
 private:
     static constexpr UINT64 kMaxSingleUmaBufferBytes = 32ull * 1024ull * 1024ull;

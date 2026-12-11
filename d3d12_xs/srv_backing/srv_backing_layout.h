@@ -114,301 +114,7 @@ HRESULT QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcep
 // Waits for submitted work on this device, including a tail whose first Signal failed.
 HRESULT WaitForNeutralGrayIdle(ID3D12Device* device) noexcept;
 
-// Thread-local xmemMappingGen-validated page residency + alias cache for
-// XMem placeholder pools (bypasses repeated cross-DLL XMemCompatQueryUmaRange /
-// XMemCompatTranslateAliasAddress calls across hot descriptor decodes).
-// Soundness invariant:
-// - 64 KiB cache ONLY stores full-64 KiB MEM_COMMIT (uniform cpuDelta across all
-//   64 KiB) or state==0 (outside all 64 KiB-aligned XMem placeholder pools).
-// - When a 64 KiB page returns MEM_RESERVE (which may be either fully unmapped
-//   or partially mapped at 4 KiB OS page granularity), a secondary 4 KiB cache
-//   caches exact 4 KiB OS page MEM_COMMIT / MEM_RESERVE results.
-// - Every write validates MappingGeneration() after the query so concurrent
-//   remaps can never poison a thread-local slot.
-namespace uma_page_cache_detail {
-
-struct PageQueryResult {
-    DWORD state = 0u;   // MEM_COMMIT, MEM_RESERVE, or 0 (outside XMem pools)
-    INT64 cpuDelta = 0ll;
-    bool coversFull64k = false;
-};
-
-struct PageCacheEntry {
-    UINT64 pageAddr = 0ull;
-    uint64_t mappingGen = 0ull;
-    INT64 cpuDelta = 0ll;
-    DWORD state = 0u;
-};
-
-inline constexpr size_t kSlots64k = 4096u;
-inline constexpr size_t kSlots4k = 1024u;
-
-inline PageCacheEntry* ThreadUmaPageCache64k() noexcept
-{
-    static thread_local std::array<PageCacheEntry, kSlots64k> s_cache64k{};
-    return s_cache64k.data();
-}
-
-inline PageCacheEntry* ThreadUmaPageCache4k() noexcept
-{
-    static thread_local std::array<PageCacheEntry, kSlots4k> s_cache4k{};
-    return s_cache4k.data();
-}
-
-inline size_t UmaPageSlotIndex64k(UINT64 page64k) noexcept
-{
-    return static_cast<size_t>((page64k >> 16u) ^ (page64k >> 25u)) & (kSlots64k - 1u);
-}
-
-inline bool LookupUmaPage64kTlsOnly(
-    UINT64 page64k, uint64_t curGen, PageQueryResult& out) noexcept
-{
-    const PageCacheEntry& e64 = ThreadUmaPageCache64k()[UmaPageSlotIndex64k(page64k)];
-    if (e64.mappingGen == curGen && e64.pageAddr == page64k) {
-        out = {e64.state, e64.cpuDelta, true};
-        return true;
-    }
-    return false;
-}
-
-inline void StoreUmaPage64kTls(
-    UINT64 page64k, uint64_t curGen, INT64 cpuDelta, DWORD state) noexcept
-{
-    ThreadUmaPageCache64k()[UmaPageSlotIndex64k(page64k)] =
-        PageCacheEntry{page64k, curGen, cpuDelta, state};
-}
-
-inline bool QueryUmaPageCached(
-    UINT64 titleAddress, bool allow4kLookup, PageQueryResult& out) noexcept
-{
-    out = {};
-    if (titleAddress < 0x10000ull) {
-        return false;
-    }
-    const uint64_t curGen = mapped_identity::MappingGeneration();
-    if (curGen == 0ull) {
-        return false;
-    }
-    PageCacheEntry* const cache64k = ThreadUmaPageCache64k();
-    PageCacheEntry* const cache4k = ThreadUmaPageCache4k();
-
-    const UINT64 page64k = titleAddress & ~0xFFFFull;
-    const size_t idx64 = UmaPageSlotIndex64k(page64k);
-    PageCacheEntry& e64 = cache64k[idx64];
-    if (e64.mappingGen == curGen && e64.pageAddr == page64k) {
-        out = {e64.state, e64.cpuDelta, true};
-        return true;
-    }
-
-    const UINT64 page4k = titleAddress & ~0xFFFull;
-    const size_t idx4 = static_cast<size_t>((page4k >> 12u) ^ (page4k >> 20u)) & (kSlots4k - 1u);
-    if (allow4kLookup) {
-        const PageCacheEntry& e4 = cache4k[idx4];
-        if (e4.mappingGen == curGen && e4.pageAddr == page4k) {
-            out = {e4.state, e4.cpuDelta, false};
-            return true;
-        }
-    }
-
-    UINT64 pageCpuVa = page64k;
-    const DWORD st64 = mapped_identity::QueryUmaRange(page64k, 0x10000u, &pageCpuVa);
-    if (st64 == MEM_COMMIT) {
-        const UINT64 resolved = pageCpuVa ? pageCpuVa : page64k;
-        const INT64 delta = static_cast<INT64>(resolved) - static_cast<INT64>(page64k);
-        if (mapped_identity::MappingGeneration() == curGen) {
-            e64 = PageCacheEntry{page64k, curGen, delta, MEM_COMMIT};
-        }
-        out = {MEM_COMMIT, delta, true};
-        return true;
-    }
-    if (st64 == 0u) {
-        if (mapped_identity::MappingGeneration() == curGen) {
-            e64 = PageCacheEntry{page64k, curGen, 0ll, 0u};
-        }
-        out = {0u, 0ll, true};
-        return true;
-    }
-    if (st64 == MEM_RESERVE && allow4kLookup) {
-        UINT64 cpu4k = page4k;
-        const DWORD st4 = mapped_identity::QueryUmaRange(page4k, 0x1000u, &cpu4k);
-        if (st4 == MEM_COMMIT) {
-            const UINT64 resolved = cpu4k ? cpu4k : page4k;
-            const INT64 delta = static_cast<INT64>(resolved) - static_cast<INT64>(page4k);
-            if (mapped_identity::MappingGeneration() == curGen) {
-                cache4k[idx4] = PageCacheEntry{page4k, curGen, delta, MEM_COMMIT};
-            }
-            out = {MEM_COMMIT, delta, false};
-            return true;
-        }
-        if (st4 == MEM_RESERVE) {
-            if (mapped_identity::MappingGeneration() == curGen) {
-                cache4k[idx4] = PageCacheEntry{page4k, curGen, 0ll, MEM_RESERVE};
-            }
-            out = {MEM_RESERVE, 0ll, false};
-            return true;
-        }
-    }
-    return false;
-}
-
-// Zero-syscall hardware PTE readability verifier for cached non-XMem regions.
-// Catches immediate VirtualFree / VirtualProtect(PAGE_NOACCESS) without
-// 10 ms TTL VirtualQuery storms or kernel AddressCreationLock contention.
-inline __declspec(noinline) bool ProbeReadablePages4kNonXmemGuarded(
-    UINT64 startVa, UINT64 endExclusive) noexcept
-{
-    if (startVa < 0x10000ull || startVa >= endExclusive) {
-        return false;
-    }
-    const UINT64 firstPage = startVa & ~0xFFFull;
-    const UINT64 lastPage = (endExclusive - 1ull) & ~0xFFFull;
-    __try {
-        for (UINT64 page = firstPage; ; page += 0x1000ull) {
-            const volatile unsigned char sink =
-                *reinterpret_cast<const volatile unsigned char*>(static_cast<uintptr_t>(page));
-            (void)sink;
-            if (page >= lastPage) {
-                break;
-            }
-        }
-        return true;
-    } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
-        return false;
-    }
-}
-
-struct NonXmemRegionEntry {
-    UINT64 regionBase = 0ull;
-    UINT64 regionEnd = 0ull;
-    uint64_t mappingGen = 0ull;
-    uint32_t hitsRemaining = 0u;
-};
-
-struct NonXmemRangeMruState {
-    static constexpr size_t kMruSlots = 32u;
-    std::array<NonXmemRegionEntry, kMruSlots> entries{};
-    size_t count = 0u;
-};
-
-inline NonXmemRangeMruState& ThreadNonXmemRangeMru() noexcept
-{
-    static thread_local NonXmemRangeMruState s_mru{};
-    return s_mru;
-}
-
-inline NonXmemRegionEntry* ThreadNonXmemRegionCache() noexcept
-{
-    static constexpr size_t kSlots = 4096u;
-    static thread_local std::array<NonXmemRegionEntry, kSlots> s_cache{};
-    return s_cache.data();
-}
-
-inline size_t NonXmemRegionSlotIndex(UINT64 titleVa) noexcept
-{
-    const UINT64 page64k = titleVa & ~0xFFFFull;
-    return static_cast<size_t>((page64k >> 16u) ^ (page64k >> 25u)) & 4095u;
-}
-
-// Revalidates a cached non-XMem committed region without ::VirtualQuery syscalls:
-// - If MappingGeneration() is unchanged, the region is still outside all XMem
-//   placeholder pools, so only zero-syscall hardware PTE read verification is needed.
-// - If MappingGeneration() advanced due to unrelated XMem map/unmap traffic, a
-//   ~10 ns lock-free QueryUmaRange == 0 check proves [titleVa, endExclusive) is still
-//   disjoint from all XMem placeholder pools before hardware PTE read verification.
-inline bool VerifyNonXmemEntryHit(
-    NonXmemRegionEntry& entry, UINT64 titleVa, UINT64 endExclusive, uint64_t curGen) noexcept
-{
-    bool nonXmemOk = (entry.mappingGen == curGen);
-    if (!nonXmemOk && curGen != 0ull) {
-        UINT64 tmpVa = titleVa;
-        nonXmemOk = (mapped_identity::QueryUmaRange(
-                         titleVa, static_cast<SIZE_T>(endExclusive - titleVa), &tmpVa) == 0u);
-    }
-    if (nonXmemOk && ProbeReadablePages4kNonXmemGuarded(titleVa, endExclusive)) {
-        --entry.hitsRemaining;
-        return true;
-    }
-    entry = {};
-    return false;
-}
-
-inline bool QueryNonXmemCommittedRangeCached(
-    UINT64 titleVa, UINT64 endExclusive, uint64_t curGen) noexcept
-{
-    if (titleVa >= endExclusive) {
-        return false;
-    }
-    auto& mru = ThreadNonXmemRangeMru();
-    for (size_t i = 0u; i < mru.count; ++i) {
-        auto& e = mru.entries[i];
-        if (e.hitsRemaining > 0u &&
-            titleVa >= e.regionBase &&
-            endExclusive <= e.regionEnd) {
-            if (VerifyNonXmemEntryHit(e, titleVa, endExclusive, curGen)) {
-                if (i > 0u) {
-                    const NonXmemRegionEntry hit = e;
-                    for (size_t j = i; j > 0u; --j) {
-                        mru.entries[j] = mru.entries[j - 1u];
-                    }
-                    mru.entries[0] = hit;
-                }
-                return true;
-            }
-            for (size_t j = i + 1u; j < mru.count; ++j) {
-                mru.entries[j - 1u] = mru.entries[j];
-            }
-            --mru.count;
-            mru.entries[mru.count] = {};
-            ThreadNonXmemRegionCache()[NonXmemRegionSlotIndex(titleVa)] = {};
-            return false;
-        }
-    }
-    NonXmemRegionEntry& slot = ThreadNonXmemRegionCache()[NonXmemRegionSlotIndex(titleVa)];
-    if (slot.hitsRemaining > 0u &&
-        titleVa >= slot.regionBase &&
-        endExclusive <= slot.regionEnd) {
-        if (VerifyNonXmemEntryHit(slot, titleVa, endExclusive, curGen)) {
-            return true;
-        }
-        return false;
-    }
-    return false;
-}
-
-inline void RecordNonXmemCommittedRange(
-    UINT64 titleVa, UINT64 regionBase, UINT64 regionEnd, uint64_t curGen) noexcept
-{
-    if (regionBase >= regionEnd) {
-        return;
-    }
-    if (mapped_identity::MappingGeneration() != curGen) {
-        return;
-    }
-    constexpr uint32_t kMaxHits = 65536u;
-    const NonXmemRegionEntry rec{regionBase, regionEnd, curGen, kMaxHits};
-    ThreadNonXmemRegionCache()[NonXmemRegionSlotIndex(titleVa)] = rec;
-    auto& mru = ThreadNonXmemRangeMru();
-    size_t pos = mru.count;
-    for (size_t i = 0u; i < mru.count; ++i) {
-        if (mru.entries[i].regionBase == regionBase && mru.entries[i].regionEnd == regionEnd) {
-            pos = i;
-            break;
-        }
-    }
-    if (pos == mru.count) {
-        if (mru.count < NonXmemRangeMruState::kMruSlots) {
-            pos = mru.count++;
-        } else {
-            pos = NonXmemRangeMruState::kMruSlots - 1u;
-        }
-    }
-    for (size_t j = pos; j > 0u; --j) {
-        mru.entries[j] = mru.entries[j - 1u];
-    }
-    mru.entries[0] = rec;
-}
-
-} // namespace uma_page_cache_detail
+namespace uma_page_cache_detail = pc_compat::uma_upload_detail;
 
 inline UINT64 TranslateScarlettUmaAliasCached(UINT64 titleAddress) noexcept
 {
@@ -428,195 +134,76 @@ inline UINT64 TranslateScarlettUmaAliasCached(UINT64 titleAddress) noexcept
 inline pc_compat::uma_upload::UmaRangeProbeResult QueryUmaRangeStateFastCached(
     UINT64 titleVa, size_t bytes) noexcept
 {
-    if (titleVa >= 0x10000ull && bytes > 0u &&
-        static_cast<UINT64>(bytes - 1u) <= UINT64_MAX - titleVa) {
-        const UINT64 lastByte = titleVa + static_cast<UINT64>(bytes - 1u);
-        const UINT64 firstPage64k = titleVa & ~0xFFFFull;
-        const UINT64 lastPage64k = lastByte & ~0xFFFFull;
-        const auto probeNonXmemDirect = [&](UINT64 startVa, UINT64 endByte) noexcept
-            -> pc_compat::uma_upload::UmaRangeProbeResult {
-            const uint64_t curGen = mapped_identity::MappingGeneration();
-            if (endByte < UINT64_MAX) {
-                const UINT64 endExcl = endByte + 1ull;
-                if (uma_page_cache_detail::QueryNonXmemCommittedRangeCached(startVa, endExcl, curGen)) {
-                    return pc_compat::uma_upload::UmaRangeProbeResult{MEM_COMMIT, true, startVa};
-                }
-                DWORD firstState = 0u;
-                UINT64 firstBegin = 0ull;
-                UINT64 lastEnd = 0ull;
-                size_t regCount = 0u;
-                bool allReadable = true;
-                for (UINT64 cursor = startVa; cursor < endExcl;) {
-                    pc_compat::uma_upload_detail::UmaVirtualRegion reg{};
-                    const bool valid = pc_compat::uma_upload_detail::QueryUmaVirtualRegion(
-                        static_cast<uintptr_t>(cursor), reg);
-                    if (regCount == 0u) firstState = reg.state;
-                    if (!valid || !reg.readable) {
-                        allReadable = false;
-                        break;
-                    }
-                    if (regCount == 0u) firstBegin = static_cast<UINT64>(reg.begin);
-                    lastEnd = static_cast<UINT64>(reg.end);
-                    ++regCount;
-                    cursor = lastEnd;
-                }
-                if (allReadable && regCount >= 1u) {
-                    uma_page_cache_detail::RecordNonXmemCommittedRange(startVa, firstBegin, lastEnd, curGen);
-                    return pc_compat::uma_upload::UmaRangeProbeResult{MEM_COMMIT, true, startVa};
-                }
-                if (regCount >= 1u && firstBegin < lastEnd) {
-                    // Partial commit: still cache the valid committed prefix [firstBegin, lastEnd)
-                    // so follow-up head/sub-span probes skip redundant ::VirtualQuery syscalls.
-                    uma_page_cache_detail::RecordNonXmemCommittedRange(startVa, firstBegin, lastEnd, curGen);
-                }
-                return pc_compat::uma_upload::UmaRangeProbeResult{firstState, false, startVa};
-            }
-            return pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(startVa, bytes);
-        };
-        if (firstPage64k == lastPage64k) {
-            const uint64_t curGen = mapped_identity::MappingGeneration();
-            if (curGen == 0ull) {
-                return probeNonXmemDirect(titleVa, lastByte);
-            }
-            const bool same4k = ((titleVa >> 12u) == (lastByte >> 12u));
-            uma_page_cache_detail::PageQueryResult res{};
-            if (uma_page_cache_detail::LookupUmaPage64kTlsOnly(firstPage64k, curGen, res)) {
-                if (res.state == MEM_COMMIT) {
-                    return pc_compat::uma_upload::UmaRangeProbeResult{
-                        MEM_COMMIT, true,
-                        static_cast<UINT64>(static_cast<INT64>(titleVa) + res.cpuDelta)};
-                }
-                if (res.state == 0u) {
-                    return probeNonXmemDirect(titleVa, lastByte);
-                }
-            }
-            if (lastByte < UINT64_MAX &&
-                uma_page_cache_detail::QueryNonXmemCommittedRangeCached(titleVa, lastByte + 1ull, curGen)) {
-                return pc_compat::uma_upload::UmaRangeProbeResult{MEM_COMMIT, true, titleVa};
-            }
-            if (uma_page_cache_detail::QueryUmaPageCached(titleVa, same4k, res)) {
-                if (res.state == MEM_COMMIT && (res.coversFull64k || same4k)) {
-                    return pc_compat::uma_upload::UmaRangeProbeResult{
-                        MEM_COMMIT, true,
-                        static_cast<UINT64>(static_cast<INT64>(titleVa) + res.cpuDelta)};
-                }
-                if (res.state == MEM_RESERVE && same4k) {
-                    return pc_compat::uma_upload::UmaRangeProbeResult{MEM_RESERVE, false, titleVa};
-                }
-                if (res.state == 0u) {
-                    return probeNonXmemDirect(titleVa, lastByte);
-                }
-            } else if (!same4k) {
-                // Partially-mapped 64 KiB XMem page spanning 2..16 x 4 KiB OS pages:
-                // check the 4 KiB TLS cache before falling through to VirtualQuery.
-                const UINT64 first4k = titleVa & ~0xFFFull;
-                const UINT64 last4k = lastByte & ~0xFFFull;
-                uma_page_cache_detail::PageQueryResult r0{};
-                if (uma_page_cache_detail::QueryUmaPageCached(first4k, /*allow4kLookup=*/true, r0)) {
-                    if (r0.state == MEM_RESERVE) {
-                        return pc_compat::uma_upload::UmaRangeProbeResult{MEM_RESERVE, false, titleVa};
-                    }
-                    if (r0.state == MEM_COMMIT) {
-                        bool allCommitSameDelta = true;
-                        for (UINT64 p4 = first4k + 0x1000ull; p4 <= last4k; p4 += 0x1000ull) {
-                            uma_page_cache_detail::PageQueryResult rn{};
-                            if (!uma_page_cache_detail::QueryUmaPageCached(p4, /*allow4kLookup=*/true, rn) ||
-                                rn.state != MEM_COMMIT || rn.cpuDelta != r0.cpuDelta) {
-                                allCommitSameDelta = false;
-                                break;
-                            }
-                        }
-                        if (allCommitSameDelta) {
-                            return pc_compat::uma_upload::UmaRangeProbeResult{
-                                MEM_COMMIT, true,
-                                static_cast<UINT64>(static_cast<INT64>(titleVa) + r0.cpuDelta)};
-                        }
-                    }
-                }
-            }
-        } else if (bytes <= 4u * 1024u * 1024u) {
-            // Multi-64 KiB span (up to 64 contiguous 64 KiB pages = 4 MiB, covering the full
-            // UmaBufferSlabPool range and large multi-slice texture mip-tails).
-            const uint64_t curGen = mapped_identity::MappingGeneration();
-            if (curGen == 0ull) {
-                return probeNonXmemDirect(titleVa, lastByte);
-            }
-            if (curGen != 0ull) {
-                // 1) Pure TLS 64 KiB XMem hit path first (1 cache line, avoids scanning the
-                //    non-XMem MRU for warm XMem placeholder buffers).
-                const UINT64 pageCount = ((lastPage64k - firstPage64k) >> 16u) + 1ull;
-                bool allNonXmemTls = false;
-                if (pageCount <= 64ull) {
-                    uma_page_cache_detail::PageQueryResult res0{};
-                    if (uma_page_cache_detail::LookupUmaPage64kTlsOnly(firstPage64k, curGen, res0)) {
-                        if (res0.state == MEM_COMMIT) {
-                            bool allHitSameDelta = true;
-                            for (UINT64 i = 1ull; i < pageCount; ++i) {
-                                uma_page_cache_detail::PageQueryResult res{};
-                                if (!uma_page_cache_detail::LookupUmaPage64kTlsOnly(
-                                        firstPage64k + (i << 16u), curGen, res) ||
-                                    res.state != MEM_COMMIT || res.cpuDelta != res0.cpuDelta) {
-                                    allHitSameDelta = false;
-                                    break;
-                                }
-                            }
-                            if (allHitSameDelta) {
-                                return pc_compat::uma_upload::UmaRangeProbeResult{
-                                    MEM_COMMIT, true,
-                                    static_cast<UINT64>(static_cast<INT64>(titleVa) + res0.cpuDelta)};
-                            }
-                        } else if (res0.state == 0u) {
-                            allNonXmemTls = true;
-                            for (UINT64 i = 1ull; i < pageCount; ++i) {
-                                uma_page_cache_detail::PageQueryResult res{};
-                                if (!uma_page_cache_detail::LookupUmaPage64kTlsOnly(
-                                        firstPage64k + (i << 16u), curGen, res) ||
-                                    res.state != 0u) {
-                                    allNonXmemTls = false;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                // 2) Check non-XMem LRU/direct cache (survives unrelated XMem MappingGeneration
-                //    bumps via ~10 ns lock-free QueryUmaRange == 0 + hardware PTE read verify).
-                if (lastByte < UINT64_MAX &&
-                    uma_page_cache_detail::QueryNonXmemCommittedRangeCached(titleVa, lastByte + 1ull, curGen)) {
-                    return pc_compat::uma_upload::UmaRangeProbeResult{MEM_COMMIT, true, titleVa};
-                }
-                if (allNonXmemTls) {
-                    return probeNonXmemDirect(titleVa, lastByte);
-                }
-                // 3) On any TLS miss (e.g. after MappingGeneration bump), issue ONE bulk
-                //    lock-free XMem QueryUmaRange call across the entire span instead of
-                //    up to 64 per-page cross-DLL queries.
-                UINT64 bulkCpuVa = titleVa;
-                const DWORD bulkSt = mapped_identity::QueryUmaRange(titleVa, bytes, &bulkCpuVa);
-                if (bulkSt == MEM_COMMIT) {
-                    const UINT64 resolved = bulkCpuVa ? bulkCpuVa : titleVa;
-                    const INT64 delta = static_cast<INT64>(resolved) - static_cast<INT64>(titleVa);
-                    // Cache strictly interior full-64 KiB pages into TLS when mappingGen stayed stable.
-                    const UINT64 fullStart = (titleVa + 0xFFFFull) & ~0xFFFFull;
-                    const UINT64 fullEnd = (lastByte < UINT64_MAX) ? ((lastByte + 1ull) & ~0xFFFFull) : 0ull;
-                    if (fullStart < fullEnd && ((fullEnd - fullStart) >> 16u) <= 16ull &&
-                        mapped_identity::MappingGeneration() == curGen) {
-                        for (UINT64 pg = fullStart; pg < fullEnd; pg += 0x10000ull) {
-                            uma_page_cache_detail::StoreUmaPage64kTls(pg, curGen, delta, MEM_COMMIT);
-                        }
-                    }
-                    return pc_compat::uma_upload::UmaRangeProbeResult{MEM_COMMIT, true, resolved};
-                }
-                if (bulkSt == MEM_RESERVE) {
-                    return pc_compat::uma_upload::UmaRangeProbeResult{MEM_RESERVE, false, titleVa};
-                }
-                if (bulkSt == 0u) {
-                    return probeNonXmemDirect(titleVa, lastByte);
-                }
-            }
+    if (!titleVa || !bytes || bytes > UINTPTR_MAX - titleVa) return {};
+    const UINT64 end = titleVa + bytes;
+    const UINT64 lastByte = end - 1ull;
+    const UINT64 firstPage64k = titleVa & ~0xFFFFull;
+    const UINT64 lastPage64k = lastByte & ~0xFFFFull;
+    const auto api = mapped_identity::Resolve();
+    const auto generation = uma_page_cache_detail::ObserveUmaProbeGeneration(api);
+
+    const auto probeNative = [&]() noexcept -> pc_compat::uma_upload::UmaRangeProbeResult {
+        bool readable = false;
+        const DWORD state = uma_page_cache_detail::QueryNonXmemCommittedRange(titleVa, end, api, generation, readable);
+        return {state, readable, titleVa};
+    };
+    const auto probePage = [&](const uma_page_cache_detail::PageQueryResult& page) noexcept
+        -> pc_compat::uma_upload::UmaRangeProbeResult {
+        if (page.state == MEM_COMMIT) {
+            return {MEM_COMMIT, true, static_cast<UINT64>(static_cast<INT64>(titleVa) + page.cpuDelta)};
+        }
+        if (page.state == MEM_RESERVE) return {MEM_RESERVE, false, titleVa};
+        return probeNative();
+    };
+    const bool canCachePages = api.queryUmaRange && generation.valid;
+    uma_page_cache_detail::PageQueryResult firstPage{};
+    const bool firstPageCached = canCachePages &&
+        uma_page_cache_detail::LookupUmaPage64kTlsOnly(firstPage64k, generation.value, firstPage);
+    if (firstPageCached && firstPage64k == lastPage64k && firstPage.state == MEM_COMMIT) {
+        return probePage(firstPage);
+    }
+    if (uma_page_cache_detail::QueryNonXmemCommittedRangeCached(titleVa, end, api, generation, true)) {
+        return {MEM_COMMIT, true, titleVa};
+    }
+    if (canCachePages && firstPage64k == lastPage64k) {
+        if (firstPageCached) return probePage(firstPage);
+        const bool same4k = (titleVa >> 12u) == (lastByte >> 12u);
+        if (uma_page_cache_detail::QueryUmaPageCached(titleVa, same4k, firstPage, api, generation)) {
+            return probePage(firstPage);
+        }
+    } else if (firstPageCached) {
+        // Reuse a full 64 KiB alias proof across the contiguous pages that
+        // are already present in this cache. A miss goes to one bulk query.
+        auto nextPage = firstPage64k;
+        while (nextPage != lastPage64k) {
+            nextPage += 0x10000ull;
+            uma_page_cache_detail::PageQueryResult page{};
+            if (!uma_page_cache_detail::LookupUmaPage64kTlsOnly(nextPage, generation.value, page) ||
+                page.state != firstPage.state || page.cpuDelta != firstPage.cpuDelta) break;
+            if (nextPage == lastPage64k) return probePage(firstPage);
         }
     }
-    return pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(titleVa, bytes);
+    if (api.queryUmaRange) {
+        UINT64 cpuVa = titleVa;
+        const DWORD state = api.queryUmaRange(titleVa, bytes, &cpuVa);
+        if (state == MEM_RESERVE) return {state, false, titleVa};
+        if (state == MEM_COMMIT) {
+            const UINT64 resolved = cpuVa ? cpuVa : titleVa;
+            const INT64 delta = static_cast<INT64>(resolved) - static_cast<INT64>(titleVa);
+            const UINT64 fullBegin = ((titleVa - 1ull) | 0xFFFFull) + 1ull;
+            const UINT64 fullEnd = end & ~0xFFFFull;
+            // Seed small complete-page runs for following descriptor decodes.
+            // The bound limits cache churn only; the bulk proof covers every byte.
+            if (fullBegin != 0ull && fullBegin < fullEnd && ((fullEnd - fullBegin) >> 16u) <= 16ull &&
+                uma_page_cache_detail::IsUmaProbeGenerationCurrent(api, generation)) {
+                for (UINT64 page = fullBegin; page < fullEnd; page += 0x10000ull) {
+                    uma_page_cache_detail::StoreUmaPage64kTls(page, generation.value, delta, MEM_COMMIT);
+                }
+            }
+            return {state, true, resolved};
+        }
+    }
+    return probeNative();
 }
 
 // Thread-local cache for equivalent physical spans. The public generation can

@@ -10,7 +10,7 @@
 #include "../memory/scarlett_mapped_identity.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "srv_backing_layout.h"
-#include "../uma_upload/uma_upload_detile.h"
+#include "srv_backing_resident_mips.h"
 
 #include <algorithm>
 #include <array>
@@ -544,6 +544,20 @@ inline UINT ComputeHeldBaseMip(
     return base;
 }
 
+// Allocation retains the whole packed tail and a BC-compatible base. Upload
+// selection must keep the exact mip even when allocation starts earlier.
+inline UINT ClampContentBaseMipForAllocation(
+    const ScarlettTextureLayout& layout, D3D12_RESOURCE_DIMENSION dim,
+    UINT64 fullWidth, UINT fullHeight, bool isBcFormat,
+    UINT firstNonZero, UINT probedBaseMip) noexcept
+{
+    UINT base = (std::max)(probedBaseMip, (std::min)(firstNonZero, layout.firstTailMip));
+    while (base > probedBaseMip && !IsValidBaseMipForFormat(dim, fullWidth, fullHeight, base, isBcFormat)) {
+        --base;
+    }
+    return base;
+}
+
 inline bool ScanUmaSpanHasNonZeroBytesSeh(UINT64 cpuVa, size_t len) noexcept
 {
     if (cpuVa == 0ull || len == 0u) {
@@ -579,7 +593,8 @@ inline bool HasNonZeroBytesInMipRange(
     const ScarlettTextureLayout& layout,
     UINT64 baseVa,
     UINT startMip,
-    UINT endMipExclusive) noexcept
+    UINT endMipExclusive,
+    UINT* outFirstNonZero = nullptr) noexcept
 {
     if (baseVa == 0ull || layout.mipLevels == 0u || layout.totalSizeBytes == 0u ||
         startMip >= layout.mipLevels) {
@@ -590,6 +605,15 @@ inline bool HasNonZeroBytesInMipRange(
         return false;
     }
     for (UINT m = startMip; m < endMip; ++m) {
+        if (IsPacked2DTailMip(layout, m)) {
+            for (UINT slice = 0u; slice < layout.slices; ++slice) {
+                if (ScanPackedTailMipHasNonZeroBytesSeh(layout, slice, m, baseVa)) {
+                    if (outFirstNonZero) *outFirstNonZero = m;
+                    return true;
+                }
+            }
+            continue;
+        }
         const auto& mip = layout.mips[m];
         const size_t subBytes = layout.SubresourceBytes(mip);
         if (subBytes == 0u) {
@@ -622,6 +646,7 @@ inline bool HasNonZeroBytesInMipRange(
                 ? probe.cpuVa
                 : (baseVa + static_cast<UINT64>(off));
             if (ScanUmaSpanHasNonZeroBytesSeh(readVa, len)) {
+                if (outFirstNonZero) *outFirstNonZero = m;
                 return true;
             }
         }
@@ -814,135 +839,17 @@ inline bool FindFirstNonZeroCommittedBaseMip(
         layout.totalSizeBytes == 0u || probedBaseMip >= layout.mipLevels) {
         return false;
     }
-    const UINT nonTailEnd = (layout.firstTailMip < layout.mipLevels)
-        ? layout.firstTailMip
-        : layout.mipLevels;
     UINT foundMip = layout.mipLevels;
-    for (UINT m = probedBaseMip; m < nonTailEnd; ++m) {
-        if (HasNonZeroBytesInMipRange(layout, resolvedBaseVa, m, m + 1u)) {
-            foundMip = m;
-            break;
-        }
-    }
-    if (foundMip == layout.mipLevels && nonTailEnd < layout.mipLevels) {
-        const UINT tailStart = (probedBaseMip > nonTailEnd) ? probedBaseMip : nonTailEnd;
-        if (HasNonZeroBytesInMipRange(layout, resolvedBaseVa, tailStart, layout.mipLevels)) {
-            foundMip = nonTailEnd;
-        }
-    }
-    if (foundMip >= layout.mipLevels) {
+    if (!HasNonZeroBytesInMipRange(layout, resolvedBaseVa, probedBaseMip, layout.mipLevels, &foundMip)) {
         return false;
     }
-    UINT validBase = foundMip;
-    if (layout.firstTailMip < layout.mipLevels && validBase > layout.firstTailMip) {
-        validBase = layout.firstTailMip;
-    }
-    if (alignBaseMipForClamp) {
-        while (validBase > probedBaseMip &&
-               !IsValidBaseMipForFormat(dim, fullWidth, fullHeight, validBase, isBcFormat)) {
-            --validBase;
-        }
-    }
-    outFirstNonZeroBaseMip = validBase;
+    outFirstNonZeroBaseMip = alignBaseMipForClamp
+        ? ClampContentBaseMipForAllocation(layout, dim, fullWidth, fullHeight, isBcFormat, foundMip, probedBaseMip)
+        : foundMip;
     if (outHeldBytes) {
-        *outHeldBytes = ComputeHeldBytesForBaseMip(layout, validBase);
+        *outHeldBytes = ComputeHeldBytesForBaseMip(layout, outFirstNonZeroBaseMip);
     }
     return true;
-}
-
-// Pure-SEH leaf helper (zero C++ unwind objects) for detiling a single subresource
-// into a caller-provided scratch buffer without crashing on concurrent unmap/NOACCESS.
-inline __declspec(noinline) bool DetileSubresourceToScratchSeh(
-    const ScarlettTextureLayout& layout,
-    UINT mipIdx,
-    const std::byte* srcPtr,
-    size_t availBytes,
-    std::byte* dstScratch,
-    size_t linearBytes,
-    UINT rowBytes,
-    UINT heightElements,
-    UINT elemBytes,
-    UINT slice) noexcept
-{
-    __try {
-        return pc_compat::uma_upload_detail::TransferSubresource<false>(
-            layout, mipIdx, srcPtr, availBytes,
-            dstScratch, linearBytes,
-            rowBytes, heightElements, 1u,
-            elemBytes, /*expandB4G4R4A4=*/false, slice,
-            pc_compat::uma_upload_detail::SubresourceSource::Physical);
-    } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
-        return false;
-    }
-}
-
-// Detiles a single 2D packed-tail mip into a thread-local scratch buffer under SEH
-// and returns true iff that specific mip contains at least one non-zero byte.
-// Non-volume layouts only: volume callers must use per-depth raw scans.
-// Distinguishes all-zero coarse mips (e.g. mip 4) sharing a 64 KiB packed XOR tail tile
-// with another populated mip (e.g. mip 8) so UploadNonZeroSubresourcesOnly never overwrites
-// neutral-gray-seeded distant mips with (0,0,0,0).
-inline bool ScanPackedTailMipHasNonZeroBytesSeh(
-    const ScarlettTextureLayout& layout,
-    UINT slice,
-    UINT mipIdx,
-    UINT64 baseVa,
-    bool* outExactScan = nullptr) noexcept
-{
-    if (outExactScan) *outExactScan = false;
-    if (baseVa == 0ull || layout.volume || mipIdx >= layout.mipLevels || slice >= layout.slices ||
-        layout.format.bytes == 0u) {
-        return false;
-    }
-    const auto& mip = layout.mips[mipIdx];
-    const size_t elemBytes = static_cast<size_t>(layout.format.bytes);
-    if (mip.widthElements == 0u || mip.heightElements == 0u ||
-        mip.widthElements > (SIZE_MAX / elemBytes)) {
-        return false;
-    }
-    const size_t rowBytes = static_cast<size_t>(mip.widthElements) * elemBytes;
-    if (mip.heightElements > (SIZE_MAX / rowBytes)) {
-        return false;
-    }
-    const size_t linearBytes = rowBytes * static_cast<size_t>(mip.heightElements);
-    constexpr size_t kMaxPackedTailScratchBytes = 256u * 1024u;
-    if (linearBytes == 0u || linearBytes > kMaxPackedTailScratchBytes) {
-        // Fail closed: an unscannable mip is treated as unreadable/zero so
-        // callers keep neutral-gray protection instead of assuming content.
-        return false;
-    }
-    const size_t sliceOff = static_cast<size_t>(slice) * layout.arrayStrideBytes;
-    const size_t srcOff = sliceOff + mip.offsetBytes;
-    const size_t subBytes = layout.SubresourceBytes(mip);
-    if (subBytes == 0u || srcOff >= layout.totalSizeBytes ||
-        static_cast<UINT64>(srcOff) > UINT64_MAX - baseVa) {
-        return false;
-    }
-    const size_t availBytes = (std::min)(subBytes, layout.totalSizeBytes - srcOff);
-    const auto probe = QueryUmaRangeStateFastCached(baseVa + static_cast<UINT64>(srcOff), availBytes);
-    if (!probe.readable) {
-        return false;
-    }
-    const UINT64 readVa = (probe.cpuVa != 0ull) ? probe.cpuVa : (baseVa + static_cast<UINT64>(srcOff));
-    static thread_local std::vector<std::byte> s_tailScratch;
-    if (s_tailScratch.size() < linearBytes) {
-        try {
-            s_tailScratch.resize(linearBytes);
-        } catch (...) {
-            return false;
-        }
-    }
-    const auto* srcPtr = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(readVa));
-    if (!DetileSubresourceToScratchSeh(
-            layout, mipIdx, srcPtr, availBytes,
-            s_tailScratch.data(), linearBytes,
-            static_cast<UINT>(rowBytes), mip.heightElements,
-            static_cast<UINT>(elemBytes), slice)) {
-        return false;
-    }
-    if (outExactScan) *outExactScan = (availBytes == subBytes && readVa == baseVa + srcOff);
-    return pc_compat::uma_upload_detail::StreamFindFirstNonZeroUmaUnchecked(
-        s_tailScratch.data(), linearBytes) < linearBytes;
 }
 
 // Returns true if ANY slice or coarser mip/tail in [startMip, endMipExclusive) is

@@ -879,14 +879,14 @@ static void CheckMultiRegionUmaIntervalCache() {
     const auto first = uma_upload::QueryUmaRangeStateZeroExcept(va, kTotal);
     CHECK(first.readable && first.state == MEM_COMMIT && first.cpuVa == va);
 
-    auto* cache = uma_upload_detail::ThreadUmaIntervalCache(false);
-    CHECK(cache != nullptr);
-    const auto& entry = cache[uma_upload_detail::UmaIntervalCacheIndex(static_cast<uintptr_t>(va))];
-    CHECK(entry.readable && entry.regionBase <= static_cast<uintptr_t>(va) &&
-          entry.regionEnd >= static_cast<uintptr_t>(va) + kTotal);
+    const auto& regions = uma_upload_detail::ThreadUmaProbeCache().regions;
+    const auto& entry = regions[uma_upload_detail::UmaPageSlotIndex64k(va, regions.size())];
+    CHECK(entry.hitsRemaining != 0u && entry.begin <= va && entry.end >= va + kTotal);
+    const auto hitsBefore = entry.hitsRemaining;
 
     const auto second = uma_upload::QueryUmaRangeStateZeroExcept(va, kTotal);
     CHECK(second.readable && second.state == MEM_COMMIT && second.cpuVa == va);
+    CHECK(entry.hitsRemaining == hitsBefore - 1u);
 
     std::vector<uint8_t> copyBuf(kTotal, 0u);
     CHECK(SafeReadUmaBytes(mem, copyBuf.data(), kTotal));
@@ -895,7 +895,7 @@ static void CheckMultiRegionUmaIntervalCache() {
     // Protecting a middle page PAGE_NOACCESS must be caught by SEH and invalidate the cache slot.
     CHECK(VirtualProtect(mem + 2u * kPage, kPage, PAGE_NOACCESS, &oldProt));
     CHECK(!SafeReadUmaBytes(mem, copyBuf.data(), kTotal));
-    CHECK(!entry.readable);
+    CHECK(entry.hitsRemaining == 0u);
     const auto afterFault = uma_upload::QueryUmaRangeStateZeroExcept(va, kTotal);
     CHECK(!afterFault.readable);
 
@@ -1844,9 +1844,10 @@ struct NeutralGraySampleEnv final {
                           UINT16 mips, UINT64 titleAddr,
                           DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN,
                           UINT mostDetailedMip = 0u,
-                          UINT srvMipLevels = 0u) const {
+                          UINT srvMipLevels = 0u,
+                          D3D12_TEXTURE_LAYOUT layout = D3D12_TEXTURE_LAYOUT_UNKNOWN) const {
         const D3D12_RESOURCE_DESC rdesc = pc_compat::test_fixtures::Texture2DDesc(
-            width, height, resFmt, mips, 1u, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+            width, height, resFmt, mips, 1u, D3D12_RESOURCE_FLAG_NONE, layout);
         alignas(8) uint8_t rawView[64u]{};
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         srv.Format = (viewFmt != DXGI_FORMAT_UNKNOWN) ? viewFmt : resFmt;
@@ -2440,12 +2441,14 @@ static void CheckNeutralGrayPartialMipAndStreamingUpgradeGpu() {
     // 13) Phase 20: Per-mip packed XOR tail scanning with populated mip 0 + mip 8 and zero mip 4.
     pc_compat::test_fixtures::ScopedVirtualAlloc bc5PartialTailMipPtr;
     {
+        constexpr auto xorLayout = static_cast<D3D12_TEXTURE_LAYOUT>(
+            pc_compat::srv_backing::kExplicitSwizzleFlag | XG_SWIZZLE_MODE_64KB_S_X);
         const D3D12_RESOURCE_DESC ptDesc = pc_compat::test_fixtures::Texture2DDesc(
             256ull, 256u, DXGI_FORMAT_BC5_UNORM, 9u, 1u,
-            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+            D3D12_RESOURCE_FLAG_NONE, xorLayout);
         pc_compat::ScarlettTextureLayout ptLayout{};
         CHECK(pc_compat::ComputeScarlettTextureLayout(ptDesc, ptLayout) == S_OK);
-        CHECK(ptLayout.firstTailMip <= 4u && ptLayout.mipLevels == 9u);
+        CHECK(ptLayout.xorEquation && ptLayout.firstTailMip <= 4u && ptLayout.mipLevels == 9u);
         const size_t ptAllocBytes = (ptLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
         CHECK(bc5PartialTailMipPtr.Allocate(ptAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 
@@ -2463,10 +2466,13 @@ static void CheckNeutralGrayPartialMipAndStreamingUpgradeGpu() {
 
         const UINT ptMip0Slot = env.nextSlot++;
         const UINT ptMip4Slot = env.nextSlot++;
+        const UINT ptMip8Slot = env.nextSlot++;
         env.WriteRawTex2dSrv(ptMip0Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
-                             bc5PartialTailMipPtr.Address(), DXGI_FORMAT_UNKNOWN, 0u);
+                             bc5PartialTailMipPtr.Address(), DXGI_FORMAT_UNKNOWN, 0u, 0u, xorLayout);
         env.WriteRawTex2dSrv(ptMip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
-                             bc5PartialTailMipPtr.Address(), DXGI_FORMAT_UNKNOWN, 4u);
+                             bc5PartialTailMipPtr.Address(), DXGI_FORMAT_UNKNOWN, 4u, 0u, xorLayout);
+        env.WriteRawTex2dSrv(ptMip8Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             bc5PartialTailMipPtr.Address(), DXGI_FORMAT_UNKNOWN, 8u, 1u, xorLayout);
         uint32_t vals[7]{};
         env.RunSample(ptMip0Slot, vals);
         if (!(vals[0] >= 250u && vals[1] >= 250u)) {
@@ -2479,6 +2485,8 @@ static void CheckNeutralGrayPartialMipAndStreamingUpgradeGpu() {
             std::fprintf(stderr, "NeutralGrayGpuParity[bc5_partial_tail_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
         }
         CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+        env.RunSample(ptMip8Slot, vals);
+        CHECK(vals[0] >= 250u && vals[1] >= 250u);
     }
 
     env.Teardown();
@@ -2674,9 +2682,10 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
         arrDesc.MipLevels = 8u;
         arrDesc.Format = DXGI_FORMAT_BC7_UNORM;
         arrDesc.SampleDesc = {1u, 0u};
-        arrDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        arrDesc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(
+            srv_backing::kExplicitSwizzleFlag | XG_SWIZZLE_MODE_64KB_S_X);
         ScarlettTextureLayout arrLay{};
-        CHECK(ComputeScarlettTextureLayout(arrDesc, arrLay) == S_OK && arrLay.slices == 4u);
+        CHECK(ComputeScarlettTextureLayout(arrDesc, arrLay) == S_OK && arrLay.slices == 4u && arrLay.xorEquation);
         const size_t arrBytes = (arrLay.totalSizeBytes + 65535u) & ~size_t{65535u};
         void* const arrMem = ::VirtualAlloc(nullptr, arrBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(arrMem != nullptr);
@@ -2697,15 +2706,40 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
         const UINT coarsestMip = arrLay.mipLevels - 1u;
         std::byte oneBlock[16u]{};
         std::memset(oneBlock, 0xAA, sizeof(oneBlock));
-        CHECK(uma_upload_detail::TransferSubresource<true>(
-            arrLay, coarsestMip,
-            static_cast<std::byte*>(arrMem) + 2u * arrLay.arrayStrideBytes + arrLay.mips[coarsestMip].offsetBytes,
-            arrLay.SubresourceBytes(arrLay.mips[coarsestMip]),
-            oneBlock, sizeof(oneBlock), 16u, 1u, 1u, 16u, false, 2u,
-            uma_upload_detail::SubresourceSource::Physical));
+        const auto writeCoarsest = [&]() {
+            return uma_upload_detail::TransferSubresource<true>(
+                arrLay, coarsestMip,
+                static_cast<std::byte*>(arrMem) + s2TailOff,
+                arrLay.SubresourceBytes(arrLay.mips[coarsestMip]),
+                oneBlock, sizeof(oneBlock), 16u, 1u, 1u, 16u, false, 2u);
+        };
+        CHECK(writeCoarsest());
         CHECK(srv_backing::ScanPackedTailMipHasNonZeroBytesSeh(arrLay, 2u, coarsestMip, arrVa));
         CHECK(!srv_backing::ScanPackedTailMipHasNonZeroBytesSeh(arrLay, 2u, arrLay.firstTailMip, arrVa));
         CHECK(srv_backing::HasAnyZeroOrUnreadableMipOrSlice(arrLay, arrVa, 0u, arrLay.mipLevels));
+
+        // Leave only one packed mip populated. A shared physical tail cannot
+        // promote zero siblings, even after the guest bytes were snapshotted.
+        std::memset(arrMem, 0, arrLay.totalSizeBytes);
+        CHECK(writeCoarsest());
+        CHECK(!srv_backing::HasNonZeroBytesInMipRange(arrLay, arrVa, arrLay.firstTailMip, coarsestMip));
+        UINT first = UINT_MAX;
+        CHECK(srv_backing::FindFirstNonZeroCommittedBaseMip(
+            arrLay, arrDesc.Dimension, arrDesc.Width, arrDesc.Height, true, arrVa, 0u,
+            first, nullptr, /*alignBaseMipForClamp=*/false) && first == coarsestMip);
+        CHECK(srv_backing::FindFirstNonZeroCommittedBaseMip(
+            arrLay, arrDesc.Dimension, arrDesc.Width, arrDesc.Height, true, arrVa, 0u, first) &&
+            first == arrLay.firstTailMip);
+        std::vector<std::byte> tailSnapshot;
+        bool anyNonZero = false;
+        CHECK(srv_backing::ReadResidentMipsIntoBuffer(
+            arrLay, arrVa, arrLay.firstTailMip, tailSnapshot, anyNonZero, &first) &&
+            anyNonZero && first == coarsestMip);
+        DWORD oldProtect = 0u;
+        CHECK(::VirtualProtect(static_cast<std::byte*>(arrMem) + s2TailOff, tailLen,
+                               PAGE_NOACCESS, &oldProtect) != FALSE);
+        bool exact = true;
+        CHECK(!srv_backing::ScanPackedTailMipHasNonZeroBytesSeh(arrLay, 2u, coarsestMip, arrVa, &exact) && !exact);
         CHECK(::VirtualFree(arrMem, 0u, MEM_RELEASE) != FALSE);
     }
     CHECK(!probeRes.readable);
@@ -2722,10 +2756,23 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
         void* const bigMem = ::VirtualAlloc(nullptr, kLargeCommit, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(bigMem != nullptr);
         const UINT64 bigVa = reinterpret_cast<UINT64>(bigMem);
-        const auto p1 = srv_backing::QueryUmaRangeStateFastCached(bigVa, kLargeCommit);
+        const auto p1 = uma_upload::QueryUmaRangeStateZeroExcept(bigVa, kLargeCommit);
         const auto p2 = srv_backing::QueryUmaRangeStateFastCached(bigVa + 65536ull, kLargeCommit - 65536u);
         CHECK(p1.readable && p1.state == MEM_COMMIT && p1.cpuVa == bigVa);
         CHECK(p2.readable && p2.state == MEM_COMMIT && p2.cpuVa == bigVa + 65536ull);
+
+        // A range warmed by the guarded-copy path is shared with the SRV
+        // probe. The SRV probe must still reject a new protection boundary
+        // and invalidate the interval for the next guarded-copy probe.
+        auto* const protectedPage = static_cast<std::byte*>(bigMem) + 65536u;
+        DWORD oldProtect = 0u;
+        CHECK(::VirtualProtect(protectedPage, 4096u, PAGE_NOACCESS, &oldProtect));
+        const auto inaccessible = srv_backing::QueryUmaRangeStateFastCached(bigVa, kLargeCommit);
+        CHECK(inaccessible.state == MEM_COMMIT && !inaccessible.readable);
+        const auto afterInvalidation = uma_upload::QueryUmaRangeStateZeroExcept(bigVa, kLargeCommit);
+        CHECK(afterInvalidation.state == MEM_COMMIT && !afterInvalidation.readable);
+        DWORD ignoredProtect = 0u;
+        CHECK(::VirtualProtect(protectedPage, 4096u, oldProtect, &ignoredProtect));
 
         void* const partMem = ::VirtualAlloc(nullptr, 128u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
         CHECK(partMem != nullptr);
@@ -3432,7 +3479,14 @@ static void CheckPinnedPolicyAndContentStoreGpu(ID3D12Device* dev) {
                     zVa, 0u, nzBase, &nzHeld));
 
                 // Populate only the packed mip tail -> clamps to firstTailMip.
-                zeroStream[0] = std::byte{0x7Fu};
+                const UINT firstTailMip = streamLay.firstTailMip;
+                const auto& tail = streamLay.mips[firstTailMip];
+                const UINT rowBytes = tail.widthElements * streamLay.format.bytes;
+                std::vector<std::byte> filledTail(size_t(rowBytes) * tail.heightElements, std::byte{0x7Fu});
+                CHECK(uma_upload_detail::TransferSubresource<true>(
+                    streamLay, firstTailMip, zeroStream.data() + tail.offsetBytes,
+                    streamLay.SubresourceBytes(tail), filledTail.data(), filledTail.size(), rowBytes,
+                    tail.heightElements, 1u, streamLay.format.bytes, false, 0u));
                 CHECK(FindFirstNonZeroCommittedBaseMip(
                     streamLay, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1024u, 1024u, true,
                     zVa, 0u, nzBase, &nzHeld));

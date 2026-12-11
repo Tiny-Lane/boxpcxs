@@ -396,11 +396,6 @@ struct TableUmaProfCounters {
     // Face-texture defect-6 evidence (diagnostic only, no behavior change):
     // compare the summary view's own title address against the registration
     // the upload source was resolved from.
-    std::atomic<UINT64> viewAddrChecked{0ull};
-    std::atomic<UINT64> viewAddrNativeMismatch{0ull};
-    std::atomic<UINT64> viewAddrBaseMismatch{0ull};
-    std::atomic<UINT64> viewAddrUnresolved{0ull};
-    std::atomic<UINT64> viewAddrMultiBinding{0ull};
 };
 
 TableUmaProfCounters g_tableUmaProf{};
@@ -1064,6 +1059,44 @@ UmaTexCoherencyTlsCache* GetUmaTexCoherencyTlsCache() noexcept
 
 } // namespace
 
+struct TextureUmaSource {
+    UINT64 titleAddr = 0ull;
+    UINT64 backingBytes = 0ull;
+    D3D12_RESOURCE_DESC scarlettDesc{};
+    bool fromRegistry = false;
+};
+
+static bool ResolveTextureUmaSource(const ScarlettCommandList& list, ID3D12Resource* resource,
+                                    D3D12_RESOURCE_DIMENSION dimension, UINT64 viewTitleAddr,
+                                    TextureUmaSource& out) noexcept
+{
+    if (list.resourceRegistry) {
+        ScarlettResourceAddressRegistry::SpanMetadata binding{};
+        if (viewTitleAddr != 0ull) {
+            if (list.resourceRegistry->TryPeekAnyMetadata(viewTitleAddr, binding, dimension) &&
+                binding.exactBase && binding.desc.Dimension == dimension) {
+                // A new registration at a known view VA invalidates the old
+                // resource proof. Never substitute another VA for that view.
+                if (binding.nativeIdentity != reinterpret_cast<UINT64>(resource) || !binding.backingBytes) return false;
+                out = {binding.baseAddress, binding.backingBytes, binding.scarlettDesc, true};
+                return true;
+            }
+        } else if (list.resourceRegistry->TryPeekByNativeMetadata(resource, binding) &&
+                   binding.baseAddress != 0ull && binding.backingBytes != 0ull) {
+            out = {binding.baseAddress, binding.backingBytes, binding.scarlettDesc, true};
+            return true;
+        }
+    }
+    if (!list.srvBacking) return false;
+    ScarlettSrvBackingResolver::UmaTextureMeta binding{};
+    const bool found = (viewTitleAddr != 0ull)
+        ? list.srvBacking->ResolveUmaTextureByTitleVa(resource, viewTitleAddr, binding)
+        : list.srvBacking->ResolveUmaTextureByNative(resource, binding);
+    if (!found || !binding.titleAddress || !binding.backingBytes) return false;
+    out = {binding.titleAddress, binding.backingBytes, binding.scarlettDesc, false};
+    return true;
+}
+
 // textureSummary != nullptr selects the summary path: the caller has
 // already proven the summary complete, mirror-current and covering the
 // requested range starting at relativeSlotStart. Token reading, the token
@@ -1314,57 +1347,10 @@ static void SyncTranslatedTableUmaTexturesImpl(
             return;
         }
 
-        UINT64 titleBaseAddr = 0ull;
-        UINT64 backingBytes = 0ull;
-        D3D12_RESOURCE_DESC scarlettDesc{};
-        bool fromResourceRegistry = false;
-        bool hasUmaSource = false;
-        if (list.resourceRegistry) {
-            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
-            if (list.resourceRegistry->ResolveByNative(rawRes, regEntry) &&
-                regEntry.baseAddress != 0ull && regEntry.backingBytes > 0ull) {
-                titleBaseAddr = regEntry.baseAddress;
-                backingBytes = regEntry.backingBytes;
-                scarlettDesc = regEntry.scarlettDesc;
-                fromResourceRegistry = true;
-                hasUmaSource = true;
-            }
-        }
-        if (!hasUmaSource && list.srvBacking) {
-            pc_compat::ScarlettSrvBackingResolver::UmaTextureMeta umaMeta{};
-            if (list.srvBacking->ResolveUmaTextureByNative(rawRes, umaMeta) &&
-                umaMeta.titleAddress != 0ull && umaMeta.backingBytes > 0ull) {
-                titleBaseAddr = umaMeta.titleAddress;
-                backingBytes = umaMeta.backingBytes;
-                scarlettDesc = umaMeta.scarlettDesc;
-                hasUmaSource = true;
-            }
-        }
-
-        {
-            // Sampled (1/1024 syncs): the dedicated query takes a stripe read
-            // lock, too costly per sync on the hot path.
-            static std::atomic<UINT64> s_syncSample{0ull};
-            if ((s_syncSample.fetch_add(1ull, std::memory_order_relaxed) & 1023ull) == 0ull &&
-                list.resourceRegistry && list.resourceRegistry->HasMultipleNativeBindings(rawRes)) {
-                g_tableUmaProf.viewAddrMultiBinding.fetch_add(1ull, std::memory_order_relaxed);
-            }
-        }
-        if (viewTitleAddr != 0ull && list.resourceRegistry) {
-            g_tableUmaProf.viewAddrChecked.fetch_add(1ull, std::memory_order_relaxed);
-            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry byAddr{};
-            pc_compat::ScarlettResourceAddressRegistry::ResolveOptions vaOpts{};
-            vaOpts.preferredDimension = nativeDesc.Dimension;
-            if (!list.resourceRegistry->ResolveAny(viewTitleAddr, byAddr, vaOpts)) {
-                g_tableUmaProf.viewAddrUnresolved.fetch_add(1ull, std::memory_order_relaxed);
-            } else if (byAddr.native.Get() != rawRes) {
-                g_tableUmaProf.viewAddrNativeMismatch.fetch_add(1ull, std::memory_order_relaxed);
-            } else if (hasUmaSource && titleBaseAddr != byAddr.baseAddress) {
-                g_tableUmaProf.viewAddrBaseMismatch.fetch_add(1ull, std::memory_order_relaxed);
-            }
-        }
-
-        const bool reqTexMutForEntry = tokenNeedsTexMut || !hasUmaSource;
+        TextureUmaSource source{};
+        const bool hasUmaSource = ResolveTextureUmaSource(list, rawRes, nativeDesc.Dimension, viewTitleAddr, source);
+        const auto& [titleBaseAddr, backingBytes, scarlettDesc, fromResourceRegistry] = source;
+        const bool reqTexMutForEntry = tokenNeedsTexMut || viewTitleAddr != 0ull || !hasUmaSource;
         const bool isGpuWrittenTexture = hasUmaSource
             ? (((scarlettDesc.Flags & kTitleGpuWrittenFlags) != 0) ||
                gpuWritten.IsRangeWritten(rawRes, 0ull, UINT64_MAX))
@@ -1517,9 +1503,8 @@ static void SyncTranslatedTableUmaTexturesImpl(
         const bool prevHasUploaded = sameMeta && cohEntry.uploaded;
         const auto recordDigest = [&](bool uploaded) noexcept {
             if (fromResourceRegistry) {
-                pc_compat::ScarlettResourceAddressRegistry::SpanMetadata liveMeta{};
-                if (list.resourceRegistry &&
-                    list.resourceRegistry->TryPeekByNativeMetadata(rawRes, liveMeta)) {
+                TextureUmaSource live{};
+                if (ResolveTextureUmaSource(list, rawRes, nativeDesc.Dimension, titleBaseAddr, live) && live.fromRegistry) {
                     coherencyCache.UpdateDigestOrInsert(
                         rawRes, titleBaseAddr, fullBytes, checkBytes, scarlettDesc,
                         curLo, curHi, uploaded);
@@ -1662,8 +1647,9 @@ static void SyncTranslatedTableUmaTexturesImpl(
                 }
                 D3D12_SRV_DIMENSION revalidatedDim = D3D12_SRV_DIMENSION_UNKNOWN;
                 ComPtr<ID3D12Resource> revalidatedRes;
+                UINT64 viewTitleAddr = 0ull;
                 if (list.descriptors->TryRevalidateCpuMirrorSrvResource(
-                        token, cachedRawRes, revalidatedDim, revalidatedRes) &&
+                        token, cachedRawRes, revalidatedDim, revalidatedRes, &viewTitleAddr) &&
                     revalidatedRes &&
                     revalidatedDim != D3D12_SRV_DIMENSION_UNKNOWN &&
                     revalidatedDim != D3D12_SRV_DIMENSION_BUFFER &&
@@ -1678,7 +1664,7 @@ static void SyncTranslatedTableUmaTexturesImpl(
                         }
                         return;
                     }
-                    syncUmaTextureResource(rawRes, rawRes->GetDesc(), tokenNeedsTexMut);
+                    syncUmaTextureResource(rawRes, rawRes->GetDesc(), tokenNeedsTexMut, viewTitleAddr);
                     return;
                 }
                 g_tableUmaProf.revalidateFallbacks.fetch_add(1ull, std::memory_order_relaxed);
@@ -1687,8 +1673,9 @@ static void SyncTranslatedTableUmaTexturesImpl(
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
         ComPtr<ID3D12Resource> res;
+        UINT64 viewTitleAddr = 0ull;
         g_tableUmaProf.inspectCalls.fetch_add(1ull, std::memory_order_relaxed);
-        list.descriptors->InspectCpuMirrorSrv(token, srvDesc, res);
+        list.descriptors->InspectCpuMirrorSrv(token, srvDesc, res, &viewTitleAddr);
         if (!res) {
             tableHasUnresolvedSlot = true;
             tableRequireTexMutationEpoch = true;
@@ -1746,7 +1733,7 @@ static void SyncTranslatedTableUmaTexturesImpl(
             return;
         }
 
-        syncUmaTextureResource(rawRes, rawRes->GetDesc(), tokenNeedsTexMut);
+        syncUmaTextureResource(rawRes, rawRes->GetDesc(), tokenNeedsTexMut, viewTitleAddr);
     };
 
     if (textureSummary != nullptr) {
@@ -1916,21 +1903,8 @@ bool IsTextureSummaryLiveUmaSourceCurrent(
     if (entry.resource == nullptr || entry.titleAddr < 0x10000ull) {
         return false;
     }
-    if (list.resourceRegistry) {
-        pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
-        if (list.resourceRegistry->ResolveByNative(entry.resource, regEntry) &&
-            regEntry.baseAddress != 0ull && regEntry.backingBytes > 0ull) {
-            return entry.titleAddr == regEntry.baseAddress;
-        }
-    }
-    if (list.srvBacking) {
-        pc_compat::ScarlettSrvBackingResolver::UmaTextureMeta umaMeta{};
-        if (list.srvBacking->ResolveUmaTextureByNative(entry.resource, umaMeta) &&
-            umaMeta.titleAddress != 0ull && umaMeta.backingBytes > 0ull) {
-            return entry.titleAddr == umaMeta.titleAddress;
-        }
-    }
-    return false;
+    TextureUmaSource source{};
+    return ResolveTextureUmaSource(list, entry.resource, entry.nativeDesc.Dimension, entry.titleAddr, source);
 }
 
 // Re-checks one published texture entry against its own native resource
@@ -2635,7 +2609,7 @@ bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) n
         "[pc_compat][tbl_uma_prof] tex=%.2fms buf=%.2fms calls=%llu tblHit=%llu seenHit=%llu "
         "bufTokSkip=%llu tokDedup=%llu nonTexHit=%llu inspect=%llu cohHit=%llu "
         "allZero=%llu unread=%llu hash=%llu up=%llu sum=%llu sumFb=%llu "
-        "revalHit=%llu revalFb=%llu sumSrcRej=%llu vaChk=%llu vaNatMis=%llu vaBaseMis=%llu vaUnres=%llu vaMulti=%llu\n",
+        "revalHit=%llu revalFb=%llu sumSrcRej=%llu\n",
         loadMs(g_tableUmaProf.computeTexTicks),
         loadMs(g_tableUmaProf.computeBufTicks),
         loadUll(g_tableUmaProf.texCalls),
@@ -2654,12 +2628,7 @@ bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) n
         loadUll(g_tableUmaProf.summaryFallbacks),
         loadUll(g_tableUmaProf.revalidateHits),
         loadUll(g_tableUmaProf.revalidateFallbacks),
-        loadUll(g_tableUmaProf.summarySourceRejects),
-        loadUll(g_tableUmaProf.viewAddrChecked),
-        loadUll(g_tableUmaProf.viewAddrNativeMismatch),
-        loadUll(g_tableUmaProf.viewAddrBaseMismatch),
-        loadUll(g_tableUmaProf.viewAddrUnresolved),
-        loadUll(g_tableUmaProf.viewAddrMultiBinding));
+        loadUll(g_tableUmaProf.summarySourceRejects));
     return n > 0;
 }
 

@@ -2722,8 +2722,11 @@ UINT ScarlettDescriptorBridge::MaterializePendingRawRangeLocked(Heap& heap, UINT
 
 void ScarlettDescriptorBridge::InspectCpuMirrorSrv(const CpuMirrorToken& token,
                          D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
-                         ComPtr<ID3D12Resource>& resource) const noexcept
+                         ComPtr<ID3D12Resource>& resource, UINT64* outTitleVa) const noexcept
 {
+    desc = {};
+    resource.Reset();
+    if (outTitleVa) *outTitleVa = 0ull;
     if (token.magic != kCpuMirrorTokenMagic) return;
     std::shared_ptr<const MirrorViewRecord> record;
     if (IsPendingRawToken(token)) {
@@ -2746,6 +2749,7 @@ void ScarlettDescriptorBridge::InspectCpuMirrorSrv(const CpuMirrorToken& token,
                 *record->deferredUmaTex, false, res, srvDesc)) {
             desc = srvDesc;
             resource = std::move(res);
+            if (outTitleVa) *outTitleVa = record->deferredUmaTex->titleAddr;
         }
         return;
     }
@@ -2764,9 +2768,13 @@ void ScarlettDescriptorBridge::InspectCpuMirrorSrv(const CpuMirrorToken& token,
             } else if (FAILED(hr)) {
                 resource.Reset();
             }
+            if (resource && outTitleVa) *outTitleVa = TextureViewTitleAddress(proxy.Get());
         }
+        // Do not expose the authored descriptor as a live view on failure.
+        if (!resource) desc = {};
     } else {
         resource = record->resource;
+        if (resource && outTitleVa) *outTitleVa = record->projection.titleVa;
     }
 }
 
@@ -2788,6 +2796,8 @@ auto ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
     D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
     bool* mayHaveCounter) const noexcept -> UavMirrorInspection
 {
+    desc = {};
+    resource.Reset();
     if (mayHaveCounter) *mayHaveCounter = true;
     if (token.magic != kCpuMirrorTokenMagic) return UavMirrorInspection::Unresolved;
     CpuMirrorToken effectiveToken = token;
@@ -2819,6 +2829,7 @@ auto ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
                 resource.Reset();
             }
         }
+        if (!resource) desc = {};
     } else {
         resource = record->resource;
     }
@@ -2903,10 +2914,11 @@ bool ScarlettDescriptorBridge::TryRevalidateCpuMirrorSrvResource(
     const CpuMirrorToken& token,
     const ID3D12Resource* expectedRawRes,
     D3D12_SRV_DIMENSION& outViewDimension,
-    ComPtr<ID3D12Resource>& outResource) const noexcept
+    ComPtr<ID3D12Resource>& outResource, UINT64* outTitleVa) const noexcept
 {
     outViewDimension = D3D12_SRV_DIMENSION_UNKNOWN;
     outResource.Reset();
+    if (outTitleVa) *outTitleVa = 0ull;
     if (!expectedRawRes || token.magic != kCpuMirrorTokenMagic) return false;
     CpuMirrorToken readyTok = token;
     if (IsPendingRawToken(token)) {
@@ -2932,6 +2944,7 @@ bool ScarlettDescriptorBridge::TryRevalidateCpuMirrorSrvResource(
         if (!record->resource || record->resource.Get() != expectedRawRes) return false;
         outViewDimension = record->srv.ViewDimension;
         outResource = record->resource;
+        if (outTitleVa) *outTitleVa = record->projection.titleVa;
         return true;
     }
     if (record->kind == kCpuMirrorKindLazySrv) {
@@ -2944,6 +2957,7 @@ bool ScarlettDescriptorBridge::TryRevalidateCpuMirrorSrvResource(
         }
         outViewDimension = record->srv.ViewDimension;
         outResource = binding.native;
+        if (outTitleVa) *outTitleVa = TextureViewTitleAddress(proxy.Get());
         return true;
     }
     if (record->kind == kCpuMirrorKindDeferredUmaTex && record->deferredUmaTex) {
@@ -2960,6 +2974,7 @@ bool ScarlettDescriptorBridge::TryRevalidateCpuMirrorSrvResource(
             mappingEpoch == vaTopologyEpoch_.load(std::memory_order_acquire)) {
             outViewDimension = desc.ViewDimension;
             outResource = std::move(resource);
+            if (outTitleVa) *outTitleVa = record->deferredUmaTex->titleAddr;
             return true;
         }
     }

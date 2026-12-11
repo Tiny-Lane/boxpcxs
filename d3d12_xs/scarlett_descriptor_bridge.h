@@ -661,7 +661,8 @@ public:
 
     void InspectCpuMirrorSrv(const CpuMirrorToken& token,
                              D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
-                             ComPtr<ID3D12Resource>& resource) const noexcept;
+                             ComPtr<ID3D12Resource>& resource,
+                             UINT64* outTitleVa = nullptr) const noexcept;
 
     enum class UavMirrorInspection : uint8_t { Unresolved, Resource, TypedNull };
 
@@ -721,7 +722,8 @@ public:
         const CpuMirrorToken& token,
         const ID3D12Resource* expectedRawRes,
         D3D12_SRV_DIMENSION& outViewDimension,
-        ComPtr<ID3D12Resource>& outResource) const noexcept;
+        ComPtr<ID3D12Resource>& outResource,
+        UINT64* outTitleVa = nullptr) const noexcept;
 
     // Single-lookup, single-projection view + buffer-projection inspection for same-parse
     // consumers (e.g. ResolveTableViewTitleVaFromHandle). Consumes preVerified when non-empty.

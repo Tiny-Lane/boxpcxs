@@ -1263,11 +1263,9 @@ struct UmaTextureLifecycleHelper {
                     readableAddr, allocatedBaseMip, nonZeroBase, nullptr, /*alignBaseMipForClamp=*/false)) {
                 exactNonZeroMip = nonZeroBase;
                 if (canClampByContent) {
-                    UINT clampedBase = nonZeroBase;
-                    while (clampedBase > allocatedBaseMip &&
-                           !IsValidBaseMipForFormat(req.expectedDim, req.resWidth, req.resHeight, clampedBase, isBcCreateFmt)) {
-                        --clampedBase;
-                    }
+                    const UINT clampedBase = ClampContentBaseMipForAllocation(
+                        req.layout, req.expectedDim, req.resWidth, req.resHeight, isBcCreateFmt,
+                        exactNonZeroMip, allocatedBaseMip);
                     if (clampedBase > allocatedBaseMip) {
                         allocatedBaseMip = clampedBase;
                         heldBytes = ComputeHeldBytesForBaseMip(req.layout, clampedBase);
@@ -3314,6 +3312,29 @@ bool ScarlettSrvBackingResolver::ResolveUmaTextureByNative(
                     umaTextureMetaGeneration_.load(std::memory_order_acquire), native, out};
     }
     return true;
+}
+
+bool ScarlettSrvBackingResolver::ResolveUmaTextureByTitleVa(
+    ID3D12Resource* native, UINT64 titleVa, UmaTextureMeta& out) const noexcept
+{
+    out = {};
+    if (!native || titleVa == 0ull || liveUmaTextureBytes_.load(std::memory_order_acquire) == 0ull) return false;
+    UmaTextureKey firstKey{};
+    firstKey.address = titleVa;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto meta = umaTexturesByNative_.find(native);
+    if (meta == umaTexturesByNative_.end()) return false;
+    // Native metadata can name a different binding of shared content. Only
+    // the resolver's live binding map proves the authored VA is still valid.
+    for (auto it = umaTextures_.lower_bound(firstKey);
+         it != umaTextures_.end() && it->first.address == titleVa; ++it) {
+        if (it->second.resource.Get() == native) {
+            out = meta->second;
+            out.titleAddress = titleVa;
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace pc_compat

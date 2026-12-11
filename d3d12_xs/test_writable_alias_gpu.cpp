@@ -275,6 +275,12 @@ public:
         return map_(address, 1u, pages_.data() + physical) == address;
     }
 
+    bool UnmapPage(size_t window, size_t offset) noexcept
+    {
+        auto* const address = Data(window) + offset * kPage;
+        return map_(address, 1u, nullptr) == address;
+    }
+
     bool ReportUnchangedMapping(size_t index, page_mapping::ChangedRangeFn report, void* context) const noexcept
     {
         using namespace page_mapping;
@@ -7639,6 +7645,9 @@ bool RunSharedTextureSourceRetargetOracle(ID3D12Device& device)
     CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(aView, aInitial) == S_OK && aInitial &&
           resolver->MaterializeDeferredUmaTextureAndUpload(bView, bInitial) == S_OK &&
           aInitial.Get() == bInitial.Get());
+    ScarlettSrvBackingResolver::UmaTextureMeta source{};
+    CHECK(resolver->ResolveUmaTextureByTitleVa(aInitial.Get(), a.Address(), source) && source.titleAddress == a.Address());
+    CHECK(resolver->ResolveUmaTextureByTitleVa(bInitial.Get(), b.Address(), source) && source.titleAddress == b.Address());
     CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, bInitial.Get(), 0u, 0x27272727u, "shared initial mip"));
 
     std::memset(a.Get(), changed, layout.totalSizeBytes);
@@ -7647,6 +7656,8 @@ bool RunSharedTextureSourceRetargetOracle(ID3D12Device& device)
           aChanged && aChanged.Get() != aInitial.Get());
     CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(bView, bAfter) == S_OK &&
           bAfter.Get() == bInitial.Get());
+    CHECK(!resolver->ResolveUmaTextureByTitleVa(bAfter.Get(), a.Address(), source));
+    CHECK(resolver->ResolveUmaTextureByTitleVa(bAfter.Get(), b.Address(), source) && source.titleAddress == b.Address());
     CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, aChanged.Get(), 0u, 0x4D4D4D4Du, "detached A uses new bytes"));
     CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, bAfter.Get(), 0u, 0x27272727u, "surviving B retains original bytes"));
 

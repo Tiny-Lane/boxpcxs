@@ -610,7 +610,7 @@ bool CheckInputAssemblerProjections(ID3D12Device* device, ID3D12Resource* native
         VirtualAlloc(nullptr, kComputeRootScratchBytes, MEM_RESERVE, PAGE_NOACCESS), release);
     if (!gpuOnlyTitleVa) return false;
     const auto titleVa = reinterpret_cast<UINT64>(gpuOnlyTitleVa.get());
-    // Clear any stale ThreadUmaIntervalCache entries from earlier phases' freed MEM_PRIVATE
+    // Clear any stale UMA probe intervals from earlier phases' freed MEM_PRIVATE
     // allocations whose VA the OS may hand back to this MEM_RESERVE PAGE_NOACCESS block.
     for (UINT64 off = 0ull; off < kComputeRootScratchBytes; off += 4096ull) {
         pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(titleVa + off);
