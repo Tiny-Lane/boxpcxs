@@ -1616,6 +1616,106 @@ int RunConcurrentWideTablePublication()
     return 0;
 }
 
+int RunImmutableTableCrossFrameRetention()
+{
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    constexpr UINT32 originalWord = 0x8A104351u, replacementWord = 0x94AD2A38u;
+    constexpr UINT logicalSlots = 1536u, rawBase = 1024u, tableSlot = 1100u;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Resource> original, replacement;
+    if (!CreateOracleD3D12Device(device) ||
+        !CreateMirrorRawSource(device.Get(), originalWord, original) ||
+        !CreateMirrorRawSource(device.Get(), replacementWord, replacement)) return 2;
+    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (increment != sizeof(Bridge::CpuMirrorToken)) return 2;
+    std::array<Bridge::CpuMirrorToken, logicalSlots> tokens{};
+    const SIZE_T base = reinterpret_cast<SIZE_T>(tokens.data());
+    const SIZE_T table = base + SIZE_T{tableSlot} * increment;
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(rawBase - 1u, rawBase);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = opts.xboxGpu = {base, increment};
+    opts.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, logicalSlots,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (FAILED(bridge.CreateHeap(heapDesc, opts, heap)) || !heap || !heap->NativeVisibleHeap() ||
+        tableSlot < heap->DirectVisibleCount()) return 2;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
+    raw.Format = DXGI_FORMAT_R32_TYPELESS;
+    raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    raw.Buffer = {0u, kMirrorRawSourceBytes / sizeof(UINT32), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    const auto resolve = [&](ComPtr<Bridge::DynamicTableLease>& lease, D3D12_GPU_DESCRIPTOR_HANDLE& gpu) {
+        return SUCCEEDED(bridge.ResolveGpuTableForTranslated(table, 1u, gpu, nullptr, nullptr, nullptr,
+            &lease, /*requireFullSpan=*/true)) && lease && !lease->HasUnresolvedSlot();
+    };
+
+    bridge.AdvanceRetainedTableFrame();
+    D3D12_GPU_DESCRIPTOR_HANDLE first{}, reused{}, changed{};
+    ComPtr<Bridge::DynamicTableLease> previousLease, currentLease;
+    if (FAILED(bridge.CreateShaderResourceView(original.Get(), &raw, {table}, true)) ||
+        !resolve(previousLease, first)) return 2;
+    previousLease.Reset(); // The last recording/fence owner retired before the next frame.
+    const auto retired = bridge.SnapshotDescriptorPools();
+    if (retired.size() != 1u || retired.front().pool.usedSlots != 1u) {
+        std::puts("FAIL: Frame retention did not bridge the final external release");
+        return 1;
+    }
+    bridge.AdvanceRetainedTableFrame();
+    if (!resolve(previousLease, reused) || reused.ptr != first.ptr ||
+        bridge.SnapshotDescriptorPools().front().pool.totalAllocCount != retired.front().pool.totalAllocCount) {
+        std::puts("FAIL: Unchanged descriptor contents allocated a new table in the next frame");
+        return 1;
+    }
+    if (FAILED(bridge.CreateShaderResourceView(replacement.Get(), &raw, {table}, true)) ||
+        !resolve(currentLease, changed) || changed.ptr == reused.ptr) {
+        std::puts("FAIL: Source mutation reused the first frame's snapshot");
+        return 1;
+    }
+    const std::array gpuHandles{reused, changed};
+    std::array<UINT32, gpuHandles.size()> values{};
+    if (!ReadMirroredRawSrvWords(device.Get(), heap->NativeVisibleHeap(), gpuHandles, values) ||
+        values != std::array{originalWord, replacementWord}) {
+        std::puts("FAIL: In-flight prior contents or the replacement did not survive GPU readback");
+        return 1;
+    }
+
+    previousLease.Reset();
+    currentLease.Reset();
+    D3D12_CPU_DESCRIPTOR_HANDLE reservedCpu{};
+    UINT reservedIncrement = 0u, reservedBase = 0u;
+    ComPtr<IUnknown> reservation;
+    if (FAILED(bridge.AllocateReservedHeapRun(heap->NativeVisibleHeap(), retired.front().pool.capacity,
+            reservedCpu, reservedIncrement, reservedBase, reservation)) || !reservation ||
+        bridge.SnapshotDescriptorPools().front().pool.pressureDrainSucceeded == 0ull) {
+        std::puts("FAIL: Allocation pressure did not release optional frame references");
+        return 1;
+    }
+    reservation.Reset();
+    if (!resolve(currentLease, changed)) return 2;
+    currentLease.Reset();
+    if (bridge.SnapshotDescriptorPools().front().pool.usedSlots != 0u) {
+        std::puts("FAIL: A recording repinned the pool in the pressured frame");
+        return 1;
+    }
+    bridge.AdvanceRetainedTableFrame();
+    if (!resolve(currentLease, changed)) return 2;
+    currentLease.Reset();
+    bridge.AdvanceRetainedTableFrame();
+    if (bridge.SnapshotDescriptorPools().front().pool.usedSlots != 1u) return 1;
+    bridge.AdvanceRetainedTableFrame();
+    if (bridge.SnapshotDescriptorPools().front().pool.usedSlots != 0u) {
+        std::puts("FAIL: An untouched descriptor slice remained pinned after the following frame");
+        return 1;
+    }
+    std::puts("PASS: Immutable table crossed retirement, respected source rewrite, and released on pressure or age");
+    return 0;
+}
+
 // Historical ID: Phase 17 (zero-SEH SSE2 HashCbvTitleBytes and deferred-pending RO-guard arming).
 int RunDeferredPendingRoArmAndCbvHash()
 {
@@ -5251,6 +5351,10 @@ void RegisterMirrorAndBindlessViewsCases(std::vector<pc_compat::test_runner::Cas
         "mirror-concurrent-wide-table-publication", "descriptors", "mirror,tables", kDepGpu, true, true, false,
         "Concurrent wide descriptor table publication",
         []() { return RunConcurrentWideTablePublication(); }));
+    cases.push_back(MakeCaseSpec(
+        "immutable-table-cross-frame-retention", "descriptors", "mirror,tables", kDepGpu, true, true, false,
+        "Immutable table reuse through frame retirement and allocation pressure",
+        &RunImmutableTableCrossFrameRetention));
     cases.push_back(MakeCaseSpec(
         "mirror-deferred-ro-arm-and-cbv-hash", "descriptors", "mirror,cbv,ro-guard", kDepGpu, true, true, false,
         "Zero-SEH SSE2 HashCbvTitleBytes and deferred-pending RO-guard arming",

@@ -890,6 +890,118 @@ ULONG STDMETHODCALLTYPE ScarlettDescriptorBridge::DynamicTableLease::Release()
     return remaining;
 }
 
+struct ScarlettDescriptorBridge::RetainedFrameTables {
+    static constexpr size_t kMaxLeases = 16u;
+    static constexpr UINT kPoolBudgetDivisor = 16u;
+    using Leases = std::array<ComPtr<DynamicTableLease>, kMaxLeases>;
+
+    void Remember(DynamicTableLease& lease) noexcept
+    {
+        const uint64_t observedFrame = frame.load(std::memory_order_relaxed);
+        if (observedFrame == 0ull || lease.retainedFrame_.load(std::memory_order_relaxed) == observedFrame) return;
+
+        DynamicTablePool& pool = *lease.pool_;
+        std::lock_guard lock(mutex);
+        const uint64_t currentFrame = frame.load(std::memory_order_relaxed);
+        if (lease.retainedFrame_.load(std::memory_order_relaxed) == currentFrame) return;
+        if (currentFrame < pool.frameRetentionResumeFrame) {
+            lease.retainedFrame_.store(currentFrame, std::memory_order_relaxed);
+            return;
+        }
+
+        ComPtr<DynamicTableLease>* vacancy = nullptr;
+        UINT retainedSlots = 0u;
+        for (auto& existing : leases) {
+            if (existing.Get() == &lease) {
+                lease.retainedFrame_.store(currentFrame, std::memory_order_relaxed);
+                return;
+            }
+            if (!existing) {
+                if (!vacancy) vacancy = &existing;
+            } else if (existing->pool_.get() == &pool) {
+                retainedSlots += existing->Count();
+            }
+        }
+        // Retry a skipped admission on the next frame. Existing table sharing
+        // and successful recording use exactly the same lease either way.
+        lease.retainedFrame_.store(currentFrame, std::memory_order_relaxed);
+        if (vacancy && retainedSlots + lease.Count() <= pool.capacity / kPoolBudgetDivisor) {
+            *vacancy = &lease;
+        }
+    }
+
+    void Advance() noexcept
+    {
+        // Release resources and return slots after unlocking the keep-alive set.
+        Leases released;
+        size_t count = 0u;
+        {
+            std::lock_guard lock(mutex);
+            const uint64_t previousFrame = frame.fetch_add(1ull, std::memory_order_relaxed);
+            for (auto& lease : leases) {
+                if (lease && lease->retainedFrame_.load(std::memory_order_relaxed) < previousFrame) {
+                    lease->retainedFrame_.store(0ull, std::memory_order_relaxed);
+                    released[count++] = std::move(lease);
+                }
+            }
+        }
+    }
+
+    bool DiscardPool(const DynamicTablePool& pool, bool detach = false) noexcept
+    {
+        Leases released;
+        size_t count = 0u;
+        {
+            std::lock_guard lock(mutex);
+            // Do not let a concurrent recorder repin discarded slots while a
+            // pressured allocator retries. Heap teardown closes admission permanently.
+            pool.frameRetentionResumeFrame = (std::max)(pool.frameRetentionResumeFrame,
+                detach ? UINT64_MAX : frame.load(std::memory_order_relaxed) + uint64_t{1});
+            for (auto& lease : leases) {
+                if (lease && lease->pool_.get() == &pool) {
+                    lease->retainedFrame_.store(0ull, std::memory_order_relaxed);
+                    released[count++] = std::move(lease);
+                }
+            }
+        }
+        return count != 0u;
+    }
+
+    std::atomic<uint64_t> frame{0ull};
+    std::mutex mutex;
+    Leases leases;
+};
+
+void ScarlettDescriptorBridge::InitializeFrameTableRetention() noexcept
+{
+    try {
+        retainedFrameTables_ = std::make_shared<RetainedFrameTables>();
+    } catch (const std::bad_alloc&) {
+    }
+}
+
+void ScarlettDescriptorBridge::ConfigureFrameTablePool(DynamicTablePool& pool) const noexcept
+{
+    if (!retainedFrameTables_) return;
+    pool.retainedFrameTables = retainedFrameTables_;
+    pool.discardFrameReferences = [](const DynamicTablePool& target) noexcept {
+        const auto tables = target.retainedFrameTables.lock();
+        return tables && tables->DiscardPool(target);
+    };
+}
+
+void ScarlettDescriptorBridge::DetachFrameTablePool(DynamicTablePool& pool) noexcept
+{
+    if (auto tables = pool.retainedFrameTables.lock()) {
+        tables->DiscardPool(pool, true);
+    }
+}
+
+void ScarlettDescriptorBridge::AdvanceRetainedTableFrame() noexcept
+{
+    if (retainedFrameTables_) retainedFrameTables_->Advance();
+}
+
 HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
     D3D12_GPU_DESCRIPTOR_HANDLE& outGpu, ID3D12DescriptorHeap** outVisibleHeap,
     UINT* outHeapIndex, D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
@@ -952,6 +1064,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
             nullptr, nullptr, outResolvedCount, minimumSpan, rawUavDwordMask, {}, reuseOnly,
             initialSnapshotStamp);
         if (drained) failedPool->RecordPressureDrainResult(SUCCEEDED(hr));
+    }
+    if (SUCCEEDED(hr) && retainedFrameTables_ && outLease && *outLease && (*outLease)->frameRetentionEligible_) {
+        retainedFrameTables_->Remember(*outLease->Get());
     }
     return hr;
 }
@@ -3671,6 +3786,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         bool directSigsLoaded = false;
         bool hasNonTokenSlot = false, hasViewRecord = false, hasPendingRaw = false;
         bool hasLazySlot = false, hasDeferredUmaTex = false, hasTitleBackedCbv = false;
+        bool hasCbv = false;
         UINT pendingRawCount = 0u;
         uint64_t cbvSlotMask = 0ull;
         std::array<DynamicTableLease::FastCbvCheck, DynamicTableLease::kMaxFastCbvSlots> fastCbvChecks{};
@@ -3761,6 +3877,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
                 const uint8_t kind = UnpackKind(token.kindAndGen);
                 if (kind == kCpuMirrorKindCbv) {
+                    hasCbv = true;
                     const uint32_t gen = UnpackGen(token.kindAndGen);
                     if (gen == 0u || gen != CbvTokenCheck(token)) {
                         pool.shareDiag_.notShareCbvFail.fetch_add(1ull, std::memory_order_relaxed);
@@ -4694,6 +4811,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             !effectiveHasLazySlot && !effectiveHasDeferredTex &&
                             snapshot.UavShadows().empty() && snapshot.PublishedUavBindings().empty() &&
                             snapshot.activePendingRawPublications_.size() == pendingRawCount;
+                        // Keep only immutable descriptor snapshots. Binding
+                        // still revalidates the source and all existing epochs.
+                        snapshot.frameRetentionEligible_ = canCoalesce && !hasCbv && !hasPendingRaw &&
+                            !curHasHalfView && !snapshot.HasDeferredPlaceholder() &&
+                            snapshot.Count() <= pool.capacity / RetainedFrameTables::kPoolBudgetDivisor;
                         const auto samePublication = [](const auto& a, const auto& b) noexcept {
                             return a.slot == b.slot && a.resource == b.resource && a.vaShard == b.vaShard &&
                                 a.vaEpoch == b.vaEpoch && a.recordId == b.recordId && a.kindAndGen == b.kindAndGen &&

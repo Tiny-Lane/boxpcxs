@@ -866,6 +866,7 @@ void ScarlettDescriptorBridge::Heap::DisarmCbvRoGuardLocked() const noexcept
 ScarlettDescriptorBridge::Heap::~Heap()
 {
     if (owner_) owner_->Unregister(this);
+    if (dynamicPool_) DetachFrameTablePool(*dynamicPool_);
     {
         std::lock_guard<std::mutex> roLock(mirrorRoMutex_);
         DisarmMirrorRoGuardLocked();
@@ -1683,6 +1684,7 @@ ScarlettDescriptorBridge::ScarlettDescriptorBridge(
 {
     pendingRawVaPointMemo_.reset(
         new (std::nothrow) std::atomic<uint64_t>[kPendingRawVaPointMemoSlots]{});
+    InitializeFrameTableRetention();
     try {
         shadowTwinLifeGuard_ = std::make_shared<int>(0);
     } catch (...) {
@@ -1691,6 +1693,7 @@ ScarlettDescriptorBridge::ScarlettDescriptorBridge(
 
 ScarlettDescriptorBridge::~ScarlettDescriptorBridge() noexcept
 {
+    retainedFrameTables_.reset();
     UnregisterVisibleViewHeapsForBridge(this);
     descriptor_bridge_detail::NoteHeapChanged();
     if (neutralTexUpload_ &&

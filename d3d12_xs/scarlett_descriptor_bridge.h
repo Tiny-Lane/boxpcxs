@@ -841,6 +841,7 @@ public:
     };
 
     class DynamicTableLease;
+    struct RetainedFrameTables;
 
     struct TableMutationStamp {
         uint64_t lo = 0ull;
@@ -1011,6 +1012,13 @@ public:
         mutable std::unique_ptr<ActiveShareTables> activeShare_;
         mutable std::atomic<ActiveShareTables*> activeSharePtr_{nullptr};
         std::atomic<UINT64> activeShareHits{0ull};
+        // The bridge owns the optional frame references. A lease owns this pool,
+        // so a pool must only observe the bridge's retention set weakly.
+        std::weak_ptr<RetainedFrameTables> retainedFrameTables;
+        bool (*discardFrameReferences)(const DynamicTablePool&) noexcept = nullptr;
+        // Guarded by RetainedFrameTables::mutex. A detached pool never admits
+        // another optional reference, even if a prior resolve still owns it.
+        mutable uint64_t frameRetentionResumeFrame = 1ull;
         // Lightweight lock-free diagnostics for active-lease sharing effectiveness.
         struct ShareDiagCounters {
             std::atomic<UINT64> liveRecHits{0ull};
@@ -1313,6 +1321,7 @@ public:
     private:
         friend class ScarlettDescriptorBridge;
         friend struct DynamicTablePool;
+        friend struct RetainedFrameTables;
         friend struct DescriptorBindingPlanCache;
         ~DynamicTableLease();
 
@@ -1444,6 +1453,8 @@ public:
         bool hasDeferredPlaceholder_ = false;
         bool hasLazySlot_ = false;
         bool hasPublishedUavBindings_ = false;
+        bool frameRetentionEligible_ = false; // Initialized before active sharing publication.
+        std::atomic<uint64_t> retainedFrame_{0ull};
     };
 
 private:
@@ -2461,6 +2472,10 @@ public:
         }
         directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
     }
+
+    // A successful Present closes the opportunity to use last frame's pins.
+    // Headless callers keep the usual active-lease sharing behavior.
+    void AdvanceRetainedTableFrame() noexcept;
 
     bool CpuCopyMirrorEnabled() const noexcept
     {
@@ -6449,6 +6464,10 @@ private:
     mutable descriptor_bridge_detail::StripedSharedMutex mutex_;
     std::vector<Heap*> heaps_;
     std::array<std::vector<Heap*>, D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES> heapsByType_;
+    void InitializeFrameTableRetention() noexcept;
+    void ConfigureFrameTablePool(DynamicTablePool& pool) const noexcept;
+    static void DetachFrameTablePool(DynamicTablePool& pool) noexcept;
+    std::shared_ptr<RetainedFrameTables> retainedFrameTables_;
     std::atomic<bool> cpuCopyMirrorEnabled_{false};
     mutable std::mutex cpuMirrorStoreInitMutex_;
     std::unique_ptr<CpuMirrorRecordStore> cpuMirrorStore_;

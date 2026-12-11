@@ -1966,6 +1966,9 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             recordedPresMs,
             recordedReclaimMs);
         self->activePassShared->ResetFrameCounters();
+        if (auto descriptors = self->descriptors.lock()) {
+            descriptors->AdvanceRetainedTableFrame();
+        }
     }
     if (selectedCaptureFrame.present) {
         const UINT64 plane0Token = count && planes ? planes[0].token : 0ull;

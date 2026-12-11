@@ -184,7 +184,11 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::TriggerPressureDrain(
     UINT requestedSlots, const DynamicTablePool* targetPool, bool fromHighEnd) noexcept
 {
     const PressureDrainFn drain = s_pressureDrainFn.load(std::memory_order_acquire);
-    if (!drain) return false;
+    // Optional frame references can be dropped before touching submission
+    // fences. The callers enter here without pool or bridge locks.
+    const bool discarded = targetPool && targetPool->discardFrameReferences &&
+        targetPool->discardFrameReferences(*targetPool);
+    if (!drain && !discarded) return false;
 
     struct Request {
         const DynamicTablePool* pool;
@@ -196,10 +200,11 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::TriggerPressureDrain(
         std::lock_guard lock(req.pool->mutex);
         return req.pool->CanSatisfyLocked(req.count, req.fromHighEnd);
     };
-    s_pressureDrainCount.fetch_add(1ull, std::memory_order_relaxed);
     if (targetPool) {
         targetPool->pressureDrainCalls_.fetch_add(1ull, std::memory_order_relaxed);
     }
+    if (!drain || (discarded && canSatisfy(&request))) return true;
+    s_pressureDrainCount.fetch_add(1ull, std::memory_order_relaxed);
     drain(s_pressureDrainCtx.load(std::memory_order_acquire), requestedSlots,
           targetPool ? canSatisfy : nullptr, targetPool ? &request : nullptr);
     return true;

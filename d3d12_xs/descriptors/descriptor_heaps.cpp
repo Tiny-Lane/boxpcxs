@@ -204,6 +204,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
                 }
             }
         }
+        if (heap->dynamicPool_) ConfigureFrameTablePool(*heap->dynamicPool_);
         heap->initialized_ = std::make_unique<std::atomic<uint8_t>[]>(desc.NumDescriptors);
         heap->initializedCount_ = desc.NumDescriptors;
         const UINT metaWords = ((desc.NumDescriptors - 1u) >> 6u) + 1u;
