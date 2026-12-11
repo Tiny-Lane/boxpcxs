@@ -1,6 +1,6 @@
 # D3D12 运行时问题与正确性审计
 
-> 源码核查至 `main@92ddbf4`（2026-12-11，最新实机运行时代码 `9741a97`）。实机证据注明对应会话，历史修复见 Git。性能设计与条件性冗余见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。外部参考对照限于 GDKX/D3D12/RDNA2 行为契约与独立测试。
+> 源码核查至 `main@92ddbf4`（2026-12-11，最新实机运行时代码 `92ddbf4`）。实机证据注明对应会话，历史修复见 Git。性能设计与条件性冗余见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。外部参考对照限于 GDKX/D3D12/RDNA2 行为契约与独立测试。
 
 ## 1. 实机渲染与流式视觉故障
 
@@ -76,7 +76,7 @@
 ## 3. 命令录制、提交与查询合同残余
 
 ### 3.1 顺序、屏障与队列契约
-- **C03-CopyMemoryOrder（残余）。** `vicebox/runner/build/latest_audit_dev_20261211_161248_943/game/telemetry.txt.close_fail.txt` 重现标题 RVA `0x9796A0` 的 16 KiB 失败。两个 registry token 都为零，`TryRecordRegisteredCopyMemory` 走到 CPU-only 路径前的 `source-xmem-range` 拒绝，HRESULT 为 `E_NOTIMPL`。`IsUmaBackedCopyRange` 只证明读取跨度触及 XMem，尚未证明原生 buffer 投影或 CPU 所有权。沿 [架构优化](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.4 统一区间合同补齐未登记映射源及目标的范围、PFN 与所有权证明，按实际物理区间拆分 CPU/GPU/混合来源，复用有序提交、映射租约及发布机制。无 registry token 不等于 CPU 权威；先验证是否存在跨 VA 原生别名与 GPU 先前写入，不能直接 memcpy 或强行返回成功。覆盖源/目标单端登记、均未登记、交叉区间、同列表和不同队列先前写入、目标在完成前的可见性、重映射、重放与 GPU byte 读回。
+- **C03-CopyMemoryOrder（残余）。** `vicebox/runner/build/latest_audit_dev_20261211_161248_943/game/telemetry.txt.close_fail.txt` 重现标题 RVA `0x9796A0` 的 16 KiB 失败。两个 registry token 都为零，`TryRecordRegisteredCopyMemory` 走到 CPU-only 路径前的 `source-xmem-range` 拒绝，HRESULT 为 `E_NOTIMPL`。`vicebox/runner/build/core_architecture_20261211_215435_170/game/telemetry.txt.close_fail.txt` 仍重现同一分支。`IsUmaBackedCopyRange` 只证明读取跨度触及 XMem，尚未证明原生 buffer 投影或 CPU 所有权。沿 [架构优化](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.4 统一区间合同补齐未登记映射源及目标的范围、PFN 与所有权证明，按实际物理区间拆分 CPU/GPU/混合来源，复用有序提交、映射租约及发布机制。无 registry token 不等于 CPU 权威；先验证是否存在跨 VA 原生别名与 GPU 先前写入，不能直接 memcpy 或强行返回成功。覆盖源/目标单端登记、均未登记、交叉区间、同列表和不同队列先前写入、目标在完成前的可见性、重映射、重放与 GPU byte 读回。
 - **C03-PipelineStatistics（功能合同残余）：** 主线已具备 D24S8 内部 blit 与打开的 Pipeline Statistics 查询冲突时的 fail-closed 守卫（`cmdlist_core_internal.h::DepthTwinPipelineStatisticsConflict`）；若标题实际在合法统计区间内触发内部深度/模板同步，需按原命令顺序分段汇总真实统计并排除内部 pass。
 - **C06、Q3/Q4、R129 消费者等待与 R02/R151 退休排空证明：** 覆盖不透明命令与队列销毁期间的 native Signal 失败。跨队列等待优化见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.1，保留 copy、purge、upload-use 与消费者 fence 四项退休门。
 - **P05（残余）：** 尚缺固定功能去重缓存的 CPU 时间量化及与 Bundle 交错时的端到端像素断言。
