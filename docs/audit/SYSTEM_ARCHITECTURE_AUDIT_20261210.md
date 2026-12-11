@@ -1,6 +1,6 @@
 # BoxPCXS 全系统架构边界、冗余链路与性能优化审计报告
 
-> **基线：** `boxpcxs@add5751`、`boxpcxs-runner@1a17243`、`vicebox@e5299c7`、`xbox-voxel-demo@bff964a`、`xbox-voxel-demo-runner@4bd48fe`（2026-12-11，跨仓清理、ABI 收敛及 `play_performance_20261211_015652_130` 实机回执复核）。
+> 源码基线为 `boxpcxs@0881f7d`、`boxpcxs-runner@2b5ae70`、`vicebox@328c3d4`、`xbox-voxel-demo@bff964a`、`xbox-voxel-demo-runner@4bd48fe`（2026-12-11）。
 > **职责边界：** 本文仅维护跨五仓全系统（宿主/CPU ISA/公共契约、XMem/XCRDAPI、FidelityFX 桥接与 `d3d12_xs` 编译耦合、`victory-shader` 与 PCSH 契约、音频栈/GDK/GameInput、构建与 Runner 诊断工具链）**尚未完成的架构调整项、冗余链路与性能优化方向**；已完成项均已移除。D3D12 内部实机渲染/流式正确性、Queue/Descriptor/UMA/HWRT 热路径性能与宽派发专项分别由 [D3D12 运行时问题](D3D12_RUNTIME_REWORK_20261208.md)、[D3D12 架构优化](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)、[宽派发专项](WIDE_DISPATCH_PLAN_20261209.md) 独立维护，本文与其零重复登记。
 
 ---
@@ -75,9 +75,9 @@
 
 混合回调以真实读数和统一令牌交付。若同一个实体手柄同时由原生 GameInput 与 XInput 合成映射上报，`gameinput.cpp` 保留两种设备身份。先用实体手柄加键鼠长时间记录设备、kind、时间戳和 overrun，再决定是否需要按真实物理设备去重。
 
-### 5.2 [P2] `XGameRuntime` 包身份与 PLS 空间查询按需缓存
-- **源码证据**：`boxpcxs/xgameruntime/xgr_title_storage.h::ReadLocalPackageId` 仍按次查询包身份，`xgr_services.cpp::PlsGetSpaceInfo` 仍遍历目录树统计字节。
-- **可执行设计与验收**：先采样实机调用频率与 I/O 耗时；仅在完整覆盖运行期配置切换、外部写入、重命名与删除失效通知后，才缓存目录身份或已用空间计数。
+### 5.2 [P2] `XGameRuntime` PLS 空间查询
+
+`xgr_services.cpp::PlsGetSpaceInfo` 枚举目录树以反映标题绕过 PLS 直接写盘产生的变化。先采样实机调用频率与 I/O 耗时。缓存空间计数需要覆盖运行期配置切换、外部写入、重命名与删除，并保持移动文件后查询立即可见。
 
 ### 5.3 [P2] 标题线程 MMCSS 与音频定时器加载顺序
 

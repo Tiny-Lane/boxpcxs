@@ -167,6 +167,10 @@ footprint when a desktop RT/UAV stand-in uses a wider format. The query still
 validates the host resource requirements. Materialization allocates and
 charges the actual host resource separately.
 
+Default-aligned 3D render targets use the Scarlett thin-tile span for alias
+placement alongside the native allocation requirements. Explicit 4 KiB
+render-target queries retain the host alignment check.
+
 Barrier-origin diagnostics register once per native device, including devices
 returned directly to desktop callers. The native InfoQueue owns the callback
 lifetime. The diagnostic keeps the callback's module loaded while it can be
@@ -179,11 +183,17 @@ destination slot lock before publishing a native view.
 Reserved and placed texture rechecks keep a scan position per resolver. After a
 time or upload limit stops the scan, the next batch starts at the first live
 candidate that was left unvisited. Capacity eviction uses a separate position.
+DirectStorage completion records reach every XMem physical alias in a stable
+mapping snapshot. Readers advance their dirty-range checkpoint only through
+completed writes, including when callbacks finish out of order.
 
 Content deduplication keys for mip-clamped UMA textures include the title
 address. Upgrading a clamped texture copies resident GPU mips only when their
 content index proves that the retained range matches the current source.
 An in-place upload withdraws the previous content index.
+When the current source of a shared texture detaches, the remaining binding
+becomes its coherency and streaming source before the share count drops.
+The detached address is queued for descriptor rebind.
 
 ## Pipeline creation
 
