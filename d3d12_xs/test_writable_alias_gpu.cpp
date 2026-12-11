@@ -5837,6 +5837,33 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
     wchar_t triangleMode[2]{};
     const bool captureTriangles = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_HWRT_TRIANGLES",
         triangleMode, _countof(triangleMode)) == 1u && triangleMode[0] == L'1';
+    // The first geometry reads a GPU-written matrix through a projected
+    // window. The title mirror deliberately holds a different nonzero matrix.
+    constexpr UINT64 matrixOrigin = 64ull;
+    constexpr UINT64 matrixOffset = 16ull;
+    constexpr UINT64 matrixNativeOffset = matrixOrigin + matrixOffset;
+    const std::array gpuMatrix{2.f, 0.f, 1.f, 100.f,
+        0.f, 3.f, 0.f, 200.f, 1.f, 0.f, 1.f, 300.f};
+    void* matrixPage = nullptr;
+    const auto freeMatrixPage = test_fixtures::MakeScopeExit([&]() noexcept {
+        if (matrixPage) VirtualFree(matrixPage, 0u, MEM_RELEASE);
+    });
+    ComPtr<ID3D12Resource> matrixBuffer, matrixUpload;
+    ScarlettResourceAddressRegistry::Registration matrixBinding;
+    if (captureTriangles) {
+        matrixPage = VirtualAlloc(nullptr, kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        const std::array staleMatrix{1.f, 0.f, 0.f, -10.f,
+            0.f, 1.f, 0.f, -20.f, 0.f, 0.f, 1.f, -30.f};
+        CHECK(matrixPage && SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COMMON, BufferDesc(matrixNativeOffset + sizeof(gpuMatrix)), matrixBuffer)) &&
+            MakeUpload(device, std::as_bytes(std::span(gpuMatrix)), matrixUpload));
+        std::memcpy(static_cast<std::byte*>(matrixPage) + matrixOffset, staleMatrix.data(), sizeof(staleMatrix));
+        const auto matrixVa = reinterpret_cast<UINT64>(matrixPage);
+        matrixBinding = fixture.registry->RegisterProjectedBuffer(
+            matrixVa, matrixOffset + sizeof(gpuMatrix), matrixBuffer.Get(), matrixOrigin);
+        CHECK(matrixBinding.Valid());
+        geometry.data[0] = matrixVa + matrixOffset;
+    }
     // The second geometry uses tightly packed half3 positions and the geometry
     // transform, independently of the TLAS instance transform and InstanceID.
     alignas(4) const std::array<uint16_t, 9> packedVertices{
@@ -5868,6 +5895,24 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
     CHECK(api && api->buildBatched2 && api->copyAs);
     Recording source;
     CHECK(source.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    if (captureTriangles) {
+        // Model an earlier GPU writer that is visible to this recording, but
+        // has not yet published native ownership at submission.
+        auto* const list = source.list.get();
+        auto toDest = translated_detail::MakeTransitionBarrier(matrixBuffer.Get(),
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->desktop->ResourceBarrier(1u, &toDest);
+        list->desktop->CopyBufferRegion(matrixBuffer.Get(), matrixNativeOffset, matrixUpload.Get(), 0ull,
+            sizeof(gpuMatrix));
+        std::swap(toDest.Transition.StateBefore, toDest.Transition.StateAfter);
+        list->desktop->ResourceBarrier(1u, &toDest);
+        RecordListDeferredGpuWriteRange(&device, list, list->bindingIdentity, list->recordingGeneration,
+            matrixBuffer.Get(), matrixNativeOffset, matrixNativeOffset + sizeof(gpuMatrix));
+        CHECK(HasListDeferredGpuWriteOverlap(list, list->bindingIdentity, list->recordingGeneration,
+                  matrixBuffer.Get(), matrixNativeOffset, sizeof(gpuMatrix)) &&
+              !GpuWrittenResourceTracker::Instance().IsRangeWritten(
+                  matrixBuffer.Get(), matrixNativeOffset, sizeof(gpuMatrix)));
+    }
     api->buildBatched2(source.list.get(), 2u, builds);
     CHECK(source.Close() && submit(source));
     const auto bytesBefore = hwrt::SnapshotHwRtTelemetry().asSlabLiveBytes;
@@ -6019,13 +6064,13 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
         std::memcpy(ordinals.data(), bytes + packedBytes, sizeof(ordinals));
         triangleReadback->Unmap(0u, &noWrite);
         CHECK(offsets[0] == sizeof(offsets) && offsets[1] == packedBytes - sizeof(last));
-        CHECK((first == std::array{0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f}));
+        CHECK((first == std::array{100.f, 200.f, 300.f, 102.f, 200.f, 301.f, 100.f, 203.f, 300.f}));
         CHECK((last == std::array{11.f, 22.f, 33.f, 12.f, 22.f, 35.f, 11.f, 23.f, 35.f}));
         for (size_t i = 0; i < keys.size(); ++i) {
             CHECK(ordinals[i] < triangleBindings[i].triangleBlases.size() &&
                 triangleBindings[i].triangleBlases[ordinals[i]].resource == triangleResource);
         }
-        std::puts("PASS: real FP32 and tightly packed half3 HWRT positions, geometry transform and compact remap");
+        std::puts("PASS: real FP32 and tightly packed half3 HWRT positions, CPU and GPU transforms, and compact remap");
     }
 
     // Unrelated active TLAS builds cannot invalidate this address-only TLAS.

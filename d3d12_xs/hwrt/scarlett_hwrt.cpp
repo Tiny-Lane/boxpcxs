@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -2691,12 +2692,30 @@ public:
         uint64_t consoleVa,
         uint64_t requiredBytes,
         ResolvedHostBuffer& out,
-        bool forWrite = false) noexcept
+        bool forWrite = false,
+        std::span<uint8_t> cpuSnapshot = {}) noexcept
     {
         out = {};
-        if (consoleVa < 0x10000ull || requiredBytes == 0ull || !scList || !scList->resourceRegistry) {
+        if (consoleVa < 0x10000ull || requiredBytes == 0ull || !scList) {
             return false;
         }
+        // A successful CPU snapshot leaves out empty. Resolve the title alias
+        // at most once, whether it supplies the registration or the CPU bytes.
+        std::optional<uint64_t> aliasVa;
+        const auto resolveAlias = [&]() noexcept {
+            if (!aliasVa) aliasVa = TryAliasConsoleVa(consoleVa);
+            return *aliasVa;
+        };
+        const auto captureCpuSnapshot = [&]() noexcept {
+            if (cpuSnapshot.empty()) return false;
+            if (uma_upload::FastSafeCopyUmaBytesZeroExcept(consoleVa, cpuSnapshot.data(), cpuSnapshot.size())) {
+                return true;
+            }
+            const uint64_t alias = resolveAlias();
+            return alias != 0ull && uma_upload::FastSafeCopyUmaBytesZeroExcept(
+                alias, cpuSnapshot.data(), cpuSnapshot.size());
+        };
+        if (!scList->resourceRegistry) return captureCpuSnapshot();
         ScarlettResourceAddressRegistry::ResolveOptions opts{};
         opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         opts.includeProxy = true;
@@ -2704,11 +2723,11 @@ public:
         ScarlettResourceAddressRegistry::ResolvedEntry entry{};
         uint64_t effectiveConsoleVa = consoleVa;
         if (!scList->resourceRegistry->ResolveAny(consoleVa, entry, opts)) {
-            const uint64_t aliasVa = TryAliasConsoleVa(consoleVa);
-            if (aliasVa == 0ull || !scList->resourceRegistry->ResolveAny(aliasVa, entry, opts)) {
-                return false;
+            const uint64_t alias = resolveAlias();
+            if (alias == 0ull || !scList->resourceRegistry->ResolveAny(alias, entry, opts)) {
+                return captureCpuSnapshot();
             }
-            effectiveConsoleVa = aliasVa;
+            effectiveConsoleVa = alias;
         }
         pc_compat::ScarlettResource::MaterializeRegisteredBuffer(
             *scList->resourceRegistry, effectiveConsoleVa, entry);
@@ -2732,6 +2751,15 @@ public:
             out.titleProxy = std::move(entry.proxy);
             out.titleOffsetBytes = entry.offset;
         } else {
+            // A CPU-owned matrix needs a recording-local snapshot. If any part
+            // has a GPU writer, let the inline refresh merge the CPU-owned
+            // bytes and preserve GPU writes in their original list order.
+            if (!cpuSnapshot.empty() &&
+                !GpuWrittenResourceTracker::Instance().IsRangeWritten(entry.native.Get(), nativeOffset, requiredBytes) &&
+                !d3d12_internal::HasListDeferredGpuWriteOverlap(
+                    scList, scList->bindingIdentity, scList->recordingGeneration,
+                    entry.native.Get(), nativeOffset, requiredBytes) &&
+                captureCpuSnapshot()) return true;
             if (!RetainOnCmdList(scList, entry.native.Get())) return false;
 
             // Refresh dirty UMA CPU writes before our sanitize/remap CS reads the buffer.
@@ -2744,6 +2772,7 @@ public:
             refreshCtx.listIdentity = scList->bindingIdentity;
             refreshCtx.listGeneration =
                 scList->recordingGeneration ^ (scList->cpuCopyMutationEpoch * 0x9E3779B97F4A7C15ull);
+            refreshCtx.listRecordingGeneration = scList->recordingGeneration;
             refreshCtx.frameKey = scList->activePassShared
                 ? (scList->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
                 : 0ull;
@@ -3259,17 +3288,8 @@ private:
         std::vector<StageFixup> fixups;
         std::vector<ID3D12Resource*> sanitizedUavToRead;
 
-        auto padRawTail = [&](ResolvedHostBuffer& source, uint64_t bytes) noexcept -> bool {
-            const uint64_t prefix = source.gpuVa & 3ull;
-            const uint64_t rawBytes = ((prefix + bytes + 3ull) & ~3ull) - prefix;
-            if (rawBytes <= source.remainingBytes) return true;
-            // The guest range can end before the native padded shadow. Query
-            // that backing only when the existing range proof needs extension.
-            const uint64_t hostWidth = source.resource->GetDesc().Width;
-            if (source.offsetBytes >= hostWidth || bytes > hostWidth - source.offsetBytes) return false;
-            if (rawBytes <= hostWidth - source.offsetBytes) return true;
-
-            ComPtr<ID3D12Resource> padded = LeaseUavBuffer(device, scList, rawBytes, leasedUavBuffers);
+        auto copyAlignedBuffer = [&](ResolvedHostBuffer& source, uint64_t bytes, uint64_t capacity) noexcept {
+            ComPtr<ID3D12Resource> padded = LeaseUavBuffer(device, scList, capacity, leasedUavBuffers);
             if (!padded) return false;
             auto* const original = source.resource.Get();
             const auto current = barrier_state::QueryResourceHostState(*scList, original,
@@ -3299,8 +3319,19 @@ private:
             source.gpuVa = padded->GetGPUVirtualAddress();
             source.resource = std::move(padded);
             source.offsetBytes = 0ull;
-            source.remainingBytes = rawBytes;
+            source.remainingBytes = capacity;
             return true;
+        };
+
+        auto padRawTail = [&](ResolvedHostBuffer& source, uint64_t bytes) noexcept {
+            const uint64_t prefix = source.gpuVa & 3ull;
+            const uint64_t rawBytes = ((prefix + bytes + 3ull) & ~3ull) - prefix;
+            if (rawBytes <= source.remainingBytes) return true;
+            // The guest range can end before the native padded shadow. Query
+            // that backing only when the existing range proof needs extension.
+            const uint64_t hostWidth = source.resource->GetDesc().Width;
+            if (source.offsetBytes >= hostWidth || bytes > hostWidth - source.offsetBytes) return false;
+            return rawBytes <= hostWidth - source.offsetBytes || copyAlignedBuffer(source, bytes, rawBytes);
         };
 
         auto dispatchSanitize = [&](
@@ -3510,60 +3541,24 @@ private:
                     d.Triangles.IndexCount = 0u;
                 }
 
-                // 3. Optional Transform3x4 (48 bytes, 16-byte aligned).
-                // Snapshot CPU-written transforms into per-command-list cpuStage at build
-                // record time so ring-buffer reuse before GPU submission cannot corrupt
-                // BLAS transforms. Fall back to GPU buffer resolution when unreadable from
-                // CPU or all-zero in CPU memory (e.g. GPU-generated UAV transforms).
-                if (g.transform3x4 >= 0x10000ull) {
-                    bool xfResolved = false;
-                    uint8_t xf[48]{};
-                    bool copiedCpuXf = pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
-                        g.transform3x4, xf, sizeof(xf));
-                    if (!copiedCpuXf) {
-                        const uint64_t aliasXfVa = TryAliasConsoleVa(g.transform3x4);
-                        if (aliasXfVa != 0ull) {
-                            copiedCpuXf = pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
-                                aliasXfVa, xf, sizeof(xf));
-                        }
+                // A CPU snapshot survives ring reuse. A GPU-written matrix
+                // must stay in the draw's GPU order even if the CPU mirror is readable.
+                if (g.transform3x4) {
+                    std::array<uint8_t, 12u * sizeof(float)> matrix;
+                    ResolvedHostBuffer transform{};
+                    if (!ResolveConsoleBuffer(device, scList, g.transform3x4, matrix.size(),
+                            transform, /*forWrite=*/false, matrix) ||
+                        (transform.resource && (transform.gpuVa & 15ull) != 0ull &&
+                         !copyAlignedBuffer(transform, matrix.size(), matrix.size()))) {
+                        skipGeometry();
+                        continue;
                     }
-                    bool hasNonZeroXf = false;
-                    if (copiedCpuXf) {
-                        for (uint8_t b : xf) {
-                            if (b != 0u) {
-                                hasNonZeroXf = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (copiedCpuXf && hasNonZeroXf) {
+                    if (transform.resource) {
+                        d.Triangles.Transform3x4 = transform.gpuVa;
+                    } else {
                         uint64_t stageOff = 0ull;
                         AppendAligned16(cpuStage, stageOff);
-                        cpuStage.insert(cpuStage.end(), xf, xf + sizeof(xf));
-                        fixups.push_back(StageFixup{geomIdx, StageFixup::Field::Transform, stageOff});
-                        xfResolved = true;
-                    }
-                    if (!xfResolved) {
-                        ResolvedHostBuffer hostXf{};
-                        if (ResolveConsoleBuffer(device, scList, g.transform3x4, 48ull, hostXf)) {
-                            if ((hostXf.gpuVa & 15ull) == 0ull) {
-                                d.Triangles.Transform3x4 = hostXf.gpuVa;
-                                xfResolved = true;
-                            } else if ((hostXf.gpuVa & 3ull) == 0ull) {
-                                D3D12_GPU_VIRTUAL_ADDRESS alignedXfVa = 0ull;
-                                if (dispatchSanitize(
-                                        sanitizeVbPso_.Get(), hostXf.gpuVa, 48ull, 12u, 4u, 0u,
-                                        48ull, alignedXfVa)) {
-                                    d.Triangles.Transform3x4 = alignedXfVa;
-                                    xfResolved = true;
-                                }
-                            }
-                        }
-                    }
-                    if (!xfResolved && copiedCpuXf) {
-                        uint64_t stageOff = 0ull;
-                        AppendAligned16(cpuStage, stageOff);
-                        cpuStage.insert(cpuStage.end(), xf, xf + sizeof(xf));
+                        cpuStage.insert(cpuStage.end(), matrix.begin(), matrix.end());
                         fixups.push_back(StageFixup{geomIdx, StageFixup::Field::Transform, stageOff});
                     }
                 }
