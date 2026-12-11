@@ -2828,7 +2828,8 @@ public:
         ID3D12Device* device,
         ScarlettCommandList* scList,
         uint64_t minBytes,
-        std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>>& leasedList) noexcept
+        std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>>& leasedList,
+        uint64_t* capacity = nullptr) noexcept
     {
         uint64_t bucket = 0ull;
         ComPtr<ID3D12Resource> buf = uavLeasePool_.AcquireWithBudget(
@@ -2839,6 +2840,7 @@ public:
             leasedList.emplace_back(buf, bucket);
         } catch (...) {
         }
+        if (capacity) *capacity = bucket;
         return buf;
     }
 
@@ -3077,6 +3079,55 @@ private:
         list4->ResourceBarrier(1u, &toCommon);
     }
 
+    // Only the scratch addresses are shared by a BLAS run. The native builder
+    // may execute independent builds in parallel, so every build gets its
+    // own prebuild-sized slice. A page stays in UAV state until it is closed.
+    class BlasScratchPage {
+    public:
+        explicit BlasScratchPage(ID3D12GraphicsCommandList4& list) noexcept : list_(list) {}
+        ~BlasScratchPage() noexcept { Close(); }
+        BlasScratchPage(const BlasScratchPage&) = delete;
+        BlasScratchPage& operator=(const BlasScratchPage&) = delete;
+
+        template <typename LeaseFn>
+        D3D12_GPU_VIRTUAL_ADDRESS Allocate(uint64_t bytes, LeaseFn&& lease) noexcept
+        {
+            if (bytes > UINT64_MAX - 255ull) return 0ull;
+            const uint64_t length = AlignUp256(bytes);
+            if (!buffer_ || length > capacity_ - cursor_) {
+                Close();
+                // Use the allocated bucket's slack. Never grow an allocation
+                // to reserve space for requirements that are still unknown.
+                buffer_ = lease(length, capacity_);
+                if (!buffer_) return 0ull;
+                base_ = buffer_->GetGPUVirtualAddress();
+                const auto toUav = translated_detail::MakeTransitionBarrier(
+                    buffer_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                list_.ResourceBarrier(1u, &toUav);
+            }
+            const auto address = base_ + cursor_;
+            cursor_ += length;
+            return address;
+        }
+
+        void Close() noexcept
+        {
+            if (!buffer_) return;
+            const auto toCommon = translated_detail::MakeTransitionBarrier(
+                buffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            list_.ResourceBarrier(1u, &toCommon);
+            buffer_.Reset();
+            cursor_ = 0ull;
+        }
+
+    private:
+        ID3D12GraphicsCommandList4& list_;
+        ComPtr<ID3D12Resource> buffer_;
+        D3D12_GPU_VIRTUAL_ADDRESS base_ = 0ull;
+        uint64_t capacity_ = 0ull;
+        uint64_t cursor_ = 0ull;
+    };
+
     class BlasBuildBarriers {
     public:
         explicit BlasBuildBarriers(ID3D12GraphicsCommandList4& list) noexcept : list_(list) {}
@@ -3160,6 +3211,7 @@ private:
         BlasBuildBarriers buildBarriers(*list4);
         BlasUploadPage uploadPage, indexUploadPage;
         std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>> leasedUavBuffers;
+        BlasScratchPage scratchPage(*list4);
         constexpr uint32_t flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION |
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
@@ -3172,7 +3224,7 @@ private:
         for (const auto& req : batch) {
             if (req.destVa == 0ull || req.geometries.empty()) continue;
             const HRESULT hr = ExecuteSingleBlas(device, dev5, scList, list4, req,
-                leasedUavBuffers, buildBarriers, uploadPage, indexUploadPage,
+                leasedUavBuffers, buildBarriers, uploadPage, indexUploadPage, scratchPage,
                 (req.flags & flags) == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
                     ? &compaction : nullptr);
             if (req.isRehydrate && FAILED(hr)) {
@@ -3180,6 +3232,7 @@ private:
                 break;
             }
         }
+        scratchPage.Close();
         buildBarriers.Flush();
         FinishCompactionCapture(list4, compaction);
 
@@ -3302,6 +3355,7 @@ private:
         BlasBuildBarriers& buildBarriers,
         BlasUploadPage& uploadPage,
         BlasUploadPage& indexUploadPage,
+        BlasScratchPage& scratchPage,
         CompactionCapture* compaction) noexcept
     try
     {
@@ -3775,8 +3829,10 @@ private:
         const uint64_t scratchReq = doRefit
             ? (std::max)(prebuild.UpdateScratchDataSizeInBytes, 256ull)
             : (std::max)(prebuild.ScratchDataSizeInBytes, 256ull);
-        ComPtr<ID3D12Resource> scratchBuf = LeaseUavBuffer(device, scList, scratchReq, leasedUavBuffers);
-        if (!scratchBuf) {
+        const auto scratchVa = scratchPage.Allocate(scratchReq, [&](uint64_t bytes, uint64_t& capacity) noexcept {
+            return LeaseUavBuffer(device, scList, bytes, leasedUavBuffers, &capacity);
+        });
+        if (!scratchVa) {
             restoreSanitized();
             return E_OUTOFMEMORY;
         }
@@ -3839,15 +3895,11 @@ private:
             return triangleHr;
         }
 
-        const D3D12_RESOURCE_BARRIER scratchToUav = translated_detail::MakeTransitionBarrier(
-            scratchBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        list4->ResourceBarrier(1u, &scratchToUav);
-
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDesc{};
         buildDesc.DestAccelerationStructureData = destEntry->gpuVa;
         buildDesc.Inputs = inputs;
         buildDesc.SourceAccelerationStructureData = doRefit ? srcEntry->gpuVa : 0ull;
-        buildDesc.ScratchAccelerationStructureData = scratchBuf->GetGPUVirtualAddress();
+        buildDesc.ScratchAccelerationStructureData = scratchVa;
         buildBarriers.Prepare(buildDesc.DestAccelerationStructureData, buildDesc.SourceAccelerationStructureData);
         if (compaction && compaction->batch) {
             // An updatable BLAS can receive in-place refits from other recordings.
@@ -3861,17 +3913,17 @@ private:
             srcEntry.Get() != destEntry.Get() && srcEntry ? srcEntry->resource.Get() : nullptr,
             buildDesc.DestAccelerationStructureData, buildDesc.SourceAccelerationStructureData);
 
-        // Restore the per-build resources. BLAS slices can share a later UAV
-        // barrier unless an intervening update or postbuild query consumes one.
-        std::vector<D3D12_RESOURCE_BARRIER> postBars;
-        postBars.reserve(1u + sanitizedUavToRead.size());
-        postBars.push_back(translated_detail::MakeTransitionBarrier(
-            scratchBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON));
-        for (ID3D12Resource* res : sanitizedUavToRead) {
-            postBars.push_back(translated_detail::MakeTransitionBarrier(
-                res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON));
+        // Restore geometry buffers after each use. The disjoint scratch page
+        // and AS slices have their own independent barrier boundaries.
+        if (!sanitizedUavToRead.empty()) {
+            std::vector<D3D12_RESOURCE_BARRIER> postBars;
+            postBars.reserve(sanitizedUavToRead.size());
+            for (ID3D12Resource* res : sanitizedUavToRead) {
+                postBars.push_back(translated_detail::MakeTransitionBarrier(
+                    res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON));
+            }
+            list4->ResourceBarrier(static_cast<UINT>(postBars.size()), postBars.data());
         }
-        list4->ResourceBarrier(static_cast<UINT>(postBars.size()), postBars.data());
 
         if (!req.postbuild.empty()) {
             buildBarriers.Flush();

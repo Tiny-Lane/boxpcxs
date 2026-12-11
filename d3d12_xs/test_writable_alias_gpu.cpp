@@ -5781,6 +5781,44 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     std::memcpy(&result, value, sizeof(result));
     readback->Unmap(0u, &noWrite);
     CHECK(result.SerializedSizeInBytes > 0u && result.NumBottomLevelAccelerationStructurePointers == 0u);
+
+    // The aligned AABB projection needs no sanitize buffer. Count only the
+    // retained native scratch pages for these two otherwise identical builds.
+    ComPtr<ID3D12Device5> rayDevice;
+    CHECK(SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(&rayDevice))));
+    D3D12_RAYTRACING_GEOMETRY_DESC hostAabbs{};
+    hostAabbs.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
+    hostAabbs.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    hostAabbs.AABBs.AABBCount = 2ull;
+    hostAabbs.AABBs.AABBs = {upload->GetGPUVirtualAddress() + offset, stride};
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS hostInputs{};
+    hostInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    hostInputs.NumDescs = 1u;
+    hostInputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    hostInputs.pGeometryDescs = &hostAabbs;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO hostPrebuild{};
+    rayDevice->GetRaytracingAccelerationStructurePrebuildInfo(&hostInputs, &hostPrebuild);
+    CHECK(hostPrebuild.ResultDataMaxSizeInBytes != 0ull);
+    const UINT64 sliceBytes = ((std::max)(hostPrebuild.ScratchDataSizeInBytes, 256ull) + 255ull) & ~255ull;
+    const UINT64 scratchPageBytes = std::bit_ceil((std::max)(sliceBytes, 65536ull));
+    Recording scratchBatch;
+    CHECK(scratchBatch.Open(fixture, type));
+    std::array scratchBuilds{legalEntry, legalEntry};
+    scratchBuilds[0].desc.destVa = secondBlas;
+    scratchBuilds[1].desc.destVa = thirdBlas;
+    api->buildBatched2(scratchBatch.list.get(), static_cast<UINT>(scratchBuilds.size()), scratchBuilds.data());
+    std::vector<IUnknown*> retained;
+    scratchBatch.list->computeRecording.AppendSubmissionObjects(retained);
+    const auto scratchPages = std::count_if(retained.begin(), retained.end(), [](IUnknown* object) {
+        ComPtr<ID3D12Resource> resource;
+        return SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&resource))) &&
+            (resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u;
+    });
+    CHECK(scratchPages == (sliceBytes <= scratchPageBytes / 2ull ? 1 : 2));
+    CHECK(scratchBatch.Close() && SUCCEEDED(scratchBatch.Submit(producer, {}, fence)) &&
+          SUCCEEDED(producer.submission->Wait(fence)));
+    CHECK(SUCCEEDED(scratchBatch.Submit(producer, {}, fence)) && SUCCEEDED(producer.submission->Wait(fence)) &&
+          SUCCEEDED(device.GetDeviceRemovedReason()));
     std::puts("PASS: HWRT rejects malformed batches and completes projected AABB builds, refit, and serialization");
     return true;
 }
