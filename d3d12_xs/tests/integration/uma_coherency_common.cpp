@@ -93,7 +93,8 @@ HRESULT PrepareTestUmaPrologueForLists(
 {
     using namespace pc_compat::d3d12_internal;
     SubmissionUmaPlan plan{};
-    BuildSubmissionUmaPlan(device, submittedLists, /*buildReadbackWaitRanges=*/false, plan);
+    const HRESULT hr = BuildSubmissionUmaPlan(device, submittedLists, /*buildReadbackWaitRanges=*/false, plan);
+    if (FAILED(hr)) return hr;
     ExecuteSubmissionUmaPlan(device, plan, /*waitedForReadbacks=*/false);
     return PrepareUmaBufferPrologueUpload(device, queueType, outUpload);
 }
@@ -105,8 +106,9 @@ void PublishTestSubmissionGpuWrites(
 {
     using namespace pc_compat::d3d12_internal;
     SubmissionUmaPlan plan{};
-    BuildSubmissionUmaPlan(device, submittedLists, /*buildReadbackWaitRanges=*/false, plan);
-    PublishSubmissionGpuWrites(plan);
+    if (SUCCEEDED(BuildSubmissionUmaPlan(device, submittedLists, /*buildReadbackWaitRanges=*/false, plan))) {
+        PublishSubmissionGpuWrites(plan);
+    }
 }
 
 bool CreateOracleD3D12Device(Microsoft::WRL::ComPtr<ID3D12Device>& outDevice)

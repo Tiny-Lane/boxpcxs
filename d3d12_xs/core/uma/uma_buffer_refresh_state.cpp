@@ -54,6 +54,10 @@ constexpr UINT64 kMaxRadixWalkPages = 4096ull;
 
 void StampResolvedDirectStorageSpan(UINT64 va, UINT64 bytes, bool includeAliases) noexcept;
 
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+thread_local int g_submissionCollectBucketsBeforeFailure = -1;
+#endif
+
 void OnUnifiedXcrdapiRangeWritten(uint64_t va, uint64_t byteSize) noexcept
 {
     // The shared push consumer has already resolved the alias spans.
@@ -517,8 +521,10 @@ public:
             ReleaseSRWLockShared(&lock_);
         }
         if (!found) {
-            auto created = std::shared_ptr<ListDeferredBucket>(new (std::nothrow) ListDeferredBucket());
-            if (!created) {
+            std::shared_ptr<ListDeferredBucket> created;
+            try {
+                created = std::make_shared<ListDeferredBucket>();
+            } catch (const std::bad_alloc&) {
                 return nullptr;
             }
             created->device = device;
@@ -622,7 +628,7 @@ public:
         }
     }
 
-    void CollectBatchForLists(
+    HRESULT CollectBatchForLists(
         ID3D12Device* device,
         std::span<const UmaSubmittedListKey> submittedLists,
         std::vector<uma_refresh_detail::DeferredBufferRef>* outRefs,
@@ -635,7 +641,7 @@ public:
             outGpuWrites->clear();
         }
         if (submittedLists.empty() || (!outRefs && !outGpuWrites)) {
-            return;
+            return S_OK;
         }
         const UINT64 seq = touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
         for (const auto& req : submittedLists) {
@@ -658,28 +664,34 @@ public:
                 (req.listGeneration == 0ull || bucket->listGeneration == req.listGeneration);
             const bool deviceOk = (!device || !bucket->device || bucket->device == device);
             if (identityOk && genOk && deviceOk) {
-                bool touched = false;
-                if (outRefs && !bucket->refs.empty()) {
-                    touched = true;
-                    try {
+                const bool readRefs = outRefs && !bucket->refs.empty();
+                const bool readWrites = outGpuWrites && !bucket->gpuWrites.empty();
+                try {
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+                    if ((readRefs || readWrites) && g_submissionCollectBucketsBeforeFailure >= 0) {
+                        if (g_submissionCollectBucketsBeforeFailure-- == 0) throw std::bad_alloc{};
+                    }
+#endif
+                    if (readRefs) {
                         outRefs->reserve(outRefs->size() + bucket->refs.size());
                         for (const auto& r : bucket->refs) {
                             if (!r.record.expired()) {
                                 outRefs->push_back(r);
                             }
                         }
-                    } catch (...) {
                     }
-                }
-                if (outGpuWrites && !bucket->gpuWrites.empty()) {
-                    touched = true;
-                    try {
+                    if (readWrites) {
                         outGpuWrites->insert(
                             outGpuWrites->end(), bucket->gpuWrites.begin(), bucket->gpuWrites.end());
-                    } catch (...) {
                     }
+                } catch (...) {
+                    ReleaseSRWLockShared(&bucket->lock);
+                    // A partial batch cannot prove upload and producer coverage.
+                    if (outRefs) outRefs->clear();
+                    if (outGpuWrites) outGpuWrites->clear();
+                    return E_OUTOFMEMORY;
                 }
-                if (touched) {
+                if (readRefs || readWrites) {
                     // The bucket shared lock admits multiple concurrent collectors, so update the age hint with an atomic store.
                     bucket->lastTouchSeq.store(seq, std::memory_order_relaxed);
                 }
@@ -693,6 +705,7 @@ public:
             }
             ReleaseSRWLockShared(&bucket->lock);
         }
+        return S_OK;
     }
 
     [[nodiscard]] bool HasGpuWriteOverlap(
@@ -816,6 +829,13 @@ private:
 };
 
 } // namespace
+
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+void FailUmaSubmissionCollectionAfterBucketsForTest(int buckets) noexcept
+{
+    g_submissionCollectBucketsBeforeFailure = buckets;
+}
+#endif
 
 namespace uma_refresh_detail {
 
@@ -1999,13 +2019,13 @@ bool RecordListDeferredBufferRefWithBucket(
     return recorded;
 }
 
-void CollectSubmissionBatchForLists(
+HRESULT CollectSubmissionBatchForLists(
     ID3D12Device* device,
     std::span<const UmaSubmittedListKey> submittedLists,
     std::vector<DeferredBufferRef>* outRefs,
     std::vector<DeferredGpuWriteRange>* outGpuWrites) noexcept
 {
-    ListDeferredRefRegistry::Instance().CollectBatchForLists(device, submittedLists, outRefs, outGpuWrites);
+    return ListDeferredRefRegistry::Instance().CollectBatchForLists(device, submittedLists, outRefs, outGpuWrites);
 }
 
 void MergeGpuWriteRangesInPlace(std::vector<DeferredGpuWriteRange>& writes) noexcept

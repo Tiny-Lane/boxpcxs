@@ -33,8 +33,9 @@ struct OracleFencePoint {
 
 class TrackedLeaseObject final : public IUnknown {
 public:
-    explicit TrackedLeaseObject(std::atomic<uint32_t>* destroyCounter) noexcept
-        : destroyCounter_(destroyCounter)
+    explicit TrackedLeaseObject(std::atomic<uint32_t>* destroyCounter,
+        void (*onDestroy)(void*) noexcept = nullptr, void* context = nullptr) noexcept
+        : destroyCounter_(destroyCounter), onDestroy_(onDestroy), context_(context)
     {
     }
 
@@ -60,6 +61,7 @@ public:
             if (destroyCounter_) {
                 destroyCounter_->fetch_add(1u, std::memory_order_acq_rel);
             }
+            if (onDestroy_) onDestroy_(context_);
             delete this;
         }
         return rem;
@@ -69,6 +71,8 @@ private:
     ~TrackedLeaseObject() noexcept = default;
     std::atomic<ULONG> refs_{1u};
     std::atomic<uint32_t>* destroyCounter_ = nullptr;
+    void (*onDestroy_)(void*) noexcept = nullptr;
+    void* context_ = nullptr;
 };
 
 inline HRESULT CreateBufferResource(

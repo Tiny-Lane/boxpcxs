@@ -200,7 +200,11 @@ public:
         const ID3D12CommandAllocator* allocator = nullptr) noexcept;
 
 private:
-    void DiscardAllHeldOnDeviceRemoved() noexcept;
+    friend struct HeldQueueHubTestAccess;
+    // A global discard passes no queue. Only the current drain owner may
+    // finish draining a targeted state before extracting it.
+    void DiscardHeldOnDeviceRemoved(ScarlettCommandQueue* queue = nullptr,
+        bool eraseWhenIdle = true, bool finishOwnedDrain = false) noexcept;
     void DrainQueueOwned(ScarlettCommandQueue* queue) noexcept;
 
     std::mutex mutex_;

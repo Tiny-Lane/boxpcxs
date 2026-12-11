@@ -146,6 +146,7 @@ $extraCflagsBySrc = @{
     '..\..\third_party\imgui\backends\imgui_impl_win32.cpp' = '/I..\..\third_party\imgui'
     '..\..\third_party\imgui\backends\imgui_impl_dx12.cpp' = '/I..\..\third_party\imgui'
     '..\test_binding_uma_coherency.cpp' = '/DBOXPCXS_TEST_FAULT_INJECTION=1'
+    '..\tests\submission\retirement_and_submission_plan.cpp' = '/DBOXPCXS_TEST_FAULT_INJECTION=1'
     '..\test_writable_alias_gpu.cpp' = '/DBOXPCXS_TEST_FAULT_INJECTION=1'
 }
 
@@ -362,13 +363,14 @@ foreach ($src in $dllDirectSources) {
     $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $src))
 }
 
-# Test variants of the shared srv_backing translation units. The production
+# Test variants of the instrumented runtime translation units. The production
 # objects above never define BOXPCXS_TEST_FAULT_INJECTION; the _test objects
 # define it and are substituted for the production objects only in the two
 # consumer tests listed below (see the test loop). Main DLL inputs unchanged.
 $testVariantObjs = @{}
 $testInjectionConsumerExes = @('d3d12_xs_binding_uma_coherency_test.exe', 'd3d12_xs_writable_alias_gpu_test.exe')
-foreach ($variantSrc in @('..\srv_backing\srv_backing_upload.cpp', '..\srv_backing\srv_backing_decode.cpp')) {
+foreach ($variantSrc in @('..\srv_backing\srv_backing_upload.cpp', '..\srv_backing\srv_backing_decode.cpp',
+        '..\core\uma\uma_buffer_refresh_state.cpp')) {
     $prodObj = Get-ObjPath -SrcRelPath $variantSrc
     $testVariantObjs[$prodObj] = Add-CompileEdge -SrcRelPath $variantSrc -ObjectPath (Get-ObjPath -SrcRelPath $variantSrc -ObjectSuffix '_test') -ExtraCflags '/DBOXPCXS_TEST_FAULT_INJECTION=1'
 }
@@ -387,8 +389,8 @@ foreach ($spec in $testSpecs) {
             $testObjs.Add((Add-CompileEdge -SrcRelPath $extraSrc))
         }
     }
-    # Consumer tests substitute the _test variant objects for the production
-    # srv_backing objects before concatenation; never append the variants
+    # Consumer tests substitute the _test variant objects for production
+    # objects before concatenation; never append the variants
     # alongside the production objects (duplicate symbols).
     $specDllInputs = $dllInputs
     if ($spec.ContainsKey('LinkDllInputs') -and $spec.LinkDllInputs -and $spec.Exe -in $testInjectionConsumerExes) {

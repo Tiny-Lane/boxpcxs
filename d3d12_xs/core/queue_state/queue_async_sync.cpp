@@ -307,15 +307,6 @@ struct HeldQueueWakeState {
         }
     }
 
-    void ClearAllBlockers() noexcept
-    {
-        std::unordered_map<const ScarlettCommandQueue*, HeldQueueBlocker> stale;
-        {
-            std::lock_guard lock(blockerMutex);
-            stale.swap(blockers);
-        }
-    }
-
     void SnapshotBlockers(std::vector<HeldQueueBlocker>& out) noexcept
     {
         out.clear();
@@ -699,7 +690,12 @@ bool HeldQueueHub::TryEnqueueIfQueueHeldOrDraining(
     if (it == queues_.end() || !it->second || (it->second->ops.empty() && !it->second->draining)) {
         if (requireHeld) return false;
         try {
-            if (it == queues_.end()) it = queues_.emplace(queue, std::make_unique<HeldQueueState>()).first;
+            if (it == queues_.end()) {
+                // Initialize the wake registry before publishing the first
+                // retained state so device-removal cleanup only looks it up.
+                static_cast<void>(GetHeldQueueWakeState());
+                it = queues_.emplace(queue, std::make_unique<HeldQueueState>()).first;
+            }
             if (!it->second->holdsQueueRef) {
                 ScarlettCommandQueue::AddRef(queue);
                 it->second->holdsQueueRef = true;
@@ -815,6 +811,7 @@ bool HeldQueueHub::TryEnqueueExecBatch(
         std::lock_guard lock(mutex_);
         auto it = queues_.find(queue);
         if (it == queues_.end()) {
+            static_cast<void>(GetHeldQueueWakeState());
             auto state = std::make_unique<HeldQueueState>();
             it = queues_.emplace(queue, std::move(state)).first;
             ScarlettCommandQueue::AddRef(queue);
@@ -1000,7 +997,7 @@ void HeldQueueHub::ReleaseReadyQueues(bool forceAll) noexcept
         return;
     }
     if (IsDeviceRemovedObserved()) {
-        DiscardAllHeldOnDeviceRemoved();
+        DiscardHeldOnDeviceRemoved();
         return;
     }
     if (forceAll) {
@@ -1062,33 +1059,7 @@ void HeldQueueHub::FlushQueue(
         return;
     }
     if (IsDeviceRemovedObserved()) {
-        std::deque<HeldQueueOp> dropped;
-        ScarlettCommandQueue* queueToRelease = nullptr;
-        ComPtr<ID3D12Fence> releasedBlockerFence;
-        {
-            std::lock_guard lock(mutex_);
-            auto it = queues_.find(queue);
-            if (it != queues_.end() && it->second) {
-                const size_t n = it->second->ops.size();
-                dropped.swap(it->second->ops);
-                it->second->drainDeadline = 0;
-                GetHeldQueueWakeState().ClearBlocker(queue, releasedBlockerFence);
-                if (n > 0u) {
-                    totalHeldOps_.fetch_sub(static_cast<uint64_t>(n), std::memory_order_acq_rel);
-                }
-                if (eraseAfter && !it->second->draining) {
-                    if (it->second->holdsQueueRef) {
-                        queueToRelease = it->first;
-                        it->second->holdsQueueRef = false;
-                    }
-                    queues_.erase(it);
-                }
-            }
-            cv_.notify_all();
-        }
-        if (queueToRelease) {
-            ScarlettCommandQueue::Release(queueToRelease);
-        }
+        DiscardHeldOnDeviceRemoved(queue, eraseAfter);
         return;
     }
     if (!deadline) deadline = GetTickCount64() + kMandatoryDrainMs;
@@ -1164,43 +1135,52 @@ void HeldQueueHub::FlushQueue(
     }
 }
 
-void HeldQueueHub::DiscardAllHeldOnDeviceRemoved() noexcept
+void HeldQueueHub::DiscardHeldOnDeviceRemoved(ScarlettCommandQueue* queue,
+    bool eraseWhenIdle, bool finishOwnedDrain) noexcept
 {
-    std::vector<HeldQueueOp> dropped;
-    std::vector<ScarlettCommandQueue*> queuesToRelease;
-    {
-        std::lock_guard lock(mutex_);
-        for (auto it = queues_.begin(); it != queues_.end();) {
-            auto& state = it->second;
-            if (state && !state->ops.empty()) {
-                const size_t n = state->ops.size();
-                while (!state->ops.empty()) {
-                    try {
-                        dropped.push_back(std::move(state->ops.front()));
-                    } catch (...) {
+    for (;;) {
+        decltype(queues_)::node_type idleState;
+        HeldQueueOp dropped;
+        ComPtr<ID3D12Fence> releasedBlockerFence;
+        bool droppedPacket = false;
+        {
+            std::lock_guard lock(mutex_);
+            for (auto it = queue ? queues_.find(queue) : queues_.begin(); it != queues_.end(); ++it) {
+                auto& state = it->second;
+                if (state) {
+                    state->drainDeadline = 0;
+                    if (finishOwnedDrain) {
+                        state->draining = false;
+                        state->inFlight = nullptr;
                     }
+                }
+                // Extract the entire idle state without allocating another
+                // container. An active drain still owns its in-flight packet.
+                const bool extractIdle = eraseWhenIdle && (!state || !state->draining);
+                const bool hasQueuedPacket = state && !state->ops.empty();
+                if (!extractIdle && !hasQueuedPacket && !queue) continue;
+                GetHeldQueueWakeState().ClearBlocker(it->first, releasedBlockerFence);
+                if (extractIdle) {
+                    if (hasQueuedPacket) {
+                        totalHeldOps_.fetch_sub(static_cast<uint64_t>(state->ops.size()), std::memory_order_acq_rel);
+                    }
+                    idleState = queues_.extract(it);
+                } else if (hasQueuedPacket) {
+                    dropped = std::move(state->ops.front());
                     state->ops.pop_front();
+                    totalHeldOps_.fetch_sub(1ull, std::memory_order_acq_rel);
+                    droppedPacket = true;
                 }
-                state->drainDeadline = 0;
-                if (n > 0u) {
-                    totalHeldOps_.fetch_sub(static_cast<uint64_t>(n), std::memory_order_acq_rel);
-                }
+                break;
             }
-            if (!state || (!state->draining && state->ops.empty())) {
-                if (state && state->holdsQueueRef) {
-                    state->holdsQueueRef = false;
-                    queuesToRelease.push_back(it->first);
-                }
-                it = queues_.erase(it);
-            } else {
-                ++it;
-            }
+            cv_.notify_all();
         }
-        cv_.notify_all();
-    }
-    GetHeldQueueWakeState().ClearAllBlockers();
-    for (ScarlettCommandQueue* q : queuesToRelease) {
-        ScarlettCommandQueue::Release(q);
+        // Native queue and packet destruction can call back into the hub.
+        // Release the queue reference before destroying its discarded packets.
+        if (idleState && idleState.mapped() && idleState.mapped()->holdsQueueRef) {
+            ScarlettCommandQueue::Release(idleState.key());
+        }
+        if (!idleState && !droppedPacket) break;
     }
 }
 
@@ -1210,33 +1190,7 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
     auto& wakeState = GetHeldQueueWakeState();
     for (;;) {
         if (IsDeviceRemovedObserved()) {
-            std::deque<HeldQueueOp> dropped;
-            ScarlettCommandQueue* queueToRelease = nullptr;
-            ComPtr<ID3D12Fence> releasedBlockerFence;
-            {
-                std::lock_guard lock(mutex_);
-                const auto it = queues_.find(queue);
-                if (it != queues_.end() && it->second) {
-                    const size_t n = it->second->ops.size();
-                    dropped.swap(it->second->ops);
-                    it->second->draining = false;
-                    it->second->drainDeadline = 0;
-                    it->second->inFlight = nullptr;
-                    wakeState.ClearBlocker(queue, releasedBlockerFence);
-                    if (n > 0u) {
-                        totalHeldOps_.fetch_sub(static_cast<uint64_t>(n), std::memory_order_acq_rel);
-                    }
-                    if (it->second->holdsQueueRef) {
-                        queueToRelease = it->first;
-                        it->second->holdsQueueRef = false;
-                    }
-                    queues_.erase(it);
-                }
-                cv_.notify_all();
-            }
-            if (queueToRelease) {
-                ScarlettCommandQueue::Release(queueToRelease);
-            }
+            DiscardHeldOnDeviceRemoved(queue, /*eraseWhenIdle=*/true, /*finishOwnedDrain=*/true);
             return;
         }
         HeldQueueOp op{};

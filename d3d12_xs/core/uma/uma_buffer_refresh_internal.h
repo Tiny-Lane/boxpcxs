@@ -922,7 +922,6 @@ struct ThreadLocalScratch {
     std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> gpuWrittenRanges;
     std::vector<pc_compat::ScarlettWriteWatchJournal::DirtyRange> nativeWwDirty;
     std::vector<std::pair<size_t, UINT64>> wwDirtyPages;
-    std::vector<DeferredBufferRef> submitBatchRefs;
 
     uint32_t NextFastResMapGen() noexcept;
     FastResAccumSlot* FindOrInsertFastResSlot(
@@ -1001,7 +1000,7 @@ bool InitializeBufferRecordLocked(
     bool requireGpuReadOnlyUpload,
     const UmaBufferBinding& binding) noexcept;
 
-void CollectSubmissionBatchForLists(
+HRESULT CollectSubmissionBatchForLists(
     ID3D12Device* device,
     std::span<const UmaSubmittedListKey> submittedLists,
     std::vector<DeferredBufferRef>* outRefs,

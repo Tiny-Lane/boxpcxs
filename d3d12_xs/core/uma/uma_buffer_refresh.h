@@ -423,11 +423,15 @@ struct SubmissionUmaPlan {
     }
 };
 
-void BuildSubmissionUmaPlan(
+// An allocation failure leaves no usable partial plan. Do not enqueue it.
+HRESULT BuildSubmissionUmaPlan(
     ID3D12Device* desktopDevice,
     std::span<const UmaSubmittedListKey> submittedLists,
     bool buildReadbackWaitRanges,
     SubmissionUmaPlan& outPlan) noexcept;
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+void FailUmaSubmissionCollectionAfterBucketsForTest(int buckets) noexcept;
+#endif
 void ExecuteSubmissionUmaPlan(
     ID3D12Device* desktopDevice,
     const SubmissionUmaPlan& plan,

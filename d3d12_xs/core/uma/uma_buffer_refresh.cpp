@@ -5020,7 +5020,7 @@ PfnUmaQueryMappedIdentityRange ResolveUmaQueryMappedIdentityRange() noexcept
 
 } // namespace
 
-void BuildSubmissionUmaPlan(
+HRESULT BuildSubmissionUmaPlan(
     ID3D12Device* desktopDevice,
     std::span<const UmaSubmittedListKey> submittedLists,
     bool buildReadbackWaitRanges,
@@ -5028,25 +5028,25 @@ void BuildSubmissionUmaPlan(
 {
     outPlan.Clear();
     if (submittedLists.empty()) {
-        return;
+        return S_OK;
     }
     const bool profEnabled = IsUmaPhaseProfileEnabled();
     const UINT64 colStart = profEnabled ? UmaQpcNow() : 0ull;
     const bool collectUma = (desktopDevice != nullptr) && UmaBufferRefreshEnabled();
-    ThreadLocalScratch* const tlsPtr = collectUma ? TryGetTlsScratch() : nullptr;
-    std::vector<DeferredBufferRef>* const rawRefs = tlsPtr ? &tlsPtr->submitBatchRefs : nullptr;
+    static thread_local std::vector<DeferredBufferRef> refs;
     // Single bucket-lock pass collects BOTH deferred UMA buffer refs and GPU buffer writes.
-    CollectSubmissionBatchForLists(desktopDevice, submittedLists, rawRefs, &outPlan.gpuWrites);
+    const HRESULT collectionHr = CollectSubmissionBatchForLists(
+        desktopDevice, submittedLists, collectUma ? &refs : nullptr, &outPlan.gpuWrites);
+    if (FAILED(collectionHr)) return collectionHr;
     MergeGpuWriteRangesInPlace(outPlan.gpuWrites);
 
-    if (!rawRefs || rawRefs->empty()) {
+    if (!collectUma || refs.empty()) {
         if (profEnabled) {
             g_stats.profSyncCollectTicks.fetch_add(UmaQpcNow() - colStart, std::memory_order_relaxed);
         }
-        return;
+        return S_OK;
     }
 
-    auto& refs = *rawRefs;
     // Sort and coalesce duplicate/overlapping buffer ranges ONCE across the entire batch.
     if (refs.size() > 1u) {
         std::sort(
@@ -5125,7 +5125,9 @@ void BuildSubmissionUmaPlan(
                 std::move(ref.binding)});
         }
     } catch (...) {
-        outPlan.entries.clear();
+        refs.clear();
+        outPlan.Clear();
+        return E_OUTOFMEMORY;
     }
     refs.clear();
 
@@ -5197,7 +5199,8 @@ void BuildSubmissionUmaPlan(
                 }
             }
         } catch (...) {
-            outRanges.clear();
+            outPlan.Clear();
+            return E_OUTOFMEMORY;
         }
         if (outRanges.size() > 1u) {
             std::sort(outRanges.begin(), outRanges.end(),
@@ -5223,6 +5226,7 @@ void BuildSubmissionUmaPlan(
     if (profEnabled) {
         g_stats.profSyncCollectTicks.fetch_add(UmaQpcNow() - colStart, std::memory_order_relaxed);
     }
+    return S_OK;
 }
 
 void ExecuteSubmissionUmaPlan(

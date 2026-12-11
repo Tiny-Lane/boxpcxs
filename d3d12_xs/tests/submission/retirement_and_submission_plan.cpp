@@ -6,6 +6,47 @@
 
 #include <source_location>
 
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+namespace pc_compat::d3d12_internal::queue_sync_detail {
+
+struct HeldQueueHubTestAccess {
+    static void AddState(HeldQueueHub& hub, ScarlettCommandQueue* queue, HeldQueueOp&& queued,
+                         const HeldQueueOp* inFlight = nullptr)
+    {
+        // The local fixture has no scheduler thread. Populate exactly the
+        // state held behind the hub mutex during a device-removal race.
+        auto state = std::make_unique<HeldQueueState>();
+        state->ops.push_back(std::move(queued));
+        state->draining = inFlight != nullptr;
+        state->inFlight = inFlight;
+        hub.queues_.emplace(queue, std::move(state));
+        ScarlettCommandQueue::AddRef(queue);
+        hub.queues_.at(queue)->holdsQueueRef = true;
+        hub.totalHeldOps_.fetch_add(1ull, std::memory_order_relaxed);
+        if (inFlight) hub.activeDrainingCount_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+
+    static void Discard(HeldQueueHub& hub) noexcept { hub.DiscardHeldOnDeviceRemoved(); }
+
+    static bool RetainsOnlyDrain(const HeldQueueHub& hub, ScarlettCommandQueue* queue,
+                                 const HeldQueueOp& inFlight) noexcept
+    {
+        const auto it = hub.queues_.find(queue);
+        return hub.queues_.size() == 1u && it != hub.queues_.end() && it->second &&
+            it->second->draining && it->second->inFlight == &inFlight && it->second->ops.empty() &&
+            hub.totalHeldOps_.load(std::memory_order_relaxed) == 0ull;
+    }
+
+    static void FinishDrain(HeldQueueHub& hub, ScarlettCommandQueue* queue) noexcept
+    {
+        hub.activeDrainingCount_.fetch_sub(1ull, std::memory_order_relaxed);
+        hub.DiscardHeldOnDeviceRemoved(queue, /*eraseWhenIdle=*/true, /*finishOwnedDrain=*/true);
+    }
+};
+
+} // namespace pc_compat::d3d12_internal::queue_sync_detail
+#endif
+
 // Behavioral coverage: native backing & slot/arena submission retirement,
 // deferred UMA prologue across lists and queues, device teardown COM cache
 // cleanup, command-list/allocator retention release on Reset, unified
@@ -1665,6 +1706,192 @@ int RunExternalRecordingLifetime()
     return kTestRcPass;
 }
 
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+int RunHeldQueueDeviceRemovalRetirement()
+{
+    using namespace pc_compat::d3d12_internal;
+    using namespace queue_sync_detail;
+    using Microsoft::WRL::ComPtr;
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    DirectQueueFixture fx;
+    ComPtr<ID3D12CommandQueue> secondNative;
+    const D3D12_COMMAND_QUEUE_DESC desc{type};
+    if (!fx.Init() || FAILED(fx.device->CreateCommandQueue(&desc, IID_PPV_ARGS(&secondNative)))) {
+        return ReturnTestBlocked("Held queue retirement fixture unavailable");
+    }
+    const auto makeQueue = [](ID3D12CommandQueue* native) {
+        return std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)>(
+            new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, type, ComPtr<ID3D12CommandQueue>(native), {}},
+            &ScarlettCommandQueue::Release);
+    };
+    auto idle = makeQueue(fx.queue.Get());
+    auto active = makeQueue(secondNative.Get());
+    HeldQueueHub hub;
+    struct ReleaseObservation {
+        HeldQueueHub& hub;
+        ScarlettCommandQueue* queue;
+        std::atomic<uint32_t> destroyed{0u};
+        bool retainedOnRelease = false;
+        ULONG queueRefsOnRelease = 0u;
+    } idleRelease{hub, idle.get()}, activeTailRelease{hub, active.get()}, inFlightRelease{hub, active.get()};
+    const auto makePacket = [&](HeldQueueOp& packet, ReleaseObservation& observed) {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> native;
+        if (FAILED(fx.device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator))) ||
+            FAILED(fx.device->CreateCommandList(0u, type, allocator.Get(), nullptr, IID_PPV_ARGS(&native)))) return false;
+        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+            new ScarlettCommandList(std::move(native), allocator.Get(), false, nullptr), &ScarlettCommandList::Release);
+        if (!list->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return false;
+        ComPtr<IUnknown> lease;
+        lease.Attach(new pc_compat::tests::submission::detail::TrackedLeaseObject(&observed.destroyed,
+            +[](void* raw) noexcept {
+                auto& observation = *static_cast<ReleaseObservation*>(raw);
+                // The release can reenter the scheduler and must observe the
+                // detached idle state and the still-owned active drain.
+                observation.retainedOnRelease = observation.hub.HasRetainedWorkFor(observation.queue);
+                observation.queueRefsOnRelease = observation.queue->refs.load(std::memory_order_relaxed);
+            }, &observed));
+        if (!list->computeRecording.RetainExternalObject(lease.Get()) || FAILED(ScarlettCommandList::Close(list.get()))) {
+            return false;
+        }
+        void* const lists[]{list.get()};
+        if (FAILED(packet.CaptureLists(1u, lists))) return false;
+        packet.CaptureHeldAllocators();
+        packet.RetainHeldResetReferences();
+        return true;
+    };
+    HeldQueueOp idleTail, activeTail, inFlight;
+    if (!makePacket(idleTail, idleRelease) || !makePacket(activeTail, activeTailRelease) ||
+        !makePacket(inFlight, inFlightRelease)) {
+        return ReturnTestBlocked("Held queue retirement recording fixture unavailable");
+    }
+    HeldQueueHubTestAccess::AddState(hub, idle.get(), std::move(idleTail));
+    HeldQueueHubTestAccess::AddState(hub, active.get(), std::move(activeTail), &inFlight);
+    HeldQueueHubTestAccess::Discard(hub);
+    const bool keptDrain = HeldQueueHubTestAccess::RetainsOnlyDrain(hub, active.get(), inFlight) &&
+        inFlightRelease.destroyed.load(std::memory_order_acquire) == 0u &&
+        idleRelease.destroyed.load(std::memory_order_acquire) == 1u && !idleRelease.retainedOnRelease &&
+        idleRelease.queueRefsOnRelease == 1u &&
+        activeTailRelease.destroyed.load(std::memory_order_acquire) == 1u && activeTailRelease.retainedOnRelease &&
+        activeTailRelease.queueRefsOnRelease == 2u;
+    HeldQueueHubTestAccess::FinishDrain(hub, active.get());
+    inFlight.ReleaseReferences();
+    if (!keptDrain || hub.HasAnyHeld() || inFlightRelease.destroyed.load(std::memory_order_acquire) != 1u ||
+        inFlightRelease.retainedOnRelease || inFlightRelease.queueRefsOnRelease != 1u) {
+        std::puts("FAIL: Device removal dropped the active drain or released queued packets out of order");
+        return kTestRcFail;
+    }
+    std::puts("PASS: Device removal discards queued packets outside the lock and preserves the active drain");
+    return kTestRcPass;
+}
+
+int RunDeferredUmaCollectionFailure()
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    constexpr UINT64 rangeBytes = 65536ull;
+    constexpr std::array<UINT32, 2u> expected{0x31A58E02u, 0x9247BC63u};
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    DirectQueueFixture fx;
+    ScopedVirtualMem title;
+    std::array<ComPtr<ID3D12Resource>, expected.size()> sources;
+    ComPtr<ID3D12Resource> readback;
+    if (!fx.Init() || !title.Allocate(rangeBytes * expected.size(), MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH) ||
+        !fx.CreateBuffer(sizeof(expected), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback)) {
+        return ReturnTestBlocked("Deferred UMA collection fixture unavailable");
+    }
+    ScopedUmaResourceHygiene hygiene{ {readback.Get()} };
+    using ListPtr = std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)>;
+    std::array<ListPtr, expected.size()> lists{{{nullptr, &ScarlettCommandList::Release},
+                                                {nullptr, &ScarlettCommandList::Release}}};
+    std::array<void*, expected.size()> submitted{};
+    std::array<UmaSubmittedListKey, expected.size()> keys{};
+    for (size_t i = 0u; i < lists.size(); ++i) {
+        if (!fx.CreateBuffer(rangeBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, sources[i])) {
+            return ReturnTestBlocked("Deferred UMA source buffer unavailable");
+        }
+        hygiene.TrackResource(sources[i].Get());
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> native;
+        if (FAILED(fx.device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator))) ||
+            FAILED(fx.device->CreateCommandList(0u, type, allocator.Get(), nullptr, IID_PPV_ARGS(&native)))) {
+            return ReturnTestBlocked("Deferred UMA command-list fixture unavailable");
+        }
+        auto& list = lists[i];
+        list.reset(new ScarlettCommandList(std::move(native), allocator.Get(), false, nullptr));
+        if (!list->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return kTestRcFail;
+        auto* const titleBytes = static_cast<std::byte*>(title.ptr) + i * rangeBytes;
+        std::memcpy(titleBytes, &expected[i], sizeof(expected[i]));
+        UmaBufferRefreshContext ctx{};
+        ctx.device = fx.device.Get();
+        ctx.listKey = list.get();
+        ctx.listIdentity = list->bindingIdentity;
+        ctx.listGeneration = list->recordingGeneration;
+        ctx.listRecordingGeneration = list->recordingGeneration;
+        ctx.deferSyncToSubmit = true;
+        ctx.deferGpuCopyToPrologue = true;
+        if (RefreshUmaBufferRange(ctx, sources[i].Get(), reinterpret_cast<UINT64>(titleBytes),
+                rangeBytes, 0ull, sizeof(UINT32)).status != UmaBufferRefreshStatus::UpToDate) {
+            return kTestRcFail;
+        }
+        const UINT64 offset = i * sizeof(UINT32);
+        RecordListDeferredGpuWriteRange(ctx.device, ctx.listKey, ctx.listIdentity,
+            ctx.listRecordingGeneration, readback.Get(), offset, offset + sizeof(UINT32));
+        list->desktop->CopyBufferRegion(readback.Get(), offset, sources[i].Get(), 0ull, sizeof(UINT32));
+        cmdlist_core_detail::MarkListDirty(list.get(), cmdlist_core_detail::kDirtyNativeSegmentWork);
+        if (FAILED(ScarlettCommandList::Close(list.get()))) return kTestRcFail;
+        submitted[i] = list.get();
+        keys[i] = {list.get(), list->bindingIdentity, list->recordingGeneration};
+    }
+
+    auto makeQueue = [&] {
+        return std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)>(
+            new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, type, fx.queue, {}},
+            &ScarlettCommandQueue::Release);
+    };
+    auto queue = makeQueue();
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    SubmissionUmaPlan partial;
+    FailUmaSubmissionCollectionAfterBucketsForTest(1);
+    const HRESULT partialHr = BuildSubmissionUmaPlan(fx.device.Get(), keys, true, partial);
+    FailUmaSubmissionCollectionAfterBucketsForTest(1);
+    // This is the synchronous production entry also used by the ordered lane.
+    queue_sync_detail::ExecuteCommandListsImmediate(queue.get(), static_cast<UINT>(submitted.size()),
+        submitted.data(), 0ull, 0u);
+    FailUmaSubmissionCollectionAfterBucketsForTest(-1);
+    if (partialHr != E_OUTOFMEMORY || !partial.Empty() || !partial.readbackWaitRanges.empty() ||
+        queue->dependencyFailure.load(std::memory_order_acquire) != E_OUTOFMEMORY ||
+        queue->submission.LastSignaledValueSnapshot() != 0ull ||
+        tracker.IsRangeWritten(readback.Get(), 0ull, sizeof(expected))) {
+        std::puts("FAIL: Incomplete UMA collection did not reject the whole batch");
+        return kTestRcFail;
+    }
+
+    // Reuse both closed recordings on a live queue. Their registry entries
+    // must still drive the real GPU upload, copy and write ownership.
+    queue.reset();
+    queue = makeQueue();
+    queue_sync_detail::ExecuteCommandListsImmediate(queue.get(), static_cast<UINT>(submitted.size()),
+        submitted.data(), 0ull, 0u);
+    if (queue->submission.LastSignaledValueSnapshot() == 0ull ||
+        FAILED(queue->dependencyFailure.load(std::memory_order_acquire)) ||
+        FAILED(queue->submission.Drain()) ||
+        !tracker.IsRangeWritten(readback.Get(), 0ull, sizeof(UINT32)) ||
+        !tracker.IsRangeWritten(readback.Get(), sizeof(UINT32), sizeof(UINT32))) {
+        std::puts("FAIL: Rejected UMA collection consumed a replayable recording");
+        return kTestRcFail;
+    }
+    void* mapped = nullptr;
+    const D3D12_RANGE bytes{0u, sizeof(expected)}, noWrite{};
+    if (FAILED(readback->Map(0u, &bytes, &mapped)) || !mapped) return kTestRcFail;
+    const bool exact = std::memcmp(mapped, expected.data(), sizeof(expected)) == 0;
+    readback->Unmap(0u, &noWrite);
+    if (!exact) return kTestRcFail;
+    std::puts("PASS: Partial UMA collection enqueues no native work and both closed recordings replay with exact bytes");
+    return kTestRcPass;
+}
+#endif
+
 // Historical ID: Phase B + Step 2D entry cleanup (P0-R1 unified UMA plan, P0-R2 GPU write journal, P0-R3 binding cache, P0-R5 two-sided alias fast-skip).
 int RunSubmissionPlanAndAliasFastSkip()
 {
@@ -2763,6 +2990,16 @@ void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner
         "submission-plan-journal-and-alias-fastskip", "submission", "uma,journal,alias", kDepGpu, true, true, false,
         "Unified submission UMA plan, GPU write journal, list binding cache, and two-sided alias fast-skip",
         []() { return RunSubmissionPlanAndAliasFastSkip(); }));
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+    cases.push_back(MakeCaseSpec(
+        "held-queue-device-removal-retirement", "submission", "queue,retirement", kDepGpu, true, true, false,
+        "Device removal releases idle and queued packets while preserving the active drain",
+        []() { return RunHeldQueueDeviceRemovalRetirement(); }));
+    cases.push_back(MakeCaseSpec(
+        "deferred-uma-collection-failure", "submission", "uma,replay", kDepGpu, true, true, false,
+        "Deferred UMA collection rejects partial plans and preserves closed replayable recordings",
+        []() { return RunDeferredUmaCollectionFailure(); }));
+#endif
     cases.push_back(MakeCaseSpec(
         "submission-touched-heap-and-cadence-policy", "submission", "descriptors,cadence", kDepGpu, true, true, false,
         "Submission touched-heap filter, undeclared native/prefix fallback, and monotonic-clock cadence policy",

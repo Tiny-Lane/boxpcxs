@@ -3624,12 +3624,13 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         } planClearGuard{tlUmaPlan};
                         const bool needReadbackRanges = !slotMemory && writebackTimeline.HasPendingReadbacks();
                         const UINT64 planBuildStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                        BuildSubmissionUmaPlan(
+                        result = BuildSubmissionUmaPlan(
                             queueDesktopDevice, submittedUmaLists, needReadbackRanges, tlUmaPlan);
                         const UINT64 planBuildEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
                         if (phaseProfileEnabled && planBuildEnd >= planBuildStart) {
                             umaSyncTicks += (planBuildEnd - planBuildStart);
                         }
+                        if (FAILED(result)) return;
                         bool waitedForReadbacks = false;
                         // For non-slotMemory submissions, wait for any in-flight GPU->CPU readback
                         // publication (same-queue or cross-queue) whose physical/VA ranges overlap
