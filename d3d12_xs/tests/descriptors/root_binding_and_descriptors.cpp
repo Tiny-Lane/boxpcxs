@@ -3,6 +3,8 @@
 #include "../../memory/resource_alias_manager.h"
 #include "../../srv_backing/srv_backing_formats.h"
 
+#include <cstddef>
+
 // Behavioral coverage: shared graphics descriptor-table scan reuse, half-view
 // and cross-thread CBV active sharing, root pool concurrent retirement,
 // scatter-mapped root SRV/UAV views and refresh, overlapping/multi-writer root
@@ -622,7 +624,53 @@ int RunRootPoolConcurrentRetirement()
     const bool ok = successes.load() >= 48u && invalid.load() == 0;
     std::printf("%s: ROOT-RETIRE concurrent lookup successes=%u invalid=%u\n",
                 ok ? "PASS" : "FAIL", successes.load(), invalid.load());
-    return ok ? 0 : 1;
+    if (!ok) return 1;
+
+    // The held prefix spans all three regular candidate batches needed to
+    // age a fresh entry. A bounded walk reaches the cold suffix on a later batch.
+    constexpr size_t heldCount = 3u * 64u;
+    constexpr SIZE_T stride = static_cast<SIZE_T>(tile * 2u);
+    auto* const reservation = static_cast<std::byte*>(VirtualAlloc(
+        nullptr, (heldCount + 1u) * stride, MEM_RESERVE, PAGE_NOACCESS));
+    if (!reservation) return 1;
+    struct ReservationGuard {
+        void* base;
+        ~ReservationGuard() { VirtualFree(base, 0, MEM_RELEASE); }
+    } reservationGuard{reservation};
+    UmaRootBufferPool runtimePool(tile);
+    std::array<ComPtr<ID3D12Resource>, heldCount> held{};
+    for (size_t i = 0u; i <= heldCount; ++i) {
+        void* const part = reservation + i * stride;
+        if (VirtualAlloc(part, static_cast<SIZE_T>(tile), MEM_COMMIT, PAGE_READONLY) != part) return 1;
+        ResolvedRootGpuVa out{};
+        if (!runtimePool.ResolveWithBounds(nullptr, 0ull, device.Get(), reinterpret_cast<UINT64>(part),
+                D3D12_ROOT_PARAMETER_TYPE_SRV, tile, out) || !out.resource) {
+            std::puts("FAIL: ROOT-RETIRE runtime pool entry initialization");
+            return 1;
+        }
+        if (i < heldCount) held[i] = std::move(out.resource);
+    }
+    if (runtimePool.GetStats().activeBuffers != heldCount + 1u ||
+        runtimePool.TrimColdEntries(2000ull) != 0ull ||
+        runtimePool.TrimColdEntries(4000ull) != 0ull ||
+        runtimePool.TrimColdEntries(6000ull) != 0ull) {
+        std::puts("FAIL: ROOT-RETIRE regular trim reached past the bounded prefix");
+        return 1;
+    }
+    for (size_t i = 0u; i <= heldCount && runtimePool.GetStats().activeBuffers == heldCount + 1u; ++i) {
+        runtimePool.TrimColdEntries(8000ull + i * 2000ull);
+    }
+    if (runtimePool.GetStats().activeBuffers != heldCount) {
+        std::puts("FAIL: ROOT-RETIRE resumed trim did not find the cold suffix");
+        return 1;
+    }
+    held.back().Reset();
+    if (runtimePool.TrimColdEntries(0ull, /*allocationFailed=*/true) == 0ull ||
+        runtimePool.GetStats().activeBuffers != heldCount - 1u) {
+        std::puts("FAIL: ROOT-RETIRE emergency trim did not search the held prefix to its end");
+        return 1;
+    }
+    return 0;
 }
 
 // Historical ID: Phase 11A (scatter-mapped 64 KiB views >6 MiB, +5 MiB refresh, RO split, SRV/UAV split, SEC_RESERVE clamp).
@@ -2297,13 +2345,22 @@ int RunRootPoolMemMappedSplitAndEviction()
             VirtualFree(n7eFreed, 0, MEM_RELEASE);
             n7ePoolGuard.d = nullptr;
 
+            UINT64 trimTimeMs = 6000ull;
+            const auto ageSweepUntil = [&](UINT64 expectedCount) {
+                // The time budget can defer an entry even in a small pool under load.
+                for (UINT i = 0u; i < 5u && rtPool.GetStats().activeBuffers > expectedCount; ++i) {
+                    rtPool.TrimColdEntries(trimTimeMs);
+                    trimTimeMs += 2000ull;
+                }
+                return rtPool.GetStats().activeBuffers == expectedCount;
+            };
             if (rtPool.TrimColdEntries(2000ull) != 0ull || rtPool.TrimColdEntries(4000ull) != 0ull ||
-                rtPool.TrimColdEntries(6000ull) == 0ull || rtPool.GetStats().activeBuffers != 4ull) {
+                !ageSweepUntil(4ull)) {
                 std::puts("FAIL: PHASE30 Part N7e age sweep did not release only the deallocated root binding");
                 return 1;
             }
             heldSrv = {};
-            if (rtPool.TrimColdEntries(8000ull) == 0ull || rtPool.GetStats().activeBuffers != 3ull) {
+            if (!ageSweepUntil(3ull)) {
                 std::puts("FAIL: PHASE30 Part N7e age sweep did not release the cold GPU-idle SRV");
                 return 1;
             }

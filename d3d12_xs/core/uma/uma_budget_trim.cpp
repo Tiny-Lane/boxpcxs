@@ -125,9 +125,6 @@ struct UmaMaintenancePassCounters {
     std::atomic<UINT64> keptTrimReleasedBytes{0ull};
     std::atomic<UINT64> retiredDrainPasses{0ull};
     std::atomic<UINT64> retiredDrainedBytes{0ull};
-    std::atomic<UINT64> globalVsOwnerFreeMismatches{0ull};
-    std::atomic<UINT64> lastGlobalFreeHeapBytes{0ull};
-    std::atomic<UINT64> lastOwnerStreamedFreeBytes{0ull};
 };
 
 UmaMaintenancePassCounters& GlobalUmaMaintPassCounters() noexcept
@@ -148,29 +145,6 @@ UmaMaterialTelemetry& GlobalUmaMaterialTelemetry() noexcept
 {
     static UmaMaterialTelemetry stats{};
     return stats;
-}
-
-UmaMaintenancePassTelemetry SnapshotUmaMaintenancePassTelemetry(bool resetCounters) noexcept
-{
-    auto& c = GlobalUmaMaintPassCounters();
-    const auto readOrSwap = [resetCounters](std::atomic<UINT64>& v) noexcept -> UINT64 {
-        return resetCounters ? v.exchange(0ull, std::memory_order_relaxed)
-                             : v.load(std::memory_order_relaxed);
-    };
-    UmaMaintenancePassTelemetry out{};
-    out.passesRun = readOrSwap(c.passesRun);
-    out.passWallUs = MaintQpcTicksToUs(readOrSwap(c.passWallQpcTicks));
-    out.passMaxWallUs = MaintQpcTicksToUs(readOrSwap(c.passMaxWallQpcTicks));
-    out.idleStagingTrimPasses = readOrSwap(c.idleStagingTrimPasses);
-    out.idleStagingReleasedBytes = readOrSwap(c.idleStagingReleasedBytes);
-    out.keptTrimPasses = readOrSwap(c.keptTrimPasses);
-    out.keptTrimReleasedBytes = readOrSwap(c.keptTrimReleasedBytes);
-    out.retiredDrainPasses = readOrSwap(c.retiredDrainPasses);
-    out.retiredDrainedBytes = readOrSwap(c.retiredDrainedBytes);
-    out.globalVsOwnerFreeMismatches = readOrSwap(c.globalVsOwnerFreeMismatches);
-    out.lastGlobalFreeHeapBytes = c.lastGlobalFreeHeapBytes.load(std::memory_order_relaxed);
-    out.lastOwnerStreamedFreeBytes = c.lastOwnerStreamedFreeBytes.load(std::memory_order_relaxed);
-    return out;
 }
 
 UINT64 QueryXMemMappingGeneration() noexcept
@@ -354,20 +328,8 @@ void MaybeRunPresentSmoothVramMaintenance(
             }
         }
 
-        // Phase P3 (PreKeptTrim): strictly pre-TrimKeptTexturesToBudget observation.
-        // No kept cap exists: the executor runs with an unlimited cap and
-        // only detaches dead/unmapped VA bindings.
-        const UINT64 freeHeapBytes =
-            pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytesFor(
-                nullptr, budget);
-        a06Maint.lastGlobalFreeHeapBytes.store(freeHeapBytes, std::memory_order_relaxed);
-        {
-            const UINT64 ownerFreeBytes = budget->PeekStreamedHeapFreeBytes();
-            a06Maint.lastOwnerStreamedFreeBytes.store(ownerFreeBytes, std::memory_order_relaxed);
-            if (freeHeapBytes != ownerFreeBytes) {
-                a06Maint.globalVsOwnerFreeMismatches.fetch_add(1ull, std::memory_order_relaxed);
-            }
-        }
+        // The unlimited kept trim only detaches dead or unmapped VA bindings.
+        // Account reconciliation runs when telemetry is sampled.
         const UINT64 trimmedKept = srvBacking->TrimKeptTexturesToBudget(
             UINT64_MAX, effectiveFrame);
         if (trimmedKept > 0ull) {
@@ -711,25 +673,35 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         }
     }
     {
-        const auto mp = uma_internal::SnapshotUmaMaintenancePassTelemetry(/*resetCounters=*/false);
+        const auto& mp = uma_internal::GlobalUmaMaintPassCounters();
+        const auto read = [](const std::atomic<UINT64>& value) noexcept -> unsigned long long {
+            return value.load(std::memory_order_relaxed);
+        };
+        const auto account = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount();
+        const UINT64 poolFreeBytes = account
+            ? pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapFreeBytesFor(nullptr, account)
+            : 0ull;
+        const UINT64 accountedFreeBytes = account ? account->PeekStreamedHeapFreeBytes() : 0ull;
+        // The two snapshots can straddle a concurrent allocation or release.
+        // Report the sample, without accumulating it as an accounting error.
         char maintBuf[768]{};
         const int mn = std::snprintf(
             maintBuf, sizeof(maintBuf),
             "[pc_compat][a06_maint_pass] passes=%llu wallUs=%llu maxUs=%llu "
             "idleStagingTrim=%llu/%.1fMB keptTrim=%llu/%.1fMB retDrain=%llu/%.1fMB "
-            "freeScopeMismatch=%llu(globMB=%.1f ownMB=%.1f)\n",
-            static_cast<unsigned long long>(mp.passesRun),
-            static_cast<unsigned long long>(mp.passWallUs),
-            static_cast<unsigned long long>(mp.passMaxWallUs),
-            static_cast<unsigned long long>(mp.idleStagingTrimPasses),
-            static_cast<double>(mp.idleStagingReleasedBytes) * kInvMiB,
-            static_cast<unsigned long long>(mp.keptTrimPasses),
-            static_cast<double>(mp.keptTrimReleasedBytes) * kInvMiB,
-            static_cast<unsigned long long>(mp.retiredDrainPasses),
-            static_cast<double>(mp.retiredDrainedBytes) * kInvMiB,
-            static_cast<unsigned long long>(mp.globalVsOwnerFreeMismatches),
-            static_cast<double>(mp.lastGlobalFreeHeapBytes) * kInvMiB,
-            static_cast<double>(mp.lastOwnerStreamedFreeBytes) * kInvMiB);
+            "primaryHeapFree(sampleMismatch=%u poolMB=%.1f accountMB=%.1f)\n",
+            read(mp.passesRun),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.passWallQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.passMaxWallQpcTicks))),
+            read(mp.idleStagingTrimPasses),
+            static_cast<double>(read(mp.idleStagingReleasedBytes)) * kInvMiB,
+            read(mp.keptTrimPasses),
+            static_cast<double>(read(mp.keptTrimReleasedBytes)) * kInvMiB,
+            read(mp.retiredDrainPasses),
+            static_cast<double>(read(mp.retiredDrainedBytes)) * kInvMiB,
+            static_cast<unsigned>(poolFreeBytes != accountedFreeBytes),
+            static_cast<double>(poolFreeBytes) * kInvMiB,
+            static_cast<double>(accountedFreeBytes) * kInvMiB);
         if (mn > 0) {
             try {
                 const size_t mlen = (std::min)(static_cast<size_t>(mn), sizeof(maintBuf) - 1u);

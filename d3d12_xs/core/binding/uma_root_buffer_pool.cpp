@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -732,7 +733,9 @@ UINT64 UmaRootBufferPool::TrimColdEntries(UINT64 nowMs, bool allocationFailed) n
     if (hasExplicitCapacity_) return 0ull;
     constexpr UINT64 kScanIntervalMs = 2000ull;
     constexpr UINT64 kMinIdleEpochs = 3ull;
+    constexpr size_t kMaxRegularCandidates = 64u;
     constexpr size_t kMaxRegularEvictions = 16u;
+    using Clock = std::chrono::steady_clock;
     if (!allocationFailed) {
         UINT64 lastTrimMs = lastColdTrimMs_.load(std::memory_order_relaxed);
         if (nowMs < lastTrimMs + kScanIntervalMs ||
@@ -744,39 +747,49 @@ UINT64 UmaRootBufferPool::TrimColdEntries(UINT64 nowMs, bool allocationFailed) n
     const UINT64 epoch = allocationFailed ? useSeq_.load(std::memory_order_relaxed)
         : useSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
     const UINT64 beforeTrim = totalBytes_;
+    const auto deadline = allocationFailed ? Clock::time_point::max() : Clock::now() + std::chrono::milliseconds(1);
+    // Resume by address because intervening recording may erase or split the next entry.
+    auto it = nextColdTrimVa_ != 0ull && !allocationFailed ? entries_.lower_bound(nextColdTrimVa_)
+                                                        : entries_.begin();
+    if (it == entries_.end()) it = entries_.begin();
+    size_t visited = 0u;
     size_t evicted = 0u;
-    for (auto it = entries_.begin(); it != entries_.end();) {
-        const auto& entry = it->second;
+    while (it != entries_.end()) {
+        // Always visit one entry so a delayed thread still makes progress.
+        if (!allocationFailed && visited != 0u &&
+            (visited == kMaxRegularCandidates || Clock::now() >= deadline)) {
+            break;
+        }
+        ++visited;
+        const auto candidate = it++;
+        const auto& entry = candidate->second;
         const UINT64 usedAt = entry->lastUsedSeq.load(std::memory_order_relaxed);
         if ((!allocationFailed && (usedAt > epoch || epoch - usedAt < kMinIdleEpochs)) ||
-            entry.use_count() != 1 ||
-            (entry->resource && !pc_compat::pool_core::IsComExclusivelyOwned(entry->resource.Get()))) {
-            ++it;
+            entry.use_count() != 1) {
             continue;
         }
         const UINT64 gpuMinOff = entry->gpuWrittenMinOffset.load(std::memory_order_acquire);
         if (gpuMinOff != UINT64_MAX && !uma_root_detail::IsGpuWrittenBackingFreed(
                 entry->isDemandReserve, entry->cpuBase, entry->sizeBytes, gpuMinOff)) {
-            ++it;
             continue;
         }
-        // Block new TLS readers before detaching this binding. A reader that
-        // acquired it during the first ownership check may still publish GPU work.
+        // Block new TLS readers before the final ownership check. Readers that
+        // acquired the entry during probing may still publish GPU work.
         entry->evicted.store(true, std::memory_order_release);
         if (entry.use_count() != 1 ||
             entry->gpuWrittenMinOffset.load(std::memory_order_acquire) != gpuMinOff ||
             entry->lastUsedSeq.load(std::memory_order_relaxed) != usedAt ||
             (entry->resource && !pc_compat::pool_core::IsComExclusivelyOwned(entry->resource.Get()))) {
             entry->evicted.store(false, std::memory_order_release);
-            ++it;
             continue;
         }
-        auto victim = std::move(it->second);
-        it = entries_.erase(it);
+        auto victim = std::move(candidate->second);
+        entries_.erase(candidate);
         RetireEntryLocked(std::move(victim));
         ++evicted;
         if (!allocationFailed && evicted == kMaxRegularEvictions) break;
     }
+    if (!allocationFailed) nextColdTrimVa_ = (it == entries_.end()) ? 0ull : it->first;
     evictions_ += evicted;
     if (runtimePoolRegistered_ && evicted != 0u) {
         g_umaRootDiag.evictions.fetch_add(evicted, std::memory_order_relaxed);
@@ -2583,6 +2596,7 @@ void UmaRootBufferPool::Clear() noexcept
             }
         }
         entries_.clear();
+        nextColdTrimVa_ = 0ull;
         aliasRanges_.clear();
         retiredEntries_.clear();
         retiredBytes_ = 0ull;
@@ -3457,6 +3471,7 @@ void UmaRootBufferPool::RetireAllEntriesLocked() noexcept
         RetireEntryLocked(std::move(kv.second));
     }
     entries_.clear();
+    nextColdTrimVa_ = 0ull;
     totalBytes_ = 0ull;
 }
 

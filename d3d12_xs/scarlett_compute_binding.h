@@ -307,6 +307,7 @@ private:
     std::atomic<UINT64> epoch_{1ull};
     std::atomic<UINT64> useSeq_{0ull};
     std::atomic<UINT64> lastColdTrimMs_{0ull};
+    UINT64 nextColdTrimVa_ = 0ull; // Protected by mutex_; a key survives intervening mutations.
     std::atomic<UINT64> hits_{0ull};
     UINT64 misses_ = 0ull;
     UINT64 initialUploads_ = 0ull;

@@ -690,6 +690,11 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   Native charges stay with the creation account until final COM release.
   `LiveSrvTextureBytes` measures unique hosted SRV cache usage. Empty parent
   heaps are released independently from live placed-texture leases.
+  Ordinary root-buffer trimming resumes from the next address in bounded
+  batches. Allocation failure can still trigger a full scan. The
+  `a06_maint_pass.primaryHeapFree` diagnostic compares the primary account
+  with the pool during telemetry collection. Reclamation uses the current
+  lease and ownership state.
   Both ahead COPY and async GPU detile ring acquisition use the common
   `WaitForFenceProgress` helper outside the ring mutex. A saturated ring has
   a 250 ms acquisition budget per copy request or coalesced compute wave;

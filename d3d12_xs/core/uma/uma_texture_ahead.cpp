@@ -2777,12 +2777,6 @@ HRESULT TranslatedWaitPendingFilteredOnQueue(
         });
 }
 
-void TranslatedPollCompleted(const pc_compat::ScarlettUmaUploader* owner) noexcept
-{
-    static_cast<void>(owner);
-    PollTranslatedAsyncUploads();
-}
-
 void TranslatedReleaseForUploader(const pc_compat::ScarlettUmaUploader* owner) noexcept
 {
     TranslatedAsyncUploadManager::Instance().ReleaseOwner(owner);
@@ -2805,7 +2799,6 @@ void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept
     hooks.trySubmitAsyncTexture = &TranslatedTrySubmitAsyncTexture;
     hooks.waitPendingOnQueue = &TranslatedWaitPendingOnQueue;
     hooks.waitPendingFilteredOnQueue = &TranslatedWaitPendingFilteredOnQueue;
-    hooks.pollCompleted = &TranslatedPollCompleted;
     hooks.releaseForUploader = &TranslatedReleaseForUploader;
     hooks.invalidateSubresourceDedup = &InvalidateSubresourceDedupTexture;
     pc_compat::uma_upload::RegisterTranslatedAsyncUploadHooks(hooks);

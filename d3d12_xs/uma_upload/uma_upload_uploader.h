@@ -55,7 +55,6 @@ struct TranslatedAsyncUploadHooks {
     HRESULT (*waitPendingFilteredOnQueue)(
         ID3D12CommandQueue* consumerQueue,
         const ConsumerResourceWaitFilter* filter) noexcept = nullptr;
-    void (*pollCompleted)(const ScarlettUmaUploader* owner) noexcept = nullptr;
     void (*releaseForUploader)(const ScarlettUmaUploader* owner) noexcept = nullptr;
     void (*invalidateSubresourceDedup)(ID3D12Resource* tex) noexcept = nullptr;
 };
@@ -81,7 +80,6 @@ inline void RegisterTranslatedAsyncUploadHooks(const TranslatedAsyncUploadHooks&
         hooks.trySubmitAsyncTexture != nullptr ||
         hooks.waitPendingOnQueue != nullptr ||
         hooks.waitPendingFilteredOnQueue != nullptr ||
-        hooks.pollCompleted != nullptr ||
         hooks.releaseForUploader != nullptr ||
         hooks.invalidateSubresourceDedup != nullptr;
     slot.registered.store(any, std::memory_order_release);
