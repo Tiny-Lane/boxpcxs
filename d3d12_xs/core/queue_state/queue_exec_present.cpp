@@ -1655,10 +1655,14 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
     g_presentWritebackWaitCalls.fetch_add(1ull, std::memory_order_relaxed);
     {
         const UINT64 wbStart = queryPresentTicks();
-        QueueWritebackTimeline::Instance().EnsureLanded(10u);
+        // Present only waits on publication within a best-effort budget.
+        const HRESULT landedHr = QueueWritebackTimeline::EnsureLanded(10u);
         const UINT64 wbEnd = queryPresentTicks();
         if (wbStart != 0ull && wbEnd >= wbStart) {
             g_presentWritebackWaitTicks.fetch_add(wbEnd - wbStart, std::memory_order_relaxed);
+        }
+        if (landedHr == E_OUTOFMEMORY) {
+            pc_compat::Trace("[pc_compat] Present skipped its publication wait: out of memory");
         }
     }
     GpuValueSyncHub::Instance().CollectCompleted();
@@ -2184,41 +2188,41 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::ClearPageMappingsX(
 
 // All three GDKX page mapping methods share one backend and hazard boundary.
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::CopyPageMappingsBatchX(
-    ScarlettCommandQueue* self, UINT count, const void* ranges, UINT64 gpuBase, UINT pageCount, UINT flags) try
+    ScarlettCommandQueue* self, UINT count, const void* ranges, UINT64 gpuBase, UINT pageCount, UINT flags)
 {
     using namespace pc_compat::page_mapping;
     if ((flags & ~kValidFlags) != 0u) return E_INVALIDARG;
     if (count == 0u) return S_OK;
     if (!ranges) return E_INVALIDARG;
-    {
-        // NO_HAZARD does not authorize skipping host-side publication. Keep
-        // the same conservative synchronization for both flag values.
-        if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
-            if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
-                asyncLane && asyncLane->HasPendingOrInFlight()) {
-                const HRESULT hr = asyncLane->DrainAll(OrderedAsyncSubmitLane::DrainReason::PageTable, 5000u);
-                if (FAILED(hr)) return hr;
+    // NO_HAZARD does not authorize skipping host-side publication. Keep
+    // the same conservative synchronization for both flag values.
+    if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
+        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
+            asyncLane && asyncLane->HasPendingOrInFlight()) {
+            const HRESULT hr = asyncLane->DrainAll(OrderedAsyncSubmitLane::DrainReason::PageTable, 5000u);
+            if (FAILED(hr)) return hr;
+        }
+    }
+    const HRESULT heldHr = HeldQueueHub::Instance().WaitForRetained(self);
+    if (FAILED(heldHr)) return heldHr;
+    const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
+    if (FAILED(dependencyHr)) return dependencyHr;
+    const HRESULT landedHr = QueueWritebackTimeline::EnsureLanded(5000u);
+    if (FAILED(landedHr)) return landedHr;
+    static std::atomic<UpdateGpuPageMappingsFn> s_updateFn{nullptr};
+    UpdateGpuPageMappingsFn updateFn = s_updateFn.load(std::memory_order_acquire);
+    if (!updateFn) {
+        if (const HMODULE xmemMod = GetModuleHandleW(L"xmem.dll")) {
+            updateFn = reinterpret_cast<UpdateGpuPageMappingsFn>(
+                GetProcAddress(xmemMod, "XMemCompatUpdateGpuPageMappingsV2"));
+            if (updateFn) {
+                s_updateFn.store(updateFn, std::memory_order_release);
             }
         }
-        const HRESULT heldHr = HeldQueueHub::Instance().WaitForRetained(self);
-        if (FAILED(heldHr)) return heldHr;
-        const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
-        if (FAILED(dependencyHr)) return dependencyHr;
-        const HRESULT landedHr = QueueWritebackTimeline::Instance().EnsureLanded(5000u);
-        if (FAILED(landedHr)) return landedHr;
-        static std::atomic<UpdateGpuPageMappingsFn> s_updateFn{nullptr};
-        UpdateGpuPageMappingsFn updateFn = s_updateFn.load(std::memory_order_acquire);
-        if (!updateFn) {
-            if (const HMODULE xmemMod = GetModuleHandleW(L"xmem.dll")) {
-                updateFn = reinterpret_cast<UpdateGpuPageMappingsFn>(
-                    GetProcAddress(xmemMod, "XMemCompatUpdateGpuPageMappingsV2"));
-                if (updateFn) {
-                    s_updateFn.store(updateFn, std::memory_order_release);
-                }
-            }
-        }
+    }
 
-        if (!updateFn) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (!updateFn) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    try {
         auto& scratch = AcquireFlushGpuPageTableScratch();
         struct ScratchResetGuard {
             FlushGpuPageTableScratch& s;
@@ -2234,20 +2238,20 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::CopyPageMappingsBatchX(
         ProcessFlushGpuPageTableInvalidations(scratch);
 
         return ok ? S_OK : (mappingError ? HRESULT_FROM_WIN32(mappingError) : E_FAIL);
+    } catch (const std::bad_alloc&) {
+        // XMem may have changed mappings even on failure. If the affected
+        // ranges were lost, stale content or publication cannot be trusted.
+        BumpWritableCompletionCacheGlobalEpoch();
+        InvalidateUmaBufferPoolRanges(nullptr, 1u);
+        pc_compat::hwrt::NotifyHwRtRangeUnmapped(0ull, (std::numeric_limits<UINT64>::max)());
+        InvalidateRecordedValueProducers(0ull, UINT64_MAX);
+        static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
+            0ull, (std::numeric_limits<UINT64>::max)()));
+        if (self && self->activePassShared) {
+            self->activePassShared->InvalidateUmaTextureRange(0ull, (std::numeric_limits<UINT64>::max)());
+        }
+        return E_OUTOFMEMORY;
     }
-}
-catch (const std::bad_alloc&) {
-    // The mappings are already applied. Drop cached UMA contents if the batch could not be built.
-    BumpWritableCompletionCacheGlobalEpoch();
-    InvalidateUmaBufferPoolRanges(nullptr, 1u);
-    pc_compat::hwrt::NotifyHwRtRangeUnmapped(0ull, (std::numeric_limits<UINT64>::max)());
-    InvalidateRecordedValueProducers(0ull, UINT64_MAX);
-    static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
-        0ull, (std::numeric_limits<UINT64>::max)()));
-    if (self && self->activePassShared) {
-        self->activePassShared->InvalidateUmaTextureRange(0ull, (std::numeric_limits<UINT64>::max)());
-    }
-    return E_OUTOFMEMORY;
 }
 
 namespace queue_sync_detail {

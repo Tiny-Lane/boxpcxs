@@ -454,7 +454,7 @@ public:
     // Wait on actual CPU publication, without holding registry or submission
     // locks. Present may choose a best-effort budget; remap callers must
     // propagate failure before modifying physical mappings.
-    HRESULT EnsureLanded(DWORD budgetMs);
+    static HRESULT EnsureLanded(DWORD budgetMs) noexcept;
 
 private:
     struct Entry {

@@ -3176,17 +3176,18 @@ std::shared_ptr<std::atomic<HRESULT>> QueueWritebackTimeline::FindPublicationSta
     return {};
 }
 
-HRESULT QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
+HRESULT QueueWritebackTimeline::EnsureLanded(DWORD budgetMs) noexcept try
 {
     if (IsProcessShuttingDownForQueueWorkers()) {
         return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
     }
     HRESULT removed = S_OK;
     if (IsDeviceRemovedObserved(&removed)) return removed;
+    auto& timeline = Instance();
     std::vector<Point> pending;
     {
-        std::lock_guard lock(mutex_);
-        for (auto& [queue, entry] : entries_) {
+        std::lock_guard lock(timeline.mutex_);
+        for (auto& [queue, entry] : timeline.entries_) {
             (void)queue;
             const HRESULT status = entry.submitted.status
                 ? entry.submitted.status->load(std::memory_order_acquire) : S_OK;
@@ -3219,8 +3220,8 @@ HRESULT QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
             // fence-progress check on the next call. Re-verify fence and
             // publication identity under the lock; a superseded point with
             // the same fence and status still proves this value landed.
-            std::lock_guard lock(mutex_);
-            for (auto& [queue, entry] : entries_) {
+            std::lock_guard lock(timeline.mutex_);
+            for (auto& [queue, entry] : timeline.entries_) {
                 (void)queue;
                 if (entry.submitted.fence.Get() == point.fence.Get() &&
                     entry.submitted.status == point.status &&
@@ -3232,6 +3233,8 @@ HRESULT QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
         }
     }
     return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
 }
 
 } // namespace queue_sync_detail
