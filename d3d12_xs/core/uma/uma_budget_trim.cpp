@@ -610,7 +610,7 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
     char buf[1408]{};
     const int n = std::snprintf(
         buf, sizeof(buf),
-        "[pc_compat][uma_material_telemetry] lazyMaterialized=%llu "
+        "[pc_compat][uma_material_telemetry] lazyMaterialized=0 "
         "asyncDetileSubmitted=%llu asyncDetileCompleted=%llu "
         "asyncCopySubmitted=%llu asyncCopyCompleted=%llu "
         "deltaSubSkipped=%llu deltaSubUploaded=%llu deltaWholeSkipped=%llu deltaSkippedMB=%.1f "
@@ -621,7 +621,6 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         "hit=%llu/%llu saveMB=%.1f mipCp=%llu det=%llu trim=%llu p4k=%.1f p64k=%.1f) "
         "partialTexturesTrimmed=%llu queueWaitCrossLinks=%llu "
         "guardAbortsMidFlight=%llu invalidations=%llu\n",
-        static_cast<unsigned long long>(stats.lazyMaterialized.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncDetileSubmitted.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncDetileCompleted.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncCopySubmitted.load(std::memory_order_relaxed)),

@@ -51,7 +51,6 @@ struct UmaDetileTelemetry {
 };
 
 struct UmaMaterialTelemetry {
-    std::atomic<UINT64> lazyMaterialized{0ull};
     std::atomic<UINT64> asyncDetileSubmitted{0ull};
     std::atomic<UINT64> asyncDetileCompleted{0ull};
     std::atomic<UINT64> asyncCopySubmitted{0ull};
