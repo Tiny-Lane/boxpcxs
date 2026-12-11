@@ -282,11 +282,6 @@ UINT64 QueryXMemMappingGeneration() noexcept
     return pc_compat::mapped_identity::MappingGeneration();
 }
 
-void NoteTextureTrueUsed(const ID3D12Resource* res, UINT64 frame) noexcept
-{
-    pc_compat::srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(res, frame);
-}
-
 UmaUpgradeState* GetUmaUpgradeState(const std::shared_ptr<ActivePassSharedState>& shared) noexcept
 {
     if (!shared) {

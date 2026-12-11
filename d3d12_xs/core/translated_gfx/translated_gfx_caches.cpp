@@ -2,7 +2,6 @@
 #include "../binding/binding_internal.h"
 #include "../binding/cmdlist_binding_internal.h"
 #include "../uma/uma_buffer_refresh.h"
-#include "../uma/uma_budget_trim.h"
 #include "../../memory/scarlett_memory_domains.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../../common/sha256.h"
@@ -1222,7 +1221,6 @@ static void SyncTranslatedTableUmaTexturesImpl(
                 for (UINT t = 0u; t < tbl.uniqueTexCount; ++t) {
                     if (ID3D12Resource* const rawTex = tbl.uniqueTex[t]) {
                         recency.NoteTouched(rawTex, recFrame);
-                        cmdlist3d::uma_internal::NoteTextureTrueUsed(rawTex, recFrame);
                     }
                 }
                 tbl.lastRecencyFrame = curFrame;
@@ -1371,7 +1369,6 @@ static void SyncTranslatedTableUmaTexturesImpl(
         }
 
         recency.NoteTouched(rawRes, recencyFrame);
-        cmdlist3d::uma_internal::NoteTextureTrueUsed(rawRes, recencyFrame);
 
         if (!canUpload || !hasUmaSource || scarlettDesc.Width == 0ull ||
             scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) {
