@@ -23,6 +23,7 @@
 #include "../../core/d3d12_xs_internal.h"
 #include "../../core/cmdlist/cmdlist_core_internal.h"
 #include "../../core/cmdlist/cmdlist_barriers_state.h"
+#include "../../core/queue_state/queue_state_internal.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../scarlett_resource_proxy.h"
 #include "../../test_common_runner.h"
@@ -2479,9 +2480,109 @@ inline pc_compat::test_runner::CaseResult RunP05FixedFunctionDedupBoundaryReplay
                 return CaseResult::Fail(failMsg);
             }
         }
+
+        // Keep the attachments and PSO identical. Only the compatibility
+        // address wait may split the wrapped DIRECT recording.
+        ComPtr<ID3D12CommandAllocator> bundleAlloc;
+        ComPtr<ID3D12GraphicsCommandList> nativeBundle;
+        if (FAILED(gpu.device->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&bundleAlloc))) ||
+            FAILED(gpu.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_BUNDLE,
+                bundleAlloc.Get(), nullptr, IID_PPV_ARGS(&nativeBundle)))) {
+            return CaseResult::Blocked("P05 Bundle creation failed");
+        }
+        detail::DebugGpuContext::ScarlettListPtr bundle(
+            new ScarlettCommandList(std::move(nativeBundle), bundleAlloc.Get(), false, nullptr),
+            &ScarlettCommandList::Release);
+        bundle->standardView = true;
+        bundle->titleListType = D3D12_COMMAND_LIST_TYPE_BUNDLE;
+        if (!bundle->stream.Initialize(GetScarlettCommandListVTable(false, false, true), 64u)) {
+            return CaseResult::Fail("P05 wrapped Bundle initialization failed");
+        }
+        auto* const bundleApi = reinterpret_cast<ID3D12GraphicsCommandList*>(bundle.get());
+        bundleApi->OMSetStencilRef(0x55u);
+        bundleApi->OMSetBlendFactor(bfGreen);
+        if (FAILED(bundleApi->Close())) return CaseResult::Fail("P05 Bundle Close failed");
+
+        using ExecuteBundleFn = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, ID3D12GraphicsCommandList*);
+        using Wait64Fn = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, UINT_PTR, UINT, UINT64, UINT);
+        const auto executeBundle = std::bit_cast<ExecuteBundleFn>(vtable[0xD8u / sizeof(FARPROC)]);
+        const auto wait64 = std::bit_cast<Wait64Fn>(vtable[0x250u / sizeof(FARPROC)]);
+        std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> titleQueue(
+            new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u,
+                D3D12_COMMAND_LIST_TYPE_DIRECT, gpu.queue, {}}, &ScarlettCommandQueue::Release);
+        alignas(8) const UINT64 ready = 7u;
+        const FLOAT red[4]{1.0f, 0.0f, 0.0f, 1.0f};
+        const FLOAT black[4]{0.0f, 0.0f, 0.0f, 1.0f};
+        const D3D12_RECT fullScissor{0, 0, 8, 8};
+        for (const bool split : {false, true}) {
+            ComPtr<ID3D12GraphicsCommandList> nativeParent;
+            if (FAILED(gpu.allocator->Reset()) ||
+                FAILED(gpu.device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    gpu.allocator.Get(), nullptr, IID_PPV_ARGS(&nativeParent)))) {
+                return CaseResult::Fail("P05 Bundle Xbox DIRECT parent creation failed");
+            }
+            detail::DebugGpuContext::ScarlettListPtr parent(
+                new ScarlettCommandList(std::move(nativeParent), gpu.allocator.Get(), true, nullptr),
+                &ScarlettCommandList::Release);
+            if (!parent->stream.Initialize(vtable, 64u)) {
+                return CaseResult::Fail("P05 Bundle Xbox DIRECT parent initialization failed");
+            }
+            ScarlettCommandList::SetStencilRefX(parent.get(), 0x11u);
+            ScarlettCommandList::SetBlendFactorX(parent.get(), red);
+            executeBundle(parent.get(), bundleApi);
+            if (split) {
+                auto* const prefix = parent->desktop.Get();
+                const UINT64 generation = parent->recordingGeneration;
+                wait64(parent.get(), reinterpret_cast<UINT_PTR>(&ready), D3D12_COMPARISON_FUNC_EQUAL, ready, 0u);
+                if (FAILED(parent->recordingStatus) || parent->recordingPrefixes.size() != 1u ||
+                    parent->desktop.Get() == prefix || parent->recordingGeneration != generation) {
+                    return CaseResult::Fail("P05 Bundle parent did not split at the address wait");
+                }
+            }
+            auto* const tail = parent->desktop.Get();
+            const auto transition = [tail](ID3D12Resource* resource, D3D12_RESOURCE_STATES from,
+                                           D3D12_RESOURCE_STATES to) {
+                detail::EmitNativeTransition(tail, resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to);
+            };
+            transition(drawRt.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            transition(drawDs.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            tail->ClearRenderTargetView(rtv0, black, 0u, nullptr);
+            tail->ClearDepthStencilView(dsv0, D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0x55u, 0u, nullptr);
+            tail->OMSetRenderTargets(1u, &rtv0, FALSE, &dsv0);
+            tail->SetGraphicsRootSignature(gfxRoot.Get());
+            tail->SetPipelineState(gfxPso.Get());
+            tail->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            tail->RSSetViewports(1u, &vpDraw);
+            tail->RSSetScissorRects(1u, &fullScissor);
+            tail->DrawInstanced(3u, 1u, 0u, 0u);
+            transition(drawRt.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            tail->CopyTextureRegion(&dLoc, 0u, 0u, 0u, &sLoc, nullptr);
+            transition(drawRt.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            transition(drawDs.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+            if (FAILED(ScarlettCommandList::Close(parent.get()))) {
+                return CaseResult::Fail("P05 Bundle parent Close failed");
+            }
+            const UINT64 signal = titleQueue->submission.LastSignaledValueSnapshot();
+            void* const lists[]{parent.get()};
+            ScarlettCommandQueue::ExecuteCommandListsX(titleQueue.get(), 1u, lists, 0ull, 0u);
+            DrainOrderedAsyncSubmitLaneForGlobalSync();
+            if (titleQueue->submission.LastSignaledValueSnapshot() <= signal ||
+                FAILED(titleQueue->submission.Drain())) {
+                return CaseResult::Fail("P05 Bundle parent submission did not retire");
+            }
+            if (!gpu.CheckNoDebugErrors(reason)) return CaseResult::Fail(reason);
+            std::array<uint8_t, 4> pixel{};
+            const SIZE_T offset = static_cast<SIZE_T>(fpDraw.Footprint.RowPitch) + 4u;
+            if (!gpu.ReadbackBytes(readbackBuf.Get(), offset, pixel.data(), pixel.size()) ||
+                pixel != std::array<uint8_t, 4>{0u, 255u, 0u, 255u}) {
+                return CaseResult::Fail(split ? "P05 Bundle OM pixel after split is not green"
+                                              : "P05 Bundle OM native control pixel is not green");
+            }
+        }
     }
 
-    return CaseResult::Pass("P05 dedup, boundaries, List1 cache, Reset/ClearState/clobber invalidation + GPU draw verified");
+    return CaseResult::Pass("P05 dedup, Reset/ClearState, clobber invalidation, and Bundle OM split pixels verified");
 }
 
 // ---------------------------------------------------------------------------

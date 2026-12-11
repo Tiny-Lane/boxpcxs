@@ -2121,6 +2121,8 @@ struct ScarlettCommandList {
     bool pixelShaderDepthForceZOrder = false;
     UINT lastStencilRef = 0u;
     std::array<FLOAT, 4> lastBlendFactor{1.0f, 1.0f, 1.0f, 1.0f};
+    // For wrapped Bundles, a default value is not proof that it was set.
+    UINT8 bundleOmWriteMask = 0u;
     CachedDeviceFeatures cachedFeatures{};
     D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     using ExternalPassNotifierDeleter = void (*)(pc_compat::IScarlettExternalPassNotifier*) noexcept;

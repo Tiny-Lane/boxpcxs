@@ -2041,6 +2041,7 @@ HRESULT ResetCommandListWithInitialState(
     self->externalNativeUsedInRecording = false;
     self->recordingStatus = S_OK;
     self->SetQuadSampleMask(std::nullopt);
+    self->bundleOmWriteMask = 0u;
     ++self->recordingGeneration;
     cmdlist_barrier_state::ResetStatefulResourceTracking(*self);
     if (self->externalPassNotifier) {
@@ -3348,6 +3349,37 @@ void STDMETHODCALLTYPE VTableStandardSetRootTable(
     }
 }
 
+constexpr UINT8 kBundleWroteStencilRef = 1u;
+constexpr UINT8 kBundleWroteBlendFactor = 2u;
+
+void STDMETHODCALLTYPE VTableStandardSetStencilRef(ScarlettCommandList* self, UINT ref)
+{
+    if (!PrepareStandardRecording(self, 0xC0u, _ReturnAddress())) return;
+    self->desktop->OMSetStencilRef(ref);
+    if (self->titleListType == D3D12_COMMAND_LIST_TYPE_BUNDLE && !self->desktopEverUnwrapped) {
+        self->lastStencilRef = ref;
+        self->bundleOmWriteMask |= kBundleWroteStencilRef;
+    }
+}
+
+void STDMETHODCALLTYPE VTableStandardSetBlendFactor(ScarlettCommandList* self, const FLOAT* factors)
+{
+    if (!PrepareStandardRecording(self, 0xB8u, _ReturnAddress())) return;
+    if (self->titleListType != D3D12_COMMAND_LIST_TYPE_BUNDLE || self->desktopEverUnwrapped) {
+        self->desktop->OMSetBlendFactor(factors);
+        return;
+    }
+    std::array<FLOAT, 4> values{1.0f, 1.0f, 1.0f, 1.0f};
+    if (factors && !pc_compat::detail::SehCopyCurrentProcessMemory(values.data(), factors, sizeof(values))) {
+        self->RecordFailure("OMSetBlendFactor", 0xB8u, _ReturnAddress(), E_INVALIDARG,
+                            TraceArgValue(factors));
+        return;
+    }
+    self->desktop->OMSetBlendFactor(factors ? values.data() : nullptr);
+    self->lastBlendFactor = values;
+    self->bundleOmWriteMask |= kBundleWroteBlendFactor;
+}
+
 void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12GraphicsCommandList* bundle)
 {
     if (!PrepareStandardRecording(self, 0xD8, _ReturnAddress())) {
@@ -3427,6 +3459,12 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
             std::span<const CommandListTextureStates::AttachmentRange>(keep).first(keepCount));
     }
     self->desktop->ExecuteBundle(nativeBundle.Get());
+    // Bundle OM writes carry out to the parent, including when an internal
+    // pass or a native segment split later replays the parent's state.
+    if (wrapper && !wrapper->desktopEverUnwrapped) {
+        if (wrapper->bundleOmWriteMask & kBundleWroteStencilRef) self->lastStencilRef = wrapper->lastStencilRef;
+        if (wrapper->bundleOmWriteMask & kBundleWroteBlendFactor) self->lastBlendFactor = wrapper->lastBlendFactor;
+    }
     cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*self);
     if (self->desktopGfxCache.cmdList != nullptr) {
         self->desktopGfxCache.InvalidatePso();
@@ -3573,8 +3611,8 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
         forward.operator()<0xA0, &List::IASetPrimitiveTopology>();
         forward.operator()<0xA8, &List::RSSetViewports>();
         forward.operator()<0xB0, &List::RSSetScissorRects>();
-        forward.operator()<0xB8, &List::OMSetBlendFactor>();
-        forward.operator()<0xC0, &List::OMSetStencilRef>();
+        table[0xB8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableStandardSetBlendFactor);
+        table[0xC0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableStandardSetStencilRef);
         table[0xC8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableStandardSetPipelineState);
         table[0xD8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableExecuteBundle);
         forward.operator()<0x108, &List::SetComputeRootSignature>();
