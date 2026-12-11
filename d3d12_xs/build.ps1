@@ -463,7 +463,30 @@ if (-not $BuildTestsOnly -and $selectedTests.Count -gt 0) {
     if ($testsNeedDll -and -not (Test-Path -LiteralPath (Join-Path $buildDir 'd3d12_xs.dll') -PathType Leaf)) {
         throw 'Selected D3D12 tests require d3d12_xs.dll in build_ninja.'
     }
-    Invoke-BoxPcXsTests -BuildDir $buildDir -TestSpecs $selectedTests -Arguments $TestArgs -GateProfile $Gate -RequireGpu:$RequireGpu -RequireXmem:$RequireXmem -RequireSdk:$RequireSdk -MaxParallelSuites $TestParallelism -MaxParallelGpuSuites ([Math]::Min(2, $TestParallelism))
+    $workspaceXmem = Join-Path $compatRoot 'xmem\build\xmem.dll'
+    $previousGateXmem = $env:BOXPCXS_D3D12_TEST_XMEM_DLL
+    $env:BOXPCXS_D3D12_TEST_XMEM_DLL = $workspaceXmem
+    try {
+        if (@($selectedTests | Where-Object { 'xmem' -in $_['Requires'] -or 'xmem' -in $_['OptionalDeps'] }).Count -gt 0 -and
+            -not ($TestArgs | Where-Object { $_ -in @('--list', '--help', '-h') })) {
+            $xmemHash = 'missing (no fallback)'
+            if (Test-Path -LiteralPath $workspaceXmem -PathType Leaf) {
+                try {
+                    $xmemHash = (Get-FileHash -LiteralPath $workspaceXmem -Algorithm SHA256).Hash
+                } catch {
+                    $xmemHash = 'unavailable'
+                    Write-Warning "Cannot fingerprint the workspace XMem artifact: $($_.Exception.Message)"
+                }
+            }
+            Write-Host "[test-xmem] workspace default: $workspaceXmem sha256=$xmemHash"
+            if ($SkipBuild) {
+                Write-Warning 'XMem pairing not verified by -SkipBuild: existing tests may predate the workspace policy. Rebuild the tests before accepting this gate.'
+            }
+        }
+        Invoke-BoxPcXsTests -BuildDir $buildDir -TestSpecs $selectedTests -Arguments $TestArgs -GateProfile $Gate -RequireGpu:$RequireGpu -RequireXmem:$RequireXmem -RequireSdk:$RequireSdk -MaxParallelSuites $TestParallelism -MaxParallelGpuSuites ([Math]::Min(2, $TestParallelism))
+    } finally {
+        $env:BOXPCXS_D3D12_TEST_XMEM_DLL = $previousGateXmem
+    }
 }
 if ($Deploy) {
     Copy-BoxPcXsArtifactsToBin -CompatRoot $compatRoot -BuildDir $buildDir -Artifacts @('d3d12_xs.dll') -OptionalArtifacts @('d3d12_xs.pdb') -ModuleName 'd3d12_xs'

@@ -5,6 +5,7 @@
 #include "memory/scarlett_readback_ranges.h"
 #include "memory/scarlett_write_watch_journal.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/xmem_module_fixture.h"
 
 #include <array>
 #include <atomic>
@@ -126,6 +127,8 @@ HMODULE LoadXMemDllCached(std::string_view explicitPath = {}) noexcept
         return loaded;
     }
     static HMODULE s_xmem = []() noexcept -> HMODULE {
+        HMODULE gateModule = nullptr;
+        if (pc_compat::test_fixtures::TryLoadGateXMemModule(gateModule)) return gateModule;
         if (HMODULE existing = GetModuleHandleW(L"xmem.dll")) {
             return existing;
         }

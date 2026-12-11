@@ -49,6 +49,7 @@ HMODULE AcquirePinnedXMemModuleForTest() noexcept
         s_pinned = LoadLibraryW(wide.c_str());
         return s_pinned;
     }
+    if (test_fixtures::TryLoadGateXMemModule(s_pinned)) return s_pinned;
     if (HMODULE existing = GetModuleHandleW(L"xmem.dll")) {
         s_pinned = existing;
         return s_pinned;

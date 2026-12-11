@@ -34,6 +34,17 @@ checks. A plain module build and `build_all.ps1 -Modules d3d12_xs` still build
 and run the full suite. DLL checks keep the MSVC/Ninja header dependencies and
 the restricted desktop static imports in the build and staging paths.
 
+The module's D3D12 gates use the XMem build output from the same checkout
+(`xmem/build/xmem.dll`) and print its SHA-256. Build it with
+`./xmem/build.ps1 -Jobs 6`; deployment to `bin/` is not needed for the
+gate. If that output is missing, the existing optional/required dependency
+rules apply without falling back to a DLL next to the D3D12 test. A
+selected suite's explicit `--xmem <path>` still overrides that default;
+running a test executable directly keeps its standalone lookup behavior.
+The printed path is the configured default, not a receipt from the loader.
+`-SkipBuild` cannot verify whether existing executables honor the policy;
+rebuild the test executables before accepting the gate.
+
 `-Gate cpu` includes the Present destination, acceptance telemetry, HDR
 switching, plane trace, studio range and PassProbe slot tests. `-Gate gpu`
 includes the headless PassProbe readback fixture. A selected graphics SHA (`PC_COMPAT_D3D12_PASS_PROBE_GRAPHICS_SHADER`, full 64 hex characters) and the configured scene list select a single-RTV before/after draw pair on direct and indirect translated paths. Both snapshots retain the exact native RTV and retire together on one fence. FSR external input/output readbacks now require the separate explicit `PC_COMPAT_D3D12_PASS_PROBE_EXTERNAL=1` opt-in; otherwise only the HDR close-probe identity is observed, without inserting diagnostic barriers or copies. `PC_COMPAT_D3D12_PASS_PROBE_COMPUTE_SHADER` (full SHA) restricts the bounded compute UAV probe slots to the actual selected producer. The sync stream also records its resolved texture views and the selected graphics shader's published table summaries (events 90–93; unresolved/direct tables and truncation are explicit). `PC_COMPAT_D3D12_CAPTURE_UI_TRACE=1` preserves sampled first-scene UI draw, target, title/native scissor, viewport, and published descriptor metadata in the independent `telemetry.txt.ui.bin` ring (events 91–97); later 3D traffic cannot overwrite it. These are recording identities, not proof of actual shader execution. Use the native submission/fence, screenshot and ETW timeline to correlate them. The fixture checks different raw texels before and after a real native write. It validates native mip and

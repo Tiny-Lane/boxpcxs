@@ -13,6 +13,8 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
+#include "xmem_module_fixture.h"
+
 #include <bit>
 #include <cstdint>
 #include <cwchar>
@@ -165,6 +167,8 @@ inline HMODULE TryLoadXMemModule(const std::wstring& explicitPath = {})
     if (!explicitPath.empty()) {
         return ::LoadLibraryW(explicitPath.c_str());
     }
+    HMODULE gateModule = nullptr;
+    if (TryLoadGateXMemModule(gateModule)) return gateModule;
     if (HMODULE existing = ::GetModuleHandleW(L"xmem.dll")) {
         return existing;
     }
