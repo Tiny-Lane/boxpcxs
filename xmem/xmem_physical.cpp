@@ -327,18 +327,163 @@ using namespace pc_compat::xmem;
 
 namespace {
 
-uint32_t PinSectionInList(
-    std::vector<std::shared_ptr<SectionBlock>>& pinnedSections,
-    const std::shared_ptr<SectionBlock>& section) {
-    const SectionBlock* raw = section.get();
-    for (size_t i = 0u; i < pinnedSections.size(); ++i) {
-        if (pinnedSections[i].get() == raw) {
-            return static_cast<uint32_t>(i);
+constexpr size_t kSmallPhysicalMapBatch = 64u;
+
+class PhysicalMapPreparation {
+public:
+    bool AllocatePages(ULONG_PTR count) noexcept {
+        if (count <= kSmallPhysicalMapBatch) {
+            return true;
+        }
+        try {
+            heapPages_.resize(static_cast<size_t>(count));
+            pages_ = heapPages_.data();
+            return true;
+        } catch (...) {
+            return false;
         }
     }
-    pinnedSections.push_back(section);
-    return static_cast<uint32_t>(pinnedSections.size() - 1u);
-}
+
+    // The caller holds mappingLock exclusively until all views have been
+    // published. Free takes this lock shared before withdrawing any PFN.
+    template<bool Coalesce>
+    MapFailure ResolveLocked(XMemState& state, const ULONG_PTR* pfns, ULONG_PTR count,
+                             ULONG_PTR& failedIndex) noexcept {
+        SrwSharedLock physGuard(state.physicalLock);
+        const PhysicalAllocChunk* chunkHint = nullptr;
+        const SectionBlock* lastPinned = nullptr;
+        uint32_t lastPinIndex = 0u;
+        [[maybe_unused]] ULONG_PTR firstRunStart = 0u;
+        [[maybe_unused]] bool leftFirstRun = false;
+        for (ULONG_PTR i = 0u; i < count; ++i) {
+            const ULONG_PTR pfn = pfns[i];
+            if (pfn == 0u) {
+                // Zero PFNs intentionally remain empty and unmap their VA.
+                if constexpr (Coalesce) {
+                    leftFirstRun = hintPageSize != 0u;
+                }
+                continue;
+            }
+            ULONG_PTR sectionIndex = 0u;
+            const auto* chunk = FindPhysicalPageLocked(state, pfn, chunkHint, sectionIndex);
+            if (!chunk || !chunk->section) {
+                failedIndex = i;
+                return {"validate-pfn", ERROR_INVALID_PARAMETER};
+            }
+            if (chunk->section.get() != lastPinned) {
+                try {
+                    lastPinIndex = PinSection(chunk->section);
+                } catch (...) {
+                    failedIndex = i;
+                    return {"pin-section", ERROR_NOT_ENOUGH_MEMORY};
+                }
+                lastPinned = chunk->section.get();
+            }
+            auto& page = pages_[static_cast<size_t>(i)];
+            page = ResolvedPhysPage{
+                pfn, chunk->section.get(), chunk->SectionOffsetForIndex(sectionIndex),
+                chunk->pageSize, chunk->win32Protect, chunk->originalFlags,
+                chunk->allocationCaller, lastPinIndex,
+            };
+            if (hintPageSize == 0u) {
+                hintPageSize = page.pageSize;
+                if constexpr (Coalesce) {
+                    firstRunStart = i;
+                }
+            } else if constexpr (Coalesce) {
+                if (!hasMultipleMapRuns) {
+                    hasMultipleMapRuns = leftFirstRun ||
+                        !CanCoalesceResolvedIntoRun(pages_[static_cast<size_t>(firstRunStart)],
+                                                   page, i - firstRunStart);
+                }
+            }
+        }
+        return {};
+    }
+
+    const ResolvedPhysPage* Pages() const noexcept { return pages_; }
+
+    PhysicalPageRecord PinnedPage(const ResolvedPhysPage& page) const noexcept {
+        const auto& section = page.sectionPinIdx == 0u
+            ? firstSection_ : extraSections_[page.sectionPinIdx - 1u];
+        return PhysicalPageRecord{page.pfn, section, page.sectionOffset, page.pageSize,
+                                  page.win32Protect, page.originalFlags, page.allocationCaller};
+    }
+
+    SIZE_T hintPageSize = 0u;
+    bool hasMultipleMapRuns = false;
+
+private:
+    uint32_t PinSection(const std::shared_ptr<SectionBlock>& section) {
+        if (!firstSection_) {
+            firstSection_ = section;
+        }
+        if (firstSection_.get() == section.get()) {
+            return 0u;
+        }
+        for (size_t i = 0u; i < extraSections_.size(); ++i) {
+            if (extraSections_[i].get() == section.get()) {
+                return static_cast<uint32_t>(i + 1u);
+            }
+        }
+        extraSections_.push_back(section);
+        return static_cast<uint32_t>(extraSections_.size());
+    }
+
+    ResolvedPhysPage smallPages_[kSmallPhysicalMapBatch]{};
+    std::vector<ResolvedPhysPage> heapPages_;
+    ResolvedPhysPage* pages_ = smallPages_;
+    std::shared_ptr<SectionBlock> firstSection_;
+    std::vector<std::shared_ptr<SectionBlock>> extraSections_;
+};
+
+class PhysicalMapRollback {
+public:
+    ULONG_PTR Count() const noexcept { return count_; }
+
+    bool MapLocked(XMemState& state, uintptr_t address, const PhysicalPageRecord& page,
+                   ULONG_PTR runPages, const MapRequest& request, MapFailure& failure,
+                   bool commitOnMap, PlaceholderRegion* region) noexcept {
+        // Reserve the journal entry before installing the OS view. Allocation
+        // failure must leave every successful earlier view available for rollback.
+        if (count_ >= kSmallPhysicalMapBatch && count_ - kSmallPhysicalMapBatch == extra_.size()) {
+            try {
+                extra_.emplace_back();
+            } catch (...) {
+                failure = {"allocate-map-rollback", ERROR_NOT_ENOUGH_MEMORY};
+                TracePhysicalMapFailure(state, request, address, &page, failure);
+                return false;
+            }
+        }
+        if (!MapContiguousRunLocked(state, address, page, runPages, &request, failure, commitOnMap, region)) {
+            return false;
+        }
+        Entry& entry = count_ < kSmallPhysicalMapBatch
+            ? small_[count_] : extra_[count_ - kSmallPhysicalMapBatch];
+        entry = Entry{address, address + static_cast<SIZE_T>(runPages) * page.pageSize};
+        ++count_;
+        return true;
+    }
+
+    void UnmapNewViewsLocked(XMemState& state) noexcept {
+        while (count_ != 0u) {
+            --count_;
+            const Entry& entry = count_ < kSmallPhysicalMapBatch
+                ? small_[count_] : extra_[count_ - kSmallPhysicalMapBatch];
+            MapFailure failure{};
+            UnmapRangeLocked(state, entry.start, entry.end, failure);
+        }
+    }
+
+private:
+    struct Entry {
+        uintptr_t start;
+        uintptr_t end;
+    };
+    Entry small_[kSmallPhysicalMapBatch];
+    std::vector<Entry> extra_;
+    size_t count_ = 0u;
+};
 
 bool HasDuplicatePfns(const ULONG_PTR* pageArray, ULONG_PTR count) {
     if (count <= 1u) {
@@ -1027,138 +1172,51 @@ PVOID WINAPI XMemMapPhysicalPages(
             state.deferredUnmap.DrainRange(estStart, estStart + estBytes);
         }
     }
-    SrwUniqueLock guard(state.mappingLock);
-    ScopedMappingBatch batchGen;
-
     uintptr_t curAddr = reinterpret_cast<uintptr_t>(VirtualAddress);
     if (!PageArray) {
+        SrwUniqueLock guard(state.mappingLock);
+        ScopedMappingBatch batchGen;
         // Unmap contiguous physical page mappings starting at VirtualAddress.
         MapFailure failure{};
         if (!UnmapContiguousPagesLocked(
                 state, curAddr, NumberOfPages, 0, "contiguous-unmap", caller,
                 nullptr, NumberOfPages, 0, 0, 0, failure)) {
             lastError.Return(failure.error ? failure.error : GetLastError());
-                return nullptr;
+            return nullptr;
         }
         batchGen.Finish();
         FinalizeEmptyDeferredRegionsUnlocking(state, guard);
         return VirtualAddress;
     }
 
-    // Validate all PFNs before modifying any mappings.
-    // On Xbox Scarlett GDK, PageArray[i] == 0 (null PFN) unmaps that virtual page back to placeholder.
-    constexpr size_t kSmallPageBuf = 64u;
-    ResolvedPhysPage smallPages[kSmallPageBuf]{};
-    std::vector<ResolvedPhysPage> heapPages;
-    ResolvedPhysPage* pages = smallPages;
-    if (NumberOfPages > kSmallPageBuf) {
-        heapPages.resize(static_cast<size_t>(NumberOfPages));
-        pages = heapPages.data();
+    PhysicalMapPreparation prepared;
+    if (!prepared.AllocatePages(NumberOfPages)) {
+        lastError.Return(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
-    std::vector<std::shared_ptr<SectionBlock>> pinnedSections;
-    SIZE_T hintPageSize = 0;
-    bool hasMultipleMapRuns = false;
-    {
-        SrwSharedLock physGuard(state.physicalLock);
-        const PhysicalAllocChunk* chunkHint = nullptr;
-        const SectionBlock* lastPinnedRaw = nullptr;
-        uint32_t lastPinIdx = 0u;
-        bool inActiveRun = false;
-        bool sawRunBreakAfterMap = false;
-        ULONG_PTR activeRunStartIdx = 0u;
-        for (ULONG_PTR i = 0; i < NumberOfPages; ++i) {
-            if (PageArray[i] == 0) {
-                pages[static_cast<size_t>(i)] = ResolvedPhysPage{};
-                if (inActiveRun) {
-                    inActiveRun = false;
-                    sawRunBreakAfterMap = true;
-                }
-                continue;
-            }
-            ULONG_PTR idx = 0;
-            const PhysicalAllocChunk* chunk = FindPhysicalPageLocked(state, PageArray[i], chunkHint, idx);
-            if (!chunk || !chunk->section) {
-                physGuard.unlock();
-                const MapRequest request{"contiguous", caller, PageArray, NumberOfPages, i, PageArray[i], 1, 0, 0};
-                TracePhysicalMapFailure(state, request, curAddr, nullptr, {"validate-pfn", ERROR_INVALID_PARAMETER});
-                lastError.Return(ERROR_INVALID_PARAMETER);
-                return nullptr;
-            }
-            if (hintPageSize == 0) {
-                hintPageSize = chunk->pageSize;
-            }
-            uint32_t pinIdx = lastPinIdx;
-            if (chunk->section.get() != lastPinnedRaw) {
-                pinIdx = PinSectionInList(pinnedSections, chunk->section);
-                lastPinnedRaw = chunk->section.get();
-                lastPinIdx = pinIdx;
-            }
-            pages[static_cast<size_t>(i)] = ResolvedPhysPage{
-                PageArray[i],
-                chunk->section.get(),
-                chunk->SectionOffsetForIndex(idx),
-                chunk->pageSize,
-                chunk->win32Protect,
-                chunk->originalFlags,
-                chunk->allocationCaller,
-                pinIdx,
-            };
-            if (!inActiveRun) {
-                if (sawRunBreakAfterMap) {
-                    hasMultipleMapRuns = true;
-                }
-                inActiveRun = true;
-                activeRunStartIdx = i;
-            } else if (!hasMultipleMapRuns &&
-                       !CanCoalesceResolvedIntoRun(
-                           pages[static_cast<size_t>(activeRunStartIdx)],
-                           pages[static_cast<size_t>(i)],
-                           i - activeRunStartIdx)) {
-                hasMultipleMapRuns = true;
-            }
-        }
+    PhysicalMapRollback rollback;
+    SrwUniqueLock guard(state.mappingLock);
+    ScopedMappingBatch batchGen;
+
+    // Resolve every nonzero PFN before changing any virtual mapping.
+    ULONG_PTR failedIndex = 0u;
+    const auto prepareFailure = prepared.ResolveLocked<true>(state, PageArray, NumberOfPages, failedIndex);
+    if (prepareFailure.error != ERROR_SUCCESS) {
+        const MapRequest request{"contiguous", caller, PageArray, NumberOfPages, failedIndex,
+                                 PageArray[failedIndex], 1, 0, 0};
+        TracePhysicalMapFailure(state, request, curAddr, nullptr, prepareFailure);
+        lastError.Return(prepareFailure.error);
+        return nullptr;
     }
 
-    struct MappedRollbackEntry {
-        uintptr_t addr = 0;
-        SIZE_T size = 0;
-    };
-    MappedRollbackEntry smallRollback[kSmallPageBuf]{};
-    size_t smallRollbackCount = 0u;
-    std::vector<MappedRollbackEntry> heapRollback;
-    const auto pushRollback = [&](uintptr_t addr, SIZE_T size) {
-        if (heapRollback.empty() && smallRollbackCount < kSmallPageBuf) {
-            smallRollback[smallRollbackCount++] = MappedRollbackEntry{addr, size};
-        } else {
-            if (heapRollback.empty()) {
-                heapRollback.assign(smallRollback, smallRollback + smallRollbackCount);
-            }
-            heapRollback.push_back(MappedRollbackEntry{addr, size});
-        }
-    };
-    const auto rollbackCount = [&]() noexcept -> ULONG_PTR {
-        return static_cast<ULONG_PTR>(heapRollback.empty() ? smallRollbackCount : heapRollback.size());
-    };
-    const auto rollbackNewlyMapped = [&]() noexcept {
-        if (heapRollback.empty()) {
-            for (size_t ri = smallRollbackCount; ri > 0u; --ri) {
-                MapFailure rollbackFailure{};
-                UnmapRangeLocked(state, smallRollback[ri - 1u].addr,
-                                 smallRollback[ri - 1u].addr + smallRollback[ri - 1u].size, rollbackFailure);
-            }
-        } else {
-            for (auto rit = heapRollback.rbegin(); rit != heapRollback.rend(); ++rit) {
-                MapFailure rollbackFailure{};
-                UnmapRangeLocked(state, rit->addr, rit->addr + rit->size, rollbackFailure);
-            }
-        }
-    };
+    const auto* pages = prepared.Pages();
+    const SIZE_T hintPageSize = prepared.hintPageSize;
     const bool commitOnMap =
         (hintPageSize != 0u) &&
         (NumberOfPages <= (kDemandCommitBulkMapThresholdBytes / hintPageSize)) &&
         (static_cast<SIZE_T>(NumberOfPages) * hintPageSize < kDemandCommitBulkMapThresholdBytes);
     PreDrainDeferredUnmapsForContiguousLocked(state, curAddr, pages, NumberOfPages);
-    if (commitOnMap && hasMultipleMapRuns) {
+    if (commitOnMap && prepared.hasMultipleMapRuns) {
         BatchCommitDemandSectionsLocked(pages, nullptr, NumberOfPages);
     }
     ULONG_PTR mappedPages = 0;
@@ -1174,9 +1232,9 @@ PVOID WINAPI XMemMapPhysicalPages(
             if (!UnmapContiguousPagesLocked(
                     state, curAddr, zeroRun, hintPageSize, "contiguous-pfn0-unmap", caller,
                     PageArray, NumberOfPages, i, mappedPages,
-                    rollbackCount(), failure)) {
+                    rollback.Count(), failure)) {
                 const DWORD err = failure.error ? failure.error : GetLastError();
-                rollbackNewlyMapped();
+                rollback.UnmapNewViewsLocked(state);
                 lastError.Return(err);
                 return nullptr;
             }
@@ -1211,28 +1269,18 @@ PVOID WINAPI XMemMapPhysicalPages(
             ++runPages;
         }
 
-        const PhysicalPageRecord firstPage{
-            firstRes.pfn,
-            pinnedSections[firstRes.sectionPinIdx],
-            firstRes.sectionOffset,
-            firstRes.pageSize,
-            firstRes.win32Protect,
-            firstRes.originalFlags,
-            firstRes.allocationCaller,
-        };
+        const PhysicalPageRecord firstPage = prepared.PinnedPage(firstRes);
         const MapRequest request{"contiguous", caller, PageArray, NumberOfPages, i, firstPage.pfn,
-                                 runPages, mappedPages, rollbackCount()};
+                                 runPages, mappedPages, rollback.Count()};
         MapFailure failure{};
-        if (!MapContiguousRunLocked(
-                state, curAddr, firstPage, runPages, &request, failure, commitOnMap,
-                cachedRegion)) {
+        if (!rollback.MapLocked(state, curAddr, firstPage, runPages, request, failure, commitOnMap,
+                                cachedRegion)) {
             const DWORD err = failure.error ? failure.error : GetLastError();
-            rollbackNewlyMapped();
+            rollback.UnmapNewViewsLocked(state);
             lastError.Return(err);
-                return nullptr;
+            return nullptr;
         }
         const SIZE_T runBytes = static_cast<SIZE_T>(runPages) * firstPage.pageSize;
-        pushRollback(curAddr, runBytes);
         mappedPages += runPages;
         curAddr += runBytes;
         i += runPages;
@@ -1322,10 +1370,9 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
             DrainMergedVaIntervalsUnlocked(state, prePtr, preTotal);
         }
     }
-    SrwUniqueLock guard(state.mappingLock);
-    ScopedMappingBatch batchGen;
-
     if (!PageArray) {
+        SrwUniqueLock guard(state.mappingLock);
+        ScopedMappingBatch batchGen;
         for (ULONG_PTR i = 0; i < NumberOfPages;) {
             MapFailure failure{};
             const ULONG_PTR unmappedRun = UnmapScatterZeroRunLocked(
@@ -1341,93 +1388,28 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
         return TRUE;
     }
 
-    // Validate all PFNs first (duplicate PFNs are permitted to support aliasing).
-    // On Xbox Scarlett GDK, PageArray[i] == 0 (null PFN) unmaps VirtualAddresses[i] back to placeholder.
-    constexpr size_t kSmallScatterBuf = 64u;
-    ResolvedPhysPage smallPages[kSmallScatterBuf]{};
-    std::vector<ResolvedPhysPage> heapPages;
-    ResolvedPhysPage* pages = smallPages;
-    if (NumberOfPages > kSmallScatterBuf) {
-        heapPages.resize(static_cast<size_t>(NumberOfPages));
-        pages = heapPages.data();
+    PhysicalMapPreparation prepared;
+    if (!prepared.AllocatePages(NumberOfPages)) {
+        return lastError.Return(ERROR_NOT_ENOUGH_MEMORY);
     }
-    std::vector<std::shared_ptr<SectionBlock>> pinnedSections;
-    SIZE_T hintPageSize = 0;
-    {
-        SrwSharedLock physGuard(state.physicalLock);
-        const PhysicalAllocChunk* chunkHint = nullptr;
-        const SectionBlock* lastPinnedRaw = nullptr;
-        uint32_t lastPinIdx = 0u;
-        for (ULONG_PTR i = 0; i < NumberOfPages; ++i) {
-            if (PageArray[i] == 0) {
-                pages[static_cast<size_t>(i)] = ResolvedPhysPage{};
-                continue;
-            }
-            ULONG_PTR idx = 0;
-            const PhysicalAllocChunk* chunk = FindPhysicalPageLocked(state, PageArray[i], chunkHint, idx);
-            if (!chunk || !chunk->section) {
-                physGuard.unlock();
-                const MapRequest request{"scatter", caller, PageArray, NumberOfPages, i, PageArray[i], 1, 0, 0};
-                TracePhysicalMapFailure(state, request, reinterpret_cast<uintptr_t>(VirtualAddresses[i]), nullptr,
-                                        {"validate-pfn", ERROR_INVALID_PARAMETER});
-                return lastError.Return(ERROR_INVALID_PARAMETER);
-            }
-            if (hintPageSize == 0) {
-                hintPageSize = chunk->pageSize;
-            }
-            uint32_t pinIdx = lastPinIdx;
-            if (chunk->section.get() != lastPinnedRaw) {
-                pinIdx = PinSectionInList(pinnedSections, chunk->section);
-                lastPinnedRaw = chunk->section.get();
-                lastPinIdx = pinIdx;
-            }
-            pages[static_cast<size_t>(i)] = ResolvedPhysPage{
-                PageArray[i],
-                chunk->section.get(),
-                chunk->SectionOffsetForIndex(idx),
-                chunk->pageSize,
-                chunk->win32Protect,
-                chunk->originalFlags,
-                chunk->allocationCaller,
-                pinIdx,
-            };
-        }
+    PhysicalMapRollback rollback;
+    SrwUniqueLock guard(state.mappingLock);
+    ScopedMappingBatch batchGen;
+
+    // Resolve every nonzero PFN before changing any virtual mapping. Repeated
+    // PFNs are valid aliases, including when the targets are not contiguous.
+    ULONG_PTR failedIndex = 0u;
+    const auto prepareFailure = prepared.ResolveLocked<false>(state, PageArray, NumberOfPages, failedIndex);
+    if (prepareFailure.error != ERROR_SUCCESS) {
+        const MapRequest request{"scatter", caller, PageArray, NumberOfPages, failedIndex,
+                                 PageArray[failedIndex], 1, 0, 0};
+        TracePhysicalMapFailure(state, request, reinterpret_cast<uintptr_t>(VirtualAddresses[failedIndex]), nullptr,
+                                prepareFailure);
+        return lastError.Return(prepareFailure.error);
     }
 
-    struct MappedRollbackEntry {
-        uintptr_t addr = 0;
-        SIZE_T size = 0;
-    };
-    MappedRollbackEntry smallRollback[kSmallScatterBuf]{};
-    size_t smallRollbackCount = 0u;
-    std::vector<MappedRollbackEntry> heapRollback;
-    const auto pushRollback = [&](uintptr_t addr, SIZE_T size) {
-        if (heapRollback.empty() && smallRollbackCount < kSmallScatterBuf) {
-            smallRollback[smallRollbackCount++] = MappedRollbackEntry{addr, size};
-        } else {
-            if (heapRollback.empty()) {
-                heapRollback.assign(smallRollback, smallRollback + smallRollbackCount);
-            }
-            heapRollback.push_back(MappedRollbackEntry{addr, size});
-        }
-    };
-    const auto rollbackCount = [&]() noexcept -> ULONG_PTR {
-        return static_cast<ULONG_PTR>(heapRollback.empty() ? smallRollbackCount : heapRollback.size());
-    };
-    const auto rollbackNewlyMapped = [&]() noexcept {
-        if (heapRollback.empty()) {
-            for (size_t ri = smallRollbackCount; ri > 0u; --ri) {
-                MapFailure rollbackFailure{};
-                UnmapRangeLocked(state, smallRollback[ri - 1u].addr,
-                                 smallRollback[ri - 1u].addr + smallRollback[ri - 1u].size, rollbackFailure);
-            }
-        } else {
-            for (auto rit = heapRollback.rbegin(); rit != heapRollback.rend(); ++rit) {
-                MapFailure rollbackFailure{};
-                UnmapRangeLocked(state, rit->addr, rit->addr + rit->size, rollbackFailure);
-            }
-        }
-    };
+    const auto* pages = prepared.Pages();
+    const SIZE_T hintPageSize = prepared.hintPageSize;
     PreDrainDeferredUnmapsForScatterLocked(state, VirtualAddresses, pages, NumberOfPages);
     BatchCommitDemandSectionsLocked(pages, VirtualAddresses, NumberOfPages);
     ULONG_PTR mappedPages = 0;
@@ -1438,25 +1420,17 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
             MapFailure failure{};
             const ULONG_PTR unmappedRun = UnmapScatterZeroRunLocked(
                 state, VirtualAddresses, NumberOfPages, i, PageArray, pages, hintPageSize,
-                "scatter-pfn0-unmap", caller, mappedPages, rollbackCount(), failure);
+                "scatter-pfn0-unmap", caller, mappedPages, rollback.Count(), failure);
             if (unmappedRun == 0) {
                 const DWORD err = failure.error ? failure.error : GetLastError();
-                rollbackNewlyMapped();
+                rollback.UnmapNewViewsLocked(state);
                 return lastError.Return(err);
             }
             i += unmappedRun;
             continue;
         }
         const ResolvedPhysPage& firstRes = pages[static_cast<size_t>(i)];
-        const PhysicalPageRecord firstPage{
-            firstRes.pfn,
-            pinnedSections[firstRes.sectionPinIdx],
-            firstRes.sectionOffset,
-            firstRes.pageSize,
-            firstRes.win32Protect,
-            firstRes.originalFlags,
-            firstRes.allocationCaller,
-        };
+        const PhysicalPageRecord firstPage = prepared.PinnedPage(firstRes);
         // Map scatter pages individually (1 page = 1 independent view) rather than coalescing
         // into multi-page views: streaming pools unmap/remap individual 64 KiB scatter pages
         // concurrently while XCRDAPI or worker threads read/write adjacent pages, so keeping each
@@ -1471,17 +1445,14 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
         }
 
         const MapRequest request{"scatter", caller, PageArray, NumberOfPages, i, firstPage.pfn,
-                                 runPages, mappedPages, rollbackCount()};
+                                 runPages, mappedPages, rollback.Count()};
         MapFailure failure{};
-        if (!MapContiguousRunLocked(
-                state, addr, firstPage, runPages, &request, failure, /*commitOnMap=*/true,
-                cachedRegion)) {
+        if (!rollback.MapLocked(state, addr, firstPage, runPages, request, failure, /*commitOnMap=*/true,
+                                cachedRegion)) {
             const DWORD err = failure.error ? failure.error : GetLastError();
-            rollbackNewlyMapped();
+            rollback.UnmapNewViewsLocked(state);
             return lastError.Return(err);
         }
-        const SIZE_T runBytes = static_cast<SIZE_T>(runPages) * firstPage.pageSize;
-        pushRollback(addr, runBytes);
         mappedPages += runPages;
         i += runPages;
     }

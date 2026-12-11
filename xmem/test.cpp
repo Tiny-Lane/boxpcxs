@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -954,6 +955,68 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           api.XMemFreePhysicalPages(3, contiguous), "Contiguous identity cleanup failed");
     std::puts("PASS: canonical physical span across split views, aliases, holes and remaps");
     std::puts("PASS: Physical pages (64KiB/2MiB), scatter/pfn==0 unmap, CompatUpdateGpuPageMappings, and UMA bridge verified");
+    return true;
+}
+
+bool TestPhysicalMapBatchRollback(const XMemExports& api) {
+    // The final failing slot follows both inline and overflow journal entries.
+    constexpr ULONG_PTR kPages = 66u;
+    constexpr UINT64 kSentinel = 0x94A50DF8BB6288C1ull;
+    ULONG_PTR firstPfn = 0u;
+    ULONG_PTR secondPfn = 0u;
+    ULONG_PTR count = 1u;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxXMemStdBwPref, &count, &firstPfn) && count == 1u,
+          "Batch rollback primary page allocation failed");
+    count = 1u;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxXMemStdBwPref, &count, &secondPfn) && count == 1u,
+          "Batch rollback second section allocation failed");
+
+    auto* base = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(base && api.XMemMapPhysicalPages(base, 1u, &secondPfn) == base,
+          "Batch rollback sentinel mapping failed");
+    auto* sentinel = reinterpret_cast<volatile UINT64*>(base);
+    *sentinel = kSentinel;
+
+    PVOID addresses[kPages]{};
+    ULONG_PTR pfns[kPages]{};
+    for (ULONG_PTR i = 0u; i < kPages; ++i) {
+        addresses[i] = base + i * kPage64KiB;
+        pfns[i] = (i % 2u == 0u) ? firstPfn : secondPfn;
+    }
+    const auto isReserved = [](PVOID address) noexcept {
+        MEMORY_BASIC_INFORMATION info{};
+        return VirtualQuery(address, &info, sizeof(info)) == sizeof(info) && info.State == MEM_RESERVE;
+    };
+    pfns[kPages - 1u] = (std::numeric_limits<ULONG_PTR>::max)();
+    CHECK(!api.XMemMapPhysicalPages(base, kPages, pfns) && GetLastError() == ERROR_INVALID_PARAMETER &&
+          *sentinel == kSentinel && isReserved(addresses[1]),
+          "Contiguous invalid tail PFN replaced an existing view");
+    CHECK(!api.XMemMapPhysicalPagesScatter(addresses, kPages, pfns) &&
+          GetLastError() == ERROR_INVALID_PARAMETER && *sentinel == kSentinel && isReserved(addresses[1]),
+          "Scatter invalid tail PFN replaced an existing view");
+
+    CHECK(api.XMemMapPhysicalPages(base, 1u, nullptr) == base, "Batch rollback sentinel unmap failed");
+    pfns[kPages - 1u] = secondPfn;
+    auto* lastAddress = base + (kPages - 1u) * kPage64KiB;
+    addresses[kPages - 1u] = lastAddress + 1u;
+    CHECK(!api.XMemMapPhysicalPagesScatter(addresses, kPages, pfns) && GetLastError() == ERROR_INVALID_ADDRESS,
+          "Scatter did not report the failing misaligned tail view");
+    addresses[kPages - 1u] = lastAddress;
+    CHECK(std::all_of(addresses, addresses + kPages, isReserved),
+          "Scatter left mapped views after rollback past the inline journal");
+
+    pfns[1] = firstPfn;
+    pfns[2] = 0u;
+    CHECK(api.XMemMapPhysicalPagesScatter(addresses, 3u, pfns) && isReserved(addresses[2]),
+          "Scatter retry with repeated and zero PFNs failed");
+    *sentinel = kSentinel;
+    CHECK(*reinterpret_cast<volatile UINT64*>(addresses[1]) == kSentinel,
+          "Repeated PFNs did not share their backing after rollback");
+    CHECK(api.XMemMapPhysicalPagesScatter(addresses, 3u, nullptr) && VirtualFree(base, 0u, MEM_RELEASE) &&
+          api.XMemFreePhysicalPages(1u, &firstPfn) && api.XMemFreePhysicalPages(1u, &secondPfn),
+          "Batch rollback test cleanup failed");
+    std::puts("PASS: Contiguous and scatter invalid tails, large scatter rollback, aliases and zero PFNs");
     return true;
 }
 
@@ -2620,6 +2683,7 @@ int main() {
         TestAllocStatsTransferAndVirtualAlloc(api) &&
         TestSplitGraphicsPool(xmem, api) &&
         TestPhysicalPagesAndCompatBridge(xmem, api) &&
+        TestPhysicalMapBatchRollback(api) &&
         TestWriteWatch(xmem, api) &&
         TestGdkxAttributesAndRegionMetadata(xmem, api) &&
         TestPhysicalSectionAccounting(xmem, api) &&
