@@ -3,6 +3,7 @@ struct VertexOut
     float4 position : SV_Position;
     nointerpolation uint tag : TEXCOORD0;
     float t : TEXCOORD1;
+    nointerpolation float4 flatTag : TEXCOORD2;
 };
 
 VertexOut VSMain(uint vertex : SV_VertexID)
@@ -15,11 +16,15 @@ VertexOut VSMain(uint vertex : SV_VertexID)
     output.position = float4(xs[vertex], top ? 0.5 : -0.5, 0.0, 1.0);
     output.tag = top ? 17 : 99;
     output.t = top ? 0.0 : 1.0;
+    // A complete float row has no integer neighbor from which the geometry
+    // stage could infer this nointerpolation declaration.
+    output.flatTag = top ? float4(0.125, 0.25, 0.5, 0.75) : float4(0.5, 0.25, 0.125, 1.0);
     return output;
 }
 
 float4 PSMain(VertexOut input, uint primitive : SV_PrimitiveID, bool front : SV_IsFrontFace) : SV_Target0
 {
-    return float4(front ? 1.0 : 0.25, input.tag == 17 ? 1.0 : 0.0,
+    const bool flatTagMatches = all(input.flatTag == float4(0.125, 0.25, 0.5, 0.75));
+    return float4(front ? 1.0 : 0.25, input.tag == 17 && flatTagMatches ? 1.0 : 0.0,
         primitive == 0 ? input.t : (primitive == 1 ? 0.75 : 0.0), 1.0);
 }

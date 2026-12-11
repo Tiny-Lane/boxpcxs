@@ -12,6 +12,7 @@
 #include "rectlist_oracle_ps.generated.h"
 
 #include <dxgi1_4.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -1481,6 +1482,48 @@ pc_compat::test_runner::CaseResult CheckRectListCoverage()
     RectListGsCache gsCache;
     const auto gs = gsCache.GetOrSynthesize(kRectListOracleVs, kRectListOraclePs);
     if (!gs) return CaseResult::Fail("RECTLIST fixture GS synthesis failed");
+
+    RectListSignature vsSignature{};
+    if (!ParseVsOutputSignatureFromDxil(kRectListOracleVs, vsSignature)) {
+        return CaseResult::Fail("RECTLIST fixture VS signature parsing failed");
+    }
+    const auto tag = std::ranges::find_if(vsSignature.elements, [](const auto& element) {
+        return element.semanticName == "TEXCOORD" && element.semanticIndex == 2u;
+    });
+    if (tag == vsSignature.elements.end() || tag->componentType != D3D_REGISTER_COMPONENT_FLOAT32 ||
+        tag->mask != 0xFu || vsSignature.vsOutputModes[tag->registerIndex] != 2u) {
+        return CaseResult::Fail("RECTLIST fixture lost an explicit constant float from VS PSV0");
+    }
+    std::span<const uint8_t> psv;
+    if (!detail::FindDxbcChunk(gs->dxil, "PSV0", psv) || psv.size() < 56u) {
+        return CaseResult::Fail("RECTLIST generated GS has no PSV0 signature");
+    }
+    // The generated GS has no resources. Skip the runtime info, strings and
+    // semantic indices to check the interpolation encoded on both sides.
+    const size_t resourceCount = 4u + detail::ReadU32(psv.data());
+    if (resourceCount > psv.size() - 8u || detail::ReadU32(psv.data() + resourceCount) != 0u) {
+        return CaseResult::Fail("RECTLIST generated GS changed its resource-free contract");
+    }
+    const size_t indices = resourceCount + 8u + detail::ReadU32(psv.data() + resourceCount + 4u);
+    if (indices > psv.size() - 4u) return CaseResult::Fail("RECTLIST GS PSV0 indices are truncated");
+    const size_t strideAt = indices + 4u + 4ull * detail::ReadU32(psv.data() + indices);
+    if (strideAt > psv.size() - 4u) return CaseResult::Fail("RECTLIST GS PSV0 elements are truncated");
+    const size_t stride = detail::ReadU32(psv.data() + strideAt);
+    const size_t inputs = psv[4u + 28u], outputs = psv[4u + 29u];
+    const size_t firstElem = strideAt + 4u;
+    if (stride < 16u || inputs + outputs > (psv.size() - firstElem) / stride) {
+        return CaseResult::Fail("RECTLIST GS PSV0 element bounds are invalid");
+    }
+    const auto hasConstantTag = [&](size_t first, size_t count) {
+        for (size_t i = first; i < first + count; ++i) {
+            const auto* record = psv.data() + firstElem + i * stride;
+            if (record[9u] == tag->registerIndex && record[10u] == (0x40u | 4u)) return record[13u] == 1u;
+        }
+        return false;
+    };
+    if (!hasConstantTag(0u, inputs) || !hasConstantTag(inputs, outputs)) {
+        return CaseResult::Fail("RECTLIST GS did not preserve the float interpolation through both signatures");
+    }
 
     const auto serializeRoot = std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
         GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12SerializeRootSignature"));

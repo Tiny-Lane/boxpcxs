@@ -254,11 +254,73 @@ uint8_t ElementInterpolationMode(const RectListSignatureElement& elem) noexcept
 uint8_t SignatureInterpolationMode(const RectListSignature& sig,
                                    const RectListSignatureElement& element, bool isOutput) noexcept
 {
+    if (isOutput) {
+        const auto pixelMode = sig.psInputModes[element.registerIndex];
+        if (pixelMode != 0u) return static_cast<uint8_t>(pixelMode - 1u);
+    }
     // A PS can pack a nointerpolation float alongside SV_PrimitiveID. GS output
-    // must use one mode for that row; its input remains compatible with the VS.
+    // must use one mode for that row even when older PS metadata lacks modes.
     if (isOutput && sig.primitiveIdOutput &&
         element.registerIndex == sig.primitiveIdOutput->registerIndex) return 1u;
+    const auto vertexMode = sig.vsOutputModes[element.registerIndex];
+    if (vertexMode != 0u) return static_cast<uint8_t>(vertexMode - 1u);
     return ElementInterpolationMode(element);
+}
+
+// DXIL's OSG1 and ISG1 chunks carry allocation and semantics but omit
+// interpolation. Read the matching side of the PSVRuntimeInfo1 signature.
+bool ReadPsvInterpolationRows(std::span<const uint8_t> dxil, bool output,
+                              std::array<uint8_t, 32>& modes) noexcept
+{
+    std::span<const uint8_t> psv;
+    if (!FindDxbcChunk(dxil, "PSV0", psv)) return true;
+    bool truncated = false;
+    const auto consume = [&](size_t count, size_t stride = 1u) {
+        if (stride == 0u || count > psv.size() / stride) {
+            truncated = true;
+            return std::span<const uint8_t>{};
+        }
+        const auto bytes = psv.first(count * stride);
+        psv = psv.subspan(bytes.size());
+        return bytes;
+    };
+    const auto readDword = [&]() {
+        const auto bytes = consume(4u);
+        return bytes.empty() ? 0u : ReadU32Le(bytes.data());
+    };
+
+    const auto info = consume(readDword());
+    if (truncated) return false;
+    if (info.size() < 36u) return true; // PSVRuntimeInfo0 has no signature.
+    const size_t inputCount = info[28u];
+    const size_t outputCount = info[29u];
+    const size_t count = output ? outputCount : inputCount;
+    if (count == 0u) return true;
+
+    const uint32_t resources = readDword();
+    if (resources != 0u) consume(resources, readDword());
+    consume(readDword()); // PSV string table bytes
+    consume(readDword(), sizeof(uint32_t)); // semantic index table
+    const uint32_t stride = readDword();
+    if (stride < 16u) return false;
+    const auto elements = consume(inputCount + outputCount, stride);
+    if (truncated) return false;
+
+    const size_t first = output ? inputCount : 0u;
+    for (size_t i = first; i < first + count; ++i) {
+        const auto record = elements.subspan(i * stride, stride);
+        if ((record[10u] & 0x40u) == 0u) continue; // not packed
+        const size_t row = record[9u];
+        const size_t rows = record[8u];
+        const uint8_t mode = record[13u];
+        if (row >= modes.size() || rows == 0u || rows > modes.size() - row || mode > 7u) return false;
+        const auto encoded = static_cast<uint8_t>(mode + 1u);
+        for (auto& packedMode : std::span(modes).subspan(row, rows)) {
+            if (packedMode != 0u && packedMode != encoded) return false;
+            packedMode = encoded;
+        }
+    }
+    return true;
 }
 
 bool ElementUsesIntegerOps(const RectListSignatureElement& elem) noexcept
@@ -272,10 +334,7 @@ bool ElementIsFlatProvoking(const RectListSignatureElement& elem) noexcept
            elem.systemValueType == 4u || elem.systemValueType == 5u;
 }
 
-// DXIL / D3D12 requires all signature elements packed into the same register
-// row to share one interpolation mode. When an integer or nointerpolation
-// element shares a row with a float element, promote the whole row to Constant
-// (flatProvoking = true) so ISG1/OSG1/PSV0/DXIL stay 100% validator-compliant.
+// Without PSV0, infer one mode per row from the types OSG1 still exposes.
 void NormalizeRowInterpolationModes(RectListSignature& sig) noexcept
 {
     uint32_t flatRowMask = 0u;
@@ -288,7 +347,7 @@ void NormalizeRowInterpolationModes(RectListSignature& sig) noexcept
         return;
     }
     for (auto& e : sig.elements) {
-        if (e.registerIndex < 32u && e.systemValueType != 1u &&
+        if (e.registerIndex < 32u && sig.vsOutputModes[e.registerIndex] == 0u && e.systemValueType != 1u &&
             (flatRowMask & (1u << e.registerIndex)) != 0u) {
             e.flatProvoking = true;
         }
@@ -817,7 +876,6 @@ std::vector<uint8_t> EmitRectListGsBitcode(
         i8Needed.push_back(cols);
         i8Needed.push_back(MapComponentTypeToDxil(e.componentType));
         i8Needed.push_back(MapSystemValueToDxilSemanticKind(e.systemValueType));
-        i8Needed.push_back(ElementInterpolationMode(e));
     }
     std::sort(i32Needed.begin(), i32Needed.end());
     i32Needed.erase(std::unique(i32Needed.begin(), i32Needed.end()), i32Needed.end());
@@ -1300,6 +1358,12 @@ uint64_t ComputeRectListSignatureHash(const RectListSignature& signature) noexce
         const uint8_t flat = e.flatProvoking ? 1u : 0u;
         h = pc_compat::hash::Fnv1a64Update(h, &flat, sizeof(flat));
     }
+    const auto hasMode = [](uint8_t mode) { return mode != 0u; };
+    if (std::ranges::any_of(signature.vsOutputModes, hasMode) ||
+        std::ranges::any_of(signature.psInputModes, hasMode)) {
+        h = pc_compat::hash::Fnv1a64Update(h, signature.vsOutputModes.data(), signature.vsOutputModes.size());
+        h = pc_compat::hash::Fnv1a64Update(h, signature.psInputModes.data(), signature.psInputModes.size());
+    }
     return h;
 }
 
@@ -1404,6 +1468,10 @@ try
 
     outSignature.positionElementIndex = posIndex;
     outSignature.vectorCount = maxVec;
+    if (!ReadPsvInterpolationRows(vsDxil, true, outSignature.vsOutputModes)) {
+        outSignature = {};
+        return false;
+    }
     NormalizeRowInterpolationModes(outSignature);
     outSignature.canonicalHash = ComputeRectListSignatureHash(outSignature);
     return true;
@@ -1430,6 +1498,7 @@ bool ConfigureRectListPixelOutputs(
     if (offset < 8u || offset > inputs.size() || count > (inputs.size() - offset) / kParamBytes) {
         return false;
     }
+    if (!ReadPsvInterpolationRows(psDxil, false, sig.psInputModes)) return false;
 
     for (uint32_t i = 0; i < count; ++i) {
         const auto* input = inputs.data() + offset + i * kParamBytes;
