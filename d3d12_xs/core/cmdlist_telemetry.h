@@ -124,6 +124,7 @@ void IncBarriers() noexcept;
 void IncCopyMem() noexcept;
 void NoteSubmittedImportedCopies(UINT64 count, UINT64 bytes) noexcept;
 void IncFrameMarkers() noexcept;
+void IncDeferredFrameValue(std::uint8_t reason) noexcept;
 void IncCompletions() noexcept;
 void IncTimestamps() noexcept;
 void OnClose(const ActivePassSharedState* shared, bool failed) noexcept;

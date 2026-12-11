@@ -475,6 +475,9 @@ void GpuValueSyncHub::RecordBatchWrites(
                 index_.Record(w.resolvedAddress, w.value, w.is64Bit, producer);
                 if (w.needsDeferredPublish) sync_diag::Note(sync_diag::Producer, sync_diag::Ptr(producerQueue), w.resolvedAddress, w.value,
                     sync_diag::Ptr(publication.fence.Get()), publication.value, w.is64Bit, w.needsDeferredPublish);
+                if (w.needsDeferredPublish) sync_diag::Note(sync_diag::DeferredValueWrite,
+                    static_cast<UINT64>(w.deferredReason), sync_diag::Ptr(producerQueue), w.resolvedAddress,
+                    sync_diag::Ptr(publication.fence.Get()), publication.value, w.is64Bit ? 1ull : 0ull, 1ull);
             }
         } catch (...) {
             hr = E_OUTOFMEMORY;

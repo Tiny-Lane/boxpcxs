@@ -1214,16 +1214,24 @@ HRESULT RetainClearResourceFast(
     return S_OK;
 }
 
-HRESULT TryRecordNativeFrameValue(ScarlettCommandList& list, UINT64 address, UINT64 value, bool isDword)
+HRESULT TryRecordNativeFrameValue(ScarlettCommandList& list, UINT64 address, UINT64 value, bool isDword,
+                                 DeferredValueReason* outDeferredReason = nullptr)
 {
+    const auto noteReason = [&](DeferredValueReason reason) noexcept {
+        if (outDeferredReason) *outDeferredReason = reason;
+    };
     const UINT64 bytes = isDword ? sizeof(UINT32) : sizeof(UINT64);
     const auto type = GetCachedListType(&list);
-    if (!list.poolView || !scarlett_recording::detail::IsDirectOrCompute(type)) return S_FALSE;
+    if (!list.poolView || !scarlett_recording::detail::IsDirectOrCompute(type)) {
+        noteReason(DeferredValueReason::UnsupportedList);
+        return S_FALSE;
+    }
     for (const auto& write : list.deferredCompletionWrites) {
         const UINT64 olderBytes = write.isDword ? sizeof(UINT32) : sizeof(UINT64);
         if (write.address < address + bytes && address < write.address + olderBytes) {
             // The earlier value lands after GPU execution on this segment.
             // Keep overlapping later writes in the same ordered publisher.
+            noteReason(DeferredValueReason::SameListDeferredOverlap);
             return S_FALSE;
         }
     }
@@ -1237,9 +1245,13 @@ HRESULT TryRecordNativeFrameValue(ScarlettCommandList& list, UINT64 address, UIN
             }, &window);
         // A separate native mirror may own these bytes, including a resource
         // that is registered but has yet to materialize its native backing.
-        if (overlap != S_OK) return overlap;
+        if (overlap != S_OK) {
+            noteReason(DeferredValueReason::ResourceOverlap);
+            return overlap;
+        }
     }
     if (list.translatedPageDirectory && list.translatedPageDirectory->HasRawArenaOverlap(address, bytes)) {
+        noteReason(DeferredValueReason::ArenaOverlap);
         return S_FALSE;
     }
 
@@ -1256,7 +1268,10 @@ HRESULT TryRecordNativeFrameValue(ScarlettCommandList& list, UINT64 address, UIN
     if (!destination) {
         MEMORY_BASIC_INFORMATION region{};
         if (!VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) ||
-            region.Type != MEM_PRIVATE || !scarlett_inplace_detail::IsPageWritable(region.Protect)) return S_FALSE;
+            region.Type != MEM_PRIVATE || !scarlett_inplace_detail::IsPageWritable(region.Protect)) {
+            noteReason(DeferredValueReason::PageTypeOrProtection);
+            return S_FALSE;
+        }
 
         // The title keeps its private marker allocation alive through use and
         // replay. Import just the containing native page, even inside a large
@@ -1268,6 +1283,7 @@ HRESULT TryRecordNativeFrameValue(ScarlettCommandList& list, UINT64 address, UIN
             desc, &binding, nullptr, false, {}, L"Scarlett frame marker");
         if (FAILED(hr)) {
             if (hr == E_OUTOFMEMORY || queue_state_detail::IsDeviceRemovedHResult(hr)) return hr;
+            noteReason(DeferredValueReason::PageOpenFailed);
             return S_FALSE;
         }
         destination = binding.Resource();
@@ -1295,8 +1311,10 @@ HRESULT RecordFrameValue(ScarlettCommandList& list, UINT_PTR address, UINT64 val
         side->recordedValueWrites.push_back({resolved, value, !isDword, false});
         // Tracked XMem views need a physical write lease; guarded pages
         // need the existing publisher to disarm and notify CPU observers.
+        DeferredValueReason deferredReason = needsCpuPublication
+            ? DeferredValueReason::XmemOrProtected : DeferredValueReason::None;
         const HRESULT native = needsCpuPublication
-            ? S_FALSE : TryRecordNativeFrameValue(list, resolved, value, isDword);
+            ? S_FALSE : TryRecordNativeFrameValue(list, resolved, value, isDword, &deferredReason);
         if (FAILED(native)) {
             side->recordedValueWrites.pop_back();
             return native;
@@ -1309,6 +1327,8 @@ HRESULT RecordFrameValue(ScarlettCommandList& list, UINT_PTR address, UINT64 val
                 throw;
             }
             side->recordedValueWrites.back().needsDeferredPublish = true;
+            side->recordedValueWrites.back().deferredReason = deferredReason;
+            cmdlist_telemetry::IncDeferredFrameValue(static_cast<std::uint8_t>(deferredReason));
             deferred = true;
         }
     } catch (const std::bad_alloc&) {

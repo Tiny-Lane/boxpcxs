@@ -43,7 +43,11 @@ enum Kind : UINT32 {
     CaptureGeometryReadBinding = 83, CaptureGeometryCoverage = 84,
     CaptureSkinningWriteScope = 85,
     IndirectComputeProbe = 86, IndirectComputeSample = 87,
-    ValuePublicationPending = 88
+    ValuePublicationPending = 88,
+    // Deferred frame-value write: args are (reason, queue, address,
+    // publication fence, publication value, is64Bit, 1). Joinable with
+    // event 88 by (publication fence, publication value).
+    DeferredValueWrite = 89
 };
 
 // Native submission history must retain the producer of a stalled marker

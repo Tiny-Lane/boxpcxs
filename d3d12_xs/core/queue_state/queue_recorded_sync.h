@@ -53,11 +53,26 @@ constexpr bool ValueWaitSatisfiedByValue(
 
 } // namespace queue_sync_detail
 
+// Why a frame-value write was deferred to CPU publication instead of a
+// native GPU write. Recorded at the single decision point so held-queue
+// waits can be attributed without re-deriving the address classification.
+enum class DeferredValueReason : std::uint8_t {
+    None = 0,
+    XmemOrProtected = 1,
+    ResourceOverlap = 2,
+    ArenaOverlap = 3,
+    PageTypeOrProtection = 4,
+    PageOpenFailed = 5,
+    SameListDeferredOverlap = 6,
+    UnsupportedList = 7,
+};
+
 struct ScarlettRecordedValueWrite {
     std::uint64_t resolvedAddress = 0;
     std::uint64_t value = 0;
     bool is64Bit = true;
     bool needsDeferredPublish = false;
+    DeferredValueReason deferredReason = DeferredValueReason::None;
 };
 
 std::span<const ScarlettRecordedValueWait> RecordedCmdListValueWaits(

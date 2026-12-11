@@ -426,6 +426,7 @@ public:
         std::atomic<UINT64> importedCopies{0ull};
         std::atomic<UINT64> importedCopyBytes{0ull};
         std::atomic<UINT64> frameMarkers{0ull};
+        std::atomic<UINT64> deferredByReason[8]{};
         std::atomic<UINT64> completions{0ull};
         std::atomic<UINT64> timestamps{0ull};
         UINT64 pad_[4]{};
@@ -450,6 +451,12 @@ public:
         stripe.importedCopyBytes.fetch_add(bytes, std::memory_order_relaxed);
     }
     void IncFrameMarkers() noexcept { CurrentStripe().frameMarkers.fetch_add(1ull, std::memory_order_relaxed); }
+    void IncDeferredFrameValue(std::uint8_t reason) noexcept
+    {
+        if (reason < 8u) {
+            CurrentStripe().deferredByReason[reason].fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
     void IncCompletions() noexcept { CurrentStripe().completions.fetch_add(1ull, std::memory_order_relaxed); }
     void IncTimestamps() noexcept { CurrentStripe().timestamps.fetch_add(1ull, std::memory_order_relaxed); }
 
@@ -1343,7 +1350,8 @@ private:
                 "[pc_compat][cmdlist_counters] closes=%llu close_fail=%llu rec_fail=%llu clear_rtv=%llu "
                 "clear_dsv=%llu barriers=%llu copy_mem=%llu frame_markers=%llu completions=%llu timestamps=%llu "
                 "rb_q=%llu rb_pub=%llu rb_drop=%llu rb_fail=%llu rb_big=%llu rb_bytes=%llu "
-                "copy_mem_native=%llu copy_mem_native_bytes=%llu\n",
+                "copy_mem_native=%llu copy_mem_native_bytes=%llu "
+                "deferred_values=%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
                 ull(SumCounter(&CounterStripe::closes)), ull(SumCounter(&CounterStripe::closeFailures)),
                 ull(SumCounter(&CounterStripe::recordingFailures)), ull(SumCounter(&CounterStripe::clearRtvs)),
                 ull(SumCounter(&CounterStripe::clearDsvs)), ull(SumCounter(&CounterStripe::barriers)),
@@ -1351,7 +1359,10 @@ private:
                 ull(SumCounter(&CounterStripe::completions)), ull(SumCounter(&CounterStripe::timestamps)),
                 ull(rbStats.queued), ull(rbStats.published), ull(rbStats.droppedRemap),
                 ull(rbStats.failed), ull(rbStats.rejectedTooLarge), ull(rbStats.publishedBytes),
-                ull(SumCounter(&CounterStripe::importedCopies)), ull(SumCounter(&CounterStripe::importedCopyBytes))));
+                ull(SumCounter(&CounterStripe::importedCopies)), ull(SumCounter(&CounterStripe::importedCopyBytes)),
+                ull(SumDeferredReason(1u)), ull(SumDeferredReason(2u)), ull(SumDeferredReason(3u)),
+                ull(SumDeferredReason(4u)), ull(SumDeferredReason(5u)), ull(SumDeferredReason(6u)),
+                ull(SumDeferredReason(7u))));
 
             const UINT64 firstFailure = firstRecordingFailure_.load(std::memory_order_relaxed);
             if (firstFailure) {
@@ -1430,6 +1441,16 @@ private:
         UINT64 total = 0ull;
         for (const auto& stripe : stripes_) {
             total += (stripe.*member).load(std::memory_order_relaxed);
+        }
+        return total;
+    }
+
+    UINT64 SumDeferredReason(size_t reason) const noexcept
+    {
+        UINT64 total = 0ull;
+        if (reason >= 8u) return total;
+        for (const auto& stripe : stripes_) {
+            total += stripe.deferredByReason[reason].load(std::memory_order_relaxed);
         }
         return total;
     }
@@ -1705,6 +1726,10 @@ void NoteSubmittedImportedCopies(UINT64 count, UINT64 bytes) noexcept
     if (ShouldCollectTelemetryFileSamples()) GetTelemetryCollector().NoteSubmittedImportedCopies(count, bytes);
 }
 void IncFrameMarkers() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncFrameMarkers>(); }
+void IncDeferredFrameValue(std::uint8_t reason) noexcept
+{
+    if (ShouldCollectTelemetryFileSamples()) GetTelemetryCollector().IncDeferredFrameValue(reason);
+}
 void IncCompletions() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncCompletions>(); }
 void IncTimestamps() noexcept { IncrementTelemetryFileCounter<&InProcessTelemetryCollector::IncTimestamps>(); }
 

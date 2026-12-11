@@ -25,6 +25,11 @@ INDIRECT_MESH_STATISTICS, INDIRECT_MESH_RASTER_STATISTICS = 76, 77
 CAPTURE_GEOMETRY_READ, CAPTURE_GEOMETRY_COVERAGE, CAPTURE_SELECTED_COMPUTE_WRITE = 83, 84, 85
 COMPUTE_PROBE, COMPUTE_SAMPLE = 86, 87
 SIGNAL_PUBLICATION_PENDING, VALUE_PUBLICATION_PENDING = 48, 88
+DEFERRED_VALUE_WRITE = 89
+DEFERRED_REASONS = {
+    1: "xmem-or-protected", 2: "resource-overlap", 3: "arena-overlap",
+    4: "page-type", 5: "page-open", 6: "same-list-overlap", 7: "unsupported-list",
+}
 LIST_BUDGET = 1 << 27
 MAX_RECORD_COST = 1 << 26
 COUNTED, SECOND_FLAG = 0x100, 0x200
@@ -48,6 +53,14 @@ def entries(data):
 
 
 def describe_publication_waits(rows, limit):
+    # DeferredValueWrite (89) args: reason, queue, address, publication
+    # fence, publication value, is64Bit, 1. Join with event 88 by
+    # (publication fence, publication value) to name the producer class.
+    reasons = {}
+    for seq, kind, fields in rows:
+        if kind == DEFERRED_VALUE_WRITE:
+            reason, _queue, _address, publication, pub_target, _is64, _flag = fields
+            reasons[(publication, pub_target)] = DEFERRED_REASONS.get(reason, f"reason-{reason}")
     samples = []
     stages = Counter()
     for seq, kind, fields in rows:
@@ -72,7 +85,9 @@ def describe_publication_waits(rows, limit):
         return
     print("Publication blocker samples:", ", ".join(f"{stage}={count}" for stage, count in sorted(stages.items())))
     for seq, op, stage, queue, publication, pub_target, pub_completed, native, gpu_target, gpu_completed in samples[-limit:]:
-        print(f"publication {seq}: {op} queue=0x{queue:x} stage={stage} "
+        reason = reasons.get((publication, pub_target), "") if op == "value wait" else ""
+        reason_suffix = f" producer={reason}" if reason else ""
+        print(f"publication {seq}: {op} queue=0x{queue:x} stage={stage}{reason_suffix} "
               f"native=0x{native:x} completed={gpu_completed}/{gpu_target} "
               f"cpu=0x{publication:x} completed={pub_completed}/{pub_target}")
 
