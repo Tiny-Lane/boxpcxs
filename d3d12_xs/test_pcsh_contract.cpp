@@ -24,7 +24,8 @@
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
-constexpr char kPreciseClassificationProbe[] = "--pcsh-precise-classification-probe";
+constexpr char kPreciseClassificationOnProbe[] = "--pcsh-precise-classification-on";
+constexpr char kPreciseClassificationOffProbe[] = "--pcsh-precise-classification-off";
 constexpr char kGraphicsRootIndexOnProbe[] = "--pcsh-graphics-root-index-on";
 constexpr char kGraphicsRootIndexOffProbe[] = "--pcsh-graphics-root-index-off";
 constexpr size_t kHeader = 48u;
@@ -768,10 +769,8 @@ bool CheckStablePipelineLibraryContract()
 }
 } // namespace
 
-static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& baseline)
+static bool CheckPreciseDirectHeapRecordValidation(const std::vector<uint8_t>& baseline)
 {
-    using pc_compat::scarlett_compute::ClassifyComputeResourceAccess;
-    using pc_compat::translated_gfx::ClassifyGraphicsUavAccess;
     bool ok = true;
 
     // Contract: bit 11..14 require target flag bit 4, and sub-bits require sentinel bit 11.
@@ -826,10 +825,21 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
         ok = Check("valid resource-kind texture read record", validKind, Expected::Load) && ok;
     }
 
-    // Isolated in a child process whose startup environment selects the
-    // precise-direct-heap mode; the mode is latched at first read.
-    const bool preciseEnabled = PreciseDirectHeapEnabledByEnv();
-    if (preciseEnabled) {
+    return ok;
+}
+
+static bool TestPreciseDirectHeapClassification(bool expectedEnabled)
+{
+    using pc_compat::scarlett_compute::ClassifyComputeResourceAccess;
+    using pc_compat::translated_gfx::ClassifyGraphicsUavAccess;
+
+    // Check the latched startup mode before selecting independent expectations.
+    if (const bool actual = PreciseDirectHeapEnabledByEnv(); actual != expectedEnabled) {
+        std::printf("FAIL precise direct heap startup: expected=%d actual=%d\n", expectedEnabled, actual);
+        return false;
+    }
+    bool ok = true;
+    if (expectedEnabled) {
     const uint32_t tableOnly = kFeatDirectHeap | kFeatSlotStrides | kFeatPreciseDirectHeapClass;
     ok = !UsesDirectResourceHeap(tableOnly) && !UsesDirectResourceHeapUav(tableOnly) &&
          !UsesDirectResourceHeapBufferRead(tableOnly) && !UsesDirectResourceHeapTextureRead(tableOnly) &&
@@ -976,7 +986,8 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
         ok = legacyFallback.opaqueBufferUavAccess && legacyFallback.opaqueUavOrdering && ok;
     }
 
-    std::printf("%s precise direct heap classification and A/B fallback\n", ok ? "PASS" : "FAIL");
+    std::printf("%s precise direct heap classification and A/B fallback (startup=%d)\n",
+        ok ? "PASS" : "FAIL", expectedEnabled);
     return ok;
 }
 
@@ -1674,8 +1685,11 @@ bool CheckGraphicsRootIndexGate(bool expectedEnabled)
 
 int main(int argc, char** argv)
 {
-    if (argc == 2 && std::string_view(argv[1]) == kPreciseClassificationProbe) {
-        return TestPreciseDirectHeapClassification(MakePack()) ? 0 : 1;
+    if (argc == 2 && std::string_view(argv[1]) == kPreciseClassificationOnProbe) {
+        return TestPreciseDirectHeapClassification(true) ? 0 : 1;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == kPreciseClassificationOffProbe) {
+        return TestPreciseDirectHeapClassification(false) ? 0 : 1;
     }
     if (argc == 2 && std::string_view(argv[1]) == kGraphicsRootIndexOnProbe) {
         return CheckGraphicsRootIndexGate(true) ? 0 : 1;
@@ -1780,13 +1794,13 @@ int main(int argc, char** argv)
         {"precise_direct_heap_classification", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "Precise direct-heap feature flags and A/B fallback",
          [&](const tr::CaseContext&) {
-             return wrap(pc_compat::test_fixtures::RunSelfWithEnvironment(
-                             L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1",
-                             tr::Utf8ToWide(kPreciseClassificationProbe), 15000u) &&
-                         pc_compat::test_fixtures::RunSelfWithEnvironment(
-                             L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"0",
-                             tr::Utf8ToWide(kPreciseClassificationProbe), 15000u),
-                         "precise direct heap classification failed");
+             constexpr wchar_t env[] = L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP";
+             const bool records = CheckPreciseDirectHeapRecordValidation(ensureBaseline());
+             const bool on = pc_compat::test_fixtures::RunSelfWithEnvironment(
+                 env, L"1", tr::Utf8ToWide(kPreciseClassificationOnProbe), 15000u);
+             const bool off = pc_compat::test_fixtures::RunSelfWithEnvironment(
+                 env, L"0", tr::Utf8ToWide(kPreciseClassificationOffProbe), 15000u);
+             return wrap(records && on && off, "precise direct heap classification failed");
          }},
         {"slot_view_addresses_gpu_oracle", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "kFeatSlotViewAddresses (t251, space1) PCSH contract and WARP GPU readback oracle",
