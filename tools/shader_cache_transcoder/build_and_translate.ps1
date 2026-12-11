@@ -23,6 +23,7 @@ param(
     [ValidateRange(0, 64)]
     [int]$Jobs = 0,
     [switch]$SkipValidate,
+    [switch]$AllowPartial,
     [switch]$BuildOnly,
     [switch]$SkipBuild
 )
@@ -143,6 +144,7 @@ try {
     if ($filterHashPath) { $cliArgs += @('--filter-hashes', $filterHashPath) }
     if ($Rdna) { $cliArgs += '--rdna' }
     if (-not $SkipValidate) { $cliArgs += '--validate' }
+    if ($AllowPartial) { $cliArgs += '--allow-partial' }
 
     Write-Host "[shader_cache_transcoder] Running offline translation -> $OutDir\$PackName"
     & $exe @cliArgs @InputPath

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -19,9 +18,9 @@ use victory_shader::{Container, HwStage, RootType, ShaderError};
 #[cfg(test)]
 use victory_shader::{NativeProgram, ResourceType, resource::Source};
 
+mod pack;
+
 const PCSH_MAGIC: &[u8; 4] = b"PCSH";
-const PACK_MAGIC: &[u8; 8] = b"PCSHPK01";
-const PCSH_VERSION: u32 = 1;
 const PCSH_RECORD_VERSION: u32 = 2;
 const PCSH_HALF_VIEWS_RECORD_VERSION: u32 = 3;
 const PCSH_HWRT_RECORD_VERSION: u32 = 4;
@@ -723,6 +722,25 @@ struct LinkedMeshSummary {
     covered_meshes: HashSet<[u8; 32]>,
 }
 
+fn mesh_pair_key(mesh_sha: &[u8; 32], pixel_sha: &[u8; 32]) -> [u8; 32] {
+    let mut pair_input = b"PCSH-MESH-PAIR-1".to_vec();
+    pair_input.extend_from_slice(mesh_sha);
+    pair_input.extend_from_slice(pixel_sha);
+    sha256(&pair_input)
+}
+
+fn has_mesh_pair(records: &[TranslatedRecord], mesh_sha: &[u8; 32], pixel_sha: &[u8; 32]) -> bool {
+    let has_stage = |stage, sha: &[u8; 32]| records
+        .binary_search_by_key(&(stage_code(stage), *sha), |rec| (rec.stage, rec.sha256))
+        .is_ok();
+    let depth_only = *pixel_sha == [0; 32];
+    if has_stage(HwStage::Ms, mesh_sha) && (depth_only || has_stage(HwStage::Ps, pixel_sha)) {
+        return true;
+    }
+    let key = mesh_pair_key(mesh_sha, pixel_sha);
+    has_stage(HwStage::Ms, &key) && (depth_only || has_stage(HwStage::Ps, &key))
+}
+
 fn link_mesh_pairs_parallel(
     raw_pairs: &[([u8; 32], [u8; 32])],
     containers: &[FoundContainer],
@@ -870,10 +888,7 @@ fn link_mesh_pairs_parallel(
                             continue;
                         }
                     };
-                    let mut pair_input = b"PCSH-MESH-PAIR-1".to_vec();
-                    pair_input.extend_from_slice(&mesh_sha);
-                    pair_input.extend_from_slice(&pixel_sha);
-                    let key = sha256(&pair_input);
+                    let key = mesh_pair_key(&mesh_sha, &pixel_sha);
                     for (source, shader) in stages {
                         let (feature_mask, record_bytes) = encode_pcsh_record(
                             key,
@@ -942,6 +957,7 @@ fn main() {
     let mut view_heap_limit_explicit: bool = false;
     let mut raw_views_base: u32 = 0;
     let mut validate: bool = false;
+    let mut allow_partial: bool = false;
     let mut jobs: usize = std::thread::available_parallelism().map_or(8, |n| n.get());
 
     let mut i = 1;
@@ -980,6 +996,7 @@ fn main() {
                 raw_views_base = args[i].parse().expect("valid --raw-views-base");
             }
             "--validate" => { validate = true; }
+            "--allow-partial" => { allow_partial = true; }
             "--jobs" => { i += 1; jobs = args[i].parse().expect("valid --jobs"); }
             other => { inputs.push(PathBuf::from(other)); }
         }
@@ -988,7 +1005,7 @@ fn main() {
 
     if out_dir.as_os_str().is_empty() || inputs.is_empty() {
         eprintln!(
-            "Usage: pc_compat_shader_transcoder --out <dir> [--pack-name shaders_rtx4070.pcshp] [--mesh-pairs <tsv>] [--no-auto-link-mesh-depth] [--auto-link-mesh-suffix] [--half-views] [--dump-half-views] [--no-bvh-empty-branch] [--shader-opt 63] [--filter-hashes <file>] [--max-wave 32] [--rdna] [--view-heap-limit 999999] [--raw-views-base 0] [--validate] [--jobs N] <input_files...>"
+            "Usage: pc_compat_shader_transcoder --out <dir> [--pack-name shaders_rtx4070.pcshp] [--mesh-pairs <tsv>] [--no-auto-link-mesh-depth] [--auto-link-mesh-suffix] [--half-views] [--dump-half-views] [--no-bvh-empty-branch] [--shader-opt 63] [--filter-hashes <file>] [--max-wave 32] [--rdna] [--view-heap-limit 999999] [--raw-views-base 0] [--validate] [--allow-partial (new destination only)] [--jobs N] <input_files...>"
         );
         std::process::exit(2);
     }
@@ -999,6 +1016,10 @@ fn main() {
     }
     if auto_link_mesh_suffix && !validate {
         eprintln!("ERROR: --auto-link-mesh-suffix requires --validate");
+        std::process::exit(2);
+    }
+    if !matches!(max_wave, 32 | 64) {
+        eprintln!("ERROR: PCSH runtime supports --max-wave 32 or 64");
         std::process::exit(2);
     }
     let (view_heap_limit, raw_views_base) =
@@ -1051,19 +1072,27 @@ fn main() {
     let t0 = Instant::now();
     let mut seen = HashSet::<[u8; 32]>::new();
     let mut containers = Vec::<FoundContainer>::new();
+    let mut failed_inputs = 0usize;
     for input in &inputs {
         match scan_file(input, &mut seen, &mut containers) {
             Ok((added, dupes)) => {
                 println!("Scanned {}: {} unique DXBC ({} duplicates skipped)", input.display(), added, dupes);
             }
-            Err(e) => { eprintln!("WARN: {e}"); }
+            Err(e) => {
+                failed_inputs += 1;
+                eprintln!("ERROR: {e}");
+            }
         }
     }
     // An explicit pipeline pair is a dependency, not a standalone shader hash.
     // Read manifests once before filtering so both stages remain available for linking.
     let mut pair_requests = mesh_pairs.as_deref().map(read_shader_pair_manifest)
         .transpose().expect("read --mesh-pairs").unwrap_or_default();
+    pair_requests.sort_unstable();
+    pair_requests.dedup();
+    let explicit_pair_count = pair_requests.len();
 
+    let mut missing_filter_queries = 0usize;
     if let Some(ref fpath) = filter_hashes {
         let text = fs::read_to_string(fpath).expect("read --filter-hashes");
         let mut wanted = HashSet::<[u8; 32]>::new();
@@ -1088,6 +1117,17 @@ fn main() {
         containers.retain(|c| wanted.contains(&c.sha256) ||
             (!wanted_blake3.is_empty() && wanted_blake3.contains(c.blake3())));
         println!("Filtered to {} containers matching {} SHA-256 hashes and {} BLAKE3 prefixes from {} and explicit pipeline dependencies", containers.len(), wanted.len(), wanted_blake3.len(), fpath.display());
+        let check_prefixes = !wanted_blake3.is_empty();
+        for c in &containers {
+            wanted.remove(&c.sha256);
+            if check_prefixes {
+                wanted_blake3.remove(c.blake3());
+            }
+        }
+        missing_filter_queries = wanted.len() + wanted_blake3.len();
+        if missing_filter_queries != 0 {
+            eprintln!("WARN: {missing_filter_queries} requested shader identities were not found");
+        }
     }
     let lds_mesh_free = emit::lds_mesh_free();
     let face_matches = AtomicUsize::new(0);
@@ -1379,48 +1419,30 @@ fn main() {
 
     fs::create_dir_all(&out_dir).expect("create out dir");
     let pack_path = out_dir.join(&pack_name);
-    // The runtime rejects zero-entry packs. Keep any existing usable pack
-    // untouched when all translations failed, but still write the diagnostics.
-    let pack_bytes = if records.is_empty() {
-        0
-    } else {
-        let file = File::create(&pack_path).expect("create pack file");
-        let mut w = BufWriter::with_capacity(1 << 20, file);
-        let index_offset: u64 = 48;
-        let index_entry_size: u64 = 68;
-        let payload_offset: u64 = index_offset + (records.len() as u64) * index_entry_size;
-
-        w.write_all(PACK_MAGIC).unwrap();
-        w.write_all(&PCSH_VERSION.to_le_bytes()).unwrap();
-        w.write_all(&(records.len() as u32).to_le_bytes()).unwrap();
-        w.write_all(&target_flags.to_le_bytes()).unwrap();
-        w.write_all(&view_heap_limit.to_le_bytes()).unwrap();
-        w.write_all(&raw_views_base.to_le_bytes()).unwrap();
-        w.write_all(&0u32.to_le_bytes()).unwrap();
-        w.write_all(&index_offset.to_le_bytes()).unwrap();
-        w.write_all(&payload_offset.to_le_bytes()).unwrap();
-
-        let mut cursor = payload_offset;
-        for r in &records {
-            w.write_all(&r.sha256).unwrap();
-            w.write_all(&r.dxbc_hash).unwrap();
-            w.write_all(&r.stage.to_le_bytes()).unwrap();
-            w.write_all(&r.feature_mask.to_le_bytes()).unwrap();
-            w.write_all(&cursor.to_le_bytes()).unwrap();
-            w.write_all(&(r.record_bytes.len() as u32).to_le_bytes()).unwrap();
-            let rec_len = r.record_bytes.len() as u64;
-            cursor += (rec_len + 3) & !3;
-        }
-
-        let zeros = [0u8; 4];
-        for r in &records {
-            w.write_all(&r.record_bytes).unwrap();
-            let pad = (4 - (r.record_bytes.len() % 4)) % 4;
-            if pad > 0 { w.write_all(&zeros[..pad]).unwrap(); }
-        }
-        w.flush().unwrap();
-        fs::metadata(&pack_path).expect("read pack size").len()
-    };
+    let pack_parent = pack_path.parent().expect("pack output directory");
+    if pack_parent.canonicalize().is_ok_and(|dir| out_dir.canonicalize().is_ok_and(|out| out == dir))
+        && pack_path.file_name().is_some_and(|name| {
+            ["summary.txt", "failures.tsv", "half_views.tsv"]
+                .iter().any(|report| name.eq_ignore_ascii_case(std::ffi::OsStr::new(report)))
+        })
+    {
+        eprintln!("ERROR: pack destination conflicts with an output report");
+        std::process::exit(2);
+    }
+    // Oversized standalone mesh shaders can be recovered by validated linked
+    // records. Explicit pairs still need both of their requested stages.
+    let missing_shaders = failures.iter().filter(|(index, _)| {
+        !linked_summary.covered_meshes.contains(&containers[*index].sha256)
+    }).count();
+    let missing_pairs = pair_requests[..explicit_pair_count].iter()
+        .filter(|(mesh, pixel)| !has_mesh_pair(&records, mesh, pixel)).count();
+    let incomplete = missing_shaders != 0 || missing_pairs != 0 || missing_filter_queries != 0;
+    let can_publish = failed_inputs == 0 && !records.is_empty() && (!incomplete || allow_partial);
+    let pack_layout = can_publish.then(|| pack::PackLayout::new(
+        &records, target_flags, view_heap_limit, raw_views_base,
+    ));
+    let pack_bytes = pack_layout.as_ref().and_then(|layout| layout.as_ref().ok())
+        .map_or(0, pack::PackLayout::size);
     let stage_name = |st: u32| match st {
         0 => "PS", 1 => "VS", 2 => "GS", 5 => "CS", 13 => "MS", _ => "OTHER",
     };
@@ -1449,8 +1471,10 @@ fn main() {
     let _ = writeln!(&mut report, "Offline Translated Shader Cache Summary");
     let _ = writeln!(&mut report, "=======================================");
     let _ = writeln!(&mut report, "Pack file         : {}{}", pack_path.display(),
-        if records.is_empty() { " (not written; no valid records)" } else { "" });
+        if pack_bytes == 0 { " (not published)" } else { "" });
     let _ = writeln!(&mut report, "Pack size         : {:.2} MiB ({} bytes)", pack_bytes as f64 / (1024.0 * 1024.0), pack_bytes);
+    let _ = writeln!(&mut report,
+        "Missing coverage  : input_files={failed_inputs}, requested_ids={missing_filter_queries}, shaders={missing_shaders}, explicit_pairs={missing_pairs}");
     let _ = writeln!(&mut report, "Raw DXIL total    : {:.2} MiB", total_dxil_bytes as f64 / (1024.0 * 1024.0));
     let _ = writeln!(&mut report, "Target settings   : max_wave={}, rdna={}, view_heap_limit={}, raw_views={}, half_views={}, bvh_empty_branch={}, hw_rt={}, shader_opt={} (wide={}, hoist={}), lds_mesh_free={}, face_lds_exempt={}/25, validated={}", max_wave, rdna, view_heap_limit, raw_views_base, half_views, bvh_empty_branch, hw_rt, active_shader_opt, opt_wide, opt_hoist, lds_mesh_free, face_matches.load(Ordering::Relaxed), validate);
     let _ = writeln!(&mut report, "Timing            : scan={:.2}s, translate={:.2}s ({} threads)", scan_secs, translate_secs, jobs);
@@ -1601,10 +1625,24 @@ fn main() {
 
     fs::write(out_dir.join("summary.txt"), &report).expect("write summary.txt");
     println!("\n{report}");
-    if records.is_empty() {
-        eprintln!("ERROR: no valid shader records; existing pack was not modified");
+    // All diagnostics have landed before this final operation can replace the
+    // destination. Failed generation or reporting leaves the old pack intact.
+    let Some(pack_layout) = pack_layout else {
+        if records.is_empty() {
+            eprintln!("ERROR: no valid shader records; existing pack was not modified");
+        } else if failed_inputs != 0 {
+            eprintln!("ERROR: input read failed; existing pack was not modified");
+        } else {
+            eprintln!("ERROR: incomplete translation; use --allow-partial with a new output path to retain a candidate");
+        }
+        std::process::exit(1);
+    };
+    let mode = if incomplete { pack::PublishMode::FreshOnly } else { pack::PublishMode::Replace };
+    if let Err(err) = pack_layout.and_then(|layout| layout.publish(&pack_path, &records, mode)) {
+        eprintln!("ERROR: publish {}: {err}", pack_path.display());
         std::process::exit(1);
     }
+    println!("Published {}{}", pack_path.display(), if incomplete { " (partial candidate)" } else { "" });
 }
 
 #[cfg(test)]

@@ -51,8 +51,11 @@ run. `-Jobs` controls both Cargo and shader translation parallelism.
 Match its SHA-256 column against the runtime shader audit to identify the
 reason for a particular pack miss. With `VICTORY_DESC_WHY=1`, descriptor-data
 failures also report the tracked root parameter and the live descriptor dword
-consumers. If no valid records remain, the transcoder writes the reports,
-returns a failure exit code, and leaves any existing pack unchanged.
+consumers. A complete translation writes to a temporary file beside its
+destination, verifies the records and index, then atomically publishes the
+pack. Incomplete translation or publication failure leaves the existing pack
+available and returns a failure exit code. For diagnostics, `-AllowPartial`
+can retain valid records at a new path while returning failure.
 
 With `PC_COMPAT_D3D12_SHADER_AUDIT=1`, the runtime writes a `*.mesh_pairs.tsv`
 manifest for mesh pipelines whose standalone stage is absent from the pack.
