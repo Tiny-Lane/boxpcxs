@@ -1893,6 +1893,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                         pc_compat::ScarlettIndirectClampPass::kMeshStatisticsOffset};
                 }
             }
+            IUnknown* selectedDrawProbe = plan.hasPs
+                ? CaptureSelectedGraphicsBefore(*this, plan.psSha256, targetPso, recentOpTotal - 1u) : nullptr;
             const bool recorded = gfx::TryRecordTranslatedExecuteIndirect(
                 ctx, preparedSig.nativeCmdSig.Get(), chunkCount,
                 indirectClampScratch->Arguments(), clampedOffset,
@@ -1901,6 +1903,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 isMesh, isIndexed, g_translatedIndirectGfxCounters, &reason,
                 /*clampDispatchedPso=*/!appendedClamp,
                 /*signatureMutatesState=*/false, statistics.heap ? &statistics : nullptr);
+            if (recorded) CaptureSelectedGraphicsAfter(*this, selectedDrawProbe);
             if (recorded && sampleMesh && statistics.heap) {
                 indirectClampScratch->SetMeshStatisticsProbe(statsReadback.Get());
             }

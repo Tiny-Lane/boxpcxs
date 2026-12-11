@@ -241,6 +241,7 @@ int wmain(int argc, wchar_t** argv)
             SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_DIR", output.c_str()) &&
             SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE", L"1") &&
             SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE_SHADER", kFixtureExposureDigest) &&
+            SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_GRAPHICS_SHADER", kFixtureExposureDigest) &&
             SetEnvironmentVariableW(L"PC_COMPAT_D3D12_CAPTURE_PRESENT_MAX_WIDTH", L"1280"),
             "process-local headless probe configuration");
     Require(Probe::WantsExposureTarget(), "targeted exposure probe is opt-in");
@@ -391,6 +392,21 @@ int wmain(int argc, wchar_t** argv)
     Require(std::all_of(numericLeases.begin(), numericLeases.end(), [](const auto& lease) { return lease != nullptr; }),
         "record each small, depth, array and volume probe");
 
+    constexpr std::array<float, 4> selectedAfterClear{0.125f, 2.f, 8.f, 1.f};
+    Require(!Probe::TryRecordSelectedGraphicsBefore(*device, *commands.Get(), kFixtureBucket,
+                *exposureRtv.Get(), exposureView.Format, 1u, 31ull, wrongShader, 48u, commands.Get()),
+        "selected graphics capture rejects a different full SHA");
+    auto selected = Probe::TryRecordSelectedGraphicsBefore(*device, *commands.Get(), kFixtureBucket,
+        *exposureRtv.Get(), exposureView.Format, 1u, 31ull, fixtureShader, 48u, commands.Get());
+    Require(selected && selected->probeSeq == 18u, "selected draw reserves independent paired slot");
+    commands->ClearRenderTargetView(exposureHandle, selectedAfterClear.data(), 0u, nullptr);
+    Require(Probe::RecordSelectedGraphicsAfter(*device, *commands.Get(), *selected.Get()) &&
+        !Probe::RecordSelectedGraphicsAfter(*device, *commands.Get(), *selected.Get()) &&
+        selected->targets[0].sourceObject == selected->targets[1].sourceObject &&
+        selected->targets[0].writerDigest == selected->targets[1].writerDigest &&
+        selected->targets[0].writerOp == selected->targets[1].writerOp &&
+        selected->targets[0].subresource == selected->targets[1].subresource,
+        "one lease records two distinct copies of the same RTV identity around a native write");
     Require(SUCCEEDED(commands->Close()), "native list closes");
     ID3D12CommandList* const lists[]{commands.Get()};
     queue->ExecuteCommandLists(1u, lists);
@@ -404,6 +420,8 @@ int wmain(int argc, wchar_t** argv)
         Require(Probe::TryStampFence(lease.Get(), fence.Get(), kFenceValue, {}, queue.Get()),
             "stamp actual queue and retired submission value on numeric lease");
     }
+    Require(Probe::TryStampFence(selected.Get(), fence.Get(), kFenceValue, {}, queue.Get()),
+        "paired snapshot has one actual submission fence");
     Require(SUCCEEDED(fixtures::WaitForNativeFence(fence.Get(), kFenceValue, 10000u, nullptr, device)) &&
             fence->GetCompletedValue() == kFenceValue,
             "single real native fence safely covers both copies");
@@ -422,7 +440,11 @@ int wmain(int argc, wchar_t** argv)
     CheckComputeRaw(output, L"pass_f0001_p1_s16_exposure_rt.raw", rtvWords);
     CheckComputeRaw(output, L"pass_f0001_p1_s17_exposure_rt.raw", rtvWords);
     CheckNumericSidecar(output);
-    std::puts("PASS: native 1x1 float, RGB9E5, D24S8, R32_UINT array and selected volume slice");
+    selected.Reset();
+    CheckComputeRaw(output, L"pass_f0001_p1_s18_draw_rt_before.raw", rtvWords);
+    CheckComputeRaw(output, L"pass_f0001_p1_s18_draw_rt_after.raw",
+        std::bit_cast<std::array<UINT, 4>>(selectedAfterClear));
+    std::puts("PASS: native 1x1 float, RGB9E5, D24S8, R32_UINT array, selected volume slice and exact paired draw-target bytes");
     if (ownsOutput) {
         std::error_code cleanupError;
         std::filesystem::remove_all(output, cleanupError);

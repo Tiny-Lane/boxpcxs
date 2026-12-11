@@ -1009,8 +1009,10 @@ struct ScarlettPassProbeCapture final {
     static constexpr UINT kFirstComputeSlot = kCloseProbeSlots + kExternalProbeSlots;
     static constexpr UINT kExposureProbeSlot = kFirstComputeSlot + kSmallComputeSlots + kVolumeComputeSlots;
     static constexpr UINT kExposureProbeSlots = 2u;
-    static constexpr UINT kMaxProbesPerFrame = kExposureProbeSlot + kExposureProbeSlots;
-    enum class ProbeKind { Close, External, SmallCompute, VolumeCompute, Exposure, CloseHdr };
+    static constexpr UINT kSelectedGraphicsProbeSlot = kExposureProbeSlot + kExposureProbeSlots;
+    static constexpr UINT kSelectedGraphicsProbeSlots = 2u;
+    static constexpr UINT kMaxProbesPerFrame = kSelectedGraphicsProbeSlot + kSelectedGraphicsProbeSlots;
+    enum class ProbeKind { Close, External, SmallCompute, VolumeCompute, Exposure, CloseHdr, SelectedGraphics };
 
     using ShaderDigest = std::array<uint8_t, 32u>;
 
@@ -1128,6 +1130,16 @@ struct ScarlettPassProbeCapture final {
         return enabled && IsEnabled();
     }
 
+    static bool IsSelectedGraphicsShader(const ShaderDigest& shader) noexcept {
+        static const auto selected = []() noexcept -> std::optional<ShaderDigest> {
+            wchar_t raw[65]{};
+            const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_GRAPHICS_SHADER", raw,
+                static_cast<DWORD>(std::size(raw)));
+            return ParseExposureDigest(raw, len);
+        }();
+        return selected && shader == *selected && IsEnabled();
+    }
+
     static UINT ReserveProbe(ScarlettCaptureFrame frame, ProbeKind kind) noexcept {
         const UINT slot = FrameSlot(frame.scene);
         if (!frame.present || slot >= kMaxTargetFrames || !OutputDir()) return kMaxProbesPerFrame;
@@ -1141,6 +1153,7 @@ struct ScarlettPassProbeCapture final {
             std::atomic<UINT> smallCompute{0u};
             std::atomic<UINT> volumeCompute{0u};
             std::atomic<UINT> exposure{0u};
+            std::atomic<UINT> selectedGraphics{0u};
         };
         static std::array<Counters, kMaxTargetFrames> counters{};
         auto& counter = counters[slot];
@@ -1172,6 +1185,11 @@ struct ScarlettPassProbeCapture final {
             used = &counter.exposure;
             first = kExposureProbeSlot;
             limit = kExposureProbeSlots;
+            break;
+        case ProbeKind::SelectedGraphics:
+            used = &counter.selectedGraphics;
+            first = kSelectedGraphicsProbeSlot;
+            limit = kSelectedGraphicsProbeSlots;
             break;
         }
         UINT next = used->load(std::memory_order_relaxed);
@@ -1818,6 +1836,58 @@ struct ScarlettPassProbeCapture final {
         Microsoft::WRL::ComPtr<IUnknown> out;
         out.Attach(lease);
         return out;
+    }
+
+    // Capture the actual bound RTV immediately around one selected native draw.
+    // Both snapshots share a recording lease and retirement identity; a missing
+    // post snapshot means the draw was rejected or its state was not proven.
+    static Microsoft::WRL::ComPtr<ProbeLease> TryRecordSelectedGraphicsBefore(
+        ID3D12Device& dev, ID3D12GraphicsCommandList& cmd, ScarlettCaptureFrame frame,
+        ID3D12Resource& resource, DXGI_FORMAT format, UINT subresource, UINT64 bindingToken,
+        const ShaderDigest& shader, UINT writerOp, const void* writerPso) noexcept
+    {
+        if (!IsSelectedGraphicsShader(shader) || !writerPso ||
+            resource.GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return {};
+        const UINT seq = ReserveProbe(frame, ProbeKind::SelectedGraphics);
+        if (seq == kMaxProbesPerFrame) return {};
+        Microsoft::WRL::ComPtr<ProbeLease> lease;
+        lease.Attach(new (std::nothrow) ProbeLease());
+        if (!lease) return {};
+        lease->frame = frame;
+        lease->probeSeq = seq;
+        lease->nativeList = reinterpret_cast<uintptr_t>(&cmd);
+        lease->phase = "selected-graphics-draw";
+        lease->rtCount = 1u;
+        auto& target = lease->targets[0];
+        target.retainedExposureSource = &resource;
+        if (FAILED(RecordOneTarget(dev, cmd, resource, format, "draw_rt_before", false,
+                subresource, target, D3D12_RESOURCE_STATE_RENDER_TARGET))) return {};
+        target.sourceBindingToken = bindingToken;
+        std::memcpy(&target.shader, shader.data(), sizeof(target.shader));
+        target.writerDigest = shader;
+        target.writerOp = writerOp;
+        target.writerPso = reinterpret_cast<uintptr_t>(writerPso);
+        return lease;
+    }
+
+    static bool RecordSelectedGraphicsAfter(ID3D12Device& dev, ID3D12GraphicsCommandList& cmd,
+        ProbeLease& lease) noexcept
+    {
+        const auto& before = lease.targets[0];
+        auto& after = lease.targets[1];
+        if (!before.retainedExposureSource || !before.readback || after.readback ||
+            lease.nativeList != reinterpret_cast<uintptr_t>(&cmd)) return false;
+        if (FAILED(RecordOneTarget(dev, cmd, *before.retainedExposureSource.Get(), before.viewFmt,
+                "draw_rt_after", false, before.subresource, after, D3D12_RESOURCE_STATE_RENDER_TARGET))) {
+            return false;
+        }
+        after.sourceBindingToken = before.sourceBindingToken;
+        after.shader = before.shader;
+        after.writerDigest = before.writerDigest;
+        after.writerOp = before.writerOp;
+        after.writerPso = before.writerPso;
+        lease.draws = 1u;
+        return true;
     }
 
     // Identities of external-upscale inputs reported on a command list during

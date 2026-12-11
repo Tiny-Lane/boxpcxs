@@ -4287,6 +4287,52 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     }
 }
 
+IUnknown* CaptureSelectedGraphicsBefore(ScarlettCommandList& list,
+    const std::array<uint8_t, 32u>& shader, ID3D12PipelineState* pso, UINT writerOp) noexcept
+try {
+    using Probe = ScarlettPassProbeCapture;
+    if (!Probe::IsSelectedGraphicsShader(shader) || !list.activePassShared || !list.cachedDesktopDevice ||
+        list.desktopGfxCache.boundRtvCount != 1u) return nullptr;
+    const auto frame = list.activePassShared->NextCaptureFrame();
+    if (!Probe::IsTarget3dFrame(frame.scene)) return nullptr;
+    const auto& view = list.clearAttachments.color[0];
+    auto* resource = view.resource.Get();
+    if (!resource || resource != list.desktopGfxCache.boundRtvResources[0] ||
+        !list.textureStates.IsTracked(resource) || view.planeSlice != 0u) return nullptr;
+    const auto desc = resource->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        view.mipSlice >= desc.MipLevels || view.firstArraySlice >= desc.DepthOrArraySize ||
+        (view.arraySize != 1u && !(view.arraySize == UINT_MAX &&
+            view.firstArraySlice + 1u == desc.DepthOrArraySize))) return nullptr;
+    const UINT subresource = view.mipSlice + view.firstArraySlice * desc.MipLevels;
+    if (list.textureStates.Lookup(resource, subresource) != D3D12_RESOURCE_STATE_RENDER_TARGET) return nullptr;
+    ScarlettResourceAddressRegistry::SpanMetadata meta{};
+    if (list.resourceRegistry) (void)list.resourceRegistry->TryPeekByNativeMetadata(resource, meta);
+    if (list.gbufferDrawBeforeLeases.size() == list.gbufferDrawBeforeLeases.capacity()) {
+        list.gbufferDrawBeforeLeases.reserve(list.gbufferDrawBeforeLeases.size() + 1u);
+    }
+    auto lease = Probe::TryRecordSelectedGraphicsBefore(*list.cachedDesktopDevice.Get(), *list.desktop.Get(),
+        frame, *resource, view.format, subresource, meta.token, shader, writerOp, pso);
+    if (!lease) return nullptr;
+    IUnknown* retained = lease.Get();
+    list.gbufferDrawBeforeLeases.push_back(std::move(lease));
+    return retained;
+} catch (...) {
+    return nullptr;
+}
+
+void CaptureSelectedGraphicsAfter(ScarlettCommandList& list, IUnknown* lease) noexcept
+{
+    if (!lease || !list.cachedDesktopDevice) return;
+    auto& probe = *static_cast<ScarlettPassProbeCapture::ProbeLease*>(lease);
+    const auto& before = probe.targets[0];
+    auto* resource = before.retainedExposureSource.Get();
+    if (!resource || !list.textureStates.IsTracked(resource) ||
+        list.textureStates.Lookup(resource, before.subresource) != D3D12_RESOURCE_STATE_RENDER_TARGET) return;
+    (void)ScarlettPassProbeCapture::RecordSelectedGraphicsAfter(
+        *list.cachedDesktopDevice.Get(), *list.desktop.Get(), probe);
+}
+
 void CaptureExposureRtv(
     ScarlettCommandList& list,
     const std::array<uint8_t, 32u>& shader,
@@ -4563,6 +4609,8 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         mesh ? pc_compat::gpu_pass_profiler::PassKind::GfxMeshSha
              : pc_compat::gpu_pass_profiler::PassKind::GfxDrawSha,
         pc_compat::gpu_pass_profiler::ShaPrefix64(plan.primarySha256.data()));
+    IUnknown* selectedDrawProbe = plan.hasPs
+        ? CaptureSelectedGraphicsBefore(*this, plan.psSha256, targetPso, recentOpTotal) : nullptr;
     bool recorded = false;
     switch (effectiveOp) {
     case TranslatedGraphicsOperation::DrawIndexed:
@@ -4579,6 +4627,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         break;
     }
     if (recorded) {
+        CaptureSelectedGraphicsAfter(*this, selectedDrawProbe);
         UINT64 psLo = 0ull;
         if (plan.hasPs) {
             std::memcpy(&psLo, plan.psSha256.data(), sizeof(psLo));

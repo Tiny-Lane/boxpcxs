@@ -13,7 +13,8 @@ int main()
         Probe::kExternalProbeSlots == 2u &&
         Probe::kSmallComputeSlots == 2u && Probe::kVolumeComputeSlots == 2u &&
         Probe::kExposureProbeSlots == 2u && Probe::kFirstComputeSlot == 12u &&
-        Probe::kExposureProbeSlot == 16u && exhausted == 18u);
+        Probe::kExposureProbeSlot == 16u && Probe::kSelectedGraphicsProbeSlot == 18u &&
+        Probe::kSelectedGraphicsProbeSlots == 2u && exhausted == 20u);
     const auto expect = [](pc_compat::ScarlettCaptureFrame frame, Kind kind, UINT expected) {
         const UINT actual = Probe::ReserveProbe(frame, kind);
         if (actual == expected) return true;
@@ -44,10 +45,13 @@ int main()
         !expect({187u, 7390u}, Kind::Exposure, 16u) ||
         !expect({187u, 7390u}, Kind::Exposure, 17u) ||
         !expect({187u, 7390u}, Kind::Exposure, exhausted) ||
+        !expect({187u, 7390u}, Kind::SelectedGraphics, 18u) ||
+        !expect({187u, 7390u}, Kind::SelectedGraphics, 19u) ||
+        !expect({187u, 7390u}, Kind::SelectedGraphics, exhausted) ||
         !expect({187u, 7390u}, Kind::CloseHdr, 9u) ||
         !expect({187u, 7390u}, Kind::CloseHdr, exhausted) ||
         !expect({187u, 7390u}, Kind::Close, 1u)) return 1;
-    std::puts("PASS: configured scenes reserve 9 close + 1 reserved HDR close + 2 external + 2 small-compute + 2 volume-compute + 2 exposure slots without raising the 18-slot cap");
+    std::puts("PASS: configured scenes reserve independent close, external, compute, exposure and two selected-draw pair slots");
 
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;

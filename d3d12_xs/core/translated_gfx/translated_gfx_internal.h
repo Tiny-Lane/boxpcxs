@@ -367,6 +367,9 @@ bool PrepareTranslatedGraphicsState(
     ID3D12DescriptorHeap* boundViewHeap,
     TranslatedGraphicsReadyState& outReady,
     const char** outReason) noexcept;
+IUnknown* CaptureSelectedGraphicsBefore(ScarlettCommandList& list,
+    const std::array<uint8_t, 32u>& shader, ID3D12PipelineState* pso, UINT writerOp) noexcept;
+void CaptureSelectedGraphicsAfter(ScarlettCommandList& list, IUnknown* lease) noexcept;
 void CaptureExposureRtv(
     ScarlettCommandList& list,
     const std::array<uint8_t, 32u>& shader,
