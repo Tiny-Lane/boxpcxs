@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <bit>
 #include <cstddef>
 #include <cstdio>
@@ -49,6 +50,12 @@
 #include <vector>
 
 namespace pc_compat {
+
+namespace srv_backing {
+struct XcrdapiDirtyRangeTrackerTestAccess {
+    XcrdapiDirtyRangeTracker tracker;
+};
+} // namespace srv_backing
 
 struct UploadBufferCacheTestAccess {
     static HRESULT GetUpload(ScarlettSrvBackingResolver& resolver, const void* src, UINT64 bytes,
@@ -298,6 +305,83 @@ private:
     std::array<size_t, kWindows.size()> windowPageCounts_{};
     ULONG_PTR pageCount_ = 0u;
 };
+
+bool RunXcrdapiPhysicalAliasNotifyOracle(const char* xmemPath)
+{
+    PhysicalFixture physical;
+    constexpr std::array<size_t, 2u> forward{0u, 1u}, reverse{1u, 0u};
+    constexpr std::array<size_t, 1u> alias{0u}, unrelated{2u};
+    CHECK(physical.Load(xmemPath) && physical.AllocatePages(3u) &&
+          physical.OpenWindow(kLeft, forward) && physical.OpenWindow(kBridge, reverse) &&
+          physical.OpenWindow(kRight, alias) && physical.OpenWindow(kSink, unrelated));
+
+    // A directly writable range crosses two physical pages. The aliases in
+    // the reversed view are disjoint, and page zero also appears in a third view.
+    constexpr UINT64 partBytes = 0x20ull;
+    const UINT64 start = physical.Va(kLeft) + kPage - partBytes;
+    constexpr UINT64 bytes = 2u * partBytes;
+    std::memset(physical.Data(kLeft) + kPage - partBytes, 0x7Bu, bytes);
+    using Range = std::pair<UINT64, UINT64>;
+    const std::array expected{
+        Range{physical.Va(kBridge) + 2u * kPage - partBytes, partBytes},
+        Range{physical.Va(kBridge), partBytes},
+        Range{physical.Va(kRight) + kPage - partBytes, partBytes},
+    };
+    std::array<Range, expected.size()> visited{};
+    size_t visitedCount = 0u;
+    CHECK(srv_backing::VisitXcrdapiWriteAliases(start, bytes, [&](UINT64 va, UINT64 span) noexcept {
+        if (visitedCount < visited.size()) visited[visitedCount] = {va, span};
+        ++visitedCount;
+    }));
+    CHECK(visitedCount == visited.size() && std::is_permutation(visited.begin(), visited.end(), expected.begin()));
+
+    srv_backing::XcrdapiDirtyRangeTrackerTestAccess isolated;
+    auto& tracker = isolated.tracker;
+    const auto before = tracker.CurrentEpoch();
+    tracker.RecordCpuWriteRange(start, bytes);
+    CHECK(tracker.CurrentEpoch() > before && tracker.WasRangeWrittenSince(start, bytes, before));
+    for (const auto& [va, span] : expected) CHECK(tracker.WasRangeWrittenSince(va, span, before));
+
+    // Park the first writer after its source mark but before its alias marks.
+    // Two later writes finish meanwhile, one by reentering the callback for an
+    // overlapping physical byte and one on a separate VA from this thread.
+    struct WriteGate {
+        srv_backing::XcrdapiDirtyRangeTracker& tracker;
+        UINT64 sourceVa;
+        UINT64 sourceBytes;
+        UINT64 reentrantVa;
+        UINT64 priorEpoch;
+        std::barrier<> phases{2};
+        bool reentrantVisible = false;
+    } gate{tracker, start, bytes, expected[2].first, tracker.CurrentEpoch()};
+    static thread_local WriteGate* activeGate = nullptr;
+    tracker.RegisterExtraListeners(+[](uint64_t va, uint64_t span) noexcept {
+        auto* const pending = activeGate;
+        if (!pending || va != pending->sourceVa || span != pending->sourceBytes) return;
+        pending->tracker.RecordCpuWriteRange(pending->reentrantVa, 1u);
+        pending->reentrantVisible = pending->tracker.WasRangeWrittenSince(
+            pending->reentrantVa, 1u, pending->priorEpoch);
+        pending->phases.arrive_and_wait();
+        pending->phases.arrive_and_wait();
+    }, nullptr);
+    std::jthread first([&] {
+        activeGate = &gate;
+        tracker.RecordCpuWriteRange(start, bytes);
+        activeGate = nullptr;
+    });
+    gate.phases.arrive_and_wait();
+    const UINT64 separateVa = physical.Va(kSink);
+    tracker.RecordCpuWriteRange(separateVa, 1u);
+    const auto inFlightEpoch = tracker.CurrentEpoch();
+    const bool separateVisible = tracker.WasRangeWrittenSince(separateVa, 1u, gate.priorEpoch);
+    gate.phases.arrive_and_wait();
+    first.join();
+
+    CHECK(gate.reentrantVisible && separateVisible && inFlightEpoch == gate.priorEpoch);
+    CHECK(tracker.CurrentEpoch() == gate.priorEpoch + 3ull &&
+          tracker.WasRangeWrittenSince(expected[1].first, expected[1].second, inFlightEpoch));
+    return true;
+}
 
 struct FamilyFixture {
     ID3D12Device& device;
@@ -8082,6 +8166,16 @@ std::vector<CaseSpec> BuildCaseRegistry()
         [](ID3D12Device& dev) { return RunClampedMipSourceProvenanceGpuOracle(dev); }, "texture-alias,gpu-readback"));
     cases.push_back(makeGpu("reserved-buffer", "Reserved tiled buffer alias oracle",
         [](ID3D12Device& dev) { return RunReservedBufferAliasOracle(dev); }));
+    cases.push_back(CaseSpec{
+        "xcrdapi-physical-alias-notify", "alias", "texture-alias,cpu", kDepXmem, true, true, false,
+        "DirectStorage write notification reaches every matching physical alias span",
+        [](const CaseContext& ctx) {
+            auto& state = *static_cast<SuiteFixtureState*>(ctx.userData);
+            const auto dep = CheckDepsForCase(ctx, state);
+            if (dep.outcome != CaseOutcome::Pass) return dep;
+            return WrapBoolResult(RunXcrdapiPhysicalAliasNotifyOracle(
+                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str()));
+        }});
 
     // Native GPU + XMem physical-alias cases (group: alias).
     cases.push_back(makeAlias("tiled-family", "Tiled writable buffer family compute alias oracle",

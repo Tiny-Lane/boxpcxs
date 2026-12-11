@@ -8,7 +8,6 @@
 #include "../../common/pc_compat_hash.h"
 #include "../../common/xcrdapi_write_notify_abi.h"
 #include "../memory/scarlett_mapped_identity.h"
-#include "../memory/scarlett_memory_domains.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "srv_backing_layout.h"
 #include "../uma_upload/uma_upload_detile.h"
@@ -18,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cwchar>
+#include <span>
 
 namespace pc_compat::srv_backing {
 
@@ -40,69 +40,48 @@ struct XcrdapiNotifyStats {
     bool connected = false;
 };
 
+inline bool QueryXcrdapiWriteAliases(
+    uint64_t va, uint64_t bytes, std::span<XMemCompatPhysicalAliasSpan> aliases,
+    UINT32& count, UINT64& observed) noexcept
+{
+    if (va < 0x10000ull || bytes == 0ull || bytes > UINTPTR_MAX - va) return false;
+    using QueryFn = decltype(&XMemCompatQueryPhysicalAliases);
+    static std::atomic<QueryFn> cachedQuery{nullptr};
+    auto query = cachedQuery.load(std::memory_order_acquire);
+    if (!query) {
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"xmem.dll", &module)) return true;
+        query = reinterpret_cast<QueryFn>(GetProcAddress(module, "XMemCompatQueryPhysicalAliases"));
+        if (!query) return false;
+        cachedQuery.store(query, std::memory_order_release);
+    }
+
+    // A readable VA can still have several direct or logical aliases. The
+    // reverse index provides coalesced physical spans in one snapshot and
+    // also has a lock-free empty result for ordinary non-pool writes.
+    // The physical-alias ABI returns a raw generation. A callback that runs
+    // inside a mapping batch must decline before the query acquires XMem locks.
+    UINT64 before = 0ull;
+    if (!mapped_identity::TryGetStableMappingGeneration(before)) return false;
+    return query(va, static_cast<SIZE_T>(bytes), aliases.data(), static_cast<UINT32>(aliases.size()),
+                 &count, &observed) && observed == before && count <= aliases.size();
+}
+
 // Visit additional address spans for one write. Both texture and buffer dirty
 // tracking consume this observation so neither re-queries XMem for the same alias.
 template<class Visitor>
 bool VisitXcrdapiWriteAliases(uint64_t va, uint64_t bytes, Visitor visit) noexcept
 {
-    if (bytes == 0ull || bytes > UINT64_MAX - va) return false;
-    constexpr uint64_t kFastPage = 64ull * 1024ull;
-    constexpr uint64_t kSlowPage = 4ull * 1024ull;
-    const auto streamingCanonicalSpan = [](uint64_t start, uint64_t end) noexcept -> uint64_t {
-        uint64_t firstA = 0, firstB = 0, lastA = 0, lastB = 0;
-        const uint64_t startPage = start & ~(kFastPage - 1ull);
-        const uint64_t endPage = (end - 1ull) & ~(kFastPage - 1ull);
-        if (!ResolveStreamingPoolPeerPages(start, firstA, firstB) || firstA < 0x10000ull ||
-            !ResolveStreamingPoolPeerPages(end - 1ull, lastA, lastB) || lastA < firstA) {
-            return 0ull;
-        }
-        if (firstA == startPage && lastA == endPage) return start;
-        if (firstB != startPage || lastB != endPage || lastA - firstA != lastB - firstB) return 0ull;
-        return firstA + (start - firstB);
-    };
-    const uint64_t end = va + bytes;
-    const bool maybeStreaming = IsAddressInStreamingPagePool(va, bytes);
-    const uint64_t canonical = maybeStreaming ? streamingCanonicalSpan(va, end) : 0ull;
-    if (canonical && canonical != va) visit(canonical, bytes);
-
-    UINT64 cpu = va;
-    const DWORD state = mapped_identity::QueryUmaRange(va, static_cast<SIZE_T>(bytes), &cpu);
-    if (state == MEM_COMMIT && cpu != va && cpu != canonical) {
-        visit(cpu, bytes);
-    }
-    if (state != MEM_RESERVE && (!maybeStreaming || canonical)) return true;
-    // A range that crosses a pool boundary or contains mixed mappings needs
-    // smaller observations. Very large writes invalidate consumers conservatively.
-    if (bytes > 256ull * 1024ull * 1024ull) return false;
-
-    for (uint64_t start = va; start < end;) {
-        const uint64_t count = (std::min)(end - start, kFastPage - start % kFastPage);
-        const uint64_t chunkEnd = start + count;
-        const uint64_t canon = canonical ? canonical + (start - va)
-            : (maybeStreaming ? streamingCanonicalSpan(start, chunkEnd) : 0ull);
-        if (!canonical && canon && canon != start) visit(canon, count);
-        if (state == MEM_RESERVE) {
-            const auto emit = [&](uint64_t base, uint64_t size, uint64_t peer) noexcept {
-                if (peer != base && (!canon || peer != canon + (base - start))) visit(peer, size);
-            };
-            UINT64 peer = start;
-            const DWORD part = mapped_identity::QueryUmaRange(start, static_cast<SIZE_T>(count), &peer);
-            if (part == MEM_COMMIT) {
-                emit(start, count, peer);
-            } else if (part == MEM_RESERVE && count > kSlowPage - start % kSlowPage) {
-                for (uint64_t sub = start; sub < chunkEnd;) {
-                    const uint64_t size = (std::min)(chunkEnd - sub, kSlowPage - sub % kSlowPage);
-                    UINT64 subPeer = sub;
-                    if (mapped_identity::QueryUmaRange(sub, static_cast<SIZE_T>(size), &subPeer) == MEM_COMMIT) {
-                        emit(sub, size, subPeer);
-                    }
-                    sub += size;
-                }
-            }
-        }
-        start = chunkEnd;
-    }
-    return true;
+    std::array<XMemCompatPhysicalAliasSpan, 64u> aliases;
+    UINT32 count = 0u;
+    UINT64 observed = 0ull;
+    // The callers already invalidate conservatively on contention or a
+    // fragmented alias set larger than the inline capacity.
+    if (!QueryXcrdapiWriteAliases(va, bytes, aliases, count, observed)) return false;
+    for (UINT32 i = 0u; i < count; ++i) visit(aliases[i].aliasVa, aliases[i].bytes);
+    if (observed == 0ull) return true; // XMem is not loaded.
+    UINT64 after = 0ull;
+    return mapped_identity::TryGetStableMappingGeneration(after) && observed == after;
 }
 
 class XcrdapiDirtyRangeTracker final {
@@ -152,7 +131,7 @@ public:
         }
         // If XCRDAPI writes were already recorded before this listener registered,
         // conservatively invalidate the secondary tracker once so early writes are not missed.
-        if (!hadRange && onInvalidate && nextEpoch_.load(std::memory_order_acquire) > 0ull) {
+        if (!hadRange && onInvalidate && issuedWrites_.load(std::memory_order_acquire) != 0ull) {
             onInvalidate();
         }
     }
@@ -184,6 +163,36 @@ public:
     }
 
 private:
+    // Keep the issued epoch and active writer count together so the last
+    // writer publishes exactly the epoch covered by its final decrement.
+    static constexpr unsigned kWriterBits = 20u;
+    static constexpr uint64_t kEpochIncrement = 1ull << kWriterBits;
+    static constexpr uint64_t kWriterMask = kEpochIncrement - 1ull;
+
+    class ScopedWrite final {
+    public:
+        explicit ScopedWrite(XcrdapiDirtyRangeTracker& owner) noexcept
+            : owner_(owner), epoch_(1ull + (owner.issuedWrites_.fetch_add(
+                kEpochIncrement + 1ull, std::memory_order_relaxed) >> kWriterBits)) {}
+
+        ~ScopedWrite() noexcept
+        {
+            const uint64_t issued = owner_.issuedWrites_.fetch_sub(1ull, std::memory_order_acq_rel);
+            // The final decrement acquires the earlier writers' page marks.
+            if ((issued & kWriterMask) == 1ull) {
+                AtomicMaxRelease(owner_.globalEpoch_, issued >> kWriterBits);
+            }
+        }
+
+        ScopedWrite(const ScopedWrite&) = delete;
+        ScopedWrite& operator=(const ScopedWrite&) = delete;
+        uint64_t Epoch() const noexcept { return epoch_; }
+
+    private:
+        XcrdapiDirtyRangeTracker& owner_;
+        uint64_t epoch_;
+    };
+
     static void WINAPI OnPushWriteNotify(void* destVa, uint64_t byteSize, void* /*userContext*/) noexcept
     {
         const uint64_t va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(destVa));
@@ -195,10 +204,9 @@ private:
 
     void RecordCompletedRange(uint64_t va, uint64_t sz) noexcept
     {
-        const uint64_t epoch = nextEpoch_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-        MarkRangeWithAlias(va, sz, epoch, extraRangeListener_.load(std::memory_order_acquire),
+        const ScopedWrite write(*this);
+        MarkRangeWithAlias(va, sz, write.Epoch(), extraRangeListener_.load(std::memory_order_acquire),
             extraInvalidateListener_.load(std::memory_order_acquire));
-        AtomicMaxRelease(globalEpoch_, epoch);
         drainedRanges_.fetch_add(1ull, std::memory_order_relaxed);
         drainedBytes_.fetch_add(sz, std::memory_order_relaxed);
     }
@@ -246,9 +254,8 @@ private:
                 break;
             }
             totalDrained += n;
-            // Publish after all page marks so readers cannot snapshot an epoch
-            // whose dirty records are missing.
-            const uint64_t epoch = nextEpoch_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+            const ScopedWrite write(*this);
+            const uint64_t epoch = write.Epoch();
             if (lostRanges) {
                 AtomicMaxRelease(bulkResetEpoch_, epoch);
                 if (invListener) {
@@ -265,7 +272,6 @@ private:
                 batchBytes += sz;
                 MarkRangeWithAlias(va, sz, epoch, rangeListener, invListener);
             }
-            AtomicMaxRelease(globalEpoch_, epoch);
             drainedRanges_.fetch_add(n, std::memory_order_relaxed);
             drainedBytes_.fetch_add(batchBytes, std::memory_order_relaxed);
             if (n < kDrainBatchSize) {
@@ -291,8 +297,10 @@ public:
         if (va == 0ull || bytes == 0ull) {
             return false;
         }
-        const uint64_t curGlobal = globalEpoch_.load(std::memory_order_acquire);
-        if (curGlobal == 0ull || curGlobal <= sinceEpoch) {
+        // A concurrent write may already have marked this page even while
+        // an earlier writer keeps CurrentEpoch's watermark from advancing.
+        const uint64_t issuedEpoch = issuedWrites_.load(std::memory_order_acquire) >> kWriterBits;
+        if (issuedEpoch <= sinceEpoch) {
             cleanSkips_.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
@@ -331,6 +339,7 @@ public:
     }
 
 private:
+    friend struct XcrdapiDirtyRangeTrackerTestAccess;
     XcrdapiDirtyRangeTracker() noexcept = default;
 
     static size_t HashPage(uint64_t pageIndex) noexcept
@@ -412,7 +421,7 @@ private:
     std::atomic_flag draining_ = ATOMIC_FLAG_INIT;
     uint64_t cursor_ = 0ull;
     std::atomic<uint64_t> lastDrainMs_{0ull};
-    std::atomic<uint64_t> nextEpoch_{0ull};
+    std::atomic<uint64_t> issuedWrites_{0ull};
     std::atomic<uint64_t> globalEpoch_{0ull};
     std::atomic<uint64_t> bulkResetEpoch_{0ull};
     std::array<std::atomic<uint64_t>, kPageTableSize> pageEpochs_{};
