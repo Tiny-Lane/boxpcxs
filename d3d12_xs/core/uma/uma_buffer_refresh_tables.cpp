@@ -1292,37 +1292,51 @@ UINT RefreshBindlessHeapUmaBuffers(
         localCtx.deferSyncToSubmit && !localCtx.forceRescan && localCtx.listIdentity != 0ull;
     const UINT64 generation = localCtx.listRecordingGeneration != 0ull
         ? localCtx.listRecordingGeneration : localCtx.listGeneration;
+    std::shared_ptr<const ScarlettDescriptorBridge::BindlessDirectBufferState> state;
     const auto snapshot = [&]() noexcept {
-        return ThreadLocalScratch::CmdListBindingCache::BindlessAccessStamp{
-            visibleHeap, pc_compat::descriptor_bridge_detail::HeapGeneration(),
-            descriptors->BindlessDirectBufferEpoch(visibleHeap),
+        const auto [identity, structure] = state
+            ? std::pair{state->identity, state->structureEpoch.load(std::memory_order_acquire)}
+            : descriptors->BindlessDirectBufferGeneration(visibleHeap);
+        return BindlessAccessStamp{
+            identity, structure,
             ctx.resourceRegistry->RegistryId(), ctx.resourceRegistry->BufferMutationEpoch(),
-            g_resetEpoch.load(std::memory_order_acquire), g_bindlessRefLossEpoch.load(std::memory_order_acquire)};
+            g_resetEpoch.load(std::memory_order_acquire), g_bindlessRefLossEpoch.load(std::memory_order_acquire),
+            localCtx.requireGpuReadOnlyUpload};
     };
     ThreadLocalScratch::CmdListBindingCache::ListSlot* listSlot = nullptr;
-    ThreadLocalScratch::CmdListBindingCache::BindlessAccessStamp observed{};
-    UINT64 resetEpoch = 0ull;
+    BindlessAccessStamp observed{};
     UINT64 forgetEpoch = 0ull;
+    std::unique_lock<SrwLock> planLock;
+    const auto markRegistered = [&]() noexcept {
+        if (listSlot->resetEpoch == observed.resetEpoch && forgetEpoch == g_listForgetEpoch.load(std::memory_order_acquire) &&
+            observed == snapshot()) listSlot->bindlessAccess = observed;
+    };
     if (registersDeferredRanges) {
         observed = snapshot();
-        resetEpoch = observed.resetEpoch;
         forgetEpoch = g_listForgetEpoch.load(std::memory_order_acquire);
         listSlot = &tls.listBindingCache.AcquireListSlot(
-            localCtx.device, localCtx.listKey, localCtx.listIdentity, generation, resetEpoch, forgetEpoch);
+            localCtx.device, localCtx.listKey, localCtx.listIdentity, generation, observed.resetEpoch, forgetEpoch);
         if (observed.heapEpoch != 0ull && (observed.registryEpoch & 1ull) == 0ull &&
-            listSlot->bindlessAccess == observed) {
+            listSlot->bindlessAccess == observed && forgetEpoch == g_listForgetEpoch.load(std::memory_order_acquire)) {
             // The recorded bucket will sample CPU bytes again at submission.
             // A different list does not own these references even in the same frame.
             return 0u;
         }
         listSlot->bindlessAccess = {};
-        if (tls.bindlessPlan && tls.bindlessPlanStamp == observed &&
-            RecordBindlessDeferredAccess(localCtx, listSlot->bucketOpaque, tls.bindlessPlan)) {
-            if (resetEpoch == g_resetEpoch.load(std::memory_order_acquire) &&
-                forgetEpoch == g_listForgetEpoch.load(std::memory_order_acquire)) {
-                listSlot->bindlessAccess = observed;
+        if (observed.heapEpoch != 0ull) state = descriptors->AcquireBindlessDirectBufferState(visibleHeap);
+    }
+    if (state) {
+        // A stable heap has one builder across recording threads. Descriptor
+        // writers do not take this lock and advance their own structure epoch.
+        planLock = std::unique_lock(state->planMutex);
+        observed = snapshot();
+        if (state->plan && state->plan->stamp == observed) {
+            const auto plan = state->plan;
+            planLock.unlock();
+            if (RecordBindlessDeferredAccess(localCtx, listSlot->bucketOpaque, plan)) {
+                markRegistered();
+                return 0u;
             }
-            return 0u;
         }
     }
     struct BindlessScratchGuard {
@@ -1455,9 +1469,10 @@ UINT RefreshBindlessHeapUmaBuffers(
     }
 
     const size_t mergedSpanCount = CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
-    if (listSlot && allRecorded && observed.heapEpoch != 0ull && (observed.registryEpoch & 1ull) == 0ull) {
+    if (planLock.owns_lock() && observed.heapEpoch != 0ull && (observed.registryEpoch & 1ull) == 0ull) {
         try {
             auto plan = std::make_shared<BindlessDeferredAccessPlan>();
+            plan->stamp = observed;
             plan->refs.reserve(mergedSpanCount);
             for (size_t i = 0; i < mergedSpanCount; ++i) {
                 DeferredBufferRef ref{};
@@ -1468,21 +1483,22 @@ UINT RefreshBindlessHeapUmaBuffers(
                 }
                 if (ref.nativeBuffer) plan->refs.push_back(std::move(ref));
             }
-            if (allRecorded && observed == snapshot() &&
-                RecordBindlessDeferredAccess(localCtx, listSlot->bucketOpaque, plan)) {
+            if (allRecorded && observed == snapshot()) {
                 // Publication of this structural plan only certifies that each
                 // referring list will have its own upload preparation at submission.
-                tls.bindlessPlanStamp = observed;
-                tls.bindlessPlan = std::move(plan);
-                if (forgetEpoch == g_listForgetEpoch.load(std::memory_order_acquire)) {
-                    listSlot->bindlessAccess = observed;
+                state->plan = plan;
+                planLock.unlock();
+                if (RecordBindlessDeferredAccess(localCtx, listSlot->bucketOpaque, plan)) {
+                    markRegistered();
+                    return 0u;
                 }
-                return 0u;
             }
         } catch (const std::bad_alloc&) {
             // Reuse the ordinary per-range recording path if sharing fails.
         }
     }
+    if (planLock.owns_lock()) planLock.unlock();
+    allRecorded = true;
     UINT syncedCount = 0u;
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const auto& merged = tls.tableSpans[idx];
@@ -1499,7 +1515,7 @@ UINT RefreshBindlessHeapUmaBuffers(
     if (listSlot && allRecorded && observed.heapEpoch != 0ull && (observed.registryEpoch & 1ull) == 0ull &&
         observed == snapshot() && listSlot->listKey == localCtx.listKey &&
         listSlot->listIdentity == localCtx.listIdentity && listSlot->bucketGen == generation &&
-        listSlot->resetEpoch == resetEpoch && resetEpoch == g_resetEpoch.load(std::memory_order_acquire) &&
+        listSlot->resetEpoch == observed.resetEpoch &&
         listSlot->forgetEpoch == forgetEpoch && forgetEpoch == g_listForgetEpoch.load(std::memory_order_acquire)) {
         listSlot->bindlessAccess = observed;
     }

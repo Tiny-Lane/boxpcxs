@@ -57,7 +57,10 @@ using hash::SplitMix64;
 
 class ScarlettResourceAddressRegistry;
 struct DescriptorBridgeTestAccess;
-namespace d3d12_internal { struct ScarlettDescriptorHeap; }
+namespace d3d12_internal {
+struct ScarlettDescriptorHeap;
+namespace uma_refresh_detail { struct BindlessDeferredAccessPlan; }
+}
 
 inline constexpr GUID kScarlettClearRestoreCommonGuid{
     0x948ef3f1, 0x2078, 0x464d, {0xb1, 0x47, 0xa6, 0x0c, 0x11, 0x35, 0x4e, 0x33}};
@@ -421,6 +424,14 @@ private:
                view.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER;
     }
 
+    static bool SameBindlessBufferRange(const D3D12_SHADER_RESOURCE_VIEW_DESC& a,
+                                       const D3D12_SHADER_RESOURCE_VIEW_DESC& b) noexcept
+    {
+        return a.Format == b.Format && a.Buffer.FirstElement == b.Buffer.FirstElement &&
+            a.Buffer.NumElements == b.Buffer.NumElements &&
+            a.Buffer.StructureByteStride == b.Buffer.StructureByteStride && a.Buffer.Flags == b.Buffer.Flags;
+    }
+
 public:
     struct BufferProjectionRange {
         UINT64 titleVa = 0ull;
@@ -435,6 +446,16 @@ public:
         ComPtr<ID3D12Resource> resource;
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         BufferProjectionRange projection{};
+    };
+
+    // Lifetime of one visible heap's binding structure, shared by producers
+    // recording on different threads. Plans hold weak range references only.
+    struct BindlessDirectBufferState {
+        BindlessDirectBufferState() noexcept;
+        const uint64_t identity;
+        std::atomic<uint64_t> structureEpoch{1ull};
+        mutable SrwLock planMutex;
+        mutable std::shared_ptr<const d3d12_internal::uma_refresh_detail::BindlessDeferredAccessPlan> plan;
     };
 
     static constexpr uint32_t kCpuMirrorTokenMagic = 0x53434D54u; // "SCMT"
@@ -1960,24 +1981,36 @@ public:
             return entry.readOnly && entry.sourceNativeResource && entry.copyByteSize != 0ull;
         }
 
+        static bool SameBindlessReadOnlyShadow(const UavShadowEntry& a, const UavShadowEntry& b) noexcept
+        {
+            // The shadow copy consumes both native resources. Rewriting the
+            // descriptor with the same copy and projection retains its proof.
+            return a.shadowResource.Get() == b.shadowResource.Get() &&
+                a.sourceNativeResource.Get() == b.sourceNativeResource.Get() &&
+                a.srcByteOffset == b.srcByteOffset && a.copyByteSize == b.copyByteSize &&
+                a.projection == b.projection;
+        }
+
         void SetUavShadowLocked(UINT index, UavShadowEntry&& entry)
         {
             const bool added = IsBindlessReadOnlyShadow(entry);
             auto [it, inserted] = uavShadowSlots_.try_emplace(index, std::move(entry));
-            const bool removed = !inserted && IsBindlessReadOnlyShadow(it->second);
+            const bool previous = !inserted && IsBindlessReadOnlyShadow(it->second);
+            const bool changed = added != previous || (added && !SameBindlessReadOnlyShadow(it->second, entry));
             if (!inserted) {
                 RetireUavShadowLocked(std::move(it->second.shadowResource));
                 it->second = std::move(entry);
             }
             SyncUavShadowCountLocked();
-            if (added || removed) BumpBindlessDirectBufferEpoch(index);
+            if (changed) BumpBindlessDirectBufferEpoch(index);
         }
 
         void SetRawTwinShadowLocked(UINT index, UavShadowEntry&& entry)
         {
             const bool added = IsBindlessReadOnlyShadow(entry);
             auto [it, inserted] = rawTwinShadowSlots_.try_emplace(index, std::move(entry));
-            const bool removed = !inserted && IsBindlessReadOnlyShadow(it->second);
+            const bool previous = !inserted && IsBindlessReadOnlyShadow(it->second);
+            const bool changed = added != previous || (added && !SameBindlessReadOnlyShadow(it->second, entry));
             if (!inserted) {
                 RetireUavShadowLocked(std::move(it->second.shadowResource));
                 it->second = std::move(entry);
@@ -1986,7 +2019,7 @@ public:
                 bridgeRawTwinShadowEpoch_->fetch_add(1ull, std::memory_order_release);
             }
             SyncUavShadowCountLocked();
-            if (added || removed) BumpBindlessDirectBufferEpoch(index);
+            if (changed) BumpBindlessDirectBufferEpoch(index);
         }
 
         void SyncLazySlotCountsLocked(bool bumpDirectEpoch = false) noexcept
@@ -2396,8 +2429,8 @@ public:
         // race heap unregistration without retaining the heap or native COM objects.
         struct VisibleWorkEpochs {
             std::atomic<uint64_t> directVisiblePendingRawEpoch_{1ull};
-            std::atomic<uint64_t> bindlessDirectBufferEpoch_{1ull};
             std::atomic<uint64_t> materializedGen_{1ull};
+            BindlessDirectBufferState bindless;
         };
         std::shared_ptr<VisibleWorkEpochs> visibleWorkEpochs_;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> deferredTexPendingBits_;
@@ -2431,7 +2464,7 @@ public:
         void BumpBindlessDirectBufferEpoch(UINT slot) const noexcept
         {
             if (visibleWorkEpochs_ && slot < DirectVisibleCount()) {
-                visibleWorkEpochs_->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
+                visibleWorkEpochs_->bindless.structureEpoch.fetch_add(1ull, std::memory_order_release);
             }
         }
 
@@ -2839,6 +2872,9 @@ public:
     // Lock-free O(1) epoch bumped whenever a direct-visible buffer SRV or read-only
     // buffer shadow is newly registered/updated on visibleHeap.
     uint64_t BindlessDirectBufferEpoch(ID3D12DescriptorHeap* visibleHeap) const noexcept;
+    std::pair<uint64_t, uint64_t> BindlessDirectBufferGeneration(ID3D12DescriptorHeap* visibleHeap) const noexcept;
+    std::shared_ptr<const BindlessDirectBufferState> AcquireBindlessDirectBufferState(
+        ID3D12DescriptorHeap* visibleHeap) const noexcept;
 
     // Collects the live direct buffer candidates without publishing readiness for
     // any recording. Each recorder must register its own deferred UMA dependencies.
@@ -6816,6 +6852,10 @@ private:
         const Heap* heap) noexcept;
     static void UnregisterVisibleViewHeap(ID3D12DescriptorHeap* nativeVisibleHeap) noexcept;
     static void UnregisterVisibleViewHeapsForBridge(const ScarlettDescriptorBridge* bridge) noexcept;
+
+    // Borrow the thread's observation only for the calling leaf operation.
+    const std::shared_ptr<const BindlessDirectBufferState>& FindBindlessDirectBufferState(
+        ID3D12DescriptorHeap* visibleHeap) const noexcept;
 
     void RetireCompletedDirectCbvBoundsLocked(bool allowFlip) const noexcept;
 };

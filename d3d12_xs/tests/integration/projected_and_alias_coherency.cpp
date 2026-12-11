@@ -426,14 +426,22 @@ int RunProjectedUmaRefresh()
         abandoned.listKey = abandonedList.Get();
         abandoned.listIdentity = 26027u;
         const UINT64 scansBefore = SnapshotUmaBufferRefreshStats().bindlessHeapScans;
-        (void)RefreshBindlessHeapUmaBuffers(abandoned, &bridge, heap->NativeVisibleHeap(), frame);
+        std::jthread firstRecorder([&] {
+            (void)RefreshBindlessHeapUmaBuffers(abandoned, &bridge, heap->NativeVisibleHeap(), frame);
+        });
+        firstRecorder.join();
         if (FAILED(abandonedList->Close())) return 2;
-        // Only B submits. A's same-frame scan cannot publish B's pending upload.
-        // Reusing its structural ranges must nevertheless observe newer CPU data.
+        // Heap discovery changes without replacing the recording's heap.
+        // Its immutable range plan stays valid across threads and this change.
+        std::unique_ptr<Bridge::Heap> unrelated;
+        if (FAILED(bridge.CreateHeap(heapDesc, Bridge::HeapOptions{}, unrelated))) return 2;
+        unrelated.reset();
+        // Only B submits. Sharing A's structural proof must still observe B's
+        // independent dependencies and the current CPU bytes.
         b[0] = 0xB26B0013u;
         if (!verifyBindless(frame, a[0], b[0], "bindless consumer submits ahead of first recorder") ||
             !check(SnapshotUmaBufferRefreshStats().bindlessHeapScans == scansBefore + 1u,
-                   "independent recordings reuse one structural bindless collection") ||
+                   "cross-thread recordings reuse one collection despite unrelated heap churn") ||
             !reset()) return 1;
     }
 

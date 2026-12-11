@@ -2978,7 +2978,8 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
         }
         heap->shaderVisibleDirtyCounter_ = nullptr;
         heap->visibleWorkEpochs_->directVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
-        heap->visibleWorkEpochs_->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
+        // Invalidate observations retaining the detached work state.
+        heap->visibleWorkEpochs_->bindless.structureEpoch.store(0ull, std::memory_order_release);
     }
     if (heap && heap->shaderVisibleDirectDirtyCounter_ != nullptr) {
         if (const uint64_t rem = heap->directVisibleDirtyCount_.exchange(0ull, std::memory_order_acq_rel)) {

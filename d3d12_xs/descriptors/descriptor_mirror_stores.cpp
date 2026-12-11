@@ -1981,7 +1981,7 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     if (oldIsDirectBufSrv && newIsDirectBufSrv &&
         (oldRes != newRes || oldView->projection != committedView->projection ||
          oldView->viewAddressSourceOffset != committedView->viewAddressSourceOffset ||
-         std::memcmp(&oldView->srv, &committedView->srv, sizeof(committedView->srv)) != 0)) {
+         !SameBindlessBufferRange(oldView->srv, committedView->srv))) {
         heap.BumpBindlessDirectBufferEpoch(index);
     }
     return oldView;
@@ -3463,33 +3463,59 @@ size_t ScarlettDescriptorBridge::FormatFastReuseDiagSummary(char* buf, size_t ca
     return (std::min)(static_cast<size_t>(n), cap - 1u);
 }
 
-uint64_t ScarlettDescriptorBridge::BindlessDirectBufferEpoch(
+ScarlettDescriptorBridge::BindlessDirectBufferState::BindlessDirectBufferState() noexcept
+    : identity([]() noexcept {
+        static std::atomic<uint64_t> next{1ull};
+        return next.fetch_add(1ull, std::memory_order_relaxed);
+    }())
+{
+}
+
+const std::shared_ptr<const ScarlettDescriptorBridge::BindlessDirectBufferState>&
+ScarlettDescriptorBridge::FindBindlessDirectBufferState(
     ID3D12DescriptorHeap* visibleHeap) const noexcept
 {
-    if (!visibleHeap) return 0ull;
+    static const std::shared_ptr<const BindlessDirectBufferState> empty;
+    if (!visibleHeap) return empty;
     const uint64_t heapGen = descriptor_bridge_detail::HeapGeneration();
     struct CachedEpochPtr {
         const ScarlettDescriptorBridge* bridge = nullptr;
         ID3D12DescriptorHeap* heap = nullptr;
         uint64_t heapGen = 0ull;
-        std::shared_ptr<const Heap::VisibleWorkEpochs> epochs;
+        std::shared_ptr<const BindlessDirectBufferState> state;
     };
     static thread_local std::array<CachedEpochPtr, 4u> cache{};
     auto& slot = cache[(reinterpret_cast<uintptr_t>(visibleHeap) >> 4u) & 3u];
     if (slot.bridge == this && slot.heap == visibleHeap && slot.heapGen == heapGen &&
-        slot.epochs != nullptr && descriptor_bridge_detail::HeapGeneration() == heapGen) {
-        return slot.epochs->bindlessDirectBufferEpoch_.load(std::memory_order_acquire);
+        slot.state && descriptor_bridge_detail::HeapGeneration() == heapGen) {
+        return slot.state;
     }
     BridgeSharedLockGuard lock(*this);
     const Heap* matchedHeap = FindVisibleViewHeap(
         heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)], visibleHeap);
-    if (!matchedHeap || !matchedHeap->visibleWorkEpochs_) return 0ull;
-    const auto epochs = matchedHeap->visibleWorkEpochs_;
-    const uint64_t val = epochs->bindlessDirectBufferEpoch_.load(std::memory_order_acquire);
-    if (descriptor_bridge_detail::HeapGeneration() == heapGen) {
-        slot = {this, visibleHeap, heapGen, epochs};
-    }
-    return val;
+    if (!matchedHeap || !matchedHeap->visibleWorkEpochs_) return empty;
+    const auto& epochs = matchedHeap->visibleWorkEpochs_;
+    slot = {this, visibleHeap, heapGen, {epochs, &epochs->bindless}};
+    return slot.state;
+}
+
+std::shared_ptr<const ScarlettDescriptorBridge::BindlessDirectBufferState>
+ScarlettDescriptorBridge::AcquireBindlessDirectBufferState(ID3D12DescriptorHeap* visibleHeap) const noexcept
+{
+    return FindBindlessDirectBufferState(visibleHeap);
+}
+
+std::pair<uint64_t, uint64_t> ScarlettDescriptorBridge::BindlessDirectBufferGeneration(
+    ID3D12DescriptorHeap* visibleHeap) const noexcept
+{
+    const auto& state = FindBindlessDirectBufferState(visibleHeap);
+    return state ? std::pair{state->identity, state->structureEpoch.load(std::memory_order_acquire)}
+                 : std::pair<uint64_t, uint64_t>{};
+}
+
+uint64_t ScarlettDescriptorBridge::BindlessDirectBufferEpoch(ID3D12DescriptorHeap* visibleHeap) const noexcept
+{
+    return BindlessDirectBufferGeneration(visibleHeap).second;
 }
 
 HRESULT ScarlettDescriptorBridge::CollectDirectBufferSrvViews(
@@ -3553,12 +3579,8 @@ try
                 return;
             }
             const auto& prev = outEntries[bucket.index];
-            if (prev.resource.Get() == resource.Get() && prev.srv.Format == srv.Format &&
-                prev.projection == projection &&
-                prev.srv.Buffer.FirstElement == srv.Buffer.FirstElement &&
-                prev.srv.Buffer.NumElements == srv.Buffer.NumElements &&
-                prev.srv.Buffer.StructureByteStride == srv.Buffer.StructureByteStride &&
-                prev.srv.Buffer.Flags == srv.Buffer.Flags) {
+            if (prev.resource.Get() == resource.Get() && prev.projection == projection &&
+                SameBindlessBufferRange(prev.srv, srv)) {
                 return;
             }
         }

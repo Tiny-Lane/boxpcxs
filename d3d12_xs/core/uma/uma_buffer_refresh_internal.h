@@ -712,9 +712,24 @@ struct DeferredBufferRef {
     UmaBufferBinding binding;
 };
 
-// Registrations share this immutable range list. It owns no native resource
-// and carries the same weak records and exact bindings as ordinary references.
+struct BindlessAccessStamp {
+    // Only actual slot/range changes advance the heap's structure epoch.
+    UINT64 heapIdentity = 0ull;
+    UINT64 heapEpoch = 0ull;
+    // Binding validity is independent of changes to the bytes behind a view.
+    UINT64 registryId = 0ull;
+    UINT64 registryEpoch = 0ull;
+    UINT64 resetEpoch = 0ull;
+    UINT64 refLossEpoch = 0ull;
+    bool requireGpuReadOnlyUpload = false;
+
+    bool operator==(const BindlessAccessStamp&) const noexcept = default;
+};
+
+// Recordings share this immutable range list. It owns no native resources
+// or byte snapshots. Submission independently samples the backing data.
 struct BindlessDeferredAccessPlan {
+    BindlessAccessStamp stamp;
     std::vector<DeferredBufferRef> refs;
 };
 
@@ -862,17 +877,6 @@ struct ThreadLocalScratch {
             UINT coveredLimit = 0u;
             uint32_t gen = 0u;
         };
-        struct BindlessAccessStamp {
-            ID3D12DescriptorHeap* heap = nullptr;
-            UINT64 heapGeneration = 0ull;
-            UINT64 heapEpoch = 0ull;
-            UINT64 registryId = 0ull;
-            UINT64 registryEpoch = 0ull;
-            UINT64 resetEpoch = 0ull;
-            UINT64 refLossEpoch = 0ull;
-
-            bool operator==(const BindlessAccessStamp&) const noexcept = default;
-        };
         struct ListSlot {
             ID3D12Device* device = nullptr;
             const void* listKey = nullptr;
@@ -965,8 +969,6 @@ struct ThreadLocalScratch {
     std::vector<std::shared_ptr<const void>> tablePinnedLifetimes;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> tableHeldResources;
     std::vector<pc_compat::ScarlettDescriptorBridge::DirectBufferSrvEntry> bindlessEntries;
-    CmdListBindingCache::BindlessAccessStamp bindlessPlanStamp{};
-    std::shared_ptr<const BindlessDeferredAccessPlan> bindlessPlan;
     ID3D12Device* cachedDescIncDevice = nullptr;
     UINT cachedDescIncStride = 0u;
 
