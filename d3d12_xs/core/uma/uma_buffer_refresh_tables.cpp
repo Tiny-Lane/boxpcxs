@@ -281,7 +281,7 @@ bool TryRefreshTableUmaBuffersFromSummaryImpl(
     if (summary->hasUnresolvedBufferSrv) {
         return noteFallback(g_stats.summaryFbUnresolvedBufSrv);
     }
-    const UINT requiredSpan = UmaTableScanLimit(refreshCount);
+    const UINT requiredSpan = refreshCount;
     // The summary must cover the whole requested slot range. A non-zero
     // start addresses a later slice of the same summary (single-slot root
     // preparation), never slot 0.
@@ -704,16 +704,18 @@ UINT RefreshTranslatedTableUmaBuffers(
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
     const PreScannedTableUmaHint* preScannedHint) noexcept
 {
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
     if (!UmaBufferRefreshEnabled() || !descriptors || !ctx.resourceRegistry ||
-        !descriptors->CpuCopyMirrorEnabled() || titleHandle < 0x10000ull || tableCount == 0u || ctx.isInPlace) {
+        !descriptors->CpuCopyMirrorEnabled() || titleHandle < 0x10000ull || tableCount == 0u || ctx.isInPlace ||
+        UINT64{tableCount} * sizeof(Bridge::CpuMirrorToken) > UINTPTR_MAX - titleHandle) {
         return 0u;
     }
-    const UINT scanLimit = UmaTableScanLimit(tableCount);
-    const bool useHint = preScannedHint != nullptr && preScannedHint->scanLimit == scanLimit &&
-        preScannedTokens.size() >= scanLimit &&
-        preScannedHint->srvTokenIndices.size() <= scanLimit &&
-        (preScannedHint->srvTokenIndices.empty() || preScannedHint->srvTokenIndices.back() < scanLimit);
-    if (useHint && preScannedHint->srvTokenIndices.empty()) {
+    const auto snapshotCount = static_cast<UINT>((std::min)(preScannedTokens.size(), size_t{tableCount}));
+    const UINT hintCount = preScannedHint ? preScannedHint->coveredSlots : 0u;
+    const bool useHint = hintCount != 0u && hintCount <= snapshotCount && hintCount <= kTableScanBatchSlots &&
+        preScannedHint->srvTokenIndices.size() <= hintCount &&
+        (preScannedHint->srvTokenIndices.empty() || preScannedHint->srvTokenIndices.back() < hintCount);
+    if (useHint && hintCount == tableCount && preScannedHint->srvTokenIndices.empty()) {
         return 0u;
     }
     EnsureDirectStorageNotifyConnected();
@@ -721,73 +723,11 @@ UINT RefreshTranslatedTableUmaBuffers(
     const UINT64 profTblStart = profEnabled ? UmaQpcNow() : 0ull;
     g_stats.tableScans.fetch_add(1ull, std::memory_order_relaxed);
 
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
     ThreadLocalScratch* const tlsPtr = TryGetTlsScratch();
     if (!tlsPtr) {
         return 0u;
     }
     auto& tls = *tlsPtr;
-
-    // Reuse a complete caller snapshot. Only read the missing suffix.
-    UINT copiedCount = static_cast<UINT>((std::min)(preScannedTokens.size(), size_t{scanLimit}));
-    const Bridge::CpuMirrorToken* tokens = preScannedTokens.data();
-    if (copiedCount < scanLimit) {
-        const auto* const srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
-        UINT slotStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
-        if (ctx.device) {
-            if (tls.cachedDescIncDevice != ctx.device || tls.cachedDescIncStride == 0u) {
-                const UINT nativeInc =
-                    ctx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                tls.cachedDescIncDevice = ctx.device;
-                tls.cachedDescIncStride = (nativeInc > slotStride && nativeInc <= 256u) ? nativeInc : slotStride;
-            }
-            slotStride = tls.cachedDescIncStride;
-        }
-        if (copiedCount != 0u) {
-            std::memmove(tls.tableTokens.data(), tokens, size_t{copiedCount} * sizeof(*tokens));
-        }
-        tokens = tls.tableTokens.data();
-        if (slotStride == sizeof(*tokens) &&
-            CopyTableTokensSeh(
-                tls.tableTokens.data() + copiedCount,
-                srcBase + size_t{copiedCount} * slotStride,
-                size_t{scanLimit - copiedCount} * sizeof(*tokens))) {
-            copiedCount = scanLimit;
-        } else {
-            for (; copiedCount < scanLimit; ++copiedCount) {
-                if (!CopyTableTokensSeh(
-                        &tls.tableTokens[copiedCount],
-                        srcBase + size_t{copiedCount} * slotStride,
-                        sizeof(*tokens))) {
-                    break;
-                }
-            }
-        }
-    }
-
-    std::span<const uint16_t> srvIndices;
-    // Use the caller's same-snapshot indices when available.
-    if (useHint) {
-        srvIndices = preScannedHint->srvTokenIndices;
-    } else {
-        UINT count = 0u;
-        for (UINT i = 0u; i < copiedCount; ++i) {
-            const auto& token = tokens[i];
-            if (token.magic != Bridge::kCpuMirrorTokenMagic) {
-                continue;
-            }
-            const uint8_t kind = static_cast<uint8_t>(token.kindAndGen & 0xFu);
-            if (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv) {
-                continue;
-            }
-            tls.tableSrvIndices[count++] = static_cast<uint16_t>(i);
-        }
-        if (count == 0u) {
-            return 0u;
-        }
-        srvIndices = std::span<const uint16_t>(tls.tableSrvIndices.data(), count);
-    }
-    const UINT srvTokenCount = static_cast<UINT>(srvIndices.size());
 
     // Revalidate per-token results against bridge and registry identity.
     struct BridgeEpochTracker {
@@ -799,23 +739,6 @@ UINT RefreshTranslatedTableUmaBuffers(
         UINT64 bridgeGen = 0ull;
     };
     static thread_local BridgeEpochTracker s_bridgeTracker{};
-    const auto curMirrorVer = descriptors->ReadMirrorMetadataVersion();
-    const UINT64 curRegistryEpoch = ctx.resourceRegistry->BufferMutationEpoch();
-    const bool versionQuiescent = ((curRegistryEpoch & 1ull) == 0ull);
-    if (s_bridgeTracker.bridge != descriptors ||
-        s_bridgeTracker.registry != ctx.resourceRegistry ||
-        s_bridgeTracker.topologyVersion != curMirrorVer.topology ||
-        s_bridgeTracker.recordsVersion != curMirrorVer.records ||
-        s_bridgeTracker.registryLifetime.expired()) {
-        s_bridgeTracker.bridge = descriptors;
-        s_bridgeTracker.registry = ctx.resourceRegistry;
-        s_bridgeTracker.topologyVersion = curMirrorVer.topology;
-        s_bridgeTracker.recordsVersion = curMirrorVer.records;
-        s_bridgeTracker.registryLifetime = ctx.resourceRegistry->weak_from_this();
-        ++s_bridgeTracker.bridgeGen;
-    }
-    const UINT64 curBridgeGen = s_bridgeTracker.bridgeGen;
-    const UINT64 curResetEpoch = g_resetEpoch.load(std::memory_order_acquire);
     tls.tableSpans.clear();
     tls.tableHeldResources.clear();
     tls.tablePinnedLifetimes.clear();
@@ -828,18 +751,7 @@ UINT RefreshTranslatedTableUmaBuffers(
         }
     } guard{tls};
     auto& heldResources = tls.tableHeldResources;
-    const uint32_t mapGen = tls.NextFastResMapGen();
-    const bool useDedup = (srvTokenCount > 1u);
-    uint32_t dedupGen = 0u;
-    if (useDedup) {
-        dedupGen = ++tls.inspectedSrvCurGen;
-        if (dedupGen == 0u) {
-            tls.inspectedSrvGen.fill(0u);
-            dedupGen = ++tls.inspectedSrvCurGen;
-        }
-    }
     bool needsSpanSort = false;
-    const bool useTokenCache = versionQuiescent && !ctx.forceRescan;
     UINT64 localBufSrvs = 0ull;
     UINT64 localDedup = 0ull;
     UINT64 localTokenHits = 0ull;
@@ -859,7 +771,40 @@ UINT RefreshTranslatedTableUmaBuffers(
                ThreadLocalScratch::kTokenInspectCacheWays;
     };
 
-    try {
+    const auto inspectBatch = [&](std::span<const Bridge::CpuMirrorToken> tokens,
+                                  std::span<const uint16_t> srvIndices) {
+        if (srvIndices.empty()) {
+            return;
+        }
+        // Certify against the registry and mirror state after the token
+        // snapshot. A later batch may have read a different publication.
+        const auto curMirrorVer = descriptors->ReadMirrorMetadataVersion();
+        const UINT64 curRegistryEpoch = ctx.resourceRegistry->BufferMutationEpoch();
+        const bool useTokenCache = (curRegistryEpoch & 1ull) == 0ull && !ctx.forceRescan;
+        if (s_bridgeTracker.bridge != descriptors ||
+            s_bridgeTracker.registry != ctx.resourceRegistry ||
+            s_bridgeTracker.topologyVersion != curMirrorVer.topology ||
+            s_bridgeTracker.recordsVersion != curMirrorVer.records ||
+            s_bridgeTracker.registryLifetime.expired()) {
+            s_bridgeTracker.bridge = descriptors;
+            s_bridgeTracker.registry = ctx.resourceRegistry;
+            s_bridgeTracker.topologyVersion = curMirrorVer.topology;
+            s_bridgeTracker.recordsVersion = curMirrorVer.records;
+            s_bridgeTracker.registryLifetime = ctx.resourceRegistry->weak_from_this();
+            ++s_bridgeTracker.bridgeGen;
+        }
+        const UINT64 curBridgeGen = s_bridgeTracker.bridgeGen;
+        const UINT64 curResetEpoch = g_resetEpoch.load(std::memory_order_acquire);
+        const uint32_t mapGen = tls.NextFastResMapGen();
+        const bool useDedup = srvIndices.size() > 1u;
+        uint32_t dedupGen = 0u;
+        if (useDedup) {
+            dedupGen = ++tls.inspectedSrvCurGen;
+            if (dedupGen == 0u) {
+                tls.inspectedSrvGen.fill(0u);
+                dedupGen = ++tls.inspectedSrvCurGen;
+            }
+        }
         for (const uint16_t tokIdx : srvIndices) {
             const auto& token = tokens[tokIdx];
             const bool isPending = Bridge::IsPendingRawToken(token);
@@ -1103,6 +1048,72 @@ UINT RefreshTranslatedTableUmaBuffers(
                 tls.tableSpans, needsSpanSort, slot, rawRes,
                 baseAddr, backingBytesVal, widthVal, byteOffset, byteEnd,
                 bindingToken, nativeBaseOffset, isProjectedBuffer);
+        }
+    };
+
+    const auto scanBatch = [&](std::span<const Bridge::CpuMirrorToken> tokens) {
+        size_t count = 0u;
+        for (size_t i = 0u; i < tokens.size(); ++i) {
+            const auto& token = tokens[i];
+            const uint8_t kind = static_cast<uint8_t>(token.kindAndGen & 0xFu);
+            if (token.magic == Bridge::kCpuMirrorTokenMagic &&
+                (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv)) {
+                tls.tableSrvIndices[count++] = static_cast<uint16_t>(i);
+            }
+        }
+        inspectBatch(tokens, std::span<const uint16_t>(tls.tableSrvIndices.data(), count));
+    };
+
+    try {
+        UINT offset = 0u;
+        if (useHint) {
+            inspectBatch(preScannedTokens.first(hintCount), preScannedHint->srvTokenIndices);
+            offset = hintCount;
+        }
+        while (offset < snapshotCount) {
+            const UINT count = (std::min)(snapshotCount - offset, kTableScanBatchSlots);
+            scanBatch(preScannedTokens.subspan(offset, count));
+            offset += count;
+        }
+        // Placed title heaps use the device's descriptor increment, which
+        // may include padding after the CPU mirror token. Only the uncovered
+        // suffix needs to query that stride.
+        UINT stride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+        if (offset < tableCount && ctx.device) {
+            if (tls.cachedDescIncDevice != ctx.device || tls.cachedDescIncStride == 0u) {
+                tls.cachedDescIncDevice = ctx.device;
+                tls.cachedDescIncStride = ctx.device->GetDescriptorHandleIncrementSize(
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            stride = (std::max)(stride, tls.cachedDescIncStride);
+        }
+        if (offset < tableCount &&
+            UINT64{tableCount - 1u} * stride + sizeof(Bridge::CpuMirrorToken) > UINTPTR_MAX - titleHandle) {
+            return 0u;
+        }
+        const auto* const table = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
+        while (offset < tableCount) {
+            const UINT count = (std::min)(tableCount - offset, kTableScanBatchSlots);
+            const auto* const batch = table + size_t{offset} * stride;
+            if (stride == sizeof(Bridge::CpuMirrorToken) &&
+                CopyTableTokensSeh(tls.tableTokens.data(), batch, size_t{count} * stride)) {
+                scanBatch(std::span<const Bridge::CpuMirrorToken>(tls.tableTokens.data(), count));
+                offset += count;
+                continue;
+            }
+            // Read padded token slots individually. On a fault, preserve the
+            // readable prefix and avoid reading past the inaccessible slot.
+            UINT copied = 0u;
+            while (copied < count &&
+                   CopyTableTokensSeh(&tls.tableTokens[copied], batch + size_t{copied} * stride,
+                                      sizeof(Bridge::CpuMirrorToken))) {
+                ++copied;
+            }
+            scanBatch(std::span<const Bridge::CpuMirrorToken>(tls.tableTokens.data(), copied));
+            if (copied != count) {
+                break;
+            }
+            offset += count;
         }
     } catch (...) {
         g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);

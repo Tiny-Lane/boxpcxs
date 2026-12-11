@@ -896,10 +896,10 @@ struct ThreadLocalScratch {
         }
     };
 
-    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kMaxTableScanSlots> tableTokens{};
-    std::array<uint16_t, kMaxTableScanSlots> tableSrvIndices{};
-    std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
-    std::array<uint32_t, kMaxTableScanSlots> inspectedSrvGen{};
+    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kTableScanBatchSlots> tableTokens{};
+    std::array<uint16_t, kTableScanBatchSlots> tableSrvIndices{};
+    std::array<uint16_t, kTableScanBatchSlots> inspectedSrvIndices{};
+    std::array<uint32_t, kTableScanBatchSlots> inspectedSrvGen{};
     uint32_t inspectedSrvCurGen = 0u;
     std::array<FastResAccumSlot, kFastResMapSlots> fastResMap{};
     uint32_t fastResMapGen = 0u;
@@ -912,7 +912,6 @@ struct ThreadLocalScratch {
     std::vector<std::shared_ptr<const void>> tablePinnedLifetimes;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> tableHeldResources;
     std::vector<pc_compat::ScarlettDescriptorBridge::DirectBufferSrvEntry> bindlessEntries;
-
     ID3D12Device* cachedDescIncDevice = nullptr;
     UINT cachedDescIncStride = 0u;
 

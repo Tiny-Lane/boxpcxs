@@ -1144,36 +1144,22 @@ void RefreshComputeTableUmaBuffersSmart(
         ctx.isInPlace || titleHandle < 0x10000ull || tableCount == 0u) {
         return;
     }
-    // Every table size enters the summary branch through
-    // RefreshScannedTableUmaBuffers below, which keeps its existing
-    // completeness checks and falls back to the token path when the
-    // summary/lease pair is missing or incomplete. Trimming trailing
-    // empty entries cannot change which SRVs are visited.
-    UINT effectiveScan = tableCount;
-    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kMaxTableScanSlots> scanPrefix;
+    // The lease's publication already establishes which views the table
+    // contains. Read tokens only when that full-span proof is unavailable.
+    if (accessSummary && accessLease && accessLease->ResourceAccessSummary().get() == accessSummary &&
+        TryRefreshTableUmaBuffersFromSummary(ctx, descriptors, accessSummary, tableCount, nullptr, accessLease)) {
+        return;
+    }
+    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kTableScanBatchSlots> scanPrefix;
     const auto scan = cmdlist_binding_detail::ScanDescriptorTableTokens(
         titleHandle, tableCount, false, scanPrefix);
-    if (scan.valid && !scan.hasNonTokenNonZero) {
-        if (scan.lastSrvOrLazySrvSlot == 0u) {
-            // Without a summary the token scan already proves there is
-            // nothing to refresh. With one, fall through so the summary
-            // branch inside RefreshScannedTableUmaBuffers decides.
-            if (accessSummary == nullptr) {
-                return;
-            }
-        } else {
-            effectiveScan = scan.populatedEnd;
-            if (effectiveScan == 0u && accessSummary == nullptr) {
-                return;
-            }
-        }
-    }
+    const UINT effectiveScan = cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(&scan, tableCount);
     const auto preScanned = scan.valid
         ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
               scanPrefix.data(), scan.prefixTokenCount)
         : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
     (void)cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
-        ctx, descriptors, titleHandle, effectiveScan, &scan, preScanned, accessSummary, accessLease);
+        ctx, descriptors, titleHandle, effectiveScan, &scan, preScanned);
 }
 
 } // namespace pc_compat::d3d12_internal::binding_detail

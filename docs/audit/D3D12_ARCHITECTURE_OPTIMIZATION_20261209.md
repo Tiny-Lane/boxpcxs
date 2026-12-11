@@ -101,8 +101,7 @@
 
 #### 3.8.3 热路径过滤、范围证明与重复门控收敛
 1. **[P0] 按纹理形状猜测离屏烘焙同步**：`d3d12_xs/core/d3d12_xs_cmdlist_translated_gfx.cpp:779–904, 1883–1890, 2434–2439, 4037–4053`（`IsOffscreenTextureBakeDraw` / `FindDepthlessOffscreenBakeRtv`）与 `descriptors/descriptor_pending_commit.cpp:1107–1192, 1269–1359` 依赖 RT 尺寸/格式白名单、16:9/方形比例及表长 `<=64` 启发式决定是否同步刷出延迟纹理；需将必需同步收敛至真实有效读取槽、描述符内容代次与 backing readiness，启发式与时间预算仅控制后台预取。
-2. **[P0/P1] UMA 表扫描前缀硬上限逆向缩水**：`d3d12_xs/core/uma/uma_buffer_refresh.h:292–299`（`UmaTableScanLimit`）对 `<=512` 扫全表、`513–1024` 限 `512`、`>1024` 反而缩至 `256`（由 `core/uma/uma_buffer_refresh_tables.cpp:284, 711–765` 消费），导致表尾扩容至 1025 槽时原 `256–511` 槽从该刷新窗口消失；需核对直接堆/提交 Prologue 覆盖并改为按 shader 实际访问集或完整有效前缀覆盖。
-3. **[P1/P2] GDKX 枚举/掩码与根常量边界**：`scarlett_compute_binding.h` 已在 `994f3d5` 升级为 64 位 `writtenMask` 逐字跟踪；保留 128 槽 title stage 对 64 槽 `stagedConstantsDirty_` 的下标守卫（`compute_recording.cpp:484–493`），并继续按本仓 GDKX 头核对 `D3D12XBOX_WAIT_FLAGS`（`cmdlist_barriers_queries.cpp:1271`、`queue_async_sync.cpp:534`）、`D3D12XBOX_EXECUTE_FLAGS`（`queue_async_sync.cpp:1512`、`queue_exec_present.cpp:2218, 4785`，两套枚举域严禁混并）及 `D3D12_BARRIER_LAYOUT` 双重转换（`cmdlist_barriers_queries.cpp:3330–3339`）。
+2. **[P1/P2] GDKX 枚举/掩码与根常量边界**：`scarlett_compute_binding.h` 已在 `994f3d5` 升级为 64 位 `writtenMask` 逐字跟踪；保留 128 槽 title stage 对 64 槽 `stagedConstantsDirty_` 的下标守卫（`compute_recording.cpp:484–493`），并继续按本仓 GDKX 头核对 `D3D12XBOX_WAIT_FLAGS`（`cmdlist_barriers_queries.cpp:1271`、`queue_async_sync.cpp:534`）、`D3D12XBOX_EXECUTE_FLAGS`（`queue_async_sync.cpp:1512`、`queue_exec_present.cpp:2218, 4785`，两套枚举域严禁混并）及 `D3D12_BARRIER_LAYOUT` 双重转换（`cmdlist_barriers_queries.cpp:3330–3339`）。
 
 ### 3.9 执行顺序与停线条件
 

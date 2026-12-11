@@ -287,18 +287,13 @@ struct UmaBufferRefreshStats {
     UINT64 requestedBytes = 0ull,
     UINT64 expectedBindingToken = 0ull) noexcept;
 
-inline constexpr UINT kMaxTableScanSlots = 512u;
+// Bounds scratch storage per batch. A table may span multiple batches.
+inline constexpr UINT kTableScanBatchSlots = 512u;
 
-constexpr UINT UmaTableScanLimit(UINT tableCount) noexcept
-{
-    if (tableCount > 1024u) return 256u;
-    return tableCount < kMaxTableScanSlots ? tableCount : kMaxTableScanSlots;
-}
-
-// The sorted SRV indices describe exactly scanLimit tokens in the
-// caller's snapshot. A zero scanLimit means there is no hint.
+// The sorted SRV indices describe this many leading tokens in the caller's
+// snapshot. Tokens beyond the classified prefix are scanned normally.
 struct PreScannedTableUmaHint {
-    UINT scanLimit = 0u;
+    UINT coveredSlots = 0u;
     std::span<const uint16_t> srvTokenIndices{};
 };
 
@@ -306,7 +301,7 @@ struct PreScannedTableUmaHint {
 // Returns true if handled cleanly (including O(1) per-list summaryId dedup or zero-read
 // skip); returns false (fail-closed) when summary is null/unresolved/stale so the caller
 // falls back to exact token scanning. relativeSlotStart selects the summary slot range
-// [relativeSlotStart, relativeSlotStart + UmaTableScanLimit(refreshCount)); the default
+// [relativeSlotStart, relativeSlotStart + refreshCount); the default
 // 0 keeps existing full-table calls unchanged, and any non-zero start bypasses the
 // per-list summary dedup and the cross-list plan cache (both keyed for slot 0).
 [[nodiscard]] bool TryRefreshTableUmaBuffersFromSummary(
@@ -348,10 +343,8 @@ void ParseNativeUavViewBasic(
     UINT64& outRawSpanBytes,
     bool& outRangeValid) noexcept;
 
-// Scans up to min(tableCount, 512) (or 256 when tableCount > 1024) CpuMirrorToken entries starting at titleHandle, refreshes
-// every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via ComputeBufferSrvByteRange + RefreshUmaBufferRange, and returns the
-// number of buffer views that performed an upload/copy. A supplied token span
-// is a snapshot of the contiguous prefix starting at titleHandle.
+// Refreshes buffer SRVs in the resolved title table span. A supplied token
+// span holds the contiguous prefix beginning at titleHandle.
 UINT RefreshTranslatedTableUmaBuffers(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,

@@ -22,8 +22,6 @@ struct DescriptorTableScan {
     UINT lastSrvOrLazySrvSlot = 0u;
     UINT lastAnySrvSlot = 0u;
     UINT lastUavSlot = 0u;
-    UINT umaSrvLastSlot64 = 0u;
-    UINT umaSrvLastSlot128 = 0u;
     std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> uavTokens;
     std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> srvTokens;
     std::vector<uint16_t> umaSrvIndices;
@@ -49,8 +47,6 @@ struct DescriptorTableScan {
         lastSrvOrLazySrvSlot = 0u;
         lastAnySrvSlot = 0u;
         lastUavSlot = 0u;
-        umaSrvLastSlot64 = 0u;
-        umaSrvLastSlot128 = 0u;
         uavTokens.clear();
         srvTokens.clear();
         umaSrvIndices.clear();

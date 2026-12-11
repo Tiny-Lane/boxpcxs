@@ -158,23 +158,34 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
     using Bridge = ScarlettDescriptorBridge;
     const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     if (inc != sizeof(Bridge::CpuMirrorToken)) {
-        std::puts("UMA-01 BLOCKED: incompatible mirror token stride");
+        std::puts("UMA-01 BLOCKED: fixture requires a packed mirror token snapshot");
         return 2;
     }
-    // 1024-slot mirror table so both small-table and >512 smart-refresh paths can be tested.
-    std::vector<Bridge::CpuMirrorToken> tokens(1024u);
+    // Leave space for a separate 1025-SRV table and its adjacent UAV.
+    constexpr UINT kWideSlots = 1025u;
+    constexpr UINT kFirstWideSlot = 3u;
+    constexpr UINT kHeapSlots = kFirstWideSlot + kWideSlots + 1u;
+    std::vector<Bridge::CpuMirrorToken> tokens(kHeapSlots);
     const UINT64 tableBase = reinterpret_cast<UINT64>(tokens.data());
     Bridge bridge(device.Get());
     bridge.SetCpuCopyMirrorEnabled(true);
+    // Place the native NULL clamp after the last logical descriptor so
+    // the test's tail SRV and adjacent UAV can both bind directly.
+    bridge.SetTranslatedHeapLayout(kHeapSlots, 0u);
     Bridge::HeapOptions opts{};
     opts.xboxCpu = {tableBase, inc};
     opts.xboxGpu = {tableBase, inc};
     opts.mirrorXboxCpu = true;
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1024u,
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHeapSlots,
                                   D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
     std::unique_ptr<Bridge::Heap> heap;
     if (FAILED(bridge.CreateHeap(hd, opts, heap)) || !heap || !heap->NativeVisibleHeap()) {
         std::puts("UMA-01 BLOCKED: descriptor bridge heap creation failed");
+        return 2;
+    }
+    if (heap->DirectVisibleCount() != kHeapSlots) {
+        std::printf("UMA-01 BLOCKED: wide-table fixture has %u of %u direct slots\n",
+                    heap->DirectVisibleCount(), kHeapSlots);
         return 2;
     }
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -295,10 +306,9 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
         std::puts("FAIL: DEMO-PERF-01 ordinary SRV token reuse");
         return 1;
     }
-    std::array<Bridge::CpuMirrorToken, kMaxTableScanSlots> preScanned{};
-    // A wide table resolved to its populated prefix must find the SRV just
-    // beyond the original 256-slot UMA window.
-    constexpr UINT kWideSlots = 1025u;
+    std::array<Bridge::CpuMirrorToken, kTableScanBatchSlots> preScanned{};
+    // A wide table can narrow to the last populated SRV when the prior
+    // scan classified all of its slots.
     constexpr UINT kTailSrvSlot = 256u;
     std::vector<Bridge::CpuMirrorToken> wideTokens(kWideSlots);
     wideTokens[kTailSrvSlot] = tokens[2u];
@@ -345,14 +355,14 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
         return 1;
     }
     const DescriptorTableScan fullScan = ScanDescriptorTableTokens(
-        tableBase, kMaxTableScanSlots, false, preScanned);
+        tableBase, kTableScanBatchSlots, false, preScanned);
     if (!fullScan.valid || fullScan.prefixTokenCount != preScanned.size()) {
         std::puts("FAIL: DEMO-PERF-01 full UMA token prefix scan");
         return 1;
     }
     const auto refreshPreScanned = [&]() {
         return RefreshTranslatedTableUmaBuffers(
-            ctx1, &bridge, tableBase, kMaxTableScanSlots,
+            ctx1, &bridge, tableBase, kTableScanBatchSlots,
             std::span<const Bridge::CpuMirrorToken>(preScanned.data(), fullScan.prefixTokenCount));
     };
     const auto beforePreScanned = SnapshotUmaBufferRefreshStats();
@@ -495,20 +505,37 @@ int RunUmaMemoOracle(XMemVirtualAllocFn allocateXmem = nullptr)
         return 2;
     }
 
-    // 4. Unchanged descriptor + large-table (>512) RefreshComputeTableUmaBuffersSmart without manual WW poll.
-    memory[0] = 0x99AABBCCu;
-    if (!beginAndBind()) {
-        std::puts("UMA-01 BLOCKED: command list reset failed (step 4)");
-        return 2;
-    }
-    auto ctxSmart = makeCtx(1ull);
-    binding_detail::RefreshComputeTableUmaBuffersSmart(ctxSmart, &bridge, tableBase, 1024u);
-    cmdList->Dispatch(1u, 1u, 1u);
+    // 4. Only the last slot of each wide table reads the changed buffer.
+    // Start with the wider range so the first SRV is outside the next scan.
+    // The same shader binds the tail SRV and its adjacent output UAV.
     uint32_t gpuVal3 = 0u;
-    if (!submitAndReadback(std::span(&gpuVal3, 1u))) {
-        std::puts("UMA-01 BLOCKED: GPU readback failed (step 4)");
-        return 2;
+    const UINT64 wideTitleBase = tableBase + UINT64{kFirstWideSlot} * inc;
+    const std::array<std::pair<UINT, uint32_t>, 2> wideCases{{
+        {kWideSlots, 0x33445566u}, {513u, 0x99AABBCCu}}};
+    for (const auto& [tableCount, expected] : wideCases) {
+        const UINT64 tail = wideTitleBase + UINT64{tableCount - 1u} * inc;
+        D3D12_GPU_DESCRIPTOR_HANDLE tailGpu{};
+        ID3D12DescriptorHeap* tailHeap = nullptr;
+        UINT tailIdx = 0u;
+        if (FAILED(bridge.CreateShaderResourceView(srcBuf.Get(), &srv, {static_cast<SIZE_T>(tail)})) ||
+            FAILED(bridge.CreateUnorderedAccessView(dstBuf.Get(), nullptr, &uav, {static_cast<SIZE_T>(tail + inc)})) ||
+            FAILED(bridge.ResolveGpuSlot(tail, 2u, tailGpu, &tailHeap, &tailIdx, nullptr, true)) ||
+            tailHeap != boundHeap || !beginAndBind()) {
+            std::printf("UMA-01 BLOCKED: wide-table tail binding failed (%u slots)\n", tableCount);
+            return 2;
+        }
+        memory[0] = expected;
+        auto ctxSmart = makeCtx(1ull);
+        binding_detail::RefreshComputeTableUmaBuffersSmart(ctxSmart, &bridge, wideTitleBase, tableCount);
+        cmdList->SetComputeRootDescriptorTable(0u, tailGpu);
+        cmdList->Dispatch(1u, 1u, 1u);
+        if (!submitAndReadback(std::span(&gpuVal3, 1u)) || gpuVal3 != expected) {
+            std::printf("FAIL: UMA-01 tail SRV of %u slots read 0x%08X, expected 0x%08X\n",
+                        tableCount, gpuVal3, expected);
+            return 1;
+        }
     }
+    std::puts("PASS: DEMO-PERF-01 last SRV uploads in 513- and 1025-slot tables");
 
     // 5. Reuse an unchanged descriptor table after another CPU mutation.
     // Exercise the common resource preparation path and real queued UAV barrier.

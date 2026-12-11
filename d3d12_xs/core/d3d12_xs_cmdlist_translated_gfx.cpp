@@ -1345,7 +1345,7 @@ struct GfxResolveTableTlsScratch {
     bool inUse = false;
     cmdlist_binding_detail::DescriptorTableScan scan;
     std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken,
-               kMaxTableScanSlots> scanPrefix;
+               kTableScanBatchSlots> scanPrefix;
     cmdlist_binding_detail::AliasTableAccess aliasAccess;
 };
 
@@ -2435,26 +2435,8 @@ try
         }
     }
 
-    // Plan (do not yet certify) the leading base slots that per-slot
-    // preparation may skip. The plan depends only on the proven UMA
-    // scan-limit rule, not on a pre-scan of the table: texture sync walks
-    // the full base span (chunked token reads beyond its 256-token
-    // pre-read buffer) and the alias scan walks the full base span when no
-    // valid scan trims it, so neither imposes a hard cap below
-    // baseTableSpan. Buffer refresh and the summary path share one hard
-    // window, UmaTableScanLimit(refreshCount) (256 slots above 1024,
-    // otherwise at most 512): the summary consumes only entries below
-    // that span and the token fallback scans only that many tokens. The
-    // planned span is therefore UmaTableScanLimit(baseTableSpan) as the
-    // buffer bound. After resolve/materialization, the single fresh scan
-    // below recomputes the actually covered span and every selected index
-    // inside the gap between the fresh span and this plan receives
-    // per-slot preparation again (re-certification), so a stale plan can
-    // never skip preparation the fresh scan does not prove covered.
-    // With the CPU mirror off those consumers return without walking any
-    // slot, and with pending-raw work present per-slot RAW materialization
-    // cannot be replaced by the base-range passes, so the planned span
-    // is 0 in both cases.
+    // Plan the base-range preparation before resolving the table. Its
+    // actual coverage is certified by the post-materialization scan below.
     gfx::RootIndexedTableRequest scopedReq = req;
     const bool anyBaseIndex = std::any_of(
         req.relativeIndices.begin(), req.relativeIndices.end(),
@@ -2462,9 +2444,7 @@ try
     UINT plannedBaseSkipSpan = 0u;
     if (anyBaseIndex && cpuMirrorOn && req.baseTableSpan > 0u &&
         !state.list.descriptors->HasAnyShaderVisiblePendingRawDirty()) {
-        plannedBaseSkipSpan = gfx::ComputeRootIndexedBasePrepareSkipSpan(
-            req.baseTableSpan, req.baseTableSpan, UmaTableScanLimit(req.baseTableSpan),
-            req.baseTableSpan);
+        plannedBaseSkipSpan = req.baseTableSpan;
         scopedReq.basePrepareSkipSpan = plannedBaseSkipSpan;
     }
 
@@ -2492,13 +2472,14 @@ try
         return false;
     }
 
-    if (req.baseTableSpan > 0u) {
-        std::array<Bridge::CpuMirrorToken, kMaxTableScanSlots> basePrefix;
+    const UINT resolvedBaseSpan = (std::min)(req.baseTableSpan, out.resolvedSpan);
+    if (resolvedBaseSpan > 0u) {
+        std::array<Bridge::CpuMirrorToken, kTableScanBatchSlots> basePrefix;
         cmdlist_binding_detail::DescriptorTableScan baseScan{};
         std::span<const Bridge::CpuMirrorToken> basePreScanned{};
         if (cpuMirrorOn) {
             baseScan = cmdlist_binding_detail::ScanDescriptorTableTokens(
-                req.titleHandle, req.baseTableSpan, false, basePrefix);
+                req.titleHandle, resolvedBaseSpan, false, basePrefix);
             if (baseScan.valid && baseScan.prefixTokenCount > 0u) {
                 basePreScanned = std::span<const Bridge::CpuMirrorToken>(
                     basePrefix.data(), baseScan.prefixTokenCount);
@@ -2506,22 +2487,17 @@ try
         }
         const cmdlist_binding_detail::DescriptorTableScan* const baseScanPtr =
             baseScan.valid ? &baseScan : nullptr;
-        // Re-certify the planned skip against this fresh
-        // post-materialization scan. The certified span uses the same
-        // formula the former pre-scan used, now computed from the single
-        // scan that also feeds the base-range consumers below. Selected
-        // indices in [certified, planned) were skipped inside
-        // PrepareRootIndexedTableScoped on the strength of the plan only;
-        // prepare them per-slot now. AbsIndex bounds for every selected
-        // index were already validated inside the scoped helper.
+        const UINT baseUmaCount =
+            cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(baseScanPtr, resolvedBaseSpan);
+        // Prepare any selected slots that the base-range passes did not
+        // establish coverage for. The scoped resolver checked their indices.
         if (plannedBaseSkipSpan > 0u) {
-            const UINT freshRefreshCount =
-                cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(
-                    baseScanPtr, req.baseTableSpan);
-            const UINT certifiedSkipSpan = gfx::ComputeRootIndexedBasePrepareSkipSpan(
-                req.baseTableSpan, req.baseTableSpan, UmaTableScanLimit(freshRefreshCount),
-                req.baseTableSpan);
-            const UINT recertifyEnd = (std::min)(plannedBaseSkipSpan, req.baseTableSpan);
+            // Direct bindings still need the per-view retention performed
+            // by prepareSourceView. A materialized lease already retains them.
+            const UINT certifiedSkipSpan =
+                retainedLease && baseScanPtr && !baseScanPtr->hasPendingRawToken && !baseScanPtr->hasNonTokenNonZero
+                    ? baseUmaCount : 0u;
+            const UINT recertifyEnd = (std::min)(plannedBaseSkipSpan, resolvedBaseSpan);
             if (certifiedSkipSpan < recertifyEnd) {
                 for (const uint32_t relIndex : req.relativeIndices) {
                     if (relIndex < certifiedSkipSpan || relIndex >= recertifyEnd) {
@@ -2541,12 +2517,10 @@ try
             }
         }
         SyncTranslatedTableUmaTextures(
-            state.list, req.titleHandle, req.baseTableSpan, state.recordedUmaUploads,
+            state.list, req.titleHandle, resolvedBaseSpan, state.recordedUmaUploads,
             baseScanPtr, basePreScanned,
             retainedLease ? retainedLease->ResourceAccessSummary().get() : nullptr,
             retainedLease);
-        const UINT baseUmaCount =
-            cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(baseScanPtr, req.baseTableSpan);
         if (baseUmaCount > 0u) {
             ComPtr<ID3D12Device> devHold;
             const auto* const baseAccessSummary =
@@ -2556,7 +2530,7 @@ try
                 state.list.descriptors.get(), req.titleHandle, baseUmaCount, baseScanPtr, basePreScanned,
                 baseAccessSummary, retainedLease);
         }
-        if (!syncAliasRange(req.titleHandle, req.baseTableSpan, baseScanPtr, basePreScanned)) {
+        if (!syncAliasRange(req.titleHandle, resolvedBaseSpan, baseScanPtr, basePreScanned)) {
             return false;
         }
     }
@@ -2566,8 +2540,8 @@ try
                 return false;
             }
         }
-    } else if (req.baseTableSpan > 0u) {
-        if (!RecordUavShadowPreSyncForDirectTable(state, req.titleHandle, req.baseTableSpan)) {
+    } else if (resolvedBaseSpan > 0u) {
+        if (!RecordUavShadowPreSyncForDirectTable(state, req.titleHandle, resolvedBaseSpan)) {
             return false;
         }
     }

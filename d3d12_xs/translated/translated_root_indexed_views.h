@@ -35,12 +35,9 @@ struct RootIndexedTableRequest {
     // baseTableSpan). The default 0 prepares every index (fail-safe for
     // callers that cannot certify base-range coverage).
     //
-    // A caller may plan this span from the scan-limit bound alone
-    // (ComputeRootIndexedBasePrepareSkipSpan with buffer coverage =
-    // RootIndexedUmaScanLimit(baseTableSpan)) instead of a pre-scan, but
-    // must then re-certify it against a fresh post-materialization scan
-    // and prepare every selected index the fresh scan does not prove
-    // covered. Never reuse a skip span computed from a stale snapshot.
+    // A caller may plan from the base-table span before materialization.
+    // It then certifies coverage from the resolved table and prepares
+    // selected slots outside the freshly proved range.
     UINT basePrepareSkipSpan = 0u;
 };
 
@@ -101,42 +98,6 @@ struct RootIndexedViewPlan {
         };
     }
 };
-
-// Effective UMA table-scan window. This mirrors UmaTableScanLimit in
-// core/uma/uma_buffer_refresh.h (256 slots above 1024, otherwise at most
-// 512); keep the two in sync. It bounds both the summary-consumption window
-// (TryRefreshTableUmaBuffersFromSummary requires coveredSlotCount >=
-// UmaTableScanLimit(refreshCount) and consumes entries with
-// relativeSlot < that span) and the token-scan fallback window in
-// RefreshTranslatedTableUmaBuffers.
-[[nodiscard]] inline constexpr UINT RootIndexedUmaScanLimit(UINT tableCount) noexcept
-{
-    if (tableCount > 1024u) {
-        return 256u;
-    }
-    return tableCount < 512u ? tableCount : 512u;
-}
-
-// Intersection of the actual coverage ranges of every base-range consumer.
-// Only slots inside every range may skip per-slot preparation; slots at or
-// beyond any range must still go through prepareSourceView. Buffer and
-// summary coverage inputs must already be effective windows (for example
-// UmaTableScanLimit(refreshCount)), not logical table widths.
-[[nodiscard]] inline constexpr UINT ComputeRootIndexedBasePrepareSkipSpan(
-    UINT baseTableSpan, UINT textureCoverage, UINT bufferCoverage, UINT aliasCoverage) noexcept
-{
-    UINT span = baseTableSpan;
-    if (textureCoverage < span) {
-        span = textureCoverage;
-    }
-    if (bufferCoverage < span) {
-        span = bufferCoverage;
-    }
-    if (aliasCoverage < span) {
-        span = aliasCoverage;
-    }
-    return span;
-}
 
 // Overflow-safe computation of the title descriptor byte address for one
 // relative view index inside a descriptor table.

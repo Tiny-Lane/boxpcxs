@@ -76,15 +76,7 @@ try
                     if (collectViewTokens) {
                         res.srvTokens.push_back(tok);
                     }
-                    if (slotIdx < 128u) {
-                        res.umaSrvLastSlot128 = slotIdx + 1u;
-                        if (slotIdx < 64u) {
-                            res.umaSrvLastSlot64 = slotIdx + 1u;
-                        }
-                    }
-                    // Resolving an unbounded table to a smaller span can expand
-                    // the UMA window from 256 to as many as 512 slots.
-                    if (slotIdx < kMaxTableScanSlots) {
+                    if (slotIdx < res.prefixTokenCount && slotIdx < kTableScanBatchSlots) {
                         res.umaSrvIndices.push_back(static_cast<uint16_t>(slotIdx));
                     }
                 } else if (kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
@@ -129,19 +121,18 @@ static bool BuildOptTableUmaHint(
     if (!scan || !scan->valid || scan->hasNonTokenNonZero || refreshCount == 0u) {
         return false;
     }
-    const UINT scanLimit = UmaTableScanLimit(refreshCount);
     // Same-source proof: the prefix span and this scan must come from the
     // same ScanDescriptorTableTokensInto pass (callers slice the prefix to
-    // prefixTokenCount). A mismatched pair falls back to the tables path,
-    // which re-reads only the suffix it still needs.
-    if (scan->scannedCount < scanLimit || preScannedTokens.size() < scanLimit ||
-        scan->prefixTokenCount < scanLimit) {
+    // prefixTokenCount). The remainder of a wide table still needs scanning.
+    const auto coveredSlots = (std::min)({size_t{refreshCount}, size_t{scan->prefixTokenCount},
+        preScannedTokens.size(), size_t{kTableScanBatchSlots}});
+    if (coveredSlots == 0u) {
         return false;
     }
-    outHint.scanLimit = scanLimit;
+    outHint.coveredSlots = static_cast<UINT>(coveredSlots);
     const std::span<const uint16_t> srvIndices(scan->umaSrvIndices);
     // A narrower snapshot only needs the corresponding prefix of sorted indices.
-    const auto end = std::lower_bound(srvIndices.begin(), srvIndices.end(), scanLimit);
+    const auto end = std::lower_bound(srvIndices.begin(), srvIndices.end(), coveredSlots);
     outHint.srvTokenIndices = srvIndices.first(static_cast<size_t>(end - srvIndices.begin()));
     return true;
 }
@@ -178,38 +169,20 @@ UINT ComputeTableUmaBufferRefreshCount(
     const DescriptorTableScan* scan,
     UINT resolvedCount) noexcept
 {
-    if (resolvedCount == 0u) {
-        return 0u;
-    }
-    if (!scan || !scan->valid) {
+    if (!scan || !scan->valid || scan->scannedCount < resolvedCount || scan->hasNonTokenNonZero) {
+        // A partial or opaque scan has no proof about the omitted suffix.
         return resolvedCount;
     }
-    const UINT scanCount =
-        (scan->populatedEnd > 0u) ? (std::min)(scan->populatedEnd, resolvedCount) : resolvedCount;
-    if (scanCount == 0u) {
-        return 0u;
+    if (scan->lastSrvOrLazySrvSlot <= resolvedCount) {
+        return scan->lastSrvOrLazySrvSlot;
     }
-    // RefreshTranslatedTableUmaBuffers only inspects kCpuMirrorKindSrv / kCpuMirrorKindLazySrv
-    // tokens within [0, umaWindow), where umaWindow is 256 for tableCount > 1024 and
-    // min(tableCount, 512) otherwise; non-token slots, CBVs, UAVs, and trailing slots are no-ops.
-    const UINT umaWindow = UmaTableScanLimit(scanCount);
-    if (umaWindow <= 64u && scan->scannedCount >= umaWindow) {
-        if (umaWindow >= scan->umaSrvLastSlot64) {
-            return scan->umaSrvLastSlot64;
-        }
-    } else if (umaWindow <= 128u && scan->scannedCount >= umaWindow) {
-        if (umaWindow >= scan->umaSrvLastSlot128) {
-            return scan->umaSrvLastSlot128;
-        }
-    } else if (scan->scannedCount >= umaWindow) {
-        if (scan->lastSrvOrLazySrvSlot == 0u) {
-            return 0u;
-        }
-        if (scanCount <= 1024u && scan->lastSrvOrLazySrvSlot < scanCount) {
-            return scan->lastSrvOrLazySrvSlot;
-        }
+    if (resolvedCount <= scan->prefixTokenCount && resolvedCount <= kTableScanBatchSlots) {
+        // A narrower resolved range can exclude the last classified SRV.
+        const auto end = std::lower_bound(
+            scan->umaSrvIndices.begin(), scan->umaSrvIndices.end(), resolvedCount);
+        return end == scan->umaSrvIndices.begin() ? 0u : static_cast<UINT>(*(end - 1)) + 1u;
     }
-    return scanCount;
+    return resolvedCount;
 }
 
 } // namespace pc_compat::d3d12_internal::cmdlist_binding_detail

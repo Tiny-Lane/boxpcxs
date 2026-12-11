@@ -5189,34 +5189,6 @@ bool RunRootIndexedBasePrepareCoverage()
         return condition;
     };
 
-    struct ScanLimitCase {
-        UINT tableCount;
-        UINT expected;
-    };
-    const std::array<ScanLimitCase, 13> limitCases{{
-        {0u, 0u}, {1u, 1u}, {255u, 255u}, {256u, 256u}, {511u, 511u},
-        {512u, 512u}, {513u, 512u}, {700u, 512u}, {1023u, 512u},
-        {1024u, 512u}, {1025u, 256u}, {2048u, 256u}, {4096u, 256u}}};
-    for (const auto& c : limitCases) {
-        if (!check(pc_compat::translated_gfx::RootIndexedUmaScanLimit(c.tableCount) == c.expected,
-                   "UMA scan limit boundary")) {
-            return false;
-        }
-    }
-
-    if (!check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(700u, 700u, 512u, 700u) == 512u,
-               "700-slot intersection limited by buffer/summary window") ||
-        !check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(1025u, 1025u, 256u, 1025u) == 256u,
-               "1025-slot intersection limited by buffer/summary window") ||
-        !check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(700u, 300u, 512u, 700u) == 300u,
-               "texture coverage bound") ||
-        !check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(700u, 700u, 512u, 40u) == 40u,
-               "alias coverage bound") ||
-        !check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(0u, 0u, 0u, 0u) == 0u,
-               "empty intersection")) {
-        return false;
-    }
-
     auto* const fakeHeap =
         reinterpret_cast<ID3D12DescriptorHeap*>(static_cast<uintptr_t>(0x10000u));
     const auto runScenario = [&](UINT baseTableSpan, UINT skipSpan,
@@ -5265,43 +5237,19 @@ bool RunRootIndexedBasePrepareCoverage()
         return runScenario(baseTableSpan, skipSpan, indices, prepared) &&
             prepared == expectedPrepared;
     };
-    // 700-slot table: slots >= 512 are outside the buffer/summary window
-    // and keep individual preparation (readback case).
-    if (!check(expectPrepared(700u, 512u, {0u, 511u, 512u, 699u}, {512u, 699u}),
-               "700-slot boundary keeps slots >= 512 prepared") ||
-        !check(expectPrepared(1024u, 512u, {511u, 512u, 1023u}, {512u, 1023u}),
-               "1024-slot boundary") ||
-        !check(expectPrepared(1025u, 256u, {255u, 256u, 1024u}, {256u, 1024u}),
-               "1025-slot boundary") ||
-        !check(expectPrepared(256u, 256u, {0u, 255u}, {}),
-               "256-slot full coverage") ||
-        !check(expectPrepared(255u, 255u, {254u}, {}),
-               "255-slot full coverage") ||
-        !check(expectPrepared(511u, 511u, {510u}, {}),
-               "511-slot full coverage") ||
-        // Uncertified coverage (skip span 0) prepares every index.
+    if (!check(expectPrepared(700u, 683u, {0u, 682u, 683u, 699u}, {683u, 699u}),
+               "incomplete prefix coverage preserves per-slot preparation") ||
+        !check(expectPrepared(513u, 513u, {511u, 512u}, {}),
+               "513-slot full coverage includes last slot") ||
+        !check(expectPrepared(1025u, 1025u, {511u, 512u, 1024u, 1025u}, {1025u}),
+               "1025-slot full coverage still prepares a view beyond the base span") ||
+        !check(expectPrepared(513u, 1025u, {512u, 513u}, {513u}),
+               "planned coverage stays within the base span") ||
         !check(expectPrepared(700u, 0u, {0u, 699u}, {0u, 699u}),
                "uncertified coverage prepares every index")) {
         return false;
     }
-    // Planned skip span used by the production caller since the pre-scan
-    // removal: texture/alias cover the full base span and the buffer bound
-    // is the scan limit of the base span itself (no scan-derived count).
-    // The caller re-certifies this plan against a fresh post-materialization
-    // scan and prepares any gap per-slot.
-    const std::array<ScanLimitCase, 6> plannedCases{{
-        {256u, 256u}, {512u, 512u}, {513u, 512u}, {700u, 512u}, {1024u, 512u}, {1025u, 256u}}};
-    for (const auto& c : plannedCases) {
-        if (!check(pc_compat::translated_gfx::ComputeRootIndexedBasePrepareSkipSpan(
-                       c.tableCount, c.tableCount,
-                       pc_compat::translated_gfx::RootIndexedUmaScanLimit(c.tableCount),
-                       c.tableCount) == c.expected,
-                   "planned skip span scan-limit bound")) {
-            return false;
-        }
-    }
-    std::puts("PASS: root-indexed base prepare coverage boundaries (255/256, 511/512, "
-              "1023/1024/1025, 700-slot)");
+    std::puts("PASS: root-indexed base prepare respects certified coverage and resolved boundaries");
     return true;
 }
 

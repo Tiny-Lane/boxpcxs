@@ -443,6 +443,13 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
                            &UmaBufferRefreshStats::summaryFbRangeShort)) {
             return CaseResult::Fail("Insufficient coveredSlotCount did not fail closed");
         }
+        sShort.coveredSlotCount = 512u;
+        for (const UINT count : {513u, 1025u}) {
+            if (!checkFallback(ctx1, sShort, count, "wide-coveredSlotCount",
+                               &UmaBufferRefreshStats::summaryFbRangeShort)) {
+                return CaseResult::Fail("A 512-slot summary certified a wider table");
+            }
+        }
 
         auto sExpired = makeValidSummary();
         {
