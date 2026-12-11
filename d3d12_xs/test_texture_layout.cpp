@@ -2878,6 +2878,22 @@ static void CheckLayoutArrayLinearAndXor() {
         CHECK(ComputeScarlettTextureLayout(desc, volume) == DXGI_ERROR_UNSUPPORTED);
     }
     CHECK(volume.totalSizeBytes == 0u);
+    // An implicit volume RT uses one thin 64 KiB tile per Z slice for this
+    // shape, matching the explicit R_X layout and the alias-pool span.
+    {
+        const D3D12_RESOURCE_DESC rtVolume{
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0u, 129u, 33u, 17u, 1u,
+            DXGI_FORMAT_R16_FLOAT, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        ScarlettTextureLayout rtLayout{};
+        D3D12_RESOURCE_ALLOCATION_INFO rtAllocation{};
+        constexpr UINT64 sliceBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        CHECK(ComputeScarlettTextureLayout(rtVolume, rtLayout) == S_OK);
+        CHECK(rtLayout.swizzleMode == XG_SWIZZLE_MODE_64KB_R_X);
+        CHECK(rtLayout.arrayStrideBytes == sliceBytes && rtLayout.totalSizeBytes == 17u * sliceBytes);
+        CHECK(QueryScarlettTiledAllocation(rtVolume, rtAllocation));
+        CHECK(rtAllocation.Alignment == sliceBytes && rtAllocation.SizeInBytes == rtLayout.totalSizeBytes);
+    }
     // Regression: 3D 64KB_D_X packed mip tails and 3D 64KB_S_X z >= 128 (z[7] = 0x0100)
     // through ComputeScarlettTextureLayout + CPU tile/detile round-trip.
     {

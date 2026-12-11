@@ -362,12 +362,14 @@ inline bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
                                          D3D12_RESOURCE_ALLOCATION_INFO& out) noexcept
 {
     const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    const bool small2D = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-        desc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-    if ((!volume && !small2D) || desc.SampleDesc.Count != 1u ||
-        (volume && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
-         (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0u)) {
+    const bool smallAlignment = desc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    const bool small2D = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && smallAlignment;
+    if ((!volume && !small2D) || desc.SampleDesc.Count != 1u) {
+        return false;
+    }
+    // RT volumes use the guest's thin tile span for default placement. The
+    // desktop validator must receive 4 KiB RT probes with their original alignment.
+    if (volume && smallAlignment && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0u) {
         return false;
     }
     rdna2::ValidatedTextureExtents extents{};
