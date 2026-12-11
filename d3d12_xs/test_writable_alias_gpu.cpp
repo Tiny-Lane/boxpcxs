@@ -7880,6 +7880,9 @@ bool RunAliasTwinCopySourceMipOracle(ID3D12Device& device)
     CHECK(registry && SUCCEEDED(queue.Initialize(&device)) &&
           title.Allocate(kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) &&
           makeTexture(dstDesc, primary) && makeTexture(dstDesc, twin) && makeTexture(srcDesc, source));
+    // CopyTextureRegionX tracks these raw destinations until their native owners release them.
+    TestTrackerRetireTag::Attach(primary.Get());
+    TestTrackerRetireTag::Attach(twin.Get());
     CHECK(SUCCEEDED(ScarlettResource::Wrap(primary.Get(), title.Address(), kPage, true,
               IID_PPV_ARGS(primaryProxy.GetAddressOf()), registry, &dstDesc)) &&
           SUCCEEDED(ScarlettResource::Wrap(twin.Get(), title.Address(), kPage, true,
@@ -8440,7 +8443,43 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
         dirty.RecordCpuWriteRange(bVa, layout.totalSizeBytes);
     }
     // Let the ordinary post-upload watch reach its first scheduled probe as well.
-    maintenance.RunForOwner(resolver.get(), frame + 4u, generation, ::GetTickCount64(), rebind, telemetry);
+    const auto runDueWatch = [&] {
+        maintenance.RunForOwner(resolver.get(), frame + 4u, generation, ::GetTickCount64(), rebind, telemetry);
+    };
+    if (upgrade && remap && !shared) {
+        auto& watches = srv_backing::UmaStreamingRecheckRegistry::Instance();
+        using Watch = srv_backing::StreamingRecheckEntry;
+        std::vector<Watch> entries;
+        // No maintenance ticket is in flight for this fixture's resolver. A full
+        // ring scan preserves the next position and returns its candidate first.
+        constexpr size_t fullRing = (std::numeric_limits<size_t>::max)();
+        watches.CollectBatch(resolver.get(), fullRing, entries);
+        const auto isB = [&](const Watch& e) { return e.resource == oldB && e.titleAddr == bVa; };
+        const auto bWatch = std::find_if(entries.begin(), entries.end(), isB);
+        const Watch before = bWatch != entries.end() && std::none_of(bWatch + 1, entries.end(), isB) ? *bWatch : Watch{};
+        const UINT64 resumeBefore = watches.SnapshotStats().resumeRepositions;
+        const auto probeEpoch = dirty.CurrentEpoch();
+        runDueWatch();
+        if (before.postUploadWatch && before.nextRecheckFrame <= frame + 4u && before.noProgressProbes == 0u &&
+            before.lastProbedXmemGen != 0ull && before.lastProbedXmemGen != generation && rebind.empty() &&
+            watches.SnapshotStats().resumeRepositions == resumeBefore + 1u &&
+            watches.CollectBatch(resolver.get(), fullRing, entries) != 0ull && !entries.empty()) {
+            const auto& next = entries.front();
+            UINT64 stableGeneration = 0ull;
+            if (isB(next) && next.lookupKey == before.lookupKey && next.bindingToken == before.bindingToken &&
+                next.postUploadWatch && next.sharedWriteWatch == before.sharedWriteWatch &&
+                next.lastProbedXmemGen == before.lastProbedXmemGen &&
+                next.lastProbedXcrdapiEpoch == before.lastProbedXcrdapiEpoch &&
+                next.lastProbedTickMs == before.lastProbedTickMs && next.noProgressProbes == before.noProgressProbes &&
+                next.nextRecheckFrame == before.nextRecheckFrame && next.recheckLooks == before.recheckLooks &&
+                mapped_identity::TryGetStableMappingGeneration(stableGeneration) && stableGeneration == generation &&
+                dirty.CurrentEpoch() == probeEpoch) {
+                runDueWatch(); // Only B's unvisited resume point gets one fresh maintenance slice.
+            }
+        }
+    } else {
+        runDueWatch();
+    }
     if (upgrade) {
         std::printf("mip upgrade: shared=%d checks=%llu uploads=%llu rebinds=%zu\n", shared,
             static_cast<UINT64>(telemetry.checks), static_cast<UINT64>(telemetry.upgrades), rebind.size());
