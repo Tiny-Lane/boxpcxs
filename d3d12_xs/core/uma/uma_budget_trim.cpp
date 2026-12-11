@@ -125,6 +125,34 @@ struct UmaMaintenancePassCounters {
     std::atomic<UINT64> keptTrimReleasedBytes{0ull};
     std::atomic<UINT64> retiredDrainPasses{0ull};
     std::atomic<UINT64> retiredDrainedBytes{0ull};
+    // Per-step wall time (total and maximum), in QPC ticks.
+    std::atomic<UINT64> pollQpcTicks{0ull};
+    std::atomic<UINT64> pollMaxQpcTicks{0ull};
+    std::atomic<UINT64> rootQpcTicks{0ull};
+    std::atomic<UINT64> rootMaxQpcTicks{0ull};
+    std::atomic<UINT64> slabQpcTicks{0ull};
+    std::atomic<UINT64> slabMaxQpcTicks{0ull};
+    std::atomic<UINT64> recheckOrdQpcTicks{0ull};
+    std::atomic<UINT64> recheckOrdMaxQpcTicks{0ull};
+    std::atomic<UINT64> recheckPlacedQpcTicks{0ull};
+    std::atomic<UINT64> recheckPlacedMaxQpcTicks{0ull};
+    std::atomic<UINT64> rebindQpcTicks{0ull};
+    std::atomic<UINT64> rebindMaxQpcTicks{0ull};
+    std::atomic<UINT64> slabPurgeQpcTicks{0ull};
+    std::atomic<UINT64> slabPurgeMaxQpcTicks{0ull};
+    std::atomic<UINT64> keptTrimQpcTicks{0ull};
+    std::atomic<UINT64> keptTrimMaxQpcTicks{0ull};
+    std::atomic<UINT64> deadVaQpcTicks{0ull};
+    std::atomic<UINT64> deadVaMaxQpcTicks{0ull};
+    std::atomic<UINT64> cbvQpcTicks{0ull};
+    std::atomic<UINT64> cbvMaxQpcTicks{0ull};
+    std::atomic<UINT64> retDrainQpcTicks{0ull};
+    std::atomic<UINT64> retDrainMaxQpcTicks{0ull};
+    std::atomic<UINT64> idleStagingTrimQpcTicks{0ull};
+    std::atomic<UINT64> idleStagingTrimMaxQpcTicks{0ull};
+    // Largest single-candidate / single-probe durations (non-interruptible).
+    std::atomic<UINT64> candidateSingleMaxQpcTicks{0ull};
+    std::atomic<UINT64> probeSingleMaxQpcTicks{0ull};
 };
 
 UmaMaintenancePassCounters& GlobalUmaMaintPassCounters() noexcept
@@ -144,10 +172,17 @@ void CALLBACK TrimIdleStagingWork(PTP_CALLBACK_INSTANCE instance, void* context)
     if (!pc_compat::pool_core::IsProcessShuttingDown()) {
         // VisitActive retains each uploader through the call. Its ring and
         // recycler prove that only idle staging can be released.
+        const UINT64 trimStart = QueryMaintQpcTicks();
         const UINT64 released = TrimIdleTranslatedAsyncUploadStaging(nowMs);
+        const UINT64 trimEnd = QueryMaintQpcTicks();
+        auto& counters = GlobalUmaMaintPassCounters();
+        if (trimEnd > trimStart) {
+            const UINT64 dt = trimEnd - trimStart;
+            counters.idleStagingTrimQpcTicks.fetch_add(dt, std::memory_order_relaxed);
+            MaintAtomicMaxU64(counters.idleStagingTrimMaxQpcTicks, dt);
+        }
         if (released != 0ull) {
             GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(released, std::memory_order_relaxed);
-            auto& counters = GlobalUmaMaintPassCounters();
             counters.idleStagingTrimPasses.fetch_add(1ull, std::memory_order_relaxed);
             counters.idleStagingReleasedBytes.fetch_add(released, std::memory_order_relaxed);
         }
@@ -178,6 +213,57 @@ void RequestIdleStagingTrim(UINT64 nowMs) noexcept
 }
 
 } // namespace
+
+UINT64 UmaMaintQpcNow() noexcept
+{
+    return QueryMaintQpcTicks();
+}
+
+namespace {
+void NoteMaintStep(std::atomic<UINT64>& total, std::atomic<UINT64>& max, UINT64 startTicks) noexcept
+{
+    const UINT64 endTicks = QueryMaintQpcTicks();
+    if (endTicks > startTicks) {
+        const UINT64 dt = endTicks - startTicks;
+        total.fetch_add(dt, std::memory_order_relaxed);
+        MaintAtomicMaxU64(max, dt);
+    }
+}
+} // namespace
+
+void UmaMaintStepSlab(UINT64 startTicks) noexcept
+{
+    auto& counters = GlobalUmaMaintPassCounters();
+    NoteMaintStep(counters.slabQpcTicks, counters.slabMaxQpcTicks, startTicks);
+}
+
+void UmaMaintStepRecheckOrd(UINT64 startTicks) noexcept
+{
+    auto& counters = GlobalUmaMaintPassCounters();
+    NoteMaintStep(counters.recheckOrdQpcTicks, counters.recheckOrdMaxQpcTicks, startTicks);
+}
+
+void UmaMaintStepRecheckPlaced(UINT64 startTicks) noexcept
+{
+    auto& counters = GlobalUmaMaintPassCounters();
+    NoteMaintStep(counters.recheckPlacedQpcTicks, counters.recheckPlacedMaxQpcTicks, startTicks);
+}
+
+void UmaMaintStepDeadVa(UINT64 startTicks) noexcept
+{
+    auto& counters = GlobalUmaMaintPassCounters();
+    NoteMaintStep(counters.deadVaQpcTicks, counters.deadVaMaxQpcTicks, startTicks);
+}
+
+void UmaMaintNoteCandidateTicks(UINT64 dtTicks) noexcept
+{
+    if (dtTicks) MaintAtomicMaxU64(GlobalUmaMaintPassCounters().candidateSingleMaxQpcTicks, dtTicks);
+}
+
+void UmaMaintNoteProbeTicks(UINT64 dtTicks) noexcept
+{
+    if (dtTicks) MaintAtomicMaxU64(GlobalUmaMaintPassCounters().probeSingleMaxQpcTicks, dtTicks);
+}
 
 UmaDetileTelemetry& GlobalUmaDetileTelemetry() noexcept
 {
@@ -245,8 +331,14 @@ void MaybeRunPresentSmoothVramMaintenance(
         return;
     }
 
+    auto& a06Maint = GlobalUmaMaintPassCounters();
     // Keep completion callbacks prompt even when the menu skips the maintenance pass.
-    const auto uploads = PollTranslatedAsyncUploads();
+    decltype(PollTranslatedAsyncUploads()) uploads;
+    {
+        const UINT64 pollStart = QueryMaintQpcTicks();
+        uploads = PollTranslatedAsyncUploads();
+        NoteMaintStep(a06Maint.pollQpcTicks, a06Maint.pollMaxQpcTicks, pollStart);
+    }
     const UINT64 nowMs = ::GetTickCount64();
     const UINT64 mappingGen = srvBacking ? QueryXMemMappingGeneration() : 0ull;
     const UINT64 writeEpoch = srvBacking ? pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance().CurrentEpoch() : 0ull;
@@ -276,8 +368,13 @@ void MaybeRunPresentSmoothVramMaintenance(
     const UINT64 maintTick = upgrades->monotonicMaintTick.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
     const UINT64 effectiveFrame = (std::max)(curFrameIndex, maintTick);
 
-    auto& a06Maint = GlobalUmaMaintPassCounters();
     a06Maint.passesRun.fetch_add(1ull, std::memory_order_relaxed);
+    struct ScopedMaintStepTimer {
+        std::atomic<UINT64>& total;
+        std::atomic<UINT64>& max;
+        UINT64 startTicks;
+        ~ScopedMaintStepTimer() noexcept { NoteMaintStep(total, max, startTicks); }
+    };
     struct ScopedMaintPassTimer {
         UmaMaintenancePassCounters& counters;
         UINT64 startTicks;
@@ -292,17 +389,20 @@ void MaybeRunPresentSmoothVramMaintenance(
         }
     } maintTimer{a06Maint, QueryMaintQpcTicks()};
 
-    if (rootBuffers) {
-        rootBuffers->TrimColdEntries(nowMs);
-    }
-    // Resource destruction can call the driver. Keep this ordinary idle
-    // check off Present while publishing upload completions above as before.
-    if (uploads.hasActiveUploaders) {
-        RequestIdleStagingTrim(nowMs);
-    }
+    {
+        ScopedMaintStepTimer rootTimer{a06Maint.rootQpcTicks, a06Maint.rootMaxQpcTicks, QueryMaintQpcTicks()};
+        if (rootBuffers) {
+            rootBuffers->TrimColdEntries(nowMs);
+        }
+        // Resource destruction can call the driver. Keep this ordinary idle
+        // check off Present while publishing upload completions above as before.
+        if (uploads.hasActiveUploaders) {
+            RequestIdleStagingTrim(nowMs);
+        }
 
-    auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
-    recency.UpdateCurrentFrame(effectiveFrame);
+        auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
+        recency.UpdateCurrentFrame(effectiveFrame);
+    }
 
     const auto markRetiredPending = [&]() noexcept {
         UINT64 expectedFrame = 0ull;
@@ -335,6 +435,7 @@ void MaybeRunPresentSmoothVramMaintenance(
                 recheckTelemetry.upgrades, std::memory_order_relaxed);
         }
         if (descriptors && !rebindTitleVas.empty()) {
+            ScopedMaintStepTimer rebindTimer{a06Maint.rebindQpcTicks, a06Maint.rebindMaxQpcTicks, QueryMaintQpcTicks()};
             std::sort(rebindTitleVas.begin(), rebindTitleVas.end());
             rebindTitleVas.erase(
                 std::unique(rebindTitleVas.begin(), rebindTitleVas.end()),
@@ -344,6 +445,7 @@ void MaybeRunPresentSmoothVramMaintenance(
             }
         }
         if (descriptors) {
+            ScopedMaintStepTimer slabPurgeTimer{a06Maint.slabPurgeQpcTicks, a06Maint.slabPurgeMaxQpcTicks, QueryMaintQpcTicks()};
             std::vector<std::pair<UINT64, UINT64>> retiredSlabRanges;
             std::vector<std::pair<UINT64, UINT64>> mutatedSlabRanges;
             const UINT64 purgeSeq =
@@ -366,6 +468,7 @@ void MaybeRunPresentSmoothVramMaintenance(
 
         // The unlimited kept trim only detaches dead or unmapped VA bindings.
         // Account reconciliation runs when telemetry is sampled.
+        ScopedMaintStepTimer keptTrimTimer{a06Maint.keptTrimQpcTicks, a06Maint.keptTrimMaxQpcTicks, QueryMaintQpcTicks()};
         const UINT64 trimmedKept = srvBacking->TrimKeptTexturesToBudget(
             UINT64_MAX, effectiveFrame);
         if (trimmedKept > 0ull) {
@@ -389,6 +492,7 @@ void MaybeRunPresentSmoothVramMaintenance(
     }
 
     if (descriptors) {
+        ScopedMaintStepTimer cbvTimer{a06Maint.cbvQpcTicks, a06Maint.cbvMaxQpcTicks, QueryMaintQpcTicks()};
         descriptors->RetireCompletedDirectCbvBounds(/*allowFlip=*/false);
     }
 
@@ -419,7 +523,11 @@ void MaybeRunPresentSmoothVramMaintenance(
             } else if (effectiveFrame >= firstPending + delayFrames &&
                        (emergencyDrain ||
                         (firstPendingMs != 0ull && nowMs >= firstPendingMs + delayMs))) {
-                const UINT64 drained = srvBacking->DrainRetiredResources();
+                UINT64 drained = 0ull;
+                {
+                    ScopedMaintStepTimer retDrainTimer{a06Maint.retDrainQpcTicks, a06Maint.retDrainMaxQpcTicks, QueryMaintQpcTicks()};
+                    drained = srvBacking->DrainRetiredResources();
+                }
                 if (drained > 0ull) {
                     GlobalUmaMaterialTelemetry().smoothRetiredDrainedBytes.fetch_add(
                         drained, std::memory_order_relaxed);
@@ -719,11 +827,14 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         const UINT64 accountedFreeBytes = account ? account->PeekStreamedHeapFreeBytes() : 0ull;
         // The two snapshots can straddle a concurrent allocation or release.
         // Report the sample, without accumulating it as an accounting error.
-        char maintBuf[768]{};
+        char maintBuf[2048]{};
         const int mn = std::snprintf(
             maintBuf, sizeof(maintBuf),
             "[pc_compat][a06_maint_pass] passes=%llu wallUs=%llu maxUs=%llu "
             "idleStagingTrim=%llu/%.1fMB keptTrim=%llu/%.1fMB retDrain=%llu/%.1fMB "
+            "stepsUs(poll=%llu/%llu root=%llu/%llu slab=%llu/%llu recheck=%llu/%llu placed=%llu/%llu "
+            "rebind=%llu/%llu slabPurge=%llu/%llu kept=%llu/%llu deadVa=%llu/%llu cbv=%llu/%llu "
+            "retDrain=%llu/%llu idleTrim=%llu/%llu candSingle=%llu probeSingle=%llu) "
             "primaryHeapFree(sampleMismatch=%u poolMB=%.1f accountMB=%.1f)\n",
             read(mp.passesRun),
             static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.passWallQpcTicks))),
@@ -734,6 +845,32 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
             static_cast<double>(read(mp.keptTrimReleasedBytes)) * kInvMiB,
             read(mp.retiredDrainPasses),
             static_cast<double>(read(mp.retiredDrainedBytes)) * kInvMiB,
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.pollQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.pollMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.rootQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.rootMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.slabQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.slabMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.recheckOrdQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.recheckOrdMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.recheckPlacedQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.recheckPlacedMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.rebindQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.rebindMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.slabPurgeQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.slabPurgeMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.keptTrimQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.keptTrimMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.deadVaQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.deadVaMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.cbvQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.cbvMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.retDrainQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.retDrainMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.idleStagingTrimQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.idleStagingTrimMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.candidateSingleMaxQpcTicks))),
+            static_cast<unsigned long long>(uma_internal::MaintQpcTicksToUs(read(mp.probeSingleMaxQpcTicks))),
             static_cast<unsigned>(poolFreeBytes != accountedFreeBytes),
             static_cast<double>(poolFreeBytes) * kInvMiB,
             static_cast<double>(accountedFreeBytes) * kInvMiB);

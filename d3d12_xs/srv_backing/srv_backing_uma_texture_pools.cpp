@@ -5,6 +5,7 @@
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../uma_upload/uma_subresource_transfer.h"
+#include "../core/uma/uma_budget_trim.h"
 
 #include <cstdio>
 #include <new>
@@ -1320,12 +1321,23 @@ void StreamingRecheckResolverRegistry::RunForOwner(
     std::vector<UINT64>& outRebindTitleVas, StreamingRecheckTelemetry& outTelemetry) noexcept
 {
     if (!owner) return;
-    FlushUmaBufferSlabPoolDetachedForOwner(owner, curXmemGen);
-    if (const RecheckFn fn = registry_.Find(owner)) {
-        fn(owner, curFrameIndex, curXmemGen, nowMs, outRebindTitleVas, outTelemetry);
+    namespace uma_internal = pc_compat::d3d12_internal::cmdlist3d::uma_internal;
+    {
+        const UINT64 slabStart = uma_internal::UmaMaintQpcNow();
+        FlushUmaBufferSlabPoolDetachedForOwner(owner, curXmemGen);
+        uma_internal::UmaMaintStepSlab(slabStart);
     }
-    PlacedUmaTextureRecheckRegistry::Instance().RunForOwner(
-        owner, curFrameIndex, curXmemGen, nowMs, outTelemetry);
+    if (const RecheckFn fn = registry_.Find(owner)) {
+        const UINT64 recheckStart = uma_internal::UmaMaintQpcNow();
+        fn(owner, curFrameIndex, curXmemGen, nowMs, outRebindTitleVas, outTelemetry);
+        uma_internal::UmaMaintStepRecheckOrd(recheckStart);
+    }
+    {
+        const UINT64 placedStart = uma_internal::UmaMaintQpcNow();
+        PlacedUmaTextureRecheckRegistry::Instance().RunForOwner(
+            owner, curFrameIndex, curXmemGen, nowMs, outTelemetry);
+        uma_internal::UmaMaintStepRecheckPlaced(placedStart);
+    }
 }
 
 HRESULT UploadPlacedTextureMipRangeNow(
@@ -1768,7 +1780,13 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
     std::vector<ScarlettResourceAddressRegistry::ResolvedEntry> twins;
 
     const std::span<const PlacedUmaTextureRecheckEntry> candidates(batch);
+    UINT64 candPrevTick = 0ull;
     for (size_t i = 0u; i < candidates.size(); ++i) {
+        const UINT64 tickNow = pc_compat::d3d12_internal::cmdlist3d::uma_internal::UmaMaintQpcNow();
+        if (candPrevTick) {
+            pc_compat::d3d12_internal::cmdlist3d::uma_internal::UmaMaintNoteCandidateTicks(tickNow - candPrevTick);
+        }
+        candPrevTick = tickNow;
         const UINT64 curMs = ::GetTickCount64();
         if (uploadsDone >= maxUploadsPerRun ||
             (curMs >= startMs && (curMs - startMs) >= budgetMsPerRun)) {

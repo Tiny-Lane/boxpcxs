@@ -1,4 +1,5 @@
 #include "../scarlett_srv_backing.h"
+#include "../core/uma/uma_budget_trim.h"
 
 #include <memory>
 #include <new>
@@ -1631,6 +1632,8 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesForMode(
     // (MEM_FREE or unloaded MEM_RESERVE with zero committed bytes across the full span).
     // Live textures (including 1D/cube/3D/HDR/BC7) are NEVER evicted or mip-downgraded;
     // dead unmapped bindings of ALL types retire cleanly into kept/free (N06/N07/N08).
+    const UINT64 deadVaStartTicks =
+        pc_compat::d3d12_internal::cmdlist3d::uma_internal::UmaMaintQpcNow();
     {
         struct UnmappedCand {
             UmaTextureKey key;
@@ -1693,7 +1696,15 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesForMode(
         const auto queryMapGen = [&]() noexcept -> UINT64 {
             return mappedApi.mappingGen ? static_cast<UINT64>(mappedApi.mappingGen()) : 0ull;
         };
+        UINT64 probePrevTick = 0ull;
         for (const auto& cand : cands) {
+            const UINT64 probeTickNow =
+                pc_compat::d3d12_internal::cmdlist3d::uma_internal::UmaMaintQpcNow();
+            if (probePrevTick) {
+                pc_compat::d3d12_internal::cmdlist3d::uma_internal::UmaMaintNoteProbeTicks(
+                    probeTickNow - probePrevTick);
+            }
+            probePrevTick = probeTickNow;
             const UINT64 mapGenBefore = queryMapGen();
             srv_backing::UmaTextureCoherencyEntry coh{};
             const bool hasCoh = srv_backing::UmaTextureCoherencyCache::Instance().Lookup(cand.res.Get(), coh);
@@ -1790,6 +1801,8 @@ UINT64 ScarlettSrvBackingResolver::TrimKeptTexturesForMode(
             }
         }
     }
+
+    pc_compat::d3d12_internal::cmdlist3d::uma_internal::UmaMaintStepDeadVa(deadVaStartTicks);
 
     // Step 2: Trim ONLY unreferenced kept textures (activeBindings == 0) down to
     // keptCapBytes (never touching any live texture). No kept cap exists, so the
@@ -2275,7 +2288,15 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
             const UINT64 startMs = (nowMs != 0ull) ? nowMs : ::GetTickCount64();
             size_t upgradesDone = 0u;
             const std::span<const srv_backing::StreamingRecheckEntry> candidates(batch);
+            UINT64 candPrevTick = 0ull;
             for (size_t i = 0u; i < candidates.size(); ++i) {
+                const UINT64 tickNow =
+                    pc_compat::d3d12_internal::cmdlist3d::uma_internal::UmaMaintQpcNow();
+                if (candPrevTick) {
+                    pc_compat::d3d12_internal::cmdlist3d::uma_internal::UmaMaintNoteCandidateTicks(
+                        tickNow - candPrevTick);
+                }
+                candPrevTick = tickNow;
                 const UINT64 curMs = ::GetTickCount64();
                 if (upgradesDone >= maxUpgradesPerRun ||
                     (curMs >= startMs && (curMs - startMs) >= budgetMsPerRun)) {
