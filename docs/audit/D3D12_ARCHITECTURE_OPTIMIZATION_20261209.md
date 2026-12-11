@@ -57,9 +57,7 @@
 2. **[P1] `BoundedRootViewListCache` 跨租约 CPU Staging 模板持久化（`rootSrvCache` 未命中率 88.3%：`127,178 hit / 959,120 miss`）**：
    - **源码证据**：`d3d12_xs/core/translated_gfx/translated_gfx_caches.cpp:210–345`、`d3d12_xs/descriptors/descriptor_raw_views.cpp:75–252`。
    - **问题与设计**：`BoundedRootViewListCache` 仅绑定单个 `(list, recordingGeneration)`，列表 `Reset` 或双列表交替录制即清空，且租约退役后需在 `Bridge::mutex_` 下重调原生 `CreateShaderResourceView`/`CreateUnorderedAccessView`。在 `ScarlettDescriptorBridge` 增设随原生资源销毁侧车自动失效的有界根视图 CPU staging 模板缓存（覆盖主堆与 `RawTwin` 双描述符），新租约仅做 `CopyDescriptorsSimple`。
-3. **[P1] R140 `UnalignedRawBufferShadowPool` `48 MiB` 分配悬崖与 `OverflowDescriptorCache` 紧凑化**：
-   - **源码证据**：`d3d12_xs/scarlett_descriptor_bridge.h:4381–4406, 4708–4865, 5681–5741`。
-   - **问题与设计**：`UnalignedRawBufferShadowPool` 仍硬编码遗留的 `kMaxTotalBytes = 48 MiB` 上限（`:4708`），在 7.2 GB 实机负载下活跃 `ComPtr` shadow 一旦超 48 MiB，每次请求都会排他锁住全部 16 个分片尝试驱逐失败、回退无缓存 WDDM `CreateCommittedResource` 并在 `:4858` 拒绝入池缓存（`_003` 中 `postShd = 17.24s / 418,210`、`uavShadow = 6.26s`）；需以现有物理账户、fence 退休和空闲回收替代固定 48 MiB 缓存准入悬崖：活跃租约不参与无效驱逐，不在每次超水位分配时重复锁遍全部分片，优先复用已退休且匹配的 backing；过载仍受真实显存预算及分配失败路径约束。以 48 MiB 上下的相同工作量对照 `postShd`/`uavShadow`、原生资源创建次数、锁等待、峰值显存与 GPU 回读，确认无新的预算抖动。`OverflowDescriptorCache`（16.5 MiB）仅在热路径稳定后评估紧凑化。
+3. **[P1 条件性] `OverflowDescriptorCache` 紧凑化**：`OverflowDescriptorCache`（16.5 MiB，`scarlett_descriptor_bridge.h`）仅在热路径稳定后评估紧凑化；其条目布局由编译期断言锁定，改动须同步改断言并以计划缓存并存时的双份 staging 堆占用重新核对。`UnalignedRawBufferShadowPool` 的固定 48 MiB 总量准入已删除，现行约束为单条上限、每分片条目上限、placed 堆胞上限、空闲 committed 池上限与真实分配失败；超过原阈值工作量下 `postShd`/`uavStaging`、原生创建次数与峰值显存的实机对照仍须补齐后才关闭本项性能结论。
 
 ### 3.5 A06：`Present` 同步显存维护分片节流与多账户物理记账残余
 

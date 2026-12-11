@@ -4730,7 +4730,10 @@ private:
         static constexpr UINT64 kMaxPlacedBufBytes = 8ull * 1024ull * 1024ull;
         static constexpr UINT64 kMaxPlacedHeapBytes = 48ull * 1024ull * 1024ull;
         static constexpr UINT64 kMaxSingleBytes = 16ull * 1024ull * 1024ull;
-        static constexpr UINT64 kMaxTotalBytes = 48ull * 1024ull * 1024ull;
+        // No fixed total-bytes admission cliff: residency is bounded by the
+        // per-shard entry cap, the placed-heap cap, the idle committed pool
+        // cap and real allocation failure. The physical memory account only
+        // records bytes; it never admits or rejects.
         static constexpr UINT64 kMaxIdlePoolBytes = 12ull * 1024ull * 1024ull;
         static constexpr UINT64 kLargePlacedClassBytes = 512ull * 1024ull;
         static constexpr size_t kBucketCount = 9u;  // 64 KiB .. 16 MiB
@@ -4839,29 +4842,10 @@ private:
             }
 
             const UINT64 accountedBytes = createdIsPlaced ? logicalBytes : allocWidth;
-            const UINT64 budget =
-                (kMaxTotalBytes >= accountedBytes) ? (kMaxTotalBytes - accountedBytes) : 0ull;
-            if (LiveBytes() > budget) {
-                DrainFreeBucketsTo(budget, false);
-                for (size_t offset = 1u; offset < kShardCount && LiveBytes() > budget; ++offset) {
-                    Shard& other = shards_[(shardIdx + offset) & (kShardCount - 1u)];
-                    if (other.entryCount.load(std::memory_order_acquire) == 0u &&
-                        other.detachedCountAtomic.load(std::memory_order_acquire) == 0u) continue;
-                    std::array<RetiredItem, kMaxRetiredBatch> otherEvicted{};
-                    size_t otherEvictedCount = 0u;
-                    {
-                        std::unique_lock<descriptor_bridge_detail::SrwLock> otherLock(other.lock);
-                        EvictShardLocked(other, budget, kMaxEntriesPerShard, false, true,
-                                         otherEvicted, otherEvictedCount);
-                    }
-                    RecycleOrReleaseRetired(otherEvicted, otherEvictedCount);
-                }
-            }
 
             std::array<RetiredItem, kMaxRetiredBatch> evicted{};
             size_t evictedCount = 0u;
             bool returnExisting = false;
-            bool failedPoolOwned = false;
             {
                 std::unique_lock<descriptor_bridge_detail::SrwLock> writeLock(shard.lock);
                 if (auto it = shard.entries.find(key); it != shard.entries.end() && it->second.shadow) {
@@ -4876,9 +4860,12 @@ private:
                     outShadow = it->second.shadow;
                     returnExisting = true;
                 } else {
-                    EvictShardLocked(shard, budget, kMaxEntriesPerShard - 1u, true, true, evicted, evictedCount);
-                    if (shard.entries.size() + shard.poolOwnedDetachedCount < kMaxEntriesPerShard &&
-                        LiveBytes() <= budget) {
+                    // Entry-cap eviction only: no byte budget remains to
+                    // chase, and active shadows are never exclusive, so a
+                    // byte-driven scan could only repeat the same failure.
+                    EvictShardLocked(shard, (std::numeric_limits<UINT64>::max)(),
+                                     kMaxEntriesPerShard - 1u, true, true, evicted, evictedCount);
+                    if (shard.entries.size() + shard.poolOwnedDetachedCount < kMaxEntriesPerShard) {
                         try {
                             auto [insIt, inserted] = shard.entries.try_emplace(key);
                             if (inserted) {
@@ -4895,10 +4882,7 @@ private:
                                 liveBytes_.fetch_add(accountedBytes, std::memory_order_release);
                             }
                         } catch (...) {
-                            if (poolOwned) failedPoolOwned = true;
                         }
-                    } else if (poolOwned) {
-                        failedPoolOwned = true;
                     }
                 }
             }
@@ -4906,11 +4890,6 @@ private:
             if (returnExisting) {
                 static_cast<void>(TryPushFreeBucket(bucketIdx, allocWidth, createdIsPlaced, created));
                 return true;
-            }
-            if (failedPoolOwned) {
-                evictFails_.fetch_add(1ull, std::memory_order_relaxed);
-                static_cast<void>(TryPushFreeBucket(bucketIdx, allocWidth, createdIsPlaced, created));
-                return false;
             }
             outShadow = std::move(created);
             return true;
@@ -5456,16 +5435,14 @@ private:
             if (!pool_core::IsComExclusivelyOwned(res.Get())) return false;
             if (!isPlaced) {
                 if (allocWidth > kMaxIdlePoolBytes ||
-                    idleCommittedBytes_.load(std::memory_order_acquire) + allocWidth > kMaxIdlePoolBytes ||
-                    liveBytes_.load(std::memory_order_acquire) + allocWidth > kMaxTotalBytes) {
+                    idleCommittedBytes_.load(std::memory_order_acquire) + allocWidth > kMaxIdlePoolBytes) {
                     return false;
                 }
             }
             auto& bucket = freeBuckets_[bucketIdx];
             std::unique_lock<descriptor_bridge_detail::SrwLock> lock(bucket.lock);
             if (!isPlaced &&
-                (idleCommittedBytes_.load(std::memory_order_acquire) + allocWidth > kMaxIdlePoolBytes ||
-                 liveBytes_.load(std::memory_order_acquire) + allocWidth > kMaxTotalBytes)) {
+                idleCommittedBytes_.load(std::memory_order_acquire) + allocWidth > kMaxIdlePoolBytes) {
                 return false;
             }
             try {
