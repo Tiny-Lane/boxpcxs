@@ -1283,7 +1283,7 @@ void StorageQueue::ExecuteRequest(
             // v3 stores reference-decoded bytes only. Native decoding is
             // still available, but its partial parity must not poison v3.
             if (wasRealDecode && hasCacheKey && sdkBcPack) {
-                BcPackDiskCache::Get().EnqueueWrite(cacheKey, dst, entry.destinationSize, decodeElapsedUs);
+                BcPackDiskCache::Get().EnqueueWrite(cacheKey, dst, decodeElapsedUs);
             }
             return result;
         };

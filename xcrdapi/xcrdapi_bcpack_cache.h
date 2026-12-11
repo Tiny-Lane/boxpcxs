@@ -58,13 +58,12 @@ public:
         AcquireScratchFn acquireScratch,
         void* scratchContext) noexcept;
 
-    // Non-blocking async enqueue of decoded raw RDNA2 BC blocks for background persistence.
-    // Copies src[0..srcSize) safely (SEH-guarded) into a bounded queue; silently drops
-    // when disabled, cap reached, or write queue full.
+    // With a live queue session, reserve the key and key.dstSize bytes before
+    // copying decoded RDNA2 BC blocks for the background writer. Cache writes
+    // are best effort and never wait for capacity or disk I/O.
     void EnqueueWrite(
         const BcPackCacheKey& key,
         const uint8_t* src,
-        UINT32 srcSize,
         uint64_t decodeElapsedUs) noexcept;
 
 private:

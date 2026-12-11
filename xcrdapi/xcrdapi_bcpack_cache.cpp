@@ -29,10 +29,10 @@ constexpr uint32_t kDataHeaderMagic    = 0x44434258u; // "XBCD"
 constexpr uint32_t kIndexRecordMagic   = 0x49434258u; // "XBCI"
 constexpr uint16_t kIndexFormatVersion = 2u;
 
-constexpr size_t kMaxPendingWriteItems = 64u;
-constexpr size_t kMaxPendingWriteBytes = 64u * 1024u * 1024u; // 64 MiB bounded async queue
-constexpr size_t kIndexShardCount      = 64u;
-constexpr size_t kIndexShardMask       = kIndexShardCount - 1u;
+constexpr size_t kMaxInFlightWriteItems = 64u;
+constexpr size_t kMaxInFlightWriteBytes = 64u * 1024u * 1024u;
+constexpr size_t kIndexShardCount = 64u;
+constexpr size_t kIndexShardMask = kIndexShardCount - 1u;
 
 struct DiskDataHeader {
     uint32_t magic;
@@ -381,7 +381,6 @@ struct PendingWriteItem {
     BcPackCacheKey             key{};
     KeyFingerprint128          fp{};
     std::unique_ptr<uint8_t[]> data;
-    uint32_t                   size     = 0u;
     uint32_t                   decodeUs = 0u;
 };
 
@@ -507,74 +506,71 @@ public:
     void EnqueueWrite(
         const BcPackCacheKey& key,
         const uint8_t* src,
-        UINT32 srcSize,
         uint64_t decodeElapsedUs) noexcept {
+        const size_t bytes = key.dstSize;
         if (!m_enabled.load(std::memory_order_acquire) ||
             m_capReached.load(std::memory_order_relaxed) ||
-            !src || srcSize == 0u) {
-            return;
-        }
-        if (static_cast<uint64_t>(srcSize) + sizeof(DiskDataHeader) > m_maxCacheBytes) {
-            return;
-        }
-
-        // Fast lock-free pre-check before allocating and copying up to 4 MiB.
-        if (m_pendingItemCount.load(std::memory_order_relaxed) >= kMaxPendingWriteItems ||
-            m_pendingByteCount.load(std::memory_order_relaxed) + static_cast<size_t>(srcSize) > kMaxPendingWriteBytes) {
-            return;
-        }
-
-        const KeyFingerprint128 fp = ComputeKeyFingerprint(key);
-        IndexShard& shard = m_shards[static_cast<size_t>(fp.lo) & kIndexShardMask];
-        bool alreadyIndexed = false;
-        AcquireSRWLockShared(&shard.lock);
-        alreadyIndexed = (shard.map.find(key) != shard.map.end());
-        ReleaseSRWLockShared(&shard.lock);
-        if (alreadyIndexed) {
-            return;
-        }
-
-        std::unique_ptr<uint8_t[]> copyBuf(new (std::nothrow) uint8_t[srcSize]);
-        if (!copyBuf) {
-            return;
-        }
-        DWORD copyExc = 0u;
-        if (!TrySafeMemcpyToDest(copyBuf.get(), src, static_cast<size_t>(srcSize), &copyExc)) {
+            !src || bytes == 0u || bytes + sizeof(DiskDataHeader) > m_maxCacheBytes) {
             return;
         }
 
         PendingWriteItem item{};
         item.key      = key;
-        item.fp       = fp;
-        item.data     = std::move(copyBuf);
-        item.size     = srcSize;
+        item.fp       = ComputeKeyFingerprint(key);
         item.decodeUs = (decodeElapsedUs > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(decodeElapsedUs);
 
         {
             std::lock_guard<std::mutex> lock(m_writeMutex);
-            if (m_stopping ||
-                m_pendingItems.size() >= kMaxPendingWriteItems ||
-                m_pendingBytes + static_cast<size_t>(srcSize) > kMaxPendingWriteBytes) {
+            if (m_inFlightKeys.size() >= kMaxInFlightWriteItems ||
+                bytes > kMaxInFlightWriteBytes - m_inFlightBytes) {
                 return;
             }
-            if (m_inFlightKeys.find(key) != m_inFlightKeys.end()) {
+
+            // Hold the reservation lock across the index check. The writer
+            // publishes the index before it can return the same key here.
+            IndexShard& shard = m_shards[static_cast<size_t>(item.fp.lo) & kIndexShardMask];
+            AcquireSRWLockShared(&shard.lock);
+            const bool alreadyIndexed = shard.map.find(key) != shard.map.end();
+            ReleaseSRWLockShared(&shard.lock);
+            if (alreadyIndexed) {
                 return;
             }
             try {
-                m_inFlightKeys.insert(key);
-                m_pendingItems.push_back(std::move(item));
-                m_pendingBytes += static_cast<size_t>(srcSize);
-                m_pendingItemCount.store(m_pendingItems.size(), std::memory_order_relaxed);
-                m_pendingByteCount.store(m_pendingBytes, std::memory_order_relaxed);
+                if (!m_inFlightKeys.insert(key).second) {
+                    return;
+                }
             } catch (...) {
-                m_inFlightKeys.erase(key);
                 return;
             }
+            m_inFlightBytes += bytes;
         }
-        m_writeCv.notify_one();
+
+        // Charge the buffer while copying, queued and being written. The
+        // producer's queue session stays alive through the publication step.
+        item.data.reset(new (std::nothrow) uint8_t[bytes]);
+        if (item.data && TrySafeMemcpyToDest(item.data.get(), src, bytes, nullptr)) {
+            std::unique_lock<std::mutex> lock(m_writeMutex);
+            try {
+                m_pendingItems.push_back(std::move(item));
+                lock.unlock();
+                m_writeCv.notify_one();
+                return;
+            } catch (...) {
+                // Deque growth failed. The item still owns the copied payload.
+            }
+        }
+
+        item.data.reset();
+        std::lock_guard<std::mutex> lock(m_writeMutex);
+        ReleaseWriteReservationLocked(key);
     }
 
 private:
+    void ReleaseWriteReservationLocked(const BcPackCacheKey& key) noexcept {
+        m_inFlightKeys.erase(key);
+        m_inFlightBytes -= key.dstSize;
+    }
+
     void MaybeLogTelemetry(bool force) noexcept {
         if (!pc_compat::TraceEnabled()) {
             return;
@@ -818,15 +814,8 @@ private:
         }
         m_cachedCodecMask.store(codecMask, std::memory_order_release);
 
-        {
-            std::lock_guard<std::mutex> wlock(m_writeMutex);
-            m_stopping = false;
-            m_pendingItems.clear();
-            m_inFlightKeys.clear();
-            m_pendingBytes = 0u;
-            m_pendingItemCount.store(0u, std::memory_order_relaxed);
-            m_pendingByteCount.store(0u, std::memory_order_relaxed);
-        }
+        // The previous session drained and joined the writer before reopening.
+        m_stopping = false;
 
         try {
             m_writerThread = std::thread(&BcPackDiskCacheImpl::WriterMain, this);
@@ -854,6 +843,7 @@ private:
 
         {
             std::lock_guard<std::mutex> wlock(m_writeMutex);
+            // All queue sessions have finished their producer work.
             m_stopping = true;
         }
         m_writeCv.notify_all();
@@ -883,15 +873,6 @@ private:
             ReleaseSRWLockExclusive(&shard.lock);
         }
         m_cachedCodecMask.store(0u, std::memory_order_release);
-
-        {
-            std::lock_guard<std::mutex> wlock(m_writeMutex);
-            m_pendingItems.clear();
-            m_inFlightKeys.clear();
-            m_pendingBytes = 0u;
-            m_pendingItemCount.store(0u, std::memory_order_relaxed);
-            m_pendingByteCount.store(0u, std::memory_order_relaxed);
-        }
     }
 
     void WriterMain() noexcept {
@@ -904,56 +885,35 @@ private:
                     return m_stopping || !m_pendingItems.empty();
                 });
                 if (m_pendingItems.empty()) {
-                    if (m_stopping) {
-                        break;
-                    }
-                    continue;
+                    break;
                 }
                 item = std::move(m_pendingItems.front());
                 m_pendingItems.pop_front();
-                m_pendingBytes -= static_cast<size_t>(item.size);
-                m_pendingItemCount.store(m_pendingItems.size(), std::memory_order_relaxed);
-                m_pendingByteCount.store(m_pendingBytes, std::memory_order_relaxed);
             }
 
             PersistItem(item);
+            item.data.reset();
 
-            {
-                std::lock_guard<std::mutex> lock(m_writeMutex);
-                m_inFlightKeys.erase(item.key);
-            }
+            std::lock_guard<std::mutex> lock(m_writeMutex);
+            ReleaseWriteReservationLocked(item.key);
         }
     }
 
     void PersistItem(const PendingWriteItem& item) noexcept {
-        if (!item.data || item.size == 0u ||
-            m_dataWriteHandle == INVALID_HANDLE_VALUE ||
-            m_indexHandle == INVALID_HANDLE_VALUE) {
-            return;
-        }
-
+        const uint32_t bytes = item.key.dstSize;
         const KeyFingerprint128 fp = item.fp;
-        IndexShard& shard = m_shards[static_cast<size_t>(fp.lo) & kIndexShardMask];
-        bool duplicate = false;
-        AcquireSRWLockShared(&shard.lock);
-        duplicate = (shard.map.find(item.key) != shard.map.end());
-        ReleaseSRWLockShared(&shard.lock);
-        if (duplicate) {
-            return;
-        }
-
-        const uint64_t entryDiskBytes = sizeof(DiskDataHeader) + static_cast<uint64_t>(item.size);
+        const uint64_t entryDiskBytes = sizeof(DiskDataHeader) + static_cast<uint64_t>(bytes);
         if (m_dataWriteOffset > m_maxCacheBytes || entryDiskBytes > (m_maxCacheBytes - m_dataWriteOffset)) {
             m_capReached.store(true, std::memory_order_relaxed);
             return;
         }
 
-        const uint32_t payloadCrc = ComputeCrc32c(item.data.get(), static_cast<size_t>(item.size));
+        const uint32_t payloadCrc = ComputeCrc32c(item.data.get(), bytes);
 
         DiskDataHeader dh{};
         dh.magic         = kDataHeaderMagic;
         dh.version       = kIndexFormatVersion;
-        dh.payloadSize   = item.size;
+        dh.payloadSize   = bytes;
         dh.payloadCrc32c = payloadCrc;
         dh.keyHashLo     = fp.lo;
         dh.keyHashHi     = fp.hi;
@@ -962,7 +922,7 @@ private:
         seekPos.QuadPart = static_cast<LONGLONG>(m_dataWriteOffset);
         if (!SetFilePointerEx(m_dataWriteHandle, seekPos, nullptr, FILE_BEGIN) ||
             !WriteAllToHandle(m_dataWriteHandle, &dh, sizeof(dh)) ||
-            !WriteAllToHandle(m_dataWriteHandle, item.data.get(), static_cast<size_t>(item.size))) {
+            !WriteAllToHandle(m_dataWriteHandle, item.data.get(), bytes)) {
             m_capReached.store(true, std::memory_order_relaxed);
             return;
         }
@@ -1002,10 +962,11 @@ private:
 
         CacheEntry ce{};
         ce.payloadOffset = payloadOffset;
-        ce.payloadSize   = item.size;
+        ce.payloadSize   = bytes;
         ce.payloadCrc32c = payloadCrc;
         ce.decodeUs      = item.decodeUs;
 
+        IndexShard& shard = m_shards[static_cast<size_t>(fp.lo) & kIndexShardMask];
         AcquireSRWLockExclusive(&shard.lock);
         try {
             shard.map.insert_or_assign(item.key, ce);
@@ -1037,9 +998,7 @@ private:
     std::condition_variable m_writeCv;
     std::deque<PendingWriteItem> m_pendingItems;
     std::unordered_set<BcPackCacheKey, BcPackCacheKeyHash> m_inFlightKeys;
-    size_t m_pendingBytes = 0u;
-    std::atomic<size_t> m_pendingItemCount{0u};
-    std::atomic<size_t> m_pendingByteCount{0u};
+    size_t m_inFlightBytes = 0u;
     bool m_stopping = false;
     std::thread m_writerThread;
 
@@ -1086,9 +1045,8 @@ uint8_t* BcPackDiskCache::TryReadHit(
 void BcPackDiskCache::EnqueueWrite(
     const BcPackCacheKey& key,
     const uint8_t* src,
-    UINT32 srcSize,
     uint64_t decodeElapsedUs) noexcept {
-    GetImpl().EnqueueWrite(key, src, srcSize, decodeElapsedUs);
+    GetImpl().EnqueueWrite(key, src, decodeElapsedUs);
 }
 
 } // namespace xcrdapi_internal

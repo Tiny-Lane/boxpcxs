@@ -75,7 +75,10 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
      before publishing any bytes to the destination. SDK decode uses the
      same scratch so persistence never reads write-combined guest pages.
      Reads work without the SDK. To avoid persisting incorrect blocks, v3 writes require
-     successful local SDK decoding. On cache misses, the default (automatic)
+     successful local SDK decoding. The writer deduplicates in-flight keys, with
+     a limit of 64 payloads and 64 MiB across copies, queued items, and the
+     current write. The last queue drains its requests before the writer
+     flushes accepted items and closes the cache. On cache misses, the default (automatic)
      policy uses the standalone BC1/3/4/5 decoder and the installed Gen9
      `BCPack.dll` for BC6H/BC7. Set
      `PC_COMPAT_XCRDAPI_BCPACK_SDK=1` to use the SDK for every codec,

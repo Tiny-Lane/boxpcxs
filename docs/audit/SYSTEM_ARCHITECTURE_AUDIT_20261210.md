@@ -35,11 +35,11 @@
   - 固定 `pinnedSections` 生命周期后，将 `BatchCommitDemandSections` 与首次 `EnsurePersistentView` 前移至获取排他 `mappingLock` 之前，并将 `state.virtualRegions` 拆至独立 `virtualRegionLock`（严禁将 `SectionBlock::EnsurePersistentView` 改为滑动窗口视图，以保护无锁写出指针生命周期并避免 VAD/TLB 抖动）；
   - 将 64 KiB 托管池 `mappedPageViews` 升级为内联 PFN/Section/保护标志的扁平值数组 `PoolPageSlot[]`，未映射槽 O(1) 直接判空，`xmem_test.exe` 全绿。
 
-### 2.3 [P1] DirectStorage 邻接小读与冷缓存重复拷贝
+### 2.3 [P1] DirectStorage 邻接小读
 
 `xcrdapi_file.cpp::ReadFileAt` 已使用显式偏移。默认 `handles` 使用线程独立句柄，`overlapped` 共享异步句柄。评估默认模式前先采集同一归档、相同并发与冷缓存的吞吐、队列延迟及句柄开销。
 
-`xcrdapi_decompress.cpp` 逐请求读取邻接范围。只有轨迹显示小读成本显著时才尝试同文件、同优先级的有界合并，保留逐请求错误、短读、取消和完成顺序。`xcrdapi_bcpack_cache.cpp::EnqueueWrite` 在检查在途 key 之前复制 payload。先测同 key 并发重复率，再判断能否复用现有队列的 key 和字节额度完成先验预留。
+`xcrdapi_decompress.cpp` 逐请求读取邻接范围。只有轨迹显示小读成本显著时才尝试同文件、同优先级的有界合并，保留逐请求错误、短读、取消和完成顺序。
 
 ### 2.4 [P2] 三套 TLS UMA 区间缓存统一（每线程 `309 KiB -> <= 96 KiB`）与 `XMem` 巨型文件拆分
 - **源码证据**：
