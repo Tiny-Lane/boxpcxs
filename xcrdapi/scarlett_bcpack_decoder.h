@@ -35,10 +35,8 @@ enum class BcPackCodecId : uint8_t {
 };
 
 struct BcPackDecodeResult {
-    bool        ok                 = false;
-    uint32_t    bytesDecoded       = 0u;
-    uint8_t     codec              = 0u;
-    bool        outputIsRdna2Tiled = true;
+    bool        ok = false;
+    uint8_t     codec = 0u;
     std::string diag;
 };
 
@@ -48,18 +46,18 @@ const char* BcPackCodecName(uint8_t rawCodec) noexcept;
 // Block byte size (8 for BC1/BC4, 16 for BC3/BC5/BC6H/BC7, 0 if unknown).
 uint32_t BcPackBlockBytes(uint8_t rawCodec) noexcept;
 
-// Returns true for all 6 implemented Scarlett BCPack codec paths:
-// BC1 (0x04), BC3 (0x0C), BC4 (0x10), BC5 (0x14), BC6H (0x18), BC7 (0x1C).
+// Returns true for every implemented Scarlett BCPack codec path:
+// BC1 (0x04), BC2 (0x08), BC3 (0x0C), BC4 (0x10), BC5 (0x14), BC6H (0x18), BC7 (0x1C).
 bool CanDecodeBcPackCodec(uint8_t rawCodec) noexcept;
 
-// Fast zero-allocation S0..S7 header validator for all 6 Scarlett BCPack codecs.
+// Fast zero-allocation S0..S7 header validator for the implemented Scarlett BCPack codecs.
 bool ValidateScarlettBcPackHeader(
     const uint8_t* payload,
     size_t payloadBytes,
     uint8_t rawCodec,
     uint32_t expectedUncompBytes) noexcept;
 
-// Decodes a verified Scarlett BCPack chunk (BC1 / BC3 / BC4 / BC5 / BC6H / BC7) directly
+// Decodes a verified Scarlett BCPack chunk (BC1 / BC2 / BC3 / BC4 / BC5 / BC6H / BC7) directly
 // into caller-provided dst[0..dstSize) without heap allocations or pre-zeroing.
 // dstSize must equal expectedUncompBytes (> 0, multiple of BcPackBlockBytes(rawCodec)).
 // Integrity guarantee: if validation or INIT fails before any block is emitted, dst is

@@ -68,12 +68,6 @@ struct NeutralTextureUpload;
 
 inline std::atomic<uint64_t> g_bridgeHeapGeneration{1ull};
 
-// Retained as a no-op compatibility entry point for out-of-partition callers;
-// the per-slot invalidation buckets it formerly incremented had no production reader.
-inline void NoteSrvSlotInvalidated(SIZE_T) noexcept
-{
-}
-
 inline uint64_t HeapGeneration() noexcept
 {
     return g_bridgeHeapGeneration.load(std::memory_order_acquire);
@@ -6076,9 +6070,7 @@ private:
             uint64_t cbvSlotMask = 0ull;
             uint64_t invEpoch = 0ull;
             uint64_t recEvictEpoch = 0ull;
-            uint64_t pendingEvictEpoch = 0ull;
             uint64_t texEvictEpoch = 0ull;
-            uint64_t topEpoch = 0ull;
             uint16_t slotCount = 0u;
             uint8_t flags = 0u;
             uint8_t rawUavDwordMask = 0u;

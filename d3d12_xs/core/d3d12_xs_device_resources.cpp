@@ -2483,8 +2483,6 @@ __declspec(noinline) bool ReadDescriptorInputsSeh(
     return false;
 }
 
-using pc_compat::descriptor_bridge_detail::NoteSrvSlotInvalidated;
-
 struct alignas(64) SrvWriteDedupCounter {
     std::atomic<UINT64> hits{0};
     std::array<UINT64, 7> padding{};
@@ -4307,13 +4305,6 @@ UINT64 GetSrvWriteDedupHits() noexcept
     return hits;
 }
 
-void NoteSrvSlotInvalidatedShared(SIZE_T destination) noexcept
-{
-    if (destination != 0u) {
-        NoteSrvSlotInvalidated(destination);
-    }
-}
-
 UINT64 ScarlettDevice::ComputeResourceBackingBytes(ID3D12Device& desktop, const D3D12_RESOURCE_DESC& requested,
                                                    const D3D12_RESOURCE_DESC& native) noexcept
 {
@@ -5211,7 +5202,6 @@ void WriteRawDescriptorImmediateFallback(
         return;
     }
     auto invalidateSlot = [&]() noexcept {
-        NoteSrvSlotInvalidated(destination);
         self->descriptors->Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, destination, 1);
     };
     if (!self->desktop || !rawRes || !rawView || rawResLen < 24u || rawViewLen < 32u) {
@@ -5291,7 +5281,6 @@ void STDMETHODCALLTYPE ScarlettDevice::WriteShaderResourceViewX(
     }
     if (!self->desktop || !self->srvBacking || !resourceInfo || !viewInfo || destination == 0u) {
         if (destination != 0u) {
-            NoteSrvSlotInvalidated(destination);
             self->descriptors->Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, destination, 1);
         }
         return;
@@ -5304,7 +5293,6 @@ void STDMETHODCALLTYPE ScarlettDevice::WriteShaderResourceViewX(
     if (!ReadDescriptorInputsSeh(rawRes, rawResRead, rawView, rawViewRead, resourceInfo, viewInfo,
             static_cast<uint8_t>(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC)), true) ||
         rawResRead < 24u || rawViewRead < 32u) {
-        NoteSrvSlotInvalidated(destination);
         self->descriptors->Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, destination, 1);
         return;
     }
@@ -5322,7 +5310,6 @@ void STDMETHODCALLTYPE ScarlettDevice::WriteUnorderedAccessViewX(
     if (!self || !self->descriptors) return;
     if (!self->desktop || !resourceInfo || !viewInfo || destination == 0u) {
         if (destination != 0u) {
-            NoteSrvSlotInvalidated(destination);
             self->descriptors->Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, destination, 1);
         }
         return;
@@ -5334,7 +5321,6 @@ void STDMETHODCALLTYPE ScarlettDevice::WriteUnorderedAccessViewX(
     if (!ReadDescriptorInputsSeh(rawRes, rawResRead, rawView, rawViewRead, resourceInfo, viewInfo,
             static_cast<uint8_t>(sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC)), false) ||
         rawResRead < 24u || rawViewRead < sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC)) {
-        NoteSrvSlotInvalidated(destination);
         self->descriptors->Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, destination, 1);
         return;
     }

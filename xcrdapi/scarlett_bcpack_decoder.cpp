@@ -2811,7 +2811,6 @@ bool DecodeScarlettBcPackChunkInto(
     if (outResult) {
         *outResult = BcPackDecodeResult{};
         outResult->codec = rawCodec;
-        outResult->outputIsRdna2Tiled = true;
     }
 
     if (!CanDecodeBcPackCodec(rawCodec)) {
@@ -2891,7 +2890,6 @@ bool DecodeScarlettBcPackChunkInto(
         }
         if (outResult) {
             outResult->ok = false;
-            outResult->bytesDecoded = 0u;
             outResult->diag = diag ? diag : "decode_failed";
         }
         return false;
@@ -2899,7 +2897,6 @@ bool DecodeScarlettBcPackChunkInto(
 
     if (outResult) {
         outResult->ok = true;
-        outResult->bytesDecoded = static_cast<uint32_t>(dstSize);
         outResult->diag = "ok";
     }
     return true;

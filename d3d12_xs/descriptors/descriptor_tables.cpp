@@ -4583,9 +4583,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     dstP.cbvSlotMask = cbvSlotMask;
                                     dstP.invEpoch = invEpoch;
                                     dstP.recEvictEpoch = recEvictEpoch;
-                                    dstP.pendingEvictEpoch = pendingEvictEpoch;
                                     dstP.texEvictEpoch = texEvictEpoch;
-                                    dstP.topEpoch = topEpoch;
                                     dstP.slotCount = static_cast<uint16_t>(clampedCount);
                                     dstP.rawUavDwordMask = tailMask;
                                     uint8_t pFlags = DescriptorBindingPlanCache::kFlagValid;

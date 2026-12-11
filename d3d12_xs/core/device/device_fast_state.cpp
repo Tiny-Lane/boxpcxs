@@ -21,7 +21,6 @@
 namespace pc_compat::d3d12_internal {
 
 void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexcept;
-void NoteSrvSlotInvalidatedShared(SIZE_T destination) noexcept;
 void UnregisterPrimaryDesktopDeviceForCrashForensics(ID3D12Device* device) noexcept;
 
 namespace cmdlist3d::uma_internal {
@@ -1068,7 +1067,6 @@ void STDMETHODCALLTYPE CreateShaderResourceViewFast(
     // Preserve the guest view for lazy rebuilds against the eventual native backing.
     const HRESULT hr = self->descriptors->CreateShaderResourceView(resource, desc, dest);
     if (FAILED(hr)) {
-        NoteSrvSlotInvalidatedShared(dest.ptr);
         static std::atomic<UINT> failCount{0};
         const UINT sample = failCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (sample <= 16u) {
@@ -1118,7 +1116,6 @@ void STDMETHODCALLTYPE CreateUnorderedAccessViewFast(
     }
     const HRESULT hr = self->descriptors->CreateUnorderedAccessView(resource, counter, desc, dest);
     if (FAILED(hr)) {
-        NoteSrvSlotInvalidatedShared(dest.ptr);
         static std::atomic<UINT> failCount{0};
         const UINT sample = failCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (sample <= 16u) {
