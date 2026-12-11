@@ -141,6 +141,11 @@ private:
     };
 
     static bool IsRetired(const Producer& producer) noexcept;
+    // Same predicate with a per-sweep completed-value cache keyed by fence
+    // identity. Fence completed values are monotonic within one sweep, so a
+    // cached observation for the same fence cannot change the verdict.
+    static bool IsRetired(const Producer& producer, ID3D12Fence*& lastFence,
+        UINT64& completed) noexcept;
 
     SRWLOCK lock_ = SRWLOCK_INIT;
     queue_state_detail::QueueValueIndex<Producer> index_;

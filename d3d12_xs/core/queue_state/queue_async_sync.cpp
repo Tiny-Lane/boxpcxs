@@ -485,7 +485,11 @@ void GpuValueSyncHub::RecordBatchWrites(
     if (FAILED(hr)) trackingFailure_ = hr;
     // Reclaim at least as many cells as this batch can introduce, plus
     // a small amortized scan of older entries. Never evict by age alone.
-    index_.Sweep(writes.size() * 2u + 64u, IsRetired);
+    ID3D12Fence* sweepFence = nullptr;
+    UINT64 sweepCompleted = 0;
+    index_.Sweep(writes.size() * 2u + 64u, [&](const Producer& producer) {
+        return IsRetired(producer, sweepFence, sweepCompleted);
+    });
     ReleaseSRWLockExclusive(&lock_);
     if (FAILED(hr)) RecordQueueDependencyFailure(producerQueue, hr);
 }
@@ -507,7 +511,11 @@ void GpuValueSyncHub::ForgetQueue(ScarlettCommandQueue* deadQueue) noexcept
 void GpuValueSyncHub::CollectCompleted() noexcept
 {
     AcquireSRWLockExclusive(&lock_);
-    index_.Sweep(256u, IsRetired);
+    ID3D12Fence* sweepFence = nullptr;
+    UINT64 sweepCompleted = 0;
+    index_.Sweep(256u, [&](const Producer& producer) {
+        return IsRetired(producer, sweepFence, sweepCompleted);
+    });
     ReleaseSRWLockExclusive(&lock_);
 }
 
@@ -642,13 +650,27 @@ HRESULT GpuValueSyncHub::CheckValueWait(
 
 bool GpuValueSyncHub::IsRetired(const Producer& producer) noexcept
 {
+    ID3D12Fence* lastFence = nullptr;
+    UINT64 completed = 0;
+    return IsRetired(producer, lastFence, completed);
+}
+
+bool GpuValueSyncHub::IsRetired(const Producer& producer, ID3D12Fence*& lastFence,
+    UINT64& completed) noexcept
+{
+    // Failed CPU publications remain a dependency failure, not a value that
+    // can be satisfied using stale memory after dropping the cell. Checking
+    // the status first avoids a fence query for cells that can never retire;
+    // the status is re-read before retiring below, so the verdict is unchanged.
+    const auto& status = producer.cpuPublication.status;
+    if (status && FAILED(status->load(std::memory_order_acquire))) return false;
     const auto [fence, target] = producer.ReadinessPoint();
     if (!fence || !target) return false;
-    const UINT64 completed = fence->GetCompletedValue();
+    if (fence != lastFence) {
+        lastFence = fence;
+        completed = fence->GetCompletedValue();
+    }
     if (completed == UINT64_MAX || completed < target) return false;
-    // Failed CPU publications remain a dependency failure, not a value
-    // that can be satisfied using stale memory after dropping the cell.
-    const auto& status = producer.cpuPublication.status;
     return !status || SUCCEEDED(status->load(std::memory_order_acquire));
 }
 
@@ -3125,6 +3147,22 @@ HRESULT QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
         const HRESULT hr = WaitFenceBoundedOrDeviceRemoved(point.fence.Get(), point.value, nullptr,
             static_cast<DWORD>(deadline - now), point.status.get());
         if (FAILED(hr)) return hr;
+        if (hr == S_OK) {
+            // Record the landed watermark now instead of paying a second
+            // fence-progress check on the next call. Re-verify fence and
+            // publication identity under the lock; a superseded point with
+            // the same fence and status still proves this value landed.
+            std::lock_guard lock(mutex_);
+            for (auto& [queue, entry] : entries_) {
+                (void)queue;
+                if (entry.submitted.fence.Get() == point.fence.Get() &&
+                    entry.submitted.status == point.status &&
+                    point.value <= entry.submitted.value &&
+                    point.value > entry.landedValue) {
+                    entry.landedValue = point.value;
+                }
+            }
+        }
     }
     return S_OK;
 }
