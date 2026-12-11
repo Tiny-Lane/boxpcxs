@@ -1132,7 +1132,7 @@ void ComputeCommandRecording::DetachRetainedObjects(
     trackedUmaPoolStates_.clear();
 }
 
-void ComputeCommandRecording::Reset() noexcept
+void ComputeCommandRecording::ClearBindings() noexcept
 {
     activePso_.reset();
     activeTitlePso_ = nullptr;
@@ -1147,9 +1147,14 @@ void ComputeCommandRecording::Reset() noexcept
     lastDesktopRoot_ = nullptr;
     rootNeedsRebind_ = false;
     ++desktopStateEpoch_;
+    trackedUmaPoolStates_.clear();
+}
+
+void ComputeCommandRecording::Reset() noexcept
+{
+    ClearBindings();
     retainedIndex_.Clear();
     retainedObjects_.clear();
-    trackedUmaPoolStates_.clear();
 }
 
 Microsoft::WRL::ComPtr<ID3D12Resource> ComputeCommandRecording::CreateTransientReadShadowBuffer(

@@ -672,6 +672,7 @@ public:
     // so they can be released outside locks without waiting for list->Reset().
     void DetachRetainedObjects(std::vector<Microsoft::WRL::ComPtr<IUnknown>>& outObjects) noexcept;
 
+    void ClearBindings() noexcept;
     void Reset() noexcept;
 
 private:

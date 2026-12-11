@@ -1657,6 +1657,7 @@ int RunExternalRecordingLifetime()
 
     // The asynchronous Release worker may hold the lease until queue teardown.
     std::atomic<uint32_t> destroyed{0u};
+    std::atomic<uint32_t> destroyedByReset{0u};
     DirectQueueFixture fx;
     if (!fx.Init()) {
         return ReturnTestBlocked("External recording lifetime fixture device init failed");
@@ -1685,9 +1686,14 @@ int RunExternalRecordingLifetime()
         new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u,
             D3D12_COMMAND_LIST_TYPE_DIRECT, fx.queue, {}},
         &ScarlettCommandQueue::Release);
-    if (!list->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) {
+    const auto* const vtable = GetScarlettCommandListVTable(false, true, false);
+    if (!list->stream.Initialize(vtable, 64u)) {
         return kTestRcFail;
     }
+    using ResetFn = HRESULT(STDMETHODCALLTYPE*)(ScarlettCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+    using ClearStateFn = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, ID3D12PipelineState*);
+    const auto fnReset = std::bit_cast<ResetFn>(vtable[0x50u / sizeof(FARPROC)]);
+    const auto fnClearState = std::bit_cast<ClearStateFn>(vtable[0x58u / sizeof(FARPROC)]);
 
     ComPtr<Lease> lease;
     lease.Attach(new Lease(&destroyed));
@@ -1697,6 +1703,34 @@ int RunExternalRecordingLifetime()
             QueryScarlettExternalPassNotifier(list.get(), notifier) &&
             QueryScarlettExternalRecordingLifetime(list.get(), lifetime), "unwrap and query private IIDs")) {
         return kTestRcFail;
+    }
+    {
+        using Overlay = pc_compat::scarlett_pipeline::GraphicsPipelineRegistry::TranslatedOverlay;
+        auto overlay = std::make_shared<Overlay>();
+        const std::weak_ptr<Overlay> overlayLifetime = overlay;
+        ComPtr<Lease> resetLease;
+        resetLease.Attach(new Lease(&destroyedByReset));
+        if (!check(SUCCEEDED(lifetime->RetainExternalRecordingObject(resetLease.Get())) &&
+                list->graphicsRecording.RetainOverlay(overlay), "retain objects before ClearState")) {
+            return kTestRcFail;
+        }
+        resetLease.Reset();
+        overlay.reset();
+        list->computeRecording.StageDescriptorTable(0u, 1ull);
+        const UINT64 generation = list->recordingGeneration;
+        fnClearState(list.get(), nullptr);
+        if (!check(SUCCEEDED(list->recordingStatus) && list->recordingGeneration == generation &&
+                list->desktop.Get() == nativeList.Get() && !list->computeRecording.HasAnyStagedRootBinding() &&
+                destroyedByReset.load(std::memory_order_acquire) == 0u && !overlayLifetime.expired(),
+                "ClearState resets bindings without releasing the current recording") ||
+            !check(SUCCEEDED(ScarlettCommandList::Close(list.get())) &&
+                SUCCEEDED(fnReset(list.get(), allocator.Get(), nullptr)) &&
+                UnwrapScarlettNativeCommandList(list.get(), nativeList) &&
+                list->recordingGeneration != generation &&
+                destroyedByReset.load(std::memory_order_acquire) == 1u && overlayLifetime.expired(),
+                "Reset releases the previous recording")) {
+            return kTestRcFail;
+        }
     }
     {
         ScopedExternalNativeComputePass externalPass(notifier.Get());
@@ -1709,8 +1743,9 @@ int RunExternalRecordingLifetime()
     lease.Reset();
     notifier.Reset();
     lifetime.Reset();
+    fnClearState(list.get(), nullptr);
     if (!check(SUCCEEDED(ScarlettCommandList::Close(list.get())) &&
-            destroyed.load(std::memory_order_acquire) == 0u, "unsubmitted closed list retains lease")) {
+            destroyed.load(std::memory_order_acquire) == 0u, "record, ClearState and Close retain lease")) {
         return kTestRcFail;
     }
 
@@ -1743,7 +1778,7 @@ int RunExternalRecordingLifetime()
         !check(released, "lease released after recording and fence retirement")) {
         return kTestRcFail;
     }
-    std::puts("PASS: external recording lifetime survives closed-list replay and GPU fence retirement");
+    std::puts("PASS: ClearState preserves recording owners through Reset or GPU replay retirement");
     return kTestRcPass;
 }
 
@@ -3267,7 +3302,7 @@ void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner
         []() { return RunCmdListResetAndAllocatorRetention(); }));
     cases.push_back(MakeCaseSpec(
         "external-recording-lifetime", "submission", "retirement,ffx", kDepGpu, true, true, false,
-        "External recording COM lifetime through a gated closed-list replay",
+        "ClearState preserves recording lifetime through Reset and gated closed-list replay",
         []() { return RunExternalRecordingLifetime(); }));
     cases.push_back(MakeCaseSpec(
         "submission-plan-journal-and-alias-fastskip", "submission", "uma,journal,alias", kDepGpu, true, true, false,

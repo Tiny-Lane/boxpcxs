@@ -1806,14 +1806,24 @@ public:
         }
     }
 
-    void Reset() noexcept
+    bool HasRetainedObjects() const noexcept
+    {
+        return !retained_.empty() || !retainedOverlays_.empty();
+    }
+
+    void ClearBindings() noexcept
     {
         active_.reset();
-        retained_.clear();
-        retainedOverlays_.clear();
         lastRetainedOverlay_ = nullptr;
         list_ = nullptr;
         stream_ = nullptr;
+    }
+
+    void Reset() noexcept
+    {
+        ClearBindings();
+        retained_.clear();
+        retainedOverlays_.clear();
     }
 
 private:

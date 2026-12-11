@@ -2126,6 +2126,7 @@ HRESULT ResetCommandListWithInitialState(
         ClearVectorCapped(self->clearResources, 4096u);
     }
     if ((dirty & kDirtyGraphicsRec) != 0u ||
+        self->graphicsRecording.HasRetainedObjects() ||
         self->graphicsRecording.Active() != nullptr ||
         self->graphicsPipelineIdentity != nullptr ||
         self->lastBoundTitleRoot != nullptr) {
@@ -2298,11 +2299,12 @@ void STDMETHODCALLTYPE VTableClearState(
     FlushPendingBarriersIfAny(self);
     self->RestoreTextureStates();
     self->desktop->ClearState(nativePipeline);
-    self->graphicsRecording.Reset();
+    // ClearState does not retire earlier native commands in this recording.
+    self->graphicsRecording.ClearBindings();
     self->graphicsPipelineIdentity = nullptr;
     self->SetQuadSampleMask(std::nullopt);
     self->lastBoundTitleRoot = nullptr;
-    self->computeRecording.Reset();
+    self->computeRecording.ClearBindings();
     self->lastPipelineWasCompute = false;
     self->stagedGraphicsRootConstants.Reset();
     self->ResetTranslatedGraphicsArguments();
