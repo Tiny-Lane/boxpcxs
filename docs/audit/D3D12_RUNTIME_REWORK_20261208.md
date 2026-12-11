@@ -17,9 +17,13 @@
 
 ### 1.2 室内间接光噪点、红绿亮点与光照异常（P0）
 - **实机现象与已排除项**：`verify_after_input_fix/shot3d_0015..0019` 和 `verify_indoor_volume_20261211_002227_059` 复现会见室与书架的粗颗粒噪点及红绿散点；关闭 RCAS（`sharp=0:0.00`）与修正隐式 UAV 体纹理后亮点依然存在。`hwrt_real_geometry_20261211/game` 使用真实几何与动态 TLAS 的七条候选记录，实机仍反馈规则红点阵列、模型载入迟滞及衣服异常。该次最终 `blasSkip=0, csSkipped=0, rec_fail=0, close_fail=0`，录制计数不能确认着色器输入或目标像素正确。
+- `audit_followup_20261211/game` 的用户截图 `Frame 18974` 对应时间线 `819.56s`、第 553 个 3D Present。可见脸颈规则暗色格纹和灯具周围不均匀光斑，用户同时观察到模型间歇拉伸和光照周期变化。短窗口 817.09–819.56 秒新增 104 次 BLAS refit 与 10 次 TLAS 构建，累计 `asyncDetileSubmitted=asyncDetileCompleted=46173`，`bindFails=0, blasSkip=0`。下一步需要匹配该帧的预蒙皮生产者、原生顶点/索引窗口、脸颈材质及目标光照资源。该运行在 `1478.734s`、第 1302 个 3D Present 结束，`device_removed_trap.txt` 记录 `DXGI_ERROR_DEVICE_HUNG`、`QueueDependency` 和标题 RVA `0x2474606`，同时有两条 NVIDIA 153。DRED 未提供可关联的命令或页故障地址。
+- 固定室内镜头的旧归档 `render_rework_20261209/indoor-fixed/fixed-lighting-roi.csv` 第 110→111 帧中，墙面 GBuffer Albedo 预览亮度 `169.509→169.575`、深度 `12.033→12.033`、室外 Off 输入 `213.755→213.778`，墙面 Off 输入已经从 `43.679` 跌至 `9.156`。两帧的景深间接合成 `PS_CompositeIndirectDrawBlend_b2bfd10d_Wrapped`（`3626ec98ef9e4e37`）在 fence `40967/40996` 写入同一 HDR 目标 `0x9831d3d790`。`pass/capture_f0110.sync.bin` 和 `capture_f0111.sync.bin` 中，DepthOfField 分块派发为参数缓冲 `0x9831bb1720` 提供数据，生产者与合成分别在同批次槽 5 和 9。合成像素着色器采样三张 Texture2D 和 Buffer 资源，DXIL 中没有 `TraceRayInline`。同帧曝光计算在后续 fence，FFX bypass 记录 `pre_exp=1` 且没有曝光输入，前一帧标题曝光历史仍缺读回。旧命令归档另有 checkerboard 阴影和去噪间接请求，缺少 GPU 实际组数与该墙面像素的消费证据。下一处取证是合成前 HDR 和三张实际 SRV 的身份、子资源、写入队列及已完成 fence。当前实机性能遥测没有这些绑定细节。
+- `CS_PrescalarizeLightLoop` 在旧归档第 110、111 帧均执行了 `20×12×1` 直接派发。第 110 帧记录了 `160×90×13 R32_UINT` 光源掩码的绑定令牌 `4265` 及 Z=0 GPU 读取，第 111 帧缺少对应读取。独立 `indoor-producer` 的 97→98 和 173→174 帧中，同阶段读回的该掩码 Z=0 为全置位→约 17.5% 非零。DXIL 有显式写全一的合法分支。将掩码与墙面变化关联前，需要同阶段实际消费和其他 Z 层的读回。
 - **源码证据与行为契约缺口**：
-  1. **【P0 待同镜头验收】室内间接光使用命中三角形的几何法线。** 旧 Pack 的六条着色器用光线方向合成顶点。候选 Pack 的 PCSH bit 22 从 BLAS 快照读取对象空间位置，仍需同镜头验收。`RecordBlasTriangles` 只使用一个 32 位字节地址窗。分段时以 36 字节三角形槽保持原始 GeometryIndex/PrimitiveIndex，第零页可同时保存几何头。原始索引随机访问超过 4 GiB 的顶点缓冲时，还需按源 SRV 窗口选择；新版 PCSH 记录应显式标记快照布局与原生视图的地址合同，并用稀疏 GPU 页跨边界读回。
+  1. **【P0 待同镜头验收】光线查询的真实三角形位置与几何法线。** 旧 Pack 的六条着色器用光线方向合成顶点。候选 Pack 的 PCSH bit 22 从 BLAS 快照读取对象空间位置。`RecordBlasTriangles` 只使用一个 32 位字节地址窗。分段时以 36 字节三角形槽保持原始 GeometryIndex/PrimitiveIndex，第零页可同时保存几何头。原始索引随机访问超过 4 GiB 的顶点缓冲时，还需按源 SRV 窗口选择；新版 PCSH 记录应显式标记快照布局与原生视图的地址合同，并用稀疏 GPU 页跨边界读回。
   2. **【P0 动态 TLAS 尾槽冲突】** `CS_TraceShadowRays_Half_8988d8a5_Wrapped` 的 bit 23 候选 DXIL 先用 `t217` 中的物理堆容量检查 24 位标题逻辑槽，再直接读 `t251[slot]` 取标题 VA。`descriptor_tables.cpp` 同时向 `t251` 发布原生租约的资源 VA，本机日志中租约从 `205087` 开始。该位置合法的逻辑尾槽可以误读同号物理租约，DXIL 与 PSO 校验均不能检测资源身份。需要分别发布直接前缀范围和逻辑尾槽身份，复用 `t217` 的紧凑原生 TLAS 租约。回归需覆盖录制后提交前的原始描述符拷贝及前缀与尾槽共用的 WriteWatch 页。现场缺少实际动态索引读回。
+     - `audit_uma_proof_20261211_130429_666/game/dry-run.json` 加载的候选包仍保留该着色器的基线条目。原始着色器 SHA `0accbcc736869476400e6ca60b3e6bb5c011d8b672e8f565c333781d2ff9ec23`，实际 PCSH 特性掩码 `0x399d6d`，真实三角形和动态 TLAS 两位均未启用。动态遍历留在软件 BVH，用户在这轮仍观察到模型和光照异常。需要为动态条目验证实际 GPU 查询输入和同镜头输出。
   3. **【P1 同 VA 的 3D UAV 与只读视图】** `ResolveScarlettSwizzleMode` 为隐式读写资源选择不同布局，`descriptor_writes.cpp` 和 `srv_backing_decode.cpp` 同址重定向未验证两种逻辑 swizzle 的坐标等价。对于同址 `32×32×32 R32_UINT`，按 `rdna2_tiling.h` 位表，`4KB_S` 的 `(0,0,8)` 读偏移 32,768 字节，正对应 `64KB_S` 的 `(16,0,0)`，而 `64KB_S` 的 `(0,0,8)` 在偏移 8,192。以这个反例覆盖非零 Z 的 GPU 读回，再用现场生产者、原始 swizzle 和共享页身份确定 `UNKNOWN` 的解释。
   4. **【P1 格式合同】无符号打包 HDR 替身的命令清除与着色器写入**：`cmdlist_barriers_queries.cpp::ClearUnorderedAccessViewFloat` 沿原生视图直接清除。分配期优化清除具有原始逻辑格式，普通 RTV/UAV 与着色器写入还需传递这一证明。RGB9E5 的最大有限值 `65408` 高于 Pixel Export 的通用 `65024` 阈值。候选七条 DXIL 的原子操作均为 `RWByteAddressBuffer`，纹理 Store 类型和数量与基线一致。需按实际逻辑视图检查量化与异常像素来源，7E3 与 6E4 分别验证有限值范围。 [RGB9E5 参考](https://github.com/microsoft/DirectXMath/blob/main/Inc/DirectXPackedVector.inl#L2526)
   5. **【P1 几何输入合同】** `ExecuteSingleBlas` 以 `Transform3x4` CPU 镜像的非零字节判断权威来源。合法零矩阵与拥有过时非零 CPU 镜像的 GPU 写入都必须按已解析的 backing 及写入次序选源。Refit 复用还要求转换后的索引内容与初次构建一致，验证填充、钳制和几何顺序都维持此契约。
@@ -30,10 +34,7 @@
 
 ### 1.3 墙壁贴图流式滞后与角色脸颈材质串用（P0）
 - **实机现象与遥测证据**：`play_performance_20261211_015652_130` 反馈墙壁高清贴图加载迟缓及角色脸颈贴图串用；遥测记录 `uma_material_telemetry: asyncDetileSubmitted=81,244, asyncDetileCompleted=81,244, mipUpgradesOk=21,526, texStore(live=42,546/51,144, shr=8,598), invalidations=50,668`（后台解铺队列零积压，但跨 VA 内容共享纹理达 **`8,598` 张**）。帧率、归档 I/O 与纹理一致性分别取证。以下源码路径可阻断纹理更新，仍须同实际流式请求和绑定视图关联。
-- **源码缺口**：`srv_backing_uma_texture.cpp::MakeTextureContentKey` 在 `allocatedBaseMip == 0` 时允许初始字节一致的 `VA_A`、`VA_B` 共享一个原生纹理。`UmaTextureCoherencyCache` 与 `UmaStreamingRecheckRegistry` 仍按原生资源保存一个源。已物化视图在 `translated_gfx_caches.cpp::SyncTranslatedTableUmaTexturesImpl` 遇到共享资源会跳过哈希检查，后台满 mip 复查也跳过共享资源。若流式写绕过通知和页保护，`VA_B` 的已物化视图缺少写时分离触发点。对单一来源纹理，`postUploadWatch` 在无写入通知时也会跳过主动复核。
-- **可执行设计与关闭条件**：
-  - 将 UMA 纹理一致性与流式复查改为按 `(guestVA, layoutKey)` 追踪（或对可变流式堆纹理像 `allocatedBaseMip > 0` 一样在 `MakeTextureContentKey` 保留 `titleAddr`，仅在已挂只读页保护的不可变页上允许跨 VA 共享），彻底消除绘制期与后台复查对 `IsResourceShared` 的双向互跳，并在 `postUploadWatch` 退避帧上执行轻量抽样哈希校验；
-  - 构建独立 GPU 单测（`VA_A`、`VA_B` 初值相同为 `P0` -> 首次绘制后仅原地覆写 `VA_B` 为 `P1` 且不写 `XcrdapiDirtyRangeTracker` -> 二次绘制断言 `VA_A == P0` 且 `VA_B == P1`），并在实机固定路线验证角色脸颈与近景墙壁贴图即时更新无串用。
+- **残余范围**。完全绕过写通知与页保护的 CPU 写入，以及不保留延迟纹理 token 的立即物化入口，仍缺少等价的共享绑定刷新触发点。单一来源纹理的 `postUploadWatch` 在无通知时仍可能退避至观察结束。先关联实际资源写入、物理范围、绘制所用视图和相应 GPU 回读，再决定能否复用现有复查触发条件覆盖这些写入。实机验收在固定镜头回读脸颈与墙壁视图，并确认对应像素变化。
 
 ### 1.4 曝光探针与多平面输出边界（P2）
 - GBuffer 与曝光诊断探针仍需验证 `<320x180` 或非单层目标的过滤仅影响诊断采集。
@@ -45,14 +46,14 @@
 - `verify_audit_current_performance_20261211/retry_fsr` 运行 533.422 秒后退出。系统先记录两次 NVIDIA 153。首个进程内错误是 Direct Queue `Signal` 返回 `DXGI_ERROR_DEVICE_REMOVED`，设备原因为 `DXGI_ERROR_DEVICE_HUNG`，标题随后在 RVA `0x2474606` 触发 `INT3`。该次运行 DRED 及同步诊断处于关闭状态，提交环只能定位末批队列和列表。旧侧车里 `op=Signal token` 对应标题 fence 值，新侧车使用 `fenceValue`，提交事件使用 `frameToken`。
 - `audit_residual_20261211/game` 使用 `0881f7d`、相同 Shader Pack、XSS 和 FSR Quality，命中 2,439 项预热目标。运行 391.734 秒后自行退出，最后一次遥测有 259 个 3D Present，`rec_fail=0, close_fail=0`。系统先记录三次 NVIDIA 153，错误侧车在 Direct 队列依赖处理时观测到 `DXGI_ERROR_DEVICE_REMOVED / DXGI_ERROR_DEVICE_HUNG`，标题同样在 `0x2474606` 触发 `INT3`。常驻提交环最后记录 7 个 Direct 列表，队列的内部 fence 提交至 43279、当时完成至 43278。报告该错误的 Direct 队列与这批列表的原生队列不同。此次关闭 DRED breadcrumbs 与同步诊断，具体挂起指令和前序生产者身份仍缺证据。
 - `hwrt_real_geometry_20261211/game` 使用 `fa905e0` 和七条候选记录，XSS、FSR Quality、无调试器。2,448 项预热全部命中，运行 422.469 秒、275 个 3D Present 后，由 Direct `QueueDependency` 观测到 `DXGI_ERROR_DEVICE_HUNG`。标题再次在 RVA `0x2474606` 触发 `INT3`。`device_removed_trap.txt` 保留六条队列的设备移除状态，DRED 指令与缺页数据均不可用。
-- `audit_followup_20261211/game` 使用 `f92b3cf` 原生代码、六条带写入元数据的真实几何记录与基线动态阴影记录。无调试器、无调试层、Trace 关闭，2,448 项预热全部命中。在 633.86 秒、484 个 3D Present 的采样点，进程继续运行且没有设备移除日志。需固定镜头和实际间接派发条件复核挂起，与上一候选的观测时长分开解释。
+- `audit_uma_proof_20261211_130429_666/game` 使用 `1736606` 原生代码和与 `audit_followup_20261211` 相同的 Shader Pack。1065.813 秒、第 900 个 3D Present 时再次在 `QueueDependency` 观测到 `DXGI_ERROR_DEVICE_HUNG`，标题于 RVA `0x2474606` 触发 `INT3`。系统同秒记录五条 NVIDIA 153。DRED 未返回挂起指令或页故障。`telemetry.txt.close_fail.txt` 另记录两条 `ExecuteIndirectX` 等待 Compute PSO 超时，尚需将它们映射到实际 PSO 和命令列表。旧 `audit_followup_20261211` 终点见 §1.2。
 - 三次历史同类故障的 DRED 都停在 Direct 列表第 2/468 个 `ExecuteIndirect`。其中 `indoor-fixed` 与 `streaming-recheck-resume` 的同步环按原生列表及录制代次对齐，均为 `CS_BatchCullPreSkinnedMeshlets_Prev_b589f3cd_Wrapped` 的单条 Compute Dispatch，转换记录 12 字节、无计数缓冲、scratch 偏移 12。PageFault VA 为零。本轮仍需以有效 DRED 对齐，历史轨迹未记录实际三个组数。
 - 在独立同配置诊断运行启用 DRED 和 `PC_COMPAT_D3D12_SYNC_DIAG=1`，用 `PC_COMPAT_D3D12_INDIRECT_COMPUTE_PROBE_SHADER=5a941e65cb1dcec7` 定向采集原始及转换后的三个组数。用 `tools/inspect_indirect_trace.py` 按 Native 列表、录制代次及操作序号关联源缓冲与前序 UAV 写入区间。XYZ 只在提交 fence 正常退役后可读，输出缺失时保留 DRED 和已记录的操作身份。同地址数据和工作量用于判断失效、越界或顺序缺口。
 
 ## 2. 描述符、纹理与物理资源合同残余
 
 ### 2.1 描述符与绑定证明
-- **R142 / NEW-DESC-1：** 已物化共享 SRV 缺少写通知触发的自动分离。把共享绑定交给现有流式复查时，按 `(owner, guestVA, layoutKey, bindingToken)` 复核与退役，保留扫描游标和现有描述符重建。复查表原有 8,192 项上限低于现场共享次数，必须保证仍存活的共享绑定均有跟踪。用同一已提交 VA/token 下的 PFN 替换和 A/B 单侧写入分别验证 GPU 像素。
+- **R142 / NEW-DESC-1：** 无写通知及立即物化视图的残余验收见 §1.3，跨 VA 分离后仍需核对同镜头的已绑定资源和像素。
 - **R4：** 显式跨家族 cast 列表未保留供视图解析，待标题实际出现非空 cast 列表时以合法格式组合验证。
 - **DESC-03：** 着色器可见采样器堆固定 2048 槽；仅在标题实际绑定 `>2048` 采样器槽时统一 Shader ABI 与高位槽策略。
 
@@ -70,7 +71,7 @@
 ### 3.1 顺序、屏障与队列契约
 - **C03-CopyMemoryOrder（残余）：** 已登记的完整原生投影可有序复制并在 GPU 完成后发布目标 CPU 视图。`audit_followup_20261211/game/telemetry.txt.close_fail.txt` 在 124.43 秒、首个 3D Present 前记录了一次 16 KiB `CopyMemoryToMemoryX` 返回 `E_NOTIMPL`（调用方 `0x9796A0`）。侧车未区分整跨度登记、资源原生化与源所有权覆盖失败。先在失败处记录实际拒绝条件，再按该条件补齐混合来源或映射租约，并验证跨队列 fence 与重放。
 - **C03-PipelineStatistics（功能合同残余）：** 主线已具备 D24S8 内部 blit 与打开的 Pipeline Statistics 查询冲突时的 fail-closed 守卫（`cmdlist_core_internal.h::DepthTwinPipelineStatisticsConflict`）；若标题实际在合法统计区间内触发内部深度/模板同步，需按原命令顺序分段汇总真实统计并排除内部 pass。
-- **C06、Q3/Q4、R129 消费者等待与 R02/R151 退休排空证明：** `SealValuePrefix` 将计算资源、描述符租约与回读命令交给前缀，但延迟 UMA 记录仍以原列表标识注册。前缀提交时可能缺少源上传或写入登记，需转交同代次、让后缀重新登记，并用前缀已提交且后缀被闸门阻塞的回读证明次序。另须覆盖不透明命令与队列销毁期间的 native Signal 失败。跨队列等待优化见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.1，保留 copy、purge、upload-use 与消费者 fence 四项退休门。
+- **C06、Q3/Q4、R129 消费者等待与 R02/R151 退休排空证明：** 覆盖不透明命令与队列销毁期间的 native Signal 失败。跨队列等待优化见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.1，保留 copy、purge、upload-use 与消费者 fence 四项退休门。
 - **P05（残余）：** 尚缺固定功能去重缓存的 CPU 时间量化及与 Bundle 交错时的端到端像素断言。
 
 ### 3.2 API 与查询边界
