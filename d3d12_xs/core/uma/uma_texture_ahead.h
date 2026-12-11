@@ -218,7 +218,11 @@ private:
 // directly to Rdna2AsyncTextureUploader (GPU Compute detile) and UmaTextureAheadUploader
 // (async DMA Copy queue), with automatic registration at DLL init and GPU-side fence waits.
 void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept;
-size_t PollTranslatedAsyncUploads() noexcept;
+struct TranslatedUploadPollResult {
+    size_t completed = 0u;
+    bool hasActiveUploaders = false;
+};
+TranslatedUploadPollResult PollTranslatedAsyncUploads() noexcept;
 UINT64 TrimIdleTranslatedAsyncUploadStaging(UINT64 nowMs) noexcept;
 
 } // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal

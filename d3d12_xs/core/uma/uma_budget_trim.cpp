@@ -6,6 +6,7 @@
 #include "../../memory/scarlett_alias_pool_heap.h"
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_memory_domains.h"
+#include "../../memory/scarlett_resource_pool_core.h"
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "uma_buffer_refresh.h"
@@ -41,7 +42,6 @@ struct UmaUpgradeState {
     std::atomic<UINT64> lastSmoothVramMaintMs{0ull};
     std::atomic<UINT64> lastRecheckedMappingGen{0ull};
     std::atomic<UINT64> lastRecheckedWriteEpoch{0ull};
-    std::atomic<UINT64> lastIdleStagingCheckMs{0ull};
     std::atomic<UINT64> monotonicMaintTick{0ull};
     std::atomic<UINT64> firstPendingRetiredFrame{0ull};
     std::atomic<UINT64> firstPendingRetiredMs{0ull};
@@ -133,6 +133,50 @@ UmaMaintenancePassCounters& GlobalUmaMaintPassCounters() noexcept
     return s_counters;
 }
 
+// The existing uploader registry is process-wide. Use one clock for its
+// ordinary idle check, with UINT64_MAX denoting a queued or running check.
+std::atomic<UINT64> g_lastIdleStagingCheckMs{0ull};
+
+void CALLBACK TrimIdleStagingWork(PTP_CALLBACK_INSTANCE instance, void* context) noexcept
+{
+    ::FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(context));
+    const UINT64 nowMs = ::GetTickCount64();
+    if (!pc_compat::pool_core::IsProcessShuttingDown()) {
+        // VisitActive retains each uploader through the call. Its ring and
+        // recycler prove that only idle staging can be released.
+        const UINT64 released = TrimIdleTranslatedAsyncUploadStaging(nowMs);
+        if (released != 0ull) {
+            GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(released, std::memory_order_relaxed);
+            auto& counters = GlobalUmaMaintPassCounters();
+            counters.idleStagingTrimPasses.fetch_add(1ull, std::memory_order_relaxed);
+            counters.idleStagingReleasedBytes.fetch_add(released, std::memory_order_relaxed);
+        }
+    }
+    g_lastIdleStagingCheckMs.store(nowMs, std::memory_order_release);
+}
+
+void RequestIdleStagingTrim(UINT64 nowMs) noexcept
+{
+    UINT64 lastCheckMs = g_lastIdleStagingCheckMs.load(std::memory_order_relaxed);
+    if (lastCheckMs == UINT64_MAX || nowMs < lastCheckMs + kLoadingMaintFallbackIntervalMs ||
+        pc_compat::pool_core::IsProcessShuttingDown() ||
+        !g_lastIdleStagingCheckMs.compare_exchange_strong(
+            lastCheckMs, UINT64_MAX, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return;
+    }
+
+    // A check may outlive the last device wrapper. Hold code lifetime only;
+    // the callback acquires the current uploader snapshot when it starts.
+    HMODULE module = nullptr;
+    if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&TrimIdleStagingWork), &module)) {
+        if (::TrySubmitThreadpoolCallback(&TrimIdleStagingWork, module, nullptr)) return;
+        ::FreeLibrary(module);
+    }
+    // Ordinary cleanup can retry on the next maintenance interval.
+    g_lastIdleStagingCheckMs.store(nowMs, std::memory_order_release);
+}
+
 } // namespace
 
 UmaDetileTelemetry& GlobalUmaDetileTelemetry() noexcept
@@ -202,7 +246,7 @@ void MaybeRunPresentSmoothVramMaintenance(
     }
 
     // Keep completion callbacks prompt even when the menu skips the maintenance pass.
-    const size_t completedUploads = PollTranslatedAsyncUploads();
+    const auto uploads = PollTranslatedAsyncUploads();
     const UINT64 nowMs = ::GetTickCount64();
     const UINT64 mappingGen = srvBacking ? QueryXMemMappingGeneration() : 0ull;
     const UINT64 writeEpoch = srvBacking ? pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance().CurrentEpoch() : 0ull;
@@ -212,7 +256,7 @@ void MaybeRunPresentSmoothVramMaintenance(
         // Ordinary UI presents advance the resource-age clock but do not warrant scanning
         // the full recheck registry again unless an upload completed or the texture source changed.
         UINT64 prevMs = upgrades->lastSmoothVramMaintMs.load(std::memory_order_relaxed);
-        if (completedUploads == 0u && prevMs != 0ull && nowMs < prevMs + kLoadingMaintFallbackIntervalMs &&
+        if (uploads.completed == 0u && prevMs != 0ull && nowMs < prevMs + kLoadingMaintFallbackIntervalMs &&
             mappingGen == upgrades->lastRecheckedMappingGen.load(std::memory_order_relaxed) &&
             writeEpoch == upgrades->lastRecheckedWriteEpoch.load(std::memory_order_relaxed)) {
             return;
@@ -251,18 +295,10 @@ void MaybeRunPresentSmoothVramMaintenance(
     if (rootBuffers) {
         rootBuffers->TrimColdEntries(nowMs);
     }
-    // Completion makes buffers reusable. Only sustained owner idleness releases them.
-    UINT64 lastIdleStagingCheckMs = upgrades->lastIdleStagingCheckMs.load(std::memory_order_relaxed);
-    if (nowMs >= lastIdleStagingCheckMs + kLoadingMaintFallbackIntervalMs &&
-        upgrades->lastIdleStagingCheckMs.compare_exchange_strong(
-            lastIdleStagingCheckMs, nowMs, std::memory_order_relaxed)) {
-        const UINT64 releasedStaging = TrimIdleTranslatedAsyncUploadStaging(nowMs);
-        if (releasedStaging != 0ull) {
-            GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
-                releasedStaging, std::memory_order_relaxed);
-            a06Maint.idleStagingTrimPasses.fetch_add(1ull, std::memory_order_relaxed);
-            a06Maint.idleStagingReleasedBytes.fetch_add(releasedStaging, std::memory_order_relaxed);
-        }
+    // Resource destruction can call the driver. Keep this ordinary idle
+    // check off Present while publishing upload completions above as before.
+    if (uploads.hasActiveUploaders) {
+        RequestIdleStagingTrim(nowMs);
     }
 
     auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();

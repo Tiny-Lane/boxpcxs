@@ -2804,16 +2804,17 @@ void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept
     pc_compat::uma_upload::RegisterTranslatedAsyncUploadHooks(hooks);
 }
 
-size_t PollTranslatedAsyncUploads() noexcept
+TranslatedUploadPollResult PollTranslatedAsyncUploads() noexcept
 {
-    size_t completed = 0u;
+    TranslatedUploadPollResult result{};
     static_cast<void>(TranslatedAsyncUploadManager::Instance().VisitActive(
         [&](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
-            if (det) completed += det->PollCompleted();
-            if (copy) completed += copy->PollCompleted();
+            result.hasActiveUploaders |= det != nullptr || copy != nullptr;
+            if (det) result.completed += det->PollCompleted();
+            if (copy) result.completed += copy->PollCompleted();
             return S_OK;
         }));
-    return completed;
+    return result;
 }
 
 UINT64 TrimIdleTranslatedAsyncUploadStaging(UINT64 nowMs) noexcept
