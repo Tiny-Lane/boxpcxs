@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -898,6 +899,24 @@ void CheckExpandedTypelessAndClear(ID3D12Device& device)
         e5Rt.Format = kFloatTypeless;
         const D3D12_CLEAR_VALUE* acceptedF16Typeless = SanitizeScarlettClearValue(e5Rt, &e5Clear, outClear);
         CHECK(acceptedF16Typeless != nullptr && acceptedF16Typeless->Format == kFloat);
+
+        e5Clear.Color[0] = -1.0f;
+        e5Clear.Color[1] = std::numeric_limits<float>::quiet_NaN();
+        e5Clear.Color[2] = std::numeric_limits<float>::infinity();
+        CHECK(SanitizeScarlettClearValue(e5Rt, &e5Clear, outClear) != nullptr &&
+              outClear.Color[0] == 0.0f && outClear.Color[1] == 0.0f && outClear.Color[2] == 65408.0f);
+        e5Rt.Format = kR11G11B10;
+        e5Clear.Color[0] = 65408.0f;
+        CHECK(SanitizeScarlettClearValue(e5Rt, &e5Clear, outClear) != nullptr &&
+              outClear.Color[0] == 65024.0f && outClear.Color[1] == 0.0f && outClear.Color[2] == 64512.0f);
+
+        // A native FP16 request keeps the same input bits. The clamp follows
+        // the logical RGB9E5 clear, including when both use one host format.
+        e5Rt.Format = kFloat;
+        e5Clear.Format = kFloat;
+        e5Clear.Color[0] = -1.0f;
+        CHECK(SanitizeScarlettClearValue(e5Rt, &e5Clear, outClear) != nullptr &&
+              std::memcmp(outClear.Color, e5Clear.Color, sizeof(e5Clear.Color)) == 0);
 
         D3D12_RESOURCE_DESC rgba8Rt = e5Rt;
         rgba8Rt.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
