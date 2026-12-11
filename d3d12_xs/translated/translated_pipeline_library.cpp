@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <shared_mutex>
@@ -306,9 +307,9 @@ struct MappedFile {
     }
 };
 
-HRESULT OpenSnapshot(const std::filesystem::path& path, std::unique_ptr<MappedFile>& snapshot)
+HRESULT OpenSnapshot(const std::filesystem::path& path, std::shared_ptr<MappedFile>& snapshot)
 {
-    auto mapped = std::make_unique<MappedFile>();
+    auto mapped = std::make_shared<MappedFile>();
     // Keep this handle and the view alive together through every future rename.
     mapped->file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -840,10 +841,10 @@ struct TranslatedPipelineLibrary::Impl {
     // 1. device1 outlives snapshot and libraries (matching D3D12 child lifetime)
     //    so a dormant primary library can be transparently reopened on demand.
     // 2. D3D12 borrows the mapped snapshot memory for the lifetime of library
-    //    and readOnlyShards, so snapshot MUST be declared before them so it is
-    //    unmapped AFTER they are released.
+    //    and readOnlyShards. Declare snapshot before their COM owners so it
+    //    outlives them during destruction. Detached owners pin it separately.
     ComPtr<ID3D12Device1> device1;
-    std::unique_ptr<MappedFile> snapshot;
+    std::shared_ptr<MappedFile> snapshot;
     ComPtr<ID3D12PipelineLibrary1> library;
     std::unique_ptr<LazyReadOnlyShard[]> readOnlyShards;
     uint32_t configuredShardCount = 1u;
@@ -1062,6 +1063,8 @@ struct TranslatedPipelineLibrary::Impl {
         if (!force && activeLibraryLoads.load(std::memory_order_acquire) != 0u) {
             return;
         }
+        // Detached shards still borrow this snapshot while releasing outside the lock.
+        const auto releasedSnapshot = snapshot;
         std::vector<ComPtr<ID3D12PipelineLibrary1>> released;
         try {
             released.reserve(configuredShardCount - 1u);
@@ -1096,7 +1099,7 @@ struct TranslatedPipelineLibrary::Impl {
             return E_FAIL;
         }
         if (snapshotPublishedOnDisk.load(std::memory_order_acquire) && !path.empty()) {
-            std::unique_ptr<MappedFile> newSnap;
+            std::shared_ptr<MappedFile> newSnap;
             const HRESULT openHr = OpenSnapshot(path, newSnap);
             if (FAILED(openHr)) {
                 return openHr;
@@ -1229,6 +1232,7 @@ struct TranslatedPipelineLibrary::Impl {
                 return;
             }
         }
+        std::shared_ptr<MappedFile> releasedSnapshot;
         std::vector<ComPtr<ID3D12PipelineLibrary1>> releasedLibs;
         try {
             releasedLibs.reserve(configuredShardCount);
@@ -1253,7 +1257,7 @@ struct TranslatedPipelineLibrary::Impl {
         } catch (...) {
             library.Reset();
         }
-        std::unique_ptr<MappedFile> releasedSnapshot = std::move(snapshot);
+        releasedSnapshot = std::move(snapshot);
         primaryLibraryDormant.store(true, std::memory_order_release);
         materializedShardCount.store(0u, std::memory_order_release);
         libLock.unlock();
