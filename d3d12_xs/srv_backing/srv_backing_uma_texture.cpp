@@ -1231,6 +1231,11 @@ struct UmaTextureLifecycleHelper {
             &IsRangeForeignTextureCallback, &foreignCtx);
         if (anyMipMapped && probedBaseVa != 0ull) { readableAddr = probedBaseVa; isReservedStreaming = false; }
         else if (!anyMipMapped) { isReservedStreaming = true; }
+        const bool hasAliasedMip = !isReservedStreaming && readableAddr != req.titleAddr;
+        // A mip or slice can read through a logical peer while another uses
+        // a direct mapping. The remaining probes must use the title VA so
+        // each read can resolve its own mapping.
+        readableAddr = req.titleAddr;
         if (req.clampOnlyForProductionUploader && allocatedBaseMip > 0u &&
             !(req.customUploader == &ScarlettUmaUploader::UploadTextureCallback && req.customCtx != nullptr)) {
             allocatedBaseMip = 0u;
@@ -1273,30 +1278,34 @@ struct UmaTextureLifecycleHelper {
             }
         }
 
-        // 1. O(1) XMem alias-VA sharing fast-path for complete backings. A page-level
-        //    alias at the base address does not identify the uncommitted mips of a clamped backing.
+        // 1. Reuse a live native texture only when the full backing resolved
+        //    to its logical peer in the current XMem generation.
         const UINT64 curFrame = UmaTextureRecencyTracker::Instance().CurrentFrame();
-        if (!isReservedStreaming && allocatedBaseMip == 0u) {
-            const UINT64 aliasVa = TranslateScarlettUmaAliasCached(req.titleAddr);
-            if (aliasVa != 0ull && aliasVa != req.titleAddr) {
-                ScarlettSrvBackingResolver::UmaTextureKey aliasKey = req.key;
-                aliasKey.address = aliasVa;
-                std::shared_ptr<HostedUmaTexture> aliasHosted;
-                {
-                    std::lock_guard<std::mutex> lock(self.mutex_);
-                    if (const auto ait = self.umaTextures_.find(aliasKey);
-                        ait != self.umaTextures_.end() && ait->second.hosted && ait->second.hosted->resource &&
-                        ait->second.hosted->allocatedBaseMip == allocatedBaseMip) {
-                        aliasHosted = ait->second.hosted;
-                    }
+        UINT64 aliasVa = req.titleAddr;
+        UINT64 before = 0ull;
+        if (hasAliasedMip && allocatedBaseMip == 0u &&
+            mapped_identity::TryGetStableMappingGeneration(before) &&
+            mapped_identity::QueryUmaRange(req.titleAddr, req.layout.totalSizeBytes, &aliasVa) == MEM_COMMIT &&
+            aliasVa != 0ull && aliasVa != req.titleAddr) {
+            ScarlettSrvBackingResolver::UmaTextureKey aliasKey = req.key;
+            aliasKey.address = aliasVa;
+            std::shared_ptr<HostedUmaTexture> aliasHosted;
+            {
+                std::lock_guard<std::mutex> lock(self.mutex_);
+                UINT64 after = 0ull;
+                if (const auto ait = self.umaTextures_.find(aliasKey);
+                    ait != self.umaTextures_.end() && ait->second.hosted && ait->second.hosted->resource &&
+                    ait->second.hosted->allocatedBaseMip == allocatedBaseMip &&
+                    mapped_identity::TryGetStableMappingGeneration(after) && before == after) {
+                    aliasHosted = ait->second.hosted;
                 }
-                if (aliasHosted && TextureContentStore::Instance().BindExistingHosted(aliasHosted, curFrame)) {
-                    const UINT64 aliasHeld = ComputeHeldBytesForBaseMip(req.layout, aliasHosted->allocatedBaseMip);
-                    self.InsertOrReuseUmaTexture(req.key, aliasHosted, /*isNewlyAllocated=*/false, req.isPinned,
-                        MakeUmaTextureMeta(req.titleAddr, static_cast<UINT64>(req.layout.totalSizeBytes),
-                                           aliasHeld, aliasHosted->allocatedBaseMip, req.resolvedScarlettDesc), outTex);
-                    if (outTex) return S_OK;
-                }
+            }
+            if (aliasHosted && TextureContentStore::Instance().BindExistingHosted(aliasHosted, curFrame)) {
+                const UINT64 aliasHeld = ComputeHeldBytesForBaseMip(req.layout, aliasHosted->allocatedBaseMip);
+                self.InsertOrReuseUmaTexture(req.key, aliasHosted, /*isNewlyAllocated=*/false, req.isPinned,
+                    MakeUmaTextureMeta(req.titleAddr, static_cast<UINT64>(req.layout.totalSizeBytes),
+                                       aliasHeld, aliasHosted->allocatedBaseMip, req.resolvedScarlettDesc), outTex);
+                if (outTex) return S_OK;
             }
         }
 

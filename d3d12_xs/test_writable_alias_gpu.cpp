@@ -7411,6 +7411,61 @@ bool RunKeptCacheNativePressureOracle(ID3D12Device& device) {
     return true;
 }
 
+bool RunMixedUmaTextureAliasOracle(ID3D12Device& device, const char* xmemPath)
+{
+    PhysicalFixture physical;
+    constexpr std::array<size_t, 2u> ownerPages{0u, 1u}, mixedPages{0u, 2u};
+    CHECK(physical.Load(xmemPath) && physical.AllocatePages(3u) &&
+          physical.OpenWindow(kLeft, ownerPages) && physical.OpenWindow(kBridge, mixedPages) &&
+          physical.OpenWindow(kRight, ownerPages));
+    std::memset(physical.Data(kLeft), 0x27, kPage);
+    std::memset(physical.Data(kLeft) + kPage, 0x4D, kPage);
+    std::memset(physical.Data(kBridge) + kPage, 0x63, kPage);
+    CHECK(physical.UnmapPage(kBridge, 0u) && physical.UnmapPage(kRight, 0u) && physical.UnmapPage(kRight, 1u));
+
+    UINT64 cpu = 0ull;
+    CHECK(mapped_identity::QueryUmaRange(physical.Va(kBridge), kPage, &cpu) == MEM_COMMIT && cpu == physical.Va(kLeft));
+    CHECK(mapped_identity::QueryUmaRange(physical.Va(kBridge), 2u * kPage, &cpu) == MEM_RESERVE);
+    CHECK(mapped_identity::QueryUmaRange(physical.Va(kRight), 2u * kPage, &cpu) == MEM_COMMIT && cpu == physical.Va(kLeft));
+
+    auto uploader = ScarlettUmaUploader::Create(&device);
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, nullptr);
+    test_fixtures::CommandQueueFixture queue;
+    CHECK(uploader && resolver && SUCCEEDED(queue.Initialize(&device)));
+    resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, uploader.get());
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        resolver->Clear();
+        srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    });
+
+    ScarlettSrvBackingResolver::DeferredUmaTextureDesc view{};
+    view.isDeferred = true;
+    view.backingBytes = 2u * kPage;
+    view.width = view.height = 128u;
+    view.depthOrArray = 2u;
+    view.mipLevels = 1u;
+    view.srvMipLevels = 1u;
+    view.expectedDim = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    view.viewDim = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    view.createFmt = view.viewFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    view.scarlettDesc = test_fixtures::Texture2DDesc(view.width, view.height, view.createFmt,
+        view.mipLevels, view.depthOrArray, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR);
+    ScarlettTextureLayout layout{};
+    CHECK(ComputeScarlettTextureLayout(view.scarlettDesc, layout) == S_OK &&
+          layout.arrayStrideBytes == kPage && layout.totalSizeBytes == view.backingBytes);
+    const auto materialize = [&](size_t window, ComPtr<ID3D12Resource>& out) {
+        view.titleAddr = physical.Va(window);
+        return resolver->MaterializeDeferredUmaTextureAndUpload(view, out) == S_OK && out;
+    };
+    ComPtr<ID3D12Resource> owner, mixed, alias;
+    CHECK(materialize(kLeft, owner) && materialize(kBridge, mixed) && materialize(kRight, alias));
+    CHECK(mixed.Get() != owner.Get() && alias.Get() == owner.Get());
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, owner.Get(), 1u, 0x4D4D4D4Du, "peer second slice"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, mixed.Get(), 0u, 0x27272727u, "mixed aliased first slice"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, mixed.Get(), 1u, 0x63636363u, "mixed direct second slice"));
+    return true;
+}
+
 bool RunSharedTextureSourceRetargetOracle(ID3D12Device& device)
 {
     const auto desc = test_fixtures::Texture2DDesc(128u, 128u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 1u);
@@ -8395,6 +8450,11 @@ std::vector<CaseSpec> BuildCaseRegistry()
         }});
 
     // Native GPU + XMem physical-alias cases (group: alias).
+    cases.push_back(makeAlias("mixed-uma-texture-alias", "A peer window with a different tail keeps its own UMA pixels",
+        [](SuiteFixtureState& state) {
+            return RunMixedUmaTextureAliasOracle(*state.device.Get(),
+                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str());
+        }));
     cases.push_back(makeAlias("tiled-family", "Tiled writable buffer family compute alias oracle",
         [](SuiteFixtureState& s) {
             return RunTiledFamilyOracle(*s.device.Get(), false) && RunTiledFamilyOracle(*s.device.Get(), true);
