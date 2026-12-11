@@ -119,7 +119,15 @@ constexpr uint32_t kConsoleQuant24VertexFormat = 16u; // DXGI_FORMAT_R32G32_FLOA
 constexpr uint32_t kInfinityBits = 0x7F800000u;
 constexpr uint32_t kQuietNanBits = 0x7FC00000u;
 
-constexpr uint32_t kMaxSanitizeDispatchElements = 65535u * 64u;
+// HWRT linear kernels use a full D3D12-sized row before moving to Y.
+void DispatchHwrtElements(ID3D12GraphicsCommandList* list, uint32_t count) noexcept
+{
+    constexpr uint32_t groupsPerRow = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    constexpr uint32_t threadsPerGroup = 64u;
+    constexpr uint32_t elementsPerRow = groupsPerRow * threadsPerGroup;
+    list->Dispatch((std::min)((count - 1u) / threadsPerGroup + 1u, groupsPerRow),
+        (count - 1u) / elementsPerRow + 1u, 1u);
+}
 
 // Lease pool parameters (fence-retired via IsComExclusivelyOwned).
 constexpr uint64_t kMinLeaseBytes = 64ull * 1024ull;
@@ -270,7 +278,7 @@ uint LoadIndexValue(uint idx)
 [numthreads(64, 1, 1)]
 void ClampIbMain(uint3 tid : SV_DispatchThreadID)
 {
-    uint triIdx = tid.x;
+    uint triIdx = tid.y * (65535u * 64u) + tid.x;
     if (triIdx >= g_count) {
         return;
     }
@@ -287,7 +295,7 @@ void ClampIbMain(uint3 tid : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void SanitizeVbMain(uint3 tid : SV_DispatchThreadID)
 {
-    uint vIdx = tid.x;
+    uint vIdx = tid.y * (65535u * 64u) + tid.x;
     if (vIdx >= g_count) {
         return;
     }
@@ -876,10 +884,13 @@ bool ValidateAabbSpan(OwnedGeometry& geometry) noexcept
 {
     if (geometry.aabbCount == 0ull) return true;
     constexpr uint64_t boxBytes = sizeof(D3D12_RAYTRACING_AABB);
-    if (geometry.aabbCount > D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE ||
-        geometry.aabbStride < boxBytes ||
-        geometry.aabbStride % D3D12_RAYTRACING_AABB_BYTE_ALIGNMENT != 0ull ||
-        geometry.aabbCount - 1ull > (UINT64_MAX - boxBytes) / geometry.aabbStride) {
+    if (geometry.aabbCount > D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE) {
+        return false;
+    }
+    // DXR uses a zero stride to repeat one AABB at every primitive index.
+    if (geometry.aabbStride % D3D12_RAYTRACING_AABB_BYTE_ALIGNMENT != 0ull ||
+        (geometry.aabbStride != 0ull &&
+         geometry.aabbCount - 1ull > (UINT64_MAX - boxBytes) / geometry.aabbStride)) {
         return false;
     }
     geometry.aabbBytes = (geometry.aabbCount - 1ull) * geometry.aabbStride + boxBytes;
@@ -1917,10 +1928,8 @@ public:
         const bool copyTriangles = !srcEntry->isTlas && srcEntry->allowUpdate && srcEntry->triangleData;
         if (copyTriangles) {
             dstEntry->triangleData.Reset();
-            if (FAILED(memory::CardBufferHeapPool::Instance().CreatePlacedBuffer(dev.Get(),
-                    dstEntry->triangleDataBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COMMON, memory::CardBufferBudgetPool::RayTracing,
-                    dstEntry->triangleData))) return;
+            if (FAILED(CreateTriangleBuffer(dev.Get(),
+                    dstEntry->triangleDataBytes, dstEntry->triangleData))) return;
         }
         if (!RetainOnCmdList(scList, srcEntry.Get()) || !RetainOnCmdList(scList, dstEntry.Get())) return;
 
@@ -2318,6 +2327,15 @@ private:
         return hr;
     }
 
+    HRESULT CreateTriangleBuffer(ID3D12Device* device, uint64_t bytes, ComPtr<ID3D12Resource>& out) noexcept
+    {
+        // Tight placement still creates a separate resource and lease for
+        // each BLAS. Recording and queue ownership stay at that granularity.
+        return memory::CardBufferHeapPool::Instance().CreatePlacedBuffer(device, bytes,
+            triangleBufferFlags_, D3D12_RESOURCE_STATE_COMMON,
+            memory::CardBufferBudgetPool::RayTracing, out);
+    }
+
     void StoreAsLocked(ID3D12Device* device, uint64_t consoleVa, ComPtr<HostAsEntry> entry,
                        TlasTitleBinding tlasTitle = {}) noexcept
     try {
@@ -2410,8 +2428,8 @@ private:
             }
             return true;
         };
-        if (!compileShader("hwrt_clamp_ib", kSanitizeHlsl, sizeof(kSanitizeHlsl) - 1u, "ClampIbMain", clampIbBytes) ||
-            !compileShader("hwrt_sanitize_vb_v2", kSanitizeHlsl, sizeof(kSanitizeHlsl) - 1u, "SanitizeVbMain", sanitizeVbBytes) ||
+        if (!compileShader("hwrt_clamp_ib_rows", kSanitizeHlsl, sizeof(kSanitizeHlsl) - 1u, "ClampIbMain", clampIbBytes) ||
+            !compileShader("hwrt_sanitize_vb_rows", kSanitizeHlsl, sizeof(kSanitizeHlsl) - 1u, "SanitizeVbMain", sanitizeVbBytes) ||
             !compileShader("hwrt_remap_instances_v3", kRemapInstancesHlsl, sizeof(kRemapInstancesHlsl) - 1u, "RemapInstancesMain", remapBytes)) {
             return false;
         }
@@ -2496,6 +2514,12 @@ private:
             return false;
         }
         if (CaptureTriangleSnapshots()) {
+            D3D12_FEATURE_DATA_TIGHT_ALIGNMENT tightAlignment{};
+            if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT,
+                    &tightAlignment, sizeof(tightAlignment))) &&
+                tightAlignment.SupportTier >= D3D12_TIGHT_ALIGNMENT_TIER_1) {
+                triangleBufferFlags_ |= D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
+            }
             std::vector<uint8_t> triangleBytes;
             if (!compileShader("hwrt_triangles", kTriangleSnapshotHlsl,
                     sizeof(kTriangleSnapshotHlsl) - 1u, "TriangleSnapshotMain", triangleBytes)) return false;
@@ -2657,6 +2681,7 @@ private:
             device_.Reset();
         }
         dummyTlasGpuVa_ = 0ull;
+        triangleBufferFlags_ = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     }
 
 public:
@@ -3124,9 +3149,14 @@ private:
         const auto primitiveCount = [](const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& triangles) {
             return (triangles.IndexCount ? triangles.IndexCount : triangles.VertexCount) / 3u;
         };
+        // The recording retains the owning entry. ExecuteSingleBlas reuses
+        // that entry only for a native shape-matched refit, so its immutable
+        // geometry prefix does not need a new CPU allocation.
+        const bool initialize = !entry.triangleData;
         const uint64_t headerBytes = geometries.size() * sizeof(uint32_t);
         uint64_t bytes = headerBytes;
-        std::vector<uint32_t> offsets(geometries.size());
+        std::vector<uint32_t> offsets;
+        if (initialize) offsets.resize(geometries.size());
         for (size_t i = 0u; i < geometries.size(); ++i) {
             if (geometries[i].Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) continue;
             const auto& triangles = geometries[i].Triangles;
@@ -3138,27 +3168,26 @@ private:
                 DxrVertexElementBytes(triangles.VertexFormat);
             const uint64_t indexEnd = (triangles.IndexBuffer & 15ull) +
                 uint64_t{triangles.IndexCount} * (triangles.IndexFormat == DXGI_FORMAT_R32_UINT ? 4ull : 2ull);
-            const uint64_t triangleBytes = uint64_t{primitives} * bytesPerTriangle;
-            if (vertexEnd > addressableBytes || indexEnd > addressableBytes ||
-                triangleBytes > addressableBytes || bytes > addressableBytes - triangleBytes) {
-                // DXIL raw buffer operations use a uint32 byte offset. Never
-                // wrap a source or destination offset into another primitive.
+            // A refit can supply new source addresses even when its shape
+            // and destination layout have already been validated.
+            if (vertexEnd > addressableBytes || indexEnd > addressableBytes) {
                 return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
             }
-            offsets[i] = static_cast<uint32_t>(bytes);
-            bytes += triangleBytes;
+            if (initialize) {
+                const uint64_t triangleBytes = uint64_t{primitives} * bytesPerTriangle;
+                if (triangleBytes > addressableBytes || bytes > addressableBytes - triangleBytes) {
+                    return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+                }
+                offsets[i] = static_cast<uint32_t>(bytes);
+                bytes += triangleBytes;
+            }
         }
-        if (bytes == headerBytes) return S_OK;
 
-        const bool initialize = !entry.triangleData;
         if (initialize) {
-            HRESULT hr = memory::CardBufferHeapPool::Instance().CreatePlacedBuffer(device, bytes,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-                memory::CardBufferBudgetPool::RayTracing, entry.triangleData);
+            if (bytes == headerBytes) return S_OK;
+            const HRESULT hr = CreateTriangleBuffer(device, bytes, entry.triangleData);
             if (FAILED(hr)) return hr;
             entry.triangleDataBytes = bytes;
-        } else if (entry.triangleDataBytes != bytes) {
-            return E_INVALIDARG;
         }
         auto* const data = entry.triangleData.Get();
         ComPtr<ID3D12Resource> headers;
@@ -3166,7 +3195,6 @@ private:
             headers = UploadCpuStage(device, scList, offsets.data(), static_cast<size_t>(headerBytes));
             if (!headers) return E_OUTOFMEMORY;
         }
-        if (!RetainOnCmdList(scList, data)) return E_OUTOFMEMORY;
         if (headers) {
             const auto toCopy = translated_detail::MakeTransitionBarrier(
                 data, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -3180,27 +3208,26 @@ private:
         list4->SetPipelineState(trianglePso_.Get());
         list4->SetComputeRootSignature(triangleRoot_.Get());
         list4->SetComputeRootUnorderedAccessView(4u, data->GetGPUVirtualAddress());
-        for (size_t i = 0u; i < geometries.size(); ++i) {
-            if (!offsets[i]) continue;
-            const auto& triangles = geometries[i].Triangles;
+        uint64_t outputOffset = headerBytes;
+        for (const auto& geometry : geometries) {
+            if (geometry.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) continue;
+            const auto& triangles = geometry.Triangles;
             const uint32_t primitives = primitiveCount(triangles);
-            const uint32_t groupsX = (std::min)(
-                (primitives + 63u) / 64u, UINT{D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION});
-            const uint32_t rowWidth = groupsX * 64u;
-            const uint32_t groupsY = (primitives + rowWidth - 1u) / rowWidth;
+            if (!primitives) continue;
             const uint64_t vb = triangles.VertexBuffer.StartAddress;
             const uint64_t ib = triangles.IndexBuffer;
             const uint64_t transform = triangles.Transform3x4;
             const uint64_t vbRoot = vb & ~15ull;
             const uint32_t indexBytes = ib ? (triangles.IndexFormat == DXGI_FORMAT_R32_UINT ? 4u : 2u) : 0u;
-            const uint32_t constants[]{primitives, offsets[i], static_cast<uint32_t>(triangles.VertexFormat),
+            const uint32_t constants[]{primitives, static_cast<uint32_t>(outputOffset), static_cast<uint32_t>(triangles.VertexFormat),
                 static_cast<uint32_t>(triangles.VertexBuffer.StrideInBytes), static_cast<uint32_t>(vb & 15ull),
                 indexBytes, static_cast<uint32_t>(ib & 15ull), transform ? 1u : 0u};
             list4->SetComputeRoot32BitConstants(0u, _countof(constants), constants, 0u);
             list4->SetComputeRootShaderResourceView(1u, vbRoot);
             list4->SetComputeRootShaderResourceView(2u, ib ? ib & ~15ull : vbRoot);
             list4->SetComputeRootShaderResourceView(3u, transform ? transform : vbRoot);
-            list4->Dispatch(groupsX, groupsY, 1u);
+            DispatchHwrtElements(list4, primitives);
+            outputOffset += uint64_t{primitives} * bytesPerTriangle;
         }
         const auto toCommon = translated_detail::MakeTransitionBarrier(
             data, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
@@ -3279,16 +3306,21 @@ private:
         auto dispatchSanitize = [&](
             ID3D12PipelineState* pso,
             D3D12_GPU_VIRTUAL_ADDRESS srcVa,
+            uint64_t srcBytes,
             uint32_t count,
             uint32_t limit,
             uint32_t mode,
             uint64_t dstBytes,
             D3D12_GPU_VIRTUAL_ADDRESS& outDstVa) noexcept -> bool {
-            if (!pso || !sanitizeRoot_ || count == 0u || count > kMaxSanitizeDispatchElements) {
-                return false;
-            }
             const D3D12_GPU_VIRTUAL_ADDRESS alignedSrc = srcVa & ~15ull;
             const uint32_t srcBias = static_cast<uint32_t>(srcVa - alignedSrc);
+            // Raw loads use a 32-bit byte offset from the aligned root VA.
+            // The last 16-bit index load reads within its enclosing DWORD.
+            constexpr uint64_t rawAddressBytes = 1ull << 32u;
+            if (!pso || !sanitizeRoot_ || count == 0u ||
+                srcBytes > rawAddressBytes - srcBias || dstBytes > rawAddressBytes) {
+                return false;
+            }
             ComPtr<ID3D12Resource> dstBuf = LeaseUavBuffer(device, scList, dstBytes, leasedUavBuffers);
             if (!dstBuf) return false;
             const D3D12_RESOURCE_BARRIER toUav = translated_detail::MakeTransitionBarrier(
@@ -3300,7 +3332,7 @@ private:
             list4->SetComputeRoot32BitConstants(0u, 4u, params, 0u);
             list4->SetComputeRootShaderResourceView(1u, alignedSrc);
             list4->SetComputeRootUnorderedAccessView(2u, dstBuf->GetGPUVirtualAddress());
-            list4->Dispatch((count + 63u) / 64u, 1u, 1u);
+            DispatchHwrtElements(list4, count);
             sanitizedUavToRead.push_back(dstBuf.Get());
             outDstVa = dstBuf->GetGPUVirtualAddress();
             return true;
@@ -3348,12 +3380,10 @@ private:
                     if (ResolveConsoleBuffer(device, scList, g.vertexBuffer, vbBytes, hostVb)) {
                         if (IsFloat32VertexFormat(g.vertexFormat) &&
                             (hostVb.gpuVa & 3ull) == 0ull &&
-                            (rawStride & 3ull) == 0ull &&
-                            vbBytes - 1ull <= UINT32_MAX - (hostVb.gpuVa & 15ull) &&
-                            g.vertexCount <= kMaxSanitizeDispatchElements) {
+                            (rawStride & 3ull) == 0ull) {
                             D3D12_GPU_VIRTUAL_ADDRESS sanVa = 0ull;
                             if (dispatchSanitize(
-                                    sanitizeVbPso_.Get(), hostVb.gpuVa, g.vertexCount,
+                                    sanitizeVbPso_.Get(), hostVb.gpuVa, vbBytes, g.vertexCount,
                                     rawStride,
                                     Float32VertexComponents(g.vertexFormat),
                                     static_cast<uint64_t>(g.vertexCount) * 12ull, sanVa)) {
@@ -3369,27 +3399,10 @@ private:
                             d.Triangles.VertexBuffer.StartAddress = hostVb.gpuVa;
                             d.Triangles.VertexBuffer.StrideInBytes = rawStride;
                             vbResolved = true;
-                        } else if (!IsFloat32VertexFormat(g.vertexFormat) &&
-                                   (hostVb.gpuVa & 3ull) == 0ull &&
-                                   (vbBytes & 3ull) == 0ull &&
-                                   (vbBytes / 4ull) <= kMaxSanitizeDispatchElements) {
-                            D3D12_GPU_VIRTUAL_ADDRESS alignedVbVa = 0ull;
-                            if (dispatchSanitize(
-                                    sanitizeVbPso_.Get(), hostVb.gpuVa,
-                                    static_cast<uint32_t>(vbBytes / 4ull), 4u, 0u,
-                                    vbBytes, alignedVbVa)) {
-                                d.Triangles.VertexBuffer.StartAddress = alignedVbVa;
-                                d.Triangles.VertexBuffer.StrideInBytes = rawStride;
-                                vbResolved = true;
-                            }
                         }
                     }
                     if (!vbResolved) {
                         // Raw UMA CPU staging fallback (16-byte aligned; sanitizes float32 positions).
-                        if (vbBytes > 64ull * 1024ull * 1024ull) {
-                            skipGeometry();
-                            continue;
-                        }
                         std::vector<uint8_t> tmp(static_cast<size_t>(vbBytes));
                         if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
                                 g.vertexBuffer, tmp.data(), tmp.size())) {
@@ -3449,12 +3462,11 @@ private:
                         bool ibResolved = false;
                         ResolvedHostBuffer hostIb{};
                         if (ResolveConsoleBuffer(device, scList, g.indexBuffer, ibBytes, hostIb) &&
-                            (hostIb.gpuVa & (is32 ? 3ull : 1ull)) == 0ull &&
-                            triCount <= kMaxSanitizeDispatchElements) {
+                            (hostIb.gpuVa & (is32 ? 3ull : 1ull)) == 0ull) {
                             if (!padRawTail(hostIb, ibBytes)) return E_OUTOFMEMORY;
                             D3D12_GPU_VIRTUAL_ADDRESS clampedIbVa = 0ull;
                             if (dispatchSanitize(
-                                    clampIbPso_.Get(), hostIb.gpuVa, triCount, g.vertexCount,
+                                    clampIbPso_.Get(), hostIb.gpuVa, ibBytes, triCount, g.vertexCount,
                                     is32 ? 1u : 0u, static_cast<uint64_t>(triCount) * 12ull, clampedIbVa)) {
                                 d.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
                                 d.Triangles.IndexCount = triCount * 3u;
@@ -3463,10 +3475,6 @@ private:
                             }
                         }
                         if (!ibResolved) {
-                            if (ibBytes > 64ull * 1024ull * 1024ull) {
-                                skipGeometry();
-                                continue;
-                            }
                             std::vector<uint8_t> tmp(static_cast<size_t>(ibBytes));
                             if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
                                     g.indexBuffer, tmp.data(), tmp.size())) {
@@ -3544,7 +3552,7 @@ private:
                             } else if ((hostXf.gpuVa & 3ull) == 0ull) {
                                 D3D12_GPU_VIRTUAL_ADDRESS alignedXfVa = 0ull;
                                 if (dispatchSanitize(
-                                        sanitizeVbPso_.Get(), hostXf.gpuVa, 12u, 4u, 0u,
+                                        sanitizeVbPso_.Get(), hostXf.gpuVa, 48ull, 12u, 4u, 0u,
                                         48ull, alignedXfVa)) {
                                     d.Triangles.Transform3x4 = alignedXfVa;
                                     xfResolved = true;
@@ -3579,10 +3587,10 @@ private:
                         aabbResolved = true;
                     } else if ((hostAabb.gpuVa & 3ull) == 0ull &&
                                (aabbBytes & 3ull) == 0ull &&
-                               (aabbBytes / 4ull) <= kMaxSanitizeDispatchElements) {
+                               aabbBytes / 4ull <= UINT32_MAX) {
                         D3D12_GPU_VIRTUAL_ADDRESS alignedAabbVa = 0ull;
                         if (dispatchSanitize(
-                                sanitizeVbPso_.Get(), hostAabb.gpuVa,
+                                sanitizeVbPso_.Get(), hostAabb.gpuVa, aabbBytes,
                                 static_cast<uint32_t>(aabbBytes / 4ull), 4u, 0u,
                                 aabbBytes, alignedAabbVa)) {
                             d.AABBs.AABBs.StartAddress = alignedAabbVa;
@@ -3591,20 +3599,15 @@ private:
                     }
                 }
                 if (!aabbResolved) {
-                    if (aabbBytes <= 16ull * 1024ull * 1024ull) {
-                        std::vector<uint8_t> tmp(static_cast<size_t>(aabbBytes));
-                        if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(g.aabbStart, tmp.data(), tmp.size())) {
-                            skipGeometry();
-                            continue;
-                        }
-                        uint64_t stageOff = 0ull;
-                        AppendAligned16(cpuStage, stageOff);
-                        cpuStage.insert(cpuStage.end(), tmp.begin(), tmp.end());
-                        fixups.push_back(StageFixup{hostGeoms.size(), StageFixup::Field::Aabb, stageOff});
-                    } else {
+                    std::vector<uint8_t> tmp(static_cast<size_t>(aabbBytes));
+                    if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(g.aabbStart, tmp.data(), tmp.size())) {
                         skipGeometry();
                         continue;
                     }
+                    uint64_t stageOff = 0ull;
+                    AppendAligned16(cpuStage, stageOff);
+                    cpuStage.insert(cpuStage.end(), tmp.begin(), tmp.end());
+                    fixups.push_back(StageFixup{hostGeoms.size(), StageFixup::Field::Aabb, stageOff});
                 }
                 hostGeoms.push_back(d);
             }
@@ -4011,10 +4014,7 @@ private:
                     list4->SetComputeRootShaderResourceView(1u, alignedSrc);
                     list4->SetComputeRootShaderResourceView(2u, tableBuf->GetGPUVirtualAddress());
                     list4->SetComputeRootUnorderedAccessView(3u, remappedInstBuf->GetGPUVirtualAddress());
-                    constexpr UINT groupsPerRow = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    constexpr UINT instancesPerRow = groupsPerRow * 64u;
-                    list4->Dispatch((std::min)((numInstances + 63u) / 64u, groupsPerRow),
-                        (numInstances + instancesPerRow - 1u) / instancesPerRow, 1u);
+                    DispatchHwrtElements(list4, numInstances);
 
                     const D3D12_RESOURCE_BARRIER toRead = translated_detail::MakeTransitionBarrier(
                         remappedInstBuf.Get(),
@@ -4152,6 +4152,7 @@ private:
     ComPtr<ID3D12PipelineState> remapPso_;
     ComPtr<ID3D12RootSignature> triangleRoot_;
     ComPtr<ID3D12PipelineState> trianglePso_;
+    D3D12_RESOURCE_FLAGS triangleBufferFlags_ = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     ComPtr<ID3D12Resource> dummyTriangleInstances_;
     ComPtr<ID3D12Resource> dummyTlas_;
     D3D12_GPU_VIRTUAL_ADDRESS dummyTlasGpuVa_ = 0ull;

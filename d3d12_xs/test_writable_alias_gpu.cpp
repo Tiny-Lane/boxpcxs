@@ -5127,6 +5127,39 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
             return false;
         }
 
+        D3D12_FEATURE_DATA_TIGHT_ALIGNMENT tightAlignment{};
+        if (SUCCEEDED(device.CheckFeatureSupport(D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT,
+                &tightAlignment, sizeof(tightAlignment))) &&
+            tightAlignment.SupportTier >= D3D12_TIGHT_ALIGNMENT_TIER_1) {
+            constexpr D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+                D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
+            constexpr std::array<UINT64, 3> sizes{256ull, 1032ull, 16392ull};
+            std::array<ComPtr<ID3D12Resource>, sizes.size()> buffers;
+            UINT64 reportedBytes = 0ull;
+            for (size_t i = 0u; i < sizes.size(); ++i) {
+                bool placed = false;
+                CHECK(SUCCEEDED(cardPool.CreatePlacedBuffer(&device, sizes[i], flags,
+                    D3D12_RESOURCE_STATE_COMMON, memory::CardBufferBudgetPool::RayTracing,
+                    buffers[i], &placed)) && placed && buffers[i]);
+                auto desc = BufferDesc(sizes[i], flags);
+                desc.Alignment = D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT;
+                const auto info = device.GetResourceAllocationInfo(0u, 1u, &desc);
+                CHECK(info.SizeInBytes != UINT64_MAX && info.Alignment &&
+                    buffers[i]->GetGPUVirtualAddress() % info.Alignment == 0ull);
+                reportedBytes += info.SizeInBytes;
+            }
+            constexpr UINT64 tileBytes = memory::CardBufferHeapPool::kStepBytes;
+            auto tile = cardPool.AcquireTiles(&device, tileBytes, memory::CardBufferBudgetPool::Geometry);
+            CHECK(tile && tile->OffsetBytes() % tileBytes == 0ull &&
+                cardPool.SnapshotStats(&device).liveAllocatedBytes == reportedBytes + tileBytes);
+            for (auto& buffer : buffers) buffer.Reset();
+            CHECK(cardPool.SnapshotStats(&device).liveAllocatedBytes == tileBytes);
+            tile.reset();
+            CHECK(cardPool.SnapshotStats(&device).liveAllocatedBytes == 0ull);
+            std::printf("PASS: CardBufferHeapPool tight buffers consumed %llu native bytes beside a 64 KiB tile\n",
+                static_cast<unsigned long long>(reportedBytes));
+        }
+
         pc_compat::memory::AsSlabPool asPool;
         std::vector<std::shared_ptr<pc_compat::memory::AsSlabPool::Lease>> blasLeases;
         for (int i = 0; i < 32; ++i) {
@@ -5574,6 +5607,46 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     CHECK(api->rehydrateBatched2(replay.list.get(), static_cast<UINT>(largeBatch.size()),
         largeBatch.data(), nullptr) == S_OK);
     CHECK(hwrt::SnapshotHwRtTelemetry().rehydrates == beforeRehydrate + 1ull);
+
+    // A 4-byte-aligned projection needs the GPU repacker before DXR can read
+    // it. Leave the guest VA unreadable and put the final AABB in dispatch row 2.
+    constexpr size_t wideStride = sizeof(D3D12_RAYTRACING_AABB);
+    constexpr size_t wideCount = (16u * 1024u * 1024u) / wideStride + 1u;
+    constexpr size_t wideBytes = wideCount * wideStride;
+    constexpr size_t wideOffset = sizeof(uint32_t);
+    auto* const wideKey = VirtualAlloc(nullptr, wideBytes, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(wideKey);
+    const auto freeWide = test_fixtures::MakeScopeExit([&]() noexcept { VirtualFree(wideKey, 0u, MEM_RELEASE); });
+    std::vector<std::byte> wideArena(wideOffset + wideBytes);
+    const float inactive = std::numeric_limits<float>::quiet_NaN();
+    for (size_t i = 1u; i + 1u < wideCount; ++i) {
+        std::memcpy(wideArena.data() + wideOffset + i * wideStride, &inactive, sizeof(inactive));
+    }
+    std::memcpy(wideArena.data() + wideOffset, &boxes[0], sizeof(boxes[0]));
+    std::memcpy(wideArena.data() + wideOffset + wideBytes - wideStride, &boxes[1], sizeof(boxes[1]));
+    ComPtr<ID3D12Resource> wideUpload;
+    CHECK(MakeUpload(device, wideArena, wideUpload));
+    const auto wideVa = reinterpret_cast<UINT64>(wideKey);
+    const auto wideRegistration = fixture.registry->RegisterProjectedBuffer(
+        wideVa, wideBytes, wideUpload.Get(), wideOffset);
+    CHECK(wideRegistration.Valid());
+    const hwrt::XboxGeometryDesc wideAabbs{1u, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, {wideCount, wideVa, wideStride}};
+    const auto* const wideGeometry = &wideAabbs;
+    const hwrt::XboxBuildDesc wideBuild{blas, {1u, 0u, 1u, 1u, reinterpret_cast<UINT64>(&wideGeometry)}, 0ull, 0ull};
+    const HRESULT wideHr = api->rehydrateBatched2(replay.list.get(), 1u, &wideBuild, nullptr);
+    if (FAILED(wideHr)) std::printf("Wide projected AABB rehydrate failed hr=0x%08lX\n", wideHr);
+    CHECK(wideHr == S_OK);
+    CHECK(hwrt::SnapshotHwRtTelemetry().rehydrates == beforeRehydrate + 2ull);
+
+    auto repeatedAabb = aabbs;
+    repeatedAabb.data[2] = 0ull;
+    auto repeatedBuild = valid;
+    const auto* const repeatedGeometry = &repeatedAabb;
+    repeatedBuild.inputs.descs = reinterpret_cast<UINT64>(&repeatedGeometry);
+    // The same native AABB serves both primitive indices without stepping
+    // into a second guest element.
+    CHECK(api->rehydrateBatched2(replay.list.get(), 1u, &repeatedBuild, nullptr) == S_OK);
+    CHECK(hwrt::SnapshotHwRtTelemetry().rehydrates == beforeRehydrate + 3ull);
 
     using Serialization = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION_DESC;
     constexpr UINT64 postBytes = sizeof(Serialization);

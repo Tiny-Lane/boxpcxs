@@ -176,7 +176,8 @@ struct CardBufferHeapPoolStats {
 };
 
 // Shared 64 MiB D3D12_HEAP_TYPE_DEFAULT (ALLOW_ONLY_BUFFERS) sub-allocator pool:
-// - Fullest-heap-first first-fit coalescing allocation on 64 KiB granularity (<= 32 MiB).
+// - Fullest-heap-first first-fit coalescing allocation (<= 32 MiB).
+// - Tiles retain 64 KiB granularity. Tight placed buffers use native allocation spans.
 // - Serves both CreatePlacedResource buffers (auto-returning via COM SetPrivateDataInterface)
 //   and raw TileLease ranges for SparseBuffer UpdateTileMappings.
 // - Releases empty heaps back to WDDM automatically, keeping at most 1 spare empty heap.
@@ -276,12 +277,14 @@ public:
             CardBufferBudgetPool poolKind,
             bool isTileLease,
             std::shared_ptr<HeapBlock>& outHeap,
-            UINT64& outOffset) noexcept
+            UINT64& outOffset,
+            UINT64 alignment = kStepBytes) noexcept
         {
             outHeap.reset();
             outOffset = 0ull;
             if (!device || alignedBytes == 0ull || alignedBytes > kMaxPieceBytes ||
-                (alignedBytes % kStepBytes) != 0ull || pool_core::IsProcessShuttingDown()) {
+                !std::has_single_bit(alignment) || (isTileLease && alignment != kStepBytes) ||
+                (alignedBytes % alignment) != 0ull || pool_core::IsProcessShuttingDown()) {
                 return false;
             }
 
@@ -299,7 +302,7 @@ public:
                     }
                 }
                 if (bestIdx < heaps.size() &&
-                    heaps[bestIdx]->freeList.Allocate(alignedBytes, kStepBytes, pickedOff)) {
+                    heaps[bestIdx]->freeList.Allocate(alignedBytes, alignment, pickedOff)) {
                     pickedHeap = heaps[bestIdx];
                     return true;
                 }
@@ -319,7 +322,7 @@ public:
                     return heaps[a]->freeList.FreeBytes() < heaps[b]->freeList.FreeBytes();
                 });
                 for (const size_t idx : order) {
-                    if (heaps[idx]->freeList.Allocate(alignedBytes, kStepBytes, pickedOff)) {
+                    if (heaps[idx]->freeList.Allocate(alignedBytes, alignment, pickedOff)) {
                         pickedHeap = heaps[idx];
                         return true;
                     }
@@ -410,7 +413,7 @@ public:
                     }
                     return true;
                 }
-                if (!newBlock->freeList.Allocate(alignedBytes, kStepBytes, outOffset)) {
+                if (!newBlock->freeList.Allocate(alignedBytes, alignment, outOffset)) {
                     discardUnused = std::move(newBlock);
                     return false;
                 }
@@ -575,11 +578,11 @@ public:
         }
 
         const UINT64 width = (std::max)(requestedBytes, 256ull);
-        const UINT64 alignedBytes = AlignUpU64(width, kStepBytes);
+        const bool tight = (flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT) != 0;
 
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        desc.Alignment = tight ? D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
         desc.Width = width;
         desc.Height = 1u;
         desc.DepthOrArraySize = 1u;
@@ -590,11 +593,16 @@ public:
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         desc.Flags = flags;
 
+        const UINT64 ordinaryBytes = AlignUpU64(width, kStepBytes);
+        const auto placement = tight ? device->GetResourceAllocationInfo(0u, 1u, &desc)
+                                     : D3D12_RESOURCE_ALLOCATION_INFO{ordinaryBytes, kStepBytes};
+        const UINT64 alignedBytes = placement.SizeInBytes;
         auto pool = GetOrCreateDevicePool(device);
         if (pool && alignedBytes <= kMaxPieceBytes) {
             std::shared_ptr<HeapBlock> heapBlock;
             UINT64 offset = 0ull;
-            if (pool->AllocateSpan(alignedBytes, poolKind, /*isTileLease=*/false, heapBlock, offset)) {
+            if (pool->AllocateSpan(alignedBytes, poolKind, /*isTileLease=*/false, heapBlock, offset,
+                    placement.Alignment)) {
                 Microsoft::WRL::ComPtr<ID3D12Resource> created;
                 const HRESULT hr = device->CreatePlacedResource(
                     heapBlock->heap.Get(),
@@ -624,6 +632,9 @@ public:
         heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
         heapProps.CreationNodeMask = 1u;
         heapProps.VisibleNodeMask = 1u;
+        // A committed resource owns its own heap. The queried placed extent
+        // cannot be charged as the physical size of that allocation.
+        desc.Flags &= ~D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
         desc.Alignment = 0ull;
         Microsoft::WRL::ComPtr<ID3D12Resource> committed;
         const HRESULT hr = device->CreateCommittedResource(
@@ -643,7 +654,7 @@ public:
         if (const auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
             static_cast<void>(budget->TagCommittedResource(
                 device, committed.Get(), heapProps, ToPhysicalMemoryPool(poolKind),
-                alignedBytes, ConsumerForCardPool(poolKind)));
+                ordinaryBytes, ConsumerForCardPool(poolKind)));
         }
         outResource = std::move(committed);
         return S_OK;
