@@ -27,5 +27,6 @@ std::wstring QuoteWindowsArgument(std::wstring_view argument);
 void InitializeTitleRuntime() noexcept;
 int LaunchExecutable(const std::filesystem::path& path, TitleArguments arguments);
 int RunPreparedExecutable(TitleMapping& mapping, const std::filesystem::path& original,
-                          const std::filesystem::path& prepared, TitleArguments arguments);
+                          const std::filesystem::path& prepared, TitleArguments arguments,
+                          bool reuse = false);
 }

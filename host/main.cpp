@@ -98,8 +98,11 @@ try
         return LaunchExecutable(argv[2], titleArguments(3));
     if (argc == 4 && _wcsicmp(argv[1], L"prepare-exe") == 0)
         return PrepareExecutableFile(argv[2], argv[3]);
-    if (argc >= 4 && _wcsicmp(argv[1], L"run-prepared-exe") == 0)
+    if (argc >= 4 && _wcsicmp(argv[1], L"run-prepared-exe") == 0) {
+        if (std::wcscmp(argv[2], L"--reuse") == 0)
+            return RunPreparedExecutable(*g_title, argv[3], {}, titleArguments(4), true);
         return RunPreparedExecutable(*g_title, argv[2], argv[3], titleArguments(4));
+    }
     if (argc == 4 && _wcsicmp(argv[1], L"warm") == 0)
         return WarmPipelines(argv[2], argv[3], "BoxPcXsPrewarmComputeV1", L"Compute prewarm");
     if (argc == 4 && _wcsicmp(argv[1], L"warm-gfx") == 0)
@@ -109,6 +112,7 @@ try
     std::fwprintf(stderr, L"Usage: boxpcxs-host play-module <title.dll> [args...]\n"
                          L"       boxpcxs-host inspect <image.exe|image.dll>\n"
                          L"       boxpcxs-host play-exe <native.exe> [-- args...]\n"
+                         L"       boxpcxs-host run-prepared-exe --reuse <native.exe> [-- args...]\n"
                          L"       boxpcxs-host warm <pack.pcshp> <targets.txt>\n"
                          L"       boxpcxs-host warm-gfx <pack.pcshp> <targets.txt>\n"
                          L"       boxpcxs-host warm-list <pack.pcshp> <output.txt>\n");

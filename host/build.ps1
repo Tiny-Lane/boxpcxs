@@ -133,6 +133,26 @@ try {
                 throw 'Direct runner did not forward the argument tail'
             }
         } finally { Remove-Item -LiteralPath $prepared -Force }
+        # The monitored cache survives a successful run and is verified
+        # before reuse. Recover a corrupted cache without touching the title.
+        $cached = $fixture + '.boxpcxs-host.tmp'
+        try {
+            $fixtureOutput = @(& ./boxpcxs-host.exe run-prepared-exe --reuse $fixture @fixtureArguments)
+            if ($LASTEXITCODE -ne 37 -or 'PASS title TLS process detach' -notin $fixtureOutput) {
+                throw 'Cached runner preparation or direct execution failed'
+            }
+            $stamp = [datetime]::new(2024, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            [IO.File]::SetLastWriteTimeUtc($cached, $stamp)
+            $fixtureOutput = @(& ./boxpcxs-host.exe run-prepared-exe --reuse $fixture @fixtureArguments)
+            if ($LASTEXITCODE -ne 37 -or [IO.File]::GetLastWriteTimeUtc($cached) -ne $stamp) {
+                throw 'Unchanged prepared cache was rewritten'
+            }
+            [IO.File]::WriteAllBytes($cached, [byte[]]@(0, 1, 2))
+            $fixtureOutput = @(& ./boxpcxs-host.exe run-prepared-exe --reuse $fixture @fixtureArguments)
+            if ($LASTEXITCODE -ne 37 -or (Get-FileHash -LiteralPath $cached -Algorithm SHA256).Hash -ne $preparedHash) {
+                throw 'Invalid prepared cache was not recovered'
+            }
+        } finally { [IO.File]::Delete($cached) }
         if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash -ne $originalHash) {
             throw 'Direct runner modified the source executable'
         }

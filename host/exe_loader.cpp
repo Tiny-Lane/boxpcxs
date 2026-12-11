@@ -128,20 +128,11 @@ int InspectImage(const std::filesystem::path& path)
     return 0;
 }
 
-int PrepareExecutableFile(const std::filesystem::path& source, const std::filesystem::path& destination)
+namespace {
+
+int WritePreparedFile(std::span<const uint8_t> bytes, const PreparedPlan& plan,
+                      const std::filesystem::path& destination)
 {
-    // A caller-owned derivative must be a new file beside the source, so
-    // regular import resolution is identical. Never overwrite an input.
-    if (std::filesystem::absolute(source).parent_path() !=
-        std::filesystem::absolute(destination).parent_path())
-        return ReportFailure(L"Prepared image directory", E_INVALIDARG);
-    MappedPeFile mapped;
-    PeImage image{};
-    PreparedPlan plan{};
-    HRESULT hr = mapped.Open(source);
-    if (SUCCEEDED(hr)) hr = PlanPreparedExecutable(mapped.Bytes(), image, plan);
-    if (FAILED(hr)) return ReportFailure(L"Prepare native EXE", hr);
-    const auto bytes = mapped.Bytes();
     PreparedFile rollback{};
     {
         Handle file{CreateFileW(destination.c_str(), GENERIC_WRITE, 0, nullptr,
@@ -186,26 +177,45 @@ int PrepareExecutableFile(const std::filesystem::path& source, const std::filesy
     return 0;
 }
 
-int LaunchExecutable(const std::filesystem::path& path, TitleArguments arguments)
+std::filesystem::path UniquePreparedPath(const std::filesystem::path& source)
 {
-    const auto source = std::filesystem::absolute(path);
     // Generate a unique bpx-*.tmp filename beside the source without the MAX_PATH
     // limit or create+delete+recreate round-trip of GetTempFileNameW.
     LARGE_INTEGER qpc{};
     QueryPerformanceCounter(&qpc);
     const DWORD pid = GetCurrentProcessId();
-    std::filesystem::path temporary;
     for (unsigned attempt = 0; attempt < 16u; ++attempt) {
         wchar_t name[64]{};
         std::swprintf(name, std::size(name), L"bpx-%lx-%llx-%u.tmp",
                       static_cast<unsigned long>(pid),
                       static_cast<unsigned long long>(qpc.QuadPart), attempt);
         const auto candidate = source.parent_path() / name;
-        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            temporary = candidate;
-            break;
-        }
+        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) return candidate;
     }
+    return {};
+}
+
+} // namespace
+
+int PrepareExecutableFile(const std::filesystem::path& source, const std::filesystem::path& destination)
+{
+    // Keep ordinary import resolution in the original image's directory.
+    if (std::filesystem::absolute(source).parent_path() !=
+        std::filesystem::absolute(destination).parent_path())
+        return ReportFailure(L"Prepared image directory", E_INVALIDARG);
+    MappedPeFile mapped;
+    PeImage image{};
+    PreparedPlan plan{};
+    HRESULT hr = mapped.Open(source);
+    if (SUCCEEDED(hr)) hr = PlanPreparedExecutable(mapped.Bytes(), image, plan);
+    if (FAILED(hr)) return ReportFailure(L"Prepare native EXE", hr);
+    return WritePreparedFile(mapped.Bytes(), plan, destination);
+}
+
+int LaunchExecutable(const std::filesystem::path& path, TitleArguments arguments)
+{
+    const auto source = std::filesystem::absolute(path);
+    const auto temporary = UniquePreparedPath(source);
     if (temporary.empty())
         return ReportFailure(L"Create prepared image name", HRESULT_FROM_WIN32(ERROR_FILE_EXISTS));
     if (const int status = PrepareExecutableFile(source, temporary)) return status;
@@ -240,23 +250,46 @@ int LaunchExecutable(const std::filesystem::path& path, TitleArguments arguments
 }
 
 int RunPreparedExecutable(TitleMapping& mapping, const std::filesystem::path& original,
-                          const std::filesystem::path& prepared, TitleArguments arguments)
+                          const std::filesystem::path& preparedPath, TitleArguments arguments, bool reuse)
 {
-    // Validate that the derivative is exactly the checked loader preparation
-    // of the original image via read-only memory mappings (zero 2x image heap copy).
+    // The managed cache path is adjacent to the staged title, so native imports
+    // see the same directory. Keep both read locks through LoadLibraryExW.
+    const auto prepared = reuse ? std::filesystem::path(original.native() + L".boxpcxs-host.tmp") : preparedPath;
     PeImage image{};
-    HRESULT hr = S_OK;
-    {
-        MappedPeFile origFile, prepFile;
-        hr = origFile.Open(original);
-        if (SUCCEEDED(hr)) hr = prepFile.Open(prepared);
+    MappedPeFile origFile, prepFile;
+    HRESULT hr = origFile.Open(original);
+    if (FAILED(hr)) return ReportFailure(L"Open original image", hr);
+    const DWORD attributes = GetFileAttributesW(prepared.c_str());
+    if (reuse && attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return ReportFailure(L"Prepared image cache requires a regular file", E_INVALIDARG);
+    hr = prepFile.Open(prepared);
+    if (SUCCEEDED(hr)) hr = ValidatePreparedExecutable(origFile.Bytes(), prepFile.Bytes(), image);
+    if (FAILED(hr)) {
+        if (!reuse) return ReportFailure(L"Validate prepared image", hr);
+        prepFile.Close();
+        PreparedPlan plan{};
+        hr = PlanPreparedExecutable(origFile.Bytes(), image, plan);
+        if (FAILED(hr)) return ReportFailure(L"Prepare native EXE", hr);
+        const auto temporary = UniquePreparedPath(original);
+        if (temporary.empty())
+            return ReportFailure(L"Create prepared image name", HRESULT_FROM_WIN32(ERROR_FILE_EXISTS));
+        if (const int status = WritePreparedFile(origFile.Bytes(), plan, temporary)) return status;
+        PreparedFile rollback{temporary};
+        if (!MoveFileExW(temporary.c_str(), prepared.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return ReportFailure(L"Publish prepared image cache", Win32Failure());
+        rollback.path.clear();
+        hr = prepFile.Open(prepared);
+        // Publication changes the path's file object. Verify the opened object
+        // and keep it locked until the loader has consumed that same path.
         if (SUCCEEDED(hr)) hr = ValidatePreparedExecutable(origFile.Bytes(), prepFile.Bytes(), image);
-        if (FAILED(hr))
-            return ReportFailure(L"Validate prepared image", hr);
+        if (FAILED(hr)) return ReportFailure(L"Validate published image cache", hr);
     }
     std::puts("HOST_TITLE_LOAD_BEGIN"); std::fflush(stdout);
     const auto loaded = mapping.Load(prepared, original);
     if (!loaded) return ReportFailure(L"Load prepared image", Win32Failure());
+    prepFile.Close();
+    origFile.Close();
     const auto range = pc_compat::runtime_context::TitleImageRange();
     const auto address = reinterpret_cast<uintptr_t>(loaded) + image.entryRva;
     MEMORY_BASIC_INFORMATION page{};
