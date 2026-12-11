@@ -783,12 +783,9 @@ public:
         if (!owner_) {
             return;
         }
-        PrepareWorkAndMarkDirty(owner_, kDirtyDrawOrIndirect | kDirtyTransfers);
-        if (owner_->desktop && !owner_->closed) {
-            // Flush queued barriers without blanket-restoring unrelated tracked textures;
-            // active external pass resources transition strictly via C03 BeginExternalPassResources.
-            FlushPendingBarriersIfAny(owner_);
-        }
+        // One entry point handles queued barriers and the compute reset/decay
+        // boundary for both external dispatch and native HWRT operations.
+        PrepareWorkAndMarkDirty(owner_, kDirtyCompute | kDirtyDrawOrIndirect | kDirtyTransfers);
     }
 
     void STDMETHODCALLTYPE OnAfterExternalNativeCompute() noexcept override

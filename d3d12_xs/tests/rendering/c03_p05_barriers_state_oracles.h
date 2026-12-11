@@ -26,6 +26,7 @@
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../scarlett_resource_proxy.h"
 #include "../../test_common_runner.h"
+#include "../../../common/scarlett_native_unwrap.h"
 
 #include <algorithm>
 #include <array>
@@ -1632,10 +1633,23 @@ inline pc_compat::test_runner::CaseResult RunC03ExternalPassStateClobberRestoreG
             statefulInput.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
         ScarlettCommandList::ResourceBarrierX(list.get(), 1u, &toDst);
-        FlushPendingBarriersIfAny(list.get());
-        const D3D12_TEXTURE_COPY_LOCATION dLoc = detail::MakeSubresourceCopyLoc(statefulInput.Get(), 0u);
-        const D3D12_TEXTURE_COPY_LOCATION sLoc = detail::MakeFootprintCopyLoc(uploadBuf.Get(), fpUpload);
-        list->desktop->CopyTextureRegion(&dLoc, 0u, 0u, 0u, &sLoc, nullptr);
+        {
+            ComPtr<pc_compat::IScarlettExternalPassNotifier> notifier;
+            if (FAILED(ScarlettCommandList::QueryInterface(list.get(), pc_compat::kScarlettExternalPassNotifierIid,
+                    reinterpret_cast<void**>(notifier.GetAddressOf()))) || !notifier) {
+                return CaseResult::Fail("external pass notifier unavailable");
+            }
+            pc_compat::ScopedExternalNativeComputePass pass(notifier.Get());
+            const auto* side = FindSideState(list.get());
+            if (!side || side->pendingBarrierCount != 0u ||
+                (side->dirtyFlags & (kDirtyCompute | kDirtyNativeSegmentWork)) !=
+                    (kDirtyCompute | kDirtyNativeSegmentWork)) {
+                return CaseResult::Fail("external pass entry failed to flush barriers or mark compute work");
+            }
+            const auto dst = detail::MakeSubresourceCopyLoc(statefulInput.Get(), 0u);
+            const auto src = detail::MakeFootprintCopyLoc(uploadBuf.Get(), fpUpload);
+            list->desktop->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        }
 
         D3D12_RESOURCE_BARRIER toPsSrv{};
         toPsSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
