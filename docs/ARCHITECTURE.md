@@ -33,7 +33,7 @@ The loader fixtures exercise unsupported PE rejection, image and source preserva
 
 ## GDK local runtime services
 
-Mapped launches set `PC_COMPAT_PACKAGE_ID` and `PC_COMPAT_PACKAGE_ROOT`. The local package API exposes the configured base package and its mount path. Base-game content is reported ready, and package installation is unsupported.
+Mapped launches set `PC_COMPAT_PACKAGE_ID` and `PC_COMPAT_PACKAGE_ROOT`. The configured ID is read when used and accepts 1–32 ASCII letters, digits, underscores or hyphens, excluding reserved DOS device names. XPackage, XStore and the default GameSave and PLS paths share this validation. The local package API exposes the configured base package and its mount path. Base-game content is reported ready, and package installation is unsupported.
 
 Save and PLS data live under `%LOCALAPPDATA%\BoxPCXS\<package-id>\gamesave` and `pls`. `PC_COMPAT_GAMESAVE_DIR` and `PC_COMPAT_PLS_DIR` select separate roots for tests or explicit overrides. A mapped title can import its old work directory on first use through `PC_COMPAT_LEGACY_STORAGE_ROOT`. Migration copies the previous tree to a private staging directory on the destination volume and publishes it only when the persistent root is absent. The old directory is retained. [Storage resolver](../xgameruntime/xgr_title_storage.h)
 

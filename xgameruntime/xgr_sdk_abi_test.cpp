@@ -109,6 +109,15 @@ bool CheckStorageAndNetworking(HMODULE mod)
         reinterpret_cast<const char8_t*>(buf.data()), size - 1)) == overridePath);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PLS_DIR", nullptr));
     CHECK(space(obj, &info.value) == S_OK && info.value.usedBytes == 11);
+    // Moves and deletes through the exported host path must update the live usage.
+    const auto fixture = storage / L"fixture.bin";
+    const auto moved = transient / L"fixture.bin";
+    std::filesystem::rename(fixture, moved);
+    CHECK(space(obj, &info.value) == S_OK && info.value.usedBytes == 3);
+    std::filesystem::rename(moved, fixture);
+    CHECK(space(obj, &info.value) == S_OK && info.value.usedBytes == 11);
+    CHECK(std::filesystem::remove(fixture));
+    CHECK(space(obj, &info.value) == S_OK && info.value.usedBytes == 3);
     CHECK(space(obj, nullptr) == E_POINTER);
     CHECK(Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj) == 0);
 
@@ -225,9 +234,27 @@ bool CheckPackage(HMODULE mod)
     CHECK(!packaged(obj));
     const auto root = std::filesystem::current_path();
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ROOT", root.c_str()));
+    char id[XPACKAGE_IDENTIFIER_MAX_LENGTH]{};
+
+    // Exercise the SDK capacity including NUL and re-read each edit on the same object.
+    const std::wstring maxId(sizeof(id) - 1, L'A');
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", maxId.c_str()));
+    CHECK(packaged(obj));
+    std::fill_n(id, sizeof(id), '*');
+    CHECK(packageId(obj, sizeof(id) - 1, id) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    CHECK(id[0] == '*');
+    CHECK(packageId(obj, sizeof(id), id) == S_OK);
+    CHECK(id[sizeof(id) - 1] == '\0' && std::string_view(id) == std::string(maxId.size(), 'A'));
+    const std::wstring oversizedId(sizeof(id), L'A');
+    const wchar_t* invalidIds[]{oversizedId.c_str(), L"invalid.id", L"cOm1", L"", nullptr};
+    for (const auto* invalidId : invalidIds) {
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", invalidId));
+        CHECK(!packaged(obj));
+        CHECK(packageId(obj, sizeof(id), id) == HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE));
+        CHECK(id[0] == 'A');
+    }
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", L"SDK_TEST"));
     CHECK(packaged(obj));
-    char id[XPACKAGE_IDENTIFIER_MAX_LENGTH]{};
     CHECK(packageId(obj, 3, id) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
     CHECK(packageId(obj, sizeof(id), id) == S_OK && std::string_view(id) == "SDK_TEST");
     XPackageChunkSelector selector{};
@@ -235,7 +262,7 @@ bool CheckPackage(HMODULE mod)
     XPackageChunkAvailability availability{};
     CHECK(find(obj, "missing", 1, &selector, &availability) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
     CHECK(availability == XPackageChunkAvailability::Unavailable);
-    CHECK(find(obj, id, 1, &selector, &availability) == S_OK);
+    CHECK(find(obj, "sdk_test", 1, &selector, &availability) == S_OK);
     CHECK(availability == XPackageChunkAvailability::Ready);
     const auto checkMountPath = [&](const std::filesystem::path& expectedRoot) {
         XAsyncBlock async{};

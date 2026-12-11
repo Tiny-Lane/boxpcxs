@@ -10,11 +10,10 @@ namespace {
 
 // Only the locally mapped base package exists. Installation and marketplace
 // operations retain their unsupported return values.
-HRESULT ReadPackage(std::wstring& id, const char* requested = nullptr,
+HRESULT ReadPackage(std::wstring_view id, const char* requested = nullptr,
                     std::u8string* root = nullptr) noexcept
 {
     try {
-        id = ReadLocalPackageId();
         std::wstring path;
         if (id.empty() || !pc_compat::detail::ReadEnvWide(L"PC_COMPAT_PACKAGE_ROOT", path))
             return HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE);
@@ -56,27 +55,26 @@ HRESULT ReadPackage(std::wstring& id, const char* requested = nullptr,
 HRESULT MatchLocalPackage(const char* requested, std::u8string* root = nullptr) noexcept
 {
     if (!requested) return E_INVALIDARG;
-    std::wstring id;
-    return ReadPackage(id, requested, root);
+    LocalPackageIdBuffer idBuffer;
+    return ReadPackage(ReadLocalPackageId(idBuffer), requested, root);
 }
 
 HRESULT WINAPI PackageGetIdentifier(StubObject*, std::size_t size, char* buffer) noexcept
 {
     if (!buffer) return E_POINTER;
-    std::wstring id;
+    LocalPackageIdBuffer idBuffer;
+    const auto id = ReadLocalPackageId(idBuffer);
     const HRESULT hr = ReadPackage(id);
     if (FAILED(hr)) return hr;
     if (size <= id.size()) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-    for (std::size_t index = 0; index < id.size(); ++index)
-        buffer[index] = static_cast<char>(id[index]);
-    buffer[id.size()] = '\0';
+    CopyLocalPackageId(id, buffer);
     return S_OK;
 }
 
 bool WINAPI PackageIsPackaged(StubObject*) noexcept
 {
-    std::wstring id;
-    return SUCCEEDED(ReadPackage(id));
+    LocalPackageIdBuffer idBuffer;
+    return SUCCEEDED(ReadPackage(ReadLocalPackageId(idBuffer)));
 }
 
 HRESULT WINAPI PackageFindChunkAvailability(StubObject*, const char* id, std::uint32_t count,

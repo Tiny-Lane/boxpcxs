@@ -6,9 +6,12 @@
 
 namespace xgr {
 
+inline constexpr std::size_t kMaxLocalPackageIdLength = 32;
+using LocalPackageIdBuffer = wchar_t[kMaxLocalPackageIdLength + 1];
+
 inline bool IsLocalPackageId(std::wstring_view id) noexcept
 {
-    if (id.empty() || id.size() >= 33) return false;
+    if (id.empty() || id.size() > kMaxLocalPackageIdLength) return false;
     for (const wchar_t ch : id) {
         if (!((ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') ||
               (ch >= L'0' && ch <= L'9') || ch == L'_' || ch == L'-')) {
@@ -25,13 +28,20 @@ inline bool IsLocalPackageId(std::wstring_view id) noexcept
              id[3] >= L'0' && id[3] <= L'9');
 }
 
-inline std::wstring ReadLocalPackageId()
+inline std::wstring_view ReadLocalPackageId(LocalPackageIdBuffer& buffer) noexcept
 {
-    std::wstring id;
-    if (pc_compat::detail::ReadEnvWide(L"PC_COMPAT_PACKAGE_ID", id) && IsLocalPackageId(id)) {
-        return id;
-    }
-    return {};
+    const DWORD length = GetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", buffer, _countof(buffer));
+    // On overflow Win32 returns the required size including NUL and leaves the buffer undefined.
+    if (!length || length >= _countof(buffer)) return {};
+    const std::wstring_view id(buffer, length);
+    return IsLocalPackageId(id) ? id : std::wstring_view{};
+}
+
+// Validated local package IDs are ASCII. The caller reserves room for the terminator.
+inline void CopyLocalPackageId(std::wstring_view id, char* output) noexcept
+{
+    for (const wchar_t ch : id) *output++ = static_cast<char>(ch);
+    *output = '\0';
 }
 
 inline HRESULT ResolveTitleStorage(const wchar_t* overrideName, const wchar_t* leaf,
@@ -47,14 +57,17 @@ inline HRESULT ResolveTitleStorage(const wchar_t* overrideName, const wchar_t* l
         if (!pc_compat::detail::ReadEnvWide(L"LOCALAPPDATA", local)) {
             return HRESULT_FROM_WIN32(ERROR_ENVVAR_NOT_FOUND);
         }
-        auto id = ReadLocalPackageId();
+        LocalPackageIdBuffer idBuffer;
+        auto id = ReadLocalPackageId(idBuffer);
         const bool packaged = !id.empty();
+        std::wstring fallbackId;
         if (!packaged) {
             // Keep direct launches isolated by executable name when there is no manifest ID.
             wchar_t title[32768];
             const DWORD len = pc_compat::runtime_context::TitlePath(title, _countof(title));
             if (!len || len >= _countof(title)) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
-            id = L"_" + std::filesystem::path(std::wstring_view(title, len)).stem().wstring();
+            fallbackId = L"_" + std::filesystem::path(std::wstring_view(title, len)).stem().wstring();
+            id = fallbackId;
         }
         path = std::filesystem::path(local) / L"BoxPCXS" / id / leaf;
         std::wstring legacyRoot;

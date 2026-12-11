@@ -1,11 +1,13 @@
 #include "xgr_internal.h"
 #include "xgr_title_storage.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <unordered_set>
 #include <XPersistentLocalStorage.h>
 #include <XNetworking.h>
@@ -314,21 +316,19 @@ std::uint64_t WINAPI StorePackageIdHelper(StubObject*, const char* inId, std::si
     if (!outBuf || bufSize == 0) {
         return static_cast<std::uint64_t>(E_INVALIDARG);
     }
-    char envPkg[128]{};
-    const char* src = "BOXPCXS_BASE_PKG";
-    if (inId && inId[0] != '\0') {
-        src = inId;
-    } else {
-        const DWORD envLen = GetEnvironmentVariableA("PC_COMPAT_PACKAGE_ID", envPkg, sizeof(envPkg));
-        if (envLen > 0u && envLen < sizeof(envPkg)) {
-            src = envPkg;
+    std::string_view id = inId ? inId : "";
+    if (id.empty()) {
+        // The configured identity follows the same validation as XPackage and title storage.
+        LocalPackageIdBuffer idBuffer;
+        const auto configured = ReadLocalPackageId(idBuffer);
+        if (!configured.empty()) {
+            CopyLocalPackageId(configured.substr(0, bufSize - 1), outBuf);
+            return S_OK;
         }
+        id = "BOXPCXS_BASE_PKG";
     }
-    std::size_t n = std::strlen(src);
-    if (n >= bufSize) {
-        n = bufSize - 1;
-    }
-    std::memcpy(outBuf, src, n);
+    const auto n = (std::min)(id.size(), bufSize - 1);
+    std::memcpy(outBuf, id.data(), n);
     outBuf[n] = '\0';
     return S_OK;
 }

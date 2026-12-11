@@ -426,16 +426,29 @@ int wmain(int argc, wchar_t** argv)
         CHECK(gl.isActive && std::string(gl.skuStoreId) == "0001");
 
         char pkgBuf[64]{};
-        SetEnvironmentVariableA("PC_COMPAT_PACKAGE_ID", nullptr);
-        CHECK(Slot<HRESULT(WINAPI*)(void*, const char*, std::size_t, char*)>(
-                  store, 0x208)(store, "", sizeof(pkgBuf), pkgBuf) == S_OK);
+        const auto packageId = Slot<HRESULT(WINAPI*)(void*, const char*, std::size_t, char*)>(store, 0x208);
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", nullptr));
+        CHECK(packageId(store, "", sizeof(pkgBuf), pkgBuf) == S_OK);
         CHECK(std::string(pkgBuf) == "BOXPCXS_BASE_PKG");
 
-        SetEnvironmentVariableA("PC_COMPAT_PACKAGE_ID", "CUSTOM_TITLE_PKG");
-        CHECK(Slot<HRESULT(WINAPI*)(void*, const char*, std::size_t, char*)>(
-                  store, 0x208)(store, "", sizeof(pkgBuf), pkgBuf) == S_OK);
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", L"CUSTOM_TITLE_PKG"));
+        CHECK(packageId(store, "", sizeof(pkgBuf), pkgBuf) == S_OK);
         CHECK(std::string(pkgBuf) == "CUSTOM_TITLE_PKG");
-        SetEnvironmentVariableA("PC_COMPAT_PACKAGE_ID", nullptr);
+
+        // The configured environment uses the local ID contract. Explicit callers can
+        // still pass a store ID and rely on the helper's existing truncation behavior.
+        const std::wstring oversizedId(33, L'A');
+        for (const auto* invalidId : {L"cOm1", L"invalid.id", oversizedId.c_str()}) {
+            CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", invalidId));
+            CHECK(packageId(store, nullptr, sizeof(pkgBuf), pkgBuf) == S_OK);
+            CHECK(std::string(pkgBuf) == "BOXPCXS_BASE_PKG");
+        }
+        CHECK(packageId(store, "EXPLICIT.ID", 5, pkgBuf) == S_OK);
+        CHECK(std::string(pkgBuf) == "EXPL");
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", L"SECOND_TITLE_PKG"));
+        CHECK(packageId(store, nullptr, 7, pkgBuf) == S_OK);
+        CHECK(std::string(pkgBuf) == "SECOND");
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_PACKAGE_ID", nullptr));
 
         std::uint64_t tok = 0;
         CHECK(Slot<HRESULT(WINAPI*)(void*, void*, void*, void*, void*, std::uint64_t*)>(
