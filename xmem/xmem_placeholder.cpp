@@ -6,45 +6,81 @@
 namespace pc_compat::xmem {
 
 ActiveMappingTable::const_iterator FindMappingContainingLocked(
-    const XMemState& state, uintptr_t addr) noexcept {
-    auto it = state.activeMappings.upper_bound(addr);
-    if (it == state.activeMappings.begin()) {
-        return state.activeMappings.end();
+    const XMemState& state, uintptr_t addr, uintptr_t* unmappedEnd) noexcept {
+    const auto next = state.activeMappings.upper_bound(addr);
+    if (next != state.activeMappings.begin()) {
+        const auto prior = std::prev(next);
+        if (addr - prior->first < prior->second.viewSize) return prior;
     }
-    --it;
-    if (addr >= it->first && addr < it->first + it->second.viewSize) {
-        return it;
+    if (unmappedEnd) {
+        *unmappedEnd = next != state.activeMappings.end()
+            ? next->first : (std::numeric_limits<uintptr_t>::max)();
     }
     return state.activeMappings.end();
 }
 
-ActiveMappingTable::const_iterator FindPoolMappingContainingLocked(
+const PlaceholderRegion* FindPlaceholderRegionContainingLocked(
     const XMemState& state, uintptr_t addr) noexcept {
     auto it = state.placeholderRegions.upper_bound(addr);
-    if (it != state.placeholderRegions.begin()) {
-        const auto& pool = std::prev(it)->second;
-        const size_t page = (addr - pool.baseAddr) / kPage64KiB;
-        if (page < pool.mappedPageViews.size()) {
-            const auto view = pool.mappedPageViews[page];
+    if (it == state.placeholderRegions.begin()) return nullptr;
+    const auto& pool = std::prev(it)->second;
+    return addr - pool.baseAddr < pool.totalSize ? &pool : nullptr;
+}
+
+ActiveMappingTable::const_iterator FindPoolMappingContainingLocked(
+    const XMemState& state, uintptr_t addr, const PlaceholderRegion* pool,
+    uintptr_t& unmappedEnd) noexcept {
+    if (pool) {
+        const size_t page = (addr - pool->baseAddr) / kPage64KiB;
+        if (page < pool->mappedPageSlots.size()) {
+            const auto view = pool->mappedPageSlots[page].view;
             if (view != state.activeMappings.end()) return view;
+
+            const uintptr_t pageBase = pool->baseAddr + page * kPage64KiB;
+            const uintptr_t pageEnd = pageBase + kPage64KiB;
+            // Managed sub-page views and external OS views can populate an
+            // otherwise empty slot. Reuse the existing external VA envelope.
+            if (pool->unindexedViewCount == 0u &&
+                (pageBase >= state.externalActiveMaxEnd.load(std::memory_order_relaxed) ||
+                 pageEnd <= state.externalActiveMinBase.load(std::memory_order_relaxed))) {
+                unmappedEnd = pageEnd;
+                return state.activeMappings.end();
+            }
         }
     }
-    return FindMappingContainingLocked(state, addr);
+    return FindMappingContainingLocked(state, addr, &unmappedEnd);
+}
+
+ActiveMappingTable::const_iterator FindPoolMappingContainingLocked(
+    const XMemState& state, uintptr_t addr) noexcept {
+    uintptr_t ignored = 0u;
+    return FindPoolMappingContainingLocked(
+        state, addr, FindPlaceholderRegionContainingLocked(state, addr), ignored);
 }
 
 namespace {
 
-void SetPoolPageViewsLocked(XMemState& state, uintptr_t ownerRegionBase,
+void UpdatePoolPageSlotsLocked(XMemState& state, uintptr_t ownerRegionBase,
                             uintptr_t viewAddr, SIZE_T viewSize,
                             ActiveMappingTable::const_iterator view) noexcept {
-    if ((viewSize | viewAddr) % kPage64KiB != 0u) return;
     auto region = state.placeholderRegions.find(ownerRegionBase);
     if (region == state.placeholderRegions.end()) return;
-    auto& pages = region->second.mappedPageViews;
+    auto& pool = region->second;
+    auto& pages = pool.mappedPageSlots;
+    if (pages.empty()) return;
+    const bool remove = view == state.activeMappings.end();
+    if ((viewSize | viewAddr) % kPage64KiB != 0u) {
+        if (!remove) {
+            ++pool.unindexedViewCount;
+        } else if (pool.unindexedViewCount != 0u) {
+            --pool.unindexedViewCount;
+        }
+        return;
+    }
     const size_t first = (viewAddr - ownerRegionBase) / kPage64KiB;
     const size_t count = viewSize / kPage64KiB;
     if (first > pages.size() || count > pages.size() - first) return;
-    std::fill_n(pages.begin() + first, count, view);
+    std::fill_n(pages.begin() + first, count, PoolPageSlot{view});
 }
 
 enum class SectionViewTier : uint8_t {
@@ -271,10 +307,10 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
 
     ActiveMappingRecord& mapping = mappingIt->second;
     if (oldFastPoolSlot >= 0) {
-        SetPoolPageViewsLocked(state, oldOwnerRegionBase, key, oldViewSize, state.activeMappings.end());
+        UpdatePoolPageSlotsLocked(state, oldOwnerRegionBase, key, oldViewSize, state.activeMappings.end());
     }
     if (mapping.fastPoolSlot >= 0) {
-        SetPoolPageViewsLocked(state, mapping.ownerRegionBase, key, newViewSize, mappingIt);
+        UpdatePoolPageSlotsLocked(state, mapping.ownerRegionBase, key, newViewSize, mappingIt);
     }
     bool aliasTopologyMutated = newIsExternal || oldWasExternal;
     if (!aliasTopologyMutated && newSection) {
@@ -315,8 +351,8 @@ void EraseActiveMappingLocked(
             state, mapping.section.get(), mapping.sectionOffset, mapping.viewAddr, mapping.viewSize);
     }
     if (fastPoolSlot >= 0) {
-        SetPoolPageViewsLocked(state, ownerRegionBase, mapping.viewAddr, mapping.viewSize,
-                               state.activeMappings.end());
+        UpdatePoolPageSlotsLocked(state, ownerRegionBase, mapping.viewAddr, mapping.viewSize,
+                                  state.activeMappings.end());
     }
     state.activeMappings.erase(it);
     if (ownerRegionBase != 0u) {
@@ -349,13 +385,16 @@ PlaceholderRegion* FindEnclosingPlaceholderRegionLocked(
             MEMORY_BASIC_INFORMATION mbi{};
             if (VirtualQuery(reinterpret_cast<LPCVOID>(region.baseAddr), &mbi, sizeof(mbi)) == 0 ||
                 mbi.State == MEM_FREE) {
-                if (region.fastPoolRegistered) {
+                const bool wasFast = region.fastPoolRegistered;
+                if (wasFast) {
                     UnregisterFastPlaceholderPoolLocked(region.baseAddr);
                 } else {
                     NoteNonFastPlaceholderPoolRemovedLocked();
                 }
                 state.placeholderRegions.erase(it);
-                UpdateVirtualBoundsLocked(state);
+                if (!wasFast) {
+                    UpdateNonFastPlaceholderBoundsLocked(state);
+                }
                 return nullptr;
             }
         }

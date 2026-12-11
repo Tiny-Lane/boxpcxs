@@ -260,6 +260,7 @@ PVOID WINAPI XMemAllocDefault(SIZE_T dwSize, ULONGLONG dwAllocAttributes) {
         // committedBytes stays 0 because accounting lives in physicalCurrentBytes/conventionalCurrentBytes.
         const uintptr_t baseKey = reinterpret_cast<uintptr_t>(ptr);
         SrwUniqueLock mapGuard(state.mappingLock);
+        SrwUniqueLock virtualGuard(state.virtualRegionLock);
         EraseOverlappingRegionsLocked(state, baseKey, trackedBytes);
         state.virtualRegions[baseKey] = VirtualRegionRecord{
             baseKey,
@@ -341,7 +342,7 @@ VOID WINAPI XMemFreeDefault(PVOID pAddress, ULONGLONG dwAllocAttributes) {
 
     if (record.backend == AllocBackend::VirtualAllocPage) {
         {
-            SrwUniqueLock mapGuard(state.mappingLock);
+            SrwUniqueLock virtualGuard(state.virtualRegionLock);
             const uintptr_t baseKey = reinterpret_cast<uintptr_t>(record.rawBase);
             const auto vrIt = state.virtualRegions.find(baseKey);
             if (vrIt != state.virtualRegions.end() && vrIt->second.fromXMemAlloc) {
@@ -383,6 +384,7 @@ BOOL WINAPI XMemTransferMemory(
     }
     SrwUniqueLock guard(state.mappingLock);
     DrainAllDeferredUnmapsLocked(state);
+    SrwUniqueLock virtualGuard(state.virtualRegionLock);
     ReconcileVirtualRegionsLocked(state);
 
     const UINT64 gameUsed =
@@ -479,6 +481,7 @@ BOOL WINAPI XMemGetWorkingSetStatistics(
         }
         SrwUniqueLock guard(state.mappingLock);
         DrainAllDeferredUnmapsLocked(state);
+        SrwUniqueLock virtualGuard(state.virtualRegionLock);
         ReconcileVirtualRegionsLocked(state);
 
         const UINT64 convCur = state.conventionalCurrentBytes.load(std::memory_order_relaxed);

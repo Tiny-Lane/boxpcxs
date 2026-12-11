@@ -192,8 +192,11 @@ struct FastUmaMruCache {
     const std::atomic<uint64_t>* peerBits = nullptr;
 };
 
+constexpr size_t kFastUmaMruEntries = 4u;
 thread_local uint32_t t_lastFastPoolIdx = 0u;
-thread_local FastUmaMruCache t_fastUmaMru{};
+thread_local FastUmaMruCache t_fastUmaMru[kFastUmaMruEntries]{};
+thread_local size_t t_lastFastUmaMru = 0u;
+thread_local size_t t_nextFastUmaMru = 0u;
 
 void RecomputeFastPoolBoundsLocked() noexcept {
     uint32_t count = 0u;
@@ -999,7 +1002,8 @@ int8_t RegisterFastPlaceholderPoolLocked(
                 mbi.State == MEM_FREE) {
                 RetireFastPoolSlotLocked(i);
                 state.placeholderRegions.erase(sBase);
-                UpdateVirtualBoundsLocked(state);
+                // This removal only retires a fast-pool slot. Virtual records
+                // and the non-fast pool envelope are unchanged.
                 if (freeIdx == kMaxFastPlaceholderPools) {
                     freeIdx = i;
                 }
@@ -1295,19 +1299,19 @@ UINT64 QueryLogicalPoolPeerGenerationLockFree(UINT64 address) noexcept {
 void UpdateVirtualBoundsLocked(XMemState& state) noexcept {
     uintptr_t minBase = (std::numeric_limits<uintptr_t>::max)();
     uintptr_t maxEnd = 0u;
-    bool nonEmpty = false;
     if (!state.virtualRegions.empty()) {
-        nonEmpty = true;
         minBase = state.virtualRegions.begin()->first;
         const auto& last = *state.virtualRegions.rbegin();
         maxEnd = last.first + last.second.regionSize;
     }
-    if (!state.placeholderRegions.empty()) {
-        nonEmpty = true;
-        minBase = (std::min)(minBase, state.placeholderRegions.begin()->first);
-        const auto& last = *state.placeholderRegions.rbegin();
-        maxEnd = (std::max)(maxEnd, last.first + last.second.totalSize);
-    }
+    const uint64_t seq = state.virtualBoundsSeq.load(std::memory_order_relaxed);
+    state.virtualBoundsSeq.store(seq + 1ull, std::memory_order_release);
+    state.virtualBoundsMin.store(minBase, std::memory_order_relaxed);
+    state.virtualBoundsMax.store(maxEnd, std::memory_order_relaxed);
+    state.virtualBoundsSeq.store(seq + 2ull, std::memory_order_release);
+}
+
+void UpdateNonFastPlaceholderBoundsLocked(XMemState& state) noexcept {
     // Non-fast pools are rare (fast table overflow or no placeholder support).
     uintptr_t slowMin = (std::numeric_limits<uintptr_t>::max)();
     uintptr_t slowMax = 0u;
@@ -1322,22 +1326,19 @@ void UpdateVirtualBoundsLocked(XMemState& state) noexcept {
         slowMinSize = (std::min)(slowMinSize, region.totalSize);
         slowMaxSize = (std::max)(slowMaxSize, region.totalSize);
     }
-    const uint64_t seq = state.virtualBoundsSeq.load(std::memory_order_relaxed);
-    state.virtualBoundsSeq.store(seq + 1ull, std::memory_order_release);
-    state.virtualBoundsNonEmpty.store(nonEmpty ? 1u : 0u, std::memory_order_relaxed);
-    state.virtualBoundsMin.store(minBase, std::memory_order_relaxed);
-    state.virtualBoundsMax.store(maxEnd, std::memory_order_relaxed);
+    const uint64_t seq = state.nonFastPlaceholderBoundsSeq.load(std::memory_order_relaxed);
+    state.nonFastPlaceholderBoundsSeq.store(seq + 1ull, std::memory_order_release);
     state.nonFastPlaceholderMin.store(slowMin, std::memory_order_relaxed);
     state.nonFastPlaceholderMax.store(slowMax, std::memory_order_relaxed);
     state.nonFastPlaceholderMinSize.store(slowMinSize, std::memory_order_relaxed);
     state.nonFastPlaceholderMaxSize.store(slowMaxSize, std::memory_order_relaxed);
-    state.virtualBoundsSeq.store(seq + 2ull, std::memory_order_release);
+    state.nonFastPlaceholderBoundsSeq.store(seq + 2ull, std::memory_order_release);
 }
 
 bool NeedsSlowUmaQueryLockFree(
     const XMemState& state, uintptr_t addr, SIZE_T bytes, DWORD fastResult, SIZE_T fastPoolSize) noexcept {
     for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
-        const uint64_t seq1 = state.virtualBoundsSeq.load(std::memory_order_acquire);
+        const uint64_t seq1 = state.nonFastPlaceholderBoundsSeq.load(std::memory_order_acquire);
         if ((seq1 & 1ull) != 0ull) {
             _mm_pause();
             continue;
@@ -1347,7 +1348,7 @@ bool NeedsSlowUmaQueryLockFree(
         const SIZE_T minSize = state.nonFastPlaceholderMinSize.load(std::memory_order_relaxed);
         const SIZE_T maxSize = state.nonFastPlaceholderMaxSize.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
-        if (state.virtualBoundsSeq.load(std::memory_order_acquire) != seq1) {
+        if (state.nonFastPlaceholderBoundsSeq.load(std::memory_order_acquire) != seq1) {
             continue;
         }
         if (hi <= lo) {
@@ -1370,15 +1371,11 @@ bool IsOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addr) noex
             _mm_pause();
             continue;
         }
-        const uint32_t nonEmpty = state.virtualBoundsNonEmpty.load(std::memory_order_relaxed);
         const uintptr_t minB = state.virtualBoundsMin.load(std::memory_order_relaxed);
         const uintptr_t maxE = state.virtualBoundsMax.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (state.virtualBoundsSeq.load(std::memory_order_acquire) != seq1) {
             continue;
-        }
-        if (nonEmpty == 0u) {
-            return true;
         }
         return addr < minB || addr >= maxE;
     }
@@ -1662,14 +1659,24 @@ DWORD QueryFastUmaRangeLockFree(
     }
     const uintptr_t va = static_cast<uintptr_t>(titleVa);
 
-    // Thread-local MRU fast path: 1 topology-generation check + 1 bitmap bit check.
+    // Check the most recent pool first, while retaining metadata for other
+    // pools so an A/B stream does not re-read both slot headers on each query.
     const uint64_t topoGen = g_fastPoolTopologyGen.load(std::memory_order_acquire);
-    const FastUmaMruCache& mru = t_fastUmaMru;
-    if ((topoGen & 1ull) == 0ull &&
-        mru.topoGen == topoGen &&
-        va >= mru.base &&
-        (va - mru.base) <= mru.size &&
-        bytes <= mru.size - (va - mru.base)) {
+    const FastUmaMruCache* cached = nullptr;
+    if ((topoGen & 1ull) == 0ull) {
+        for (size_t n = 0u; n < kFastUmaMruEntries; ++n) {
+            const size_t idx = (t_lastFastUmaMru + n) % kFastUmaMruEntries;
+            const auto& entry = t_fastUmaMru[idx];
+            if (entry.topoGen == topoGen && va >= entry.base &&
+                (va - entry.base) <= entry.size && bytes <= entry.size - (va - entry.base)) {
+                t_lastFastUmaMru = idx;
+                cached = &entry;
+                break;
+            }
+        }
+    }
+    if (cached) {
+        const auto& mru = *cached;
         const SIZE_T offset = static_cast<SIZE_T>(va - mru.base);
         const size_t firstPage = static_cast<size_t>(offset >> 16u);
         const size_t lastPage = static_cast<size_t>((offset + bytes - 1u) >> 16u);
@@ -1804,7 +1811,7 @@ DWORD QueryFastUmaRangeLockFree(
         }
 
         // Populate thread-local MRU cache if topology is stable.
-        if ((retryTopoGen & 1ull) == 0ull) {
+        if ((retryTopoGen & 1ull) == 0ull && (!cached || cached->topoGen != retryTopoGen)) {
             FastUmaMruCache nextMru{};
             nextMru.topoGen = retryTopoGen;
             nextMru.base = self.base;
@@ -1826,7 +1833,10 @@ DWORD QueryFastUmaRangeLockFree(
                 }
             }
             if (mruOk && g_fastPoolTopologyGen.load(std::memory_order_acquire) == retryTopoGen) {
-                t_fastUmaMru = nextMru;
+                const size_t insertAt = t_nextFastUmaMru;
+                t_fastUmaMru[insertAt] = nextMru;
+                t_lastFastUmaMru = insertAt;
+                t_nextFastUmaMru = (insertAt + 1u) % kFastUmaMruEntries;
             }
         }
 
@@ -2342,6 +2352,7 @@ void XMemState::Shutdown() {
     // Stop background deferred-unmap worker and drain remaining views BEFORE taking locks.
     deferredUnmap.Shutdown();
     SrwUniqueLock mapGuard(mappingLock);
+    SrwUniqueLock virtualGuard(virtualRegionLock);
     SrwUniqueLock physGuard(physicalLock);
     const auto& api = Api();
 
@@ -2368,6 +2379,7 @@ void XMemState::Shutdown() {
     physicalChunks.clear();
     physicalLivePageCount.store(0u, std::memory_order_relaxed);
     placeholderRegions.clear();
+    UpdateNonFastPlaceholderBoundsLocked(*this);
     virtualRegions.clear();
     UpdateVirtualBoundsLocked(*this);
     {

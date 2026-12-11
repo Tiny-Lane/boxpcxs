@@ -581,6 +581,19 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     CHECK(queryUma(reinterpret_cast<uintptr_t>(poolA), kPage64KiB, &umaCpuVa) != 0u &&
           umaCpuVa == reinterpret_cast<uintptr_t>(poolA),
           "XMemCompatQueryUmaRange mapped check failed");
+    const auto expectUma = [&](const void* address, const void* resolvedAddress) {
+        UINT64 cpu = 0ull;
+        return queryUma(reinterpret_cast<UINT64>(address), 4u, &cpu) == MEM_COMMIT &&
+            cpu == reinterpret_cast<UINT64>(resolvedAddress);
+    };
+    const auto checkAlternatingPools = [&](SIZE_T offset, const void* resolvedB) {
+        for (unsigned repeat = 0u; repeat < 4u; ++repeat) {
+            if (!expectUma(poolA + offset, poolA + offset) ||
+                !expectUma(poolB + offset, resolvedB)) return false;
+        }
+        return true;
+    };
+    CHECK(checkAlternatingPools(kOff, poolA + kOff), "Alternating pools lost a logical alias");
 
     UINT64 aliasIdentity = 0;
     CHECK(queryIdentity(reinterpret_cast<UINT64>(poolB) + kOff, resolved, 4, &aliasIdentity) == 1 &&
@@ -605,10 +618,13 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
             UINT64 stableGeneration = UINT64_MAX;
             BOOL stable = FALSE;
             bool rejectedPhysicalLayout = false;
+            bool unrelatedVirtualQuery = false;
         };
         GetMapGenFn getGen;
         decltype(&XMemCompatTryGetStableMappingGeneration) tryGetStableGen;
         decltype(&XMemCompatQueryPhysicalLayoutBatch) queryPhysicalLayout;
+        decltype(XMemExports::XMemVirtualQuery) queryVirtual;
+        void* unrelatedPool;
         Range ranges[8]{};
         size_t count = 0;
         static void Report(void* ctx, uint64_t begin, uint64_t end, bool map) noexcept {
@@ -626,9 +642,15 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
                 report.rejectedPhysicalLayout =
                     !self.queryPhysicalLayout(&query, 1u, nullptr, 0u, &slice, &required, &generation) &&
                     required == 0u && generation == 0ull && slice.firstSpan == 7u && slice.spanCount == 11u;
+                // The unrelated virtual metadata lookup does not need to
+                // acquire the mapping lock that owns this callback.
+                XMemBasicInformation mbi{};
+                report.unrelatedVirtualQuery =
+                    self.queryVirtual(GetCurrentProcess(), self.unrelatedPool, &mbi) &&
+                    mbi.State == MEM_COMMIT && mbi.XMemFlags == 0x21ull;
             }
         }
-    } changed{getGen, tryGetStableGen, queryPhysicalLayout};
+    } changed{getGen, tryGetStableGen, queryPhysicalLayout, api.XMemVirtualQuery, poolA};
     const UINT64 beforeMapGen = getGen();
     UINT64 stableGen = 0ull;
     CHECK(tryGetStableGen(&stableGen) && stableGen == beforeMapGen,
@@ -646,6 +668,9 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           !changed.ranges[0].stable && changed.ranges[0].stableGeneration == 0ull &&
           changed.ranges[0].rejectedPhysicalLayout,
           "A published map must not validate cache hits with the active batch's frozen generation");
+    CHECK(changed.ranges[0].unrelatedVirtualQuery,
+          "Virtual metadata lookup failed inside an unrelated mapping publication");
+    CHECK(checkAlternatingPools(kOff, poolB + kOff), "Alternating pools ignored a direct remap");
     CHECK(tryGetStableGen(&stableGen) && stableGen == getGen() && stableGen == beforeMapGen + 1ull,
           "The coalesced MAP batch must publish exactly one new generation");
 
@@ -674,6 +699,8 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
                        static_cast<UINT32>(kPages), 0u, &mapped, &unmapped, nullptr, nullptr) &&
           mapped == 0u && unmapped == 1u,
           "XMemCompatUpdateGpuPageMappings mid-view UNMAP failed");
+    CHECK(checkAlternatingPools(kPage64KiB, poolA + kPage64KiB),
+          "Alternating pools kept a direct mapping after unmap");
     {
         EnumHits hits{};
         const EnumCb cb = [](UINT64 va, UINT64 bytes, void* ctx) {

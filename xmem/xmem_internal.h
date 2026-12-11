@@ -610,6 +610,10 @@ struct ActiveMappingRecord {
 
 using ActiveMappingTable = std::map<uintptr_t, ActiveMappingRecord>;
 
+struct PoolPageSlot {
+    ActiveMappingTable::const_iterator view;
+};
+
 struct PlaceholderRegion {
     uintptr_t baseAddr = 0;
     SIZE_T totalSize = 0;
@@ -620,9 +624,10 @@ struct PlaceholderRegion {
     size_t mappedSegmentCount = 0;
     size_t pendingUnmapSegmentCount = 0;
     std::map<uintptr_t, PlaceholderSegment> segments;
-    // Non-owning index for aligned managed views. The ordered mapping table
-    // remains the owner and handles mixed-granularity or external mappings.
-    std::vector<ActiveMappingTable::const_iterator> mappedPageViews;
+    // The ordered record owns PFN, section and protection data. An empty
+    // slot is authoritative only when mixed-size and external views are excluded.
+    std::vector<PoolPageSlot> mappedPageSlots;
+    size_t unindexedViewCount = 0u;
 };
 
 // Reverse index entry: one mapped view of a section.
@@ -691,9 +696,10 @@ struct alignas(64) HeapAllocShard {
 
 struct XMemState {
     // Lock hierarchy (strictly acyclic):
-    //   mappingLock -> physicalLock -> heapShards[0..31] -> writeWatchLock
+    //   mappingLock -> virtualRegionLock -> physicalLock -> heapShards[0..31] -> writeWatchLock
     //   deferredUnmap.lock_ is a leaf lock below mappingLock (worker never takes mappingLock/physicalLock).
     mutable SrwLock mappingLock;
+    mutable SrwLock virtualRegionLock;
     mutable SrwLock physicalLock;
     mutable SrwLock writeWatchLock;
 
@@ -710,15 +716,13 @@ struct XMemState {
     std::map<uintptr_t, WriteWatchRegion> writeWatchRegions;
     std::unordered_map<ULONG_PTR, uintptr_t> poolAPfnToVa;
 
-    // Lock-free seqlock envelope covering all virtualRegions and placeholderRegions
-    // so XMemVirtualQuery on untracked addresses skips mappingLock completely.
+    // Under virtualRegionLock. Untracked XMemVirtualQuery calls skip the lock.
     std::atomic<uint64_t> virtualBoundsSeq{0};
-    std::atomic<uint32_t> virtualBoundsNonEmpty{0};
     std::atomic<uintptr_t> virtualBoundsMin{(std::numeric_limits<uintptr_t>::max)()};
     std::atomic<uintptr_t> virtualBoundsMax{0};
-    // Envelope of placeholder pools that are NOT in the lock-free fast table, published
-    // under virtualBoundsSeq. Lets QueryUmaRange skip mappingLock for addresses that no
-    // slow-path pool can contain (heap, stack, fast pools).
+    // Under mappingLock. Lets QueryUmaRange exclude non-fast pools without
+    // acquiring either region lock, independent of virtual allocation writes.
+    std::atomic<uint64_t> nonFastPlaceholderBoundsSeq{0};
     std::atomic<uintptr_t> nonFastPlaceholderMin{(std::numeric_limits<uintptr_t>::max)()};
     std::atomic<uintptr_t> nonFastPlaceholderMax{0};
     std::atomic<SIZE_T> nonFastPlaceholderMinSize{(std::numeric_limits<SIZE_T>::max)()};
@@ -1024,6 +1028,7 @@ void NotePlaceholderPoolMappingMutated(uintptr_t ownerRegionBase, int8_t slotHin
 void NoteAliasTopologyMutated() noexcept;
 UINT64 QueryLogicalPoolPeerGenerationLockFree(UINT64 address) noexcept;
 void UpdateVirtualBoundsLocked(XMemState& state) noexcept;
+void UpdateNonFastPlaceholderBoundsLocked(XMemState& state) noexcept;
 bool IsOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addr) noexcept;
 // Lock-free: true when QueryUmaRangeSlowLocked could still change the fast-path answer
 // (address inside a non-fast pool, or an unmapped fast-pool range whose size could match
@@ -1120,9 +1125,14 @@ void TracePhysicalMappingLocked(const XMemState& state, const char* event,
 
 // --- xmem_placeholder.cpp ---
 ActiveMappingTable::const_iterator FindMappingContainingLocked(
-    const XMemState& state, uintptr_t addr) noexcept;
+    const XMemState& state, uintptr_t addr, uintptr_t* unmappedEnd = nullptr) noexcept;
 ActiveMappingTable::const_iterator FindPoolMappingContainingLocked(
     const XMemState& state, uintptr_t addr) noexcept;
+const PlaceholderRegion* FindPlaceholderRegionContainingLocked(
+    const XMemState& state, uintptr_t addr) noexcept;
+ActiveMappingTable::const_iterator FindPoolMappingContainingLocked(
+    const XMemState& state, uintptr_t addr, const PlaceholderRegion* pool,
+    uintptr_t& unmappedEnd) noexcept;
 // Single owners of activeMappings mutation: keep the pool and section indexes in sync.
 ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRecord record);
 void EraseActiveMappingLocked(
@@ -1272,6 +1282,8 @@ bool MapContiguousRunLocked(
     PlaceholderRegion* knownRegion = nullptr) noexcept;
 
 // --- xmem_virtual.cpp ---
+// These helpers can retire both virtual metadata and managed placeholders.
+// Hold mappingLock and virtualRegionLock exclusively, in that order.
 void ReconcileVirtualRegionsLocked(XMemState& state) noexcept;
 void EraseOverlappingRegionsLocked(XMemState& state, uintptr_t start, SIZE_T size) noexcept;
 

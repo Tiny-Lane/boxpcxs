@@ -42,6 +42,7 @@ SIZE_T QueryCommittedBytes(const VirtualRegionRecord& region) noexcept {
 void ReconcileVirtualRegionsLocked(XMemState& state) noexcept {
     UINT64 recomputedCommitted = 0;
     bool erasedAny = false;
+    bool erasedSlowPool = false;
     for (auto it = state.virtualRegions.begin(); it != state.virtualRegions.end();) {
         MEMORY_BASIC_INFORMATION mbi{};
         const bool queried = VirtualQuery(reinterpret_cast<LPCVOID>(it->first), &mbi, sizeof(mbi)) != 0;
@@ -58,6 +59,7 @@ void ReconcileVirtualRegionsLocked(XMemState& state) noexcept {
                         UnregisterFastPlaceholderPoolLocked(phIt->first);
                     } else {
                         NoteNonFastPlaceholderPoolRemovedLocked();
+                        erasedSlowPool = true;
                     }
                     state.placeholderRegions.erase(phIt);
                 }
@@ -78,6 +80,9 @@ void ReconcileVirtualRegionsLocked(XMemState& state) noexcept {
     if (erasedAny) {
         UpdateVirtualBoundsLocked(state);
     }
+    if (erasedSlowPool) {
+        UpdateNonFastPlaceholderBoundsLocked(state);
+    }
 }
 
 void EraseOverlappingRegionsLocked(XMemState& state, uintptr_t start, SIZE_T size) noexcept {
@@ -87,6 +92,7 @@ void EraseOverlappingRegionsLocked(XMemState& state, uintptr_t start, SIZE_T siz
     const uintptr_t end = start + size;
     DrainDeferredUnmapsRangeLocked(state, start, end);
     bool erasedAny = false;
+    bool erasedSlowPool = false;
 
     auto phIt = state.placeholderRegions.upper_bound(start);
     if (phIt != state.placeholderRegions.begin()) {
@@ -94,11 +100,11 @@ void EraseOverlappingRegionsLocked(XMemState& state, uintptr_t start, SIZE_T siz
     }
     while (phIt != state.placeholderRegions.end() && phIt->first < end) {
         if (phIt->first + phIt->second.totalSize > start) {
-            erasedAny = true;
             if (phIt->second.fastPoolRegistered) {
                 UnregisterFastPlaceholderPoolLocked(phIt->first);
             } else {
                 NoteNonFastPlaceholderPoolRemovedLocked();
+                erasedSlowPool = true;
             }
             phIt = state.placeholderRegions.erase(phIt);
         } else {
@@ -121,6 +127,9 @@ void EraseOverlappingRegionsLocked(XMemState& state, uintptr_t start, SIZE_T siz
     }
     if (erasedAny) {
         UpdateVirtualBoundsLocked(state);
+    }
+    if (erasedSlowPool) {
+        UpdateNonFastPlaceholderBoundsLocked(state);
     }
     UnregisterOverlappingWriteWatchRegions(state, start, size);
 }
@@ -267,6 +276,7 @@ PVOID VirtualAllocImpl(
         }
         if (valid) {
             SrwUniqueLock guard(state.mappingLock);
+            SrwUniqueLock virtualGuard(state.virtualRegionLock);
             EraseOverlappingRegionsLocked(state, base, dwSize);
             // External split placeholders are owned by Win32, not the managed page pool.
             state.virtualRegions[base] = VirtualRegionRecord{
@@ -328,6 +338,7 @@ PVOID VirtualAllocImpl(
         if (reserved && reservePlaceholder) {
             auto& state = State();
             SrwUniqueLock guard(state.mappingLock);
+            SrwUniqueLock virtualGuard(state.virtualRegionLock);
             EraseOverlappingRegionsLocked(state, reinterpret_cast<uintptr_t>(reserved), dwSize);
         } else if (reserved) {
             const uintptr_t resAddr = reinterpret_cast<uintptr_t>(reserved);
@@ -337,6 +348,7 @@ PVOID VirtualAllocImpl(
                 ((flAllocationType & MEM_COMMIT) != 0u) ? trackedSize : 0u;
             auto& state = State();
             SrwUniqueLock guard(state.mappingLock);
+            SrwUniqueLock virtualGuard(state.virtualRegionLock);
             EraseOverlappingRegionsLocked(state, resAddr, trackedSize);
             state.virtualRegions[resAddr] = VirtualRegionRecord{
                 resAddr,
@@ -413,6 +425,7 @@ PVOID VirtualAllocImpl(
         auto& state = State();
         {
             SrwUniqueLock guard(state.mappingLock);
+            SrwUniqueLock virtualGuard(state.virtualRegionLock);
             // The new pool can resolve aliases before its first mapped page.
             // Publish its generation together with the complete pool bounds.
             ScopedMappingBatch publishMapping;
@@ -427,7 +440,8 @@ PVOID VirtualAllocImpl(
                 region.fastPoolRegistered = (region.fastPoolSlot >= 0);
                 if (region.fastPoolRegistered) {
                     try {
-                        region.mappedPageViews.assign(alignedSize / kPage64KiB, state.activeMappings.end());
+                        region.mappedPageSlots.assign(
+                            alignedSize / kPage64KiB, PoolPageSlot{state.activeMappings.end()});
                     } catch (const std::bad_alloc&) {
                         // The ordered table is sufficient when the optional index cannot be allocated.
                     }
@@ -436,7 +450,11 @@ PVOID VirtualAllocImpl(
                 NoteNonFastPlaceholderPoolAddedLocked();
             }
             region.segments.emplace(baseKey, PlaceholderSegment{alignedSize, false, 0});
+            const bool isSlowPool = !region.fastPoolRegistered;
             state.placeholderRegions[baseKey] = std::move(region);
+            if (isSlowPool) {
+                UpdateNonFastPlaceholderBoundsLocked(state);
+            }
             if (alignedSize >= 0x100000000ull) {
                 if (g_xmemPageAuditRing.poolABase == 0ull) {
                     g_xmemPageAuditRing.poolABase = static_cast<uint64_t>(baseKey);
@@ -539,7 +557,11 @@ PVOID VirtualAllocImpl(
     const uintptr_t resAddr = reinterpret_cast<uintptr_t>(result);
     auto& state = State();
     {
-        SrwUniqueLock guard(state.mappingLock);
+        // Commit-only calls update the accounting record and never change
+        // the managed physical mapping table.
+        SrwUniqueLock mapping(state.mappingLock, std::defer_lock);
+        if ((baseAllocType & MEM_RESERVE) != 0u) mapping.lock();
+        SrwUniqueLock virtualGuard(state.virtualRegionLock);
         if ((baseAllocType & MEM_RESERVE) != 0u) {
             const SIZE_T committed =
                 ((baseAllocType & MEM_COMMIT) != 0u) ? allocSize : 0u;
@@ -643,7 +665,7 @@ static SIZE_T QueryLocalMemory(
         // Verify under shared lock first before escalating to exclusive prune.
         bool needsPrune = false;
         {
-            SrwSharedLock sguard(state.mappingLock);
+            SrwSharedLock sguard(state.virtualRegionLock);
             auto it = state.virtualRegions.upper_bound(queryAddr);
             if (it != state.virtualRegions.begin()) {
                 --it;
@@ -657,20 +679,31 @@ static SIZE_T QueryLocalMemory(
         }
         // Prune any stale record if caller freed the region via Win32 VirtualFree.
         SrwUniqueLock guard(state.mappingLock);
+        SrwUniqueLock virtualGuard(state.virtualRegionLock);
         auto it = state.virtualRegions.upper_bound(queryAddr);
         if (it != state.virtualRegions.begin()) {
             --it;
             if (queryAddr >= it->first && queryAddr < it->first + it->second.regionSize) {
+                // An allocation can replace the region between the first
+                // Win32 query and acquisition of the exclusive locks.
+                MEMORY_BASIC_INFORMATION current{};
+                if (!VirtualQuery(lpAddress, &current, sizeof(current)) || current.State != MEM_FREE) {
+                    return queried;
+                }
                 state.SubVirtualBytes(it->second.committedBytes);
                 if (it->second.isPlaceholder) {
                     const auto phIt = state.placeholderRegions.find(it->first);
                     if (phIt != state.placeholderRegions.end()) {
-                        if (phIt->second.fastPoolRegistered) {
+                        const bool wasFast = phIt->second.fastPoolRegistered;
+                        if (wasFast) {
                             UnregisterFastPlaceholderPoolLocked(phIt->first);
                         } else {
                             NoteNonFastPlaceholderPoolRemovedLocked();
                         }
                         state.placeholderRegions.erase(phIt);
+                        if (!wasFast) {
+                            UpdateNonFastPlaceholderBoundsLocked(state);
+                        }
                     }
                 }
                 if (it->second.hasWriteWatch) {
@@ -708,7 +741,7 @@ BOOL WINAPI XMemVirtualQuery(HANDLE process, PVOID address, XMemBasicInformation
     const auto va = reinterpret_cast<uintptr_t>(address);
     if (local && mbi.State != MEM_FREE && !IsOutsideVirtualBoundsLockFree(State(), va)) {
         auto& state = State();
-        SrwSharedLock guard(state.mappingLock);
+        SrwSharedLock guard(state.virtualRegionLock);
         auto it = state.virtualRegions.upper_bound(va);
         if (it != state.virtualRegions.begin()) {
             --it;

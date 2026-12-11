@@ -618,15 +618,9 @@ int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
     if (!titleVa || !cpuVa || !bytes || bytes > UINTPTR_MAX - cpuVa ||
         bytes > UINTPTR_MAX - titleVa) return -1;
     const auto mapping = knownMapping ? *knownMapping :
-        FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
-    auto enclosing = [&](UINT64 va) -> const PlaceholderRegion* {
-        auto it = state.placeholderRegions.upper_bound(static_cast<uintptr_t>(va));
-        if (it == state.placeholderRegions.begin()) return nullptr;
-        --it;
-        return va - it->first < it->second.totalSize ? &it->second : nullptr;
-    };
+        FindPoolMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
     if (mapping == state.activeMappings.end()) {
-        if (titleVa != cpuVa || enclosing(cpuVa) ||
+        if (titleVa != cpuVa || FindPlaceholderRegionContainingLocked(state, cpuVa) ||
             state.deferredUnmap.HasOverlappingPending(cpuVa, cpuVa + bytes))
             return -1;
         const auto next = state.activeMappings.lower_bound(static_cast<uintptr_t>(cpuVa));
@@ -637,14 +631,18 @@ int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
         // The title alias must be entirely unmapped, not just its first byte.
         // Preserve the current pool translation contract; a direct mapping
         // anywhere in the requested range takes precedence.
-        const auto next = state.activeMappings.lower_bound(static_cast<uintptr_t>(titleVa));
-        if (FindMappingContainingLocked(state, static_cast<uintptr_t>(titleVa)) != state.activeMappings.end() ||
-            (next != state.activeMappings.end() && next->first < titleVa + bytes)) return -1;
-        const auto* titlePool = enclosing(titleVa);
-        const auto* cpuPool = enclosing(cpuVa);
+        const auto* titlePool = FindPlaceholderRegionContainingLocked(state, titleVa);
+        const auto* cpuPool = FindPlaceholderRegionContainingLocked(state, cpuVa);
         if (!titlePool || !cpuPool || titlePool->totalSize != cpuPool->totalSize ||
             titleVa - titlePool->baseAddr != cpuVa - cpuPool->baseAddr ||
             bytes > titlePool->totalSize - (titleVa - titlePool->baseAddr)) return -1;
+        uintptr_t knownUnmappedEnd = 0u;
+        if (FindPoolMappingContainingLocked(state, titleVa, titlePool, knownUnmappedEnd) !=
+            state.activeMappings.end()) return -1;
+        if (titleVa + bytes > knownUnmappedEnd) {
+            const auto next = state.activeMappings.lower_bound(static_cast<uintptr_t>(titleVa));
+            if (next != state.activeMappings.end() && next->first < titleVa + bytes) return -1;
+        }
     }
     if (state.deferredUnmap.HasOverlappingPending(cpuVa, cpuVa + bytes) ||
         state.deferredUnmap.HasOverlappingPending(titleVa, titleVa + bytes)) return -1;
@@ -772,13 +770,6 @@ DWORD QueryUmaRangeForSnapshotLocked(
     return fast;
 }
 
-const PlaceholderRegion* FindRegisteredPoolLocked(const XMemState& state, UINT64 va) noexcept {
-    auto it = state.placeholderRegions.upper_bound(static_cast<uintptr_t>(va));
-    if (it == state.placeholderRegions.begin()) return nullptr;
-    const auto& pool = std::prev(it)->second;
-    return va - pool.baseAddr < pool.totalSize ? &pool : nullptr;
-}
-
 template <typename Visit>
 void VisitLivePhysicalPiecesLocked(
     XMemState& state, UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes,
@@ -816,17 +807,17 @@ void VisitLivePhysicalPiecesLocked(
 // Equal-size logical pool candidates are identical throughout that observation.
 struct LogicalPoolPeers {
     SIZE_T size = 0u;
-    std::vector<uintptr_t> bases;
+    std::vector<const PlaceholderRegion*> pools;
 
-    const std::vector<uintptr_t>& ForSize(const XMemState& state, SIZE_T bytes) {
+    const std::vector<const PlaceholderRegion*>& ForSize(const XMemState& state, SIZE_T bytes) {
         if (size != bytes) {
-            bases.clear();
-            for (const auto& [base, region] : state.placeholderRegions) {
-                if (region.totalSize == bytes) bases.push_back(base);
+            pools.clear();
+            for (const auto& entry : state.placeholderRegions) {
+                if (entry.second.totalSize == bytes) pools.push_back(&entry.second);
             }
             size = bytes;
         }
-        return bases;
+        return pools;
     }
 };
 
@@ -834,29 +825,26 @@ template <typename Emit>
 void VisitLogicalPoolAliasesLocked(
     XMemState& state, UINT64 titleVa, UINT64 directVa, SIZE_T bytes,
     bool hasSlowPools, LogicalPoolPeers& peers, Emit& emit) {
-    const auto* pool = FindRegisteredPoolLocked(state, directVa);
+    const auto* pool = FindPlaceholderRegionContainingLocked(state, directVa);
     if (!pool) return;
     const UINT64 offset = directVa - pool->baseAddr;
     const UINT64 poolBytes = (std::min<UINT64>)(bytes, pool->totalSize - offset);
 
     // A matching offset is only a candidate. A directly mapped peer can
     // contain a different PFN, and an unmapped peer can resolve to a third pool.
-    for (const uintptr_t base : peers.ForSize(state, pool->totalSize)) {
-        if (base == pool->baseAddr) continue;
+    for (const auto* peer : peers.ForSize(state, pool->totalSize)) {
+        if (peer == pool) continue;
         for (UINT64 delta = 0u; delta < poolBytes;) {
-            const UINT64 aliasVa = base + offset + delta;
-            const auto mapped = FindPoolMappingContainingLocked(state, static_cast<uintptr_t>(aliasVa));
+            const UINT64 aliasVa = peer->baseAddr + offset + delta;
+            uintptr_t knownUnmappedEnd = 0u;
+            const auto mapped = FindPoolMappingContainingLocked(state, aliasVa, peer, knownUnmappedEnd);
             if (mapped != state.activeMappings.end()) {
                 delta += (std::min<UINT64>)(poolBytes - delta,
                     mapped->second.viewSize - (aliasVa - mapped->first));
                 continue;
             }
-            const auto next = state.activeMappings.upper_bound(static_cast<uintptr_t>(aliasVa));
-            SIZE_T step = (std::min<SIZE_T>)(poolBytes - delta,
-                kPage64KiB - (aliasVa & (kPage64KiB - 1ull)));
-            if (next != state.activeMappings.end()) {
-                step = (std::min<SIZE_T>)(step, next->first - aliasVa);
-            }
+            SIZE_T step = (std::min<SIZE_T>)({poolBytes - delta, knownUnmappedEnd - aliasVa,
+                kPage64KiB - (aliasVa & (kPage64KiB - 1ull))});
             UINT64 resolved = aliasVa;
             if (aliasVa != titleVa + delta &&
                 QueryUmaRangeForSnapshotLocked(state, aliasVa, step,
@@ -877,7 +865,9 @@ void VisitPhysicalRangeLocked(
     const UINT64 startTitleVa = query.startTitleVa;
     const UINT64 endTitleVa = startTitleVa + query.totalBytes;
     for (UINT64 cursor = startTitleVa; cursor < endTitleVa;) {
-        const auto direct = FindPoolMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
+        const auto* pool = FindPlaceholderRegionContainingLocked(state, cursor);
+        uintptr_t knownUnmappedEnd = 0u;
+        const auto direct = FindPoolMappingContainingLocked(state, cursor, pool, knownUnmappedEnd);
         if (direct != state.activeMappings.end()) {
             const SIZE_T bytes = static_cast<SIZE_T>((std::min<UINT64>)(endTitleVa - cursor,
                 direct->second.viewSize - (cursor - direct->first)));
@@ -886,10 +876,8 @@ void VisitPhysicalRangeLocked(
             continue;
         }
 
-        const auto next = state.activeMappings.upper_bound(static_cast<uintptr_t>(cursor));
-        const UINT64 unmappedEnd = (next == state.activeMappings.end())
-            ? endTitleVa : (std::min<UINT64>)(endTitleVa, next->first);
-        if (const auto* pool = FindRegisteredPoolLocked(state, cursor)) {
+        const UINT64 unmappedEnd = (std::min<UINT64>)(endTitleVa, knownUnmappedEnd);
+        if (pool) {
             SIZE_T bytes = static_cast<SIZE_T>((std::min<UINT64>)({
                 unmappedEnd - cursor, pool->baseAddr + pool->totalSize - cursor,
                 kPage64KiB - (cursor & (kPage64KiB - 1ull))}));
@@ -1163,6 +1151,7 @@ PVOID WINAPI XMemCompatOpenStaticGraphicsView(UINT64 address, SIZE_T bytes) {
     UINT64 sectionOffset = 0;
     {
         SrwSharedLock mapping(state.mappingLock);
+        SrwSharedLock virtualGuard(state.virtualRegionLock);
         SrwSharedLock physical(state.physicalLock);
         const UINT64 end = address + bytes;
         // Certify the complete byte span once under the same mapping and
@@ -2785,6 +2774,7 @@ BOOL WINAPI XMemCompatQueryRegionMetadata(
     bool vaHasOwnPendingUnmap = false;
     {
         SrwSharedLock guard(state.mappingLock);
+        SrwSharedLock virtualGuard(state.virtualRegionLock);
 
         const VirtualRegionRecord* vrec = nullptr;
         if (!state.virtualRegions.empty()) {
