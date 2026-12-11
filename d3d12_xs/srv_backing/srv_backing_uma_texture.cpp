@@ -479,9 +479,9 @@ struct UmaTextureLifecycleHelper {
             return c;
         };
 
-        // 1. Check TextureContentStore first: if another live or kept exact-mip-range texture
-        //    already holds [newBaseMip .. effectiveMips) with identical 128-bit digest, reuse
-        //    it directly with ZERO VRAM alloc, ZERO GPU copy, and ZERO upload.
+        // Unlike initial insertion, this swap cannot install two per-VA watches.
+        // Reuse a VA-keyed clamped range or a kept texture, never another live
+        // full-range binding. Recheck at acquire: a kept entry can go live after peek.
         uint64_t newDigestLo = 0ull, newDigestHi = 0ull;
         const bool hasContentDigest = HashResidentMipRange128(
             req.fullLayout, req.newResolvedVa, req.newBaseMip, req.effectiveMips, newDigestLo, newDigestHi);
@@ -495,27 +495,14 @@ struct UmaTextureLifecycleHelper {
         bool reusedFromStore = false;
         bool reusedWasKept = false;
         if (hasContentDigest) {
-            for (int attempt = 0; attempt < 3 && !reusedFromStore; ++attempt) {
-                std::shared_ptr<HostedUmaTexture> candidate;
-                bool candidateWasKept = false;
-                if (!TextureContentStore::Instance().PeekByContentKey(newContentKey, candidate, candidateWasKept) ||
-                    !candidate || !candidate->resource) {
-                    break;
-                }
-                if (!candidateWasKept && newContentKey.clampedTitleAddr == 0ull &&
-                    !CrossVaContentSharingProven(candidate->resource.Get())) {
-                    break;
-                }
-                if (!TextureContentStore::Instance().AcquireByContentKey(newContentKey, req.curFrame, newHosted, reusedWasKept) ||
-                    !newHosted || !newHosted->resource) {
-                    break;
-                }
-                if (newHosted == candidate) {
-                    reusedFromStore = true;
-                } else if (reusedWasKept || newContentKey.clampedTitleAddr != 0ull ||
-                    CrossVaContentSharingProven(newHosted->resource.Get())) {
-                    reusedFromStore = true;
-                } else {
+            auto& store = TextureContentStore::Instance();
+            const bool vaKeyed = newContentKey.clampedTitleAddr != 0ull;
+            std::shared_ptr<HostedUmaTexture> candidate;
+            bool kept = false;
+            if ((vaKeyed || (store.PeekByContentKey(newContentKey, candidate, kept) && kept)) &&
+                store.AcquireByContentKey(newContentKey, req.curFrame, newHosted, reusedWasKept)) {
+                reusedFromStore = vaKeyed || reusedWasKept;
+                if (!reusedFromStore) {
                     ReleaseAcquiredContentBinding(self, newHosted, req.curFrame);
                     newHosted.reset();
                 }

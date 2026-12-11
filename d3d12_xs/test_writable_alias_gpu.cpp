@@ -8085,7 +8085,8 @@ bool RunMixedUmaTextureAliasOracle(ID3D12Device& device, const char* xmemPath)
     return true;
 }
 
-bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = false, const char* xmemPath = nullptr)
+bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = false,
+                                            const char* xmemPath = nullptr, bool upgrade = false)
 {
     using Bridge = ScarlettDescriptorBridge;
     auto registry = ScarlettResourceAddressRegistry::Create();
@@ -8129,6 +8130,39 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
     const UINT64 aVa = reinterpret_cast<UINT64>(aBytes), bVa = reinterpret_cast<UINT64>(bBytes);
     std::memset(aBytes, 0x27, layout.totalSizeBytes);
     std::memset(bBytes, 0x27, layout.totalSizeBytes);
+
+    if (upgrade) {
+        // B matches live A only after a mip upgrade, not at initial insertion.
+        ScarlettSrvBackingResolver::DeferredUmaTextureDesc view{};
+        view.isDeferred = true;
+        view.backingBytes = layout.totalSizeBytes;
+        view.scarlettDesc = packed;
+        view.expectedDim = packed.Dimension;
+        view.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.createFmt = view.viewFmt = packed.Format;
+        view.width = static_cast<UINT>(packed.Width);
+        view.height = packed.Height;
+        view.depthOrArray = packed.DepthOrArraySize;
+        view.mipLevels = packed.MipLevels;
+        view.srvMipLevels = packed.MipLevels;
+        ComPtr<ID3D12Resource> full, coarse, upgraded;
+        auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
+        recency.UpdateCurrentFrame(recency.CurrentFrame() + 8ull);
+        view.titleAddr = aVa;
+        CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(view, full) == S_OK && full);
+        view.titleAddr = bVa;
+        const auto& fine = layout.mips[0];
+        std::memset(static_cast<std::byte*>(bBytes) + fine.offsetBytes, 0, layout.SubresourceBytes(fine));
+        CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(view, coarse) == S_OK && coarse &&
+              coarse->GetDesc().MipLevels == 1u);
+        std::memset(bBytes, 0x27, layout.totalSizeBytes);
+        recency.UpdateCurrentFrame(recency.CurrentFrame() + 1ull);
+        CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(view, upgraded) == S_OK && upgraded &&
+              upgraded->GetDesc().MipLevels == packed.MipLevels);
+        std::vector<UINT64> pending;
+        srv_backing::UmaStreamingRecheckRegistry::Instance().DrainPendingRebindVas(resolver.get(), pending);
+        CHECK(std::find(pending.begin(), pending.end(), bVa) != pending.end());
+    }
 
     Bridge bridge(&device, registry);
     bridge.SetCpuCopyMirrorEnabled(true);
@@ -8214,7 +8248,12 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
     const auto oldSummary = oldLease->ResourceAccessSummary();
     CHECK(oldSummary && oldSummary->textureEntries.size() == 2u);
     ID3D12Resource* const oldResource = oldSummary->textureEntries[0].resource;
-    CHECK(oldResource && oldSummary->textureEntries[1].resource == oldResource);
+    ID3D12Resource* const oldB = oldSummary->textureEntries[1].resource;
+    const bool shared = oldResource == oldB;
+    CHECK(oldResource && oldB && (shared || upgrade));
+    if (upgrade) {
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, oldB, 1u, 0x27272727u, "B before mutation"));
+    }
 
     ComPtr<ID3D12Fence> readGate, readDone;
     ComPtr<ID3D12Resource> oldPixels;
@@ -8259,6 +8298,7 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
     srv_backing::StreamingRecheckTelemetry telemetry{};
     std::vector<UINT64> rebind;
     UINT64 generation = 0ull;
+    const UINT64 frame = srv_backing::UmaTextureRecencyTracker::Instance().CurrentFrame();
     if (remap) {
         const auto before = mapped_identity::QueryDirectPhysicalSpan(bVa, layout.totalSizeBytes);
         const auto aSpan = mapped_identity::QueryDirectPhysicalSpan(aVa, layout.totalSizeBytes);
@@ -8266,7 +8306,7 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
         // A global generation bump outside the sampled source retains both bindings.
         CHECK(physical.RemapPage(kRight, 0u, 6u) &&
               mapped_identity::TryGetStableMappingGeneration(generation) && generation != before.mappingGeneration);
-        maintenance.RunForOwner(resolver.get(), 1u, generation, ::GetTickCount64(), rebind, telemetry);
+        maintenance.RunForOwner(resolver.get(), frame + 1u, generation, ::GetTickCount64(), rebind, telemetry);
         CHECK(rebind.empty() && telemetry.checks == 0u);
         const UINT64 writeEpoch = dirty.CurrentEpoch();
         CHECK(physical.RemapPage(kBridge, 0u, 4u) && physical.RemapPage(kBridge, 1u, 5u));
@@ -8274,18 +8314,34 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
         CHECK(after.Valid() && !after.SamePhysicalBytes(before) &&
               after.mappingGeneration != generation && dirty.CurrentEpoch() == writeEpoch);
         generation = after.mappingGeneration;
+    } else if (upgrade) {
+        const auto& mip = layout.mips[1];
+        std::memset(static_cast<std::byte*>(bBytes) + mip.offsetBytes, 0x63, layout.SubresourceBytes(mip));
+        dirty.RecordCpuWriteRange(bVa + mip.offsetBytes, layout.SubresourceBytes(mip));
     } else {
         std::memset(bBytes, 0x63, layout.totalSizeBytes);
         dirty.RecordCpuWriteRange(bVa, layout.totalSizeBytes);
     }
-    maintenance.RunForOwner(resolver.get(), 2u, generation, ::GetTickCount64(), rebind, telemetry);
-    CHECK(rebind.size() == 1u && rebind.front() == bVa);
-    bridge.NotifyTitleVaResourceCreated(rebind.front(), 0ull);
-    CHECK(resolve(newLease) && newLease.Get() != oldLease.Get());
-    const auto newSummary = newLease->ResourceAccessSummary();
-    CHECK(newSummary && newSummary->textureEntries.size() == 2u);
-    ID3D12Resource* const updated = newSummary->textureEntries[1].resource;
-    CHECK(newSummary->textureEntries[0].resource == oldResource && updated && updated != oldResource);
+    // Let the ordinary post-upload watch reach its first scheduled probe as well.
+    maintenance.RunForOwner(resolver.get(), frame + 4u, generation, ::GetTickCount64(), rebind, telemetry);
+    if (upgrade) {
+        std::printf("mip upgrade: shared=%d checks=%llu uploads=%llu rebinds=%zu\n", shared,
+            static_cast<UINT64>(telemetry.checks), static_cast<UINT64>(telemetry.upgrades), rebind.size());
+    }
+    ID3D12Resource* updated = oldB;
+    if (shared) {
+        CHECK(rebind.size() == 1u && rebind.front() == bVa);
+        if (upgrade) bridge.NotifyTitleVaResourcesCreated(rebind);
+        else bridge.NotifyTitleVaResourceCreated(rebind.front(), 0ull);
+        CHECK(resolve(newLease) && newLease.Get() != oldLease.Get());
+        const auto newSummary = newLease->ResourceAccessSummary();
+        CHECK(newSummary && newSummary->textureEntries.size() == 2u);
+        updated = newSummary->textureEntries[1].resource;
+        CHECK(newSummary->textureEntries[0].resource == oldResource && updated && updated != oldResource);
+    } else {
+        // No replacement descriptor: read B from the original lease without re-resolving.
+        CHECK(rebind.empty() && telemetry.upgrades != 0u);
+    }
     if (remap) {
         CHECK(readDone->GetCompletedValue() == 0ull && completeRead());
         readPending = false;
@@ -8293,7 +8349,12 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
             queue, oldPixels.Get(), 0u, 0x27272727u, "GPU read queued before same-VA remap"));
     }
     CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, oldResource, 0u, 0x27272727u, "old table lease and unchanged A pixels"));
-    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, updated, 0u, 0x63636363u, "new descriptor points to B pixels"));
+    if (upgrade) {
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, oldResource, 1u, 0x27272727u, "A keeps mip 1"));
+        CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, updated, 1u, 0x63636363u, "B replaces mip 1"));
+    }
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, updated, 0u,
+        upgrade && !remap ? 0x27272727u : 0x63636363u, "B mip 0 follows its own written range"));
     return true;
 }
 
@@ -9326,6 +9387,10 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("shared-texture-descriptor-rebind",
         "A write to a materialized shared binding refreshes that descriptor while the old lease stays valid",
         [](ID3D12Device& dev) { return RunSharedTextureDescriptorRebindOracle(dev); }, "texture-alias,streaming-recheck"));
+    cases.push_back(makeGpu("shared-texture-upgrade-write",
+        "A mip upgrade matching a live texture preserves per-VA writes and unchanged mips",
+        [](ID3D12Device& dev) { return RunSharedTextureDescriptorRebindOracle(dev, false, nullptr, true); },
+        "texture-alias,streaming-recheck"));
     cases.push_back(makeGpu("shared-texture-unconnected-independent-backing",
         "Without write-notification proof identical content at two VAs keeps independent backings",
         [](ID3D12Device& dev) { return RunSharedTextureUnconnectedIndependentOracle(dev); }, "texture-alias,streaming-recheck"));
@@ -9386,6 +9451,11 @@ std::vector<CaseSpec> BuildCaseRegistry()
         [](SuiteFixtureState& state) {
             return RunSharedTextureDescriptorRebindOracle(*state.device.Get(), true,
                 state.xmemPath.empty() ? nullptr : state.xmemPath.c_str());
+        }));
+    cases.push_back(makeAlias("shared-texture-upgrade-remap", "A mip upgrade matching a live texture follows only its own PFN remap",
+        [](SuiteFixtureState& state) {
+            return RunSharedTextureDescriptorRebindOracle(*state.device.Get(), true,
+                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str(), true);
         }));
     cases.push_back(makeAlias("mixed-uma-texture-alias", "A peer window with a different tail keeps its own UMA pixels",
         [](SuiteFixtureState& state) {
