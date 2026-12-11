@@ -362,7 +362,7 @@ public:
                           uint64_t xcrdapiWriteEpoch = UINT64_MAX,
                           UINT64 xmemGen = UINT64_MAX) noexcept;
     void LowerWantedBaseMip(ID3D12Resource* res, UINT wantedBaseMip) noexcept;
-    bool MoveSource(ID3D12Resource* res, UINT64 oldVa, UINT64 newVa, uint64_t& writeEpoch) noexcept;
+    void MoveSource(ID3D12Resource* res, UINT64 oldVa, UINT64 newVa) noexcept;
     void Erase(ID3D12Resource* res) noexcept;
 
     // Updates digest/upload fields of an existing entry in place without touching
@@ -506,6 +506,8 @@ struct StreamingRecheckEntry {
     UINT64 nextRecheckFrame = 0ull;
     bool postUploadWatch = false;
     UINT8 noProgressProbes = 0u;
+    UINT64 bindingToken = 0ull;
+    bool sharedWriteWatch = false;
 };
 
 // Phase-1 A05 instrumentation: outcome of one StreamingRecheckCursor::Collect call.
@@ -617,10 +619,10 @@ public:
         }
     }
 
-    template <typename Entry>
+    template <typename Entry, typename Index>
     void Resume(void* owner, UINT64 ticket, std::span<const Entry> unvisited,
                 const std::vector<Entry>& entries,
-                const std::unordered_map<ID3D12Resource*, size_t>& indexByRes,
+                const Index& indexByRes,
                 bool* repositioned = nullptr) noexcept
     {
         if (repositioned) *repositioned = false;
@@ -628,13 +630,17 @@ public:
         if (scan == scans_.end() || scan->second.ticket != ticket) return;
         // Eviction can swap vector slots while the batch is processed outside the lock.
         for (const auto& entry : unvisited) {
-            const auto found = indexByRes.find(entry.resource);
-            if (found == indexByRes.end()) continue;
-            const auto& live = entries[found->second];
-            if (live.owner != owner || live.titleAddr != entry.titleAddr) continue;
-            scan->second.next = found->second;
-            if (repositioned) *repositioned = true;
-            return;
+            const auto [first, last] = indexByRes.equal_range(entry.resource);
+            for (auto found = first; found != last; ++found) {
+                const auto& live = entries[found->second];
+                if (live.owner != owner || live.titleAddr != entry.titleAddr) continue;
+                if constexpr (requires { entry.lookupKey; entry.bindingToken; }) {
+                    if (live.lookupKey != entry.lookupKey || live.bindingToken != entry.bindingToken) continue;
+                }
+                scan->second.next = found->second;
+                if (repositioned) *repositioned = true;
+                return;
+            }
         }
     }
 
@@ -656,8 +662,6 @@ public:
     static UmaStreamingRecheckRegistry& Instance() noexcept;
 
     void RegisterOrUpdate(const StreamingRecheckEntry& entry) noexcept;
-    void MoveSource(ID3D12Resource* resource, UINT64 oldVa, const UmaTextureLookupKey& key,
-                    uint64_t writeEpoch) noexcept;
     void UpdateProbedState(
         const StreamingRecheckEntry& entry,
         uint64_t xcrdapiEpoch,
@@ -673,7 +677,8 @@ public:
         UINT64 tickMs) noexcept;
     void EnqueuePendingRebindVa(void* owner, UINT64 titleVa, UINT64 aliasVa = 0ull) noexcept;
     void DrainPendingRebindVas(void* owner, std::vector<UINT64>& outRebindVas) noexcept;
-    void EraseByResource(ID3D12Resource* resource, const UmaTextureLookupKey* expectedKey = nullptr) noexcept;
+    void EraseByResource(ID3D12Resource* resource, const UmaTextureLookupKey* expectedKey = nullptr,
+                         UINT64 bindingToken = UINT64_MAX) noexcept;
     void EraseByOwner(void* owner) noexcept;
     UINT64 CollectBatch(void* owner, size_t maxCount, std::vector<StreamingRecheckEntry>& out) noexcept;
     void ResumeBatch(void* owner, UINT64 ticket, std::span<const StreamingRecheckEntry> unvisited) noexcept;
@@ -684,10 +689,17 @@ private:
         void* owner = nullptr;
         UINT64 va = 0ull;
     };
+    using ResourceIndex = std::unordered_multimap<ID3D12Resource*, size_t>;
+    ResourceIndex::iterator FindBindingLocked(ID3D12Resource* resource, const UmaTextureLookupKey& key) noexcept;
+    void SwapEntriesLocked(size_t first, size_t second) noexcept;
+    void EraseEntryLocked(ResourceIndex::iterator found) noexcept;
     UmaStreamingRecheckRegistry() noexcept = default;
     SRWLOCK lock_ = SRWLOCK_INIT;
+    // Transient rechecks occupy the prefix. Live shared bindings in the tail
+    // are removed by their owning binding and do not compete for this quota.
     std::vector<StreamingRecheckEntry> entries_;
-    std::unordered_map<ID3D12Resource*, size_t> indexByRes_;
+    ResourceIndex indexByRes_;
+    size_t transientCount_ = 0u;
     std::vector<PendingRebindVa> pendingRebindVas_;
     StreamingRecheckCursor scan_;
     StreamingRecheckRegistryCounters counters_;

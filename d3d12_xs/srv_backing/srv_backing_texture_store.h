@@ -210,6 +210,17 @@ public:
         return it != byContent_.end() && it->second && it->second->resource.Get() == res;
     }
 
+    bool TryGetIndexedContentKey(const ID3D12Resource* res, TextureContentKey& out) const noexcept
+    {
+        pc_compat::SrwSharedGuard guard(lock_);
+        const auto it = byResource_.find(res);
+        if (it == byResource_.end()) return false;
+        const auto hosted = it->second.lock();
+        if (!hosted || !hosted->indexedInStore || !hosted->IsShared()) return false;
+        out = hosted->contentKey;
+        return true;
+    }
+
     void ReleaseBinding(
         const std::shared_ptr<HostedUmaTexture>& hosted,
         UINT64 curFrame,

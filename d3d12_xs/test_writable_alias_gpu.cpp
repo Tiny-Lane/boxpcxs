@@ -3,6 +3,7 @@
 #include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/device/device_internal.h"
 #include "core/queue_state/queue_state_internal.h"
+#include "core/translated_gfx/translated_gfx_internal.h"
 #include "core/uma/uma_buffer_refresh.h"
 #include "hwrt/scarlett_hwrt.h"
 #include "memory/resource_alias_manager.h"
@@ -7549,6 +7550,89 @@ bool RunKeptCacheNativePressureOracle(ID3D12Device& device) {
     return true;
 }
 
+bool RunTextureViewPfnRemapOracle(ID3D12Device& device, const char* xmemPath)
+{
+    PhysicalFixture physical;
+    constexpr std::array<size_t, 1u> aPages{0u}, bPages{1u};
+    CHECK(physical.Load(xmemPath) && physical.AllocatePages(3u) &&
+          physical.OpenWindow(kLeft, aPages) && physical.OpenWindow(kBridge, bPages));
+    std::memset(physical.Data(kLeft), 0x27, kPage);
+    std::memset(physical.Data(kBridge), 0x4D, kPage);
+
+    const auto guestDesc = test_fixtures::Texture2DDesc(128u, 128u, DXGI_FORMAT_R8G8B8A8_UNORM,
+        1u, 1u, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR);
+    const auto nativeDesc = test_fixtures::Texture2DDesc(128u, 128u, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const auto heapProps = test_fixtures::HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    ComPtr<ID3D12Resource> native, a, b;
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    CHECK(registry && SUCCEEDED(device.CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE,
+        &nativeDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(native.GetAddressOf()))));
+    // A is the newest native registration, but the SRV was authored for B.
+    CHECK(SUCCEEDED(ScarlettResource::Wrap(native.Get(), physical.Va(kBridge), kPage, true,
+              IID_PPV_ARGS(b.GetAddressOf()), registry, &guestDesc)) &&
+          SUCCEEDED(ScarlettResource::Wrap(native.Get(), physical.Va(kLeft), kPage, true,
+              IID_PPV_ARGS(a.GetAddressOf()), registry, &guestDesc)));
+    ScarlettResourceAddressRegistry::ResolvedEntry primary{};
+    CHECK(registry->ResolveByNative(native.Get(), primary) && primary.baseAddress == physical.Va(kLeft));
+
+    using Bridge = ScarlettDescriptorBridge;
+    auto bridge = std::make_shared<Bridge>(&device, registry);
+    bridge->SetCpuCopyMirrorEnabled(true);
+    bridge->SetTranslatedHeapLayout(63u, 0u);
+    std::array<Bridge::CpuMirrorToken, 128u> tokens{};
+    const UINT64 base = reinterpret_cast<UINT64>(tokens.data());
+    const UINT increment = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = {base, increment};
+    opts.xboxGpu = opts.xboxCpu;
+    opts.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        static_cast<UINT>(tokens.size()), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    constexpr UINT viewSlot = 80u;
+    CHECK(increment == sizeof(tokens[0]) && SUCCEEDED(bridge->CreateHeap(desc, opts, heap)) &&
+          heap && viewSlot >= heap->DirectVisibleCount());
+    const UINT64 viewTitle = base + UINT64{viewSlot} * increment;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = nativeDesc.Format;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1u;
+    CHECK(SUCCEEDED(bridge->CreateShaderResourceView(b.Get(), &srv, {viewTitle})));
+    const auto initialToken = tokens[viewSlot];
+
+    auto uploader = ScarlettUmaUploader::Create(&device);
+    test_fixtures::CommandQueueFixture queue;
+    CHECK(uploader && SUCCEEDED(queue.Initialize(&device)));
+    const auto sync = [&](bool useSummary, uint32_t word) {
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        ComPtr<Bridge::DynamicTableLease> lease;
+        if (FAILED(bridge->ResolveGpuTableForTranslated(viewTitle, 1u, gpu, nullptr, nullptr, nullptr, &lease, true)) ||
+            !lease || FAILED(queue.BeginRecording())) return false;
+        ComPtr<ID3D12GraphicsCommandList> desktop{queue.List()};
+        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+            new ScarlettCommandList(std::move(desktop), queue.Allocator(), false, nullptr), &ScarlettCommandList::Release);
+        if (!list->stream.Initialize(GetScarlettCommandListVTable(true, true, false), 64u)) return false;
+        list->descriptors = bridge;
+        list->resourceRegistry = registry;
+        list->umaUploader = uploader;
+        const auto summary = lease->ResourceAccessSummary();
+        if (!summary || summary->textureEntries.size() != 1u ||
+            summary->textureEntries.front().titleAddr != physical.Va(kBridge)) return false;
+        bool recordedUpload = false;
+        translated_gfx_detail::SyncTranslatedTableUmaTextures(*list, viewTitle, 1u, recordedUpload, nullptr,
+            std::span{&tokens[viewSlot], 1u}, useSummary ? summary.get() : nullptr, useSummary ? lease.Get() : nullptr);
+        return SUCCEEDED(queue.SubmitAndWait(10000u)) && test_fixtures::VerifyTextureSubresourceU32(
+            queue, native.Get(), 0u, word, "SRV follows the authored VA across PFN remap");
+    };
+    CHECK(sync(true, 0x4D4D4D4Du));
+    CHECK(physical.RemapPage(kBridge, 0u, 2u));
+    std::memset(physical.Data(kBridge), 0x63, kPage);
+    CHECK(std::memcmp(&initialToken, &tokens[viewSlot], sizeof(initialToken)) == 0 &&
+          sync(false, 0x63636363u) && physical.Data(kLeft)[0] == std::byte{0x27});
+    return true;
+}
+
 bool RunMixedUmaTextureAliasOracle(ID3D12Device& device, const char* xmemPath)
 {
     PhysicalFixture physical;
@@ -7601,6 +7685,135 @@ bool RunMixedUmaTextureAliasOracle(ID3D12Device& device, const char* xmemPath)
     CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, owner.Get(), 1u, 0x4D4D4D4Du, "peer second slice"));
     CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, mixed.Get(), 0u, 0x27272727u, "mixed aliased first slice"));
     CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, mixed.Get(), 1u, 0x63636363u, "mixed direct second slice"));
+    return true;
+}
+
+bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device)
+{
+    using Bridge = ScarlettDescriptorBridge;
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, registry);
+    auto uploader = ScarlettUmaUploader::Create(&device);
+    test_fixtures::CommandQueueFixture queue;
+    CHECK(registry && resolver && uploader && SUCCEEDED(queue.Initialize(&device)));
+    resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, uploader.get());
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        resolver->Clear();
+        srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    });
+
+    const auto packed = test_fixtures::Texture2DDesc(128u, 128u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 1u);
+    ScarlettTextureLayout layout{};
+    CHECK(ComputeScarlettTextureLayout(packed, layout) == S_OK);
+    test_fixtures::ScopedVirtualAlloc a, b;
+    CHECK(a.Allocate(layout.totalSizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) &&
+          b.Allocate(layout.totalSizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    std::memset(a.Get(), 0x27, layout.totalSizeBytes);
+    std::memset(b.Get(), 0x27, layout.totalSizeBytes);
+
+    Bridge bridge(&device, registry);
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(63u, 0u);
+    bridge.SetDeferredUmaTexMaterializeCallback(
+        [](void* ctx, const Bridge::DeferredUmaTexMirrorDesc& mirror, bool allowCreate,
+           ComPtr<ID3D12Resource>& native, D3D12_SHADER_RESOURCE_VIEW_DESC& srv) noexcept -> HRESULT {
+            auto* cache = static_cast<ScarlettSrvBackingResolver*>(ctx);
+            ScarlettSrvBackingResolver::DeferredUmaTextureDesc request{};
+            request.isDeferred = true;
+            request.titleAddr = mirror.titleAddr;
+            request.backingBytes = mirror.backingBytes;
+            request.scarlettDesc = mirror.scarlettDesc;
+            request.expectedDim = mirror.expectedDim;
+            request.viewDim = mirror.viewDim;
+            request.createFmt = mirror.createFmt;
+            request.viewFmt = mirror.viewFmt;
+            request.width = mirror.width;
+            request.height = mirror.height;
+            request.depthOrArray = mirror.depthOrArray;
+            request.mipLevels = mirror.mipLevels;
+            request.srvMipLevels = mirror.srvMipLevels;
+            const HRESULT hr = allowCreate ? cache->MaterializeDeferredUmaTextureAndUpload(request, native)
+                                           : cache->LookupDeferredUmaTexture(request, native);
+            if (hr != S_OK) return hr;
+            return cache->BuildSrvDescForDeferredUmaTexture(request, native.Get(), srv) ? S_OK : E_FAIL;
+        }, resolver.get());
+    bridge.SetPendingRawMaterializeCallback(
+        [](void* ctx, const Bridge::PendingRawWriteRequest& request, bool /*commitToDestination*/,
+           Bridge::PendingRawMaterializeResult& out) noexcept {
+            if (request.isUav || request.resLen < sizeof(D3D12_RESOURCE_DESC) || request.viewLen < 0x30u) return false;
+            auto& mirror = out.deferredUmaTex;
+            std::memcpy(&mirror.scarlettDesc, request.resBytes, sizeof(mirror.scarlettDesc));
+            std::memcpy(&mirror.titleAddr, request.viewBytes + 0x28u, sizeof(mirror.titleAddr));
+            mirror.backingBytes = static_cast<const ScarlettTextureLayout*>(ctx)->totalSizeBytes;
+            mirror.expectedDim = mirror.scarlettDesc.Dimension;
+            mirror.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+            mirror.createFmt = mirror.viewFmt = mirror.scarlettDesc.Format;
+            mirror.width = static_cast<UINT>(mirror.scarlettDesc.Width);
+            mirror.height = mirror.scarlettDesc.Height;
+            mirror.depthOrArray = mirror.scarlettDesc.DepthOrArraySize;
+            mirror.mipLevels = mirror.scarlettDesc.MipLevels;
+            mirror.srvMipLevels = mirror.scarlettDesc.MipLevels;
+            out.ok = true;
+            out.isDeferredUmaTex = true;
+            return true;
+        }, &layout);
+
+    std::array<Bridge::CpuMirrorToken, 128u> tokens{};
+    const UINT64 base = reinterpret_cast<UINT64>(tokens.data());
+    const UINT increment = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = {base, increment};
+    opts.xboxGpu = opts.xboxCpu;
+    opts.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        static_cast<UINT>(tokens.size()), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    constexpr UINT firstSlot = 80u;
+    CHECK(increment == sizeof(tokens[0]) && SUCCEEDED(bridge.CreateHeap(desc, opts, heap)) &&
+          heap && firstSlot >= heap->DirectVisibleCount());
+    const UINT64 tableTitle = base + UINT64{firstSlot} * increment;
+    const auto writeView = [&](UINT slot, UINT64 va) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = packed.Format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = packed.MipLevels;
+        std::array<uint8_t, 0x30u> bytes{};
+        static_assert(sizeof(srv) == 0x28u);
+        std::memcpy(bytes.data(), &srv, sizeof(srv));
+        std::memcpy(bytes.data() + sizeof(srv), &va, sizeof(va));
+        return SUCCEEDED(bridge.StagePendingRawWrite(tableTitle + UINT64{slot} * increment, false,
+            &packed, static_cast<uint8_t>(sizeof(packed)), bytes.data(), static_cast<uint8_t>(bytes.size())));
+    };
+    CHECK(writeView(0u, a.Address()) && writeView(1u, b.Address()));
+    const auto resolve = [&](ComPtr<Bridge::DynamicTableLease>& lease) {
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        return SUCCEEDED(bridge.ResolveGpuTableForTranslated(tableTitle, 2u, gpu, nullptr, nullptr, nullptr, &lease, true)) && lease;
+    };
+    ComPtr<Bridge::DynamicTableLease> oldLease, newLease;
+    CHECK(resolve(oldLease));
+    const auto oldSummary = oldLease->ResourceAccessSummary();
+    CHECK(oldSummary && oldSummary->textureEntries.size() == 2u);
+    ID3D12Resource* const oldResource = oldSummary->textureEntries[0].resource;
+    CHECK(oldResource && oldSummary->textureEntries[1].resource == oldResource);
+
+    // B changes after its SRV was published. Only production maintenance and
+    // descriptor resolution may observe that write, not a manual lookup of B.
+    std::memset(b.Get(), 0x63, layout.totalSizeBytes);
+    srv_backing::XcrdapiDirtyRangeTracker::Instance().RecordCpuWriteRange(b.Address(), layout.totalSizeBytes);
+    srv_backing::StreamingRecheckTelemetry telemetry{};
+    std::vector<UINT64> rebind;
+    srv_backing::StreamingRecheckResolverRegistry::Instance().RunForOwner(resolver.get(), 1u, 0ull,
+        ::GetTickCount64(), rebind, telemetry);
+    CHECK(rebind.size() == 1u && rebind.front() == b.Address());
+    bridge.NotifyTitleVaResourceCreated(rebind.front(), 0ull);
+    CHECK(resolve(newLease) && newLease.Get() != oldLease.Get());
+    const auto newSummary = newLease->ResourceAccessSummary();
+    CHECK(newSummary && newSummary->textureEntries.size() == 2u);
+    ID3D12Resource* const updated = newSummary->textureEntries[1].resource;
+    CHECK(newSummary->textureEntries[0].resource == oldResource && updated && updated != oldResource);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, oldResource, 0u, 0x27272727u, "old table lease and unchanged A pixels"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, updated, 0u, 0x63636363u, "new descriptor points to B pixels"));
     return true;
 }
 
@@ -8550,6 +8763,9 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("shared-texture-source-retarget",
         "Copy-on-write retargets the remaining UMA binding without changing its GPU pixels",
         [](ID3D12Device& dev) { return RunSharedTextureSourceRetargetOracle(dev); }, "texture-alias,streaming-recheck"));
+    cases.push_back(makeGpu("shared-texture-descriptor-rebind",
+        "A write to a materialized shared binding refreshes that descriptor while the old lease stays valid",
+        [](ID3D12Device& dev) { return RunSharedTextureDescriptorRebindOracle(dev); }, "texture-alias,streaming-recheck"));
     cases.push_back(makeGpu("transient-ring-probe", "Partial-overlap transient ring routing & zero-TTL non-XMem probe",
         [](ID3D12Device& dev) { return RunTransientRingAndNonXmemProbeOracle(dev); }, "texture-layout"));
     cases.push_back(makeGpu("tiled-tex1d-layout-and-readback",
@@ -8593,6 +8809,11 @@ std::vector<CaseSpec> BuildCaseRegistry()
         }});
 
     // Native GPU + XMem physical-alias cases (group: alias).
+    cases.push_back(makeAlias("texture-view-pfn-remap", "Materialized SRV uses its own source before and after a PFN remap",
+        [](SuiteFixtureState& state) {
+            return RunTextureViewPfnRemapOracle(*state.device.Get(),
+                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str());
+        }));
     cases.push_back(makeAlias("mixed-uma-texture-alias", "A peer window with a different tail keeps its own UMA pixels",
         [](SuiteFixtureState& state) {
             return RunMixedUmaTextureAliasOracle(*state.device.Get(),
