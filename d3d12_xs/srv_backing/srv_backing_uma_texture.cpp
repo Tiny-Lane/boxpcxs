@@ -1,4 +1,5 @@
 #include "../scarlett_srv_backing.h"
+#include "../scarlett_gpu_written_tracker.h"
 #include "../core/uma/uma_budget_trim.h"
 
 #include <memory>
@@ -335,6 +336,70 @@ struct UmaTextureLifecycleHelper {
         return UmaTextureCoherencyCache::Instance().Lookup(resource, current) && current.titleAddr == titleAddr;
     }
 
+    // Cross-VA content sharing is only sound when every later independent
+    // write is observable: the XCRDAPI write-notification channel must be
+    // connected, and the candidate must not be GPU-written or under an
+    // unproven migration ownership. Same-VA reloads and kept-only hits are
+    // exempt at the call sites because their refresh paths already observe
+    // writes directly.
+    static bool CrossVaContentSharingProven(ID3D12Resource* candidate) noexcept
+    {
+        if (!candidate) return false;
+        auto& xcrdapiTracker = XcrdapiDirtyRangeTracker::Instance();
+        xcrdapiTracker.DrainThrottled();
+        if (!xcrdapiTracker.IsConnected()) return false;
+        auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
+        if (gpuTracker.HasUnprovenMigrationOwnership(candidate)) return false;
+        return gpuTracker.QueryOwnership(candidate).ownership ==
+            pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned;
+    }
+
+    // Releases a content binding acquired moments earlier when the sharing
+    // gate rejects the actually-acquired candidate after a raced replacement.
+    static void ReleaseAcquiredContentBinding(ScarlettSrvBackingResolver& self,
+        const std::shared_ptr<HostedUmaTexture>& hosted, UINT64 curFrame) noexcept
+    {
+        if (!hosted) return;
+        // ReleaseBinding may detach the resource from hosted into the
+        // dropped list; hold the pointer and a reference for erasure/eviction.
+        Microsoft::WRL::ComPtr<ID3D12Resource> resourceKeepAlive = hosted->resource;
+        ID3D12Resource* const resourcePtr = resourceKeepAlive.Get();
+        bool becameUnreferenced = false, enteredKept = false;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> dropped;
+        UINT64 droppedBytes = 0ull;
+        TextureContentStore::Instance().ReleaseBinding(
+            hosted, curFrame, (std::numeric_limits<UINT64>::max)(), /*allowKeep=*/true,
+            dropped, droppedBytes, becameUnreferenced, enteredKept);
+        if (!becameUnreferenced || enteredKept) return;
+        ScarlettSrvBackingResolver::TextureEvictionFn evictFn = nullptr;
+        void* evictCtx = nullptr;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedRetired;
+        UINT64 droppedTexBytes = 0ull, droppedBufBytes = 0ull;
+        {
+            std::lock_guard<std::mutex> lock(self.mutex_);
+            evictFn = self.textureEvictionFn_;
+            evictCtx = self.textureEvictionCtx_;
+            if (resourcePtr) EraseUnreferencedTextureCachesLocked(self, resourcePtr);
+            if (!dropped.empty()) {
+                const UINT64 perB = droppedBytes / dropped.size();
+                UINT64 rem = droppedBytes;
+                for (auto& r : dropped) {
+                    const UINT64 b = (&r == &dropped.back()) ? rem : perB;
+                    rem = (rem >= b) ? (rem - b) : 0ull;
+                    self.RetireResourceLocked(std::move(r), b, true,
+                        &droppedRetired, &droppedTexBytes, &droppedBufBytes);
+                }
+            }
+            self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotLiveBytes(&self);
+            self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
+        }
+        droppedRetired.clear();
+        if (evictFn && resourcePtr) {
+            ScarlettDescriptorBridge::ScopedEvictionEpochBatch epochBatch;
+            evictFn(evictCtx, resourcePtr);
+        }
+    }
+
     static std::shared_ptr<PhysicalMemoryAccount> SnapshotAccount(ScarlettSrvBackingResolver& self) noexcept
     {
         std::lock_guard<std::mutex> lock(self.mutex_);
@@ -429,10 +494,32 @@ struct UmaTextureLifecycleHelper {
         std::shared_ptr<HostedUmaTexture> newHosted;
         bool reusedFromStore = false;
         bool reusedWasKept = false;
-        if (hasContentDigest &&
-            TextureContentStore::Instance().AcquireByContentKey(newContentKey, req.curFrame, newHosted, reusedWasKept) &&
-            newHosted && newHosted->resource) {
-            reusedFromStore = true;
+        if (hasContentDigest) {
+            for (int attempt = 0; attempt < 3 && !reusedFromStore; ++attempt) {
+                std::shared_ptr<HostedUmaTexture> candidate;
+                bool candidateWasKept = false;
+                if (!TextureContentStore::Instance().PeekByContentKey(newContentKey, candidate, candidateWasKept) ||
+                    !candidate || !candidate->resource) {
+                    break;
+                }
+                if (!candidateWasKept && newContentKey.clampedTitleAddr == 0ull &&
+                    !CrossVaContentSharingProven(candidate->resource.Get())) {
+                    break;
+                }
+                if (!TextureContentStore::Instance().AcquireByContentKey(newContentKey, req.curFrame, newHosted, reusedWasKept) ||
+                    !newHosted || !newHosted->resource) {
+                    break;
+                }
+                if (newHosted == candidate) {
+                    reusedFromStore = true;
+                } else if (reusedWasKept || newContentKey.clampedTitleAddr != 0ull ||
+                    CrossVaContentSharingProven(newHosted->resource.Get())) {
+                    reusedFromStore = true;
+                } else {
+                    ReleaseAcquiredContentBinding(self, newHosted, req.curFrame);
+                    newHosted.reset();
+                }
+            }
         }
 
         Microsoft::WRL::ComPtr<ID3D12Resource> upgradedTex;
@@ -616,6 +703,8 @@ struct UmaTextureLifecycleHelper {
                 return out;
             }
             upUploadedOk = true;
+            // Registration stays unconditional so kept parking works without
+            // write-notification proof; cross-VA admission is gated on acquire.
             newHosted = TextureContentStore::Instance().RegisterNewHosted(
                 &self, self.device_.Get(), upgradedTex, upVramBytes, req.newBaseMip, req.effectiveMips,
                 (hasContentDigest && !upHasZeroSubres) ? &newContentKey : nullptr,
@@ -1305,8 +1394,33 @@ struct UmaTextureLifecycleHelper {
                     contentDigestLo, contentDigestHi);
                 std::shared_ptr<HostedUmaTexture> reusedHosted;
                 bool wasKept = false;
-                if (TextureContentStore::Instance().AcquireByContentKey(contentKey, curFrame, reusedHosted, wasKept) &&
-                    reusedHosted && reusedHosted->resource) {
+                bool acquiredContent = false;
+                for (int attempt = 0; attempt < 3 && !acquiredContent; ++attempt) {
+                    std::shared_ptr<HostedUmaTexture> candidate;
+                    bool candidateWasKept = false;
+                    if (!TextureContentStore::Instance().PeekByContentKey(contentKey, candidate, candidateWasKept) ||
+                        !candidate || !candidate->resource) {
+                        break;
+                    }
+                    if (!candidateWasKept && contentKey.clampedTitleAddr == 0ull &&
+                        !CrossVaContentSharingProven(candidate->resource.Get())) {
+                        break;
+                    }
+                    if (!TextureContentStore::Instance().AcquireByContentKey(contentKey, curFrame, reusedHosted, wasKept) ||
+                        !reusedHosted || !reusedHosted->resource) {
+                        break;
+                    }
+                    if (reusedHosted == candidate) {
+                        acquiredContent = true;
+                    } else if (wasKept || contentKey.clampedTitleAddr != 0ull ||
+                        CrossVaContentSharingProven(reusedHosted->resource.Get())) {
+                        acquiredContent = true;
+                    } else {
+                        ReleaseAcquiredContentBinding(self, reusedHosted, curFrame);
+                        reusedHosted.reset();
+                    }
+                }
+                if (acquiredContent) {
                     const UINT64 reusedHeld = ComputeHeldBytesForBaseMip(req.layout, reusedHosted->allocatedBaseMip);
                     self.InsertOrReuseUmaTexture(req.key, reusedHosted, /*isNewlyAllocated=*/false, req.isPinned,
                         MakeUmaTextureMeta(req.titleAddr, static_cast<UINT64>(req.layout.totalSizeBytes),
@@ -1549,6 +1663,8 @@ struct UmaTextureLifecycleHelper {
             hasContentDigest && fullyUploadedClean && uploadedMinMip == allocatedBaseMip;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedSuperseded;
         UINT64 droppedSupersededBytes = 0ull;
+        // Registration stays unconditional so kept parking works without
+        // write-notification proof; cross-VA admission is gated on acquire.
         auto newHosted = TextureContentStore::Instance().RegisterNewHosted(
             &self, self.device_.Get(), std::move(created), vramBytes, allocatedBaseMip, req.effectiveMips,
             exactContentUploaded ? &contentKey : nullptr,

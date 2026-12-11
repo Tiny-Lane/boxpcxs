@@ -133,6 +133,27 @@ public:
         return true;
     }
 
+    // Lookup without binding. Pair with an identity check after
+    // AcquireByContentKey when reuse must be gated on candidate state.
+    bool PeekByContentKey(
+        const TextureContentKey& key,
+        std::shared_ptr<HostedUmaTexture>& outHosted,
+        bool& outWasKept) noexcept
+    {
+        outHosted.reset();
+        outWasKept = false;
+        if (!key.owner) return false;
+        pc_compat::SrwSharedGuard guard(lock_);
+        const auto it = byContent_.find(key);
+        if (it == byContent_.end() || !it->second || !it->second->resource) {
+            return false;
+        }
+        outHosted = it->second;
+        outWasKept = it->second->inKept ||
+            it->second->activeBindings.load(std::memory_order_acquire) == 0u;
+        return true;
+    }
+
     bool BindExistingHosted(
         const std::shared_ptr<HostedUmaTexture>& hosted,
         UINT64 curFrame) noexcept

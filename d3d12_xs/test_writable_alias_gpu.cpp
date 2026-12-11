@@ -55,6 +55,16 @@ namespace pc_compat {
 namespace srv_backing {
 struct XcrdapiDirtyRangeTrackerTestAccess {
     XcrdapiDirtyRangeTracker tracker;
+
+    // Returns the previous state; caller restores it (scope-exit) so the
+    // singleton connection proof is explicit per test.
+    static bool SetSingletonConnected(bool value) noexcept
+    {
+        auto& singleton = XcrdapiDirtyRangeTracker::Instance();
+        const bool prev = singleton.callbackConnected_.load(std::memory_order_acquire);
+        singleton.callbackConnected_.store(value, std::memory_order_release);
+        return prev;
+    }
 };
 } // namespace srv_backing
 
@@ -8088,6 +8098,12 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
         resolver->Clear();
         srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
     });
+    // Cross-VA content sharing requires the write-notification proof.
+    const bool prevConnected =
+        srv_backing::XcrdapiDirtyRangeTrackerTestAccess::SetSingletonConnected(true);
+    const auto connectedRestore = test_fixtures::MakeScopeExit([&]() noexcept {
+        (void)srv_backing::XcrdapiDirtyRangeTrackerTestAccess::SetSingletonConnected(prevConnected);
+    });
 
     const auto packed = test_fixtures::Texture2DDesc(128u, 128u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 1u);
     ScarlettTextureLayout layout{};
@@ -8302,6 +8318,12 @@ bool RunSharedTextureSourceRetargetOracle(ID3D12Device& device)
         resolver->Clear();
         srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
     });
+    // Cross-VA content sharing requires the write-notification proof.
+    const bool prevConnected =
+        srv_backing::XcrdapiDirtyRangeTrackerTestAccess::SetSingletonConnected(true);
+    const auto connectedRestore = test_fixtures::MakeScopeExit([&]() noexcept {
+        (void)srv_backing::XcrdapiDirtyRangeTrackerTestAccess::SetSingletonConnected(prevConnected);
+    });
 
     ScarlettSrvBackingResolver::DeferredUmaTextureDesc aView{};
     aView.isDeferred = true;
@@ -8351,6 +8373,68 @@ bool RunSharedTextureSourceRetargetOracle(ID3D12Device& device)
     std::vector<UINT64> rebind;
     rechecks.DrainPendingRebindVas(resolver.get(), rebind);
     CHECK(std::find(rebind.begin(), rebind.end(), a.Address()) != rebind.end());
+    return true;
+}
+
+bool RunSharedTextureUnconnectedIndependentOracle(ID3D12Device& device)
+{
+    const auto desc = test_fixtures::Texture2DDesc(128u, 128u, DXGI_FORMAT_R8G8B8A8_UNORM, 2u, 1u);
+    ScarlettTextureLayout layout{};
+    CHECK(ComputeScarlettTextureLayout(desc, layout) == S_OK && layout.pattern2d &&
+          layout.totalSizeBytes >= srv_backing::kMipOnDemandMinTotalBytes);
+    test_fixtures::ScopedVirtualAlloc a, b;
+    CHECK(a.Allocate(layout.totalSizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) &&
+          b.Allocate(layout.totalSizeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    constexpr int original = 0x27, changed = 0x4D;
+    std::memset(a.Get(), original, layout.totalSizeBytes);
+    std::memset(b.Get(), original, layout.totalSizeBytes);
+    auto uploader = ScarlettUmaUploader::Create(&device);
+    auto resolver = ScarlettSrvBackingResolver::Create(&device, nullptr);
+    test_fixtures::CommandQueueFixture queue;
+    CHECK(uploader && resolver && SUCCEEDED(queue.Initialize(&device)));
+    resolver->SetTextureUploader(&ScarlettUmaUploader::UploadTextureCallback, uploader.get());
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept {
+        resolver->Clear();
+        srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
+    });
+    // Without write-notification proof, identical content at two VAs must
+    // not share a backing: a silent write to one VA stays invisible to the
+    // other resource.
+    const bool prevConnected =
+        srv_backing::XcrdapiDirtyRangeTrackerTestAccess::SetSingletonConnected(false);
+    const auto connectedRestore = test_fixtures::MakeScopeExit([&]() noexcept {
+        (void)srv_backing::XcrdapiDirtyRangeTrackerTestAccess::SetSingletonConnected(prevConnected);
+    });
+
+    ScarlettSrvBackingResolver::DeferredUmaTextureDesc aView{};
+    aView.isDeferred = true;
+    aView.titleAddr = a.Address();
+    aView.backingBytes = layout.totalSizeBytes;
+    aView.scarlettDesc = desc;
+    aView.createFmt = aView.viewFmt = desc.Format;
+    aView.expectedDim = desc.Dimension;
+    aView.viewDim = D3D12_SRV_DIMENSION_TEXTURE2D;
+    aView.width = static_cast<UINT>(desc.Width);
+    aView.height = desc.Height;
+    aView.depthOrArray = desc.DepthOrArraySize;
+    aView.mipLevels = desc.MipLevels;
+    aView.srvMipLevels = desc.MipLevels;
+    auto bView = aView;
+    bView.titleAddr = b.Address();
+    ComPtr<ID3D12Resource> aInitial, bInitial, aChanged;
+    CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(aView, aInitial) == S_OK && aInitial &&
+          resolver->MaterializeDeferredUmaTextureAndUpload(bView, bInitial) == S_OK && bInitial &&
+          aInitial.Get() != bInitial.Get());
+    std::memset(a.Get(), changed, layout.totalSizeBytes);
+    // The silent write is observed by the digest recheck, which only runs
+    // after the recency frame advances (same pattern as mip-overlap-copy).
+    srv_backing::UmaTextureRecencyTracker::Instance().UpdateCurrentFrame(
+        srv_backing::UmaTextureRecencyTracker::Instance().CurrentFrame() + 1ull);
+    CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(aView, aChanged) == S_OK && aChanged);
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, aChanged.Get(), 0u, 0x4D4D4D4Du,
+        "unconnected A uses new bytes"));
+    CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, bInitial.Get(), 0u, 0x27272727u,
+        "unconnected B retains original bytes"));
     return true;
 }
 
@@ -9242,6 +9326,9 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("shared-texture-descriptor-rebind",
         "A write to a materialized shared binding refreshes that descriptor while the old lease stays valid",
         [](ID3D12Device& dev) { return RunSharedTextureDescriptorRebindOracle(dev); }, "texture-alias,streaming-recheck"));
+    cases.push_back(makeGpu("shared-texture-unconnected-independent-backing",
+        "Without write-notification proof identical content at two VAs keeps independent backings",
+        [](ID3D12Device& dev) { return RunSharedTextureUnconnectedIndependentOracle(dev); }, "texture-alias,streaming-recheck"));
     cases.push_back(makeGpu("transient-ring-probe", "Partial-overlap transient ring routing & zero-TTL non-XMem probe",
         [](ID3D12Device& dev) { return RunTransientRingAndNonXmemProbeOracle(dev); }, "texture-layout"));
     cases.push_back(makeGpu("tiled-tex1d-layout-and-readback",
