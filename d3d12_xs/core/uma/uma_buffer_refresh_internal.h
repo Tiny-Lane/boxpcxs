@@ -718,6 +718,22 @@ struct BindlessDeferredAccessPlan {
     std::vector<DeferredBufferRef> refs;
 };
 
+struct SubmissionUmaAccessRefs {
+    std::vector<DeferredBufferRef> ranges;
+    std::vector<std::shared_ptr<const BindlessDeferredAccessPlan>> bindlessPlans;
+
+    void Clear() noexcept
+    {
+        ranges.clear();
+        bindlessPlans.clear();
+    }
+
+    [[nodiscard]] bool Empty() const noexcept
+    {
+        return ranges.empty() && bindlessPlans.empty();
+    }
+};
+
 struct ThreadStagingBlock {
     std::mutex stateMutex;
     ID3D12Device* device = nullptr;
@@ -1060,7 +1076,7 @@ bool InitializeBufferRecordLocked(
 HRESULT CollectSubmissionBatchForLists(
     ID3D12Device* device,
     std::span<const UmaSubmittedListKey> submittedLists,
-    std::vector<DeferredBufferRef>* outRefs,
+    SubmissionUmaAccessRefs* outAccess,
     std::vector<DeferredGpuWriteRange>* outGpuWrites) noexcept;
 
 void MergeGpuWriteRangesInPlace(std::vector<DeferredGpuWriteRange>& writes) noexcept;

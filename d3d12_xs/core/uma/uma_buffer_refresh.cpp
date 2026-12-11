@@ -5105,82 +5105,57 @@ HRESULT BuildSubmissionUmaPlan(
     const bool profEnabled = IsUmaPhaseProfileEnabled();
     const UINT64 colStart = profEnabled ? UmaQpcNow() : 0ull;
     const bool collectUma = (desktopDevice != nullptr) && UmaBufferRefreshEnabled();
-    static thread_local std::vector<DeferredBufferRef> refs;
-    // Single bucket-lock pass collects BOTH deferred UMA buffer refs and GPU buffer writes.
+    static thread_local SubmissionUmaAccessRefs access;
+    static thread_local std::vector<const DeferredBufferRef*> orderedRefs;
+    // Read each bucket once. Shared access plans are retained rather than
+    // expanded under a recording's bucket lock.
     const HRESULT collectionHr = CollectSubmissionBatchForLists(
-        desktopDevice, submittedLists, collectUma ? &refs : nullptr, &outPlan.gpuWrites);
+        desktopDevice, submittedLists, collectUma ? &access : nullptr, &outPlan.gpuWrites);
     if (FAILED(collectionHr)) return collectionHr;
     MergeGpuWriteRangesInPlace(outPlan.gpuWrites);
 
-    if (!collectUma || refs.empty()) {
+    if (!collectUma || access.Empty()) {
         if (profEnabled) {
             g_stats.profSyncCollectTicks.fetch_add(UmaQpcNow() - colStart, std::memory_order_relaxed);
         }
         return S_OK;
     }
 
-    // Sort and coalesce duplicate/overlapping buffer ranges ONCE across the entire batch.
-    if (refs.size() > 1u) {
-        std::sort(
-            refs.begin(), refs.end(),
-            [](const DeferredBufferRef& a, const DeferredBufferRef& b) noexcept {
-                if (a.nativeBuffer != b.nativeBuffer) {
-                    return a.nativeBuffer < b.nativeBuffer;
-                }
-                if (a.requireGpuReadOnlyUpload != b.requireGpuReadOnlyUpload) {
-                    return a.requireGpuReadOnlyUpload < b.requireGpuReadOnlyUpload;
-                }
-                if (a.binding.token != b.binding.token) {
-                    return a.binding.token < b.binding.token;
-                }
-                if (a.begin != b.begin) {
-                    return a.begin < b.begin;
-                }
-                return a.end < b.end;
-            });
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < refs.size(); ) {
-            auto merged = std::move(refs[i++]);
-            bool allowGapMerge = !merged.requireGpuReadOnlyUpload && merged.backingBytes <= kTitlePageBytes;
-            if (!merged.requireGpuReadOnlyUpload && !allowGapMerge &&
-                merged.backingBytes <= kWholeBufferSyncCapBytes) {
-                if (auto mRec = merged.record.lock()) {
-                    const uint8_t dom = mRec->domainSnapshot.load(std::memory_order_acquire);
-                    allowGapMerge =
-                        (dom == static_cast<uint8_t>(SyncDomain::XmemWriteWatch) ||
-                         dom == static_cast<uint8_t>(SyncDomain::NativeWriteWatch));
-                }
+    const auto lessRange = [](const DeferredBufferRef& a, const DeferredBufferRef& b) noexcept {
+        if (a.nativeBuffer != b.nativeBuffer) return a.nativeBuffer < b.nativeBuffer;
+        if (a.requireGpuReadOnlyUpload != b.requireGpuReadOnlyUpload)
+            return a.requireGpuReadOnlyUpload < b.requireGpuReadOnlyUpload;
+        if (a.binding.token != b.binding.token) return a.binding.token < b.binding.token;
+        if (a.begin != b.begin) return a.begin < b.begin;
+        return a.end < b.end;
+    };
+    const auto sameBacking = [](const DeferredBufferRef& a, const DeferredBufferRef& b) noexcept {
+        return a.nativeBuffer == b.nativeBuffer && a.titleBaseAddr == b.titleBaseAddr &&
+            a.backingBytes == b.backingBytes && a.requireGpuReadOnlyUpload == b.requireGpuReadOnlyUpload &&
+            a.binding == b.binding && a.recordRaw == b.recordRaw &&
+            !a.record.owner_before(b.record) && !b.record.owner_before(a.record);
+    };
+    const auto appendMergedEntries = [&](size_t count, auto refAt) {
+        for (size_t i = 0u; i < count;) {
+            auto& ref = refAt(i++);
+            auto rec = ref.record.lock();
+            if (!rec) continue;
+
+            // Keep the same record pin for the gap policy and final entry.
+            // Sorted ranges have the earliest begin for this merged interval.
+            UINT64 end = ref.end;
+            bool allowGapMerge = !ref.requireGpuReadOnlyUpload && ref.backingBytes <= kTitlePageBytes;
+            if (i < count && !ref.requireGpuReadOnlyUpload && !allowGapMerge &&
+                ref.backingBytes <= kWholeBufferSyncCapBytes) {
+                const uint8_t dom = rec->domainSnapshot.load(std::memory_order_acquire);
+                allowGapMerge = dom == static_cast<uint8_t>(SyncDomain::XmemWriteWatch) ||
+                    dom == static_cast<uint8_t>(SyncDomain::NativeWriteWatch);
             }
-            while (i < refs.size() &&
-                   refs[i].nativeBuffer == merged.nativeBuffer &&
-                   refs[i].titleBaseAddr == merged.titleBaseAddr &&
-                   refs[i].backingBytes == merged.backingBytes &&
-                   refs[i].requireGpuReadOnlyUpload == merged.requireGpuReadOnlyUpload &&
-                   refs[i].binding == merged.binding &&
-                   refs[i].recordRaw == merged.recordRaw &&
-                   !refs[i].record.owner_before(merged.record) &&
-                   !merged.record.owner_before(refs[i].record) &&
-                   (allowGapMerge || refs[i].begin <= merged.end)) {
-                merged.begin = (std::min)(merged.begin, refs[i].begin);
-                merged.end = (std::max)(merged.end, refs[i].end);
+            while (i < count && (allowGapMerge || refAt(i).begin <= end) && sameBacking(ref, refAt(i))) {
+                end = (std::max)(end, refAt(i).end);
                 ++i;
             }
-            if (merged.end > merged.begin) {
-                refs[writeIdx++] = std::move(merged);
-            }
-        }
-        refs.resize(writeIdx);
-    }
-
-    // Pin each coalesced BufferSyncRecord ONCE and filter out dead/non-current/skip entries.
-    try {
-        outPlan.entries.reserve(refs.size());
-        for (auto& ref : refs) {
-            if (ref.end <= ref.begin || !ref.nativeBuffer) {
-                continue;
-            }
-            auto rec = ref.record.lock();
-            if (!rec || !rec->alive.load(std::memory_order_acquire) ||
+            if (end <= ref.begin || !ref.nativeBuffer || !rec->alive.load(std::memory_order_acquire) ||
                 rec->nativeBuffer != ref.nativeBuffer ||
                 rec->bindlessSkipKind.load(std::memory_order_acquire) != 0u ||
                 !ref.binding.IsCurrent(ref.nativeBuffer)) {
@@ -5192,16 +5167,38 @@ HRESULT BuildSubmissionUmaPlan(
                 ref.titleBaseAddr,
                 ref.backingBytes,
                 ref.begin,
-                ref.end,
+                end,
                 ref.requireGpuReadOnlyUpload,
                 std::move(ref.binding)});
         }
+    };
+    try {
+        if (access.bindlessPlans.empty()) {
+            std::sort(access.ranges.begin(), access.ranges.end(), lessRange);
+            appendMergedEntries(access.ranges.size(), [&](size_t i) -> DeferredBufferRef& { return access.ranges[i]; });
+        } else {
+            // Only order borrowed references when immutable plans participate.
+            // The retained plans and local ranges keep every pointer valid.
+            size_t count = access.ranges.size();
+            for (const auto& plan : access.bindlessPlans) count += plan->refs.size();
+            orderedRefs.reserve(count);
+            for (const auto& ref : access.ranges) orderedRefs.push_back(&ref);
+            for (const auto& plan : access.bindlessPlans) {
+                for (const auto& ref : plan->refs) orderedRefs.push_back(&ref);
+            }
+            std::sort(orderedRefs.begin(), orderedRefs.end(), [&](const auto* a, const auto* b) noexcept {
+                return lessRange(*a, *b);
+            });
+            appendMergedEntries(orderedRefs.size(), [&](size_t i) -> const DeferredBufferRef& { return *orderedRefs[i]; });
+        }
     } catch (...) {
-        refs.clear();
+        orderedRefs.clear();
+        access.Clear();
         outPlan.Clear();
         return E_OUTOFMEMORY;
     }
-    refs.clear();
+    orderedRefs.clear();
+    access.Clear();
 
     outPlan.mappingGen = QueryXMemMappingGenerationFast();
     if (buildReadbackWaitRanges && !outPlan.entries.empty()) {

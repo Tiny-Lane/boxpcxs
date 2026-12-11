@@ -681,19 +681,18 @@ public:
     HRESULT CollectBatchForLists(
         ID3D12Device* device,
         std::span<const UmaSubmittedListKey> submittedLists,
-        std::vector<uma_refresh_detail::DeferredBufferRef>* outRefs,
+        uma_refresh_detail::SubmissionUmaAccessRefs* outAccess,
         std::vector<DeferredGpuWriteRange>* outGpuWrites) noexcept
     {
-        if (outRefs) {
-            outRefs->clear();
+        if (outAccess) {
+            outAccess->Clear();
         }
         if (outGpuWrites) {
             outGpuWrites->clear();
         }
-        if (submittedLists.empty() || (!outRefs && !outGpuWrites)) {
+        if (submittedLists.empty() || (!outAccess && !outGpuWrites)) {
             return S_OK;
         }
-        std::vector<std::shared_ptr<const uma_refresh_detail::BindlessDeferredAccessPlan>> seenBindlessPlans;
         const UINT64 seq = touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
         for (const auto& req : submittedLists) {
             if (!req.listKey) {
@@ -715,7 +714,7 @@ public:
                 (req.listGeneration == 0ull || bucket->listGeneration == req.listGeneration);
             const bool deviceOk = (!device || !bucket->device || bucket->device == device);
             if (identityOk && genOk && deviceOk) {
-                const bool readRefs = outRefs && (!bucket->refs.empty() || !bucket->bindlessPlans.empty());
+                const bool readRefs = outAccess && (!bucket->refs.empty() || !bucket->bindlessPlans.empty());
                 const bool readWrites = outGpuWrites && !bucket->gpuWrites.empty();
                 try {
 #if defined(BOXPCXS_TEST_FAULT_INJECTION)
@@ -724,21 +723,19 @@ public:
                     }
 #endif
                     if (readRefs) {
-                        outRefs->reserve(outRefs->size() + bucket->refs.size());
+                        auto& ranges = outAccess->ranges;
+                        ranges.reserve(ranges.size() + bucket->refs.size());
                         for (const auto& r : bucket->refs) {
                             if (!r.record.expired()) {
-                                outRefs->push_back(r);
+                                ranges.push_back(r);
                             }
                         }
-                        // Batch only the plans actually referenced by its lists.
-                        // Keep each snapshot alive until its identity is no longer used for deduplication.
+                        // Retain each immutable plan once. Visit its ranges after
+                        // releasing the bucket, even if another list drops it.
+                        auto& bindlessPlans = outAccess->bindlessPlans;
                         for (const auto& plan : bucket->bindlessPlans) {
-                            if (std::find(seenBindlessPlans.begin(), seenBindlessPlans.end(), plan) !=
-                                seenBindlessPlans.end()) continue;
-                            seenBindlessPlans.push_back(plan);
-                            outRefs->reserve(outRefs->size() + plan->refs.size());
-                            for (const auto& r : plan->refs) {
-                                if (!r.record.expired()) outRefs->push_back(r);
+                            if (std::find(bindlessPlans.begin(), bindlessPlans.end(), plan) == bindlessPlans.end()) {
+                                bindlessPlans.push_back(plan);
                             }
                         }
                     }
@@ -749,7 +746,7 @@ public:
                 } catch (...) {
                     ReleaseSRWLockShared(&bucket->lock);
                     // A partial batch cannot prove upload and producer coverage.
-                    if (outRefs) outRefs->clear();
+                    if (outAccess) outAccess->Clear();
                     if (outGpuWrites) outGpuWrites->clear();
                     return E_OUTOFMEMORY;
                 }
@@ -2120,10 +2117,10 @@ bool RecordBindlessDeferredAccess(
 HRESULT CollectSubmissionBatchForLists(
     ID3D12Device* device,
     std::span<const UmaSubmittedListKey> submittedLists,
-    std::vector<DeferredBufferRef>* outRefs,
+    SubmissionUmaAccessRefs* outAccess,
     std::vector<DeferredGpuWriteRange>* outGpuWrites) noexcept
 {
-    return ListDeferredRefRegistry::Instance().CollectBatchForLists(device, submittedLists, outRefs, outGpuWrites);
+    return ListDeferredRefRegistry::Instance().CollectBatchForLists(device, submittedLists, outAccess, outGpuWrites);
 }
 
 void MergeGpuWriteRangesInPlace(std::vector<DeferredGpuWriteRange>& writes) noexcept

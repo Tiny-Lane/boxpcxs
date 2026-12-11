@@ -1,6 +1,7 @@
 #include "../integration/uma_coherency_common.h"
 #include "../fixtures/device_fixture.h"
 #include "../../../common/scarlett_native_unwrap.h"
+#include "../../core/uma/uma_buffer_refresh_internal.h"
 #include "../../memory/page_directory_test_access.h"
 #include "c01_c06_p03_queue_oracles.h"
 
@@ -2187,6 +2188,26 @@ int RunSubmissionPlanAndAliasFastSkip()
         return 1;
     }
 
+    // Both recordings share an immutable range that overlaps the ordinary
+    // references and extends the submitted interval.
+    constexpr UINT64 kSharedEnd = 16384ull;
+    const uma_refresh_detail::ThreadLocalScratch::CoalescedBufferSpan sharedSpan{
+        bufA.Get(), titleVaA, kTitleBytes, 8192ull, kSharedEnd, 0ull, 0ull, false};
+    uma_refresh_detail::DeferredBufferRef sharedRef{};
+    const auto captured = uma_refresh_detail::CaptureBindlessDeferredBufferRef(ctxA, sharedSpan, sharedRef);
+    if (captured.status != UmaBufferRefreshStatus::UpToDate || sharedRef.nativeBuffer != bufA.Get()) {
+        std::puts("FAIL: PhaseB shared bindless range capture failed");
+        return 1;
+    }
+    auto sharedPlan = std::make_shared<uma_refresh_detail::BindlessDeferredAccessPlan>();
+    sharedPlan->refs.push_back(std::move(sharedRef));
+    std::weak_ptr<void> bucketA, bucketB;
+    if (!uma_refresh_detail::RecordBindlessDeferredAccess(ctxA, bucketA, sharedPlan) ||
+        !uma_refresh_detail::RecordBindlessDeferredAccess(ctxB, bucketB, sharedPlan)) {
+        std::puts("FAIL: PhaseB shared bindless range registration failed");
+        return 1;
+    }
+
     // 2. P0-R2: RecordListDeferredLeaseUavWrites + RecordListDeferredGpuWriteRange merge & publish.
     constexpr UINT kBridgeSlots = 256u;
     constexpr UINT kBridgeStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
@@ -2247,11 +2268,11 @@ int RunSubmissionPlanAndAliasFastSkip()
         {listKeyB, 9002ull, 1ull},
     };
     SubmissionUmaPlan plan{};
-    BuildSubmissionUmaPlan(device.Get(), submitted, /*buildReadbackWaitRanges=*/true, plan);
-    if (plan.entries.size() != 1u ||
+    if (FAILED(BuildSubmissionUmaPlan(device.Get(), submitted, /*buildReadbackWaitRanges=*/true, plan)) ||
+        plan.entries.size() != 1u ||
         plan.entries[0].nativeBuffer != bufA.Get() ||
         plan.entries[0].begin != 0ull ||
-        plan.entries[0].end < 12288ull ||
+        plan.entries[0].end != kSharedEnd ||
         plan.readbackWaitRanges.empty() ||
         plan.gpuWrites.size() != 1u ||
         plan.gpuWrites[0].resource != uavBuf.Get() ||
