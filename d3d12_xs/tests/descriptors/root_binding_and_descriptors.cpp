@@ -193,15 +193,18 @@ int RunGfxSharedTableScan()
         return 2;
     }
 
-    std::array<Bridge::CpuMirrorToken, 24u> tokens{};
+    constexpr UINT kLogicalSlots = 128u;
+    constexpr UINT kOverflowTable = 80u;
+    std::array<Bridge::CpuMirrorToken, kLogicalSlots> tokens{};
     const auto base = reinterpret_cast<UINT64>(tokens.data());
     Bridge bridge(device.Get());
     bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(63u, 0u);
     Bridge::HeapOptions opts{};
     opts.xboxCpu = {base, inc};
     opts.xboxGpu = {base, inc};
     opts.mirrorXboxCpu = true;
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 24u,
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kLogicalSlots,
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
     std::unique_ptr<Bridge::Heap> heap;
     if (FAILED(bridge.CreateHeap(hd, opts, heap)) || !heap) {
@@ -352,8 +355,72 @@ int RunGfxSharedTableScan()
         failed = true;
     }
 
+    // The old native table still binds the selected mip/slice after the
+    // title replaces its SRV. A direct table continues to use the title view.
+    const D3D12_HEAP_PROPERTIES depthHeap{D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC depthDesc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 16ull, 16u, 2u, 3u,
+        DXGI_FORMAT_R32_TYPELESS, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+    ComPtr<ID3D12Resource> depth;
+    if (FAILED(device->CreateCommittedResource(&depthHeap, D3D12_HEAP_FLAG_NONE, &depthDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depth)))) {
+        std::puts("FAIL: DESC-02 depth array creation");
+        return 1;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC depthSrv{};
+    depthSrv.Format = DXGI_FORMAT_R32_FLOAT;
+    depthSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    depthSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    depthSrv.Texture2DArray = {1u, 2u, 1u, 1u, 0u, 0.0f};
+    const UINT64 leaseTitle = base + UINT64{kOverflowTable} * inc;
+    const D3D12_CPU_DESCRIPTOR_HANDLE depthSlot{static_cast<SIZE_T>(leaseTitle + inc)};
+    D3D12_GPU_DESCRIPTOR_HANDLE leaseGpu{};
+    ComPtr<Bridge::DynamicTableLease> lease;
+    if (FAILED(bridge.CreateUnorderedAccessView(uavBufA.Get(), nullptr, &uav, {leaseTitle})) ||
+        FAILED(bridge.CreateShaderResourceView(depth.Get(), &depthSrv, depthSlot)) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(leaseTitle, 2u, leaseGpu, nullptr, nullptr, nullptr,
+            &lease, /*requireFullSpan=*/true)) ||
+        !lease || !lease->ResourceAccessSummary() || !lease->ResourceAccessSummary()->hasCompleteTextureAccess) {
+        std::puts("FAIL: DESC-02 retained native texture and UAV table publication");
+        return 1;
+    }
+    const auto oldMirror = ScanTableAliasAccess(&bridge, leaseTitle, 2u, nullptr, true, true);
+    if (oldMirror.textures.size() != 1u || !oldMirror.complete) {
+        std::puts("FAIL: DESC-02 initial depth mirror coverage");
+        return 1;
+    }
+    depthSrv.Texture2DArray = {0u, 1u, 0u, 1u, 0u, 0.0f};
+    if (FAILED(bridge.CreateShaderResourceView(nullptr, &depthSrv, depthSlot)) ||
+        FAILED(bridge.CreateShaderResourceView(depth.Get(), &depthSrv, {leaseTitle + UINT64{2} * inc}))) {
+        std::puts("FAIL: DESC-02 depth mirror replacement");
+        return 1;
+    }
+    AliasTableAccess leaseAccess;
+    ScanTableAliasAccessInto(&bridge, leaseTitle, 2u, nullptr, true, true, {}, leaseAccess, nullptr, lease.Get());
+    if (!leaseAccess.complete || leaseAccess.writers != oldMirror.writers || leaseAccess.textures.size() != 1u ||
+        leaseAccess.textures.front().resource.Get() != depth.Get() ||
+        leaseAccess.textures.front().firstMip != 1u || leaseAccess.textures.front().mipCount != 2u ||
+        leaseAccess.textures.front().firstSlice != 1u || leaseAccess.textures.front().sliceCount != 1u ||
+        leaseAccess.textures.front().write) {
+        std::puts("FAIL: DESC-02 retained depth window was replaced by mutable title descriptors");
+        failed = true;
+    }
+    ScanTableAliasAccessInto(&bridge, leaseTitle, 1u, nullptr, true, true, {}, leaseAccess, nullptr, lease.Get());
+    const auto currentMirror = ScanTableAliasAccess(&bridge, leaseTitle, 2u, nullptr, false, true);
+    if (!leaseAccess.complete || !leaseAccess.textures.empty() || !currentMirror.textures.empty()) {
+        std::puts("FAIL: DESC-02 certified prefix or direct title mirror changed coverage");
+        failed = true;
+    }
+    ScanTableAliasAccessInto(&bridge, leaseTitle, 3u, nullptr, false, true, {}, leaseAccess, nullptr, lease.Get());
+    if (leaseAccess.textures.size() != 1u || leaseAccess.textures.front().firstMip != 0u ||
+        leaseAccess.textures.front().firstSlice != 0u) {
+        std::puts("FAIL: DESC-02 short summary hid the live tail SRV");
+        failed = true;
+    }
+
     if (!failed) {
-        std::puts("PASS: DESC-02 table scan reuse, span parity, and structured UAV counter coverage");
+        std::puts("PASS: DESC-02 table scan reuse, retained depth windows, and structured UAV counter coverage");
     }
     return failed ? 1 : 0;
 }

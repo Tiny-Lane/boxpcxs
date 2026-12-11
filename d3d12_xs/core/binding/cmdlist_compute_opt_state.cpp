@@ -368,6 +368,13 @@ void ScanTableAliasAccessInto(
         scanUavs = false;
         gap = nullptr;
     }
+    const auto* const summary = lease ? lease->ResourceAccessSummary().get() : nullptr;
+    // Alias barriers and depth transitions apply to the views actually bound
+    // by this lease. Its complete texture summary retains that native identity
+    // even after the title rewrites the source table. UMA contents and layout
+    // validity are checked independently by their refresh and admission paths.
+    const bool usePublishedSrvs = !scanUavs && summary &&
+        summary->hasCompleteTextureAccess && summary->coveredSlotCount >= tableCount;
     auto& aliases = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
     const bool inspectTwins = aliases.HasActiveTwins();
     access.complete = true;
@@ -506,7 +513,7 @@ void ScanTableAliasAccessInto(
         return (words[0] | words[1] | words[2] | words[3]) != 0ull;
     };
     const UINT preCount = (std::min)(tableCount, static_cast<UINT>(preScannedTokens.size()));
-    if (gap && scanCoversTable && scan->hasNonTokenNonZero) {
+    if (!usePublishedSrvs && gap && scanCoversTable && scan->hasNonTokenNonZero) {
         // The prefix comes from the same scan that classified the table. Do
         // not read the guest table again to diagnose a streaming-time gap.
         for (UINT slot = 0u; slot < preCount; ++slot) {
@@ -552,7 +559,25 @@ void ScanTableAliasAccessInto(
             offset += count;
         }
     };
-    if (scanCoversTable && scan->viewsCollected) {
+    if (usePublishedSrvs) {
+        if (inspectTwins || collectSrvTextures) {
+            for (const auto& view : summary->textureEntries) {
+                if (view.slot >= tableCount) break;
+                if (view.isUav) continue;
+                if (inspectTwins && aliases.IsTrackedTwin(view.resource)) {
+                    AppendUniqueResource(access.boundTwins, view.resource);
+                }
+                if (collectSrvTextures &&
+                    (view.nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 &&
+                    (view.viewDimension == TextureViewDimension::Texture2D ||
+                     view.viewDimension == TextureViewDimension::Texture2DArray)) {
+                    access.textures.push_back({ComPtr<ID3D12Resource>{view.resource},
+                        view.firstMipLevel, view.mipLevelCount, view.firstArraySlice,
+                        view.arraySliceCount, view.planeSlice, false});
+                }
+            }
+        }
+    } else if (scanCoversTable && scan->viewsCollected) {
         access.complete = !scan->hasNonTokenNonZero;
         access.cacheable = !scan->hasLazyToken && !scan->hasPendingRawToken &&
             !scan->hasDeferredUmaTexToken;
@@ -614,7 +639,6 @@ void ScanTableAliasAccessInto(
             publishedGap->hasPublicationSlotState = unresolved.hasSlotState;
             publishedGap->hasPublicationToken = unresolved.hasToken;
         }
-        const auto& publishedSummary = lease->ResourceAccessSummary();
         // Publication emits both arrays in ascending slot order. Match the
         // immutable entries with one forward cursor, as in the deferred writer.
         size_t storedIdx = 0u;
@@ -622,8 +646,8 @@ void ScanTableAliasAccessInto(
             // Prefix reuse can expose fewer descriptors than the lease owns.
             if (binding.slot >= tableCount) break;
             const UavAccessEntry* storedFacts = nullptr;
-            if (publishedSummary) {
-                const auto& storedEntries = publishedSummary->uavEntries;
+            if (summary) {
+                const auto& storedEntries = summary->uavEntries;
                 while (storedIdx < storedEntries.size() &&
                        storedEntries[storedIdx].relativeSlot < binding.slot) {
                     ++storedIdx;
