@@ -45,6 +45,7 @@
 - `verify_audit_current_performance_20261211/retry_fsr` 运行 533.422 秒后退出。系统先记录两次 NVIDIA 153。首个进程内错误是 Direct Queue `Signal` 返回 `DXGI_ERROR_DEVICE_REMOVED`，设备原因为 `DXGI_ERROR_DEVICE_HUNG`，标题随后在 RVA `0x2474606` 触发 `INT3`。该次运行 DRED 及同步诊断处于关闭状态，提交环只能定位末批队列和列表。旧侧车里 `op=Signal token` 对应标题 fence 值，新侧车使用 `fenceValue`，提交事件使用 `frameToken`。
 - `audit_residual_20261211/game` 使用 `0881f7d`、相同 Shader Pack、XSS 和 FSR Quality，命中 2,439 项预热目标。运行 391.734 秒后自行退出，最后一次遥测有 259 个 3D Present，`rec_fail=0, close_fail=0`。系统先记录三次 NVIDIA 153，错误侧车在 Direct 队列依赖处理时观测到 `DXGI_ERROR_DEVICE_REMOVED / DXGI_ERROR_DEVICE_HUNG`，标题同样在 `0x2474606` 触发 `INT3`。常驻提交环最后记录 7 个 Direct 列表，队列的内部 fence 提交至 43279、当时完成至 43278。报告该错误的 Direct 队列与这批列表的原生队列不同。此次关闭 DRED breadcrumbs 与同步诊断，具体挂起指令和前序生产者身份仍缺证据。
 - `hwrt_real_geometry_20261211/game` 使用 `fa905e0` 和七条候选记录，XSS、FSR Quality、无调试器。2,448 项预热全部命中，运行 422.469 秒、275 个 3D Present 后，由 Direct `QueueDependency` 观测到 `DXGI_ERROR_DEVICE_HUNG`。标题再次在 RVA `0x2474606` 触发 `INT3`。`device_removed_trap.txt` 保留六条队列的设备移除状态，DRED 指令与缺页数据均不可用。
+- `audit_followup_20261211/game` 使用 `f92b3cf` 原生代码、六条带写入元数据的真实几何记录与基线动态阴影记录。无调试器、无调试层、Trace 关闭，2,448 项预热全部命中。在 633.86 秒、484 个 3D Present 的采样点，进程继续运行且没有设备移除日志。需固定镜头和实际间接派发条件复核挂起，与上一候选的观测时长分开解释。
 - 三次历史同类故障的 DRED 都停在 Direct 列表第 2/468 个 `ExecuteIndirect`。其中 `indoor-fixed` 与 `streaming-recheck-resume` 的同步环按原生列表及录制代次对齐，均为 `CS_BatchCullPreSkinnedMeshlets_Prev_b589f3cd_Wrapped` 的单条 Compute Dispatch，转换记录 12 字节、无计数缓冲、scratch 偏移 12。PageFault VA 为零。本轮仍需以有效 DRED 对齐，历史轨迹未记录实际三个组数。
 - 在独立同配置诊断运行启用 DRED 和 `PC_COMPAT_D3D12_SYNC_DIAG=1`，用 `PC_COMPAT_D3D12_INDIRECT_COMPUTE_PROBE_SHADER=5a941e65cb1dcec7` 定向采集原始及转换后的三个组数。用 `tools/inspect_indirect_trace.py` 按 Native 列表、录制代次及操作序号关联源缓冲与前序 UAV 写入区间。XYZ 只在提交 fence 正常退役后可读，输出缺失时保留 DRED 和已记录的操作身份。同地址数据和工作量用于判断失效、越界或顺序缺口。
 
@@ -67,7 +68,7 @@
 ## 3. 命令录制、提交与查询合同残余
 
 ### 3.1 顺序、屏障与队列契约
-- **C03-CopyMemoryOrder（残余）：** 当前可在同一录制中按已登记的原生投影执行有序复制，并在 GPU 完成后发布目标 CPU 视图。混合 CPU/GPU 来源或未知登记时仍需证明分段来源和发布顺序。以同一范围的两种生产者、跨队列 fence 和重放验证边界。
+- **C03-CopyMemoryOrder（残余）：** 已登记的完整原生投影可有序复制并在 GPU 完成后发布目标 CPU 视图。`audit_followup_20261211/game/telemetry.txt.close_fail.txt` 在 124.43 秒、首个 3D Present 前记录了一次 16 KiB `CopyMemoryToMemoryX` 返回 `E_NOTIMPL`（调用方 `0x9796A0`）。侧车未区分整跨度登记、资源原生化与源所有权覆盖失败。先在失败处记录实际拒绝条件，再按该条件补齐混合来源或映射租约，并验证跨队列 fence 与重放。
 - **C03-PipelineStatistics（功能合同残余）：** 主线已具备 D24S8 内部 blit 与打开的 Pipeline Statistics 查询冲突时的 fail-closed 守卫（`cmdlist_core_internal.h::DepthTwinPipelineStatisticsConflict`）；若标题实际在合法统计区间内触发内部深度/模板同步，需按原命令顺序分段汇总真实统计并排除内部 pass。
 - **C06、Q3/Q4、R129 消费者等待与 R02/R151 退休排空证明：** `SealValuePrefix` 将计算资源、描述符租约与回读命令交给前缀，但延迟 UMA 记录仍以原列表标识注册。前缀提交时可能缺少源上传或写入登记，需转交同代次、让后缀重新登记，并用前缀已提交且后缀被闸门阻塞的回读证明次序。另须覆盖不透明命令与队列销毁期间的 native Signal 失败。跨队列等待优化见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.1，保留 copy、purge、upload-use 与消费者 fence 四项退休门。
 - **P05（残余）：** 尚缺固定功能去重缓存的 CPU 时间量化及与 Bundle 交错时的端到端像素断言。
