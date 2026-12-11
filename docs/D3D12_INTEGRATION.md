@@ -602,8 +602,10 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   lane and global best-effort CPU publication drain remain unchanged.
   Compute recording additionally seals a native prefix before a value wait
   following recorded value writes. The prefix owns its resources, timestamps,
-  page references and deferred writes; submission expands logical lists into
-  ordered native segments. Each segment has its own retirement and publication
+  page references and deferred writes. The existing UMA recording bucket moves
+  to the sealed segment's identity before publication. The suffix records its
+  own uploads and writes. Submission expands logical lists into ordered native
+  segments. Each segment has its own retirement and publication
   boundary. The next segment rebinds compute state, and retained scratch blocks
   are not reused until GPU retirement. Scheduler packets retain the logical
   owner as well as the segment so Reset cannot discard a held prefix.

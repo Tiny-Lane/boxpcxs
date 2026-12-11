@@ -2497,6 +2497,12 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         }
         static_cast<void>(next->SetName(side.hasDebugName ? side.debugName.c_str() : L""));
 
+        prefix->recordingGeneration = self->recordingGeneration;
+        const HRESULT umaHr = SealUmaListPrefix(self->cachedDesktopDevice.Get(),
+            {self, self->bindingIdentity, self->recordingGeneration},
+            {prefix, prefix->bindingIdentity, prefix->recordingGeneration});
+        if (FAILED(umaHr)) return umaHr;
+
         prefix->recordingOwner = self;
         prefix->activePassShared = self->activePassShared;
         prefix->nativeNodeMask = self->nativeNodeMask;
@@ -2505,7 +2511,6 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         self->externalNativeUnwrapActive = false;
         prefix->titleListType = self->titleListType;
         prefix->recordedJoinedLayouts = std::move(self->recordedJoinedLayouts);
-        prefix->recordingGeneration = self->recordingGeneration;
         prefix->submittedRecordingGeneration = self->submittedRecordingGeneration;
         prefix->translatedSubmitFence = self->translatedSubmitFence;
         prefix->translatedSubmitValue = self->translatedSubmitValue;

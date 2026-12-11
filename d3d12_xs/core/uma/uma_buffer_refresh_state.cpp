@@ -160,14 +160,16 @@ struct ListDeferredBucket {
 
     SRWLOCK lock = SRWLOCK_INIT;
     ID3D12Device* device = nullptr;
-    const void* listKey = nullptr;
+    // The recorder's weak cache can read this immutable key without the
+    // bucket lock. A sealed segment has a new map key and rejects recording.
+    const void* recordingListKey = nullptr;
     UINT64 listIdentity = 0ull;
     UINT64 listGeneration = 0ull;
     // Age hint read only by capacity governance and written by collection paths: writes hold the bucket shared lock while reads hold the registry
     // exclusive lock, so access crosses synchronization domains; use relaxed atomics (ordering hint only, no ordering guarantee needed).
     std::atomic<UINT64> lastTouchSeq{0ull};
-    // When capacity governance selects a bucket for reclamation, set this flag under the bucket exclusive lock and remove it from the registry;
-    // recording paths re-verify the flag under the exclusive lock and re-resolve detached candidates through the registry, avoiding writes to orphan buckets.
+    // Set under the exclusive lock when reclaiming a bucket or sealing one
+    // for a different command list. Borrowed recording caches must resolve again.
     std::atomic<bool> detached{false};
     uint32_t indexGen = 1u;
     struct IndexSlot {
@@ -504,7 +506,6 @@ public:
         for (const auto& e : s_tlsCache.entries) {
             if (e.key == listKey && e.identity == listIdentity) {
                 if (auto live = e.bucket.lock()) {
-                    // Buckets detached by capacity governance are no longer returned through TLS; fall through to registry resolution.
                     if (!live->detached.load(std::memory_order_relaxed)) {
                         return live;
                     }
@@ -528,7 +529,7 @@ public:
                 return nullptr;
             }
             created->device = device;
-            created->listKey = listKey;
+            created->recordingListKey = listKey;
             created->listIdentity = listIdentity;
             created->lastTouchSeq.store(
                 touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull,
@@ -596,16 +597,14 @@ public:
                 evicted.clear();
             }
         }
-        if (found) {
-            const size_t slot = s_tlsCache.nextVictim++ & 3u;
-            s_tlsCache.entries[slot] = {listKey, listIdentity, found};
-        }
+        if (!found || found->recordingListKey != listKey) return nullptr;
+        const size_t slot = s_tlsCache.nextVictim++ & 3u;
+        s_tlsCache.entries[slot] = {listKey, listIdentity, found};
         return found;
     }
 
-    // Returns a bucket still in the registry with its exclusive lock held (caller releases it); a candidate bucket
-    // already detached by capacity governance is re-resolved through the registry after releasing the lock, until an in-registry bucket
-    // is obtained or resolution fails with nullptr, avoiding writes to buckets detached from the registry.
+    // Returns a writable bucket with its exclusive lock held. Re-resolve a
+    // borrowed bucket that has since been sealed or retired.
     std::shared_ptr<ListDeferredBucket> AcquireExclusiveBucketForRecording(
         ID3D12Device* device,
         const void* listKey,
@@ -626,6 +625,47 @@ public:
             ReleaseSRWLockExclusive(&candidate->lock);
             candidate.reset();
         }
+    }
+
+    HRESULT SealPrefix(ID3D12Device* device, const UmaSubmittedListKey& from,
+                       const UmaSubmittedListKey& to) noexcept
+    {
+        if (!from.listKey || !to.listKey || from.listKey == to.listKey ||
+            from.listGeneration != to.listGeneration) return E_INVALIDARG;
+
+        AcquireSRWLockExclusive(&lock_);
+        const auto it = buckets_.find(from.listKey);
+        if (it == buckets_.end() || !it->second) {
+            ReleaseSRWLockExclusive(&lock_);
+            return S_OK;
+        }
+        auto bucket = it->second;
+        AcquireSRWLockExclusive(&bucket->lock);
+        HRESULT hr = S_OK;
+        if (bucket->listIdentity == from.listIdentity && bucket->listGeneration == from.listGeneration) {
+            if (bucket->detached.load(std::memory_order_relaxed) ||
+                (device && bucket->device && bucket->device != device) || buckets_.contains(to.listKey)) {
+                hr = E_UNEXPECTED;
+            } else {
+                // Reuse the map node and the entire existing payload. Size
+                // returns to its previous value, so no rehash is needed.
+                auto node = buckets_.extract(it);
+                node.key() = to.listKey;
+                bucket->listIdentity = to.listIdentity;
+                bucket->detached.store(true, std::memory_order_relaxed);
+                try {
+                    if (!buckets_.insert(std::move(node)).inserted) hr = E_UNEXPECTED;
+                } catch (const std::bad_alloc&) {
+                    hr = E_OUTOFMEMORY;
+                }
+                // The suffix keeps the same list identity and generation.
+                // Its cached range/lease proofs predating the cut must miss.
+                uma_refresh_detail::g_listForgetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+            }
+        }
+        ReleaseSRWLockExclusive(&bucket->lock);
+        ReleaseSRWLockExclusive(&lock_);
+        return hr;
     }
 
     HRESULT CollectBatchForLists(
@@ -1988,7 +2028,7 @@ bool RecordListDeferredBufferRefWithBucket(
     std::shared_ptr<ListDeferredBucket> bucket;
     if (auto cached = ioBucketOpaque.lock()) {
         auto typed = std::static_pointer_cast<ListDeferredBucket>(std::move(cached));
-        if (typed && typed->listKey == listKey &&
+        if (typed && typed->recordingListKey == listKey &&
             !typed->detached.load(std::memory_order_relaxed)) {
             bucket = std::move(typed);
         }
@@ -3253,6 +3293,12 @@ void NoteSubmittedGpuWriteOnUmaBuffer(
 void ForgetUmaListRefs(const void* listKey) noexcept
 {
     ForgetDeferredRefsForList(listKey);
+}
+
+HRESULT SealUmaListPrefix(ID3D12Device* device, const UmaSubmittedListKey& from,
+                          const UmaSubmittedListKey& to) noexcept
+{
+    return ListDeferredRefRegistry::Instance().SealPrefix(device, from, to);
 }
 
 bool IsUmaBufferKnownSkipForBindless(const ID3D12Resource* nativeBuffer) noexcept

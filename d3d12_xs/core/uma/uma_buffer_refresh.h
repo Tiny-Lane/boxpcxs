@@ -500,6 +500,10 @@ private:
     UINT64 prevListGeneration_ = 0ull;
 };
 void ForgetUmaListRefs(const void* listKey) noexcept;
+// Transfer this recording's deferred uploads and writes to the closed native
+// segment. The original command-list identity remains usable for the suffix.
+HRESULT SealUmaListPrefix(ID3D12Device* device, const UmaSubmittedListKey& from,
+                          const UmaSubmittedListKey& to) noexcept;
 void NoteUmaBufferPrologueSubmitted(
     ID3D12Device* desktopDevice,
     ID3D12CommandQueue* submitQueue,

@@ -1892,6 +1892,121 @@ int RunDeferredUmaCollectionFailure()
 }
 #endif
 
+int RunDeferredUmaPrefixWaitReplay()
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    constexpr UINT64 titleBytes = 65536ull;
+    constexpr UINT64 wordBytes = sizeof(UINT32);
+    constexpr std::array prefixValues{0x71389CD4u, 0x1F373276u};
+    constexpr std::array suffixValues{0x8BEFE497u, 0x23D4116Bu};
+    alignas(4) volatile LONG condition = 0;
+    DirectQueueFixture fx;
+    ScopedVirtualMem title;
+    ComPtr<ID3D12Resource> source, readback;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> native;
+    if (!fx.Init() || !title.Allocate(titleBytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH) ||
+        !fx.CreateBuffer(titleBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, source) ||
+        !fx.CreateBuffer(2u * wordBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(fx.device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator))) ||
+        FAILED(fx.device->CreateCommandList(0u, type, allocator.Get(), nullptr, IID_PPV_ARGS(&native)))) {
+        return ReturnTestBlocked("Deferred UMA prefix fixture unavailable");
+    }
+    ScopedUmaResourceHygiene hygiene{{source.Get(), readback.Get()}};
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+        new ScarlettCommandList(std::move(native), allocator.Get(), true, nullptr), &ScarlettCommandList::Release);
+    std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, type, fx.queue, {}},
+        &ScarlettCommandQueue::Release);
+    const auto* const vtable = GetScarlettCommandListVTable(true, true, false);
+    if (!list->stream.Initialize(vtable, 64u)) return kTestRcFail;
+    std::memcpy(title.ptr, prefixValues.data(), sizeof(UINT32));
+
+    UmaBufferRefreshContext ctx{};
+    ctx.device = fx.device.Get();
+    ctx.listKey = list.get();
+    ctx.listIdentity = list->bindingIdentity;
+    ctx.listGeneration = list->recordingGeneration;
+    ctx.listRecordingGeneration = list->recordingGeneration;
+    ctx.deferSyncToSubmit = true;
+    ctx.deferGpuCopyToPrologue = true;
+    // Record the same source range under the same logical key before and
+    // after the split. Each segment must acquire its own submission record.
+    const auto recordCopy = [&](UINT64 outputOffset) {
+        const auto refreshed = RefreshUmaBufferRange(ctx, source.Get(),
+            reinterpret_cast<UINT64>(title.ptr), titleBytes, 0ull, wordBytes);
+        if (refreshed.status != UmaBufferRefreshStatus::UpToDate) return false;
+        RecordListDeferredGpuWriteRange(ctx.device, ctx.listKey, ctx.listIdentity,
+            ctx.listRecordingGeneration, readback.Get(), outputOffset, outputOffset + wordBytes);
+        list->desktop->CopyBufferRegion(readback.Get(), outputOffset, source.Get(), 0ull, wordBytes);
+        cmdlist_core_detail::MarkListDirty(list.get(), cmdlist_core_detail::kDirtyNativeSegmentWork);
+        return true;
+    };
+
+    using Wait32 = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, UINT_PTR, UINT, UINT32, UINT32, UINT);
+    const auto wait = std::bit_cast<Wait32>(vtable[0x248u / sizeof(FARPROC)]);
+    if (!recordCopy(0ull)) return kTestRcFail;
+    wait(list.get(), reinterpret_cast<UINT_PTR>(&condition), D3D12_COMPARISON_FUNC_EQUAL,
+        1u, UINT32_MAX, 0u);
+    if (FAILED(list->recordingStatus) || list->recordingPrefixes.size() != 1u ||
+        list->recordingGeneration != ctx.listRecordingGeneration || !recordCopy(wordBytes) ||
+        FAILED(ScarlettCommandList::Close(list.get()))) return kTestRcFail;
+
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    auto& held = queue_sync_detail::HeldQueueHub::Instance();
+    const auto readWord = [&](size_t offset, UINT32& word) {
+        const D3D12_RANGE range{offset, offset + sizeof(word)}, noWrites{};
+        void* bytes = nullptr;
+        if (FAILED(readback->Map(0u, &range, &bytes)) || !bytes) return false;
+        std::memcpy(&word, static_cast<const std::byte*>(bytes) + offset, sizeof(word));
+        readback->Unmap(0u, &noWrites);
+        return true;
+    };
+    void* const submitted[]{list.get()};
+    for (size_t i = 0u; i < prefixValues.size(); ++i) {
+        tracker.ForgetResource(readback.Get());
+        InterlockedExchange(&condition, 0);
+        std::memcpy(title.ptr, &prefixValues[i], sizeof(UINT32));
+        const UINT64 before = queue->submission.LastSignaledValueSnapshot();
+        ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, submitted, 0ull, 0u);
+        // Flush the optional ordered worker so it has submitted the prefix
+        // and parked the suffix. A global drain also waits on the held suffix
+        // and would time out before this thread can open its gate.
+        auto* const lane = queue_sync_detail::OrderedAsyncSubmitLane::Instance();
+        const HRESULT submitHr = lane ? lane->FlushQueue(queue.get(), /*eraseAfter=*/false) : S_OK;
+        const UINT64 prefixFence = queue->submission.LastSignaledValueSnapshot();
+        UINT32 prefixWord = 0u;
+        const bool suffixHeld = held.HasRetainedWorkFor(queue.get());
+        const bool prefixReady = SUCCEEDED(submitHr) && prefixFence > before && suffixHeld &&
+            SUCCEEDED(queue->submission.WaitForCompletion(prefixFence)) && readWord(0u, prefixWord) &&
+            prefixWord == prefixValues[i] && tracker.IsRangeWritten(readback.Get(), 0ull, wordBytes) &&
+            !tracker.IsRangeWritten(readback.Get(), wordBytes, wordBytes);
+
+        // Open the held suffix on both success and failure so command-list
+        // and queue release cannot leave a retained packet referencing the fixture.
+        std::memcpy(title.ptr, &suffixValues[i], sizeof(UINT32));
+        InterlockedExchange(&condition, 1);
+        held.ReleaseReadyQueues(false);
+        const HRESULT drained = held.WaitForRetained(queue.get());
+        const UINT64 suffixFence = queue->submission.LastSignaledValueSnapshot();
+        UINT32 suffixWord = 0u;
+        if (!prefixReady || FAILED(drained) || suffixFence <= prefixFence ||
+            FAILED(queue->submission.WaitForCompletion(suffixFence)) ||
+            !readWord(sizeof(UINT32), suffixWord) || suffixWord != suffixValues[i] ||
+            !tracker.IsRangeWritten(readback.Get(), wordBytes, wordBytes)) {
+            std::printf("FAIL: UMA wait split round %zu prefix=%08X fence=%llu held=%u suffix=%08X fence=%llu "
+                        "submit=0x%08lX drain=0x%08lX\n", i, prefixWord, prefixFence,
+                static_cast<unsigned>(suffixHeld), suffixWord, suffixFence,
+                static_cast<unsigned long>(submitHr), static_cast<unsigned long>(drained));
+            return kTestRcFail;
+        }
+    }
+    std::puts("PASS: Sealed prefixes and held suffixes publish their own UMA bytes and writer ranges on replay");
+    return kTestRcPass;
+}
+
 // Historical ID: Phase B + Step 2D entry cleanup (P0-R1 unified UMA plan, P0-R2 GPU write journal, P0-R3 binding cache, P0-R5 two-sided alias fast-skip).
 int RunSubmissionPlanAndAliasFastSkip()
 {
@@ -2974,6 +3089,10 @@ void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner
         "deferred-uma-prologue-cross-list-queue", "submission", "uma,prologue", kDepGpu, true, true, false,
         "Deferred UMA prologue across lists and queues",
         []() { return RunDeferredUmaPrologueCrossListAndQueue(); }));
+    cases.push_back(MakeCaseSpec(
+        "deferred-uma-prefix-wait-replay", "submission", "uma,replay", kDepGpu, true, true, false,
+        "Address-wait prefix and held suffix retain their own deferred UMA reads and writes through replay",
+        []() { return RunDeferredUmaPrefixWaitReplay(); }));
     cases.push_back(MakeCaseSpec(
         "device-teardown-com-cleanup", "submission", "retirement,teardown", kDepGpu, true, true, false,
         "Device teardown COM caches release zero leaked refs",
