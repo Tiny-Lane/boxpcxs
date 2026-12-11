@@ -131,7 +131,7 @@ public:
         const DWORD savedError = GetLastError();
         // The resolver pins the optional provider before exposing callbacks.
         const auto* host = pc_compat::audio::ResolveProcessSharedAudioHost();
-        if (host && host->abiSize >= sizeof(*host) &&
+        if (host && host->abiSize >= pc_compat::audio::kPcCompatAudioSharedHostV1TimerSize &&
             host->AcquireTimerResolution1ms && host->ReleaseTimerResolution1ms) {
             (void)timer_.Acquire(host->AcquireTimerResolution1ms, host->ReleaseTimerResolution1ms);
         } else {

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 
 static_assert(sizeof(void*) == 8, "Audio probe offsets use the Win64 ABI");
 
@@ -123,10 +124,89 @@ private:
     decltype(&ReleaseAudioTimerResolution1ms) release_ = nullptr;
 };
 
-// Protect the game's audio mixer thread from starvation by heavy D3D12 render threads.
-// Uses a trivial thread_local bool (no TLS destructor, safe across FreeLibrary);
-// disable with PC_COMPAT_AUDIO_BOOST=0.
-inline void BoostAudioThreadPriorityOnce() noexcept {
+namespace detail {
+
+struct MmcssFunctions {
+    HANDLE (WINAPI* join)(LPCWSTR, LPDWORD) = nullptr;
+    BOOL (WINAPI* prioritize)(HANDLE, int) = nullptr;
+    BOOL (WINAPI* revert)(HANDLE) = nullptr;
+};
+
+struct MmcssExitTask {
+    HANDLE handle;
+    decltype(MmcssFunctions::revert) revert;
+    DWORD ownerThread;
+};
+
+inline MmcssExitTask*& CurrentMmcssExitTask() noexcept {
+    // TLS belongs to the OS thread. Unlike the FLS value, it never follows a
+    // fiber moved or deleted by another thread.
+    static thread_local MmcssExitTask* task = nullptr;
+    return task;
+}
+
+inline void CALLBACK RevertMmcssOnExit(void* value) noexcept {
+    auto* task = static_cast<MmcssExitTask*>(value);
+    const DWORD savedError = GetLastError();
+    if (task->ownerThread == GetCurrentThreadId() && CurrentMmcssExitTask() == task) {
+        CurrentMmcssExitTask() = nullptr;
+        (void)task->revert(task->handle);
+    }
+    delete task;
+    SetLastError(savedError);
+}
+
+// Call only from the executable or a module already pinned for its published
+// audio state. The FLS callback can outlive any ordinary LoadLibrary reference.
+inline bool TryJoinMmcssWithExitRevert(const MmcssFunctions& api, DWORD& avrtError) noexcept {
+    if (!api.join || !api.revert || IsThreadAFiber()) return false;
+    if (CurrentMmcssExitTask()) return true;
+
+    static const DWORD slot = FlsAlloc(&RevertMmcssOnExit);
+    if (slot == FLS_OUT_OF_INDEXES) return false;
+
+    DWORD taskIndex = 0u;
+    const HANDLE handle = api.join(L"Pro Audio", &taskIndex);
+    if (!handle) {
+        avrtError = GetLastError();
+        return false;
+    }
+    auto* task = new (std::nothrow) MmcssExitTask{handle, api.revert, GetCurrentThreadId()};
+    if (!task || !FlsSetValue(slot, task)) {
+        delete task;
+        (void)api.revert(handle);
+        return false;
+    }
+    CurrentMmcssExitTask() = task;
+    if (api.prioritize) {
+        constexpr int kAvrtPriorityCritical = 2;
+        (void)api.prioritize(handle, kAvrtPriorityCritical);
+    }
+    return true;
+}
+
+inline const MmcssFunctions& SystemMmcssFunctions() noexcept {
+    static const MmcssFunctions api = []() noexcept -> MmcssFunctions {
+        const HMODULE avrt = LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!avrt) return {};
+        return {
+            reinterpret_cast<decltype(MmcssFunctions::join)>(GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW")),
+            reinterpret_cast<decltype(MmcssFunctions::prioritize)>(GetProcAddress(avrt, "AvSetMmThreadPriority")),
+            reinterpret_cast<decltype(MmcssFunctions::revert)>(GetProcAddress(avrt, "AvRevertMmThreadCharacteristics")),
+        };
+    }();
+    return api;
+}
+
+} // namespace detail
+
+using BoostSharedAudioThread = void (WINAPI*)() noexcept;
+using ResolveSharedAudioBoost = BoostSharedAudioThread (*)() noexcept;
+
+// Protect the title's audio mixer thread between commands. An unloadable caller
+// can use a published owner, or fall back to Win32 priority without an AVRT task.
+inline void BoostAudioThreadPriorityOnce(bool processLifetimeOwner,
+                                        ResolveSharedAudioBoost resolveOwner = nullptr) noexcept {
     thread_local bool sBoosted = false;
     if (sBoosted) {
         return;
@@ -136,9 +216,6 @@ inline void BoostAudioThreadPriorityOnce() noexcept {
     if (!boostEnabled) {
         return;
     }
-    using PFN_AvSetMmThreadCharacteristicsW = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
-    using PFN_AvSetMmThreadPriority = BOOL(WINAPI*)(HANDLE, int);
-
     const DWORD savedErr = GetLastError();
     const HANDLE hThread = GetCurrentThread();
     const int initialPrio = GetThreadPriority(hThread);
@@ -155,34 +232,22 @@ inline void BoostAudioThreadPriorityOnce() noexcept {
         return;
     }
 
-    bool mmcssOk = false;
-    DWORD avrtErr = ERROR_SUCCESS;
-    static HMODULE avrtMod = LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (avrtMod) {
-        static const auto pSet = reinterpret_cast<PFN_AvSetMmThreadCharacteristicsW>(
-            GetProcAddress(avrtMod, "AvSetMmThreadCharacteristicsW"));
-        static const auto pPrio = reinterpret_cast<PFN_AvSetMmThreadPriority>(
-            GetProcAddress(avrtMod, "AvSetMmThreadPriority"));
-        if (pSet) {
-            DWORD taskIndex = 0u;
-            HANDLE taskHandle = pSet(L"Pro Audio", &taskIndex);
-            if (taskHandle) {
-                mmcssOk = true;
-                if (pPrio) {
-                    constexpr int kAvrtPriorityCritical = 2;
-                    (void)pPrio(taskHandle, kAvrtPriorityCritical);
-                }
-            } else {
-                avrtErr = GetLastError();
-            }
+    if (resolveOwner) {
+        if (const auto boost = resolveOwner()) {
+            boost();
+            SetLastError(savedErr);
+            return;
         }
     }
-    constexpr DWORD kErrorThreadAlreadyInTask = 1552u; // ERROR_ALREADY_ASSIGNED / MMCSS already active on thread
+
+    DWORD avrtErr = ERROR_SUCCESS;
+    const bool mmcssOk = processLifetimeOwner &&
+        detail::TryJoinMmcssWithExitRevert(detail::SystemMmcssFunctions(), avrtErr);
     if (!mmcssOk) {
         const int curPrio = GetThreadPriority(hThread);
         const bool alreadyHigherOrEqual =
             (curPrio != THREAD_PRIORITY_ERROR_RETURN && curPrio >= THREAD_PRIORITY_HIGHEST);
-        if (avrtErr != kErrorThreadAlreadyInTask && !alreadyHigherOrEqual) {
+        if (avrtErr != ERROR_THREAD_ALREADY_IN_TASK && !alreadyHigherOrEqual) {
             (void)SetThreadPriority(hThread, THREAD_PRIORITY_HIGHEST);
         }
     }

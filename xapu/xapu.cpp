@@ -1734,12 +1734,13 @@ HRESULT WINAPI XApuDisconnect(XAPU_HANDLE handle) {
 }
 
 HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_t* totalCommandCount) {
-    pc_compat::audio_rt::BoostAudioThreadPriorityOnce();
     PC_COMPAT_AUDIO_TRACE("xapu.dll", "XApuEnqueueCommand ordinal=4",
                           "handle=%p command=%p outTotal=%p", handle, input, totalCommandCount);
     const int64_t tStart = pc_compat::audio_rt::QueryQpcTicks();
     std::shared_ptr<Session> sessionPtr = FindSession(handle);
     if (!sessionPtr) return E_HANDLE;
+    // Connect pins the module before any session handle can be published.
+    pc_compat::audio_rt::BoostAudioThreadPriorityOnce(true);
     auto& session = *sessionPtr;
     std::shared_lock lifecycle(session.lifecycleMutex);
     if (session.closed) return E_HANDLE;

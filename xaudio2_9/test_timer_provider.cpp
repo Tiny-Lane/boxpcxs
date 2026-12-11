@@ -26,7 +26,7 @@ extern "C" __declspec(dllexport) const pc_compat::audio::PcCompatAudioSharedHost
 PcCompatAudioGetSharedHost(uint32_t version) noexcept {
     using namespace pc_compat::audio;
     static const PcCompatAudioSharedHostV1 table{
-        .abiSize = sizeof(PcCompatAudioSharedHostV1),
+        .abiSize = kPcCompatAudioSharedHostV1TimerSize,
         .abiVersion = kPcCompatAudioSharedHostAbiVersion,
         .AcquireTimerResolution1ms = &AcquireTimer,
         .ReleaseTimerResolution1ms = &ReleaseTimer,

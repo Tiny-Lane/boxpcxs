@@ -110,6 +110,11 @@ void* __stdcall AbiGetHostIdentity() {
     return static_cast<void*>(ActiveAbiHost());
 }
 
+void WINAPI AbiBoostTitleAudioThread() noexcept {
+    // AcpHal pins its provider before publishing this table.
+    audio_rt::BoostAudioThreadPriorityOnce(true);
+}
+
 const PcCompatAudioSharedHostV1 kSharedHostV1Table = {
     sizeof(PcCompatAudioSharedHostV1),
     kPcCompatAudioSharedHostAbiVersion,
@@ -126,6 +131,7 @@ const PcCompatAudioSharedHostV1 kSharedHostV1Table = {
     &AbiGetHostIdentity,
     &audio_rt::AcquireAudioTimerResolution1ms,
     &audio_rt::ReleaseAudioTimerResolution1ms,
+    &AbiBoostTitleAudioThread,
 };
 
 } // namespace

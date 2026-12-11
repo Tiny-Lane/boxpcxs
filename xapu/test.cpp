@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <latch>
 #include <thread>
 #include <vector>
 
@@ -620,6 +621,27 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
     const auto chadDeactivate = load<PFN_XDspDeactivate>(chadDll, "XDspDeactivate");
     const auto chadDisconnect = load<PFN_XDspDisconnect>(chadDll, "XDspDisconnect");
 
+    auto runChadBlock = [&]() -> int {
+        // CHAD enters the scheduler path on the first submission.
+        constexpr UINT32 kBlock = 256u;
+        alignas(16) std::array<float, kBlock * 2u + 1u> pcm{};
+        pcm.back() = 1.0f;
+        HANDLE cSess = nullptr;
+        CHECK(chadConnect(pcm.data(), static_cast<UINT32>(sizeof(pcm)), 1u, 1u, 1u, &cSess) == S_OK);
+        const ::XDspActivateConfig cfg{1u, 0u, kBlock, 1u, 1u, &pcm.back()};
+        ::XDspStreamStatus* status = nullptr;
+        HANDLE stream = nullptr;
+        CHECK(chadActivate(cSess, &cfg, &status, &stream) == S_OK && status && stream);
+        const ::XDspSubmitCommandDesc desc{1.0f, 1.0f, pcm.data(), pcm.data() + kBlock, nullptr};
+        UINT32 commandId = 0u;
+        CHECK(chadSubmit(stream, &desc, &commandId) == S_OK);
+        CHECK(commandId != 0u && status->lastProcessedCommandSequence == commandId);
+        const int priority = GetThreadPriority(GetCurrentThread());
+        CHECK(chadDeactivate(stream) == S_OK);
+        CHECK(chadDisconnect(cSess) == S_OK);
+        return priority;
+    };
+
     int prioAfterXapu = 0;
     int prioAfterAcp  = 0;
     int prioAfterChad = 0;
@@ -641,23 +663,7 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
         CHECK(hal->vtable->Disconnect(hal) == S_OK);
         hal->vtable->Destroy(hal);
 
-        // CHAD's boost runs during submission, after the session is connected.
-        constexpr UINT32 kBlock = 256u;
-        alignas(16) std::array<float, kBlock * 2u + 1u> pcm{};
-        pcm.back() = 1.0f;
-        HANDLE cSess = nullptr;
-        CHECK(chadConnect(pcm.data(), static_cast<UINT32>(sizeof(pcm)), 1u, 1u, 1u, &cSess) == S_OK);
-        const ::XDspActivateConfig cfg{1u, 0u, kBlock, 1u, 1u, &pcm.back()};
-        ::XDspStreamStatus* status = nullptr;
-        HANDLE stream = nullptr;
-        CHECK(chadActivate(cSess, &cfg, &status, &stream) == S_OK && status && stream);
-        const ::XDspSubmitCommandDesc desc{1.0f, 1.0f, pcm.data(), pcm.data() + kBlock, nullptr};
-        UINT32 commandId = 0u;
-        CHECK(chadSubmit(stream, &desc, &commandId) == S_OK);
-        CHECK(commandId != 0u && status->lastProcessedCommandSequence == commandId);
-        prioAfterChad = GetThreadPriority(GetCurrentThread());
-        CHECK(chadDeactivate(stream) == S_OK);
-        CHECK(chadDisconnect(cSess) == S_OK);
+        prioAfterChad = runChadBlock();
     });
     audioWorker.join();
     CHECK(prioAfterXapu != THREAD_PRIORITY_ERROR_RETURN);
@@ -667,8 +673,21 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
         CHECK(prioAfterAcp >= THREAD_PRIORITY_TIME_CRITICAL);
         CHECK(prioAfterChad >= THREAD_PRIORITY_TIME_CRITICAL);
     }
+    // Start with CHAD on a fresh thread so it has to choose an owner. The
+    // callback must survive dropping the caller DLL before that thread exits.
+    std::latch chadRetired{1}, workerCanExit{1};
+    std::thread chadWorker([&] {
+        CHECK(runChadBlock() != THREAD_PRIORITY_ERROR_RETURN);
+        chadRetired.count_down();
+        workerCanExit.wait();
+    });
+    chadRetired.wait();
     CHECK(FreeLibrary(chadDll));
+    CHECK(GetModuleHandleW(L"chad.dll") == nullptr);
     CHECK(FreeLibrary(acpHal));
+    CHECK(GetModuleHandleW(L"AcpHal.dll") == acpHal);
+    workerCanExit.count_down();
+    chadWorker.join();
     CHECK(disconnect(session) == S_OK);
     std::printf("PASS: Opus streamParam pre-skip (312 / multi-packet 1200 / reset) & cross-DLL MMCSS no-demote (prio=%d->%d->%d)\n",
                 prioAfterXapu, prioAfterAcp, prioAfterChad);

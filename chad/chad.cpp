@@ -694,7 +694,6 @@ HRESULT WINAPI XDspSubmitCommandWithEnvelope(
     const float*                 envelope,
     UINT32*                      outCommandId)
 {
-    pc_compat::audio_rt::BoostAudioThreadPriorityOnce();
     const int64_t tStart = pc_compat::audio_rt::QueryQpcTicks();
     PC_COMPAT_AUDIO_TRACE("chad.dll", "XDspSubmitCommand ordinal=5",
                           "stream=%p commandDesc=%p outCommandId=%p",
@@ -718,6 +717,11 @@ HRESULT WINAPI XDspSubmitCommandWithEnvelope(
             return E_INVALIDARG;
         }
 
+        pc_compat::audio_rt::BoostAudioThreadPriorityOnce(false, []() noexcept -> pc_compat::audio_rt::BoostSharedAudioThread {
+            // CHAD can unload independently while the mixer is still alive.
+            const auto* host = audio::ResolveProcessSharedAudioHost();
+            return host && host->abiSize >= sizeof(*host) ? host->BoostTitleAudioThread : nullptr;
+        });
         std::lock_guard<std::mutex> lock(stream->mutex);
         if (!stream->active) {
             return XDSP_E_NOT_ACTIVE;

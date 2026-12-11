@@ -1,4 +1,7 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include "pc_compat_audio/audio_backend.h"
+#include "../../common/audio_rt_common.h"
 #include "opus_test_packet.h"
 
 #include <algorithm>
@@ -9,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <latch>
 #include <limits>
 #include <thread>
 #include <vector>
@@ -30,6 +34,83 @@ void Check(bool cond, const char* expr, int line) {
 }
 
 #define EXPECT(cond) Check((cond), #cond, __LINE__)
+
+struct MmcssThreadProbe {
+    std::atomic<DWORD> joinedOn{0u};
+    std::atomic<DWORD> revertedOn{0u};
+    std::atomic<unsigned> reverts{0u};
+};
+
+thread_local MmcssThreadProbe* gMmcssProbe = nullptr;
+
+HANDLE WINAPI ProbeMmcssJoin(LPCWSTR, LPDWORD) {
+    gMmcssProbe->joinedOn.store(GetCurrentThreadId());
+    return gMmcssProbe;
+}
+
+BOOL WINAPI ProbeMmcssRevert(HANDLE handle) {
+    auto* probe = static_cast<MmcssThreadProbe*>(handle);
+    probe->revertedOn.store(GetCurrentThreadId());
+    probe->reverts.fetch_add(1u);
+    return TRUE;
+}
+
+constexpr pc_compat::audio_rt::detail::MmcssFunctions kMmcssProbeApi{
+    &ProbeMmcssJoin, nullptr, &ProbeMmcssRevert
+};
+
+void TestMmcssThreadExit() {
+    using namespace pc_compat::audio_rt::detail;
+    MmcssThreadProbe probe{};
+    std::latch registered{1}, exit{1};
+    bool joined = false;
+    std::thread worker([&] {
+        gMmcssProbe = &probe;
+        DWORD error = ERROR_SUCCESS;
+        joined = TryJoinMmcssWithExitRevert(kMmcssProbeApi, error);
+        registered.count_down();
+        exit.wait();
+    });
+    registered.wait();
+    EXPECT(joined && probe.joinedOn.load() != 0u && probe.reverts.load() == 0u);
+    exit.count_down();
+    worker.join();
+    EXPECT(probe.reverts.load() == 1u && probe.revertedOn.load() == probe.joinedOn.load());
+
+    // A fiber's cleanup may run on another OS thread. No AVRT task is bound
+    // when the audio entry point is already executing on a fiber.
+    MmcssThreadProbe fiberProbe{};
+    bool joinedFiber = false;
+    void* fiber = nullptr;
+    std::latch fiberReady{1}, fiberDeleted{1};
+    std::thread fiberOwner([&] {
+        gMmcssProbe = &fiberProbe;
+        struct FiberCase {
+            void* parent;
+            bool* joined;
+            static void WINAPI Run(void* opaque) {
+                auto& test = *static_cast<FiberCase*>(opaque);
+                DWORD error = ERROR_SUCCESS;
+                *test.joined = TryJoinMmcssWithExitRevert(kMmcssProbeApi, error);
+                SwitchToFiber(test.parent);
+            }
+        } test{ConvertThreadToFiber(nullptr), &joinedFiber};
+        if (test.parent) {
+            fiber = CreateFiber(0u, &FiberCase::Run, &test);
+            if (fiber) SwitchToFiber(fiber);
+        }
+        fiberReady.count_down();
+        fiberDeleted.wait();
+        if (test.parent) (void)ConvertFiberToThread();
+    });
+    fiberReady.wait();
+    EXPECT(fiber && !joinedFiber);
+    if (fiber) DeleteFiber(fiber);
+    fiberDeleted.count_down();
+    fiberOwner.join();
+    EXPECT(fiberProbe.joinedOn.load() == 0u && fiberProbe.reverts.load() == 0u);
+    ++gPassed;
+}
 
 void GenerateSineInterleaved(
     std::vector<float>& out,
@@ -964,6 +1045,7 @@ void TestXma2HardwareCursorAndChadPlanar() {
 
 int main() {
     std::printf("=== pc_compat audio_backend standalone offline test suite ===\n");
+    TestMmcssThreadExit();
     TestLockFreeRingBuffer();
     TestDecoders();
     TestAudioMixBusAndOfflineSink();

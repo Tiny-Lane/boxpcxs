@@ -214,7 +214,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                                                             UINT64 commandId, UINT32 audioFrame,
                                                             const void* payload, APU_ADDRESS notification)
 {
-    pc_compat::audio_rt::BoostAudioThreadPriorityOnce();
     const DWORD savedLastError = GetLastError();
     PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ScarlettAcpHal::SubmitCommand slot=2 offset=0x10",
                           "this=%p opcode=%u commandId=0x%llX audioFrame=0x%X payload=%p notification=0x%X",
@@ -238,6 +237,8 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
             return ACP_E_NOT_CONNECTED;
         }
 
+        // An active backend session has already pinned its AcpHal provider.
+        pc_compat::audio_rt::BoostAudioThreadPriorityOnce(isUsingBackend);
         if (IsStandaloneShapeCommand(opcode, audioFrame)) {
             ACP_SHAPE_COMMAND_DATA shape{};
             if (notification == sizeof(shape) && SafeCopyBytes(&shape, payload, sizeof(shape))) {
