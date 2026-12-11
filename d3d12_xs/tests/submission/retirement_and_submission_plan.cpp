@@ -1370,7 +1370,9 @@ int RunCopyMemorySpanValidation()
         if (!ok) std::printf("FAIL CopyMemoryToMemoryX: %s\n", reason);
         return ok;
     };
-    const auto runCopy = [&](unsigned char* dst, const unsigned char* src, SIZE_T bytes) -> HRESULT {
+    const auto runCopy = [&](unsigned char* dst, const unsigned char* src, SIZE_T bytes,
+                             const std::shared_ptr<ScarlettResourceAddressRegistry>& registry = {},
+                             const char* expectedFailure = nullptr) -> HRESULT {
         ComPtr<ID3D12CommandAllocator> alloc;
         ComPtr<ID3D12GraphicsCommandList> native;
         HRESULT hr = fx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
@@ -1382,7 +1384,15 @@ int RunCopyMemorySpanValidation()
             new ScarlettCommandList(std::move(native), alloc.Get(), false, nullptr),
             &ScarlettCommandList::Release);
         if (!list->stream.Initialize(vtable, 64u)) return E_OUTOFMEMORY;
+        list->resourceRegistry = registry;
         copy(list.get(), reinterpret_cast<UINT64>(dst), reinterpret_cast<UINT64>(src), bytes, 0u);
+        if (expectedFailure) {
+            const auto* side = cmdlist_core_detail::FindSideState(list.get());
+            if (!side || std::strcmp(side->firstFailureOp, expectedFailure) != 0 ||
+                side->firstFailureSlot != 0x1F0u || side->firstFailureHr != E_NOTIMPL) {
+                return E_UNEXPECTED;
+            }
+        }
         hr = ScarlettCommandList::Close(list.get());
         if (FAILED(hr)) return hr;
         void* const lists[]{list.get()};
@@ -1454,6 +1464,36 @@ int RunCopyMemorySpanValidation()
     if (!check(SUCCEEDED(runCopy(dst, src, 8u)) && std::memcmp(dst, src, 8u) == 0 &&
             dst[-1] == 0x5a && dst[8] == 0x5a, "restored ranges copy without touching canaries")) {
         return kTestRcFail;
+    }
+
+    // The same 16 KiB ABI call can fail at two different registration
+    // boundaries. Surface their original rejection, and leave CPU memory intact.
+    {
+        constexpr SIZE_T kRejectedBytes = 16u * 1024u;
+        auto* const registeredSource = static_cast<unsigned char*>(source.ptr) + kBoundary;
+        auto* const rejectedDestination = static_cast<unsigned char*>(destination.ptr);
+        const auto registry = ScarlettResourceAddressRegistry::Create();
+        ComPtr<ID3D12Resource> backing;
+        if (!registry || !fx.CreateBuffer(kRejectedBytes, D3D12_HEAP_TYPE_DEFAULT,
+                                          D3D12_RESOURCE_STATE_COMMON, backing)) {
+            return ReturnTestBlocked("CopyMemory rejected-range fixture setup failed");
+        }
+        const auto desc = backing->GetDesc();
+        auto registration = registry->Register(reinterpret_cast<UINT64>(registeredSource),
+                                               kRejectedBytes, backing.Get(), &desc);
+        if (!registration.Valid()) return ReturnTestBlocked("CopyMemory rejected-range registration failed");
+        std::memset(rejectedDestination, 0x5a, kRejectedBytes);
+        if (!check(runCopy(rejectedDestination, registeredSource, kRejectedBytes, registry,
+                           "CopyMemoryToMemoryX: destination-unregistered") == E_NOTIMPL,
+                   "recording identifies the unregistered destination") ||
+            !check(runCopy(rejectedDestination, registeredSource - 8u, kRejectedBytes, registry,
+                           "CopyMemoryToMemoryX: source-range-overlap") == E_NOTIMPL,
+                   "recording identifies the overlapping registered source tail") ||
+            !check(std::all_of(rejectedDestination, rejectedDestination + kRejectedBytes,
+                               [](unsigned char byte) { return byte == 0x5a; }),
+                   "rejected copies leave the destination unchanged")) {
+            return kTestRcFail;
+        }
     }
 
     constexpr SIZE_T kLargeCopy = 64ull * 1024ull * 1024ull + 1ull;

@@ -2179,6 +2179,8 @@ struct ScarlettCommandList {
     void TraceIdentity(const char* event) const noexcept;
     void RecordFailure(const char* opName, UINT slot, void* caller, HRESULT hr,
                        UINT64 arg0 = 0, UINT64 arg1 = 0, UINT64 arg2 = 0) noexcept;
+    void RecordFailure(const char* opName, UINT slot, void* caller, HRESULT hr,
+                       UINT64 arg0, UINT64 arg1, UINT64 arg2, const char* details) noexcept;
     static HRESULT STDMETHODCALLTYPE QueryInterface(void* list, REFIID iid, void** out);
     static ULONG STDMETHODCALLTYPE AddRef(void* list);
     static ULONG STDMETHODCALLTYPE Release(void* list);

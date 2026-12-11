@@ -679,6 +679,12 @@ void LogComputeBufferAliasFailure(
 void ScarlettCommandList::RecordFailure(const char* opName, UINT slot, void* caller, HRESULT hr,
                                         UINT64 arg0, UINT64 arg1, UINT64 arg2) noexcept
 {
+    RecordFailure(opName, slot, caller, hr, arg0, arg1, arg2, nullptr);
+}
+
+void ScarlettCommandList::RecordFailure(const char* opName, UINT slot, void* caller, HRESULT hr,
+                                        UINT64 arg0, UINT64 arg1, UINT64 arg2, const char* details) noexcept
+{
     if (FAILED(hr) && SUCCEEDED(recordingStatus)) {
         recordingStatus = hr;
         cmdlist_telemetry::IncRecordingFailures(slot, hr);
@@ -705,12 +711,13 @@ void ScarlettCommandList::RecordFailure(const char* opName, UINT slot, void* cal
             if (dev) {
                 removedReason = dev->GetDeviceRemovedReason();
             }
+            const bool hasDetails = details && details[0] != '\0';
             char msg[512]{};
             const int n = std::snprintf(
                 msg, sizeof(msg),
                 "[pc_compat][record_failure] #%u tid=%lu op=%s slot=0x%X rva=0x%llX "
                 "hr=0x%08lX devRemoved=0x%08lX list=%p recGen=%llu pso=%p "
-                "args=0x%llX,0x%llX,0x%llX\r\n",
+                "args=0x%llX,0x%llX,0x%llX%s%s\r\n",
                 static_cast<unsigned>(failIdx + 1u),
                 static_cast<unsigned long>(GetCurrentThreadId()),
                 safeOp, slot, static_cast<unsigned long long>(rva),
@@ -719,7 +726,8 @@ void ScarlettCommandList::RecordFailure(const char* opName, UINT slot, void* cal
                 graphicsPipelineIdentity,
                 static_cast<unsigned long long>(arg0),
                 static_cast<unsigned long long>(arg1),
-                static_cast<unsigned long long>(arg2));
+                static_cast<unsigned long long>(arg2),
+                hasDetails ? " " : "", hasDetails ? details : "");
             AppendCloseFailLogLine(msg, n);
         }
         if (ShouldEmitHotDebugTrace()) {

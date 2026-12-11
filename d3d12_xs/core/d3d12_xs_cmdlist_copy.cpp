@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <span>
 #include <utility>
 #include <vector>
@@ -1497,8 +1498,20 @@ HRESULT RecordNativeBufferCopy(
     return hr;
 }
 
+struct CopyMemoryRejection {
+    const char* operation = nullptr;
+    // Read only when operation is present. Populate on a rejected copy.
+    UINT64 sourceToken;
+    UINT64 destinationToken;
+    UINT64 sourceBegin;
+    UINT64 sourceEnd;
+    UINT64 gpuBegin;
+    UINT64 gpuEnd;
+};
+
 HRESULT TryRecordRegisteredCopyMemory(
-    ScarlettCommandList* self, UINT64 destinationVa, UINT64 sourceVa, UINT64 bytes)
+    ScarlettCommandList* self, UINT64 destinationVa, UINT64 sourceVa, UINT64 bytes,
+    CopyMemoryRejection& rejection)
 {
     using Registry = ScarlettResourceAddressRegistry;
     auto* const registry = self->resourceRegistry.get();
@@ -1509,6 +1522,12 @@ HRESULT TryRecordRegisteredCopyMemory(
     Registry::ResolvedEntry source{}, destination{};
     const bool hasSource = registry->ResolveAny(sourceVa, source, options);
     const bool hasDestination = registry->ResolveAny(destinationVa, destination, options);
+    const auto reject = [&](const char* operation, HRESULT hr) noexcept {
+        // Capture the exact lookup and ownership observations that rejected the
+        // copy. A new lookup from the logger could observe a different mapping.
+        rejection = {operation, hasSource ? source.token : 0ull, hasDestination ? destination.token : 0ull};
+        return hr;
+    };
     if (!hasSource && !hasDestination) {
         // A range can start in CPU-only memory and end in a registered
         // resource. No partial byte range can enter the record-time copy.
@@ -1516,11 +1535,25 @@ HRESULT TryRecordRegisteredCopyMemory(
             return registry->HasOverlappingBufferAlias(address, bytes, nullptr) ||
                 registry->HasForeignTextureInRange(0ull, 0ull, address, address + bytes);
         };
-        return overlapsRegistered(sourceVa) || overlapsRegistered(destinationVa) ? E_NOTIMPL : S_FALSE;
+        if (overlapsRegistered(sourceVa)) {
+            return reject("CopyMemoryToMemoryX: source-range-overlap", E_NOTIMPL);
+        }
+        if (overlapsRegistered(destinationVa)) {
+            return reject("CopyMemoryToMemoryX: destination-range-overlap", E_NOTIMPL);
+        }
+        return S_FALSE;
     }
-    if (!hasSource || !hasDestination || source.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        destination.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-        return E_NOTIMPL;
+    if (!hasSource) {
+        return reject("CopyMemoryToMemoryX: source-unregistered", E_NOTIMPL);
+    }
+    if (!hasDestination) {
+        return reject("CopyMemoryToMemoryX: destination-unregistered", E_NOTIMPL);
+    }
+    if (source.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return reject("CopyMemoryToMemoryX: source-not-buffer", E_NOTIMPL);
+    }
+    if (destination.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return reject("CopyMemoryToMemoryX: destination-not-buffer", E_NOTIMPL);
     }
     ScarlettResource::MaterializeRegisteredBuffer(*registry, sourceVa, source);
     ScarlettResource::MaterializeRegisteredBuffer(*registry, destinationVa, destination);
@@ -1529,7 +1562,16 @@ HRESULT TryRecordRegisteredCopyMemory(
                    entry.desc, entry.offset, entry.backingBytes, entry.nativeBaseOffset) &&
             entry.offset <= entry.scarlettDesc.Width && bytes <= entry.scarlettDesc.Width - entry.offset;
     };
-    if (!source.native || !destination.native || !fits(source) || !fits(destination)) return E_INVALIDARG;
+    if (!source.native || !destination.native) {
+        return reject(!source.native ? "CopyMemoryToMemoryX: source-native-missing" :
+            "CopyMemoryToMemoryX: destination-native-missing", E_INVALIDARG);
+    }
+    if (!fits(source)) {
+        return reject("CopyMemoryToMemoryX: source-range-uncovered", E_INVALIDARG);
+    }
+    if (!fits(destination)) {
+        return reject("CopyMemoryToMemoryX: destination-span-short", E_INVALIDARG);
+    }
 
     auto* const sourceProxy = ScarlettResource::TryFromResource(source.proxy.Get());
     auto* const destinationProxy = ScarlettResource::TryFromResource(destination.proxy.Get());
@@ -1539,8 +1581,11 @@ HRESULT TryRecordRegisteredCopyMemory(
         return binding.token == entry.token && binding.titleAddress == entry.baseAddress &&
             binding.native.Get() == entry.native.Get() && binding.origin.value_or(0ull) == entry.nativeBaseOffset;
     };
-    if (!bindingMatches(sourceProxy, source) || !bindingMatches(destinationProxy, destination)) {
-        return HRESULT_FROM_WIN32(ERROR_RETRY);
+    if (!bindingMatches(sourceProxy, source)) {
+        return reject("CopyMemoryToMemoryX: source-binding-changed", HRESULT_FROM_WIN32(ERROR_RETRY));
+    }
+    if (!bindingMatches(destinationProxy, destination)) {
+        return reject("CopyMemoryToMemoryX: destination-binding-stale", HRESULT_FROM_WIN32(ERROR_RETRY));
     }
     const UINT64 srcNativeOffset = source.nativeBaseOffset + source.offset;
     const UINT64 dstNativeOffset = destination.nativeBaseOffset + destination.offset;
@@ -1554,11 +1599,20 @@ HRESULT TryRecordRegisteredCopyMemory(
         std::vector<GpuWrittenResourceTracker::ByteRange> writes;
         bool whole = false;
         const HRESULT hr = GpuWrittenResourceTracker::Instance().GetRangeSnapshot(source.native.Get(), writes, whole);
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) return reject("CopyMemoryToMemoryX: ownership-query-failed", hr);
         const auto first = std::upper_bound(writes.begin(), writes.end(), srcNativeOffset,
             [](UINT64 offset, const auto& range) noexcept { return offset < range.end; });
         if (!whole && (first == writes.end() || first->begin > srcNativeOffset ||
-                first->end < srcNativeOffset + bytes)) return E_NOTIMPL;
+                first->end < srcNativeOffset + bytes)) {
+            const HRESULT rejected = reject("CopyMemoryToMemoryX: source-ownership-gap", E_NOTIMPL);
+            rejection.sourceBegin = srcNativeOffset;
+            rejection.sourceEnd = srcNativeOffset + bytes;
+            if (first != writes.end()) {
+                rejection.gpuBegin = first->begin;
+                rejection.gpuEnd = first->end;
+            }
+            return rejected;
+        }
     }
 
     copy_detail::PrepareTransfers(self);
@@ -1849,12 +1903,16 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyMemoryToMemoryX(
         return;
     }
     HRESULT hr = S_OK;
+    CopyMemoryRejection rejection;
     if (sizeInBytes != 0ull) {
-        hr = TryRecordRegisteredCopyMemory(self, dstAddress, srcAddress, sizeInBytes);
+        hr = TryRecordRegisteredCopyMemory(self, dstAddress, srcAddress, sizeInBytes, rejection);
         if (hr == S_FALSE) {
             // Only proven CPU-only spans can publish during recording.
-            if (copy_detail::IsUmaBackedCopyRange(srcAddress, sizeInBytes) ||
-                copy_detail::IsUmaBackedCopyRange(dstAddress, sizeInBytes)) {
+            if (copy_detail::IsUmaBackedCopyRange(srcAddress, sizeInBytes)) {
+                rejection = {"CopyMemoryToMemoryX: source-xmem-range"};
+                hr = E_NOTIMPL;
+            } else if (copy_detail::IsUmaBackedCopyRange(dstAddress, sizeInBytes)) {
+                rejection = {"CopyMemoryToMemoryX: destination-xmem-range"};
                 hr = E_NOTIMPL;
             } else {
                 hr = copy_detail::MirrorUmaCpuToCpu(dstAddress, 0ull, srcAddress, 0ull, sizeInBytes);
@@ -1866,8 +1924,23 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyMemoryToMemoryX(
         }
     }
     if (FAILED(hr)) {
-        self->RecordFailure("CopyMemoryToMemoryX", 0x1F0, _ReturnAddress(), hr,
-                            dstAddress, srcAddress, sizeInBytes);
+        const char* operation = rejection.operation ? rejection.operation : "CopyMemoryToMemoryX";
+        char details[192]{};
+        if (rejection.operation) {
+            const int len = std::snprintf(details, sizeof(details), "srcToken=0x%llX dstToken=0x%llX",
+                static_cast<unsigned long long>(rejection.sourceToken),
+                static_cast<unsigned long long>(rejection.destinationToken));
+            if (rejection.sourceEnd > rejection.sourceBegin && len > 0 &&
+                static_cast<size_t>(len) < sizeof(details)) {
+                std::snprintf(details + len, sizeof(details) - static_cast<size_t>(len),
+                    " sourceNative=[0x%llX,0x%llX) firstGpuRange=[0x%llX,0x%llX)",
+                    static_cast<unsigned long long>(rejection.sourceBegin),
+                    static_cast<unsigned long long>(rejection.sourceEnd),
+                    static_cast<unsigned long long>(rejection.gpuBegin),
+                    static_cast<unsigned long long>(rejection.gpuEnd));
+            }
+        }
+        self->RecordFailure(operation, 0x1F0, _ReturnAddress(), hr, dstAddress, srcAddress, sizeInBytes, details);
     }
     copy_detail::NoteCopyMem();
     static std::atomic<UINT64> copyMemCount{0};
