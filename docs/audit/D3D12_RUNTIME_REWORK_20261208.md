@@ -1,6 +1,6 @@
 # D3D12 运行时问题与正确性审计
 
-> 源码核查至 `main@88aeb92`（2026-12-11，最新实机运行时代码 `9741a97`）。实机证据注明对应会话，历史修复见 Git。性能设计与条件性冗余见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。外部参考对照限于 GDKX/D3D12/RDNA2 行为契约与独立测试。
+> 源码核查至 `main@92ddbf4`（2026-12-11，最新实机运行时代码 `9741a97`）。实机证据注明对应会话，历史修复见 Git。性能设计与条件性冗余见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。外部参考对照限于 GDKX/D3D12/RDNA2 行为契约与独立测试。
 
 ## 1. 实机渲染与流式视觉故障
 
@@ -38,7 +38,7 @@
 - **实机现象与遥测证据**：`play_performance_20261211_015652_130` 反馈墙壁高清贴图加载迟缓及角色脸颈贴图串用；遥测记录 `uma_material_telemetry: asyncDetileSubmitted=81,244, asyncDetileCompleted=81,244, mipUpgradesOk=21,526, texStore(live=42,546/51,144, shr=8,598), invalidations=50,668`（后台解铺队列零积压，但跨 VA 内容共享纹理达 **`8,598` 张**）。帧率、归档 I/O 与纹理一致性分别取证。以下源码路径可阻断纹理更新，仍须同实际流式请求和绑定视图关联。
 - **残余范围**。完全绕过写通知与页保护的 CPU 写入，以及不保留延迟纹理 token 的立即物化入口，仍缺少等价的共享绑定刷新触发点。不改变 PFN 的无通知写入仍须确认能否由既有观察窗口捕获。先关联实际资源写入、物理范围、绘制所用视图和相应 GPU 回读，再决定能否复用现有复查触发条件覆盖这些写入。实机验收在固定镜头回读脸颈与墙壁视图，并确认对应像素变化。
 - **[P0] 纹理共享合同与架构调整。** 最新 `9741a97` 实机遥测 `texStore(live=39307/45696 shr=6389)`、`invalidations=2169`；asyncDetile 29217/29217、asyncCopy 12110/12110 均已完成。6389 是内容共享统计，不据此认定所有共享均错误或把材质异常归给解铺吞吐。沿 `srv_backing/srv_backing_uma_texture.cpp` 的 InsertOrReuseUmaTexture、既有 COW/复查及 `core/translated_gfx/translated_gfx_caches.cpp` 的原地刷新边界，明确不可变内容、CPU 可变、GPU 可写三类所有权，另以流式 mip readiness 标明当前有效子资源（流式可与上述类别重叠）。内容相同只是初始复用依据；共享必须同时证明布局、逻辑视图、物理区间、写入观察及在途租约。跨 VA 内容共享仅在不可变或能完整追踪后续独立写入并及时 COW 的范围内启用；无法覆盖变更通知的可变来源保留独立 backing 或用实际访问范围的版本证明，不能静默沿用旧纹理，也不全面关闭合法共享。GPU 可写资源遵循真实物理别名与 GPU ownership，不以相同内容或不同 VA 推断等价。绘制期不得直接改写其他 VA 仍引用的共享 backing。按 [架构优化](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.4 的统一访问合同消费物理身份及数据版本，避免另设纹理全局权威表。
-- **关闭条件。** 固定镜头核对脸颈、墙壁、离屏 UI 及相关 mip 的 guest VA/PFN、descriptor token/slot、实际 native backing 和 GPU 像素。覆盖同 PFN 无通知写、PFN remap、立即物化、流式 mip 升级、GPU 写后读、跨 VA 内容共享后的单侧写及旧租约仍在途；先以相同工作量做共享路径单变量 A/B，独立报告共享数、重复分配、显存峰值、重上传、实际像素和绑定错误。
+- **关闭条件。** 固定镜头核对脸颈、墙壁、离屏 UI 及相关 mip 的 guest VA/PFN、descriptor token/slot、实际 native backing 和 GPU 像素。覆盖同 PFN 无通知写、分段和逻辑 peer 的 PFN remap、立即物化、流式 mip 升级、GPU 写后读、跨 VA 内容共享后的单侧写及旧租约仍在途；先以相同工作量做共享路径单变量 A/B，独立报告共享数、重复分配、显存峰值、重上传、实际像素和绑定错误。
 
 ### 1.4 曝光探针与多平面输出边界（P2）
 - GBuffer 与曝光诊断探针仍需验证 `<320x180` 或非单层目标的过滤仅影响诊断采集。

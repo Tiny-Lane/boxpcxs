@@ -1,6 +1,6 @@
 # BoxPCXS D3D12 架构优化报告
 
-> **基线：** `main@88aeb92`（2026-12-11；最新实机运行时代码 `9741a97`，实机性能以各会话的实际 DLL/Shader Pack 版本为准）。维护现役 D3D12 架构的性能瓶颈、热路径冗余收敛及可验证设计；[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) 单独维护渲染/流式正确性，[宽派发](WIDE_DISPATCH_PLAN_20261209.md) 单独维护跨仓 ABI，[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md) 单独维护非 D3D12 跨仓边界，四份文档零重复登记。已完成事项均已移除，历史实施记录见 Git。外部参考对照严格限于 GDKX/D3D12 行为契约与独立架构设计。
+> **基线：** `main@92ddbf4`（2026-12-11；最新实机运行时代码 `9741a97`，实机性能以各会话的实际 DLL/Shader Pack 版本为准）。维护现役 D3D12 架构的性能瓶颈、热路径冗余收敛及可验证设计；[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) 单独维护渲染/流式正确性，[宽派发](WIDE_DISPATCH_PLAN_20261209.md) 单独维护跨仓 ABI，[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md) 单独维护非 D3D12 跨仓边界，四份文档零重复登记。已完成事项均已移除，历史实施记录见 Git。外部参考对照严格限于 GDKX/D3D12 行为契约与独立架构设计。
 
 ## 1. 核心不变量与保护边界
 
@@ -51,9 +51,7 @@
 
 ### 3.4 UI 描述符租约保活与根视图模板缓存
 
-1. **[P0] UI 菜单（`maxLag=0`）`DynamicTablePool` 单帧退役租约保活复用**：
-   - **源码证据**：`d3d12_xs/descriptors/descriptor_tables.cpp:4233–4446`、`d3d12_xs/scarlett_descriptor_bridge.h:878`、`d3d12_xs/descriptors/descriptor_slot_pool.inl:473–529`。
-   - **问题与设计**：`maxLag=0` 时（`play_performance` 前 70s UI 期 `allocs=42,431` 且 `activeShareHits=0`；`verify_final_once` 31,425 帧 `activeShareHits=0`）上一帧 `DynamicTableLease` 在下一帧录制前已退役析构（`UnlinkActiveLease`），导致 `DescriptorBindingPlanCache::PlanEntry` 每帧重走堆分配与 `CopyDescriptorsSimple`（`play_performance` 全程 `bplan hit=28,619 vs miss=1,584,598`）。在 `DynamicTablePool` 提供有界单帧保活隔离区（不构成循环引用，压力排空可立即回收），复用时必须校验 `inlineCbvDigest`/CBV GPU VA 完全一致或已证明 fence 独占完成，严禁覆写仍在途的可见描述符。
+1. **[P0] 静止 UI 的跨帧复用覆盖率。** 历史 maxLag=0 菜单 31,425 帧的 activeShareHits 为零。用相同停留场景测已物化只读表的命中率、每 Present 分配和复制、P95/P99、压力前后占用。按 CBV、可写、延迟物化和只读表分类。若 CBV 表仍占主导，先核实快照 GPU VA 和字节内容能否持久复用，确保退役前原生槽仍有效。
 2. **[P1] `BoundedRootViewListCache` 跨租约 CPU Staging 模板持久化（`rootSrvCache` 未命中率 88.3%：`127,178 hit / 959,120 miss`）**：
    - **源码证据**：`d3d12_xs/core/translated_gfx/translated_gfx_caches.cpp:210–345`、`d3d12_xs/descriptors/descriptor_raw_views.cpp:75–252`。
    - **问题与设计**：`BoundedRootViewListCache` 仅绑定单个 `(list, recordingGeneration)`，列表 `Reset` 或双列表交替录制即清空，且租约退役后需在 `Bridge::mutex_` 下重调原生 `CreateShaderResourceView`/`CreateUnorderedAccessView`。在 `ScarlettDescriptorBridge` 增设随原生资源销毁侧车自动失效的有界根视图 CPU staging 模板缓存（覆盖主堆与 `RawTwin` 双描述符），新租约仅做 `CopyDescriptorsSimple`。
@@ -66,7 +64,7 @@
   1. `MaybeRunPresentSmoothVramMaintenance`（`core/uma/uma_budget_trim.cpp`）仍在 Present 同步路径；`hwrt_real_geometry_20261211/game` 的 `a06_maint_pass` 仍为 1,419 次、16.42s、单次最大 189.355ms。Root 池外的常规子步骤复用现有维护/退休游标切分工作量与时间片（初始目标 1.5–2.0ms/Present，在下一项可中断操作前检查时间；不可中断的 driver 调用单列耗时），余量留待后续帧，真实分配失败或紧急预算压力仍保留回收路径。先消除重复扫描、同资源反复裁剪和重上传，不再建立一套独立预算/维护调度器。按相同切场和暂停菜单 A/B 验收维护 P95/P99/最大耗时、每帧扫描量、回收字节、重上传次数及驻留峰值；必要时核查历史 `479..513s` 退回菜单时 38,014 次失效。
   2. 父堆打标与扩容/重检仍按 primary account 单例解析（`srv_backing_uma_texture_pools.cpp:945–946, 1695`）、Kept 汇总仍按单 resolver 覆写账户（`srv_backing_uma_texture.cpp:203–209`），补同设备双 resolver 对照后收敛为 `(native device, physical account)` 归属；核对 `descriptor_shadow_pool.cpp:41–87::CreateMappedShaderTableBuffer`、`scarlett_writable_buffer_initialization.cpp:231–251::CreateCpuUpload` 与 HDR10 叠加层（`scarlett_present_impl.cpp:1717–1740`）挂牌归属。
 
-- **[P1] 普通维护退出帧关键路径。** 最新会话的 A06 仍为 1470 次、11.118s、最大 137.754ms，而全程仅回收 0.1MiB cold texture、91.1MiB staging、0.5MiB retired。各统计单位不同，需采样子步骤，不能将全部耗时归给回收。以现有 fence 退休、uploader 和物理账户为所有者，将普通可延后回收、已完成 fence 轮询和预取调度与 Present 的必要发布/提交分开。优先删除重复扫描，再将可独立完成的普通维护交给现有退休机制或跨帧增量批；需要录制线程、GPU 依赖或 descriptor 发布的操作保留在正确线程及顺序点，真实紧急分配失败仍允许有界升级。验收常规维护 P95/P99、超预算次数、分配阻塞、回收与重传字节、锁竞争、驻留峰值及退出排空，禁止新增第二个预算或资源所有者。
+- **[P1] 普通维护退出帧关键路径。** 最新会话的 A06 仍为 1470 次、11.118s、最大 137.754ms，而全程仅回收 0.1MiB cold texture、91.1MiB staging、0.5MiB retired。各统计单位不同，需采样子步骤，不能将全部耗时归给回收。以现有 fence 退休、uploader 和物理账户为所有者，将其余可延后回收、已完成 fence 轮询和预取调度与 Present 的必要发布及提交分开。用原 A06 统计和独立回调耗时量化异步 staging 回收的帧预算及锁竞争。优先删除重复扫描，再将可独立完成的普通维护交给现有退休机制或跨帧增量批；需要录制线程、GPU 依赖或 descriptor 发布的操作保留在正确线程及顺序点，真实紧急分配失败仍允许有界升级。验收常规维护 P95/P99、超预算次数、分配阻塞、回收与重传字节、锁竞争、驻留峰值及退出排空，禁止新增第二个预算或资源所有者。
 - **[P1] A06 子步骤的具体清理点（沿 §3.5 时间片统一执行）**：
   - `d3d12_xs/core/uma/uma_budget_trim.cpp:312–355` 已排序去重 `rebindTitleVas`，但每个 VA 单独调用 `descriptors/descriptor_views.cpp:1299–1394::NotifyTitleVaResourceCreated`，每次进入 `:1201–1295::NotifyRegistryVaMutated` 做别名翻译、shard 读/写锁、epoch 发布，然后逐个摘除/复查 deferred slot。对同一维护批已知完成的多个 VA/区间，按现有分片归并精确范围、重复 alias 与 slot，统一发布和 rebind；仅在同一可见性边界内合并，保留中间被消费者观察到的重绑、具体 token/PFN 复验和 OOM 保守回退。验证同一 shard 多 VA、跨 shard/别名、并发更新与旧 lease 在途；量化 `vaTopologyEpoch` 增量、锁次数、摘要失效及真实 GPU 读回。
   - `uma_texture_ahead.cpp::PollTranslatedAsyncUploads` 在 Present 的常规维护门限前轮询所有活跃 uploader。量化多 owner 下 registry、initMutex、shared_ptr 和 fence 的开销。以现有在途任务及完成 fence 确认可跳过条件，保留跨 owner 发布及回调。
@@ -80,9 +78,7 @@
 1. **`.psolib > 256 MiB` 低可用物理内存单分片降级与后备解析器**：
    - **源码证据**：`d3d12_xs/translated/translated_pipeline_library.cpp:238–243`、`d3d12_xs/compute/dxbc_bitcode_parser.cpp`。
    - **问题与设计**：当单个 `.psolib` 超过 `256 MiB` 且系统当时 `ullAvailPhys < 16 GiB`（在游戏进程自身占用 `13–17+ GB` Working Set 的 32 GB 机器上极易触发）时，现行逻辑将并行 `ID3D12PipelineLibrary` 分片数直接降为 `shards = 1`，导致所有 PSO worker 串行争抢单把库锁；应改为按独立小分片文件（每分片封顶如 `64–128 MiB`，按需映射/卸载）维持多线程并发加载，而非退化为单锁大库。
-2. **HWRT DEFAULT UAV 构建 Scratch / 几何净化批次子分配**：
-   - **源码证据**：`d3d12_xs/hwrt/scarlett_hwrt.cpp`（原地 BLAS Refit 预构建尺寸缓存已在 `7c764ba` 完成）。
-   - **问题与设计**：`play_performance_20261211_015652_130` 中 `blasBuilds=2,902, blasRefits=15,055, blasGeoms=85,971`。几何净化与构建 scratch 仍逐 build 获取 DEFAULT UAV 租约；按实际 GPU VA 依赖对同一批次互不重叠的构建合并子分配 arena 与净化阶段，以批量构建、链式构建及紧缩回读逐字节验收。
+2. **HWRT 几何净化和跨批次 Scratch 成本。** 几何净化仍逐 build 获取 DEFAULT UAV 租约并转换状态。测量 BLAS 同一批次实际 scratch 桶内区间利用率、净化租约、原生分配和屏障次数。净化子分配须保留每次构建的真实输入区间及 GPU 写入顺序，以链式构建、更新和紧缩读回验收。
 
 ### 3.8 队列同步架构与菜单 ~10 FPS / 3D ~1 FPS（GPU 利用率 22.7%）主关键路径
 
@@ -99,8 +95,7 @@
 
 #### 3.8.2 [P0] Bindless UMA 活跃视图与 Dispatch 表读取
 
-- **Bindless 范围**：`descriptors/descriptor_mirror_stores.cpp::CollectDirectBufferSrvViewsForFrame`（:3614–3664）仍在每个新 frameKey 强制 full sweep；活动位图只跳过空分片，活跃 stripe 内所有 view 及 UAV/raw-twin shadow map 仍需枚举。历史暂停菜单 Bindless UMA 13.4–14.6ms/Present。利用既有 dirty slot journal 与 heap 的活跃候选状态，在描述符写入/删除、shadow 发布、资源退役及 PFN remap 时更新区间，稳定结构复用已合并访问集；动态数据更新独立通过现有写观察/ownership 证明处理，不能因描述符不变而跳过刷新。dirty 溢出、映射不确定或 frameKey 缺失保留完整枚举。先比较活跃槽、全扫、区间去重及刷新耗时，再决定是否需要额外状态；优先复用已有表与代次，避免维护第二份全局镜像。
-- **Bindless 同帧发布边界**：整堆 `lastBindlessBufferRefreshFrame_` 在录制时先推进，上传引用只登记到扫描的命令列表。后录制的列表可观察相同 frameKey 后跳过刷新，并在扫描列表提交前先执行。将完成证明绑定到实际提交，使用现有 `BoundDescriptorHeap`、`SubmissionUmaPlan` 和 `LockUmaBufferPrologueSubmission` 的跨队列 fence。验证先录 A/B、反序提交 B、放弃 A 时的 GPU 读回，再复验正常同序与脏改代次。
+- **Bindless 候选消耗与提交期保证。** 槽索引可排除非候选，但每份独立录制仍须验证实际候选并登记依赖。历史暂停菜单 Bindless UMA 为 13.4–14.6 ms/Present。按同工作量定位候选遍历、范围合并、录制登记与实际上传的开销。若跨列表重复候选验证成为热点，复用既有 heap 身份及可验证访问范围。稳定结构、提交时的描述符替换和动态 CPU/GPU 所有权必须分别判断。保留反序提交、放弃先录列表、跨队列及重放的 GPU 字节回读。
 - **Dispatch 表**：`core/d3d12_xs_cmdlist_binding.cpp::TryRecordTranslatedComputeOptimized` 已用 `OptResolvedTableInfo::preparedAccess`/lease 记录已完成的访问类别，重复 root slot 只准备未覆盖类别；`RefreshComputeTableUmaBuffersSmart` 已优先消费完整摘要。剩余是 UserData 解析、物化、UMA/texture 刷新及 UAV alias/write range 在同一提交内复用同源访问集，避免在不同子阶段重新解码相同 token 或重建已证实的资源区间。物化修改镜像后仅重验受影响范围；未证明的后缀继续按全范围分批处理。禁止用较小窗口或经验表长度缩减实际访问。
 - **[P1] 384 槽 reuse-only 快路的重复探测。** `d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp:1379–1444` 先以 `kFastResolveMaxTableCount=384`、精确只读 Buffer 访问等条件尝试 `ResolveTranslatedTable(...,reuseOnly=true)`，未命中或可见 heap/span 不匹配再进入 scan + full resolve；`descriptors/descriptor_tables.cpp::ResolveGpuTableForTranslatedOnce`/`core/binding/descriptor_table_scan.cpp` 为实际证明入口。该阈值只控制优化尝试，不是合法描述符上限。统计 reuse-only hit/miss 与完整 resolve 的重复成本、实际表长分布；将首次查询的同源 lease/缺失证明传给后续，优先避免同一录制代次重复 lookup；在完整范围证明时评估 384 阈值是否仍必要。保留真实错误传播、half/raw/dynamic/CBV snapshot 区分，384/385 和超 1024 槽 GPU 回读。
 - **验收**：固定 3D 工作量及静止菜单场景，按每次 Dispatch 的表解析/Token 读取/视图准备次数、`udResolve`、`tblUma`、`bindlessUma` 和 `mirrorSync` 分别测量；旧插桩中 `udResolve=27.90s`、`tblUma=7.08s`、`bindlessUma=11.00s`、`mirrorSync=21.80s`，只作归因基线。用 GPU readback 覆盖重复根槽不同访问类别、直接堆/租约、超过 1024 的尾槽、无重新绑定的 CPU 更新与混合读写。
@@ -137,7 +132,7 @@
 | **P0（稳定与画面）** | Device Hang、跨 VA 共享纹理无通知 COW、动态 TLAS 尾槽、手机离屏 UI 与 R137 | 按[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) §1 单变量定位，保留原实际 Draw/Dispatch 与 GPU 像素/byte 证据。新 HWRT 实机仍有红点和挂起，避免扩大几何快照成本直至完成归因。 |
 | **P0（物理资源与执行数据流）** | §3.8.4 统一资源访问合同，§3.2/§3.8.2 录制期同源访问计划；先收口 C03 的未登记物理区间 | 逐步替代重复解析与广域失效，真实 byte/pixel、跨队列和闭合重放通过，以每次 Draw/Dispatch 的 CPU 成本验收。 |
 | **P0（GPU 供给）** | §3.8.1 Held Queue 生产端分类、合法 native 写入及提交切分 | 以相同工作量降低可消除的等待，保留未知生产者防死锁、CPU 可见性和实际 producer 顺序。 |
-| **P0/P1（UI 及长尾）** | §3.4(1) 静止 UI 描述符租约跨帧复用；§3.5 A06 普通维护退出帧关键路径 | 静止且绑定不变的菜单每帧新租约趋近 0，`allocs/Present`、原生 CopyDescriptors 次数及 P95/P99 下降；常规维护预算与真实紧急回收分开。 |
+| **P0/P1（UI 及长尾）** | §3.4(1) 静止 UI 跨帧复用覆盖率；§3.5 A06 普通维护退出帧关键路径 | 静止且绑定不变的菜单每帧新租约趋近 0，`allocs/Present`、原生 CopyDescriptors 次数及 P95/P99 下降；常规维护预算与真实紧急回收分开。 |
 | **P0/P1（每次 Dispatch CPU 成本）** | §3.2 未决槽回退成本、结构与数据代次、§3.8.2 Bindless 增量集合和表读取、§3.4(2–3) Root 模板/Shadow 池 | 以摘要命中率、每次扫描及分配次数、`udResolve/tblUma/bindlessUma/mirrorSync/postShd` 下降验收；不得以遗漏合法槽、全局失效或跳过脏写代替优化。 |
 | **P1（剩余运行热路径）** | §3.3 空代次快跳与桶回收；§3.5 A06 子步骤及 HWRT 子分配；§3.8.3 离屏同步证明和几何解析复用 | 优先删除重复调用/状态，GPU readback、跨队列退休、资源记账一致；原有诊断保留必要采样且正常关闭路径无新增成本。 |
 | **P2（启动、编译、外围结构）** | §3.7 PSO 小分片及[系统审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md) 的编译耦合和启动优化 | 独立验证启动/编译指标，不占用帧率主线优先级；已通过预热的实机以真实 3D/菜单帧耗时为目标。 |

@@ -211,6 +211,12 @@ HWRT enters the native compute scope after flushing queued title barriers.
 Guest postbuild output temporarily takes the destination's native `COPY_DEST`
 state, restores its previous state, and marks the exact written slab range.
 Registered CPU mirrors publish postbuild sizes through the submission fence.
+Consecutive BLAS builds place their scratch in disjoint, 256-byte-aligned
+windows sized by native prebuild results. Each page uses the existing UAV
+bucket and stays in UAV state throughout its use. The recording retains
+the page through replay and submission retirement. Geometry buffers and
+TLAS builds use their own transitions and leases.
+[HWRT scratch allocation](../d3d12_xs/hwrt/scarlett_hwrt.cpp)
 
 PCSH bit 22 declares that lifted ray queries consume real triangle positions.
 The pack enables capture before acceleration structures are built. HWRT
@@ -355,6 +361,10 @@ boundary. After a failed CPU read, an address Windows confirms is inaccessible
 with no pending producer fails the queue with `ERROR_NOACCESS`. A following
 signal cannot publish work the queue did not execute. [Title queue admission](../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [Address wait scheduling](../d3d12_xs/core/queue_state/queue_async_sync.cpp)
 
+Native QWORD stores use write-once upload bytes. The recording retains each
+upload page and its old offsets stay valid for closed-list replay after a
+new page is allocated. [Marker recording](../d3d12_xs/scarlett_gpu_shared_memory.h) · [Native marker regression](../d3d12_xs/test_page_directory_refresh.cpp)
+
 ### Sparse Copy retirement
 
 A CPU Sparse Copy flush reports the result of waiting on the last native
@@ -388,6 +398,14 @@ Static geometry also retains the slice while its initial upload is staged. The d
 
 ### Buffer projections
 
+Writable-family discovery and placed alias pools use the same XMem batch
+reader. A capacity retry must observe the original mapping generation,
+and each slice must fit the published spans. Large, sparse registry
+queries check all overlapping texture registrations. A physical layout
+lease protects mapped identity. CPU and GPU data authority follows the
+existing ownership and submission contracts.
+[Physical mapping reader](../d3d12_xs/memory/scarlett_mapped_identity.h) · [Resource registry](../d3d12_xs/core/device/scarlett_resource_registry.cpp)
+
 Descriptor table leases retain the certified Buffer SRV ranges and the slots
 whose source or projection still needs verification. A refresh reuses the
 ranges in its requested interval and inspects only unresolved slots inside
@@ -396,6 +414,14 @@ CPU mirror stride and live heap generation. After recording an upload or copy,
 a later range failure propagates to the command list. The full scan remains
 available when the summary cannot establish coverage before recording.
 [UMA table refresh](../d3d12_xs/core/uma/uma_buffer_refresh_tables.cpp) · [GPU regression](../d3d12_xs/tests/memory/p02_r09_uma_access_oracles.h)
+
+Graphics, Compute and Indirect reuse the exact texture view windows of a
+complete retained table lease for alias and depth checks. Sparse or direct
+bindings still resolve the requested views. Immutable, fully materialized
+read-only tables can keep an optional lease across a successful Present.
+The existing reuse validation checks current bindings, and heap pressure
+releases the optional reference before draining submissions.
+[Recording access scan](../d3d12_xs/core/binding/cmdlist_compute_opt_state.cpp) · [Table retention](../d3d12_xs/descriptors/descriptor_tables.cpp)
 
 For a registered title window, the native offset is the projection's origin plus the requested offset from the title base. The remaining range ends at the earlier of the logical window end and the native resource end. An explicit projection still has its own logical extent when its origin is zero. Root and IA access validate the resolved GPU address. Where the translated shader uses a bounded table, its descriptor uses the logical length. A direct root descriptor carries the GPU virtual address, so native hardware bounds cannot be inferred from that root parameter. [Registry](../d3d12_xs/scarlett_resource_registry.h) · [Microsoft root descriptors](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature)
 
@@ -426,6 +452,13 @@ Registry replacement validates the exact old native binding and origin of each t
 The native submission helper accepts the physical layout leases used by a batch. It checks them while issuing the native queue calls. The XMem admission locks cover only enqueue, and the batch retains the leases through its fence and CPU completion callback. Submission gathers the original leases from retained native references, sealed prefixes, bounded descriptor tables including counters, and prepared UMA uploads. [Submission helper](../d3d12_xs/core/queue_state/scarlett_command_submission.cpp) · [Title queue](../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [XMem admission contract](../xmem/xmem_region_metadata.h)
 
 Translated graphics and compute recordings identify heaps used for direct resource indexing. After any native-list replay wait, the title queue walks the reverse-index entries for migration-tracked allocations. It retains the current view resource, counter, shadow source and RAW twin references, then validates the captured shared layouts while holding the descriptor publication guard through native enqueue. The same snapshot captures queue use for independent buffers referenced only through the live heap. The guard reports contention without waiting for a bridge writer under the native queue lock. Shadow synchronization after a late descriptor replacement remains open. [Direct heap admission](../d3d12_xs/core/queue_state/queue_direct_heap_admission.h) · [Direct descriptor volatility](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#descriptor-and-data-volatility)
+
+The descriptor mirror maintains direct Buffer SRV candidate slots as views
+change. Each recording owns its deferred upload registrations independently.
+An earlier recording in the same frame may be abandoned or submitted later.
+The submission prologue observes the current bytes using the retained
+registrations and applies the existing ownership checks.
+[Bindless mirror](../d3d12_xs/descriptors/descriptor_mirror_stores.cpp) · [UMA registration](../d3d12_xs/core/uma/uma_buffer_refresh_tables.cpp)
 
 When the descriptor guard or XMem layout validation reports `ERROR_BUSY`, submission reserves its position in the native queue and releases the queue mutex between attempts. The prepared lists, UMA prologues, and completion work stay together. Each attempt recaptures the live descriptor references. Later Execute, Signal and Wait operations on that queue wait for the reservation while fence collection can continue. A rejected stale layout still returns `ERROR_RETRY` before native execution. Continuous contention times out after five seconds. [Native submission](../d3d12_xs/core/queue_state/scarlett_command_submission.cpp)
 
@@ -688,8 +721,12 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   their title-specified destination rectangles. Single planes that can only
   be copied retain the direct-copy path.
 - Translated texture uploads share staging and subresource validation in
-  `core/uma/uma_texture_ahead.cpp`. Present polls that upload path and runs
-  idle-pool maintenance through `core/uma/uma_budget_trim.cpp`.
+  `core/uma/uma_texture_ahead.cpp`. Present polls upload completion. The
+  ordinary idle staging trim uses a coalesced thread-pool callback with the
+  existing owner and recycler. The callback verifies idle state when it
+  runs. Shared textures recheck a recorded direct physical span after
+  a mapping-generation change. A remapped source detaches its binding and
+  keeps the previous native view available to its other leases.
   UMA buffer dirty refresh is split across
   `core/uma/uma_buffer_refresh.cpp`, `core/uma/uma_buffer_refresh_state.cpp`,
   and `core/uma/uma_buffer_refresh_tables.cpp`.
