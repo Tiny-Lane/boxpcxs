@@ -30,6 +30,9 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
     the logical CPU count clamped to 4 to 12 helpers. Contending work is
     scheduled by source bytes with LOW, NORMAL, HIGH and REALTIME weights of
     1, 10, 100 and 1000. Small mapped-memory waves still run on their coordinator.
+    If queue creation cannot allocate storage or start its coordinator, it
+    releases any acquired pool, cache session and error event before returning
+    the failure HRESULT.
   - `SetStagingBufferSize()` caps the combined in-flight compressed input and
     chained intermediate staging across queues. The default is 32 MiB.
     Requests that need more staging than the configured cap return

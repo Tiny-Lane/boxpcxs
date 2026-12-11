@@ -34,10 +34,16 @@ void StorageQueue::QueueEntry::ReleaseRefs() noexcept {
 // StorageQueue (IDStorageQueueX / X1 / X2)
 // =============================================================================
 
+void StorageQueue::QueueSessionReleaser::operator()(StorageFactory* factory) const noexcept {
+    factory->ReleaseQueueSession();
+}
+
+void StorageQueue::ContinuousPoolReleaser::operator()(ContinuousWorkerPool* pool) const noexcept {
+    ContinuousWorkerPool::Release(pool);
+}
+
 StorageQueue::StorageQueue(StorageFactory* factory, const DSTORAGE_QUEUE_DESC1& desc, HANDLE errorEvent)
     : m_factory(factory)
-    , m_hasQueueSession(factory ? factory->AcquireQueueSession() : false)
-    , m_continuousPool(ContinuousWorkerPool::Acquire(factory ? factory->CpuAffinity() : 0ULL))
     , m_nameStorage(desc.Name ? desc.Name : "")
     , m_desc(desc)
     , m_errorEvent(errorEvent) {
@@ -48,6 +54,14 @@ StorageQueue::StorageQueue(StorageFactory* factory, const DSTORAGE_QUEUE_DESC1& 
     m_dispatchScratch.reserve(128u);
     m_commitScratch.reserve(64u);
     ResetErrorRecordLocked();
+
+    // Reserve the queue's storage before starting shared workers. If starting
+    // this queue's worker throws, the pool unwinds before the cache session.
+    if (factory) {
+        factory->AcquireQueueSession();
+        m_queueSession.reset(factory);
+    }
+    m_continuousPool.reset(ContinuousWorkerPool::Acquire(factory ? factory->CpuAffinity() : 0ULL));
     m_worker = std::thread(&StorageQueue::WorkerLoop, this);
 }
 
@@ -676,14 +690,9 @@ void STDMETHODCALLTYPE StorageQueue::Close() {
     }
     if (m_continuousPool) {
         m_continuousPool->UnregisterChannel(&m_channel);
-        ContinuousWorkerPool* cp = m_continuousPool;
-        m_continuousPool = nullptr;
-        ContinuousWorkerPool::Release(cp);
+        m_continuousPool.reset();
     }
-    if (m_hasQueueSession && m_factory) {
-        m_hasQueueSession = false;
-        m_factory->ReleaseQueueSession();
-    }
+    m_queueSession.reset();
     if (m_factory) {
         m_factory->OnQueueClosed(m_desc.Priority);
     }

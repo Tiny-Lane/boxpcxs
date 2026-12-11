@@ -7,6 +7,7 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace xcrdapi_internal {
@@ -464,11 +465,23 @@ HRESULT STDMETHODCALLTYPE StorageFactory::CreateQueue1(
         return LastWin32ErrorAsHResult();
     }
 
-    StorageQueue* queue = new (std::nothrow) StorageQueue(this, *desc, errorEvent);
-    if (!queue) {
-        CloseHandle(errorEvent);
+    // Creating the worker can fail after the error event has been created.
+    // Transfer the event to the queue only once its constructor succeeds.
+    std::unique_ptr<void, decltype(&CloseHandle)> opened(errorEvent, &CloseHandle);
+    StorageQueue* queue = nullptr;
+    try {
+        queue = new StorageQueue(this, *desc, opened.get());
+    } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
+    } catch (const std::system_error& ex) {
+        if (ex.code() == std::errc::resource_unavailable_try_again) {
+            return HRESULT_FROM_WIN32(ERROR_MAX_THRDS_REACHED);
+        }
+        return E_FAIL;
+    } catch (...) {
+        return E_FAIL;
     }
+    (void)opened.release();
 
     OnQueueOpened(desc->Priority);
     const HRESULT hr = queue->QueryInterface(riid, ppv);
@@ -500,13 +513,12 @@ void StorageFactory::DebugLog(const char* message) const noexcept {
     }
 }
 
-bool StorageFactory::AcquireQueueSession() noexcept {
+void StorageFactory::AcquireQueueSession() noexcept {
     {
         std::lock_guard<std::mutex> lock(m_poolMutex);
         ++m_queueSessionRefs;
     }
     BcPackDiskCache::Get().OnPoolAcquire();
-    return true;
 }
 
 void StorageFactory::ReleaseQueueSession() noexcept {

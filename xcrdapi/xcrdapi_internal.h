@@ -436,10 +436,17 @@ private:
     static constexpr size_t kMaxUnfinishedWindow = 128u;
     static constexpr size_t kMaxInFlightEntries = 1024u;
 
+    struct QueueSessionReleaser {
+        void operator()(StorageFactory* factory) const noexcept;
+    };
+    struct ContinuousPoolReleaser {
+        void operator()(ContinuousWorkerPool* pool) const noexcept;
+    };
+
     std::atomic<ULONG> m_refCount{1u};
     StorageFactory* m_factory = nullptr;
-    bool m_hasQueueSession = false;
-    ContinuousWorkerPool* m_continuousPool = nullptr;
+    std::unique_ptr<StorageFactory, QueueSessionReleaser> m_queueSession;
+    std::unique_ptr<ContinuousWorkerPool, ContinuousPoolReleaser> m_continuousPool;
     QueueChannel m_channel{};
     std::string m_nameStorage;
     DSTORAGE_QUEUE_DESC1 m_desc{};
@@ -564,7 +571,7 @@ public:
     UINT32 DebugFlags() const noexcept;
     UINT64 CpuAffinity() const noexcept;
     void DebugLog(const char* message) const noexcept;
-    bool AcquireQueueSession() noexcept;
+    void AcquireQueueSession() noexcept;
     void ReleaseQueueSession() noexcept;
     StagingBudget& GetStagingBudget() noexcept { return m_stagingBudget; }
 
