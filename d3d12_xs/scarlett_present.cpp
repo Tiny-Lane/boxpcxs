@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include "scarlett_present_capture.h"
 #include "scarlett_resource_proxy.h"
 #include "../common/pc_compat_config.h"
 

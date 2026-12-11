@@ -10,6 +10,7 @@
 #include "../../scarlett_command_allocator.h"
 #include "../../scarlett_fence.h"
 #include "../../scarlett_gpu_written_tracker.h"
+#include "../../scarlett_present_capture.h"
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../memory/scarlett_write_watch_journal.h"

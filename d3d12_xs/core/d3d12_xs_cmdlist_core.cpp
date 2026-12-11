@@ -44,6 +44,44 @@ using namespace cmdlist_telemetry;
 using namespace cmdlist_support;
 using namespace cmdlist_core_detail;
 
+void ScarlettCommandList::RecordRecentOpTrace(
+    UINT32 seq, UINT8 kind, const uint8_t* sha8, UINT32 x, UINT32 y, UINT32 z,
+    UINT64 detail, UINT8 flags, const uint8_t* pixelSha8, const void* nativePso) noexcept
+{
+    auto& slot = recentOps[seq % kRecentOpTraceCapacity];
+    slot.seq = seq;
+    slot.kind = kind;
+    slot.flags = flags;
+    slot.shaPrefix = {};
+    if (sha8) {
+        std::memcpy(slot.shaPrefix.data(), sha8, slot.shaPrefix.size());
+    }
+    slot.x = x;
+    slot.y = y;
+    slot.z = z;
+    slot.detail = detail;
+    if (pc_compat::ScarlettGbufferCapture::TraceRecordingFrame(activePassShared
+            ? activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u : 0u)) {
+        UINT64 sha = 0;
+        std::memcpy(&sha, slot.shaPrefix.data(), sizeof(sha));
+        sync_diag::Note(sync_diag::NativeListRecentOp,
+            sync_diag::Ptr(desktop.Get()), recordingGeneration, seq, sha,
+            UINT64(x) | (UINT64(y) << 32),
+            UINT64(z) | (UINT64(kind) << 32) | (UINT64(flags) << 40), detail);
+        if (pixelSha8) {
+            UINT64 pixel = 0;
+            std::memcpy(&pixel, pixelSha8, sizeof(pixel));
+            // Keep the pixel shader and attachments beside the operation. An indirect
+            // draw's normal detail field is its argument offset, not the pixel shader.
+            sync_diag::Note(sync_diag::CapturePixelBinding,
+                sync_diag::Ptr(desktop.Get()), recordingGeneration, seq, pixel,
+                sync_diag::Ptr(nativePso),
+                sync_diag::Ptr(desktopGfxCache.boundRtvCount != 0u ? desktopGfxCache.boundRtvResources[0] : nullptr),
+                sync_diag::Ptr(desktopGfxCache.boundHasDsv ? clearAttachments.depth.resource.Get() : nullptr));
+        }
+    }
+}
+
 namespace {
 
 template <class Vec>

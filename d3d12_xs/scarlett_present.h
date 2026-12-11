@@ -5,8 +5,8 @@
 #include <wrl/client.h>
 
 #include "../common/pc_compat_hash.h"
+#include "scarlett_capture_types.h"
 #include "scarlett_timestamp_readback.h"
-#include "scarlett_present_capture.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -65,12 +66,13 @@ inline constexpr float kScRgbReferenceNits = 80.0f;
 struct PresentOutputColor {
     bool known = false;
     bool isHdr = false;
-    float sdrWhiteNits = kFallbackSdrWhiteNits;
+    // Color mode and the display's white level are queried independently.
+    float sdrWhiteNits = 0.0f;
 };
 
 [[nodiscard]] inline float PresentCompositionWhiteNits(bool hdrActive, PresentOutputColor output) noexcept
 {
-    return hdrActive && output.known ? output.sdrWhiteNits : ConfiguredPaperWhiteNits();
+    return hdrActive && output.sdrWhiteNits > 0.0f ? output.sdrWhiteNits : ConfiguredPaperWhiteNits();
 }
 
 struct PresentOutputColorCache {
@@ -90,6 +92,17 @@ struct PresentOutputColorCache {
     // must be checked again when the selected output or its HDR mode changes.
     bool Observe(HMONITOR currentMonitor, UINT64 nowMs, PresentOutputColor current) noexcept
     {
+        // Keep the independent last readings through a transient query
+        // failure on the same display. A different target starts fresh.
+        if (initialized && currentMonitor && monitor == currentMonitor) {
+            if (!current.known && color.known) {
+                current.known = true;
+                current.isHdr = color.isHdr;
+            }
+            if (current.sdrWhiteNits == 0.0f) {
+                current.sdrWhiteNits = color.sdrWhiteNits;
+            }
+        }
         const bool routeChanged = !initialized || monitor != currentMonitor ||
             color.known != current.known || color.isHdr != current.isHdr;
         monitor = currentMonitor;

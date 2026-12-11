@@ -56,6 +56,25 @@ int main()
     int monitorBIdentity = 0;
     const auto monitorA = reinterpret_cast<HMONITOR>(&monitorAIdentity);
     const auto monitorB = reinterpret_cast<HMONITOR>(&monitorBIdentity);
+    constexpr PresentOutputColor kHdrMissingWhite{true, true};
+    constexpr PresentOutputColor kWhiteOnly{false, false, 300.0f};
+    PresentOutputColorCache whiteCache{};
+    if (!Check(PresentCompositionWhiteNits(true, kHdrMissingWhite) == 200.0f,
+               "known HDR mode with unavailable white uses configured fallback") ||
+        !Check(PresentCompositionWhiteNits(true, kWhiteOnly) == 300.0f,
+               "active HDR swapchain can use a valid white reading when display mode is unavailable") ||
+        !Check(whiteCache.Observe(monitorA, 10ull, kHdr160) &&
+               !whiteCache.Observe(monitorA, 11ull, kWhiteOnly) && whiteCache.color.isHdr &&
+               PresentCompositionWhiteNits(true, whiteCache.color) == 300.0f,
+               "same display keeps known HDR mode and observes its new white level") ||
+        !Check(!whiteCache.Observe(monitorA, 12ull, kHdrMissingWhite) &&
+               PresentCompositionWhiteNits(true, whiteCache.color) == 300.0f,
+               "same display retains white through a transient query failure") ||
+        !Check(whiteCache.Observe(monitorB, 13ull, kHdrMissingWhite) &&
+               PresentCompositionWhiteNits(true, whiteCache.color) == 200.0f,
+               "moving to a display without a white reading uses the configured fallback")) {
+        return 1;
+    }
     PresentOutputColorCache cache{};
     if (!Check(cache.NeedsProbe(monitorA, 10ull) && cache.Observe(monitorA, 10ull, kKnownSdr),
                "first output") ||

@@ -1,6 +1,5 @@
 #include "binding/binding_internal.h"
 #include "cmdlist/cmdlist_barriers_state.h"
-#include "../scarlett_present_capture.h"
 
 namespace pc_compat::d3d12_internal {
 

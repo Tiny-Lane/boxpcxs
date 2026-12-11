@@ -396,11 +396,13 @@ void ScarlettPresenter::RenderOverlayOrRefreshTiming(
             window_, prewarmBannerActive, &OverlayRuntime::OnPrewarmSkipRequested, nullptr)) {
         const F1PanelFrameData panelData =
             OverlayRuntime::BuildFrameData(*this, waitTicks);
+        const float sdrWhiteNits = scarlett_present_detail::PresentCompositionWhiteNits(
+            swapchainHdrActive_, outputColor_.color);
         if (swapchainHdrActive_ && swapchainColorSpace_ == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
             if (SUCCEEDED(PrepareHdr10Overlay())) {
                 const auto layerRtv = BeginHdr10Overlay(commands, backbuffer, currentState);
                 overlayRuntime_->f1Panel.SetOutputColorSpace(
-                    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, true, outputColor_.color.sdrWhiteNits);
+                    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, true, sdrWhiteNits);
                 const HRESULT draw = overlayRuntime_->f1Panel.Render(
                     device_.Get(), &commands, layerRtv, width_, height_,
                     kHdr10OverlayLayerFormat, copySlotIndex_, panelData, true);
@@ -414,7 +416,7 @@ void ScarlettPresenter::RenderOverlayOrRefreshTiming(
             currentState = D3D12_RESOURCE_STATE_RENDER_TARGET;
         }
         overlayRuntime_->f1Panel.SetOutputColorSpace(
-            swapchainColorSpace_, swapchainHdrActive_, outputColor_.color.sdrWhiteNits);
+            swapchainColorSpace_, swapchainHdrActive_, sdrWhiteNits);
         static_cast<void>(overlayRuntime_->f1Panel.Render(
             device_.Get(), &commands, rtv,
             width_, height_, format_, copySlotIndex_, panelData));
@@ -903,7 +905,7 @@ try {
     white.header.size = sizeof(white);
     white.header.adapterId = target.adapterId;
     white.header.id = target.id;
-    if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS) {
+    if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel != 0u) {
         color.sdrWhiteNits = scarlett_present_detail::SdrWhiteNitsFromDisplayConfig(white.SDRWhiteLevel);
     }
 #if defined(NTDDI_WIN11_GA) && NTDDI_VERSION >= NTDDI_WIN11_GA
@@ -977,11 +979,6 @@ void ScarlettPresenter::RefreshOutputColor() noexcept
     if (monitor && !color.known) {
         QueryDxgiOutputColor(monitor, outputQueryFactory_, color);
     }
-    if (!color.known && monitor && outputColor_.monitor == monitor && outputColor_.color.known) {
-        // A transient OS query failure on the same display does not justify
-        // switching formats. Continue to poll; do not inherit across outputs.
-        color = outputColor_.color;
-    }
     const bool previouslyProbed = outputColor_.initialized;
     if (outputColor_.Observe(monitor, nowMs, color)) {
         outputColorSpaceNeedsCheck_ = true;
@@ -992,7 +989,7 @@ void ScarlettPresenter::RefreshOutputColor() noexcept
     // A previous driver rejection can cease to apply without a monitor
     // change. Retry an unavailable HDR transfer only at the probe cadence.
     if (!swapchainHdrActive_ && scarlett_present_detail::IsHdrSwapchainColorSpace(lastDesiredColorSpace_) &&
-        (!color.known || color.isHdr)) {
+        (!outputColor_.color.known || outputColor_.color.isHdr)) {
         outputColorSpaceNeedsCheck_ = true;
     }
 }
@@ -1326,8 +1323,12 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat, bool need
             "    }\n"
             "    return res;\n"
             "}\n"
-            "float4 PSBlit1Plane(VsOut i) : SV_Target0 {\n"
-            "    float4 scene = SamplePlane(gPlane0, gSrcRect0, gDstRect0, i.uv);\n"
+            "float3 DecodeSceneToWorking709(float3 rgb) {\n"
+            "    float3 work = DecodePlaneToWorking709(rgb, gTransfer.x);\n"
+            "    if ((gTransfer.w & 1u) != 0u) work = TonemapHdrToSdr(work);\n"
+            "    return work;\n"
+            "}\n"
+            "float4 BlitScene(float4 scene) {\n"
             // Preserve the encoded-domain blit for a full-range UNORM output.
             "    if (gTransfer.x == 5u && gTransfer.z == 0u) {\n"
             "        return float4(ExpandStudioRgb8(scene.rgb), scene.a);\n"
@@ -1339,23 +1340,22 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat, bool need
             "    } else if (gTransfer.x == 2u && gTransfer.z == 2u) {\n"
             "        outRgb = cleanSigned3(scene.rgb);\n"
             "    } else {\n"
-            "        float3 work = DecodePlaneToWorking709(scene.rgb, gTransfer.x);\n"
-            "        if ((gTransfer.w & 1u) != 0u) {\n"
-            "            work = TonemapHdrToSdr(work);\n"
-            "        }\n"
-            "        outRgb = EncodeWorking709ToDst(work, gTransfer.z);\n"
+            "        outRgb = EncodeWorking709ToDst(DecodeSceneToWorking709(scene.rgb), gTransfer.z);\n"
             "    }\n"
             "    return float4(outRgb, 1.0f);\n"
+            "}\n"
+            "float4 PSBlit1Plane(VsOut i) : SV_Target0 {\n"
+            "    return BlitScene(SamplePlane(gPlane0, gSrcRect0, gDstRect0, i.uv));\n"
             "}\n"
             "float4 PSCompose2Plane(VsOut i) : SV_Target0 {\n"
             "    float4 scene = SamplePlane(gPlane0, gSrcRect0, gDstRect0, i.uv);\n"
             "    float4 overlay = SamplePlane(gPlane1, gSrcRect1, gDstRect1, i.uv);\n"
-            "    float3 sceneWork = DecodePlaneToWorking709(scene.rgb, gTransfer.x);\n"
-            "    if ((gTransfer.w & 1u) != 0u) {\n"
-            "        sceneWork = TonemapHdrToSdr(sceneWork);\n"
-            "    }\n"
-            "    float3 uiWork = DecodePlaneToWorking709(overlay.rgb, gTransfer.y);\n"
             "    float alpha = clean1(overlay.a);\n"
+            // Transparent title pixels use the same scene-only transfer as a
+            // blit, avoiding a needless gamut and PQ round trip.
+            "    if (alpha == 0.0f) return float4(BlitScene(scene).rgb, 1.0f);\n"
+            "    float3 sceneWork = DecodeSceneToWorking709(scene.rgb);\n"
+            "    float3 uiWork = DecodePlaneToWorking709(overlay.rgb, gTransfer.y);\n"
             "    float3 comp = uiWork + sceneWork * (1.0f - alpha);\n"
             "    return float4(EncodeWorking709ToDst(comp, gTransfer.z), 1.0f);\n"
             "}\n"

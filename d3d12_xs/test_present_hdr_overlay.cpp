@@ -20,6 +20,11 @@ constexpr DXGI_FORMAT kSdr = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr UINT kMaxCode = 1023u;
 constexpr std::array<UINT, 3> kUntouched{497u, 609u, 713u};
 
+constexpr UINT PackOpaquePq(UINT red, UINT green, UINT blue)
+{
+    return red | (green << 10u) | (blue << 20u) | (3u << 30u);
+}
+
 void Require(bool passed, const char* label)
 {
     if (!passed) {
@@ -191,6 +196,57 @@ struct ScarlettHdr10OverlayTestAccess {
         return pixels;
     }
 
+    static void VerifyTransparentTitlePlane(ID3D12Device& device, fixtures::CommandQueueFixture& gpu)
+    {
+        ScarlettPresenter present;
+        present.width_ = kWidth;
+        present.height_ = 1u;
+        present.swapchainHdrActive_ = true;
+        constexpr float whiteNits = 160.0f;
+        present.outputColor_.color = {true, true, whiteNits};
+        RequireOk(present.PrepareCommands(gpu.Queue()), "prepare title plane commands");
+        RequireOk(present.EnsureComposeRuntime(kHdr10), "prepare two-plane HDR10 compose");
+
+        const auto title = CreateRtvTexture(device);
+        const auto overlay = CreateRtvTexture(device, kSdr);
+        const auto output = CreateRtvTexture(device);
+        const auto outputRtv = present.BackbufferRtv(0u);
+        const auto titleRtv = present.BackbufferRtv(1u);
+        const auto overlayRtv = present.BackbufferRtv(2u);
+        device.CreateRenderTargetView(output.Get(), nullptr, outputRtv);
+        device.CreateRenderTargetView(title.Get(), nullptr, titleRtv);
+        device.CreateRenderTargetView(overlay.Get(), nullptr, overlayRtv);
+
+        RequireOk(gpu.BeginRecording(), "begin title two-plane commands");
+        auto& commands = *gpu.List();
+        const float blue[4]{0.0f, 0.0f, 1.0f, 0.0f};
+        const float center[4]{UnormCode(kUntouched[0]), UnormCode(kUntouched[1]), UnormCode(kUntouched[2]), 0.0f};
+        constexpr D3D12_RECT centerRect{1, 0, 2, 1};
+        commands.ClearRenderTargetView(titleRtv, blue, 0u, nullptr);
+        commands.ClearRenderTargetView(titleRtv, center, 1u, &centerRect);
+        // Pure PQ blue detects low-code leakage in an unnecessary gamut
+        // round trip. The center's transparent RGB must contribute nothing.
+        constexpr SdrPixels ui{0u, EncodeGray8(255, 0), EncodeGray8(255)};
+        SeedSdrPixels(commands, overlayRtv, ui);
+        present.Transition(commands, title.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        present.Transition(commands, overlay.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        constexpr auto pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        constexpr auto sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        const auto transfer = present.ComputeComposeTransferParams(kHdr10, pq, kSdr, sdr, kHdr10, pq, true);
+        present.RecordComposePass(commands, 0u, outputRtv, title.Get(), title->GetDesc(),
+            overlay.Get(), overlay->GetDesc(), {}, transfer);
+
+        SdrPixels pixels{};
+        ReadRenderedPixels(device, gpu, *output.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, pixels);
+        std::printf("Title two-plane HDR10 R10 pixels: %08X %08X %08X\n", pixels[0], pixels[1], pixels[2]);
+        Require(pixels[0] == PackOpaquePq(0u, 0u, kMaxCode), "transparent title overlay preserves saturated PQ exactly");
+        Require(pixels[1] == PackOpaquePq(kUntouched[0], kUntouched[1], kUntouched[2]),
+            "transparent title overlay contributes no RGB and retains opaque scanout");
+        CheckNeutral(pixels[2], PqCode(whiteNits), "opaque title UI white uses the HDR output reference white");
+    }
+
     static void VerifyStudioRange(ID3D12Device& device, fixtures::CommandQueueFixture& gpu)
     {
         ScarlettPresenter present;
@@ -347,11 +403,12 @@ int main()
     RequireOk(gpu.Initialize(native.Device()), "create graphics queue");
     const auto pixels = pc_compat::ScarlettHdr10OverlayTestAccess::DrawAndReadback(*native.Device(), gpu);
     CheckNeutral(pixels[0], PqCode(100.0), "50% 200-nit white on black mixes to 100 nits");
-    const UINT unchanged = kUntouched[0] | (kUntouched[1] << 10u) | (kUntouched[2] << 20u) | (3u << 30u);
+    const UINT unchanged = PackOpaquePq(kUntouched[0], kUntouched[1], kUntouched[2]);
     Require(pixels[1] == unchanged, "transparent F1 layer preserves the title's exact 10-bit RGB and alpha");
     const double nits = DecodePq(PqCode(400.0)) * 0.75 + 300.0 * 0.25;
     CheckNeutral(pixels[2], PqCode(nits), "25% 300-nit white blends over a bright PQ scene in linear light");
     std::printf("PASS: HDR10 overlay R10 pixels %08X %08X %08X\n", pixels[0], pixels[1], pixels[2]);
+    pc_compat::ScarlettHdr10OverlayTestAccess::VerifyTransparentTitlePlane(*native.Device(), gpu);
     pc_compat::ScarlettHdr10OverlayTestAccess::VerifyStudioRange(*native.Device(), gpu);
     pc_compat::ScarlettHdr10OverlayTestAccess::VerifyWindowAspect(*native.Device(), gpu);
     return 0;
