@@ -1,6 +1,6 @@
 # BoxPCXS D3D12 架构优化报告
 
-> **基线：** `main@92ddbf4`（2026-12-11；最新实机运行时代码 `92ddbf4`，实机性能以各会话的实际 DLL/Shader Pack 版本为准）。维护现役 D3D12 架构的性能瓶颈、热路径冗余收敛及可验证设计；[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) 单独维护渲染/流式正确性，[宽派发](WIDE_DISPATCH_PLAN_20261209.md) 单独维护跨仓 ABI，[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md) 单独维护非 D3D12 跨仓边界，四份文档零重复登记。已完成事项均已移除，历史实施记录见 Git。外部参考对照严格限于 GDKX/D3D12 行为契约与独立架构设计。
+> 源码核查至 `main@ae19a04`。实机性能以各会话的实际 DLL 和 Shader Pack 版本为准。渲染和流式正确性见[运行时问题](D3D12_RUNTIME_REWORK_20261208.md)，跨仓 ABI 见[宽派发](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。
 
 ## 1. 核心不变量与保护边界
 
@@ -33,6 +33,7 @@
 
 **当前架构调整依据（20:45 短跑）**：上述最新会话的 `game/report.txt` / `telemetry.txt` 记录 19,654 次总 Present、51 个 3D 帧时间样本，3D 均值 1766.21ms、平均 0.6 FPS、中位 1.1 FPS，GPU active 119.13ms、busy 7.8%；Held Queue 平均约 750ms/次，A06 平均约 7.56ms/次，卡端追踪 5791.3 MiB。与 14:20 短跑比较，P95/P99 由 2.65/4.79s 变为 5.13/9.36s，实际工作量不同，不据此归因某次提交回退。Compute/Graphics 预热 2463/2463，运行期 PSO cold=0、Shader Pack misses=0；`d3d12-strict-r3.log` 的 350/350 通过仍未覆盖真实标题的 16KiB CopyMemory 拒绝与严重帧间断供（[运行时审计](D3D12_RUNTIME_REWORK_20261208.md) §3.1）。本轮无阶段计时及截图，历史截图仅作为视觉取证线索。下一阶段以实际资源数据流及依赖链重构为主，不再单独以缓存命中、代码行数或总 Present 数判定成功。
 | `vicebox/runner/build/core_architecture_20261211_215435_170/game`（`92ddbf4`，同 SM 6.9 Pack，200.016 秒无调试） | 70 个 3D 帧时间样本，P50/P95/P99 为 899.22/3456.41/6455.46 ms，GPU 活跃 120.13 ms、忙碌 9.5%。Held 49 次、31.717 s，A06 1385 次、10.894 s、最大 98.143 ms。 | 2463 项 PSO 全命中。3D GBuffer draws 60830，前次为 46264，累计 Dispatch 和 Indirect 同样不同。前端等量窗口的单项结果见 §3.4。 |
+| `vicebox/runner/build/p0_copy_submit_20261211_231943_649/game`（`ae19a04`，同 SM 6.9 Pack，200.000 秒无调试） | 98 个 3D 帧时间样本，P50/P95/P99 为 1192.01/3069.09/3659.43 ms。GPU 活跃平均 204.55 ms、忙碌 15.3%。Held 79 次、50.510 s。 | 2463 项 PSO 全命中，录制和 Close 失败均为零，唯一一次 `CopyMemoryToMemoryX` 原生提交 16 KiB。3D GBuffer draws 199786。用户截图复现红点，同帧性能见 §3.8.1 和运行时审计 §1.2。 |
 
 ### 3.2 A02/R128：摘要计划命中率与结构/脏写代次分离约束
 
@@ -89,14 +90,16 @@
 
 历史插桩暂停菜单 Held Queue 为 31.6–38.6 ms/Present。416.76 秒内累计 919 次等待、80.85 秒。按当前诊断的原生完成点和 CPU 发布点重新归因，确定等待来自 GPU 执行、CPU 发布或未知生产者。
 
-- **原生等待边界。** RecordFrameValue64 和 WriteFrameMarkerX 进入延迟分支时，原生命令列表没有对应的写值命令。即使消费者只在 GPU 上使用该值，也必须等 CPU 写入。已提交且已证明满足比较值的原生写入可使用准确的 GPU fence。未知生产者、共享或多生产者 fence，以及具有 CPU 读取或错误传播依赖的操作，仍遵守原有顺序。将尚未提交的生产者转为原生 Wait 会引入 CrossQueueWriteSerializer 等待环。
-- **[P0] 从等待归因推进到生产端与提交切分。** `core/cmdlist/cmdlist_barriers_queries.cpp:1214–1257::RecordFrameValue64` 及 `:2480–2528::WriteFrameMarkerX` 在首次准备时依据 XMem、VM region 大小及可写性决定 native 或 deferred；当前 XMem 或大 region 通常进入 CPU deferred completion，`queue_async_sync.cpp::CheckValueWait` 对这类 producer 仍等待 publication。必须先按实际地址类型、原生投影条件、PFN/offset、CPU/GPU 消费与写入时序分类，测量真实 deferred producer 数量、native 完成到 publication 的间隔及 Held Queue 阻塞，独立区分缺少原生表达的地址与已有精确 backing 的地址。对于具备合法、稳定、可由 GPU 有序写入且满足 CPU 可见性的 backing，复用现有 frame writes/映射租约，按真正的 GPU 写入和精确原生 fence 构建 producer；其他类型仍按 CPU publication 合同处理，不将 GPU 执行完成伪装成已写值。沿 `queue_exec_present.cpp` 的封存前缀与 `QueueSubmissionPacket` 合并可连续执行的工作，仅在真实数据依赖、显式屏障或可见性边界切分；LARP 本地 `38636f3d` 的 `crates/larp-gpu/src/queue.rs::submit_cut` 可作为职责划分参考，保留现有实现及队列顺序。不得新增另一套调度器或无条件启用异步提交。以同一 3D 工作量、原生提交次数/列表批大小、每种等待次数与墙钟、CPU publication 延迟及 GPU byte/fence oracle 验收。
+最新用户截图的第 9813 帧与 `.jsonl` 中 129.91 秒的采样一致，GPU 活跃均值为 109.89 ms。第 9812→9813 帧采样之间，`presentWaits.held` 由 `37/23207.54ms` 增至 `38/25589.45ms`。`PresentXImmediate` 将 `WaitForRetained` 的墙钟时间记入此项，该次增量为 2381.91 ms。此轮关闭同步事件捕获，未记录这次保留的生产者类型。 [Present 计时](../../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [实机时间线](../../../vicebox/runner/build/p0_copy_submit_20261211_231943_649/game/telemetry_timeline.jsonl)
+
+- **原生等待边界。** `RecordFrameValue` 的 CPU 发布分支在原生列表执行完成后写入标记。依赖该字节的 GPU 消费者必须等 CPU 发布。已提交且已证明满足比较值的原生写入可使用准确的 GPU fence。未知生产者、共享或多生产者 fence，以及具有 CPU 读取或错误传播依赖的操作，仍遵守原有顺序。将尚未提交的生产者转为原生 Wait 会引入 CrossQueueWriteSerializer 等待环。
+- **[P0] 剩余 CPU 发布生产者。** `RecordFrameValue` 以实际可写窗口导入私有标记地址，DWORD/QWORD 共用原生复制和录制保活。XMem、受保护的地址和有独立 backing 的区间仍由 CPU 发布。`QueueSubmissionPacket` 保留先前 CPU 写与后续原生消费者的批次边界，已证明的原生依赖使用 GPU fence。继续按地址类型和实际重叠记录剩余 Held Queue 墙钟，核查 XMem 标记是否具备可保活的物理视图、写入通知及消费者可见性。未知生产者继续走现有等待路径。以同一 3D 工作量、原生批次大小、CPU 发布延迟和真实 GPU/fence 回归验收。 [标记录制](../../d3d12_xs/core/cmdlist/cmdlist_barriers_queries.cpp) · [提交包](../../d3d12_xs/core/queue_state/queue_submission_packet.h)
 - **[P1] 正常 Present 例行扫描的次级开销。** `d3d12_xs/core/queue_state/queue_exec_present.cpp:1576–1603::PresentXImmediate` 在本队列排空后仍每次调用全局 `QueueWritebackTimeline::EnsureLanded(10u)` 与 `GpuValueSyncHub::CollectCompleted`。`queue_async_sync.cpp:3060–3102::EnsureLanded` 持 mutex 遍历所有队列、对未 landed 点查询 fence、建立临时 pending vector；`:502–507::CollectCompleted` 每次持独占 SRW 锁执行 256 项 sweep，`:632–639::IsRetired` 各项读取原生 fence。可复用已知无未发布工作/已完成的 fence 水位，在同次 sweep 中按 fence 身份合并查询并在锁外观察、锁内按 producer/version 重验。`EnsureLanded` 的等待和错误返回在 Present 现行调用处未消费，先明确它是后台促进完成还是正确性契约，不允许静默删掉必需 CPU 可见性或错误传播。历史 `audit_uma_proof` 的 writeback 总计仅 6.05ms，优先修复 P0 等待分类，证明高频查询实际成本后再收敛，避免把 Held Queue 227.64s 全归因给这一入口。
 - **验收。** 使用同步事件 48 和 88 区分原生 fence 未完成与 CPU 待发布，并同既有未知生产者、排空和 Present 事件关联。采样用于确认阶段，等待墙钟使用独立计时。按同一静止菜单统计每 Present 的挂起次数与耗时，再以相同 3D 工作量比较 GPU active、帧间隔与 fence lag。验证 wait-before-signal、不可读地址、CPU 发布失败、设备移除和跨队列写回。
 
 #### 3.8.2 [P0] Bindless UMA 活跃视图与 Dispatch 表读取
 
-- **Bindless 候选消耗与提交期保证。** 槽索引可排除非候选，但每份独立录制仍须验证实际候选并登记依赖。历史暂停菜单 Bindless UMA 为 13.4–14.6 ms/Present。 92ddbf4 短跑枚举 20,177,880 个候选、5688 次扫描，前一短跑为 99,601 个和 750 次。虽然场景工作量不同，新路径会在不同录制上重复枚举相同堆，须优先复用范围和提交队列去重。按同工作量定位候选遍历、范围合并、录制登记与实际上传的开销。若跨列表重复候选验证成为热点，复用既有 heap 身份及可验证访问范围。稳定结构、提交时的描述符替换和动态 CPU/GPU 所有权必须分别判断。保留反序提交、放弃先录列表、跨队列及重放的 GPU 字节回读。
+- **Bindless 剩余结构重建。** `92ddbf4` 引入每份录制独立的 UMA 依赖，旧的 frameKey 就绪捷径会遗漏反序提交。当前可见堆跨录制共享不可变范围计划，提交时检查当前字节和所有权。以约第 24–48 个 3D Present 对比，`92ddbf4 → a983e13 → ae19a04` 的每帧候选量为 `350899 → 252461 → 114185`，每帧扫描为 `99.35 → 70.96 → 32.29`。当前窗口每帧约 265 次原生直接绘制、2153 次 Compute、2167 次 Indirect，三轮实际工作量不同。继续按堆结构变动、Buffer 登记变动和引用失效辨别重建次数，再缩小需要重新验证的实际范围。 [三轮对比数据](../../../vicebox/runner/build/p0_copy_submit_20261211_231943_649/bindless-comparison.json)
 - **Dispatch 表**：`core/d3d12_xs_cmdlist_binding.cpp::TryRecordTranslatedComputeOptimized` 已用 `OptResolvedTableInfo::preparedAccess`/lease 记录已完成的访问类别，重复 root slot 只准备未覆盖类别；`RefreshComputeTableUmaBuffersSmart` 已优先消费完整摘要。剩余是 UserData 解析、物化、UMA/texture 刷新及 UAV alias/write range 在同一提交内复用同源访问集，避免在不同子阶段重新解码相同 token 或重建已证实的资源区间。物化修改镜像后仅重验受影响范围；未证明的后缀继续按全范围分批处理。禁止用较小窗口或经验表长度缩减实际访问。
 - **[P1] 384 槽 reuse-only 快路的重复探测。** `d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp:1379–1444` 先以 `kFastResolveMaxTableCount=384`、精确只读 Buffer 访问等条件尝试 `ResolveTranslatedTable(...,reuseOnly=true)`，未命中或可见 heap/span 不匹配再进入 scan + full resolve；`descriptors/descriptor_tables.cpp::ResolveGpuTableForTranslatedOnce`/`core/binding/descriptor_table_scan.cpp` 为实际证明入口。该阈值只控制优化尝试，不是合法描述符上限。统计 reuse-only hit/miss 与完整 resolve 的重复成本、实际表长分布；将首次查询的同源 lease/缺失证明传给后续，优先避免同一录制代次重复 lookup；在完整范围证明时评估 384 阈值是否仍必要。保留真实错误传播、half/raw/dynamic/CBV snapshot 区分，384/385 和超 1024 槽 GPU 回读。
 - **验收**：固定 3D 工作量及静止菜单场景，按每次 Dispatch 的表解析/Token 读取/视图准备次数、`udResolve`、`tblUma`、`bindlessUma` 和 `mirrorSync` 分别测量；旧插桩中 `udResolve=27.90s`、`tblUma=7.08s`、`bindlessUma=11.00s`、`mirrorSync=21.80s`，只作归因基线。用 GPU readback 覆盖重复根槽不同访问类别、直接堆/租约、超过 1024 的尾槽、无重新绑定的 CPU 更新与混合读写。
@@ -110,7 +113,7 @@
 
 #### 3.8.4 [P0] 统一物理资源访问合同与录制期计划
 
-**结构性缺口与源码入口**：XMem 负责映射及物理布局，`scarlett_resource_registry.h` / `core/device/scarlett_resource_registry.cpp` 负责已登记资源及 native projection，`core/uma/uma_buffer_refresh_tables.cpp::TryRefreshTableUmaBuffersFromSummaryImpl` 多次检查全局 BufferMutationEpoch，`core/uma/uma_buffer_refresh_state.cpp:671–732::CollectBatchForLists` 在提交阶段再查询列表桶与代次，`descriptors/descriptor_mirror_stores.cpp::CollectDirectBufferSrvViewsForFrame` 每个新 frameKey 仍重建活跃视图枚举。最新 C03 的源/目标均无 registry token、源为 XMem 的 16KiB copy 是实际覆盖缺口（运行时审计 §3.1）。这些模块对合法区间、数据来源及生命周期需共享同一份证明；不以故障次数或单次全局代次失效直接推定所有模块均存在错误。
+**结构性缺口与源码入口**：XMem 发布物理布局，`scarlett_resource_registry.h` 记录原生投影和登记身份。`TryRefreshTableUmaBuffersFromSummaryImpl` 仍使用全局 BufferMutationEpoch 判断表摘要是否需要重新验证。`CollectDirectBufferSrvViews` 只在可见堆结构或绑定范围证明改变时重建共享计划。Buffer 登记变化仍可令同堆的无关范围重新验证。现有 `BuildSubmissionUmaPlan` 保留各录制的引用，并在录制锁外统一合并共享计划及普通访问区间。后续以实际范围依赖缩小登记变更的影响，覆盖当前 C03 混合所有权残余（[运行时审计](D3D12_RUNTIME_REWORK_20261208.md) §3.1）。
 
 **目标合同（复用现有实现，非新管理器）**：
 

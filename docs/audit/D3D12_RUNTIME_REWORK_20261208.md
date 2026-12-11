@@ -1,10 +1,10 @@
 # D3D12 运行时问题与正确性审计
 
-> 源码核查至 `main@92ddbf4`（2026-12-11，最新实机运行时代码 `92ddbf4`）。实机证据注明对应会话，历史修复见 Git。性能设计与条件性冗余见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。外部参考对照限于 GDKX/D3D12/RDNA2 行为契约与独立测试。
+> 源码核查至 `main@ae19a04`。实机证据按会话记录。性能设计见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。
 
 ## 1. 实机渲染与流式视觉故障
 
-**当前视觉证据范围**：20:45 起的 `vicebox/runner/build/latest_audit_dev_20261211_161248_943/game` 无调试器 200 秒运行未保存截图；只用其 telemetry/report 判断性能与 C03 录制拒绝，不作画面修复结论。保留的 `verify_indoor_volume_20261211_002227_059/sharpness-zero/session/verify_integrated/shot3d_0013.png`、`shot3d_0017.png`、`shot3d_0032.png` 可见人物与主要室内几何，仍有局部高亮边缘彩色伪影、暗部与材质细节异常线索。它们是凌晨旧版本的静态图，不单独证明跨帧闪烁或某一生产者因果。需复拍同场景、同镜头及光照阶段序列，并与实际资源身份/内容、pass 输入输出及 fence 关联。
+最新视觉证据来自用户提供的第 9813 帧，见 §1.2。此前保留的 `verify_indoor_volume_20261211_002227_059/sharpness-zero/session/verify_integrated/shot3d_0013.png`、`shot3d_0017.png`、`shot3d_0032.png` 仍可用于对照局部高亮边缘彩色伪影、暗部和材质细节。跨帧光照变化需要关联同镜头序列的资源、pass 输入输出和 fence。
 
 ### 1.1 手机屏幕/离屏 UI 内容无法渲染（P0）
 - **实机现象与遥测证据**：`play_performance_20261211_015652_130`（`577.78s`，`rec_fail=0, close_fail=0, gfxSkip=0, rtv_mismatch=0`）反馈游戏内手机屏幕内容无法正常显示；`alias_pool_telemetry` 记录 `pl=367(rt=178, nrt=189)`、**`vaRej=31`、`late=3/2`、`fb=33/35.7MB`**，且 `translated_3d_diag` 记录 **`aliasTwinCreated=0, aliasTwinCopied=0`**。
@@ -18,6 +18,7 @@
   - 使用实机手机镜头核对三个 VS 输出及第四点，并读回被绑定的实际 RT。对 `0x2404` 别名池验证同址纹理从早期 SRV 演进到后建的 RT 后，实际绘制仍读到正确视图。
 
 ### 1.2 室内间接光噪点、红绿亮点与光照异常（P0）
+- `ae19a04` 的 200 秒实机中，用户截图第 9813 帧仍有横跨人物和背景的规则红点。该帧对应时间线 129.91 秒，HUD 显示 3516.9 ms，GPU 3D 活跃均值 109.9 ms。同期 C03 已提交唯一一次 16 KiB 原生复制，`rec_fail=0, close_fail=0`。旧固定镜头还记录到无 `TraceRayInline` 的间接合成中，输入或输出亮度骤变。当前截图确认红点仍存在，性能时间线没有该帧的合成前 HDR、实际 SRV/UAV 绑定及读回。 [用户截图](../../../vicebox/runner/build/p0_copy_submit_20261211_231943_649/game/user-frame-9813.png) · [实机时间线](../../../vicebox/runner/build/p0_copy_submit_20261211_231943_649/game/telemetry_timeline.jsonl)
 - **实机现象与已排除项**：`verify_after_input_fix/shot3d_0015..0019` 和 `verify_indoor_volume_20261211_002227_059` 复现会见室与书架的粗颗粒噪点及红绿散点；关闭 RCAS（`sharp=0:0.00`）与修正隐式 UAV 体纹理后亮点依然存在。`hwrt_real_geometry_20261211/game` 使用真实几何与动态 TLAS 的七条候选记录，实机仍反馈规则红点阵列、模型载入迟滞及衣服异常。该次最终 `blasSkip=0, csSkipped=0, rec_fail=0, close_fail=0`，录制计数不能确认着色器输入或目标像素正确。
 - `audit_followup_20261211/game` 的用户截图 `Frame 18974` 对应时间线 `819.56s`、第 553 个 3D Present。可见脸颈规则暗色格纹和灯具周围不均匀光斑，用户同时观察到模型间歇拉伸和光照周期变化。短窗口 817.09–819.56 秒新增 104 次 BLAS refit 与 10 次 TLAS 构建，累计 `asyncDetileSubmitted=asyncDetileCompleted=46173`，`bindFails=0, blasSkip=0`。下一步需要匹配该帧的预蒙皮生产者、原生顶点/索引窗口、脸颈材质及目标光照资源。该运行在 `1478.734s`、第 1302 个 3D Present 结束，`device_removed_trap.txt` 记录 `DXGI_ERROR_DEVICE_HUNG`、`QueueDependency` 和标题 RVA `0x2474606`，同时有两条 NVIDIA 153。DRED 未提供可关联的命令或页故障地址。
 - 固定室内镜头的旧归档 `render_rework_20261209/indoor-fixed/fixed-lighting-roi.csv` 第 110→111 帧中，墙面 GBuffer Albedo 预览亮度 `169.509→169.575`、深度 `12.033→12.033`、室外 Off 输入 `213.755→213.778`，墙面 Off 输入已经从 `43.679` 跌至 `9.156`。两帧的景深间接合成 `PS_CompositeIndirectDrawBlend_b2bfd10d_Wrapped`（`3626ec98ef9e4e37`）在 fence `40967/40996` 写入同一 HDR 目标 `0x9831d3d790`。`pass/capture_f0110.sync.bin` 和 `capture_f0111.sync.bin` 中，DepthOfField 分块派发为参数缓冲 `0x9831bb1720` 提供数据，生产者与合成分别在同批次槽 5 和 9。合成像素着色器采样三张 Texture2D 和 Buffer 资源，DXIL 中没有 `TraceRayInline`。同帧曝光计算在后续 fence，FFX bypass 记录 `pre_exp=1` 且没有曝光输入，前一帧标题曝光历史仍缺读回。旧命令归档另有 checkerboard 阴影和去噪间接请求，缺少 GPU 实际组数与该墙面像素的消费证据。下一处取证是合成前 HDR 和三张实际 SRV 的身份、子资源、写入队列及已完成 fence。当前实机性能遥测没有这些绑定细节。
@@ -76,7 +77,7 @@
 ## 3. 命令录制、提交与查询合同残余
 
 ### 3.1 顺序、屏障与队列契约
-- **C03-CopyMemoryOrder（残余）。** `vicebox/runner/build/latest_audit_dev_20261211_161248_943/game/telemetry.txt.close_fail.txt` 重现标题 RVA `0x9796A0` 的 16 KiB 失败。两个 registry token 都为零，`TryRecordRegisteredCopyMemory` 走到 CPU-only 路径前的 `source-xmem-range` 拒绝，HRESULT 为 `E_NOTIMPL`。`vicebox/runner/build/core_architecture_20261211_215435_170/game/telemetry.txt.close_fail.txt` 仍重现同一分支。`IsUmaBackedCopyRange` 只证明读取跨度触及 XMem，尚未证明原生 buffer 投影或 CPU 所有权。沿 [架构优化](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.4 统一区间合同补齐未登记映射源及目标的范围、PFN 与所有权证明，按实际物理区间拆分 CPU/GPU/混合来源，复用有序提交、映射租约及发布机制。无 registry token 不等于 CPU 权威；先验证是否存在跨 VA 原生别名与 GPU 先前写入，不能直接 memcpy 或强行返回成功。覆盖源/目标单端登记、均未登记、交叉区间、同列表和不同队列先前写入、目标在完成前的可见性、重映射、重放与 GPU byte 读回。
+- **C03-CopyMemoryOrder（混合所有权残余）。** 历史真实拒绝位于标题 RVA `0x9796A0`，16 KiB 两端均无登记，源为 XMem 直接映射，目标为可写私有内存。`ae19a04` 实机 200 秒已原生提交唯一一次 16 KiB 复制，全部录制和 Close 无失败。GPU 回归覆盖非连续 section 区间、跨列表别名 CPU 发布、闭合重放和原始 VA 重映射。单端登记、部分区间分别由 CPU 与 GPU 持有，以及源/目标无法原生导入时，仍需按实际区间和生产者来源构造有序复制。优先复用既有物理布局租约、原生准备和 CPU 发布合同。 [复制实现](../../d3d12_xs/core/d3d12_xs_cmdlist_copy.cpp) · [GPU 回归](../../d3d12_xs/test_writable_alias_gpu.cpp) · [实机遥测](../../../vicebox/runner/build/p0_copy_submit_20261211_231943_649/game/telemetry.txt)
 - **C03-PipelineStatistics（功能合同残余）：** 主线已具备 D24S8 内部 blit 与打开的 Pipeline Statistics 查询冲突时的 fail-closed 守卫（`cmdlist_core_internal.h::DepthTwinPipelineStatisticsConflict`）；若标题实际在合法统计区间内触发内部深度/模板同步，需按原命令顺序分段汇总真实统计并排除内部 pass。
 - **C06、Q3/Q4、R129 消费者等待与 R02/R151 退休排空证明：** 覆盖不透明命令与队列销毁期间的 native Signal 失败。跨队列等待优化见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.1，保留 copy、purge、upload-use 与消费者 fence 四项退休门。
 - **P05（残余）：** 尚缺固定功能去重缓存的 CPU 时间量化及与 Bundle 交错时的端到端像素断言。
