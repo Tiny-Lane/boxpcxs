@@ -8085,9 +8085,14 @@ bool RunMixedUmaTextureAliasOracle(ID3D12Device& device, const char* xmemPath)
     return true;
 }
 
+enum class SharedTextureRebindMode { Initial, Upgrade, UpgradeKept };
+
 bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = false,
-                                            const char* xmemPath = nullptr, bool upgrade = false)
+    const char* xmemPath = nullptr, SharedTextureRebindMode mode = SharedTextureRebindMode::Initial)
 {
+    const bool upgrade = mode != SharedTextureRebindMode::Initial;
+    const bool keptUpgrade = mode == SharedTextureRebindMode::UpgradeKept;
+    CHECK(!keptUpgrade || !remap);
     using Bridge = ScarlettDescriptorBridge;
     auto registry = ScarlettResourceAddressRegistry::Create();
     auto resolver = ScarlettSrvBackingResolver::Create(&device, registry);
@@ -8099,9 +8104,9 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
         resolver->Clear();
         srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(&device);
     });
-    // Cross-VA content sharing requires the write-notification proof.
+    // Kept reuse does not need the live sharing write-notification channel.
     const bool prevConnected =
-        srv_backing::XcrdapiDirtyRangeTrackerTestAccess::SetSingletonConnected(true);
+        srv_backing::XcrdapiDirtyRangeTrackerTestAccess::SetSingletonConnected(!keptUpgrade);
     const auto connectedRestore = test_fixtures::MakeScopeExit([&]() noexcept {
         (void)srv_backing::XcrdapiDirtyRangeTrackerTestAccess::SetSingletonConnected(prevConnected);
     });
@@ -8145,6 +8150,12 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
         view.depthOrArray = packed.DepthOrArraySize;
         view.mipLevels = packed.MipLevels;
         view.srvMipLevels = packed.MipLevels;
+        if (keptUpgrade) {
+            const auto& tail = layout.mips[1];
+            for (void* bytes : {aBytes, bBytes}) {
+                std::memset(static_cast<std::byte*>(bytes) + tail.offsetBytes, 0x4D, layout.SubresourceBytes(tail));
+            }
+        }
         ComPtr<ID3D12Resource> full, coarse, upgraded;
         auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
         recency.UpdateCurrentFrame(recency.CurrentFrame() + 8ull);
@@ -8155,13 +8166,32 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
         std::memset(static_cast<std::byte*>(bBytes) + fine.offsetBytes, 0, layout.SubresourceBytes(fine));
         CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(view, coarse) == S_OK && coarse &&
               coarse->GetDesc().MipLevels == 1u);
-        std::memset(bBytes, 0x27, layout.totalSizeBytes);
+        auto& store = srv_backing::TextureContentStore::Instance();
+        UINT64 keptHits = 0ull;
+        if (keptUpgrade) {
+            // Age out the binding without evicting its indexed native texture.
+            CHECK(VirtualFree(aBytes, layout.totalSizeBytes, MEM_DECOMMIT));
+            recency.UpdateCurrentFrame(recency.CurrentFrame() + 4ull);
+            (void)resolver->TrimKeptTexturesToBudget(UINT64_MAX);
+            const auto parked = store.SnapshotStats(resolver.get());
+            ScarlettSrvBackingResolver::UmaTextureMeta binding{};
+            CHECK(parked.keptCount == 1ull && !resolver->ResolveUmaTextureByTitleVa(full.Get(), aVa, binding));
+            keptHits = parked.dedupHitsKept;
+        }
+        std::memset(static_cast<std::byte*>(bBytes) + fine.offsetBytes, 0x27, layout.SubresourceBytes(fine));
         recency.UpdateCurrentFrame(recency.CurrentFrame() + 1ull);
         CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(view, upgraded) == S_OK && upgraded &&
               upgraded->GetDesc().MipLevels == packed.MipLevels);
         std::vector<UINT64> pending;
         srv_backing::UmaStreamingRecheckRegistry::Instance().DrainPendingRebindVas(resolver.get(), pending);
         CHECK(std::find(pending.begin(), pending.end(), bVa) != pending.end());
+        if (keptUpgrade) {
+            ScarlettSrvBackingResolver::UmaTextureMeta binding{};
+            CHECK(upgraded.Get() == full.Get() && store.SnapshotStats(resolver.get()).dedupHitsKept == keptHits + 1ull &&
+                  resolver->ResolveUmaTextureByTitleVa(upgraded.Get(), bVa, binding));
+            return test_fixtures::VerifyTextureSubresourceU32(queue, upgraded.Get(), 0u, 0x27272727u, "kept fine mip") &&
+                   test_fixtures::VerifyTextureSubresourceU32(queue, upgraded.Get(), 1u, 0x4D4D4D4Du, "kept tail mip");
+        }
     }
 
     Bridge bridge(&device, registry);
@@ -9389,7 +9419,14 @@ std::vector<CaseSpec> BuildCaseRegistry()
         [](ID3D12Device& dev) { return RunSharedTextureDescriptorRebindOracle(dev); }, "texture-alias,streaming-recheck"));
     cases.push_back(makeGpu("shared-texture-upgrade-write",
         "A mip upgrade matching a live texture preserves per-VA writes and unchanged mips",
-        [](ID3D12Device& dev) { return RunSharedTextureDescriptorRebindOracle(dev, false, nullptr, true); },
+        [](ID3D12Device& dev) {
+            return RunSharedTextureDescriptorRebindOracle(dev, false, nullptr, SharedTextureRebindMode::Upgrade);
+        },
+        "texture-alias,streaming-recheck"));
+    cases.push_back(makeGpu("texture-kept-mip-upgrade", "A mip upgrade reuses kept backing after its old VA detaches",
+        [](ID3D12Device& dev) {
+            return RunSharedTextureDescriptorRebindOracle(dev, false, nullptr, SharedTextureRebindMode::UpgradeKept);
+        },
         "texture-alias,streaming-recheck"));
     cases.push_back(makeGpu("shared-texture-unconnected-independent-backing",
         "Without write-notification proof identical content at two VAs keeps independent backings",
@@ -9455,7 +9492,7 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeAlias("shared-texture-upgrade-remap", "A mip upgrade matching a live texture follows only its own PFN remap",
         [](SuiteFixtureState& state) {
             return RunSharedTextureDescriptorRebindOracle(*state.device.Get(), true,
-                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str(), true);
+                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str(), SharedTextureRebindMode::Upgrade);
         }));
     cases.push_back(makeAlias("mixed-uma-texture-alias", "A peer window with a different tail keeps its own UMA pixels",
         [](SuiteFixtureState& state) {
