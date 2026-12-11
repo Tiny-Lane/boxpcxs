@@ -21,6 +21,7 @@
 #include "../translated/translated_runtime_helpers.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -2993,21 +2994,14 @@ try
     if (referencedSlotMask == 0u) {
         return true;
     }
-    const uint32_t mask = list.vertexBufferStaging.pendingVbValidMask;
-    if (mask == 0u) {
-        return true;
-    }
-    const uint32_t activeMask = mask & referencedSlotMask;
-    if (activeMask == 0u) {
-        return true;
-    }
-    outViews = {};
-    UINT firstSlot = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
-    UINT lastSlot = 0u;
-    for (UINT slot = 0u; slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
-        if ((activeMask & (1u << slot)) == 0u) {
-            continue;
-        }
+    // Publish null views for unbound inputs in the active layout. Omitting an
+    // input from IASetVertexBuffers leaves its previous native view bound.
+    const UINT firstSlot = static_cast<UINT>(std::countr_zero(referencedSlotMask));
+    const UINT slotCount = static_cast<UINT>(std::bit_width(referencedSlotMask)) - firstSlot;
+    std::fill_n(outViews.begin() + firstSlot, slotCount, D3D12_VERTEX_BUFFER_VIEW{});
+    for (uint32_t activeMask = list.vertexBufferStaging.pendingVbValidMask & referencedSlotMask;
+         activeMask != 0u; activeMask &= activeMask - 1u) {
+        const UINT slot = static_cast<UINT>(std::countr_zero(activeMask));
         const auto& titleView = list.vertexBufferStaging.pendingTitleVbViews[slot];
         if (!titleView.BufferLocation || !titleView.SizeInBytes) {
             continue;
@@ -3067,15 +3061,9 @@ try
             }
         }
         outViews[slot] = nativeView;
-        if (firstSlot == D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
-            firstSlot = slot;
-        }
-        lastSlot = slot;
     }
-    if (firstSlot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
-        outFirstSlot = firstSlot;
-        outCount = (lastSlot - firstSlot) + 1u;
-    }
+    outFirstSlot = firstSlot;
+    outCount = slotCount;
     return true;
 }
 catch (...) {
