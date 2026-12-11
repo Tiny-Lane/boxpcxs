@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from inspect_pass_probe import TAGS, inspect
+from inspect_pass_probe import TAGS, inspect, main
 
 
 META = ("probe-retire seq=0 present=8722 phase=command-list-close native-list=0xA1 list-id=87 recording=106 "
@@ -98,6 +98,68 @@ class ProbeEvidence(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 probe, = self.report(probes=(meta, target.replace(valid, invalid)))["probes"]
                 self.assertFalse(probe["present_matched"], probe)
+
+    def graphics_pair(self, seq):
+        phase = "selected-graphics-draw"
+        meta = META.replace("seq=0", f"seq={seq} schema=2 scene=84").replace("command-list-close", phase)
+        target = (f"seq={seq} schema=2 scene=84 present=8722 phase={phase} size=2x1 saved=1 draws=1 rts=1 "
+                  "source-resource=0xD1 subresource=1 binding-token=0 resFmt=9 fpFmt=9 viewFmt=10 "
+                  "source-depth=1 source-z=0 pixel-bytes=8 raw-saved=1 raw-bytes=16 "
+                  "writer-op=0 writer-pso=0x12 shader=0xefcdab8967452301 shader-sha=" + "0123456789abcdef" * 4)
+        preview = bytearray(54 + 8)
+        struct.pack_into("<2sIIIIiiHHI", preview, 0, b"BM", len(preview), 0, 54, 40, 2, -1, 1, 24, 0)
+        for tag in ("draw_rt_before", "draw_rt_after"):
+            path = self.root / f"pass_f0084_p8722_s{seq:02}_{tag}.bmp"
+            path.write_bytes(preview)
+            path.with_suffix(".raw").write_bytes(bytes(16))
+        return meta, target + " tag=draw_rt_before", target + " tag=draw_rt_after"
+
+    def test_selected_draw_slots_require_one_complete_pair_per_lease(self):
+        meta, before, after = self.graphics_pair(18)
+        second = self.graphics_pair(19)
+        probes = self.report((after, *second, meta, before))["probes"]
+        self.assertEqual([p["seq"] for p in probes], [18, 19])
+        for p in probes:
+            self.assertTrue(p["present_matched"], p)
+            self.assertEqual({t["raw-file"] for t in p["targets"]},
+                             {f"pass_f0084_p8722_s{p['seq']}_draw_rt_{side}.raw" for side in ("before", "after")})
+        for rows in ((meta, before), (meta, after), (meta, before, before, after),
+                     (meta, before, second[0], second[2]), self.graphics_pair(17), self.graphics_pair(20)):
+            with self.subTest(rows=rows):
+                self.assertFalse(any(p["present_matched"] for p in self.report(rows)["probes"]))
+        (self.root / "pass_f0084_p8722_s18_draw_rt_after.raw").write_bytes(bytes(15))
+        self.assertFalse(self.report((meta, before, after))["probes"][0]["present_matched"])
+
+    def test_selected_draw_rejects_mixed_writers_and_targets(self):
+        meta, before, after = self.graphics_pair(18)
+        for source, replacement in (("0xD1", "0xD2"), ("subresource=1", "subresource=2"),
+                                    ("binding-token=0", "binding-token=1"), ("viewFmt=10", "viewFmt=9"),
+                                    ("writer-op=0", "writer-op=1"), ("writer-pso=0x12", "writer-pso=0x34"),
+                                    ("abcdef tag=", "abcdee tag="), ("source-depth=1", "source-depth=2"),
+                                    ("draws=1", "draws=0"), ("raw-saved=1", "raw-saved=0")):
+            with self.subTest(replacement=replacement):
+                p, = self.report((meta, before, after.replace(source, replacement)))["probes"]
+                self.assertFalse(p["present_matched"], p)
+
+    def test_require_graphics_pair_does_not_accept_unrelated_reads(self):
+        with patch("sys.argv", ["inspect_pass_probe", str(self.root), "--frame", "84",
+                                "--require-graphics-pair"]), patch("builtins.print"):
+            self.report()
+            self.assertEqual(main(), 1)
+            self.report(self.graphics_pair(19))
+            self.assertEqual(main(), 0)
+
+    def test_required_draw_must_follow_the_scene_token_in_a_frame_chain(self):
+        external, planes = self.interval_external_sidecars()
+        confirmed = PRESENT.replace("tokens=0/", "tokens=19312/") + " " + READBACK_V2
+        side = (confirmed, v2_plane(planes[0], 0), v2_plane(planes[1], 2))
+        meta, before, after = self.graphics_pair(18)
+        with patch("sys.argv", ["inspect_pass_probe", str(self.root), "--frame", "84",
+                                "--require-graphics-pair", "--require-external-pair"]), patch("builtins.print"):
+            self.report((*external, meta, before, after), side)
+            self.assertEqual(main(), 0)
+            self.report((*external, meta.replace("token=17441", "token=19312"), before, after), side)
+            self.assertEqual(main(), 1)
 
     def test_replay_device_removal_unfinished_or_nonunique_capture(self):
         for original, wrong in (("submissions=1", "submissions=2"), ("submissions=1", "submissions=0"),

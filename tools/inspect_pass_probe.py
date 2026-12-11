@@ -7,6 +7,9 @@ Set PC_COMPAT_D3D12_PASS_PROBE_COMPUTE=1 to also capture resolved small UAVs
 and selected volume slices. Their raw files retain the native texel words.
 Set PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE=1 and supply the exact pixel shader
 SHA-256 in PC_COMPAT_D3D12_PASS_PROBE_EXPOSURE_SHADER to capture its 1x1 RTV.
+Set PC_COMPAT_D3D12_PASS_PROBE_GRAPHICS_SHADER to the full pixel shader SHA-256
+and use --require-graphics-pair to require both native RTV snapshots.
+External input/output copies require PC_COMPAT_D3D12_PASS_PROBE_EXTERNAL=1.
 Run: python tools/inspect_pass_probe.py CAPTURE_DIRECTORY --frame 84
 Use --require-external-pair for the external pair and P0/P2 without G-buffer,
 or --require-frame-chain for G-buffer, the pair and all three Present planes.
@@ -24,21 +27,25 @@ from pathlib import Path
 import struct
 
 
+DRAW = "selected-graphics-draw"
 TAGS = {
     "command-list-close": {"gb_rt0", "gb_depth", "sdr_rt", "hdr_rt"},
     "external-upscale-post": {"fsr_in", "fsr_out"},
     "translated-compute-post": {"uav_small", "uav_volume"},
     "exposure-draw-post": {"exposure_rt"},
+    DRAW: {"draw_rt_before", "draw_rt_after"},
 }
 U64_MAX = (1 << 64) - 1
 PROBE_SCHEMA = "2"
 # Compute slots are independently bounded and preserve the original assignments.
 SLOTS = {"command-list-close": range(10), "external-upscale-post": range(10, 12),
-         "translated-compute-post": range(12, 16), "exposure-draw-post": range(16, 18)}
-RAW_SLOTS = {"uav_small": range(12, 14), "uav_volume": range(14, 16), "exposure_rt": range(16, 18)}
+         "translated-compute-post": range(12, 16), "exposure-draw-post": range(16, 18),
+         DRAW: range(18, 20)}
+RAW_SLOTS = {"uav_small": range(12, 14), "uav_volume": range(14, 16),
+             "exposure_rt": SLOTS["exposure-draw-post"], **dict.fromkeys(TAGS[DRAW], SLOTS[DRAW])}
 # Slot layout must stay identical to ScarlettPassProbeCapture in
 # scarlett_present_capture.h (close 9 general + 1 reserved HDR, external 2,
-# small 2, volume 2, exposure 2).
+# small 2, volume 2, exposure 2, selected graphics 2).
 assert SLOTS["command-list-close"] == range(10)
 assert SLOTS["external-upscale-post"] == range(10, 12)
 assert SLOTS["translated-compute-post"] == range(12, 16)
@@ -97,15 +104,18 @@ def validate_raw_target(directory, seq, tag, target):
         depth, z = number(target, "source-depth"), number(target, "source-z")
         pixel_bytes = number(target, "pixel-bytes")
         effective_format = number(target, "viewFmt") or number(target, "resFmt")
-        fp32_exposure = tag == "exposure_rt" and effective_format == 2
-        valid_pixel_bytes = (16,) if fp32_exposure else (2, 4, 8)
+        draw = tag in TAGS[DRAW]
+        fp32_rt = (draw or tag == "exposure_rt") and effective_format == 2
+        valid_pixel_bytes = (16,) if fp32_rt else (2, 4, 8)
         if (z is None or depth is None or z >= depth or (tag == "uav_small" and depth != 1)
                 or pixel_bytes not in valid_pixel_bytes or w <= 0 or h <= 0):
             return False
-        if tag == "exposure_rt":
+        if draw or tag == "exposure_rt":
             digest_text = target.get("shader-sha", "")
             digest = bytes.fromhex(digest_text)
-            if ((w, h, depth, z) != (1, 1, 1, 0) or len(digest_text) != 64 or len(digest) != 32
+            if (depth != 1 or ((not draw or fp32_rt) and (w, h) != (1, 1))
+                    or (draw and (number(target, "draws"), number(target, "rts")) != (1, 1))
+                    or len(digest_text) != 64 or len(digest) != 32
                     or number(target, "shader", 16) != int.from_bytes(digest[:8], "little")
                     or not number(target, "writer-pso", 16)
                     or number(target, "writer-op") in (None, (1 << 32) - 1)):
@@ -247,7 +257,7 @@ def frame_chain(directory, scene, captures, probes, stamps, require_gbuffer=True
     confirmations = captures["present"]
     confirmation = confirmations[0] if len(confirmations) == 1 else {}
     present = identity_number(confirmation, "confirmed-present")
-    gbuffer, external, planes = [], [], []
+    gbuffer, external, graphics, planes = [], [], [], []
     plane_previews = {}
     readbacks = captures["present-readback"]
     p0 = None
@@ -285,6 +295,8 @@ def frame_chain(directory, scene, captures, probes, stamps, require_gbuffer=True
         targets = {t["tag"]: t for t in p["targets"]}
         if p["same_gbuffer_close_snap"] is not None and {"gb_rt0", "gb_depth"} <= targets.keys():
             gbuffer.append(p["seq"])
+        if p["phase"] == DRAW:
+            graphics.append(p["seq"])
         if p["phase"] == "external-upscale-post" and {"fsr_in", "fsr_out"} <= targets.keys():
             # Both are read after the pass. Sampling the same texel storage
             # twice cannot distinguish input from output.
@@ -297,7 +309,7 @@ def frame_chain(directory, scene, captures, probes, stamps, require_gbuffer=True
     if not external:
         issues.append("no single scene-token external-upscale record with distinct input and output")
     return {"complete": not issues, "present": present, "presentx_interval": present,
-            "gbuffer_seqs": gbuffer, "external_seqs": external,
+            "gbuffer_seqs": gbuffer, "external_seqs": external, "graphics_seqs": graphics,
             "planes": planes, "plane_previews": plane_previews,
             "scene_token": scene_token, "scene_token_source": scene_token_source, "issues": issues,
             "coverage": "Same-interval evidence; BMPs are previews and presenter color tags are not display calibration. "
@@ -365,6 +377,17 @@ def inspect(directory, scene, require_frame_chain=False, require_external_pair=F
                 issues.append(f"missing resource identity or incomplete BMP: {tag}")
             if tag in RAW_SLOTS and not validate_raw_target(directory, seq, tag, targets[tag]):
                 issues.append(f"invalid selected slice or incomplete raw capture: {tag}")
+        if phase == DRAW:
+            # A pre-copy can survive a rejected draw. Never join across leases,
+            # even for the same PS and RTV, or require the pixels to differ.
+            if not tagged or targets.keys() != TAGS[DRAW]:
+                issues.append("missing interval-tagged before/after pair for selected draw")
+            else:
+                before, after = targets["draw_rt_before"], targets["draw_rt_after"]
+                fields = ("source-resource", "subresource", "binding-token", "size", "pixel-bytes",
+                          "resFmt", "fpFmt", "viewFmt", "shader-sha", "writer-pso", "writer-op")
+                if any(not before.get(k) or before[k] != after.get(k) for k in fields):
+                    issues.append("selected draw snapshots do not identify the same writer and RTV")
         if not targets:
             issues.append("no attributable readback target")
         snap = None if issues else gbuffer_snapshot(meta, present, captures, targets)
@@ -398,6 +421,8 @@ def main():
                       help="require G-buffer color/depth, an external input/output pair and three Present planes")
     mode.add_argument("--require-external-pair", action="store_true",
                       help="require an external input/output pair and Present P0/P2, without requiring G-buffer")
+    parser.add_argument("--require-graphics-pair", action="store_true",
+                        help="require at least one complete before/after RTV pair from a selected draw")
     args = parser.parse_args()
     if not args.directory.is_dir() or not 1 <= args.frame <= 1_000_000:
         parser.error("expected an existing capture directory and positive 3D frame ordinal")
@@ -407,6 +432,9 @@ def main():
     # manifests without proof must not turn a rendering check green.
     ok = report["probes"] and all(p["present_matched"] for p in report["probes"])
     check_chain = args.require_frame_chain or args.require_external_pair
+    if args.require_graphics_pair:
+        ok = ok and (report["frame_chain"]["graphics_seqs"] if check_chain else
+                     any(p["phase"] == DRAW for p in report["probes"]))
     return 0 if ok and (not check_chain or report["frame_chain"]["complete"]) else 1
 
 
