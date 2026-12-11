@@ -42,7 +42,6 @@ static const uint kWideSegments = 17u;
 static const uint kWideSegPitch = 16u;
 static const uint kMaxDraw = 1u << 23;
 static const uint kMaxVertexInstances = 1u << 26;
-static const uint kMaxComputeGroups = 1u << 20;
 static const uint kResetBudget = 1u << 31;
 
 #define INDIRECT_GROUP_SIZE 256
@@ -72,22 +71,21 @@ ByteAddressBuffer g_in19 : register(t20);
 RWByteAddressBuffer g_dstArgs : register(u0);
 #ifdef INDIRECT_DIAG_BUDGET
 // DWORD 0: converted cost (modulo 2^32); DWORD 1: individually clamped records.
-// With mesh probing enabled, DWORDs 2..5 hold the sampled input X and output XYZ.
+// Argument probes store the sampled input and converted XYZ in DWORDs 2..7.
 RWByteAddressBuffer g_budget : register(u1);
-static const uint kLimitedBit = 1u << 31;
-groupshared uint gs_cost[INDIRECT_GROUP_SIZE];
+groupshared uint2 gs_work[INDIRECT_GROUP_SIZE];
 
 void NoteGroupWork(uint lane, uint validLanes, uint cost, bool limited)
 {
-    gs_cost[lane] = cost | (limited ? kLimitedBit : 0u);
+    // A legal dispatch can use all 32 bits of the modulo cost counter.
+    gs_work[lane] = uint2(cost, limited ? 1u : 0u);
     GroupMemoryBarrierWithGroupSync();
     if (lane == 0u) {
         uint total = 0u;
         uint limitedCount = 0u;
         for (uint i = 0u; i < validLanes; ++i) {
-            uint packed = gs_cost[i];
-            total += packed & ~kLimitedBit;
-            limitedCount += (packed & kLimitedBit) != 0u ? 1u : 0u;
+            total += gs_work[i].x;
+            limitedCount += gs_work[i].y;
         }
         uint ignored;
         if (total != 0u) g_budget.InterlockedAdd(0u, total, ignored);
@@ -207,11 +205,9 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
             limited = any(first.xyz > uint3(maxX, kStandardMaxGroupsAxis, kStandardMaxGroupsAxis));
             if (limited || any(first.xyz == 0u)) {
                 first.xyz = uint3(0u, 0u, 0u);
-            } else if (first.x > kMaxComputeGroups / first.y ||
-                       first.x * first.y > kMaxComputeGroups / first.z) {
-                first.xyz = uint3(0u, 0u, 0u);
-                limited = true;
             } else {
+                // D3D12 constrains each dispatch axis. The product is only
+                // a diagnostic and wraps independently of the emitted XYZ.
                 cost = first.x * first.y * first.z * 64u;
             }
         } else if (first.x <= kMaxMeshGroups) {

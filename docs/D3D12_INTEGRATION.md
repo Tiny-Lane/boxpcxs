@@ -743,24 +743,16 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   DispatchX reads flags from each record. DispatchL2 takes flags from the
   signature. Thread dimensions round up using the active translated shader's
   group size. DispatchMeshX emits X/1/1 for its 16-byte source record.
-  A GPU-side work guard rejects draws with at least 2^23 vertices/indices
-  per instance and limits their vertex-instance product to 2^26. Compute
-  dispatches allow up to 2^20 groups on X (supporting 1440p/4K tiled compute
-  grids) and 65,535 groups on Y/Z, clamped per axis with a 2^20 total group
-  cap while preserving trailing record DWORDs;
-  Mesh dispatches must fit 65,535 groups in total. These are conservative
-  host safety limits, not Xbox API limits. The recording shares a 2^27
-  weighted-work budget across both conversion paths (64 units per compute
-  group, 128 per mesh group, one per vertex instance). These weights are
-  estimates, not actual shader instruction counts. The GPU atomically
-  admits whole records that fit the remaining budget; over-budget records
-  run empty, with no wraparound. Standalone 64-lane groups and 256-lane
-  live-batch rounds aggregate cost and diagnostics in group-shared memory.
-  The leader reserves the whole group with one successful global CAS when
-  work fits; under pressure it admits records in lane order and leaves room
-  for smaller records. Groups may still race across a standalone dispatch.
-  Inactive and tail lanes reach group barriers without reading or writing
-  out-of-range records; diagnostics are charged once per group or round.
+  Draw conversion rejects at least 2^23 vertices or indices per instance
+  and limits the vertex-instance product to 2^26. Compute keeps every
+  desktop-legal XYZ combination. Signatures that carry a group-offset
+  constant can expand X through 2^20 into segments of up to 65,535 groups.
+  Y and Z retain the desktop limit of 65,535. An out-of-range axis zeros
+  only the dispatch dimensions. Mesh conversion uses the console X count
+  with a limit of 65,535. When enabled, the GPU diagnostic accumulates
+  weighted work modulo 2^32 and counts individually limited records in a
+  separate word. The weights are 64 per compute group, 128 per mesh group,
+  and one per vertex instance. They do not affect command execution.
   A live-batch append emits no new clamp or root-changing operation. The
   translated compute recorder reuses native PSO/root bindings only when the
   native state epoch still matches; new clamps invalidate that epoch.
@@ -769,12 +761,12 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   invalidating cached compute root constants/BindSame state after execution;
   indirect signatures carrying raw GPU VAs or unsupported root arguments
   remain rejected. This does not merge separate
-  ExecuteIndirect calls or skip resource validation, barriers or refreshes. Inactive counted records cost nothing. A GPU
-  counter tracks limited records for diagnostics/readback tests. Arguments
-  and count buffers remain unmodified. Scratch growth carries the budget;
-  GPU initialization happens once per new recording. Speculative window
-  lookup, prediction, storage and invalidation have been removed, since they
-  could charge unrequested records or reuse charges.
+  ExecuteIndirect calls or skip resource validation, barriers or refreshes.
+  Inactive counted records contribute no diagnostic cost. Source argument
+  and count buffers stay unchanged. Scratch growth retains the current
+  diagnostic counters, which initialize once per recording. Without the
+  diagnostic counter, contiguous uncounted one-record sweeps may reuse
+  converted scratch slots within the current backing and recording proof.
   Sync diagnostic events 59–62 record indirect input requests, possible
   producer resources and opaque writes, skipped pending compute work, and
   successful indirect execution chunks. With the existing telemetry path

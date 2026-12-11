@@ -388,8 +388,8 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
     auto& pass = *fx.pass;
     const UINT thread = GetCurrentThreadId();
 
-    // Three 24-byte Xbox records. The second exceeds the protected group budget.
-    // The third carries a DispatchX flag after the three dimensions.
+    // Read back three 24-byte Xbox records without executing them. The second
+    // exceeds the old product cap with legal axes; the third carries a DispatchX flag.
     constexpr UINT stride = 24u;
     const UINT input[]{0xdeadbeefu, 0xffffffffu, 2u, 3u, 4u, 0xfeedfaceu,
                        0xcafebabeu, 0xffffffffu, 1024u, 1025u, 1u, 0xfeedfaceu,
@@ -567,12 +567,12 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
     CHECK(matches(0u, 2u, 3u, 4u, 0xfeedfaceu));
     CHECK(matches(32u, 5u, 2u, 1u, 0x20u));
     CHECK(matches(64u, 2u, 3u, 4u, 0xfeedfaceu));
-    CHECK(matches(64u + stride, 0u, 0u, 0u, 0xfeedfaceu));
+    CHECK(matches(64u + stride, 1024u, 1025u, 1u, 0xfeedfaceu));
     CHECK(matches(64u + 2u * stride, 0u, 0u, 0u));
     CHECK(words[(64u + 3u * stride) / sizeof(UINT)] == actualCount);
-    CHECK(matches(160u, 0u, 0u, 0u, 0xfeedfaceu));
+    CHECK(matches(160u, 1024u, 1025u, 1u, 0xfeedfaceu));
     CHECK(matches(192u, 9u, 3u, 1u, 0x20u));
-    CHECK(matches(224u, 0u, 0u, 0u, 0xfeedfaceu));
+    CHECK(matches(224u, 1024u, 1025u, 1u, 0xfeedfaceu));
     CHECK(words[(224u + stride) / sizeof(UINT)] == 1u);
     CHECK(std::memcmp(words + drawBase / sizeof(UINT), draws.data(), drawCount * drawStride) == 0);
     CHECK(std::memcmp(words + revisedOffset / sizeof(UINT), revised, sizeof(revised)) == 0);
@@ -1727,7 +1727,7 @@ int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
     constexpr UINT prefixDispatchInput[]{
         0x11110001u, 0x22220001u, 4u, 2u, 1u, 0xaaaa0001u,         // active normal record
         0x11110002u, 0x22220002u, 1048577u, 1u, 1u, 0xaaaa0002u,   // active wide-X overflow -> zeroed payload
-        0x11110003u, 0x22220003u, 65535u, 65535u, 1u, 0xaaaa0003u, // active product overflow -> zeroed payload, preserved prefix/trail
+        0x11110003u, 0x22220003u, 65535u, 65535u, 1u, 0xaaaa0003u, // legal axes; diagnostic cost wraps
         0xdead0001u, 0xdead0002u, 8u, 8u, 1u, 0xdead0003u,         // inactive (record 3 >= count 3) -> full zero
     };
     constexpr UINT prefixDispatchXInput[]{
@@ -1807,7 +1807,7 @@ int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
         // Job A: 2-dword prefix + Dispatch + 1-dword trail, counted (3 of 4 active) + written count.
         0x11110001u, 0x22220001u, 4u, 2u, 1u, 0xaaaa0001u,
         0x11110002u, 0x22220002u, 0u, 0u, 0u, 0xaaaa0002u,
-        0x11110003u, 0x22220003u, 0u, 0u, 0u, 0xaaaa0003u,
+        0x11110003u, 0x22220003u, 65535u, 65535u, 1u, 0xaaaa0003u,
         0u, 0u, 0u, 0u, 0u, 0u,
         3u,
         // Job B: 1-dword prefix + DispatchX (thread dims 4x2x1) + flags + 1-dword trail.
@@ -1815,11 +1815,13 @@ int TestIndirectPreservePrefixParityGpu(IndirectPayloadGpuFixture& fx)
         0x33330002u, 0u, 0u, 0u, 0x20u, 0xbbbb0002u,
     };
     static_assert(sizeof(expectedPrefix) == prefixOutBytes);
-    const UINT expectedPrefixCost = (8u + 24u) * 64u;
+    // Only conversion ran. Preserve the modulo cost's upper bit without
+    // counting the large, per-axis-legal dispatch as limited.
+    constexpr UINT expectedPrefixCost = static_cast<UINT>((8ull + 24ull + 65535ull * 65535ull) * 64ull);
     for (const auto [readAt, budgetAt] : std::array<std::pair<UINT, UINT>, 2>{
              {{prefixSingleReadAt, prefixSingleBudgetAt}, {prefixBatchReadAt, prefixBatchBudgetAt}}}) {
         CHECK(std::memcmp(words + readAt / 4u, expectedPrefix, sizeof(expectedPrefix)) == 0);
-        CHECK(words[budgetAt / 4u] == expectedPrefixCost && words[budgetAt / 4u + 1u] == 2u);
+        CHECK(words[budgetAt / 4u] == expectedPrefixCost && words[budgetAt / 4u + 1u] == 1u);
     }
     readback->Unmap(0u, &noWrite);
     return 0;
