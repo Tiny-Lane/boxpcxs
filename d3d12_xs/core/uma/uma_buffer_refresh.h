@@ -218,7 +218,9 @@ struct UmaBufferRefreshStats {
     UINT64 summarySpanRefreshFailed = 0ull;
     UINT64 summaryPlanHits = 0ull;
     UINT64 summaryPlanMisses = 0ull;
+    UINT64 summaryPlanEpochMisses = 0ull;
     UINT64 summaryPlanAdmissions = 0ull;
+    UINT64 summaryPlanCaptureUses = 0ull;
     UINT64 attrDedupInvalidExternalWrite = 0ull;
     UINT64 attrListBindInvalidLocal = 0ull;
     UINT64 attrListBindInvalidUnrelated = 0ull;
@@ -252,6 +254,19 @@ struct UmaBufferRefreshStats {
 //   COMMON -> COPY_DEST -> CopyBufferRegion -> COMMON on ctx.cmdList.
 // Pass the registry token from the metadata lookup when deriving this range from a title view.
 [[nodiscard]] UmaBufferRefreshResult RefreshUmaBufferRange(
+    const UmaBufferRefreshContext& ctx,
+    ID3D12Resource* resource,
+    UINT64 titleBaseAddr,
+    UINT64 backingBytes,
+    UINT64 offsetBytes,
+    UINT64 rangeBytes,
+    UINT64 bindingToken = 0ull,
+    UINT64 nativeBaseOffset = 0ull,
+    bool isProjectedBuffer = false) noexcept;
+
+// Same refresh for callers that have established the native desktop resource
+// identity and keep it alive for the call. Pass the exact token for title views.
+[[nodiscard]] UmaBufferRefreshResult RefreshUnwrappedUmaBufferRange(
     const UmaBufferRefreshContext& ctx,
     ID3D12Resource* nativeBuffer,
     UINT64 titleBaseAddr,

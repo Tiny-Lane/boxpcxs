@@ -2835,9 +2835,10 @@ struct DeferredWriteDedupTls {
                        UINT64 resetEp, UINT64 forgetEp) noexcept
     {
         for (auto& s : lists) {
-            if (s.listKey == key && s.listIdentity == id &&
-                s.listGeneration == gen && s.device == dev) {
-                if (s.resetEpoch != resetEp || s.forgetEpoch != forgetEp) {
+            if (s.listKey == key && s.listIdentity == id && s.device == dev) {
+                // Older deferred writer entries belong to the previous
+                // recording of this list. Invalidate them in place.
+                if (s.listGeneration != gen || s.resetEpoch != resetEp || s.forgetEpoch != forgetEp) {
                     s.Reset(dev, key, id, gen, resetEp, forgetEp);
                 }
                 return s;
@@ -4176,8 +4177,10 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.summaryFbForgetOrReset = g_stats.summaryFbForgetOrReset.load(std::memory_order_relaxed);
     s.summarySpanRefreshFailed = g_stats.summarySpanRefreshFailed.load(std::memory_order_relaxed);
     s.summaryPlanHits = g_stats.summaryPlanHits.load(std::memory_order_relaxed);
-    s.summaryPlanMisses = g_stats.summaryPlanMisses.load(std::memory_order_relaxed);
+    s.summaryPlanEpochMisses = g_stats.summaryPlanEpochMisses.load(std::memory_order_relaxed);
+    s.summaryPlanMisses = g_stats.summaryPlanColdMisses.load(std::memory_order_relaxed) + s.summaryPlanEpochMisses;
     s.summaryPlanAdmissions = g_stats.summaryPlanAdmissions.load(std::memory_order_relaxed);
+    s.summaryPlanCaptureUses = g_stats.summaryPlanCaptureUses.load(std::memory_order_relaxed);
     s.attrDedupInvalidExternalWrite = g_stats.attrDedupInvalidExternalWrite.load(std::memory_order_relaxed);
     s.attrListBindInvalidLocal = g_stats.attrListBindInvalidLocal.load(std::memory_order_relaxed);
     s.attrListBindInvalidUnrelated = g_stats.attrListBindInvalidUnrelated.load(std::memory_order_relaxed);
@@ -4226,7 +4229,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
         "tableOpt(dedup=%llu spans=%llu) sum(dedup=%llu first=%llu zero=%llu sFail=%llu "
         "fb=%llu[unres=%llu force=%llu short=%llu reg=%llu mir=%llu tls=%llu ctx=%llu bind=%llu exp=%llu fgt=%llu]) "
-        "sumPlan(hit=%llu miss=%llu admit=%llu dedupWrite=%llu) "
+        "sumPlan(hit=%llu miss=%llu admit=%llu dedupWrite=%llu capture=%llu epochMiss=%llu) "
         "listCache(invalid=%llu/%llu miss=%llu ins=%llu evict=%llu) "
         "defReg(recFail=%llu mism=%llu) tokI(hit=%llu miss=%llu k1=%llu k2=%llu inv=%llu) "
         "tlsOcc(threads=%llu/%llu plan=%llu tok=%llu list=%llu dedup=%llu spans=%llu/%llu)",
@@ -4275,6 +4278,8 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.summaryPlanMisses),
         static_cast<unsigned long long>(s.summaryPlanAdmissions),
         static_cast<unsigned long long>(s.attrDedupInvalidExternalWrite),
+        static_cast<unsigned long long>(s.summaryPlanCaptureUses),
+        static_cast<unsigned long long>(s.summaryPlanEpochMisses),
         static_cast<unsigned long long>(s.attrListBindInvalidLocal),
         static_cast<unsigned long long>(s.attrListBindInvalidUnrelated),
         static_cast<unsigned long long>(s.listCacheMisses),

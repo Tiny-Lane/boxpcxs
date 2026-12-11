@@ -50,9 +50,8 @@ constexpr bool HasResourceAccessFlag(uint16_t mask, ResourceAccessFlags flag) no
 }
 
 // Describes one buffer view (SRV read, UAV write, or CBV read) inside a
-// materialized descriptor table or binding plan. Non-owning resource pointers
-// remain alive through the owning DynamicTableLease or by locking
-// TableResourceAccessSummary::backingLifetimes.
+// materialized descriptor table or binding plan. The owning DynamicTableLease
+// or binding plan keeps the borrowed resource pointers alive.
 struct BufferAccessEntry {
     ID3D12Resource* nativeBuffer  = nullptr;
     ID3D12Resource* counterBuffer = nullptr;
@@ -87,8 +86,7 @@ enum class TextureViewDimension : uint8_t {
 
 // One texture SRV/UAV slot inside a materialized table. The resource pointer
 // is borrowed with the same lifetime rule as BufferAccessEntry::nativeBuffer:
-// it stays valid while the owning DynamicTableLease (views_/resources_
-// retention) and backingLifetimes pinning in summary consumers are held.
+// it stays valid while the owning DynamicTableLease retains the view or resource.
 // titleAddr is the publication-time view title VA (0 when unavailable, e.g.
 // view-address mapping disabled); consumers must still resolve the UMA
 // backing base via the registry and must not treat 0 as a valid address.
@@ -184,14 +182,16 @@ struct TableResourceAccessSummary {
     uint64_t recordEvictEpoch             = 0ull;
     uint64_t deferredTexEvictEpoch        = 0ull;
     uint64_t vaTopologyEpoch              = 0ull;
+    uint64_t registryBufferIdentity       = 0ull;
     uint64_t registryBufferMutationEpoch  = 0ull;
     uint64_t registryTextureMutationEpoch = 0ull;
     uint32_t coveredSlotCount             = 0u;   // == lease->Count()
-    uint16_t bufferReadCount              = 0u;   // Count of ReadSrv entries in bufferEntries
-    uint16_t pendingRawSlotCount          = 0u;   // Count of PendingRaw slots in [0, coveredSlotCount)
+    uint32_t bufferReadCount              = 0u;   // Count of ReadSrv entries in bufferEntries
+    uint32_t pendingRawSlotCount           = 0u;   // Count of PendingRaw slots in [0, coveredSlotCount)
     bool hasPendingRaw                    = false;
     bool hasDynamicOrUnresolvedSlot       = false; // true => general consumer falls back to exact token scan
     bool hasUnresolvedBufferSrv           = false; // true => P02 buffer-SRV refresh MUST fall back to exact scan
+    bool hasCompleteBufferBackingProof    = false; // At capture, every ReadSrv has an exact registered range or a negative registration proof
     bool hasLazyBufferSrv                 = false; // true => ReadSrv came from a materialized LazySrv handle
     bool hasCompleteBufferSrvGuards       = false; // true => every ReadSrv entry is guarded by bufferSrvRecordGuards
     bool hasCompletePendingVaGuards       = false; // true => every PendingRaw slot is guarded by pendingVaShardGuards
@@ -199,6 +199,9 @@ struct TableResourceAccessSummary {
     bool hasCompleteTextureAccess         = false; // true => every texture access has a textureEntries entry and no unresolved/dynamic slot exists
     bool hasTextureSourceEpochProof       = false; // true => texture source epochs & lease flags certified quiescent at capture
     bool hasTitleBackedCbv                = false;
+    // Published pointers borrow the lease's retained views and resources. A
+    // re-created lease copies them from the same binding plan as the summary.
+    bool requiresRetainingLease           = false;
 
     // Buffer accesses sorted by (nativeBuffer, bindingToken, byteOffset, relativeSlot).
     std::vector<BufferAccessEntry> bufferEntries;
@@ -210,10 +213,6 @@ struct TableResourceAccessSummary {
     std::vector<BufferSrvRecordGuard> bufferSrvRecordGuards;
     // Deduplicated per-shard VA epochs guarding all PendingRaw slots (buffer, texture, deferred-tex).
     std::vector<PendingVaShardGuard> pendingVaShardGuards;
-    // Deduped weak lifetimes (e.g., MirrorViewRecord / NativeView) that keep
-    // nativeBuffer / counterBuffer alive without pinning VRAM past eviction.
-    std::vector<std::weak_ptr<const void>> backingLifetimes;
-
     [[nodiscard]] bool HasBufferReads() const noexcept { return bufferReadCount != 0u; }
 };
 

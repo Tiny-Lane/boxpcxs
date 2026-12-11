@@ -2781,7 +2781,7 @@ public:
             refreshCtx.deferSyncToSubmit = false;
             // Materialization established the exact title window. The refresh
             // retains its normal token check without resolving that window again.
-            static_cast<void>(pc_compat::d3d12_internal::RefreshUmaBufferRange(
+            static_cast<void>(pc_compat::d3d12_internal::RefreshUnwrappedUmaBufferRange(
                 refreshCtx, entry.native.Get(), entry.baseAddress, entry.backingBytes, entry.offset,
                 requiredBytes, entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer));
         }

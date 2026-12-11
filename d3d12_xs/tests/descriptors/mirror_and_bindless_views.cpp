@@ -3486,6 +3486,7 @@ int RunDirectBindlessTypedSrvRefresh()
         return ReturnTestBlocked("Typed bindless SRV resource");
     }
     constexpr UINT narrowSlot = 1u;
+    constexpr UINT duplicateSlot = 2u;
     constexpr UINT wideSlot = 513u;
     constexpr UINT otherStripeSlot = 65u;
     constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -3519,12 +3520,14 @@ int RunDirectBindlessTypedSrvRefresh()
     if (bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame, views) != 0u ||
         !write(narrowSlot, DXGI_FORMAT_R16_UINT, 0ull) ||
         !write(wideSlot, DXGI_FORMAT_R32_UINT, 0ull) ||
+        !write(duplicateSlot, DXGI_FORMAT_R16_UINT, 0ull) ||
         bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame, views) != 2u ||
         !std::any_of(views.begin(), views.end(), [](const auto& v) { return v.srv.Format == DXGI_FORMAT_R16_UINT; }) ||
         !std::any_of(views.begin(), views.end(), [](const auto& v) { return v.srv.Format == DXGI_FORMAT_R32_UINT; })) {
-        std::puts("FAIL: equal element ranges in two formats lost a same-frame bindless refresh");
+        std::puts("FAIL: typed bindless refresh did not deduplicate only exact same-frame views");
         return 1;
     }
+    bridge.Invalidate(type, handle(duplicateSlot).ptr, 1u);
 
     // Slot 1 and slot 513 share a stripe. Retiring one must leave the stripe
     // active. Slot 65 is in a different mask word and must survive its removal.
@@ -3538,6 +3541,16 @@ int RunDirectBindlessTypedSrvRefresh()
     if (bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame + 2ull, views) != 1u ||
         views.front().slot != otherStripeSlot) {
         std::puts("FAIL: retiring the final buffer in one stripe affected a different stripe");
+        return 1;
+    }
+
+    auto& gpuWrites = GpuWrittenResourceTracker::Instance();
+    gpuWrites.MarkWritten(buffer.Get());
+    const UINT gpuOwnedViews = bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame + 3ull, views);
+    gpuWrites.ForgetResource(buffer.Get());
+    if (gpuOwnedViews != 0u ||
+        bridge.CollectDirectBufferSrvViewsForFrame(visibleHeap, frame + 4ull, views) != 1u) {
+        std::puts("FAIL: typed bindless refresh ignored the current GPU ownership");
         return 1;
     }
     return kTestRcPass;

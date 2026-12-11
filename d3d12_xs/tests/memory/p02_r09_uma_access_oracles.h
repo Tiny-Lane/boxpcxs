@@ -102,7 +102,7 @@ inline bool CreateDefaultTexture2D(
 //     per-list summaryDedupHits, and cross-list summaryPlanCache reuse.
 //  3. Unresolved unprojected + projected buffer resolution against registry.
 //  4. Fail-closed summaryFallbacks on hasDynamicOrUnresolvedSlot, truncated
-//     coveredSlotCount, expired backingLifetimes, stale BufferMutationEpoch,
+//     coveredSlotCount, absent retaining lease, stale BufferMutationEpoch,
 //     and stale mirrorRecordsVersion.
 //  5. DeferredWriteDedupTls dedup + clean invalidation across ForgetUmaListRefs.
 inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12Device* device)
@@ -229,7 +229,6 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
     // Subtest 2: ResolvedBacking out-of-order coalescing + GpuOwnedAliasPool skip +
     //            per-list summaryDedupHits + cross-list summaryPlanCache reuse.
     {
-        auto liveSentinel = std::make_shared<int>(42);
         TableResourceAccessSummary resolvedSum{};
         resolvedSum.summaryId = NextTableResourceAccessSummaryId();
         resolvedSum.mirrorTopologyVersion = mirrorVer.topology;
@@ -238,7 +237,6 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
         resolvedSum.registryBufferMutationEpoch = bufEpoch;
         resolvedSum.coveredSlotCount = 8u;
         resolvedSum.bufferReadCount = 4u;
-        resolvedSum.backingLifetimes.push_back(liveSentinel);
 
         const uint16_t kResolvedRead =
             ResourceAccessFlagBits(ResourceAccessFlags::ReadSrv) |
@@ -323,6 +321,53 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             plan2.entries[0].begin != 0ull ||
             plan2.entries[0].end != 24576ull) {
             return CaseResult::Fail("Cross-list summaryPlanCache produced mismatched plan");
+        }
+
+        // Exercise a wide published summary at the old 16-bit wrap boundary.
+        // All slots refer to the same registered range, except for the final
+        // overlapping view that extends it. Whole-table capture must coalesce
+        // the ranges without cache admission. A tail slice must stay exact.
+        ForgetUmaListRefs(listKey2);
+        TableResourceAccessSummary capture = resolvedSum;
+        capture.summaryId = NextTableResourceAccessSummaryId();
+        capture.registryBufferIdentity = registry->RegistryId();
+        capture.hasCompleteBufferBackingProof = true;
+        capture.coveredSlotCount = 65536u;
+        capture.bufferEntries.clear();
+        capture.bufferEntries.resize(capture.coveredSlotCount, e0);
+        capture.bufferReadCount = 0u;
+        for (UINT i = 0u; i < capture.coveredSlotCount; ++i) {
+            capture.bufferEntries[i].relativeSlot = i;
+            ++capture.bufferReadCount;
+        }
+        auto& tail = capture.bufferEntries.back();
+        tail.byteOffset = e2.byteOffset;
+        tail.byteLength = e2.byteLength;
+        const auto beforeCapture = SnapshotUmaBufferRefreshStats();
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &capture, capture.coveredSlotCount)) {
+            return CaseResult::Fail("Wide captured summary bind failed");
+        }
+        const auto afterCapture = SnapshotUmaBufferRefreshStats();
+        SubmissionUmaPlan fullCapture{};
+        BuildSubmissionUmaPlan(device, keys2, false, fullCapture);
+        if (afterCapture.summaryPlanCaptureUses != beforeCapture.summaryPlanCaptureUses + 1ull ||
+            afterCapture.summaryPlanMisses != beforeCapture.summaryPlanMisses ||
+            fullCapture.entries.size() != 1u || fullCapture.entries[0].nativeBuffer != bufA.Get() ||
+            fullCapture.entries[0].begin != 0ull || fullCapture.entries[0].end != tail.byteOffset + tail.byteLength) {
+            return CaseResult::Fail("Wide captured summary did not coalesce through its last slot");
+        }
+
+        ForgetUmaListRefs(listKey2);
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx2, &bridge, &capture, 1u, nullptr, nullptr,
+                                                  capture.coveredSlotCount - 1u)) {
+            return CaseResult::Fail("Wide captured summary tail slice failed");
+        }
+        SubmissionUmaPlan tailCapture{};
+        BuildSubmissionUmaPlan(device, keys2, false, tailCapture);
+        if (tailCapture.entries.size() != 1u || tailCapture.entries[0].nativeBuffer != bufA.Get() ||
+            tailCapture.entries[0].begin != tail.byteOffset ||
+            tailCapture.entries[0].end != tail.byteOffset + tail.byteLength) {
+            return CaseResult::Fail("Wide captured summary tail refreshed outside the requested slot");
         }
     }
 
@@ -451,16 +496,6 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             }
         }
 
-        auto sExpired = makeValidSummary();
-        {
-            auto doomed = std::make_shared<int>(7);
-            sExpired.backingLifetimes.push_back(doomed);
-        }
-        if (!checkFallback(ctx1, sExpired, 4u, "expired-weak",
-                           &UmaBufferRefreshStats::summaryFbBackingExpired)) {
-            return CaseResult::Fail("Expired backingLifetimes weak_ptr did not fail closed into summaryFbBackingExpired");
-        }
-
         auto sStaleMirror = makeValidSummary();
         sStaleMirror.mirrorRecordsVersion = mirrorVer.records + 1ull;
         if (!checkFallback(ctx1, sStaleMirror, 4u, "stale-mirror",
@@ -565,6 +600,53 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             if (stScanShort1.summaryFallbacks <= stScanShort0.summaryFallbacks ||
                 stScanShort1.summaryFbRangeShort <= stScanShort0.summaryFbRangeShort) {
                 return CaseResult::Fail("RefreshScannedTableUmaBuffers masked summaryFbRangeShort");
+            }
+
+            // The UINT twin changes format but keeps the exact byte window.
+            // Consume its lease summary through the normal table refresh path.
+            constexpr UINT64 kHalfFirstElement = 2056ull;
+            constexpr UINT kHalfElements = 32u;
+            auto halfDesc = srvDesc;
+            halfDesc.Format = DXGI_FORMAT_R16_FLOAT;
+            halfDesc.Buffer.FirstElement = kHalfFirstElement;
+            halfDesc.Buffer.NumElements = kHalfElements;
+            halfDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+            const SIZE_T halfHandle = visBase + 2u * kStride;
+            bridge.CreateShaderResourceView(bufA.Get(), &halfDesc, {halfHandle});
+            const uint32_t halfSlots[] = {0u};
+            ComPtr<Bridge::DynamicTableLease> halfLease;
+            if (FAILED(bridge.ResolveGpuTableForTranslated(
+                    halfHandle, 1u, dynGpu, nullptr, nullptr, nullptr, &halfLease,
+                    /*requireFullSpan=*/true, /*requireCbvSnapshot=*/false, halfSlots)) ||
+                !halfLease || !halfLease->ResourceAccessSummary()) {
+                return CaseResult::Fail("Failed to build HalfView lease summary");
+            }
+            const auto* halfSummary = halfLease->ResourceAccessSummary().get();
+            if (halfSummary->hasUnresolvedBufferSrv || halfSummary->bufferEntries.size() != 1u ||
+                halfSummary->bufferEntries.front().elementStride != 2u) {
+                return CaseResult::Fail("Published HalfView buffer remained unresolved");
+            }
+            UmaBufferRefreshContext halfCtx = ctx1;
+            halfCtx.listKey = listKey3;
+            halfCtx.listIdentity = 8103ull;
+            const auto beforeNoLease = SnapshotUmaBufferRefreshStats();
+            if (TryRefreshTableUmaBuffersFromSummary(halfCtx, &bridge, halfSummary, 1u) ||
+                SnapshotUmaBufferRefreshStats().summaryFbBackingExpired != beforeNoLease.summaryFbBackingExpired + 1u) {
+                return CaseResult::Fail("Lease-backed summary accepted without its retaining lease");
+            }
+            const auto beforeHalf = SnapshotUmaBufferRefreshStats();
+            static_cast<void>(cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
+                halfCtx, &bridge, halfHandle, 1u, nullptr, {}, halfSummary, halfLease.Get()));
+            const auto afterHalf = SnapshotUmaBufferRefreshStats();
+            SubmissionUmaPlan halfPlan{};
+            const UmaSubmittedListKey halfKeys[] = {{listKey3, 8103ull, 1ull}};
+            BuildSubmissionUmaPlan(device, halfKeys, false, halfPlan);
+            ForgetUmaListRefs(listKey3);
+            if (afterHalf.tableScans != beforeHalf.tableScans || halfPlan.entries.size() != 1u ||
+                halfPlan.entries.front().nativeBuffer != bufA.Get() ||
+                halfPlan.entries.front().begin != 2ull * kHalfFirstElement ||
+                halfPlan.entries.front().end != 2ull * (kHalfFirstElement + kHalfElements)) {
+                return CaseResult::Fail("HalfView summary did not preserve the exact deferred upload window");
             }
         }
 
@@ -816,8 +898,12 @@ inline pc_compat::test_runner::CaseResult RunP02UmaSummaryRefreshOracle(ID3D12De
             return CaseResult::Fail("Subtest 7 replacement registration failed");
         }
         const auto beforeRebuild = SnapshotUmaBufferRefreshStats();
-        if (!TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumP, 4u) ||
-            SnapshotUmaBufferRefreshStats().summaryPlanMisses != beforeRebuild.summaryPlanMisses + 1ull) {
+        if (!TryRefreshTableUmaBuffersFromSummary(ctx7, &bridge, &sumP, 4u)) {
+            return CaseResult::Fail("Subtest 7 summary plan rebuild failed");
+        }
+        const auto afterRebuild = SnapshotUmaBufferRefreshStats();
+        if (afterRebuild.summaryPlanMisses != beforeRebuild.summaryPlanMisses + 1ull ||
+            afterRebuild.summaryPlanEpochMisses != beforeRebuild.summaryPlanEpochMisses + 1ull) {
             return CaseResult::Fail("Subtest 7 summary plan reused an obsolete registry epoch");
         }
         SubmissionUmaPlan plan{};

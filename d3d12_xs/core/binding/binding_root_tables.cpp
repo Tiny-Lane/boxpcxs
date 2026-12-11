@@ -111,7 +111,7 @@ bool RefreshBufferShadowSource(
         return false;
     }
     // The refresher subtracts GPU-owned bytes before recording an upload.
-    const auto res = RefreshUmaBufferRange(context, source, metadata.baseAddress, metadata.backingBytes,
+    const auto res = RefreshUnwrappedUmaBufferRange(context, source, metadata.baseAddress, metadata.backingBytes,
         titleOffset, (std::min)(copyBytes, metadata.backingBytes - titleOffset), metadata.token,
         metadata.nativeBaseOffset, metadata.isProjectedBuffer);
     return res.DidSync();
@@ -615,7 +615,7 @@ bool ResolveComputeRootGpuVa(
             FillComputeRootRefreshContext(ctx, refreshCtx);
             constexpr UINT64 kMaxCbvBytes = UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT} * 4ull * sizeof(UINT32);
             const UINT64 refreshBytes = isCbv ? (std::min)(remainingBytes, kMaxCbvBytes) : remainingBytes;
-            (void)RefreshUmaBufferRange(
+            (void)RefreshUnwrappedUmaBufferRange(
                 refreshCtx, out.resource.Get(), binding.baseAddress, binding.backingBytes,
                 binding.offset, refreshBytes, binding.token, binding.nativeBaseOffset, binding.isProjectedBuffer);
             if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {

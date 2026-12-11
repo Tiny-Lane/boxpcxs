@@ -763,34 +763,25 @@ bool TryRecordTranslatedComputeOptimized(
     };
     auto maybeRefreshTableUma = [&](UINT64 titleHandle, UINT resolvedCount,
                                     const DescriptorTableScan* scan,
-                                    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {},
-                                    bool mayAccessBufSrv = true,
-                                    bool mayAccessTexSrv = true,
-                                    const pc_compat::d3d12_internal::TableResourceAccessSummary* accessSummary = nullptr,
-                                    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* accessLease = nullptr) noexcept {
-        if (!tableRefreshCtx.resourceRegistry || !descriptors) {
+                                    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned,
+                                    bool mayAccessBufSrv, bool mayAccessTexSrv,
+                                    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* accessLease) noexcept {
+        if ((!mayAccessBufSrv && !mayAccessTexSrv) || !tableRefreshCtx.resourceRegistry || !descriptors) {
             return;
         }
+        const auto* accessSummary = accessLease ? accessLease->ResourceAccessSummary().get() : nullptr;
         bool summaryNoTex = false;
         pc_compat::ScarlettDescriptorBridge::MirrorMetadataVersion mirrorProof{};
-        bool haveMirrorProof = false;
         if (accessSummary &&
             accessSummary->summaryId != 0ull &&
             !accessSummary->hasDynamicOrUnresolvedSlot &&
             accessSummary->coveredSlotCount >= resolvedCount &&
             !accessSummary->hasTextureSrvOrUav) {
-            const UINT64 curRegTexEpoch = tableRefreshCtx.resourceRegistry->TextureMutationEpoch();
-            const auto proofBefore = descriptors->ReadMirrorMetadataVersion();
-            if (descriptors->IsAccessSummaryTextureSourceCurrent(
-                    accessLease, *accessSummary, curRegTexEpoch, /*hasRegistry=*/true)) {
-                const auto proofAfter = descriptors->ReadMirrorMetadataVersion();
-                summaryNoTex = true;
-                if (proofAfter == proofBefore &&
-                    descriptors->IsAccessSummaryMirrorCurrent(accessLease, *accessSummary)) {
-                    mirrorProof = proofAfter;
-                    haveMirrorProof = true;
-                }
-            }
+            // The leased descriptors prove the absence of textures. Bracket certification
+            // so buffer refresh can reuse the same mirror version before materialization.
+            mirrorProof = descriptors->ReadMirrorMetadataVersion();
+            summaryNoTex = descriptors->IsAccessSummaryMirrorCurrent(accessLease, *accessSummary) &&
+                descriptors->ReadMirrorMetadataVersion() == mirrorProof;
         }
         const bool runTexSync = mayAccessTexSrv && !summaryNoTex &&
             (!scan || !scan->valid || scan->scannedCount < resolvedCount ||
@@ -836,7 +827,7 @@ bool TryRecordTranslatedComputeOptimized(
         }
         (void)RefreshScannedTableUmaBuffers(
             tableRefreshCtx, descriptors, titleHandle, refreshCount, scan, preScanned, accessSummary, accessLease,
-            (summaryNoTex && haveMirrorProof && !runTexSync) ? &mirrorProof : nullptr);
+            summaryNoTex ? &mirrorProof : nullptr);
         if (profTblUma) {
             LARGE_INTEGER t2{};
             QueryPerformanceCounter(&t2);
@@ -1662,13 +1653,9 @@ bool TryRecordTranslatedComputeOptimized(
                 if (isDirectVis && (prepareUavAccess || prepareTextureReads)) {
                     addDirectUavShadowTable(titleHandle, resolvedCount);
                 }
-                const pc_compat::d3d12_internal::TableResourceAccessSummary* tableAccessSummary =
-                    (storedLeasePtr && storedLeasePtr->ResourceAccessSummary())
-                        ? storedLeasePtr->ResourceAccessSummary().get()
-                        : nullptr;
                 maybeRefreshTableUma(
                     titleHandle, resolvedCount, scan.valid ? &scan : nullptr, preScannedTokens,
-                    prepareBufferReads, prepareTextureReads, tableAccessSummary, storedLeasePtr);
+                    prepareBufferReads, prepareTextureReads, storedLeasePtr);
             }
             if (reused != nullptr) {
                 reused->preparedAccess |= pendingAccess;

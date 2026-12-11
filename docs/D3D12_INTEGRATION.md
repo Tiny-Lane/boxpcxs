@@ -495,6 +495,14 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   a shared, range-checked CPU mirror token reader; explicit half-view overrides
   outside the logical heap are rejected. UAV shadow removal updates the shadow
   count and preserves metadata for any remaining lazy view through one helper.
+  UMA Buffer SRV refresh consumes the published byte windows kept alive by the
+  matching descriptor lease. When the same registry and quiescent mapping epoch
+  still hold, the sorted windows can be coalesced in one pass. A changed epoch
+  requires range resolution again, including views that were unregistered at
+  publication. The current CPU writes and GPU ownership are checked for every
+  resulting range. Unproved descriptors go through exact mirror inspection.
+  `sumPlan.capture` counts uses of the published ranges, and `sumPlan.epochMiss`
+  counts the epoch-invalidated subset of `sumPlan.miss`.
   Dynamic tables and exact CBV snapshots share one length-indexed best-fit
   allocator in `descriptors/descriptor_slot_pool.inl`. Boundary tags coalesce
   adjacent free runs; the two-level size index selects the smallest fitting

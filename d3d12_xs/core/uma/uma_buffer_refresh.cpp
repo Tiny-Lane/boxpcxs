@@ -9,6 +9,11 @@
 #include "../../scarlett_compute_binding.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
+#if defined(_DEBUG)
+#include "../../scarlett_resource_proxy.h"
+#include <cassert>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -4666,7 +4671,7 @@ HRESULT RecordExplicitCpuBufferUpload(
     return hr;
 }
 
-UmaBufferRefreshResult RefreshUmaBufferRange(
+static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
     const UmaBufferRefreshContext& ctx,
     ID3D12Resource* nativeBuffer,
     UINT64 titleBaseAddr,
@@ -4675,7 +4680,8 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
     UINT64 rangeBytes,
     UINT64 bindingToken,
     UINT64 nativeBaseOffset,
-    bool isProjectedBuffer) noexcept
+    bool isProjectedBuffer,
+    bool resourceIsNative) noexcept
 {
     UmaBufferRefreshResult result{};
     if (!UmaBufferRefreshEnabled()) {
@@ -4818,7 +4824,7 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
 
     ComPtr<ID3D12Resource> unwrappedNative;
     bool wasWrapped = false;
-    if (nativeBuffer) {
+    if (nativeBuffer && !resourceIsNative) {
         if (!pc_compat::UnwrapScarlettNativeResource(nativeBuffer, unwrappedNative, &wasWrapped)) {
             if (hadStaleListBindEpoch) {
                 g_stats.attrListBindInvalidLocal.fetch_add(1ull, std::memory_order_relaxed);
@@ -4990,6 +4996,41 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
     return SyncBufferRangeNow(
         ctx, rec, binding, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, rangeBytes,
         /*preDrainedRadixEpoch=*/0ull);
+}
+
+UmaBufferRefreshResult RefreshUmaBufferRange(
+    const UmaBufferRefreshContext& ctx,
+    ID3D12Resource* resource,
+    UINT64 titleBaseAddr,
+    UINT64 backingBytes,
+    UINT64 offsetBytes,
+    UINT64 rangeBytes,
+    UINT64 bindingToken,
+    UINT64 nativeBaseOffset,
+    bool isProjectedBuffer) noexcept
+{
+    return RefreshUmaBufferRangeImpl(
+        ctx, resource, titleBaseAddr, backingBytes, offsetBytes, rangeBytes,
+        bindingToken, nativeBaseOffset, isProjectedBuffer, /*resourceIsNative=*/false);
+}
+
+UmaBufferRefreshResult RefreshUnwrappedUmaBufferRange(
+    const UmaBufferRefreshContext& ctx,
+    ID3D12Resource* nativeBuffer,
+    UINT64 titleBaseAddr,
+    UINT64 backingBytes,
+    UINT64 offsetBytes,
+    UINT64 rangeBytes,
+    UINT64 bindingToken,
+    UINT64 nativeBaseOffset,
+    bool isProjectedBuffer) noexcept
+{
+#if defined(_DEBUG)
+    assert(pc_compat::ScarlettResource::TryFromResource(nativeBuffer) == nullptr);
+#endif
+    return RefreshUmaBufferRangeImpl(
+        ctx, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, rangeBytes,
+        bindingToken, nativeBaseOffset, isProjectedBuffer, /*resourceIsNative=*/true);
 }
 
 namespace {

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -122,8 +123,10 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> summaryFbForgetOrReset{0ull};
     std::atomic<UINT64> summarySpanRefreshFailed{0ull};
     std::atomic<UINT64> summaryPlanHits{0ull};
-    std::atomic<UINT64> summaryPlanMisses{0ull};
+    std::atomic<UINT64> summaryPlanColdMisses{0ull};
+    std::atomic<UINT64> summaryPlanEpochMisses{0ull};
     std::atomic<UINT64> summaryPlanAdmissions{0ull};
+    std::atomic<UINT64> summaryPlanCaptureUses{0ull};
     std::atomic<UINT64> attrDedupInvalidExternalWrite{0ull};
     std::atomic<UINT64> attrListBindInvalidLocal{0ull};
     std::atomic<UINT64> attrListBindInvalidUnrelated{0ull};
@@ -763,7 +766,7 @@ struct ThreadLocalScratch {
         uint64_t summaryId = 0ull;
         UINT coveredLimit = 0u;
         UINT64 resetEpoch = 0ull;
-        UINT64 registryInstanceGen = 0ull;
+        UINT64 registryId = 0ull;
         UINT64 registryEpoch = 0ull;
         std::vector<CoalescedBufferSpan> spans;
         bool valid = false;
@@ -832,7 +835,7 @@ struct ThreadLocalScratch {
         struct SummaryDedupEntry {
             uint64_t summaryId = 0ull;
             UINT64 listGen = 0ull;
-            UINT64 registryInstanceGen = 0ull;
+            UINT64 registryId = 0ull;
             UINT64 registryEpoch = 0ull;
             UINT coveredLimit = 0u;
             uint32_t gen = 0u;
@@ -879,9 +882,10 @@ struct ThreadLocalScratch {
             UINT64 curResetEp, UINT64 curForgetEp) noexcept
         {
             for (auto& s : lists) {
-                if (s.listKey == key && s.listIdentity == id &&
-                    s.bucketGen == gen && s.device == dev) {
-                    if (s.resetEpoch != curResetEp || s.forgetEpoch != curForgetEp) {
+                if (s.listKey == key && s.listIdentity == id && s.device == dev) {
+                    // Reset changes the recording generation of the same
+                    // list. Recycle its own slot and leave peer lists warm.
+                    if (s.bucketGen != gen || s.resetEpoch != curResetEp || s.forgetEpoch != curForgetEp) {
                         s.ResetForList(dev, key, id, gen, curResetEp, curForgetEp);
                     }
                     return s;
@@ -906,6 +910,7 @@ struct ThreadLocalScratch {
     std::array<SummaryPlanCacheEntry, kSummaryPlanCacheEntries> summaryPlanCache{};
     std::array<UINT64, kSummaryPlanCacheSets> summaryPlanSeen{};
     std::array<TokenInspectCacheEntry, kTokenInspectCacheEntries> tokenInspectCache{};
+    std::bitset<kTokenInspectCacheSets> tokenInspectMru{};
     TlsRegistryInstanceTracker registryTracker{};
     CmdListBindingCache listBindingCache{};
     std::vector<CoalescedBufferSpan> tableSpans;

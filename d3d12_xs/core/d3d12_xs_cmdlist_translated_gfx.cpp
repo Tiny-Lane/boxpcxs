@@ -706,7 +706,7 @@ try
                 constexpr UINT64 kMaxCbvBytes =
                     UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT} * 4ull * sizeof(UINT32);
                 const UINT64 refreshBytes = (std::min)(out.remainingBytes, kMaxCbvBytes);
-                (void)RefreshUmaBufferRange(
+                (void)RefreshUnwrappedUmaBufferRange(
                     MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
                     out.resource.Get(), meta.baseAddress, meta.backingBytes, meta.offset, refreshBytes,
                     meta.token, meta.nativeBaseOffset, meta.isProjectedBuffer);
@@ -714,7 +714,7 @@ try
             }
             if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
                 ComPtr<ID3D12Device> devHold;
-                (void)RefreshUmaBufferRange(
+                (void)RefreshUnwrappedUmaBufferRange(
                     MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
                     out.resource.Get(), meta.baseAddress, meta.backingBytes, meta.offset, out.remainingBytes,
                     meta.token, meta.nativeBaseOffset, meta.isProjectedBuffer);
@@ -722,7 +722,7 @@ try
             }
             if (type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
                 ComPtr<ID3D12Device> devHold;
-                (void)RefreshUmaBufferRange(
+                (void)RefreshUnwrappedUmaBufferRange(
                     MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
                     out.resource.Get(), meta.baseAddress, meta.backingBytes, meta.offset, out.remainingBytes,
                     meta.token, meta.nativeBaseOffset, meta.isProjectedBuffer);
@@ -2914,7 +2914,7 @@ try
                 if (clampedIbBytes >= indexBytes && baseGpu && nativeOffset <= UINT64_MAX - baseGpu &&
                     (baseGpu + nativeOffset) % indexBytes == 0u && RetainResource(list, entry.native.Get())) {
                     ComPtr<ID3D12Device> devHold;
-                    if (const auto refreshRes = RefreshUmaBufferRange(
+                    if (const auto refreshRes = RefreshUnwrappedUmaBufferRange(
                         MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
                         entry.native.Get(), entry.baseAddress, entry.backingBytes, entry.offset, clampedIbBytes,
                         entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer); refreshRes.recordedGpuCopy) {
@@ -3041,7 +3041,7 @@ try
                     if (clampedVbBytes > 0u && baseGpu && nativeOffset <= UINT64_MAX - baseGpu &&
                         RetainResource(list, entry.native.Get())) {
                         ComPtr<ID3D12Device> devHold;
-                        if (const auto refreshRes = RefreshUmaBufferRange(
+                        if (const auto refreshRes = RefreshUnwrappedUmaBufferRange(
                             MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
                             entry.native.Get(), entry.baseAddress, entry.backingBytes, entry.offset, clampedVbBytes,
                             entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer); refreshRes.recordedGpuCopy) {

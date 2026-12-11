@@ -4434,7 +4434,7 @@ private:
         const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc,
         const UavShadowEntry& shadowEntry,
         const BufferViewProjection& projection,
-        bool isHalfSlot) noexcept;
+        bool hasUnresolvedSource = false) noexcept;
 
     static SlotBufferAccessInfo BuildSlotBufferAccessFromUav(
         ID3D12Resource* retainedRes,

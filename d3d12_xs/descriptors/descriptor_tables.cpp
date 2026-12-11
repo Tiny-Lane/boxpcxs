@@ -378,7 +378,7 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromSrv(
     const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc,
     const UavShadowEntry& shadowEntry,
     const BufferViewProjection& projection,
-    bool isHalfSlot) noexcept
+    bool hasUnresolvedSource) noexcept
 {
     SlotBufferAccessInfo info{};
     if (srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
@@ -468,8 +468,8 @@ ScarlettDescriptorBridge::BuildSlotBufferAccessFromSrv(
         // Verified NULL buffer SRV (matches InspectCpuMirrorBufferSrvEx -> NotBuffer).
         return info;
     }
-    if (isHalfSlot) {
-        info.unresolved = 2u; // The real buffer view needs exact HalfView range inspection.
+    if (hasUnresolvedSource) {
+        info.unresolved = 2u; // A native shadow requires its original source window.
         return info;
     }
     info.nativeBuffer = effectiveRes;
@@ -797,7 +797,12 @@ void ScarlettDescriptorBridge::AppendSlotAccessToSummary(
         }
     }
 
-    if (isReadSrv) ++summary.bufferReadCount;
+    if (isReadSrv) {
+        ++summary.bufferReadCount;
+        constexpr uint16_t kCaptureProof = d3d12_internal::ResourceAccessFlagBits(F::ResolvedBacking) |
+            d3d12_internal::ResourceAccessFlagBits(F::UnregisteredAtCapture);
+        summary.hasCompleteBufferBackingProof &= (entry.flags & kCaptureProof) != 0u;
+    }
     summary.bufferEntries.push_back(entry);
 }
 
@@ -1762,7 +1767,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     const auto applyNativeHalfView = [&](const NativeView& view, UINT dynSlot,
                                          D3D12_CPU_DESCRIPTOR_HANDLE dstSlot, DynamicTableLease& targetLease,
                                          UINT relSlotPlusOne, UINT& ioStride, auto&& onBeforeWrite,
-                                         D3D12_UNORDERED_ACCESS_VIEW_DESC* outUavDesc = nullptr) -> bool {
+                                         D3D12_UNORDERED_ACCESS_VIEW_DESC* outUavDesc = nullptr,
+                                         D3D12_SHADER_RESOURCE_VIEW_DESC* outSrvDesc = nullptr) -> bool {
         if (!view.resource) return false;
         HalfViewReinterpretInfo halfInfo{};
         ComPtr<ID3D12Resource> rawShadowRes;
@@ -1772,6 +1778,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             if (!TryReinterpretBufferSrvForHalfView(twinSrv, &halfInfo)) return false;
             onBeforeWrite();
             device_->CreateShaderResourceView(view.resource.Get(), &twinSrv, dstSlot);
+            if (outSrvDesc) *outSrvDesc = twinSrv;
             if (matchedHeap->HasRawTwinSlot(dynSlot)) {
                 WriteRawTwinSrvToHandles(*matchedHeap, view.resource.Get(), &twinSrv, {},
                     matchedHeap->RawTwinVisibleCpuAt(dynSlot), &rawShadowRes, &rawShadowEntry);
@@ -1867,10 +1874,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             accessSummary->recordEvictEpoch = curMirrorEpochs.recordEvict;
             accessSummary->deferredTexEvictEpoch = curMirrorEpochs.deferredTexEvict;
             accessSummary->vaTopologyEpoch = curMirrorEpochs.vaTopology;
+            accessSummary->registryBufferIdentity = summaryReg ? summaryReg->RegistryId() : 0ull;
             accessSummary->registryBufferMutationEpoch = snapRegBufEpoch;
             accessSummary->registryTextureMutationEpoch = snapRegTexEpoch;
             accessSummary->coveredSlotCount = leaseCount;
+            accessSummary->requiresRetainingLease = true;
             accessSummary->hasCompleteBufferSrvGuards = true;
+            accessSummary->hasCompleteBufferBackingProof = snapRegQuiescent;
             accessSummary->hasCompletePendingVaGuards = true;
             accessSummary->hasCompleteTextureAccess = true;
             if (!snapRegQuiescent && summaryReg != nullptr) {
@@ -1879,28 +1889,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         } catch (...) {
             accessSummary.reset();
         }
-        const auto addSummaryLifetime = [&](const std::weak_ptr<const void>& wk, bool isBufSrv = false) noexcept {
-            if (!accessSummary) return;
-            if (wk.expired()) {
-                accessSummary->hasDynamicOrUnresolvedSlot = true;
-                if (isBufSrv) accessSummary->hasUnresolvedBufferSrv = true;
-                return;
-            }
-            for (const auto& existingWk : accessSummary->backingLifetimes) {
-                if (!existingWk.owner_before(wk) && !wk.owner_before(existingWk)) return;
-            }
-            if (accessSummary->backingLifetimes.size() >= 64u) {
-                accessSummary->hasDynamicOrUnresolvedSlot = true;
-                if (isBufSrv) accessSummary->hasUnresolvedBufferSrv = true;
-                return;
-            }
-            try {
-                accessSummary->backingLifetimes.push_back(wk);
-            } catch (...) {
-                accessSummary->hasDynamicOrUnresolvedSlot = true;
-                if (isBufSrv) accessSummary->hasUnresolvedBufferSrv = true;
-            }
-        };
         const auto addBufferSrvRecordGuard = [&](uint32_t recId, uint32_t kindAndGen) noexcept {
             if (!accessSummary) return;
             if (recId == 0u || kindAndGen == 0u) {
@@ -2222,7 +2210,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             ? BuildSlotBufferAccessFromUav(
                                                   nv.resource.Get(), nv.counter.Get(), nv.uav, emptySh, nv.projection)
                                             : BuildSlotBufferAccessFromSrv(
-                                                  nv.resource.Get(), nv.srv, emptySh, nv.projection, isHalfSlot);
+                                                  nv.resource.Get(), nv.srv, emptySh, nv.projection);
                                         const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                             sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                         AppendSlotAccessToSummary(
@@ -2238,7 +2226,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                 accessSummary->hasCompleteBufferSrvGuards = false;
                                             }
                                         }
-                                        addSummaryLifetime(found->second, isBufSrv);
                                     }
                                 } else {
                                     if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
@@ -2732,9 +2719,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             retainedRes.Get(), retainedCounter.Get(), publishedUavDesc,
                                             shadowEntry, publishedProjection);
                                     } else {
+                                        // Materialization reports the descriptor actually written,
+                                        // including any HalfView reinterpretation and source shadow.
                                         slotBufAccess = BuildSlotBufferAccessFromSrv(
                                             retainedRes.Get(), publishedSrvDesc, shadowEntry,
-                                            publishedProjection, isHalfSlot);
+                                            publishedProjection);
                                         if (effKind == kCpuMirrorKindDeferredUmaTex && ovMatMeta.suppressOverflowCache) {
                                             slotBufAccess.unresolved = 1u;
                                         }
@@ -3091,9 +3080,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         if (slotNativeView) {
                             if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*slotNativeView, vaReg);
                             auto publishedUavDesc = slotNativeView->uav;
+                            auto publishedSrvDesc = slotNativeView->srv;
                             if (isHalfSlot) {
                                 (void)applyNativeHalfView(*slotNativeView, dynBase + relIdx, dstVis, *lease.Get(),
-                                    relIdx + 1u, stride, []() noexcept {}, &publishedUavDesc);
+                                    relIdx + 1u, stride, []() noexcept {}, &publishedUavDesc, &publishedSrvDesc);
                             }
                             if (slotNativeView->unordered) {
                                 lease->NotePublishedUav(relIdx, slotNativeView->resource.Get(),
@@ -3106,8 +3096,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                           slotNativeView->resource.Get(), slotNativeView->counter.Get(),
                                           publishedUavDesc, emptySh, slotNativeView->projection)
                                     : BuildSlotBufferAccessFromSrv(
-                                          slotNativeView->resource.Get(), slotNativeView->srv, emptySh,
-                                          slotNativeView->projection, isHalfSlot);
+                                          slotNativeView->resource.Get(), publishedSrvDesc, emptySh,
+                                          slotNativeView->projection,
+                                          isHalfSlot && slotNativeView->viewAddressSource != nullptr);
                                 const bool isBufSrv = d3d12_internal::HasResourceAccessFlag(
                                     sInfo.flags, d3d12_internal::ResourceAccessFlags::ReadSrv);
                                 AppendSlotAccessToSummary(
@@ -3116,7 +3107,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 if (isBufSrv) {
                                     accessSummary->hasCompleteBufferSrvGuards = false;
                                 }
-                                addSummaryLifetime(slotNativeView, isBufSrv);
                             }
                         } else if (copiedDescriptor) {
                             lease->NoteUnresolvedUavSlot(

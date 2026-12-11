@@ -3545,22 +3545,41 @@ try
     }
     // Exact identity is required: a hash collision must not hide a distinct buffer interval.
     constexpr size_t kDedupSize = 16384u;
+    struct DedupSlot {
+        uint16_t index = 0u;
+        uint16_t generation = 0u;
+    };
     struct DedupCache {
-        std::array<size_t, kDedupSize> indices{};
-        std::array<uint32_t, kDedupSize> generations{};
-        uint32_t generation = 0u;
+        std::array<DedupSlot, kDedupSize> slots{};
+        uint16_t generation = 0u;
     };
     static thread_local std::unique_ptr<DedupCache> dedupPtr;
     if (!dedupPtr) dedupPtr.reset(new (std::nothrow) DedupCache{});
     DedupCache* const dedup = dedupPtr.get();
     if (dedup && ++dedup->generation == 0u) {
-        dedup->generations.fill(0u);
+        dedup->slots.fill({});
         ++dedup->generation;
     }
+    auto& gpuWrites = GpuWrittenResourceTracker::Instance();
+    const auto appendCandidate = [&](UINT slot, const ComPtr<ID3D12Resource>& resource,
+                                     const D3D12_SHADER_RESOURCE_VIEW_DESC& srv,
+                                     BufferProjectionRange projection) {
+        if (gpuWrites.IsWholeResourceWritten(resource.Get())) return false;
+        try {
+            outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv, projection});
+        } catch (...) {
+            // Collection can already have drained the dirty queue. Retry from
+            // the live mirror and invalidate earlier clean observations.
+            matchedHeap->dirtyDirectBufferOverflow_.store(true, std::memory_order_release);
+            epochs->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
+            throw;
+        }
+        return true;
+    };
     const auto appendUnique = [&](UINT slot, const ComPtr<ID3D12Resource>& resource,
                                   const D3D12_SHADER_RESOURCE_VIEW_DESC& srv, BufferProjectionRange projection) {
         if (!dedup) {
-            outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv, projection});
+            (void)appendCandidate(slot, resource, srv, projection);
             return;
         }
         uint64_t h = reinterpret_cast<uintptr_t>(resource.Get());
@@ -3572,14 +3591,17 @@ try
         h ^= h >> 27u;
         const size_t home = static_cast<size_t>(h) & (kDedupSize - 1u);
         for (size_t probe = 0u; probe < 4u; ++probe) {
-            const size_t bucket = (home + probe) & (kDedupSize - 1u);
-            if (dedup->generations[bucket] != dedup->generation) {
-                dedup->indices[bucket] = outEntries.size();
-                outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv, projection});
-                dedup->generations[bucket] = dedup->generation;
+            auto& bucket = dedup->slots[(home + probe) & (kDedupSize - 1u)];
+            if (bucket.generation != dedup->generation) {
+                const size_t index = outEntries.size();
+                // Oversized results still append every candidate. Only the
+                // dedup index has a narrower representation.
+                if (appendCandidate(slot, resource, srv, projection) && index <= UINT16_MAX) {
+                    bucket = {static_cast<uint16_t>(index), dedup->generation};
+                }
                 return;
             }
-            const auto& prev = outEntries[dedup->indices[bucket]];
+            const auto& prev = outEntries[bucket.index];
             if (prev.resource.Get() == resource.Get() && prev.srv.Format == srv.Format &&
                 prev.projection == projection &&
                 prev.srv.Buffer.FirstElement == srv.Buffer.FirstElement &&
@@ -3589,11 +3611,11 @@ try
                 return;
             }
         }
-        outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv, projection});
+        (void)appendCandidate(slot, resource, srv, projection);
     };
     const auto appendView = [&](UINT slot, const NativeView& view) {
-        if (!view.isBindlessUmaCandidate || !IsDirectBufferSrvView(view) ||
-            GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(view.resource.Get())) return;
+        // The immutable candidate already proved the resource and SRV shape.
+        if (!view.isBindlessUmaCandidate) return;
         BufferProjectionRange projection{};
         if (view.projection.token) {
             // The shadow pass supplies the original backing and its exact byte
@@ -3604,8 +3626,7 @@ try
         appendUnique(slot, view.resource, view.srv, projection);
     };
     const auto appendShadow = [&](UINT slot, const UavShadowEntry& shadow) {
-        if (!shadow.readOnly || !shadow.sourceNativeResource || !shadow.copyByteSize ||
-            GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(shadow.sourceNativeResource.Get())) return;
+        if (!shadow.readOnly || !shadow.sourceNativeResource || !shadow.copyByteSize) return;
         const auto projection = shadow.projection.token
             ? BufferProjectionRange{shadow.projection.titleVa, shadow.projection.token, shadow.copyByteSize}
             : BufferProjectionRange{};
@@ -3677,11 +3698,12 @@ try
     if (dirtySlots.empty()) return 0u;
     cpuMirrorStats_.bindlessIncDrains.fetch_add(1ull, std::memory_order_relaxed);
     const bool hasAnyShadow = matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u;
-    bool anyDirtyMetaShadow = false;
+    size_t dirtyShadowCount = 0u;
     for (UINT slot : dirtySlots) {
-        if (slot >= directSlots) continue;
+        // The dirty queue admits only direct visible slots. Keep the shadow
+        // subset in its consumed prefix instead of walking the queue twice.
         if (hasAnyShadow && matchedHeap->HasMetaBit(slot)) {
-            anyDirtyMetaShadow = true;
+            dirtySlots[dirtyShadowCount++] = slot;
         }
         const UINT stripeIndex = slot & (kNativeViewStripeCount - 1u);
         const uint64_t stripeBit = uint64_t{1} << (stripeIndex % 64u);
@@ -3695,16 +3717,17 @@ try
             appendView(slot, *it->second);
         }
     }
-    if (anyDirtyMetaShadow) {
+    if (dirtyShadowCount != 0u) {
         std::shared_lock heapLock(matchedHeap->heapMutex_);
+        const bool hasRawTwins = !matchedHeap->rawTwinShadowSlots_.empty();
         const auto collectShadowSlot = [&](const std::unordered_map<UINT, UavShadowEntry>& shadowMap, UINT slot) {
             const auto found = shadowMap.find(slot);
             if (found != shadowMap.end()) appendShadow(slot, found->second);
         };
-        for (UINT slot : dirtySlots) {
-            if (slot >= directSlots || !matchedHeap->HasMetaBit(slot)) continue;
+        for (size_t i = 0u; i < dirtyShadowCount; ++i) {
+            const UINT slot = dirtySlots[i];
             collectShadowSlot(matchedHeap->uavShadowSlots_, slot);
-            if (!matchedHeap->rawTwinShadowSlots_.empty()) {
+            if (hasRawTwins) {
                 collectShadowSlot(matchedHeap->rawTwinShadowSlots_, slot);
             }
         }
