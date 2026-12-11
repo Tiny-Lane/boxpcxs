@@ -1297,7 +1297,7 @@ UINT RefreshBindlessHeapUmaBuffers(
             visibleHeap, pc_compat::descriptor_bridge_detail::HeapGeneration(),
             descriptors->BindlessDirectBufferEpoch(visibleHeap),
             ctx.resourceRegistry->RegistryId(), ctx.resourceRegistry->BufferMutationEpoch(),
-            pc_compat::GpuWrittenResourceTracker::Instance().CpuReclaimEpoch()};
+            g_resetEpoch.load(std::memory_order_acquire), g_bindlessRefLossEpoch.load(std::memory_order_acquire)};
     };
     ThreadLocalScratch::CmdListBindingCache::ListSlot* listSlot = nullptr;
     ThreadLocalScratch::CmdListBindingCache::BindlessAccessStamp observed{};
@@ -1305,7 +1305,7 @@ UINT RefreshBindlessHeapUmaBuffers(
     UINT64 forgetEpoch = 0ull;
     if (registersDeferredRanges) {
         observed = snapshot();
-        resetEpoch = g_resetEpoch.load(std::memory_order_acquire);
+        resetEpoch = observed.resetEpoch;
         forgetEpoch = g_listForgetEpoch.load(std::memory_order_acquire);
         listSlot = &tls.listBindingCache.AcquireListSlot(
             localCtx.device, localCtx.listKey, localCtx.listIdentity, generation, resetEpoch, forgetEpoch);
@@ -1316,6 +1316,14 @@ UINT RefreshBindlessHeapUmaBuffers(
             return 0u;
         }
         listSlot->bindlessAccess = {};
+        if (tls.bindlessPlan && tls.bindlessPlanStamp == observed &&
+            RecordBindlessDeferredAccess(localCtx, listSlot->bucketOpaque, tls.bindlessPlan)) {
+            if (resetEpoch == g_resetEpoch.load(std::memory_order_acquire) &&
+                forgetEpoch == g_listForgetEpoch.load(std::memory_order_acquire)) {
+                listSlot->bindlessAccess = observed;
+            }
+            return 0u;
+        }
     }
     struct BindlessScratchGuard {
         ThreadLocalScratch& s;
@@ -1355,11 +1363,11 @@ UINT RefreshBindlessHeapUmaBuffers(
             ID3D12Resource* const res = entry.resource.Get();
             if (entry.projection.token) {
                 ThreadLocalScratch::CoalescedBufferSpan projected{};
+                // A missing or out-of-range token is an exact negative under
+                // the same heap and registry generations, checked before sharing.
                 if (ResolveProjectedSrvSpan(*ctx.resourceRegistry, res, entry.projection, projected)) {
                     tls.tableSpans.push_back(projected);
                     needsSpanSort = true;
-                } else {
-                    allRecorded = false;
                 }
                 continue;
             }
@@ -1447,6 +1455,34 @@ UINT RefreshBindlessHeapUmaBuffers(
     }
 
     const size_t mergedSpanCount = CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
+    if (listSlot && allRecorded && observed.heapEpoch != 0ull && (observed.registryEpoch & 1ull) == 0ull) {
+        try {
+            auto plan = std::make_shared<BindlessDeferredAccessPlan>();
+            plan->refs.reserve(mergedSpanCount);
+            for (size_t i = 0; i < mergedSpanCount; ++i) {
+                DeferredBufferRef ref{};
+                const auto result = CaptureBindlessDeferredBufferRef(localCtx, tls.tableSpans[i], ref);
+                if (result.status != UmaBufferRefreshStatus::UpToDate) {
+                    allRecorded = false;
+                    break;
+                }
+                if (ref.nativeBuffer) plan->refs.push_back(std::move(ref));
+            }
+            if (allRecorded && observed == snapshot() &&
+                RecordBindlessDeferredAccess(localCtx, listSlot->bucketOpaque, plan)) {
+                // Publication of this structural plan only certifies that each
+                // referring list will have its own upload preparation at submission.
+                tls.bindlessPlanStamp = observed;
+                tls.bindlessPlan = std::move(plan);
+                if (forgetEpoch == g_listForgetEpoch.load(std::memory_order_acquire)) {
+                    listSlot->bindlessAccess = observed;
+                }
+                return 0u;
+            }
+        } catch (const std::bad_alloc&) {
+            // Reuse the ordinary per-range recording path if sharing fails.
+        }
+    }
     UINT syncedCount = 0u;
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const auto& merged = tls.tableSpans[idx];

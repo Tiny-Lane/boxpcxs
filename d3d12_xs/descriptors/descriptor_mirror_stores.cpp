@@ -3521,13 +3521,10 @@ try
         dedup->slots.fill({});
         ++dedup->generation;
     }
-    auto& gpuWrites = GpuWrittenResourceTracker::Instance();
     const auto appendCandidate = [&](UINT slot, const ComPtr<ID3D12Resource>& resource,
                                      const D3D12_SHADER_RESOURCE_VIEW_DESC& srv,
                                      BufferProjectionRange projection) {
-        if (gpuWrites.IsWholeResourceWritten(resource.Get())) return false;
         outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv, projection});
-        return true;
     };
     const auto appendUnique = [&](UINT slot, const ComPtr<ID3D12Resource>& resource,
                                   const D3D12_SHADER_RESOURCE_VIEW_DESC& srv, BufferProjectionRange projection) {
@@ -3549,7 +3546,8 @@ try
                 const size_t index = outEntries.size();
                 // Oversized results still append every candidate. Only the
                 // dedup index has a narrower representation.
-                if (appendCandidate(slot, resource, srv, projection) && index <= UINT16_MAX) {
+                appendCandidate(slot, resource, srv, projection);
+                if (index <= UINT16_MAX) {
                     bucket = {static_cast<uint16_t>(index), dedup->generation};
                 }
                 return;

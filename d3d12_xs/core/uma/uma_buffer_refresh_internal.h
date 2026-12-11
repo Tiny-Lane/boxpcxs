@@ -712,6 +712,12 @@ struct DeferredBufferRef {
     UmaBufferBinding binding;
 };
 
+// Registrations share this immutable range list. It owns no native resource
+// and carries the same weak records and exact bindings as ordinary references.
+struct BindlessDeferredAccessPlan {
+    std::vector<DeferredBufferRef> refs;
+};
+
 struct ThreadStagingBlock {
     std::mutex stateMutex;
     ID3D12Device* device = nullptr;
@@ -846,7 +852,8 @@ struct ThreadLocalScratch {
             UINT64 heapEpoch = 0ull;
             UINT64 registryId = 0ull;
             UINT64 registryEpoch = 0ull;
-            UINT64 cpuReclaimEpoch = 0ull;
+            UINT64 resetEpoch = 0ull;
+            UINT64 refLossEpoch = 0ull;
 
             bool operator==(const BindlessAccessStamp&) const noexcept = default;
         };
@@ -942,6 +949,8 @@ struct ThreadLocalScratch {
     std::vector<std::shared_ptr<const void>> tablePinnedLifetimes;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> tableHeldResources;
     std::vector<pc_compat::ScarlettDescriptorBridge::DirectBufferSrvEntry> bindlessEntries;
+    CmdListBindingCache::BindlessAccessStamp bindlessPlanStamp{};
+    std::shared_ptr<const BindlessDeferredAccessPlan> bindlessPlan;
     ID3D12Device* cachedDescIncDevice = nullptr;
     UINT cachedDescIncStride = 0u;
 
@@ -970,6 +979,7 @@ inline void AddPendingHotCall(ThreadLocalScratch& scratch) noexcept
 extern std::atomic<UINT64> g_resetEpoch;
 extern std::atomic<UINT64> g_streamingPoolRemapEpoch;
 extern std::atomic<UINT64> g_listForgetEpoch;
+extern std::atomic<UINT64> g_bindlessRefLossEpoch;
 
 void EnsureDirectStorageNotifyConnected() noexcept;
 pc_compat::ScarlettWriteWatchJournal& GetWriteWatchJournal() noexcept;
@@ -1038,6 +1048,14 @@ bool InitializeBufferRecordLocked(
     UINT64 end,
     bool requireGpuReadOnlyUpload,
     const UmaBufferBinding& binding) noexcept;
+[[nodiscard]] bool RecordBindlessDeferredAccess(
+    const UmaBufferRefreshContext& ctx,
+    std::weak_ptr<void>& bucketOpaque,
+    const std::shared_ptr<const BindlessDeferredAccessPlan>& plan) noexcept;
+[[nodiscard]] UmaBufferRefreshResult CaptureBindlessDeferredBufferRef(
+    const UmaBufferRefreshContext& ctx,
+    const ThreadLocalScratch::CoalescedBufferSpan& span,
+    DeferredBufferRef& out) noexcept;
 
 HRESULT CollectSubmissionBatchForLists(
     ID3D12Device* device,

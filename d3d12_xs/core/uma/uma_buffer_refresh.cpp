@@ -4681,7 +4681,8 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
     UINT64 bindingToken,
     UINT64 nativeBaseOffset,
     bool isProjectedBuffer,
-    bool resourceIsNative) noexcept
+    bool resourceIsNative,
+    DeferredBufferRef* capture = nullptr) noexcept
 {
     UmaBufferRefreshResult result{};
     if (!UmaBufferRefreshEnabled()) {
@@ -4692,7 +4693,7 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
 
     ID3D12Resource* const inputResource = nativeBuffer;
     const bool deferredHotPath =
-        ctx.deferSyncToSubmit && !ctx.forceRescan && ctx.listKey != nullptr && !ctx.isInPlace;
+        !capture && ctx.deferSyncToSubmit && !ctx.forceRescan && ctx.listKey != nullptr && !ctx.isInPlace;
     const UINT64 bucketGeneration =
         (ctx.listRecordingGeneration != 0ull) ? ctx.listRecordingGeneration : ctx.listGeneration;
     ThreadLocalScratch* tlsPtr = nullptr;
@@ -4936,7 +4937,7 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
     // Phase 7A Submission-Grouped Deferred Recording Path:
     // Record (nativeBuffer, offset, end) into listKey's O(1) dedup bucket and defer
     // WriteWatch draining, radix checks, and upload staging until ExecuteCommandLists.
-    if (ctx.deferSyncToSubmit && !ctx.forceRescan && ctx.listKey != nullptr) {
+    if (capture || (ctx.deferSyncToSubmit && !ctx.forceRescan && ctx.listKey != nullptr)) {
         if (!rec->initialized.load(std::memory_order_acquire)) {
             std::unique_lock<std::shared_mutex> initLock(rec->syncMutex);
             if (!rec->alive.load(std::memory_order_acquire) || !binding.IsCurrent(nativeBuffer)) {
@@ -4982,6 +4983,12 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
         const UINT64 endBytes = (rangeBytes <= clampedSpan - offsetBytes)
             ? (offsetBytes + rangeBytes)
             : clampedSpan;
+        if (capture) {
+            *capture = {rec, rec.get(), nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, endBytes,
+                        ctx.requireGpuReadOnlyUpload, std::move(binding)};
+            result.status = UmaBufferRefreshStatus::UpToDate;
+            return result;
+        }
         std::weak_ptr<void> fallbackBucket;
         if (!RecordListDeferredBufferRefWithBucket(
                 listCacheSlot ? listCacheSlot->bucketOpaque : fallbackBucket,
@@ -5009,6 +5016,17 @@ static UmaBufferRefreshResult RefreshUmaBufferRangeImpl(
     return SyncBufferRangeNow(
         ctx, rec, binding, nativeBuffer, titleBaseAddr, backingBytes, offsetBytes, rangeBytes,
         /*preDrainedRadixEpoch=*/0ull);
+}
+
+UmaBufferRefreshResult uma_refresh_detail::CaptureBindlessDeferredBufferRef(
+    const UmaBufferRefreshContext& ctx,
+    const ThreadLocalScratch::CoalescedBufferSpan& span,
+    DeferredBufferRef& out) noexcept
+{
+    out = {};
+    return RefreshUmaBufferRangeImpl(
+        ctx, span.res, span.baseAddress, span.backingBytes, span.begin, span.end - span.begin, span.bindingToken,
+        span.nativeBaseOffset, span.isProjectedBuffer, /*resourceIsNative=*/true, &out);
 }
 
 UmaBufferRefreshResult RefreshUmaBufferRange(

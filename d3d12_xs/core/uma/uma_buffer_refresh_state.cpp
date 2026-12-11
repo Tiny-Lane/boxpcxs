@@ -180,6 +180,7 @@ struct ListDeferredBucket {
     std::array<IndexSlot, kIndexSlots> index{};
     std::array<IndexSlot, kGpuWriteIndexSlots> gpuWriteIndex{};
     std::vector<uma_refresh_detail::DeferredBufferRef> refs;
+    std::vector<std::shared_ptr<const uma_refresh_detail::BindlessDeferredAccessPlan>> bindlessPlans;
     std::vector<DeferredGpuWriteRange> gpuWrites;
 
     void ClearRefsLocked(ID3D12Device* newDevice, UINT64 newIdentity, UINT64 newGen) noexcept
@@ -188,6 +189,7 @@ struct ListDeferredBucket {
         listIdentity = newIdentity;
         listGeneration = newGen;
         refs.clear();
+        bindlessPlans.clear();
         gpuWrites.clear();
         ++indexGen;
         if (indexGen == 0u) {
@@ -208,6 +210,11 @@ struct ListDeferredBucket {
         for (const auto& r : refs) {
             if (r.nativeBuffer && r.end > r.begin && !r.record.expired()) {
                 return true;
+            }
+        }
+        for (const auto& plan : bindlessPlans) {
+            for (const auto& r : plan->refs) {
+                if (!r.record.expired()) return true;
             }
         }
         for (const auto& w : gpuWrites) {
@@ -686,6 +693,7 @@ public:
         if (submittedLists.empty() || (!outRefs && !outGpuWrites)) {
             return S_OK;
         }
+        std::vector<std::shared_ptr<const uma_refresh_detail::BindlessDeferredAccessPlan>> seenBindlessPlans;
         const UINT64 seq = touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
         for (const auto& req : submittedLists) {
             if (!req.listKey) {
@@ -707,7 +715,7 @@ public:
                 (req.listGeneration == 0ull || bucket->listGeneration == req.listGeneration);
             const bool deviceOk = (!device || !bucket->device || bucket->device == device);
             if (identityOk && genOk && deviceOk) {
-                const bool readRefs = outRefs && !bucket->refs.empty();
+                const bool readRefs = outRefs && (!bucket->refs.empty() || !bucket->bindlessPlans.empty());
                 const bool readWrites = outGpuWrites && !bucket->gpuWrites.empty();
                 try {
 #if defined(BOXPCXS_TEST_FAULT_INJECTION)
@@ -720,6 +728,17 @@ public:
                         for (const auto& r : bucket->refs) {
                             if (!r.record.expired()) {
                                 outRefs->push_back(r);
+                            }
+                        }
+                        // Batch only the plans actually referenced by its lists.
+                        // Keep each snapshot alive until its identity is no longer used for deduplication.
+                        for (const auto& plan : bucket->bindlessPlans) {
+                            if (std::find(seenBindlessPlans.begin(), seenBindlessPlans.end(), plan) !=
+                                seenBindlessPlans.end()) continue;
+                            seenBindlessPlans.push_back(plan);
+                            outRefs->reserve(outRefs->size() + plan->refs.size());
+                            for (const auto& r : plan->refs) {
+                                if (!r.record.expired()) outRefs->push_back(r);
                             }
                         }
                     }
@@ -886,6 +905,7 @@ RefreshStatsAtomics g_stats{};
 std::atomic<UINT64> g_resetEpoch{1ull};
 std::atomic<UINT64> g_streamingPoolRemapEpoch{1ull};
 std::atomic<UINT64> g_listForgetEpoch{1ull};
+std::atomic<UINT64> g_bindlessRefLossEpoch{1ull};
 
 void EnsureDirectStorageNotifyConnected() noexcept
 {
@@ -2013,20 +2033,12 @@ bool InitializeBufferRecordLocked(
     return true;
 }
 
-bool RecordListDeferredBufferRefWithBucket(
+static std::shared_ptr<ListDeferredBucket> LockDeferredRecordingBucket(
     std::weak_ptr<void>& ioBucketOpaque,
     ID3D12Device* device,
     const void* listKey,
     UINT64 listIdentity,
-    UINT64 listGeneration,
-    const std::shared_ptr<BufferSyncRecord>& record,
-    ID3D12Resource* nativeBuffer,
-    UINT64 titleBaseAddr,
-    UINT64 backingBytes,
-    UINT64 begin,
-    UINT64 end,
-    bool requireGpuReadOnlyUpload,
-    const UmaBufferBinding& binding) noexcept
+    UINT64 listGeneration) noexcept
 {
     std::shared_ptr<ListDeferredBucket> bucket;
     if (auto cached = ioBucketOpaque.lock()) {
@@ -2044,7 +2056,7 @@ bool RecordListDeferredBufferRefWithBucket(
         // the range covered: dropping the deferred ref silently would lose
         // the refresh at submission time.
         g_stats.deferredRegistryRecordFailures.fetch_add(1ull, std::memory_order_relaxed);
-        return false;
+        return {};
     }
     ioBucketOpaque = bucket;
     if (bucket->listIdentity != listIdentity || bucket->listGeneration != listGeneration ||
@@ -2053,12 +2065,55 @@ bool RecordListDeferredBufferRefWithBucket(
     } else if (device && !bucket->device) {
         bucket->device = device;
     }
+    return bucket;
+}
+
+bool RecordListDeferredBufferRefWithBucket(
+    std::weak_ptr<void>& ioBucketOpaque,
+    ID3D12Device* device,
+    const void* listKey,
+    UINT64 listIdentity,
+    UINT64 listGeneration,
+    const std::shared_ptr<BufferSyncRecord>& record,
+    ID3D12Resource* nativeBuffer,
+    UINT64 titleBaseAddr,
+    UINT64 backingBytes,
+    UINT64 begin,
+    UINT64 end,
+    bool requireGpuReadOnlyUpload,
+    const UmaBufferBinding& binding) noexcept
+{
+    auto bucket = LockDeferredRecordingBucket(ioBucketOpaque, device, listKey, listIdentity, listGeneration);
+    if (!bucket) return false;
     const bool recorded = bucket->AddOrMergeLocked(record, nativeBuffer, titleBaseAddr, backingBytes, begin, end,
         requireGpuReadOnlyUpload, binding);
     ReleaseSRWLockExclusive(&bucket->lock);
     if (!recorded) {
         g_stats.deferredRegistryRecordFailures.fetch_add(1ull, std::memory_order_relaxed);
     }
+    return recorded;
+}
+
+bool RecordBindlessDeferredAccess(
+    const UmaBufferRefreshContext& ctx,
+    std::weak_ptr<void>& bucketOpaque,
+    const std::shared_ptr<const BindlessDeferredAccessPlan>& plan) noexcept
+{
+    if (plan->refs.empty()) return true;
+    const UINT64 generation = ctx.listRecordingGeneration != 0ull
+        ? ctx.listRecordingGeneration : ctx.listGeneration;
+    auto bucket = LockDeferredRecordingBucket(bucketOpaque, ctx.device, ctx.listKey, ctx.listIdentity, generation);
+    if (!bucket) return false;
+    bool recorded = true;
+    try {
+        if (std::find(bucket->bindlessPlans.begin(), bucket->bindlessPlans.end(), plan) == bucket->bindlessPlans.end()) {
+            bucket->bindlessPlans.push_back(plan);
+        }
+    } catch (...) {
+        recorded = false;
+        g_stats.deferredRegistryRecordFailures.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&bucket->lock);
     return recorded;
 }
 
@@ -2728,11 +2783,11 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
         }
         shard.entries.erase(it);
     }
-    ReleaseSRWLockExclusive(&shard.lock);
-
     if (removed || removedProjection) {
+        g_bindlessRefLossEpoch.fetch_add(1ull, std::memory_order_release);
         g_listForgetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
     }
+    ReleaseSRWLockExclusive(&shard.lock);
     const auto disarmRecordRoBlocks = [](const std::shared_ptr<BufferSyncRecord>& target) noexcept {
         if (!target) {
             return;

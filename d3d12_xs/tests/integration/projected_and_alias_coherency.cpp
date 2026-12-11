@@ -379,13 +379,25 @@ int RunProjectedUmaRefresh()
     };
     // One A view is published directly, another reaches the heap through a
     // staging slot. Their native SRVs and guest addresses are identical.
-    if (!check(heap->DirectVisibleCount() > 3u &&
+    const UINT64 staleBindlessToken = replacement.Token();
+    if (!check(heap->DirectVisibleCount() > 4u &&
                publishDecoded(1u, titleA, nativeA, viewA.Token()) &&
                publishDecoded(2u, titleB, nativeB, viewB.Token()) &&
-               publishDecoded(kStart + 3u, titleA, nativeA, aliasA.Token()),
+               publishDecoded(kStart + 3u, titleA, nativeA, aliasA.Token()) &&
+               publishDecoded(4u, titleRetired, 0ull, staleBindlessToken),
                "publish direct and staged projected SRVs")) return 1;
     bridge.CopyDescriptorsSimple(1u, directHandle(3u), directHandle(kStart + 3u),
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    // Leave one authored descriptor using a retired token. A stable negative
+    // lookup must not make valid ranges repeat their structural collection.
+    static_cast<void>(replacement.Reset());
+    {
+        std::vector<Bridge::DirectBufferSrvEntry> views;
+        if (!check(bridge.CollectDirectBufferSrvViews(heap->NativeVisibleHeap(), views) == S_OK &&
+                   std::any_of(views.begin(), views.end(), [&](const auto& entry) {
+                       return entry.projection.token == staleBindlessToken;
+                   }), "retain stale descriptor for negative projection proof")) return 1;
+    }
 
     constexpr UINT64 frame = 26023u;
     const auto verifyBindless = [&](UINT64 frameKey, UINT32 wantA, UINT32 wantB, const char* message) {
@@ -413,10 +425,15 @@ int RunProjectedUmaRefresh()
         abandoned.cmdList = abandonedList.Get();
         abandoned.listKey = abandonedList.Get();
         abandoned.listIdentity = 26027u;
+        const UINT64 scansBefore = SnapshotUmaBufferRefreshStats().bindlessHeapScans;
         (void)RefreshBindlessHeapUmaBuffers(abandoned, &bridge, heap->NativeVisibleHeap(), frame);
         if (FAILED(abandonedList->Close())) return 2;
         // Only B submits. A's same-frame scan cannot publish B's pending upload.
+        // Reusing its structural ranges must nevertheless observe newer CPU data.
+        b[0] = 0xB26B0013u;
         if (!verifyBindless(frame, a[0], b[0], "bindless consumer submits ahead of first recorder") ||
+            !check(SnapshotUmaBufferRefreshStats().bindlessHeapScans == scansBefore + 1u,
+                   "independent recordings reuse one structural bindless collection") ||
             !reset()) return 1;
     }
 

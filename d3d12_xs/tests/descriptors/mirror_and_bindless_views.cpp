@@ -3646,12 +3646,12 @@ int RunDirectBindlessTypedSrvRefresh()
 
     auto& gpuWrites = GpuWrittenResourceTracker::Instance();
     gpuWrites.MarkWritten(buffer.Get());
-    // A view authored while the resource is GPU owned remains in the structural
-    // access set, so later ownership reclaim can expose its CPU bytes.
-    const bool skippedGpuOwned = write(narrowSlot, DXGI_FORMAT_R16_UINT, 0ull) && collect(0u);
+    // Ownership does not invalidate the structural access set. Submission
+    // checks the current written ranges, including ownership reclaimed later.
+    const bool keptGpuOwned = write(narrowSlot, DXGI_FORMAT_R16_UINT, 0ull) && collect(2u);
     gpuWrites.ForgetResource(buffer.Get());
-    if (!skippedGpuOwned || !collect(2u)) {
-        std::puts("FAIL: typed bindless refresh ignored the current GPU ownership");
+    if (!keptGpuOwned || !collect(2u)) {
+        std::puts("FAIL: GPU ownership changed the bindless structural collection");
         return 1;
     }
     return kTestRcPass;
