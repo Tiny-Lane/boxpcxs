@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <chrono>
 #include <limits>
 #include <new>
@@ -2238,16 +2239,13 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                             if (next.hasValueWaits || !op.CanCoalescePublicationsWith(next)) {
                                 break;
                             }
-                            bool duplicateList = false;
-                            for (void* cand : next.lists) {
-                                if (std::find(op.lists.begin(), op.lists.end(), cand) != op.lists.end()) {
-                                    duplicateList = true;
-                                    break;
-                                }
-                            }
-                            if (duplicateList) {
-                                break;
-                            }
+                            // TryEnqueueExec admits disjoint list identities under this mutex,
+                            // including revalidation after a backpressure wait.
+#if defined(_DEBUG)
+                            assert(std::none_of(next.lists.begin(), next.lists.end(), [&](void* list) {
+                                return std::find(op.lists.begin(), op.lists.end(), list) != op.lists.end();
+                            }));
+#endif
                             try {
                                 coalescedShells.reserve(coalescedShells.size() + 1u);
                             } catch (...) {
