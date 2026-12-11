@@ -888,12 +888,9 @@ UmaTextureAheadUploader::MappedUploadChunk::~MappedUploadChunk() noexcept
 {
     if (!pooled) {
         pc_compat::pool_core::SafeUnmapIfSoleOwner(resource.Get(), data);
-        if (trackedInBudget) {
-            if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
-                budget->RecordStagingFree(capacityBytes);
-                budget->RecordStagingSubFree(pc_compat::PhysicalMemoryAccount::StagingSub::TexAhead, capacityBytes);
-            }
-            trackedInBudget = false;
+        if (const auto budget = fallbackBudget.lock()) {
+            budget->RecordStagingFree(capacityBytes);
+            budget->RecordStagingSubFree(pc_compat::PhysicalMemoryAccount::StagingSub::TexAhead, capacityBytes);
         }
     }
     data = nullptr;
@@ -1063,11 +1060,11 @@ HRESULT UmaTextureAheadUploader::AcquireStagingSlice(
     chunk->data = acquired.mapped;
     chunk->capacityBytes = acquired.capacityBytes;
     chunk->pooled = acquired.pooled;
-    if (!chunk->pooled) {
+    if (!chunk->pooled && !acquired.chargedNewCapacity) {
         if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
             budget->RecordStagingAlloc(chunk->capacityBytes);
             budget->RecordStagingSubAlloc(pc_compat::PhysicalMemoryAccount::StagingSub::TexAhead, chunk->capacityBytes);
-            chunk->trackedInBudget = true;
+            chunk->fallbackBudget = budget;
         }
     }
 

@@ -234,13 +234,14 @@ inline void RecordBudgetFree(
 // COM private-data budget tag that charges PhysicalMemoryAccount on attach and
 // automatically records the matching free when the D3D12 object's final COM
 // refcount drops to 0 (including after GPU keepAlive or mirror references end).
-inline void AttachPhysicalAccountTag(
+// Returns whether the tag charged an account.
+inline bool AttachPhysicalAccountTag(
     ID3D12Object* obj, UINT64 bytes, PoolBudgetKind kind,
     PhysicalMemoryAccount::StagingSub stgSub = PhysicalMemoryAccount::StagingSub::Other,
     PhysicalMemoryAccount::InternalL1Sub intSubOverride = PhysicalMemoryAccount::InternalL1Sub::Other) noexcept
 {
     if (!obj || bytes == 0ull || kind == PoolBudgetKind::None || IsProcessShuttingDown()) {
-        return;
+        return false;
     }
     PhysicalMemoryAccount::InternalL1Sub intSub = intSubOverride;
     if (kind == PoolBudgetKind::Internal && intSub == PhysicalMemoryAccount::InternalL1Sub::Other) {
@@ -268,7 +269,11 @@ inline void AttachPhysicalAccountTag(
                 RecordBudgetFree(kind_, bytes_, budgetWeak_, accounted_, intSub_, stgSub_);
             }
         }
-        void Arm() noexcept { RecordBudgetAlloc(kind_, bytes_, budgetWeak_, accounted_, intSub_, stgSub_); }
+        bool Arm() noexcept
+        {
+            RecordBudgetAlloc(kind_, bytes_, budgetWeak_, accounted_, intSub_, stgSub_);
+            return accounted_;
+        }
     private:
         UINT64 bytes_ = 0ull;
         PoolBudgetKind kind_ = PoolBudgetKind::None;
@@ -281,8 +286,9 @@ inline void AttachPhysicalAccountTag(
     tag.Attach(new (std::nothrow) PhysicalAccountTag(bytes, kind, intSub, stgSub));
     if (tag && SUCCEEDED(obj->SetPrivateDataInterface(kPhysicalAccountTagGuid, tag.Get())) &&
         tag->RefCount() >= 2u) {
-        tag->Arm();
+        return tag->Arm();
     }
+    return false;
 }
 
 // Unified best-fit buffer recycler for Upload (persistently mapped), Readback,
@@ -305,6 +311,7 @@ public:
         UINT64 capacityBytes = 0ull;
         bool pooled = false;
         bool reused = false;
+        bool chargedNewCapacity = false;
     };
 
     explicit PooledBufferRecycler(const Config& config) noexcept
@@ -432,8 +439,8 @@ public:
         const auto intSub = (config_.policy.budgetKind == PoolBudgetKind::Internal)
             ? PhysicalMemoryAccount::InternalL1Sub::DetileUav
             : PhysicalMemoryAccount::InternalL1Sub::Other;
-        AttachPhysicalAccountTag(created.Get(), allocBytes, config_.policy.budgetKind,
-                            config_.policy.stagingSub, intSub);
+        out.chargedNewCapacity = AttachPhysicalAccountTag(
+            created.Get(), allocBytes, config_.policy.budgetKind, config_.policy.stagingSub, intSub);
 
         std::vector<Entry> evicted;
         const bool poolEligible =

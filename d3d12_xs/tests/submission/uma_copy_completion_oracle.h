@@ -2,10 +2,12 @@
 
 #include "../../compute/rdna2_detile_cs.h"
 #include "../../core/uma/uma_texture_ahead.h"
+#include "../../memory/scarlett_physical_budget.h"
 #include "../../scarlett_srv_backing.h"
 #include "../../test_common_runner.h"
 #include "../../uma_upload/uma_upload_layout.h"
 #include "../fixtures/buffer_readback_fixture.h"
+#include "../fixtures/guard_clock_fixture.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +16,7 @@
 #include <memory>
 #include <span>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace pc_compat::tests {
@@ -80,6 +83,79 @@ inline test_runner::CaseResult RunUmaCopyPartialCompletion(const test_runner::Ca
     valid.nativeDesc = &nativeDesc;
     valid.cpuSrc = source.data();
     valid.precomputedLayout = &layout;
+
+    // One native staging buffer outside the 4 MiB pool. Keep the small mixed,
+    // ring and shutdown uploads below unchanged.
+    {
+        constexpr auto dedicatedDesc = Texture2DDesc(1024u, 1025u, DXGI_FORMAT_R8G8B8A8_UNORM);
+        constexpr UINT64 kFootprintBytes = 4198400ull;
+        constexpr UINT64 kChunkBytes = 4259840ull; // One 64 KiB bucket above 4 MiB.
+        UINT64 nativeBytes = 0ull;
+        device->GetCopyableFootprints(&dedicatedDesc, 0u, 1u, 0ull, nullptr, nullptr, nullptr, &nativeBytes);
+        auto dedicatedScarlett = dedicatedDesc;
+        dedicatedScarlett.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ScarlettTextureLayout dedicatedLayout{};
+        ComPtr<ID3D12Resource> dedicatedTexture;
+        if (nativeBytes != kFootprintBytes ||
+            FAILED(ComputeScarlettTextureLayout(dedicatedScarlett, dedicatedLayout)) ||
+            dedicatedLayout.totalSizeBytes == 0u ||
+            FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &dedicatedDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&dedicatedTexture)))) {
+            return CaseResult::Fail("Could not create the nonpooled Copy staging fixture");
+        }
+        const std::vector<uint32_t> pixels(
+            (dedicatedLayout.totalSizeBytes + sizeof(uint32_t) - 1u) / sizeof(uint32_t), kMixedWord);
+        const Uploader::CopyJob dedicatedJob{
+            .destTexture = dedicatedTexture.Get(), .scarlettDesc = &dedicatedScarlett,
+            .nativeDesc = &dedicatedDesc, .cpuSrc = pixels.data(), .precomputedLayout = &dedicatedLayout};
+
+        const auto prior = PhysicalMemoryAccount::GetPrimaryAccount();
+        const auto budget = std::make_shared<PhysicalMemoryAccount>();
+        PhysicalMemoryAccount::SetPrimaryAccount(budget);
+        const auto restoreBudget = MakeScopeExit([&]() noexcept { PhysicalMemoryAccount::SetPrimaryAccount(prior); });
+        const auto charge = [&]() noexcept {
+            return std::array<UINT64, 2u>{
+                budget->Snapshot(false).PoolBytes(PhysicalMemoryPool::Upload, PhysicalMemoryPlace::Pc),
+                budget->SnapshotLiveSubBreakdown().stgTexAheadBytes};
+        };
+        constexpr std::array<UINT64, 2u> kEmpty{};
+        constexpr std::array<UINT64, 2u> kOneChunk{kChunkBytes, kChunkBytes};
+        Uploader::CompletionCallback dedicatedCallback = callback;
+        ComPtr<ID3D12Fence> gate;
+        if (charge() != kEmpty ||
+            FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))) ||
+            FAILED(uploader->GetCopyQueue()->Wait(gate.Get(), 1ull))) {
+            return CaseResult::Fail("Could not gate the isolated Copy staging charge");
+        }
+        UINT64 pendingFence = 0ull;
+        const HRESULT submit = uploader->SubmitCopyBatch(
+            std::span(&dedicatedJob, 1u), std::move(dedicatedCallback), &pendingFence, nullptr);
+        const bool stillQueued = pendingFence != 0ull && uploader->GetCopyFence()->GetCompletedValue() < pendingFence &&
+            uploader->PollCompleted() == 0u && notified == 0u;
+        const auto queued = charge();
+        // Open the gate and retire the real copy before reporting even a failing charge assertion.
+        const HRESULT release = gate->Signal(1ull);
+        if (FAILED(release) || submit != S_OK || pendingFence == 0ull ||
+            FAILED(WaitForNativeFence(uploader->GetCopyFence(), pendingFence, 15000u, nullptr, device))) {
+            (void)uploader->Shutdown(15000u);
+            return CaseResult::Fail("Could not complete the nonpooled Copy submission");
+        }
+        const bool retired = uploader->PollCompleted() == 1u && notified == 1u &&
+            completion.fenceValue == pendingFence && completion.batchResult == S_OK && completion.succeededJobs == 1u;
+        const auto released = charge();
+        if (!VerifyTextureSubresourceU32(readback, dedicatedTexture.Get(), 0u, kMixedWord, "nonpooled Copy")) {
+            return CaseResult::Fail("Nonpooled Copy did not reach the GPU texture");
+        }
+        if (!stillQueued || !retired || queued != kOneChunk || released != kEmpty) {
+            std::printf("Nonpooled Copy staging (Upload/Pc, TexAhead): queued=(%llu,%llu) expected=(%llu,%llu); "
+                "retired=(%llu,%llu) expected=(0,0); held=%d callback=%d (pixel readback matched)\n",
+                queued[0], queued[1], kChunkBytes, kChunkBytes, released[0], released[1], stillQueued, retired);
+            return CaseResult::Fail("Nonpooled Copy staging must charge once while queued and free on completion");
+        }
+        notified = 0u;
+        completion = {};
+    }
+
     const std::array rejected{Uploader::CopyJob{}};
     const std::array mixed{valid, Uploader::CopyJob{}};
     std::vector<HRESULT> results;

@@ -127,7 +127,7 @@ private:
         std::byte* data = nullptr;
         UINT64 capacityBytes = 0ull;
         bool pooled = false;
-        bool trackedInBudget = false;
+        std::weak_ptr<pc_compat::PhysicalMemoryAccount> fallbackBudget;
 
         MappedUploadChunk() noexcept = default;
         ~MappedUploadChunk() noexcept;
