@@ -41,6 +41,7 @@
 ### 1.5 运行中设备挂起（P0）
 
 - `verify_audit_current_performance_20261211/retry_fsr` 运行 533.422 秒后退出。系统先记录两次 NVIDIA 153。首个进程内错误是 Direct Queue `Signal` 返回 `DXGI_ERROR_DEVICE_REMOVED`，设备原因为 `DXGI_ERROR_DEVICE_HUNG`，标题随后在 RVA `0x2474606` 触发 `INT3`。该次运行 DRED 及同步诊断处于关闭状态，提交环只能定位末批队列和列表。旧侧车里 `op=Signal token` 对应标题 fence 值，新侧车使用 `fenceValue`，提交事件使用 `frameToken`。
+- `audit_residual_20261211/game` 使用 `0881f7d`、相同 Shader Pack、XSS 和 FSR Quality，命中 2,439 项预热目标。运行 391.734 秒后自行退出，最后一次遥测有 259 个 3D Present，`rec_fail=0, close_fail=0`。系统先记录三次 NVIDIA 153，错误侧车在 Direct 队列依赖处理时观测到 `DXGI_ERROR_DEVICE_REMOVED / DXGI_ERROR_DEVICE_HUNG`，标题同样在 `0x2474606` 触发 `INT3`。常驻提交环最后记录 7 个 Direct 列表，队列的内部 fence 提交至 43279、当时完成至 43278。报告该错误的 Direct 队列与这批列表的原生队列不同。此次关闭 DRED breadcrumbs 与同步诊断，具体挂起指令和前序生产者身份仍缺证据。
 - 三次历史同类故障的 DRED 都停在 Direct 列表第 2/468 个 `ExecuteIndirect`。其中 `indoor-fixed` 与 `streaming-recheck-resume` 的同步环按原生列表及录制代次对齐，均为 `CS_BatchCullPreSkinnedMeshlets_Prev_b589f3cd_Wrapped` 的单条 Compute Dispatch，转换记录 12 字节、无计数缓冲、scratch 偏移 12。PageFault VA 为零。本轮仍需以有效 DRED 对齐，历史轨迹未记录实际三个组数。
 - 在独立同配置诊断运行启用 DRED 和 `PC_COMPAT_D3D12_SYNC_DIAG=1`，用 `PC_COMPAT_D3D12_INDIRECT_COMPUTE_PROBE_SHADER=5a941e65cb1dcec7` 定向采集原始及转换后的三个组数。用 `tools/inspect_indirect_trace.py` 按 Native 列表、录制代次及操作序号关联源缓冲与前序 UAV 写入区间。XYZ 只在提交 fence 正常退役后可读，输出缺失时保留 DRED 和已记录的操作身份。同地址数据和工作量用于判断失效、越界或顺序缺口。
 
