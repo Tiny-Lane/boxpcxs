@@ -133,6 +133,15 @@ pub const USER_DISPATCH_GROUP_OFFSET_X: u32 = 0x109;
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Maximum synthetic root SRV slot inclusive (`t241`, 12 slots total).
 pub const SLOT_TLAS_MAX: u8 = 241;
+/// Root SRV of the immutable guest VA -> native TLAS descriptor map.
+pub const SLOT_DYNAMIC_TLAS: u8 = 217;
+/// First raw instance-ordinal SRV. The registers correspond to the TLAS
+/// registers in order and are emitted only when the query reads vertices.
+pub const SLOT_RT_GEOMETRY_BASE: u8 = 218;
+pub const SLOT_RT_GEOMETRY_MAX: u8 = SLOT_RT_GEOMETRY_BASE + (SLOT_TLAS_MAX - SLOT_TLAS_BASE);
+/// Host word for a TLAS synthetic register (`slot`, dword zero). Its value is
+/// the first BLAS position descriptor in the current shader-visible heap.
+pub const USER_RT_GEOMETRY_HEAP_BASE: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

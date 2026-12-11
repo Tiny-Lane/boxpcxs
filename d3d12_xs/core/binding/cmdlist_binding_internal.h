@@ -158,6 +158,14 @@ struct OptComputeListState {
     ID3D12DescriptorHeap* retainedViewHeap = nullptr;
     ID3D12DescriptorHeap* retainedSamplerHeap = nullptr;
     ID3D12Resource* retainedStride = nullptr;
+    // Borrowed from the current recording. Its AS versions, raw descriptors
+    // and TLAS descriptors remain pinned through queue retirement.
+    ID3D12DescriptorHeap* dynamicTlasHeap = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS dynamicTlasMapVa = 0ull;
+    bool dynamicTlasContainsGeometry = false;
+    UINT64 dynamicTlasGeneration = 0ull;
+    UINT64 dynamicTlasMapping = 0ull;
+    UINT64 dynamicTlasOwnerEpoch = 0ull;
 
     UINT64 bindFilterEpoch = UINT64_MAX;
     ID3D12DescriptorHeap* lastFallbackViewHeap = nullptr;

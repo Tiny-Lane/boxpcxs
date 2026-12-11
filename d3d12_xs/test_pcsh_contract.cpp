@@ -1309,6 +1309,27 @@ bool CheckPackAndRecordValidation(const std::vector<uint8_t>& baseline)
     Put(hwRtTargetFlag, 16u, (32u << 8u) | kHwRtRayQueryTargetFlag);
     Put(hwRtTargetFlag, kPayload + 12u, (32u << 8u) | kHwRtRayQueryTargetFlag);
     ok = Check("hw-rt rayquery target flag accepted", hwRtTargetFlag, Expected::Load) && ok;
+    auto dynamicTlas = hwRtTargetFlag;
+    constexpr uint32_t dynamicFeatures = kFeatHwRtDynamicTlas | kFeatSlotViewAddresses | kFeatDirectHeap;
+    constexpr size_t dynamicSrvList = kPayload + 108u + 16u;
+    // Two SRV slots followed by their ordinary four-byte record padding.
+    dynamicTlas.insert(dynamicTlas.begin() + dynamicSrvList,
+                       {kSlotDynamicTlasRegister, kSlotViewAddressesRegister, uint8_t{0}, uint8_t{0}});
+    Put(dynamicTlas, kPayload + 40u, 2u);
+    Put(dynamicTlas, kPayload + 104u, dynamicFeatures);
+    Put(dynamicTlas, kHeader + 52u, dynamicFeatures);
+    Put(dynamicTlas, kHeader + 64u, static_cast<uint32_t>(kRecord + 4u));
+    Put(dynamicTlas, kHeader + kIndex + 56u, uint64_t{kPayload + kRecord + 4u});
+    ok = Check("dynamic TLAS with both SRVs", dynamicTlas, Expected::Load) && ok;
+    auto dynamicTriangles = dynamicTlas;
+    Put(dynamicTriangles, kPayload + 104u, dynamicFeatures | kFeatHwRtTrianglePositions);
+    Put(dynamicTriangles, kHeader + 52u, dynamicFeatures | kFeatHwRtTrianglePositions);
+    ok = Check("dynamic TLAS with triangle sidecar", dynamicTriangles, Expected::Load) && ok;
+    Put(dynamicTlas, dynamicSrvList, uint8_t{216u});
+    ok = Check("dynamic TLAS without native map SRV", dynamicTlas, Expected::RejectRecord) && ok;
+    Put(dynamicTlas, dynamicSrvList, kSlotDynamicTlasRegister);
+    Put(dynamicTlas, dynamicSrvList + 1u, uint8_t{250u});
+    ok = Check("dynamic TLAS without guest VA SRV", dynamicTlas, Expected::RejectRecord) && ok;
     mutate("duplicate index key", kHeader + kIndex, 1u, Expected::RejectPack);
     mutate("unsorted index key", kHeader + kIndex, 0u, Expected::RejectPack);
     mutate("overlapping index and payload", 40u, static_cast<uint32_t>(kPayload - 1u),

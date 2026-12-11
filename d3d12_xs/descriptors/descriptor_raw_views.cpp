@@ -1,8 +1,74 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../hwrt/scarlett_hwrt.h"
 #include "../srv_backing/srv_backing_layout.h"
 #include "../../common/telemetry_file.h"
 
 namespace pc_compat {
+
+Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>
+ScarlettDescriptorBridge::LeaseHwRtTlasViews(
+    ID3D12DescriptorHeap* nativeVisibleHeap,
+    std::span<const D3D12_GPU_VIRTUAL_ADDRESS> addresses) const noexcept
+{
+    if (!nativeVisibleHeap || addresses.empty() || addresses.size() > UINT_MAX) return {};
+    std::shared_lock lock(mutex_);
+    for (const auto* heap : heapsByType_[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV]) {
+        if (heap->visible_.Get() != nativeVisibleHeap) continue;
+        auto lease = LeaseDynamicViews(*heap, static_cast<UINT>(addresses.size()));
+        if (!lease) return {};
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+        UINT slot = lease->BaseIndex();
+        for (const auto address : addresses) {
+            // The binding snapshot already proved and retained this native AS.
+            desc.RaytracingAccelerationStructure.Location = address;
+            const D3D12_CPU_DESCRIPTOR_HANDLE target{static_cast<SIZE_T>(heap->cpuRanges_[2].At(slot++))};
+            device_->CreateShaderResourceView(nullptr, &desc, target);
+        }
+        return lease;
+    }
+    return {};
+}
+
+Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>
+ScarlettDescriptorBridge::LeaseHwRtGeometryViews(
+    ID3D12DescriptorHeap* nativeVisibleHeap,
+    std::span<const hwrt::NativeBlasGeometryView> views) const noexcept
+{
+    if (!nativeVisibleHeap || views.empty() || views.size() > UINT_MAX) return {};
+    for (const auto& view : views) {
+        // The producer supplies an exact, DWORD-addressed buffer view. Null
+        // entries preserve ordinals for BLASes without triangle payloads.
+        if (view.resource && (view.byteSize == 0u || view.byteSize / sizeof(UINT) > UINT_MAX ||
+                (view.byteSize % sizeof(UINT)) != 0u ||
+                (view.firstByte % D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT) != 0u)) {
+            return {};
+        }
+    }
+    std::shared_lock lock(mutex_);
+    for (const auto* heap : heapsByType_[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV]) {
+        if (heap->visible_.Get() != nativeVisibleHeap) continue;
+        auto lease = LeaseDynamicViews(*heap, static_cast<UINT>(views.size()));
+        if (!lease) return {};
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        UINT slot = lease->BaseIndex();
+        for (const auto& view : views) {
+            desc.Buffer.FirstElement = view.resource ? view.firstByte / sizeof(UINT) : 0u;
+            desc.Buffer.NumElements = view.resource ? static_cast<UINT>(view.byteSize / sizeof(UINT)) : 1u;
+            const D3D12_CPU_DESCRIPTOR_HANDLE target{static_cast<SIZE_T>(heap->cpuRanges_[2].At(slot++))};
+            device_->CreateShaderResourceView(view.resource, &desc, target);
+        }
+        return lease;
+    }
+    return {};
+}
 
 HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHeap* visibleHeap,
     ID3D12Resource* resource, UINT64 offset, UINT64 bytes, bool unordered,

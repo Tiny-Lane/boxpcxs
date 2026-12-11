@@ -743,8 +743,11 @@ struct Lower<'a> {
     rq_plan: ray_query::Plan,
     /// Allocated `RayQuery` handle per lifted query index.
     rq_handles: HashMap<usize, V>,
+    rq_heap_geometry: HashMap<usize, (V, V)>,
     /// Entry lane-active guard per lifted query index (`None` if unconditionally traced).
     rq_active: HashMap<usize, Option<V>>,
+    /// Committed triangle proof for loads dominated by the query's exit.
+    rq_triangle_hits: HashMap<usize, V>,
     /// `dim:CUBE` image sites viewing a `TextureCubeArray` (`kind = 9`).
     cube_arrays: HashSet<Site>,
     /// Active 16-bit float rounding mode tracked from explicit `MODE[3:2]` writes.
@@ -772,7 +775,9 @@ struct LaneState {
     clane: Option<V>,
     partial_active: Option<V>,
     rq_handles: HashMap<usize, V>,
+    rq_heap_geometry: HashMap<usize, (V, V)>,
     rq_active: HashMap<usize, Option<V>>,
+    rq_triangle_hits: HashMap<usize, V>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1888,7 +1893,9 @@ impl<'a> Lower<'a> {
             drop_prim,
             rq_plan,
             rq_handles: HashMap::new(),
+            rq_heap_geometry: HashMap::new(),
             rq_active: HashMap::new(),
+            rq_triangle_hits: HashMap::new(),
             cube_arrays: cube_array::detect_cube_array_sites(p, x.res),
             f16_round: round16::Round16Mode::Default,
         }
@@ -1918,7 +1925,9 @@ impl<'a> Lower<'a> {
         std::mem::swap(&mut self.clane, &mut t.clane);
         std::mem::swap(&mut self.partial_active, &mut t.partial_active);
         std::mem::swap(&mut self.rq_handles, &mut t.rq_handles);
+        std::mem::swap(&mut self.rq_heap_geometry, &mut t.rq_heap_geometry);
         std::mem::swap(&mut self.rq_active, &mut t.rq_active);
+        std::mem::swap(&mut self.rq_triangle_hits, &mut t.rq_triangle_hits);
         self.upper = !self.upper;
     }
 
@@ -2921,7 +2930,8 @@ impl<'a> Lower<'a> {
             .collect();
         tlas_bindings.sort_unstable_by_key(|&(slot, _, _)| slot);
         tlas_bindings.dedup_by_key(|&mut (slot, _, _)| slot);
-        let hw_rt_ray_query = !tlas_bindings.is_empty();
+        let hw_rt_ray_query = !tlas_bindings.is_empty()
+            || root_srvs.contains(&super::shader::SLOT_DYNAMIC_TLAS);
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;

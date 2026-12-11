@@ -16,7 +16,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::super::bitcode::{Attr, Bin, Term, V, pred};
-use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, flags, rq_op};
+use super::super::shader::{
+    SLOT_RT_GEOMETRY_BASE, SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, USER_RT_GEOMETRY_HEAP_BASE, flags,
+    rq_op,
+};
 use super::{Lower, Parts, Stop, Val, unsupported};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, VCC, Value};
@@ -85,6 +88,14 @@ pub fn hw_rt_heap_tlas() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_HEAP_TLAS").is_some_and(|v| v == "1"))
 }
 
+/// Selects the PCSH ABI that supplies real triangle positions from the host.
+fn hw_rt_triangle_positions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_HW_RT_TRIANGLE_POSITIONS").is_some_and(|v| v == "1")
+    })
+}
+
 const RAY_FLAG_FORCE_OPAQUE: u32 = 0x01;
 const RAY_FLAG_FORCE_NON_OPAQUE: u32 = 0x02;
 const RAY_FLAG_ACCEPT_FIRST_HIT: u32 = 0x04;
@@ -122,9 +133,9 @@ pub(super) enum AttrField {
     SynthBlasHeader,
     /// Synthetic RDNA2 triangle ID word `[tri_node + 60]` (`0x0909_0909`: maps P0->0, P1->12, P2->24).
     SynthTriId,
-    /// Synthetic orthonormal triangle vertex component (`comp`: 0=x, 1=y, 2=z) at byte offset
-    /// `off` (`0 => (0,0,0), 12 => t1, 24 => t2`, `cross(t1, t2) = unit normal`).
-    SynthTriVertexComp { off: RayVal, comp: u8 },
+    /// Triangle vertex component (`comp`: 0=x, 1=y, 2=z) at a byte offset in the
+    /// canonical three-vertex ordering advertised by `SynthTriId`.
+    TriangleVertexComp { off: RayVal, comp: u8 },
 }
 
 /// Which lifted query (or merged set of queries) supplies a replaced BVH load.
@@ -240,6 +251,8 @@ pub(super) struct LiftedQuery {
     pub id: usize,
     /// Synthetic root SRV TLAS slot (`230..=241`, `space 1`).
     pub tlas_slot: u8,
+    /// When present, the TLAS comes from the V# load at runtime.
+    pub heap_tlas: Option<HeapTlas>,
     /// Loop header IR block where `RayQuery` emission replaces the loop.
     pub header: usize,
     /// Target post-loop IR block to branch to after `RayQuery` finishes.
@@ -271,6 +284,19 @@ pub(super) struct LiftedQuery {
     pub live_outs: Vec<(Value, LiveOutKind)>,
     /// All IR blocks belonging to this loop + skipped exit stubs (excluding `callback.blocks`).
     pub skipped_blocks: HashSet<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeapTlas {
+    site: Site,
+    table_slot: Option<u8>,
+    nonuniform: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TlasSource {
+    Table { slot: u8, dword: u32 },
+    Heap(HeapTlas),
 }
 
 /// Complete `RayQuery` lifting plan for a program.
@@ -2125,7 +2151,7 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
 
     struct PendingQuery {
         region_idx: usize,
-        tlas_key: (u8, u32),
+        tlas_source: TlasSource,
         tlas_load: Site,
         query: LiftedQuery,
         region_blocks: HashSet<usize>,
@@ -2152,7 +2178,7 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
             Ok(cand) => {
                 pending.push(PendingQuery {
                     region_idx: ri,
-                    tlas_key: cand.tlas_key,
+                    tlas_source: cand.tlas_source,
                     tlas_load: cand.tlas_load,
                     query: cand.query,
                     region_blocks: cand.region_blocks,
@@ -2379,6 +2405,8 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
                 .filter(|(qi, _)| active[*qi])
                 .map(|(qi, pq)| PostQueryInfo {
                     qi,
+                    header: pq.query.header,
+                    heap_tlas: matches!(pq.tlas_source, TlasSource::Heap(_)),
                     tlas_load: pq.tlas_load,
                     inst_ptr_vals: &pq.inst_ptr_defs,
                     tri_ptr_vals: &pq.tri_ptr_defs,
@@ -2426,11 +2454,15 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
         if !active[qi] {
             continue;
         }
-        if let Some(&slot) = tlas_map.get(&pq.tlas_key) {
-            let _ = slot;
+        let TlasSource::Table { slot, dword } = pq.tlas_source else {
+            surviving_indices.push(qi);
+            continue;
+        };
+        let key = (slot, dword);
+        if tlas_map.contains_key(&key) {
             surviving_indices.push(qi);
         } else if tlas_map.len() < max_tlas {
-            tlas_map.insert(pq.tlas_key, slot_next);
+            tlas_map.insert(key, slot_next);
             slot_next += 1;
             surviving_indices.push(qi);
         } else {
@@ -2473,10 +2505,12 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
     let mut lifted_tlas_loads: HashSet<Site> = HashSet::new();
     for (new_idx, &old_idx) in surviving_indices.iter().enumerate() {
         let pq = &pending[old_idx];
-        let tlas_slot = tlas_map[&pq.tlas_key];
         let mut q = pq.query.clone();
         q.id = new_idx;
-        q.tlas_slot = tlas_slot;
+        match pq.tlas_source {
+            TlasSource::Table { slot, dword } => q.tlas_slot = tlas_map[&(slot, dword)],
+            TlasSource::Heap(heap) => q.heap_tlas = Some(heap),
+        }
         plan.by_header.insert(q.header, new_idx);
         for &b in &q.skipped_blocks {
             if b != q.header {
@@ -2543,7 +2577,7 @@ pub(super) fn analyze(parts: &Parts) -> Plan {
 }
 
 struct RegionCandidate {
-    tlas_key: (u8, u32),
+    tlas_source: TlasSource,
     tlas_load: Site,
     query: LiftedQuery,
     region_blocks: HashSet<usize>,
@@ -3076,14 +3110,14 @@ fn bvh_dst_values(inst: &crate::ir::Inst) -> Option<[Value; 4]> {
     ])
 }
 
-/// Resolves the single TLAS descriptor table load feeding the outer BVH instruction.
+/// Resolves the single descriptor source feeding the outer BVH instruction.
 fn resolve_region_tlas(
     parts: &Parts,
     du: &DefUse,
     region: &BvhRegion,
     outer_bvh: (Site, bool),
     entry_pred: usize,
-) -> Result<(Site, u8, u32), String> {
+) -> Result<(Site, TlasSource), String> {
     let p = parts.p;
     let ((bb, ii), wide) = outer_bvh;
     let inst = &p.blocks[bb].insts[ii];
@@ -3152,10 +3186,23 @@ fn resolve_region_tlas(
         return Err(format!("expected 1 TLAS source, found {}", found.len()));
     }
     let (site, is_table, slot, dword, is_dynamic) = found[0];
-    if !is_table || is_dynamic {
-        return Err("dynamic or heap TLAS disabled".to_owned());
+    if is_table && !is_dynamic {
+        return Ok((site, TlasSource::Table { slot, dword }));
     }
-    Ok((site, slot, dword))
+    if !hw_rt_heap_tlas() {
+        return Err(format!(
+            "dynamic TLAS needs a host descriptor map (table={is_table}, varying={is_dynamic}, slot={slot})"
+        ));
+    }
+    // Flat descriptor loads are per-lane. A scalar load can also become
+    // lane-varying after the existing descriptor waterfall is lowered.
+    let nonuniform = matches!(p.blocks[site.0].insts[site.1].fields, Fields::Flat { .. })
+        || is_dynamic;
+    Ok((site, TlasSource::Heap(HeapTlas {
+        site,
+        table_slot: is_table.then_some(slot),
+        nonuniform,
+    })))
 }
 
 /// Finds all `MEMORY`-tracked `InstanceNode +48` 16-byte loads (`inst_word0..inst_word3`)
@@ -4123,7 +4170,7 @@ fn analyze_region_structure(
     };
 
     // Resolve single table-sourced TLAS.
-    let (tlas_load, table_slot, table_dword) =
+    let (tlas_load, tlas_source) =
         resolve_region_tlas(parts, du, region, outer_bvh, entry_pred)?;
 
     // Extract ray origin, direction, and t_max from outer BVH instruction.
@@ -4280,11 +4327,12 @@ fn analyze_region_structure(
     }
 
     Ok(RegionCandidate {
-        tlas_key: (table_slot, table_dword),
+        tlas_source,
         tlas_load,
         query: LiftedQuery {
             id: 0,
             tlas_slot: 0,
+            heap_tlas: None,
             header,
             exit_target,
             canonical_exit_pred,
@@ -7186,9 +7234,9 @@ fn classify_bvh_global_load(
             if let Some(off) = off_rv {
                 return Some((
                     vec![
-                        AttrField::SynthTriVertexComp { off, comp: 0 },
-                        AttrField::SynthTriVertexComp { off, comp: 1 },
-                        AttrField::SynthTriVertexComp { off, comp: 2 },
+                        AttrField::TriangleVertexComp { off, comp: 0 },
+                        AttrField::TriangleVertexComp { off, comp: 1 },
+                        AttrField::TriangleVertexComp { off, comp: 2 },
                     ],
                     qs,
                     tr.found_blas_sites,
@@ -9445,6 +9493,8 @@ fn is_iter_overflow(
 
 struct PostQueryInfo<'a> {
     qi: usize,
+    header: usize,
+    heap_tlas: bool,
     tlas_load: Site,
     inst_ptr_vals: &'a HashSet<Value>,
     tri_ptr_vals: &'a HashSet<Value>,
@@ -9966,7 +10016,29 @@ fn verify_post_loop_consumers(
             ));
         };
         used_blas_sites.extend(blas_sites_used);
-        let source = if load_qs.len() == 1 {
+        let needs_geometry = hw_rt_triangle_positions()
+            && matches!(fields.first(), Some(AttrField::TriangleVertexComp { .. }));
+        if needs_geometry {
+            // A per-lane TLAS lookup produces descriptor indices in the query
+            // header. A matching hit selector proves execution, but does not
+            // give those SSA indices dominance in the consumer's native CFG.
+            let unavailable: Vec<_> = queries
+                .iter()
+                .filter(|q| q.heap_tlas && load_qs.contains(&q.qi) && !cfg.dominates(q.header, site.0))
+                .map(|q| q.qi)
+                .collect();
+            if !unavailable.is_empty() {
+                return Err((unavailable, format!(
+                    "post-loop triangle metadata has no dominating heap TLAS at B{}.i{}",
+                    site.0, site.1,
+                )));
+            }
+        }
+        let needs_hit_selector = needs_geometry
+            && !queries
+                .iter()
+                .any(|q| load_qs.contains(&q.qi) && cfg.dominates(q.header, site.0));
+        let source = if load_qs.len() == 1 && !needs_hit_selector {
             AttrSource::Single(*load_qs.iter().next().unwrap())
         } else if fields
             .iter()
@@ -10927,6 +10999,171 @@ fn bdd_sat_with(bools: &Bools, b: Bool, target: Atom, val: bool) -> bool {
     go(bools, b, target, val, &mut memo)
 }
 
+fn load_geometry_words(shader: &mut Shader, block: usize, handle: V, address: V, mask: u8) -> V {
+    let undef = shader.m.undef(shader.t.i32);
+    let mask = shader.m.i8(mask);
+    let alignment = shader.m.i32(4);
+    shader.op(
+        block,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        shader.t.res_ret,
+        139,
+        &[handle, address, undef, mask, alignment],
+    )
+}
+
+fn load_geometry_offset(shader: &mut Shader, block: usize, handle: V, index: V) -> V {
+    let two = shader.m.i32(2);
+    let address = shader.m.bin(block, Bin::Shl, index, two);
+    let load = load_geometry_words(shader, block, handle, address, 1);
+    let word = shader.m.extract(block, load, 0);
+    shader.m.cast(block, super::super::bitcode::Cast::Bitcast, word, shader.t.i32)
+}
+
+/// Reads the triangle in input order, with the geometry transform already
+/// applied by the producer. RayQuery's indices and the producer's retained
+/// descriptor range jointly identify the payload. The caller executes this
+/// only on a candidate or committed triangle lane.
+fn load_rq_triangle_vertex(
+    shader: &mut Shader,
+    block: usize,
+    rq: V,
+    candidate: bool,
+    instances: V,
+    descriptor_base: V,
+    vertex_offset: V,
+) -> [V; 3] {
+    let (instance_op, geometry_op, primitive_op) = if candidate {
+        (
+            rq_op::CANDIDATE_INSTANCE_INDEX,
+            rq_op::CANDIDATE_GEOMETRY_INDEX,
+            rq_op::CANDIDATE_PRIMITIVE_INDEX,
+        )
+    } else {
+        (
+            rq_op::COMMITTED_INSTANCE_INDEX,
+            rq_op::COMMITTED_GEOMETRY_INDEX,
+            rq_op::COMMITTED_PRIMITIVE_INDEX,
+        )
+    };
+    let instance = shader.rq_state_scalar_i32(block, instance_op, rq);
+    let ordinal = load_geometry_offset(shader, block, instances, instance);
+    let descriptor = shader.m.bin(block, Bin::Add, descriptor_base, ordinal);
+    // Host-owned range. Keep the native heap flag while avoiding a redundant
+    // scan of the title's bindless buffer views.
+    let blas = shader.heap_handle_at(
+        block,
+        descriptor,
+        false,
+        true,
+        (11, 0),
+        true,
+        super::super::DirectHeapUsage::default(),
+        &[],
+    );
+    let geometry = shader.rq_state_scalar_i32(block, geometry_op, rq);
+    let geometry_base = load_geometry_offset(shader, block, blas, geometry);
+    let primitive = shader.rq_state_scalar_i32(block, primitive_op, rq);
+    let triangle_bytes = shader.m.i32(36);
+    let primitive_offset = shader.m.bin(block, Bin::Mul, primitive, triangle_bytes);
+    let triangle = shader.m.bin(block, Bin::Add, geometry_base, primitive_offset);
+    let address = shader.m.bin(block, Bin::Add, triangle, vertex_offset);
+    let vertex = load_geometry_words(shader, block, blas, address, 0b0111);
+    std::array::from_fn(|c| shader.m.extract(block, vertex, c as u32))
+}
+
+/// Entry zero is the empty TLAS. Entries 1..=count are sorted by title VA.
+/// The host supplies the exact t251 extent and keeps the descriptors and AS
+/// versions alive for the recording.
+fn load_heap_tlas(
+    shader: &mut Shader,
+    start: usize,
+    slot: V,
+    table_slot: Option<u8>,
+    nonuniform: bool,
+) -> (usize, [V; 3]) {
+    use super::super::{SLOT_DYNAMIC_TLAS, SLOT_VIEW_ADDRESSES, TABLE_ACCESS_BUFFER_SRV};
+    use super::super::bitcode::Cast;
+
+    fn word(shader: &mut Shader, block: usize, words: V, index: u32) -> V {
+        let value = shader.m.extract(block, words, index);
+        shader.m.cast(block, Cast::Bitcast, value, shader.t.i32)
+    }
+
+    let map = shader.root_srv_handle(SLOT_DYNAMIC_TLAS);
+    let addrs = shader.root_srv_handle(SLOT_VIEW_ADDRESSES);
+    let zero = shader.m.i32(0);
+    let one = shader.m.i32(1);
+    let three = shader.m.i32(3);
+    let five = shader.m.i32(5);
+    let sixteen = shader.m.i32(16);
+    let header = load_geometry_words(shader, start, map, zero, 3);
+    let count = word(shader, start, header, 0);
+    let view_slots = word(shader, start, header, 1);
+    let upper = shader.m.bin(start, Bin::Add, count, one);
+    let valid_slot = shader.m.cmp(start, pred::IULT, slot, view_slots);
+
+    let view = shader.m.new_block();
+    let search = shader.m.new_block();
+    let test = shader.m.new_block();
+    let next = shader.m.new_block();
+    let done = shader.m.new_block();
+    shader.m.terminate(start, Term::CondBr(valid_slot, view, done));
+    let addr = shader.m.bin(view, Bin::Shl, slot, three);
+    let key = load_geometry_words(shader, view, addrs, addr, 3);
+    if let Some(table) = table_slot {
+        shader.m.mark_table_origin(key, table, TABLE_ACCESS_BUFFER_SRV);
+    }
+    let key_lo = word(shader, view, key, 0);
+    let key_hi = word(shader, view, key, 1);
+    shader.m.terminate(view, Term::Br(search));
+
+    let lo = shader.m.phi(search, shader.t.i32);
+    let hi = shader.m.phi(search, shader.t.i32);
+    let running = shader.m.cmp(search, pred::IULT, lo, hi);
+    shader.m.terminate(search, Term::CondBr(running, test, done));
+
+    let span = shader.m.bin(test, Bin::Sub, hi, lo);
+    let half = shader.m.bin(test, Bin::LShr, span, one);
+    let mid = shader.m.bin(test, Bin::Add, lo, half);
+    let words = shader.m.bin(test, Bin::Shl, mid, five);
+    let address = shader.m.bin(test, Bin::Add, sixteen, words);
+    let entry = load_geometry_words(shader, test, map, address, 3);
+    let lo_word = word(shader, test, entry, 0);
+    let hi_word = word(shader, test, entry, 1);
+    let lo_equal = shader.m.cmp(test, pred::EQ, lo_word, key_lo);
+    let hi_equal = shader.m.cmp(test, pred::EQ, hi_word, key_hi);
+    let equal = shader.m.bin(test, Bin::And, lo_equal, hi_equal);
+    shader.m.terminate(test, Term::CondBr(equal, done, next));
+
+    let high_less = shader.m.cmp(next, pred::IULT, hi_word, key_hi);
+    let low_less = shader.m.cmp(next, pred::IULT, lo_word, key_lo);
+    let low_orders = shader.m.bin(next, Bin::And, hi_equal, low_less);
+    let less = shader.m.bin(next, Bin::Or, high_less, low_orders);
+    let mid_next = shader.m.bin(next, Bin::Add, mid, one);
+    let lo_next = shader.m.select(next, less, mid_next, lo);
+    let hi_next = shader.m.select(next, less, hi, mid);
+    shader.m.set_phi(lo, vec![(one, view), (lo_next, next)]);
+    shader.m.set_phi(hi, vec![(upper, view), (hi_next, next)]);
+    shader.m.terminate(next, Term::Br(search));
+
+    let record = shader.m.phi(done, shader.t.i32);
+    shader.m.set_phi(record, vec![(zero, start), (zero, search), (mid, test)]);
+    let records = shader.m.bin(done, Bin::Shl, record, five);
+    let payload_offset = shader.m.i32(24);
+    let payload = shader.m.bin(done, Bin::Add, records, payload_offset);
+    let fields = load_geometry_words(shader, done, map, payload, 7);
+    let tlas_index = word(shader, done, fields, 0);
+    let instances_index = word(shader, done, fields, 1);
+    let blas_base = word(shader, done, fields, 2);
+    let tlas = shader.heap_handle_at(
+        done, tlas_index, false, nonuniform, (16, 0), true,
+        super::super::DirectHeapUsage::default(), &[],
+    );
+    (done, [tlas, instances_index, blas_base])
+}
+
 impl<'a> Lower<'a> {
     fn eval_ray_val_i32(&mut self, rv: RayVal, offset: usize) -> Result<V, Stop> {
         match rv {
@@ -11024,8 +11261,8 @@ impl<'a> Lower<'a> {
             }
             AttrField::SynthBlasHeader => self.s.m.i32(0x00FF_FFFF),
             AttrField::SynthTriId => self.s.m.i32(0x0909_0909),
-            AttrField::SynthTriVertexComp { .. } => {
-                unreachable!("SynthTriVertexComp emitted via emit_rq_fields_into")
+            AttrField::TriangleVertexComp { .. } => {
+                unreachable!("TriangleVertexComp emitted via emit_rq_fields_in_blk")
             }
         };
         self.cur = prev;
@@ -11096,8 +11333,8 @@ impl<'a> Lower<'a> {
         ([t1x, t1y, t1z], [b, t2y, t2z])
     }
 
-    /// Emits all `AttrField`s of a single replaced BVH load inside `blk`, caching any
-    /// synthetic triangle basis across the 3 components of a `global_load_dwordx3`.
+    /// Emits the three scalar results of a triangle vertex fetch from its
+    /// single vector load. Other replaced attributes remain scalar.
     fn emit_rq_fields_in_blk(
         &mut self,
         blk: usize,
@@ -11105,14 +11342,29 @@ impl<'a> Lower<'a> {
         candidate: bool,
         fields: &[AttrField],
         off_v: Option<V>,
+        geometry_binding: Option<(V, V)>,
     ) -> Vec<V> {
         let mut basis: Option<([V; 3], [V; 3])> = None;
+        let mut vertex = None;
         let prev = self.cur;
         self.cur = blk;
         let mut out = Vec::with_capacity(fields.len());
         for &field in fields {
             let v = match field {
-                AttrField::SynthTriVertexComp { off, comp } => {
+                AttrField::TriangleVertexComp { off, comp } => {
+                    if let Some((instances, descriptor_base)) = geometry_binding {
+                        let xyz = *vertex.get_or_insert_with(|| {
+                            let offset = match off {
+                                RayVal::Const(offset) => self.s.m.i32(offset),
+                                RayVal::Value(_) => off_v.expect("pre-evaluated vertex offset"),
+                            };
+                            load_rq_triangle_vertex(
+                                &mut self.s, blk, rq, candidate, instances, descriptor_base, offset,
+                            )
+                        });
+                        out.push(self.as_int(xyz[usize::from(comp)]));
+                        continue;
+                    }
                     let (t1, t2) = *basis
                         .get_or_insert_with(|| self.emit_synth_tri_basis(blk, rq, candidate));
                     let f0 = self.s.m.f32(0.0f32.to_bits());
@@ -11311,10 +11563,19 @@ impl<'a> Lower<'a> {
     pub(super) fn emit_ray_query(&mut self, q_idx: usize, terminate_to_exit: bool) -> Result<(), Stop> {
         let q = self.rq_plan.queries[q_idx].clone();
         let offset = self.x.p.blocks[q.header].offset;
+        let tlas_h = if let Some(heap) = q.heap_tlas {
+            let slot = self.view_address_slot(heap.site).map_err(|why| unsupported(offset, why))?;
+            let (done, [handle, instances, base]) =
+                load_heap_tlas(&mut self.s, self.cur, slot, heap.table_slot, heap.nonuniform);
+            self.cur = done;
+            self.rq_heap_geometry.insert(q_idx, (instances, base));
+            handle
+        } else {
+            self.s.root_tlas_handle(q.tlas_slot)
+        };
         let header_blk = self.cur;
 
-        // Allocate synthetic root SRV TLAS handle and inline RayQuery handle in entry block.
-        let tlas_h = self.s.root_tlas_handle(q.tlas_slot);
+        // The query state is entry-allocated even for a dynamically chosen TLAS.
         let rq = self.s.allocate_ray_query(q.const_ray_flags);
         self.rq_handles.insert(q_idx, rq);
 
@@ -11875,6 +12136,14 @@ impl<'a> Lower<'a> {
 
         let done_blk = if let Some(db) = guarded_done_blk {
             self.s.m.terminate(proceed_exit, Term::Br(db));
+            if hw_rt_triangle_positions() {
+                let no_hit = self.s.m.bool(false);
+                let proof = self.s.m.phi(db, self.s.t.i1);
+                self.s
+                    .m
+                    .set_phi(proof, vec![(has_hit, proceed_exit), (no_hit, header_blk)]);
+                self.rq_triangle_hits.insert(q_idx, proof);
+            }
             for (idx, &(v, _)) in q.live_outs.iter().enumerate() {
                 let phi = self.s.m.phi(db, i32t);
                 self.s
@@ -11884,6 +12153,9 @@ impl<'a> Lower<'a> {
             }
             db
         } else {
+            if hw_rt_triangle_positions() {
+                self.rq_triangle_hits.insert(q_idx, has_hit);
+            }
             for (idx, &(v, _)) in q.live_outs.iter().enumerate() {
                 self.vals.insert(v, Val::I32(traced_vals[idx]));
             }
@@ -11912,6 +12184,37 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn rq_geometry_binding(
+        &mut self,
+        query: usize,
+        block: usize,
+        offset: usize,
+    ) -> Result<(V, V), Stop> {
+        let q = &self.rq_plan.queries[query];
+        if q.heap_tlas.is_some() {
+            let &(index, base) = self.rq_heap_geometry.get(&query).ok_or_else(|| {
+                unsupported(offset, "triangle geometry before its heap TLAS lookup")
+            })?;
+            let instances = self.s.heap_handle_at(
+                block, index, false, true, (11, 0), true,
+                super::super::DirectHeapUsage {
+                    dynamic_tlas_geometry: true,
+                    ..Default::default()
+                },
+                &[],
+            );
+            return Ok((instances, base));
+        }
+        let tlas_slot = q.tlas_slot;
+        if !(SLOT_TLAS_BASE..=SLOT_TLAS_MAX).contains(&tlas_slot) {
+            return Err(unsupported(offset, "triangle geometry needs an instance binding"));
+        }
+        let slot = SLOT_RT_GEOMETRY_BASE + (tlas_slot - SLOT_TLAS_BASE);
+        let instances = self.s.root_srv_handle(slot);
+        let base = self.host_word(RootType::Other(USER_RT_GEOMETRY_HEAP_BASE), tlas_slot, 0);
+        Ok((instances, base))
+    }
+
     /// Replaces a BVH metadata `global_load_*` instruction with native `RayQuery` state calls.
     pub(super) fn emit_attr_load(
         &mut self,
@@ -11932,11 +12235,34 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let n = attr.fields.len();
         let off_v = match attr.fields.first() {
-            Some(&AttrField::SynthTriVertexComp {
+            Some(&AttrField::TriangleVertexComp {
                 off: RayVal::Value(ov),
                 ..
             }) => Some(self.i32_of(ov).map_err(|w| unsupported(offset, w))?),
             _ => None,
+        };
+        let uses_geometry = hw_rt_triangle_positions()
+            && matches!(attr.fields.first(), Some(AttrField::TriangleVertexComp { .. }));
+        // The existing address recognizer establishes a vertex selector times
+        // twelve, but does not establish a range for every dynamic selector.
+        // The canonical leaf advertises exactly three vertices. Static offsets
+        // were already proved by the recognizer and need no check.
+        let offset_guard = if uses_geometry {
+            off_v.map(|v| {
+                let k12 = self.s.m.i32(12);
+                let k24 = self.s.m.i32(24);
+                let p0 = self.s.m.cmp(self.cur, pred::EQ, v, zero);
+                let p1 = self.s.m.cmp(self.cur, pred::EQ, v, k12);
+                let p2 = self.s.m.cmp(self.cur, pred::EQ, v, k24);
+                let p01 = self.s.m.bin(self.cur, Bin::Or, p0, p1);
+                self.s.m.bin(self.cur, Bin::Or, p01, p2)
+            })
+        } else {
+            None
+        };
+        let access_guard = match (guard, offset_guard) {
+            (Some(a), Some(b)) => Some(self.s.m.bin(self.cur, Bin::And, a, b)),
+            (a, b) => a.or(b),
         };
 
         let vals: Vec<V> = match &attr.source {
@@ -11947,22 +12273,31 @@ impl<'a> Lower<'a> {
                     .ok_or_else(|| unsupported(offset, "attr_load before ray query"))?;
                 let rq_guard = if attr.candidate || !attr.header_dominates {
                     None
+                } else if uses_geometry {
+                    Some(*self.rq_triangle_hits.get(qi).ok_or_else(|| {
+                        unsupported(offset, "triangle geometry without a committed hit proof")
+                    })?)
                 } else {
                     self.rq_active.get(qi).copied().flatten()
                 };
-                let eff_guard = match (guard, rq_guard) {
+                let eff_guard = match (access_guard, rq_guard) {
                     (Some(a), Some(b)) => Some(self.s.m.bin(self.cur, Bin::And, a, b)),
                     (a, b) => a.or(b),
                 };
                 let gate = self.begin_guarded(eff_guard);
                 let blk = self.cur;
-                let emitted = self.emit_rq_fields_in_blk(blk, rq, attr.candidate, &attr.fields, off_v);
+                let geometry_binding = uses_geometry
+                    .then(|| self.rq_geometry_binding(*qi, blk, offset))
+                    .transpose()?;
+                let emitted = self.emit_rq_fields_in_blk(
+                    blk, rq, attr.candidate, &attr.fields, off_v, geometry_binding,
+                );
                 let pairs: Vec<(V, V)> = emitted.into_iter().map(|v| (v, zero)).collect();
                 self.end_guarded(gate, &pairs)
             }
             AttrSource::Merged { selector, queries } => {
                 let sel = self.i32_of(*selector).map_err(|w| unsupported(offset, w))?;
-                let gate = self.begin_guarded(guard);
+                let gate = self.begin_guarded(access_guard);
                 let merge_blk = self.s.m.new_block();
                 let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::new(); n];
                 let mut cur_test = self.cur;
@@ -11981,8 +12316,12 @@ impl<'a> Lower<'a> {
                     self.s
                         .m
                         .terminate(cur_test, Term::CondBr(matches_q, hit_blk, next_blk));
-                    let emitted =
-                        self.emit_rq_fields_in_blk(hit_blk, rq, attr.candidate, &attr.fields, off_v);
+                    let geometry_binding = uses_geometry
+                        .then(|| self.rq_geometry_binding(qi, hit_blk, offset))
+                        .transpose()?;
+                    let emitted = self.emit_rq_fields_in_blk(
+                        hit_blk, rq, attr.candidate, &attr.fields, off_v, geometry_binding,
+                    );
                     for (k, v) in emitted.into_iter().enumerate() {
                         incoming[k].push((v, hit_blk));
                     }
@@ -12103,6 +12442,91 @@ mod tests {
         validator
             .validate(&mut dxil)
             .expect("SM 6.6 RayQuery DXIL container must pass dxil.dll validation");
+    }
+
+    #[test]
+    fn dxil_triangle_geometry_reads_static_and_dynamic_ray_queries() {
+        use crate::emit::{DirectHeapUsage, TABLE_ACCESS_BUFFER_SRV};
+
+        for (candidate, dynamic) in [(false, false), (true, false), (false, true)] {
+            let mut s = Shader::new(false);
+            s.threads = Some([32, 1, 1]);
+            let entry = s.entry;
+            let output = s.root_uav_handle(0);
+            let ray_flags = if candidate { RAY_FLAG_FORCE_NON_OPAQUE } else { RAY_FLAG_FORCE_OPAQUE };
+            let rq = s.allocate_ray_query(ray_flags);
+            let zero = s.m.i32(0);
+            let mask = s.m.i32(0xff);
+            let f0 = s.m.f32(0.0f32.to_bits());
+            let f1 = s.m.f32(1.0f32.to_bits());
+            let ray_max = s.m.f32(100.0f32.to_bits());
+            let (trace, tlas, instances, descriptor_base) = if dynamic {
+                // A varying t251 selector keeps the range check and both
+                // halves of the unsigned VA comparison live in the DXIL.
+                let slot = s.op(entry, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[zero]);
+                let (trace, [tlas, instance_index, base]) =
+                    load_heap_tlas(&mut s, entry, slot, Some(4), true);
+                let instances = s.heap_handle_at(
+                    trace, instance_index, false, true, (11, 0), true,
+                    DirectHeapUsage { dynamic_tlas_geometry: true, ..Default::default() }, &[],
+                );
+                (trace, tlas, instances, base)
+            } else {
+                (entry, s.root_tlas_handle(SLOT_TLAS_BASE),
+                    s.root_srv_handle(SLOT_RT_GEOMETRY_BASE), s.m.i32(20))
+            };
+            s.rq_trace_inline(trace, rq, tlas, zero, mask, [f0, f0, f0], f0, [f0, f0, f1], ray_max);
+
+            let proceed = s.m.new_block();
+            let status = s.m.new_block();
+            let load = s.m.new_block();
+            let done = s.m.new_block();
+            s.m.terminate(trace, Term::Br(proceed));
+            let more = s.rq_proceed(proceed, rq);
+            if candidate {
+                s.m.terminate(proceed, Term::CondBr(more, status, done));
+            } else {
+                s.m.terminate(proceed, Term::CondBr(more, proceed, status));
+            }
+            let opcode = if candidate { rq_op::CANDIDATE_TYPE } else { rq_op::COMMITTED_STATUS };
+            let observed = s.rq_state_scalar_i32(status, opcode, rq);
+            let triangle = s.m.i32(u32::from(!candidate));
+            let hit = s.m.cmp(status, pred::EQ, observed, triangle);
+            s.m.terminate(status, Term::CondBr(hit, load, done));
+            let vertex_offset = s.m.i32(24);
+            let [x, y, z] = load_rq_triangle_vertex(
+                &mut s, load, rq, candidate, instances, descriptor_base, vertex_offset,
+            );
+            let undef = s.m.undef(s.t.i32);
+            let undef_f32 = s.m.undef(s.t.f32);
+            let mask = s.m.i8(0b0111);
+            let alignment = s.m.i32(4);
+            s.op(
+                load,
+                "rawBufferStore.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[output, zero, undef, x, y, z, undef_f32, mask, alignment],
+            );
+            if candidate {
+                s.rq_abort(load, rq);
+            }
+            s.m.terminate(load, Term::Br(done));
+            s.m.terminate(done, Term::Ret);
+            let (mut dxil, usage, tables, _) = s.finish_with_usage();
+            assert!(!usage.resource_heap_read());
+            assert_eq!(usage.dynamic_tlas_geometry, dynamic);
+            if dynamic {
+                assert_eq!(tables.get(&4), Some(&TABLE_ACCESS_BUFFER_SRV));
+            } else {
+                assert!(tables.is_empty(), "host geometry is outside the title's tables");
+            }
+            Validator::load(None)
+                .expect("dxil.dll must load")
+                .validate(&mut dxil)
+                .expect("static and dynamic triangle loads must pass DXIL validation");
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 #include "scarlett_hwrt.h"
+#include "scarlett_hwrt_triangle_snapshot.h"
 
 #include "../core/binding/root_buffer_range.h"
 #include "../core/cmdlist/cmdlist_barriers_state.h"
@@ -11,6 +12,7 @@
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_registry.h"
+#include "../scarlett_translated_shader_cache.h"
 #include "../memory/scarlett_physical_budget.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_upload_memory.h"
@@ -33,6 +35,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -112,30 +115,19 @@ namespace barrier_state = pc_compat::d3d12_internal::cmdlist_barrier_state;
 constexpr uint32_t kConsoleMeshletIndexFormat = 53u; // DXGI_FORMAT_R16_TYPELESS
 constexpr uint32_t kConsoleQuant24VertexFormat = 16u; // DXGI_FORMAT_R32G32_FLOAT (24-24-16 quantized)
 
-// Position magnitude cap matching 1e10f (0x501502F9) and quiet NaN sentinel (0x7FC00000).
-// Any component above 1e10, Inf, or NaN is replaced with quiet NaN so DXR marks the
-// triangle inactive rather than triggering a BVH builder TDR.
-constexpr uint32_t kMaxFinitePosBits = 0x501502F9u;
+// A non-finite component becomes a quiet NaN in X, the DXR inactive-vertex encoding.
+constexpr uint32_t kInfinityBits = 0x7F800000u;
 constexpr uint32_t kQuietNanBits = 0x7FC00000u;
 
 constexpr uint32_t kMaxSanitizeDispatchElements = 65535u * 64u;
 
-// Bound the owned snapshot for each public build call before recording any work.
-// 4096 is also the batch bound used by the LARP host path; the geometry limit
-// keeps the existing 64K descriptor ceiling across the snapshot.
-constexpr uint32_t kMaxBuildsPerCall = 4096u;
-constexpr uint32_t kMaxGeometriesPerCall = 65536u;
-constexpr uint32_t kMaxPostbuildInfoPerBuild = 16u;
-
 // Lease pool parameters (fence-retired via IsComExclusivelyOwned).
 constexpr uint64_t kMinLeaseBytes = 64ull * 1024ull;
-constexpr size_t kMaxInFlightBufferLeases = kMaxBuildsPerCall;
+constexpr size_t kMaxInFlightBufferLeases = 4096u;
 constexpr uint64_t kMaxLeaseSpareBytes = 12ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxUploadLeaseSpareBytes = 4ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxTlasLeaseSpareBytes = 12ull * 1024ull * 1024ull;
 constexpr uint64_t kIdleLeaseTrimFrames = 4ull;
-constexpr uint64_t kTlasStaleEvictFrames = 64ull;
-constexpr ULONGLONG kMinHwRtFrameAdvanceMs = 8ull;
 
 constexpr uint64_t AlignUp64K(uint64_t bytes) noexcept
 {
@@ -309,7 +301,7 @@ void SanitizeVbMain(uint3 tid : SV_DispatchThreadID)
         g_src.Load(byteAt + 4u),
         (g_mode >= 3u) ? g_src.Load(byteAt + 8u) : 0u);
     uint3 mag = pos & 0x7FFFFFFFu;
-    if (mag.x > 0x501502F9u || mag.y > 0x501502F9u || mag.z > 0x501502F9u) {
+    if (any(mag >= 0x7F800000u)) {
         pos = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
     }
     g_dst.Store3(vIdx * 12u, pos);
@@ -322,7 +314,7 @@ cbuffer Params : register(b0)
     uint g_numInstances;
     uint g_tableMask;
     uint g_srcBias;
-    uint g_reserved;
+    uint g_writeTriangleInstances;
 };
 ByteAddressBuffer g_src : register(t0);
 ByteAddressBuffer g_table : register(t1);
@@ -342,7 +334,7 @@ uint HashConsoleVa(uint lo, uint hi)
 [numthreads(64, 1, 1)]
 void RemapInstancesMain(uint3 tid : SV_DispatchThreadID)
 {
-    uint idx = tid.x;
+    uint idx = tid.y * (65535u * 64u) + tid.x;
     if (idx >= g_numInstances) {
         return;
     }
@@ -362,14 +354,16 @@ void RemapInstancesMain(uint3 tid : SV_DispatchThreadID)
     uint cHi = d3.w;
     uint hLo = 0u;
     uint hHi = 0u;
+    uint blasIndex = 0xFFFFFFFFu;
     bool found = false;
 
     if ((cLo | cHi) != 0u) {
         uint slot = HashConsoleVa(cLo, cHi) & g_tableMask;
         [loop]
-        for (uint step = 0u; step < 128u; ++step) {
+        for (uint step = 0u; step <= g_tableMask; ++step) {
             uint at = (slot + step) & g_tableMask;
-            uint4 entry = g_table.Load4(at * 16u);
+            uint entryOffset = at * (g_writeTriangleInstances != 0u ? 32u : 16u);
+            uint4 entry = g_table.Load4(entryOffset);
             if ((entry.x | entry.y) == 0u) {
                 break;
             }
@@ -377,6 +371,9 @@ void RemapInstancesMain(uint3 tid : SV_DispatchThreadID)
                 hLo = entry.z;
                 hHi = entry.w;
                 found = ((hLo | hHi) != 0u);
+                if (g_writeTriangleInstances != 0u) {
+                    blasIndex = g_table.Load(entryOffset + 16u);
+                }
                 break;
             }
         }
@@ -396,6 +393,10 @@ void RemapInstancesMain(uint3 tid : SV_DispatchThreadID)
     g_dst.Store4(dstOff + 16u, d1);
     g_dst.Store4(dstOff + 32u, d2);
     g_dst.Store4(dstOff + 48u, d3);
+    if (g_writeTriangleInstances != 0u) {
+        // RayQuery InstanceIndex is the ordinal of the native instance desc.
+        g_dst.Store(g_numInstances * 64u + idx * 4u, blasIndex);
+    }
 }
 )hlsl";
 
@@ -434,6 +435,20 @@ uint64_t NextLeaseBucket(uint64_t bytes) noexcept
         return b;
     }
     return std::bit_ceil(b);
+}
+
+bool CaptureTriangleSnapshots() noexcept
+{
+    static const bool enabled = [] {
+        namespace cache = translated_shader_cache;
+        wchar_t value[2]{};
+        // The override lets native fixtures exercise the snapshots without a
+        // title Shader Pack. A pack requesting them enables capture at build time.
+        if (GetEnvironmentVariableW(L"PC_COMPAT_D3D12_HWRT_TRIANGLES", value, 2u) == 1u &&
+            value[0] == L'1') return true;
+        return (cache::PackCache::DefaultInstance().Features() & cache::kFeatHwRtTrianglePositions) != 0u;
+    }();
+    return enabled;
 }
 
 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS MaskPcBuildFlags(
@@ -510,18 +525,19 @@ uint64_t DxrVertexElementBytes(DXGI_FORMAT fmt) noexcept
     switch (fmt) {
     case DXGI_FORMAT_R32G32B32_FLOAT:    return 12ull;
     case DXGI_FORMAT_R32G32_FLOAT:       return 8ull;
+    // DXR consumes XYZ only. A packed stream may omit the alpha component.
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
     case DXGI_FORMAT_R16G16B16A16_SNORM:
-    case DXGI_FORMAT_R16G16B16A16_UNORM: return 8ull;
+    case DXGI_FORMAT_R16G16B16A16_UNORM: return 6ull;
     case DXGI_FORMAT_R16G16_FLOAT:
     case DXGI_FORMAT_R16G16_SNORM:
     case DXGI_FORMAT_R16G16_UNORM:
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:  return 4ull;
     case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_SNORM:     return 4ull;
+    case DXGI_FORMAT_R8G8B8A8_SNORM:     return 3ull;
     case DXGI_FORMAT_R8G8_UNORM:
     case DXGI_FORMAT_R8G8_SNORM:         return 2ull;
-    default:                             return 12ull;
+    default:                             return 0ull;
     }
 }
 
@@ -540,9 +556,9 @@ void SanitizePositionCpu(float p[3]) noexcept
 {
     uint32_t bits[3]{};
     std::memcpy(bits, p, sizeof(bits));
-    if ((bits[0] & 0x7FFFFFFFu) > kMaxFinitePosBits ||
-        (bits[1] & 0x7FFFFFFFu) > kMaxFinitePosBits ||
-        (bits[2] & 0x7FFFFFFFu) > kMaxFinitePosBits) {
+    if ((bits[0] & 0x7FFFFFFFu) >= kInfinityBits ||
+        (bits[1] & 0x7FFFFFFFu) >= kInfinityBits ||
+        (bits[2] & 0x7FFFFFFFu) >= kInfinityBits) {
         const uint32_t nan3[3]{kQuietNanBits, kQuietNanBits, kQuietNanBits};
         std::memcpy(p, nan3, sizeof(nan3));
     }
@@ -580,7 +596,7 @@ bool DecodeMeshletIndexBufferCore(
     const uint32_t numMeshlets = hdr[0] & 0x1FFFFu;
     const uint32_t numPackedTris = hdr[1];
     const uint32_t tris = (std::min)(reqTris, numPackedTris);
-    if (numMeshlets == 0u || tris == 0u || numMeshlets > 0x20000u || numPackedTris > 0x400000u) {
+    if (numMeshlets == 0u || tris == 0u) {
         return false;
     }
 
@@ -588,6 +604,9 @@ bool DecodeMeshletIndexBufferCore(
     const uint64_t packedTrisOff = 12ull + meshletBytes;
     const uint64_t packedTrisBytes = static_cast<uint64_t>(numPackedTris) * 4ull;
     const uint64_t vertexIndicesOff = packedTrisOff + packedTrisBytes;
+    if (vertexIndicesOff > UINT64_MAX - base) {
+        return false;
+    }
 
     std::vector<uint32_t> meshletHdrs(static_cast<size_t>(numMeshlets) * 4u);
     if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
@@ -620,7 +639,7 @@ bool DecodeMeshletIndexBufferCore(
             maxViIdx = endIdx;
         }
     }
-    if (maxViIdx == 0u || maxViIdx > 0x20100u) {
+    if (maxViIdx == 0u) {
         return false;
     }
 
@@ -629,14 +648,18 @@ bool DecodeMeshletIndexBufferCore(
     std::vector<uint16_t> viTable(maxViIdx, 0u);
     size_t viCount = 0u;
     const size_t totalViBytes = static_cast<size_t>(maxViIdx) * sizeof(uint16_t);
+    const uint64_t vertexIndicesVa = base + vertexIndicesOff;
+    if (totalViBytes > UINT64_MAX - vertexIndicesVa) {
+        return false;
+    }
     if (pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
-            base + vertexIndicesOff, viTable.data(), totalViBytes)) {
+            vertexIndicesVa, viTable.data(), totalViBytes)) {
         viCount = maxViIdx;
     } else {
         uint8_t* const dstBytes = reinterpret_cast<uint8_t*>(viTable.data());
         size_t copiedBytes = 0u;
         while (copiedBytes < totalViBytes) {
-            const uint64_t curVa = base + vertexIndicesOff + copiedBytes;
+            const uint64_t curVa = vertexIndicesVa + copiedBytes;
             const size_t toPageEnd = 4096u - static_cast<size_t>(curVa & 4095ull);
             const size_t step = (std::min)(toPageEnd, totalViBytes - copiedBytes);
             if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
@@ -721,7 +744,7 @@ bool DecodeQuant24VertexBufferCpu(
 {
     outStageOffset = 0ull;
     const uint64_t stride = (std::max)(rawStride & 0x7FFFull, 8ull);
-    if (vbVa < 0x10020ull || vertexCount == 0u || vertexCount > 0x400000u) {
+    if (vbVa < 0x10020ull || vertexCount == 0u) {
         return false;
     }
     uint32_t hdr[8]{};
@@ -740,38 +763,51 @@ bool DecodeQuant24VertexBufferCpu(
     }
 
     const uint64_t srcBytes = static_cast<uint64_t>(vertexCount - 1u) * stride + 8ull;
-    if (srcBytes > 128ull * 1024ull * 1024ull) {
-        return false;
-    }
-    std::vector<uint8_t> rawVb(static_cast<size_t>(srcBytes));
-    if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(vbVa, rawVb.data(), rawVb.size())) {
+    const size_t originalStageSize = stage.size();
+    const size_t padding = (16u - (originalStageSize & 15u)) & 15u;
+    if (srcBytes > UINT64_MAX - vbVa || stage.max_size() - originalStageSize < padding ||
+        vertexCount > (stage.max_size() - originalStageSize - padding) / 12u) {
         return false;
     }
 
+    // Decode directly into the upload staging vector. The temporary copy is
+    // a block of source vertices, independent of the geometry's total size.
+    const size_t verticesPerBlock = 65536u / static_cast<size_t>(stride);
+    const size_t firstBlockVertices = (std::min)(size_t{vertexCount}, verticesPerBlock);
+    std::vector<uint8_t> rawVb((firstBlockVertices - 1u) * static_cast<size_t>(stride) + 8u);
     AppendAligned16(stage, outStageOffset);
-    const size_t startSize = stage.size();
-    stage.resize(startSize + static_cast<size_t>(vertexCount) * 12u);
-    float* dst = reinterpret_cast<float*>(stage.data() + startSize);
-
-    for (uint32_t i = 0u; i < vertexCount; ++i) {
-        uint32_t words[2]{};
-        std::memcpy(words, rawVb.data() + static_cast<size_t>(i) * static_cast<size_t>(stride), sizeof(words));
-        const uint32_t q0 = words[0] >> 8u;
-        const uint32_t q1 = ((words[1] & 0xFFFFu) << 8u) | (words[0] & 0xFFu);
-        const uint32_t q2 = words[1] >> 16u;
-        const float a = std::fma(scale[0], static_cast<float>(q0), bias[0]);
-        const float b = std::fma(scale[1], static_cast<float>(q1), bias[1]);
-        const float c = std::fma(scale[2], static_cast<float>(q2), bias[2]);
-        float pos[3]{};
-        if (swizzle == 0u) {
-            pos[0] = c; pos[1] = b; pos[2] = a;
-        } else if (swizzle == 1u) {
-            pos[0] = b; pos[1] = c; pos[2] = a;
-        } else {
-            pos[0] = a; pos[1] = b; pos[2] = c;
+    for (size_t decoded = 0u; decoded < vertexCount;) {
+        const size_t block = (std::min)(verticesPerBlock, size_t{vertexCount} - decoded);
+        const size_t blockBytes = (block - 1u) * static_cast<size_t>(stride) + 8u;
+        if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
+                vbVa + decoded * stride, rawVb.data(), blockBytes)) {
+            stage.resize(originalStageSize);
+            outStageOffset = 0ull;
+            return false;
         }
-        SanitizePositionCpu(pos);
-        std::memcpy(dst + static_cast<size_t>(i) * 3u, pos, sizeof(pos));
+        const size_t startSize = stage.size();
+        stage.resize(startSize + block * 12u);
+        for (size_t i = 0u; i < block; ++i) {
+            uint32_t words[2]{};
+            std::memcpy(words, rawVb.data() + i * static_cast<size_t>(stride), sizeof(words));
+            const uint32_t q0 = words[0] >> 8u;
+            const uint32_t q1 = ((words[1] & 0xFFFFu) << 8u) | (words[0] & 0xFFu);
+            const uint32_t q2 = words[1] >> 16u;
+            const float a = std::fma(scale[0], static_cast<float>(q0), bias[0]);
+            const float b = std::fma(scale[1], static_cast<float>(q1), bias[1]);
+            const float c = std::fma(scale[2], static_cast<float>(q2), bias[2]);
+            float pos[3]{};
+            if (swizzle == 0u) {
+                pos[0] = c; pos[1] = b; pos[2] = a;
+            } else if (swizzle == 1u) {
+                pos[0] = b; pos[1] = c; pos[2] = a;
+            } else {
+                pos[0] = a; pos[1] = b; pos[2] = c;
+            }
+            SanitizePositionCpu(pos);
+            std::memcpy(stage.data() + startSize + i * 12u, pos, sizeof(pos));
+        }
+        decoded += block;
     }
     return true;
 }
@@ -793,6 +829,13 @@ struct OwnedGeometry {
     uint64_t aabbBytes = 0ull;
 };
 
+uint32_t ConsoleTriangleVertexStride(const OwnedGeometry& geometry) noexcept
+{
+    const uint32_t stride = static_cast<uint32_t>(geometry.vertexStride);
+    // In meshlet geometry the console reserves bit 15 for winding, not stride.
+    return geometry.indexFormat == kConsoleMeshletIndexFormat ? stride & ~0x8000u : stride;
+}
+
 struct OwnedBuildRequest {
     uint64_t destVa = 0ull;
     uint64_t sourceVa = 0ull;
@@ -806,16 +849,25 @@ struct OwnedBuildRequest {
 };
 
 template <typename T>
-HRESULT CaptureTitleArray(const T* src, uint32_t count, uint32_t limit, std::vector<T>& out)
+HRESULT CaptureTitleArray(const T* src, size_t count, std::vector<T>& out)
 {
     out.clear();
     if (count == 0u) return S_OK;
-    if (!src || count > limit) return E_INVALIDARG;
-    const size_t bytes = static_cast<size_t>(count) * sizeof(T);
-    if (bytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(src)) return E_INVALIDARG;
-    out.resize(count);
-    if (!FastSehCopyCurrentProcessMemory(out.data(), src, bytes)) {
-        return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(src);
+    if (!src || count > out.max_size() || count > (UINTPTR_MAX - base) / sizeof(T)) {
+        return E_INVALIDARG;
+    }
+    // Snapshot each block before growing the next one. An unreadable input can
+    // declare any count, but cannot force a full allocation before its first fault.
+    constexpr size_t blockElements = (std::max)(size_t{1u}, size_t{65536u} / sizeof(T));
+    for (size_t copied = 0u; copied < count;) {
+        const size_t block = (std::min)(blockElements, count - copied);
+        out.resize(copied + block);
+        const auto* source = reinterpret_cast<const void*>(base + copied * sizeof(T));
+        if (!FastSehCopyCurrentProcessMemory(out.data() + copied, source, block * sizeof(T))) {
+            return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+        }
+        copied += block;
     }
     return S_OK;
 }
@@ -834,21 +886,23 @@ bool ValidateAabbSpan(OwnedGeometry& geometry) noexcept
     return geometry.aabbBytes - 1ull <= UINT64_MAX - geometry.aabbStart;
 }
 
-HRESULT CopyXboxGeometries(const XboxBuildInputs& inputs, uint32_t limit, std::vector<OwnedGeometry>& out)
+HRESULT CopyXboxGeometries(const XboxBuildInputs& inputs, std::vector<OwnedGeometry>& out)
 {
     if (inputs.numDescs == 0u) return S_OK;
-    if (inputs.numDescs > limit || inputs.descs == 0ull || inputs.descsLayout > 1u) return E_INVALIDARG;
+    if (inputs.numDescs > D3D12_RAYTRACING_MAX_GEOMETRIES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE ||
+        inputs.descs == 0ull || inputs.descsLayout > 1u) return E_INVALIDARG;
     const auto source = reinterpret_cast<const void*>(static_cast<uintptr_t>(inputs.descs));
     std::vector<XboxGeometryDesc> descriptions;
     std::vector<const XboxGeometryDesc*> pointers;
     const bool arrayOfPointers = inputs.descsLayout == 1u;
     const HRESULT snapshotHr = arrayOfPointers
-        ? CaptureTitleArray(static_cast<const XboxGeometryDesc* const*>(source), inputs.numDescs, limit, pointers)
-        : CaptureTitleArray(static_cast<const XboxGeometryDesc*>(source), inputs.numDescs, limit, descriptions);
+        ? CaptureTitleArray(static_cast<const XboxGeometryDesc* const*>(source), inputs.numDescs, pointers)
+        : CaptureTitleArray(static_cast<const XboxGeometryDesc*>(source), inputs.numDescs, descriptions);
     if (FAILED(snapshotHr)) return snapshotHr;
 
     out.reserve(inputs.numDescs);
-    uint64_t totalAabbs = 0ull;
+    uint64_t totalPrimitives = 0ull;
+    bool batchHasAabbs = false;
     std::vector<size_t> nullIndices;
     for (uint32_t i = 0u; i < inputs.numDescs; ++i) {
         XboxGeometryDesc g{};
@@ -867,6 +921,7 @@ HRESULT CopyXboxGeometries(const XboxBuildInputs& inputs, uint32_t limit, std::v
         }
         OwnedGeometry og{};
         og.flags = g.flags & 0x3u;
+        uint64_t primitiveCount = 0ull;
         if (g.kind == 0u) {
             og.isTriangles = true;
             og.transform3x4 = g.data[0];
@@ -877,23 +932,24 @@ HRESULT CopyXboxGeometries(const XboxBuildInputs& inputs, uint32_t limit, std::v
             og.indexBuffer = g.data[3];
             og.vertexBuffer = g.data[4];
             og.vertexStride = g.data[5];
+            primitiveCount = (og.indexCount ? og.indexCount : og.vertexCount) / 3u;
         } else if (g.kind == 1u) {
             og.isTriangles = false;
             og.aabbCount = g.data[0];
             og.aabbStart = g.data[1];
             og.aabbStride = g.data[2];
-            if (!ValidateAabbSpan(og) ||
-                og.aabbCount > D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE -
-                    totalAabbs) {
-                return E_INVALIDARG;
-            }
-            totalAabbs += og.aabbCount;
+            if (!ValidateAabbSpan(og)) return E_INVALIDARG;
+            primitiveCount = og.aabbCount;
+            batchHasAabbs = batchHasAabbs || primitiveCount != 0ull;
         } else {
             return E_INVALIDARG;
         }
+        if (primitiveCount > D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE -
+                totalPrimitives) return E_INVALIDARG;
+        totalPrimitives += primitiveCount;
         out.push_back(og);
     }
-    if (totalAabbs != 0ull) {
+    if (batchHasAabbs) {
         for (size_t idx : nullIndices) {
             out[idx].isTriangles = false;
         }
@@ -902,7 +958,7 @@ HRESULT CopyXboxGeometries(const XboxBuildInputs& inputs, uint32_t limit, std::v
 }
 
 HRESULT CaptureBuildRequest(
-    const XboxBuildDesc& desc, bool rehydrate, uint32_t& remainingGeometries, OwnedBuildRequest& out)
+    const XboxBuildDesc& desc, bool rehydrate, OwnedBuildRequest& out)
 {
     if (desc.inputs.kind > 1u || (rehydrate && desc.inputs.kind == 0u)) return E_INVALIDARG;
     out.destVa = desc.destVa;
@@ -920,9 +976,7 @@ HRESULT CaptureBuildRequest(
         out.instanceDescsVa = desc.inputs.descs;
         return S_OK;
     }
-    const HRESULT geometryHr = CopyXboxGeometries(desc.inputs, remainingGeometries, out.geometries);
-    if (SUCCEEDED(geometryHr)) remainingGeometries -= desc.inputs.numDescs;
-    return geometryHr;
+    return CopyXboxGeometries(desc.inputs, out.geometries);
 }
 
 HRESULT CaptureBatchedBuildRequests(
@@ -930,19 +984,16 @@ HRESULT CaptureBatchedBuildRequests(
 try
 {
     std::vector<XboxBatchedBuildDesc2> batch;
-    const HRESULT batchHr = CaptureTitleArray(descs, count, kMaxBuildsPerCall, batch);
+    const HRESULT batchHr = CaptureTitleArray(descs, count, batch);
     if (FAILED(batchHr)) return batchHr;
-    uint32_t remainingGeometries = kMaxGeometriesPerCall;
     out.reserve(count);
     std::vector<XboxPostbuildDesc> postbuild;
     for (const auto& item : batch) {
         OwnedBuildRequest request{};
-        const HRESULT requestHr = CaptureBuildRequest(item.desc, false, remainingGeometries, request);
+        const HRESULT requestHr = CaptureBuildRequest(item.desc, false, request);
         if (FAILED(requestHr)) return requestHr;
-        // Preserve the existing 16-entry host postbuild reporting limit.
-        const uint32_t postbuildCount = (std::min)(item.numPostbuildInfoDescs, kMaxPostbuildInfoPerBuild);
         const HRESULT postbuildHr = CaptureTitleArray(
-            item.postbuildInfoDescs, postbuildCount, kMaxPostbuildInfoPerBuild, postbuild);
+            item.postbuildInfoDescs, item.numPostbuildInfoDescs, postbuild);
         if (FAILED(postbuildHr)) return postbuildHr;
         for (const auto& post : postbuild) {
             request.postbuild.emplace_back(post.destBuffer, post.infoType);
@@ -1247,8 +1298,13 @@ using BlasLease = std::shared_ptr<pc_compat::memory::AsSlabPool::Lease>;
 // table generation's slice holds across builds and copies; retaining the slab
 // resource alone would not prevent a particular 256-byte range being recycled.
 struct BlasDependencies {
-    explicit BlasDependencies(std::vector<BlasLease> snapshot) noexcept
+    using TableLease = ScarlettDescriptorBridge::DynamicTableLease;
+    BlasDependencies(std::vector<BlasLease> snapshot,
+        std::vector<ComPtr<ID3D12Resource>> triangleResources,
+        std::vector<NativeBlasGeometryView> views) noexcept
         : leases(std::move(snapshot)),
+          triangleOwners(std::move(triangleResources)),
+          triangleViews(std::move(views)),
           trackedBytes(HwRtMemoryTelemetryEnabled() ? leases.capacity() * sizeof(BlasLease) : 0u)
     {
         if (trackedBytes) g_hwrtPinnedBlasVectorBytes.fetch_add(trackedBytes, std::memory_order_relaxed);
@@ -1260,7 +1316,36 @@ struct BlasDependencies {
     }
 
     const std::vector<BlasLease> leases;
+    const std::vector<ComPtr<ID3D12Resource>> triangleOwners;
+    const std::vector<NativeBlasGeometryView> triangleViews;
     const uint64_t trackedBytes;
+
+    // The table's slots have the order of the immutable remap snapshot.
+    // A retained TLAS keeps its raw bindings alive through queue retirement.
+    bool BindGeometry(const ScarlettDescriptorBridge& descriptors, ID3D12DescriptorHeap* heap,
+        uint32_t& base) const noexcept
+    try {
+        if (!heap || triangleViews.empty()) return false;
+        std::lock_guard<std::mutex> lock(descriptorMutex);
+        auto& entry = descriptorTables[heap];
+        if (!entry.second) {
+            entry.second = descriptors.LeaseHwRtGeometryViews(heap, triangleViews);
+            if (!entry.second) {
+                descriptorTables.erase(heap);
+                return false;
+            }
+            // Pin the heap identity explicitly for the map's pointer key.
+            entry.first = heap;
+        }
+        base = entry.second->BaseIndex();
+        return true;
+    } catch (...) {
+        return false;
+    }
+
+    mutable std::mutex descriptorMutex;
+    mutable std::unordered_map<ID3D12DescriptorHeap*,
+        std::pair<ComPtr<ID3D12DescriptorHeap>, ComPtr<TableLease>>> descriptorTables;
 };
 
 // DXR reports the scratch requirement for all updates during the original
@@ -1317,34 +1402,36 @@ struct HostAsEntry final : Microsoft::WRL::RuntimeClass<
     std::shared_ptr<CompactionReadbackBatch> compactionReadback;
     size_t compactionSlot = 0u;
     uint32_t geomCount = 0u;
+    uint32_t instanceCount = 0u;
     std::shared_ptr<const BlasPrebuild> blasPrebuild;
-    std::atomic<uint64_t> lastTouchedFrame{0ull};
     std::shared_ptr<const BlasDependencies> blasDependencies;
+    // BLAS: packed normalized object-space vertices. TLAS: its native instance
+    // buffer, with BLAS ordinals appended after the last instance desc.
+    ComPtr<ID3D12Resource> triangleData;
+    uint64_t triangleDataBytes = 0ull;
+    D3D12_GPU_VIRTUAL_ADDRESS triangleInstancesGpuVa = 0ull;
     bool queuedForRecycle = false; // asMutex_; aliases enqueue a TLAS backing only once.
 
     ~HostAsEntry() noexcept
     {
+        pool_core::SafeReleaseComOnTeardown(triangleData);
         pool_core::SafeReleaseComOnTeardown(resource);
     }
 };
 
-constexpr bool ShouldRetireTlasTitleBinding(
-    bool hasToken, bool tokenCurrent, bool advancedActiveFrame,
-    uint64_t activeFrame, uint64_t lastTouched) noexcept
+NativeTlasBinding DescribeNativeTlas(const HostAsEntry& version) noexcept
 {
-    if (hasToken) return !tokenCurrent;
-    return advancedActiveFrame && activeFrame >= lastTouched &&
-        activeFrame - lastTouched >= kTlasStaleEvictFrames;
+    NativeTlasBinding out{};
+    out.gpuVa = version.gpuVa;
+    out.triangleInstancesGpuVa = version.triangleInstancesGpuVa;
+    if (version.triangleInstancesGpuVa) {
+        out.triangleInstances = {version.triangleData.Get(),
+            uint64_t{version.instanceCount} * sizeof(D3D12_RAYTRACING_INSTANCE_DESC),
+            uint64_t{version.instanceCount} * sizeof(uint32_t)};
+    }
+    if (version.blasDependencies) out.triangleBlases = version.blasDependencies->triangleViews;
+    return out;
 }
-
-// The tracked owner lifetime overrides age; the fallback retains its original
-// active-frame threshold and ignores present-only ticks or a younger clock.
-static_assert(!ShouldRetireTlasTitleBinding(true, true, true, kTlasStaleEvictFrames + 10, 10));
-static_assert(ShouldRetireTlasTitleBinding(true, false, false, 10, 10));
-static_assert(!ShouldRetireTlasTitleBinding(false, false, true, kTlasStaleEvictFrames + 9, 10));
-static_assert(ShouldRetireTlasTitleBinding(false, false, true, kTlasStaleEvictFrames + 10, 10));
-static_assert(!ShouldRetireTlasTitleBinding(false, false, false, kTlasStaleEvictFrames + 10, 10));
-static_assert(!ShouldRetireTlasTitleBinding(false, false, true, 9, 10));
 
 struct TlasTitleBinding {
     std::weak_ptr<ScarlettResourceAddressRegistry> registry;
@@ -1372,20 +1459,13 @@ struct TlasTitleBinding {
 
     [[nodiscard]] bool IsCurrent() const noexcept
     {
-        if (!token) return true; // No registered owner; keep the existing age policy.
+        if (!token) return true; // XMem invalidation and title replacement retire these keys.
         const auto owner = registry.lock();
         ScarlettResourceAddressRegistry::SpanMetadata now{};
         return owner && owner->TryPeekAnyMetadata(
             base, now, D3D12_RESOURCE_DIMENSION_BUFFER) && now.exactBase && now.token == token;
     }
 
-    [[nodiscard]] bool ShouldRetire(
-        bool advancedActiveFrame, uint64_t activeFrame, uint64_t lastTouched) const noexcept
-    {
-        const bool hasToken = token != 0ull;
-        return ShouldRetireTlasTitleBinding(
-            hasToken, hasToken && IsCurrent(), advancedActiveFrame, activeFrame, lastTouched);
-    }
 };
 
 struct AsMapBinding {
@@ -1580,7 +1660,7 @@ public:
             hostInputs.InstanceDescs = 0ull;
         } else {
             std::vector<OwnedGeometry> geoms;
-            if (FAILED(CopyXboxGeometries(inp, kMaxGeometriesPerCall, geoms))) return;
+            if (FAILED(CopyXboxGeometries(inp, geoms))) return;
             hostGeoms.reserve(geoms.size());
             for (const auto& g : geoms) {
                 if (g.isTriangles) {
@@ -1607,7 +1687,7 @@ public:
                     d.Triangles.VertexBuffer.StrideInBytes =
                         (g.vertexFormat == kConsoleQuant24VertexFormat || IsFloat32VertexFormat(g.vertexFormat))
                             ? 12ull
-                            : (std::max)(g.vertexStride & 0x7FFFull, DxrVertexElementBytes(vfmt));
+                            : ConsoleTriangleVertexStride(g);
                     hostGeoms.push_back(d);
                 } else {
                     if (g.aabbBytes == 0ull) continue;
@@ -1675,7 +1755,6 @@ public:
         }
 
         ScopedExternalNativeComputePass pass(recording.notifier.Get());
-        cmdlist::MarkListDirty(scList, cmdlist::kDirtyCompute);
         scList->NotifyIndirectClampBarrierOrWrite(nullptr, /*marksUnrestoredDefaultWrite=*/false);
         const std::span<const OwnedBuildRequest> orderedRequests(requests);
         size_t blasStart = 0u;
@@ -1698,7 +1777,7 @@ public:
     try
     {
         if (numDescs == 0u) return S_OK;
-        if (!xboxCmdList || !descs || numDescs > kMaxBuildsPerCall) return E_INVALIDARG;
+        if (!xboxCmdList || !descs) return E_INVALIDARG;
         auto* const scList = FindScarlettCommandListSeh(xboxCmdList);
         HwRtRecording recording;
         const HRESULT recordingHr = recording.Open(scList);
@@ -1709,8 +1788,7 @@ public:
         const HRESULT deviceHr = list4->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()));
         if (FAILED(deviceHr)) return deviceHr;
         if (!dev) return E_FAIL;
-        if (!CheckDeviceTier11(dev.Get())) return DXGI_ERROR_UNSUPPORTED;
-        if (!EnsureReady(dev.Get())) return E_FAIL;
+        if (!EnsureReady(dev.Get())) return CheckDeviceTier11(dev.Get()) ? E_FAIL : DXGI_ERROR_UNSUPPORTED;
 
         ComPtr<ID3D12Device5> dev5;
         {
@@ -1720,19 +1798,17 @@ public:
         }
 
         std::vector<XboxBuildDesc> descriptions;
-        const HRESULT captureHr = CaptureTitleArray(descs, numDescs, kMaxBuildsPerCall, descriptions);
+        const HRESULT captureHr = CaptureTitleArray(descs, numDescs, descriptions);
         if (FAILED(captureHr)) return captureHr;
         std::vector<OwnedBuildRequest> blasRun;
         blasRun.reserve(numDescs);
-        uint32_t remainingGeometries = kMaxGeometriesPerCall;
         for (const auto& desc : descriptions) {
             OwnedBuildRequest req{};
-            const HRESULT requestHr = CaptureBuildRequest(desc, true, remainingGeometries, req);
+            const HRESULT requestHr = CaptureBuildRequest(desc, true, req);
             if (FAILED(requestHr)) return requestHr;
             blasRun.push_back(std::move(req));
         }
         ScopedExternalNativeComputePass pass(recording.notifier.Get());
-        cmdlist::MarkListDirty(scList, cmdlist::kDirtyCompute);
         scList->NotifyIndirectClampBarrierOrWrite(nullptr, /*marksUnrestoredDefaultWrite=*/false);
         const HRESULT buildHr = ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4, blasRun);
         if (FAILED(buildHr)) {
@@ -1830,14 +1906,36 @@ public:
         dstEntry->allowUpdate = srcEntry->allowUpdate;
         dstEntry->allowCompaction = srcEntry->allowCompaction && !compact;
         dstEntry->geomCount = srcEntry->geomCount;
+        dstEntry->instanceCount = srcEntry->instanceCount;
         if (!compact) dstEntry->blasPrebuild = srcEntry->blasPrebuild;
-        dstEntry->lastTouchedFrame = srcEntry->isTlas
-            ? hwrtActiveFrame_.load(std::memory_order_relaxed)
-            : currentFrame_.load(std::memory_order_relaxed);
         dstEntry->blasDependencies = srcEntry->blasDependencies;
+        dstEntry->triangleData = srcEntry->triangleData;
+        dstEntry->triangleDataBytes = srcEntry->triangleDataBytes;
+        dstEntry->triangleInstancesGpuVa = srcEntry->triangleInstancesGpuVa;
+        // TLAS instance tables are immutable. An updatable BLAS, however,
+        // can change in place after a native clone or compact copy.
+        const bool copyTriangles = !srcEntry->isTlas && srcEntry->allowUpdate && srcEntry->triangleData;
+        if (copyTriangles) {
+            dstEntry->triangleData.Reset();
+            if (FAILED(memory::CardBufferHeapPool::Instance().CreatePlacedBuffer(dev.Get(),
+                    dstEntry->triangleDataBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON, memory::CardBufferBudgetPool::RayTracing,
+                    dstEntry->triangleData))) return;
+        }
         if (!RetainOnCmdList(scList, srcEntry.Get()) || !RetainOnCmdList(scList, dstEntry.Get())) return;
 
         ScopedExternalNativeComputePass pass(recording.notifier.Get());
+        if (copyTriangles) {
+            auto* const src = srcEntry->triangleData.Get();
+            auto* const dst = dstEntry->triangleData.Get();
+            D3D12_RESOURCE_BARRIER barriers[]{
+                translated_detail::MakeTransitionBarrier(src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                translated_detail::MakeTransitionBarrier(dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+            list4->ResourceBarrier(_countof(barriers), barriers);
+            list4->CopyBufferRegion(dst, 0ull, src, 0ull, dstEntry->triangleDataBytes);
+            for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            list4->ResourceBarrier(_countof(barriers), barriers);
+        }
         list4->CopyRaytracingAccelerationStructure(dstGpuVa, srcEntry->gpuVa, copyMode);
         const D3D12_RESOURCE_BARRIER uavB = translated_detail::MakeUavBarrier(dstEntry->resource.Get());
         list4->ResourceBarrier(1u, &uavB);
@@ -1853,9 +1951,11 @@ public:
         ID3D12Device* device,
         uint64_t consoleTlasVa,
         scarlett_compute::ComputeCommandRecording& recording,
-        D3D12_GPU_VIRTUAL_ADDRESS& outGpuVa) noexcept
+        NativeTlasBinding& out,
+        const ScarlettDescriptorBridge* triangleDescriptors = nullptr,
+        ID3D12DescriptorHeap* visibleHeap = nullptr) noexcept
     {
-        outGpuVa = 0ull;
+        out = {};
         if (!EnsureReady(device)) return false;
 
         uint64_t aliasTlasVa = 0ull;
@@ -1865,13 +1965,24 @@ public:
             if (binding && binding->tlasTitle.IsCurrent()) {
                 const auto& version = binding->version;
                 if (version && version->isTlas && version->resource && version->gpuVa != 0ull) {
-                    version->lastTouchedFrame.store(
-                        hwrtActiveFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
                     if (!recording.RetainExternalObject(version.Get())) {
                         tlasResolveFails_.fetch_add(1ull, std::memory_order_relaxed);
                         return false;
                     }
-                    outGpuVa = version->gpuVa;
+                    out = DescribeNativeTlas(*version.Get());
+                    const auto* dependencies = version->blasDependencies.get();
+                    if (triangleDescriptors) {
+                        const bool hasInstances = version->instanceCount != 0u;
+                        lock.unlock(); // Descriptors have their own allocator locks.
+                        if (hasInstances ? (!out.triangleInstancesGpuVa ||
+                                (dependencies && !dependencies->triangleViews.empty() &&
+                                 !dependencies->BindGeometry(*triangleDescriptors, visibleHeap, out.geometryHeapBase)))
+                            : !ResolveEmptyTriangleInstances(device, recording, out)) {
+                            out = {};
+                            tlasResolveFails_.fetch_add(1ull, std::memory_order_relaxed);
+                            return false;
+                        }
+                    }
                     tlasResolveHits_.fetch_add(1ull, std::memory_order_relaxed);
                     return true;
                 }
@@ -1882,7 +1993,12 @@ public:
         std::lock_guard<std::mutex> lock(initMutex_);
         if (device_.Get() == device && EnsureDummyTlasLocked() && dummyTlas_ &&
             recording.RetainExternalObject(dummyTlas_.Get())) {
-            outGpuVa = dummyTlasGpuVa_;
+            out.gpuVa = dummyTlasGpuVa_;
+            if (triangleDescriptors && !ResolveEmptyTriangleInstancesLocked(recording, out)) {
+                out = {};
+                tlasResolveFails_.fetch_add(1ull, std::memory_order_relaxed);
+                return false;
+            }
             const uint64_t missN = tlasResolveMisses_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
             if (missN <= 8ull && pc_compat::TraceEnabled()) {
                 uint64_t liveTlasCount = 0ull;
@@ -1906,6 +2022,91 @@ public:
         return false;
     }
 
+    bool ResolveEmptyTriangleInstances(ID3D12Device* device,
+        scarlett_compute::ComputeCommandRecording& recording, NativeTlasBinding& out) noexcept
+    {
+        std::lock_guard<std::mutex> lock(initMutex_);
+        return device_.Get() == device && ResolveEmptyTriangleInstancesLocked(recording, out);
+    }
+
+    bool ResolveEmptyTriangleInstancesLocked(
+        scarlett_compute::ComputeCommandRecording& recording, NativeTlasBinding& out) noexcept
+    {
+        if (!dummyTriangleInstances_) {
+            auto upload = AcquireUpload(device_.Get(), sizeof(uint32_t));
+            if (!upload.resource) return false;
+            const uint32_t missing = UINT32_MAX;
+            std::memcpy(upload.mapped, &missing, sizeof(missing));
+            dummyTriangleInstances_ = std::move(upload.resource);
+        }
+        if (!recording.RetainExternalObject(dummyTriangleInstances_.Get())) return false;
+        out.triangleInstancesGpuVa = dummyTriangleInstances_->GetGPUVirtualAddress();
+        out.triangleInstances = {dummyTriangleInstances_.Get(), 0ull, sizeof(uint32_t)};
+        return out.triangleInstancesGpuVa != 0ull;
+    }
+
+    uint64_t TlasMapGeneration() const noexcept
+    {
+        return tlasMapVersion_.load(std::memory_order_acquire);
+    }
+
+    bool SnapshotDynamicTlasBindings(
+        ID3D12Device* device, std::vector<DynamicTlasBinding>& bindings) noexcept
+    try {
+        bindings.clear();
+        if (!EnsureReady(device)) return false;
+        struct Captured {
+            uint64_t key;
+            uint64_t versionTitleVa;
+            ComPtr<HostAsEntry> version;
+        };
+        std::vector<Captured> captured;
+        {
+            std::shared_lock<std::shared_mutex> lock(asMutex_);
+            if (readyDevice_.load(std::memory_order_relaxed) != device) return false;
+            captured.reserve(liveTlasKeys_.size() * 2u);
+            for (uint64_t va : liveTlasKeys_) {
+                const auto& binding = asMap_.at(va);
+                if (!binding.tlasTitle.IsCurrent()) continue;
+                captured.push_back({va, va, binding.version});
+                if (const uint64_t alias = binding.version->aliasConsoleVa;
+                    alias && !asMap_.contains(alias)) {
+                    captured.push_back({alias, va, binding.version});
+                }
+            }
+        }
+        std::sort(captured.begin(), captured.end(), [](const Captured& a, const Captured& b) {
+            return a.key < b.key;
+        });
+        bindings.reserve(captured.size());
+        for (auto first = captured.begin(); first != captured.end();) {
+            const auto last = std::find_if(first + 1, captured.end(), [&](const Captured& other) {
+                return other.key != first->key;
+            });
+            auto chosen = first;
+            if (!std::all_of(first + 1, last, [&](const Captured& other) {
+                    return other.version.Get() == first->version.Get();
+                })) {
+                // Only ambiguous aliases need another lookup. Match the same
+                // reverse address that the scalar resolver would select.
+                const uint64_t ownerVa = TryAliasConsoleVa(first->key);
+                chosen = std::find_if(first, last, [&](const Captured& entry) { return entry.versionTitleVa == ownerVa; });
+            }
+            if (chosen != last) {
+                DynamicTlasBinding row{};
+                row.titleVa = chosen->key;
+                row.binding = DescribeNativeTlas(*chosen->version.Get());
+                row.version = std::move(chosen->version);
+                bindings.push_back(std::move(row));
+            }
+            first = last;
+        }
+        return true;
+    } catch (...) {
+        bindings.clear();
+        return false;
+    }
+
     void OnFramePresented(uint64_t frameIndex) noexcept
     try
     {
@@ -1914,49 +2115,24 @@ public:
             : (currentFrame_.load(std::memory_order_relaxed) + 1ull);
         currentFrame_.store(curFrame, std::memory_order_release);
 
-        // Advance TLAS staleness clock ONLY when HWRT actually built a new TLAS
-        // AND at least kMinHwRtFrameAdvanceMs elapsed since the prior advance so
-        // interleaved 1 ms UI PresentX bursts (and shader ResolveTlas hits) never
-        // multi-increment hwrtActiveFrame_ and evict live scene TLASes.
-        const uint64_t tlasBuildsNow = tlasBuildCount_.load(std::memory_order_relaxed);
-        uint64_t prevTlasBuilds = lastObservedTlasBuilds_.load(std::memory_order_relaxed);
-        bool advancedActiveHwRtFrame = false;
-        uint64_t curActiveHwRtFrame = hwrtActiveFrame_.load(std::memory_order_relaxed);
-        if (tlasBuildsNow > prevTlasBuilds) {
-            const ULONGLONG nowMs = ::GetTickCount64();
-            const ULONGLONG prevAdvanceMs = lastHwRtFrameAdvanceMs_.load(std::memory_order_relaxed);
-            if (prevAdvanceMs == 0ull || (nowMs >= prevAdvanceMs && (nowMs - prevAdvanceMs) >= kMinHwRtFrameAdvanceMs)) {
-                if (lastObservedTlasBuilds_.compare_exchange_strong(
-                        prevTlasBuilds, tlasBuildsNow, std::memory_order_acq_rel)) {
-                    lastHwRtFrameAdvanceMs_.store(nowMs, std::memory_order_relaxed);
-                    curActiveHwRtFrame = hwrtActiveFrame_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
-                    advancedActiveHwRtFrame = true;
-                }
-            }
-        }
-
         uavLeasePool_.Sweep(curFrame, kIdleLeaseTrimFrames);
         tlasLeasePool_.Sweep(curFrame, kIdleLeaseTrimFrames);
 
         std::vector<ComPtr<HostAsEntry>> toRelease;
         {
             std::unique_lock<std::shared_mutex> lock(asMutex_);
-            // Staleness is a fallback only for address-only allocations. A
-            // registered TLAS stays bindable until its actual owner changes.
-            // Periodic ordinary presents reap released registrations even if
-            // the current scene does not build any more acceleration structures.
-            if (advancedActiveHwRtFrame || curFrame % kTlasStaleEvictFrames == 0ull) {
-                for (auto it = asMap_.begin(); it != asMap_.end();) {
-                    auto& binding = it->second;
-                    auto& entry = binding.version;
-                    if (entry && entry->isTlas && binding.tlasTitle.ShouldRetire(
-                            advancedActiveHwRtFrame, curActiveHwRtFrame,
-                            entry->lastTouchedFrame.load(std::memory_order_relaxed))) {
-                        QueueTlasRecycleLocked(entry);
-                        it = asMap_.erase(it);
-                    } else {
-                        ++it;
-                    }
+            // A frame count is not a lifetime proof. An address-only TLAS can
+            // remain live across long stretches of unrelated build activity.
+            for (auto it = liveTlasKeys_.begin(); it != liveTlasKeys_.end();) {
+                const auto mapped = asMap_.find(*it);
+                auto& binding = mapped->second;
+                if (!binding.tlasTitle.IsCurrent()) {
+                    QueueTlasRecycleLocked(binding.version);
+                    asMap_.erase(mapped);
+                    it = liveTlasKeys_.erase(it);
+                    tlasMapVersion_.fetch_add(1ull, std::memory_order_release);
+                } else {
+                    ++it;
                 }
             }
             toRelease.swap(retiredAs_);
@@ -1987,13 +2163,6 @@ public:
                 // Drop the table and BLAS pins outside the cache lock. The
                 // upload recycler still observes any recording's COM hold.
             }
-            // P1-M4: Trim excess empty AsSlabs (keep 1 spare) and empty CardBufferHeapPool heaps
-            // (keep 1 spare). Live BLAS remain owned by recordings and address bindings.
-            asSlabPool_.TrimEmptySlabs(pc_compat::memory::AsSlabPool::kMaxSpareEmptySlabs);
-            if (device_) {
-                static_cast<void>(pc_compat::memory::CardBufferHeapPool::Instance().TrimEmptyHeaps(
-                    device_.Get(), pc_compat::memory::CardBufferHeapPool::kMaxSpareEmptyHeaps));
-            }
         }
     }
     catch (...) {
@@ -2009,9 +2178,11 @@ public:
             // Recordings and submissions still own their immutable versions.
             std::unique_lock lock(asMutex_);
             asMap_.clear();
+            liveTlasKeys_.clear();
             retiredAs_.clear();
             // A later TLAS build must not use the old BLAS address table.
             blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
+            tlasMapVersion_.fetch_add(1ull, std::memory_order_release);
             return;
         }
         if (consoleVa == 0ull || byteSize == 0ull) return;
@@ -2031,6 +2202,8 @@ public:
                 if (directHit || cachedAliasHit || liveAliasHit) {
                     if (version && !version->isTlas) {
                         erasedBlas = true;
+                    } else if (liveTlasKeys_.erase(it->first)) {
+                        tlasMapVersion_.fetch_add(1ull, std::memory_order_release);
                     }
                     if (!directHit) {
                         ++aliasEvicts;
@@ -2147,17 +2320,23 @@ private:
 
     void StoreAsLocked(ID3D12Device* device, uint64_t consoleVa, ComPtr<HostAsEntry> entry,
                        TlasTitleBinding tlasTitle = {}) noexcept
-    {
+    try {
         // A title resource may have been replaced while the host build was
         // being recorded. Never republish that older generation as current.
         if (readyDevice_.load(std::memory_order_relaxed) != device || !tlasTitle.IsCurrent()) return;
         const bool isBlas = entry && !entry->isTlas;
+        const bool isTlas = entry && entry->isTlas;
         auto it = asMap_.find(consoleVa);
+        const bool indexed = isTlas && liveTlasKeys_.insert(consoleVa).second;
+        // Roll back the secondary index if the new native map node cannot be
+        // allocated. Existing versions keep their index across replacement.
+        auto rollbackIndex = [&]() noexcept { if (indexed) liveTlasKeys_.erase(consoleVa); };
         if (it != asMap_.end() && it->second.version) {
             auto& prev = it->second;
             if (prev.version.Get() == entry.Get()) {
                 // In-place BLAS refit or a TLAS fallback sharing the same host copy.
                 prev.tlasTitle = std::move(tlasTitle);
+                if (isTlas) tlasMapVersion_.fetch_add(1ull, std::memory_order_release);
                 return;
             }
             const bool prevWasBlas = !prev.version->isTlas;
@@ -2166,6 +2345,10 @@ private:
             if (isBlas || prevWasBlas) {
                 blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
             }
+            if (isTlas || !prevWasBlas) {
+                if (!isTlas) liveTlasKeys_.erase(consoleVa);
+                tlasMapVersion_.fetch_add(1ull, std::memory_order_release);
+            }
             return;
         }
         try {
@@ -2173,8 +2356,11 @@ private:
             if (isBlas) {
                 blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
             }
+            if (isTlas) tlasMapVersion_.fetch_add(1ull, std::memory_order_release);
         } catch (...) {
+            rollbackIndex();
         }
+    } catch (...) {
     }
 
     const AsMapBinding* FindAsBinding(
@@ -2309,6 +2495,31 @@ private:
             pc_compat::Trace("[pc_compat][hwrt] remapPso CreateComputePipelineState failed hr=0x%08lX", static_cast<unsigned long>(hr));
             return false;
         }
+        if (CaptureTriangleSnapshots()) {
+            std::vector<uint8_t> triangleBytes;
+            if (!compileShader("hwrt_triangles", kTriangleSnapshotHlsl,
+                    sizeof(kTriangleSnapshotHlsl) - 1u, "TriangleSnapshotMain", triangleBytes)) return false;
+            D3D12_ROOT_PARAMETER triangleParams[5]{};
+            triangleParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            triangleParams[0].Constants = {0u, 0u, 8u};
+            for (UINT i = 0u; i < 3u; ++i) {
+                triangleParams[i + 1u].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                triangleParams[i + 1u].Descriptor = {i, 0u};
+            }
+            triangleParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+            triangleParams[4].Descriptor = {0u, 0u};
+            const D3D12_ROOT_SIGNATURE_DESC triangleDesc{5u, triangleParams, 0u, nullptr,
+                D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            ComPtr<ID3DBlob> triangleBlob;
+            if (FAILED(serializer.serializeV1(&triangleDesc, D3D_ROOT_SIGNATURE_VERSION_1,
+                    triangleBlob.GetAddressOf(), nullptr)) || !triangleBlob ||
+                FAILED(device_->CreateRootSignature(0u, triangleBlob->GetBufferPointer(),
+                    triangleBlob->GetBufferSize(), IID_PPV_ARGS(triangleRoot_.GetAddressOf())))) return false;
+            psoDesc.pRootSignature = triangleRoot_.Get();
+            psoDesc.CS = {triangleBytes.data(), triangleBytes.size()};
+            if (FAILED(device_->CreateComputePipelineState(&psoDesc,
+                    IID_PPV_ARGS(trianglePso_.GetAddressOf())))) return false;
+        }
         return true;
     }
     catch (...) {
@@ -2396,6 +2607,8 @@ private:
             // a shader bind cannot observe the next device's address map.
             readyDevice_.store(nullptr, std::memory_order_release);
             asMap_.clear();
+            liveTlasKeys_.clear();
+            tlasMapVersion_.fetch_add(1ull, std::memory_order_release);
             retiredAs_.clear();
         }
         {
@@ -2410,8 +2623,6 @@ private:
             cachedRemapBlasVersion_.store(0ull, std::memory_order_release);
         }
         blasMapVersion_.fetch_add(1ull, std::memory_order_acq_rel);
-        lastObservedTlasBuilds_.store(tlasBuildCount_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        lastHwRtFrameAdvanceMs_.store(0ull, std::memory_order_relaxed);
         ID3D12Device* const prevDev = device_.Get();
         uavLeasePool_.Clear();
         uploadLeasePool_.Clear();
@@ -2421,6 +2632,9 @@ private:
             static_cast<void>(pc_compat::memory::CardBufferHeapPool::Instance().TrimEmptyHeaps(prevDev, 0u));
         }
         if (pool_core::IsProcessShuttingDown()) {
+            static_cast<void>(dummyTriangleInstances_.Detach());
+            static_cast<void>(triangleRoot_.Detach());
+            static_cast<void>(trianglePso_.Detach());
             static_cast<void>(dummyTlas_.Detach());
             static_cast<void>(remapPso_.Detach());
             static_cast<void>(remapRoot_.Detach());
@@ -2430,6 +2644,9 @@ private:
             static_cast<void>(device5_.Detach());
             static_cast<void>(device_.Detach());
         } else {
+            dummyTriangleInstances_.Reset();
+            triangleRoot_.Reset();
+            trianglePso_.Reset();
             dummyTlas_.Reset();
             remapPso_.Reset();
             remapRoot_.Reset();
@@ -2475,7 +2692,7 @@ public:
         }
         const uint64_t remaining = pc_compat::binding_common::RootBufferRemaining(
             entry.desc, entry.offset, entry.backingBytes, entry.nativeBaseOffset);
-        if (remaining < requiredBytes || entry.nativeBaseOffset > (UINT64_MAX - entry.offset)) {
+        if (remaining < requiredBytes) {
             return false;
         }
         const uint64_t nativeOffset = entry.nativeBaseOffset + entry.offset;
@@ -2508,9 +2725,11 @@ public:
             refreshCtx.computeRecording = &scList->computeRecording;
             refreshCtx.deferGpuCopyToPrologue = false;
             refreshCtx.deferSyncToSubmit = false;
-            const uint64_t expectedBindingToken = entry.isProjectedBuffer ? entry.token : 0ull;
-            static_cast<void>(pc_compat::d3d12_internal::RefreshRegisteredUmaBufferAtVa(
-                refreshCtx, entry.native.Get(), effectiveConsoleVa, requiredBytes, expectedBindingToken));
+            // Materialization established the exact title window. The refresh
+            // retains its normal token check without resolving that window again.
+            static_cast<void>(pc_compat::d3d12_internal::RefreshUmaBufferRange(
+                refreshCtx, entry.native.Get(), entry.baseAddress, entry.backingBytes, entry.offset,
+                requiredBytes, entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer));
         }
 
         if (entry.nativeBaseOffset != 0ull) {
@@ -2895,6 +3114,100 @@ private:
         return E_FAIL;
     }
 
+    HRESULT RecordBlasTriangles(ID3D12Device* device, ScarlettCommandList* scList,
+        ID3D12GraphicsCommandList4* list4, std::span<const D3D12_RAYTRACING_GEOMETRY_DESC> geometries,
+        HostAsEntry& entry)
+    {
+        if (!trianglePso_) return S_OK;
+        constexpr uint64_t bytesPerTriangle = 9u * sizeof(float);
+        constexpr uint64_t addressableBytes = uint64_t{UINT32_MAX} + 1ull;
+        const auto primitiveCount = [](const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& triangles) {
+            return (triangles.IndexCount ? triangles.IndexCount : triangles.VertexCount) / 3u;
+        };
+        const uint64_t headerBytes = geometries.size() * sizeof(uint32_t);
+        uint64_t bytes = headerBytes;
+        std::vector<uint32_t> offsets(geometries.size());
+        for (size_t i = 0u; i < geometries.size(); ++i) {
+            if (geometries[i].Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) continue;
+            const auto& triangles = geometries[i].Triangles;
+            const uint32_t primitives = primitiveCount(triangles);
+            if (!primitives) continue;
+            const uint64_t vertexBase = triangles.VertexBuffer.StartAddress;
+            const uint64_t stride = triangles.VertexBuffer.StrideInBytes;
+            const uint64_t vertexEnd = (vertexBase & 15ull) + uint64_t{triangles.VertexCount - 1u} * stride +
+                DxrVertexElementBytes(triangles.VertexFormat);
+            const uint64_t indexEnd = (triangles.IndexBuffer & 15ull) +
+                uint64_t{triangles.IndexCount} * (triangles.IndexFormat == DXGI_FORMAT_R32_UINT ? 4ull : 2ull);
+            const uint64_t triangleBytes = uint64_t{primitives} * bytesPerTriangle;
+            if (vertexEnd > addressableBytes || indexEnd > addressableBytes ||
+                triangleBytes > addressableBytes || bytes > addressableBytes - triangleBytes) {
+                // DXIL raw buffer operations use a uint32 byte offset. Never
+                // wrap a source or destination offset into another primitive.
+                return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+            }
+            offsets[i] = static_cast<uint32_t>(bytes);
+            bytes += triangleBytes;
+        }
+        if (bytes == headerBytes) return S_OK;
+
+        const bool initialize = !entry.triangleData;
+        if (initialize) {
+            HRESULT hr = memory::CardBufferHeapPool::Instance().CreatePlacedBuffer(device, bytes,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+                memory::CardBufferBudgetPool::RayTracing, entry.triangleData);
+            if (FAILED(hr)) return hr;
+            entry.triangleDataBytes = bytes;
+        } else if (entry.triangleDataBytes != bytes) {
+            return E_INVALIDARG;
+        }
+        auto* const data = entry.triangleData.Get();
+        ComPtr<ID3D12Resource> headers;
+        if (initialize) {
+            headers = UploadCpuStage(device, scList, offsets.data(), static_cast<size_t>(headerBytes));
+            if (!headers) return E_OUTOFMEMORY;
+        }
+        if (!RetainOnCmdList(scList, data)) return E_OUTOFMEMORY;
+        if (headers) {
+            const auto toCopy = translated_detail::MakeTransitionBarrier(
+                data, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            list4->ResourceBarrier(1u, &toCopy);
+            list4->CopyBufferRegion(data, 0ull, headers.Get(), 0ull, headerBytes);
+        }
+        const auto toUav = translated_detail::MakeTransitionBarrier(data,
+            headers ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list4->ResourceBarrier(1u, &toUav);
+        list4->SetPipelineState(trianglePso_.Get());
+        list4->SetComputeRootSignature(triangleRoot_.Get());
+        list4->SetComputeRootUnorderedAccessView(4u, data->GetGPUVirtualAddress());
+        for (size_t i = 0u; i < geometries.size(); ++i) {
+            if (!offsets[i]) continue;
+            const auto& triangles = geometries[i].Triangles;
+            const uint32_t primitives = primitiveCount(triangles);
+            const uint32_t groupsX = (std::min)(
+                (primitives + 63u) / 64u, UINT{D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION});
+            const uint32_t rowWidth = groupsX * 64u;
+            const uint32_t groupsY = (primitives + rowWidth - 1u) / rowWidth;
+            const uint64_t vb = triangles.VertexBuffer.StartAddress;
+            const uint64_t ib = triangles.IndexBuffer;
+            const uint64_t transform = triangles.Transform3x4;
+            const uint64_t vbRoot = vb & ~15ull;
+            const uint32_t indexBytes = ib ? (triangles.IndexFormat == DXGI_FORMAT_R32_UINT ? 4u : 2u) : 0u;
+            const uint32_t constants[]{primitives, offsets[i], static_cast<uint32_t>(triangles.VertexFormat),
+                static_cast<uint32_t>(triangles.VertexBuffer.StrideInBytes), static_cast<uint32_t>(vb & 15ull),
+                indexBytes, static_cast<uint32_t>(ib & 15ull), transform ? 1u : 0u};
+            list4->SetComputeRoot32BitConstants(0u, _countof(constants), constants, 0u);
+            list4->SetComputeRootShaderResourceView(1u, vbRoot);
+            list4->SetComputeRootShaderResourceView(2u, ib ? ib & ~15ull : vbRoot);
+            list4->SetComputeRootShaderResourceView(3u, transform ? transform : vbRoot);
+            list4->Dispatch(groupsX, groupsY, 1u);
+        }
+        const auto toCommon = translated_detail::MakeTransitionBarrier(
+            data, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        list4->ResourceBarrier(1u, &toCommon);
+        return S_OK;
+    }
+
     HRESULT ExecuteSingleBlas(
         ID3D12Device* device,
         ID3D12Device5* dev5,
@@ -2918,6 +3231,50 @@ private:
         };
         std::vector<StageFixup> fixups;
         std::vector<ID3D12Resource*> sanitizedUavToRead;
+
+        auto padRawTail = [&](ResolvedHostBuffer& source, uint64_t bytes) noexcept -> bool {
+            const uint64_t prefix = source.gpuVa & 3ull;
+            const uint64_t rawBytes = ((prefix + bytes + 3ull) & ~3ull) - prefix;
+            if (rawBytes <= source.remainingBytes) return true;
+            // The guest range can end before the native padded shadow. Query
+            // that backing only when the existing range proof needs extension.
+            const uint64_t hostWidth = source.resource->GetDesc().Width;
+            if (source.offsetBytes >= hostWidth || bytes > hostWidth - source.offsetBytes) return false;
+            if (rawBytes <= hostWidth - source.offsetBytes) return true;
+
+            ComPtr<ID3D12Resource> padded = LeaseUavBuffer(device, scList, rawBytes, leasedUavBuffers);
+            if (!padded) return false;
+            auto* const original = source.resource.Get();
+            const auto current = barrier_state::QueryResourceHostState(*scList, original,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON);
+            const bool transitionSource = current.state != D3D12_RESOURCE_STATE_COMMON &&
+                !(current.state & D3D12_RESOURCE_STATE_COPY_SOURCE);
+            if (transitionSource && current.fixedHeapState) return false;
+            if (transitionSource) {
+                const auto toSource = translated_detail::MakeTransitionBarrier(original,
+                    current.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list4->ResourceBarrier(1u, &toSource);
+            }
+            const auto toDest = translated_detail::MakeTransitionBarrier(
+                padded.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            list4->ResourceBarrier(1u, &toDest);
+            list4->CopyBufferRegion(padded.Get(), 0ull, original, source.offsetBytes, bytes);
+            const auto toCommon = translated_detail::MakeTransitionBarrier(
+                padded.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            list4->ResourceBarrier(1u, &toCommon);
+            if (transitionSource) {
+                const auto restore = translated_detail::MakeTransitionBarrier(original,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE, current.state);
+                list4->ResourceBarrier(1u, &restore);
+            }
+            // The copy reads exactly the guest bytes. Any fetched padding
+            // lanes in the final DWORD are masked off by the decoder.
+            source.gpuVa = padded->GetGPUVirtualAddress();
+            source.resource = std::move(padded);
+            source.offsetBytes = 0ull;
+            source.remainingBytes = rawBytes;
+            return true;
+        };
 
         auto dispatchSanitize = [&](
             ID3D12PipelineState* pso,
@@ -2984,20 +3341,20 @@ private:
                     fixups.push_back(StageFixup{geomIdx, StageFixup::Field::Vertex, stageOff});
                 } else {
                     const uint64_t elemBytes = DxrVertexElementBytes(vfmt);
-                    const uint64_t rawStride = (std::max)(g.vertexStride & 0x7FFFull, elemBytes);
+                    const uint32_t rawStride = ConsoleTriangleVertexStride(g);
                     const uint64_t vbBytes = static_cast<uint64_t>(g.vertexCount - 1u) * rawStride + elemBytes;
                     bool vbResolved = false;
                     ResolvedHostBuffer hostVb{};
                     if (ResolveConsoleBuffer(device, scList, g.vertexBuffer, vbBytes, hostVb)) {
                         if (IsFloat32VertexFormat(g.vertexFormat) &&
                             (hostVb.gpuVa & 3ull) == 0ull &&
-                            rawStride <= 0xFFFFull &&
                             (rawStride & 3ull) == 0ull &&
+                            vbBytes - 1ull <= UINT32_MAX - (hostVb.gpuVa & 15ull) &&
                             g.vertexCount <= kMaxSanitizeDispatchElements) {
                             D3D12_GPU_VIRTUAL_ADDRESS sanVa = 0ull;
                             if (dispatchSanitize(
                                     sanitizeVbPso_.Get(), hostVb.gpuVa, g.vertexCount,
-                                    static_cast<uint32_t>(rawStride),
+                                    rawStride,
                                     Float32VertexComponents(g.vertexFormat),
                                     static_cast<uint64_t>(g.vertexCount) * 12ull, sanVa)) {
                                 d.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
@@ -3006,6 +3363,9 @@ private:
                                 vbResolved = true;
                             }
                         } else if ((hostVb.gpuVa % vAlign) == 0ull) {
+                            if (trianglePso_ && !padRawTail(hostVb, vbBytes)) {
+                                return E_OUTOFMEMORY;
+                            }
                             d.Triangles.VertexBuffer.StartAddress = hostVb.gpuVa;
                             d.Triangles.VertexBuffer.StrideInBytes = rawStride;
                             vbResolved = true;
@@ -3091,6 +3451,7 @@ private:
                         if (ResolveConsoleBuffer(device, scList, g.indexBuffer, ibBytes, hostIb) &&
                             (hostIb.gpuVa & (is32 ? 3ull : 1ull)) == 0ull &&
                             triCount <= kMaxSanitizeDispatchElements) {
+                            if (!padRawTail(hostIb, ibBytes)) return E_OUTOFMEMORY;
                             D3D12_GPU_VIRTUAL_ADDRESS clampedIbVa = 0ull;
                             if (dispatchSanitize(
                                     clampIbPso_.Get(), hostIb.gpuVa, triCount, g.vertexCount,
@@ -3315,29 +3676,28 @@ private:
                 }
             }
         }
-        const bool doRefit = (srcEntry != nullptr);
-        uint32_t effectiveFlags = req.flags;
-        if (!doRefit) {
-            effectiveFlags &= ~static_cast<uint32_t>(
-                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
-        }
         const bool wantCompaction =
-            (effectiveFlags & static_cast<uint32_t>(
+            (req.flags & static_cast<uint32_t>(
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION)) != 0u;
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
         inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-        inputs.Flags = MaskPcBuildFlags(effectiveFlags, wantCompaction);
+        inputs.Flags = MaskPcBuildFlags(req.flags, wantCompaction);
         inputs.NumDescs = static_cast<UINT>(hostGeoms.size());
         inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         inputs.pGeometryDescs = hostGeoms.data();
 
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
-        const bool reusePrebuild = doRefit && srcEntry->blasPrebuild &&
+        const bool doRefit = srcEntry && srcEntry->blasPrebuild &&
             srcEntry->blasPrebuild->MatchesUpdate(inputs);
-        if (reusePrebuild) {
+        if (doRefit) {
             prebuild = srcEntry->blasPrebuild->sizes;
         } else {
+            // A different geometry shape is legal to rebuild. A native update
+            // of that shape is not legal merely because its count matches.
+            srcEntry.Reset();
+            inputs.Flags = static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS>(
+                inputs.Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
             dev5->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &prebuild);
         }
 
@@ -3387,7 +3747,7 @@ private:
             destEntry->allowUpdate = (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) != 0;
             destEntry->allowCompaction = wantCompaction;
             destEntry->geomCount = static_cast<uint32_t>(hostGeoms.size());
-            if (reusePrebuild && destEntry->allowUpdate) {
+            if (doRefit && destEntry->allowUpdate) {
                 destEntry->blasPrebuild = srcEntry->blasPrebuild;
             } else if (!doRefit && destEntry->allowUpdate && prebuild.UpdateScratchDataSizeInBytes != 0ull) {
                 try {
@@ -3398,12 +3758,17 @@ private:
                 }
             }
         }
-        destEntry->lastTouchedFrame = currentFrame_.load(std::memory_order_relaxed);
 
         if ((srcEntry && srcEntry.Get() != destEntry.Get() && !RetainOnCmdList(scList, srcEntry.Get())) ||
             !RetainOnCmdList(scList, destEntry.Get())) {
             restoreSanitized();
             return E_OUTOFMEMORY;
+        }
+
+        const HRESULT triangleHr = RecordBlasTriangles(device, scList, list4, hostGeoms, *destEntry.Get());
+        if (FAILED(triangleHr)) {
+            restoreSanitized();
+            return triangleHr;
         }
 
         const D3D12_RESOURCE_BARRIER scratchToUav = translated_detail::MakeTransitionBarrier(
@@ -3484,6 +3849,7 @@ private:
     {
         if (req.destVa == 0ull) return;
         const auto tlasTitle = TlasTitleBinding::Capture(scList->resourceRegistry, req.destVa);
+        const bool writeTriangleInstances = CaptureTriangleSnapshots();
 
         // P08: Reuse the compiled GPU remap hash table & pinned BLAS lease snapshot across
         // TLAS builds whenever no BLAS was added/replaced/evicted (avoids per-TLAS XMem alias
@@ -3504,9 +3870,16 @@ private:
         }
 
         if (!remapCacheHit) {
+            struct RemapKey {
+                uint64_t guestVa;
+                D3D12_GPU_VIRTUAL_ADDRESS nativeVa;
+                uint32_t blasIndex;
+            };
             std::vector<BlasLease> pins;
-            std::vector<std::pair<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS>> liveBlases;
-            std::vector<std::pair<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS>> aliasBlases;
+            std::vector<ComPtr<ID3D12Resource>> triangleOwners;
+            std::vector<NativeBlasGeometryView> triangleViews;
+            std::vector<RemapKey> liveBlases;
+            std::vector<RemapKey> aliasBlases;
             {
                 std::shared_lock<std::shared_mutex> lock(asMutex_);
                 liveBlases.reserve(asMap_.size());
@@ -3515,49 +3888,59 @@ private:
                 for (const auto& [va, binding] : asMap_) {
                     const auto& entry = binding.version;
                     if (entry && !entry->isTlas && entry->asLease && entry->gpuVa != 0ull) {
-                        liveBlases.emplace_back(va, entry->gpuVa);
+                        const auto blasIndex = static_cast<uint32_t>(pins.size());
+                        liveBlases.push_back({va, entry->gpuVa, blasIndex});
                         if (entry->aliasConsoleVa != 0ull) {
-                            aliasBlases.emplace_back(entry->aliasConsoleVa, entry->gpuVa);
+                            aliasBlases.push_back({entry->aliasConsoleVa, entry->gpuVa, blasIndex});
+                        }
+                        if (writeTriangleInstances) {
+                            triangleOwners.push_back(entry->triangleData);
+                            triangleViews.push_back({entry->triangleData.Get(), 0ull, entry->triangleDataBytes});
                         }
                         pins.push_back(entry->asLease);
                     }
                 }
             }
 
-            if (!pins.empty()) dependencies = std::make_shared<BlasDependencies>(std::move(pins));
+            if (!pins.empty()) dependencies = std::make_shared<BlasDependencies>(
+                std::move(pins), std::move(triangleOwners), std::move(triangleViews));
 
             const size_t totalKeys = liveBlases.size() + aliasBlases.size();
-            uint32_t tableCap = 64u;
-            const size_t minSlots = (std::max)(static_cast<size_t>(64u), totalKeys * 4u + 32u);
-            while (static_cast<size_t>(tableCap) < minSlots && tableCap < (1u << 21u)) {
-                tableCap <<= 1u;
-            }
+            const size_t wordsPerEntry = writeTriangleInstances ? 4u : 2u;
+            // Raw Load offsets are uint32. Keep an empty slot at any legal
+            // load factor, and do not drop valid keys based on probe count.
+            const size_t maxSlots = (uint64_t{UINT32_MAX} + 1ull) / (wordsPerEntry * sizeof(uint64_t));
+            if (totalKeys >= maxSlots) return;
+            const size_t desiredSlots = (std::max)(size_t{64u}, totalKeys * 4u + 32u);
+            const auto tableCap = static_cast<uint32_t>(std::bit_ceil((std::min)(maxSlots, desiredSlots)));
             tableMask = tableCap - 1u;
-            std::vector<uint64_t> tableData(static_cast<size_t>(tableCap) * 2u, 0ull);
+            std::vector<uint64_t> tableData(static_cast<size_t>(tableCap) * wordsPerEntry, 0ull);
             uint64_t tableDrops = 0ull;
-            auto insertKey = [&](uint64_t cVa, D3D12_GPU_VIRTUAL_ADDRESS hVa, bool allowOverwrite) noexcept {
-                const uint32_t slot = HashConsoleVaCpu(cVa) & tableMask;
-                for (uint32_t step = 0u; step < 128u; ++step) {
+            auto insertKey = [&](const RemapKey& key, bool allowOverwrite) noexcept {
+                const uint32_t slot = HashConsoleVaCpu(key.guestVa) & tableMask;
+                for (uint32_t step = 0u; step < tableCap; ++step) {
                     const uint32_t at = (slot + step) & tableMask;
-                    const uint64_t existingKey = tableData[static_cast<size_t>(at) * 2u];
-                    if (existingKey == 0ull || (allowOverwrite && existingKey == cVa)) {
-                        tableData[static_cast<size_t>(at) * 2u + 0u] = cVa;
-                        tableData[static_cast<size_t>(at) * 2u + 1u] = hVa;
+                    auto* const record = tableData.data() + static_cast<size_t>(at) * wordsPerEntry;
+                    const uint64_t existingKey = record[0];
+                    if (existingKey == 0ull || (allowOverwrite && existingKey == key.guestVa)) {
+                        record[0] = key.guestVa;
+                        record[1] = key.nativeVa;
+                        if (writeTriangleInstances) record[2] = key.blasIndex;
                         return true;
                     }
-                    if (existingKey == cVa) {
+                    if (existingKey == key.guestVa) {
                         return true;
                     }
                 }
                 return false;
             };
-            for (const auto& [cVa, hVa] : liveBlases) {
-                if (!insertKey(cVa, hVa, /*allowOverwrite=*/true)) {
+            for (const auto& key : liveBlases) {
+                if (!insertKey(key, /*allowOverwrite=*/true)) {
                     ++tableDrops;
                 }
             }
-            for (const auto& [aliasVa, hVa] : aliasBlases) {
-                if (!insertKey(aliasVa, hVa, /*allowOverwrite=*/false)) {
+            for (const auto& key : aliasBlases) {
+                if (!insertKey(key, /*allowOverwrite=*/false)) {
                     ++tableDrops;
                 }
             }
@@ -3593,12 +3976,14 @@ private:
         ComPtr<ID3D12Resource> remappedInstBuf;
 
         if (numInstances > 0u && req.instanceDescsVa >= 0x10000ull && remapPso_ && remapRoot_ && tableBuf) {
-            const uint64_t instBytes = static_cast<uint64_t>(numInstances) * 64ull;
+            const uint64_t instBytes = uint64_t{numInstances} * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+            const uint64_t auxBytes = writeTriangleInstances ? uint64_t{numInstances} * sizeof(uint32_t) : 0ull;
+            if (numInstances > D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE) return;
             D3D12_GPU_VIRTUAL_ADDRESS srcInstVa = 0ull;
             ResolvedHostBuffer resolvedInst{};
             if (ResolveConsoleBuffer(device, scList, req.instanceDescsVa, instBytes, resolvedInst)) {
                 srcInstVa = resolvedInst.gpuVa;
-            } else if (instBytes <= 64ull * 1024ull * 1024ull) {
+            } else {
                 std::vector<uint8_t> tmp(static_cast<size_t>(instBytes));
                 if (pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
                         req.instanceDescsVa, tmp.data(), tmp.size())) {
@@ -3608,7 +3993,7 @@ private:
             }
 
             if (srcInstVa != 0ull) {
-                remappedInstBuf = LeaseUavBuffer(device, scList, instBytes, leasedUavBuffers);
+                remappedInstBuf = LeaseUavBuffer(device, scList, instBytes + auxBytes, leasedUavBuffers);
                 if (remappedInstBuf) {
                     const D3D12_RESOURCE_BARRIER preBars[2]{
                         translated_detail::MakeUavBarrier(nullptr),
@@ -3619,14 +4004,17 @@ private:
 
                     const D3D12_GPU_VIRTUAL_ADDRESS alignedSrc = srcInstVa & ~15ull;
                     const uint32_t srcBias = static_cast<uint32_t>(srcInstVa - alignedSrc);
-                    const uint32_t params[4]{numInstances, tableMask, srcBias, 0u};
+                    const uint32_t params[4]{numInstances, tableMask, srcBias, writeTriangleInstances ? 1u : 0u};
                     list4->SetPipelineState(remapPso_.Get());
                     list4->SetComputeRootSignature(remapRoot_.Get());
                     list4->SetComputeRoot32BitConstants(0u, 4u, params, 0u);
                     list4->SetComputeRootShaderResourceView(1u, alignedSrc);
                     list4->SetComputeRootShaderResourceView(2u, tableBuf->GetGPUVirtualAddress());
                     list4->SetComputeRootUnorderedAccessView(3u, remappedInstBuf->GetGPUVirtualAddress());
-                    list4->Dispatch((numInstances + 63u) / 64u, 1u, 1u);
+                    constexpr UINT groupsPerRow = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                    constexpr UINT instancesPerRow = groupsPerRow * 64u;
+                    list4->Dispatch((std::min)((numInstances + 63u) / 64u, groupsPerRow),
+                        (numInstances + instancesPerRow - 1u) / instancesPerRow, 1u);
 
                     const D3D12_RESOURCE_BARRIER toRead = translated_detail::MakeTransitionBarrier(
                         remappedInstBuf.Get(),
@@ -3668,8 +4056,13 @@ private:
             entry->isTlas = true;
             entry->allowUpdate = (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) != 0;
             entry->allowCompaction = allowCompaction;
-            entry->lastTouchedFrame.store(hwrtActiveFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            entry->instanceCount = inputs.NumDescs;
             if (inputs.NumDescs != 0u) entry->blasDependencies = std::move(dependencies);
+            if (inputs.NumDescs != 0u && writeTriangleInstances) {
+                entry->triangleData = remappedInstBuf;
+                entry->triangleInstancesGpuVa = remappedInstGpuVa +
+                    uint64_t{inputs.NumDescs} * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+            }
         }
         if (!scratchBuf || !tlasRes || !RetainOnCmdList(scList, entry.Get())) {
             if (remappedInstBuf && remappedInstGpuVa != 0ull) {
@@ -3757,6 +4150,9 @@ private:
     ComPtr<ID3D12PipelineState> sanitizeVbPso_;
     ComPtr<ID3D12RootSignature> remapRoot_;
     ComPtr<ID3D12PipelineState> remapPso_;
+    ComPtr<ID3D12RootSignature> triangleRoot_;
+    ComPtr<ID3D12PipelineState> trianglePso_;
+    ComPtr<ID3D12Resource> dummyTriangleInstances_;
     ComPtr<ID3D12Resource> dummyTlas_;
     D3D12_GPU_VIRTUAL_ADDRESS dummyTlasGpuVa_ = 0ull;
 
@@ -3767,6 +4163,8 @@ private:
 
     mutable std::shared_mutex asMutex_;
     std::unordered_map<uint64_t, AsMapBinding> asMap_;
+    std::unordered_set<uint64_t> liveTlasKeys_;
+    std::atomic<uint64_t> tlasMapVersion_{1ull};
     std::vector<ComPtr<HostAsEntry>> retiredAs_; // TLAS backings awaiting a recycle pass.
     std::atomic<uint64_t> blasMapVersion_{1ull};
 
@@ -3779,9 +4177,6 @@ private:
     std::atomic<bool> tier11Supported_{false};
     std::atomic<uint64_t> initFailCount_{0ull};
     std::atomic<uint64_t> currentFrame_{1ull};
-    std::atomic<uint64_t> hwrtActiveFrame_{1ull};
-    std::atomic<uint64_t> lastObservedTlasBuilds_{0ull};
-    std::atomic<ULONGLONG> lastHwRtFrameAdvanceMs_{0ull};
     std::atomic<uint64_t> blasBuildCount_{0ull};
     std::atomic<uint64_t> blasRefitCount_{0ull};
     std::atomic<uint64_t> tlasBuildCount_{0ull};
@@ -3932,7 +4327,39 @@ bool ResolveTlasForShaderBind(
     scarlett_compute::ComputeCommandRecording& recording,
     D3D12_GPU_VIRTUAL_ADDRESS& outGpuVa) noexcept
 {
-    return ScarlettHwRtManager::Instance().ResolveTlas(device, consoleTlasVa, recording, outGpuVa);
+    NativeTlasBinding binding{};
+    const bool resolved = ResolveTlasForShaderBind(device, consoleTlasVa, recording, binding);
+    outGpuVa = binding.gpuVa;
+    return resolved;
+}
+
+bool ResolveTlasForShaderBind(
+    ID3D12Device* device,
+    uint64_t consoleTlasVa,
+    scarlett_compute::ComputeCommandRecording& recording,
+    NativeTlasBinding& out) noexcept
+{
+    return ScarlettHwRtManager::Instance().ResolveTlas(device, consoleTlasVa, recording, out);
+}
+
+bool ResolveTlasForTriangleBind(
+    ID3D12Device* device, uint64_t consoleTlasVa,
+    const ScarlettDescriptorBridge& descriptors, ID3D12DescriptorHeap* visibleHeap,
+    scarlett_compute::ComputeCommandRecording& recording, NativeTlasBinding& out) noexcept
+{
+    return ScarlettHwRtManager::Instance().ResolveTlas(
+        device, consoleTlasVa, recording, out, &descriptors, visibleHeap);
+}
+
+uint64_t CurrentTlasMapGeneration() noexcept
+{
+    return ScarlettHwRtManager::Instance().TlasMapGeneration();
+}
+
+bool SnapshotDynamicTlasBindings(
+    ID3D12Device* device, std::vector<DynamicTlasBinding>& bindings) noexcept
+{
+    return ScarlettHwRtManager::Instance().SnapshotDynamicTlasBindings(device, bindings);
 }
 
 void NotifyHwRtFramePresented(uint64_t frameIndex) noexcept

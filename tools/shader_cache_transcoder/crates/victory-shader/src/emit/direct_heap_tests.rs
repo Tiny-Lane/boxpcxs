@@ -343,6 +343,7 @@ fn resource_heap_srv_read_sets_only_buffer_read_flag() {
             resource_heap_buffer_uav: false,
             resource_heap_texture_uav: false,
             sampler_heap: false,
+            dynamic_tlas_geometry: false,
         }
     );
     assert!(shader.direct_heap.resource_heap_read());
@@ -384,6 +385,7 @@ fn resource_heap_texture_read_sets_only_texture_read_flag() {
             resource_heap_buffer_uav: false,
             resource_heap_texture_uav: false,
             sampler_heap: false,
+            dynamic_tlas_geometry: false,
         }
     );
     assert!(shader.direct_heap.resource_heap_read());
@@ -415,6 +417,7 @@ fn resource_heap_uav_store_and_atomic_set_buffer_uav_flag() {
             resource_heap_buffer_uav: true,
             resource_heap_texture_uav: false,
             sampler_heap: false,
+            dynamic_tlas_geometry: false,
         }
     );
     assert!(store_shader.table_access.is_empty());
@@ -441,6 +444,7 @@ fn resource_heap_uav_store_and_atomic_set_buffer_uav_flag() {
             resource_heap_buffer_uav: true,
             resource_heap_texture_uav: false,
             sampler_heap: false,
+            dynamic_tlas_geometry: false,
         }
     );
     assert!(atomic_shader.table_access.is_empty());
@@ -473,6 +477,7 @@ fn resource_heap_texture_uav_store_sets_only_texture_uav_flag() {
             resource_heap_buffer_uav: false,
             resource_heap_texture_uav: true,
             sampler_heap: false,
+            dynamic_tlas_geometry: false,
         }
     );
     assert!(!shader.direct_heap.resource_heap_read());
@@ -520,6 +525,7 @@ fn sampler_heap_sets_only_sampler_flag() {
             resource_heap_buffer_uav: false,
             resource_heap_texture_uav: false,
             sampler_heap: true,
+            dynamic_tlas_geometry: false,
         }
     );
     assert_eq!(
@@ -569,6 +575,7 @@ fn mixed_table_and_resource_heap_select_and_phi_preserve_direct_heap() {
             resource_heap_buffer_uav: false,
             resource_heap_texture_uav: false,
             sampler_heap: false,
+            dynamic_tlas_geometry: false,
         }
     );
     assert_eq!(
@@ -610,6 +617,7 @@ fn mixed_table_and_resource_heap_select_and_phi_preserve_direct_heap() {
             resource_heap_buffer_uav: true,
             resource_heap_texture_uav: false,
             sampler_heap: false,
+            dynamic_tlas_geometry: false,
         }
     );
     assert_eq!(
@@ -863,6 +871,7 @@ fn shader_gvn_merge_preserves_resource_heap_origin_and_masks_flags() {
             resource_heap_buffer_uav: true,
             resource_heap_texture_uav: false,
             sampler_heap: false,
+            dynamic_tlas_geometry: false,
         },
         &[(3, TABLE_ACCESS_TEXTURE_UAV)],
     );
@@ -887,6 +896,7 @@ fn shader_gvn_merge_preserves_resource_heap_origin_and_masks_flags() {
             resource_heap_buffer_uav: true,
             resource_heap_texture_uav: false,
             sampler_heap: false,
+            dynamic_tlas_geometry: false,
         }
     );
     assert_eq!(

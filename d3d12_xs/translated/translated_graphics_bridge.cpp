@@ -9,6 +9,7 @@
 
 #include "../scarlett_compute_binding.h"
 #include "../scarlett_descriptor_bridge.h"
+#include "../hwrt/scarlett_hwrt.h"
 #include "../../common/sha256.h"
 #include "../scarlett_sync_diagnostics.h"
 
@@ -710,8 +711,18 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
             bindings.rootCount = i + 1;
             continue;
         }
+        if (cache::IsHwRtTriangleInstanceSlot(rd.titleSlot) && rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+            bindings.rootResources[i] = nullptr;
+            bindings.rootVas[i] = 0ull;
+            bindings.rootBytes[i] = 0ull;
+            bindings.rootTables[i] = {};
+            bindings.rootCount = i + 1;
+            continue;
+        }
         if (cache::IsHwRtTlasRootSlot(rd.titleSlot) && rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
             const cache::HwRtTlasBinding* tb = nullptr;
+            std::array<uint32_t, 2> triangleUserIndex{UINT_MAX, UINT_MAX};
+            bool needsTriangles = false;
             for (size_t s = 0u; s < stageCount; ++s) {
                 const auto& st = externalMesh ? ctx.meshStages[s] : *plannedStages[s];
                 if (const auto* candidate = st.FindTlasBinding(rd.titleSlot)) {
@@ -720,6 +731,8 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
                         return Skip(counters.skipInvalidDraw, "translated-tlas-stage-conflict", outReason);
                     }
                     tb = candidate;
+                    triangleUserIndex[s] = candidate->triangleGeometryUserIndex;
+                    needsTriangles |= triangleUserIndex[s] != UINT_MAX;
                 }
             }
             if (!tb) {
@@ -728,13 +741,33 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
             if (!ctx.resolveTlas) {
                 return Skip(counters.skipUnbackedRootVa, "translated-tlas-resolver-missing", outReason);
             }
-            D3D12_GPU_VIRTUAL_ADDRESS hostTlasVa = 0ull;
-            if (!ctx.resolveTlas(ctx.tlasContext, tb->tableSlot, tb->tableDword, hostTlasVa) ||
-                hostTlasVa == 0ull) {
+            hwrt::NativeTlasBinding native{};
+            if (!ctx.resolveTlas(ctx.tlasContext, tb->tableSlot, tb->tableDword,
+                    ctx.viewHeap, needsTriangles, native) || native.gpuVa == 0ull) {
                 return Skip(counters.skipUnbackedRootVa, "translated-tlas-unavailable", outReason);
             }
+            if (needsTriangles) {
+                const auto instanceSlot = rd.titleSlot - cache::kHwRtTriangleRegisterDelta;
+                const auto begin = plan.rootDescriptors.begin();
+                const auto prefixEnd = begin + i; // Synthesized roots are sorted by register.
+                const auto instance = std::find_if(begin, prefixEnd, [instanceSlot](const auto& entry) {
+                    return entry.titleSlot == instanceSlot && entry.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV;
+                });
+                if (instance == prefixEnd || native.triangleInstancesGpuVa == 0ull) {
+                    return Skip(counters.skipInvalidDraw, "translated-missing-tlas-triangle-view", outReason);
+                }
+                bindings.rootVas[static_cast<size_t>(instance - begin)] = native.triangleInstancesGpuVa;
+                for (size_t s = 0u; s < stageCount; ++s) {
+                    const uint32_t index = triangleUserIndex[s];
+                    if (index == UINT_MAX) continue;
+                    if (index >= bindings.stages[s].count) {
+                        return Skip(counters.skipInvalidDraw, "translated-tlas-triangle-index-oob", outReason);
+                    }
+                    bindings.stages[s].data[index] = native.geometryHeapBase;
+                }
+            }
             bindings.rootResources[i] = nullptr;
-            bindings.rootVas[i] = hostTlasVa;
+            bindings.rootVas[i] = native.gpuVa;
             bindings.rootBytes[i] = 0ull;
             bindings.rootTables[i] = {};
             bindings.rootCount = i + 1;

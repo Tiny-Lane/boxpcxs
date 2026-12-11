@@ -139,6 +139,7 @@ pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, SLOT_VIEW_ADDRESSES_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_BVH_EMPTY, USER_DISPATCH_GROUP_OFFSET_X, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_DYNAMIC_TLAS, SLOT_RT_GEOMETRY_BASE, SLOT_RT_GEOMETRY_MAX, USER_RT_GEOMETRY_HEAP_BASE,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -385,6 +386,8 @@ pub struct DirectHeapUsage {
     pub resource_heap_texture_uav: bool,
     /// Sampler handle sourced from `RootType::SamplerHeap`.
     pub sampler_heap: bool,
+    /// A surviving handle into the dynamic TLAS triangle sidecar.
+    pub dynamic_tlas_geometry: bool,
 }
 
 impl DirectHeapUsage {
@@ -398,19 +401,20 @@ impl DirectHeapUsage {
         self.resource_heap_buffer_uav || self.resource_heap_texture_uav
     }
 
-    /// Encodes the flags into a 5-bit mask:
+    /// Encodes the flags into the compact origin mask:
     /// bit 0 = `resource_heap_buffer_read`, bit 1 = `resource_heap_texture_read`,
     /// bit 2 = `resource_heap_buffer_uav`, bit 3 = `resource_heap_texture_uav`,
-    /// bit 4 = `sampler_heap`.
+    /// bit 4 = `sampler_heap`, bit 5 = `dynamic_tlas_geometry`.
     pub const fn to_bits(self) -> u8 {
         (self.resource_heap_buffer_read as u8)
             | ((self.resource_heap_texture_read as u8) << 1)
             | ((self.resource_heap_buffer_uav as u8) << 2)
             | ((self.resource_heap_texture_uav as u8) << 3)
             | ((self.sampler_heap as u8) << 4)
+            | ((self.dynamic_tlas_geometry as u8) << 5)
     }
 
-    /// Decodes a 5-bit mask produced by [`Self::to_bits`].
+    /// Decodes the origin mask produced by [`Self::to_bits`].
     pub const fn from_bits(bits: u8) -> Self {
         Self {
             resource_heap_buffer_read: (bits & 0x01) != 0,
@@ -418,6 +422,7 @@ impl DirectHeapUsage {
             resource_heap_buffer_uav: (bits & 0x04) != 0,
             resource_heap_texture_uav: (bits & 0x08) != 0,
             sampler_heap: (bits & 0x10) != 0,
+            dynamic_tlas_geometry: (bits & 0x20) != 0,
         }
     }
 

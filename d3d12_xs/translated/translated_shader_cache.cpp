@@ -802,7 +802,12 @@ bool ParseIndexedPcshRecordLayout(
         features == entry.featureMask &&
         (features & ~kKnownPcshFeatures) == 0u &&
         ((features & kFeatHalfViews) == 0u || header.HasHalfViews()) &&
-        ((features & kFeatHwRtRayQuery) == 0u || header.HasHwRtRayQuery()) &&
+        ((features & kHwRtQueryFeatures) == 0u || header.HasHwRtRayQuery()) &&
+        ((features & kFeatHwRtDynamicTlas) == 0u ||
+         (static_cast<Stage>(entry.stage) == Stage::Compute &&
+          (features & (kFeatSlotViewAddresses | kFeatDirectHeap)) ==
+              (kFeatSlotViewAddresses | kFeatDirectHeap))) &&
+        ((features & kFeatHwRtTrianglePositions) == 0u || (features & kHwRtQueryFeatures) != 0u) &&
         ((features & kFeatBvhEmptyBranch) == 0u || header.HasBvhEmptyBranch()) &&
         ((features & kPreciseDirectHeapFeatureBits) == 0u || header.HasPreciseDirectHeap()) &&
         ((features & kPreciseDirectHeapSubBits) == 0u || (features & kFeatPreciseDirectHeapClass) != 0u) &&
@@ -1034,6 +1039,42 @@ try
             }
         }
     }
+    const bool dynamicTlas = (layout.featureMask & kFeatHwRtDynamicTlas) != 0u;
+    const auto dynamicSlot = std::count(out.rootSrvs.begin(), out.rootSrvs.end(),
+                                       kSlotDynamicTlasRegister);
+    if (dynamicSlot != (dynamicTlas ? 1 : 0) ||
+        (dynamicTlas && (expectedStage != Stage::Compute ||
+            std::find(out.rootSrvs.begin(), out.rootSrvs.end(), kSlotViewAddressesRegister) ==
+                out.rootSrvs.end()))) {
+        out = {};
+        return false;
+    }
+    // Geometry descriptor bases are written by the binding that retains the
+    // corresponding native TLAS. A standalone root word or sidecar is invalid.
+    bool hasTrianglePositions = false;
+    for (const auto& u : out.userData) {
+        if (u.rootKind != kRootKindOther || u.otherCode != kUserRtGeometryHeapBase) continue;
+        auto binding = std::find_if(out.tlasBindings.begin(), out.tlasBindings.end(),
+            [&u](const HwRtTlasBinding& b) { return b.tlasSlot == u.slot; });
+        if (u.dword != 0u || binding == out.tlasBindings.end() ||
+            binding->triangleGeometryUserIndex != UINT_MAX) return false;
+        const auto instanceSlot = static_cast<uint8_t>(u.slot - kHwRtTriangleRegisterDelta);
+        if (std::find(out.rootSrvs.begin(), out.rootSrvs.end(), instanceSlot) == out.rootSrvs.end()) {
+            return false;
+        }
+        binding->triangleGeometryUserIndex = u.index;
+        hasTrianglePositions = true;
+    }
+    const bool triangleFeature = (layout.featureMask & kFeatHwRtTrianglePositions) != 0u;
+    if ((hasTrianglePositions && !triangleFeature) ||
+        (triangleFeature && !hasTrianglePositions && !dynamicTlas)) return false;
+    for (const auto slot : out.rootSrvs) {
+        if (IsHwRtTriangleInstanceSlot(slot) &&
+            std::none_of(out.tlasBindings.begin(), out.tlasBindings.end(), [slot](const HwRtTlasBinding& b) {
+                return b.tlasSlot == slot + kHwRtTriangleRegisterDelta &&
+                    b.triangleGeometryUserIndex != UINT_MAX;
+            })) return false;
+    }
     const auto payload = raw.subspan(layout.dxilOffset, layout.dxilSize);
     if (!ValidateDxilContainerStage(payload, expectedStage)) {
         out = {};
@@ -1176,12 +1217,14 @@ PackCache::PackCache(PackCache&& other) noexcept
       fileSize_(other.fileSize_),
       header_(other.header_),
       packFingerprint_(other.packFingerprint_),
+      features_(other.features_),
       index_(std::move(other.index_)),
       audit_(std::move(other.audit_))
 {
     other.file_ = INVALID_HANDLE_VALUE;
     other.fileSize_ = 0ull;
     other.packFingerprint_ = 0ull;
+    other.features_ = 0u;
 }
 
 bool PackCache::Open(const wchar_t* packPath) noexcept
@@ -1279,6 +1322,7 @@ try
     fp = detail::Fnv1a64Update(fp, &hdr, sizeof(hdr));
     fp = detail::Fnv1a64Update(fp, &totalBytes, sizeof(totalBytes));
     for (const auto& entry : index_) {
+        features_ |= entry.featureMask;
         fp = detail::Fnv1a64Update(fp, entry.sourceSha256.data(), entry.sourceSha256.size());
         fp = detail::Fnv1a64Update(fp, &entry.stage, sizeof(entry.stage));
         fp = detail::Fnv1a64Update(fp, &entry.featureMask, sizeof(entry.featureMask));
@@ -1317,6 +1361,7 @@ void PackCache::Close() noexcept
     fileSize_ = 0ull;
     header_ = {};
     packFingerprint_ = 0ull;
+    features_ = 0u;
     index_.clear();
     if (audit_) {
         std::lock_guard<std::mutex> lock(audit_->mutex);

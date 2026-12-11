@@ -87,15 +87,24 @@ inline constexpr uint32_t kRootDescriptorSpace = 1u;
 inline constexpr uint8_t kMinSyntheticRootSlot = 251u;
 inline constexpr uint8_t kFirstHwRtTlasRegister = 230u;
 inline constexpr uint8_t kLastHwRtTlasRegister = 241u;
+inline constexpr uint8_t kHwRtTriangleRegisterDelta = 12u;
+inline constexpr size_t kHwRtStaticTlasSlots = kLastHwRtTlasRegister - kFirstHwRtTlasRegister + 1u;
 inline constexpr uint8_t kSlotStridesRegister = 255u;
 inline constexpr uint8_t kSlotTableStridesRegister = 252u;
 inline constexpr uint8_t kSlotViewAddressesRegister = 251u;
+inline constexpr uint8_t kSlotDynamicTlasRegister = 217u;
 inline constexpr uint8_t kSlotMemoryRegister = 254u;
 inline constexpr uint8_t kSlotFaultsRegister = 253u;
 
 [[nodiscard]] inline constexpr bool IsHwRtTlasRootSlot(uint8_t slot) noexcept
 {
     return slot >= kFirstHwRtTlasRegister && slot <= kLastHwRtTlasRegister;
+}
+
+[[nodiscard]] inline constexpr bool IsHwRtTriangleInstanceSlot(uint8_t slot) noexcept
+{
+    return slot >= kFirstHwRtTlasRegister - kHwRtTriangleRegisterDelta &&
+        slot <= kLastHwRtTlasRegister - kHwRtTriangleRegisterDelta;
 }
 inline constexpr uint32_t kStrideTableDwords = 1u << 21u;
 inline constexpr uint32_t kViewAddressTableEntries = 1u << 21u;
@@ -146,6 +155,9 @@ inline constexpr uint32_t kFeatSlotViewAddresses             = 1u << 19u;
 inline constexpr uint32_t kFeatHwRtRayQuery                  = 1u << 20u;
 // Compute lowering proved that SlotMemory is only used to read title pages.
 inline constexpr uint32_t kFeatSlotMemoryReadOnly            = 1u << 21u;
+inline constexpr uint32_t kFeatHwRtTrianglePositions         = 1u << 22u;
+inline constexpr uint32_t kFeatHwRtDynamicTlas                = 1u << 23u;
+inline constexpr uint32_t kHwRtQueryFeatures = kFeatHwRtRayQuery | kFeatHwRtDynamicTlas;
 inline constexpr uint32_t kResourceKindDirectHeapBits =
     kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead |
     kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav;
@@ -163,7 +175,7 @@ inline constexpr uint32_t kKnownPcshFeatures = kFeatSlotStrides | kFeatSlotTable
     kFeatSlotMemory | kFeatSpecialUserData | kFeatRootIndexedViews | kFeatDirectHeap |
     kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews |
     kFeatBvhEmptyBranch | kPreciseDirectHeapFeatureBits | kFeatSlotViewAddresses |
-    kFeatHwRtRayQuery | kFeatSlotMemoryReadOnly;
+    kHwRtQueryFeatures | kFeatSlotMemoryReadOnly | kFeatHwRtTrianglePositions;
 
 // Features requiring auxiliary host buffers not yet wired in the standard fast path.
 inline constexpr uint32_t kDefaultRejectFeatureMask =
@@ -375,6 +387,7 @@ inline constexpr uint32_t kUserDispatchThreadsX = 0x106u;
 inline constexpr uint32_t kUserNanSlot          = 0x107u;
 inline constexpr uint32_t kUserBvhEmpty         = 0x108u;
 inline constexpr uint32_t kUserDispatchGroupOffsetX = 0x109u;
+inline constexpr uint32_t kUserRtGeometryHeapBase = 0x10au;
 
 struct PackHeader {
     uint32_t version = 0u;
@@ -511,6 +524,7 @@ struct HwRtTlasBinding {
     uint8_t tlasSlot = 0u;   // Synthetic root SRV register in [230..241], space 1
     uint8_t tableSlot = 0u;  // Console root descriptor table parameter index
     uint32_t tableDword = 0u; // Dword offset within the table holding the TLAS descriptor
+    uint32_t triangleGeometryUserIndex = UINT_MAX; // Derived from the validated user-data entry
 };
 
 // An immutable DXIL range pins its backing mapping or owned file read. Keep
@@ -1509,12 +1523,12 @@ try
 
     const bool anyStageHasHwRt = std::any_of(stages.begin(), stages.end(),
         [](const StageSynthesisInput& stage) noexcept {
-            return ((stage.record->featureMask & kFeatHwRtRayQuery) != 0u) ||
+            return ((stage.record->featureMask & kHwRtQueryFeatures) != 0u) ||
                    !stage.record->tlasBindings.empty();
         });
     const bool anyHwRtTlasView = std::any_of(views.begin(), views.end(),
         [](const RootViewKey& v) noexcept {
-            return v.kind == 1u && IsHwRtTlasRootSlot(v.slot);
+            return v.kind == 1u && (IsHwRtTlasRootSlot(v.slot) || v.slot == kSlotDynamicTlasRegister);
         });
     if ((anyStageHasHwRt || anyHwRtTlasView) &&
         (!DeviceSupportsRaytracingTier11Cached(device))) {
@@ -1537,7 +1551,10 @@ try
                          : (v.kind == 2u ? D3D12_ROOT_PARAMETER_TYPE_UAV : D3D12_ROOT_PARAMETER_TYPE_CBV);
         D3D12_ROOT_PARAMETER1 rp{};
         const bool isHwRtTlas = (v.kind == 1u && IsHwRtTlasRootSlot(v.slot));
+        const bool isHwRtTriangles = v.kind == 1u && IsHwRtTriangleInstanceSlot(v.slot);
+        const bool isHwRtDynamic = v.kind == 1u && v.slot == kSlotDynamicTlasRegister;
         const bool bounded = v.slot < kMinSyntheticRootSlot && !isHwRtTlas &&
+            !isHwRtTriangles && !isHwRtDynamic &&
             (ptype == D3D12_ROOT_PARAMETER_TYPE_SRV || ptype == D3D12_ROOT_PARAMETER_TYPE_UAV) &&
             (graphicsPipeline || computeViewBiasSlots[v.slot]);
         if (bounded) {
@@ -1822,6 +1839,9 @@ inline bool FillTranslatedUserDataDwords(
             case kUserBvhEmpty:
                 outDwords[u.index] = (specialCtx && !specialCtx->bvhEmpty) ? 0u : 1u;
                 break;
+            case kUserRtGeometryHeapBase:
+                // Patched alongside the matching TLAS and instance SRVs.
+                break;
             default:
                 if (outFailedTitleSlot) {
                     *outFailedTitleSlot = u.slot;
@@ -1862,6 +1882,7 @@ public:
     [[nodiscard]] bool IsLoaded() const noexcept { return file_ != INVALID_HANDLE_VALUE && !index_.empty(); }
     [[nodiscard]] const PackHeader& Header() const noexcept { return header_; }
     [[nodiscard]] uint64_t PackFingerprint() const noexcept { return packFingerprint_; }
+    [[nodiscard]] uint32_t Features() const noexcept { return features_; }
     [[nodiscard]] size_t EntryCount() const noexcept { return index_.size(); }
     [[nodiscard]] const PackIndexEntry& EntryAt(size_t i) const noexcept { return index_[i]; }
 
@@ -1973,6 +1994,7 @@ private:
     uint64_t fileSize_ = 0ull;
     PackHeader header_{};
     uint64_t packFingerprint_ = 0ull;
+    uint32_t features_ = 0u;
     std::vector<PackIndexEntry> index_;
     mutable std::unique_ptr<AuditState> audit_;
     mutable std::atomic<uint64_t> lookupHits_{0ull};

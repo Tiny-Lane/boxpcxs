@@ -11,6 +11,10 @@ class StagedRootConstants;
 struct ResolvedRootGpuVa;
 }
 
+namespace pc_compat::hwrt {
+struct NativeTlasBinding;
+}
+
 namespace pc_compat::translated_gfx {
 
 using ShaderSha256 = std::array<uint8_t, 32>;
@@ -107,7 +111,7 @@ using ResolveGraphicsTableViewVaFn = bool (*)(
     void* context, uint8_t tableSlot, uint32_t dwordOffset, uint64_t& outTitleVa) noexcept;
 using ResolveGraphicsTlasFn = bool (*)(
     void* context, uint8_t tableSlot, uint32_t tableDword,
-    D3D12_GPU_VIRTUAL_ADDRESS& outHostGpuVa) noexcept;
+    ID3D12DescriptorHeap* viewHeap, bool needsTriangles, hwrt::NativeTlasBinding& out) noexcept;
 using RefreshBindlessHeapBuffersFn = void (*)(
     void* context, ID3D12DescriptorHeap* viewHeap) noexcept;
 

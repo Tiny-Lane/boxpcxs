@@ -211,6 +211,25 @@ HWRT enters the native compute scope after flushing queued title barriers.
 Guest postbuild output temporarily takes the destination's native `COPY_DEST`
 state, restores its previous state, and marks the exact written slab range.
 Registered CPU mirrors publish postbuild sizes through the submission fence.
+
+PCSH bit 22 declares that lifted ray queries consume real triangle positions.
+The pack enables capture before acceleration structures are built. HWRT
+snapshots the triangle inputs used by the native BLAS, including its geometry
+transform. The TLAS remap writes each instance's BLAS ordinal from the same
+lookup that supplies its acceleration structure address. The retained TLAS
+version owns the instance table and geometry descriptor ranges through
+recording replay and retirement. A triangle hit uses its instance, geometry
+and primitive indices to read the snapshot with SM 6.6 DXIL on DXR 1.1 or newer.
+Each BLAS snapshot currently occupies one DWORD-addressed raw view. A position
+payload beyond that view's 32-bit byte window needs segmented storage.
+
+PCSH bit 23 declares a dynamic TLAS lookup in Compute. The resolved title
+descriptor address is matched against an ordered snapshot of live native TLAS
+versions. The recording pins that snapshot and the associated shader-visible
+descriptor ranges. Address-only TLAS bindings remain live until an observed
+replacement, unmap or device teardown. Registered bindings also observe the
+owning address token. The experimental translator switch is
+`VICTORY_HW_RT_HEAP_TLAS=1`.
 Releasing one wrapper leaves its siblings' native cache state usable. The
 last wrapper drains the shared state before a new owner can take over the
 same native identity. Menu prewarm completion notifications carry the

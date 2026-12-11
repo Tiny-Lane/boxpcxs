@@ -270,6 +270,12 @@ void OptComputeListState::ResetForGeneration(
     retainedViewHeap = nullptr;
     retainedSamplerHeap = nullptr;
     retainedStride = nullptr;
+    dynamicTlasHeap = nullptr;
+    dynamicTlasMapVa = 0ull;
+    dynamicTlasContainsGeometry = false;
+    dynamicTlasGeneration = 0ull;
+    dynamicTlasMapping = 0ull;
+    dynamicTlasOwnerEpoch = 0ull;
     bindFilterEpoch = UINT64_MAX;
     InvalidateBindFilter();
 }
@@ -1283,6 +1289,7 @@ void BuildPreResolvedComputeBinding(
             case cache::kUserMemoryBase:
             case cache::kUserViewBias:
             case cache::kUserNanSlot:
+            case cache::kUserRtGeometryHeapBase:
                 break;
             default:
                 out.canUseFastPack = false;

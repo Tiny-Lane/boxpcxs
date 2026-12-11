@@ -25,6 +25,7 @@
 #include <bit>
 #include <cstdio>
 #include <shared_mutex>
+#include <unordered_map>
 
 namespace pc_compat::d3d12_internal {
 
@@ -311,6 +312,149 @@ bool ResolveComputeTableTlasTitleVa(
         return false;
     }
     return ResolveTableTlasTitleVaFromHandle(self, titleHandle, tableDword, outTitleVa);
+}
+
+// One copy exists per changed TLAS/heap identity in the recording. Its address
+// map is immutable, while t251 still follows the title descriptor updates.
+bool ResolveDynamicTlasMap(ScarlettCommandList& list, OptComputeListState& state,
+    ID3D12Device* device, bool withTrianglePositions, D3D12_GPU_VIRTUAL_ADDRESS& out) noexcept
+try {
+    namespace cache = pc_compat::translated_shader_cache;
+    const auto* const descriptors = list.descriptors.get();
+    out = 0ull;
+    if (!device || !descriptors || !state.viewHeap) return false;
+
+    const UINT64 generation = hwrt::CurrentTlasMapGeneration();
+    const UINT64 ownerEpoch = list.resourceRegistry ? list.resourceRegistry->BufferMutationEpoch() : 0ull;
+    UINT64 mapping = 0ull;
+    const bool mappingStable = mapped_identity::TryGetStableMappingGeneration(mapping);
+    if (!mappingStable && GetModuleHandleW(L"xmem.dll")) return false;
+    if (state.dynamicTlasHeap == state.viewHeap && state.dynamicTlasMapVa &&
+        (!withTrianglePositions || state.dynamicTlasContainsGeometry) &&
+        state.dynamicTlasGeneration == generation && state.dynamicTlasMapping == mapping &&
+        state.dynamicTlasOwnerEpoch == ownerEpoch) {
+        out = state.dynamicTlasMapVa;
+        return true;
+    }
+
+    struct Entry {
+        UINT64 titleVa;
+        UINT tlasIndex;
+        UINT instancesIndex;
+        UINT geometryBase;
+        UINT reserved[3];
+    };
+    static_assert(sizeof(Entry) == 32u);
+    struct Header {
+        UINT count;
+        UINT viewSlots;
+        UINT reserved[2];
+    };
+    static_assert(sizeof(Header) == 16u);
+
+    std::vector<hwrt::DynamicTlasBinding> snapshot;
+    if (!hwrt::SnapshotDynamicTlasBindings(device, snapshot) ||
+        snapshot.size() > (UINT_MAX - sizeof(Header)) / sizeof(Entry) - 1u) return false;
+    std::vector<Entry> entries(1u);
+    entries.reserve(snapshot.size() + 1u);
+    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> tlasAddresses;
+    std::vector<hwrt::NativeBlasGeometryView> rawViews(1u);
+    D3D12_GPU_VIRTUAL_ADDRESS empty = 0ull;
+    auto& recording = list.computeRecording;
+    if (!hwrt::ResolveTlasForShaderBind(device, 0ull, recording, empty)) return false;
+    tlasAddresses.push_back(empty);
+    // Multiple title aliases may name one native TLAS. Publish its AS and
+    // sidecar descriptors once, and keep every distinct title key.
+    std::unordered_map<IUnknown*, Entry> nativeEntries;
+    // Reuse the contiguous BLAS descriptor range for TLASes which share
+    // one immutable BLAS dependency snapshot.
+    std::unordered_map<const hwrt::NativeBlasGeometryView*, UINT> sharedGeometry;
+    for (const auto& row : snapshot) {
+        const auto& binding = row.binding;
+        auto [native, inserted] = nativeEntries.try_emplace(row.version.Get(), Entry{});
+        auto& entry = native->second;
+        if (inserted) {
+            if (!recording.RetainExternalObject(row.version.Get())) return false;
+            entry.tlasIndex = static_cast<UINT>(tlasAddresses.size());
+            tlasAddresses.push_back(binding.gpuVa);
+            if (withTrianglePositions && binding.triangleInstances.resource) {
+                if (rawViews.size() >= UINT_MAX) return false;
+                entry.instancesIndex = static_cast<UINT>(rawViews.size());
+                rawViews.push_back(binding.triangleInstances);
+                if (!binding.triangleBlases.empty()) {
+                    const auto [base, newRange] = sharedGeometry.try_emplace(
+                        binding.triangleBlases.data(), static_cast<UINT>(rawViews.size()));
+                    entry.geometryBase = base->second;
+                    if (newRange) {
+                        if (binding.triangleBlases.size() > UINT_MAX - rawViews.size()) return false;
+                        rawViews.insert(rawViews.end(), binding.triangleBlases.begin(), binding.triangleBlases.end());
+                    }
+                }
+            }
+        }
+        auto alias = entry;
+        alias.titleVa = row.titleVa;
+        entries.push_back(alias);
+    }
+    // A changed map cannot mix independently observed AS versions.
+    UINT64 currentMapping = 0ull;
+    if (generation != hwrt::CurrentTlasMapGeneration() ||
+        (mappingStable && (!mapped_identity::TryGetStableMappingGeneration(currentMapping) ||
+                           currentMapping != mapping)) ||
+        (list.resourceRegistry && list.resourceRegistry->BufferMutationEpoch() != ownerEpoch)) return false;
+
+    auto tlasLease = descriptors->LeaseHwRtTlasViews(state.viewHeap, tlasAddresses);
+    auto rawLease = withTrianglePositions
+        ? descriptors->LeaseHwRtGeometryViews(state.viewHeap, rawViews)
+        : ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>{};
+    if (!tlasLease || (withTrianglePositions && !rawLease)) return false;
+    const UINT rawBase = rawLease ? rawLease->BaseIndex() : 0u;
+    for (auto& entry : entries) {
+        entry.tlasIndex += tlasLease->BaseIndex();
+        entry.instancesIndex += rawBase;
+        entry.geometryBase += rawBase;
+    }
+
+    const Header header{static_cast<UINT>(entries.size() - 1u),
+        (std::min)(state.viewHeapNumDescriptors, cache::kViewAddressTableEntries), {}};
+    const SIZE_T bytes = sizeof(header) + entries.size() * sizeof(Entry);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    heap.CreationNodeMask = 1u;
+    heap.VisibleNodeMask = 1u;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1u;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = 1u;
+    desc.SampleDesc.Count = 1u;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> buffer;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(buffer.GetAddressOf())))) return false;
+    std::byte* dst = nullptr;
+    const D3D12_RANGE noRead{};
+    if (FAILED(buffer->Map(0u, &noRead, reinterpret_cast<void**>(&dst))) || !dst) return false;
+    std::memcpy(dst, &header, sizeof(header));
+    std::memcpy(dst + sizeof(header), entries.data(), entries.size() * sizeof(Entry));
+    const D3D12_RANGE written{0u, bytes};
+    buffer->Unmap(0u, &written);
+    const auto gpuVa = buffer->GetGPUVirtualAddress();
+    if (!gpuVa || !recording.RetainExternalObject(tlasLease.Get()) ||
+        (rawLease && !recording.RetainExternalObject(rawLease.Get())) ||
+        !recording.RetainExternalObject(buffer.Get())) return false;
+
+    state.dynamicTlasHeap = state.viewHeap;
+    state.dynamicTlasMapVa = gpuVa;
+    state.dynamicTlasContainsGeometry = withTrianglePositions;
+    state.dynamicTlasGeneration = generation;
+    state.dynamicTlasMapping = mapping;
+    state.dynamicTlasOwnerEpoch = ownerEpoch;
+    out = gpuVa;
+    return true;
+} catch (...) {
+    return false;
 }
 
 bool TryRecordTranslatedComputeOptimized(
@@ -1223,7 +1367,7 @@ bool TryRecordTranslatedComputeOptimized(
 
             auto& scan = state.scratchScan;
             std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken,
-                       kMaxTableScanSlots> scanPrefix;
+                       kTableScanBatchSlots> scanPrefix;
             std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens{};
             bool cbvVerified = false;
 
@@ -1590,6 +1734,9 @@ bool TryRecordTranslatedComputeOptimized(
                     case cache::kUserViewBias:
                         // Populated after AcquireBoundedRootView when bounded root descriptors bind.
                         break;
+                    case cache::kUserRtGeometryHeapBase:
+                        // Populated when the matching native TLAS is retained.
+                        break;
                     case cache::kUserRootAddressLo:
                     case cache::kUserRootAddressHi: {
                         uint64_t titleVa = 0ull;
@@ -1704,6 +1851,7 @@ bool TryRecordTranslatedComputeOptimized(
         return rejectDispatch(udFailReason, &counters.skippedUnresolvedTable, failedUdSlot);
     }
 
+    namespace cache = pc_compat::translated_shader_cache;
     constexpr size_t kMaxRootDescs = pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables;
     if (plan.rootDescriptors.size() > kMaxRootDescs) {
         self->RollbackDynamicTableLeases(leasesBefore);
@@ -1714,6 +1862,22 @@ bool TryRecordTranslatedComputeOptimized(
     bool hasUmaPoolRoots = false;
     for (size_t i = 0u; i < plan.rootDescriptors.size(); ++i) {
         const auto& rd = plan.rootDescriptors[i];
+        if (rd.titleSlot == pc_compat::translated_shader_cache::kSlotDynamicTlasRegister &&
+            rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+            const bool withGeometry = (plan.featureMask &
+                pc_compat::translated_shader_cache::kFeatHwRtTrianglePositions) != 0u;
+            if (!ResolveDynamicTlasMap(*self, state, resolveCtx.desktopDevice, withGeometry,
+                    resolvedVas[i].gpuVirtualAddress)) {
+                self->RollbackDynamicTableLeases(leasesBefore);
+                return rejectDispatch("translated-dynamic-tlas-map-unavailable",
+                    &counters.skippedUnbackedRootVa, rd.titleSlot, rd.paramType);
+            }
+            continue;
+        }
+        if (cache::IsHwRtTriangleInstanceSlot(rd.titleSlot) && rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+            // The TLAS branch binds both views from one retained version.
+            continue;
+        }
         if (pc_compat::translated_shader_cache::IsHwRtTlasRootSlot(rd.titleSlot) &&
             rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
             const auto* tb = plan.cs.FindTlasBinding(rd.titleSlot);
@@ -1734,8 +1898,27 @@ bool TryRecordTranslatedComputeOptimized(
                 dev = fallbackDev.Get();
             }
             D3D12_GPU_VIRTUAL_ADDRESS hostTlasVa = 0ull;
-            if (!dev || !pc_compat::hwrt::ResolveTlasForShaderBind(
-                    dev, consoleTlasVa, self->computeRecording, hostTlasVa)) {
+            bool resolvedTlas = false;
+            if (dev && tb->triangleGeometryUserIndex == UINT_MAX) {
+                resolvedTlas = pc_compat::hwrt::ResolveTlasForShaderBind(
+                    dev, consoleTlasVa, self->computeRecording, hostTlasVa);
+            } else if (dev && descriptors && tb->triangleGeometryUserIndex < udCount) {
+                const auto instanceSlot = rd.titleSlot - cache::kHwRtTriangleRegisterDelta;
+                const auto instance = std::find_if(plan.rootDescriptors.begin(), plan.rootDescriptors.end(),
+                    [instanceSlot](const auto& entry) {
+                        return entry.titleSlot == instanceSlot && entry.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV;
+                    });
+                pc_compat::hwrt::NativeTlasBinding native{};
+                if (instance != plan.rootDescriptors.end() && pc_compat::hwrt::ResolveTlasForTriangleBind(
+                        dev, consoleTlasVa, *descriptors, state.viewHeap, self->computeRecording, native)) {
+                    hostTlasVa = native.gpuVa;
+                    resolvedVas[static_cast<size_t>(instance - plan.rootDescriptors.begin())].gpuVirtualAddress =
+                        native.triangleInstancesGpuVa;
+                    udDwords[tb->triangleGeometryUserIndex] = native.geometryHeapBase;
+                    resolvedTlas = true;
+                }
+            }
+            if (!resolvedTlas) {
                 self->RollbackDynamicTableLeases(leasesBefore);
                 translatedCounters.skipRootVa.fetch_add(1ull, std::memory_order_relaxed);
                 return rejectDispatch("translated-tlas-unavailable", &counters.skippedUnbackedRootVa,

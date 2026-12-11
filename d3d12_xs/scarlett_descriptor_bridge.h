@@ -49,6 +49,10 @@
 
 namespace pc_compat {
 
+namespace hwrt {
+struct NativeBlasGeometryView;
+}
+
 using hash::SplitMix64;
 
 class ScarlettResourceAddressRegistry;
@@ -2708,6 +2712,15 @@ public:
                        bool requireInitialized = false) const;
 
     ID3D12Resource* AcquireLiveStrideBufferForNativeHeap(ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept;
+
+    // The HWRT snapshot owns the resources and proves the buffer extents.
+    // Keep that snapshot alive along with the returned descriptor lease.
+    ComPtr<DynamicTableLease> LeaseHwRtGeometryViews(
+        ID3D12DescriptorHeap* nativeVisibleHeap,
+        std::span<const hwrt::NativeBlasGeometryView> views) const noexcept;
+    ComPtr<DynamicTableLease> LeaseHwRtTlasViews(
+        ID3D12DescriptorHeap* nativeVisibleHeap,
+        std::span<const D3D12_GPU_VIRTUAL_ADDRESS> addresses) const noexcept;
 
     ID3D12Resource* AcquireLiveViewAddressBufferForNativeHeap(
         ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept;

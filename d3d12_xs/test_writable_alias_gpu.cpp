@@ -5474,10 +5474,11 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
 
     PhysicalFixture physical;
     FamilyFixture fixture{device, physical};
-    alignas(256) std::array<std::byte, 768> asKeys{};
+    alignas(256) std::array<std::byte, 1024> asKeys{};
     const UINT64 blas = reinterpret_cast<UINT64>(asKeys.data());
     const UINT64 secondBlas = blas + 256ull;
     const UINT64 thirdBlas = secondBlas + 256ull;
+    const UINT64 packedBlas = thirdBlas + 256ull;
     const UINT64 guestAabbs = reinterpret_cast<UINT64>(inaccessible);
     constexpr size_t offset = 64u;
     constexpr size_t stride = 32u;
@@ -5490,6 +5491,16 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     CHECK(MakeUpload(device, arena, upload));
     const auto projected = fixture.registry->RegisterProjectedBuffer(guestAabbs, aabbSpan, upload.Get(), offset);
     CHECK(projected.Valid());
+    // DXR ignores alpha in the four-channel vertex format. The guest view
+    // has three 6-byte XYZ positions and no trailing alpha component.
+    const std::array<uint16_t, 10> packedPositions{
+        0u, 0u, 0u, 0x3C00u, 0u, 0u, 0u, 0x3C00u, 0u, 0xFFFFu};
+    ComPtr<ID3D12Resource> packedUpload;
+    CHECK(MakeUpload(device, std::as_bytes(std::span(packedPositions)), packedUpload));
+    const UINT64 guestPackedVertices = guestAabbs + 128ull;
+    const auto packedRegistration = fixture.registry->RegisterProjectedBuffer(
+        guestPackedVertices, 18u, packedUpload.Get(), 0ull);
+    CHECK(packedRegistration.Valid());
 
     hwrt::XboxGeometryDesc aabbs{1u, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, {2ull, guestAabbs, stride}};
     const hwrt::XboxGeometryDesc* geometryPointers[]{&aabbs};
@@ -5503,7 +5514,9 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     Recording replay;
     CHECK(replay.Open(fixture, type));
     CHECK(api->rehydrateBatched2(replay.list->desktop.Get(), 1u, &valid, nullptr) == E_INVALIDARG);
-    CHECK(api->rehydrateBatched2(replay.list.get(), UINT32_MAX, &valid, nullptr) == E_INVALIDARG);
+    const auto* const wrappedBatch = reinterpret_cast<const hwrt::XboxBuildDesc*>(UINTPTR_MAX - sizeof(valid) + 1u);
+    CHECK(api->rehydrateBatched2(replay.list.get(), 1u, wrappedBatch, nullptr) == E_INVALIDARG);
+    CHECK(api->rehydrateBatched2(replay.list.get(), UINT32_MAX, shortBatch, nullptr) == unreadable);
     CHECK(api->rehydrateBatched2(replay.list.get(), 2u, shortBatch, nullptr) == unreadable);
     CHECK(api->rehydrateBatched2(replay.list.get(), 2u, requests.data(), nullptr) == unreadable);
     malformed.inputs.descsLayout = 0u;
@@ -5544,10 +5557,23 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     badPostbuild.postbuildInfoDescs = reinterpret_cast<const hwrt::XboxPostbuildDesc*>(inaccessible);
     std::array buildRequests{legalEntry, badPostbuild};
     CHECK(rejectBuild([&](ScarlettCommandList* list) { api->buildBatched2(list, 2u, buildRequests.data()); }));
+    auto* const shortPostbuild = reinterpret_cast<hwrt::XboxPostbuildDesc*>(
+        inaccessible - 16u * sizeof(hwrt::XboxPostbuildDesc));
+    std::memset(shortPostbuild, 0, 16u * sizeof(hwrt::XboxPostbuildDesc));
+    badPostbuild.numPostbuildInfoDescs = 17u;
+    badPostbuild.postbuildInfoDescs = shortPostbuild;
+    CHECK(rejectBuild([&](ScarlettCommandList* list) { api->buildBatched2(list, 1u, &badPostbuild); }));
     hwrt::XboxPrebuildInfo prebuild{};
     api->getPrebuildInfo(&valid.inputs, nullptr, &prebuild);
     CHECK(prebuild.resultDataMaxSize > 256ull);
-    CHECK(api->rehydrateBatched2(replay.list.get(), 1u, &valid, nullptr) == S_OK);
+    hwrt::XboxBuildDesc emptyBlas{};
+    emptyBlas.inputs.kind = 1u;
+    std::vector<hwrt::XboxBuildDesc> largeBatch(4097u, emptyBlas);
+    largeBatch.back() = valid;
+    const auto beforeRehydrate = hwrt::SnapshotHwRtTelemetry().rehydrates;
+    CHECK(api->rehydrateBatched2(replay.list.get(), static_cast<UINT>(largeBatch.size()),
+        largeBatch.data(), nullptr) == S_OK);
+    CHECK(hwrt::SnapshotHwRtTelemetry().rehydrates == beforeRehydrate + 1ull);
 
     using Serialization = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION_DESC;
     constexpr UINT64 postBytes = sizeof(Serialization);
@@ -5565,6 +5591,10 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     const auto postRegistration = fixture.registry->Register(postVa, postBytes, postOutput.Get());
     CHECK(postRegistration.Valid());
     const hwrt::XboxPostbuildDesc post{postVa, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION, 0u};
+    // Only the final descriptor publishes. A truncated postbuild tail cannot
+    // turn an apparently successful build into an untouched readback.
+    std::array<hwrt::XboxPostbuildDesc, 17> postbuild{};
+    postbuild.back() = post;
     auto cpuAabbs = aabbs;
     cpuAabbs.data[1] = reinterpret_cast<UINT64>(arena.data() + offset);
     const hwrt::XboxGeometryDesc* cpuGeometryPointers[]{&cpuAabbs};
@@ -5574,15 +5604,21 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     build.desc.inputs.flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
     auto independent = legalEntry;
     independent.desc.destVa = thirdBlas;
+    hwrt::XboxGeometryDesc packedTriangles{0u, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, {
+        0ull, static_cast<UINT64>(DXGI_FORMAT_R16G16B16A16_FLOAT) << 32u, 3ull << 32u,
+        0ull, guestPackedVertices, 6ull}};
+    auto packedBuild = legalEntry;
+    packedBuild.desc.destVa = packedBlas;
+    packedBuild.desc.inputs = {1u, 0u, 1u, 0u, reinterpret_cast<UINT64>(&packedTriangles)};
     auto refit = build;
     refit.desc.sourceVa = secondBlas;
     refit.desc.inputs.flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-    refit.numPostbuildInfoDescs = 1u;
-    refit.postbuildInfoDescs = &post;
-    // Two independent slab slices can build together. The in-place update and
+    refit.numPostbuildInfoDescs = static_cast<UINT>(postbuild.size());
+    refit.postbuildInfoDescs = postbuild.data();
+    // Independent slab slices can build together. The in-place update and
     // its serialization query depend on the first writer. Both builds of the
     // updated BLAS also snapshot their CPU inputs into the batch upload page.
-    const std::array slabBuilds{build, independent, refit};
+    const std::array slabBuilds{build, independent, packedBuild, refit};
     const auto beforeBuilds = hwrt::SnapshotHwRtTelemetry();
     api->buildBatched2(replay.list.get(), static_cast<UINT>(slabBuilds.size()), slabBuilds.data());
     const auto afterBuilds = hwrt::SnapshotHwRtTelemetry();
@@ -5628,9 +5664,18 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
         void* const lists[]{recording.list.get()};
         ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, lists, 0ull, 0u);
         ++value;
-        CHECK(SUCCEEDED(ScarlettCommandQueue::Signal(queue.get(), fence.Get(), value)) &&
-            S_OK == WaitForFenceProgress(fence.Get(), value, 5000u, &device) &&
-            recording.list->translatedSubmitValue != 0u);
+        const HRESULT signal = ScarlettCommandQueue::Signal(queue.get(), fence.Get(), value);
+        const HRESULT wait = SUCCEEDED(signal) ? WaitForFenceProgress(fence.Get(), value, 5000u, &device) : signal;
+        const UINT64 submitted = recording.list->translatedSubmitValue;
+        if (FAILED(signal) || wait != S_OK || submitted == 0u) {
+            const auto telemetry = hwrt::SnapshotHwRtTelemetry();
+            std::printf("HWRT submit signal=0x%08lX wait=0x%08lX device=0x%08lX marker=%llu ready=%u initFails=%llu\n",
+                static_cast<unsigned long>(signal), static_cast<unsigned long>(wait),
+                static_cast<unsigned long>(device.GetDeviceRemovedReason()),
+                static_cast<unsigned long long>(submitted), telemetry.initOk ? 1u : 0u,
+                static_cast<unsigned long long>(telemetry.initFails));
+        }
+        CHECK(SUCCEEDED(signal) && wait == S_OK && submitted != 0u);
         return true;
     };
 
@@ -5650,7 +5695,23 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
     geometry.data[2] = UINT64(vertices.size()) << 32u;
     geometry.data[4] = reinterpret_cast<UINT64>(vertices.data());
     geometry.data[5] = sizeof(vertices.front());
-    alignas(256) std::array<std::byte, 1536u> title{};
+    wchar_t triangleMode[2]{};
+    const bool captureTriangles = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_HWRT_TRIANGLES",
+        triangleMode, _countof(triangleMode)) == 1u && triangleMode[0] == L'1';
+    // The second geometry uses tightly packed half3 positions and the geometry
+    // transform, independently of the TLAS instance transform and InstanceID.
+    alignas(4) const std::array<uint16_t, 9> packedVertices{
+        0x3c00, 0x4000, 0x4200, 0x4000, 0x4000, 0x4500, 0x3c00, 0x4200, 0x4500};
+    alignas(16) const float geometryTransform[12]{1.f, 0.f, 0.f, 10.f,
+        0.f, 1.f, 0.f, 20.f, 0.f, 0.f, 1.f, 30.f};
+    auto packedGeometry = geometry;
+    packedGeometry.data[0] = reinterpret_cast<UINT64>(geometryTransform);
+    packedGeometry.data[1] = UINT64(DXGI_FORMAT_R16G16B16A16_FLOAT) << 32u;
+    packedGeometry.data[2] = 3ull << 32u;
+    packedGeometry.data[4] = reinterpret_cast<UINT64>(packedVertices.data());
+    packedGeometry.data[5] = 6ull;
+    const std::array geometries{geometry, packedGeometry};
+    alignas(256) std::array<std::byte, 1792u> title{};
     const UINT64 blas = reinterpret_cast<UINT64>(title.data());
     const UINT64 tlas = blas + 256u, fullCopy = blas + 512u, compactBlas = blas + 768u;
     const UINT64 compactTlas = blas + 1024u, fromCompactBlas = blas + 1280u;
@@ -5661,7 +5722,8 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
     instance.InstanceID = 41u;
     instance.AccelerationStructure = blas;
     hwrt::XboxBatchedBuildDesc2 builds[2]{};
-    builds[0].desc = {blas, {1u, flags, 1u, 0u, reinterpret_cast<UINT64>(&geometry)}, 0u, 0u};
+    builds[0].desc = {blas, {1u, flags, captureTriangles ? 2u : 1u, 0u,
+        reinterpret_cast<UINT64>(geometries.data())}, 0u, 0u};
     builds[1].desc = {tlas, {0u, flags, 1u, 0u, reinterpret_cast<UINT64>(&instance)}, 0u, 0u};
     const auto* api = BoxPcXsHwRtQueryApiV1();
     CHECK(api && api->buildBatched2 && api->copyAs);
@@ -5768,6 +5830,90 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
     readback->Unmap(0u, &noWrite);
     constexpr UINT64 alignment = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
     CHECK(measured[0] && measured[1] && compactBytes == ((measured[0] + alignment - 1u) & ~(alignment - 1u)));
+    if (captureTriangles) {
+        Recording snapshots;
+        CHECK(snapshots.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+        constexpr UINT64 packedBytes = 2ull * sizeof(uint32_t) + (triangles + 1ull) * 9ull * sizeof(float);
+        constexpr UINT64 instanceBytes = sizeof(uint32_t);
+        ComPtr<ID3D12Resource> triangleReadback;
+        CHECK(SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+            BufferDesc(packedBytes + keys.size() * instanceBytes), triangleReadback)));
+        CHECK(snapshots.list->computeRecording.RetainExternalObject(triangleReadback.Get()));
+        ID3D12Resource* triangleResource = nullptr;
+        std::array<hwrt::NativeTlasBinding, keys.size()> triangleBindings{};
+        const auto readRange = [&](const hwrt::NativeBlasGeometryView& view, UINT64 to) {
+            const auto barrier = translated_detail::MakeTransitionBarrier(view.resource,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            snapshots.list->desktop->ResourceBarrier(1u, &barrier);
+            snapshots.list->desktop->CopyBufferRegion(triangleReadback.Get(), to,
+                view.resource, view.firstByte, view.byteSize);
+            const auto restore = translated_detail::MakeTransitionBarrier(view.resource,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            snapshots.list->desktop->ResourceBarrier(1u, &restore);
+        };
+        for (size_t i = 0; i < keys.size(); ++i) {
+            auto& binding = triangleBindings[i];
+            CHECK(hwrt::ResolveTlasForShaderBind(
+                &device, keys[i], snapshots.list->computeRecording, binding));
+            CHECK(binding.gpuVa == addresses[i] && binding.triangleInstancesGpuVa &&
+                binding.triangleInstances.resource && binding.triangleInstances.byteSize == instanceBytes);
+            readRange(binding.triangleInstances, packedBytes + i * instanceBytes);
+            for (const auto& view : binding.triangleBlases) {
+                CHECK(view.resource && view.byteSize == packedBytes);
+                if (!triangleResource) {
+                    triangleResource = view.resource;
+                    readRange(view, 0ull);
+                }
+                CHECK(view.resource == triangleResource);
+            }
+        }
+        CHECK(triangleResource && snapshots.Close() && submit(snapshots));
+        const D3D12_RANGE bytesRead{0u, packedBytes + keys.size() * instanceBytes};
+        CHECK(SUCCEEDED(triangleReadback->Map(0u, &bytesRead, &mapped)) && mapped);
+        const auto* bytes = static_cast<const std::byte*>(mapped);
+        std::array<uint32_t, 2> offsets{};
+        std::array<uint32_t, keys.size()> ordinals{};
+        std::array<float, 9> first{}, last{};
+        std::memcpy(offsets.data(), bytes, sizeof(offsets));
+        std::memcpy(first.data(), bytes + sizeof(offsets), sizeof(first));
+        std::memcpy(last.data(), bytes + packedBytes - sizeof(last), sizeof(last));
+        std::memcpy(ordinals.data(), bytes + packedBytes, sizeof(ordinals));
+        triangleReadback->Unmap(0u, &noWrite);
+        CHECK(offsets[0] == sizeof(offsets) && offsets[1] == packedBytes - sizeof(last));
+        CHECK((first == std::array{0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f}));
+        CHECK((last == std::array{11.f, 22.f, 33.f, 12.f, 22.f, 35.f, 11.f, 23.f, 35.f}));
+        for (size_t i = 0; i < keys.size(); ++i) {
+            CHECK(ordinals[i] < triangleBindings[i].triangleBlases.size() &&
+                triangleBindings[i].triangleBlases[ordinals[i]].resource == triangleResource);
+        }
+        std::puts("PASS: real FP32 and tightly packed half3 HWRT positions, geometry transform and compact remap");
+    }
+
+    // Unrelated active TLAS builds cannot invalidate this address-only TLAS.
+    // Advance farther than the old 64-frame rule while honoring its old
+    // 8 ms spacing, then prove explicit XMem invalidation still takes effect.
+    Recording lifetime;
+    CHECK(lifetime.Open(fixture, D3D12_COMMAND_LIST_TYPE_DIRECT));
+    constexpr UINT64 liveFrames = 87ull;
+    hwrt::XboxBatchedBuildDesc2 unrelated{};
+    unrelated.desc = {blas + 1536u, {0u, 0u, 0u, 0u, 0u}, 0u, 0u};
+    const auto beforeUnrelated = hwrt::SnapshotHwRtTelemetry().tlasBuilds;
+    ULONGLONG previousTick = GetTickCount64();
+    for (UINT64 frame = 1ull; frame <= liveFrames; ++frame) {
+        api->buildBatched2(lifetime.list.get(), 1u, &unrelated);
+        while (GetTickCount64() - previousTick < 8ull) Sleep(1u);
+        hwrt::NotifyHwRtFramePresented(frame);
+        previousTick = GetTickCount64();
+    }
+    CHECK(hwrt::SnapshotHwRtTelemetry().tlasBuilds - beforeUnrelated == liveFrames);
+    D3D12_GPU_VIRTUAL_ADDRESS kept = 0ull, unmapped = 0ull;
+    CHECK(hwrt::ResolveTlasForShaderBind(&device, tlas, lifetime.list->computeRecording, kept) &&
+        kept == addresses[0]);
+    hwrt::NotifyHwRtRangeUnmapped(tlas, 256ull);
+    CHECK(hwrt::ResolveTlasForShaderBind(&device, tlas, lifetime.list->computeRecording, unmapped) &&
+        unmapped != kept);
+    CHECK(lifetime.Close() && submit(lifetime));
+    std::puts("PASS: address-only TLAS survived unrelated active builds and retired on explicit unmap");
     std::printf("PASS: HWRT replay gate used %llu B before retirement and compact BLAS used %llu B afterward; TLAS decode and BLAS remap verified\n",
         static_cast<unsigned long long>(bytesBefore), static_cast<unsigned long long>(compactBytes));
     return true;

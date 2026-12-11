@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use victory_shader::emit::{
     self, validator::Validator, HostShader, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, StaticSampler,
+    SLOT_DYNAMIC_TLAS, SLOT_RT_GEOMETRY_BASE, SLOT_RT_GEOMETRY_MAX, SLOT_TABLE_STRIDES,
+    SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, StaticSampler, USER_RT_GEOMETRY_HEAP_BASE,
     TABLE_ACCESS_BUFFER_SRV, TABLE_ACCESS_BUFFER_UAV, TABLE_ACCESS_CBV, TABLE_ACCESS_CLASSIFIED,
     TABLE_ACCESS_DYNAMIC_SPAN, TABLE_ACCESS_KIND_MASK, TABLE_ACCESS_TEXTURE_SRV,
     TABLE_ACCESS_TEXTURE_UAV, TableSpanMap, USER_BVH_EMPTY,
@@ -55,11 +56,17 @@ const FEAT_DIRECT_RESOURCE_HEAP_TEXTURE_UAV: u32 = 1 << 18;
 const FEAT_SLOT_VIEW_ADDRESSES: u32 = 1 << 19;
 const FEAT_HW_RT_RAYQUERY: u32 = 1 << 20;
 const FEAT_SLOT_MEMORY_READ_ONLY: u32 = 1 << 21;
+const FEAT_HW_RT_TRIANGLE_POSITIONS: u32 = 1 << 22;
+const FEAT_HW_RT_DYNAMIC_TLAS: u32 = 1 << 23;
 
 const MIN_SYNTHETIC_ROOT_SLOT: u8 = SLOT_VIEW_ADDRESSES;
 
 fn is_hw_rt_tlas_slot(slot: u8) -> bool {
     (SLOT_TLAS_BASE..=SLOT_TLAS_MAX).contains(&slot)
+}
+
+fn is_hw_rt_geometry_slot(slot: u8) -> bool {
+    (SLOT_RT_GEOMETRY_BASE..=SLOT_RT_GEOMETRY_MAX).contains(&slot)
 }
 
 const TARGET_FLAG_RDNA: u32 = 1 << 0;
@@ -374,7 +381,10 @@ fn compute_feature_mask(shader: &HostShader) -> u32 {
         || shader
             .root_srvs
             .iter()
-            .any(|&r| r < MIN_SYNTHETIC_ROOT_SLOT && !is_hw_rt_tlas_slot(r))
+            .any(|&r| r < MIN_SYNTHETIC_ROOT_SLOT
+                && r != SLOT_DYNAMIC_TLAS
+                && !is_hw_rt_tlas_slot(r)
+                && !is_hw_rt_geometry_slot(r))
         || shader.root_uavs.iter().any(|&r| r < MIN_SYNTHETIC_ROOT_SLOT)
     {
         mask |= FEAT_ROOT_DESCRIPTORS;
@@ -384,6 +394,14 @@ fn compute_feature_mask(shader: &HostShader) -> u32 {
     }
     if !shader.tlas_bindings.is_empty() {
         mask |= FEAT_HW_RT_RAYQUERY;
+    }
+    if shader.root_srvs.contains(&SLOT_DYNAMIC_TLAS) {
+        mask |= FEAT_HW_RT_DYNAMIC_TLAS;
+    }
+    if shader.root_srvs.iter().copied().any(is_hw_rt_geometry_slot) ||
+        shader.direct_heap.dynamic_tlas_geometry
+    {
+        mask |= FEAT_HW_RT_TRIANGLE_POSITIONS;
     }
     if shader
         .user_data
@@ -459,6 +477,28 @@ fn encode_pcsh_record(
         assert!(
             !shader.root_srvs.iter().any(|&r| is_hw_rt_tlas_slot(r)),
             "non-v4 PCSH record must not reference TLAS root slots 230..=241"
+        );
+    }
+    for &geometry_slot in shader.root_srvs.iter().filter(|&&slot| is_hw_rt_geometry_slot(slot)) {
+        let tlas_slot = SLOT_TLAS_BASE + (geometry_slot - SLOT_RT_GEOMETRY_BASE);
+        assert!(
+            tlas_bindings.iter().any(|&(slot, _, _)| slot == tlas_slot)
+                && shader.user_data.iter().any(|entry| {
+                    entry.root == RootType::Other(USER_RT_GEOMETRY_HEAP_BASE)
+                        && entry.slot == tlas_slot
+                        && entry.dword == 0
+                }),
+            "triangle position SRV t{geometry_slot} requires TLAS t{tlas_slot} and its heap base"
+        );
+    }
+    for entry in shader.user_data.iter().filter(|entry| {
+        entry.root == RootType::Other(USER_RT_GEOMETRY_HEAP_BASE)
+    }) {
+        assert!(
+            entry.dword == 0
+                && is_hw_rt_tlas_slot(entry.slot)
+                && shader.root_srvs.contains(&(SLOT_RT_GEOMETRY_BASE + (entry.slot - SLOT_TLAS_BASE))),
+            "triangle geometry heap base must name a paired instance SRV"
         );
     }
     let record_version = if has_tlas_bindings {
@@ -1260,7 +1300,7 @@ fn main() {
 
     let mut by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
-    let mut feat_counts = [0usize; 22];
+    let mut feat_counts = [0usize; 24];
     let mut clean_no_special_by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut clean_without_mem_by_stage: BTreeMap<u32, usize> = BTreeMap::new();
     let mut direct_heap_by_stage: BTreeMap<u32, StageDirectHeapStats> = BTreeMap::new();
@@ -1497,6 +1537,8 @@ fn main() {
         "SLOT_VIEW_ADDRESSES (t251)",
         "HW_RT_RAYQUERY (t230..t241)",
         "SLOT_MEMORY_READ_ONLY",
+        "HW_RT_TRIANGLE_POSITIONS (t218..t229)",
+        "HW_RT_DYNAMIC_TLAS (t217)",
     ];
     let _ = writeln!(&mut report, "\nFeature Mask Counts (across {} translated shaders):", records.len());
     for (bit, name) in feat_names.iter().enumerate() {
@@ -1664,6 +1706,64 @@ mod tests {
         );
         assert_ne!(mask & FEAT_SPECIAL_USER_DATA, 0);
         assert_ne!(mask & FEAT_BVH_EMPTY_BRANCH, 0);
+        assert_eq!(u32_le(&bytes, 4), Some(PCSH_RECORD_VERSION));
+        assert_eq!(u32_le(&bytes, 104), Some(mask));
+    }
+
+    #[test]
+    fn encode_pcsh_record_marks_paired_rt_geometry_binding() {
+        let mut shader = dummy_host_shader(Vec::new());
+        let slot = SLOT_TLAS_BASE + 3;
+        shader.root_srvs = vec![SLOT_RT_GEOMETRY_BASE + 3, slot];
+        shader.tlas_bindings = vec![(slot, 2, 8)];
+        shader.user_data.push(victory_shader::emit::UserData {
+            index: 0,
+            slot,
+            root: RootType::Other(USER_RT_GEOMETRY_HEAP_BASE),
+            dword: 0,
+        });
+        let (mask, bytes) = encode_pcsh_record(
+            [0x8c; 32],
+            [0x01; 16],
+            (32u32 << 8) | TARGET_FLAG_VALIDATED | TARGET_FLAG_HW_RT_RAYQUERY,
+            499_999,
+            500_000,
+            &shader,
+        );
+        assert_ne!(mask & FEAT_HW_RT_TRIANGLE_POSITIONS, 0);
+        assert_ne!(mask & FEAT_HW_RT_RAYQUERY, 0);
+        assert_eq!(mask & FEAT_ROOT_DESCRIPTORS, 0);
+        assert_eq!(u32_le(&bytes, 4), Some(PCSH_HWRT_RECORD_VERSION));
+        assert_eq!(u32_le(&bytes, 104), Some(mask));
+    }
+
+    #[test]
+    fn encode_pcsh_record_keeps_dynamic_tlas_in_v2() {
+        let mut shader = dummy_host_shader(Vec::new());
+        shader.root_srvs = vec![SLOT_DYNAMIC_TLAS, SLOT_VIEW_ADDRESSES];
+        shader.direct_heap.dynamic_tlas_geometry = true;
+
+        // A one-chunk DXBC fixture supplies the resource-heap SFI0 flag.
+        shader.dxil.resize(52, 0);
+        shader.dxil[20..24].copy_from_slice(&1u32.to_le_bytes());
+        shader.dxil[24..28].copy_from_slice(&52u32.to_le_bytes());
+        shader.dxil[28..32].copy_from_slice(&1u32.to_le_bytes());
+        shader.dxil[32..36].copy_from_slice(&36u32.to_le_bytes());
+        shader.dxil[36..40].copy_from_slice(b"SFI0");
+        shader.dxil[40..44].copy_from_slice(&8u32.to_le_bytes());
+        shader.dxil[44..52].copy_from_slice(&SFI0_RESOURCE_DESCRIPTOR_HEAP_INDEXING.to_le_bytes());
+
+        let (mask, bytes) = encode_pcsh_record(
+            [0x8d; 32],
+            [0x02; 16],
+            (32u32 << 8) | TARGET_FLAG_VALIDATED | TARGET_FLAG_HW_RT_RAYQUERY,
+            499_999,
+            500_000,
+            &shader,
+        );
+        let expected = FEAT_HW_RT_DYNAMIC_TLAS | FEAT_SLOT_VIEW_ADDRESSES | FEAT_DIRECT_HEAP
+            | FEAT_HW_RT_TRIANGLE_POSITIONS | FEAT_PRECISE_DIRECT_HEAP_CLASS;
+        assert_eq!(mask, expected);
         assert_eq!(u32_le(&bytes, 4), Some(PCSH_RECORD_VERSION));
         assert_eq!(u32_le(&bytes, 104), Some(mask));
     }

@@ -2817,9 +2817,9 @@ bool ResolveGraphicsTableTlasTitleVa(
 
 bool ResolveGraphicsTlas(
     void* context, uint8_t tableSlot, uint32_t tableDword,
-    D3D12_GPU_VIRTUAL_ADDRESS& outHostGpuVa) noexcept
+    ID3D12DescriptorHeap* viewHeap, bool needsTriangles, pc_compat::hwrt::NativeTlasBinding& out) noexcept
 {
-    outHostGpuVa = 0ull;
+    out = {};
     auto& list = *static_cast<ScarlettCommandList*>(context);
     uint64_t consoleTlasVa = 0ull;
     if (tableSlot < list.translatedGraphicsTables.size()) {
@@ -2833,8 +2833,11 @@ bool ResolveGraphicsTlas(
     if (!dev) {
         return false;
     }
-    return pc_compat::hwrt::ResolveTlasForShaderBind(
-        dev, consoleTlasVa, list.computeRecording, outHostGpuVa);
+    if (needsTriangles) {
+        return list.descriptors && pc_compat::hwrt::ResolveTlasForTriangleBind(
+            dev, consoleTlasVa, *list.descriptors, viewHeap, list.computeRecording, out);
+    }
+    return pc_compat::hwrt::ResolveTlasForShaderBind(dev, consoleTlasVa, list.computeRecording, out.gpuVa);
 }
 
 bool StageTranslatedIndexBuffer(

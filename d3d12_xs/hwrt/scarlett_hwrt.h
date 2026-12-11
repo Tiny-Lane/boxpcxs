@@ -14,9 +14,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace pc_compat::scarlett_compute { class ComputeCommandRecording; }
+namespace pc_compat { class ScarlettDescriptorBridge; }
 
 namespace pc_compat::hwrt {
 
@@ -166,6 +169,32 @@ struct HwRtTelemetrySnapshot {
 [[nodiscard]] bool IsHwRtActiveForDevice(ID3D12Device* device) noexcept;
 [[nodiscard]] HwRtTelemetrySnapshot SnapshotHwRtTelemetry() noexcept;
 
+// Bounded raw data for one BLAS. Its prefix is one uint32 byte offset per
+// native geometry. A zero offset denotes geometry with no triangle data.
+struct NativeBlasGeometryView {
+    ID3D12Resource* resource = nullptr;
+    uint64_t firstByte = 0ull;
+    uint64_t byteSize = 0ull;
+};
+
+struct NativeTlasBinding {
+    D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
+    D3D12_GPU_VIRTUAL_ADDRESS triangleInstancesGpuVa = 0ull;
+    uint32_t geometryHeapBase = 0u;
+    NativeBlasGeometryView triangleInstances;
+    // RayQuery InstanceIndex addresses a uint32 ordinal into these views.
+    // The TLAS recording hold keeps the buffer and this span alive.
+    std::span<const NativeBlasGeometryView> triangleBlases;
+};
+
+struct DynamicTlasBinding {
+    uint64_t titleVa = 0ull;
+    NativeTlasBinding binding;
+    // A dynamic table publishes the captured version directly and retains
+    // this owner with its descriptor ranges until the submission's fence.
+    Microsoft::WRL::ComPtr<IUnknown> version;
+};
+
 // Resolves and pins the exact TLAS version (including every BLAS slice in its
 // remap snapshot) on the recording before exposing its GPU VA. An unbuilt/zero
 // VA binds the empty TLAS, with no BLAS dependencies.
@@ -174,6 +203,21 @@ struct HwRtTelemetrySnapshot {
     uint64_t consoleTlasVa,
     scarlett_compute::ComputeCommandRecording& recording,
     D3D12_GPU_VIRTUAL_ADDRESS& outGpuVa) noexcept;
+[[nodiscard]] bool ResolveTlasForShaderBind(
+    ID3D12Device* device,
+    uint64_t consoleTlasVa,
+    scarlett_compute::ComputeCommandRecording& recording,
+    NativeTlasBinding& out) noexcept;
+[[nodiscard]] bool ResolveTlasForTriangleBind(
+    ID3D12Device* device,
+    uint64_t consoleTlasVa,
+    const ScarlettDescriptorBridge& descriptors,
+    ID3D12DescriptorHeap* visibleHeap,
+    scarlett_compute::ComputeCommandRecording& recording,
+    NativeTlasBinding& out) noexcept;
+[[nodiscard]] uint64_t CurrentTlasMapGeneration() noexcept;
+[[nodiscard]] bool SnapshotDynamicTlasBindings(
+    ID3D12Device* device, std::vector<DynamicTlasBinding>& bindings) noexcept;
 
 // Lifecycle hooks called on PresentX, XMem unmap eviction, and device teardown.
 void NotifyHwRtFramePresented(uint64_t frameIndex) noexcept;
