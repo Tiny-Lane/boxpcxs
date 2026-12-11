@@ -323,7 +323,8 @@ public:
     HRESULT Acquire(
         ID3D12Device* device,
         UINT64 minBytes,
-        AcquiredBuffer& out) noexcept
+        AcquiredBuffer& out,
+        bool exactBucket = false) noexcept
     {
         out = {};
         if (!device || minBytes == 0ull) {
@@ -339,20 +340,20 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             size_t bestIdx = entries_.size();
-            UINT64 bestCap = UINT64_MAX;
+            // Long-lived suballocations can require the exact rounded bucket
+            // so a small range does not pin a much larger idle allocation.
+            UINT64 bestCap = exactBucket ? allocBytes + 1ull : UINT64_MAX;
             for (size_t i = 0u; i < entries_.size(); ++i) {
                 const auto& e = entries_[i];
                 if (!e.resource || !e.lease || e.deviceKey != device) {
                     continue;
                 }
-                if (e.capacityBytes < minBytes) {
+                if (e.capacityBytes < minBytes || e.capacityBytes >= bestCap) {
                     continue;
                 }
                 if (e.lease->IsIdle() && IsComExclusivelyOwned(e.resource.Get())) {
-                    if (e.capacityBytes < bestCap) {
-                        bestCap = e.capacityBytes;
-                        bestIdx = i;
-                    }
+                    bestCap = e.capacityBytes;
+                    bestIdx = i;
                 }
             }
             if (bestIdx < entries_.size()) {

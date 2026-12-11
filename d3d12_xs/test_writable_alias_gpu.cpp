@@ -6103,6 +6103,135 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
     return true;
 }
 
+bool RunHwRtIndexedRefitGpuOracle(ID3D12Device& device, const char* compilerPath)
+{
+    hwrt::ReleaseHwRtResourcesForDevice(&device);
+    const auto cleanup = test_fixtures::MakeScopeExit([&]() noexcept { hwrt::ReleaseHwRtResourcesForDevice(&device); });
+    const HMODULE compiler = LoadLibraryExA(compilerPath, nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    CHECK(compiler);
+    const auto releaseCompiler = test_fixtures::MakeScopeExit([&]() noexcept { FreeLibrary(compiler); });
+    const auto createCompiler = std::bit_cast<DxcCreateInstanceProc>(GetProcAddress(compiler, "DxcCreateInstance"));
+    ComPtr<IDxcCompiler3> dxc;
+    CHECK(createCompiler && SUCCEEDED(createCompiler(CLSID_DxcCompiler, IID_PPV_ARGS(&dxc))));
+    static constexpr char shader[] = R"(
+        RaytracingAccelerationStructure scene : register(t0);
+        RWByteAddressBuffer result : register(u0);
+        [numthreads(2,1,1)] void main(uint3 id : SV_DispatchThreadID) {
+            RayDesc ray;
+            ray.Origin = float3(0.25 + 4 * id.x, 0.25, 0);
+            ray.Direction = float3(0, 0, 1);
+            ray.TMin = 0;
+            ray.TMax = 20;
+            RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+            query.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
+            while (query.Proceed()) {}
+            result.Store(id.x * 4, query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ?
+                asuint(query.CommittedRayT()) : 0);
+        })";
+    const DxcBuffer source{shader, sizeof(shader) - 1u, DXC_CP_UTF8};
+    LPCWSTR args[]{L"-E", L"main", L"-T", L"cs_6_5"};
+    ComPtr<IDxcResult> compiled;
+    ComPtr<IDxcBlob> bytecode;
+    HRESULT compileStatus = E_FAIL;
+    CHECK(SUCCEEDED(dxc->Compile(&source, args, _countof(args), nullptr, IID_PPV_ARGS(&compiled))) &&
+        SUCCEEDED(compiled->GetStatus(&compileStatus)) && SUCCEEDED(compileStatus) &&
+        SUCCEEDED(compiled->GetResult(bytecode.GetAddressOf())));
+
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{_countof(params), params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const auto serialize = std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12SerializeRootSignature"));
+    ComPtr<ID3DBlob> encoded;
+    ComPtr<ID3D12RootSignature> root;
+    CHECK(serialize && SUCCEEDED(serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &encoded, nullptr)) &&
+        SUCCEEDED(device.CreateRootSignature(0u, encoded->GetBufferPointer(), encoded->GetBufferSize(), IID_PPV_ARGS(&root))));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {bytecode->GetBufferPointer(), bytecode->GetBufferSize()};
+    ComPtr<ID3D12PipelineState> pipeline;
+    CHECK(SUCCEEDED(device.CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pipeline))));
+
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    using Distances = std::array<float, 2u>;
+    ComPtr<ID3D12Resource> output, readback;
+    CHECK(SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+              BufferDesc(sizeof(Distances), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), output)) &&
+          SUCCEEDED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+              BufferDesc(sizeof(Distances)), readback)));
+    PhysicalFixture physical;
+    FamilyFixture fixture{device, physical};
+    Queue queue;
+    CHECK(queue.Initialize(device, type));
+    const auto* api = BoxPcXsHwRtQueryApiV1();
+    CHECK(api && api->buildBatched2);
+
+    alignas(256) std::array<std::byte, 512u> titleAs{};
+    const auto blas = reinterpret_cast<UINT64>(titleAs.data());
+    const auto tlas = blas + 256u;
+    std::array<std::array<float, 3u>, 6u> vertices{{
+        {0.f, 0.f, 5.f}, {1.f, 0.f, 5.f}, {0.f, 1.f, 5.f},
+        {4.f, 0.f, 5.f}, {5.f, 0.f, 5.f}, {4.f, 1.f, 5.f}}};
+    const std::array<uint16_t, 3u> original{0u, 1u, 2u}, equal{0u, 1u, 2u}, changed{3u, 4u, 5u};
+    hwrt::XboxGeometryDesc geometry{};
+    geometry.flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geometry.data[1] = (UINT64{DXGI_FORMAT_R32G32B32_FLOAT} << 32u) | DXGI_FORMAT_R16_UINT;
+    geometry.data[2] = (UINT64{vertices.size()} << 32u) | original.size();
+    geometry.data[4] = reinterpret_cast<UINT64>(vertices.data());
+    geometry.data[5] = sizeof(vertices.front());
+    D3D12_RAYTRACING_INSTANCE_DESC instance{};
+    instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1.f;
+    instance.InstanceMask = 255u;
+    instance.AccelerationStructure = blas;
+
+    const auto buildAndTrace = [&](const auto& indices, bool update, bool refit, Distances expected) {
+        geometry.data[3] = reinterpret_cast<UINT64>(indices.data());
+        hwrt::XboxBatchedBuildDesc2 builds[2]{};
+        UINT flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+        if (update) flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        builds[0].desc = {blas, {1u, flags, 1u, 0u, reinterpret_cast<UINT64>(&geometry)},
+            update ? blas : 0ull, 0ull};
+        builds[1].desc = {tlas, {0u, 0u, 1u, 0u, reinterpret_cast<UINT64>(&instance)}, 0ull, 0ull};
+        Recording recording;
+        CHECK(recording.Open(fixture, type));
+        const auto before = hwrt::SnapshotHwRtTelemetry();
+        api->buildBatched2(recording.list.get(), _countof(builds), builds);
+        const auto after = hwrt::SnapshotHwRtTelemetry();
+
+        // Count the real native operation as well as its ray results. Some
+        // drivers happen to tolerate an illegal topology change on update.
+        CHECK(after.blasRefits == before.blasRefits + (refit ? 1u : 0u) &&
+            after.blasBuilds == before.blasBuilds + (refit ? 0u : 1u));
+        D3D12_GPU_VIRTUAL_ADDRESS address = 0ull;
+        CHECK(hwrt::ResolveTlasForShaderBind(&device, tlas, recording.list->computeRecording, address) && address);
+        auto* const list = recording.list->desktop.Get();
+        list->SetComputeRootSignature(root.Get());
+        list->SetPipelineState(pipeline.Get());
+        list->SetComputeRootShaderResourceView(0u, address);
+        list->SetComputeRootUnorderedAccessView(1u, output->GetGPUVirtualAddress());
+        list->Dispatch(1u, 1u, 1u);
+        auto transition = translated_detail::MakeTransitionBarrier(output.Get(),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1u, &transition);
+        list->CopyBufferRegion(readback.Get(), 0u, output.Get(), 0u, sizeof(Distances));
+        std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+        list->ResourceBarrier(1u, &transition);
+        UINT64 fence = 0ull;
+        CHECK(recording.Close() && SUCCEEDED(recording.Submit(queue, {}, fence)) &&
+            fence && SUCCEEDED(queue.submission->Wait(fence)) &&
+            CheckReadback(*readback.Get(), std::as_bytes(std::span(expected))));
+        return true;
+    };
+    CHECK(buildAndTrace(original, false, false, {5.f, 0.f}));
+    for (auto& vertex : vertices) vertex[2] = 7.f;
+    CHECK(buildAndTrace(equal, true, hwrt::IsHwRtRefitEnabledByEnv(), {7.f, 0.f}));
+    CHECK(buildAndTrace(changed, true, false, {0.f, 7.f}));
+    std::puts("PASS: DXR hits after unchanged-index vertex refit and same-shape topology rebuild");
+    return true;
+}
+
 bool RunResourceProxyAndShadowPoolGpuOracle(ID3D12Device& device) noexcept {
     // 1. Verify ScarlettResource::EnsureNative() atomic isDefaultHeap_ flip + preserveTitleAddressIdentity
     //    (invariant GetGPUVirtualAddress + balanced Map/Unmap + extraDestroyOwner lifetime).
@@ -8867,6 +8996,18 @@ std::vector<CaseSpec> BuildCaseRegistry()
                 return CaseResult::Skip("enable HWRT on a native DXR tier 1.1 device");
             }
             return WrapBoolResult(RunHwRtCompactionGpuOracle(*state->device.Get()));
+        }});
+    cases.push_back(CaseSpec{
+        "hwrt-indexed-refit-gpu", "gpu", "hwrt,resources",
+        kDepGpu | kDepDll | pc_compat::test_runner::kDepHwOpt, false, false, true,
+        "DXR indexed refit and same-shape topology rebuild hit readback",
+        [](const CaseContext& ctx) -> CaseResult {
+            auto& state = *static_cast<SuiteFixtureState*>(ctx.userData);
+            if (const auto dep = CheckDepsForCase(ctx, state); dep.outcome != CaseOutcome::Pass) return dep;
+            if (!hwrt::IsHwRtActiveForDevice(state.device.Get())) {
+                return CaseResult::Skip("enable HWRT on a native DXR tier 1.1 device");
+            }
+            return WrapBoolResult(RunHwRtIndexedRefitGpuOracle(*state.device.Get(), state.compilerPath.c_str()));
         }});
     cases.push_back(makeGpu("shared-pso-compiler-gpu", "Native compiler lifetime across sibling Scarlett devices",
         [](ID3D12Device& dev) { return RunSharedPsoCompilerGpuOracle(dev); }));

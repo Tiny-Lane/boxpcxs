@@ -1360,12 +1360,38 @@ struct BlasDependencies {
         std::pair<ComPtr<ID3D12DescriptorHeap>, ComPtr<TableLease>>> descriptorTables;
 };
 
+struct BlasUploadView {
+    ID3D12Resource* resource = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
+    std::span<const std::byte> bytes;
+};
+
 // DXR reports the scratch requirement for all updates during the original
 // ALLOW_UPDATE prebuild query. Reuse it only when the native inputs match.
 struct BlasPrebuild {
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes;
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags{};
     std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries;
+    // The index-only staging page remains immutable while this owner pins
+    // it. The recycler only reuses exclusively owned resources.
+    ComPtr<ID3D12Resource> indexBacking;
+    D3D12_GPU_VIRTUAL_ADDRESS indexStageVa = 0ull;
+    std::span<const std::byte> indexStageBytes;
+
+    ~BlasPrebuild() noexcept { pool_core::SafeReleaseComOnTeardown(indexBacking); }
+
+    bool MatchesIndices(const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC& original,
+                        UINT64 candidateOffset, std::span<const uint8_t> candidate) const noexcept
+    {
+        if (!indexBacking || original.IndexBuffer < indexStageVa) return false;
+        const UINT64 originalOffset = original.IndexBuffer - indexStageVa;
+        const UINT64 bytes = UINT64{original.IndexCount} *
+            (original.IndexFormat == DXGI_FORMAT_R32_UINT ? 4u : 2u);
+        return originalOffset <= indexStageBytes.size() && bytes <= indexStageBytes.size() - originalOffset &&
+            candidateOffset <= candidate.size() && bytes <= candidate.size() - candidateOffset &&
+            std::memcmp(indexStageBytes.data() + originalOffset, candidate.data() + candidateOffset,
+                        static_cast<size_t>(bytes)) == 0;
+    }
 
     static bool SameGeometry(const D3D12_RAYTRACING_GEOMETRY_DESC& left,
                              const D3D12_RAYTRACING_GEOMETRY_DESC& right) noexcept
@@ -1374,8 +1400,9 @@ struct BlasPrebuild {
         // Prebuild may inspect every CPU parameter, including whether a GPU
         // address is null, but it cannot consult the memory at that address.
         if (left.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
+            // Staged indices have no native address yet. Capture only accepts
+            // an indexed triangle when its complete cooked index span exists.
             return (left.Triangles.Transform3x4 != 0ull) == (right.Triangles.Transform3x4 != 0ull) &&
-                (left.Triangles.IndexBuffer != 0ull) == (right.Triangles.IndexBuffer != 0ull) &&
                 (left.Triangles.VertexBuffer.StartAddress != 0ull) == (right.Triangles.VertexBuffer.StartAddress != 0ull) &&
                 left.Triangles.IndexFormat == right.Triangles.IndexFormat &&
                 left.Triangles.VertexFormat == right.Triangles.VertexFormat &&
@@ -2816,10 +2843,10 @@ public:
     }
 
     pool_core::PooledBufferRecycler::AcquiredBuffer AcquireUpload(
-        ID3D12Device* device, uint64_t bytes) noexcept
+        ID3D12Device* device, uint64_t bytes, bool exactBucket = false) noexcept
     {
         pool_core::PooledBufferRecycler::AcquiredBuffer upload;
-        if (FAILED(uploadLeasePool_.Acquire(device, bytes, upload))) return {};
+        if (FAILED(uploadLeasePool_.Acquire(device, bytes, upload, exactBucket))) return {};
         if (!upload.reused) {
             if (auto budget = PhysicalMemoryAccount::GetPrimaryAccount()) {
                 const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD,
@@ -2851,29 +2878,30 @@ public:
         uint64_t usedBytes = 0ull;
     };
 
-    D3D12_GPU_VIRTUAL_ADDRESS UploadBlasStage(
+    BlasUploadView UploadBlasStage(
         ID3D12Device* device, ScarlettCommandList* scList,
-        BlasUploadPage& page, std::span<const uint8_t> staging) noexcept
+        BlasUploadPage& batchPage, std::span<const uint8_t> staging, bool exactBucket = false) noexcept
     {
         const uint64_t stride = AlignUp256(staging.size());
-        if (stride > kMinLeaseBytes) {
-            const auto single = UploadCpuStage(device, scList, staging.data(), staging.size());
-            return single ? single->GetGPUVirtualAddress() : 0ull;
-        }
+        // A large one-off allocation cannot donate its tail to a small BLAS
+        // whose retained topology may outlive the one-off allocation's owner.
+        BlasUploadPage dedicated;
+        auto& page = stride > kMinLeaseBytes ? dedicated : batchPage;
         if (!page.buffer.resource || stride > page.buffer.capacityBytes - page.usedBytes) {
-            auto next = AcquireUpload(device, kMinLeaseBytes);
-            if (!next.resource) return 0ull;
+            auto next = AcquireUpload(device, (std::max)(stride, kMinLeaseBytes), exactBucket);
+            if (!next.resource) return {};
             const auto base = next.resource->GetGPUVirtualAddress();
-            if (!base || !RetainOnCmdList(scList, next.resource.Get())) return 0ull;
+            if (!base || !RetainOnCmdList(scList, next.resource.Get())) return {};
             page = {std::move(next), base, 0ull};
         }
 
         // A recording and its replays hold the page. Only new, aligned ranges
         // in this batch can be written before the last execution retires.
-        const auto va = page.base + page.usedBytes;
+        const BlasUploadView result{page.buffer.resource.Get(), page.base + page.usedBytes,
+            {page.buffer.mapped + page.usedBytes, staging.size()}};
         std::memcpy(page.buffer.mapped + page.usedBytes, staging.data(), staging.size());
         page.usedBytes += stride;
-        return va;
+        return result;
     }
 
     void EmitPostbuildInfos(
@@ -3130,7 +3158,7 @@ private:
         list4->ResourceBarrier(1u, &preUav);
 
         BlasBuildBarriers buildBarriers(*list4);
-        BlasUploadPage uploadPage;
+        BlasUploadPage uploadPage, indexUploadPage;
         std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>> leasedUavBuffers;
         constexpr uint32_t flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION |
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
@@ -3144,7 +3172,7 @@ private:
         for (const auto& req : batch) {
             if (req.destVa == 0ull || req.geometries.empty()) continue;
             const HRESULT hr = ExecuteSingleBlas(device, dev5, scList, list4, req,
-                leasedUavBuffers, buildBarriers, uploadPage,
+                leasedUavBuffers, buildBarriers, uploadPage, indexUploadPage,
                 (req.flags & flags) == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
                     ? &compaction : nullptr);
             if (req.isRehydrate && FAILED(hr)) {
@@ -3273,10 +3301,17 @@ private:
         std::vector<std::pair<ComPtr<ID3D12Resource>, uint64_t>>& leasedUavBuffers,
         BlasBuildBarriers& buildBarriers,
         BlasUploadPage& uploadPage,
+        BlasUploadPage& indexUploadPage,
         CompactionCapture* compaction) noexcept
     try
     {
         std::vector<uint8_t> cpuStage;
+        std::vector<uint8_t> cookedIndices;
+        const bool stageIndexProof = IsHwRtRefitEnabledByEnv() &&
+            (req.flags & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                          D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)) != 0u;
+        auto& indexBytes = stageIndexProof ? cookedIndices : cpuStage;
+        bool hasGpuCookedIndices = false;
         std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> hostGeoms;
         hostGeoms.reserve(req.geometries.size());
 
@@ -3372,11 +3407,13 @@ private:
         uint64_t geomsSkippedHere = 0ull;
         for (const auto& g : req.geometries) {
             const size_t fixupMark = fixups.size();
+            const size_t indexStageMark = cookedIndices.size();
             auto skipGeometry = [&]() noexcept {
                 if (fixups.size() > fixupMark) {
                     fixups.resize(fixupMark);
                     blasFixupRollbackCount_.fetch_add(1ull, std::memory_order_relaxed);
                 }
+                cookedIndices.resize(indexStageMark);
                 ++geomsSkippedHere;
             };
             if (g.isTriangles) {
@@ -3475,7 +3512,7 @@ private:
                         uint32_t decodedCount = 0u;
                         if (!DecodeMeshletIndexBufferCpu(
                                 g.indexBuffer, g.indexCount, g.vertexCount, g.vertexStride,
-                                cpuStage, stageOff, decodedCount)) {
+                                indexBytes, stageOff, decodedCount)) {
                             skipGeometry();
                             continue;
                         }
@@ -3513,10 +3550,10 @@ private:
                                 continue;
                             }
                             uint64_t stageOff = 0ull;
-                            AppendAligned16(cpuStage, stageOff);
-                            const size_t start = cpuStage.size();
-                            cpuStage.resize(start + static_cast<size_t>(triCount) * 12u, 0u);
-                            uint32_t* dst = reinterpret_cast<uint32_t*>(cpuStage.data() + start);
+                            AppendAligned16(indexBytes, stageOff);
+                            const size_t start = indexBytes.size();
+                            indexBytes.resize(start + static_cast<size_t>(triCount) * 12u, 0u);
+                            uint32_t* dst = reinterpret_cast<uint32_t*>(indexBytes.data() + start);
                             for (uint32_t t = 0u; t < triCount; ++t) {
                                 uint32_t tri[3]{};
                                 if (is32) {
@@ -3562,6 +3599,7 @@ private:
                         fixups.push_back(StageFixup{geomIdx, StageFixup::Field::Transform, stageOff});
                     }
                 }
+                hasGpuCookedIndices |= d.Triangles.IndexBuffer != 0ull;
                 hostGeoms.push_back(d);
             } else {
                 if (g.aabbBytes == 0ull || g.aabbStart < 0x10000ull) {
@@ -3624,7 +3662,7 @@ private:
         }
 
         if (!cpuStage.empty()) {
-            const D3D12_GPU_VIRTUAL_ADDRESS stageBase = UploadBlasStage(device, scList, uploadPage, cpuStage);
+            const auto stageBase = UploadBlasStage(device, scList, uploadPage, cpuStage).gpuVa;
             if (stageBase == 0ull) {
                 for (ID3D12Resource* res : sanitizedUavToRead) {
                     const D3D12_RESOURCE_BARRIER b = translated_detail::MakeTransitionBarrier(
@@ -3634,6 +3672,7 @@ private:
                 return E_OUTOFMEMORY;
             }
             for (const auto& f : fixups) {
+                if (stageIndexProof && f.field == StageFixup::Field::Index) continue;
                 auto& g = hostGeoms[f.geomIndex];
                 const D3D12_GPU_VIRTUAL_ADDRESS va = stageBase + f.stageOffset;
                 switch (f.field) {
@@ -3685,20 +3724,6 @@ private:
         inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         inputs.pGeometryDescs = hostGeoms.data();
 
-        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
-        const bool doRefit = srcEntry && srcEntry->blasPrebuild &&
-            srcEntry->blasPrebuild->MatchesUpdate(inputs);
-        if (doRefit) {
-            prebuild = srcEntry->blasPrebuild->sizes;
-        } else {
-            // A different geometry shape is legal to rebuild. A native update
-            // of that shape is not legal merely because its count matches.
-            srcEntry.Reset();
-            inputs.Flags = static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS>(
-                inputs.Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
-            dev5->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &prebuild);
-        }
-
         const auto restoreSanitized = [&]() noexcept {
             for (ID3D12Resource* res : sanitizedUavToRead) {
                 const auto b = translated_detail::MakeTransitionBarrier(
@@ -3706,6 +3731,43 @@ private:
                 list4->ResourceBarrier(1u, &b);
             }
         };
+        // DXR permits vertex and transform changes, but an update must keep
+        // the original index topology. A clamped GPU stream has no CPU-side
+        // byte proof, even when its source VA and native shape match.
+        const bool doRefit = srcEntry && srcEntry->blasPrebuild && !hasGpuCookedIndices &&
+            srcEntry->blasPrebuild->MatchesUpdate(inputs) &&
+            (cookedIndices.empty() || std::all_of(fixups.begin(), fixups.end(), [&](const StageFixup& f) {
+                return f.field != StageFixup::Field::Index || srcEntry->blasPrebuild->MatchesIndices(
+                    srcEntry->blasPrebuild->geometries[f.geomIndex].Triangles, f.stageOffset, cookedIndices);
+            }));
+
+        BlasUploadView indexStage;
+        if (!cookedIndices.empty()) {
+            if (!doRefit) {
+                indexStage = UploadBlasStage(device, scList, indexUploadPage, cookedIndices, /*exactBucket=*/true);
+                if (!indexStage.gpuVa) {
+                    restoreSanitized();
+                    return E_OUTOFMEMORY;
+                }
+            }
+            for (const auto& f : fixups) {
+                if (f.field == StageFixup::Field::Index) {
+                    hostGeoms[f.geomIndex].Triangles.IndexBuffer = doRefit
+                        ? srcEntry->blasPrebuild->geometries[f.geomIndex].Triangles.IndexBuffer
+                        : indexStage.gpuVa + f.stageOffset;
+                }
+            }
+        }
+
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
+        if (doRefit) {
+            prebuild = srcEntry->blasPrebuild->sizes;
+        } else {
+            srcEntry.Reset();
+            inputs.Flags = static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS>(
+                inputs.Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
+            dev5->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &prebuild);
+        }
         if (prebuild.ResultDataMaxSizeInBytes == 0ull) {
             restoreSanitized();
             return E_INVALIDARG;
@@ -3742,15 +3804,23 @@ private:
             destEntry->resource = destLease->ResourceComPtr();
             destEntry->asLease = std::move(destLease);
             destEntry->isTlas = false;
-            destEntry->allowUpdate = (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) != 0;
+            destEntry->allowUpdate = doRefit ||
+                (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE) != 0;
             destEntry->allowCompaction = wantCompaction;
             destEntry->geomCount = static_cast<uint32_t>(hostGeoms.size());
-            if (doRefit && destEntry->allowUpdate) {
+            if (doRefit) {
                 destEntry->blasPrebuild = srcEntry->blasPrebuild;
-            } else if (!doRefit && destEntry->allowUpdate && prebuild.UpdateScratchDataSizeInBytes != 0ull) {
+            } else if (destEntry->allowUpdate && !hasGpuCookedIndices && stageIndexProof &&
+                       prebuild.UpdateScratchDataSizeInBytes != 0ull) {
                 try {
-                    destEntry->blasPrebuild = std::make_shared<BlasPrebuild>(BlasPrebuild{
-                        prebuild, inputs.Flags, hostGeoms});
+                    auto proof = std::make_shared<BlasPrebuild>();
+                    proof->sizes = prebuild;
+                    proof->flags = inputs.Flags;
+                    proof->geometries = hostGeoms;
+                    proof->indexBacking = indexStage.resource;
+                    proof->indexStageVa = indexStage.gpuVa;
+                    proof->indexStageBytes = indexStage.bytes;
+                    destEntry->blasPrebuild = std::move(proof);
                 } catch (const std::bad_alloc&) {
                     // The native query remains available if the shape could not be retained.
                 }
