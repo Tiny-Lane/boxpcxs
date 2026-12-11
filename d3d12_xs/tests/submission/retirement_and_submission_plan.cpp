@@ -1933,6 +1933,109 @@ int RunDeferredUmaCollectionFailure()
 }
 #endif
 
+int RunUrgentReadbackReleasesRecordingLock()
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    constexpr UINT64 bytes = 4096u;
+    constexpr UINT32 expected = 0x81BA72C3u;
+    DirectQueueFixture fx;
+    ScopedVirtualMem title;
+    ComPtr<ID3D12Resource> upload, destination, readback, proxy;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> native;
+    ComPtr<ID3D12Fence> gate;
+    if (!fx.Init() || !title.Allocate(bytes) ||
+        !fx.CreateBuffer(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload) ||
+        !fx.CreateBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, destination) ||
+        !fx.CreateBuffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(fx.device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator))) ||
+        FAILED(fx.device->CreateCommandList(0u, type, allocator.Get(), nullptr, IID_PPV_ARGS(&native))) ||
+        FAILED(fx.device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)))) {
+        return ReturnTestBlocked("Urgent readback fixture unavailable");
+    }
+    const auto desc = destination->GetDesc();
+    if (FAILED(ScarlettResource::Wrap(destination.Get(), reinterpret_cast<UINT64>(title.ptr),
+            bytes, true, IID_PPV_ARGS(proxy.GetAddressOf()), nullptr, &desc))) return kTestRcFail;
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{};
+    if (FAILED(upload->Map(0u, &noRead, &mapped)) || !mapped) return kTestRcFail;
+    std::memset(mapped, 0, bytes);
+    std::memcpy(mapped, &expected, sizeof(expected));
+    upload->Unmap(0u, nullptr);
+
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+        new ScarlettCommandList(std::move(native), allocator.Get(), false, nullptr),
+        &ScarlettCommandList::Release);
+    if (!list->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return kTestRcFail;
+    list->desktop->CopyBufferRegion(destination.Get(), 0ull, upload.Get(), 0ull, bytes);
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {destination.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->desktop->ResourceBarrier(1u, &barrier);
+    list->desktop->CopyBufferRegion(readback.Get(), 0ull, destination.Get(), 0ull, bytes);
+    list->transferResources.push_back(upload);
+    auto* side = cmdlist_core_detail::GetOrCreateSideState(list.get());
+    if (!side) return kTestRcFail;
+    PlacedBufferReadback rb{};
+    rb.source = destination;
+    rb.destination = destination;
+    rb.readback = readback;
+    rb.titleBuffer = proxy;
+    rb.titleBacking = title.ptr;
+    rb.rowBytes = rb.titlePitch = static_cast<UINT>(bytes);
+    rb.hostFootprint = {0ull, {DXGI_FORMAT_UNKNOWN, static_cast<UINT>(bytes), 1u, 1u, static_cast<UINT>(bytes)}};
+    rb.urgentSyncPublish = true;
+    if (!rb.CaptureMappingGeneration()) return kTestRcFail;
+    side->placedBufferReadbacks.push_back(std::move(rb));
+    cmdlist_core_detail::MarkListDirty(list.get(), cmdlist_core_detail::kDirtyNativeSegmentWork);
+    if (FAILED(ScarlettCommandList::Close(list.get()))) return kTestRcFail;
+
+    std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, type, fx.queue, {}},
+        &ScarlettCommandQueue::Release);
+    if (FAILED(fx.queue->Wait(gate.Get(), 1ull))) return kTestRcFail;
+    std::atomic<bool> returned{false};
+    void* submitted[]{list.get()};
+    std::thread submitter([&] {
+        queue_sync_detail::ExecuteCommandListsImmediate(queue.get(), 1u, submitted, 0ull, 0u);
+        returned.store(true, std::memory_order_release);
+    });
+    // A real GPU queue gate keeps the publication pending. The title wait
+    // must remain in flight, but the recording lock and retirement identity
+    // must already be available to another thread.
+    bool unlockedWhilePending = false;
+    const ULONGLONG deadline = GetTickCount64() + 2000ull;
+    while (!returned.load(std::memory_order_acquire) && GetTickCount64() < deadline) {
+        if (queue->submission.LastSignaledValueSnapshot() > 0ull) {
+            std::unique_lock lock(list->translatedSubmitMutex, std::try_to_lock);
+            if (lock.owns_lock() && list->translatedSubmitValue > 0ull &&
+                list->translatedReadbackFence && list->translatedReadbackValue > 0ull &&
+                list->translatedReadbackFence->GetCompletedValue() < list->translatedReadbackValue &&
+                !returned.load(std::memory_order_acquire)) {
+                unlockedWhilePending = true;
+                break;
+            }
+        }
+        Sleep(1u);
+    }
+    const HRESULT gateHr = gate->Signal(1ull);
+    submitter.join();
+    const HRESULT drainHr = queue->submission.Drain();
+    UINT32 actual = 0u;
+    std::memcpy(&actual, title.ptr, sizeof(actual));
+    if (!unlockedWhilePending || FAILED(gateHr) || FAILED(drainHr) ||
+        FAILED(queue->dependencyFailure.load(std::memory_order_acquire)) || actual != expected) {
+        std::printf("FAIL: urgent publication lock/retirement/bytes (unlocked=%u, value=%08x)\n",
+            unlockedWhilePending ? 1u : 0u, actual);
+        return kTestRcFail;
+    }
+    std::puts("PASS: urgent CPU publication releases the recording lock before waiting and preserves retirement and exact GPU bytes");
+    return kTestRcPass;
+}
+
 int RunDeferredUmaPrefixWaitReplay()
 {
     using namespace pc_compat::d3d12_internal;
@@ -3180,6 +3283,10 @@ void RegisterRetirementAndSubmissionPlanCases(std::vector<pc_compat::test_runner
         "Deferred UMA collection rejects partial plans and preserves closed replayable recordings",
         []() { return RunDeferredUmaCollectionFailure(); }));
 #endif
+    cases.push_back(MakeCaseSpec(
+        "urgent-readback-releases-recording-lock", "submission", "queue,retirement,readback", kDepGpu, true, true, false,
+        "Urgent CPU publication waits after recording lock release and preserves exact GPU bytes",
+        []() { return RunUrgentReadbackReleasesRecordingLock(); }));
     cases.push_back(MakeCaseSpec(
         "submission-touched-heap-and-cadence-policy", "submission", "descriptors,cadence", kDepGpu, true, true, false,
         "Submission touched-heap filter, undeclared native/prefix fallback, and monotonic-clock cadence policy",

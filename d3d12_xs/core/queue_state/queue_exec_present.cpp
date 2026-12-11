@@ -4613,29 +4613,6 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 if (writebackSubmitLock.owns_lock()) {
                     writebackSubmitLock.unlock();
                 }
-                if (SUCCEEDED(result) && submitted && completionAttached && hasUrgentSyncReadback) {
-                    // Only this submission's CPU publication is urgent. An expired wait
-                    // leaves its point pending so title signals can still wait for it.
-                    const HRESULT waitHr = WaitFenceBoundedOrDeviceRemoved(
-                        writebackPoint.fence.Get(), writebackPoint.value,
-                        queueDesktopDevice, 250u, writebackPoint.status.get());
-                    if (FAILED(waitHr)) {
-                        const HRESULT publicationHr = writebackPoint.status->load(std::memory_order_acquire);
-                        if (FAILED(publicationHr)) {
-                            result = publicationHr;
-                        } else if (IsDeviceRemovedHResult(waitHr)) {
-                            result = waitHr;
-                        } else {
-                            // A waiter error does not establish a failed publication.
-                            static std::atomic<uint64_t> s_urgentReadbackWaitTrace{0u};
-                            if (pc_compat::ShouldSampleHotTrace(s_urgentReadbackWaitTrace)) {
-                                pc_compat::Trace("[pc_compat] Scarlett urgent readback wait incomplete "
-                                    "queue=%p publication=%llu hr=0x%08lX", static_cast<void*>(self),
-                                    static_cast<unsigned long long>(writebackPoint.value), static_cast<DWORD>(waitHr));
-                            }
-                        }
-                    }
-                }
                 const UINT64 submitEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
 
                 ID3D12Fence* fallbackCbvFence = nullptr;
@@ -4873,6 +4850,39 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     phase.execDeferredCompletionTicks.fetch_add(
                         subTimings.deferredCompletionTicks, std::memory_order_relaxed);
                     subphasesAccounted = true;
+                }
+                if (SUCCEEDED(result) && submitted && completionAttached && hasUrgentSyncReadback) {
+                    // The submission owns its resources and all retirement markers are
+                    // recorded. Do not hold title recording locks during the CPU wait.
+                    // A timeout leaves publication pending; never signal past it.
+                    const UINT64 urgentWaitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                    const HRESULT waitHr = WaitFenceBoundedOrDeviceRemoved(
+                        writebackPoint.fence.Get(), writebackPoint.value,
+                        queueDesktopDevice, 250u, writebackPoint.status.get());
+                    if (phaseProfileEnabled) {
+                        const UINT64 urgentWaitEnd = queryNowTicks();
+                        if (urgentWaitEnd >= urgentWaitStart) {
+                            phase.execDeferredCompletionTicks.fetch_add(
+                                urgentWaitEnd - urgentWaitStart, std::memory_order_relaxed);
+                        }
+                    }
+                    if (FAILED(waitHr)) {
+                        const HRESULT publicationHr = writebackPoint.status->load(std::memory_order_acquire);
+                        if (FAILED(publicationHr)) {
+                            result = publicationHr;
+                        } else if (IsDeviceRemovedHResult(waitHr)) {
+                            result = waitHr;
+                            MarkDeviceRemovedObserved(waitHr);
+                        } else {
+                            // A waiter error does not establish a failed publication.
+                            static std::atomic<uint64_t> s_urgentReadbackWaitTrace{0u};
+                            if (pc_compat::ShouldSampleHotTrace(s_urgentReadbackWaitTrace)) {
+                                pc_compat::Trace("[pc_compat] Scarlett urgent readback wait incomplete "
+                                    "queue=%p publication=%llu hr=0x%08lX", static_cast<void*>(self),
+                                    static_cast<unsigned long long>(writebackPoint.value), static_cast<DWORD>(waitHr));
+                            }
+                        }
+                    }
                 }
             }
             }

@@ -624,7 +624,7 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   the same completion routine; callback or write failures do not signal the
   publication fence. CPU-publication dependencies use bounded failure-aware
   waits rather than enqueueing potentially unresolvable native GPU waits.
-  Synchronous completion returns publication failures to its caller.
+  Synchronous completion returns publication failures to its caller. Urgent readback waits run after the submission has registered its GPU and publication fences, released recording locks, and discarded temporary submission references. A blocked CPU publication therefore does not retain the recording mutex; the original bounded wait and failure semantics still apply. The `urgent-readback-releases-recording-lock` regression holds a real GPU queue gate, observes the retirement identity and unlocked recording before releasing it, and checks the published bytes.
   `queue_state/queue_value_index.h` indexes the latest producer per DWORD
   instead of evicting dependencies from a fixed history ring. QWORD writes
   replace two cells; a later DWORD write replaces only its own half. Mapping
