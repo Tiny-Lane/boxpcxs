@@ -706,7 +706,19 @@ try {
     if (views.empty()) return S_OK;
     auto* const device = list.cachedDesktopDevice.Get();
     if (!device) return E_POINTER;
-    for (const auto& view : views) {
+    const auto titleOwnsUav = [&](ID3D12Resource* resource, UINT sub) noexcept {
+        const auto host = cmdlist_barrier_state::QueryResourceHostState(list, resource, sub);
+        return host.trackedStatefulTransition && !host.splitTransitionInFlight &&
+            host.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    };
+    const auto exactVolumeUav = [](const TextureViewAccess& view, UINT mips) noexcept {
+        return view.write && view.plane == 0u && view.firstSlice == 0u && view.sliceCount == 1u &&
+            view.mipCount == 1u && view.firstMip < mips;
+    };
+    size_t volumeRunEnd = 0u;
+    UINT explicitVolumeUavMips = 0u;
+    for (size_t i = 0u; i < views.size(); ++i) {
+        const auto& view = views[i];
         auto* const resource = view.resource.Get();
         if (!resource || std::any_of(shadows.begin(), shadows.end(), [resource](const auto& entry) {
                 return entry.shadowResource.Get() == resource;
@@ -727,12 +739,38 @@ try {
         if (!cmdlist_core_detail::RetainTransferResourceDedup(list, resource)) {
             return E_OUTOFMEMORY;
         }
+        if (i >= volumeRunEnd) {
+            volumeRunEnd = i;
+            explicitVolumeUavMips = 0u;
+            if (view.write && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D &&
+                mips > 1u && mips <= 32u && exactVolumeUav(view, mips) &&
+                i + 1u < views.size() && views[i + 1u].resource.Get() == resource &&
+                exactVolumeUav(views[i + 1u], mips) && !list.externalNativeUsedInRecording &&
+                !list.textureStates.IsTracked(resource)) {
+                // The first temporary mip creates a whole-resource tracker entry.
+                // Snapshot title-owned mips before that happens, only for this
+                // consecutive exact-UAV run. Earlier or nonconsecutive ownership
+                // cannot be inferred from the tracker's resting placeholders.
+                UINT queriedMips = 0u;
+                for (; volumeRunEnd < views.size(); ++volumeRunEnd) {
+                    const auto& candidate = views[volumeRunEnd];
+                    if (candidate.resource.Get() != resource || !exactVolumeUav(candidate, mips)) break;
+                    const UINT bit = 1u << candidate.firstMip;
+                    if ((queriedMips & bit) == 0u && titleOwnsUav(resource, candidate.firstMip)) {
+                        explicitVolumeUavMips |= bit;
+                    }
+                    queriedMips |= bit;
+                }
+            }
+        }
         for (UINT slice = view.firstSlice; slice < endSlice; ++slice) {
             for (UINT mip = view.firstMip; mip < endMip; ++mip) {
                 const UINT sub = mip + slice * mips + view.plane * mips * slices;
                 if (view.write && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-                    const auto host = cmdlist_barrier_state::QueryResourceHostState(list, resource, sub);
-                    if (host.trackedStatefulTransition && !host.splitTransitionInFlight && host.state == state) {
+                    const bool alreadyUav = i < volumeRunEnd
+                        ? (explicitVolumeUavMips & (1u << mip)) != 0u
+                        : titleOwnsUav(resource, sub);
+                    if (alreadyUav) {
                         // A title barrier already put this mip in UAV. Do not give it a COMMON restore.
                         continue;
                     }

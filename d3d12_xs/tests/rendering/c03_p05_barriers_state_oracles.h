@@ -21,6 +21,7 @@
 #include <wrl/client.h>
 
 #include "../../core/d3d12_xs_internal.h"
+#include "../../core/binding/cmdlist_binding_internal.h"
 #include "../../core/cmdlist/cmdlist_core_internal.h"
 #include "../../core/cmdlist/cmdlist_barriers_state.h"
 #include "../../core/queue_state/queue_state_internal.h"
@@ -1436,6 +1437,67 @@ inline pc_compat::test_runner::CaseResult RunC03DiscardMixedSubresourcesGpu(
     return CaseResult::Pass("Mixed mip and stencil-plane discard with neighboring mip readback");
 }
 
+// No shader or queue submission: observe the claimed mips in the native recording.
+inline pc_compat::test_runner::CaseResult RunC03Texture3dConsecutiveUavMipsRecording(
+    const pc_compat::test_runner::CaseContext& ctx)
+{
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::d3d12_internal::cmdlist_binding_detail;
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::test_runner::CaseResult;
+
+    detail::DebugGpuContext gpu;
+    std::string reason;
+    if (!gpu.Init(reason)) {
+        return ctx.requireGpu ? CaseResult::Fail(reason) : CaseResult::Blocked(reason);
+    }
+    auto list = gpu.CreateScarlettList();
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0u,
+        8u, 4u, 2u, 2u, DXGI_FORMAT_R32_UINT, {1u, 0u},
+        D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    ComPtr<ID3D12Resource> volume;
+    if (!list || FAILED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+            &desc, common, nullptr, IID_PPV_ARGS(volume.GetAddressOf())))) {
+        return CaseResult::Blocked("two-mip volume recording setup failed");
+    }
+
+    // The title owns mip1; the immediately preceding ordinary mip0 UAV view
+    // must not make translated Compute claim or restore mip1.
+    D3D12_RESOURCE_BARRIER transition{};
+    transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    transition.Transition = {volume.Get(), 1u, common, uav};
+    ScarlettCommandList::ResourceBarrierX(list.get(), 1u, &transition);
+    cmdlist_core_detail::FlushPendingBarriersIfAny(list.get());
+    const auto established = cmdlist_barrier_state::QueryResourceHostState(*list, volume.Get(), 1u);
+    if (!established.trackedStatefulTransition || established.splitTransitionInFlight ||
+        established.state != uav || list->textureStates.IsTracked(volume.Get())) {
+        return CaseResult::Fail("title did not establish only an explicit mip1 UAV state");
+    }
+
+    const TextureViewAccess views[]{
+        {volume, 0u, 1u, 0u, 1u, 0u, true},
+        {volume, 1u, 1u, 0u, 1u, 0u, true}};
+    const auto before = list->textureStates.Epoch();
+    if (FAILED(PrepareComputeTextureViews(*list, views, {})) ||
+        list->textureStates.Epoch() != before + 1u ||
+        list->textureStates.Lookup(volume.Get(), 0u) != uav ||
+        list->textureStates.Lookup(volume.Get(), 1u) != common) {
+        return CaseResult::Fail("consecutive volume mips did not preserve title ownership of mip1");
+    }
+
+    list->RestoreTextureStates(); // only the temporary mip0
+    std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+    ScarlettCommandList::ResourceBarrierX(list.get(), 1u, &transition);
+    if (FAILED(ScarlettCommandList::Close(list.get())) || !gpu.CheckNoDebugErrors(reason)) {
+        return CaseResult::Fail(reason.empty() ? "legal volume recording did not close" : reason);
+    }
+    return CaseResult::Pass("consecutive volume UAV views retained the title's explicit mip");
+}
+
 // ---------------------------------------------------------------------------
 // Oracle 3 (GPU + Debug Layer + Readback):
 // C03 External-Pass Per-Resource State Query, Atomic Conflict Rollback,
@@ -2790,6 +2852,17 @@ inline void RegisterC03P05BarriersStateOracleCases(
         false,
         "C03 GPU + Debug Layer regional discard of mixed-state mips and planes",
         &RunC03DiscardMixedSubresourcesGpu,
+    });
+    cases.push_back(CaseSpec{
+        "c03_texture3d_consecutive_uav_mips_recording",
+        "barriers",
+        "c03,rendering",
+        kDepGpu,
+        true,
+        false,
+        false,
+        "Native recording only: consecutive Texture3D UAV mips preserve explicit title ownership",
+        &RunC03Texture3dConsecutiveUavMipsRecording,
     });
     cases.push_back(CaseSpec{
         "c03_external_pass_state_clobber_restore_gpu",
