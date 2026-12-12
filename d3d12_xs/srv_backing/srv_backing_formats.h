@@ -161,20 +161,6 @@ inline DXGI_FORMAT ReconcileTextureSrvFormat(DXGI_FORMAT nativeFmt, DXGI_FORMAT 
         }
         return DefaultTypedSrvForTypeless(nativeFmt);
     }
-    // Stand-in RT/UAV formats promoted by F3:
-    // - B4G4R4A4_UNORM (115) / B5G5R5A1_UNORM (86) -> R8G8B8A8_UNORM (28)
-    // - R9G9B9E5_SHAREDEXP (67) -> R11G11B10_FLOAT (26) / R16G16B16A16_FLOAT (10)
-    if ((desiredSrvFmt == DXGI_FORMAT_B4G4R4A4_UNORM ||
-         desiredSrvFmt == DXGI_FORMAT_B5G5R5A1_UNORM) &&
-        (nativeFmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
-         nativeFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)) {
-        return nativeFmt;
-    }
-    if (desiredSrvFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
-        (nativeFmt == DXGI_FORMAT_R11G11B10_FLOAT ||
-         nativeFmt == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
-        return nativeFmt;
-    }
     // Desktop D3D12 requires a non-typeless texture's SRV format to match
     // the resource's exact typed format (except depth formats mapped to R*).
     return nativeFmt;
