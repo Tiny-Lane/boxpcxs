@@ -1459,7 +1459,11 @@ struct TranslatedPipelineLibrary::Impl {
                 } else {
                     (void)static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(pso.GetAddressOf()));
                 }
-                InsertDedupPsoLocked(shard, key, descFingerprint, std::move(pso), evictedDedup);
+                try {
+                    InsertDedupPsoLocked(shard, key, descFingerprint, std::move(pso), evictedDedup);
+                } catch (const std::bad_alloc&) {
+                    // The native Load already returned a caller-owned PSO. Dedup is optional.
+                }
             }
         }
         const uint64_t elapsed = pso_internal::ElapsedUs(start);
