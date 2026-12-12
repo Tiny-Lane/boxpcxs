@@ -722,7 +722,6 @@ bool IsScriptEventActive(const ScriptEvent& ev, ULONGLONG elapsed) noexcept {
 
 struct VirtualInputConfig {
     bool enabled = false;
-    bool virtualOnly = false;
     bool kbEnabled = false;
     bool mouseEnabled = false;
     bool mouseTrap = false;
@@ -739,15 +738,14 @@ bool EnvCharEquals(const wchar_t* name, wchar_t ch) noexcept {
 
 void LoadVirtualConfigInto(VirtualInputConfig& cfg) {
     cfg.startTick = GetTickCount64();
-    cfg.virtualOnly = EnvCharEquals(L"PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY", L'1');
 
     if (EnvCharEquals(L"PC_COMPAT_GAMEINPUT_DISABLE", L'1')) {
         cfg.xinputEnabled = false;
         return;
     }
-    cfg.xinputEnabled = !cfg.virtualOnly && !EnvCharEquals(L"PC_COMPAT_GAMEINPUT_XINPUT", L'0');
-    cfg.kbEnabled = !cfg.virtualOnly && !EnvCharEquals(L"PC_COMPAT_GAMEINPUT_KB", L'0');
-    cfg.enabled = cfg.virtualOnly || cfg.kbEnabled;
+    cfg.xinputEnabled = !EnvCharEquals(L"PC_COMPAT_GAMEINPUT_XINPUT", L'0');
+    cfg.kbEnabled = !EnvCharEquals(L"PC_COMPAT_GAMEINPUT_KB", L'0');
+    cfg.enabled = cfg.kbEnabled;
     cfg.mouseEnabled = cfg.kbEnabled && EnvCharEquals(L"PC_COMPAT_GAMEINPUT_MOUSE", L'1');
     cfg.mouseTrap = EnvCharEquals(L"PC_COMPAT_GAMEINPUT_MOUSE_TRAP", L'1');
 
@@ -1270,7 +1268,6 @@ class GameInputProxy final : public IGameInput {
 public:
     explicit GameInputProxy(IGameInput* real) : real_(real) {
         auto& config = GetVirtualConfig();
-        isolatePhysical_ = config.virtualOnly;
         if (config.enabled) {
             virtualDev_ = new VirtualGamepadDevice();
             liveController_ = &config.liveController;
@@ -1342,7 +1339,7 @@ public:
         const bool virtualDeviceRequested = virtualDev_ && dev == virtualDev_;
         const bool allowVirtual = virtualDev_ && (!dev || virtualDeviceRequested) &&
             (kind & GameInputKindGamepad) != 0;
-        auto* native = NativeInput();
+        auto* native = real_;
         Snapshot snap{};
         if (allowVirtual) {
             std::lock_guard lock(sampleMutex_);
@@ -1384,7 +1381,7 @@ public:
             wasVirtualActive_ = IsStateActive(next.state);
             return MakeReadingLocked(next, reading);
         }
-        auto* native = NativeInput();
+        auto* native = real_;
         if (!native) return GAMEINPUT_E_READING_NOT_FOUND;
         if (!virtualDev_ || dev || !(kind & GameInputKindGamepad)) {
             if (IsMenuPrewarmHoldingInput()) return GAMEINPUT_E_READING_NOT_FOUND;
@@ -1433,7 +1430,7 @@ public:
                 return GAMEINPUT_E_READING_NOT_FOUND;
             return MakeReadingLocked(HistoryAt(static_cast<size_t>(seq - oldest - 1)), reading);
         }
-        auto* native = NativeInput();
+        auto* native = real_;
         return native ? native->GetPreviousReading(refReading, kind, dev, reading) : GAMEINPUT_E_READING_NOT_FOUND;
     }
 
@@ -1452,12 +1449,12 @@ public:
         if (IsMenuPrewarmHoldingInput()) {
             return GAMEINPUT_E_READING_NOT_FOUND;
         }
-        auto* native = NativeInput();
+        auto* native = real_;
         return native ? native->GetTemporalReading(ts, dev, reading) : GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
     }
 
     HRESULT STDMETHODCALLTYPE RegisterReadingCallback(IGameInputDevice* dev, GameInputKind kind, float thresh, void* ctx, GameInputReadingCallback cb, GameInputCallbackToken* tok) override {
-        auto* native = NativeInput();
+        auto* native = real_;
         if (native && !virtualDev_) return native->RegisterReadingCallback(dev, kind, thresh, ctx, cb, tok);
         if (tok) *tok = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
         if (!cb || !std::isfinite(thresh) || thresh < 0.0f) return E_INVALIDARG;
@@ -1479,7 +1476,7 @@ public:
         IGameInputDevice* dev, GameInputKind kind, GameInputDeviceStatus filter,
         GameInputEnumerationKind enumKind, void* ctx, GameInputDeviceCallback cb,
         GameInputCallbackToken* tok) override {
-        auto* native = NativeInput();
+        auto* native = real_;
         if (native && !virtualDev_) return native->RegisterDeviceCallback(dev, kind, filter, enumKind, ctx, cb, tok);
         if (tok) *tok = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
         if (!cb || enumKind < GameInputNoEnumeration || enumKind > GameInputBlockingEnumeration) return E_INVALIDARG;
@@ -1520,7 +1517,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE RegisterKeyboardLayoutCallback(IGameInputDevice* dev, void* ctx, GameInputKeyboardLayoutCallback cb, GameInputCallbackToken* tok) override {
-        auto* native = NativeInput();
+        auto* native = real_;
         if (!native || (virtualDev_ && dev == virtualDev_)) {
             if (tok) *tok = 0;
             return E_NOTIMPL;
@@ -1539,7 +1536,7 @@ public:
     }
 
     void STDMETHODCALLTYPE StopCallback(GameInputCallbackToken tok) override {
-        auto* native = NativeInput();
+        auto* native = real_;
         if (native && !virtualDev_) {
             native->StopCallback(tok);
             return;
@@ -1554,7 +1551,7 @@ public:
         StopNativeLocked(lock, *registration);
     }
     bool STDMETHODCALLTYPE UnregisterCallback(GameInputCallbackToken tok, uint64_t timeoutUs) override {
-        auto* native = NativeInput();
+        auto* native = real_;
         if (native && !virtualDev_) return native->UnregisterCallback(tok, timeoutUs);
         const auto token = ResolveLocalCallbackToken(tok);
         if (LocalCallbackScope::Invoking(this, token)) return false;
@@ -1594,14 +1591,13 @@ public:
         return true;
     }
     HRESULT STDMETHODCALLTYPE CreateDispatcher(IGameInputDispatcher** d) override {
-        // The OS dispatcher supplies scheduling without exposing physical device readings.
         if (real_) return real_->CreateDispatcher(d);
         if (!d) return E_POINTER;
         *d = nullptr;
         return E_NOTIMPL;
     }
     HRESULT STDMETHODCALLTYPE CreateAggregateDevice(GameInputKind k, IGameInputDevice** d) override {
-        auto* native = NativeInput();
+        auto* native = real_;
         return native ? native->CreateAggregateDevice(k, d) : UnknownDevice(d);
     }
     HRESULT STDMETHODCALLTYPE FindDeviceFromId(APP_LOCAL_DEVICE_ID const* id, IGameInputDevice** d) override {
@@ -1611,23 +1607,23 @@ public:
             virtualDev_->AddRef();
             return S_OK;
         }
-        auto* native = NativeInput();
+        auto* native = real_;
         return native ? native->FindDeviceFromId(id, d) : UnknownDevice(d);
     }
     HRESULT STDMETHODCALLTYPE FindDeviceFromObject(IUnknown* obj, IGameInputDevice** d) override {
-        auto* native = NativeInput();
+        auto* native = real_;
         return native ? native->FindDeviceFromObject(obj, d) : UnknownDevice(d);
     }
     HRESULT STDMETHODCALLTYPE FindDeviceFromPlatformHandle(HANDLE h, IGameInputDevice** d) override {
-        auto* native = NativeInput();
+        auto* native = real_;
         return native ? native->FindDeviceFromPlatformHandle(h, d) : UnknownDevice(d);
     }
     HRESULT STDMETHODCALLTYPE FindDeviceFromPlatformString(LPCWSTR s, IGameInputDevice** d) override {
-        auto* native = NativeInput();
+        auto* native = real_;
         return native ? native->FindDeviceFromPlatformString(s, d) : UnknownDevice(d);
     }
     HRESULT STDMETHODCALLTYPE EnableOemDeviceSupport(uint16_t v, uint16_t p, uint8_t i, uint8_t c) override {
-        auto* native = NativeInput();
+        auto* native = real_;
         return native ? native->EnableOemDeviceSupport(v, p, i, c) : E_NOTIMPL;
     }
     void STDMETHODCALLTYPE SetFocusPolicy(GameInputFocusPolicy policy) override {
@@ -1635,8 +1631,6 @@ public:
     }
 
 private:
-    IGameInput* NativeInput() const noexcept { return isolatePhysical_ ? nullptr : real_; }
-
     struct ReadingRelease {
         void operator()(IGameInputReading* reading) const noexcept { reading->Release(); }
     };
@@ -1780,7 +1774,7 @@ private:
         registration.nativeStopIssued = true;
         registration.stopInProgress = true;
         lock.unlock();
-        NativeInput()->StopCallback(nativeToken);
+        real_->StopCallback(nativeToken);
         lock.lock();
         registration.stopInProgress = false;
         callbacksCv_.notify_all();
@@ -2153,7 +2147,6 @@ private:
     std::atomic<ULONG> ref_{1};
     IGameInput* real_ = nullptr;
     VirtualGamepadDevice* virtualDev_ = nullptr;
-    bool isolatePhysical_ = false;
     LiveInputController* liveController_ = nullptr;
     std::mutex callbacksMutex_;
     std::condition_variable callbacksCv_;
@@ -2224,7 +2217,6 @@ HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
     using namespace pc_compat_gameinput;
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
-    if (EnvCharEquals(L"PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY", L'1')) return CLASS_E_CLASSNOTAVAILABLE;
     return (EnsureRealLoaded() && g_realGetClass)
         ? g_realGetClass(rclsid, riid, ppv) : CLASS_E_CLASSNOTAVAILABLE;
 }

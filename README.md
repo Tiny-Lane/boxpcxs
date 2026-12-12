@@ -59,7 +59,7 @@ the host and FidelityFX test fixtures.
 
 ## GameInput automation
 
-Set `PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY=1` to limit device enumeration and input readings to the scripted virtual controller. The shim retains the system GameInput dispatcher and clock when available. `PC_COMPAT_GAMEINPUT_SCRIPT` accepts inline timed events, and `PC_COMPAT_GAMEINPUT_SCRIPT_FILE` loads the same format from a file at startup. For `PC_COMPAT_GAMEINPUT_LIVE_FILE`, publish each sequenced `HOLD` or `CLEAR` command by atomically replacing the file. The background reader validates the command, and the first eligible title read starts its duration. The Runner uses this path for passive playtests. [GameInput implementation](gameinput/gameinput.cpp)
+Scripted input shares the virtual controller with XInput and foreground keyboard input. Native GameInput devices remain available. `PC_COMPAT_GAMEINPUT_SCRIPT` accepts inline timed events, and `PC_COMPAT_GAMEINPUT_SCRIPT_FILE` loads the same format from a file at startup. For `PC_COMPAT_GAMEINPUT_LIVE_FILE`, publish each sequenced `HOLD` or `CLEAR` command by atomically replacing the file. The background reader validates the command, and the first eligible title read starts its duration. The Runner uses this path for passive playtests. [GameInput implementation](gameinput/gameinput.cpp)
 
 ## Hosted Runtime (`boxpcxs-host.exe`)
 

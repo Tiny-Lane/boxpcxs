@@ -32,19 +32,18 @@ static void CALLBACK Connected(GameInputCallbackToken token, void* context, IGam
     ++result.calls;
 }
 
-static int TestGameInputSdkAbi(bool virtualOnly)
+static int TestGameInputSdkAbi(bool useLiveFile)
 {
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_DISABLE", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_XINPUT", L"0");
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_KB", L"0");
-    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY", virtualOnly ? L"1" : nullptr);
-    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_SCRIPT", virtualOnly ? nullptr : L"0:A:60000");
+    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_SCRIPT", useLiveFile ? nullptr : L"0:A:60000");
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_LIVE_FILE", nullptr);
     struct LiveFile {
         wchar_t path[MAX_PATH]{};
         ~LiveFile() { if (*path) DeleteFileW(path); }
     } live;
-    if (virtualOnly) {
+    if (useLiveFile) {
         wchar_t directory[MAX_PATH]{};
         const DWORD directoryLen = GetTempPathW(MAX_PATH, directory);
         CHECK(directoryLen > 0 && directoryLen < MAX_PATH);
@@ -72,7 +71,7 @@ static int TestGameInputSdkAbi(bool virtualOnly)
     using DllCanUnloadNowFn = HRESULT (WINAPI*)();
     auto canUnload = reinterpret_cast<DllCanUnloadNowFn>(GetProcAddress(dll, "DllCanUnloadNow"));
     CHECK(canUnload);
-    if (virtualOnly) CHECK(canUnload() == S_OK);
+    if (useLiveFile) CHECK(canUnload() == S_OK);
     CHECK(GetProcAddress(dll, MAKEINTRESOURCEA(1)) == GetProcAddress(dll, "GameInputCreate"));
     IGameInput* input = nullptr;
     std::fprintf(stderr, "GameInput SDK: create\n");
@@ -90,21 +89,21 @@ static int TestGameInputSdkAbi(bool virtualOnly)
     CHECK(SUCCEEDED(input->FindDeviceFromId(&id, &device)) && device);
     std::fprintf(stderr, "GameInput SDK: device info\n");
     CHECK(device->GetDeviceInfo()->infoSize == sizeof(GameInputDeviceInfo));
-    if (virtualOnly) {
-        // An account selector can enumerate the device before its first input poll.
+    if (useLiveFile) {
+        // Match only the synthetic device; native devices may also be present.
         DeviceNotification connected{};
-        CHECK(input->RegisterDeviceCallback(nullptr, GameInputKindGamepad, GameInputDeviceConnected,
+        CHECK(input->RegisterDeviceCallback(device, GameInputKindGamepad, GameInputDeviceConnected,
             GameInputBlockingEnumeration, &connected, Connected, nullptr) == S_OK);
         CHECK(connected.calls == 1 && connected.device == device && connected.token != 0);
         CHECK((connected.status & GameInputDeviceConnected) != 0);
         CHECK(input->UnregisterCallback(connected.token, 0));
         CHECK(!input->UnregisterCallback(connected.token, 0));
         IGameInputReading* keyboard = nullptr;
-        CHECK(input->GetCurrentReading(GameInputKindKeyboard, nullptr, &keyboard) ==
+        CHECK(input->GetCurrentReading(GameInputKindKeyboard, device, &keyboard) ==
               GAMEINPUT_E_READING_NOT_FOUND && !keyboard);
         IGameInputDispatcher* dispatcher = nullptr;
         const HRESULT dispatcherHr = input->CreateDispatcher(&dispatcher);
-        std::fprintf(stderr, "GameInput SDK: isolated virtual device token=%llu dispatcher=0x%08lx\n",
+        std::fprintf(stderr, "GameInput SDK: virtual device token=%llu dispatcher=0x%08lx\n",
             static_cast<unsigned long long>(connected.token), static_cast<unsigned long>(dispatcherHr));
         if (SUCCEEDED(dispatcherHr)) {
             CHECK(dispatcher);
@@ -126,7 +125,7 @@ static int TestGameInputSdkAbi(bool virtualOnly)
         }
         CHECK(SUCCEEDED(input->GetCurrentReading(GameInputKindGamepad, device, &reading)) && reading);
         CHECK(reading->GetGamepadState(&state));
-    } while (virtualOnly && !(state.buttons & GameInputGamepadA) && GetTickCount64() < deadline);
+    } while (useLiveFile && !(state.buttons & GameInputGamepadA) && GetTickCount64() < deadline);
     CHECK(state.buttons & GameInputGamepadA);
     IGameInputReading* anyGamepad = nullptr;
     CHECK(SUCCEEDED(input->GetCurrentReading(GameInputKindGamepad, nullptr, &anyGamepad)) && anyGamepad);
@@ -181,7 +180,7 @@ static int TestGameInputSdkAbi(bool virtualOnly)
     GameInputCallbackToken token = 99;
     CHECK(input->RegisterGuideButtonCallback(device, nullptr, Guide, &token) == E_NOTIMPL);
     CHECK(token == 0);
-    if (virtualOnly) {
+    if (useLiveFile) {
         token = 99;
         CHECK(input->RegisterReadingCallback(device, GameInputKindGamepad, 0.0f, nullptr, Reading, &token) == S_OK);
         CHECK(token != GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE && token != GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE);
@@ -194,7 +193,7 @@ static int TestGameInputSdkAbi(bool virtualOnly)
     reading->Release();
     CHECK(canUnload() == S_FALSE);
     device->Release();
-    if (virtualOnly) {
+    if (useLiveFile) {
         // Once the shim's count reaches zero it defers to the desktop backend's policy.
         wchar_t systemDir[MAX_PATH]{};
         const UINT systemLen = GetSystemDirectoryW(systemDir, MAX_PATH);
@@ -213,8 +212,7 @@ static int TestGameInputSdkAbi(bool virtualOnly)
 
 int main()
 {
-    // Retain the normal desktop-backed ABI check and exercise the fallback in
-    // a separately loaded copy of the shim with independent cached settings.
+    // Reload the shim so inline script and the live file use independent settings caches.
     if (TestGameInputSdkAbi(false) || TestGameInputSdkAbi(true)) return 1;
     std::puts("[PASS] GameInput GDKX 261000 ABI consumer");
     return 0;

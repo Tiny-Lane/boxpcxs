@@ -873,7 +873,6 @@ int main() {
     TestLiveCommandParsing();
     TestLiveInputController(tempDir);
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_DISABLE", nullptr);
-    SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_VIRTUAL_ONLY", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_SCRIPT", L"0:A:60000");
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_XINPUT", L"0");
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_KB", L"0");
