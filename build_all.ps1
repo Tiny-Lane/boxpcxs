@@ -85,18 +85,30 @@ $selectedSpecs = if ($requestedSet) {
     $allSpecs
 }
 
-function Copy-IfChanged {
+function Get-ArtifactStagePlan {
     param(
         [Parameter(Mandatory = $true)][string]$SourcePath,
-        [Parameter(Mandatory = $true)][string]$DestPath
+        [Parameter(Mandatory = $true)][string]$DestPath,
+        [string]$ExpectedSha256
     )
     $srcHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $SourcePath).Hash
-    if (Test-Path -LiteralPath $DestPath -PathType Leaf) {
-        $dstHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DestPath).Hash
-        if ($srcHash -eq $dstHash) { return 'UpToDate' }
+    if ($ExpectedSha256 -and $srcHash -ne $ExpectedSha256) {
+        throw "SHA-256 mismatch for '$SourcePath': expected $ExpectedSha256, got $srcHash"
     }
-    Copy-Item -LiteralPath $SourcePath -Destination $DestPath -Force
-    return 'Staged'
+
+    $upToDate = $false
+    if (Test-Path -LiteralPath $DestPath) {
+        if (-not (Test-Path -LiteralPath $DestPath -PathType Leaf)) {
+            throw "Runtime artifact destination is not a file: $DestPath"
+        }
+        $upToDate = $srcHash -eq (Get-FileHash -Algorithm SHA256 -LiteralPath $DestPath).Hash
+    }
+    [pscustomobject]@{
+        SourcePath = $SourcePath
+        DestPath   = $DestPath
+        UpToDate   = $upToDate
+        Verified   = [bool]$ExpectedSha256
+    }
 }
 
 if (-not $SkipBuild) {
@@ -142,51 +154,8 @@ if (-not $SkipBuild) {
     Write-Host '=== [1/3] Skipping module builds (-SkipBuild) ==='
 }
 
-$stagedFiles = @()
-if ($Deploy) {
-    $artifactSpecs = @($selectedSpecs | Where-Object { $_.Artifacts.Count -gt 0 })
-    $builtCount = ($artifactSpecs | ForEach-Object { $_.Artifacts.Count } | Measure-Object -Sum).Sum
-    $totalCount = $builtCount + $thirdPartyDlls.Count
-    Write-Host "=== [2/3] Staging $totalCount runtime artifact(s) into $binDir ==="
-    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-
-    foreach ($spec in $artifactSpecs) {
-        $outDir = Join-Path (Join-Path $rootDir $spec.Name) $spec.BuildSubdir
-        foreach ($art in $spec.Artifacts) {
-            $srcDll = Join-Path $outDir $art.Src
-            $dstDll = Join-Path $binDir $art.Dst
-            if (-not (Test-Path -LiteralPath $srcDll -PathType Leaf)) {
-                throw "Built artifact not found for '$($spec.Name)': $srcDll"
-            }
-            $state = Copy-IfChanged -SourcePath $srcDll -DestPath $dstDll
-            $item = Get-Item -LiteralPath $dstDll
-            $stagedFiles += $item
-            Write-Host ("{0,-8} {1,-32} ({2,9} bytes, {3})" -f $state, $item.Name, $item.Length, $item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
-        }
-    }
-
-    foreach ($tp in $thirdPartyDlls) {
-        $srcDll = Join-Path $rootDir $tp.SourceRelPath
-        $dstDll = Join-Path $binDir $tp.Name
-        if (-not (Test-Path -LiteralPath $srcDll -PathType Leaf)) {
-            throw "Required third-party DLL not found: $srcDll"
-        }
-        if ($tp.ExpectedSha256) {
-            $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $srcDll).Hash
-            if ($actualSha -ne $tp.ExpectedSha256) {
-                throw "SHA-256 mismatch for '$srcDll': expected $($tp.ExpectedSha256), got $actualSha"
-            }
-        }
-        $state = Copy-IfChanged -SourcePath $srcDll -DestPath $dstDll
-        $item = Get-Item -LiteralPath $dstDll
-        $stagedFiles += $item
-        Write-Host ("{0,-8} {1,-32} ({2,9} bytes, {3}) [verified third-party]" -f $state, $item.Name, $item.Length, $item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
-    }
-} else {
-    Write-Host '=== [2/3] Skipping bin/ staging (pass -Deploy to stage runtime artifacts into bin/) ==='
-}
-
 if (-not $SkipTests) {
+    Write-Host '=== [2/3] Running remaining selected tests ==='
     $testEntries = @()
     foreach ($spec in $selectedSpecs) {
         if (-not $SkipBuild -and $spec.SelfRunsTests) { continue }
@@ -194,7 +163,13 @@ if (-not $SkipTests) {
             # These module gates prepare fixtures and select cases from their own manifests.
             # Reuse that route so SkipBuild covers the same tests without a second list.
             $testScript = Join-Path (Join-Path $rootDir $spec.Name) $spec.Script
-            & $testScript -SkipBuild -Jobs $Jobs
+            $testParams = @{ SkipBuild = $true }
+            if ($Jobs -gt 0) { $testParams['Jobs'] = $Jobs }
+            $global:LASTEXITCODE = 0
+            & $testScript @testParams
+            if ($LASTEXITCODE -ne 0) {
+                throw "Test script for '$($spec.Name)' failed with exit code $LASTEXITCODE."
+            }
             continue
         }
         foreach ($exe in $spec.TestExes) {
@@ -202,7 +177,7 @@ if (-not $SkipTests) {
         }
     }
     if ($testEntries.Count -gt 0) {
-        Write-Host "=== [3/3] Running $($testEntries.Count) remaining standalone test executable(s) ==="
+        Write-Host "Running $($testEntries.Count) standalone test executable(s)"
         foreach ($entry in $testEntries) {
             $buildDir = Join-Path (Join-Path $rootDir $entry.Module) $entry.BuildSubdir
             $testExe  = Join-Path $buildDir $entry.RelExe
@@ -223,14 +198,48 @@ if (-not $SkipTests) {
             Write-Host "PASS: $($entry.Module)/$($entry.RelExe)"
         }
     } else {
-        Write-Host '=== [3/3] All selected module tests passed during build ==='
+        Write-Host 'No remaining standalone test executables.'
     }
 } else {
-    Write-Host '=== [3/3] Skipping standalone test executables (-SkipTests) ==='
+    Write-Host '=== [2/3] Skipping remaining tests (-SkipTests) ==='
 }
 
 if ($Deploy) {
-    Write-Host "=== boxpcxs build_all complete: $($stagedFiles.Count) runtime artifact(s) staged in $binDir ==="
+    # Finish every requested validation before creating or modifying bin.
+    $stagePlan = @(
+        foreach ($spec in $selectedSpecs) {
+            $outDir = Join-Path (Join-Path $rootDir $spec.Name) $spec.BuildSubdir
+            foreach ($art in $spec.Artifacts) {
+                $source = Join-Path $outDir $art.Src
+                if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+                    throw "Built artifact not found for '$($spec.Name)': $source"
+                }
+                Get-ArtifactStagePlan -SourcePath $source -DestPath (Join-Path $binDir $art.Dst)
+            }
+        }
+        foreach ($tp in $thirdPartyDlls) {
+            $source = Join-Path $rootDir $tp.SourceRelPath
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+                throw "Required third-party DLL not found: $source"
+            }
+            Get-ArtifactStagePlan -SourcePath $source -DestPath (Join-Path $binDir $tp.Name) -ExpectedSha256 $tp.ExpectedSha256
+        }
+    )
+
+    Write-Host "=== [3/3] Staging $($stagePlan.Count) runtime artifact(s) into $binDir ==="
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    foreach ($entry in $stagePlan) {
+        $state = 'UpToDate'
+        if (-not $entry.UpToDate) {
+            Copy-Item -LiteralPath $entry.SourcePath -Destination $entry.DestPath -Force
+            $state = 'Staged'
+        }
+        $item = Get-Item -LiteralPath $entry.DestPath
+        $note = if ($entry.Verified) { ' [verified third-party]' } else { '' }
+        Write-Host ("{0,-8} {1,-32} ({2,9} bytes, {3}){4}" -f $state, $item.Name, $item.Length, $item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'), $note)
+    }
+    Write-Host "=== boxpcxs build_all complete: $($stagePlan.Count) runtime artifact(s) staged in $binDir ==="
 } else {
+    Write-Host '=== [3/3] Skipping bin/ staging (pass -Deploy to stage runtime artifacts into bin/) ==='
     Write-Host "=== boxpcxs build_all complete ($($selectedSpecs.Count) module(s)) ==="
 }

@@ -52,7 +52,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Modules xmem,xcrd
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Clean -Deploy -Jobs 6
 ```
 
-Staged runtime artifacts are written to `bin\` (ignored by Git).
+With `-Deploy`, the selected builds, requested tests, and artifact checks
+must all succeed before staging begins. Staged runtime artifacts are written to
+`bin\` (ignored by Git).
 CPU ISA unit tests run through `cpu_isa_compat`. The `xmem` test exercises ISA
 handler installation through the loaded DLL. `-SkipTests` also skips compiling
 the host and FidelityFX test fixtures.
