@@ -1633,10 +1633,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         if (preparedSig.xboxDispatchX ||
             (sigMeta.staticDispatchFlags & pc_compat::scarlett_compute::kScarlettDispatchFlagThreadDimensions) != 0u) {
-            clampCtx.threadGroupSize = pc_compat::scarlett_compute::ResolveTranslatedComputeThreadGroupDimensions(
-                *activeComputePso->translatedPlan);
-            if (clampCtx.threadGroupSize[0] == 0u || clampCtx.threadGroupSize[1] == 0u ||
-                clampCtx.threadGroupSize[2] == 0u) {
+            clampCtx.threadGroupSize = activeComputePso->guestThreadGroupDimensions;
+            // DispatchX can mix group-count and thread-count records in GPU memory.
+            // Only a static thread-count signature can reject the entire batch here.
+            if (!preparedSig.xboxDispatchX && clampCtx.threadGroupSize == std::array<UINT, 3>{}) {
                 RecordFailure("ExecuteIndirectX: missing compute thread group dimensions", 0x1E8,
                               _ReturnAddress(), E_NOTIMPL, maxCount);
                 return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);

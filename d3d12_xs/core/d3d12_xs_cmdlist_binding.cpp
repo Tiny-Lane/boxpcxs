@@ -540,9 +540,8 @@ bool TryRecordTranslatedComputeOptimized(
         return true;
     };
 
-    UINT groupsX = execIn.groupsX;
-    UINT groupsY = execIn.groupsY;
-    UINT groupsZ = execIn.groupsZ;
+    std::array<UINT, 3> groups{execIn.groupsX, execIn.groupsY, execIn.groupsZ};
+    auto& [groupsX, groupsY, groupsZ] = groups;
     bool convertedThreadDims = false;
     // Wide X segmentation (P04): set when the program carries the group
     // offset word and X exceeds the host per-axis limit (see plan doc).
@@ -553,17 +552,12 @@ bool TryRecordTranslatedComputeOptimized(
             return rejectDispatch("translated-invalid-indirect-args", &counters.skippedUnbackedRootVa);
         }
     } else {
-        if ((execIn.dispatchFlags & pc_compat::scarlett_compute::kScarlettDispatchFlagThreadDimensions) != 0u &&
-            pc_compat::scarlett_compute::DispatchThreadDimensionsEnabled()) {
-            const auto dims = pc_compat::scarlett_compute::ResolveTranslatedComputeThreadGroupDimensions(plan);
-            if (dims[0] > 0u && dims[1] > 0u && dims[2] > 0u) {
-                groupsX = pc_compat::scarlett_compute::DivideRoundUpU32(execIn.groupsX, dims[0]);
-                groupsY = pc_compat::scarlett_compute::DivideRoundUpU32(execIn.groupsY, dims[1]);
-                groupsZ = pc_compat::scarlett_compute::DivideRoundUpU32(execIn.groupsZ, dims[2]);
-                convertedThreadDims = true;
-            } else {
-                return rejectDispatch("translated-missing-thread-group-dimensions");
-            }
+        convertedThreadDims =
+            (execIn.dispatchFlags & pc_compat::scarlett_compute::kScarlettDispatchFlagThreadDimensions) != 0u &&
+            pc_compat::scarlett_compute::DispatchThreadDimensionsEnabled();
+        if (!pc_compat::scarlett_compute::ResolveTranslatedGuestDispatchGroups(
+                groups, activePso->guestThreadGroupDimensions, convertedThreadDims)) {
+            return rejectDispatch("translated-missing-thread-group-dimensions");
         }
         for (const auto& u : plan.cs.userData) {
             if (u.rootKind == pc_compat::translated_shader_cache::kRootKindOther &&

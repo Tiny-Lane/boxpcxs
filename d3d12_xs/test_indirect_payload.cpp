@@ -393,7 +393,9 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
     constexpr UINT stride = 24u;
     const UINT input[]{0xdeadbeefu, 0xffffffffu, 2u, 3u, 4u, 0xfeedfaceu,
                        0xcafebabeu, 0xffffffffu, 1024u, 1025u, 1u, 0xfeedfaceu,
-                       0xabcdabcdu, 0xffffffffu, 65u, 9u, 1u, 0x20u};
+                       0xabcdabcdu, 0xffffffffu, 65u, 9u, 1u, 0x20u,
+                       0u, 0u, 16u, 8u, 1u, 0u,
+                       0u, 0u, 16u, 8u, 1u, 0x20u};
     const UINT actualCount = 2u;
     ComPtr<ID3D12Resource> upload, source, count, readback;
     CHECK(SUCCEEDED(CreateSeededUploadBuffer(device, input, sizeof(input), upload.GetAddressOf())));
@@ -430,6 +432,18 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
     dispatchL2.dispatchFlags = 0x20u;
     dispatchL2.threadGroupSize = {16u, 8u, 1u};
     CHECK(SUCCEEDED(pass.Record(list, scratch, source.Get(), nullptr, dispatchL2)));
+
+    // Unknown guest dimensions cannot discard an entire mixed DispatchX batch.
+    auto mixedDispatchX = single;
+    mixedDispatchX.flags |= ScarlettIndirectClampPass::kFlagXboxDispatchX;
+    mixedDispatchX.srcArgsOffsetBytes = 3u * stride;
+    mixedDispatchX.dstArgsOffsetBytes = 640u;
+    mixedDispatchX.maxRecords = 2u;
+    mixedDispatchX.threadGroupSize = {};
+    CHECK(SUCCEEDED(pass.Record(list, scratch, source.Get(), nullptr, mixedDispatchX)));
+    mixedDispatchX.dstArgsOffsetBytes = 704u;
+    mixedDispatchX.threadGroupSize = {8u, 8u, 1u};
+    CHECK(SUCCEEDED(pass.Record(list, scratch, source.Get(), nullptr, mixedDispatchX)));
 
     auto multi = single;
     multi.maxRecords = 3u;
@@ -566,6 +580,10 @@ int TestIndirectDispatchAndGraphicsGpu(IndirectPayloadGpuFixture& fx)
     };
     CHECK(matches(0u, 2u, 3u, 4u, 0xfeedfaceu));
     CHECK(matches(32u, 5u, 2u, 1u, 0x20u));
+    CHECK(matches(640u, 16u, 8u, 1u, 0u));
+    CHECK(matches(640u + stride, 0u, 0u, 0u, 0x20u));
+    CHECK(matches(704u, 16u, 8u, 1u, 0u));
+    CHECK(matches(704u + stride, 2u, 1u, 1u, 0x20u));
     CHECK(matches(64u, 2u, 3u, 4u, 0xfeedfaceu));
     CHECK(matches(64u + stride, 1024u, 1025u, 1u, 0xfeedfaceu));
     CHECK(matches(64u + 2u * stride, 0u, 0u, 0u));

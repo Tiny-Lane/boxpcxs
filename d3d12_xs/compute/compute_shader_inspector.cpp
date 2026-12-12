@@ -31,6 +31,8 @@ ComputeShaderInspection Inspect(const D3D12_SHADER_BYTECODE& bytecode, bool clas
     info.hasEmbeddedRootSignature = chunks.rts0Chunk.size() >= 24u;
 
     if (!chunks.dxilChunk.empty()) {
+        info.guestThreadGroupDimensions =
+            compute_detail::ParseGuestComputePsv0ThreadGroupDimensions(chunks.psv0Chunk);
         if (!classifyDxil) {
             info.format = ComputeBytecodeFormat::UnknownContainer;
             return info;

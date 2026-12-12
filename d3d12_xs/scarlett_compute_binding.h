@@ -71,6 +71,22 @@ inline constexpr UINT DivideRoundUpU32(UINT numerator, UINT denominator) noexcep
     return ((numerator - 1u) / denominator) + 1u;
 }
 
+inline constexpr bool ResolveTranslatedGuestDispatchGroups(
+    std::array<UINT, 3>& groups,
+    const std::array<UINT, 3>& guestGroupDimensions,
+    bool usesThreadDimensions) noexcept
+{
+    if (!usesThreadDimensions) return true;
+    if (guestGroupDimensions[0] == 0u || guestGroupDimensions[1] == 0u ||
+        guestGroupDimensions[2] == 0u) {
+        return false;
+    }
+    for (size_t axis = 0u; axis < groups.size(); ++axis) {
+        groups[axis] = DivideRoundUpU32(groups[axis], guestGroupDimensions[axis]);
+    }
+    return true;
+}
+
 std::array<UINT, 3> ParseComputeDxilPsv0ThreadGroupDimensions(
     std::span<const uint8_t> dxil) noexcept;
 
@@ -359,6 +375,8 @@ public:
         ComputeBytecodeFormat format = ComputeBytecodeFormat::Invalid;
         ComputeTranslationDisposition disposition = ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
         UINT creationSlot = 0u;
+        // Original shader geometry, not the translated host plan's geometry.
+        std::array<UINT, 3> guestThreadGroupDimensions{};
         ComputePsv0Counts psv0{};
     };
 

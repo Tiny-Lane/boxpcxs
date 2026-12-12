@@ -196,13 +196,19 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
                 dispatchFlags = LoadInput(job.srcSlot, src + 12u);
             }
             if ((dispatchFlags & kUseThreadDimensions) != 0u) {
-                first.xyz = uint3(DivideUp(first.x, job.groupSizeX), DivideUp(first.y, job.groupSizeY),
-                                  DivideUp(first.z, job.groupSizeZ));
+                const uint3 dims = uint3(job.groupSizeX, job.groupSizeY, job.groupSizeZ);
+                if (any(dims == 0u)) {
+                    first.xyz = uint3(0u, 0u, 0u);
+                    limited = true;
+                } else {
+                    first.xyz = uint3(DivideUp(first.x, dims.x), DivideUp(first.y, dims.y),
+                                      DivideUp(first.z, dims.z));
+                }
             }
             // Only the offset-bearing signature can execute a wider X axis.
             // Truncating a producer leaves later consumers with partial results.
             const uint maxX = wideExpand ? kMaxGroupsAxisX : kStandardMaxGroupsAxis;
-            limited = any(first.xyz > uint3(maxX, kStandardMaxGroupsAxis, kStandardMaxGroupsAxis));
+            limited = limited || any(first.xyz > uint3(maxX, kStandardMaxGroupsAxis, kStandardMaxGroupsAxis));
             if (limited || any(first.xyz == 0u)) {
                 first.xyz = uint3(0u, 0u, 0u);
             } else {

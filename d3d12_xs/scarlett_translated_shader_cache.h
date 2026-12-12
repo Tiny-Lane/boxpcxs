@@ -1269,12 +1269,11 @@ inline uint32_t ReadU32(const uint8_t* p) noexcept
     return false;
 }
 
-// Extracts compute shader [numthreads(x,y,z)] from DXIL PSV0 PSVRuntimeInfo2.
-inline std::array<uint32_t, 3> ParseComputeDxilPsv0ThreadGroupDimensions(
-    std::span<const uint8_t> dxil) noexcept
+// Extracts compute shader [numthreads(x,y,z)] from a PSV0 PSVRuntimeInfo2 payload.
+inline std::array<uint32_t, 3> ParseComputePsv0ThreadGroupDimensions(
+    std::span<const uint8_t> psv0) noexcept
 {
-    std::span<const uint8_t> psv0;
-    if (FindDxbcChunk(dxil, "PSV0", psv0) && psv0.size() >= 52u) {
+    if (psv0.size() >= 52u) {
         const uint32_t infoSize = ReadU32(psv0.data());
         if (infoSize >= 48u && static_cast<size_t>(infoSize) <= psv0.size() - 4u) {
             const uint8_t* info = psv0.data() + 4u;
@@ -1289,6 +1288,14 @@ inline std::array<uint32_t, 3> ParseComputeDxilPsv0ThreadGroupDimensions(
         }
     }
     return {};
+}
+
+inline std::array<uint32_t, 3> ParseComputeDxilPsv0ThreadGroupDimensions(
+    std::span<const uint8_t> dxil) noexcept
+{
+    std::span<const uint8_t> psv0;
+    if (!FindDxbcChunk(dxil, "PSV0", psv0)) return {};
+    return ParseComputePsv0ThreadGroupDimensions(psv0);
 }
 
 // Resolves the exact D3D12 primitive topology type declared by a DXIL Mesh Shader
