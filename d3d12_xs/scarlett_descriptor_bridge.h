@@ -3286,12 +3286,13 @@ private:
         ComPtr<ScarlettResource>& outProxy,
         ComPtr<ID3D12Resource>& outNative,
         bool* outHasCoLocatedTexture = nullptr,
-        DXGI_FORMAT* outCrossFormatTwinFormat = nullptr) const noexcept;
+        DXGI_FORMAT* outCrossFormatTwinFormat = nullptr,
+        UINT* outPackedAliasBackingMips = nullptr) const noexcept;
 
     static const D3D12_SHADER_RESOURCE_VIEW_DESC* PreservePlacedAliasSrvDesc(
         const D3D12_RESOURCE_DESC& origScarlettDesc,
         const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-        D3D12_SHADER_RESOURCE_VIEW_DESC& scratchOut) noexcept;
+        D3D12_SHADER_RESOURCE_VIEW_DESC& scratchOut, UINT packedAliasBackingMips) noexcept;
 
     void Unregister(Heap* heap);
 

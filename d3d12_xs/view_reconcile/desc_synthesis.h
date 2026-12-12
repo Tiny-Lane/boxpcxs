@@ -12,6 +12,35 @@ inline UINT EffectiveResourceMipLevels(const D3D12_RESOURCE_DESC& resDesc) noexc
     return mips ? mips : 1u;
 }
 
+// Zero means keep the authored descriptor. At a packed placed alias, an
+// explicit all-mips SRV names the reader's remaining mips, not the writer's.
+inline UINT BoundPackedAliasAllMipCount(const D3D12_RESOURCE_DESC& reader, UINT backingMips,
+                                        const D3D12_SHADER_RESOURCE_VIEW_DESC& view) noexcept
+{
+    if (!backingMips || reader.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        !reader.Width || !reader.Height || !reader.DepthOrArraySize ||
+        reader.SampleDesc.Count != 1u || reader.SampleDesc.Quality != 0u) {
+        return 0u;
+    }
+    UINT firstMip;
+    if (view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY &&
+        view.Texture2DArray.PlaneSlice == 0u && view.Texture2DArray.MipLevels == UINT_MAX) {
+        const auto& array = view.Texture2DArray;
+        if (array.FirstArraySlice >= reader.DepthOrArraySize || !array.ArraySize ||
+            array.ArraySize > reader.DepthOrArraySize - array.FirstArraySlice) {
+            return 0u;
+        }
+        firstMip = array.MostDetailedMip;
+    } else if (view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && reader.DepthOrArraySize == 1u &&
+               view.Texture2D.PlaneSlice == 0u && view.Texture2D.MipLevels == UINT_MAX) {
+        firstMip = view.Texture2D.MostDetailedMip;
+    } else {
+        return 0u;
+    }
+    const UINT readerMips = EffectiveResourceMipLevels(reader);
+    return firstMip < readerMips && readerMips < backingMips ? readerMips - firstMip : 0u;
+}
+
 inline UINT EffectiveResourceArrayOrDepth(const D3D12_RESOURCE_DESC& resDesc) noexcept
 {
     return resDesc.DepthOrArraySize ? static_cast<UINT>(resDesc.DepthOrArraySize) : 1u;
