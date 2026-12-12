@@ -416,16 +416,39 @@ int RunIndirectGpuProducerAndCpuUmaRecords()
         return kTestRcFail;
     }
 
-    // Place the second CPU-authored record on a different UMA page in a
-    // large UAV-capable backing. A refresh limited to the first record
-    // cannot make the second dispatch's seventh thread visible.
+    // The fixed 2x12-byte argument span straddles a UMA page. The two
+    // submit-time dispatches write disjoint X and Y arms; the record-time
+    // arguments would instead touch additional X and Z slots.
     constexpr UINT64 argBytes = 8ull * 1024ull * 1024ull;
     constexpr UINT64 argOffset = 65536ull - sizeof(D3D12_DISPATCH_ARGUMENTS);
-    constexpr D3D12_DISPATCH_ARGUMENTS cpuRecords[]{{2u, 1u, 1u}, {7u, 1u, 1u}};
+    constexpr D3D12_DISPATCH_ARGUMENTS recordArgs[]{{3u, 1u, 1u}, {1u, 1u, 2u}};
+    constexpr D3D12_DISPATCH_ARGUMENTS submitArgs[]{{2u, 1u, 1u}, {1u, 7u, 1u}};
+    static_assert(sizeof(recordArgs) == 24u && sizeof(submitArgs) == sizeof(recordArgs));
+    constexpr UINT firstSlot = 1u, secondSlot = 24u, oldXSlot = 2u, oldZSlot = 32u;
+    constexpr UINT sentinel = 0xC0DE0000u;
+    static constexpr char kSnapshotConsumerHlsl[] =
+        "RWByteAddressBuffer g_out : register(u0);\n"
+        "[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+        "  uint slot = id.x + 4u * id.y + 32u * id.z;\n"
+        "  if (slot != 0u) g_out.Store(slot * 4u, 0xC0DE0000u + slot * 0x1111u);\n"
+        "}\n";
+    std::vector<uint8_t> snapshotBc;
+    if (!CompileOracleCs50(kSnapshotConsumerHlsl, snapshotBc)) {
+        return ReturnTestBlocked("BUG-B snapshot consumer shader unavailable");
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC snapshotDesc{};
+    snapshotDesc.pRootSignature = fx.rootSig.Get();
+    snapshotDesc.CS = {snapshotBc.data(), snapshotBc.size()};
+    ComPtr<ID3D12PipelineState> snapshotPso;
+    if (FAILED(fx.device->CreateComputePipelineState(&snapshotDesc, IID_PPV_ARGS(&snapshotPso)))) {
+        return ReturnTestBlocked("BUG-B snapshot consumer pipeline unavailable");
+    }
+    fx.psoEntry->pipeline = snapshotPso;
     alignas(16) std::array<uint8_t, 256u> outputBacking{};
     ScopedVirtualMem cpuBacking;
     if (!cpuBacking.Allocate(argBytes)) return kTestRcBlocked;
-    std::memcpy(static_cast<uint8_t*>(cpuBacking.ptr) + argOffset, cpuRecords, sizeof(cpuRecords));
+    auto* const cpuArguments = static_cast<uint8_t*>(cpuBacking.ptr) + argOffset;
+    std::memcpy(cpuArguments, recordArgs, sizeof(recordArgs));
 
     auto cpuArgDesc = fx.uavBufDesc;
     cpuArgDesc.Width = argBytes;
@@ -456,8 +479,25 @@ int RunIndirectGpuProducerAndCpuUmaRecords()
     auto outputReg = translated->resourceRegistry->Register(outputVa, outputBacking.size(), translatedOut.Get());
     if (!cpuArgsReg.Valid() || !outputReg.Valid()) return kTestRcBlocked;
 
+    ID3D12GraphicsCommandList* const native = translated->desktop.Get();
+    ID3D12Resource* const copyOperands[]{outBuf.Get(), translatedOut.Get(), fx.rbBuf.Get()};
+    if (FAILED(cmdlist_core_detail::RetainTransferResourcesDedup(*translated, copyOperands))) {
+        return ReturnTestBlocked("BUG-B failed to retain snapshot copy operands");
+    }
+    // The preceding, retired native batch proved outBuf[0] is the sentinel.
+    D3D12_RESOURCE_BARRIER seed = toCopy;
+    seed.Transition = {translatedOut.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    native->ResourceBarrier(1u, &seed);
+    for (const UINT slot : {firstSlot, secondSlot, oldXSlot, oldZSlot}) {
+        native->CopyBufferRegion(translatedOut.Get(), slot * sizeof(UINT), outBuf.Get(), 0ull, sizeof(UINT));
+    }
+    std::swap(seed.Transition.StateBefore, seed.Transition.StateAfter);
+    native->ResourceBarrier(1u, &seed);
+
+    const UINT64 generation = translated->recordingGeneration;
     translated->computeRecording.BindComputeRootSignature(fx.rootSig.Get(), fx.rootEntry);
-    translated->computeRecording.BindComputePipeline(fx.psoEntry, fx.consPso.Get());
+    translated->computeRecording.BindComputePipeline(fx.psoEntry, snapshotPso.Get());
     translated->computeRecording.StageRootUav(0u, outputVa);
     if (!translated->TryRecordTranslatedExecuteIndirect(fx.dispSig.Get(), 2u, cpuArgs.Get(), argOffset, nullptr, 0ull) ||
         !translated->indirectClampScratch || FAILED(translated->recordingStatus)) {
@@ -465,40 +505,56 @@ int RunIndirectGpuProducerAndCpuUmaRecords()
         return kTestRcFail;
     }
 
-    ID3D12GraphicsCommandList* const native = translated->desktop.Get();
     toCopy.Transition.pResource = translatedOut.Get();
     native->ResourceBarrier(1u, &toCopy);
-    constexpr UINT64 outputBytes = 7u * sizeof(uint32_t);
+    constexpr UINT64 outputBytes = (oldZSlot + 1u) * sizeof(UINT);
+    constexpr UINT64 inputReadbackOffset = 144u;
+    static_assert(outputBytes <= inputReadbackOffset && inputReadbackOffset + sizeof(submitArgs) <= 256u);
     native->CopyBufferRegion(fx.rbBuf.Get(), 0ull, translatedOut.Get(), 0ull, outputBytes);
-    constexpr UINT64 inputReadbackOffset = 64u;
-    native->CopyBufferRegion(fx.rbBuf.Get(), inputReadbackOffset, cpuArgs.Get(), argOffset, sizeof(cpuRecords));
+    native->CopyBufferRegion(fx.rbBuf.Get(), inputReadbackOffset, cpuArgs.Get(), argOffset, sizeof(submitArgs));
+    cmdlist_core_detail::MarkListDirty(translated.get(), cmdlist_core_detail::kDirtyNativeSegmentWork);
     if (FAILED(ScarlettCommandList::Close(translated.get()))) return kTestRcBlocked;
-    UmaBufferPrologueUpload prologue{};
-    const UmaSubmittedListKey key{translated.get(), translated->bindingIdentity};
-    if (PrepareTestUmaPrologueForLists(fx.device.Get(), fx.qd.Type, std::span(&key, 1u), prologue) != S_OK ||
-        !prologue.list) {
-        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/false);
-        return kTestRcBlocked;
-    }
-    ID3D12CommandList* const translatedBatch[]{prologue.list.Get(), native};
-    fx.queue->ExecuteCommandLists(static_cast<UINT>(std::size(translatedBatch)), translatedBatch);
-    FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
-    if (!fx.SignalAndWait()) return kTestRcBlocked;
-    const D3D12_RANGE translatedReadRange{0u, inputReadbackOffset + sizeof(cpuRecords)};
-    if (FAILED(fx.rbBuf->Map(0u, &translatedReadRange, &mapped)) || !mapped) return kTestRcBlocked;
-    const auto* translatedWords = static_cast<const uint32_t*>(mapped);
-    const uint32_t firstRecordOutput = translatedWords[1];
-    const uint32_t secondRecordOutput = translatedWords[6];
-    std::array<D3D12_DISPATCH_ARGUMENTS, 2u> gpuRecords{};
-    std::memcpy(gpuRecords.data(), static_cast<const uint8_t*>(mapped) + inputReadbackOffset, sizeof(cpuRecords));
-    fx.rbBuf->Unmap(0u, &noWrite);
-    if (std::memcmp(gpuRecords.data(), cpuRecords, sizeof(cpuRecords)) != 0 ||
-        firstRecordOutput != 0xC0DE1111u || secondRecordOutput != 0xC0DE6666u) {
-        std::printf("FAIL: BUG-B CPU indirect UMA records readback first=%08x second=%08x groups=%u,%u\n",
-                    firstRecordOutput, secondRecordOutput, gpuRecords[0].ThreadGroupCountX, gpuRecords[1].ThreadGroupCountX);
+    if (generation == 0ull || generation != translated->recordingGeneration ||
+        !translated->resourceRegistry->IsNativeBindingCurrent(cpuArgs.Get(), cpuArgsReg.Token())) {
+        std::puts("FAIL: BUG-B snapshot no longer belongs to the recorded list and argument binding");
         return kTestRcFail;
     }
-    std::puts("PASS: GPU producer->ExecuteIndirect->consumer and CPU-authored indirect UMA records spanning adjacent pages");
+    std::memcpy(cpuArguments, submitArgs, sizeof(submitArgs));
+
+    std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, fx.qd.Type, fx.queue, {}},
+        &ScarlettCommandQueue::Release);
+    const UINT64 before = queue->submission.LastSignaledValueSnapshot();
+    void* const submitted[]{translated.get()};
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, submitted, 0ull, 0u);
+    if (auto* lane = queue_sync_detail::OrderedAsyncSubmitLane::Instance();
+        lane && FAILED(lane->FlushQueue(queue.get(), /*eraseAfter=*/false))) {
+        return ReturnTestBlocked("BUG-B snapshot ordered submission did not drain");
+    }
+    const UINT64 completion = queue->submission.LastSignaledValueSnapshot();
+    if (completion <= before || FAILED(queue->dependencyFailure.load(std::memory_order_acquire))) {
+        std::puts("FAIL: BUG-B snapshot batch was not submitted");
+        return kTestRcFail;
+    }
+    if (FAILED(queue->submission.WaitForCompletion(completion))) {
+        return ReturnTestBlocked("BUG-B snapshot batch did not retire");
+    }
+    const D3D12_RANGE translatedReadRange{0u, inputReadbackOffset + sizeof(submitArgs)};
+    if (FAILED(fx.rbBuf->Map(0u, &translatedReadRange, &mapped)) || !mapped) return kTestRcBlocked;
+    const auto* translatedWords = static_cast<const uint32_t*>(mapped);
+    const uint32_t first = translatedWords[firstSlot], second = translatedWords[secondSlot];
+    const uint32_t oldX = translatedWords[oldXSlot], oldZ = translatedWords[oldZSlot];
+    std::array<D3D12_DISPATCH_ARGUMENTS, 2u> gpuRecords{};
+    std::memcpy(gpuRecords.data(), static_cast<const uint8_t*>(mapped) + inputReadbackOffset, sizeof(submitArgs));
+    fx.rbBuf->Unmap(0u, &noWrite);
+    if (std::memcmp(gpuRecords.data(), submitArgs, sizeof(submitArgs)) != 0 ||
+        first != sentinel + firstSlot * 0x1111u || second != sentinel + secondSlot * 0x1111u ||
+        oldX != sentinel || oldZ != sentinel) {
+        std::printf("FAIL: BUG-B submit-time UMA snapshot outputs %08x/%08x old-X/Z %08x/%08x\n",
+                    first, second, oldX, oldZ);
+        return kTestRcFail;
+    }
+    std::puts("PASS: GPU producer and two disjoint ExecuteIndirect dispatches use post-Close CPU UMA bytes");
     return kTestRcPass;
 }
 
