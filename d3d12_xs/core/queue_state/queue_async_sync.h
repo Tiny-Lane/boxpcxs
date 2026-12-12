@@ -224,6 +224,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::unordered_map<ScarlettCommandQueue*, std::unique_ptr<HeldQueueState>> queues_;
+    // Queued and in-flight packets share one count across ownership transfers.
     std::atomic<uint64_t> totalHeldOps_{0ull};
     std::atomic<uint64_t> activeDrainingCount_{0ull};
     std::atomic<uint64_t> progressEpoch_{0ull};

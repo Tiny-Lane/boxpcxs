@@ -23,7 +23,7 @@ struct HeldQueueHubTestAccess {
         hub.queues_.emplace(queue, std::move(state));
         ScarlettCommandQueue::AddRef(queue);
         hub.queues_.at(queue)->holdsQueueRef = true;
-        hub.totalHeldOps_.fetch_add(1ull, std::memory_order_relaxed);
+        hub.totalHeldOps_.fetch_add(inFlight ? 2ull : 1ull, std::memory_order_relaxed);
         if (inFlight) hub.activeDrainingCount_.fetch_add(1ull, std::memory_order_relaxed);
     }
 
@@ -35,11 +35,12 @@ struct HeldQueueHubTestAccess {
         const auto it = hub.queues_.find(queue);
         return hub.queues_.size() == 1u && it != hub.queues_.end() && it->second &&
             it->second->draining && it->second->inFlight == &inFlight && it->second->ops.empty() &&
-            hub.totalHeldOps_.load(std::memory_order_relaxed) == 0ull;
+            hub.totalHeldOps_.load(std::memory_order_relaxed) == 1ull;
     }
 
     static void FinishDrain(HeldQueueHub& hub, ScarlettCommandQueue* queue) noexcept
     {
+        hub.totalHeldOps_.fetch_sub(1ull, std::memory_order_relaxed);
         hub.activeDrainingCount_.fetch_sub(1ull, std::memory_order_relaxed);
         hub.DiscardHeldOnDeviceRemoved(queue, /*eraseWhenIdle=*/true, /*finishOwnedDrain=*/true);
     }

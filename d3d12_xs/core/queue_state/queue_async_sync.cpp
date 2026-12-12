@@ -691,8 +691,7 @@ HeldQueueHub& HeldQueueHub::Instance() noexcept
 
 bool HeldQueueHub::HasAnyHeld() const noexcept
 {
-    return totalHeldOps_.load(std::memory_order_acquire) != 0ull ||
-           activeDrainingCount_.load(std::memory_order_acquire) != 0ull;
+    return totalHeldOps_.load(std::memory_order_acquire) != 0ull;
 }
 
 bool HeldQueueHub::HasRetainedWorkFor(ScarlettCommandQueue* queue) noexcept
@@ -869,6 +868,7 @@ bool HeldQueueHub::TryEnqueueExecBatch(
         for (auto& op : prepared) {
             op.RetainHeldResetReferences();
             state.ops.push_back(std::move(op));
+            totalHeldOps_.fetch_add(1ull, std::memory_order_release);
             if (sync_diag::ActiveRing()) {
                 const auto& packet = state.ops.back();
                 for (const auto* raw : packet.lists) {
@@ -881,7 +881,6 @@ bool HeldQueueHub::TryEnqueueExecBatch(
                     }
                 }
             }
-            totalHeldOps_.fetch_add(1ull, std::memory_order_release);
         }
         if (!state.draining) {
             state.draining = true;
@@ -1348,7 +1347,6 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                         op = std::move(front);
                         q.ops.pop_front();
                         activeDrainingCount_.fetch_add(1ull, std::memory_order_acq_rel);
-                        totalHeldOps_.fetch_sub(1ull, std::memory_order_acq_rel);
                         if (q.ops.empty()) {
                             q.drainDeadline = 0;
                             wakeState.ClearBlocker(queue, releasedBlockerFence);
@@ -1433,6 +1431,7 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
         bool wakeForRetry = false;
         {
             std::lock_guard lock(mutex_);
+            bool requeuedRetry = false;
             const auto it = queues_.find(queue);
             if (it != queues_.end() && it->second) {
                 it->second->inFlight = nullptr;
@@ -1441,7 +1440,7 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                     // native submission. Preserve FIFO and retry later.
                     try {
                         it->second->ops.push_front(std::move(op));
-                        totalHeldOps_.fetch_add(1ull, std::memory_order_release);
+                        requeuedRetry = true;
                         it->second->draining = false;
                         const bool changed = wakeState.SetBlocker(
                             queue, retryFence.Get(), retryValue, retryHasStatus,
@@ -1453,6 +1452,9 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                         RecordQueueDependencyFailure(queue, E_OUTOFMEMORY);
                     }
                 }
+            }
+            if (!requeuedRetry) {
+                totalHeldOps_.fetch_sub(1ull, std::memory_order_acq_rel);
             }
             activeDrainingCount_.fetch_sub(1ull, std::memory_order_acq_rel);
             cv_.notify_all();
