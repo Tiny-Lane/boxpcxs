@@ -5749,7 +5749,7 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
         srv.Texture2D = {0u, 1u, plane, 0.0f};
         return srv;
     };
-    const auto dispatch = [&](ID3D12GraphicsCommandList* list, ID3D12DescriptorHeap* heap,
+    const auto dispatchNative = [&](ID3D12GraphicsCommandList* list, ID3D12DescriptorHeap* heap,
                               D3D12_GPU_DESCRIPTOR_HANDLE table, UINT canary) {
         list->SetPipelineState(pso.Get());
         list->SetComputeRootSignature(root.Get());
@@ -5759,10 +5759,10 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
         list->SetComputeRoot32BitConstant(2u, canary, 0u);
         list->Dispatch(1u, 1u, 1u);
     };
-    const auto recordReadback = [&](ID3D12GraphicsCommandList* list) {
-        auto b = TransitionBarrier(output.Get(), uavState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    const auto recordReadback = [&](ID3D12GraphicsCommandList* list, ID3D12Resource* source) {
+        auto b = TransitionBarrier(source, uavState, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->ResourceBarrier(1u, &b);
-        list->CopyBufferRegion(readback.Get(), 0u, output.Get(), 0u, kReadbackBytes);
+        list->CopyBufferRegion(readback.Get(), 0u, source, 0u, kReadbackBytes);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         list->ResourceBarrier(1u, &b);
     };
@@ -5798,8 +5798,8 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
     if (!noErrors()) return CaseResult::Fail("Debug Layer rejected the native reference");
     const auto toSrv = TransitionBarrier(texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, srvState);
     native.List()->ResourceBarrier(1u, &toSrv);
-    dispatch(native.List(), reference.Get(), reference->GetGPUDescriptorHandleForHeapStart(), kNativeCanary);
-    recordReadback(native.List());
+    dispatchNative(native.List(), reference.Get(), reference->GetGPUDescriptorHandleForHeapStart(), kNativeCanary);
+    recordReadback(native.List(), output.Get());
     if (FAILED(native.SubmitAndWait()) || !noErrors() || !checkPixels("native-control", kNativeCanary)) {
         return CaseResult::Fail("native NV12 reference did not produce both plane canaries");
     }
@@ -5837,20 +5837,59 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
         }
     }
 
-    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    // Register the same shader and root with the Scarlett device. Its list
+    // consumes title objects and Xbox slots, not the desktop command-list ABI.
+    const auto* devVt = *reinterpret_cast<const FARPROC* const*>(shim.Get());
+    using CreateComputeX = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*,
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC*, UINT, const void*, REFIID, void**);
+    const auto createComputeX = std::bit_cast<CreateComputeX>(devVt[0x1F0 / sizeof(FARPROC)]);
+    ComPtr<ID3D12RootSignature> shimRoot;
+    ComPtr<ID3D12PipelineState> shimPso;
+    ComPtr<ID3D12Resource> shimOutput, nativeShimOutput;
+    if (FAILED(shim->CreateRootSignature(0u, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
+                   IID_PPV_ARGS(&shimRoot))) ||
+        FAILED(CreateCommittedBuffer(shim.Get(), D3D12_HEAP_TYPE_DEFAULT, uavState,
+                   kReadbackBytes, shimOutput, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) ||
+        !pc_compat::UnwrapScarlettNativeResource(shimOutput.Get(), nativeShimOutput)) {
+        return CaseResult::Fail("cannot create the registered shim root or output");
+    }
+    psoDesc.pRootSignature = shimRoot.Get();
+    const UINT64 shimOutputVa = shimOutput->GetGPUVirtualAddress();
+    if (!shimOutputVa || FAILED(createComputeX(shim.Get(), &psoDesc, 0u, nullptr, IID_PPV_ARGS(&shimPso)))) {
+        return CaseResult::Fail("cannot register the shim PSO or address the output");
+    }
+
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{D3D12_COMMAND_LIST_TYPE_COMPUTE};
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
     if (FAILED(shim->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
-        FAILED(shim->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
-        FAILED(shim->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
-            IID_PPV_ARGS(&list))) ||
+        FAILED(shim->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(&allocator))) ||
+        FAILED(shim->CreateCommandList(0u, queueDesc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
         FAILED(desktop->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
         return CaseResult::Fail("cannot create the shim dispatch queue and list");
     }
-    dispatch(list.Get(), authored.Get(), {gpu}, kShimCanary);
-    if (FAILED(list->Close()) || !noErrors()) return CaseResult::Fail("shim dispatch recording was rejected");
+    const auto* listVt = *reinterpret_cast<const FARPROC* const*>(list.Get());
+    using SetObject = void (STDMETHODCALLTYPE*)(void*, const void*);
+    using SetHeaps = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*);
+    using SetRootAddress = void (STDMETHODCALLTYPE*)(void*, UINT, UINT64);
+    using SetRootConstant = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT);
+    void* heaps[]{authored.Get()};
+    std::bit_cast<SetObject>(listVt[0xC8 / sizeof(FARPROC)])(list.Get(), shimPso.Get());
+    std::bit_cast<SetObject>(listVt[0x108 / sizeof(FARPROC)])(list.Get(), shimRoot.Get());
+    std::bit_cast<SetHeaps>(listVt[0x100 / sizeof(FARPROC)])(list.Get(), 1u, heaps);
+    std::bit_cast<SetRootAddress>(listVt[0x118 / sizeof(FARPROC)])(list.Get(), 0u, gpu);
+    std::bit_cast<SetRootAddress>(listVt[0x168 / sizeof(FARPROC)])(list.Get(), 1u, shimOutputVa);
+    std::bit_cast<SetRootConstant>(listVt[0x128 / sizeof(FARPROC)])(list.Get(), 2u, kShimCanary, 0u);
+    list->Dispatch(1u, 1u, 1u); // Dispatch and Close have the same PC and Xbox slots.
+    const HRESULT closeHr = list->Close();
+    const bool recordingClean = noErrors();
+    if (FAILED(closeHr) || !recordingClean) {
+        std::printf("NV12 shim Close hr=0x%08lX, debugClean=%u\n",
+            static_cast<unsigned long>(closeHr), recordingClean ? 1u : 0u);
+        return CaseResult::Fail("shim dispatch recording was rejected");
+    }
     ID3D12CommandList* batch[]{list.Get()};
     queue->ExecuteCommandLists(1u, batch);
     const auto* queueVt = *reinterpret_cast<const FARPROC* const*>(queue.Get());
@@ -5859,7 +5898,7 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
     if (FAILED(signal(queue.Get(), fence.Get(), 1u)) ||
         FAILED(WaitForNativeFence(fence.Get(), 1u, 10000u, nullptr, desktop.Get())) || !noErrors() ||
         FAILED(native.BeginRecording())) return CaseResult::Fail("shim NV12 execution did not complete cleanly");
-    recordReadback(native.List());
+    recordReadback(native.List(), nativeShimOutput.Get());
     if (FAILED(native.SubmitAndWait()) || !noErrors() || !checkPixels("shim-typed", kShimCanary)) {
         return CaseResult::Fail("shim-created NV12 SRVs did not return the Y/U/V canaries");
     }
