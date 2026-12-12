@@ -1147,16 +1147,24 @@ void CopyTextureRegionCommon(
                                 dstNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
                                 const auto srcInfo = pc_compat::native_transfer::detail::ClassifyCopyFormat(srcFmt);
                                 const auto dstInfo = pc_compat::native_transfer::detail::ClassifyCopyFormat(dstFmt);
+                                const bool linear = srcInfo.blockDim == 1u && dstInfo.blockDim == 1u;
+                                const bool sameBc = srcInfo.blockDim == 4u && srcFmt == dstFmt &&
+                                    srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                                    dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                                    srcNativeLoc.SubresourceIndex < UINT(srcDesc.MipLevels) * srcDesc.DepthOrArraySize &&
+                                    dstNativeLoc.SubresourceIndex < UINT(dstDesc.MipLevels) * dstDesc.DepthOrArraySize;
                                 if (srcInfo.elementBytes && srcInfo.elementBytes == dstInfo.elementBytes &&
-                                    srcInfo.blockDim == 1u && dstInfo.blockDim == 1u &&
-                                    !srcInfo.isDepth && !dstInfo.isDepth && srcDesc.SampleDesc.Count == 1u &&
+                                    (linear || sameBc) && !srcInfo.isDepth && !dstInfo.isDepth &&
+                                    srcDesc.SampleDesc.Count == 1u &&
                                     ((srcDesc.Flags | dstDesc.Flags) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) {
                                     UINT w = 1u, h = 1u, d = 1u;
                                     UINT dstW = 1u, dstH = 1u, dstD = 1u;
                                     ComputeSubresourceMipExtent(srcDesc, srcNativeLoc.SubresourceIndex, w, h, d);
                                     ComputeSubresourceMipExtent(dstDesc, dstNativeLoc.SubresourceIndex, dstW, dstH, dstD);
                                     // Null copies the selected source mip, not the rest of the destination.
-                                    if (dstX <= dstW && dstY <= dstH && dstZ <= dstD &&
+                                    // Only synthesize a BC box for whole 4x4 blocks, not mip tails.
+                                    if ((!sameBc || ((w | h | dstX | dstY) & 3u) == 0u) &&
+                                        dstX <= dstW && dstY <= dstH && dstZ <= dstD &&
                                         w <= dstW - dstX && h <= dstH - dstY && d <= dstD - dstZ) {
                                         if (w == dstW && h == dstH && d == dstD) return nullptr;
                                         outBox = {dstX, dstY, dstZ, dstX + w, dstY + h, dstZ + d};
