@@ -1718,23 +1718,25 @@ struct AsyncPsoCompiler::Impl {
         bool fromDedup) noexcept
     {
         std::vector<PhasedCompletionFn> pendingCompletions;
-        bool releasedShaderKeys = false;
+        bool wakeWorkers = false;
         {
             const std::lock_guard lock(mutex);
             const auto it = jobs.find(job->key);
             if (it != jobs.end() && it->second == job) {
+                // A cache hit or failure retires a potential cold producer.
+                wakeWorkers = stopping && job->inPhase1;
                 jobs.erase(it);
             }
             for (const auto& shaderKey : job->shaderKeys) {
                 const auto kit = executingShaderKeys.find(shaderKey);
                 if (kit != executingShaderKeys.end() && --kit->second == 0u) {
                     executingShaderKeys.erase(kit);
-                    releasedShaderKeys = true;
+                    wakeWorkers = true;
                 }
             }
             pendingCompletions.swap(job->completions);
         }
-        if (releasedShaderKeys) {
+        if (wakeWorkers) {
             workChanged.notify_all();
         }
         for (const auto& completion : pendingCompletions) {
@@ -1805,12 +1807,17 @@ struct AsyncPsoCompiler::Impl {
                         break;
                     }
                     if (stopping) {
-                        // Drain remaining foreground work before exiting.
+                        // Drain remaining foreground work before exiting. An active
+                        // Phase 1 job can still miss into cold, even if originally
+                        // background: an existing caller may promote it during shutdown.
                         const bool pendingForRole =
                             (role == WorkerRole::CacheLoad && (HasHighCacheWorkLocked() || !cacheNormalWaitQueue.empty() || !cacheNormalQueue.empty())) ||
                             (role == WorkerRole::ScreenCritical && (HasHighCacheWorkLocked() || HasHighColdWorkLocked())) ||
                             (role == WorkerRole::ColdCompile && (HasHighColdWorkLocked() || HasNormalColdWorkLocked() ||
-                                (alloc.cacheLoadWorkers == 0u && (HasHighCacheWorkLocked() || !cacheNormalWaitQueue.empty() || !cacheNormalQueue.empty()))));
+                                (alloc.cacheLoadWorkers == 0u && (HasHighCacheWorkLocked() || !cacheNormalWaitQueue.empty() || !cacheNormalQueue.empty())) ||
+                                (!isHoldOnlyWorker && std::any_of(jobs.begin(), jobs.end(), [](const auto& entry) noexcept {
+                                    return entry.second && entry.second->inPhase1;
+                                }))));
                         if (!pendingForRole) {
                             if (isHoldOnlyWorker && spawnedHoldColdWorkers > 0u) {
                                 --spawnedHoldColdWorkers;
@@ -1873,13 +1880,16 @@ struct AsyncPsoCompiler::Impl {
                     bool transitionCancelled = false;
                     bool transitionSpawnFailed = false;
                     bool coalescedToExisting = false;
-                    bool notifyPromotedExisting = false;
+                    bool wakeWorkers = false;
                     std::shared_ptr<Job> promotedRunningExisting;
                     {
                         const std::lock_guard lock(mutex);
                         job->phase1 = nullptr;
                         job->compile = std::move(coldCompile);
                         job->inPhase1 = false;
+                        // A stopping cold worker may now leave even if this
+                        // transition cancels or coalesces without a new cold job.
+                        wakeWorkers = stopping;
                         if (stopping && job->priority == PsoCompilePriority::BackgroundPrewarm) {
                             transitionCancelled = true;
                         } else {
@@ -1913,8 +1923,8 @@ struct AsyncPsoCompiler::Impl {
                                         if (static_cast<uint8_t>(desired) > static_cast<uint8_t>(existing->queueId) ||
                                             (promoteUrgent &&
                                              static_cast<uint8_t>(desired) >= static_cast<uint8_t>(existing->queueId))) {
-                                            notifyPromotedExisting =
-                                                MoveQueuedJobLocked(*existing, desired, promoteUrgent);
+                                            wakeWorkers =
+                                                MoveQueuedJobLocked(*existing, desired, promoteUrgent) || wakeWorkers;
                                             try {
                                                 EnsureWorkersForQueuedTargetLocked(desired);
                                             } catch (...) {
@@ -1961,19 +1971,15 @@ struct AsyncPsoCompiler::Impl {
                             }
                         }
                     }
+                    if (wakeWorkers || (!transitionCancelled && !transitionSpawnFailed && !coalescedToExisting)) {
+                        workChanged.notify_all();
+                    }
                     if (transitionCancelled) {
                         FinishJob(job, HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS), nullptr, false, false);
                     } else if (transitionSpawnFailed) {
                         FinishJob(job, E_OUTOFMEMORY, nullptr, false, false);
-                    } else if (!coalescedToExisting) {
-                        workChanged.notify_all();
-                    } else {
-                        if (notifyPromotedExisting) {
-                            workChanged.notify_all();
-                        }
-                        if (promotedRunningExisting) {
-                            BoostJobWorkerIfRunning(*promotedRunningExisting, true);
-                        }
+                    } else if (promotedRunningExisting) {
+                        BoostJobWorkerIfRunning(*promotedRunningExisting, true);
                     }
                 } else if (phase1Hr == S_FALSE && !coldCompile && job->inspectOnly) {
                     FinishJob(job, S_FALSE, nullptr, false, false);

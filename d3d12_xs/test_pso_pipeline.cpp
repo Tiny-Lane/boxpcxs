@@ -2599,6 +2599,169 @@ bool CheckCoalescedPublishWaitsForPriorCallback()
         delivered == std::array<unsigned, 2>{1u, 1u};
 }
 
+pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(bool cacheHit = false)
+{
+    using pc_compat::test_runner::CaseResult;
+    pc_compat::scarlett_pipeline::GraphicsPipelineRegistry registry;
+    ComPtr<ID3D12PipelineState> pending;
+    if (FAILED(pc_compat::scarlett_pipeline::GraphicsPipelineView::CreatePending(
+            registry, nullptr, nullptr, IID_PPV_ARGS(pending.GetAddressOf())))) {
+        return CaseResult::Fail("could not create the CPU pipeline fixture");
+    }
+
+    struct ThreadHandle {
+        HANDLE value = nullptr;
+        ~ThreadHandle() { if (value) CloseHandle(value); }
+    } coldThread;
+    std::mutex lock;
+    std::condition_variable changed;
+    enum Caller : size_t { Seed, Foreground, Background };
+    struct Reply {
+        unsigned calls = 0u;
+        HRESULT hr = E_UNEXPECTED;
+        ID3D12PipelineState* pipeline = nullptr;
+    };
+    std::array<Reply, 3> replies{};
+    DWORD coldTid = 0u;
+    DWORD prepareTid = 0u;
+    bool prepareReleased = false;
+    bool prepareExpired = false;
+    unsigned foregroundLoads = 0u;
+    unsigned foregroundCompiles = 0u;
+    unsigned backgroundLoads = 0u;
+    HRESULT shutdownHr = E_UNEXPECTED;
+    const auto await = [&](const auto& predicate) {
+        std::unique_lock guard(lock);
+        return changed.wait_for(guard, std::chrono::seconds(4), predicate);
+    };
+    const auto releasePrepare = [&] {
+        const std::lock_guard guard(lock);
+        prepareReleased = true;
+        changed.notify_all();
+    };
+    const auto publish = [&](Caller caller) {
+        return [&, caller](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+            const std::lock_guard guard(lock);
+            auto& reply = replies[caller];
+            ++reply.calls;
+            reply.hr = hr;
+            reply.pipeline = built.Get();
+            changed.notify_all();
+        };
+    };
+
+    // Two regular cold slots, one cache worker. The only seed creates just
+    // one cold worker; the foreground Prepare gate occupies the cache worker.
+    AsyncPsoCompiler compiler(nullptr, 2u);
+    std::jthread shutdown;
+    struct ReleaseGate {
+        decltype(releasePrepare)& release;
+        ~ReleaseGate() { release(); }
+    } cleanup{releasePrepare};
+
+    PsoBuildPhaseCallbacks seed{};
+    seed.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+        const std::lock_guard guard(lock);
+        coldTid = GetCurrentThreadId();
+        if (!coldThread.value) coldThread.value = OpenThread(SYNCHRONIZE, FALSE, coldTid);
+        out = pending;
+        return S_OK;
+    };
+    seed.publish = publish(Seed);
+    PsoBuildExecutionOptions backgroundOptions{};
+    backgroundOptions.priority = PsoCompilePriority::BackgroundPrewarm;
+    if (compiler.SubmitPhased(L"C_test_shutdown_seed", std::move(seed), backgroundOptions) != S_FALSE ||
+        !await([&] { return replies[Seed].calls != 0u; })) {
+        return CaseResult::Blocked("cold seed did not complete before the observation deadline");
+    }
+    {
+        const std::lock_guard guard(lock);
+        if (!coldThread.value) return CaseResult::Blocked("could not observe the owned cold worker");
+        if (replies[Seed].calls != 1u || replies[Seed].hr != S_OK || replies[Seed].pipeline != pending.Get()) {
+            return CaseResult::Fail("cold seed did not publish the expected pipeline");
+        }
+    }
+
+    PsoBuildPhaseCallbacks foreground{};
+    foreground.prepare = [&](TranslatedPipelineLibrary*) {
+        std::unique_lock guard(lock);
+        prepareTid = GetCurrentThreadId();
+        changed.notify_all();
+        prepareExpired = !changed.wait_for(guard, std::chrono::seconds(12), [&] { return prepareReleased; });
+        return S_OK;
+    };
+    foreground.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out, bool&) {
+        const std::lock_guard guard(lock);
+        ++foregroundLoads;
+        if (!cacheHit) return S_FALSE;
+        out = pending;
+        return S_OK;
+    };
+    foreground.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+        const std::lock_guard guard(lock);
+        ++foregroundCompiles;
+        out = pending;
+        return S_OK;
+    };
+    foreground.publish = publish(Foreground);
+    if (compiler.SubmitPhased(L"C_test_shutdown_foreground", std::move(foreground)) != S_FALSE ||
+        !await([&] { return prepareTid != 0u; })) {
+        return CaseResult::Blocked("foreground Prepare did not enter its gate");
+    }
+    if (prepareTid == coldTid) return CaseResult::Fail("foreground did not run on a separate cache worker");
+
+    PsoBuildPhaseCallbacks background{};
+    background.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out, bool&) {
+        const std::lock_guard guard(lock);
+        ++backgroundLoads;
+        out = pending;
+        return S_OK;
+    };
+    background.publish = publish(Background);
+    if (compiler.SubmitPhased(L"C_test_shutdown_background", std::move(background), backgroundOptions) != S_FALSE) {
+        return CaseResult::Fail("background cancellation marker was not queued");
+    }
+    shutdown = std::jthread([&] { shutdownHr = compiler.Shutdown(); });
+    if (!await([&] { return replies[Background].calls != 0u; })) {
+        return CaseResult::Blocked("did not observe shutdown cancelling queued background work");
+    }
+    {
+        const std::lock_guard guard(lock);
+        if (replies[Background].hr != HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS) ||
+            backgroundLoads || foregroundLoads || prepareExpired) {
+            return CaseResult::Fail("background cancellation did not precede the held foreground cache work");
+        }
+    }
+    const DWORD coldState = WaitForSingleObject(coldThread.value, 1500u);
+    releasePrepare();
+    shutdown.join();
+    const auto pool = compiler.WorkerPoolTelemetry();
+
+    if (prepareExpired || (coldState != WAIT_OBJECT_0 && coldState != WAIT_TIMEOUT)) {
+        return CaseResult::Blocked("could not observe the handoff while the Prepare gate was held");
+    }
+    if (FAILED(shutdownHr) || replies[Background].calls != 1u || replies[Background].pipeline || backgroundLoads) {
+        return CaseResult::Fail("shutdown did not preserve the background cancellation contract");
+    }
+    if (cacheHit && coldState == WAIT_OBJECT_0) {
+        return CaseResult::Fail("cold worker exited before the held foreground cache outcome");
+    }
+    if (!cacheHit && coldState == WAIT_OBJECT_0 && foregroundLoads == 1u && !foregroundCompiles &&
+        !replies[Foreground].calls && pool.coldQueueDepth == 1u) {
+        return CaseResult::Fail("cold worker exited while foreground Prepare was held; its cache miss remained queued");
+    }
+    if (!cacheHit && coldState == WAIT_TIMEOUT && !replies[Foreground].calls && !foregroundCompiles) {
+        return CaseResult::Blocked("foreground was not delivered, but early cold-worker exit was not observed");
+    }
+    if (foregroundLoads != (cacheHit ? 1u : 2u) || foregroundCompiles != (cacheHit ? 0u : 1u) ||
+        replies[Foreground].calls != 1u || replies[Foreground].hr != S_OK ||
+        replies[Foreground].pipeline != pending.Get() || pool.coldQueueDepth) {
+        return CaseResult::Fail("accepted foreground PSO did not complete exactly once at shutdown");
+    }
+    return CaseResult::Pass(cacheHit ? "foreground cache hit released shutdown waiters" :
+                                     "accepted foreground cache miss completed during shutdown");
+}
+
 bool CheckUrgentDemandCoalescingAndTelemetryParity(
     ID3D12Device* device,
     const std::vector<uint8_t>& csBytecode)
@@ -5643,6 +5806,12 @@ int main(int argc, char** argv)
          [&](const tr::CaseContext&) {
              return wrap(CheckCoalescedPublishWaitsForPriorCallback(), "coalesced publish order incorrect");
          }},
+        {"shutdown_drains_pending_foreground_phase1", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Shutdown drains an accepted foreground cache miss before cold workers exit",
+         [](const tr::CaseContext&) { return CheckShutdownDrainsPendingForegroundPhase1(); }},
+        {"shutdown_releases_cold_workers_after_cache_hit", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "A foreground cache hit releases idle cold workers during shutdown",
+         [](const tr::CaseContext&) { return CheckShutdownDrainsPendingForegroundPhase1(true); }},
         {"urgent_demand_coalescing_and_telemetry_parity", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Urgent PSO demand coalescing and telemetry parity",
          [&](const tr::CaseContext&) {
