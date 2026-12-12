@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -932,7 +933,35 @@ fn link_mesh_pairs_parallel(
     })
 }
 
-fn main() {
+fn prepare_filtered_output(out_dir: &Path, pack_name: &str) -> std::io::Result<()> {
+    let pack_name = Path::new(pack_name);
+    if pack_name.file_name() != Some(pack_name.as_os_str()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput, "--pack-name must be a filename for filtered translation",
+        ));
+    }
+    if let Some(parent) = out_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    // Claim the diagnostic directory before writing any report or pack, so even
+    // two filtered invocations using different names cannot mix their reports.
+    fs::create_dir(out_dir)
+}
+
+fn publish_translation(
+    pack_path: &Path, pack_layout: std::io::Result<pack::PackLayout>, records: &[TranslatedRecord],
+    filtered: bool, incomplete: bool,
+) -> ExitCode {
+    let mode = if filtered || incomplete { pack::PublishMode::FreshOnly } else { pack::PublishMode::Replace };
+    if let Err(err) = pack_layout.and_then(|layout| layout.publish(pack_path, records, mode)) {
+        eprintln!("ERROR: publish {}: {err}", pack_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!("Published {}{}", pack_path.display(), if incomplete { " (partial candidate)" } else { "" });
+    if incomplete { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+fn main() -> ExitCode {
     assert_eq!(
         hex_str(&sha256(b"abc")),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -1068,6 +1097,12 @@ fn main() {
     } else {
         None
     };
+
+    let filtered = filter_hashes.is_some();
+    if filtered && let Err(err) = prepare_filtered_output(&out_dir, &pack_name) {
+        eprintln!("ERROR: --filter-hashes requires a new --out directory ({}): {err}", out_dir.display());
+        return ExitCode::FAILURE;
+    }
 
     let t0 = Instant::now();
     let mut seen = HashSet::<[u8; 32]>::new();
@@ -1417,7 +1452,9 @@ fn main() {
         }
     }
 
-    fs::create_dir_all(&out_dir).expect("create out dir");
+    if !filtered {
+        fs::create_dir_all(&out_dir).expect("create out dir");
+    }
     let pack_path = out_dir.join(&pack_name);
     let pack_parent = pack_path.parent().expect("pack output directory");
     if pack_parent.canonicalize().is_ok_and(|dir| out_dir.canonicalize().is_ok_and(|out| out == dir))
@@ -1637,12 +1674,7 @@ fn main() {
         }
         std::process::exit(1);
     };
-    let mode = if incomplete { pack::PublishMode::FreshOnly } else { pack::PublishMode::Replace };
-    if let Err(err) = pack_layout.and_then(|layout| layout.publish(&pack_path, &records, mode)) {
-        eprintln!("ERROR: publish {}: {err}", pack_path.display());
-        std::process::exit(1);
-    }
-    println!("Published {}{}", pack_path.display(), if incomplete { " (partial candidate)" } else { "" });
+    publish_translation(&pack_path, pack_layout, &records, filtered, incomplete)
 }
 
 #[cfg(test)]

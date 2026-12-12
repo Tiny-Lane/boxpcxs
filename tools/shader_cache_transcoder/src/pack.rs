@@ -264,6 +264,7 @@ mod tests {
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = fs::remove_file(self.destination());
+            let _ = fs::remove_file(self.0.join("summary.txt"));
             let _ = fs::remove_dir(&self.0);
         }
     }
@@ -342,6 +343,61 @@ mod tests {
             fs::read(&destination).unwrap(),
             b"concurrent complete generation"
         );
+        dir.assert_no_staging_files();
+    }
+
+    #[test]
+    fn filtered_translation_requires_its_own_output_and_cannot_replace_a_pack() {
+        use std::process::ExitCode;
+
+        let full = TestDir::new();
+        let (layout, records) = sample();
+        layout.publish(&full.destination(), &records, PublishMode::Replace).unwrap();
+        let full_bytes = fs::read(full.destination()).unwrap();
+        let summary = full.0.join("summary.txt");
+        fs::write(&summary, b"full report").unwrap();
+
+        assert!(crate::prepare_filtered_output(&full.0, "test.pcshp").is_err());
+        let subset = &records[..1];
+        let subset_layout = || PackLayout::new(subset, 0x2020, 499_999, 500_000);
+        assert_eq!(crate::publish_translation(
+            &full.destination(), subset_layout(), subset, true, false,
+        ), ExitCode::FAILURE);
+        assert_eq!(fs::read(full.destination()).unwrap(), full_bytes);
+        assert_eq!(fs::read(summary).unwrap(), b"full report");
+
+        let diagnostic = TestDir::new();
+        fs::remove_dir(&diagnostic.0).unwrap();
+        assert!(crate::prepare_filtered_output(&diagnostic.0, "../test.pcshp").is_err());
+        assert!(!diagnostic.0.exists());
+        crate::prepare_filtered_output(&diagnostic.0, "test.pcshp").unwrap();
+        assert_eq!(crate::publish_translation(
+            &diagnostic.destination(), subset_layout(), subset, true, false,
+        ), ExitCode::SUCCESS);
+        let candidate = fs::read(diagnostic.destination()).unwrap();
+        assert_eq!(&candidate[12..16], &1u32.to_le_bytes());
+        diagnostic.assert_no_staging_files();
+    }
+
+    #[test]
+    fn successfully_published_partial_translation_still_reports_failure() {
+        use std::process::ExitCode;
+
+        let dir = TestDir::new();
+        let (layout, records) = sample();
+        let subset = &records[..1];
+        let subset_layout = PackLayout::new(subset, 0x2020, 499_999, 500_000);
+        assert_eq!(crate::publish_translation(
+            &dir.destination(), subset_layout, subset, false, true,
+        ), ExitCode::FAILURE);
+        let candidate = fs::read(dir.destination()).unwrap();
+        assert_eq!(&candidate[12..16], &1u32.to_le_bytes());
+
+        assert_eq!(crate::publish_translation(
+            &dir.destination(), Ok(layout), &records, false, false,
+        ), ExitCode::SUCCESS);
+        let complete = fs::read(dir.destination()).unwrap();
+        assert_eq!(&complete[12..16], &2u32.to_le_bytes());
         dir.assert_no_staging_files();
     }
 

@@ -99,6 +99,10 @@ Optional offline generation flags:
   `blake3:` token followed by 16 hexadecimal digits also matches the
   container's BLAKE3 prefix, as used by the facial LDS diagnostics.
   Explicit `--mesh-pairs` also retains both referenced shader containers.
+  Use an explicit, new `-OutDir` (`--out`) for the diagnostic pack and reports,
+  not the manifest's normal output directory. A successful filtered translation
+  returns success when all requested coverage is present; a retained partial
+  candidate still returns failure.
 
 ## Output Format (`PCSHPK01` + `PCSH` v2 / v3)
 

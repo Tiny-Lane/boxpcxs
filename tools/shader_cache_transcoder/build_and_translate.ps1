@@ -37,6 +37,9 @@ $exe = Join-Path $targetDir 'release\pc_compat_shader_transcoder.exe'
 
 if ($BuildOnly -and $SkipBuild) { throw '-BuildOnly and -SkipBuild cannot be combined.' }
 if (-not $BuildOnly) {
+    if ($FilterHashes -and -not $OutDir) {
+        throw '-FilterHashes requires an explicit new -OutDir for the diagnostic pack and reports.'
+    }
     if ($Manifest) {
         $manifestPath = (Resolve-Path -LiteralPath $Manifest).ProviderPath
         $manifestDir = Split-Path -Parent $manifestPath
@@ -60,16 +63,24 @@ if (-not $BuildOnly) {
             })
         }
 
+        $manifestOutDir = $null
         if ($mapped['default_shader_pack']) {
             $manifestPack = [IO.Path]::GetFullPath([string]$mapped['default_shader_pack'], $manifestDir)
-            if (-not $OutDir) { $OutDir = Split-Path -Parent $manifestPack }
+            $manifestOutDir = Split-Path -Parent $manifestPack
             if (-not $PackName) { $PackName = Split-Path -Leaf $manifestPack }
         } else {
-            if (-not $OutDir -and $shaders['pack_dir']) {
-                $OutDir = [IO.Path]::GetFullPath([string]$shaders['pack_dir'], $manifestDir)
+            if (($FilterHashes -or -not $OutDir) -and $shaders['pack_dir']) {
+                $manifestOutDir = [IO.Path]::GetFullPath([string]$shaders['pack_dir'], $manifestDir)
             }
             if (-not $PackName -and $shaders['pack_name']) { $PackName = [string]$shaders['pack_name'] }
         }
+        if ($FilterHashes -and $manifestOutDir) {
+            $diagnosticDir = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($OutDir, $invocationRoot))
+            if ([StringComparer]::OrdinalIgnoreCase.Equals($diagnosticDir, [IO.Path]::TrimEndingDirectorySeparator($manifestOutDir))) {
+                throw '-FilterHashes must not use the manifest pack directory. Choose a new -OutDir.'
+            }
+        }
+        if (-not $OutDir) { $OutDir = $manifestOutDir }
         if (-not $PSBoundParameters.ContainsKey('MaxWave') -and $shaders['max_wave']) {
             $MaxWave = [int]$shaders['max_wave']
         }
