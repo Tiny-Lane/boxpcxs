@@ -2952,16 +2952,15 @@ public:
         ID3D12DescriptorHeap* visibleHeap,
         std::vector<ComPtr<IUnknown>>& retained) const;
 
-    // Bounded synchronous materialization of pending-raw and deferred UMA texture
-    // slots on visibleHeap (or all shader-visible CBV_SRV_UAV heaps if nullptr)
-    // before a bake draw. maxCreates == 0u defaults to a bounded per-call cap
-    // (16 creates, hard-capped at 64 creates and 2.0 ms wall time).
+    // Before a bake draw, drain pending-raw and eligible deferred UMA texture slots
+    // on visibleHeap (all shader-visible CBV_SRV_UAV heaps if nullptr). The deferred
+    // creation budget is 2048 when maxCreates == 0, otherwise min(maxCreates, 2048).
+    // QPC time is checked during the drain (250 ms default, 150 ms with an explicit limit).
     UINT FlushDeferredTexturesForBake(ID3D12DescriptorHeap* visibleHeap,
                                       UINT maxCreates = 0u) const noexcept;
 
-    // Bounded targeted range variant for a bound GPU table [gpuHandle, gpuHandle + count)
-    // (clamped to <= 64 slots, <= 16 creates, <= 2.0 ms), materializing pending-raw,
-    // deferred, and evicted texture slots synchronously.
+    // Targeted GPU table variant for pending-raw, deferred, and evicted slots.
+    // Visits at most 64 slots with up to 16 create attempts and a sampled 2 ms QPC budget.
     UINT FlushDeferredTextureRangeForBake(UINT64 gpuHandle, UINT count) const noexcept;
 
     bool ResolvePendingRawTokenForExternal(const CpuMirrorToken& tok,

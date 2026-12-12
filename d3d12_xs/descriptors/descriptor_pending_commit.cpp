@@ -1128,7 +1128,7 @@ try
     static const LONGLONG kBakeFlushUnlimitedQpcTicks = []() noexcept {
         LARGE_INTEGER freq{};
         QueryPerformanceFrequency(&freq);
-        // 250 ms ceiling on rare composite-bake drains (10x R23's 25 ms cliff, bounded vs stalls).
+        // Nominal 250 ms QPC budget for rare composite-bake drains.
         return (freq.QuadPart > 0) ? ((freq.QuadPart * 250LL) / 1000LL) : 2500000LL;
     }();
     static const LONGLONG kBakeFlushBoundedQpcTicks = []() noexcept {
@@ -1275,7 +1275,7 @@ try
     static const LONGLONG kBakeRangeQpcBudgetTicks = []() noexcept {
         LARGE_INTEGER freq{};
         QueryPerformanceFrequency(&freq);
-        // 2.0 ms hard wall-clock ceiling per targeted range bake flush.
+        // Sampled 2 ms QPC budget; an in-progress create is not interrupted.
         return (freq.QuadPart > 0) ? ((freq.QuadPart * 20LL) / 10000LL) : 20000LL;
     }();
     LARGE_INTEGER startQpc{};
