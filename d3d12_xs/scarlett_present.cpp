@@ -171,10 +171,13 @@ HRESULT ScarlettPresenter::Present(
         ConfigureSwapchainColorSpace(desiredColorSpace);
         if (format_ == DXGI_FORMAT_R16G16B16A16_FLOAT && !swapchainHdrActive_) {
             if (outputColor_.color.known && !outputColor_.color.isHdr) {
-                if (SUCCEEDED(PrepareSwapchain(queue, factory, targetWidth, targetHeight,
-                                               DXGI_FORMAT_R8G8B8A8_UNORM))) {
-                    ConfigureSwapchainColorSpace(desiredColorSpace);
+                hr = PrepareSwapchain(queue, factory, targetWidth, targetHeight,
+                                      DXGI_FORMAT_R8G8B8A8_UNORM);
+                if (FAILED(hr)) {
+                    planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
+                    return hr;
                 }
+                ConfigureSwapchainColorSpace(desiredColorSpace);
             }
         }
     }
