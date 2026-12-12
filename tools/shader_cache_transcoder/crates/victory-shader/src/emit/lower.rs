@@ -751,6 +751,7 @@ struct Lower<'a> {
     rq_triangle_hits: HashMap<usize, V>,
     /// `dim:CUBE` image sites viewing a `TextureCubeArray` (`kind = 9`).
     cube_arrays: HashSet<Site>,
+    r32_uint_texture3d_srv: Option<(u8, u32)>,
     /// Active 16-bit float rounding mode tracked from explicit `MODE[3:2]` writes.
     f16_round: round16::Round16Mode,
 }
@@ -1011,6 +1012,19 @@ thread_local! {
     /// Fallback flag disabling strict transitive phi failure when a shader
     /// cannot lower under strict joins (preserving translation / HW-RT).
     static NON_STRICT_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static R32_UINT_TEXTURE3D_SRV: std::cell::Cell<Option<(u8, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// All emit retries run on the calling thread, inside the same synchronous scope.
+pub(super) fn with_r32_uint_texture3d_srv<R>(binding: (u8, u32), emit: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(u8, u32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            R32_UINT_TEXTURE3D_SRV.set(self.0);
+        }
+    }
+    let _restore = Restore(R32_UINT_TEXTURE3D_SRV.replace(Some(binding)));
+    emit()
 }
 
 pub(super) fn without_strict_joins<R>(f: impl FnOnce() -> R) -> R {
@@ -1898,6 +1912,7 @@ impl<'a> Lower<'a> {
             rq_active: HashMap::new(),
             rq_triangle_hits: HashMap::new(),
             cube_arrays: cube_array::detect_cube_array_sites(p, x.res),
+            r32_uint_texture3d_srv: R32_UINT_TEXTURE3D_SRV.get(),
             f16_round: round16::Round16Mode::Default,
         }
     }
@@ -2656,6 +2671,9 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
+        if let Some(place) = self.r32_uint_texture3d_srv {
+            self.check_r32_uint_texture3d_srv(place)?;
+        }
         let p = self.x.p;
         if half_views_on() {
             self.halves_only = self.places_read_as_halves();
@@ -8271,6 +8289,48 @@ impl<'a> Lower<'a> {
         (rp.root == RootType::Table && a.dynamic.is_none()).then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
+    /// A supplied format is a contract for a specific table entry, not an instruction hint.
+    fn check_r32_uint_texture3d_srv(&self, place: (u8, u32)) -> Result<(), Stop> {
+        let mut matched = false;
+        for d in self.x.res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+            if self.table_place(&d.source) != Some(place) {
+                let overlaps = d.source.leaves().into_iter().any(|leaf| {
+                    if let Some((slot, word)) = self.table_place(leaf) {
+                        return slot == place.0 && word / 8 == place.1 / 8;
+                    }
+                    let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                        return false;
+                    };
+                    self.scalar.get(load)
+                        .and_then(|addr| self.x.native.layout.get(addr.param))
+                        .is_some_and(|p| p.root == RootType::Table && p.slot == place.0)
+                });
+                if overlaps {
+                    return Err(unsupported(0, "a non-fixed access to the R32_UINT Texture3D binding"));
+                }
+                continue;
+            }
+            let Source::Loaded { load, .. } = &d.source else { unreachable!() };
+            let (b, i) = d.site;
+            let inst = &self.x.p.blocks[b].insts[i];
+            if self.scalar[load].offset % 4 != 0
+                || self.x.res.waterfall.loads.contains(load)
+                || self.used_kind(&d.source).is_some_and(|u| u.kind != ResourceType::Srv)
+                || !matches!(inst.name(), "image_load" | "image_load_mip")
+                || !matches!(&inst.fields, Fields::Image {
+                    dim: 2, dmask: 0 | 1, d16: false, tfe: false, lwe: false, ..
+                })
+            {
+                return Err(unsupported(0, "a conflicting access to the R32_UINT Texture3D binding"));
+            }
+            matched = true;
+        }
+        if !matched {
+            return Err(unsupported(0, "the R32_UINT Texture3D binding has no matching load"));
+        }
+        Ok(())
+    }
+
     /// (Neptune 25fbf69, upstream) `VICTORY_NAN_GUARD` (on unless `0`): a float a pixel
     /// program exports to a colour target with NaN made 0 and an infinity +-65504, so one bad
     /// pixel does not stay in a history the title blends into each frame (glowing eyes, white
@@ -11487,7 +11547,8 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::ROVS;
         }
         let rov = if ordered { 0x2000 } else { 0 };
-        let props = (kind | if uav { 0x1000 } else { 0 } | rov, 0x409);
+        let uint32 = self.r32_uint_texture3d_srv.is_some_and(|place| self.table_place(src) == Some(place));
+        let props = (kind | if uav { 0x1000 } else { 0 } | rov, if uint32 { 0x105 } else { 0x409 });
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -12340,14 +12401,13 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
-            self.s.op(
-                c,
-                "textureLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                66,
-                &args,
-            )
+            let (load, ret) = if uint32 {
+                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+                ("textureLoad.i32", ret)
+            } else {
+                ("textureLoad.f32", self.s.t.res_ret)
+            };
+            self.s.op(c, load, Attr::ReadOnly, ret, 66, &args)
         };
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
@@ -12374,6 +12434,8 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
                 }
+            } else if uint32 {
+                x
             } else {
                 self.as_int(x)
             });

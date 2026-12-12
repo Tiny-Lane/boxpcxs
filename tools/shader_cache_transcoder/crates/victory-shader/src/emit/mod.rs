@@ -615,6 +615,21 @@ impl PreparedShader<'_> {
         }
     }
 
+    /// Emits an isolated variant for a caller-proven R32_UINT Texture3D SRV.
+    /// `table_dword` is the start of the eight-DWORD descriptor in `root_slot`.
+    /// The caller must bind this view format whenever using the returned variant.
+    /// The default translation and the normal shader pack do not use this entry point.
+    pub fn translate_with_r32_uint_texture3d_srv(
+        &self,
+        root_slot: u8,
+        table_dword: u32,
+    ) -> Result<HostShader, ShaderError> {
+        if table_dword % 8 != 0 {
+            return Err(ShaderError::Malformed("unaligned R32_UINT Texture3D table entry"));
+        }
+        lower::with_r32_uint_texture3d_srv((root_slot, table_dword), || self.translate())
+    }
+
     fn emit(&self) -> Result<HostShader, ShaderError> {
         let mut shader = emit(
             &self.container,
@@ -4867,21 +4882,27 @@ mod barycentric_tests {
             shader
         };
 
-        let build_load_cs = |body: &[u32]| -> HostShader {
-            // s4: UAV buffer table -> s[8:11], s6: SRV 2D image table -> s[16:23].
+        let build_load_cs =
+            |body: &[u32], image: u32, table_byte: u32, r32_at: Option<(u8, u32)>| -> Result<HostShader, ShaderError> {
+            // s4: UAV buffer table -> s[8:11], s6: SRV image table -> s[16:23].
             let mut words = vec![
                 0xBE85_0380, // s_mov_b32 s5, 0
                 0xBE87_0380, // s_mov_b32 s7, 0
                 0xF408_0202,
                 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
                 0xF40C_0403,
-                0xFA00_0000, // s_load_dwordx8 s[16:23], s[6:7], 0
+                0xFA00_0000 | table_byte, // s_load_dwordx8 s[16:23], s[6:7], table_byte
                 0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
                 0x7E02_0300, // v_mov_b32 v1, v0
                 0x7E04_0280, // v_mov_b32 v2, 0
-                0xF000_0108,
-                0x0004_0501, // image_load v5, v[1:2], s[16:23] dmask:0x1 dim:2D
             ];
+            if (image >> 3) & 7 == 2 {
+                words.extend_from_slice(&[
+                    0x7E06_0280, // v_mov_b32 v3, 0 (Z)
+                    0x7E08_0281, // v_mov_b32 v4, 1 (LOD for image_load_mip)
+                ]);
+            }
+            words.extend_from_slice(&[image, 0x0004_0501]);
             words.extend_from_slice(body);
             words.extend_from_slice(&[
                 0xE070_0000,
@@ -4924,7 +4945,7 @@ mod barycentric_tests {
                     crate::native::UsedResource {
                         kind: crate::native::ResourceType::Srv,
                         root: RootType::Table,
-                        table_offset_dwords: 0,
+                        table_offset_dwords: table_byte / 4,
                         lower_bound: 0,
                         stride: 0,
                         dwords: 8,
@@ -4939,15 +4960,29 @@ mod barycentric_tests {
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };
             let bytes = crate::dxbc::build(&[]);
-            let c = Container::parse(&bytes).unwrap();
             let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
             let st = crate::structure::structure(&p).unwrap();
             let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
-            let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            let prepared = PreparedShader {
+                source: &bytes,
+                program_hash: Default::default(),
+                container: Container::parse(&bytes).unwrap(),
+                native,
+                original_native: None,
+                program: p,
+                structured: st,
+                resources: res,
+                io,
+            };
+            let shader = match r32_at {
+                Some((slot, word)) => prepared.translate_with_r32_uint_texture3d_srv(slot, word)?,
+                None => prepared.translate()?,
+            };
             validate(&shader);
-            shader
+            Ok(shader)
         };
+        let load_2d = 0xF000_0108; // image_load, first component, 2D
 
         // 1) Integer-consuming image_load (v_lshrrev_b32 or v_cmp_gt_u32 depth != 0)
         // must remain textureLoad.f32 (0x409) so float depth/color SRVs are never
@@ -4962,7 +4997,7 @@ mod barycentric_tests {
                 ][..],
             ),
         ] {
-            let load_shader = build_load_cs(load_body);
+            let load_shader = build_load_cs(load_body, load_2d, 0, None).unwrap();
             if let Some(ir_txt) = super::tests::dump_dxil(&load_shader.dxil) {
                 assert!(
                     ir_txt.contains("dx.op.textureLoad.f32"),
@@ -4976,11 +5011,16 @@ mod barycentric_tests {
         }
 
         // 2) Float abs (v_and_b32 0x7FFF_FFFF -> v_add_f32) stays textureLoad.f32
-        let flt_load = build_load_cs(&[
-            0x360A_0AFF,
-            0x7FFF_FFFF, // v_and_b32 v5, 0x7FFF_FFFF, v5
-            0x0600_0B05, // v_add_f32 v0, v5, v5
-        ]);
+        let flt_load = build_load_cs(
+            &[
+                0x360A_0AFF,
+                0x7FFF_FFFF, // v_and_b32 v5, 0x7FFF_FFFF, v5
+                0x0600_0B05, // v_add_f32 v0, v5, v5
+            ],
+            load_2d,
+            0,
+            None,
+        ).unwrap();
         if let Some(ir_txt) = super::tests::dump_dxil(&flt_load.dxil) {
             assert!(
                 ir_txt.contains("dx.op.textureLoad.f32"),
@@ -4991,6 +5031,58 @@ mod barycentric_tests {
                 "float abs image_load must not use textureLoad.i32"
             );
         }
+
+        // The same integer consumer becomes a typed load only with a matching view contract.
+        // Keep the guest's ordinary load and its mip variant live in the final DXIL.
+        let keep_bits = &[0x7E00_0305]; // v_mov_b32 v0, v5
+        for (op, mip) in [(0xF000_0110, 0), (0xF004_0110, 1)] {
+            let legacy = build_load_cs(keep_bits, op, 320, None).unwrap();
+            let typed = build_load_cs(keep_bits, op, 320, Some((1, 80))).unwrap();
+            assert_ne!(typed.dxil, legacy.dxil);
+            if let Some(path) = super::validator::Validator::default_path() {
+                let mut validator = super::validator::Validator::load(Some(&path)).unwrap();
+                validator.validate(&mut typed.dxil.clone()).unwrap();
+                validator.validate(&mut legacy.dxil.clone()).unwrap();
+                eprintln!(
+                    "Texture3D mip {mip}: DXIL validator passed, UINT={} float={}",
+                    super::lower::blake3_hash16(&typed.dxil),
+                    super::lower::blake3_hash16(&legacy.dxil),
+                );
+            }
+            assert!(matches!(
+                build_load_cs(keep_bits, op, 320, Some((1, 88))),
+                Err(ShaderError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                build_load_cs(keep_bits, op, 320, Some((1, 81))),
+                Err(ShaderError::Malformed(_))
+            ));
+            assert_eq!(legacy.dxil, build_load_cs(keep_bits, op, 320, None).unwrap().dxil);
+            let uint_ir = super::tests::dump_dxil(&typed.dxil);
+            let float_ir = super::tests::dump_dxil(&legacy.dxil);
+            if std::env::var_os("VICTORY_PC_DXC").is_some() {
+                assert!(uint_ir.is_some() && float_ir.is_some(), "explicit DXC must dump both variants");
+            }
+            if let (Some(ir), Some(float_ir)) = (uint_ir, float_ir) {
+                let load = ir.lines().find_map(|line| {
+                    line.contains("call")
+                        .then(|| line.split_once("@dx.op.textureLoad.i32("))
+                        .flatten()
+                        .map(|(_, args)| args)
+                }).unwrap_or_else(|| panic!("expected an integer texture load:\n{ir}"));
+                let lod = load.split(',').nth(2).map(str::trim);
+                assert_eq!(lod, Some(format!("i32 {mip}").as_str()), "{load}");
+                assert!(ir.contains("i32 4, i32 261"), "expected one-component U32 Texture3D:\n{ir}");
+                assert!(!ir.contains("dx.op.textureLoad.f32"), "{ir}");
+                assert!(float_ir.contains("dx.op.textureLoad.f32"), "{float_ir}");
+                assert!(!float_ir.contains("dx.op.textureLoad.i32"), "{float_ir}");
+                eprintln!("Texture3D mip {mip}: DXC IR typed annotation, LOD operand and float control passed");
+            }
+        }
+        assert!(matches!(
+            build_load_cs(keep_bits, load_2d, 320, Some((1, 80))),
+            Err(ShaderError::Unsupported { .. })
+        ));
 
         // 3) Constant 0xFFFF_FFFF (-1) sentinel store -> textureStore.i32
         let neg1_store = build_store_cs(&[
