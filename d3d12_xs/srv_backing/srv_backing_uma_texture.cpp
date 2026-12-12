@@ -2750,7 +2750,9 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                             *cachedTexRef.Get(), cohEntry, fullLayout, minProbeVa, targetBaseMip, newMinMip,
                             fullDigest, false, false, effectiveFrame, curXcrdapiEpoch, upFn, upCtx, &didReupload);
                         if (didReupload) {
-                            if (newMinMip <= targetBaseMip && !watchMappingChange) eraseRecheck();
+                            // Refreshing some resident mips does not settle a
+                            // watch for the rest of an already-uploaded texture.
+                            if (!cohEntry.uploaded && newMinMip <= targetBaseMip && !watchMappingChange) eraseRecheck();
                             ++outTelemetry.upgrades;
                             ++upgradesDone;
                         }

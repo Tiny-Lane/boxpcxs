@@ -85,11 +85,17 @@ inline bool ReadResidentMipsIntoBuffer(
     UINT minMip,
     std::vector<std::byte>& outBuf,
     bool& outAnyNonZero,
-    UINT* outFirstNonZeroMip = nullptr) noexcept
+    UINT* outFirstNonZeroMip = nullptr,
+    std::vector<UINT>* outResidentSubresources = nullptr) noexcept
 {
-    outAnyNonZero = false;
-    if (outFirstNonZeroMip) *outFirstNonZeroMip = UINT_MAX;
-    outBuf.clear();
+    const auto clearSnapshot = [&]() noexcept {
+        outBuf.clear();
+        outAnyNonZero = false;
+        if (outFirstNonZeroMip) *outFirstNonZeroMip = UINT_MAX;
+        if (outResidentSubresources) outResidentSubresources->clear();
+        return false;
+    };
+    clearSnapshot();
     if (titleAddr == 0ull || layout.totalSizeBytes == 0u || minMip >= layout.mipLevels) {
         return false;
     }
@@ -118,10 +124,7 @@ inline bool ReadResidentMipsIntoBuffer(
             try {
                 probes.resize(segments);
             } catch (...) {
-                outBuf.clear();
-                outAnyNonZero = false;
-                if (outFirstNonZeroMip) *outFirstNonZeroMip = UINT_MAX;
-                return false;
+                return clearSnapshot();
             }
             size_t probeIndex = 0u;
             if (!uma_upload_detail::VisitStorageSegments(storage, base,
@@ -133,8 +136,11 @@ inline bool ReadResidentMipsIntoBuffer(
             if (!allocated) {
                 try {
                     outBuf.assign(layout.totalSizeBytes, std::byte{0});
+                    if (outResidentSubresources) {
+                        outResidentSubresources->reserve(size_t(layout.slices) * (layout.mipLevels - minMip));
+                    }
                 } catch (...) {
-                    return false;
+                    return clearSnapshot();
                 }
                 allocated = true;
             }
@@ -155,10 +161,11 @@ inline bool ReadResidentMipsIntoBuffer(
             if (!copied || (scanPackedMip && !TryScanPackedTailMip(
                     layout, slice, mip, outBuf.data() + dstOff, spanBytes, segNonZero))) {
                 // A remap raced the probe; discard the partial snapshot.
-                outBuf.clear();
-                outAnyNonZero = false;
-                if (outFirstNonZeroMip) *outFirstNonZeroMip = UINT_MAX;
-                return false;
+                return clearSnapshot();
+            }
+            // A copied zero mip is resident; a skipped mip only looks zero in outBuf.
+            if (outResidentSubresources) {
+                outResidentSubresources->push_back(slice * layout.mipLevels + mip);
             }
             if (segNonZero) {
                 outAnyNonZero = true;

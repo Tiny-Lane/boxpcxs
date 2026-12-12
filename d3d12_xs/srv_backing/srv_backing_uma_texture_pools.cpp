@@ -2175,32 +2175,80 @@ void UploadPartialResidentUmaMipsCoherency(
     std::vector<std::byte> residentBuf;
     bool anyNonZero = false;
     UINT firstNonZeroMip = UINT_MAX;
-    if (!ReadResidentMipsIntoBuffer(cohLayout, minProbeVa, minResidentMip, residentBuf, anyNonZero, &firstNonZeroMip) ||
+    std::vector<UINT> residentSubresources;
+    if (!ReadResidentMipsIntoBuffer(cohLayout, minProbeVa, minResidentMip, residentBuf, anyNonZero, &firstNonZeroMip,
+                                   cohEntry.uploaded ? &residentSubresources : nullptr) ||
         (!anyNonZero && !(allowZeroWhenPreviouslyUploaded && cohEntry.uploaded))) {
         return;
     }
+    const bool allRequestedResident = !cohEntry.uploaded || residentSubresources.size() ==
+        size_t(cohLayout.slices) * (cohLayout.mipLevels - minResidentMip);
+    const UINT64 residentVa = reinterpret_cast<UINT64>(residentBuf.data());
     uint64_t curLo = 0ull, curHi = 0ull;
-    const bool hashed = SafeHashUmaBytes128(
-        reinterpret_cast<UINT64>(residentBuf.data()), static_cast<UINT64>(residentBuf.size()), fullDigest, curLo, curHi);
-    if (requireDigestChangeCheck &&
+    const bool hashed = allRequestedResident && SafeHashUmaBytes128(
+        residentVa, static_cast<UINT64>(residentBuf.size()), fullDigest, curLo, curHi);
+    if (requireDigestChangeCheck && allRequestedResident &&
         (!hashed || (cohEntry.hasDigest && curLo == cohEntry.digestLo && curHi == cohEntry.digestHi && cohEntry.minUploadedMip <= minResidentMip))) {
         return;
     }
-    // Upload ONLY resident non-zero mips [uploadStartMip .. mipLevels) so zero-padded
-    // uncommitted top mips in residentBuf never overwrite neutral-gray-seeded top mips.
+    // Keep the existing lowest-mip selection and neutral head policy.
     const UINT uploadStartMip = (anyNonZero && firstNonZeroMip < cohLayout.mipLevels)
         ? (std::max)(minResidentMip, firstNonZeroMip)
         : (std::min)(minResidentMip, static_cast<UINT>(cohLayout.mipLevels - 1u));
-    const UINT64 residentVa = reinterpret_cast<UINT64>(residentBuf.data());
+    auto& uploader = *static_cast<ScarlettUmaUploader*>(reuploadCtx);
+    if (cohEntry.uploaded) {
+        // A mip-zero refresh originally uses the full uploader, including
+        // its GPU-write guard. Wait for full coverage rather than bypass it.
+        if (!allRequestedResident && uploadStartMip == 0u) return;
+        // Refresh only backed subresources. The snapshot's zeros are not proof
+        // of content unless the corresponding subresource was actually read.
+        if (uploadStartMip > minResidentMip) {
+            std::erase_if(residentSubresources, [&](UINT subresource) noexcept {
+                return subresource % cohLayout.mipLevels < uploadStartMip;
+            });
+        }
+        const bool wholeTexture = allRequestedResident && uploadStartMip == 0u;
+        bool allUploaded = allRequestedResident;
+        bool anyUploaded = false;
+        for (size_t i = 0u; i < residentSubresources.size();) {
+            const UINT first = residentSubresources[i++];
+            UINT count = 1u;
+            while (i < residentSubresources.size() && residentSubresources[i] == first + count) {
+                ++i;
+                ++count;
+            }
+            const HRESULT hr = uploader.UploadTextureNow(
+                tex, cohEntry.resolvedScarlettDesc, residentBuf.data(), D3D12_RESOURCE_STATE_COMMON,
+                /*skipIfAllZero=*/false, &cohLayout, first, wholeTexture ? UINT_MAX : count);
+            if (FAILED(hr)) {
+                if (anyUploaded) {
+                    // Prior runs can already be queued. Drop the old digest
+                    // without consuming the current refresh observation.
+                    UmaTextureCoherencyCache::Instance().UpdateIfPresent(
+                        &tex, false, 0ull, 0ull, cohEntry.minUploadedMip, true);
+                }
+                return;
+            }
+            anyUploaded |= hr == S_OK;
+            allUploaded &= hr == S_OK;
+        }
+        if (anyUploaded) {
+            if (outReuploaded) *outReuploaded = true;
+            const UINT minUploadedMip = allUploaded
+                ? (std::max)(newMinUploadedMip, uploadStartMip) : cohEntry.minUploadedMip;
+            UmaTextureCoherencyCache::Instance().UpdateIfPresent(
+                &tex, allUploaded && hashed, curLo, curHi, minUploadedMip, true, curCohFrame, curXcrdapiEpoch);
+        }
+        return;
+    }
     const bool partialHasZeroSubres =
-        !cohEntry.uploaded &&
         (cohLayout.slices > 1u || cohLayout.mipLevels > uploadStartMip + 1u) &&
         HasAnyZeroOrUnreadableMipOrSlice(cohLayout, residentVa, uploadStartMip, cohLayout.mipLevels);
     if (partialHasZeroSubres) {
         UINT sparseMinMip = cohEntry.minUploadedMip;
         bool sparseUploadedAny = false;
         const HRESULT hr = UploadNonZeroSubresourcesOnly(
-            *static_cast<ScarlettUmaUploader*>(reuploadCtx), tex, cohEntry.resolvedScarlettDesc, cohLayout,
+            uploader, tex, cohEntry.resolvedScarlettDesc, cohLayout,
             residentVa, uploadStartMip, cohLayout.mipLevels, sparseMinMip, sparseUploadedAny);
         if (SUCCEEDED(hr)) {
             if (outReuploaded) *outReuploaded = sparseUploadedAny;
@@ -2213,13 +2261,13 @@ void UploadPartialResidentUmaMipsCoherency(
         return;
     }
     const HRESULT hr = UploadPlacedTextureMipRangeNow(
-        *static_cast<ScarlettUmaUploader*>(reuploadCtx), tex, cohEntry.resolvedScarlettDesc, cohLayout,
-        residentVa, uploadStartMip, cohLayout.mipLevels, !cohEntry.uploaded);
+        uploader, tex, cohEntry.resolvedScarlettDesc, cohLayout,
+        residentVa, uploadStartMip, cohLayout.mipLevels, /*skipIfAllZero=*/true);
     if (SUCCEEDED(hr)) {
         if (outReuploaded) *outReuploaded = (hr == S_OK);
         const UINT recordedMinMip = (std::max)(newMinUploadedMip, uploadStartMip);
         UmaTextureCoherencyCache::Instance().UpdateIfPresent(
-            &tex, hashed, curLo, curHi, recordedMinMip, (hr == S_OK || cohEntry.uploaded), curCohFrame, curXcrdapiEpoch);
+            &tex, hashed, curLo, curHi, recordedMinMip, hr == S_OK, curCohFrame, curXcrdapiEpoch);
     }
 }
 
