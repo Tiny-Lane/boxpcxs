@@ -3979,19 +3979,30 @@ try
                     if (visitedEntries.find(&entry) != visitedEntries.end()) {
                         continue;
                     }
-                    {
-                        const std::lock_guard dedupLock(impl_->dedupMutex);
-                        const auto it = impl_->handlesByEntry.find(Impl::DeviceEntryKey{deviceKeep.Get(), &entry});
-                        if (it != impl_->handlesByEntry.end() && !it->second.expired()) {
-                            continue;
-                        }
-                    }
                     while (!stop.stop_requested() &&
                            g_computeOutstanding.load(std::memory_order_acquire) >= kMaxBlobPrewarmInFlight) {
                         Sleep(2u);
                     }
                     if (stop.stop_requested()) {
                         return;
+                    }
+
+                    // An existing title handle may be idle until its first bind.
+                    // Include it in the explicit sweep without submitting a separate job.
+                    std::shared_ptr<LazyComputePsoHandle> existing;
+                    {
+                        const std::lock_guard dedupLock(impl_->dedupMutex);
+                        const auto it = impl_->handlesByEntry.find(Impl::DeviceEntryKey{deviceKeep.Get(), &entry});
+                        if (it != impl_->handlesByEntry.end()) {
+                            existing = it->second.lock();
+                        }
+                    }
+                    if (stop.stop_requested()) {
+                        return;
+                    }
+                    if (existing) {
+                        (void)existing->EnqueueBackgroundPrewarm();
+                        continue;
                     }
 
                     const uint64_t jobId = g_nextLazyComputeJobId.fetch_add(1u, std::memory_order_relaxed);
@@ -4093,8 +4104,7 @@ try
         return false;
     }
     const PackCache& pack = desc.pack ? *desc.pack : PackCache::DefaultInstance();
-    auto lib = desc.library;
-    const bool warm = lib && lib->IsWarmCompute(desc.entry->sourceSha256);
+    const bool knownFromHistory = desc.library && desc.library->IsWarmCompute(desc.entry->sourceSha256);
     const Impl::DeviceEntryKey entryKey{desc.device.Get(), desc.entry};
     std::shared_ptr<LazyComputePsoHandle> handle;
     bool createdNewHandle = false;
@@ -4119,17 +4129,10 @@ try
         shard.handles.insert_or_assign(titlePsoKey, handle);
     }
     pack.NoteLazyRegistered();
-    if (createdNewHandle && PrewarmComputePsoEnabled()) {
-        if (warm) {
-            // Keep historical compute prewarm at Normal priority (matching
-            // StartKnownComputePrewarm) so boot/loading shaders do not flood
-            // the High/ScreenCritical queue ahead of demanded draws/indirects.
-            handle->PromotePrewarmOnBind(PsoCompilePriority::Normal);
-        } else if (!(lib && lib->IsWarmLibrary())) {
-            // On a warm .psolib, leave non-warm compute PSOs strictly lazy-on-bind
-            // so ~1.6k un-adopted cold compute PSOs do not bloat Private Commit & VRAM.
-            (void)handle->EnqueueBackgroundPrewarm();
-        }
+    // Registration alone is not demand. Unknown PSOs wait for a real bind
+    // even with an empty library; historical entries still prewarm at Normal.
+    if (createdNewHandle && PrewarmComputePsoEnabled() && knownFromHistory) {
+        handle->PromotePrewarmOnBind(PsoCompilePriority::Normal);
     }
     return true;
 }
