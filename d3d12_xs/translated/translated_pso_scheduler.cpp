@@ -983,6 +983,18 @@ struct AsyncPsoCompiler::Impl {
         bool resultFromDedup = false;
     };
 
+    // A late canonical follower is owned by its existing publication callback.
+    // Keep its submission identity accessible without another queue entry or map.
+    struct CoalescedCompletion {
+        Impl* owner;
+        std::shared_ptr<Job> follower;
+
+        void operator()(HRESULT hr, Pipeline built, bool fromCache, bool fromDedup) const noexcept
+        {
+            owner->FinishJob(follower, hr, std::move(built), fromCache, fromDedup);
+        }
+    };
+
     struct OnceCompletion {
         std::once_flag once;
         PhasedCompletionFn fn;
@@ -1911,11 +1923,7 @@ struct AsyncPsoCompiler::Impl {
                                     } else if (job->urgentDemand || job->priority == PsoCompilePriority::High) {
                                         promotedRunningExisting = existing;
                                     }
-                                    existing->completions.push_back(
-                                        [this, coalescedJob = job](
-                                            HRESULT hr, Pipeline built, bool hitCache, bool hitDedup) {
-                                            FinishJob(coalescedJob, hr, std::move(built), hitCache, hitDedup);
-                                        });
+                                    existing->completions.emplace_back(CoalescedCompletion{this, job});
                                     coalescedToExisting = true;
                                     if (library) {
                                         library->RecordInFlightCoalesced();
@@ -2478,25 +2486,46 @@ struct AsyncPsoCompiler::Impl {
             std::move(key), std::move(phase1Runner), std::move(publishFn), options);
     }
 
+    std::shared_ptr<Job> FindJobForPromotionLocked(const std::wstring& key, bool includeCoalesced) noexcept
+    {
+        const auto exact = jobs.find(key);
+        if (exact != jobs.end() && exact->second) {
+            return exact->second;
+        }
+        for (const auto& entry : jobs) {
+            if (entry.second && entry.second->submitKey == key) {
+                return entry.second;
+            }
+        }
+        if (!includeCoalesced) {
+            return nullptr;
+        }
+
+        // Runtime rekey callbacks resolve synthetic submission keys to final PSO
+        // keys. An already canonical owner can retain several such followers.
+        for (const auto& entry : jobs) {
+            if (!entry.second) continue;
+            for (const auto& completion : entry.second->completions) {
+                const auto* merged = completion.target<CoalescedCompletion>();
+                if (merged && merged->follower->submitKey == key) {
+                    return entry.second;
+                }
+            }
+        }
+        return {};
+    }
+
     bool PriorityPromoteAtLeast(const std::wstring& key, PsoCompilePriority minPriority) noexcept
     {
         std::shared_ptr<Job> runningJob;
         bool moved = false;
         {
             const std::lock_guard lock(mutex);
-            auto it = jobs.find(key);
-            if (it == jobs.end()) {
-                for (auto scan = jobs.begin(); scan != jobs.end(); ++scan) {
-                    if (scan->second && scan->second->submitKey == key) {
-                        it = scan;
-                        break;
-                    }
-                }
-            }
-            if (it == jobs.end() || !it->second) {
+            auto target = FindJobForPromotionLocked(key, true);
+            if (!target) {
                 return false;
             }
-            auto& job = *it->second;
+            auto& job = *target;
             if (minPriority > job.priority) {
                 job.priority = minPriority;
             }
@@ -2516,7 +2545,7 @@ struct AsyncPsoCompiler::Impl {
                     }
                 }
             } else if (urgent) {
-                runningJob = it->second;
+                runningJob = std::move(target);
             }
         }
         if (moved) {
@@ -2533,18 +2562,9 @@ struct AsyncPsoCompiler::Impl {
         std::shared_ptr<Job> target;
         {
             const std::lock_guard lock(mutex);
-            auto it = jobs.find(key);
-            if (it == jobs.end()) {
-                for (auto scan = jobs.begin(); scan != jobs.end(); ++scan) {
-                    if (scan->second && scan->second->submitKey == key) {
-                        it = scan;
-                        break;
-                    }
-                }
-            }
-            if (it != jobs.end()) {
-                target = it->second;
-            }
+            // A coalesced waiter can raise the owner, but cannot lower its
+            // worker while another caller still waits. The owner restores it.
+            target = FindJobForPromotionLocked(key, boostUp);
         }
         if (target) {
             BoostJobWorkerIfRunning(*target, boostUp);

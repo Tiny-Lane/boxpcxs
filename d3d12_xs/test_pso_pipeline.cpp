@@ -2360,6 +2360,139 @@ bool WriteMinimalComputePack(const std::filesystem::path& path, const std::array
     return out.good();
 }
 
+bool CheckCoalescedFollowerPromotesOwner()
+{
+    using namespace pc_compat::translated_shader_cache;
+    using pc_compat::scarlett_pipeline::GraphicsPipelineRegistry;
+    using pc_compat::scarlett_pipeline::GraphicsPipelineView;
+    GraphicsPipelineRegistry registry;
+    ComPtr<ID3D12PipelineState> pending;
+    if (FAILED(GraphicsPipelineView::CreatePending(registry, nullptr, nullptr,
+            IID_PPV_ARGS(pending.GetAddressOf())))) {
+        return false;
+    }
+
+    std::mutex lock;
+    std::condition_variable changed;
+    std::array<bool, 2> entered{};
+    std::array<bool, 2> release{};
+    std::array<unsigned, 3> published{};
+    std::array<unsigned, 3> ran{};
+    std::array<unsigned, 2> order{};
+    unsigned orderSize = 0u;
+    bool markerPublished = false;
+    bool good = true;
+    AsyncPsoCompiler compiler(nullptr, 2u);
+    struct ReleaseGates {
+        std::mutex& lock;
+        std::condition_variable& changed;
+        std::array<bool, 2>& release;
+        ~ReleaseGates()
+        {
+            {
+                const std::lock_guard guard(lock);
+                release.fill(true);
+            }
+            changed.notify_all();
+        }
+    } releaseGates{lock, changed, release};
+
+    const auto miss = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) {
+        return S_FALSE;
+    };
+    PsoBuildExecutionOptions normal{};
+    for (size_t i = 0; i < entered.size(); ++i) {
+        PsoBuildPhaseCallbacks phase{};
+        phase.tryLoad = miss;
+        phase.compileAndStore = [&, i](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+            std::unique_lock guard(lock);
+            entered[i] = true;
+            changed.notify_all();
+            changed.wait(guard, [&] { return release[i]; });
+            out = pending;
+            return S_OK;
+        };
+        if (FAILED(compiler.SubmitPhased(L"test_cold_gate_" + std::to_wstring(i), std::move(phase), normal))) {
+            return false;
+        }
+    }
+
+    const auto wait = [&](const auto& predicate) {
+        std::unique_lock guard(lock);
+        return changed.wait_for(guard, std::chrono::seconds(5), predicate);
+    };
+    if (!wait([&] { return entered[0] && entered[1]; })) return false;
+
+    constexpr unsigned kEarlierNormal = 0u, kOwner = 1u, kFollower = 2u;
+    const std::wstring canon = L"C_test_canonical_after_coalescence";
+    const std::wstring follower = L"lazy_compute_job_test_after_coalescence";
+    const auto submit = [&](unsigned id, const std::wstring& key) {
+        PsoBuildPhaseCallbacks phase{};
+        phase.tryLoad = miss;
+        if (id == kFollower) phase.resolveColdKey = [canon] { return canon; };
+        phase.compileAndStore = [&, id](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+            const std::lock_guard guard(lock);
+            ++ran[id];
+            if (orderSize < order.size()) order[orderSize++] = id;
+            out = pending;
+            return S_OK;
+        };
+        phase.publish = [&, id](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+            {
+                const std::lock_guard guard(lock);
+                good = good && hr == S_OK && built.Get() == pending.Get();
+                ++published[id];
+            }
+            changed.notify_all();
+        };
+        return SUCCEEDED(compiler.SubmitPhased(key, std::move(phase), normal));
+    };
+    if (!submit(kEarlierNormal, L"C_test_earlier_normal") ||
+        !submit(kOwner, canon) || !submit(kFollower, follower)) {
+        return false;
+    }
+
+    // One FIFO cache worker, with both cold workers occupied, can reach this
+    // marker only after the owner's cold admission and the follower's rekey.
+    PsoBuildPhaseCallbacks marker{};
+    marker.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out, bool&) {
+        out = pending;
+        return S_OK;
+    };
+    marker.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+        {
+            const std::lock_guard guard(lock);
+            markerPublished = hr == S_OK && built.Get() == pending.Get();
+        }
+        changed.notify_all();
+    };
+    if (FAILED(compiler.SubmitPhased(L"C_test_after_follower_rekey", std::move(marker), normal)) ||
+        !wait([&] { return markerPublished; }) ||
+        !compiler.PriorityPromoteAtLeast(follower, PsoCompilePriority::High)) {
+        return false;
+    }
+
+    // Release only one cold worker so recorded start order is unambiguous.
+    {
+        const std::lock_guard guard(lock);
+        release[0] = true;
+    }
+    changed.notify_all();
+    if (!wait([&] { return published[0] && published[1] && published[2]; })) return false;
+    {
+        const std::lock_guard guard(lock);
+        release[1] = true;
+    }
+    changed.notify_all();
+    if (compiler.PriorityPromoteAtLeast(follower, PsoCompilePriority::High) ||
+        FAILED(compiler.Shutdown())) {
+        return false;
+    }
+    return good && orderSize == 2u && order[0] == kOwner && order[1] == kEarlierNormal &&
+        ran == std::array<unsigned, 3>{1u, 1u, 0u} &&
+        published == std::array<unsigned, 3>{1u, 1u, 1u};
+}
+
 bool CheckUrgentDemandCoalescingAndTelemetryParity(
     ID3D12Device* device,
     const std::vector<uint8_t>& csBytecode)
@@ -5347,6 +5480,11 @@ int main(int argc, char** argv)
              if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
              return wrap(CheckPublishRetryAndPersistenceEdgeCases(device.Get(), csBytecode),
                          "publish retry and persistence edge cases failed");
+         }},
+        {"coalesced_follower_promotes_owner", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "A demand by a late follower key promotes its canonical PSO owner",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckCoalescedFollowerPromotesOwner(), "late follower could not promote owner");
          }},
         {"urgent_demand_coalescing_and_telemetry_parity", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Urgent PSO demand coalescing and telemetry parity",
