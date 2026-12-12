@@ -5600,6 +5600,272 @@ bool RunWideTableGpuReadback(TestRunState& s)
     return true;
 }
 
+pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExports& api)
+{
+    using pc_compat::test_runner::CaseResult;
+    using namespace pc_compat::test_fixtures;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+    params.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG;
+    params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+    ComPtr<ID3D12Device> shim, desktop;
+    bool wrapped = false;
+    if (FAILED(api.createDevice(nullptr, &params, __uuidof(ID3D12Device11),
+                   reinterpret_cast<void**>(shim.GetAddressOf()))) ||
+        !pc_compat::UnwrapScarlettNativeDevice(shim.Get(), desktop, &wrapped) || !wrapped) {
+        return CaseResult::Blocked("cannot create and unwrap the Scarlett device");
+    }
+
+    const HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dxgi) return CaseResult::Blocked("DXGI adapter identity unavailable");
+    const auto releaseDxgi = MakeScopeExit([dxgi] { FreeLibrary(dxgi); });
+    const auto factoryFn = std::bit_cast<decltype(&CreateDXGIFactory1)>(
+        GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 adapterDesc{};
+    const LUID luid = desktop->GetAdapterLuid();
+    if (!factoryFn || FAILED(factoryFn(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) ||
+        FAILED(adapter->GetDesc1(&adapterDesc)) || (adapterDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+        return CaseResult::Blocked("no identified hardware DXGI adapter (WARP is not accepted)");
+    }
+    std::printf("NV12 adapter=%ls LUID=%08lX:%08lX\n", adapterDesc.Description,
+        static_cast<unsigned long>(luid.HighPart), static_cast<unsigned long>(luid.LowPart));
+    const auto supports = [&](DXGI_FORMAT fmt, D3D12_FORMAT_SUPPORT1 flag) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT data{fmt, {}, {}};
+        return SUCCEEDED(desktop->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &data, sizeof(data))) &&
+            (data.Support1 & flag) != 0;
+    };
+    D3D12_FEATURE_DATA_FORMAT_INFO planes{DXGI_FORMAT_NV12, 0u};
+    if (FAILED(desktop->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &planes, sizeof(planes))) ||
+        planes.PlaneCount != 2u || !supports(DXGI_FORMAT_NV12, D3D12_FORMAT_SUPPORT1_TEXTURE2D) ||
+        !supports(DXGI_FORMAT_R8_UNORM, D3D12_FORMAT_SUPPORT1_SHADER_LOAD) ||
+        !supports(DXGI_FORMAT_R8G8_UNORM, D3D12_FORMAT_SUPPORT1_SHADER_LOAD)) {
+        return CaseResult::Blocked("hardware cannot load both native NV12 planes as UNORM SRVs");
+    }
+    ComPtr<ID3D12InfoQueue> info;
+    if (FAILED(desktop.As(&info))) return CaseResult::Blocked("D3D12 Debug Layer unavailable");
+    const auto noErrors = [&] {
+        const UINT64 count = info->GetNumStoredMessagesAllowedByRetrievalFilter();
+        for (UINT64 i = 0; i < count; ++i) {
+            SIZE_T bytes = 0u;
+            if (FAILED(info->GetMessage(i, nullptr, &bytes)) || bytes < sizeof(D3D12_MESSAGE)) return false;
+            std::vector<uint8_t> storage(bytes);
+            auto* msg = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+            if (FAILED(info->GetMessage(i, msg, &bytes))) return false;
+            if (msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
+                msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+                std::fprintf(stderr, "NV12 Debug Layer id=%d: %s\n", static_cast<int>(msg->ID), msg->pDescription);
+                return false;
+            }
+        }
+        info->ClearStoredMessages();
+        return true;
+    };
+    info->ClearStoredMessages();
+
+    const auto desc = Texture2DDesc(4u, 4u, DXGI_FORMAT_NV12);
+    const auto heapProps = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    ComPtr<ID3D12Resource> texture, upload, output, readback;
+    if (FAILED(desktop->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)))) {
+        return CaseResult::Blocked("cannot allocate a native NV12 Texture2D");
+    }
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[2]{};
+    UINT rows[2]{};
+    UINT64 rowBytes[2]{}, total = 0u;
+    desktop->GetCopyableFootprints(&desc, 0u, 2u, 0u, fp, rows, rowBytes, &total);
+    if (rows[0] != 4u || rows[1] != 2u || rowBytes[0] != 4u || rowBytes[1] != 4u ||
+        total == 0u || total > 4096u) return CaseResult::Blocked("unexpected native NV12 footprints");
+    std::vector<uint8_t> seed(static_cast<size_t>(total));
+    for (UINT i = 0u; i < 2u; ++i) {
+        const UINT64 lastEnd = fp[i].Offset + UINT64{rows[i] - 1u} * fp[i].Footprint.RowPitch + rowBytes[i];
+        if (lastEnd > total) return CaseResult::Blocked("invalid NV12 upload extent");
+    }
+    seed[fp[0].Offset] = 13u;
+    seed[fp[0].Offset + 3u * fp[0].Footprint.RowPitch + 3u] = 73u;
+    seed[fp[1].Offset] = 199u;
+    seed[fp[1].Offset + 1u] = 83u;
+    seed[fp[1].Offset + fp[1].Footprint.RowPitch + 2u] = 151u;
+    seed[fp[1].Offset + fp[1].Footprint.RowPitch + 3u] = 127u;
+    constexpr std::array<uint32_t, 3> expected{0x0053C70Du, 0x007F9749u, 0x4E563132u};
+    constexpr UINT kReadbackBytes = 4u * sizeof(uint32_t);
+    constexpr UINT kNativeCanary = 0x12345678u, kShimCanary = 0xA1B2C3D4u;
+    constexpr auto srvState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    if (FAILED(CreateSeededUploadBuffer(desktop.Get(), seed.data(), seed.size(), upload)) ||
+        FAILED(CreateCommittedBuffer(desktop.Get(), D3D12_HEAP_TYPE_DEFAULT, uavState,
+            kReadbackBytes, output, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) ||
+        FAILED(CreateCommittedBuffer(desktop.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+            kReadbackBytes, readback))) return CaseResult::Fail("cannot create NV12 scratch buffers");
+
+    const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2u, 0u, 0u, 0u};
+    D3D12_ROOT_PARAMETER bindings[3]{};
+    bindings[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    bindings[0].DescriptorTable = {1u, &range};
+    bindings[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    bindings[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    bindings[2].Constants = {0u, 0u, 1u};
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    rootDesc.Desc_1_0 = {3u, bindings, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    constexpr char shader[] = R"(
+        Texture2D<float> yPlane : register(t0);
+        Texture2D<float2> uvPlane : register(t1);
+        RWByteAddressBuffer result : register(u0);
+        cbuffer control : register(b0) { uint canary; };
+        uint loadBytes(int2 y, int2 uv) {
+            uint3 v = (uint3)(float3(yPlane.Load(int3(y, 0)), uvPlane.Load(int3(uv, 0))) * 255.0 + 0.5);
+            return v.x | (v.y << 8) | (v.z << 16);
+        }
+        [numthreads(1, 1, 1)] void main() {
+            result.Store4(0, uint4(loadBytes(int2(0, 0), int2(0, 0)), loadBytes(int2(3, 3), int2(1, 1)),
+                                   0x4E563132, canary));
+        }
+    )";
+    ComPtr<ID3DBlob> rootBlob;
+    ComPtr<ID3D12RootSignature> root;
+    std::vector<uint8_t> cs;
+    if (FAILED(api.serialize(&rootDesc, rootBlob.GetAddressOf(), nullptr)) ||
+        FAILED(desktop->CreateRootSignature(0u, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
+            IID_PPV_ARGS(&root))) || !CompileHlslShaderDxbc(shader, "main", "cs_5_0", 0u, cs)) {
+        return CaseResult::Fail("cannot create NV12 readback shader or root signature");
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {cs.data(), cs.size()};
+    ComPtr<ID3D12PipelineState> pso;
+    if (FAILED(desktop->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso)))) {
+        return CaseResult::Fail("cannot create the one-dispatch NV12 readback PSO");
+    }
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    const auto makeView = [](UINT plane) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = plane ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D = {0u, 1u, plane, 0.0f};
+        return srv;
+    };
+    const auto dispatch = [&](ID3D12GraphicsCommandList* list, ID3D12DescriptorHeap* heap,
+                              D3D12_GPU_DESCRIPTOR_HANDLE table, UINT canary) {
+        list->SetPipelineState(pso.Get());
+        list->SetComputeRootSignature(root.Get());
+        list->SetDescriptorHeaps(1u, &heap);
+        list->SetComputeRootDescriptorTable(0u, table);
+        list->SetComputeRootUnorderedAccessView(1u, output->GetGPUVirtualAddress());
+        list->SetComputeRoot32BitConstant(2u, canary, 0u);
+        list->Dispatch(1u, 1u, 1u);
+    };
+    const auto recordReadback = [&](ID3D12GraphicsCommandList* list) {
+        auto b = TransitionBarrier(output.Get(), uavState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1u, &b);
+        list->CopyBufferRegion(readback.Get(), 0u, output.Get(), 0u, kReadbackBytes);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(1u, &b);
+    };
+    const auto checkPixels = [&](const char* label, uint32_t canary) {
+        std::array<uint32_t, 4> words{};
+        if (FAILED(ReadbackBufferBytes(readback.Get(), 0u, words.data(), sizeof(words)))) return false;
+        std::printf("NV12 %s readback=%08X/%08X/%08X/%08X\n", label, words[0], words[1], words[2], words[3]);
+        return words[0] == expected[0] && words[1] == expected[1] &&
+            words[2] == expected[2] && words[3] == canary;
+    };
+
+    CommandQueueFixture native;
+    ComPtr<ID3D12DescriptorHeap> reference;
+    if (FAILED(native.Initialize(desktop.Get())) || FAILED(native.BeginRecording()) ||
+        FAILED(desktop->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&reference)))) {
+        return CaseResult::Fail("cannot create native NV12 reference queue or heap");
+    }
+    auto refCpu = reference->GetCPUDescriptorHandleForHeapStart();
+    const UINT nativeInc = desktop->GetDescriptorHandleIncrementSize(heapDesc.Type);
+    for (UINT plane = 0u; plane < 2u; ++plane, refCpu.ptr += nativeInc) {
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = upload.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = fp[plane];
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = texture.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = plane; // Single mip and slice.
+        native.List()->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        const auto srv = makeView(plane);
+        desktop->CreateShaderResourceView(texture.Get(), &srv, refCpu);
+    }
+    if (!noErrors()) return CaseResult::Fail("Debug Layer rejected the native reference");
+    const auto toSrv = TransitionBarrier(texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, srvState);
+    native.List()->ResourceBarrier(1u, &toSrv);
+    dispatch(native.List(), reference.Get(), reference->GetGPUDescriptorHandleForHeapStart(), kNativeCanary);
+    recordReadback(native.List());
+    if (FAILED(native.SubmitAndWait()) || !noErrors() || !checkPixels("native-control", kNativeCanary)) {
+        return CaseResult::Fail("native NV12 reference did not produce both plane canaries");
+    }
+
+    // A failed void CreateSRV can silently invalidate a slot. Require publication
+    // to a known CPU mirror and no Debug Layer rejection before recording it.
+    const UINT shimInc = shim->GetDescriptorHandleIncrementSize(heapDesc.Type);
+    const auto freeMirror = [](void* p) { VirtualFree(p, 0u, MEM_RELEASE); };
+    const std::unique_ptr<void, decltype(freeMirror)> mirror(
+        VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), freeMirror);
+    if (!mirror || shimInc == 0u || shimInc > 2048u) return CaseResult::Fail("cannot allocate a two-slot CPU mirror");
+    const struct {
+        D3D12_DESCRIPTOR_HEAP_DESC desc;
+        SIZE_T cpu;
+        SIZE_T bytes;
+    } placed{heapDesc, reinterpret_cast<SIZE_T>(mirror.get()), 2u * SIZE_T{shimInc}};
+    ComPtr<ID3D12DescriptorHeap> authored;
+    if (FAILED(shim->CreateDescriptorHeap(&placed.desc, IID_PPV_ARGS(&authored)))) {
+        return CaseResult::Fail("cannot create the shim descriptor heap");
+    }
+    const auto* heapVt = *reinterpret_cast<const FARPROC* const*>(authored.Get());
+    using HandleStart = UINT64 (STDMETHODCALLTYPE*)(void*);
+    const UINT64 cpu = std::bit_cast<HandleStart>(heapVt[0x48 / sizeof(FARPROC)])(authored.Get());
+    const UINT64 gpu = std::bit_cast<HandleStart>(heapVt[0x50 / sizeof(FARPROC)])(authored.Get());
+    if (cpu != placed.cpu || !gpu) return CaseResult::Fail("shim heap is not backed by the private CPU mirror");
+    for (UINT plane = 0u; plane < 2u; ++plane) {
+        const auto srv = makeView(plane);
+        shim->CreateShaderResourceView(texture.Get(), &srv, {static_cast<SIZE_T>(cpu) + SIZE_T{plane} * shimInc});
+        const auto* bytes = static_cast<const uint8_t*>(mirror.get()) + SIZE_T{plane} * shimInc;
+        bool published = false;
+        for (UINT i = 0u; i < shimInc; ++i) published = published || bytes[i] != 0u;
+        if (!noErrors() || !published) {
+            std::printf("NV12 shim rejected authored plane %u before dispatch\n", plane);
+            return CaseResult::Fail("shim did not publish the explicit NV12 SRV");
+        }
+    }
+
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(shim->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(shim->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(shim->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            IID_PPV_ARGS(&list))) ||
+        FAILED(desktop->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        return CaseResult::Fail("cannot create the shim dispatch queue and list");
+    }
+    dispatch(list.Get(), authored.Get(), {gpu}, kShimCanary);
+    if (FAILED(list->Close()) || !noErrors()) return CaseResult::Fail("shim dispatch recording was rejected");
+    ID3D12CommandList* batch[]{list.Get()};
+    queue->ExecuteCommandLists(1u, batch);
+    const auto* queueVt = *reinterpret_cast<const FARPROC* const*>(queue.Get());
+    using Signal = HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+    const auto signal = std::bit_cast<Signal>(queueVt[0x80 / sizeof(FARPROC)]);
+    if (FAILED(signal(queue.Get(), fence.Get(), 1u)) ||
+        FAILED(WaitForNativeFence(fence.Get(), 1u, 10000u, nullptr, desktop.Get())) || !noErrors() ||
+        FAILED(native.BeginRecording())) return CaseResult::Fail("shim NV12 execution did not complete cleanly");
+    recordReadback(native.List());
+    if (FAILED(native.SubmitAndWait()) || !noErrors() || !checkPixels("shim-typed", kShimCanary)) {
+        return CaseResult::Fail("shim-created NV12 SRVs did not return the Y/U/V canaries");
+    }
+    return CaseResult::Pass("native control and shim typed SRVs matched both NV12 plane canaries");
+}
+
 bool UsesScarlettQueueFixture(const char* caseId) noexcept
 {
     if (!caseId) return false;
@@ -5747,6 +6013,9 @@ int main(int argc, char** argv)
         {"wide_table_gpu_readback", "readback", nullptr, kDepGpu | kDepDll, true, true, false,
          "Wide (1024-slot) title descriptor table GPU dispatch readback incl. slot rewrite",
          [&](const CaseContext&) { return BoolResult(RunWideTableGpuReadback(state)); }},
+        {"scarlett_native_nv12_plane_srv", "readback", nullptr, kDepGpu | kDepDll, false, true, false,
+         "Explicit shim NV12 Y and UV SRVs sampled on the same native device as the reference",
+         [&](const CaseContext&) { return RunScarlettNativeNv12PlaneSrv(state.api); }},
         {"barrier_origin_callback_registration", "debug", nullptr, kDepGpu | kDepDll, true, true, false,
          "Native device lifetime and exactly-once barrier-origin callback registration",
          [&](const CaseContext&) { return BoolResult(TestBarrierOriginCallbackRegistration(state.api)); }},
