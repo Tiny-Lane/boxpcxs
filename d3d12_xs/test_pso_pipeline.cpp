@@ -2599,9 +2599,14 @@ bool CheckCoalescedPublishWaitsForPriorCallback()
         delivered == std::array<unsigned, 2>{1u, 1u};
 }
 
-pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(bool cacheHit = false)
+enum class ShutdownForegroundOutcome { Miss, Hit, Coalesced };
+
+pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(
+    ShutdownForegroundOutcome outcome = ShutdownForegroundOutcome::Miss)
 {
     using pc_compat::test_runner::CaseResult;
+    const bool cacheHit = outcome == ShutdownForegroundOutcome::Hit;
+    const bool coalesced = outcome == ShutdownForegroundOutcome::Coalesced;
     pc_compat::scarlett_pipeline::GraphicsPipelineRegistry registry;
     ComPtr<ID3D12PipelineState> pending;
     if (FAILED(pc_compat::scarlett_pipeline::GraphicsPipelineView::CreatePending(
@@ -2612,7 +2617,7 @@ pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(bo
     struct ThreadHandle {
         HANDLE value = nullptr;
         ~ThreadHandle() { if (value) CloseHandle(value); }
-    } coldThread;
+    } coldThread, prepareThread;
     std::mutex lock;
     std::condition_variable changed;
     enum Caller : size_t { Seed, Foreground, Background };
@@ -2626,7 +2631,10 @@ pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(bo
     DWORD prepareTid = 0u;
     bool prepareReleased = false;
     bool prepareExpired = false;
+    bool ownerReleased = false;
+    unsigned ownerCompiles = 0u;
     unsigned foregroundLoads = 0u;
+    unsigned foregroundResolves = 0u;
     unsigned foregroundCompiles = 0u;
     unsigned backgroundLoads = 0u;
     HRESULT shutdownHr = E_UNEXPECTED;
@@ -2634,9 +2642,10 @@ pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(bo
         std::unique_lock guard(lock);
         return changed.wait_for(guard, std::chrono::seconds(4), predicate);
     };
-    const auto releasePrepare = [&] {
+    const auto releasePrepare = [&](bool releaseOwner = false) {
         const std::lock_guard guard(lock);
         prepareReleased = true;
+        if (releaseOwner) ownerReleased = true;
         changed.notify_all();
     };
     const auto publish = [&](Caller caller) {
@@ -2656,28 +2665,36 @@ pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(bo
     std::jthread shutdown;
     struct ReleaseGate {
         decltype(releasePrepare)& release;
-        ~ReleaseGate() { release(); }
+        ~ReleaseGate() { release(true); }
     } cleanup{releasePrepare};
 
+    constexpr auto ownerKey = L"C_test_shutdown_seed";
     PsoBuildPhaseCallbacks seed{};
     seed.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
-        const std::lock_guard guard(lock);
+        std::unique_lock guard(lock);
+        ++ownerCompiles;
         coldTid = GetCurrentThreadId();
         if (!coldThread.value) coldThread.value = OpenThread(SYNCHRONIZE, FALSE, coldTid);
+        if (coalesced) {
+            changed.notify_all();
+            changed.wait(guard, [&] { return ownerReleased; });
+        }
         out = pending;
         return S_OK;
     };
     seed.publish = publish(Seed);
     PsoBuildExecutionOptions backgroundOptions{};
     backgroundOptions.priority = PsoCompilePriority::BackgroundPrewarm;
-    if (compiler.SubmitPhased(L"C_test_shutdown_seed", std::move(seed), backgroundOptions) != S_FALSE ||
-        !await([&] { return replies[Seed].calls != 0u; })) {
-        return CaseResult::Blocked("cold seed did not complete before the observation deadline");
+    if (compiler.SubmitPhased(ownerKey, std::move(seed),
+            coalesced ? PsoBuildExecutionOptions{} : backgroundOptions) != S_FALSE ||
+        !await([&] { return coalesced ? coldTid != 0u : replies[Seed].calls != 0u; })) {
+        return CaseResult::Blocked("cold worker did not reach the selected observation point");
     }
     {
         const std::lock_guard guard(lock);
         if (!coldThread.value) return CaseResult::Blocked("could not observe the owned cold worker");
-        if (replies[Seed].calls != 1u || replies[Seed].hr != S_OK || replies[Seed].pipeline != pending.Get()) {
+        if (!coalesced &&
+            (replies[Seed].calls != 1u || replies[Seed].hr != S_OK || replies[Seed].pipeline != pending.Get())) {
             return CaseResult::Fail("cold seed did not publish the expected pipeline");
         }
     }
@@ -2686,6 +2703,7 @@ pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(bo
     foreground.prepare = [&](TranslatedPipelineLibrary*) {
         std::unique_lock guard(lock);
         prepareTid = GetCurrentThreadId();
+        if (coalesced && !prepareThread.value) prepareThread.value = OpenThread(SYNCHRONIZE, FALSE, prepareTid);
         changed.notify_all();
         prepareExpired = !changed.wait_for(guard, std::chrono::seconds(12), [&] { return prepareReleased; });
         return S_OK;
@@ -2704,6 +2722,13 @@ pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(bo
         return S_OK;
     };
     foreground.publish = publish(Foreground);
+    if (coalesced) {
+        foreground.resolveColdKey = [&, ownerKey] {
+            const std::lock_guard guard(lock);
+            ++foregroundResolves;
+            return std::wstring(ownerKey);
+        };
+    }
     if (compiler.SubmitPhased(L"C_test_shutdown_foreground", std::move(foreground)) != S_FALSE ||
         !await([&] { return prepareTid != 0u; })) {
         return CaseResult::Blocked("foreground Prepare did not enter its gate");
@@ -2732,8 +2757,27 @@ pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(bo
             return CaseResult::Fail("background cancellation did not precede the held foreground cache work");
         }
     }
-    const DWORD coldState = WaitForSingleObject(coldThread.value, 1500u);
-    releasePrepare();
+    DWORD coldState = WAIT_TIMEOUT;
+    if (coalesced) {
+        // Observe the foreground cache worker leaving after the handoff,
+        // while the canonical cold compile still cannot publish.
+        releasePrepare();
+        if (!prepareThread.value || WaitForSingleObject(prepareThread.value, 4000u) != WAIT_OBJECT_0) {
+            return CaseResult::Blocked("could not observe the cache worker finish its shutdown handoff");
+        }
+        const auto handoffPool = compiler.WorkerPoolTelemetry();
+        const std::lock_guard guard(lock);
+        if (prepareExpired) return CaseResult::Blocked("foreground Prepare gate expired");
+        if (foregroundLoads != 1u || foregroundResolves != 1u || foregroundCompiles ||
+            replies[Seed].calls || replies[Foreground].calls || handoffPool.coldQueueDepth) {
+            return CaseResult::Fail("foreground alias did not join the held canonical compile");
+        }
+        ownerReleased = true;
+        changed.notify_all();
+    } else {
+        coldState = WaitForSingleObject(coldThread.value, 1500u);
+        releasePrepare();
+    }
     shutdown.join();
     const auto pool = compiler.WorkerPoolTelemetry();
 
@@ -2742,6 +2786,15 @@ pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(bo
     }
     if (FAILED(shutdownHr) || replies[Background].calls != 1u || replies[Background].pipeline || backgroundLoads) {
         return CaseResult::Fail("shutdown did not preserve the background cancellation contract");
+    }
+    if (coalesced) {
+        if (ownerCompiles != 1u || foregroundLoads != 1u || foregroundResolves != 1u || foregroundCompiles ||
+            replies[Seed].calls != 1u || replies[Seed].hr != S_OK || replies[Seed].pipeline != pending.Get() ||
+            replies[Foreground].calls != 1u || replies[Foreground].hr != S_OK ||
+            replies[Foreground].pipeline != pending.Get() || pool.cacheQueueDepth || pool.coldQueueDepth) {
+            return CaseResult::Fail("coalesced foreground subscribers did not complete exactly once at shutdown");
+        }
+        return CaseResult::Pass("two accepted foreground keys shared one compile during shutdown");
     }
     if (cacheHit && coldState == WAIT_OBJECT_0) {
         return CaseResult::Fail("cold worker exited before the held foreground cache outcome");
@@ -5811,7 +5864,10 @@ int main(int argc, char** argv)
          [](const tr::CaseContext&) { return CheckShutdownDrainsPendingForegroundPhase1(); }},
         {"shutdown_releases_cold_workers_after_cache_hit", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "A foreground cache hit releases idle cold workers during shutdown",
-         [](const tr::CaseContext&) { return CheckShutdownDrainsPendingForegroundPhase1(true); }},
+         [](const tr::CaseContext&) { return CheckShutdownDrainsPendingForegroundPhase1(ShutdownForegroundOutcome::Hit); }},
+        {"shutdown_coalesces_accepted_foreground_keys", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Shutdown coalesces two accepted foreground keys without a duplicate compile",
+         [](const tr::CaseContext&) { return CheckShutdownDrainsPendingForegroundPhase1(ShutdownForegroundOutcome::Coalesced); }},
         {"urgent_demand_coalescing_and_telemetry_parity", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Urgent PSO demand coalescing and telemetry parity",
          [&](const tr::CaseContext&) {
