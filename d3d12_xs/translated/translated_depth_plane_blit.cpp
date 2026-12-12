@@ -478,6 +478,10 @@ HRESULT ScarlettDepthPlaneBlitPass::EnsureBaseInitialized() noexcept
         psFloatBytecode_.clear();
         psU16Bytecode_.clear();
         dsvHeap_.Reset();
+        // No initialization was published; a later request may recover from OOM.
+        if (hr == E_OUTOFMEMORY) {
+            baseInitAttempted_ = false;
+        }
     }
     baseInitStatus_ = hr;
     return baseInitStatus_;
@@ -521,6 +525,9 @@ ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreatePso(
 
     ComPtr<ID3D12PipelineState> pso;
     const HRESULT hr = device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf()));
+    if (hr == E_OUTOFMEMORY) {
+        return nullptr; // Do not keep a negative cache entry for a transient failure.
+    }
     try {
         cachedPsos_.push_back(CachedPso{useU16Steps, dsvFormat, SUCCEEDED(hr) ? pso : nullptr});
     } catch (...) {
