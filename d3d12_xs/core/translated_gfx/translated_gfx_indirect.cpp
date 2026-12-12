@@ -18,6 +18,10 @@
 
 namespace pc_compat::d3d12_internal {
 
+void FormatDemandedComputeFailureDetails(
+    HRESULT resolveHr, const void* titlePso, const scarlett_compute::ComputePipelineRegistry::Entry* pso,
+    char (&details)[192]) noexcept;
+
 using namespace translated_gfx_detail;
 using namespace translated_ia;
 
@@ -1607,6 +1611,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             } else {
                 g_translated3DDiag.cPsoNoPlan.fetch_add(1ull, std::memory_order_relaxed);
             }
+            char failureDetails[192]{};
+            FormatDemandedComputeFailureDetails(lazyResolveHr, curTitlePso, activeComputePso.get(), failureDetails);
             const bool pendingOrTimedOut =
                 (lazyResolveHr == E_PENDING || lazyResolveHr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) &&
                 activeComputePso && activeComputePso->pendingTranslation;
@@ -1617,11 +1623,11 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     recordingGeneration, sync_diag::Ptr(curTitlePso), sha, maxCount, 0, 0);
                 RecordFailure("ExecuteIndirectX: demanded compute PSO timed out", 0x1E8, _ReturnAddress(),
                     (lazyResolveHr == E_PENDING) ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : lazyResolveHr,
-                    maxCount);
+                    maxCount, 0ull, 0ull, failureDetails);
                 return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
             }
             RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8, _ReturnAddress(),
-                FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount);
+                FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount, 0ull, 0ull, failureDetails);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
         }
         if (activeComputePso->translatedPlan->memory.Required() && !translatedPageDirectory) {

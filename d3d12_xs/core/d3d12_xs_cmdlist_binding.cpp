@@ -7,6 +7,7 @@
 #include "binding/compute_pso_demand.h"
 #include "binding/uav_shadow_copy.h"
 #include "cmdlist/cmdlist_core_internal.h"
+#include "device/device_internal.h"
 #include "translated_gfx/direct_bindless_shadow_sync.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "../translated/compute_resource_access.h"
@@ -22,6 +23,7 @@
 #include "../scarlett_sync_diagnostics.h"
 #include "../../common/reserve_for_append.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <shared_mutex>
@@ -30,6 +32,27 @@
 namespace pc_compat::d3d12_internal {
 
 void AddComputeTblUmaSubTicks(UINT64 texTicks, UINT64 bufTicks) noexcept;
+
+namespace binding_detail {
+void FormatComputeShaderHash32(
+    const scarlett_compute::ComputePipelineRegistry::Entry* pso, char (&outHex)[33]) noexcept;
+}
+
+void FormatDemandedComputeFailureDetails(
+    HRESULT resolveHr, const void* titlePso, const scarlett_compute::ComputePipelineRegistry::Entry* pso,
+    char (&details)[192]) noexcept
+{
+    char sourceSha[65] = "unknown";
+    const auto* source = pso && pso->translatedPlan ? &pso->translatedPlan->sourceSha256 : nullptr;
+    if (source && std::any_of(source->begin(), source->end(), [](auto byte) { return byte != 0u; })) {
+        device_detail::FormatSha256HexLower(source->data(), sourceSha);
+    }
+    char containerHash[33]{};
+    binding_detail::FormatComputeShaderHash32(pso, containerHash);
+    std::snprintf(details, sizeof(details),
+                  "resolveHr=0x%08lX computeTitlePso=%p csSourceSha256=%s csContainerHash128=%s",
+                  static_cast<DWORD>(resolveHr), const_cast<void*>(titlePso), sourceSha, containerHash);
+}
 
 using namespace binding_detail;
 using namespace cmdlist_binding_detail;
@@ -3253,6 +3276,8 @@ void ScarlettCommandList::DispatchCommon(
         self->activeDesktopDescriptorHeaps.data(), self->activeDesktopDescriptorHeapCount);
 
     if (computePipelineUnavailable) {
+        char failureDetails[192]{};
+        FormatDemandedComputeFailureDetails(demandPsoHr, curTitlePso, activeComputePso.get(), failureDetails);
         const bool pendingOrTimedOut =
             (demandPsoHr == E_PENDING || demandPsoHr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) &&
             activeComputePso && activeComputePso->pendingTranslation;
@@ -3272,12 +3297,12 @@ void ScarlettCommandList::DispatchCommon(
                 threadGroupCountX, threadGroupCountY, threadGroupCountZ);
             self->RecordFailure("DispatchX: demanded compute PSO timed out", Slot, caller,
                                 (demandPsoHr == E_PENDING) ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : demandPsoHr,
-                                threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+                                threadGroupCountX, threadGroupCountY, threadGroupCountZ, failureDetails);
             return;
         }
         self->RecordFailure("DispatchX: demanded compute PSO unavailable", Slot, caller,
                             FAILED(demandPsoHr) ? demandPsoHr : E_FAIL,
-                            threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+                            threadGroupCountX, threadGroupCountY, threadGroupCountZ, failureDetails);
         return;
     }
 
