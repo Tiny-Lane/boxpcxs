@@ -5300,8 +5300,8 @@ bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vec
         if (!finished || after.ready <= before.ready || after.cached <= before.cached ||
             after.prefetched != before.prefetched) {
             std::fprintf(stderr,
-                "FAIL: Tier-2 compute blob-warm sweep mismatch (done=%u ready=%llu->%llu cached=%llu->%llu pref=%llu->%llu)\n",
-                feederDone.load() ? 1u : 0u,
+                "FAIL: Tier-2 compute blob-warm sweep mismatch (drained=%u ready=%llu->%llu cached=%llu->%llu pref=%llu->%llu)\n",
+                finished ? 1u : 0u,
                 static_cast<unsigned long long>(before.ready),
                 static_cast<unsigned long long>(after.ready),
                 static_cast<unsigned long long>(before.cached),
