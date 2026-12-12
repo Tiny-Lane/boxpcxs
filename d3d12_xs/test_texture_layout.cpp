@@ -2641,6 +2641,8 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
         auto allMipsView = view;
         allMipsView.Texture2DArray.MipLevels = UINT_MAX;
         CHECK(BoundPackedAliasAllMipCount(reader, longerWriter.MipLevels, allMipsView) == 3u);
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, allMipsView));
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(longerWriter, reader, allMipsView));
         auto unboundedSlices = allMipsView;
         for (UINT count : {0u, 4u, UINT_MAX}) {
             unboundedSlices.Texture2DArray.ArraySize = count;
@@ -2682,14 +2684,20 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
         implicitWriter.Layout = implicitReader.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
         CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(implicitWriter, implicitReader, view));
 
-        view.Texture2DArray.MipLevels = UINT_MAX;
+        view.Texture2DArray.MipLevels = 0u;
         CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, view));
+        view.Texture2DArray.MipLevels = UINT_MAX;
+        CHECK(srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, view));
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, unboundedSlices));
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, implicitReader, view));
 
         auto oneSliceWriter = writer;
         auto oneSliceReader = reader;
         oneSliceWriter.DepthOrArraySize = oneSliceReader.DepthOrArraySize = 1u;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         view.Texture2D = {1u, 1u, 0u, 0.0f};
+        CHECK(srv_backing::PackedHdrAliasHasDifferentGuestSubresource(oneSliceWriter, oneSliceReader, view));
+        view.Texture2D.MipLevels = UINT_MAX;
         CHECK(srv_backing::PackedHdrAliasHasDifferentGuestSubresource(oneSliceWriter, oneSliceReader, view));
     }
 
