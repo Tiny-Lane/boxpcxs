@@ -2493,6 +2493,112 @@ bool CheckCoalescedFollowerPromotesOwner()
         published == std::array<unsigned, 3>{1u, 1u, 1u};
 }
 
+bool CheckCoalescedPublishWaitsForPriorCallback()
+{
+    pc_compat::scarlett_pipeline::GraphicsPipelineRegistry registry;
+    ComPtr<ID3D12PipelineState> pending;
+    if (FAILED(pc_compat::scarlett_pipeline::GraphicsPipelineView::CreatePending(
+            registry, nullptr, nullptr, IID_PPV_ARGS(pending.GetAddressOf())))) {
+        return false;
+    }
+
+    enum Stage : size_t { Cold, FirstPublish };
+    std::mutex lock;
+    std::condition_variable changed;
+    std::array<unsigned, 2> entered{};
+    std::array<bool, 2> released{};
+    std::array<unsigned, 2> delivered{};
+    unsigned duplicatePrepares = 0u;
+    bool exact = true;
+    const auto gate = [&](Stage stage) {
+        std::unique_lock guard(lock);
+        ++entered[stage];
+        changed.notify_all();
+        changed.wait(guard, [&] { return released[stage]; });
+    };
+    const auto release = [&](Stage stage) {
+        const std::lock_guard guard(lock);
+        released[stage] = true;
+        changed.notify_all();
+    };
+    const auto wait = [&](const auto& predicate) {
+        std::unique_lock guard(lock);
+        return changed.wait_for(guard, std::chrono::seconds(5), predicate);
+    };
+    const auto deliver = [&](unsigned caller, HRESULT hr, ID3D12PipelineState* built, bool fromCache, bool fromDedup) {
+        const std::lock_guard guard(lock);
+        exact = exact && hr == S_OK && built == pending.Get() && !fromCache && !fromDedup;
+        exact = exact && (caller == 0u || delivered[0] == 1u);
+        ++delivered[caller];
+        changed.notify_all();
+    };
+
+    AsyncPsoCompiler compiler(nullptr, 1u);
+    struct ReleaseGates {
+        std::mutex& lock;
+        std::condition_variable& changed;
+        std::array<bool, 2>& released;
+        ~ReleaseGates()
+        {
+            const std::lock_guard guard(lock);
+            released.fill(true);
+            changed.notify_all();
+        }
+    } cleanup{lock, changed, released};
+
+    const std::wstring key = L"C_test_coalesced_publish_gate";
+    PsoBuildExecutionOptions options{};
+    // An ordinary queued background job can be cancelled on teardown if the
+    // machine never has room to start cold work.
+    options.priority = PsoCompilePriority::BackgroundPrewarm;
+    PsoBuildPhaseCallbacks owner{};
+    owner.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) { return S_FALSE; };
+    owner.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+        gate(Cold);
+        out = pending;
+        return S_OK;
+    };
+    owner.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool fromCache, bool fromDedup) {
+        gate(FirstPublish);
+        deliver(0u, hr, built.Get(), fromCache, fromDedup);
+    };
+    if (compiler.SubmitPhased(key, std::move(owner), options) != S_FALSE ||
+        !wait([&] { return entered[Cold] != 0u; })) {
+        return false;
+    }
+
+    PsoBuildPhaseCallbacks follower{};
+    follower.prepare = [&](TranslatedPipelineLibrary*) {
+        const std::lock_guard guard(lock);
+        ++duplicatePrepares;
+        return S_OK;
+    };
+    follower.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out, bool&) {
+        out = pending;
+        return S_OK;
+    };
+    follower.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool fromCache, bool fromDedup) {
+        deliver(1u, hr, built.Get(), fromCache, fromDedup);
+    };
+    if (compiler.SubmitPhased(key, std::move(follower), options) != S_FALSE) return false;
+    {
+        const std::lock_guard guard(lock);
+        if (entered[Cold] != 1u || entered[FirstPublish] || delivered[0] || delivered[1]) return false;
+    }
+    release(Cold);
+
+    // Reaching the first publish callback proves compileAndStore has returned.
+    if (!wait([&] { return entered[FirstPublish] != 0u; })) return false;
+    {
+        const std::lock_guard guard(lock);
+        if (entered[FirstPublish] != 1u || delivered[0] || delivered[1] || duplicatePrepares) return false;
+    }
+    release(FirstPublish);
+    if (!wait([&] { return delivered[0] && delivered[1]; }) || FAILED(compiler.Shutdown())) return false;
+    return exact && !duplicatePrepares && entered[Cold] == 1u && entered[FirstPublish] == 1u &&
+        delivered == std::array<unsigned, 2>{1u, 1u};
+}
+
 bool CheckUrgentDemandCoalescingAndTelemetryParity(
     ID3D12Device* device,
     const std::vector<uint8_t>& csBytecode)
@@ -5531,6 +5637,11 @@ int main(int argc, char** argv)
          "A demand by a late follower key promotes its canonical PSO owner",
          [&](const tr::CaseContext&) {
              return wrap(CheckCoalescedFollowerPromotesOwner(), "late follower could not promote owner");
+         }},
+        {"coalesced_publish_waits_for_prior_callback", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "A coalesced async caller is notified after the preceding publish callback",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckCoalescedPublishWaitsForPriorCallback(), "coalesced publish order incorrect");
          }},
         {"urgent_demand_coalescing_and_telemetry_parity", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Urgent PSO demand coalescing and telemetry parity",
