@@ -202,6 +202,20 @@ inline constexpr bool UsesDepthStencilPlaneFootprint(
            textureFormat == DXGI_FORMAT_R32G8X24_TYPELESS;
 }
 
+inline bool IsNv12WholePlaneReadback(
+    const D3D12_TEXTURE_COPY_LOCATION& dest, const D3D12_RESOURCE_DESC& dstDesc,
+    const D3D12_TEXTURE_COPY_LOCATION& source, const D3D12_RESOURCE_DESC& srcDesc,
+    UINT x, UINT y, UINT z, const D3D12_BOX* sourceBox) noexcept
+{
+    return dest.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
+           dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+           source.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+           srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+           srcDesc.Format == DXGI_FORMAT_NV12 && srcDesc.SampleDesc.Count == 1u &&
+           (srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 &&
+           x == 0u && y == 0u && z == 0u && !sourceBox;
+}
+
 } // namespace detail
 
 // Typed Desktop D3D12 commands. A caller must establish its own ABI before
@@ -251,8 +265,10 @@ public:
         return S_OK;
     }
 
+    // Only opt in after verifying the original endpoints are native and the destination heap is READBACK.
     HRESULT CopyTextureRegion(D3D12_TEXTURE_COPY_LOCATION dest, UINT x, UINT y, UINT z,
-                              D3D12_TEXTURE_COPY_LOCATION source, const D3D12_BOX* sourceBox)
+                              D3D12_TEXTURE_COPY_LOCATION source, const D3D12_BOX* sourceBox,
+                              bool allowNativeNv12Readback = false)
     {
         ID3D12Resource* const rawSource = source.pResource;
         dest.pResource = ScarlettResource::Unwrap(dest.pResource);
@@ -278,19 +294,22 @@ public:
         const DXGI_FORMAT srcFmt = (source.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
             ? source.PlacedFootprint.Footprint.Format
             : srcDesc.Format;
-        const bool planeFootprint = detail::UsesDepthStencilPlaneFootprint(dest.Type, dstFmt, source.Type, srcFmt);
+        const bool nativeNv12Readback = allowNativeNv12Readback && knownDevice_ &&
+            detail::IsNv12WholePlaneReadback(dest, dstDesc, source, srcDesc, x, y, z, sourceBox);
+        const bool planeFootprint = nativeNv12Readback ||
+            detail::UsesDepthStencilPlaneFootprint(dest.Type, dstFmt, source.Type, srcFmt);
         if (!planeFootprint && !detail::AreTextureRegionCopyFormatsCompatible(dstFmt, srcFmt)) {
             return E_INVALIDARG;
         }
         if (!SameDevicePair(dest.pResource, source.pResource)) return E_INVALIDARG;
         if (planeFootprint) {
-            // Desktop D3D12 copies a depth/stencil plane as an entire subresource.
+            // Both selected-plane paths require a whole subresource.
             if (x || y || z || sourceBox) return E_INVALIDARG;
             const auto& texture = dstPlaced ? source : dest;
             const auto& textureDesc = dstPlaced ? srcDesc : dstDesc;
             const auto& buffer = dstPlaced ? dest : source;
             const auto& bufferDesc = dstPlaced ? dstDesc : srcDesc;
-            if (!ValidDepthStencilPlaneFootprint(texture, textureDesc, buffer.PlacedFootprint, bufferDesc.Width)) {
+            if (!ValidSelectedPlaneFootprint(texture, textureDesc, buffer.PlacedFootprint, bufferDesc.Width)) {
                 return E_INVALIDARG;
             }
         }
@@ -428,10 +447,10 @@ public:
 private:
     static constexpr size_t kMruWindow = 8u;
 
-    bool ValidDepthStencilPlaneFootprint(const D3D12_TEXTURE_COPY_LOCATION& texture,
-                                        const D3D12_RESOURCE_DESC& textureDesc,
-                                        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& placed,
-                                        UINT64 bufferBytes) const
+    bool ValidSelectedPlaneFootprint(const D3D12_TEXTURE_COPY_LOCATION& texture,
+                                     const D3D12_RESOURCE_DESC& textureDesc,
+                                     const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& placed,
+                                     UINT64 bufferBytes) const
     {
         if (textureDesc.SampleDesc.Count != 1u) return false;
         Microsoft::WRL::ComPtr<ID3D12Device> fetchedDevice;

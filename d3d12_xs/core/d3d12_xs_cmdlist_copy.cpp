@@ -1183,8 +1183,14 @@ void CopyTextureRegionCommon(
                             }
                             return nullptr;
                         };
-                        const bool planeFootprint = pc_compat::native_transfer::detail::UsesDepthStencilPlaneFootprint(
-                            dstNativeLoc.Type, dstFmt, srcNativeLoc.Type, srcFmt);
+                        const auto* const nativeSourceBox = hasBox ? &boxSnap : nullptr;
+                        const bool allowNativeNv12Readback = !dstProxy && !srcProxy && !usedCpuStagedSrc &&
+                            dstHeap.Type == D3D12_HEAP_TYPE_READBACK && self->cachedDesktopDevice &&
+                            pc_compat::native_transfer::detail::IsNv12WholePlaneReadback(
+                                dstNativeLoc, dstDesc, srcNativeLoc, srcDesc, dstX, dstY, dstZ, nativeSourceBox);
+                        const bool planeFootprint = allowNativeNv12Readback ||
+                            pc_compat::native_transfer::detail::UsesDepthStencilPlaneFootprint(
+                                dstNativeLoc.Type, dstFmt, srcNativeLoc.Type, srcFmt);
                         // Recorder validates the exact native plane footprint before it records anything.
                         if (!planeFootprint &&
                             !pc_compat::native_transfer::detail::AreTextureRegionCopyFormatsCompatible(dstFmt, srcFmt)) {
@@ -1234,7 +1240,7 @@ void CopyTextureRegionCommon(
                                  barrierCtx.HasWork() ? &barrierCtx : nullptr,
                                  self->cachedDesktopDevice.Get())
                                  .CopyTextureRegion(dstNativeLoc, dstX, dstY, dstZ,
-                                                    srcNativeLoc, hasBox ? &boxSnap : nullptr);
+                                                    srcNativeLoc, nativeSourceBox, allowNativeNv12Readback);
                         barrierCtx.Restore(self->desktop.Get());
                         if (SUCCEEDED(hr)) {
                             if (copy_detail::IsBufferCached(dstNative, side)) {
