@@ -5282,19 +5282,20 @@ bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vec
             (void)compiler->Shutdown();
             return false;
         }
+        const auto runSweep = [&](LazyComputePsoRegistry& registry, bool all, uint64_t expectedQueued) {
+            std::atomic<bool> feederDone{false};
+            registry.StartKnownComputePrewarm(device, pack, lib, compiler, kDefaultRejectFeatureMask,
+                [&]() noexcept { feederDone.store(true, std::memory_order_release); }, all);
+            const bool done = waitUntil([&] {
+                const auto cur = SnapshotComputePrewarmProgress();
+                return feederDone.load(std::memory_order_acquire) &&
+                    cur.queued >= expectedQueued && cur.outstanding == 0u;
+            }, 5000u);
+            registry.StopKnownComputePrewarm(device);
+            return done;
+        };
         const ComputePrewarmProgress before = SnapshotComputePrewarmProgress();
-        std::atomic<bool> feederDone{false};
-        LazyComputePsoRegistry::Global().StartKnownComputePrewarm(
-            device, pack, lib, compiler, kDefaultRejectFeatureMask,
-            [&]() noexcept { feederDone.store(true, std::memory_order_release); },
-            /*allowAllPackBlobWarm=*/true);
-        const bool finished = waitUntil([&] {
-            const auto cur = SnapshotComputePrewarmProgress();
-            return feederDone.load(std::memory_order_acquire) &&
-                cur.queued > before.queued &&
-                cur.outstanding == 0u;
-        }, 5000u);
-        LazyComputePsoRegistry::Global().StopKnownComputePrewarm(device);
+        const bool finished = runSweep(LazyComputePsoRegistry::Global(), true, before.queued + 1u);
         const ComputePrewarmProgress after = SnapshotComputePrewarmProgress();
         if (!finished || after.ready <= before.ready || after.cached <= before.cached ||
             after.prefetched != before.prefetched) {
@@ -5307,6 +5308,51 @@ bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vec
                 static_cast<unsigned long long>(after.cached),
                 static_cast<unsigned long long>(before.prefetched),
                 static_cast<unsigned long long>(after.prefetched));
+            coord.Disarm();
+            (void)compiler->Shutdown();
+            return false;
+        }
+
+        // Keep the same prepared cache hit, but register the title handle before
+        // either stimulus. Each arm has a separate registry and starts without history.
+        const auto checkRegistered = [&](bool explicitAll) {
+            LazyComputePsoRegistry registry;
+            int titlePso = 0;
+            const auto base = SnapshotComputePrewarmProgress();
+            LazyComputeDescriptor desc{entry, ComPtr<ID3D12Device>(device), &pack, lib, compiler};
+            if (lib->IsWarmLibrary() || lib->IsWarmCompute(sha) || base.outstanding != 0u ||
+                !registry.RegisterLazy(&titlePso, std::move(desc))) {
+                return false;
+            }
+            const auto registered = SnapshotComputePrewarmProgress();
+            if (registered.queued != base.queued || registered.outstanding != 0u) return false;
+
+            if (explicitAll) {
+                if (!runSweep(registry, false, base.queued) ||
+                    SnapshotComputePrewarmProgress().queued != base.queued ||
+                    !runSweep(registry, true, base.queued + 1u)) {
+                    return false;
+                }
+            } else {
+                registry.PromotePrewarmOnBind(&titlePso);
+                registry.PromotePrewarmOnBind(&titlePso);
+                if (!waitUntil([&] {
+                    const auto progress = SnapshotComputePrewarmProgress();
+                    return progress.queued > base.queued && progress.outstanding == 0u;
+                }, 5000u)) return false;
+            }
+
+            const auto ready = SnapshotComputePrewarmProgress();
+            const bool readyOnce = ready.queued == base.queued + 1u && ready.ready == base.ready + 1u &&
+                ready.cached == base.cached + 1u && ready.compiled == base.compiled &&
+                ready.prefetched == base.prefetched;
+            if (!readyOnce || !explicitAll) return readyOnce;
+            const auto materialized = registry.ResolveOnBind(&titlePso);
+            return materialized && materialized->pipeline && materialized->loadedFromCache &&
+                SnapshotComputePrewarmProgress().queued == ready.queued;
+        };
+        if (!checkRegistered(false) || !checkRegistered(true)) {
+            std::fprintf(stderr, "FAIL: cold registration, bind, or explicit Tier-2 compute admission mismatch\n");
             coord.Disarm();
             (void)compiler->Shutdown();
             return false;
