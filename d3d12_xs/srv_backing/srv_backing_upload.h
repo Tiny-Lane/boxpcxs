@@ -598,7 +598,8 @@ inline UINT64 RoundUploadRecycleBucketBytes(UINT64 allocBytes) noexcept
         return allocBytes;
     }
     if (allocBytes >= kMaxBucketBytes) {
-        return kMaxBucketBytes;
+        // The largest rounded bucket is not a limit on dedicated backing.
+        return allocBytes;
     }
     if (allocBytes <= 1024ull * 1024ull) {
         UINT64 b = kMinBucketBytes;
