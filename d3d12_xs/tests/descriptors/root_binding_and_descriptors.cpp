@@ -634,6 +634,24 @@ int RunHalfViewAndCrossThreadCbvActiveSharing()
         std::puts("FAIL: DESC-SHARE-01 changed CBV aliased an unsubmitted half-view lease");
         return 1;
     }
+    // Explicit half slots can extend the table, but not past the guest heap.
+    const UINT64 extendedHandle = tblHandle + inc;
+    const std::array<uint32_t, 1u> extendedHalfSlot{1u};
+    const std::array<uint32_t, 1u> outOfBoundsHalfSlot{kLogicalSlots - (tblIdx + 1u)};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuExtended{};
+    ComPtr<Bridge::DynamicTableLease> extendedLease;
+    UINT resolved = 0u;
+    if (FAILED(bridge.CreateShaderResourceView(structBuf.Get(), &typedHalfSrv,
+                    {static_cast<SIZE_T>(extendedHandle + inc)})) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(extendedHandle, 1u, gpuExtended, nullptr, nullptr, nullptr,
+                    &extendedLease, true, true, extendedHalfSlot, &resolved)) ||
+        !extendedLease || resolved != 2u || extendedLease->Count() != 2u ||
+        bridge.ResolveGpuTableForTranslated(extendedHandle, 1u, gpuExtended, nullptr, nullptr, nullptr,
+                    &extendedLease, true, true, outOfBoundsHalfSlot, &resolved) != E_INVALIDARG ||
+        extendedLease || gpuExtended.ptr || resolved) {
+        std::puts("FAIL: DESC-SHARE-01 explicit half slots must extend the table within the heap");
+        return 1;
+    }
     std::puts("PASS: DESC-SHARE-01 cross-thread CBV L2 immediate publish and half-view active lease sharing");
     return 0;
 }

@@ -5022,14 +5022,14 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             PreRestagedCbvView(peekCbvs.data(), cbvCount));
     };
 
-    if (!halfViewRelSlots.empty() && matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+    // The span check above already covers every requested half-view slot.
+    if (!halfViewRelSlots.empty()) {
         const bool useMirror = cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
             matchedHeap->mirrorXboxCpu_ && matchedHeap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken);
         CpuMirrorRecordStore* const mirrorStore =
             useMirror ? cpuMirrorStorePtr_.load(std::memory_order_acquire) : nullptr;
         bool needsHalfViewLease = false;
         bool allHalfSlotsVerifiedNoTwin = true;
-        UINT requiredHalfLeaseSpan = clampedCount;
         for (const uint32_t relIdx : halfViewRelSlots) {
             const UINT srcSlot = index + relIdx;
             bool slotNeedsTwin = false, slotVerified = false;
@@ -5092,9 +5092,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
             if (slotNeedsTwin) {
                 needsHalfViewLease = true;
-                if (relIdx + 1u > requiredHalfLeaseSpan) {
-                    requiredHalfLeaseSpan = (std::min)(logicalRemaining, relIdx + 1u);
-                }
             } else if (!slotVerified) {
                 allHalfSlotsVerifiedNoTwin = false;
             }
@@ -5102,23 +5099,22 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         if (!needsHalfViewLease && allHalfSlotsVerifiedNoTwin) effectiveHalfViewRelSlots = {};
         if (needsHalfViewLease) {
             if (!matchedHeap->dynamicPool_ || !outLease) return recordResolveFailure("half_view_no_lease", E_OUTOFMEMORY);
-            if (requiredHalfLeaseSpan > matchedHeap->dynamicPool_->capacity) {
+            if (clampedCount > matchedHeap->dynamicPool_->capacity) {
                 return recordResolveFailure("half_view_span_too_large", E_OUTOFMEMORY);
             }
-            if (useMirror && requiredHalfLeaseSpan <= kSmallMirroredTableMax) {
+            if (useMirror && clampedCount <= kSmallMirroredTableMax) {
                 std::array<CpuMirrorToken, kSmallMirroredTableMax> halfTokens{};
-                if (ReadCpuMirrorTokenRange(*matchedHeap, index, requiredHalfLeaseSpan, halfTokens.data())) {
-                    clampedCount = requiredHalfLeaseSpan;
+                if (ReadCpuMirrorTokenRange(*matchedHeap, index, clampedCount, halfTokens.data())) {
                     return resolveSmallMirroredLease(halfTokens.data(), nullptr, 0u, "half_view_lease_oom");
                 }
             }
             ComPtr<DynamicTableLease> halfLease = LeaseDynamicViews(
-                *matchedHeap, requiredHalfLeaseSpan, false, &allocationFailure, allowFallbackShrink);
+                *matchedHeap, clampedCount, false, &allocationFailure, allowFallbackShrink);
             if (!halfLease) {
                 failedPoolLeaseReq = allocationFailure.requested;
-                return recordResolveFailure("half_view_lease_oom", E_OUTOFMEMORY, requiredHalfLeaseSpan);
+                return recordResolveFailure("half_view_lease_oom", E_OUTOFMEMORY, clampedCount);
             }
-            if (useMirror) return populateMirroredLease(halfLease, requiredHalfLeaseSpan, nullptr, 0u);
+            if (useMirror) return populateMirroredLease(halfLease, clampedCount, nullptr, 0u);
             const UINT dynBase = halfLease->BaseIndex();
             bool anyNonZeroStride = false;
             std::vector<uint32_t> leaseStrides;
@@ -5126,14 +5122,14 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const ScarlettResourceAddressRegistry* const halfVaReg =
                 halfMappedVa ? resourceRegistry_.get() : nullptr;
             try {
-                leaseStrides.resize(requiredHalfLeaseSpan, 0u);
-                std::vector<std::shared_ptr<const NativeView>> slotViews(requiredHalfLeaseSpan);
+                leaseStrides.resize(clampedCount, 0u);
+                std::vector<std::shared_ptr<const NativeView>> slotViews(clampedCount);
                 if (!snapshotNativeLease(*halfLease.Get(), leaseStrides, slotViews)) {
-                    return recordResolveFailure("half_view_pending_native", E_PENDING, requiredHalfLeaseSpan);
+                    return recordResolveFailure("half_view_pending_native", E_PENDING, clampedCount);
                 }
                 // A half view can allocate a raw twin shadow. Its retained
                 // source view is now immutable, so no source stripe is needed.
-                for (UINT i = 0u; i < requiredHalfLeaseSpan; ++i) {
+                for (UINT i = 0u; i < clampedCount; ++i) {
                     const auto& slotView = slotViews[i];
                     if (halfMappedVa && (dynBase + i) < Heap::kLiveViewAddressEntries) {
                         halfMappedVa[dynBase + i] = slotView ? ComputeNativeViewTitleVa(*slotView, halfVaReg) : 0ull;
@@ -5159,7 +5155,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
             if (mapped && anyNonZeroStride) {
                 halfLease->hasNonZeroStride_ = true;
-                for (UINT i = 0u; i < requiredHalfLeaseSpan; ++i) {
+                for (UINT i = 0u; i < clampedCount; ++i) {
                     const UINT dstSlot = dynBase + i;
                     if (dstSlot < Heap::kLiveStrideTableDwords) mapped[dstSlot] = leaseStrides[i];
                 }
