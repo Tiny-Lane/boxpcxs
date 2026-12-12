@@ -1205,6 +1205,8 @@ pub enum View<'a> {
     Cube(u32, u16, &'a [[f32; 4]]),
     /// An RGBA32F cube-array SRV (face size, mip count, cube count, texels in D3D subresource order).
     CubeArray(u32, u16, u16, &'a [[f32; 4]]),
+    /// An R32_UINT volume SRV (width, height, depth, two mip levels in Z/Y/X order).
+    UintVolume(u32, u32, u16, [&'a [u32]; 2]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
     /// An RGBA32F texture UAV (width, height), zeroed.
@@ -1472,6 +1474,77 @@ impl Host {
                             at,
                         );
                         keep.push(tex);
+                    }
+                    View::UintVolume(w, h, depth, levels) => {
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                            Width: u64::from(w),
+                            Height: h,
+                            DepthOrArraySize: depth,
+                            MipLevels: 2,
+                            Format: DXGI_FORMAT_R32_UINT,
+                            SampleDesc: sample,
+                            ..Default::default()
+                        };
+                        let tex = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let mut layouts = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+                        let mut rows = [0u32; 2];
+                        let mut bytes = 0;
+                        dev.GetCopyableFootprints(
+                            &desc, 0, 2, 0, Some(layouts.as_mut_ptr()),
+                            Some(rows.as_mut_ptr()), None, Some(&mut bytes),
+                        );
+                        let upload = make(
+                            D3D12_HEAP_TYPE_UPLOAD,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                        )?;
+                        let mut p = std::ptr::null_mut();
+                        upload.Map(0, None, Some(&mut p)).map_err(err)?;
+                        for (mip, (layout, words)) in layouts.into_iter().zip(levels).enumerate() {
+                            let fp = layout.Footprint;
+                            let columns = fp.Width as usize;
+                            let row_count = rows[mip] as usize * fp.Depth as usize;
+                            assert_eq!(words.len(), columns * row_count);
+                            for (row, src) in words.chunks_exact(columns).enumerate() {
+                                std::ptr::copy_nonoverlapping(
+                                    src.as_ptr().cast::<u8>(),
+                                    p.cast::<u8>().add(layout.Offset as usize + row * fp.RowPitch as usize),
+                                    std::mem::size_of_val(src),
+                                );
+                            }
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&upload),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: layout },
+                            };
+                            let mut dst = subresource(&tex);
+                            dst.Anonymous.SubresourceIndex = mip as u32;
+                            list.CopyTextureRegion(&dst, 0, 0, 0, &from, None);
+                        }
+                        upload.Unmap(0, None);
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_UINT,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture3D: D3D12_TEX3D_SRV {
+                                    MipLevels: u32::from(desc.MipLevels),
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateShaderResourceView(&tex, Some(&srv), at);
+                        keep.extend([upload, tex]);
                     }
                     View::RawUav(_) | View::HalfUav(_) => {
                         // (dwords, format, elements, flags)

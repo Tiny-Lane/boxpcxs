@@ -4820,6 +4820,17 @@ mod barycentric_tests {
 
     #[test]
     fn integer_image_load_and_store_lowering_cases() {
+        check_integer_image_load_and_store_lowering(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an exclusive native D3D12 hardware test slot"]
+    fn r32_uint_volume_load_mips_native_bits() {
+        check_integer_image_load_and_store_lowering(true);
+    }
+
+    fn check_integer_image_load_and_store_lowering(native_volume: bool) {
         let build_store_cs = |body: &[u32]| -> HostShader {
             // s0: root constant selector; s2: UAV texture table -> s[8:15].
             // v0 stays threadIdInGroup.x (runtime value), v1 = 0.
@@ -4898,17 +4909,26 @@ mod barycentric_tests {
             ];
             if (image >> 3) & 7 == 2 {
                 words.extend_from_slice(&[
-                    0x7E06_0280, // v_mov_b32 v3, 0 (Z)
+                    // The native oracle reads Z=1 for mip0 and Z=0 for mip1.
+                    0x7E06_0280 | u32::from(native_volume && image == 0xF000_0110),
                     0x7E08_0281, // v_mov_b32 v4, 1 (LOD for image_load_mip)
                 ]);
             }
             words.extend_from_slice(&[image, 0x0004_0501]);
             words.extend_from_slice(body);
-            words.extend_from_slice(&[
-                0xE070_0000,
-                0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
-                0xBF81_0000, // s_endpgm
-            ]);
+            if native_volume {
+                words.extend_from_slice(&[
+                    0x340C_0082, // v_lshlrev_b32 v6, 2, v0 (one DWORD per thread)
+                    0xE070_1000,
+                    0x8002_0506, // buffer_store_dword v5, v6, s[8:11], 0 offen
+                ]);
+            } else {
+                words.extend_from_slice(&[
+                    0xE070_0000,
+                    0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+                ]);
+            }
+            words.push(0xBF81_0000); // s_endpgm
             let native = crate::native::NativeProgram {
                 stage: HwStage::Cs,
                 wave64: false,
@@ -4955,7 +4975,7 @@ mod barycentric_tests {
                 ],
                 io: crate::native::StageIo::Cs(crate::native::ComputeIo {
                     rsrc2: 7 << 1,
-                    threads: [32, 1, 1],
+                    threads: [if native_volume { 4 } else { 32 }, 1, 1],
                 }),
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };
@@ -4982,6 +5002,61 @@ mod barycentric_tests {
             validate(&shader);
             Ok(shader)
         };
+        #[cfg(windows)]
+        if native_volume {
+            use super::host::{Dispatch, Host, Root, View};
+            use windows::Win32::Graphics::Dxgi::{
+                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+            };
+
+            // Encode the output so the zero texel cannot pass by leaving the zeroed UAV unwritten.
+            const OUTPUT_XOR: u32 = 0xA5A5_5A5A;
+            const KEEP_BITS: [u32; 2] = [0x3A0A_0AFF, OUTPUT_XOR]; // v_xor_b32 v5, literal, v5
+            let expected0 = [u32::MAX, 0x10, 0x8123_4567, 0];
+            let expected1 = [0x8123_4567, 0, u32::MAX, 0x10];
+            let mut mip0 = [0x1357_9BDF; 8 * 2 * 2];
+            mip0[16..20].copy_from_slice(&expected0); // x=0..3, y=0, z=1
+            let mut views = vec![View::RawUav(4)]; // output at slot 0
+            views.extend((1..10).map(|_| View::Cbv(&[0])));
+            views.push(View::UintVolume(8, 2, 2, [&mip0, &expected1])); // root 1 / DWORD 80
+
+            let _gpu = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1"));
+            let host = Host::new(false).expect("native SM 6.6 hardware device");
+            // SAFETY: DXGI and device queries use initialized COM handles.
+            let adapter = unsafe {
+                let luid = host.device.GetAdapterLuid();
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+                factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid).unwrap().GetDesc1().unwrap()
+            };
+            assert_eq!(adapter.Flags & 2, 0, "native integer oracle must not use WARP");
+
+            let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+                .expect("DXIL validator for the native oracle");
+            for (mip, op, expected) in [(0, 0xF000_0110, expected0), (1, 0xF004_0110, expected1)] {
+                let mut shader = build_load_cs(&KEEP_BITS, op, 320, Some((1, 80))).unwrap();
+                assert!(shader.root_cbvs.is_empty() && shader.root_srvs.is_empty() && shader.root_uavs.is_empty());
+                assert!(shader.user_data.iter().any(|u| (u.root, u.slot) == (RootType::Table, 0)));
+                assert!(shader.user_data.iter().any(|u| (u.root, u.slot) == (RootType::Table, 1)));
+                validator.validate(&mut shader.dxil).unwrap();
+                let (root, pso) = host.compute_pipeline(&shader).unwrap();
+                let out = host.dispatch(&root, &pso, &Dispatch {
+                    // Both title tables use base 0; the nonzero offset is in the texture load.
+                    roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords() as usize]))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                }).unwrap();
+                assert_eq!(out, vec![expected.map(|word| word ^ OUTPUT_XOR).to_vec()]);
+                eprintln!(
+                    "Native R32_UINT Texture3D mip {mip}: slot=10, dxil_blake3_prefix={}, bytes={}, adapter={:08x}:{:08x}, bits={expected:08x?}",
+                    super::lower::blake3_hash16(&shader.dxil), shader.dxil.len(),
+                    adapter.AdapterLuid.HighPart as u32, adapter.AdapterLuid.LowPart,
+                );
+            }
+            return;
+        }
+
         let load_2d = 0xF000_0108; // image_load, first component, 2D
 
         // 1) Integer-consuming image_load (v_lshrrev_b32 or v_cmp_gt_u32 depth != 0)
