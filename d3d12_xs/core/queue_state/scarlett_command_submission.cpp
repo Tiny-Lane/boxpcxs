@@ -1871,8 +1871,11 @@ void ScarlettCommandSubmission::ExecuteAndReleaseBatches(std::vector<Batch>& bat
             batch.deferredWritesInlineRetire = false;
             if (st->inlineDeferredBatches.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
                 std::lock_guard<std::mutex> execLock(st->completionExecMutex);
-                st->cancelledDeferredRanges.clear();
-                st->deferredCancelAllGeneration = 0ull;
+                // Another inline batch may have acquired a cancellation since the last decrement.
+                if (st->inlineDeferredBatches.load(std::memory_order_acquire) == 0u) {
+                    st->cancelledDeferredRanges.clear();
+                    st->deferredCancelAllGeneration = 0ull;
+                }
             }
         }
     }
