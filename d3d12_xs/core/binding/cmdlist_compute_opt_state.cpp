@@ -8,6 +8,7 @@
 #include "../../translated/compute_resource_access.h"
 #include "binding_internal.h"
 #include "pre_resolved_binding.h"
+#include "../cmdlist/cmdlist_barriers_state.h"
 #include "../cmdlist/cmdlist_core_internal.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "uav_shadow_copy.h"
@@ -729,6 +730,13 @@ try {
         for (UINT slice = view.firstSlice; slice < endSlice; ++slice) {
             for (UINT mip = view.firstMip; mip < endMip; ++mip) {
                 const UINT sub = mip + slice * mips + view.plane * mips * slices;
+                if (view.write && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+                    const auto host = cmdlist_barrier_state::QueryResourceHostState(list, resource, sub);
+                    if (host.trackedStatefulTransition && !host.splitTransitionInFlight && host.state == state) {
+                        // A title barrier already put this mip in UAV. Do not give it a COMMON restore.
+                        continue;
+                    }
+                }
                 const HRESULT hr = list.textureStates.Ensure(*list.desktop.Get(), *device, *resource, sub, state);
                 if (FAILED(hr)) return hr;
             }
