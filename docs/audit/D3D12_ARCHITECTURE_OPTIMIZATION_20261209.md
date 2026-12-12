@@ -1,6 +1,6 @@
 # BoxPCXS D3D12 架构优化报告
 
-> 源码核查至 `main@c314a11`（含延迟发布原因分类、登记代次归因计数、A06 子步骤计时、跨 VA 纹理共享准入证明、关闭探针预留 HDR 槽位、Held 离线归因修正与 support 组件 Deploy 开关补齐）。实机性能以各会话的实际 DLL 和 Shader Pack 版本为准。渲染和流式正确性见[运行时问题](D3D12_RUNTIME_REWORK_20261208.md)，跨仓 ABI 见[宽派发](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。
+> 源码核查至 `main@b5ee192c`（含延迟发布原因分类、登记代次归因计数、A06 子步骤计时、跨 VA 纹理共享准入证明、关闭探针预留 HDR 槽位、Held 离线归因修正、support 组件 Deploy 开关补齐、Texture3D UAV 显式状态保持、部分刷新仅上传已验证驻留 mip、guest 计算线程组与描述符重绑定批处理）。实机性能以各会话的实际 DLL 和 Shader Pack 版本为准。渲染和流式正确性见[运行时问题](D3D12_RUNTIME_REWORK_20261208.md)，跨仓 ABI 见[宽派发](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。
 
 ## 1. 核心不变量与保护边界
 
