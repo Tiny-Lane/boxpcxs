@@ -375,6 +375,7 @@ struct UmaTextureLifecycleHelper {
         void* evictCtx = nullptr;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedRetired;
         UINT64 droppedTexBytes = 0ull, droppedBufBytes = 0ull;
+        std::shared_ptr<PhysicalMemoryAccount> budget;
         {
             std::lock_guard<std::mutex> lock(self.mutex_);
             evictFn = self.textureEvictionFn_;
@@ -389,6 +390,7 @@ struct UmaTextureLifecycleHelper {
                     self.RetireResourceLocked(std::move(r), b, true,
                         &droppedRetired, &droppedTexBytes, &droppedBufBytes);
                 }
+                if (droppedTexBytes || droppedBufBytes) budget = self.vramBudget_;
             }
             self.umaTextureBytes_ = TextureContentStore::Instance().SnapshotLiveBytes(&self);
             self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
@@ -397,6 +399,10 @@ struct UmaTextureLifecycleHelper {
         if (evictFn && resourcePtr) {
             ScarlettDescriptorBridge::ScopedEvictionEpochBatch epochBatch;
             evictFn(evictCtx, resourcePtr);
+        }
+        if (budget) {
+            if (droppedTexBytes) budget->RecordSrvTextureFree(droppedTexBytes);
+            if (droppedBufBytes) budget->RecordStagingFree(droppedBufBytes);
         }
     }
 
@@ -794,6 +800,7 @@ struct UmaTextureLifecycleHelper {
             // Retire immediately-dropped resources safely through retiredResources_ so in-flight GPU lists finish.
             std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> overflowRetired;
             UINT64 overflowTexBytes = 0ull, overflowBufBytes = 0ull;
+            std::shared_ptr<PhysicalMemoryAccount> overflowBufBudget;
             {
                 std::lock_guard<std::mutex> lock(self.mutex_);
                 if (!droppedDead.empty()) {
@@ -814,8 +821,10 @@ struct UmaTextureLifecycleHelper {
                         self.RetireResourceLocked(std::move(r), b, true, &overflowRetired, &overflowTexBytes, &overflowBufBytes);
                     }
                 }
+                if (overflowBufBytes) overflowBufBudget = self.vramBudget_;
             }
             overflowRetired.clear();
+            if (overflowBufBudget) overflowBufBudget->RecordStagingFree(overflowBufBytes);
             if (upBudget) {
                 if (!reusedFromStore && upVramBytes > 0ull) upBudget->RecordSrvTextureAlloc(upVramBytes);
                 if (overflowTexBytes > 0ull) upBudget->RecordSrvTextureFree(overflowTexBytes);
@@ -1660,6 +1669,7 @@ struct UmaTextureLifecycleHelper {
         if (!droppedSuperseded.empty()) {
             std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> overflowRetired;
             UINT64 overflowTexBytes = 0ull, overflowBufBytes = 0ull;
+            std::shared_ptr<PhysicalMemoryAccount> supBudget;
             {
                 std::lock_guard<std::mutex> lock(self.mutex_);
                 const UINT64 perBytes = droppedSupersededBytes / droppedSuperseded.size();
@@ -1669,10 +1679,12 @@ struct UmaTextureLifecycleHelper {
                     rem = (rem >= b) ? (rem - b) : 0ull;
                     self.RetireResourceLocked(std::move(r), b, true, &overflowRetired, &overflowTexBytes, &overflowBufBytes);
                 }
+                supBudget = self.vramBudget_;
             }
             overflowRetired.clear();
-            if (auto supBudget = SnapshotAccount(self)) {
+            if (supBudget) {
                 if (overflowTexBytes > 0ull) supBudget->RecordSrvTextureFree(overflowTexBytes);
+                if (overflowBufBytes > 0ull) supBudget->RecordStagingFree(overflowBufBytes);
                 SyncBudgetKeptCacheBytes(&self, supBudget);
             }
         }
