@@ -2324,7 +2324,7 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                         }
                         bool alreadyArmed = false;
                         for (const auto& w : armedWatches) {
-                            if (w.fence.Get() == b.fence.Get() && w.value <= b.value) {
+                            if (w.fence.Get() == b.fence.Get() && completed < w.value && w.value <= b.value) {
                                 alreadyArmed = true;
                                 break;
                             }
