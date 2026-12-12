@@ -5860,15 +5860,31 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
     }
 
     const D3D12_COMMAND_QUEUE_DESC queueDesc{D3D12_COMMAND_LIST_TYPE_COMPUTE};
+    using CreateListX = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    const auto createListX = std::bit_cast<CreateListX>(devVt[0x248 / sizeof(FARPROC)]);
+    // Explicit title pool list; the standard list view is not an oracle for
+    // binding the title output VA through SetComputeRootUavX.
+    const ScarlettCommandListDesc listDesc{queueDesc.Type, 6u, 0u, 0u};
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
     if (FAILED(shim->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
         FAILED(shim->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(&allocator))) ||
-        FAILED(shim->CreateCommandList(0u, queueDesc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+        FAILED(createListX(shim.Get(), &listDesc, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
         FAILED(desktop->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
-        return CaseResult::Fail("cannot create the shim dispatch queue and list");
+        return CaseResult::Fail("cannot create the shim dispatch queue and title pool list");
+    }
+    const HRESULT initialCloseHr = list->Close();
+    const bool initialCloseClean = noErrors();
+    if (FAILED(initialCloseHr) || !initialCloseClean) {
+        std::printf("NV12 shim initial Close hr=0x%08lX, debugClean=%u\n",
+            static_cast<unsigned long>(initialCloseHr), initialCloseClean ? 1u : 0u);
+        return CaseResult::Fail("fresh shim pool list did not close");
+    }
+    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), shimPso.Get()))) {
+        return CaseResult::Fail("cannot reset the shim pool list with the registered PSO");
     }
     const auto* listVt = *reinterpret_cast<const FARPROC* const*>(list.Get());
     using SetObject = void (STDMETHODCALLTYPE*)(void*, const void*);
@@ -5876,7 +5892,6 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
     using SetRootAddress = void (STDMETHODCALLTYPE*)(void*, UINT, UINT64);
     using SetRootConstant = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT);
     void* heaps[]{authored.Get()};
-    std::bit_cast<SetObject>(listVt[0xC8 / sizeof(FARPROC)])(list.Get(), shimPso.Get());
     std::bit_cast<SetObject>(listVt[0x108 / sizeof(FARPROC)])(list.Get(), shimRoot.Get());
     std::bit_cast<SetHeaps>(listVt[0x100 / sizeof(FARPROC)])(list.Get(), 1u, heaps);
     std::bit_cast<SetRootAddress>(listVt[0x118 / sizeof(FARPROC)])(list.Get(), 0u, gpu);
