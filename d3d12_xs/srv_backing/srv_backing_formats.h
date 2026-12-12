@@ -587,6 +587,12 @@ void BuildTextureSrvDesc(const D3D12_RESOURCE_DESC& nativeDesc, DXGI_FORMAT fmt,
                          D3D12_SHADER_RESOURCE_VIEW_DESC& outDesc,
                          DXGI_FORMAT originalDesiredFmt = DXGI_FORMAT_UNKNOWN) noexcept;
 
+// A same-VA packed alias can only reuse the writer's native subresource if it
+// denotes the same guest bytes. This helper reports proven mismatches only.
+bool PackedHdrAliasHasDifferentGuestSubresource(
+    const D3D12_RESOURCE_DESC& writer, const D3D12_RESOURCE_DESC& reader,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC& view) noexcept;
+
 struct CrossFormatAliasTwinPairSample {
     UINT32 srcFmt = 0u;
     UINT32 dstFmt = 0u;

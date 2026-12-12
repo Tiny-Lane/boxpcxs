@@ -5367,8 +5367,21 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                     (reqResHeight == 0u || resolved.desc.Height == reqResHeight) &&
                     (reqResDepthOrArray == 0u || resolved.desc.DepthOrArraySize == reqResDepthOrArray) &&
                     (reqResMips == 0u || resolved.desc.MipLevels >= reqResMips);
+                const bool packedAliasLayoutMismatch = [&] {
+                    if (!isGpuWrittenTarget || !matchesGeometry || resRead < sizeof(D3D12_RESOURCE_DESC) ||
+                        (hdrMode != PackedHdrSrvMode::DirectCast && hdrMode != PackedHdrSrvMode::BitCopy)) {
+                        return false;
+                    }
+                    D3D12_RESOURCE_DESC authoredResource{};
+                    D3D12_SHADER_RESOURCE_VIEW_DESC authoredView{};
+                    std::memcpy(&authoredResource, resBuf, sizeof(authoredResource));
+                    std::memcpy(&authoredView, viewBuf, sizeof(authoredView));
+                    return srv_backing::PackedHdrAliasHasDifferentGuestSubresource(
+                        resolved.scarlettDesc, authoredResource, authoredView);
+                }();
                 const bool canCopyPackedHdr = hdrMode == PackedHdrSrvMode::BitCopy &&
-                    matchesGeometry && !isMsaaOrDepthSrv && CanCopyPackedHdrSrv(resolved.desc);
+                    matchesGeometry && !packedAliasLayoutMismatch && !isMsaaOrDepthSrv &&
+                    CanCopyPackedHdrSrv(resolved.desc);
                 const bool canCopyOtherAlias = hdrMode == PackedHdrSrvMode::Default &&
                     !(resolved.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
                     srv_backing::NeedsCrossFormatGpuAliasTwin(
@@ -5426,7 +5439,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                 }
                 // Keep packed HDR's requested view type if a bit-copy or color stand-in is unavailable.
                 if (hdrMode == PackedHdrSrvMode::Default ||
-                    ((hdrMode == PackedHdrSrvMode::DirectCast ||
+                    (((hdrMode == PackedHdrSrvMode::DirectCast && !packedAliasLayoutMismatch) ||
                       hdrMode == PackedHdrSrvMode::ColorStandIn) && matchesGeometry)) {
                     const bool isStandIn = hdrMode == PackedHdrSrvMode::ColorStandIn;
                     const bool isDirectCast = hdrMode == PackedHdrSrvMode::DirectCast;

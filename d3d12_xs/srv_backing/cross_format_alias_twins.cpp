@@ -3,6 +3,7 @@
 #include "../memory/scarlett_texture_readback.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../memory/scarlett_physical_budget.h"
+#include "../uma_upload/uma_upload_layout.h"
 #include "../view_reconcile/packed_hdr.h"
 #include "../core/cmdlist/cmdlist_core_internal.h"
 
@@ -110,6 +111,80 @@ bool CanCopyFromState(
 }
 
 } // namespace
+
+bool PackedHdrAliasHasDifferentGuestSubresource(
+    const D3D12_RESOURCE_DESC& writer, const D3D12_RESOURCE_DESC& reader,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC& view) noexcept
+{
+    if (writer.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        reader.Dimension != writer.Dimension || writer.Width != reader.Width ||
+        writer.Height != reader.Height || writer.DepthOrArraySize != reader.DepthOrArraySize ||
+        rdna2::decodeExplicitTextureLayout(static_cast<UINT>(writer.Layout)) == XG_SWIZZLE_MODE_INVALID ||
+        rdna2::decodeExplicitTextureLayout(static_cast<UINT>(reader.Layout)) == XG_SWIZZLE_MODE_INVALID ||
+        writer.MipLevels == reader.MipLevels) {
+        return false;
+    }
+    constexpr auto rgb9e5 = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    const auto isWord = [](DXGI_FORMAT fmt) noexcept {
+        return fmt == DXGI_FORMAT_R32_UINT || fmt == DXGI_FORMAT_R32_TYPELESS;
+    };
+    const DXGI_FORMAT writeFormat = TranslateScarlettSrvFormat(writer.Format);
+    const DXGI_FORMAT readFormat = TranslateScarlettSrvFormat(reader.Format);
+    if (!((isWord(writeFormat) && readFormat == rgb9e5) ||
+          (writeFormat == rgb9e5 && isWord(readFormat)))) {
+        return false;
+    }
+
+    UINT firstMip, mipCount, firstSlice, sliceCount;
+    if (view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY && view.Texture2DArray.PlaneSlice == 0u) {
+        const auto& array = view.Texture2DArray;
+        firstMip = array.MostDetailedMip;
+        mipCount = array.MipLevels;
+        firstSlice = array.FirstArraySlice;
+        sliceCount = array.ArraySize;
+    } else if (view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+               reader.DepthOrArraySize == 1u && view.Texture2D.PlaneSlice == 0u) {
+        firstMip = view.Texture2D.MostDetailedMip;
+        mipCount = view.Texture2D.MipLevels;
+        firstSlice = 0u;
+        sliceCount = 1u;
+    } else {
+        return false;
+    }
+    // No assumptions about default/all-mip views or incomplete guest descriptors.
+    if (!mipCount || mipCount == UINT_MAX || !sliceCount ||
+        firstSlice >= reader.DepthOrArraySize || sliceCount > reader.DepthOrArraySize - firstSlice) {
+        return false;
+    }
+
+    ScarlettTextureLayout writeLayout{}, readLayout{};
+    if (ComputeScarlettTextureLayout(writer, writeLayout) != S_OK ||
+        ComputeScarlettTextureLayout(reader, readLayout) != S_OK ||
+        writeLayout.swizzleMode != readLayout.swizzleMode ||
+        writeLayout.xorEquation || readLayout.xorEquation ||
+        writeLayout.format.bytes != 4u || readLayout.format.bytes != 4u ||
+        writeLayout.format.texels != 1u || readLayout.format.texels != 1u) {
+        return false;
+    }
+    const UINT sharedMipCount = (std::min)(writeLayout.mipLevels, readLayout.mipLevels);
+    if (firstMip >= sharedMipCount || mipCount > sharedMipCount - firstMip) {
+        return false;
+    }
+    for (UINT mip = firstMip; mip < firstMip + mipCount; ++mip) {
+        const auto& w = writeLayout.mips[mip];
+        const auto& r = readLayout.mips[mip];
+        // In a standard subresource with the same address equation, the
+        // first texel starts at its guest mip/slice base. Don't guess tail coordinates.
+        if (w.inMipTail || r.inMipTail) continue;
+        const size_t writeBase = w.offsetBytes + size_t(firstSlice) * writeLayout.arrayStrideBytes;
+        const size_t readBase = r.offsetBytes + size_t(firstSlice) * readLayout.arrayStrideBytes;
+        if (writeBase != readBase ||
+            (sliceCount > 1u && writeLayout.arrayStrideBytes != readLayout.arrayStrideBytes)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void BuildTextureSrvDesc(const D3D12_RESOURCE_DESC& nativeDesc, DXGI_FORMAT fmt,
                          D3D12_SRV_DIMENSION reqDim, UINT mapping,
