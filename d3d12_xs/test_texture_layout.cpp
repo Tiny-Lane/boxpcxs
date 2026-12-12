@@ -14,6 +14,7 @@
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
 #include "test_common_runner.h"
+#include "view_reconcile/desc_synthesis.h"
 #include "tests/descriptors/neutral_init_completion_oracle.h"
 #include "../common/scarlett_native_unwrap.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
@@ -2634,6 +2635,36 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
         auto longerWriter = writer;
         longerWriter.MipLevels = 5u; // Same tail tile and same address for the selected standard mip.
         CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(longerWriter, reader, view));
+
+        using view_reconcile_detail::BoundPackedAliasAllMipCount;
+        CHECK(BoundPackedAliasAllMipCount(reader, longerWriter.MipLevels, view) == 0u);
+        auto allMipsView = view;
+        allMipsView.Texture2DArray.MipLevels = UINT_MAX;
+        CHECK(BoundPackedAliasAllMipCount(reader, longerWriter.MipLevels, allMipsView) == 3u);
+        auto unboundedSlices = allMipsView;
+        for (UINT count : {0u, 4u, UINT_MAX}) {
+            unboundedSlices.Texture2DArray.ArraySize = count;
+            CHECK(BoundPackedAliasAllMipCount(reader, longerWriter.MipLevels, unboundedSlices) == 0u);
+        }
+        unboundedSlices.Texture2DArray = {1u, UINT_MAX, 6u, 1u, 0u, 0.0f};
+        CHECK(BoundPackedAliasAllMipCount(reader, longerWriter.MipLevels, unboundedSlices) == 0u);
+        CHECK(BoundPackedAliasAllMipCount(reader, reader.MipLevels, allMipsView) == 0u);
+        allMipsView.Texture2DArray.MostDetailedMip = 0u;
+        CHECK(BoundPackedAliasAllMipCount(reader, longerWriter.MipLevels, allMipsView) == 4u);
+        auto defaultChain = reader;
+        defaultChain.MipLevels = 0u; // A 128x128 resource has eight full mips, not one.
+        CHECK(BoundPackedAliasAllMipCount(defaultChain, longerWriter.MipLevels, allMipsView) == 0u);
+        defaultChain.MipLevels = 1u;
+        CHECK(BoundPackedAliasAllMipCount(defaultChain, longerWriter.MipLevels, allMipsView) == 1u);
+        allMipsView.Texture2DArray.MostDetailedMip = 4u;
+        CHECK(BoundPackedAliasAllMipCount(reader, longerWriter.MipLevels, allMipsView) == 0u);
+        allMipsView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+        CHECK(BoundPackedAliasAllMipCount(reader, longerWriter.MipLevels, allMipsView) == 0u);
+        auto oneLayer = reader;
+        oneLayer.DepthOrArraySize = 1u;
+        allMipsView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        allMipsView.Texture2D = {1u, UINT_MAX, 0u, 0.0f};
+        CHECK(BoundPackedAliasAllMipCount(oneLayer, longerWriter.MipLevels, allMipsView) == 3u);
 
         reader.MipLevels = 2u;
         ScarlettTextureLayout writeLayout{}, readLayout{};

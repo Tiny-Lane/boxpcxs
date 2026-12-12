@@ -2398,6 +2398,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         ID3D12Resource* nativeRes = nullptr;
         bool redirectedAlias = false;
         bool hasCoLocatedTexture = false;
+        UINT packedAliasBackingMips = 0u;
         DXGI_FORMAT crossFormatTwinFmt = DXGI_FORMAT_UNKNOWN;
         ComPtr<ID3D12Resource> crossFormatTwin;
         const D3D12_SHADER_RESOURCE_VIEW_DESC* lazySrvInputDesc =
@@ -2408,7 +2409,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             if (s_matProf) ::QueryPerformanceCounter(&tAlias0);
             const bool aliasMatched = ResolvePlacedGpuAliasTargetForSrv(
                 sr.Get(), lazySrvInputDesc,
-                gpuAliasProxy, gpuAliasNative, &hasCoLocatedTexture, &crossFormatTwinFmt);
+                gpuAliasProxy, gpuAliasNative, &hasCoLocatedTexture, &crossFormatTwinFmt, &packedAliasBackingMips);
             if (s_matProf) {
                 LARGE_INTEGER tAlias1{};
                 ::QueryPerformanceCounter(&tAlias1);
@@ -2434,7 +2435,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                         cpuMirrorStats_.xrayMatLazyRedirCnt.fetch_add(1ull, std::memory_order_relaxed);
                     }
                     lazySrvInputDesc = PreservePlacedAliasSrvDesc(
-                        srDesc, lazySrvInputDesc, aliasSrvScratch);
+                        srDesc, lazySrvInputDesc, aliasSrvScratch, packedAliasBackingMips);
                     reconcileRes = gpuAliasProxy
                         ? static_cast<ID3D12Resource*>(gpuAliasProxy.Get())
                         : nativeRes;

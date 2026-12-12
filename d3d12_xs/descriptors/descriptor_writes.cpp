@@ -110,12 +110,14 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
     ComPtr<ScarlettResource>& outProxy,
     ComPtr<ID3D12Resource>& outNative,
     bool* outHasCoLocatedTexture,
-    DXGI_FORMAT* outCrossFormatTwinFormat) const noexcept
+    DXGI_FORMAT* outCrossFormatTwinFormat,
+    UINT* outPackedAliasBackingMips) const noexcept
 {
     outProxy.Reset();
     outNative.Reset();
     if (outHasCoLocatedTexture) *outHasCoLocatedTexture = false;
     if (outCrossFormatTwinFormat) *outCrossFormatTwinFormat = DXGI_FORMAT_UNKNOWN;
+    if (outPackedAliasBackingMips) *outPackedAliasBackingMips = 0u;
     if (!sr || !IsPlacedGpuAliasSrvCandidate(*sr)) return false;
     const UINT64 titleAddr = sr->TitleAddress();
     const D3D12_RESOURCE_DESC& sDesc = sr->ScarlettDesc();
@@ -168,9 +170,9 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
     const auto hdrMode = view_reconcile_detail::ClassifyPackedHdrSrv(
         target.desc.Format, gpuTitleFmt, desiredFmt,
         castable && view_reconcile_detail::CanCopyPackedHdrSrv(target.desc));
-    if (hasDesc &&
-        (hdrMode == view_reconcile_detail::PackedHdrSrvMode::DirectCast ||
-         hdrMode == view_reconcile_detail::PackedHdrSrvMode::BitCopy) &&
+    const bool isPackedRedirect = hdrMode == view_reconcile_detail::PackedHdrSrvMode::DirectCast ||
+                                  hdrMode == view_reconcile_detail::PackedHdrSrvMode::BitCopy;
+    if (hasDesc && isPackedRedirect &&
         srv_backing::PackedHdrAliasHasDifferentGuestSubresource(target.scarlettDesc, sDesc, rawDesc)) {
         return false;
     }
@@ -192,6 +194,9 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
         }
         *outCrossFormatTwinFormat = desiredFmt;
     }
+    if (hasDesc && isPackedRedirect && outPackedAliasBackingMips) {
+        *outPackedAliasBackingMips = view_reconcile_detail::EffectiveResourceMipLevels(target.desc);
+    }
     outProxy = target.proxy ? ScarlettResource::AcquireFromResource(target.proxy.Get()) : nullptr;
     outNative = std::move(target.native);
     return true;
@@ -200,7 +205,7 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
 const D3D12_SHADER_RESOURCE_VIEW_DESC* ScarlettDescriptorBridge::PreservePlacedAliasSrvDesc(
     const D3D12_RESOURCE_DESC& origScarlettDesc,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-    D3D12_SHADER_RESOURCE_VIEW_DESC& scratchOut) noexcept
+    D3D12_SHADER_RESOURCE_VIEW_DESC& scratchOut, UINT packedAliasBackingMips) noexcept
 {
     // When a read-only placed alias SRV (e.g. R9G9B9E5_SHAREDEXP) is redirected onto
     // a co-located GPU-writable target (e.g. R32_UINT UAV), a null desc or Format=UNKNOWN
@@ -215,11 +220,23 @@ const D3D12_SHADER_RESOURCE_VIEW_DESC* ScarlettDescriptorBridge::PreservePlacedA
         return &scratchOut;
     }
     D3D12_SHADER_RESOURCE_VIEW_DESC copied{};
-    if (!view_reconcile_detail::ReadDescSafe(desc, copied) || copied.Format != DXGI_FORMAT_UNKNOWN) {
+    if (!view_reconcile_detail::ReadDescSafe(desc, copied)) {
         return desc;
     }
+    const UINT boundedMips = view_reconcile_detail::BoundPackedAliasAllMipCount(
+        origScarlettDesc, packedAliasBackingMips, copied);
+    if (!boundedMips && copied.Format != DXGI_FORMAT_UNKNOWN) {
+        return desc;
+    }
+    if (boundedMips) {
+        if (copied.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+            copied.Texture2DArray.MipLevels = boundedMips;
+        } else {
+            copied.Texture2D.MipLevels = boundedMips;
+        }
+    }
+    if (copied.Format == DXGI_FORMAT_UNKNOWN) copied.Format = origFmt;
     scratchOut = copied;
-    scratchOut.Format = origFmt;
     return &scratchOut;
 }
 
@@ -265,8 +282,10 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
     ComPtr<ScarlettResource> gpuAliasProxy;
     ComPtr<ID3D12Resource> gpuAliasNative;
     D3D12_SHADER_RESOURCE_VIEW_DESC aliasSrvScratch{};
-    if (sr && ResolvePlacedGpuAliasTargetForSrv(sr, desc, gpuAliasProxy, gpuAliasNative)) {
-        desc = PreservePlacedAliasSrvDesc(sr->ScarlettDesc(), desc, aliasSrvScratch);
+    UINT packedAliasBackingMips = 0u;
+    if (sr && ResolvePlacedGpuAliasTargetForSrv(sr, desc, gpuAliasProxy, gpuAliasNative,
+                                               nullptr, nullptr, &packedAliasBackingMips)) {
+        desc = PreservePlacedAliasSrvDesc(sr->ScarlettDesc(), desc, aliasSrvScratch, packedAliasBackingMips);
         if (!gpuAliasNative && gpuAliasProxy) {
             return RecordLazyShaderResourceView(gpuAliasProxy.Get(), desc, dest);
         }

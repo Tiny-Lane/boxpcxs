@@ -5367,18 +5367,24 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                     (reqResHeight == 0u || resolved.desc.Height == reqResHeight) &&
                     (reqResDepthOrArray == 0u || resolved.desc.DepthOrArraySize == reqResDepthOrArray) &&
                     (reqResMips == 0u || resolved.desc.MipLevels >= reqResMips);
-                const bool packedAliasLayoutMismatch = [&] {
-                    if (!isGpuWrittenTarget || !matchesGeometry || resRead < sizeof(D3D12_RESOURCE_DESC) ||
-                        (hdrMode != PackedHdrSrvMode::DirectCast && hdrMode != PackedHdrSrvMode::BitCopy)) {
-                        return false;
-                    }
-                    D3D12_RESOURCE_DESC authoredResource{};
-                    D3D12_SHADER_RESOURCE_VIEW_DESC authoredView{};
+                const bool hasPackedAliasGuestDesc = isGpuWrittenTarget && matchesGeometry &&
+                    resRead >= sizeof(D3D12_RESOURCE_DESC) &&
+                    (hdrMode == PackedHdrSrvMode::DirectCast || hdrMode == PackedHdrSrvMode::BitCopy);
+                D3D12_RESOURCE_DESC authoredResource;
+                D3D12_SHADER_RESOURCE_VIEW_DESC authoredView;
+                if (hasPackedAliasGuestDesc) {
                     std::memcpy(&authoredResource, resBuf, sizeof(authoredResource));
                     std::memcpy(&authoredView, viewBuf, sizeof(authoredView));
-                    return srv_backing::PackedHdrAliasHasDifferentGuestSubresource(
+                }
+                const bool packedAliasLayoutMismatch = hasPackedAliasGuestDesc &&
+                    srv_backing::PackedHdrAliasHasDifferentGuestSubresource(
                         resolved.scarlettDesc, authoredResource, authoredView);
-                }();
+                const auto packedAliasMipCount = [&](const D3D12_RESOURCE_DESC& backingDesc) {
+                    if (!hasPackedAliasGuestDesc || reqMipLevels != UINT_MAX) return reqMipLevels;
+                    const UINT boundedMips = BoundPackedAliasAllMipCount(
+                        authoredResource, EffectiveResourceMipLevels(backingDesc), authoredView);
+                    return boundedMips ? boundedMips : reqMipLevels;
+                };
                 const bool canCopyPackedHdr = hdrMode == PackedHdrSrvMode::BitCopy &&
                     matchesGeometry && !packedAliasLayoutMismatch && !isMsaaOrDepthSrv &&
                     CanCopyPackedHdrSrv(resolved.desc);
@@ -5408,8 +5414,8 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                             ClassifyPackedHdrSrv(srcNativeDesc.Format, originalFmt, desiredFmt, actualDirectCast);
                         if (actualMode == PackedHdrSrvMode::DirectCast && matchesGeometry) {
                             srv_backing::BuildTextureSrvDesc(
-                                srcNativeDesc, desiredFmt, reqViewDim, mapping,
-                                reqMostDetailedMip, reqMipLevels, reqField18, reqField1C, viewBuf, out.desc);
+                                srcNativeDesc, desiredFmt, reqViewDim, mapping, reqMostDetailedMip,
+                                packedAliasMipCount(srcNativeDesc), reqField18, reqField1C, viewBuf, out.desc);
                             out.resource = srcNativeForTwin;
                             out.useDefaultDesc = false;
                             noteNativeTextureOutput(/*alreadyReconciled=*/true);
@@ -5426,8 +5432,8 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                         if (canCopyActual && srv_backing::CrossFormatAliasTwinRegistry::Instance().GetOrCreateTwin(
                                 device_.Get(), srcNativeForTwin, srcNativeDesc, desiredFmt, twinRes, twinDesc)) {
                             srv_backing::BuildTextureSrvDesc(
-                                twinDesc, desiredFmt, reqViewDim, mapping,
-                                reqMostDetailedMip, reqMipLevels, reqField18, reqField1C, viewBuf, out.desc);
+                                twinDesc, desiredFmt, reqViewDim, mapping, reqMostDetailedMip,
+                                packedAliasMipCount(twinDesc), reqField18, reqField1C, viewBuf, out.desc);
                             out.resource = std::move(twinRes);
                             out.useDefaultDesc = false;
                             noteNativeTextureOutput(/*alreadyReconciled=*/true);
@@ -5453,8 +5459,9 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                         (resolved.desc.SampleDesc.Count <= 1u || SupportsMsaaTextureSrv(finalFmt))) {
                         srv_backing::BuildTextureSrvDesc(
                             resolved.desc, finalFmt, reqViewDim,
-                            isStandIn ? MapRgb9e5StandInComponents(mapping) : mapping,
-                            reqMostDetailedMip, reqMipLevels, reqField18, reqField1C, viewBuf, out.desc);
+                            isStandIn ? MapRgb9e5StandInComponents(mapping) : mapping, reqMostDetailedMip,
+                            isDirectCast ? packedAliasMipCount(resolved.desc) : reqMipLevels,
+                            reqField18, reqField1C, viewBuf, out.desc);
                         const bool resolvedIsNative = (resolved.native != nullptr);
                         out.resource = resolvedIsNative ? std::move(resolved.native) : std::move(resolved.proxy);
                         out.useDefaultDesc = false;
