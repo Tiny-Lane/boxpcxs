@@ -220,7 +220,7 @@ const D3D12_SHADER_RESOURCE_VIEW_DESC* ScarlettDescriptorBridge::PreservePlacedA
 HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resource,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
-    bool skipReconcileForTrustedBuffer)
+    bool skipReconcileForTrustedBuffer, bool allowNativeNv12PlaneSrv)
 {
     D3D12_SHADER_RESOURCE_VIEW_DESC input{};
     if (ReadExplicitEmptyRawView(desc, input) &&
@@ -231,6 +231,7 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, {}, nullptr, &empty);
     }
     ScarlettResource* sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
+    const bool allowExplicitNativeNv12Plane = allowNativeNv12PlaneSrv && !sr;
     ScarlettResource::NativeBufferBinding nativeBinding;
     if (skipReconcileForTrustedBuffer && resource && desc &&
         (!sr || !sr->MayMaterializeProjectedBuffer())) {
@@ -308,7 +309,7 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
     ScarlettViewReconcileResult result{};
     desc = ReconcileDesktopSrvDesc(
         *device_.Get(), resource, desc, reconciled, DXGI_FORMAT_UNKNOWN, &result,
-        /*allowCrossFormatSrvBacking=*/true);
+        /*allowCrossFormatSrvBacking=*/true, allowExplicitNativeNv12Plane);
     if (result.descReadFailed || (!resource && !desc)) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_INVALIDARG;

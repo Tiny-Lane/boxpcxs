@@ -2978,7 +2978,8 @@ public:
     HRESULT CreateShaderResourceView(ID3D12Resource* resource,
                                      const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                      D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                     bool skipReconcileForTrustedBuffer = false);
+                                     bool skipReconcileForTrustedBuffer = false,
+                                     bool allowNativeNv12PlaneSrv = false);
 
     HRESULT CreateUnorderedAccessView(ID3D12Resource* resource, ID3D12Resource* counter,
                                       const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,

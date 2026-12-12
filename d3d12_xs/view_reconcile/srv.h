@@ -143,7 +143,8 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
     D3D12_SHADER_RESOURCE_VIEW_DESC& outDesc,
     DXGI_FORMAT originalScarlettFormat = DXGI_FORMAT_UNKNOWN,
     ScarlettViewReconcileResult* outDiag = nullptr,
-    bool allowCrossFormatSrvBacking = false) noexcept
+    bool allowCrossFormatSrvBacking = false,
+    bool allowNativeNv12PlaneSrv = false) noexcept
 {
     using namespace view_reconcile_detail;
 
@@ -330,8 +331,22 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
     const PackedHdrSrvMode hdrMode =
         ClassifyPackedHdrSrv(resFmt, origTranslated, logicalViewFmt, canDirectCastHdr);
 
+    // Native NV12 planes are typed views, not casts to the resource format.
+    // Only the explicit desktop entry opts in; raw reconstruction keeps its policy.
+    const bool preserveNv12Plane = resFmt == DXGI_FORMAT_NV12 &&
+        allowNativeNv12PlaneSrv && hasInput &&
+        resDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        resDesc.DepthOrArraySize == 1u && resDesc.MipLevels == 1u &&
+        resDesc.SampleDesc.Count == 1u && snapshot.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+        snapshot.Texture2D.MostDetailedMip == 0u &&
+        (snapshot.Texture2D.MipLevels == 1u || snapshot.Texture2D.MipLevels == UINT_MAX) &&
+        ((snapshot.Texture2D.PlaneSlice == 0u && snapshot.Format == DXGI_FORMAT_R8_UNORM) ||
+         (snapshot.Texture2D.PlaneSlice == 1u && snapshot.Format == DXGI_FORMAT_R8G8_UNORM));
+
     DXGI_FORMAT resolvedFmt = DXGI_FORMAT_UNKNOWN;
-    if (hdrMode == PackedHdrSrvMode::DirectCast) {
+    if (preserveNv12Plane) {
+        resolvedFmt = snapshot.Format;
+    } else if (hdrMode == PackedHdrSrvMode::DirectCast) {
         // Resource was created with Relaxed Format Casting naming both R32_UINT and
         // R9G9B9E5_SHAREDEXP: bind directly on the source resource with zero alias twin.
         resolvedFmt = logicalViewFmt;
@@ -436,7 +451,9 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
     bool dimChanged = false;
     bool boundsClamped = false;
     ReconcileSrvDimensionAndBounds(resDesc, resolvedFmt, outDesc, dimChanged, boundsClamped);
-    ReconcileSrvPlaneSlice(outDesc);
+    if (!preserveNv12Plane) {
+        ReconcileSrvPlaneSlice(outDesc);
+    }
     return finish(&outDesc);
 }
 

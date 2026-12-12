@@ -1065,7 +1065,9 @@ void STDMETHODCALLTYPE CreateShaderResourceViewFast(
     ScopedPhaseTimer srvTimer(phase.srvWriteTicks, &phase.srvWriteCount);
 
     // Preserve the guest view for lazy rebuilds against the eventual native backing.
-    const HRESULT hr = self->descriptors->CreateShaderResourceView(resource, desc, dest);
+    const HRESULT hr = self->descriptors->CreateShaderResourceView(
+        resource, desc, dest, /*skipReconcileForTrustedBuffer=*/false,
+        /*allowNativeNv12PlaneSrv=*/true);
     if (FAILED(hr)) {
         static std::atomic<UINT> failCount{0};
         const UINT sample = failCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
