@@ -5600,7 +5600,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     return true;
 }
 
-pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExports& api)
+pc_compat::test_runner::CaseResult RunScarlettNativeNv12Planes(const LoadedExports& api, bool copyReadback)
 {
     using pc_compat::test_runner::CaseResult;
     using namespace pc_compat::test_fixtures;
@@ -5639,9 +5639,11 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
     };
     D3D12_FEATURE_DATA_FORMAT_INFO planes{DXGI_FORMAT_NV12, 0u};
     if (FAILED(desktop->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &planes, sizeof(planes))) ||
-        planes.PlaneCount != 2u || !supports(DXGI_FORMAT_NV12, D3D12_FORMAT_SUPPORT1_TEXTURE2D) ||
-        !supports(DXGI_FORMAT_R8_UNORM, D3D12_FORMAT_SUPPORT1_SHADER_LOAD) ||
-        !supports(DXGI_FORMAT_R8G8_UNORM, D3D12_FORMAT_SUPPORT1_SHADER_LOAD)) {
+        planes.PlaneCount != 2u || !supports(DXGI_FORMAT_NV12, D3D12_FORMAT_SUPPORT1_TEXTURE2D)) {
+        return CaseResult::Blocked("hardware does not support native two-plane NV12 textures");
+    }
+    if (!copyReadback && (!supports(DXGI_FORMAT_R8_UNORM, D3D12_FORMAT_SUPPORT1_SHADER_LOAD) ||
+        !supports(DXGI_FORMAT_R8G8_UNORM, D3D12_FORMAT_SUPPORT1_SHADER_LOAD))) {
         return CaseResult::Blocked("hardware cannot load both native NV12 planes as UNORM SRVs");
     }
     ComPtr<ID3D12InfoQueue> info;
@@ -5689,13 +5691,130 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
     seed[fp[1].Offset + 1u] = 83u;
     seed[fp[1].Offset + fp[1].Footprint.RowPitch + 2u] = 151u;
     seed[fp[1].Offset + fp[1].Footprint.RowPitch + 3u] = 127u;
+    constexpr UINT kPlaneReadbackBytes = 8192u;
+    if (copyReadback) seed.resize(kPlaneReadbackBytes, 0xA5u);
+    if (FAILED(CreateSeededUploadBuffer(desktop.Get(), seed.data(), seed.size(), upload))) {
+        return CaseResult::Fail("cannot create the NV12 seed upload");
+    }
+
+    const auto* devVt = *reinterpret_cast<const FARPROC* const*>(shim.Get());
+    using CreateListX = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    const auto createListX = std::bit_cast<CreateListX>(devVt[0x248 / sizeof(FARPROC)]);
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    const auto openPoolList = [&](D3D12_COMMAND_LIST_TYPE type, ID3D12PipelineState* initialPso) {
+        const D3D12_COMMAND_QUEUE_DESC queueDesc{type};
+        const ScarlettCommandListDesc listDesc{type, 6u, 0u, 0u};
+        if (FAILED(shim->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+            FAILED(shim->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator))) ||
+            FAILED(createListX(shim.Get(), &listDesc, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+            FAILED(desktop->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
+        const HRESULT hr = list->Close();
+        const bool clean = noErrors();
+        if (FAILED(hr) || !clean) {
+            std::printf("NV12 shim initial Close hr=0x%08lX, debugClean=%u\n",
+                static_cast<unsigned long>(hr), clean ? 1u : 0u);
+            return false;
+        }
+        return SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), initialPso));
+    };
+    const auto submitPoolList = [&] {
+        ID3D12CommandList* batch[]{list.Get()};
+        queue->ExecuteCommandLists(1u, batch);
+        const auto* queueVt = *reinterpret_cast<const FARPROC* const*>(queue.Get());
+        using Signal = HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+        const auto signal = std::bit_cast<Signal>(queueVt[0x80 / sizeof(FARPROC)]);
+        return SUCCEEDED(signal(queue.Get(), fence.Get(), 1u)) &&
+            SUCCEEDED(WaitForNativeFence(fence.Get(), 1u, 10000u, nullptr, desktop.Get())) && noErrors();
+    };
+
+    if (copyReadback) {
+        std::vector<uint8_t> expected = seed;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed[2]{fp[0], fp[1]};
+        placed[0].Offset = 4096u;
+        placed[1].Offset = 6144u;
+        placed[1].Footprint.RowPitch += D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        for (UINT p = 0u; p < 2u; ++p) {
+            const auto& dst = placed[p];
+            if (UINT64{rows[p] - 1u} * dst.Footprint.RowPitch + rowBytes[p] > 2048u) {
+                return CaseResult::Blocked("NV12 test output footprints do not fit the fixture");
+            }
+            for (UINT y = 0u; y < rows[p]; ++y) {
+                std::memcpy(expected.data() + dst.Offset + UINT64{y} * dst.Footprint.RowPitch,
+                    seed.data() + fp[p].Offset + UINT64{y} * fp[p].Footprint.RowPitch, rowBytes[p]);
+            }
+        }
+        CommandQueueFixture native;
+        ComPtr<ID3D12Resource> buffers[2];
+        if (FAILED(native.Initialize(desktop.Get())) || FAILED(native.BeginRecording())) {
+            return CaseResult::Fail("cannot open the native NV12 copy control list");
+        }
+        for (auto& buffer : buffers) {
+            if (FAILED(CreateCommittedBuffer(desktop.Get(), D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_STATE_COPY_DEST, kPlaneReadbackBytes, buffer))) {
+                return CaseResult::Fail("cannot allocate native NV12 plane readback buffers");
+            }
+            native.List()->CopyBufferRegion(buffer.Get(), 0u, upload.Get(), 0u, kPlaneReadbackBytes);
+        }
+        for (UINT p = 0u; p < 2u; ++p) {
+            D3D12_TEXTURE_COPY_LOCATION dst{texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            dst.SubresourceIndex = p;
+            D3D12_TEXTURE_COPY_LOCATION src{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            src.PlacedFootprint = fp[p];
+            native.List()->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        }
+        const auto toCopy = TransitionBarrier(texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        native.List()->ResourceBarrier(1u, &toCopy);
+        if (FAILED(native.SubmitAndWait()) || !noErrors() || FAILED(native.BeginRecording())) {
+            return CaseResult::Fail("cannot initialize NV12 texture and readback canaries");
+        }
+
+        const auto recordPlanes = [&](ID3D12Resource* target, const auto& record) {
+            for (UINT p = 0u; p < 2u; ++p) {
+                D3D12_TEXTURE_COPY_LOCATION src{texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                src.SubresourceIndex = p;
+                D3D12_TEXTURE_COPY_LOCATION dst{target, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+                dst.PlacedFootprint = placed[p];
+                record(&dst, &src);
+            }
+        };
+        recordPlanes(buffers[0].Get(), [&](const auto* dst, const auto* src) {
+            native.List()->CopyTextureRegion(dst, 0u, 0u, 0u, src, nullptr);
+        });
+        std::vector<uint8_t> actual(kPlaneReadbackBytes);
+        if (FAILED(native.SubmitAndWait()) || !noErrors() ||
+            FAILED(ReadbackBufferBytes(buffers[0].Get(), 0u, actual.data(), actual.size())) || actual != expected) {
+            return CaseResult::Fail("native Y/UV plane readback did not preserve expected bytes");
+        }
+        if (!openPoolList(D3D12_COMMAND_LIST_TYPE_DIRECT, nullptr)) {
+            return CaseResult::Fail("cannot open a fresh Scarlett NV12 copy list");
+        }
+        const auto* listVt = *reinterpret_cast<const FARPROC* const*>(list.Get());
+        using CopyTexX = void (STDMETHODCALLTYPE*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+            const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*);
+        const auto copyX = std::bit_cast<CopyTexX>(listVt[0x80 / sizeof(FARPROC)]);
+        recordPlanes(buffers[1].Get(), [&](const auto* dst, const auto* src) {
+            copyX(list.Get(), dst, 0u, 0u, 0u, src, nullptr);
+        });
+        const HRESULT closeHr = list->Close();
+        std::printf("NV12 CopyTextureRegionX Close=0x%08lX\n", static_cast<unsigned long>(closeHr));
+        if (FAILED(closeHr) || !noErrors()) return CaseResult::Fail("Scarlett NV12 plane copy rejected");
+        if (!submitPoolList() || FAILED(ReadbackBufferBytes(buffers[1].Get(), 0u, actual.data(), actual.size())) ||
+            actual != expected) {
+            return CaseResult::Fail("Scarlett Y/UV plane readback differs from native control");
+        }
+        return CaseResult::Pass("NV12 Y/UV copied via public slot 0x80 with padded pitch and aligned offsets");
+    }
+
     constexpr std::array<uint32_t, 3> expected{0x0053C70Du, 0x007F9749u, 0x4E563132u};
     constexpr UINT kReadbackBytes = 4u * sizeof(uint32_t);
     constexpr UINT kNativeCanary = 0x12345678u, kShimCanary = 0xA1B2C3D4u;
     constexpr auto srvState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     constexpr auto uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    if (FAILED(CreateSeededUploadBuffer(desktop.Get(), seed.data(), seed.size(), upload)) ||
-        FAILED(CreateCommittedBuffer(desktop.Get(), D3D12_HEAP_TYPE_DEFAULT, uavState,
+    if (FAILED(CreateCommittedBuffer(desktop.Get(), D3D12_HEAP_TYPE_DEFAULT, uavState,
             kReadbackBytes, output, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) ||
         FAILED(CreateCommittedBuffer(desktop.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
             kReadbackBytes, readback))) return CaseResult::Fail("cannot create NV12 scratch buffers");
@@ -5839,7 +5958,6 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
 
     // Register the same shader and root with the Scarlett device. Its list
     // consumes title objects and Xbox slots, not the desktop command-list ABI.
-    const auto* devVt = *reinterpret_cast<const FARPROC* const*>(shim.Get());
     using CreateComputeX = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*,
         const D3D12_COMPUTE_PIPELINE_STATE_DESC*, UINT, const void*, REFIID, void**);
     const auto createComputeX = std::bit_cast<CreateComputeX>(devVt[0x1F0 / sizeof(FARPROC)]);
@@ -5859,32 +5977,10 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
         return CaseResult::Fail("cannot register the shim PSO or address the output");
     }
 
-    const D3D12_COMMAND_QUEUE_DESC queueDesc{D3D12_COMMAND_LIST_TYPE_COMPUTE};
-    using CreateListX = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*, const ScarlettCommandListDesc*,
-        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
-    const auto createListX = std::bit_cast<CreateListX>(devVt[0x248 / sizeof(FARPROC)]);
     // Explicit title pool list; the standard list view is not an oracle for
     // binding the title output VA through SetComputeRootUavX.
-    const ScarlettCommandListDesc listDesc{queueDesc.Type, 6u, 0u, 0u};
-    ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12Fence> fence;
-    if (FAILED(shim->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
-        FAILED(shim->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(&allocator))) ||
-        FAILED(createListX(shim.Get(), &listDesc, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
-        FAILED(desktop->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
-        return CaseResult::Fail("cannot create the shim dispatch queue and title pool list");
-    }
-    const HRESULT initialCloseHr = list->Close();
-    const bool initialCloseClean = noErrors();
-    if (FAILED(initialCloseHr) || !initialCloseClean) {
-        std::printf("NV12 shim initial Close hr=0x%08lX, debugClean=%u\n",
-            static_cast<unsigned long>(initialCloseHr), initialCloseClean ? 1u : 0u);
-        return CaseResult::Fail("fresh shim pool list did not close");
-    }
-    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), shimPso.Get()))) {
-        return CaseResult::Fail("cannot reset the shim pool list with the registered PSO");
+    if (!openPoolList(D3D12_COMMAND_LIST_TYPE_COMPUTE, shimPso.Get())) {
+        return CaseResult::Fail("cannot open the shim dispatch queue and title pool list");
     }
     const auto* listVt = *reinterpret_cast<const FARPROC* const*>(list.Get());
     using SetObject = void (STDMETHODCALLTYPE*)(void*, const void*);
@@ -5905,14 +6001,9 @@ pc_compat::test_runner::CaseResult RunScarlettNativeNv12PlaneSrv(const LoadedExp
             static_cast<unsigned long>(closeHr), recordingClean ? 1u : 0u);
         return CaseResult::Fail("shim dispatch recording was rejected");
     }
-    ID3D12CommandList* batch[]{list.Get()};
-    queue->ExecuteCommandLists(1u, batch);
-    const auto* queueVt = *reinterpret_cast<const FARPROC* const*>(queue.Get());
-    using Signal = HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
-    const auto signal = std::bit_cast<Signal>(queueVt[0x80 / sizeof(FARPROC)]);
-    if (FAILED(signal(queue.Get(), fence.Get(), 1u)) ||
-        FAILED(WaitForNativeFence(fence.Get(), 1u, 10000u, nullptr, desktop.Get())) || !noErrors() ||
-        FAILED(native.BeginRecording())) return CaseResult::Fail("shim NV12 execution did not complete cleanly");
+    if (!submitPoolList() || FAILED(native.BeginRecording())) {
+        return CaseResult::Fail("shim NV12 execution did not complete cleanly");
+    }
     recordReadback(native.List(), nativeShimOutput.Get());
     if (FAILED(native.SubmitAndWait()) || !noErrors() || !checkPixels("shim-typed", kShimCanary)) {
         return CaseResult::Fail("shim-created NV12 SRVs did not return the Y/U/V canaries");
@@ -6069,7 +6160,10 @@ int main(int argc, char** argv)
          [&](const CaseContext&) { return BoolResult(RunWideTableGpuReadback(state)); }},
         {"scarlett_native_nv12_plane_srv", "readback", nullptr, kDepGpu | kDepDll, false, true, false,
          "Explicit shim NV12 Y and UV SRVs sampled on the same native device as the reference",
-         [&](const CaseContext&) { return RunScarlettNativeNv12PlaneSrv(state.api); }},
+         [&](const CaseContext&) { return RunScarlettNativeNv12Planes(state.api, false); }},
+        {"scarlett_native_nv12_plane_copy", "readback", nullptr, kDepGpu | kDepDll, false, true, false,
+         "Public Scarlett whole-plane NV12 Y and UV readback with aligned offset and padded pitch",
+         [&](const CaseContext&) { return RunScarlettNativeNv12Planes(state.api, true); }},
         {"barrier_origin_callback_registration", "debug", nullptr, kDepGpu | kDepDll, true, true, false,
          "Native device lifetime and exactly-once barrier-origin callback registration",
          [&](const CaseContext&) { return BoolResult(TestBarrierOriginCallbackRegistration(state.api)); }},
