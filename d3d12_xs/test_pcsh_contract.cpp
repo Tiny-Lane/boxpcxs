@@ -1,4 +1,5 @@
 #include "scarlett_translated_shader_cache.h"
+#include "scarlett_compute_binding.h"
 #include "translated/translated_pipeline_library.h"
 #include "../common/sha256.h"
 #include "translated/compute_resource_access.h"
@@ -76,6 +77,56 @@ std::vector<uint8_t> MakePsv0(Stage stage, uint32_t resourceType,
         }
     }
     return dxil;
+}
+
+bool TestGuestComputeThreadGroupDimensions()
+{
+    using Group = std::array<UINT, 3>;
+    using pc_compat::compute_detail::ParseGuestComputePsv0ThreadGroupDimensions;
+    using pc_compat::scarlett_compute::ResolveTranslatedGuestDispatchGroups;
+    auto dxbc = MakePsv0(Stage::Compute, 0u, 0u, 0u);
+    constexpr size_t payload = 44u;
+    const auto setDimensions = [&](Group dims) {
+        for (size_t axis = 0u; axis < dims.size(); ++axis) {
+            Put(dxbc, payload + 4u + 36u + axis * sizeof(UINT), dims[axis]);
+        }
+    };
+    const auto parseGuest = [&]() {
+        return ParseGuestComputePsv0ThreadGroupDimensions(std::span<const uint8_t>(dxbc).subspan(payload));
+    };
+
+    setDimensions({64u, 1u, 1u});
+    const auto guest = parseGuest();
+    setDimensions({32u, 1u, 1u});
+    const auto host = detail::ParseComputeDxilPsv0ThreadGroupDimensions(dxbc);
+    Group groups{64u, 1u, 1u};
+    if (guest != Group{64u, 1u, 1u} || host != Group{32u, 1u, 1u} ||
+        !ResolveTranslatedGuestDispatchGroups(groups, guest, true) ||
+        groups != Group{1u, 1u, 1u}) return false;
+
+    setDimensions({8u, 8u, 1u});
+    groups = {16u, 8u, 1u};
+    if (!ResolveTranslatedGuestDispatchGroups(groups, parseGuest(), true) ||
+        groups != Group{2u, 1u, 1u}) return false;
+
+    const Group unconverted{16u, 8u, 1u};
+    groups = unconverted;
+    if (!ResolveTranslatedGuestDispatchGroups(groups, {}, false) || groups != unconverted ||
+        ResolveTranslatedGuestDispatchGroups(groups, {}, true) || groups != unconverted) return false;
+
+    for (const Group invalid : {Group{0u, 1u, 1u}, Group{1u, 1u, 65u},
+                                Group{64u, 32u, 1u}, Group{UINT_MAX, 1u, 1u}}) {
+        setDimensions(invalid);
+        if (parseGuest() != Group{}) return false;
+    }
+    setDimensions({64u, 1u, 1u});
+    Put(dxbc, payload + 4u + 24u, static_cast<uint8_t>(Stage::Pixel));
+    if (parseGuest() != Group{}) return false;
+    Put(dxbc, payload + 4u + 24u, static_cast<uint8_t>(Stage::Compute));
+    Put(dxbc, payload, 47u);
+    if (parseGuest() != Group{}) return false;
+    Put(dxbc, payload, 0x1000u);
+    return parseGuest() == Group{};
 }
 
 // Exercise LLVM 3.7's inherited abbreviation and unabbreviated records in
@@ -1775,6 +1826,11 @@ int main(int argc, char** argv)
          "Compute UAV and resource-access classification",
          [&](const tr::CaseContext&) {
              return wrap(CheckComputeResourceAccess(), "compute resource access failed");
+         }},
+        {"guest_compute_thread_group_dimensions", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Original compute PSV0 thread-group dimensions and DispatchX conversion",
+         [&](const tr::CaseContext&) {
+             return wrap(TestGuestComputeThreadGroupDimensions(), "guest compute thread group dimensions failed");
          }},
         {"psv0_resource_types", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "PSV0 resource type, extended binding, and large table parsing",

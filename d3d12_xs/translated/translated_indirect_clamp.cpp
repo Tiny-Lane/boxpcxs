@@ -218,6 +218,7 @@ bool ValidateOptionsBasic(
         ScarlettIndirectClampPass::kFlagWideExpand |
         ScarlettIndirectClampPass::kFlagArgumentProbe;
     const bool wideExpand = (options.flags & ScarlettIndirectClampPass::kFlagWideExpand) != 0u;
+    const bool unknownDynamicGroupSize = xboxDispatchX && options.threadGroupSize == std::array<UINT, 3>{};
 
     if (payloadBytes == 0u ||
         (sampleArgument && ((options.kind != IndirectArgumentKind::Dispatch &&
@@ -230,7 +231,7 @@ bool ValidateOptionsBasic(
                         (options.flags & ScarlettIndirectClampPass::kFlagPreservePrefix) != 0u)) ||
         ((xboxDispatchX || options.dispatchFlags != 0u) &&
          options.kind != IndirectArgumentKind::Dispatch) ||
-        (options.kind == IndirectArgumentKind::Dispatch &&
+        (options.kind == IndirectArgumentKind::Dispatch && !unknownDynamicGroupSize &&
          (options.threadGroupSize[0] == 0u || options.threadGroupSize[1] == 0u ||
           options.threadGroupSize[2] == 0u)) ||
         (options.flags & ~kAllowedFlags) != 0u ||

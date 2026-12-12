@@ -1889,6 +1889,7 @@ HRESULT ScarlettDevice::RegisterComputePipelineObject(
             entry->shaderHash = inspection->shaderHash;
             entry->format = inspection->format;
             entry->disposition = inspection->disposition;
+            entry->guestThreadGroupDimensions = inspection->guestThreadGroupDimensions;
         }
         return self->computeRegistry->Register(createdObj, std::move(entry));
     } catch (const std::bad_alloc&) {
