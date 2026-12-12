@@ -35,6 +35,7 @@ $compatRoot = Split-Path -Parent (Split-Path -Parent $toolDir)
 $targetDir = Join-Path $toolDir 'target'
 $exe = Join-Path $targetDir 'release\pc_compat_shader_transcoder.exe'
 
+$manifestOutDir = $null
 if ($BuildOnly -and $SkipBuild) { throw '-BuildOnly and -SkipBuild cannot be combined.' }
 if (-not $BuildOnly) {
     if ($FilterHashes -and -not $OutDir) {
@@ -63,7 +64,6 @@ if (-not $BuildOnly) {
             })
         }
 
-        $manifestOutDir = $null
         if ($mapped['default_shader_pack']) {
             $manifestPack = [IO.Path]::GetFullPath([string]$mapped['default_shader_pack'], $manifestDir)
             $manifestOutDir = Split-Path -Parent $manifestPack
@@ -73,12 +73,6 @@ if (-not $BuildOnly) {
                 $manifestOutDir = [IO.Path]::GetFullPath([string]$shaders['pack_dir'], $manifestDir)
             }
             if (-not $PackName -and $shaders['pack_name']) { $PackName = [string]$shaders['pack_name'] }
-        }
-        if ($FilterHashes -and $manifestOutDir) {
-            $diagnosticDir = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($OutDir, $invocationRoot))
-            if ([StringComparer]::OrdinalIgnoreCase.Equals($diagnosticDir, [IO.Path]::TrimEndingDirectorySeparator($manifestOutDir))) {
-                throw '-FilterHashes must not use the manifest pack directory. Choose a new -OutDir.'
-            }
         }
         if (-not $OutDir) { $OutDir = $manifestOutDir }
         if (-not $PSBoundParameters.ContainsKey('MaxWave') -and $shaders['max_wave']) {
@@ -152,7 +146,10 @@ try {
     if ($HwRt) { $cliArgs += '--hw-rt' }
     if ($NoHwRt) { $cliArgs += '--no-hw-rt' }
     if ($ShaderOpt) { $cliArgs += @('--shader-opt', $ShaderOpt) }
-    if ($filterHashPath) { $cliArgs += @('--filter-hashes', $filterHashPath) }
+    if ($filterHashPath) {
+        $cliArgs += @('--filter-hashes', $filterHashPath)
+        if ($manifestOutDir) { $cliArgs += @('--filter-exclude-dir', $manifestOutDir) }
+    }
     if ($Rdna) { $cliArgs += '--rdna' }
     if (-not $SkipValidate) { $cliArgs += '--validate' }
     if ($AllowPartial) { $cliArgs += '--allow-partial' }

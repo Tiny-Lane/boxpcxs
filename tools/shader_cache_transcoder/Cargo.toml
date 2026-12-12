@@ -35,6 +35,9 @@ victory-shader = { path = "crates/victory-shader" }
 zlib-rs.workspace = true
 memchr.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Globalization"] }
+
 [profile.release]
 opt-level = 3
 debug = "line-tables-only"

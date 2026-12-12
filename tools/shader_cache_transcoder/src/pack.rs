@@ -357,7 +357,7 @@ mod tests {
         let summary = full.0.join("summary.txt");
         fs::write(&summary, b"full report").unwrap();
 
-        assert!(crate::prepare_filtered_output(&full.0, "test.pcshp").is_err());
+        assert!(crate::prepare_filtered_output(&full.0, "test.pcshp", None).is_err());
         let subset = &records[..1];
         let subset_layout = || PackLayout::new(subset, 0x2020, 499_999, 500_000);
         assert_eq!(crate::publish_translation(
@@ -368,15 +368,26 @@ mod tests {
 
         let diagnostic = TestDir::new();
         fs::remove_dir(&diagnostic.0).unwrap();
-        assert!(crate::prepare_filtered_output(&diagnostic.0, "../test.pcshp").is_err());
+        assert!(crate::prepare_filtered_output(&diagnostic.0, "../test.pcshp", None).is_err());
         assert!(!diagnostic.0.exists());
-        crate::prepare_filtered_output(&diagnostic.0, "test.pcshp").unwrap();
+        crate::prepare_filtered_output(&diagnostic.0, "test.pcshp", Some(&full.0)).unwrap();
         assert_eq!(crate::publish_translation(
             &diagnostic.destination(), subset_layout(), subset, true, false,
         ), ExitCode::SUCCESS);
         let candidate = fs::read(diagnostic.destination()).unwrap();
         assert_eq!(&candidate[12..16], &1u32.to_le_bytes());
         diagnostic.assert_no_staging_files();
+    }
+
+    #[test]
+    fn filtered_translation_never_creates_missing_manifest_output() {
+        let dir = TestDir::new();
+        let excluded = dir.0.join("missing-parent").join("manifest");
+        let alternate = dir.0.join("missing-parent").join(".").join("manifest");
+        let err = crate::prepare_filtered_output(&alternate, "test.pcshp", Some(&excluded))
+            .expect_err("a fresh destination cannot be the manifest output");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!dir.0.join("missing-parent").exists());
     }
 
     #[test]

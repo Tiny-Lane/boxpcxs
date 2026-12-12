@@ -100,7 +100,8 @@ Optional offline generation flags:
   container's BLAKE3 prefix, as used by the facial LDS diagnostics.
   Explicit `--mesh-pairs` also retains both referenced shader containers.
   Use an explicit, new `-OutDir` (`--out`) for the diagnostic pack and reports,
-  not the manifest's normal output directory. A successful filtered translation
+  not the manifest's normal output directory (including aliases through an
+  existing parent directory). A successful filtered translation
   returns success when all requested coverage is present; a retained partial
   candidate still returns failure.
 

@@ -933,19 +933,84 @@ fn link_mesh_pairs_parallel(
     })
 }
 
-fn prepare_filtered_output(out_dir: &Path, pack_name: &str) -> std::io::Result<()> {
+// Canonicalize only the path that exists, appending the not-yet-created tail.
+fn physical_output_path(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+    use std::path::Component;
+
+    let absolute = std::path::absolute(path)?;
+    for ancestor in absolute.ancestors() {
+        match fs::canonicalize(ancestor) {
+            Ok(physical) => {
+                let tail = absolute.strip_prefix(ancestor).expect("ancestor is a prefix");
+                let mut path = physical;
+                for part in tail.components() {
+                    let Component::Normal(name) = part else {
+                        return Err(std::io::Error::new(ErrorKind::InvalidInput, "unresolved path component"));
+                    };
+                    #[cfg(windows)]
+                    if matches!(name.as_encoded_bytes().last(), Some(b' ' | b'.')) {
+                        return Err(std::io::Error::new(ErrorKind::InvalidInput, "ambiguous Windows path component"));
+                    }
+                    path.push(name);
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                // Do not treat an unresolved/dangling link as an ordinary new name.
+                if !matches!(fs::symlink_metadata(ancestor), Err(probe) if probe.kind() == ErrorKind::NotFound) {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(ErrorKind::NotFound, "no existing output ancestor"))
+}
+
+fn same_output_path(a: &Path, b: &Path) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+        let a: Vec<_> = a.as_os_str().encode_wide().chain([0]).collect();
+        let b: Vec<_> = b.as_os_str().encode_wide().chain([0]).collect();
+        // Both strings are live and NUL-terminated for the call.
+        match unsafe { CompareStringOrdinal(a.as_ptr(), -1, b.as_ptr(), -1, 1) } {
+            0 => Err(std::io::Error::last_os_error()),
+            order => Ok(order == CSTR_EQUAL),
+        }
+    }
+    #[cfg(not(windows))]
+    Ok(a == b)
+}
+
+fn prepare_filtered_output(
+    out_dir: &Path, pack_name: &str, excluded_dir: Option<&Path>,
+) -> std::io::Result<PathBuf> {
     let pack_name = Path::new(pack_name);
     if pack_name.file_name() != Some(pack_name.as_os_str()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput, "--pack-name must be a filename for filtered translation",
         ));
     }
-    if let Some(parent) = out_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+    let out_dir = physical_output_path(out_dir)?;
+    if let Some(excluded) = excluded_dir {
+        let excluded = physical_output_path(excluded)?;
+        if same_output_path(&out_dir, &excluded)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput, "filtered translation must not use the manifest pack directory",
+            ));
+        }
+    }
+    // Use the resolved path for all writes, not a junction that may be retargeted.
+    if let Some(parent) = out_dir.parent() {
         fs::create_dir_all(parent)?;
     }
-    // Claim the diagnostic directory before writing any report or pack, so even
-    // two filtered invocations using different names cannot mix their reports.
-    fs::create_dir(out_dir)
+    // Exclusive creation protects the reports as well as the pack.
+    fs::create_dir(&out_dir)?;
+    Ok(out_dir)
 }
 
 fn publish_translation(
@@ -979,6 +1044,7 @@ fn main() -> ExitCode {
     let mut hw_rt_arg: Option<bool> = None;
     let mut shader_opt_arg: Option<u32> = None;
     let mut filter_hashes: Option<PathBuf> = None;
+    let mut filter_exclude_dir: Option<PathBuf> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut max_wave: u32 = 32;
     let mut rdna: bool = false;
@@ -1013,6 +1079,7 @@ fn main() -> ExitCode {
                 shader_opt_arg = Some(parsed);
             }
             "--filter-hashes" => { i += 1; filter_hashes = Some(PathBuf::from(&args[i])); }
+            "--filter-exclude-dir" => { i += 1; filter_exclude_dir = Some(PathBuf::from(&args[i])); }
             "--max-wave" => { i += 1; max_wave = args[i].parse().expect("valid --max-wave"); }
             "--rdna" => { rdna = true; }
             "--view-heap-limit" => {
@@ -1034,7 +1101,7 @@ fn main() -> ExitCode {
 
     if out_dir.as_os_str().is_empty() || inputs.is_empty() {
         eprintln!(
-            "Usage: pc_compat_shader_transcoder --out <dir> [--pack-name shaders_rtx4070.pcshp] [--mesh-pairs <tsv>] [--no-auto-link-mesh-depth] [--auto-link-mesh-suffix] [--half-views] [--dump-half-views] [--no-bvh-empty-branch] [--shader-opt 63] [--filter-hashes <file>] [--max-wave 32] [--rdna] [--view-heap-limit 999999] [--raw-views-base 0] [--validate] [--allow-partial (new destination only)] [--jobs N] <input_files...>"
+            "Usage: pc_compat_shader_transcoder --out <dir> [--pack-name shaders_rtx4070.pcshp] [--mesh-pairs <tsv>] [--no-auto-link-mesh-depth] [--auto-link-mesh-suffix] [--half-views] [--dump-half-views] [--no-bvh-empty-branch] [--shader-opt 63] [--filter-hashes <file> [--filter-exclude-dir <dir>]] [--max-wave 32] [--rdna] [--view-heap-limit 999999] [--raw-views-base 0] [--validate] [--allow-partial (new destination only)] [--jobs N] <input_files...>"
         );
         std::process::exit(2);
     }
@@ -1099,9 +1166,14 @@ fn main() -> ExitCode {
     };
 
     let filtered = filter_hashes.is_some();
-    if filtered && let Err(err) = prepare_filtered_output(&out_dir, &pack_name) {
-        eprintln!("ERROR: --filter-hashes requires a new --out directory ({}): {err}", out_dir.display());
-        return ExitCode::FAILURE;
+    if filtered {
+        out_dir = match prepare_filtered_output(&out_dir, &pack_name, filter_exclude_dir.as_deref()) {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("ERROR: --filter-hashes requires a new --out directory ({}): {err}", out_dir.display());
+                return ExitCode::FAILURE;
+            }
+        };
     }
 
     let t0 = Instant::now();
