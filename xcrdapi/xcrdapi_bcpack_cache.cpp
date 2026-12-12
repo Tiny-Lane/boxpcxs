@@ -1,5 +1,6 @@
 #include "xcrdapi_bcpack_cache.h"
 #include "xcrdapi_internal.h"
+#include "../common/srw_lock.h"
 #include "../debug_trace.h"
 
 #include <algorithm>
@@ -492,6 +493,19 @@ public:
             header.payloadSize != dstSize || header.payloadCrc32c != entry.payloadCrc32c ||
             header.keyHashLo != fp.lo || header.keyHashHi != fp.hi ||
             ComputeCrc32c(dst, dstSize) != entry.payloadCrc32c) {
+            // A fully read corrupt record must not block the next reference write.
+            // The reader copied its entry before I/O; a racing writer may have
+            // appended a replacement at a new offset in the meantime.
+            {
+                const pc_compat::SrwExclusiveGuard guard(shard.lock);
+                const auto current = shard.map.find(key);
+                if (current != shard.map.end() &&
+                    current->second.payloadOffset == entry.payloadOffset &&
+                    current->second.payloadSize == entry.payloadSize &&
+                    current->second.payloadCrc32c == entry.payloadCrc32c) {
+                    shard.map.erase(current);
+                }
+            }
             m_misses.fetch_add(1u, std::memory_order_relaxed);
             return nullptr;
         }

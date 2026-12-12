@@ -1139,14 +1139,18 @@ static int ReplayBcPackCache(const char* manifest, BcPackReplayMode replayMode) 
     return failed || !ok ? 1 : 0;
 }
 
+bool RunBcPackCacheRepairTest();
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--sdk-bcpack") == 0) return ProbeBcPackSdk();
+    if (argc == 2 && std::strcmp(argv[1], "--bcpack-cache-repair") == 0) return RunBcPackCacheRepairTest() ? 0 : 1;
     if (argc == 3 && std::strcmp(argv[1], "--recache") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::SdkRecache);
     if (argc == 3 && std::strcmp(argv[1], "--recache-auto") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::AutoRecache);
     if (argc == 3 && std::strcmp(argv[1], "--verify-cache") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::CacheOnly);
     if (argc == 3 && std::strcmp(argv[1], "--verify-native-cache") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::NativeCacheParity);
     if (argc == 3 && std::strcmp(argv[1], "--verify-native-queue") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::NativeQueueParity);
     if (argc == 3 && std::strcmp(argv[1], "--verify-auto-queue") == 0) return ReplayBcPackCache(argv[2], BcPackReplayMode::AutoQueueParity);
+    if (!RunBcPackCacheRepairTest()) return 1;
     const std::wstring dir = GetModuleDirectory();
     const std::wstring dllPath = dir + L"\\XCRDAPI.dll";
 
