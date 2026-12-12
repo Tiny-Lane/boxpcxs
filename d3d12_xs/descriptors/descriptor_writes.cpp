@@ -168,6 +168,12 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
     const auto hdrMode = view_reconcile_detail::ClassifyPackedHdrSrv(
         target.desc.Format, gpuTitleFmt, desiredFmt,
         castable && view_reconcile_detail::CanCopyPackedHdrSrv(target.desc));
+    if (hasDesc &&
+        (hdrMode == view_reconcile_detail::PackedHdrSrvMode::DirectCast ||
+         hdrMode == view_reconcile_detail::PackedHdrSrvMode::BitCopy) &&
+        srv_backing::PackedHdrAliasHasDifferentGuestSubresource(target.scarlettDesc, sDesc, rawDesc)) {
+        return false;
+    }
     const bool compatible =
         hdrMode == view_reconcile_detail::PackedHdrSrvMode::DirectCast ||
         hdrMode == view_reconcile_detail::PackedHdrSrvMode::ColorStandIn ||

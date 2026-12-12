@@ -2615,6 +2615,53 @@ static void CheckNeutralGraySrgbAndTypelessChromaGpu() {
 static void CheckPhase14DecodeAndResidencyHelpers() {
     using namespace pc_compat;
 
+    // A normal short SRV on a full chain is different from a view placed
+    // with a shorter resource description at the same address.
+    {
+        const D3D12_RESOURCE_DESC writer{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0u, 128u, 128u, 6u, 4u, DXGI_FORMAT_R32_UINT, {1u, 0u},
+            static_cast<D3D12_TEXTURE_LAYOUT>(rdna2::kExplicitSwizzleFlag | XG_SWIZZLE_MODE_4KB_S),
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        auto reader = writer;
+        reader.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        reader.Flags = D3D12_RESOURCE_FLAG_NONE;
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = reader.Format;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2DArray = {1u, 1u, 3u, 1u, 0u, 0.0f};
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, view));
+        auto longerWriter = writer;
+        longerWriter.MipLevels = 5u; // Same tail tile and same address for the selected standard mip.
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(longerWriter, reader, view));
+
+        reader.MipLevels = 2u;
+        ScarlettTextureLayout writeLayout{}, readLayout{};
+        CHECK(ComputeScarlettTextureLayout(writer, writeLayout) == S_OK);
+        CHECK(ComputeScarlettTextureLayout(reader, readLayout) == S_OK);
+        CHECK(writeLayout.mips[1].offsetBytes + 3u * writeLayout.arrayStrideBytes == 278528u);
+        CHECK(readLayout.mips[1].offsetBytes + 3u * readLayout.arrayStrideBytes == 245760u);
+        CHECK(srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, view));
+        auto implicitWriter = writer;
+        auto implicitReader = reader;
+        implicitWriter.Layout = implicitReader.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(implicitWriter, reader, view));
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, implicitReader, view));
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(implicitWriter, implicitReader, view));
+        implicitWriter.Layout = implicitReader.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(implicitWriter, implicitReader, view));
+
+        view.Texture2DArray.MipLevels = UINT_MAX;
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, view));
+
+        auto oneSliceWriter = writer;
+        auto oneSliceReader = reader;
+        oneSliceWriter.DepthOrArraySize = oneSliceReader.DepthOrArraySize = 1u;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Texture2D = {1u, 1u, 0u, 0.0f};
+        CHECK(srv_backing::PackedHdrAliasHasDifferentGuestSubresource(oneSliceWriter, oneSliceReader, view));
+    }
+
     // Legal typed null descriptors must have the shader's view dimension even
     // when no GPU backing exists. Inspect metadata only, never a mismatched access.
     {
