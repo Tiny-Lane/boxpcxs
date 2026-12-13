@@ -1612,18 +1612,10 @@ void ScarlettPresenter::RecordComposePass(
                 planeTelemetry.firstPassSrvCreations.fetch_add(1ull, std::memory_order_relaxed);
             }
         }
-    } else if (!hdr10Overlay) {
-        // The two-slot table (t0/t1) is part of the root-signature contract
-        // even though PSBlit1Plane samples only t0, so t1 must still be
-        // written. In this single-plane path t1 holds the same view as t0
-        // by construction: same source0 and srv0, freshly created above,
-        // so resource/format/mip match exactly after any resize. Copy the
-        // descriptor instead of creating the identical SRV a second time.
-        // The caller has already waited on this ring slot's fence.
-        device_->CopyDescriptors(1u, &cpu1, nullptr, 1u, &cpu0, nullptr,
-                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        planeTelemetry.firstPassDescriptorCopies.fetch_add(1ull, std::memory_order_relaxed);
     } else {
+        // Both descriptors belong to a shader-visible heap. D3D12 forbids
+        // reading this heap as a CopyDescriptors source. Populate t1 from
+        // the same source description as t0 after waiting for the slot.
         if (hdrCacheable) {
             // cpu1 now mirrors source0, so cache1 no longer describes it.
             auto& cache1 = rt.hdr10OverlaySrvCache[slotIndex][1u];
@@ -1632,7 +1624,9 @@ void ScarlettPresenter::RecordComposePass(
             cache1.valid = false;
         }
         device_->CreateShaderResourceView(source0, &srv0, cpu1);
-        planeTelemetry.hdrSingleSourceFallbackCreations.fetch_add(1ull, std::memory_order_relaxed);
+        auto& creations = hdr10Overlay ? planeTelemetry.hdrSingleSourceFallbackCreations
+                                       : planeTelemetry.firstPassSrvCreations;
+        creations.fetch_add(1ull, std::memory_order_relaxed);
     }
 
     ID3D12DescriptorHeap* heaps[]{rt.srvHeap.Get()};
@@ -1714,7 +1708,7 @@ HRESULT ScarlettPresenter::PrepareHdr10Overlay() noexcept
     rt.hdr10SceneDesc = sceneDesc;
     rt.hdr10LayerDesc = desc;
     // Cached descriptions above come from the creation parameters, not
-    // from GetDesc on the staging resources (see stagingDescReads).
+    // from GetDesc on the staging resources.
     GetScarlettPresentPlaneTelemetry().hdrOverlayAllocations.fetch_add(
         1ull, std::memory_order_relaxed);
     return S_OK;

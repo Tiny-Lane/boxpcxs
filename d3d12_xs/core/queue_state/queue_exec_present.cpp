@@ -5919,8 +5919,8 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 line, sizeof(line),
                 "[pc_compat][present_view_path] attempts=%llu ordinary=%llu hdrOverlay=%llu "
                 "hdrAlloc=%llu hdrRelease=%llu preSubmit=%llu headless=%llu "
-                "waitCalls=%llu waitBlocked=%llu firstSrv=%llu firstCopy=%llu "
-                "hdrSrv=%llu hdrHit=%llu hdrFallback=%llu planeDescReads=%llu stagingDescReads=%llu\n",
+                "waitCalls=%llu waitBlocked=%llu firstSrv=%llu "
+                "hdrSrv=%llu hdrHit=%llu hdrFallback=%llu planeDescReads=%llu\n",
                 static_cast<unsigned long long>(pt.presentAttempts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(pt.ordinaryPresentFrames.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(pt.hdrOverlayFrames.load(std::memory_order_relaxed)),
@@ -5931,12 +5931,10 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<unsigned long long>(pt.presentSlotWaitCalls.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(pt.presentSlotWaitBlocked.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(pt.firstPassSrvCreations.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(pt.firstPassDescriptorCopies.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(pt.hdrOverlaySrvCreations.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(pt.hdrOverlaySrvCacheHits.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(pt.hdrSingleSourceFallbackCreations.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(pt.planeDescReads.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(pt.stagingDescReads.load(std::memory_order_relaxed))));
+                static_cast<unsigned long long>(pt.planeDescReads.load(std::memory_order_relaxed))));
         }
     } catch (...) {
     }

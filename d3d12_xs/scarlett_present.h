@@ -244,24 +244,15 @@ struct ScarlettPresentPlaneTelemetry {
     std::atomic<uint64_t> preSubmitFailures{0ull};
     std::atomic<uint64_t> headlessNoOps{0ull};
 
-    // A09 view creation, descriptor copy and descriptor read attribution,
-    // separated by compose pass. firstPass* counts the ordinary
-    // RecordComposePass path; hdr* counts the HDR overlay pass, whose
-    // per-slot cache hits are only valid after the slot fence was waited
-    // on and cleared. planeDescReads counts GetDesc calls on title plane
-    // sources in Present. stagingDescReads counts GetDesc calls on the
-    // HDR staging resources: NEW-Q2-5 cached their descriptions at
-    // allocation, so the current overlay path performs no such read and
-    // this counter stays at zero unless a future path reads them again.
+    // Count view creation per pass. HDR cache hits require a completed
+    // slot fence. Only the title plane sources need GetDesc in Present.
     std::atomic<uint64_t> presentSlotWaitCalls{0ull};
     std::atomic<uint64_t> presentSlotWaitBlocked{0ull};
     std::atomic<uint64_t> firstPassSrvCreations{0ull};
-    std::atomic<uint64_t> firstPassDescriptorCopies{0ull};
     std::atomic<uint64_t> hdrOverlaySrvCreations{0ull};
     std::atomic<uint64_t> hdrOverlaySrvCacheHits{0ull};
     std::atomic<uint64_t> hdrSingleSourceFallbackCreations{0ull};
     std::atomic<uint64_t> planeDescReads{0ull};
-    std::atomic<uint64_t> stagingDescReads{0ull};
 
     static const char* ComposeModeName(uint32_t mode) noexcept;
 
