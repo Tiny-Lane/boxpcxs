@@ -39,31 +39,46 @@ bool ReadBindings(const native_shader::Program& program, Bytes psv, Bytes root,
         (layout < used+count*20ull && used < layout+ranges*20ull)) return false;
     out.views.resize(count);
     std::array<NativeTableRange,32> required{};
+    NativeStaticSampler binding{};
+    bool hasSampler = false;
+    UINT viewCount = 0;
     std::bitset<32> matched;
     out.flags = kShaderTableAccessClassified;
     for (UINT i=0; i<count; ++i) {
         Words b{};
         if (!ReadPod(p, used+i*20ull, b) || b[1]%8 || b[1]/8 >= count || b[4]>>24) return false;
-        if (!i) {
+        const bool sampler = b[0]==0x401;
+        if (!sampler && !viewCount) {
             user = (b[4]>>8)&255;
             out.table = b[4]>>16;
         }
-        if ((b[4]>>8) != user + (out.table<<8)) return false;
+        if (sampler) {
+            if (hasSampler || b[1] || b[3] || (b[4]&65535)!=4) return false;
+        } else if ((b[4]>>8) != user + (out.table<<8)) return false;
+        const Words expected = sampler ? Words{4,0,0,b[2],b[4]>>8} :
+                                         Words{3,b[1],1,b[2],b[4]>>8};
         bool found = false;
         for (UINT j=0; j<ranges; ++j) {
             Words range{};
             if (!ReadPod(p, layout+j*20ull, range)) return false;
-            if (range != Words{3, b[1], 1, b[2], b[4]>>8}) continue;
+            if (range != expected) continue;
             if (found) return false;
             found = true;
         }
         auto& view = out.views[b[1]/8];
-        if (!found || view.kind != Kind::None) return false;
+        if (!found || (!sampler && view.kind != Kind::None)) return false;
         for (UINT j=0; j<count; ++j) {
             std::array<UINT,6> reflection{};
             if (!ReadPod(psv, 12ull+size+j*24ull, reflection)) return false;
             const auto [type, space, lo, hi, shape, flags] = reflection;
             if (lo != b[2] || hi != lo || flags || matched.test(j)) continue;
+            if (sampler) {
+                if (type!=1 || shape!=14) continue;
+                binding = {lo,space};
+                hasSampler = true;
+                matched.set(j);
+                break;
+            }
             D3D12_DESCRIPTOR_RANGE_TYPE rangeType;
             if (b[0] == 0x302 && !b[3] && (b[4]&255)==4 && type==2 && shape==13) {
                 view.kind = Kind::Constants;
@@ -86,22 +101,29 @@ bool ReadBindings(const native_shader::Program& program, Bytes psv, Bytes root,
                 rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 out.flags |= kShaderTableAccessTextureUav;
             } else continue;
-            required[i] = {rangeType, space};
+            required[viewCount++] = {rangeType, space};
             matched.set(j);
             break;
         }
-        if (view.kind == Kind::None) return false;
+        if (sampler ? !hasSampler : view.kind==Kind::None) return false;
     }
-    return (out.flags & kShaderTableAccessTextureUav) != 0 &&
-           HasComputeTableRanges(root, out.table, {required.data(),count});
+    // A static sampler has no physical slot in the CBV/SRV/UAV heap.
+    out.views.resize(viewCount);
+    for (const auto& view : out.views) if (view.kind==Kind::None) return false;
+    if (!(out.flags & kShaderTableAccessTextureUav) ||
+        !HasComputeTableRanges(root, out.table, {required.data(),viewCount},
+                               hasSampler ? &binding : nullptr)) return false;
+    if (hasSampler) out.samplers.push_back(binding.spec);
+    return true;
 }
 
 // Only forward control flow is admitted. SGPRs
 // can hold a scalar word, a lane predicate, or part of a descriptor. Keep
 // these distinct and intersect definite assignments at each join.
-enum Value : int { Unknown = -1, Data = -2, Table = -3, Zero = -4, Predicate = -5 };
+enum Value : int { Unknown = -1, Data = -2, Table = -3, Zero = -4, Predicate = -5, Immediate = -6 };
 struct State {
     std::array<int, 108> s;
+    std::array<UINT,108> literals{};
     std::bitset<256> v, uniform;
     bool scc = false, uniformScc = false;
     State() { s.fill(Unknown); }
@@ -109,8 +131,8 @@ struct State {
     void Merge(const State& other)
     {
         for (size_t i=0; i<s.size(); ++i) {
-            if (s[i] == other.s[i]) continue;
-            const auto word = [](int x) { return x == Data || x == Zero; };
+            if (s[i] == other.s[i] && (s[i]!=Immediate || literals[i]==other.literals[i])) continue;
+            const auto word = [](int x) { return x==Data || x==Zero || x==Immediate; };
             s[i] = word(s[i]) && word(other.s[i]) ? Data : Unknown;
         }
         v &= other.v;
@@ -131,6 +153,9 @@ struct Emitter {
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;
     bool masked = false;
     UINT temp = 0;
+    UINT waveSize = 0, threads = 0, snapshots = 0;
+    std::array<UINT,256> snapshot{};
+    bool sampled = false;
 
     UINT Next()
     {
@@ -145,7 +170,7 @@ struct Emitter {
     static std::string Bits(UINT value) { return to_string(value)+"u"; }
     std::string Read(UINT src, UINT literal)
     {
-        if (src < 106 && (state.s[src]==Data || state.s[src]==Zero)) return S(src);
+        if (src < 106 && (state.s[src]==Data || state.s[src]==Zero || state.s[src]==Immediate)) return S(src);
         if (src >= 256 && src < 512 && state.v[src-256]) return V(src-256);
         if (src == 255) return Bits(literal);
         UINT value = 0;
@@ -156,6 +181,7 @@ struct Emitter {
     void Put(UINT dst, std::string rhs)
     {
         state.v.set(dst);
+        snapshot[dst]=0;
         state.uniform.reset(dst);
         if (masked) body += "if(active) ";
         body += V(dst)+"="+rhs+";\n";
@@ -205,9 +231,73 @@ struct Emitter {
         return true;
     }
 
+    bool Sample2D(UINT arg)
+    {
+        const UINT coord=arg&255, dst=(arg>>8)&255, base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
+        UINT index = 0;
+        if ((arg>>26) || coord>253 || dst>252 || ss>102 || out.samplers.size()!=1 ||
+            !Descriptor(base,8,Kind::Texture2D,index)) return false;
+        // The inline SQ_IMG_SAMP words and the registered root sampler
+        // must describe the same ordinary, non-comparison filter.
+        for (UINT i=ss;i<ss+4;++i)
+            if (state.s[i]!=Zero && state.s[i]!=Immediate) return false;
+        const UINT a=state.literals[ss], lod=state.literals[ss+1];
+        const UINT f=state.literals[ss+2], border=state.literals[ss+3];
+        const auto& spec=out.samplers.front();
+        const UINT mag=(f>>20)&3, minFilter=(f>>22)&3, mip=(f>>26)&3;
+        if (mag>1 || minFilter>1 || !mip || mip>2 || (a&~0x71ffu) || lod>>24 ||
+            (f&~0x1cf00000u) || (border&0x3fffffff) || (border>>30)>2 ||
+            spec.filter!=((minFilter<<4)|(mag<<2)|(mip==2)) || spec.mipLodBias!=0 ||
+            spec.minLod!=(lod&4095)/256.f || spec.maxLod!=((lod>>12)&4095)/256.f ||
+            spec.maxAnisotropy!=1 || spec.border!=(border>>30)) return false;
+        constexpr UINT address[]{1,2,3,5,0,0,4,0};
+        for (UINT i=0;i<3;++i) if (address[(a>>(3*i))&7]!=spec.address[i]) return false;
+        const auto name="sampled"+to_string(temp++);
+        body += "uint4 "+name+"=asuint(r"+to_string(index)+".SampleLevel(samp,asfloat(uint2("+
+                Read(256+coord,0)+","+Read(257+coord,0)+")),asfloat("+Read(258+coord,0)+")));\n";
+        for (UINT i=0;i<4;++i) Put(dst+i,name+"["+to_string(i)+"]");
+        sampled=true;
+        return valid;
+    }
+
+    // SV_GroupIndex is the guest lane number for a single complete wave.
+    // Cache each immutable source version once, even when a later read
+    // selects another lane. All barriers must be reached by every thread.
+    std::string Lanes(UINT reg)
+    {
+        if (!state.v[reg] || masked || guarded || !targets.empty() || threads!=waveSize) {
+            valid=false;
+            return {};
+        }
+        auto& slot=snapshot[reg];
+        if (!slot) {
+            slot=++snapshots;
+            if (snapshots*threads>8192) { valid=false; return {}; }
+            body += "lanes["+to_string(slot-1)+"][lane]="+V(reg)+";GroupMemoryBarrierWithGroupSync();\n";
+        }
+        return "lanes["+to_string(slot-1)+"]";
+    }
+
+    bool Swizzle(UINT op)
+    {
+        const UINT arg=Next(), dst=arg>>24;
+        if (arg&0xffff00) return false;
+        const auto source=Lanes(arg&255);
+        std::string location;
+        if (op&0x8000) {
+            location="(lane&~3u)|(("+Bits(op&255)+">>((lane&3u)*2u))&3u)";
+        } else {
+            location="(lane&~31u)|(((lane&"+Bits(op&31)+")|"+Bits((op>>5)&31)+")^"+
+                     Bits((op>>10)&31)+")";
+        }
+        Put(dst,source+"["+location+"]");
+        return valid;
+    }
+
     bool Image(UINT op)
     {
         const UINT arg = Next(), data = (arg>>8)&255, addr = arg&255, base = ((arg>>16)&31)*4;
+        if (op==0xf0900f08) return Sample2D(arg);
         UINT index = 0;
         const bool separate = (op&2)!=0;
         const bool mip = (op&0x40000)!=0;
@@ -277,6 +367,15 @@ struct Emitter {
         const UINT a = arg&511, b = (arg>>9)&511, c = (arg>>18)&511;
         const UINT absMask = extended ? (op>>8)&7 : 0, neg = extended ? arg>>29 : 0;
         const bool clamp = extended && (op&0x8000);
+        if (kind==0x360) {
+            UINT lane=0;
+            if ((op&0xff00) || dst>=106 || a<256 || (arg>>18) ||
+                !native_shader::InlineBits(b,lane) || lane>=waveSize) return false;
+            const auto source=Lanes(a-256);
+            state.s[dst]=Data;
+            body += S(dst)+"="+source+"["+Bits(lane)+"];\n";
+            return valid;
+        }
         const UINT scale = extended ? (arg>>27)&3 : 0;
         if (extended && (op&0x7800)) return false;
         const bool single = unary || (kind>=0x180 && kind<0x200);
@@ -514,13 +613,25 @@ struct Emitter {
             state.uniformScc=false;
             return valid;
         }
+        if ((op>>23)==0x160) {
+            const UINT dst=(op>>16)&127;
+            if (dst>=106) return false;
+            const auto bits=static_cast<UINT>(static_cast<int16_t>(op&65535));
+            state.s[dst]=bits ? Immediate : Zero;
+            state.literals[dst]=bits;
+            body += S(dst)+"="+Bits(bits)+";\n";
+            return true;
+        }
         if ((op&0xff80ff00)==0xbe800300) {
             const UINT dst = (op>>16)&127, src = op&255;
             if (dst>=106) return false;
             if (src<106 && state.s[src]==Table) state.s[dst]=Table;
             else {
-                const auto word = Read(src,src==255 ? Next() : 0);
-                state.s[dst] = src==128 ? Zero : Data;
+                UINT bits = src==255 ? Next() : 0;
+                const auto word = Read(src,bits);
+                const bool known = src==255 || native_shader::InlineBits(src,bits);
+                state.s[dst] = !known ? Data : bits ? Immediate : Zero;
+                state.literals[dst]=bits;
                 body += S(dst)+"="+word+";\n";
             }
             return valid;
@@ -534,6 +645,7 @@ struct Emitter {
         }
         if (op>>30==2 && op>>28!=11) return ScalarBinary(op);
         if (op>>26==0x3d) return ScalarLoad(op);
+        if (op>>16==0xd8d4) return Swizzle(op);
         if (op>>26==0x3c) return Image(op);
         if (op>>26==0x35 || !(op>>31)) return Vector(op);
         return false;
@@ -541,6 +653,9 @@ struct Emitter {
 
     bool Run(UINT user, UINT config, UINT wave)
     {
+        const auto [x,y,z]=out.group;
+        waveSize=wave;
+        threads=x*y*z;
         UINT sys = (config>>1)&31;
         if (user>=sys || ((config>>11)&3)==3 || (config&0xff8001)) return false;
         state.s[user]=Table;
@@ -583,8 +698,8 @@ struct Emitter {
             }
             if (!Instruction(op) || !valid || body.size()>440000) return false;
         }
-        if (!ended || !hasStore || accessed.count()!=out.views.size()) return false;
-        const auto [x,y,z]=out.group;
+        if (!ended || !hasStore || accessed.count()!=out.views.size() ||
+            sampled!=!out.samplers.empty()) return false;
         // Each group-index range of 64 lanes has a separate vote. The
         // third barrier protects readers from resets by the next vote.
         const bool groupVote = reduces && wave==64 && x*y*z>32;
@@ -598,6 +713,9 @@ struct Emitter {
         } else if (reduces) {
             out.source = "bool anyLane(bool p,uint i){return WaveActiveAnyTrue(p);}\n";
         }
+        if (sampled) out.source += "SamplerState samp:register(s0);\n";
+        if (snapshots) out.source += "groupshared uint lanes["+to_string(snapshots)+"]["+
+                                     to_string(threads)+"];\n";
         out.source +=
             "cbuffer User:register(b0){uint tableBytes;};\n"
             "float legacyMul(float a,float b){return a==0||b==0?0.0:a*b;}\n"

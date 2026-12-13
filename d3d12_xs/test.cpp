@@ -5922,6 +5922,55 @@ bool RunWideTableGpuReadback(TestRunState& s)
     pixels->Unmap(0,nullptr);
     if (!check(exact,"non-sequential 2D coordinates")) return false;
     std::puts("PASS: native Texture2D load and transposed UAV store, all 16 RGBA texels");
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxAnisotropy = 1;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    sampler.MaxLOD = 1;
+    sampler.ShaderRegister = sampler.RegisterSpace = 3;
+    // The local ordinal is zero. Only the second static sampler matches
+    // the reflected register and space, independent of root array order.
+    D3D12_STATIC_SAMPLER_DESC samplers[]{sampler,sampler};
+    samplers[0].RegisterSpace = 4;
+    rootDesc.Desc_1_0.NumStaticSamplers = 2;
+    rootDesc.Desc_1_0.pStaticSamplers = samplers;
+    if (!check(createStore(SampleLaneShader())==DXGI_ERROR_UNSUPPORTED && !pso &&
+               SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+               SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                    rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+               createStore(SampleLaneShader(0x91))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(SampleLaneShader(0x92,0x04004000))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               SUCCEEDED(createStore(SampleLaneShader())) && pso, "validate native static sampler")) return false;
+    td.Width = td.Height = 8;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (FAILED(desktop->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&td,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(output.ReleaseAndGetAddressOf())))) return false;
+    titleDevice->CreateUnorderedAccessView(output.Get(),nullptr,&image,slotHandle(kRewriteSlot+1));
+    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),pso.Get()))) return false;
+    setRoot(list.Get(),root.Get());
+    setHeaps(list.Get(),1,tables);
+    setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot}*increment);
+    list->Dispatch(1,1,1);
+    if (!check(SUCCEEDED(list->Close()) && submitAndWait(19), "submit native sampler")) return false;
+    if (FAILED(copy.BeginRecording())) return false;
+    const auto sampleBarrier = TransitionBarrier(output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+    copy.List()->ResourceBarrier(1,&sampleBarrier);
+    src.pResource = output.Get();
+    dst.PlacedFootprint.Footprint = {td.Format,8,8,1,256};
+    copy.List()->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    if (FAILED(copy.SubmitAndWait()) || FAILED(pixels->Map(0,nullptr,&mapped))) return false;
+    for (UINT y=0; y<8; ++y) for (UINT x=0; x<8; ++x) {
+        const UINT row = 64*(std::min)(y,3u), col = 4*(std::min)(x,3u);
+        const uint32_t expected[]{canaries[row+4*(std::min)(x^1u,3u)],canaries[3*64+3*4+1],
+                                  canaries[row+col+2],canaries[row+col+3]};
+        const auto* observed = static_cast<const uint8_t*>(mapped)+256*y+16*x;
+        exact &= std::memcmp(observed,expected,sizeof(expected)) == 0;
+    }
+    pixels->Unmap(0,nullptr);
+    if (!check(exact,"sample address modes, swizzle and guest lane 63")) return false;
+    std::puts("PASS: native static sampler, swizzle and lane 63 broadcast, all 64 RGBA texels");
     return true;
 }
 

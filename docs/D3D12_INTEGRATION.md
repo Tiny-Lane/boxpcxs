@@ -257,7 +257,12 @@ physical FSSM layout against PSV0 and the registered root table. One root
 parse validates all used ranges. The frontend lowers forward branches,
 constant and structured scalar loads, vector arithmetic, 2D texture loads
 and 1D, 2D or 3D float4 stores. Image loads accept an explicit mip on SRVs
-and the selected mip on UAVs. Non-sequential coordinate words are checked
+and the selected mip on UAVs. Explicit-level 2D samples require a static
+sampler. Its ordinal is local to FSSM. The register and space in PSV0 must
+identify one compute-visible static sampler in the registered root. The
+four inline sampler words must agree with its filter, address modes, LOD
+and border. This sampler occupies no physical resource heap slot.
+Non-sequential coordinate words are checked
 before reading or overwriting any register. The recorder checks the leased SRV, UAV and CBV
 views, including original structured strides and lazy textures already
 published in the access summary.
@@ -267,8 +272,11 @@ inverting and restoring that mask controls vector writes. Each guest wave64
 has a separate group-shared vote across two 32-lane host waves. All lanes
 reach the barriers outside conditional blocks, even when one guest wave
 skips a nested branch. The wide-table GPU test checks a 64-texel volume,
-a 128-texel line with separate wave decisions and a structured SRV, and
-a transposed 4×4 texture with distinct values in each channel.
+a 128-texel line with separate wave decisions and a structured SRV,
+a transposed 4×4 texture and a clamped 8×8 sample with a reordered root.
+For a full single-wave group, swizzle and constant-index lane reads share
+a snapshot per source register version, indexed by guest group index. The
+test exchanges adjacent red channels and broadcasts green from lane 63.
 
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and

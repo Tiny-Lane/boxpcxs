@@ -259,6 +259,7 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
         stage.userDataDwords = 1;
         stage.userData.push_back({0, slot, cache::kRootKindTable});
         if (texture) {
+            stage.staticSamplers = std::move(image.samplers);
             stage.tableSpans.push_back({slot, (image.flags & kShaderTableAccessCbv) != 0,
                 static_cast<UINT>(plan->nativeImageViews.size()), static_cast<uint8_t>(image.flags)});
         } else {

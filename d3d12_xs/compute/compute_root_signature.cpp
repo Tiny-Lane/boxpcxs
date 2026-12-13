@@ -118,7 +118,7 @@ bool ReadRts0Header(std::span<const unsigned char> rts, Rts0Header& out) noexcep
 bool ParseComputeRootSigProvided(
     std::span<const unsigned char> rawBlob,
     SmallBuf<ProvidedRootBinding, 128>& outProvided,
-    UINT& outFlags) noexcept
+    UINT& outFlags, compute_detail::NativeStaticSampler* sampler = nullptr) noexcept
 {
     outFlags = 0u;
     const std::span<const unsigned char> rts = UnwrapRts0Payload(rawBlob);
@@ -237,6 +237,7 @@ bool ParseComputeRootSigProvided(
         }
     }
 
+    bool found = false;
     for (UINT s = 0u; s < hdr.numStaticSamplers; ++s) {
         const size_t sOff = static_cast<size_t>(hdr.staticSamplersOffset) +
                             static_cast<size_t>(s) * static_cast<size_t>(samplerStride);
@@ -249,13 +250,26 @@ bool ParseComputeRootSigProvided(
             return false;
         }
         if (visibility == static_cast<UINT>(D3D12_SHADER_VISIBILITY_ALL)) {
+            // FSSM numbers its own sampler records. The serialized root may
+            // order them differently. PSV0 supplies the public binding key.
+            if (sampler && sampler->reg == shaderReg && sampler->space == regSpace) {
+                D3D12_STATIC_SAMPLER_DESC desc{};
+                static_assert(sizeof(desc) == 52);
+                UINT flags = 0;
+                if (found || !compute_detail::ReadPod(rts, sOff, desc) ||
+                    (version == 3 && (!compute_detail::ReadPod(rts, sOff+52, flags) || flags))) return false;
+                sampler->spec = {UINT(desc.Filter), {UINT(desc.AddressU), UINT(desc.AddressV), UINT(desc.AddressW)},
+                    desc.MipLODBias, desc.MaxAnisotropy, UINT(desc.ComparisonFunc), UINT(desc.BorderColor),
+                    desc.MinLOD, desc.MaxLOD};
+                found = true;
+            }
             if (!outProvided.push_back(ProvidedRootBinding{
                     D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, shaderReg, 1u, regSpace, false})) {
                 return false;
             }
         }
     }
-    return true;
+    return !sampler || found;
 }
 
 bool ParsePsv0RequiredRanges(
@@ -430,11 +444,11 @@ bool ParseRdefRequiredRanges(
 namespace compute_detail {
 
 bool HasComputeTableRanges(std::span<const uint8_t> root, UINT slot,
-    std::span<const NativeTableRange> ranges) noexcept
+    std::span<const NativeTableRange> ranges, NativeStaticSampler* sampler) noexcept
 {
     SmallBuf<ProvidedRootBinding, 128> provided;
     UINT flags = 0;
-    if (ranges.empty() || !ParseComputeRootSigProvided(root, provided, flags)) return false;
+    if (ranges.empty() || !ParseComputeRootSigProvided(root, provided, flags, sampler)) return false;
     for (const auto& range : ranges) {
         bool found = false;
         for (size_t i = 0; i < provided.size(); ++i) {

@@ -159,13 +159,14 @@ inline std::vector<uint8_t> VolumeShader(uint32_t jump = 1, uint32_t shape = 4)
 }
 
 template<size_t N>
-inline std::vector<uint8_t> TwoViewShader(const uint32_t (&words)[N], uint32_t stride, bool surface)
+inline std::vector<uint8_t> TwoViewShader(const uint32_t (&words)[N], uint32_t stride, bool surface,
+                                          bool sample=false)
 {
-    constexpr uint32_t code = 336;
+    const uint32_t code = sample ? 376 : 336;
     std::vector<uint32_t> raw((16+code+sizeof(words))/4);
     raw[0]=0x4d535346;
     raw[1]=0x101;
-    raw[2]=code+sizeof(words);
+    raw[2]=code+uint32_t(sizeof(words));
     auto* p=raw.data()+4;
     p[0]=6;
     for (UINT i=2; i<24; ++i) p[i]=0xdeadbeef;
@@ -174,17 +175,28 @@ inline std::vector<uint8_t> TwoViewShader(const uint32_t (&words)[N], uint32_t s
     r[0]=code;
     r[2]=sizeof(words);
     r[10]=256;
-    r[12]=296;
-    r[14]=r[15]=2;
+    r[12]=sample ? 316 : 296;
+    r[14]=r[15]=sample ? 3 : 2;
     r[20]=7;
     r[30]=surface ? 0x80a : 10;
-    r[31]=surface ? 4 : 128;
-    r[32]=surface ? 4 : 1;
+    r[31]=sample ? 8 : surface ? 4 : 128;
+    r[32]=sample ? 8 : surface ? 4 : 1;
     r[33]=1;
     const uint32_t tables[]{3,0,1,7,4, 3,8,1,6,4, 0x300,0,7,stride,surface ? 0x408u : 0x404u,
                             0x303,8,6,4,0x408};
-    std::memcpy(p+64,tables,sizeof(tables));
+    std::memcpy(p+64,tables,40);
+    std::memcpy(p+r[12]/4,tables+10,40);
     std::memcpy(p+code/4,words,sizeof(words));
+    if (sample) {
+        const uint32_t layout[]{4,0,0,3,0}, access[]{0x401,0,3,0,4};
+        std::memcpy(p+74,layout,20);
+        std::memcpy(p+89,access,20);
+        const uint32_t reflected[]{
+            0x30565350,136,52,0,0,0,0,0,UINT32_MAX,5,0,0,8,8,1,0,
+            3,24, 1,3,3,3,14,0, 3,3,7,7,2,0, 6,3,6,6,2,0
+        };
+        return AttachComputePsv(PackNativeShader(raw,5),reflected);
+    }
     const uint32_t psv[]{
         0x30565350,112,52,0,0,0,0,0,UINT32_MAX,5,0,0,r[31],r[32],1,0,
         2,24, surface ? 3u : 5u,3,7,7,surface ? 2u : 12u,0, 6,3,6,6,surface ? 2u : 1u,0
@@ -217,6 +229,22 @@ inline std::vector<uint8_t> TransposeShader(uint32_t y=0)
         0xf0201f0a, 0x00000400, 1, 0xbf810000
     };
     return TwoViewShader(words,4,true);
+}
+
+// Point sample a clamped 4x4 source into an 8x8 group. Exchange each
+// adjacent pair's red channel and broadcast lane 63's green channel.
+inline std::vector<uint8_t> SampleLaneShader(uint32_t address=0x92, uint32_t filter=0x04000000)
+{
+    const uint32_t words[]{
+        0xbe850380, 0xf40c0202,0xfa000000, 0xf40c0402,0xfa000020,
+        0xb0000000u|address,0xbe8103ff,0x100000,0xbe8203ff,filter,0xbe830380,
+        0x7e040d00,0x7e060d01,0x060404f0,0x060606f0,
+        0x0e0404ff,0x3e800000, 0x0e0606ff,0x3e800000, 0x7e080280,
+        0xbf8cc07f, 0xf0900f08,0x00020402,0xbf8c3f70,
+        0xd8d4041f,0x04000004, 0xd7600018,0x00017f05, 0x7e0a0218,
+        0xbf8cc07f, 0xf0201f08,0x00040400,0xbf810000
+    };
+    return TwoViewShader(words,4,true,true);
 }
 
 } // namespace pc_compat::test_fixtures

@@ -62,8 +62,12 @@ struct NativeTableRange {
     // reflection must instead match the register at the table base.
     UINT directRegister = UINT_MAX;
 };
+struct NativeStaticSampler {
+    UINT reg = 0, space = 0;
+    translated_shader_cache::StaticSamplerSpec spec{};
+};
 bool HasComputeTableRanges(std::span<const uint8_t> root, UINT slot,
-    std::span<const NativeTableRange> ranges) noexcept;
+    std::span<const NativeTableRange> ranges, NativeStaticSampler* sampler = nullptr) noexcept;
 
 bool ParseLlvm37Bitcode(
     std::span<const unsigned char> bitcode,
