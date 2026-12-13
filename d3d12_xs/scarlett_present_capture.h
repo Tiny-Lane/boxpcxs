@@ -1143,7 +1143,7 @@ struct ScarlettPassProbeCapture final {
 
     // Restrict the existing compute slots to a named producer when requested.
     // A malformed nonempty selector matches nothing rather than capturing an
-    // unrelated dispatch. The full digest follows the PCSH source identity.
+    // unrelated dispatch. The full digest follows the shader source identity.
     static bool MatchesComputeShader(const ShaderDigest& shader) noexcept {
         struct Selector {
             bool enabled = false;

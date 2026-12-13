@@ -1,6 +1,6 @@
 # BoxPCXS D3D12 架构优化报告
 
-> 源码核查至 `main@aae26bb9`（含延迟发布原因分类、登记代次归因计数、A06 子步骤计时、跨 VA 纹理共享准入证明、关闭探针预留 HDR 槽位、Held 离线归因修正、support 组件 Deploy 开关补齐、Texture3D UAV 显式状态保持、部分刷新仅上传已验证驻留 mip、guest 计算线程组与描述符重绑定批处理、打包 HDR 别名解析与计算 PSO 延迟提升）。实机性能以各会话的实际 DLL 和 Shader Pack 版本为准。渲染和流式正确性见[运行时问题](D3D12_RUNTIME_REWORK_20261208.md)，跨仓 ABI 见[宽派发](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。
+> 源码核查至 `main@aae26bb9`（含延迟发布原因分类、登记代次归因计数、A06 子步骤计时、跨 VA 纹理共享准入证明、关闭探针预留 HDR 槽位、Held 离线归因修正、support 组件 Deploy 开关补齐、Texture3D UAV 显式状态保持、部分刷新仅上传已验证驻留 mip、guest 计算线程组与描述符重绑定批处理、打包 HDR 别名解析与计算 PSO 延迟提升）。实机性能以各会话的实际 DLL 和 着色器身份 版本为准。渲染和流式正确性见[运行时问题](D3D12_RUNTIME_REWORK_20261208.md)，跨仓 ABI 见[宽派发](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。
 
 ## 1. 核心不变量与保护边界
 
@@ -10,7 +10,7 @@
 
 ## 2. 基准测量与准入规范
 
-1. **同条件留基线**：固定源码提交、DLL/XMem 身份、适配器/驱动、Shader Pack、`.psolib` 冷热、分辨率、FSR、场景路线与实际 Draw/Dispatch/Indirect 工作量；先做 A/A 确认波动，再做单变量 A/B。
+1. **同条件留基线**：固定源码提交、DLL/XMem 身份、适配器/驱动、着色器身份、`.psolib` 冷热、分辨率、FSR、场景路线与实际 Draw/Dispatch/Indirect 工作量；先做 A/A 确认波动，再做单变量 A/B。
 2. **归因与验收分离**：子阶段耗时归因运行显式开启 `PC_COMPAT_D3D12_PHASE_PROFILE=1`（`phase_profile_enabled=0` 时子阶段 `0.00ms` 代表未采集，绝不可当作零成本依据）；最终性能验收统一使用无调试器、`PC_COMPAT_TRACE=0`、`PC_COMPAT_D3D12_PHASE_PROFILE=0` 的 Release 运行（至少三次同条件 A/B）。
 3. **分位数与 GPU 供给双口径**：同时报告菜单与真实 3D 的 `dt_median` / `P95` / `P99`、最慢帧、`gpu_active_avg_ms`、`gpu_busy_pct`、Working Set、Private Commit 与显存驻留峰值。GPU 非活跃区间应再区分 CPU 录制/提交、生产者等待、发布等待与标题自身工作；插桩的父子阶段、跨线程累计时间不可相加当作帧墙钟时间。
 4. **架构收敛准入**：按功能/正确性、纯清理、性能三个独立边界提交。纯清理优先删除现有路径、状态、缓存与诊断分支；新增缓存或侧车先写清唯一权威来源、生命周期、失效规则以及替代的旧实现，禁止在原有路径旁永久叠加等价逻辑。稳定工作量下以每帧/每次 Dispatch 的真实扫描槽数、解析次数、分配/拷贝、COM QI、锁持有与等待时间验收；生产代码、测试及诊断的增减分别在提交差异中核对。新增检查须对应合法输入边界、真实竞态或 ABI 证据；已由上游证明的身份/范围不在同一代次重复校验。关闭诊断时避免额外锁、原子统计、全堆扫描和资源创建。单测数量、拆分文件数量和代码行数本身均不作为性能收益。
@@ -32,7 +32,7 @@
 | `vicebox/runner/build/verify_latest_200s_retry_20261211_142008_875/game`（`bf05db7` DLL，同存档种子重试，200s Runner 停止） | 85 个 3D Present，`P50/P95/P99=810.88/2654.92/4790.52ms`，GPU 活跃 `152.80ms`、忙碌 `13.5%`；Held Queue `68/26.979s`，A06 `1332/10.728s`、最大 `165.239ms`；`tbl(scans=800,bufSrvs=43301)`、`unres=1`。 | 短跑主要包含启动/UI 和早期场景，不能将低扫描次数与长跑直接计算加速比。需要进入前述重负载同镜头，统计各项每 3D 帧及每 Dispatch 开销。 |
 | `vicebox/runner/build/latest_audit_dev_20261211_161248_943/game`（`9741a97` 运行时代码，同一 SM 6.9 Pack，200 秒无调试） | 51 个 3D 帧时间样本，P50/P95/P99 为 896.32 / 5133.63 / 9356.94 ms，GPU 活跃 119.13 ms、忙碌 7.8%。Held Queue 28 次、20.993 s，A06 1470 次、11.118 s、最大 137.754 ms。预热 2463 项全命中。 | 上次短跑的 GBuffer draws 为 131825，本次 46264。Compute 及间接命令数也不同。等待总量不能作为 Queue 加速证据。 |
 
-**当前架构调整依据（20:45 短跑）**：上述最新会话的 `game/report.txt` / `telemetry.txt` 记录 19,654 次总 Present、51 个 3D 帧时间样本，3D 均值 1766.21ms、平均 0.6 FPS、中位 1.1 FPS，GPU active 119.13ms、busy 7.8%；Held Queue 平均约 750ms/次，A06 平均约 7.56ms/次，卡端追踪 5791.3 MiB。与 14:20 短跑比较，P95/P99 由 2.65/4.79s 变为 5.13/9.36s，实际工作量不同，不据此归因某次提交回退。Compute/Graphics 预热 2463/2463，运行期 PSO cold=0、Shader Pack misses=0；`d3d12-strict-r3.log` 的 350/350 通过仍未覆盖真实标题的 16KiB CopyMemory 拒绝与严重帧间断供（[运行时审计](D3D12_RUNTIME_REWORK_20261208.md) §3.1）。本轮无阶段计时及截图，历史截图仅作为视觉取证线索。下一阶段以实际资源数据流及依赖链重构为主，不再单独以缓存命中、代码行数或总 Present 数判定成功。
+**当前架构调整依据（20:45 短跑）**：上述最新会话的 `game/report.txt` / `telemetry.txt` 记录 19,654 次总 Present、51 个 3D 帧时间样本，3D 均值 1766.21ms、平均 0.6 FPS、中位 1.1 FPS，GPU active 119.13ms、busy 7.8%；Held Queue 平均约 750ms/次，A06 平均约 7.56ms/次，卡端追踪 5791.3 MiB。与 14:20 短跑比较，P95/P99 由 2.65/4.79s 变为 5.13/9.36s，实际工作量不同，不据此归因某次提交回退。Compute/Graphics 预热 2463/2463，运行期 PSO cold=0、旧版着色器缓存未命中数为 0；`d3d12-strict-r3.log` 的 350/350 通过仍未覆盖真实标题的 16KiB CopyMemory 拒绝与严重帧间断供（[运行时审计](D3D12_RUNTIME_REWORK_20261208.md) §3.1）。本轮无阶段计时及截图，历史截图仅作为视觉取证线索。下一阶段以实际资源数据流及依赖链重构为主，不再单独以缓存命中、代码行数或总 Present 数判定成功。
 | `vicebox/runner/build/core_architecture_20261211_215435_170/game`（`92ddbf4`，同 SM 6.9 Pack，200.016 秒无调试） | 70 个 3D 帧时间样本，P50/P95/P99 为 899.22/3456.41/6455.46 ms，GPU 活跃 120.13 ms、忙碌 9.5%。Held 49 次、31.717 s，A06 1385 次、10.894 s、最大 98.143 ms。 | 2463 项 PSO 全命中。3D GBuffer draws 60830，前次为 46264，累计 Dispatch 和 Indirect 同样不同。前端等量窗口的单项结果见 §3.4。 |
 | `vicebox/runner/build/p0_copy_submit_20261211_231943_649/game`（`ae19a04`，同 SM 6.9 Pack，200.000 秒无调试） | 98 个 3D 帧时间样本，P50/P95/P99 为 1192.01/3069.09/3659.43 ms。GPU 活跃平均 204.55 ms、忙碌 15.3%。Held 79 次、50.510 s。 | 2463 项 PSO 全命中，录制和 Close 失败均为零，唯一一次 `CopyMemoryToMemoryX` 原生提交 16 KiB。3D GBuffer draws 199786。用户截图复现红点，同帧性能见 §3.8.1 和运行时审计 §1.2。 |
 
@@ -131,7 +131,7 @@
 | --- | --- |
 | XMem | 发布有序 guest VA、物理 section/PFN、区间 offset/length、映射代次与布局租约；包括无原生注册的合法区间、空洞及别名。 |
 | Resource Registry / backing | 解析原生投影、逻辑窗口与 backing 生命周期，按区间区分 CPU 权威、GPU 权威、混合或未知，引用已有 GPU write ownership 与 fence 记录；没有资源 token 时仍允许表达已证实的物理区间，不隐式制造全量 native backing。 |
-| Descriptor / PCSH | 发布当前槽位的 view 语义、访问范围/类别、结构代次及动态未知项；下游只读取相关区间。 |
+| Descriptor / Shader | 发布当前槽位的 view 语义、访问范围/类别、结构代次及动态未知项；下游只读取相关区间。 |
 | CommandList | 将同源访问摘要、绑定租约、实际读写区间及顺序边界随录制代次封存；空计划同样带可复验的负依赖，Reset、前缀拆分、Bundle 与闭合重放不得丢失记录。 |
 | Queue / UMA / retirement | 以现有 prologue、GPU 写记录与 publication 执行动态同步、合并可兼容的区间并保活至相应 fence；在最后必要边界校验身份和未发布数据，避免每个消费者分别重做结构扫描。 |
 

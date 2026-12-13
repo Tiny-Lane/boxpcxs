@@ -1553,26 +1553,6 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID reserved)
 // Exported Xbox ABI and explicit host services (d3d12_xs.def)
 // ---------------------------------------------------------------------------
 
-// Retired host services keep their export signatures but never use caller paths.
-extern "C" HRESULT WINAPI BoxPcXsPrewarmComputeV1(const wchar_t*) noexcept
-{
-    return E_NOTIMPL;
-}
-
-extern "C" HRESULT WINAPI BoxPcXsPrewarmGraphicsV1(const wchar_t*) noexcept
-{
-    return E_NOTIMPL;
-}
-
-extern "C" HRESULT WINAPI BoxPcXsListPrewarmPackV1(const wchar_t*) noexcept
-{
-    return E_NOTIMPL;
-}
-
-extern "C" BOOL WINAPI BoxPcXsIsMenuPrewarmHoldingInputV1() noexcept
-{
-    return FALSE;
-}
 
 HRESULT WINAPI D3D12SerializeVersionedRootSignature(
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* pRootSignature,

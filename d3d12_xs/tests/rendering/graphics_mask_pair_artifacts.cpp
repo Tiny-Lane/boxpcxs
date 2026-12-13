@@ -15,7 +15,6 @@ namespace {
 namespace fs = std::filesystem;
 using Bytes = std::vector<std::uint8_t>;
 using Digest = std::array<char, 65>;
-constexpr wchar_t kEvidence[] = LR"(F:\GTAVI\GTA6.Xbox.v1.0.2.1-CYBERLEEK\project\boxpcxs-validation-evidence-20261212)";
 constexpr std::wstring_view kCasePrefix = L"graphics-mask-pair-case-";
 constexpr std::wstring_view kPcplPrefix = L"pipeline_library_";
 constexpr std::array kInputs{L"vs.dxil", L"ps.dxil", L"root.bin"};
@@ -78,9 +77,13 @@ bool DirectoryChain(fs::path path)
 bool ScopedLeaf(const wchar_t* raw, fs::path& result)
 {
     if (!raw || !*raw) return false;
+    // Use the run directory chosen by the fixture launcher, never a checkout path.
+    std::error_code ec;
+    const auto evidence = fs::current_path(ec);
+    if (ec || evidence == evidence.root_path()) return false;
     const fs::path path(raw);
     if (!path.is_absolute() || path.native() != path.lexically_normal().make_preferred().native() ||
-        path.parent_path().native() != kEvidence || !IsCaseName(path.filename().native()) ||
+        path.parent_path().native() != evidence.native() || !IsCaseName(path.filename().native()) ||
         !DirectoryChain(path.parent_path())) {
         return false;
     }

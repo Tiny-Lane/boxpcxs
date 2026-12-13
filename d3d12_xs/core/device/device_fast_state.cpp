@@ -1,4 +1,5 @@
 #include "device_internal.h"
+#include "../../../common/sha256.h" // FormatHexLower for OOM diagnostics.
 #include "device_resource_pools_cleanup.h"
 #include "../translated_gfx/translated_gfx_internal.h"
 #include "../uma/uma_buffer_refresh.h"
@@ -6,7 +7,6 @@
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../../scarlett_resource_bridge.h"
-#include "../../../common/sha256.h"
 #include "../../srv_backing/srv_backing_uma_texture.h"
 #include "../../srv_backing/srv_backing_upload.h"
 #include "../../hwrt/scarlett_hwrt.h"
@@ -765,7 +765,6 @@ void StoreRootSignatureFastRecord(
         auto rec = std::make_shared<RootSigFastRecord>();
         rec->bytes.resize(blobBytes);
         std::memcpy(rec->bytes.data(), blob, blobBytes);
-        pc_compat::ComputeSha256(rec->bytes.data(), rec->bytes.size(), rec->sha256.data());
 
         std::weak_ptr<DeviceFastState> weakFast = fast->weak_from_this();
         auto* sentinel = new (std::nothrow) DeviceFastRootSigSentinel(
@@ -818,113 +817,6 @@ std::shared_ptr<const RootSigFastRecord> LookupRootSignatureFastRecord(
     } catch (...) {
     }
     return nullptr;
-}
-
-bool TryExtractEmbeddedRts0Chunk(
-    const D3D12_SHADER_BYTECODE& cs,
-    std::vector<uint8_t>& outBlob) noexcept
-{
-    outBlob.clear();
-    if (!cs.pShaderBytecode || cs.BytecodeLength < 36u) {
-        return false;
-    }
-    const auto* bytes = static_cast<const uint8_t*>(cs.pShaderBytecode);
-    const size_t totalLen = cs.BytecodeLength;
-    if (std::memcmp(bytes, "DXBC", 4u) != 0) {
-        return false;
-    }
-    UINT32 version = 0u;
-    UINT32 containerSize = 0u;
-    UINT32 chunkCount = 0u;
-    std::memcpy(&version, bytes + 20u, sizeof(version));
-    std::memcpy(&containerSize, bytes + 24u, sizeof(containerSize));
-    std::memcpy(&chunkCount, bytes + 28u, sizeof(chunkCount));
-    if (version != 1u || containerSize < 36u || containerSize > totalLen ||
-        chunkCount == 0u || chunkCount > 64u ||
-        32u + static_cast<size_t>(chunkCount) * 4u > containerSize) {
-        return false;
-    }
-    for (UINT32 i = 0u; i < chunkCount; ++i) {
-        UINT32 chunkOff = 0u;
-        std::memcpy(&chunkOff, bytes + 32u + static_cast<size_t>(i) * 4u, sizeof(chunkOff));
-        if (chunkOff < 32u || static_cast<size_t>(chunkOff) + 8u > containerSize) {
-            continue;
-        }
-        if (std::memcmp(bytes + chunkOff, "RTS0", 4u) != 0) {
-            continue;
-        }
-        UINT32 chunkSize = 0u;
-        std::memcpy(&chunkSize, bytes + chunkOff + 4u, sizeof(chunkSize));
-        if (chunkSize < 24u || static_cast<size_t>(chunkOff) + 8u + static_cast<size_t>(chunkSize) > containerSize) {
-            return false;
-        }
-        try {
-            outBlob.resize(chunkSize);
-            std::memcpy(outBlob.data(), bytes + chunkOff + 8u, chunkSize);
-            return true;
-        } catch (...) {
-            outBlob.clear();
-            return false;
-        }
-    }
-    return false;
-}
-
-bool ResolveComputeRootSignatureContext(
-    const ScarlettDevice* self,
-    ID3D12RootSignature* rootSig,
-    const D3D12_SHADER_BYTECODE& cs,
-    std::shared_ptr<const RootSigFastRecord>& outFastRecord,
-    std::vector<uint8_t>& outFallbackBlob,
-    std::array<uint8_t, 32>& outSha256) noexcept
-{
-    outFastRecord.reset();
-    outFallbackBlob.clear();
-    outSha256.fill(0u);
-
-    if (self && rootSig) {
-        outFastRecord = LookupRootSignatureFastRecord(self, rootSig);
-        if (outFastRecord && !outFastRecord->bytes.empty()) {
-            outSha256 = outFastRecord->sha256;
-            return true;
-        }
-    }
-
-    if (outFallbackBlob.empty()) {
-        TryExtractEmbeddedRts0Chunk(cs, outFallbackBlob);
-    }
-
-    if (outFallbackBlob.empty()) {
-        return false;
-    }
-    pc_compat::ComputeSha256(outFallbackBlob.data(), outFallbackBlob.size(), outSha256.data());
-    return true;
-}
-
-void PopulateComputeTranslationOptions(
-    const ScarlettDevice* self,
-    ID3D12RootSignature* rootSig,
-    const D3D12_SHADER_BYTECODE& cs,
-    uint64_t callerRva,
-    pc_compat::ComputeTranslationOptions& outOptions,
-    std::shared_ptr<const RootSigFastRecord>& outFastRecordStorage,
-    std::vector<uint8_t>& outRootBlobStorage,
-    std::array<uint8_t, 32>& outRootSha256Storage) noexcept
-{
-    outOptions = {};
-    outOptions.callerRva = callerRva;
-
-    if (ResolveComputeRootSignatureContext(
-            self, rootSig, cs, outFastRecordStorage, outRootBlobStorage, outRootSha256Storage)) {
-        if (outFastRecordStorage && !outFastRecordStorage->bytes.empty()) {
-            outOptions.serializedRootSignature = outFastRecordStorage->bytes.data();
-            outOptions.serializedRootSignatureSize = outFastRecordStorage->bytes.size();
-        } else {
-            outOptions.serializedRootSignature = outRootBlobStorage.data();
-            outOptions.serializedRootSignatureSize = outRootBlobStorage.size();
-        }
-        outOptions.rootSignatureSha256 = outRootSha256Storage.data();
-    }
 }
 
 void STDMETHODCALLTYPE CreateShaderResourceViewFast(

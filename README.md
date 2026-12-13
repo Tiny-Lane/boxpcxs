@@ -64,7 +64,7 @@ Scripted input shares the virtual controller with XInput and foreground keyboard
 
 ## Hosted Runtime (`boxpcxs-host.exe`)
 
-`boxpcxs-host.exe` hosts native x64 DLL/EXE titles with separate process and title identities. The legacy shader-pack prewarm commands have been removed. [Hosted runtime boundary](docs/ARCHITECTURE.md#hosted-runtime-boundary) · [Shader and PSO workflow](docs/ARCHITECTURE.md#shader-and-pso-workflow)
+`boxpcxs-host.exe` hosts native x64 DLL/EXE titles with separate process and title identities. [Hosted runtime boundary](docs/ARCHITECTURE.md#hosted-runtime-boundary) · [Shader and PSO workflow](docs/ARCHITECTURE.md#shader-and-pso-workflow)
 
 ```powershell
 pwsh -NoProfile -File .\build_all.ps1 -Modules host,d3d12_xs -Deploy -Jobs 6

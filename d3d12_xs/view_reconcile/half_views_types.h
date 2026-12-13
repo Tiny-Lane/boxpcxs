@@ -37,13 +37,13 @@ struct HalfViewPlace {
 };
 
 // Descriptor-table access flags shared by the binding planner and recorder.
-inline constexpr uint8_t kPcshTableAccessClassified  = 1u << 0u;
-inline constexpr uint8_t kPcshTableAccessCbv         = 1u << 1u;
-inline constexpr uint8_t kPcshTableAccessBufferSrv   = 1u << 2u;
-inline constexpr uint8_t kPcshTableAccessTextureSrv  = 1u << 3u;
-inline constexpr uint8_t kPcshTableAccessBufferUav   = 1u << 4u;
-inline constexpr uint8_t kPcshTableAccessTextureUav  = 1u << 5u;
-inline constexpr uint8_t kPcshTableAccessDynamicSpan = 1u << 6u;
+inline constexpr uint8_t kShaderTableAccessClassified  = 1u << 0u;
+inline constexpr uint8_t kShaderTableAccessCbv         = 1u << 1u;
+inline constexpr uint8_t kShaderTableAccessBufferSrv   = 1u << 2u;
+inline constexpr uint8_t kShaderTableAccessTextureSrv  = 1u << 3u;
+inline constexpr uint8_t kShaderTableAccessBufferUav   = 1u << 4u;
+inline constexpr uint8_t kShaderTableAccessTextureUav  = 1u << 5u;
+inline constexpr uint8_t kShaderTableAccessDynamicSpan = 1u << 6u;
 
 // Collects sorted, deduplicated relative descriptor indices belonging to
 // rootSlot into a caller-supplied stack buffer (zero heap allocation).

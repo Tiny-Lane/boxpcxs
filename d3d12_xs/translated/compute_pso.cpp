@@ -21,7 +21,6 @@ namespace {
 
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
-constexpr wchar_t kRunRoot[] = LR"(F:\GTAVI\GTA6.Xbox.v1.0.2.1-CYBERLEEK\project\boxpcxs-validation-evidence-20261212\cpp-shader-psocache-pilot-v0-20261213\runs)";
 
 enum Counter : std::uint32_t {
     LowerCalls, CompilerCalls, ValidatorCalls, RootCreateCalls, LibraryLoadCalls,
@@ -51,7 +50,10 @@ bool PhysicalDirectory(const fs::path& path)
 
 bool OwnedPath(const fs::path& path)
 {
-    const fs::path runs(kRunRoot);
+    // A pilot process runs in the caller's isolated evidence directory.
+    std::error_code ec;
+    const auto runs = fs::current_path(ec);
+    if (ec || runs == runs.root_path()) return false;
     const auto parent = path.parent_path();
     return path.is_absolute() && path == path.lexically_normal() &&
         SafeLeaf(parent.filename().native(), L"pilot-run-") &&
@@ -194,7 +196,7 @@ HRESULT PrepareNative(ID3D12Device& device, CompiledTrialRecipe&& recipe,
         recipe.serializedRoot.empty() || recipe.serializedRoot.size() > 4096u) return E_FAIL;
     owner = std::make_shared<const CompiledTrialRecipe>(std::move(recipe));
     // Non-guest native fixture only. A native root and an owned DXIL span are
-    // reused unchanged for Load/Create. No fake guest translated plan/PCSH.
+    // reused unchanged for Load/Create. No fake guest translated plan.
     out.dxil = DxilBytecode(owner, std::span<const std::uint8_t>(owner->signedDxil));
     out.cacheKey = PilotKey(*owner);
     ++counters[RootCreateCalls];

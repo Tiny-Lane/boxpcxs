@@ -24,7 +24,6 @@ namespace pc_compat::d3d12_internal::device_detail {
 
 struct RootSigFastRecord {
     std::vector<uint8_t> bytes;
-    std::array<uint8_t, 32> sha256{};
 };
 
 // Optional native pipeline compiler and library, scoped to the device.
@@ -123,28 +122,6 @@ void StoreRootSignatureFastRecord(
 std::shared_ptr<const RootSigFastRecord> LookupRootSignatureFastRecord(
     const ScarlettDevice* self,
     ID3D12RootSignature* root) noexcept;
-
-bool TryExtractEmbeddedRts0Chunk(
-    const D3D12_SHADER_BYTECODE& cs,
-    std::vector<uint8_t>& outBlob) noexcept;
-
-bool ResolveComputeRootSignatureContext(
-    const ScarlettDevice* self,
-    ID3D12RootSignature* rootSig,
-    const D3D12_SHADER_BYTECODE& cs,
-    std::shared_ptr<const RootSigFastRecord>& outFastRecord,
-    std::vector<uint8_t>& outFallbackBlob,
-    std::array<uint8_t, 32>& outSha256) noexcept;
-
-void PopulateComputeTranslationOptions(
-    const ScarlettDevice* self,
-    ID3D12RootSignature* rootSig,
-    const D3D12_SHADER_BYTECODE& cs,
-    uint64_t callerRva,
-    pc_compat::ComputeTranslationOptions& outOptions,
-    std::shared_ptr<const RootSigFastRecord>& outFastRecordStorage,
-    std::vector<uint8_t>& outRootBlobStorage,
-    std::array<uint8_t, 32>& outRootSha256Storage) noexcept;
 
 // ---------------------------------------------------------------------------
 // Device OOM Recovery & Fatal Failure Diagnostics

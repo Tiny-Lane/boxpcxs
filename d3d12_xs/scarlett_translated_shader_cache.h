@@ -63,7 +63,7 @@ namespace pc_compat::translated_shader_cache {
 
 // PSV0 resource declarations are shared across DXIL shader stages.
 bool ParseShaderPsv0Counts(std::span<const uint8_t> dxil, ComputePsv0Counts& outCounts,
-                          uint32_t pcshFeatures = 0u) noexcept;
+                          uint32_t shaderFeatures = 0u) noexcept;
 
 enum class Stage : uint32_t {
     Pixel = 0u,
@@ -105,7 +105,7 @@ inline constexpr uint32_t kViewAddressEntryBytes = 8u;
 inline constexpr uint64_t kViewAddressTableBytes =
     uint64_t{kViewAddressTableEntries} * kViewAddressEntryBytes;
 
-// Verified PCSH v2 flat GPU address-space directory ABI (kFeatSlotMemory).
+// Verified flat GPU address-space directory ABI (kFeatSlotMemory).
 // t254 (space 1): 2^21 entries x 8 bytes covering 128 GiB in 64 KiB pages.
 // Each entry is {copyIndexAndFlags, byteOffsetInCopy} where copyIndex==0 maps
 // to slot 0 (null raw UAV) at heap offset kUserMemoryBase, 1..4095 map to
@@ -124,7 +124,7 @@ inline constexpr uint32_t kMemoryFaultBufferDwords = 4096u;
 inline constexpr uint64_t kMemoryFaultBufferBytes =
     uint64_t{kMemoryFaultBufferDwords} * sizeof(uint32_t);
 
-// PCSH feature_mask bits.
+// Shader plan feature bits.
 inline constexpr uint32_t kFeatSlotStrides       = 1u << 0u;
 inline constexpr uint32_t kFeatSlotTableStrides  = 1u << 1u;
 inline constexpr uint32_t kFeatSlotMemory        = 1u << 2u;
@@ -150,53 +150,13 @@ inline constexpr uint32_t kFeatHwRtRayQuery                  = 1u << 20u;
 inline constexpr uint32_t kFeatSlotMemoryReadOnly            = 1u << 21u;
 inline constexpr uint32_t kFeatHwRtTrianglePositions         = 1u << 22u;
 inline constexpr uint32_t kFeatHwRtDynamicTlas                = 1u << 23u;
-// Victory supplies this proof from actual optimized DXIL instructions.
+// Write classification comes from actual optimized DXIL instructions.
 // The per-kind write bits include atomics to that kind of annotated resource.
 inline constexpr uint32_t kFeatUavWriteKinds                  = 1u << 24u;
 inline constexpr uint32_t kFeatBufferUavWrite                 = 1u << 25u;
 inline constexpr uint32_t kFeatTextureUavWrite                = 1u << 26u;
 inline constexpr uint32_t kUavWriteKindBits = kFeatBufferUavWrite | kFeatTextureUavWrite;
 inline constexpr uint32_t kHwRtQueryFeatures = kFeatHwRtRayQuery | kFeatHwRtDynamicTlas;
-inline constexpr uint32_t kResourceKindDirectHeapBits =
-    kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead |
-    kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav;
-inline constexpr uint32_t kPreciseDirectHeapSubBits =
-    kFeatDirectResourceHeapRead | kFeatDirectResourceHeapUav |
-    kFeatDirectSamplerHeap | kResourceKindDirectHeapBits;
-inline constexpr uint32_t kPreciseDirectHeapFeatureBits =
-    kFeatPreciseDirectHeapClass | kPreciseDirectHeapSubBits;
-inline constexpr uint32_t kBvhEmptyBranchTargetFlag = 1u << 3u;
-inline constexpr uint32_t kPreciseDirectHeapTargetFlag = 1u << 4u;
-inline constexpr uint32_t kResourceKindClassTargetFlag = 1u << 5u;
-inline constexpr uint32_t kHwRtRayQueryTargetFlag = 1u << 6u;
-inline constexpr uint32_t kRawTailProofTargetFlag = 1u << 7u;
-inline constexpr uint32_t kKnownPcshFeatures = kFeatSlotStrides | kFeatSlotTableStrides |
-    kFeatSlotMemory | kFeatSpecialUserData | kFeatRootIndexedViews | kFeatDirectHeap |
-    kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews |
-    kFeatBvhEmptyBranch | kPreciseDirectHeapFeatureBits | kFeatSlotViewAddresses |
-    kHwRtQueryFeatures | kFeatSlotMemoryReadOnly | kFeatHwRtTrianglePositions |
-    kFeatUavWriteKinds | kUavWriteKindBits;
-
-// Features requiring auxiliary host buffers not yet wired in the standard fast path.
-inline constexpr uint32_t kDefaultRejectFeatureMask =
-    kFeatSlotStrides | kFeatSlotTableStrides | kFeatSlotViewAddresses | kFeatSlotMemory |
-    kFeatSpecialUserData | kFeatRootIndexedViews | kFeatHalfViews;
-
-// Permits stride tables (t255/t252) and dynamic view-address table (t251) while
-// keeping flat GPU memory/fault slots (kFeatSlotMemory: t254/u253) and root-indexed
-// views gated. Permits kFeatSpecialUserData (0x101..0x108).
-inline constexpr uint32_t kRejectFeatureMaskWithStrides =
-    kDefaultRejectFeatureMask &
-    ~(kFeatSlotStrides | kFeatSlotTableStrides | kFeatSlotViewAddresses | kFeatSpecialUserData);
-
-// For callers with a verified page directory/fault binding.
-inline constexpr uint32_t kRejectFeatureMaskWithMemory =
-    kRejectFeatureMaskWithStrides & ~kFeatSlotMemory;
-// Compute PSO creation is independent of slot-memory backing, which recording
-// validates before submitting work. Indexed graphics tables have no compute binder.
-inline constexpr uint32_t kTranslatedComputeCreationRejectMask =
-    kRejectFeatureMaskWithMemory & ~kFeatHalfViews;
-
 // Explicit opt-in gates for kFeatSlotMemory and kFeatRootIndexedViews.
 // kFeatSlotMemory defaults ON (override with PC_COMPAT_D3D12_SLOT_MEMORY=0)
 // so translated shaders using the page directory run even while BVH writes are off.
@@ -224,7 +184,7 @@ inline constexpr uint32_t kTranslatedComputeCreationRejectMask =
 }
 
 // USER_BVH_EMPTY is a dispatch-wide opt-out, not proof about any specific
-// node address. The existing PCSH traversal handles absent pages with
+// node address. The existing shader traversal handles absent pages with
 // address-level misses and fault publication. Never suppress those faults
 // merely because a CPU-side completion marker has not been observed yet:
 // a producer may be recorded earlier in the same list or another queue.
@@ -370,13 +330,13 @@ inline constexpr uint32_t kTranslatedComputeCreationRejectMask =
     return merged & ~kFeatPreciseDirectHeapClass;
 }
 
-// Root parameter kind values serialized in PCSH UserData entries.
+// Root parameter kind values used in shader UserData entries.
 inline constexpr uint8_t kRootKindConstants = 0u;
 inline constexpr uint8_t kRootKindDescriptor = 1u;
 inline constexpr uint8_t kRootKindTable = 3u;
 inline constexpr uint8_t kRootKindOther = 255u;
 
-// Special kRootKindOther user-data codes (PCSH kFeatSpecialUserData).
+// Special kRootKindOther user-data codes (kFeatSpecialUserData).
 inline constexpr uint32_t kUserMemoryBase       = 0x100u;
 inline constexpr uint32_t kUserViewAddressLo    = 0x101u;
 inline constexpr uint32_t kUserViewAddressHi    = 0x102u;
@@ -426,36 +386,36 @@ struct TranslatedTableSpan {
     [[nodiscard]] bool HasExactAccessFlags() const noexcept
     {
         return PreciseDirectHeapEnabledByEnv() &&
-               (accessFlags & pc_compat::kPcshTableAccessClassified) != 0u;
+               (accessFlags & pc_compat::kShaderTableAccessClassified) != 0u;
     }
     [[nodiscard]] bool MayAccessCbv() const noexcept
     {
         return HasExactAccessFlags()
-            ? ((accessFlags & pc_compat::kPcshTableAccessCbv) != 0u)
+            ? ((accessFlags & pc_compat::kShaderTableAccessCbv) != 0u)
             : true;
     }
     [[nodiscard]] bool MayAccessBufferSrv() const noexcept
     {
         return HasExactAccessFlags()
-            ? ((accessFlags & pc_compat::kPcshTableAccessBufferSrv) != 0u)
+            ? ((accessFlags & pc_compat::kShaderTableAccessBufferSrv) != 0u)
             : true;
     }
     [[nodiscard]] bool MayAccessTextureSrv() const noexcept
     {
         return HasExactAccessFlags()
-            ? ((accessFlags & pc_compat::kPcshTableAccessTextureSrv) != 0u)
+            ? ((accessFlags & pc_compat::kShaderTableAccessTextureSrv) != 0u)
             : true;
     }
     [[nodiscard]] bool MayAccessBufferUav() const noexcept
     {
         return HasExactAccessFlags()
-            ? ((accessFlags & pc_compat::kPcshTableAccessBufferUav) != 0u)
+            ? ((accessFlags & pc_compat::kShaderTableAccessBufferUav) != 0u)
             : true;
     }
     [[nodiscard]] bool MayAccessTextureUav() const noexcept
     {
         return HasExactAccessFlags()
-            ? ((accessFlags & pc_compat::kPcshTableAccessTextureUav) != 0u)
+            ? ((accessFlags & pc_compat::kShaderTableAccessTextureUav) != 0u)
             : true;
     }
     [[nodiscard]] bool MayAccessAnyUav() const noexcept
@@ -464,7 +424,7 @@ struct TranslatedTableSpan {
     }
     [[nodiscard]] bool IsDynamicSpan() const noexcept
     {
-        return (accessFlags & pc_compat::kPcshTableAccessDynamicSpan) != 0u;
+        return (accessFlags & pc_compat::kShaderTableAccessDynamicSpan) != 0u;
     }
 };
 
@@ -591,7 +551,7 @@ struct TranslatedStagePlan {
         return false;
     }
 
-    // Victory emits a wrapping i32 byte address and a logical right shift by
+    // The descriptor expression uses a wrapping i32 byte address and a logical right shift by
     // five. Match that calculation before the caller checks the table span.
     [[nodiscard]] static constexpr uint32_t EvaluateRootIndexedDescriptorIndex(
         const RootIndexedViewSpec& spec, uint32_t constantValue) noexcept
@@ -1199,7 +1159,7 @@ inline D3D12_PRIMITIVE_TOPOLOGY_TYPE ResolveMeshOutputTopologyType(
     return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 }
 
-// Normalize the PCSH sampler exactly once for both root synthesis and
+// Normalize the static sampler exactly once for both root synthesis and
 // deterministic driver-table priming. Register/visibility are use-site fields.
 inline D3D12_STATIC_SAMPLER_DESC MakeNativeStaticSampler(
     const StaticSamplerSpec& d, bool anisoPointMip) noexcept

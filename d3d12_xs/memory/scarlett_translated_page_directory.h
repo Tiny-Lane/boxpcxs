@@ -76,7 +76,7 @@ struct SlotMemoryDispatchClassInput {
         : SlotMemoryDispatchKind::ReadOnlyTraversal;
 }
 
-// Concrete PCSH v2 flat-memory page directory backing (kFeatSlotMemory).
+// Concrete flat-memory page directory backing (kFeatSlotMemory).
 //
 // Shader ABI contract (verified against scarlett_translated_shader_cache.h):
 //   - t254 (space 1, Root SRV): 2^21 entries x 8 bytes = 16 MiB page directory
@@ -444,7 +444,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Returns the output of a known BVH4 constructor that uses the PCSH page
+// Returns the output of a known BVH4 constructor that uses the shader page
 // directory to write its header. The caller must exclude indirect dispatches.
 [[nodiscard]] ScarlettTranslatedPageDirectory::BvhBuildOutput FindSlotMemoryBvhBuildOutput(
     const scarlett_compute::ComputeCommandRecording& recording) noexcept;

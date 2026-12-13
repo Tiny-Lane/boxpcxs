@@ -1,7 +1,7 @@
 # BoxPCXS 全系统架构边界、冗余链路与性能优化审计报告
 
 > 源码基线为 `boxpcxs@68b536b`、`boxpcxs-runner@3097740`、`vicebox@328c3d4`、`xbox-voxel-demo@bff964a`、`xbox-voxel-demo-runner@4bd48fe`（2026-12-11）。
-> **职责边界：** 本文仅维护跨五仓全系统（宿主/CPU ISA/公共契约、XMem/XCRDAPI、FidelityFX 桥接与 `d3d12_xs` 编译耦合、`victory-shader` 与 PCSH 契约、音频栈/GDK/GameInput、构建与 Runner 诊断工具链）**尚未完成的架构调整项、冗余链路与性能优化方向**；已完成项均已移除。D3D12 内部实机渲染/流式正确性、Queue/Descriptor/UMA/HWRT 热路径性能与宽派发专项分别由 [D3D12 运行时问题](D3D12_RUNTIME_REWORK_20261208.md)、[D3D12 架构优化](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)、[宽派发专项](WIDE_DISPATCH_PLAN_20261209.md) 独立维护，本文与其零重复登记。
+> **职责边界：** 本文仅维护跨五仓全系统（宿主/CPU ISA/公共契约、XMem/XCRDAPI、FidelityFX 桥接与 `d3d12_xs` 编译耦合、着色器与原生 PSO 契约、音频栈/GDK/GameInput、构建与 Runner 诊断工具链）**尚未完成的架构调整项、冗余链路与性能优化方向**；已完成项均已移除。D3D12 内部实机渲染/流式正确性、Queue/Descriptor/UMA/HWRT 热路径性能与宽派发专项分别由 [D3D12 运行时问题](D3D12_RUNTIME_REWORK_20261208.md)、[D3D12 架构优化](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)、[宽派发专项](WIDE_DISPATCH_PLAN_20261209.md) 独立维护，本文与其零重复登记。
 
 ---
 
@@ -21,7 +21,7 @@
 | `d3d12_xs/descriptors/`、`view_reconcile/`、`core/binding/` | `larp-gpu/src/descriptor/{host,stage}.rs`、`descriptor/host/stripes.rs`、`tablefill.rs`、`root.rs` | 写入更新结构代次，录制复用同源摘要，提交检查动态脏写；增量活跃集、跨帧租约、根视图模板见 D3D12 优化 §3.2、§3.4、§3.8.2。不增设第二份全堆镜像。 |
 | `d3d12_xs/core/cmdlist/`、`core/translated_gfx/`、`core/d3d12_xs_cmdlist_*.cpp`、`core/binding/compute_recording.cpp` | `larp-gpu/src/{list,draw,indirect,barriers,passrec}.rs` | 录制、资源依赖与不可变录制代次作为边界；复用 compute/graphics 同源访问证明，禁止重复解码与按标题纹理形状猜测同步；保留宽派发专项。 |
 | `d3d12_xs/core/queue_state/`、`scarlett_command_submission.h` | `larp-gpu/src/{queue,queues,fence,framewaits,copyback}.rs`、`copyback/readbacks.rs` | 最优先分离 GPU 完成与 CPU publication，复用 QueueSubmissionPacket、producer 索引及 timeline，不新造调度器，详见 D3D12 优化 §3.8.1。 |
-| `d3d12_xs/compute/`、`translated/`、`material/`、`tools/shader_cache_transcoder/` | `larp-shader/src/{gfx10,ir,structure,emit}`、`larp-gpu/src/{shader_cache,pipeline}.rs`、`larp-pipeline/src/cache.rs` | 保留解码→IR→分析→发射→PCSH→PSO 边界；静态访问合同由编译器提供；离线来源/发布、运行时 pack、原生 PSO 缓存分层，见 §4。 |
+| `d3d12_xs/compute/`、`translated/` | `larp-shader/src/{gfx10,ir,structure,emit}`、`larp-gpu/src/{shader_cache,pipeline}` | 区分客机程序解码、主机字节码及原生 PSO，见 §4。 |
 | `xbox_bvh_builder/`、`d3d12_xs/hwrt/` | `larp-gpu/src/{bvh,rt}.rs`、`larp-shader/src/bvh.rs` | 保留 ABI 薄代理→版本化 HWRT 服务→DXR，避免双 DLL 分别拥有 AS；真实几何与 scratch 见现行 D3D12 审计。 |
 | `amd_fidelityfx_xbox/`、`d3d12_xs/overlay/` | `larp-gpu/src/{ffx,fsr,dlss,hdr,overlay,output_mode}.rs`、`larp-game` | FFX 拥有原生资源与控制执行，标题钩子留在 ViceBox，UI 提交意图；配置及加载顺序见 §1.4/§6.2。 |
 | `audio_backend/`、`acphal/`、`chad/`、`xapu/`、`xaudio2_9/` | `larp-hle/src/modules/{audio,apu,dsp}.rs`、`larp-formats/src/xma.rs` | 保留多 DLL ABI 与共享 mixer/decoder/sink；原生 forwarding 与 Scarlett DSP 不合并为单体 HLE，定时器见 §5.3。 |
@@ -88,22 +88,11 @@ D3D12 内部问题仍由原有审计维护，以上为模块级取舍及依赖�
 
 ---
 
-## 4. 离线着色器转译器（`victory-shader`）与运行时 PCSH 管线契约
+## 4. 集成转译与原生 PSO 的职责边界
 
-### 4.1 [P1] 旧 Pack 切换到含 UAV 写入证明的记录
+[着色器检查](../../d3d12_xs/compute/compute_shader_inspector.cpp)核对容器和原生条目的边界。[设备创建入口](../../d3d12_xs/core/device/device_pso_creation.cpp)只将已支持的桌面程序交给 D3D12。通用后端仍须提供原生程序解码、控制流和资源访问语义、主机代码生成、根绑定与验证，标题选择和特殊规则由适配器负责。
 
-`tools/shader_cache_transcoder/crates/victory-shader/src/emit/bitcode/opt.rs` 与 `tools/shader_cache_transcoder/src/main.rs::compute_feature_mask` 已发射 UAV 写入种类，`d3d12_xs/scarlett_translated_shader_cache.h` 的 `kFeatUavWriteKinds`/Buffer/Texture 位及 `translated/translated_shader_cache.cpp::ParseShaderPsv0Counts` 消费该证明。旧 Pack、裸 DXIL 或未完整分类的记录仍依赖兼容扫描。当前候选包仅替换部分真实几何记录，不应将其当作全量生产包已切换。全量重译后验证实际 shader feature 覆盖、未分类原因、DXIL/PSO 与实际 GPU 写入/屏障，再用相同冷暖缓存测量准备耗时；保留一条兼容解析路径而非再次实现元数据扫描器。发射合同见 [PCSH 说明](../../tools/shader_cache_transcoder/README.md)。
-
----
-
-### 4.2 [P1] PCSH 生成来源与三层缓存身份
-
-- **源码证据**：`tools/shader_cache_transcoder/src/main.rs:1393–1411` 的 PCSHPK01 头记录格式版本、target flags、heap 参数、记录数及偏移，索引含输入 SHA-256/DXBC hash、stage/feature；生成器版本或源指纹未写入该头。Runner `pipeline/precompile_shaders/warm_processes.py:212–224, 381–387` 已使用 host 返回的精确 pack fingerprint 隔离 graphics warm 目录，`mapped/launch_mapped.ps1:86–105` 执行头部 ABI 检查。产物内容指纹与生成来源新鲜度是不同合同。
-- **参考**：LARP `larp-shader/src/lib.rs:68–119` 分组通用/局部/辅助源，`larp-gpu/src/shader_cache.rs:45–61, 472–540` 以源指纹参与失效并测试局部改动，`larp-pipeline/src/cache.rs:12–44` 管理离线内容地址。
-- **设计**：现有生成命令输出机器可读 provenance，绑定生成器二进制或可复现源码/依赖清单摘要、输入清单、目标/flags/heap/wave/validator 版本及最终 pack 内容摘要。Runner 消费同一身份，区分旧包兼容、待重译和当前产物。保持 PCSH ABI 及 runtime fingerprint；仅在真实局部重译成本明显时进一步细分失效。原生 PSO 仍按 adapter/driver/兼容层身份和实际 pipeline key 隔离（`d3d12_xs/translated/pipeline_cache_file.h:39–67, 105–119`），不弱化现有驱动缓存安全。
-- **验收**：同输入配置的来源可复核；发射器、局部规则、目标、输入或 validator 变化时身份变化；旧 pack 可显式兼容但不可误标新产物，预热和实际加载保持同一内容 fingerprint。
-
----
+验收时核对源阶段、编译选项、线程组、根参数布局、实际签名的宿主字节码与对应 PSO，覆盖错误返回和 GPU 读回。驱动缓存必须绑定适配器、驱动和模块版本；命中后仍需校验实际绘制。
 
 ## 5. 音频栈、GDK 运行时与输入子系统（Audio / XGameRuntime / GameInput）
 
@@ -123,16 +112,12 @@ XAudio2 若在 AcpHal 加载前取得本地定时器租约，会直到该引擎�
 
 ## 6. 构建系统、启动器、Runner 与遥测诊断工具链
 
-### 6.1 [P2] 控制面复用 Runtime 的 Pack 合同
-
-`boxpcxs-runner/mapped/launch_mapped.ps1::Test-PcshPackHeaderAbi`（:86 起）独立解码头用于早期拒绝，`boxpcxs/d3d12_xs/translated/translated_shader_cache.cpp:1260–1296` 实现运行时解析；`pipeline/precompile_shaders/warm_processes.py:29–41, 381–387` 已使用 host 的 pack 计划。参考 LARP CLI 与离线 pipeline/GPU cache 的边界。结合 §4.2，扩充现有 host 只读检查输出或共享协议测试向量，让 Runner 早期校验与 native parser 一致，不复制完整 PCSH parser，也不为每次启动多读一遍全文件。验收坏 magic/版本、截断索引、错误目标、空/部分产物、旧版兼容和正常 warm；保留进程边界、超时和错误传播。
-
-### 6.2 [P1] 同配置启动性能单变量隔离与标题退出行为
-- **实测边界与源码证据**：对 `boxpcxs-runner/diag/launch_diag.cpp` 与 `boxpcxs-runner/mapped/launch_mapped.ps1` 崩溃守护模式的开销评估，必须在相同 Shader Pack、`.psolib` 状态与实际工作量的 Release 条件下分别单变量测量 Win32 调试堆（`_NO_DEBUG_HEAP=1`）与 `PC_COMPAT_TRACE` 的独立影响，并验证致命 AV、栈溢出与退出事件完整捕获（`WM_CLOSE` 15 秒宽限期超时后结束子进程与映射目录清理继续独立保持验证）。
+### 6.1 [P1] 同配置启动性能单变量隔离与标题退出行为
+- **实测边界与源码证据**：对 `boxpcxs-runner/diag/launch_diag.cpp` 与 `boxpcxs-runner/mapped/launch_mapped.ps1` 崩溃守护模式的开销评估，必须在相同 着色器构建身份、`.psolib` 状态与实际工作量的 Release 条件下分别单变量测量 Win32 调试堆（`_NO_DEBUG_HEAP=1`）与 `PC_COMPAT_TRACE` 的独立影响，并验证致命 AV、栈溢出与退出事件完整捕获（`WM_CLOSE` 15 秒宽限期超时后结束子进程与映射目录清理继续独立保持验证）。
 - **无调试超时退役。** `vicebox/runner/build/latest_audit_dev_20261211_161248_943/game/report.txt` 在 200 秒超时后记录 `process_stopped=no`。`diag/launch_diag.cpp` 的无调试分支在请求终止后最多等 5 秒。`mapped/launch_mapped.ps1` 随即恢复 shim，四份 DLL 仍被占用或拒绝访问。进程退出后通过现有 `-CleanupOnly` 恢复并验证原文件哈希。Runner 需在确认退出后恢复映射目录，覆盖有界结束失败和后续清理，保留 200 秒运行窗口及真实退出状态。
-- **冷启动 Upscaler Off 断点**：`verify_audit_current_performance_20261211` 在 13.875 秒触发标题 `INT3` 并以 `0x80000003` 退出，设备移除原因为 `S_OK`。该地址与 12 月 9 日 `startup-allocator-new` 和 `game_control_prev_xmem_20261209` 的崩溃日志一致。同套 DLL、Shader Pack 和存档副本以 FSR Quality 重试后进入 3D。Off 的 FFX 快照显示 `rt_pool_hook=0 rt_pool_mb=0`，FSR 重试显示 `1/384`。`host/exe_loader.cpp::InitializeTitleRuntime` 只为已加载的 FFX DLL 注册标题钩子。复验两种冷启动的 DLL 加载、RT 池分配和标题分配器余量时序，再决定注册入口的调整。
+- **冷启动 Upscaler Off 断点**：`verify_audit_current_performance_20261211` 在 13.875 秒触发标题 `INT3` 并以 `0x80000003` 退出，设备移除原因为 `S_OK`。该地址与 12 月 9 日 `startup-allocator-new` 和 `game_control_prev_xmem_20261209` 的崩溃日志一致。同套 DLL、着色器构建身份 和存档副本以 FSR Quality 重试后进入 3D。Off 的 FFX 快照显示 `rt_pool_hook=0 rt_pool_mb=0`，FSR 重试显示 `1/384`。`host/exe_loader.cpp::InitializeTitleRuntime` 只为已加载的 FFX DLL 注册标题钩子。复验两种冷启动的 DLL 加载、RT 池分配和标题分配器余量时序，再决定注册入口的调整。
 
-### 6.3 [P2] 派生 EXE 缓存命中的内容证明
+### 6.2 [P2] 派生 EXE 缓存命中的内容证明
 
 `host/exe_loader.cpp::RunPreparedExecutable` 在持有源镜像与派生镜像的读锁时验证一次完整文件。若冷缺页仍占显著启动时间，再评估如何在原子替换、篡改恢复和并行启动下复用不可变文件身份。时间戳不能代替字节证明。
 
@@ -143,6 +128,6 @@ XAudio2 若在 AcpHal 加载前取得本地定时器租约，会直到该引擎�
 **架构实施顺序（20:45 实机复核后）：** 优先推进 [D3D12 架构优化](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md) §3.8.4 统一物理区间/所有权与录制期访问计划、§3.8.1 Queue 生产端及提交边界，以及 [D3D12 运行时问题](D3D12_RUNTIME_REWORK_20261208.md) §1.3 纹理共享合同；其他 D3D12 优先级与验收以各自现行文档为准，不在本文重复登记。P1 独立推进 §2.1/2.2 存储与映射锁、§1.4 配置所有权和 §4.2 产物来源，避免将离线/控制面改动与 GPU 语义改动捆绑。降低外围重构优先级，P2 按实际成本处理编译、启动与外围拆分。维持多 DLL ABI、通用 Runtime/Runner 与标题适配边界，不为追随参考项目而迁移到 Rust 单体或再造内存/调度系统。
 
 - **正确性优先与单变量隔离：** 任何性能优化不得破坏资源代次、PFN 映射一致性、跨队列 fence 顺序或 ABI 兼容；跨模块改动须与[运行时问题](D3D12_RUNTIME_REWORK_20261208.md) §1 视觉故障修复分批独立提交与验证。
-- **同条件 Release 基准：** 性能验收必须固定场景路线、Shader Pack、`.psolib` 冷热及实际 Draw/Dispatch/Indirect 工作量，在无调试器、`PC_COMPAT_TRACE=0`、`PC_COMPAT_D3D12_PHASE_PROFILE=0` 下采集 CPU/GPU P50/P95/P99、Working Set、Private Commit 与 GPU 驻留。
+- **同条件 Release 基准：** 性能验收必须固定场景路线、着色器构建身份、`.psolib` 冷热及实际 Draw/Dispatch/Indirect 工作量，在无调试器、`PC_COMPAT_TRACE=0`、`PC_COMPAT_D3D12_PHASE_PROFILE=0` 下采集 CPU/GPU P50/P95/P99、Working Set、Private Commit 与 GPU 驻留。
 - **ABI 裁剪安全：** 任何导出序号或兼容函数移除前必须通过五仓全量引用扫描、SDK ABI 单测及托管/原生双模式启动回归。
-- **主机资源红线：** 构建、`victory-shader` 转译与 PSO 预热并发合计最多使用物理核心的二分之一（16 物理核宿主机上限 8 核）。
+- **主机资源红线** 构建、转译与管线编译并发合计最多使用一半物理核心。

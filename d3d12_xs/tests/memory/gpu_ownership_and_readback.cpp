@@ -628,7 +628,7 @@ int RunSharedComputeTableAccess()
 
     ComPtr<ID3D12Device> device;
     if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("shared table needs a D3D12 device");
-    if (!cache::PreciseDirectHeapEnabledByEnv()) return ReturnTestSkip("exact PCSH access flags disabled");
+    if (!cache::PreciseDirectHeapEnabledByEnv()) return ReturnTestSkip("exact shader access flags disabled");
 
     // A native no-op PSO isolates recording-time resource preparation from shader translation.
     std::vector<uint8_t> bytecode;
@@ -706,8 +706,8 @@ int RunSharedComputeTableAccess()
     plan->cs.userDataDwords = 2u;
     plan->cs.userData = {{0u, 0u, cache::kRootKindTable, 0u, 0u}, {1u, 1u, cache::kRootKindTable, 0u, 0u}};
     plan->cs.tableSpans = {
-        {0u, false, kSpan, kPcshTableAccessClassified | kPcshTableAccessTextureSrv},
-        {1u, false, kSpan, kPcshTableAccessClassified | kPcshTableAccessBufferUav},
+        {0u, false, kSpan, kShaderTableAccessClassified | kShaderTableAccessTextureSrv},
+        {1u, false, kSpan, kShaderTableAccessClassified | kShaderTableAccessBufferUav},
     };
     plan->cs.psv0.parsed = plan->cs.psv0.dxilOpsParsed = true;
     plan->cs.psv0.uavCount = 1u;

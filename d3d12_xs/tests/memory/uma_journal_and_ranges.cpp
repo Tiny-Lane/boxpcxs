@@ -2664,7 +2664,7 @@ int RunUmaJournalOutOfOrderAndGenParity()
     }
 
     // Part F (R16 dom=2 interior-page content-hash guard + no >256 MiB StampGlobal storm):
-    // Unaligned 32 KiB + 8 B (0x8008, 9 pages) MEM_WRITE_WATCH buffer (exact geometry of GTA6
+    // Unaligned 32 KiB + 8 B (0x8008, 9 pages) MEM_WRITE_WATCH buffer (exact geometry of the workload
     // cs=9053aec6 ped skinning buffers) seeded with GPU output 0xBEEFCAFE across interior pages
     // p=1..6 MUST NOT be clobbered by (1) >256 MiB InvalidateUmaBufferPoolRanges (must not bump
     // radix GlobalEpoch), (2) identical CPU rewrites on p=1..6 triggering kernel GetWriteWatch,

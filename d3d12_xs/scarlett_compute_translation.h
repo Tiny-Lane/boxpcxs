@@ -29,6 +29,8 @@ enum class ComputeBytecodeFormat {
     ScarlettDxil,
     ConsoleMicrocode,
     UnknownContainer,
+    ScarlettNativeProgram,
+    InvalidNativeDirectory,
 };
 
 enum class ComputeTranslationDisposition {
@@ -73,25 +75,13 @@ struct ComputeShaderInspection {
     ComputePsv0Counts psv0{};
 };
 
-struct ComputeTranslationOptions {
-    const void* serializedRootSignature = nullptr;
-    size_t serializedRootSignatureSize = 0u;
-    const uint8_t* rootSignatureSha256 = nullptr;
-    uint64_t callerRva = 0ull;
-    uint32_t rejectFeatureMask = translated_shader_cache::kRejectFeatureMaskWithStrides;
-};
-
 struct ComputeTranslationResult {
     ComputeShaderInspection inspection;
-    bool usedTranslatedShaderCache = false;
     bool synthesizedRootSignature = false;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> translatedRootSignature;
-    std::shared_ptr<const translated_shader_cache::TranslatedComputePlan> translatedComputePlan;
 };
 
 ComputeShaderInspection InspectComputeShader(const D3D12_SHADER_BYTECODE& bytecode);
-// Reads container metadata (including the guest HASH chunk) for an exact
-// PCSH hit. DXIL target classification is only needed for native fallback.
+// Inspect container metadata without allocating LLVM parser state.
 ComputeShaderInspection InspectComputeShaderContainer(const D3D12_SHADER_BYTECODE& bytecode) noexcept;
 
 bool ParseComputeShaderPsv0Counts(
@@ -107,9 +97,9 @@ HRESULT SanitizeEmbeddedRootSignature(
 HRESULT CreateTranslatedComputePipelineState(
     ID3D12Device* device,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& original,
-    const ComputeTranslationOptions& options,
+    std::span<const uint8_t> registeredRoot,
     REFIID iid,
     void** outPipelineState,
-    ComputeTranslationResult* outResult = nullptr);
+    ComputeTranslationResult& result);
 
 } // namespace pc_compat

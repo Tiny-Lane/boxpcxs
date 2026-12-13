@@ -522,7 +522,7 @@ std::span<const uint8_t> ReadDxilBitcode(std::span<const uint8_t> part) noexcept
 bool ParseShaderPsv0Counts(
     std::span<const uint8_t> dxil,
     ComputePsv0Counts& outCounts,
-    uint32_t pcshFeatures) noexcept
+    uint32_t shaderFeatures) noexcept
 {
     outCounts = {};
     if (dxil.size() < 32u || detail::ReadU32(dxil.data() + 20u) != 1u) {
@@ -536,16 +536,16 @@ bool ParseShaderPsv0Counts(
     }
     ComputePsv0Counts counts{};
     const auto publish = [&]() noexcept {
-        const bool hasWriteProof = (pcshFeatures & kFeatUavWriteKinds) != 0u;
+        const bool hasWriteProof = (shaderFeatures & kFeatUavWriteKinds) != 0u;
         std::span<const uint8_t> program;
         if (FindUniqueDxilProgram(dxil.first(containerSize), program)) {
             if (program.data()) {
                 const auto bitcode = ReadDxilBitcode(program);
                 if (!bitcode.empty() && hasWriteProof) {
                     counts.dxilOpsParsed = true;
-                    counts.hasBufferUavWriteOp = (pcshFeatures & kFeatBufferUavWrite) != 0u;
-                    counts.hasTextureUavWriteOp = (pcshFeatures & kFeatTextureUavWrite) != 0u;
-                    counts.hasDirectHeapOp = (pcshFeatures & kFeatDirectHeap) != 0u;
+                    counts.hasBufferUavWriteOp = (shaderFeatures & kFeatBufferUavWrite) != 0u;
+                    counts.hasTextureUavWriteOp = (shaderFeatures & kFeatTextureUavWrite) != 0u;
+                    counts.hasDirectHeapOp = (shaderFeatures & kFeatDirectHeap) != 0u;
                 } else if (!bitcode.empty()) {
                     counts.dxilOpsParsed = DxilWriteScanner(bitcode).Scan(counts);
                 }

@@ -4640,35 +4640,14 @@ struct TestRunState {
     }
 };
 
-bool RunExportsAndRetiredPrewarmAbi(TestRunState& s)
+bool RunExportSurface(TestRunState& s)
 {
     if (!s.exportsReady) return false;
-
-    // Legacy symbols preserve linkage only. Supply no input or output path.
-    using RetiredHostFn = HRESULT(WINAPI*)(const wchar_t*);
+    // Retired private host commands must not be discoverable through the DLL.
     for (const char* name : {"BoxPcXsPrewarmComputeV1", "BoxPcXsPrewarmGraphicsV1",
-                             "BoxPcXsListPrewarmPackV1"}) {
-        const auto retired = std::bit_cast<RetiredHostFn>(GetProcAddress(s.dll, name));
-        if (!retired) {
-            std::fprintf(stderr, "FAIL: missing retired ABI export %s\n", name);
-            return false;
-        }
-        const HRESULT hr = retired(nullptr);
-        if (hr != E_NOTIMPL) {
-            std::fprintf(stderr, "FAIL: retired ABI export %s returned 0x%08lX\n",
-                         name, static_cast<DWORD>(hr));
-            return false;
-        }
+                             "BoxPcXsListPrewarmPackV1", "BoxPcXsIsMenuPrewarmHoldingInputV1"}) {
+        if (GetProcAddress(s.dll, name)) return false;
     }
-
-    using MenuHoldingFn = BOOL(WINAPI*)();
-    const auto menuHolding = std::bit_cast<MenuHoldingFn>(
-        GetProcAddress(s.dll, "BoxPcXsIsMenuPrewarmHoldingInputV1"));
-    if (!menuHolding || menuHolding() != FALSE) {
-        std::fputs("FAIL: retired menu prewarm ABI missing or still holding input\n", stderr);
-        return false;
-    }
-    std::puts("PASS: legacy host prewarm/list unavailable; menu prewarm not holding input");
     return true;
 }
 
@@ -5310,9 +5289,9 @@ bool RunRootIndexedBasePrepareCoverage()
 //
 // Scope limitation: this does NOT drive the graphics root-indexed path
 // (ResolveRootIndexedTable / PrepareRootIndexedTableScoped). That path
-// requires a title PCSH graphics plan carrying rootIndexedViews, which
+// requires a title translated graphics plan carrying rootIndexedViews, which
 // no fixture in this file can synthesize (DXBC compiled here does not
-// produce PCSH root-indexed metadata). Graphics root-indexed skip-span
+// produce translated root-indexed metadata). Graphics root-indexed skip-span
 // behavior remains covered only by the CPU case above.
 bool RunWideTableGpuReadback(TestRunState& s)
 {
@@ -6138,9 +6117,9 @@ int main(int argc, char** argv)
     };
 
     const std::vector<CaseSpec> cases = {
-        {"exports_and_prewarm_abi", "abi", nullptr, kDepDll, true, true, false,
-         "Xbox exports and retired host prewarm ABI",
-         [&](const CaseContext&) { return BoolResult(RunExportsAndRetiredPrewarmAbi(state)); }},
+        {"exports_and_host_services", "abi", nullptr, kDepDll, true, true, false,
+         "Xbox exports and supported host services",
+         [&](const CaseContext&) { return BoolResult(RunExportSurface(state)); }},
         {"virtual_memory_config", "abi", nullptr, kDepDll, true, true, false,
          "D3D12ConfigureVirtualMemoryX validation and state persistence",
          [&](const CaseContext&) { return BoolResult(RunVirtualMemoryConfig(state)); }},

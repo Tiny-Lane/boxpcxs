@@ -568,7 +568,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
     if (!activePso_->root || activePso_->root.Get() != activeRootEntry_->root.Get()) {
         return rejectOrMock("compute-root-mismatch", &counters.skippedMissingRootOrMismatch);
     }
-    // PCSH programs are recorded exclusively by the shared translated recorder.
+    // Translated programs are recorded exclusively by the shared translated recorder.
     if (activePso_->translatedPlan || activePso_->translatedRoot) {
         return rejectOrMock("translated-pso-requires-shared-recorder", &counters.skippedMockPso);
     }

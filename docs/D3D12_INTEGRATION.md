@@ -1,6 +1,6 @@
 # D3D12 integration
 
-`d3d12_xs` translates Scarlett graphics commands, descriptor bindings and resource layouts for desktop D3D12. The legacy PCSH loader and offline translator are retired; recipes that depended on them are not supported by this migration.
+`d3d12_xs` translates Scarlett graphics commands, descriptor bindings and resource layouts for desktop D3D12.
 
 ## Build, tests and staging
 
@@ -230,11 +230,13 @@ Releasing one wrapper leaves its siblings' native cache state usable. The
 last wrapper drains the shared state before a new owner can take over the same
 native identity.
 
-Desktop-compatible shader bytecode remains supported. The runtime no longer
-opens a shader pack, and the old pack-based prewarm exports report
-`E_NOTIMPL`. The opt-in C++ compute path is limited to supported authored
-inputs; it is not a replacement for guest compute, graphics, mesh, or
-ray-query translation.
+The shader inspector distinguishes desktop programs, Scarlett DXIL and
+XDAT directories containing XBCH native entries. The latter are classified
+without running the desktop LLVM reader. No native instruction lowering is
+available yet. The opt-in C++ compiler handles a limited set of authored
+inputs. Run private compute and graphics disk fixtures from their isolated
+output directory. The compute fixture expects a pilot-run subdirectory and
+the graphics fixture expects its case directory directly underneath it.
 
 The GDKX extended graphics and compute creation slots (0x1E0 and 0x1F0)
 validate descriptor tags, counts and active payloads before creating a PSO.

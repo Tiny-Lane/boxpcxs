@@ -6567,7 +6567,7 @@ private:
     mutable std::array<PendingRawVaShard, kPendingRawVaShardCount> pendingRawVaShards_{};
     mutable std::unique_ptr<std::atomic<uint64_t>[]> pendingRawVaPointMemo_;
 
-    // Lock-free 64 KiB per-slot hint bitmap (524,288 exact slots, covering GTA6's
+    // Lock-free 64 KiB per-slot hint bitmap (524,288 exact slots, covering the workload's
     // ~369k direct-visible slots with zero wraparound collisions) + 1 KiB L0 summary
     // bitmap tracking direct-visible buffer SRV/UAV slots stamped with
     // ComputeEvictedTokenSig. Lets ResolvePendingRawToken skip non-evicted slots in

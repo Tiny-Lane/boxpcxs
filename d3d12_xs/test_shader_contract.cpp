@@ -1,4 +1,5 @@
 #include "scarlett_translated_shader_cache.h"
+#include "scarlett_compute_translation.h"
 #include "scarlett_compute_binding.h"
 #include "translated/translated_pipeline_library.h"
 #include "translated/compute_resource_access.h"
@@ -283,7 +284,7 @@ bool TestDxilUavWrites()
             access.HasUnknownTextureWrites(true, true) != access.mayWriteTextureUav) return false;
     }
 
-    // The legacy opcode cannot identify an atomic's resource kind. The PCSH
+    // The legacy opcode cannot identify an atomic's resource kind. The shader
     // producer proved the kind from its annotated handle before serialization.
     for (const uint32_t write : {kFeatBufferUavWrite, kFeatTextureUavWrite, kUavWriteKindBits}) {
         TranslatedShaderRecord record{};
@@ -674,14 +675,14 @@ static bool TestPreciseDirectHeapClassification(bool expectedEnabled)
 
     // Per-table access-flags helpers (static texture-only & dynamic buffer-only).
     TranslatedTableSpan texOnlySpan{1u, false, 8u,
-        static_cast<uint8_t>(pc_compat::kPcshTableAccessClassified | pc_compat::kPcshTableAccessTextureSrv)};
+        static_cast<uint8_t>(pc_compat::kShaderTableAccessClassified | pc_compat::kShaderTableAccessTextureSrv)};
     ok = texOnlySpan.HasExactAccessFlags() && !texOnlySpan.MayAccessBufferSrv() &&
          texOnlySpan.MayAccessTextureSrv() && !texOnlySpan.MayAccessAnyUav() &&
          !texOnlySpan.MayAccessCbv() && !texOnlySpan.IsDynamicSpan() && ok;
     TranslatedTableSpan dynBufSpan{2u, false, 0u,
-        static_cast<uint8_t>(pc_compat::kPcshTableAccessClassified |
-                             pc_compat::kPcshTableAccessBufferSrv |
-                             pc_compat::kPcshTableAccessDynamicSpan)};
+        static_cast<uint8_t>(pc_compat::kShaderTableAccessClassified |
+                             pc_compat::kShaderTableAccessBufferSrv |
+                             pc_compat::kShaderTableAccessDynamicSpan)};
     ok = dynBufSpan.HasExactAccessFlags() && dynBufSpan.MayAccessBufferSrv() &&
          !dynBufSpan.MayAccessTextureSrv() && !dynBufSpan.MayAccessAnyUav() &&
          dynBufSpan.IsDynamicSpan() && ok;
@@ -1351,6 +1352,37 @@ int main(int argc, char** argv)
     };
 
     const std::vector<tr::CaseSpec> cases = {
+        {"native_shader_directory", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Native program envelopes cannot bypass translation through desktop DXIL",
+         [&](const tr::CaseContext&) {
+             // Synthetic envelope only. No decompressed program is needed to
+             // distinguish a native entry from a desktop bitcode container.
+             using F = pc_compat::ComputeBytecodeFormat;
+             std::array<uint32_t, 30> words{};
+             words[0] = 0x43425844u; // DXBC
+             words[5] = 1; words[6] = sizeof(words); words[7] = 1; words[8] = 36;
+             words[9] = 0x4c495844u; words[10] = sizeof(words) - 44;
+             auto* part = words.data() + 11;
+             part[6] = 0x54414458u; part[7] = 1; // XDAT
+             part[9] = 13; part[10] = 48; part[11] = 28;
+             part[12] = 0x48434258u; part[13] = 3; // XBCH
+             part[14] = 4; part[16] = 32;
+             const auto check = [&](F expected) {
+                 auto info = pc_compat::InspectComputeShader({words.data(), sizeof(words)});
+                 return info.format == expected && info.disposition ==
+                     pc_compat::ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
+             };
+             if (!check(F::ScarlettNativeProgram)) return tr::CaseResult::Fail("native directory missed");
+             for (auto [index, value] : std::array<std::pair<unsigned, unsigned>, 8>{{
+                     {7, 65}, {10, UINT_MAX}, {10, 32}, {11, 23}, {12, 0}, {13, 4}, {15, 1}, {17, 1}}}) {
+                 const auto saved = part[index];
+                 part[index] = value;
+                 if (!check(F::InvalidNativeDirectory)) return tr::CaseResult::Fail("bad native extent accepted");
+                 part[index] = saved;
+             }
+             part[9] = 0;
+             return wrap(check(F::UnknownContainer), "unrelated directory matched native code");
+         }},
         {"compute_view_bias_root_layout", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Compute view-bias root signature synthesis on WARP",
          [&](const tr::CaseContext&) {

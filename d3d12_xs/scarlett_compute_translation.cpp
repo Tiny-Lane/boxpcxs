@@ -42,42 +42,22 @@ bool ParseComputeShaderPsv0Counts(
 HRESULT CreateTranslatedComputePipelineState(
     ID3D12Device* device,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& original,
-    const ComputeTranslationOptions& options,
+    std::span<const uint8_t> registeredRoot,
     REFIID iid,
     void** outPipelineState,
-    ComputeTranslationResult* outResult)
+    ComputeTranslationResult& result)
 {
     if (!outPipelineState) {
         return E_POINTER;
     }
     *outPipelineState = nullptr;
-    if (outResult) {
-        *outResult = {};
-    }
+    result.synthesizedRootSignature = false;
     if (!device || !original.CS.pShaderBytecode || original.CS.BytecodeLength == 0u) {
         return E_INVALIDARG;
     }
 
-    ComputeTranslationResult result{};
-    try {
-        result.inspection = InspectComputeShader(original.CS);
-    } catch (const std::bad_alloc&) {
-        return E_OUTOFMEMORY;
-    }
-    ParseComputeShaderPsv0Counts(original.CS, result.inspection.psv0);
-
-    auto emitResult = [&]() {
-        if (outPipelineState && *outPipelineState && result.inspection.psv0.parsed) {
-            AttachComputePsv0PrivateData(*outPipelineState, result.inspection.psv0);
-        }
-        if (outResult) {
-            *outResult = std::move(result);
-        }
-    };
-
     // Only identified desktop shader bytecode may reach the native device.
     if (result.inspection.disposition != ComputeTranslationDisposition::NativeDesktopPassthrough) {
-        emitResult();
         return DXGI_ERROR_UNSUPPORTED;
     }
 
@@ -88,36 +68,31 @@ HRESULT CreateTranslatedComputePipelineState(
         const HRESULT rsHr = SanitizeEmbeddedRootSignature(
             original.CS, device, IID_PPV_ARGS(&synthesizedRoot));
         if (FAILED(rsHr)) {
-            emitResult();
             return rsHr;
         }
         working.pRootSignature = synthesizedRoot.Get();
         result.synthesizedRootSignature = true;
-        const compute_detail::ParsedDxbcChunks chunks = compute_detail::ParseDxbcContainer(
-            std::span<const unsigned char>(
-                static_cast<const unsigned char*>(original.CS.pShaderBytecode),
-                original.CS.BytecodeLength));
-        if (chunks.valid && chunks.rts0Chunk.size() >= 24u) {
-            effectiveRsSpan = chunks.rts0Chunk;
-        }
-    } else if (working.pRootSignature &&
-               options.serializedRootSignature &&
-               options.serializedRootSignatureSize >= 24u) {
-        effectiveRsSpan = std::span<const unsigned char>(
-            static_cast<const unsigned char*>(options.serializedRootSignature),
-            options.serializedRootSignatureSize);
+    }
+    // Keep the caller-owned root registration alive through creation. If
+    // absent, borrow RTS0 from the same validated container for this call.
+    if (registeredRoot.size() >= 24u) {
+        effectiveRsSpan = registeredRoot;
+    } else if (result.inspection.hasEmbeddedRootSignature) {
+        const auto chunks = compute_detail::ParseDxbcContainer({
+            static_cast<const unsigned char*>(original.CS.pShaderBytecode), original.CS.BytecodeLength});
+        if (!chunks.valid || chunks.rts0Chunk.size() < 24u) return E_INVALIDARG;
+        effectiveRsSpan = chunks.rts0Chunk;
     }
 
     if (!working.pRootSignature ||
         (!effectiveRsSpan.empty() &&
          !compute_detail::ValidateComputeShaderMatchesSerializedRootSignature(effectiveRsSpan, working.CS))) {
-        emitResult();
         return DXGI_ERROR_UNSUPPORTED;
     }
 
     working.CachedPSO = {};
     const HRESULT hr = device->CreateComputePipelineState(&working, iid, outPipelineState);
-    emitResult();
+    if (SUCCEEDED(hr)) AttachComputePsv0PrivateData(*outPipelineState, result.inspection.psv0);
     return hr;
 }
 

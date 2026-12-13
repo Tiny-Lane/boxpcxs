@@ -7,6 +7,41 @@
 namespace pc_compat {
 namespace {
 
+// A console DXIL part may carry an XDAT directory in place of desktop
+// bitcode. Recognize the native entry before the LLVM parser. This checks
+// the envelope only; it does not certify any native instruction or binding.
+ComputeBytecodeFormat InspectNativeDirectory(std::span<const uint8_t> part) noexcept
+{
+    constexpr size_t directory = 24, first = directory + 12, entryBytes = 12;
+    constexpr auto invalid = ComputeBytecodeFormat::InvalidNativeDirectory;
+    if (part.size() < directory + 4 || std::memcmp(part.data() + directory, "XDAT", 4) != 0)
+        return ComputeBytecodeFormat::UnknownContainer;
+    uint32_t count = 0;
+    if (!compute_detail::ReadPod(part, directory + 4, count) || count > 64 ||
+        part.size() < first + entryBytes * count) return invalid;
+    bool native = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const size_t at = first + i * entryBytes;
+        uint32_t kind = 0, offset = 0, size = 0;
+        compute_detail::ReadPod(part, at, kind);
+        if (kind != 0x0du) continue;
+        compute_detail::ReadPod(part, at + 4, offset);
+        compute_detail::ReadPod(part, at + 8, size);
+        if (offset < first + count * entryBytes || size < 24 ||
+            !compute_detail::ContainsRange(part.size(), offset, size)) return invalid;
+        const auto blob = part.subspan(offset, size);
+        uint32_t version = 0;
+        uint64_t packed = 0, unpacked = 0;
+        if (std::memcmp(blob.data(), "XBCH", 4) != 0 ||
+            !compute_detail::ReadPod(blob, 4, version) || version != 3 ||
+            !compute_detail::ReadPod(blob, 8, packed) || !packed || packed > size - 24 ||
+            !compute_detail::ReadPod(blob, 16, unpacked) || !unpacked || unpacked > (16u << 20))
+            return invalid;
+        native = true;
+    }
+    return native ? ComputeBytecodeFormat::ScarlettNativeProgram : ComputeBytecodeFormat::UnknownContainer;
+}
+
 ComputeShaderInspection Inspect(const D3D12_SHADER_BYTECODE& bytecode, bool classifyDxil)
 {
     ComputeShaderInspection info{};
@@ -33,6 +68,8 @@ ComputeShaderInspection Inspect(const D3D12_SHADER_BYTECODE& bytecode, bool clas
     if (!chunks.dxilChunk.empty()) {
         info.guestThreadGroupDimensions =
             compute_detail::ParseGuestComputePsv0ThreadGroupDimensions(chunks.psv0Chunk);
+        info.format = InspectNativeDirectory(chunks.dxilChunk);
+        if (info.format != ComputeBytecodeFormat::UnknownContainer) return info;
         if (!classifyDxil) {
             info.format = ComputeBytecodeFormat::UnknownContainer;
             return info;

@@ -6583,7 +6583,7 @@ bool RunMappedTextureReadbackOracle(ID3D12Device& device)
     const D3D12_HEAP_PROPERTIES defHeap{
         D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
 
-    // Test A: 5x1 RGBA32F GPU render/UAV target (mirrors GTA6 exposure readback texture).
+    // Test A: 5x1 RGBA32F GPU render/UAV target (mirrors the workload exposure readback texture).
     D3D12_RESOURCE_DESC texDesc{};
     texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     texDesc.Width = 5ull;

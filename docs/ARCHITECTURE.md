@@ -101,7 +101,7 @@ Present translates the title's planes and reports actual frame timing. Optional 
 
 ## Shader and PSO workflow
 
-The legacy PCSH loader, Victory-based offline transcoder, and pack-based host prewarm commands have been removed. Older receipts describe those archived builds, not supported inputs for the current runtime.
+The runtime inspects each DXBC container before creating a pipeline. It checks native XDAT/XBCH envelopes before trying desktop LLVM bitcode. Identifying a native program does not generate host code. Unsupported shaders return an error before root lookup or native compilation. For desktop compute shaders, the PSO call holds the registered serialized root bytes or uses the validated embedded RTS0 signature. The driver receives only supported code and validated bindings.
 
 Native-compatible shaders use the existing D3D12 Pipeline Library. Its disk cache is scoped to the runtime build, hardware and driver. The opt-in C++ compute path has separate, limited coverage for authored inputs. Its single cache record holds the verified host shader, root signature and native library snapshot. It does not read old packs or stand in for a missing guest shader implementation.
 

@@ -1361,11 +1361,11 @@ bool TryRecordTranslatedComputeOptimized(
             const uint8_t rawUavDwordMask = !samplerTable && !slotHasHalfViews
                 ? tableSpan.rawUavDwordMask : uint8_t{0u};
             // This preparation visits buffer and texture UAVs in one pass.
-            constexpr uint8_t kAnyUavAccess = pc_compat::kPcshTableAccessBufferUav |
-                pc_compat::kPcshTableAccessTextureUav;
+            constexpr uint8_t kAnyUavAccess = pc_compat::kShaderTableAccessBufferUav |
+                pc_compat::kShaderTableAccessTextureUav;
             const auto requestedAccess = static_cast<uint8_t>(
-                (tableMayAccessBufferSrv ? pc_compat::kPcshTableAccessBufferSrv : 0u) |
-                (tableMayAccessTextureSrv ? pc_compat::kPcshTableAccessTextureSrv : 0u) |
+                (tableMayAccessBufferSrv ? pc_compat::kShaderTableAccessBufferSrv : 0u) |
+                (tableMayAccessTextureSrv ? pc_compat::kShaderTableAccessTextureSrv : 0u) |
                 (tableMayAccessUav ? kAnyUavAccess : 0u));
             failedRequestedCount = tableCount;
             failedHalfSpan = halfRequiredSpan;
@@ -1391,8 +1391,8 @@ bool TryRecordTranslatedComputeOptimized(
                     return true;
                 }
             }
-            const bool prepareBufferReads = (pendingAccess & pc_compat::kPcshTableAccessBufferSrv) != 0u;
-            const bool prepareTextureReads = (pendingAccess & pc_compat::kPcshTableAccessTextureSrv) != 0u;
+            const bool prepareBufferReads = (pendingAccess & pc_compat::kShaderTableAccessBufferSrv) != 0u;
+            const bool prepareTextureReads = (pendingAccess & pc_compat::kShaderTableAccessTextureSrv) != 0u;
             const bool prepareUavAccess = (pendingAccess & kAnyUavAccess) != 0u;
 
             auto& scan = state.scratchScan;
@@ -2712,7 +2712,7 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
     if (outMayMutateLiveBatchInputs) {
         *outMayMutateLiveBatchInputs = true;
     }
-    // Native DXIL does not use the PCSH binding ABI.
+    // Native DXIL does not use the translated binding ABI.
     const auto activeRoot = self->computeRecording.ActiveRoot();
     ScopedPhaseTimer subFallback(GetPhaseProfileCounters().computeSubFallbackTicks);
     ScopedFallbackComputeUavShadowSync fallbackShadowSync(

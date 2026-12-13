@@ -382,7 +382,6 @@ HRESULT TryCreateNativeComputeX(
     UINT sourceSlot,
     const char* oomTag,
     void* callerAddr,
-    uint64_t callerRva,
     REFIID iid,
     void** out,
     pc_compat::ComputeTranslationResult& outTr,
@@ -392,16 +391,21 @@ HRESULT TryCreateNativeComputeX(
     if (outRootBlobSize) {
         *outRootBlobSize = 0u;
     }
-    pc_compat::ComputeTranslationOptions options{};
-    std::shared_ptr<const device_detail::RootSigFastRecord> fastRootStorage;
-    std::vector<uint8_t> rootBlobStorage;
-    std::array<uint8_t, 32> rootSha256Storage{};
-    device_detail::PopulateComputeTranslationOptions(
-        self, desc.pRootSignature, desc.CS, callerRva,
-        options, fastRootStorage, rootBlobStorage, rootSha256Storage);
-    if (outRootBlobSize) {
-        *outRootBlobSize = options.serializedRootSignatureSize;
+    // Classify once, before taking the root-cache lock or entering native
+    // compile accounting. An unsupported guest program has no host PSO.
+    try {
+        outTr.inspection = pc_compat::InspectComputeShader(desc.CS);
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     }
+    if (outTr.inspection.disposition != pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough)
+        return DXGI_ERROR_UNSUPPORTED;
+
+    const auto record = desc.pRootSignature
+        ? device_detail::LookupRootSignatureFastRecord(self, desc.pRootSignature) : nullptr;
+    const auto root = record ? std::span<const uint8_t>(record->bytes) : std::span<const uint8_t>{};
+    if (outRootBlobSize) *outRootBlobSize = root.size();
+    pc_compat::ParseComputeShaderPsv0Counts(desc.CS, outTr.inspection.psv0);
 
     ComPtr<ID3D12PipelineState> nativePso;
     HRESULT hr = device_detail::CreateWithOomRetry(
@@ -409,10 +413,9 @@ HRESULT TryCreateNativeComputeX(
         [&]() {
             queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
             nativePso.Reset();
-            outTr = {};
             return pc_compat::CreateTranslatedComputePipelineState(
-                self->desktop.Get(), desc, options,
-                IID_PPV_ARGS(nativePso.GetAddressOf()), &outTr);
+                self->desktop.Get(), desc, root,
+                IID_PPV_ARGS(nativePso.GetAddressOf()), outTr);
         });
     if (FAILED(hr)) return hr;
     if (!nativePso) return E_FAIL;
@@ -1432,12 +1435,11 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineStateX(
     const HRESULT extensionHr = ValidateComputePsoExtensions(numExtendedDescs, extendedDescs);
     if (FAILED(extensionHr)) return extensionHr;
     void* const callerAddr = _ReturnAddress();
-    const uint64_t callerRva = static_cast<uint64_t>(ResolveCallerRva(callerAddr));
     pc_compat::ComputeTranslationResult tr{};
     size_t rootBlobSize = 0u;
     const HRESULT hr = TryCreateNativeComputeX(
         self, *desc, 0x1F0u, "CreateComputePipelineStateX",
-        callerAddr, callerRva, iid, out, tr, &rootBlobSize);
+        callerAddr, iid, out, tr, &rootBlobSize);
     if (pc_compat::TraceEnabled()) {
         char hashHex[33]{};
         FormatComputeHashHex(tr.inspection.hasHashChunk, tr.inspection.shaderHash, hashHex);
@@ -1468,14 +1470,13 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
         return E_NOTIMPL;
     }
     void* const callerAddr = _ReturnAddress();
-    const uint64_t callerRva = static_cast<uint64_t>(ResolveCallerRva(callerAddr));
     D3D12_COMPUTE_PIPELINE_STATE_DESC nativeDesc{};
     nativeDesc.pRootSignature = *desc;
     nativeDesc.CS = {extractedDxbc.data(), extractedDxbc.size()};
     pc_compat::ComputeTranslationResult tr{};
     const HRESULT hr = TryCreateNativeComputeX(
         self, nativeDesc, 0x218u, "DeserializeComputePipelineStateX",
-        callerAddr, callerRva, iid, out, tr);
+        callerAddr, iid, out, tr);
     // Preserve the guest fallback to slot 0x1F0, not a synthetic identity.
     if (hr == DXGI_ERROR_UNSUPPORTED &&
         tr.inspection.disposition != pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough) {

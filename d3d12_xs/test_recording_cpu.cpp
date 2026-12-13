@@ -458,7 +458,7 @@ bool TestTranslatedDispatchGeometry()
         !WideDispatchSegmentationApplies(70000u, 0u, 1u, true);
 }
 
-bool TestRootIndexedDescriptorIndexMatchesVictory()
+bool TestRootIndexedDescriptorIndexWrapAndTruncate()
 {
     using RivSpec = pc_compat::translated_shader_cache::RootIndexedViewSpec;
     const auto evaluateRiv = [](const RivSpec& specArg, uint32_t value) noexcept {
@@ -482,7 +482,7 @@ bool TestRootIndexedDescriptorIndexMatchesVictory()
     if (!okIndex || !wrappedIndex || !shiftRejected || !unalignedIndex || !largeIndex) {
         return false;
     }
-    std::puts("PASS Root-indexed descriptor evaluation matches Victory wrapping and truncation");
+    std::puts("PASS Root-indexed descriptor evaluation matches wrapping and truncation");
     return true;
 }
 
@@ -729,7 +729,7 @@ int main(int argc, char** argv)
     std::puts("PASS descriptor token, table bounds, shadow LRU, and binding version regressions");
     if (!TestGraphicsIndirectResourceAccess() || !TestDeferredUmaTextureAliasCoverage() ||
         !TestGraphicsPendingPromotion() ||
-        !TestTranslatedDispatchGeometry() || !TestRootIndexedDescriptorIndexMatchesVictory() ||
+        !TestTranslatedDispatchGeometry() || !TestRootIndexedDescriptorIndexWrapAndTruncate() ||
         !TestGrowth() || !TestPacking() ||
         !TestFallbackSamplerReuse() || !TestRetentionIndex() ||
         !TestDepthPlaneSentinelAndPendingInvariants()) {

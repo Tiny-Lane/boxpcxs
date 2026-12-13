@@ -1651,7 +1651,7 @@ try
             }
             anyMatchedTableSpec = true;
             if (spec.allStagesExactAccess &&
-                (spec.unionAccessFlags & pc_compat::kPcshTableAccessClassified) != 0u &&
+                (spec.unionAccessFlags & pc_compat::kShaderTableAccessClassified) != 0u &&
                 cache::PreciseDirectHeapEnabledByEnv()) {
                 unionTableAccessFlags |= spec.unionAccessFlags;
             } else {
@@ -1667,11 +1667,11 @@ try
                 const auto* titleRootEntry = ResolveTitleRootEntryLazy(state);
                 if (titleRootEntry &&
                     !(spec.allStagesExactAccess &&
-                      (spec.unionAccessFlags & pc_compat::kPcshTableAccessClassified) != 0u &&
+                      (spec.unionAccessFlags & pc_compat::kShaderTableAccessClassified) != 0u &&
                       cache::PreciseDirectHeapEnabledByEnv())) {
                     hasShaderCbv |= titleRootEntry->TableHasCbvRange(spec.slot);
                 } else if (spec.allStagesExactAccess &&
-                           (spec.unionAccessFlags & pc_compat::kPcshTableAccessCbv) != 0u) {
+                           (spec.unionAccessFlags & pc_compat::kShaderTableAccessCbv) != 0u) {
                     hasShaderCbv = true;
                 }
                 const UINT estimate = titleRootEntry
@@ -1744,13 +1744,13 @@ try
         isUnboundedOrDefault = true;
     }
     const bool hasExactTableAccess = anyMatchedTableSpec && allMatchedExactAccess &&
-        (unionTableAccessFlags & pc_compat::kPcshTableAccessClassified) != 0u;
+        (unionTableAccessFlags & pc_compat::kShaderTableAccessClassified) != 0u;
     const bool tableMayAccessBufferSrv = !hasExactTableAccess ||
-        ((unionTableAccessFlags & pc_compat::kPcshTableAccessBufferSrv) != 0u);
+        ((unionTableAccessFlags & pc_compat::kShaderTableAccessBufferSrv) != 0u);
     const bool tableMayAccessTextureSrv = !hasExactTableAccess ||
-        ((unionTableAccessFlags & pc_compat::kPcshTableAccessTextureSrv) != 0u);
+        ((unionTableAccessFlags & pc_compat::kShaderTableAccessTextureSrv) != 0u);
     const bool tableMayAccessUav = !hasExactTableAccess ||
-        ((unionTableAccessFlags & (pc_compat::kPcshTableAccessBufferUav | pc_compat::kPcshTableAccessTextureUav)) != 0u);
+        ((unionTableAccessFlags & (pc_compat::kShaderTableAccessBufferUav | pc_compat::kShaderTableAccessTextureUav)) != 0u);
     if (hasHalfViews) {
         shaderCount = (std::max)(shaderCount, halfMinSpan);
     }
@@ -1888,7 +1888,7 @@ try
         }
         canTryFastResolve = !samplerTable && !tableIsDynamicSpan && rawUavDwordMask == 0u;
         fastRequireCbvSnapshot = hasShaderCbv ||
-            ((unionTableAccessFlags & pc_compat::kPcshTableAccessCbv) != 0u);
+            ((unionTableAccessFlags & pc_compat::kShaderTableAccessCbv) != 0u);
     }
     bool fastResolved = false;
     bool fastFailurePropagates = false;
