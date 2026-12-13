@@ -338,7 +338,11 @@ targets, nontermination and incompatible views are negative cases.
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and
 resource tables for compute, vertex and pixel shaders. The signed DXIL
-cache uses the generated source, stage and heap indexing mode. The compute
+[compile cache](../d3d12_xs/translated/native_compile_cache.h) keys up to
+128 entries by full source, stage and heap indexing mode. Callers for the
+same key share a pending result. Up to eight request threads compile and
+validate different keys outside the cache lock. Failure wakes all waiters
+and removes the failed generation, so a later request can retry. The compute
 PSO lookup uses the actual host root and DXIL. The proxy retains the guest
 descriptor. New variants use the Windows SDK 10.0.28000.0 x64 DXC and validator.
 The first compile verifies both SDK file hashes and retains read handles

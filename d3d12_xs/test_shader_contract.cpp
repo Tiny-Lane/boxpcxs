@@ -7,6 +7,7 @@
 #include "translated/translated_rectlist.h"
 #include "translated/translated_pso_cache_entries.h"
 #include "test_common_runner.h"
+#include "tests/fixtures/native_compile_cache_fixture.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "rectlist_oracle_vs.generated.h"
 #include "rectlist_oracle_ps.generated.h"
@@ -1326,6 +1327,11 @@ int main(int argc, char** argv)
     };
 
     const std::vector<tr::CaseSpec> cases = {
+        {"native_compile_cache", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Native HLSL requests share validated code and retry failures",
+         [&](const tr::CaseContext&) {
+             return wrap(pc_compat::test_fixtures::TestNativeCompileCache(), "native compile cache");
+         }},
         {"native_shader_directory", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "Native program envelopes cannot bypass translation through desktop DXIL",
          [&](const tr::CaseContext&) {

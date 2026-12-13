@@ -1,10 +1,7 @@
 #include "native_program.h"
+#include "native_compile_cache.h"
 #include "compute_shader_compiler.h"
 #include "../../third_party/libdeflate/include/libdeflate.h"
-
-#include <functional>
-#include <mutex>
-#include <unordered_map>
 
 namespace pc_compat::native_shader {
 
@@ -71,34 +68,15 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
     return S_OK;
 }
 
-// Key by the full source and target. Each caller still validates its own
-// root and bindings. Concurrent identical requests share one DXC invocation.
 HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out)
-{
-    struct Shard {
-        std::mutex mutex;
-        std::unordered_map<std::string, HostCode> entries;
-    };
-    static std::array<Shard, 4> shards;
-    const auto target = stage == Stage::Vertex ? L"vs_6_0" : stage == Stage::Pixel ? L"ps_6_0" :
-                        heapIndexed ? L"cs_6_6" : L"cs_6_0";
-    source.push_back(static_cast<char>(stage));
-    source.push_back(static_cast<char>(heapIndexed));
-    auto& shard = shards[std::hash<std::string>{}(source) % shards.size()];
-    std::lock_guard lock(shard.mutex);
-    auto& cache = shard.entries;
-    if (const auto it = cache.find(source); it != cache.end()) {
-        out = it->second;
-        return S_OK;
-    }
-    auto code = std::make_shared<std::vector<uint8_t>>();
-    const auto hr = translated_shader_cache::owned_cpp_compute::CompileNativeSource(
-        std::string_view(source).substr(0, source.size()-2), target, *code);
-    if (FAILED(hr)) return hr;
-    if (cache.size() >= 32) cache.erase(cache.begin());
-    cache.emplace(std::move(source), code);
-    out = std::move(code);
-    return S_OK;
+try {
+    static NativeCompileCache cache;
+    return cache.Compile(std::move(source), stage, heapIndexed, out,
+        translated_shader_cache::owned_cpp_compute::CompileNativeSource);
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (...) {
+    return E_FAIL;
 }
 
 } // namespace pc_compat::native_shader
