@@ -232,9 +232,21 @@ native identity.
 
 The shader inspector distinguishes desktop programs, Scarlett DXIL and
 XDAT directories containing XBCH native entries. The latter are classified
-without running the desktop LLVM reader. No native instruction lowering is
-available yet. The opt-in C++ compiler handles a limited set of authored
-inputs. Run private compute and graphics disk fixtures from their isolated
+without running the desktop LLVM reader. For direct Compute PSOs, the C++
+frontend currently handles termination, padding, prefetch, immediate vector
+moves and a constrained single-table constant raw UAV store. It requires
+a registered matching root. The signed DXIL cache uses the entire generated
+source and the PSO lookup uses the host root and DXIL. The proxy retains the
+guest descriptor. General arithmetic, branches, image sampling and native
+graphics stages remain unsupported. The build uses the pinned Windows SDK
+10.0.28000.0 x64 DXC and validator at runtime for new source variants.
+
+Run the GPU case `wide_table_gpu_readback` for a synthetic compressed store,
+invalid zlib, unknown instruction, root mismatch, and two different values
+written through the standard and extended device slots. The fixture also
+repeats the first input after the second to check reuse against GPU output.
+
+The isolated compiler tests cover additional authored inputs. Run private compute and graphics disk fixtures from their isolated
 output directory. The compute fixture expects a pilot-run subdirectory and
 the graphics fixture expects its case directory directly underneath it.
 

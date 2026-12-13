@@ -209,6 +209,36 @@ bool DeviceFastState::QueryMeshShaderSupportedCached(ID3D12Device* desktop) noex
     });
 }
 
+// Synchronous PSO calls use the same library without starting idle workers.
+std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>
+NativeDevicePsoState::EnsureLibrary(ID3D12Device* desktop) noexcept
+{
+    if (!desktop) return {};
+    std::lock_guard<std::mutex> lock(translatedCompilerMutex);
+    if (!libraryInitAttempted) {
+        libraryInitAttempted = true;
+        try {
+            std::filesystem::path cacheDir;
+            wchar_t envBuf[32768]{};
+            const DWORD envLen = GetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_PSO_CACHE_DIR", envBuf, static_cast<DWORD>(std::size(envBuf)));
+            if (envLen > 0u && envLen < std::size(envBuf)) {
+                cacheDir = std::filesystem::path(envBuf);
+            }
+            // A launcher chooses the disk destination. An empty directory
+            // retains the native pipeline library in memory.
+            auto lib = std::make_shared<pc_compat::translated_shader_cache::TranslatedPipelineLibrary>(
+                desktop, cacheDir);
+            if (SUCCEEDED(lib->Status())) {
+                translatedLib = std::move(lib);
+            }
+        } catch (...) {
+            return {};
+        }
+    }
+    return translatedLib;
+}
+
 std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> NativeDevicePsoState::EnsureTranslatedCompiler(
     ID3D12Device* desktop,
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary>* outLib) noexcept
@@ -219,43 +249,14 @@ std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> NativeDevi
     if (!desktop) {
         return nullptr;
     }
+    if (!EnsureLibrary(desktop)) return {};
     std::lock_guard<std::mutex> lock(translatedCompilerMutex);
-    if (!translatedCompilerInitAttempted) {
-        translatedCompilerInitAttempted = true;
+    if (translatedLib && !asyncPsoCompiler) {
         try {
-            std::filesystem::path cacheDir;
-            wchar_t envBuf[32768]{};
-            const DWORD envLen = GetEnvironmentVariableW(
-                L"PC_COMPAT_D3D12_PSO_CACHE_DIR", envBuf, static_cast<DWORD>(std::size(envBuf)));
-            if (envLen > 0u && envLen < std::size(envBuf)) {
-                cacheDir = std::filesystem::path(envBuf);
-            }
-            // A launcher chooses the disk destination. An empty directory
-            // retains the native pipeline library and async compiler in memory.
-            auto lib = std::make_shared<pc_compat::translated_shader_cache::TranslatedPipelineLibrary>(
-                desktop, cacheDir);
-            if (SUCCEEDED(lib->Status())) {
-                translatedLib = std::move(lib);
-                asyncPsoCompiler = std::make_shared<pc_compat::translated_shader_cache::AsyncPsoCompiler>(
-                    translatedLib, 0u);
-                pc_compat::translated_shader_cache::RegisterPrimaryPsoTelemetry(
-                    translatedLib, asyncPsoCompiler);
-                const auto poolTel = asyncPsoCompiler->WorkerPoolTelemetry();
-                pc_compat::Trace(
-                    "[pc_compat][translated-psolib] ready path=%ls blobBytes=%llu warm=%u "
-                    "shards=%u workers(cache=%u cold=%u screen=%u) slowThrottle=%u",
-                    translatedLib->Path().c_str(),
-                    static_cast<unsigned long long>(translatedLib->Telemetry().blobBytes),
-                    translatedLib->IsWarmLibrary() ? 1u : 0u,
-                    translatedLib->LibraryShardCount(),
-                    poolTel.cacheLoadWorkers,
-                    poolTel.coldCompileWorkers,
-                    poolTel.screenWorkers,
-                    poolTel.slowThrottleActive ? 1u : 0u);
-            }
+            asyncPsoCompiler = std::make_shared<translated_shader_cache::AsyncPsoCompiler>(translatedLib, 0u);
+            translated_shader_cache::RegisterPrimaryPsoTelemetry(translatedLib, asyncPsoCompiler);
         } catch (...) {
-            asyncPsoCompiler.reset();
-            translatedLib.reset();
+            return {};
         }
     }
     if (outLib && translatedLib) {
@@ -403,6 +404,7 @@ void NativeDevicePsoState::Shutdown() noexcept
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> libToSave;
     {
         std::lock_guard<std::mutex> lock(translatedCompilerMutex);
+        libraryInitAttempted = true;
         compilerToStop = std::move(asyncPsoCompiler);
         libToSave = std::move(translatedLib);
     }

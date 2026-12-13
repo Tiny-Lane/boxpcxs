@@ -3,6 +3,7 @@
 #include "test_common_runner.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
+#include "tests/fixtures/native_compute_fixture.h"
 #include "translated/translated_root_indexed_views.h"
 
 #include <dxgi1_4.h>
@@ -5562,7 +5563,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     }
 
     const UINT64 outVa = outBuffer->GetGPUVirtualAddress();
-    const auto runDispatch = [&](UINT index, uint32_t expected, UINT64 fenceValue) {
+    const auto runDispatch = [&](UINT index, uint32_t expected, UINT64 fenceValue, bool rootOutput = true) {
         if (!check(SUCCEEDED(allocator->Reset()) &&
                        SUCCEEDED(list->Reset(allocator.Get(), pso.Get())),
                    "reset list for wide-table dispatch")) {
@@ -5572,7 +5573,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
         void* heaps[]{heap.Get()};
         setHeaps(list.Get(), 1u, heaps);
         setTable(list.Get(), 0u, gpuStart + UINT64{index} * increment);
-        setRootUav(list.Get(), 1u, outVa);
+        if (rootOutput) setRootUav(list.Get(), 1u, outVa);
         list->Dispatch(1u, 1u, 1u);
         transitionOut(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->CopyBufferRegion(readback.Get(), 0u, outBuffer.Get(), 0u, sizeof(uint32_t));
@@ -5622,6 +5623,55 @@ bool RunWideTableGpuReadback(TestRunState& s)
     }
     std::puts("PASS: wide-table GPU readback (1024 slots, beyond-window and last slot, "
               "descriptor rewrite visible)");
+
+    // Reuse the same completed queue and canary output to prove that an
+    // actual native store reaches the descriptor table via both PSO slots.
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    srvRange.BaseShaderRegister = 7;
+    rootDesc.Desc_1_0.NumParameters = 1;
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc, rootBlob.ReleaseAndGetAddressOf(), nullptr)) &&
+            SUCCEEDED(titleDevice->CreateRootSignature(0, rootBlob->GetBufferPointer(),
+                rootBlob->GetBufferSize(), IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))),
+            "create native store root")) return false;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.NumElements = 1;
+    uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    titleDevice->CreateUnorderedAccessView(outBuffer.Get(), nullptr, &uav, slotHandle(kRewriteSlot));
+    const auto createStore = [&](std::vector<uint8_t> bytes, bool standard = false) {
+        if (bytes.empty()) return E_FAIL;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root.Get();
+        desc.CS = {bytes.data(), bytes.size()};
+        pso.Reset();
+        return standard ? titleDevice->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso))
+                        : createComputeX(titleDevice, &desc, 0, nullptr, IID_PPV_ARGS(&pso));
+    };
+    using pc_compat::test_fixtures::NativeStoreShader;
+    auto corrupt = NativeStoreShader(1, 7);
+    if (corrupt.empty()) return false;
+    auto badDirectory = corrupt;
+    badDirectory[44 + 32] ^= 1;
+    auto wrongStage = corrupt;
+    wrongStage[44 + 2] = 1;
+    corrupt.back() ^= 1;
+    if (!check(createStore(badDirectory) == DXGI_ERROR_UNSUPPORTED && !pso &&
+            createStore(wrongStage) == DXGI_ERROR_UNSUPPORTED && !pso &&
+            createStore(corrupt) == DXGI_ERROR_UNSUPPORTED && !pso &&
+            createStore(NativeStoreShader(1, 7, true)) == DXGI_ERROR_UNSUPPORTED && !pso &&
+            createStore(NativeStoreShader(1, 8)) == DXGI_ERROR_UNSUPPORTED && !pso,
+            "reject corrupt stream, unknown instruction and mismatched root")) return false;
+    for (UINT i = 0; i < 3; ++i) {
+        const UINT value = i == 1 ? 0x9182b34cu : 0x17df051eu;
+        const HRESULT hr = createStore(NativeStoreShader(value, 7), i == 1);
+        if (FAILED(hr) || !pso) {
+            std::fprintf(stderr, "FAIL: native store PSO hr=0x%08lX\n", hr);
+            return false;
+        }
+        if (!runDispatch(kRewriteSlot, value, 6 + i, false)) return false;
+    }
+    std::puts("PASS: native store DXIL, PSO and table UAV readback (X, standard, repeat)");
     return true;
 }
 

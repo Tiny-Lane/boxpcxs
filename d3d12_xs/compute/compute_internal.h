@@ -39,6 +39,18 @@ struct ParsedDxbcChunks {
 
 ParsedDxbcChunks ParseDxbcContainer(std::span<const unsigned char> blob) noexcept;
 
+// Relative offsets only. Inspection never keeps a pointer into caller storage.
+struct NativePayload {
+    size_t offset = 0, packed = 0, unpacked = 0;
+};
+ComputeBytecodeFormat InspectNativeDirectory(std::span<const uint8_t> part,
+    NativePayload* single = nullptr) noexcept;
+
+HRESULT TranslateNativeCompute(std::span<const uint8_t> part,
+    std::span<const uint8_t> root, ComputeShaderInspection& inspection,
+    std::shared_ptr<const std::vector<uint8_t>>& host);
+bool MatchesFirstUav(std::span<const uint8_t> root, UINT slot, UINT reg) noexcept;
+
 bool ParseLlvm37Bitcode(
     std::span<const unsigned char> bitcode,
     std::string& outTriple,
@@ -46,6 +58,6 @@ bool ParseLlvm37Bitcode(
 
 bool ValidateComputeShaderMatchesSerializedRootSignature(
     std::span<const unsigned char> serializedRootSig,
-    const D3D12_SHADER_BYTECODE& desktopComputeBytecode) noexcept;
+    const D3D12_SHADER_BYTECODE& desktopComputeBytecode, bool* hasStaticSamplers = nullptr) noexcept;
 
 } // namespace pc_compat::compute_detail

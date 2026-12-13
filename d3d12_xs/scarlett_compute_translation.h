@@ -37,6 +37,7 @@ enum class ComputeTranslationDisposition {
     NativeDesktopPassthrough,
     UnsupportedScarlettIntrinsics = 4,
     UnsupportedConsoleMicrocode,
+    TranslatedNativeCompute,
 };
 
 // {6C7A3D17-29C4-4D2B-A9E4-5F8A9C1E0B73}
@@ -94,12 +95,16 @@ HRESULT SanitizeEmbeddedRootSignature(
     REFIID iid,
     void** outRootSignature);
 
+namespace translated_shader_cache { class TranslatedPipelineLibrary; }
+
 HRESULT CreateTranslatedComputePipelineState(
     ID3D12Device* device,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& original,
     std::span<const uint8_t> registeredRoot,
     REFIID iid,
     void** outPipelineState,
-    ComputeTranslationResult& result);
+    ComputeTranslationResult& result,
+    translated_shader_cache::TranslatedPipelineLibrary* library,
+    const translated_shader_cache::DxilBytecode& translated);
 
 } // namespace pc_compat

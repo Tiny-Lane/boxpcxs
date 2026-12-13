@@ -6,11 +6,9 @@
 
 车身附近的现象按**阵列状红点**记录，不能将其解释为车漆颜色。反射计算是候选之一。当前没有把某个高亮像素追到具体的材质、反射、灯光或合成写入，源码差异不足以证明原因。先把“哪个阶段第一次产生点阵”和“哪个实现确有缺陷”分开验证。
 
-- **先保住证据与产物**：隔离按哈希筛选的转译包、禁止 Runner 按共享目录清理其他轮次文件、测试通过后再部署。三者都可能妨碍同版本比较。
+- **先保住证据与产物**：隔离每次实机的原生缓存、禁止 Runner 按共享目录清理其他轮次文件、测试通过后再部署。三者都可能妨碍同版本比较。
 - **优先查会改变输入和执行顺序的链路**：资源跨 VA 复用、Draw 刷新结果、间接线程尾组、压缩纹理副本、光追几何身份及异步队列。只在触发条件成立时才把对应项纳入画面排查。
 - **再做减法**：遇到同名缓存、重复条件或不同实现，先核实所有权、版本与回退是否等价。只有不改变结果的重复工作才可直接收敛；其他项需要对照负载验证。没有本轮 FPS、画质或编译提速结论。
-
-**阅读索引**：56 个独立编号中，17 项为确定行为，14 项为条件缺口，10 项为明确冗余，15 项为待证候选。按处置优先级为 P1 17 项、P2 31 项、P3 8 项。每个编号只计一次，既有审计的沿用项及能力差异不计。优先看产物与证据保护 S01/H01/H02、资源和录制 M01/M08/F01–F03、派发及光追 C01/C03/C06–C09、异步提交 Q01–Q03；实景判据见 §7。
 
 ### 快照与证据
 
@@ -24,7 +22,7 @@
 
 **标记**：P1 优先防止错结果、证据丢失、卡住或发布错误；P2 有条件的正确性、可用性、验收或开销问题；P3 局部简化和说明修正。**确定**指源码可直接证明的行为，**条件**指需特定输入、时序或失败才出现的缺口，**候选**需确认契约、可达性或成本；**冗余**不等于已测得性能收益。优先级不表示发生概率。现有 [运行时问题](../audit/D3D12_RUNTIME_REWORK_20261208.md)（运行时）、[架构优化](../audit/D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)（架构）、[系统审计](../audit/SYSTEM_ARCHITECTURE_AUDIT_20261210.md)（系统）仍管理活跃问题；本报告只给跨仓差异、增量证据和验收边界，不另立进度台账。
 
-**路径约定**：不带前缀的是 BoxPCXS。`D/` = `d3d12_xs/`；`T/` = `D/translated/`；`Q/` = `D/core/queue_state/`；`V/` = `tools/shader_cache_transcoder/`；`R/` = boxpcxs-runner 根。`L/` = LArp 根；`G/` = `L/crates/larp-gpu/src/`；`H/` = `L/crates/larp-hle/src/modules/`；`P/` = `G/pipeline/`。行号均对应上表基线。
+**路径约定**：不带前缀的是 BoxPCXS。`D/` = `d3d12_xs/`；`T/` = `D/translated/`；`Q/` = `D/core/queue_state/`；`R/` = boxpcxs-runner 根。`L/` = LArp 根；`G/` = `L/crates/larp-gpu/src/`；`H/` = `L/crates/larp-hle/src/modules/`；`P/` = `G/pipeline/`。行号均对应上表基线。
 
 ### 覆盖矩阵
 
@@ -46,61 +44,16 @@
 | `xaudio2_9` | 系统转发、定时器租约 | 无同构 Windows DLL 租约 | §6 |
 | `amd_fidelityfx_xbox` | 启动参数、控制快照、实际模式 | `G/dlss.rs`、`G/ffx.rs`，不等于相同算法 | §6 |
 | `common/`、`debug_trace.h`、诊断 | RDNA2、配置、锁、环形记录及遥测消费者；未逐项审查全部头文件 | `larp-core`、`larp-formats`、日志归档 | §2、§5–6 |
-| `tools/`、构建与测试、`third_party/` | 离线转译、构建目标、测试入口、依赖部署；未审计第三方二进制内部 | shader、工作区 CI；各节列相邻验证 | §1、§6 |
+| `tools/`、构建与测试、`third_party/` | 构建目标、测试入口、依赖部署；未审计第三方二进制内部 | shader、工作区 CI；各节列相邻验证 | §1、§6 |
 | `boxpcxs-runner` | 直接启动、脚本、报告、预热与会话清理 | LArp CLI、脚本及归档，不共享会话协议 | §1、§6 |
 
-## 1. 转译、PCSH 发布与 PSO 编译
+## 1. 转译和 PSO 创建
 
-### S01 · P1 / 确定 · 诊断子集可替换完整包
+参考 LArp 的分层边界，按以下顺序复核，不共享两侧编译产物。
 
-`V/build_and_translate.ps1:48–66,128–151` 在手工 `-Manifest + -FilterHashes` 未给独立目标或显式指定同路径时沿用运行包路径，参见 `R/mapped/launch_mapped.ps1:385–396`。`V/src/main.rs:1095–1129,1434–1442,1640–1645` 在计数前按 `FilterHashes` 筛选；**所选子集全成功**就能走 Replace。`V/src/pack.rs:209–218` 的原子改名只保证写入完整，不保证覆盖全包。正常 `R/run.ps1:308–315` 不主动筛选；`FreshOnly` 是不完整产物的内部策略，不能保护完整子集。`G/shader_cache.rs:168–201` 按记录复用，没有同构整包事务。
-
-**收敛与验证**：有筛选就要求独立新输出，不改全量替换。沿用 [宽派发约束](../audit/WIDE_DISPATCH_PLAN_20261209.md) 第 21 行。两条筛一条，核旧包和报告 SHA 不变；全量可替换。`V/src/pack.rs:327–346` 的显式模式测试没有覆盖选择策略。
-
-### S02 · P2 / 确定 · 不完整产物可能返回成功
-
-`V/README.md:54–58` 约定 partial 非零；`V/src/main.rs:1439–1442,1626–1646` 下，允许 partial、成功非空、无整文件输入失败但漏请求、翻译或配对时，新目标可能写成且返回 0。与 S01 不同，已有目标仍有 FreshOnly 保护，LArp 无同构 CLI。以实际缺项决定非零状态，验证新旧输出、完整但允许 partial 及上层脚本错误传播。
-
-### S03 · P2 / 确定 · 同一着色器的冷编译避让记账不对称
-
-- **未登记**。`T/translated_graphics_bridge.h:497–498` 及 `T/translated_graphics_bridge.cpp:2147–2159,3029–3033,3154–3157,3194–3209,3330–3345,3391–3393`：仅当实际启用菜单投喂（如冷库或显式强制）且发生并发冷编，避让失配才会产生影响；普通已暖默认跳过。已知 GPR 在回放规格仍为空时取 shader keys，异步第一阶段才填规格，只补整键。`T/translated_pso_scheduler.cpp:1411–1440,1634–1638,2209` 与 `T/translated_pipeline_library.h:404–407` 遇空不避让。离线桥 `:3497,3543` 顺序不同。
-- **误归还**。同调度器 `:1443–1450,1514–1523,1539,1586,1594,1701–1726,1914–1918,1970–2001` 仅 cold 出队持有，但 FinishJob 也会为第一阶段命中、失败和合并跟随者扣计数。若 A、B、C 的固定状态不同而共用着色器，B 未进入 cold 也可能让 C 提前与 A 重叠。这不等于整键去重失效。`P/make.rs:317–325,2487–2490,2512–2564` 按 worker 登记与归还，也只做有限避让。
-
-**收敛与验证**：第一阶段完成转冷时直接转交已解析 keys，按已有 countedCold 对称释放。沿 `D/test_pso_pipeline.cpp:3121–3162` 补真实 GPR、阻塞 A、B 命中或失败、C 同着色器、D 异着色器，保留紧急任务、合并和唤醒语义。收益待量。
-
-### S04 · P2 / 确定 · 原生创建与持久化结果混用
-
-`T/translated_graphics_bridge.cpp:2368–2379` 未看 Store 返回就标记 storedLibrary；`T/translated_pso_scheduler.cpp:2670,2841–2855,3709–3726` 的 CS 宿主只接编译时间。`T/translated_pipeline_library.cpp:1489–1510,1533–1569,1932–1966` 即时写可失败，延迟队列另有处理。`T/translated_pso_internal.h:81–106` 的 warmed 与 `R/pipeline/precompile_shaders/warm_processes.py:199–210,275–287` 的聚合都不是重开保证。`P/blobs.rs:617–622,788–791,903–929,995–996` 分离驱动和写入；`P/manifest.rs:153–165` 中登记存在也不等于重载。
-
-仅在验收持久化时区分创建、入队、重复、不可存及写入失败，不把 S_FALSE 一概当失败，也不拒绝已可用 PSO。验即时失败、延迟写、独立进程逐键重开。[运行时第 57 行](../audit/D3D12_RUNTIME_REWORK_20261208.md#L57) 记录的增量库 **2,890/2,890 重开命中**是独立历史证据，不因本项失效，也不是本次新测试；仓内摘要不能替代原日志。
-
-### S05 · P2 / 条件 · 菜单投喂准备异常可能漏还计数
-
-`T/translated_graphics_bridge.cpp:3220–3232,3327–3338,3379–3403` 与 `T/translated_pso_scheduler.cpp:3888–3899,3985–4029` 先增加 queued/outstanding，后构造共享对象、回调或向量。若在提交前抛出，外层结束投喂而无发布或拒收回滚；`T/menu_pso_prewarm.cpp:238–263,280–307`、`T/menu_pso_prewarm.h:120–122` 仍有放行条件，不称永久卡住。桥 `:2147–2159` 和调度器 `:1046,1443–1450` 的 noexcept 容器分配还可能直接终止。`P/make.rs:3037–3058,4440–4453` 仅可比所有者负责清理。
-
-把登记放在可抛准备完成后、`SubmitPhased`（调度器 `:2687–2697`）前，或作用域回滚；不要等提交返回才登记。按所有权处理插入失败。验准备异常、同步完成、并发完成与拒收后的总数守恒。
-
-### S06 · P3 / 冗余 · 采样器和尾记录各有多套解码
-
-`T/translated_shader_cache.cpp:892–906,1591–1604` 重复解码 40 B 静态采样器，`:958–991,1020–1047` 与 `D/view_reconcile/half_views_types.h:225–265` 重合于 v2–v4 的 8 B span、标志及半视图尾部，并有中间向量复制。`G/shader_cache.rs:324,361–375`、`P/samplers.rs:144–175` 的固定顺序不可移植。提取单记录和尾部函数，保留快速预读、版本头和错误检查，核各版正常、截断、根序及键一致。
-
-### S07 · P2 / 候选 · 固定图形状态重复哈希
-
-`T/translated_graphics_bridge.cpp:1372–1385,1557,2278–2283,3093–3097` 和 `T/translated_pipeline_library.cpp:1790–1804` 对非 Mesh 且不需 stream 的同一固定状态重复计算。`P/host.rs:851,879,943,1025–1026` 与 `P/blobs.rs:439–445` 组合键只供对照。仅复用不可变部分，不能合并进程指针指纹与磁盘键。测背面掩码、流式、普通路径冷暖键逐字节一致，再看成本。
-
-### S08 · P2 / 候选 · 显式迁移源可重复准备
-
-`T/translated_graphics_bridge.cpp:1457–1459,1489–1496,3240–3314,3364–3372` 与 `T/graphics_warm_record.h:75–76`：跨包显式 GPR_SOURCE_DIR 依 stem 合并，但记录含 hostIdentity；写回新身份后继续指定旧源，二者可能均进 prepare。`P/manifest.rs:250–277` 按键更新。迁移核验后移除显式源，以有无旧源连续重开两次，分列准备量和原生创建量。不是默认路径或重复编译实证。
-
-### S09 · P2 / 候选 · 离线阶段计时不足以决定换语言
-
-`V/src/main.rs:777–822,1184–1209,1255–1319,1480` 的翻译耗时不含后续链接和验证。多 PS 共用 MS 时可能重复准备已单编的阶段；`V/crates/victory-shader/src/emit/link.rs:186–265` 仍须按裁剪语义重发，`G/shader_cache.rs:168–201` 无整包同构链接。先按单次批处理分别量化翻译、链接、验证和运行时原生编译；仅有收益才保留必要中间态。**C++ 原型只在量化证明离线转译主导后考虑**，须满足 PCSH、元数据、验证器及像素等价，不并养两套实现，不因本报告重译全包。
-
-**既有合同，不重复计项**：
-
-- 系统 §4.2：`V/src/main.rs:1033–1058`、`V/src/pack.rs:38–71`、`T/translated_shader_cache.cpp:1336–1347` 中 PackFingerprint 仅含头、大小及索引位置。同长替换可能同目录，但 `:1108–1126` 与 `T/translated_graphics_bridge.cpp:3012–3066,3093–3097` 默认复核根与字节码。对照 `L/crates/larp-shader/src/lib.rs:68–131`、`G/shader_cache.rs:44–87,168–201`、`P/manifest.rs:7–17`。只在生成报告补工具、输入、选项、验证器、包摘要，用同长度变体核验失效，不在热路径加整包哈希。
-- R137 动态根与 typed UAV：`V/crates/victory-shader/src/resource.rs:609–642` 和 `L/crates/larp-shader/src/resource.rs:608–641` 该处均只识别直接根或移位，`V/crates/victory-shader/src/resource_address.rs:107–118` 仍可能有融合动态项。`D/scarlett_translated_shader_cache.h:204–231`、`D/core/device/device_pso_creation.cpp:485–488`、`T/translated_shader_cache.cpp:1445,1761` 区分 Graphics 选择启用和 CS 拒绝。`P/host.rs:435–436,506`、`G/draw.rs:5644–5671` 的换算与容量筛选也不覆盖全部算式。先比 CS/GFX 直接、移位、融合、短表；保留 `V/crates/victory-shader/src/emit/bitcode/opt.rs:1925–1989`、`V/src/main.rs:438–446`、`T/translated_shader_cache.cpp:545–566` 的保守回扫。
-- 根签名：`D/scarlett_translated_shader_cache.h:1464–1470,1546–1581,1621–1634` 已对常量前置、表偏移与直接索引分流；`D/core/d3d12_xs_exports.cpp:1320–1325,1639–1644`、`T/translated_shader_cache.cpp:1554–1629`、`T/translated_pipeline_library.cpp:1748–1751` 均参与归一化。`D/core/device/device_fast_state.cpp:94–105`、`T/translated_root_signature_cache.cpp:561–583` 有设备级释放。`P/host.rs:716,822–851,1371–1399,1435–1450,1534–1557` 的设备特定策略和静态元数据需要不可变性证明，不能照搬。
+- 输入阶段对照 LArp 的 larp-shader/src/native.rs 和 G/shader_cache.rs。BoxPCXS 的 compute/compute_shader_inspector.cpp 识别 XDAT，compute/native_compute.cpp 校验 XBCH 压缩流及 FSSM 记录，逐条处理支持的计算指令。遇到未知指令不能静默跳过。指令覆盖和真实绑定仍是启动阻塞，见[运行时问题](../audit/D3D12_RUNTIME_REWORK_20261208.md)。
+- 创建阶段对照 G/pipeline.rs 和 P/host.rs。LArp 根据转译产物及布局生成主机根。BoxPCXS 当前仅支持能证明注册根直接满足生成代码的输入。主机 PSO 键须覆盖签名、每阶段代码和固定状态，不能只看客机哈希。静态采样器沿用进程隔离规则。
+- 热库验收分别记录原生创建、写库和进程复开结果。缓存未命中时要用同一份有效代码创建，写库失败不得使已创建的 PSO 失效。只在同场景、相同提交工作量与实际输出一致时比较帧率。
 
 ## 2. XMem、XG、纹理身份和预算
 
@@ -361,7 +314,7 @@
 
 ## 7. 画面与性能的验收顺序
 
-1. **锁定同一事件。** 同车、同镜头、同一套模块、驱动、PCSH 和 PSO 库，取阵列明显及减弱两态。每个样本先核严格接受的 Present、场景令牌、队列与 fence，并记录视图格式。不能将室内旧证据、窗口截图或不相干的成功配对拼成新证据。
+1. **锁定同一事件。** 同车、同镜头、同一套模块、驱动、已签名着色器和 PSO 库，取阵列明显及减弱两态。每个样本先核严格接受的 Present、场景令牌、队列与 fence，并记录视图格式。不能将室内旧证据、窗口截图或不相干的成功配对拼成新证据。
 2. **找第一处偏差。** 对齐现有 P0 与 P2、GBuffer RT0/1 和深度、合成前后原生目标、实际 PS 及输入。若只在末端出现，先排颜色空间、采样与目标选择；若合成前已出现，向前追首个异常写入、读入的材质和对应光照/历史资源。先排除 F04 的视图标注歧义；“绑定过”不等于异常像素实际消费。
 3. **只有证据指向反射时才沿该路径查。** 区分屏幕空间、光线查询和其他高光贡献，检查 C06–C09 的几何索引、有效代次与非零地址解析，并核 [运行时 §1.2](../audit/D3D12_RUNTIME_REWORK_20261208.md#L20) 的三角形位置/法线、动态 TLAS 尾槽、3D UAV 与只读 swizzle、打包 HDR 清除及写入。缺对应 pass 或命中样本时不下结论，不把红点与脸颈串纹合为一个故障。
 4. **验证隔离。** 先用合成最小输入复现，再在同一场景逐项改变一个变量；不要把诊断运行当帧率基线。`debug_trace.h:10–34` 有开关及采样，启用状态须一致。先做重复 A/A 确认波动，再比较 A/B 的正确性、帧时分位、冷编量及缓存重开；改善应超过噪声，不牺牲错误传播和资源寿命。优先使用已存在的采集，临时记录用后移除。

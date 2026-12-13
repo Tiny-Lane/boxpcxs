@@ -1,4 +1,5 @@
 #include "device_internal.h"
+#include "../../compute/compute_internal.h"
 #include "../queue_state/queue_async_sync.h"
 #include "../../../common/pc_compat_config.h"
 #include "../../../common/pc_compat_hash.h"
@@ -375,7 +376,7 @@ HRESULT WrapNativeComputePipelineForTitle(
     return hr;
 }
 
-// Native-only Xbox PSO creation shared by slots 0x1F0 and 0x218.
+// Shared host PSO creation for extended, deserialized and native compute inputs.
 HRESULT TryCreateNativeComputeX(
     ScarlettDevice* self,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
@@ -385,7 +386,8 @@ HRESULT TryCreateNativeComputeX(
     REFIID iid,
     void** out,
     pc_compat::ComputeTranslationResult& outTr,
-    size_t* outRootBlobSize = nullptr)
+    size_t* outRootBlobSize = nullptr,
+    const ComputeShaderInspection* inspected = nullptr)
 {
     outTr = {};
     if (outRootBlobSize) {
@@ -394,18 +396,41 @@ HRESULT TryCreateNativeComputeX(
     // Classify once, before taking the root-cache lock or entering native
     // compile accounting. An unsupported guest program has no host PSO.
     try {
-        outTr.inspection = pc_compat::InspectComputeShader(desc.CS);
+        outTr.inspection = inspected ? *inspected : pc_compat::InspectComputeShader(desc.CS);
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
     }
-    if (outTr.inspection.disposition != pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough)
+    const bool native = outTr.inspection.format == ComputeBytecodeFormat::ScarlettNativeProgram;
+    if (!native && outTr.inspection.disposition != ComputeTranslationDisposition::NativeDesktopPassthrough)
         return DXGI_ERROR_UNSUPPORTED;
 
     const auto record = desc.pRootSignature
         ? device_detail::LookupRootSignatureFastRecord(self, desc.pRootSignature) : nullptr;
     const auto root = record ? std::span<const uint8_t>(record->bytes) : std::span<const uint8_t>{};
     if (outRootBlobSize) *outRootBlobSize = root.size();
-    pc_compat::ParseComputeShaderPsv0Counts(desc.CS, outTr.inspection.psv0);
+    // Own the host bytecode across all driver attempts. The proxy below
+    // must still return the guest descriptor to the application.
+    auto hostDesc = desc;
+    translated_shader_cache::DxilBytecode translated;
+    std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary> library;
+    if (native) {
+        try {
+            const auto chunks = compute_detail::ParseDxbcContainer({
+                static_cast<const uint8_t*>(desc.CS.pShaderBytecode), desc.CS.BytecodeLength});
+            std::shared_ptr<const std::vector<uint8_t>> code;
+            const auto status = compute_detail::TranslateNativeCompute(
+                chunks.dxilChunk, root, outTr.inspection, code);
+            if (FAILED(status)) return status;
+            translated = {code, *code};
+            hostDesc.CS = {translated.data(), translated.size()};
+            const auto fast = device_detail::GetOrCreateDeviceFastStateShared(self);
+            if (fast && fast->psoState) library = fast->psoState->EnsureLibrary(self->desktop.Get());
+            hostDesc.Flags = device_detail::TranslateScarlettPipelineStateFlags(desc.Flags);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+    }
+    pc_compat::ParseComputeShaderPsv0Counts(hostDesc.CS, outTr.inspection.psv0);
 
     ComPtr<ID3D12PipelineState> nativePso;
     HRESULT hr = device_detail::CreateWithOomRetry(
@@ -414,8 +439,8 @@ HRESULT TryCreateNativeComputeX(
             queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
             nativePso.Reset();
             return pc_compat::CreateTranslatedComputePipelineState(
-                self->desktop.Get(), desc, root,
-                IID_PPV_ARGS(nativePso.GetAddressOf()), outTr);
+                self->desktop.Get(), hostDesc, root,
+                IID_PPV_ARGS(nativePso.GetAddressOf()), outTr, library.get(), translated);
         });
     if (FAILED(hr)) return hr;
     if (!nativePso) return E_FAIL;
@@ -1308,6 +1333,13 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
         } catch (const std::bad_alloc&) {
             if (out) *out = nullptr;
             return E_OUTOFMEMORY;
+        }
+        if (inspection.format == ComputeBytecodeFormat::ScarlettNativeProgram) {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            ComputeTranslationResult result{};
+            return TryCreateNativeComputeX(self, *effectiveDesc, 0x50u, "CreateComputePipelineState",
+                _ReturnAddress(), iid, out, result, nullptr, &inspection);
         }
         if (inspection.disposition != pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough) {
             if (out) *out = nullptr;

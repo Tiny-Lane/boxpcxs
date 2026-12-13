@@ -30,6 +30,7 @@ struct RootSigFastRecord {
 struct NativeDevicePsoState {
     ~NativeDevicePsoState();
 
+    std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary> EnsureLibrary(ID3D12Device*) noexcept;
     std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> EnsureTranslatedCompiler(
         ID3D12Device* desktop,
         std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary>* outLib = nullptr) noexcept;
@@ -39,7 +40,7 @@ private:
     std::mutex translatedCompilerMutex;
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> translatedLib;
     std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> asyncPsoCompiler;
-    bool translatedCompilerInitAttempted = false;
+    bool libraryInitAttempted = false;
 };
 
 struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {

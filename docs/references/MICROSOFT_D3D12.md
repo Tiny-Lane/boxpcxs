@@ -24,4 +24,4 @@
 - 内部资源依赖可以按 byte range 和 subresource 精细记录，发出原生屏障时按主机 API 支持的范围保守合并。
 - 先建立 Guest Identity 与 Host Resource 的映射、读写关系、版本和退休 fence，再减少 Copy、Barrier 与 Wait；优化不得破坏有效数据的可见性。
 - 描述符 raw mirror 的 CPU shadow 是客体数据结构；主机 shader-visible heap 是驱动管理对象。不能把二者当作同一种内存来读写。
-- PCSH 转译包与 native Pipeline Library 属于不同缓存层，生命周期与失效条件分别管理。
+- 进程内已验证 DXIL 与原生 Pipeline Library 分别按完整生成源码、主机根签名和编译后字节码标识。

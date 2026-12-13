@@ -100,6 +100,7 @@ $dllDirectSources = @(
     '..\scarlett_compute_translation.cpp',
     '..\compute\dxbc_bitcode_parser.cpp',
     '..\compute\compute_shader_inspector.cpp',
+    '..\compute\native_compute.cpp',
     '..\compute\compute_root_signature.cpp',
     '..\compute\rdna2_detile_cs.cpp',
     '..\scarlett_present.cpp',
@@ -169,7 +170,8 @@ $dllDirectSources = @(
 )
 
 $dllLinkLibs = @(
-    'imgui.lib'
+    'imgui.lib',
+    '..\..\third_party\libdeflate\lib\libdeflate.lib'
 )
 
 $extraCflagsBySrc = @{
@@ -234,7 +236,7 @@ $testSpecs = @(
     @{ Exe = 'd3d12_xs_writable_alias_gpu_test.exe'; Src = '..\test_writable_alias_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
     @{ Exe = 'd3d12_xs_pass_probe_rtv_mip_gpu_test.exe'; Src = '..\tests\present\test_pass_probe_rtv_mip_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; Deps = @('obj\scarlett_present_capture.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_present_hdr_overlay_test.exe'; Src = '..\test_present_hdr_overlay.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
-    @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; RuntimeDll = $true; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; RuntimeDll = $true; Deps = @('..\..\third_party\libdeflate\lib\libdeflate.lib'); SysLibs = @() }
 )
 
 if ($PSBoundParameters.ContainsKey('TestArgs') -and ($ListTests -or $ShowManifest -or $SkipTests -or $BuildTestsOnly)) {
@@ -421,19 +423,17 @@ foreach ($src in $dllDirectSources) {
     }
 }
 
-# Only the isolated opt-in DLL links these translation units and exports their
-# fixture entry. Normal DLL objects, ABI, and runtime dispatch remain unchanged.
+# The validated DXC backend is shared. Only the pilot exposes its fixture.
+$compilerFlags = if ($DepthBlitIrProof) { $depthBlitIrFlags } elseif ($OwnedCppComputePilot) { $ownedComputeFlags } else { '/I..\..' }
+$dllDirectObjs.Add((Add-CompileEdge -SrcRelPath '..\translated\compute_shader_compiler.cpp' -ExtraCflags $compilerFlags))
 if ($OwnedCppComputePilot) {
-    foreach ($pilotSrc in @('..\translated\compute_shader_compiler.cpp',
-            '..\translated\compute_pso.cpp', '..\translated\pso_cache_record.cpp')) {
+    foreach ($pilotSrc in @('..\translated\compute_pso.cpp', '..\translated\pso_cache_record.cpp')) {
         $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $pilotSrc -ExtraCflags $ownedComputeFlags))
     }
 }
 
 if ($DepthBlitIrProof) {
-    foreach ($depthSource in @('..\translated\depth_blit_shader_ir.cpp', '..\translated\compute_shader_compiler.cpp')) {
-        $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $depthSource -ExtraCflags $depthBlitIrFlags))
-    }
+    $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath '..\translated\depth_blit_shader_ir.cpp' -ExtraCflags $depthBlitIrFlags))
 }
 
 # Test variants of the instrumented runtime translation units. The production

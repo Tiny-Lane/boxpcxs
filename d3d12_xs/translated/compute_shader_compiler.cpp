@@ -778,8 +778,7 @@ try {
 }
 #endif
 
-#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
-HRESULT CompileDepthSeedFloat32(std::string_view hlsl, std::vector<std::uint8_t>& out) noexcept
+static HRESULT CompileCompute(std::string_view hlsl, const wchar_t* entry, std::vector<std::uint8_t>& out) noexcept
 try {
     // Keep a prior allocation alive until after compiling even if hlsl aliases it.
     [[maybe_unused]] const auto previous = std::move(out);
@@ -795,7 +794,7 @@ try {
     if (hr != S_OK || !compiler) return FailureOrFail(hr);
 
     const DxcBuffer source{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
-    LPCWSTR flags[]{L"-E", L"SeedFloat32", L"-T", L"cs_6_0", L"-HV", L"2021", L"-Ges", L"-O3"};
+    LPCWSTR flags[]{L"-E", entry, L"-T", L"cs_6_0", L"-HV", L"2021", L"-Ges", L"-O3"};
     ComPtr<IDxcResult> result;
     hr = compiler->Compile(&source, flags, static_cast<UINT32>(std::size(flags)), nullptr,
         IID_PPV_ARGS(result.GetAddressOf()));
@@ -812,14 +811,29 @@ try {
     std::vector<std::uint8_t> candidate(original.begin(), original.end());
     hr = ValidateUnchangedContainer(*sdk.validator.Get(), *compiled.Get(), candidate, checked);
     if (hr != S_OK) return hr;
-    hr = CheckDepthSeedBindings(*sdk.utils.Get(), Bytes(checked.Get()));
-    if (hr != S_OK) return hr;
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
+    if (std::wstring_view(entry) == L"SeedFloat32") {
+        hr = CheckDepthSeedBindings(*sdk.utils.Get(), Bytes(checked.Get()));
+        if (hr != S_OK) return hr;
+    }
+#endif
     out.swap(candidate);
     return S_OK;
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
 } catch (...) {
     return E_FAIL;
+}
+
+HRESULT CompileComputeSource(std::string_view source, std::vector<uint8_t>& dxil) noexcept
+{
+    return CompileCompute(source, L"main", dxil);
+}
+
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
+HRESULT CompileDepthSeedFloat32(std::string_view hlsl, std::vector<std::uint8_t>& out) noexcept
+{
+    return CompileCompute(hlsl, L"SeedFloat32", out);
 }
 #endif
 

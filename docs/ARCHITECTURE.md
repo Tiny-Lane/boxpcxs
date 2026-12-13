@@ -13,7 +13,7 @@ BoxPCXS provides the Windows x64 host and native compatibility modules for Xbox 
 | `audio_backend/`, `acphal/`, `chad/`, `xapu/`, `xaudio2_9/` | Shared mixer and decoders, Scarlett audio interfaces, and XAudio2 forwarding. |
 | `amd_fidelityfx_xbox/` | Xbox FidelityFX API translation backed by the desktop FidelityFX runtime. |
 | BoxPCXS Runner | Manifest-driven launch, mapped package staging, offline PSO jobs, and telemetry and capture collection. |
-| ViceBox | Target-specific hooks and launcher settings, shader input and pack configuration, scenarios, and save setup. |
+| ViceBox | Target-specific hooks and launcher settings, scenarios, and save setup. |
 
 The top-level build script builds the host and foundation libraries before the dependent DLLs and stages their outputs in `bin/`. The runner and title adapter are independently built companion projects. The runtime loads the title hook DLL through the versioned `BoxPcXsGetTitleHooksV1` API. [Build order](../build_all.ps1) · [Title hook ABI](../common/title_hooks_abi.h) · [Runner architecture](https://github.com/Tiny-Lane/boxpcxs-runner/blob/main/docs/ARCHITECTURE.md) · [ViceBox](https://github.com/Tiny-Lane/vicebox)
 
@@ -101,9 +101,9 @@ Present translates the title's planes and reports actual frame timing. Optional 
 
 ## Shader and PSO workflow
 
-The runtime inspects each DXBC container before creating a pipeline. It checks native XDAT/XBCH envelopes before trying desktop LLVM bitcode. Identifying a native program does not generate host code. Unsupported shaders return an error before root lookup or native compilation. For desktop compute shaders, the PSO call holds the registered serialized root bytes or uses the validated embedded RTS0 signature. The driver receives only supported code and validated bindings.
+The runtime inspects each DXBC container before creating a pipeline. It checks native XDAT/XBCH envelopes before trying desktop LLVM bitcode. For a native compute input the [instruction decoder](../d3d12_xs/compute/native_compute.cpp) checks the compressed FSSM record, group shape, complete instruction sequence and resource layout. It emits HLSL from the supported operations and validates the signed DXIL. Unhandled stages, instructions and mismatched resource bindings return an error before a driver PSO is created. For desktop compute shaders, the PSO call holds the registered serialized root bytes or uses the validated embedded RTS0 signature. The driver receives only supported code and validated bindings.
 
-Native-compatible shaders use the existing D3D12 Pipeline Library. Its disk cache is scoped to the runtime build, hardware and driver. The opt-in C++ compute path has separate, limited coverage for authored inputs. Its single cache record holds the verified host shader, root signature and native library snapshot. It does not read old packs or stand in for a missing guest shader implementation.
+Translated compute requests with default node and flags use the device's D3D12 Pipeline Library. The name covers the registered root bytes and signed host code. The process cache additionally checks the descriptor fingerprint. The synchronous entry initializes the library without starting a worker pool. Its disk cache is scoped to the runtime build, hardware and driver. The opt-in C++ compute path has separate, limited coverage for authored inputs. Its single cache record holds the verified host shader, root signature and native library snapshot. It does not read old packs or stand in for a missing guest shader implementation.
 
 [Pipeline creation](D3D12_INTEGRATION.md#pipeline-creation) · [PSO scheduler](../d3d12_xs/translated/translated_pso_scheduler.cpp) · [Pipeline Library](../d3d12_xs/translated/translated_pipeline_library.cpp)
 

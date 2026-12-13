@@ -7,7 +7,7 @@
 
 ## 0. 对照 LARP 的全模块架构取舍
 
-参考源码为本地 `project/参考/larp` 的 `b5120d81`，BoxPCXS 为 `68b536b`（2026-12-11）；本轮静态审计，未新增构建、性能或 GPU 测试。LARP `docs/architecture.md` 按 core、PE、loader、HLE、GPU、shader、formats、pipeline、game、tracy 和 CLI 划分 crate；BoxPCXS 按原生 Xbox DLL ABI、通用宿主、独立 Runner 与标题适配分层。保留现有 C++20 + Rust 离线转译 + Desktop D3D12 路线，以职责唯一、依赖方向与实际热点决定调整，不复制参考代码、语言或目录形状。
+参考源码为本地 `project/参考/larp` 的 `b5120d81`，BoxPCXS 为 `68b536b`（2026-12-11）；本轮静态审计，未新增构建、性能或 GPU 测试。LARP `docs/architecture.md` 按 core、PE、loader、HLE、GPU、shader、formats、pipeline、game、tracy 和 CLI 划分 crate；BoxPCXS 按原生 Xbox DLL ABI、通用宿主、独立 Runner 与标题适配分层。保留现有 C++20 进程内转译 + Desktop D3D12 路线，以职责唯一、依赖方向与实际热点决定调整，不复制参考代码、语言或目录形状。
 
 | BoxPCXS 模块 / 文件入口 | LARP 对应模块（相对 `crates/`） | 调整方向与约束 |
 | --- | --- | --- |

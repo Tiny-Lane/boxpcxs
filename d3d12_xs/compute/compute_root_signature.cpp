@@ -40,6 +40,8 @@ struct ProvidedRootBinding {
     UINT numDescriptors = 1u; // 0xFFFFFFFFu = unbounded
     UINT space = 0u;
     bool isDescriptorTable = false;
+    UINT slot = UINT_MAX;
+    bool firstInTable = false;
 };
 
 struct RequiredShaderRange {
@@ -187,12 +189,14 @@ bool ParseComputeRootSigProvided(
                 if (numDesc == 0u) {
                     continue;
                 }
+                UINT offset = 0;
+                if (!compute_detail::ReadPod(rts, ro + rangeStride - 4, offset)) return false;
                 if (!outProvided.push_back(ProvidedRootBinding{
                         static_cast<D3D12_DESCRIPTOR_RANGE_TYPE>(rangeType),
                         baseReg,
                         numDesc,
                         regSpace,
-                        true})) {
+                        true, i, offset == 0 || (!r && offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)})) {
                     return false;
                 }
             }
@@ -425,9 +429,22 @@ bool ParseRdefRequiredRanges(
 
 namespace compute_detail {
 
+bool MatchesFirstUav(std::span<const uint8_t> root, UINT slot, UINT reg) noexcept
+{
+    SmallBuf<ProvidedRootBinding, 128> provided;
+    UINT flags = 0;
+    if (!ParseComputeRootSigProvided(root, provided, flags)) return false;
+    for (size_t i = 0; i < provided.size(); ++i) {
+        const auto& b = provided.data()[i];
+        if (b.slot == slot && b.firstInTable && b.space == 0 &&
+            b.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && b.baseReg == reg) return true;
+    }
+    return false;
+}
+
 bool ValidateComputeShaderMatchesSerializedRootSignature(
     std::span<const unsigned char> serializedRootSig,
-    const D3D12_SHADER_BYTECODE& desktopComputeBytecode) noexcept
+    const D3D12_SHADER_BYTECODE& desktopComputeBytecode, bool* hasStaticSamplers) noexcept
 {
     if (serializedRootSig.size() < 24u ||
         !desktopComputeBytecode.pShaderBytecode ||
@@ -439,6 +456,12 @@ bool ValidateComputeShaderMatchesSerializedRootSignature(
     UINT rsFlags = 0u;
     if (!ParseComputeRootSigProvided(serializedRootSig, provided, rsFlags)) {
         return false;
+    }
+
+    if (hasStaticSamplers) {
+        Rts0Header header{};
+        if (!ReadRts0Header(UnwrapRts0Payload(serializedRootSig), header)) return false;
+        *hasStaticSamplers = header.numStaticSamplers != 0;
     }
 
     const std::span<const unsigned char> bc(

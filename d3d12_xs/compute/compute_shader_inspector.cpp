@@ -5,12 +5,12 @@
 #include <vector>
 
 namespace pc_compat {
-namespace {
+namespace compute_detail {
 
 // A console DXIL part may carry an XDAT directory in place of desktop
 // bitcode. Recognize the native entry before the LLVM parser. This checks
 // the envelope only; it does not certify any native instruction or binding.
-ComputeBytecodeFormat InspectNativeDirectory(std::span<const uint8_t> part) noexcept
+ComputeBytecodeFormat InspectNativeDirectory(std::span<const uint8_t> part, NativePayload* single) noexcept
 {
     constexpr size_t directory = 24, first = directory + 12, entryBytes = 12;
     constexpr auto invalid = ComputeBytecodeFormat::InvalidNativeDirectory;
@@ -37,11 +37,19 @@ ComputeBytecodeFormat InspectNativeDirectory(std::span<const uint8_t> part) noex
             !compute_detail::ReadPod(blob, 8, packed) || !packed || packed > size - 24 ||
             !compute_detail::ReadPod(blob, 16, unpacked) || !unpacked || unpacked > (16u << 20))
             return invalid;
+        // Compute has a single executable. Never silently pick one variant.
+        if (single) {
+            if (native || packed != size - 24) return invalid;
+            *single = {offset + 24ull, static_cast<size_t>(packed), static_cast<size_t>(unpacked)};
+        }
         native = true;
     }
     return native ? ComputeBytecodeFormat::ScarlettNativeProgram : ComputeBytecodeFormat::UnknownContainer;
 }
 
+} // namespace compute_detail
+
+namespace {
 ComputeShaderInspection Inspect(const D3D12_SHADER_BYTECODE& bytecode, bool classifyDxil)
 {
     ComputeShaderInspection info{};
@@ -68,7 +76,7 @@ ComputeShaderInspection Inspect(const D3D12_SHADER_BYTECODE& bytecode, bool clas
     if (!chunks.dxilChunk.empty()) {
         info.guestThreadGroupDimensions =
             compute_detail::ParseGuestComputePsv0ThreadGroupDimensions(chunks.psv0Chunk);
-        info.format = InspectNativeDirectory(chunks.dxilChunk);
+        info.format = compute_detail::InspectNativeDirectory(chunks.dxilChunk);
         if (info.format != ComputeBytecodeFormat::UnknownContainer) return info;
         if (!classifyDxil) {
             info.format = ComputeBytecodeFormat::UnknownContainer;

@@ -10,13 +10,13 @@
 
 #include <cstdint>
 #include <span>
-#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR) || defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR) || \
-    defined(PC_COMPAT_ENABLE_OWNED_GRAPHICS_MASK_PROOF)
 #include <string_view>
-#endif
 #include <vector>
 
 namespace pc_compat::translated_shader_cache::owned_cpp_compute {
+
+// Input must be generated from the checked instruction IR, never guest text.
+HRESULT CompileComputeSource(std::string_view source, std::vector<uint8_t>& dxil) noexcept;
 
 // The opt-in internal trial owns one exact shader and its fixed t0/u0 root.
 // Counts are attempts in this call; on failure both byte vectors stay empty.
