@@ -151,9 +151,9 @@
 
 ### C01 · P1 / 条件 · 间接线程派发未保留原始 X
 
-`B:610,857–870,1789–1794` 仅直接 thread dispatch 给 0x106 写原始 X，间接设 0。`T/translated_indirect_shader.h:194–211,233–245` 只取整得到组数，宽记录仅有基址和 XYZ；`I:1263–1276,1634–1662` 只更新偏移。`V/crates/victory-shader/src/emit/shader.rs:109–114`、`V/crates/victory-shader/src/emit/lower.rs:2666–2684` 将 0 视为整个尾组有效。仅在着色器消费 0x106、线程制、间接 X 非整组时，可能多执行尾组线程，与直接语义不符，未证明实际越界写。`G/draw.rs:4526–4536,7255–7292` 对未接管 builder 丢弃或使用原记录，非替代方案。
+`core/d3d12_xs_cmdlist_binding.cpp` 只在直接线程派发时写入原始 X。间接路径的 `translated_indirect_shader.h` 将 X 向上取整成组数，未传递尾组的有效线程数。原生转译扩展到这类程序时，不能从组数恢复原始 X。
 
-逐记录传原 X 或明确拒绝这类不支持的派发。验 63/64/65、两条不同 X、count 与宽段尾哨兵，不重译全包。保留 `D/tests/rendering/depth_twins_and_pso_indirect.cpp:818–826` 定义的短 count 无操作。
+逐记录传原 X 或明确拒绝这类不支持的派发。验 63/64/65、两条不同 X、count 与宽段尾哨兵。保留 `D/tests/rendering/depth_twins_and_pso_indirect.cpp:818–826` 定义的短 count 无操作。
 
 ### C02 · P2 / 冗余 · 宽直接派发重复写整块根常量
 
@@ -246,14 +246,6 @@
 - `E:1639–1669` 的 held 是本队 retained 墙钟；writeback 只计 EnsureLanded 的 10 ms 尽力推进，不含 CollectCompleted。`D/scarlett_present.cpp:263–275,431–451`、`D/scarlett_present.h:177–185` 的槽等待、DXGI 调用、严格 S_OK 接受与 `E:1909–1920` 的 SUCCEEDED 场景计数不能互换。对照 `G/host.rs:18587–18639`、`G/framewaits.rs:124–146`，各自保留单位和分母。
 
 ## 6. 平台、输入、音频、构建与 Runner
-
-### H01 · P1 / 确定 · Runner 退出清理没有按本轮证据归属限界
-
-`R/run.ps1:138–169` 的 play 设 Playable，未转交 KeepTrace。`R/mapped/launch_mapped.ps1:177–179,242–257,295–297,350–370` 未覆盖时 play 默认 NoDebugger、NoTrace；不同轮写入同一 play_sessions，文件只按秒区分。普通 launch 有固定报告目录。`:684–712,826–829,952–989` 的锁保护工作目录和盘符，并有同名活动进程检查，但不证明日志归属。退出先还原环境、释放锁，再判保留标志；仅 preset 启用的诊断可能被漏判，父进程本来设 1 则不受此漏判影响。随后按报告和遥测父目录、其 capture 子目录或指定 GBuffer 目录清理全部 `*.sync.bin`。仅顺序启动两轮就可能跨轮清理，不要求同标题同时运行。
-
-`D/scarlett_sync_diagnostics.h:114–124` 与 `D/scarlett_present_capture.h:268–276` 只有启用才产生对应环和档案；关闭时没有本轮目标可清。另 `R/mapped/launch_mapped.ps1:993–1027` 的保留三份逻辑虽有目录保护、基线和重解析点排除，仍靠名字、常见文件和修改时间递归清理，不受上一段 KeepTrace 控制。`L/apps/larp/src/ziplogs.rs:350–355,573,644,669–670` 仅可比命名与归档，不是同构清理。
-
-**最小修法**：去掉关闭诊断时的通配删除，显式诊断默认保留。临时文件只清本轮独享目录中已登记的精确路径；旧轮回收仅限能证明由 Runner 创建且已退出的目录，借用目录不递归清理。验共用父目录两轮、同秒文件、无关记录、preset-only、KeepTrace、未退出、基线及同名普通目录。未认定历史资料确由这里删除。
 
 ### H02 · P1 / 确定 · 显式部署在剩余测试和依赖校验之前
 

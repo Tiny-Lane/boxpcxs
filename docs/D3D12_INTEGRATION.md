@@ -76,7 +76,7 @@ pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -Tests d3d12_xs_writable_a
 
 Run the SDK ABI checks separately before integration when shared interfaces
 change. For native-compatible workloads, reuse verified PSO artifacts only with
-the matching runtime and driver. Old shader-pack inputs are no longer loaded.
+the matching runtime and driver.
 
 The launcher supplies `PC_COMPAT_D3D12_PSO_CACHE_DIR` when it wants a persistent
 pipeline library. Ordinary runtime initialization otherwise uses an in-memory
