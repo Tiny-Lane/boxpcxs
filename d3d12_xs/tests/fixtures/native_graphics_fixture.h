@@ -3,14 +3,22 @@
 #include "buffer_readback_fixture.h"
 #include "../../scarlett_pipeline_binding.h"
 #include <algorithm>
+#include <array>
 
 namespace pc_compat::test_fixtures {
+
+enum class NativeLinkCase {
+    Single, Multiple, MissingExport, DuplicateExport, UnknownParameter, WrongRows,
+    DuplicateRow, DuplicateAttribute, MaskedChannel, MismatchedPair, ReplacedBarycentric
+};
 
 // Authored register program. Derive an oversized triangle from SV_VertexID
 // and replace the PS export slot with a color selected by the caller.
 inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool corrupt = false,
-                                                 uint8_t row = 0)
+                                                 uint8_t row = 0, NativeLinkCase link = NativeLinkCase::Single)
 {
+    using Case = NativeLinkCase;
+    const bool multiple = link != Case::Single;
     constexpr uint32_t record = 112, code = 4096;
     constexpr auto mov = [](unsigned dest, unsigned src) { return 0x7e000200u | (dest<<17) | src; };
     constexpr auto fma = [](unsigned v, unsigned scale, unsigned offset) {
@@ -33,6 +41,22 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         ps = {0xbefc0308,0xc8100000,0xc8140100,0xc8110001,0xc8150101,
               0x060808ff,0xbe800000,0xd5078004,0x208f4,0x7e0a4105,
               mov(6,128),mov(7,242),0xffffffff,0xffffffff,0xbf810000};
+        if (multiple) {
+            // Two sparse rows carry X and Y in their respective first
+            // channels. Neither declaration order nor slot number links them.
+            vs.resize(vs.size()-3);
+            vs.insert(vs.end(), {0xf800021f,0x0b0a0a01}); // PARAM1.x = X
+            if (link != Case::MissingExport) {
+                const UINT slot = link == Case::DuplicateExport ? 1 : link == Case::UnknownParameter ? 3 : 4;
+                vs.insert(vs.end(), {0xf800020fu | (slot<<4),0x0b0a0a00}); // PARAM4.x = Y
+            }
+            vs.push_back(0xbf810000);
+            ps[1] = 0xc8100000 | (2u<<10); // P1 v4, v0, attr2.x
+            ps[2] = 0xc8140000 | (5u<<10); // P1 v5, v0, attr5.x
+            ps[3] = 0xc8110001 | ((link == Case::MismatchedPair ? 5u : 2u)<<10);
+            ps[4] = 0xc8150001 | (5u<<10);
+            if (link == Case::ReplacedBarycentric) ps.insert(ps.begin()+3, mov(1,128));
+        }
     }
     const auto& words = vertex ? vs : ps;
     std::vector<uint32_t> raw((16+code)/4 + words.size());
@@ -48,12 +72,26 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     if (vertex && row) {
         io[0x188/4]=1;
         io[0xc8/4]=6u | (row<<8);
+        if (multiple) {
+            io[0x188/4] = 2;
+            const uint8_t entries[]{6,row,1,row,0,0, 6,0,4,0,0,0};
+            std::memcpy(io+0xc8/4, entries, sizeof(entries));
+        }
     }
     if (!vertex) {
         if (row) {
             io[0x124/4]=1;
             io[0x24/4]=0x30006u | (row<<8);
             io[0x134/4]=2;
+            if (multiple) {
+                io[0x124/4] = 2;
+                uint8_t entries[]{6,0,1,5,0,0,4,0, 6,row,1,2,0,0,1,0};
+                if (link == Case::WrongRows) entries[1] = 1;
+                if (link == Case::DuplicateRow) entries[1] = row;
+                if (link == Case::DuplicateAttribute) entries[3] = 2;
+                if (link == Case::MaskedChannel) entries[2] = 2;
+                std::memcpy(io+0x24/4, entries, sizeof(entries));
+            }
         }
         io[0x13c/4] = 15;
         io[0x148/4] = 2;
@@ -126,6 +164,36 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
     const D3D12_RANGE none{};
     readback->Unmap(0,&none);
     return ok;
+}
+
+// Reuse the caller's stream layout, but never retain or change its bytecode.
+inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* root,
+                                std::array<unsigned char,0x2B0> bytes)
+{
+    using Case = NativeLinkCase;
+    const D3D12_PIPELINE_STATE_STREAM_DESC stream{bytes.size(),bytes.data()};
+    for (Case link : {Case::Multiple, Case::MissingExport, Case::DuplicateExport,
+                      Case::UnknownParameter, Case::WrongRows, Case::DuplicateRow,
+                      Case::DuplicateAttribute, Case::MaskedChannel, Case::MismatchedPair,
+                      Case::ReplacedBarycentric, Case::Multiple}) {
+        const auto vs = NativeGraphicsShader(true,false,false,31,link);
+        const auto ps = NativeGraphicsShader(false,false,false,31,link);
+        const D3D12_SHADER_BYTECODE vertex{vs.data(),vs.size()}, pixel{ps.data(),ps.size()};
+        std::memcpy(bytes.data()+0x18,&vertex,sizeof(vertex));
+        std::memcpy(bytes.data()+0x30,&pixel,sizeof(pixel));
+        const auto original = bytes;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+        const auto hr = create(device,&stream,IID_PPV_ARGS(&pipeline));
+        const bool valid = link == Case::Multiple;
+        if (bytes != original || (valid ?
+            FAILED(hr) || !pipeline || !CheckNativeColor(pipeline.Get(),root,0) :
+            hr != DXGI_ERROR_UNSUPPORTED || pipeline)) {
+            std::fprintf(stderr,"FAIL: multi-row linkage case %u hr=0x%08lX\n",unsigned(link),hr);
+            return false;
+        }
+    }
+    std::puts("PASS: sparse VS/PS rows, interleaved interpolation pairs and 8x8 gradient");
+    return true;
 }
 
 } // namespace pc_compat::test_fixtures

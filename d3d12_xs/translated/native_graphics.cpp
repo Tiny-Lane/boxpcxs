@@ -1,4 +1,4 @@
-#include "native_program.h"
+#include "native_graphics_io.h"
 
 #include <algorithm>
 #include <array>
@@ -18,8 +18,8 @@ bool PatchColorExport(Program& program)
 {
     constexpr size_t patchTable = 0x14c, stride = 4 + 10 * 40;
     const auto io = program.io;
-    UINT inputs = 0, patchWords = 0, mask = 0;
-    if (!ReadPod(io, 0x124, inputs) || inputs > 1 || !ReadPod(io, 0x13c, mask) ||
+    UINT patchWords = 0, mask = 0;
+    if (!ReadPod(io, 0x13c, mask) ||
         !mask || (mask & ~15u) || !ReadPod(io, 0x148, patchWords) || patchWords > 10)
         return false;
     for (size_t i = 0; i < 8; ++i) {
@@ -60,38 +60,18 @@ struct Registers {
     }
 };
 
-bool Lower(const Program& program, Stage stage, std::string& source, UINT& varyingRow)
+bool Lower(const Program& program, Stage stage, std::string& source, UINT& varyingRows)
 {
     const bool vertex = stage == Stage::Vertex;
     Registers regs{};
-    varyingRow = UINT_MAX;
-    UINT inputMask = 0;
-    if (vertex) {
-        UINT inputs = 0, outputs = 0;
-        // Only a vertex ID is supplied. Fetch, clipping and packed varyings
-        // need a complete input signature and a matching fragment consumer.
-        if (!ReadPod(program.io, 0xc4, inputs) || inputs ||
-            !ReadPod(program.io, 0x188, outputs) || outputs > 1) return false;
-        if (outputs && (program.io[0xc8] != 6 || program.io[0xc9] >= 32 ||
-                        program.io[0xca] || program.io[0xcd])) return false;
-        if (outputs) varyingRow = program.io[0xc9];
-        regs.names[0] = "id";
-    } else {
-        UINT inputs = 0, addr = 0;
-        if (!ReadPod(program.io, 0x124, inputs) || !ReadPod(program.io, 0x134, addr)) return false;
-        if (inputs) {
-            // One smooth, unpacked attribute using center perspective I/J.
-            if (addr != 2 || program.io[0x24] != 6 || program.io[0x25] >= 32 || program.io[0x27] ||
-                (program.io[0x2b] & 0x19)) return false;
-            varyingRow = program.io[0x25];
-            inputMask = program.io[0x26] & 15;
-            if (!inputMask) return false;
-        }
-    }
+    GraphicsLinkage linkage;
+    if (!linkage.Read(program.io, vertex)) return false;
+    if (vertex) regs.names[0] = "id";
     const auto code = program.code;
-    bool ended = false, m0 = false;
-    std::string result, parameter;
-    std::array<UINT,256> interp{}; // channel + 1 pending a matching P2
+    bool ended = false, m0 = false, dummyParam = false;
+    std::string result;
+    std::array<std::string, GraphicsLinkage::rowCount> parameters;
+    std::array<UINT,256> interp{}; // attribute/channel pair pending a matching P2
     UINT channels = 0;
     for (size_t at = 0; at < code.size(); at += 4) {
         UINT op = 0, extra = 0;
@@ -114,9 +94,9 @@ bool Lower(const Program& program, Stage stage, std::string& source, UINT& varyi
             const auto mask = op & 15;
             const UINT width = std::popcount(mask);
             if (!width || mask != (1u << width)-1) return false;
-            const bool param = vertex && target == 32;
-            if (param ? !parameter.empty() : (!result.empty() || target != (vertex ? 12u : 0u))) return false;
-            if (vertex && !param && width != 4) return false;
+            const bool param = vertex && target >= 32;
+            if (!param && (!result.empty() || target != (vertex ? 12u : 0u))) return false;
+            if (vertex && width != 4) return false;
             std::string value = "float" + to_string(width) + "(";
             for (UINT i = 0; i < width; ++i) {
                 const auto& name = regs.names[(extra >> (i*8)) & 255];
@@ -125,25 +105,37 @@ bool Lower(const Program& program, Stage stage, std::string& source, UINT& varyi
                 value += "asfloat(" + name + ")";
             }
             if (param) {
-                if (width != 4) return false;
+                const UINT slot = target - 32;
+                // A VS without varyings can emit a dummy PARAM0.
+                if (!slot && !linkage.rows) {
+                    if (dummyParam) return false;
+                    dummyParam = true;
+                    continue;
+                }
+                if (!linkage.maskBySlot[slot]) return false;
+                auto& parameter = parameters[linkage.rowBySlot[slot]];
+                if (!parameter.empty()) return false;
                 parameter = value + ")";
             }
             else { result = value + ")"; channels = width; }
             continue;
         }
-        if (!vertex && inputMask && (op & 0xffffff00) == 0xbefc0300 && (op & 255) < 106) {
+        if (!vertex && linkage.rows && (op & 0xffffff00) == 0xbefc0300 && (op & 255) < 106) {
             m0 = true; // interpolation base, supplied by the rasterizer
             continue;
         }
         if (!vertex && (op >> 26) == 0x32) {
             const UINT reg = (op >> 18) & 255, chan = (op >> 8) & 3;
             const UINT step = (op >> 16) & 3;
-            if (!m0 || (op & 0xfc00) || !(inputMask & (1u << chan)) ||
-                step > 1 || (op & 255) != step || interp[reg] != (step ? chan+1 : 0)) return false;
+            const UINT slot = (op >> 10) & 63, pair = slot*4 + chan + 1;
+            if (!m0 || slot >= linkage.rowCount || !(linkage.maskBySlot[slot] & (1u << chan)) ||
+                step > 1 || (op & 255) != step || !regs.names[step].empty() || interp[step] ||
+                interp[reg] != (step ? pair : 0)) return false;
             // Hardware P1/P2 forms one interpolation. No other instruction
             // may consume the partial product or clobber its destination.
-            interp[reg] = step ? 0 : chan+1;
-            if (step) regs.Write(reg, "asuint(attr." + std::string(1,"xyzw"[chan]) + ")");
+            interp[reg] = step ? 0 : pair;
+            if (step) regs.Write(reg, "asuint(attr" + to_string(linkage.rowBySlot[slot]) + "." +
+                                 "xyzw"[chan] + ")");
             else regs.names[reg].clear();
             continue;
         }
@@ -216,28 +208,29 @@ bool Lower(const Program& program, Stage stage, std::string& source, UINT& varyi
     }
     if (!ended || result.empty() || std::any_of(interp.begin(), interp.end(), [](UINT i){ return i != 0; }))
         return false;
-    const bool linked = varyingRow != UINT_MAX;
-    if (vertex && linked && parameter.empty()) return false;
+    varyingRows = linkage.Key();
     if (vertex) {
         // DXC places the return value before out parameters. Export the
-        // varying first to match the pixel input register, then position.
+        // varyings first to match the pixel input registers, then position.
         source = "void main(uint id:SV_VertexID";
-        if (linked) source += ",out float4 attr:TEXCOORD0";
+        if (linkage.rows) source += "," + linkage.Parameters(true);
         source += ",out float4 pos:SV_Position){";
     } else {
-        source = "float" + to_string(channels) + " main(";
-        if (linked) source += "float4 attr:TEXCOORD0";
-        source += "):SV_Target0{";
+        source = "float" + to_string(channels) + " main(" + linkage.Parameters(false) + "):SV_Target0{";
     }
     source += regs.body;
-    if (linked && vertex) source += "attr=" + parameter + ";";
+    if (vertex) for (UINT pending = linkage.rows; pending; pending &= pending-1) {
+        const auto row = std::countr_zero(pending);
+        if (parameters[row].empty()) return false;
+        source += "attr" + to_string(row) + "=" + parameters[row] + ";";
+    }
     source += (vertex ? "pos=" : "return ") + result + ";}";
     return true;
 }
 
 } // namespace
 
-bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRow) noexcept
+bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRows) noexcept
 try {
     if (!bc.pShaderBytecode || (stage != Stage::Vertex && stage != Stage::Pixel)) return false;
     // Different streams routinely share a stage. A hash chooses a bucket,
@@ -247,7 +240,7 @@ try {
         Stage stage{};
         std::string bytes;
         HostCode code;
-        UINT row = UINT_MAX;
+        UINT rows = UINT_MAX;
     };
     struct Bucket {
         std::mutex mutex;
@@ -257,14 +250,22 @@ try {
     static std::array<Bucket, 1024> buckets;
     const std::string_view bytes(static_cast<const char*>(bc.pShaderBytecode), bc.BytecodeLength);
     auto& bucket = buckets[std::hash<std::string_view>{}(bytes) % buckets.size()];
-    std::unique_lock lock(bucket.mutex);
-    for (const auto& entry : bucket.entries) {
-        if (!entry.bytes.empty() && entry.stage == stage && bytes == entry.bytes) {
-            varyingRow = entry.row;
-            out = entry.code;
-            return out != nullptr;
+    const auto lookupLocked = [&] {
+        for (const auto& entry : bucket.entries) {
+            if (!entry.bytes.empty() && entry.stage == stage && bytes == entry.bytes) {
+                varyingRows = entry.rows;
+                out = entry.code;
+                return true;
+            }
         }
+        return false;
+    };
+    {
+        const std::lock_guard lock(bucket.mutex);
+        if (lookupLocked()) return out != nullptr;
     }
+    // Collisions must not serialize decompression or DXC. Compile shares
+    // identical sources and the second lookup prevents duplicate entries.
     const auto chunks = compute_detail::ParseDxbcContainer({
         static_cast<const uint8_t*>(bc.pShaderBytecode), bc.BytecodeLength});
     Program program{};
@@ -272,16 +273,19 @@ try {
     const HRESULT hr = Unpack(chunks.dxilChunk, stage, program);
     if (FAILED(hr) && hr != DXGI_ERROR_UNSUPPORTED) return false;
     std::string source;
-    UINT row = UINT_MAX;
+    UINT rows = UINT_MAX;
     HostCode code;
     const bool supported = SUCCEEDED(hr) && !program.resources &&
-        (stage != Stage::Pixel || PatchColorExport(program)) && Lower(program, stage, source, row);
+        (stage != Stage::Pixel || PatchColorExport(program)) && Lower(program, stage, source, rows);
     // Cache deterministic rejections, never compiler or allocation failures.
     if (supported && FAILED(Compile(std::move(source), stage, false, code))) return false;
     if (bytes.size() + (code ? code->size() : 0) <= 8192) {
-        bucket.entries[bucket.next++ % bucket.entries.size()] = {stage, std::string(bytes), code, row};
+        Entry candidate{stage, std::string(bytes), code, rows};
+        const std::lock_guard lock(bucket.mutex);
+        if (lookupLocked()) return out != nullptr;
+        bucket.entries[bucket.next++ % bucket.entries.size()] = std::move(candidate);
     }
-    varyingRow = row;
+    varyingRows = rows;
     out = std::move(code);
     return supported;
 } catch (...) {

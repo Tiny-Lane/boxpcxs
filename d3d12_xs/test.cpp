@@ -1482,6 +1482,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         }
         pipeline.Reset();
     }
+    if (!pc_compat::test_fixtures::CheckNativeVaryings(device, create, root.Get(), bytes)) return false;
     put(0x18, D3D12_SHADER_BYTECODE{vsBytes.data(), vsBytes.size()});
     std::puts("PASS: native VS/PS patched exports, 8x8 colors, interpolated gradient and invalid linkage");
 

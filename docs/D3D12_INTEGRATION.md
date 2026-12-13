@@ -353,7 +353,7 @@ runtime before replacing either SDK binary.
 
 [Native graphics](../d3d12_xs/translated/native_graphics.cpp) supports a
 restricted resource-free VS/PS pair in the graphics stream. It derives
-positions from vertex ID, links a single perspective varying by row,
+positions from vertex ID, links unpacked perspective-center varyings by signature row,
 applies the full-width color export patch and emits a floating-point target.
 The bounded stage cache compares the full guest container and stage. It
 reuses successful translations and deterministic unsupported results.
@@ -365,7 +365,8 @@ mesh programs, branches and unknown instructions still reject the stream.
 Run `scarlett_pipeline_stream` to validate real PSO creation, two uniform
 colors and an interpolated 8×8 gradient on the GPU. The fixture uses the
 native PSO unwrapped from the graphics proxy. It also tests invalid export
-offsets and mismatched signature rows. Title submission is checked separately.
+offsets, sparse rows, interleaved P1/P2 pairs, duplicate exports and
+mismatched signature rows. Title submission is checked separately.
 
 Run the GPU case `wide_table_gpu_readback` for a synthetic compressed store,
 invalid zlib, unknown instruction, root mismatch, and two different values
