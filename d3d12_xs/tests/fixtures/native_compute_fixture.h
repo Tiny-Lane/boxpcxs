@@ -460,4 +460,18 @@ inline std::vector<uint8_t> DirectStructuredLoad(UINT index=1, UINT heapKind=5, 
     },9,1,0,0,heapKind);
 }
 
+// A heap-selected Texture2D reports its width both as a descriptor
+// field and as an IMAGE_GET_RESINFO result. Read (1,2) using separate
+// address registers and overwrite the address only after issuing the load.
+inline std::vector<uint8_t> DirectImageLoad(UINT wait=0xbf8cc07f, UINT slotShift=0x8f148506)
+{
+    return TwoTableProgram({
+        0xf4200706,0xfa000000,0xbe880307,slotShift,0xf40c0504,0x28000000,wait,
+        0x90009e15,0x8f018216,0x88000100,0x8700ff00,0x0000ffff,0x81008100,
+        0x7e000280,0x7e020281,0x7e040282,0xf0381308,0x00050400,
+        0xf004110a,0x00050101,0x00000002,0xbf8c3f70,
+        0x4a000800,0x4a00001c,0xe0740000,0x80040000
+    },9,1,0,0,5);
+}
+
 } // namespace pc_compat::test_fixtures

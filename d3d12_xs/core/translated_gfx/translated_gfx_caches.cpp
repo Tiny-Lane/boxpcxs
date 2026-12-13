@@ -1597,13 +1597,13 @@ static void SyncTranslatedTableUmaTexturesImpl(
             kind == Bridge::kCpuMirrorKindLazyUav) {
             return;
         }
-        // Non-pending SRV/LazySrv tokens with non-zero encodedStride are guaranteed
-        // D3D12_SRV_DIMENSION_BUFFER (ViewStride returns 0 for every texture view).
+        // A 2D image can have nonzero metadata. It still needs texture
+        // synchronization when its authored VA is remapped.
         const bool isPending = Bridge::IsPendingRawToken(token);
         const bool tokenNeedsTexMut = isPending || (kind == Bridge::kCpuMirrorKindDeferredUmaTex);
         if (!isPending &&
             (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv) &&
-            token.view.encodedStride != 0u) {
+            stride_layout::IsBuffer(token.view.encodedStride)) {
             g_tableUmaProf.bufStrideSkip.fetch_add(1ull, std::memory_order_relaxed);
             return;
         }

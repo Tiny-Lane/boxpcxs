@@ -284,6 +284,14 @@ stride, field extent and element count before accessing the normalized RAW
 SRV. Missing live stride metadata rejects the dispatch or draw. No zero-filled
 allocation can substitute for the active heap.
 
+An eight-word resource-heap load accepts 2D float SRVs. The live slot
+metadata distinguishes these views from integers, buffers and empty slots.
+A mip query uses the level relative to the bound SRV. Width minus one is
+split across descriptor words 1 and 2. Word 2 also carries height minus one,
+and word 3 carries the last visible level. The host base address is never
+exposed. Image loads compact the selected channels only after evaluating
+the address. Both images and buffers participate in the ordered VM wait.
+
 The frontend lowers forward branches,
 constant and structured scalar loads, vector arithmetic, 2D texture loads
 and 1D, 2D or 3D float4 stores. Image loads accept an explicit mip on SRVs

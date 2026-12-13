@@ -2233,7 +2233,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         };
                         const bool isPendingRaw = IsPendingRawToken(curTokens[i]);
                         const bool isRequiredBufferSrv = !isPendingRaw && tokenKind == kCpuMirrorKindSrv &&
-                            curTokens[i].view.encodedStride != 0u;
+                            stride_layout::IsBuffer(curTokens[i].view.encodedStride);
                         const bool tokenCanRematerialize = isPendingRaw ||
                             tokenKind == kCpuMirrorKindLazySrv || tokenKind == kCpuMirrorKindLazyUav ||
                             tokenKind == kCpuMirrorKindDeferredUmaTex;

@@ -12,7 +12,7 @@ namespace pc_compat::compute_detail {
 inline bool IsCounterLoop(native_shader::Bytes code, size_t header, size_t edge)
 {
     UINT counter=UINT_MAX;
-    for (size_t i=edge;i>header && edge-i<32;) {
+    for (size_t i=edge;i>header;) {
         UINT op=0;
         if (!ReadPod(code,(--i)*4,op)) return false;
         if (counter==UINT_MAX) {

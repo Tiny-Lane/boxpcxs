@@ -10,7 +10,7 @@ struct ImageProgram {
     std::string source;
     std::array<UINT, 3> group{};
     UINT flags = 0;
-    bool directBufferRead = false;
+    bool directBufferRead = false, directTextureRead = false;
     UINT directRegister = UINT_MAX;
     std::vector<translated_shader_cache::NativeView> views;
     std::vector<translated_shader_cache::UserDataEntry> inputs;

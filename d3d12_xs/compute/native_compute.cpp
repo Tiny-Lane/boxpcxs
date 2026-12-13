@@ -37,12 +37,14 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
         stage.staticSamplers = std::move(image.samplers);
         stage.tableSpans = std::move(image.spans);
         stage.userDataDwords = static_cast<UINT>(stage.userData.size());
-        // Table reads use their leases. A dynamic buffer descriptor also
-        // needs the live stride SRV and bindless buffer shadow refresh.
+        // Table reads use their leases. Direct reads use live view metadata and
+        // request refresh for the resource classes consumed by this shader.
         stage.featureMask = cache::kFeatPreciseDirectHeapClass | cache::kFeatUavWriteKinds;
-        if (image.directBufferRead)
+        if (image.directBufferRead || image.directTextureRead)
             stage.featureMask |= cache::kFeatSlotStrides | cache::kFeatDirectHeap |
-                cache::kFeatDirectResourceHeapRead | cache::kFeatDirectResourceHeapBufferRead;
+                cache::kFeatDirectResourceHeapRead;
+        if (image.directBufferRead) stage.featureMask |= cache::kFeatDirectResourceHeapBufferRead;
+        if (image.directTextureRead) stage.featureMask |= cache::kFeatDirectResourceHeapTextureRead;
         if (image.flags & kShaderTableAccessTextureUav) stage.featureMask |= cache::kFeatTextureUavWrite;
         if (image.flags & kShaderTableAccessBufferUav) stage.featureMask |= cache::kFeatBufferUavWrite;
         plan->featureMask = stage.featureMask;

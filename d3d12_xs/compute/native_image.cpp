@@ -19,7 +19,8 @@ using Kind = View::Kind;
 // these distinct and intersect definite assignments at each join.
 enum Value : int {
     Unknown = -1, Data = -2, Zero = -4, Predicate = -5, Immediate = -6,
-    ResourceHeap = -7, SamplerHeap = -8, Table = -64, HeapBuffer = 32*8
+    ResourceHeap = -7, SamplerHeap = -8, Table = -64, HeapBuffer = 32*8, HeapTexture = HeapBuffer+108,
+    HeapTextureTail = HeapTexture+108
 };
 struct State {
     std::array<int, 108> s;
@@ -135,6 +136,15 @@ struct Emitter {
     {
         if (src<106 && state.pendingScalar[src]) { valid=false; return {}; }
         if (src < 106 && (state.s[src]==Data || state.s[src]==Zero || state.s[src]==Immediate)) return S(src);
+        if (src<106 && state.s[src]==static_cast<int>(HeapTexture+src)) {
+            // The native image descriptor carries view-relative dimensions.
+            // Never manufacture its guest base address, format or tile mode.
+            const UINT component=src%4;
+            if (component && state.s[src-component]==static_cast<int>(HeapTexture+src-component)) {
+                RequireIdentity(src-component,4);
+                return S(src);
+            }
+        }
         if (src >= 256 && src < 512 && !state.pendingBuffer[src-256] &&
             (state.v[src-256] || (masked && state.conditional[src-256]))) return V(src-256);
         if (src == 255) return Bits(literal);
@@ -169,6 +179,14 @@ struct Emitter {
         return true;
     }
 
+    // A pair of adjacent four-DWORD loads must not become a synthetic
+    // eight-DWORD image. Keep a distinct tag on its upper half.
+    static int HeapWord(UINT first, UINT component, bool texture)
+    {
+        const int tag=texture ? (component<4 ? HeapTexture : HeapTextureTail) : HeapBuffer;
+        return tag+static_cast<int>(first+component);
+    }
+
     bool ScalarLoad(UINT op)
     {
         const UINT arg = Next(), kind = (op>>18)&255, dst = (op>>6)&127, base = (op&63)*2;
@@ -183,15 +201,26 @@ struct Emitter {
         if (offset%4) return false;
         if (kind == 2 || kind == 3) {
             if (state.s[base]==ResourceHeap) {
-                if (kind!=2 || state.s[base+1]!=Zero || dst>102 || (dst&3) ||
+                const UINT width=1u<<kind;
+                if (state.s[base+1]!=Zero || dst+width>106 || (dst&3) ||
                     fixed || scalar>=106 || state.s[scalar]!=Data || offset%32) return false;
                 // Snapshot the byte offset at SMEM issue. The offset SGPR
                 // may be overwritten by this very descriptor load.
                 RequireIdentity(base,2);
                 body+="heapOffset["+to_string(dst/4)+"]="+Read(scalar,0)+"+"+Bits(offset)+";\n";
-                out.directBufferRead=true;
-                for (UINT i=0; i<4; ++i) {
-                    state.s[dst+i]=static_cast<int>(HeapBuffer+dst+i);
+                const bool texture=width==8;
+                if (texture) {
+                    out.directTextureRead=true;
+                    const auto dims="dims"+to_string(temp++);
+                    // GFX10 splits width-1 over two DWORDs. The host SRV
+                    // already starts at its first visible mip (base=0).
+                    body+="uint4 "+dims+"=measure2D(heapOffset["+to_string(dst/4)+"],0u);\n"+
+                        S(dst+1)+"=(max(1u,"+dims+".x)-1u)<<30;\n"+
+                        S(dst+2)+"=((max(1u,"+dims+".x)-1u)>>2)|((max(1u,"+dims+".y)-1u)<<14);\n"+
+                        S(dst+3)+"=0x90000facu|((max(1u,"+dims+".w)-1u)<<16);\n";
+                } else out.directBufferRead=true;
+                for (UINT i=0; i<width; ++i) {
+                    state.s[dst+i]=HeapWord(dst,i,texture);
                     state.pendingScalar.set(dst+i);
                 }
                 return valid;
@@ -255,7 +284,7 @@ struct Emitter {
     bool DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT offset)
     {
         for (UINT i=0;i<4;++i) {
-            if (state.pendingScalar[base+i] || state.s[base+i]!=static_cast<int>(HeapBuffer+base+i))
+            if (state.pendingScalar[base+i] || state.s[base+i]!=HeapWord(base,i,false))
                 return false;
         }
         RequireIdentity(base,4);
@@ -267,7 +296,7 @@ struct Emitter {
         body+="uint"+suffix+" "+value+"=0u;{uint byteOffset=heapOffset["+to_string(base/4)+
               "],slot=byteOffset>>5,element="+Read(256+addr,0)+";[branch] if("+
               std::string(masked ? "active&&" : "")+
-              "(byteOffset&31u)==0u&&slot<directCount){uint stride=heapStrides.Load(slot*4u);"
+              "(byteOffset&31u)==0u&&slot<directCount()){uint stride=heapStrides.Load(slot*4u);"
               "[branch] if(stride>="+Bits(offset+4*width)+"&&stride<=2048u&&(stride&3u)==0u){"
               "ByteAddressBuffer raw=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];"
               "uint bytes;raw.GetDimensions(bytes);if(element<bytes/stride)"+value+
@@ -500,9 +529,45 @@ struct Emitter {
         return valid;
     }
 
+    bool DirectImage(UINT op, UINT arg, UINT base)
+    {
+        const UINT mask=(op>>8)&15, data=(arg>>8)&255, x=arg&255;
+        const bool query=(op&~0xf00u)==0xf0381008, separate=op&2, mip=op&0x40000;
+        if ((!query && (op&0xfffbf0fd)!=0xf0001008) || (arg&0xffe00000) ||
+            !mask || data+std::popcount(mask)>256 || base+8>106) return false;
+        for (UINT i=0;i<8;++i)
+            if (state.pendingScalar[base+i] || state.s[base+i]!=HeapWord(base,i,true))
+                return false;
+        RequireIdentity(base,8);
+        const auto name="image"+to_string(temp++), offset="heapOffset["+to_string(base/4)+"]";
+        const auto first=Read(256+x,0);
+        body+="uint4 "+name+"=0u;";
+        if (masked) body+="if(active)";
+        if (query) body+=name+"=measure2D("+offset+","+first+");\n";
+        else {
+            const UINT nsa=separate ? Next() : 0;
+            if (nsa>>(mip ? 16 : 8)) return false;
+            const auto y=Read(256+(separate ? nsa&255 : x+1),0);
+            const auto level=mip ? Read(256+(separate ? nsa>>8 : x+2),0) : "0u";
+            body+=name+"=fetch2D("+offset+",int3("+first+","+y+","+level+"));\n";
+        }
+        // DMASK compacts selected channels into consecutive VGPRs.
+        const auto compact=SwizzleMask(mask);
+        PublishLoad(data,static_cast<UINT>(compact.size()),name+"."+compact);
+        return valid;
+    }
+
+    static std::string SwizzleMask(UINT mask)
+    {
+        std::string channels;
+        for (UINT i=0;i<4;++i) if (mask&(1u<<i)) channels+="xyzw"[i];
+        return channels;
+    }
+
     bool Image(UINT op)
     {
         const UINT arg = Next(), data = (arg>>8)&255, addr = arg&255, base = ((arg>>16)&31)*4;
+        if (base<106 && state.s[base]>=HeapTexture) return DirectImage(op,arg,base);
         if (op==0xf0900f08 || (op&~0x00400f02u)==0xf11c0008) return Sample2D(op,arg);
         UINT index = 0;
         const bool separate = (op&2)!=0;
@@ -875,6 +940,7 @@ struct Emitter {
         case 0x191: expr="float("+first+"&255u)"; break;
         case 0x1a0: expr="frac("+x+")"; break;
         case 0x1a1: expr="trunc("+x+")"; break;
+        case 0x1a2: expr="ceil("+x+")"; break;
         case 0x1a3: expr="round("+x+")"; break;
         case 0x1a5: expr="exp2("+x+")"; break;
         case 0x1a7: expr="log2("+x+")"; break;
@@ -1003,7 +1069,7 @@ struct Emitter {
         for (size_t i=0;i<state.s.size();++i) {
             // Zero is also the upper word of a table address. Preserve
             // that identity, but never fold a zero-initialized counter.
-            const bool tableHigh=i && state.s[i-1]<=Table;
+            const bool tableHigh=i && (state.s[i-1]<=Table || state.s[i-1]==ResourceHeap);
             if (state.s[i]==Immediate || (state.s[i]==Zero && !tableHigh)) state.s[i]=Data;
         }
         if (induction) state.s[instruction&255]=Data;
@@ -1302,22 +1368,26 @@ struct Emitter {
             }
             return valid;
         }
-        if ((op>>16)==0xbf08 || (op>>16)==0xbf09 || (op>>16)==0xbf0b) {
-            const UINT a=op&255,b=(op>>8)&255;
-            if (a==255 || b==255) return false;
-            body+="scc="+Read(a,0)+((op>>16)==0xbf08 ? ">" : (op>>16)==0xbf09 ? ">=" : "<=")+Read(b,0)+";\n";
+        if ((op>>16)>=0xbf00 && (op>>16)<=0xbf0b) {
+            // SOPC integer predicates use the same six relations twice.
+            // Bias the sign bit for constant folding of signed comparisons.
+            const UINT a=op&255,b=(op>>8)&255, kind=(op>>16)-0xbf00;
+            const UINT literal=a==255 || b==255 ? Next() : 0;
+            const bool signedCompare=kind<6;
+            const auto operand=[&](UINT src) {
+                const auto word=Read(src,literal);
+                return signedCompare ? "asint("+word+")" : word;
+            };
+            constexpr const char* tests[]{"==","!=",">",">=","<","<="};
+            body+="scc="+operand(a)+tests[kind%6]+operand(b)+";\n";
             state.scc=state.uniformScc=true;
             state.knownScc=-1;
-            return valid;
-        }
-        if ((op>>16)==0xbf06 || (op>>16)==0xbf07 || (op>>16)==0xbf0a) {
-            const auto left = Read(op&255,0), right = Read((op>>8)&255,0);
-            if ((op&255)==255 || ((op>>8)&255)==255) return false;
-            body += "scc="+left+((op>>16)==0xbf06 ? "==" : (op>>16)==0xbf07 ? "!=" : "<")+right+";\n";
-            state.scc=state.uniformScc=true;
             UINT x=0,y=0;
-            state.knownScc=state.Constant(op&255,0,x) && state.Constant((op>>8)&255,0,y) ?
-                           int((op>>16)==0xbf06 ? x==y : (op>>16)==0xbf07 ? x!=y : x<y) : -1;
+            if (state.Constant(a,literal,x) && state.Constant(b,literal,y)) {
+                if (signedCompare) { x^=0x80000000u; y^=0x80000000u; }
+                const bool results[]{x==y,x!=y,x>y,x>=y,x<y,x<=y};
+                state.knownScc=results[kind%6];
+            }
             return valid;
         }
         if (op>>30==2 && op>>28!=11) return ScalarBinary(op);
@@ -1487,14 +1557,24 @@ struct Emitter {
             "float legacyMul(float a,float b){return a==0||b==0?0.0:a*b;}\n"
             "float median3(float a,float b,float c){return max(min(a,b),min(max(a,b),c));}\n"
             "struct Constants{uint4 words[4096];};\n";
-        if (out.directBufferRead) out.source+="ByteAddressBuffer heapStrides:register(t255,space1);\n";
+        const bool heapRead=out.directBufferRead || out.directTextureRead;
+        if (heapRead) out.source+="ByteAddressBuffer heapStrides:register(t255,space1);\n"
+            "uint directCount(){return heapStrides.Load("+Bits(stride_layout::directCountOffset)+");}\n";
+        if (out.directTextureRead) out.source+=
+            "bool isTexture(uint o){if((o&31u)||(o>>5)>=directCount())return false;"
+            "return heapStrides.Load((o>>5)*4u)=="+Bits(stride_layout::texture2D)+";}\n"
+            "uint4 measure2D(uint o,uint lod){[branch]if(!isTexture(o))return 0u;"
+            "Texture2D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
+            "uint w,h,n;t.GetDimensions(lod,w,h,n);return uint4(w,h,1u,n);}\n"
+            "uint4 fetch2D(uint o,int3 p){[branch]if(!isTexture(o))return 0u;"
+            "Texture2D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
+            "return asuint(t.Load(p));}\n";
         if (!direct && program.resources) out.source+="[WaveSize(32)]";
         out.source +=
             "[numthreads("+to_string(x)+","+to_string(y)+","+to_string(z)+")]"
             "void main(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){\n"
             "uint s[106],v[256]=(uint[256])0,jump=0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
-        if (out.directBufferRead) out.source+="uint heapOffset[26],directCount=heapStrides.Load("+
-            Bits(stride_layout::directCountOffset)+");\n";
+        if (heapRead) out.source+="uint heapOffset[26];\n";
         for (size_t i=0; !direct && i<out.views.size(); ++i) {
             const auto type=out.views[i].kind;
             const auto input=std::find_if(out.inputs.begin(),out.inputs.end(),
