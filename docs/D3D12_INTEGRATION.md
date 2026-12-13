@@ -233,8 +233,11 @@ native identity.
 The shader inspector distinguishes desktop programs, Scarlett DXIL and
 XDAT directories containing XBCH native entries. The latter are classified
 without running the desktop LLVM reader. For direct Compute PSOs, the C++
-frontend currently handles termination, padding, prefetch, immediate vector
-moves and a constrained single-table constant buffer store. A shader without
+frontend tracks scalar and vector moves, table address copies, descriptor
+loads, waits and sequences of constant UAV writes. A single used descriptor
+can share the root layout with unused ranges. The recorder checks the maximum
+end offset across all writes, even when a later write reuses a register.
+A shader without
 reflection needs a direct raw UAV at the registered table base. With PSV0,
 the FSSM load identifies the physical slot and PSV0 supplies the logical
 type and space. The host root passes a heap byte offset to SM 6.6. The
@@ -252,7 +255,10 @@ descriptor. New variants use the Windows SDK 10.0.28000.0 x64 DXC and validator.
 restricted resource-free VS/PS pair in the graphics stream. It derives
 positions from vertex ID, links a single perspective varying by row,
 applies the full-width color export patch and emits a floating-point target.
-The two compiled blobs remain live across driver retries. A vertex-only
+The bounded stage cache compares the full guest container and stage. It
+reuses successful translations and deterministic unsupported results.
+Linkage, root and target checks run for each PSO. The two compiled blobs
+remain live across driver retries. A vertex-only
 pass requires a depth format and zero color targets. Unsupported resources,
 mesh programs, branches and unknown instructions still reject the stream.
 

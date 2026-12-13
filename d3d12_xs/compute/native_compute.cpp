@@ -8,35 +8,82 @@ namespace {
 using Bytes = std::span<const uint8_t>;
 using HostCode = std::shared_ptr<const std::vector<uint8_t>>;
 
+struct Store {
+    UINT offset = 0, width = 0;
+    std::array<UINT, 4> values{};
+};
+
 struct ComputeProgram {
     std::array<UINT, 3> group{};
-    UINT slot = 0, reg = 0, offset = 0, width = 0;
-    std::array<UINT, 4> values{};
-    UINT bindingStride = 0;
+    UINT slot = 0, reg = 0, bindingStride = 0, endByte = 0;
+    std::vector<Store> stores;
     bool indexed = false;
+};
+
+// A root layout lists *all* table ranges and static samplers. Only the
+// used-resource entry describes which descriptor the shader dereferences.
+bool DecodeBinding(const native_shader::Program& program, UINT users, UINT& table, ComputeProgram& ir)
+{
+    const auto p = program.payload;
+    const auto r = program.record;
+    uint64_t layout = 0, used = 0;
+    UINT ranges = 0;
+    if (program.resources != 1 || !ReadPod(p, r + 40, layout) || !ReadPod(p, r + 48, used) ||
+        !ReadPod(p, r + 56, ranges) || !ranges) return false;
+    const auto start = static_cast<size_t>(program.code.data() - p.data());
+    const auto overlapsCode = [&](uint64_t offset, uint64_t bytes) {
+        return offset < r + 136 || (offset < start + program.code.size() && offset + bytes > start);
+    };
+    const uint64_t layoutSize = ranges * 20ull;
+    if (overlapsCode(layout, layoutSize) || overlapsCode(used, 20) ||
+        (layout < used + 20 && used < layout + layoutSize)) return false;
+
+    std::array<UINT, 5> binding{};
+    if (!ReadPod(p, used, binding) || binding[0] != 0x303 || binding[1] ||
+        (binding[4] & 0xff0000ff) != 4) return false;
+    table = (binding[4] >> 8) & 255;
+    if (table >= users) return false;
+    ir.slot = binding[4] >> 16;
+    ir.reg = binding[2];
+    ir.bindingStride = binding[3];
+    bool found = false;
+    for (UINT i = 0; i < ranges; ++i) {
+        std::array<UINT, 5> range{};
+        if (!ReadPod(p, layout + 20ull * i, range)) return false;
+        if (range[0] != 3 || range[1] || range[3] != ir.reg ||
+            range[4] != binding[4] >> 8) continue;
+        if (found || range[2] != 1) return false;
+        found = true;
+    }
+    return found;
+}
+
+enum class Origin { Undefined, Constant, Table, Descriptor };
+struct Scalar {
+    Origin origin = Origin::Undefined;
+    UINT bits = 0;
 };
 
 bool Decode(const native_shader::Program& program, ComputeProgram& ir)
 {
-    const auto p = program.payload;
-    const auto record = program.record;
     const auto code = program.code;
-    const auto size = code.size();
-    const auto resources = program.resources;
-    uint64_t start = 0, layout = 0, used = 0;
-    UINT ranges = 0;
-    if (!ReadPod(program.io, 40, ir.group)) return false;
-    ReadPod(p, record, start);
-    ReadPod(p, record + 40, layout);
-    ReadPod(p, record + 48, used);
-    ReadPod(p, record + 56, ranges);
+    UINT config = 0;
+    if (!ReadPod(program.io, 36, config) || !ReadPod(program.io, 40, ir.group)) return false;
     const auto [x, y, z] = ir.group;
     if (!x || !y || !z || x > 1024 || y > 1024 || z > 64 || x*y*z > 1024) return false;
 
+    // Track the origin through s_mov_b32, including aliases overwritten
+    // by the descriptor load itself. Never treat a runtime pointer as data.
+    std::array<Scalar, 106> sgpr{};
+    if (program.resources) {
+        UINT table = 0;
+        if (x*y*z != 1 || !DecodeBinding(program, (config >> 1) & 31, table, ir)) return false;
+        sgpr[table].origin = Origin::Table;
+    }
     std::array<UINT, 256> vgpr{};
     std::array<bool, 256> initialized{};
-    bool highZero = false, loading = false, ready = false, ended = false;
-    for (size_t at = 0; at < size; at += 4) {
+    bool loading = false, ready = false, ended = false;
+    for (size_t at = 0; at < code.size(); at += 4) {
         UINT op = 0, operand = 0;
         if (!ReadPod(code, at, op)) return false;
         if (ended) {
@@ -46,57 +93,63 @@ bool Decode(const native_shader::Program& program, ComputeProgram& ir)
         } else if ((op & 0xffff0000) == 0xd5800000) {
             if (!native_shader::SkipVectorNop(code, at)) return false;
         } else if ((op & 0xffff0000) == 0xbfa00000 || (op & 0xffff0000) == 0xbf800000) {
-            continue; // s_inst_prefetch / s_nop have no value result
-        } else if (op == 0xbe850380) {
-            highZero = true; // s_mov_b32 s5, 0
-        } else if ((op & 0xfe01fe00) == 0x7e000200) {
-            const UINT src = op & 511, dst = (op >> 17) & 255;
-            if (src >= 128 && src <= 192) vgpr[dst] = src - 128;
-            else if (src >= 193 && src <= 208) vgpr[dst] = 192u - src;
-            else if (src == 255 && ReadPod(code, at + 4, vgpr[dst])) at += 4;
-            else return false;
-            initialized[dst] = true;
-        } else if (op == 0xf4080002) {
-            // s_load_dwordx4 s[0:3], s[4:5], 0. Require a matching table
-            // range and used-resource declaration before treating it as a UAV.
-            if (!highZero || loading || !ReadPod(code, at + 4, operand) || operand != 0xfa000000 ||
-                resources != 1 || ranges != 1 || x*y*z != 1) return false;
-            std::array<UINT, 5> range{}, binding{};
-            ReadPod(p, layout, range);
-            ReadPod(p, used, binding);
-            if (layout < record + 136 || used < record + 136 ||
-                (layout + 20 > start && layout < start + size) ||
-                (used + 20 > start && used < start + size) ||
-                range[0] != 3 || range[1] || range[2] != 1 || (range[4] & 0xffff00ff) != 4 ||
-                binding[0] != 0x303 || binding[1] || binding[2] != range[3] ||
-                binding[4] != ((range[4] << 8) | 4)) return false;
-            ir.bindingStride = binding[3];
-            ir.reg = range[3];
-            ir.slot = range[4] >> 8;
+            continue;
+        } else if ((op & 0xff80ff00) == 0xbe800300 || (op & 0xfe01fe00) == 0x7e000200) {
+            const bool scalar = (op >> 31) != 0;
+            const UINT src = op & (scalar ? 255 : 511);
+            const UINT dst = scalar ? (op >> 16) & 127 : (op >> 17) & 255;
+            Scalar value{Origin::Constant};
+            if (src < sgpr.size()) {
+                value = sgpr[src];
+                if (value.origin == Origin::Undefined || value.origin == Origin::Descriptor) return false;
+            } else if (src == 255) {
+                if (!ReadPod(code, at + 4, value.bits)) return false;
+                at += 4;
+            } else if (src >= 256 && initialized[src - 256]) {
+                value.bits = vgpr[src - 256];
+            } else if (!native_shader::InlineBits(src, value.bits)) return false;
+            if (scalar) {
+                if (dst >= sgpr.size() || sgpr[dst].origin == Origin::Descriptor) return false;
+                sgpr[dst] = value;
+            } else {
+                if (value.origin != Origin::Constant) return false;
+                vgpr[dst] = value.bits;
+                initialized[dst] = true;
+            }
+        } else if ((op & 0xffffe000) == 0xf4080000) {
+            const UINT base = (op & 63) * 2, dst = (op >> 6) & 127;
+            if (loading || !ReadPod(code, at + 4, operand) || operand != 0xfa000000 ||
+                base + 1 >= sgpr.size() || sgpr[base].origin != Origin::Table ||
+                sgpr[base+1].origin != Origin::Constant || sgpr[base+1].bits ||
+                (dst & 3) || dst + 4 > sgpr.size()) return false;
+            for (UINT i = 0; i < 4; ++i) sgpr[dst+i] = {Origin::Descriptor, i};
             loading = true;
             at += 4;
         } else if (op == 0xbf8cc07f && loading) {
             ready = true; // s_waitcnt lgkmcnt(0)
         } else if ((op & 0xfff0f000) == 0xe0700000) {
-            // Offset-only BUFFER_STORE_DWORD{,X2,X4,X3}. No address VGPR,
-            // format conversion, coherency override or dynamic scalar offset.
-            if (!ready || ir.width || !ReadPod(code, at + 4, operand) ||
-                (operand & 0xffff00ff) != 0x80000000 || (op & 3)) return false;
+            // Offset-only BUFFER_STORE_DWORD{,X2,X4,X3}. Snapshot all
+            // components before a later instruction reuses any VGPR.
+            if (!ready || !ReadPod(code, at + 4, operand) ||
+                (operand & 0xffe000ff) != 0x80000000 || (op & 3)) return false;
+            const UINT resource = ((operand >> 16) & 31) * 4;
+            if (resource >= sgpr.size() || sgpr[resource].origin != Origin::Descriptor) return false;
             constexpr UINT widths[] = {1, 2, 4, 3};
-            ir.width = widths[(op >> 18) & 3];
-            ir.offset = op & 4095;
+            Store store{op & 4095, widths[(op >> 18) & 3]};
             const UINT base = (operand >> 8) & 255;
-            if (base + ir.width > 256) return false;
-            for (UINT i = 0; i < ir.width; ++i) {
+            if (base + store.width > 256) return false;
+            for (UINT i = 0; i < store.width; ++i) {
                 if (!initialized[base + i]) return false;
-                ir.values[i] = vgpr[base + i];
+                store.values[i] = vgpr[base + i];
             }
+            ir.endByte = (std::max)(ir.endByte, store.offset + store.width * 4);
+            ir.stores.push_back(store);
             at += 4;
         } else {
-            return false; // no partial compilation or substitute shader
+            return false;
         }
     }
-    return ended && (ir.width ? resources == 1 : !resources && !loading);
+    return ended && (program.resources ? !ir.stores.empty() : !loading);
 }
 
 // Guest PSV0 carries the logical resource type. FSSM specifies the
@@ -105,7 +158,7 @@ bool Decode(const native_shader::Program& program, ComputeProgram& ir)
 // the view to bytes and retains the original stride for dispatch validation.
 bool ResolveStore(Bytes psv, Bytes root, ComputeProgram& ir)
 {
-    if (!ir.width) return true;
+    if (!ir.endByte) return true;
     if (psv.empty()) {
         // Without reflection, only the exact direct register ABI is known.
         return ir.bindingStride == 1 && HasComputeUavTable(root, ir.slot, 0, ir.reg, true);
@@ -124,7 +177,7 @@ bool ResolveStore(Bytes psv, Bytes root, ComputeProgram& ir)
         if (ir.bindingStride != 1) return false;
     } else if (binding[0] == 8 && binding[4] == 12) {
         if (!ir.bindingStride || ir.bindingStride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES ||
-            ir.bindingStride % 4 || ir.offset + ir.width * 4 > ir.bindingStride) return false;
+            ir.bindingStride % 4 || ir.endByte > ir.bindingStride) return false;
     } else return false;
     ir.indexed = true;
     return true;
@@ -136,7 +189,7 @@ std::string Emit(const ComputeProgram& ir)
     std::string text;
     if (ir.indexed) {
         text = "cbuffer User:register(b0) { uint tableBytes; };\n";
-    } else if (ir.width) {
+    } else if (ir.endByte) {
         text = "RWByteAddressBuffer dst:register(u" + to_string(ir.reg) + ");\n";
     }
     text += "[numthreads(" + to_string(ir.group[0]) + "," + to_string(ir.group[1]) +
@@ -145,11 +198,11 @@ std::string Emit(const ComputeProgram& ir)
         // The recording layer packs the resolved heap slot in guest bytes.
         text += "RWByteAddressBuffer dst=ResourceDescriptorHeap[tableBytes >> 5];";
     }
-    if (ir.width) {
-        const auto suffix = ir.width > 1 ? to_string(ir.width) : "";
-        text += "dst.Store" + suffix + "(" + to_string(ir.offset) + ",uint" + suffix + "(";
-        for (UINT i = 0; i < ir.width; ++i)
-            text += (i ? "," : "") + to_string(ir.values[i]) + "u";
+    for (const auto& store : ir.stores) {
+        const auto suffix = store.width > 1 ? to_string(store.width) : "";
+        text += "dst.Store" + suffix + "(" + to_string(store.offset) + ",uint" + suffix + "(";
+        for (UINT i = 0; i < store.width; ++i)
+            text += (i ? "," : "") + to_string(store.values[i]) + "u";
         text += "));";
     }
     return text + "}";
@@ -179,7 +232,7 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
     if (ir.indexed) {
         auto plan = std::make_shared<cache::TranslatedComputePlan>();
         const auto slot = static_cast<uint8_t>(ir.slot);
-        plan->nativeStore = {ir.bindingStride, ir.offset + ir.width * 4, slot};
+        plan->nativeStore = {ir.bindingStride, ir.endByte, slot};
         plan->threadGroupDimensions = ir.group;
         plan->sourceSha256 = ComputeSha256Array(part.data(), part.size());
         cache::TranslatedShaderRecord stage{};

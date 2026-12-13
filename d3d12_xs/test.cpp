@@ -1455,7 +1455,8 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     using pc_compat::test_fixtures::NativeGraphicsShader;
     const auto nativeVs = NativeGraphicsShader(true, false);
     put(0x18, D3D12_SHADER_BYTECODE{nativeVs.data(), nativeVs.size()});
-    for (int i = 0; i < 3; ++i) {
+    // Revisit both a rejected and a valid stage with fresh caller storage.
+    for (int i : {0, 1, 2, 0, 1}) {
         const auto nativePs = NativeGraphicsShader(false, i == 1, i == 0);
         put(0x30, D3D12_SHADER_BYTECODE{nativePs.data(), nativePs.size()});
         const auto original = bytes;
@@ -5738,6 +5739,18 @@ bool RunWideTableGpuReadback(TestRunState& s)
         }
         if (!runDispatch(kRewriteSlot, value, 9 + i, false, offset)) return false;
     }
+    using pc_compat::test_fixtures::StoreMode;
+    for (auto mode : {StoreMode::Clobber, StoreMode::WrongTable, StoreMode::HighAddress,
+                      StoreMode::MissingWait, StoreMode::WrongResource}) {
+        if (!check(createStore(ReflectedStore(1, 6, 3, 1, 32, 6, mode)) == DXGI_ERROR_UNSUPPORTED &&
+                   !pso, "reject broken table address, descriptor or wait dependency")) return false;
+    }
+    if (!check(SUCCEEDED(createStore(ReflectedStore(0xa867abcd, 6, 3, 1, 32, 6, StoreMode::Multiple))) &&
+               pso, "create aliased multi-store pipeline") ||
+        !runDispatch(kRewriteSlot, 0xa867abcd, 12, false, 0) ||
+        !runDispatch(kRewriteSlot, UINT_MAX, 13, false, 4) ||
+        !runDispatch(kRewriteSlot, 1, 14, false, 8) ||
+        !runDispatch(kRewriteSlot, 0x3f800000, 15, false, 32)) return false;
     // A raw view and a normalized structured view can have the exact same
     // byte span. A mismatch must fail Close, never discard a producer.
     const auto rejectView = [&](UINT stride, UINT count) {
@@ -5754,7 +5767,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
         list->Dispatch(1u, 1u, 1u);
         return list->Close() == E_NOTIMPL;
     };
-    if (!check(rejectView(storeBufferBytes, 1) && rejectView(0, 1),
+    if (!check(rejectView(storeBufferBytes, 1) && rejectView(0, 1) && rejectView(0, 8),
                "reject wrong stride and truncated raw UAV before submission")) return false;
     std::puts("PASS: physical table remap with raw and structured UAV GPU writes");
     return true;

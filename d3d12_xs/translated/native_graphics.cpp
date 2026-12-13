@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <mutex>
+#include <string_view>
 
 namespace pc_compat::native_shader {
 namespace {
@@ -45,11 +47,8 @@ struct Registers {
     std::string Operand(UINT src) const
     {
         if (src >= 256 && src < 512) return names[src-256];
-        if (src >= 128 && src <= 192) return to_string(src-128) + "u";
-        if (src >= 193 && src <= 208) return to_string(192u-src) + "u";
-        constexpr float values[] = {0.5f,-0.5f,1.f,-1.f,2.f,-2.f,4.f,-4.f};
-        if (src >= 240 && src < 248)
-            return to_string(std::bit_cast<UINT>(values[src-240])) + "u";
+        UINT bits = 0;
+        if (InlineBits(src, bits)) return to_string(bits) + "u";
         return {};
     }
 
@@ -241,13 +240,50 @@ bool Lower(const Program& program, Stage stage, std::string& source, UINT& varyi
 bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRow) noexcept
 try {
     if (!bc.pShaderBytecode || (stage != Stage::Vertex && stage != Stage::Pixel)) return false;
+    // Different streams routinely share a stage. A hash chooses a bucket,
+    // but reuse requires equal stage and every byte of the guest container.
+    // No caller pointer, root, PSO or device is retained by this cache.
+    struct Entry {
+        Stage stage{};
+        std::string bytes;
+        HostCode code;
+        UINT row = UINT_MAX;
+    };
+    struct Bucket {
+        std::mutex mutex;
+        std::array<Entry, 4> entries;
+        UINT next = 0;
+    };
+    static std::array<Bucket, 1024> buckets;
+    const std::string_view bytes(static_cast<const char*>(bc.pShaderBytecode), bc.BytecodeLength);
+    auto& bucket = buckets[std::hash<std::string_view>{}(bytes) % buckets.size()];
+    std::unique_lock lock(bucket.mutex);
+    for (const auto& entry : bucket.entries) {
+        if (!entry.bytes.empty() && entry.stage == stage && bytes == entry.bytes) {
+            varyingRow = entry.row;
+            out = entry.code;
+            return out != nullptr;
+        }
+    }
     const auto chunks = compute_detail::ParseDxbcContainer({
         static_cast<const uint8_t*>(bc.pShaderBytecode), bc.BytecodeLength});
     Program program{};
-    if (!chunks.valid || FAILED(Unpack(chunks.dxilChunk, stage, program))) return false;
-    if (program.resources || (stage == Stage::Pixel && !PatchColorExport(program))) return false;
+    if (!chunks.valid) return false;
+    const HRESULT hr = Unpack(chunks.dxilChunk, stage, program);
+    if (FAILED(hr) && hr != DXGI_ERROR_UNSUPPORTED) return false;
     std::string source;
-    return Lower(program, stage, source, varyingRow) && SUCCEEDED(Compile(std::move(source), stage, false, out));
+    UINT row = UINT_MAX;
+    HostCode code;
+    const bool supported = SUCCEEDED(hr) && !program.resources &&
+        (stage != Stage::Pixel || PatchColorExport(program)) && Lower(program, stage, source, row);
+    // Cache deterministic rejections, never compiler or allocation failures.
+    if (supported && FAILED(Compile(std::move(source), stage, false, code))) return false;
+    if (bytes.size() + (code ? code->size() : 0) <= 8192) {
+        bucket.entries[bucket.next++ % bucket.entries.size()] = {stage, std::string(bytes), code, row};
+    }
+    varyingRow = row;
+    out = std::move(code);
+    return supported;
 } catch (...) {
     return false;
 }

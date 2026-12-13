@@ -36,38 +36,58 @@ inline std::vector<uint8_t> PackNativeShader(const std::vector<uint32_t>& raw, u
 
 // Synthetic one-thread program. The literal and register are independent of
 // any title. The descriptor lives at the start of table 0 in user SGPR 4.
+enum class StoreMode { Simple, Multiple, Clobber, WrongTable, HighAddress, MissingWait, WrongResource };
 inline std::vector<uint8_t> NativeStoreShader(uint32_t value, uint32_t reg, bool badOpcode = false,
-    uint32_t stride = 1, uint32_t offset = 0)
+    uint32_t stride = 1, uint32_t offset = 0, StoreMode mode = StoreMode::Simple)
 {
     using Word = uint32_t;
-    constexpr Word record = 112, layout = 256, used = 276, code = 296;
-    const Word instructions[] = {
+    constexpr Word record = 112, layout = 256;
+    const bool multiple = mode != StoreMode::Simple;
+    const Word used = layout + (multiple ? 40 : 20), code = used + 20;
+    std::vector<Word> instructions{
         0xbe850380, 0xf4080002, 0xfa000000, // s5 = 0; load descriptor to s0:3
         0x7e0602ff, value, 0xbf8cc07f,     // v3 = literal; wait for descriptor
         badOpcode ? 0xffffffffu : (0xe0700000u | offset), 0x80000300, // store v3 at byte offset
         0xbf810000, 0xbf9f0000
     };
-    std::vector<Word> raw((16 + code + sizeof(instructions)) / 4);
+    if (multiple) {
+        // Alias s5 into s2, load to s8:11, and reuse v0 after a vector store.
+        instructions = {
+            mode == StoreMode::WrongTable ? 0xbe820304u : 0xbe820305u,
+            mode == StoreMode::HighAddress ? 0xbe830381u : 0xbe830380u,
+            0xf4080201, 0xfa000000, 0xbe8603ff, value, 0x7e000206,
+            0x7e0202c1, 0x7e040281,
+            mode == StoreMode::MissingWait ? 0xbf800000u : 0xbf8cc07fu,
+            0xe07c0000, mode == StoreMode::WrongResource ? 0x80000000u : 0x80020000u,
+            mode == StoreMode::Clobber ? 0xbe880380u : 0xbe8603f2u,
+            0x7e000206, 0xe0700000u | offset, 0x80020000, 0xbf810000
+        };
+    }
+    const auto bytes = static_cast<Word>(instructions.size() * sizeof(Word));
+    std::vector<Word> raw((16 + code + bytes) / 4);
     raw[0] = 0x4d535346;
     raw[1] = 0x101;
-    raw[2] = code + sizeof(instructions);
+    raw[2] = code + bytes;
     Word* p = raw.data() + 4;
     p[0] = 6;
     for (int i = 2; i < 24; ++i) p[i] = 0xdeadbeef;
     p[24] = record;
     Word* r = p + record/4;
     r[0] = code;
-    r[2] = sizeof(instructions);
+    r[2] = bytes;
     r[10] = layout;
     r[12] = used;
-    r[14] = r[15] = 1;
+    r[14] = multiple ? 2 : 1;
+    r[15] = 1;
     r[20] = (6u << 20) | 4;
-    r[30] = 138;
+    r[30] = multiple ? 140 : 138;
     r[31] = r[32] = r[33] = 1;
-    const Word range[]{3, 0, 1, reg, 4}, access[]{0x303, 0, reg, stride, 0x404};
-    std::memcpy(p + layout/4, range, sizeof(range));
+    const Word table = multiple ? 5 : 4;
+    const Word range[]{3, 0, 1, reg, table}, access[]{0x303, 0, reg, stride, (table << 8) | 4};
+    if (multiple) p[layout/4] = 4; // unused immediate sampler
+    std::memcpy(p + (used-20)/4, range, sizeof(range));
     std::memcpy(p + used/4, access, sizeof(access));
-    std::memcpy(p + code/4, instructions, sizeof(instructions));
+    std::memcpy(p + code/4, instructions.data(), bytes);
 
     return PackNativeShader(raw, 5);
 }
@@ -75,9 +95,9 @@ inline std::vector<uint8_t> NativeStoreShader(uint32_t value, uint32_t reg, bool
 // Add independent guest reflection. The table register is intentionally
 // different from the caller root and must agree with the FSSM resource.
 inline std::vector<uint8_t> ReflectedStore(uint32_t value, uint32_t reg, uint32_t space,
-    uint32_t stride, uint32_t offset, uint32_t declared)
+    uint32_t stride, uint32_t offset, uint32_t declared, StoreMode mode = StoreMode::Simple)
 {
-    const auto base = NativeStoreShader(value, reg, false, stride, offset);
+    const auto base = NativeStoreShader(value, reg, false, stride, offset, mode);
     if (base.empty()) return {};
     const uint32_t psv[]{
         0x30565350, 88, 52, 0, 0, 0, 0, 0, UINT32_MAX, 5, 0, 0, 1, 1, 1, 0,
