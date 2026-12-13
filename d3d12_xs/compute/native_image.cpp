@@ -80,8 +80,9 @@ bool ReadBindings(const native_shader::Program& program, Bytes psv, Bytes root,
                 view.kind = Kind::Texture2D;
                 rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                 out.flags |= kShaderTableAccessTextureSrv;
-            } else if (b[0]==0x303 && b[3]==4 && (b[4]&255)==8 && type==6 && (shape==1 || shape==4)) {
-                view.kind = shape==1 ? Kind::Line : Kind::Volume;
+            } else if (b[0]==0x303 && b[3]==4 && (b[4]&255)==8 && type==6 &&
+                       (shape==1 || shape==2 || shape==4)) {
+                view.kind = shape==1 ? Kind::Line : shape==2 ? Kind::Surface : Kind::Volume;
                 rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 out.flags |= kShaderTableAccessTextureUav;
             } else continue;
@@ -101,8 +102,8 @@ bool ReadBindings(const native_shader::Program& program, Bytes psv, Bytes root,
 enum Value : int { Unknown = -1, Data = -2, Table = -3, Zero = -4, Predicate = -5 };
 struct State {
     std::array<int, 108> s;
-    std::bitset<256> v;
-    bool scc = false;
+    std::bitset<256> v, uniform;
+    bool scc = false, uniformScc = false;
     State() { s.fill(Unknown); }
 
     void Merge(const State& other)
@@ -113,7 +114,9 @@ struct State {
             s[i] = word(s[i]) && word(other.s[i]) ? Data : Unknown;
         }
         v &= other.v;
+        uniform &= other.uniform;
         scc &= other.scc;
+        uniformScc &= other.uniformScc;
     }
 };
 
@@ -153,6 +156,7 @@ struct Emitter {
     void Put(UINT dst, std::string rhs)
     {
         state.v.set(dst);
+        state.uniform.reset(dst);
         if (masked) body += "if(active) ";
         body += V(dst)+"="+rhs+";\n";
     }
@@ -205,14 +209,26 @@ struct Emitter {
     {
         const UINT arg = Next(), data = (arg>>8)&255, addr = arg&255, base = ((arg>>16)&31)*4;
         UINT index = 0;
-        if ((op&0xfffff0ff)==0xf0001008 && !(arg&0xbfe00000)) {
+        const bool separate = (op&2)!=0;
+        const bool mip = (op&0x40000)!=0;
+        if ((op&0xfffbf0fd)==0xf0001008 && !(arg&0xbfe00000)) {
             const UINT mask = (op>>8)&15;
-            if (!mask || !Descriptor(base,8,Kind::Texture2D,index)) return false;
+            const bool packed = (arg>>30)!=0;
+            const bool srv = Descriptor(base,8,Kind::Texture2D,index);
+            if (!mask || (!srv && (mip || !Descriptor(base,8,Kind::Surface,index))) ||
+                (packed && (separate || mip))) return false;
+            const UINT nsa = separate ? Next() : 0;
+            if (nsa>>(mip ? 16 : 8)) return false;
+            const UINT y = separate ? nsa&255 : addr+1, level = separate ? nsa>>8 : addr+2;
             const std::string x = Read(256+addr,0);
-            const std::string xy = arg>>30 ? "uint2("+x+"&65535u,"+x+">>16)" :
-                                             "uint2("+x+","+Read(257+addr,0)+")";
+            const std::string xy = packed ? "uint2("+x+"&65535u,"+x+">>16)" :
+                                            "uint2("+x+","+Read(256+y,0)+")";
+            const std::string lod = mip ? Read(256+level,0) : "0";
             const auto name = "texel"+to_string(temp++);
-            body += "uint4 "+name+"=asuint(r"+to_string(index)+".Load(int3("+xy+",0)));\n";
+            // Address VGPRs may alias the data destination. Evaluate the
+            // complete load once before publishing its packed components.
+            const auto coords = srv ? "int3("+xy+","+lod+")" : xy;
+            body += "uint4 "+name+"=asuint(r"+to_string(index)+".Load("+coords+"));\n";
             UINT dst = data;
             for (UINT i=0; i<4; ++i) if (mask & (1u<<i)) {
                 if (dst>=256) return false;
@@ -220,14 +236,20 @@ struct Emitter {
             }
             return valid;
         }
-        const bool line = op==0xf0201f00;
-        if ((!line && op!=0xf0201f10 && op!=0xf0201f12) || (arg&0xffe00000) || data>252 ||
-            !Descriptor(base,8,line ? Kind::Line : Kind::Volume,index)) return false;
-        const UINT nsa = op&2 ? Next() : 0;
-        if (nsa>>16 || (!line && !(op&2) && addr>253)) return false;
-        const UINT y = op&2 ? nsa&255 : addr+1, z = op&2 ? nsa>>8 : addr+2;
-        const std::string coords = line ? Read(256+addr,0) :
-            "uint3("+Read(256+addr,0)+","+Read(256+y,0)+","+Read(256+z,0)+")";
+        Kind target;
+        switch (op) {
+        case 0xf0201f00: target=Kind::Line; break;
+        case 0xf0201f08: case 0xf0201f0a: target=Kind::Surface; break;
+        case 0xf0201f10: case 0xf0201f12: target=Kind::Volume; break;
+        default: return false;
+        }
+        if ((arg&0xffe00000) || data>252 || !Descriptor(base,8,target,index)) return false;
+        const UINT nsa = separate ? Next() : 0;
+        if (nsa>>(target==Kind::Volume ? 16 : 8)) return false;
+        const UINT y = separate ? nsa&255 : addr+1, z = separate ? nsa>>8 : addr+2;
+        std::string coords = Read(256+addr,0);
+        if (target==Kind::Surface) coords="uint2("+coords+","+Read(256+y,0)+")";
+        if (target==Kind::Volume) coords="uint3("+coords+","+Read(256+y,0)+","+Read(256+z,0)+")";
         if (masked) body += "if(active) ";
         body += "r"+to_string(index)+"["+coords+"]=asfloat(uint4(";
         for (UINT i=0; i<4; ++i) body += (i ? "," : "")+Read(256+data+i,0);
@@ -267,9 +289,23 @@ struct Emitter {
             return word;
         };
         const auto first = value(a,1);
+        const auto uniform = [&](UINT reg) { return reg<256 || state.uniform[reg-256]; };
+        const bool uniformInputs = !masked && uniform(a) &&
+            (single || uniform(extended ? b : 256+((op>>9)&255))) &&
+            (kind!=0x14b && kind!=0x157 || uniform(c)) &&
+            (kind!=0x11f && kind!=0x12b || state.uniform[dst]);
         if (kind==0x181) {
             if (clamp || scale || absMask || neg) return false;
             Put(dst,first);
+            if (uniformInputs) state.uniform.set(dst);
+            return valid;
+        }
+        if (kind==0x182) {
+            // Readfirstlane of an unmasked scalar broadcast is independent
+            // of the host wave partition. Reject non-uniform sources.
+            if (a<256 || !state.uniform[a-256] || dst>=106 || neg || absMask || clamp || scale) return false;
+            state.s[dst]=Data;
+            body += S(dst)+"="+first+";\n";
             return valid;
         }
         const std::string x = "asfloat("+first+")";
@@ -279,7 +315,8 @@ struct Emitter {
         if (kind<0x100) {
             // On gfx10 a CMPX writes EXEC directly. A regular comparison
             // only writes a predicate, clearing bits for inactive lanes.
-            const bool update = (kind&16)!=0, integer = (kind&0xe0)==0xc0;
+            const bool update = (kind&16)!=0, signedInt = (kind&0xe0)==0x80;
+            const bool integer = signedInt || (kind&0xe0)==0xc0;
             if ((kind>=32 && !integer) || clamp || scale || (extended && (c || (neg&4) || (absMask&4))) ||
                 (integer && (absMask || neg)) ||
                 (update ? (extended && dst!=126) : (dst>106 || (dst&1)))) return false;
@@ -288,7 +325,8 @@ struct Emitter {
                                relation==4 ? ">" : relation==5 ? "!=" : relation==6 ? ">=" :
                                relation==12 ? "<=" : relation==13 ? "==" : nullptr;
             if (!test || (integer && relation>6)) return false;
-            expr = (integer ? first : x)+test+(integer ? second : y);
+            if (signedInt) expr = "asint("+first+")"+test+"asint("+second+")";
+            else expr = (integer ? first : x)+test+(integer ? second : y);
             if (!integer && relation==5)
                 expr = "("+x+"<"+y+"||"+x+">"+y+")"; // ordered not equal
             if (relation>=12) expr = "!("+expr+")";
@@ -321,6 +359,12 @@ struct Emitter {
         case 0x108: expr=x+"*"+y; break;
         case 0x10f: expr="min("+x+","+y+")"; break;
         case 0x110: expr="max("+x+","+y+")"; break;
+        case 0x116: case 0x11a: case 0x11b: case 0x11c: case 0x125: case 0x127:
+            if (absMask || neg || clamp || scale || (extended && c)) return false;
+            if (kind==0x116 || kind==0x11a)
+                Put(dst,second+(kind==0x116 ? ">>(" : "<<(")+first+"&31u)");
+            else Put(dst,second+(kind==0x11b ? "&" : kind==0x11c ? "|" : kind==0x125 ? "+" : "-")+first);
+            return valid;
         case 0x11f:
         case 0x12b:
             if (!state.v[dst]) return false;
@@ -333,6 +377,12 @@ struct Emitter {
         case 0x14b: expr="mad("+x+","+y+",asfloat("+value(c,4)+"))"; break;
         case 0x157: expr="median3("+x+","+y+",asfloat("+value(c,4)+"))"; break;
         case 0x186: expr="float("+first+")"; break;
+        case 0x187: case 0x188:
+            if (clamp || scale) return false;
+            Put(dst,kind==0x187 ? "uint("+x+")" : "asuint(int("+x+"))");
+            if (uniformInputs) state.uniform.set(dst);
+            return valid;
+        case 0x191: expr="float("+first+"&255u)"; break;
         case 0x1a1: expr="trunc("+x+")"; break;
         case 0x1a5: expr="exp2("+x+")"; break;
         case 0x1a7: expr="log2("+x+")"; break;
@@ -345,6 +395,7 @@ struct Emitter {
         if (scale) expr="("+expr+")*"+(scale==1 ? "2.0" : scale==2 ? "4.0" : "0.5");
         if (clamp) expr="saturate("+expr+")";
         Put(dst,"asuint("+expr+")");
+        if (uniformInputs) state.uniform.set(dst);
         return valid;
     }
 
@@ -383,6 +434,58 @@ struct Emitter {
         return true;
     }
 
+    std::string PredicateSource(UINT src)
+    {
+        if (src==126) return "active";
+        if (src==128) return "false";
+        if (src==193) return "true";
+        if (src<=106 && !(src&1) && state.s[src]==Predicate && state.s[src+1]==Predicate)
+            return Mask(src);
+        valid=false;
+        return {};
+    }
+
+    bool ScalarBinary(UINT op)
+    {
+        const UINT kind=(op>>23)&127, dst=(op>>16)&127, a=op&255, b=(op>>8)&255;
+        if (kind==11 || kind==15 || kind==17 || kind==19 || kind==21) {
+            if ((dst>106 && dst!=126) || (dst&1)) return false;
+            const auto left=PredicateSource(a), right=PredicateSource(b);
+            std::string result;
+            if (kind==11) {
+                if (!state.scc || !state.uniformScc) return false;
+                result="scc?"+left+":"+right;
+            } else {
+                result=left+(kind==15 ? "&&" : kind==17 ? "||" : kind==19 ? "!=" : "&&!")+right;
+            }
+            const auto target=dst==126 ? std::string("active") : Mask(dst);
+            if (dst==126) masked=true;
+            else state.s[dst]=state.s[dst+1]=Predicate;
+            body += target+"="+result+";\n";
+            if (kind!=11) {
+                body += "scc="+target+";\n";
+                state.scc=true;
+                state.uniformScc=false;
+            }
+            return valid;
+        }
+        if (dst>=106 || (kind!=2 && kind!=14 && kind!=30)) return false;
+        const UINT literal = a==255 || b==255 ? Next() : 0;
+        const auto left=Read(a,literal), right=Read(b,literal);
+        if (kind==2) {
+            // Overflow is evaluated before an aliased input is overwritten.
+            const std::string sum="sum"+to_string(temp++);
+            body += "uint "+sum+"="+left+"+"+right+";scc=((("+left+"^"+sum+")&("+
+                    right+"^"+sum+"))>>31)!=0;"+S(dst)+"="+sum+";\n";
+        } else {
+            body += S(dst)+"="+left+(kind==14 ? "&"+right : "<<("+right+"&31u)")+";";
+            body += "scc="+S(dst)+"!=0;\n";
+        }
+        state.s[dst]=Data;
+        state.scc=state.uniformScc=true;
+        return valid;
+    }
+
     bool Instruction(UINT op)
     {
         if ((op>>16)==0xbf8c || (op>>16)==0xbf80 || (op>>16)==0xbfa0) return true;
@@ -399,13 +502,17 @@ struct Emitter {
             } else return false;
             return true;
         }
-        if ((op&0xffffff00)==0x8afe7e00) {
-            // S_ANDN2_B64 EXEC, saved, EXEC selects the other arm.
-            const UINT src = op&255;
-            if (src>106 || (src&1) || state.s[src]!=Predicate || state.s[src+1]!=Predicate) return false;
+        if ((op&0xff80ff00)==0xbe802400) {
+            const UINT dst=(op>>16)&127;
+            if (dst>=106 || (dst&1)) return false;
+            const auto next="next"+to_string(temp++);
+            // The saved EXEC destination may alias the mask source.
+            body += "bool "+next+"=active&&"+PredicateSource(op&255)+";"+Mask(dst)+
+                    "=active;active="+next+";scc=active;\n";
+            state.s[dst]=state.s[dst+1]=Predicate;
             masked = state.scc = true;
-            body += "active="+Mask(src)+"&&!active;scc=active;\n";
-            return true;
+            state.uniformScc=false;
+            return valid;
         }
         if ((op&0xff80ff00)==0xbe800300) {
             const UINT dst = (op>>16)&127, src = op&255;
@@ -418,22 +525,14 @@ struct Emitter {
             }
             return valid;
         }
-        if ((op>>16)==0xbf06) {
+        if ((op>>16)==0xbf06 || (op>>16)==0xbf0a) {
             const auto left = Read(op&255,0), right = Read((op>>8)&255,0);
             if ((op&255)==255 || ((op>>8)&255)==255) return false;
-            body += "scc="+left+"=="+right+";\n";
-            state.scc = true;
+            body += "scc="+left+((op>>16)==0xbf06 ? "==" : "<")+right+";\n";
+            state.scc=state.uniformScc=true;
             return valid;
         }
-        if ((op&0xffff00ff)==0x87ea007e) {
-            // Retain one boolean per lane and reduce only at a branch.
-            const UINT src = (op>>8)&255;
-            if (src>106 || (src&1) || state.s[src]!=Predicate || state.s[src+1]!=Predicate) return false;
-            body += "mask[106]=active&&"+Mask(src)+";scc=mask[106];\n";
-            state.s[106]=state.s[107]=Predicate;
-            state.scc=true;
-            return true;
-        }
+        if (op>>30==2 && op>>28!=11) return ScalarBinary(op);
         if (op>>26==0x3d) return ScalarLoad(op);
         if (op>>26==0x3c) return Image(op);
         if (op>>26==0x35 || !(op>>31)) return Vector(op);
@@ -512,6 +611,7 @@ struct Emitter {
             out.source += type==Kind::Constants ? "ConstantBuffer<Constants> " :
                           type==Kind::Structured ? "ByteAddressBuffer " :
                           type==Kind::Line ? "RWTexture1D<float4> " :
+                          type==Kind::Surface ? "RWTexture2D<float4> " :
                           type==Kind::Volume ? "RWTexture3D<float4> " : "Texture2D<float4> ";
             out.source += "r"+to_string(i)+"=ResourceDescriptorHeap[(tableBytes>>5)+"+to_string(i)+"];\n";
         }

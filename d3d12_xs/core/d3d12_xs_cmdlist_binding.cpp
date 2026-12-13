@@ -338,7 +338,8 @@ static bool MatchesNativeImages(
             bridge.InspectCpuMirrorSrv(token, desc, resource);
             if (!resource || desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
                 srv_backing::IsIntegerUmaSrvFormat(desc.Format)) return false;
-        } else if (views[i].kind == Kind::Line || views[i].kind == Kind::Volume) {
+        } else if (views[i].kind == Kind::Line || views[i].kind == Kind::Surface ||
+                   views[i].kind == Kind::Volume) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
             if (lease) {
                 if (!lease->HasPublishedUavBindings()) return false;
@@ -350,6 +351,7 @@ static bool MatchesNativeImages(
             } else if (bridge.InspectStagedGpuUav(handle + i*sizeof(token), visible, desc, resource)
                        != ScarlettDescriptorBridge::UavMirrorInspection::Resource) return false;
             const auto dim = views[i].kind == Kind::Line ? D3D12_UAV_DIMENSION_TEXTURE1D :
+                             views[i].kind == Kind::Surface ? D3D12_UAV_DIMENSION_TEXTURE2D :
                                                           D3D12_UAV_DIMENSION_TEXTURE3D;
             if (desc.ViewDimension != dim ||
                 srv_backing::IsIntegerUmaSrvFormat(desc.Format)) return false;

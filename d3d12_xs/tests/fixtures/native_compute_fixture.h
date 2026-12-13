@@ -158,19 +158,10 @@ inline std::vector<uint8_t> VolumeShader(uint32_t jump = 1, uint32_t shape = 4)
     return WithComputeReflection(PackNativeShader(raw,5),3,6,6,shape,4);
 }
 
-// Two independent guest wave64s. The second wave skips an entire region
-// that contains another vote. All lanes reconverge before the final store.
-inline std::vector<uint8_t> MaskedLineShader(uint32_t stride=16, uint32_t restore=12)
+template<size_t N>
+inline std::vector<uint8_t> TwoViewShader(const uint32_t (&words)[N], uint32_t stride, bool surface)
 {
     constexpr uint32_t code = 336;
-    const uint32_t words[]{
-        0xbe850380, 0xf4080202, 0xfa000000, 0xf40c0002, 0xfa000020,
-        0xbf8cc07f, 0xf4200404, 0xfa00000c, 0xbf8cc07f,
-        0x7e0202f2, 0xbe8c047e, 0x7da800a0, // v1=1, save EXEC, EXEC &= (32 > x)
-        0xbf880004, 0x7e020210, 0x8afe7e0c, // first 32 read the SRV, invert
-        0xbf880001, 0x7e0202f4, 0xbefe0400u|restore, // next 32 write 2
-        0x7e040d00, 0x7e0602f2, 0x7e0802f2, 0xf0201f00, 0x00000100, 0xbf810000
-    };
     std::vector<uint32_t> raw((16+code+sizeof(words))/4);
     raw[0]=0x4d535346;
     raw[1]=0x101;
@@ -186,17 +177,46 @@ inline std::vector<uint8_t> MaskedLineShader(uint32_t stride=16, uint32_t restor
     r[12]=296;
     r[14]=r[15]=2;
     r[20]=7;
-    r[30]=10;
-    r[31]=128;
-    r[32]=r[33]=1;
-    const uint32_t tables[]{3,0,1,7,4, 3,8,1,6,4, 0x300,0,7,stride,0x404, 0x303,8,6,4,0x408};
+    r[30]=surface ? 0x80a : 10;
+    r[31]=surface ? 4 : 128;
+    r[32]=surface ? 4 : 1;
+    r[33]=1;
+    const uint32_t tables[]{3,0,1,7,4, 3,8,1,6,4, 0x300,0,7,stride,surface ? 0x408u : 0x404u,
+                            0x303,8,6,4,0x408};
     std::memcpy(p+64,tables,sizeof(tables));
     std::memcpy(p+code/4,words,sizeof(words));
     const uint32_t psv[]{
-        0x30565350,112,52,0,0,0,0,0,UINT32_MAX,5,0,0,128,1,1,0,
-        2,24, 5,3,7,7,12,0, 6,3,6,6,1,0
+        0x30565350,112,52,0,0,0,0,0,UINT32_MAX,5,0,0,r[31],r[32],1,0,
+        2,24, surface ? 3u : 5u,3,7,7,surface ? 2u : 12u,0, 6,3,6,6,surface ? 2u : 1u,0
     };
     return AttachComputePsv(PackNativeShader(raw,5),psv);
+}
+
+// Two independent guest wave64s. The second wave skips an entire region
+// that contains another vote. All lanes reconverge before the final store.
+inline std::vector<uint8_t> MaskedLineShader(uint32_t stride=16, uint32_t restore=12)
+{
+    const uint32_t words[]{
+        0xbe850380, 0xf4080202, 0xfa000000, 0xf40c0002, 0xfa000020,
+        0xbf8cc07f, 0xf4200404, 0xfa00000c, 0xbf8cc07f,
+        0x7e0202f2, 0xbe8c047e, 0x7da800a0, // v1=1, save EXEC, EXEC &= (32 > x)
+        0xbf880004, 0x7e020210, 0x8afe7e0c, // first 32 read the SRV, invert
+        0xbf880001, 0x7e0202f4, 0xbefe0400u|restore, // next 32 write 2
+        0x7e040d00, 0x7e0602f2, 0x7e0802f2, 0xf0201f00, 0x00000100, 0xbf810000
+    };
+    return TwoViewShader(words,stride,false);
+}
+
+// Read the input with x and y transposed. The address operands are
+// explicitly encoded, so treating either address as consecutive fails.
+inline std::vector<uint8_t> TransposeShader(uint32_t y=0)
+{
+    const uint32_t words[]{
+        0xbe850380, 0xf40c0202, 0xfa000000, 0xf40c0002, 0xfa000020,
+        0xbf8cc07f, 0xf0001f0a, 0x00020401, y, 0xbf8c3f70,
+        0xf0201f0a, 0x00000400, 1, 0xbf810000
+    };
+    return TwoViewShader(words,4,true);
 }
 
 } // namespace pc_compat::test_fixtures

@@ -256,7 +256,9 @@ The [image frontend](../d3d12_xs/compute/native_image.cpp) checks the
 physical FSSM layout against PSV0 and the registered root table. One root
 parse validates all used ranges. The frontend lowers forward branches,
 constant and structured scalar loads, vector arithmetic, 2D texture loads
-and 1D or 3D float4 stores. The recorder checks the leased SRV, UAV and CBV
+and 1D, 2D or 3D float4 stores. Image loads accept an explicit mip on SRVs
+and the selected mip on UAVs. Non-sequential coordinate words are checked
+before reading or overwriting any register. The recorder checks the leased SRV, UAV and CBV
 views, including original structured strides and lazy textures already
 published in the access summary.
 
@@ -264,8 +266,9 @@ Comparisons can update a predicate or narrow the active lane mask. Saving,
 inverting and restoring that mask controls vector writes. Each guest wave64
 has a separate group-shared vote across two 32-lane host waves. All lanes
 reach the barriers outside conditional blocks, even when one guest wave
-skips a nested branch. The wide-table GPU test checks a 64-texel volume
-and a 128-texel line with separate wave decisions and a structured SRV.
+skips a nested branch. The wide-table GPU test checks a 64-texel volume,
+a 128-texel line with separate wave decisions and a structured SRV, and
+a transposed 4×4 texture with distinct values in each channel.
 
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and

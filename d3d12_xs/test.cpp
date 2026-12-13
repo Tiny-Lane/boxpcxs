@@ -5873,6 +5873,55 @@ bool RunWideTableGpuReadback(TestRunState& s)
     pixels->Unmap(0,nullptr);
     if (!check(exact, "two independent wave64 masks and structured SRV read")) return false;
     std::puts("PASS: native 1D store, independent wave64 votes and EXEC restore, all 128 texels");
+    if (!check(createStore(TransposeShader(0x100))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               SUCCEEDED(createStore(TransposeShader())) && pso, "2D address operand bounds")) return false;
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = td.Height = 4;
+    ComPtr<ID3D12Resource> input, output;
+    if (FAILED(desktop->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&td,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&output)))) return false;
+    td.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (FAILED(desktop->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&td,
+            D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&input))) || FAILED(copy.BeginRecording())) return false;
+    // Use the existing canary upload at a 256-byte pitch. The 16 texels
+    // have distinct bit patterns in each of their four channels.
+    dst.PlacedFootprint.Footprint = {td.Format,4,4,1,256};
+    src.pResource = input.Get();
+    dst.pResource = uploadPool.Get();
+    copy.List()->CopyTextureRegion(&src,0,0,0,&dst,nullptr);
+    const auto inputBarrier = TransitionBarrier(input.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    copy.List()->ResourceBarrier(1,&inputBarrier);
+    if (FAILED(copy.SubmitAndWait())) return false;
+    D3D12_SHADER_RESOURCE_VIEW_DESC readView{};
+    readView.Format = td.Format;
+    readView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    readView.Texture2D.MipLevels = 1;
+    readView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    createSRV(titleDeviceVoid,input.Get(),&readView,slotHandle(kRewriteSlot));
+    image.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    titleDevice->CreateUnorderedAccessView(output.Get(),nullptr,&image,slotHandle(kRewriteSlot+1));
+    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),pso.Get()))) return false;
+    setRoot(list.Get(),root.Get());
+    setHeaps(list.Get(),1,tables);
+    setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot}*increment);
+    list->Dispatch(1,1,1);
+    if (!check(SUCCEEDED(list->Close()) && submitAndWait(18), "submit native transpose")) return false;
+    if (FAILED(copy.BeginRecording())) return false;
+    const auto outputBarrier = TransitionBarrier(output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+    copy.List()->ResourceBarrier(1,&outputBarrier);
+    src.pResource = output.Get();
+    dst.pResource = pixels.Get();
+    copy.List()->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    if (FAILED(copy.SubmitAndWait()) || FAILED(pixels->Map(0,nullptr,&mapped))) return false;
+    for (UINT y=0; y<4; ++y) for (UINT x=0; x<4; ++x) {
+        const auto* observed = static_cast<const uint8_t*>(mapped)+256*y+16*x;
+        exact &= std::memcmp(observed,canaries.data()+64*x+4*y,16) == 0;
+    }
+    pixels->Unmap(0,nullptr);
+    if (!check(exact,"non-sequential 2D coordinates")) return false;
+    std::puts("PASS: native Texture2D load and transposed UAV store, all 16 RGBA texels");
     return true;
 }
 
