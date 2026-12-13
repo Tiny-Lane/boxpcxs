@@ -411,18 +411,17 @@ HRESULT TryCreateNativeComputeX(
     // Own the host bytecode across all driver attempts. The proxy below
     // must still return the guest descriptor to the application.
     auto hostDesc = desc;
-    translated_shader_cache::DxilBytecode translated;
+    compute_detail::NativeComputeOutput translated{};
     std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary> library;
     if (native) {
         try {
             const auto chunks = compute_detail::ParseDxbcContainer({
                 static_cast<const uint8_t*>(desc.CS.pShaderBytecode), desc.CS.BytecodeLength});
-            std::shared_ptr<const std::vector<uint8_t>> code;
             const auto status = compute_detail::TranslateNativeCompute(
-                chunks.dxilChunk, root, outTr.inspection, code);
+                self->desktop.Get(), chunks, root, outTr.inspection, translated);
             if (FAILED(status)) return status;
-            translated = {code, *code};
-            hostDesc.CS = {translated.data(), translated.size()};
+            if (translated.root) hostDesc.pRootSignature = translated.root.Get();
+            hostDesc.CS = {translated.code.data(), translated.code.size()};
             const auto fast = device_detail::GetOrCreateDeviceFastStateShared(self);
             if (fast && fast->psoState) library = fast->psoState->EnsureLibrary(self->desktop.Get());
             hostDesc.Flags = device_detail::TranslateScarlettPipelineStateFlags(desc.Flags);
@@ -430,7 +429,11 @@ HRESULT TryCreateNativeComputeX(
             return E_OUTOFMEMORY;
         }
     }
-    pc_compat::ParseComputeShaderPsv0Counts(hostDesc.CS, outTr.inspection.psv0);
+    // Validate the exact serialized root sent to the driver. The registry
+    // separately retains the caller root to verify it at recording time.
+    const auto hostRoot = translated.rootBytes ? std::span<const uint8_t>(*translated.rootBytes) : root;
+    if (translated.plan) outTr.inspection.psv0 = translated.plan->cs.psv0;
+    else pc_compat::ParseComputeShaderPsv0Counts(hostDesc.CS, outTr.inspection.psv0);
 
     ComPtr<ID3D12PipelineState> nativePso;
     HRESULT hr = device_detail::CreateWithOomRetry(
@@ -439,18 +442,19 @@ HRESULT TryCreateNativeComputeX(
             queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
             nativePso.Reset();
             return pc_compat::CreateTranslatedComputePipelineState(
-                self->desktop.Get(), hostDesc, root,
-                IID_PPV_ARGS(nativePso.GetAddressOf()), outTr, library.get(), translated);
+                self->desktop.Get(), hostDesc, hostRoot,
+                IID_PPV_ARGS(nativePso.GetAddressOf()), outTr, library.get(), translated.code);
         });
     if (FAILED(hr)) return hr;
     if (!nativePso) return E_FAIL;
 
+    if (translated.root) outTr.synthesizedRootSignature = true;
     hr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out, &desc, self->computeRegistry);
     if (FAILED(hr)) return hr;
     if (!*out) return E_FAIL;
     hr = ScarlettDevice::RegisterComputePipelineObject(
         self, *out, desc.pRootSignature, false, outTr.synthesizedRootSignature,
-        &outTr.inspection, sourceSlot, nullptr, {}, nativePso.Get());
+        &outTr.inspection, sourceSlot, translated.root.Get(), std::move(translated.plan), nativePso.Get());
     if (FAILED(hr)) {
         static_cast<IUnknown*>(*out)->Release();
         *out = nullptr;

@@ -686,7 +686,8 @@ public:
         D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
         bool* mayHaveCounter = nullptr) const noexcept;
     UavMirrorInspection InspectStagedGpuUav(UINT64 titleGpuHandle, ID3D12DescriptorHeap* visibleHeap,
-        D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource) const noexcept;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
+        UINT* encodedStride = nullptr) const noexcept;
 
     // Inspect the logical buffer range of an already published mirror record.
     bool TryInspectCpuMirrorBufferProjection(const CpuMirrorToken& token, UINT64& outTitleVa,
@@ -1274,6 +1275,7 @@ public:
     public:
         struct PublishedUavBinding {
             UINT slot = 0u;
+            UINT encodedStride = 0u; // Guest stride before conversion to a raw desktop UAV.
             ID3D12Resource* resource = nullptr;
             ID3D12Resource* counter = nullptr;
             D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
@@ -1401,10 +1403,10 @@ public:
         // The caller retains the exact resources in views_ or PushResource
         // before publishing the immutable slice. A typed null has no writer.
         void NotePublishedUav(UINT slot, ID3D12Resource* resource, ID3D12Resource* counter,
-                             const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc)
+                             const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, UINT encodedStride)
         {
             if (resource) {
-                publishedUavBindings_.push_back({slot, resource, counter, desc});
+                publishedUavBindings_.push_back({slot, encodedStride, resource, counter, desc});
             } else if (counter || desc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN) {
                 NoteUnresolvedUavSlot({slot, counter ? "descriptor-counter-without-resource" :
                     "descriptor-null-without-type"});

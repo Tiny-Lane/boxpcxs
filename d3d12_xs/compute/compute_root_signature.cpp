@@ -429,15 +429,17 @@ bool ParseRdefRequiredRanges(
 
 namespace compute_detail {
 
-bool MatchesFirstUav(std::span<const uint8_t> root, UINT slot, UINT reg) noexcept
+bool HasComputeUavTable(std::span<const uint8_t> root, UINT slot, UINT space,
+    UINT reg, bool direct) noexcept
 {
     SmallBuf<ProvidedRootBinding, 128> provided;
     UINT flags = 0;
     if (!ParseComputeRootSigProvided(root, provided, flags)) return false;
     for (size_t i = 0; i < provided.size(); ++i) {
         const auto& b = provided.data()[i];
-        if (b.slot == slot && b.firstInTable && b.space == 0 &&
-            b.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && b.baseReg == reg) return true;
+        if (b.isDescriptorTable && b.slot == slot && b.space == space &&
+            b.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV &&
+            (!direct || (b.firstInTable && b.baseReg == reg))) return true;
     }
     return false;
 }

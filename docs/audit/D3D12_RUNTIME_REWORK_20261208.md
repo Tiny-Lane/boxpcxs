@@ -4,7 +4,7 @@
 
 ## 1. 实机渲染与流式视觉故障
 
-**当前首要阻塞**　[容器检查](../../d3d12_xs/compute/compute_shader_inspector.cpp)对含原生 XDAT 条目的着色器返回 `ScarlettNativeProgram`。[原生计算转译](../../d3d12_xs/compute/native_compute.cpp)只覆盖终止与受限的常量写入。当程序要求表首 UAV 而注册根只暴露不同空间或不同偏移的范围时，必须由派发时绑定证明映射，不能按寄存器号猜测或强行改根。[计算管线创建](../../d3d12_xs/core/device/device_pso_creation.cpp)对无法映射的布局和未覆盖指令返回 `DXGI_ERROR_UNSUPPORTED`。[直接派发](../../d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp)在缺少已解析 PSO 时记录失败。先核对根签名、实际执行的主机指令与 GPU 输出，再用同镜头验证以下历史画面问题。
+**当前首要阻塞**　[原生计算转译](../../d3d12_xs/compute/native_compute.cpp)只覆盖终止与受限的常量写入。PSV0 与 FSSM 能证实单表写入的类型与物理位置，实际绑定还须逐次核实。[管线创建](../../d3d12_xs/core/device/device_pso_creation.cpp)对未覆盖计算指令返回 `DXGI_ERROR_UNSUPPORTED`，图形流的着色器检查仍只接受桌面代码。[直接派发](../../d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp)缺少已解析 PSO 时会使 Close 失败。先用真实输入证明所需管线的转译、绑定、提交和 GPU 输出，再核对以下历史画面问题。
 
 ### 1.1 手机屏幕/离屏 UI 内容无法渲染（P0）
 - **实机现象与遥测证据**：`play_performance_20261211_015652_130`（`577.78s`，`rec_fail=0, close_fail=0, gfxSkip=0, rtv_mismatch=0`）反馈游戏内手机屏幕内容无法正常显示；`alias_pool_telemetry` 记录 `pl=367(rt=178, nrt=189)`、**`vaRej=31`、`late=3/2`、`fb=33/35.7MB`**，且 `translated_3d_diag` 记录 **`aliasTwinCreated=0, aliasTwinCopied=0`**。

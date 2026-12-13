@@ -2842,8 +2842,10 @@ auto ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
 }
 
 auto ScarlettDescriptorBridge::InspectStagedGpuUav(UINT64 titleGpuHandle, ID3D12DescriptorHeap* visibleHeap,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource) const noexcept -> UavMirrorInspection
+    D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
+    UINT* encodedStride) const noexcept -> UavMirrorInspection
 {
+    if (encodedStride) *encodedStride = 0;
     CpuMirrorToken token{};
     {
         BridgeSharedLockGuard lock(*this);
@@ -2862,6 +2864,7 @@ auto ScarlettDescriptorBridge::InspectStagedGpuUav(UINT64 titleGpuHandle, ID3D12
             if (found != stripe.views.end() && found->second && found->second->unordered) {
                 desc = found->second->uav;
                 resource = found->second->resource;
+                if (encodedStride && !found->second->counter) *encodedStride = heap->GetSlotEncodedStride(slot);
                 if (resource) return UavMirrorInspection::Resource;
                 if (desc.ViewDimension != D3D12_UAV_DIMENSION_UNKNOWN) return UavMirrorInspection::TypedNull;
             }
@@ -2869,7 +2872,11 @@ auto ScarlettDescriptorBridge::InspectStagedGpuUav(UINT64 titleGpuHandle, ID3D12
             break;
         }
     }
-    return InspectCpuMirrorUav(token, desc, resource);
+    bool counter = false;
+    const auto status = InspectCpuMirrorUav(token, desc, resource, &counter);
+    if (encodedStride && !counter && status == UavMirrorInspection::Resource)
+        *encodedStride = token.view.encodedStride;
+    return status;
 }
 
 ScarlettDescriptorBridge::BufferProjectionRange ScarlettDescriptorBridge::GetBufferProjectionRange(

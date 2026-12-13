@@ -234,10 +234,16 @@ The shader inspector distinguishes desktop programs, Scarlett DXIL and
 XDAT directories containing XBCH native entries. The latter are classified
 without running the desktop LLVM reader. For direct Compute PSOs, the C++
 frontend currently handles termination, padding, prefetch, immediate vector
-moves and a constrained single-table constant raw UAV store. It requires
-a registered matching root. The signed DXIL cache uses the entire generated
-source and the PSO lookup uses the host root and DXIL. The proxy retains the
-guest descriptor. General arithmetic, branches, image sampling and native
+moves and a constrained single-table constant buffer store. A shader without
+reflection needs a direct raw UAV at the registered table base. With PSV0,
+the FSSM load identifies the physical slot and PSV0 supplies the logical
+type and space. The host root passes a heap byte offset to SM 6.6. The
+descriptor bridge publishes the guest stride alongside the normalized RAW
+view. At dispatch the recorder checks this exact lease, stride, access extent
+and counter absence. An incompatible view fails Close before submission.
+The signed DXIL cache uses the entire generated source and the PSO lookup
+uses the actual host root and DXIL. The proxy retains the guest descriptor.
+General arithmetic, branches, image sampling and native
 graphics stages remain unsupported. The build uses the pinned Windows SDK
 10.0.28000.0 x64 DXC and validator at runtime for new source variants.
 
@@ -245,6 +251,8 @@ Run the GPU case `wide_table_gpu_readback` for a synthetic compressed store,
 invalid zlib, unknown instruction, root mismatch, and two different values
 written through the standard and extended device slots. The fixture also
 repeats the first input after the second to check reuse against GPU output.
+It also rewrites one heap slot across RAW and structured views, checks
+nonzero byte offsets and rejects an incorrect stride and a truncated UAV.
 
 The isolated compiler tests cover additional authored inputs. Run private compute and graphics disk fixtures from their isolated
 output directory. The compute fixture expects a pilot-run subdirectory and

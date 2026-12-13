@@ -724,7 +724,16 @@ catch (...) {
     return {};
 }
 
+// A native table lookup names a physical slot, not the logical register
+// of the guest root. Keep enough type information to check the staged view.
+struct NativeBufferStore {
+    uint32_t stride = 0; // Encoded guest stride, 1 for ByteAddressBuffer.
+    uint32_t endByte = 0; // exclusive, zero when this contract is absent
+    uint8_t table = 0;
+};
+
 struct TranslatedComputePlan {
+    NativeBufferStore nativeStore{};
     TranslatedStagePlan cs{};
     std::vector<DesktopRootDescriptorBind> rootDescriptors;
     uint32_t featureMask = 0u;
@@ -1247,10 +1256,12 @@ inline HRESULT SynthesizeTranslatedRootSignatureWithStrides(
     TranslatedMemoryBindings* memory = nullptr,
     std::array<uint8_t, 32>* outHostIdentity = nullptr,
     bool* outAllStaticSamplersPrimed = nullptr,
-    uint64_t* outStaticSamplerOrderDigest = nullptr) noexcept
+    uint64_t* outStaticSamplerOrderDigest = nullptr,
+    std::shared_ptr<const std::vector<uint8_t>>* outRootBytes = nullptr) noexcept
 try
 {
     outRootDescriptors.clear();
+    if (outRootBytes) outRootBytes->reset();
     if (strides) {
         *strides = {};
     }
@@ -1490,6 +1501,7 @@ try
     if (outHostIdentity) {
         *outHostIdentity = HostPipelineIdentity(serializedBlob->data(), serializedBlob->size(), stages);
     }
+    if (outRootBytes) *outRootBytes = std::move(serializedBlob);
     *outRootSig = internedRoot.Detach();
     return S_OK;
 }

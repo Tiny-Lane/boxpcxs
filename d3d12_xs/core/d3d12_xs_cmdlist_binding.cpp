@@ -497,6 +497,36 @@ try {
     return false;
 }
 
+// For native instructions the descriptor's type comes from the shader,
+// not the guest root register number. Check the immutable lease when present,
+// otherwise inspect the staged descriptor on the actual bound heap.
+static bool MatchesNativeStore(
+    const pc_compat::translated_shader_cache::NativeBufferStore& store,
+    const pc_compat::ScarlettDescriptorBridge& descriptors,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT64 titleHandle, ID3D12DescriptorHeap* visible) noexcept
+{
+    D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+    ComPtr<ID3D12Resource> resource;
+    UINT encodedStride = 0;
+    if (lease) {
+        const auto bindings = lease->PublishedUavBindings();
+        if (!lease->HasPublishedUavBindings() || bindings.size() != 1 || bindings[0].slot != 0 ||
+            !bindings[0].resource || bindings[0].counter) return false;
+        desc = bindings[0].desc;
+        encodedStride = bindings[0].encodedStride;
+    } else if (descriptors.InspectStagedGpuUav(titleHandle, visible, desc, resource, &encodedStride) !=
+               pc_compat::ScarlettDescriptorBridge::UavMirrorInspection::Resource) {
+        return false;
+    }
+    // PrepareRawBufferView normalizes aligned structured views before
+    // publication. Validate both the original layout and the actual DXIL view.
+    if (encodedStride != store.stride || desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER ||
+        desc.Buffer.StructureByteStride != 0 || desc.Buffer.CounterOffsetInBytes) return false;
+    return desc.Format == DXGI_FORMAT_R32_TYPELESS && desc.Buffer.Flags == D3D12_BUFFER_UAV_FLAG_RAW &&
+           store.endByte <= UINT64{desc.Buffer.NumElements} * 4;
+}
+
 bool TryRecordTranslatedComputeOptimized(
     ScarlettCommandList* self,
     std::span<ID3D12DescriptorHeap* const> activeDesktopHeaps,
@@ -1544,6 +1574,15 @@ bool TryRecordTranslatedComputeOptimized(
                     udFailSubcase = UdFailSubcase::TableLimit;
                     return false;
                 }
+            }
+            if (plan.nativeStore.endByte &&
+                (titleSlot != plan.nativeStore.table || isSampler || !resolvedCount ||
+                 !MatchesNativeStore(plan.nativeStore, *descriptors,
+                    reused ? reused->lease : lease.Get(), titleHandle, state.viewHeap))) {
+                udFailSubcase = UdFailSubcase::TableResolve;
+                udTableResolveHr = E_INVALIDARG;
+                tableFailure = "native-buffer-store-view";
+                return false;
             }
             AliasTableScanGap* scanGap = nullptr;
             // Keep the first gap observed by the production writer scan.
@@ -3361,6 +3400,11 @@ void ScarlettCommandList::DispatchCommon(
     if (pc_compat::TraceEnabled()) {
         TraceSampledComputeSkipDiagnostic(Slot, self, report, caller);
     }
+    if (activeComputePso->translatedPlan && activeComputePso->translatedPlan->nativeStore.endByte) {
+        self->RecordFailure("DispatchX: native buffer store rejected", Slot, caller, report.status,
+                            threadGroupCountX, threadGroupCountY, threadGroupCountZ, report.reason);
+        return;
+    }
     // A valid compute PSO is bound; drop only this individual dispatch on transient
     // resource/descriptor rejection rather than poisoning the entire command list.
 }
@@ -3485,6 +3529,9 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
                 static_cast<unsigned long long>(sample));
         }
     }
+    if (activeComputePso->translatedPlan->nativeStore.endByte)
+        RecordFailure("ExecuteIndirectX: native buffer store rejected", 0x1E8, _ReturnAddress(),
+                      report.status, maxCount, 0, 0, report.reason);
     // Drop only this indirect compute workload on transient resource/descriptor
     // rejection; TryRecordTranslatedExecuteIndirect records the skip without poisoning.
     return false;

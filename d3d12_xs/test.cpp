@@ -5427,11 +5427,12 @@ bool RunWideTableGpuReadback(TestRunState& s)
                      "create title buffer");
     };
     ComPtr<ID3D12Resource> pool, filler, outBuffer;
+    constexpr UINT storeBufferBytes = 64;
     if (!makeTitleBuffer(UINT64{kTableSlots} * sizeof(uint32_t), D3D12_RESOURCE_FLAG_NONE,
                          D3D12_RESOURCE_STATE_COMMON, pool) ||
         !makeTitleBuffer(sizeof(uint32_t), D3D12_RESOURCE_FLAG_NONE,
                          D3D12_RESOURCE_STATE_COMMON, filler) ||
-        !makeTitleBuffer(sizeof(uint32_t), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        !makeTitleBuffer(storeBufferBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, outBuffer)) {
         return false;
     }
@@ -5563,7 +5564,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     }
 
     const UINT64 outVa = outBuffer->GetGPUVirtualAddress();
-    const auto runDispatch = [&](UINT index, uint32_t expected, UINT64 fenceValue, bool rootOutput = true) {
+    const auto runDispatch = [&](UINT index, uint32_t expected, UINT64 fenceValue, bool rootOutput = true, UINT byteOffset = 0) {
         if (!check(SUCCEEDED(allocator->Reset()) &&
                        SUCCEEDED(list->Reset(allocator.Get(), pso.Get())),
                    "reset list for wide-table dispatch")) {
@@ -5576,7 +5577,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
         if (rootOutput) setRootUav(list.Get(), 1u, outVa);
         list->Dispatch(1u, 1u, 1u);
         transitionOut(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        list->CopyBufferRegion(readback.Get(), 0u, outBuffer.Get(), 0u, sizeof(uint32_t));
+        list->CopyBufferRegion(readback.Get(), 0u, outBuffer.Get(), byteOffset, sizeof(uint32_t));
         transitionOut(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (!check(SUCCEEDED(list->Close()), "close wide-table dispatch list") ||
             !submitAndWait(fenceValue)) {
@@ -5672,6 +5673,57 @@ bool RunWideTableGpuReadback(TestRunState& s)
         if (!runDispatch(kRewriteSlot, value, 6 + i, false)) return false;
     }
     std::puts("PASS: native store DXIL, PSO and table UAV readback (X, standard, repeat)");
+
+    using pc_compat::test_fixtures::ReflectedStore;
+    // Guest registers describe a logical interface. The physical instruction
+    // fetches the first table entry, irrespective of the UAV range's position.
+    D3D12_DESCRIPTOR_RANGE ranges[] = {srvRange, srvRange};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].RegisterSpace = ranges[1].RegisterSpace = 3;
+    rootParams[0].DescriptorTable = {2, ranges};
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc, rootBlob.ReleaseAndGetAddressOf(), nullptr)) &&
+            SUCCEEDED(titleDevice->CreateRootSignature(0, rootBlob->GetBufferPointer(),
+                rootBlob->GetBufferSize(), IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))),
+            "create logical table root")) return false;
+    if (!check(createStore(ReflectedStore(1, 6, 3, 1, 0, 7)) == DXGI_ERROR_UNSUPPORTED && !pso &&
+            createStore(ReflectedStore(1, 6, 4, 1, 0, 6)) == DXGI_ERROR_UNSUPPORTED && !pso &&
+            createStore(ReflectedStore(1, 6, 3, 8, 8, 6)) == DXGI_ERROR_UNSUPPORTED && !pso,
+            "reject inconsistent PSV, register space or stride")) return false;
+    for (UINT i = 0; i < 3; ++i) {
+        const UINT stride = i == 1 ? storeBufferBytes : 1u;
+        const UINT value = i == 1 ? 0x18512badu : 0x6230ffeeu + i;
+        const UINT offset = i == 1 ? 12 : 4;
+        uav.Format = i == 1 ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+        uav.Buffer.Flags = i == 1 ? D3D12_BUFFER_UAV_FLAG_NONE : D3D12_BUFFER_UAV_FLAG_RAW;
+        uav.Buffer.StructureByteStride = i == 1 ? stride : 0;
+        uav.Buffer.NumElements = i == 1 ? 1 : storeBufferBytes / 4;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(), nullptr, &uav, slotHandle(kRewriteSlot));
+        const auto hr = createStore(ReflectedStore(value, 6, 3, stride, offset, 6), i == 1);
+        if (FAILED(hr) || !pso) {
+            std::fprintf(stderr, "FAIL: mapped store %u creation hr=0x%08lX\n", i, hr);
+            return false;
+        }
+        if (!runDispatch(kRewriteSlot, value, 9 + i, false, offset)) return false;
+    }
+    // A raw view and a normalized structured view can have the exact same
+    // byte span. A mismatch must fail Close, never discard a producer.
+    const auto rejectView = [&](UINT stride, UINT count) {
+        uav.Format = stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+        uav.Buffer.Flags = stride ? D3D12_BUFFER_UAV_FLAG_NONE : D3D12_BUFFER_UAV_FLAG_RAW;
+        uav.Buffer.StructureByteStride = stride;
+        uav.Buffer.NumElements = count;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(), nullptr, &uav, slotHandle(kRewriteSlot));
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), pso.Get()))) return false;
+        setRoot(list.Get(), root.Get());
+        void* heaps[]{heap.Get()};
+        setHeaps(list.Get(), 1u, heaps);
+        setTable(list.Get(), 0u, gpuStart + UINT64{kRewriteSlot} * increment);
+        list->Dispatch(1u, 1u, 1u);
+        return list->Close() == E_NOTIMPL;
+    };
+    if (!check(rejectView(storeBufferBytes, 1) && rejectView(0, 1),
+               "reject wrong stride and truncated raw UAV before submission")) return false;
+    std::puts("PASS: physical table remap with raw and structured UAV GPU writes");
     return true;
 }
 

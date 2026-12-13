@@ -778,7 +778,8 @@ try {
 }
 #endif
 
-static HRESULT CompileCompute(std::string_view hlsl, const wchar_t* entry, std::vector<std::uint8_t>& out) noexcept
+static HRESULT CompileCompute(std::string_view hlsl, const wchar_t* entry, const wchar_t* profile,
+    std::vector<std::uint8_t>& out) noexcept
 try {
     // Keep a prior allocation alive until after compiling even if hlsl aliases it.
     [[maybe_unused]] const auto previous = std::move(out);
@@ -794,7 +795,7 @@ try {
     if (hr != S_OK || !compiler) return FailureOrFail(hr);
 
     const DxcBuffer source{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
-    LPCWSTR flags[]{L"-E", entry, L"-T", L"cs_6_0", L"-HV", L"2021", L"-Ges", L"-O3"};
+    LPCWSTR flags[]{L"-E", entry, L"-T", profile, L"-HV", L"2021", L"-Ges", L"-O3"};
     ComPtr<IDxcResult> result;
     hr = compiler->Compile(&source, flags, static_cast<UINT32>(std::size(flags)), nullptr,
         IID_PPV_ARGS(result.GetAddressOf()));
@@ -825,15 +826,15 @@ try {
     return E_FAIL;
 }
 
-HRESULT CompileComputeSource(std::string_view source, std::vector<uint8_t>& dxil) noexcept
+HRESULT CompileComputeSource(std::string_view source, bool heapIndexed, std::vector<uint8_t>& dxil) noexcept
 {
-    return CompileCompute(source, L"main", dxil);
+    return CompileCompute(source, L"main", heapIndexed ? L"cs_6_6" : L"cs_6_0", dxil);
 }
 
 #if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
 HRESULT CompileDepthSeedFloat32(std::string_view hlsl, std::vector<std::uint8_t>& out) noexcept
 {
-    return CompileCompute(hlsl, L"SeedFloat32", out);
+    return CompileCompute(hlsl, L"SeedFloat32", L"cs_6_0", out);
 }
 #endif
 

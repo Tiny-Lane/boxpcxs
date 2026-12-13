@@ -2312,6 +2312,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 stripeLock.lock();
                             }
                             if (stagingMatches()) {
+                                const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
                                 const auto found = stripe.views.find(srcSlot);
                                 if (found != stripe.views.end() && found->second != nullptr) {
                                     if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*found->second, vaReg);
@@ -2322,7 +2323,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     }
                                     if (found->second->unordered) {
                                         lease->NotePublishedUav(relIdx, found->second->resource.Get(),
-                                            found->second->counter.Get(), found->second->uav);
+                                            found->second->counter.Get(), found->second->uav, s);
                                     }
                                     if (accessSummary) {
                                         const auto& nv = *found->second;
@@ -2375,7 +2376,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         pushUavShadow(*lease.Get(), rawFound->second, true, relIdx + 1u, &rawTwinCandidates);
                                     }
                                 }
-                                const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
                                 chunkStrides[i] = s;
                                 if (s != 0u) chunkHasNonZeroStride = true;
                                 queueStagingCopy(relIdx);
@@ -2691,7 +2691,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             hitStride, mappedVa ? hitTitleVa : 0ull);
                                     }
                                     if (isUavKind(hitResolvedKind)) {
-                                        lease->NotePublishedUav(relIdx, hitResRaw, hitCounterRaw, hitUavDesc);
+                                        lease->NotePublishedUav(relIdx, hitResRaw, hitCounterRaw, hitUavDesc, hitStride);
                                     } else if (uavToken) {
                                         noteMissingCoverage();
                                     }
@@ -3064,7 +3064,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         encodedStride, mappedVa ? chunkViewAddrs[i] : 0ull);
                                 }
                                 if (uavToken) {
-                                    lease->NotePublishedUav(relIdx, retainedPtr, counterPtr, publishedUavDesc);
+                                    lease->NotePublishedUav(relIdx, retainedPtr, counterPtr, publishedUavDesc, encodedStride);
                                 }
                                 if (extraRawShadowRes) lease->PushResource(std::move(extraRawShadowRes));
                                 if (shadowEntry.shadowResource) {
@@ -3213,7 +3213,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             }
                             if (slotNativeView->unordered) {
                                 lease->NotePublishedUav(relIdx, slotNativeView->resource.Get(),
-                                    slotNativeView->counter.Get(), publishedUavDesc);
+                                    slotNativeView->counter.Get(), publishedUavDesc, stride);
                             }
                             if (accessSummary) {
                                 UavShadowEntry emptySh{};

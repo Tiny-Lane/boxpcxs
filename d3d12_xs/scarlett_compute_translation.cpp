@@ -60,8 +60,8 @@ try {
         return E_INVALIDARG;
     }
 
-    // A translated program needs its original registered root and validated
-    // host code. Never forward its XDAT container to the desktop device.
+    // The caller provides the actual host root and validated code.
+    // Never forward the original XDAT container to the desktop device.
     if (result.inspection.disposition == ComputeTranslationDisposition::TranslatedNativeCompute) {
         if (registeredRoot.size() < 24 || !original.pRootSignature || translated.empty() ||
             translated.data() != original.CS.pShaderBytecode || translated.size() != original.CS.BytecodeLength)

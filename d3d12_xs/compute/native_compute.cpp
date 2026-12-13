@@ -1,4 +1,5 @@
 #include "compute_internal.h"
+#include "../../common/sha256.h"
 #include "../translated/compute_shader_compiler.h"
 #include "../../third_party/libdeflate/include/libdeflate.h"
 
@@ -16,6 +17,8 @@ struct ComputeProgram {
     std::array<UINT, 3> group{};
     UINT slot = 0, reg = 0, offset = 0, width = 0;
     std::array<UINT, 4> values{};
+    UINT bindingStride = 0;
+    bool indexed = false;
 };
 
 // FSSM offsets are relative to the payload, never the compressed stream.
@@ -92,6 +95,7 @@ bool Decode(Bytes stream, ComputeProgram& ir)
                 range[0] != 3 || range[1] || range[2] != 1 || (range[4] & 0xffff00ff) != 4 ||
                 binding[0] != 0x303 || binding[1] || binding[2] != range[3] ||
                 binding[4] != ((range[4] << 8) | 4)) return false;
+            ir.bindingStride = binding[3];
             ir.reg = range[3];
             ir.slot = range[4] >> 8;
             loading = true;
@@ -120,13 +124,52 @@ bool Decode(Bytes stream, ComputeProgram& ir)
     return ended && (ir.width ? resources == 1 : !resources && !loading);
 }
 
+// Guest PSV0 carries the logical resource type. FSSM specifies the
+// physical table, offset and user SGPR actually used by the instruction.
+// Structured stores must fit within the first element. The bridge converts
+// the view to bytes and retains the original stride for dispatch validation.
+bool ResolveStore(Bytes psv, Bytes root, ComputeProgram& ir)
+{
+    if (!ir.width) return true;
+    if (psv.empty()) {
+        // Without reflection, only the exact direct register ABI is known.
+        return ir.bindingStride == 1 && HasComputeUavTable(root, ir.slot, 0, ir.reg, true);
+    }
+
+    UINT infoSize = 0, count = 0, size = 0;
+    if (!ReadPod(psv, 0, infoSize) || infoSize < 48 || infoSize > psv.size() - 4 ||
+        psv[28] != 5 || ir.group != ParseGuestComputePsv0ThreadGroupDimensions(psv)) return false;
+    const size_t at = 4ull + infoSize;
+    std::array<UINT, 6> binding{};
+    if (!ReadPod(psv, at, count) || count != 1 ||
+        !ReadPod(psv, at + 4, size) || size != sizeof(binding) ||
+        !ReadPod(psv, at + 8, binding) || binding[2] != ir.reg || binding[3] != ir.reg ||
+        binding[5] || !HasComputeUavTable(root, ir.slot, binding[1], ir.reg, false)) return false;
+    if (binding[0] == 7 && binding[4] == 11) {
+        if (ir.bindingStride != 1) return false;
+    } else if (binding[0] == 8 && binding[4] == 12) {
+        if (!ir.bindingStride || ir.bindingStride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES ||
+            ir.bindingStride % 4 || ir.offset + ir.width * 4 > ir.bindingStride) return false;
+    } else return false;
+    ir.indexed = true;
+    return true;
+}
+
 std::string Emit(const ComputeProgram& ir)
 {
     using std::to_string;
     std::string text;
-    if (ir.width) text = "RWByteAddressBuffer dst:register(u" + to_string(ir.reg) + ");\n";
+    if (ir.indexed) {
+        text = "cbuffer User:register(b0) { uint tableBytes; };\n";
+    } else if (ir.width) {
+        text = "RWByteAddressBuffer dst:register(u" + to_string(ir.reg) + ");\n";
+    }
     text += "[numthreads(" + to_string(ir.group[0]) + "," + to_string(ir.group[1]) +
         "," + to_string(ir.group[2]) + ")]void main(){";
+    if (ir.indexed) {
+        // The recording layer packs the resolved heap slot in guest bytes.
+        text += "RWByteAddressBuffer dst=ResourceDescriptorHeap[tableBytes >> 5];";
+    }
     if (ir.width) {
         const auto suffix = ir.width > 1 ? to_string(ir.width) : "";
         text += "dst.Store" + suffix + "(" + to_string(ir.offset) + ",uint" + suffix + "(";
@@ -139,7 +182,7 @@ std::string Emit(const ComputeProgram& ir)
 
 // Key by the entire normalized input to DXC. This cache contains signed
 // bytes only. Root compatibility is checked for every PSO, even on a hit.
-HRESULT Compile(const std::string& source, HostCode& out)
+HRESULT Compile(const std::string& source, bool indexed, HostCode& out)
 {
     // Serialize identical misses, without blocking unrelated hits behind
     // a single DXC call. No background workers are needed.
@@ -156,7 +199,7 @@ HRESULT Compile(const std::string& source, HostCode& out)
         return S_OK;
     }
     auto code = std::make_shared<std::vector<uint8_t>>();
-    const auto hr = translated_shader_cache::owned_cpp_compute::CompileComputeSource(source, *code);
+    const auto hr = translated_shader_cache::owned_cpp_compute::CompileComputeSource(source, indexed, *code);
     if (FAILED(hr)) return hr;
     if (cache.size() >= 32) cache.erase(cache.begin());
     cache.emplace(source, code);
@@ -165,8 +208,11 @@ HRESULT Compile(const std::string& source, HostCode& out)
 }
 } // namespace
 
-HRESULT TranslateNativeCompute(Bytes part, Bytes root, ComputeShaderInspection& inspection, HostCode& host)
+HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chunks, Bytes root,
+    ComputeShaderInspection& inspection, NativeComputeOutput& out)
 {
+    namespace cache = translated_shader_cache;
+    const Bytes part = chunks.dxilChunk;
     NativePayload blob{};
     UINT program = 0, magic = 0, directoryStart = 0;
     if (root.empty() || !ReadPod(part, 0, program) || (program >> 16) != 5 ||
@@ -185,9 +231,37 @@ HRESULT TranslateNativeCompute(Bytes part, Bytes root, ComputeShaderInspection& 
         consumed != blob.packed || !Decode(bytes, ir) ||
         (inspection.guestThreadGroupDimensions != std::array<UINT, 3>{} &&
          inspection.guestThreadGroupDimensions != ir.group) ||
-        (ir.width && !MatchesFirstUav(root, ir.slot, ir.reg))) return DXGI_ERROR_UNSUPPORTED;
-    const auto hr = Compile(Emit(ir), host);
+        !ResolveStore(chunks.psv0Chunk, root, ir)) return DXGI_ERROR_UNSUPPORTED;
+
+    HostCode host;
+    const auto hr = Compile(Emit(ir), ir.indexed, host);
     if (FAILED(hr)) return hr;
+    out.code = {host, *host};
+    if (ir.indexed) {
+        auto plan = std::make_shared<cache::TranslatedComputePlan>();
+        const auto slot = static_cast<uint8_t>(ir.slot);
+        plan->nativeStore = {ir.bindingStride, ir.offset + ir.width * 4, slot};
+        plan->threadGroupDimensions = ir.group;
+        plan->sourceSha256 = ComputeSha256Array(part.data(), part.size());
+        cache::TranslatedShaderRecord stage{};
+        stage.dxil = out.code;
+        stage.userDataDwords = 1;
+        stage.userData.push_back({0, slot, cache::kRootKindTable});
+        stage.tableSpans.push_back({slot, false, 1, kShaderTableAccessClassified | kShaderTableAccessBufferUav});
+        // Access is confined to the leased table, never an arbitrary heap index.
+        stage.featureMask = cache::kFeatPreciseDirectHeapClass | cache::kFeatUavWriteKinds |
+                            cache::kFeatBufferUavWrite;
+        plan->featureMask = stage.featureMask;
+        const cache::StageSynthesisInput stages[]{{&stage, D3D12_SHADER_VISIBILITY_ALL}};
+        const auto rootHr = cache::SynthesizeTranslatedRootSignatureWithStrides(
+            device, stages, false, plan->rootDescriptors, out.root.GetAddressOf(), &plan->strides,
+            &plan->memory, nullptr, nullptr, nullptr, &out.rootBytes);
+        if (FAILED(rootHr)) return rootHr;
+        plan->cs = cache::MakeTranslatedStagePlan(stage, 0);
+        if (!plan->cs.psv0.parsed || plan->cs.psv0.threadGroupDimensions != ir.group)
+            return DXGI_ERROR_UNSUPPORTED;
+        out.plan = std::move(plan);
+    }
     inspection.guestThreadGroupDimensions = ir.group;
     inspection.disposition = ComputeTranslationDisposition::TranslatedNativeCompute;
     return S_OK;

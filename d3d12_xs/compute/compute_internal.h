@@ -46,10 +46,17 @@ struct NativePayload {
 ComputeBytecodeFormat InspectNativeDirectory(std::span<const uint8_t> part,
     NativePayload* single = nullptr) noexcept;
 
-HRESULT TranslateNativeCompute(std::span<const uint8_t> part,
-    std::span<const uint8_t> root, ComputeShaderInspection& inspection,
-    std::shared_ptr<const std::vector<uint8_t>>& host);
-bool MatchesFirstUav(std::span<const uint8_t> root, UINT slot, UINT reg) noexcept;
+struct NativeComputeOutput {
+    translated_shader_cache::DxilBytecode code;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+    std::shared_ptr<const std::vector<uint8_t>> rootBytes;
+    std::shared_ptr<const translated_shader_cache::TranslatedComputePlan> plan;
+};
+
+HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chunks,
+    std::span<const uint8_t> root, ComputeShaderInspection& inspection, NativeComputeOutput& out);
+bool HasComputeUavTable(std::span<const uint8_t> root, UINT slot, UINT space,
+    UINT reg, bool direct) noexcept;
 
 bool ParseLlvm37Bitcode(
     std::span<const unsigned char> bitcode,
