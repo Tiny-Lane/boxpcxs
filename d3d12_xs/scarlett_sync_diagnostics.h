@@ -34,14 +34,14 @@ enum Kind : UINT32 {
     UmaUploadRecorder = 64, UmaUploadBacking = 65,
     UmaUploadCopyBegin = 66, UmaUploadClose = 67,
     CaptureListSubmit = 68, IndirectMeshProbe = 69, IndirectMeshSample = 70,
-    CapturePixelBinding = 71, CaptureHiZBinding = 72,
-    RecordValue64 = 73, CommandListFailure = 74, CaptureCullWriteScope = 75,
+    // Retired diagnostic IDs 72, 75 and 85 remain reserved for older traces.
+    CapturePixelBinding = 71,
+    RecordValue64 = 73, CommandListFailure = 74,
     IndirectMeshStatistics = 76, IndirectMeshRasterStatistics = 77,
     IndirectMeshUserData = 78, IndirectMeshTitleDescriptor = 79,
     CaptureTitleScissorSet = 80,
     ReadbackStaleDrop = 81, UnscannedUavWriter = 82,
     CaptureGeometryReadBinding = 83, CaptureGeometryCoverage = 84,
-    CaptureSkinningWriteScope = 85,
     IndirectComputeProbe = 86, IndirectComputeSample = 87,
     ValuePublicationPending = 88,
     // Deferred frame-value write: args are (reason, queue, address,
@@ -172,7 +172,6 @@ inline bool GeometryBindingsRequested() noexcept
 struct GeometryCaptureBudget {
     std::atomic<UINT> reads{0u};
     std::atomic<UINT> draws{0u};
-    std::atomic<UINT> writes{0u};
 };
 
 inline GeometryCaptureBudget& GeometryBudget(UINT selectedIndex) noexcept
