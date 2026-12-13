@@ -274,8 +274,15 @@ reader](../d3d12_xs/compute/native_control_flow.h) linearizes a single-wave
 outlined body with a shared epilogue and synchronizes LDS before the join.
 Branch offsets are rebased at instruction boundaries. Tests verify both
 words after an indexed store, a wrapping index, the old atomic value and
-64 additions with a lane-zero broadcast across two host waves. Heap pointer
-copies retain their own identity without granting direct descriptor access.
+64 additions with a lane-zero broadcast across two host waves. A resource heap pointer is distinct from a table or sampler pointer.
+An indexed four-word descriptor load snapshots the byte offset before it
+overwrites any SGPR. The generated shader reads the actual direct prefix
+length from the [stride table trailer](../d3d12_xs/descriptors/stride_layout.h)
+at t255, space 1. Temporary table leases also publish strides, but they
+remain outside that prefix. A dynamic structured read checks alignment,
+stride, field extent and element count before accessing the normalized RAW
+SRV. Missing live stride metadata rejects the dispatch or draw. No zero-filled
+allocation can substitute for the active heap.
 
 The frontend lowers forward branches,
 constant and structured scalar loads, vector arithmetic, 2D texture loads

@@ -7,6 +7,7 @@
 #include "../common/pc_compat_hash.h"
 #include "../common/srw_lock.h"
 #include "descriptors/descriptor_seh.h"
+#include "descriptors/stride_layout.h"
 #include "descriptors/dirty_slot_tracker.h"
 #include "descriptors/synthetic_descriptor.h"
 #include "memory/resource_alias_manager.h"
@@ -2326,7 +2327,7 @@ public:
         mutable std::atomic<uint64_t> lazySlotMutEpoch_{1ull};
         mutable std::atomic<uint64_t> lastCheckedLazyMatCount_{UINT64_MAX};
         mutable std::atomic<uint64_t> lastCheckedLazySlotEpoch_{0ull};
-        static constexpr uint32_t kLiveStrideTableDwords = 1u << 21u;
+        static constexpr uint32_t kLiveStrideTableDwords = stride_layout::slots;
         mutable std::mutex liveStrideMutex_;
         mutable ComPtr<ID3D12Resource> liveStrideBuffer_;
         mutable std::atomic<uint32_t*> liveStrideMapped_{nullptr};

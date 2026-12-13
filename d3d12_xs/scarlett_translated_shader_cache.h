@@ -99,7 +99,6 @@ inline constexpr uint8_t kSlotFaultsRegister = 253u;
     return slot >= kFirstHwRtTlasRegister - kHwRtTriangleRegisterDelta &&
         slot <= kLastHwRtTlasRegister - kHwRtTriangleRegisterDelta;
 }
-inline constexpr uint32_t kStrideTableDwords = 1u << 21u;
 inline constexpr uint32_t kViewAddressTableEntries = 1u << 21u;
 inline constexpr uint32_t kViewAddressEntryBytes = 8u;
 inline constexpr uint64_t kViewAddressTableBytes =
@@ -658,57 +657,6 @@ struct TranslatedPageDirectoryBinding {
     }
 };
 
-using StrideBuffer = Microsoft::WRL::ComPtr<ID3D12Resource>;
-
-inline std::shared_ptr<const StrideBuffer> AcquireZeroStrideBuffer(ID3D12Device* device) noexcept
-try
-{
-    if (!device) {
-        return {};
-    }
-    // Compute plans retain the allocation without extending the life of
-    // the device globally. The full ABI table covers shader-clamped indices.
-    static std::mutex mutex;
-    static ID3D12Device* cachedDevice = nullptr;
-    static std::weak_ptr<const StrideBuffer> cachedBuffer;
-    const std::lock_guard guard(mutex);
-    if (cachedDevice == device) {
-        if (auto existing = cachedBuffer.lock()) {
-            return existing;
-        }
-    }
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    heap.CreationNodeMask = 1u;
-    heap.VisibleNodeMask = 1u;
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = UINT64{kStrideTableDwords} * sizeof(uint32_t);
-    desc.Height = 1u;
-    desc.DepthOrArraySize = 1u;
-    desc.MipLevels = 1u;
-    desc.SampleDesc.Count = 1u;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    auto buffer = std::make_shared<StrideBuffer>();
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(buffer->GetAddressOf())))) {
-        return {};
-    }
-    void* mapped = nullptr;
-    const D3D12_RANGE noRead{0u, 0u};
-    if (FAILED((*buffer)->Map(0u, &noRead, &mapped)) || !mapped) {
-        return {};
-    }
-    std::memset(mapped, 0, static_cast<size_t>(desc.Width));
-    (*buffer)->Unmap(0u, nullptr);
-    cachedBuffer = buffer;
-    cachedDevice = device;
-    return buffer;
-}
-catch (...) {
-    return {};
-}
-
 // A native table lookup names a physical slot, not the logical register
 // of the guest root. Keep enough type information to check the staged view.
 struct NativeView {
@@ -734,7 +682,6 @@ struct TranslatedComputePlan {
     std::array<uint8_t, 32> sourceSha256{};
     TranslatedStrideBindings strides{};
     TranslatedMemoryBindings memory{};
-    std::shared_ptr<const StrideBuffer> zeroStrideBuffer;
     std::array<uint8_t, 32> hostPipelineIdentity{};
     bool allStaticSamplersPrimed = false;
     // FNV-1a over each static sampler's words and primed placement, in root

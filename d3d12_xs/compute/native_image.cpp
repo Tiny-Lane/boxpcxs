@@ -1,5 +1,6 @@
 #include "native_image.h"
 #include "native_control_flow.h"
+#include "../descriptors/stride_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +19,7 @@ using Kind = View::Kind;
 // these distinct and intersect definite assignments at each join.
 enum Value : int {
     Unknown = -1, Data = -2, Zero = -4, Predicate = -5, Immediate = -6,
-    ResourceHeap = -7, SamplerHeap = -8, Table = -64
+    ResourceHeap = -7, SamplerHeap = -8, Table = -64, HeapBuffer = 32*8
 };
 struct State {
     std::array<int, 108> s;
@@ -159,6 +160,7 @@ struct Emitter {
         if (first+count>106 || state.s[first]<0 || state.s[first]%8) return false;
         for (UINT i=0;i<count;++i) if (state.pendingScalar[first+i]) return false;
         index = static_cast<UINT>(state.s[first])/8;
+        if (index>=out.views.size()) return false;
         for (UINT i=1; i<count; ++i)
             if (state.s[first+i] != state.s[first]+static_cast<int>(i)) return false;
         if (out.views[index].kind != expected) return false;
@@ -180,6 +182,20 @@ struct Emitter {
         if (fixed) offset+=addend;
         if (offset%4) return false;
         if (kind == 2 || kind == 3) {
+            if (state.s[base]==ResourceHeap) {
+                if (kind!=2 || state.s[base+1]!=Zero || dst>102 || (dst&3) ||
+                    fixed || scalar>=106 || state.s[scalar]!=Data || offset%32) return false;
+                // Snapshot the byte offset at SMEM issue. The offset SGPR
+                // may be overwritten by this very descriptor load.
+                RequireIdentity(base,2);
+                body+="heapOffset["+to_string(dst/4)+"]="+Read(scalar,0)+"+"+Bits(offset)+";\n";
+                out.directBufferRead=true;
+                for (UINT i=0; i<4; ++i) {
+                    state.s[dst+i]=static_cast<int>(HeapBuffer+dst+i);
+                    state.pendingScalar.set(dst+i);
+                }
+                return valid;
+            }
             if (!fixed || state.s[base]>Table || state.s[base+1]!=Zero || offset%32 || (dst&3)) return false;
             RequireIdentity(base,2);
             const UINT table=Table-state.s[base], width=1u<<kind;
@@ -227,6 +243,39 @@ struct Emitter {
         return true;
     }
 
+    void PublishLoad(UINT data, UINT width, const std::string& value)
+    {
+        for (auto& age:state.pendingBuffer) if (age && age<64) ++age;
+        for (UINT i=0;i<width;++i) {
+            Put(data+i,value+(width==1 ? "" : "["+to_string(i)+"]"));
+            state.pendingBuffer[data+i]=1;
+        }
+    }
+
+    bool DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT offset)
+    {
+        for (UINT i=0;i<4;++i) {
+            if (state.pendingScalar[base+i] || state.s[base+i]!=static_cast<int>(HeapBuffer+base+i))
+                return false;
+        }
+        RequireIdentity(base,4);
+        const auto value="direct"+to_string(temp++);
+        const auto suffix=width==1 ? std::string{} : to_string(width);
+        // The t255 mirror is zero outside the direct-visible prefix. Check
+        // the untyped stride and extent before indexing.
+        // Snapshot the element before publishing any overlapping VGPRs.
+        body+="uint"+suffix+" "+value+"=0u;{uint byteOffset=heapOffset["+to_string(base/4)+
+              "],slot=byteOffset>>5,element="+Read(256+addr,0)+";[branch] if("+
+              std::string(masked ? "active&&" : "")+
+              "(byteOffset&31u)==0u&&slot<directCount){uint stride=heapStrides.Load(slot*4u);"
+              "[branch] if(stride>="+Bits(offset+4*width)+"&&stride<=2048u&&(stride&3u)==0u){"
+              "ByteAddressBuffer raw=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];"
+              "uint bytes;raw.GetDimensions(bytes);if(element<bytes/stride)"+value+
+              "=raw.Load"+suffix+"(element*stride+"+Bits(offset)+");}}}\n";
+        PublishLoad(data,width,value);
+        return valid;
+    }
+
     bool Buffer(UINT op)
     {
         const UINT arg=Next(), data=(arg>>8)&255, base=((arg>>16)&31)*4;
@@ -254,6 +303,9 @@ struct Emitter {
             return true;
         }
         if (!store && !load && !atomic) return false;
+        if (base<106 && state.s[base]>=HeapBuffer)
+            return load && indexEnabled && !offsetEnabled && (arg>>24)==128 &&
+                   DirectBufferLoad(base,data,addr,width,offset);
         if (!(load && Descriptor(base,4,Kind::Structured,index)) &&
             !Descriptor(base,4,Kind::BufferUav,index)) return false;
         auto& view=out.views[index];
@@ -291,16 +343,12 @@ struct Emitter {
         }
         const auto suffix=width==1 ? std::string{} : to_string(width);
         if (load) {
-            for (auto& age:state.pendingBuffer) if (age && age<64) ++age;
             const auto value="loaded"+id;
             body+="uint"+suffix+" "+value+"=0u;\n";
             if (masked) condition=condition.empty() ? "active" : "active&&"+condition;
             if (!condition.empty()) body+="if("+condition+") ";
             body+=value+"="+resource+".Load"+suffix+"("+address+");\n";
-            for (UINT i=0;i<width;++i) {
-                Put(data+i,value+(width==1 ? "" : "["+to_string(i)+"]"));
-                state.pendingBuffer[data+i]=1;
-            }
+            PublishLoad(data,width,value);
             return valid;
         }
         if (returns) body+="uint old"+id+"=0u;\n";
@@ -523,6 +571,29 @@ struct Emitter {
     }
     bool Vector(UINT op)
     {
+        if ((op>>16)==0xcc20) {
+            // V_FMA_MIX_F32 selects the width of each source separately.
+            // In this encoding NEG_HI means absolute value, before NEG.
+            const UINT fields=Next(), half=((fields>>27)&3)|((op>>12)&4);
+            std::array<std::string,3> values;
+            std::optional<UINT> literal;
+            for (UINT i=0;i<3;++i) {
+                const UINT reg=(fields>>(9*i))&511;
+                if (reg==255 && !literal) literal=Next();
+                auto input=Read(reg,literal.value_or(0));
+                if ((half>>i)&1) {
+                    if (reg<256 && reg>=106) return false;
+                    input="f16tof32("+input+(((op>>(11+i))&1) ? ">>16)" : "&65535u)");
+                } else input="asfloat("+input+")";
+                if ((op>>(8+i))&1) input="abs("+input+")";
+                if ((fields>>(29+i))&1) input="-"+input;
+                values[i]=std::move(input);
+            }
+            auto result="mad("+values[0]+","+values[1]+","+values[2]+")";
+            if (op&0x8000) result="saturate("+result+")";
+            Put(op&255,"asuint("+result+")");
+            return valid;
+        }
         const bool extended = (op>>26)==0x35;
         const UINT tag = op>>25;
         const bool unary = tag==63, compare = tag==62;
@@ -675,16 +746,21 @@ struct Emitter {
             if ((kind>=32 && !integer) || clamp || scale || (extended && (c || (neg&4) || (absMask&4))) ||
                 (integer && (absMask || neg)) ||
                 (update ? (extended && dst!=126) : (dst>106 || (dst&1)))) return false;
-            const UINT relation = kind&15;
+            // Float predicates 8..15 are the complements of 7..0,
+            // including unordered NaN cases. Negate the ordered test.
+            const UINT codeBits=kind&15;
+            const bool invert=!integer && codeBits>=8;
+            const UINT relation=invert ? 15-codeBits : codeBits;
             const char* test = relation==1 ? "<" : relation==2 ? "==" : relation==3 ? "<=" :
-                               relation==4 ? ">" : relation==5 ? "!=" : relation==6 ? ">=" :
-                               relation==12 ? "<=" : relation==13 ? "==" : nullptr;
-            if (!test || (integer && relation>6)) return false;
-            if (signedInt) expr = "asint("+first+")"+test+"asint("+second+")";
+                               relation==4 ? ">" : relation==5 ? "!=" : relation==6 ? ">=" : nullptr;
+            if (integer && !test) return false;
+            if (!relation) expr="false";
+            else if (relation==7) expr="(!isnan("+x+")&&!isnan("+y+"))";
+            else if (signedInt) expr = "asint("+first+")"+test+"asint("+second+")";
             else expr = (integer ? first : x)+test+(integer ? second : y);
             if (!integer && relation==5)
                 expr = "("+x+"<"+y+"||"+x+">"+y+")"; // ordered not equal
-            if (relation>=12) expr = "!("+expr+")";
+            if (invert) expr = "!("+expr+")";
             if (update) {
                 masked = true;
                 body += "active=active&&("+expr+");\n";
@@ -716,11 +792,12 @@ struct Emitter {
         case 0x101: {
             const UINT mask = extended ? c : 106;
             if (mask>106 || (mask&1) || state.s[mask]!=Predicate || state.s[mask+1]!=Predicate ||
-                clamp || absMask || neg || scale) return false;
+                clamp || (absMask&4) || (neg&4) || scale) return false;
             const auto packed = [&](UINT reg) {
                 return reg>=256 ? state.packed[reg-256] : reg==255 || (reg>=128 && reg<=208);
             };
-            Put(dst,Mask(mask)+"?"+second+":"+first,packed(a) && packed(extended ? b : 256+((op>>9)&255)));
+            Put(dst,Mask(mask)+"?"+second+":"+first,!absMask && !neg &&
+                packed(a) && packed(extended ? b : 256+((op>>9)&255)));
             return valid;
         }
         case 0x103: expr=x+"+"+y; break;
@@ -796,6 +873,7 @@ struct Emitter {
             if (uniformInputs) state.uniform.set(dst);
             return valid;
         case 0x191: expr="float("+first+"&255u)"; break;
+        case 0x1a0: expr="frac("+x+")"; break;
         case 0x1a1: expr="trunc("+x+")"; break;
         case 0x1a3: expr="round("+x+")"; break;
         case 0x1a5: expr="exp2("+x+")"; break;
@@ -1038,6 +1116,22 @@ struct Emitter {
             state.s[dst]=Data;
             return valid;
         }
+        if (kind==39 || kind==40) {
+            UINT field=0;
+            if (dst==124 || !state.Constant(b,literal,field)) return false;
+            const UINT shift=field&31, width=(std::min)(32-shift,(field>>16)&127u);
+            std::string extract="0u";
+            if (width) {
+                const auto aligned="("+left+"<<"+Bits(32-shift-width)+")";
+                extract=kind==40 ? "asuint(asint("+aligned+")>>"+Bits(32-width)+")" :
+                                   "("+aligned+">>"+Bits(32-width)+")";
+            }
+            body+=S(dst)+"="+extract+";scc="+S(dst)+"!=0;\n";
+            state.s[dst]=Data;
+            state.scc=state.uniformScc=true;
+            state.knownScc=-1;
+            return valid;
+        }
         if (kind==38 || kind==53) {
             if (dst==124) return false;
             // S_MUL_I32 and S_MUL_HI_U32 leave SCC unchanged.
@@ -1149,6 +1243,14 @@ struct Emitter {
             body += S(dst)+"="+Bits(bits)+";\n";
             return true;
         }
+        if ((op>>23)==0x170) {
+            const UINT reg=(op>>16)&127;
+            if (reg>=106) return false;
+            const UINT multiplier=static_cast<UINT>(static_cast<int16_t>(op));
+            body+=S(reg)+"="+Read(reg,0)+"*"+Bits(multiplier)+";\n";
+            state.s[reg]=Data;
+            return valid;
+        }
         if ((op>>23)==0x16b || (op>>23)==0x16d) {
             const UINT reg=(op>>16)&127, limit=op&65535;
             const bool greater=(op>>23)==0x16b;
@@ -1200,10 +1302,10 @@ struct Emitter {
             }
             return valid;
         }
-        if ((op>>16)==0xbf09 || (op>>16)==0xbf0b) {
+        if ((op>>16)==0xbf08 || (op>>16)==0xbf09 || (op>>16)==0xbf0b) {
             const UINT a=op&255,b=(op>>8)&255;
             if (a==255 || b==255) return false;
-            body+="scc="+Read(a,0)+((op>>16)==0xbf09 ? ">=" : "<=")+Read(b,0)+";\n";
+            body+="scc="+Read(a,0)+((op>>16)==0xbf08 ? ">" : (op>>16)==0xbf09 ? ">=" : "<=")+Read(b,0)+";\n";
             state.scc=state.uniformScc=true;
             state.knownScc=-1;
             return valid;
@@ -1224,7 +1326,7 @@ struct Emitter {
         if (op>>16==0xd8d4) return Swizzle(op);
         if (op>>26==0x36) return LocalMemory(op);
         if (op>>26==0x3c) return Image(op);
-        if (op>>26==0x35 || !(op>>31)) return Vector(op);
+        if (op>>26==0x35 || op>>16==0xcc20 || !(op>>31)) return Vector(op);
         return false;
     }
 
@@ -1268,8 +1370,10 @@ struct Emitter {
             if (!ReadPod(code,i*4,word) || !(word&0x8000)) continue;
             const UINT kind=word>>16, distance=65536-(word&65535);
             if (distance<=1 || distance>i+1) continue;
-            if (kind!=0xbf86 && kind!=0xbf87 && !(kind==0xbf84 &&
-                ReadPod(code,(i-1)*4,prev) && (prev>>8)==0xbf06c1)) continue;
+            if (kind==0xbf84) {
+                if (!ReadPod(code,(i-1)*4,prev)) return false;
+                if ((prev>>8)!=0xbf06c1 && !IsCounterLoop(code,i+1-distance,i)) continue;
+            } else if (kind!=0xbf86 && kind!=0xbf87) continue;
             headers.emplace(i+1-distance,i);
         }
         while (pc<code.size()/4) {
@@ -1383,11 +1487,14 @@ struct Emitter {
             "float legacyMul(float a,float b){return a==0||b==0?0.0:a*b;}\n"
             "float median3(float a,float b,float c){return max(min(a,b),min(max(a,b),c));}\n"
             "struct Constants{uint4 words[4096];};\n";
+        if (out.directBufferRead) out.source+="ByteAddressBuffer heapStrides:register(t255,space1);\n";
         if (!direct && program.resources) out.source+="[WaveSize(32)]";
         out.source +=
             "[numthreads("+to_string(x)+","+to_string(y)+","+to_string(z)+")]"
             "void main(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){\n"
             "uint s[106],v[256]=(uint[256])0,jump=0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
+        if (out.directBufferRead) out.source+="uint heapOffset[26],directCount=heapStrides.Load("+
+            Bits(stride_layout::directCountOffset)+");\n";
         for (size_t i=0; !direct && i<out.views.size(); ++i) {
             const auto type=out.views[i].kind;
             const auto input=std::find_if(out.inputs.begin(),out.inputs.end(),

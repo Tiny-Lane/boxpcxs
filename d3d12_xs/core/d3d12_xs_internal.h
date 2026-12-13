@@ -2067,8 +2067,6 @@ struct ScarlettCommandList {
     bool desktopList1Queried = false;
     ComPtr<ID3D12GraphicsCommandList6> cachedDesktopList6;
     bool desktopList6Queried = false;
-    mutable ComPtr<ID3D12Resource> cachedZeroStrideResource;
-    mutable ID3D12Device* cachedZeroStrideDev = nullptr;
 
     void ResetCachedDesktopInterfaces() noexcept
     {

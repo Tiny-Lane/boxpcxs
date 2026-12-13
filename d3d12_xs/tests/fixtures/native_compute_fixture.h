@@ -284,7 +284,8 @@ inline std::vector<uint8_t> GatherShader(uint32_t step=193, uint32_t back=7,
 // is a single DWORD, reflected as a CBV. All address modes share this ABI.
 inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> instructions,
                                             uint32_t reg=9, uint32_t threads=1,
-                                            uint32_t localBytes=0, uint32_t granules=0)
+                                            uint32_t localBytes=0, uint32_t granules=0,
+                                            uint32_t heapKind=0)
 {
     std::vector<uint32_t> words{
         0xbe880305,0xbe890380,0xbe850380,
@@ -293,7 +294,7 @@ inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> inst
     words.insert(words.end(),instructions);
     words.push_back(0xbf810000);
     const auto length=static_cast<UINT>(words.size()*4);
-    constexpr UINT code=376;
+    constexpr UINT code=400;
     std::vector<uint32_t> raw((16+code+length)/4);
     raw[0]=0x4d535346;
     raw[1]=0x101;
@@ -306,15 +307,17 @@ inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> inst
     r[0]=code;
     r[2]=length;
     r[10]=256;
-    r[12]=316;
-    r[14]=r[15]=3;
+    r[12]=336;
+    r[14]=heapKind ? 4 : 3;
+    r[15]=3;
     r[19]=localBytes;
     r[20]=7;
-    r[30]=14|(granules<<15);
+    r[30]=(heapKind ? 16u : 14u)|(granules<<15);
     r[31]=threads;
     r[32]=r[33]=1;
     const uint32_t layout[]{
         3,0,1,7,4, 3,0,1,6,0x105, 0,0,1,reg,0x206,
+        heapKind,0,1,0,7,
         2,0,reg,0,0x20604, 0x303,0,6,16,0x10504, 0x300,0,7,16,0x404
     };
     std::memcpy(p+64,layout,sizeof(layout));
@@ -444,6 +447,17 @@ inline std::vector<uint8_t> OutlinedLoads(UINT add=0x4a0c0806, UINT tail=0xbf82f
         0xe0300000,0x80030400,0xe0300004,0x80030500,0xbf8c3f71,
         add,0xbf8c3f70,0xd8340000,0x00000600,tail
     },9,64,4,1);
+}
+
+// The heap slot is a root constant. The descriptor overwrites its offset
+// SGPR and the two-word load overwrites its own element index.
+inline std::vector<uint8_t> DirectStructuredLoad(UINT index=1, UINT heapKind=5, UINT wait=0xbf8cc07f)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbe880307,0x8f148506,0xf4080504,0x28000000,wait,
+        0x7e0002ff,index,0xe0342004,0x80050000,0xbf8c3f70,0x4a000018,
+        0xe0740000,0x80040000
+    },9,1,0,0,heapKind);
 }
 
 } // namespace pc_compat::test_fixtures

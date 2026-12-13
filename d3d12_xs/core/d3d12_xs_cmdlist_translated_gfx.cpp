@@ -4134,21 +4134,8 @@ bool PrepareTranslatedGraphicsState(
                 }
             }
         }
-        if (liveStride) {
-            outReady.strideBuffer = liveStride;
-        } else {
-            ComPtr<ID3D12Device> devHold;
-            if (ID3D12Device* dev = ResolveDesktopDevice(list, devHold)) {
-                if (!list.cachedZeroStrideResource || list.cachedZeroStrideDev != dev) {
-                    const auto hold = cache::AcquireZeroStrideBuffer(dev);
-                    list.cachedZeroStrideResource = hold ? hold->Get() : nullptr;
-                    list.cachedZeroStrideDev = hold ? dev : nullptr;
-                }
-                if (list.cachedZeroStrideResource) {
-                    outReady.strideBuffer = list.cachedZeroStrideResource.Get();
-                }
-            }
-        }
+        // A synthetic all-zero buffer cannot describe this heap's views.
+        outReady.strideBuffer = liveStride;
         if (!outReady.strideBuffer) {
             if (outReason) *outReason = "skip=provider-stride-buffer-unavailable";
             return false;

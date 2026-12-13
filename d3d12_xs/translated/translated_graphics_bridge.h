@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../descriptors/stride_layout.h"
 #include "../scarlett_pipeline_binding.h"
 #include "../scarlett_translated_shader_cache.h"
 #include "translated_rectlist.h"
@@ -114,7 +115,7 @@ using ResolveGraphicsTlasFn = bool (*)(
 using RefreshBindlessHeapBuffersFn = void (*)(
     void* context, ID3D12DescriptorHeap* viewHeap) noexcept;
 
-inline constexpr UINT kStrideDwords = 1u << 21u;
+inline constexpr UINT kStrideDwords = stride_layout::slots;
 
 struct TranslatedDrawContext {
     ID3D12GraphicsCommandList* cmdList = nullptr;

@@ -6106,6 +6106,13 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(OutlinedLoads(),32,canaries[0]+20,20),
                "ordered VM loads, invalid epilogue edge and wave exchange")) return false;
     std::puts("PASS: vmcnt(1) retires only the older load, shared epilogue reads lane zero");
+    createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(20));
+    if (!check(createStore(DirectStructuredLoad(1,6))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(DirectStructuredLoad(1,5,0xbf800000))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(DirectStructuredLoad(),33,canaries[0]+canaries[5],canaries[6]) &&
+               checkPair(DirectStructuredLoad(UINT_MAX),34,canaries[0],0),
+               "direct SRV stride, overwritten operands, invalid element and sampler heap")) return false;
+    std::puts("PASS: direct heap SRV index and live stride");
     // Rebind the same static store through a RAW alias. Indexed stores
     // still need a structure stride even when element zero would fit.
     uav.Format=DXGI_FORMAT_R32_TYPELESS;
@@ -6119,7 +6126,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+1));
     if (!check(SUCCEEDED(createStore(IndexedBufferShader())) && pso &&
                recordMulti(20,false)==E_NOTIMPL &&
-               checkPair(RelativePackShader(),33,0x1f000000u,canaries[0]),
+               checkPair(RelativePackShader(),35,0x1f000000u,canaries[0]),
                "reject indexed RAW aliases and verify fixed byte stores")) return false;
     std::puts("PASS: RAW alias for fixed buffer addresses with stride and size checks");
     rootDesc.Desc_1_0={1,rootParams.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
@@ -6136,7 +6143,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     uav.Buffer.StructureByteStride=0;
     uav.Buffer.NumElements=storeBufferBytes/4;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
-    if (!runDispatch(kRewriteSlot,typedValue,34,false)) return false;
+    if (!runDispatch(kRewriteSlot,typedValue,36,false)) return false;
     std::puts("PASS: typed R32_UINT store and raw view rejection");
     return true;
 }

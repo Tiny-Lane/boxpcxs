@@ -1988,21 +1988,17 @@ bool TryRecordTranslatedComputeOptimized(
     D3D12_GPU_VIRTUAL_ADDRESS strideVa = 0ull;
     ID3D12Resource* chosenStride = nullptr;
     if (plan.strides.Required()) {
-        ID3D12Resource* liveStride = nullptr;
         if (descriptors && state.viewHeap) {
             if (state.strideBridge == descriptors && state.liveStride != nullptr) {
-                liveStride = state.liveStride;
+                chosenStride = state.liveStride;
             } else {
-                liveStride = descriptors->AcquireLiveStrideBufferForNativeHeap(state.viewHeap);
-                if (liveStride) {
+                chosenStride = descriptors->AcquireLiveStrideBufferForNativeHeap(state.viewHeap);
+                if (chosenStride) {
                     state.strideBridge = descriptors;
-                    state.liveStride = liveStride;
+                    state.liveStride = chosenStride;
                 }
             }
         }
-        chosenStride = liveStride
-            ? liveStride
-            : (plan.zeroStrideBuffer ? plan.zeroStrideBuffer->Get() : nullptr);
         if (!chosenStride) {
             self->RollbackDynamicTableLeases(leasesBefore);
             translatedCounters.skipStride.fetch_add(1ull, std::memory_order_relaxed);

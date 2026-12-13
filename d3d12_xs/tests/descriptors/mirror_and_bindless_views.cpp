@@ -1980,7 +1980,7 @@ int RunMirroredEagerStridePublication()
     props.Type = D3D12_HEAP_TYPE_READBACK;
     props.CreationNodeMask = props.VisibleNodeMask = 1u;
     auto desc = buffer->GetDesc();
-    desc.Width = sizeof(expected);
+    desc.Width = sizeof(expected) + sizeof(uint32_t);
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     const D3D12_COMMAND_QUEUE_DESC queueDesc{};
     ComPtr<ID3D12Resource> readback;
@@ -1998,6 +1998,9 @@ int RunMirroredEagerStridePublication()
         std::puts("EAGER-STRIDE BLOCKED: GPU readback setup");
         return 2;
     }
+    // Lease strides are nonzero but must never extend the direct guest prefix.
+    list->CopyBufferRegion(readback.Get(), sizeof(expected), strides,
+        pc_compat::stride_layout::directCountOffset, sizeof(uint32_t));
     for (size_t i = 0u; i < leases.size(); ++i) {
         list->CopyBufferRegion(readback.Get(), i * sizeof(uint32_t), strides,
             UINT64{leases[i]->BaseIndex()} * sizeof(uint32_t), sizeof(uint32_t));
@@ -2012,11 +2015,13 @@ int RunMirroredEagerStridePublication()
     CloseHandle(done);
     if (!completed || FAILED(device->GetDeviceRemovedReason())) return 1;
     void* mapped = nullptr;
-    const D3D12_RANGE read{0u, sizeof(expected)}, noWrite{};
+    const D3D12_RANGE read{0u, sizeof(expected) + sizeof(uint32_t)}, noWrite{};
     if (FAILED(readback->Map(0u, &read, &mapped)) || !mapped) return 2;
+    const auto prefix = static_cast<const uint32_t*>(mapped)[expected.size()];
     decltype(expected) actual{};
     std::memcpy(actual.data(), mapped, sizeof(actual));
     readback->Unmap(0u, &noWrite);
+    if (prefix != heap->DirectVisibleCount() || leases.front()->BaseIndex() < prefix) return 1;
     for (size_t i = 0u; i < expected.size(); ++i) {
         if (actual[i] != expected[i]) {
             std::printf("FAIL: EAGER-STRIDE GPU lease slot %zu: got %u expected %u\n", i, actual[i], expected[i]);

@@ -6,6 +6,23 @@
 
 namespace pc_compat::compute_detail {
 
+// A counted loop can interleave independent vector work between its
+// scalar increment, comparison and branch. Constant-bound register
+// loops stay on the statically checked M0 unroll path.
+inline bool IsCounterLoop(native_shader::Bytes code, size_t header, size_t edge)
+{
+    UINT counter=UINT_MAX;
+    for (size_t i=edge;i>header && edge-i<32;) {
+        UINT op=0;
+        if (!ReadPod(code,(--i)*4,op)) return false;
+        if (counter==UINT_MAX) {
+            if (((op>>16)==0xbf06 || (op>>16)==0xbf09) &&
+                (op&255)<106 && ((op>>8)&255)<106) counter=op&255;
+        } else if (op==(0x81008100u|(counter<<16)|counter)) return true;
+    }
+    return false;
+}
+
 // Some compute programs lay out a shared epilogue first. The nonempty
 // EXEC path jumps over it to an outlined body whose exits all branch
 // back to the epilogue. Rotate the two blocks in a private copy. Only

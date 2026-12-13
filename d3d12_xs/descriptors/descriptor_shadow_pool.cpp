@@ -1172,13 +1172,14 @@ ID3D12Resource* ScarlettDescriptorBridge::Heap::AcquireLiveStrideBuffer(ID3D12De
     if (!device) return nullptr;
     const std::lock_guard<std::mutex> lock(liveStrideMutex_);
     if (liveStrideMapped_.load(std::memory_order_acquire) != nullptr) return liveStrideBuffer_.Get();
-    const UINT64 widthBytes = UINT64{kLiveStrideTableDwords} * sizeof(uint32_t);
+    const UINT64 widthBytes = stride_layout::bytes;
     ComPtr<ID3D12Resource> buf;
     void* mapped = nullptr;
     if (!CreateMappedShaderTableBuffer(device, widthBytes, buf, mapped)) return nullptr;
     auto* dst = static_cast<uint32_t*>(mapped);
     std::memset(dst, 0, static_cast<size_t>(widthBytes));
     const size_t copyCount = (std::min)(static_cast<size_t>(DirectVisibleCount()), static_cast<size_t>(kLiveStrideTableDwords));
+    dst[kLiveStrideTableDwords] = static_cast<uint32_t>(copyCount);
     const uint64_t genBefore = strideGeneration_.load(std::memory_order_seq_cst);
     for (size_t i = 0u; i < copyCount; ++i) {
         if (const uint32_t v = slotEncodedStrides_[i].load(std::memory_order_acquire); v != 0u) dst[i] = v;
