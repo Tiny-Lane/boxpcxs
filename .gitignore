@@ -1,6 +1,8 @@
 # Build outputs and staged binaries
 /bin/
 /cache/
+# Cargo output left by checkouts that still build the retired transcoder.
+/tools/shader_cache_transcoder/target/
 build/
 build_*/
 obj/
