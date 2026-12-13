@@ -2869,12 +2869,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         }
     }
     if (auto computeEntry = LookupCachedComputePipeline(self->computeRegistry.get(), titlePipeline)) {
-        // Begin foreground-priority prewarm at bind, but leave blocking
-        // resolution to dispatch. Staging a PSO must not consume its wait.
-        if (computeEntry->pendingTranslation && !computeEntry->unavailableTranslation) {
-            pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
-                .PromotePrewarmOnBind(titlePipeline);
-        }
         self->graphicsPipelineIdentity = nullptr;
         self->lastPipelineWasCompute = true;
         self->desktopGfxCache.InvalidatePso();
@@ -3380,7 +3374,6 @@ template void ScarlettCommandList::DispatchCommon<0x280>(
 
 HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attemptedLazyResolve) noexcept
 {
-    namespace cache = pc_compat::translated_shader_cache;
     auto& recording = list.computeRecording;
     const auto& registry = list.computeRegistry;
     if (attemptedLazyResolve) {
@@ -3411,19 +3404,9 @@ HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attempte
     if (bindReady()) {
         return S_OK;
     }
-    if (attemptedLazyResolve) {
-        *attemptedLazyResolve = true;
-    }
-    HRESULT hr = S_FALSE;
-    auto& lazy = cache::LazyComputePsoRegistry::Global();
-    if (auto mat = lazy.ResolveOnBind(titlePso, &hr)) {
-        hr = registry->AttachTranslatedOverlay(
-            titlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan);
-        if (SUCCEEDED(hr)) {
-            lazy.Unregister(titlePso);
-        }
-    }
-    return bindReady() ? S_OK : (hr == S_OK ? E_FAIL : hr);
+    // There is no deferred packaged-shader source. Only consume an already
+    // published native pipeline for this identity; never invent one at dispatch.
+    return active && active->pendingTranslation ? E_NOTIMPL : S_FALSE;
 }
 
 bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(

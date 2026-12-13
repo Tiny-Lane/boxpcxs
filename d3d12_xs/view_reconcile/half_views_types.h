@@ -10,8 +10,6 @@ namespace pc_compat {
 
 // Neutral translated shader cache contract constants for 16-bit half-view places.
 inline constexpr uint32_t kHalfViewsFeatureBit = 1u << 9u;
-inline constexpr uint32_t kHalfViewsTargetFlag = 1u << 2u;
-inline constexpr uint32_t kHalfViewsRecordVersion = 3u;
 
 struct HalfViewPlace {
     uint8_t rootSlot = 0u;
@@ -38,8 +36,7 @@ struct HalfViewPlace {
     }
 };
 
-// Per-table surviving resource-kind access bitmask serialized in byte 2 of each
-// 8-byte PCSH table-span trailer entry when kResourceKindClassTargetFlag is set.
+// Descriptor-table access flags shared by the binding planner and recorder.
 inline constexpr uint8_t kPcshTableAccessClassified  = 1u << 0u;
 inline constexpr uint8_t kPcshTableAccessCbv         = 1u << 1u;
 inline constexpr uint8_t kPcshTableAccessBufferSrv   = 1u << 2u;
@@ -47,25 +44,6 @@ inline constexpr uint8_t kPcshTableAccessTextureSrv  = 1u << 3u;
 inline constexpr uint8_t kPcshTableAccessBufferUav   = 1u << 4u;
 inline constexpr uint8_t kPcshTableAccessTextureUav  = 1u << 5u;
 inline constexpr uint8_t kPcshTableAccessDynamicSpan = 1u << 6u;
-inline constexpr uint8_t kPcshKnownTableAccessFlags  = 0x7Fu;
-
-struct HalfViewPcshTableSpan {
-    uint8_t slot = 0u;
-    bool hasCbv = false;
-    uint32_t descriptors = 0u;
-    uint8_t accessFlags = 0u;
-    uint8_t rawUavDwordMask = 0u;
-};
-
-// Byte 3 proves which aligned words a shader can access, relative to the raw
-// view origin modulo 32 bytes. Zero retains the original raw view semantics.
-inline constexpr bool IsValidPcshRawUavDwordMask(
-    uint8_t mask, uint8_t accessFlags, uint32_t count, bool allowRawTailProof) noexcept
-{
-    constexpr uint8_t required = kPcshTableAccessClassified | kPcshTableAccessBufferUav;
-    return mask == 0u || (allowRawTailProof && count != 0u &&
-        (accessFlags & (required | kPcshTableAccessDynamicSpan)) == required);
-}
 
 // Collects sorted, deduplicated relative descriptor indices belonging to
 // rootSlot into a caller-supplied stack buffer (zero heap allocation).
@@ -175,101 +153,6 @@ inline bool CollectHalfViewRelativeSlotsForTable(
         h ^= (h >> 33u);
     }
     return (h != 0ull) ? h : 1ull;
-}
-
-namespace view_reconcile_detail {
-
-inline uint32_t ReadLeU32(const uint8_t* p) noexcept
-{
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8u) |
-           (static_cast<uint32_t>(p[2]) << 16u) |
-           (static_cast<uint32_t>(p[3]) << 24u);
-}
-
-} // namespace view_reconcile_detail
-
-// Parses the trailing metadata section of a PCSH v3 record (immediately after
-// the DXIL payload):
-//   [u32 tableSpanCount][u32 halfViewCount]
-//   tableSpanCount * [u8 slot, u8 hasCbv, u8 accessFlags, u8 rawUavDwordMask, u32 descriptorCount]
-//   halfViewCount  * [u8 rootSlot, u8 0, u16 0, u32 dwordOffset]
-// Enforces strict ascending canonical ordering and fail-closed validation.
-inline bool ParsePcshV3Trailer(
-    std::span<const uint8_t> trailerBytes,
-    std::vector<HalfViewPcshTableSpan>& outTableSpans,
-    std::vector<HalfViewPlace>& outHalfViews,
-    uint32_t maxTableSpans = 256u,
-    uint32_t maxHalfViews = 512u,
-    bool allowResourceKindClass = false, bool allowRawTailProof = false) noexcept
-try
-{
-    outTableSpans.clear();
-    outHalfViews.clear();
-    if (trailerBytes.size() < 8u || (trailerBytes.size() % 8u) != 0u) {
-        return false;
-    }
-
-    const uint8_t* const p = trailerBytes.data();
-    const uint32_t spanCount = view_reconcile_detail::ReadLeU32(p);
-    const uint32_t halfViewCount = view_reconcile_detail::ReadLeU32(p + 4u);
-    if (spanCount > maxTableSpans || halfViewCount == 0u || halfViewCount > maxHalfViews) {
-        return false;
-    }
-    const size_t expectedSize =
-        8u + (static_cast<size_t>(spanCount) + static_cast<size_t>(halfViewCount)) * 8u;
-    if (trailerBytes.size() != expectedSize) {
-        return false;
-    }
-
-    size_t off = 8u;
-    outTableSpans.reserve(spanCount);
-    for (uint32_t i = 0u; i < spanCount; ++i) {
-        const uint8_t slot = p[off];
-        const uint8_t hasCbv = p[off + 1u];
-        const uint8_t accessFlags = p[off + 2u];
-        const uint8_t rawUavDwordMask = p[off + 3u];
-        const uint32_t count = view_reconcile_detail::ReadLeU32(p + off + 4u);
-        const bool allowZeroDynamic =
-            allowResourceKindClass && (accessFlags & kPcshTableAccessDynamicSpan) != 0u;
-        if (hasCbv > 1u || !IsValidPcshRawUavDwordMask(rawUavDwordMask, accessFlags, count, allowRawTailProof) ||
-            (accessFlags != 0u && !allowResourceKindClass) ||
-            (accessFlags & ~kPcshKnownTableAccessFlags) != 0u ||
-            (count == 0u && !allowZeroDynamic) ||
-            (!outTableSpans.empty() && outTableSpans.back().slot >= slot)) {
-            outTableSpans.clear();
-            outHalfViews.clear();
-            return false;
-        }
-        outTableSpans.push_back({slot, hasCbv != 0u, count, accessFlags, rawUavDwordMask});
-        off += 8u;
-    }
-
-    outHalfViews.reserve(halfViewCount);
-    for (uint32_t i = 0u; i < halfViewCount; ++i) {
-        const uint8_t rootSlot = p[off];
-        if (p[off + 1u] != 0u || p[off + 2u] != 0u || p[off + 3u] != 0u) {
-            outTableSpans.clear();
-            outHalfViews.clear();
-            return false;
-        }
-        const uint32_t dwordOffset = view_reconcile_detail::ReadLeU32(p + off + 4u);
-        const HalfViewPlace place{rootSlot, dwordOffset};
-        if (!outHalfViews.empty() && !(outHalfViews.back() < place)) {
-            outTableSpans.clear();
-            outHalfViews.clear();
-            return false;
-        }
-        outHalfViews.push_back(place);
-        off += 8u;
-    }
-
-    return true;
-}
-catch (...) {
-    outTableSpans.clear();
-    outHalfViews.clear();
-    return false;
 }
 
 } // namespace pc_compat

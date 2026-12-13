@@ -90,13 +90,6 @@ inline constexpr bool ResolveTranslatedGuestDispatchGroups(
 std::array<UINT, 3> ParseComputeDxilPsv0ThreadGroupDimensions(
     std::span<const uint8_t> dxil) noexcept;
 
-namespace detail {
-
-std::array<UINT, 3> ResolveTranslatedComputeThreadGroupDimensionsBySha256(
-    const std::array<uint8_t, 32>& sourceSha256) noexcept;
-
-} // namespace detail
-
 template <typename PlanT>
 inline std::array<UINT, 3> ResolveTranslatedComputeThreadGroupDimensions(const PlanT& plan) noexcept
 {
@@ -111,7 +104,7 @@ inline std::array<UINT, 3> ResolveTranslatedComputeThreadGroupDimensions(const P
             };
         }
     }
-    return detail::ResolveTranslatedComputeThreadGroupDimensionsBySha256(plan.sourceSha256);
+    return {};
 }
 
 class RootSignatureCatalog {

@@ -68,19 +68,11 @@ bool ParseShaderPsv0Counts(std::span<const uint8_t> dxil, ComputePsv0Counts& out
 enum class Stage : uint32_t {
     Pixel = 0u,
     Vertex = 1u,
-    Geometry = 2u, // Legacy PCSH packs can contain pre-generated RECTLIST stages.
+    Geometry = 2u,
     Compute = 5u,
     Mesh = 13u,
 };
 
-inline constexpr uint32_t kFormatVersion = 1u;
-inline constexpr uint32_t kTableSpanRecordVersion = 2u;
-inline constexpr uint32_t kHalfViewsRecordVersion = pc_compat::kHalfViewsRecordVersion;
-inline constexpr uint32_t kHwRtRecordVersion = 4u;
-inline constexpr uint32_t kPackHeaderBytes = 48u;
-inline constexpr uint32_t kPackIndexEntryBytes = 68u;
-inline constexpr uint32_t kRecordHeaderBytes = 108u;
-inline constexpr uint32_t kMaxRecordBytes = 8u * 1024u * 1024u;
 inline constexpr uint32_t kMaxUserDataDwords = 64u;
 inline constexpr uint32_t kUserDataSpace = 0u;
 inline constexpr uint32_t kSamplerSpace = 0u;
@@ -397,58 +389,6 @@ inline constexpr uint32_t kUserBvhEmpty         = 0x108u;
 inline constexpr uint32_t kUserDispatchGroupOffsetX = 0x109u;
 inline constexpr uint32_t kUserRtGeometryHeapBase = 0x10au;
 
-struct PackHeader {
-    uint32_t version = 0u;
-    uint32_t entryCount = 0u;
-    uint32_t targetFlags = 0u;
-    uint32_t viewHeapLimit = 0u;
-    uint32_t rawViewsBase = 0u;
-    uint64_t indexOffset = 0ull;
-    uint64_t payloadOffset = 0ull;
-
-    [[nodiscard]] uint32_t MaxWave() const noexcept { return (targetFlags >> 8u) & 0xFFu; }
-    [[nodiscard]] bool HasKnownTarget() const noexcept
-    {
-        // The low byte carries target features. The next byte is the maximum wave size.
-        constexpr uint32_t knownFlags = 0xFFFFu;
-        return (targetFlags & ~knownFlags) == 0u &&
-            ((targetFlags & kRawTailProofTargetFlag) == 0u ||
-             (rawViewsBase != 0u && (targetFlags & kResourceKindClassTargetFlag) != 0u)) &&
-            (MaxWave() == 32u || MaxWave() == 64u);
-    }
-    [[nodiscard]] bool IsRdna() const noexcept { return (targetFlags & 1u) != 0u; }
-    [[nodiscard]] bool IsValidated() const noexcept { return (targetFlags & 2u) != 0u; }
-    [[nodiscard]] bool HasHalfViews() const noexcept
-    {
-        return (targetFlags & pc_compat::kHalfViewsTargetFlag) != 0u;
-    }
-    [[nodiscard]] bool HasBvhEmptyBranch() const noexcept
-    {
-        return (targetFlags & kBvhEmptyBranchTargetFlag) != 0u;
-    }
-    [[nodiscard]] bool HasPreciseDirectHeap() const noexcept
-    {
-        return (targetFlags & kPreciseDirectHeapTargetFlag) != 0u;
-    }
-    [[nodiscard]] bool HasResourceKindClass() const noexcept
-    {
-        return (targetFlags & kResourceKindClassTargetFlag) != 0u;
-    }
-    [[nodiscard]] bool HasHwRtRayQuery() const noexcept
-    {
-        return (targetFlags & kHwRtRayQueryTargetFlag) != 0u;
-    }
-};
-
-struct PackIndexEntry {
-    std::array<uint8_t, 32> sourceSha256{};
-    std::array<uint8_t, 16> sourceDxbcHash{};
-    uint32_t stage = 0u;
-    uint32_t featureMask = 0u;
-    uint64_t recordOffset = 0ull;
-    uint32_t recordSize = 0u;
-};
-
 struct UserDataEntry {
     uint32_t index = 0u;
     uint8_t slot = 0u;
@@ -537,7 +477,7 @@ struct HwRtTlasBinding {
 
 // An immutable DXIL range pins its backing mapping or owned file read. Keep
 // the range with the prepared PSO so native descriptors remain valid through
-// cache eviction, async compilation, and PackCache teardown.
+// cache eviction, asynchronous compilation and producer teardown.
 class DxilBytecode {
 public:
     DxilBytecode() noexcept = default;
@@ -881,59 +821,6 @@ struct TranslatedGraphicsPlan {
     std::array<uint8_t, 32> hostPipelineIdentity{};
     bool allStaticSamplersPrimed = false;
     uint64_t staticSamplerOrderDigest = 0ull;
-};
-
-struct ShaderAuditEntry {
-    std::array<uint8_t, 32> sourceSha256{};
-    Stage stage = Stage::Compute;
-    uint32_t featureMask = 0u;
-    uint32_t rejectedFeatureBits = 0u;
-    uint32_t hitCount = 0u;
-    bool foundInPack = false;
-};
-
-struct MeshShaderPair {
-    std::array<uint8_t, 32> mesh{};
-    std::array<uint8_t, 32> pixel{};
-    bool operator==(const MeshShaderPair&) const = default;
-};
-
-struct CacheTelemetrySnapshot {
-    bool packLoaded = false;
-    uint32_t entryCount = 0u;
-    uint32_t targetMaxWave = 0u;
-    uint32_t viewHeapLimit = 0u;
-    uint32_t rawViewsBase = 0u;
-    uint64_t lookupHits = 0ull;
-    uint64_t lookupMisses = 0ull;
-    uint64_t rejectedByFeatureMask = 0ull;
-    uint64_t bytesRead = 0ull;
-    uint64_t computePsoCreated = 0ull;
-    uint64_t computePsoFailed = 0ull;
-    uint64_t graphicsPsoCreated = 0ull;
-    uint64_t graphicsPsoFailed = 0ull;
-    uint64_t meshPsoCreated = 0ull;
-    uint64_t meshPsoFailed = 0ull;
-    uint64_t libraryCacheHits = 0ull;
-    uint64_t msSchedAttempts = 0ull;
-    uint64_t gfxSchedRejAs = 0ull;
-    uint64_t gfxSchedRejStage = 0ull;
-    uint64_t gfxSchedRejDepthBounds = 0ull;
-    uint64_t gfxSchedRejParse = 0ull;
-    uint64_t gfxSchedRejPackMiss = 0ull;
-    uint64_t gfxSchedRejPrep = 0ull;
-    uint64_t lazyRegistered = 0ull;
-    uint64_t lazyMaterialized = 0ull;
-    uint64_t lazyCacheHits = 0ull;
-    uint64_t lazyDedupHits = 0ull;
-    uint64_t findPackMisses = 0ull;
-    uint64_t findFeatureRejects = 0ull;
-    uint64_t rejectedSlotMemory = 0ull;
-    uint64_t rejectedRootIndexedViews = 0ull;
-    uint64_t rejectedOtherFeature = 0ull;
-    uint64_t distinctRejectedSlotMemory = 0ull;
-    uint64_t distinctRejectedRootIndexedViews = 0ull;
-    uint64_t distinctPackMisses = 0ull;
 };
 
 namespace detail {
@@ -1349,8 +1236,6 @@ inline D3D12_STATIC_SAMPLER_DESC MakeNativeStaticSampler(
     sd.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     return sd;
 }
-
-[[nodiscard]] std::wstring ResolveDefaultPackPath() noexcept;
 
 } // namespace detail
 
@@ -1879,170 +1764,10 @@ inline bool FillTranslatedUserDataDwords(
     return true;
 }
 
-class PackCache {
-public:
-    PackCache() noexcept;
-    ~PackCache();
-    PackCache(const PackCache&) = delete;
-    PackCache& operator=(const PackCache&) = delete;
-
-    static PackCache& DefaultInstance() noexcept;
-
-    // Note: move ctor only for static init helper above.
-    PackCache(PackCache&& other) noexcept;
-
-    bool Open(const wchar_t* packPath) noexcept;
-    void Close() noexcept;
-
-    [[nodiscard]] bool IsLoaded() const noexcept { return file_ != INVALID_HANDLE_VALUE && !index_.empty(); }
-    [[nodiscard]] const PackHeader& Header() const noexcept { return header_; }
-    [[nodiscard]] uint64_t PackFingerprint() const noexcept { return packFingerprint_; }
-    [[nodiscard]] uint32_t Features() const noexcept { return features_; }
-    [[nodiscard]] size_t EntryCount() const noexcept { return index_.size(); }
-    [[nodiscard]] const PackIndexEntry& EntryAt(size_t i) const noexcept { return index_[i]; }
-
-    // O(log N) index-only lookup by (stage, sourceSha256). Lock-free after Open().
-    [[nodiscard]] const PackIndexEntry* FindIndexEntry(
-        Stage stage, const std::array<uint8_t, 32>& sha256) const noexcept;
-
-    struct LinkedMeshLookup {
-        D3D12_SHADER_BYTECODE pixel;
-        const PackIndexEntry*& pixelEntry;
-        bool auditMissingPair;
-    };
-
-    // Index-only lookup by exact source SHA-256 or linked mesh/pixel SHA-256.
-    // A guest-provided DXBC header digest never establishes shader identity.
-    [[nodiscard]] const PackIndexEntry* FindMatchingEntry(
-        Stage stage,
-        const D3D12_SHADER_BYTECODE& original,
-        uint32_t rejectFeatureMask = kDefaultRejectFeatureMask,
-        ShaderAuditEntry* outRejectOrMissAudit = nullptr,
-        const LinkedMeshLookup* linkedMesh = nullptr) const noexcept;
-
-    // Linked stages share a domain-separated key and have no standalone DXBC alias.
-    [[nodiscard]] bool FindLinkedMeshPair(
-        const D3D12_SHADER_BYTECODE& mesh, const D3D12_SHADER_BYTECODE& pixel,
-        uint32_t rejectMask, bool collectMiss,
-        const PackIndexEntry*& meshEntry, const PackIndexEntry*& pixelEntry) const noexcept;
-
-    [[nodiscard]] std::vector<MeshShaderPair> SnapshotMissingMeshPairs() const noexcept;
-
-    bool LoadRecordFromEntry(const PackIndexEntry& entry, TranslatedShaderRecord& out) const noexcept;
-    // Prime all distinct normalized sampler states in deterministic pack order,
-    // before any translated PSO is built. Keep returned roots for device lifetime.
-    HRESULT PrimeStaticSamplers(ID3D12Device* device,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>>& roots) const noexcept;
-
-    // Lightweight preparation helpers for async/disk-library PSO compilation:
-    // loads DXIL + synthesizes root signature + builds plan without calling Create*PipelineState yet.
-    struct PreparedGraphicsTemplate {
-        Microsoft::WRL::ComPtr<ID3D12RootSignature> translatedRoot;
-        std::shared_ptr<const TranslatedGraphicsPlan> basePlanTemplate;
-        DxilBytecode primaryDxil;
-        DxilBytecode psDxil;
-    };
-
-    static std::shared_ptr<const TranslatedGraphicsPlan> CloneGraphicsPlanWithFixedState(
-        const TranslatedGraphicsPlan& basePlan,
-        const D3D12_GRAPHICS_PIPELINE_STATE_DESC& fixedDesc,
-        bool isMesh) noexcept;
-
-    HRESULT PrepareGraphicsTemplateFromEntries(
-        ID3D12Device* device,
-        const PackIndexEntry& primaryEntry,
-        const PackIndexEntry* psEntry,
-        bool isMesh,
-        PreparedGraphicsTemplate& outTemplate) const noexcept;
-
-    HRESULT PrepareComputeFromEntry(
-        ID3D12Device* device,
-        const PackIndexEntry& entry,
-        Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
-        std::shared_ptr<const TranslatedComputePlan>& outPlan,
-        DxilBytecode& outDxil) const noexcept;
-
-    void NoteExternalComputePsoResult(bool ok, bool fromLib) const noexcept;
-    void NoteExternalGraphicsPsoResult(bool isMesh, bool ok, bool fromLib) const noexcept;
-    void NoteMsSchedAttempt() const noexcept;
-    void NoteGfxSchedRejectAs() const noexcept;
-    void NoteGfxSchedRejectStage() const noexcept;
-    void NoteGfxSchedRejectDepthBounds() const noexcept;
-    void NoteGfxSchedRejectParse() const noexcept;
-    void NoteGfxSchedRejectPackMiss() const noexcept;
-    void NoteGfxSchedRejectPrep() const noexcept;
-    void NoteLazyRegistered() const noexcept;
-    void NoteLazyMaterialized(bool fromCache, bool fromDedup = false) const noexcept;
-
-    bool TryLoad(Stage stage, const D3D12_SHADER_BYTECODE& originalSource,
-                 TranslatedShaderRecord& out,
-                 uint32_t rejectFeatureMask = kDefaultRejectFeatureMask) const noexcept;
-
-    // On-demand Compute PSO creation: reads DXIL from pack, builds SM 6.6 root signature + PSO,
-    // releases DXIL immediately, and returns only the tiny TranslatedComputePlan.
-    HRESULT TryCreateComputePipeline(
-        ID3D12Device* device,
-        const D3D12_SHADER_BYTECODE& originalCs,
-        REFIID iid,
-        void** outPso,
-        Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
-        std::shared_ptr<const TranslatedComputePlan>& outPlan,
-        uint32_t rejectFeatureMask = kDefaultRejectFeatureMask) const noexcept;
-
-    [[nodiscard]] std::vector<ShaderAuditEntry> SnapshotAuditEntries() const noexcept;
-    [[nodiscard]] std::array<char, 640u> FormatTelemetryLine() const noexcept;
-    [[nodiscard]] CacheTelemetrySnapshot Telemetry() const noexcept;
-
-private:
-    struct AuditState;
-
-    void RecordShaderAudit_(
-        const std::array<uint8_t, 32>& sha256,
-        Stage stage,
-        uint32_t featureMask,
-        uint32_t rejectedBits,
-        bool foundInPack,
-        ShaderAuditEntry* outSnapshot) const noexcept;
-
-    HANDLE file_ = INVALID_HANDLE_VALUE;
-    std::shared_ptr<const uint8_t> mappedView_;
-    uint64_t fileSize_ = 0ull;
-    PackHeader header_{};
-    uint64_t packFingerprint_ = 0ull;
-    uint32_t features_ = 0u;
-    std::vector<PackIndexEntry> index_;
-    mutable std::unique_ptr<AuditState> audit_;
-    mutable std::atomic<uint64_t> lookupHits_{0ull};
-    mutable std::atomic<uint64_t> lookupMisses_{0ull};
-    mutable std::atomic<uint64_t> rejectedByFeatureMask_{0ull};
-    mutable std::atomic<uint64_t> bytesRead_{0ull};
-    mutable std::atomic<uint64_t> computePsoCreated_{0ull};
-    mutable std::atomic<uint64_t> computePsoFailed_{0ull};
-    mutable std::atomic<uint64_t> graphicsPsoCreated_{0ull};
-    mutable std::atomic<uint64_t> graphicsPsoFailed_{0ull};
-    mutable std::atomic<uint64_t> meshPsoCreated_{0ull};
-    mutable std::atomic<uint64_t> meshPsoFailed_{0ull};
-    mutable std::atomic<uint64_t> libraryCacheHits_{0ull};
-    mutable std::atomic<uint64_t> msSchedAttempts_{0ull};
-    mutable std::atomic<uint64_t> gfxSchedRejAs_{0ull};
-    mutable std::atomic<uint64_t> gfxSchedRejStage_{0ull};
-    mutable std::atomic<uint64_t> gfxSchedRejDepthBounds_{0ull};
-    mutable std::atomic<uint64_t> gfxSchedRejParse_{0ull};
-    mutable std::atomic<uint64_t> gfxSchedRejPackMiss_{0ull};
-    mutable std::atomic<uint64_t> gfxSchedRejPrep_{0ull};
-    mutable std::atomic<uint64_t> lazyRegistered_{0ull};
-    mutable std::atomic<uint64_t> lazyMaterialized_{0ull};
-    mutable std::atomic<uint64_t> lazyCacheHits_{0ull};
-    mutable std::atomic<uint64_t> lazyDedupHits_{0ull};
-    mutable std::atomic<uint64_t> findPackMisses_{0ull};
-    mutable std::atomic<uint64_t> findFeatureRejects_{0ull};
-    mutable std::atomic<uint64_t> rejectedSlotMemory_{0ull};
-    mutable std::atomic<uint64_t> rejectedRootIndexedViews_{0ull};
-    mutable std::atomic<uint64_t> rejectedOtherFeature_{0ull};
-    mutable std::atomic<uint64_t> distinctRejectedSlotMemory_{0ull};
-    mutable std::atomic<uint64_t> distinctRejectedRootIndexedViews_{0ull};
-    mutable std::atomic<uint64_t> distinctPackMisses_{0ull};
-};
+[[nodiscard]] std::shared_ptr<const TranslatedGraphicsPlan> CloneGraphicsPlanWithFixedState(
+    const TranslatedGraphicsPlan& basePlan,
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& fixedDesc,
+    bool isMesh) noexcept;
 
 // Process-wide cold PSO compile activity queries used by queue sync waits so
 // legitimate multi-second cold shader compiles do not trigger premature idle

@@ -1,11 +1,11 @@
 # D3D12 integration
 
-`d3d12_xs` translates Scarlett graphics commands, descriptor bindings and resource layouts for desktop D3D12. It loads translated shader bytecode from a compatible PCSH pack.
+`d3d12_xs` translates Scarlett graphics commands, descriptor bindings and resource layouts for desktop D3D12. The legacy PCSH loader and offline translator are retired; recipes that depended on them are not supported by this migration.
 
 ## Build, tests and staging
 
-Run these commands from the BoxPCXS checkout. Keep the combined build, shader
-translation and PSO prewarm concurrency within half the physical cores.
+Run these commands from the BoxPCXS checkout. Keep the combined build and shader
+compilation concurrency within half the physical cores.
 
 ```powershell
 # DLL and its dependency/import checks
@@ -75,9 +75,8 @@ pwsh -NoProfile -File ./d3d12_xs/build.ps1 -SkipBuild -Tests d3d12_xs_writable_a
 ```
 
 Run the SDK ABI checks separately before integration when shared interfaces
-change. For title runs, supply the matching Shader Pack through
-`PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK` and verify the pack and PSO caches
-before launch. Reuse compatible and verified artifacts across iterations.
+change. For native-compatible workloads, reuse verified PSO artifacts only with
+the matching runtime and driver. Old shader-pack inputs are no longer loaded.
 
 The launcher supplies `PC_COMPAT_D3D12_PSO_CACHE_DIR` when it wants a persistent
 pipeline library. Ordinary runtime initialization otherwise uses an in-memory
@@ -123,8 +122,6 @@ These modes require both the XMem library and a native D3D12 device.
 - The XGameRuntime build runs the platform SDK ABI tests, the typed GameUI dispatch fixture, GameSave persistence and storage-fault checks, and the smoke test. [XGameRuntime build](../xgameruntime/build.ps1) · [Module status](../STATUS_MATRIX.md)
 
 The descriptor mirror determines whether a structured UAV has a separate counter from the resource supplied to `CreateUnorderedAccessView`. A zero counter offset is valid for a present counter. The Compute table scan treats writer coverage as incomplete when an actual counter could be written and tracks the primary buffer's range independently. [Microsoft D3D12 UAV counters](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters) · [Descriptor scan regression](../d3d12_xs/test_binding_uma_coherency.cpp)
-
-PCSH bit 21 records that a Compute shader performs no store or atomic through its SlotMemory page directory. The runtime still classifies writes through ordinary table, root and direct heap UAVs. It also preserves ordering for page-directory access and fault feedback. Older packages with bit 2 alone retain conservative write coverage. [Runtime Compute access classification](../d3d12_xs/translated/compute_resource_access.h) · [Transcoder PCSH schema](../tools/shader_cache_transcoder/README.md)
 
 ## Command-list recording modules
 
@@ -209,7 +206,7 @@ The detached address is queued for descriptor rebind. Addresses published at the
 ## Pipeline creation
 
 Scarlett wrappers with the same native COM identity share the PSO compiler,
-pipeline library, graphics materializer, prewarm feeders, and HWRT caches.
+pipeline library, graphics materializer, and HWRT caches.
 
 HWRT records native compacted-size queries for compactable TLASes and BLASes
 that cannot be refit in place. A copy can use the measured size once the build
@@ -229,34 +226,15 @@ the page through replay and submission retirement. Geometry buffers and
 TLAS builds use their own transitions and leases.
 [HWRT scratch allocation](../d3d12_xs/hwrt/scarlett_hwrt.cpp)
 
-PCSH bit 22 declares that lifted ray queries consume real triangle positions.
-The pack enables capture before acceleration structures are built. HWRT
-snapshots the triangle inputs used by the native BLAS, including its geometry
-transform. The TLAS remap writes each instance's BLAS ordinal from the same
-lookup that supplies its acceleration structure address. The retained TLAS
-version owns the instance table and geometry descriptor ranges through
-recording replay and retirement. A triangle hit uses its instance, geometry
-and primitive indices to read the snapshot with SM 6.6 DXIL on DXR 1.1 or newer.
-Each BLAS snapshot currently occupies one DWORD-addressed raw view. A position
-payload beyond that view's 32-bit byte window needs segmented storage.
-
-PCSH bit 23 declares a dynamic TLAS lookup in Compute. The resolved title
-descriptor address is matched against an ordered snapshot of live native TLAS
-versions. The recording pins that snapshot and the associated shader-visible
-descriptor ranges. Address-only TLAS bindings remain live until an observed
-replacement, unmap or device teardown. Registered bindings also observe the
-owning address token. The experimental translator switch is
-`VICTORY_HW_RT_HEAP_TLAS=1`.
 Releasing one wrapper leaves its siblings' native cache state usable. The
-last wrapper drains the shared state before a new owner can take over the
-same native identity. Menu prewarm completion notifications carry the
-session owner so an old feeder cannot update a newly armed session.
+last wrapper drains the shared state before a new owner can take over the same
+native identity.
 
-Graphics and compute pipeline creation use desktop-compatible bytecode or a
-matching PCSH translation. A deferred translation retains the title PSO identity
-and its compile request. The recorder starts graphics compilation when a PSO
-and its matching root signature are bound. It uses the native pipeline once
-compilation completes.
+Desktop-compatible shader bytecode remains supported. The runtime no longer
+opens a shader pack, and the old pack-based prewarm exports report
+`E_NOTIMPL`. The opt-in C++ compute path is limited to supported authored
+inputs; it is not a replacement for guest compute, graphics, mesh, or
+ray-query translation.
 
 The GDKX extended graphics and compute creation slots (0x1E0 and 0x1F0)
 validate descriptor tags, counts and active payloads before creating a PSO.
@@ -267,83 +245,23 @@ duplicate descriptors return E_INVALIDARG. The compute PSO proxy retains the
 original bytecode and root signature and supports GetComputeDesc with the
 default shader-limits descriptor.
 
-A missing compute translation returns the actual creation failure with a null
-output, including when a PCSH pack is loaded. A compute cache record without
-recoverable shader bytecode returns DXGI_ERROR_UNSUPPORTED so the title can
-retry with the full descriptor. Explicitly configured left-out compute
-families retain their existing drop-only behavior. Deferred compilation of
-supported shaders and out-of-memory recovery remain separate from the
-unsupported-shader path.
+A recipe without a supported path does not produce a replacement shader or PSO.
+Native-compatible D3D12 Pipeline Library entries remain driver-scoped. The
+`.psolib` filenames include hardware identity, driver version, and compatibility
+DLL content hash. Pipeline identity includes the serialized host root signature,
+ordered host shader bytecode and fixed state. A library hit is not coverage for
+a missing shader recipe.
 
-Demanded graphics and compute PSOs promote pending compilation and use the
-shared wall-clock frame wait ledger (defaults: normal graphics 500 ms,
-screen graphics 2500 ms, compute 3000 ms), with a five-second per-demand cap.
-A still-pending compile reports E_PENDING. Only the affected draw, mesh or
-compute operation is skipped and diagnosed; the command list remains valid.
-Indirect demand is resolved before any argument clamp or execution chunk,
-and the inner compute recorder does not resolve the PSO a second time.
-Terminal compilation failures, invalid bindings and partial indirect recording
-remain fail-closed. Skipped one-shot producers are not replayed automatically;
-prewarming their real PSOs is still essential for correct scene output.
-Previously demanded compute identities are promoted to the urgent compile lane
-at registration; unknown PSOs remain bounded background work until bound.
-The budgets bound asynchronous waits, not synchronous driver calls.
-Graphics lazy submission uses a
-single status-returning callback and attempt token; duplicate or stale failure
-notifications cannot reset a newer attempt, and terminal failures wake waiters.
+The opt-in C++ compute cache stores the verified host shader, root signature
+and native library snapshot in one record for the same supported recipe. It
+does not use an additional persistent shader cache. The focused
+`d3d12_xs_shader_contract_test.exe` covers pack-free shader contracts; these
+tests do not establish guest shader coverage or correct title rendering.
 
-All PCSH record consumers validate the record stage, source SHA-256, DXBC hash,
-feature mask, target flags and both view-heap layout fields before preparing a
-translated pipeline. The pack's index and payload must not overlap, and the
-index must be strictly ordered by stage and SHA-256. Unknown feature bits and
-unknown target flags are rejected. User-data indices must be inside the declared
-constant block. These checks establish consistency of the cache metadata, not
-semantic equivalence of the translated shader or host WaveOps compatibility.
-The GPU-independent `d3d12_xs_pcsh_contract_test.exe` smoke test constructs
-structural fixtures for these checks and tests compute resource classification.
-
-Target flag bit 7 authorizes a raw UAV address proof in byte 3 of a bounded
-Compute table span. Bits 0 through 7 describe the DWORDs reachable within
-each 32-byte group measured from the view origin. Zero provides no proof.
-The runtime requires the split raw descriptor heap and the classified buffer
-UAV flag before accepting a nonzero mask. This metadata changes lease
-materialization without changing DXIL or the native root signature.
-
-Runtime and offline compilation share the PCSH preparation path and v5 Pipeline Library file contract. Prepared Compute and Graphics PSOs hold read-only DXIL ranges that keep their pack storage alive through native compilation. On-disk `.psolib` filenames include the stable hardware identity, driver version and compatibility DLL content hash. Each pipeline entry key uses the SHA-256 of the serialized host root signature, ordered translated DXIL and fixed pipeline state. Earlier file versions and guest-derived keys are not reused. Static-sampler PSOs are eligible for `.psolib` disk-cache reuse across verified adapters (including NVIDIA) because static samplers are primed deterministically at device startup. Opt out via `PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0`. Compute usage history and slow-compile identities guide bounded background prewarm.
-
-The graphics runtime and graphics prewarm synthesize the same `RECTLIST` geometry shader from the translated VS and PS signatures. Two triangles share the title's provoking vertex and the input primitive ID. The runtime expands axis-aligned rectangles with equal, finite, positive clip-space `w`. Its edge comparison permits `2^-22` of absolute error in normalized device coordinates, which is at most half a raster subpixel on a 16K viewport. Input outside the rectangle criteria retains the original triangle. The generated GS bytecode identifies pipeline library entries, so old graphics capture records use the current generator when replayed.
-
-`PC_COMPAT_D3D12_GRAPHICS_ROOT_INDEXED_VIEWS=1` enables PCSH root-indexed view bindings for graphics PSO creation and replay during R137 validation. Indexed view selection requires an explicitly written root DWORD. The host uses the same 32-bit byte-offset calculation as Victory before checking the table span and heap bounds. Compute PSO creation and prewarm reject this feature until Compute recording supports indexed-table transactions.
-
-Graphics history records contain the final native fixed state, source shader
-identities and host root/DXIL identity, rather than only shader pairs. Records
-are content-addressed under `warm_graphics_v1`; `boxpcxs-host warm-gfx` replays
-these states without a title or a shared library writer. On device creation,
-a history feeder prepares recorded states using the same per-device template
-cache and submits them to the existing bounded background compiler lane.
-Demand uses the identical native key, joins/promotes pending work and can
-reuse the published in-process dedup PSO, including static-sampler pipelines.
-Only recorded demand states are prewarmed, not every registered title PSO.
-The feeder is stopped before the compiler is shut down. New states still
-require real compilation; a completed historical warm run does not certify
-all future rendering. Diagnostic events 42/43 track historical submissions
-and completion, separately from demand and native creation events.
-
-Graphics templates are cached by device and shader pair. Concurrent cold
-creation is serialized within a cache shard to avoid duplicate Root Signature
-creation and DXIL reads. Different shader pairs with identical root layouts are
-not yet interned together. The compiler samples Windows available commit at
-250ms intervals: background prewarm pauses under low headroom, and worker
-concurrency for heavy foreground compute is limited to one until headroom
-recovers. This is a worker admission policy, not a hard allocation quota.
-
-Translated compute resource-access classification lives in
-`translated/compute_resource_access.h`, independently of the PSO registry.
-PSV0 counts remain actual reflection data. Direct heap access, raw slot
-memory, opaque addressing and incomplete reflection require conservative
-UAV ordering and cannot certify an indirect-clamp input as immutable. Known
-written resources remain tracked even when a global barrier replaces local
-barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect dispatch. Native desktop Compute retains its own ABI-specific entry. The retired cache/fast recorders and their separate submission shadows are removed.
+Shared resource classification still handles real PSV0 reflection. Direct
+heap access, opaque addressing and incomplete reflection remain conservative
+for UAV ordering and cannot certify an indirect-clamp input as immutable.
+The native Compute ABI and common Direct/Indirect recording machinery are kept.
 
 ## Shared interfaces
 
@@ -807,7 +725,7 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   restores the tracked source state after copying and transitions the shadow
   through its shader access state before returning it to COMMON.
 - When a writable raw twin in a mirrored Compute lease starts at a 16-byte
-  boundary, a PCSH proof can exclude the last, incomplete DWORD from its
+  boundary, verified access metadata can exclude the last, incomplete DWORD from its
   accessible range. The lease then publishes a raw UAV over the same native
   buffer as the primary UAV and omits that shadow from its copy-back list.
   The primary view retains the precise logical range. The proof is part of
@@ -904,10 +822,9 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   they do not correct a bad producer or certify rendered output. Oversized
   console grids and DispatchMeshX amplification payloads still require a
   shader-aware translation.
-- PCSH slot-memory compute shaders can be compiled during device setup.
-  Dispatch requires a populated GPU page directory and a retained descriptor
-  range. Slot-memory binding is enabled by default when its runtime backing
-  is ready. Recorded directory uploads
+- Slot-memory binding requires a populated GPU page directory and a retained
+  descriptor range. The memory infrastructure is not evidence of support for
+  legacy shader recipes. Recorded directory uploads
   retain a snapshot of their bytes through submission. The first upload of an
   arena page copies the full page. Later uploads copy the words changed by
   the CPU so they preserve GPU writes elsewhere in that page.
@@ -966,7 +883,8 @@ subsets of submission preparation time.
   owns library storage/fingerprinting; `translated/translated_pso_scheduler.cpp`
   owns async/sync scheduling, wait budgets, and `ExecutePsoBuildPhasesSync` /
   `AsyncPsoCompiler::SubmitPhased` (`Prepare -> TryLoad -> CompileAndStore ->
-  Publish`) shared across compute, graphics/mesh, lazy, and prewarm paths.
+  Publish`). The library and scheduling infrastructure do not imply support for
+  removed shader sources.
 - **Unified resource pools & lifetime**: `memory/scarlett_resource_pool_core.h`
   provides shared process-shutdown guards, COM sole-ownership checks,
   fence-and-keepAlive `ResourcePoolLeaseToken`, `PooledBufferRecycler`, and
@@ -984,11 +902,9 @@ subsets of submission preparation time.
   mutation epochs, reclaim unused job-table tail space, and preserve
   UPLOAD-only batches across writes.
 - **Precise shader resource classification & converged UMA refresh**:
-  `d3d12_xs` consumes 5-bit direct-heap resource flags (`buffer_read`,
-  `texture_read`, `buffer_uav`, `texture_uav`, `sampler_heap`) and per-table
-  access-kind bits encoded in `PCSH` `table_spans` byte 2, gating bindless UMA
-  buffer refreshes strictly on buffer usage and extending multi-table BindSame
-  hints. UMA buffer synchronization combines submit-time prologue uploads
+  `d3d12_xs` retains common shader resource classification and conservative
+  ordering when reflection cannot prove access coverage. UMA buffer
+  synchronization combines submit-time prologue uploads
   (`PendingUmaBufferUploadHub`), progress-aware `HeldQueueHub::WaitForRetained`
   timeouts (5 s idle / 60 s ceiling), a lock-free `FaultLogRing`, `shared_mutex`
   fast paths, per-span `TableMemo`, `CpuReclaimEpoch` + RO-guard hot-sub-page

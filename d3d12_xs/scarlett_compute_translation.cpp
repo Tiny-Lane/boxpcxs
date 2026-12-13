@@ -2,6 +2,7 @@
 #include "compute/compute_internal.h"
 
 #include <cstdint>
+#include <new>
 #include <utility>
 
 using Microsoft::WRL::ComPtr;
@@ -58,7 +59,11 @@ HRESULT CreateTranslatedComputePipelineState(
     }
 
     ComputeTranslationResult result{};
-    result.inspection = InspectComputeShader(original.CS);
+    try {
+        result.inspection = InspectComputeShader(original.CS);
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
     ParseComputeShaderPsv0Counts(original.CS, result.inspection.psv0);
 
     auto emitResult = [&]() {
@@ -70,24 +75,7 @@ HRESULT CreateTranslatedComputePipelineState(
         }
     };
 
-    // 1. Try PCSH v2 translated shader pack first for console shaders.
-    auto& packCache = translated_shader_cache::PackCache::DefaultInstance();
-    if (packCache.IsLoaded() &&
-        result.inspection.disposition != ComputeTranslationDisposition::NativeDesktopPassthrough) {
-        const HRESULT packHr = packCache.TryCreateComputePipeline(
-            device, original.CS, iid, outPipelineState,
-            result.translatedRootSignature, result.translatedComputePlan,
-            options.rejectFeatureMask);
-        if (packHr == S_OK && *outPipelineState &&
-            result.translatedRootSignature && result.translatedComputePlan) {
-            result.usedTranslatedShaderCache = true;
-            result.synthesizedRootSignature = true;
-            emitResult();
-            return S_OK;
-        }
-    }
-
-    // 2. Native Desktop DXBC/DXIL passthrough (e.g., FSR / internal PC compute shaders).
+    // Only identified desktop shader bytecode may reach the native device.
     if (result.inspection.disposition != ComputeTranslationDisposition::NativeDesktopPassthrough) {
         emitResult();
         return DXGI_ERROR_UNSUPPORTED;

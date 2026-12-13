@@ -4,7 +4,6 @@
 
 #include "../../memory/scarlett_physical_budget.h"
 #include "../../overlay/f1_control_panel.h"
-#include "../../translated/menu_pso_prewarm.h"
 #include "../../translated/translated_runtime_helpers.h"
 #include "../../../debug_trace.h"
 #include "../../../common/pc_compat_hash.h"
@@ -293,27 +292,7 @@ struct ScarlettPresenter::OverlayRuntime {
 
         data.onUpscalerChange = &OverlayRuntime::OnF1UpscalerChanged;
         data.onUpscalerChangeUserData = &self;
-
-        const auto prewarmSnap =
-            pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global().Snapshot();
-        data.prewarm.active = prewarmSnap.showBanner;
-        data.prewarm.holdingInput = prewarmSnap.holdingInput;
-        data.prewarm.loadingCache = prewarmSnap.loadingCache;
-        data.prewarm.csDone = prewarmSnap.computeCompleted;
-        data.prewarm.csTotal = prewarmSnap.computeQueued;
-        data.prewarm.gfxDone = prewarmSnap.graphicsCompleted;
-        data.prewarm.gfxTotal = prewarmSnap.graphicsQueued;
-        data.prewarm.done = prewarmSnap.computeCompleted + prewarmSnap.graphicsCompleted;
-        data.prewarm.total = prewarmSnap.computeQueued + prewarmSnap.graphicsQueued;
-        data.prewarm.elapsedMs = prewarmSnap.elapsedMs;
-        data.onSkipPrewarm = &OverlayRuntime::OnPrewarmSkipRequested;
-        data.onSkipPrewarmUserData = nullptr;
         return data;
-    }
-
-    static void OnPrewarmSkipRequested(void*) noexcept
-    {
-        pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global().RequestUserSkip();
     }
 };
 
@@ -387,11 +366,7 @@ void ScarlettPresenter::RenderOverlayOrRefreshTiming(
     UINT64 waitTicks,
     UINT64 presentEntryTicks) noexcept
 {
-    auto& menuPrewarm = pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global();
-    menuPrewarm.NotifyPresent(currentFrameIs3d_.load(std::memory_order_acquire));
-    const bool prewarmBannerActive = menuPrewarm.ShouldShowBanner();
-    if (overlayRuntime_ && overlayRuntime_->f1Panel.PollHotkeysAndShouldRender(
-            window_, prewarmBannerActive, &OverlayRuntime::OnPrewarmSkipRequested, nullptr)) {
+    if (overlayRuntime_ && overlayRuntime_->f1Panel.PollHotkeysAndShouldRender(window_)) {
         const F1PanelFrameData panelData =
             OverlayRuntime::BuildFrameData(*this, waitTicks);
         const float sdrWhiteNits = scarlett_present_detail::PresentCompositionWhiteNits(

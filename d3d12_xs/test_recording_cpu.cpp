@@ -4,13 +4,13 @@
 #include "scarlett_compute_binding.h"
 #include "scarlett_fallback_sampler_heap.h"
 #include "scarlett_frame_timing.h"
+#include "scarlett_pipeline_binding.h"
 #include "d3d12_xs_abi.h"
 #include "core/binding/uav_shadow_copy.h"
 #include "core/binding/pre_resolved_binding.h"
 #include "memory/sparse_copy_publication.h"
 #include "translated/compute_dispatch_geometry.h"
 #include "translated/compute_resource_access.h"
-#include "translated/graphics_warm_record.h"
 #include "translated/graphics_resource_access.h"
 #include "translated/translated_depth_plane_blit.h"
 
@@ -354,65 +354,6 @@ bool TestDeferredUmaTextureAliasCoverage()
         compute.HasUnknownWrites(!coverage.complete, false) ||
         !compute.HasUnknownWrites(!coverage.complete, true)) return false;
     std::puts("PASS deferred UMA texture keeps writer coverage and requires a fresh alias scan");
-    return true;
-}
-
-bool TestGraphicsWarmRecord()
-{
-    namespace warm = pc_compat::translated_gfx::warm;
-    warm::Record src{};
-    src.primary[0] = 1;
-    src.pixel[31] = 2;
-    src.hostIdentity[0] = 3;
-    src.hasPixel = true;
-    src.depth1 = true;
-    src.rect = true;
-    src.gsIdentity = 12345;
-    src.desc.SampleDesc = {4, 0};
-    src.desc.NumRenderTargets = 2;
-    src.desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    src.desc.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    src.desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-    src.desc.SampleMask = UINT_MAX;
-    src.desc.BlendState.RenderTarget[1].BlendEnable = TRUE;
-    src.desc.RasterizerState.DepthBias = -2;
-    src.ds1.DepthBoundsTestEnable = TRUE;
-    // Pointers must never be serialized, even if present in live state.
-    src.desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(uintptr_t{0x12345678});
-    src.desc.VS = {reinterpret_cast<void*>(uintptr_t{0x98765432}), 123};
-    src.names = {"POSITION", "TEXCOORD"};
-    src.elements = {{nullptr, 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
-                     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-                    {nullptr, 1, DXGI_FORMAT_R32G32_FLOAT, 1, 12,
-                     D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 2}};
-    src.Fixup();
-    std::vector<uint8_t> encoded, again;
-    warm::Record decoded{};
-    if (!warm::Encode(src, encoded) || !warm::Decode(encoded, decoded) ||
-        !warm::Encode(decoded, again) || again != encoded ||
-        decoded.desc.pRootSignature || decoded.desc.VS.pShaderBytecode ||
-        decoded.desc.VS.BytecodeLength || decoded.desc.InputLayout.NumElements != 2 ||
-        std::strcmp(decoded.desc.InputLayout.pInputElementDescs[1].SemanticName, "TEXCOORD") ||
-        decoded.elements[1].InstanceDataStepRate != 2 ||
-        decoded.gsIdentity != src.gsIdentity || !decoded.ds1.DepthBoundsTestEnable)
-        return false;
-    const auto original = encoded;
-    src.desc.pRootSignature = nullptr;
-    src.desc.VS = {};
-    if (!warm::Encode(src, encoded) || encoded != original) return false;
-    src.desc.RTVFormats[1] = DXGI_FORMAT_R16G16_FLOAT;
-    if (!warm::Encode(src, encoded) || encoded == original) return false;
-    for (size_t i = 0; i < original.size(); ++i)
-        if (warm::Decode(std::span(original).first(i), decoded)) return false;
-    encoded = original;
-    encoded.push_back(0);
-    if (warm::Decode(encoded, decoded)) return false;
-    encoded = original;
-    encoded[0] = 0xff;
-    if (warm::Decode(encoded, decoded)) return false;
-    src.mesh = true;
-    if (warm::Encode(src, encoded)) return false;
-    std::puts("PASS exact Graphics warm state roundtrip, pointer exclusion and malformed records");
     return true;
 }
 
@@ -787,7 +728,7 @@ int main(int argc, char** argv)
     }
     std::puts("PASS descriptor token, table bounds, shadow LRU, and binding version regressions");
     if (!TestGraphicsIndirectResourceAccess() || !TestDeferredUmaTextureAliasCoverage() ||
-        !TestGraphicsWarmRecord() || !TestGraphicsPendingPromotion() ||
+        !TestGraphicsPendingPromotion() ||
         !TestTranslatedDispatchGeometry() || !TestRootIndexedDescriptorIndexMatchesVictory() ||
         !TestGrowth() || !TestPacking() ||
         !TestFallbackSamplerReuse() || !TestRetentionIndex() ||

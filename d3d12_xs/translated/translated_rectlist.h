@@ -150,7 +150,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Process-wide default RECTLIST GS cache shared by LazyGraphicsPsoMaterializer
+// Process-wide default RECTLIST geometry shader cache
 // and device PSO creation paths.
 [[nodiscard]] RectListGsCache& AcquireGlobalRectListGsCache() noexcept;
 

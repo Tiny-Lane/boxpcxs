@@ -8,7 +8,7 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 
 | Directory | Output | Role |
 | --- | --- | --- |
-| `host/` | `boxpcxs-host.exe` | Native DLL/EXE host loader and title-free Compute/Graphics PSO prewarm workers |
+| `host/` | `boxpcxs-host.exe` | Native DLL/EXE host loader |
 | `common/` | Shared C++ contracts and algorithms | Runtime and title-hook contracts, hardware profile, and shared RDNA2 texture layout and CPU transfer code (`rdna2/`) |
 | `cpu_isa_compat/` | `cpu_isa_compat.lib` | AMD Zen2/Scarlett ISA compat (`CLZERO`, `MONITORX`/`MWAITX`, `SSE4a`, `CLWB`, `RDPRU`, `RDPID`) |
 | `xmem/` | `xmem.dll` | GDKX virtual/physical memory, placeholder scatter mapping, deferred unmap, write-watch, stats |
@@ -22,7 +22,7 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 | `xapu/` | `xapu.dll` | XAPU shared-memory queue and per-voice Opus packet decoder |
 | `xaudio2_9/` | `XAudio2_9.dll` | System32 forwarding shim enforcing 48 kHz mastering voice default and 1 ms timer period |
 | `amd_fidelityfx_xbox/` | `amd_fidelityfx_loader_xbox.dll`, `amd_fidelityfx_upscaler_xbox.dll` | Xbox `ffx_api` translator backed by official PC AMD FidelityFX FSR 3.1.4 DX12 |
-| `d3d12_xs/` | `d3d12_xs.dll` | Scarlett command, memory, descriptor and PCSH pipeline translation |
+| `d3d12_xs/` | `d3d12_xs.dll` | Scarlett command, memory, descriptor, and D3D12 pipeline compatibility |
 | `xbox_bvh_builder/` | `XboxBvhBuilder.dll` | Xbox BVH builder ABI forwarding to the D3D12 shim's HWRT service |
 | `tools/` | PowerShell & Python helpers | Build toolchain setup, Ninja MSVC dependency wrapper, shared module build helpers, and trace analysis (see `tools/` below) |
 | `third_party/` | Vendored deps | `libdeflate`, `fidelityfx` (v1.1.4 MIT), `imgui`, `opus` |
@@ -33,7 +33,6 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 | --- | --- |
 | `Import-VsDevEnv.ps1` | Discovers and imports the Visual Studio x64 MSVC and Windows SDK toolchain environment into PowerShell |
 | `ModuleBuildCommon.ps1` | Shared PowerShell build helpers for Ninja/MSVC module scripts |
-| [`shader_cache_transcoder/`](tools/shader_cache_transcoder/README.md) | Standalone offline Rust tool for generating `PCSHPK01` packs from title shader inputs |
 | `Setup-LocalGamingServices.ps1` | Configures `HKLM:\SOFTWARE\Microsoft\GamingServices\ForceUseLocalServices` (`-Status` / `-Disable`) for local `xgameruntime.dll` shim loading |
 | `inspect_indirect_trace.py` | Offline analyzer (with `--self-test`) for v2 D3D12 sync diagnostic rings (`*.sync.bin`) covering indirect dispatch events |
 
@@ -65,15 +64,13 @@ Scripted input shares the virtual controller with XInput and foreground keyboard
 
 ## Hosted Runtime (`boxpcxs-host.exe`)
 
-`boxpcxs-host.exe` hosts native x64 DLL/EXE titles with separate process and title identities. Its Compute and Graphics PSO prewarm modes use the deployed `d3d12_xs.dll`. [Hosted runtime boundary](docs/ARCHITECTURE.md#hosted-runtime-boundary) · [Shader Pack and PSO workflow](docs/ARCHITECTURE.md#shader-pack-and-pso-workflow)
+`boxpcxs-host.exe` hosts native x64 DLL/EXE titles with separate process and title identities. The legacy shader-pack prewarm commands have been removed. [Hosted runtime boundary](docs/ARCHITECTURE.md#hosted-runtime-boundary) · [Shader and PSO workflow](docs/ARCHITECTURE.md#shader-and-pso-workflow)
 
 ```powershell
 pwsh -NoProfile -File .\build_all.ps1 -Modules host,d3d12_xs -Deploy -Jobs 6
 .\bin\boxpcxs-host.exe play-module .\host\build\host_test_module.dll
 .\bin\boxpcxs-host.exe inspect .\host\build\host_test_title.exe
 .\bin\boxpcxs-host.exe play-exe .\host\build\host_test_title.exe
-.\bin\boxpcxs-host.exe warm <pack.pcshp> <targets.txt>
-.\bin\boxpcxs-host.exe warm-gfx <pack.pcshp> <targets.txt>
 ```
 
 ## Optional Title Hooks Extension
@@ -86,7 +83,7 @@ Title-specific adapter repositories integrate without modifying this repository:
 
 ## Further Documentation
 
-- [Architecture](docs/ARCHITECTURE.md) -- runtime modules, GPU execution, Shader Pack and PSO workflow, and companion tools
+- [Architecture](docs/ARCHITECTURE.md) -- runtime modules, GPU execution, shader and PSO workflow, and companion tools
 - [STATUS_MATRIX.md](STATUS_MATRIX.md) -- module-by-module export, build, and test matrix
 - [docs/D3D12_INTEGRATION.md](docs/D3D12_INTEGRATION.md) -- D3D12 build and launch integration
 - [ABI verification](docs/D3D12_INTEGRATION.md#abi-verification) -- independent SDK and runtime controls
@@ -95,11 +92,11 @@ Title-specific adapter repositories integrate without modifying this repository:
 
 Title-specific launch adapters, scenarios and validation workloads live in the companion projects.
 
-- [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner) -- target-agnostic runner, GDKX mapped-package launcher, diagnostic collector, offline PSO precompiler, and automated test framework
+- [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner) -- target-agnostic runner, GDKX mapped-package launcher, diagnostic collector, and automated test framework
 - [Tiny-Lane/xbox-voxel-demo](https://github.com/Tiny-Lane/xbox-voxel-demo) -- pure Windows/Xbox Scarlett deterministic 3D voxel workload and stress benchmark
 - [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner) -- declarative `runner-manifest.json` and cooperative `BoxPcXsTitleHooksV1` adapter for `xbox-voxel-demo`
 - [Tiny-Lane/vicebox](https://github.com/Tiny-Lane/vicebox) -- Americas (`game_scarlett_master.exe` v1.0.2.1) runtime hooks (`BoxPcXsTitleHooksV1`), WPF launcher GUI, and title manifest
 
 ## Licensing
 
-BoxPCXS uses [Apache-2.0](LICENSE). The standalone offline shader transcoder uses [GPL-3.0-or-later](tools/shader_cache_transcoder/LICENSE). [License notices](NOTICE)
+BoxPCXS uses [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for third-party and historical license notices.

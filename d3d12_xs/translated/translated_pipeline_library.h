@@ -242,6 +242,12 @@ struct PsoWorkerPoolTelemetry {
 
 [[nodiscard]] uint64_t QuerySelfModuleContentHash() noexcept;
 
+// Internal test witness, defined identically regardless of the pilot macro.
+enum class OwnedSnapshotLoadPhase : std::uint8_t {
+    NameContended, BeforeNativeLoad, AfterNativeLoad
+};
+using OwnedSnapshotLoadObserver = void(*)(void*, OwnedSnapshotLoadPhase, HRESULT) noexcept;
+
 class TranslatedPipelineLibrary {
 public:
     enum class DiskMode : uint8_t { Normal, ReadOnly, DeferredPublish };
@@ -311,17 +317,12 @@ public:
     void RecordColdCompileUs(uint64_t elapsedUs) noexcept;
     void RecordMemoryThrottleUs(uint64_t elapsedUs) noexcept;
 
-    [[nodiscard]] bool IsWarmCompute(const std::array<uint8_t, 32>& sha) const noexcept;
-    [[nodiscard]] std::vector<std::array<uint8_t, 32>> SnapshotWarmComputeShas() const;
-    void NoteWarmCompute(const std::array<uint8_t, 32>& sha, bool persistNow = false) noexcept;
-    [[nodiscard]] bool IsSlowCompute(const std::array<uint8_t, 32>& sha) const noexcept;
-    void NoteSlowCompute(const std::array<uint8_t, 32>& sha) noexcept;
     using IdleTrimHook = std::function<void(uint64_t nowMs, bool force)>;
 
     void RegisterIdleTrimHook(const void* tag, IdleTrimHook hook) noexcept;
     void UnregisterIdleTrimHook(const void* tag) noexcept;
 
-    void SaveUsageHistory() noexcept;
+    void MaintainBackgroundSnapshot() noexcept;
     // Releases idle read-only shards, exclusively-owned dedup entries, and
     // (when clean and idle past the dormancy window, or when force == true)
     // the primary ID3D12PipelineLibrary1 + mapped .psolib snapshot. Subsequent
@@ -338,8 +339,31 @@ private:
     void RecordInFlightCoalesced() noexcept;
 
     struct Impl;
+    // Declared identically in every TU, defined only in the private pilot DLL.
+    explicit TranslatedPipelineLibrary(std::unique_ptr<Impl>) noexcept;
+    friend HRESULT OpenOwnedReadOnlyPipelineSnapshot(ID3D12Device*,
+        std::shared_ptr<const std::uint8_t>, std::size_t,
+        std::unique_ptr<TranslatedPipelineLibrary>&) noexcept;
+    friend HRESULT TryLoadOwnedReadOnlyComputeObserved(TranslatedPipelineLibrary&,
+        const wchar_t*, const D3D12_COMPUTE_PIPELINE_STATE_DESC&, std::uint64_t,
+        ID3D12PipelineState**, bool*, OwnedSnapshotLoadObserver, void*) noexcept;
     std::unique_ptr<Impl> impl_;
 };
+
+// Private opt-in. The caller has validated an immutable envelope and passes
+// an aliasing owner for its whole PCPL v5 member (header AND driver payload).
+// No file, writer or empty-library fallback; the same bytes serve later reopen.
+// Requires an empty out parameter and publishes a wrapper only on S_OK.
+[[nodiscard]] HRESULT OpenOwnedReadOnlyPipelineSnapshot(ID3D12Device* device,
+    std::shared_ptr<const std::uint8_t> recordBytes, std::size_t recordSize,
+    std::unique_ptr<TranslatedPipelineLibrary>& out) noexcept;
+
+// Private opt-in test for a borrowed view. The synchronous observer runs
+// inside the request and must not re-enter the library. Its HRESULT is the
+// actual driver's result for AfterNativeLoad and E_NOTIMPL for other phases.
+[[nodiscard]] HRESULT TryLoadOwnedReadOnlyComputeObserved(TranslatedPipelineLibrary& owner,
+    const wchar_t* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, std::uint64_t descFingerprint,
+    ID3D12PipelineState** out, bool* fromDedup, OwnedSnapshotLoadObserver observe, void* context) noexcept;
 
 // Per-frame bounded wait budget for cold-miss lazy PSO compilation on first bind.
 // Configured via PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS (default 500 ms; 0 disables budgeted waiting).
@@ -349,7 +373,6 @@ private:
 // Budgets reset on NotifyPresentFrameEnd(); fallback without PresentX is strictly bounded.
 [[nodiscard]] uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept;
 [[nodiscard]] uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept;
-[[nodiscard]] bool PrewarmComputePsoEnabled() noexcept;
 void NotifyPresentFrameEnd() noexcept;
 [[nodiscard]] uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority = false) noexcept;
 void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority = false) noexcept;
@@ -470,37 +493,7 @@ void ClearPrimaryPsoTelemetryIf(
     PipelineLibraryTelemetry& outLib,
     PsoWorkerPoolTelemetry& outPool) noexcept;
 
-// Lightweight snapshot stored when a Scarlett compute PSO is created/deserialized.
-// Registration performs no DXIL disk I/O or native PSO creation on the caller;
-// all preparation runs on the required compiler, during prewarm or demand.
-struct LazyComputeDescriptor {
-    const PackIndexEntry* entry = nullptr;
-    Microsoft::WRL::ComPtr<ID3D12Device> device;
-    const PackCache* pack = nullptr; // Defaults to &PackCache::DefaultInstance() when null.
-    std::shared_ptr<TranslatedPipelineLibrary> library;
-    std::shared_ptr<AsyncPsoCompiler> compiler;
-};
-
-// Counts unique compile attempts, not title PSO aliases. Outstanding covers
-// queued and executing jobs, including known-history foreground prewarm.
-struct ComputePrewarmProgress {
-    uint64_t queued = 0, outstanding = 0, ready = 0, failed = 0, cancelled = 0;
-    uint64_t prefetched = 0, adopted = 0;
-    uint64_t cached = 0, compiled = 0;
-};
-[[nodiscard]] ComputePrewarmProgress SnapshotComputePrewarmProgress() noexcept;
-
-struct MaterializedComputePso {
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
-    std::shared_ptr<const TranslatedComputePlan> plan;
-    bool loadedFromCache = false;
-    bool loadedFromDedup = false;
-    uint64_t nativeCompileUs = 0u;
-};
-
-// Prepared inputs shared across all compute PSO entry points (sync build,
-// offline precompile, host prewarm, and lazy compute handles).
+// Native payload and full descriptor identity, independent of the shader producer.
 struct PreparedComputePso {
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
     std::shared_ptr<const TranslatedComputePlan> plan;
@@ -518,13 +511,6 @@ struct PreparedComputePso {
     }
 };
 
-HRESULT PrepareComputePso(
-    ID3D12Device* device,
-    const PackCache& pack,
-    const PackIndexEntry& entry,
-    const TranslatedPipelineLibrary* library,
-    bool allowStaticSamplerDiskCache,
-    PreparedComputePso& outPrepared) noexcept;
 HRESULT TryLoadPreparedComputePso(
     TranslatedPipelineLibrary* library,
     const PreparedComputePso& prepared,
@@ -535,123 +521,9 @@ HRESULT CompileAndStorePreparedComputePso(
     TranslatedPipelineLibrary* library,
     const PreparedComputePso& prepared,
     bool storeToLibrary,
-    bool recordSlowHistory,
     Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso,
     uint64_t* outCompileUs = nullptr,
     bool* outStoredToLibrary = nullptr) noexcept;
-
-// Synchronous single-entry compute PSO materializer. Its only production
-// caller is the lazy handle's inline warm-cache inspect fast path
-// (inspectOnly=true) in Resolve(); async lazy materialization and the
-// blob-warm feeder share the scheduler's compute phase factory directly
-// instead of routing through this wrapper. Host prewarm and offline paths
-// do not call this entry, so no three-way sharing is claimed here.
-struct UnifiedComputeBuildOptions {
-    bool inspectOnly = false;
-    bool allowStaticSamplerDiskCache = true;
-    bool recordSlowHistory = true;
-};
-
-enum class UnifiedComputeBuildOutcome : uint8_t {
-    Unknown = 0,
-    Cached,
-    MissingInspect,
-    CompiledStored,
-    AlreadyStored,
-};
-
-struct UnifiedComputeBuildResult {
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
-    std::shared_ptr<const TranslatedComputePlan> plan;
-    UnifiedComputeBuildOutcome outcome = UnifiedComputeBuildOutcome::Unknown;
-    bool loadedFromDedup = false;
-};
-
-HRESULT BuildComputePsoUnified(
-    ID3D12Device* device,
-    const PackCache& pack,
-    const PackIndexEntry& entry,
-    TranslatedPipelineLibrary* library,
-    const UnifiedComputeBuildOptions& options,
-    UnifiedComputeBuildResult& outResult) noexcept;
-
-// Explicit prewarm-only process: use the same device, root synthesis and
-// compiler as gameplay, without returning a device to the title. The caller
-// must terminate the dedicated prewarm process after releasing the device.
-enum class HostComputePrewarmMode : uint8_t { Warm, Inspect, Force, ForceSave };
-HRESULT RunHostComputePrewarm(ID3D12Device* device, const PackCache& pack,
-                              const std::filesystem::path& manifest, HostComputePrewarmMode mode,
-                              bool requireStaticSamplerDiskCache) noexcept;
-
-// Per-PSO lazy compute materializer with atomic fast path and per-entry mutex
-// (never holds a global lock during driver PSO compilation).
-class LazyComputePsoHandle : public std::enable_shared_from_this<LazyComputePsoHandle> {
-public:
-    explicit LazyComputePsoHandle(LazyComputeDescriptor desc);
-    ~LazyComputePsoHandle();
-    LazyComputePsoHandle(const LazyComputePsoHandle&) = delete;
-    LazyComputePsoHandle& operator=(const LazyComputePsoHandle&) = delete;
-
-    [[nodiscard]] ID3D12Device* Device() const noexcept;
-
-    // Enqueues low-priority background pre-compilation on the attached AsyncPsoCompiler
-    // without blocking the caller or performing disk I/O on the calling thread.
-    // Returns S_OK if already materialized, S_FALSE if queued/in-flight/skipped.
-    HRESULT EnqueueBackgroundPrewarm() noexcept;
-    // Promote an actually bound or historically demanded PSO without waiting.
-    void PromotePrewarmOnBind(PsoCompilePriority priority = PsoCompilePriority::Normal) noexcept;
-
-    // Resolves the native compute PSO on first bind/dispatch using the same
-    // worker preparation, disk lookup and creation as background prewarm.
-    // Demanded compute shares the frame budget, keeps compilation queued,
-    // and reports E_PENDING if the required producer is not ready.
-    [[nodiscard]] std::shared_ptr<const MaterializedComputePso> Resolve(
-        bool syncOnMiss = true,
-        bool* outJustMaterialized = nullptr,
-        HRESULT* outHr = nullptr) noexcept;
-
-private:
-    HRESULT EnqueueCompile(PsoCompilePriority priority) noexcept;
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
-
-// 64-way sharded registry mapping title compute PSO pointers to lazy materializer handles.
-class LazyComputePsoRegistry {
-public:
-    LazyComputePsoRegistry();
-    ~LazyComputePsoRegistry();
-    LazyComputePsoRegistry(const LazyComputePsoRegistry&) = delete;
-    LazyComputePsoRegistry& operator=(const LazyComputePsoRegistry&) = delete;
-
-    [[nodiscard]] static LazyComputePsoRegistry& Global() noexcept;
-
-    bool RegisterLazy(const void* titlePsoKey, LazyComputeDescriptor desc) noexcept;
-    // Proactively materializes historical warm_compute_psos.txt entries on
-    // device startup before the title registers them; subsequent RegisterLazy
-    // calls adopt the already-ready handles in O(1).
-    void StartKnownComputePrewarm(
-        ID3D12Device* device,
-        const PackCache& pack,
-        const std::shared_ptr<TranslatedPipelineLibrary>& library,
-        const std::shared_ptr<AsyncPsoCompiler>& compiler,
-        uint32_t rejectFeatureMask = kDefaultRejectFeatureMask,
-        std::function<void()> onFeederComplete = {},
-        bool allowAllPackBlobWarm = false) noexcept;
-    void StopKnownComputePrewarm(ID3D12Device* device = nullptr) noexcept;
-    void PromotePrewarmOnBind(const void* titlePsoKey) noexcept;
-    [[nodiscard]] std::shared_ptr<const MaterializedComputePso> ResolveOnBind(
-        const void* titlePsoKey,
-        HRESULT* outHr = nullptr) noexcept;
-    void Unregister(const void* titlePsoKey) noexcept;
-    void ClearForDevice(ID3D12Device* device) noexcept;
-    void Clear() noexcept;
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
 
 // Lightweight per-Present monotonic clock (ms) and 3D-frame counter for
 // hot-path PSO LRU stamping without per-draw GetTickCount64 syscalls.

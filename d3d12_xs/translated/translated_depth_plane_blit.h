@@ -11,6 +11,12 @@
 
 namespace pc_compat {
 
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+// Available only in the scoped D24 acceptance build. Counts successful native
+// graphics PSOs from the owned IR, never legacy fallback or failed attempts.
+[[nodiscard]] std::uint32_t OwnedDepthBlitIrPsoBuildsForTests() noexcept;
+#endif
+
 // Clean-room fullscreen depth-plane blit pass for console DEPTH_STENCIL | UNORDERED_ACCESS
 // textures. Desktop D3D12 forbids UAV writes directly to depth-stencil resources, so compute
 // shaders write to a colour twin texture (R32_TYPELESS or R16_TYPELESS) and this pass copies
@@ -96,8 +102,10 @@ public:
         D3D12_RESOURCE_STATES dstStencilCurrentState = kInheritDepthPlaneState) noexcept;
 
 private:
+    enum class BlitPsoKind : std::uint8_t { Float, U16, OwnedD24Float };
+
     struct CachedPso {
-        bool useU16Steps = false;
+        BlitPsoKind kind = BlitPsoKind::Float;
         DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
     };
@@ -108,7 +116,7 @@ private:
     };
 
     HRESULT EnsureBaseInitialized() noexcept;
-    ID3D12PipelineState* GetOrCreatePso(bool useU16Steps, DXGI_FORMAT dsvFormat) noexcept;
+    ID3D12PipelineState* GetOrCreatePso(DXGI_FORMAT twinUavFormat, DXGI_FORMAT dsvFormat) noexcept;
     ID3D12PipelineState* GetOrCreateSeedPso(DXGI_FORMAT twinUavFormat) noexcept;
     ID3D12PipelineState* GetOrCreatePackPso(bool useU16Steps) noexcept;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> GetOrCreateTwinViews(

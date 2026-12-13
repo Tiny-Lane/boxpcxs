@@ -143,7 +143,7 @@ int wmain(int argc, wchar_t** argv)
     // 0. Verify pc_compat_config.h atomic Save/Load round-trip and env override
     {
         constexpr std::string_view launcher = "[Launcher]\n"
-            "resolutionScale=.67\nfsrSharpness=.50\nvsync=0\ntranslatedShaderPack=shaders.pcshp\n"
+            "resolutionScale=.67\nfsrSharpness=.50\nvsync=0\n"
             "psoCacheDir=cache\nshaderPrewarm=1\ngpuUploadHeap=1\ninPlaceHeap=auto\n"
             "lazyTranslatedPso=1\nnoDebugger=1\ndebugLayer=0\ntraceLog=0\n"
             "runTimeout=600s\ngameInputScript=inputs.txt\n";

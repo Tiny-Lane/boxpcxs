@@ -12,7 +12,6 @@
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_registry.h"
-#include "../scarlett_translated_shader_cache.h"
 #include "../memory/scarlett_physical_budget.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_upload_memory.h"
@@ -449,13 +448,9 @@ uint64_t NextLeaseBucket(uint64_t bytes) noexcept
 bool CaptureTriangleSnapshots() noexcept
 {
     static const bool enabled = [] {
-        namespace cache = translated_shader_cache;
         wchar_t value[2]{};
-        // The override lets native fixtures exercise the snapshots without a
-        // title Shader Pack. A pack requesting them enables capture at build time.
-        if (GetEnvironmentVariableW(L"PC_COMPAT_D3D12_HWRT_TRIANGLES", value, 2u) == 1u &&
-            value[0] == L'1') return true;
-        return (cache::PackCache::DefaultInstance().Features() & cache::kFeatHwRtTrianglePositions) != 0u;
+        return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_HWRT_TRIANGLES", value, 2u) == 1u &&
+            value[0] == L'1';
     }();
     return enabled;
 }

@@ -2,7 +2,6 @@
 
 #include "../scarlett_pipeline_binding.h"
 #include "../scarlett_translated_shader_cache.h"
-#include "translated_pipeline_library.h"
 #include "translated_rectlist.h"
 #include "translated_root_indexed_views.h"
 
@@ -184,7 +183,6 @@ struct TranslatedDrawContext {
     bool bvhEmpty = true;
 
     // True when desktopPso carries a synthesized RECTLIST Geometry Shader
-    // (either from LazyGraphicsPsoSpec::isRectList or MaterializeRectListVariant).
     // Permits Direct, Indexed, and ExecuteIndirect RECTLIST draws to execute
     // natively on GPU with D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST and unchanged counts.
     bool rectListExpandedByGs = false;
@@ -485,155 +483,5 @@ struct IndirectMeshStatistics {
     bool clampDispatchedPso = true,
     bool signatureMutatesState = true,
     const IndirectMeshStatistics* statistics = nullptr) noexcept;
-
-// Lightweight fixed-state + pack-entry snapshot stored when a Scarlett graphics/mesh
-// PSO is registered. Zero DXIL reads, zero root signature creation, and zero native
-// ID3D12PipelineState / LoadPipeline calls occur until first bind.
-struct LazyGraphicsPsoSpec {
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-    GraphicsDepthStencilState depthStencil;
-    std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements;
-    std::vector<std::string> semanticNames;
-    const translated_shader_cache::PackIndexEntry* primaryEntry = nullptr;
-    const translated_shader_cache::PackIndexEntry* psEntry = nullptr;
-    bool isMesh = false;
-    // True when the title created this graphics PSO with Xbox
-    // D3D12XBOX_PRIMITIVE_TOPOLOGY_TYPE_RECT (19). Must be captured before
-    // SanitizeGraphicsPrimitiveTopologyType maps 19 -> TRIANGLE.
-    bool isRectList = false;
-
-    // Rebinds desc.InputLayout.pInputElementDescs and element SemanticName pointers
-    // after building, copying, or moving this spec.
-    void FixupInputLayoutPointers() noexcept;
-};
-
-// Isolated host worker replays captured native fixed state. No shared
-// pipeline-library writes, and no synthesized combinations of shaders.
-// Pass a TranslatedPipelineLibrary (or set PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB=1)
-// to reuse/populate the persistent .psolib; default nullptr warms driver cache only.
-HRESULT RunHostGraphicsPrewarm(ID3D12Device* device,
-    const translated_shader_cache::PackCache& pack,
-    const std::filesystem::path& manifest,
-    std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary> library = nullptr) noexcept;
-
-struct GraphicsPrewarmProgress {
-    uint64_t queued = 0;
-    uint64_t outstanding = 0;
-    uint64_t ready = 0;
-    uint64_t failed = 0;
-    uint64_t cancelled = 0;
-    // Stale or incompatible .gpr records skipped before native PSO compilation
-    // (for example shader not in the active pack, hostPipelineIdentity mismatch,
-    // or unsupported device feature). Never counted as ready or failed.
-    uint64_t stale = 0;
-    uint64_t cached = 0;
-    uint64_t compiled = 0;
-};
-[[nodiscard]] GraphicsPrewarmProgress SnapshotGraphicsPrewarmProgress() noexcept;
-
-struct MaterializedGraphicsPso {
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
-    std::shared_ptr<const translated_shader_cache::TranslatedGraphicsPlan> plan;
-    bool loadedFromCache = false;
-    bool loadedFromDedup = false;
-    bool isRectListVariant = false;
-    uint64_t rectListGsSignatureHash = 0ull;
-};
-
-// Per-device on-demand materializer for lazily registered graphics/mesh PSOs.
-// Owns a 32-way sharded PreparedGraphicsTemplate cache populated only on first bind,
-// checks TranslatedPipelineLibrary (128-shard in-memory dedup -> disk .psolib in <1ms)
-// inline so warm hits never drop the first draw, and dispatches cold misses through
-// AsyncPsoCompiler without holding any global lock during driver PSO compilation.
-class LazyGraphicsPsoMaterializer {
-public:
-    using PublishCallback = std::function<void(HRESULT, MaterializedGraphicsPso)>;
-    using FatalHrCallback = std::function<void(const char*, HRESULT)>;
-    // Registers the exact pending key and returns whether a critical draw already demands it.
-    using PendingKeyCallback = std::function<bool(const std::wstring&)>;
-
-    LazyGraphicsPsoMaterializer();
-    ~LazyGraphicsPsoMaterializer();
-    LazyGraphicsPsoMaterializer(const LazyGraphicsPsoMaterializer&) = delete;
-    LazyGraphicsPsoMaterializer& operator=(const LazyGraphicsPsoMaterializer&) = delete;
-
-    // Returns S_OK if materialized inline (publish invoked before return),
-    // S_FALSE if queued for async high-priority compilation, or FAILED(hr) on error.
-    HRESULT MaterializeOnFirstBind(
-        ID3D12Device* device,
-        const translated_shader_cache::PackCache& pack,
-        const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& library,
-        const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler,
-        const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
-        PublishCallback publish,
-        FatalHrCallback onFatalHr = {},
-        PendingKeyCallback onPendingKey = {}) noexcept;
-
-    // Materializes an alternate single-RT color-space variant (UNORM <-> SRGB) reusing
-    // the base overlay's synthesized root signature and the disk/dedup PipelineLibrary.
-    HRESULT MaterializeColorSpaceVariant(
-        ID3D12Device* device,
-        const translated_shader_cache::PackCache& pack,
-        const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& library,
-        const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
-        ID3D12RootSignature* baseRoot,
-        const translated_shader_cache::TranslatedGraphicsPlan& basePlan,
-        DXGI_FORMAT alternateRtvFormat,
-        MaterializedGraphicsPso& outVariant,
-        FatalHrCallback onFatalHr = {}) noexcept;
-
-    // Materializes a general 0..8 RTV + DSV + MSAA target format variant reusing
-    // the base overlay's synthesized root signature and the disk/dedup PipelineLibrary.
-    // Always re-runs integer RT blend sanitization and clamps invalid RTV/DSV/SampleDesc.
-    HRESULT MaterializeTargetVariant(
-        ID3D12Device* device,
-        const translated_shader_cache::PackCache& pack,
-        const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& library,
-        const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
-        ID3D12RootSignature* baseRoot,
-        const translated_shader_cache::TranslatedGraphicsPlan& basePlan,
-        const GraphicsTargetSignature& targetSignature,
-        MaterializedGraphicsPso& outVariant,
-        FatalHrCallback onFatalHr = {}) noexcept;
-
-    // Materializes a GPU RECTLIST variant of a non-mesh graphics PSO by attaching
-    // a clean-room gs_6_0 Geometry Shader synthesized from the VS OSG1 (and
-    // optional PS PSV0 nointerpolation modes), setting CullMode = NONE and
-    // PrimitiveTopologyType = TRIANGLE, and keying the PipelineLibrary entry
-    // with AppendRectListPsoKeySuffix so it never collides with TRIANGLELIST PSOs.
-    // Optional targetSignature overrides RTV/DSV/SampleDesc when non-null.
-    HRESULT MaterializeRectListVariant(
-        ID3D12Device* device,
-        const translated_shader_cache::PackCache& pack,
-        const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& library,
-        const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
-        ID3D12RootSignature* baseRoot,
-        const translated_shader_cache::TranslatedGraphicsPlan& basePlan,
-        const GraphicsTargetSignature* targetSignature,
-        MaterializedGraphicsPso& outVariant,
-        FatalHrCallback onFatalHr = {}) noexcept;
-
-    // Resets the per-frame atomic cold-miss PSO wait budget (call on PresentX).
-    static void ResetFramePsoWaitBudget() noexcept;
-
-    // Start the captured-use history on the same device and compiler used
-    // by normal draws. Stop the feeder before shutting down the compiler.
-    // Pass blobWarmMode=true during startup menu prewarm to validate/populate
-    // .psolib without retaining transient DXIL templates or COM PSOs in RAM.
-    void StartKnownPrewarm(ID3D12Device* device,
-        const translated_shader_cache::PackCache& pack,
-        const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& library,
-        const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler,
-        bool blobWarmMode = false,
-        std::function<void()> onFeederComplete = {}) noexcept;
-    void StopKnownPrewarm() noexcept;
-    void ClearTemplateCache() noexcept;
-    void TrimIdleTemplateCache(uint64_t nowMs, bool force = false) noexcept;
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
 
 } // namespace pc_compat::translated_gfx
