@@ -53,11 +53,18 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
         !ReadPod(p, r, start) || !ReadPod(p, r+8, size) ||
         !ReadPod(p, r+40, layout) || !ReadPod(p, r+48, used) ||
         !ReadPod(p, r+56, ranges) || !ReadPod(p, r+60, out.resources) ||
-        !ReadPod(p, r+76, lds) || lds || !size || size%4 || start < r+84 ||
+        !ReadPod(p, r+76, lds) || (lds && stage!=Stage::Compute) || !size || size%4 || start < r+84 ||
         !ContainsRange(p.size(), start, size) ||
         (ranges && !ContainsRange(p.size(), layout, ranges*20ull)) ||
         (out.resources && !ContainsRange(p.size(), used, out.resources*20ull)))
         return DXGI_ERROR_UNSUPPORTED;
+    if (stage==Stage::Compute) {
+        // FSSM records the requested bytes. COMPUTE_PGM_RSRC2 records the
+        // allocation rounded up to a 512-byte granule. Require agreement.
+        UINT config=0;
+        if (start<r+136 || !ReadPod(p,r+120,config) || lds>32768 ||
+            ((config>>15)&511)!=(lds+511)/512) return DXGI_ERROR_UNSUPPORTED;
+    }
     out.payload = p;
     out.io = p.subspan(r+84, start-r-84);
     out.code = p.subspan(start, size);

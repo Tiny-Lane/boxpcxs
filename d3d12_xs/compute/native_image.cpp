@@ -75,12 +75,30 @@ struct Emitter {
     bool masked = false;
     UINT temp = 0;
     UINT waveSize = 0, threads = 0, snapshots = 0;
+    UINT localWords = 0;
     std::array<UINT,256> snapshot{};
     bool sampled = false;
     std::bitset<32> floatAccess;
     size_t blockStart = 0;
     UINT repeats = 0;
     std::vector<bool> boundaries;
+    // Some loops branch over their update on entry. A runtime back edge
+    // must name that update exactly and close the innermost loop first.
+    struct Loop {
+        size_t updatePc, header;
+        UINT update;
+        std::array<int,108> initial;
+        std::bitset<108> required;
+    };
+    std::vector<Loop> loops;
+    bool runtimeLoop = false, firstActive = false;
+
+    void RequireIdentity(UINT reg, UINT count)
+    {
+        for (auto& loop : loops)
+            for (UINT i=reg;i<reg+count;++i)
+                if (loop.initial[i]==state.s[i]) loop.required.set(i);
+    }
 
     UINT Next()
     {
@@ -121,6 +139,7 @@ struct Emitter {
         for (UINT i=1; i<count; ++i)
             if (state.s[first+i] != state.s[first]+static_cast<int>(i)) return false;
         if (out.views[index].kind != expected) return false;
+        RequireIdentity(first,count);
         accessed.set(index);
         return true;
     }
@@ -139,6 +158,7 @@ struct Emitter {
         if (offset%4) return false;
         if (kind == 2 || kind == 3) {
             if (!fixed || state.s[base]>Table || state.s[base+1]!=Zero || offset%32 || (dst&3)) return false;
+            RequireIdentity(base,2);
             const UINT table=Table-state.s[base], width=1u<<kind;
             const auto it=std::find_if(out.views.begin(),out.views.end(),[&](const auto& v) {
                 return v.table==table && v.ordinal==offset/32;
@@ -366,6 +386,37 @@ struct Emitter {
         return valid;
     }
 
+    bool LocalMemory(UINT op)
+    {
+        const UINT kind=(op>>18)&255;
+        const bool load=kind>=54 && kind<=56;
+        if (!localWords || (!load && (kind<13 || kind>15)) || (op&0x30000)) return false;
+        const auto arg=Next();
+        const UINT addr=arg&255, first=(arg>>8)&255, second=(arg>>16)&255, dst=arg>>24;
+        const bool pair=kind!=13 && kind!=54;
+        if (load ? (first || second || (pair && dst==255)) : (dst || (!pair && second))) return false;
+        // DS_READ2 and DS_WRITE2 encode two independent dword offsets.
+        // The ST64 variants scale each by 64 dwords, not 64 bytes.
+        const UINT scale=(kind==15 || kind==56) ? 256 : 4;
+        const UINT offsets[]{pair ? (op&255)*scale : op&65535, ((op>>8)&255)*scale};
+        const auto base="ldsBase"+to_string(temp++);
+        body+="uint "+base+"="+Read(256+addr,0)+";\n";
+        for (UINT i=0;i<(pair ? 2u : 1u);++i) {
+            const UINT off=offsets[i];
+            if (off%4 || off>=localWords*4) return false;
+            const auto ok="("+base+"&3u)==0&&"+base+"<"+Bits(localWords*4-off);
+            const auto at="lds[("+base+"+"+Bits(off)+")>>2]";
+            if (load) {
+                // Capture the complete address before a destination clobbers it.
+                Put(dst+i,"("+ok+")?"+at+":0u");
+            } else {
+                body+="if("+std::string(masked ? "active&&" : "")+ok+") "+at+"="+
+                      Read(256+(i ? second : first),0)+";\n";
+            }
+        }
+        return valid;
+    }
+
     bool Image(UINT op)
     {
         const UINT arg = Next(), data = (arg>>8)&255, addr = arg&255, base = ((arg>>16)&31)*4;
@@ -517,8 +568,19 @@ struct Emitter {
         if (kind==0x182) {
             // An unmasked guest wave64 can span two host waves. Host
             // WaveReadLaneFirst would select guest lane 32 for the second half.
-            if (a<256 || dst>=106 || neg || absMask || clamp || scale || masked) return false;
-            const auto word=state.uniform[a-256] ? first : Lanes(a-256)+"[0]";
+            if (a<256 || dst>=106 || neg || absMask || clamp || scale) return false;
+            std::string word=first;
+            if (!state.uniform[a-256]) {
+                if (!masked && !guarded && threads==waveSize) word=Lanes(a-256)+"[0]";
+                else {
+                    EndBlock();
+                    firstActive=true;
+                    word="broadcast"+to_string(temp++);
+                    body+="uint "+word+"=firstActiveWord("+first+",active&&jump<="+
+                          to_string(pc-1)+"u,lane);\n";
+                    BeginBlock(pc-1);
+                }
+            }
             state.s[dst]=Data;
             body += S(dst)+"="+word+";\n";
             return valid;
@@ -554,13 +616,14 @@ struct Emitter {
             }
             return valid;
         }
-        if (kind==0x346 || kind==0x347 || kind==0x36d || kind==0x36f ||
+        if (kind==0x344 || kind==0x346 || kind==0x347 || kind==0x36d || kind==0x36f ||
             kind==0x371 || kind==0x372 || kind==0x148 || kind==0x153) {
             if (clamp || absMask || neg || scale) return false;
             const auto third=Read(c,literal);
             switch (kind) {
             case 0x148: expr="("+first+">>("+second+"&31u))&((1u<<("+third+"&31u))-1u)"; break;
             case 0x153: expr="min(min("+first+","+second+"),"+third+")"; break;
+            case 0x344: expr="permute("+first+","+second+","+third+")"; break;
             case 0x346: expr="("+first+"<<("+second+"&31u))+"+third; break;
             case 0x347: expr="("+first+"+"+second+")<<("+third+"&31u)"; break;
             case 0x36d: expr=first+"+"+second+"+"+third; break;
@@ -589,6 +652,13 @@ struct Emitter {
         case 0x108: expr=x+"*"+y; break;
         case 0x10f: expr="min("+x+","+y+")"; break;
         case 0x110: expr="max("+x+","+y+")"; break;
+        case 0x111: case 0x112: case 0x16a:
+            if (absMask || neg || clamp || scale || (extended && c)) return false;
+            if (kind==0x16a) expr="highProduct("+first+","+second+")";
+            else expr="asuint("+std::string(kind==0x111 ? "min" : "max")+
+                      "(asint("+first+"),asint("+second+")))";
+            Put(dst,expr,true);
+            return valid;
         case 0x113: case 0x114: case 0x116: case 0x11a: case 0x11b: case 0x11c:
         case 0x11d: case 0x125: case 0x126: case 0x127: case 0x169:
             if (absMask || neg || clamp || scale || (extended && c)) return false;
@@ -635,7 +705,7 @@ struct Emitter {
         case 0x1a3: expr="round("+x+")"; break;
         case 0x1a5: expr="exp2("+x+")"; break;
         case 0x1a7: expr="log2("+x+")"; break;
-        case 0x1aa: expr="rcp("+x+")"; break;
+        case 0x1aa: case 0x1ab: expr="rcp("+x+")"; break;
         case 0x1ae: expr="rsqrt("+x+")"; break;
         case 0x1b3: expr="sqrt("+x+")"; break;
         case 0x1b6: expr="cos(6.283185307179586f*"+x+")"; break;
@@ -654,6 +724,97 @@ struct Emitter {
         guarded = false;
     }
 
+    void BeginBlock(size_t start)
+    {
+        if (guarded || (targets.empty() && loops.empty())) return;
+        body+="if(jump<="+to_string(start)+"u){\n";
+        guarded=true;
+    }
+
+    bool CloseLoop(size_t target, UINT kind)
+    {
+        if (loops.empty() || target!=loops.back().updatePc || !state.scc) return false;
+        const Loop edge=loops.back();
+        const bool predicate=(edge.update>>16)==0x87fe;
+        // The loop either removes completed lanes from a saved EXEC or
+        // compares a scalar countdown with zero. Reject other back edges.
+        UINT prev=0, prior=0;
+        if (pc<3 || !ReadPod(program.code,(pc-2)*4,prev) ||
+            !ReadPod(program.code,(pc-3)*4,prior)) return false;
+        if (predicate) {
+            const UINT mask=(edge.update>>8)&255;
+            if (kind!=5 || prev!=(0x8a807e00u|(mask<<16)|mask)) return false;
+        } else {
+            const UINT counter=prev&255;
+            if (kind!=4 || (prev>>8)!=0xbf0680 || counter>=106 ||
+                prior!=(0x8100c100u|(counter<<16)|counter)) return false;
+        }
+        EndBlock();
+        // Every host wave participates in the vote. A finished guest wave
+        // parks at the exit PC while its peers continue their own work.
+        const auto id=to_string(edge.header);
+        body+="bool take"+id+"=anyLane(scc,lane);\n";
+        body+="repeat"+id+"=jump<="+to_string(pc-1)+"u&&"+(kind==4 ? "!" : "")+"take"+id+";\n";
+        body+="if(repeat"+id+"){\n";
+        State exit=state;
+        if (!ScalarBinary(edge.update)) return false;
+        for (UINT i=0;i<106;++i) if (edge.required[i] && state.s[i]!=edge.initial[i]) return false;
+        state=exit;
+        state.knownScc=-1;
+        body+="jump="+id+"u;}else{jump=max(jump,"+to_string(pc)+"u);}\n";
+        body+="}while(groupAny(repeat"+id+",lane));\n";
+        loops.pop_back();
+        blockStart=pc;
+        return true;
+    }
+
+    bool Preheader(size_t target)
+    {
+        const size_t start=pc;
+        size_t update=0;
+        UINT instruction=0;
+        while (pc<target) {
+            boundaries[pc]=true;
+            const UINT word=Next();
+            if ((word>>16)==0xbf80) continue;
+            if (instruction) return false;
+            update=pc-1;
+            instruction=word;
+        }
+        if (!instruction) return true;
+        const UINT reg=instruction&255;
+        const UINT step=(instruction>>8)&255;
+        const bool add=(instruction>>23)==0x102 && reg<106 && ((instruction>>16)&127)==reg;
+        // Constant updates such as -4 select a different group of VGPRs
+        // through M0 on each pass. Keep the proven unroll path for them.
+        UINT value=0;
+        if (add && step!=129 && state.Constant(reg,0,value) && state.Constant(step,0,value) && step!=255) {
+            blockStart=start;
+            return true;
+        }
+        const bool induction=add && step==129;
+        const bool predicate=(instruction>>16)==0x87fe;
+        if (!predicate && !induction) return false;
+        if (induction && state.s[reg]!=Data && state.s[reg]!=Immediate && state.s[reg]!=Zero)
+            return false;
+        if (loops.size()>=8 || waveSize!=64) return false;
+        EndBlock();
+        // The update is physically before the header but runs only on
+        // subsequent visits. Guard effects even if the first visit is full.
+        if (predicate) masked=true;
+        runtimeLoop=reduces=true;
+        loops.push_back({update,target,instruction,state.s,{}});
+        body+="bool repeat"+to_string(target)+";[loop] do{\n";
+        // A register carried around the loop can change after its first
+        // iteration. Refrain from folding its initial numeric value.
+        for (auto& type:state.s) if (type==Immediate) type=Data;
+        if (induction) state.s[reg]=Data;
+        state.knownScc=-1;
+        state.m0.reset();
+        blockStart=target;
+        return valid;
+    }
+
     bool Branch(UINT op)
     {
         const UINT kind = (op>>16)&127;
@@ -662,6 +823,8 @@ struct Emitter {
             // pass re-evaluates the induction SGPR and any M0-relative reads.
             // Never emit a runtime back-edge or jump into a literal word.
             const size_t delta=65536-(op&65535);
+            if (delta<=pc && !loops.empty() && pc-delta==loops.back().updatePc)
+                return CloseLoop(pc-delta,kind);
             if ((kind!=4 && kind!=5) || state.knownScc<0 ||
                 delta>pc || pc-delta<blockStart || !boundaries[pc-delta]) return false;
             if (state.knownScc==int(kind&1)) {
@@ -673,16 +836,7 @@ struct Emitter {
         const size_t target = pc+(op&65535);
         if (target>=program.code.size()/4) return false;
         if (kind==2 && (targets.empty() || targets.begin()->first>target)) {
-            // A loop preheader can skip the induction update on entry.
-            // Decode the skipped one-word instructions for later back-edges.
-            blockStart=pc;
-            while (pc<target) {
-                boundaries[pc]=true;
-                const UINT skip=Next();
-                if ((skip>>16)!=0xbf80 &&
-                    ((skip>>23)!=0x102 || (skip&255)==255 || ((skip>>8)&255)==255)) return false;
-            }
-            return valid;
+            return Preheader(target);
         }
         std::string test;
         if (kind>=4 && kind<=9) {
@@ -696,7 +850,7 @@ struct Emitter {
             const auto vote = "vote"+to_string(temp++);
             const auto predicate = kind<6 ? "scc" : kind<8 ? "mask[106]" : "active";
             body += "bool "+vote+"=anyLane("+predicate+",lane);\n";
-            if (!targets.empty()) body += "if(jump<="+to_string(pc-1)+"u) ";
+            if (!targets.empty() || !loops.empty()) body += "if(jump<="+to_string(pc-1)+"u) ";
             test = kind&1 ? vote : "!"+vote;
         } else if (kind!=2) return false;
         blockStart=pc;
@@ -745,9 +899,17 @@ struct Emitter {
             }
             return valid;
         }
-        if ((dst>=106 && dst!=124) || (kind!=2 && kind!=14 && kind!=30)) return false;
+        if (dst>=106 && dst!=124) return false;
         const UINT literal = a==255 || b==255 ? Next() : 0;
         const auto left=Read(a,literal), right=Read(b,literal);
+        if (kind==38 || kind==53) {
+            if (dst==124) return false;
+            // S_MUL_I32 and S_MUL_HI_U32 leave SCC unchanged.
+            body+=S(dst)+"="+(kind==38 ? left+"*"+right : "highProduct("+left+","+right+")")+";\n";
+            state.s[dst]=Data;
+            return valid;
+        }
+        if (kind!=2 && kind!=3 && kind!=14 && kind!=16 && kind!=30 && kind!=32) return false;
         state.knownScc=-1;
         UINT x=0,y=0;
         if (kind==2 && state.Constant(a,literal,x) && state.Constant(b,literal,y)) {
@@ -763,13 +925,14 @@ struct Emitter {
             return valid;
         }
         if (dst==124) return false;
-        if (kind==2) {
+        if (kind==2 || kind==3) {
             // Overflow is evaluated before an aliased input is overwritten.
             const std::string sum="sum"+to_string(temp++);
-            body += "uint "+sum+"="+left+"+"+right+";scc=((("+left+"^"+sum+")&("+
-                    right+"^"+sum+"))>>31)!=0;"+S(dst)+"="+sum+";\n";
+            body += "uint "+sum+"="+left+(kind==2 ? "+" : "-")+right+";scc=((("+left+"^"+sum+")&("+
+                    right+"^"+(kind==2 ? sum : left)+"))>>31)!=0;"+S(dst)+"="+sum+";\n";
         } else {
-            body += S(dst)+"="+left+(kind==14 ? "&"+right : "<<("+right+"&31u)")+";";
+            body += S(dst)+"="+left+(kind==14 ? "&"+right : kind==16 ? "|"+right :
+                    (kind==30 ? "<<(" : ">>(")+right+"&31u)")+";";
             body += "scc="+S(dst)+"!=0;\n";
         }
         state.s[dst]=Data;
@@ -788,6 +951,20 @@ struct Emitter {
         if ((op>>16)==0xbf8c) {
             if (!(op&0x3f00)) state.pendingScalar=false;
             if (!(op&0xc00f)) state.pendingBuffer.reset();
+            return true;
+        }
+        if (op==0xbf8a0000) {
+            // A shader barrier belongs to the entire group, even after
+            // a guest wave has taken an EXEC-zero edge around its work.
+            // A skipped body has no memory operations. It must still
+            // rendezvous here, just like a wave parked at a loop exit.
+            if (!localWords) return false;
+            EndBlock();
+            body+="AllMemoryBarrierWithGroupSync();\n";
+            return true;
+        }
+        if (op==0xbbfd0000) {
+            body+="DeviceMemoryBarrier();\n";
             return true;
         }
         if ((op>>16)==0xbf80 || (op>>16)==0xbfa0) return true;
@@ -825,6 +1002,13 @@ struct Emitter {
             body += S(dst)+"="+Bits(bits)+";\n";
             return true;
         }
+        if ((op&0xff80ff00)==0xbe801300) {
+            const UINT dst=(op>>16)&127, src=op&255;
+            if (dst>=106) return false;
+            body+=S(dst)+"=asuint(firstbitlow("+Read(src,src==255 ? Next() : 0)+"));\n";
+            state.s[dst]=Data;
+            return valid;
+        }
         if ((op&0xff80ff00)==0xbe800b00) {
             const UINT dst=(op>>16)&127, src=op&255;
             UINT word=0, reversed=0;
@@ -859,20 +1043,21 @@ struct Emitter {
             }
             return valid;
         }
-        if ((op>>16)==0xbf06 || (op>>16)==0xbf0a) {
+        if ((op>>16)==0xbf06 || (op>>16)==0xbf07 || (op>>16)==0xbf0a) {
             const auto left = Read(op&255,0), right = Read((op>>8)&255,0);
             if ((op&255)==255 || ((op>>8)&255)==255) return false;
-            body += "scc="+left+((op>>16)==0xbf06 ? "==" : "<")+right+";\n";
+            body += "scc="+left+((op>>16)==0xbf06 ? "==" : (op>>16)==0xbf07 ? "!=" : "<")+right+";\n";
             state.scc=state.uniformScc=true;
             UINT x=0,y=0;
             state.knownScc=state.Constant(op&255,0,x) && state.Constant((op>>8)&255,0,y) ?
-                           int((op>>16)==0xbf06 ? x==y : x<y) : -1;
+                           int((op>>16)==0xbf06 ? x==y : (op>>16)==0xbf07 ? x!=y : x<y) : -1;
             return valid;
         }
         if (op>>30==2 && op>>28!=11) return ScalarBinary(op);
         if (op>>26==0x3d) return ScalarLoad(op);
         if (op>>26==0x38) return Buffer(op);
         if (op>>16==0xd8d4) return Swizzle(op);
+        if (op>>26==0x36) return LocalMemory(op);
         if (op>>26==0x3c) return Image(op);
         if (op>>26==0x35 || !(op>>31)) return Vector(op);
         return false;
@@ -884,7 +1069,8 @@ struct Emitter {
         waveSize=wave;
         threads=x*y*z;
         UINT sys = (config>>1)&31;
-        if (((config>>11)&3)==3 || (config&0xff8001)) return false;
+        localWords=((config>>15)&511)*128;
+        if (((config>>11)&3)==3 || (config&1) || localWords>8192) return false;
         for (UINT i=0;i<out.heapRegisters.size();++i) {
             const UINT reg=out.heapRegisters[i];
             if (reg==UINT_MAX) continue;
@@ -931,16 +1117,13 @@ struct Emitter {
             if (!reachable) return false;
             if (op==0xbf810000) {
                 EndBlock();
-                if (!targets.empty()) return false;
+                if (!targets.empty() || !loops.empty()) return false;
                 ended=true;
                 continue;
             }
             // Forward jumps skip complete basic blocks. The branch condition
             // is uniform across a wave, including VCCZ and VCCNZ.
-            if (!guarded && !targets.empty()) {
-                body += "if (jump<="+to_string(start)+"u) {\n";
-                guarded=true;
-            }
+            BeginBlock(start);
             if (!Instruction(op) || !valid || body.size()>440000) return false;
         }
         if (!ended || (program.resources && !hasStore) || accessed.count()!=out.views.size() ||
@@ -948,6 +1131,9 @@ struct Emitter {
         // Each group-index range of 64 lanes has a separate vote. The
         // third barrier protects readers from resets by the next vote.
         const bool groupVote = reduces && wave==64 && x*y*z>32;
+        const UINT waves=(threads+wave-1)/wave;
+        if (localWords+snapshots*threads+(groupVote ? waves : 0)+
+            (firstActive ? waves+threads : 0)+UINT(runtimeLoop)>8192) return false;
         if (groupVote) {
             out.source =
                 "groupshared uint votes["+to_string((x*y*z+63)/64)+"];\n"
@@ -958,6 +1144,17 @@ struct Emitter {
         } else if (reduces) {
             out.source = "bool anyLane(bool p,uint i){return WaveActiveAnyTrue(p);}\n";
         }
+        if (runtimeLoop) out.source+=
+            "groupshared uint running;bool groupAny(bool a,uint i){if(i==0)running=0;"
+            "GroupMemoryBarrierWithGroupSync();if(a)InterlockedOr(running,1u);"
+            "GroupMemoryBarrierWithGroupSync();bool b=running!=0;GroupMemoryBarrierWithGroupSync();return b;}\n";
+        if (firstActive) out.source+="groupshared uint firstIndex["+to_string(waves)+"],"
+            "firstWords["+to_string(threads)+"];uint firstActiveWord(uint v,bool a,uint i){"
+            "uint w=i/"+Bits(wave)+";if(i%"+Bits(wave)+"==0)firstIndex[w]=0xffffffffu;"
+            "firstWords[i]=v;GroupMemoryBarrierWithGroupSync();if(a)InterlockedMin(firstIndex[w],i);"
+            "GroupMemoryBarrierWithGroupSync();uint k=firstIndex[w];uint x=0;if(k<"+Bits(threads)+")"
+            "x=firstWords[k];GroupMemoryBarrierWithGroupSync();return x;}\n";
+        if (localWords) out.source+="groupshared uint lds["+to_string(localWords)+"];\n";
         if (sampled) out.source += "SamplerState samp:register(s0);\n";
         if (snapshots) out.source += "groupshared uint lanes["+to_string(snapshots)+"]["+
                                      to_string(threads)+"];\n";
@@ -970,6 +1167,13 @@ struct Emitter {
             out.source+="};\n";
         }
         out.source +=
+            // Four 16-bit partial products avoid a shaderInt64 requirement.
+            "uint highProduct(uint a,uint b){uint al=a&65535u,ah=a>>16,bl=b&65535u,bh=b>>16;"
+            "uint m=ah*bl+((al*bl)>>16);return ah*bh+(m>>16)+(((m&65535u)+al*bh)>>16);}\n"
+            "uint permute(uint a,uint b,uint s){uint r=0;[unroll]for(uint i=0;i<32;i+=8){"
+            "uint k=(s>>i)&255u;uint p=k<8?((k<4?b:a)>>((k&3)*8)):"
+            "k<12?(0u-(((k<10?b:a)>>(15+16*(k&1)))&1u)):k==12?0u:255u;"
+            "r|=(p&255u)<<i;}return r;}\n"
             "float legacyMul(float a,float b){return a==0||b==0?0.0:a*b;}\n"
             "float median3(float a,float b,float c){return max(min(a,b),min(max(a,b),c));}\n"
             "struct Constants{uint4 words[4096];};\n";

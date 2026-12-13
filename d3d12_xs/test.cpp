@@ -6055,8 +6055,11 @@ bool RunWideTableGpuReadback(TestRunState& s)
                createStore(IndexedBufferShader(0xbf8c3f70,12))==DXGI_ERROR_UNSUPPORTED && !pso,
                "reject pending VMEM data and cross-element vector loads")) return false;
     const auto checkPair=[&](std::vector<uint8_t> shader, UINT fenceValue, UINT first, UINT second) {
-        if (!check(SUCCEEDED(createStore(std::move(shader))) && pso &&
-                   SUCCEEDED(recordMulti(20,false)) && submitAndWait(fenceValue) &&
+        const auto create=createStore(std::move(shader));
+        const auto close=SUCCEEDED(create) && pso ? recordMulti(20,false) : E_ABORT;
+        if (FAILED(create) || FAILED(close))
+            std::fprintf(stderr,"buffer pair fence=%u create=0x%08lx close=0x%08lx\n",fenceValue,create,close);
+        if (!check(SUCCEEDED(close) && submitAndWait(fenceValue) &&
                    SUCCEEDED(readback->Map(0,nullptr,&mapped)), "submit indexed buffer operations")) return false;
         const auto* observed=static_cast<const UINT*>(mapped);
         const bool ok=observed[0]==first && observed[1]==second;
@@ -6075,6 +6078,20 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(AtomicBufferShader(false),26,added+64u*canaries[1],sum),
                "indexed loads, stores, signed scalar offset, atomic add and wave64 broadcast")) return false;
     std::puts("PASS: native indexed buffers, overflowing index, atomic return and 64-lane accumulation");
+    if (!check(createStore(LocalPairShader(23))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(LocalPairShader(24,0xd8e22000))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(LocalPairShader(24,0xd8e03000))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(LocalPairShader(),27,1023,canaries[1]+1023),
+               "LDS allocation, GDS rejection, paired offsets and group barrier")) return false;
+    std::puts("PASS: native 12 KiB LDS, paired ST64 operations and 1024-thread exchange");
+    const UINT high=static_cast<UINT>((UINT64{canaries[0]}*canaries[0])>>32);
+    const UINT permuted=(high&0xff000000u)|(canaries[0]&0x00ffffffu);
+    constexpr UINT waveStarts=2u*64u*64u*(15u*16u/2u);
+    if (!check(createStore(WaveLoopShader(13))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(ScalarLoopShader(),28,2,permuted) &&
+               checkPair(WaveLoopShader(),29,2+2050,permuted+waveStarts),
+               "scalar countdown, wave exits, first active lanes and accumulation")) return false;
+    std::puts("PASS: native scalar and wave loops, 2050 visits across 16 guest waves");
     rootDesc.Desc_1_0={1,rootParams.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
     const UINT typedValue=0x81234abcu;
     const auto typed=WithComputeReflection(
@@ -6089,7 +6106,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     uav.Buffer.StructureByteStride=0;
     uav.Buffer.NumElements=storeBufferBytes/4;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
-    if (!runDispatch(kRewriteSlot,typedValue,27,false)) return false;
+    if (!runDispatch(kRewriteSlot,typedValue,30,false)) return false;
     std::puts("PASS: typed R32_UINT store and raw view rejection");
     return true;
 }

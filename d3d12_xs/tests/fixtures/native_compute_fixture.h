@@ -269,7 +269,9 @@ inline std::vector<uint8_t> GatherShader(uint32_t step=193, uint32_t back=7,
         0x7e040d00,0x7e060d01,0x060404f2,0x060606f2,
         0x0e0404ff,0x3e800000,0x0e0606ff,0x3e800000,0x7e1002ff,0x13f,
         0xbf8cc07f,0xf15c020a,0x00020408,0x302,0xbf8c3f70,
-        0xbe800384,0x7e120280,0x7e140280,
+        // Skip the first decrement. Subsequent iterations must still
+        // fold the updated SGPR for the relative VGPR read through M0.
+        0xbe800383,0x7e120280,0x7e140280,0xbf820001,
         0x81000000u|(step<<8),0x817c8000,0x7e108704,0xd76f0009,0x04210309,
         0xbf068000,0xbf840000u|(65536-back),
         0x7d840080,0x501614c1,0xd548000a,0x02210506,0x02181280,
@@ -281,7 +283,8 @@ inline std::vector<uint8_t> GatherShader(uint32_t step=193, uint32_t back=7,
 // Each table uses its own physical ordinal zero. The third root argument
 // is a single DWORD, reflected as a CBV. All address modes share this ABI.
 inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> instructions,
-                                            uint32_t reg=9, uint32_t threads=1)
+                                            uint32_t reg=9, uint32_t threads=1,
+                                            uint32_t localBytes=0, uint32_t granules=0)
 {
     std::vector<uint32_t> words{
         0xbe880305,0xbe890380,0xbe850380,
@@ -305,8 +308,9 @@ inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> inst
     r[10]=256;
     r[12]=316;
     r[14]=r[15]=3;
+    r[19]=localBytes;
     r[20]=7;
-    r[30]=14;
+    r[30]=14|(granules<<15);
     r[31]=threads;
     r[32]=r[33]=1;
     const uint32_t layout[]{
@@ -357,6 +361,45 @@ inline std::vector<uint8_t> AtomicBufferShader(bool returned)
         0x7e0e0500,0xf4200506,0xfa000004,0xbf8cc07f,
         0x7e000207,0x7e020214,0xe0c82000,0x80040100
     },9,64);
+}
+
+// Each thread stores two words separated by 8 KiB. After a full group
+// barrier lane zero reads the last thread's pair into its address VGPR.
+inline std::vector<uint8_t> LocalPairShader(UINT granules=24, UINT operation=0xd8e02000)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000004,0xbf8cc07f,
+        0x34020082,0x4a060014,0xd83c2000,0x00030001,
+        0xbf8cc07f,0xbf8a0000,0x3a0202ff,4092,
+        operation,0x01000001,0xbf8cc07f,0x7da40080,
+        0xe0740000,0x80040100
+    },9,1024,12288,granules);
+}
+
+// After two complete iterations only lanes 0 and 1 of the first guest
+// wave survive. Count visits and accumulate the first lane of each wave.
+inline std::vector<uint8_t> WaveLoopShader(UINT distance=14)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0x7e020281,0x7e040300,
+        0xbe88047e,0xbf820001,
+        0x87fe080a,0xbe8a047e,0x7e2c0500,0x7e060216,
+        0xe0c80000,0x80040100,0xe0c80004,0x80040300,
+        0x4a0404ff,1024,0x7da604ff,2050,0x8a887e08,0xbf850000u|(65536-distance)
+    },9,1024);
+}
+
+// Count down from firstbitlow(b9), increasing a scalar on each back edge.
+// Exercise the high-product and byte selection using the same canary.
+inline std::vector<uint8_t> ScalarLoopShader()
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,
+        0xbe881306,0xbe9a0381,0xbf820001,
+        0x811a811a,0x8108c108,0xbf068008,0xbf84fffc,
+        0x9a801414,0x7e00021a,0xd7440001,0x03fc2800,0x07020100,
+        0xe0740000,0x80040000
+    });
 }
 
 } // namespace pc_compat::test_fixtures
