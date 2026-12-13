@@ -4,6 +4,7 @@
 #include <array>
 #include <bitset>
 #include <map>
+#include <optional>
 
 namespace pc_compat::compute_detail {
 namespace {
@@ -12,121 +13,31 @@ using native_shader::Bytes;
 using std::to_string;
 using View = translated_shader_cache::NativeImageView;
 using Kind = View::Kind;
-using Words = std::array<UINT, 5>;
-
-// The shader's user SGPR can move before s_load. Cross-check the physical
-// address, declaration and reflection independently of the registered root.
-bool ReadBindings(const native_shader::Program& program, Bytes psv, Bytes root,
-                  ImageProgram& out, UINT& user)
-{
-    const auto p = program.payload;
-    const auto r = program.record;
-    UINT size = 0, count = 0, stride = 0, ranges = 0;
-    uint64_t layout = 0, used = 0;
-    if (!program.resources || program.resources > 32 ||
-        !ReadPod(p, r+40, layout) || !ReadPod(p, r+48, used) || !ReadPod(p, r+56, ranges) ||
-        !ReadPod(psv, 0, size) || size < 48 || size > psv.size()-4 || psv[28] != 5 ||
-        !ReadPod(psv, 4ull+size, count) || count != program.resources ||
-        !ReadPod(psv, 8ull+size, stride) || stride != 24 ||
-        !ContainsRange(psv.size(), 12ull+size, count*24ull) ||
-        ParseGuestComputePsv0ThreadGroupDimensions(psv) != out.group) return false;
-
-    const size_t start = program.code.data() - p.data();
-    const auto overlaps = [&](uint64_t off, uint64_t len) {
-        return off < r+136 || (off < start+program.code.size() && off+len > start);
-    };
-    if (overlaps(layout, ranges*20ull) || overlaps(used, count*20ull) ||
-        (layout < used+count*20ull && used < layout+ranges*20ull)) return false;
-    out.views.resize(count);
-    std::array<NativeTableRange,32> required{};
-    NativeStaticSampler binding{};
-    bool hasSampler = false;
-    UINT viewCount = 0;
-    std::bitset<32> matched;
-    out.flags = kShaderTableAccessClassified;
-    for (UINT i=0; i<count; ++i) {
-        Words b{};
-        if (!ReadPod(p, used+i*20ull, b) || b[1]%8 || b[1]/8 >= count || b[4]>>24) return false;
-        const bool sampler = b[0]==0x401;
-        if (!sampler && !viewCount) {
-            user = (b[4]>>8)&255;
-            out.table = b[4]>>16;
-        }
-        if (sampler) {
-            if (hasSampler || b[1] || b[3] || (b[4]&65535)!=4) return false;
-        } else if ((b[4]>>8) != user + (out.table<<8)) return false;
-        const Words expected = sampler ? Words{4,0,0,b[2],b[4]>>8} :
-                                         Words{3,b[1],1,b[2],b[4]>>8};
-        bool found = false;
-        for (UINT j=0; j<ranges; ++j) {
-            Words range{};
-            if (!ReadPod(p, layout+j*20ull, range)) return false;
-            if (range != expected) continue;
-            if (found) return false;
-            found = true;
-        }
-        auto& view = out.views[b[1]/8];
-        if (!found || (!sampler && view.kind != Kind::None)) return false;
-        for (UINT j=0; j<count; ++j) {
-            std::array<UINT,6> reflection{};
-            if (!ReadPod(psv, 12ull+size+j*24ull, reflection)) return false;
-            const auto [type, space, lo, hi, shape, flags] = reflection;
-            if (lo != b[2] || hi != lo || flags || matched.test(j)) continue;
-            if (sampler) {
-                if (type!=1 || shape!=14) continue;
-                binding = {lo,space};
-                hasSampler = true;
-                matched.set(j);
-                break;
-            }
-            D3D12_DESCRIPTOR_RANGE_TYPE rangeType;
-            if (b[0] == 0x302 && !b[3] && (b[4]&255)==4 && type==2 && shape==13) {
-                view.kind = Kind::Constants;
-                rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-                out.flags |= kShaderTableAccessCbv;
-            } else if (b[0]==0x300 && b[3] && b[3]%4==0 &&
-                       b[3]<=D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES &&
-                       (b[4]&255)==4 && type==5 && shape==12) {
-                view.kind = Kind::Structured;
-                view.stride = b[3];
-                rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-                out.flags |= kShaderTableAccessBufferSrv;
-            } else if (b[0]==0x300 && b[3]==4 && (b[4]&255)==8 && type==3 && shape==2) {
-                view.kind = Kind::Texture2D;
-                rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-                out.flags |= kShaderTableAccessTextureSrv;
-            } else if (b[0]==0x303 && b[3]==4 && (b[4]&255)==8 && type==6 &&
-                       (shape==1 || shape==2 || shape==4)) {
-                view.kind = shape==1 ? Kind::Line : shape==2 ? Kind::Surface : Kind::Volume;
-                rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-                out.flags |= kShaderTableAccessTextureUav;
-            } else continue;
-            required[viewCount++] = {rangeType, space};
-            matched.set(j);
-            break;
-        }
-        if (sampler ? !hasSampler : view.kind==Kind::None) return false;
-    }
-    // A static sampler has no physical slot in the CBV/SRV/UAV heap.
-    out.views.resize(viewCount);
-    for (const auto& view : out.views) if (view.kind==Kind::None) return false;
-    if (!(out.flags & kShaderTableAccessTextureUav) ||
-        !HasComputeTableRanges(root, out.table, {required.data(),viewCount},
-                               hasSampler ? &binding : nullptr)) return false;
-    if (hasSampler) out.samplers.push_back(binding.spec);
-    return true;
-}
-
-// Only forward control flow is admitted. SGPRs
-// can hold a scalar word, a lane predicate, or part of a descriptor. Keep
+// SGPRs can hold a scalar word, a lane predicate, or part of a descriptor. Keep
 // these distinct and intersect definite assignments at each join.
 enum Value : int { Unknown = -1, Data = -2, Table = -3, Zero = -4, Predicate = -5, Immediate = -6 };
 struct State {
     std::array<int, 108> s;
     std::array<UINT,108> literals{};
-    std::bitset<256> v, uniform;
+    std::bitset<256> v, uniform, packed, zero;
     bool scc = false, uniformScc = false;
+    int knownScc = -1;
+    std::optional<UINT> m0;
     State() { s.fill(Unknown); }
+
+    bool Constant(UINT src, UINT literal, UINT& value) const
+    {
+        if (src<106 && (s[src]==Zero || s[src]==Immediate)) value=literals[src];
+        else if (src==255) value=literal;
+        else return native_shader::InlineBits(src,value);
+        return true;
+    }
+
+    void SetConstant(UINT dst, UINT bits)
+    {
+        s[dst]=bits ? Immediate : Zero;
+        literals[dst]=bits;
+    }
 
     void Merge(const State& other)
     {
@@ -137,6 +48,10 @@ struct State {
         }
         v &= other.v;
         uniform &= other.uniform;
+        packed &= other.packed;
+        zero &= other.zero;
+        if (knownScc!=other.knownScc) knownScc=-1;
+        if (m0!=other.m0) m0.reset();
         scc &= other.scc;
         uniformScc &= other.uniformScc;
     }
@@ -156,6 +71,10 @@ struct Emitter {
     UINT waveSize = 0, threads = 0, snapshots = 0;
     std::array<UINT,256> snapshot{};
     bool sampled = false;
+    std::bitset<32> floatAccess;
+    size_t blockStart = 0;
+    UINT repeats = 0;
+    std::vector<bool> boundaries;
 
     UINT Next()
     {
@@ -178,9 +97,11 @@ struct Emitter {
         valid = false;
         return {};
     }
-    void Put(UINT dst, std::string rhs)
+    void Put(UINT dst, std::string rhs, bool packed=false)
     {
         state.v.set(dst);
+        state.packed.set(dst,packed);
+        state.zero.reset(dst);
         snapshot[dst]=0;
         state.uniform.reset(dst);
         if (masked) body += "if(active) ";
@@ -208,6 +129,7 @@ struct Emitter {
             const UINT index = offset/32, width = 1u<<kind;
             if (index>=out.views.size() || dst+width>106) return false;
             const auto type = out.views[index].kind;
+            if (type==Kind::None) return false;
             if (width != (type==Kind::Constants || type==Kind::Structured ? 4u : 8u)) return false;
             for (UINT i=0; i<width; ++i) state.s[dst+i] = static_cast<int>(8*index+i);
             return true;
@@ -231,11 +153,11 @@ struct Emitter {
         return true;
     }
 
-    bool Sample2D(UINT arg)
+    bool Sample2D(UINT op, UINT arg)
     {
         const UINT coord=arg&255, dst=(arg>>8)&255, base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
         UINT index = 0;
-        if ((arg>>26) || coord>253 || dst>252 || ss>102 || out.samplers.size()!=1 ||
+        if ((arg>>26) || dst>252 || ss>102 || out.samplers.size()!=1 ||
             !Descriptor(base,8,Kind::Texture2D,index)) return false;
         // The inline SQ_IMG_SAMP words and the registered root sampler
         // must describe the same ordinary, non-comparison filter.
@@ -253,8 +175,32 @@ struct Emitter {
         constexpr UINT address[]{1,2,3,5,0,0,4,0};
         for (UINT i=0;i<3;++i) if (address[(a>>(3*i))&7]!=spec.address[i]) return false;
         const auto name="sampled"+to_string(temp++);
-        body += "uint4 "+name+"=asuint(r"+to_string(index)+".SampleLevel(samp,asfloat(uint2("+
-                Read(256+coord,0)+","+Read(257+coord,0)+")),asfloat("+Read(258+coord,0)+")));\n";
+        const auto texture="r"+to_string(index);
+        std::string sample;
+        if (op==0xf0900f08) {
+            if (coord>253) return false;
+            sample=texture+".SampleLevel(samp,asfloat(uint2("+Read(256+coord,0)+","+
+                   Read(257+coord,0)+")),asfloat("+Read(258+coord,0)+"))";
+        } else {
+            const UINT channel=(op>>8)&15;
+            const bool offset=(op&0x400000)!=0, separate=(op&2)!=0;
+            if (!std::has_single_bit(channel) || spec.minLod!=0) return false;
+            const UINT nsa=separate ? Next() : 0;
+            if (nsa>>(offset ? 16 : 8)) return false;
+            const UINT x=offset ? (separate ? nsa&255 : coord+1) : coord;
+            const UINT y=separate ? nsa>>(offset ? 8 : 0) : x+1;
+            // GFX10 encodes signed six-bit offsets in the low bits of two
+            // bytes. Gather returns (lo,hi), (hi,hi), (hi,lo), (lo,lo).
+            constexpr const char* channels[]{"Red","Green","Blue","Alpha"};
+            sample=texture+".Gather"+channels[std::countr_zero(channel)]+"(samp,asfloat(uint2("+
+                   Read(256+x,0)+","+Read(256+y,0)+"))";
+            if (offset) {
+                const auto word=Read(256+coord,0);
+                sample+=",int2(asint("+word+"<<26)>>26,asint("+word+"<<18)>>26)";
+            }
+            sample+=")";
+        }
+        body += "uint4 "+name+"=asuint("+sample+");\n";
         for (UINT i=0;i<4;++i) Put(dst+i,name+"["+to_string(i)+"]");
         sampled=true;
         return valid;
@@ -297,7 +243,7 @@ struct Emitter {
     bool Image(UINT op)
     {
         const UINT arg = Next(), data = (arg>>8)&255, addr = arg&255, base = ((arg>>16)&31)*4;
-        if (op==0xf0900f08) return Sample2D(arg);
+        if (op==0xf0900f08 || (op&~0x00400f02u)==0xf11c0008) return Sample2D(op,arg);
         UINT index = 0;
         const bool separate = (op&2)!=0;
         const bool mip = (op&0x40000)!=0;
@@ -307,6 +253,10 @@ struct Emitter {
             const bool srv = Descriptor(base,8,Kind::Texture2D,index);
             if (!mask || (!srv && (mip || !Descriptor(base,8,Kind::Surface,index))) ||
                 (packed && (separate || mip))) return false;
+            if (!srv) {
+                if (out.views[index].uint4) return false;
+                floatAccess.set(index);
+            }
             const UINT nsa = separate ? Next() : 0;
             if (nsa>>(mip ? 16 : 8)) return false;
             const UINT y = separate ? nsa&255 : addr+1, level = separate ? nsa>>8 : addr+2;
@@ -341,9 +291,21 @@ struct Emitter {
         if (target==Kind::Surface) coords="uint2("+coords+","+Read(256+y,0)+")";
         if (target==Kind::Volume) coords="uint3("+coords+","+Read(256+y,0)+","+Read(256+z,0)+")";
         if (masked) body += "if(active) ";
-        body += "r"+to_string(index)+"["+coords+"]=asfloat(uint4(";
+        // A full integer pack is meaningful only through a matching UINT
+        // view. The command recorder checks the actual leased UAV format.
+        const bool integer = state.packed[data] && state.packed[data+1] &&
+                             state.packed[data+2] && state.packed[data+3] &&
+                             !(state.zero[data] && state.zero[data+1] && state.zero[data+2] && state.zero[data+3]);
+        if (integer) {
+            if (target!=Kind::Surface || floatAccess[index]) return false;
+            out.views[index].uint4=true;
+        } else {
+            if (out.views[index].uint4) return false;
+            floatAccess.set(index);
+        }
+        body += "r"+to_string(index)+"["+coords+"]="+(integer ? "uint4(" : "asfloat(uint4(");
         for (UINT i=0; i<4; ++i) body += (i ? "," : "")+Read(256+data+i,0);
-        body += "));\n";
+        body += integer ? ");\n" : "));\n";
         hasStore = true;
         return valid;
     }
@@ -387,15 +349,42 @@ struct Emitter {
             if (neg&bit) word = "("+word+"^0x80000000u)";
             return word;
         };
+        if (kind==0x1c3) {
+            // V_MOVRELS indexes the source register with M0. Only use a
+            // proven constant index and check the actual register read.
+            if (a<256 || !state.m0 || absMask || neg || clamp || scale) return false;
+            // As in LARP indexed_read, a proven out-of-range index
+            // produces zero. Unknown indices and uninitialized VGPRs fail.
+            if (*state.m0>=512-a) {
+                Put(dst,"0u",true);
+                return true;
+            }
+            const UINT source=a-256+*state.m0;
+            if (!state.v[source]) return false;
+            Put(dst,V(source),state.packed[source]);
+            return valid;
+        }
         const auto first = value(a,1);
+        if (kind==0x1e5) {
+            if (a<256 || !state.v[a-256] || !state.v[dst] || absMask || neg || clamp || scale) return false;
+            const auto saved="swap"+to_string(temp++);
+            const bool packed=state.packed[dst];
+            body+="uint "+saved+"="+V(dst)+";\n";
+            Put(dst,first,state.packed[a-256]);
+            Put(a-256,saved,packed);
+            return valid;
+        }
         const auto uniform = [&](UINT reg) { return reg<256 || state.uniform[reg-256]; };
         const bool uniformInputs = !masked && uniform(a) &&
             (single || uniform(extended ? b : 256+((op>>9)&255))) &&
-            (kind!=0x14b && kind!=0x157 || uniform(c)) &&
+            (kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
             (kind!=0x11f && kind!=0x12b || state.uniform[dst]);
         if (kind==0x181) {
             if (clamp || scale || absMask || neg) return false;
-            Put(dst,first);
+            // A zero-filled word may be the other arm of a packed store.
+            const bool zero=a==128 || (a>=256 && state.zero[a-256]);
+            Put(dst,first,zero || (a>=256 && state.packed[a-256]));
+            state.zero.set(dst,zero);
             if (uniformInputs) state.uniform.set(dst);
             return valid;
         }
@@ -438,9 +427,21 @@ struct Emitter {
             }
             return valid;
         }
-        if (kind==0x346) {
+        if (kind==0x346 || kind==0x347 || kind==0x36d || kind==0x36f ||
+            kind==0x371 || kind==0x372 || kind==0x148 || kind==0x153) {
             if (clamp || absMask || neg || scale) return false;
-            Put(dst,"("+first+"<<("+second+"&31u))+"+Read(c,literal));
+            const auto third=Read(c,literal);
+            switch (kind) {
+            case 0x148: expr="("+first+">>("+second+"&31u))&((1u<<("+third+"&31u))-1u)"; break;
+            case 0x153: expr="min(min("+first+","+second+"),"+third+")"; break;
+            case 0x346: expr="("+first+"<<("+second+"&31u))+"+third; break;
+            case 0x347: expr="("+first+"+"+second+")<<("+third+"&31u)"; break;
+            case 0x36d: expr=first+"+"+second+"+"+third; break;
+            case 0x36f: expr="("+first+"<<("+second+"&31u))|"+third; break;
+            case 0x371: expr="("+first+"&"+second+")|"+third; break;
+            case 0x372: expr=first+"|"+second+"|"+third; break;
+            }
+            Put(dst,expr,true);
             return valid;
         }
         switch (kind) {
@@ -448,7 +449,10 @@ struct Emitter {
             const UINT mask = extended ? c : 106;
             if (mask>106 || (mask&1) || state.s[mask]!=Predicate || state.s[mask+1]!=Predicate ||
                 clamp || absMask || neg || scale) return false;
-            Put(dst,Mask(mask)+"?"+second+":"+first);
+            const auto packed = [&](UINT reg) {
+                return reg>=256 ? state.packed[reg-256] : reg==255 || (reg>=128 && reg<=208);
+            };
+            Put(dst,Mask(mask)+"?"+second+":"+first,packed(a) && packed(extended ? b : 256+((op>>9)&255)));
             return valid;
         }
         case 0x103: expr=x+"+"+y; break;
@@ -458,12 +462,28 @@ struct Emitter {
         case 0x108: expr=x+"*"+y; break;
         case 0x10f: expr="min("+x+","+y+")"; break;
         case 0x110: expr="max("+x+","+y+")"; break;
-        case 0x116: case 0x11a: case 0x11b: case 0x11c: case 0x125: case 0x127:
+        case 0x113: case 0x114: case 0x116: case 0x11a: case 0x11b: case 0x11c:
+        case 0x11d: case 0x125: case 0x126: case 0x127: case 0x169:
             if (absMask || neg || clamp || scale || (extended && c)) return false;
-            if (kind==0x116 || kind==0x11a)
-                Put(dst,second+(kind==0x116 ? ">>(" : "<<(")+first+"&31u)");
-            else Put(dst,second+(kind==0x11b ? "&" : kind==0x11c ? "|" : kind==0x125 ? "+" : "-")+first);
+            if (kind==0x113 || kind==0x114)
+                expr=(kind==0x113 ? "min(" : "max(")+first+","+second+")";
+            else if (kind==0x116 || kind==0x11a)
+                expr=second+(kind==0x116 ? ">>(" : "<<(")+first+"&31u)";
+            else if (kind==0x126) expr=first+"-"+second;
+            else expr=second+(kind==0x11b ? "&" : kind==0x11c ? "|" : kind==0x11d ? "^" :
+                              kind==0x125 ? "+" : kind==0x169 ? "*" : "-")+first;
+            Put(dst,expr,true);
             return valid;
+        case 0x128: {
+            // V_ADD_CO_CI_U32 consumes VCC before writing it. Save both
+            // results before overwriting an aliased operand or carry bit.
+            if (extended || state.s[106]!=Predicate || state.s[107]!=Predicate) return false;
+            const auto sum="add"+to_string(temp++);
+            body += "uint "+sum+"="+first+"+"+second+"+uint(mask[106]);\n";
+            body += "mask[106]=active&&("+sum+"<"+first+"||("+sum+"=="+first+"&&mask[106]));\n";
+            Put(dst,sum,true);
+            return valid;
+        }
         case 0x11f:
         case 0x12b:
             if (!state.v[dst]) return false;
@@ -474,15 +494,18 @@ struct Emitter {
             expr="mad("+x+","+y+",asfloat("+Bits(literal)+"))";
             break;
         case 0x14b: expr="mad("+x+","+y+",asfloat("+value(c,4)+"))"; break;
+        case 0x151: expr="min(min("+x+","+y+"),asfloat("+value(c,4)+"))"; break;
+        case 0x154: expr="max(max("+x+","+y+"),asfloat("+value(c,4)+"))"; break;
         case 0x157: expr="median3("+x+","+y+",asfloat("+value(c,4)+"))"; break;
         case 0x186: expr="float("+first+")"; break;
         case 0x187: case 0x188:
             if (clamp || scale) return false;
-            Put(dst,kind==0x187 ? "uint("+x+")" : "asuint(int("+x+"))");
+            Put(dst,kind==0x187 ? "uint("+x+")" : "asuint(int("+x+"))",true);
             if (uniformInputs) state.uniform.set(dst);
             return valid;
         case 0x191: expr="float("+first+"&255u)"; break;
         case 0x1a1: expr="trunc("+x+")"; break;
+        case 0x1a3: expr="round("+x+")"; break;
         case 0x1a5: expr="exp2("+x+")"; break;
         case 0x1a7: expr="log2("+x+")"; break;
         case 0x1aa: expr="rcp("+x+")"; break;
@@ -507,8 +530,33 @@ struct Emitter {
     bool Branch(UINT op)
     {
         const UINT kind = (op>>16)&127;
+        if (op&0x8000) {
+            // Expand only a straight-line loop with a constant SCC. Each
+            // pass re-evaluates the induction SGPR and any M0-relative reads.
+            // Never emit a runtime back-edge or jump into a literal word.
+            const size_t delta=65536-(op&65535);
+            if ((kind!=4 && kind!=5) || state.knownScc<0 ||
+                delta>pc || pc-delta<blockStart || !boundaries[pc-delta]) return false;
+            if (state.knownScc==int(kind&1)) {
+                if (++repeats>64) return false;
+                pc-=delta;
+            }
+            return true;
+        }
         const size_t target = pc+(op&65535);
-        if (target>=program.code.size()/4 || (op&0x8000)) return false;
+        if (target>=program.code.size()/4) return false;
+        if (kind==2 && (targets.empty() || targets.begin()->first>target)) {
+            // A loop preheader can skip the induction update on entry.
+            // Decode the skipped one-word instructions for later back-edges.
+            blockStart=pc;
+            while (pc<target) {
+                boundaries[pc]=true;
+                const UINT skip=Next();
+                if ((skip>>16)!=0xbf80 &&
+                    ((skip>>23)!=0x102 || (skip&255)==255 || ((skip>>8)&255)==255)) return false;
+            }
+            return valid;
+        }
         std::string test;
         if (kind>=4 && kind<=9) {
             if (kind<6 && !state.scc) return false;
@@ -524,6 +572,7 @@ struct Emitter {
             if (!targets.empty()) body += "if(jump<="+to_string(pc-1)+"u) ";
             test = kind&1 ? vote : "!"+vote;
         } else if (kind!=2) return false;
+        blockStart=pc;
         auto [pending, fresh] = targets.emplace(target,state);
         if (!fresh) pending->second.Merge(state);
         if (!test.empty()) body += "if ("+test+") ";
@@ -565,12 +614,28 @@ struct Emitter {
                 body += "scc="+target+";\n";
                 state.scc=true;
                 state.uniformScc=false;
+                state.knownScc=-1;
             }
             return valid;
         }
-        if (dst>=106 || (kind!=2 && kind!=14 && kind!=30)) return false;
+        if ((dst>=106 && dst!=124) || (kind!=2 && kind!=14 && kind!=30)) return false;
         const UINT literal = a==255 || b==255 ? Next() : 0;
         const auto left=Read(a,literal), right=Read(b,literal);
+        state.knownScc=-1;
+        UINT x=0,y=0;
+        if (kind==2 && state.Constant(a,literal,x) && state.Constant(b,literal,y)) {
+            const UINT result=x+y;
+            state.scc=state.uniformScc=true;
+            state.knownScc=int(((x^result)&(y^result))>>31);
+            body += state.knownScc ? "scc=true;" : "scc=false;";
+            if (dst==124) state.m0=result;
+            else {
+                state.SetConstant(dst,result);
+                body += S(dst)+"="+Bits(result)+";\n";
+            }
+            return valid;
+        }
+        if (dst==124) return false;
         if (kind==2) {
             // Overflow is evaluated before an aliased input is overwritten.
             const std::string sum="sum"+to_string(temp++);
@@ -611,27 +676,47 @@ struct Emitter {
             state.s[dst]=state.s[dst+1]=Predicate;
             masked = state.scc = true;
             state.uniformScc=false;
+            state.knownScc=-1;
             return valid;
         }
         if ((op>>23)==0x160) {
             const UINT dst=(op>>16)&127;
             if (dst>=106) return false;
             const auto bits=static_cast<UINT>(static_cast<int16_t>(op&65535));
-            state.s[dst]=bits ? Immediate : Zero;
-            state.literals[dst]=bits;
+            state.SetConstant(dst,bits);
             body += S(dst)+"="+Bits(bits)+";\n";
             return true;
         }
+        if ((op&0xff80ff00)==0xbe800b00) {
+            const UINT dst=(op>>16)&127, src=op&255;
+            UINT word=0, reversed=0;
+            if (dst>=106 || !state.Constant(src,src==255 ? Next() : 0,word)) return false;
+            for (UINT bit=0;bit<32;++bit) reversed|=((word>>bit)&1u)<<(31-bit);
+            state.SetConstant(dst,reversed);
+            body+=S(dst)+"="+Bits(reversed)+";\n";
+            return valid;
+        }
         if ((op&0xff80ff00)==0xbe800300) {
             const UINT dst = (op>>16)&127, src = op&255;
+            if (dst==124) {
+                UINT bits=0;
+                if (!state.Constant(src,src==255 ? Next() : 0,bits)) return false;
+                state.m0=bits;
+                return valid;
+            }
+            if (dst==125) {
+                // The gfx10 null destination discards the value, including
+                // any trailing literal. It is distinct from M0 (124).
+                Read(src,src==255 ? Next() : 0);
+                return valid;
+            }
             if (dst>=106) return false;
             if (src<106 && state.s[src]==Table) state.s[dst]=Table;
             else {
                 UINT bits = src==255 ? Next() : 0;
                 const auto word = Read(src,bits);
-                const bool known = src==255 || native_shader::InlineBits(src,bits);
-                state.s[dst] = !known ? Data : bits ? Immediate : Zero;
-                state.literals[dst]=bits;
+                if (state.Constant(src,bits,bits)) state.SetConstant(dst,bits);
+                else state.s[dst]=Data;
                 body += S(dst)+"="+word+";\n";
             }
             return valid;
@@ -641,6 +726,9 @@ struct Emitter {
             if ((op&255)==255 || ((op>>8)&255)==255) return false;
             body += "scc="+left+((op>>16)==0xbf06 ? "==" : "<")+right+";\n";
             state.scc=state.uniformScc=true;
+            UINT x=0,y=0;
+            state.knownScc=state.Constant(op&255,0,x) && state.Constant((op>>8)&255,0,y) ?
+                           int((op>>16)==0xbf06 ? x==y : x<y) : -1;
             return valid;
         }
         if (op>>30==2 && op>>28!=11) return ScalarBinary(op);
@@ -667,8 +755,10 @@ struct Emitter {
             if (i<=((config>>11)&3)) Put(i,"local["+to_string(i)+"]");
         }
         bool ended = false;
+        boundaries.resize(program.code.size()/4);
         while (pc<program.code.size()/4) {
             const auto start = pc;
+            boundaries[start]=true;
             if (!targets.empty() && targets.begin()->first<pc) return false;
             const auto next = targets.find(pc);
             if (next!=targets.end()) {
@@ -677,6 +767,7 @@ struct Emitter {
                 else state=next->second;
                 targets.erase(next);
                 reachable=true;
+                blockStart=pc;
             }
             const UINT op = Next();
             if (ended) {
@@ -698,7 +789,7 @@ struct Emitter {
             }
             if (!Instruction(op) || !valid || body.size()>440000) return false;
         }
-        if (!ended || !hasStore || accessed.count()!=out.views.size() ||
+        if (!ended || !hasStore || accessed.count()+out.samplers.size()!=program.resources ||
             sampled!=!out.samplers.empty()) return false;
         // Each group-index range of 64 lanes has a separate vote. The
         // third barrier protects readers from resets by the next vote.
@@ -726,10 +817,11 @@ struct Emitter {
             "uint s[106],v[256],jump=0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
         for (size_t i=0; i<out.views.size(); ++i) {
             const auto type=out.views[i].kind;
+            if (type==Kind::None) continue;
             out.source += type==Kind::Constants ? "ConstantBuffer<Constants> " :
                           type==Kind::Structured ? "ByteAddressBuffer " :
                           type==Kind::Line ? "RWTexture1D<float4> " :
-                          type==Kind::Surface ? "RWTexture2D<float4> " :
+                          type==Kind::Surface ? (out.views[i].uint4 ? "RWTexture2D<uint4> " : "RWTexture2D<float4> ") :
                           type==Kind::Volume ? "RWTexture3D<float4> " : "Texture2D<float4> ";
             out.source += "r"+to_string(i)+"=ResourceDescriptorHeap[(tableBytes>>5)+"+to_string(i)+"];\n";
         }
@@ -746,7 +838,7 @@ bool LowerImageProgram(const native_shader::Program& program, Bytes psv, Bytes r
         !ReadPod(program.payload,program.record+20,flags)) return false;
     const auto [x,y,z]=out.group;
     if (!x || !y || !z || x>1024 || y>1024 || z>64 || x*y*z>1024 ||
-        !ReadBindings(program,psv,root,out,user)) return false;
+        !ReadImageBindings(program,psv,root,out,user)) return false;
     Emitter emitter{program,out};
     return emitter.Run(user,config,(flags&32) ? 32 : 64);
 }

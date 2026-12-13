@@ -294,6 +294,7 @@ static bool MatchesNativeImages(
     const auto scan = ScanDescriptorTableTokens(handle, count, false, tokens);
     if (!scan.valid || scan.prefixTokenCount < count) return false;
     for (UINT i = 0; i < count; ++i) {
+        if (views[i].kind == Kind::None) continue; // Declared but never read by this program.
         const auto& token = tokens[i];
         ComPtr<ID3D12Resource> resource;
         if (views[i].kind == Kind::Constants) {
@@ -353,8 +354,9 @@ static bool MatchesNativeImages(
             const auto dim = views[i].kind == Kind::Line ? D3D12_UAV_DIMENSION_TEXTURE1D :
                              views[i].kind == Kind::Surface ? D3D12_UAV_DIMENSION_TEXTURE2D :
                                                           D3D12_UAV_DIMENSION_TEXTURE3D;
-            if (desc.ViewDimension != dim ||
-                srv_backing::IsIntegerUmaSrvFormat(desc.Format)) return false;
+            if (desc.ViewDimension != dim || (views[i].uint4 ?
+                (desc.Format != DXGI_FORMAT_R32G32B32A32_UINT && desc.Format != DXGI_FORMAT_R32G32_UINT) :
+                srv_backing::IsIntegerUmaSrvFormat(desc.Format))) return false;
         } else return false;
     }
     return true;

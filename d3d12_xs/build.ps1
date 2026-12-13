@@ -102,6 +102,7 @@ $dllDirectSources = @(
     '..\compute\compute_shader_inspector.cpp',
     '..\compute\native_compute.cpp',
     '..\compute\native_image.cpp',
+    '..\compute\native_image_bindings.cpp',
     '..\translated\native_program.cpp',
     '..\translated\native_graphics.cpp',
     '..\compute\compute_root_signature.cpp',

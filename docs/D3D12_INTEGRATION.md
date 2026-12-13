@@ -253,8 +253,11 @@ view. At dispatch the recorder checks this exact lease, stride, access extent
 and counter absence. An incompatible view fails Close before submission.
 
 The [image frontend](../d3d12_xs/compute/native_image.cpp) checks the
-physical FSSM layout against PSV0 and the registered root table. One root
-parse validates all used ranges. The frontend lowers forward branches,
+physical FSSM layout against PSV0 and the registered root table in the
+[binding reader](../d3d12_xs/compute/native_image_bindings.cpp). One root
+parse validates all used ranges. Declared holes preserve physical offsets
+without creating a shader handle. A descriptor load from a hole fails.
+The frontend lowers forward branches,
 constant and structured scalar loads, vector arithmetic, 2D texture loads
 and 1D, 2D or 3D float4 stores. Image loads accept an explicit mip on SRVs
 and the selected mip on UAVs. Explicit-level 2D samples require a static
@@ -262,13 +265,19 @@ sampler. Its ordinal is local to FSSM. The register and space in PSV0 must
 identify one compute-visible static sampler in the registered root. The
 four inline sampler words must agree with its filter, address modes, LOD
 and border. This sampler occupies no physical resource heap slot.
+Level-zero gathers use a single selected channel and signed six-bit
+texel offsets. Integer packing selects a UINT surface store. The recorder
+requires a two- or four-component 32-bit UINT UAV for that store.
 Non-sequential coordinate words are checked
 before reading or overwriting any register. The recorder checks the leased SRV, UAV and CBV
 views, including original structured strides and lazy textures already
 published in the access summary.
 
 Comparisons can update a predicate or narrow the active lane mask. Saving,
-inverting and restoring that mask controls vector writes. Each guest wave64
+inverting and restoring that mask controls vector writes. Constant SCC
+back-edges expand only within a straight-line block, at most 64 repeats
+per program. Each iteration resolves M0-relative reads against the new
+induction value. No runtime loop is emitted. Each guest wave64
 has a separate group-shared vote across two 32-lane host waves. All lanes
 reach the barriers outside conditional blocks, even when one guest wave
 skips a nested branch. The wide-table GPU test checks a 64-texel volume,
@@ -277,6 +286,9 @@ a transposed 4×4 texture and a clamped 8×8 sample with a reordered root.
 For a full single-wave group, swizzle and constant-index lane reads share
 a snapshot per source register version, indexed by guest group index. The
 test exchanges adjacent red channels and broadcasts green from lane 63.
+An independent 8×8 integer readback covers sparse tables, offset gather,
+relative reads, carry, register exchange and packed output. Invalid loop
+targets, nontermination and incompatible views are negative cases.
 
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and

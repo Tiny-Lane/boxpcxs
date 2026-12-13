@@ -160,9 +160,9 @@ inline std::vector<uint8_t> VolumeShader(uint32_t jump = 1, uint32_t shape = 4)
 
 template<size_t N>
 inline std::vector<uint8_t> TwoViewShader(const uint32_t (&words)[N], uint32_t stride, bool surface,
-                                          bool sample=false)
+                                          bool sample=false, bool sparse=false)
 {
-    const uint32_t code = sample ? 376 : 336;
+    const uint32_t code = (sample ? 376 : 336)+(sparse ? 20 : 0);
     std::vector<uint32_t> raw((16+code+sizeof(words))/4);
     raw[0]=0x4d535346;
     raw[1]=0x101;
@@ -175,22 +175,28 @@ inline std::vector<uint8_t> TwoViewShader(const uint32_t (&words)[N], uint32_t s
     r[0]=code;
     r[2]=sizeof(words);
     r[10]=256;
-    r[12]=sample ? 316 : 296;
-    r[14]=r[15]=sample ? 3 : 2;
+    r[15]=sample ? 3 : 2;
+    r[14]=r[15]+sparse;
+    r[12]=256+20*r[14];
     r[20]=7;
     r[30]=surface ? 0x80a : 10;
     r[31]=sample ? 8 : surface ? 4 : 128;
     r[32]=sample ? 8 : surface ? 4 : 1;
     r[33]=1;
-    const uint32_t tables[]{3,0,1,7,4, 3,8,1,6,4, 0x300,0,7,stride,surface ? 0x408u : 0x404u,
-                            0x303,8,6,4,0x408};
+    const uint32_t offset=sparse ? 16 : 8;
+    const uint32_t tables[]{3,0,1,7,4, 3,offset,1,6,4, 0x300,0,7,stride,surface ? 0x408u : 0x404u,
+                            0x303,offset,6,4,0x408};
     std::memcpy(p+64,tables,40);
     std::memcpy(p+r[12]/4,tables+10,40);
     std::memcpy(p+code/4,words,sizeof(words));
+    if (sparse) {
+        const uint32_t unused[]{3,8,1,8,4};
+        std::memcpy(p+r[12]/4-5,unused,20);
+    }
     if (sample) {
         const uint32_t layout[]{4,0,0,3,0}, access[]{0x401,0,3,0,4};
         std::memcpy(p+74,layout,20);
-        std::memcpy(p+89,access,20);
+        std::memcpy(p+r[12]/4+10,access,20);
         const uint32_t reflected[]{
             0x30565350,136,52,0,0,0,0,0,UINT32_MAX,5,0,0,8,8,1,0,
             3,24, 1,3,3,3,14,0, 3,3,7,7,2,0, 6,3,6,6,2,0
@@ -245,6 +251,27 @@ inline std::vector<uint8_t> SampleLaneShader(uint32_t address=0x92, uint32_t fil
         0xbf8cc07f, 0xf0201f08,0x00040400,0xbf810000
     };
     return TwoViewShader(words,4,true,true);
+}
+
+// Gather green at a signed (-1,+1) offset. Four induction steps fold
+// VGPRs 7..4 into a packed word. The remaining components test BFE and
+// both the input and the output carry of a wrapping 32-bit addition.
+inline std::vector<uint8_t> GatherShader(uint32_t step=193, uint32_t back=7,
+                                         uint32_t outputOffset=64)
+{
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000000u|outputOffset,
+        0xb0000092,0xbe8103ff,0x100000,0xbe820ba0,0xbe830380,
+        0x7e040d00,0x7e060d01,0x060404f2,0x060606f2,
+        0x0e0404ff,0x3e800000,0x0e0606ff,0x3e800000,0x7e1002ff,0x13f,
+        0xbf8cc07f,0xf15c020a,0x00020408,0x302,0xbf8c3f70,
+        0xbe800384,0x7e120280,0x7e140280,
+        0x81000000u|(step<<8),0x817c8000,0x7e108704,0xd76f0009,0x04210309,
+        0xbf068000,0xbf840000u|(65536-back),
+        0x7d840080,0x501614c1,0xd548000a,0x02210506,0x02181280,
+        0x7e12cb0a,0xf0201f08,0x00040900,0xbf810000
+    };
+    return TwoViewShader(words,4,true,true,true);
 }
 
 } // namespace pc_compat::test_fixtures

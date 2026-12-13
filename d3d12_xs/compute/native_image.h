@@ -15,6 +15,8 @@ struct ImageProgram {
     std::vector<translated_shader_cache::StaticSamplerSpec> samplers;
 };
 
+bool ReadImageBindings(const native_shader::Program& program, native_shader::Bytes psv,
+                       native_shader::Bytes root, ImageProgram& out, UINT& user);
 bool LowerImageProgram(const native_shader::Program& program, native_shader::Bytes psv,
                        native_shader::Bytes root, ImageProgram& out);
 

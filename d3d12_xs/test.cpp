@@ -5944,23 +5944,29 @@ bool RunWideTableGpuReadback(TestRunState& s)
                SUCCEEDED(createStore(SampleLaneShader())) && pso, "validate native static sampler")) return false;
     td.Width = td.Height = 8;
     td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (FAILED(desktop->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&td,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(output.ReleaseAndGetAddressOf())))) return false;
-    titleDevice->CreateUnorderedAccessView(output.Get(),nullptr,&image,slotHandle(kRewriteSlot+1));
-    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),pso.Get()))) return false;
-    setRoot(list.Get(),root.Get());
-    setHeaps(list.Get(),1,tables);
-    setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot}*increment);
-    list->Dispatch(1,1,1);
-    if (!check(SUCCEEDED(list->Close()) && submitAndWait(19), "submit native sampler")) return false;
-    if (FAILED(copy.BeginRecording())) return false;
-    const auto sampleBarrier = TransitionBarrier(output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                                D3D12_RESOURCE_STATE_COPY_SOURCE);
-    copy.List()->ResourceBarrier(1,&sampleBarrier);
-    src.pResource = output.Get();
-    dst.PlacedFootprint.Footprint = {td.Format,8,8,1,256};
-    copy.List()->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
-    if (FAILED(copy.SubmitAndWait()) || FAILED(pixels->Map(0,nullptr,&mapped))) return false;
+    const auto recordSample = [&]() -> HRESULT {
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),pso.Get()))) return E_FAIL;
+        setRoot(list.Get(),root.Get());
+        setHeaps(list.Get(),1,tables);
+        setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot}*increment);
+        list->Dispatch(1,1,1);
+        return list->Close();
+    };
+    const auto sampleReadback = [&](UINT fenceValue,UINT outputSlot) {
+        if (FAILED(desktop->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&td,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(output.ReleaseAndGetAddressOf())))) return false;
+        image.Format=td.Format;
+        titleDevice->CreateUnorderedAccessView(output.Get(),nullptr,&image,slotHandle(kRewriteSlot+outputSlot));
+        if (FAILED(recordSample()) || !submitAndWait(fenceValue) || FAILED(copy.BeginRecording())) return false;
+        const auto barrier = TransitionBarrier(output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copy.List()->ResourceBarrier(1,&barrier);
+        src.pResource = output.Get();
+        dst.PlacedFootprint.Footprint = {td.Format,8,8,1,256};
+        copy.List()->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        return SUCCEEDED(copy.SubmitAndWait()) && SUCCEEDED(pixels->Map(0,nullptr,&mapped));
+    };
+    if (!check(sampleReadback(19,1),"submit native sampler")) return false;
     for (UINT y=0; y<8; ++y) for (UINT x=0; x<8; ++x) {
         const UINT row = 64*(std::min)(y,3u), col = 4*(std::min)(x,3u);
         const uint32_t expected[]{canaries[row+4*(std::min)(x^1u,3u)],canaries[3*64+3*4+1],
@@ -5971,6 +5977,29 @@ bool RunWideTableGpuReadback(TestRunState& s)
     pixels->Unmap(0,nullptr);
     if (!check(exact,"sample address modes, swizzle and guest lane 63")) return false;
     std::puts("PASS: native static sampler, swizzle and lane 63 broadcast, all 64 RGBA texels");
+    if (!check(createStore(GatherShader(128))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(GatherShader(193,3))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(GatherShader(193,7,32))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               SUCCEEDED(createStore(GatherShader())) && pso,
+               "reject nonterminating loop, jump into operand and access to a table hole")) return false;
+    titleDevice->CreateUnorderedAccessView(output.Get(),nullptr,&image,slotHandle(kRewriteSlot+2));
+    createSRV(titleDeviceVoid,input.Get(),&readView,slotHandle(kRewriteSlot+1));
+    if (!check(recordSample()==E_NOTIMPL,"reject packed stores into a floating-point view")) return false;
+    td.Format=DXGI_FORMAT_R32G32B32A32_UINT;
+    if (!check(sampleReadback(20,2),"submit gather and integer pack")) return false;
+    for (int y=0; y<8; ++y) for (int x=0; x<8; ++x) {
+        const auto green = [&](int i,int j) {
+            return canaries[64*std::clamp(j,0,3)+4*std::clamp(i,0,3)+1];
+        };
+        const UINT g[]{green(x-1,y+2),green(x,y+2),green(x,y+1),green(x-1,y+1)};
+        const UINT packed=(g[3]<<3)|(g[2]<<2)|(g[1]<<1)|g[0];
+        const UINT expected[]{(g[2]>>2)&255u,packed,x ? UINT_MAX : 0u,x ? 0u : packed};
+        const auto* observed=static_cast<const uint8_t*>(mapped)+256*y+16*x;
+        exact &= std::memcmp(observed,expected,sizeof(expected))==0;
+    }
+    pixels->Unmap(0,nullptr);
+    if (!check(exact,"offset gather order, carry, relative reads and integer stores")) return false;
+    std::puts("PASS: native offset gather and bounded integer pack, all 64 UINT4 texels");
     return true;
 }
 
