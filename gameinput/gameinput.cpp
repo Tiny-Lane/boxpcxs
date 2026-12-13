@@ -31,71 +31,6 @@ namespace pc_compat_gameinput {
 using PFN_GameInputCreate = HRESULT(WINAPI*)(IGameInput**);
 using PFN_DllCanUnloadNow = HRESULT(WINAPI*)();
 using PFN_DllGetClassObject = HRESULT(WINAPI*)(REFCLSID, REFIID, LPVOID*);
-using PFN_BoxPcXsIsMenuPrewarmHoldingInputV1 = BOOL(WINAPI*)() noexcept;
-
-std::atomic<PFN_BoxPcXsIsMenuPrewarmHoldingInputV1> g_menuPrewarmHoldOverride{nullptr};
-
-void SetMenuPrewarmHoldHookForTest(PFN_BoxPcXsIsMenuPrewarmHoldingInputV1 fn) noexcept {
-    g_menuPrewarmHoldOverride.store(fn, std::memory_order_release);
-}
-
-bool IsMenuPrewarmHoldingInput() noexcept {
-    if (const auto overrideFn = g_menuPrewarmHoldOverride.load(std::memory_order_acquire)) {
-        return overrideFn() != FALSE;
-    }
-    static std::atomic<PFN_BoxPcXsIsMenuPrewarmHoldingInputV1> s_d3d12QueryFn{nullptr};
-    static std::atomic<ULONGLONG> s_nextProbeMs{0};
-    auto fn = s_d3d12QueryFn.load(std::memory_order_acquire);
-    if (!fn) {
-        const ULONGLONG now = GetTickCount64();
-        auto nextProbe = s_nextProbeMs.load(std::memory_order_relaxed);
-        if (now < nextProbe ||
-            !s_nextProbeMs.compare_exchange_strong(nextProbe, now + 40, std::memory_order_relaxed)) {
-            return false;
-        }
-        HMODULE d3d12Mod = nullptr;
-        if (!GetModuleHandleExW(0, L"d3d12_xs.dll", &d3d12Mod)) return false;
-        fn = reinterpret_cast<PFN_BoxPcXsIsMenuPrewarmHoldingInputV1>(
-            GetProcAddress(d3d12Mod, "BoxPcXsIsMenuPrewarmHoldingInputV1"));
-        // The cached function pointer must remain valid after dropping the probe reference.
-        HMODULE pinned = nullptr;
-        const bool available = fn && GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-            reinterpret_cast<LPCWSTR>(d3d12Mod), &pinned);
-        FreeLibrary(d3d12Mod);
-        if (!available) return false;
-        s_d3d12QueryFn.store(fn, std::memory_order_release);
-    }
-    return fn() != FALSE;
-}
-
-struct ScriptHoldClock {
-    bool wasHeld = false;
-    ULONGLONG holdStartTick = 0;
-    ULONGLONG totalPausedMs = 0;
-
-    ULONGLONG AdvanceAndComputeElapsed(ULONGLONG now, ULONGLONG startTick, bool held) noexcept {
-        if (held) {
-            if (!wasHeld) {
-                wasHeld = true;
-                holdStartTick = now;
-            }
-            const ULONGLONG pausedNow = totalPausedMs + ((now >= holdStartTick) ? (now - holdStartTick) : 0ull);
-            const ULONGLONG rawElapsed = (now >= startTick) ? (now - startTick) : 0ull;
-            return (rawElapsed >= pausedNow) ? (rawElapsed - pausedNow) : 0ull;
-        }
-        if (wasHeld) {
-            wasHeld = false;
-            if (now >= holdStartTick) {
-                totalPausedMs += (now - holdStartTick);
-            }
-            holdStartTick = 0;
-        }
-        const ULONGLONG rawElapsed = (now >= startTick) ? (now - startTick) : 0ull;
-        return (rawElapsed >= totalPausedMs) ? (rawElapsed - totalPausedMs) : 0ull;
-    }
-};
-
 // Dynamic XInput ABI (zero static xinput.lib dependency)
 struct XInputGamepadCompat {
     WORD wButtons;
@@ -622,8 +557,7 @@ public:
 
         AcquireSRWLockExclusive(&stateLock_);
         if (pending_) {
-            // Start the pulse on its first eligible read. The menu-prewarm gate
-            // can keep sampling paused without consuming or expiring a new pulse.
+            // Start the pulse on its first eligible read.
             active_ = pendingCommand_.kind == LiveCommandKind::Hold && pendingCommand_.durationMs != 0;
             state_ = active_ ? TokenSpecToGamepadState(pendingCommand_.spec) : GameInputGamepadState{};
             expireTickMs_ = nowTickMs + pendingCommand_.durationMs;
@@ -934,11 +868,15 @@ bool IsCursorInClientRect(HWND hwnd) noexcept {
     return PtInRect(&rc, pt) != FALSE;
 }
 
+#ifdef PC_COMPAT_GAMEINPUT_UNIT_TEST
+// Drive the real timed-script release edge in callback tests without
+// waiting for a minute or changing the production sampling interval.
+std::atomic<bool> g_testScriptReleased{false};
+#endif
+
 GameInputGamepadState SampleVirtualState(
     MouseLookTracker& mouseTracker,
-    ScriptHoldClock& holdClock,
     uint64_t nowUs,
-    bool menuPrewarmHeld,
     bool& outXinputConnected,
     GameInputGamepadState& outScriptState,
     GameInputGamepadState& outLiveState,
@@ -947,20 +885,11 @@ GameInputGamepadState SampleVirtualState(
     GameInputGamepadState scriptSt{};
     auto& cfg = GetVirtualConfig();
     const ULONGLONG now = GetTickCount64();
-    const ULONGLONG elapsed = holdClock.AdvanceAndComputeElapsed(now, cfg.startTick, menuPrewarmHeld);
+    ULONGLONG elapsed = now >= cfg.startTick ? now - cfg.startTick : 0ull;
+#ifdef PC_COMPAT_GAMEINPUT_UNIT_TEST
+    if (g_testScriptReleased.load()) elapsed = 60000ull;
+#endif
     outElapsedMs = elapsed;
-    if (menuPrewarmHeld) {
-        // Hold title input delivery while startup/menu PSO prewarming runs:
-        // keep virtual controller connected with neutral zeroed state, pause
-        // timed script progression, and leave queued live commands unconsumed.
-        mouseTracker.Update(false, false, nullptr, nowUs);
-        outXinputConnected = false;
-        outScriptState = {};
-        outLiveState = {};
-        outLiveSeq = 0;
-        return {};
-    }
-
     uint32_t scriptBtns = 0;
     for (const auto& ev : cfg.script) {
         if (IsScriptEventActive(ev, elapsed)) {
@@ -1343,9 +1272,8 @@ public:
         Snapshot snap{};
         if (allowVirtual) {
             std::lock_guard lock(sampleMutex_);
-            const bool menuHeld = IsMenuPrewarmHoldingInput();
-            const auto& current = SampleAndAdvanceLocked(menuHeld);
-            if (virtualDeviceRequested || menuHeld) return MakeReadingLocked(current, reading);
+            const auto& current = SampleAndAdvanceLocked();
+            if (virtualDeviceRequested) return MakeReadingLocked(current, reading);
             const bool active = IsStateActive(current.state);
             const bool wasActive = wasVirtualActive_;
             wasVirtualActive_ = active;
@@ -1353,7 +1281,7 @@ public:
                 return MakeReadingLocked(current, reading);
             }
             snap = current;
-        } else if (virtualDeviceRequested || IsMenuPrewarmHoldingInput()) {
+        } else if (virtualDeviceRequested) {
             return GAMEINPUT_E_READING_NOT_FOUND;
         }
         const HRESULT hr = native ? native->GetCurrentReading(kind, dev, reading) : GAMEINPUT_E_READING_NOT_FOUND;
@@ -1374,7 +1302,7 @@ public:
                 return GAMEINPUT_E_READING_NOT_FOUND;
             const uint64_t seq = refReading->GetSequenceNumber(GameInputKindGamepad);
             std::lock_guard<std::mutex> lock(sampleMutex_);
-            SampleAndAdvanceLocked(IsMenuPrewarmHoldingInput());
+            SampleAndAdvanceLocked();
             if (seq < HistoryAt(0).seq) return GAMEINPUT_E_REFERENCE_READING_TOO_OLD;
             if (seq >= HistoryAt(historyCount_ - 1).seq) return GAMEINPUT_E_READING_NOT_FOUND;
             const auto& next = HistoryAt(static_cast<size_t>(seq - HistoryAt(0).seq + 1));
@@ -1384,7 +1312,6 @@ public:
         auto* native = real_;
         if (!native) return GAMEINPUT_E_READING_NOT_FOUND;
         if (!virtualDev_ || dev || !(kind & GameInputKindGamepad)) {
-            if (IsMenuPrewarmHoldingInput()) return GAMEINPUT_E_READING_NOT_FOUND;
             return native->GetNextReading(refReading, kind, dev, reading);
         }
 
@@ -1394,8 +1321,7 @@ public:
         const uint64_t ts = refReading->GetTimestamp();
         {
             std::lock_guard<std::mutex> lock(sampleMutex_);
-            if (IsMenuPrewarmHoldingInput()) return GAMEINPUT_E_READING_NOT_FOUND;
-            SampleAndAdvanceLocked(false);
+            SampleAndAdvanceLocked();
             for (size_t i = 0; i < historyCount_; ++i) {
                 const auto& entry = HistoryAt(i);
                 if (entry.ts > ts && (entry.xinputConnected || IsStateActive(entry.state) ||
@@ -1445,9 +1371,6 @@ public:
                 if (entry.ts > ts) break;
             }
             return GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
-        }
-        if (IsMenuPrewarmHoldingInput()) {
-            return GAMEINPUT_E_READING_NOT_FOUND;
         }
         auto* native = real_;
         return native ? native->GetTemporalReading(ts, dev, reading) : GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
@@ -1758,7 +1681,7 @@ private:
         }
         if (registration->sampleVirtual && !registration->stopped) {
             std::lock_guard sampleLock(sampleMutex_);
-            const auto& snapshot = SampleAndAdvanceLocked(IsMenuPrewarmHoldingInput());
+            const auto& snapshot = SampleAndAdvanceLocked();
             registration->seenSequence = snapshot.seq;
             registration->reported = snapshot.state;
             if (!readingTimerPending_) ScheduleReadingTimerLocked();
@@ -1948,7 +1871,7 @@ private:
                 return;
             }
             std::lock_guard sampleLock(sampleMutex_);
-            throughSequence = SampleAndAdvanceLocked(IsMenuPrewarmHoldingInput()).seq;
+            throughSequence = SampleAndAdvanceLocked().seq;
         }
         for (size_t delivered = 0; delivered < kHistoryCapacity; ++delivered) {
             std::shared_ptr<CallbackRegistration> selected;
@@ -2079,12 +2002,10 @@ private:
         }
     }
 
-    const Snapshot& SampleAndAdvanceLocked(bool menuHeld) noexcept {
+    const Snapshot& SampleAndAdvanceLocked() noexcept {
         const uint64_t sampleUs = SteadyMicroseconds();
         const bool refreshDue = !historyCount_ || sampleUs - lastSampleUs_ >= kRefreshIntervalUs;
-        if (!refreshDue && menuHeld == holdClock_.wasHeld) return HistoryAt(historyCount_ - 1);
-        // Prewarm hold/release takes effect immediately, even within a poll
-        // window, so the title cannot see an old held button during startup.
+        if (!refreshDue) return HistoryAt(historyCount_ - 1);
         lastSampleUs_ = sampleUs;
         bool xinputConnected = false;
         GameInputGamepadState scriptSt{};
@@ -2092,7 +2013,7 @@ private:
         uint64_t liveSeq = 0;
         ULONGLONG elapsedMs = 0;
         const GameInputGamepadState st = SampleVirtualState(
-            mouseTracker_, holdClock_, sampleUs, menuHeld, xinputConnected, scriptSt, liveSt, liveSeq, elapsedMs);
+            mouseTracker_, sampleUs, xinputConnected, scriptSt, liveSt, liveSeq, elapsedMs);
         auto traceState = [&](const char* kind, const GameInputGamepadState& cur,
                               const GameInputGamepadState& prev, bool hasSeq, uint64_t seq) noexcept {
             if (IsStateActive(cur)) {
@@ -2161,7 +2082,6 @@ private:
     uint64_t lastSampleUs_ = 0;
     VirtualGamepadReading* currentReading_ = nullptr;
     MouseLookTracker mouseTracker_{};
-    ScriptHoldClock holdClock_{};
     // Fixed storage: bounded memory, no allocation or shifting on sampling.
     std::array<Snapshot, kHistoryCapacity> history_{};
     size_t historyStart_ = 0;

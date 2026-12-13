@@ -351,54 +351,6 @@ void TestLiveInputController(const std::wstring& tempDir) {
     DeleteFileW(livePath.c_str());
 }
 
-std::atomic<bool> g_mockMenuHoldActive{false};
-BOOL WINAPI MockMenuHoldHook() noexcept {
-    return g_mockMenuHoldActive.load(std::memory_order_acquire) ? TRUE : FALSE;
-}
-
-void TestMenuPrewarmHoldGateAndScriptClock() {
-    using namespace pc_compat_gameinput;
-    // 1. ScriptHoldClock freezes elapsed progression across hold windows and resumes cleanly.
-    ScriptHoldClock clk{};
-    const ULONGLONG startTick = 1000ull;
-    EXPECT_EQ(clk.AdvanceAndComputeElapsed(1500ull, startTick, false), 500ull);
-    EXPECT_EQ(clk.AdvanceAndComputeElapsed(2000ull, startTick, true), 1000ull);
-    EXPECT_EQ(clk.AdvanceAndComputeElapsed(12000ull, startTick, true), 1000ull);
-    EXPECT_EQ(clk.AdvanceAndComputeElapsed(12500ull, startTick, false), 1000ull);
-    EXPECT_EQ(clk.AdvanceAndComputeElapsed(13000ull, startTick, false), 1500ull);
-    // Second hold window accumulates cleanly.
-    EXPECT_EQ(clk.AdvanceAndComputeElapsed(13200ull, startTick, true), 1700ull);
-    EXPECT_EQ(clk.AdvanceAndComputeElapsed(15200ull, startTick, true), 1700ull);
-    EXPECT_EQ(clk.AdvanceAndComputeElapsed(15400ull, startTick, false), 1700ull);
-    EXPECT_EQ(clk.AdvanceAndComputeElapsed(15600ull, startTick, false), 1900ull);
-
-    // 2. Dynamic hold hook suppresses SampleVirtualState cleanly while active.
-    g_mockMenuHoldActive.store(true, std::memory_order_release);
-    SetMenuPrewarmHoldHookForTest(&MockMenuHoldHook);
-    EXPECT_TRUE(IsMenuPrewarmHoldingInput());
-
-    MouseLookTracker mouseTracker{};
-    ScriptHoldClock sampleClk{};
-    bool xinputConn = true;
-    GameInputGamepadState scriptSt{};
-    scriptSt.buttons = GameInputGamepadA;
-    GameInputGamepadState liveSt{};
-    liveSt.buttons = GameInputGamepadB;
-    uint64_t liveSeq = 99ull;
-    ULONGLONG elapsedMs = 0ull;
-    const GameInputGamepadState heldSt = SampleVirtualState(
-        mouseTracker, sampleClk, 100000ull, IsMenuPrewarmHoldingInput(), xinputConn, scriptSt, liveSt, liveSeq, elapsedMs);
-    EXPECT_EQ(heldSt.buttons, GameInputGamepadNone);
-    EXPECT_EQ(scriptSt.buttons, GameInputGamepadNone);
-    EXPECT_EQ(liveSt.buttons, GameInputGamepadNone);
-    EXPECT_EQ(liveSeq, 0ull);
-    EXPECT_TRUE(!xinputConn);
-
-    g_mockMenuHoldActive.store(false, std::memory_order_release);
-    EXPECT_TRUE(!IsMenuPrewarmHoldingInput());
-    SetMenuPrewarmHoldHookForTest(nullptr);
-}
-
 std::atomic<unsigned> g_xinputCalls{0};
 std::atomic<DWORD> g_xinputResult{ERROR_DEVICE_NOT_CONNECTED};
 
@@ -443,10 +395,9 @@ void TestXInputDisconnectBackoff() {
     EXPECT_EQ(g_xinputCalls.load(), 4u);
 }
 
-void TestCurrentReadingCacheAndHoldTransition() {
+void TestCurrentReadingCacheAndRelease() {
     using namespace pc_compat_gameinput;
     GameInputProxy input(nullptr);
-    SetMenuPrewarmHoldHookForTest(&MockMenuHoldHook);
     IGameInputReading* first = nullptr;
     EXPECT_EQ(input.GetCurrentReading(GameInputKindGamepad, nullptr, &first), S_OK);
     if (!first) return;
@@ -461,7 +412,8 @@ void TestCurrentReadingCacheAndHoldTransition() {
     }
     EXPECT_TRUE(reused);
 
-    g_mockMenuHoldActive.store(true, std::memory_order_release);
+    g_testScriptReleased.store(true);
+    Sleep(16); // Cross the 8 ms polling interval before observing release.
     IGameInputReading* held = nullptr;
     EXPECT_EQ(input.GetCurrentReading(GameInputKindGamepad, nullptr, &held), S_OK);
     GameInputGamepadState state{};
@@ -475,8 +427,7 @@ void TestCurrentReadingCacheAndHoldTransition() {
         held->Release();
     }
     first->Release();
-    g_mockMenuHoldActive.store(false, std::memory_order_release);
-    SetMenuPrewarmHoldHookForTest(nullptr);
+    g_testScriptReleased.store(false);
 }
 
 struct ReadingNotification {
@@ -530,11 +481,9 @@ void TestVirtualReadingCallbacks() {
     const std::unique_ptr<IGameInput, decltype(release)> input(new GameInputProxy(nullptr), release);
     specific.input = input.get();
     specific.stopFromCallback = true;
-    SetMenuPrewarmHoldHookForTest(&MockMenuHoldHook);
     IGameInputReading* initial = nullptr;
     EXPECT_EQ(input->GetCurrentReading(GameInputKindGamepad, nullptr, &initial), S_OK);
     if (!initial) {
-        SetMenuPrewarmHoldHookForTest(nullptr);
         return;
     }
     IGameInputDevice* device = nullptr;
@@ -556,14 +505,14 @@ void TestVirtualReadingCallbacks() {
     EXPECT_EQ(WaitForSingleObject(global.arrived, 32), WAIT_TIMEOUT);
 
     // The sampler must deliver this event without a title polling call.
-    g_mockMenuHoldActive.store(true, std::memory_order_release);
+    g_testScriptReleased.store(true);
     EXPECT_EQ(WaitForSingleObject(specific.arrived, 2000), WAIT_OBJECT_0);
     EXPECT_EQ(WaitForSingleObject(global.arrived, 2000), WAIT_OBJECT_0);
     EXPECT_TRUE(!input->UnregisterCallback(globalToken, 0));
     SetEvent(global.allowReturn);
     ResetEvent(specific.arrived);
     ResetEvent(global.arrived);
-    g_mockMenuHoldActive.store(false, std::memory_order_release);
+    g_testScriptReleased.store(false);
     IGameInputReading* resumed = nullptr;
     EXPECT_EQ(input->GetCurrentReading(GameInputKindGamepad, device, &resumed), S_OK);
     if (resumed) resumed->Release();
@@ -584,7 +533,6 @@ void TestVirtualReadingCallbacks() {
         EXPECT_TRUE(specific.retained->GetSequenceNumber(GameInputKindGamepad) > initialSequence);
     }
     if (device) device->Release();
-    SetMenuPrewarmHoldHookForTest(nullptr);
 }
 
 class MockNativeInput final : public IGameInput {
@@ -790,8 +738,7 @@ void TestMixedReadingCallbacks() {
     native.EmitReading(reading);
     reading->Release();
     EXPECT_EQ(WaitForSingleObject(merged.nativeArrived, 2000), WAIT_OBJECT_0);
-    SetMenuPrewarmHoldHookForTest(&MockMenuHoldHook);
-    g_mockMenuHoldActive.store(true, std::memory_order_release);
+    g_testScriptReleased.store(true);
     EXPECT_EQ(WaitForSingleObject(explicitVirtual.arrived, 2000), WAIT_OBJECT_0);
     EXPECT_EQ(WaitForSingleObject(merged.virtualArrived, 2000), WAIT_OBJECT_0);
     EXPECT_EQ(native.lastStopped.load(), MockNativeInput::kReadingToken);
@@ -811,8 +758,7 @@ void TestMixedReadingCallbacks() {
     EXPECT_EQ(merged.devices[0], physical.get());
     EXPECT_EQ(merged.devices[1], virtualDevice);
     EXPECT_TRUE(merged.timestamps[0] <= merged.timestamps[1]);
-    g_mockMenuHoldActive.store(false, std::memory_order_release);
-    SetMenuPrewarmHoldHookForTest(nullptr);
+    g_testScriptReleased.store(false);
 }
 
 void CALLBACK ReleaseInputFromNativeReading(GameInputCallbackToken, void* context, IGameInputReading*, bool) {
@@ -879,9 +825,8 @@ int main() {
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_MOUSE", L"0");
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_SCRIPT_FILE", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_LIVE_FILE", nullptr);
-    TestMenuPrewarmHoldGateAndScriptClock();
     TestXInputDisconnectBackoff();
-    TestCurrentReadingCacheAndHoldTransition();
+    TestCurrentReadingCacheAndRelease();
     TestVirtualReadingCallbacks();
     TestMixedReadingCallbacks();
     TestFinalReleaseFromNativeReading();
