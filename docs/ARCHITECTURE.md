@@ -101,6 +101,8 @@ Present translates the title's planes and reports actual frame timing. Optional 
 
 ## Shader and PSO workflow
 
+The [native reader and compiler cache](../d3d12_xs/translated/native_program.cpp) are shared by compute and graphics. The [graphics frontend](../d3d12_xs/translated/native_graphics.cpp) checks stage I/O and export patches before emitting a restricted resource-free program. Graphics streams retain the compiled objects while the driver consumes their bytecode. The caller's stream is never rewritten.
+
 The runtime inspects each DXBC container before creating a pipeline. It checks native XDAT/XBCH envelopes before trying desktop LLVM bitcode. For a native compute input the [instruction decoder](../d3d12_xs/compute/native_compute.cpp) checks the compressed FSSM record, group shape, complete instruction sequence and resource layout. It emits HLSL from the supported operations and validates the signed DXIL. Unhandled stages, instructions and mismatched resource bindings return an error before a driver PSO is created. For desktop compute shaders, the PSO call holds the registered serialized root bytes or uses the validated embedded RTS0 signature. The driver receives only supported code and validated bindings.
 
 Translated compute requests with default node and flags use the device's D3D12 Pipeline Library. Its name covers the serialized host root and signed host code. The process cache additionally checks the descriptor fingerprint. The synchronous entry initializes the library without starting a worker pool. Its disk cache is scoped to the runtime build, hardware and driver.

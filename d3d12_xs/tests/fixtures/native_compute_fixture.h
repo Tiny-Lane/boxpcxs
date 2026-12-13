@@ -9,6 +9,31 @@
 
 namespace pc_compat::test_fixtures {
 
+inline std::vector<uint8_t> PackNativeShader(const std::vector<uint32_t>& raw, uint32_t stage)
+{
+    using Word = uint32_t;
+    std::unique_ptr<libdeflate_compressor, decltype(&libdeflate_free_compressor)>
+        compressor(libdeflate_alloc_compressor(1), libdeflate_free_compressor);
+    if (!compressor) return {};
+    const size_t bytes = raw.size()*4;
+    constexpr Word header = 44 + 48 + 24;
+    std::vector<uint8_t> blob(header + libdeflate_zlib_compress_bound(compressor.get(), bytes));
+    const size_t packed = libdeflate_zlib_compress(compressor.get(), raw.data(), bytes,
+        blob.data() + header, blob.size() - header);
+    if (!packed) return {};
+    const Word size = static_cast<Word>(packed);
+    blob.resize(header + size);
+    const Word words[]{
+        0x43425844, 0,0,0,0, 1, header + size, 1, 36, 0x4c495844, 72 + size,
+        (stage << 16) | 0x60, 0, 0x4c495844, 0x100, 0, 0,
+        0x54414458, 1, 36, 13, 48, 24 + size,
+        0x48434258, 3, size, 0, static_cast<Word>(bytes), 0
+    };
+    static_assert(sizeof(words) == header);
+    std::memcpy(blob.data(), words, header);
+    return blob;
+}
+
 // Synthetic one-thread program. The literal and register are independent of
 // any title. The descriptor lives at the start of table 0 in user SGPR 4.
 inline std::vector<uint8_t> NativeStoreShader(uint32_t value, uint32_t reg, bool badOpcode = false,
@@ -44,26 +69,7 @@ inline std::vector<uint8_t> NativeStoreShader(uint32_t value, uint32_t reg, bool
     std::memcpy(p + used/4, access, sizeof(access));
     std::memcpy(p + code/4, instructions, sizeof(instructions));
 
-    std::unique_ptr<libdeflate_compressor, decltype(&libdeflate_free_compressor)>
-        compressor(libdeflate_alloc_compressor(1), libdeflate_free_compressor);
-    if (!compressor) return {};
-    const size_t bytes = raw.size()*4;
-    constexpr Word header = 44 + 48 + 24;
-    std::vector<uint8_t> blob(header + libdeflate_zlib_compress_bound(compressor.get(), bytes));
-    const size_t packed = libdeflate_zlib_compress(compressor.get(), raw.data(), bytes,
-        blob.data() + header, blob.size() - header);
-    if (!packed) return {};
-    const Word size = static_cast<Word>(packed);
-    blob.resize(header + size);
-    const Word words[]{
-        0x43425844, 0,0,0,0, 1, header + size, 1, 36, 0x4c495844, 72 + size,
-        0x50060, 0, 0x4c495844, 0x100, 0, 0,
-        0x54414458, 1, 36, 13, 48, 24 + size,
-        0x48434258, 3, size, 0, static_cast<Word>(bytes), 0
-    };
-    static_assert(sizeof(words) == header);
-    std::memcpy(blob.data(), words, header);
-    return blob;
+    return PackNativeShader(raw, 5);
 }
 
 // Add independent guest reflection. The table register is intentionally

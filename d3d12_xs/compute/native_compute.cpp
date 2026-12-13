@@ -1,11 +1,6 @@
 #include "compute_internal.h"
 #include "../../common/sha256.h"
-#include "../translated/compute_shader_compiler.h"
-#include "../../third_party/libdeflate/include/libdeflate.h"
-
-#include <functional>
-#include <mutex>
-#include <unordered_map>
+#include "../translated/native_program.h"
 
 namespace pc_compat::compute_detail {
 namespace {
@@ -21,39 +16,23 @@ struct ComputeProgram {
     bool indexed = false;
 };
 
-// FSSM offsets are relative to the payload, never the compressed stream.
-// This frontend accepts one compute record, with no other hardware stages.
-bool Decode(Bytes stream, ComputeProgram& ir)
+bool Decode(const native_shader::Program& program, ComputeProgram& ir)
 {
-    uint32_t version = 0;
-    uint64_t length = 0, slots = 0, record = 0;
-    if (stream.size() < 16 || std::memcmp(stream.data(), "FSSM", 4) ||
-        !ReadPod(stream, 4, version) || version != 0x101 ||
-        !ReadPod(stream, 8, length) || length != stream.size() - 16) return false;
-    const Bytes p = stream.subspan(16);
-    if (!ReadPod(p, 0, slots) || slots != 6 || !ReadPod(p, 96, record) ||
-        record < 104 || !ContainsRange(p.size(), record, 136)) return false;
-    for (size_t i : {8, 16, 24, 32, 40, 48, 72}) {
-        uint64_t other = 0;
-        if (!ReadPod(p, i, other) || other != 0xdeadbeefdeadbeefull) return false;
-    }
-    uint64_t start = 0, size = 0, layout = 0, used = 0;
-    UINT ranges = 0, resources = 0, lds = 0;
+    const auto p = program.payload;
+    const auto record = program.record;
+    const auto code = program.code;
+    const auto size = code.size();
+    const auto resources = program.resources;
+    uint64_t start = 0, layout = 0, used = 0;
+    UINT ranges = 0;
+    if (!ReadPod(program.io, 40, ir.group)) return false;
     ReadPod(p, record, start);
-    ReadPod(p, record + 8, size);
     ReadPod(p, record + 40, layout);
     ReadPod(p, record + 48, used);
     ReadPod(p, record + 56, ranges);
-    ReadPod(p, record + 60, resources);
-    ReadPod(p, record + 76, lds);
-    ReadPod(p, record + 124, ir.group);
     const auto [x, y, z] = ir.group;
-    if (!x || !y || !z || x > 1024 || y > 1024 || z > 64 || x*y*z > 1024 || lds ||
-        !size || size % 4 || start < record + 136 || !ContainsRange(p.size(), start, size) ||
-        (ranges && !ContainsRange(p.size(), layout, ranges * 20ull)) ||
-        (resources && !ContainsRange(p.size(), used, resources * 20ull))) return false;
+    if (!x || !y || !z || x > 1024 || y > 1024 || z > 64 || x*y*z > 1024) return false;
 
-    const Bytes code = p.subspan(start, size);
     std::array<UINT, 256> vgpr{};
     std::array<bool, 256> initialized{};
     bool highZero = false, loading = false, ready = false, ended = false;
@@ -65,11 +44,7 @@ bool Decode(Bytes stream, ComputeProgram& ir)
         } else if (op == 0xbf810000) {
             ended = true;
         } else if ((op & 0xffff0000) == 0xd5800000) {
-            // Extended v_nop can carry a literal in the ignored operands.
-            if (!ReadPod(code, at + 4, operand)) return false;
-            at += 4;
-            if ((operand & 511) == 255 || ((operand >> 9) & 511) == 255 ||
-                ((operand >> 18) & 511) == 255) at += 4;
+            if (!native_shader::SkipVectorNop(code, at)) return false;
         } else if ((op & 0xffff0000) == 0xbfa00000 || (op & 0xffff0000) == 0xbf800000) {
             continue; // s_inst_prefetch / s_nop have no value result
         } else if (op == 0xbe850380) {
@@ -180,32 +155,6 @@ std::string Emit(const ComputeProgram& ir)
     return text + "}";
 }
 
-// Key by the entire normalized input to DXC. This cache contains signed
-// bytes only. Root compatibility is checked for every PSO, even on a hit.
-HRESULT Compile(const std::string& source, bool indexed, HostCode& out)
-{
-    // Serialize identical misses, without blocking unrelated hits behind
-    // a single DXC call. No background workers are needed.
-    struct Shard {
-        std::mutex mutex;
-        std::unordered_map<std::string, HostCode> entries;
-    };
-    static std::array<Shard, 4> shards;
-    auto& shard = shards[std::hash<std::string>{}(source) % shards.size()];
-    std::lock_guard lock(shard.mutex);
-    auto& cache = shard.entries;
-    if (const auto it = cache.find(source); it != cache.end()) {
-        out = it->second;
-        return S_OK;
-    }
-    auto code = std::make_shared<std::vector<uint8_t>>();
-    const auto hr = translated_shader_cache::owned_cpp_compute::CompileComputeSource(source, indexed, *code);
-    if (FAILED(hr)) return hr;
-    if (cache.size() >= 32) cache.erase(cache.begin());
-    cache.emplace(source, code);
-    out = std::move(code);
-    return S_OK;
-}
 } // namespace
 
 HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chunks, Bytes root,
@@ -213,28 +162,18 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
 {
     namespace cache = translated_shader_cache;
     const Bytes part = chunks.dxilChunk;
-    NativePayload blob{};
-    UINT program = 0, magic = 0, directoryStart = 0;
-    if (root.empty() || !ReadPod(part, 0, program) || (program >> 16) != 5 ||
-        !ReadPod(part, 8, magic) || magic != 0x4c495844 ||
-        !ReadPod(part, 32, directoryStart) || directoryStart != 36 ||
-        InspectNativeDirectory(part, &blob) != ComputeBytecodeFormat::ScarlettNativeProgram)
-        return DXGI_ERROR_UNSUPPORTED;
-    std::unique_ptr<libdeflate_decompressor, decltype(&libdeflate_free_decompressor)>
-        decoder(libdeflate_alloc_decompressor(), libdeflate_free_decompressor);
-    if (!decoder) return E_OUTOFMEMORY;
-    std::vector<uint8_t> bytes(blob.unpacked);
-    size_t consumed = 0;
+    if (root.empty()) return DXGI_ERROR_UNSUPPORTED;
+    native_shader::Program program{};
+    const auto unpacked = native_shader::Unpack(part, native_shader::Stage::Compute, program);
+    if (FAILED(unpacked)) return unpacked;
     ComputeProgram ir{};
-    if (libdeflate_zlib_decompress_ex(decoder.get(), part.data() + blob.offset, blob.packed,
-            bytes.data(), bytes.size(), &consumed, nullptr) != LIBDEFLATE_SUCCESS ||
-        consumed != blob.packed || !Decode(bytes, ir) ||
+    if (!Decode(program, ir) ||
         (inspection.guestThreadGroupDimensions != std::array<UINT, 3>{} &&
          inspection.guestThreadGroupDimensions != ir.group) ||
         !ResolveStore(chunks.psv0Chunk, root, ir)) return DXGI_ERROR_UNSUPPORTED;
 
     HostCode host;
-    const auto hr = Compile(Emit(ir), ir.indexed, host);
+    const auto hr = native_shader::Compile(Emit(ir), native_shader::Stage::Compute, ir.indexed, host);
     if (FAILED(hr)) return hr;
     out.code = {host, *host};
     if (ir.indexed) {

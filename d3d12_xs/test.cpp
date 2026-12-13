@@ -4,6 +4,7 @@
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
 #include "tests/fixtures/native_compute_fixture.h"
+#include "tests/fixtures/native_graphics_fixture.h"
 #include "translated/translated_root_indexed_views.h"
 
 #include <dxgi1_4.h>
@@ -1450,6 +1451,38 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     }
     const bool streamPassed = hr == S_OK && pipeline;
     pipeline.Reset();
+
+    using pc_compat::test_fixtures::NativeGraphicsShader;
+    const auto nativeVs = NativeGraphicsShader(true, false);
+    put(0x18, D3D12_SHADER_BYTECODE{nativeVs.data(), nativeVs.size()});
+    for (int i = 0; i < 3; ++i) {
+        const auto nativePs = NativeGraphicsShader(false, i == 1, i == 0);
+        put(0x30, D3D12_SHADER_BYTECODE{nativePs.data(), nativePs.size()});
+        const auto original = bytes;
+        const auto status = create(device, &stream, IID_PPV_ARGS(&pipeline));
+        if (original != bytes || (i == 0 ? (status != DXGI_ERROR_UNSUPPORTED || pipeline) :
+                (FAILED(status) || !pipeline || !pc_compat::test_fixtures::CheckNativeColor(
+                    pipeline.Get(), root.Get(), i == 1 ? 0xff00ff00u : 0xff0000ffu)))) {
+            std::fprintf(stderr, "FAIL: native graphics PSO and color readback %d hr=0x%08lX\n", i, status);
+            return false;
+        }
+        pipeline.Reset();
+    }
+    const auto varyingVs = NativeGraphicsShader(true, false, false, 3);
+    put(0x18, D3D12_SHADER_BYTECODE{varyingVs.data(), varyingVs.size()});
+    for (UINT row : {2u, 3u}) {
+        const auto varyingPs = NativeGraphicsShader(false, false, false, static_cast<uint8_t>(row));
+        put(0x30, D3D12_SHADER_BYTECODE{varyingPs.data(), varyingPs.size()});
+        const auto status = create(device, &stream, IID_PPV_ARGS(&pipeline));
+        if (row == 2 ? (status != DXGI_ERROR_UNSUPPORTED || pipeline) :
+            (FAILED(status) || !pipeline || !pc_compat::test_fixtures::CheckNativeColor(pipeline.Get(),root.Get(),0))) {
+            std::fprintf(stderr,"FAIL: varying row %u graphics PSO and readback hr=0x%08lX\n",row,status);
+            return false;
+        }
+        pipeline.Reset();
+    }
+    put(0x18, D3D12_SHADER_BYTECODE{vsBytes.data(), vsBytes.size()});
+    std::puts("PASS: native VS/PS patched exports, 8x8 colors, interpolated gradient and invalid linkage");
 
     // Exercise both stream orders with an integer attachment sharing RT0's
     // blend state. The caller's stream must remain valid for repeated use.

@@ -101,6 +101,8 @@ $dllDirectSources = @(
     '..\compute\dxbc_bitcode_parser.cpp',
     '..\compute\compute_shader_inspector.cpp',
     '..\compute\native_compute.cpp',
+    '..\translated\native_program.cpp',
+    '..\translated\native_graphics.cpp',
     '..\compute\compute_root_signature.cpp',
     '..\compute\rdna2_detile_cs.cpp',
     '..\scarlett_present.cpp',

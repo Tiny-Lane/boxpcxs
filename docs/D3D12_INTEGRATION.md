@@ -241,11 +241,25 @@ type and space. The host root passes a heap byte offset to SM 6.6. The
 descriptor bridge publishes the guest stride alongside the normalized RAW
 view. At dispatch the recorder checks this exact lease, stride, access extent
 and counter absence. An incompatible view fails Close before submission.
-The signed DXIL cache uses the entire generated source and the PSO lookup
-uses the actual host root and DXIL. The proxy retains the guest descriptor.
-General arithmetic, branches, image sampling and native
-graphics stages remain unsupported. The build uses the pinned Windows SDK
-10.0.28000.0 x64 DXC and validator at runtime for new source variants.
+The [native program reader](../d3d12_xs/translated/native_program.cpp)
+checks the compressed length, stage directory, executable bounds and
+resource tables for compute, vertex and pixel shaders. The signed DXIL
+cache uses the generated source, stage and heap indexing mode. The compute
+PSO lookup uses the actual host root and DXIL. The proxy retains the guest
+descriptor. New variants use the Windows SDK 10.0.28000.0 x64 DXC and validator.
+
+[Native graphics](../d3d12_xs/translated/native_graphics.cpp) supports a
+restricted resource-free VS/PS pair in the graphics stream. It derives
+positions from vertex ID, links a single perspective varying by row,
+applies the full-width color export patch and emits a floating-point target.
+The two compiled blobs remain live across driver retries. A vertex-only
+pass requires a depth format and zero color targets. Unsupported resources,
+mesh programs, branches and unknown instructions still reject the stream.
+
+Run `scarlett_pipeline_stream` to validate real PSO creation, two uniform
+colors and an interpolated 8×8 gradient on the GPU. The fixture uses the
+native PSO unwrapped from the graphics proxy. It also tests invalid export
+offsets and mismatched signature rows. Title submission is checked separately.
 
 Run the GPU case `wide_table_gpu_readback` for a synthetic compressed store,
 invalid zlib, unknown instruction, root mismatch, and two different values

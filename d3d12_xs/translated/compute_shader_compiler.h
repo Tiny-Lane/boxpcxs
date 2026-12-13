@@ -16,7 +16,7 @@
 namespace pc_compat::translated_shader_cache::owned_cpp_compute {
 
 // Input must be generated from the checked instruction IR, never guest text.
-HRESULT CompileComputeSource(std::string_view source, bool heapIndexed, std::vector<uint8_t>& dxil) noexcept;
+HRESULT CompileNativeSource(std::string_view source, const wchar_t* profile, std::vector<uint8_t>& dxil) noexcept;
 
 // The opt-in internal trial owns one exact shader and its fixed t0/u0 root.
 // Counts are attempts in this call; on failure both byte vectors stay empty.

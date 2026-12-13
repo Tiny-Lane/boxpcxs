@@ -778,7 +778,7 @@ try {
 }
 #endif
 
-static HRESULT CompileCompute(std::string_view hlsl, const wchar_t* entry, const wchar_t* profile,
+static HRESULT CompileChecked(std::string_view hlsl, const wchar_t* entry, const wchar_t* profile,
     std::vector<std::uint8_t>& out) noexcept
 try {
     // Keep a prior allocation alive until after compiling even if hlsl aliases it.
@@ -826,15 +826,15 @@ try {
     return E_FAIL;
 }
 
-HRESULT CompileComputeSource(std::string_view source, bool heapIndexed, std::vector<uint8_t>& dxil) noexcept
+HRESULT CompileNativeSource(std::string_view source, const wchar_t* profile, std::vector<uint8_t>& dxil) noexcept
 {
-    return CompileCompute(source, L"main", heapIndexed ? L"cs_6_6" : L"cs_6_0", dxil);
+    return CompileChecked(source, L"main", profile, dxil);
 }
 
 #if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
 HRESULT CompileDepthSeedFloat32(std::string_view hlsl, std::vector<std::uint8_t>& out) noexcept
 {
-    return CompileCompute(hlsl, L"SeedFloat32", L"cs_6_0", out);
+    return CompileChecked(hlsl, L"SeedFloat32", L"cs_6_0", out);
 }
 #endif
 

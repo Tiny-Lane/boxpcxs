@@ -1,5 +1,6 @@
 #include "device_internal.h"
 #include "../../compute/compute_internal.h"
+#include "../../translated/native_program.h"
 #include "../queue_state/queue_async_sync.h"
 #include "../../../common/pc_compat_config.h"
 #include "../../../common/pc_compat_hash.h"
@@ -754,6 +755,8 @@ static_assert(static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2)
 
 struct TranslatedScarlettSubobjectStream {
     std::vector<uint8_t> desktopBytes;
+    // Stream bytecode points into these buffers through all driver attempts.
+    native_shader::HostCode vertex, pixel;
     ID3D12RootSignature* rootSignature = nullptr;
     uint8_t renderFlags = 0u;
     bool hasComputeShader = false;
@@ -815,6 +818,8 @@ bool TranslateScarlettPipelineStateStream(
         D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
     D3D12_BLEND_DESC blend{};
     D3D12_RT_FORMAT_ARRAY rts{};
+    UINT vsRow = UINT_MAX, psRow = UINT_MAX;
+    bool desktopShader = false;
     bool hasBlend = false;
     D3D12_RASTERIZER_DESC rasterizer{
         D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE,
@@ -948,7 +953,14 @@ bool TranslateScarlettPipelineStateStream(
                 D3D12_SHADER_BYTECODE bc{};
                 std::memcpy(&bc, payloadPtr, sizeof(bc));
                 if (bc.BytecodeLength > 0u) {
-                    if (!IsDesktopDxbcOrDxilBytecode(bc)) return false;
+                    if (!IsDesktopDxbcOrDxilBytecode(bc)) {
+                        const bool vertex = rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;
+                        if (!vertex && rawTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) return false;
+                        auto& host = vertex ? out.vertex : out.pixel;
+                        const auto stage = vertex ? native_shader::Stage::Vertex : native_shader::Stage::Pixel;
+                        if (host || !native_shader::TranslateGraphics(bc, stage, host, vertex ? vsRow : psRow)) return false;
+                        bc = {host->data(), host->size()};
+                    } else desktopShader = true;
                     out.hasAnyShader = true;
                     if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) {
                         out.hasComputeShader = true;
@@ -1100,6 +1112,28 @@ bool TranslateScarlettPipelineStateStream(
                     return appendDesktop(tag, &state, sizeof(T), alignof(T));
                 })) {
             return false;
+        }
+    }
+    // Link by the guest signature row even when stages arrive out of order.
+    // A depth-only pass can omit its PS. Mixed stages and integer exports
+    // require additional signature and format validation.
+    if (out.vertex || out.pixel) {
+        if (!out.vertex || desktopShader || !out.rootSignature ||
+            (psRow != UINT_MAX && vsRow != psRow)) return false;
+        if (!out.pixel) return !rts.NumRenderTargets && dsvFormat != DXGI_FORMAT_UNKNOWN;
+        if (rts.NumRenderTargets != 1) return false;
+        switch (rts.RTFormats[0]) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R8_UNORM:
+            break;
+        default: return false;
         }
     }
     return !out.desktopBytes.empty();
