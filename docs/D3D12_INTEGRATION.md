@@ -288,7 +288,7 @@ published in the access summary.
 
 Comparisons can update a predicate or narrow the active lane mask. Saving,
 inverting and restoring that mask controls vector writes. Constant SCC
-back-edges expand only within a straight-line block, at most 64 repeats
+back-edges expand across resolved forward joins, at most 64 repeats
 per program. Each iteration resolves M0-relative reads against the new
 induction value. Scalar countdown, sentinel, VCC and saved-EXEC loops run in lockstep
 across the group. Each wave that finishes parks at its exit until every
@@ -307,7 +307,10 @@ For a full single-wave group, swizzle and constant-index lane reads share
 a snapshot per source register version, indexed by guest group index. The
 test exchanges adjacent red channels and broadcasts green from lane 63.
 An independent 8×8 integer readback covers sparse tables, offset gather,
-relative reads, carry, register exchange and packed output. Invalid loop
+relative reads, carry, register exchange and packed output. A separate
+readback checks M0-relative destination writes across a loop join,
+separately rounded MAD products and a padded SDWA byte. Counted data
+after a double S_ENDPGM must end at another S_ENDPGM. Invalid loop
 targets, nontermination and incompatible views are negative cases.
 
 The [native program reader](../d3d12_xs/translated/native_program.cpp)

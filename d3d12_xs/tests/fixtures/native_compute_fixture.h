@@ -419,4 +419,17 @@ inline std::vector<uint8_t> BallotLoopShader(UINT compareStore=0xd8c00000)
     },9,128,512,1);
 }
 
+// Revisit a forward join with M0 = 0 and 1. The two destination words
+// must remain independent after packing a converted integer into byte 3.
+inline std::vector<uint8_t> RelativePackShader(UINT sdwa=0x00060303, UINT count=2)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0x7e080214,0xbe950380,
+        0xb5950000,0xbf850001,0x7e100280,0xbefc0315,0x7e108504,
+        0x81158115,0xbf068215,0xbf84fff8,
+        0x7e060a9f,0xd5410003,0x03c1e503,0x7e100ef9,sdwa,
+        0xe0740000,0x80040800,0xbf810000,0xbf810000,count,0,1
+    });
+}
+
 } // namespace pc_compat::test_fixtures

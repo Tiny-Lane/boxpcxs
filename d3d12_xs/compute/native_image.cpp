@@ -563,6 +563,18 @@ struct Emitter {
         const UINT scale = extended ? (arg>>27)&3 : 0;
         if (extended && (op&0x7800)) return false;
         const bool single = unary || (kind>=0x180 && kind<0x200);
+        if (unary && a==249 && (kind==0x187 || kind==0x188)) {
+            // SDWA, DWORD source with DST_UNUSED_PAD. The selected byte
+            // or halfword receives the low result bits, other bits clear.
+            const UINT extra=Next(), select=(extra>>8)&7;
+            if ((extra&~0x7ffu)!=0x60000 || select>=6) return false;
+            const bool byte=select<4;
+            const auto input="asfloat("+Read(256+(extra&255),0)+")";
+            const auto cast=kind==0x187 ? "uint("+input+")" : "asuint(int("+input+"))";
+            Put(dst,"("+cast+"&"+Bits(byte ? 255 : 65535)+")<<"+
+                Bits(byte ? select*8 : (select-4)*16),true);
+            return valid;
+        }
         if (extended && single && (b || c || (absMask&6) || (neg&6))) return false;
         const UINT literal = (a==255 || (extended && (b==255 || c==255)) || kind==0x12d) ? Next() : 0;
         auto value = [&](UINT src, UINT bit) {
@@ -587,6 +599,13 @@ struct Emitter {
             return valid;
         }
         const auto first = value(a,1);
+        if (kind==0x1c2) {
+            // V_MOVRELD only redirects the destination. An unknown M0
+            // cannot justify marking any particular register as written.
+            if (a<256 || !state.m0 || *state.m0>=256-dst || absMask || neg || clamp || scale) return false;
+            Put(dst+*state.m0,first,state.packed[a-256]);
+            return valid;
+        }
         if (kind==0x1e5) {
             if (a<256 || !state.v[a-256] || !state.v[dst] || absMask || neg || clamp || scale) return false;
             const auto saved="swap"+to_string(temp++);
@@ -599,7 +618,7 @@ struct Emitter {
         const auto uniform = [&](UINT reg) { return reg<256 || state.uniform[reg-256]; };
         const bool uniformInputs = !masked && uniform(a) &&
             (single || uniform(extended ? b : 256+((op>>9)&255))) &&
-            (kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
+            (kind!=0x141 && kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
             (kind!=0x11f && kind!=0x12b || state.uniform[dst]);
         if (kind==0x181) {
             if (clamp || scale || absMask || neg) return false;
@@ -743,10 +762,19 @@ struct Emitter {
             if (extended || a==255) return false;
             expr="mad("+x+","+y+",asfloat("+Bits(literal)+"))";
             break;
+        case 0x141: {
+            // V_MAD rounds the product separately from the sum. Do not
+            // let DXC fuse the two steps into a single V_FMA.
+            const auto product="product"+to_string(temp++);
+            body+="precise float "+product+"="+x+"*"+y+";\n";
+            expr=product+"+asfloat("+value(c,4)+")";
+            break;
+        }
         case 0x14b: expr="mad("+x+","+y+",asfloat("+value(c,4)+"))"; break;
         case 0x151: expr="min(min("+x+","+y+"),asfloat("+value(c,4)+"))"; break;
         case 0x154: expr="max(max("+x+","+y+"),asfloat("+value(c,4)+"))"; break;
         case 0x157: expr="median3("+x+","+y+",asfloat("+value(c,4)+"))"; break;
+        case 0x185: expr="float(asint("+first+"))"; break;
         case 0x186: expr="float("+first+")"; break;
         case 0x187: case 0x188:
             if (clamp || scale) return false;
@@ -897,16 +925,23 @@ struct Emitter {
     {
         const UINT kind = (op>>16)&127;
         if (op&0x8000) {
-            // Expand only a straight-line loop with a constant SCC. Each
+            // Expand loops with a constant SCC and resolved joins. Each
             // pass re-evaluates the induction SGPR and any M0-relative reads.
             // Other back edges must match a checked structured loop.
             const size_t delta=65536-(op&65535);
             if (delta<=pc && !loops.empty() && pc-delta==loops.back().updatePc)
                 return CloseLoop(pc-delta,kind);
             if ((kind!=4 && kind!=5) || state.knownScc<0 ||
-                delta>pc || pc-delta<blockStart || !boundaries[pc-delta]) return false;
+                delta>pc || !boundaries[pc-delta]) return false;
+            if (pc-delta<blockStart && (!loops.empty() || !targets.empty() || earlyExit)) return false;
             if (state.knownScc==int(kind&1)) {
                 if (++repeats>64) return false;
+                if (pc-delta<blockStart) {
+                    EndBlock();
+                    // A forward jump taken in the previous iteration
+                    // must not suppress the next iteration's first block.
+                    body+="jump="+to_string(pc-delta)+"u;\n";
+                }
                 pc-=delta;
             }
             return true;
@@ -1090,6 +1125,16 @@ struct Emitter {
             body += S(dst)+"="+Bits(bits)+";\n";
             return true;
         }
+        if ((op>>23)==0x16b || (op>>23)==0x16d) {
+            const UINT reg=(op>>16)&127, limit=op&65535;
+            const bool greater=(op>>23)==0x16b;
+            if (reg>=106) return false;
+            UINT word=0;
+            state.knownScc=state.Constant(reg,0,word) ? int(greater ? word>limit : word<limit) : -1;
+            state.scc=state.uniformScc=true;
+            body+="scc="+Read(reg,0)+(greater ? ">" : "<")+Bits(limit)+";\n";
+            return valid;
+        }
         if ((op&0xff80ff00)==0xbe801300) {
             const UINT dst=(op>>16)&127, src=op&255;
             if (dst>=106) return false;
@@ -1211,6 +1256,16 @@ struct Emitter {
             if (headers.contains(pc) && !OpenLoop(pc,pc,0,false)) return false;
             const UINT op = Next();
             if (ended) {
+                // A counted data block may follow a second S_ENDPGM.
+                // Validate the terminator and its extent before skipping
+                // any data, and never permit a branch into the trailer.
+                if (op==0xbf810000) {
+                    UINT count=Next(), end=0;
+                    if (!valid || !count || count>boundaries.size()-pc ||
+                        !ReadPod(program.code,(pc+count)*4,end) || end!=0xbf810000) return false;
+                    pc+=count+1;
+                    continue;
+                }
                 if (op!=0xbf9f0000) return false;
                 continue;
             }
