@@ -22,48 +22,22 @@ param(
     [string[]]$TestArgs = @(),
     [string]$VsInstallPath,
     [string]$VcVars,
-    [switch]$OwnedCppComputePilot,
-    [switch]$DepthBlitIrProof,
-    [switch]$HostShaderProof
+    [switch]$DepthBlitIrProof
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# This isolated candidate is used only by the owned C++ compute fixture.
-# Do not offer its private hook in the deployable/default DLL or run suites.
-if ($OwnedCppComputePilot) {
-    if ($Clean -or $Deploy -or $SkipBuild -or $BuildTestsOnly -or $Tests -or
-        $ListTests -or $ShowManifest -or $RequireGpu -or $RequireXmem -or $RequireSdk -or
-        $PSBoundParameters.ContainsKey('TestArgs') -or $PSBoundParameters.ContainsKey('Gate')) {
-        throw '-OwnedCppComputePilot builds only the isolated pilot DLL; no clean, deployment, or test options.'
-    }
-    $SkipTests = $true
-}
-
 # Build only the existing GPU oracle against the optional production depth-blit
 # IR producer. This choice never deploys, launches a test, or replaces a DLL.
 if ($DepthBlitIrProof) {
-    if ($OwnedCppComputePilot -or $Clean -or $Deploy -or $SkipBuild -or $SkipTests -or
+    if ($Clean -or $Deploy -or $SkipBuild -or $SkipTests -or
         $Tests -or $ListTests -or $ShowManifest -or $RequireGpu -or $RequireXmem -or $RequireSdk -or
         $PSBoundParameters.ContainsKey('TestArgs') -or $PSBoundParameters.ContainsKey('Gate') -or $Jobs -gt 8) {
         throw '-DepthBlitIrProof builds only the isolated depth oracle (up to eight jobs), with no deployment or run options.'
     }
     $BuildTestsOnly = $true
     $Tests = @('d3d12_xs_binding_uma_coherency_test.exe')
-}
-
-# The isolated normal host-shader build never deploys or starts any fixture.
-if ($HostShaderProof) {
-    if ($OwnedCppComputePilot -or $DepthBlitIrProof -or $Clean -or $Deploy -or $SkipBuild -or
-        $SkipTests -or $Tests -or $ListTests -or $ShowManifest -or $RequireGpu -or $RequireXmem -or
-        $RequireSdk -or $PSBoundParameters.ContainsKey('TestArgs') -or
-        $PSBoundParameters.ContainsKey('Gate') -or $Jobs -gt 8) {
-        throw '-HostShaderProof is only for a fresh normal build of the shim and its focused fixture targets (up to eight jobs).'
-    }
-    $BuildTestsOnly = $true
-    $Tests = @('d3d12_xs_test.exe', 'd3d12_xs_shader_contract_test.exe',
-        'd3d12_xs_pso_pipeline_test.exe', 'd3d12_xs_recording_cpu_test.exe')
 }
 
 $compatRoot = Split-Path -Parent $PSScriptRoot
@@ -290,15 +264,12 @@ if ($PSBoundParameters.ContainsKey('TestArgs') -and (-not $Tests -or $selectedTe
     throw '-TestArgs requires exactly one test target in -Tests.'
 }
 
-$buildDirName = if ($OwnedCppComputePilot) { 'build_ninja_compute_bridge' } elseif ($DepthBlitIrProof) {
+$buildDirName = if ($DepthBlitIrProof) {
     'build_ninja_depth_blit_ir'
-} elseif ($HostShaderProof) { 'build_ninja_host_shader' } else { 'build_ninja' }
+} else { 'build_ninja' }
 $buildDir = Join-Path $PSScriptRoot $buildDirName
 if ($DepthBlitIrProof -and (Test-Path -LiteralPath $buildDir)) {
     throw 'Depth-blit IR proof output must be a fresh isolated directory.'
-}
-if ($HostShaderProof -and (Test-Path -LiteralPath $buildDir)) {
-    throw 'Host-shader proof output must be a fresh isolated directory.'
 }
 $buildDll = -not $BuildTestsOnly -and -not $Tests
 $testsNeedDll = @($selectedTests | Where-Object { $_['RuntimeDll'] }).Count -gt 0
@@ -416,26 +387,13 @@ foreach ($libName in $staticLibs.Keys) {
 }
 
 $dllDirectObjs = [System.Collections.Generic.List[string]]::new()
-$ownedComputeFlags = '/DPC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT=1 /I..\..'
-$ownedComputeRuntimeSources = @('..\translated\translated_pipeline_library.cpp',
-    '..\core\device\device_pso_creation.cpp')
 foreach ($src in $dllDirectSources) {
-    if ($OwnedCppComputePilot -and $src -in $ownedComputeRuntimeSources) {
-        $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $src -ExtraCflags $ownedComputeFlags))
-    } else {
-        $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $src))
-    }
+    $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $src))
 }
 
-# The validated DXC backend is shared. Only the pilot exposes its fixture.
-$compilerFlags = if ($DepthBlitIrProof) { $depthBlitIrFlags } elseif ($OwnedCppComputePilot) { $ownedComputeFlags } else { '/I..\..' }
+# Native translation and the depth oracle share the validated DXC backend.
+$compilerFlags = if ($DepthBlitIrProof) { $depthBlitIrFlags } else { '/I..\..' }
 $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath '..\translated\compute_shader_compiler.cpp' -ExtraCflags $compilerFlags))
-if ($OwnedCppComputePilot) {
-    foreach ($pilotSrc in @('..\translated\compute_pso.cpp', '..\translated\pso_cache_record.cpp')) {
-        $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $pilotSrc -ExtraCflags $ownedComputeFlags))
-    }
-}
-
 if ($DepthBlitIrProof) {
     $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath '..\translated\depth_blit_shader_ir.cpp' -ExtraCflags $depthBlitIrFlags))
 }

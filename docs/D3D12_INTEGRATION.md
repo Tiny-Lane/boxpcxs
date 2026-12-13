@@ -320,9 +320,10 @@ repeats the first input after the second to check reuse against GPU output.
 It also rewrites one heap slot across RAW and structured views, checks
 nonzero byte offsets and rejects an incorrect stride and a truncated UAV.
 
-The isolated compiler tests cover additional authored inputs. Run private compute and graphics disk fixtures from their isolated
-output directory. The compute fixture expects a pilot-run subdirectory and
-the graphics fixture expects its case directory directly underneath it.
+Both GPU cases use the ordinary runtime build. Select the test executable
+and the case through `build.ps1 -Tests` and `-TestArgs`. The compute and
+graphics entry points take their inputs through the same device ABI used
+by the runner.
 
 The GDKX extended graphics and compute creation slots (0x1E0 and 0x1F0)
 validate descriptor tags, counts and active payloads before creating a PSO.

@@ -8,13 +8,6 @@
 #include "../../../common/sha256.h"
 #include "../../scarlett_sync_diagnostics.h"
 
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-#include "../../translated/compute_shader_compiler.h"
-#include <bit>
-#include <optional>
-#include <string_view>
-#endif
-
 #include <array>
 #include <climits>
 #include <cstdio>
@@ -52,7 +45,6 @@ uint8_t ComputeScarlettPsoRenderFlags(
     }
     return flags;
 }
-
 
 // GDKX 261000 extended PSO descriptors contain a UINT tag followed by
 // a 4-byte-aligned union. Only the active union member is inspected.
@@ -1274,54 +1266,6 @@ bool ScarlettDevice::TryUnwrapComputePageable(
     return true;
 }
 
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-namespace {
-
-namespace owned_cs = pc_compat::translated_shader_cache::owned_cpp_compute;
-
-enum StandardComputeCounter : std::uint32_t {
-    StandardEntered, StandardSelectedSource, StandardNativeFromSource, StandardNativeFromCaller,
-    StandardCallerDescriptorUnchanged, StandardLower, StandardCompile, StandardValidate,
-    StandardProxyPublished, StandardCount
-};
-constexpr std::uint32_t kUseOwnedComputeSource = 1;
-constexpr std::uint32_t kUseCallerComputeSource = 2;
-
-// This opt-in is an explicit per-call capability owned by the in-process
-// fixture. It is not a guest shader convention, hash scanner or env toggle.
-struct StandardComputeFixture {
-    ScarlettDevice* device;
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC* descriptor;
-    std::uint32_t* counts;
-    bool useOwnedSource;
-    bool pending = true;
-};
-thread_local StandardComputeFixture* standardComputeFixture = nullptr;
-
-struct StandardComputeLease {
-    explicit StandardComputeLease(StandardComputeFixture& fixture) noexcept { standardComputeFixture = &fixture; }
-    ~StandardComputeLease() { standardComputeFixture = nullptr; }
-    StandardComputeLease(const StandardComputeLease&) = delete;
-    StandardComputeLease& operator=(const StandardComputeLease&) = delete;
-};
-
-bool ExactOwnedBytes(const void* data, std::size_t size, std::size_t expectedSize,
-                     std::string_view expectedSha) noexcept
-{
-    if (!data || size != expectedSize) return false;
-    char digest[65]{};
-    pc_compat::FormatHexLower(pc_compat::ComputeSha256Array(data, size), digest);
-    return expectedSha == digest;
-}
-
-constexpr std::string_view kOwnedFixtureShaderSha =
-    "4e9cc4ef39098842f777219e293f226cf7d33f9bcb89916c781f21f344faedfa";
-constexpr std::string_view kOwnedFixtureRootSha =
-    "3db18dd1eb35e5aaab15162649196b12815bafea8aad7722b7c2c2ecc2d2f811";
-
-} // namespace
-#endif
-
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
     ScarlettDevice* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID iid, void** out)
 {
@@ -1335,35 +1279,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
             effectiveDesc = &sanitized;
         }
     }
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-    auto* fixture = standardComputeFixture;
-    if (!fixture || !fixture->pending || fixture->device != self || fixture->descriptor != desc ||
-        !IsEqualIID(iid, __uuidof(ID3D12PipelineState))) {
-        fixture = nullptr;
-    }
-    std::optional<owned_cs::CompiledTrialRecipe> ownedRecipe;
-    D3D12_COMPUTE_PIPELINE_STATE_DESC ownedDesc{};
-    if (fixture) {
-        fixture->pending = false;
-        if (out) *out = nullptr;
-        ++fixture->counts[StandardEntered];
-        if (fixture->useOwnedSource) {
-            ++fixture->counts[StandardSelectedSource];
-            auto& recipe = ownedRecipe.emplace();
-            const HRESULT ownedHr = owned_cs::CompileFixedRecipe(recipe);
-            fixture->counts[StandardLower] = recipe.lowerCalls;
-            fixture->counts[StandardCompile] = recipe.compileCalls;
-            fixture->counts[StandardValidate] = recipe.validateCalls;
-            if (ownedHr != S_OK) return FAILED(ownedHr) ? ownedHr : E_FAIL;
-            if (!ExactOwnedBytes(recipe.signedDxil.data(), recipe.signedDxil.size(), 3136, kOwnedFixtureShaderSha) ||
-                !ExactOwnedBytes(recipe.serializedRoot.data(), recipe.serializedRoot.size(), 148, kOwnedFixtureRootSha))
-                return E_FAIL;
-            ownedDesc = *effectiveDesc;
-            ownedDesc.CS = {recipe.signedDxil.data(), recipe.signedDxil.size()};
-            effectiveDesc = &ownedDesc;
-        }
-    }
-#endif
     pc_compat::ComputeShaderInspection inspection{};
     if (effectiveDesc && effectiveDesc->CS.pShaderBytecode && effectiveDesc->CS.BytecodeLength) {
         try {
@@ -1390,16 +1305,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
         [&]() {
             queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
             nativePso.Reset();
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-            if (fixture) {
-                if (effectiveDesc == &ownedDesc) {
-                    ++fixture->counts[StandardNativeFromSource];
-                } else {
-                    ++fixture->counts[StandardNativeFromCaller];
-                    if (effectiveDesc == desc) ++fixture->counts[StandardCallerDescriptorUnchanged];
-                }
-            }
-#endif
             return self->desktop->CreateComputePipelineState(
                 effectiveDesc, IID_PPV_ARGS(nativePso.GetAddressOf()));
         });
@@ -1432,64 +1337,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
     }
     return hr;
 }
-
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-// Private candidate-only acceptance entry. The fixture constructs an ordinary
-// legal desktop descriptor and calls ID3D12Device::CreateComputePipelineState
-// on this module's own compatibility device. It never arms an arbitrary title
-// request, guesses binding metadata, or changes the existing ABI slots.
-extern "C" __declspec(dllexport) HRESULT WINAPI BoxPcXsRunStandardComputeFixtureV1(
-    ID3D12Device* wrappedDevice, std::uint32_t mode, const D3D12_SHADER_BYTECODE* shader,
-    const D3D12_SHADER_BYTECODE* rootBlob, std::uint32_t* counters, std::uint32_t capacity,
-    ID3D12RootSignature** outRoot, ID3D12PipelineState** outNative) noexcept
-{
-    if (outRoot) *outRoot = nullptr;
-    if (outNative) *outNative = nullptr;
-    if (!wrappedDevice || !shader || !rootBlob || !counters || capacity < StandardCount ||
-        !outRoot || !outNative || standardComputeFixture ||
-        (mode != kUseOwnedComputeSource && mode != kUseCallerComputeSource))
-        return E_INVALIDARG;
-    for (std::uint32_t i = 0; i < StandardCount; ++i) counters[i] = 0u;
-    if (!ExactOwnedBytes(shader->pShaderBytecode, shader->BytecodeLength, 3136, kOwnedFixtureShaderSha) ||
-        !ExactOwnedBytes(rootBlob->pShaderBytecode, rootBlob->BytecodeLength, 148, kOwnedFixtureRootSha))
-        return E_INVALIDARG;
-
-    // First check the slot before treating the explicit fixture's COM device
-    // as the implementation type. There are no calls on a foreign backend.
-    const auto* vtable = *reinterpret_cast<const FARPROC* const*>(wrappedDevice);
-    if (!vtable || vtable != GetScarlettDeviceVTable() ||
-        vtable[0x58 / sizeof(FARPROC)] != std::bit_cast<FARPROC>(&ScarlettDevice::CreateComputePipelineState))
-        return E_INVALIDARG;
-    auto* self = reinterpret_cast<ScarlettDevice*>(wrappedDevice);
-    if (!self->desktop || !self->computeRegistry) return E_INVALIDARG;
-
-    ComPtr<ID3D12RootSignature> root;
-    HRESULT hr = self->desktop->CreateRootSignature(0u, rootBlob->pShaderBytecode,
-        rootBlob->BytecodeLength, IID_PPV_ARGS(root.GetAddressOf()));
-    if (hr != S_OK || !root) return FAILED(hr) ? hr : E_FAIL;
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-    desc.pRootSignature = root.Get();
-    desc.CS = *shader;
-    StandardComputeFixture fixture{self, &desc, counters, mode == kUseOwnedComputeSource};
-    ComPtr<ID3D12PipelineState> proxy;
-    {
-        StandardComputeLease lease(fixture);
-        hr = wrappedDevice->CreateComputePipelineState(&desc, IID_PPV_ARGS(proxy.GetAddressOf()));
-    }
-    if (hr != S_OK || !proxy || fixture.pending) return FAILED(hr) ? hr : E_FAIL;
-    ID3D12Pageable* rawNative = nullptr;
-    if (!ScarlettDevice::TryUnwrapComputePageable(proxy.Get(), rawNative) || !rawNative)
-        return E_FAIL;
-    ComPtr<ID3D12PipelineState> native;
-    hr = rawNative->QueryInterface(IID_PPV_ARGS(native.GetAddressOf()));
-    if (hr != S_OK || !native) return FAILED(hr) ? hr : E_FAIL;
-    ++counters[StandardProxyPublished];
-    *outRoot = root.Detach();
-    *outNative = native.Detach();
-    return S_OK;
-}
-#endif
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineStateX(
     ScarlettDevice* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,

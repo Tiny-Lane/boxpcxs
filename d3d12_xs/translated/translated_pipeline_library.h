@@ -242,12 +242,6 @@ struct PsoWorkerPoolTelemetry {
 
 [[nodiscard]] uint64_t QuerySelfModuleContentHash() noexcept;
 
-// Internal test witness, defined identically regardless of the pilot macro.
-enum class OwnedSnapshotLoadPhase : std::uint8_t {
-    NameContended, BeforeNativeLoad, AfterNativeLoad
-};
-using OwnedSnapshotLoadObserver = void(*)(void*, OwnedSnapshotLoadPhase, HRESULT) noexcept;
-
 class TranslatedPipelineLibrary {
 public:
     enum class DiskMode : uint8_t { Normal, ReadOnly, DeferredPublish };
@@ -339,31 +333,8 @@ private:
     void RecordInFlightCoalesced() noexcept;
 
     struct Impl;
-    // Declared identically in every TU, defined only in the private pilot DLL.
-    explicit TranslatedPipelineLibrary(std::unique_ptr<Impl>) noexcept;
-    friend HRESULT OpenOwnedReadOnlyPipelineSnapshot(ID3D12Device*,
-        std::shared_ptr<const std::uint8_t>, std::size_t,
-        std::unique_ptr<TranslatedPipelineLibrary>&) noexcept;
-    friend HRESULT TryLoadOwnedReadOnlyComputeObserved(TranslatedPipelineLibrary&,
-        const wchar_t*, const D3D12_COMPUTE_PIPELINE_STATE_DESC&, std::uint64_t,
-        ID3D12PipelineState**, bool*, OwnedSnapshotLoadObserver, void*) noexcept;
     std::unique_ptr<Impl> impl_;
 };
-
-// Private opt-in. The caller has validated an immutable envelope and passes
-// an aliasing owner for its whole PCPL v5 member (header AND driver payload).
-// No file, writer or empty-library fallback; the same bytes serve later reopen.
-// Requires an empty out parameter and publishes a wrapper only on S_OK.
-[[nodiscard]] HRESULT OpenOwnedReadOnlyPipelineSnapshot(ID3D12Device* device,
-    std::shared_ptr<const std::uint8_t> recordBytes, std::size_t recordSize,
-    std::unique_ptr<TranslatedPipelineLibrary>& out) noexcept;
-
-// Private opt-in test for a borrowed view. The synchronous observer runs
-// inside the request and must not re-enter the library. Its HRESULT is the
-// actual driver's result for AfterNativeLoad and E_NOTIMPL for other phases.
-[[nodiscard]] HRESULT TryLoadOwnedReadOnlyComputeObserved(TranslatedPipelineLibrary& owner,
-    const wchar_t* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, std::uint64_t descFingerprint,
-    ID3D12PipelineState** out, bool* fromDedup, OwnedSnapshotLoadObserver observe, void* context) noexcept;
 
 // Per-frame bounded wait budget for cold-miss lazy PSO compilation on first bind.
 // Configured via PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS (default 500 ms; 0 disables budgeted waiting).

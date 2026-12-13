@@ -1,13 +1,8 @@
 #include "translated_depth_plane_blit.h"
 #include "translated_runtime_helpers.h"
-#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR) || defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
-#include "compute_shader_compiler.h"
-#endif
 #if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+#include "compute_shader_compiler.h"
 #include "depth_blit_shader_ir.h"
-#endif
-#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
-#include "depth_seed_shader_ir.h"
 #endif
 
 #include <algorithm>
@@ -63,11 +58,6 @@ HRESULT TryCreateOwnedFloatD24Blit(ID3D12Device& device,
     if (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED) return S_FALSE;
     return FAILED(hr) ? hr : E_FAIL;
 }
-#endif
-
-#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
-namespace owned_seed = translated_shader_cache::owned_cpp_compute;
-std::atomic<std::uint32_t> g_ownedDepthSeedFloat32Dispatches{0};
 #endif
 
 constexpr GUID kDepthTwinViewsGuid{
@@ -400,13 +390,6 @@ std::uint32_t OwnedDepthBlitIrPsoBuildsForTests() noexcept
 }
 #endif
 
-#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
-std::uint32_t OwnedDepthSeedFloat32DispatchesForTests() noexcept
-{
-    return g_ownedDepthSeedFloat32Dispatches.load(std::memory_order_relaxed);
-}
-#endif
-
 ScarlettDepthPlaneBlitPass::ScarlettDepthPlaneBlitPass(ID3D12Device* device) noexcept
     : device_(device)
     , viewStep_(device ? device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) : 0u)
@@ -674,17 +657,6 @@ ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreateSeedPso(DXGI_FORMAT 
         }
     }
     std::vector<uint8_t> shader;
-#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
-    if (twinUavFormat == DXGI_FORMAT_R32_FLOAT) {
-        // Fail before recording if the owned shader cannot be built. A legacy
-        // shader must not satisfy this proof-only route.
-        std::string source;
-        if (owned_seed::LowerDepthSeedFloat32(source) != owned_seed::DepthSeedIrStatus::Success ||
-            owned_seed::CompileDepthSeedFloat32(source, shader) != S_OK || shader.empty()) {
-            return nullptr;
-        }
-    } else
-#endif
     if (FAILED(CompileHlslShader(kD24SeedHlsl, format->seedEntry, "cs_5_1", shader)) || shader.empty()) {
         return nullptr;
     }
@@ -912,11 +884,6 @@ bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
     cmdList->SetComputeRoot32BitConstants(2u, 3u, constants, 0u);
     cmdList->Dispatch((constants[0] + kSeedGroupSize - 1u) / kSeedGroupSize,
                       (height + kSeedGroupSize - 1u) / kSeedGroupSize, 1u);
-#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
-    if (twinUavFormat == DXGI_FORMAT_R32_FLOAT) {
-        g_ownedDepthSeedFloat32Dispatches.fetch_add(1u, std::memory_order_relaxed);
-    }
-#endif
     if (dstCurrentState == uavState) {
         batch.AddUav(colourTwinDst);
     } else {

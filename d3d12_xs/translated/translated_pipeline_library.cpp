@@ -286,15 +286,6 @@ struct MappedFile {
     FileHandle mapping;
     std::byte* data = nullptr;
     size_t size = 0;
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-    // For a borrowed snapshot data remains null: only a real MapView is
-    // unmapped. The aliasing owner keeps the complete validated record alive.
-    std::shared_ptr<const std::uint8_t> recordBytes;
-    [[nodiscard]] const std::byte* ReadData() const noexcept
-    {
-        return recordBytes ? reinterpret_cast<const std::byte*>(recordBytes.get()) : data;
-    }
-#endif
 
     ~MappedFile()
     {
@@ -625,11 +616,6 @@ struct TranslatedPipelineLibrary::Impl {
     //    and readOnlyShards. Declare snapshot before their COM owners so it
     //    outlives them during destruction. Detached owners pin it separately.
     ComPtr<ID3D12Device1> device1;
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-    // One immutable source survives dormancy. The active view, retired
-    // library owners and this source all retain the same shared backing.
-    std::shared_ptr<MappedFile> borrowedSource;
-#endif
     std::shared_ptr<MappedFile> snapshot;
     ComPtr<ID3D12PipelineLibrary1> library;
     std::unique_ptr<LazyReadOnlyShard[]> readOnlyShards;
@@ -694,27 +680,6 @@ struct TranslatedPipelineLibrary::Impl {
             }
         }
     }
-
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-    // Factory before publication, or under libraryMutex when dormant. The
-    // only input is the same already verified immutable member each time.
-    HRESULT ReopenBorrowedSnapshot() noexcept
-    {
-        const auto* payload = borrowedSource->ReadData() + sizeof(PipelineCacheHeader);
-        const auto bytes = borrowedSource->size - sizeof(PipelineCacheHeader);
-        ComPtr<ID3D12PipelineLibrary1> opened;
-        const HRESULT hr = device1->CreatePipelineLibrary(
-            payload, bytes, IID_PPV_ARGS(opened.GetAddressOf()));
-        if (hr != S_OK || !opened) return FAILED(hr) ? hr : E_FAIL;
-        snapshot = borrowedSource;
-        library = std::move(opened);
-        primaryLibraryDormant.store(false, std::memory_order_release);
-        materializedShardCount.store(1u, std::memory_order_release);
-        blobBytes.store(bytes, std::memory_order_relaxed);
-        lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
-        return S_OK;
-    }
-#endif
 
     void Open(ID3D12Device* device, const std::filesystem::path& directory,
               uint64_t driverVersion, uint32_t flags, bool openExisting)
@@ -817,11 +782,7 @@ struct TranslatedPipelineLibrary::Impl {
             slot.failed.store(true, std::memory_order_release);
             return nullptr;
         }
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-        const auto* payload = snapshot->ReadData() + sizeof(PipelineCacheHeader);
-#else
         const auto* payload = snapshot->data + sizeof(PipelineCacheHeader);
-#endif
         const size_t bytes = snapshot->size - sizeof(PipelineCacheHeader);
         ComPtr<ID3D12PipelineLibrary1> shardLib;
         if (SUCCEEDED(shardDevice1->CreatePipelineLibrary(
@@ -905,11 +866,6 @@ struct TranslatedPipelineLibrary::Impl {
         if (!device1) {
             return E_FAIL;
         }
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-        // The envelope view has no standalone path and must not fall through
-        // to the ordinary empty-library recovery.
-        if (borrowedSource) return ReopenBorrowedSnapshot();
-#endif
         if (snapshotPublishedOnDisk.load(std::memory_order_acquire) && !path.empty()) {
             std::shared_ptr<MappedFile> newSnap;
             const HRESULT openHr = OpenSnapshot(path, newSnap);
@@ -1002,12 +958,7 @@ struct TranslatedPipelineLibrary::Impl {
     void TrimIdlePrimaryLibrary(bool force) noexcept
     {
         if (FAILED(status) || !device1 ||
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-            (!borrowedSource &&
-                (path.empty() || !snapshotPublishedOnDisk.load(std::memory_order_acquire))) ||
-#else
             path.empty() || !snapshotPublishedOnDisk.load(std::memory_order_acquire) ||
-#endif
             primaryLibraryDormant.load(std::memory_order_acquire)) {
             return;
         }
@@ -1037,11 +988,7 @@ struct TranslatedPipelineLibrary::Impl {
             return;
         }
         if (!library ||
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-            (!borrowedSource && !snapshotPublishedOnDisk.load(std::memory_order_acquire)) ||
-#else
             !snapshotPublishedOnDisk.load(std::memory_order_acquire) ||
-#endif
             generation != savedGeneration.load(std::memory_order_acquire)) {
             return;
         }
@@ -1165,11 +1112,7 @@ struct TranslatedPipelineLibrary::Impl {
 
     template <typename Load>
     HRESULT TryLoad(const wchar_t* name, uint64_t descFingerprint, REFIID iid,
-                    void** out, Load&& load, bool* outFromDedup
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-                    , OwnedSnapshotLoadObserver observe = nullptr, void* context = nullptr
-#endif
-                    )
+                    void** out, Load&& load, bool* outFromDedup)
     {
         if (outFromDedup) {
             *outFromDedup = false;
@@ -1190,19 +1133,7 @@ struct TranslatedPipelineLibrary::Impl {
         const auto start = Clock::now();
         auto& shard = loadShards[slot];
         ComPtr<ID3D12PipelineState> evictedDedup;
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-        std::unique_lock nameLock(shard.mutex, std::defer_lock);
-        if (!observe) {
-            nameLock.lock();
-        } else if (!nameLock.try_lock()) {
-            // The fixture holds its leader at the real Load boundary. The
-            // follower reached the actual shared name mutex, not a fake gate.
-            observe(context, OwnedSnapshotLoadPhase::NameContended, E_NOTIMPL);
-            nameLock.lock();
-        }
-#else
         const std::lock_guard nameLock(shard.mutex);
-#endif
         if (descFingerprint != 0ull) {
             const auto it = shard.activePsos.find(key);
             if (it != shard.activePsos.end() && it->second.pso &&
@@ -1233,9 +1164,6 @@ struct TranslatedPipelineLibrary::Impl {
             bool reopenFailed = false;
             for (int reopenAttempt = 0; !library && reopenAttempt < 2; ++reopenAttempt) {
                 if (!snapshotPublishedOnDisk.load(std::memory_order_acquire) &&
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-                    !borrowedSource &&
-#endif
                     !names.contains(key)) {
                     break;
                 }
@@ -1244,12 +1172,6 @@ struct TranslatedPipelineLibrary::Impl {
                     const std::unique_lock<std::shared_mutex> reopenLock(libraryMutex);
                     const HRESULT reopenHr = EnsurePrimaryLibraryLocked();
                     if (FAILED(reopenHr)) {
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-                        if (borrowedSource) {
-                            cacheLoadTiming.Record(pso_internal::ElapsedUs(start));
-                            return reopenHr;
-                        }
-#endif
                         reopenFailed = true;
                         break;
                     }
@@ -1578,53 +1500,6 @@ TranslatedPipelineLibrary::TranslatedPipelineLibrary(
     impl_->Open(device, cacheDirectory, driverVersion, flags, openExisting);
 }
 
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-TranslatedPipelineLibrary::TranslatedPipelineLibrary(std::unique_ptr<Impl> impl) noexcept
-    : impl_(std::move(impl)) {}
-
-HRESULT OpenOwnedReadOnlyPipelineSnapshot(ID3D12Device* device,
-    std::shared_ptr<const std::uint8_t> recordBytes, std::size_t recordSize,
-    std::unique_ptr<TranslatedPipelineLibrary>& out) noexcept
-try {
-    constexpr std::size_t maxSnapshotBytes = 64u * 1024u * 1024u;
-    if (out || !device || !recordBytes || recordBytes.use_count() == 0 ||
-        recordSize <= sizeof(PipelineCacheHeader) || recordSize > maxSnapshotBytes)
-        return E_INVALIDARG;
-
-    const auto adapter = QueryStablePipelineAdapterIdentity(device->GetAdapterLuid());
-    if (!adapter.hasHardwareIds || !adapter.vendorId || !adapter.driverVersion ||
-        !adapter.moduleContentHash) return DXGI_ERROR_UNSUPPORTED;
-    const auto expected = MakeStablePipelineCacheHeader(adapter, adapter.driverVersion);
-    PipelineCacheHeader saved{};
-    std::memcpy(&saved, recordBytes.get(), sizeof(saved));
-    const auto* payload = reinterpret_cast<const std::byte*>(recordBytes.get()) + sizeof(saved);
-    const auto bytes = recordSize - sizeof(saved);
-    if (!ValidateStablePipelineCache(saved, expected, payload, bytes)) return S_FALSE;
-
-    auto impl = std::make_unique<TranslatedPipelineLibrary::Impl>();
-    HRESULT hr = device->QueryInterface(IID_PPV_ARGS(impl->device1.GetAddressOf()));
-    if (hr != S_OK || !impl->device1) return FAILED(hr) ? hr : E_FAIL;
-
-    impl->diskMode = TranslatedPipelineLibrary::DiskMode::ReadOnly;
-    impl->header = expected;
-    impl->staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapter.vendorId);
-    impl->borrowedSource = std::make_shared<MappedFile>();
-    impl->borrowedSource->recordBytes = std::move(recordBytes);
-    impl->borrowedSource->size = recordSize;
-    hr = impl->ReopenBorrowedSnapshot();
-    if (hr != S_OK) return hr;
-    impl->ConfigureReadOnlyShards(bytes);
-    // The source is persisted through the caller's envelope, not a .psolib
-    // file in this wrapper. Path and snapshotPublishedOnDisk remain empty.
-    impl->warmOnDisk = true;
-    impl->status = S_OK;
-    out.reset(new TranslatedPipelineLibrary(std::move(impl)));
-    return S_OK;
-}
-catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
-catch (...) { return E_FAIL; }
-#endif
-
 TranslatedPipelineLibrary::~TranslatedPipelineLibrary() { SaveIfDirty(true); }
 HRESULT TranslatedPipelineLibrary::Status() const noexcept { return impl_->status; }
 const std::filesystem::path& TranslatedPipelineLibrary::Path() const noexcept { return impl_->path; }
@@ -1769,34 +1644,6 @@ catch (...) {
     return E_FAIL;
 }
 
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-HRESULT TryLoadOwnedReadOnlyComputeObserved(TranslatedPipelineLibrary& owner,
-    const wchar_t* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, std::uint64_t descFingerprint,
-    ID3D12PipelineState** out, bool* fromDedup, OwnedSnapshotLoadObserver observe, void* context) noexcept
-try {
-    if (fromDedup) *fromDedup = false;
-    if (!out) return E_POINTER;
-    *out = nullptr;
-    if (!owner.impl_->borrowedSource || !observe || !desc.pRootSignature || !descFingerprint)
-        return E_INVALIDARG;
-    ComPtr<ID3D12PipelineState> loaded;
-    auto** address = loaded.GetAddressOf();
-    // The usual TryLoad calls this only for an actual Load, including a real
-    // primary retry if its ordinary read-only shard fallback were selected.
-    const HRESULT hr = owner.impl_->TryLoad(name, descFingerprint, IID_PPV_ARGS(address),
-        [&](ID3D12PipelineLibrary1* lib) {
-            observe(context, OwnedSnapshotLoadPhase::BeforeNativeLoad, E_NOTIMPL);
-            const HRESULT nativeHr = lib->LoadComputePipeline(name, &desc, IID_PPV_ARGS(address));
-            observe(context, OwnedSnapshotLoadPhase::AfterNativeLoad, nativeHr);
-            return nativeHr;
-        }, fromDedup, observe, context);
-    if (hr == S_OK && loaded) *out = loaded.Detach();
-    return hr == S_OK && !*out ? E_FAIL : hr;
-}
-catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
-catch (...) { return E_FAIL; }
-#endif
-
 HRESULT TranslatedPipelineLibrary::TryLoadGraphics(const wchar_t* name,
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, REFIID iid, void** out,
     bool* outFromDedup) noexcept
@@ -1853,10 +1700,6 @@ try
     if (!name || !name[0] || !pso) {
         return E_INVALIDARG;
     }
-#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
-    // Even an in-memory store would create a second authority for this view.
-    if (impl_->borrowedSource) return E_ACCESSDENIED;
-#endif
     if (descFingerprint != 0ull) {
         impl_->RememberDedupPso(name, pso, descFingerprint);
     }
