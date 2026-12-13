@@ -948,43 +948,27 @@ inline bool IsIntegerDxgiFormat(DXGI_FORMAT fmt) noexcept
 
 // Console hardware ignores blend state on integer render targets, while Desktop D3D12
 // rejects pipelines that leave BlendEnable=TRUE on integer RTV formats.
-[[nodiscard]] inline bool NeedsIntegerRtBlendSanitize(
-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
+inline bool SanitizeIntegerRtBlend(D3D12_BLEND_DESC& blend,
+    const DXGI_FORMAT* formats, UINT targetCount) noexcept
 {
-    const UINT count = (std::min)(
-        desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-    if (count == 0u) {
-        return false;
-    }
-    const bool indep = (desc.BlendState.IndependentBlendEnable != FALSE);
-    for (UINT i = 0u; i < count; ++i) {
-        const UINT srcIdx = indep ? i : 0u;
-        if (IsIntegerDxgiFormat(desc.RTVFormats[i]) &&
-            desc.BlendState.RenderTarget[srcIdx].BlendEnable != FALSE) {
-            return true;
+    const UINT count = (std::min)(targetCount, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+    if (!blend.IndependentBlendEnable && !blend.RenderTarget[0].BlendEnable) return false;
+    bool changed = false;
+    for (UINT i = 0; i < count; ++i) {
+        if (!IsIntegerDxgiFormat(formats[i])) continue;
+        // Expand shared state once, before changing even RT0. A later float
+        // attachment must keep the original blend factors and write mask.
+        if (!blend.IndependentBlendEnable) {
+            for (UINT other = 1; other < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++other)
+                blend.RenderTarget[other] = blend.RenderTarget[0];
+            blend.IndependentBlendEnable = TRUE;
+        }
+        if (blend.RenderTarget[i].BlendEnable) {
+            blend.RenderTarget[i].BlendEnable = FALSE;
+            changed = true;
         }
     }
-    return false;
-}
-
-inline void SanitizeIntegerRtBlend(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
-{
-    if (!NeedsIntegerRtBlendSanitize(desc)) {
-        return;
-    }
-    const UINT count = (std::min)(
-        desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-    if (desc.BlendState.IndependentBlendEnable == FALSE) {
-        desc.BlendState.IndependentBlendEnable = TRUE;
-        for (UINT i = 1u; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-            desc.BlendState.RenderTarget[i] = desc.BlendState.RenderTarget[0];
-        }
-    }
-    for (UINT i = 0u; i < count; ++i) {
-        if (IsIntegerDxgiFormat(desc.RTVFormats[i])) {
-            desc.BlendState.RenderTarget[i].BlendEnable = FALSE;
-        }
-    }
+    return changed;
 }
 
 // Console hardware supports Scarlett-specific PrimitiveTopologyType values

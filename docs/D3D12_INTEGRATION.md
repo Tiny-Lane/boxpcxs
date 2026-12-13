@@ -245,6 +245,13 @@ duplicate descriptors return E_INVALIDARG. The compute PSO proxy retains the
 original bytecode and root signature and supports GetComputeDesc with the
 default shader-limits descriptor.
 
+Graphics descriptors and slot 0x2B0 streams share integer render-target
+blend normalization. The stream collects formats before emitting blend
+state, independent of order. Shared blend state is expanded only when an
+integer target needs blending disabled. Other targets retain their factors
+and write masks. The GPU case `scarlett_pipeline_stream` exercises mixed
+UNORM/UINT attachments in both orders and checks caller bytes are unchanged.
+
 A recipe without a supported path does not produce a replacement shader or PSO.
 Native-compatible D3D12 Pipeline Library entries remain driver-scoped. The
 `.psolib` filenames include hardware identity, driver version, and compatibility

@@ -9,6 +9,7 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -1448,6 +1449,32 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     }
     const bool streamPassed = hr == S_OK && pipeline;
     pipeline.Reset();
+
+    // Exercise both stream orders with an integer attachment sharing RT0's
+    // blend state. The caller's stream must remain valid for repeated use.
+    constexpr char mrtSource[] =
+        "void ps(out float4 color : SV_Target0, out uint tag : SV_Target1) {"
+        " color = float4(1, 0, 0, 1); tag = 7; }";
+    std::vector<uint8_t> mrtBytes;
+    if (!pc_compat::test_fixtures::CompileHlslShaderDxbc(
+            mrtSource, "ps", "ps_5_0", 0u, mrtBytes)) return false;
+    auto sharedBlend = blend;
+    sharedBlend.RenderTarget[0].BlendEnable = TRUE;
+    sharedBlend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    put(0x8C, sharedBlend);
+    put(0x30, D3D12_SHADER_BYTECODE{mrtBytes.data(), mrtBytes.size()});
+    put(0x288, DXGI_FORMAT_R8_UINT);
+    put(0x2A4, 2u);
+    for (unsigned order = 0; order < 2; ++order) {
+        if (order) std::rotate(bytes.begin() + 0x88, bytes.begin() + 0x280, bytes.begin() + 0x2A8);
+        const auto original = bytes;
+        const HRESULT mrtHr = create(device, &stream, IID_PPV_ARGS(pipeline.GetAddressOf()));
+        if (FAILED(mrtHr) || !pipeline || original != bytes) {
+            std::fprintf(stderr, "FAIL: mixed integer RTV stream order=%u hr=0x%08lX\n", order, mrtHr);
+            return false;
+        }
+        pipeline.Reset();
+    }
 
     // Exercise the actual GDKX extension slots with SDK default descriptors
     // and an unsupported non-default option. Do not pass host vtables as Xbox PSOs.

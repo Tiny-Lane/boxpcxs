@@ -782,6 +782,8 @@ bool TranslateScarlettPipelineStateStream(
         D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
         D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
     D3D12_BLEND_DESC blend{};
+    D3D12_RT_FORMAT_ARRAY rts{};
+    bool hasBlend = false;
     D3D12_RASTERIZER_DESC rasterizer{
         D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE,
         D3D12_DEFAULT_DEPTH_BIAS, D3D12_DEFAULT_DEPTH_BIAS_CLAMP, D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS,
@@ -975,7 +977,6 @@ bool TranslateScarlettPipelineStateStream(
                     std::memcpy(&depthStencilDesc, payloadPtr, sizeof(D3D12_DEPTH_STENCIL_DESC));
                 }
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) {
-                D3D12_RT_FORMAT_ARRAY rts{};
                 std::memcpy(&rts, payloadPtr, sizeof(rts));
                 if (rts.NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) return false;
                 for (UINT i = 0u; i < rts.NumRenderTargets; ++i) {
@@ -996,10 +997,13 @@ bool TranslateScarlettPipelineStateStream(
                 std::memcpy(&psoFlags, payloadPtr, sizeof(psoFlags));
                 psoFlags = device_detail::TranslateScarlettPipelineStateFlags(psoFlags);
                 if (!appendDesktop(desktopTag, &psoFlags, sizeof(psoFlags), payloadAlign)) return false;
+            } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
+                // Formats may follow the blend subobject. Keep the guest state
+                // until the complete target array is known, in either order.
+                if (hasBlend) return false;
+                hasBlend = true;
+                std::memcpy(&blend, payloadPtr, sizeof(blend));
             } else {
-                if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
-                    std::memcpy(&blend, payloadPtr, sizeof(blend));
-                }
                 if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) return false;
             }
         } else if (rawTag == 0x1Au) {
@@ -1013,6 +1017,12 @@ bool TranslateScarlettPipelineStateStream(
         // format is present; when DSVFormat is UNKNOWN, depth testing/writing is disabled.
         depthStencilDesc.DepthEnable = FALSE;
         depthStencilDesc.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    }
+    if (hasBlend) {
+        pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(
+            blend, rts.RTFormats, rts.NumRenderTargets);
+        if (!appendDesktop(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend,
+                           sizeof(blend), alignof(D3D12_BLEND_DESC))) return false;
     }
     out.renderFlags = ComputeScarlettPsoRenderFlags(blend, rasterizer, depthStencilDesc.DepthWriteMask);
     if (hasDsOptions) {
@@ -1552,11 +1562,9 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
             sanitizedDesc.DSVFormat != pDesc->DSVFormat ||
             std::memcmp(sanitizedDesc.RTVFormats, pDesc->RTVFormats, sizeof(pDesc->RTVFormats)) != 0;
         const bool blendChanged =
-            pc_compat::translated_shader_cache::detail::NeedsIntegerRtBlendSanitize(sanitizedDesc);
+            pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(
+                sanitizedDesc.BlendState, sanitizedDesc.RTVFormats, sanitizedDesc.NumRenderTargets);
         if (desktopFlags != pDesc->Flags || formatsChanged || blendChanged) {
-            if (blendChanged) {
-                pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(sanitizedDesc);
-            }
             effectiveDesc = &sanitizedDesc;
         }
     }
