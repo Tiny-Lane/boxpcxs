@@ -6101,6 +6101,11 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(RelativePackShader(),31,0x1f000000u,canaries[0]),
                "relative destinations, conditional unroll and subword padding")) return false;
     std::puts("PASS: M0-relative destinations, conditional loop and byte selection");
+    if (!check(createStore(OutlinedLoads(0x4a0c0a06))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(OutlinedLoads(0x4a0c0806,0xbf82ffed))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(OutlinedLoads(),32,canaries[0]+20,20),
+               "ordered VM loads, invalid epilogue edge and wave exchange")) return false;
+    std::puts("PASS: vmcnt(1) retires only the older load, shared epilogue reads lane zero");
     // Rebind the same static store through a RAW alias. Indexed stores
     // still need a structure stride even when element zero would fit.
     uav.Format=DXGI_FORMAT_R32_TYPELESS;
@@ -6108,12 +6113,13 @@ bool RunWideTableGpuReadback(TestRunState& s)
     uav.Buffer.StructureByteStride=0;
     uav.Buffer.NumElements=1;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+1));
-    if (!check(recordMulti(20,false)==E_NOTIMPL,"reject a truncated RAW alias")) return false;
+    if (!check(SUCCEEDED(createStore(RelativePackShader())) && pso &&
+               recordMulti(20,false)==E_NOTIMPL,"reject a truncated RAW alias")) return false;
     uav.Buffer.NumElements=8;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+1));
     if (!check(SUCCEEDED(createStore(IndexedBufferShader())) && pso &&
                recordMulti(20,false)==E_NOTIMPL &&
-               checkPair(RelativePackShader(),32,0x1f000000u,canaries[0]),
+               checkPair(RelativePackShader(),33,0x1f000000u,canaries[0]),
                "reject indexed RAW aliases and verify fixed byte stores")) return false;
     std::puts("PASS: RAW alias for fixed buffer addresses with stride and size checks");
     rootDesc.Desc_1_0={1,rootParams.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
@@ -6130,7 +6136,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     uav.Buffer.StructureByteStride=0;
     uav.Buffer.NumElements=storeBufferBytes/4;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
-    if (!runDispatch(kRewriteSlot,typedValue,33,false)) return false;
+    if (!runDispatch(kRewriteSlot,typedValue,34,false)) return false;
     std::puts("PASS: typed R32_UINT store and raw view rejection");
     return true;
 }

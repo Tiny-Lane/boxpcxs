@@ -267,8 +267,12 @@ A structured UAV used exclusively for constant byte addresses in element
 zero can bind a RAW view covering the entire accessed byte range. Any
 indexed access, vector or scalar offset requires the declared stride.
 It snapshots addresses before writing aliased destinations. Scalar loads add
-a signed 21-bit displacement to a scalar register. A VM wait must precede
-consumption of vector loads and returning atomic adds. Tests verify both
+a signed 21-bit displacement to a scalar register. Scalar waits are
+tracked per destination. For two ordered vector loads, vmcnt(1) retires
+only the older result. A full wait retires both. The [control flow
+reader](../d3d12_xs/compute/native_control_flow.h) linearizes a single-wave
+outlined body with a shared epilogue and synchronizes LDS before the join.
+Branch offsets are rebased at instruction boundaries. Tests verify both
 words after an indexed store, a wrapping index, the old atomic value and
 64 additions with a lane-zero broadcast across two host waves. Heap pointer
 copies retain their own identity without granting direct descriptor access.

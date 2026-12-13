@@ -432,4 +432,18 @@ inline std::vector<uint8_t> RelativePackShader(UINT sdwa=0x00060303, UINT count=
     });
 }
 
+// The nonempty EXEC arm is laid out after S_ENDPGM. Lane zero waits
+// for the older load, then publishes its result to the common epilogue.
+// Lane 63 of the same guest wave must observe it across host waves.
+inline std::vector<uint8_t> OutlinedLoads(UINT add=0x4a0c0806, UINT tail=0xbf82ffec)
+{
+    return TwoTableProgram({
+        0xbe88047e,0x7da40080,0xbf880002,0xbf82000b,0xbf800000,
+        0xbefe0408,0x7e020280,0xd8d80000,0x02000001,0xbf8cc07f,
+        0x7e060206,0x7da400bf,0xe0740000,0x80040200,0xbf810000,
+        0xe0300000,0x80030400,0xe0300004,0x80030500,0xbf8c3f71,
+        add,0xbf8c3f70,0xd8340000,0x00000600,tail
+    },9,64,4,1);
+}
+
 } // namespace pc_compat::test_fixtures

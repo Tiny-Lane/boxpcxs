@@ -1,4 +1,5 @@
 #include "native_image.h"
+#include "native_control_flow.h"
 
 #include <algorithm>
 #include <array>
@@ -22,11 +23,14 @@ enum Value : int {
 struct State {
     std::array<int, 108> s;
     std::array<UINT,108> literals{};
-    std::bitset<256> v, conditional, uniform, packed, zero, pendingBuffer;
+    std::bitset<256> v, conditional, uniform, packed, zero;
+    // One-based age among ordered VM loads. A wait for N outstanding
+    // loads retires only results older than the N youngest instructions.
+    std::array<uint8_t,256> pendingBuffer{};
     bool scc = false, uniformScc = false;
     int knownScc = -1;
     std::optional<UINT> m0;
-    bool pendingScalar = false;
+    std::bitset<108> pendingScalar;
     State() { s.fill(Unknown); }
 
     bool Constant(UINT src, UINT literal, UINT& value) const
@@ -58,7 +62,11 @@ struct State {
         uniform &= other.uniform;
         packed &= other.packed;
         zero &= other.zero;
-        pendingBuffer |= other.pendingBuffer;
+        for (size_t i=0;i<pendingBuffer.size();++i) {
+            auto& age=pendingBuffer[i];
+            const auto incoming=other.pendingBuffer[i];
+            if (!age || (incoming && incoming<age)) age=incoming;
+        }
         if (knownScc!=other.knownScc) knownScc=-1;
         if (m0!=other.m0) m0.reset();
         pendingScalar |= other.pendingScalar;
@@ -70,6 +78,8 @@ struct State {
 struct Emitter {
     const native_shader::Program& program;
     ImageProgram& out;
+    Bytes code=program.code;
+    SharedEpilogue epilogue;
     State state;
     std::map<size_t, State> targets;
     std::bitset<32> accessed;
@@ -112,7 +122,7 @@ struct Emitter {
     UINT Next()
     {
         UINT word = 0;
-        if (!ReadPod(program.code, pc*4, word)) valid = false;
+        if (!ReadPod(code, pc*4, word)) valid = false;
         ++pc;
         return word;
     }
@@ -122,6 +132,7 @@ struct Emitter {
     static std::string Bits(UINT value) { return to_string(value)+"u"; }
     std::string Read(UINT src, UINT literal)
     {
+        if (src<106 && state.pendingScalar[src]) { valid=false; return {}; }
         if (src < 106 && (state.s[src]==Data || state.s[src]==Zero || state.s[src]==Immediate)) return S(src);
         if (src >= 256 && src < 512 && !state.pendingBuffer[src-256] &&
             (state.v[src-256] || (masked && state.conditional[src-256]))) return V(src-256);
@@ -146,6 +157,7 @@ struct Emitter {
     bool Descriptor(UINT first, UINT count, Kind expected, UINT& index)
     {
         if (first+count>106 || state.s[first]<0 || state.s[first]%8) return false;
+        for (UINT i=0;i<count;++i) if (state.pendingScalar[first+i]) return false;
         index = static_cast<UINT>(state.s[first])/8;
         for (UINT i=1; i<count; ++i)
             if (state.s[first+i] != state.s[first]+static_cast<int>(i)) return false;
@@ -182,7 +194,7 @@ struct Emitter {
                               type==Kind::BufferUav || type==Kind::UintUav;
             if (width != (buffer ? 4u : 8u)) return false;
             for (UINT i=0; i<width; ++i) state.s[dst+i] = static_cast<int>(8*index+i);
-            state.pendingScalar=true;
+            for (UINT i=0; i<width; ++i) state.pendingScalar.set(dst+i);
             return true;
         }
         UINT index = 0;
@@ -192,7 +204,7 @@ struct Emitter {
         const UINT width = 1u<<(kind-8);
         if (dst+width>106 || (fixed && offset>65536-width*4)) return false;
         auto& end = out.views[index].bytes;
-        state.pendingScalar=true;
+        for (UINT i=0; i<width; ++i) state.pendingScalar.set(dst+i);
         std::string address;
         if (fixed) end = (std::max)(end, offset+width*4);
         else {
@@ -219,7 +231,7 @@ struct Emitter {
     {
         const UINT arg=Next(), data=(arg>>8)&255, base=((arg>>16)&31)*4;
         const UINT addr=arg&255, opcode=(op>>18)&127;
-        const bool load=opcode>=12 && opcode<=15, atomic=opcode==50;
+        const bool load=opcode>=12 && opcode<=15, atomic=opcode==50 || opcode==54;
         const bool store=opcode>=28 && opcode<=31;
         const bool indexEnabled=(op&0x2000)!=0, offsetEnabled=(op&0x1000)!=0;
         const bool returns=atomic && (op&0x4000);
@@ -227,7 +239,7 @@ struct Emitter {
         const UINT width=atomic ? 1 : widths[opcode&3], offset=op&4095, end=offset+4*width;
         UINT index=0;
         if ((arg&0xe00000) || (op&0x38000) || (!atomic && (op&0x4000)) ||
-            (offset&3) || data+width>256 || state.pendingScalar ||
+            (offset&3) || data+width>256 ||
             (!indexEnabled && !offsetEnabled && addr)) return false;
         if (op==0xe0100000 || op==0xe01c0000) {
             // Format stores use the bound channel count. R32_UINT consumes
@@ -279,6 +291,7 @@ struct Emitter {
         }
         const auto suffix=width==1 ? std::string{} : to_string(width);
         if (load) {
+            for (auto& age:state.pendingBuffer) if (age && age<64) ++age;
             const auto value="loaded"+id;
             body+="uint"+suffix+" "+value+"=0u;\n";
             if (masked) condition=condition.empty() ? "active" : "active&&"+condition;
@@ -286,7 +299,7 @@ struct Emitter {
             body+=value+"="+resource+".Load"+suffix+"("+address+");\n";
             for (UINT i=0;i<width;++i) {
                 Put(data+i,value+(width==1 ? "" : "["+to_string(i)+"]"));
-                state.pendingBuffer.set(data+i);
+                state.pendingBuffer[data+i]=1;
             }
             return valid;
         }
@@ -294,12 +307,12 @@ struct Emitter {
         if (masked) condition=condition.empty() ? "active" : "active&&"+condition;
         if (!condition.empty()) body+="if("+condition+") ";
         if (atomic) {
-            body+=resource+".InterlockedAdd("+address+","+Read(256+data,0);
+            body+=resource+(opcode==54 ? ".InterlockedMin(" : ".InterlockedAdd(")+address+","+Read(256+data,0);
             if (returns) body+=",old"+id;
             body+=");\n";
             if (returns) {
                 Put(data,"old"+id);
-                state.pendingBuffer.set(data);
+                state.pendingBuffer[data]=1;
             }
         } else {
             body+=resource+".Store"+suffix+"("+address+",uint"+suffix+"(";
@@ -518,7 +531,7 @@ struct Emitter {
         if (kind==0x180) {
             if (extended) {
                 size_t at = (pc-1)*4;
-                if (!native_shader::SkipVectorNop(program.code,at)) return false;
+                if (!native_shader::SkipVectorNop(code,at)) return false;
                 pc = at/4+1;
             }
             return true;
@@ -834,8 +847,8 @@ struct Emitter {
         // The loop either removes completed lanes from a saved EXEC or
         // compares a scalar countdown with zero. Reject other back edges.
         UINT prev=0, prior=0;
-        if (pc<3 || !ReadPod(program.code,(pc-2)*4,prev) ||
-            !ReadPod(program.code,(pc-3)*4,prior)) return false;
+        if (pc<3 || !ReadPod(code,(pc-2)*4,prev) ||
+            !ReadPod(code,(pc-3)*4,prior)) return false;
         if (!edge.update) {
             if (headers.at(target)!=pc-1 || (!vcc && kind!=4)) return false;
         } else if (predicate) {
@@ -924,6 +937,9 @@ struct Emitter {
 
     bool Branch(UINT op)
     {
+        if (targets.empty() && loops.empty() && headers.empty() && threads<=waveSize)
+            epilogue.Arrange(code,pc,op);
+        if (!epilogue.Rebase(pc,op)) return false;
         const UINT kind = (op>>16)&127;
         if (op&0x8000) {
             // Expand loops with a constant SCC and resolved joins. Each
@@ -948,7 +964,7 @@ struct Emitter {
             return true;
         }
         const size_t target = pc+(op&65535);
-        if (target>=program.code.size()/4) return false;
+        if (target>=code.size()/4) return false;
         if (kind==2 && (targets.empty() || targets.begin()->first>target)) {
             return Preheader(target);
         }
@@ -1016,6 +1032,12 @@ struct Emitter {
         if (dst>=106 && dst!=124) return false;
         const UINT literal = a==255 || b==255 ? Next() : 0;
         const auto left=Read(a,literal), right=Read(b,literal);
+        if (kind==10) {
+            if (dst>=106 || !state.scc || !state.uniformScc) return false;
+            body+=S(dst)+"=scc?"+left+":"+right+";\n";
+            state.s[dst]=Data;
+            return valid;
+        }
         if (kind==38 || kind==53) {
             if (dst==124) return false;
             // S_MUL_I32 and S_MUL_HI_U32 leave SCC unchanged.
@@ -1063,8 +1085,9 @@ struct Emitter {
             (op&0xfff0f000)!=0xe0700000 && op!=0xbf8cc07f && op>>16!=0xd580 &&
             op>>16!=0xbf80 && op>>16!=0xbfa0) return false;
         if ((op>>16)==0xbf8c) {
-            if (!(op&0x3f00)) state.pendingScalar=false;
-            if (!(op&0xc00f)) state.pendingBuffer.reset();
+            if (!(op&0x3f00)) state.pendingScalar.reset();
+            const UINT remaining=(op&15)|((op>>10)&48);
+            if (remaining<63) for (auto& age:state.pendingBuffer) if (age>remaining) age=0;
             return true;
         }
         if (op==0xbf8a0000) {
@@ -1177,6 +1200,14 @@ struct Emitter {
             }
             return valid;
         }
+        if ((op>>16)==0xbf09 || (op>>16)==0xbf0b) {
+            const UINT a=op&255,b=(op>>8)&255;
+            if (a==255 || b==255) return false;
+            body+="scc="+Read(a,0)+((op>>16)==0xbf09 ? ">=" : "<=")+Read(b,0)+";\n";
+            state.scc=state.uniformScc=true;
+            state.knownScc=-1;
+            return valid;
+        }
         if ((op>>16)==0xbf06 || (op>>16)==0xbf07 || (op>>16)==0xbf0a) {
             const auto left = Read(op&255,0), right = Read((op>>8)&255,0);
             if ((op&255)==255 || ((op>>8)&255)==255) return false;
@@ -1229,25 +1260,27 @@ struct Emitter {
             if (i<=((config>>11)&3)) Put(i,"local["+to_string(i)+"]");
         }
         bool ended = false;
-        boundaries.resize(program.code.size()/4);
+        boundaries.resize(code.size()/4);
         // The direct forms use VCC or a scalar sentinel comparison.
         // Preheaders with a separate update are handled by Preheader.
         for (size_t i=1; i<boundaries.size(); ++i) {
             UINT word=0, prev=0;
-            if (!ReadPod(program.code,i*4,word) || !(word&0x8000)) continue;
+            if (!ReadPod(code,i*4,word) || !(word&0x8000)) continue;
             const UINT kind=word>>16, distance=65536-(word&65535);
             if (distance<=1 || distance>i+1) continue;
             if (kind!=0xbf86 && kind!=0xbf87 && !(kind==0xbf84 &&
-                ReadPod(program.code,(i-1)*4,prev) && (prev>>8)==0xbf06c1)) continue;
+                ReadPod(code,(i-1)*4,prev) && (prev>>8)==0xbf06c1)) continue;
             headers.emplace(i+1-distance,i);
         }
-        while (pc<program.code.size()/4) {
+        while (pc<code.size()/4) {
             const auto start = pc;
             boundaries[start]=true;
             if (!targets.empty() && targets.begin()->first<pc) return false;
             const auto next = targets.find(pc);
             if (next!=targets.end()) {
                 EndBlock();
+                if (pc==epilogue.join && localWords)
+                    body+="GroupMemoryBarrierWithGroupSync();\n";
                 if (reachable) state.Merge(next->second);
                 else state=next->second;
                 targets.erase(next);
@@ -1263,7 +1296,7 @@ struct Emitter {
                 if (op==0xbf810000) {
                     UINT count=Next(), end=0;
                     if (!valid || !count || count>boundaries.size()-pc ||
-                        !ReadPod(program.code,(pc+count)*4,end) || end!=0xbf810000) return false;
+                        !ReadPod(code,(pc+count)*4,end) || end!=0xbf810000) return false;
                     pc+=count+1;
                     continue;
                 }
