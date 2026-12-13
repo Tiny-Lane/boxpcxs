@@ -156,6 +156,19 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         out.views.push_back(view);
     }
 
+    for (UINT j=0;j<ranges;++j) {
+        Words range{};
+        if (!ReadPod(p,layout+j*20ull,range)) return false;
+        if (range[0]!=5 && range[0]!=6) continue;
+        const UINT reg=range[4];
+        if (range[1] || range[2]!=1 || range[3] || reg>=32 ||
+            out.heapRegisters[range[0]-5]!=UINT_MAX ||
+            out.heapRegisters[6-range[0]]==reg) return false;
+        for (const auto& input : out.inputs)
+            if (out.userRegisters[input.index]==reg) return false;
+        out.heapRegisters[range[0]-5]=reg;
+    }
+
     // Every physical slot in the accessed prefix must be declared once.
     // Holes never become handles and are absent from the compact view list.
     for (const auto& span : out.spans) {

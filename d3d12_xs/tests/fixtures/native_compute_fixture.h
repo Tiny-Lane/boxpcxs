@@ -278,47 +278,85 @@ inline std::vector<uint8_t> GatherShader(uint32_t step=193, uint32_t back=7,
     return TwoViewShader(words,4,true,true,true);
 }
 
-// Each table uses its own physical ordinal zero. The SGPR holding the
-// second table moves first. The third root argument is a single DWORD,
-// reflected as a CBV, added to word 3 of the structured input.
-inline std::vector<uint8_t> TwoTableShader(uint32_t reg=9, uint32_t wait=0xbf8cc07f,
-                                           uint32_t outputOffset=0)
+// Each table uses its own physical ordinal zero. The third root argument
+// is a single DWORD, reflected as a CBV. All address modes share this ABI.
+inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> instructions,
+                                            uint32_t reg=9, uint32_t threads=1)
 {
-    const uint32_t words[]{
+    std::vector<uint32_t> words{
         0xbe880305,0xbe890380,0xbe850380,
-        0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
-        0xf4200506,0xfa00000c,wait,0x7e000214,0x4a000006,
-        0xe0700000u|outputOffset,0x80040000,0xbf810000
+        0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f
     };
+    words.insert(words.end(),instructions);
+    words.push_back(0xbf810000);
+    const auto length=static_cast<UINT>(words.size()*4);
     constexpr UINT code=376;
-    std::vector<uint32_t> raw((16+code+sizeof(words))/4);
+    std::vector<uint32_t> raw((16+code+length)/4);
     raw[0]=0x4d535346;
     raw[1]=0x101;
-    raw[2]=code+sizeof(words);
+    raw[2]=code+length;
     auto* p=raw.data()+4;
     p[0]=6;
     for (UINT i=2;i<24;++i) p[i]=0xdeadbeef;
     p[24]=112;
     auto* r=p+28;
     r[0]=code;
-    r[2]=sizeof(words);
+    r[2]=length;
     r[10]=256;
     r[12]=316;
     r[14]=r[15]=3;
     r[20]=7;
     r[30]=14;
-    r[31]=r[32]=r[33]=1;
+    r[31]=threads;
+    r[32]=r[33]=1;
     const uint32_t layout[]{
         3,0,1,7,4, 3,0,1,6,0x105, 0,0,1,reg,0x206,
         2,0,reg,0,0x20604, 0x303,0,6,16,0x10504, 0x300,0,7,16,0x404
     };
     std::memcpy(p+64,layout,sizeof(layout));
-    std::memcpy(p+code/4,words,sizeof(words));
+    std::memcpy(p+code/4,words.data(),length);
     const uint32_t psv[]{
-        0x30565350,136,52,0,0,0,0,0,UINT32_MAX,5,0,0,1,1,1,0,
+        0x30565350,136,52,0,0,0,0,0,UINT32_MAX,5,0,0,threads,1,1,0,
         3,24, 5,3,7,7,12,0, 2,0,reg,reg,13,0, 8,3,6,6,12,0
     };
     return AttachComputePsv(PackNativeShader(raw,5),psv);
+}
+
+inline std::vector<uint8_t> TwoTableShader(uint32_t reg=9, uint32_t wait=0xbf8cc07f,
+                                           uint32_t outputOffset=0)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa00000c,wait,0x7e000214,0x4a000006,
+        0xe0700000u|outputOffset,0x80040000
+    },reg);
+}
+
+// Read s6-4 into s6, replacing the offset. Load two words from element
+// v0 into v0:v1. The second store uses a separate index to test bounds.
+inline std::vector<uint8_t> IndexedBufferShader(uint32_t wait=0xbf8c3f70,
+                                              uint32_t offset=4, uint32_t index=1)
+{
+    return TwoTableProgram({
+        0x7e0002ff,index,0xf4200186,0x0c1ffffc,0xbf8cc07f,
+        0xe0342000u|offset,0x80030000,wait,
+        0x4a000006,0x4a000300,0x7e040280,
+        0xe0742000,0x80040002,
+        0x7e0402ff,0x10000000,0xe0702000,0x80040102
+    });
+}
+
+// The first active lane supplies the index to all 64 threads. Returning
+// the previous word is also tested with just one thread to avoid races.
+inline std::vector<uint8_t> AtomicBufferShader(bool returned)
+{
+    if (returned) return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0x7e000214,
+        0xe0c84000,0x80040000,0xbf8c3f70,0xe0700004,0x80040000
+    });
+    return TwoTableProgram({
+        0x7e0e0500,0xf4200506,0xfa000004,0xbf8cc07f,
+        0x7e000207,0x7e020214,0xe0c82000,0x80040100
+    },9,64);
 }
 
 } // namespace pc_compat::test_fixtures

@@ -15,6 +15,9 @@ struct ImageProgram {
     std::vector<translated_shader_cache::UserDataEntry> inputs;
     std::vector<translated_shader_cache::TranslatedTableSpan> spans;
     std::array<UINT,32> userRegisters{};
+    // The implicit resource and sampler heap pointers are not table slots.
+    // Preserve their identity through register copies without publishing a VA.
+    std::array<UINT,2> heapRegisters{UINT_MAX,UINT_MAX};
     std::vector<translated_shader_cache::StaticSamplerSpec> samplers;
 };
 

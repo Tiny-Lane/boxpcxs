@@ -5506,7 +5506,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
                "seed rewrite upload") ||
         !check(SUCCEEDED(pc_compat::test_fixtures::CreateCommittedBuffer(
                    desktop, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
-                   sizeof(uint32_t), readback)),
+                   2*sizeof(uint32_t), readback)),
                "create readback buffer")) {
         return false;
     }
@@ -6036,7 +6036,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
         list->Dispatch(1,1,1);
         if (!reverse) {
             transitionOut(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-            list->CopyBufferRegion(readback.Get(),0,outBuffer.Get(),0,sizeof(UINT));
+            list->CopyBufferRegion(readback.Get(),0,outBuffer.Get(),0,2*sizeof(UINT));
             transitionOut(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
         return list->Close();
@@ -6051,6 +6051,30 @@ bool RunWideTableGpuReadback(TestRunState& s)
         if (!check(actual==canaries[3]+value,"two table inputs and changed root constant")) return false;
     }
     std::puts("PASS: distinct native tables, structured UAV and root constant rebinding");
+    if (!check(createStore(IndexedBufferShader(0xbf800000))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(IndexedBufferShader(0xbf8c3f70,12))==DXGI_ERROR_UNSUPPORTED && !pso,
+               "reject pending VMEM data and cross-element vector loads")) return false;
+    const auto checkPair=[&](std::vector<uint8_t> shader, UINT fenceValue, UINT first, UINT second) {
+        if (!check(SUCCEEDED(createStore(std::move(shader))) && pso &&
+                   SUCCEEDED(recordMulti(20,false)) && submitAndWait(fenceValue) &&
+                   SUCCEEDED(readback->Map(0,nullptr,&mapped)), "submit indexed buffer operations")) return false;
+        const auto* observed=static_cast<const UINT*>(mapped);
+        const bool ok=observed[0]==first && observed[1]==second;
+        if (!ok) std::fprintf(stderr,"buffer pair got %08x %08x expected %08x %08x\n",
+                              observed[0],observed[1],first,second);
+        readback->Unmap(0,nullptr);
+        return ok;
+    };
+    // The overflowing index would wrap to element zero after multiplication.
+    // Separate submits also prove that the returned atomic value is the old word.
+    const UINT sum=canaries[4]+canaries[5]+canaries[6];
+    const UINT added=sum+canaries[0];
+    if (!check(checkPair(IndexedBufferShader(0xbf8c3f70,4,0x10000000),23,canaries[4],0) &&
+               checkPair(IndexedBufferShader(),24,sum,canaries[6]) &&
+               checkPair(AtomicBufferShader(true),25,added,sum) &&
+               checkPair(AtomicBufferShader(false),26,added+64u*canaries[1],sum),
+               "indexed loads, stores, signed scalar offset, atomic add and wave64 broadcast")) return false;
+    std::puts("PASS: native indexed buffers, overflowing index, atomic return and 64-lane accumulation");
     rootDesc.Desc_1_0={1,rootParams.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
     const UINT typedValue=0x81234abcu;
     const auto typed=WithComputeReflection(
@@ -6065,7 +6089,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     uav.Buffer.StructureByteStride=0;
     uav.Buffer.NumElements=storeBufferBytes/4;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
-    if (!runDispatch(kRewriteSlot,typedValue,23,false)) return false;
+    if (!runDispatch(kRewriteSlot,typedValue,27,false)) return false;
     std::puts("PASS: typed R32_UINT store and raw view rejection");
     return true;
 }

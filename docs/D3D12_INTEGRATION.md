@@ -260,6 +260,16 @@ physical FSSM layout against PSV0 and the registered root arguments in the
 parse validates all used ranges. Each compact view entry names the root
 slot and the physical descriptor ordinal. Declared holes preserve physical offsets
 without creating a shader handle. A descriptor load from a hole fails.
+Buffer instructions distinguish byte displacements from structure indices.
+The generated code checks each index against the raw view's byte length
+before multiplication. Out-of-range indices read zero or suppress the write.
+It snapshots addresses before writing aliased destinations. Scalar loads add
+a signed 21-bit displacement to a scalar register. A VM wait must precede
+consumption of vector loads and returning atomic adds. Tests verify both
+words after an indexed store, a wrapping index, the old atomic value and
+64 additions with a lane-zero broadcast across two host waves. Heap pointer
+copies retain their own identity without granting direct descriptor access.
+
 The frontend lowers forward branches,
 constant and structured scalar loads, vector arithmetic, 2D texture loads
 and 1D, 2D or 3D float4 stores. Image loads accept an explicit mip on SRVs

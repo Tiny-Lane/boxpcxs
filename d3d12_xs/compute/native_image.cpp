@@ -15,11 +15,14 @@ using View = translated_shader_cache::NativeView;
 using Kind = View::Kind;
 // SGPRs can hold a scalar word, a lane predicate, or part of a descriptor. Keep
 // these distinct and intersect definite assignments at each join.
-enum Value : int { Unknown = -1, Data = -2, Zero = -4, Predicate = -5, Immediate = -6, Table = -64 };
+enum Value : int {
+    Unknown = -1, Data = -2, Zero = -4, Predicate = -5, Immediate = -6,
+    ResourceHeap = -7, SamplerHeap = -8, Table = -64
+};
 struct State {
     std::array<int, 108> s;
     std::array<UINT,108> literals{};
-    std::bitset<256> v, uniform, packed, zero;
+    std::bitset<256> v, uniform, packed, zero, pendingBuffer;
     bool scc = false, uniformScc = false;
     int knownScc = -1;
     std::optional<UINT> m0;
@@ -51,6 +54,7 @@ struct State {
         uniform &= other.uniform;
         packed &= other.packed;
         zero &= other.zero;
+        pendingBuffer |= other.pendingBuffer;
         if (knownScc!=other.knownScc) knownScc=-1;
         if (m0!=other.m0) m0.reset();
         pendingScalar |= other.pendingScalar;
@@ -92,7 +96,7 @@ struct Emitter {
     std::string Read(UINT src, UINT literal)
     {
         if (src < 106 && (state.s[src]==Data || state.s[src]==Zero || state.s[src]==Immediate)) return S(src);
-        if (src >= 256 && src < 512 && state.v[src-256]) return V(src-256);
+        if (src >= 256 && src < 512 && state.v[src-256] && !state.pendingBuffer[src-256]) return V(src-256);
         if (src == 255) return Bits(literal);
         UINT value = 0;
         if (native_shader::InlineBits(src,value)) return Bits(value);
@@ -124,10 +128,17 @@ struct Emitter {
     bool ScalarLoad(UINT op)
     {
         const UINT arg = Next(), kind = (op>>18)&255, dst = (op>>6)&127, base = (op&63)*2;
-        if ((op&0x3e000) || (arg&0xffe00003)!=0xfa000000 || base+1>=106) return false;
-        const UINT offset = arg & 0x1fffff;
+        if ((op&0x3e000) || (arg&0x1e00003) || base+1>=106) return false;
+        const UINT scalar = arg>>25;
+        // SMEM adds a signed 21-bit displacement to the original SGPR.
+        // Resolve constant descriptor offsets before matching physical slots.
+        UINT offset = ((arg & 0x1fffff)^0x100000u)-0x100000u;
+        UINT addend = 0;
+        const bool fixed = scalar==125 || (scalar<106 && state.Constant(scalar,0,addend));
+        if (fixed) offset+=addend;
+        if (offset%4) return false;
         if (kind == 2 || kind == 3) {
-            if (state.s[base]>Table || state.s[base+1]!=Zero || offset%32 || (dst&3)) return false;
+            if (!fixed || state.s[base]>Table || state.s[base+1]!=Zero || offset%32 || (dst&3)) return false;
             const UINT table=Table-state.s[base], width=1u<<kind;
             const auto it=std::find_if(out.views.begin(),out.views.end(),[&](const auto& v) {
                 return v.table==table && v.ordinal==offset/32;
@@ -148,52 +159,121 @@ struct Emitter {
         const bool structured = Descriptor(base,4,Kind::Structured,index);
         if (!structured && !Descriptor(base,4,Kind::Constants,index)) return false;
         const UINT width = 1u<<(kind-8);
-        if (dst+width>106 || offset+width*4>65536) return false;
+        if (dst+width>106 || (fixed && offset>65536-width*4)) return false;
         auto& end = out.views[index].bytes;
         state.pendingScalar=true;
-        end = (std::max)(end, offset+width*4);
+        std::string address;
+        if (fixed) end = (std::max)(end, offset+width*4);
+        else {
+            if (scalar>=106 || state.s[scalar]!=Data) return false;
+            // Capture before writing any destination, including a SOFFSET
+            // which aliases the low word of this load. SMEM ignores bits 0:1.
+            address="base"+to_string(temp++);
+            body+="uint "+address+"=("+S(scalar)+"+"+Bits(offset)+")&~3u;\n";
+        }
+        const auto resource="r"+to_string(index);
         for (UINT i=0; i<width; ++i) {
             state.s[dst+i] = Data;
-            const UINT address = offset/4+i;
-            // S_BUFFER_LOAD uses a byte offset even on a structured SRV.
-            body += S(dst+i)+"=r"+to_string(index);
-            if (structured) body += ".Load("+to_string(address*4)+");\n";
-            else body += ".words["+to_string(address/4)+"]["+to_string(address%4)+"];\n";
+            const auto byte = fixed ? Bits(offset+i*4) : "("+address+"+"+Bits(i*4)+")";
+            body += S(dst+i)+"=";
+            if (!fixed) body += address+"<="+Bits((structured ? UINT_MAX-3 : 65532)-i*4)+"?";
+            if (structured) body += resource+".Load("+byte+")";
+            else body += resource+".words["+byte+">>4][("+byte+">>2)&3u]";
+            body+=fixed ? ";\n" : ":0u;\n";
         }
         return true;
     }
 
-    bool BufferStore(UINT op)
+    bool Buffer(UINT op)
     {
-        // The immediate offset is in bytes. For a structured descriptor
-        // without IDXEN, the store must stay in the first element.
         const UINT arg=Next(), data=(arg>>8)&255, base=((arg>>16)&31)*4;
+        const UINT addr=arg&255, opcode=(op>>18)&127;
+        const bool load=opcode>=12 && opcode<=15, atomic=opcode==50;
+        const bool store=opcode>=28 && opcode<=31;
+        const bool indexEnabled=(op&0x2000)!=0, offsetEnabled=(op&0x1000)!=0;
+        const bool returns=atomic && (op&0x4000);
         constexpr UINT widths[]{1,2,4,3};
-        const UINT width=widths[(op>>18)&3], offset=op&4095, end=offset+4*width;
+        const UINT width=atomic ? 1 : widths[opcode&3], offset=op&4095, end=offset+4*width;
         UINT index=0;
-        if ((arg&0xffe000ff)!=0x80000000 || (offset&3) || data+width>256 ||
-            state.pendingScalar) return false;
+        if ((arg&0xe00000) || (op&0x38000) || (!atomic && (op&0x4000)) ||
+            (offset&3) || data+width>256 || state.pendingScalar ||
+            (!indexEnabled && !offsetEnabled && addr)) return false;
         if (op==0xe0100000 || op==0xe01c0000) {
             // Format stores use the bound channel count. R32_UINT consumes
             // only X, even for an XYZW instruction. Validate the whole source.
             const UINT components=op==0xe0100000 ? 1 : 4;
-            if (data+components>256 || !Descriptor(base,4,Kind::UintUav,index)) return false;
-            for (UINT i=0;i<components;++i) if (!state.v[data+i]) return false;
+            if (arg>>24!=128 || data+components>256 || !Descriptor(base,4,Kind::UintUav,index)) return false;
+            for (UINT i=0;i<components;++i) if (!state.v[data+i] || state.pendingBuffer[data+i]) return false;
             out.views[index].bytes=4;
             if (masked) body+="if(active) ";
             body+="r"+to_string(index)+"[0]="+V(data)+";\n";
             hasStore=true;
             return true;
         }
-        if (!Descriptor(base,4,Kind::BufferUav,index)) return false;
+        if (!store && !load && !atomic) return false;
+        if (!(load && Descriptor(base,4,Kind::Structured,index)) &&
+            !Descriptor(base,4,Kind::BufferUav,index)) return false;
         auto& view=out.views[index];
-        if (view.stride!=1 && end>view.stride) return false;
-        view.bytes=(std::max)(view.bytes,end);
-        if (masked) body+="if(active) ";
+        const bool structured=view.stride!=1;
+        if ((structured && end>view.stride) || (!structured && indexEnabled)) return false;
+        const std::string resource="r"+to_string(index);
+        const auto id=to_string(temp++);
+        std::string address=Bits(offset), condition;
+        const UINT scalar=arg>>24;
+        if (!indexEnabled && !offsetEnabled && scalar==128) {
+            view.bytes=(std::max)(view.bytes,end);
+        } else {
+            // Structured buffers are published as raw views. Keep the
+            // element check before multiplication so a large guest index
+            // cannot wrap to the first element. Snapshot all inputs since
+            // the address VGPR can also be the first result register.
+            if (scalar!=128 && (scalar>=106 || structured)) return false;
+            std::string off=offsetEnabled ? Read(256+addr+UINT(indexEnabled),0) : "0u";
+            if (scalar!=128) {
+                const auto so=Read(scalar,0);
+                condition=off+"<=~"+so+"&&";
+                off="("+off+"+"+so+")";
+            }
+            const auto n="bytes"+id, at="addr"+id, ok="inside"+id;
+            body+="uint "+n+";"+resource+".GetDimensions("+n+");\n";
+            const auto element=indexEnabled ? Read(256+addr,0) : "0u";
+            if (structured) {
+                condition+=element+"<"+n+"/"+Bits(view.stride)+"&&"+off+"<="+Bits(view.stride-end);
+                address=element+"*"+Bits(view.stride)+"+"+address;
+            } else condition+=n+">="+Bits(end)+"&&"+off+"<="+n+"-"+Bits(end);
+            body+="bool "+ok+"="+condition+"&&("+off+"&3u)==0;uint "+at+"="+address+"+"+off+";\n";
+            condition=ok;
+            address=at;
+        }
         const auto suffix=width==1 ? std::string{} : to_string(width);
-        body+="r"+to_string(index)+".Store"+suffix+"("+Bits(offset)+",uint"+suffix+"(";
-        for (UINT i=0;i<width;++i) body+=(i ? "," : "")+Read(256+data+i,0);
-        body+="));\n";
+        if (load) {
+            const auto value="loaded"+id;
+            body+="uint"+suffix+" "+value+"=0u;\n";
+            if (masked) condition=condition.empty() ? "active" : "active&&"+condition;
+            if (!condition.empty()) body+="if("+condition+") ";
+            body+=value+"="+resource+".Load"+suffix+"("+address+");\n";
+            for (UINT i=0;i<width;++i) {
+                Put(data+i,value+(width==1 ? "" : "["+to_string(i)+"]"));
+                state.pendingBuffer.set(data+i);
+            }
+            return valid;
+        }
+        if (returns) body+="uint old"+id+"=0u;\n";
+        if (masked) condition=condition.empty() ? "active" : "active&&"+condition;
+        if (!condition.empty()) body+="if("+condition+") ";
+        if (atomic) {
+            body+=resource+".InterlockedAdd("+address+","+Read(256+data,0);
+            if (returns) body+=",old"+id;
+            body+=");\n";
+            if (returns) {
+                Put(data,"old"+id);
+                state.pendingBuffer.set(data);
+            }
+        } else {
+            body+=resource+".Store"+suffix+"("+address+",uint"+suffix+"(";
+            for (UINT i=0;i<width;++i) body+=(i ? "," : "")+Read(256+data+i,0);
+            body+="));\n";
+        }
         hasStore=true;
         return valid;
     }
@@ -256,7 +336,8 @@ struct Emitter {
     // selects another lane. All barriers must be reached by every thread.
     std::string Lanes(UINT reg)
     {
-        if (!state.v[reg] || masked || guarded || !targets.empty() || threads!=waveSize) {
+        if (!state.v[reg] || state.pendingBuffer[reg] || masked || guarded || !targets.empty() ||
+            threads!=waveSize) {
             valid=false;
             return {};
         }
@@ -434,11 +515,12 @@ struct Emitter {
             return valid;
         }
         if (kind==0x182) {
-            // Readfirstlane of an unmasked scalar broadcast is independent
-            // of the host wave partition. Reject non-uniform sources.
-            if (a<256 || !state.uniform[a-256] || dst>=106 || neg || absMask || clamp || scale) return false;
+            // An unmasked guest wave64 can span two host waves. Host
+            // WaveReadLaneFirst would select guest lane 32 for the second half.
+            if (a<256 || dst>=106 || neg || absMask || clamp || scale || masked) return false;
+            const auto word=state.uniform[a-256] ? first : Lanes(a-256)+"[0]";
             state.s[dst]=Data;
-            body += S(dst)+"="+first+";\n";
+            body += S(dst)+"="+word+";\n";
             return valid;
         }
         const std::string x = "asfloat("+first+")";
@@ -705,6 +787,7 @@ struct Emitter {
             op>>16!=0xbf80 && op>>16!=0xbfa0) return false;
         if ((op>>16)==0xbf8c) {
             if (!(op&0x3f00)) state.pendingScalar=false;
+            if (!(op&0xc00f)) state.pendingBuffer.reset();
             return true;
         }
         if ((op>>16)==0xbf80 || (op>>16)==0xbfa0) return true;
@@ -766,7 +849,7 @@ struct Emitter {
                 return valid;
             }
             if (dst>=106) return false;
-            if (src<106 && state.s[src]<=Table) state.s[dst]=state.s[src];
+            if (src<106 && state.s[src]<=ResourceHeap) state.s[dst]=state.s[src];
             else {
                 UINT bits = src==255 ? Next() : 0;
                 const auto word = Read(src,bits);
@@ -788,7 +871,7 @@ struct Emitter {
         }
         if (op>>30==2 && op>>28!=11) return ScalarBinary(op);
         if (op>>26==0x3d) return ScalarLoad(op);
-        if ((op&0xfff0f000)==0xe0700000 || op==0xe0100000 || op==0xe01c0000) return BufferStore(op);
+        if (op>>26==0x38) return Buffer(op);
         if (op>>16==0xd8d4) return Swizzle(op);
         if (op>>26==0x3c) return Image(op);
         if (op>>26==0x35 || !(op>>31)) return Vector(op);
@@ -802,6 +885,12 @@ struct Emitter {
         threads=x*y*z;
         UINT sys = (config>>1)&31;
         if (((config>>11)&3)==3 || (config&0xff8001)) return false;
+        for (UINT i=0;i<out.heapRegisters.size();++i) {
+            const UINT reg=out.heapRegisters[i];
+            if (reg==UINT_MAX) continue;
+            if (reg>=sys) return false;
+            state.s[reg]=i ? SamplerHeap : ResourceHeap;
+        }
         for (const auto& input : out.inputs) {
             const UINT user=out.userRegisters[input.index];
             if (user>=sys) return false;
