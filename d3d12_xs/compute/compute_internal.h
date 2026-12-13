@@ -63,6 +63,9 @@ struct NativeTableRange {
     UINT directRegister = UINT_MAX;
     UINT slot = UINT_MAX;
     UINT rootConstant = UINT_MAX;
+    // FSSM layout SGPR count. The used-resource descriptor width and
+    // PSV0 CBV reflection do not encode a root argument's length.
+    UINT constantCount = 0;
 };
 struct NativeStaticSampler {
     UINT reg = 0, space = 0;

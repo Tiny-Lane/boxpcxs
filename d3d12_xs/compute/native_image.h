@@ -7,6 +7,9 @@ namespace pc_compat::compute_detail {
 // The compact views name physical FSSM offsets. Root arguments and table
 // spans retain title slots, so offsets from two different heaps never alias.
 struct ImageProgram {
+    // A single guest table pointer can address many more descriptors
+    // than the number of SGPRs in the user-data window.
+    static constexpr UINT maxViews = 128;
     std::string source;
     std::array<UINT, 3> group{};
     UINT flags = 0;

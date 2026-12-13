@@ -457,7 +457,8 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
             // Only 32-bit root constants carry a slot on a non-table CBV.
             // A CBV descriptor in the same register cannot supply a DWORD.
             if (range.rootConstant != UINT_MAX) {
-                if (b.constantCount==1 && b.slot==range.slot && b.space==range.space &&
+                if (range.constantCount && b.constantCount==range.constantCount &&
+                    b.slot==range.slot && b.space==range.space &&
                     b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_CBV && b.baseReg==range.rootConstant) {
                     found=true;
                     break;

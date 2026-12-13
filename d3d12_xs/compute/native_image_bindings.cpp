@@ -20,7 +20,7 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
     UINT size = 0, count = 0, stride = 0, ranges = 0;
     uint64_t layout = 0, used = 0;
     if (!program.resources) return true;
-    if (program.resources>32 || !ReadPod(p,r+40,layout) || !ReadPod(p,r+48,used) ||
+    if (program.resources>ImageProgram::maxViews || !ReadPod(p,r+40,layout) || !ReadPod(p,r+48,used) ||
         !ReadPod(p,r+56,ranges) || !ranges) return false;
     if (psv.empty()) {
         // Only a single, direct raw UAV has an unambiguous binding without
@@ -40,25 +40,34 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
     if (overlaps(layout, ranges*20ull) || overlaps(used, count*20ull) ||
         (layout < used+count*20ull && used < layout+ranges*20ull)) return false;
     namespace cache = translated_shader_cache;
-    std::array<NativeTableRange,32> required{};
+    std::array<NativeTableRange,ImageProgram::maxViews> required{};
     NativeStaticSampler binding{};
     bool hasSampler=false;
     UINT numRequired=0;
-    std::bitset<32> matched;
+    std::bitset<ImageProgram::maxViews> matched;
+    std::bitset<32> occupied;
     for (UINT i=0; i<count; ++i) {
         Words b{};
         if (!ReadPod(p,used+i*20ull,b) || b[1]%8 || b[1]/8>=1024 || b[4]>>24) return false;
         const bool sampler=b[0]==0x401, constant=b[0]==2;
         const UINT user=(b[4]>>8)&255, slot=b[4]>>16;
         if (sampler && (hasSampler || b[1] || b[3] || (b[4]&65535)!=4)) return false;
-        if (constant && (b[1] || b[3] || (b[4]&255)!=4)) return false;
-        const Words expected{sampler ? 4u : constant ? 0u : 3u,b[1],sampler ? 0u : 1u,b[2],b[4]>>8};
+        if (constant && (b[1] || b[2]==UINT_MAX || b[3] || (b[4]&255)!=4)) return false;
+        if (!sampler && user>=occupied.size()) return false;
+        const UINT rootType=sampler ? 4u : constant ? 0u : 3u;
+        UINT words=sampler ? 0u : 1u;
         bool found=false;
         for (UINT j=0;j<ranges;++j) {
             Words range{};
             if (!ReadPod(p,layout+j*20ull,range)) return false;
-            if (range[0]!=expected[0] || range[1]!=expected[1] || range[4]!=expected[4]) continue;
-            if (found || range!=expected) return false;
+            if (range[0]!=rootType || range[1]!=b[1] || range[4]!=(b[4]>>8)) continue;
+            if (found || range[3]!=b[2]) return false;
+            // The used CBV record is four words even for an argument of
+            // one DWORD. The layout and registered root must agree exactly.
+            if (constant) {
+                words=range[2];
+                if (!words || words>occupied.size()-user) return false;
+            } else if (range[2]!=words) return false;
             found=true;
         }
         if (!found) return false;
@@ -120,7 +129,8 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
                     rangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                     access=kShaderTableAccessTextureUav;
                 } else continue;
-                required[numRequired++]={rangeType,space,UINT_MAX,slot,constant ? lo : UINT_MAX};
+                required[numRequired++]={rangeType,space,UINT_MAX,slot,
+                                         constant ? lo : UINT_MAX,constant ? words : 0u};
             }
             matched.set(j);
             resolved=true;
@@ -131,17 +141,21 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         // A guest SGPR belongs to exactly one root argument. Host constants
         // are packed by argument, independent of the order in the signature.
         const auto kind=constant ? cache::kRootKindConstants : cache::kRootKindTable;
-        const UINT id=static_cast<UINT>(out.inputs.size());
         bool exists=false;
         for (const auto& input : out.inputs) {
             if (input.slot==slot) {
                 if (constant || input.rootKind!=kind || out.userRegisters[input.index]!=user) return false;
                 exists=true;
-            } else if (out.userRegisters[input.index]==user) return false;
+            }
         }
         if (!exists) {
-            out.inputs.push_back({id,view.table,kind});
-            out.userRegisters[id]=user;
+            for (UINT word=0;word<words;++word) {
+                const UINT id=static_cast<UINT>(out.inputs.size());
+                if (occupied.test(user+word) || id>=out.userRegisters.size()) return false;
+                occupied.set(user+word);
+                out.inputs.push_back({id,view.table,kind,0,word});
+                out.userRegisters[id]=user+word;
+            }
             if (!constant) out.spans.push_back({view.table,false,0,kShaderTableAccessClassified});
         }
         if (constant) continue;
@@ -161,11 +175,9 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         if (!ReadPod(p,layout+j*20ull,range)) return false;
         if (range[0]!=5 && range[0]!=6) continue;
         const UINT reg=range[4];
-        if (range[1] || range[2]!=1 || range[3] || reg>=32 ||
-            out.heapRegisters[range[0]-5]!=UINT_MAX ||
-            out.heapRegisters[6-range[0]]==reg) return false;
-        for (const auto& input : out.inputs)
-            if (out.userRegisters[input.index]==reg) return false;
+        if (range[1] || range[2]!=1 || range[3] || reg>=occupied.size() ||
+            out.heapRegisters[range[0]-5]!=UINT_MAX || occupied.test(reg)) return false;
+        occupied.set(reg);
         out.heapRegisters[range[0]-5]=reg;
     }
 

@@ -4,6 +4,7 @@
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
 #include "tests/fixtures/native_compute_fixture.h"
+#include "tests/fixtures/native_wide_views_fixture.h"
 #include "tests/fixtures/native_graphics_fixture.h"
 #include "translated/translated_root_indexed_views.h"
 
@@ -5234,7 +5235,7 @@ bool TestScarlettChildDeviceAndMirror(const LoadedExports& api)
     return true;
 }
 
-// CPU coverage判定 for root-indexed base-table preparation. The existing
+// CPU coverage for root-indexed base-table preparation. The existing
 // fixtures in this file cannot drive a translated graphics draw with a
 // 700-slot root-indexed table to GPU readback, so this case exercises the
 // exact CPU predicate used by PrepareRootIndexedTableScoped: slots inside
@@ -6032,8 +6033,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
         setRoot(list.Get(),root.Get());
         setHeaps(list.Get(),1,tables);
         setConstant(list.Get(),2,value,0);
+        for (UINT i=1;i<multi[2].Constants.Num32BitValues;++i) setConstant(list.Get(),2,3u*i,i);
         setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot+UINT(reverse)}*increment);
-        setTable(list.Get(),1,gpuStart+UINT64{kRewriteSlot+UINT(!reverse)}*increment);
+        setTable(list.Get(),1,gpuStart+UINT64{kRewriteSlot+(reverse ? 0u : ranges[0].NumDescriptors)}*increment);
         list->Dispatch(1,1,1);
         if (!reverse) {
             transitionOut(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -6122,6 +6124,11 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(DirectImageLoad(0xbf8cc07f,0x8f149406),37,canaries[0]+1,0),
                "dynamic 2D descriptor dimensions, texel, and heap limit")) return false;
     std::puts("PASS: direct 2D SRV, dimension fields, mip query and masked channels");
+    if (!check(createStore(MultiLatchLoop(0xbf82fff1))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(MultiLatchLoop(),38,canaries[0]+7,4) &&
+               checkPair(RowExchange(),39,canaries[0]+33,65),
+               "two loop backedges, invalid literal target, DPP8 and cross-row reads")) return false;
+    std::puts("PASS: multi-latch loop, eight-lane and cross-row permutations");
     // Rebind the same static store through a RAW alias. Indexed stores
     // still need a structure stride even when element zero would fit.
     uav.Format=DXGI_FORMAT_R32_TYPELESS;
@@ -6135,9 +6142,33 @@ bool RunWideTableGpuReadback(TestRunState& s)
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+1));
     if (!check(SUCCEEDED(createStore(IndexedBufferShader())) && pso &&
                recordMulti(20,false)==E_NOTIMPL &&
-               checkPair(RelativePackShader(),38,0x1f000000u,canaries[0]),
+               checkPair(RelativePackShader(),40,0x1f000000u,canaries[0]),
                "reject indexed RAW aliases and verify fixed byte stores")) return false;
     std::puts("PASS: RAW alias for fixed buffer addresses with stride and size checks");
+    if (!check(checkPair(ScalarBitSet(),41,canaries[0]&0x7fffffffu,22),
+               "scalar clear sign bit and wrap bit index")) return false;
+    multi[2].Constants.Num32BitValues=4;
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+               SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                   rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+               createStore(NativeRootWords(3))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(NativeRootWords(4,5))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(NativeRootWords(),42,canaries[0]+29,9),
+               "multi-DWORD SGPR range, overlap and root count")) return false;
+    // Place the output after all 32 input slots. The last view has index
+    // 32, beyond the user SGPR window but inside the reflected resource list.
+    ranges[0].NumDescriptors=32;
+    for (UINT i=0;i<32;++i) createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot+i));
+    titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+32));
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+               SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                   rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+               createStore(NativeWideViews(32,30))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(NativeWideViews(31))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(NativeWideViews(),43,32u*canaries[0],32u),
+               "33 views, duplicate slot and inconsistent reflection")) return false;
+    std::puts("PASS: four root constants and 33 views with distinct table addresses");
+    ranges[0].NumDescriptors=1;
     rootDesc.Desc_1_0={1,rootParams.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
     const UINT typedValue=0x81234abcu;
     const auto typed=WithComputeReflection(
@@ -6152,7 +6183,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     uav.Buffer.StructureByteStride=0;
     uav.Buffer.NumElements=storeBufferBytes/4;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
-    if (!runDispatch(kRewriteSlot,typedValue,39,false)) return false;
+    if (!runDispatch(kRewriteSlot,typedValue,44,false)) return false;
     std::puts("PASS: typed R32_UINT store and raw view rejection");
     return true;
 }

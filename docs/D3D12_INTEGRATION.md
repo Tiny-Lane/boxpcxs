@@ -246,8 +246,10 @@ view contract cover buffer and texture accesses. A resource write without
 reflection needs a direct raw UAV at the registered table base. With PSV0,
 the FSSM load identifies the physical slot and PSV0 supplies the logical
 type and space. Each table supplies its own heap byte offset to SM 6.6.
-The actual root parameter distinguishes a single DWORD root constant from
-a CBV, even when both have the same reflected resource type. The
+A root constant block must agree with the registered parameter in slot,
+space, register and DWORD count. Its contiguous SGPRs cannot overlap heap
+or table pointers. Each DWORD retains its own root offset. The 32 user
+SGPRs and up to 128 resource records occupy separate namespaces. The
 descriptor bridge publishes the guest stride alongside the normalized RAW
 view. At dispatch the recorder checks this exact lease, stride, maximum end
 offset of static accesses and counter absence. An incompatible view fails
@@ -272,7 +274,15 @@ tracked per destination. For two ordered vector loads, vmcnt(1) retires
 only the older result. A full wait retires both. The [control flow
 reader](../d3d12_xs/compute/native_control_flow.h) linearizes a single-wave
 outlined body with a shared epilogue and synchronizes LDS before the join.
-Branch offsets are rebased at instruction boundaries. Tests verify both
+For multiple reverse jumps the [block scheduler](../d3d12_xs/compute/native_schedule.h)
+checks the operand boundaries, visits only reachable blocks and orders
+single-entry loop components. Each component funnels returns through one
+latch. A lane group exiting a loop keeps its own destination until the other
+groups finish. Reject jumps into literals and irreducible components. The
+emitter cross-checks how many words it consumed for each instruction.
+DPP8, row shifts, row reversal and 16-lane selection use 32-lane host waves.
+The two halves of a guest wave still exchange through group memory.
+Tests verify both
 words after an indexed store, a wrapping index, the old atomic value and
 64 additions with a lane-zero broadcast across two host waves. A resource heap pointer is distinct from a table or sampler pointer.
 An indexed four-word descriptor load snapshots the byte offset before it

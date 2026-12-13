@@ -281,11 +281,12 @@ inline std::vector<uint8_t> GatherShader(uint32_t step=193, uint32_t back=7,
 }
 
 // Each table uses its own physical ordinal zero. The third root argument
-// is a single DWORD, reflected as a CBV. All address modes share this ABI.
+// is reflected as a CBV. Its length comes from the root layout, not PSV0.
 inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> instructions,
                                             uint32_t reg=9, uint32_t threads=1,
                                             uint32_t localBytes=0, uint32_t granules=0,
-                                            uint32_t heapKind=0)
+                                            uint32_t heapKind=0, uint32_t rootWords=1,
+                                            uint32_t firstConstant=6)
 {
     std::vector<uint32_t> words{
         0xbe880305,0xbe890380,0xbe850380,
@@ -312,13 +313,16 @@ inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> inst
     r[15]=3;
     r[19]=localBytes;
     r[20]=7;
-    r[30]=(heapKind ? 16u : 14u)|(granules<<15);
+    // COMPUTE_PGM_RSRC2 encodes the user SGPR count in bits 1..5.
+    const UINT minimum=heapKind ? 8u : 7u;
+    const UINT end=firstConstant+rootWords;
+    r[30]=((end>minimum ? end : minimum)<<1)|(granules<<15);
     r[31]=threads;
     r[32]=r[33]=1;
     const uint32_t layout[]{
-        3,0,1,7,4, 3,0,1,6,0x105, 0,0,1,reg,0x206,
+        3,0,1,7,4, 3,0,1,6,0x105, 0,0,rootWords,reg,0x200|firstConstant,
         heapKind,0,1,0,7,
-        2,0,reg,0,0x20604, 0x303,0,6,16,0x10504, 0x300,0,7,16,0x404
+        2,0,reg,0,0x20004|(firstConstant<<8), 0x303,0,6,16,0x10504, 0x300,0,7,16,0x404
     };
     std::memcpy(p+64,layout,sizeof(layout));
     std::memcpy(p+code/4,words.data(),length);
@@ -472,6 +476,52 @@ inline std::vector<uint8_t> DirectImageLoad(UINT wait=0xbf8cc07f, UINT slotShift
         0xf004110a,0x00050101,0x00000002,0xbf8c3f70,
         0x4a000800,0x4a00001c,0xe0740000,0x80040000
     },9,1,0,0,5);
+}
+
+// S20:23 is one guest root argument. Pair the two outer and the two
+// inner DWORDs to expose repeated reads of dword zero. The input SRV
+// and the two-word output UAV still have distinct physical tables.
+inline std::vector<uint8_t> NativeRootWords(UINT count=4, UINT first=20)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f, // s24 = input[0]
+        0x7e000218,0x4a000014,0x4a000017, // v0 = s24+s20+s23
+        0x7e020215,0x4a020216,            // v1 = s21+s22
+        0xe0740000,0x80040000
+    },9,1,0,0,0,count,first);
+}
+
+// Enter at the comparison, then take two different backedges through
+// separate updates. The final counter is 4 and the sum is 2+3+2.
+inline std::vector<uint8_t> MultiLatchLoop(UINT edge=0xbf82fff6)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe940380,0xbe950380,0xbf820004,
+        0x81158215,0xbf820002,0x81158315,0xbf820000,
+        0x81148114,0xbf098414,0xbf850004,0xbf068214,0xbf850001,edge,0xbf82fff7,
+        0x7e000215,0x4a000018,0x7e020214,0xe0740000,0x80040000
+    });
+}
+
+// Each lane exchanges with its eight-lane neighbour, then selects the
+// first sum from the other row of 16. Read the two host halves at lane 0.
+inline std::vector<uint8_t> RowExchange()
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,
+        0x7e020300,0x4a0202e9,0xde54c101,0xd7780002,0x02010101,
+        0xd760001a,0x00014101,0x7da40080,0x4a000418,0x7e02021a,
+        0xe0740000,0x80040000
+    },9,64);
+}
+
+// Clear the sign bit and set bit 33 modulo 32 in different SGPRs.
+inline std::vector<uint8_t> ScalarBitSet()
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe981b9f,0xbe861da1,
+        0x7e000218,0x7e020206,0xe0740000,0x80040000
+    });
 }
 
 } // namespace pc_compat::test_fixtures
