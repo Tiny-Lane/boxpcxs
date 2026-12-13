@@ -628,7 +628,6 @@ int RunSharedComputeTableAccess()
 
     ComPtr<ID3D12Device> device;
     if (!CreateOracleD3D12Device(device)) return ReturnTestBlocked("shared table needs a D3D12 device");
-    if (!cache::PreciseDirectHeapEnabledByEnv()) return ReturnTestSkip("exact shader access flags disabled");
 
     // A native no-op PSO isolates recording-time resource preparation from shader translation.
     std::vector<uint8_t> bytecode;

@@ -43,7 +43,7 @@ inline std::wstring MakeChildEnvironment(const wchar_t* name, const wchar_t* val
     return block;
 }
 
-// Exercise a first-read cache in a fresh process without changing suite-wide env.
+// A null name inherits the environment unchanged for process-only isolation.
 inline bool RunSelfWithEnvironment(const wchar_t* name, const wchar_t* value,
                                    std::wstring_view probe, DWORD timeoutMs)
 {
@@ -51,8 +51,8 @@ inline bool RunSelfWithEnvironment(const wchar_t* name, const wchar_t* value,
     const DWORD len = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
     if (len == 0u || len >= exe.size()) return false;
     exe.resize(len);
-    auto environment = MakeChildEnvironment(name, value);
-    if (environment.empty()) return false;
+    auto environment = name ? MakeChildEnvironment(name, value) : std::wstring{};
+    if (name && environment.empty()) return false;
     auto cmd = L"\"" + exe + L"\" ";
     cmd.append(probe);
 
@@ -65,7 +65,7 @@ inline bool RunSelfWithEnvironment(const wchar_t* name, const wchar_t* value,
     PROCESS_INFORMATION child{};
     std::fflush(nullptr);
     if (!::CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment.data(), nullptr, &startup, &child)) {
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, name ? environment.data() : nullptr, nullptr, &startup, &child)) {
         std::printf("FAIL: launching %ls, error=%lu\n", cmd.c_str(), ::GetLastError());
         return false;
     }

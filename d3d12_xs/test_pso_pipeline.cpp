@@ -4550,23 +4550,11 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
     return true;
 }
 
-constexpr wchar_t kDynamicConfigEnv[] = L"PC_COMPAT_D3D12_DYNAMIC_CONFIG";
-constexpr std::string_view kTranslatedConfigProbe = "--translated-config-probe=";
+constexpr std::string_view kPipelineProbe = "--isolated-pipeline=";
 
-bool RunTranslatedConfigTestChild(std::string_view mode)
+// The pipeline tests need a fresh native library and scheduler instance.
+bool RunPipelineProbe(std::string_view mode)
 {
-    if (mode == "precise-on") {
-        // Startup env selected precise mode; the value is latched at first read.
-        return PreciseDirectHeapEnabledByEnv() &&
-            ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"0") &&
-            PreciseDirectHeapEnabledByEnv();
-    }
-    if (mode == "precise-off") {
-        return !PreciseDirectHeapEnabledByEnv() &&
-            ::SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1") &&
-            !PreciseDirectHeapEnabledByEnv();
-    }
-
     ComPtr<ID3D12Device> device;
     if (!CreateWarpDevice(device)) return false;
     const ScopedDeviceTranslationCacheCleanup cleanup(device.Get());
@@ -4578,23 +4566,15 @@ bool RunTranslatedConfigTestChild(std::string_view mode)
     return false;
 }
 
-bool RunTranslatedConfigTest(std::wstring_view childArgs, const wchar_t* envValue = L"1",
-                             DWORD timeoutMs = 120000u, const wchar_t* envName = kDynamicConfigEnv)
+bool CheckIsolatedPipeline(std::wstring_view childArgs)
 {
-    std::wstring probe = pc_compat::test_runner::Utf8ToWide(kTranslatedConfigProbe);
+    auto probe = pc_compat::test_runner::Utf8ToWide(kPipelineProbe);
     probe.append(childArgs);
-    return pc_compat::test_fixtures::RunSelfWithEnvironment(envName, envValue, probe, timeoutMs);
+    return pc_compat::test_fixtures::RunSelfWithEnvironment(nullptr, nullptr, probe, 120000u);
 }
 
-bool CheckPsoLruProviderLifetimeAndDynamicConfig()
+bool CheckPsoLruProviderLifetime()
 {
-    // T03: precise-direct-heap startup mode latched at first read, both modes
-    // verified in native processes.
-    if (!RunTranslatedConfigTest(L"precise-off", L"0", 15000u,
-                                  L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP") ||
-        !RunTranslatedConfigTest(L"precise-on", L"1", 15000u,
-                                  L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP")) return false;
-
     const auto readAtomic = [](void* ctx) noexcept -> uint64_t {
         return static_cast<const std::atomic<uint64_t>*>(ctx)->load(std::memory_order_acquire);
     };
@@ -4695,8 +4675,8 @@ int main(int argc, char** argv)
 {
     if (argc == 2) {
         const std::string_view arg(argv[1]);
-        if (arg.starts_with(kTranslatedConfigProbe)) {
-            return RunTranslatedConfigTestChild(arg.substr(kTranslatedConfigProbe.size())) ? 0 : 1;
+        if (arg.starts_with(kPipelineProbe)) {
+            return RunPipelineProbe(arg.substr(kPipelineProbe.size())) ? 0 : 1;
         }
         if (arg == "--pso-writer-lease-blocked" || arg == "--pso-writer-lease-available") {
             return CheckCacheWriterLeaseChild(arg == "--pso-writer-lease-available") ? 0 : 1;
@@ -4719,11 +4699,11 @@ int main(int argc, char** argv)
     };
 
     const std::vector<tr::CaseSpec> cases = {
-        {"lru_frame3d_provider_lifetime_and_t03_config", "cpu", nullptr, tr::kDepCpu, true, true, false,
-         "N10 concurrent reader-drained frame3d provider and T03 uniform env cache contract",
+        {"lru_frame3d_provider_lifetime", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Concurrent frame3d provider replacement waits for readers",
          [&](const tr::CaseContext&) {
-             return wrap(CheckPsoLruProviderLifetimeAndDynamicConfig(),
-                         "N10/T03 provider lifetime or dynamic config check failed");
+             return wrap(CheckPsoLruProviderLifetime(),
+                         "Frame provider lifetime check failed");
          }},
         {"static_sampler_and_key_determinism", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Static sampler canonicalization, priming digest, and key determinism",
@@ -4746,7 +4726,7 @@ int main(int argc, char** argv)
         {"decoupled_scheduler_and_warm_library", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Decoupled PSO scheduler, warm .psolib sharding, dedup, and dormancy",
          [&](const tr::CaseContext&) {
-             return wrap(RunTranslatedConfigTest(L"warm-library"),
+             return wrap(CheckIsolatedPipeline(L"warm-library"),
                          "decoupled scheduler and warm library failed");
          }},
         {"four_phase_contract", "gpu", nullptr, tr::kDepGpu, true, true, false,
@@ -4764,7 +4744,7 @@ int main(int argc, char** argv)
         {"graphics_four_phase_pipeline", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Graphics four-phase lazy materializer and frame wait budgets",
          [&](const tr::CaseContext&) {
-             return wrap(RunTranslatedConfigTest(L"graphics-four-phase"),
+             return wrap(CheckIsolatedPipeline(L"graphics-four-phase"),
                          "graphics four-phase pipeline failed");
          }},
         {"fingerprint_and_key_parity", "cpu", nullptr, tr::kDepCpu, true, true, false,

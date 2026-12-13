@@ -1651,8 +1651,7 @@ try
             }
             anyMatchedTableSpec = true;
             if (spec.allStagesExactAccess &&
-                (spec.unionAccessFlags & pc_compat::kShaderTableAccessClassified) != 0u &&
-                cache::PreciseDirectHeapEnabledByEnv()) {
+                (spec.unionAccessFlags & pc_compat::kShaderTableAccessClassified) != 0u) {
                 unionTableAccessFlags |= spec.unionAccessFlags;
             } else {
                 allMatchedExactAccess = false;
@@ -1667,8 +1666,7 @@ try
                 const auto* titleRootEntry = ResolveTitleRootEntryLazy(state);
                 if (titleRootEntry &&
                     !(spec.allStagesExactAccess &&
-                      (spec.unionAccessFlags & pc_compat::kShaderTableAccessClassified) != 0u &&
-                      cache::PreciseDirectHeapEnabledByEnv())) {
+                      (spec.unionAccessFlags & pc_compat::kShaderTableAccessClassified) != 0u)) {
                     hasShaderCbv |= titleRootEntry->TableHasCbvRange(spec.slot);
                 } else if (spec.allStagesExactAccess &&
                            (spec.unionAccessFlags & pc_compat::kShaderTableAccessCbv) != 0u) {

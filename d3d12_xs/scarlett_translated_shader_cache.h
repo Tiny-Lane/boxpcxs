@@ -193,24 +193,10 @@ inline constexpr uint32_t kHwRtQueryFeatures = kFeatHwRtRayQuery | kFeatHwRtDyna
     return !traversalEnabled;
 }
 
-// Environment gate for isolated A/B verification on packs carrying
-// kFeatPreciseDirectHeapClass. Defaults ON; "0" forces legacy kFeatDirectHeap semantics.
-[[nodiscard]] inline bool PreciseDirectHeapEnabledByEnv() noexcept
-{
-    const auto readEnv = []() noexcept -> bool {
-        wchar_t value[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", value, static_cast<DWORD>(std::size(value)));
-        return !(len == 1u && value[0] == L'0');
-    };
-    static const bool enabled = readEnv();
-    return enabled;
-}
-
+// Unknown producers keep conservative access until all stages are classified.
 [[nodiscard]] inline bool HasPreciseDirectHeapClass(uint32_t features) noexcept
 {
-    return PreciseDirectHeapEnabledByEnv() &&
-           (features & kFeatPreciseDirectHeapClass) != 0u;
+    return (features & kFeatPreciseDirectHeapClass) != 0u;
 }
 
 [[nodiscard]] inline bool UsesDirectResourceHeap(uint32_t features) noexcept
@@ -240,7 +226,7 @@ inline constexpr uint32_t kHwRtQueryFeatures = kFeatHwRtRayQuery | kFeatHwRtDyna
     if ((features & (kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead)) != 0u) {
         return (features & kFeatDirectResourceHeapBufferRead) != 0u;
     }
-    // Legacy precise v2 pack without resource-kind split fails closed.
+    // An unclassified read can touch either texture or buffer storage.
     return true;
 }
 
@@ -385,8 +371,7 @@ struct TranslatedTableSpan {
 
     [[nodiscard]] bool HasExactAccessFlags() const noexcept
     {
-        return PreciseDirectHeapEnabledByEnv() &&
-               (accessFlags & pc_compat::kShaderTableAccessClassified) != 0u;
+        return (accessFlags & pc_compat::kShaderTableAccessClassified) != 0u;
     }
     [[nodiscard]] bool MayAccessCbv() const noexcept
     {

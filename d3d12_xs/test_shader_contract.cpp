@@ -8,7 +8,6 @@
 #include "translated/translated_pso_cache_entries.h"
 #include "test_common_runner.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
-#include "tests/fixtures/environment_process_fixture.h"
 #include "rectlist_oracle_vs.generated.h"
 #include "rectlist_oracle_ps.generated.h"
 
@@ -26,8 +25,6 @@
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
-constexpr char kPreciseClassificationOnProbe[] = "--shader-precise-classification-on";
-constexpr char kPreciseClassificationOffProbe[] = "--shader-precise-classification-off";
 
 DxilBytecode MakeOwnedTestDxil(std::vector<uint8_t> bytes)
 {
@@ -630,18 +627,12 @@ bool CheckStablePipelineLibraryContract()
 }
 } // namespace
 
-static bool TestPreciseDirectHeapClassification(bool expectedEnabled)
+static bool TestPreciseDirectHeapClassification()
 {
     using pc_compat::scarlett_compute::ClassifyComputeResourceAccess;
     using pc_compat::translated_gfx::ClassifyGraphicsUavAccess;
 
-    // Check the latched startup mode before selecting independent expectations.
-    if (const bool actual = PreciseDirectHeapEnabledByEnv(); actual != expectedEnabled) {
-        std::printf("FAIL precise direct heap startup: expected=%d actual=%d\n", expectedEnabled, actual);
-        return false;
-    }
     bool ok = true;
-    if (expectedEnabled) {
     const uint32_t tableOnly = kFeatDirectHeap | kFeatSlotStrides | kFeatPreciseDirectHeapClass;
     ok = !UsesDirectResourceHeap(tableOnly) && !UsesDirectResourceHeapUav(tableOnly) &&
          !UsesDirectResourceHeapBufferRead(tableOnly) && !UsesDirectResourceHeapTextureRead(tableOnly) &&
@@ -770,26 +761,15 @@ static bool TestPreciseDirectHeapClassification(bool expectedEnabled)
     ok = (MergeStageFeatureMasks(tableOnly, kFeatDirectHeap) & kFeatPreciseDirectHeapClass) == 0u &&
          (MergeStageFeatureMasks(tableOnly, sampOnly) & kFeatPreciseDirectHeapClass) != 0u && ok;
 
-    } else {
-        // Legacy semantics under startup env PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP=0.
-        const uint32_t tableOnly = kFeatDirectHeap | kFeatSlotStrides | kFeatPreciseDirectHeapClass;
-        ok = UsesDirectResourceHeap(tableOnly) && UsesDirectResourceHeapUav(tableOnly) &&
-             UsesDirectSamplerHeap(tableOnly) && NeedsBindlessHeapUmaRefresh(tableOnly) && ok;
-        pc_compat::ComputePsv0Counts tableUavPsv{};
-        tableUavPsv.parsed = true;
-        tableUavPsv.dxilOpsParsed = true;
-        tableUavPsv.hasDirectHeapOp = true;
-        tableUavPsv.hasBufferUavWriteOp = true;
-        TranslatedComputePlan tableUavPlan{};
-        tableUavPlan.featureMask = tableOnly;
-        tableUavPlan.cs.featureMask = tableOnly;
-        tableUavPlan.cs.userData.emplace_back().rootKind = kRootKindTable;
-        const auto legacyFallback = ClassifyComputeResourceAccess(tableUavPlan, tableUavPsv);
-        ok = legacyFallback.opaqueBufferUavAccess && legacyFallback.opaqueUavOrdering && ok;
-    }
-
-    std::printf("%s precise direct heap classification and A/B fallback (startup=%d)\n",
-        ok ? "PASS" : "FAIL", expectedEnabled);
+    // Missing classification is the genuine conservative path. Do not
+    // let a process setting erase a known shader access contract.
+    const uint32_t unclassified = kFeatDirectHeap | kFeatSlotStrides;
+    ok = UsesDirectResourceHeap(unclassified) && UsesDirectResourceHeapUav(unclassified) &&
+         UsesDirectSamplerHeap(unclassified) && NeedsBindlessHeapUmaRefresh(unclassified) && ok;
+    tableUavPlan.featureMask = tableUavPlan.cs.featureMask = unclassified;
+    const auto unknown = ClassifyComputeResourceAccess(tableUavPlan, tableUavPsv);
+    ok = unknown.opaqueBufferUavAccess && unknown.opaqueUavOrdering && ok;
+    std::printf("%s direct heap and unclassified access\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -1339,12 +1319,6 @@ pc_compat::test_runner::CaseResult CheckRectListCoverage()
 
 int main(int argc, char** argv)
 {
-    if (argc == 2 && std::string_view(argv[1]) == kPreciseClassificationOnProbe) {
-        return TestPreciseDirectHeapClassification(true) ? 0 : 1;
-    }
-    if (argc == 2 && std::string_view(argv[1]) == kPreciseClassificationOffProbe) {
-        return TestPreciseDirectHeapClassification(false) ? 0 : 1;
-    }
     namespace tr = pc_compat::test_runner;
 
     auto wrap = [](bool ok, const char* failReason) -> tr::CaseResult {
@@ -1440,14 +1414,9 @@ int main(int argc, char** argv)
              return wrap(TestGraphicsResourceAccess(), "graphics resource access failed");
          }},
         {"precise_direct_heap_classification", "cpu", nullptr, tr::kDepCpu, true, true, false,
-         "Precise direct-heap feature flags and A/B fallback",
+         "Known and unclassified direct heap access",
          [&](const tr::CaseContext&) {
-             constexpr wchar_t env[] = L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP";
-             const bool on = pc_compat::test_fixtures::RunSelfWithEnvironment(
-                 env, L"1", tr::Utf8ToWide(kPreciseClassificationOnProbe), 15000u);
-             const bool off = pc_compat::test_fixtures::RunSelfWithEnvironment(
-                 env, L"0", tr::Utf8ToWide(kPreciseClassificationOffProbe), 15000u);
-             return wrap(on && off, "precise direct heap classification failed");
+             return wrap(TestPreciseDirectHeapClassification(), "precise direct heap classification failed");
          }},
         {"slot_view_addresses_gpu_oracle", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Slot view-address root layout (t251, space1) and WARP GPU readback oracle",
