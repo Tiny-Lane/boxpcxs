@@ -55,10 +55,15 @@ struct NativeComputeOutput {
 
 HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chunks,
     std::span<const uint8_t> root, ComputeShaderInspection& inspection, NativeComputeOutput& out);
-bool HasComputeUavTable(std::span<const uint8_t> root, UINT slot, UINT space,
-    UINT reg, bool direct) noexcept;
-bool HasComputeTableRange(std::span<const uint8_t> root, UINT slot, UINT space,
-    D3D12_DESCRIPTOR_RANGE_TYPE type) noexcept;
+struct NativeTableRange {
+    D3D12_DESCRIPTOR_RANGE_TYPE type;
+    UINT space;
+    // Reflected shaders use physical FSSM offsets. A shader without
+    // reflection must instead match the register at the table base.
+    UINT directRegister = UINT_MAX;
+};
+bool HasComputeTableRanges(std::span<const uint8_t> root, UINT slot,
+    std::span<const NativeTableRange> ranges) noexcept;
 
 bool ParseLlvm37Bitcode(
     std::span<const unsigned char> bitcode,

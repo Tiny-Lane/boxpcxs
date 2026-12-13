@@ -162,7 +162,8 @@ bool ResolveStore(Bytes psv, Bytes root, ComputeProgram& ir)
     if (!ir.endByte) return true;
     if (psv.empty()) {
         // Without reflection, only the exact direct register ABI is known.
-        return ir.bindingStride == 1 && HasComputeUavTable(root, ir.slot, 0, ir.reg, true);
+        const NativeTableRange range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, ir.reg};
+        return ir.bindingStride == 1 && ir.reg != UINT_MAX && HasComputeTableRanges(root, ir.slot, {&range,1});
     }
 
     UINT infoSize = 0, count = 0, size = 0;
@@ -173,7 +174,9 @@ bool ResolveStore(Bytes psv, Bytes root, ComputeProgram& ir)
     if (!ReadPod(psv, at, count) || count != 1 ||
         !ReadPod(psv, at + 4, size) || size != sizeof(binding) ||
         !ReadPod(psv, at + 8, binding) || binding[2] != ir.reg || binding[3] != ir.reg ||
-        binding[5] || !HasComputeUavTable(root, ir.slot, binding[1], ir.reg, false)) return false;
+        binding[5]) return false;
+    const NativeTableRange range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, binding[1]};
+    if (!HasComputeTableRanges(root, ir.slot, {&range,1})) return false;
     if (binding[0] == 7 && binding[4] == 11) {
         if (ir.bindingStride != 1) return false;
     } else if (binding[0] == 8 && binding[4] == 12) {

@@ -733,9 +733,10 @@ struct NativeBufferStore {
 };
 
 struct NativeImageView {
-    enum class Kind { None, Constants, Texture2D, Volume };
+    enum class Kind { None, Constants, Structured, Texture2D, Line, Volume };
     Kind kind = Kind::None;
-    uint32_t bytes = 0; // exclusive end of scalar constant buffer loads
+    uint32_t bytes = 0; // Exclusive end of scalar loads, in view-relative bytes.
+    uint32_t stride = 0; // Guest structure size before normalization to RAW.
 };
 
 struct TranslatedComputePlan {

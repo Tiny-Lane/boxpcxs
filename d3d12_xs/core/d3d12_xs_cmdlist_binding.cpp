@@ -299,6 +299,28 @@ static bool MatchesNativeImages(
         if (views[i].kind == Kind::Constants) {
             if (!ScarlettDescriptorBridge::IsValidCbvMirrorToken(token) ||
                 token.cbv.titleSize < views[i].bytes) return false;
+        } else if (views[i].kind == Kind::Structured) {
+            // Preserve the original element size even though the physical
+            // SRV is raw. Lazy slots carry the stride on the resolved token.
+            auto resolved = token;
+            if (ScarlettDescriptorBridge::IsPendingRawToken(token) &&
+                !bridge.ResolvePendingRawTokenForExternal(token, resolved)) return false;
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            if (resolved.view.encodedStride != views[i].stride ||
+                bridge.InspectCpuMirrorBufferSrvEx(resolved, desc, resource) !=
+                    ScarlettDescriptorBridge::BufferSrvInspectStatus::ResolvedBuffer ||
+                !resource || desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER ||
+                desc.Format != DXGI_FORMAT_R32_TYPELESS ||
+                !(desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ||
+                UINT64{desc.Buffer.NumElements} * 4 < views[i].bytes) return false;
+            if (lease) {
+                const auto& summary = lease->ResourceAccessSummary();
+                if (!summary || std::none_of(summary->bufferEntries.begin(), summary->bufferEntries.end(),
+                    [&](const auto& b) {
+                        return b.relativeSlot == i && b.nativeBuffer && b.byteLength >= views[i].bytes &&
+                            HasResourceAccessFlag(b.flags, ResourceAccessFlags::ReadSrv);
+                    })) return false;
+            }
         } else if (views[i].kind == Kind::Texture2D) {
             // The live title slot can still be lazy after publication.
             // Prefer the immutable view retained by this exact GPU lease.
@@ -316,7 +338,7 @@ static bool MatchesNativeImages(
             bridge.InspectCpuMirrorSrv(token, desc, resource);
             if (!resource || desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
                 srv_backing::IsIntegerUmaSrvFormat(desc.Format)) return false;
-        } else if (views[i].kind == Kind::Volume) {
+        } else if (views[i].kind == Kind::Line || views[i].kind == Kind::Volume) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
             if (lease) {
                 if (!lease->HasPublishedUavBindings()) return false;
@@ -327,7 +349,9 @@ static bool MatchesNativeImages(
                 desc = match->desc;
             } else if (bridge.InspectStagedGpuUav(handle + i*sizeof(token), visible, desc, resource)
                        != ScarlettDescriptorBridge::UavMirrorInspection::Resource) return false;
-            if (desc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE3D ||
+            const auto dim = views[i].kind == Kind::Line ? D3D12_UAV_DIMENSION_TEXTURE1D :
+                                                          D3D12_UAV_DIMENSION_TEXTURE3D;
+            if (desc.ViewDimension != dim ||
                 srv_backing::IsIntegerUmaSrvFormat(desc.Format)) return false;
         } else return false;
     }

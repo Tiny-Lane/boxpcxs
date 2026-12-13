@@ -92,22 +92,27 @@ inline std::vector<uint8_t> NativeStoreShader(uint32_t value, uint32_t reg, bool
     return PackNativeShader(raw, 5);
 }
 
-inline std::vector<uint8_t> WithComputeReflection(const std::vector<uint8_t>& base,
-    uint32_t space, uint32_t declared, uint32_t type, uint32_t shape, uint32_t group = 1)
+template<size_t N>
+inline std::vector<uint8_t> AttachComputePsv(const std::vector<uint8_t>& base, const uint32_t (&psv)[N])
 {
     if (base.empty()) return {};
-    const uint32_t psv[]{
-        0x30565350, 88, 52, 0, 0, 0, 0, 0, UINT32_MAX, 5, 0, 0, group, group, group, 0,
-        1, 24, type, space, declared, declared, shape, 0
-    };
-    static_assert(sizeof(psv) == 96);
     const uint32_t next = (static_cast<uint32_t>(base.size()) + 7u) & ~3u;
-    const uint32_t header[]{0x43425844, 0, 0, 0, 0, 1, next + 96u, 2, 40, next};
+    const uint32_t header[]{0x43425844, 0, 0, 0, 0, 1, next + uint32_t(sizeof(psv)), 2, 40, next};
     std::vector<uint8_t> blob(next + sizeof(psv));
     std::memcpy(blob.data(), header, sizeof(header));
     std::memcpy(blob.data() + 40, base.data() + 36, base.size() - 36);
     std::memcpy(blob.data() + next, psv, sizeof(psv));
     return blob;
+}
+
+inline std::vector<uint8_t> WithComputeReflection(const std::vector<uint8_t>& base,
+    uint32_t space, uint32_t declared, uint32_t type, uint32_t shape, uint32_t group = 1)
+{
+    const uint32_t psv[]{
+        0x30565350, 88, 52, 0, 0, 0, 0, 0, UINT32_MAX, 5, 0, 0, group, group, group, 0,
+        1, 24, type, space, declared, declared, shape, 0
+    };
+    return AttachComputePsv(base,psv);
 }
 
 // Guest reflection and the physical table register must agree.
@@ -118,7 +123,7 @@ inline std::vector<uint8_t> ReflectedStore(uint32_t value, uint32_t reg, uint32_
         space, declared, stride == 1 ? 7u : 8u, stride == 1 ? 11u : 12u);
 }
 
-// All 64 threads write their XYZ as float. Only the first half-wave has
+// All 64 threads write their XYZ as float. Only the first quarter-wave has
 // z==0, so the alpha tests a wave-wide vote across host waves of 32.
 inline std::vector<uint8_t> VolumeShader(uint32_t jump = 1, uint32_t shape = 4)
 {
@@ -151,6 +156,47 @@ inline std::vector<uint8_t> VolumeShader(uint32_t jump = 1, uint32_t shape = 4)
     std::memcpy(p+64,tables,sizeof(tables));
     std::memcpy(p+code/4,words,sizeof(words));
     return WithComputeReflection(PackNativeShader(raw,5),3,6,6,shape,4);
+}
+
+// Two independent guest wave64s. The second wave skips an entire region
+// that contains another vote. All lanes reconverge before the final store.
+inline std::vector<uint8_t> MaskedLineShader(uint32_t stride=16, uint32_t restore=12)
+{
+    constexpr uint32_t code = 336;
+    const uint32_t words[]{
+        0xbe850380, 0xf4080202, 0xfa000000, 0xf40c0002, 0xfa000020,
+        0xbf8cc07f, 0xf4200404, 0xfa00000c, 0xbf8cc07f,
+        0x7e0202f2, 0xbe8c047e, 0x7da800a0, // v1=1, save EXEC, EXEC &= (32 > x)
+        0xbf880004, 0x7e020210, 0x8afe7e0c, // first 32 read the SRV, invert
+        0xbf880001, 0x7e0202f4, 0xbefe0400u|restore, // next 32 write 2
+        0x7e040d00, 0x7e0602f2, 0x7e0802f2, 0xf0201f00, 0x00000100, 0xbf810000
+    };
+    std::vector<uint32_t> raw((16+code+sizeof(words))/4);
+    raw[0]=0x4d535346;
+    raw[1]=0x101;
+    raw[2]=code+sizeof(words);
+    auto* p=raw.data()+4;
+    p[0]=6;
+    for (UINT i=2; i<24; ++i) p[i]=0xdeadbeef;
+    p[24]=112;
+    auto* r=p+28;
+    r[0]=code;
+    r[2]=sizeof(words);
+    r[10]=256;
+    r[12]=296;
+    r[14]=r[15]=2;
+    r[20]=7;
+    r[30]=10;
+    r[31]=128;
+    r[32]=r[33]=1;
+    const uint32_t tables[]{3,0,1,7,4, 3,8,1,6,4, 0x300,0,7,stride,0x404, 0x303,8,6,4,0x408};
+    std::memcpy(p+64,tables,sizeof(tables));
+    std::memcpy(p+code/4,words,sizeof(words));
+    const uint32_t psv[]{
+        0x30565350,112,52,0,0,0,0,0,UINT32_MAX,5,0,0,128,1,1,0,
+        2,24, 5,3,7,7,12,0, 6,3,6,6,1,0
+    };
+    return AttachComputePsv(PackNativeShader(raw,5),psv);
 }
 
 } // namespace pc_compat::test_fixtures

@@ -250,13 +250,19 @@ view. At dispatch the recorder checks this exact lease, stride, access extent
 and counter absence. An incompatible view fails Close before submission.
 
 The [image frontend](../d3d12_xs/compute/native_image.cpp) checks the
-physical FSSM layout against PSV0 and the registered root table. It lowers
-bounded forward branches, scalar buffer loads, vector arithmetic, 2D texture
-loads and 3D float4 stores. The recorder checks the leased SRV, UAV and CBV
-views, including lazy textures already published in the access summary.
-Wave-wide predicates use a 32-lane host wave. When a single guest wave64
-spans both host waves, a synchronized group vote carries the predicate
-across them. Larger groups requiring that emulation are rejected.
+physical FSSM layout against PSV0 and the registered root table. One root
+parse validates all used ranges. The frontend lowers forward branches,
+constant and structured scalar loads, vector arithmetic, 2D texture loads
+and 1D or 3D float4 stores. The recorder checks the leased SRV, UAV and CBV
+views, including original structured strides and lazy textures already
+published in the access summary.
+
+Comparisons can update a predicate or narrow the active lane mask. Saving,
+inverting and restoring that mask controls vector writes. Each guest wave64
+has a separate group-shared vote across two 32-lane host waves. All lanes
+reach the barriers outside conditional blocks, even when one guest wave
+skips a nested branch. The wide-table GPU test checks a 64-texel volume
+and a 128-texel line with separate wave decisions and a structured SRV.
 
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and

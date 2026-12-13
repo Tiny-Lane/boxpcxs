@@ -38,6 +38,7 @@ bool ReadBindings(const native_shader::Program& program, Bytes psv, Bytes root,
     if (overlaps(layout, ranges*20ull) || overlaps(used, count*20ull) ||
         (layout < used+count*20ull && used < layout+ranges*20ull)) return false;
     out.views.resize(count);
+    std::array<NativeTableRange,32> required{};
     std::bitset<32> matched;
     out.flags = kShaderTableAccessClassified;
     for (UINT i=0; i<count; ++i) {
@@ -68,25 +69,33 @@ bool ReadBindings(const native_shader::Program& program, Bytes psv, Bytes root,
                 view.kind = Kind::Constants;
                 rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
                 out.flags |= kShaderTableAccessCbv;
+            } else if (b[0]==0x300 && b[3] && b[3]%4==0 &&
+                       b[3]<=D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES &&
+                       (b[4]&255)==4 && type==5 && shape==12) {
+                view.kind = Kind::Structured;
+                view.stride = b[3];
+                rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                out.flags |= kShaderTableAccessBufferSrv;
             } else if (b[0]==0x300 && b[3]==4 && (b[4]&255)==8 && type==3 && shape==2) {
                 view.kind = Kind::Texture2D;
                 rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                 out.flags |= kShaderTableAccessTextureSrv;
-            } else if (b[0]==0x303 && b[3]==4 && (b[4]&255)==8 && type==6 && shape==4) {
-                view.kind = Kind::Volume;
+            } else if (b[0]==0x303 && b[3]==4 && (b[4]&255)==8 && type==6 && (shape==1 || shape==4)) {
+                view.kind = shape==1 ? Kind::Line : Kind::Volume;
                 rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 out.flags |= kShaderTableAccessTextureUav;
             } else continue;
-            if (!HasComputeTableRange(root, out.table, space, rangeType)) return false;
+            required[i] = {rangeType, space};
             matched.set(j);
             break;
         }
         if (view.kind == Kind::None) return false;
     }
-    return (out.flags & kShaderTableAccessTextureUav) != 0;
+    return (out.flags & kShaderTableAccessTextureUav) != 0 &&
+           HasComputeTableRanges(root, out.table, {required.data(),count});
 }
 
-// Only forward control flow with an unchanged EXEC is admitted. SGPRs
+// Only forward control flow is admitted. SGPRs
 // can hold a scalar word, a lane predicate, or part of a descriptor. Keep
 // these distinct and intersect definite assignments at each join.
 enum Value : int { Unknown = -1, Data = -2, Table = -3, Zero = -4, Predicate = -5 };
@@ -117,6 +126,7 @@ struct Emitter {
     std::string body;
     size_t pc = 0;
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;
+    bool masked = false;
     UINT temp = 0;
 
     UINT Next()
@@ -143,6 +153,7 @@ struct Emitter {
     void Put(UINT dst, std::string rhs)
     {
         state.v.set(dst);
+        if (masked) body += "if(active) ";
         body += V(dst)+"="+rhs+";\n";
     }
 
@@ -165,13 +176,16 @@ struct Emitter {
         if (kind == 2 || kind == 3) {
             if (state.s[base]!=Table || state.s[base+1]!=Zero || offset%32) return false;
             const UINT index = offset/32, width = 1u<<kind;
-            if (index>=out.views.size() || dst+width>106 ||
-                width != (out.views[index].kind==Kind::Constants ? 4u : 8u)) return false;
+            if (index>=out.views.size() || dst+width>106) return false;
+            const auto type = out.views[index].kind;
+            if (width != (type==Kind::Constants || type==Kind::Structured ? 4u : 8u)) return false;
             for (UINT i=0; i<width; ++i) state.s[dst+i] = static_cast<int>(8*index+i);
             return true;
         }
         UINT index = 0;
-        if (kind<8 || kind>12 || !Descriptor(base,4,Kind::Constants,index)) return false;
+        if (kind<8 || kind>12) return false;
+        const bool structured = Descriptor(base,4,Kind::Structured,index);
+        if (!structured && !Descriptor(base,4,Kind::Constants,index)) return false;
         const UINT width = 1u<<(kind-8);
         if (dst+width>106 || offset+width*4>65536) return false;
         auto& end = out.views[index].bytes;
@@ -179,8 +193,10 @@ struct Emitter {
         for (UINT i=0; i<width; ++i) {
             state.s[dst+i] = Data;
             const UINT address = offset/4+i;
-            body += S(dst+i)+"=r"+to_string(index)+".words["+to_string(address/4)+"]["+
-                    to_string(address%4)+"];\n";
+            // S_BUFFER_LOAD uses a byte offset even on a structured SRV.
+            body += S(dst+i)+"=r"+to_string(index);
+            if (structured) body += ".Load("+to_string(address*4)+");\n";
+            else body += ".words["+to_string(address/4)+"]["+to_string(address%4)+"];\n";
         }
         return true;
     }
@@ -204,13 +220,16 @@ struct Emitter {
             }
             return valid;
         }
-        if ((op!=0xf0201f10 && op!=0xf0201f12) || (arg&0xffe00000) || data>252 ||
-            !Descriptor(base,8,Kind::Volume,index)) return false;
+        const bool line = op==0xf0201f00;
+        if ((!line && op!=0xf0201f10 && op!=0xf0201f12) || (arg&0xffe00000) || data>252 ||
+            !Descriptor(base,8,line ? Kind::Line : Kind::Volume,index)) return false;
         const UINT nsa = op&2 ? Next() : 0;
-        if (nsa>>16 || (!(op&2) && addr>253)) return false;
+        if (nsa>>16 || (!line && !(op&2) && addr>253)) return false;
         const UINT y = op&2 ? nsa&255 : addr+1, z = op&2 ? nsa>>8 : addr+2;
-        body += "r"+to_string(index)+"[uint3("+Read(256+addr,0)+","+Read(256+y,0)+","+
-                Read(256+z,0)+")]=asfloat(uint4(";
+        const std::string coords = line ? Read(256+addr,0) :
+            "uint3("+Read(256+addr,0)+","+Read(256+y,0)+","+Read(256+z,0)+")";
+        if (masked) body += "if(active) ";
+        body += "r"+to_string(index)+"["+coords+"]=asfloat(uint4(";
         for (UINT i=0; i<4; ++i) body += (i ? "," : "")+Read(256+data+i,0);
         body += "));\n";
         hasStore = true;
@@ -236,7 +255,10 @@ struct Emitter {
         const UINT a = arg&511, b = (arg>>9)&511, c = (arg>>18)&511;
         const UINT absMask = extended ? (op>>8)&7 : 0, neg = extended ? arg>>29 : 0;
         const bool clamp = extended && (op&0x8000);
-        if (extended && ((op&0x7800) || (arg&0x18000000))) return false;
+        const UINT scale = extended ? (arg>>27)&3 : 0;
+        if (extended && (op&0x7800)) return false;
+        const bool single = unary || (kind>=0x180 && kind<0x200);
+        if (extended && single && (b || c || (absMask&6) || (neg&6))) return false;
         const UINT literal = (a==255 || (extended && (b==255 || c==255)) || kind==0x12d) ? Next() : 0;
         auto value = [&](UINT src, UINT bit) {
             std::string word = Read(src,literal);
@@ -246,24 +268,41 @@ struct Emitter {
         };
         const auto first = value(a,1);
         if (kind==0x181) {
-            if (clamp) return false;
+            if (clamp || scale || absMask || neg) return false;
             Put(dst,first);
             return valid;
         }
         const std::string x = "asfloat("+first+")";
-        const auto second = unary ? std::string{} : value(extended ? b : 256+((op>>9)&255),2);
+        const auto second = single ? std::string{} : value(extended ? b : 256+((op>>9)&255),2);
         const std::string y = "asfloat("+second+")";
         std::string expr;
         if (kind<0x100) {
-            if (dst>106 || (dst&1) || clamp || (extended && c)) return false;
-            const char* test = kind==1 ? "<" : kind==2 ? "==" : kind==3 ? "<=" : kind==4 ? ">" : nullptr;
-            if (!test) return false;
-            state.s[dst] = state.s[dst+1] = Predicate;
-            body += Mask(dst)+"="+x+test+y+";\n";
+            // On gfx10 a CMPX writes EXEC directly. A regular comparison
+            // only writes a predicate, clearing bits for inactive lanes.
+            const bool update = (kind&16)!=0, integer = (kind&0xe0)==0xc0;
+            if ((kind>=32 && !integer) || clamp || scale || (extended && (c || (neg&4) || (absMask&4))) ||
+                (integer && (absMask || neg)) ||
+                (update ? (extended && dst!=126) : (dst>106 || (dst&1)))) return false;
+            const UINT relation = kind&15;
+            const char* test = relation==1 ? "<" : relation==2 ? "==" : relation==3 ? "<=" :
+                               relation==4 ? ">" : relation==5 ? "!=" : relation==6 ? ">=" :
+                               relation==12 ? "<=" : relation==13 ? "==" : nullptr;
+            if (!test || (integer && relation>6)) return false;
+            expr = (integer ? first : x)+test+(integer ? second : y);
+            if (!integer && relation==5)
+                expr = "("+x+"<"+y+"||"+x+">"+y+")"; // ordered not equal
+            if (relation>=12) expr = "!("+expr+")";
+            if (update) {
+                masked = true;
+                body += "active=active&&("+expr+");\n";
+            } else {
+                state.s[dst] = state.s[dst+1] = Predicate;
+                body += Mask(dst)+"=active&&("+expr+");\n";
+            }
             return valid;
         }
         if (kind==0x346) {
-            if (clamp || absMask || neg) return false;
+            if (clamp || absMask || neg || scale) return false;
             Put(dst,"("+first+"<<("+second+"&31u))+"+Read(c,literal));
             return valid;
         }
@@ -271,7 +310,7 @@ struct Emitter {
         case 0x101: {
             const UINT mask = extended ? c : 106;
             if (mask>106 || (mask&1) || state.s[mask]!=Predicate || state.s[mask+1]!=Predicate ||
-                clamp || absMask || neg) return false;
+                clamp || absMask || neg || scale) return false;
             Put(dst,Mask(mask)+"?"+second+":"+first);
             return valid;
         }
@@ -294,12 +333,16 @@ struct Emitter {
         case 0x14b: expr="mad("+x+","+y+",asfloat("+value(c,4)+"))"; break;
         case 0x157: expr="median3("+x+","+y+",asfloat("+value(c,4)+"))"; break;
         case 0x186: expr="float("+first+")"; break;
+        case 0x1a1: expr="trunc("+x+")"; break;
         case 0x1a5: expr="exp2("+x+")"; break;
         case 0x1a7: expr="log2("+x+")"; break;
         case 0x1aa: expr="rcp("+x+")"; break;
         case 0x1ae: expr="rsqrt("+x+")"; break;
+        case 0x1b3: expr="sqrt("+x+")"; break;
+        case 0x1b6: expr="cos(6.283185307179586f*"+x+")"; break;
         default: return false;
         }
+        if (scale) expr="("+expr+")*"+(scale==1 ? "2.0" : scale==2 ? "4.0" : "0.5");
         if (clamp) expr="saturate("+expr+")";
         Put(dst,"asuint("+expr+")");
         return valid;
@@ -317,13 +360,19 @@ struct Emitter {
         const size_t target = pc+(op&65535);
         if (target>=program.code.size()/4 || (op&0x8000)) return false;
         std::string test;
-        if (kind==4 || kind==5) {
-            if (!state.scc) return false;
-            test = kind==4 ? "!scc" : "scc";
-        } else if (kind==6 || kind==7) {
-            if (state.s[106]!=Predicate) return false;
+        if (kind>=4 && kind<=9) {
+            if (kind<6 && !state.scc) return false;
+            if ((kind==6 || kind==7) && (state.s[106]!=Predicate || state.s[107]!=Predicate)) return false;
+            // Votes must run outside skipped blocks. A group contains
+            // independently branching guest waves, but all host lanes must
+            // still encounter the same sequence of group barriers.
+            EndBlock();
             reduces = true;
-            test = kind==6 ? "!anyLane(mask[106],lane)" : "anyLane(mask[106],lane)";
+            const auto vote = "vote"+to_string(temp++);
+            const auto predicate = kind<6 ? "scc" : kind<8 ? "mask[106]" : "active";
+            body += "bool "+vote+"=anyLane("+predicate+",lane);\n";
+            if (!targets.empty()) body += "if(jump<="+to_string(pc-1)+"u) ";
+            test = kind&1 ? vote : "!"+vote;
         } else if (kind!=2) return false;
         auto [pending, fresh] = targets.emplace(target,state);
         if (!fresh) pending->second.Merge(state);
@@ -338,6 +387,26 @@ struct Emitter {
     {
         if ((op>>16)==0xbf8c || (op>>16)==0xbf80 || (op>>16)==0xbfa0) return true;
         if ((op>>23)==0x17f) return Branch(op);
+        if ((op&0xff80ff00)==0xbe800400) {
+            const UINT dst = (op>>16)&127, src = op&255;
+            if (src==126 && dst<106 && !(dst&1)) {
+                state.s[dst]=state.s[dst+1]=Predicate;
+                body += Mask(dst)+"=active;\n";
+            } else if (dst==126 && src<106 && !(src&1) &&
+                       state.s[src]==Predicate && state.s[src+1]==Predicate) {
+                masked = true;
+                body += "active="+Mask(src)+";\n";
+            } else return false;
+            return true;
+        }
+        if ((op&0xffffff00)==0x8afe7e00) {
+            // S_ANDN2_B64 EXEC, saved, EXEC selects the other arm.
+            const UINT src = op&255;
+            if (src>106 || (src&1) || state.s[src]!=Predicate || state.s[src+1]!=Predicate) return false;
+            masked = state.scc = true;
+            body += "active="+Mask(src)+"&&!active;scc=active;\n";
+            return true;
+        }
         if ((op&0xff80ff00)==0xbe800300) {
             const UINT dst = (op>>16)&127, src = op&255;
             if (dst>=106) return false;
@@ -357,12 +426,10 @@ struct Emitter {
             return valid;
         }
         if ((op&0xffff00ff)==0x87ea007e) {
-            // EXEC is unchanged throughout this subset. Retain one boolean
-            // per lane for VCC and reduce it only for a wave-wide branch.
+            // Retain one boolean per lane and reduce only at a branch.
             const UINT src = (op>>8)&255;
             if (src>106 || (src&1) || state.s[src]!=Predicate || state.s[src+1]!=Predicate) return false;
-            reduces = true;
-            body += "mask[106]="+Mask(src)+";scc=anyLane(mask[106],lane);\n";
+            body += "mask[106]=active&&"+Mask(src)+";scc=mask[106];\n";
             state.s[106]=state.s[107]=Predicate;
             state.scc=true;
             return true;
@@ -419,18 +486,16 @@ struct Emitter {
         }
         if (!ended || !hasStore || accessed.count()!=out.views.size()) return false;
         const auto [x,y,z]=out.group;
-        // All lanes reach every reduction because the admitted scalar
-        // branches only use uniform buffer reads, SCC and whole-wave votes.
-        // One guest wave can span multiple host waves. The third barrier
-        // keeps the next vote from resetting the previous result too soon.
+        // Each group-index range of 64 lanes has a separate vote. The
+        // third barrier protects readers from resets by the next vote.
         const bool groupVote = reduces && wave==64 && x*y*z>32;
-        if (groupVote && x*y*z>64) return false;
         if (groupVote) {
             out.source =
-                "groupshared uint vote;\n"
-                "bool anyLane(bool p,uint i){if(i==0)vote=0;GroupMemoryBarrierWithGroupSync();"
-                "if(p)InterlockedOr(vote,1u);GroupMemoryBarrierWithGroupSync();"
-                "bool result=vote!=0;GroupMemoryBarrierWithGroupSync();return result;}\n";
+                "groupshared uint votes["+to_string((x*y*z+63)/64)+"];\n"
+                "bool anyLane(bool p,uint i){uint w=i>>6;if((i&63)==0)votes[w]=0;"
+                "GroupMemoryBarrierWithGroupSync();if(p)InterlockedOr(votes[w],1u);"
+                "GroupMemoryBarrierWithGroupSync();bool result=votes[w]!=0;"
+                "GroupMemoryBarrierWithGroupSync();return result;}\n";
         } else if (reduces) {
             out.source = "bool anyLane(bool p,uint i){return WaveActiveAnyTrue(p);}\n";
         }
@@ -441,10 +506,12 @@ struct Emitter {
             "struct Constants{uint4 words[4096];};\n"
             "[WaveSize(32)][numthreads("+to_string(x)+","+to_string(y)+","+to_string(z)+")]"
             "void main(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){\n"
-            "uint s[106],v[256],jump=0;bool mask[108],scc;\n";
+            "uint s[106],v[256],jump=0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
         for (size_t i=0; i<out.views.size(); ++i) {
             const auto type=out.views[i].kind;
             out.source += type==Kind::Constants ? "ConstantBuffer<Constants> " :
+                          type==Kind::Structured ? "ByteAddressBuffer " :
+                          type==Kind::Line ? "RWTexture1D<float4> " :
                           type==Kind::Volume ? "RWTexture3D<float4> " : "Texture2D<float4> ";
             out.source += "r"+to_string(i)+"=ResourceDescriptorHeap[(tableBytes>>5)+"+to_string(i)+"];\n";
         }

@@ -5827,6 +5827,52 @@ bool RunWideTableGpuReadback(TestRunState& s)
     pixels->Unmap(0,nullptr);
     if (!check(exact && rejectView(0,16), "volume texels and wrong-dimension rejection")) return false;
     std::puts("PASS: native 3D store and cross-wave conditional, all 64 RGBA texels");
+    if (!check(createStore(MaskedLineShader(14)) == DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(MaskedLineShader(16,14)) == DXGI_ERROR_UNSUPPORTED && !pso &&
+               SUCCEEDED(createStore(MaskedLineShader())) && pso,
+               "structured stride, saved EXEC and 1D pipeline")) return false;
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    td.Width = 128;
+    td.Height = td.DepthOrArraySize = 1;
+    ComPtr<ID3D12Resource> line;
+    if (FAILED(desktop->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &td,
+               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&line)))) return false;
+    image = {};
+    image.Format = td.Format;
+    image.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+    titleDevice->CreateUnorderedAccessView(line.Get(), nullptr, &image, slotHandle(kRewriteSlot+1));
+    const auto recordLine = [&](UINT stride) {
+        auto desc = makePoolSrvDesc(0);
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.Buffer.StructureByteStride = stride;
+        desc.Buffer.NumElements = 2;
+        createSRV(titleDeviceVoid, pool.Get(), &desc, slotHandle(kRewriteSlot));
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), pso.Get()))) return E_FAIL;
+        setRoot(list.Get(),root.Get());
+        setHeaps(list.Get(),1,tables);
+        setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot}*increment);
+        list->Dispatch(1,1,1);
+        return list->Close();
+    };
+    if (!check(recordLine(8)==E_NOTIMPL && SUCCEEDED(recordLine(16)) && submitAndWait(17),
+               "reject wrong structured stride and submit 1D store")) return false;
+    if (FAILED(copy.BeginRecording())) return false;
+    const auto lineBarrier = TransitionBarrier(line.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                              D3D12_RESOURCE_STATE_COPY_SOURCE);
+    copy.List()->ResourceBarrier(1,&lineBarrier);
+    src.pResource = line.Get();
+    dst.PlacedFootprint.Footprint = {td.Format,128,1,1,2048};
+    copy.List()->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    if (FAILED(copy.SubmitAndWait()) || FAILED(pixels->Map(0,nullptr,&mapped))) return false;
+    for (UINT x=0; x<128; ++x) {
+        const float red = x<32 ? std::bit_cast<float>(canaries[3]) : x<64 ? 2.0f : 1.0f;
+        const float expected[]{red,float(x),1.0f,1.0f};
+        const auto* observed = static_cast<const uint8_t*>(mapped)+16*x;
+        exact &= std::memcmp(observed,expected,sizeof(expected)) == 0;
+    }
+    pixels->Unmap(0,nullptr);
+    if (!check(exact, "two independent wave64 masks and structured SRV read")) return false;
+    std::puts("PASS: native 1D store, independent wave64 votes and EXEC restore, all 128 texels");
     return true;
 }
 
