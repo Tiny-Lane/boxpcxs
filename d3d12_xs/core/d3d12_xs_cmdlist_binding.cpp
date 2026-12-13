@@ -364,9 +364,13 @@ static bool MatchesNativeViews(
                 continue;
             }
             if (view.kind==Kind::BufferUav) {
-                // Structured guest buffers are normalized to a RAW UAV. Both
-                // the encoded stride and the accessible byte extent must match.
-                if (stride!=view.stride || desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER ||
+                // Without an index, vector offset or scalar offset, GFX10
+                // addresses fixed bytes of element zero. A RAW alias covers
+                // exactly those addresses if the full byte extent is present.
+                // Still reject other structure sizes and all indexed aliases.
+                const bool fixedRawAlias = stride==1 && view.stride>1 && !view.variableAddress &&
+                                           view.bytes && view.bytes<=view.stride;
+                if ((!fixedRawAlias && stride!=view.stride) || desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER ||
                     desc.Buffer.StructureByteStride || desc.Buffer.CounterOffsetInBytes ||
                     desc.Format!=DXGI_FORMAT_R32_TYPELESS || desc.Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_RAW ||
                     view.bytes>UINT64{desc.Buffer.NumElements}*4) return false;

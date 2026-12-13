@@ -263,6 +263,9 @@ without creating a shader handle. A descriptor load from a hole fails.
 Buffer instructions distinguish byte displacements from structure indices.
 The generated code checks each index against the raw view's byte length
 before multiplication. Out-of-range indices read zero or suppress the write.
+A structured UAV used exclusively for constant byte addresses in element
+zero can bind a RAW view covering the entire accessed byte range. Any
+indexed access, vector or scalar offset requires the declared stride.
 It snapshots addresses before writing aliased destinations. Scalar loads add
 a signed 21-bit displacement to a scalar register. A VM wait must precede
 consumption of vector loads and returning atomic adds. Tests verify both

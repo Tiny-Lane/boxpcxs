@@ -734,6 +734,7 @@ struct NativeView {
     uint32_t bytes = 0; // Exclusive end of static accesses, in view-relative bytes.
     uint32_t stride = 0; // Guest structure size before normalization to RAW.
     bool uint4 = false; // Packed four-word stores require a lossless UINT view.
+    bool variableAddress = false; // Any dynamic buffer operand requires the original view contract.
 };
 
 struct TranslatedComputePlan {

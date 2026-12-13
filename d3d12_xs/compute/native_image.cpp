@@ -254,6 +254,7 @@ struct Emitter {
         if (!indexEnabled && !offsetEnabled && scalar==128) {
             view.bytes=(std::max)(view.bytes,end);
         } else {
+            view.variableAddress=true;
             // Structured buffers are published as raw views. Keep the
             // element check before multiplication so a large guest index
             // cannot wrap to the first element. Snapshot all inputs since
