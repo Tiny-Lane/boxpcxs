@@ -296,6 +296,11 @@ resource tables for compute, vertex and pixel shaders. The signed DXIL
 cache uses the generated source, stage and heap indexing mode. The compute
 PSO lookup uses the actual host root and DXIL. The proxy retains the guest
 descriptor. New variants use the Windows SDK 10.0.28000.0 x64 DXC and validator.
+The first compile verifies both SDK file hashes and retains read handles
+without write or delete sharing until the runtime unloads. Later compiles
+check each file ID against its pinned handle. Each compile owns its COM
+objects and runs the validator on the complete signed DXIL. Close the
+runtime before replacing either SDK binary.
 
 [Native graphics](../d3d12_xs/translated/native_graphics.cpp) supports a
 restricted resource-free VS/PS pair in the graphics stream. It derives

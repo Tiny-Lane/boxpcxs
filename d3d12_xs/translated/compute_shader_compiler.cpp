@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <new>
 #include <span>
 #include <string>
@@ -41,34 +42,26 @@ HRESULT LastErrorOrFail() noexcept
 
 HRESULT FailureOrFail(HRESULT hr) noexcept { return FAILED(hr) ? hr : E_FAIL; }
 
-struct Module final {
-    HMODULE handle = nullptr;
-    ~Module() { if (handle) FreeLibrary(handle); }
-    Module() = default;
-    Module(const Module&) = delete;
-    Module& operator=(const Module&) = delete;
-};
+// Keep the verified file read-only until the runtime unloads. Reopening the
+// exact file ID then avoids rehashing both SDK binaries for every variant.
+// No HMODULE or DXC interface is destroyed under the loader lock.
+struct VerifiedSdkFile final {
+    const wchar_t* path;
+    std::string_view expectedHash;
+    std::mutex mutex;
+    HANDLE pinned = INVALID_HANDLE_VALUE;
+    FILE_ID_INFO identity{};
+    ~VerifiedSdkFile() { if (pinned != INVALID_HANDLE_VALUE) CloseHandle(pinned); }
 
-// Pin the exact named SDK file with no write/delete sharing through all COM
-// uses. Neither the compiler nor the validator is selected via PATH.
-struct PinnedSdkModule final {
-    HANDLE file = INVALID_HANDLE_VALUE;
-    Module module;
-
-    ~PinnedSdkModule()
+    HRESULT Verify() noexcept
     {
-        if (module.handle) {
-            FreeLibrary(module.handle);
-            module.handle = nullptr;
-        }
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-    }
-
-    HRESULT Open(const wchar_t* path, std::string_view expectedHash) noexcept
-    {
-        file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (file == INVALID_HANDLE_VALUE) return LastErrorOrFail();
+        struct CloseFile {
+            HANDLE& handle;
+            ~CloseFile() { if (handle!=INVALID_HANDLE_VALUE) CloseHandle(handle); }
+        } release{file};
 
         BY_HANDLE_FILE_INFORMATION info{};
         LARGE_INTEGER length{};
@@ -79,6 +72,12 @@ struct PinnedSdkModule final {
             length.QuadPart > kMaxSdkFileBytes)
             return HRESULT_FROM_WIN32(ERROR_BAD_EXE_FORMAT);
 
+        FILE_ID_INFO id{};
+        if (!GetFileInformationByHandleEx(file,FileIdInfo,&id,sizeof(id))) return LastErrorOrFail();
+        std::lock_guard lock(mutex);
+        if (pinned != INVALID_HANDLE_VALUE) {
+            return std::memcmp(&id,&identity,sizeof(id))==0 ? S_OK : HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+        }
         const HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0u, 0u, nullptr);
         if (!mapping) return LastErrorOrFail();
         const void* bytes = MapViewOfFile(mapping, FILE_MAP_READ, 0u, 0u, 0u);
@@ -93,15 +92,31 @@ struct PinnedSdkModule final {
         UnmapViewOfFile(bytes);
         CloseHandle(mapping);
         if (expectedHash != hex) return HRESULT_FROM_WIN32(ERROR_INVALID_IMAGE_HASH);
+        pinned = std::exchange(file,INVALID_HANDLE_VALUE);
+        identity = id;
+        return S_OK;
+    }
+};
 
-        module.handle = LoadLibraryExW(path, nullptr,
+struct PinnedSdkModule final {
+    HMODULE handle = nullptr;
+    ~PinnedSdkModule() { if (handle) FreeLibrary(handle); }
+    PinnedSdkModule() = default;
+    PinnedSdkModule(const PinnedSdkModule&) = delete;
+    PinnedSdkModule& operator=(const PinnedSdkModule&) = delete;
+
+    HRESULT Open(VerifiedSdkFile& file) noexcept
+    {
+        const HRESULT hr = file.Verify();
+        if (hr != S_OK) return hr;
+        handle = LoadLibraryExW(file.path, nullptr,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!module.handle) return LastErrorOrFail();
+        if (!handle) return LastErrorOrFail();
 
         wchar_t loaded[MAX_PATH]{};
-        const auto count = GetModuleFileNameW(module.handle, loaded, MAX_PATH);
+        const auto count = GetModuleFileNameW(handle, loaded, MAX_PATH);
         if (!count || count >= MAX_PATH ||
-            CompareStringOrdinal(loaded, -1, path, -1, TRUE) != CSTR_EQUAL)
+            CompareStringOrdinal(loaded, -1, file.path, -1, TRUE) != CSTR_EQUAL)
             return HRESULT_FROM_WIN32(ERROR_BAD_EXE_FORMAT);
         return S_OK;
     }
@@ -109,7 +124,7 @@ struct PinnedSdkModule final {
     DxcCreateInstanceProc Factory() const noexcept
     {
         return std::bit_cast<DxcCreateInstanceProc>(
-            GetProcAddress(module.handle, "DxcCreateInstance"));
+            GetProcAddress(handle, "DxcCreateInstance"));
     }
 };
 
@@ -121,9 +136,11 @@ struct ShaderValidationSdk final {
 
     HRESULT Open() noexcept
     {
-        HRESULT hr = validatorModule.Open(kValidatorPath, kValidatorHash);
+        static VerifiedSdkFile validation{kValidatorPath, kValidatorHash};
+        static VerifiedSdkFile tools{kCompilerPath, kCompilerHash};
+        HRESULT hr = validatorModule.Open(validation);
         if (hr != S_OK) return hr;
-        hr = toolsModule.Open(kCompilerPath, kCompilerHash);
+        hr = toolsModule.Open(tools);
         if (hr != S_OK) return hr;
         const auto makeValidator = validatorModule.Factory();
         makeTools = toolsModule.Factory();
