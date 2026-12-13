@@ -51,7 +51,7 @@
 
 参考 LArp 的分层边界，按以下顺序复核，不共享两侧编译产物。
 
-- 输入阶段对照 LArp 的 larp-shader/src/native.rs 和 G/shader_cache.rs。BoxPCXS 的 compute/compute_shader_inspector.cpp 识别 XDAT，translated/native_program.cpp 校验 XBCH 压缩流、FSSM 记录和硬件阶段。translated/native_graphics.cpp 按完整位宽处理颜色导出补丁，使用客机行号匹配顶点和像素阶段。暂不接受需要资源绑定的图形程序和网格阶段，见[运行时问题](../audit/D3D12_RUNTIME_REWORK_20261208.md)。
+- 输入阶段对照 LArp 的 larp-shader/src/native.rs 和 G/shader_cache.rs。BoxPCXS 的 compute/compute_shader_inspector.cpp 识别 XDAT，translated/native_program.cpp 校验 XBCH 压缩流、FSSM 记录和硬件阶段。compute/native_image.cpp 交叉检查 FSSM、PSV0 和实际根表，并把视图要求传到派发时校验。translated/native_graphics.cpp 按完整位宽处理颜色导出补丁，使用客机行号匹配顶点和像素阶段。暂不接受需要资源绑定的图形程序和网格阶段，见[运行时问题](../audit/D3D12_RUNTIME_REWORK_20261208.md)。
 - 创建阶段对照 G/pipeline.rs 和 P/host.rs。LArp 根据转译产物及布局生成主机根。BoxPCXS 对带反射的单表缓冲写入合成堆索引根，保留调用方根身份，派发时按租约核对物理槽位、客机步长和主机范围。无反射的写入仍须直接匹配注册根。主机 PSO 键覆盖主机签名和代码，描述符指纹另行核对。
 - 热库验收分别记录原生创建、写库和进程复开结果。缓存未命中时要用同一份有效代码创建，写库失败不得使已创建的 PSO 失效。只在同场景、相同提交工作量与实际输出一致时比较帧率。
 

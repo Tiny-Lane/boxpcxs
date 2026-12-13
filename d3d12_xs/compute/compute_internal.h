@@ -57,6 +57,8 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
     std::span<const uint8_t> root, ComputeShaderInspection& inspection, NativeComputeOutput& out);
 bool HasComputeUavTable(std::span<const uint8_t> root, UINT slot, UINT space,
     UINT reg, bool direct) noexcept;
+bool HasComputeTableRange(std::span<const uint8_t> root, UINT slot, UINT space,
+    D3D12_DESCRIPTOR_RANGE_TYPE type) noexcept;
 
 bool ParseLlvm37Bitcode(
     std::span<const unsigned char> bitcode,

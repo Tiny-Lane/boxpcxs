@@ -5770,6 +5770,63 @@ bool RunWideTableGpuReadback(TestRunState& s)
     if (!check(rejectView(storeBufferBytes, 1) && rejectView(0, 1) && rejectView(0, 8),
                "reject wrong stride and truncated raw UAV before submission")) return false;
     std::puts("PASS: physical table remap with raw and structured UAV GPU writes");
+    using namespace pc_compat::test_fixtures;
+    if (!check(createStore(VolumeShader(2)) == DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(VolumeShader(4)) == DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(VolumeShader(1,2)) == DXGI_ERROR_UNSUPPORTED && !pso,
+               "reject invalid jump targets and reflected image dimensions")) return false;
+    const auto volumeStatus = createStore(VolumeShader());
+    if (FAILED(volumeStatus) || !pso) {
+        std::fprintf(stderr,"FAIL: volume pipeline status=0x%08lx\n",volumeStatus);
+        return false;
+    }
+    // Use a native texture so the final copy can be consumed independently
+    // of the guest texture layout and command-list ABI.
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    td.Width = td.Height = td.DepthOrArraySize = 4;
+    td.MipLevels = 1;
+    td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const auto props = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    ComPtr<ID3D12Resource> volume, pixels;
+    if (!check(SUCCEEDED(desktop->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &td,
+               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&volume))) &&
+               SUCCEEDED(CreateCommittedBuffer(desktop,D3D12_HEAP_TYPE_READBACK,
+                   D3D12_RESOURCE_STATE_COPY_DEST,4096,pixels)), "allocate native volume")) return false;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC image{};
+    image.Format = td.Format;
+    image.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+    image.Texture3D.WSize = 4;
+    titleDevice->CreateUnorderedAccessView(volume.Get(), nullptr, &image, slotHandle(kRewriteSlot));
+    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), pso.Get()))) return false;
+    setRoot(list.Get(), root.Get());
+    void* tables[]{heap.Get()};
+    setHeaps(list.Get(),1,tables);
+    setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot}*increment);
+    list->Dispatch(1,1,1);
+    if (!check(SUCCEEDED(list->Close()) && submitAndWait(16), "submit native image write")) return false;
+    CommandQueueFixture copy;
+    if (FAILED(copy.Initialize(desktop)) || FAILED(copy.BeginRecording())) return false;
+    const auto barrier = TransitionBarrier(volume.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE);
+    copy.List()->ResourceBarrier(1,&barrier);
+    D3D12_TEXTURE_COPY_LOCATION src{volume.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION dst{pixels.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dst.PlacedFootprint.Footprint = {td.Format,4,4,4,256};
+    copy.List()->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    void* mapped = nullptr;
+    if (FAILED(copy.SubmitAndWait()) || FAILED(pixels->Map(0,nullptr,&mapped))) return false;
+    bool exact = true;
+    for (UINT z=0; z<4; ++z) for (UINT y=0; y<4; ++y) for (UINT x=0; x<4; ++x) {
+        const float expected[]{float(x),float(y),float(z),1.0f};
+        const auto* observed = static_cast<const uint8_t*>(mapped)+1024*z+256*y+16*x;
+        exact &= std::memcmp(observed,expected,sizeof(expected)) == 0;
+    }
+    pixels->Unmap(0,nullptr);
+    if (!check(exact && rejectView(0,16), "volume texels and wrong-dimension rejection")) return false;
+    std::puts("PASS: native 3D store and cross-wave conditional, all 64 RGBA texels");
     return true;
 }
 

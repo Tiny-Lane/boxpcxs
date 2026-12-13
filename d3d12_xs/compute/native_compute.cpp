@@ -1,4 +1,5 @@
 #include "compute_internal.h"
+#include "native_image.h"
 #include "../../common/sha256.h"
 #include "../translated/native_program.h"
 
@@ -220,29 +221,49 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
     const auto unpacked = native_shader::Unpack(part, native_shader::Stage::Compute, program);
     if (FAILED(unpacked)) return unpacked;
     ComputeProgram ir{};
-    if (!Decode(program, ir) ||
-        (inspection.guestThreadGroupDimensions != std::array<UINT, 3>{} &&
-         inspection.guestThreadGroupDimensions != ir.group) ||
-        !ResolveStore(chunks.psv0Chunk, root, ir)) return DXGI_ERROR_UNSUPPORTED;
+    ImageProgram image{};
+    // Select by the declared resource classes before lowering. A rejected
+    // image instruction never falls through to the constant store emitter.
+    UINT type = 0;
+    uint64_t used = 0;
+    const bool texture = program.resources && ReadPod(program.payload, program.record+48, used) &&
+        ReadPod(program.payload, used+16, type) && (program.resources>1 || (type&255)==8);
+    if (texture) {
+        if (!LowerImageProgram(program, chunks.psv0Chunk, root, image)) return DXGI_ERROR_UNSUPPORTED;
+        ir.indexed = true;
+        ir.slot = image.table;
+        ir.group = image.group;
+    } else if (!Decode(program, ir) || !ResolveStore(chunks.psv0Chunk, root, ir)) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    if (inspection.guestThreadGroupDimensions != std::array<UINT, 3>{} &&
+        inspection.guestThreadGroupDimensions != ir.group) return DXGI_ERROR_UNSUPPORTED;
 
     HostCode host;
-    const auto hr = native_shader::Compile(Emit(ir), native_shader::Stage::Compute, ir.indexed, host);
+    const auto hr = native_shader::Compile(texture ? std::move(image.source) : Emit(ir),
+                                           native_shader::Stage::Compute, ir.indexed, host);
     if (FAILED(hr)) return hr;
     out.code = {host, *host};
     if (ir.indexed) {
         auto plan = std::make_shared<cache::TranslatedComputePlan>();
         const auto slot = static_cast<uint8_t>(ir.slot);
-        plan->nativeStore = {ir.bindingStride, ir.endByte, slot};
+        if (texture) plan->nativeImageViews = std::move(image.views);
+        else plan->nativeStore = {ir.bindingStride, ir.endByte, slot};
         plan->threadGroupDimensions = ir.group;
         plan->sourceSha256 = ComputeSha256Array(part.data(), part.size());
         cache::TranslatedShaderRecord stage{};
         stage.dxil = out.code;
         stage.userDataDwords = 1;
         stage.userData.push_back({0, slot, cache::kRootKindTable});
-        stage.tableSpans.push_back({slot, false, 1, kShaderTableAccessClassified | kShaderTableAccessBufferUav});
+        if (texture) {
+            stage.tableSpans.push_back({slot, (image.flags & kShaderTableAccessCbv) != 0,
+                static_cast<UINT>(plan->nativeImageViews.size()), static_cast<uint8_t>(image.flags)});
+        } else {
+            stage.tableSpans.push_back({slot, false, 1, kShaderTableAccessClassified | kShaderTableAccessBufferUav});
+        }
         // Access is confined to the leased table, never an arbitrary heap index.
         stage.featureMask = cache::kFeatPreciseDirectHeapClass | cache::kFeatUavWriteKinds |
-                            cache::kFeatBufferUavWrite;
+                            (texture ? cache::kFeatTextureUavWrite : cache::kFeatBufferUavWrite);
         plan->featureMask = stage.featureMask;
         const cache::StageSynthesisInput stages[]{{&stage, D3D12_SHADER_VISIBILITY_ALL}};
         const auto rootHr = cache::SynthesizeTranslatedRootSignatureWithStrides(

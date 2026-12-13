@@ -779,13 +779,12 @@ try {
 #endif
 
 static HRESULT CompileChecked(std::string_view hlsl, const wchar_t* entry, const wchar_t* profile,
-    std::vector<std::uint8_t>& out) noexcept
+    std::vector<std::uint8_t>& out, size_t maxSourceBytes = 16u * 1024u) noexcept
 try {
     // Keep a prior allocation alive until after compiling even if hlsl aliases it.
     [[maybe_unused]] const auto previous = std::move(out);
     out.clear();
-    constexpr std::size_t kMaxSourceBytes = 16u * 1024u;
-    if (hlsl.empty() || hlsl.size() > kMaxSourceBytes) return E_INVALIDARG;
+    if (hlsl.empty() || hlsl.size() > maxSourceBytes) return E_INVALIDARG;
 
     RecipeValidationSdk sdk;
     HRESULT hr = sdk.Open();
@@ -828,7 +827,9 @@ try {
 
 HRESULT CompileNativeSource(std::string_view source, const wchar_t* profile, std::vector<uint8_t>& dxil) noexcept
 {
-    return CompileChecked(source, L"main", profile, dxil);
+    // Register programs expand into one or more statements per instruction.
+    // Keep the DXIL size bound and the independent validator for every stage.
+    return CompileChecked(source, L"main", profile, dxil, 512u * 1024u);
 }
 
 #if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)

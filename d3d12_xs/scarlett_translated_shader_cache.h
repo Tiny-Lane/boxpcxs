@@ -732,8 +732,16 @@ struct NativeBufferStore {
     uint8_t table = 0;
 };
 
+struct NativeImageView {
+    enum class Kind { None, Constants, Texture2D, Volume };
+    Kind kind = Kind::None;
+    uint32_t bytes = 0; // exclusive end of scalar constant buffer loads
+};
+
 struct TranslatedComputePlan {
     NativeBufferStore nativeStore{};
+    std::vector<NativeImageView> nativeImageViews;
+    bool RequiresNativeViews() const noexcept { return nativeStore.endByte || !nativeImageViews.empty(); }
     TranslatedStagePlan cs{};
     std::vector<DesktopRootDescriptorBind> rootDescriptors;
     uint32_t featureMask = 0u;

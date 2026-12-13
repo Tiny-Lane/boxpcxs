@@ -280,6 +280,60 @@ try {
 // For native instructions the descriptor's type comes from the shader,
 // not the guest root register number. Check the immutable lease when present,
 // otherwise inspect the staged descriptor on the actual bound heap.
+// Image instructions use physical table offsets. Validate the concrete
+// descriptor kinds after table resolution, including any rematerialized UAV.
+static bool MatchesNativeImages(
+    std::span<const translated_shader_cache::NativeImageView> views,
+    const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT64 handle, ID3D12DescriptorHeap* visible) noexcept
+{
+    using Kind = translated_shader_cache::NativeImageView::Kind;
+    std::array<ScarlettDescriptorBridge::CpuMirrorToken, 32> tokens{};
+    if (views.size() > tokens.size()) return false;
+    const auto count = static_cast<UINT>(views.size());
+    const auto scan = ScanDescriptorTableTokens(handle, count, false, tokens);
+    if (!scan.valid || scan.prefixTokenCount < count) return false;
+    for (UINT i = 0; i < count; ++i) {
+        const auto& token = tokens[i];
+        ComPtr<ID3D12Resource> resource;
+        if (views[i].kind == Kind::Constants) {
+            if (!ScarlettDescriptorBridge::IsValidCbvMirrorToken(token) ||
+                token.cbv.titleSize < views[i].bytes) return false;
+        } else if (views[i].kind == Kind::Texture2D) {
+            // The live title slot can still be lazy after publication.
+            // Prefer the immutable view retained by this exact GPU lease.
+            if (lease && lease->ResourceAccessSummary()) {
+                const auto& entries = lease->ResourceAccessSummary()->textureEntries;
+                const auto it = std::find_if(entries.begin(), entries.end(),
+                    [i](const auto& view) { return view.slot == i; });
+                if (it != entries.end() && it->viewKnown) {
+                    if (!it->resource || it->isUav || it->viewDimension != TextureViewDimension::Texture2D ||
+                        srv_backing::IsIntegerUmaSrvFormat(it->viewFormat)) return false;
+                    continue;
+                }
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            bridge.InspectCpuMirrorSrv(token, desc, resource);
+            if (!resource || desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+                srv_backing::IsIntegerUmaSrvFormat(desc.Format)) return false;
+        } else if (views[i].kind == Kind::Volume) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+            if (lease) {
+                if (!lease->HasPublishedUavBindings()) return false;
+                const auto bindings = lease->PublishedUavBindings();
+                const auto match = std::find_if(bindings.begin(), bindings.end(),
+                    [i](const auto& b) { return b.slot == i; });
+                if (match == bindings.end() || !match->resource || match->counter) return false;
+                desc = match->desc;
+            } else if (bridge.InspectStagedGpuUav(handle + i*sizeof(token), visible, desc, resource)
+                       != ScarlettDescriptorBridge::UavMirrorInspection::Resource) return false;
+            if (desc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE3D ||
+                srv_backing::IsIntegerUmaSrvFormat(desc.Format)) return false;
+        } else return false;
+    }
+    return true;
+}
+
 static bool MatchesNativeStore(
     const pc_compat::translated_shader_cache::NativeBufferStore& store,
     const pc_compat::ScarlettDescriptorBridge& descriptors,
@@ -1354,6 +1408,15 @@ bool TryRecordTranslatedComputeOptimized(
                     udFailSubcase = UdFailSubcase::TableLimit;
                     return false;
                 }
+            }
+            if (!plan.nativeImageViews.empty() &&
+                (isSampler || resolvedCount < plan.nativeImageViews.size() ||
+                 !MatchesNativeImages(plan.nativeImageViews, *descriptors,
+                    reused ? reused->lease : lease.Get(), titleHandle, state.viewHeap))) {
+                udFailSubcase = UdFailSubcase::TableResolve;
+                udTableResolveHr = E_INVALIDARG;
+                tableFailure = "native-image-table-view";
+                return false;
             }
             if (plan.nativeStore.endByte &&
                 (titleSlot != plan.nativeStore.table || isSampler || !resolvedCount ||
@@ -3177,8 +3240,8 @@ void ScarlettCommandList::DispatchCommon(
     if (pc_compat::TraceEnabled()) {
         TraceSampledComputeSkipDiagnostic(Slot, self, report, caller);
     }
-    if (activeComputePso->translatedPlan && activeComputePso->translatedPlan->nativeStore.endByte) {
-        self->RecordFailure("DispatchX: native buffer store rejected", Slot, caller, report.status,
+    if (activeComputePso->translatedPlan && activeComputePso->translatedPlan->RequiresNativeViews()) {
+        self->RecordFailure("DispatchX: native resource binding rejected", Slot, caller, report.status,
                             threadGroupCountX, threadGroupCountY, threadGroupCountZ, report.reason);
         return;
     }
@@ -3306,8 +3369,8 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
                 static_cast<unsigned long long>(sample));
         }
     }
-    if (activeComputePso->translatedPlan->nativeStore.endByte)
-        RecordFailure("ExecuteIndirectX: native buffer store rejected", 0x1E8, _ReturnAddress(),
+    if (activeComputePso->translatedPlan->RequiresNativeViews())
+        RecordFailure("ExecuteIndirectX: native resource binding rejected", 0x1E8, _ReturnAddress(),
                       report.status, maxCount, 0, 0, report.reason);
     // Drop only this indirect compute workload on transient resource/descriptor
     // rejection; TryRecordTranslatedExecuteIndirect records the skip without poisoning.

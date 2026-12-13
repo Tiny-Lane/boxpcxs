@@ -244,6 +244,16 @@ type and space. The host root passes a heap byte offset to SM 6.6. The
 descriptor bridge publishes the guest stride alongside the normalized RAW
 view. At dispatch the recorder checks this exact lease, stride, access extent
 and counter absence. An incompatible view fails Close before submission.
+
+The [image frontend](../d3d12_xs/compute/native_image.cpp) checks the
+physical FSSM layout against PSV0 and the registered root table. It lowers
+bounded forward branches, scalar buffer loads, vector arithmetic, 2D texture
+loads and 3D float4 stores. The recorder checks the leased SRV, UAV and CBV
+views, including lazy textures already published in the access summary.
+Wave-wide predicates use a 32-lane host wave. When a single guest wave64
+spans both host waves, a synchronized group vote carries the predicate
+across them. Larger groups requiring that emulation are rejected.
+
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and
 resource tables for compute, vertex and pixel shaders. The signed DXIL

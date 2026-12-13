@@ -92,16 +92,13 @@ inline std::vector<uint8_t> NativeStoreShader(uint32_t value, uint32_t reg, bool
     return PackNativeShader(raw, 5);
 }
 
-// Add independent guest reflection. The table register is intentionally
-// different from the caller root and must agree with the FSSM resource.
-inline std::vector<uint8_t> ReflectedStore(uint32_t value, uint32_t reg, uint32_t space,
-    uint32_t stride, uint32_t offset, uint32_t declared, StoreMode mode = StoreMode::Simple)
+inline std::vector<uint8_t> WithComputeReflection(const std::vector<uint8_t>& base,
+    uint32_t space, uint32_t declared, uint32_t type, uint32_t shape, uint32_t group = 1)
 {
-    const auto base = NativeStoreShader(value, reg, false, stride, offset, mode);
     if (base.empty()) return {};
     const uint32_t psv[]{
-        0x30565350, 88, 52, 0, 0, 0, 0, 0, UINT32_MAX, 5, 0, 0, 1, 1, 1, 0,
-        1, 24, stride == 1 ? 7u : 8u, space, declared, declared, stride == 1 ? 11u : 12u, 0
+        0x30565350, 88, 52, 0, 0, 0, 0, 0, UINT32_MAX, 5, 0, 0, group, group, group, 0,
+        1, 24, type, space, declared, declared, shape, 0
     };
     static_assert(sizeof(psv) == 96);
     const uint32_t next = (static_cast<uint32_t>(base.size()) + 7u) & ~3u;
@@ -111,6 +108,49 @@ inline std::vector<uint8_t> ReflectedStore(uint32_t value, uint32_t reg, uint32_
     std::memcpy(blob.data() + 40, base.data() + 36, base.size() - 36);
     std::memcpy(blob.data() + next, psv, sizeof(psv));
     return blob;
+}
+
+// Guest reflection and the physical table register must agree.
+inline std::vector<uint8_t> ReflectedStore(uint32_t value, uint32_t reg, uint32_t space,
+    uint32_t stride, uint32_t offset, uint32_t declared, StoreMode mode = StoreMode::Simple)
+{
+    return WithComputeReflection(NativeStoreShader(value, reg, false, stride, offset, mode),
+        space, declared, stride == 1 ? 7u : 8u, stride == 1 ? 11u : 12u);
+}
+
+// All 64 threads write their XYZ as float. Only the first half-wave has
+// z==0, so the alpha tests a wave-wide vote across host waves of 32.
+inline std::vector<uint8_t> VolumeShader(uint32_t jump = 1, uint32_t shape = 4)
+{
+    constexpr uint32_t code = 296;
+    const uint32_t words[]{
+        0xbe850380, 0xf40c0002, 0xfa000000, 0xbf8cc07f,
+        0x7e060d00, 0x7e080d01, 0x7e0a0d02, 0x7e0c02f2,
+        0x7c080af0, 0x87ea6a7e, 0xbf870000u | jump, 0x7e0c0280,
+        0xf0201f10, 0x00000300, 0xbf810000
+    };
+    std::vector<uint32_t> raw((16 + code + sizeof(words))/4);
+    raw[0] = 0x4d535346;
+    raw[1] = 0x101;
+    raw[2] = code + sizeof(words);
+    auto* p = raw.data()+4;
+    p[0] = 6;
+    for (UINT i=2; i<24; ++i) p[i]=0xdeadbeef;
+    p[24] = 112;
+    auto* r = p+28;
+    r[0] = code;
+    r[2] = sizeof(words);
+    r[5] = 0; // wave64
+    r[10] = 256;
+    r[12] = 276;
+    r[14] = r[15] = 1;
+    r[20] = 7;
+    r[30] = 0x100a;
+    r[31] = r[32] = r[33] = 4;
+    const uint32_t tables[]{3,0,1,6,4, 0x303,0,6,4,0x408};
+    std::memcpy(p+64,tables,sizeof(tables));
+    std::memcpy(p+code/4,words,sizeof(words));
+    return WithComputeReflection(PackNativeShader(raw,5),3,6,6,shape,4);
 }
 
 } // namespace pc_compat::test_fixtures

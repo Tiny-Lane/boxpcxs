@@ -429,6 +429,20 @@ bool ParseRdefRequiredRanges(
 
 namespace compute_detail {
 
+bool HasComputeTableRange(std::span<const uint8_t> root, UINT slot, UINT space,
+    D3D12_DESCRIPTOR_RANGE_TYPE type) noexcept
+{
+    SmallBuf<ProvidedRootBinding, 128> provided;
+    UINT flags = 0;
+    if (!ParseComputeRootSigProvided(root, provided, flags)) return false;
+    for (size_t i = 0; i < provided.size(); ++i) {
+        const auto& b = provided.data()[i];
+        if (b.isDescriptorTable && b.slot == slot && b.space == space && b.rangeType == type)
+            return true;
+    }
+    return false;
+}
+
 bool HasComputeUavTable(std::span<const uint8_t> root, UINT slot, UINT space,
     UINT reg, bool direct) noexcept
 {
