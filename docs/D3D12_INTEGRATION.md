@@ -256,6 +256,12 @@ offset of static accesses and counter absence. An incompatible view fails
 Close before submission. The two-table readback changes a root constant and
 checks the resulting structured write, then tests reversed bindings separately.
 
+Each translation owns a [register and control-flow state](../d3d12_xs/compute/native_emitter.h).
+[Instruction decoding and scalar operations](../d3d12_xs/compute/native_scalar.cpp),
+[vector and lane operations](../d3d12_xs/compute/native_vector.cpp),
+[buffer accesses](../d3d12_xs/compute/native_buffer.cpp),
+[texture operations](../d3d12_xs/compute/native_texture.cpp) and
+[branches](../d3d12_xs/compute/native_branch.cpp) compile independently.
 The [compute frontend](../d3d12_xs/compute/native_image.cpp) checks the
 physical FSSM layout against PSV0 and the registered root arguments in the
 [binding reader](../d3d12_xs/compute/native_image_bindings.cpp). One root
