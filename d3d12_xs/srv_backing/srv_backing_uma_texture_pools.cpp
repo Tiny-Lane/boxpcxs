@@ -821,6 +821,29 @@ bool PlacedUmaTextureHeapPool::TryAcquirePanicTrimSlot(ID3D12Device* device) noe
     return false;
 }
 
+namespace {
+// D3D12 permits 4 KiB placement only when the top mip fits in sixteen
+// 4 KiB tiles. Round individual dimensions before counting. A thin BC
+// texture can exceed this limit even with very few actual payload bytes.
+constexpr bool FitsSmallTileCount(UINT64 width, UINT height, UINT depth,
+                                  UINT bytes, bool bc, bool volume) noexcept
+{
+    if (!width || !height || !depth || !std::has_single_bit(bytes) || bytes>16) return false;
+    const unsigned bits = 12u - static_cast<unsigned>(std::countr_zero(bytes));
+    const unsigned zBits = volume ? bits/3 : 0;
+    const unsigned yBits = (bits-zBits)/2;
+    const unsigned xBits = bits-yBits-zBits;
+    const UINT64 tilesX = ((width-1)>>(xBits+(bc ? 2 : 0)))+1;
+    const UINT tilesY = ((height-1)>>(yBits+(bc ? 2 : 0)))+1;
+    const UINT tilesZ = ((depth-1)>>zBits)+1;
+    return tilesX<=16 && tilesY<=16 && tilesZ<=16 && tilesX*tilesY*tilesZ<=16;
+}
+static_assert(FitsSmallTileCount(4,1024,1,8,true,false));
+static_assert(!FitsSmallTileCount(4,1025,1,8,true,false));
+static_assert(FitsSmallTileCount(32,32,16,4,false,true));
+static_assert(!FitsSmallTileCount(32,32,32,4,false,true));
+} // namespace
+
 bool PlacedUmaTextureHeapPool::IsEligibleForPlacedHeap(
     ID3D12Device* device, const D3D12_RESOURCE_DESC& nativeDesc, UINT64& outAlignedSize,
     const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo,
@@ -843,7 +866,10 @@ bool PlacedUmaTextureHeapPool::IsEligibleForPlacedHeap(
         nativeDesc.Alignment == 0ull &&
         nativeDesc.SampleDesc.Count == 1u &&
         nativeDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
-        (nativeDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0u) {
+        (nativeDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0u &&
+        FitsSmallTileCount(nativeDesc.Width, nativeDesc.Height, nativeDesc.DepthOrArraySize,
+                           TextureFormatBlockBytes(nativeDesc.Format), IsBlockCompressedFormat(nativeDesc.Format),
+                           nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)) {
         D3D12_RESOURCE_DESC smallDesc = nativeDesc;
         smallDesc.Alignment = kPlacedUmaSmallPoolAlignment;
         const auto smallInfo = device->GetResourceAllocationInfo(0u, 1u, &smallDesc);

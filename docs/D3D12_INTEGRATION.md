@@ -182,6 +182,9 @@ charges the actual host resource separately.
 Default-aligned 3D render targets use the Scarlett thin-tile span for alias
 placement alongside the native allocation requirements. Explicit 4 KiB
 render-target queries retain the host alignment check.
+The UMA pool rounds the top mip to 4 KiB tiles, accounting for compression
+blocks and depth. It asks the driver for small placement only when the mip
+fits within sixteen tiles. The driver still decides the final allocation.
 
 Barrier-origin diagnostics register once per native device, including devices
 returned directly to desktop callers. The native InfoQueue owns the callback
