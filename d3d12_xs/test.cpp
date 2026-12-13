@@ -6000,6 +6000,73 @@ bool RunWideTableGpuReadback(TestRunState& s)
     pixels->Unmap(0,nullptr);
     if (!check(exact,"offset gather order, carry, relative reads and integer stores")) return false;
     std::puts("PASS: native offset gather and bounded integer pack, all 64 UINT4 texels");
+    D3D12_ROOT_PARAMETER multi[3]{};
+    multi[0].DescriptorTable={1,&ranges[0]};
+    multi[1].DescriptorTable={1,&ranges[1]};
+    multi[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    multi[2].Constants={9,0,1};
+    rootDesc.Desc_1_0={3,multi,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+               SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                    rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+               createStore(TwoTableShader(10))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(TwoTableShader(9,0xbf800000))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(TwoTableShader(9,0xbf8cc07f,16))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               SUCCEEDED(createStore(TwoTableShader())) && pso,
+               "two tables, root constant, wait and structured extent checks")) return false;
+    auto inputDesc=makePoolSrvDesc(0);
+    inputDesc.Format=DXGI_FORMAT_UNKNOWN;
+    inputDesc.Buffer.StructureByteStride=16;
+    inputDesc.Buffer.NumElements=2;
+    createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
+    uav.Format=DXGI_FORMAT_UNKNOWN;
+    uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_NONE;
+    uav.Buffer.NumElements=1;
+    uav.Buffer.StructureByteStride=16;
+    titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+1));
+    using SetConstant = void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,UINT,UINT,UINT);
+    const auto setConstant=std::bit_cast<SetConstant>(listVtable[0x128 / sizeof(FARPROC)]);
+    const auto recordMulti=[&](UINT value,bool reverse) -> HRESULT {
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),pso.Get()))) return E_FAIL;
+        setRoot(list.Get(),root.Get());
+        setHeaps(list.Get(),1,tables);
+        setConstant(list.Get(),2,value,0);
+        setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot+UINT(reverse)}*increment);
+        setTable(list.Get(),1,gpuStart+UINT64{kRewriteSlot+UINT(!reverse)}*increment);
+        list->Dispatch(1,1,1);
+        if (!reverse) {
+            transitionOut(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->CopyBufferRegion(readback.Get(),0,outBuffer.Get(),0,sizeof(UINT));
+            transitionOut(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        return list->Close();
+    };
+    if (!check(recordMulti(1,true)==E_NOTIMPL,"reject interchanged resource tables")) return false;
+    for (UINT pass=0;pass<2;++pass) {
+        const UINT value=pass ? 0x20fc53u : 7u;
+        if (!check(SUCCEEDED(recordMulti(value,false)) && submitAndWait(21+pass) &&
+                   SUCCEEDED(readback->Map(0,nullptr,&mapped)), "submit two native tables")) return false;
+        const UINT actual=*static_cast<const UINT*>(mapped);
+        readback->Unmap(0,nullptr);
+        if (!check(actual==canaries[3]+value,"two table inputs and changed root constant")) return false;
+    }
+    std::puts("PASS: distinct native tables, structured UAV and root constant rebinding");
+    rootDesc.Desc_1_0={1,rootParams.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    const UINT typedValue=0x81234abcu;
+    const auto typed=WithComputeReflection(
+        NativeStoreShader(typedValue,6,false,4,0,StoreMode::Typed),3,6,6,10);
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+               SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                    rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+               SUCCEEDED(createStore(typed)) && pso && rejectView(0,4),
+               "typed single-channel store rejects a raw view")) return false;
+    uav.Format=DXGI_FORMAT_R32_UINT;
+    uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_NONE;
+    uav.Buffer.StructureByteStride=0;
+    uav.Buffer.NumElements=storeBufferBytes/4;
+    titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
+    if (!runDispatch(kRewriteSlot,typedValue,23,false)) return false;
+    std::puts("PASS: typed R32_UINT store and raw view rejection");
     return true;
 }
 

@@ -726,24 +726,19 @@ catch (...) {
 
 // A native table lookup names a physical slot, not the logical register
 // of the guest root. Keep enough type information to check the staged view.
-struct NativeBufferStore {
-    uint32_t stride = 0; // Encoded guest stride, 1 for ByteAddressBuffer.
-    uint32_t endByte = 0; // exclusive, zero when this contract is absent
-    uint8_t table = 0;
-};
-
-struct NativeImageView {
-    enum class Kind { None, Constants, Structured, Texture2D, Line, Surface, Volume };
+struct NativeView {
+    enum class Kind : uint8_t { None, Constants, Structured, Texture2D, Line, Surface, Volume, BufferUav, UintUav };
     Kind kind = Kind::None;
-    uint32_t bytes = 0; // Exclusive end of scalar loads, in view-relative bytes.
+    uint8_t table = 0;
+    uint16_t ordinal = 0;
+    uint32_t bytes = 0; // Exclusive end of static accesses, in view-relative bytes.
     uint32_t stride = 0; // Guest structure size before normalization to RAW.
     bool uint4 = false; // Packed four-word stores require a lossless UINT view.
 };
 
 struct TranslatedComputePlan {
-    NativeBufferStore nativeStore{};
-    std::vector<NativeImageView> nativeImageViews;
-    bool RequiresNativeViews() const noexcept { return nativeStore.endByte || !nativeImageViews.empty(); }
+    std::vector<NativeView> nativeViews;
+    bool RequiresNativeViews() const noexcept { return !nativeViews.empty(); }
     TranslatedStagePlan cs{};
     std::vector<DesktopRootDescriptorBind> rootDescriptors;
     uint32_t featureMask = 0u;

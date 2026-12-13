@@ -241,21 +241,24 @@ The shader inspector distinguishes desktop programs, Scarlett DXIL and
 XDAT directories containing XBCH native entries. The latter are classified
 without running the desktop LLVM reader. For direct Compute PSOs, the C++
 frontend tracks scalar and vector moves, table address copies, descriptor
-loads, waits and sequences of constant UAV writes. A single used descriptor
-can share the root layout with unused ranges. The recorder checks the maximum
-end offset across all writes, even when a later write reuses a register.
-A shader without
+loads, waits and sequences of UAV writes. The same instruction decoder and
+view contract cover buffer and texture accesses. A resource write without
 reflection needs a direct raw UAV at the registered table base. With PSV0,
 the FSSM load identifies the physical slot and PSV0 supplies the logical
-type and space. The host root passes a heap byte offset to SM 6.6. The
+type and space. Each table supplies its own heap byte offset to SM 6.6.
+The actual root parameter distinguishes a single DWORD root constant from
+a CBV, even when both have the same reflected resource type. The
 descriptor bridge publishes the guest stride alongside the normalized RAW
-view. At dispatch the recorder checks this exact lease, stride, access extent
-and counter absence. An incompatible view fails Close before submission.
+view. At dispatch the recorder checks this exact lease, stride, maximum end
+offset of static accesses and counter absence. An incompatible view fails
+Close before submission. The two-table readback changes a root constant and
+checks the resulting structured write, then tests reversed bindings separately.
 
-The [image frontend](../d3d12_xs/compute/native_image.cpp) checks the
-physical FSSM layout against PSV0 and the registered root table in the
+The [compute frontend](../d3d12_xs/compute/native_image.cpp) checks the
+physical FSSM layout against PSV0 and the registered root arguments in the
 [binding reader](../d3d12_xs/compute/native_image_bindings.cpp). One root
-parse validates all used ranges. Declared holes preserve physical offsets
+parse validates all used ranges. Each compact view entry names the root
+slot and the physical descriptor ordinal. Declared holes preserve physical offsets
 without creating a shader handle. A descriptor load from a hole fails.
 The frontend lowers forward branches,
 constant and structured scalar loads, vector arithmetic, 2D texture loads

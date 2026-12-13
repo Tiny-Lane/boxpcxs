@@ -42,6 +42,7 @@ struct ProvidedRootBinding {
     bool isDescriptorTable = false;
     UINT slot = UINT_MAX;
     bool firstInTable = false;
+    UINT constantCount = 0;
 };
 
 struct RequiredShaderRange {
@@ -211,7 +212,7 @@ bool ParseComputeRootSigProvided(
             }
             if (num32 > 0u &&
                 !outProvided.push_back(ProvidedRootBinding{
-                    D3D12_DESCRIPTOR_RANGE_TYPE_CBV, reg, 1u, space, false})) {
+                    D3D12_DESCRIPTOR_RANGE_TYPE_CBV, reg, 1u, space, false, i, false, num32})) {
                 return false;
             }
         } else if (paramType == static_cast<UINT>(D3D12_ROOT_PARAMETER_TYPE_CBV) ||
@@ -443,7 +444,7 @@ bool ParseRdefRequiredRanges(
 
 namespace compute_detail {
 
-bool HasComputeTableRanges(std::span<const uint8_t> root, UINT slot,
+bool HasComputeTableRanges(std::span<const uint8_t> root,
     std::span<const NativeTableRange> ranges, NativeStaticSampler* sampler) noexcept
 {
     SmallBuf<ProvidedRootBinding, 128> provided;
@@ -453,7 +454,15 @@ bool HasComputeTableRanges(std::span<const uint8_t> root, UINT slot,
         bool found = false;
         for (size_t i = 0; i < provided.size(); ++i) {
             const auto& b = provided.data()[i];
-            if (b.isDescriptorTable && b.slot == slot && b.space == range.space &&
+            // Only 32-bit root constants carry a slot on a non-table CBV.
+            // A CBV descriptor in the same register cannot supply a DWORD.
+            if (range.rootConstant != UINT_MAX) {
+                if (b.constantCount==1 && b.slot==range.slot && b.space==range.space &&
+                    b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_CBV && b.baseReg==range.rootConstant) {
+                    found=true;
+                    break;
+                }
+            } else if (b.isDescriptorTable && b.slot == range.slot && b.space == range.space &&
                 b.rangeType == range.type && (range.directRegister == UINT_MAX ||
                 (b.firstInTable && b.baseReg == range.directRegister))) {
                 found = true;

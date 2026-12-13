@@ -61,12 +61,14 @@ struct NativeTableRange {
     // Reflected shaders use physical FSSM offsets. A shader without
     // reflection must instead match the register at the table base.
     UINT directRegister = UINT_MAX;
+    UINT slot = UINT_MAX;
+    UINT rootConstant = UINT_MAX;
 };
 struct NativeStaticSampler {
     UINT reg = 0, space = 0;
     translated_shader_cache::StaticSamplerSpec spec{};
 };
-bool HasComputeTableRanges(std::span<const uint8_t> root, UINT slot,
+bool HasComputeTableRanges(std::span<const uint8_t> root,
     std::span<const NativeTableRange> ranges, NativeStaticSampler* sampler = nullptr) noexcept;
 
 bool ParseLlvm37Bitcode(

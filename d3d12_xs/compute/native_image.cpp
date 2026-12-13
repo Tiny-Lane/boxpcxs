@@ -11,11 +11,11 @@ namespace {
 
 using native_shader::Bytes;
 using std::to_string;
-using View = translated_shader_cache::NativeImageView;
+using View = translated_shader_cache::NativeView;
 using Kind = View::Kind;
 // SGPRs can hold a scalar word, a lane predicate, or part of a descriptor. Keep
 // these distinct and intersect definite assignments at each join.
-enum Value : int { Unknown = -1, Data = -2, Table = -3, Zero = -4, Predicate = -5, Immediate = -6 };
+enum Value : int { Unknown = -1, Data = -2, Zero = -4, Predicate = -5, Immediate = -6, Table = -64 };
 struct State {
     std::array<int, 108> s;
     std::array<UINT,108> literals{};
@@ -23,6 +23,7 @@ struct State {
     bool scc = false, uniformScc = false;
     int knownScc = -1;
     std::optional<UINT> m0;
+    bool pendingScalar = false;
     State() { s.fill(Unknown); }
 
     bool Constant(UINT src, UINT literal, UINT& value) const
@@ -52,6 +53,7 @@ struct State {
         zero &= other.zero;
         if (knownScc!=other.knownScc) knownScc=-1;
         if (m0!=other.m0) m0.reset();
+        pendingScalar |= other.pendingScalar;
         scc &= other.scc;
         uniformScc &= other.uniformScc;
     }
@@ -125,13 +127,20 @@ struct Emitter {
         if ((op&0x3e000) || (arg&0xffe00003)!=0xfa000000 || base+1>=106) return false;
         const UINT offset = arg & 0x1fffff;
         if (kind == 2 || kind == 3) {
-            if (state.s[base]!=Table || state.s[base+1]!=Zero || offset%32) return false;
-            const UINT index = offset/32, width = 1u<<kind;
-            if (index>=out.views.size() || dst+width>106) return false;
+            if (state.s[base]>Table || state.s[base+1]!=Zero || offset%32 || (dst&3)) return false;
+            const UINT table=Table-state.s[base], width=1u<<kind;
+            const auto it=std::find_if(out.views.begin(),out.views.end(),[&](const auto& v) {
+                return v.table==table && v.ordinal==offset/32;
+            });
+            if (it==out.views.end() || dst+width>106) return false;
+            const UINT index=static_cast<UINT>(it-out.views.begin());
             const auto type = out.views[index].kind;
             if (type==Kind::None) return false;
-            if (width != (type==Kind::Constants || type==Kind::Structured ? 4u : 8u)) return false;
+            const bool buffer=type==Kind::Constants || type==Kind::Structured ||
+                              type==Kind::BufferUav || type==Kind::UintUav;
+            if (width != (buffer ? 4u : 8u)) return false;
             for (UINT i=0; i<width; ++i) state.s[dst+i] = static_cast<int>(8*index+i);
+            state.pendingScalar=true;
             return true;
         }
         UINT index = 0;
@@ -141,6 +150,7 @@ struct Emitter {
         const UINT width = 1u<<(kind-8);
         if (dst+width>106 || offset+width*4>65536) return false;
         auto& end = out.views[index].bytes;
+        state.pendingScalar=true;
         end = (std::max)(end, offset+width*4);
         for (UINT i=0; i<width; ++i) {
             state.s[dst+i] = Data;
@@ -151,6 +161,41 @@ struct Emitter {
             else body += ".words["+to_string(address/4)+"]["+to_string(address%4)+"];\n";
         }
         return true;
+    }
+
+    bool BufferStore(UINT op)
+    {
+        // The immediate offset is in bytes. For a structured descriptor
+        // without IDXEN, the store must stay in the first element.
+        const UINT arg=Next(), data=(arg>>8)&255, base=((arg>>16)&31)*4;
+        constexpr UINT widths[]{1,2,4,3};
+        const UINT width=widths[(op>>18)&3], offset=op&4095, end=offset+4*width;
+        UINT index=0;
+        if ((arg&0xffe000ff)!=0x80000000 || (offset&3) || data+width>256 ||
+            state.pendingScalar) return false;
+        if (op==0xe0100000 || op==0xe01c0000) {
+            // Format stores use the bound channel count. R32_UINT consumes
+            // only X, even for an XYZW instruction. Validate the whole source.
+            const UINT components=op==0xe0100000 ? 1 : 4;
+            if (data+components>256 || !Descriptor(base,4,Kind::UintUav,index)) return false;
+            for (UINT i=0;i<components;++i) if (!state.v[data+i]) return false;
+            out.views[index].bytes=4;
+            if (masked) body+="if(active) ";
+            body+="r"+to_string(index)+"[0]="+V(data)+";\n";
+            hasStore=true;
+            return true;
+        }
+        if (!Descriptor(base,4,Kind::BufferUav,index)) return false;
+        auto& view=out.views[index];
+        if (view.stride!=1 && end>view.stride) return false;
+        view.bytes=(std::max)(view.bytes,end);
+        if (masked) body+="if(active) ";
+        const auto suffix=width==1 ? std::string{} : to_string(width);
+        body+="r"+to_string(index)+".Store"+suffix+"("+Bits(offset)+",uint"+suffix+"(";
+        for (UINT i=0;i<width;++i) body+=(i ? "," : "")+Read(256+data+i,0);
+        body+="));\n";
+        hasStore=true;
+        return valid;
     }
 
     bool Sample2D(UINT op, UINT arg)
@@ -652,7 +697,17 @@ struct Emitter {
 
     bool Instruction(UINT op)
     {
-        if ((op>>16)==0xbf8c || (op>>16)==0xbf80 || (op>>16)==0xbfa0) return true;
+        // Keep the no-reflection path restricted to the original direct
+        // offset-store contract. It cannot validate a general resource ABI.
+        if (out.directRegister!=UINT_MAX && (op&0xff80ff00)!=0xbe800300 &&
+            (op&0xfe01fe00)!=0x7e000200 && (op&0xffffe000)!=0xf4080000 &&
+            (op&0xfff0f000)!=0xe0700000 && op!=0xbf8cc07f && op>>16!=0xd580 &&
+            op>>16!=0xbf80 && op>>16!=0xbfa0) return false;
+        if ((op>>16)==0xbf8c) {
+            if (!(op&0x3f00)) state.pendingScalar=false;
+            return true;
+        }
+        if ((op>>16)==0xbf80 || (op>>16)==0xbfa0) return true;
         if ((op>>23)==0x17f) return Branch(op);
         if ((op&0xff80ff00)==0xbe800400) {
             const UINT dst = (op>>16)&127, src = op&255;
@@ -711,7 +766,7 @@ struct Emitter {
                 return valid;
             }
             if (dst>=106) return false;
-            if (src<106 && state.s[src]==Table) state.s[dst]=Table;
+            if (src<106 && state.s[src]<=Table) state.s[dst]=state.s[src];
             else {
                 UINT bits = src==255 ? Next() : 0;
                 const auto word = Read(src,bits);
@@ -733,21 +788,31 @@ struct Emitter {
         }
         if (op>>30==2 && op>>28!=11) return ScalarBinary(op);
         if (op>>26==0x3d) return ScalarLoad(op);
+        if ((op&0xfff0f000)==0xe0700000 || op==0xe0100000 || op==0xe01c0000) return BufferStore(op);
         if (op>>16==0xd8d4) return Swizzle(op);
         if (op>>26==0x3c) return Image(op);
         if (op>>26==0x35 || !(op>>31)) return Vector(op);
         return false;
     }
 
-    bool Run(UINT user, UINT config, UINT wave)
+    bool Run(UINT config, UINT wave)
     {
         const auto [x,y,z]=out.group;
         waveSize=wave;
         threads=x*y*z;
         UINT sys = (config>>1)&31;
-        if (user>=sys || ((config>>11)&3)==3 || (config&0xff8001)) return false;
-        state.s[user]=Table;
-        for (UINT i=0; i<3; ++i) {
+        if (((config>>11)&3)==3 || (config&0xff8001)) return false;
+        for (const auto& input : out.inputs) {
+            const UINT user=out.userRegisters[input.index];
+            if (user>=sys) return false;
+            if (input.rootKind==translated_shader_cache::kRootKindTable)
+                state.s[user]=Table-input.slot;
+            else {
+                state.s[user]=Data;
+                body+=S(user)+"=ud"+to_string(input.index)+";\n";
+            }
+        }
+        for (UINT i=0; out.directRegister==UINT_MAX && i<3; ++i) {
             if (config&(128u<<i)) {
                 body += S(sys)+"=group["+to_string(i)+"];\n";
                 state.s[sys++]=Data;
@@ -789,7 +854,7 @@ struct Emitter {
             }
             if (!Instruction(op) || !valid || body.size()>440000) return false;
         }
-        if (!ended || !hasStore || accessed.count()+out.samplers.size()!=program.resources ||
+        if (!ended || (program.resources && !hasStore) || accessed.count()!=out.views.size() ||
             sampled!=!out.samplers.empty()) return false;
         // Each group-index range of 64 lanes has a separate vote. The
         // third barrier protects readers from resets by the next vote.
@@ -807,23 +872,37 @@ struct Emitter {
         if (sampled) out.source += "SamplerState samp:register(s0);\n";
         if (snapshots) out.source += "groupshared uint lanes["+to_string(snapshots)+"]["+
                                      to_string(threads)+"];\n";
+        const bool direct=out.directRegister!=UINT_MAX;
+        if (direct) {
+            out.source+="RWByteAddressBuffer r0:register(u"+to_string(out.directRegister)+");\n";
+        } else if (!out.inputs.empty()) {
+            out.source+="cbuffer User:register(b0){";
+            for (const auto& input : out.inputs) out.source+="uint ud"+to_string(input.index)+";";
+            out.source+="};\n";
+        }
         out.source +=
-            "cbuffer User:register(b0){uint tableBytes;};\n"
             "float legacyMul(float a,float b){return a==0||b==0?0.0:a*b;}\n"
             "float median3(float a,float b,float c){return max(min(a,b),min(max(a,b),c));}\n"
-            "struct Constants{uint4 words[4096];};\n"
-            "[WaveSize(32)][numthreads("+to_string(x)+","+to_string(y)+","+to_string(z)+")]"
+            "struct Constants{uint4 words[4096];};\n";
+        if (!direct && program.resources) out.source+="[WaveSize(32)]";
+        out.source +=
+            "[numthreads("+to_string(x)+","+to_string(y)+","+to_string(z)+")]"
             "void main(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){\n"
             "uint s[106],v[256],jump=0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
-        for (size_t i=0; i<out.views.size(); ++i) {
+        for (size_t i=0; !direct && i<out.views.size(); ++i) {
             const auto type=out.views[i].kind;
-            if (type==Kind::None) continue;
+            const auto input=std::find_if(out.inputs.begin(),out.inputs.end(),
+                [&](const auto& arg){return arg.slot==out.views[i].table;});
+            if (input==out.inputs.end() || type==Kind::None) return false;
             out.source += type==Kind::Constants ? "ConstantBuffer<Constants> " :
                           type==Kind::Structured ? "ByteAddressBuffer " :
+                          type==Kind::BufferUav ? "RWByteAddressBuffer " :
+                          type==Kind::UintUav ? "RWBuffer<uint> " :
                           type==Kind::Line ? "RWTexture1D<float4> " :
                           type==Kind::Surface ? (out.views[i].uint4 ? "RWTexture2D<uint4> " : "RWTexture2D<float4> ") :
                           type==Kind::Volume ? "RWTexture3D<float4> " : "Texture2D<float4> ";
-            out.source += "r"+to_string(i)+"=ResourceDescriptorHeap[(tableBytes>>5)+"+to_string(i)+"];\n";
+            out.source += "r"+to_string(i)+"=ResourceDescriptorHeap[(ud"+to_string(input->index)+
+                          ">>5)+"+to_string(out.views[i].ordinal)+"];\n";
         }
         out.source += body+"}";
         return true;
@@ -833,13 +912,13 @@ struct Emitter {
 
 bool LowerImageProgram(const native_shader::Program& program, Bytes psv, Bytes root, ImageProgram& out)
 {
-    UINT config=0, flags=0, user=0;
+    UINT config=0, flags=0;
     if (!ReadPod(program.io,36,config) || !ReadPod(program.io,40,out.group) ||
         !ReadPod(program.payload,program.record+20,flags)) return false;
     const auto [x,y,z]=out.group;
     if (!x || !y || !z || x>1024 || y>1024 || z>64 || x*y*z>1024 ||
-        !ReadImageBindings(program,psv,root,out,user)) return false;
+        !ReadImageBindings(program,psv,root,out)) return false;
     Emitter emitter{program,out};
-    return emitter.Run(user,config,(flags&32) ? 32 : 64);
+    return emitter.Run(config,(flags&32) ? 32 : 64);
 }
 } // namespace pc_compat::compute_detail

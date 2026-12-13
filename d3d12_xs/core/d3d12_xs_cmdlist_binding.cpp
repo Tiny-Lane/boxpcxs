@@ -277,52 +277,55 @@ try {
     return false;
 }
 
-// For native instructions the descriptor's type comes from the shader,
-// not the guest root register number. Check the immutable lease when present,
-// otherwise inspect the staged descriptor on the actual bound heap.
-// Image instructions use physical table offsets. Validate the concrete
-// descriptor kinds after table resolution, including any rematerialized UAV.
-static bool MatchesNativeImages(
-    std::span<const translated_shader_cache::NativeImageView> views,
+// A table argument can span hundreds of descriptors. Validate only the
+// physical slots referenced by this shader, against this recording's lease.
+// A published UAV already provides the format, resource and original stride.
+static bool MatchesNativeViews(
+    std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
     const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
     UINT64 handle, ID3D12DescriptorHeap* visible) noexcept
 {
-    using Kind = translated_shader_cache::NativeImageView::Kind;
-    std::array<ScarlettDescriptorBridge::CpuMirrorToken, 32> tokens{};
-    if (views.size() > tokens.size()) return false;
-    const auto count = static_cast<UINT>(views.size());
-    const auto scan = ScanDescriptorTableTokens(handle, count, false, tokens);
-    if (!scan.valid || scan.prefixTokenCount < count) return false;
-    for (UINT i = 0; i < count; ++i) {
-        if (views[i].kind == Kind::None) continue; // Declared but never read by this program.
-        const auto& token = tokens[i];
+    using Kind = translated_shader_cache::NativeView::Kind;
+    using Token = ScarlettDescriptorBridge::CpuMirrorToken;
+    if (handle < 0x10000ull || UINT64{count}*sizeof(Token)>UINTPTR_MAX-handle) return false;
+    bool matched=false;
+    for (const auto& view : views) {
+        if (view.table!=slot) continue;
+        matched=true;
+        const UINT i=view.ordinal;
+        if (i>=count) return false;
+        const auto address=handle+i*sizeof(Token);
         ComPtr<ID3D12Resource> resource;
-        if (views[i].kind == Kind::Constants) {
+        Token token{};
+        if ((view.kind==Kind::Constants || view.kind==Kind::Structured || view.kind==Kind::Texture2D) &&
+            !binding_detail::CopyTitleTableBytes(&token,reinterpret_cast<const void*>(address),sizeof(token)))
+            return false;
+        if (view.kind == Kind::Constants) {
             if (!ScarlettDescriptorBridge::IsValidCbvMirrorToken(token) ||
-                token.cbv.titleSize < views[i].bytes) return false;
-        } else if (views[i].kind == Kind::Structured) {
+                token.cbv.titleSize < view.bytes) return false;
+        } else if (view.kind == Kind::Structured) {
             // Preserve the original element size even though the physical
             // SRV is raw. Lazy slots carry the stride on the resolved token.
             auto resolved = token;
             if (ScarlettDescriptorBridge::IsPendingRawToken(token) &&
                 !bridge.ResolvePendingRawTokenForExternal(token, resolved)) return false;
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-            if (resolved.view.encodedStride != views[i].stride ||
+            if (resolved.view.encodedStride != view.stride ||
                 bridge.InspectCpuMirrorBufferSrvEx(resolved, desc, resource) !=
                     ScarlettDescriptorBridge::BufferSrvInspectStatus::ResolvedBuffer ||
                 !resource || desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER ||
                 desc.Format != DXGI_FORMAT_R32_TYPELESS ||
                 !(desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ||
-                UINT64{desc.Buffer.NumElements} * 4 < views[i].bytes) return false;
+                UINT64{desc.Buffer.NumElements} * 4 < view.bytes) return false;
             if (lease) {
                 const auto& summary = lease->ResourceAccessSummary();
                 if (!summary || std::none_of(summary->bufferEntries.begin(), summary->bufferEntries.end(),
                     [&](const auto& b) {
-                        return b.relativeSlot == i && b.nativeBuffer && b.byteLength >= views[i].bytes &&
+                        return b.relativeSlot == i && b.nativeBuffer && b.byteLength >= view.bytes &&
                             HasResourceAccessFlag(b.flags, ResourceAccessFlags::ReadSrv);
                     })) return false;
             }
-        } else if (views[i].kind == Kind::Texture2D) {
+        } else if (view.kind == Kind::Texture2D) {
             // The live title slot can still be lazy after publication.
             // Prefer the immutable view retained by this exact GPU lease.
             if (lease && lease->ResourceAccessSummary()) {
@@ -339,54 +342,45 @@ static bool MatchesNativeImages(
             bridge.InspectCpuMirrorSrv(token, desc, resource);
             if (!resource || desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
                 srv_backing::IsIntegerUmaSrvFormat(desc.Format)) return false;
-        } else if (views[i].kind == Kind::Line || views[i].kind == Kind::Surface ||
-                   views[i].kind == Kind::Volume) {
+        } else if (view.kind == Kind::Line || view.kind == Kind::Surface ||
+                   view.kind == Kind::Volume || view.kind == Kind::BufferUav || view.kind == Kind::UintUav) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+            UINT stride=0;
             if (lease) {
                 if (!lease->HasPublishedUavBindings()) return false;
-                const auto bindings = lease->PublishedUavBindings();
-                const auto match = std::find_if(bindings.begin(), bindings.end(),
-                    [i](const auto& b) { return b.slot == i; });
-                if (match == bindings.end() || !match->resource || match->counter) return false;
-                desc = match->desc;
-            } else if (bridge.InspectStagedGpuUav(handle + i*sizeof(token), visible, desc, resource)
-                       != ScarlettDescriptorBridge::UavMirrorInspection::Resource) return false;
-            const auto dim = views[i].kind == Kind::Line ? D3D12_UAV_DIMENSION_TEXTURE1D :
-                             views[i].kind == Kind::Surface ? D3D12_UAV_DIMENSION_TEXTURE2D :
-                                                          D3D12_UAV_DIMENSION_TEXTURE3D;
-            if (desc.ViewDimension != dim || (views[i].uint4 ?
+                const auto bindings=lease->PublishedUavBindings();
+                const auto match=std::find_if(bindings.begin(),bindings.end(),
+                    [i](const auto& b) { return b.slot==i; });
+                if (match==bindings.end() || !match->resource || match->counter) return false;
+                desc=match->desc;
+                stride=match->encodedStride;
+            } else if (bridge.InspectStagedGpuUav(address,visible,desc,resource,&stride) !=
+                       ScarlettDescriptorBridge::UavMirrorInspection::Resource) return false;
+            if (view.kind==Kind::UintUav) {
+                if (desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER || desc.Format!=DXGI_FORMAT_R32_UINT ||
+                    desc.Buffer.StructureByteStride || desc.Buffer.CounterOffsetInBytes ||
+                    desc.Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_NONE || !desc.Buffer.NumElements ||
+                    (stride&0x3fffffffu)!=view.stride) return false;
+                continue;
+            }
+            if (view.kind==Kind::BufferUav) {
+                // Structured guest buffers are normalized to a RAW UAV. Both
+                // the encoded stride and the accessible byte extent must match.
+                if (stride!=view.stride || desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER ||
+                    desc.Buffer.StructureByteStride || desc.Buffer.CounterOffsetInBytes ||
+                    desc.Format!=DXGI_FORMAT_R32_TYPELESS || desc.Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_RAW ||
+                    view.bytes>UINT64{desc.Buffer.NumElements}*4) return false;
+                continue;
+            }
+            const auto dim = view.kind == Kind::Line ? D3D12_UAV_DIMENSION_TEXTURE1D :
+                             view.kind == Kind::Surface ? D3D12_UAV_DIMENSION_TEXTURE2D :
+                                                         D3D12_UAV_DIMENSION_TEXTURE3D;
+            if (desc.ViewDimension != dim || (view.uint4 ?
                 (desc.Format != DXGI_FORMAT_R32G32B32A32_UINT && desc.Format != DXGI_FORMAT_R32G32_UINT) :
                 srv_backing::IsIntegerUmaSrvFormat(desc.Format))) return false;
         } else return false;
     }
-    return true;
-}
-
-static bool MatchesNativeStore(
-    const pc_compat::translated_shader_cache::NativeBufferStore& store,
-    const pc_compat::ScarlettDescriptorBridge& descriptors,
-    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
-    UINT64 titleHandle, ID3D12DescriptorHeap* visible) noexcept
-{
-    D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
-    ComPtr<ID3D12Resource> resource;
-    UINT encodedStride = 0;
-    if (lease) {
-        const auto bindings = lease->PublishedUavBindings();
-        if (!lease->HasPublishedUavBindings() || bindings.size() != 1 || bindings[0].slot != 0 ||
-            !bindings[0].resource || bindings[0].counter) return false;
-        desc = bindings[0].desc;
-        encodedStride = bindings[0].encodedStride;
-    } else if (descriptors.InspectStagedGpuUav(titleHandle, visible, desc, resource, &encodedStride) !=
-               pc_compat::ScarlettDescriptorBridge::UavMirrorInspection::Resource) {
-        return false;
-    }
-    // PrepareRawBufferView normalizes aligned structured views before
-    // publication. Validate both the original layout and the actual DXIL view.
-    if (encodedStride != store.stride || desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER ||
-        desc.Buffer.StructureByteStride != 0 || desc.Buffer.CounterOffsetInBytes) return false;
-    return desc.Format == DXGI_FORMAT_R32_TYPELESS && desc.Buffer.Flags == D3D12_BUFFER_UAV_FLAG_RAW &&
-           store.endByte <= UINT64{desc.Buffer.NumElements} * 4;
+    return matched;
 }
 
 bool TryRecordTranslatedComputeOptimized(
@@ -1437,22 +1431,12 @@ bool TryRecordTranslatedComputeOptimized(
                     return false;
                 }
             }
-            if (!plan.nativeImageViews.empty() &&
-                (isSampler || resolvedCount < plan.nativeImageViews.size() ||
-                 !MatchesNativeImages(plan.nativeImageViews, *descriptors,
+            if (plan.RequiresNativeViews() &&
+                (isSampler || !MatchesNativeViews(plan.nativeViews,titleSlot,resolvedCount,*descriptors,
                     reused ? reused->lease : lease.Get(), titleHandle, state.viewHeap))) {
                 udFailSubcase = UdFailSubcase::TableResolve;
                 udTableResolveHr = E_INVALIDARG;
-                tableFailure = "native-image-table-view";
-                return false;
-            }
-            if (plan.nativeStore.endByte &&
-                (titleSlot != plan.nativeStore.table || isSampler || !resolvedCount ||
-                 !MatchesNativeStore(plan.nativeStore, *descriptors,
-                    reused ? reused->lease : lease.Get(), titleHandle, state.viewHeap))) {
-                udFailSubcase = UdFailSubcase::TableResolve;
-                udTableResolveHr = E_INVALIDARG;
-                tableFailure = "native-buffer-store-view";
+                tableFailure = "native-table-view";
                 return false;
             }
             AliasTableScanGap* scanGap = nullptr;

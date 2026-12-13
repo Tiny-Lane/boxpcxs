@@ -4,19 +4,22 @@
 
 namespace pc_compat::compute_detail {
 
-// Map one verified guest descriptor table. The ordinal is physical, derived
-// from FSSM dword offsets. Logical binding IDs come from independent PSV0.
+// The compact views name physical FSSM offsets. Root arguments and table
+// spans retain title slots, so offsets from two different heaps never alias.
 struct ImageProgram {
     std::string source;
     std::array<UINT, 3> group{};
-    UINT table = 0;
     UINT flags = 0;
-    std::vector<translated_shader_cache::NativeImageView> views;
+    UINT directRegister = UINT_MAX;
+    std::vector<translated_shader_cache::NativeView> views;
+    std::vector<translated_shader_cache::UserDataEntry> inputs;
+    std::vector<translated_shader_cache::TranslatedTableSpan> spans;
+    std::array<UINT,32> userRegisters{};
     std::vector<translated_shader_cache::StaticSamplerSpec> samplers;
 };
 
 bool ReadImageBindings(const native_shader::Program& program, native_shader::Bytes psv,
-                       native_shader::Bytes root, ImageProgram& out, UINT& user);
+                       native_shader::Bytes root, ImageProgram& out);
 bool LowerImageProgram(const native_shader::Program& program, native_shader::Bytes psv,
                        native_shader::Bytes root, ImageProgram& out);
 
