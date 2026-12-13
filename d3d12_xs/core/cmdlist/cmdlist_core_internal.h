@@ -105,8 +105,6 @@ struct CommandListCoreSideState {
     D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
     UINT cachedRtvStride = 0u;
     UINT cachedDsvStride = 0u;
-    bool queriedList5 = false;
-    ComPtr<ID3D12GraphicsCommandList5> list5;
     std::shared_ptr<CmdListGpuActivePool> cachedActiveQueryPool;
     CmdListGpuActivePool* activeQueryPool = nullptr;
     ComPtr<IUnknown> activeQueryLease;

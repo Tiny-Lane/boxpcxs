@@ -2846,17 +2846,12 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetShadingRateX(ScarlettCommandList*
                 hr = DXGI_ERROR_UNSUPPORTED;
             } else {
                 CommandListCoreSideState* const side = GetOrCreateSideState(self);
-                ID3D12GraphicsCommandList5* list5Ptr = nullptr;
+                // The side state follows the guest list across native list
+                // rotations. Only cache interfaces invalidated on both
+                // rotation and segment split. List6 inherits the VRS API.
+                ID3D12GraphicsCommandList5* list5Ptr = self->AcquireDesktopList6();
                 ComPtr<ID3D12GraphicsCommandList5> tempList5;
-                if (side) {
-                    if (!side->queriedList5) {
-                        side->queriedList5 = true;
-                        hr = self->desktop.As(&side->list5);
-                    } else {
-                        hr = side->list5 ? S_OK : E_NOINTERFACE;
-                    }
-                    list5Ptr = side->list5.Get();
-                } else {
+                if (!list5Ptr) {
                     hr = self->desktop.As(&tempList5);
                     list5Ptr = tempList5.Get();
                 }

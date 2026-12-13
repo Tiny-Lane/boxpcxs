@@ -2620,8 +2620,6 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         side.activeQueryResolved = false;
         side.activeQuerySlot = UINT32_MAX;
         side.activeQueryPool = nullptr;
-        side.list5.Reset();
-        side.queriedList5 = false;
         side.ClearPerResetCaches();
         self->recordingPrefixes.push_back(std::move(owned));
         self->desktop = std::move(next);

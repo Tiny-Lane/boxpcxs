@@ -131,6 +131,10 @@ focused translation units:
 - `core/d3d12_xs_cmdlist_core.cpp`, `core/cmdlist/cmdlist_side_state.cpp`, and
   `core/cmdlist/cmdlist_barriers_queries.cpp` own command-list lifecycle/vtable,
   side-state/staging pools, and barriers/queries/clears.
+  Cached COM interfaces follow the native list identity. Reset rotation and
+  segment splits both invalidate them. Variable rate shading uses the same
+  cached List6 interface as mesh commands, with a local List5 query for
+  devices exposing only the earlier interface.
 - `core/d3d12_xs_cmdlist_binding.cpp` and `core/binding/cmdlist_compute_opt_state.cpp`
   own shared PSO selection, compute root setters, and optimized compute recording,
   backed by `core/binding/uma_root_buffer_pool.cpp`, `core/binding/binding_root_tables.cpp`,
