@@ -402,4 +402,21 @@ inline std::vector<uint8_t> ScalarLoopShader()
     });
 }
 
+// The first matching lane appears on visits 1 and 64 respectively. Swap
+// the initial LDS word for the counter, then fetch it with atomic add.
+// Count the nonzero local IDs and read lane 63's exclusive rank per wave.
+inline std::vector<uint8_t> BallotLoopShader(UINT compareStore=0xd8c00000)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0xbe950380,
+        0x81158115,0x7d840015,0xbf86fffd,
+        0x34020082,0x7e040214,0xd8340000,0x00000201,0xbf8cc07f,
+        0x7e060215,compareStore,0x03030201,0xbf8cc07f,
+        0xd8800000,0x03000301,0xbf8cc07f,
+        0x7d820080,0xbe96106a,0xd7650004,0x0001006a,0xd7660004,0x0002086b,
+        0xd7600017,0x00017f04,0x4a060616,0x4a060617,0x4a060614,
+        0x360a00bf,0x7da40a80,0x2c0a0084,0xe0701000,0x80040305
+    },9,128,512,1);
+}
+
 } // namespace pc_compat::test_fixtures

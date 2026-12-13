@@ -290,14 +290,14 @@ Comparisons can update a predicate or narrow the active lane mask. Saving,
 inverting and restoring that mask controls vector writes. Constant SCC
 back-edges expand only within a straight-line block, at most 64 repeats
 per program. Each iteration resolves M0-relative reads against the new
-induction value. Scalar countdown and saved-EXEC loops run in lockstep
+induction value. Scalar countdown, sentinel, VCC and saved-EXEC loops run in lockstep
 across the group. Each wave that finishes parks at its exit until every
 wave has finished. The translator checks the FSSM local-memory request
 against COMPUTE_PGM_RSRC2 in 512-byte units and reserves space for the
 wave vote and broadcast scratch within the 32 KiB group limit. Single,
 paired and ST64 DWORD accesses use byte, DWORD and 256-byte offsets
 respectively. The 1,024-thread readback checks a 12 KiB allocation,
-a cross-group-thread exchange and 2,050 loop visits. Each guest wave64
+exchange between threads and 2,050 loop visits. A 128-thread dispatch checks a zero-initialized scalar counter, independent VCC exits, returning LDS add and compare-exchange, mask counts, exclusive ranks and reads from lane 63 of each wave. Each guest wave64
 has a separate group-shared vote across two 32-lane host waves. All lanes
 reach the barriers outside conditional blocks, even when one guest wave
 skips a nested branch. The wide-table GPU test checks a 64-texel volume,

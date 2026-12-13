@@ -6092,6 +6092,10 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(WaveLoopShader(),29,2+2050,permuted+waveStarts),
                "scalar countdown, wave exits, first active lanes and accumulation")) return false;
     std::puts("PASS: native scalar and wave loops, 2050 visits across 16 guest waves");
+    if (!check(createStore(BallotLoopShader(0xd8c00002))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(BallotLoopShader(),30,canaries[0]+1+63+62,canaries[0]+64+64+63),
+               "direct VCC loop, paired wave64 ballot, LDS CAS and returning add")) return false;
+    std::puts("PASS: independent wave64 exits, ranks, lane 63 and LDS atomics");
     rootDesc.Desc_1_0={1,rootParams.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
     const UINT typedValue=0x81234abcu;
     const auto typed=WithComputeReflection(
@@ -6106,7 +6110,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     uav.Buffer.StructureByteStride=0;
     uav.Buffer.NumElements=storeBufferBytes/4;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
-    if (!runDispatch(kRewriteSlot,typedValue,30,false)) return false;
+    if (!runDispatch(kRewriteSlot,typedValue,31,false)) return false;
     std::puts("PASS: typed R32_UINT store and raw view rejection");
     return true;
 }
