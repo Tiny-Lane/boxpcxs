@@ -1,5 +1,14 @@
 #include "translated_depth_plane_blit.h"
 #include "translated_runtime_helpers.h"
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR) || defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
+#include "compute_shader_compiler.h"
+#endif
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+#include "depth_blit_shader_ir.h"
+#endif
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
+#include "depth_seed_shader_ir.h"
+#endif
 
 #include <algorithm>
 #include <mutex>
@@ -10,6 +19,56 @@ namespace pc_compat {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+namespace owned_depth = translated_shader_cache::owned_depth_blit;
+namespace owned_sdk = translated_shader_cache::owned_cpp_compute;
+
+std::atomic<std::uint32_t> g_ownedDepthBlitPsoBuilds{0};
+
+bool IsUnavailableDevice(HRESULT hr) noexcept
+{
+    return hr == E_OUTOFMEMORY || hr == DXGI_ERROR_DEVICE_REMOVED ||
+        hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG ||
+        hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+// S_FALSE is an optional decline, before any recording. Leave the original
+// descriptor untouched so the caller can use exactly its legacy shader pair.
+HRESULT TryCreateOwnedFloatD24Blit(ID3D12Device& device,
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& legacy, ComPtr<ID3D12PipelineState>& pso) noexcept
+{
+    D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_0};
+    HRESULT hr = device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model));
+    if (IsUnavailableDevice(hr)) return hr;
+    if (hr != S_OK || model.HighestShaderModel < D3D_SHADER_MODEL_6_0) return S_FALSE;
+
+    owned_depth::DepthBlitShaderText text;
+    switch (owned_depth::LowerD24FloatDepthBlit(text)) {
+    case owned_depth::DepthBlitLowerStatus::Success: break;
+    case owned_depth::DepthBlitLowerStatus::OutOfMemory: return E_OUTOFMEMORY;
+    default: return S_FALSE;
+    }
+    owned_sdk::SignedDepthBlitStages stages;
+    hr = owned_sdk::CompileDepthBlitStages(text.vertex, text.pixel, stages);
+    if (IsUnavailableDevice(hr)) return hr;
+    if (hr != S_OK || stages.vertex.empty() || stages.pixel.empty()) return S_FALSE;
+
+    auto desc = legacy;
+    desc.VS = {stages.vertex.data(), stages.vertex.size()};
+    desc.PS = {stages.pixel.data(), stages.pixel.size()};
+    hr = device.CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf()));
+    if (hr == S_OK && pso) return S_OK;
+    pso.Reset();
+    if (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED) return S_FALSE;
+    return FAILED(hr) ? hr : E_FAIL;
+}
+#endif
+
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
+namespace owned_seed = translated_shader_cache::owned_cpp_compute;
+std::atomic<std::uint32_t> g_ownedDepthSeedFloat32Dispatches{0};
+#endif
 
 constexpr GUID kDepthTwinViewsGuid{
     0xa3433ab7, 0x775c, 0x4e75, {0xbe, 0xab, 0xe2, 0x77, 0x88, 0x93, 0x12, 0xf4}};
@@ -334,6 +393,20 @@ std::unordered_map<ID3D12Device*, std::shared_ptr<ScarlettDepthPlaneBlitPass>>& 
 
 } // namespace
 
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+std::uint32_t OwnedDepthBlitIrPsoBuildsForTests() noexcept
+{
+    return g_ownedDepthBlitPsoBuilds.load(std::memory_order_acquire);
+}
+#endif
+
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
+std::uint32_t OwnedDepthSeedFloat32DispatchesForTests() noexcept
+{
+    return g_ownedDepthSeedFloat32Dispatches.load(std::memory_order_relaxed);
+}
+#endif
+
 ScarlettDepthPlaneBlitPass::ScarlettDepthPlaneBlitPass(ID3D12Device* device) noexcept
     : device_(device)
     , viewStep_(device ? device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) : 0u)
@@ -488,11 +561,17 @@ HRESULT ScarlettDepthPlaneBlitPass::EnsureBaseInitialized() noexcept
 }
 
 ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreatePso(
-    bool useU16Steps, DXGI_FORMAT dsvFormat) noexcept
+    DXGI_FORMAT twinUavFormat, DXGI_FORMAT dsvFormat) noexcept
 {
+    const bool useU16Steps = twinUavFormat == DXGI_FORMAT_R16_UINT;
+    auto kind = useU16Steps ? BlitPsoKind::U16 : BlitPsoKind::Float;
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+    if (twinUavFormat == DXGI_FORMAT_R32_FLOAT && dsvFormat == DXGI_FORMAT_D24_UNORM_S8_UINT)
+        kind = BlitPsoKind::OwnedD24Float;
+#endif
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& entry : cachedPsos_) {
-        if (entry.useU16Steps == useU16Steps && entry.dsvFormat == dsvFormat) {
+        if (entry.kind == kind && entry.dsvFormat == dsvFormat) {
             return entry.pso.Get();
         }
     }
@@ -524,15 +603,32 @@ ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreatePso(
     desc.SampleDesc = {1u, 0u};
 
     ComPtr<ID3D12PipelineState> pso;
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+    // Keep the existing bounds, state and query checks in RecordBlit and its
+    // caller. Only the exact D24/float PSO uses the new signed pair.
+    HRESULT hr = kind == BlitPsoKind::OwnedD24Float
+        ? TryCreateOwnedFloatD24Blit(*device_.Get(), desc, pso) : S_FALSE;
+    const bool fromOwnedIr = hr == S_OK;
+    if (IsUnavailableDevice(hr)) return nullptr;
+    if (hr == S_FALSE) {
+        hr = device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf()));
+    } else if (!fromOwnedIr) {
+        return nullptr; // Do not hide an unexpected native error in the opt-in path.
+    }
+#else
     const HRESULT hr = device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf()));
+#endif
     if (hr == E_OUTOFMEMORY) {
         return nullptr; // Do not keep a negative cache entry for a transient failure.
     }
     try {
-        cachedPsos_.push_back(CachedPso{useU16Steps, dsvFormat, SUCCEEDED(hr) ? pso : nullptr});
+        cachedPsos_.push_back(CachedPso{kind, dsvFormat, SUCCEEDED(hr) ? pso : nullptr});
     } catch (...) {
         return nullptr;
     }
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+    if (fromOwnedIr) g_ownedDepthBlitPsoBuilds.fetch_add(1u, std::memory_order_release);
+#endif
     return SUCCEEDED(hr) ? pso.Get() : nullptr;
 }
 
@@ -578,6 +674,17 @@ ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreateSeedPso(DXGI_FORMAT 
         }
     }
     std::vector<uint8_t> shader;
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
+    if (twinUavFormat == DXGI_FORMAT_R32_FLOAT) {
+        // Fail before recording if the owned shader cannot be built. A legacy
+        // shader must not satisfy this proof-only route.
+        std::string source;
+        if (owned_seed::LowerDepthSeedFloat32(source) != owned_seed::DepthSeedIrStatus::Success ||
+            owned_seed::CompileDepthSeedFloat32(source, shader) != S_OK || shader.empty()) {
+            return nullptr;
+        }
+    } else
+#endif
     if (FAILED(CompileHlslShader(kD24SeedHlsl, format->seedEntry, "cs_5_1", shader)) || shader.empty()) {
         return nullptr;
     }
@@ -805,6 +912,11 @@ bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
     cmdList->SetComputeRoot32BitConstants(2u, 3u, constants, 0u);
     cmdList->Dispatch((constants[0] + kSeedGroupSize - 1u) / kSeedGroupSize,
                       (height + kSeedGroupSize - 1u) / kSeedGroupSize, 1u);
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_SEED_IR)
+    if (twinUavFormat == DXGI_FORMAT_R32_FLOAT) {
+        g_ownedDepthSeedFloat32Dispatches.fetch_add(1u, std::memory_order_relaxed);
+    }
+#endif
     if (dstCurrentState == uavState) {
         batch.AddUav(colourTwinDst);
     } else {
@@ -989,7 +1101,7 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
         GlobalTelemetry().blitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
-    ID3D12PipelineState* const pso = GetOrCreatePso(twinUavFormat == DXGI_FORMAT_R16_UINT, dsvFormat);
+    ID3D12PipelineState* const pso = GetOrCreatePso(twinUavFormat, dsvFormat);
     const auto srvHeap = GetOrCreateTwinViews(*colourTwinSrc, twinUavFormat, srcMips, srcArray, false);
     if (!pso || !rootSig_ || !srvHeap || !dsvHeap_) {
         GlobalTelemetry().blitFailures.fetch_add(1ull, std::memory_order_relaxed);

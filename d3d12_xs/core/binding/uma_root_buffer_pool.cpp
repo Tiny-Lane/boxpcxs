@@ -24,7 +24,6 @@
 #include <shared_mutex>
 #include <span>
 #include <stdexcept>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -338,57 +337,6 @@ std::array<UINT, 3> ParseComputeDxilPsv0ThreadGroupDimensions(
     const auto dims = translated_shader_cache::detail::ParseComputeDxilPsv0ThreadGroupDimensions(dxil);
     return {static_cast<UINT>(dims[0]), static_cast<UINT>(dims[1]), static_cast<UINT>(dims[2])};
 }
-
-namespace detail {
-
-std::array<UINT, 3> ResolveTranslatedComputeThreadGroupDimensionsBySha256(
-    const std::array<uint8_t, 32>& sourceSha256) noexcept
-{
-    if (sourceSha256 == std::array<uint8_t, 32>{}) {
-        return {};
-    }
-    struct Sha256KeyHash {
-        size_t operator()(const std::array<uint8_t, 32>& key) const noexcept
-        {
-            size_t h = 0u;
-            std::memcpy(&h, key.data(), sizeof(h));
-            return h;
-        }
-    };
-    struct CacheState {
-        std::shared_mutex mutex;
-        std::unordered_map<std::array<uint8_t, 32>, std::array<UINT, 3>, Sha256KeyHash> dimsBySha;
-    };
-    static CacheState cache;
-    {
-        std::shared_lock<std::shared_mutex> readLock(cache.mutex);
-        const auto it = cache.dimsBySha.find(sourceSha256);
-        if (it != cache.dimsBySha.end()) {
-            return it->second;
-        }
-    }
-    auto& pack = translated_shader_cache::PackCache::DefaultInstance();
-    if (!pack.IsLoaded()) {
-        return {};
-    }
-    std::array<UINT, 3> dims{};
-    if (const auto* entry = pack.FindIndexEntry(translated_shader_cache::Stage::Compute, sourceSha256)) {
-        translated_shader_cache::TranslatedShaderRecord rec{};
-        if (pack.LoadRecordFromEntry(*entry, rec)) {
-            dims = ParseComputeDxilPsv0ThreadGroupDimensions(rec.dxil.Bytes());
-        }
-    }
-    try {
-        std::unique_lock<std::shared_mutex> writeLock(cache.mutex);
-        if (cache.dimsBySha.size() < 16384u) {
-            cache.dimsBySha.try_emplace(sourceSha256, dims);
-        }
-    } catch (...) {
-    }
-    return dims;
-}
-
-} // namespace detail
 
 bool RootSignatureCatalog::Entry::Accepts32BitConstants(UINT paramIndex, UINT num32BitValues, UINT destOffset) const noexcept
 {

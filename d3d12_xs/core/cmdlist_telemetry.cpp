@@ -8,14 +8,14 @@
 #include "../hwrt/scarlett_hwrt.h"
 #include "../memory/scarlett_texture_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
-#include "../translated/graphics_warm_record.h"
-#include "../translated/menu_pso_prewarm.h"
 #include "../translated/translated_depth_plane_blit.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_indirect_clamp.h"
+#include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_root_signature_cache.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../../common/pc_compat_config.h"
+#include "../../common/sha256.h"
 #include "../../xmem/xmem_region_metadata.h"
 
 #include <algorithm>
@@ -125,7 +125,7 @@ struct QuadMaskDrawSample {
     bool hasPs = false;
     bool psOperationsKnown = false;
     bool psWritesUav = false;
-    translated_gfx::warm::Sha primary{}, pixel{};
+    std::array<uint8_t, 32> primary{}, pixel{};
 };
 
 struct QuadMaskAuditTotals {
@@ -177,8 +177,9 @@ void AppendQuadMaskAudit(char (&line)[1024], Append&& appendFmt)
     for (size_t i = 0u; i < count; ++i) {
         const auto& sample = snapshot[i];
         const auto& key = sample.key;
-        const auto primary = translated_gfx::warm::Hex(sample.primary);
-        const auto pixel = sample.hasPs ? translated_gfx::warm::Hex(sample.pixel) : "-";
+        char primary[65]{}, pixel[65]{};
+        pc_compat::FormatHexLower(sample.primary, primary);
+        if (sample.hasPs) pc_compat::FormatHexLower(sample.pixel, pixel);
         appendFmt(std::snprintf(line, sizeof(line),
             "[pc_compat][quad_mask_draw] path=%s_%s callerRva=0x%llX frame=%llu scene3d_frame=%u "
             "list=%llu generation=%llu titlePso=%p nativePso=%p mask=0x%016llX fields=%04X,%04X,%04X,%04X "
@@ -196,7 +197,7 @@ void AppendQuadMaskAudit(char (&line)[1024], Append&& appendFmt)
             static_cast<UINT>(sample.rtvs[5]), static_cast<UINT>(sample.rtvs[6]),
             static_cast<UINT>(sample.rtvs[7]), static_cast<UINT>(sample.dsv),
             sample.hasPs ? 1u : 0u, sample.psOperationsKnown ? 1u : 0u,
-            sample.psWritesUav ? 1u : 0u, primary.c_str(), pixel.c_str()));
+            sample.psWritesUav ? 1u : 0u, primary, sample.hasPs ? pixel : "-"));
     }
 }
 
@@ -1040,34 +1041,7 @@ private:
                 }
             }
 
-            const auto& pack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
-            if (pack.IsLoaded()) {
-                const auto& translated = pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters();
-                const auto stats = pack.FormatTelemetryLine();
-                const auto prewarm = pc_compat::translated_shader_cache::SnapshotComputePrewarmProgress();
-                appendFmt(std::snprintf(line, sizeof(line),
-                    "[pc_compat][compute_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu cancelled=%llu prefetched=%llu adopted=%llu cached=%llu compiled=%llu\n",
-                    ull(prewarm.queued), ull(prewarm.outstanding), ull(prewarm.ready), ull(prewarm.failed),
-                    ull(prewarm.cancelled), ull(prewarm.prefetched), ull(prewarm.adopted),
-                    ull(prewarm.cached), ull(prewarm.compiled)));
-                const auto gfxPrewarm = pc_compat::translated_gfx::SnapshotGraphicsPrewarmProgress();
-                appendFmt(std::snprintf(line, sizeof(line),
-                    "[pc_compat][graphics_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu stale=%llu cancelled=%llu cached=%llu compiled=%llu\n",
-                    ull(gfxPrewarm.queued), ull(gfxPrewarm.outstanding), ull(gfxPrewarm.ready),
-                    ull(gfxPrewarm.failed), ull(gfxPrewarm.stale), ull(gfxPrewarm.cancelled),
-                    ull(gfxPrewarm.cached), ull(gfxPrewarm.compiled)));
-                const auto menuPrewarm = pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global().Snapshot();
-                appendFmt(std::snprintf(line, sizeof(line),
-                    "[pc_compat][menu_prewarm] state=%s reason=%s hold=%u csDone=%llu csTotal=%llu "
-                    "gfxDone=%llu gfxTotal=%llu cached=%llu compiled=%llu failed=%llu stale=%llu elapsedMs=%llu\n",
-                    pc_compat::translated_shader_cache::MenuPrewarmStateName(menuPrewarm.state),
-                    pc_compat::translated_shader_cache::MenuPrewarmReleaseReasonName(menuPrewarm.releaseReason),
-                    menuPrewarm.holdingInput ? 1u : 0u,
-                    ull(menuPrewarm.computeCompleted), ull(menuPrewarm.computeQueued),
-                    ull(menuPrewarm.graphicsCompleted), ull(menuPrewarm.graphicsQueued),
-                    ull(menuPrewarm.cachedCount), ull(menuPrewarm.compiledCount),
-                    ull(menuPrewarm.failedCount), ull(menuPrewarm.staleCount),
-                    ull(menuPrewarm.elapsedMs)));
+            {
                 pc_compat::translated_shader_cache::PipelineLibraryTelemetry libTel{};
                 pc_compat::translated_shader_cache::PsoWorkerPoolTelemetry poolTel{};
                 if (pc_compat::translated_shader_cache::SnapshotPrimaryPsoTelemetry(libTel, poolTel)) {
@@ -1098,25 +1072,6 @@ private:
                 UINT64 gfxIdx = 0ull, gfxInst = 0ull, gfxMesh = 0ull, gfxNoOv = 0ull;
                 pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown gfxBk{};
                 GetTranslatedGraphicsTelemetryWithSkipBreakdown(gfxIdx, gfxInst, gfxMesh, gfxNoOv, gfxBk);
-                const UINT64 gfxSkip = gfxBk.Total();
-                UINT64 indDraw = 0ull, indIdx = 0ull, indDisp = 0ull, indMesh = 0ull, indSkip = 0ull;
-                GetTranslatedIndirectTelemetrySnapshot(indDraw, indIdx, indDisp, indMesh, indSkip);
-                appendFmt(std::snprintf(line, sizeof(line),
-                    "[pc_compat][translated_pack_telemetry] %s csRecorded=%llu csSkipped=%llu "
-                    "csSkip(heap=%llu ud=%llu[c=%llu tu=%llu tr=%llu th=%llu tl=%llu] rd=%llu va=%llu str=%llu al=%llu) "
-                    "slotMemorySkip(direct=%llu indirect=%llu) "
-                    "gfxIdx=%llu gfxInst=%llu gfxMesh=%llu gfxSkip=%llu gfxNoOv=%llu "
-                    "indDraw=%llu indIdx=%llu indDisp=%llu indMesh=%llu indSkip=%llu\n",
-                    stats.data(),
-                    loadUll(translated.recorded), loadUll(translated.skipped), loadUll(translated.skipHeap),
-                    loadUll(translated.skipUserData), loadUll(translated.skipUdConst),
-                    loadUll(translated.skipUdTableUnbound), loadUll(translated.skipUdTableResolve),
-                    loadUll(translated.skipUdTableHeapBound), loadUll(translated.skipUdTableLimit),
-                    loadUll(translated.skipRootDesc), loadUll(translated.skipRootVa),
-                    loadUll(translated.skipStride), loadUll(translated.skipAlias),
-                    loadUll(translated.skipSlotMemoryDirect), loadUll(translated.skipSlotMemoryIndirect),
-                    ull(gfxIdx), ull(gfxInst), ull(gfxMesh), ull(gfxSkip), ull(gfxNoOv),
-                    ull(indDraw), ull(indIdx), ull(indDisp), ull(indMesh), ull(indSkip)));
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][recording_workload] gfxAttempts=%llu csAttempts=%llu indirectAttempts=%llu "
                     "nativeGfxDirect=%llu nativeCsTotal=%llu nativeGfxIndirectChunks=%llu nativeCsIndirectChunks=%llu\n",
@@ -1377,48 +1332,6 @@ private:
                 ull(latestFc), ull(latestS3dPres)));
 
             WriteTelemetryAtomic(path, out);
-            if (pack.IsLoaded() && Enabled(L"PC_COMPAT_D3D12_SHADER_AUDIT")) {
-                const auto entries = pack.SnapshotAuditEntries();
-                constexpr char hex[] = "0123456789abcdef";
-                const auto appendSha = [&](std::string& target, const auto& sha) {
-                    for (uint8_t byte : sha) {
-                        target += hex[byte >> 4u];
-                        target += hex[byte & 0x0fu];
-                    }
-                };
-                if (!entries.empty()) {
-                    std::string audit;
-                    audit.reserve(entries.size() * 128u);
-                    for (const auto& entry : entries) {
-                        char sha[65]{};
-                        for (size_t i = 0u; i < entry.sourceSha256.size(); ++i) {
-                            sha[i * 2u] = hex[entry.sourceSha256[i] >> 4u];
-                            sha[i * 2u + 1u] = hex[entry.sourceSha256[i] & 0x0fu];
-                        }
-                        const int len = std::snprintf(line, sizeof(line),
-                            "stage=%u inPack=%u sha=%s feat=0x%03X rej=0x%03X hits=%u\n",
-                            static_cast<UINT>(entry.stage), entry.foundInPack ? 1u : 0u,
-                            sha, static_cast<UINT>(entry.featureMask),
-                            static_cast<UINT>(entry.rejectedFeatureBits), entry.hitCount);
-                        if (len > 0 && static_cast<size_t>(len) < sizeof(line)) {
-                            audit.append(line, static_cast<size_t>(len));
-                        }
-                    }
-                    WriteTelemetryAtomic(path + L".shaders.txt", audit);
-                }
-                const auto pairs = pack.SnapshotMissingMeshPairs();
-                if (!pairs.empty()) {
-                    std::string manifest;
-                    manifest.reserve(pairs.size() * 130u);
-                    for (const auto& pair : pairs) {
-                        appendSha(manifest, pair.mesh);
-                        manifest += '\t';
-                        appendSha(manifest, pair.pixel);
-                        manifest += '\n';
-                    }
-                    WriteTelemetryAtomic(path + L".mesh_pairs.tsv", manifest);
-                }
-            }
             lastFlushQpc_.store(now, std::memory_order_relaxed);
         } catch (...) {
         }

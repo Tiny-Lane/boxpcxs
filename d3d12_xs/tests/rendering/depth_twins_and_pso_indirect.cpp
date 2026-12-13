@@ -1,6 +1,10 @@
 #include "../integration/uma_coherency_common.h"
 #include "c03_p05_barriers_state_oracles.h"
 
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+#include <type_traits>
+#endif
+
 // Behavioral coverage (S03 / D06 / D08): uniform quad sample mask, compute PSO
 // pending fail-closed enforcement (direct & indirect), GPU producer ->
 // ExecuteIndirect consumer readback, CPU-authored UMA indirect records, mixed
@@ -67,7 +71,7 @@ int RunUniformQuadSampleMask()
     const auto registry = std::make_shared<Registry>();
     Registry::Registration registration;
     const void* titlePso = &registration;
-    const auto plan = cache::PackCache::CloneGraphicsPlanWithFixedState({}, desc, false);
+    const auto plan = cache::CloneGraphicsPlanWithFixedState({}, desc, false);
     if (!plan || FAILED(registry->RegisterCreatedPipeline(titlePso, nullptr, root.Get(), root.Get(),
                                                           registration)) ||
         FAILED(registry->AttachTranslatedOverlay(titlePso, baked.Get(), root.Get(), plan))) {
@@ -88,7 +92,7 @@ int RunUniformQuadSampleMask()
                 return {};
             }
             variant->root = root;
-            variant->plan = cache::PackCache::CloneGraphicsPlanWithFixedState(*base.plan, maskedDesc, false);
+            variant->plan = cache::CloneGraphicsPlanWithFixedState(*base.plan, maskedDesc, false);
             return variant;
         });
 
@@ -416,16 +420,39 @@ int RunIndirectGpuProducerAndCpuUmaRecords()
         return kTestRcFail;
     }
 
-    // Place the second CPU-authored record on a different UMA page in a
-    // large UAV-capable backing. A refresh limited to the first record
-    // cannot make the second dispatch's seventh thread visible.
+    // The fixed 2x12-byte argument span straddles a UMA page. The two
+    // submit-time dispatches write disjoint X and Y arms; the record-time
+    // arguments would instead touch additional X and Z slots.
     constexpr UINT64 argBytes = 8ull * 1024ull * 1024ull;
     constexpr UINT64 argOffset = 65536ull - sizeof(D3D12_DISPATCH_ARGUMENTS);
-    constexpr D3D12_DISPATCH_ARGUMENTS cpuRecords[]{{2u, 1u, 1u}, {7u, 1u, 1u}};
+    constexpr D3D12_DISPATCH_ARGUMENTS recordArgs[]{{3u, 1u, 1u}, {1u, 1u, 2u}};
+    constexpr D3D12_DISPATCH_ARGUMENTS submitArgs[]{{2u, 1u, 1u}, {1u, 7u, 1u}};
+    static_assert(sizeof(recordArgs) == 24u && sizeof(submitArgs) == sizeof(recordArgs));
+    constexpr UINT firstSlot = 1u, secondSlot = 24u, oldXSlot = 2u, oldZSlot = 32u;
+    constexpr UINT sentinel = 0xC0DE0000u;
+    static constexpr char kSnapshotConsumerHlsl[] =
+        "RWByteAddressBuffer g_out : register(u0);\n"
+        "[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+        "  uint slot = id.x + 4u * id.y + 32u * id.z;\n"
+        "  if (slot != 0u) g_out.Store(slot * 4u, 0xC0DE0000u + slot * 0x1111u);\n"
+        "}\n";
+    std::vector<uint8_t> snapshotBc;
+    if (!CompileOracleCs50(kSnapshotConsumerHlsl, snapshotBc)) {
+        return ReturnTestBlocked("BUG-B snapshot consumer shader unavailable");
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC snapshotDesc{};
+    snapshotDesc.pRootSignature = fx.rootSig.Get();
+    snapshotDesc.CS = {snapshotBc.data(), snapshotBc.size()};
+    ComPtr<ID3D12PipelineState> snapshotPso;
+    if (FAILED(fx.device->CreateComputePipelineState(&snapshotDesc, IID_PPV_ARGS(&snapshotPso)))) {
+        return ReturnTestBlocked("BUG-B snapshot consumer pipeline unavailable");
+    }
+    fx.psoEntry->pipeline = snapshotPso;
     alignas(16) std::array<uint8_t, 256u> outputBacking{};
     ScopedVirtualMem cpuBacking;
     if (!cpuBacking.Allocate(argBytes)) return kTestRcBlocked;
-    std::memcpy(static_cast<uint8_t*>(cpuBacking.ptr) + argOffset, cpuRecords, sizeof(cpuRecords));
+    auto* const cpuArguments = static_cast<uint8_t*>(cpuBacking.ptr) + argOffset;
+    std::memcpy(cpuArguments, recordArgs, sizeof(recordArgs));
 
     auto cpuArgDesc = fx.uavBufDesc;
     cpuArgDesc.Width = argBytes;
@@ -456,8 +483,25 @@ int RunIndirectGpuProducerAndCpuUmaRecords()
     auto outputReg = translated->resourceRegistry->Register(outputVa, outputBacking.size(), translatedOut.Get());
     if (!cpuArgsReg.Valid() || !outputReg.Valid()) return kTestRcBlocked;
 
+    ID3D12GraphicsCommandList* const native = translated->desktop.Get();
+    ID3D12Resource* const copyOperands[]{outBuf.Get(), translatedOut.Get(), fx.rbBuf.Get()};
+    if (FAILED(cmdlist_core_detail::RetainTransferResourcesDedup(*translated, copyOperands))) {
+        return ReturnTestBlocked("BUG-B failed to retain snapshot copy operands");
+    }
+    // The preceding, retired native batch proved outBuf[0] is the sentinel.
+    D3D12_RESOURCE_BARRIER seed = toCopy;
+    seed.Transition = {translatedOut.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    native->ResourceBarrier(1u, &seed);
+    for (const UINT slot : {firstSlot, secondSlot, oldXSlot, oldZSlot}) {
+        native->CopyBufferRegion(translatedOut.Get(), slot * sizeof(UINT), outBuf.Get(), 0ull, sizeof(UINT));
+    }
+    std::swap(seed.Transition.StateBefore, seed.Transition.StateAfter);
+    native->ResourceBarrier(1u, &seed);
+
+    const UINT64 generation = translated->recordingGeneration;
     translated->computeRecording.BindComputeRootSignature(fx.rootSig.Get(), fx.rootEntry);
-    translated->computeRecording.BindComputePipeline(fx.psoEntry, fx.consPso.Get());
+    translated->computeRecording.BindComputePipeline(fx.psoEntry, snapshotPso.Get());
     translated->computeRecording.StageRootUav(0u, outputVa);
     if (!translated->TryRecordTranslatedExecuteIndirect(fx.dispSig.Get(), 2u, cpuArgs.Get(), argOffset, nullptr, 0ull) ||
         !translated->indirectClampScratch || FAILED(translated->recordingStatus)) {
@@ -465,40 +509,56 @@ int RunIndirectGpuProducerAndCpuUmaRecords()
         return kTestRcFail;
     }
 
-    ID3D12GraphicsCommandList* const native = translated->desktop.Get();
     toCopy.Transition.pResource = translatedOut.Get();
     native->ResourceBarrier(1u, &toCopy);
-    constexpr UINT64 outputBytes = 7u * sizeof(uint32_t);
+    constexpr UINT64 outputBytes = (oldZSlot + 1u) * sizeof(UINT);
+    constexpr UINT64 inputReadbackOffset = 144u;
+    static_assert(outputBytes <= inputReadbackOffset && inputReadbackOffset + sizeof(submitArgs) <= 256u);
     native->CopyBufferRegion(fx.rbBuf.Get(), 0ull, translatedOut.Get(), 0ull, outputBytes);
-    constexpr UINT64 inputReadbackOffset = 64u;
-    native->CopyBufferRegion(fx.rbBuf.Get(), inputReadbackOffset, cpuArgs.Get(), argOffset, sizeof(cpuRecords));
+    native->CopyBufferRegion(fx.rbBuf.Get(), inputReadbackOffset, cpuArgs.Get(), argOffset, sizeof(submitArgs));
+    cmdlist_core_detail::MarkListDirty(translated.get(), cmdlist_core_detail::kDirtyNativeSegmentWork);
     if (FAILED(ScarlettCommandList::Close(translated.get()))) return kTestRcBlocked;
-    UmaBufferPrologueUpload prologue{};
-    const UmaSubmittedListKey key{translated.get(), translated->bindingIdentity};
-    if (PrepareTestUmaPrologueForLists(fx.device.Get(), fx.qd.Type, std::span(&key, 1u), prologue) != S_OK ||
-        !prologue.list) {
-        FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/false);
-        return kTestRcBlocked;
-    }
-    ID3D12CommandList* const translatedBatch[]{prologue.list.Get(), native};
-    fx.queue->ExecuteCommandLists(static_cast<UINT>(std::size(translatedBatch)), translatedBatch);
-    FinishUmaBufferPrologueUpload(prologue, /*nativeExecuted=*/true);
-    if (!fx.SignalAndWait()) return kTestRcBlocked;
-    const D3D12_RANGE translatedReadRange{0u, inputReadbackOffset + sizeof(cpuRecords)};
-    if (FAILED(fx.rbBuf->Map(0u, &translatedReadRange, &mapped)) || !mapped) return kTestRcBlocked;
-    const auto* translatedWords = static_cast<const uint32_t*>(mapped);
-    const uint32_t firstRecordOutput = translatedWords[1];
-    const uint32_t secondRecordOutput = translatedWords[6];
-    std::array<D3D12_DISPATCH_ARGUMENTS, 2u> gpuRecords{};
-    std::memcpy(gpuRecords.data(), static_cast<const uint8_t*>(mapped) + inputReadbackOffset, sizeof(cpuRecords));
-    fx.rbBuf->Unmap(0u, &noWrite);
-    if (std::memcmp(gpuRecords.data(), cpuRecords, sizeof(cpuRecords)) != 0 ||
-        firstRecordOutput != 0xC0DE1111u || secondRecordOutput != 0xC0DE6666u) {
-        std::printf("FAIL: BUG-B CPU indirect UMA records readback first=%08x second=%08x groups=%u,%u\n",
-                    firstRecordOutput, secondRecordOutput, gpuRecords[0].ThreadGroupCountX, gpuRecords[1].ThreadGroupCountX);
+    if (generation == 0ull || generation != translated->recordingGeneration ||
+        !translated->resourceRegistry->IsNativeBindingCurrent(cpuArgs.Get(), cpuArgsReg.Token())) {
+        std::puts("FAIL: BUG-B snapshot no longer belongs to the recorded list and argument binding");
         return kTestRcFail;
     }
-    std::puts("PASS: GPU producer->ExecuteIndirect->consumer and CPU-authored indirect UMA records spanning adjacent pages");
+    std::memcpy(cpuArguments, submitArgs, sizeof(submitArgs));
+
+    std::unique_ptr<ScarlettCommandQueue, decltype(&ScarlettCommandQueue::Release)> queue(
+        new ScarlettCommandQueue{GetScarlettCommandQueueVTable(), 0u, 1u, fx.qd.Type, fx.queue, {}},
+        &ScarlettCommandQueue::Release);
+    const UINT64 before = queue->submission.LastSignaledValueSnapshot();
+    void* const submitted[]{translated.get()};
+    ScarlettCommandQueue::ExecuteCommandListsX(queue.get(), 1u, submitted, 0ull, 0u);
+    if (auto* lane = queue_sync_detail::OrderedAsyncSubmitLane::Instance();
+        lane && FAILED(lane->FlushQueue(queue.get(), /*eraseAfter=*/false))) {
+        return ReturnTestBlocked("BUG-B snapshot ordered submission did not drain");
+    }
+    const UINT64 completion = queue->submission.LastSignaledValueSnapshot();
+    if (completion <= before || FAILED(queue->dependencyFailure.load(std::memory_order_acquire))) {
+        std::puts("FAIL: BUG-B snapshot batch was not submitted");
+        return kTestRcFail;
+    }
+    if (FAILED(queue->submission.WaitForCompletion(completion))) {
+        return ReturnTestBlocked("BUG-B snapshot batch did not retire");
+    }
+    const D3D12_RANGE translatedReadRange{0u, inputReadbackOffset + sizeof(submitArgs)};
+    if (FAILED(fx.rbBuf->Map(0u, &translatedReadRange, &mapped)) || !mapped) return kTestRcBlocked;
+    const auto* translatedWords = static_cast<const uint32_t*>(mapped);
+    const uint32_t first = translatedWords[firstSlot], second = translatedWords[secondSlot];
+    const uint32_t oldX = translatedWords[oldXSlot], oldZ = translatedWords[oldZSlot];
+    std::array<D3D12_DISPATCH_ARGUMENTS, 2u> gpuRecords{};
+    std::memcpy(gpuRecords.data(), static_cast<const uint8_t*>(mapped) + inputReadbackOffset, sizeof(submitArgs));
+    fx.rbBuf->Unmap(0u, &noWrite);
+    if (std::memcmp(gpuRecords.data(), submitArgs, sizeof(submitArgs)) != 0 ||
+        first != sentinel + firstSlot * 0x1111u || second != sentinel + secondSlot * 0x1111u ||
+        oldX != sentinel || oldZ != sentinel) {
+        std::printf("FAIL: BUG-B submit-time UMA snapshot outputs %08x/%08x old-X/Z %08x/%08x\n",
+                    first, second, oldX, oldZ);
+        return kTestRcFail;
+    }
+    std::puts("PASS: GPU producer and two disjoint ExecuteIndirect dispatches use post-Close CPU UMA bytes");
     return kTestRcPass;
 }
 
@@ -847,9 +907,11 @@ struct DepthTwinGpuFixture {
 
     bool Init()
     {
-        if (!CreateOracleD3D12Device(device)) {
-            return false;
-        }
+        return CreateOracleD3D12Device(device) && InitQueues();
+    }
+
+    bool InitQueues()
+    {
         const D3D12_COMMAND_QUEUE_DESC directQd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
         const D3D12_COMMAND_QUEUE_DESC computeQd{D3D12_COMMAND_LIST_TYPE_COMPUTE, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
         if (FAILED(device->CreateCommandQueue(&directQd, IID_PPV_ARGS(&directQueue))) ||
@@ -933,6 +995,39 @@ struct DepthTwinGpuFixture {
         return loc;
     }
 };
+
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+bool InitD24ProofRtx(DepthTwinGpuFixture& fx)
+{
+    using Microsoft::WRL::ComPtr;
+
+    constexpr LUID expected{0xC8ED7BB5ul, 0l};
+    // The native D3D12 device can outlive this adapter selection.
+    static const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> dxgi(
+        LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), &FreeLibrary);
+    const auto createFactory = dxgi ? std::bit_cast<decltype(&CreateDXGIFactory1)>(
+        GetProcAddress(dxgi.get(), "CreateDXGIFactory1")) : nullptr;
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (!createFactory || FAILED(createFactory(IID_PPV_ARGS(&factory))) || !factory ||
+        FAILED(factory->EnumAdapterByLuid(expected, IID_PPV_ARGS(&adapter))) || !adapter ||
+        FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u ||
+        desc.VendorId != 0x10DEu || desc.DeviceId != 0x2820u ||
+        FAILED(pc_compat::test_fixtures::CreateD3D12DeviceOnAdapter(adapter.Get(), fx.device)) ||
+        !fx.device || !fx.InitQueues()) {
+        return false;
+    }
+    const LUID actual = fx.device->GetAdapterLuid();
+    if (actual.HighPart != expected.HighPart || actual.LowPart != expected.LowPart) {
+        return false;
+    }
+    std::printf("D24 C++ proof adapter=%ls PCI=%04X:%04X LUID=%08lX:%08lX software=0\n",
+                desc.Description, desc.VendorId, desc.DeviceId,
+                static_cast<unsigned long>(actual.HighPart), static_cast<unsigned long>(actual.LowPart));
+    return true;
+}
+#endif
 
 // Historical ID: BUG-D Oracle D1 (6-slice D16_UNORM multi-slice depth twin GPU readback + OOB plane guard).
 int RunDepthTwinD16Multislice()
@@ -1281,9 +1376,16 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
     using Microsoft::WRL::ComPtr;
 
     DepthTwinGpuFixture fx;
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+    const auto ownedBuildsBefore = pc_compat::OwnedDepthBlitIrPsoBuildsForTests();
+    if (!InitD24ProofRtx(fx)) {
+        return ReturnTestBlocked("D24 C++ proof requires native NVIDIA 10DE:2820 LUID 00000000:C8ED7BB5");
+    }
+#else
     if (!fx.Init()) {
         return ReturnTestBlocked("BUG-D D24S8 fixture init failed");
     }
+#endif
 
     // Oracle D3: D24_UNORM_S8_UINT (R24G8_TYPELESS) compute-queue rejection,
     //            AND direct-queue RecordD24Seed + RecordBlit with INDEPENDENT plane-0/plane-1 states
@@ -1374,12 +1476,26 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
         fx.device->GetCopyableFootprints(&twinDesc, 0u, 1u, 0ull, &twinFp, nullptr, nullptr, &twinBytes);
         fx.device->GetCopyableFootprints(&depthDesc, 0u, 1u, 0ull, &depthFp, nullptr, nullptr, &depthBytes);
         fx.device->GetCopyableFootprints(&depthDesc, 1u, 1u, 0ull, &stencilFp, nullptr, nullptr, &stencilBytes);
+        std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 2> drawnFp{};
+        UINT64 drawnBytes = 0ull;
+        fx.device->GetCopyableFootprints(&depthDesc, 0u, 2u, 0ull, drawnFp.data(), nullptr, nullptr, &drawnBytes);
+        constexpr std::array drawInput{0.125f, 0.25f, 0.8125f, 0.875f};
+        // Fixed nearest D24 codes for these exact floats. Each value is at
+        // least 0.75 code away from the next representable integer, so even
+        // the UNORM conversion tolerance cannot make this a tie.
+        constexpr std::array<uint32_t, 4> drawExpected{0x200000u, 0x400000u, 0xCFFFFFu, 0xDFFFFFu};
+        const auto drawIndex = [](UINT x, UINT y) noexcept { return (x & 1u) | ((y & 1u) << 1u); };
 
         ComPtr<ID3D12QueryHeap> queries;
         const D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_OCCLUSION, 4u, 0u};
         constexpr UINT64 queryBytes = 4ull * sizeof(UINT64);
         ComPtr<ID3D12Resource> upload075, seedRb, depthRb, stencilRb, predicatedDepthRb, queryRb, predicate;
+        ComPtr<ID3D12Resource> drawUpload, drawnRb;
         if (FAILED(fx.device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries))) ||
+            !fx.CreateBuf(D3D12_HEAP_TYPE_UPLOAD, twinBytes, D3D12_RESOURCE_STATE_GENERIC_READ,
+                D3D12_RESOURCE_FLAG_NONE, drawUpload) ||
+            !fx.CreateBuf(D3D12_HEAP_TYPE_READBACK, drawnBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, drawnRb) ||
             !fx.CreateBuf(D3D12_HEAP_TYPE_DEFAULT, sizeof(UINT64), D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_FLAG_NONE, predicate) ||
             !fx.CreateBuf(D3D12_HEAP_TYPE_READBACK, queryBytes, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1409,6 +1525,16 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
             for (UINT x = 0u; x < DepthTwinGpuFixture::kW; ++x) row[x] = 0.75f;
         }
         upload075->Unmap(0u, nullptr);
+        void* drawSource = nullptr;
+        if (FAILED(drawUpload->Map(0u, &noRead, &drawSource)) || !drawSource) {
+            return ReturnTestBlocked("D24S8 post-draw source map failed");
+        }
+        for (UINT y = 0u; y < DepthTwinGpuFixture::kH; ++y) {
+            auto* row = reinterpret_cast<float*>(static_cast<uint8_t*>(drawSource) + twinFp.Offset +
+                UINT64{y} * twinFp.Footprint.RowPitch);
+            for (UINT x = 0u; x < DepthTwinGpuFixture::kW; ++x) row[x] = drawInput[drawIndex(x, y)];
+        }
+        drawUpload->Unmap(0u, nullptr);
 
         ComPtr<ID3D12GraphicsCommandList> cmd;
         if (FAILED(fx.directAlloc->Reset()) ||
@@ -1540,6 +1666,32 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
             std::puts("FAIL: D24S8 query recording did not close both native query scopes");
             return 1;
         }
+
+        // Keep the previous flat copy/query controls intact. The non-flat
+        // upload is consumed by only this real unpredicated float depth draw.
+        DepthTwinGpuFixture::EmitBarrier(cmd.Get(), twinTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        const auto drawInputLoc = DepthTwinGpuFixture::MakeFootprintLoc(drawUpload.Get(), twinFp);
+        const auto drawTwinLoc = DepthTwinGpuFixture::MakeSubresLoc(twinTex.Get(), 0u);
+        cmd->CopyTextureRegion(&drawTwinLoc, 0u, 0u, 0u, &drawInputLoc, nullptr);
+        DepthTwinGpuFixture::EmitBarrier(cmd.Get(), twinTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const auto depthBlitsBefore = ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry().depthBlits;
+        if (!postSync()) {
+            std::puts("FAIL: D24S8 patterned float depth post-sync did not record");
+            return 1;
+        }
+        if (ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry().depthBlits - depthBlitsBefore != 1u) {
+            std::puts("FAIL: D24S8 patterned float depth post-sync did not record exactly one raster blit");
+            return 1;
+        }
+        for (UINT plane = 0u; plane < 2u; ++plane) {
+            DepthTwinGpuFixture::EmitBarrier(cmd.Get(), depthTex.Get(), plane, planeStates[plane],
+                D3D12_RESOURCE_STATE_COPY_SOURCE);
+            const auto src = DepthTwinGpuFixture::MakeSubresLoc(depthTex.Get(), plane);
+            const auto dst = DepthTwinGpuFixture::MakeFootprintLoc(drawnRb.Get(), drawnFp[plane]);
+            cmd->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        }
         if (!fx.RunDirectList(cmd.Get())) {
             std::puts("BUG-D BLOCKED: D24S8 GPU execution failed");
             return 2;
@@ -1595,6 +1747,38 @@ int RunDepthTwinD24S8PlanesAndComputeReject()
             return 1;
         }
         if (!queryOk) return 1;
+
+        void* drawn = nullptr;
+        const D3D12_RANGE drawnRange{0u, static_cast<SIZE_T>(drawnBytes)};
+        if (FAILED(drawnRb->Map(0u, &drawnRange, &drawn)) || !drawn) {
+            return ReturnTestBlocked("D24S8 post-draw readback map failed");
+        }
+        const auto* bytes = static_cast<const uint8_t*>(drawn);
+        for (UINT y = 0u; y < DepthTwinGpuFixture::kH && d24Ok; ++y) {
+            const auto* depthRow = reinterpret_cast<const uint32_t*>(bytes + drawnFp[0].Offset +
+                UINT64{y} * drawnFp[0].Footprint.RowPitch);
+            const auto* stencilRow = bytes + drawnFp[1].Offset + UINT64{y} * drawnFp[1].Footprint.RowPitch;
+            for (UINT x = 0u; x < DepthTwinGpuFixture::kW; ++x) {
+                const uint32_t depth = depthRow[x] & 0x00FFFFFFu;
+                const uint32_t expected = drawExpected[drawIndex(x, y)];
+                if (depth == expected && stencilRow[x] == 0xA5u) continue;
+                std::printf("FAIL: D24S8 post-draw (%u,%u) depth=%06x expected=%06x stencil=%02x\n",
+                    x, y, depth, expected, static_cast<unsigned>(stencilRow[x]));
+                d24Ok = false;
+                break;
+            }
+        }
+        drawnRb->Unmap(0u, &noRead);
+        if (!d24Ok) return 1;
+#if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
+        const auto ownedBuilds = pc_compat::OwnedDepthBlitIrPsoBuildsForTests() - ownedBuildsBefore;
+        if (ownedBuilds != 1u) {
+            std::printf("FAIL: C++ D24 float blit PSO cache insertions=%u (expected 1)\n", ownedBuilds);
+            return 1;
+        }
+        std::printf("PASS: C++ D24 float blit PSO cache insertions=%u\n", ownedBuilds);
+#endif
+        std::puts("PASS: D24S8 float draw readback matches 256 depth codes and unchanged stencil bytes");
     }
 
     std::puts("PASS: D24S8 copy-back preserves depth, stencil, predication and ordinary/binary occlusion samples");

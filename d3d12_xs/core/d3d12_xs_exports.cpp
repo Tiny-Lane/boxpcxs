@@ -4,16 +4,6 @@
 #include "../../common/runtime_context.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "uma/uma_buffer_refresh.h"
-#include "../translated/menu_pso_prewarm.h"
-#include "../translated/graphics_warm_record.h"
-#include "../translated/translated_pipeline_library.h"
-#include "../translated/translated_graphics_bridge.h"
-#include "../translated/translated_root_signature_cache.h"
-
-#include <climits>
-#include <fstream>
-#include <string_view>
-
 
 namespace pc_compat::d3d12_internal {
 namespace {
@@ -1313,25 +1303,14 @@ HRESULT CreateXboxDevice(
         std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
         std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;
         std::shared_ptr<pc_compat::scarlett_compute::RootSignatureCatalog> rootSignatureCatalog;
-        std::vector<ComPtr<ID3D12RootSignature>> primedStaticSamplerRoots;
         try {
             computeRegistry = std::make_shared<pc_compat::scarlett_compute::ComputePipelineRegistry>();
             rootSignatureCatalog = std::make_shared<pc_compat::scarlett_compute::RootSignatureCatalog>();
-            auto& pack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
-            HRESULT primeHr = E_FAIL;
-            if (pack.IsLoaded()) {
-                primeHr = pack.PrimeStaticSamplers(desktopDevice.Get(), primedStaticSamplerRoots);
-                pc_compat::Trace("[pc_compat][static-sampler-prime] count=%zu hr=0x%08lX",
-                    primedStaticSamplerRoots.size(), static_cast<unsigned long>(primeHr));
-            }
             resourceRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
             if (!resourceRegistry) {
                 return E_OUTOFMEMORY;
             }
             descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get(), resourceRegistry);
-            if (pack.IsLoaded()) {
-                descriptors->SetTranslatedHeapLayout(pack.Header().viewHeapLimit, pack.Header().rawViewsBase);
-            }
             pipelineRegistry = std::make_shared<pipeline_binding::GraphicsPipelineRegistry>();
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
@@ -1485,8 +1464,7 @@ HRESULT CreateXboxDevice(
             std::move(computeRegistry), std::move(rootSignatureCatalog),
             std::move(resourceRegistry), std::move(umaUploader), std::move(addressRanges), std::move(srvBacking),
             std::move(activePassShared),
-            cachedFeatures, std::move(physicalAccount), std::move(lifecycleState), std::move(indirectClampPass),
-            std::move(primedStaticSamplerRoots)};
+            cachedFeatures, std::move(physicalAccount), std::move(lifecycleState), std::move(indirectClampPass)};
         if (!view) {
             return E_OUTOFMEMORY;
         }
@@ -1522,14 +1500,6 @@ HRESULT CreateXboxDevice(
                     return false;
                 },
                 view->lifecycleState.get());
-        }
-        // Start historical compute/graphics PSO cache prewarm immediately at
-        // device creation so warm .psolib entries materialize during splash,
-        // Bink2 logos, and menus well before entering 3D gameplay.
-        if (pc_compat::translated_shader_cache::PackCache::DefaultInstance().IsLoaded()) {
-            if (auto* fastState = device_detail::GetOrCreateDeviceFastState(view)) {
-                (void)fastState->psoState->EnsureTranslatedCompiler(view->desktop.Get(), nullptr);
-            }
         }
         *ppvDevice = view;
         pc_compat::Trace("[pc_compat] D3D12XboxCreateDevice selected the Scarlett 0x%08X device ABI",
@@ -1583,119 +1553,25 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID reserved)
 // Exported Xbox ABI and explicit host services (d3d12_xs.def)
 // ---------------------------------------------------------------------------
 
-// A real host warm worker uses the same runtime, adapter selection, sampler
-// initialization and asynchronous PSO compiler as the title, without loading
-// the title executable or creating a Scarlett proxy device.
-static HRESULT RunHostPrewarm(const wchar_t* manifest, bool graphics) noexcept
-try
+// Retired host services keep their export signatures but never use caller paths.
+extern "C" HRESULT WINAPI BoxPcXsPrewarmComputeV1(const wchar_t*) noexcept
 {
-    using namespace pc_compat::d3d12_internal;
-    using namespace pc_compat::translated_shader_cache;
-    if (!manifest || !*manifest) return E_INVALIDARG;
-    // These process-local settings belong to the dedicated prewarm worker.
-    // Gameplay keeps the regular high-performance device selection path.
-    wchar_t operation[16]{};
-    const DWORD operationLength = GetEnvironmentVariableW(
-        L"PC_COMPAT_D3D12_HOST_PREWARM_MODE", operation, static_cast<DWORD>(std::size(operation)));
-    HostComputePrewarmMode mode = HostComputePrewarmMode::Warm;
-    if (operationLength != 0u) {
-        if (graphics || operationLength >= std::size(operation)) return E_INVALIDARG;
-        const std::wstring_view value(operation, operationLength);
-        if (value == L"inspect") mode = HostComputePrewarmMode::Inspect;
-        else if (value == L"force") mode = HostComputePrewarmMode::Force;
-        else if (value == L"force-save") mode = HostComputePrewarmMode::ForceSave;
-        else return E_INVALIDARG;
-    }
-    const auto& rt = Runtime();
-    if (!rt.createDevice) return rt.D3D12UnavailableStatus();
-    wchar_t adapterName[16]{};
-    const DWORD adapterLength = GetEnvironmentVariableW(
-        L"PC_COMPAT_D3D12_HOST_PREWARM_ADAPTER", adapterName, static_cast<DWORD>(std::size(adapterName)));
-    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-    if (adapterLength != 0u) {
-        if (adapterLength >= std::size(adapterName)) return E_INVALIDARG;
-        const std::wstring_view selection(adapterName, adapterLength);
-        Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
-        HRESULT adapterHr = CreateDxgiFactory4(rt, factory);
-        if (FAILED(adapterHr)) return adapterHr;
-        if (selection == L"warp") {
-            adapterHr = factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter));
-        } else {
-            uint64_t index = 0u;
-            for (const wchar_t digit : selection) {
-                if (digit < L'0' || digit > L'9') return E_INVALIDARG;
-                index = index * 10u + static_cast<unsigned>(digit - L'0');
-                if (index > UINT_MAX) return E_INVALIDARG;
-            }
-            adapterHr = factory->EnumAdapters1(static_cast<UINT>(index), adapter.GetAddressOf());
-        }
-        if (FAILED(adapterHr) || !adapter) return FAILED(adapterHr) ? adapterHr : E_FAIL;
-    }
-    Microsoft::WRL::ComPtr<ID3D12Device> device;
-    D3D_FEATURE_LEVEL level{};
-    bool warp = false;
-    HRESULT hr = CreateBestDesktopDevice(rt, adapter.Get(), device, level, warp);
-    if (FAILED(hr) || !device) return FAILED(hr) ? hr : E_FAIL;
-    ScopedDeviceTranslationCacheCleanup cacheCleanup(device.Get());
-    auto& pack = PackCache::DefaultInstance();
-    if (!pack.IsLoaded()) return E_FAIL;
-    std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>> samplerRoots;
-    hr = pack.PrimeStaticSamplers(device.Get(), samplerRoots);
-    if (FAILED(hr)) return hr;
-    wchar_t staticSamplerDisk[2]{};
-    const bool requireStaticSamplerDisk = GetEnvironmentVariableW(
-        L"PC_COMPAT_D3D12_HOST_PREWARM_STATIC_SAMPLER_DISK", staticSamplerDisk,
-        static_cast<DWORD>(std::size(staticSamplerDisk))) == 1u && staticSamplerDisk[0] == L'1';
-    hr = graphics
-        ? pc_compat::translated_gfx::RunHostGraphicsPrewarm(device.Get(), pack, std::filesystem::path(manifest))
-        : RunHostComputePrewarm(device.Get(), pack, std::filesystem::path(manifest), mode,
-                                requireStaticSamplerDisk);
-    // The sampler roots and per-device caches are destroyed before the
-    // native device. Its teardown may finish persisting the driver cache.
-    return hr;
-}
-catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
-catch (...) { return E_FAIL; }
-
-extern "C" HRESULT WINAPI BoxPcXsPrewarmComputeV1(const wchar_t* manifest) noexcept
-{
-    return RunHostPrewarm(manifest, false);
+    return E_NOTIMPL;
 }
 
-extern "C" HRESULT WINAPI BoxPcXsPrewarmGraphicsV1(const wchar_t* manifest) noexcept
+extern "C" HRESULT WINAPI BoxPcXsPrewarmGraphicsV1(const wchar_t*) noexcept
 {
-    return RunHostPrewarm(manifest, true);
+    return E_NOTIMPL;
 }
 
-// Report only index metadata. Listing targets must work without an adapter
-// and must use the same parser, fingerprint and feature policy as gameplay.
-extern "C" HRESULT WINAPI BoxPcXsListPrewarmPackV1(const wchar_t* output) noexcept
-try
+extern "C" HRESULT WINAPI BoxPcXsListPrewarmPackV1(const wchar_t*) noexcept
 {
-    using namespace pc_compat::translated_shader_cache;
-    if (!output || !*output) return E_INVALIDARG;
-    auto& pack = PackCache::DefaultInstance();
-    if (!pack.IsLoaded() || pack.PackFingerprint() == 0u) return E_FAIL;
-    std::ofstream report(std::filesystem::path(output), std::ios::binary | std::ios::trunc);
-    if (!report) return E_FAIL;
-    report << "PACK_FINGERPRINT " << pack.PackFingerprint() << '\n';
-    for (size_t i = 0; i < pack.EntryCount(); ++i) {
-        const auto& entry = pack.EntryAt(i);
-        if (entry.stage != static_cast<uint32_t>(Stage::Compute) ||
-            (entry.featureMask & kTranslatedComputeCreationRejectMask) != 0u) continue;
-        report << "TARGET " << pc_compat::translated_gfx::warm::Hex(entry.sourceSha256) << ' '
-            << entry.recordSize << ' ' << ((entry.featureMask & kFeatStaticSamplers) != 0u) << '\n';
-    }
-    report.close();
-    return report ? S_OK : E_FAIL;
+    return E_NOTIMPL;
 }
-catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
-catch (...) { return E_FAIL; }
 
 extern "C" BOOL WINAPI BoxPcXsIsMenuPrewarmHoldingInputV1() noexcept
 {
-    return pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global().IsHoldingInput()
-        ? TRUE : FALSE;
+    return FALSE;
 }
 
 HRESULT WINAPI D3D12SerializeVersionedRootSignature(

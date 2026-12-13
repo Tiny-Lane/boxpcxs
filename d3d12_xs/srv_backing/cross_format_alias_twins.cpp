@@ -4,6 +4,7 @@
 #include "../scarlett_gpu_written_tracker.h"
 #include "../memory/scarlett_physical_budget.h"
 #include "../uma_upload/uma_upload_layout.h"
+#include "../view_reconcile/desc_synthesis.h"
 #include "../view_reconcile/packed_hdr.h"
 #include "../core/cmdlist/cmdlist_core_internal.h"
 
@@ -151,8 +152,12 @@ bool PackedHdrAliasHasDifferentGuestSubresource(
     } else {
         return false;
     }
-    // No assumptions about default/all-mip views or incomplete guest descriptors.
-    if (!mipCount || mipCount == UINT_MAX || !sliceCount ||
+    // Bound an authored all-mips view only for a known shorter reader.
+    if (mipCount == UINT_MAX) {
+        if (!reader.MipLevels) return false;
+        mipCount = view_reconcile_detail::BoundPackedAliasAllMipCount(reader, writer.MipLevels, view);
+    }
+    if (!mipCount || !sliceCount ||
         firstSlice >= reader.DepthOrArraySize || sliceCount > reader.DepthOrArraySize - firstSlice) {
         return false;
     }

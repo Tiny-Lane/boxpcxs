@@ -27,25 +27,19 @@ struct RootSigFastRecord {
     std::array<uint8_t, 32> sha256{};
 };
 
-// Lazy compute handles are interned per native device. The library, compiler,
-// graphics materializer and both prewarm feeders must live as long as that key.
+// Optional native pipeline compiler and library, scoped to the device.
 struct NativeDevicePsoState {
     ~NativeDevicePsoState();
-
-    const std::shared_ptr<pc_compat::translated_gfx::LazyGraphicsPsoMaterializer> lazyGfxMaterializer =
-        std::make_shared<pc_compat::translated_gfx::LazyGraphicsPsoMaterializer>();
 
     std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> EnsureTranslatedCompiler(
         ID3D12Device* desktop,
         std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary>* outLib = nullptr) noexcept;
-    void UnregisterGraphicsIdleTrimHook(const void* tag) noexcept;
     void Shutdown() noexcept;
 
 private:
     std::mutex translatedCompilerMutex;
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> translatedLib;
     std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> asyncPsoCompiler;
-    ID3D12Device* translatedCompilerDevice = nullptr;
     bool translatedCompilerInitAttempted = false;
 };
 

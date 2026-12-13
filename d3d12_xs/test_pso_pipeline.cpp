@@ -15,8 +15,6 @@
 #include "test_common_runner.h"
 #include "tests/fixtures/environment_process_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
-#include "translated/graphics_warm_record.h"
-#include "translated/menu_pso_prewarm.h"
 #include "translated/translated_pipeline_library.h"
 #include "translated/translated_pso_internal.h"
 #include "translated/translated_root_signature_cache.h"
@@ -1446,41 +1444,6 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
         }
     }
 
-    // Read what a second instance sees after an interrupted legacy append
-    // followed by a successful immediate observation in the writer.
-    {
-        TempDirGuard directory;
-        if (directory.path.empty()) {
-            return false;
-        }
-        std::array<uint8_t, 32> known{};
-        std::array<uint8_t, 32> added{};
-        known[0] = 1u;
-        added[0] = 2u;
-        const auto firstRecord = pc_compat::translated_gfx::warm::Hex(known);
-        const auto secondRecord = pc_compat::translated_gfx::warm::Hex(added);
-        {
-            std::ofstream history(directory.path / L"warm_compute_psos.txt", std::ios::binary);
-            history << firstRecord << '\n' << "partial-not-a-sha\n" << secondRecord.substr(0u, 19u);
-            if (!history.good()) {
-                return false;
-            }
-        }
-        TranslatedPipelineLibrary writer(device, directory.path);
-        if (FAILED(writer.Status()) || writer.SnapshotWarmComputeShas() !=
-            std::vector<std::array<uint8_t, 32>>{known}) {
-            std::fprintf(stderr, "FAIL: invalid or unterminated history was admitted\n");
-            return false;
-        }
-        writer.NoteWarmCompute(added, /*persistNow=*/true);
-        TranslatedPipelineLibrary reader(device, directory.path);
-        if (FAILED(reader.Status()) || reader.SnapshotWarmComputeShas() !=
-            std::vector<std::array<uint8_t, 32>>{known, added}) {
-            std::fprintf(stderr, "FAIL: a partial history record absorbed a subsequent append\n");
-            return false;
-        }
-    }
-
     // Verify persisted contended stores load cleanly from disk after reopen.
     {
         auto verifyLib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
@@ -1677,61 +1640,38 @@ D3D12_GRAPHICS_PIPELINE_STATE_DESC MakeMinimalGraphicsDesc(
 
 bool CheckGraphicsFixedStatePadding()
 {
-    namespace warm = pc_compat::translated_gfx::warm;
-    warm::Record clean{};
-    clean.desc = MakeMinimalGraphicsDesc(nullptr, {}, {}, DXGI_FORMAT_R8G8B8A8_UNORM);
-    clean.desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-    clean.desc.DepthStencilState.DepthEnable = TRUE;
-    clean.depth1 = true;
-    clean.ds1.DepthBoundsTestEnable = TRUE;
-    clean.ds1 = clean.DepthStencil().ToDesc1(clean.desc.DepthStencilState);
+    auto clean = MakeMinimalGraphicsDesc(nullptr, {}, {}, DXGI_FORMAT_R8G8B8A8_UNORM);
+    clean.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    clean.DepthStencilState.DepthEnable = TRUE;
     auto dirty = clean;
     const auto writePadding = [](auto& value, size_t start, size_t end) {
         auto* bytes = reinterpret_cast<uint8_t*>(&value);
         std::fill(bytes + start, bytes + end, uint8_t{0xa5});
     };
     using Target = D3D12_RENDER_TARGET_BLEND_DESC;
-    for (auto& target : dirty.desc.BlendState.RenderTarget) {
+    for (auto& target : dirty.BlendState.RenderTarget) {
         writePadding(target, offsetof(Target, RenderTargetWriteMask) + sizeof(UINT8), sizeof(Target));
     }
     using Depth = D3D12_DEPTH_STENCIL_DESC;
-    using Depth1 = D3D12_DEPTH_STENCIL_DESC1;
-    writePadding(dirty.desc.DepthStencilState,
+    writePadding(dirty.DepthStencilState,
         offsetof(Depth, StencilWriteMask) + sizeof(UINT8), offsetof(Depth, FrontFace));
-    writePadding(dirty.ds1,
-        offsetof(Depth1, StencilWriteMask) + sizeof(UINT8), offsetof(Depth1, FrontFace));
 
-    const auto key = [](const warm::Record& record) {
-        const uint64_t hash = detail::HashGraphicsFixedState(
-            record.desc, record.DepthStencil().depthBounds);
-        return BuildUnifiedGraphicsPsoCacheKey(
-            L'G', record.hostIdentity, hash, false, 0u, false, nullptr, true);
+    const auto key = [](const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, bool depthBounds) {
+        const std::array<uint8_t, 32> hostIdentity{};
+        const uint64_t hash = detail::HashGraphicsFixedState(desc, depthBounds);
+        return BuildUnifiedGraphicsPsoCacheKey(L'G', hostIdentity, hash, false, 0u, false, nullptr, true);
     };
-    std::vector<uint8_t> expected, encoded;
-    if (key(clean) != key(dirty) || !warm::Encode(clean, expected) ||
-        !warm::Encode(dirty, encoded) || encoded != expected) {
-        std::fprintf(stderr, "FAIL: graphics fixed-state padding changed the PSO key or warm record\n");
+    const auto cleanKey = key(clean, true);
+    if (key(dirty, true) != cleanKey) {
+        std::fprintf(stderr, "FAIL: graphics fixed-state padding changed the PSO key\n");
         return false;
     }
-
-    // Legacy v1 stored the raw structures, including the padding written above.
-    auto legacy = expected;
-    constexpr size_t kFixedStart = 2 * sizeof(uint32_t) + 3 * sizeof(warm::Sha) + sizeof(uint64_t);
-    constexpr size_t kDepthStart = kFixedStart + sizeof(D3D12_BLEND_DESC) + sizeof(UINT) +
-        sizeof(D3D12_RASTERIZER_DESC);
-    std::memcpy(legacy.data() + kFixedStart, &dirty.desc.BlendState, sizeof(dirty.desc.BlendState));
-    std::memcpy(legacy.data() + kDepthStart, &dirty.desc.DepthStencilState, sizeof(Depth));
-    std::memcpy(legacy.data() + legacy.size() - sizeof(uint32_t) - sizeof(Depth1),
-        &dirty.ds1, sizeof(Depth1));
-    warm::Record decoded;
-    if (legacy == expected || !warm::Decode(legacy, decoded) || key(decoded) != key(clean) ||
-        !warm::Encode(decoded, encoded) || encoded != expected) {
-        std::fprintf(stderr, "FAIL: legacy graphics warm record did not recover its canonical key\n");
+    if (key(clean, false) == cleanKey) {
+        std::fprintf(stderr, "FAIL: changing depth bounds preserved the PSO key\n");
         return false;
     }
-
-    dirty.desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
-    if (key(dirty) == key(clean) || !warm::Encode(dirty, encoded) || encoded == expected) {
+    dirty.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
+    if (key(dirty, true) == cleanKey) {
         std::fprintf(stderr, "FAIL: changing the render target write mask preserved the PSO key\n");
         return false;
     }
@@ -2304,60 +2244,459 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
     return true;
 }
 
-template<typename T>
-void WritePodAt(std::vector<uint8_t>& buf, size_t offset, T value)
+bool CheckCoalescedFollowerPromotesOwner()
 {
-    std::memcpy(buf.data() + offset, &value, sizeof(value));
-}
-
-bool WriteMinimalComputePack(const std::filesystem::path& path, const std::array<uint8_t, 32>& sha)
-{
-    constexpr size_t kHeader = 48u;
-    constexpr size_t kIndex = 68u;
-    constexpr size_t kPayload = kHeader + kIndex;
-    constexpr size_t kDxil = 68u;
-    constexpr size_t kRecord = 108u + 16u + kDxil;
-    std::vector<uint8_t> bytes(kPayload + kRecord, 0u);
-    std::memcpy(bytes.data(), "PCSHPK01", 8u);
-    WritePodAt<uint32_t>(bytes, 8u, 1u);
-    WritePodAt<uint32_t>(bytes, 12u, 1u);
-    WritePodAt<uint32_t>(bytes, 16u, 32u << 8u);
-    WritePodAt<uint32_t>(bytes, 20u, 999u);
-    WritePodAt<uint64_t>(bytes, 32u, static_cast<uint64_t>(kHeader));
-    WritePodAt<uint64_t>(bytes, 40u, static_cast<uint64_t>(kPayload));
-
-    std::memcpy(bytes.data() + kHeader, sha.data(), sha.size());
-    WritePodAt<uint32_t>(bytes, kHeader + 48u, 5u);
-    WritePodAt<uint64_t>(bytes, kHeader + 56u, static_cast<uint64_t>(kPayload));
-    WritePodAt<uint32_t>(bytes, kHeader + 64u, static_cast<uint32_t>(kRecord));
-
-    std::memcpy(bytes.data() + kPayload, "PCSH", 4u);
-    WritePodAt<uint32_t>(bytes, kPayload + 4u, 2u);
-    WritePodAt<uint32_t>(bytes, kPayload + 8u, 5u);
-    WritePodAt<uint32_t>(bytes, kPayload + 12u, 32u << 8u);
-    WritePodAt<uint32_t>(bytes, kPayload + 16u, 999u);
-    WritePodAt<uint32_t>(bytes, kPayload + 24u, 1u);
-    WritePodAt<uint32_t>(bytes, kPayload + 28u, 1u);
-    WritePodAt<uint32_t>(bytes, kPayload + 52u, static_cast<uint32_t>(kDxil));
-    std::memcpy(bytes.data() + kPayload + 56u, sha.data(), sha.size());
-
-    const size_t dxil = kPayload + 124u;
-    std::memcpy(bytes.data() + dxil, "DXBC", 4u);
-    WritePodAt<uint32_t>(bytes, dxil + 20u, 1u);
-    WritePodAt<uint32_t>(bytes, dxil + 24u, static_cast<uint32_t>(kDxil));
-    WritePodAt<uint32_t>(bytes, dxil + 28u, 1u);
-    WritePodAt<uint32_t>(bytes, dxil + 32u, 36u);
-    std::memcpy(bytes.data() + dxil + 36u, "DXIL", 4u);
-    WritePodAt<uint32_t>(bytes, dxil + 40u, 24u);
-    WritePodAt<uint32_t>(bytes, dxil + 44u, (5u << 16u) | 0x66u);
-    std::memcpy(bytes.data() + dxil + 52u, "DXIL", 4u);
-
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
+    using namespace pc_compat::translated_shader_cache;
+    using pc_compat::scarlett_pipeline::GraphicsPipelineRegistry;
+    using pc_compat::scarlett_pipeline::GraphicsPipelineView;
+    GraphicsPipelineRegistry registry;
+    ComPtr<ID3D12PipelineState> pending;
+    if (FAILED(GraphicsPipelineView::CreatePending(registry, nullptr, nullptr,
+            IID_PPV_ARGS(pending.GetAddressOf())))) {
         return false;
     }
-    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    return out.good();
+
+    std::mutex lock;
+    std::condition_variable changed;
+    std::array<bool, 2> entered{};
+    std::array<bool, 2> release{};
+    std::array<unsigned, 3> published{};
+    std::array<unsigned, 3> ran{};
+    std::array<unsigned, 2> order{};
+    unsigned orderSize = 0u;
+    bool markerPublished = false;
+    bool good = true;
+    AsyncPsoCompiler compiler(nullptr, 2u);
+    struct ReleaseGates {
+        std::mutex& lock;
+        std::condition_variable& changed;
+        std::array<bool, 2>& release;
+        ~ReleaseGates()
+        {
+            {
+                const std::lock_guard guard(lock);
+                release.fill(true);
+            }
+            changed.notify_all();
+        }
+    } releaseGates{lock, changed, release};
+
+    const auto miss = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) {
+        return S_FALSE;
+    };
+    PsoBuildExecutionOptions normal{};
+    for (size_t i = 0; i < entered.size(); ++i) {
+        PsoBuildPhaseCallbacks phase{};
+        phase.tryLoad = miss;
+        phase.compileAndStore = [&, i](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+            std::unique_lock guard(lock);
+            entered[i] = true;
+            changed.notify_all();
+            changed.wait(guard, [&] { return release[i]; });
+            out = pending;
+            return S_OK;
+        };
+        if (FAILED(compiler.SubmitPhased(L"test_cold_gate_" + std::to_wstring(i), std::move(phase), normal))) {
+            return false;
+        }
+    }
+
+    const auto wait = [&](const auto& predicate) {
+        std::unique_lock guard(lock);
+        return changed.wait_for(guard, std::chrono::seconds(5), predicate);
+    };
+    if (!wait([&] { return entered[0] && entered[1]; })) return false;
+
+    constexpr unsigned kEarlierNormal = 0u, kOwner = 1u, kFollower = 2u;
+    const std::wstring canon = L"C_test_canonical_after_coalescence";
+    const std::wstring follower = L"lazy_compute_job_test_after_coalescence";
+    const auto submit = [&](unsigned id, const std::wstring& key) {
+        PsoBuildPhaseCallbacks phase{};
+        phase.tryLoad = miss;
+        if (id == kFollower) phase.resolveColdKey = [canon] { return canon; };
+        phase.compileAndStore = [&, id](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+            const std::lock_guard guard(lock);
+            ++ran[id];
+            if (orderSize < order.size()) order[orderSize++] = id;
+            out = pending;
+            return S_OK;
+        };
+        phase.publish = [&, id](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+            {
+                const std::lock_guard guard(lock);
+                good = good && hr == S_OK && built.Get() == pending.Get();
+                ++published[id];
+            }
+            changed.notify_all();
+        };
+        return SUCCEEDED(compiler.SubmitPhased(key, std::move(phase), normal));
+    };
+    if (!submit(kEarlierNormal, L"C_test_earlier_normal") ||
+        !submit(kOwner, canon) || !submit(kFollower, follower)) {
+        return false;
+    }
+
+    // One FIFO cache worker, with both cold workers occupied, can reach this
+    // marker only after the owner's cold admission and the follower's rekey.
+    PsoBuildPhaseCallbacks marker{};
+    marker.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out, bool&) {
+        out = pending;
+        return S_OK;
+    };
+    marker.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+        {
+            const std::lock_guard guard(lock);
+            markerPublished = hr == S_OK && built.Get() == pending.Get();
+        }
+        changed.notify_all();
+    };
+    if (FAILED(compiler.SubmitPhased(L"C_test_after_follower_rekey", std::move(marker), normal)) ||
+        !wait([&] { return markerPublished; }) ||
+        !compiler.PriorityPromoteAtLeast(follower, PsoCompilePriority::High)) {
+        return false;
+    }
+
+    // Release only one cold worker so recorded start order is unambiguous.
+    {
+        const std::lock_guard guard(lock);
+        release[0] = true;
+    }
+    changed.notify_all();
+    if (!wait([&] { return published[0] && published[1] && published[2]; })) return false;
+    {
+        const std::lock_guard guard(lock);
+        release[1] = true;
+    }
+    changed.notify_all();
+    if (compiler.PriorityPromoteAtLeast(follower, PsoCompilePriority::High) ||
+        FAILED(compiler.Shutdown())) {
+        return false;
+    }
+    return good && orderSize == 2u && order[0] == kOwner && order[1] == kEarlierNormal &&
+        ran == std::array<unsigned, 3>{1u, 1u, 0u} &&
+        published == std::array<unsigned, 3>{1u, 1u, 1u};
+}
+
+bool CheckCoalescedPublishWaitsForPriorCallback()
+{
+    pc_compat::scarlett_pipeline::GraphicsPipelineRegistry registry;
+    ComPtr<ID3D12PipelineState> pending;
+    if (FAILED(pc_compat::scarlett_pipeline::GraphicsPipelineView::CreatePending(
+            registry, nullptr, nullptr, IID_PPV_ARGS(pending.GetAddressOf())))) {
+        return false;
+    }
+
+    enum Stage : size_t { Cold, FirstPublish };
+    std::mutex lock;
+    std::condition_variable changed;
+    std::array<unsigned, 2> entered{};
+    std::array<bool, 2> released{};
+    std::array<unsigned, 2> delivered{};
+    unsigned duplicatePrepares = 0u;
+    bool exact = true;
+    const auto gate = [&](Stage stage) {
+        std::unique_lock guard(lock);
+        ++entered[stage];
+        changed.notify_all();
+        changed.wait(guard, [&] { return released[stage]; });
+    };
+    const auto release = [&](Stage stage) {
+        const std::lock_guard guard(lock);
+        released[stage] = true;
+        changed.notify_all();
+    };
+    const auto wait = [&](const auto& predicate) {
+        std::unique_lock guard(lock);
+        return changed.wait_for(guard, std::chrono::seconds(5), predicate);
+    };
+    const auto deliver = [&](unsigned caller, HRESULT hr, ID3D12PipelineState* built, bool fromCache, bool fromDedup) {
+        const std::lock_guard guard(lock);
+        exact = exact && hr == S_OK && built == pending.Get() && !fromCache && !fromDedup;
+        exact = exact && (caller == 0u || delivered[0] == 1u);
+        ++delivered[caller];
+        changed.notify_all();
+    };
+
+    AsyncPsoCompiler compiler(nullptr, 1u);
+    struct ReleaseGates {
+        std::mutex& lock;
+        std::condition_variable& changed;
+        std::array<bool, 2>& released;
+        ~ReleaseGates()
+        {
+            const std::lock_guard guard(lock);
+            released.fill(true);
+            changed.notify_all();
+        }
+    } cleanup{lock, changed, released};
+
+    const std::wstring key = L"C_test_coalesced_publish_gate";
+    PsoBuildExecutionOptions options{};
+    // An ordinary queued background job can be cancelled on teardown if the
+    // machine never has room to start cold work.
+    options.priority = PsoCompilePriority::BackgroundPrewarm;
+    PsoBuildPhaseCallbacks owner{};
+    owner.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) { return S_FALSE; };
+    owner.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+        gate(Cold);
+        out = pending;
+        return S_OK;
+    };
+    owner.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool fromCache, bool fromDedup) {
+        gate(FirstPublish);
+        deliver(0u, hr, built.Get(), fromCache, fromDedup);
+    };
+    if (compiler.SubmitPhased(key, std::move(owner), options) != S_FALSE ||
+        !wait([&] { return entered[Cold] != 0u; })) {
+        return false;
+    }
+
+    PsoBuildPhaseCallbacks follower{};
+    follower.prepare = [&](TranslatedPipelineLibrary*) {
+        const std::lock_guard guard(lock);
+        ++duplicatePrepares;
+        return S_OK;
+    };
+    follower.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out, bool&) {
+        out = pending;
+        return S_OK;
+    };
+    follower.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool fromCache, bool fromDedup) {
+        deliver(1u, hr, built.Get(), fromCache, fromDedup);
+    };
+    if (compiler.SubmitPhased(key, std::move(follower), options) != S_FALSE) return false;
+    {
+        const std::lock_guard guard(lock);
+        if (entered[Cold] != 1u || entered[FirstPublish] || delivered[0] || delivered[1]) return false;
+    }
+    release(Cold);
+
+    // Reaching the first publish callback proves compileAndStore has returned.
+    if (!wait([&] { return entered[FirstPublish] != 0u; })) return false;
+    {
+        const std::lock_guard guard(lock);
+        if (entered[FirstPublish] != 1u || delivered[0] || delivered[1] || duplicatePrepares) return false;
+    }
+    release(FirstPublish);
+    if (!wait([&] { return delivered[0] && delivered[1]; }) || FAILED(compiler.Shutdown())) return false;
+    return exact && !duplicatePrepares && entered[Cold] == 1u && entered[FirstPublish] == 1u &&
+        delivered == std::array<unsigned, 2>{1u, 1u};
+}
+
+enum class ShutdownForegroundOutcome { Miss, Hit, Coalesced };
+
+pc_compat::test_runner::CaseResult CheckShutdownDrainsPendingForegroundPhase1(
+    ShutdownForegroundOutcome outcome = ShutdownForegroundOutcome::Miss)
+{
+    using pc_compat::test_runner::CaseResult;
+    const bool cacheHit = outcome == ShutdownForegroundOutcome::Hit;
+    const bool coalesced = outcome == ShutdownForegroundOutcome::Coalesced;
+    pc_compat::scarlett_pipeline::GraphicsPipelineRegistry registry;
+    ComPtr<ID3D12PipelineState> pending;
+    if (FAILED(pc_compat::scarlett_pipeline::GraphicsPipelineView::CreatePending(
+            registry, nullptr, nullptr, IID_PPV_ARGS(pending.GetAddressOf())))) {
+        return CaseResult::Fail("could not create the CPU pipeline fixture");
+    }
+
+    struct ThreadHandle {
+        HANDLE value = nullptr;
+        ~ThreadHandle() { if (value) CloseHandle(value); }
+    } coldThread, prepareThread;
+    std::mutex lock;
+    std::condition_variable changed;
+    enum Caller : size_t { Seed, Foreground, Background };
+    struct Reply {
+        unsigned calls = 0u;
+        HRESULT hr = E_UNEXPECTED;
+        ID3D12PipelineState* pipeline = nullptr;
+    };
+    std::array<Reply, 3> replies{};
+    DWORD coldTid = 0u;
+    DWORD prepareTid = 0u;
+    bool prepareReleased = false;
+    bool prepareExpired = false;
+    bool ownerReleased = false;
+    unsigned ownerCompiles = 0u;
+    unsigned foregroundLoads = 0u;
+    unsigned foregroundResolves = 0u;
+    unsigned foregroundCompiles = 0u;
+    unsigned backgroundLoads = 0u;
+    HRESULT shutdownHr = E_UNEXPECTED;
+    const auto await = [&](const auto& predicate) {
+        std::unique_lock guard(lock);
+        return changed.wait_for(guard, std::chrono::seconds(4), predicate);
+    };
+    const auto releasePrepare = [&](bool releaseOwner = false) {
+        const std::lock_guard guard(lock);
+        prepareReleased = true;
+        if (releaseOwner) ownerReleased = true;
+        changed.notify_all();
+    };
+    const auto publish = [&](Caller caller) {
+        return [&, caller](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+            const std::lock_guard guard(lock);
+            auto& reply = replies[caller];
+            ++reply.calls;
+            reply.hr = hr;
+            reply.pipeline = built.Get();
+            changed.notify_all();
+        };
+    };
+
+    // Two regular cold slots, one cache worker. The only seed creates just
+    // one cold worker; the foreground Prepare gate occupies the cache worker.
+    AsyncPsoCompiler compiler(nullptr, 2u);
+    std::jthread shutdown;
+    struct ReleaseGate {
+        decltype(releasePrepare)& release;
+        ~ReleaseGate() { release(true); }
+    } cleanup{releasePrepare};
+
+    constexpr auto ownerKey = L"C_test_shutdown_seed";
+    PsoBuildPhaseCallbacks seed{};
+    seed.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+        std::unique_lock guard(lock);
+        ++ownerCompiles;
+        coldTid = GetCurrentThreadId();
+        if (!coldThread.value) coldThread.value = OpenThread(SYNCHRONIZE, FALSE, coldTid);
+        if (coalesced) {
+            changed.notify_all();
+            changed.wait(guard, [&] { return ownerReleased; });
+        }
+        out = pending;
+        return S_OK;
+    };
+    seed.publish = publish(Seed);
+    PsoBuildExecutionOptions backgroundOptions{};
+    backgroundOptions.priority = PsoCompilePriority::BackgroundPrewarm;
+    if (compiler.SubmitPhased(ownerKey, std::move(seed),
+            coalesced ? PsoBuildExecutionOptions{} : backgroundOptions) != S_FALSE ||
+        !await([&] { return coalesced ? coldTid != 0u : replies[Seed].calls != 0u; })) {
+        return CaseResult::Blocked("cold worker did not reach the selected observation point");
+    }
+    {
+        const std::lock_guard guard(lock);
+        if (!coldThread.value) return CaseResult::Blocked("could not observe the owned cold worker");
+        if (!coalesced &&
+            (replies[Seed].calls != 1u || replies[Seed].hr != S_OK || replies[Seed].pipeline != pending.Get())) {
+            return CaseResult::Fail("cold seed did not publish the expected pipeline");
+        }
+    }
+
+    PsoBuildPhaseCallbacks foreground{};
+    foreground.prepare = [&](TranslatedPipelineLibrary*) {
+        std::unique_lock guard(lock);
+        prepareTid = GetCurrentThreadId();
+        if (coalesced && !prepareThread.value) prepareThread.value = OpenThread(SYNCHRONIZE, FALSE, prepareTid);
+        changed.notify_all();
+        prepareExpired = !changed.wait_for(guard, std::chrono::seconds(12), [&] { return prepareReleased; });
+        return S_OK;
+    };
+    foreground.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out, bool&) {
+        const std::lock_guard guard(lock);
+        ++foregroundLoads;
+        if (!cacheHit) return S_FALSE;
+        out = pending;
+        return S_OK;
+    };
+    foreground.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+        const std::lock_guard guard(lock);
+        ++foregroundCompiles;
+        out = pending;
+        return S_OK;
+    };
+    foreground.publish = publish(Foreground);
+    if (coalesced) {
+        foreground.resolveColdKey = [&, ownerKey] {
+            const std::lock_guard guard(lock);
+            ++foregroundResolves;
+            return std::wstring(ownerKey);
+        };
+    }
+    if (compiler.SubmitPhased(L"C_test_shutdown_foreground", std::move(foreground)) != S_FALSE ||
+        !await([&] { return prepareTid != 0u; })) {
+        return CaseResult::Blocked("foreground Prepare did not enter its gate");
+    }
+    if (prepareTid == coldTid) return CaseResult::Fail("foreground did not run on a separate cache worker");
+
+    PsoBuildPhaseCallbacks background{};
+    background.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out, bool&) {
+        const std::lock_guard guard(lock);
+        ++backgroundLoads;
+        out = pending;
+        return S_OK;
+    };
+    background.publish = publish(Background);
+    if (compiler.SubmitPhased(L"C_test_shutdown_background", std::move(background), backgroundOptions) != S_FALSE) {
+        return CaseResult::Fail("background cancellation marker was not queued");
+    }
+    shutdown = std::jthread([&] { shutdownHr = compiler.Shutdown(); });
+    if (!await([&] { return replies[Background].calls != 0u; })) {
+        return CaseResult::Blocked("did not observe shutdown cancelling queued background work");
+    }
+    {
+        const std::lock_guard guard(lock);
+        if (replies[Background].hr != HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS) ||
+            backgroundLoads || foregroundLoads || prepareExpired) {
+            return CaseResult::Fail("background cancellation did not precede the held foreground cache work");
+        }
+    }
+    DWORD coldState = WAIT_TIMEOUT;
+    if (coalesced) {
+        // Observe the foreground cache worker leaving after the handoff,
+        // while the canonical cold compile still cannot publish.
+        releasePrepare();
+        if (!prepareThread.value || WaitForSingleObject(prepareThread.value, 4000u) != WAIT_OBJECT_0) {
+            return CaseResult::Blocked("could not observe the cache worker finish its shutdown handoff");
+        }
+        const auto handoffPool = compiler.WorkerPoolTelemetry();
+        const std::lock_guard guard(lock);
+        if (prepareExpired) return CaseResult::Blocked("foreground Prepare gate expired");
+        if (foregroundLoads != 1u || foregroundResolves != 1u || foregroundCompiles ||
+            replies[Seed].calls || replies[Foreground].calls || handoffPool.coldQueueDepth) {
+            return CaseResult::Fail("foreground alias did not join the held canonical compile");
+        }
+        ownerReleased = true;
+        changed.notify_all();
+    } else {
+        coldState = WaitForSingleObject(coldThread.value, 1500u);
+        releasePrepare();
+    }
+    shutdown.join();
+    const auto pool = compiler.WorkerPoolTelemetry();
+
+    if (prepareExpired || (coldState != WAIT_OBJECT_0 && coldState != WAIT_TIMEOUT)) {
+        return CaseResult::Blocked("could not observe the handoff while the Prepare gate was held");
+    }
+    if (FAILED(shutdownHr) || replies[Background].calls != 1u || replies[Background].pipeline || backgroundLoads) {
+        return CaseResult::Fail("shutdown did not preserve the background cancellation contract");
+    }
+    if (coalesced) {
+        if (ownerCompiles != 1u || foregroundLoads != 1u || foregroundResolves != 1u || foregroundCompiles ||
+            replies[Seed].calls != 1u || replies[Seed].hr != S_OK || replies[Seed].pipeline != pending.Get() ||
+            replies[Foreground].calls != 1u || replies[Foreground].hr != S_OK ||
+            replies[Foreground].pipeline != pending.Get() || pool.cacheQueueDepth || pool.coldQueueDepth) {
+            return CaseResult::Fail("coalesced foreground subscribers did not complete exactly once at shutdown");
+        }
+        return CaseResult::Pass("two accepted foreground keys shared one compile during shutdown");
+    }
+    if (cacheHit && coldState == WAIT_OBJECT_0) {
+        return CaseResult::Fail("cold worker exited before the held foreground cache outcome");
+    }
+    if (!cacheHit && coldState == WAIT_OBJECT_0 && foregroundLoads == 1u && !foregroundCompiles &&
+        !replies[Foreground].calls && pool.coldQueueDepth == 1u) {
+        return CaseResult::Fail("cold worker exited while foreground Prepare was held; its cache miss remained queued");
+    }
+    if (!cacheHit && coldState == WAIT_TIMEOUT && !replies[Foreground].calls && !foregroundCompiles) {
+        return CaseResult::Blocked("foreground was not delivered, but early cold-worker exit was not observed");
+    }
+    if (foregroundLoads != (cacheHit ? 1u : 2u) || foregroundCompiles != (cacheHit ? 0u : 1u) ||
+        replies[Foreground].calls != 1u || replies[Foreground].hr != S_OK ||
+        replies[Foreground].pipeline != pending.Get() || pool.coldQueueDepth) {
+        return CaseResult::Fail("accepted foreground PSO did not complete exactly once at shutdown");
+    }
+    return CaseResult::Pass(cacheHit ? "foreground cache hit released shutdown waiters" :
+                                     "accepted foreground cache miss completed during shutdown");
 }
 
 bool CheckCoalescedFollowerPromotesOwner()
@@ -3004,195 +3343,7 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
         }
     }
 
-    // 4. Verify historical warm_compute_psos.txt does not flood ScreenCritical queue
-    //    and LazyComputePsoHandle::Resolve(syncOnMiss=true) retries after a retryable cancel.
-    {
-        TempDirGuard tempDir;
-        std::array<uint8_t, 32> sha{};
-        sha[0] = 0x5Au;
-        sha[31] = 0xA5u;
-        const std::filesystem::path packPath = tempDir.path / L"minimal_compute.pcshp";
-        if (!WriteMinimalComputePack(packPath, sha)) {
-            std::fprintf(stderr, "FAIL: could not write minimal compute pack fixture\n");
-            return false;
-        }
-        {
-            std::ofstream warmOut(tempDir.path / L"warm_compute_psos.txt", std::ios::binary | std::ios::trunc);
-            warmOut << pc_compat::translated_gfx::warm::Hex(sha) << '\n';
-            if (!warmOut.good()) {
-                std::fprintf(stderr, "FAIL: could not write warm_compute_psos.txt fixture\n");
-                return false;
-            }
-        }
-        PackCache pack;
-        if (!pack.Open(packPath.c_str())) {
-            std::fprintf(stderr, "FAIL: could not open minimal compute pack fixture\n");
-            return false;
-        }
-        const PackIndexEntry* entry = pack.FindIndexEntry(Stage::Compute, sha);
-        if (!entry) {
-            std::fprintf(stderr, "FAIL: minimal compute entry lookup failed\n");
-            return false;
-        }
-        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
-        if (FAILED(lib->Status()) || !lib->IsWarmCompute(sha)) {
-            std::fprintf(stderr, "FAIL: warm_compute_psos.txt not loaded by TranslatedPipelineLibrary\n");
-            return false;
-        }
-
-        // 4a. RegisterLazy on a warm compute entry must enqueue at Normal (screenQueueDepth == 0).
-        {
-            auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 1u);
-            std::mutex gm;
-            std::condition_variable gcv;
-            bool gateStarted = false;
-            bool releaseGate = false;
-            PsoBuildPhaseCallbacks gatePh{};
-            gatePh.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
-                {
-                    const std::lock_guard lock(gm);
-                    gateStarted = true;
-                }
-                gcv.notify_all();
-                std::unique_lock lock(gm);
-                gcv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseGate; });
-                return S_OK;
-            };
-            gatePh.tryLoad = [realPso](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso,
-                                       bool&) -> HRESULT {
-                outPso = realPso;
-                return S_OK;
-            };
-            if (FAILED(compiler->SubmitPhased(L"C_warm_reg_gate", std::move(gatePh)))) {
-                std::fprintf(stderr, "FAIL: warm register gate submit failed\n");
-                (void)compiler->Shutdown();
-                return false;
-            }
-            {
-                std::unique_lock lock(gm);
-                if (!gcv.wait_for(lock, std::chrono::seconds(5), [&] { return gateStarted; })) {
-                    lock.unlock();
-                    std::fprintf(stderr, "FAIL: warm register gate did not start\n");
-                    (void)compiler->Shutdown();
-                    return false;
-                }
-            }
-
-            LazyComputePsoRegistry registry;
-            int dummyTitlePso = 0;
-            LazyComputeDescriptor desc{};
-            desc.entry = entry;
-            desc.device = device;
-            desc.pack = &pack;
-            desc.library = lib;
-            desc.compiler = compiler;
-            const bool regOk = registry.RegisterLazy(&dummyTitlePso, desc);
-            const PsoWorkerPoolTelemetry poolTel = compiler->WorkerPoolTelemetry();
-            {
-                const std::lock_guard lock(gm);
-                releaseGate = true;
-            }
-            gcv.notify_all();
-            registry.ClearForDevice(device);
-            (void)compiler->Shutdown();
-            if (!regOk || poolTel.screenQueueDepth != 0u || poolTel.cacheQueueDepth == 0u) {
-                std::fprintf(stderr,
-                    "FAIL: historical warm compute polluted ScreenCritical queue (reg=%u screen=%u cache=%u)\n",
-                    regOk ? 1u : 0u, poolTel.screenQueueDepth, poolTel.cacheQueueDepth);
-                return false;
-            }
-        }
-
-        // 4b. Retryable E_OUTOFMEMORY cancel during Resolve(syncOnMiss=true) must retry instead of returning S_FALSE.
-        {
-            auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
-            std::mutex gm;
-            std::condition_variable gcv;
-            bool oomJobStarted = false;
-            bool releaseOomJob = false;
-
-            // Next LazyComputePsoHandle gets jobId == 2 (jobId == 1 was allocated in 4a above).
-            const std::wstring expectedLazyKey = std::wstring(kLazyComputeJobKeyPrefix) + L"2";
-            PsoBuildPhaseCallbacks oomPh{};
-            oomPh.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
-                {
-                    const std::lock_guard lock(gm);
-                    oomJobStarted = true;
-                }
-                gcv.notify_all();
-                std::unique_lock lock(gm);
-                gcv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseOomJob; });
-                return E_OUTOFMEMORY;
-            };
-            oomPh.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
-                return S_FALSE;
-            };
-            oomPh.compileAndStore = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&) -> HRESULT {
-                return E_OUTOFMEMORY;
-            };
-            PsoBuildExecutionOptions oomOpt{};
-            oomOpt.priority = PsoCompilePriority::BackgroundPrewarm;
-            if (FAILED(compiler->SubmitPhased(expectedLazyKey, std::move(oomPh), oomOpt))) {
-                std::fprintf(stderr, "FAIL: retryable cancel placeholder submit failed\n");
-                (void)compiler->Shutdown();
-                return false;
-            }
-            {
-                std::unique_lock lock(gm);
-                if (!gcv.wait_for(lock, std::chrono::seconds(5), [&] { return oomJobStarted; })) {
-                    lock.unlock();
-                    std::fprintf(stderr, "FAIL: retryable cancel placeholder did not start\n");
-                    (void)compiler->Shutdown();
-                    return false;
-                }
-            }
-
-            LazyComputeDescriptor desc{};
-            desc.entry = entry;
-            desc.device = device;
-            desc.pack = &pack;
-            desc.library = lib;
-            desc.compiler = compiler;
-            auto handle = std::make_shared<LazyComputePsoHandle>(desc);
-
-            const uint64_t coalBefore = lib->Telemetry().inFlightCoalescedCount;
-            const ComputePrewarmProgress progBefore = SnapshotComputePrewarmProgress();
-            HRESULT resolveHr = S_OK;
-            std::thread resolver([&] {
-                (void)handle->Resolve(/*syncOnMiss=*/true, nullptr, &resolveHr);
-            });
-
-            // Wait until handle->Resolve coalesces onto expectedLazyKey, then trigger E_OUTOFMEMORY cancel.
-            const auto coalWaitBegin = std::chrono::steady_clock::now();
-            while (lib->Telemetry().inFlightCoalescedCount == coalBefore) {
-                if (std::chrono::steady_clock::now() - coalWaitBegin > std::chrono::seconds(5)) {
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            {
-                const std::lock_guard lock(gm);
-                releaseOomJob = true;
-            }
-            gcv.notify_all();
-            resolver.join();
-            const ComputePrewarmProgress progAfter = SnapshotComputePrewarmProgress();
-            (void)compiler->Shutdown();
-            const uint64_t queuedDelta = progAfter.queued - progBefore.queued;
-            const uint64_t cancelledDelta = progAfter.cancelled - progBefore.cancelled;
-            if (resolveHr == S_FALSE || !FAILED(resolveHr) ||
-                cancelledDelta < 1ull || queuedDelta < 2ull) {
-                std::fprintf(stderr,
-                    "FAIL: Resolve(syncOnMiss=true) did not retry after retryable cancel (hr=0x%08lX queued+%llu cancel+%llu)\n",
-                    static_cast<unsigned long>(resolveHr),
-                    static_cast<unsigned long long>(queuedDelta),
-                    static_cast<unsigned long long>(cancelledDelta));
-                return false;
-            }
-        }
-    }
-
-    // 5. Cold-pop shader deferral (NEW-LARP2-04): while a Normal cold job sharing a
+    // 4. Cold-pop shader deferral: while a Normal cold job sharing a
     //    shader digest is executing, another Normal job with the same digest is
     //    passed over in favor of a disjoint job; it runs after the first finishes.
     {
@@ -3328,240 +3479,6 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
         (void)compiler->Shutdown();
         if (!ok) {
             std::fprintf(stderr, "FAIL: cold-pop shader deferral violated\n");
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool CheckComputeUrgentDemand(
-    ID3D12Device* device,
-    const std::vector<uint8_t>& csBytecode,
-    bool checkTimeoutRecovery)
-{
-    D3D12_VERSIONED_ROOT_SIGNATURE_DESC emptyDesc{};
-    emptyDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    ComPtr<ID3D12RootSignature> root;
-    std::shared_ptr<const std::vector<uint8_t>> blob;
-    if (FAILED(InternTranslatedRootSignature(device, emptyDesc, root, blob)) || !root) {
-        std::fprintf(stderr, "FAIL: compute urgent demand test root signature creation failed\n");
-        return false;
-    }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
-    csDesc.pRootSignature = root.Get();
-    csDesc.CS = {csBytecode.data(), csBytecode.size()};
-    ComPtr<ID3D12PipelineState> realPso;
-    if (FAILED(device->CreateComputePipelineState(&csDesc, IID_PPV_ARGS(realPso.GetAddressOf()))) ||
-        !realPso) {
-        std::fprintf(stderr, "FAIL: compute urgent demand test PSO creation failed\n");
-        return false;
-    }
-
-    TempDirGuard tempDir;
-    std::array<uint8_t, 32> sha{};
-    sha[0] = 0x73u;
-    sha[1] = 0x91u;
-    sha[31] = 0xE2u;
-    const std::filesystem::path packPath = tempDir.path / L"urgent_compute_demand.pcshp";
-    if (!WriteMinimalComputePack(packPath, sha)) {
-        std::fprintf(stderr, "FAIL: could not write urgent compute demand pack fixture\n");
-        return false;
-    }
-    PackCache pack;
-    if (!pack.Open(packPath.c_str())) {
-        std::fprintf(stderr, "FAIL: could not open urgent compute demand pack fixture\n");
-        return false;
-    }
-    const PackIndexEntry* entry = pack.FindIndexEntry(Stage::Compute, sha);
-    if (!entry) {
-        std::fprintf(stderr, "FAIL: urgent compute demand entry lookup failed\n");
-        return false;
-    }
-
-    auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
-    if (FAILED(lib->Status()) || lib->IsWarmCacheServing()) {
-        std::fprintf(stderr, "FAIL: urgent compute demand cold library init invalid\n");
-        return false;
-    }
-    PreparedComputePso prepared{};
-    if (FAILED(PrepareComputePso(device, pack, *entry, lib.get(), true, prepared)) ||
-        prepared.cacheKey.empty()) {
-        std::fprintf(stderr, "FAIL: PrepareComputePso failed for urgent compute demand fixture\n");
-        return false;
-    }
-    if (FAILED(lib->StorePipelineWithFingerprint(
-            prepared.cacheKey.c_str(), realPso.Get(), prepared.descFingerprint))) {
-        std::fprintf(stderr, "FAIL: StorePipelineWithFingerprint failed for urgent compute demand fixture\n");
-        return false;
-    }
-
-    // 1. Exhausted/zero per-frame compute PSO budget must NOT starve urgent demand
-    //    (syncOnMiss=true waits directly on readyCv up to the wall-clock deadline).
-    if (!checkTimeoutRecovery) {
-        pc_compat::test_fixtures::ScopedEnvVar zeroComputeBudget(L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", L"0");
-        NotifyPresentFrameEnd();
-
-        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 1u);
-        std::mutex gm;
-        std::condition_variable gcv;
-        bool gateStarted = false;
-        bool releaseGate = false;
-        PsoBuildPhaseCallbacks gatePh{};
-        gatePh.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
-            {
-                const std::lock_guard lock(gm);
-                gateStarted = true;
-            }
-            gcv.notify_all();
-            std::unique_lock lock(gm);
-            gcv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseGate; });
-            return S_OK;
-        };
-        gatePh.tryLoad = [realPso](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso,
-                                   bool&) -> HRESULT {
-            outPso = realPso;
-            return S_OK;
-        };
-        if (FAILED(compiler->SubmitPhased(L"C_urgent_budget_bypass_gate", std::move(gatePh)))) {
-            std::fprintf(stderr, "FAIL: urgent budget bypass gate submit failed\n");
-            (void)compiler->Shutdown();
-            return false;
-        }
-        {
-            std::unique_lock lock(gm);
-            if (!gcv.wait_for(lock, std::chrono::seconds(5), [&] { return gateStarted; })) {
-                lock.unlock();
-                std::fprintf(stderr, "FAIL: urgent budget bypass gate did not start\n");
-                (void)compiler->Shutdown();
-                return false;
-            }
-        }
-
-        LazyComputeDescriptor desc{};
-        desc.entry = entry;
-        desc.device = device;
-        desc.pack = &pack;
-        desc.library = lib;
-        desc.compiler = compiler;
-        auto handle = std::make_shared<LazyComputePsoHandle>(desc);
-
-        std::thread releaser([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(120));
-            {
-                const std::lock_guard lock(gm);
-                releaseGate = true;
-            }
-            gcv.notify_all();
-        });
-
-        const auto t0 = std::chrono::steady_clock::now();
-        HRESULT resolveHr = E_FAIL;
-        auto mat = handle->Resolve(/*syncOnMiss=*/true, nullptr, &resolveHr);
-        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        releaser.join();
-        (void)compiler->Shutdown();
-
-        if (!mat || mat->pipeline.Get() != realPso.Get() || resolveHr != S_OK || elapsedMs < 80) {
-            std::fprintf(stderr,
-                "FAIL: urgent compute Resolve(syncOnMiss=true) did not bypass zero frame budget "
-                "(mat=%u hr=0x%08lX elapsedMs=%lld)\n",
-                mat ? 1u : 0u, static_cast<unsigned long>(resolveHr),
-                static_cast<long long>(elapsedMs));
-            return false;
-        }
-    } else {
-        // Non-blocking Resolve(syncOnMiss=false) returns E_PENDING immediately, whereas
-        // urgent Resolve(syncOnMiss=true) waits for the 5000ms wall-clock deadline and
-        // returns ERROR_TIMEOUT without permanently poisoning the handle.
-        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 1u);
-        std::mutex gm;
-        std::condition_variable gcv;
-        bool gateStarted = false;
-        bool releaseGate = false;
-        PsoBuildPhaseCallbacks gatePh{};
-        gatePh.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
-            {
-                const std::lock_guard lock(gm);
-                gateStarted = true;
-            }
-            gcv.notify_all();
-            std::unique_lock lock(gm);
-            gcv.wait_for(lock, std::chrono::seconds(15), [&] { return releaseGate; });
-            return S_OK;
-        };
-        gatePh.tryLoad = [realPso](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso,
-                                   bool&) -> HRESULT {
-            outPso = realPso;
-            return S_OK;
-        };
-        if (FAILED(compiler->SubmitPhased(L"C_urgent_timeout_gate", std::move(gatePh)))) {
-            std::fprintf(stderr, "FAIL: urgent timeout gate submit failed\n");
-            (void)compiler->Shutdown();
-            return false;
-        }
-        {
-            std::unique_lock lock(gm);
-            if (!gcv.wait_for(lock, std::chrono::seconds(5), [&] { return gateStarted; })) {
-                lock.unlock();
-                std::fprintf(stderr, "FAIL: urgent timeout gate did not start\n");
-                (void)compiler->Shutdown();
-                return false;
-            }
-        }
-
-        LazyComputeDescriptor desc{};
-        desc.entry = entry;
-        desc.device = device;
-        desc.pack = &pack;
-        desc.library = lib;
-        desc.compiler = compiler;
-        auto handle = std::make_shared<LazyComputePsoHandle>(desc);
-
-        HRESULT nonBlockHr = S_OK;
-        auto nonBlockMat = handle->Resolve(/*syncOnMiss=*/false, nullptr, &nonBlockHr);
-        if (nonBlockMat != nullptr || nonBlockHr != E_PENDING) {
-            {
-                const std::lock_guard lock(gm);
-                releaseGate = true;
-            }
-            gcv.notify_all();
-            (void)compiler->Shutdown();
-            std::fprintf(stderr,
-                "FAIL: non-blocking Resolve(syncOnMiss=false) expected E_PENDING (mat=%u hr=0x%08lX)\n",
-                nonBlockMat ? 1u : 0u, static_cast<unsigned long>(nonBlockHr));
-            return false;
-        }
-
-        const auto t0 = std::chrono::steady_clock::now();
-        HRESULT demandHr = S_OK;
-        auto demandMat = handle->Resolve(/*syncOnMiss=*/true, nullptr, &demandHr);
-        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-
-        {
-            const std::lock_guard lock(gm);
-            releaseGate = true;
-        }
-        gcv.notify_all();
-
-        HRESULT recoveryHr = E_FAIL;
-        auto recoveredMat = handle->Resolve(/*syncOnMiss=*/true, nullptr, &recoveryHr);
-        (void)compiler->Shutdown();
-
-        if (demandMat != nullptr || demandHr != HRESULT_FROM_WIN32(ERROR_TIMEOUT) || elapsedMs < 4500) {
-            std::fprintf(stderr,
-                "FAIL: stalled urgent compute Resolve(syncOnMiss=true) did not return ERROR_TIMEOUT "
-                "(mat=%u hr=0x%08lX elapsedMs=%lld)\n",
-                demandMat ? 1u : 0u, static_cast<unsigned long>(demandHr),
-                static_cast<long long>(elapsedMs));
-            return false;
-        }
-        if (!recoveredMat || recoveredMat->pipeline.Get() != realPso.Get() || recoveryHr != S_OK) {
-            std::fprintf(stderr,
-                "FAIL: compute handle did not recover after demand timeout (mat=%u hr=0x%08lX)\n",
-                recoveredMat ? 1u : 0u, static_cast<unsigned long>(recoveryHr));
             return false;
         }
     }
@@ -3977,7 +3894,6 @@ bool CheckDormantReopenFailureInjectionAndFallback(
         }
         TranslatedPipelineLibrary lib(unknownDevice.Get(), tempDir.path);
         ComPtr<ID3D12PipelineState> loaded;
-        lib.NoteWarmCompute({}, /*persistNow=*/true);
         if (FAILED(lib.Status()) || !lib.Path().empty() || lib.IsWarmLibrary() ||
             lib.StorePipeline(kKeyA, realPso.Get()) != S_OK ||
             lib.TryLoadCompute(kKeyA, csDesc, IID_PPV_ARGS(loaded.GetAddressOf())) != S_OK ||
@@ -4477,7 +4393,7 @@ bool CheckColdGraphicsPsoLruEvictionAndReload(ID3D12Device* device)
         s.desc = MakeMinimalGraphicsDesc(root.Get(), vsBytecode, psBytecode, kFormats[i]);
         s.fp = TranslatedPipelineLibrary::FingerprintGraphicsDesc(s.desc);
         s.key = L"G_cold_lru_test_" + std::to_wstring(i);
-        s.plan = PackCache::CloneGraphicsPlanWithFixedState({}, s.desc, false);
+        s.plan = CloneGraphicsPlanWithFixedState({}, s.desc, false);
         const void* titleKey = &s.reg;
         if (!s.plan ||
             FAILED(registry->RegisterCreatedPipeline(titleKey, nullptr, root.Get(), root.Get(), s.reg))) {
@@ -4792,7 +4708,6 @@ bool RunTranslatedConfigTestChild(std::string_view mode)
     std::vector<uint8_t> csBytecode;
     if (!CompileMinimalCs50(csBytecode)) return false;
     if (mode == "warm-library") return CheckDecoupledSchedulerAndWarmLibrary(device.Get(), csBytecode);
-    if (mode == "urgent-compute") return CheckComputeUrgentDemand(device.Get(), csBytecode, false);
     return false;
 }
 
@@ -4909,536 +4824,6 @@ bool CheckPsoLruProviderLifetimeAndDynamicConfig()
 
 } // namespace
 
-bool CheckMenuPsoPrewarmFeederSnapshot()
-{
-    const auto waitUntil = [](auto&& pred) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (!pred()) {
-            if (std::chrono::steady_clock::now() >= deadline) return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        return true;
-    };
-
-    for (const bool warm : {false, true}) {
-        const int owner = 0;
-        unsigned reads = 0u;
-        MenuPrewarmRawProgress progress{};
-        std::atomic<bool> ready{false};
-        std::atomic<unsigned> releases{0u};
-        MenuPrewarmCoordinator coord;
-        MenuPrewarmOptions opts{};
-        opts.mode = pc_compat::MenuPrewarmMode::On;
-        opts.warmLibrary = warm;
-        opts.settleMs = 0ull;
-        opts.pollIntervalMs = 5ull;
-        if (!coord.Arm(&owner, opts, {}, [&]() {
-                auto sample = progress;
-                if (++reads == 2u) { // First monitor read, after Arm's baseline read.
-                    // The monitor captured zero just before the feeders queued
-                    // their final work and published completion.
-                    progress.computeQueued = 1ull;
-                    progress.computeOutstanding = 1ull;
-                    coord.NotifyFeederFinished(&owner, false);
-                    coord.NotifyFeederFinished(&owner, true);
-                }
-                if (ready.load(std::memory_order_acquire)) {
-                    sample.computeOutstanding = 0ull;
-                    sample.computeReady = 1ull;
-                }
-                return sample;
-            }, [&](MenuPrewarmReleaseReason, uint64_t) {
-                releases.fetch_add(1u, std::memory_order_release);
-            })) {
-            return false;
-        }
-        if (!waitUntil([&] { return coord.Snapshot().state != MenuPrewarmState::Armed; })) {
-            std::fprintf(stderr, "FAIL: menu prewarm never saw the next progress sample\n");
-            return false;
-        }
-        const auto queued = coord.Snapshot();
-        if (queued.state != MenuPrewarmState::Holding || queued.computeOutstanding != 1ull ||
-            releases.load(std::memory_order_acquire) != 0u) {
-            std::fprintf(stderr, "FAIL: menu prewarm released on stale zero (warm=%d reason=%u)\n",
-                warm, static_cast<unsigned>(queued.releaseReason));
-            return false;
-        }
-        ready.store(true, std::memory_order_release);
-        if (!waitUntil([&] { return releases.load(std::memory_order_acquire) != 0u; }) ||
-            coord.Snapshot().releaseReason != MenuPrewarmReleaseReason::Drained ||
-            coord.Snapshot().computeCompleted != 1ull || releases.load(std::memory_order_acquire) != 1u) {
-            std::fprintf(stderr, "FAIL: menu prewarm did not release once after the queued PSO completed\n");
-            return false;
-        }
-
-        opts.expectComputeFeeder = false;
-        opts.expectGraphicsFeeder = false;
-        if (!coord.Arm(&owner, opts, {}, [] { return MenuPrewarmRawProgress{}; }) ||
-            !waitUntil([&] { return coord.Snapshot().state == MenuPrewarmState::Released; }) ||
-            coord.Snapshot().releaseReason != (warm ? MenuPrewarmReleaseReason::WarmFastSkipped
-                                                    : MenuPrewarmReleaseReason::Drained)) {
-            std::fprintf(stderr, "FAIL: re-armed idle menu prewarm did not release (warm=%d)\n", warm);
-            return false;
-        }
-    }
-    return true;
-}
-
-bool CheckMenuPsoPrewarmCoordinatorAndBoost(ID3D12Device* device, const std::vector<uint8_t>& csBytecode)
-{
-    struct ScopedEnv {
-        const wchar_t* name;
-        bool hadPrior = false;
-        std::wstring prior;
-        ScopedEnv(const wchar_t* n, const wchar_t* val) : name(n)
-        {
-            wchar_t buf[128]{};
-            const DWORD len = GetEnvironmentVariableW(n, buf, static_cast<DWORD>(std::size(buf)));
-            if (len > 0u && len < std::size(buf)) {
-                hadPrior = true;
-                prior.assign(buf, len);
-            }
-            SetEnvironmentVariableW(n, val);
-        }
-        ~ScopedEnv()
-        {
-            SetEnvironmentVariableW(name, hadPrior ? prior.c_str() : nullptr);
-        }
-    };
-
-    auto waitUntil = [](auto&& pred, uint32_t maxMs) -> bool {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (pred()) {
-                return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        return pred();
-    };
-
-    // 1. Config INI round-trip & *_test.exe auto-OFF contract.
-    {
-        pc_compat::RuntimeConfig cfg{};
-        cfg.menuPrewarmMode = pc_compat::MenuPrewarmMode::ColdOnly;
-        const std::string ini = pc_compat::SerializeConfigIni(cfg);
-        pc_compat::RuntimeConfig parsed{};
-        pc_compat::ParseConfigIni(ini, parsed);
-        if (parsed.menuPrewarmMode != pc_compat::MenuPrewarmMode::ColdOnly) {
-            std::fprintf(stderr, "FAIL: MenuPrewarmMode INI round-trip failed\n");
-            return false;
-        }
-        ScopedEnv unsetMenu(L"PC_COMPAT_D3D12_MENU_PREWARM", nullptr);
-        const auto autoOpts = ResolveMenuPrewarmOptionsFromEnv(/*warmLibrary=*/false);
-        if (!autoOpts.isTestProcess || autoOpts.mode != pc_compat::MenuPrewarmMode::Off) {
-            std::fprintf(stderr, "FAIL: *_test.exe must auto-disable MenuPrewarm when env unset\n");
-            return false;
-        }
-        ScopedEnv forceOn(L"PC_COMPAT_D3D12_MENU_PREWARM", L"1");
-        const auto forcedOpts = ResolveMenuPrewarmOptionsFromEnv(/*warmLibrary=*/false);
-        if (forcedOpts.mode != pc_compat::MenuPrewarmMode::On || !forcedOpts.explicitModeOverride) {
-            std::fprintf(stderr, "FAIL: explicit PC_COMPAT_D3D12_MENU_PREWARM=1 override failed\n");
-            return false;
-        }
-    }
-
-    TempDirGuard tempDir;
-    auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
-    if (FAILED(lib->Status())) {
-        std::fprintf(stderr, "FAIL: MenuPrewarm test library init failed\n");
-        return false;
-    }
-    auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
-    MenuPrewarmCoordinator coord;
-
-    // 2. ColdOnly on warm library skips immediately without holding.
-    {
-        MenuPrewarmOptions opts{};
-        opts.mode = pc_compat::MenuPrewarmMode::ColdOnly;
-        opts.warmLibrary = true;
-        const bool armed = coord.Arm(device, opts, compiler, [] { return MenuPrewarmRawProgress{}; });
-        const auto snap = coord.Snapshot();
-        if (armed || coord.IsHoldingInput() ||
-            snap.state != MenuPrewarmState::Released ||
-            snap.releaseReason != MenuPrewarmReleaseReason::WarmFastSkipped) {
-            std::fprintf(stderr, "FAIL: ColdOnly on warm library did not skip cleanly\n");
-            (void)compiler->Shutdown();
-            return false;
-        }
-    }
-
-    // 3. Armed -> Holding -> Settling -> Drained + compiler boost toggle + end-of-hold callback.
-    {
-        std::mutex progMutex;
-        MenuPrewarmRawProgress mockProg{};
-        mockProg.computeQueued = 2u;
-        mockProg.computeOutstanding = 2u;
-
-        std::atomic<uint32_t> endOfHoldCalls{0u};
-        std::atomic<uint64_t> endOfHoldCompiled{0u};
-        MenuPrewarmOptions opts{};
-        opts.mode = pc_compat::MenuPrewarmMode::On;
-        opts.settleMs = 60ull;
-        opts.timeoutMs = 5000ull;
-        opts.stallTimeoutMs = 5000ull;
-        opts.pollIntervalMs = 10ull;
-
-        const bool armed = coord.Arm(
-            device, opts, compiler,
-            [&]() {
-                const std::lock_guard lock(progMutex);
-                return mockProg;
-            },
-            [&](MenuPrewarmReleaseReason reason, uint64_t compiledCount) {
-                if (reason == MenuPrewarmReleaseReason::Drained) {
-                    endOfHoldCalls.fetch_add(1u, std::memory_order_relaxed);
-                    endOfHoldCompiled.store(compiledCount, std::memory_order_relaxed);
-                }
-            });
-        if (!armed) {
-            std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator::Arm returned false\n");
-            (void)compiler->Shutdown();
-            return false;
-        }
-        if (!waitUntil([&] { return coord.IsHoldingInput() && compiler->WorkerPoolTelemetry().menuPrewarmBoostActive; }, 1000u)) {
-            std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator did not enter Holding + boost\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-        if (!coord.ShouldShowBanner()) {
-            std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator banner inactive while Holding\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-        {
-            const std::lock_guard lock(progMutex);
-            mockProg.computeOutstanding = 0u;
-            mockProg.computeReady = 2u;
-            mockProg.computeCompiled = 1u;
-            mockProg.computeCached = 1u;
-        }
-        coord.NotifyFeederFinished(device, false);
-        coord.NotifyFeederFinished(device, true);
-        if (!waitUntil([&] {
-                return !coord.IsHoldingInput() &&
-                    coord.Snapshot().state == MenuPrewarmState::Released &&
-                    endOfHoldCalls.load(std::memory_order_relaxed) == 1u;
-            }, 2000u)) {
-            std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator did not drain cleanly\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-        const auto snap = coord.Snapshot();
-        if (snap.releaseReason != MenuPrewarmReleaseReason::Drained ||
-            compiler->WorkerPoolTelemetry().menuPrewarmBoostActive ||
-            coord.ShouldShowBanner() ||
-            endOfHoldCompiled.load(std::memory_order_relaxed) != 1ull) {
-            std::fprintf(stderr, "FAIL: MenuPrewarmCoordinator drain state/boost mismatch\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-    }
-
-    // 4. NotifyPresent(is3d=true) failsafe releases immediately.
-    {
-        MenuPrewarmRawProgress stuck{};
-        stuck.graphicsQueued = 5u;
-        stuck.graphicsOutstanding = 5u;
-        MenuPrewarmOptions opts{};
-        opts.mode = pc_compat::MenuPrewarmMode::On;
-        opts.settleMs = 500ull;
-        opts.timeoutMs = 10000ull;
-        opts.stallTimeoutMs = 10000ull;
-        opts.pollIntervalMs = 10ull;
-        (void)coord.Arm(device, opts, compiler, [&] { return stuck; });
-        if (!waitUntil([&] { return coord.IsHoldingInput(); }, 1000u)) {
-            std::fprintf(stderr, "FAIL: 3D failsafe test did not enter Holding\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-        coord.NotifyPresent(/*is3dFrame=*/true);
-        if (coord.IsHoldingInput() ||
-            !waitUntil([&] { return coord.Snapshot().releaseReason == MenuPrewarmReleaseReason::Entered3d; }, 1000u)) {
-            std::fprintf(stderr, "FAIL: NotifyPresent(true) did not release MenuPrewarm immediately\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-    }
-
-    // 5. RequestUserSkip() releases immediately.
-    {
-        MenuPrewarmRawProgress stuck{};
-        stuck.computeQueued = 3u;
-        stuck.computeOutstanding = 3u;
-        MenuPrewarmOptions opts{};
-        opts.mode = pc_compat::MenuPrewarmMode::On;
-        opts.timeoutMs = 10000ull;
-        opts.stallTimeoutMs = 10000ull;
-        opts.pollIntervalMs = 10ull;
-        (void)coord.Arm(device, opts, compiler, [&] { return stuck; });
-        if (!waitUntil([&] { return coord.IsHoldingInput(); }, 1000u)) {
-            std::fprintf(stderr, "FAIL: UserSkip test did not enter Holding\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-        coord.RequestUserSkip();
-        if (coord.IsHoldingInput() ||
-            !waitUntil([&] { return coord.Snapshot().releaseReason == MenuPrewarmReleaseReason::UserSkip; }, 1000u)) {
-            std::fprintf(stderr, "FAIL: RequestUserSkip() did not release MenuPrewarm immediately\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-    }
-
-    // 6. Timeout and Stall watchdogs release cleanly.
-    {
-        MenuPrewarmRawProgress stuck{};
-        stuck.computeQueued = 4u;
-        stuck.computeOutstanding = 4u;
-        MenuPrewarmOptions opts{};
-        opts.mode = pc_compat::MenuPrewarmMode::On;
-        opts.timeoutMs = 80ull;
-        opts.stallTimeoutMs = 5000ull;
-        opts.pollIntervalMs = 10ull;
-        (void)coord.Arm(device, opts, compiler, [&] { return stuck; });
-        if (!waitUntil([&] { return coord.Snapshot().releaseReason == MenuPrewarmReleaseReason::Timeout; }, 2000u)) {
-            std::fprintf(stderr, "FAIL: MenuPrewarm timeout watchdog did not release\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-
-        opts.timeoutMs = 5000ull;
-        opts.stallTimeoutMs = 80ull;
-        (void)coord.Arm(device, opts, compiler, [&] { return stuck; });
-        if (!waitUntil([&] { return coord.Snapshot().releaseReason == MenuPrewarmReleaseReason::Stalled; }, 2000u)) {
-            std::fprintf(stderr, "FAIL: MenuPrewarm stall watchdog did not release\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-    }
-
-    // 7. Tier-2 Blob-Warm compute pack sweep discovers un-warmed pack entries,
-    //    hits .psolib via TryLoad, updates cached/ready counters, fires onFeederComplete,
-    //    and leaves prefetched count unchanged (zero retained handle bloat).
-    {
-        D3D12_VERSIONED_ROOT_SIGNATURE_DESC emptyDesc{};
-        emptyDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-        ComPtr<ID3D12RootSignature> root;
-        std::shared_ptr<const std::vector<uint8_t>> blob;
-        if (FAILED(InternTranslatedRootSignature(device, emptyDesc, root, blob)) || !root) {
-            std::fprintf(stderr, "FAIL: Tier-2 blob-warm test root signature creation failed\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-        D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
-        csDesc.pRootSignature = root.Get();
-        csDesc.CS = {csBytecode.data(), csBytecode.size()};
-        ComPtr<ID3D12PipelineState> realPso;
-        if (FAILED(device->CreateComputePipelineState(&csDesc, IID_PPV_ARGS(realPso.GetAddressOf()))) || !realPso) {
-            std::fprintf(stderr, "FAIL: Tier-2 blob-warm test real PSO creation failed\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-
-        std::array<uint8_t, 32> sha{};
-        sha[0] = 0x5Au;
-        sha[1] = 0x3Cu;
-        sha[31] = 0x7Eu;
-        const std::filesystem::path packPath = tempDir.path / L"menu_prewarm_blob_cs.pcshp";
-        if (!WriteMinimalComputePack(packPath, sha)) {
-            std::fprintf(stderr, "FAIL: could not write Tier-2 compute blob-warm pack fixture\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-        PackCache pack;
-        if (!pack.Open(packPath.c_str())) {
-            std::fprintf(stderr, "FAIL: could not open Tier-2 compute blob-warm pack fixture\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-        const PackIndexEntry* entry = pack.FindIndexEntry(Stage::Compute, sha);
-        PreparedComputePso prepared{};
-        if (!entry ||
-            FAILED(PrepareComputePso(device, pack, *entry, lib.get(), true, prepared)) ||
-            prepared.cacheKey.empty() ||
-            FAILED(lib->StorePipelineWithFingerprint(
-                prepared.cacheKey.c_str(), realPso.Get(), prepared.descFingerprint))) {
-            std::fprintf(stderr, "FAIL: Tier-2 blob-warm seed StorePipelineWithFingerprint failed\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-        const auto runSweep = [&](LazyComputePsoRegistry& registry, bool all, uint64_t expectedQueued) {
-            std::atomic<bool> feederDone{false};
-            registry.StartKnownComputePrewarm(device, pack, lib, compiler, kDefaultRejectFeatureMask,
-                [&]() noexcept { feederDone.store(true, std::memory_order_release); }, all);
-            const bool done = waitUntil([&] {
-                const auto cur = SnapshotComputePrewarmProgress();
-                return feederDone.load(std::memory_order_acquire) &&
-                    cur.queued >= expectedQueued && cur.outstanding == 0u;
-            }, 5000u);
-            registry.StopKnownComputePrewarm(device);
-            return done;
-        };
-        const ComputePrewarmProgress before = SnapshotComputePrewarmProgress();
-        const bool finished = runSweep(LazyComputePsoRegistry::Global(), true, before.queued + 1u);
-        const ComputePrewarmProgress after = SnapshotComputePrewarmProgress();
-        if (!finished || after.ready <= before.ready || after.cached <= before.cached ||
-            after.prefetched != before.prefetched) {
-            std::fprintf(stderr,
-                "FAIL: Tier-2 compute blob-warm sweep mismatch (drained=%u ready=%llu->%llu cached=%llu->%llu pref=%llu->%llu)\n",
-                finished ? 1u : 0u,
-                static_cast<unsigned long long>(before.ready),
-                static_cast<unsigned long long>(after.ready),
-                static_cast<unsigned long long>(before.cached),
-                static_cast<unsigned long long>(after.cached),
-                static_cast<unsigned long long>(before.prefetched),
-                static_cast<unsigned long long>(after.prefetched));
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-
-        // Keep the same prepared cache hit, but register the title handle before
-        // either stimulus. Each arm has a separate registry and starts without history.
-        const auto checkRegistered = [&](bool explicitAll) {
-            LazyComputePsoRegistry registry;
-            int titlePso = 0;
-            const auto base = SnapshotComputePrewarmProgress();
-            LazyComputeDescriptor desc{entry, ComPtr<ID3D12Device>(device), &pack, lib, compiler};
-            if (lib->IsWarmLibrary() || lib->IsWarmCompute(sha) || base.outstanding != 0u ||
-                !registry.RegisterLazy(&titlePso, std::move(desc))) {
-                return false;
-            }
-            const auto registered = SnapshotComputePrewarmProgress();
-            if (registered.queued != base.queued || registered.outstanding != 0u) return false;
-
-            if (explicitAll) {
-                if (!runSweep(registry, false, base.queued) ||
-                    SnapshotComputePrewarmProgress().queued != base.queued ||
-                    !runSweep(registry, true, base.queued + 1u)) {
-                    return false;
-                }
-            } else {
-                registry.PromotePrewarmOnBind(&titlePso);
-                registry.PromotePrewarmOnBind(&titlePso);
-                if (!waitUntil([&] {
-                    const auto progress = SnapshotComputePrewarmProgress();
-                    return progress.queued > base.queued && progress.outstanding == 0u;
-                }, 5000u)) return false;
-            }
-
-            const auto ready = SnapshotComputePrewarmProgress();
-            const bool readyOnce = ready.queued == base.queued + 1u && ready.ready == base.ready + 1u &&
-                ready.cached == base.cached + 1u && ready.compiled == base.compiled &&
-                ready.prefetched == base.prefetched;
-            if (!readyOnce || !explicitAll) return readyOnce;
-            const auto materialized = registry.ResolveOnBind(&titlePso);
-            return materialized && materialized->pipeline && materialized->loadedFromCache &&
-                SnapshotComputePrewarmProgress().queued == ready.queued;
-        };
-        if (!checkRegistered(false) || !checkRegistered(true)) {
-            std::fprintf(stderr, "FAIL: cold registration, bind, or explicit Tier-2 compute admission mismatch\n");
-            coord.Disarm();
-            (void)compiler->Shutdown();
-            return false;
-        }
-    }
-
-    coord.Disarm();
-    // Hold the old monitor in its reader while Disarm joins it. A new Arm
-    // cannot publish mutable session state until that join completes.
-    {
-        int oldOwner = 0, newOwner = 0;
-        std::atomic<unsigned> oldReads{0u};
-        std::atomic<bool> oldReaderBlocked{false}, unblockOldReader{false};
-        std::atomic<bool> armEntering{false}, armFinished{false}, newOutstanding{true};
-        MenuPrewarmOptions opts{};
-        opts.mode = pc_compat::MenuPrewarmMode::On;
-        opts.settleMs = 0ull;
-        opts.pollIntervalMs = 5ull;
-        if (!coord.Arm(&oldOwner, opts, compiler, [&] {
-                MenuPrewarmRawProgress progress{};
-                progress.computeOutstanding = 1;
-                if (++oldReads >= 3u) {
-                    oldReaderBlocked.store(true, std::memory_order_release);
-                    (void)waitUntil([&] { return unblockOldReader.load(std::memory_order_acquire); }, 5000u);
-                }
-                return progress;
-            }) || !waitUntil([&] {
-                return oldReaderBlocked.load(std::memory_order_acquire) && coord.IsHoldingInput();
-            }, 2000u)) {
-            unblockOldReader.store(true, std::memory_order_release);
-            coord.Disarm();
-            std::fprintf(stderr, "FAIL: old menu prewarm monitor did not reach the teardown gate\n");
-            return false;
-        }
-        std::jthread disarm([&] { coord.Disarm(&oldOwner); });
-        const bool retiring = waitUntil([&] { return !coord.IsHoldingInput(); }, 2000u);
-        bool newArmed = false;
-        std::jthread rearm([&] {
-            armEntering.store(true, std::memory_order_release);
-            newArmed = coord.Arm(&newOwner, opts, compiler, [&] {
-                MenuPrewarmRawProgress progress{};
-                progress.graphicsOutstanding = newOutstanding.load(std::memory_order_acquire) ? 1u : 0u;
-                return progress;
-            });
-            armFinished.store(true, std::memory_order_release);
-        });
-        const bool entering = waitUntil([&] { return armEntering.load(std::memory_order_acquire); }, 1000u);
-        const bool armedEarly = waitUntil([&] { return armFinished.load(std::memory_order_acquire); }, 60u);
-        unblockOldReader.store(true, std::memory_order_release);
-        disarm.join();
-        rearm.join();
-        if (!retiring || !entering || armedEarly || !newArmed ||
-            !waitUntil([&] { return coord.IsHoldingInput(); }, 2000u)) {
-            coord.Disarm();
-            std::fprintf(stderr, "FAIL: a racing Arm did not survive the previous monitor teardown\n");
-            return false;
-        }
-
-        // Old feeder completions cannot release the replacement session.
-        coord.Disarm(&oldOwner);
-        coord.NotifyFeederFinished(&oldOwner, false);
-        coord.NotifyFeederFinished(&oldOwner, true);
-        newOutstanding.store(false, std::memory_order_release);
-        if (!waitUntil([&] {
-                const auto snap = coord.Snapshot();
-                return snap.graphicsOutstanding == 0u;
-            }, 2000u) || !coord.IsHoldingInput()) {
-            coord.Disarm();
-            std::fprintf(stderr, "FAIL: stale menu prewarm owner released the current session\n");
-            return false;
-        }
-        coord.NotifyFeederFinished(&newOwner, false);
-        coord.NotifyFeederFinished(&newOwner, true);
-        const bool drained = waitUntil([&] {
-            return coord.Snapshot().releaseReason == MenuPrewarmReleaseReason::Drained;
-        }, 2000u);
-        coord.Disarm();
-        if (!drained) {
-            std::fprintf(stderr, "FAIL: current menu prewarm owner's feeders did not release the session\n");
-            return false;
-        }
-    }
-    (void)compiler->Shutdown();
-    return true;
-}
-
 int main(int argc, char** argv)
 {
     if (argc == 2) {
@@ -5505,7 +4890,7 @@ int main(int argc, char** argv)
                          "four-phase contract failed");
          }},
         {"graphics_fixed_state_padding", "cpu", nullptr, tr::kDepCpu, true, true, false,
-         "Graphics fixed-state deterministic padding and serialization",
+         "Graphics fixed-state PSO key ignores padding and preserves semantic differences",
          [&](const tr::CaseContext&) {
              return wrap(CheckGraphicsFixedStatePadding(), "graphics fixed-state padding failed");
          }},
@@ -5532,25 +4917,26 @@ int main(int argc, char** argv)
          [&](const tr::CaseContext&) {
              return wrap(CheckCoalescedFollowerPromotesOwner(), "late follower could not promote owner");
          }},
+        {"coalesced_publish_waits_for_prior_callback", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "A coalesced async caller is notified after the preceding publish callback",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckCoalescedPublishWaitsForPriorCallback(), "coalesced publish order incorrect");
+         }},
+        {"shutdown_drains_pending_foreground_phase1", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Shutdown drains an accepted foreground cache miss before cold workers exit",
+         [](const tr::CaseContext&) { return CheckShutdownDrainsPendingForegroundPhase1(); }},
+        {"shutdown_releases_cold_workers_after_cache_hit", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "A foreground cache hit releases idle cold workers during shutdown",
+         [](const tr::CaseContext&) { return CheckShutdownDrainsPendingForegroundPhase1(ShutdownForegroundOutcome::Hit); }},
+        {"shutdown_coalesces_accepted_foreground_keys", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Shutdown coalesces two accepted foreground keys without a duplicate compile",
+         [](const tr::CaseContext&) { return CheckShutdownDrainsPendingForegroundPhase1(ShutdownForegroundOutcome::Coalesced); }},
         {"urgent_demand_coalescing_and_telemetry_parity", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Urgent PSO demand coalescing and telemetry parity",
          [&](const tr::CaseContext&) {
              if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
              return wrap(CheckUrgentDemandCoalescingAndTelemetryParity(device.Get(), csBytecode),
                          "urgent demand coalescing and telemetry parity failed");
-         }},
-        {"compute_urgent_demand_budget_bypass", "gpu", nullptr, tr::kDepGpu, true, true, false,
-         "Urgent compute PSO demand bypasses zero frame budget",
-         [&](const tr::CaseContext&) {
-             return wrap(RunTranslatedConfigTest(L"urgent-compute"),
-                         "compute urgent demand budget bypass failed");
-         }},
-        {"compute_urgent_demand_timeout_recovery", "timeout", "slow", tr::kDepGpu, true, true, false,
-         "Urgent compute PSO demand wall-clock timeout and recovery",
-         [&](const tr::CaseContext&) {
-             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
-             return wrap(CheckComputeUrgentDemand(device.Get(), csBytecode, true),
-                         "compute urgent demand timeout recovery failed");
          }},
         {"dormant_reopen_failure_injection_and_fallback", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Dormant pipeline library reopen failure injection and cold fallback",
@@ -5564,18 +4950,6 @@ int main(int argc, char** argv)
          [&](const tr::CaseContext&) {
              return wrap(CheckColdGraphicsPsoLruEvictionAndReload(device.Get()),
                          "cold graphics PSO LRU eviction and reload failed");
-         }},
-        {"menu_pso_prewarm_feeder_snapshot", "cpu", nullptr, tr::kDepCpu, true, true, false,
-         "Menu prewarm does not release on a progress sample taken before feeder completion",
-         [&](const tr::CaseContext&) {
-             return wrap(CheckMenuPsoPrewarmFeederSnapshot(), "menu PSO prewarm feeder snapshot failed");
-         }},
-        {"menu_pso_prewarm_coordinator_and_boost", "gpu", nullptr, tr::kDepGpu, true, true, false,
-         "Menu PSO prewarm state machine, worker boost, failsafes, and Tier-2 compute blob-warm",
-         [&](const tr::CaseContext&) {
-             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
-             return wrap(CheckMenuPsoPrewarmCoordinatorAndBoost(device.Get(), csBytecode),
-                         "menu PSO prewarm coordinator and boost failed");
          }},
     };
 

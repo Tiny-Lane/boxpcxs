@@ -2,10 +2,16 @@
 #include "../queue_state/queue_async_sync.h"
 #include "../../../common/pc_compat_config.h"
 #include "../../../common/pc_compat_hash.h"
-#include "../../material/scarlett_stream_parser.h"
 #include "../../scarlett_resource_format_policy.h"
 #include "../../../common/sha256.h"
 #include "../../scarlett_sync_diagnostics.h"
+
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+#include "../../translated/compute_shader_compiler.h"
+#include <bit>
+#include <optional>
+#include <string_view>
+#endif
 
 #include <array>
 #include <climits>
@@ -45,93 +51,6 @@ uint8_t ComputeScarlettPsoRenderFlags(
     return flags;
 }
 
-uint8_t ComputeScarlettPsoRenderFlags(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
-{
-    return ComputeScarlettPsoRenderFlags(
-        desc.BlendState, desc.RasterizerState, desc.DepthStencilState.DepthWriteMask);
-}
-
-// Safely extracts render-state flags from the verified 0x2B0 Scarlett graphics pipeline stream:
-//   0x088 tag=BLEND(8),          payload at 0x08C: D3D12_BLEND_DESC (0x148 B)
-//   0x1E0 tag=RASTERIZER(10),    payload at 0x1E4: D3D12_RASTERIZER_DESC (0x2C B)
-//   0x210 tag=DEPTH_STENCIL1(21) or DEPTH_STENCIL(11), payload at 0x214: DepthWriteMask
-uint8_t ExtractScarlett2B0StreamRenderFlags(const D3D12_PIPELINE_STATE_STREAM_DESC& stream) noexcept
-{
-    constexpr SIZE_T kScarlett2B0Size = 0x2B0u;
-    constexpr SIZE_T kOffBlendTag = 0x088u;
-    constexpr SIZE_T kOffBlendDesc = 0x08Cu;
-    constexpr SIZE_T kOffRasterizerTag = 0x1E0u;
-    constexpr SIZE_T kOffRasterizerDesc = 0x1E4u;
-    constexpr SIZE_T kOffDepthStencilTag = 0x210u;
-    constexpr SIZE_T kOffDepthStencilDesc = 0x214u;
-    static_assert(kOffBlendDesc + sizeof(D3D12_BLEND_DESC) <= kScarlett2B0Size);
-    static_assert(kOffRasterizerDesc + sizeof(D3D12_RASTERIZER_DESC) <= kScarlett2B0Size);
-    static_assert(kOffDepthStencilDesc + sizeof(D3D12_DEPTH_STENCIL_DESC1) <= kScarlett2B0Size);
-
-    if (!stream.pPipelineStateSubobjectStream || stream.SizeInBytes < kScarlett2B0Size) {
-        return 0u;
-    }
-    std::array<unsigned char, kScarlett2B0Size> copy{};
-    if (!pc_compat::detail::SehCopyCurrentProcessMemory(
-            copy.data(), stream.pPipelineStateSubobjectStream, kScarlett2B0Size)) {
-        return 0u;
-    }
-
-    // Initialize absent subobjects to neutral values that set zero flags in
-    // ComputeScarlettPsoRenderFlags (CullMode=BACK, FrontCounterClockwise=TRUE,
-    // DepthWriteMask=ALL).
-    D3D12_BLEND_DESC blend{};
-    D3D12_RASTERIZER_DESC rasterizer{};
-    rasterizer.CullMode = D3D12_CULL_MODE_BACK;
-    rasterizer.FrontCounterClockwise = TRUE;
-    D3D12_DEPTH_WRITE_MASK depthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-
-    UINT tag = UINT_MAX;
-    std::memcpy(&tag, copy.data() + kOffBlendTag, sizeof(tag));
-    if (tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
-        std::memcpy(&blend, copy.data() + kOffBlendDesc, sizeof(blend));
-    }
-
-    tag = UINT_MAX;
-    std::memcpy(&tag, copy.data() + kOffRasterizerTag, sizeof(tag));
-    if (tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER) {
-        std::memcpy(&rasterizer, copy.data() + kOffRasterizerDesc, sizeof(rasterizer));
-    }
-
-    tag = UINT_MAX;
-    std::memcpy(&tag, copy.data() + kOffDepthStencilTag, sizeof(tag));
-    if (tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 ||
-        tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL) {
-        D3D12_DEPTH_STENCIL_DESC ds{};
-        std::memcpy(&ds, copy.data() + kOffDepthStencilDesc, sizeof(ds));
-        depthWriteMask = ds.DepthWriteMask;
-    }
-    return ComputeScarlettPsoRenderFlags(blend, rasterizer, depthWriteMask);
-}
-
-using pc_compat::translated_shader_cache::PackCache;
-
-PackCache& ObservedTranslatedPack() noexcept
-{
-    auto& pack = PackCache::DefaultInstance();
-    static const bool announced = [&pack]() noexcept {
-        if (pack.IsLoaded()) {
-            pc_compat::Trace("[pc_compat][translated-pack] startup %s", pack.FormatTelemetryLine().data());
-        }
-        return pack.IsLoaded();
-    }();
-    (void)announced;
-    return pack;
-}
-
-void TraceTranslatedPack(const char* slot, const char* outcome, HRESULT hr,
-                         std::atomic<uint64_t>& counter) noexcept
-{
-    if (pc_compat::ShouldSampleHotTrace(counter)) {
-        pc_compat::Trace("[pc_compat][translated-pack] slot=%s result=%s hr=0x%08lX %s",
-            slot, outcome, static_cast<DWORD>(hr), ObservedTranslatedPack().FormatTelemetryLine().data());
-    }
-}
 
 // GDKX 261000 extended PSO descriptors contain a UINT tag followed by
 // a 4-byte-aligned union. Only the active union member is inspected.
@@ -307,8 +226,6 @@ public:
     {
         const ULONG rem = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
         if (rem == 0u) {
-            pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(
-                static_cast<const void*>(this));
             if (const auto registry = registry_.lock()) registry->Unregister(this);
             delete this;
         }
@@ -458,141 +375,8 @@ HRESULT WrapNativeComputePipelineForTitle(
     return hr;
 }
 
-bool AsyncTranslatedPsoEnabled() noexcept
-{
-    static const bool enabled =
-        pc_compat::ReadEnvBoolFlag(L"PC_COMPAT_D3D12_ASYNC_TRANSLATED_PSO", true);
-    return enabled;
-}
-
-uint32_t EffectiveTranslatedGraphicsRejectFeatureMask(ScarlettDevice* self) noexcept
-{
-    uint32_t mask = pc_compat::translated_shader_cache::kRejectFeatureMaskWithStrides &
-        ~pc_compat::translated_shader_cache::kFeatHalfViews;
-    if (self && self->desktop) {
-        device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
-        if (fast && fast->IsTranslatedSlotMemoryReadyForPsoGate(self)) {
-            mask &= ~pc_compat::translated_shader_cache::kFeatSlotMemory;
-        } else {
-            static std::atomic<bool> s_loggedGated{false};
-            if (!s_loggedGated.exchange(true, std::memory_order_relaxed)) {
-                pc_compat::Trace(
-                    "[pc_compat][slot-memory] PC_COMPAT_D3D12_SLOT_MEMORY=1 ignored: "
-                    "page directory runtime wiring not ready (refusing empty/unwired activation)");
-            }
-        }
-    }
-    if (pc_compat::translated_shader_cache::GraphicsRootIndexedViewsEnabled()) {
-        mask &= ~pc_compat::translated_shader_cache::kFeatRootIndexedViews;
-    }
-    return mask;
-}
-
-void TraceTranslatedShaderAudit(
-    const char* slotTag,
-    const pc_compat::translated_shader_cache::ShaderAuditEntry& audit) noexcept
-{
-    if (!pc_compat::TraceEnabled()) {
-        return;
-    }
-    if (audit.hitCount != 1u && (audit.hitCount & (audit.hitCount - 1u)) != 0u) {
-        return;
-    }
-    static std::atomic<uint64_t> s_logged{0ull};
-    const uint64_t seq = s_logged.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-    if (seq > 128u && (seq & (seq - 1ull)) != 0ull) {
-        return;
-    }
-    char sha16[17]{};
-    for (size_t i = 0u; i < 8u; ++i) {
-        std::snprintf(sha16 + i * 2u, 3u, "%02x", static_cast<unsigned>(audit.sourceSha256[i]));
-    }
-    pc_compat::Trace(
-        "[pc_compat][translated-pack-audit] slot=%s stage=%u inPack=%u sha=%s feat=0x%03X rej=0x%03X hits=%u",
-        slotTag ? slotTag : "?",
-        static_cast<unsigned>(audit.stage),
-        audit.foundInPack ? 1u : 0u,
-        sha16,
-        static_cast<unsigned>(audit.featureMask),
-        static_cast<unsigned>(audit.rejectedFeatureBits),
-        static_cast<unsigned>(audit.hitCount));
-}
-
-HRESULT TryCreateAsyncTranslatedCompute(
-    ScarlettDevice* self,
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
-    UINT sourceSlot,
-    REFIID iid,
-    void** out,
-    const pc_compat::ComputeShaderInspection* preInspection = nullptr) noexcept
-try
-{
-    if (!self || !self->desktop || !self->computeRegistry || !desc.pRootSignature ||
-        !AsyncTranslatedPsoEnabled() || !IsEqualIID(iid, __uuidof(ID3D12PipelineState))) {
-        return S_FALSE;
-    }
-    // Compile by bytecode identity, never by a shader-family exclusion list.
-    // BVH availability is resolved by the runtime bindings, not a dummy PSO.
-    auto& pack = ObservedTranslatedPack();
-    if (!pack.IsLoaded()) {
-        return S_FALSE;
-    }
-    pc_compat::translated_shader_cache::ShaderAuditEntry audit{};
-    const auto* entry = pack.FindMatchingEntry(
-        pc_compat::translated_shader_cache::Stage::Compute,
-        desc.CS,
-        pc_compat::translated_shader_cache::kTranslatedComputeCreationRejectMask,
-        &audit);
-    if (!entry) {
-        TraceTranslatedShaderAudit(sourceSlot == 0x218u ? "0x218" : "0x1F0", audit);
-        return S_FALSE;
-    }
-    // The exact source SHA and pack feature mask decide translation. Still
-    // retain the original HASH chunk used to identify BVH build dispatches.
-    const auto inspection = preInspection
-        ? *preInspection
-        : pc_compat::InspectComputeShaderContainer(desc.CS);
-    if (!inspection.hasValidDxbcHeader) {
-        return S_FALSE;
-    }
-    device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
-    std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> lib;
-    auto compiler = fast ? fast->psoState->EnsureTranslatedCompiler(self->desktop.Get(), &lib) : nullptr;
-    if (!compiler || !lib) {
-        return S_FALSE;
-    }
-
-    // Defer DXIL disk read, root signature synthesis, and native compute PSO
-    // creation until first bind/dispatch via LazyComputePsoRegistry.
-    auto* proxy = new (std::nothrow) AsyncComputePsoIdentity(
-        nullptr, self->desktop.Get(), self->computeRegistry, &desc, &entry->sourceSha256);
-    if (!proxy) {
-        return E_OUTOFMEMORY;
-    }
-    const void* titlePsoKey = static_cast<const void*>(proxy);
-    pc_compat::translated_shader_cache::LazyComputeDescriptor lazyDesc{
-        entry, self->desktop, &pack, lib, compiler};
-    if (!pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().RegisterLazy(
-            titlePsoKey, std::move(lazyDesc))) {
-        proxy->Release();
-        return S_FALSE;
-    }
-    const HRESULT registered = ScarlettDevice::RegisterComputePipelineObject(
-        self, proxy, desc.pRootSignature, true, false, &inspection, sourceSlot);
-    if (FAILED(registered)) {
-        proxy->Release();
-        return registered;
-    }
-    *out = static_cast<ID3D12PipelineState*>(proxy);
-    return S_OK;
-}
-catch (...) {
-    return S_FALSE;
-}
-
-// Shared synchronous translated compute fallback used by both
-// CreateComputePipelineStateX (0x1F0) and DeserializeComputePipelineStateX (0x218).
-HRESULT TryCreateTranslatedComputeFallback(
+// Native-only Xbox PSO creation shared by slots 0x1F0 and 0x218.
+HRESULT TryCreateNativeComputeX(
     ScarlettDevice* self,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
     UINT sourceSlot,
@@ -602,15 +386,11 @@ HRESULT TryCreateTranslatedComputeFallback(
     REFIID iid,
     void** out,
     pc_compat::ComputeTranslationResult& outTr,
-    size_t* outRootBlobSize = nullptr,
-    bool* outRegistrationFailed = nullptr)
+    size_t* outRootBlobSize = nullptr)
 {
     outTr = {};
     if (outRootBlobSize) {
         *outRootBlobSize = 0u;
-    }
-    if (outRegistrationFailed) {
-        *outRegistrationFailed = false;
     }
     pc_compat::ComputeTranslationOptions options{};
     std::shared_ptr<const device_detail::RootSigFastRecord> fastRootStorage;
@@ -619,7 +399,6 @@ HRESULT TryCreateTranslatedComputeFallback(
     device_detail::PopulateComputeTranslationOptions(
         self, desc.pRootSignature, desc.CS, callerRva,
         options, fastRootStorage, rootBlobStorage, rootSha256Storage);
-    options.rejectFeatureMask = pc_compat::translated_shader_cache::kTranslatedComputeCreationRejectMask;
     if (outRootBlobSize) {
         *outRootBlobSize = options.serializedRootSignatureSize;
     }
@@ -635,24 +414,18 @@ HRESULT TryCreateTranslatedComputeFallback(
                 self->desktop.Get(), desc, options,
                 IID_PPV_ARGS(nativePso.GetAddressOf()), &outTr);
         });
-    // A missing translation is not an executable PSO. Preserve the
-    // original failure instead of manufacturing a drop-only identity.
-    if (SUCCEEDED(hr) && nativePso) {
-        hr = WrapNativeComputePipelineForTitle(
-            nativePso.Get(), iid, out, &desc, self->computeRegistry);
-    }
-    if (SUCCEEDED(hr) && *out) {
-        hr = ScarlettDevice::RegisterComputePipelineObject(
-            self, *out, desc.pRootSignature, false,
-            outTr.synthesizedRootSignature, &outTr.inspection, sourceSlot,
-            outTr.translatedRootSignature.Get(), outTr.translatedComputePlan, nativePso.Get());
-        if (FAILED(hr)) {
-            static_cast<IUnknown*>(*out)->Release();
-            *out = nullptr;
-            if (outRegistrationFailed) {
-                *outRegistrationFailed = true;
-            }
-        }
+    if (FAILED(hr)) return hr;
+    if (!nativePso) return E_FAIL;
+
+    hr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out, &desc, self->computeRegistry);
+    if (FAILED(hr)) return hr;
+    if (!*out) return E_FAIL;
+    hr = ScarlettDevice::RegisterComputePipelineObject(
+        self, *out, desc.pRootSignature, false, outTr.synthesizedRootSignature,
+        &outTr.inspection, sourceSlot, nullptr, {}, nativePso.Get());
+    if (FAILED(hr)) {
+        static_cast<IUnknown*>(*out)->Release();
+        *out = nullptr;
     }
     return hr;
 }
@@ -851,419 +624,11 @@ void GateGraphicsDepthStencilState(
     }
 }
 
-auto MakeDeviceFatalHrCallback(ComPtr<ID3D12Device> desktop)
-{
-    return [dev = std::move(desktop)](const char* tag, HRESULT hr) {
-        if (device_detail::IsFatalDeviceFailureHr(hr)) [[unlikely]] {
-            device_detail::LogDeviceFatalFailureSlow(dev.Get(), nullptr, tag, hr, nullptr, false);
-        }
-    };
-}
-
-pc_compat::translated_gfx::GraphicsTargetSignature ToGfxTargetSignature(
-    const pc_compat::scarlett_pipeline::GraphicsPipelineRegistry::GraphicsTargetSignature& sig) noexcept
-{
-    pc_compat::translated_gfx::GraphicsTargetSignature gfxSig{};
-    gfxSig.numRtvs = sig.numRtvs;
-    for (UINT i = 0u; i < 8u; ++i) {
-        gfxSig.rtvFormats[i] = sig.rtvFormats[i];
-    }
-    gfxSig.dsvFormat = sig.dsvFormat;
-    gfxSig.sampleCount = sig.sampleCount;
-    gfxSig.sampleMaskOverride = sig.sampleMaskOverride;
-    return gfxSig;
-}
-
-pc_compat::scarlett_pipeline::GraphicsPipelineRegistry::TranslatedOverlay ToTranslatedOverlay(
-    pc_compat::translated_gfx::MaterializedGraphicsPso&& variant) noexcept
-{
-    return pc_compat::scarlett_pipeline::GraphicsPipelineRegistry::TranslatedOverlay{
-        std::move(variant.pipeline),
-        std::move(variant.rootSignature),
-        std::move(variant.plan),
-        variant.isRectListVariant,
-        variant.rectListGsSignatureHash};
-}
-
-HRESULT ScheduleTranslatedGraphicsOverlayFromEntries(
-    ScarlettDevice* self,
-    const pc_compat::translated_shader_cache::PackIndexEntry* primaryEntry,
-    const pc_compat::translated_shader_cache::PackIndexEntry* psEntry,
-    bool isMesh,
-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& graphicsDesc,
-    pc_compat::translated_gfx::GraphicsDepthStencilState depthStencil,
-    const void* titlePsoKey) noexcept
-try
-{
-    if (!self || !self->desktop || !self->pipelineRegistry || !primaryEntry || !titlePsoKey) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    auto& pack = ObservedTranslatedPack();
-    const bool hasPs = (psEntry != nullptr);
-
-    device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
-    if (isMesh) {
-        const bool meshSupported = fast
-            ? fast->QueryMeshShaderSupportedCached(self->desktop.Get())
-            : false;
-        if (!meshSupported) {
-            pack.NoteGfxSchedRejectStage();
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-    }
-    const bool requestedDepthBounds = depthStencil.depthBounds;
-    GateGraphicsDepthStencilState(self->desktop.Get(), fast, depthStencil);
-    if (requestedDepthBounds && !depthStencil.depthBounds) {
-        pack.NoteGfxSchedRejectDepthBounds();
-    }
-
-    std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> lib;
-    auto compiler = fast ? fast->psoState->EnsureTranslatedCompiler(self->desktop.Get(), &lib) : nullptr;
-    if (!compiler || !lib) {
-        pack.NoteGfxSchedRejectPrep();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-
-    using pc_compat::translated_shader_cache::AsyncPsoCompiler;
-    using pc_compat::translated_shader_cache::TranslatedPipelineLibrary;
-    using LazyGfxSpec = pc_compat::translated_gfx::LazyGraphicsPsoSpec;
-    using LazyGfxMaterializer = pc_compat::translated_gfx::LazyGraphicsPsoMaterializer;
-    using Registry = pc_compat::scarlett_pipeline::GraphicsPipelineRegistry;
-
-    auto spec = std::make_shared<LazyGfxSpec>();
-    spec->desc = graphicsDesc;
-    spec->desc.pRootSignature = nullptr;
-    spec->desc.VS = {};
-    spec->desc.PS = {};
-    spec->desc.DS = {};
-    spec->desc.HS = {};
-    spec->desc.GS = {};
-    spec->desc.StreamOutput = {};
-    spec->desc.CachedPSO = {};
-    spec->depthStencil = depthStencil;
-    spec->primaryEntry = primaryEntry;
-    spec->psEntry = psEntry;
-    spec->isMesh = isMesh;
-    spec->isRectList = !isMesh &&
-        pc_compat::translated_gfx::IsXboxRectListTopologyType(graphicsDesc.PrimitiveTopologyType);
-    TranslateScarlettGraphicsPsoFormats(self, spec->desc);
-    ClampScarlettGraphicsPsoSampleDesc(self, spec->desc);
-    pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(spec->desc);
-    if (!isMesh) {
-        spec->desc.PrimitiveTopologyType =
-            pc_compat::translated_shader_cache::detail::SanitizeGraphicsPrimitiveTopologyType(
-                spec->desc.PrimitiveTopologyType);
-    }
-    if (!isMesh && spec->desc.InputLayout.NumElements > 0u && spec->desc.InputLayout.pInputElementDescs) {
-        const UINT n = (std::min)(spec->desc.InputLayout.NumElements, 32u);
-        spec->inputElements.resize(n);
-        spec->semanticNames.resize(n);
-        for (UINT i = 0u; i < n; ++i) {
-            spec->inputElements[i] = spec->desc.InputLayout.pInputElementDescs[i];
-            if (spec->inputElements[i].SemanticName) {
-                char nameBuf[64]{};
-                if (pc_compat::detail::SehCopyCurrentProcessMemory(
-                        nameBuf, spec->inputElements[i].SemanticName, sizeof(nameBuf) - 1u)) {
-                    nameBuf[sizeof(nameBuf) - 1u] = '\0';
-                    spec->semanticNames[i] = nameBuf;
-                }
-            }
-        }
-    }
-    spec->FixupInputLayoutPointers();
-    const std::shared_ptr<const LazyGfxSpec> constSpec = std::move(spec);
-
-    const auto binding = self->pipelineRegistry->Find(titlePsoKey);
-    if (!binding || !binding->translatedOverlay.Slot()) {
-        pack.NoteGfxSchedRejectPrep();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    const auto& slot = binding->translatedOverlay.Slot();
-    slot->SetScreenPassPriority(pc_compat::translated_gfx::IsScreenPassPriorityDesc(
-        constSpec->isMesh, constSpec->inputElements.size(), constSpec->desc));
-    const auto materializer = fast ? fast->psoState->lazyGfxMaterializer : nullptr;
-
-    if (materializer) {
-        const auto makeVariantFactory = [&](auto invoke) {
-            return [constSpec, desktop = self->desktop,
-                    weakMat = std::weak_ptr<LazyGfxMaterializer>(materializer),
-                    weakLibrary = std::weak_ptr<TranslatedPipelineLibrary>(lib),
-                    invoke = std::move(invoke)]
-                (const Registry::TranslatedOverlay& base, const auto& arg)
-                    -> std::shared_ptr<const Registry::TranslatedOverlay> {
-                const auto mat = weakMat.lock();
-                if (!mat || !base.root || !base.plan) return {};
-                pc_compat::translated_gfx::MaterializedGraphicsPso variant{};
-                const HRESULT hr = invoke(
-                    *mat, desktop.Get(), ObservedTranslatedPack(), weakLibrary.lock(),
-                    constSpec, base.root.Get(), *base.plan, arg, variant,
-                    MakeDeviceFatalHrCallback(desktop));
-                if (FAILED(hr) || !variant.pipeline || !variant.rootSignature || !variant.plan) return {};
-                return std::make_shared<Registry::TranslatedOverlay>(
-                    ToTranslatedOverlay(std::move(variant)));
-            };
-        };
-        if (hasPs && constSpec->desc.NumRenderTargets == 1u &&
-            Registry::AlternateRtvColorSpace(constSpec->desc.RTVFormats[0]) != DXGI_FORMAT_UNKNOWN) {
-            slot->SetColorSpaceFactory(makeVariantFactory(
-                [](LazyGfxMaterializer& mat, ID3D12Device* dev, PackCache& pk,
-                   const std::shared_ptr<TranslatedPipelineLibrary>& library,
-                   const std::shared_ptr<const LazyGfxSpec>& sp, ID3D12RootSignature* root,
-                   const auto& plan, DXGI_FORMAT fmt, auto& var, auto&& onFatal) {
-                    return mat.MaterializeColorSpaceVariant(
-                        dev, pk, library, sp, root, plan, fmt, var, onFatal);
-                }));
-        }
-        slot->SetTargetVariantFactory(makeVariantFactory(
-            [](LazyGfxMaterializer& mat, ID3D12Device* dev, PackCache& pk,
-               const std::shared_ptr<TranslatedPipelineLibrary>& library,
-               const std::shared_ptr<const LazyGfxSpec>& sp, ID3D12RootSignature* root,
-               const auto& plan, const Registry::GraphicsTargetSignature& sig, auto& var, auto&& onFatal) {
-                return mat.MaterializeTargetVariant(
-                    dev, pk, library, sp, root, plan, ToGfxTargetSignature(sig), var, onFatal);
-            }));
-        if (!isMesh) {
-            slot->SetRectListVariantFactory(makeVariantFactory(
-                [](LazyGfxMaterializer& mat, ID3D12Device* dev, PackCache& pk,
-                   const std::shared_ptr<TranslatedPipelineLibrary>& library,
-                   const std::shared_ptr<const LazyGfxSpec>& sp, ID3D12RootSignature* root,
-                   const auto& plan, const Registry::GraphicsTargetSignature* sig, auto& var, auto&& onFatal) {
-                    pc_compat::translated_gfx::GraphicsTargetSignature gfxSig{};
-                    const auto* ptr = sig ? &(gfxSig = ToGfxTargetSignature(*sig)) : nullptr;
-                    return mat.MaterializeRectListVariant(
-                        dev, pk, library, sp, root, plan, ptr, var, onFatal);
-                }));
-        }
-    }
-
-    if (!materializer) {
-        pack.NoteGfxSchedRejectPrep();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (self->pipelineRegistry->MarkIdleTrimHookRegistered()) {
-        std::weak_ptr<Registry> weakReg = self->pipelineRegistry;
-        std::weak_ptr<LazyGfxMaterializer> weakMatHook = materializer;
-        lib->RegisterIdleTrimHook(
-            self->pipelineRegistry.get(),
-            [weakReg, weakMatHook](uint64_t nowMs, bool force) {
-                if (!force && !pc_compat::translated_shader_cache::ColdPsoLruEvictionEnabled()) {
-                    return;
-                }
-                const uint64_t idleMs = force
-                    ? 0ull
-                    : pc_compat::translated_shader_cache::ColdPsoLruIdleThresholdMs();
-                const size_t minResident = force
-                    ? 0u
-                    : pc_compat::translated_shader_cache::ColdPsoLruMinResidentSlots();
-                const size_t maxEvict = force ? 0u : 128u;
-                if (const auto reg = weakReg.lock()) {
-                    const auto stats = reg->EvictColdOverlays(nowMs, idleMs, minResident, maxEvict);
-                    if (stats.evictedSlots > 0u && pc_compat::TraceEnabled()) {
-                        pc_compat::Trace(
-                            "[pc_compat][pso-lru-evict] residentBefore=%zu evictedSlots=%zu "
-                            "evictedPipelines=%zu idleMs=%llu minResident=%zu",
-                            stats.residentBefore, stats.evictedSlots, stats.evictedPipelines,
-                            static_cast<unsigned long long>(idleMs), minResident);
-                    }
-                }
-                if (const auto mat = weakMatHook.lock()) {
-                    mat->TrimIdleTemplateCache(nowMs, force);
-                }
-            });
-    }
-    const std::weak_ptr<LazyGfxMaterializer> weakMat = materializer;
-    const std::weak_ptr<TranslatedPipelineLibrary> weakLib = lib;
-    const std::weak_ptr<AsyncPsoCompiler> weakCompiler = compiler;
-    const std::weak_ptr<Registry::TranslatedOverlaySlot> weakSlot = slot;
-    ComPtr<ID3D12Device> desktopKeep = self->desktop;
-    if (!self->pipelineRegistry->AttachTranslatedLazyCompile(
-            titlePsoKey,
-            [weakMat, weakLib, weakCompiler, weakSlot, desktopKeep = std::move(desktopKeep),
-             constSpec, titlePsoKey](uint64_t attempt) mutable -> HRESULT {
-                if (pc_compat::TraceEnabled()) {
-                    char primaryHex[65]{}, psHex[65]{};
-                    device_detail::FormatSha256HexLower(constSpec->primaryEntry->sourceSha256.data(), primaryHex);
-                    if (constSpec->psEntry) {
-                        device_detail::FormatSha256HexLower(constSpec->psEntry->sourceSha256.data(), psHex);
-                    }
-                    const auto traceSlot = weakSlot.lock();
-                    pc_compat::Trace(
-                        "[pc_compat][gfx-demand] pso=%p overlay=%p attempt=%llu primary=%s ps=%s mesh=%u nRt=%u rtv0=%u dsv=%u topo=%u inputs=%zu",
-                        titlePsoKey, traceSlot.get(), static_cast<unsigned long long>(attempt),
-                        primaryHex, constSpec->psEntry ? psHex : "none", constSpec->isMesh ? 1u : 0u,
-                        constSpec->desc.NumRenderTargets, static_cast<UINT>(constSpec->desc.RTVFormats[0]),
-                        static_cast<UINT>(constSpec->desc.DSVFormat),
-                        static_cast<UINT>(constSpec->desc.PrimitiveTopologyType),
-                        constSpec->inputElements.size());
-                }
-                const auto mat = weakMat.lock();
-                if (!mat) {
-                    return E_FAIL;
-                }
-                const auto libRef = weakLib.lock();
-                const auto compRef = weakCompiler.lock();
-                const auto onFatal = MakeDeviceFatalHrCallback(desktopKeep);
-                return mat->MaterializeOnFirstBind(
-                    desktopKeep.Get(),
-                    ObservedTranslatedPack(),
-                    libRef,
-                    compRef,
-                    constSpec,
-                    [weakSlot, constSpec, attempt](HRESULT hr, pc_compat::translated_gfx::MaterializedGraphicsPso built) {
-                        if (SUCCEEDED(hr) && built.pipeline && built.rootSignature && built.plan) {
-                            if (const auto targetSlot = weakSlot.lock()) {
-                                targetSlot->PublishLazyOverlay(attempt, ToTranslatedOverlay(std::move(built)));
-                            }
-                            return;
-                        }
-                        if (const auto targetSlot = weakSlot.lock()) {
-                            targetSlot->FinishLazyCompileFailure(attempt, hr, device_detail::IsFatalDeviceFailureHr(hr));
-                        }
-                        static std::atomic<uint64_t> s_failLogCount{0ull};
-                        if (pc_compat::TraceEnabled() && pc_compat::ShouldSampleHotTrace(s_failLogCount)) {
-                            pc_compat::Trace(
-                                "[pc_compat][translated-gfx-compile-fail] isMesh=%u hasPs=%u ds1=%u nRt=%u rtv0=%u dsv=%u topo=%u hr=0x%08lX",
-                                constSpec->isMesh ? 1u : 0u, constSpec->psEntry ? 1u : 0u,
-                                constSpec->depthStencil.depthBounds ? 1u : 0u,
-                                constSpec->desc.NumRenderTargets, static_cast<UINT>(constSpec->desc.RTVFormats[0]),
-                                static_cast<UINT>(constSpec->desc.DSVFormat),
-                                static_cast<UINT>(constSpec->desc.PrimitiveTopologyType),
-                                static_cast<DWORD>(hr));
-                        }
-                    },
-                    onFatal,
-                    [weakSlot, weakCompiler, attempt](const std::wstring& key) {
-                        if (const auto target = weakSlot.lock()) {
-                            const auto jobKey = pc_compat::hash::Fnv1a64Bytes(
-                                key.data(), key.size() * sizeof(wchar_t));
-                            pc_compat::sync_diag::Note(pc_compat::sync_diag::GfxPendingKey,
-                                pc_compat::sync_diag::Ptr(target.get()), jobKey, attempt);
-                            return target->BindPendingPromotion(attempt, [weakCompiler, key] {
-                                if (const auto worker = weakCompiler.lock()) {
-                                    (void)worker->PriorityPromoteAtLeast(
-                                        key, pc_compat::translated_shader_cache::PsoCompilePriority::High);
-                                    worker->BoostExecutingWorker(key, true);
-                                }
-                            });
-                        }
-                        return false;
-                    });
-            },
-            slot.get())) {
-        pack.NoteGfxSchedRejectPrep();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    pack.NoteLazyRegistered();
-    return S_OK;
-}
-catch (...) {
-    return E_FAIL;
-}
-
-// Unified pack lookup, audit tracing, and rejection accounting shared by both
-// the fixed 0x2B0 stream fast path and generic subobject streams.
-HRESULT ResolveTranslatedGraphicsPackEntries(
-    ScarlettDevice* self,
-    bool isMesh,
-    const D3D12_SHADER_BYTECODE& primaryShader,
-    const D3D12_SHADER_BYTECODE& psShader,
-    bool psTagValid,
-    bool hasAmplificationShader,
-    bool hasUnsupportedStages,
-    const char* msAuditTag,
-    const char* vsAuditTag,
-    const char* psAuditTag,
-    const pc_compat::translated_shader_cache::PackIndexEntry*& outPrimaryEntry,
-    const pc_compat::translated_shader_cache::PackIndexEntry*& outPsEntry) noexcept
-{
-    outPrimaryEntry = nullptr;
-    outPsEntry = nullptr;
-    auto& pack = ObservedTranslatedPack();
-    if (!pack.IsLoaded()) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (isMesh) {
-        pack.NoteMsSchedAttempt();
-    }
-    if (hasAmplificationShader) {
-        pack.NoteGfxSchedRejectAs();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (hasUnsupportedStages || !primaryShader.pShaderBytecode || primaryShader.BytecodeLength < 32u) {
-        pack.NoteGfxSchedRejectStage();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    const bool hasPs = (psShader.BytecodeLength != 0u);
-    if (hasPs && (!psTagValid || !psShader.pShaderBytecode || psShader.BytecodeLength < 32u)) {
-        pack.NoteGfxSchedRejectStage();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    const uint32_t rejectMask = EffectiveTranslatedGraphicsRejectFeatureMask(self);
-    pc_compat::translated_shader_cache::ShaderAuditEntry audit{};
-    const pc_compat::translated_shader_cache::PackIndexEntry* psEntry = nullptr;
-    static const bool auditMissingPair = Enabled(L"PC_COMPAT_D3D12_SHADER_AUDIT");
-    const PackCache::LinkedMeshLookup linked{
-        hasPs ? psShader : D3D12_SHADER_BYTECODE{}, psEntry, auditMissingPair};
-    const auto* primaryEntry = pack.FindMatchingEntry(
-        isMesh ? pc_compat::translated_shader_cache::Stage::Mesh
-               : pc_compat::translated_shader_cache::Stage::Vertex,
-        primaryShader, rejectMask, &audit, isMesh ? &linked : nullptr);
-    if (!primaryEntry) {
-        TraceTranslatedShaderAudit(isMesh ? msAuditTag : vsAuditTag, audit);
-        pack.NoteGfxSchedRejectPackMiss();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (hasPs && !psEntry) {
-        psEntry = pack.FindMatchingEntry(
-            pc_compat::translated_shader_cache::Stage::Pixel,
-            psShader,
-            rejectMask,
-            &audit);
-        if (!psEntry) {
-            TraceTranslatedShaderAudit(psAuditTag, audit);
-            pack.NoteGfxSchedRejectPackMiss();
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-    }
-    outPrimaryEntry = primaryEntry;
-    outPsEntry = psEntry;
-    return S_OK;
-}
-
-// Allocates a pending graphics pipeline view and attaches its lazy translated
-// overlay, rolling back the allocation if scheduling fails.
-HRESULT CreateAndSchedulePendingTranslatedGraphicsPso(
-    ScarlettDevice* self,
-    ID3D12RootSignature* titleRoot,
-    uint8_t renderFlags,
-    const pc_compat::translated_shader_cache::PackIndexEntry* primaryEntry,
-    const pc_compat::translated_shader_cache::PackIndexEntry* psEntry,
-    bool isMesh,
-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& graphicsDesc,
-    pc_compat::translated_gfx::GraphicsDepthStencilState depthStencil,
-    REFIID iid,
-    void** out) noexcept
-{
-    HRESULT hr = pipeline_binding::GraphicsPipelineView::CreatePending(
-        *self->pipelineRegistry, titleRoot, titleRoot, iid, out, renderFlags);
-    if (SUCCEEDED(hr)) {
-        hr = ScheduleTranslatedGraphicsOverlayFromEntries(
-            self, primaryEntry, psEntry, isMesh, graphicsDesc, depthStencil, *out);
-        if (FAILED(hr)) {
-            static_cast<IUnknown*>(*out)->Release();
-            *out = nullptr;
-        }
-    }
-    return hr;
-}
-
 bool TryExtractDeserializedComputeDxbc(
     const void* desc,
-    std::vector<unsigned char>& outDxbc,
-    pc_compat::ComputeShaderInspection& outInspection) noexcept
+    std::vector<unsigned char>& outDxbc) noexcept
 {
     outDxbc.clear();
-    outInspection = {};
     if (!desc) {
         return false;
     }
@@ -1336,18 +701,15 @@ bool TryExtractDeserializedComputeDxbc(
                 if (std::memcmp(fullDxbc.data() + 24u, &totalSize, sizeof(totalSize)) != 0) {
                     continue;
                 }
-                const auto info = pc_compat::InspectComputeShaderContainer(
-                    {fullDxbc.data(), fullDxbc.size()});
-                if (info.hasValidDxbcHeader) {
+                if (pc_compat::InspectComputeShaderContainer(
+                        {fullDxbc.data(), fullDxbc.size()}).hasValidDxbcHeader) {
                     outDxbc = std::move(fullDxbc);
-                    outInspection = info;
                     return true;
                 }
             }
         }
     } catch (...) {
         outDxbc.clear();
-        outInspection = {};
     }
     return false;
 }
@@ -1361,18 +723,9 @@ static_assert(static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2)
 struct TranslatedScarlettSubobjectStream {
     std::vector<uint8_t> desktopBytes;
     ID3D12RootSignature* rootSignature = nullptr;
-    D3D12_SHADER_BYTECODE primaryShader{};
-    D3D12_SHADER_BYTECODE ps{};
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC graphicsDesc{};
-    pc_compat::translated_gfx::GraphicsDepthStencilState depthStencil;
     uint8_t renderFlags = 0u;
-    bool hasPrimaryShader = false;
-    bool isMesh = false;
-    bool hasAmplificationShader = false;
-    bool hasUnsupportedStages = false;
     bool hasComputeShader = false;
     bool hasAnyShader = false;
-    bool allShadersDesktopBytecode = true;
 };
 
 // GDKX 261000 gen9/d3d12_xs.h:12699-12711
@@ -1401,13 +754,8 @@ bool IsDesktopDxbcOrDxilBytecode(const D3D12_SHADER_BYTECODE& bc) noexcept
     }
     // DXBC also wraps stripped Scarlett shaders. Only desktop program chunks
     // with desktop-compatible bitcode can be sent to the host PSO compiler.
-    const auto info = pc_compat::InspectShaderBytecode(bc);
-    if (info.container == pc_compat::BytecodeContainerKind::Dxbc) {
-        return true;
-    }
-    return info.container == pc_compat::BytecodeContainerKind::Dxil &&
-        pc_compat::InspectComputeShader(bc).disposition ==
-            pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough;
+    return pc_compat::InspectComputeShader(bc).disposition ==
+        pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough;
 }
 
 struct SubobjectLayout {
@@ -1433,22 +781,17 @@ bool TranslateScarlettPipelineStateStream(
     constexpr D3D12_DEPTH_STENCILOP_DESC kDefaultStencilOp{
         D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
         D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
-    constexpr D3D12_RENDER_TARGET_BLEND_DESC kDefaultRtBlend{
-        FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
-        D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
-        D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
-    out.graphicsDesc.SampleMask = UINT_MAX;
-    out.graphicsDesc.SampleDesc = {1u, 0u};
-    out.graphicsDesc.RasterizerState = {
+    D3D12_BLEND_DESC blend{};
+    D3D12_RASTERIZER_DESC rasterizer{
         D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE,
         D3D12_DEFAULT_DEPTH_BIAS, D3D12_DEFAULT_DEPTH_BIAS_CLAMP, D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS,
         TRUE, FALSE, FALSE, 0u, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
-    out.graphicsDesc.DepthStencilState = {
+    D3D12_DEPTH_STENCIL_DESC depthStencilDesc{
         TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_LESS, FALSE,
         D3D12_DEFAULT_STENCIL_READ_MASK, D3D12_DEFAULT_STENCIL_WRITE_MASK,
         kDefaultStencilOp, kDefaultStencilOp};
-    out.graphicsDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    for (auto& rt : out.graphicsDesc.BlendState.RenderTarget) rt = kDefaultRtBlend;
+    DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
+    pc_compat::translated_gfx::GraphicsDepthStencilState depthStencil;
     constexpr SIZE_T kMaxStreamBytes = 64u * 1024u;
     if (!stream.pPipelineStateSubobjectStream || stream.SizeInBytes < sizeof(UINT) ||
         stream.SizeInBytes > kMaxStreamBytes) {
@@ -1524,7 +867,7 @@ bool TranslateScarlettPipelineStateStream(
         }
     };
     const auto copyRasterCommon = [&](const auto& rs) noexcept {
-        auto& dst = out.graphicsDesc.RasterizerState;
+        auto& dst = rasterizer;
         dst.FillMode = rs.FillMode;
         dst.CullMode = rs.CullMode;
         dst.FrontCounterClockwise = rs.FrontCounterClockwise;
@@ -1571,47 +914,32 @@ bool TranslateScarlettPipelineStateStream(
                 D3D12_SHADER_BYTECODE bc{};
                 std::memcpy(&bc, payloadPtr, sizeof(bc));
                 if (bc.BytecodeLength > 0u) {
+                    if (!IsDesktopDxbcOrDxilBytecode(bc)) return false;
                     out.hasAnyShader = true;
-                    if (!IsDesktopDxbcOrDxilBytecode(bc)) out.allShadersDesktopBytecode = false;
-                }
-                const bool nonEmpty = bc.pShaderBytecode && bc.BytecodeLength > 0u;
-                if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) {
-                    out.ps = bc;
-                    out.graphicsDesc.PS = bc;
-                } else if ((rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS || rawTag == 0x18u) && nonEmpty) {
-                    out.primaryShader = bc;
-                    out.hasPrimaryShader = true;
-                    out.isMesh = (rawTag == 0x18u);
-                    out.graphicsDesc.VS = bc;
-                } else if (rawTag == 0x17u && nonEmpty) {
-                    out.hasAmplificationShader = true;
-                } else if ((rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS ||
-                            rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS ||
-                            rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS) && nonEmpty) {
-                    out.hasUnsupportedStages = true;
-                } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS && nonEmpty) {
-                    out.hasComputeShader = true;
+                    if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) {
+                        out.hasComputeShader = true;
+                    }
                 }
                 if (!appendDesktop(desktopTag, &bc, sizeof(bc), payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER ||
                        rawTag == 0x65u || rawTag == 0x66u) {
                 if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER) {
-                    std::memcpy(&out.graphicsDesc.RasterizerState, payloadPtr, sizeof(D3D12_RASTERIZER_DESC));
+                    std::memcpy(&rasterizer, payloadPtr, sizeof(D3D12_RASTERIZER_DESC));
                 } else if (rawTag == 0x65u) {
                     D3D12_RASTERIZER_DESC1 rs1{};
                     std::memcpy(&rs1, payloadPtr, sizeof(rs1));
                     copyRasterCommon(rs1);
-                    out.graphicsDesc.RasterizerState.MultisampleEnable = rs1.MultisampleEnable;
-                    out.graphicsDesc.RasterizerState.AntialiasedLineEnable = rs1.AntialiasedLineEnable;
+                    rasterizer.MultisampleEnable = rs1.MultisampleEnable;
+                    rasterizer.AntialiasedLineEnable = rs1.AntialiasedLineEnable;
                 } else {
                     D3D12_RASTERIZER_DESC2 rs2{};
                     std::memcpy(&rs2, payloadPtr, sizeof(rs2));
                     copyRasterCommon(rs2);
-                    out.graphicsDesc.RasterizerState.MultisampleEnable =
+                    rasterizer.MultisampleEnable =
                         (rs2.LineRasterizationMode == D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_WIDE ||
                          rs2.LineRasterizationMode == D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW)
                             ? TRUE : FALSE;
-                    out.graphicsDesc.RasterizerState.AntialiasedLineEnable =
+                    rasterizer.AntialiasedLineEnable =
                         (rs2.LineRasterizationMode == D3D12_LINE_RASTERIZATION_MODE_ALPHA_ANTIALIASED)
                             ? TRUE : FALSE;
                 }
@@ -1624,77 +952,53 @@ bool TranslateScarlettPipelineStateStream(
                 if (rawTag == 0x64u) {
                     D3D12_DEPTH_STENCIL_DESC2 ds2{};
                     std::memcpy(&ds2, payloadPtr, sizeof(ds2));
-                    out.graphicsDesc.DepthStencilState = {
+                    depthStencilDesc = {
                         ds2.DepthEnable, ds2.DepthWriteMask, ds2.DepthFunc, ds2.StencilEnable,
                         ds2.FrontFace.StencilReadMask, ds2.FrontFace.StencilWriteMask,
                         {ds2.FrontFace.StencilFailOp, ds2.FrontFace.StencilDepthFailOp,
                          ds2.FrontFace.StencilPassOp, ds2.FrontFace.StencilFunc},
                         {ds2.BackFace.StencilFailOp, ds2.BackFace.StencilDepthFailOp,
                          ds2.BackFace.StencilPassOp, ds2.BackFace.StencilFunc}};
-                    out.depthStencil.depthBounds = ds2.DepthBoundsTestEnable != FALSE;
+                    depthStencil.depthBounds = ds2.DepthBoundsTestEnable != FALSE;
                     if (ds2.StencilEnable != FALSE &&
                         (ds2.FrontFace.StencilReadMask != ds2.BackFace.StencilReadMask ||
                          ds2.FrontFace.StencilWriteMask != ds2.BackFace.StencilWriteMask)) {
-                        out.depthStencil.backFaceMasks = {
+                        depthStencil.backFaceMasks = {
                             ds2.BackFace.StencilReadMask, ds2.BackFace.StencilWriteMask};
                     }
                 } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1) {
                     D3D12_DEPTH_STENCIL_DESC1 ds1{};
                     std::memcpy(&ds1, payloadPtr, sizeof(ds1));
-                    out.depthStencil.depthBounds = ds1.DepthBoundsTestEnable != FALSE;
-                    std::memcpy(&out.graphicsDesc.DepthStencilState, &ds1, sizeof(D3D12_DEPTH_STENCIL_DESC));
+                    depthStencil.depthBounds = ds1.DepthBoundsTestEnable != FALSE;
+                    std::memcpy(&depthStencilDesc, &ds1, sizeof(D3D12_DEPTH_STENCIL_DESC));
                 } else {
-                    std::memcpy(&out.graphicsDesc.DepthStencilState, payloadPtr, sizeof(D3D12_DEPTH_STENCIL_DESC));
+                    std::memcpy(&depthStencilDesc, payloadPtr, sizeof(D3D12_DEPTH_STENCIL_DESC));
                 }
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) {
                 D3D12_RT_FORMAT_ARRAY rts{};
                 std::memcpy(&rts, payloadPtr, sizeof(rts));
                 if (rts.NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) return false;
-                out.graphicsDesc.NumRenderTargets = rts.NumRenderTargets;
                 for (UINT i = 0u; i < rts.NumRenderTargets; ++i) {
                     rts.RTFormats[i] = TranslateScarlettPsoRtvFormat(self->desktop.Get(), rts.RTFormats[i]);
-                    out.graphicsDesc.RTVFormats[i] = rts.RTFormats[i];
                 }
                 for (UINT i = rts.NumRenderTargets; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
                     rts.RTFormats[i] = DXGI_FORMAT_UNKNOWN;
-                    out.graphicsDesc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
                 }
                 if (!appendDesktop(desktopTag, &rts, sizeof(rts), payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
                 DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
                 std::memcpy(&dsv, payloadPtr, sizeof(dsv));
                 dsv = TranslateScarlettPsoDsvFormat(dsv);
-                out.graphicsDesc.DSVFormat = dsv;
+                dsvFormat = dsv;
                 if (!appendDesktop(desktopTag, &dsv, sizeof(dsv), payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS) {
                 D3D12_PIPELINE_STATE_FLAGS psoFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
                 std::memcpy(&psoFlags, payloadPtr, sizeof(psoFlags));
                 psoFlags = device_detail::TranslateScarlettPipelineStateFlags(psoFlags);
-                out.graphicsDesc.Flags = psoFlags;
                 if (!appendDesktop(desktopTag, &psoFlags, sizeof(psoFlags), payloadAlign)) return false;
             } else {
-                switch (rawTag) {
-                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
-                    std::memcpy(&out.graphicsDesc.BlendState, payloadPtr, sizeof(out.graphicsDesc.BlendState)); break;
-                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
-                    std::memcpy(&out.graphicsDesc.SampleMask, payloadPtr, sizeof(out.graphicsDesc.SampleMask)); break;
-                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
-                    std::memcpy(&out.graphicsDesc.InputLayout, payloadPtr, sizeof(out.graphicsDesc.InputLayout)); break;
-                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
-                    std::memcpy(&out.graphicsDesc.IBStripCutValue, payloadPtr, sizeof(out.graphicsDesc.IBStripCutValue)); break;
-                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
-                    std::memcpy(&out.graphicsDesc.PrimitiveTopologyType, payloadPtr, sizeof(out.graphicsDesc.PrimitiveTopologyType)); break;
-                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:
-                    std::memcpy(&out.graphicsDesc.SampleDesc, payloadPtr, sizeof(out.graphicsDesc.SampleDesc)); break;
-                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
-                    std::memcpy(&out.graphicsDesc.NodeMask, payloadPtr, sizeof(out.graphicsDesc.NodeMask)); break;
-                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: {
-                    D3D12_STREAM_OUTPUT_DESC so{};
-                    std::memcpy(&so, payloadPtr, sizeof(so));
-                    if (so.NumEntries != 0u) out.hasUnsupportedStages = true;
-                    break;
-                }
-                default: break;
+                if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
+                    std::memcpy(&blend, payloadPtr, sizeof(blend));
                 }
                 if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) return false;
             }
@@ -1704,16 +1008,16 @@ bool TranslateScarlettPipelineStateStream(
         }
         offset = (nextOff <= srcBytes.size()) ? nextOff : srcBytes.size();
     }
-    if (!hasDepthStencilSubobject && out.graphicsDesc.DSVFormat == DXGI_FORMAT_UNKNOWN) {
+    if (!hasDepthStencilSubobject && dsvFormat == DXGI_FORMAT_UNKNOWN) {
         // D3D12 spec: omitted depth-stencil state defaults to DepthEnable=TRUE only when a DSV
         // format is present; when DSVFormat is UNKNOWN, depth testing/writing is disabled.
-        out.graphicsDesc.DepthStencilState.DepthEnable = FALSE;
-        out.graphicsDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        depthStencilDesc.DepthEnable = FALSE;
+        depthStencilDesc.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     }
-    out.renderFlags = ComputeScarlettPsoRenderFlags(out.graphicsDesc);
+    out.renderFlags = ComputeScarlettPsoRenderFlags(blend, rasterizer, depthStencilDesc.DepthWriteMask);
     if (hasDsOptions) {
         if (dsOptions.DepthBoundsDisable != FALSE) {
-            out.depthStencil.depthBounds = false;
+            depthStencil.depthBounds = false;
         }
         const bool hasUnmappedDsOptions =
             (dsOptions.BackFaceDisable != FALSE) ||
@@ -1747,10 +1051,9 @@ bool TranslateScarlettPipelineStateStream(
     }
     if (hasDepthStencilSubobject) {
         // Emit after the Xbox options have been read, so order cannot affect depth bounds.
-        // Keep the request for the translated path, which gates its own effective PSO state.
-        auto nativeDepthStencil = out.depthStencil;
-        GateGraphicsDepthStencilState(self->desktop.Get(), fast, nativeDepthStencil);
-        if (!nativeDepthStencil.AppendSubobject(out.graphicsDesc.DepthStencilState,
+        // Gate the native request after all Scarlett options have been applied.
+        GateGraphicsDepthStencilState(self->desktop.Get(), fast, depthStencil);
+        if (!depthStencil.AppendSubobject(depthStencilDesc,
                 [&]<class T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tag, const T& state) {
                     return appendDesktop(tag, &state, sizeof(T), alignof(T));
                 })) {
@@ -1760,80 +1063,50 @@ bool TranslateScarlettPipelineStateStream(
     return !out.desktopBytes.empty();
 }
 
-HRESULT CreateGenericTranslatedGraphicsStream(
+HRESULT CreateNativeScarlettPipelineStream(
     ScarlettDevice* self,
     const D3D12_PIPELINE_STATE_STREAM_DESC& stream,
-    bool forceDesktopPassthrough,
     void* callerAddr,
     REFIID iid,
     void** out)
 {
     TranslatedScarlettSubobjectStream translated{};
-    if (!TranslateScarlettPipelineStateStream(self, stream, translated)) {
+    if (!TranslateScarlettPipelineStateStream(self, stream, translated) || !translated.hasAnyShader) {
         return DXGI_ERROR_UNSUPPORTED;
     }
-    if (forceDesktopPassthrough || (translated.hasAnyShader && translated.allShadersDesktopBytecode)) {
-        ComPtr<ID3D12Device2> dev2;
-        if (SUCCEEDED(self->desktop.As(&dev2)) && dev2) {
-            D3D12_PIPELINE_STATE_STREAM_DESC desktopStream{};
-            desktopStream.SizeInBytes = translated.desktopBytes.size();
-            desktopStream.pPipelineStateSubobjectStream = translated.desktopBytes.data();
-            ComPtr<ID3D12PipelineState> nativePso;
-            const bool wrapGraphics = !translated.hasComputeShader && self->pipelineRegistry != nullptr;
-            auto** nativeOut = wrapGraphics ? reinterpret_cast<void**>(nativePso.GetAddressOf()) : out;
-            HRESULT hr = device_detail::CreateWithOomRetry(
-                self, "CreateGraphicsStreamX(translated_stream)", callerAddr,
-                [&]() {
-                    queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
-                    nativePso.Reset();
-                    if (!wrapGraphics && out) {
-                        *out = nullptr;
-                    }
-                    return dev2->CreatePipelineState(
-                        &desktopStream,
-                        wrapGraphics ? __uuidof(ID3D12PipelineState) : iid,
-                        nativeOut);
-                });
-            if (SUCCEEDED(hr)) {
-                if (wrapGraphics) {
-                    hr = pipeline_binding::GraphicsPipelineView::Create(
-                        *self->pipelineRegistry, nativePso.Get(),
-                        translated.rootSignature, translated.rootSignature,
-                        iid, out,
-                        translated.renderFlags);
-                }
-                return hr;
-            }
-            if (forceDesktopPassthrough || device_detail::IsFatalDeviceFailureHr(hr) || hr == E_OUTOFMEMORY) {
-                return hr;
-            }
-        } else if (forceDesktopPassthrough) {
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-    }
-    if (!self->pipelineRegistry || translated.hasComputeShader || !AsyncTranslatedPsoEnabled()) {
+    ComPtr<ID3D12Device2> dev2;
+    if (FAILED(self->desktop.As(&dev2)) || !dev2) {
         return DXGI_ERROR_UNSUPPORTED;
     }
-    const pc_compat::translated_shader_cache::PackIndexEntry* primaryEntry = nullptr;
-    const pc_compat::translated_shader_cache::PackIndexEntry* psEntry = nullptr;
-    const HRESULT packHr = ResolveTranslatedGraphicsPackEntries(
-        self,
-        translated.isMesh,
-        translated.hasPrimaryShader ? translated.primaryShader : D3D12_SHADER_BYTECODE{},
-        translated.ps,
-        /*psTagValid=*/true,
-        translated.hasAmplificationShader,
-        translated.hasUnsupportedStages,
-        "generic-MS", "generic-VS", "generic-PS",
-        primaryEntry,
-        psEntry);
-    if (FAILED(packHr)) {
-        return packHr;
+
+    const D3D12_PIPELINE_STATE_STREAM_DESC desktopStream{
+        translated.desktopBytes.size(), translated.desktopBytes.data()};
+    ComPtr<ID3D12PipelineState> nativePso;
+    const bool wrapGraphics = !translated.hasComputeShader && self->pipelineRegistry != nullptr;
+    auto** nativeOut = wrapGraphics ? reinterpret_cast<void**>(nativePso.GetAddressOf()) : out;
+    const HRESULT hr = device_detail::CreateWithOomRetry(
+        self, "CreateGraphicsStreamX(translated_stream)", callerAddr,
+        [&]() {
+            queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
+            nativePso.Reset();
+            if (!wrapGraphics) {
+                *out = nullptr;
+            }
+            return dev2->CreatePipelineState(
+                &desktopStream,
+                wrapGraphics ? __uuidof(ID3D12PipelineState) : iid,
+                nativeOut);
+        });
+    if (FAILED(hr)) {
+        *out = nullptr;
+        return hr;
     }
-    return CreateAndSchedulePendingTranslatedGraphicsPso(
-        self, translated.rootSignature, translated.renderFlags,
-        primaryEntry, psEntry, translated.isMesh,
-        translated.graphicsDesc, translated.depthStencil, iid, out);
+    if (wrapGraphics) {
+        return pipeline_binding::GraphicsPipelineView::Create(
+            *self->pipelineRegistry, nativePso.Get(),
+            translated.rootSignature, translated.rootSignature, iid, out, translated.renderFlags);
+    }
+    return hr;
 }
 
 } // namespace
@@ -1925,6 +1198,54 @@ bool ScarlettDevice::TryUnwrapComputePageable(
     return true;
 }
 
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+namespace {
+
+namespace owned_cs = pc_compat::translated_shader_cache::owned_cpp_compute;
+
+enum StandardComputeCounter : std::uint32_t {
+    StandardEntered, StandardSelectedSource, StandardNativeFromSource, StandardNativeFromCaller,
+    StandardCallerDescriptorUnchanged, StandardLower, StandardCompile, StandardValidate,
+    StandardProxyPublished, StandardCount
+};
+constexpr std::uint32_t kUseOwnedComputeSource = 1;
+constexpr std::uint32_t kUseCallerComputeSource = 2;
+
+// This opt-in is an explicit per-call capability owned by the in-process
+// fixture. It is not a guest shader convention, hash scanner or env toggle.
+struct StandardComputeFixture {
+    ScarlettDevice* device;
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC* descriptor;
+    std::uint32_t* counts;
+    bool useOwnedSource;
+    bool pending = true;
+};
+thread_local StandardComputeFixture* standardComputeFixture = nullptr;
+
+struct StandardComputeLease {
+    explicit StandardComputeLease(StandardComputeFixture& fixture) noexcept { standardComputeFixture = &fixture; }
+    ~StandardComputeLease() { standardComputeFixture = nullptr; }
+    StandardComputeLease(const StandardComputeLease&) = delete;
+    StandardComputeLease& operator=(const StandardComputeLease&) = delete;
+};
+
+bool ExactOwnedBytes(const void* data, std::size_t size, std::size_t expectedSize,
+                     std::string_view expectedSha) noexcept
+{
+    if (!data || size != expectedSize) return false;
+    char digest[65]{};
+    pc_compat::FormatHexLower(pc_compat::ComputeSha256Array(data, size), digest);
+    return expectedSha == digest;
+}
+
+constexpr std::string_view kOwnedFixtureShaderSha =
+    "4e9cc4ef39098842f777219e293f226cf7d33f9bcb89916c781f21f344faedfa";
+constexpr std::string_view kOwnedFixtureRootSha =
+    "3db18dd1eb35e5aaab15162649196b12815bafea8aad7722b7c2c2ecc2d2f811";
+
+} // namespace
+#endif
+
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
     ScarlettDevice* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID iid, void** out)
 {
@@ -1938,25 +1259,74 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
             effectiveDesc = &sanitized;
         }
     }
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+    auto* fixture = standardComputeFixture;
+    if (!fixture || !fixture->pending || fixture->device != self || fixture->descriptor != desc ||
+        !IsEqualIID(iid, __uuidof(ID3D12PipelineState))) {
+        fixture = nullptr;
+    }
+    std::optional<owned_cs::CompiledTrialRecipe> ownedRecipe;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC ownedDesc{};
+    if (fixture) {
+        fixture->pending = false;
+        if (out) *out = nullptr;
+        ++fixture->counts[StandardEntered];
+        if (fixture->useOwnedSource) {
+            ++fixture->counts[StandardSelectedSource];
+            auto& recipe = ownedRecipe.emplace();
+            const HRESULT ownedHr = owned_cs::CompileFixedRecipe(recipe);
+            fixture->counts[StandardLower] = recipe.lowerCalls;
+            fixture->counts[StandardCompile] = recipe.compileCalls;
+            fixture->counts[StandardValidate] = recipe.validateCalls;
+            if (ownedHr != S_OK) return FAILED(ownedHr) ? ownedHr : E_FAIL;
+            if (!ExactOwnedBytes(recipe.signedDxil.data(), recipe.signedDxil.size(), 3136, kOwnedFixtureShaderSha) ||
+                !ExactOwnedBytes(recipe.serializedRoot.data(), recipe.serializedRoot.size(), 148, kOwnedFixtureRootSha))
+                return E_FAIL;
+            ownedDesc = *effectiveDesc;
+            ownedDesc.CS = {recipe.signedDxil.data(), recipe.signedDxil.size()};
+            effectiveDesc = &ownedDesc;
+        }
+    }
+#endif
+    pc_compat::ComputeShaderInspection inspection{};
+    if (effectiveDesc && effectiveDesc->CS.pShaderBytecode && effectiveDesc->CS.BytecodeLength) {
+        try {
+            inspection = pc_compat::InspectComputeShader(effectiveDesc->CS);
+        } catch (const std::bad_alloc&) {
+            if (out) *out = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        if (inspection.disposition != pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough) {
+            if (out) *out = nullptr;
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+    }
     ComPtr<ID3D12PipelineState> nativePso;
     HRESULT hr = device_detail::CreateWithOomRetry(
         self, "CreateComputePipelineState", _ReturnAddress(),
         [&]() {
             queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
             nativePso.Reset();
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+            if (fixture) {
+                if (effectiveDesc == &ownedDesc) {
+                    ++fixture->counts[StandardNativeFromSource];
+                } else {
+                    ++fixture->counts[StandardNativeFromCaller];
+                    if (effectiveDesc == desc) ++fixture->counts[StandardCallerDescriptorUnchanged];
+                }
+            }
+#endif
             return self->desktop->CreateComputePipelineState(
                 effectiveDesc, IID_PPV_ARGS(nativePso.GetAddressOf()));
         });
     if (SUCCEEDED(hr) && nativePso) {
         hr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out, desc, self->computeRegistry);
-    } else if (out) {
-        *out = nullptr;
+    } else {
+        if (out) *out = nullptr;
+        if (SUCCEEDED(hr)) return E_FAIL;
     }
     if (SUCCEEDED(hr) && out && *out) {
-        pc_compat::ComputeShaderInspection inspection{};
-        if (desc && desc->CS.pShaderBytecode && desc->CS.BytecodeLength) {
-            inspection = pc_compat::InspectComputeShader(desc->CS);
-        }
         hr = RegisterComputePipelineObject(
             self, *out, desc ? desc->pRootSignature : nullptr, false, false, &inspection, 0x58u,
             nullptr, {}, nativePso.Get());
@@ -1980,6 +1350,64 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
     return hr;
 }
 
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+// Private candidate-only acceptance entry. The fixture constructs an ordinary
+// legal desktop descriptor and calls ID3D12Device::CreateComputePipelineState
+// on this module's own compatibility device. It never arms an arbitrary title
+// request, guesses binding metadata, or changes the existing ABI slots.
+extern "C" __declspec(dllexport) HRESULT WINAPI BoxPcXsRunStandardComputeFixtureV1(
+    ID3D12Device* wrappedDevice, std::uint32_t mode, const D3D12_SHADER_BYTECODE* shader,
+    const D3D12_SHADER_BYTECODE* rootBlob, std::uint32_t* counters, std::uint32_t capacity,
+    ID3D12RootSignature** outRoot, ID3D12PipelineState** outNative) noexcept
+{
+    if (outRoot) *outRoot = nullptr;
+    if (outNative) *outNative = nullptr;
+    if (!wrappedDevice || !shader || !rootBlob || !counters || capacity < StandardCount ||
+        !outRoot || !outNative || standardComputeFixture ||
+        (mode != kUseOwnedComputeSource && mode != kUseCallerComputeSource))
+        return E_INVALIDARG;
+    for (std::uint32_t i = 0; i < StandardCount; ++i) counters[i] = 0u;
+    if (!ExactOwnedBytes(shader->pShaderBytecode, shader->BytecodeLength, 3136, kOwnedFixtureShaderSha) ||
+        !ExactOwnedBytes(rootBlob->pShaderBytecode, rootBlob->BytecodeLength, 148, kOwnedFixtureRootSha))
+        return E_INVALIDARG;
+
+    // First check the slot before treating the explicit fixture's COM device
+    // as the implementation type. There are no calls on a foreign backend.
+    const auto* vtable = *reinterpret_cast<const FARPROC* const*>(wrappedDevice);
+    if (!vtable || vtable != GetScarlettDeviceVTable() ||
+        vtable[0x58 / sizeof(FARPROC)] != std::bit_cast<FARPROC>(&ScarlettDevice::CreateComputePipelineState))
+        return E_INVALIDARG;
+    auto* self = reinterpret_cast<ScarlettDevice*>(wrappedDevice);
+    if (!self->desktop || !self->computeRegistry) return E_INVALIDARG;
+
+    ComPtr<ID3D12RootSignature> root;
+    HRESULT hr = self->desktop->CreateRootSignature(0u, rootBlob->pShaderBytecode,
+        rootBlob->BytecodeLength, IID_PPV_ARGS(root.GetAddressOf()));
+    if (hr != S_OK || !root) return FAILED(hr) ? hr : E_FAIL;
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = root.Get();
+    desc.CS = *shader;
+    StandardComputeFixture fixture{self, &desc, counters, mode == kUseOwnedComputeSource};
+    ComPtr<ID3D12PipelineState> proxy;
+    {
+        StandardComputeLease lease(fixture);
+        hr = wrappedDevice->CreateComputePipelineState(&desc, IID_PPV_ARGS(proxy.GetAddressOf()));
+    }
+    if (hr != S_OK || !proxy || fixture.pending) return FAILED(hr) ? hr : E_FAIL;
+    ID3D12Pageable* rawNative = nullptr;
+    if (!ScarlettDevice::TryUnwrapComputePageable(proxy.Get(), rawNative) || !rawNative)
+        return E_FAIL;
+    ComPtr<ID3D12PipelineState> native;
+    hr = rawNative->QueryInterface(IID_PPV_ARGS(native.GetAddressOf()));
+    if (hr != S_OK || !native) return FAILED(hr) ? hr : E_FAIL;
+    ++counters[StandardProxyPublished];
+    *outRoot = root.Detach();
+    *outNative = native.Detach();
+    return S_OK;
+}
+#endif
+
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineStateX(
     ScarlettDevice* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
     UINT numExtendedDescs, const void* extendedDescs, REFIID iid, void** out)
@@ -1995,44 +1423,24 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineStateX(
     if (FAILED(extensionHr)) return extensionHr;
     void* const callerAddr = _ReturnAddress();
     const uint64_t callerRva = static_cast<uint64_t>(ResolveCallerRva(callerAddr));
-    const bool translatedPackLoaded = ObservedTranslatedPack().IsLoaded();
-    {
-        if (translatedPackLoaded) {
-            const HRESULT asyncHr = TryCreateAsyncTranslatedCompute(self, *desc, 0x1F0u, iid, out);
-            if (asyncHr != S_FALSE) {
-                return asyncHr;
-            }
-        }
-        pc_compat::ComputeTranslationResult tr{};
-        size_t rootBlobSize = 0u;
-        const HRESULT hr = TryCreateTranslatedComputeFallback(
-            self, *desc, 0x1F0u, "CreateComputePipelineStateX(translated)",
-            callerAddr, callerRva, iid, out, tr, &rootBlobSize);
-        if (translatedPackLoaded) {
-            static std::atomic<uint64_t> packHits{0};
-            static std::atomic<uint64_t> packFallbacks{0};
-            TraceTranslatedPack("0x1F0", tr.usedTranslatedShaderCache ? "hit" : "fallback",
-                hr, tr.usedTranslatedShaderCache ? packHits : packFallbacks);
-        }
-        if (pc_compat::TraceEnabled()) {
-            char hashHex[33]{};
-            FormatComputeHashHex(tr.inspection.hasHashChunk, tr.inspection.shaderHash, hashHex);
-            pc_compat::Trace(
-                "[pc_compat] Scarlett compute translation pso=%p root=%p size=%zu fmt=%u disp=%u "
-                "repl=%u rs=%u rsBlob=%zu hash=%s -> 0x%08lX",
-                *out, desc->pRootSignature,
-                desc->CS.BytecodeLength,
-                static_cast<UINT>(tr.inspection.format),
-                static_cast<UINT>(tr.inspection.disposition),
-                tr.usedTranslatedShaderCache ? 1u : 0u,
-                tr.synthesizedRootSignature ? 1u : 0u,
-                rootBlobSize,
-                hashHex,
-                static_cast<DWORD>(hr));
-        }
-        return hr;
+    pc_compat::ComputeTranslationResult tr{};
+    size_t rootBlobSize = 0u;
+    const HRESULT hr = TryCreateNativeComputeX(
+        self, *desc, 0x1F0u, "CreateComputePipelineStateX",
+        callerAddr, callerRva, iid, out, tr, &rootBlobSize);
+    if (pc_compat::TraceEnabled()) {
+        char hashHex[33]{};
+        FormatComputeHashHex(tr.inspection.hasHashChunk, tr.inspection.shaderHash, hashHex);
+        pc_compat::Trace(
+            "[pc_compat] Scarlett compute pipeline 0x1F0 pso=%p root=%p size=%zu fmt=%u disp=%u "
+            "rs=%u rsBlob=%zu hash=%s -> 0x%08lX",
+            *out, desc->pRootSignature, desc->CS.BytecodeLength,
+            static_cast<UINT>(tr.inspection.format),
+            static_cast<UINT>(tr.inspection.disposition),
+            tr.synthesizedRootSignature ? 1u : 0u, rootBlobSize,
+            hashHex, static_cast<DWORD>(hr));
     }
-
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
@@ -2045,57 +1453,37 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
     if (!desc || !*desc) {
         return E_INVALIDARG;
     }
-    const bool translatedPackLoaded = ObservedTranslatedPack().IsLoaded();
+    std::vector<unsigned char> extractedDxbc;
+    if (!TryExtractDeserializedComputeDxbc(desc, extractedDxbc)) {
+        return E_NOTIMPL;
+    }
     void* const callerAddr = _ReturnAddress();
     const uint64_t callerRva = static_cast<uint64_t>(ResolveCallerRva(callerAddr));
-    std::vector<unsigned char> extractedDxbc;
-    pc_compat::ComputeShaderInspection extractedInfo{};
-    if (!TryExtractDeserializedComputeDxbc(desc, extractedDxbc, extractedInfo)) {
-        return E_NOTIMPL;
-    }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC translatedDesc{};
-    translatedDesc.pRootSignature = *desc;
-    translatedDesc.CS = {extractedDxbc.data(), extractedDxbc.size()};
-    if (translatedPackLoaded) {
-        const HRESULT asyncHr =
-            TryCreateAsyncTranslatedCompute(self, translatedDesc, 0x218u, iid, out, &extractedInfo);
-        if (asyncHr != S_FALSE) {
-            return asyncHr;
-        }
-    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC nativeDesc{};
+    nativeDesc.pRootSignature = *desc;
+    nativeDesc.CS = {extractedDxbc.data(), extractedDxbc.size()};
     pc_compat::ComputeTranslationResult tr{};
-    bool regFailed = false;
-    const HRESULT trHr = TryCreateTranslatedComputeFallback(
-        self, translatedDesc, 0x218u, "DeserializeComputePipelineStateX(translated)",
-        callerAddr, callerRva, iid, out, tr, nullptr, &regFailed);
-    if (regFailed) {
-        return trHr;
-    }
-    if (FAILED(trHr) || !*out) {
-        // Return E_NOTIMPL on miss so the title falls back to 0x1F0 container creation.
+    const HRESULT hr = TryCreateNativeComputeX(
+        self, nativeDesc, 0x218u, "DeserializeComputePipelineStateX",
+        callerAddr, callerRva, iid, out, tr);
+    // Preserve the guest fallback to slot 0x1F0, not a synthetic identity.
+    if (hr == DXGI_ERROR_UNSUPPORTED &&
+        tr.inspection.disposition != pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough) {
         return E_NOTIMPL;
     }
-    if (translatedPackLoaded) {
-        static std::atomic<uint64_t> packHits{0};
-        static std::atomic<uint64_t> packFallbacks{0};
-        TraceTranslatedPack("0x218", tr.usedTranslatedShaderCache ? "hit" : "replacement",
-            trHr, tr.usedTranslatedShaderCache ? packHits : packFallbacks);
-    }
-    static std::atomic<UINT> s_deser218CatalogHits{0};
-    if (pc_compat::TraceEnabled()) {
-        const UINT hitSeq = s_deser218CatalogHits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (SUCCEEDED(hr) && pc_compat::TraceEnabled()) {
+        static std::atomic<UINT> s_deser218NativeHits{0};
+        const UINT hitSeq = s_deser218NativeHits.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (hitSeq <= 256u) {
             char hashHex[33]{};
             FormatComputeHashHex(tr.inspection.hasHashChunk, tr.inspection.shaderHash, hashHex);
             pc_compat::Trace(
-                "[pc_compat] Scarlett compute deserialize 0x218 pso=%p root=%p mock=0 repl=%u "
+                "[pc_compat] Scarlett compute deserialize 0x218 native pso=%p root=%p "
                 "hash=%s -> 0x%08lX (hit=%u)",
-                *out, *desc, tr.usedTranslatedShaderCache ? 1u : 0u,
-                hashHex,
-                static_cast<DWORD>(trHr), hitSeq);
+                *out, *desc, hashHex, static_cast<DWORD>(hr), hitSeq);
         }
     }
-    return trHr;
+    return hr;
 }
 
 // The Xbox entry creates a derived PSO from a source and state overrides.
@@ -2130,85 +1518,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateGraphicsStreamX(
     if (self->pipelineRegistry && !IsEqualIID(iid, __uuidof(ID3D12PipelineState))) {
         return E_NOINTERFACE;
     }
-    if (stream->SizeInBytes != 0x2B0u) {
-        return CreateGenericTranslatedGraphicsStream(
-            self, *stream, false, callerAddr, iid, out);
-    }
-    const auto bytes = static_cast<const unsigned char*>(stream->pPipelineStateSubobjectStream);
-    const auto read = [bytes]<typename T>(size_t offset, T& value) {
-        std::memcpy(&value, bytes + offset, sizeof(value));
-    };
-    UINT rootTag = UINT_MAX, formatsTag = UINT_MAX, depthTag = UINT_MAX;
-    UINT depthStateTag = UINT_MAX;
-    read(0, rootTag);
-    read(0x210, depthStateTag);
-    read(0x280, formatsTag);
-    read(0x2A8, depthTag);
-    if (rootTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE ||
-        (depthStateTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL &&
-         depthStateTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1) ||
-        formatsTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS ||
-        depthTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
-        return CreateGenericTranslatedGraphicsStream(
-            self, *stream, false, callerAddr, iid, out);
-    }
-    D3D12_SHADER_BYTECODE vs{}, ps{};
-    read(0x18, vs);
-    read(0x30, ps);
-    if (IsDesktopDxbcOrDxilBytecode(vs) &&
-        (ps.BytecodeLength == 0u || IsDesktopDxbcOrDxilBytecode(ps))) {
-        const HRESULT nativeHr = CreateGenericTranslatedGraphicsStream(
-            self, *stream, true, callerAddr, iid, out);
-        if (SUCCEEDED(nativeHr) || device_detail::IsFatalDeviceFailureHr(nativeHr) || nativeHr == E_OUTOFMEMORY) {
-            return nativeHr;
-        }
-    }
-    if (!self->pipelineRegistry || !AsyncTranslatedPsoEnabled()) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    ID3D12RootSignature* titleRoot = nullptr;
-    UINT vsTag = UINT_MAX;
-    UINT psTag = UINT_MAX;
-    read(8, titleRoot);
-    read(0x10u, vsTag);
-    read(0x28u, psTag);
-    const bool isMesh = (vsTag == kScarlettGraphicsStreamMeshTag);
-    const bool isVs = (vsTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS);
-    const pc_compat::translated_shader_cache::PackIndexEntry* primaryEntry = nullptr;
-    const pc_compat::translated_shader_cache::PackIndexEntry* psEntry = nullptr;
-    const HRESULT packHr = ResolveTranslatedGraphicsPackEntries(
-        self,
-        isMesh,
-        vs,
-        ps,
-        /*psTagValid=*/(psTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS),
-        /*hasAmplificationShader=*/false,
-        /*hasUnsupportedStages=*/(!isMesh && !isVs),
-        "0x2B0-MS", "0x2B0-VS", "0x2B0-PS",
-        primaryEntry,
-        psEntry);
-    if (FAILED(packHr)) {
-        return packHr;
-    }
-    auto& pack = ObservedTranslatedPack();
-    const auto parsed = pc_compat::ParseScarlettGraphicsPipelineStream(*stream);
-    if (FAILED(parsed.parseStatus)) {
-        pack.NoteGfxSchedRejectParse();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (parsed.isAmplificationShader && parsed.graphicsDesc.HS.BytecodeLength != 0u) {
-        pack.NoteGfxSchedRejectAs();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (parsed.graphicsDesc.GS.BytecodeLength != 0u || parsed.graphicsDesc.HS.BytecodeLength != 0u ||
-        parsed.graphicsDesc.DS.BytecodeLength != 0u || parsed.graphicsDesc.StreamOutput.NumEntries != 0u) {
-        pack.NoteGfxSchedRejectStage();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    return CreateAndSchedulePendingTranslatedGraphicsPso(
-        self, titleRoot, ExtractScarlett2B0StreamRenderFlags(*stream),
-        primaryEntry, psEntry, isMesh, parsed.graphicsDesc,
-        {parsed.depthBoundsTestEnable, std::nullopt}, iid, out);
+    return CreateNativeScarlettPipelineStream(self, *stream, callerAddr, iid, out);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeGraphicsPipelineStateX(
@@ -2218,7 +1528,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeGraphicsPipelineStateX(
         return E_POINTER;
     }
     *out = nullptr;
-    // Ask the title for the full stream so the translated pack lookup has shader bytecode.
+    // The serialized Scarlett graphics PSO has no supported native representation.
     return desc ? E_NOTIMPL : E_INVALIDARG;
 }
 

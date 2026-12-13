@@ -170,7 +170,7 @@ struct AtomicStageTiming {
     }
 };
 
-// PackCache::PrimeStaticSamplers() deterministically populates the driver's
+// Priming static samplers deterministically populates the driver's
 // process-local static sampler table in canonical pack order at device startup,
 // so cross-process .psolib reuse for static-sampler PSOs is safe on all verified
 // adapters (including NVIDIA) unless explicitly disabled via
@@ -286,6 +286,15 @@ struct MappedFile {
     FileHandle mapping;
     std::byte* data = nullptr;
     size_t size = 0;
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+    // For a borrowed snapshot data remains null: only a real MapView is
+    // unmapped. The aliasing owner keeps the complete validated record alive.
+    std::shared_ptr<const std::uint8_t> recordBytes;
+    [[nodiscard]] const std::byte* ReadData() const noexcept
+    {
+        return recordBytes ? reinterpret_cast<const std::byte*>(recordBytes.get()) : data;
+    }
+#endif
 
     ~MappedFile()
     {
@@ -574,235 +583,7 @@ bool AdvanceStreamSubobject(const std::byte* base, size_t totalBytes, size_t& of
     return true;
 }
 
-bool ParseHexSha256(std::string_view hex, std::array<uint8_t, 32>& out) noexcept
-{
-    if (hex.size() != 64u) {
-        return false;
-    }
-    auto nibble = [](char c) noexcept -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    for (size_t i = 0u; i < 32u; ++i) {
-        const int hi = nibble(hex[2u * i]);
-        const int lo = nibble(hex[2u * i + 1u]);
-        if (hi < 0 || lo < 0) {
-            return false;
-        }
-        out[i] = static_cast<uint8_t>((hi << 4) | lo);
-    }
-    return true;
-}
-
-// File-boundary formatting only: internal history keys are raw sha256 bytes.
-std::string ComputeUsageKey(const std::array<uint8_t, 32>& sha)
-{
-    static constexpr char hex[] = "0123456789abcdef";
-    std::string key;
-    key.reserve(64u);
-    for (auto b : sha) {
-        key.push_back(hex[b >> 4u]);
-        key.push_back(hex[b & 15u]);
-    }
-    return key;
-}
-
 } // namespace
-
-struct Sha256KeyHash {
-    size_t operator()(const std::array<uint8_t, 32>& key) const noexcept
-    {
-        return static_cast<size_t>(detail::Fnv1a64Update(
-            detail::kFnv1a64OffsetBasis, key.data(), key.size()));
-    }
-};
-
-// Shared persisted usage book. Loading is immutable; observations are flushed
-// independently of large driver-library snapshots, including during a compile stall.
-struct WarmPipelineUsageBook {
-    std::filesystem::path path;
-    bool writable = false;
-    std::unordered_set<std::array<uint8_t, 32>, Sha256KeyHash> loaded; // Immutable after Open().
-    std::mutex mutex;
-    std::unordered_set<std::array<uint8_t, 32>, Sha256KeyHash> observed; // Protected by mutex.
-    uint64_t generation = 0; // Protected by mutex.
-    std::mutex saveMutex;
-    uint64_t savedGeneration = 0; // Protected by saveMutex.
-
-    void Load() noexcept
-    try
-    {
-        if (path.empty()) {
-            return;
-        }
-        FileHandle file;
-        file.value = CreateFileW(
-            path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file.value == INVALID_HANDLE_VALUE) {
-            return;
-        }
-        LARGE_INTEGER length{};
-        if (!GetFileSizeEx(file.value, &length) || length.QuadPart <= 0 ||
-            static_cast<uint64_t>(length.QuadPart) > kMaxComputeHistoryFileBytes) {
-            return;
-        }
-        std::string content(static_cast<size_t>(length.QuadPart), '\0');
-        DWORD totalRead = 0u;
-        while (totalRead < content.size()) {
-            DWORD chunk = 0u;
-            if (!ReadFile(file.value, content.data() + totalRead,
-                          static_cast<DWORD>(content.size() - totalRead), &chunk, nullptr) ||
-                chunk == 0u) {
-                break;
-            }
-            totalRead += chunk;
-        }
-        content.resize(totalRead);
-        size_t pos = 0u;
-        while (pos < content.size() && loaded.size() < kMaxComputeHistoryEntries) {
-            const size_t eol = content.find('\n', pos);
-            if (eol == std::string::npos) {
-                // An interrupted append may have left an unterminated record.
-                break;
-            }
-            size_t end = eol;
-            while (end > pos && (content[end - 1u] == '\r' || content[end - 1u] == ' ' || content[end - 1u] == '\t')) {
-                --end;
-            }
-            size_t start = pos;
-            while (start < end && (content[start] == ' ' || content[start] == '\t')) {
-                ++start;
-            }
-            std::array<uint8_t, 32> sha{};
-            if (ParseHexSha256(std::string_view(content).substr(start, end - start), sha)) {
-                loaded.insert(sha);
-                observed.insert(sha);
-            }
-            pos = eol + 1u;
-        }
-    }
-    catch (...) {
-    }
-
-    HRESULT Save() noexcept
-    try
-    {
-        const std::lock_guard saveLock(saveMutex);
-        if (!writable) {
-            return S_FALSE;
-        }
-        std::vector<std::string> lines;
-        uint64_t writtenGen = 0;
-        {
-            const std::lock_guard lock(mutex);
-            if (generation == savedGeneration) {
-                return S_FALSE;
-            }
-            writtenGen = generation;
-            lines.reserve(observed.size());
-            for (const auto& entry : observed) {
-                lines.push_back(ComputeUsageKey(entry));
-            }
-        }
-        std::sort(lines.begin(), lines.end());
-        std::string payload;
-        payload.reserve(lines.size() * 136u);
-        for (const auto& line : lines) {
-            payload.append(line);
-            payload.push_back('\n');
-        }
-        std::error_code error;
-        std::filesystem::create_directories(path.parent_path(), error);
-        if (error) {
-            return HRESULT_FROM_WIN32(error.value());
-        }
-        static std::atomic<uint64_t> warmTempSeq{0};
-        TemporaryFile temp;
-        temp.path = path;
-        temp.path += L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
-            std::to_wstring(GetTickCount64()) + L"." +
-            std::to_wstring(warmTempSeq.fetch_add(1, std::memory_order_relaxed)) + L".tmp";
-        {
-            FileHandle out;
-            out.value = CreateFileW(
-                temp.path.c_str(), GENERIC_WRITE, 0,
-                nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (out.value == INVALID_HANDLE_VALUE) {
-                return LastErrorHr();
-            }
-            temp.ownsFile = true;
-            size_t written = 0u;
-            while (written < payload.size()) {
-                const DWORD toWrite = static_cast<DWORD>(
-                    (std::min)(payload.size() - written, static_cast<size_t>(MAXDWORD)));
-                DWORD chunk = 0u;
-                if (!WriteFile(out.value, payload.data() + written, toWrite, &chunk, nullptr) ||
-                    chunk == 0u) {
-                    return LastErrorHr();
-                }
-                written += chunk;
-            }
-            if (!FlushFileBuffers(out.value)) {
-                return LastErrorHr();
-            }
-        }
-        const HRESULT pubHr = PublishSnapshot(temp.path, path);
-        if (FAILED(pubHr)) {
-            return pubHr;
-        }
-        temp.ownsFile = false;
-        savedGeneration = writtenGen;
-        return S_OK;
-    }
-    catch (const std::bad_alloc&) {
-        return E_OUTOFMEMORY;
-    }
-    catch (...) {
-        return E_FAIL;
-    }
-
-    bool Contains(const std::array<uint8_t, 32>& key) const noexcept { return loaded.contains(key); }
-
-    void Note(std::array<uint8_t, 32> key, bool persistNow = false) noexcept
-    try
-    {
-        if (Contains(key)) {
-            return;
-        }
-        {
-            const std::lock_guard lock(mutex);
-            if (observed.size() >= kMaxComputeHistoryEntries || !observed.emplace(key).second) {
-                return;
-            }
-            ++generation;
-        }
-        if (!persistNow || !writable) {
-            return;
-        }
-        const std::lock_guard saveLock(saveMutex);
-        FileHandle file;
-        file.value = CreateFileW(path.c_str(), FILE_APPEND_DATA,
-            FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file.value == INVALID_HANDLE_VALUE) {
-            pc_compat::Trace("[pc_compat][translated-psolib] open compute history failed win32=%lu", GetLastError());
-            return;
-        }
-        // Delimit the new digest from any partial tail left by an older
-        // process. Only complete framed digests are admitted on the next load.
-        const std::string record = '\n' + ComputeUsageKey(key) + '\n';
-        DWORD written = 0u;
-        if (!WriteFile(file.value, record.data(), static_cast<DWORD>(record.size()), &written, nullptr) ||
-            written != record.size()) {
-            // The in-memory observation is still dirty for the atomic save.
-            pc_compat::Trace("[pc_compat][translated-psolib] incomplete compute history append bytes=%lu", written);
-        }
-    }
-    catch (...) {
-    }
-};
 
 struct TranslatedPipelineLibrary::Impl {
 #ifdef _MSC_VER
@@ -844,6 +625,11 @@ struct TranslatedPipelineLibrary::Impl {
     //    and readOnlyShards. Declare snapshot before their COM owners so it
     //    outlives them during destruction. Detached owners pin it separately.
     ComPtr<ID3D12Device1> device1;
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+    // One immutable source survives dormancy. The active view, retired
+    // library owners and this source all retain the same shared backing.
+    std::shared_ptr<MappedFile> borrowedSource;
+#endif
     std::shared_ptr<MappedFile> snapshot;
     ComPtr<ID3D12PipelineLibrary1> library;
     std::unique_ptr<LazyReadOnlyShard[]> readOnlyShards;
@@ -883,9 +669,6 @@ struct TranslatedPipelineLibrary::Impl {
     std::condition_variable idleTrimHooksCv;
     uint32_t activeIdleTrimCalls = 0u;
     std::vector<std::pair<const void*, IdleTrimHook>> idleTrimHooks;
-    WarmPipelineUsageBook warmCompute;
-    WarmPipelineUsageBook slowCompute;
-
     [[nodiscard]] bool IsWarmServing() const noexcept
     {
         if (!warmOnDisk) {
@@ -898,6 +681,40 @@ struct TranslatedPipelineLibrary::Impl {
         }
         return misses * 4ull <= loaded;
     }
+
+    void ConfigureReadOnlyShards(size_t bytes) noexcept
+    {
+        // Defer creating extra read-only ID3D12PipelineLibrary1 shards until
+        // contention, avoiding eager driver cache duplication at startup.
+        const uint32_t targetShards = ResolveConfiguredLibraryShardCount(bytes);
+        if (targetShards > 1u) {
+            readOnlyShards.reset(new (std::nothrow) LazyReadOnlyShard[targetShards - 1u]);
+            if (readOnlyShards) {
+                configuredShardCount = targetShards;
+            }
+        }
+    }
+
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+    // Factory before publication, or under libraryMutex when dormant. The
+    // only input is the same already verified immutable member each time.
+    HRESULT ReopenBorrowedSnapshot() noexcept
+    {
+        const auto* payload = borrowedSource->ReadData() + sizeof(PipelineCacheHeader);
+        const auto bytes = borrowedSource->size - sizeof(PipelineCacheHeader);
+        ComPtr<ID3D12PipelineLibrary1> opened;
+        const HRESULT hr = device1->CreatePipelineLibrary(
+            payload, bytes, IID_PPV_ARGS(opened.GetAddressOf()));
+        if (hr != S_OK || !opened) return FAILED(hr) ? hr : E_FAIL;
+        snapshot = borrowedSource;
+        library = std::move(opened);
+        primaryLibraryDormant.store(false, std::memory_order_release);
+        materializedShardCount.store(1u, std::memory_order_release);
+        blobBytes.store(bytes, std::memory_order_relaxed);
+        lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
+        return S_OK;
+    }
+#endif
 
     void Open(ID3D12Device* device, const std::filesystem::path& directory,
               uint64_t driverVersion, uint32_t flags, bool openExisting)
@@ -936,13 +753,8 @@ struct TranslatedPipelineLibrary::Impl {
                 writerStatus = AcquirePipelineCacheWriter(root, writerLease);
                 if (writerStatus == S_OK && diskMode == DiskMode::Normal) {
                     (void)detail::SweepStalePipelineLibraryTempFiles(root);
-                    warmCompute.writable = slowCompute.writable = true;
                 }
             }
-            warmCompute.path = root / L"warm_compute_psos.txt";
-            slowCompute.path = root / L"slow_compute_psos.txt";
-            warmCompute.Load();
-            slowCompute.Load();
         }
         lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
         if (openExisting && !path.empty()) {
@@ -962,16 +774,7 @@ struct TranslatedPipelineLibrary::Impl {
                     warmOnDisk = true;
                     snapshotPublishedOnDisk.store(true, std::memory_order_release);
                     blobBytes.store(bytes, std::memory_order_relaxed);
-                    // Defer creating extra read-only ID3D12PipelineLibrary1 shards
-                    // until concurrent Load*Pipeline contention occurs, avoiding
-                    // eager multi-hundred-MiB driver cache duplication at startup.
-                    const uint32_t targetShards = ResolveConfiguredLibraryShardCount(bytes);
-                    if (targetShards > 1u) {
-                        readOnlyShards.reset(new (std::nothrow) LazyReadOnlyShard[targetShards - 1u]);
-                        if (readOnlyShards) {
-                            configuredShardCount = targetShards;
-                        }
-                    }
+                    ConfigureReadOnlyShards(bytes);
                     return;
                 }
                 library.Reset();
@@ -1014,7 +817,11 @@ struct TranslatedPipelineLibrary::Impl {
             slot.failed.store(true, std::memory_order_release);
             return nullptr;
         }
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+        const auto* payload = snapshot->ReadData() + sizeof(PipelineCacheHeader);
+#else
         const auto* payload = snapshot->data + sizeof(PipelineCacheHeader);
+#endif
         const size_t bytes = snapshot->size - sizeof(PipelineCacheHeader);
         ComPtr<ID3D12PipelineLibrary1> shardLib;
         if (SUCCEEDED(shardDevice1->CreatePipelineLibrary(
@@ -1098,6 +905,11 @@ struct TranslatedPipelineLibrary::Impl {
         if (!device1) {
             return E_FAIL;
         }
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+        // The envelope view has no standalone path and must not fall through
+        // to the ordinary empty-library recovery.
+        if (borrowedSource) return ReopenBorrowedSnapshot();
+#endif
         if (snapshotPublishedOnDisk.load(std::memory_order_acquire) && !path.empty()) {
             std::shared_ptr<MappedFile> newSnap;
             const HRESULT openHr = OpenSnapshot(path, newSnap);
@@ -1189,8 +1001,13 @@ struct TranslatedPipelineLibrary::Impl {
     // library's lifetime; any later disk miss transparently reopens the snapshot.
     void TrimIdlePrimaryLibrary(bool force) noexcept
     {
-        if (FAILED(status) || !device1 || path.empty() ||
-            !snapshotPublishedOnDisk.load(std::memory_order_acquire) ||
+        if (FAILED(status) || !device1 ||
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+            (!borrowedSource &&
+                (path.empty() || !snapshotPublishedOnDisk.load(std::memory_order_acquire))) ||
+#else
+            path.empty() || !snapshotPublishedOnDisk.load(std::memory_order_acquire) ||
+#endif
             primaryLibraryDormant.load(std::memory_order_acquire)) {
             return;
         }
@@ -1219,7 +1036,12 @@ struct TranslatedPipelineLibrary::Impl {
         } else if (!libLock.try_lock()) {
             return;
         }
-        if (!library || !snapshotPublishedOnDisk.load(std::memory_order_acquire) ||
+        if (!library ||
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+            (!borrowedSource && !snapshotPublishedOnDisk.load(std::memory_order_acquire)) ||
+#else
+            !snapshotPublishedOnDisk.load(std::memory_order_acquire) ||
+#endif
             generation != savedGeneration.load(std::memory_order_acquire)) {
             return;
         }
@@ -1343,7 +1165,11 @@ struct TranslatedPipelineLibrary::Impl {
 
     template <typename Load>
     HRESULT TryLoad(const wchar_t* name, uint64_t descFingerprint, REFIID iid,
-                    void** out, Load&& load, bool* outFromDedup)
+                    void** out, Load&& load, bool* outFromDedup
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+                    , OwnedSnapshotLoadObserver observe = nullptr, void* context = nullptr
+#endif
+                    )
     {
         if (outFromDedup) {
             *outFromDedup = false;
@@ -1364,7 +1190,19 @@ struct TranslatedPipelineLibrary::Impl {
         const auto start = Clock::now();
         auto& shard = loadShards[slot];
         ComPtr<ID3D12PipelineState> evictedDedup;
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+        std::unique_lock nameLock(shard.mutex, std::defer_lock);
+        if (!observe) {
+            nameLock.lock();
+        } else if (!nameLock.try_lock()) {
+            // The fixture holds its leader at the real Load boundary. The
+            // follower reached the actual shared name mutex, not a fake gate.
+            observe(context, OwnedSnapshotLoadPhase::NameContended, E_NOTIMPL);
+            nameLock.lock();
+        }
+#else
         const std::lock_guard nameLock(shard.mutex);
+#endif
         if (descFingerprint != 0ull) {
             const auto it = shard.activePsos.find(key);
             if (it != shard.activePsos.end() && it->second.pso &&
@@ -1394,13 +1232,24 @@ struct TranslatedPipelineLibrary::Impl {
             std::shared_lock<std::shared_mutex> libraryLock(libraryMutex);
             bool reopenFailed = false;
             for (int reopenAttempt = 0; !library && reopenAttempt < 2; ++reopenAttempt) {
-                if (!snapshotPublishedOnDisk.load(std::memory_order_acquire) && !names.contains(key)) {
+                if (!snapshotPublishedOnDisk.load(std::memory_order_acquire) &&
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+                    !borrowedSource &&
+#endif
+                    !names.contains(key)) {
                     break;
                 }
                 libraryLock.unlock();
                 {
                     const std::unique_lock<std::shared_mutex> reopenLock(libraryMutex);
-                    if (FAILED(EnsurePrimaryLibraryLocked())) {
+                    const HRESULT reopenHr = EnsurePrimaryLibraryLocked();
+                    if (FAILED(reopenHr)) {
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+                        if (borrowedSource) {
+                            cacheLoadTiming.Record(pso_internal::ElapsedUs(start));
+                            return reopenHr;
+                        }
+#endif
                         reopenFailed = true;
                         break;
                     }
@@ -1459,7 +1308,11 @@ struct TranslatedPipelineLibrary::Impl {
                 } else {
                     (void)static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(pso.GetAddressOf()));
                 }
-                InsertDedupPsoLocked(shard, key, descFingerprint, std::move(pso), evictedDedup);
+                try {
+                    InsertDedupPsoLocked(shard, key, descFingerprint, std::move(pso), evictedDedup);
+                } catch (const std::bad_alloc&) {
+                    // The native Load already returned a caller-owned PSO. Dedup is optional.
+                }
             }
         }
         const uint64_t elapsed = pso_internal::ElapsedUs(start);
@@ -1583,11 +1436,6 @@ struct TranslatedPipelineLibrary::Impl {
             now - lastSaveAttempt < pso_internal::kDefaultLibrarySaveInterval) {
             return withPendingStatus(S_FALSE);
         }
-        const HRESULT csHr = warmCompute.Save();
-        const HRESULT slowHr = slowCompute.Save();
-        const HRESULT warmHr = FAILED(csHr) ? csHr : (FAILED(slowHr) ? slowHr :
-            (csHr == S_OK || slowHr == S_OK ? S_OK : S_FALSE));
-
         TemporaryFile temp;
         PipelineCacheHeader saved = header;
         uint64_t writtenGeneration = 0;
@@ -1600,10 +1448,7 @@ struct TranslatedPipelineLibrary::Impl {
         {
             std::shared_lock<std::shared_mutex> libraryLock(libraryMutex);
             if (!forceRewrite && generation == savedGeneration.load(std::memory_order_acquire)) {
-                if (warmHr == S_OK) {
-                    lastSaveAttempt = now;
-                }
-                return withPendingStatus(warmHr);
+                return withPendingStatus(S_FALSE);
             }
             if (!library) {
                 libraryLock.unlock();
@@ -1613,10 +1458,7 @@ struct TranslatedPipelineLibrary::Impl {
                     return FAILED(reopenHr) ? reopenHr : E_FAIL;
                 }
                 if (!forceRewrite && generation == savedGeneration.load(std::memory_order_acquire)) {
-                    if (warmHr == S_OK) {
-                        lastSaveAttempt = now;
-                    }
-                    return withPendingStatus(warmHr);
+                    return withPendingStatus(S_FALSE);
                 }
                 lastSaveAttempt = now;
                 initialBytes = library->GetSerializedSize();
@@ -1680,7 +1522,7 @@ struct TranslatedPipelineLibrary::Impl {
                 {
                     const std::shared_lock libraryLock(libraryMutex);
                     if (!forceRewrite && generation == savedGeneration.load(std::memory_order_acquire)) {
-                        return withPendingStatus(warmHr);
+                        return withPendingStatus(S_FALSE);
                     }
                     if (!library) return E_FAIL;
                     neededBytes = library->GetSerializedSize();
@@ -1719,7 +1561,7 @@ struct TranslatedPipelineLibrary::Impl {
         snapshotPublishedOnDisk.store(true, std::memory_order_release);
         blobBytes.store(saved.payloadBytes, std::memory_order_relaxed);
         saveCount.fetch_add(1, std::memory_order_relaxed);
-        return withPendingStatus(FAILED(warmHr) ? warmHr : S_OK);
+        return withPendingStatus(S_OK);
     }
 };
 
@@ -1735,6 +1577,53 @@ TranslatedPipelineLibrary::TranslatedPipelineLibrary(
     impl_->diskMode = diskMode;
     impl_->Open(device, cacheDirectory, driverVersion, flags, openExisting);
 }
+
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+TranslatedPipelineLibrary::TranslatedPipelineLibrary(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+HRESULT OpenOwnedReadOnlyPipelineSnapshot(ID3D12Device* device,
+    std::shared_ptr<const std::uint8_t> recordBytes, std::size_t recordSize,
+    std::unique_ptr<TranslatedPipelineLibrary>& out) noexcept
+try {
+    constexpr std::size_t maxSnapshotBytes = 64u * 1024u * 1024u;
+    if (out || !device || !recordBytes || recordBytes.use_count() == 0 ||
+        recordSize <= sizeof(PipelineCacheHeader) || recordSize > maxSnapshotBytes)
+        return E_INVALIDARG;
+
+    const auto adapter = QueryStablePipelineAdapterIdentity(device->GetAdapterLuid());
+    if (!adapter.hasHardwareIds || !adapter.vendorId || !adapter.driverVersion ||
+        !adapter.moduleContentHash) return DXGI_ERROR_UNSUPPORTED;
+    const auto expected = MakeStablePipelineCacheHeader(adapter, adapter.driverVersion);
+    PipelineCacheHeader saved{};
+    std::memcpy(&saved, recordBytes.get(), sizeof(saved));
+    const auto* payload = reinterpret_cast<const std::byte*>(recordBytes.get()) + sizeof(saved);
+    const auto bytes = recordSize - sizeof(saved);
+    if (!ValidateStablePipelineCache(saved, expected, payload, bytes)) return S_FALSE;
+
+    auto impl = std::make_unique<TranslatedPipelineLibrary::Impl>();
+    HRESULT hr = device->QueryInterface(IID_PPV_ARGS(impl->device1.GetAddressOf()));
+    if (hr != S_OK || !impl->device1) return FAILED(hr) ? hr : E_FAIL;
+
+    impl->diskMode = TranslatedPipelineLibrary::DiskMode::ReadOnly;
+    impl->header = expected;
+    impl->staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapter.vendorId);
+    impl->borrowedSource = std::make_shared<MappedFile>();
+    impl->borrowedSource->recordBytes = std::move(recordBytes);
+    impl->borrowedSource->size = recordSize;
+    hr = impl->ReopenBorrowedSnapshot();
+    if (hr != S_OK) return hr;
+    impl->ConfigureReadOnlyShards(bytes);
+    // The source is persisted through the caller's envelope, not a .psolib
+    // file in this wrapper. Path and snapshotPublishedOnDisk remain empty.
+    impl->warmOnDisk = true;
+    impl->status = S_OK;
+    out.reset(new TranslatedPipelineLibrary(std::move(impl)));
+    return S_OK;
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+catch (...) { return E_FAIL; }
+#endif
 
 TranslatedPipelineLibrary::~TranslatedPipelineLibrary() { SaveIfDirty(true); }
 HRESULT TranslatedPipelineLibrary::Status() const noexcept { return impl_->status; }
@@ -1880,6 +1769,34 @@ catch (...) {
     return E_FAIL;
 }
 
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+HRESULT TryLoadOwnedReadOnlyComputeObserved(TranslatedPipelineLibrary& owner,
+    const wchar_t* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, std::uint64_t descFingerprint,
+    ID3D12PipelineState** out, bool* fromDedup, OwnedSnapshotLoadObserver observe, void* context) noexcept
+try {
+    if (fromDedup) *fromDedup = false;
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!owner.impl_->borrowedSource || !observe || !desc.pRootSignature || !descFingerprint)
+        return E_INVALIDARG;
+    ComPtr<ID3D12PipelineState> loaded;
+    auto** address = loaded.GetAddressOf();
+    // The usual TryLoad calls this only for an actual Load, including a real
+    // primary retry if its ordinary read-only shard fallback were selected.
+    const HRESULT hr = owner.impl_->TryLoad(name, descFingerprint, IID_PPV_ARGS(address),
+        [&](ID3D12PipelineLibrary1* lib) {
+            observe(context, OwnedSnapshotLoadPhase::BeforeNativeLoad, E_NOTIMPL);
+            const HRESULT nativeHr = lib->LoadComputePipeline(name, &desc, IID_PPV_ARGS(address));
+            observe(context, OwnedSnapshotLoadPhase::AfterNativeLoad, nativeHr);
+            return nativeHr;
+        }, fromDedup, observe, context);
+    if (hr == S_OK && loaded) *out = loaded.Detach();
+    return hr == S_OK && !*out ? E_FAIL : hr;
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+catch (...) { return E_FAIL; }
+#endif
+
 HRESULT TranslatedPipelineLibrary::TryLoadGraphics(const wchar_t* name,
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, REFIID iid, void** out,
     bool* outFromDedup) noexcept
@@ -1936,6 +1853,10 @@ try
     if (!name || !name[0] || !pso) {
         return E_INVALIDARG;
     }
+#if defined(PC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT)
+    // Even an in-memory store would create a second authority for this view.
+    if (impl_->borrowedSource) return E_ACCESSDENIED;
+#endif
     if (descFingerprint != 0ull) {
         impl_->RememberDedupPso(name, pso, descFingerprint);
     }
@@ -2003,31 +1924,6 @@ void TranslatedPipelineLibrary::RecordColdCompileUs(uint64_t elapsedUs) noexcept
 }
 void TranslatedPipelineLibrary::RecordMemoryThrottleUs(uint64_t elapsedUs) noexcept { impl_->memoryThrottleTiming.Record(elapsedUs); }
 
-bool TranslatedPipelineLibrary::IsWarmCompute(const std::array<uint8_t, 32>& sha) const noexcept
-try { return impl_->warmCompute.Contains(sha); }
-catch (...) { return false; }
-
-std::vector<std::array<uint8_t, 32>> TranslatedPipelineLibrary::SnapshotWarmComputeShas() const
-{
-    std::vector<std::array<uint8_t, 32>> out;
-    out.reserve(impl_->warmCompute.loaded.size());
-    out.assign(impl_->warmCompute.loaded.begin(), impl_->warmCompute.loaded.end());
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
-void TranslatedPipelineLibrary::NoteWarmCompute(const std::array<uint8_t, 32>& sha, bool persistNow) noexcept
-try { impl_->warmCompute.Note(sha, persistNow); }
-catch (...) {}
-
-bool TranslatedPipelineLibrary::IsSlowCompute(const std::array<uint8_t, 32>& sha) const noexcept
-try { return impl_->slowCompute.Contains(sha); }
-catch (...) { return false; }
-
-void TranslatedPipelineLibrary::NoteSlowCompute(const std::array<uint8_t, 32>& sha) noexcept
-try { impl_->slowCompute.Note(sha); }
-catch (...) {}
-
 void TranslatedPipelineLibrary::RegisterIdleTrimHook(const void* tag, IdleTrimHook hook) noexcept
 try
 {
@@ -2066,10 +1962,8 @@ void TranslatedPipelineLibrary::UnregisterIdleTrimHook(const void* tag) noexcept
     }
 }
 
-void TranslatedPipelineLibrary::SaveUsageHistory() noexcept
+void TranslatedPipelineLibrary::MaintainBackgroundSnapshot() noexcept
 {
-    (void)impl_->warmCompute.Save();
-    (void)impl_->slowCompute.Save();
     (void)impl_->DrainPendingStores();
     // Flush dirty stores on the background saver thread once loads settle so
     // TrimIdlePrimaryLibrary sees generation == savedGeneration and releases

@@ -1900,7 +1900,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 }
             }
             IUnknown* selectedDrawProbe = plan.hasPs
-                ? CaptureSelectedGraphicsBefore(*this, plan.psSha256, targetPso, recentOpTotal - 1u) : nullptr;
+                ? CaptureSelectedGraphicsBefore(*this, plan.psSha256, targetPso, recentOpTotal - 1u,
+                    !isMesh && !isIndexed && chunkCount == 1u && !hasCount) : nullptr;
             const bool recorded = gfx::TryRecordTranslatedExecuteIndirect(
                 ctx, preparedSig.nativeCmdSig.Get(), chunkCount,
                 indirectClampScratch->Arguments(), clampedOffset,

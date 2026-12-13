@@ -55,29 +55,29 @@ ComputeShaderInspection Inspect(const D3D12_SHADER_BYTECODE& bytecode, bool clas
         }
 
         const bool isXboxTriple = targetTriple.starts_with("dxil-ms-xb");
-        info.format = isXboxTriple ? ComputeBytecodeFormat::ScarlettDxil : ComputeBytecodeFormat::DesktopDxil;
+        const bool isDesktopTriple = targetTriple == "dxil-ms-dx";
+        info.format = isXboxTriple ? ComputeBytecodeFormat::ScarlettDxil
+            : isDesktopTriple ? ComputeBytecodeFormat::DesktopDxil
+                              : ComputeBytecodeFormat::UnknownContainer;
 
-        if (!bitcodeParsed) {
-            info.disposition = ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
-        } else if (!xboxIntrinsics.empty()) {
-            info.disposition = ComputeTranslationDisposition::UnsupportedScarlettIntrinsics;
-        } else if (isXboxTriple) {
-            info.disposition = ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
-        } else {
-            info.disposition = ComputeTranslationDisposition::NativeDesktopPassthrough;
+        if (bitcodeParsed && chunks.acccChunk.empty()) {
+            if (!xboxIntrinsics.empty()) {
+                info.disposition = ComputeTranslationDisposition::UnsupportedScarlettIntrinsics;
+            } else if (isDesktopTriple) {
+                info.disposition = ComputeTranslationDisposition::NativeDesktopPassthrough;
+            }
         }
+        return info;
+    }
+
+    if (!chunks.acccChunk.empty()) {
+        info.format = ComputeBytecodeFormat::ConsoleMicrocode;
         return info;
     }
 
     if (!chunks.shexChunk.empty()) {
         info.format = ComputeBytecodeFormat::DesktopDxbc;
         info.disposition = ComputeTranslationDisposition::NativeDesktopPassthrough;
-        return info;
-    }
-
-    if (!chunks.acccChunk.empty()) {
-        info.format = ComputeBytecodeFormat::ConsoleMicrocode;
-        info.disposition = ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
         return info;
     }
 

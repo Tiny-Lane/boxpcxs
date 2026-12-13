@@ -21,11 +21,50 @@ param(
     [string[]]$Tests,
     [string[]]$TestArgs = @(),
     [string]$VsInstallPath,
-    [string]$VcVars
+    [string]$VcVars,
+    [switch]$OwnedCppComputePilot,
+    [switch]$DepthBlitIrProof,
+    [switch]$HostShaderProof
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# This isolated candidate is used only by the owned C++ compute fixture.
+# Do not offer its private hook in the deployable/default DLL or run suites.
+if ($OwnedCppComputePilot) {
+    if ($Clean -or $Deploy -or $SkipBuild -or $BuildTestsOnly -or $Tests -or
+        $ListTests -or $ShowManifest -or $RequireGpu -or $RequireXmem -or $RequireSdk -or
+        $PSBoundParameters.ContainsKey('TestArgs') -or $PSBoundParameters.ContainsKey('Gate')) {
+        throw '-OwnedCppComputePilot builds only the isolated pilot DLL; no clean, deployment, or test options.'
+    }
+    $SkipTests = $true
+}
+
+# Build only the existing GPU oracle against the optional production depth-blit
+# IR producer. This choice never deploys, launches a test, or replaces a DLL.
+if ($DepthBlitIrProof) {
+    if ($OwnedCppComputePilot -or $Clean -or $Deploy -or $SkipBuild -or $SkipTests -or
+        $Tests -or $ListTests -or $ShowManifest -or $RequireGpu -or $RequireXmem -or $RequireSdk -or
+        $PSBoundParameters.ContainsKey('TestArgs') -or $PSBoundParameters.ContainsKey('Gate') -or $Jobs -gt 8) {
+        throw '-DepthBlitIrProof builds only the isolated depth oracle (up to eight jobs), with no deployment or run options.'
+    }
+    $BuildTestsOnly = $true
+    $Tests = @('d3d12_xs_binding_uma_coherency_test.exe')
+}
+
+# The isolated normal host-shader build never deploys or starts any fixture.
+if ($HostShaderProof) {
+    if ($OwnedCppComputePilot -or $DepthBlitIrProof -or $Clean -or $Deploy -or $SkipBuild -or
+        $SkipTests -or $Tests -or $ListTests -or $ShowManifest -or $RequireGpu -or $RequireXmem -or
+        $RequireSdk -or $PSBoundParameters.ContainsKey('TestArgs') -or
+        $PSBoundParameters.ContainsKey('Gate') -or $Jobs -gt 8) {
+        throw '-HostShaderProof is only for a fresh normal build of the shim and its focused fixture targets (up to eight jobs).'
+    }
+    $BuildTestsOnly = $true
+    $Tests = @('d3d12_xs_test.exe', 'd3d12_xs_shader_contract_test.exe',
+        'd3d12_xs_pso_pipeline_test.exe', 'd3d12_xs_recording_cpu_test.exe')
+}
 
 $compatRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $compatRoot 'tools\ModuleBuildCommon.ps1')
@@ -65,7 +104,6 @@ $dllDirectSources = @(
     '..\compute\rdna2_detile_cs.cpp',
     '..\scarlett_present.cpp',
     '..\scarlett_present_capture.cpp',
-    '..\material\material_stream_parser.cpp',
     '..\overlay\f1_control_panel.cpp',
     '..\core\d3d12_xs_runtime.cpp',
     '..\core\d3d12_xs_queue_state.cpp',
@@ -111,7 +149,6 @@ $dllDirectSources = @(
     '..\translated\translated_rectlist.cpp',
     '..\translated\translated_pipeline_library.cpp',
     '..\translated\translated_pso_scheduler.cpp',
-    '..\translated\menu_pso_prewarm.cpp',
     '..\translated\translated_indirect_clamp.cpp',
     '..\translated\translated_depth_plane_blit.cpp',
     '..\hwrt\scarlett_hwrt.cpp',
@@ -137,7 +174,7 @@ $dllLinkLibs = @(
 
 $extraCflagsBySrc = @{
     '..\compute\rdna2_detile_cs.cpp' = '/I.'
-    '..\test_pcsh_contract.cpp' = '/I.'
+    '..\test_shader_contract.cpp' = '/I.'
     '..\overlay\f1_control_panel.cpp' = '/I..\..\third_party\imgui'
     '..\..\third_party\imgui\imgui.cpp' = '/I..\..\third_party\imgui'
     '..\..\third_party\imgui\imgui_draw.cpp' = '/I..\..\third_party\imgui'
@@ -148,6 +185,11 @@ $extraCflagsBySrc = @{
     '..\test_binding_uma_coherency.cpp' = '/DBOXPCXS_TEST_FAULT_INJECTION=1'
     '..\tests\submission\retirement_and_submission_plan.cpp' = '/DBOXPCXS_TEST_FAULT_INJECTION=1'
     '..\test_writable_alias_gpu.cpp' = '/DBOXPCXS_TEST_FAULT_INJECTION=1'
+}
+$depthBlitIrFlags = '/DPC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR=1 /I..\..'
+if ($DepthBlitIrProof) {
+    $extraCflagsBySrc['..\translated\translated_depth_plane_blit.cpp'] = $depthBlitIrFlags
+    $extraCflagsBySrc['..\tests\rendering\depth_twins_and_pso_indirect.cpp'] = $depthBlitIrFlags
 }
 
 $testSpecs = @(
@@ -163,8 +205,8 @@ $testSpecs = @(
     @{ Exe = 'd3d12_xs_packed_hdr_srv_test.exe'; Src = '..\view_reconcile\test_packed_hdr_srv.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; Deps = @('obj\scarlett_resource_registry.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; Deps = @('obj\transfer.obj', 'obj\scarlett_translated_page_directory.obj', 'obj\scarlett_arena_residency.obj', 'obj\scarlett_arena_transfer.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_writable_buffer_family.obj', 'obj\scarlett_writable_buffer_initialization.obj', 'obj\scarlett_writable_buffer_publication.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj', 'obj\scarlett_command_submission.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_placement_policy_test.exe'; Src = '..\test_placement_policy.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; Deps = @('obj\scarlett_memory_domains.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_pcsh_contract_test.exe'; Src = '..\test_pcsh_contract.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj', 'obj\translated_rectlist.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_pso_pipeline_test.exe'; Src = '..\test_pso_pipeline.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj', 'obj\translated_pipeline_library.obj', 'obj\translated_pso_scheduler.obj', 'obj\menu_pso_prewarm.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_shader_contract_test.exe'; Src = '..\test_shader_contract.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj', 'obj\translated_rectlist.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_pso_pipeline_test.exe'; Src = '..\test_pso_pipeline.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj', 'obj\translated_pipeline_library.obj', 'obj\translated_pso_scheduler.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_indirect_payload_test.exe'; Src = '..\test_indirect_payload.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\translated_indirect_clamp.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; Deps = @('obj\vertex_upload.obj', 'obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; RuntimeDll = $true; Deps = @('obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_writable_buffer_use.obj', 'obj\scarlett_gpu_written_tracker.obj'); SysLibs = @() }
@@ -242,7 +284,16 @@ if ($PSBoundParameters.ContainsKey('TestArgs') -and (-not $Tests -or $selectedTe
     throw '-TestArgs requires exactly one test target in -Tests.'
 }
 
-$buildDir = Join-Path $PSScriptRoot 'build_ninja'
+$buildDirName = if ($OwnedCppComputePilot) { 'build_ninja_compute_bridge' } elseif ($DepthBlitIrProof) {
+    'build_ninja_depth_blit_ir'
+} elseif ($HostShaderProof) { 'build_ninja_no_pcsh' } else { 'build_ninja' }
+$buildDir = Join-Path $PSScriptRoot $buildDirName
+if ($DepthBlitIrProof -and (Test-Path -LiteralPath $buildDir)) {
+    throw 'Depth-blit IR proof output must be a fresh isolated directory.'
+}
+if ($HostShaderProof -and (Test-Path -LiteralPath $buildDir)) {
+    throw 'Host-shader proof output must be a fresh isolated directory.'
+}
 $buildDll = -not $BuildTestsOnly -and -not $Tests
 $testsNeedDll = @($selectedTests | Where-Object { $_['RuntimeDll'] }).Count -gt 0
 if ($Deploy -or $testsNeedDll) {
@@ -337,7 +388,7 @@ function Add-CompileEdge {
     if ($emittedObjs.Add($obj)) {
         $generatedHeaders = switch ($SrcRelPath) {
             '..\compute\rdna2_detile_cs.cpp' { ' | rdna2_detile_wave32.generated.h rdna2_detile_compat.generated.h' }
-            '..\test_pcsh_contract.cpp' { ' | rectlist_oracle_vs.generated.h rectlist_oracle_ps.generated.h' }
+            '..\test_shader_contract.cpp' { ' | rectlist_oracle_vs.generated.h rectlist_oracle_ps.generated.h' }
             default { '' }
         }
         [void]$sbBody.AppendLine("build ${obj}: cxx $SrcRelPath$generatedHeaders")
@@ -359,8 +410,30 @@ foreach ($libName in $staticLibs.Keys) {
 }
 
 $dllDirectObjs = [System.Collections.Generic.List[string]]::new()
+$ownedComputeFlags = '/DPC_COMPAT_ENABLE_OWNED_CPP_COMPUTE_PILOT=1 /I..\..'
+$ownedComputeRuntimeSources = @('..\translated\translated_pipeline_library.cpp',
+    '..\core\device\device_pso_creation.cpp')
 foreach ($src in $dllDirectSources) {
-    $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $src))
+    if ($OwnedCppComputePilot -and $src -in $ownedComputeRuntimeSources) {
+        $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $src -ExtraCflags $ownedComputeFlags))
+    } else {
+        $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $src))
+    }
+}
+
+# Only the isolated opt-in DLL links these translation units and exports their
+# fixture entry. Normal DLL objects, ABI, and runtime dispatch remain unchanged.
+if ($OwnedCppComputePilot) {
+    foreach ($pilotSrc in @('..\translated\compute_shader_compiler.cpp',
+            '..\translated\compute_pso.cpp', '..\translated\pso_cache_record.cpp')) {
+        $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $pilotSrc -ExtraCflags $ownedComputeFlags))
+    }
+}
+
+if ($DepthBlitIrProof) {
+    foreach ($depthSource in @('..\translated\depth_blit_shader_ir.cpp', '..\translated\compute_shader_compiler.cpp')) {
+        $dllDirectObjs.Add((Add-CompileEdge -SrcRelPath $depthSource -ExtraCflags $depthBlitIrFlags))
+    }
 }
 
 # Test variants of the instrumented runtime translation units. The production

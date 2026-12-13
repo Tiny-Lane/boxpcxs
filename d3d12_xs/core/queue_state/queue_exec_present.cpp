@@ -18,7 +18,7 @@
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_writable_buffer_publication.h"
 #include "../../srv_backing/srv_backing_uma_texture.h"
-#include "../../translated/menu_pso_prewarm.h"
+#include "../../translated/translated_pipeline_library.h"
 #include "../uma/uma_budget_trim.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_sync_shared.h"
@@ -1722,8 +1722,6 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
             const uint64_t hudUiCnt = (trDraws >= tr3d) ? (trDraws - tr3d) : 0ull;
             const uint64_t hudTotCnt = trDraws;
             const bool is3dMode = (trMesh > 0ull) || (tr3d >= 8ull);
-            pc_compat::translated_shader_cache::MenuPrewarmCoordinator::Global()
-                .NotifyPresent(is3dMode);
             if (is3dMode && (pc_compat::ScarlettGbufferCapture::IsEnabled() ||
                              pc_compat::ScarlettPassProbeCapture::IsEnabled())) {
                 const auto frame = hudShared->NextCaptureFrame();
@@ -1882,7 +1880,8 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON,
                 &submittedPlaneMask, selectedCaptureFrame);
         }
-        pc_compat::translated_gfx::LazyGraphicsPsoMaterializer::ResetFramePsoWaitBudget();
+        pc_compat::translated_shader_cache::AdvancePsoLruClockMs(GetTickCount64());
+        pc_compat::translated_shader_cache::NotifyPresentFrameEnd();
         if (SUCCEEDED(hr)) {
             if (auto descBridge = LockExecDescriptorBridge()) {
                 descBridge->RetireCompletedDirectCbvBounds(/*allowFlip=*/true);

@@ -690,12 +690,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
     }
 
     if (self->descriptors) {
-        auto& translatedPack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
-        if (translatedPack.IsLoaded()) {
-            self->descriptors->SetTranslatedHeapLayout(
-                translatedPack.Header().viewHeapLimit,
-                translatedPack.Header().rawViewsBase);
-        }
         pc_compat::ScarlettDescriptorBridge::HeapOptions options{};
         std::shared_ptr<device_detail::DeviceFastState> fastOwner =
             device_detail::GetOrCreateDeviceFastStateShared(self);

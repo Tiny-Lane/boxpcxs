@@ -83,6 +83,7 @@
 1. **`.psolib` 单库实例回退的冷热加载成本**：
    - **源码证据**：`translated_pipeline_library.cpp::ResolveConfiguredLibraryShardCount` 在自动模式下对小于 4 MiB、达到 768 MiB，或达到 256 MiB 且可用物理内存低于 16 GiB（含查询失败）的库回退到单实例。按名称散列的 128 个锁桶与 `TryLoad` 的共享库读锁仍存在；回退减少的是可供并行加载的原生库实例，不能据此认定所有 worker 在应用层串行。单实例内的驱动竞争须实测。
    - **重开条件**：用现有 `PC_COMPAT_D3D12_PSOLIB_SHARDS` 在内存充足时比较 `1` 与 `2`，固定同一可执行文件、Pack、库快照和重放清单，各用独立进程恢复相同起点。分别测同工作量加载墙钟、cache 命中/重编译与峰值提交；热库比较不要混入冷编译。仅当差异超过 A/A 波动且确认为原生库加载瓶颈，再考虑独立小分片文件。普通非 stream Graphics 中，[构造库键](../../d3d12_xs/translated/translated_graphics_bridge.cpp#L1548)与[描述符指纹](../../d3d12_xs/translated/translated_pipeline_library.cpp#L1786)对同一 `desc` 重算 `HashGraphicsFixedState(desc, false)`；stream 路径不据此类推。先分离固定状态、字节码与其余准备开销，再分别验证同进程指纹和磁盘键在优化前后保持不变。`pso_pipeline_telemetry.stageUs.prep` 汇总 Compute/Graphics，不能证明哈希主导或据此承诺帧率收益。
+   - **Compute 路径的临时计时分配（待实测）**：[构建 phases](../../d3d12_xs/translated/translated_pso_scheduler.cpp) 在创建 `compileAndStore` 时先分配 `compileUsStorage`，仅检查和缓存命中也会分配；该值只传给同步的原生创建函数，然后立即复制给发布方已有的记录或日志。候选只把这份临时值改为栈变量，保留跨阶段使用的 `nativeCompileUs`、缓存键与失败语义。按相同目标清单分别测命中、仅检查与冷编译，对照实际调用和分配数量、既有计时与 A/A 波动；无稳定可复现收益不保留。
 2. **HWRT 几何净化和跨批次 Scratch 成本。** 几何净化仍逐 build 获取 DEFAULT UAV 租约并转换状态。测量 BLAS 同一批次实际 scratch 桶内区间利用率、净化租约、原生分配和屏障次数。净化子分配须保留每次构建的真实输入区间及 GPU 写入顺序，以链式构建、更新和紧缩读回验收。
 
 ### 3.8 局内暂停与真实 3D 的提交、绑定及 GPU 供给

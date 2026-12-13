@@ -86,8 +86,6 @@ try {
         if ($LASTEXITCODE -eq 0) { throw 'EXE accepted as a hosted module' }
         & ./boxpcxs-host.exe play-module (Join-Path $build 'missing_title.dll')
         if ($LASTEXITCODE -eq 0) { throw 'Missing module accepted' }
-        & ./boxpcxs-host.exe warm (Join-Path $build 'missing.pcshp') (Join-Path $build 'missing.txt')
-        if ($LASTEXITCODE -eq 0) { throw 'Missing warmup inputs accepted' }
         Write-Host 'PASS invalid host launch requests'
         $originalHash = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash
         $executeOnlyHash = (Get-FileHash -LiteralPath $executeOnlyFixture -Algorithm SHA256).Hash

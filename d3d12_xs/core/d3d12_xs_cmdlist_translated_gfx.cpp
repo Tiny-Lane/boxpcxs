@@ -4341,14 +4341,72 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     }
 }
 
+// A narrowly selected MRT draw can reuse the ordinary two-snapshot lease,
+// but only when RTV0 is a registered full HDR view without a known attachment alias.
+static bool CanCaptureSelectedGraphicsMrt0(const ScarlettCommandList& list,
+    ScarlettResourceAddressRegistry::SpanMetadata& meta) noexcept
+{
+    const auto& cache = list.desktopGfxCache;
+    const auto* side = cmdlist_core_detail::FindSideState(&list);
+    if (cache.boundRtvCount != 2u || !side || side->predicationBuffer || side->openNativeQueries ||
+        list.externalNativeUnwrapActive || list.externalNativeUsedInRecording ||
+        !list.resourceRegistry || !ClearAttachmentsMatchOmCache(list, cache) ||
+        !cache.boundRtvHandles[0].ptr || !cache.boundRtvHandles[1].ptr ||
+        !cache.boundRtvResources[1] || !cache.viewportValid || !cache.scissorValid ||
+        cache.boundViewportCount != 1u || cache.boundScissorCount != 1u) return false;
+
+    const auto& view = list.clearAttachments.color[0];
+    auto* resource = view.resource.Get();
+    const auto& vp = cache.boundViewports[0];
+    const auto& scissor = cache.boundScissors[0];
+    if (!resource || view.format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        view.mipSlice != 0u || view.firstArraySlice != 0u || view.planeSlice != 0u ||
+        vp.TopLeftX != 0.f || vp.TopLeftY != 0.f || vp.Width != 1280.f || vp.Height != 720.f ||
+        vp.MinDepth != 0.f || vp.MaxDepth != 1.f ||
+        scissor.left != 0 || scissor.top != 0 || scissor.right != 1280 || scissor.bottom != 720) return false;
+
+    const auto desc = resource->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != 1280u ||
+        desc.Height != 720u || desc.DepthOrArraySize != 1u || desc.SampleDesc.Count != 1u ||
+        (desc.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS && desc.Format != view.format) ||
+        !list.resourceRegistry->TryPeekByNativeMetadata(resource, meta) ||
+        !meta.token || !meta.baseAddress || !meta.backingBytes ||
+        list.resourceRegistry->HasMultipleNativeBindings(resource)) return false;
+
+    const auto disjoint = [&](const ID3D12Resource* peer) noexcept {
+        ScarlettResourceAddressRegistry::SpanMetadata other{};
+        if (!peer || peer == resource || !list.resourceRegistry->TryPeekByNativeMetadata(peer, other) ||
+            !other.token || !other.baseAddress || !other.backingBytes ||
+            list.resourceRegistry->HasMultipleNativeBindings(peer)) return false;
+        return meta.baseAddress < other.baseAddress
+            ? meta.backingBytes <= other.baseAddress - meta.baseAddress
+            : other.backingBytes <= meta.baseAddress - other.baseAddress;
+    };
+    return disjoint(cache.boundRtvResources[1]) &&
+        (!cache.boundHasDsv || disjoint(cache.boundDsvResource));
+}
+
 IUnknown* CaptureSelectedGraphicsBefore(ScarlettCommandList& list,
-    const std::array<uint8_t, 32u>& shader, ID3D12PipelineState* pso, UINT writerOp) noexcept
+    const std::array<uint8_t, 32u>& shader, ID3D12PipelineState* pso, UINT writerOp,
+    bool singleLegacyIndirect) noexcept
 try {
     using Probe = ScarlettPassProbeCapture;
-    if (!Probe::IsSelectedGraphicsShader(shader) || !list.activePassShared || !list.cachedDesktopDevice ||
-        list.desktopGfxCache.boundRtvCount != 1u) return nullptr;
+    if (!Probe::IsSelectedGraphicsShader(shader) || !list.activePassShared || !list.cachedDesktopDevice)
+        return nullptr;
+    const UINT rtvCount = list.desktopGfxCache.boundRtvCount;
+    const bool mrt0 = rtvCount == 2u && singleLegacyIndirect;
+    if (rtvCount != 1u && !mrt0) return nullptr;
     const auto frame = list.activePassShared->NextCaptureFrame();
     if (!Probe::IsTarget3dFrame(frame.scene)) return nullptr;
+    ScarlettResourceAddressRegistry::SpanMetadata meta{};
+    if (mrt0) {
+        static const bool enabled = []() noexcept {
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_PASS_PROBE_GRAPHICS_MRT0", value, 2u) == 1u &&
+                   value[0] == L'1';
+        }();
+        if (!enabled || !CanCaptureSelectedGraphicsMrt0(list, meta)) return nullptr;
+    }
     const auto& view = list.clearAttachments.color[0];
     auto* resource = view.resource.Get();
     if (!resource || resource != list.desktopGfxCache.boundRtvResources[0] ||
@@ -4360,14 +4418,14 @@ try {
             view.firstArraySlice + 1u == desc.DepthOrArraySize))) return nullptr;
     const UINT subresource = view.mipSlice + view.firstArraySlice * desc.MipLevels;
     if (list.textureStates.Lookup(resource, subresource) != D3D12_RESOURCE_STATE_RENDER_TARGET) return nullptr;
-    ScarlettResourceAddressRegistry::SpanMetadata meta{};
-    if (list.resourceRegistry) (void)list.resourceRegistry->TryPeekByNativeMetadata(resource, meta);
+    if (!mrt0 && list.resourceRegistry) (void)list.resourceRegistry->TryPeekByNativeMetadata(resource, meta);
     if (list.gbufferDrawBeforeLeases.size() == list.gbufferDrawBeforeLeases.capacity()) {
         list.gbufferDrawBeforeLeases.reserve(list.gbufferDrawBeforeLeases.size() + 1u);
     }
     auto lease = Probe::TryRecordSelectedGraphicsBefore(*list.cachedDesktopDevice.Get(), *list.desktop.Get(),
         frame, *resource, view.format, subresource, meta.token, shader, writerOp, pso);
     if (!lease) return nullptr;
+    lease->rtCount = rtvCount;
     IUnknown* retained = lease.Get();
     list.gbufferDrawBeforeLeases.push_back(std::move(lease));
     return retained;
@@ -4383,6 +4441,13 @@ void CaptureSelectedGraphicsAfter(ScarlettCommandList& list, IUnknown* lease) no
     auto* resource = before.retainedExposureSource.Get();
     if (!resource || !list.textureStates.IsTracked(resource) ||
         list.textureStates.Lookup(resource, before.subresource) != D3D12_RESOURCE_STATE_RENDER_TARGET) return;
+    if (probe.rtCount == 2u) {
+        ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        if (before.subresource != 0u || resource != list.clearAttachments.color[0].resource.Get() ||
+            !list.desktopGfxCache.psoValid ||
+            reinterpret_cast<uintptr_t>(list.desktopGfxCache.boundPso) != before.writerPso ||
+            !CanCaptureSelectedGraphicsMrt0(list, meta) || meta.token != before.sourceBindingToken) return;
+    }
     (void)ScarlettPassProbeCapture::RecordSelectedGraphicsAfter(
         *list.cachedDesktopDevice.Get(), *list.desktop.Get(), probe);
 }

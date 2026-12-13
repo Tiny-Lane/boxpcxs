@@ -2643,8 +2643,6 @@ struct ScarlettDevice {
     std::shared_ptr<pc_compat::PhysicalMemoryAccount> vramBudget;
     std::shared_ptr<ResourceLifecycleState> lifecycleState;
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
-    // Keep the primed static sampler table alive for this device.
-    std::vector<ComPtr<ID3D12RootSignature>> primedStaticSamplerRoots;
 
     static HRESULT STDMETHODCALLTYPE CreateFenceX(ScarlettDevice* self, UINT64 initial, D3D12_FENCE_FLAGS flags,
                                                   REFIID iid, void** out);

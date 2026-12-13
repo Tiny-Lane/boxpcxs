@@ -1913,6 +1913,253 @@ struct NeutralGraySampleEnv final {
     }
 };
 
+static pc_compat::test_runner::CaseResult CheckPackedAliasRemainingMipsGpu() {
+    using Microsoft::WRL::ComPtr;
+    namespace fx = pc_compat::test_fixtures;
+    using pc_compat::test_runner::CaseResult;
+    constexpr auto rgb9 = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    constexpr UINT wordsPerRun = 12u, runs = 11u;
+    constexpr UINT64 stride = sizeof(uint32_t) * wordsPerRun;
+    constexpr UINT stamp = 0x50A17E03u;
+    constexpr uint32_t writerWord = 0xC0100401u, readerWord = 0xC0802008u;
+    constexpr uint32_t writerLastWord = 0xC0180A03u, readerLastWord = 0xC0441A09u;
+    using Rgb = std::array<uint32_t, 3>;
+    constexpr Rgb writerRgb{0x3F800000u, 0x40000000u, 0x40800000u};
+    constexpr Rgb readerRgb{0x41000000u, 0x41800000u, 0x42000000u};
+    constexpr Rgb writerLastRgb{0x40400000u, 0x40A00000u, 0x40C00000u};
+
+    const auto d3d12 = ::LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto dxgi = ::LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto freeModules = fx::MakeScopeExit([&] { if (dxgi) FreeLibrary(dxgi); if (d3d12) FreeLibrary(d3d12); });
+    if (!d3d12 || !dxgi) return CaseResult::Blocked("D3D12/DXGI unavailable");
+    const auto getDebug = std::bit_cast<decltype(&D3D12GetDebugInterface)>(GetProcAddress(d3d12, "D3D12GetDebugInterface"));
+    const auto createFactory = std::bit_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    ComPtr<ID3D12Debug> debug;
+    if (!getDebug || FAILED(getDebug(IID_PPV_ARGS(&debug)))) return CaseResult::Blocked("D3D12 debug layer unavailable");
+    debug->EnableDebugLayer();
+
+    // The title ranges outlive the shim device and both placed aliases.
+    std::array<fx::ScopedVirtualAlloc, 2> memory;
+    ScarlettComputeHarness h;
+    h.Initialize(2u * runs, 0u, true);
+    const auto cleanup = fx::MakeScopeExit([&] { h.TeardownAndCheckZeroLeaks(); });
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<ID3D12InfoQueue> info;
+    DXGI_ADAPTER_DESC1 adapterDesc{};
+    const LUID adapterLuid = h.desktopDev->GetAdapterLuid();
+    if (!createFactory || FAILED(createFactory(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumAdapterByLuid(adapterLuid, IID_PPV_ARGS(&adapter))) ||
+        FAILED(adapter->GetDesc1(&adapterDesc)) || (adapterDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+        FAILED(h.desktopDev.As(&info))) return CaseResult::Blocked("no verified hardware adapter with InfoQueue");
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT srvSupport{rgb9}, writerSupport{DXGI_FORMAT_R32_UINT};
+    constexpr UINT srvFlags = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+    constexpr UINT writerFlags = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+    if (FAILED(h.desktopDev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &srvSupport, sizeof(srvSupport))) ||
+        FAILED(h.desktopDev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &writerSupport, sizeof(writerSupport))) ||
+        (srvSupport.Support1 & srvFlags) != srvFlags || (writerSupport.Support1 & writerFlags) != writerFlags)
+        return CaseResult::Blocked("hardware lacks RGB9E5 Load or R32_UINT UAV support");
+
+    std::printf("packed SRV hardware=%ls vendor=%04X device=%04X LUID=%08lX:%08lX\n", adapterDesc.Description,
+        adapterDesc.VendorId, adapterDesc.DeviceId,
+        static_cast<unsigned long>(adapterLuid.HighPart), static_cast<unsigned long>(adapterLuid.LowPart));
+    const auto noErrors = [&] {
+        for (UINT64 i = 0u; i < info->GetNumStoredMessagesAllowedByRetrievalFilter(); ++i) {
+            SIZE_T size = 0u;
+            if (FAILED(info->GetMessage(i, nullptr, &size)) || !size) return false;
+            std::vector<std::byte> msg(size);
+            auto* m = reinterpret_cast<D3D12_MESSAGE*>(msg.data());
+            if (FAILED(info->GetMessage(i, m, &size))) return false;
+            if (m->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) {
+                std::fprintf(stderr, "packed SRV debug %u: %s\n", static_cast<UINT>(m->ID), m->pDescription);
+                return false;
+            }
+        }
+        return true;
+    };
+    constexpr char shader[] = R"(
+        Texture2DArray<float4> src : register(t0);
+        RWBuffer<uint> dst : register(u0);
+        cbuffer Control : register(b0) { uint probeTail; };
+        [numthreads(1,1,1)] void main() {
+            float4 v = src.Load(int4(0,0,0,0));
+            uint w, h, slices, levels;
+            src.GetDimensions(0, w, h, slices, levels);
+            uint3 tail = uint3(0,0,0);
+            uint tailSize = 0u;
+            [branch] if (probeTail != 0u && levels == 3u && w == 64u && h == 64u && slices == 1u) {
+                uint tw, th, ts, tl;
+                src.GetDimensions(2, tw, th, ts, tl);
+                [branch] if (tw == 16u && th == 16u && ts == 1u) {
+                    tail = asuint(src.Load(int4(0,0,0,2)).rgb);
+                    tailSize = (tw << 16u) | th;
+                }
+            }
+            dst[0] = asuint(v.r); dst[1] = asuint(v.g); dst[2] = asuint(v.b);
+            dst[3] = 0x50A17E03u; dst[4] = levels; dst[5] = w; dst[6] = h; dst[7] = slices;
+            dst[8] = tail.r; dst[9] = tail.g; dst[10] = tail.b; dst[11] = tailSize;
+        })";
+    std::vector<uint8_t> cs;
+    CHECK(fx::CompileHlslShaderDxbc(shader, "main", "cs_5_0", 0u, cs));
+    const D3D12_DESCRIPTOR_RANGE ranges[]{
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, 0u},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, 0u}};
+    D3D12_ROOT_PARAMETER params[3]{};
+    for (UINT i = 0u; i < 2u; ++i) {
+        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[i].DescriptorTable = {1u, &ranges[i]};
+    }
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[2].Constants = {0u, 0u, 1u};
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs{};
+    rs.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    rs.Desc_1_0 = {3u, params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    h.CreateRootSig(rs, root);
+    h.CreateComputePso(root.Get(), cs, pso);
+
+    fx::CommandQueueFixture native;
+    CHECK(SUCCEEDED(native.Initialize(h.desktopDev.Get())));
+    ComPtr<ID3D12Resource> out, readback;
+    h.MakeBuffer(D3D12_HEAP_TYPE_DEFAULT, stride * runs, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                 D3D12_RESOURCE_STATE_COMMON, out);
+    h.MakeBuffer(D3D12_HEAP_TYPE_READBACK, stride * runs, D3D12_RESOURCE_FLAG_NONE,
+                 D3D12_RESOURCE_STATE_COPY_DEST, readback);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_UINT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.NumElements = wordsPerRun;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = rgb9;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2DArray = {0u, 1u, 0u, 1u, 0u, 0.0f};
+    const std::array barriers{
+        fx::TransitionBarrier(out.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        fx::TransitionBarrier(out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        fx::TransitionBarrier(out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)};
+    using SetRootConstant = void(STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT);
+    const auto* const listVt = *static_cast<const FARPROC* const*>(h.rawList);
+    const auto setRootConstant = std::bit_cast<SetRootConstant>(listVt[0x128 / sizeof(FARPROC)]);
+    const auto sample = [&](UINT run, bool probeTail) {
+        uav.Buffer.FirstElement = UINT64(run) * wordsPerRun;
+        h.createUav(h.rawDev, out.Get(), nullptr, &uav, h.VisCpuAt(2u * run + 1u));
+        CHECK(noErrors());
+        auto* heap = h.VisHeapArg();
+        h.ResetRecording();
+        h.clBarrier(h.rawList, 1u, &barriers[0]);
+        h.clSetHeaps(h.rawList, 1u, &heap);
+        h.clSetRoot(h.rawList, root.Get());
+        h.clSetPso(h.rawList, pso.Get());
+        h.clSetTable(h.rawList, 0u, h.VisGpuAt(2u * run));
+        h.clSetTable(h.rawList, 1u, h.VisGpuAt(2u * run + 1u));
+        setRootConstant(h.rawList, 2u, probeTail ? 1u : 0u, 0u);
+        h.clDispatch(h.rawList, 1u, 1u, 1u);
+        h.clBarrier(h.rawList, 1u, &barriers[1]);
+        h.clCopyBuf(h.rawList, readback.Get(), stride * run, out.Get(), stride * run, stride);
+        h.clBarrier(h.rawList, 1u, &barriers[2]);
+        CHECK(SUCCEEDED(h.clClose(h.rawList)) && noErrors());
+        ID3D12CommandList* lists[]{reinterpret_cast<ID3D12CommandList*>(h.rawList)};
+        h.execLists(h.queueUnk.Get(), 1u, lists);
+        CHECK(SUCCEEDED(h.signalQ(h.queueUnk.Get(), h.fence.Get(), ++h.fenceVal)) &&
+              SUCCEEDED(pc_compat::WaitForFenceProgress(h.fence.Get(), h.fenceVal, 5000u)) && noErrors());
+        std::array<uint32_t, wordsPerRun> values{};
+        CHECK(SUCCEEDED(fx::ReadbackBufferBytes(readback.Get(), stride * run, values.data(), sizeof(values))));
+        CHECK(values[3] == stamp);
+        return values;
+    };
+    // Explicit public typed NULL SRV with the same format/dimension, not an
+    // empty slot or a second invocation of the raw descriptor being tested.
+    h.createSrv(h.rawDev, nullptr, &srv, h.VisCpuAt(0u));
+    const auto nullSample = sample(0u, false);
+    const Rgb nullRgb{nullSample[0], nullSample[1], nullSample[2]};
+    CHECK(nullRgb == Rgb{} && !nullSample[8] && !nullSample[9] && !nullSample[10] && !nullSample[11]);
+
+    constexpr auto layout = static_cast<D3D12_TEXTURE_LAYOUT>(rdna2::kExplicitSwizzleFlag | XG_SWIZZLE_MODE_4KB_S);
+    constexpr UINT firstMip = 1u, slice = 3u;
+    std::array<ComPtr<ID3D12Resource>, 2> writers, readers;
+    UINT run = 1u;
+    for (UINT compatible : {0u, 1u}) {
+        const auto writerDesc = fx::Texture2DDesc(128u, 128u, DXGI_FORMAT_R32_UINT,
+            static_cast<UINT16>(4u + compatible), 6u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, layout);
+        const auto readerDesc = fx::Texture2DDesc(128u, 128u, rgb9,
+            static_cast<UINT16>(compatible ? 4u : 2u), 6u, D3D12_RESOURCE_FLAG_NONE, layout);
+        CHECK(memory[compatible].Allocate(1024u * 1024u));
+        std::memset(memory[compatible].Bytes(), 0x5Au, 1024u * 1024u); // Distinct from either native pattern or NULL.
+        const UINT64 va = memory[compatible].Address();
+        auto& writer = writers[compatible];
+        auto& reader = readers[compatible];
+        CHECK(SUCCEEDED(h.createPlacedX(h.rawDev, va, &readerDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(&reader))));
+        CHECK(SUCCEEDED(h.createPlacedX(h.rawDev, va, &writerDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(&writer))));
+        ComPtr<ID3D12Resource> w, r;
+        bool wrappedW = false, wrappedR = false;
+        CHECK(pc_compat::UnwrapScarlettNativeResource(writer.Get(), w, &wrappedW) && wrappedW &&
+              pc_compat::UnwrapScarlettNativeResource(reader.Get(), r, &wrappedR) && wrappedR && w.Get() != r.Get());
+        const auto wd = w->GetDesc(), rd = r->GetDesc();
+        CHECK(wd.MipLevels == writerDesc.MipLevels && rd.MipLevels == readerDesc.MipLevels &&
+              wd.Width == 128u && rd.Width == 128u && wd.Height == 128u && rd.Height == 128u &&
+              wd.DepthOrArraySize == 6u && rd.DepthOrArraySize == 6u &&
+              (wd.Format == DXGI_FORMAT_R32_UINT || wd.Format == DXGI_FORMAT_R32_TYPELESS));
+        // The plain native-compute harness does not guarantee a mirror-based
+        // BitCopy twin sync. Use naturally tagged DirectCast allocations only.
+        uint8_t castTag = 0u;
+        UINT tagSize = sizeof(castTag);
+        if (rd.Format != rgb9 || FAILED(w->GetPrivateData(pc_compat::kScarlettPackedHdrCastableGuid, &tagSize, &castTag)) ||
+            tagSize != sizeof(castTag) || castTag != 1u)
+            return CaseResult::Blocked("native RGB9E5 reader and relaxed-format writer required");
+        D3D12_HEAP_PROPERTIES writerHeap{}, readerHeap{};
+        CHECK(SUCCEEDED(w->GetHeapProperties(&writerHeap, nullptr)) &&
+              SUCCEEDED(r->GetHeapProperties(&readerHeap, nullptr)) &&
+              writerHeap.Type == D3D12_HEAP_TYPE_DEFAULT && readerHeap.Type == D3D12_HEAP_TYPE_DEFAULT);
+        const UINT ws = firstMip + slice * wd.MipLevels, rr = firstMip + slice * rd.MipLevels;
+        CHECK(fx::SeedTextureSubresourceU32(native, w.Get(), ws, writerWord) &&
+              fx::SeedTextureSubresourceU32(native, r.Get(), rr, readerWord) &&
+              fx::VerifyTextureSubresourceU32(native, w.Get(), ws, writerWord, "writer control") &&
+              fx::VerifyTextureSubresourceU32(native, r.Get(), rr, readerWord, "reader control") && noErrors());
+        if (compatible) {
+            // Visible LOD 2 is resource mip 3, on the same slice of each allocation.
+            CHECK(fx::SeedTextureSubresourceU32(native, w.Get(), ws + 2u, writerLastWord) &&
+                  fx::SeedTextureSubresourceU32(native, r.Get(), rr + 2u, readerLastWord) &&
+                  fx::VerifyTextureSubresourceU32(native, w.Get(), ws + 2u, writerLastWord, "writer last mip") &&
+                  fx::VerifyTextureSubresourceU32(native, r.Get(), rr + 2u, readerLastWord, "reader last mip") && noErrors());
+        }
+        for (UINT requested : {1u, UINT_MAX, 3u}) for (UINT raw : {0u, 1u}) {
+            if (!compatible && requested == 3u) continue;
+            const bool probeTail = compatible && requested != 1u;
+            srv.Texture2DArray = {firstMip, requested, slice, 1u, 0u, 0.0f};
+            const UINT srvSlot = 2u * run;
+            if (raw) {
+                alignas(8) std::array<std::byte, 64> blob{};
+                std::memcpy(blob.data(), &srv, sizeof(srv));
+                std::memcpy(blob.data() + 0x28u, &va, sizeof(va));
+                h.writeSrvX(h.rawDev, &readerDesc, blob.data(), h.VisCpuAt(srvSlot).ptr);
+            } else {
+                h.createSrv(h.rawDev, reader.Get(), &srv, h.VisCpuAt(srvSlot));
+            }
+            const auto values = sample(run++, probeTail);
+            const Rgb rgb{values[0], values[1], values[2]}, tailRgb{values[8], values[9], values[10]};
+            const bool expectNull = !compatible && raw;
+            const UINT levels = probeTail ? 3u : 1u;
+            std::printf("packed SRV writer=%u reader=%u all=%u raw=%u RGB=%08X/%08X/%08X stamp=%08X levels=%u "
+                        "requested=%u tail=%08X/%08X/%08X tail_wh=%08X\n",
+                static_cast<unsigned>(wd.MipLevels), static_cast<unsigned>(rd.MipLevels), requested == UINT_MAX ? 1u : 0u,
+                raw, rgb[0], rgb[1], rgb[2], values[3], values[4], requested,
+                tailRgb[0], tailRgb[1], tailRgb[2], values[11]);
+            // The mismatched raw alias has no typed owner; compare only its
+            // Load with the explicit NULL, not unspecified NULL dimensions.
+            CHECK(rgb == (compatible ? writerRgb : (expectNull ? nullRgb : readerRgb)));
+            CHECK(expectNull || (values[4] == levels && values[5] == 64u && values[6] == 64u && values[7] == 1u));
+            CHECK(tailRgb == (probeTail ? writerLastRgb : Rgb{}));
+            CHECK(values[11] == (probeTail ? ((16u << 16u) | 16u) : 0u));
+        }
+    }
+    CHECK(run == runs);
+    return CaseResult::Pass("typed/raw packed alias selection matched independently seeded native controls");
+}
+
 // Decomposed from CheckNeutralGrayGpuParity (Subtests 1-4): shared placeholder textures across
 // RGBA8/BC1/BC2/BC3/BC4/BC5/BC7 + sRGB, unbounded SM 5.1 bindless lazy CreatePlacedResourceX RT SRV,
 // uncommitted MEM_RESERVE streaming textures, and exact committed real pixel / all-black preservation.
@@ -2641,6 +2888,8 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
         auto allMipsView = view;
         allMipsView.Texture2DArray.MipLevels = UINT_MAX;
         CHECK(BoundPackedAliasAllMipCount(reader, longerWriter.MipLevels, allMipsView) == 3u);
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, allMipsView));
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(longerWriter, reader, allMipsView));
         auto unboundedSlices = allMipsView;
         for (UINT count : {0u, 4u, UINT_MAX}) {
             unboundedSlices.Texture2DArray.ArraySize = count;
@@ -2682,14 +2931,20 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
         implicitWriter.Layout = implicitReader.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
         CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(implicitWriter, implicitReader, view));
 
-        view.Texture2DArray.MipLevels = UINT_MAX;
+        view.Texture2DArray.MipLevels = 0u;
         CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, view));
+        view.Texture2DArray.MipLevels = UINT_MAX;
+        CHECK(srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, view));
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, reader, unboundedSlices));
+        CHECK(!srv_backing::PackedHdrAliasHasDifferentGuestSubresource(writer, implicitReader, view));
 
         auto oneSliceWriter = writer;
         auto oneSliceReader = reader;
         oneSliceWriter.DepthOrArraySize = oneSliceReader.DepthOrArraySize = 1u;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         view.Texture2D = {1u, 1u, 0u, 0.0f};
+        CHECK(srv_backing::PackedHdrAliasHasDifferentGuestSubresource(oneSliceWriter, oneSliceReader, view));
+        view.Texture2D.MipLevels = UINT_MAX;
         CHECK(srv_backing::PackedHdrAliasHasDifferentGuestSubresource(oneSliceWriter, oneSliceReader, view));
     }
 
@@ -4474,6 +4729,9 @@ int main(int argc, char** argv) {
         {"gpu_sdk", "sdk", nullptr, tr::kDepGpu | tr::kDepSdk, false, false, false,
          "Native GPU detile cross-checked against GDKX xg_xs.dll element addresses",
          [](const tr::CaseContext&) { return CheckGpuXor(true); }},
+        {"packed_alias_remaining_mips_gpu", "gpu-special", nullptr, tr::kDepGpu | tr::kDepDll, false, false, false,
+         "Actual typed/raw packed alias selection for finite and remaining-mip readers",
+         [](const tr::CaseContext&) { return CheckPackedAliasRemainingMipsGpu(); }},
         {"gpu_hdr_alias", "gpu-special", nullptr, tr::kDepGpu, false, false, false,
          "Native GPU cross-format HDR alias twin oracle with D3D12 debug layer",
          wrapVoid(CheckHdrAliasTwin)},
