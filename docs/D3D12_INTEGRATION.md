@@ -362,7 +362,11 @@ single-entry loop components. Each component funnels returns through one
 latch. A lane group exiting a loop keeps its own destination until the other
 groups finish. Split a second loop entry by copying its path up to the
 header within the scheduler's block and word limits. GETPC keeps the
-original guest address in every copy. Reject jumps into literals,
+original guest address in every copy. For a forward SETPC, the scheduler
+uses a PC-relative low word to locate a candidate instruction boundary.
+The emitter verifies the full retired pair, including carry and the high
+word, on every incoming path. Relocated forward edges beyond the SOPP
+range keep their destination separately. Reject jumps into literals,
 counted data, malformed trailers and graphs exceeding these limits. The
 emitter cross-checks how many words it consumed for each instruction.
 Vector GLOBAL loads use the original counted table only when the guest

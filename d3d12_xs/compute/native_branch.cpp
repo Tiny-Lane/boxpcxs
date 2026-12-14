@@ -283,7 +283,7 @@ bool Emitter::Branch(UINT op)
         } else staticPasses.erase(pc);
         return true;
     }
-    const size_t target = pc+(op&65535);
+    const size_t target = schedule.ForwardTarget(pc-1,op);
     if (target>=code.size()/4) return false;
     if (!schedule.Active() && kind==2 && (targets.empty() || targets.begin()->first>target)) {
         // In an unrolled M0 cycle the initial edge skips the induction

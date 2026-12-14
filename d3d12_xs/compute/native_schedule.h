@@ -35,9 +35,10 @@ class ComputeSchedule {
     std::vector<Step> order;
     std::vector<UINT> words, output;
     std::vector<bool> decoded;
-    // Preserve the guest byte address after GETPC even if a loop body
-    // moves or gets cloned. Only GETPC needs an origin lookup.
-    std::map<Index,UINT> nextPc;
+    // Guest byte addresses survive block reordering. A scheduled edge
+    // can also span more than the signed SOPP displacement permits.
+    struct Location { UINT guest=0; Index target=SIZE_MAX; };
+    std::map<Index,Location> locations;
     Index blockBudget=0, wordBudget=0;
     bool getPc=false, relative=false, reverse=false, onlyScc=true;
 
@@ -48,12 +49,48 @@ class ComputeSchedule {
         return tag==0xbf82 || (tag>=0xbf84 && tag<=0xbf89);
     }
 
-    bool Decode(bool waveLds)
+    static bool SetPc(UINT op) { return (op&0xffffff00u)==0xbe802000u; }
+
+    // Discover a candidate CFG edge from a PC-relative scalar value.
+    // Track only the low word needed to find a possible block start.
+    // Lowering still executes every SALU instruction and must prove
+    // both halves (including carry) on every path reaching SETPC.
+    struct PcValue {
+        Index origin=0;
+        UINT pair=UINT_MAX, low=0;
+        void Update(Index i,UINT op,UINT literal)
+        {
+            const UINT dst=(op>>16)&127;
+            if ((op&0xff80ffffu)==0xbe801f00u && dst<105 && !(dst&1)) {
+                origin=i;
+                pair=dst;
+                low=static_cast<UINT>((i+1)*4);
+                return;
+            }
+            if (pair==UINT_MAX || op>>16==0xbf80 || FallthroughSopp(op)) return;
+            const UINT kind=op>>23, a=op&255, b=(op>>8)&255;
+            if ((kind==0x104 || kind==0x105) && dst==pair+1) return;
+            if ((kind==0x100 || kind==0x101) && dst==pair &&
+                (a==pair || (kind==0x100 && b==pair))) {
+                const UINT src=a==pair ? b : a;
+                UINT delta=literal;
+                if (src==255 || native_shader::InlineBits(src,delta)) {
+                    low=kind==0x100 ? low+delta : low-delta;
+                    return;
+                }
+            }
+            pair=UINT_MAX;
+        }
+    };
+
+    using PcEdges=std::map<Index,Index>;
+    bool Decode(bool waveLds,PcEdges& edges)
     {
         Index n=words.size();
         std::map<Index,Index> starts{{0,0}};
         std::vector<Index> ends(n);
         decoded.resize(n);
+        PcValue value;
         for (Index i=0;i<n;) {
             const UINT op=words[i];
             const auto length=InstructionLength(words,i);
@@ -61,6 +98,16 @@ class ComputeSchedule {
             const Index end=i+length;
             decoded[i]=true;
             getPc|=(op&0xff80ffffu)==0xbe801f00u;
+            if (SetPc(op)) {
+                // Only forward, aligned code targets qualify. The
+                // ends[] check below rejects literal and operand words.
+                const Index dest=value.low/4;
+                if ((op&255)!=value.pair || value.low%4 || dest<end || dest>=n) return false;
+                edges.emplace(value.origin,dest);
+                edges.emplace(i,dest);
+                starts.emplace(dest,0);
+                value={};
+            } else if (getPc) value.Update(i,op,length>1 ? words[i+1] : 0);
             relative|=RelativeVector(op);
             ends[i]=end;
             if (op==0xbf810000 && end+1<n && words[end]==0xbf810000) {
@@ -85,7 +132,7 @@ class ComputeSchedule {
                 }
                 starts.emplace(static_cast<Index>(dest),0);
             }
-            if ((Branch(op) || op==0xbf810000) && end<n) starts.emplace(end,0);
+            if ((Branch(op) || SetPc(op) || op==0xbf810000) && end<n) starts.emplace(end,0);
             i=end;
         }
         if (starts.size()>16384) return false;
@@ -111,6 +158,10 @@ class ComputeSchedule {
                 visit.push_back(j);
             };
             if (op==0xbf810000) continue;
+            if (SetPc(op)) {
+                link(edges.at(block.last));
+                continue;
+            }
             if (Branch(op)) link(block.end+static_cast<int16_t>(op));
             if (op>>16!=0xbf82) {
                 if (block.end==n) return false;
@@ -257,7 +308,7 @@ class ComputeSchedule {
         return true;
     }
 
-    bool Emit()
+    bool Emit(const PcEdges& edges)
     {
         decoded.clear();
         // Backedges address a synthetic latch rather than jumping over
@@ -284,11 +335,11 @@ class ComputeSchedule {
             const auto& b=blocks[id];
             address[id]=output.size();
             const auto op=words[b.last];
-            const bool jump=Branch(op);
+            const bool jump=Branch(op) || SetPc(op);
             for (Index i=b.begin;i<(jump ? b.last : b.end);) {
                 const Index length=InstructionLength(words,i);
-                if ((words[i]&0xff80ffffu)==0xbe801f00u)
-                    nextPc.emplace(output.size(),static_cast<UINT>((i+1)*4));
+                if ((words[i]&0xff80ffffu)==0xbe801f00u && (tableStart || edges.contains(i)))
+                    locations[output.size()].guest=static_cast<UINT>((i+1)*4);
                 decoded.push_back(true);
                 decoded.insert(decoded.end(),length-1,false);
                 output.insert(output.end(),words.begin()+i,words.begin()+i+length);
@@ -300,6 +351,15 @@ class ComputeSchedule {
                 k+2<order.size() && order[k+1].latch && order[k+1].id==id &&
                 !order[k+2].latch && order[k+2].id==b.next.back())
                 scalarEdges.emplace(address[id],output.size());
+            if (SetPc(op)) {
+                // Preserve the source pair so lowering can recheck the
+                // actual register state against the guest target.
+                locations[output.size()].guest=static_cast<UINT>(edges.at(b.last)*4);
+                fixups.push_back({output.size(),b.next.front()});
+                output.push_back(op);
+                decoded.push_back(true);
+                continue;
+            }
             if (jump) branch(op,b.next.front());
             if (!b.next.empty() && op>>16!=0xbf82 &&
                 (k+1==order.size() || order[k+1].latch || order[k+1].id!=b.next.back()))
@@ -307,8 +367,9 @@ class ComputeSchedule {
         }
         for (auto [at,id]:fixups) {
             const Index dest=address[id]<=at ? latch[id] : address[id];
-            if (dest==SIZE_MAX || dest<=at || dest-at>32768) return false;
-            output[at]|=static_cast<UINT>(dest-at-1);
+            if (dest==SIZE_MAX || dest<=at) return false;
+            if (SetPc(output[at]) || dest-at>32768) locations[at].target=dest;
+            else output[at]|=static_cast<UINT>(dest-at-1);
         }
         return !output.empty();
     }
@@ -344,18 +405,24 @@ public:
             const UINT op=stream[i];
             if (Branch(op) && static_cast<int64_t>(i+length)+static_cast<int16_t>(op)>=
                 static_cast<int64_t>(candidate-1)) return false;
-            if ((op&0xff80ffffu)==0xbe801f00u) nextPc.emplace(i,static_cast<UINT>((i+1)*4));
+            if ((op&0xff80ffffu)==0xbe801f00u) locations[i].guest=static_cast<UINT>((i+1)*4);
             i+=length;
         }
-        if (nextPc.empty()) return true;
+        if (locations.empty()) return true;
         tableStart=candidate+1;
         code=code.first((candidate-1)*4);
         return true;
     }
     UINT CodeAddress(Index start) const
     {
-        const auto it=nextPc.find(start);
-        return it==nextPc.end() ? 0 : it->second;
+        const auto it=locations.find(start);
+        return it==locations.end() ? 0 : it->second.guest;
+    }
+    Index ForwardTarget(Index start,UINT op) const
+    {
+        const auto it=locations.find(start);
+        return it!=locations.end() && it->second.target!=SIZE_MAX ?
+            it->second.target : start+1+(op&65535);
     }
     bool Active() const { return !output.empty(); }
     bool Consumed(Index start,Index end) const
@@ -374,7 +441,8 @@ public:
         if (code.empty() || code.size()%4) return false;
         words.resize(code.size()/4);
         std::memcpy(words.data(),code.data(),code.size());
-        if (!Decode(waveLds)) return false;
+        PcEdges edges;
+        if (!Decode(waveLds,edges)) return false;
         // Only M0-relative addressing requires a distinct static register
         // index on each pass. All other backedges use the same scheduler.
         if (!getPc && (!reverse || (relative && onlyScc))) return true;
@@ -390,7 +458,7 @@ public:
             // Depth, budget or structural failures cannot trigger a retry.
             if (blocks.size()==before) return false;
         }
-        if (!Emit()) return false;
+        if (!Emit(edges)) return false;
         code={reinterpret_cast<const uint8_t*>(output.data()),output.size()*sizeof(UINT)};
         return true;
     }

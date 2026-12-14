@@ -4,6 +4,23 @@
 
 namespace pc_compat::test_fixtures {
 
+// SETPC jumps over a reachable arm longer than a SOPP displacement.
+// The taken jump keeps v0 and clears SCC via ADDC. The alternate arm
+// changes v0 and preserves the nonzero comparison through the join.
+inline std::vector<uint8_t> ScalarPcJump(UINT extra=0,UINT high=128,bool bypass=false)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0x7e00028b,0xbf078018,
+        bypass ? 0xbf850005u : 0xbf840005u,
+        0xbe8a1f00,0x800aff0a,0,0x820b000bu|(high<<8),0xbe80200a
+    };
+    words.insert(words.end(),32768,0xbf800000);
+    words.push_back(0x7e000296);
+    words[8]=4u*(UINT(words.size())-7)+extra;
+    words.insert(words.end(),{0x7e0202ff,0x13579bdf,0xbf840001,0x7e0002a1,0xe0740000,0x80040000});
+    return TwoTableProgram(words);
+}
+
 // SMEM loads a complete VCC even under a one-lane EXEC. The scalar
 // reads must recover all bits of both host halves after the LGKM wait.
 inline std::vector<uint8_t> NativeBufferVcc(bool w32, UINT wait=0xbf8cc07f,

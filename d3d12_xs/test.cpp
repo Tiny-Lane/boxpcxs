@@ -7172,6 +7172,11 @@ bool RunWideTableGpuReadback(TestRunState& s)
                rejectNative(RemainderCodeTable(0xaaaaaaabu,0x7e020280)) &&
                checkPair(RemainderCodeTable(),41u+canaries[0]%3u,canaries[0]),
                "unsigned quotient bound, invalid reciprocal and clobbered dividend")) return false;
+    if (!check(rejectNative(ScalarPcJump(2)) && rejectNative(ScalarPcJump(4)) &&
+               rejectNative(ScalarPcJump(0,129)) &&
+               checkPair(ScalarPcJump(),11u,0x13579bdfu) &&
+               checkPair(ScalarPcJump(0,128,true),33u,0x13579bdfu),
+               "SETPC long branch, SCC, target alignment, instruction boundary and high word")) return false;
     if (!check(rejectNative(SpilledCodeTable(1)) && rejectNative(SpilledCodeTable(0,1)) &&
                checkPair(SpilledCodeTable(),0x12345678u,0x89abcdefu),
                "wave64 split code pointer, mismatched definitions and unaligned pair")) return false;

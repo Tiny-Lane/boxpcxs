@@ -484,9 +484,19 @@ bool Emitter::Instruction(UINT op)
         return valid;
     }
     if ((op>>23)==0x17f) return Branch(op);
+    if (!graphicsStage && (op&0xffffff00u)==0xbe802000u) {
+        // SETPC has no fallthrough. The scheduler supplies the guest
+        // target and its relocated edge, not a substitute for SGPR
+        // validation. Reject differing incoming addresses or high bits.
+        const UINT src=op&255, target=schedule.CodeAddress(pc-1);
+        if (!target || src>=105 || (src&1) || state.pendingScalar[src] ||
+            state.pendingScalar[src+1] || state.s[src]!=CodeLow || state.s[src+1]!=CodeHigh ||
+            CodeWord(src)!=target || CodeWord(src+1)!=0) return false;
+        return Branch(0xbf820000u);
+    }
     if ((op&0xff80ffffu)==0xbe801f00u) {
         const UINT dst=(op>>16)&127, offset=schedule.CodeAddress(pc-1);
-        if (!offset || !schedule.tableStart || dst>=105 || (dst&1) ||
+        if (!offset || dst>=105 || (dst&1) ||
             state.pendingScalar[dst] || state.pendingScalar[dst+1]) return false;
         state.s[dst]=CodeLow;
         state.s[dst+1]=CodeHigh;
