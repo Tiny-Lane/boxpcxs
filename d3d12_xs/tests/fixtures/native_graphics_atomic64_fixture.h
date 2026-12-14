@@ -9,7 +9,8 @@ namespace pc_compat::test_fixtures {
 // through its join. Both derive EXEC from Covered, so only covered
 // lanes selected by the compare may update the UAV. QuadSelected first
 // expands to whole quads and must remain rejected.
-enum class Atomic64Case { Predicated, ExecZ, QuadSelected, SurvivorIntersection, QuadIntersection };
+enum class Atomic64Case { Predicated, ExecZ, QuadSelected, SurvivorIntersection, QuadIntersection,
+                          LivePartition, EscapedPartition, RevivedHelpers, SharedVote, StaleVote };
 
 // The VS and the PS export patch, descriptor prefix, atomic encoding
 // and GLC result encoding are reused from the straight-line
@@ -38,7 +39,10 @@ inline std::vector<uint8_t> NativeGraphicsAtomic64Shader(bool vertex, Atomic64Ca
         mov(8, 129), mov(9, 130), mov(10, 128), mov(11, 128),
         mov(12, 243) // v12 = -1.0f, the compare operand
     };
-    const bool intersect = mode == Atomic64Case::SurvivorIntersection || mode == Atomic64Case::QuadIntersection;
+    const bool partition = mode == Atomic64Case::LivePartition || mode == Atomic64Case::EscapedPartition;
+    const bool shared = mode == Atomic64Case::SharedVote || mode == Atomic64Case::StaleVote;
+    const bool intersect = partition || shared || mode == Atomic64Case::RevivedHelpers ||
+                           mode == Atomic64Case::SurvivorIntersection || mode == Atomic64Case::QuadIntersection;
     size_t emptyBranch = 0;
     if (intersect) {
         // Save Covered before WQM. The false 0 < -1 kill leaves all
@@ -47,6 +51,16 @@ inline std::vector<uint8_t> NativeGraphicsAtomic64Shader(bool vertex, Atomic64Ca
         ps.insert(ps.end(), {0xbe90047e, 0x7c221880, 0x8a8c7e0c, 0xbf840000,
                             0xbe920a0c, 0x87fe1210});
         emptyBranch = ps.size() - 3;
+        if (partition) {
+            // The uniform scalar path splits live quads around red=.25.
+            // Both EXEC partitions must restore the low half of the UAV
+            // input. Jumping into the local EXEC restore is invalid.
+            // s22 already holds a dead copy when the arm reuses it.
+            ps.insert(ps.end(), {0xbe96047e, 0xbf068080,
+                                 mode == Atomic64Case::LivePartition ? 0xbf84000au : 0xbf840009u,
+                                 mov(8, 128), 0xbe96047e, 0x7c2208ff, 0x3e800000, 0xbf880001, mov(8, 129),
+                                 0x8afe7e16, 0xbf880001, mov(8, 129), 0xbefe0416});
+        }
     }
     if (mode == Atomic64Case::QuadSelected) ps.push_back(0xbefe0a7e); // S_WQM_EXEC
     ps.push_back(0xbe90047e); // save EXEC in s16:s17
@@ -58,19 +72,28 @@ inline std::vector<uint8_t> NativeGraphicsAtomic64Shader(bool vertex, Atomic64Ca
     if (intersect) {
         // Both EXECZ edges share the same restore. Only s12 removes
         // helpers. The otherwise identical saved quad s16 must fail.
-        ps.insert(ps.end(), {0xbf880004, mode == Atomic64Case::SurvivorIntersection ?
+        if (shared) {
+            // The scalar vote, outer EXECZ and inner EXECZ share the
+            // restore. s20 is local to the inner edge and unavailable
+            // on either bypass. The true vote executes the atomic.
+            ps.insert(ps.end(), {0xbf880007, 0x7d841081, 0x87ea6a7e, 0xbf860004});
+        } else ps.push_back(0xbf880004);
+        ps.insert(ps.end(), {mode != Atomic64Case::QuadIntersection ?
                             0xbe94240cu : 0xbe942410u, 0xbf880002});
     }
     if (mode == Atomic64Case::ExecZ) ps.push_back(0xbf880002); // skip atomic and its argument
     ps.insert(ps.end(), {
         0xf05c3308, 0x0000080a, // IMAGE_ATOMIC_MAX_X2, GLC, data v8/v9, coords v10/v11
-        0xbefe0410,            // restore EXEC from s16
+        mode == Atomic64Case::StaleVote ? 0xbefe0414u : 0xbefe0410u,
         0xbf8c3f70, 0x7e0c0d08, 0x7e0e0d09,
         0x0e0c0cff, 0x3c800000, 0x0e0e0eff, 0x3e000000,
         0xffffffff, 0xffffffff, 0xbf810000
     });
 
-    if (intersect) ps.insert(ps.end()-10, 0x87fe0c7e); // narrow restored EXEC to surviving coverage before EXP
+    // Reusing the survivor slot is valid only after EXEC has been
+    // narrowed to coverage. Saving first would bring back helpers.
+    if (mode == Atomic64Case::RevivedHelpers) ps.insert(ps.end()-10, {0xbe8c047e, 0x87fe0c7e});
+    else if (intersect) ps.insert(ps.end()-10, {0x87fe0c7e, 0xbe8c047e});
     const auto exportWord = static_cast<UINT>(ps.size()) - 3;
     if (intersect) {
         ps[emptyBranch] |= static_cast<UINT>(ps.size() - emptyBranch - 1);
@@ -148,7 +171,9 @@ inline bool CheckNativeGraphicsAtomic64(void* device, auto create, ID3D12RootSig
     selectedRoot = counterRoot.Get();
 
     for (auto mode : {Atomic64Case::Predicated, Atomic64Case::ExecZ, Atomic64Case::QuadSelected,
-                      Atomic64Case::SurvivorIntersection, Atomic64Case::QuadIntersection}) {
+                      Atomic64Case::SurvivorIntersection, Atomic64Case::QuadIntersection,
+                      Atomic64Case::LivePartition, Atomic64Case::EscapedPartition, Atomic64Case::RevivedHelpers,
+                      Atomic64Case::SharedVote, Atomic64Case::StaleVote}) {
         auto caseBytes = bytes;
         const auto vs = NativeGraphicsAtomic64Shader(true, mode);
         const auto ps = NativeGraphicsAtomic64Shader(false, mode);
@@ -161,7 +186,9 @@ inline bool CheckNativeGraphicsAtomic64(void* device, auto create, ID3D12RootSig
         const D3D12_PIPELINE_STATE_STREAM_DESC stream{caseBytes.size(), caseBytes.data()};
         ComPtr<ID3D12PipelineState> pipeline;
         const HRESULT hr = create(device, &stream, IID_PPV_ARGS(&pipeline));
-        const bool valid = mode != Atomic64Case::QuadSelected && mode != Atomic64Case::QuadIntersection && atomic64;
+        const bool valid = mode != Atomic64Case::QuadSelected && mode != Atomic64Case::QuadIntersection &&
+                           mode != Atomic64Case::EscapedPartition && mode != Atomic64Case::RevivedHelpers &&
+                           mode != Atomic64Case::StaleVote && atomic64;
         if (valid ? (FAILED(hr) || !pipeline ||
                      !CheckNativeColor(pipeline.Get(), counterRoot.Get(), 0,
                                        NativeLinkCase::ImageMax64, device)) :

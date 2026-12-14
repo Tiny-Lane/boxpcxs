@@ -66,6 +66,38 @@ struct MeshExports {
     size_t clipPc=0;
     UINT clipWords=0;
 
+    // VADDR may alias VDATA. Capture address agreement before the normal
+    // MIMG decoder overwrites it. Only a fixed, read-only SRV can prove
+    // that all selected invocations obtain the same texel.
+    struct UniformImage {
+        size_t next=0, domain=0, depth=0;
+        UINT data=0;
+    } image;
+    template<class Flow> void ObserveImage(const Emitter& e,const Flow& flow,UINT op,UINT arg)
+    {
+        if (e.waveSize!=64 || !flow.Selected() || !flow.loops.empty() || flow.partition ||
+            (op&~0x00040f3au)!=0xf0001000 || (arg&0x3fe00000)) return;
+        const UINT base=((arg>>16)&31)*4;
+        if (base+8>106 || e.state.s[base]<0 || e.state.s[base]%8) return;
+        const UINT view=static_cast<UINT>(e.state.s[base])/8;
+        if (view>=e.out.views.size()) return;
+        for (const auto& shape:compute_detail::imageShapes) {
+            if (shape.dim!=((op>>3)&7) || shape.srv!=e.out.views[view].kind) continue;
+            const UINT count=(arg&0x40000000) ? (shape.coords+1)/2 : shape.coords+((op>>18)&1);
+            const bool nsa=(op&2)!=0;
+            UINT extra=0;
+            if (nsa && !compute_detail::ReadPod(e.code,e.pc*4+8,extra)) return;
+            for (UINT i=0;i<count;++i) {
+                const UINT src=nsa && i ? (extra>>(8*(i-1)))&255 : (arg&255)+i;
+                if (src>=256 || !flow.UniformWord(e,256+src)) return;
+            }
+            const size_t next=e.pc+2+UINT(nsa);
+            for (const auto& arm:flow.arms) if (next>=arm.end) return;
+            image={next,flow.exec.definition,flow.arms.size(),(arg>>8)&255};
+            return;
+        }
+    }
+
     // A guarded primitive producer and its consumer use different bounds:
     // a lane's VGPR count need not equal its wave's first-lane SGPR count.
     // Guard the straight-line index unpack and its EXP together. A missing
@@ -110,6 +142,17 @@ struct MeshExports {
         using compute_detail::ReadPod;
         UINT op=0,arg=0;
         if (!ReadPod(e.code,e.pc*4,op)) return false;
+        if (image.next) {
+            // Reaching the next instruction means Image validated the
+            // descriptor, address and format. PublishLoad gives age 1
+            // only to the actual DMASK/D16 output words. Their VM wait
+            // remains mandatory, and no proof may cross an EXEC join.
+            if (e.pc==image.next && flow.Selected() && flow.loops.empty() && !flow.partition &&
+                flow.arms.size()==image.depth && flow.exec.definition==image.domain)
+                for (UINT i=image.data;i<256 && e.state.pendingBuffer[i]==1;++i)
+                    flow.localUniform.set(i);
+            image={};
+        }
         if (!PrimitiveGuard(e,flow,op)) return false;
         // An incoming value remains valid through a split only if neither
         // path writes it. Never publish one arm's definition at the join.
@@ -202,6 +245,7 @@ struct MeshExports {
             for (UINT i=0;i<(1u<<(k&7)) && start+i<128;++i) scalar(start+i);
         } else if (family==0x38 || family==0x3a || family==0x3c) {
             if (!ReadPod(e.code,e.pc*4+4,arg)) return false;
+            if (family==0x3c) ObserveImage(e,flow,op,arg);
             const UINT start=(arg>>8)&255;
             const UINT base=((arg>>16)&31)*4,addr=arg&255,kind=(op>>18)&255;
             bool varies=family!=0x38 || (kind>3 && (kind<12 || kind>15)) ||
@@ -314,6 +358,16 @@ struct MeshExports {
                     if (target<128) scalar(target);
                     if (e.waveSize==64 && target<127) scalar(target+1);
                 }
+            } else if (op>>16==0xd760) {
+                // A fixed READLANE restores one SGPR, even though its
+                // encoding occupies the vector destination field. Do
+                // not propagate any earlier mesh-count or lane proof.
+                if (d>=106) return false;
+                group.Scalar(d,true);
+                scalar(d);
+            } else if (op>>16==0xd761) {
+                group.Vector(d,true);
+                vg[d]={};
             } else if (op>>16==0xd582) {
                 // A VOP3 READFIRSTLANE writes an SGPR, not VDST.
                 if (d>=106) return false;

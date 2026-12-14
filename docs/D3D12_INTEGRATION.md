@@ -724,6 +724,12 @@ Vertex and pixel programs can read the first active lane when the source
 VGPR is provably uniform. A pixel CNDMASK retains uniformity only when both
 data operands and the selector are uniform in that EXEC domain. The proof
 does not cover helper lanes added after a covered write.
+Inside an EXECZ arm, independent register arithmetic preserves a
+selected value's uniformity. Overwriting that register with a varying
+result ends the proof. Flat pixel inputs can also prove agreement within
+one quad through register arithmetic and a fixed structured SRV read.
+This allows implicit gradients in a descriptor partition selected by
+complete quads. It cannot justify a wave-wide vote or first-lane read.
 For descriptor partitions, the compiler checks
 the key, remaining mask and final EXEC restore. Per-lane descriptor
 selection requires the same key for each resource in the partition.
@@ -733,13 +739,19 @@ extends the component, then scales the result before applying saturation.
 uses a scalar VCC test only when the comparison and mask operations
 prove that all active lanes agree. Forward branches intersect incoming
 definitions. Acyclic regions with shared tails use common postdominators
-to order both paths before the join. Branch targets must land on instruction
+to order both paths before the join. Guards sharing an ELSE arm each
+enter it with their own register definitions. A comparison in a pair of
+fall-through EXEC partitions cannot replace the saved parent mask or
+pass its predicate into the opposite arm. Branch targets must land on instruction
 boundaries. This includes two crossing conditional branches with no
 unconditional jump. A selected scalar branch restores the incoming state
 on the second arm and predicates both arms on active lanes. A shared
 empty-wave exit requires a proven empty survivor mask and a null export.
 An IF arm may jump over that block into the join only when the decoded
-null terminal ends exactly at the ELSE entry.
+null terminal ends exactly at the ELSE entry. A loop entered below its
+update block can execute a separate first iteration. Its inverted latch
+skips the remaining loop on exit. Both copies retain the same register
+checks and external branches must preserve the single entry.
 Nested loop headers retain only uniform values that stay
 uniform on the back edge. If a table descriptor word loses its identity
 at the latch, the compiler discards that fact at the header and lowers

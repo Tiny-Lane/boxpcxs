@@ -8,7 +8,9 @@ namespace pc_compat::test_fixtures {
 
 // A uniform counter must run three iterations or the final triangle shifts.
 // A vertex-dependent compare cannot represent the whole guest wave vote.
-enum class GraphicsFlowGapCase { VccLoopNz, VccLoopZ, VccLoopNested, VccLoopVarying, VccLoopClobbered };
+enum class GraphicsFlowGapCase { VccLoopNz, VccLoopZ, VccLoopNested, VccLoopVarying, VccLoopClobbered,
+                                 ParkedMask, MixedMask, LostLane, RecoveredVector, StaleVector,
+                                 SharedTailFirst, SharedTailSecond, SharedTailMissing, StaleWord };
 
 inline std::vector<uint8_t> NativeGraphicsFlowGapShader(GraphicsFlowGapCase mode)
 {
@@ -76,6 +78,59 @@ inline std::vector<uint8_t> NativeGraphicsFlowGapShader(GraphicsFlowGapCase mode
             mov(15, 129), 0xbe96047eu, vcmp(0xd2, 1, 128), 0xbf880001u,
             mov(clobber ? 15 : 16, 128), 0xbefe0416u,
             vcmp(0xc2, 15, 129), 0xbf870001u, mov(13, 128), 0xbefe0414u
+        });
+    }
+    if (mode==GraphicsFlowGapCase::ParkedMask || mode==GraphicsFlowGapCase::MixedMask ||
+        mode==GraphicsFlowGapCase::LostLane) {
+        // s[18:19] is true when the loop terminates. Park its two
+        // halves in v32, overwrite the pair, and recover it before
+        // reconvergence. A lost predicate shifts the output triangle.
+        const bool mixed=mode==GraphicsFlowGapCase::MixedMask;
+        const bool lost=mode==GraphicsFlowGapCase::LostLane;
+        vs.insert(vs.end(), {
+            0xd4c20012u,128u|(268u<<9),0xbe94047eu,vcmp(0xd2,12,128),0xbf88000fu,
+            0xd7610020u,0x00010012u,
+            mixed ? 0xd4c20012u : mov(15,128),mixed ? 129u|(268u<<9) : mov(15,129),
+            0xd7610020u,0x00010213u,
+            smov(18,128),smov(19,128),mov(lost ? 32 : 15,128),
+            0xd7600012u,0x00010120u,mov(15,128),0xd7600013u,0x00010320u,0xbf800000u,
+            0xbefe0414u,
+            0xd501000du,128u|(269u<<9)|(18u<<18)
+        });
+    }
+    if (mode==GraphicsFlowGapCase::RecoveredVector || mode==GraphicsFlowGapCase::StaleVector) {
+        // v25 is defined only on the edge that changes v24 from zero.
+        // Inverting the VCC test against EXEC swaps the two implications.
+        // An independent write to the flag must break the correlation.
+        vs.insert(vs.end(), {
+            mov(24,128),0xbf068080u,0xbf840002u,mov(24,193),mov(25,269),
+            mov(13,128),mov(mode==GraphicsFlowGapCase::StaleVector ? 24 : 23,193),
+            vcmp(0xc2,24,193),0x8aea6a7eu,0xbf870001u,mov(13,281)
+        });
+    }
+    if (mode==GraphicsFlowGapCase::SharedTailFirst || mode==GraphicsFlowGapCase::SharedTailSecond ||
+        mode==GraphicsFlowGapCase::SharedTailMissing) {
+        // Both EXECZ edges skip the shared computation. The active
+        // edges must each define v25 before the common tail reads it.
+        const bool first=mode==GraphicsFlowGapCase::SharedTailFirst;
+        const bool missing=mode==GraphicsFlowGapCase::SharedTailMissing;
+        vs.insert(vs.end(), {
+            mov(13,128),first ? 0xbf068080u : 0xbf068180u,0xbf840005u,
+            0xbe94047eu,vcmp(0xd2,12,128),0xbf880008u,mov(25,first ? 270 : 128),0xbf820004u,
+            0xbe94047eu,vcmp(0xd2,12,128),0xbf880003u,mov(missing ? 26 : 25,first ? 128 : 270),
+            mov(13,281),0xbf800000u,0xbefe0414u
+        });
+    }
+    if (mode==GraphicsFlowGapCase::ParkedMask || mode==GraphicsFlowGapCase::StaleWord) {
+        // A temporary numeric save may survive local SGPR reuse. Once
+        // that temporary changes it cannot prove a matching bypass.
+        const bool stale=mode==GraphicsFlowGapCase::StaleWord;
+        vs.insert(vs.end(), {
+            smov(24,255),0x40400000u,0xbe94047eu,vcmp(0xd2,12,128),0xbf880005u,
+            smov(25,24),smov(24,128),smov(26,25),smov(stale ? 26 : 25,128),smov(24,26),
+            0xbefe0414u,mov(15,24),
+            // Keep the preceding parked predicate observable too.
+            vop2(4,13,15,256+13),vop2(3,13,14,256+13)
         });
     }
     vs.push_back(vop2(4, 13, 14, 256 + 13));          // v13 -= 3.0f.

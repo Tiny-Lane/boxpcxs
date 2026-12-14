@@ -41,6 +41,10 @@ struct GraphicsWaveFlow {
         std::map<size_t,Edge> pending;
         bool fallthrough=true;
     };
+    struct SharedTail {
+        Edge active;
+        size_t restore;
+    };
     struct Arm {
         size_t end;
         Branch branch;
@@ -56,6 +60,10 @@ struct GraphicsWaveFlow {
         // Both edges independently narrowed EXEC and must reach the
         // same restore with the identical parent mask.
         bool sharedRestore=false;
+        std::unique_ptr<SharedTail> tail;
+        // One-based SGPR at the entry of this predicated arm. A copy
+        // made by a nested arm cannot define an alias in its parent.
+        std::array<uint8_t,106> entryWord{};
     };
     Scope exec{Kind::All};
     Masks masks{};
@@ -81,25 +89,29 @@ struct GraphicsWaveFlow {
     // only, and intersect across edges selected by a uniform vote.
     std::bitset<256> localUniform;
     // A flag that is definitely zero on one incoming edge can prove
-    // numeric SGPR definitions from the other edge. The implication
+    // register definitions from the other edge. The implication
     // survives only until the next split or a write to either operand.
     using Words=std::bitset<106>;
     struct ConditionalWords {
-        struct Fact { std::bitset<256> flags; Words words; };
+        struct Reaching { Words words; std::bitset<256> vectors; };
+        struct Fact { std::bitset<256> flags; Reaching valid; };
         std::array<Fact,2> facts;
-        std::array<Words,2> vote;
+        std::array<Reaching,2> vote;
 
         void Remember(UINT index,const State& zero,const State& other)
         {
             auto& fact=facts[index];
             fact.flags=zero.zero & zero.v & other.v & ~other.zero;
             if (fact.flags.none()) return;
+            // The vote may recover a word defined only on this edge.
+            // Keep all waits and type facts at their ordinary meet.
+            fact.valid.vectors=other.v & ~zero.v;
             using namespace compute_detail::rdna;
             // The bypass can still hold an old predicate or descriptor.
             // Its type is immaterial when a nonzero flag proves the other
             // edge ran. Only that edge's actual numeric writes qualify.
             for (UINT i=0;i<106;++i)
-                if (other.s[i]==Data || other.s[i]==Immediate || other.s[i]==Zero) fact.words.set(i);
+                if (other.s[i]==Data || other.s[i]==Immediate || other.s[i]==Zero) fact.valid.words.set(i);
         }
 
         void Compare(const State& state,UINT kind,UINT a,UINT b)
@@ -111,8 +123,10 @@ struct GraphicsWaveFlow {
             // EQ to a nonzero word or NE to zero implies a nonzero
             // flag. The opposite cases imply it on the false edge.
             const bool edge=((kind&7)==2)==(bits!=0);
-            for (const auto& fact:facts)
-                if (fact.flags[b-256]) vote[edge]|=fact.words;
+            for (const auto& fact:facts) if (fact.flags[b-256]) {
+                vote[edge].words|=fact.valid.words;
+                vote[edge].vectors|=fact.valid.vectors;
+            }
         }
     } conditional;
     struct Loop {
@@ -125,6 +139,27 @@ struct GraphicsWaveFlow {
     std::map<size_t,size_t> latches;
     std::vector<Loop> loops;
     UINT retries=0;
+    // Like LARP's unspill, a constant VGPR lane can name a parked
+    // scalar even when that lane is inactive. State::spills propagates
+    // reaching definitions through joins and invalidates vector writes.
+    struct Parked {
+        UINT source;
+        Scope domain;
+        size_t depth;
+        int tag;
+        Scope predicate;
+        bool incoming;
+    };
+    std::vector<Parked> parked;
+    // A half-written pair is valid only within one basic block. The
+    // saved words themselves survive across blocks via State::spills.
+    std::array<UINT,106> saving{}, restoring{};
+    void SplitParkedPairs()
+    {
+        if (parked.empty()) return;
+        saving.fill(0);
+        restoring.fill(0);
+    }
     // A descriptor waterfall partitions the live lanes by equal keys.
     // Once equality, read-only effects and exact removal of the selected
     // lanes are proven, each lane can use its own key directly. The heap
@@ -196,7 +231,8 @@ struct GraphicsWaveFlow {
         if (loops.size()>=8 || (!Full() && !Selected()) ||
             narrowing || restore || alternate || deferredBarrier || NullPath() ||
             (!arms.empty() && it->second>=arms.back().end) ||
-            (!loops.empty() && it->second>=loops.back().edge) || e.state.spills) return false;
+            (!loops.empty() && it->second>=loops.back().edge)) return false;
+        SplitParkedPairs();
         // No path-local fact from outside the loop can prove a later
         // iteration. Each latch must compute its own scalar condition.
         auto& state=e.state;
@@ -225,7 +261,9 @@ struct GraphicsWaveFlow {
         const auto& state=e.state;
         if (loop.edge+1!=e.pc || loop.header+65536u-(op&65535u)!=e.pc ||
             arms.size()!=loop.depth || exec!=loop.domain || narrowing || restore || alternate ||
-            state.spills ||
+            // A parked word may cross a loop only if every slot
+            // keeps its exact reaching definition on the backedge.
+            state.spills!=loop.incoming.spills ||
             (vcc ? !UniformVote(e) : (!state.scc || !state.uniformScc)) ||
             (state.pendingScalar&~loop.incoming.pendingScalar).any() ||
             std::any_of(state.pendingBuffer.begin(),state.pendingBuffer.end(),
@@ -329,8 +367,42 @@ struct GraphicsWaveFlow {
         }
     }
 
+    // Two scalar alternatives may each narrow EXEC, skip to one
+    // restore on EXECZ and reach an earlier common block when active.
+    // Meet the active edges first. The bypasses must not see the
+    // common block's temporaries until the final EXEC restore.
+    bool MergeSharedTail(Emitter& e,size_t outer)
+    {
+        if (arms.size()!=outer+2 || restore || narrowing || alternate) return false;
+        auto& split=arms[outer];
+        auto& child=arms.back();
+        if (split.branch!=Branch::Else || e.pc!=split.end || child.branch!=Branch::Subset ||
+            child.end!=split.tail->restore || child.parent!=split.parent ||
+            exec.kind!=Kind::Subset || child.inverse) return false;
+        auto& active=split.tail->active;
+        active.Merge(e.state,masks,localUniform);
+        e.state=std::move(active.state);
+        masks=active.masks;
+        localUniform=active.uniform;
+        // The first arm was already merged with its bypass in Jump.
+        // Its pending writes still belong to the eventual reconvergence.
+        child.incoming.Merge(split.incoming);
+        child.entryWord.fill(0);
+        child.uniformAtSplit&=split.uniformAtSplit;
+        for (size_t i=0;i<child.masks.size();++i)
+            if (child.masks[i]!=split.masks[i]) child.masks[i]={};
+        split=std::move(child);
+        arms.pop_back();
+        conditional={};
+        SplitParkedPairs();
+        exec={Kind::Subset,UINT_MAX,UINT_MAX,UINT_MAX,e.pc};
+        e.body+="}\n}\nif(active){\n";
+        return true;
+    }
+
     bool Begin(Emitter& e)
     {
+        if (narrowing || (!arms.empty() && e.pc>=arms.back().end)) SplitParkedPairs();
         laneCompare=firstLaneCompare=varyingBound=false;
         vectorPrefix=UINT_MAX;
         // CMPX alone predicates straight-line vector work, even when no
@@ -377,8 +449,12 @@ struct GraphicsWaveFlow {
         // A child EXECZ may span a scalar sibling only when its last
         // reachable instruction closes the scalar edge in Jump. Never
         // accept an apparent branch hidden inside an operand or literal.
-        for (const auto& arm:arms)
-            if (arm.sharedRestore && arm.branch==Branch::Scalar && e.pc>=arm.end) return false;
+        for (size_t i=0;i<arms.size();++i) {
+            const auto& arm=arms[i];
+            if (!arm.sharedRestore || e.pc<arm.end) continue;
+            if (arm.branch==Branch::Scalar) return false;
+            if (arm.tail && !MergeSharedTail(e,i)) return false;
+        }
         while (!arms.empty() && e.pc>=arms.back().end) {
             auto& arm=arms.back();
             if (e.pc!=arm.end) return false; // target in an extension word
@@ -528,6 +604,7 @@ struct GraphicsWaveFlow {
 
     bool Jump(Emitter& e, UINT op)
     {
+        SplitParkedPairs();
         const UINT kind=op>>16, delta=op&65535;
         const auto vote=conditional.vote;
         conditional={};
@@ -540,14 +617,16 @@ struct GraphicsWaveFlow {
         if (kind==0xbf82) {
             if (inForward) return ForwardJump(e,target,nullptr);
             if (arms.size()>=2 && arms.back().branch==Branch::Subset) {
-                const auto& outer=arms[arms.size()-2];
+                auto& outer=arms[arms.size()-2];
                 if (outer.sharedRestore && outer.branch==Branch::Scalar && e.pc==outer.end) {
-                    // Both taken EXECZ and the unconditional edge exit
-                    // to the shared restore. Close the active lane guard,
-                    // then lower the sibling from the scalar split. Do
-                    // not execute an early MOV or publish child SGPRs.
+                    // An earlier active join has its own reaching
+                    // definitions. Save them before meeting the bypass.
                     const auto& child=arms.back();
-                    if (child.end!=target || outer.parent!=child.parent) return false;
+                    if (target>child.end || target<=e.pc || outer.parent!=child.parent) return false;
+                    if (target<child.end) {
+                        outer.tail=std::make_unique<SharedTail>(
+                            SharedTail{{e.state,masks,localUniform},child.end});
+                    }
                     Join(child,e);
                     exec=outer.parent;
                     e.masked=!Full();
@@ -589,10 +668,13 @@ struct GraphicsWaveFlow {
             arms.back().opening=e.body.size();
             arms.back().uniformAtSplit=localUniform;
             // The bypass keeps the original state. On fallthrough the
-            // proven flag supplies only a numeric definition. Preserve
-            // pendingScalar until the guest actually waits for its load.
+            // proven flag supplies only numeric definitions. A sparse
+            // VGPR still needs a full write before ordinary vector use.
+            const auto& implied=vote[kind==0xbf86];
+            if (implied.vectors.any()) for (UINT i=0;i<256;++i)
+                if (implied.vectors[i] && !e.state.HasSpill(i)) e.state.v.set(i);
             for (UINT i=0;i<106;++i)
-                if (vote[kind==0xbf86][i] && e.state.s[i]==compute_detail::rdna::Unknown)
+                if (implied.words[i] && e.state.s[i]==compute_detail::rdna::Unknown)
                     e.state.s[i]=compute_detail::rdna::Data;
             e.body+=kind==0xbf86 ? "if(mask[106]){\n" : "if(!mask[106]){\n";
         } else if (kind==0xbf84 || kind==0xbf85) {
@@ -606,10 +688,14 @@ struct GraphicsWaveFlow {
         } else if (kind==0xbf88) {
             if (crosses) {
                 auto& outer=arms.back();
-                if (!narrowing || alternate || outer.branch!=Branch::Scalar || outer.forward ||
-                    outer.sharedRestore || outer.parent!=*narrowing ||
+                if (!narrowing || alternate || outer.forward || outer.parent!=*narrowing ||
                     (arms.size()>1 && target>arms[arms.size()-2].end)) return false;
-                outer.sharedRestore=true;
+                if (outer.tail) {
+                    if (outer.branch!=Branch::Else || target!=outer.tail->restore) return false;
+                } else {
+                    if (outer.branch!=Branch::Scalar || outer.sharedRestore) return false;
+                    outer.sharedRestore=true;
+                }
             }
             if (narrowing) {
                 if (exec.kind!=Kind::Subset) return false;
@@ -703,11 +789,18 @@ struct GraphicsWaveFlow {
     void Invalidate(UINT first, UINT width, bool scalar)
     {
         if (scalar) {
+            if (!parked.empty()) for (UINT i=first;i<106 && i<first+width;++i) {
+                saving[i&~1u]=0;
+                restoring[i]=0;
+            }
             for (auto& arm:arms) {
                 if (arm.branch==Branch::Exec || arm.branch==Branch::Subset ||
                     arm.branch==Branch::Complement || arm.branch==Branch::Predicated) {
                     if (first==124) arm.writesM0=true;
-                    for (UINT i=first;i<first+width && i<108;++i) arm.scalarWrites.set(i);
+                    for (UINT i=first;i<first+width && i<108;++i) {
+                        arm.scalarWrites.set(i);
+                        if (i<106) arm.entryWord[i]=0;
+                    }
                 }
             }
         }
@@ -727,15 +820,19 @@ struct GraphicsWaveFlow {
                 // never preserves the old constant on every lane.
                 for (auto& def:definitions) def.zeros.reset(i);
                 for (auto& def:guardedExports) def.words.reset(i);
-                for (auto& fact:conditional.facts) fact.flags.reset(i);
+                for (auto& fact:conditional.facts) {
+                    fact.flags.reset(i);
+                    fact.valid.vectors.reset(i);
+                }
+                for (auto& edge:conditional.vote) edge.vectors.reset(i);
             }
             return;
         }
         for (UINT i=first;i<first+width && i<108;++i) {
             if (i>=106) conditional.vote={};
             else {
-                for (auto& fact:conditional.facts) fact.words.reset(i);
-                for (auto& words:conditional.vote) words.reset(i);
+                for (auto& fact:conditional.facts) fact.valid.words.reset(i);
+                for (auto& edge:conditional.vote) edge.words.reset(i);
             }
         }
         const auto hit=[&](UINT word){return word>=first && word-first<width;};
@@ -772,9 +869,14 @@ struct GraphicsWaveFlow {
             Invalidate((arg>>8)&255,4,false);
         } else if (op>>30==2) {
             if (tag!=0x17e && tag!=0x17f && !(tag>=0x163 && tag<=0x16e) && tag!=0x175) {
+                // Width is that of the destination. B64 reductions, for
+                // example, consume two words but produce just one.
+                const UINT sub=(op>>8)&255;
                 const bool pair=tag==0x10b || tag==0x10f || tag==0x111 || tag==0x113 ||
                                 tag==0x115 || tag==0x11f ||
-                                (tag==0x17d && (((op>>8)&255)==4 || ((op>>8)&255)==0x24));
+                                (tag==0x17d && (sub==4 || sub==6 || sub==8 || sub==0xa ||
+                                 sub==0xc || sub==0x1c || sub==0x1e || sub==0x1f || sub==0x2d ||
+                                 (sub>=0x24 && sub<=0x2b) || (sub>=0x37 && sub<=0x3a)));
                 Invalidate((op>>16)&127,pair ? 2u : 1u,true);
             }
         } else if (family==0x33) {
@@ -799,7 +901,7 @@ struct GraphicsWaveFlow {
                     Invalidate(target,2,true);
                     masks[target]={};
                 }
-                Invalidate(ext ? op&255 : (op>>17)&255,1,kind==0x182);
+                Invalidate(ext ? op&255 : (op>>17)&255,1,kind==0x182 || kind==0x360);
             }
         }
         return true;
@@ -1028,6 +1130,107 @@ struct GraphicsWaveFlow {
             [&](UINT pred){return masks[pred].Scalar() || ActiveUniform(masks[pred]);});
     }
 
+    // Scalar moves in an EXECZ region can temporarily reuse a parent
+    // register. Restore its reaching definition only when the exact
+    // original word comes back. The regular SALU path emits both moves.
+    void TrackScalarCopy(const Emitter& e, UINT dst, UINT src)
+    {
+        if (arms.empty() || src>=106 || dst>=106 || dst==src ||
+            e.state.pendingScalar[src] || e.state.pendingScalar[dst]) return;
+        auto& arm=arms.back();
+        // Never let a preheader alias certify a different loop trip.
+        if ((arm.branch!=Branch::Subset && arm.branch!=Branch::Exec) ||
+            (!loops.empty() && arms.size()<=loops.back().depth)) return;
+        using namespace compute_detail::rdna;
+        const int tag=e.state.s[src];
+        if (tag!=Data && tag!=Zero && tag!=Immediate && tag!=Aligned16) return;
+        const auto origin=arm.scalarWrites[src] ? arm.entryWord[src] : uint8_t(src+1);
+        if (!origin || arm.incoming.s[origin-1]!=tag ||
+            (tag==Immediate && arm.incoming.literals[origin-1]!=e.state.literals[src])) return;
+        arm.entryWord[dst]=origin;
+        if (origin==dst+1) arm.scalarWrites.reset(dst);
+    }
+
+    bool ParkLane(Emitter& e, UINT op)
+    {
+        using namespace compute_detail::rdna;
+        const bool write=(op>>16)==0xd761;
+        const UINT arg=e.Next(), src=arg&511, sel=(arg>>9)&511, dst=op&255;
+        if (!e.valid || (op&0xff00) || (arg>>18) || sel<128 || sel>=192 ||
+            (write ? src>=106 : (src<256 || dst>=106)) || !loops.empty() ||
+            (!Full() && arms.empty())) return false;
+        const UINT reg=write ? src : dst, vg=write ? dst : src-256;
+        const UINT key=vg*64+sel-128, pair=reg&~1u;
+        if (e.state.pendingScalar[reg] || e.state.PendingVector(vg)) return false;
+        if (write) {
+            const bool predicate=e.IsPredicate(pair);
+            const int tag=e.state.s[reg];
+            const bool descriptor=tag>=0 && tag<HeapBuffer;
+            if (!predicate && !descriptor && tag!=Data && tag!=Aligned16 &&
+                tag!=Zero && tag!=Immediate) return false;
+            if (predicate && e.state.pendingScalar[reg^1]) return false;
+            // Distinct saves of a pair share an identity only while
+            // neither SGPR was overwritten. Never synthesize a ballot.
+            UINT id=predicate ? saving[pair] : 0;
+            if (!id) {
+                const bool incoming=predicate && !arms.empty() &&
+                    !arms.back().scalarWrites[pair] && !arms.back().scalarWrites[pair+1];
+                parked.push_back({predicate ? pair : reg,exec,arms.size(),tag,masks[pair],incoming});
+                id=static_cast<UINT>(parked.size());
+                if (predicate) saving[pair]=id;
+                if (!descriptor) {
+                    const auto name="parked"+std::to_string(id);
+                    e.body+=(predicate ? "bool " : "uint ")+name+"="+
+                            (predicate ? e.Mask(pair) : e.S(reg))+";\n";
+                }
+            }
+            // A prefix saved before the lane write no longer proves
+            // an ordinary numeric value in every lane of this VGPR.
+            for (auto& def:definitions) def.words.reset(vg);
+            e.state.EditSpills()[key]=HeapBuffer+int(id*2+(reg&1));
+            e.DefineVector(vg,false,true);
+            return true;
+        }
+        if (!e.state.spills) return false;
+        const auto it=e.state.spills->find(key);
+        if (it==e.state.spills->end() || it->second<HeapBuffer+2) return false;
+        const UINT id=UINT(it->second-HeapBuffer)/2;
+        const auto& value=parked[id-1];
+        // A conditional save can be observed only in its own arm.
+        // A forwarded basic block may have closed the HLSL scope.
+        if (value.depth!=arms.size() || value.domain!=exec ||
+            (!arms.empty() && arms.back().forward)) return false;
+        masks[pair]={};
+        e.state.s[reg]=Unknown;
+        e.state.wholeMask[pair]=0;
+        const auto name="parked"+std::to_string(id);
+        if (value.tag==Predicate) {
+            if ((UINT(it->second-HeapBuffer)&1)!=(reg&1)) return false;
+            restoring[reg]=id;
+            if (!restoring[reg^1]) return true;
+            if (restoring[reg^1]!=id || e.state.pendingScalar[reg^1]) return false;
+            restoring[pair]=restoring[pair+1]=0;
+            e.DefinePredicate(pair);
+            e.body+=e.Mask(pair)+"="+name+";\n";
+            // A prefix also depends on the old count SGPR. Its
+            // provenance cannot follow an arbitrary spill interval.
+            if (value.predicate.count==UINT_MAX && value.predicate.filter==UINT_MAX)
+                masks[pair]=value.predicate;
+            if (value.incoming && value.source==pair) {
+                // Both the bypass and restored arm retain the entry pair.
+                arms.back().scalarWrites.reset(pair);
+                arms.back().scalarWrites.reset(pair+1);
+            }
+        } else if (value.tag>=0) {
+            e.state.s[reg]=value.tag;
+            e.state.descriptorDefined[reg]=e.pc;
+        } else {
+            e.state.s[reg]=Data;
+            e.body+=e.S(reg)+"="+name+";\n";
+        }
+        return true;
+    }
+
     bool Instruction(Emitter& e, UINT op, bool& handled)
     {
         const UINT head=op>>16, tag=op>>23, family=op>>26;
@@ -1094,6 +1297,8 @@ struct GraphicsWaveFlow {
         const bool uniformResult=UniformAlu(e,op);
         const auto previousVote=conditional.vote;
         if (!ObserveWrites(e,op)) return false;
+        if (head==0xd761 || head==0xd760) return ParkLane(e,op);
+        if ((op&0xff80ff00)==0xbe800300) TrackScalarCopy(e,dst,a);
         if (uniformResult) localUniform.set(family==0x35 ? op&255 : (op>>17)&255);
         // A VS has no group lane input. Never interpret raw SGPR pairs
         // as per-lane masks, or convert a predicate to ballot DWORDs.

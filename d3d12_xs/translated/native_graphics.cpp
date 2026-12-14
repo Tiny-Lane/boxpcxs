@@ -120,6 +120,7 @@ ScalarEffect ScalarWordEffect(UINT op)
     if ((op&0xff80ff00)==0xbe800b00) return ScalarEffect::Word;
     if ((op&0xff80ff00)==0xbe800700) return ScalarEffect::WordAndScc;
     switch (op>>23) {
+    case 0x124: // S_BFM_B32 writes a word and preserves SCC.
     case 0x126: case 0x135: case 0x160: case 0x170:
         return ScalarEffect::Word;
     case 0x102: case 0x103: case 0x106: case 0x107: case 0x108: case 0x109:
@@ -257,18 +258,47 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 (e.waveSize==64 && e.state.pendingScalar[dst+1])) return false;
             if (!ps->flow.loops.empty() && (dst!=106 || sdwa)) return false;
             if (e.masked && !ps->Live()) {
-                if (!ps->join || kind>=256) return false;
+                // Without EXECZ both arms still execute the comparison.
+                // Its mask already includes active, and FinishSelection
+                // retires it before either a complement or a restore.
+                // Keep all saved EXEC identities out of the write set.
+                if (!ps->join && !ps->inlineRestore &&
+                    (ps->scope!=PixelExecution::Scope::Selected || !ps->parents.empty() ||
+                     ps->survivors!=UINT_MAX || kind>=256)) return false;
+                // VOP2 and VOP3B snapshot carry-in first. The shared
+                // decoder writes active && carry to the predicate and
+                // predicates the VGPR write separately. Neither output
+                // can prove a whole-wave vote in this selected arm.
+                if (kind>=256) {
+                    if (!ps->join || ps->scope!=PixelExecution::Scope::Selected) return false;
+                    if (kind>=0x128 && kind<=0x12a) {
+                        UINT mask=106;
+                        if (family==0x35) {
+                            UINT extra=0;
+                            if (!ReadPod(e.code,e.pc*4,extra)) return false;
+                            mask=(extra>>18)&511;
+                        }
+                        if (!e.IsPredicate(mask) || e.state.pendingScalar[mask] ||
+                            (e.waveSize==64 && e.state.pendingScalar[mask+1])) return false;
+                    }
+                    for (const auto& parent:ps->parents) if (parent.mask==dst) return false;
+                }
                 // SDWA can compare against the very SGPR pair it writes.
                 // Vector reads both old words before publishing active &&
                 // result. A saved EXEC must survive, and the new predicate
                 // belongs only to this arm, never to its EXECZ bypass.
-                if (sdwa && (dst==ps->localSave || dst==ps->survivors ||
+                if ((sdwa || !ps->join || kind>=256) && (dst==ps->localSave || dst==ps->survivors ||
                     dst==ps->expanded || dst==ps->subset ||
                     ps->Mask(e,dst)!=PixelExecution::Scope::Unknown)) return false;
                 ps->selectedPredicates.set(dst);
-                if (dst==106) ps->selectedVote=true; // VCMP already includes EXEC.
+                if (dst==106) ps->selectedVote=true; // Both VCMP and carry-out include EXEC.
             }
+            // Agreement on a selected EXEC is sufficient for a local
+            // comparison. The wider domain cannot inherit this fact.
+            const auto parentUniform=e.state.uniform;
+            if (selected) e.state.uniform|=ps->selectedUniform;
             ps->flow.Compare(e,op,kind,dst);
+            e.state.uniform=parentUniform;
             ps->saved[dst]=PixelExecution::Scope::Unknown;
             ps->liveParents.reset(dst);
             ps->selectedCopies.reset(dst);
@@ -276,26 +306,58 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         // Read all dependency facts before a destination aliases a source.
         // EXEC, VCC, lane selectors and unproven CNDMASK predicates cannot
         // supply a numeric wave-uniform input to the pixel scalar path.
-        const bool same=selected && GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
-            if (src>=256) return e.state.uniform[src-256] || ps->selectedUniform[src-256];
-            return numeric(src);
+        // Keep independent definitions across a varying ALU operation.
+        // UniformAlu enumerates the inputs of single-result operations.
+        // Complete that walk even if the first operand varies, so that
+        // an unknown write set still terminates the interval.
+        bool same=true;
+        const bool tracked=selected && GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
+            same&=src>=256 ? e.state.uniform[src-256] || ps->selectedUniform[src-256] : numeric(src);
+            return true;
         },[](UINT){return false;});
+        // Propagate flat data through register arithmetic only. The
+        // predicate of a select and scalar descriptor keys are separate
+        // domains. Never promote this result to a wave-wide fact.
+        bool flatInput=false;
+        const bool quad=ps && kind>=256 && ps->WholeQuads() && e.state.quadUniform.any() &&
+            GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
+                UINT value=0;
+                if (src<256) return src==255 || InlineBits(src,value);
+                flatInput=true;
+                return e.state.quadUniform.test(src-256);
+            },[](UINT){return false;}) && flatInput;
         // CNDMASK needs both uniform data words and a uniform selector.
         // Read facts before the destination aliases a source. Expanding
         // covered-only writes into helper lanes loses this proof.
-        const bool uniformSelect=ps && !e.masked && kind==0x101 &&
-            (ps->scope==PixelExecution::Scope::Covered ||
-             (ps->scope==PixelExecution::Scope::Quad && ps->quadInputs)) &&
+        const bool uniformSelect=ps && kind==0x101 &&
+            ((!e.masked && ps->scope==PixelExecution::Scope::Covered) ||
+             (ps->quadInputs && (ps->scope==PixelExecution::Scope::Quad ||
+              (ps->scope==PixelExecution::Scope::LiveQuad && ps->Live())))) &&
             GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
                 return src>=256 ? e.state.uniform[src-256] : numeric(src);
             },[&](UINT pred){return ps->flow.uniform[pred];});
         if (!e.Vector(op) || e.exchange || e.firstActive || e.snapshots) return false;
+        if (quad) e.state.quadUniform.set(family==0x35 ? op&255 : (op>>17)&255);
         if (uniformSelect) e.state.uniform.set(family==0x35 ? op&255 : (op>>17)&255);
-        if (same) {
-            ps->selectedUniform.set(family==0x35 ? op&255 : (op>>17)&255);
+        if (tracked) {
+            ps->selectedUniform.set(family==0x35 ? op&255 : (op>>17)&255,same);
             ps->uniformEnd=e.pc;
         }
         return true;
+    }
+    if (op>>23==0x124) {
+        // BFM takes numeric shift counts. A lane predicate must never
+        // be materialized as an integer through a host wave ballot.
+        const UINT dst=(op>>16)&127;
+        if (dst>=106 || e.state.pendingScalar[dst] || !numeric(op&255) ||
+            !numeric((op>>8)&255)) return false;
+        if (ps && (!e.masked || ps->Live())) {
+            const UINT pair=e.waveSize==64 ? dst&~1u : dst;
+            if (pair==ps->survivors || pair==ps->expanded || pair==ps->localSave) return false;
+            ps->saved[pair]=PixelExecution::Scope::Unknown;
+            ps->flow.uniform.reset(pair);
+            ps->liveParents.reset(pair);
+        }
     }
     if (ps) {
         const bool wide=e.waveSize==64;
@@ -313,6 +375,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             ((op>>16)&127)<=106 && (!(e.masked && kind==21) ||
             // EXEC & ~mask in a temporary SGPR describes inactive or
             // helper lanes. It changes neither EXEC nor survivor coverage.
+            (ps->join && ((op>>16)&127)==106 && (op&255)==126) ||
             (ps->Live() && (op&255)==126 && ((op>>16)&127)!=ps->survivors &&
              ((op>>16)&127)!=ps->localSave && ((op>>16)&127)!=ps->expanded))) {
             const UINT dst=(op>>16)&127,a=op&255,b=(op>>8)&255;
@@ -321,7 +384,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                     if (!ps->join) return false;
                     ps->selectedPredicates.set(dst);
                     // XOR/OR can also set bits on unselected lanes.
-                    if (dst==106) ps->selectedVote=kind==15 && (a==126 || b==126);
+                    if (dst==106) ps->selectedVote=(kind==15 && (a==126 || b==126)) ||
+                                                      (kind==21 && a==126);
                 }
                 ps->saved[dst]=PixelExecution::Scope::Unknown;
                 ps->selectedCopies.reset(dst);
@@ -346,7 +410,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             return ps->localSave==UINT_MAX && !ps->outstanding.any() && ps->flow.Branch(e,op,ps->Live());
         // The latch checks the identity of every incoming SGPR. Keep
         // EXEC and the rasterizer's helper scope stable across this flow.
-        if (!ps->flow.loops.empty() && family!=0x38 && family!=0x3c && family!=0x3d &&
+        if (!ps->flow.loops.empty() && !ps->flow.ScalarLoop() && family!=0x38 && family!=0x3c && family!=0x3d &&
             (op>>16)!=0xbf8c && (op>>16)!=0xbf80) return false;
         if (op>>23==0x17d && ((op>>8)&255)>=0x0d && ((op>>8)&255)<=0x18) {
             // BCNT, FF and FLBIT share the compute SALU decoder. Only
@@ -452,7 +516,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
     } else if (ps.join || !ps.parents.empty() || !ps.quadInputs || ps.flow.Selected() ||
                (ps.flow.Open() && (ps.localSave==UINT_MAX || !ps.flow.Contains(edge+1))) ||
                !(ps.scope==Scope::Quad || (ps.scope==Scope::LiveQuad && ps.Live()))) return false;
-    const auto& quadOperands=selected ? ps.QuadOperands() : e.state.v;
+    const auto quadOperands=selected && !ps.WholeQuads() ? ps.QuadOperands() : e.state.v;
     const auto parent=[&](UINT reg) {
         if (reg>=106 || !e.IsPredicate(reg) || e.state.pendingScalar[reg] ||
             e.state.pendingScalar[reg+1]) return false;
@@ -768,14 +832,33 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             const bool local=execution.scope==PixelExecution::Scope::Selected && execution.join;
             if (!execution.flow.loops.empty() || (e.masked && !execution.Live() && !local) ||
                 e.pc>parameterEnd || !link.Interpolate(e,op,partial)) return false;
+            // Interpolate has checked MOV(P0) against the flat signature.
+            if (op>>26==0x32 && ((op>>16)&3)==2 && execution.WholeQuads())
+                e.state.quadUniform.set((op>>18)&255);
             continue;
         }
         // Inspect each pixel write in its own EXEC scope. A prior covered
         // write must not turn a later quad load into a side effect. Mesh
         // keeps the cumulative bit for its group-barrier validation.
         if (pixel) e.hasStore=false;
+        // A read-only buffer indexed by a flat value preserves agreement
+        // within this quad. Require a static SRV, IDXEN and zero SOFFSET;
+        // the normal buffer decoder still proves the descriptor and wait.
+        UINT quadLoad=UINT_MAX;
+        if (pixel && (op&0xfffff000u)==0xe0302000u && execution.WholeQuads()) {
+            UINT arg=0;
+            if (!ReadPod(e.code,e.pc*4,arg)) return false;
+            const UINT base=((arg>>16)&31)*4;
+            if (base<106 && arg>>24==128 && e.state.quadUniform[arg&255]) {
+                const UINT index=UINT(e.state.s[base])/8;
+                using Kind=compute_detail::rdna::Kind;
+                if (index<resources.views.size() && resources.views[index].kind==Kind::Structured)
+                    quadLoad=(arg>>8)&255;
+            }
+        }
         if (!link.AllowsRounding(op) ||
             !RegisterInstruction(e,op,pixel ? &execution : nullptr,partial)) return false;
+        if (quadLoad!=UINT_MAX) e.state.quadUniform.set(quadLoad);
         if (!e.valid) return false;
         // P1 values are deliberately absent from the definite-assignment
         // set. A write to any such register breaks the pair.

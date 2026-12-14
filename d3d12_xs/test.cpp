@@ -1523,7 +1523,9 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         const auto gapPs = NativeGraphicsShader(false, false);
         put(0x30, D3D12_SHADER_BYTECODE{gapPs.data(), gapPs.size()});
         for (auto mode : {GraphicsFlowGapCase::VccLoopNz, GraphicsFlowGapCase::VccLoopZ,
-                         GraphicsFlowGapCase::VccLoopNested}) {
+                         GraphicsFlowGapCase::VccLoopNested, GraphicsFlowGapCase::ParkedMask,
+                         GraphicsFlowGapCase::RecoveredVector, GraphicsFlowGapCase::SharedTailFirst,
+                         GraphicsFlowGapCase::SharedTailSecond}) {
             const auto gapVs = NativeGraphicsFlowGapShader(mode);
             put(0x18, D3D12_SHADER_BYTECODE{gapVs.data(), gapVs.size()});
             const auto original = bytes;
@@ -1535,7 +1537,10 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
             }
             pipeline.Reset();
         }
-        for (auto mode : {GraphicsFlowGapCase::VccLoopVarying, GraphicsFlowGapCase::VccLoopClobbered}) {
+        for (auto mode : {GraphicsFlowGapCase::VccLoopVarying, GraphicsFlowGapCase::VccLoopClobbered,
+                         GraphicsFlowGapCase::MixedMask, GraphicsFlowGapCase::LostLane,
+                         GraphicsFlowGapCase::StaleVector, GraphicsFlowGapCase::SharedTailMissing,
+                         GraphicsFlowGapCase::StaleWord}) {
             const auto gapVs = NativeGraphicsFlowGapShader(mode);
             put(0x18, D3D12_SHADER_BYTECODE{gapVs.data(), gapVs.size()});
             if (create(device, &stream, IID_PPV_ARGS(&pipeline)) != DXGI_ERROR_UNSUPPORTED || pipeline)
