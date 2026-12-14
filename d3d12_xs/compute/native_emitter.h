@@ -444,7 +444,9 @@ struct Emitter {
     // may gain one opposite-kind twin sharing the same table slot.
     std::bitset<ImageProgram::maxViews> dwordSrv;
     ViewSet measured;
-    // The widest typed read determines the final compute SRV declaration.
+    // An existing write fixes the UAV's type and arity. Until then,
+    // the widest typed read determines the final buffer declaration.
+    ViewSet typedWrites;
     // Record expression bounds in the append-only body. A zero width
     // denotes an unresolved FORMAT_X that still uses the uint path.
     struct TypedRead { size_t begin, end; UINT view, width; };
@@ -536,6 +538,8 @@ struct Emitter {
     static std::string Mask(UINT i) { return "mask[" + to_string(i) + "]"; }
     static std::string Bits(UINT value) { return to_string(value)+"u"; }
     bool AppendCodeTable(std::string& source) const;
+    bool AppendGroupHelpers();
+    bool AppendComputeSource(UINT x, UINT y, UINT z);
     std::string Read(UINT src, UINT literal, UINT needed=UINT_MAX)
     {
         if (src==124 && state.hasM0) return "m0";
@@ -647,6 +651,11 @@ struct Emitter {
     // Never clobber the independent word next to a saved EXEC mask.
     bool IsPredicate(UINT reg) const
     {
+        // VCC can be the destination of a scalar buffer load. Branch
+        // votes and carry consumers read the mask without going through
+        // NumericWord, so the LGKM dependency must also be checked here.
+        if (reg==106 && (state.pendingScalar[106] ||
+                         (waveSize==64 && state.pendingScalar[107]))) return false;
         return reg<=106 && state.s[reg]==Predicate &&
                (waveSize==32 || (!(reg&1) && state.s[reg+1]==Predicate));
     }

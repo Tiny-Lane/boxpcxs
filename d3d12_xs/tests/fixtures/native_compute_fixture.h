@@ -221,9 +221,10 @@ template<size_t N>
 inline std::vector<uint8_t> TwoViewShader(const uint32_t (&words)[N], uint32_t stride, bool surface,
                                           bool sample=false, bool sparse=false, uint32_t shape=2,
                                           uint32_t sampledShape=0, bool resourceHeap=false, UINT heapKind=5,
-                                          UINT vgprs=7)
+                                          UINT vgprs=7, bool projected=false)
 {
-    const uint32_t code = (sample ? 376 : 336)+(sparse ? 20 : 0)+(resourceHeap ? 20 : 0);
+    if (projected && (!sample || sparse || resourceHeap)) return {};
+    const uint32_t code = (sample ? 376 : 336)+(sparse ? 20 : 0)+(resourceHeap ? 20 : 0)+(projected ? 40 : 0);
     std::vector<uint32_t> raw((16+code+sizeof(words))/4);
     raw[0]=0x4d535346;
     raw[1]=0x101;
@@ -237,12 +238,12 @@ inline std::vector<uint8_t> TwoViewShader(const uint32_t (&words)[N], uint32_t s
     r[2]=sizeof(words);
     r[10]=256;
     r[15]=sample ? 3 : 2;
-    r[14]=r[15]+sparse+resourceHeap;
+    r[14]=r[15]+sparse+resourceHeap+(projected ? 2u : 0u);
     r[12]=256+20*r[14];
     r[20]=vgprs;
     // The volume and array fixtures use 4x4x4, with XYZ in v0:v2.
     const bool layered=surface && (shape==4 || shape==7);
-    r[30]=(layered ? 0x100a : surface ? 0x80a : 10)+(resourceHeap ? 4 : 0);
+    r[30]=(layered ? 0x100a : surface ? 0x80a : 10)+(resourceHeap ? 4 : 0)+(projected ? 2 : 0);
     r[31]=layered ? 4 : sample ? 8 : surface ? 4 : 128;
     r[32]=surface ? r[31] : 1;
     r[33]=layered ? 4 : 1;
@@ -264,6 +265,11 @@ inline std::vector<uint8_t> TwoViewShader(const uint32_t (&words)[N], uint32_t s
     if (sample) {
         const uint32_t layout[]{4,0,0,3,0}, access[]{0x401,0,3,0,4};
         std::memcpy(p+74,layout,20);
+        if (projected) {
+            // The unused u5 and b10 still appear in the full dictionary.
+            const UINT extra[]{3,16,1,5,4, 0,0,1,10,0x105};
+            std::memcpy(p+79,extra,sizeof(extra));
+        }
         std::memcpy(p+r[12]/4+10,access,20);
         const uint32_t reflected[]{
             0x30565350,136,52,0,0,0,0,0,UINT32_MAX,5,0,0,r[31],r[32],r[33],0,
@@ -308,10 +314,10 @@ inline std::vector<uint8_t> TransposeShader(uint32_t y=0)
 // Point sample a clamped 4x4 source into an 8x8 group. Exchange each
 // adjacent pair's red channel and broadcast lane 63's green channel.
 inline std::vector<uint8_t> SampleLaneShader(uint32_t address=0x92, uint32_t filter=0x04000000,
-                                             uint32_t border=0)
+                                             uint32_t border=0, UINT projectedOffset=0)
 {
     const uint32_t words[]{
-        0xbe850380, 0xf40c0202,0xfa000000, 0xf40c0402,0xfa000020,
+        0xbe850380, 0xf40c0202,0xfa000000, 0xf40c0402,0xfa000000u|(projectedOffset ? projectedOffset : 32u),
         0xb0000000u|address,0xbe8103ff,0x100000,0xbe8203ff,filter,0xbe8303ff,border,
         0x7e040d00,0x7e060d01,0x060404f0,0x060606f0,
         0x0e0404ff,0x3e800000, 0x0e0606ff,0x3e800000, 0x7e080280,
@@ -319,7 +325,7 @@ inline std::vector<uint8_t> SampleLaneShader(uint32_t address=0x92, uint32_t fil
         0xd8d4041f,0x04000004, 0xd7600018,0x00017f05, 0x7e0a0218,
         0xbf8cc07f, 0xf0201f08,0x00040400,0xbf810000
     };
-    return TwoViewShader(words,4,true,true);
+    return TwoViewShader(words,4,true,true,false,2,0,false,5,7,projectedOffset!=0);
 }
 
 // Gather green at a signed (-1,+1) offset. Four induction steps fold
@@ -427,26 +433,36 @@ inline std::vector<uint8_t> NativeUnusedAnchor(uint8_t packed=0x78, uint8_t head
     return AttachComputePriv(code,priv);
 }
 
+enum class ProjectedGap { None, UnusedSrv, ReadUnusedSrv, BadDeclaration, UnusedUav };
+
 // The creation root declares a single UAV. The shader consumes a
 // structured SRV first and writes to the second physical descriptor.
 // Two outputs with no trailing input leave the projection ambiguous.
 inline std::vector<uint8_t> NativeProjectedOutput(bool two=false, uint8_t packed=0xc0,
-                                                  UINT tailOffset=UINT_MAX)
+                                                  UINT tailOffset=UINT_MAX,
+                                                  ProjectedGap gap=ProjectedGap::None)
 {
     const bool cbvTail=tailOffset!=UINT_MAX;
     if (cbvTail && (!two || tailOffset>65532 || tailOffset%4)) return {};
+    const bool sparse=gap!=ProjectedGap::None;
+    if (sparse && !cbvTail) return {};
+    // Leave one physical declaration out of PSV and the used-resource
+    // table. The SMEM offsets remain physical, not compacted indices.
+    const UINT srv=sparse && gap!=ProjectedGap::UnusedUav ? 8u : 0u;
+    const UINT shift=sparse ? 8u : 0u;
+    const UINT load=gap==ProjectedGap::ReadUnusedSrv ? 0u : srv;
     std::vector<UINT> words{
-        0xbe860305,0xbe850380,0xf4080302,0xfa000000,0xf4080402,0xfa000020
+        0xbe860305,0xbe850380,0xf4080302,0xfa000000u+4*load,0xf4080402,0xfa000020u+4*shift
     };
-    if (two) words.insert(words.end(),{0xf4080602,0xfa000040});
-    if (cbvTail) words.insert(words.end(),{0xf4080702,0xfa000060,0xbf8cc07f,0xf420054e,0xfa000000u|tailOffset});
+    if (two) words.insert(words.end(),{0xf4080602,0xfa000040u+4*shift});
+    if (cbvTail) words.insert(words.end(),{0xf4080702,0xfa000060u+4*shift,0xbf8cc07f,0xf420054e,0xfa000000u|tailOffset});
     words.insert(words.end(),{0xbf8cc07f,0xf4200506,0xfa00000c,0xbf8cc07f,
                               0x7e000214,0x4a000006});
     if (cbvTail) words.push_back(0x4a000015);
     words.insert(words.end(),{0xe0700000,0x80040000});
     if (two) words.insert(words.end(),{0xe0700004,0x80060000});
     words.push_back(0xbf810000);
-    constexpr UINT code=464;
+    constexpr UINT code=480;
     std::vector<UINT> raw((16+code)/4+words.size());
     raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+UINT(words.size()*4);
     auto* p=raw.data()+4;
@@ -455,12 +471,13 @@ inline std::vector<uint8_t> NativeProjectedOutput(bool two=false, uint8_t packed
     p[24]=112;
     auto* r=p+28;
     r[0]=code; r[2]=UINT(words.size()*4);
-    r[10]=256; r[12]=356; r[14]=r[15]=3u+UINT(two)+UINT(cbvTail);
+    r[10]=256; r[12]=376; r[15]=3u+UINT(two)+UINT(cbvTail); r[14]=r[15]+UINT(sparse);
     r[20]=7; r[30]=6u<<1; r[31]=r[32]=r[33]=1;
     const UINT layout[]{
-        3,0,1,7,4, 3,8,1,6,4, 0,0,1,10,0x105, 3,16,1,5,4, 3,24,1,4,4,
-        2,0,10,0,0x10504, 0x303,8,6,16,0x404, 0x300,0,7,16,0x404,
-        0x303,16,5,16,0x404, 0x302,24,4,0,0x404
+        3,srv,1,7,4, 3,8+shift,1,6,4, 0,0,1,10,0x105, 3,16+shift,1,5,4, 3,24+shift,1,4,4,
+        3,8-srv,1,gap==ProjectedGap::BadDeclaration ? 2u : 3u,4,
+        2,0,10,0,0x10504, 0x303,8+shift,6,16,0x404, 0x300,srv,7,16,0x404,
+        0x303,16+shift,5,16,0x404, 0x302,24+shift,4,0,0x404
     };
     std::memcpy(p+64,layout,sizeof(layout));
     std::memcpy(p+code/4,words.data(),words.size()*4);
@@ -478,8 +495,15 @@ inline std::vector<uint8_t> NativeProjectedOutput(bool two=false, uint8_t packed
         all[1]=184; all[16]=5;
         const UINT tail[]{2,3,4,4,13,0};
         std::memcpy(all+std::size(extra),tail,sizeof(tail));
+        if (gap==ProjectedGap::UnusedUav) {
+            const uint8_t missingWrite[]{
+                0xdc,0xe2,2,0,0,9,0,0, 0x5c,0,0x10,0,0xe0,0x30,0,0x7a,0x80,0x10,0,packed,0,5,5,0
+            };
+            return AttachComputePriv(AttachComputePsv(base,all),missingWrite);
+        }
         const uint8_t enclosed[]{
-            0xdc,0xe2,2,0,0,9,0,0, 0x4c,0,0x10,0,0xe0,0x20,0,0xd4,0x10,0,packed,0,5,5,0,0
+            0xdc,0xe2,2,0,0,9,0,0, uint8_t(sparse ? 0x5c : 0x4c),0,
+            uint8_t(sparse ? 0x20 : 0x10),0,uint8_t(sparse ? 0x7c : 0xe0),0x20,0,0xd4,0x10,0,packed,0,5,5,0,0
         };
         return AttachComputePriv(AttachComputePsv(base,all),enclosed);
     }
@@ -553,7 +577,7 @@ inline std::vector<uint8_t> LocalSubwordShader(UINT low=0xd8d8003c, UINT high=0x
 
 // After two complete iterations only lanes 0 and 1 of the first guest
 // wave survive. Count visits and accumulate the first lane of each wave.
-inline std::vector<uint8_t> WaveLoopShader(UINT distance=14)
+inline std::vector<uint8_t> WaveLoopShader(UINT distance=14, UINT granules=0)
 {
     return TwoTableProgram({
         0xf4200506,0xfa000000,0xbf8cc07f,0x7e020281,0x7e040300,
@@ -561,7 +585,7 @@ inline std::vector<uint8_t> WaveLoopShader(UINT distance=14)
         0x87fe080a,0xbe8a047e,0x7e2c0500,0x7e060216,
         0xe0c80000,0x80040100,0xe0c80004,0x80040300,
         0x4a0404ff,1024,0x7da604ff,2050,0x8a887e08,0xbf850000u|(65536-distance)
-    },9,1024);
+    },9,1024,granules*512,granules);
 }
 
 // Count down from firstbitlow(b9), increasing a scalar on each back edge.
@@ -580,18 +604,25 @@ inline std::vector<uint8_t> ScalarLoopShader()
 // The first matching lane appears on visits 1 and 64 respectively. Swap
 // the initial LDS word for the counter, then fetch it with atomic add.
 // Count the nonzero local IDs and read lane 63's exclusive rank per wave.
-inline std::vector<uint8_t> BallotLoopShader(UINT compareStore=0xd8c00000)
+inline std::vector<uint8_t> BallotLoopShader(UINT compareStore=0xd8c00000, bool fullLds=false)
 {
-    return TwoTableProgram({
+    std::vector<UINT> words{
         0xf4200506,0xfa000000,0xbf8cc07f,0xbe950380,
         0x81158115,0x7d840015,0xbf86fffd,
         0x34020082,0x7e040214,0xd8340000,0x00000201,0xbf8cc07f,
         0x7e060215,compareStore,0x03030201,0xbf8cc07f,
         0xd8800000,0x03000301,0xbf8cc07f,
         0x7d820080,0xbe96106a,0xd7650004,0x0001006a,0xd7660004,0x0002086b,
-        0xd7600017,0x00017f04,0x4a060616,0x4a060617,0x4a060614,
-        0x360a00bf,0x7da40a80,0x2c0a0084,0xe0701000,0x80040305
-    },9,128,512,1);
+        0xd7600017,0x00017f04
+    };
+    // The atomic stored counter + canary at the same LDS addresses
+    // borrowed by the ballot and lane exchange. Read those words back
+    // instead of recomputing the sum from the returning atomic.
+    if (fullLds) words.insert(words.end(),{0xd8d80000,0x03000001,0xbf8cc07f});
+    else words.push_back(0x4a060614);
+    words.insert(words.end(),{0x4a060616,0x4a060617,0x360a00bf,0x7da40a80,
+                              0x2c0a0084,0xe0701000,0x80040305});
+    return TwoTableProgram(words,9,128,fullLds ? 32768 : 512,fullLds ? 64 : 1);
 }
 
 // Revisit a forward join with M0 = 0 and 1. The two destination words

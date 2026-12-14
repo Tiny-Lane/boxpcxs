@@ -220,7 +220,12 @@ bool Emitter::ScalarLoad(UINT op)
     UINT index = 0;
     if (kind<8 || kind>12) return false;
     const UINT width = 1u<<(kind-8);
-    if (dst+width>106) return false;
+    // A complete VCC result is a predicate across the guest wave,
+    // never s[106] in the 106-word ordinary SGPR file. Partial waves
+    // cannot recover the absent lanes' bits on a later scalar read.
+    const bool toVcc=dst==106 && !graphicsStage && threads && waveSize &&
+                     !(threads%waveSize) && width==waveSize/32;
+    if (dst+width>106 && !toVcc) return false;
     // An incomplete final wave cannot reconstruct absent high bits. Take
     // the ballot before marking any overlapping destination pending.
     const bool vccOffset=(scalar==106 || (scalar==107 && waveSize==64)) && !graphicsStage &&
@@ -229,7 +234,7 @@ bool Emitter::ScalarLoad(UINT op)
     const auto scalarAddress=fixed ? std::string{} : vccOffset ? ScalarWord(scalar) : Read(scalar,0);
     if (!valid) return false;
     if (state.s[base]==HeapWord(base,0,false)) {
-        if (!DirectDescriptor(base)) return false;
+        if (toVcc || !DirectDescriptor(base)) return false;
         // Like LARP smem(), a heap-selected SRV has a byte address, even
         // when the live resource has a structure stride. The descriptor
         // and SOFFSET may both alias the destination. Capture them first.
@@ -253,6 +258,13 @@ bool Emitter::ScalarLoad(UINT op)
     if (!structured && !Descriptor(base,4,Kind::Constants,index)) return false;
     if (fixed && offset>(structured ? UINT_MAX : 65536u)-width*4) return false;
     auto& end = out.views[index].bytes;
+    std::string ballot;
+    if (toVcc) {
+        DefinePredicate(106);
+        if (!valid) return false;
+        ballot="loadedMask"+to_string(temp++);
+        body+="uint "+ballot+"["+to_string(width)+"];\n";
+    }
     for (UINT i=0; i<width; ++i) state.pendingScalar.set(dst+i);
     std::string address;
     if (fixed) end = (std::max)(end, offset+width*4);
@@ -265,20 +277,27 @@ bool Emitter::ScalarLoad(UINT op)
     }
     const auto resource="r"+to_string(index);
     for (UINT i=0; i<width; ++i) {
-        state.s[dst+i] = Data;
+        if (!toVcc) state.s[dst+i]=Data;
+        const auto target=toVcc ? ballot+"["+to_string(i)+"]" : S(dst+i);
         auto byte = fixed ? Bits(offset+i*4) : "("+address+"+"+Bits(i*4)+")";
         if (root && !graphicsStage) byte="rootBias"+to_string(out.views[index].table)+"+"+byte;
         if (!fixed && root) {
             const auto n="rootBytes"+to_string(out.views[index].table), size=Bits(4+i*4);
             body+="[branch]if("+n+">="+size+"&&"+address+"<="+n+"-"+size+")"+
-                  S(dst+i)+"="+resource+".Load("+byte+");else "+S(dst+i)+"=0u;\n";
+                  target+"="+resource+".Load("+byte+");else "+target+"=0u;\n";
             continue;
         }
-        body += S(dst+i)+"=";
+        body += target+"=";
         if (!fixed) body += address+"<="+Bits((structured ? UINT_MAX-3 : 65532)-i*4)+"?";
         if (structured) body += resource+".Load("+byte+")";
         else body += resource+".words["+byte+">>4][("+byte+">>2)&3u]";
         body+=fixed ? ";\n" : ":0u;\n";
+    }
+    if (toVcc) {
+        // SMEM ignores EXEC. Publish the bit of each lane, including
+        // inactive lanes, before a later scalar ballot reconstructs it.
+        body+=Mask(106)+"=(("+ballot+(width==1 ? "[0]" : "[(lane>>5)&1u]")+
+              ">>(lane&31u))&1u)!=0u;\n";
     }
     return true;
 }
@@ -513,6 +532,11 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
         view.variableAddress|=indexEnabled;
         const bool typedSrv=read && view.kind==Kind::UintSrv;
         const bool graphicsSrv=graphicsStage && typedSrv;
+        // A typed UAV load can select a prefix just like an SRV load.
+        // Widening a prior store or changing an atomic's type would alter
+        // memory, so freeze this view on its first such use.
+        const bool canWiden=typedSrv || (read && !graphicsStage && !typedWrites[index]);
+        if (!read) typedWrites.set(index);
         if (graphicsSrv || d16 || (read && (channels>1 || view.floatChannels)) ||
             (!read && view.floatChannels==channels)) {
             // An SRV is declared after all accesses on every stage. FORMAT_X
@@ -525,8 +549,9 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
             // by FloatBufferFormat at Close) and validate *all* packed
             // input words. Never truncate a store to a wider destination.
             const bool excess=!read && d16 && view.floatChannels && view.floatChannels<channels;
-            if ((view.bytes && !(typedSrv && view.bytes==4)) ||
-                (!typedSrv && !prefix && !excess && view.floatChannels && view.floatChannels!=channels)) return false;
+            if ((view.bytes && !(canWiden && view.bytes==4)) ||
+                (!canWiden && !prefix && !excess && view.floatChannels && view.floatChannels!=channels)) return false;
+            if (!typedSrv && canWiden) view.bytes=0; // Earlier FORMAT_X is now a float prefix.
             if (graphicsSrv && !d16 && channels==1 && !view.floatChannels) view.bytes=4;
             else if (!excess) view.floatChannels=(std::max)(view.floatChannels,static_cast<uint8_t>(channels));
             const UINT count=excess ? view.floatChannels : channels;
@@ -555,7 +580,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
             }
             body+="uint"+suffix+" "+value+"=0u;"+guard+value+"=asuint("+r+"["+element+"]";
             if (prefix && channels<4) body.append(".xyzw",channels+1);
-            else if (typedSrv && channels<4)
+            else if (canWiden && channels<4)
                 typedReads.push_back({body.size(),body.size(),index,channels});
             body+=");\n";
             if (d16) {
@@ -598,7 +623,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
             body+="uint "+word+"=0u;"+guard+word+"=";
             const auto begin=body.size();
             body+=r+"["+element+"]";
-            if (typedSrv) typedReads.push_back({begin,body.size(),index,0});
+            if (canWiden) typedReads.push_back({begin,body.size(),index,0});
             body+=";\n";
             PublishLoad(data,1,word);
             return valid;
@@ -659,6 +684,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
         Descriptor(base,4,Kind::UintUav,index)) {
         auto& view=out.views[index];
         if (view.floatChannels) return false;
+        typedWrites.set(index);
         view.bytes=4;
         view.alternateUav=false;
         view.variableAddress=true;

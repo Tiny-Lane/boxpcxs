@@ -687,9 +687,9 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
     // One lane writes LDS, modifies the DWORD, then exchanges it with
     // the SRV word. The result aliases the address register. The next
     // LDS read uses an independent zero and sees the exchanged value.
-    const auto atomic=[](UINT op, UINT arg=0x00000200) {
+    const auto atomic=[](UINT op, UINT arg=0x00000200, UINT operand=34) {
         return TwoTableProgram({
-            0xf4200506,0xfa000000,0xbf8cc07f,0x7e020206,0x7e0402a2,0x7e060214,
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e020206,0x7e0402ff,operand,0x7e060214,
             0xd8340004,0x00000100,0xbf8cc07f,op,arg,0xbf8cc07f,
             0xd8b40004,0x00000300,0xbf8cc07f,0x7e080280,
             0xd8d80004,0x01000004,0xbf8cc07f,0xe0740000,0x80040000
@@ -699,7 +699,24 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
         !reject(atomic(0xd8010004)) || !reject(atomic(0xd8000200)) ||
         !checkPair(atomic(0xd8000004),54,canary) || !checkPair(atomic(0xd8040004),20u-34u,canary) ||
         !checkPair(atomic(0xd8200004),34,canary) || !checkPair(atomic(0xd8240004),0,canary) ||
-        !checkPair(atomic(0xd82c0004),54,canary)) return false;
+        !checkPair(atomic(0xd82c0004),54,canary) ||
+        !checkPair(atomic(0xd8140004,0x200,0x80000000),0x80000000,canary) ||
+        !checkPair(atomic(0xd8180004,0x200,0xffffffff),20,canary)) return false;
+
+    // DATA and VDST alias. Read the old value before issuing the next LDS
+    // request so a missing LGKM wait cannot be hidden by the final wait.
+    const auto signedReturn=[](UINT op, UINT initial, UINT operand, UINT wait=0xbf8cc07f) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0202ff,initial,0x7e0402ff,operand,
+            0xd8340004,0x00000100,0xbf8cc07f,op,0x02000200,wait,
+            0x7e060302,0xd8d80004,0x01000000,0xbf8cc07f,0x7e000303,
+            0xe0740000,0x80040000
+        },9,1,8,1);
+    };
+    if (!checkPair(signedReturn(0xd8940004,7,0xfffffffe),7,0xfffffffe) ||
+        !checkPair(signedReturn(0xd8980004,0x80000000,7),0x80000000,7) ||
+        !checkPair(signedReturn(0xd8980004,7,0xfffffffe),7,7) ||
+        !reject(signedReturn(0xd8940004,7,0xfffffffe,0xbf800000))) return false;
 
     // At guest lane 32, DPP8 selects 33 and DPP16 reads 34. BPERMUTE
     // adds a byte offset before reducing the index to this 32-lane half.

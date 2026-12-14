@@ -4,6 +4,17 @@
 
 namespace pc_compat::test_fixtures {
 
+// SMEM loads a complete VCC even under a one-lane EXEC. The scalar
+// reads must recover all bits of both host halves after the LGKM wait.
+inline std::vector<uint8_t> NativeBufferVcc(bool w32, UINT wait=0xbf8cc07f,
+                                            UINT beforeWait=0xbf800000, UINT threads=0)
+{
+    return TwoTableProgram({
+        0x7da40080,w32 ? 0xf4201a86u : 0xf4241a86u,0xfa000000,beforeWait,wait,
+        0x7e00026a,w32 ? 0x7e020206u : 0x7e02026bu,0xe0740000,0x80040000
+    },9,threads ? threads : (w32 ? 32u : 64u),0,0,0,1,6,w32);
+}
+
 // Scale a loop counter in s[0:1], add it to GETPC and broadcast the
 // result into v[2:3]. The last iteration reads the top half (or byte)
 // of the last DWORD. Check both extensions with the same sign bit.
@@ -163,6 +174,21 @@ inline std::vector<uint8_t> NativePrefixFloatRead(bool wide=false)
         0xe0740000,wide ? 0x80040100u : 0x80040000u,0xbf810000
     };
     return PackNativeBufferPair(words,4,3,10);
+}
+
+// Read X and then XY from a single typed UAV. Swap Y into X and
+// perturb the old X mantissa with t7, keeping both input views live.
+// An earlier scalar store or atomic fixes a UINT view instead.
+inline std::vector<uint8_t> NativeUavPrefixRead(UINT first=0xe0000000u)
+{
+    const UINT words[]{
+        0xbe880305,0xbe890380,0xbe850380,
+        0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
+        0x7e020281,first,0x80040100,0xe0040000,0x80040200,
+        0xe0000000,0x80030400,0xbf8c3f70,0x7e000303,
+        0x360808ff,0xffff,0x4a020304,0xe0140000,0x80040000,0xbf810000
+    };
+    return PackNativeBufferPair(words,4,3,10,false,true);
 }
 
 // u6 is a scalar float UAV. Load its X, then present four halves per

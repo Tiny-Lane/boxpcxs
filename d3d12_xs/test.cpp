@@ -6342,6 +6342,26 @@ bool RunWideTableGpuReadback(TestRunState& s)
                    "dense root remap, complete sampler ordinals and validated inline state")) return false;
         if (!check(CheckNativeCompactSamplers(createStore,checkSampleLane,pso,stage,sampler),
                    "remapped static sampler aliases and relocated states")) return false;
+        // The mixed physical table is t7,u6,u5. Only its dense t7,u6
+        // prefix and compact s3 are used. b10 remains declared but dead.
+        D3D12_DESCRIPTOR_RANGE outputs{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,9,3,0};
+        params[0].DescriptorTable={1,&outputs};
+        const auto projected=[&](UINT offset=32, UINT address=0x92, uint8_t names=0xd4) {
+            const uint8_t priv[]{
+                0xdc,0xe2,2,0,0,9,0,1, 0x3c,0,0x10,0,0xe0,0x20,0,names,0,0,5,5,
+                0,0,0x33,0x13,1,24,24,32,0xc3,0,0,0
+            };
+            return createStore(AttachComputePriv(SampleLaneShader(address,0x04000000,0,offset),priv));
+        };
+        params[1].Constants.ShaderRegister=10;
+        if (!check(stage(2) && projected()==DXGI_ERROR_UNSUPPORTED && !pso,
+                   "unused unchanged constants cannot establish a physical rename")) return false;
+        params[1].Constants.ShaderRegister=5;
+        if (!check(stage(2) && projected(64)==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   projected(32,0x91)==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   projected(32,0x92,0xd0)==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   SUCCEEDED(projected()) && pso && checkSampleLane(),
+                   "mixed sampler table requires a declared and unused output suffix")) return false;
         root=savedRoot;
         pso=savedPso;
     }
@@ -6701,6 +6721,26 @@ bool RunWideTableGpuReadback(TestRunState& s)
         // descriptor. Its first out-of-view word must not be readable.
         if (!check(SUCCEEDED(createStore(NativeProjectedOutput(true,0x80,256))) && pso &&
                    recordMulti(22,false)==E_NOTIMPL,"reject a read past the direct CBV")) return false;
+        // Unused t3 precedes the actual t7. Give both valid but distinct
+        // contents so compacting the guest ordinal changes the readback.
+        const auto sparse=[&](ProjectedGap gap) { return createStore(NativeProjectedOutput(true,0x80,252,gap)); };
+        if (!check(sparse(ProjectedGap::ReadUnusedSrv)==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   sparse(ProjectedGap::BadDeclaration)==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   sparse(ProjectedGap::UnusedUav)==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   SUCCEEDED(sparse(ProjectedGap::UnusedSrv)) && pso,
+                   "unused physical SRV requires matching declarations and no SMEM access")) return false;
+        auto shiftedInput=inputDesc;
+        shiftedInput.Buffer.FirstElement=1;
+        createSRV(titleDeviceVoid,pool.Get(),&shiftedInput,slotHandle(kRewriteSlot+1));
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+2));
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&secondOutput,slotHandle(kRewriteSlot+3));
+        titleDevice->CreateConstantBufferView(&tailCbv,slotHandle(kRewriteSlot+4));
+        if (!check(SUCCEEDED(recordMulti(24,false)) && submitAndWait() &&
+                   SUCCEEDED(readback->Map(0,nullptr,&mapped)),"submit sparse SRV projection")) return false;
+        const UINT shiftedValue=*static_cast<const UINT*>(mapped);
+        readback->Unmap(0,nullptr);
+        if (!check(shiftedValue==canaries[7]+24+canaries[63],"unreflected SRV keeps its physical slot")) return false;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+1));
         // The creation root reserves two UAVs. The shader still reads
         // its physical SRV at zero. An invalid live slot must fail Close.
         outputRange.NumDescriptors=2;
@@ -6853,6 +6893,16 @@ bool RunWideTableGpuReadback(TestRunState& s)
         titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&scalarOut,slotHandle(kRewriteSlot+1));
         if (!check(checkPair(NativeD16StorePrefix(),0x3f800000u,0x3f000000u),
                    "D16 XYZW store into a validated scalar float UAV")) return false;
+        // The preceding dispatch left 1.0 and 0.5 in this same allocation.
+        if (!check(rejectNative(NativeUavPrefixRead(0xe0100000)) &&
+                   rejectNative(NativeUavPrefixRead(0xe0c80000)) &&
+                   SUCCEEDED(createStore(NativeUavPrefixRead())) && pso &&
+                   recordMulti(20,false)==E_NOTIMPL,"UAV width locked by writes and checked at Close")) return false;
+        scalarOut.Format=DXGI_FORMAT_R32G32_FLOAT;
+        scalarOut.Buffer.NumElements=1;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&scalarOut,slotHandle(kRewriteSlot+1));
+        if (!check(checkPair(NativeUavPrefixRead(),0x3f000000u,0x3f800000u+(canaries[0]&0xffffu)),
+                   "FORMAT_X followed by XY and a bit-preserving store to one float UAV")) return false;
         titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+1));
     }
     inputDesc.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -6931,11 +6981,14 @@ bool RunWideTableGpuReadback(TestRunState& s)
     const UINT permuted=(high&0xff000000u)|(canaries[0]&0x00ffffffu);
     constexpr UINT waveStarts=2u*64u*64u*(15u*16u/2u);
     if (!check(createStore(WaveLoopShader(13))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               rejectNative(WaveLoopShader(14,65)) &&
                checkPair(ScalarLoopShader(),2,permuted) &&
-               checkPair(WaveLoopShader(),2+2050,permuted+waveStarts),
+               checkPair(WaveLoopShader(),2+2050,permuted+waveStarts) &&
+               checkPair(WaveLoopShader(14,64),2+2*2050,permuted+2*waveStarts),
                "scalar countdown, wave exits, first active lanes and accumulation")) return false;
     std::puts("PASS: native scalar and wave loops, 2050 visits across 16 guest waves");
     if (!check(createStore(BallotLoopShader(0xd8c00002))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(BallotLoopShader(0xd8c00000,true),canaries[0]+1+63+62,canaries[0]+64+64+63) &&
                checkPair(BallotLoopShader(),canaries[0]+1+63+62,canaries[0]+64+64+63),
                "direct VCC loop, paired wave64 ballot, LDS CAS and returning add")) return false;
     std::puts("PASS: independent wave64 exits, ranks, lane 63 and LDS atomics");
@@ -7094,6 +7147,12 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(NarrowCodeTable(),0x89abu,0xffff89abu) &&
                checkPair(NarrowCodeTable(true),0x89u,0xffffff89u),
                "scalar loop code address, signed and unsigned subwords, alignment, bounds and vmcnt")) return false;
+    if (!check(rejectNative(NativeBufferVcc(false,0xbf8cc17f)) &&
+               rejectNative(NativeBufferVcc(true,0xbf8cc07f,0x7d840080)) &&
+               rejectNative(NativeBufferVcc(false,0xbf8cc07f,0xbf800000,63)) &&
+               checkPair(NativeBufferVcc(true),canaries[0],20) &&
+               checkPair(NativeBufferVcc(false),canaries[0],canaries[1]),
+               "VCC buffer result, inactive lanes, LGKM dependency and incomplete wave")) return false;
     if (!check(rejectNative(RemainderCodeTable(0xaaaaaaaau)) &&
                rejectNative(RemainderCodeTable(0xaaaaaaacu)) &&
                rejectNative(RemainderCodeTable(0xaaaaaaabu,0x7e020280)) &&

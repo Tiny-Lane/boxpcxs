@@ -501,6 +501,20 @@ bool ParseRdefRequiredRanges(
 
 namespace compute_detail {
 
+// MatchEmbeddedTable checked this declaration against PRIV, including
+// argument widths and the register even if PSV removed all its reads.
+static bool RenamedConstants(const NativeRootLayout& layout, const ProvidedRootBinding& arg) noexcept
+{
+    if (!arg.constantCount || arg.space || arg.baseReg==UINT_MAX) return false;
+    for (size_t at=0;at<layout.declarations.size();at+=20) {
+        std::array<UINT,5> entry{};
+        if (!ReadPod(layout.declarations,at,entry)) return false;
+        if (entry[0]==0 && (entry[4]>>8)==arg.slot)
+            return entry[3]!=arg.baseReg && entry[2]==arg.constantCount;
+    }
+    return false;
+}
+
 // A compact creation root may expose only the output of a mixed
 // input/output table. Never substitute a similarly typed descriptor:
 // the shader still uses the complete table at its original SGPR and
@@ -510,7 +524,7 @@ namespace compute_detail {
 // validates the full leased span and each physical view at its ordinal.
 static bool ProvesOutputProjection(const NativeRootLayout& layout,
     std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
-    bool hasStaticSamplers) noexcept
+    bool hasStaticSamplers, UINT srvCount) noexcept
 {
     const ProvidedRootBinding* output=nullptr;
     const ProvidedRootBinding* constants=nullptr;
@@ -530,37 +544,44 @@ static bool ProvesOutputProjection(const NativeRootLayout& layout,
     if (!output) return false;
     const auto count=layout.params[output->slot].descriptors;
     std::bitset<ImageProgram::maxViews> seen;
+    if (count>seen.size()) return false;
     UINT writes=0;
-    bool input=false, tail=false;
+    bool input=false, tail=false, readsConstants=false;
     for (const auto& v:ranges) {
-        if (v.rootConstant!=UINT_MAX) continue;
+        if (v.rootConstant!=UINT_MAX) {
+            readsConstants|=constants && v.slot==constants->slot;
+            continue;
+        }
         if (v.slot!=output->slot || v.space!=output->space || v.ordinal>=seen.size() ||
             seen[v.ordinal]) return false;
         seen.set(v.ordinal);
         if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
             if (!v.ordinal) return false;
             ++writes;
-        } else if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_SRV) input|=v.ordinal==0;
+        } else if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_SRV) input=true;
         else if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_CBV) tail|=v.ordinal+1==count;
         else return false;
     }
-    if (!writes || seen.count()!=count) return false;
-    if (writes==1) return !hasStaticSamplers;
+    if (!writes) return false;
+    if (writes==1) return !hasStaticSamplers && seen.count()==count;
     // PRIV runs are ordered SRV, UAV, CBV. With both boundaries actually
     // consumed the entire write interval is inside a proven table span.
     // Do not guess which output the public register might refer to. Keep
     // all physical ordinals and reject a partially reflected interval.
     // The separate constants argument must independently attest a rename
     // even when dead-code elimination removed its PSV record.
-    if (!input || !tail || layout.count!=2 || !constants || constants->baseReg==UINT_MAX)
+    if (!input || !tail || layout.count!=2 || !constants || !RenamedConstants(layout,*constants))
         return false;
-    for (size_t at=0;at<layout.declarations.size();at+=20) {
-        std::array<UINT,5> entry{};
-        if (!ReadPod(layout.declarations,at,entry)) return false;
-        if (entry[0]==0 && (entry[4]>>8)==constants->slot)
-            return entry[3]!=constants->baseReg && entry[2]==constants->constantCount;
+    // PSV lists used resources only. A hole is safe solely inside the
+    // independently decoded PRIV SRV prefix with a reflected constants
+    // block. Keep every UAV and CBV, including the first write, mandatory.
+    // The omitted SRV never becomes a view: ScalarLoad still requires an
+    // exact used-resource entry for its original slot and byte offset.
+    if (seen.count()!=count) {
+        if (!readsConstants || hasStaticSamplers || srvCount>=count) return false;
+        for (UINT i=srvCount;i<count;++i) if (!seen.test(i)) return false;
     }
-    return false;
+    return true;
 }
 
 // The public table can retain a prefix in physical order while both
@@ -635,13 +656,14 @@ enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift, ProjectedTables };
 // a renamed constants argument or an independent ordered sampler map.
 static bool ProvesMixedOutputSlots(const NativeRootLayout& layout, NativeRootInfo& native,
     std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
-    std::span<const uint8_t> records) noexcept
+    std::span<const uint8_t> records, std::span<const UINT> tableKeys) noexcept
 {
     if (layout.count>2 || !layout.count) return false;
     const UINT slot=layout.params[0].descriptors ? 0u : 1u;
     if (slot>=layout.count) return false;
     const UINT count=layout.params[slot].descriptors;
-    if (count<2 || ranges.size()!=count+layout.count-1) return false;
+    if (count<2 || count!=tableKeys.size()) return false;
+    const ProvidedRootBinding* constants=nullptr;
     UINT width=0, sampler=0;
     for (size_t i=0;i<bindings.size();++i) {
         const auto& b=bindings[i];
@@ -657,31 +679,46 @@ static bool ProvesMixedOutputSlots(const NativeRootLayout& layout, NativeRootInf
                     (other.baseReg<b.baseReg+b.numDescriptors &&
                      b.baseReg<other.baseReg+other.numDescriptors))) return false;
             width+=b.numDescriptors;
-        } else if (!b.constantCount || b.space || b.baseReg==UINT_MAX) return false;
+        } else {
+            if (constants || !RenamedConstants(layout,b)) return false;
+            constants=&b;
+        }
     }
     if (width!=count) return false;
-    bool input=false, output=false, renamed=false;
+    bool input=false, output=false, reflectedConstants=false;
+    UINT extent=0, accessed=0;
     for (const auto& v:ranges) {
         if (v.slot!=slot) {
-            if (v.rootConstant==UINT_MAX || v.space || renamed) return false;
-            for (const auto& b:bindings)
-                if (b.slot==v.slot && b.constantCount==v.constantCount && b.baseReg!=v.rootConstant)
-                    renamed=true;
-            if (!renamed) return false;
-        } else if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_SRV) input=true;
-        else if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
-            for (const auto& b:bindings)
-                if (b.slot==slot && v.reflectedRegister>=b.baseReg &&
-                    v.reflectedRegister-b.baseReg<b.numDescriptors) return false;
-            output=true;
-        } else return false;
+            if (!constants || v.slot!=constants->slot || v.rootConstant==UINT_MAX ||
+                v.space || reflectedConstants || v.constantCount!=constants->constantCount) return false;
+            reflectedConstants=true;
+            continue;
+        }
+        if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_SRV) input=true;
+        else if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV) output=true;
+        else return false;
+        extent=(std::max)(extent,v.ordinal+1);
+        ++accessed;
     }
-    if (!input || !output) return false;
-    if (native.samplers.empty())
-        return sampler*9==records.size() && (renamed || (sampler && layout.heapFlags));
+    // With an independently matched compact sampler, PSV can elide the
+    // final unused outputs and the constant block. Validate those names
+    // against both roots too. Never substitute a hole or an unseen input.
+    if (!input || !output || extent!=accessed) return false;
+    for (UINT i=0;i<count;++i) {
+        const auto key=tableKeys[i];
+        if ((key&3)!=D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+            if (i>=extent) return false;
+            continue;
+        }
+        const UINT reg=key>>4;
+        for (const auto& b:bindings)
+            if (b.slot==slot && reg>=b.baseReg && reg-b.baseReg<b.numDescriptors) return false;
+    }
+    if (native.samplers.empty()) return extent==count && bool(constants)==reflectedConstants &&
+        sampler*9==records.size() && (constants || (sampler && layout.heapFlags));
     // No registered state can stand in for a missing sampler. Require
     // exact compact states and let SelectSampler check each MIMG use.
-    if (!renamed || sampler || native.compact.empty()) return false;
+    if (!constants || sampler || native.compact.empty()) return false;
     native.requireCompact=true;
     return true;
 }
@@ -701,8 +738,9 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     // A partial dictionary cannot prove that a name has a unique owner.
     constexpr size_t capacity=NativeRootLayout::maxDescriptors;
     std::array<UINT,capacity> keys{}, regs{};
+    std::span<const UINT> tableKeys;
     size_t pos=8, total=0;
-    UINT tables=0, constants=0, srvs=0;
+    UINT tables=0, constants=0, srvs=0, tableSrvs=0;
     const bool projected=match==EmbeddedMatch::ProjectedTables;
     if (projected && (layout.count<2 || priv[7])) return false;
     std::bitset<4> spaces;
@@ -800,6 +838,7 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
                 pos+=2;
                 const UINT n=run>>4, bits=3+(run&15), bytes=(n*bits+7)/8;
                 if (!n || n>count-ordinal || bytes>priv.size()-pos) return false;
+                if (type==D3D12_DESCRIPTOR_RANGE_TYPE_SRV) tableSrvs=n;
                 UINT cursor=0;
                 for (UINT i=0;i<n;++i) {
                     UINT reg=0;
@@ -810,6 +849,7 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
                 pos+=bytes;
             }
             if (ordinal!=count || (projected && !sharedClass)) return false;
+            tableKeys={keys.data()+total-count,count};
         }
     }
     bool mixed=false;
@@ -825,7 +865,7 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
         if (declared!=total) return false;
     } else if (!shifted && !(tables==1 && constants && !srvs &&
         ((!layout.heapFlags && (!priv[7] || match==EmbeddedMatch::Remap) &&
-          ProvesOutputProjection(layout,bindings,ranges,priv[7]!=0)) ||
+          ProvesOutputProjection(layout,bindings,ranges,priv[7]!=0,tableSrvs)) ||
          (match==EmbeddedMatch::Remap && ProvesRenamedPrefix(layout,bindings,ranges))))) {
         if (!native || tables!=1 || srvs) return false;
         mixed=true;
@@ -849,9 +889,10 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     pos+=records.size();
     if (seen.count()!=priv[7] || priv.size()-pos>=4) return false;
     for (;pos<priv.size();++pos) if (priv[pos]) return false;
+    // Consume the physical key order before sorting for uniqueness.
+    if (mixed && !ProvesMixedOutputSlots(layout,*native,bindings,ranges,records,tableKeys)) return false;
     std::sort(keys.begin(),keys.begin()+total);
     if (std::adjacent_find(keys.begin(),keys.begin()+total)!=keys.begin()+total) return false;
-    if (mixed && !ProvesMixedOutputSlots(layout,*native,bindings,ranges,records)) return false;
     if (samplerRecords) *samplerRecords=records;
     return true;
 }

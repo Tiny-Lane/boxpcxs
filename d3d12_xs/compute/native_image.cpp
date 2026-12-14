@@ -274,6 +274,69 @@ bool Emitter::Run(UINT config, UINT wave)
     if (sampled!=!out.samplerBindings.empty() ||
         std::any_of(out.samplerBindings.begin(),out.samplerBindings.end(),
                     [](const auto& binding){return !binding.referenced;})) return false;
+    out.rejection={"group-memory"};
+    if (!AppendGroupHelpers()) return false;
+    return AppendComputeSource(x,y,z);
+}
+
+// A full guest LDS allocation leaves no separate space for wave collectives.
+// These operations already rendezvous outside guest control flow. Temporarily
+// hold one guest word per thread in a register, publish the collective, then
+// finish every read before restoring the exact bits and resuming guest code.
+// Permanent lane snapshots cannot use this short-lived storage.
+static void AppendBorrowedLds(std::string& source, UINT localWords)
+{
+    source="groupshared uint lds["+to_string(localWords)+"];\n";
+    source+=R"(
+uint saveLds(uint i) {
+    GroupMemoryBarrierWithGroupSync();
+    uint saved=lds[i];
+    GroupMemoryBarrierWithGroupSync();
+    return saved;
+}
+void restoreLds(uint i,uint saved) {
+    GroupMemoryBarrierWithGroupSync();
+    lds[i]=saved;
+    GroupMemoryBarrierWithGroupSync();
+}
+uint pickWord(uint v,uint i,uint k) {
+    uint saved=saveLds(i);
+    lds[i]=v;
+    GroupMemoryBarrierWithGroupSync();
+    uint value=lds[(i&~63u)+k];
+    restoreLds(i,saved);
+    return value;
+}
+uint2 guestMask(bool p,uint i) {
+    uint word=WaveActiveBallot(p).x;
+    uint peer=pickWord(word,i,(i&63u)^32u);
+    return (i&32u) ? uint2(peer,word) : uint2(word,peer);
+}
+bool anyLane(bool p,uint i) {
+    return any(guestMask(p,i)!=0u);
+}
+bool groupAny(bool p,uint i) {
+    uint saved=saveLds(i);
+    if(i==0) lds[0]=0;
+    GroupMemoryBarrierWithGroupSync();
+    if(p) InterlockedOr(lds[0],1u);
+    GroupMemoryBarrierWithGroupSync();
+    bool result=lds[0]!=0u;
+    restoreLds(i,saved);
+    return result;
+}
+uint firstActiveWord(uint v,bool a,uint i) {
+    uint2 m=guestMask(a,i);
+    uint k=m.x ? firstbitlow(m.x) : 32u+firstbitlow(m.y);
+    // Parked waves must still rendezvous. Their result has no consumer.
+    return pickWord(v,i,k);
+}
+)";
+}
+
+bool Emitter::AppendGroupHelpers()
+{
+    const UINT wave=waveSize;
     // A reflected program requests [WaveSize(32)]. With two physical
     // halves, publish one ballot per host wave. The second barrier keeps
     // a later vote from reusing the slots while a peer is reading.
@@ -284,9 +347,12 @@ bool Emitter::Run(UINT config, UINT wave)
     const UINT hostWaves=(threads+31)/32;
     const UINT voteWords=groupVote ? (pinned ? hostWaves : waves) : 0;
     const UINT ballotWords=ballots ? (pinned ? hostWaves : 2*waves) : 0;
-    out.rejection={"group-memory"};
     if (localWords+snapshots*threads+voteWords+ballotWords+(exchange ? threads : 0)+
-        (firstActive ? waves+threads : 0)+UINT(groupLoop)>8192) return false;
+        (firstActive ? waves+threads : 0)+UINT(groupLoop)>8192) {
+        if (!pinned || wave!=64 || threads%64 || localWords<threads || snapshots) return false;
+        AppendBorrowedLds(out.source,localWords);
+        return true;
+    }
     if (groupVote && pinned) {
         out.source =
             "groupshared uint votes["+to_string(voteWords)+"];\n"
@@ -330,6 +396,11 @@ bool Emitter::Run(UINT config, UINT wave)
         "GroupMemoryBarrierWithGroupSync();uint k=firstIndex[w];uint x=0;if(k<"+Bits(threads)+")"
         "x=firstWords[k];GroupMemoryBarrierWithGroupSync();return x;}\n";
     if (localWords) out.source+="groupshared uint lds["+to_string(localWords)+"];\n";
+    return true;
+}
+
+bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
+{
     if (readsCode) {
         out.rejection={"code-table"};
         if (!AppendCodeTable(out.source)) return false;

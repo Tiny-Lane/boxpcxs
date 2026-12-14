@@ -180,7 +180,7 @@ bool Emitter::LocalMemory(UINT op)
     // The return variants share the low five opcode bits. WRXCHG
     // exists only in the return form. Opcode 13 is a plain write.
     const UINT operation=kind&31;
-    const bool atomic=kind<64 && (operation<=1 || (operation>=7 && operation<=11) ||
+    const bool atomic=kind<64 && (operation<=1 || (operation>=5 && operation<=11) ||
                                  operation==16 || kind==45);
     const bool returns=atomic && kind>=32, compare=atomic && operation==16;
     if (!localWords || (op&0x30000) ||
@@ -254,6 +254,7 @@ bool Emitter::LocalMemory(UINT op)
             const char* fn;
             switch (operation) {
             case 0: case 1: fn="Add"; break;
+            case 5: case 6: fn="CompareExchange"; break;
             case 7: fn="Min"; break;
             case 8: fn="Max"; break;
             case 9: fn="And"; break;
@@ -266,10 +267,23 @@ bool Emitter::LocalMemory(UINT op)
             const auto data=Read(256+first,0);
             body+="{";
             if (returns) body+="uint prev=0u;";
-            body+="if("+std::string(masked ? "active&&" : "")+ok+") Interlocked"+fn+
-                  "("+at+","+(operation==1 ? "0u-"+data : data);
-            if (compare) body+=","+Read(256+second,0);
-            body+=returns ? ",prev);" : ");";
+            body+="if("+std::string(masked ? "active&&" : "")+ok+") ";
+            if (operation==5 || operation==6) {
+                // LDS is uint storage, so native Min/Max would compare unsigned.
+                // Retry from the observed bits. Even a no-op must return the
+                // word seen by the successful atomic, before VDST aliases DATA.
+                const char* pick=operation==5 ? "min" : "max";
+                body+="{uint seen=0u,prior;int operand=asint("+data+");"
+                      "[allow_uav_condition]do{prior=seen;Interlocked"+fn+"("+at+
+                      ",prior,asuint("+pick+"(asint(prior),operand)),seen);"
+                      "}while(seen!=prior);";
+                if (returns) body+="prev=seen;";
+                body+="}";
+            } else {
+                body+="Interlocked"+std::string(fn)+"("+at+","+(operation==1 ? "0u-"+data : data);
+                if (compare) body+=","+Read(256+second,0);
+                body+=returns ? ",prev);" : ");";
+            }
             if (returns) Put(dst,"prev",true);
             body+="}\n";
         } else if (load) {

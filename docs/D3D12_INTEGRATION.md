@@ -416,6 +416,11 @@ updates use HLSL select to retain inactive lane values without adding
 a branch for each ALU operation. LDS reads, atomics and stores keep
 their access predicates. Scalar
 bit-field extraction accepts a register holding both offset and width.
+Scalar buffer loads into VCC require a full wave and exactly one bit per
+guest lane. The load ignores EXEC and the LGKM wait protects both halves.
+Typed UAV reads can consume a narrower prefix of a later read on the
+same view. A store or atomic fixes the declaration. Close still checks
+the live format and channel count.
 V_FLOOR_F32 applies source modifiers before rounding and output scaling afterwards.
 Code-relative scalar loads validate the entire range before replacing
 aliased SGPRs. A sparse VGPR can hold both numeric lanes and descriptor
@@ -443,16 +448,21 @@ can project the sole UAV of a mixed table. This requires full reflection
 of all physical ordinals in the same space, the same root slots and a
 relocated UAV. Dispatch still checks the entire table and write lease.
 An internal run of UAVs can also retain its physical ordinals when a
-reflected SRV and CBV bound the table at both ends, every entry matches
+reflected SRV and trailing CBV bound the outputs, every declaration matches
 the private dictionary and a separate renamed constants argument proves
-the same slot and width. The recorder checks the GPU descriptor size for
+the same slot and width. An unreferenced SRV in the physical prefix can
+be absent from PSV only with reflected constants and complete UAV and
+CBV coverage. The recorder checks the GPU descriptor size for
 direct CBVs and also checks the original byte extent for staged UMA CBVs.
 Alignment padding cannot extend a staged view.
 Ambiguous keys, unrelated tables and holes cannot establish that identity.
 On this path, missing static sampler keys require validated inline state.
 An equal-width UAV table may describe a mixed physical table when all
 PRIV, FSSM and PSV entries agree at their exact offsets and an independent
-constant or sampler mapping establishes the slot. The public root never
+constant or sampler mapping establishes the slot. With a validated compact
+sampler and renamed constants declaration, an unused UAV suffix may be
+absent from PSV. The physical dictionary still covers all outputs and a
+load cannot use an omitted entry. The public root never
 changes the type of a physical view. A joined four-word buffer descriptor
 retains every candidate across scalar branches. DWORD stores check each
 candidate's class and extent and write only the selected UAV.
@@ -607,10 +617,22 @@ VCC and saved-EXEC loops run in lockstep
 across the group. Each wave that finishes parks at its exit until every
 wave has finished. The translator checks the FSSM local-memory request
 against COMPUTE_PGM_RSRC2 in 512-byte units and reserves space for the
-wave vote and broadcast scratch within the 32 KiB group limit. Single,
+wave vote and broadcast scratch within the 32 KiB group limit. When that
+scratch would exceed the limit, complete Wave64 groups on pinned Wave32
+can borrow one LDS word per thread for the duration of a collective.
+Group barriers separate saving the words in registers, publishing,
+reading and restoring them. Persistent lane snapshots cannot borrow LDS.
+Signed DWORD min and max retry an atomic compare-exchange on the raw
+bits. Returning forms preserve the old value even when it wins.
+Single,
 paired and ST64 DWORD accesses use byte, DWORD and 256-byte offsets
 respectively. The 1,024-thread readback checks a 12 KiB allocation,
-exchange between threads and 2,050 loop visits. A 128-thread dispatch checks a zero-initialized scalar counter, independent VCC exits, returning LDS add and compare-exchange, mask counts, exclusive ranks and reads from lane 63 of each wave. Each guest wave64
+exchange between threads and 2,050 loop visits with both zero and 32 KiB
+of guest LDS. A 128-thread dispatch checks a zero-initialized scalar
+counter, independent VCC exits, returning LDS add and compare-exchange,
+mask counts, exclusive ranks and reads from lane 63 of each wave. The
+full allocation also checks the original words after the exchange.
+Each guest wave64
 has a separate group-shared vote across two 32-lane host waves. All lanes
 reach the barriers outside conditional blocks, even when one guest wave
 skips a nested branch. The wide-table GPU test checks a 64-texel volume,
