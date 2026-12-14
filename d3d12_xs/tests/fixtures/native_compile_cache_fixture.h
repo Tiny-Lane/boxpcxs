@@ -16,7 +16,7 @@ inline bool TestNativeCompileCache()
     using native_shader::NativeCompileCache;
     using native_shader::Stage;
     using namespace std::chrono_literals;
-    NativeCompileCache cache;
+    NativeCompileCache<> cache;
     std::mutex gate;
     std::condition_variable wake;
     unsigned calls = 0, active = 0, peak = 0, started = 0;
@@ -38,7 +38,7 @@ inline bool TestNativeCompileCache()
     constexpr size_t callers = 24, keys = 17;
     std::array<HostCode, callers> results;
     std::array<HRESULT, callers> status{};
-    const auto wave = [&](bool fail) {
+    const auto wave = [&](auto& target, bool fail) {
         calls = active = peak = started = 0;
         release = false;
         std::array<std::jthread, callers> threads;
@@ -51,7 +51,7 @@ inline bool TestNativeCompileCache()
                 }
                 std::string source = fail ? std::string("!\0x", 3)
                     : std::string{'s', '\0', static_cast<char>('a' + i % keys)};
-                status[i] = cache.Compile(std::move(source), Stage::Compute, true, results[i], gated);
+                status[i] = target.Compile(std::move(source), Stage::Compute, true, results[i], gated);
             });
         }
         std::unique_lock lock(gate);
@@ -63,15 +63,23 @@ inline bool TestNativeCompileCache()
         wake.notify_all();
         return ready; // jthread destruction joins all callers before the checks.
     };
-    if (!wave(false) || calls != keys || peak != 8) return false;
-    for (size_t i = 0; i < results.size(); ++i)
-        if (status[i] != S_OK || !results[i] || results[i] != results[i % keys] ||
-            results[i]->size() != 1 || results[i]->front() != 'a' + i % keys) return false;
+    const auto verifyWave = [&](auto& target) {
+        if (!wave(target, false) || calls != keys || peak != 8) return false;
+        for (size_t i = 0; i < results.size(); ++i)
+            if (status[i] != S_OK || !results[i] || results[i] != results[i % keys] ||
+                results[i]->size() != 1 || results[i]->front() != 'a' + i % keys) return false;
+        return true;
+    };
+    // Force all 17 inputs into one lookup range. A later colliding owner
+    // must still be discoverable while earlier owners are queued or active.
+    struct Collide { size_t operator()(const std::string&) const noexcept { return 0; } };
+    NativeCompileCache<Collide> collisions;
+    if (!verifyWave(collisions) || !verifyWave(cache)) return false;
 
     HostCode code = results.front();
     // An arriving caller may retry after a failed owner leaves. No two
     // owners may compile this key at once or publish its partial output.
-    if (!wave(true) || peak != 1) return false;
+    if (!wave(cache, true) || peak != 1) return false;
     for (size_t i = 0; i < results.size(); ++i)
         if (status[i] != E_ABORT || results[i]) return false;
     const auto retry = [&](auto compiler) {

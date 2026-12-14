@@ -87,7 +87,7 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
 
 HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out)
 try {
-    static NativeCompileCache cache;
+    static NativeCompileCache<> cache;
     return cache.Compile(std::move(source), stage, heapIndexed, out,
         translated_shader_cache::owned_cpp_compute::CompileNativeSource);
 } catch (const std::bad_alloc&) {

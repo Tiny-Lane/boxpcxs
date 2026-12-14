@@ -16,17 +16,19 @@ namespace pc_compat::native_shader {
 
 // Only validated DXIL is shared. Every caller still checks its own root,
 // bindings and pipeline state. Compilation runs on the requesting thread.
+template<class SourceHash = std::hash<std::string>>
 class NativeCompileCache {
     struct Key {
-        // Hash long programs before taking the lock. A collision still
-        // compares the target and the complete HLSL, including embedded NULs.
+        // Only fixed-size fields participate in map comparisons.
         size_t hash;
+        size_t length;
         Stage stage;
         bool heapIndexed;
-        std::string source;
         auto operator<=>(const Key&) const = default;
     };
     struct Result {
+        explicit Result(std::string&& text) : source(std::move(text)) {}
+        const std::string source;
         HostCode code;
         HRESULT status = E_FAIL;
         uint64_t lastUse = 0;
@@ -37,13 +39,15 @@ class NativeCompileCache {
     static constexpr unsigned kMaxCompilers = 8;
     std::mutex mutex_;
     std::condition_variable compilerAvailable_, spaceAvailable_;
-    std::map<Key, std::shared_ptr<Result>> entries_;
+    // The second field orders colliding sources by admission. A reader
+    // can resume after the last inspected job even if it was evicted.
+    std::map<std::pair<Key, uint64_t>, std::shared_ptr<Result>> entries_;
     uint64_t clock_ = 0;
     unsigned active_ = 0;
 
     // Queued and compiling keys are pinned. Never detach a live job to
     // admit a miss, since that would allow a second owner for the same key.
-    bool MakeRoom(decltype(entries_)::node_type& retired)
+    bool MakeRoom(typename decltype(entries_)::node_type& retired)
     {
         if (entries_.size() < kCapacity) return true;
         auto oldest = entries_.end();
@@ -59,15 +63,15 @@ class NativeCompileCache {
     }
 
     template<class Compiler>
-    static HRESULT Build(const Key& key, Compiler& compiler, HostCode& code) noexcept
+    static HRESULT Build(const Key& key, std::string_view source, Compiler& compiler, HostCode& code) noexcept
     try {
         const wchar_t* target = nullptr;
         switch (key.stage) {
         case Stage::Vertex: target = key.heapIndexed ? L"vs_6_6" : L"vs_6_0"; break;
         case Stage::Pixel:
             // Explicit barycentrics for two-step half interpolation need SM 6.1.
-            target = key.heapIndexed || key.source.find("IsHelperLane(")!=std::string::npos ? L"ps_6_6" :
-                key.source.find("SV_Barycentrics")!=std::string::npos ? L"ps_6_1" : L"ps_6_0";
+            target = key.heapIndexed || source.find("IsHelperLane(")!=std::string_view::npos ? L"ps_6_6" :
+                source.find("SV_Barycentrics")!=std::string_view::npos ? L"ps_6_1" : L"ps_6_0";
             break;
         case Stage::Compute: target = key.heapIndexed ? L"cs_6_6" : L"cs_6_0"; break;
         case Stage::Mesh: target = key.heapIndexed ? L"ms_6_6" : L"ms_6_5"; break;
@@ -75,7 +79,7 @@ class NativeCompileCache {
         default: return DXGI_ERROR_UNSUPPORTED;
         }
         auto candidate = std::make_shared<std::vector<uint8_t>>();
-        const HRESULT hr = compiler(std::string_view(key.source), target, *candidate);
+        const HRESULT hr = compiler(source, target, *candidate);
         if (FAILED(hr)) return hr;
         if (hr != S_OK || candidate->empty()) return E_FAIL;
         code = std::move(candidate);
@@ -91,16 +95,26 @@ public:
     HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out, Compiler&& compiler)
     {
         out.reset();
-        Key key{std::hash<std::string>{}(source), stage, heapIndexed, std::move(source)};
-        decltype(entries_)::node_type retired;
+        const Key key{SourceHash{}(source), source.size(), stage, heapIndexed};
+        uint64_t generation = 0;
+        typename decltype(entries_)::node_type retired;
         std::unique_lock lock(mutex_);
         for (;;) {
-            if (const auto it = entries_.find(key); it != entries_.end()) {
-                // Retain this generation even if failure or eviction removes
-                // the key before this thread consumes its result.
-                const auto job = it->second;
+            const auto it = entries_.upper_bound({key, generation});
+            if (it != entries_.end() && it->first.first == key) {
+                // Pin the immutable HLSL across eviction or failure. Comparing
+                // up to 2 MiB and waiting must not serialize unrelated hits.
+                generation = it->first.second;
+                auto job = it->second;
                 job->lastUse = ++clock_;
                 lock.unlock();
+                if (job->source != source) {
+                    // A hash collision is never a hit. Later admissions also
+                    // sort after this generation, so none escape the recheck.
+                    job.reset();
+                    lock.lock();
+                    continue;
+                }
                 // Only this key's owner can publish the immutable result.
                 // Duplicates need not reacquire the map lock to consume it.
                 job->complete.wait(false, std::memory_order_acquire);
@@ -113,9 +127,8 @@ public:
 
         // Publish the key before waiting for a compiler slot. Duplicates
         // can join a queued request without reserving another slot.
-        const auto job = std::make_shared<Result>();
-        const auto owner = entries_.emplace(std::move(key), job).first;
-        const auto& request = owner->first;
+        const auto job = std::make_shared<Result>(std::move(source));
+        const auto owner = entries_.emplace(std::pair{key, ++clock_}, job).first;
         if (active_ == kMaxCompilers && !retired.empty()) {
             // A queued key must not pin the evicted HLSL/DXIL while waiting.
             lock.unlock();
@@ -127,9 +140,8 @@ public:
         lock.unlock();
         retired = {};
 
-        // Map nodes stay stable until their own job completes. No cache
-        // mutex spans SDK initialization, DXC execution or validation.
-        const HRESULT hr = Build(request, compiler, out);
+        // No cache mutex spans SDK initialization, DXC execution or validation.
+        const HRESULT hr = Build(key, job->source, compiler, out);
 
         lock.lock();
         --active_;
