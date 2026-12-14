@@ -2,6 +2,24 @@
 
 namespace pc_compat::compute_detail::rdna {
 
+// GETPC addresses stay relative to the original guest program. Emit the
+// immutable tail once per shader, outside all invocation-local scopes.
+bool Emitter::AppendCodeTable(std::string& source) const
+{
+    if (!readsCode) return true;
+    const size_t first=schedule.tableStart;
+    if (!first || first>=program.code.size()/4) return false;
+    source+="static const uint codeWords["+to_string(program.code.size()/4-first)+"]={";
+    for (size_t i=first;i<program.code.size()/4;++i) {
+        UINT word=0;
+        if (!ReadPod(program.code,i*4,word)) return false;
+        if (i!=first) source+=",";
+        source+=Bits(word);
+    }
+    source+="};\n";
+    return true;
+}
+
 // CS and PS validate the same packed sampler classes. Their root
 // signatures reserve different spaces for these host-only descriptors.
 void AppendValidationHelpers(const ImageProgram& out, std::string& source, UINT space)
@@ -314,17 +332,7 @@ bool Emitter::Run(UINT config, UINT wave)
     if (localWords) out.source+="groupshared uint lds["+to_string(localWords)+"];\n";
     if (readsCode) {
         out.rejection={"code-table"};
-        // Only materialize the trailing table. Emitting the instruction
-        // stream as a per-thread array would multiply its size by group size.
-        const size_t first=schedule.tableStart;
-        out.source+="static const uint codeWords["+to_string(program.code.size()/4-first)+"]={";
-        for (size_t i=first;i<program.code.size()/4;++i) {
-            UINT word=0;
-            if (!ReadPod(program.code,i*4,word)) return false;
-            if (i!=first) out.source+=",";
-            out.source+=Bits(word);
-        }
-        out.source+="};\n";
+        if (!AppendCodeTable(out.source)) return false;
     }
     // Root synthesis consumes this exact first-use order in register space 0.
     for (size_t i=0;i<out.samplers.size();++i) {

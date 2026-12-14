@@ -399,7 +399,10 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
             0xbbfd0000,0xbf8a0000,0x7e000214,0x7e020286,0xe0740000,0x80040000
         },9,64,0,0,0,1,6,true);
     };
+    // A wave targeting END directly participates in the host fence
+    // while parked. A jump to the post-barrier MOV is still unsafe.
     if (!checkPair(uavBarrier(0xbf880001),canary,6) ||
+        !checkPair(uavBarrier(0xbf880007),canary,6) ||
         !reject(uavBarrier(0xbf880003)) ||
         !reject(uavBarrier(0xbf880001,0xbf800000)) ||
         !reject(uavBarrier(0xbf880001,0xbf8cc07f,0xbf810000))) return false;

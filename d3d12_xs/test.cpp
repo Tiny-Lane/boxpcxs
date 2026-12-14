@@ -7292,16 +7292,32 @@ bool RunWideTableGpuReadback(TestRunState& s)
         view.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
         titleDevice->CreateUnorderedAccessView(resource,nullptr,&view,slotHandle(kRewriteSlot+i));
     };
-    const auto recordJoin=[&](UINT selector) -> HRESULT {
+    const auto recordJoin=[&](UINT selector, bool buffer=false) -> HRESULT {
         if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),pso.Get()))) return E_FAIL;
         setRoot(list.Get(),root.Get());
         setHeaps(list.Get(),1,tables);
         setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot}*increment);
         setConstant(list.Get(),1,selector,0);
         list->Dispatch(1,1,1);
+        if (buffer) {
+            transitionOut(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->CopyBufferRegion(pixels.Get(),0,outBuffer.Get(),0,storeBufferBytes);
+            transitionOut(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
         return list->Close();
     };
-    if (!check(bindRoot() && CheckNativeImageJoin(desktop,copy,pixels.Get(),createStore,rejectNative,
+    for (UINT i=0;i<2;++i) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.Format=DXGI_FORMAT_R32_TYPELESS;
+        view.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;
+        view.Buffer.FirstElement=i*8;
+        view.Buffer.NumElements=8;
+        view.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&view,slotHandle(kRewriteSlot+i));
+    }
+    if (!check(bindRoot() && CheckNativeBufferJoin(pixels.Get(),createStore,rejectNative,recordJoin,submitAndWait),
+               "runtime buffer choice, partial descriptor, wait and per-view store bounds")) return false;
+    if (!check(CheckNativeImageJoin(desktop,copy,pixels.Get(),createStore,rejectNative,
                                                   bindJoin,recordJoin,submitAndWait),
                "runtime image choice, pending and partial descriptors, dimension mismatch")) return false;
     std::puts("PASS: one joined image store updates only the selected UAV on four alternating dispatches");

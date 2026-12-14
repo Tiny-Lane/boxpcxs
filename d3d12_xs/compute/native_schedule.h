@@ -316,6 +316,42 @@ class ComputeSchedule {
 public:
     std::map<Index,Index> loops, scalarEdges;
     Index tableStart=0;
+    // Graphics keeps its original instruction order. Find a counted
+    // trailer only on decoded boundaries and retain the full storage in
+    // Program for loads. Pixel shaders may have several real exits.
+    bool GraphicsTable(native_shader::Bytes& code)
+    {
+        if (code.size()%4) return false;
+        Index end=code.size()/4;
+        UINT last=0;
+        while (end && ReadPod(code,(end-1)*4,last) && last==0xbf9f0000) --end;
+        if (end<5 || last!=0xbf810000) return true;
+        // Avoid a second pass over ordinary shaders without a trailer.
+        Index candidate=end;
+        for (Index i=end-3;i>=2;--i) {
+            UINT count=0, marker=0;
+            if (ReadPod(code,i*4,count) && count==end-i-2 &&
+                ReadPod(code,(i-1)*4,marker) && marker==0xbf810000 &&
+                ReadPod(code,(i-2)*4,marker) && marker==0xbf810000) candidate=i;
+        }
+        if (candidate==end) return true;
+        std::vector<UINT> stream(candidate);
+        std::memcpy(stream.data(),code.data(),candidate*4);
+        for (Index i=0;i<candidate;) {
+            const auto length=InstructionLength(stream,i);
+            if (!length || length>candidate-i) return false;
+            if (i+length>=candidate-1 && length!=1) return false;
+            const UINT op=stream[i];
+            if (Branch(op) && static_cast<int64_t>(i+length)+static_cast<int16_t>(op)>=
+                static_cast<int64_t>(candidate-1)) return false;
+            if ((op&0xff80ffffu)==0xbe801f00u) nextPc.emplace(i,static_cast<UINT>((i+1)*4));
+            i+=length;
+        }
+        if (nextPc.empty()) return true;
+        tableStart=candidate+1;
+        code=code.first((candidate-1)*4);
+        return true;
+    }
     UINT CodeAddress(Index start) const
     {
         const auto it=nextPc.find(start);

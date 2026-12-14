@@ -90,12 +90,14 @@ bool Emitter::ScalarLoad(UINT op)
     UINT addend = 0;
     if (scalar<106 && state.pendingScalar[scalar]) return false;
     const bool fixed = scalar==125 || (scalar<106 && state.Constant(scalar,0,addend));
-    const bool dynamic = scalar<106 && (state.s[scalar]==Data || state.s[scalar]==Aligned16 ||
+    const bool dynamic = scalar<106 && (state.s[scalar]==Data || state.s[scalar]==BoundedOffset ||
+        state.s[scalar]==Aligned16 ||
         state.s[scalar]==LoopInput ||
         (graphicsStage && state.s[scalar]>=RootWord && state.s[scalar]<RootSamplerOffset));
     if (fixed) offset+=addend;
     if (offset%4) return false;
-    if (kind<=4 && state.s[base]==CodeLow && state.s[base+1]==CodeHigh) {
+    const bool indexedCode=graphicsStage && state.s[base]==IndexedCodeLow;
+    if (kind<=4 && (state.s[base]==CodeLow || indexedCode) && state.s[base+1]==CodeHigh) {
         const UINT width=1u<<kind;
         if (!fixed || !schedule.tableStart || dst+width>106 ||
             dst%(std::min)(width,4u) || state.pendingScalar[base] || state.pendingScalar[base+1])
@@ -103,13 +105,24 @@ bool Emitter::ScalarLoad(UINT op)
         for (UINT i=0;i<width;++i) if (state.pendingScalar[dst+i]) return false;
         const auto first=schedule.tableStart, count=program.code.size()/4-first;
         if (!count || count>4096) return false;
+        if (graphicsStage) {
+            // Graphics has no recovery path for a malformed code pointer.
+            // Prove the complete read is in the counted data, including
+            // its final DWORD. Neither padding nor the terminator is data.
+            UINT words=0;
+            const UINT low=CodeWord(base), address=low+offset;
+            if (CodeWord(base+1)!=0 || low==UINT_MAX || address%4 || (indexedCode && address<low) ||
+                !ReadPod(program.code,(first-1)*4,words) || address/4<first ||
+                address/4-first+width>words) return false;
+        }
         RequireIdentity(base,2);
         // S_LOAD_DWORD[X2/X4/X8/X16] can overwrite its own address.
         // Snapshot the original code-relative byte offset once. As in
         // LARP code_smem/code_dword, each component clamps separately
         // after adding its own displacement in 32-bit byte arithmetic.
         readsCode=true;
-        body+="{uint rel="+Read(base,0)+"+"+Bits(offset)+"-"+Bits(UINT(first*4))+";\n";
+        const auto pointer=indexedCode ? S(base) : Read(base,0);
+        body+="{uint rel="+pointer+"+"+Bits(offset)+"-"+Bits(UINT(first*4))+";\n";
         for (UINT i=0;i<width;++i) {
             body+=S(dst+i)+"=codeWords[min((rel+"+Bits(4*i)+")>>2,"+Bits(UINT(count-1))+")];\n";
             state.s[dst+i]=Data;
@@ -195,7 +208,8 @@ bool Emitter::ScalarLoad(UINT op)
         // Preserve the selected compact view along the executed edge.
         // The descriptor tag still prevents scalar reads of guest VA
         // fields. DXC can discard the selector when there is no join.
-        if (width==8) body+=S(dst)+"="+Bits(index)+";\n";
+        if (width==8 || (!graphicsStage && type==Kind::BufferUav))
+            body+=S(dst)+"="+Bits(index)+";\n";
         for (UINT i=0; i<width; ++i) {
             state.s[dst+i]=static_cast<int>(8*index+i);
             state.descriptorDefined[dst+i]=pc;
@@ -406,7 +420,32 @@ bool Emitter::DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT
 
 bool Emitter::Buffer(UINT op)
 {
-    const UINT arg=Next(), data=(arg>>8)&255, base=((arg>>16)&31)*4;
+    const UINT arg=Next(), base=((arg>>16)&31)*4;
+    if (base>=106 || state.s[base]!=JoinedBuffer) return BufferAccess(op,arg,UINT_MAX);
+    // Only unformatted DWORD stores can currently consume a joined
+    // buffer. Branch around the operation, never around the descriptor
+    // check. Each destination retains its own extent and stride.
+    const UINT opcode=(op>>18)&255;
+    if (graphicsStage || op>>26!=0x38 || opcode<28 || opcode>31) return false;
+    const auto choices=state.TableChoices(base,4);
+    if (choices.none()) return false;
+    for (UINT i=base;i<base+4;++i) {
+        if (state.pendingScalar[i]) return false;
+        // A loop-carried selector requires a fixed point over every
+        // backedge. Only accept tuples refreshed on all paths here.
+        for (const auto& loop:loops) if (state.descriptorDefined[i]<=loop.header) return false;
+    }
+    for (UINT i=0;i<choices.size();++i) if (choices[i]) {
+        body+="[branch]if("+S(base)+"=="+Bits(i)+"){\n";
+        if (!BufferAccess(op,arg,i)) return false;
+        body+="}\n";
+    }
+    return valid;
+}
+
+bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
+{
+    const UINT data=(arg>>8)&255, base=((arg>>16)&31)*4;
     const bool mtbuf=op>>26==0x3a;
     const UINT addr=arg&255, scalar=arg>>24;
     // MUBUF bit 25 is opcode bit 7 (D16), not a cache modifier.
@@ -570,7 +609,7 @@ bool Emitter::Buffer(UINT op)
     }
     if ((!store && !load && !atomic) || data+(mtbuf ? channels : width)>256 ||
         (scalar>=106 && scalar!=128 && scalar!=125)) return false;
-    if (base<106 && state.s[base]>=HeapBuffer)
+    if (selected==UINT_MAX && base<106 && state.s[base]>=HeapBuffer)
         return load && !(offset&3) && DirectBufferLoad(base,data,addr,width,offset,indexEnabled,offsetEnabled,
                                         scalar,format,channels);
     // As in LARP buffer_atomic, CMPSWAP consumes replacement then
@@ -634,7 +673,10 @@ bool Emitter::Buffer(UINT op)
         hasStore=true;
         return valid;
     }
-    if (!(load && (Descriptor(base,4,Kind::Structured,index) || Descriptor(base,4,Kind::RootSrv,index))) &&
+    if (selected!=UINT_MAX) {
+        index=selected;
+        if (!store || !UseView(index,Kind::BufferUav)) return false;
+    } else if (!(load && (Descriptor(base,4,Kind::Structured,index) || Descriptor(base,4,Kind::RootSrv,index))) &&
         !Descriptor(base,4,Kind::BufferUav,index)) return false;
     auto& view=out.views[index];
     const bool structured=view.stride!=1;

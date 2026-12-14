@@ -100,52 +100,99 @@ bool CheckNativeScalarGap(const Reject& reject, const CheckPair& checkPair, UINT
         !reject(halfVcc(0xd4000000,0xd4c10018)) ||
         !reject(halfVcc(0xd4000000,0xd4c1006a,0xbf800000))) return false;
 
+    // Read each DWORD of a wave64 comparison as data. Replacing its
+    // low word must leave the high ballot at the original mask base.
+    const auto halfMove=[](UINT lanes) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,
+            0xd4c1001a,256u|(162u<<9),0xbea8031a,0xbe9a0306,0xbea9031b,
+            0x7da40080,0x7e000228,0x7e020229,0xe0740000,0x80040000
+        },9,lanes);
+    };
+    if (!checkPair(halfMove(64),UINT_MAX,3) || !reject(halfMove(32))) return false;
+
+    // Shift 0x12345ab0 by s4=4, then place the result in v1. PAD,
+    // SEXT and PRESERVE have different effects on the unselected bits.
+    const auto field=[](UINT placement, bool defined=true) {
+        std::vector<uint32_t> words{
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe840384,0x7e0402ff,0x12345ab0
+        };
+        if (defined) words.insert(words.end(),{0x7e0202ff,0xa12345efu});
+        words.insert(words.end(),{
+            0x2c0204f9,0x06860004u|(placement<<8),0x7e000214,0xe0740000,0x80040000
+        });
+        return TwoTableProgram(words);
+    };
+    if (!checkPair(field(3,false),canary,0xab000000u) ||
+        !checkPair(field(9),canary,0xffffab00u) ||
+        !checkPair(field(17),canary,0xa123abefu) ||
+        !checkPair(field(21),canary,0x45ab45efu) ||
+        !reject(field(17,false)) || !reject(field(7)) || !reject(field(24))) return false;
+
     // S_SUB_U32 is SOP2 kind 1 and S_SUBB_U32 is kind 5, the subtract
     // counterparts of the handled S_ADD_U32/S_ADDC_U32 kinds 0/4. Both
     // publish the unsigned borrow in SCC; the kind 5 form consumes the
     // incoming SCC first. The setup is the ScalarBitSet prologue: s24
     // holds the first input DWORD (canary) and s6 holds the root
     // constant 20 written by the dispatch in checkPair.
-    const auto sub=[](UINT kind, UINT dst, UINT a, UINT b) {
+    const auto sop2=[](UINT kind, UINT dst, UINT a, UINT b) {
         return ((0x100u|kind)<<23)|(dst<<16)|(b<<8)|a;
     };
+    // Aliased DWORD logic publishes SCC from the final result. The
+    // B64 ORN2 case produces zero in the low word and ones in the high.
+    const auto logic=[&](UINT kind,UINT a,UINT b,UINT wait=0xbf8cc07f) {
+        return TwoTableProgram({
+            0xf4200606,0xfa000000,wait,sop2(kind,24,a,b),0x85178006,
+            0x7e000218,0x7e020217,0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(logic(22,24,6),canary|~20u,20u) ||
+        !checkPair(logic(24,24,6),~(canary&20u),20u) ||
+        !checkPair(logic(26,24,193),0u,0u) ||
+        !checkPair(logic(28,24,24),UINT_MAX,20u) ||
+        !reject(logic(22,24,6,0xbf800000)) ||
+        !checkPair(TwoTableProgram({
+            0xf4200606,0xfa000000,0xbf8cc07f,sop2(23,24,128,255),UINT_MAX,0x85178006,
+            0x7e000218,0x7e020217,0xe0740000,0x80040000
+        }),0u,20u)) return false;
+
     // 0x85178006 is S_CSELECT_B32 s23, s6, 0: it publishes the borrow
     // as the root constant 20, or zero when there was no borrow.
     if (!checkPair(TwoTableProgram({
-            0xf4200606,0xfa000000,0xbf8cc07f,sub(1,24,24,6),0x85178006,
+            0xf4200606,0xfa000000,0xbf8cc07f,sop2(1,24,24,6),0x85178006,
             0x7e000218,0x7e020217,0xe0740000,0x80040000
         }),canary-20u,canary<20u ? 20u : 0u) ||
         !checkPair(TwoTableProgram({
-            0xf4200606,0xfa000000,0xbf8cc07f,sub(1,24,6,24),0x85178006,
+            0xf4200606,0xfa000000,0xbf8cc07f,sop2(1,24,6,24),0x85178006,
             0x7e000218,0x7e020217,0xe0740000,0x80040000
         }),20u-canary,20u<canary ? 20u : 0u) ||
         !checkPair(TwoTableProgram({
-            0xf4200606,0xfa000000,0xbf8cc07f,sub(1,24,24,255),7u,0x85178006,
+            0xf4200606,0xfa000000,0xbf8cc07f,sop2(1,24,24,255),7u,0x85178006,
             0x7e000218,0x7e020217,0xe0740000,0x80040000
         }),canary-7u,canary<7u ? 20u : 0u) ||
         // Inline 0-1 borrows into the high word; inline 1-0 does not.
         // 0xbe990380 is S_MOV_B32 s25, 0.
         !checkPair(TwoTableProgram({
-            0xf4200606,0xfa000000,0xbf8cc07f,0xbe990380,sub(1,24,128,129),sub(5,25,25,128),
+            0xf4200606,0xfa000000,0xbf8cc07f,0xbe990380,sop2(1,24,128,129),sop2(5,25,25,128),
             0x7e000218,0x7e020219,0xe0740000,0x80040000
         }),UINT_MAX,UINT_MAX) ||
         !checkPair(TwoTableProgram({
-            0xf4200606,0xfa000000,0xbf8cc07f,0xbe990380,sub(1,24,129,128),sub(5,25,25,128),
+            0xf4200606,0xfa000000,0xbf8cc07f,0xbe990380,sop2(1,24,129,128),sop2(5,25,25,128),
             0x7e000218,0x7e020219,0xe0740000,0x80040000
         }),1u,0u)) return false;
 
     // S_SUBB_U32 requires a uniform incoming SCC, and both subtract
     // forms keep the S_ADD_U32 destination range below SGPR 106.
     return reject(TwoTableProgram({
-               0xf4200606,0xfa000000,0xbf8cc07f,0xbe990380,sub(5,25,25,128),
+               0xf4200606,0xfa000000,0xbf8cc07f,0xbe990380,sop2(5,25,25,128),
                0x7e000218,0x7e020219,0xe0740000,0x80040000
            })) &&
            reject(TwoTableProgram({
-               0xf4200606,0xfa000000,0xbf8cc07f,sub(1,106,24,6),
+               0xf4200606,0xfa000000,0xbf8cc07f,sop2(1,106,24,6),
                0x7e000218,0x7e020217,0xe0740000,0x80040000
            })) &&
            reject(TwoTableProgram({
-               0xf4200606,0xfa000000,0xbf8cc07f,sub(1,124,24,6),
+               0xf4200606,0xfa000000,0xbf8cc07f,sop2(1,124,24,6),
                0x7e000218,0x7e020217,0xe0740000,0x80040000
            }));
 }

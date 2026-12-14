@@ -43,12 +43,16 @@ std::string Product24(UINT kind, const std::string& a, const std::string& b)
     return x+"*"+y;
 }
 
-// Full destination, no clamp or output modifiers. Unary SDWA does
-// not have a second bank selector or a second subword selection.
-bool DecodeSdwa(UINT extra, bool single, UINT& a, UINT& b, UINT& select0, UINT& select1)
+// No clamp or output modifiers. Only callers which implement field
+// placement can accept a byte/word destination and its unused-bit mode.
+bool DecodeSdwa(UINT extra, bool single, UINT& a, UINT& b, UINT& select0, UINT& select1,
+                UINT* placement=nullptr)
 {
-    if ((extra&0x7070ff00u)!=0x600 || ((extra>>16)&7)==7 ||
+    const UINT field=(extra>>8)&31;
+    if ((extra&0x7070e000u) || ((extra>>16)&7)==7 ||
         ((extra>>24)&7)==7 || (single && (extra>>24))) return false;
+    if (field!=6 && (!placement || (field&7)>=6 || (field>>3)==3)) return false;
+    if (placement) *placement=field;
     a=(extra&255)+((extra&0x800000) ? 0 : 256);
     if (extra>>31) b-=256;
     select0=(extra>>16)&15;
@@ -766,15 +770,16 @@ bool Emitter::Vector(UINT op)
                 if (!symbolic(it->second)) return false;
                 state.s[dst]=it->second;
                 state.descriptorDefined[dst]=pc;
-                // A static image can be restored on either side of a
+                // A static view can be restored on either side of a
                 // branch. Recreate the same compact selector as SMEM,
                 // even if this SGPR last held another descriptor.
                 if (it->second>=0 && !(it->second%8)) {
                     const UINT index=UINT(it->second)/8;
                     if (index>=out.views.size()) return false;
                     const auto type=out.views[index].kind;
-                    if (type!=Kind::None && std::any_of(imageShapes.begin(),imageShapes.end(),
-                        [type](const auto& image){return type==image.srv || type==image.uav;}))
+                    if ((!graphicsStage && type==Kind::BufferUav) ||
+                        (type!=Kind::None && std::any_of(imageShapes.begin(),imageShapes.end(),
+                        [type](const auto& image){return type==image.srv || type==image.uav;})))
                         body+=S(dst)+"="+Bits(index)+";\n";
                 }
                 return true;
@@ -1027,10 +1032,10 @@ bool Emitter::Vector(UINT op)
         return valid;
     }
     if (extended && single && (b || c || (absMask&6) || (neg&6))) return false;
-    // SDWA performs the source selections independently before running
-    // the ordinary integer ALU. The destination here must be a DWORD.
+    // SDWA selects each operand before the ALU and places its result
+    // afterwards. Keep both decisions independent for aliased VGPRs.
     const bool selected=!extended && !compare && a==249;
-    UINT select0=6, select1=6, source0=a, source1=extended ? b : 256+((op>>9)&255);
+    UINT select0=6, select1=6, placement=6, source0=a, source1=extended ? b : 256+((op>>9)&255);
     if (selected) {
         // The unary kinds below reach this path only with a full DWORD
         // destination, as in the dedicated SDWA conversion paths above.
@@ -1047,7 +1052,10 @@ bool Emitter::Vector(UINT op)
             kind!=0x1a5 && kind!=0x1a7 && kind!=0x1aa && kind!=0x1ab && kind!=0x1ae &&
             kind!=0x1b3 && kind!=0x1b5 && kind!=0x1b6 && kind!=0x1b7 && kind!=0x1b8 &&
             kind!=0x1b9 && kind!=0x1ba && kind!=0x1bb) return false;
-        if (!DecodeSdwa(Next(),single,source0,source1,select0,select1)) return false;
+        const bool integerField=!graphicsStage && (kind==0x113 || kind==0x114 || kind==0x116 ||
+            kind==0x118 || (kind>=0x11a && kind<=0x11e) || (kind>=0x125 && kind<=0x127));
+        if (!DecodeSdwa(Next(),single,source0,source1,select0,select1,
+                        integerField ? &placement : nullptr)) return false;
     }
     const bool madLiteral=kind==0x120 || kind==0x121 || kind==0x12c || kind==0x12d;
     if (madLiteral && (extended || a==255)) return false;
@@ -1380,6 +1388,29 @@ bool Emitter::Vector(UINT op)
         (kind!=0x140 && kind!=0x141 && (kind<0x144 || kind>0x147) &&
          kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
         (kind!=0x106 && kind!=0x11f && kind!=0x12b || state.uniform[dst]);
+    const auto putInteger=[&](std::string result, UINT bits) {
+        const bool preserve=(placement>>3)==2;
+        const bool uniformResult=uniformInputs && (!preserve || state.uniform[dst]);
+        if (placement!=6) {
+            const UINT sel=placement&7, width=sel<4 ? 8 : 16;
+            const UINT shift=(sel<4 ? sel : sel-4)*width;
+            // SEXT fills only the bits above the field. Shifting after
+            // sign extension still zeros every bit below the field.
+            const UINT low=(sel<4 ? 0u : 4u) | ((placement>>3)==1 ? 8u : 0u);
+            result=SelectedWord("("+result+")",low)+"<<"+Bits(shift);
+            bits=SelectedBits(bits,low)<<shift;
+            if (preserve) {
+                if (!state.v[dst] || state.PendingVector(dst) || state.HasSpill(dst)) return false;
+                const UINT keep=~(((1u<<width)-1u)<<shift);
+                result="("+V(dst)+"&"+Bits(keep)+")|("+result+")";
+                if (codeFacts) bits|=codeFacts->v[dst].bits&keep;
+            }
+        }
+        Put(dst,result,true);
+        if (codeFacts) codeFacts->v[dst].bits=bits;
+        if (uniformResult) state.uniform.set(dst);
+        return valid;
+    };
     if (kind==0x181) {
         if (clamp || scale || absMask || neg) return false;
         // A zero-filled word may be the other arm of a packed store.
@@ -1604,9 +1635,7 @@ bool Emitter::Vector(UINT op)
             const auto mask=SelectedBits(PossibleBits(source1,literal),select1);
             bits=static_cast<UINT>(static_cast<int32_t>(mask)>>(SelectedBits(shift,select0)&31));
         }
-        Put(dst,"asuint(asint("+second+")>>("+first+"&31u))",true);
-        if (codeFacts) codeFacts->v[dst].bits=bits;
-        return valid;
+        return putInteger("asuint(asint("+second+")>>("+first+"&31u))",bits);
     }
     case 0x113: case 0x114: case 0x116: case 0x11a: case 0x11b: case 0x11c:
     case 0x11d: case 0x11e: case 0x125: case 0x126: case 0x127: case 0x169: {
@@ -1635,9 +1664,7 @@ bool Emitter::Vector(UINT op)
         // Never export this fact from a subword or a selected-lane write.
         const bool aligned=pixelShader && (!masked || pixelUniformScope) && kind==0x11a &&
             !selected && state.Constant(source0,literal,shift) && (shift&31u)>=4;
-        Put(dst,expr,true);
-        if (codeFacts) codeFacts->v[dst].bits=bits;
-        if (uniformInputs) state.uniform.set(dst);
+        if (!putInteger(expr,bits)) return false;
         if (aligned) state.aligned16.set(dst);
         return valid;
     }

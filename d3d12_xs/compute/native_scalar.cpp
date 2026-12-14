@@ -31,6 +31,20 @@ std::string NumericWord(Emitter& e, UINT src, UINT literal, UINT needed=UINT_MAX
     return e.Read(src,literal,needed);
 }
 
+// The B32/B64 SOP2 pairs share their truth tables. N2 complements
+// only SRC1. NAND, NOR and XNOR complement the combined result.
+std::string ScalarLogic(UINT kind, const std::string& left, const std::string& right, bool predicate)
+{
+    const UINT op=kind|1u;
+    const bool invert=op>=25;
+    const char* combine=op==15 || op==21 || op==25 ? (predicate ? "&&" : "&") :
+                        op==17 || op==23 || op==27 ? (predicate ? "||" : "|") :
+                        (predicate ? "!=" : "^");
+    const char* flip=predicate ? "!" : "~";
+    const auto expr=left+combine+(op==21 || op==23 ? flip : "")+right;
+    return invert ? std::string(flip)+"("+expr+")" : expr;
+}
+
 // VCC_LO is also an ordinary DWORD destination. In wave64 preserve
 // the untouched half only when the previous ballot is itself defined.
 bool CanWriteVccWord(const Emitter& e, UINT dst)
@@ -99,16 +113,39 @@ bool Emitter::ScalarBinary(UINT op)
     // test, before we distribute its bits across a complete guest wave.
     const bool preservesScc=kind==36 || kind==38 || kind==53;
     if (dst<106 && state.pendingScalar[dst]) return false;
+    const bool logic32=kind>=14 && kind<=28 && !(kind&1);
+    const bool logic64=kind>=15 && kind<=29 && (kind&1);
     const bool numericVcc=CanWriteVccWord(*this,dst) &&
         (kind==2 || kind==3 || kind==30 || kind==32 || preservesScc ||
-         ((waveSize==64 || a==255 || b==255) &&
-            (kind==14 || kind==16 || kind==18 || kind==20)));
-    const bool mask32=!numericVcc && waveSize==32 && (kind==10 || kind==14 || kind==16 || kind==18 || kind==20) &&
+         ((waveSize==64 || a==255 || b==255) && logic32));
+    const bool mask32=!numericVcc && waveSize==32 && (kind==10 || logic32) &&
         (dst==126 || dst==106 || a==126 || b==126 || IsPredicate(a) || IsPredicate(b) ||
          // OR with inline -1 has no ordinary mask operand to select the
          // predicate path, but it covers every undefined bit just as EXEC does.
          (kind==16 && (IsMatchedPredicate(a) || IsMatchedPredicate(b))));
-    if (mask32 || kind==11 || kind==15 || kind==17 || kind==19 || kind==21) {
+    if (logic64 && kind>=23 && dst<105 && !(dst&1) && a!=126 && b!=126 &&
+        !IsPredicate(a) && !IsPredicate(b) && !IsMatchedPredicate(a) && !IsMatchedPredicate(b)) {
+        // Numeric SGPR pairs retain all 64 bits even in a short workgroup.
+        // Snapshot both results before an in-place write and reduce both for SCC.
+        const auto split=[&](UINT src) {
+            return src<105 && (state.s[src]==Predicate || state.s[src+1]==Predicate);
+        };
+        if (state.pendingScalar[dst+1] || split(a) || split(b)) return false;
+        std::string al,ah,bl,bh;
+        if (!ScalarPairWords(*this,a,al,ah)) return false;
+        if (a==b) { bl=al; bh=ah; }
+        else if (!ScalarPairWords(*this,b,bl,bh)) return false;
+        body+="{uint2 r=uint2("+ScalarLogic(kind,al,bl,false)+","+ScalarLogic(kind,ah,bh,false)+
+            ");"+S(dst)+"=r.x;"+S(dst+1)+"=r.y;scc=(r.x|r.y)!=0;}\n";
+        state.s[dst]=state.s[dst+1]=Data;
+        state.scc=state.uniformScc=true;
+        state.knownScc=-1;
+        return valid;
+    }
+    if (mask32 || kind==11 || logic64) {
+        // The complement operations can make the absent lanes of a
+        // tail wave nonzero, which a host vote cannot observe.
+        if (kind>=22 && (graphicsStage || !threads || !waveSize || threads%waveSize)) return false;
         if ((dst>106 && dst!=126) || (!mask32 && ((dst&1) || waveSize!=64))) return false;
         // A CSELECT on a conditionally defined SCC cannot publish
         // a complete mask. Both alternatives are clear off EXEC. On
@@ -142,8 +179,7 @@ bool Emitter::ScalarBinary(UINT op)
             // Select the old operands before overwriting EXEC or an SGPR.
             result="scc?"+left+":"+right;
         } else {
-            const UINT op64=kind|1;
-            result=left+(op64==15 ? "&&" : op64==17 ? "||" : op64==19 ? "!=" : "&&!")+right;
+            result=ScalarLogic(kind,left,right,true);
         }
         const auto target=dst==126 ? std::string("active") : Mask(dst);
         if (dst==126) {
@@ -242,16 +278,24 @@ bool Emitter::ScalarBinary(UINT op)
         const bool address=subtract ? fromLeft :
             (fromLeft || (b<106 && state.s[b]==tag));
         int knownCarry=-1;
+        bool indexed=false;
         if (address) {
             const UINT base=CodeWord(fromLeft ? a : b);
+            const UINT index=fromLeft ? b : a;
+            // An AND-bounded byte offset can select any aligned element.
+            // Prove the low addition cannot carry before accepting ADDC.
+            indexed=kind==0 && graphicsStage && index<106 && state.s[index]==BoundedOffset &&
+                    !(base&3) && base/4>=schedule.tableStart && state.literals[index]<=UINT_MAX-base;
             UINT delta=0;
             const UINT carryIn=UINT((kind==4 || kind==5) && state.knownScc==1);
             const bool exact=base!=UINT_MAX && state.Constant(fromLeft ? b : a,literal,delta) &&
                 (kind<=1 || state.knownScc>=0);
             const UINT64 result=subtract ? UINT64{base}-delta-carryIn :
                 UINT64{base}+delta+carryIn;
-            state.literals[dst]=exact ? static_cast<UINT>(result) : UINT_MAX;
+            state.literals[dst]=indexed ? base+state.literals[index] :
+                                exact ? static_cast<UINT>(result) : UINT_MAX;
             state.descriptorDefined[dst]=pc;
+            if (indexed) knownCarry=0;
             if (exact) knownCarry=int(subtract ? UINT64{delta}+carryIn>base : result>>32);
         }
         if (!subtract) {
@@ -261,7 +305,7 @@ bool Emitter::ScalarBinary(UINT op)
             body+="{uint a="+left+",b="+right+",c="+(kind==5 ? "uint(scc)" : "0u")+
                   ";scc=a<b||(a-b)<c;"+S(dst)+"=a-b-c;}\n";
         }
-        state.s[dst]=address ? tag : Data;
+        state.s[dst]=indexed ? IndexedCodeLow : address ? tag : Data;
         state.scc=state.uniformScc=true;
         state.knownScc=knownCarry;
         return valid;
@@ -328,8 +372,7 @@ bool Emitter::ScalarBinary(UINT op)
         state.knownScc=-1;
         return valid;
     }
-    if (!preservesScc && kind!=2 && kind!=3 && kind!=14 && kind!=16 && kind!=18 && kind!=20 &&
-        kind!=30 && kind!=32) return false;
+    if (!preservesScc && kind!=2 && kind!=3 && !logic32 && kind!=30 && kind!=32) return false;
     UINT x=0,y=0;
     if (!numericVcc && kind==2 && state.Constant(a,literal,x) && state.Constant(b,literal,y)) {
         const UINT result=x+y;
@@ -362,10 +405,9 @@ bool Emitter::ScalarBinary(UINT op)
         body += "uint "+sum+"="+left+(kind==2 ? "+" : "-")+right+";scc=((("+left+"^"+sum+")&("+
                 right+"^"+(kind==2 ? sum : left)+"))>>31)!=0;"+target+"="+sum+";\n";
     } else {
-        // ANDN2 inverts only SRC1. Unlike a predicate this computes all
-        // 32 data bits, even for an incomplete wave or an empty EXEC.
-        body += target+"="+left+(kind==14 ? "&"+right : kind==16 ? "|"+right : kind==18 ? "^"+right :
-                kind==20 ? "&~"+right : (kind==30 ? "<<(" : ">>(")+right+"&31u)")+";";
+        const auto result=logic32 ? ScalarLogic(kind,left,right,false) :
+            left+(kind==30 ? "<<(" : ">>(")+right+"&31u)";
+        body += target+"="+result+";";
         body += "scc="+target+"!=0;\n";
     }
     if (numericVcc) {
@@ -373,6 +415,10 @@ bool Emitter::ScalarBinary(UINT op)
     } else if (dst==124) {
         state.hasM0=true;
         state.m0.reset();
+    } else if (kind==14 && graphicsStage && schedule.tableStart &&
+               ((state.Constant(b,literal,y) && !(y&3)) || (state.Constant(a,literal,y) && !(y&3)))) {
+        state.s[dst]=BoundedOffset;
+        state.literals[dst]=y;
     } else if (kind==30 && a<106 && state.s[a]>=RootWord && state.s[a]<RootSamplerOffset &&
                state.Constant(b,literal,y) && (y&31u)==4) {
         // Only a proven 16-byte stride preserves a root sampler index.
@@ -407,11 +453,19 @@ bool Emitter::Instruction(UINT op)
         return true;
     }
     if (op==0xbf8a0000) {
-        // Reflected compute shaders may synchronize UAV traffic without
-        // LDS. In that case require a common point: BeginBlock guards
-        // bypassed arms, runtime loop iterations and early exits.
-        if (!localWords && (guarded || graphicsStage || !program.resources || out.directRegister!=UINT_MAX))
-            return false;
+        if (!localWords) {
+            if (graphicsStage || !program.resources || out.directRegister!=UINT_MAX) return false;
+            // A forward edge directly to END has no remaining accesses
+            // or barriers. Park those waves at the host rendezvous. A
+            // bypass to any live instruction can change barrier order.
+            if (guarded) {
+                if (earlyExit || !loops.empty() || targets.empty()) return false;
+                for (const auto& edge:targets) {
+                    UINT target=0;
+                    if (!ReadPod(code,edge.first*4,target) || target!=0xbf810000) return false;
+                }
+            }
+        }
         // All waves, including those parked after an LDS branch, rendezvous.
         EndBlock();
         body+="AllMemoryBarrierWithGroupSync();\n";
@@ -574,6 +628,8 @@ bool Emitter::Instruction(UINT op)
                     state.pendingScalar[src] || state.pendingScalar[src+1] ||
                     state.pendingScalar[dst] || state.pendingScalar[dst+1]) return false;
                 RequireIdentity(src,2);
+                // A later branch join reads the selector at the relocated base.
+                if (type==Kind::BufferUav && !(tag%8)) body+=S(dst)+"="+Bits(UINT(tag)/8)+";\n";
                 state.s[dst]=tag;
                 state.s[dst+1]=tag+1;
                 state.descriptorDefined[dst]=state.descriptorDefined[dst+1]=pc;
@@ -946,7 +1002,9 @@ bool Emitter::Instruction(UINT op)
             state.s[dst]=state.s[src];
         else {
             UINT bits = src==255 ? Next() : 0;
-            const auto word = Read(src,bits);
+            // S_MOV_B32 can copy one word of a ballot, including the
+            // surviving half after its peer was overwritten.
+            const auto word=NumericWord(*this,src,bits);
             if (state.Constant(src,bits,bits)) state.SetConstant(dst,bits);
             else if (src<106 && (state.s[src]==Aligned16 ||
                      (state.s[src]>=RootWord && state.s[src]<RootSampler)))

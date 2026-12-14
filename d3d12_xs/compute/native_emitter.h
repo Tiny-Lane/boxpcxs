@@ -38,8 +38,8 @@ enum Value : int {
     HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh,
     // A numeric low word awaiting a matching READFIRSTLANE of the high
     // word. It cannot serve as an SMEM base on its own.
-    FirstCodeLow, JoinedImage,
-    JoinedSampler=JoinedImage+8, HeapSampler=JoinedSampler+4,
+    FirstCodeLow, BoundedOffset, IndexedCodeLow, JoinedImage,
+    JoinedBuffer=JoinedImage+8, JoinedSampler=JoinedBuffer+4, HeapSampler=JoinedSampler+4,
     // These identities describe values, never guest addresses. The low
     // five bits of the index identify the word within its root block.
     RootWord=HeapSampler+4*D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
@@ -95,11 +95,13 @@ struct State {
     std::array<int, 108> s;
     // CodeLow/CodeHigh use this same slot for an exact code-relative
     // word. UINT_MAX loses the proof, not the runtime address or its tag.
+    // BoundedOffset and IndexedCodeLow instead carry an inclusive upper
+    // byte bound, aligned to DWORDs, starting at zero or the table base.
     std::array<UINT,108> literals{};
     // If every incoming edge reloads a descriptor inside this loop, a
     // prior iteration need not carry that descriptor around the latch.
     std::array<size_t,108> descriptorDefined{};
-    // A branch can choose between several complete table images in
+    // A branch can choose between several complete table views in
     // the same SGPR tuple. Track only actual joins, indexed by SGPR.
     std::map<UINT,ViewSet> images;
     // Fixed sampler-heap offsets can differ after a scalar branch.
@@ -268,13 +270,14 @@ struct State {
         literals[dst]=bits;
     }
 
-    ViewSet ImageChoices(UINT first) const
+    ViewSet TableChoices(UINT first, UINT width) const
     {
-        if (first>98 || (first&3)) return {};
+        if ((width!=4 && width!=8) || first>106-width || (first&3)) return {};
+        const int joined=width==8 ? JoinedImage : JoinedBuffer;
         const auto tag=s[first];
-        if (tag!=JoinedImage && (tag<0 || tag>=HeapBuffer || tag%8)) return {};
-        for (UINT i=1;i<8;++i) if (s[first+i]!=tag+int(i)) return {};
-        if (tag==JoinedImage) {
+        if (tag!=joined && (tag<0 || tag>=HeapBuffer || tag%8)) return {};
+        for (UINT i=1;i<width;++i) if (s[first+i]!=tag+int(i)) return {};
+        if (tag==joined) {
             const auto it=images.find(first);
             return it!=images.end() ? it->second : ViewSet{};
         }
@@ -282,6 +285,8 @@ struct State {
         one.set(tag/8);
         return one;
     }
+
+    ViewSet ImageChoices(UINT first) const { return TableChoices(first,8); }
 
     SamplerSet SamplerChoices(UINT first) const
     {
@@ -306,7 +311,7 @@ struct State {
         }
         // Keep a conditional numeric word only when its defining path
         // is proven. Never promote descriptors, pending reads or masks.
-        const auto word=[](int x) { return x==Data || x==Aligned16 || x==LoopInput ||
+        const auto word=[](int x) { return x==Data || x==Aligned16 || x==BoundedOffset || x==LoopInput ||
             x==Zero || x==Immediate || x==FirstCodeLow; };
         // Rebuild at every join. Further predecessors may invalidate
         // either the zero on one path or the definition on the other.
@@ -350,25 +355,31 @@ struct State {
                     continue;
                 }
             }
-            // Every incoming edge must define all eight words. A
-            // clobbered half or an absent definition loses identity.
-            if (!(i&3) && (s[i]==JoinedImage || s[i]!=other.s[i]) && s[i]>=0 && other.s[i]>=0) {
-                const auto a=ImageChoices(UINT(i)), b=other.ImageChoices(UINT(i));
-                if (a.any() && b.any()) {
+            // Match complete images before four-word buffers. At use,
+            // validate every candidate against the instruction's view
+            // class so a partial image cannot become a buffer access.
+            if (!(i&3) && (s[i]==JoinedImage || s[i]==JoinedBuffer || s[i]!=other.s[i]) &&
+                s[i]>=0 && other.s[i]>=0) {
+                const auto join=[&](UINT width, int tag) {
+                    const auto a=TableChoices(UINT(i),width), b=other.TableChoices(UINT(i),width);
+                    if (a.none() || b.none()) return false;
                     images[UINT(i)]=a|b;
-                    for (int k=0;k<8;++k) {
-                        s[i+k]=JoinedImage+k;
+                    for (UINT k=0;k<width;++k) {
+                        s[i+k]=tag+int(k);
                         descriptorDefined[i+k]=(std::min)(descriptorDefined[i+k],other.descriptorDefined[i+k]);
                     }
-                    i+=7;
-                    continue;
-                }
+                    i+=width-1;
+                    return true;
+                };
+                if (join(8,JoinedImage) || join(4,JoinedBuffer)) continue;
             }
             descriptorDefined[i]=(std::min)(descriptorDefined[i],other.descriptorDefined[i]);
             // A scalar code address survives an EXEC change or a diamond
             // only if all incoming definitions agree on this word.
             if (s[i]==other.s[i] && (s[i]==CodeLow || s[i]==CodeHigh) &&
                 literals[i]!=other.literals[i]) literals[i]=UINT_MAX;
+            if (s[i]==other.s[i] && (s[i]==BoundedOffset || s[i]==IndexedCodeLow))
+                literals[i]=(std::max)(literals[i],other.literals[i]);
             if (s[i] == other.s[i] && ((s[i]!=Immediate && s[i]!=LoopInput && s[i]!=FirstCodeLow) ||
                                        literals[i]==other.literals[i])) continue;
             s[i] = word(s[i]) && word(other.s[i]) ? Data : Unknown;
@@ -515,12 +526,13 @@ struct Emitter {
     static std::string S(UINT i) { return "s[" + to_string(i) + "]"; }
     static std::string Mask(UINT i) { return "mask[" + to_string(i) + "]"; }
     static std::string Bits(UINT value) { return to_string(value)+"u"; }
+    bool AppendCodeTable(std::string& source) const;
     std::string Read(UINT src, UINT literal, UINT needed=UINT_MAX)
     {
         if (src==124 && state.hasM0) return "m0";
         if (src<106 && state.pendingScalar[src]) { valid=false; return {}; }
         if (src < 106 && ((state.s[src]>=RootWord && state.s[src]<RootSampler) ||
-                          state.s[src]==Data || state.s[src]==Aligned16 || state.s[src]==LoopInput ||
+                          state.s[src]==Data || state.s[src]==Aligned16 || state.s[src]==BoundedOffset || state.s[src]==LoopInput ||
                           state.s[src]==Zero || state.s[src]==Immediate ||
                           state.s[src]==CodeLow || state.s[src]==CodeHigh || state.s[src]==FirstCodeLow)) return S(src);
         if (src<106 && state.s[src]>=0) {
@@ -597,6 +609,7 @@ struct Emitter {
     bool DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT offset,
                           bool indexed, bool byteOffset, UINT scalar, UINT format, UINT channels);
     bool Buffer(UINT op);
+    bool BufferAccess(UINT op, UINT arg, UINT selected);
     bool SampleImage(UINT op, UINT arg, const ImageShape& shape,
                      const std::bitset<256>* quadInputs);
     std::string Lanes(UINT reg);
