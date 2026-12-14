@@ -672,7 +672,19 @@ struct NativeView {
     uint32_t stride = 0; // Guest structure size before normalization to RAW.
     bool uint4 = false; // Packed four-word stores require a lossless UINT view.
     bool variableAddress = false; // Any dynamic buffer operand requires the original view contract.
+    // Only pure stores can use a second, explicitly compiled handle type.
+    // One dispatch-local root bit chooses it from the immutable leased view.
+    bool alternateUav = false;
 };
+
+// Bits are indexed by compact view index, never by the guest's potentially
+// sparse table ordinal. Avoid any root cost when no alternative is legal.
+inline uint32_t NativeUavMaskDwords(std::span<const NativeView> views) noexcept
+{
+    for (size_t n=views.size();n>0;--n)
+        if (views[n-1].alternateUav) return static_cast<uint32_t>((n+31)/32);
+    return 0;
+}
 
 struct TranslatedComputePlan {
     std::vector<NativeView> nativeViews;

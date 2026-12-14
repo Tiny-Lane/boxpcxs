@@ -18,6 +18,10 @@ bool Emitter::Descriptor(UINT first, UINT count, Kind expected, UINT& index)
         kind=expected;
     if (kind != expected) return false;
     RequireIdentity(first,count);
+    // A read, atomic, indexed buffer store or packed image store clears
+    // eligibility permanently, including when it follows an earlier store.
+    if (!accessed[index] && (kind==Kind::UintUav || kind==Kind::Surface))
+        out.views[index].alternateUav=true;
     accessed.set(index);
     return true;
 }
@@ -231,6 +235,19 @@ bool Emitter::Buffer(UINT op)
         const auto element=indexEnabled ? Read(256+addr,0) : "0u";
         view.variableAddress|=indexEnabled;
         view.bytes=4;
+        if (opcode) {
+            for (UINT i=0;i<components;++i)
+                if (!state.v[data+i] || state.pendingBuffer[data+i]) return false;
+            if (!indexEnabled) {
+                // Both validated views start at logical DWORD zero. The
+                // final helper selects a handle only after all uses are known.
+                if (masked) body+="if(active) ";
+                body+="writeView"+to_string(index)+"("+V(data)+");\n";
+                hasStore=true;
+                return valid;
+            }
+        }
+        view.alternateUav=false;
         // Format operations address elements. Snapshot the index before
         // publishing a result that can alias the address VGPR.
         body+="uint count"+id+";"+r+".GetDimensions(count"+id+");\n";
@@ -241,7 +258,6 @@ bool Emitter::Buffer(UINT op)
             PublishLoad(data,1,word);
             return valid;
         }
-        for (UINT i=0;i<components;++i) if (!state.v[data+i] || state.pendingBuffer[data+i]) return false;
         body+=guard+r+"["+element+"]="+V(data)+";\n";
         hasStore=true;
         return valid;
@@ -262,6 +278,7 @@ bool Emitter::Buffer(UINT op)
     if (atomic && indexEnabled && !offsetEnabled && !offset && arg>>24==128 &&
         Descriptor(base,4,Kind::UintUav,index)) {
         auto& view=out.views[index];
+        view.alternateUav=false;
         view.variableAddress=true;
         const auto r="r"+to_string(index), id=to_string(temp++);
         const auto element=Read(256+addr,0);

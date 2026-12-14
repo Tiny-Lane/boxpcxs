@@ -44,7 +44,11 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
         stage.userData = std::move(image.inputs);
         stage.staticSamplers = std::move(image.samplers);
         stage.tableSpans = std::move(image.spans);
-        stage.userDataDwords = static_cast<UINT>(stage.userData.size());
+        // Host-only view selection follows the guest words. Root synthesis
+        // and the pipeline cache see the same enlarged root and DXIL.
+        stage.userDataDwords = static_cast<UINT>(stage.userData.size())+
+            cache::NativeUavMaskDwords(plan->nativeViews);
+        if (stage.userDataDwords>cache::kMaxUserDataDwords) return DXGI_ERROR_UNSUPPORTED;
         // Table reads use their leases. Direct reads use live view metadata and
         // request refresh for the resource classes consumed by this shader.
         stage.featureMask = cache::kFeatPreciseDirectHeapClass | cache::kFeatUavWriteKinds;

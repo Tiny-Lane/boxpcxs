@@ -291,6 +291,15 @@ a RAW alias with that exact original stride. BUFFER_LOAD_FORMAT_X resolves
 that declaration to Buffer<uint> on first use. Close requires an R32_UINT
 SRV with default component mapping. A floating-point view or a RAW view
 cannot satisfy the formatted read. Reject mixed uses of the same handle.
+For pure stores the leased descriptor determines the numeric type at
+dispatch. A fixed, single-DWORD formatted store can target either an
+R32_UINT buffer or DWORD zero of a bounded RAW view. A floating-point
+2D image store can also target R32_UINT by writing the X register bits.
+The recorder selects the compiled handle with a bit in the host root
+constants after the guest arguments. Both packing paths regenerate these
+bits at every dispatch, including lease reuse. A load, atomic, indexed
+buffer operation or packed integer image store disables that alternative.
+The shader creates the selected handle within its branch.
 Buffer compare-exchange takes the replacement from the first data VGPR
 and the comparison from the second. Only the optional returned word
 becomes pending. The GPU test checks both a match and a mismatch.

@@ -6081,6 +6081,25 @@ bool RunWideTableGpuReadback(TestRunState& s)
     pixels->Unmap(0,nullptr);
     if (!check(exact,"sample address modes, swizzle and guest lane 63")) return false;
     std::puts("PASS: native static sampler, swizzle and lane 63 broadcast, all 64 RGBA texels");
+    // The very same PSO must keep X as a raw word when the output
+    // changes to R32_UINT. A signed integer view is still incompatible.
+    td.Format=DXGI_FORMAT_R32_UINT;
+    if (!check(sampleReadback(1),"submit scalar UINT sampler output")) return false;
+    for (UINT y=0;y<8;++y) for (UINT x=0;x<8;++x) {
+        const auto* observed=static_cast<const uint8_t*>(mapped)+256*y+4*x;
+        const UINT expected=canaries[64*(std::min)(y,3u)+4*(std::min)(x^1u,3u)];
+        exact &= std::memcmp(observed,&expected,sizeof(expected))==0;
+    }
+    pixels->Unmap(0,nullptr);
+    if (!check(exact,"R32_UINT image store preserves all 64 sampled X words")) return false;
+    td.Format=DXGI_FORMAT_R32_SINT;
+    if (FAILED(desktop->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&td,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(output.ReleaseAndGetAddressOf())))) return false;
+    image.Format=td.Format;
+    titleDevice->CreateUnorderedAccessView(output.Get(),nullptr,&image,slotHandle(kRewriteSlot+1));
+    if (!check(recordSample()==E_NOTIMPL,"reject R32_SINT image store before submission")) return false;
+    td.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+    std::puts("PASS: same PSO writes FLOAT4 and R32_UINT textures and rejects R32_SINT");
     if (!check(CheckNativeTexture(createStore,sampleReadback,pixels.Get(),mapped,canaries.data()),
                "native 2D zero LOD, NSA and sparse DMASK")) return false;
     std::puts("PASS: zero LOD, packed half coordinates and sparse sample writes");
@@ -6398,20 +6417,36 @@ bool RunWideTableGpuReadback(TestRunState& s)
     ranges[0].NumDescriptors=1;
     rootDesc.Desc_1_0={1,rootParams.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
     const UINT typedValue=0x81234abcu;
-    const auto typed=WithComputeReflection(
-        NativeStoreShader(typedValue,6,false,4,0,StoreMode::Typed),3,6,6,10);
+    const auto typed=[&](StoreMode mode) {
+        return WithComputeReflection(NativeStoreShader(typedValue,6,false,4,0,mode),3,6,6,10);
+    };
     if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
                SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
                     rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
-               SUCCEEDED(createStore(typed)) && pso && rejectView(0,4),
-               "typed single-channel store rejects a raw view")) return false;
+               SUCCEEDED(createStore(typed(StoreMode::TypedIndexed))) && pso && rejectView(0,4),
+               "indexed single-channel store rejects a raw view")) return false;
+    uav.Format=DXGI_FORMAT_R32_UINT;
+    uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_NONE;
+    titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
+    if (!runDispatch(kRewriteSlot,typedValue,false,4)) return false;
+    if (!check(SUCCEEDED(createStore(typed(StoreMode::Typed))) && pso && rejectView(4,4),
+               "fixed single-channel store rejects a structured view")) return false;
+    // A different destination for each dispatch detects stale data and
+    // verifies that RAW byte zero is relative to the view's first element.
+    uav.Format=DXGI_FORMAT_R32_TYPELESS;
+    uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
+    uav.Buffer.StructureByteStride=0;
+    uav.Buffer.FirstElement=4;
+    titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
+    if (!runDispatch(kRewriteSlot,typedValue,false,16)) return false;
+    uav.Buffer.FirstElement=0;
     uav.Format=DXGI_FORMAT_R32_UINT;
     uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_NONE;
     uav.Buffer.StructureByteStride=0;
     uav.Buffer.NumElements=storeBufferBytes/4;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
     if (!runDispatch(kRewriteSlot,typedValue,false)) return false;
-    std::puts("PASS: typed R32_UINT store and raw view rejection");
+    std::puts("PASS: fixed R32_UINT and RAW stores, indexed RAW and structured view rejection");
     return true;
 }
 

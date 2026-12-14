@@ -2,6 +2,30 @@
 
 namespace pc_compat::compute_detail::rdna {
 
+// A descriptor's type is known when its table is resolved, after DXC and
+// PSO creation. As in LARP's guarded buffer lowering, instantiate each
+// handle only on the branch where the bound view has that exact class.
+// Mixed accesses use the primary type unconditionally.
+static std::string StoreHelper(const View& view, size_t index, const std::string& handle)
+{
+    const bool buffer=view.kind==Kind::UintUav;
+    std::string code="void writeView"+to_string(index)+
+                     (buffer ? "(uint x){" : "(uint2 p,uint4 x){");
+    if (view.alternateUav) {
+        code+="[branch]if((viewMask"+to_string(index/32)+"&"+to_string(1u<<(index%32))+"u)!=0u){";
+        if (buffer)
+            code+="RWByteAddressBuffer raw="+handle+";uint n;raw.GetDimensions(n);if(n>=4u)raw.Store(0u,x);";
+        else
+            code+="RWTexture2D<uint> dstUint="+handle+";dstUint[p]=x.x;";
+        code+="}else{";
+    }
+    if (buffer)
+        code+="RWBuffer<uint> typed="+handle+";uint n;typed.GetDimensions(n);if(n!=0u)typed[0u]=x;";
+    else
+        code+="RWTexture2D<float4> color="+handle+";color[p]=asfloat(x);";
+    return code+(view.alternateUav ? "}}\n" : "}\n");
+}
+
 bool Emitter::Run(UINT config, UINT wave)
 {
     const auto [x,y,z]=out.group;
@@ -183,6 +207,8 @@ bool Emitter::Run(UINT config, UINT wave)
     } else if (!out.inputs.empty()) {
         out.source+="cbuffer User:register(b0){";
         for (const auto& input : out.inputs) out.source+="uint ud"+to_string(input.index)+";";
+        const UINT maskWords=translated_shader_cache::NativeUavMaskDwords(out.views);
+        for (UINT i=0;i<maskWords;++i) out.source+="uint viewMask"+to_string(i)+";";
         out.source+="};\n";
     }
     out.source +=
@@ -212,18 +238,20 @@ bool Emitter::Run(UINT config, UINT wave)
         "uint4 fetch2D(uint o,int3 p){[branch]if(!isTexture(o))return 0u;"
         "Texture2D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
         "return asuint(t.Load(p));}\n";
-    if (!direct && program.resources) out.source+="[WaveSize(32)]";
-    out.source +=
-        "[numthreads("+to_string(x)+","+to_string(y)+","+to_string(z)+")]"
-        "void main(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){\n"
-        "uint s[106],v[256]=(uint[256])0,jump=0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
-    if (heapRead) out.source+="uint heapOffset[26];\n";
+    std::string declarations;
     for (size_t i=0; !direct && i<out.views.size(); ++i) {
-        const auto type=out.views[i].kind;
+        const auto& view=out.views[i];
+        const auto type=view.kind;
         const auto input=std::find_if(out.inputs.begin(),out.inputs.end(),
-            [&](const auto& arg){return arg.slot==out.views[i].table;});
+            [&](const auto& arg){return arg.slot==view.table;});
         if (input==out.inputs.end() || type==Kind::None || type==Kind::DwordSrv) return false;
-        out.source += type==Kind::Constants ? "ConstantBuffer<Constants> " :
+        const auto handle="ResourceDescriptorHeap[(ud"+to_string(input->index)+
+                          ">>5)+"+to_string(view.ordinal)+"]";
+        if (type==Kind::UintUav || (type==Kind::Surface && !view.uint4)) {
+            out.source+=StoreHelper(view,i,handle);
+            if (view.alternateUav) continue;
+        }
+        declarations += type==Kind::Constants ? "ConstantBuffer<Constants> " :
                       type==Kind::Structured ? "ByteAddressBuffer " :
                       type==Kind::UintSrv ? "Buffer<uint> " :
                       type==Kind::BufferUav ? "RWByteAddressBuffer " :
@@ -231,9 +259,15 @@ bool Emitter::Run(UINT config, UINT wave)
                       type==Kind::Line ? "RWTexture1D<float4> " :
                       type==Kind::Surface ? (out.views[i].uint4 ? "RWTexture2D<uint4> " : "RWTexture2D<float4> ") :
                       type==Kind::Volume ? "RWTexture3D<float4> " : "Texture2D<float4> ";
-        out.source += "r"+to_string(i)+"=ResourceDescriptorHeap[(ud"+to_string(input->index)+
-                      ">>5)+"+to_string(out.views[i].ordinal)+"];\n";
+        declarations+="r"+to_string(i)+"="+handle+";\n";
     }
+    if (!direct && program.resources) out.source+="[WaveSize(32)]";
+    out.source +=
+        "[numthreads("+to_string(x)+","+to_string(y)+","+to_string(z)+")]"
+        "void main(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){\n"
+        "uint s[106],v[256]=(uint[256])0,jump=0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
+    if (heapRead) out.source+="uint heapOffset[26];\n";
+    out.source += declarations;
     out.source += body+"}";
     out.rejection={};
     return true;

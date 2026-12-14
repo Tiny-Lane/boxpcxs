@@ -36,13 +36,14 @@ inline std::vector<uint8_t> PackNativeShader(const std::vector<uint32_t>& raw, u
 
 // Synthetic one-thread program. The literal and register are independent of
 // any title. The descriptor lives at the start of table 0 in user SGPR 4.
-enum class StoreMode { Simple, Typed, Multiple, Clobber, WrongTable, HighAddress, MissingWait, WrongResource };
+enum class StoreMode { Simple, Typed, TypedIndexed, Multiple, Clobber, WrongTable, HighAddress, MissingWait, WrongResource };
 inline std::vector<uint8_t> NativeStoreShader(uint32_t value, uint32_t reg, bool badOpcode = false,
     uint32_t stride = 1, uint32_t offset = 0, StoreMode mode = StoreMode::Simple)
 {
     using Word = uint32_t;
     constexpr Word record = 112, layout = 256;
-    const bool multiple = mode != StoreMode::Simple && mode != StoreMode::Typed;
+    const bool typed = mode == StoreMode::Typed || mode == StoreMode::TypedIndexed;
+    const bool multiple = mode != StoreMode::Simple && !typed;
     const Word used = layout + (multiple ? 40 : 20), code = used + 20;
     std::vector<Word> instructions{
         0xbe850380, 0xf4080002, 0xfa000000, // s5 = 0; load descriptor to s0:3
@@ -50,10 +51,16 @@ inline std::vector<uint8_t> NativeStoreShader(uint32_t value, uint32_t reg, bool
         badOpcode ? 0xffffffffu : (0xe0700000u | offset), 0x80000300, // store v3 at byte offset
         0xbf810000, 0xbf9f0000
     };
-    if (mode == StoreMode::Typed) {
+    if (typed) {
         // A format store presents four words to a single-channel view.
         instructions={0xbe850380,0xf4080002,0xfa000000,0x7e0002ff,value,
                       0x7e020281,0x7e040282,0x7e060283,0xbf8cc07f,0xe01c0000,0x80000000,0xbf810000};
+        // IDXEN reads v1 (one) as the element index. All four source
+        // words and the descriptor are identical to the fixed store.
+        if (mode == StoreMode::TypedIndexed) {
+            instructions[9] |= 0x2000;
+            instructions[10] |= 1;
+        }
     } else if (multiple) {
         // Alias s5 into s2, load to s8:11, and reuse v0 after a vector store.
         instructions = {

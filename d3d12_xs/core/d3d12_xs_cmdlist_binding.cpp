@@ -283,13 +283,14 @@ try {
 static bool MatchesNativeViews(
     std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
     const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
-    UINT64 handle, ID3D12DescriptorHeap* visible) noexcept
+    UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask) noexcept
 {
     using Kind = translated_shader_cache::NativeView::Kind;
     using Token = ScarlettDescriptorBridge::CpuMirrorToken;
     if (handle < 0x10000ull || UINT64{count}*sizeof(Token)>UINTPTR_MAX-handle) return false;
     bool matched=false;
-    for (const auto& view : views) {
+    for (size_t viewIndex=0;viewIndex<views.size();++viewIndex) {
+        const auto& view=views[viewIndex];
         if (view.table!=slot) continue;
         matched=true;
         const UINT i=view.ordinal;
@@ -354,6 +355,13 @@ static bool MatchesNativeViews(
                    view.kind == Kind::Volume || view.kind == Kind::BufferUav || view.kind == Kind::UintUav) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
             UINT stride=0;
+            // Selection belongs to this dispatch, including when the table
+            // lease is reused. Never modify the shared descriptor or plan.
+            const auto selectAlternate=[&]() {
+                if (!view.alternateUav || viewIndex/32>=viewMask.size()) return false;
+                viewMask[viewIndex/32]|=1u<<(viewIndex%32);
+                return true;
+            };
             const auto mismatch=[&](const char* reason) {
                 // Capture the leased description at the point of failure.
                 // A later mirror lookup may already refer to a new view.
@@ -364,6 +372,7 @@ static bool MatchesNativeViews(
                     desc.ViewDimension==D3D12_UAV_DIMENSION_BUFFER ? desc.Buffer.NumElements : 0u);
                 return false;
             };
+            ID3D12Resource* bound=nullptr;
             if (lease) {
                 if (!lease->HasPublishedUavBindings()) return mismatch("unpublished");
                 const auto bindings=lease->PublishedUavBindings();
@@ -372,9 +381,26 @@ static bool MatchesNativeViews(
                 if (match==bindings.end() || !match->resource || match->counter) return mismatch("binding");
                 desc=match->desc;
                 stride=match->encodedStride;
-            } else if (bridge.InspectStagedGpuUav(address,visible,desc,resource,&stride) !=
-                       ScarlettDescriptorBridge::UavMirrorInspection::Resource) return mismatch("staging");
+                bound=match->resource;
+            } else {
+                if (bridge.InspectStagedGpuUav(address,visible,desc,resource,&stride) !=
+                    ScarlettDescriptorBridge::UavMirrorInspection::Resource || !resource) return mismatch("staging");
+                bound=resource.Get();
+            }
             if (view.kind==Kind::UintUav) {
+                if (desc.ViewDimension==D3D12_UAV_DIMENSION_BUFFER && desc.Format==DXGI_FORMAT_R32_TYPELESS) {
+                    // A fixed one-DWORD store can use the RAW view's byte
+                    // zero. Indexed operations require the original stride.
+                    const auto backing=bound->GetDesc();
+                    if (view.variableAddress || view.stride!=4 || view.bytes!=4 || stride!=1 ||
+                        desc.Buffer.StructureByteStride || desc.Buffer.CounterOffsetInBytes ||
+                        desc.Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_RAW || !desc.Buffer.NumElements ||
+                        backing.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER ||
+                        desc.Buffer.FirstElement>backing.Width/4 ||
+                        desc.Buffer.NumElements>backing.Width/4-desc.Buffer.FirstElement ||
+                        !selectAlternate()) return mismatch("uint-raw-store");
+                    continue;
+                }
                 if (desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER || desc.Format!=DXGI_FORMAT_R32_UINT ||
                     desc.Buffer.StructureByteStride || desc.Buffer.CounterOffsetInBytes ||
                     desc.Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_NONE || !desc.Buffer.NumElements ||
@@ -397,6 +423,11 @@ static bool MatchesNativeViews(
             const auto dim = view.kind == Kind::Line ? D3D12_UAV_DIMENSION_TEXTURE1D :
                              view.kind == Kind::Surface ? D3D12_UAV_DIMENSION_TEXTURE2D :
                                                          D3D12_UAV_DIMENSION_TEXTURE3D;
+            if (view.kind==Kind::Surface && !view.uint4 && desc.ViewDimension==dim &&
+                desc.Format==DXGI_FORMAT_R32_UINT) {
+                if (!selectAlternate()) return mismatch("image-uint-store");
+                continue;
+            }
             if (desc.ViewDimension != dim || (view.uint4 ?
                 (desc.Format != DXGI_FORMAT_R32G32B32A32_UINT && desc.Format != DXGI_FORMAT_R32G32_UINT) :
                 srv_backing::IsIntegerUmaSrvFormat(desc.Format))) return mismatch("image");
@@ -624,6 +655,14 @@ bool TryRecordTranslatedComputeOptimized(
     UdFailSubcase udFailSubcase = UdFailSubcase::None;
     std::array<uint32_t, pc_compat::translated_shader_cache::kMaxUserDataDwords> udDwords{};
     uint32_t udCount = 0u;
+    // Both binding paths clear this root range before resolving tables.
+    // Native user data is dense and the selector words follow all guest inputs.
+    std::span<uint32_t> viewMask;
+    if (plan.RequiresNativeViews()) {
+        const size_t first=plan.cs.userData.size(), words=plan.cs.userDataDwords;
+        if (words<first || words>udDwords.size()) return rejectDispatch("translated-invalid-native-view-mask");
+        viewMask=std::span<uint32_t>(udDwords).subspan(first,words-first);
+    }
     uint8_t failedUdSlot = 0u;
     const char* udFailReason = "translated-userdata-failed";
     const char* tableFailure = nullptr;
@@ -1504,7 +1543,7 @@ bool TryRecordTranslatedComputeOptimized(
             }
             if (plan.RequiresNativeViews() &&
                 (isSampler || !MatchesNativeViews(plan.nativeViews,titleSlot,resolvedCount,*descriptors,
-                    reused ? reused->lease : lease.Get(), titleHandle, state.viewHeap))) {
+                    reused ? reused->lease : lease.Get(), titleHandle, state.viewHeap, viewMask))) {
                 udFailSubcase = UdFailSubcase::TableResolve;
                 udTableResolveHr = E_INVALIDARG;
                 tableFailure = "native-table-view";

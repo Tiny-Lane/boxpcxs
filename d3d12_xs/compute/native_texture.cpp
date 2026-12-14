@@ -210,6 +210,7 @@ bool Emitter::Image(UINT op)
             (packed && (separate || mip))) return false;
         if (!srv) {
             if (out.views[index].uint4) return false;
+            out.views[index].alternateUav=false;
             floatAccess.set(index);
         }
         const UINT nsa = separate ? Next() : 0;
@@ -250,11 +251,15 @@ bool Emitter::Image(UINT op)
     if (integer) {
         if (target!=Kind::Surface || floatAccess[index]) return false;
         out.views[index].uint4=true;
+        out.views[index].alternateUav=false;
     } else {
         if (out.views[index].uint4) return false;
         floatAccess.set(index);
     }
-    body += "r"+to_string(index)+"["+coords+"]="+(integer ? "uint4(" : "asfloat(uint4(");
+    // Keep all four source words intact until the instruction sees the
+    // selected handle. An R32_UINT view consumes X without a float cast.
+    if (!integer && target==Kind::Surface) body+="writeView"+to_string(index)+"("+coords+",uint4(";
+    else body += "r"+to_string(index)+"["+coords+"]="+(integer ? "uint4(" : "asfloat(uint4(");
     for (UINT i=0; i<4; ++i) body += (i ? "," : "")+Read(256+data+i,0);
     body += integer ? ");\n" : "));\n";
     hasStore = true;
