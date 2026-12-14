@@ -207,6 +207,9 @@ bool Emitter::ScalarBinary(UINT op)
         }
     }
     if (kind==14 && state.Constant(a,literal,control)) neededB=control;
+    // SCC reduction closes and reopens the jump guard. Complete it
+    // before NumericWord declares wave32 ballots local to that guard.
+    if ((kind==4 || kind==5 || kind==10) && !UniformScc()) return false;
     const auto left=NumericWord(*this,a,literal,neededA);
     const auto right=NumericWord(*this,b,literal,neededB);
     if (kind>=6 && kind<=9) {
@@ -233,7 +236,7 @@ bool Emitter::ScalarBinary(UINT op)
         // S_ADD_U32/S_ADDC_U32: the carry-in forms consume SCC before
         // publishing the outgoing carry or borrow.
         const bool subtract=kind==1 || kind==5;
-        if (dst>=106 || ((kind==4 || kind==5) && !UniformScc())) return false;
+        if (dst>=106) return false;
         const auto tag=kind<=1 ? CodeLow : CodeHigh;
         const bool fromLeft=a<106 && state.s[a]==tag;
         const bool address=subtract ? fromLeft :
@@ -302,7 +305,7 @@ bool Emitter::ScalarBinary(UINT op)
         return valid;
     }
     if (kind==10) {
-        if (dst>=106 || !UniformScc()) return false;
+        if (dst>=106) return false;
         body+=S(dst)+"=scc?"+left+":"+right+";\n";
         state.s[dst]=Data;
         return valid;

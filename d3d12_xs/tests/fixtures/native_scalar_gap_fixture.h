@@ -70,6 +70,21 @@ bool CheckNativeScalarGap(const Reject& reject, const CheckPair& checkPair, UINT
         !checkPair(numericMask(10),canary,118) ||
         !reject(numericMask(136,31))) return false;
 
+    // Only lanes 3 and 7 pass EXEC & VCC. Both carry instructions
+    // need the wave-wide nonzero SCC and all 32 VCC bits inside a
+    // scalar branch. Lane 0 alone writes the two observed results.
+    const auto guardedCarry=[](bool bypass) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xb06a0088,
+            0xbe950393,0xbe960395,bypass ? 0xbf069406u : 0xbf068106u,0xbf850004,
+            0x87086a7e,0x82156a14, // s21 = canary + VCC + carry
+            0x87086a7e,0x8296066a, // s22 = VCC - 20 - borrow
+            0x7da40080,0x7e000215,0x7e020216,0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,true);
+    };
+    if (!checkPair(guardedCarry(false),canary+137u,115u) ||
+        !checkPair(guardedCarry(true),19u,21u)) return false;
+
     // Wave64 starts with VCC={~0,3}. FF1(20) writes 2 to the low
     // word, then two in-place shifts produce {4,1}. Either word can
     // select an SMEM byte address. An absent peer must not be invented.

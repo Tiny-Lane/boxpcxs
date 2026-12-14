@@ -86,10 +86,14 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
             // and count all 62 other active lanes across both halves.
             // Replacing EXEC by -1 includes a bit from outside the arm.
             program.insert(program.end()-2,{
-                0x7e2002bf,0xbe98047e,0x7da21880,0xbf880006,
+                0x7e2002bf,0xbe98047e,0x7da21880,0xbf88000b,
                 0x7e28050c,0x7d841814,
                 mode==MeshCase::MaskOutsideExec ? 0x89966ac1u : 0x89966a7eu,
-                0xbe961016,0x81141416,0x7e200214,0xbefe0418});
+                0xbe961016,0x81141416,
+                // BCNT(0) contributes zero and BCNT(-1) contributes
+                // all 64 bits even with lane 0 disabled. 127 - 64 = 63.
+                0xbe951080,0x81141415,0xbe9510c1,0x81141415,0x8194c014,
+                0x7e200214,0xbefe0418});
         }
         // Mask the copied group index before the two READFIRSTLANEs.
         // Both variants request vertex 64. Keeping bit 6 causes the

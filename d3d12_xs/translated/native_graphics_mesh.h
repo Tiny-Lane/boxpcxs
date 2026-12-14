@@ -567,6 +567,10 @@ struct MeshExports {
             // Count every set bit in a proven EXEC subset, including
             // those belonging to the other half of a logical Wave64.
             const UINT src=op&255, dst=(op>>16)&127;
+            // Immediate operands describe the entire pair even under
+            // partial EXEC. Reuse SALU sign extension, popcount and SCC
+            // without allocating LDS or synchronizing inactive waves.
+            if ((src>=128 && src<=208) || src==255) return e.Instruction(op);
             if (!countable || dst>=106 || e.state.pendingScalar[dst] ||
                 !CanExchange(e,flow) || (src!=126 && !e.IsPredicate(src))) return false;
             const auto test=e.PredicateSource(src);
