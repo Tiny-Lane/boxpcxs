@@ -348,7 +348,10 @@ updated value even if an earlier read cached a snapshot of the VGPR.
 Mask pairs saved this way are reconstructed from the two membership
 words before a join with a path that retained the predicate. CNDMASK
 can also select a bit directly from restored numeric words. Wave64
-requires an aligned pair with both halves ready. Scalar
+requires an aligned pair with both halves ready. Masked compute register
+updates use HLSL select to retain inactive lane values without adding
+a branch for each ALU operation. LDS reads, atomics and stores keep
+their access predicates. Scalar
 bit-field extraction accepts a register holding both offset and width.
 V_FLOOR_F32 applies source modifiers before rounding and output scaling afterwards.
 For renamed root constants, require matching slot, space and word count,
@@ -479,7 +482,11 @@ targets, nontermination and incompatible views are negative cases.
 
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and
-resource tables for compute, vertex, pixel and mesh shaders. The signed DXIL
+resource tables for compute, vertex, pixel and mesh shaders. Both frontends
+and DXC share a 2 MiB generated source limit including declarations.
+Compute reports `source-size` separately from instruction failures.
+The compiler checks the independent 1 MiB DXIL limit and validates the
+complete signed container before publication. The signed DXIL
 [compile cache](../d3d12_xs/translated/native_compile_cache.h) keys up to
 128 entries by full source, stage and heap indexing mode. Callers for the
 same key wait on that generation's completion flag. Up to eight request

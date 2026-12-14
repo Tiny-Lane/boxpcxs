@@ -81,6 +81,17 @@ bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT
     };
     if (!checkPair(dynamic(true),canary,37) || !checkPair(dynamic(false),canary,67)) return false;
 
+    // Exercise the generated source limit with a real data dependency.
+    // Lane 0 increments its word while lane 1 retains the original SRV
+    // value. READLANE must still see that value after all masked writes.
+    const auto longUpdates=[](UINT count) {
+        std::vector<UINT> words{0xf4200506,0xfa000000,0xbf8cc07f,0x7e040214,0x7da40080};
+        words.insert(words.end(),count,0x4a040481); // v_add_nc_u32 v2, 1, v2
+        words.insert(words.end(),{0xd7600019,0x00010302,0x7e000302,0x7e020219,0xe0740000,0x80040000});
+        return TwoTableProgram(words,9,32,0,0,0,1,6,true);
+    };
+    if (!checkPair(longUpdates(16384),canary+16384,canary) || !reject(longUpdates(65536))) return false;
+
     // A saved mask reloaded with READLANE is ordinary SGPR data. The
     // single wave32 word may be odd. The two wave64 words deliberately
     // disagree at bits 0 and 31, so repeating the low half cannot pass.

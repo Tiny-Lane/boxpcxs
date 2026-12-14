@@ -145,7 +145,7 @@ bool Emitter::LocalMemory(UINT op)
             body+="}\n";
         } else if (load) {
             // Capture the complete address before a destination clobbers it.
-            Put(dst+i,"("+ok+")?"+at+":0u");
+            Put(dst+i,"("+ok+")?"+at+":0u",false,true);
         } else {
             body+="if("+std::string(masked ? "active&&" : "")+ok+") "+at+"="+
                   Read(256+(i ? second : first),0)+";\n";

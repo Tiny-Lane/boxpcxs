@@ -16,6 +16,10 @@
 
 namespace pc_compat::translated_shader_cache::owned_cpp_compute {
 
+// Include helper declarations and the entry point in the same source
+// budget as the lowered instructions. The signed DXIL has a separate cap.
+inline constexpr std::size_t kMaxNativeSourceBytes = 2u * 1024u * 1024u;
+
 // A device holds an idle lease across batches. DLLs load lazily on first
 // compilation. Each job holds a lease until it releases all DXC interfaces.
 struct NativeCompilerModules;

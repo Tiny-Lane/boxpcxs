@@ -2,6 +2,7 @@
 
 #include "native_image.h"
 #include "native_schedule.h"
+#include "../translated/compute_shader_compiler.h"
 #include "../descriptors/stride_layout.h"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 namespace pc_compat::compute_detail::rdna {
 
 using native_shader::Bytes;
+using translated_shader_cache::owned_cpp_compute::kMaxNativeSourceBytes;
 using std::to_string;
 using View = translated_shader_cache::NativeView;
 using Kind = View::Kind;
@@ -218,6 +220,7 @@ struct Emitter {
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;
     bool masked = false;
     bool pixelShader = false;
+    bool selectWrites = false;
     UINT temp = 0;
     UINT waveSize = 0, threads = 0, snapshots = 0;
     UINT localWords = 0;
@@ -309,11 +312,20 @@ struct Emitter {
         snapshot[dst]=0;
         state.uniform.reset(dst);
     }
-    void Put(UINT dst, std::string rhs, bool packed=false)
+    void Put(UINT dst, std::string rhs, bool packed=false, bool readsLds=false)
     {
         DefineVector(dst,packed);
-        if (masked) body += "if(active) ";
-        body += V(dst)+"="+rhs+";\n";
+        const auto word=V(dst);
+        // Pure register updates preserve the old bits on inactive lanes.
+        // One conditional block per ALU operation makes the DXC CFG grow
+        // with every assignment. Keep reads of shared memory predicated
+        // at the access, since select evaluates both of its operands.
+        if (masked && selectWrites && !readsLds)
+            body+=word+"=select(active,uint("+rhs+"),"+word+");\n";
+        else {
+            if (masked) body += "if(active) ";
+            body+=word+"="+rhs+";\n";
+        }
     }
 
     bool Descriptor(UINT first, UINT count, Kind expected, UINT& index);

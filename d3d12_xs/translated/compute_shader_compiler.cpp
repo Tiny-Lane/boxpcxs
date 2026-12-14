@@ -361,7 +361,7 @@ try {
     [[maybe_unused]] const auto previous = std::move(out);
     out.clear();
     // Register programs expand into multiple statements per instruction.
-    if (hlsl.empty() || hlsl.size() > 512u * 1024u) return E_INVALIDARG;
+    if (hlsl.empty() || hlsl.size() > kMaxNativeSourceBytes) return E_INVALIDARG;
 
     ShaderValidationSdk sdk;
     HRESULT hr = sdk.Open();

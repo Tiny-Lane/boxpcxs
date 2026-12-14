@@ -19,6 +19,7 @@ bool Emitter::Run(UINT config, UINT wave)
 {
     const auto [x,y,z]=out.group;
     waveSize=wave;
+    selectWrites=true;
     threads=x*y*z;
     UINT sys = (config>>1)&31;
     localWords=((config>>15)&511)*128;
@@ -121,8 +122,13 @@ bool Emitter::Run(UINT config, UINT wave)
         // Forward jumps skip complete basic blocks. The branch condition
         // is uniform across a wave, including VCCZ and VCCNZ.
         BeginBlock(start);
-        if (!Instruction(op) || !valid || !schedule.Consumed(start,pc) || body.size()>440000) {
+        if (!Instruction(op) || !valid || !schedule.Consumed(start,pc)) {
             out.rejection={schedule.Active() ? "scheduled-instruction" : "instruction",start,op};
+            return false;
+        }
+        // Report source expansion independently of the last valid opcode.
+        if (body.size()>kMaxNativeSourceBytes) {
+            out.rejection={"source-size",start,op};
             return false;
         }
     }
@@ -309,8 +315,15 @@ bool Emitter::Run(UINT config, UINT wave)
         out.source+="lane=(WaveReadLaneFirst(lane)&~31u)+WaveGetLaneIndex();"
             "local=uint3(lane%"+Bits(x)+",(lane/"+Bits(x)+")%"+Bits(y)+",lane/"+Bits(x*y)+");\n";
     }
+    const auto bytes=out.source.size()+declarations.size()+body.size()+1;
+    if (bytes>kMaxNativeSourceBytes) {
+        out.rejection={"source-size"};
+        return false;
+    }
+    out.source.reserve(bytes);
     out.source += declarations;
-    out.source += body+"}";
+    out.source += body;
+    out.source += '}';
     out.rejection={};
     return true;
 }

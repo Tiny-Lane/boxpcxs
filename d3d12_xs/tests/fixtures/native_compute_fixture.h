@@ -300,7 +300,7 @@ inline std::vector<uint8_t> GatherShader(uint32_t step=193, uint32_t back=7,
 
 // Each table uses its own physical ordinal zero. The third root argument
 // is reflected as a CBV. Its length comes from the root layout, not PSV0.
-inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> instructions,
+inline std::vector<uint8_t> TwoTableProgram(const std::vector<uint32_t>& instructions,
                                             uint32_t reg=9, uint32_t threads=1,
                                             uint32_t localBytes=0, uint32_t granules=0,
                                             uint32_t heapKind=0, uint32_t rootWords=1,
@@ -311,7 +311,7 @@ inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> inst
         0xbe880305,0xbe890380,0xbe850380,
         0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f
     };
-    words.insert(words.end(),instructions);
+    words.insert(words.end(),instructions.begin(),instructions.end());
     words.push_back(0xbf810000);
     const auto length=static_cast<UINT>(words.size()*4);
     constexpr UINT code=400;

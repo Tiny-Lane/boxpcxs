@@ -104,7 +104,10 @@ bool Emitter::FoldScalarLoop(size_t edge)
                 trial.masked || trial.ballots || trial.reduces || !trial.state.uniformScc) return true;
         }
         if (trial.pc!=edge || !trial.state.scc || trial.state.knownScc<0) return true;
-        if (body.size()+trial.body.size()>440000) return false;
+        if (body.size()+trial.body.size()>kMaxNativeSourceBytes) {
+            out.rejection={"source-size",pc,op};
+            return false;
+        }
         if (trial.state.knownScc==int((op>>16)&1)) continue;
         body+=trial.body;
         state=std::move(trial.state);

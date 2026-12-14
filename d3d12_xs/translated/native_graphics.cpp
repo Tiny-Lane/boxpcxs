@@ -220,7 +220,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     while (e.pc<program.code.size()/4) {
         if (pixel && !execution.Begin(e)) return false;
         const UINT op=e.Next();
-        if (!e.valid || e.body.size()>512*1024) return false;
+        if (!e.valid || e.body.size()>compute_detail::rdna::kMaxNativeSourceBytes) return false;
         if (ended) {
             if (op!=0xbf9f0000) return false;
             continue;
@@ -308,7 +308,13 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     } else if (!outputs.Finish(args,e.body,signature)) return false;
     varyingRows=link.Key();
     source+=mesh ? geometry.Entry(link) : "void main("+args+")";
-    source+="{uint s[106],v[256],m0;bool mask[108],active=true,scc;\n"+e.body+"}";
+    constexpr std::string_view opening="{uint s[106],v[256],m0;bool mask[108],active=true,scc;\n";
+    const auto bytes=source.size()+opening.size()+e.body.size()+1;
+    if (bytes>compute_detail::rdna::kMaxNativeSourceBytes) return false;
+    source.reserve(bytes);
+    source+=opening;
+    source+=e.body;
+    source+='}';
     return true;
 }
 
