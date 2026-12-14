@@ -27,7 +27,6 @@ struct PipelineNameHash {
 enum class PsoBudgetBucket : uint8_t {
     NormalGraphics = 0u,
     ScreenPassGraphics = 1u,
-    ComputeCompile = 2u,
 };
 
 // Thread-local channel allowing Phase 3 compile callbacks (and legacy callers)
@@ -42,7 +41,6 @@ extern thread_local ActiveCompileOutcome* g_activeCompileOutcome;
 
 [[nodiscard]] uint64_t ElapsedUs(Clock::time_point start) noexcept;
 [[nodiscard]] bool IsHostRamLimited() noexcept;
-[[nodiscard]] uint32_t ConfiguredHeldFrameLimitMs() noexcept;
 [[nodiscard]] uint64_t RemainingHeldFrameRoomUs() noexcept;
 [[nodiscard]] uint64_t RemainingBucketBudgetUs(PsoBudgetBucket bucket) noexcept;
 [[nodiscard]] uint64_t BeginBucketWaitSlice(PsoBudgetBucket bucket, uint64_t maxWantUs) noexcept;

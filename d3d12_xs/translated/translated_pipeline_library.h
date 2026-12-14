@@ -366,16 +366,12 @@ private:
 };
 
 // Per-frame bounded wait budget for cold-miss lazy PSO compilation on first bind.
-// Configured via PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS (default 500 ms; 0 disables budgeted waiting).
+// PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS defaults to 2000 ms. Zero disables the shared cap.
 // Screen passes receive max(configured, 2500 ms) unless waiting is disabled with 0.
-// Compute demand uses PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS (default 3000 ms).
 // Concurrent recording threads waiting in parallel share wall-clock budget accounting.
 // Budgets reset on NotifyPresentFrameEnd(); fallback without PresentX is strictly bounded.
-[[nodiscard]] uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept;
-[[nodiscard]] uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept;
 void NotifyPresentFrameEnd() noexcept;
 [[nodiscard]] uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority = false) noexcept;
-void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority = false) noexcept;
 // Three-tier scheduling priority for AsyncPsoCompiler workers:
 // High (screen passes & urgent sync waits) > Normal (on-demand draws/dispatches)
 // > BackgroundPrewarm (boot/UI background pre-warming).

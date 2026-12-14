@@ -58,7 +58,6 @@ struct ScopedActiveColdPsoCompile final {
 
 constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 2000u;
 constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
-constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 3000u;
 constexpr uint32_t kMaxFramePsoWaitBudgetMs = 30000u;
 constexpr uint32_t kDefaultHeldFrameLimitMs = 20000u;
 constexpr ULONGLONG kFallbackBudgetWindowMs = 8000ull;
@@ -74,7 +73,6 @@ struct BucketWallState {
 std::mutex g_budgetWindowMutex;
 BucketWallState g_normalGraphicsBudget{};
 BucketWallState g_screenPassBudget{};
-BucketWallState g_computeCompileBudget{};
 uint64_t g_fallbackWindowSpentUs = 0ull;
 uint32_t g_fallbackActiveWaiters = 0u;
 Clock::time_point g_fallbackLastMark{};
@@ -101,64 +99,26 @@ uint32_t ReadClampedEnvMs(const wchar_t* name, uint32_t defaultMs) noexcept
         parsed, static_cast<unsigned long>(kMaxFramePsoWaitBudgetMs)));
 }
 
-uint32_t ReadFramePsoWaitBudgetEnvMs() noexcept
+uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept
 {
-    return ReadClampedEnvMs(L"PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS", kDefaultFramePsoWaitBudgetMs);
-}
-
-uint32_t ReadScreenPassPsoWaitBudgetEnvMs() noexcept
-{
-    return ReadClampedEnvMs(L"PC_COMPAT_D3D12_SCREEN_PSO_WAIT_BUDGET_MS", kScreenPassPsoWaitBudgetMs);
-}
-
-uint32_t ConfiguredScreenPassPsoWaitBudgetMs() noexcept
-{
-    static const uint32_t cached = ReadScreenPassPsoWaitBudgetEnvMs();
-    return cached;
-}
-
-uint64_t EffectiveFramePsoWaitCapUs(bool screenPassPriority) noexcept
-{
-    const uint32_t baseMs = ConfiguredFramePsoWaitBudgetMs();
-    if (baseMs == 0u) {
-        return 0ull;
-    }
-    const uint32_t capMs = screenPassPriority
-        ? (std::max)(baseMs, ConfiguredScreenPassPsoWaitBudgetMs())
-        : baseMs;
-    return static_cast<uint64_t>(capMs) * 1000ull;
-}
-
-uint64_t EffectiveFrameComputeCompileCapUs() noexcept
-{
-    const uint32_t capMs = ConfiguredFrameComputePsoBudgetMs();
-    return static_cast<uint64_t>(capMs) * 1000ull;
-}
-
-BucketWallState& BucketStateLocked(PsoBudgetBucket bucket) noexcept
-{
-    switch (bucket) {
-    case PsoBudgetBucket::ScreenPassGraphics:
-        return g_screenPassBudget;
-    case PsoBudgetBucket::ComputeCompile:
-        return g_computeCompileBudget;
-    case PsoBudgetBucket::NormalGraphics:
-    default:
-        return g_normalGraphicsBudget;
-    }
+    static const auto budget = ReadClampedEnvMs(
+        L"PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS", kDefaultFramePsoWaitBudgetMs);
+    return budget;
 }
 
 uint64_t EffectiveBucketCapUs(PsoBudgetBucket bucket) noexcept
 {
-    switch (bucket) {
-    case PsoBudgetBucket::ScreenPassGraphics:
-        return EffectiveFramePsoWaitCapUs(true);
-    case PsoBudgetBucket::ComputeCompile:
-        return EffectiveFrameComputeCompileCapUs();
-    case PsoBudgetBucket::NormalGraphics:
-    default:
-        return EffectiveFramePsoWaitCapUs(false);
-    }
+    const auto baseMs = ConfiguredFramePsoWaitBudgetMs();
+    if (!baseMs) return 0ull;
+    static const auto screenMs = ReadClampedEnvMs(
+        L"PC_COMPAT_D3D12_SCREEN_PSO_WAIT_BUDGET_MS", kScreenPassPsoWaitBudgetMs);
+    return 1000ull * (bucket == PsoBudgetBucket::ScreenPassGraphics
+        ? (std::max)(baseMs, screenMs) : baseMs);
+}
+
+BucketWallState& BucketStateLocked(PsoBudgetBucket bucket) noexcept
+{
+    return bucket == PsoBudgetBucket::ScreenPassGraphics ? g_screenPassBudget : g_normalGraphicsBudget;
 }
 
 void AdvanceBucketLocked(BucketWallState& state, Clock::time_point now) noexcept
@@ -200,8 +160,6 @@ void RefreshFallbackPsoWaitBudgetWindowLocked(ULONGLONG nowMs, Clock::time_point
         g_normalGraphicsBudget.lastMark = now;
         g_screenPassBudget.spentUs = 0ull;
         g_screenPassBudget.lastMark = now;
-        g_computeCompileBudget.spentUs = 0ull;
-        g_computeCompileBudget.lastMark = now;
         g_fallbackWindowSpentUs = 0ull;
         g_fallbackLastMark = now;
         g_framePsoWaitLastResetMs = nowMs;
@@ -210,7 +168,8 @@ void RefreshFallbackPsoWaitBudgetWindowLocked(ULONGLONG nowMs, Clock::time_point
 
 uint64_t RemainingHeldFrameRoomUsLocked(Clock::time_point now) noexcept
 {
-    const uint32_t limitMs = ConfiguredHeldFrameLimitMs();
+    static const auto limitMs = ReadClampedEnvMs(
+        L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
     if (limitMs == 0u || !g_hasPresentMark) {
         return UINT64_MAX;
     }
@@ -246,36 +205,7 @@ uint64_t ComputeRemainingBucketUsLocked(PsoBudgetBucket bucket, Clock::time_poin
     return remUs;
 }
 
-void ConsumeBucketBudgetDirectUs(PsoBudgetBucket bucket, uint64_t elapsedUs) noexcept
-{
-    if (elapsedUs == 0ull) {
-        return;
-    }
-    const std::lock_guard lock(g_budgetWindowMutex);
-    const auto now = Clock::now();
-    auto& state = BucketStateLocked(bucket);
-    if (state.activeWaiters > 0u) {
-        AdvanceBucketLocked(state, now);
-    } else {
-        state.spentUs += elapsedUs;
-    }
-    if (g_fallbackWindowActive) {
-        if (g_fallbackActiveWaiters > 0u) {
-            AdvanceFallbackLocked(now);
-        } else {
-            g_fallbackWindowSpentUs += elapsedUs;
-        }
-    }
-}
-
 } // namespace
-
-uint32_t ConfiguredHeldFrameLimitMs() noexcept
-{
-    static const uint32_t cached =
-        ReadClampedEnvMs(L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
-    return cached;
-}
 
 uint64_t RemainingHeldFrameRoomUs() noexcept
 {
@@ -513,19 +443,6 @@ bool SnapshotPrimaryPsoTelemetry(
     return true;
 }
 
-uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept
-{
-    static const uint32_t cached = pso_internal::ReadFramePsoWaitBudgetEnvMs();
-    return cached;
-}
-
-uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept
-{
-    static const uint32_t cached = pso_internal::ReadClampedEnvMs(
-        L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", pso_internal::kDefaultFrameComputePsoBudgetMs);
-    return cached;
-}
-
 void NotifyPresentFrameEnd() noexcept
 {
     const ULONGLONG nowMs = GetTickCount64();
@@ -536,8 +453,6 @@ void NotifyPresentFrameEnd() noexcept
         pso_internal::g_normalGraphicsBudget.lastMark = now;
         pso_internal::g_screenPassBudget.spentUs = 0ull;
         pso_internal::g_screenPassBudget.lastMark = now;
-        pso_internal::g_computeCompileBudget.spentUs = 0ull;
-        pso_internal::g_computeCompileBudget.lastMark = now;
         pso_internal::g_fallbackWindowSpentUs = 0ull;
         pso_internal::g_fallbackLastMark = now;
         pso_internal::g_fallbackWindowActive = false;
@@ -572,13 +487,6 @@ uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority) noexcept
                            : pso_internal::PsoBudgetBucket::NormalGraphics);
 }
 
-void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority) noexcept
-{
-    pso_internal::ConsumeBucketBudgetDirectUs(
-        screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
-                           : pso_internal::PsoBudgetBucket::NormalGraphics,
-        elapsedUs);
-}
 
 namespace {
 
@@ -1884,12 +1792,18 @@ struct AsyncPsoCompiler::Impl {
             }
         } cleanup{*this, waitJob, false};
 
-        const bool useSharedBudget = (ConfiguredFramePsoWaitBudgetMs() > 0u);
+        const bool useSharedBudget = pso_internal::ConfiguredFramePsoWaitBudgetMs() > 0u;
         const auto bucket = isHighPriority
             ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
             : pso_internal::PsoBudgetBucket::NormalGraphics;
         const uint64_t totalRequestedUs = static_cast<uint64_t>(waitTimeoutMs) * 1000ull;
         const uint64_t kWaitSliceUs = isHighPriority ? 50000ull : 25000ull;
+        const auto publishLocked = [&] {
+            outHr = waitJob->resultHr;
+            outPso = waitJob->resultPso;
+            outFromCache = waitJob->resultFromCache;
+            outFromDedup = waitJob->resultFromDedup;
+        };
         const auto waitBegin = Clock::now();
         bool finished = false;
         while (!finished) {
@@ -1898,48 +1812,23 @@ struct AsyncPsoCompiler::Impl {
                 break;
             }
             const uint64_t wantUs = (std::min)(kWaitSliceUs, totalRequestedUs - totalWaitedUs);
-            if (useSharedBudget) {
-                pso_internal::ScopedBucketWaitSlice slice(bucket, wantUs);
-                if (slice.grantedUs == 0ull) {
-                    break;
-                }
-                std::unique_lock doneLock(waitJob->doneMutex);
-                finished = waitJob->doneCv.wait_for(
-                    doneLock, std::chrono::microseconds(slice.grantedUs),
-                    [&] { return waitJob->finished; });
-                if (finished) {
-                    outHr = waitJob->resultHr;
-                    outPso = waitJob->resultPso;
-                    outFromCache = waitJob->resultFromCache;
-                    outFromDedup = waitJob->resultFromDedup;
-                }
-            } else {
-                const uint64_t heldRoom = pso_internal::RemainingHeldFrameRoomUs();
-                if (heldRoom == 0ull) {
-                    break;
-                }
-                const uint64_t sliceUs = (std::min)(wantUs, heldRoom);
-                std::unique_lock doneLock(waitJob->doneMutex);
-                finished = waitJob->doneCv.wait_for(
-                    doneLock, std::chrono::microseconds(sliceUs),
-                    [&] { return waitJob->finished; });
-                if (finished) {
-                    outHr = waitJob->resultHr;
-                    outPso = waitJob->resultPso;
-                    outFromCache = waitJob->resultFromCache;
-                    outFromDedup = waitJob->resultFromDedup;
-                }
-            }
+            // A zero request does not enter the shared budget. Both
+            // paths still observe the held-frame limit and the same
+            // publication lock, including a completion at the deadline.
+            pso_internal::ScopedBucketWaitSlice slice(bucket, useSharedBudget ? wantUs : 0ull);
+            const auto grantedUs = useSharedBudget ? slice.grantedUs
+                : (std::min)(wantUs, pso_internal::RemainingHeldFrameRoomUs());
+            if (!grantedUs) break;
+            std::unique_lock doneLock(waitJob->doneMutex);
+            finished = waitJob->doneCv.wait_for(
+                doneLock, std::chrono::microseconds(grantedUs),
+                [&] { return waitJob->finished; });
+            if (finished) publishLocked();
         }
         if (!finished) {
             const std::lock_guard doneLock(waitJob->doneMutex);
             finished = waitJob->finished;
-            if (finished) {
-                outHr = waitJob->resultHr;
-                outPso = waitJob->resultPso;
-                outFromCache = waitJob->resultFromCache;
-                outFromDedup = waitJob->resultFromDedup;
-            }
+            if (finished) publishLocked();
         }
         cleanup.finished = finished;
         return finished ? S_OK : S_FALSE;

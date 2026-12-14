@@ -1697,6 +1697,11 @@ subsets of submission preparation time.
   a store attempt suppresses a second store under the transient submission
   key. Non-default flags or node masks go directly to the driver. The
   scheduler lifts background throttling when the library serves warm hits.
+  Bounded waits share wall time by submission priority. The default normal
+  cap is 2000 ms. Screen passes and urgent demand use the larger of the
+  normal and screen caps (2500 ms by default). Disabling shared accounting
+  retains the individual timeout and held-frame limit. Each active wait
+  slice accounts for its elapsed time once, including concurrent waiters.
 - **Unified resource pools & lifetime**: `memory/scarlett_resource_pool_core.h`
   provides shared process-shutdown guards, COM sole-ownership checks,
   fence-and-keepAlive `ResourcePoolLeaseToken`, `PooledBufferRecycler`, and
