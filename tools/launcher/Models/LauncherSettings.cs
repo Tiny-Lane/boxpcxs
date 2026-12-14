@@ -16,12 +16,12 @@ public sealed class LauncherSettings
     public bool GpuUploadHeap { get; set; } = true;
     public string InPlaceHeap { get; set; } = "auto";
 
-    // Runner diagnostics, timeout (capped at 600s by boxpcxs-runner/mapped/launch_mapped.ps1), and scripted input.
+    // "default" defers to the selected manifest, while "0s" disables the timeout.
     public bool NoDebugger { get; set; } = true;
     public bool DebugLayer { get; set; } = false;
     public bool TraceLog { get; set; } = false;
     public bool NativeHost { get; set; }
     public bool EnableMouseLook { get; set; }
-    public string RunTimeout { get; set; } = "600s";
+    public string RunTimeout { get; set; } = "default";
     public string GameInputScript { get; set; } = string.Empty;
 }

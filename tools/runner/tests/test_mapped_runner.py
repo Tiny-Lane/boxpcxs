@@ -153,6 +153,32 @@ class MappedRunnerTests(unittest.TestCase):
             self.assertEqual([f.relative_to(tmp) for f, data in expected.items()
                               if not f.is_file() or f.read_bytes() != data], [])
 
+    @unittest.skipUnless(os.name == "nt", "Windows subst format")
+    def test_automatic_drive_reuses_only_the_matching_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = self._create_sample_mapped_workspace(Path(td))
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            del cfg["mapped"]["subst_drive"]
+            cfg["mapped"]["playable_timeout_ms"] = 2147483647
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PC_COMPAT_")}
+            env.update(SAMPLE=str(path), RUN=str(RUNNER_ROOT / "run.ps1"),
+                       STAGE=str(path.parent / "work" / "mapped_root"))
+            # A dry run may query subst but must never modify mappings.
+            proc = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", r"""
+                function subst.exe {
+                    if ($args.Count) { throw 'unexpected subst mutation' }
+                    $global:LASTEXITCODE = 0
+                    "G:\: => $env:STAGE.other"
+                    "Z:\: => $env:STAGE"
+                }
+                & $env:RUN -Manifest $env:SAMPLE -Action play -DryRun
+            """], env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            plan = json.loads(proc.stdout)
+            self.assertEqual(plan["subst_drive"], "Z:")
+            self.assertEqual(plan["timeout_ms"], 2147483647)
+
     def test_launch_mapped_dry_run_and_play_action(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             manifest_path = self._create_sample_mapped_workspace(Path(td))
@@ -224,13 +250,13 @@ class MappedRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             manifest_path = self._create_sample_mapped_workspace(Path(td))
             proc = self._run(
-                manifest_path, "-Action", "test", "-NativeHost", "-DebugLayer", "-Duration", "45", "-DryRun",
+                manifest_path, "-Action", "test", "-NativeHost", "-DebugLayer", "-Duration", "945", "-DryRun",
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
             self.assertIn("launch_mapped.ps1", proc.stdout)
             self.assertIn("-NativeHost", proc.stdout)
             self.assertIn("-EnableD3D12Debug", proc.stdout)
-            self.assertIn("-TimeoutMs 45000", proc.stdout)
+            self.assertIn("-TimeoutMs 945000", proc.stdout)
             self.assertEqual(list((manifest_path.parent / "build").iterdir()), [])
 
     def test_crash_debugger_trace_and_debug_layer_have_independent_switches(self) -> None:

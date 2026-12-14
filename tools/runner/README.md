@@ -22,6 +22,12 @@ Use `run.ps1 -PhaseProfile` or `passive/playtest.py --phase-profile` for a separ
 - **`mapped_title`**: declares `mapped` (`game_root`, `layout_glob`, `target_exe`, `archive_extensions`, `extra_entries`, `subst_drive`, `package_id`, `title_hooks_dll`, `config_ini`, `default_pso_cache_dir`, `default_bcpack_cache_dir`, `presets`) and optional `passive` playtest defaults (`scenario`, `window_title`, `window_class`, `duration_seconds`). Presets can select a native `pso_cache_dir`.
 - **`passive_title`**: declares custom `passive.launch_script` or `passive.launch_command` alongside optional scenario and telemetry metadata.
 
+The desktop launcher accepts `BOXPCXS_TITLE_ROOT` pointing at the directory containing a mapped title manifest. Otherwise it looks for an enclosing adapter or a unique mapped adapter beside the compatibility checkout or under `project/`. When several adapters share a directory, select one explicitly. `BOXPCXS_RUNNER_ROOT` can select a runner containing `mapped/launch_mapped.ps1`.
+
+Omit `mapped.subst_drive` to reuse an existing mapping to this stage or select the first free drive letter from `G:` through `Z:`. The mapped runner checks the target again under the stage lock before removing a stale mapping. An explicit drive letter takes precedence.
+
+`mapped.timeout_ms` and `mapped.playable_timeout_ms` accept 0 through 2,147,483,647 milliseconds. Zero disables the deadline. For play sessions, an explicit `-TimeoutSeconds` overrides the Launcher INI `runTimeout` value. Set `runTimeout=default` to use the selected manifest or the 600-second fallback. A value such as `1800s` also survives a GUI settings save.
+
 Use `mapped.default_bcpack_cache_dir` for a title-owned persistent BCPack
 cache. Relative manifest paths resolve against the manifest directory. An
 explicit absolute `PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR` in the caller's

@@ -7,7 +7,7 @@
 param(
     [Parameter(Mandatory)]
     [string]$Manifest,
-    [ValidateRange(0, 600000)]
+    [ValidateRange(0, 2147483647)]
     [int]$TimeoutMs = 0,
     [switch]$Playable,
     [switch]$EnableMouseLook,
@@ -143,22 +143,22 @@ if (-not $PSBoundParameters.ContainsKey('NoDebugger')) {
 if (-not $PSBoundParameters.ContainsKey('TimeoutMs')) {
     if ($Playable) {
         $TimeoutMs = [int](Get-OptionalProp $mappedCfg 'playable_timeout_ms' 600000)
-        if ((Get-MappedSetting 'Launcher' 'runTimeout') -match '^(120|180|300|600)s$') {
-            $TimeoutMs = [int]$Matches[1] * 1000
+        if ((Get-MappedSetting 'Launcher' 'runTimeout') -match '^([0-9]+)s$') {
+            $TimeoutMs = [long]$Matches[1] * 1000
         }
     } else {
         $manifestTimeoutMs = Get-OptionalProp $mappedCfg 'timeout_ms' $null
         if ($null -ne $manifestTimeoutMs) {
             $TimeoutMs = [int]$manifestTimeoutMs
         } elseif ($null -ne (Get-OptionalProp $defaultsCfg 'timeout_seconds' $null)) {
-            $TimeoutMs = [int]$defaultsCfg.timeout_seconds * 1000
+            $TimeoutMs = [long]$defaultsCfg.timeout_seconds * 1000
         } else {
             $TimeoutMs = 15000
         }
     }
 }
-if ($TimeoutMs -lt 0 -or $TimeoutMs -gt 600000) {
-    throw "Effective TimeoutMs ($TimeoutMs) must be within [0, 600000]."
+if ($TimeoutMs -lt 0 -or $TimeoutMs -gt 2147483647) {
+    throw "Effective TimeoutMs ($TimeoutMs) must be within [0, 2147483647]."
 }
 
 # Resolve optional named presets (e.g., locked console/upscaler settings).
@@ -231,11 +231,6 @@ if ([string]::IsNullOrWhiteSpace($targetName)) {
 $layoutGlob = [string](Get-OptionalProp $mappedCfg 'layout_glob' 'layout_*_xs.xml')
 $extraEntries = @(Get-OptionalProp $mappedCfg 'extra_entries' @())
 $archiveExts = @(Get-OptionalProp $mappedCfg 'archive_extensions' @())
-$substDrive = ([string](Get-OptionalProp $mappedCfg 'subst_drive' 'G:')).TrimEnd('\')
-if ($substDrive -notmatch '^[A-Za-z]:$') {
-    throw "Invalid mapped.subst_drive '$substDrive' (expected drive letter like 'G:')."
-}
-$substRoot = $substDrive + '\'
 $packageId = [string](Get-OptionalProp $mappedCfg 'package_id' '')
 $titleHooksDefault = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'title_hooks_dll') $manifestDir
 $defaultPsoCacheDir = Resolve-ManifestPath (Get-OptionalProp $mappedCfg 'default_pso_cache_dir') $manifestDir
@@ -290,6 +285,63 @@ if ([string]::IsNullOrWhiteSpace($workOverride)) {
     $work = $requestedWork
 }
 $stage = Join-Path $work 'mapped_root'
+
+# Read the native "X:\: => path" format both during discovery and again
+# under the stage mutex. Recheck the target before removing any mapping.
+function Get-SubstMappings {
+    $drives = @{}
+    foreach ($line in @(& subst.exe)) {
+        if ($line -match '^([A-Za-z]:)\\: => (.+)$') {
+            $drives[$Matches[1]] = [IO.Path]::GetFullPath($Matches[2]).TrimEnd('\')
+        }
+    }
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to enumerate subst mappings.' }
+    return $drives
+}
+
+# A declared subst_drive is used as-is (conflicts keep the existing errors).
+# When omitted, select the first free letter from G: upward. Occupied letters
+# are those reported by [Environment]::GetLogicalDrives() (the
+# GetLogicalDriveStringsW set: physical, network and subst letters), listed
+# by subst.exe, or answering Test-Path "<letter>:\". A stale subst mapping
+# already pointing at $stage is reused so the existing stale-removal and
+# -CleanupOnly paths below reclaim it through the same $substDrive variable.
+$declaredSubstDrive = Get-OptionalProp $mappedCfg 'subst_drive' $null
+if (-not [string]::IsNullOrWhiteSpace([string]$declaredSubstDrive)) {
+    $substDrive = ([string]$declaredSubstDrive).TrimEnd('\')
+    if ($substDrive -notmatch '^[A-Za-z]:$') {
+        throw "Invalid mapped.subst_drive '$substDrive' (expected drive letter like 'G:')."
+    }
+} else {
+    $occupiedDrives = @()
+    foreach ($logicalDrive in [Environment]::GetLogicalDrives()) {
+        $occupiedDrives += $logicalDrive.TrimEnd('\')
+    }
+    $substDrive = $null
+    $rootedStageForSubst = [IO.Path]::GetFullPath($stage).TrimEnd('\')
+    $mappings = Get-SubstMappings
+    foreach ($drive in $mappings.Keys) {
+        $occupiedDrives += $drive
+        if ($mappings[$drive] -ieq $rootedStageForSubst) {
+            if ($substDrive) { throw "Multiple subst drives map to $stage. Select one with mapped.subst_drive." }
+            $substDrive = $drive
+        }
+    }
+    if (-not $substDrive) {
+        foreach ($letterCode in ([int][char]'G')..([int][char]'Z')) {
+            $candidateDrive = '{0}:' -f [char]$letterCode
+            if ($candidateDrive -notin $occupiedDrives -and -not (Test-Path -LiteralPath ($candidateDrive + '\'))) {
+                $substDrive = $candidateDrive
+                break
+            }
+        }
+    }
+    if (-not $substDrive) {
+        throw 'No free drive letter from G: to Z: is available for the subst mapping; declare mapped.subst_drive explicitly or free a drive letter.'
+    }
+    $substDrive = $substDrive.ToUpperInvariant()
+}
+$substRoot = $substDrive + '\'
 
 $diag = if ($DiagnosticRunner) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DiagnosticRunner)
@@ -625,10 +677,8 @@ try {
     if ($CleanupOnly -and -not (Test-Path -LiteralPath $stage)) { exit 0 }
     New-PlainDirectory $work
     New-PlainDirectory $stage
-    $driveEscape = [regex]::Escape($substDrive)
-    $assignedDrive = & subst.exe | Where-Object { $_ -match "^$driveEscape\\: => (.*)$" } | Select-Object -First 1
-    if ($assignedDrive -and $assignedDrive -match ' => (.*)$' -and
-        [IO.Path]::GetFullPath($Matches[1]).TrimEnd('\') -ieq $rootedStage.TrimEnd('\')) {
+    $currentMappings = Get-SubstMappings
+    if ($currentMappings[$substDrive] -ieq $rootedStage.TrimEnd('\')) {
         & subst.exe $substDrive /D
         if ($LASTEXITCODE -ne 0) { throw "Unable to remove the stale $substDrive mapping." }
     }

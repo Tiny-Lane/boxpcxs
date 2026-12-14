@@ -11,7 +11,6 @@ public sealed class SettingsStore
     private static readonly string[] ValidUpscalerModes = ["Auto", "Off", "FSR"];
     private static readonly string[] ValidUpscalerQualities = ["Native", "Quality", "Balanced", "Performance", "UltraPerformance"];
     private static readonly string[] ValidInPlaceModes = ["auto", "1", "0"];
-    private static readonly string[] ValidTimeouts = ["600s", "120s", "180s", "300s"];
 
     private readonly WorkspacePaths _paths;
 
@@ -35,7 +34,6 @@ public sealed class SettingsStore
             NoDebugger = true,
             DebugLayer = false,
             TraceLog = false,
-            RunTimeout = "600s",
             GameInputScript = string.Empty
         };
     }
@@ -210,8 +208,18 @@ public sealed class SettingsStore
     public static string NormalizeInPlaceHeap(string? input, string fallback = "auto") =>
         NormalizeOption(input, ValidInPlaceModes, fallback);
 
-    public static string NormalizeRunTimeout(string? input, string fallback = "600s") =>
-        NormalizeOption(input, ValidTimeouts, fallback);
+    public static string NormalizeRunTimeout(string? input, string fallback = "default")
+    {
+        // Keep custom INI durations round-trippable through the GUI. The
+        // mapped runner receives signed Int32 milliseconds.
+        string text = input?.Trim() ?? string.Empty;
+        if (text.Equals("default", StringComparison.OrdinalIgnoreCase)) return "default";
+        return text.EndsWith("s", StringComparison.OrdinalIgnoreCase) &&
+               int.TryParse(text.AsSpan(0, text.Length - 1), NumberStyles.None,
+                            CultureInfo.InvariantCulture, out int seconds) &&
+               seconds <= int.MaxValue / 1000
+            ? seconds.ToString(CultureInfo.InvariantCulture) + "s" : fallback;
+    }
 
     private static string NormalizeOption(string? input, string[] allowed, string fallback)
     {

@@ -515,7 +515,7 @@ def _build_launch_command(args: argparse.Namespace, live_input_path: Path, out_d
     else:
         raise ValueError("Live playtests require --launch-cmd or --launch-script")
 
-    timeout_ms = min(600000, max(1000, int(round(float(args.duration) * 1000.0))))
+    timeout_ms = max(1000, int(round(float(args.duration) * 1000.0)))
     substitutions = {
         "{live_input}": str(live_input_path),
         "{out_dir}": str(out_dir),

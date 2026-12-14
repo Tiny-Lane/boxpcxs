@@ -65,7 +65,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public IReadOnlyList<OptionItem> RunTimeoutOptions { get; } =
     [
-        new("600s", "600s (Max)"),
+        new("default", "Manifest default"),
+        new("0s", "No timeout"),
+        new("600s", "600s"),
         new("120s", "120s"),
         new("180s", "180s"),
         new("300s", "300s")
@@ -84,6 +86,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public ObservableCollection<GameLibraryEntry> Games { get; } = [];
 
+    public string ManifestDisplayName =>
+        string.IsNullOrWhiteSpace(_paths.ManifestDisplayName) ? "BoxPCXS" : _paths.ManifestDisplayName.Trim();
+
+    public string WindowTitle =>
+        string.IsNullOrWhiteSpace(_paths.ManifestDisplayName) ? "BoxPCXS Launcher" : $"{_paths.ManifestDisplayName.Trim()} Launcher";
+
     public MainViewModel(Dispatcher dispatcher)
     {
         _dispatcher = dispatcher;
@@ -92,6 +100,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _libraryStore = new GameLibraryStore(_paths);
         _launchService = new LaunchSessionService(_paths);
         _settings = _settingsStore.LoadOrInitialize();
+        if (!RunTimeoutOptions.Any(option => option.Value == _settings.RunTimeout))
+        {
+            RunTimeoutOptions = [.. RunTimeoutOptions, new(_settings.RunTimeout, _settings.RunTimeout)];
+        }
 
         _launchService.OutputReceived += OnProcessOutputReceived;
         _launchService.SessionExited += OnSessionExited;

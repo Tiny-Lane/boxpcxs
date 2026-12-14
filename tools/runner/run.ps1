@@ -39,7 +39,8 @@ param(
     [switch]$DryRun,
     [ValidateRange(50, 5000)][int]$SampleMs = 0,
     [ValidateRange(0, 4096)][int]$CaptureEvery = 0,
-    [ValidateRange(0, 600)][int]$TimeoutSeconds = 0,
+    # Seconds upper bound is floor(2147483647 / 1000) so conversion to TimeoutMs stays in Int32 range; 0 means untimed.
+    [ValidateRange(0, 2147483)][int]$TimeoutSeconds = 0,
     [ValidateRange(0, 3600)][double]$Duration = 0,
     [ValidateRange(0, 4096)][int]$Frames = 0,
     [ValidateRange(0, 1000)][int]$Dispatches = 0,

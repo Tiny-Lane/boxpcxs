@@ -6,11 +6,11 @@ namespace PcCompatLauncher.Services;
 // Resolves the title workspace, companion repositories and native cache.
 public sealed class WorkspacePaths
 {
-    // Vicebox repository root (contains runner-manifest.json, config/, cache/, title_hooks/).
+    // Title adapter root (contains runner-manifest.json, config/, cache/, title_hooks/).
     public string CompatRoot { get; }
     // Sibling generic boxpcxs compatibility runtime root (BOXPCXS_ROOT or ../boxpcxs).
     public string BoxPcXsRoot { get; }
-    // Sibling generic boxpcxs-runner framework root (BOXPCXS_RUNNER_ROOT or ../boxpcxs-runner).
+    // Generic mapped runner shipped under tools/runner or explicitly configured.
     public string BoxPcXsRunnerRoot { get; }
     public string IniPath { get; }
     // Game library JSON, stored beside IniPath under the existing config convention.
@@ -61,7 +61,7 @@ public sealed class WorkspacePaths
         BinDir = Directory.Exists(manifestBin) ? manifestBin : Path.Combine(BoxPcXsRoot, "bin");
         if (!Directory.Exists(BinDir)) BinDir = Path.Combine(siblingRoot, "bin");
 
-        BoxPcXsRunnerRoot = ResolveBoxPcXsRunnerRoot(projectRoot);
+        BoxPcXsRunnerRoot = ResolveBoxPcXsRunnerRoot(projectRoot, BoxPcXsRoot);
         if (!Directory.Exists(BinDir))
         {
             string repoRoot = Path.GetFullPath(Path.Combine(BoxPcXsRunnerRoot, "..", ".."));
@@ -99,15 +99,23 @@ public sealed class WorkspacePaths
 
     public static WorkspacePaths Discover()
     {
+        string? envRoot = Environment.GetEnvironmentVariable("BOXPCXS_TITLE_ROOT");
+        if (!string.IsNullOrWhiteSpace(envRoot))
+        {
+            return new WorkspacePaths(Path.GetFullPath(envRoot));
+        }
+
         string? found = SearchUpwards(AppContext.BaseDirectory)
-                        ?? SearchUpwards(Environment.CurrentDirectory);
+                        ?? SearchUpwards(Environment.CurrentDirectory)
+                        ?? SearchSiblingTitleAdapters(AppContext.BaseDirectory)
+                        ?? SearchSiblingTitleAdapters(Environment.CurrentDirectory);
 
         if (found is not null)
         {
             return new WorkspacePaths(found);
         }
 
-        throw new FileNotFoundException("Unable to locate the ViceBox runner-manifest.json from the launcher or working directory.");
+        throw new FileNotFoundException("Unable to locate a title adapter root containing runner-manifest.json. Set BOXPCXS_TITLE_ROOT, or run the launcher from a title adapter root or its sibling compatibility checkout.");
     }
 
     public string GetLogsFolderToOpen()
@@ -136,22 +144,9 @@ public sealed class WorkspacePaths
         DirectoryInfo? dir = new(Path.GetFullPath(startDir));
         for (int depth = 0; depth < 12 && dir is not null; depth++)
         {
-            if (IsCompatRoot(dir.FullName))
+            if (IsMappedTitleRoot(dir.FullName))
             {
                 return dir.FullName;
-            }
-
-            string[] childCandidates =
-            [
-                Path.Combine(dir.FullName, "project", "vicebox"),
-                Path.Combine(dir.FullName, "vicebox"),
-            ];
-            foreach (string cand in childCandidates)
-            {
-                if (IsCompatRoot(cand))
-                {
-                    return cand;
-                }
             }
 
             dir = dir.Parent;
@@ -160,15 +155,95 @@ public sealed class WorkspacePaths
         return null;
     }
 
-    private static string ResolveBoxPcXsRunnerRoot(string projectRoot)
+    // Compatibility fallback for sibling layouts: a title adapter root may sit
+    // beside the boxpcxs checkout or under a project/ directory beside it.
+    // Candidates are discovered generically and screened for the mapped
+    // configuration this launcher consumes, so no title-specific name is
+    // required. Set BOXPCXS_TITLE_ROOT to select a root explicitly.
+    private static string? SearchSiblingTitleAdapters(string startDir)
+    {
+        if (string.IsNullOrWhiteSpace(startDir))
+        {
+            return null;
+        }
+
+        DirectoryInfo? dir = new(Path.GetFullPath(startDir));
+        for (int depth = 0; depth < 12 && dir is not null; depth++)
+        {
+            // Only look beside a compatibility checkout or inside the
+            // workspace's project directory. Never pick an arbitrary
+            // manifest from the drive root or another user's home.
+            string? siblingParent = File.Exists(Path.Combine(dir.FullName, "tools", "runner", "mapped", "launch_mapped.ps1"))
+                ? dir.Parent?.FullName : null;
+            foreach (string? parent in new[] { siblingParent, Path.Combine(dir.FullName, "project") })
+            {
+                if (parent is null || Path.GetPathRoot(parent) == parent) continue;
+                string[] candidates;
+                try
+                {
+                    candidates = Directory.GetDirectories(parent);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
+
+                string? found = null;
+                foreach (string candidate in candidates)
+                {
+                    if (IsMappedTitleRoot(candidate))
+                    {
+                        if (found is not null)
+                            throw new InvalidDataException($"Multiple mapped titles in {parent}. Set BOXPCXS_TITLE_ROOT to select one.");
+                        found = candidate;
+                    }
+                }
+                if (found is not null) return found;
+            }
+
+            dir = dir.Parent;
+        }
+
+        return null;
+    }
+
+    private static bool IsMappedTitleRoot(string path)
+    {
+        string file = Path.Combine(path, "runner-manifest.json");
+        if (!File.Exists(file))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument manifest = JsonDocument.Parse(File.ReadAllText(file));
+            JsonElement root = manifest.RootElement;
+            return root.ValueKind == JsonValueKind.Object
+                   && root.TryGetProperty("schema_version", out JsonElement schema)
+                   && schema.ValueKind == JsonValueKind.Number && schema.TryGetInt32(out int version) && version == 1
+                   && root.TryGetProperty("mapped", out JsonElement mapped)
+                   && mapped.ValueKind == JsonValueKind.Object
+                   && mapped.TryGetProperty("game_root", out JsonElement game) && game.ValueKind == JsonValueKind.String
+                   && !string.IsNullOrWhiteSpace(game.GetString())
+                   && mapped.TryGetProperty("target_exe", out JsonElement exe) && exe.ValueKind == JsonValueKind.String
+                   && !string.IsNullOrWhiteSpace(exe.GetString());
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static string ResolveBoxPcXsRunnerRoot(string projectRoot, string runtimeRoot)
     {
         string? envRoot = Environment.GetEnvironmentVariable("BOXPCXS_RUNNER_ROOT");
-        if (!string.IsNullOrWhiteSpace(envRoot) && Directory.Exists(envRoot))
+        if (!string.IsNullOrWhiteSpace(envRoot) && File.Exists(Path.Combine(envRoot, "mapped", "launch_mapped.ps1")))
         {
             return Path.GetFullPath(envRoot);
         }
 
-        string mergedRunner = Path.Combine(projectRoot, "boxpcxs", "tools", "runner");
+        string mergedRunner = Path.Combine(runtimeRoot, "tools", "runner");
         if (File.Exists(Path.Combine(mergedRunner, "mapped", "launch_mapped.ps1")))
         {
             return mergedRunner;
@@ -182,12 +257,12 @@ public sealed class WorkspacePaths
         }
 
         string siblingRunner = Path.Combine(projectRoot, "boxpcxs-runner");
-        if (Directory.Exists(siblingRunner))
+        if (File.Exists(Path.Combine(siblingRunner, "mapped", "launch_mapped.ps1")))
         {
             return siblingRunner;
         }
 
-        throw new DirectoryNotFoundException("BoxPCXS Runner not found. Set BOXPCXS_RUNNER_ROOT, place boxpcxs/tools/runner in the compatibility checkout, or place boxpcxs-runner beside ViceBox.");
+        throw new DirectoryNotFoundException("BoxPCXS Runner not found. Set BOXPCXS_RUNNER_ROOT, place boxpcxs/tools/runner in the compatibility checkout, or place boxpcxs-runner beside the title adapter root.");
     }
 
     private static string? SearchUpwardsForMergedRunner(string startDir)
@@ -212,9 +287,4 @@ public sealed class WorkspacePaths
         return null;
     }
 
-    private static bool IsCompatRoot(string path)
-    {
-        return Directory.Exists(path)
-               && File.Exists(Path.Combine(path, "runner-manifest.json"));
-    }
 }
