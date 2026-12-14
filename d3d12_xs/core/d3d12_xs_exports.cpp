@@ -1303,6 +1303,19 @@ HRESULT CreateXboxDevice(
         std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
         std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;
         std::shared_ptr<pc_compat::scarlett_compute::RootSignatureCatalog> rootSignatureCatalog;
+        // Obtain the per-native-device pipeline library now so the graphics
+        // registry idle-trim hook below is registered exactly once. The
+        // registry deleter unregisters it at last-release destruction, which
+        // precedes native cache lease teardown in ScarlettDevice member order.
+        std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> idleTrimLibrary;
+        try {
+            if (auto psoState = nativeCacheLease.GetPsoState()) {
+                idleTrimLibrary = psoState->EnsureLibrary(desktopDevice.Get());
+            }
+        } catch (...) {
+            idleTrimLibrary.reset();
+        }
+        const std::weak_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> weakIdleTrimLibrary = idleTrimLibrary;
         try {
             computeRegistry = std::make_shared<pc_compat::scarlett_compute::ComputePipelineRegistry>();
             rootSignatureCatalog = std::make_shared<pc_compat::scarlett_compute::RootSignatureCatalog>();
@@ -1311,9 +1324,41 @@ HRESULT CreateXboxDevice(
                 return E_OUTOFMEMORY;
             }
             descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get(), resourceRegistry);
-            pipelineRegistry = std::make_shared<pipeline_binding::GraphicsPipelineRegistry>();
+            descriptors->SetTranslatedHeapLayout(1023u, 1024u);
+            auto* rawPipelineRegistry = new (std::nothrow) pipeline_binding::GraphicsPipelineRegistry();
+            if (!rawPipelineRegistry) {
+                return E_OUTOFMEMORY;
+            }
+            pipelineRegistry = std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry>(
+                rawPipelineRegistry,
+                [weakIdleTrimLibrary](pipeline_binding::GraphicsPipelineRegistry* registry) noexcept {
+                    if (auto library = weakIdleTrimLibrary.lock()) {
+                        library->UnregisterIdleTrimHook(registry);
+                    }
+                    delete registry;
+                });
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
+        }
+        if (idleTrimLibrary && pipelineRegistry && pipelineRegistry->MarkIdleTrimHookRegistered()) {
+            const std::weak_ptr<pipeline_binding::GraphicsPipelineRegistry> weakPipelineRegistry = pipelineRegistry;
+            try {
+                idleTrimLibrary->RegisterIdleTrimHook(pipelineRegistry.get(), [weakPipelineRegistry](uint64_t nowMs, bool force) noexcept {
+                    if (auto registry = weakPipelineRegistry.lock()) {
+                        if (!pc_compat::translated_shader_cache::ColdPsoLruEvictionEnabled()) {
+                            return;
+                        }
+                        (void)registry->EvictColdOverlays(
+                            nowMs,
+                            force ? 0ull : pc_compat::translated_shader_cache::ColdPsoLruIdleThresholdMs(),
+                            pc_compat::translated_shader_cache::ColdPsoLruMinResidentSlots(),
+                            128u,
+                            UINT64_MAX,
+                            force ? 0ull : UINT64_MAX);
+                    }
+                });
+            } catch (...) {
+            }
         }
         auto srvBacking = pc_compat::ScarlettSrvBackingResolver::Create(desktopDevice.Get(), resourceRegistry);
         if (!srvBacking) {

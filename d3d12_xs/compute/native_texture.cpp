@@ -24,14 +24,24 @@ std::string Emitter::DimensionWord(UINT src, UINT needed)
     const bool heap=tag==static_cast<int>(HeapTexture+src);
     if (!state.descriptorDefined[src] || (!heap && (tag<0 || tag>=HeapBuffer))) return {};
     const UINT word=heap ? src%4 : UINT(tag)%8;
-    const UINT index=UINT(tag)/8;
+    UINT index=UINT(tag)/8;
     // The table binding proves a byte-address SRV and its logical
     // stride. Neither an unbounded root SRV nor a direct heap tag does.
-    if (!heap && word==2 && index<out.views.size() && out.views[index].kind==Kind::Structured) {
-        if (!out.views[index].stride || !UseView(index,Kind::Structured)) return {};
-        RequireIdentity(src,1);
-        measured.set(index);
-        return "records"+to_string(index);
+    if (!heap && word==2 && index<out.views.size()) {
+        // NUM_RECORDS is measured on the RAW twin when a typed access
+        // specialized the primary entry first.
+        UINT structured=index;
+        if (out.views[index].kind!=Kind::Structured)
+            for (UINT i=0;i<out.views.size();++i)
+                if (out.views[i].kind==Kind::Structured &&
+                    out.views[i].table==out.views[index].table &&
+                    out.views[i].ordinal==out.views[index].ordinal) structured=i;
+        if (out.views[structured].kind==Kind::Structured) {
+            if (!out.views[structured].stride || !UseView(structured,Kind::Structured)) return {};
+            RequireIdentity(src,1);
+            measured.set(structured);
+            return "records"+to_string(structured);
+        }
     }
     constexpr UINT known[]{0,0xc0000000u,0x3fffffffu,0x000ff000u,0x0000ffffu,0,0,0};
     if (!known[word] || (needed&~known[word])) return {};

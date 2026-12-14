@@ -22,19 +22,51 @@ bool Emitter::Descriptor(UINT first, UINT count, Kind expected, UINT& index)
     return true;
 }
 
-bool Emitter::UseView(UINT index, Kind expected)
+bool Emitter::UseView(UINT& index, Kind expected)
 {
     // PSV records the element width but not the component type. Choose
     // the host handle from the consuming operation, as in LARP buffer().
-    // Mixed typed and raw accesses need two views and remain unsupported.
-    auto& kind=out.views[index].kind;
-    if (kind==Kind::DwordSrv && (expected==Kind::Structured || expected==Kind::UintSrv))
-        kind=expected;
-    if (kind != expected) return false;
+    // A descriptor born as DwordSrv specializes on its first access. When
+    // the same slot is later consumed the opposite way, append one twin
+    // entry with the other kind (Structured is the RAW SRV, UintSrv the
+    // typed SRV) sharing table and ordinal; index then names the twin so
+    // declarations and bodies route by kind. PSV-definite kinds never
+    // gain a twin, and no second twin is created.
+    if (index>=out.views.size()) return false;
+    if (out.views[index].kind==Kind::DwordSrv &&
+        (expected==Kind::Structured || expected==Kind::UintSrv)) {
+        out.views[index].kind=expected;
+        dwordSrv.set(index);
+    }
+    if (out.views[index].kind!=expected) {
+        const bool twin=dwordSrv[index] &&
+            ((out.views[index].kind==Kind::Structured && expected==Kind::UintSrv) ||
+             (out.views[index].kind==Kind::UintSrv && expected==Kind::Structured));
+        if (!twin) return false;
+        const auto table=out.views[index].table;
+        const auto ordinal=out.views[index].ordinal;
+        UINT found=UINT_MAX;
+        for (UINT i=0;i<out.views.size();++i)
+            if (out.views[i].kind==expected && out.views[i].table==table &&
+                out.views[i].ordinal==ordinal) found=i;
+        if (found==UINT_MAX) {
+            if (out.views.size()>=ImageProgram::maxViews) return false;
+            View view=out.views[index];
+            view.kind=expected;
+            view.bytes=0;
+            view.variableAddress=false;
+            view.floatChannels=0;
+            view.alternateUav=false;
+            out.views.push_back(view);
+            found=static_cast<UINT>(out.views.size()-1);
+        }
+        index=found;
+    }
+    auto& view=out.views[index];
     // A read, atomic, indexed buffer store or packed image store clears
     // eligibility permanently, including when it follows an earlier store.
-    if (!accessed[index] && (kind==Kind::UintUav || kind==Kind::Surface))
-        out.views[index].alternateUav=true;
+    if (!accessed[index] && (view.kind==Kind::UintUav || view.kind==Kind::Surface))
+        view.alternateUav=true;
     accessed.set(index);
     return true;
 }

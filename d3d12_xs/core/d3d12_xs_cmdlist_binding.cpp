@@ -380,7 +380,19 @@ bool binding_detail::MatchesNativeViews(
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
             if (bridge.InspectCpuMirrorBufferSrvEx(resolved, desc, resource) !=
                     ScarlettDescriptorBridge::BufferSrvInspectStatus::ResolvedBuffer ||
-                !resource || desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER ||
+                !resource || desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return false;
+            // A DwordSrv slot consumed both ways carries one Structured
+            // and one UintSrv entry for the same ordinal. The typed entry
+            // is checked against the primary descriptor below; the RAW
+            // entry is checked against its derived twin descriptor, never
+            // against the primary format.
+            const bool mixedPair=(view.kind==Kind::Structured || view.kind==Kind::UintSrv) &&
+                std::any_of(views.begin(),views.end(),[&](const auto& other){
+                    return other.table==slot && other.ordinal==i &&
+                        ((view.kind==Kind::Structured && other.kind==Kind::UintSrv) ||
+                         (view.kind==Kind::UintSrv && other.kind==Kind::Structured));
+                });
+            if (!(mixedPair && view.kind==Kind::Structured) &&
                 UINT64{desc.Buffer.NumElements} * 4 < view.bytes) return false;
             if (view.kind==Kind::UintSrv) {
                 // A four-byte stride alone cannot distinguish FLOAT from
@@ -392,6 +404,35 @@ bool binding_detail::MatchesNativeViews(
                 if (!compatible || !desc.Buffer.NumElements || desc.Buffer.StructureByteStride ||
                     desc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_NONE ||
                     desc.Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) return false;
+            } else if (mixedPair) {
+                // The RAW entry of a mixed pair lives in the twin bank at
+                // visibleSlot+rawViewsBase. The HLSL offset (1024) and the
+                // plan fields set in native_compute.cpp use this base; a
+                // bridge layout with any other base cannot serve it.
+                const UINT rawBase=bridge.TranslatedRawViewsBase();
+                if (rawBase!=1024u) return false;
+                const UINT limit=bridge.TranslatedViewHeapLimit();
+                const UINT effectiveLimit=limit!=0u ? limit : rawBase-1u;
+                if (rawBase<=effectiveLimit) return false;
+                const UINT visibleCount=visible ? visible->GetDesc().NumDescriptors : 0u;
+                if (!visibleCount || UINT64{visibleCount} != UINT64{rawBase} + effectiveLimit + 1ull) return false;
+                if (lease) {
+                    if (i>=lease->Count()) return false;
+                    const UINT64 visibleSlot=UINT64{lease->BaseIndex()}+i;
+                    if (visibleSlot>=effectiveLimit || visibleSlot>=rawBase ||
+                        visibleSlot+rawBase>=visibleCount) return false;
+                } else if (!visibleCount || UINT64{rawBase}+effectiveLimit>=visibleCount) return false;
+                D3D12_SHADER_RESOURCE_VIEW_DESC rawDesc{};
+                UINT64 startBytes=0ull, spanBytes=0ull;
+                bool needsShadow=false;
+                if (!TryBuildRawTwinBufferSrvDesc(desc,rawDesc,startBytes,spanBytes,needsShadow) ||
+                    needsShadow) return false;
+                if (!view.stride ||
+                    (resolved.view.encodedStride&stride_layout::elementBytes)!=view.stride ||
+                    rawDesc.Format!=DXGI_FORMAT_R32_TYPELESS || rawDesc.Buffer.StructureByteStride ||
+                    rawDesc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_RAW || (rawDesc.Buffer.FirstElement&3) ||
+                    !rawDesc.Buffer.NumElements || UINT64{rawDesc.Buffer.NumElements}*4<view.bytes ||
+                    (UINT64{rawDesc.Buffer.NumElements}*4)%view.stride) return false;
             } else {
                 // FirstElement is measured in DWORDs after conversion,
                 // independently of the guest's structure stride. Only
@@ -1932,9 +1973,23 @@ bool TryRecordTranslatedComputeOptimized(
                             : static_cast<uint32_t>(titleVa >> 32u);
                         break;
                     }
-                    case cache::kUserViewBias:
-                        // Populated after AcquireBoundedRootView when bounded root descriptors bind.
+                    case cache::kUserViewBias: {
+                        // Mirrors FillTranslatedUserDataDwords: a set resolver must
+                        // succeed. With no resolver, the zero placeholder is
+                        // overwritten after AcquireBoundedRootView when bounded
+                        // root descriptors bind.
+                        if (specialCtx.resolveViewBias) {
+                            uint32_t biasBytes = 0u;
+                            if (!specialCtx.resolveViewBias(specialCtx.context, su.slot, biasBytes)) {
+                                failedUdSlot = su.slot;
+                                udFailReason = "translated-unresolved-view-bias";
+                                udOk = false;
+                                break;
+                            }
+                            udDwords[su.udIndex] = biasBytes;
+                        }
                         break;
+                    }
                     case cache::kUserRtGeometryHeapBase:
                         // Populated when the matching native TLAS is retained.
                         break;
@@ -1944,8 +1999,15 @@ bool TryRecordTranslatedComputeOptimized(
                         if (hasCachedRootVa && cachedRootSlot == su.slot) {
                             titleVa = cachedRootVa;
                         } else {
-                            if (!OptSpecialUdHelper::ResolveRootAddress(&specialHelper, su.slot, titleVa)) {
-                                titleVa = 0ull;
+                            // Required address, matching FillTranslatedUserDataDwords:
+                            // a failed resolve or a zero result (bound slot with a
+                            // zero VA) must never pack as a null root address.
+                            if (!OptSpecialUdHelper::ResolveRootAddress(&specialHelper, su.slot, titleVa) ||
+                                titleVa == 0ull) {
+                                failedUdSlot = su.slot;
+                                udFailReason = "translated-unresolved-root-address";
+                                udOk = false;
+                                break;
                             }
                             hasCachedRootVa = true;
                             cachedRootSlot = su.slot;

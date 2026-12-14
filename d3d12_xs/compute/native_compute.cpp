@@ -38,6 +38,24 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, Bytes container, Bytes root
         out.rejection={"host-layout"};
         auto plan = std::make_shared<cache::TranslatedComputePlan>();
         plan->nativeViews = std::move(image.views);
+        // A mixed DwordSrv slot keeps its typed entry in the primary bank
+        // and its RAW entry in the twin bank. These values match the
+        // offset baked into the HLSL declarations in native_image.cpp;
+        // the bridge must publish the same layout before heap creation.
+        constexpr UINT kViewHeapLimit = 1023u, kRawViewsBase = 1024u;
+        for (size_t a=0;a<plan->nativeViews.size();++a) {
+            const auto& x=plan->nativeViews[a];
+            for (size_t b=a+1;b<plan->nativeViews.size();++b) {
+                const auto& y=plan->nativeViews[b];
+                using Kind=cache::NativeView::Kind;
+                if (x.table==y.table && x.ordinal==y.ordinal &&
+                    ((x.kind==Kind::Structured && y.kind==Kind::UintSrv) ||
+                     (x.kind==Kind::UintSrv && y.kind==Kind::Structured))) {
+                    plan->viewHeapLimit=kViewHeapLimit;
+                    plan->rawViewsBase=kRawViewsBase;
+                }
+            }
+        }
         plan->nativeSamplerSlots = std::move(image.directSamplerSlots);
         plan->threadGroupDimensions = image.group;
         plan->sourceSha256 = ComputeSha256Array(part.data(), part.size());

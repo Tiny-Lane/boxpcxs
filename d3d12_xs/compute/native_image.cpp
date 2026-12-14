@@ -296,8 +296,20 @@ bool Emitter::Run(UINT config, UINT wave)
         const auto input=std::find_if(out.inputs.begin(),out.inputs.end(),
             [&](const auto& arg){return arg.slot==view.table;});
         if (input==out.inputs.end() || type==Kind::None || type==Kind::DwordSrv) return false;
+        // A DwordSrv slot consumed both ways has one Structured and one
+        // UintSrv entry. The typed entry stays in the primary bank; the
+        // RAW entry uses the twin bank at the rawViewsBase offset that
+        // native_compute.cpp records in the plan (1024, limit 1023). The
+        // descriptor bridge must publish that layout before heap creation.
+        const bool paired=std::any_of(out.views.begin(),out.views.end(),
+            [&](const auto& other){
+                return &other!=&view && other.table==view.table && other.ordinal==view.ordinal &&
+                    ((view.kind==Kind::Structured && other.kind==Kind::UintSrv) ||
+                     (view.kind==Kind::UintSrv && other.kind==Kind::Structured));
+            });
+        const UINT offset=view.ordinal+(paired && type==Kind::Structured ? 1024u : 0u);
         const auto handle="ResourceDescriptorHeap[(ud"+to_string(input->index)+
-                          ">>5)+"+to_string(view.ordinal)+"]";
+                          ">>5)+"+to_string(offset)+"]";
         if (view.floatChannels) {
             const auto suffix=view.floatChannels==1 ? std::string{} : to_string(view.floatChannels);
             declarations+=(type==Kind::UintUav ? "RWBuffer<float" : "Buffer<float")+

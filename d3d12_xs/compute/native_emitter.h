@@ -298,6 +298,9 @@ struct Emitter {
     State state;
     std::map<size_t, State> targets;
     std::bitset<ImageProgram::maxViews> accessed;
+    // Views born as the unspecialized DwordSrv placeholder. Only these
+    // may gain one opposite-kind twin sharing the same table slot.
+    std::bitset<ImageProgram::maxViews> dwordSrv;
     ViewSet measured;
     std::string body;
     size_t pc = 0;
@@ -438,7 +441,7 @@ struct Emitter {
         return tag%8==part && tag/8<out.views.size() && out.views[tag/8].kind==Kind::RootSrv;
     }
     bool Descriptor(UINT first, UINT count, Kind expected, UINT& index);
-    bool UseView(UINT index, Kind expected);
+    bool UseView(UINT& index, Kind expected);
     static int HeapWord(UINT first, UINT component, bool texture);
     bool ScalarLoad(UINT op);
     bool GlobalCodeLoad(UINT op);
