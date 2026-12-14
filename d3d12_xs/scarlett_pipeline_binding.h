@@ -1076,6 +1076,11 @@ public:
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         const void* titleRoot = nullptr;
         uint8_t psoRenderFlags = 0u;
+        // Immutable creation-time provenance, written only by
+        // RegisterCreatedPipeline. True only when every shader stage entered
+        // through the native desktop passthrough and the mesh stage was one
+        // of them; never inferred from render flags or later overlay state.
+        bool createdAsNativeDesktopMesh = false;
         std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan;
         TranslatedOverlayHandle translatedOverlay;
     };
@@ -1130,7 +1135,8 @@ public:
                                     const void* titleRoot, ID3D12RootSignature* nativeRoot,
                                     Registration& registration,
                                     uint8_t psoRenderFlags = 0u,
-                                    std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {})
+                                    std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {},
+                                    bool createdAsNativeDesktopMesh = false)
     {
         if (!titlePipeline || registration.state_) {
             return E_INVALIDARG;
@@ -1160,6 +1166,7 @@ public:
             binding->root = nativeRoot;
             binding->titleRoot = titleRoot;
             binding->psoRenderFlags = psoRenderFlags;
+            binding->createdAsNativeDesktopMesh = createdAsNativeDesktopMesh;
             binding->translatedPlan = std::move(translatedPlan);
             binding->translatedOverlay = TranslatedOverlayHandle(std::make_shared<TranslatedOverlaySlot>());
             const std::lock_guard lock(state_->mutex);
@@ -1364,7 +1371,8 @@ public:
     static HRESULT Create(GraphicsPipelineRegistry& registry, ID3D12PipelineState* nativePipeline,
                           const void* titleRoot, ID3D12RootSignature* nativeRoot, REFIID iid, void** out,
                           uint8_t psoRenderFlags = 0u,
-                          std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {})
+                          std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {},
+                          bool createdAsNativeDesktopMesh = false)
     {
         GraphicsPipelineView* view = nullptr;
         const HRESULT createHr = Allocate(nativePipeline, /*requireNativePipeline=*/true, iid, out, view);
@@ -1374,7 +1382,7 @@ public:
         auto* identity = static_cast<ID3D12PipelineState*>(view);
         const HRESULT hr = registry.RegisterCreatedPipeline(identity, nativePipeline, titleRoot, nativeRoot,
             view->registration_, psoRenderFlags,
-            std::move(translatedPlan));
+            std::move(translatedPlan), createdAsNativeDesktopMesh);
         if (FAILED(hr)) {
             view->Release();
             return hr;
@@ -1400,9 +1408,11 @@ public:
             }
         }
         auto* identity = static_cast<ID3D12PipelineState*>(view);
+        // A pending identity has no created native pipeline, so it can never
+        // carry native-desktop mesh provenance.
         const HRESULT hr = registry.RegisterCreatedPipeline(identity, nullptr, titleRoot, nativeRoot,
             view->registration_, psoRenderFlags,
-            std::move(translatedPlan));
+            std::move(translatedPlan), false);
         if (FAILED(hr)) {
             view->Release();
             return hr;

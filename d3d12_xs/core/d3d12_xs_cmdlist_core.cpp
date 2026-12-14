@@ -3124,10 +3124,113 @@ UINT64 STDMETHODCALLTYPE VTableDriverHintX(ScarlettCommandList* self, UINT64 fea
     return 0;
 }
 
+// Native DispatchMesh fallback for a standard working view. Every condition
+// below must hold; otherwise this returns false without recording anything
+// and the caller falls through to the existing translated path and its
+// existing rejection, unchanged. The proved-native case is selected before
+// TryDispatchTranslatedMesh because the translated demand for a plan-less
+// binding records a first failure (slot 0x320 in
+// TryRecordTranslatedGraphics) that would poison the recording before any
+// later fallback could run.
+bool TryDispatchNativeDesktopMesh(
+    ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ) noexcept
+{
+    // Group bounds identical to the translated bridge
+    // (translated_graphics_bridge.cpp TryRecordTranslatedDispatchMesh).
+    constexpr UINT kMaxDimension = 65535u;
+    constexpr UINT64 kMaxGroupsExclusive = UINT64{1} << 22;
+    if (!groupsX || !groupsY || !groupsZ ||
+        groupsX > kMaxDimension || groupsY > kMaxDimension || groupsZ > kMaxDimension ||
+        UINT64{groupsX} * groupsY * groupsZ >= kMaxGroupsExclusive) {
+        return false;
+    }
+    // Standard working view, still recording. Scarlett title views keep
+    // title-address staging that only the translated path can resolve, so
+    // they never qualify here. An externally unwrapped desktop list also
+    // invalidates the wrapper-side state proof.
+    if (!self || !self->standardView || self->closed || FAILED(self->recordingStatus) ||
+        !self->desktop || self->desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+        self->externalNativeUnwrapActive || self->externalNativeUsedInRecording ||
+        self->desktopEverUnwrapped ||
+        self->lastPipelineWasCompute || self->computeRecording.ActivePso() ||
+        self->quadSampleMask.has_value() ||
+        FAILED(pipeline_binding::detail::ValidateVtableRecording(self->stream))) {
+        return false;
+    }
+    // The active binding must be the registry binding for the recorded
+    // graphics pipeline identity, created as a native desktop mesh PSO with
+    // no translated plan, no published overlay and no pending compilation.
+    const auto& binding = self->graphicsRecording.Active();
+    if (!binding || !self->graphicsPipelineIdentity || !self->pipelineRegistry ||
+        self->pipelineRegistry->Find(self->graphicsPipelineIdentity) != binding ||
+        !binding->createdAsNativeDesktopMesh || binding->translatedPlan ||
+        !binding->pipeline || !binding->root) {
+        return false;
+    }
+    const auto& overlaySlot = binding->translatedOverlay.Slot();
+    if (!overlaySlot || overlaySlot->HasOverlay() || overlaySlot->HasPendingCompilation()) {
+        return false;
+    }
+    // Title-root and desktop-root identity must match the binding, and the
+    // root binding must not have been clobbered since it was written to the
+    // desktop list by the title/standard setter.
+    if (!binding->titleRoot || binding->titleRoot != self->lastBoundTitleRoot ||
+        !self->activeDesktopGraphicsRoot ||
+        self->activeDesktopGraphicsRoot != binding->root.Get() ||
+        self->desktopGraphicsRootClobbered) {
+        return false;
+    }
+    // No unresolved title-address staging may remain: descriptor tables and
+    // root views staged by the Scarlett setters are resolved only at draw
+    // time by the translated path, and staged root constants are likewise
+    // not proved to be present on the desktop list under this root.
+    for (const auto& table : self->translatedGraphicsTables) {
+        if (table.bound) return false;
+    }
+    for (const auto& rootDescriptor : self->translatedGraphicsRootDescriptors) {
+        if (rootDescriptor.bound) return false;
+    }
+    for (UINT parameter = 0u; parameter < ScarlettCommandList::kTranslatedGraphicsRootSlots; ++parameter) {
+        const UINT32* staged = nullptr;
+        UINT stagedCount = 0u;
+        if (self->stagedGraphicsRootConstants.TryGetPadded(parameter, staged, stagedCount)) {
+            return false;
+        }
+    }
+    // Device consistency reuses the existing binding validation, and the
+    // desktop list must expose the native mesh dispatch entry point.
+    if (FAILED(pipeline_binding::detail::ValidateGraphicsBinding(self->desktop.Get(), binding->pipeline.Get())) ||
+        FAILED(pipeline_binding::detail::ValidateGraphicsBinding(self->desktop.Get(), binding->root.Get()))) {
+        return false;
+    }
+    ID3D12GraphicsCommandList6* list6 = self->AcquireDesktopList6();
+    if (!list6 || static_cast<ID3D12GraphicsCommandList*>(list6) != self->desktop.Get()) {
+        return false;
+    }
+    PrepareWorkAndMarkDirty(self, kDirtyDrawOrIndirect | kDirtyTransfers);
+    if (FAILED(self->recordingStatus)) {
+        return false;
+    }
+    self->RestoreTextureStates();
+    // Re-assert the proved pipeline and root on the desktop list through the
+    // existing bind helpers (which re-validate device identity), so internal
+    // segments recorded since the setter binds cannot leave stale desktop
+    // state behind this dispatch.
+    if (FAILED(pipeline_binding::BindGraphicsPipeline(self->desktop.Get(), binding->pipeline.Get())) ||
+        FAILED(pipeline_binding::BindGraphicsRootSignature(self->desktop.Get(), binding->root.Get()))) {
+        return false;
+    }
+    list6->DispatchMesh(groupsX, groupsY, groupsZ);
+    return true;
+}
+
 void STDMETHODCALLTYPE VTableDispatchMesh(
     ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ)
 {
     if (!self) {
+        return;
+    }
+    if (TryDispatchNativeDesktopMesh(self, groupsX, groupsY, groupsZ)) {
         return;
     }
     if (ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, groupsY, groupsZ, _ReturnAddress())) {
