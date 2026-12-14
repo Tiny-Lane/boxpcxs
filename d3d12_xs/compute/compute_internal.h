@@ -99,7 +99,7 @@ struct NativeRootLayout {
 };
 bool HasComputeTableRanges(std::span<const uint8_t> root,
     std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers,
-    const NativeRootLayout& layout) noexcept;
+    const NativeRootLayout& layout, std::span<const NativeStaticSampler> compact) noexcept;
 
 bool ParseLlvm37Bitcode(
     std::span<const unsigned char> bitcode,

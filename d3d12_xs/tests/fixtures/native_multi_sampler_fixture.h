@@ -72,36 +72,64 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
     return AttachComputePsv(PackNativeShader(raw,5),reflection);
 }
 
-template<class Create, class Readback, class Pso>
-bool CheckNativeCompactSamplers(const Create& create, const Readback& readback, const Pso& pso)
+template<class Create, class Readback, class Pso, class Stage>
+bool CheckNativeCompactSamplers(const Create& create, const Readback& readback, const Pso& pso,
+                                const Stage& stage, const D3D12_STATIC_SAMPLER_DESC& clamp)
 {
     // Two separate names (s4, s3 in space 1) in reverse reflection order
     // share a point-clamp state. The remapped creation root has neither.
     const auto base=MultiSamplerShader(1,0x92,0,SamplerLoop::Aliased);
     if (base.empty() || create(base)!=DXGI_ERROR_UNSUPPORTED || pso) return false;
+    const auto attach=[](const auto& program, std::span<const uint8_t> records) {
+        const UINT end=static_cast<UINT>(program.size())+4;
+        const UINT size=end+8+static_cast<UINT>(records.size());
+        UINT psv=0;
+        std::memcpy(&psv,program.data()+36,4);
+        const UINT header[]{0x43425844,0,0,0,0,1,size,3,44,psv+4,end};
+        const UINT chunk[]{0x56495250,static_cast<UINT>(records.size())};
+        std::vector<uint8_t> bytes(size);
+        std::memcpy(bytes.data(),header,sizeof(header));
+        std::memcpy(bytes.data()+44,program.data()+40,program.size()-40);
+        std::memcpy(bytes.data()+end,chunk,sizeof(chunk));
+        std::memcpy(bytes.data()+end+8,records.data(),records.size());
+        return bytes;
+    };
     const auto shader=[&](UINT change=0, uint8_t delta=0) {
-        const uint8_t sampler[]{
+        uint8_t sampler[]{
             0xdc,0xe2,1,0,0,0,0,2,0,0,0,0,
             0,0,0x33,0x13,1,24,24,32,0x44,
             0,0,0x33,0x13,1,24,24,32,0x43,0,0
         };
-        const UINT end=static_cast<UINT>(base.size())+4;
-        UINT psv=0;
-        std::memcpy(&psv,base.data()+36,4);
-        const UINT header[]{0x43425844,0,0,0,0,1,end+40,3,44,psv+4,end};
-        const UINT chunk[]{0x56495250,sizeof(sampler)};
-        std::vector<uint8_t> bytes(end+40);
-        std::memcpy(bytes.data(),header,sizeof(header));
-        std::memcpy(bytes.data()+44,base.data()+40,base.size()-40);
-        std::memcpy(bytes.data()+end,chunk,sizeof(chunk));
-        std::memcpy(bytes.data()+end+8,sampler,sizeof(sampler));
-        bytes[end+8+change]^=delta;
-        return bytes;
+        sampler[change]^=delta;
+        return attach(base,sampler);
     };
     // Alter the ordinal's key, space, state, sampler count or padding.
     for (UINT byte:{20u,29u,14u,7u,31u})
         if (create(shader(byte,byte==29 ? 64 : 1))!=DXGI_ERROR_UNSUPPORTED || pso) return false;
-    return SUCCEEDED(create(shader())) && pso && readback();
+    if (FAILED(create(shader())) || !pso || !readback()) return false;
+
+    // FSSM and PRIV name s3,space3. The shifted root reuses s3 for WRAP
+    // and moves the needed CLAMP state to s4. Demand independent evidence
+    // of the table shift, matching space and the exact original state.
+    const uint8_t one[]{
+        0xdc,0xe2,1,0,0,0,0,1,0,0,0,0,
+        0,0,0x33,0x13,1,24,24,32,0xc3,0,0,0
+    };
+    const auto moved=attach(SampleLaneShader(),one);
+    const auto rejected=[&](const auto& code) {return create(code)==DXGI_ERROR_UNSUPPORTED && !pso;};
+    D3D12_STATIC_SAMPLER_DESC states[]{clamp,clamp};
+    states[0].AddressU=D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    states[1].ShaderRegister=4;
+    if (!stage(1,states,false) || !rejected(moved)) return false;
+    states[1].RegisterSpace=4;
+    if (!stage(1,states) || !rejected(moved)) return false;
+    states[1].RegisterSpace=3;
+    states[1].MaxLOD=2;
+    if (!stage(1,states) || !rejected(moved)) return false;
+    states[1].MaxLOD=1;
+    if (!stage(1,states) || !rejected(SampleLaneShader()) ||
+        !rejected(attach(SampleLaneShader(0x91),one))) return false;
+    return SUCCEEDED(create(moved)) && pso && readback();
 }
 
 template<class Create, class Readback, class Pso>

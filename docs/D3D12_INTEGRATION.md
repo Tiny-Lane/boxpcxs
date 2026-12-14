@@ -425,8 +425,12 @@ compute gradients from neighboring guest lanes within a quad and exclude
 the array slice. Coordinates can occupy consecutive VGPRs or separately
 named VGPRs. A16 packs binary16 X and Y in one word. DMASK compacts
 the selected channels, and each sample advances
-the VM count once. The sampler ordinal is local to FSSM. The register and space in PSV0 must
-identify a unique compute-visible static sampler for each reflected key.
+the VM count once. The sampler ordinal is local to FSSM. Normally the
+register and space in PSV0 identify a unique compute-visible sampler.
+When a table shift independently proves a physical remap, a surviving
+name can describe another state. Resolving that conflict requires a
+complete PRIV table matching the FSSM ordinals and PSV keys, unique
+visible root keys and every used state in the same register space.
 At each ordinary sample or gather, match the four inline sampler words
 against the filter, address modes, LOD and border. Reuse identical tuples
 and assign host registers in first-use order. Overwriting the same four

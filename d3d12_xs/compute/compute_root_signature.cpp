@@ -111,9 +111,22 @@ struct Rts0Header {
 
 struct NativeRootInfo {
     std::span<compute_detail::NativeStaticSampler> samplers;
+    std::span<const compute_detail::NativeStaticSampler> compact;
+    std::bitset<compute_detail::ImageProgram::maxViews> supported{};
     UINT parameters = 0;
     bool missingSamplers = false;
 };
+
+// A renamed static sampler must preserve even inactive fields. Only
+// SelectSampler, after seeing the MIMG opcode, can ignore comparison on
+// an ordinary sample. No register has been chosen at this point.
+bool SameSamplerState(const translated_shader_cache::StaticSamplerSpec& a,
+                      const translated_shader_cache::StaticSamplerSpec& b) noexcept
+{
+    return a.filter==b.filter && a.mipLodBias==b.mipLodBias && a.maxAnisotropy==b.maxAnisotropy &&
+        a.comparison==b.comparison && a.border==b.border && a.minLod==b.minLod && a.maxLod==b.maxLod &&
+        std::equal(std::begin(a.address),std::end(a.address),b.address);
+}
 
 bool ReadRts0Header(std::span<const unsigned char> rts, Rts0Header& out) noexcept
 {
@@ -265,21 +278,30 @@ bool ParseComputeRootSigProvided(
             return false;
         }
         if (visibility == static_cast<UINT>(D3D12_SHADER_VISIBILITY_ALL)) {
-            // FSSM numbers its own sampler records. The serialized root may
-            // order them differently. PSV0 supplies the public binding key.
-            for (size_t i=0; i<samplers.size(); ++i) {
-                auto& sampler=samplers[i];
-                if (sampler.reg!=shaderReg || sampler.space!=regSpace) continue;
+            if (!samplers.empty()) {
                 D3D12_STATIC_SAMPLER_DESC desc{};
-                static_assert(sizeof(desc) == 52);
+                static_assert(sizeof(desc)==52);
                 UINT flags = 0;
-                if (found.test(i) || !compute_detail::ReadPod(rts, sOff, desc) ||
-                    (version == 3 && (!compute_detail::ReadPod(rts, sOff+52, flags) || flags))) return false;
-                sampler.spec = {UINT(desc.Filter), {UINT(desc.AddressU), UINT(desc.AddressV), UINT(desc.AddressW)},
+                if (!compute_detail::ReadPod(rts,sOff,desc) ||
+                    (version==3 && !compute_detail::ReadPod(rts,sOff+52,flags))) return false;
+                const translated_shader_cache::StaticSamplerSpec spec{
+                    UINT(desc.Filter), {UINT(desc.AddressU), UINT(desc.AddressV), UINT(desc.AddressW)},
                     desc.MipLODBias, desc.MaxAnisotropy, UINT(desc.ComparisonFunc), UINT(desc.BorderColor),
                     desc.MinLOD, desc.MaxLOD};
-                found.set(i);
-                break;
+                // Preserve ordinary matching by PSV register and space.
+                // Independently record which embedded states really exist
+                // in that same space, including unreferenced root names.
+                for (size_t i=0;i<samplers.size();++i) {
+                    auto& sampler=samplers[i];
+                    if (sampler.space!=regSpace) continue;
+                    if (sampler.reg==shaderReg) {
+                        if (flags || found.test(i)) return false;
+                        sampler.spec=spec;
+                        found.set(i);
+                    }
+                    if (!flags && !native->compact.empty() && SameSamplerState(native->compact[i].spec,spec))
+                        native->supported.set(i);
+                }
             }
             if (!outProvided.push_back(ProvidedRootBinding{
                     D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, shaderReg, 1u, regSpace, false})) {
@@ -541,10 +563,11 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInf
 
 bool HasComputeTableRanges(std::span<const uint8_t> root,
     std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers,
-    const NativeRootLayout& layout) noexcept
+    const NativeRootLayout& layout, std::span<const NativeStaticSampler> compact) noexcept
 {
     SmallBuf<ProvidedRootBinding, 128> provided;
-    NativeRootInfo native{samplers};
+    if (!compact.empty() && compact.size()!=samplers.size()) return false;
+    NativeRootInfo native{samplers,compact};
     UINT flags = 0;
     if (ranges.empty() || ranges.size()>ImageProgram::maxViews ||
         !ParseComputeRootSigProvided(root, provided, flags, &native)) return false;
@@ -675,10 +698,40 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
             missingTableClass=true;
         }
     }
-    if (!native.missingSamplers && !missingTableClass && (!needsRemap || provesRemap())) return true;
-    if (!HasPhysicalRemap(layout,native,flags,bindings,ranges)) return false;
-    if (native.missingSamplers)
-        for (auto& sampler:samplers) sampler.inlineState=true;
+    const bool ordinary=!native.missingSamplers && !missingTableClass && (!needsRemap || provesRemap());
+    // A register can survive a table permutation but now describe a
+    // different state. Only a separately proven table shift can change
+    // the mapping, and all used samplers must validate as a single set.
+    const bool renamed=!compact.empty() && native.supported.count()==samplers.size() &&
+        !std::equal(compact.begin(),compact.end(),samplers.begin(),
+                    [](const auto& a,const auto& b){return SameSamplerState(a.spec,b.spec);});
+    if (ordinary && !renamed) return true;
+    if (!HasPhysicalRemap(layout,native,flags,bindings,ranges)) return ordinary;
+    if (renamed && !native.missingSamplers) {
+        // The matching state may live under a name absent from PSV.
+        // Such a name also needs a unique definition in the visible root.
+        for (size_t i=0;i<bindings.size();++i) {
+            const auto& b=bindings[i];
+            if (b.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) continue;
+            if (b.baseReg==UINT_MAX || b.isDescriptorTable) return false;
+            for (const auto& prior:bindings.first(i))
+                if (prior.rangeType==b.rangeType && prior.space==b.space && prior.baseReg==b.baseReg)
+                    return false;
+        }
+    }
+    if (native.missingSamplers) {
+        // Unknown names consume distinct inline descriptors, except when
+        // compact records prove two reflected names alias the same state.
+        bool aliases=false;
+        for (size_t i=0;i<compact.size();++i)
+            for (const auto& prior:compact.first(i))
+                aliases|=SameSamplerState(prior.spec,compact[i].spec);
+        if (!aliases) {
+            for (auto& sampler:samplers) sampler.inlineState=true;
+            return true;
+        }
+    } else if (!renamed) return true;
+    std::copy(compact.begin(),compact.end(),samplers.begin());
     return true;
 }
 

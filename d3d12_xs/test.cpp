@@ -6150,9 +6150,12 @@ bool RunWideTableGpuReadback(TestRunState& s)
         params[0].DescriptorTable={2,moved};
         params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[1].Constants={5,0,1};
-        const auto stage=[&](UINT parameterCount=1) {
+        const auto stage=[&](UINT parameterCount=1, std::span<const D3D12_STATIC_SAMPLER_DESC> states={},
+                             bool shifted=true) {
             auto desc=rootDesc;
-            desc.Desc_1_0={parameterCount,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            if (shifted) desc.Desc_1_0={parameterCount,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            desc.Desc_1_0.NumStaticSamplers=static_cast<UINT>(states.size());
+            desc.Desc_1_0.pStaticSamplers=states.data();
             return SUCCEEDED(s.api.serialize(&desc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
                    SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
                        rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf())));
@@ -6172,7 +6175,8 @@ bool RunWideTableGpuReadback(TestRunState& s)
                    createStore(SampleLaneShader(0x92,0x04000000,0xc0000000))==DXGI_ERROR_UNSUPPORTED && !pso &&
                    SUCCEEDED(createStore(SampleLaneShader())) && pso && checkSampleLane(),
                    "dense root remap, complete sampler ordinals and validated inline state")) return false;
-        if (!check(CheckNativeCompactSamplers(createStore,checkSampleLane,pso),"remapped static sampler aliases")) return false;
+        if (!check(CheckNativeCompactSamplers(createStore,checkSampleLane,pso,stage,sampler),
+                   "remapped static sampler aliases and relocated states")) return false;
         root=savedRoot;
         pso=savedPso;
     }
