@@ -168,6 +168,8 @@ struct BoxPcXsTitleHooksV1 {
         const uint64_t** tablePointer, const uint64_t** cpuBase,
         const uint64_t** gpuBase, const uint64_t** regionBytes);
     HRESULT (__cdecl* reserveDisplayMemory)(SIZE_T bytes, void** memory);
+    // Optional per-title metadata for a root-0 BVH output. Zero means unknown.
+    uint32_t (__cdecl* bvhHeaderBytes)(const uint8_t shaderId[16]);
 };
 
 #define BOXPCXS_TITLE_HOOK_HAS(hooks, field) \
@@ -220,6 +222,7 @@ inline const BoxPcXsTitleHooksV1* BoxPcXsLoadTitleHooksFromEnv() noexcept
             ::GetProcAddress(module, "BoxPcXsGetTitleHooksV1"));
         const auto* hooks = getFn ? getFn(kBoxPcXsTitleHooksAbiVersion) : nullptr;
         if (!hooks || hooks->abiVersion != kBoxPcXsTitleHooksAbiVersion ||
+            // Streaming, display and BVH callbacks are size-gated extensions.
             hooks->structSize < offsetof(BoxPcXsTitleHooksV1, queryStreamingPageGlobals) ||
             !pc_compat::PinModuleContainingAddress(module)) {
             hooks = nullptr;

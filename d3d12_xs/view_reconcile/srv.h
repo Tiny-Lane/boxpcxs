@@ -8,9 +8,7 @@ namespace pc_compat {
 
 inline bool RawBufferSrvRequiresShadow(const D3D12_SHADER_RESOURCE_VIEW_DESC& desc) noexcept
 {
-    return desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
-        (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u &&
-        (desc.Buffer.FirstElement & 3ull) != 0ull;
+    return view_reconcile_detail::RawBufferViewRequiresShadow(desc);
 }
 
 // Convert a StructuredBuffer SRV (Format=UNKNOWN, StructureByteStride>0, Flags=NONE)
@@ -21,26 +19,7 @@ inline bool RawBufferSrvRequiresShadow(const D3D12_SHADER_RESOURCE_VIEW_DESC& de
 // calling this helper so GPU stride tables keep the original element stride.
 inline bool TryConvertStructuredBufferSrvToRaw(D3D12_SHADER_RESOURCE_VIEW_DESC& desc) noexcept
 {
-    if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER ||
-        (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) {
-        return false;
-    }
-    UINT64 startBytes = 0ull;
-    UINT64 spanBytes = 0ull;
-    bool needsShadow = false;
-    if (!view_reconcile_detail::TryComputeRawBufferViewRange(
-            desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
-            desc.Buffer.StructureByteStride, /*isRaw=*/false, /*allowTypedAndUnalignedSpan=*/false,
-            startBytes, spanBytes, needsShadow) ||
-        needsShadow) {
-        return false;
-    }
-    desc.Format = DXGI_FORMAT_R32_TYPELESS;
-    desc.Buffer.FirstElement = startBytes / 4ull;
-    desc.Buffer.NumElements = static_cast<UINT>(spanBytes / 4ull);
-    desc.Buffer.StructureByteStride = 0u;
-    desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-    return true;
+    return view_reconcile_detail::TryConvertStructuredBufferDescToRaw(desc);
 }
 
 // Compute the byte range [startBytes, startBytes + spanBytes) of a StructuredBuffer or
@@ -52,17 +31,8 @@ inline bool TryComputeRawBufferSrvRange(
     UINT64& outSpanBytes,
     bool& outNeedsOffsetZeroShadow) noexcept
 {
-    if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
-        outStartBytes = 0ull;
-        outSpanBytes = 0ull;
-        outNeedsOffsetZeroShadow = false;
-        return false;
-    }
-    return view_reconcile_detail::TryComputeRawBufferViewRange(
-        desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
-        desc.Buffer.StructureByteStride,
-        (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u,
-        /*allowTypedAndUnalignedSpan=*/false,
+    return view_reconcile_detail::TryComputeRawBufferDescRange(
+        desc, /*allowTypedAndUnalignedSpan=*/false,
         outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow);
 }
 
@@ -70,15 +40,8 @@ inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeOffsetZeroRawSrvDesc(
     UINT64 spanBytes,
     UINT componentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) noexcept
 {
-    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-    desc.Format = DXGI_FORMAT_R32_TYPELESS;
-    desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    desc.Shader4ComponentMapping = SanitizeShader4ComponentMapping(componentMapping);
-    desc.Buffer.FirstElement = 0ull;
-    desc.Buffer.NumElements = view_reconcile_detail::MakeRawBufferNumElements(spanBytes);
-    desc.Buffer.StructureByteStride = 0u;
-    desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-    return desc;
+    return view_reconcile_detail::MakeOffsetZeroRawBufferDesc<D3D12_SHADER_RESOURCE_VIEW_DESC>(
+        spanBytes, componentMapping);
 }
 
 inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeNullRawBufferSrvDesc(
@@ -89,9 +52,7 @@ inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeNullRawBufferSrvDesc(
 
 inline bool IsExplicitEmptyRawBufferView(const D3D12_SHADER_RESOURCE_VIEW_DESC& desc) noexcept
 {
-    return desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
-        desc.Buffer.NumElements == 0u && desc.Buffer.Flags == D3D12_BUFFER_SRV_FLAG_RAW &&
-        desc.Format == DXGI_FORMAT_R32_TYPELESS && desc.Buffer.StructureByteStride == 0u;
+    return view_reconcile_detail::IsExplicitEmptyRawBufferDesc(desc);
 }
 
 // Compute the byte range [startBytes, startBytes + spanBytes) for ANY buffer SRV
@@ -102,17 +63,8 @@ inline bool TryComputeRawTwinBufferSrvRange(
     UINT64& outSpanBytes,
     bool& outNeedsOffsetZeroShadow) noexcept
 {
-    if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
-        outStartBytes = 0ull;
-        outSpanBytes = 0ull;
-        outNeedsOffsetZeroShadow = false;
-        return false;
-    }
-    return view_reconcile_detail::TryComputeRawBufferViewRange(
-        desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
-        desc.Buffer.StructureByteStride,
-        (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u,
-        /*allowTypedAndUnalignedSpan=*/true,
+    return view_reconcile_detail::TryComputeRawBufferDescRange(
+        desc, /*allowTypedAndUnalignedSpan=*/true,
         outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow);
 }
 
@@ -123,17 +75,8 @@ inline bool TryBuildRawTwinBufferSrvDesc(
     UINT64& outSpanBytes,
     bool& outNeedsOffsetZeroShadow) noexcept
 {
-    outRawDesc = {};
-    if (!TryComputeRawTwinBufferSrvRange(srcDesc, outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow)) {
-        return false;
-    }
-    if (outNeedsOffsetZeroShadow) {
-        outRawDesc = MakeOffsetZeroRawSrvDesc((outSpanBytes + 3ull) & ~3ull, srcDesc.Shader4ComponentMapping);
-        return true;
-    }
-    outRawDesc = MakeOffsetZeroRawSrvDesc(outSpanBytes, srcDesc.Shader4ComponentMapping);
-    outRawDesc.Buffer.FirstElement = outStartBytes / 4ull;
-    return true;
+    return view_reconcile_detail::TryBuildRawTwinBufferDesc(
+        srcDesc, outRawDesc, outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow);
 }
 
 inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(

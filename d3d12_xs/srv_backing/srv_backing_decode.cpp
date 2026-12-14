@@ -715,6 +715,9 @@ public:
         const void* ownerResolver,
         ScarlettSrvBackingResolver::LiveNativeViewCountsFn& outFn,
         void*& outCtx) noexcept;
+    using QueryAccountFn = void (*)(
+        const void* ownerResolver,
+        std::shared_ptr<pc_compat::PhysicalMemoryAccount>& outAccount) noexcept;
 
     static constexpr UINT64 kSlabBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxSlabBufferBytes = 4ull * 1024ull * 1024ull;
@@ -788,6 +791,7 @@ public:
                  UINT64 ownerEpoch,
                  QueryEvictFn queryEvictFn,
                  QueryLiveCountsFn queryLiveCountsFn,
+                 QueryAccountFn queryAccountFn,
                  UINT64 cpuAddr,
                  UINT64 copyBytes,
                  UINT elemBytes,
@@ -1195,7 +1199,7 @@ public:
             std::byte* dynMapped = nullptr;
             SlabWriterGuard writerGuard;
             if (!AllocateDynamicSlice(
-                    device, uploadBytes, allocAlignMod, allocAlignRem,
+                    ownerResolver, ownerEpoch, queryAccountFn, device, uploadBytes, allocAlignMod, allocAlignRem,
                     outBuf, dynMapped, allocOffset, allocSlotIdx, allocSlotGen, writerGuard)) {
                 if (xrayOn) {
                     const INT64 now = QueryPendDecQpcNow();
@@ -3177,6 +3181,7 @@ private:
 
     static HRESULT CreateMappedDynamicSlab(
         ID3D12Device* device,
+        const std::shared_ptr<pc_compat::PhysicalMemoryAccount>& account,
         Microsoft::WRL::ComPtr<ID3D12Resource>& outRes,
         std::byte*& outMapped) noexcept
     {
@@ -3202,10 +3207,14 @@ private:
         if (FAILED(mapHr) || !mapped) {
             return FAILED(mapHr) ? mapHr : E_FAIL;
         }
-        if (const auto budget = pc_compat::PhysicalMemoryAccount::GetPrimaryAccount()) {
-            static_cast<void>(budget->TagCommittedResource(
+        if (account) {
+            const HRESULT tagHr = account->TagCommittedResource(
                 device, created.Get(), heap, pc_compat::PhysicalMemoryPool::Upload,
-                kSlabBytes, pc_compat::PhysicalBackingConsumer::SparseGeometry));
+                kSlabBytes, pc_compat::PhysicalBackingConsumer::SparseGeometry);
+            if (FAILED(tagHr)) {
+                created->Unmap(0u, nullptr);
+                return tagHr;
+            }
         }
         outRes = std::move(created);
         outMapped = static_cast<std::byte*>(mapped);
@@ -3213,6 +3222,9 @@ private:
     }
 
     bool AllocateDynamicSlice(
+        const void* ownerResolver,
+        UINT64 ownerEpoch,
+        QueryAccountFn queryAccountFn,
         ID3D12Device* device,
         UINT64 copyBytes,
         UINT64 alignMod,
@@ -3234,10 +3246,17 @@ private:
             return true;
         };
 
+        // A resolver or epoch change can keep the same desktop device.
+        // Check the complete identity under allocLock_ after every drop.
+        const auto sameOwner = [&]() noexcept {
+            return ownerResolver_.load(std::memory_order_relaxed) == ownerResolver &&
+                   ownerDevice_.load(std::memory_order_relaxed) == device &&
+                   ownerEpoch_.load(std::memory_order_relaxed) == ownerEpoch;
+        };
         // Shared-lock CAS fast path for concurrent recording threads.
         {
             SharedSrwLockGuard readLock(allocLock_);
-            if (ownerDevice_.load(std::memory_order_relaxed) == device) {
+            if (sameOwner()) {
                 const size_t dynIdx = activeDynamicSlab_ % kDynamicSlabCount;
                 DynamicSlab& cur = dynamicSlabs_[dynIdx];
                 if (cur.resource && cur.mapped) {
@@ -3266,6 +3285,7 @@ private:
 
         UniqueExclusiveSrwLock lock(allocLock_);
         for (size_t attempt = 0u; attempt < kDynamicSlabCount * 2u; ++attempt) {
+            if (!sameOwner()) return false;
             const size_t idx = activeDynamicSlab_ % kDynamicSlabCount;
             DynamicSlab& cur = dynamicSlabs_[idx];
             if (!cur.resource) {
@@ -3279,10 +3299,14 @@ private:
                     lock.Unlock();
                     Microsoft::WRL::ComPtr<ID3D12Resource> created;
                     std::byte* mapped = nullptr;
-                    const HRESULT hr = CreateMappedDynamicSlab(device, created, mapped);
+                    // Query the calling resolver outside allocLock_, never
+                    // dereference another request's replaceable pool owner.
+                    std::shared_ptr<pc_compat::PhysicalMemoryAccount> account;
+                    if (queryAccountFn) queryAccountFn(ownerResolver, account);
+                    const HRESULT hr = CreateMappedDynamicSlab(device, account, created, mapped);
                     lock.Lock();
                     if (FAILED(hr) || !created || !mapped) return false;
-                    if (ownerDevice_.load(std::memory_order_relaxed) != device) {
+                    if (!sameOwner()) {
                         lock.Unlock();
                         ReleaseSingleSlab(created, mapped);
                         return false;
@@ -3307,6 +3331,7 @@ private:
                     }
                 }
             }
+            if (!sameOwner()) return false;
             const UINT64 curPos = cur.cursor.load(std::memory_order_relaxed);
             UINT64 off = 0ull;
             if (cur.resource && cur.mapped && alignUpCongruent(curPos, off) && copyBytes <= kSlabBytes - off) {
@@ -5021,9 +5046,19 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                         outFn = resolver->liveNativeViewCountsFn_;
                         outCtx = resolver->liveNativeViewCountsCtx_;
                     };
+                static const srv_backing::UmaSparseGeometryPool::QueryAccountFn queryAccount =
+                    [](const void* ownerPtr, std::shared_ptr<pc_compat::PhysicalMemoryAccount>& outAccount) noexcept {
+                        outAccount.reset();
+                        if (!ownerPtr) {
+                            return;
+                        }
+                        const auto* resolver = static_cast<const ScarlettSrvBackingResolver*>(ownerPtr);
+                        std::lock_guard<std::mutex> lock(resolver->mutex_);
+                        outAccount = resolver->vramBudget_;
+                    };
                 if (effectiveNumElems > 0u && sliceBytes > 0ull &&
                     srv_backing::UmaSparseGeometryPool::Instance().Acquire(
-                        this, device_.Get(), slabOwnerEpoch, queryEvict, queryLiveCounts,
+                        this, device_.Get(), slabOwnerEpoch, queryEvict, queryLiveCounts, queryAccount,
                         cpuWindowAddr, sliceBytes, elemBytes, effectiveFlags, slabBuf, slabFirstElem, slabBacking) &&
                     slabBuf) {
                     return finishBufferSrv(

@@ -166,9 +166,6 @@ struct ListDeferredBucket {
     const void* recordingListKey = nullptr;
     UINT64 listIdentity = 0ull;
     UINT64 listGeneration = 0ull;
-    // Age hint read only by capacity governance and written by collection paths: writes hold the bucket shared lock while reads hold the registry
-    // exclusive lock, so access crosses synchronization domains; use relaxed atomics (ordering hint only, no ordering guarantee needed).
-    std::atomic<UINT64> lastTouchSeq{0ull};
     // Set under the exclusive lock when reclaiming a bucket or sealing one
     // for a different command list. Borrowed recording caches must resolve again.
     std::atomic<bool> detached{false};
@@ -485,6 +482,9 @@ struct ListDeferredBucket {
 class ListDeferredRefRegistry final {
 public:
     static constexpr size_t kMaxCachedLists = 1024u;
+    // Bound reclamation work under the registry lock even with thousands
+    // of live recordings. A non-empty bucket can never be evicted.
+    static constexpr size_t kCursorSegmentEntries = 64u;
 
     static ListDeferredRefRegistry& Instance() noexcept
     {
@@ -539,73 +539,45 @@ public:
             created->device = device;
             created->recordingListKey = listKey;
             created->listIdentity = listIdentity;
-            created->lastTouchSeq.store(
-                touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull,
-                std::memory_order_relaxed);
 
-            std::vector<std::shared_ptr<ListDeferredBucket>> evicted;
+            // Retain all victims until after unlock without allocating
+            // while the registry owns the last references.
+            std::array<std::shared_ptr<ListDeferredBucket>, kCursorSegmentEntries> evicted{};
+            size_t evictedCount = 0u;
             AcquireSRWLockExclusive(&lock_);
             try {
                 // Insert first: a concurrent creator for the same key may
-                // already have inserted it, and the capacity scan below is
+                // already have inserted it, and capacity governance below is
                 // only needed when this call actually grew the registry.
                 auto [insIt, inserted] = buckets_.try_emplace(listKey, created);
                 found = inserted ? std::move(created) : insIt->second;
                 if (inserted && buckets_.size() > kMaxCachedLists) {
-                    // Capacity governance only reclaims buckets that are truly ownerless and hold no authoritative content: no strong reference
-                    // beyond the registry itself, and refs are all stale or empty with no valid gpuWrites. Buckets still holding replayable
-                    // refs/gpuWrites stay alive with the recording/list lifetime and are reclaimed by
-                    // ForgetList/ForgetDevice; when nothing is reclaimable the registry may grow past the cap.
-                    // Selected items are re-verified and marked detached under the bucket exclusive lock before registry removal.
-                    std::vector<std::pair<UINT64, const void*>> evictable;
-                    evictable.reserve(buckets_.size());
-                    for (const auto& kv : buckets_) {
-                        if (!kv.second || kv.second.use_count() != 1) {
-                            continue;
+                    // A bucket may become disposable when its weak records
+                    // expire. Save the next key (never the erased victim)
+                    // and resolve it afresh after possible rehashes.
+                    auto scan = reclaimCursorKey_ ? buckets_.find(reclaimCursorKey_) : buckets_.end();
+                    if (scan == buckets_.end()) scan = buckets_.begin();
+                    for (size_t n = 0; n < kCursorSegmentEntries && scan != buckets_.end(); ++n) {
+                        auto current = scan++;
+                        auto& owner = current->second;
+                        if (!owner || owner.use_count() != 1) continue;
+                        auto* const bucket = owner.get();
+                        AcquireSRWLockExclusive(&bucket->lock);
+                        if (owner.use_count() == 1 && !bucket->HasAuthoritativeContentLocked()) {
+                            bucket->detached.store(true, std::memory_order_relaxed);
+                            evicted[evictedCount++] = std::move(owner);
+                            buckets_.erase(current);
                         }
-                        const UINT64 seq = kv.second->lastTouchSeq.load(std::memory_order_relaxed);
-                        AcquireSRWLockExclusive(&kv.second->lock);
-                        const bool disposable =
-                            kv.second.use_count() == 1 && !kv.second->HasAuthoritativeContentLocked();
-                        ReleaseSRWLockExclusive(&kv.second->lock);
-                        if (disposable) {
-                            evictable.emplace_back(seq, kv.first);
-                        }
+                        ReleaseSRWLockExclusive(&bucket->lock);
                     }
-                    std::sort(
-                        evictable.begin(), evictable.end(),
-                        [](const std::pair<UINT64, const void*>& a,
-                           const std::pair<UINT64, const void*>& b) noexcept {
-                            return a.first < b.first;
-                        });
-                    const size_t evictCount = (std::min)(size_t{64u}, evictable.size());
-                    for (size_t i = 0u; i < evictCount; ++i) {
-                        const auto eit = buckets_.find(evictable[i].second);
-                        if (eit == buckets_.end() || !eit->second) {
-                            continue;
-                        }
-                        std::shared_ptr<ListDeferredBucket> removedBucket;
-                        ListDeferredBucket* candPtr = eit->second.get();
-                        AcquireSRWLockExclusive(&candPtr->lock);
-                        if (eit->second.use_count() == 1 &&
-                            !candPtr->HasAuthoritativeContentLocked()) {
-                            candPtr->detached.store(true, std::memory_order_relaxed);
-                            removedBucket = std::move(eit->second);
-                            buckets_.erase(eit);
-                        }
-                        ReleaseSRWLockExclusive(&candPtr->lock);
-                        if (removedBucket) {
-                            evicted.push_back(std::move(removedBucket));
-                        }
-                    }
+                    reclaimCursorKey_ = scan == buckets_.end() ? nullptr : scan->first;
                 }
             } catch (...) {
                 found.reset();
             }
             ReleaseSRWLockExclusive(&lock_);
-            if (!evicted.empty()) {
+            if (evictedCount != 0u) {
                 uma_refresh_detail::g_listForgetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
-                evicted.clear();
             }
         }
         if (!found || found->recordingListKey != listKey) return nullptr;
@@ -694,7 +666,6 @@ public:
         if (submittedLists.empty() || (!outAccess && !outGpuWrites)) {
             return S_OK;
         }
-        const UINT64 seq = touchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
         for (const auto& req : submittedLists) {
             if (!req.listKey) {
                 continue;
@@ -750,10 +721,6 @@ public:
                     if (outAccess) outAccess->Clear();
                     if (outGpuWrites) outGpuWrites->clear();
                     return E_OUTOFMEMORY;
-                }
-                if (readRefs || readWrites) {
-                    // The bucket shared lock admits multiple concurrent collectors, so update the age hint with an atomic store.
-                    bucket->lastTouchSeq.store(seq, std::memory_order_relaxed);
                 }
             } else {
                 // Bucket exists for this list key but belongs to another
@@ -884,8 +851,8 @@ public:
 
 private:
     SRWLOCK lock_ = SRWLOCK_INIT;
-    std::atomic<UINT64> touchSeq_{1ull};
     std::unordered_map<const void*, std::shared_ptr<ListDeferredBucket>> buckets_;
+    const void* reclaimCursorKey_ = nullptr;
 };
 
 } // namespace

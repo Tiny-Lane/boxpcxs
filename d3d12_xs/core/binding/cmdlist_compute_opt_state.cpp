@@ -909,17 +909,6 @@ bool IsOptComputeRootVaCompat(
            r.remainingBytes >= 4ull;
 }
 
-bool IsBvh4Constructor(
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& pso) noexcept
-{
-    // ConstructBVH4 and PT_ConstructBVH4 both use root 0 for the BVH header.
-    constexpr std::array<unsigned char, 16> construct = {
-        0x91, 0xCC, 0xA6, 0x4E, 0x97, 0x2B, 0xA7, 0xB9, 0xEB, 0x12, 0x6E, 0x12, 0xF3, 0x80, 0x66, 0xDC};
-    constexpr std::array<unsigned char, 16> constructPt = {
-        0xA7, 0xC7, 0xC9, 0xF8, 0xFD, 0xD4, 0x7D, 0x2B, 0x05, 0x21, 0x08, 0xF0, 0x8F, 0x19, 0xA9, 0xD0};
-    return pso.hasHash && (pso.shaderHash == construct || pso.shaderHash == constructPt);
-}
-
 HRESULT CollectAndSyncOptUavShadows(
     ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop,

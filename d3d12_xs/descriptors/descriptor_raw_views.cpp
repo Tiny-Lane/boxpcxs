@@ -441,65 +441,76 @@ bool ScarlettDescriptorBridge::GetOrCreateUnalignedRawBufferShadow(ID3D12Resourc
         allowUav, outShadow, poolOwned);
 }
 
-bool ScarlettDescriptorBridge::PrepareRawBufferView(ID3D12Resource*& resource,
-    const D3D12_SHADER_RESOURCE_VIEW_DESC*& desc, D3D12_SHADER_RESOURCE_VIEW_DESC& storage,
-    UavShadowEntry& shadow) const noexcept
+namespace {
+
+// Implementation shared by the two PrepareRawBufferView overloads below. The
+// only per-type differences are allowUav, the shadow readOnly flag, and SRV
+// component-mapping preservation, all selected by the Desc template argument.
+// Shadow allocation stays behind the getShadow callable because
+// GetOrCreateUnalignedRawBufferShadow is a private member.
+template <class Desc, class GetShadow>
+bool PrepareRawBufferViewImpl(ID3D12Resource*& resource, const Desc*& desc,
+                              Desc& storage, ScarlettDescriptorBridge::UavShadowEntry& shadow,
+                              GetShadow&& getShadow) noexcept
 {
+    constexpr bool uav = std::is_same_v<Desc, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
     if (!resource || !desc) {
         return true;
     }
     storage = *desc;
-    if (TryConvertStructuredBufferSrvToRaw(storage)) {
+    if (view_reconcile_detail::TryConvertStructuredBufferDescToRaw(storage)) {
         desc = &storage;
         return true;
     }
     UINT64 start = 0ull;
     UINT64 bytes = 0ull;
     bool needsShadow = false;
-    ComPtr<ID3D12Resource> buffer;
-    if (!TryComputeRawBufferSrvRange(storage, start, bytes, needsShadow) || !needsShadow ||
-        !GetOrCreateUnalignedRawBufferShadow(resource, start, bytes, false, buffer)) {
-        // Desktop can still use a structured view. A raw SRV needs the shadow
-        // to preserve an unaligned starting offset.
-        return !RawBufferSrvRequiresShadow(storage);
+    Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    if (!view_reconcile_detail::TryComputeRawBufferDescRange(
+            storage, /*allowTypedAndUnalignedSpan=*/false, start, bytes, needsShadow) ||
+        !needsShadow ||
+        !getShadow(resource, start, bytes, uav, buffer)) {
+        // Desktop can still use a structured view. An unaligned raw view needs
+        // the shadow to preserve the title's exact byte range.
+        return !view_reconcile_detail::RawBufferViewRequiresShadow(storage);
     }
-    storage = MakeOffsetZeroRawSrvDesc(bytes, storage.Shader4ComponentMapping);
-    shadow = BuildBufferRangeShadowEntry(std::move(buffer), resource, start, bytes, true);
+    if constexpr (uav) {
+        storage = view_reconcile_detail::MakeOffsetZeroRawBufferDesc<Desc>(bytes);
+    } else {
+        storage = view_reconcile_detail::MakeOffsetZeroRawBufferDesc<Desc>(
+            bytes, storage.Shader4ComponentMapping);
+    }
+    shadow = ScarlettDescriptorBridge::BuildBufferRangeShadowEntry(
+        std::move(buffer), resource, start, bytes, /*readOnly=*/!uav);
     resource = shadow.shadowResource.Get();
     desc = &storage;
     return true;
+}
+
+} // namespace
+
+bool ScarlettDescriptorBridge::PrepareRawBufferView(ID3D12Resource*& resource,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC*& desc, D3D12_SHADER_RESOURCE_VIEW_DESC& storage,
+    UavShadowEntry& shadow) const noexcept
+{
+    const auto getShadow = [this](ID3D12Resource* src, UINT64 startBytes, UINT64 spanBytes,
+                                  bool allowUav,
+                                  Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept {
+        return GetOrCreateUnalignedRawBufferShadow(src, startBytes, spanBytes, allowUav, out);
+    };
+    return PrepareRawBufferViewImpl(resource, desc, storage, shadow, getShadow);
 }
 
 bool ScarlettDescriptorBridge::PrepareRawBufferView(ID3D12Resource*& resource,
     const D3D12_UNORDERED_ACCESS_VIEW_DESC*& desc, D3D12_UNORDERED_ACCESS_VIEW_DESC& storage,
     UavShadowEntry& shadow) const noexcept
 {
-    if (!resource || !desc) {
-        return true;
-    }
-    storage = *desc;
-    if (TryConvertStructuredBufferUavToRaw(storage)) {
-        desc = &storage;
-        return true;
-    }
-    const bool rawRequiresShadow = storage.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
-        (storage.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0 &&
-        (storage.Buffer.FirstElement & 3ull) != 0ull;
-    UINT64 start = 0ull;
-    UINT64 bytes = 0ull;
-    bool needsShadow = false;
-    ComPtr<ID3D12Resource> buffer;
-    if (!TryComputeRawBufferUavRange(storage, start, bytes, needsShadow) || !needsShadow ||
-        !GetOrCreateUnalignedRawBufferShadow(resource, start, bytes, true, buffer)) {
-        // A structured view can retain its native descriptor. An unaligned raw
-        // view requires the shadow to preserve the title's exact byte range.
-        return !rawRequiresShadow;
-    }
-    storage = MakeOffsetZeroRawUavDesc(bytes);
-    shadow = BuildBufferRangeShadowEntry(std::move(buffer), resource, start, bytes, false);
-    resource = shadow.shadowResource.Get();
-    desc = &storage;
-    return true;
+    const auto getShadow = [this](ID3D12Resource* src, UINT64 startBytes, UINT64 spanBytes,
+                                  bool allowUav,
+                                  Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept {
+        return GetOrCreateUnalignedRawBufferShadow(src, startBytes, spanBytes, allowUav, out);
+    };
+    return PrepareRawBufferViewImpl(resource, desc, storage, shadow, getShadow);
 }
 
 namespace {

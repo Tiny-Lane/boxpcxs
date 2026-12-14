@@ -22,26 +22,14 @@ bool ReadExplicitEmptyRawView(const Desc* desc, Desc& snapshot) noexcept
     return IsExplicitEmptyRawBufferView(snapshot);
 }
 
+// The two templated depth formats below are UINT stencil views rather than
+// ordinary integer SRV formats; they keep their explicit inclusion here so a
+// lazy neutral UNORM substitute is never built for them.
 constexpr bool IsIntegerSrvFormatForLazyNeutral(DXGI_FORMAT fmt) noexcept
 {
-    switch (fmt) {
-    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
-    case DXGI_FORMAT_R32G32B32_UINT:    case DXGI_FORMAT_R32G32B32_SINT:
-    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
-    case DXGI_FORMAT_R32G32_UINT:       case DXGI_FORMAT_R32G32_SINT:
-    case DXGI_FORMAT_R10G10B10A2_UINT:
-    case DXGI_FORMAT_R8G8B8A8_UINT:     case DXGI_FORMAT_R8G8B8A8_SINT:
-    case DXGI_FORMAT_R16G16_UINT:       case DXGI_FORMAT_R16G16_SINT:
-    case DXGI_FORMAT_R32_UINT:          case DXGI_FORMAT_R32_SINT:
-    case DXGI_FORMAT_R8G8_UINT:         case DXGI_FORMAT_R8G8_SINT:
-    case DXGI_FORMAT_R16_UINT:          case DXGI_FORMAT_R16_SINT:
-    case DXGI_FORMAT_R8_UINT:           case DXGI_FORMAT_R8_SINT:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-        return true;
-    default:
-        return false;
-    }
+    return srv_backing::ClassifyIntegerUmaSrvFormat(fmt) != srv_backing::IntegerFormatKind::None ||
+           fmt == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT ||
+           fmt == DXGI_FORMAT_X24_TYPELESS_G8_UINT;
 }
 
 bool TryBuildNeutralLazyTexSrvDesc(

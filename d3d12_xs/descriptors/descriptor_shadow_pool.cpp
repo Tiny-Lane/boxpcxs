@@ -12,30 +12,6 @@
 namespace pc_compat {
 namespace {
 
-// Returns 0 for non-integer, (1u<<31) for UINT, or ((1u<<31)|(1u<<30)) for SINT.
-constexpr UINT ClassifyIntegerDxgiFormat(DXGI_FORMAT format) noexcept
-{
-    constexpr UINT kUint = 1u << 31u;
-    constexpr UINT kSint = kUint | (1u << 30u);
-    switch (format) {
-    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32_UINT:
-    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R32G32_UINT:
-    case DXGI_FORMAT_R10G10B10A2_UINT:  case DXGI_FORMAT_R8G8B8A8_UINT:
-    case DXGI_FORMAT_R16G16_UINT:       case DXGI_FORMAT_R32_UINT:
-    case DXGI_FORMAT_R8G8_UINT:         case DXGI_FORMAT_R16_UINT:
-    case DXGI_FORMAT_R8_UINT:
-        return kUint;
-    case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R32G32B32_SINT:
-    case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R32G32_SINT:
-    case DXGI_FORMAT_R8G8B8A8_SINT:     case DXGI_FORMAT_R16G16_SINT:
-    case DXGI_FORMAT_R32_SINT:          case DXGI_FORMAT_R8G8_SINT:
-    case DXGI_FORMAT_R16_SINT:          case DXGI_FORMAT_R8_SINT:
-        return kSint;
-    default:
-        return 0u;
-    }
-}
-
 // Allocates a permanently CPU-mapped shader-read table buffer (stride table t255/t252
 // or view-address table t251), preferring ReBAR GPU_UPLOAD with fallback to UPLOAD.
 bool CreateMappedShaderTableBuffer(
@@ -1417,9 +1393,10 @@ void ScarlettDescriptorBridge::Heap::FinalizeLastSyncedTokenNonZeroRange(UINT st
 
 UINT ScarlettDescriptorBridge::EncodeBufferStride(DXGI_FORMAT format, UINT structuredStride, bool raw) noexcept
 {
-    if (structuredStride != 0u) return (structuredStride & 0x3FFFFFFFu) | ClassifyIntegerDxgiFormat(format);
+    const srv_backing::IntegerFormatKind kind = srv_backing::ClassifyIntegerUmaSrvFormat(format);
+    if (structuredStride != 0u) return srv_backing::EncodeBufferStride(kind, structuredStride);
     if (raw) return 1u; // Raw ByteAddressBuffer views carry byte stride 1 with kind 0.
-    return srv_backing::TypedBufferElementBytes(format) | ClassifyIntegerDxgiFormat(format);
+    return srv_backing::EncodeBufferStride(kind, srv_backing::TypedBufferElementBytes(format));
 }
 
 bool ScarlettDescriptorBridge::AcquireUnalignedRawBufferShadow(ID3D12Resource* srcRes,
@@ -2170,7 +2147,7 @@ D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::MakeNullDeferredTexSrv
         ? d.shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     // Preserve integer return type on NULL descriptors so Texture2D<uint/int> never samples float UNORM,
     // and preserve _SRGB on sRGB textures so linear mid-gray (0xBC -> 0.503) is sampled cleanly.
-    if (ClassifyIntegerDxgiFormat(d.viewFmt) != 0u) {
+    if (srv_backing::IsIntegerUmaSrvFormat(d.viewFmt)) {
         nullDesc.Format = d.viewFmt;
     } else if (view_reconcile_detail::IsSrgbDxgiFormat(d.viewFmt)) {
         nullDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;

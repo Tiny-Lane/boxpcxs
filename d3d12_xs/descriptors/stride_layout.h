@@ -25,12 +25,23 @@ inline constexpr uint32_t typedSrv = 1u << 29;
 // Bit 24 is disjoint from all texture tags and the numeric class.
 inline constexpr uint32_t typedUav = 1u << 24;
 inline constexpr uint32_t elementBytes = typedUav-1;
+// Bits 31:30 carry the integer kind (00 float/raw, 10 UINT, 11 SINT).
+// The structured-stride field excludes the two numeric-class bits.
+inline constexpr uint32_t kindBitsMask = 0xC0000000u;
+inline constexpr uint32_t structuredStrideMask = ~kindBitsMask;
 // Only resolved SRV/UAV metadata may use this test. Pending raw
 // descriptors store a heap identity in the same token field.
 constexpr bool IsBuffer(uint32_t encoded) noexcept
 {
     return encoded != 0 && (encoded >> 30) != 1u;
 }
+// Decoding helpers for resolved buffer strides. ElementBytes keeps only
+// bits 23:0; the Without* variants clear exactly the named tag bits.
+constexpr uint32_t ElementBytes(uint32_t encoded) noexcept { return encoded & elementBytes; }
+constexpr bool IsTypedSrv(uint32_t encoded) noexcept { return (encoded & typedSrv) != 0; }
+constexpr uint32_t WithoutTypedSrv(uint32_t encoded) noexcept { return encoded & ~typedSrv; }
+constexpr uint32_t WithoutTypedUav(uint32_t encoded) noexcept { return encoded & ~typedUav; }
+constexpr uint32_t WithoutKindBitsAndTypedUav(uint32_t encoded) noexcept { return encoded & ~(kindBitsMask | typedUav); }
 
 inline constexpr uint32_t slots = 1u << 21;
 inline constexpr uint32_t directCountOffset = slots * sizeof(uint32_t);

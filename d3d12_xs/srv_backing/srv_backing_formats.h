@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../common/srw_lock.h"
+#include "../descriptors/stride_layout.h"
 #include "../scarlett_resource_format_policy.h"
 #include "../uma_upload/uma_upload_memory.h"
 
@@ -374,34 +375,54 @@ inline UINT TypedBufferElementBytes(DXGI_FORMAT fmt) noexcept
     return TextureFormatBytesPerPixel(fmt);
 }
 
-inline bool IsIntegerUmaSrvFormat(DXGI_FORMAT fmt) noexcept
+enum class IntegerFormatKind : uint8_t { None, Uint, Sint };
+
+inline constexpr IntegerFormatKind ClassifyIntegerUmaSrvFormat(DXGI_FORMAT fmt) noexcept
 {
     switch (fmt) {
     case DXGI_FORMAT_R32G32B32A32_UINT:
-    case DXGI_FORMAT_R32G32B32A32_SINT:
     case DXGI_FORMAT_R32G32B32_UINT:
-    case DXGI_FORMAT_R32G32B32_SINT:
     case DXGI_FORMAT_R16G16B16A16_UINT:
-    case DXGI_FORMAT_R16G16B16A16_SINT:
     case DXGI_FORMAT_R32G32_UINT:
-    case DXGI_FORMAT_R32G32_SINT:
     case DXGI_FORMAT_R10G10B10A2_UINT:
     case DXGI_FORMAT_R8G8B8A8_UINT:
-    case DXGI_FORMAT_R8G8B8A8_SINT:
     case DXGI_FORMAT_R16G16_UINT:
-    case DXGI_FORMAT_R16G16_SINT:
     case DXGI_FORMAT_R32_UINT:
-    case DXGI_FORMAT_R32_SINT:
     case DXGI_FORMAT_R8G8_UINT:
-    case DXGI_FORMAT_R8G8_SINT:
     case DXGI_FORMAT_R16_UINT:
-    case DXGI_FORMAT_R16_SINT:
     case DXGI_FORMAT_R8_UINT:
+        return IntegerFormatKind::Uint;
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+    case DXGI_FORMAT_R32G32B32_SINT:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_SINT:
     case DXGI_FORMAT_R8_SINT:
-        return true;
+        return IntegerFormatKind::Sint;
     default:
-        return false;
+        return IntegerFormatKind::None;
     }
+}
+
+inline bool IsIntegerUmaSrvFormat(DXGI_FORMAT fmt) noexcept
+{
+    return ClassifyIntegerUmaSrvFormat(fmt) != IntegerFormatKind::None;
+}
+
+// Encoded buffer stride core: integer kind bits in 31:30 (00 float/raw,
+// 10 UINT, 11 SINT) over a masked element byte count. Callers select the
+// byte count (structured stride or typed element size); raw views bypass
+// this core and carry plain byte stride 1 with no kind bits.
+inline constexpr UINT EncodeBufferStride(IntegerFormatKind kind, UINT elementBytes) noexcept
+{
+    const UINT kindBits = kind == IntegerFormatKind::Uint ? (1u << 31u)
+                        : kind == IntegerFormatKind::Sint ? ((1u << 31u) | (1u << 30u))
+                        : 0u;
+    return (elementBytes & stride_layout::structuredStrideMask) | kindBits;
 }
 
 inline bool IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT createFmt, DXGI_FORMAT scarlettFmt) noexcept

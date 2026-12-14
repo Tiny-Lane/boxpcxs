@@ -841,6 +841,25 @@ uint32_t ConsoleTriangleVertexStride(const OwnedGeometry& geometry) noexcept
     return geometry.indexFormat == kConsoleMeshletIndexFormat ? stride & ~0x8000u : stride;
 }
 
+// Keep an explicitly empty slot at its guest ordinal with zero primitives.
+// A failed conversion of a nonempty geometry must instead fail the BLAS.
+bool AppendEmptyGeometry(const OwnedGeometry& g, std::vector<D3D12_RAYTRACING_GEOMETRY_DESC>& out)
+{
+    if (g.isTriangles ? (g.vertexCount || g.indexCount) : g.aabbCount != 0ull) return false;
+    D3D12_RAYTRACING_GEOMETRY_DESC desc{};
+    desc.Flags = static_cast<D3D12_RAYTRACING_GEOMETRY_FLAGS>(g.flags & 0x3u);
+    if (g.isTriangles) {
+        desc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        desc.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        desc.Triangles.VertexBuffer.StrideInBytes = 12ull;
+    } else {
+        desc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
+        desc.AABBs.AABBs.StrideInBytes = sizeof(D3D12_RAYTRACING_AABB);
+    }
+    out.push_back(desc);
+    return true;
+}
+
 struct OwnedBuildRequest {
     uint64_t destVa = 0ull;
     uint64_t sourceVa = 0ull;
@@ -1698,14 +1717,15 @@ public:
             if (FAILED(CopyXboxGeometries(inp, geoms))) return;
             hostGeoms.reserve(geoms.size());
             for (const auto& g : geoms) {
+                if (AppendEmptyGeometry(g, hostGeoms)) continue;
                 if (g.isTriangles) {
                     const DXGI_FORMAT vfmt = MapConsoleVertexFormat(g.vertexFormat);
-                    if (DxrVertexAlignment(vfmt) == 0ull || g.vertexCount == 0u) continue;
+                    if (DxrVertexAlignment(vfmt) == 0ull || g.vertexCount == 0u) return;
                     const DXGI_FORMAT ifmtRaw = MapConsoleIndexFormat(g.indexFormat);
                     DXGI_FORMAT ifmt = DXGI_FORMAT_UNKNOWN;
                     UINT icount = 0u;
                     if (g.indexCount > 0u) {
-                        if (ifmtRaw != DXGI_FORMAT_R16_UINT && ifmtRaw != DXGI_FORMAT_R32_UINT) continue;
+                        if (ifmtRaw != DXGI_FORMAT_R16_UINT && ifmtRaw != DXGI_FORMAT_R32_UINT) return;
                         ifmt = (g.indexFormat == kConsoleMeshletIndexFormat)
                             ? DXGI_FORMAT_R16_UINT
                             : DXGI_FORMAT_R32_UINT;
@@ -1725,7 +1745,7 @@ public:
                             : ConsoleTriangleVertexStride(g);
                     hostGeoms.push_back(d);
                 } else {
-                    if (g.aabbBytes == 0ull) continue;
+                    if (g.aabbBytes == 0ull) return;
                     D3D12_RAYTRACING_GEOMETRY_DESC d{};
                     d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
                     d.Flags = static_cast<D3D12_RAYTRACING_GEOMETRY_FLAGS>(g.flags & 0x3u);
@@ -1792,15 +1812,24 @@ public:
         ScopedExternalNativeComputePass pass(recording.notifier.Get());
         scList->NotifyIndirectClampBarrierOrWrite(nullptr, /*marksUnrestoredDefaultWrite=*/false);
         const std::span<const OwnedBuildRequest> orderedRequests(requests);
+        // Do not let a TLAS consume an older BLAS at the same address
+        // when a geometry failed to convert on this command list.
+        const auto buildRun = [&](std::span<const OwnedBuildRequest> run) {
+            const HRESULT hr = ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4, run);
+            if (FAILED(hr)) {
+                scList->RecordFailure("XboxBvhBuilder::BuildBatched2", 0u, _ReturnAddress(), hr, numDescs);
+            }
+            return SUCCEEDED(hr);
+        };
         size_t blasStart = 0u;
         for (size_t i = 0u; i < orderedRequests.size(); ++i) {
             const auto& req = orderedRequests[i];
             if (!req.isTlas) continue;
-            ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4, orderedRequests.subspan(blasStart, i - blasStart));
+            if (!buildRun(orderedRequests.subspan(blasStart, i - blasStart))) return;
             ExecuteTlasBuild(dev.Get(), dev5.Get(), scList, list4, req);
             blasStart = i + 1u;
         }
-        ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4, orderedRequests.subspan(blasStart));
+        buildRun(orderedRequests.subspan(blasStart));
     }
     catch (...) {
     }
@@ -3218,12 +3247,16 @@ private:
                                 : CompactionCapture{};
         HRESULT result = S_OK;
         for (const auto& req : batch) {
-            if (req.destVa == 0ull || req.geometries.empty()) continue;
+            if (req.geometries.empty()) continue;
+            if (!req.destVa) {
+                result = E_INVALIDARG;
+                break;
+            }
             const HRESULT hr = ExecuteSingleBlas(device, dev5, scList, list4, req,
                 leasedUavBuffers, buildBarriers, uploadPage, indexUploadPage, scratchPage,
                 (req.flags & flags) == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
                     ? &compaction : nullptr);
-            if (req.isRehydrate && FAILED(hr)) {
+            if (FAILED(hr)) {
                 result = hr;
                 break;
             }
@@ -3455,7 +3488,9 @@ private:
         };
 
         uint64_t geomsSkippedHere = 0ull;
+        uint64_t validGeomsHere = 0ull;
         for (const auto& g : req.geometries) {
+            if (AppendEmptyGeometry(g, hostGeoms)) continue;
             const size_t fixupMark = fixups.size();
             const size_t indexStageMark = cookedIndices.size();
             auto skipGeometry = [&]() noexcept {
@@ -3650,6 +3685,7 @@ private:
                     }
                 }
                 hasGpuCookedIndices |= d.Triangles.IndexBuffer != 0ull;
+                ++validGeomsHere;
                 hostGeoms.push_back(d);
             } else {
                 if (g.aabbBytes == 0ull || g.aabbStart < 0x10000ull) {
@@ -3692,6 +3728,7 @@ private:
                     cpuStage.insert(cpuStage.end(), tmp.begin(), tmp.end());
                     fixups.push_back(StageFixup{hostGeoms.size(), StageFixup::Field::Aabb, stageOff});
                 }
+                ++validGeomsHere;
                 hostGeoms.push_back(d);
             }
         }
@@ -3700,15 +3737,16 @@ private:
             blasGeomsSkippedCount_.fetch_add(geomsSkippedHere, std::memory_order_relaxed);
         }
 
-        if (hostGeoms.empty()) {
-            blasEmptySkipCount_.fetch_add(1ull, std::memory_order_relaxed);
+        if (geomsSkippedHere || validGeomsHere == 0ull) {
+            if (!validGeomsHere) blasEmptySkipCount_.fetch_add(1ull, std::memory_order_relaxed);
+            // Do not publish a partial BLAS or renumber subsequent slots.
             // Transition any sanitized buffers back to COMMON before returning.
             for (ID3D12Resource* res : sanitizedUavToRead) {
                 const D3D12_RESOURCE_BARRIER b = translated_detail::MakeTransitionBarrier(
                     res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                 list4->ResourceBarrier(1u, &b);
             }
-            return req.isRehydrate ? DXGI_ERROR_NOT_CURRENTLY_AVAILABLE : S_OK;
+            return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
         }
 
         if (!cpuStage.empty()) {
@@ -3938,7 +3976,7 @@ private:
             std::unique_lock<std::shared_mutex> lock(asMutex_);
             StoreAsLocked(device, req.destVa, std::move(destEntry));
         }
-        blasGeomsBuiltCount_.fetch_add(static_cast<uint64_t>(hostGeoms.size()), std::memory_order_relaxed);
+        blasGeomsBuiltCount_.fetch_add(validGeomsHere, std::memory_order_relaxed);
         if (doRefit) {
             blasRefitCount_.fetch_add(1ull, std::memory_order_relaxed);
         } else if (req.isRehydrate) {

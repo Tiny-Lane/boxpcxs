@@ -863,7 +863,7 @@ public:
         const UINT stride=EncodeBufferStride(desc.Format,desc.Buffer.StructureByteStride,raw);
         if (preserved && preserved!=stride) return preserved;
         return !raw && !desc.Buffer.StructureByteStride && !desc.Buffer.CounterOffsetInBytes &&
-               desc.Format!=DXGI_FORMAT_UNKNOWN && (stride&stride_layout::elementBytes)
+               desc.Format!=DXGI_FORMAT_UNKNOWN && stride_layout::ElementBytes(stride)
             ? stride|stride_layout::typedUav : stride;
     }
 

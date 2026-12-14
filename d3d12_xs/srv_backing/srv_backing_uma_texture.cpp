@@ -1,5 +1,6 @@
 #include "../scarlett_srv_backing.h"
 #include "../scarlett_gpu_written_tracker.h"
+#include "../memory/scarlett_backing_budget.h"
 #include "../core/queue_state/queue_state_internal.h"
 #include "../core/uma/uma_budget_trim.h"
 
@@ -337,22 +338,36 @@ struct UmaTextureLifecycleHelper {
         return UmaTextureCoherencyCache::Instance().Lookup(resource, current) && current.titleAddr == titleAddr;
     }
 
+    // Ownership is pointer-keyed. Install retirement before publishing
+    // the proof, including when registration later fails or loses a race.
+    static void RecordUploadedContent(ID3D12Resource* resource) noexcept
+    {
+        if (SUCCEEDED(ScarlettBackingBudgetTag::AttachGpuWriteTracking(resource))) {
+            GpuWrittenResourceTracker::Instance().MarkCpuOwned(resource);
+        }
+    }
+
     // Cross-VA content sharing is only sound when every later independent
     // write is observable: the XCRDAPI write-notification channel must be
-    // connected, and the candidate must not be GPU-written or under an
-    // unproven migration ownership. Same-VA reloads and kept-only hits are
-    // exempt at the call sites because their refresh paths already observe
-    // writes directly.
+    // connected, and the candidate must have explicit proven CPU ownership
+    // (tracked, not GPU-written, not under an unproven migration ownership).
+    // An untracked or forgotten candidate reports Unknown in the strict
+    // view and is rejected; the legacy QueryOwnership CpuOwned default
+    // must not admit it. Same-VA reloads and kept-only hits are exempt at
+    // the call sites because their refresh paths already observe writes
+    // directly.
     static bool CrossVaContentSharingProven(ID3D12Resource* candidate) noexcept
     {
         if (!candidate) return false;
         auto& xcrdapiTracker = XcrdapiDirtyRangeTracker::Instance();
         xcrdapiTracker.DrainThrottled();
         if (!xcrdapiTracker.IsConnected()) return false;
-        auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
-        if (gpuTracker.HasUnprovenMigrationOwnership(candidate)) return false;
-        return gpuTracker.QueryOwnership(candidate).ownership ==
-            pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned;
+        // The strict snapshot includes the migration check under the
+        // same tracker lock as the written ranges and upload proof.
+        const auto ownership = GpuWrittenResourceTracker::Instance().QueryOwnershipStrict(candidate);
+        return ownership.tracked && ownership.cpuOwnershipProven &&
+            ownership.ownership ==
+                pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned;
     }
 
     // Releases a content binding acquired moments earlier when the sharing
@@ -518,7 +533,7 @@ struct UmaTextureLifecycleHelper {
         if (hasContentDigest) {
             auto& store = TextureContentStore::Instance();
             const bool vaKeyed = newContentKey.clampedTitleAddr != 0ull;
-            std::shared_ptr<HostedUmaTexture> candidate;
+            Microsoft::WRL::ComPtr<ID3D12Resource> candidate;
             bool kept = false;
             if ((vaKeyed || (store.PeekByContentKey(newContentKey, candidate, kept) && kept)) &&
                 store.AcquireByContentKey(newContentKey, req.curFrame, newHosted, reusedWasKept)) {
@@ -573,6 +588,9 @@ struct UmaTextureLifecycleHelper {
             uint64_t oldDigestLo = 0ull, oldDigestHi = 0ull;
             const bool canGpuCopyOverlap =
                 req.cohEntry.uploaded && (!isGrowth || isProdUp) && hasContentDigest &&
+                // A matching CPU digest cannot vouch for an overlap that
+                // the GPU has modified since the original upload.
+                GpuWrittenResourceTracker::Instance().QueryOwnershipStrict(req.oldResource).cpuOwnershipProven &&
                 HashResidentMipRange128(req.fullLayout, req.newResolvedVa, oldBaseMip,
                                         req.effectiveMips, oldDigestLo, oldDigestHi) &&
                 TextureContentStore::Instance().HasIndexedContent(
@@ -713,6 +731,12 @@ struct UmaTextureLifecycleHelper {
             }
             upUploadedOk = true;
             provenSourceMapping = validateSampledSourceMapping();
+            // Same provenance rule as initial creation: only a texture
+            // about to be content-indexed for other VAs is marked CPU-owned.
+            if (hasContentDigest && !upHasZeroSubres &&
+                (req.newBaseMip != 0u || provenSourceMapping.Valid())) {
+                RecordUploadedContent(upgradedTex.Get());
+            }
             // Registration stays unconditional so kept parking works without
             // write-notification proof; cross-VA admission is gated on acquire.
             // A full-range key admits other VAs, so it requires the proven
@@ -1435,23 +1459,22 @@ struct UmaTextureLifecycleHelper {
                 bool wasKept = false;
                 bool acquiredContent = false;
                 for (int attempt = 0; attempt < 3 && !acquiredContent; ++attempt) {
-                    std::shared_ptr<HostedUmaTexture> candidate;
+                    Microsoft::WRL::ComPtr<ID3D12Resource> candidate;
                     bool candidateWasKept = false;
-                    if (!TextureContentStore::Instance().PeekByContentKey(contentKey, candidate, candidateWasKept) ||
-                        !candidate || !candidate->resource) {
+                    if (!TextureContentStore::Instance().PeekByContentKey(contentKey, candidate, candidateWasKept)) {
                         break;
                     }
                     if (!candidateWasKept && contentKey.clampedTitleAddr == 0ull &&
-                        !CrossVaContentSharingProven(candidate->resource.Get())) {
+                        !CrossVaContentSharingProven(candidate.Get())) {
                         break;
                     }
                     if (!TextureContentStore::Instance().AcquireByContentKey(contentKey, curFrame, reusedHosted, wasKept) ||
                         !reusedHosted || !reusedHosted->resource) {
                         break;
                     }
-                    if (reusedHosted == candidate) {
-                        acquiredContent = true;
-                    } else if (wasKept || contentKey.clampedTitleAddr != 0ull ||
+                    // Even the same resource can go from kept to live
+                    // or lose its CPU proof between Peek and Acquire.
+                    if (wasKept || contentKey.clampedTitleAddr != 0ull ||
                         CrossVaContentSharingProven(reusedHosted->resource.Get())) {
                         acquiredContent = true;
                     } else {
@@ -1702,6 +1725,12 @@ struct UmaTextureLifecycleHelper {
             hasContentDigest && fullyUploadedClean && uploadedMinMip == allocatedBaseMip;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedSuperseded;
         UINT64 droppedSupersededBytes = 0ull;
+        // An exactly uploaded texture is content-addressable by other VAs,
+        // so record its verified CPU-upload provenance before indexing it.
+        // Untouched candidates stay untracked and fail cross-VA admission.
+        if (exactContentUploaded) {
+            RecordUploadedContent(created.Get());
+        }
         // Registration stays unconditional so kept parking works without
         // write-notification proof; cross-VA admission is gated on acquire.
         auto newHosted = TextureContentStore::Instance().RegisterNewHosted(

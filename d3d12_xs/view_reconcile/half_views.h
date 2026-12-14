@@ -3,11 +3,9 @@
 #include "common.h"
 #include "format_tables.h"
 #include "half_views_types.h"
+#include "../srv_backing/srv_backing_formats.h"
 
 namespace pc_compat {
-
-// Matches ScarlettDescriptorBridge::EncodeBufferStride ABI kind bits.
-inline constexpr UINT kHalfViewStrideUnsignedIntFlag = 1u << 31u;
 
 enum class HalfViewFormatKind : uint8_t {
     NotApplicable = 0u,
@@ -72,22 +70,23 @@ struct HalfViewReinterpretInfo {
     return HalfViewFormatKind::InexactConversion;
 }
 
-// Encoded stride entry (element byte width | VIEW_INTEGER unsigned flag) for a
-// half-view unsigned typed buffer format.
+// Encoded stride entry (element byte width | UINT kind bits) for a
+// half-view unsigned typed buffer format, composed by the srv_backing
+// core. Only the whitelisted unsigned formats below are encodable here.
 [[nodiscard]] inline constexpr UINT EncodeHalfViewUnsignedBufferStride(DXGI_FORMAT fmt) noexcept
 {
     switch (fmt) {
     case DXGI_FORMAT_R16G16B16A16_UINT:
-        return 8u | kHalfViewStrideUnsignedIntFlag;
+        return srv_backing::EncodeBufferStride(srv_backing::IntegerFormatKind::Uint, 8u);
     case DXGI_FORMAT_R16G16_UINT:
     case DXGI_FORMAT_R10G10B10A2_UINT:
     case DXGI_FORMAT_R8G8B8A8_UINT:
-        return 4u | kHalfViewStrideUnsignedIntFlag;
+        return srv_backing::EncodeBufferStride(srv_backing::IntegerFormatKind::Uint, 4u);
     case DXGI_FORMAT_R16_UINT:
     case DXGI_FORMAT_R8G8_UINT:
-        return 2u | kHalfViewStrideUnsignedIntFlag;
+        return srv_backing::EncodeBufferStride(srv_backing::IntegerFormatKind::Uint, 2u);
     case DXGI_FORMAT_R8_UINT:
-        return 1u | kHalfViewStrideUnsignedIntFlag;
+        return srv_backing::EncodeBufferStride(srv_backing::IntegerFormatKind::Uint, 1u);
     default:
         return 0u;
     }

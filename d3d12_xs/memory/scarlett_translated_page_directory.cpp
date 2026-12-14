@@ -1161,6 +1161,7 @@ HRESULT ScarlettTranslatedPageDirectory::InstallConfig(
     }
     Impl& m = *impl_;
     std::lock_guard<std::mutex> lock(m.mutex);
+    if (m.shuttingDown) return E_NOT_VALID_STATE;
     if (m.initialized || (lazy && m.configuredLazy)) {
         return S_OK;
     }
@@ -1212,6 +1213,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     Impl& m = *impl_;
     std::vector<PendingTitleBufferRegistration> droppedPending;
     std::unique_lock<std::mutex> lock(m.mutex);
+    if (m.shuttingDown) return; // A retiring heap lease may reenter teardown.
     m.runtimeWiringReady.store(false, std::memory_order_release);
     m.shuttingDown = true;
     m.arenaGrowthCv.notify_all();
@@ -1222,8 +1224,16 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.materializeError = S_OK;
     droppedPending = TakePendingTitleBuffers(&m);
 
-    m.heaps.clear();
+    // Invalidate all readers before dropping the mutex. A lease may
+    // release the last heap reference and call back into the directory.
+    // Extract one node at a time so teardown needs no allocation.
     m.ClearFastHeapCacheLocked();
+    while (!m.heaps.empty()) {
+        auto retired = m.heaps.extract(m.heaps.begin());
+        lock.unlock();
+        retired.mapped().leaseKeepAlive.Reset();
+        lock.lock();
+    }
     m.transferRecorderPool.Clear();
     m.uploadStagingPool.Clear();
     m.readbackSlabPool.Clear();
@@ -1463,6 +1473,9 @@ try
     }
     Impl& m = *impl_;
     std::lock_guard<std::mutex> lock(m.mutex);
+    if (m.shuttingDown) {
+        return E_NOT_VALID_STATE;
+    }
     if (!m.initialized && m.configuredLazy) {
         const HRESULT matHr = m.MaterializeLocked();
         if (FAILED(matHr)) {
@@ -1521,9 +1534,21 @@ void ScarlettTranslatedPageDirectory::UnregisterHeap(ID3D12DescriptorHeap* visib
     if (!impl_ || !visibleHeap) {
         return;
     }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->heaps.erase(visibleHeap);
-    impl_->RemoveFastHeapCacheLocked(visibleHeap);
+    Microsoft::WRL::ComPtr<IUnknown> leaseToRelease;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        const auto it = impl_->heaps.find(visibleHeap);
+        if (it == impl_->heaps.end()) {
+            return;
+        }
+        // Move the lease out before erasing so its teardown (bridge pool
+        // locks, possible final native heap release) runs below, after the
+        // directory mutex is released, while the registration and the
+        // fast-cache entry are already removed under the lock.
+        leaseToRelease = std::move(it->second.leaseKeepAlive);
+        impl_->heaps.erase(it);
+        impl_->RemoveFastHeapCacheLocked(visibleHeap);
+    }
 }
 
 bool ScarlettTranslatedPageDirectory::RegisterTitleBuffer(

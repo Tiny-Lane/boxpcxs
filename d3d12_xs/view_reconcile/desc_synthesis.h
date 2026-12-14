@@ -2,6 +2,8 @@
 
 #include "format_tables.h"
 
+#include <type_traits>
+
 namespace pc_compat {
 
 namespace view_reconcile_detail {
@@ -212,7 +214,8 @@ inline bool TryComputeRawBufferViewRange(
     }
     const UINT64 startBytes = firstElement * elemBytes;
     const UINT64 spanBytes = static_cast<UINT64>(numElements) * elemBytes;
-    if (spanBytes == 0ull) {
+    // The products can each fit while the exclusive end wraps.
+    if (spanBytes == 0ull || startBytes > UINT64_MAX - spanBytes) {
         return false;
     }
     UINT64 rawDwords = 0ull;
@@ -235,6 +238,175 @@ inline bool TryComputeRawBufferViewRange(
     outNeedsOffsetZeroShadow =
         ((startBytes & 15ull) != 0ull) ||
         (allowTypedAndUnalignedSpan && (spanBytes & 3ull) != 0ull);
+    return true;
+}
+
+// Shared SRV/UAV raw-buffer view shells built on TryComputeRawBufferViewRange
+// above. Per-type differences are confined to compile-time branches: the
+// buffer dimension and RAW flag enums, SRV Shader4ComponentMapping, and UAV
+// CounterOffsetInBytes validation/zeroing. Raw-twin construction omits UAV
+// counters because D3D12 RAW UAVs forbid them.
+template <typename DescT>
+inline bool IsBufferDesc(const DescT& desc) noexcept
+{
+    constexpr bool uav = std::is_same_v<DescT, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
+    if constexpr (uav) {
+        return desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER;
+    } else {
+        return desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER;
+    }
+}
+
+template <typename DescT>
+inline constexpr UINT RawBufferFlagValue() noexcept
+{
+    if constexpr (std::is_same_v<DescT, D3D12_UNORDERED_ACCESS_VIEW_DESC>) {
+        return static_cast<UINT>(D3D12_BUFFER_UAV_FLAG_RAW);
+    } else {
+        return static_cast<UINT>(D3D12_BUFFER_SRV_FLAG_RAW);
+    }
+}
+
+template <typename DescT>
+inline bool RawBufferViewRequiresShadow(const DescT& desc) noexcept
+{
+    return IsBufferDesc(desc) &&
+        (static_cast<UINT>(desc.Buffer.Flags) & RawBufferFlagValue<DescT>()) != 0u &&
+        (desc.Buffer.FirstElement & 3ull) != 0ull;
+}
+
+template <typename DescT>
+inline bool TryConvertStructuredBufferDescToRaw(DescT& desc) noexcept
+{
+    constexpr bool uav = std::is_same_v<DescT, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
+    if (!IsBufferDesc(desc) ||
+        (static_cast<UINT>(desc.Buffer.Flags) & RawBufferFlagValue<DescT>()) != 0u) {
+        return false;
+    }
+    if constexpr (uav) {
+        if (desc.Buffer.CounterOffsetInBytes != 0ull) {
+            return false;
+        }
+    }
+    UINT64 startBytes = 0ull;
+    UINT64 spanBytes = 0ull;
+    bool needsShadow = false;
+    if (!TryComputeRawBufferViewRange(
+            desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
+            desc.Buffer.StructureByteStride, /*isRaw=*/false, /*allowTypedAndUnalignedSpan=*/false,
+            startBytes, spanBytes, needsShadow) ||
+        needsShadow) {
+        return false;
+    }
+    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    desc.Buffer.FirstElement = startBytes / 4ull;
+    desc.Buffer.NumElements = static_cast<UINT>(spanBytes / 4ull);
+    desc.Buffer.StructureByteStride = 0u;
+    if constexpr (uav) {
+        desc.Buffer.CounterOffsetInBytes = 0ull;
+        desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    } else {
+        desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    }
+    return true;
+}
+
+template <typename DescT>
+inline bool TryComputeRawBufferDescRange(
+    const DescT& desc,
+    bool allowTypedAndUnalignedSpan,
+    UINT64& outStartBytes,
+    UINT64& outSpanBytes,
+    bool& outNeedsOffsetZeroShadow) noexcept
+{
+    constexpr bool uav = std::is_same_v<DescT, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
+    bool invalid = !IsBufferDesc(desc);
+    if constexpr (uav) {
+        // The non-twin range keeps the no-counter precondition; the raw twin
+        // (allowTypedAndUnalignedSpan) deliberately drops the counter.
+        if (!allowTypedAndUnalignedSpan && desc.Buffer.CounterOffsetInBytes != 0ull) {
+            invalid = true;
+        }
+    }
+    if (invalid) {
+        outStartBytes = 0ull;
+        outSpanBytes = 0ull;
+        outNeedsOffsetZeroShadow = false;
+        return false;
+    }
+    return TryComputeRawBufferViewRange(
+        desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
+        desc.Buffer.StructureByteStride,
+        (static_cast<UINT>(desc.Buffer.Flags) & RawBufferFlagValue<DescT>()) != 0u,
+        allowTypedAndUnalignedSpan,
+        outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow);
+}
+
+template <typename DescT>
+inline DescT MakeOffsetZeroRawBufferDesc(
+    UINT64 spanBytes,
+    UINT componentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) noexcept
+{
+    constexpr bool uav = std::is_same_v<DescT, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
+    DescT desc{};
+    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    if constexpr (uav) {
+        desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    } else {
+        desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        desc.Shader4ComponentMapping = SanitizeShader4ComponentMapping(componentMapping);
+    }
+    desc.Buffer.FirstElement = 0ull;
+    desc.Buffer.NumElements = MakeRawBufferNumElements(spanBytes);
+    desc.Buffer.StructureByteStride = 0u;
+    if constexpr (uav) {
+        desc.Buffer.CounterOffsetInBytes = 0ull;
+        desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    } else {
+        desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    }
+    return desc;
+}
+
+template <typename DescT>
+inline bool IsExplicitEmptyRawBufferDesc(const DescT& desc) noexcept
+{
+    constexpr bool uav = std::is_same_v<DescT, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
+    bool empty = IsBufferDesc(desc) &&
+        desc.Buffer.NumElements == 0u &&
+        static_cast<UINT>(desc.Buffer.Flags) == RawBufferFlagValue<DescT>() &&
+        desc.Format == DXGI_FORMAT_R32_TYPELESS &&
+        desc.Buffer.StructureByteStride == 0u;
+    if constexpr (uav) {
+        empty = empty && desc.Buffer.CounterOffsetInBytes == 0ull;
+    }
+    return empty;
+}
+
+template <typename DescT>
+inline bool TryBuildRawTwinBufferDesc(
+    const DescT& srcDesc,
+    DescT& outRawDesc,
+    UINT64& outStartBytes,
+    UINT64& outSpanBytes,
+    bool& outNeedsOffsetZeroShadow) noexcept
+{
+    constexpr bool uav = std::is_same_v<DescT, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
+    outRawDesc = {};
+    if (!TryComputeRawBufferDescRange(srcDesc, /*allowTypedAndUnalignedSpan=*/true,
+            outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow)) {
+        return false;
+    }
+    UINT componentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    if constexpr (!uav) {
+        componentMapping = srcDesc.Shader4ComponentMapping;
+    }
+    if (outNeedsOffsetZeroShadow) {
+        outRawDesc = MakeOffsetZeroRawBufferDesc<DescT>((outSpanBytes + 3ull) & ~3ull, componentMapping);
+        return true;
+    }
+    outRawDesc = MakeOffsetZeroRawBufferDesc<DescT>(outSpanBytes, componentMapping);
+    outRawDesc.Buffer.FirstElement = outStartBytes / 4ull;
     return true;
 }
 

@@ -14,28 +14,7 @@ namespace pc_compat {
 // structured EncodeBufferStride before calling this helper.
 inline bool TryConvertStructuredBufferUavToRaw(D3D12_UNORDERED_ACCESS_VIEW_DESC& desc) noexcept
 {
-    if (desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER ||
-        (desc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u ||
-        desc.Buffer.CounterOffsetInBytes != 0ull) {
-        return false;
-    }
-    UINT64 startBytes = 0ull;
-    UINT64 spanBytes = 0ull;
-    bool needsShadow = false;
-    if (!view_reconcile_detail::TryComputeRawBufferViewRange(
-            desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
-            desc.Buffer.StructureByteStride, /*isRaw=*/false, /*allowTypedAndUnalignedSpan=*/false,
-            startBytes, spanBytes, needsShadow) ||
-        needsShadow) {
-        return false;
-    }
-    desc.Format = DXGI_FORMAT_R32_TYPELESS;
-    desc.Buffer.FirstElement = startBytes / 4ull;
-    desc.Buffer.NumElements = static_cast<UINT>(spanBytes / 4ull);
-    desc.Buffer.StructureByteStride = 0u;
-    desc.Buffer.CounterOffsetInBytes = 0ull;
-    desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    return true;
+    return view_reconcile_detail::TryConvertStructuredBufferDescToRaw(desc);
 }
 
 // Compute the byte range [startBytes, startBytes + spanBytes) of a StructuredBuffer or
@@ -47,32 +26,14 @@ inline bool TryComputeRawBufferUavRange(
     UINT64& outSpanBytes,
     bool& outNeedsOffsetZeroShadow) noexcept
 {
-    if (desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER ||
-        desc.Buffer.CounterOffsetInBytes != 0ull) {
-        outStartBytes = 0ull;
-        outSpanBytes = 0ull;
-        outNeedsOffsetZeroShadow = false;
-        return false;
-    }
-    return view_reconcile_detail::TryComputeRawBufferViewRange(
-        desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
-        desc.Buffer.StructureByteStride,
-        (desc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u,
-        /*allowTypedAndUnalignedSpan=*/false,
+    return view_reconcile_detail::TryComputeRawBufferDescRange(
+        desc, /*allowTypedAndUnalignedSpan=*/false,
         outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow);
 }
 
 inline D3D12_UNORDERED_ACCESS_VIEW_DESC MakeOffsetZeroRawUavDesc(UINT64 spanBytes) noexcept
 {
-    D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
-    desc.Format = DXGI_FORMAT_R32_TYPELESS;
-    desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    desc.Buffer.FirstElement = 0ull;
-    desc.Buffer.NumElements = view_reconcile_detail::MakeRawBufferNumElements(spanBytes);
-    desc.Buffer.StructureByteStride = 0u;
-    desc.Buffer.CounterOffsetInBytes = 0ull;
-    desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    return desc;
+    return view_reconcile_detail::MakeOffsetZeroRawBufferDesc<D3D12_UNORDERED_ACCESS_VIEW_DESC>(spanBytes);
 }
 
 // Only used with a null pResource and null pCounterResource, never a one-DWORD slice of a live buffer.
@@ -83,10 +44,7 @@ inline D3D12_UNORDERED_ACCESS_VIEW_DESC MakeNullRawBufferUavDesc() noexcept
 
 inline bool IsExplicitEmptyRawBufferView(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc) noexcept
 {
-    return desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
-        desc.Buffer.NumElements == 0u && desc.Buffer.Flags == D3D12_BUFFER_UAV_FLAG_RAW &&
-        desc.Format == DXGI_FORMAT_R32_TYPELESS && desc.Buffer.StructureByteStride == 0u &&
-        desc.Buffer.CounterOffsetInBytes == 0ull;
+    return view_reconcile_detail::IsExplicitEmptyRawBufferDesc(desc);
 }
 
 // Compute the byte range [startBytes, startBytes + spanBytes) for ANY buffer UAV
@@ -98,17 +56,8 @@ inline bool TryComputeRawTwinBufferUavRange(
     UINT64& outSpanBytes,
     bool& outNeedsOffsetZeroShadow) noexcept
 {
-    if (desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
-        outStartBytes = 0ull;
-        outSpanBytes = 0ull;
-        outNeedsOffsetZeroShadow = false;
-        return false;
-    }
-    return view_reconcile_detail::TryComputeRawBufferViewRange(
-        desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
-        desc.Buffer.StructureByteStride,
-        (desc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u,
-        /*allowTypedAndUnalignedSpan=*/true,
+    return view_reconcile_detail::TryComputeRawBufferDescRange(
+        desc, /*allowTypedAndUnalignedSpan=*/true,
         outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow);
 }
 
@@ -119,17 +68,8 @@ inline bool TryBuildRawTwinBufferUavDesc(
     UINT64& outSpanBytes,
     bool& outNeedsOffsetZeroShadow) noexcept
 {
-    outRawDesc = {};
-    if (!TryComputeRawTwinBufferUavRange(srcDesc, outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow)) {
-        return false;
-    }
-    if (outNeedsOffsetZeroShadow) {
-        outRawDesc = MakeOffsetZeroRawUavDesc((outSpanBytes + 3ull) & ~3ull);
-        return true;
-    }
-    outRawDesc = MakeOffsetZeroRawUavDesc(outSpanBytes);
-    outRawDesc.Buffer.FirstElement = outStartBytes / 4ull;
-    return true;
+    return view_reconcile_detail::TryBuildRawTwinBufferDesc(
+        srcDesc, outRawDesc, outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow);
 }
 
 inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(

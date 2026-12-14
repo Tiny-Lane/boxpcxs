@@ -28,17 +28,28 @@ public:
     };
 
     // Unified CPU/GPU data ownership state for tracked Desktop resources.
+    // Unknown is additive (existing values keep their numeric semantics):
+    // the resource has no live tracker entry, or its entry was forgotten.
+    // QueryOwnershipStrict returns it for such resources; the legacy
+    // QueryOwnership view maps them to CpuOwned with tracked=false so
+    // pre-existing consumers keep their established behaviour.
     enum class ResourceOwnership : uint8_t {
         CpuOwned = 0u,
         GpuPartial = 1u,
         GpuWhole = 2u,
+        Unknown = 3u,
     };
 
     struct OwnershipSnapshot {
-        ResourceOwnership ownership = ResourceOwnership::CpuOwned;
+        ResourceOwnership ownership = ResourceOwnership::Unknown;
         uint64_t writeEpoch = 0ull;
         uint64_t readbackPublishEpoch = 0ull;
         bool rangeWritten = false;
+        // A live (non-forgotten) entry exists for the resource.
+        bool tracked = false;
+        // Only a verified CPU publication can establish ownership.
+        // Clearing recorder-side hazards alone is not a publication.
+        bool cpuOwnershipProven = false;
     };
 
     struct DiagSnapshot {
@@ -164,6 +175,7 @@ public:
                 entry.hasGpuRoSubranges = false;
                 entry.cachedGpuRoXmemGen = 0ull;
                 entry.gpuRoRanges.clear();
+                entry.cpuOwnershipProven.store(false, std::memory_order_relaxed);
             }
         } catch (...) {
         }
@@ -262,6 +274,30 @@ public:
     void AdvanceWriteEpoch(ID3D12Resource* native) noexcept
     {
         if (native) RecordWrite(native, 0ull, 0ull);
+    }
+
+    // Records that the caller verified the latest content originated from
+    // a CPU upload (or an equivalent CPU-side publication) and that no
+    // GPU-written range is recorded for the resource. This is the explicit
+    // proof QueryOwnershipStrict consumers require; merely creating an
+    // entry (title span, alias source, RO probe) does not set it. A
+    // forgotten entry is never proven. Acquires only the shard lock.
+    void MarkCpuOwned(ID3D12Resource* native) noexcept
+    {
+        if (!native) {
+            return;
+        }
+        Shard& shard = ShardFor(native);
+        AcquireSRWLockExclusive(&shard.lock);
+        try {
+            auto& entry = GetOrCreateEntryLocked(shard, native);
+            const bool proven = !entry.forgotten && !entry.wholeResource && entry.ranges.empty();
+            entry.cpuOwnershipProven.store(proven, std::memory_order_relaxed);
+            entry.cpuPublicationEpoch = unknownWriteEpoch_.load(std::memory_order_acquire);
+        } catch (...) {
+            InvalidateUnknownWrites();
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
     }
 
     // The twin registry holds its own lock across registration. Tracker
@@ -810,6 +846,10 @@ public:
         return epoch;
     }
 
+    // Legacy ownership view kept for pre-existing consumers: an untracked
+    // or forgotten resource reports CpuOwned, but tracked=false and
+    // cpuOwnershipProven=false distinguish it from proven CPU ownership.
+    // Consumers that need proof must use QueryOwnershipStrict.
     [[nodiscard]] OwnershipSnapshot QueryOwnership(
         const ID3D12Resource* native,
         UINT64 offset = 0ull,
@@ -817,10 +857,12 @@ public:
     {
         OwnershipSnapshot out{};
         if (!native || totalTracked_.load(std::memory_order_relaxed) == 0u) {
+            out.ownership = ResourceOwnership::CpuOwned;
             return out;
         }
         const Shard& shard = ShardFor(native);
         if (shard.count.load(std::memory_order_acquire) == 0u) {
+            out.ownership = ResourceOwnership::CpuOwned;
             return out;
         }
         const UINT64 end = (bytes > UINT64_MAX - offset) ? UINT64_MAX : (offset + bytes);
@@ -830,6 +872,7 @@ public:
             const Entry& e = it->second;
             out.writeEpoch = e.writeEpoch.load(std::memory_order_acquire);
             out.readbackPublishEpoch = e.readbackPublishEpoch;
+            out.tracked = !e.forgotten;
             if (e.wholeResource) {
                 out.ownership = ResourceOwnership::GpuWhole;
                 out.rangeWritten = (bytes > 0ull);
@@ -840,9 +883,34 @@ public:
                         [](UINT64 value, const ByteRange& r) noexcept { return value < r.end; });
                     out.rangeWritten = (first != e.ranges.end() && first->begin < end);
                 }
+            } else {
+                out.ownership = ResourceOwnership::CpuOwned;
+                if (out.tracked) {
+                    out.cpuOwnershipProven =
+                        e.cpuOwnershipProven.load(std::memory_order_relaxed) &&
+                        !e.migrationOwnershipUnproven.load(std::memory_order_relaxed) &&
+                        e.cpuPublicationEpoch == unknownWriteEpoch_.load(std::memory_order_acquire);
+                }
             }
+        } else {
+            out.ownership = ResourceOwnership::CpuOwned;
         }
         ReleaseSRWLockShared(&shard.lock);
+        return out;
+    }
+
+    // Strict ownership view: untracked and forgotten resources report
+    // Unknown instead of the legacy CpuOwned default. Admission decisions
+    // that require proof must use this view (and cpuOwnershipProven).
+    [[nodiscard]] OwnershipSnapshot QueryOwnershipStrict(
+        const ID3D12Resource* native,
+        UINT64 offset = 0ull,
+        UINT64 bytes = UINT64_MAX) const noexcept
+    {
+        auto out = QueryOwnership(native, offset, bytes);
+        if (!out.tracked) {
+            out.ownership = ResourceOwnership::Unknown;
+        }
         return out;
     }
 
@@ -1029,6 +1097,7 @@ public:
                 it->second.gpuRoChecked = false;
                 it->second.hasGpuRoSubranges = false;
                 it->second.gpuRoRanges.clear();
+                it->second.cpuOwnershipProven.store(false, std::memory_order_relaxed);
             } else {
                 EraseEntryLocked(shard, it);
             }
@@ -1058,6 +1127,9 @@ private:
         bool gpuRoChecked = false;
         bool hasGpuRoSubranges = false;
         std::atomic<bool> migrationOwnershipUnproven{false};
+        std::atomic<bool> cpuOwnershipProven{false};
+        // An unlocated write invalidates earlier upload proofs across shards.
+        uint64_t cpuPublicationEpoch = 0ull;
     };
 
 #ifdef _MSC_VER
@@ -1270,6 +1342,8 @@ private:
     // Monotonically advances entry.writeEpoch (safe under either shared or exclusive shard lock).
     void AdvanceEntryWriteEpochLocked(Entry& entry) noexcept
     {
+        // Includes tiled writes and epoch-only GPU content changes.
+        entry.cpuOwnershipProven.store(false, std::memory_order_relaxed);
         const uint64_t newEpoch = NextWriteEpoch();
         uint64_t prev = entry.writeEpoch.load(std::memory_order_relaxed);
         while (prev < newEpoch && !entry.writeEpoch.compare_exchange_weak(

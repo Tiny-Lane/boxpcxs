@@ -20,21 +20,15 @@
 #include <vector>
 
 namespace pc_compat {
-namespace {
-
-constexpr std::array<unsigned char, 16> kHashPtConstructBvh4 = {
-    0xA7, 0xC7, 0xC9, 0xF8, 0xFD, 0xD4, 0x7D, 0x2B, 0x05, 0x21, 0x08, 0xF0, 0x8F, 0x19, 0xA9, 0xD0};
-constexpr std::array<unsigned char, 16> kHashConstructBvh4 = {
-    0x91, 0xCC, 0xA6, 0x4E, 0x97, 0x2B, 0xA7, 0xB9, 0xEB, 0x12, 0x6E, 0x12, 0xF3, 0x80, 0x66, 0xDC};
-
-} // namespace
 
 ScarlettTranslatedPageDirectory::BvhBuildOutput FindSlotMemoryBvhBuildOutput(
-    const scarlett_compute::ComputeCommandRecording& recording) noexcept
+    const scarlett_compute::ComputeCommandRecording& recording, UINT headerBytes) noexcept
 {
     const auto& pso = recording.ActivePso();
-    if (!pso || !pso->hasHash || !pso->translatedPlan ||
-        (pso->shaderHash != kHashConstructBvh4 && pso->shaderHash != kHashPtConstructBvh4)) {
+    if (!pso || !pso->hasHash || !pso->translatedPlan) {
+        return {};
+    }
+    if (!headerBytes) {
         return {};
     }
     const auto& plan = *pso->translatedPlan;
@@ -54,7 +48,7 @@ ScarlettTranslatedPageDirectory::BvhBuildOutput FindSlotMemoryBvhBuildOutput(
     if (!hasAddressLo || !hasAddressHi) {
         return {};
     }
-    return {output.titleVa, pso->shaderHash == kHashPtConstructBvh4 ? 128u : 64u};
+    return {output.titleVa, headerBytes};
 }
 
 } // namespace pc_compat

@@ -354,10 +354,14 @@ public:
 
     // Register one reserved run per heap. The caller must keep the heap alive
     // and retire all recorded uses before unregistering it or reusing its slots.
+    // The stored leaseKeepAlive keeps the native heap and its reserved slot run
+    // alive until UnregisterHeap or Shutdown releases the registration.
     HRESULT RegisterHeapRun(const HeapRunAllocation& run) noexcept;
-    // Retires one heap registration and its fast-cache entry. Production
-    // heaps live until Shutdown clears the registry; this entry exists so
-    // tests can simulate per-heap retirement and same-address reuse.
+    // Retires one heap registration and its fast-cache entry, releasing the
+    // stored lease outside the directory mutex. Idempotent: unregistering an
+    // unknown or already-retired heap is a no-op, so a heap owner release
+    // path may call it unconditionally at final release. After it returns,
+    // the same native heap pointer may be registered again.
     void UnregisterHeap(ID3D12DescriptorHeap* visibleHeap) noexcept;
 
     bool RegisterTitleBuffer(
@@ -447,6 +451,6 @@ private:
 // Returns the output of a known BVH4 constructor that uses the shader page
 // directory to write its header. The caller must exclude indirect dispatches.
 [[nodiscard]] ScarlettTranslatedPageDirectory::BvhBuildOutput FindSlotMemoryBvhBuildOutput(
-    const scarlett_compute::ComputeCommandRecording& recording) noexcept;
+    const scarlett_compute::ComputeCommandRecording& recording, UINT headerBytes) noexcept;
 
 } // namespace pc_compat

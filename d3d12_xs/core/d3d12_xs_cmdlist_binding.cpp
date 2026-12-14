@@ -1,3 +1,4 @@
+#include "../../common/title_hooks_abi.h"
 #include "d3d12_xs_internal.h"
 #include "cmdlist_telemetry.h"
 #include "gpu_pass_profiler.h"
@@ -380,9 +381,9 @@ bool binding_detail::MatchesNativeViews(
                 // A four-byte stride alone cannot distinguish FLOAT from
                 // UINT. Match the actual view and the component mapping.
                 const auto encoded=resolved.view.encodedStride;
-                const bool compatible=(encoded&stride_layout::typedSrv) && (view.floatChannels ?
-                    FloatBufferFormat(desc.Format,encoded&~stride_layout::typedSrv,view.floatChannels) :
-                    desc.Format==DXGI_FORMAT_R32_UINT && (encoded&stride_layout::elementBytes)==view.stride);
+                const bool compatible=stride_layout::IsTypedSrv(encoded) && (view.floatChannels ?
+                    FloatBufferFormat(desc.Format,stride_layout::WithoutTypedSrv(encoded),view.floatChannels) :
+                    desc.Format==DXGI_FORMAT_R32_UINT && stride_layout::ElementBytes(encoded)==view.stride);
                 if (!compatible || !desc.Buffer.NumElements || desc.Buffer.StructureByteStride ||
                     desc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_NONE ||
                     desc.Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) return false;
@@ -410,7 +411,7 @@ bool binding_detail::MatchesNativeViews(
                 if (!TryBuildRawTwinBufferSrvDesc(desc,rawDesc,startBytes,spanBytes,needsShadow) ||
                     needsShadow) return false;
                 if (!view.stride ||
-                    (resolved.view.encodedStride&stride_layout::elementBytes)!=view.stride ||
+                    stride_layout::ElementBytes(resolved.view.encodedStride)!=view.stride ||
                     rawDesc.Format!=DXGI_FORMAT_R32_TYPELESS || rawDesc.Buffer.StructureByteStride ||
                     rawDesc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_RAW || (rawDesc.Buffer.FirstElement&3) ||
                     !rawDesc.Buffer.NumElements || UINT64{rawDesc.Buffer.NumElements}*4<view.bytes ||
@@ -512,9 +513,9 @@ bool binding_detail::MatchesNativeViews(
                     continue;
                 }
                 const bool compatible=view.floatChannels ?
-                    FloatBufferFormat(desc.Format,stride&~stride_layout::typedUav,view.floatChannels) :
+                    FloatBufferFormat(desc.Format,stride_layout::WithoutTypedUav(stride),view.floatChannels) :
                     desc.Format==DXGI_FORMAT_R32_UINT &&
-                    (stride&~(0xc0000000u|stride_layout::typedUav))==view.stride;
+                    stride_layout::WithoutKindBitsAndTypedUav(stride)==view.stride;
                 if (desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER || !compatible ||
                     desc.Buffer.StructureByteStride || desc.Buffer.CounterOffsetInBytes ||
                     desc.Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_NONE || !desc.Buffer.NumElements)
@@ -833,8 +834,15 @@ bool TryRecordTranslatedComputeOptimized(
     // CPU completion observation is only telemetry. Traversal can consume a
     // prior GPU build in the same recording and can fault in mapped nodes.
     const bool bvhTraversalEnabled = self->bvhRaytracingActive;
-    const bool tracksBvhBuild = !execIn.isIndirect && self->bvhRaytracingActive &&
-        self->translatedPageDirectory && IsBvh4Constructor(*activePso);
+    UINT headerBytes = 0;
+    if (!execIn.isIndirect && self->bvhRaytracingActive && self->translatedPageDirectory &&
+        activePso->hasHash) {
+        const auto* hooks = BoxPcXsLoadTitleHooksFromEnv();
+        if (BOXPCXS_TITLE_HOOK_HAS(hooks, bvhHeaderBytes))
+            headerBytes = hooks->bvhHeaderBytes(activePso->shaderHash.data());
+    }
+    // The page-directory decoder supports only these header layouts.
+    const bool tracksBvhBuild = headerBytes == 64u || headerBytes == 128u;
     const bool needsBindlessUmaRefresh = prep
         ? prep->needsBindlessUmaRefresh
         : pc_compat::translated_shader_cache::NeedsBindlessHeapUmaRefresh(plan.cs.featureMask);
@@ -1282,7 +1290,7 @@ bool TryRecordTranslatedComputeOptimized(
         memReq.dispatchKind = dispatchKind;
         memReq.recordingReferences = std::addressof(self->slotMemoryReferences);
         if (tracksBvhBuild) {
-            memReq.bvhOutput = pc_compat::FindSlotMemoryBvhBuildOutput(self->computeRecording);
+            memReq.bvhOutput = pc_compat::FindSlotMemoryBvhBuildOutput(self->computeRecording, headerBytes);
             if (memReq.bvhOutput.titleAddress != 0ull) {
                 memReq.bvhCompletion = &slotMemoryBvhCompletion;
             }

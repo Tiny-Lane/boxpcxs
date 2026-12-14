@@ -5767,11 +5767,11 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     CHECK(rejectAabb(3ull, UINT64_MAX - 7ull)); // Last element span cannot be represented.
     CHECK(rejectAabb(D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE + 1ull, stride));
     CHECK(rejectAabb(2ull, stride + 1ull));
-    const auto rejectBuild = [&](auto call) {
+    const auto rejectBuild = [&](auto call, HRESULT expected = HRESULT_FROM_WIN32(ERROR_NOACCESS)) {
         Recording invalid;
         CHECK(invalid.Open(fixture, type));
         call(invalid.list.get());
-        CHECK(ScarlettCommandList::Close(invalid.list.get()) == unreadable);
+        CHECK(ScarlettCommandList::Close(invalid.list.get()) == expected);
         return true;
     };
     const hwrt::XboxBatchedBuildDesc2 legalEntry{valid, 0u, 0u, nullptr, {}};
@@ -5781,6 +5781,20 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     CHECK(rejectBuild([&](ScarlettCommandList* list) {
         api->buildSingle(list, reinterpret_cast<const hwrt::XboxBuildDesc*>(inaccessible), 0u, nullptr);
     }));
+    // A malformed nonempty slot may not turn into a degenerate hitless
+    // triangle or let the remaining valid geometry publish a partial BLAS.
+    const hwrt::XboxGeometryDesc invalidTriangle{0u, 0u, {
+        0ull, 0ull, 3ull << 32u, 0ull, guestPackedVertices, 6ull}};
+    const hwrt::XboxGeometryDesc validTriangle{0u, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, {
+        0ull, static_cast<UINT64>(DXGI_FORMAT_R16G16B16A16_FLOAT) << 32u,
+        3ull << 32u, 0ull, guestPackedVertices, 6ull}};
+    const std::array mixed{invalidTriangle, validTriangle};
+    auto invalidBlas = legalEntry;
+    invalidBlas.desc.inputs = {1u, 0u, 2u, 0u, reinterpret_cast<UINT64>(mixed.data())};
+    const auto builtBefore = hwrt::SnapshotHwRtTelemetry().blasBuilds;
+    CHECK(rejectBuild([&](ScarlettCommandList* list) { api->buildBatched2(list, 1u, &invalidBlas); },
+                      DXGI_ERROR_NOT_CURRENTLY_AVAILABLE));
+    CHECK(hwrt::SnapshotHwRtTelemetry().blasBuilds == builtBefore);
     auto badPostbuild = legalEntry;
     badPostbuild.numPostbuildInfoDescs = 1u;
     badPostbuild.postbuildInfoDescs = reinterpret_cast<const hwrt::XboxPostbuildDesc*>(inaccessible);
@@ -5873,9 +5887,7 @@ bool RunHwRtBatchInputValidationGpuOracle(ID3D12Device& device)
     build.desc.inputs.flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
     auto independent = legalEntry;
     independent.desc.destVa = thirdBlas;
-    hwrt::XboxGeometryDesc packedTriangles{0u, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, {
-        0ull, static_cast<UINT64>(DXGI_FORMAT_R16G16B16A16_FLOAT) << 32u, 3ull << 32u,
-        0ull, guestPackedVertices, 6ull}};
+    const auto& packedTriangles = validTriangle;
     auto packedBuild = legalEntry;
     packedBuild.desc.destVa = packedBlas;
     packedBuild.desc.inputs = {1u, 0u, 1u, 0u, reinterpret_cast<UINT64>(&packedTriangles)};

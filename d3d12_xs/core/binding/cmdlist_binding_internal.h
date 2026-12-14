@@ -312,9 +312,6 @@ struct OptResolvedTableInfo {
     const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr;
 };
 
-bool IsBvh4Constructor(
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& pso) noexcept;
-
 using OptDirectUavShadowTable = OptComputeListState::DirectUavShadowTable;
 
 [[nodiscard]] HRESULT CollectAndSyncOptUavShadows(

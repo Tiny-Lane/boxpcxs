@@ -133,14 +133,14 @@ public:
         return true;
     }
 
-    // Lookup without binding. Pair with an identity check after
-    // AcquireByContentKey when reuse must be gated on candidate state.
+    // Pin the native object under the store lock. Holding just the
+    // hosted entry cannot protect its movable resource from eviction.
     bool PeekByContentKey(
         const TextureContentKey& key,
-        std::shared_ptr<HostedUmaTexture>& outHosted,
+        Microsoft::WRL::ComPtr<ID3D12Resource>& outResource,
         bool& outWasKept) noexcept
     {
-        outHosted.reset();
+        outResource.Reset();
         outWasKept = false;
         if (!key.owner) return false;
         pc_compat::SrwSharedGuard guard(lock_);
@@ -148,7 +148,7 @@ public:
         if (it == byContent_.end() || !it->second || !it->second->resource) {
             return false;
         }
-        outHosted = it->second;
+        outResource = it->second->resource;
         outWasKept = it->second->inKept ||
             it->second->activeBindings.load(std::memory_order_acquire) == 0u;
         return true;
