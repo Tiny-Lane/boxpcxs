@@ -935,36 +935,6 @@ def _extract_fsr_xbox_stats(
     return out
 
 
-_TRANSLATED_PACK_KEYS: Tuple[str, ...] = (
-    "loaded",
-    "entries",
-    "csCreated",
-    "csFailed",
-    "vsPsCreated",
-    "msPsCreated",
-    "rejFeat",
-    "misses",
-    "vsPsFailed",
-    "msPsFailed",
-    "libHits",
-    "msAtt",
-    "csRecorded",
-    "csSkipped",
-    "gfxIdx",
-    "gfxInst",
-    "gfxMesh",
-    "gfxSkip",
-    "gfxNoOv",
-)
-
-_TRANSLATED_INDIRECT_KEYS: Tuple[str, ...] = (
-    "indDraw",
-    "indIdx",
-    "indDisp",
-    "indMesh",
-    "indSkip",
-)
-
 _TRANSLATED_SKIP_BREAKDOWN_KEYS: Tuple[str, ...] = (
     "rec",
     "pend",
@@ -1083,15 +1053,11 @@ def _extract_translated_stats(
     out: Dict[str, Any] = {
         "available": bool(pack_d or skip_d or ind_skip_d or diag_3d_d),
     }
-    for key in _TRANSLATED_PACK_KEYS:
-        val = _first_int(pack_d, (key,))
-        if val is not None:
-            out[key] = val
-    # boxpcxs emits indirect counters inside [pc_compat][translated_pack_telemetry].
-    for key in _TRANSLATED_INDIRECT_KEYS:
-        val = _first_int(pack_d, (key,))
-        if val is not None:
-            out[key] = val
+    # Preserve the numeric counters of archived captures without assuming
+    # the current runtime emits a translated pack or runs a prewarm stage.
+    for key, value in pack_d.items():
+        if key not in out and isinstance(value, (int, float)) and not isinstance(value, bool):
+            out[key] = int(value)
 
     skip_breakdown: Dict[str, int] = {}
     for key in _TRANSLATED_SKIP_BREAKDOWN_KEYS:
@@ -1552,11 +1518,7 @@ def analyze_verify_dir(
     arena_refresh_telemetry = telemetry.get("arena_refresh_telemetry") if isinstance(telemetry.get("arena_refresh_telemetry"), dict) else {}
     recording_workload = telemetry.get("recording_workload") if isinstance(telemetry.get("recording_workload"), dict) else {}
     a06_maint_pass = telemetry.get("a06_maint_pass") if isinstance(telemetry.get("a06_maint_pass"), dict) else {}
-    pso_prewarm = {
-        k: telemetry[k]
-        for k in ("compute_prewarm", "graphics_prewarm", "menu_prewarm", "pso_pipeline_telemetry")
-        if isinstance(telemetry.get(k), dict) and telemetry[k]
-    }
+    pso = telemetry.get("pso_pipeline_telemetry")
     fsr_xbox_stats = _extract_fsr_xbox_stats(
         telemetry,
         [telemetry_text, report_text, runtime_text, launcher_log_text],
@@ -1663,7 +1625,7 @@ def analyze_verify_dir(
         "arena_refresh_telemetry": arena_refresh_telemetry,
         "recording_workload": recording_workload,
         "a06_maint_pass": a06_maint_pass,
-        "pso_prewarm": pso_prewarm,
+        "pso_pipeline_telemetry": pso if isinstance(pso, dict) else {},
         "translated_stats": translated_stats,
         "descriptor_pool_stats": descriptor_pool_stats,
         "fsr_xbox_stats": fsr_xbox_stats,
@@ -1721,7 +1683,7 @@ def format_console_report(report: Dict[str, Any]) -> str:
     arena_ref = report.get("arena_refresh_telemetry", {})
     rec_work = report.get("recording_workload", {})
     a06_maint = report.get("a06_maint_pass", {})
-    pso_prewarm = report.get("pso_prewarm", {})
+    pso = report.get("pso_pipeline_telemetry", {})
     proc_mem = report.get("process_memory", {})
     fsr_stats = report.get("fsr_xbox_stats", {})
     vram = report.get("vram_peak", {})
@@ -1985,53 +1947,23 @@ def format_console_report(report: Dict[str, Any]) -> str:
             f"matDecode={_fmt_num(raw_desc_work.get('matDecode'))} | "
             f"matVisit={_fmt_num(raw_desc_work.get('matVisit'))}"
         )
-    if isinstance(pso_prewarm, dict) and pso_prewarm:
-        cp = pso_prewarm.get("compute_prewarm", {})
-        gp = pso_prewarm.get("graphics_prewarm", {})
-        mp = pso_prewarm.get("menu_prewarm", {})
-        pw_parts: List[str] = []
-        if isinstance(cp, dict) and cp:
-            pw_parts.append(f"cs={_fmt_num(cp.get('ready'))}/{_fmt_num(cp.get('queued'))}(fail={_fmt_num(cp.get('failed'))})")
-        if isinstance(gp, dict) and gp:
-            pw_parts.append(
-                f"gfx={_fmt_num(gp.get('ready'))}/{_fmt_num(gp.get('queued'))}"
-                f"(stale={_fmt_num(gp.get('stale'))},fail={_fmt_num(gp.get('failed'))})"
-            )
-        if isinstance(mp, dict) and mp:
-            pw_parts.append(
-                f"menu={mp.get('state', '?')}/{mp.get('reason', '?')}"
-                f"(cached={_fmt_num(mp.get('cached'))},comp={_fmt_num(mp.get('compiled'))},"
-                f"ms={_fmt_num(mp.get('elapsedMs'))})"
-            )
-        if isinstance(rec_work, dict) and rec_work:
-            pw_parts.append(f"csRec={_fmt_num(rec_work.get('nativeCsTotal'))}")
-            pw_parts.append(f"gfxRec={_fmt_num(rec_work.get('nativeGfxDirect'))}")
-        if pw_parts:
-            lines.append("  PREWARM  : " + " | ".join(pw_parts))
+    if isinstance(pso, dict) and pso:
+        hits = pso.get("hits")
+        hits = hits if isinstance(hits, dict) else {}
+        lines.append(
+            f"  PSO      : warm={_fmt_num(pso.get('warm'))} | serving={_fmt_num(pso.get('serving'))} | "
+            f"load={_fmt_num(hits.get('load'))} | dedup={_fmt_num(hits.get('dedup'))} | "
+            f"miss={_fmt_num(hits.get('miss'))} | coalesced={_fmt_num(hits.get('coalesced'))}"
+        )
+    # Recording counters are valid even if the device has no pipeline library.
+    if isinstance(rec_work, dict) and rec_work:
+        lines.append(
+            f"  RECORD   : csTotal={_fmt_num(rec_work.get('nativeCsTotal'))} | "
+            f"gfxDirect={_fmt_num(rec_work.get('nativeGfxDirect'))} | "
+            f"gfxIndirectChunks={_fmt_num(rec_work.get('nativeGfxIndirectChunks'))} | "
+            f"csIndirectChunks={_fmt_num(rec_work.get('nativeCsIndirectChunks'))}"
+        )
     if isinstance(tr_stats, dict) and tr_stats.get("available"):
-        if any(tr_stats.get(k) is not None for k in (_TRANSLATED_PACK_KEYS + _TRANSLATED_INDIRECT_KEYS)):
-            lines.append(
-                f"  TR_PACK  : loaded={_fmt_num(tr_stats.get('loaded'))} | "
-                f"entries={_fmt_num(tr_stats.get('entries'))} | "
-                f"cs={_fmt_num(tr_stats.get('csCreated'))}/{_fmt_num(tr_stats.get('csFailed'))} | "
-                f"vsPs={_fmt_num(tr_stats.get('vsPsCreated'))} | "
-                f"msPs={_fmt_num(tr_stats.get('msPsCreated'))} | "
-                f"csRecorded={_fmt_num(tr_stats.get('csRecorded'))}"
-            )
-            lines.append(
-                f"  TR_GFX   : gfxIdx={_fmt_num(tr_stats.get('gfxIdx'))} | "
-                f"gfxInst={_fmt_num(tr_stats.get('gfxInst'))} | "
-                f"gfxMesh={_fmt_num(tr_stats.get('gfxMesh'))} | "
-                f"gfxSkip={_fmt_num(tr_stats.get('gfxSkip'))} | "
-                f"gfxNoOv={_fmt_num(tr_stats.get('gfxNoOv'))}"
-            )
-            lines.append(
-                f"  TR_IND   : indDraw={_fmt_num(tr_stats.get('indDraw'))} | "
-                f"indIdx={_fmt_num(tr_stats.get('indIdx'))} | "
-                f"indDisp={_fmt_num(tr_stats.get('indDisp'))} | "
-                f"indMesh={_fmt_num(tr_stats.get('indMesh'))} | "
-                f"indSkip={_fmt_num(tr_stats.get('indSkip'))}"
-            )
         skips = tr_stats.get("skip_breakdown", {})
         if isinstance(skips, dict) and skips:
             nz = [f"{k}={_fmt_num(v)}" for k, v in skips.items() if isinstance(v, (int, float)) and v > 0]

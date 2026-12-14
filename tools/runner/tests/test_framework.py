@@ -191,6 +191,7 @@ class BoxPcXsTestFrameworkTests(unittest.TestCase):
             report = generate_report(run_dir)
 
             self.assertEqual(report["scenario"]["workload"]["queue_handoffs"], 3)
+            self.assertEqual(set(report["runs"]), {"pc", "xbox-cold", "xbox-warm"})
             markdown = (run_dir / "report.md").read_text(encoding="utf-8")
             self.assertIn("| alias_errors | 0 |", markdown)
             self.assertIn("| queue_handoffs | 3 |", markdown)

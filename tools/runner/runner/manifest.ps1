@@ -1,7 +1,7 @@
 # Reject inherited settings from retired tools at the child boundary. These
 # names never select a backend or a path and are restored after launch.
 $retiredRunnerInputs = @('PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK', 'PC_COMPAT_SHADER_TRANSCODER',
-    'PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB')
+    'PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB', 'PC_COMPAT_D3D12_MENU_PREWARM')
 
 function Read-RunnerManifest([string]$Path) {
     $fullPath = (Resolve-Path -LiteralPath $Path).ProviderPath
@@ -50,7 +50,8 @@ function Resolve-TargetEnvironment {
         return $result
     }
     foreach ($entry in $EnvMap.PSObject.Properties) {
-        if ($Values.ContainsKey($entry.Name)) {
+        # Filter destinations once for passive, active and hook-log mappings.
+        if ($Values.ContainsKey($entry.Name) -and $entry.Value -notin $retiredRunnerInputs) {
             $result[[string]$entry.Value] = [string]$Values[$entry.Name]
         }
     }

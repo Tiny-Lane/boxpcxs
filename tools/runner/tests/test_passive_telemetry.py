@@ -494,8 +494,10 @@ class TelemetryReportTests(unittest.TestCase):
             "[pc_compat][arena_refresh_telemetry] initialRead4k=100 existingRead4k=50 "
             "journal(ok=12 fail=3 clean=4) submitJournal(ok=5 fail=1 clean=2) us(read=1000 sync=200)\n"
             "[pc_compat][raw_descriptor_work] srvStaged=400 matHistoryHit=300 matDecode=120 matVisit=110\n"
-            "[pc_compat][compute_prewarm] queued=50 ready=50 failed=0\n"
-            "[pc_compat][graphics_prewarm] queued=80 ready=79 stale=1 failed=0\n"
+            "[pc_compat][pso_pipeline_telemetry] warm=1 serving=0 shards=2 "
+            "hits(load=19 dedup=11 store=2 miss=4 coalesced=3) dedupActive=1\n"
+            "[pc_compat][recording_workload] gfxAttempts=12 csAttempts=1000 indirectAttempts=2 "
+            "nativeGfxDirect=11 nativeCsTotal=1000 nativeGfxIndirectChunks=3 nativeCsIndirectChunks=0\n"
             "[pc_compat][frame_stats_3d_wait] frames_3d=10 gpu_frame_avg_ms=12.50 gpu_active_avg_ms=8.25 gpu_busy_pct=66.0\n"
             "[pc_compat][a06_maint_pass] passes=100 wallUs=200000 maxUs=993396 "
             "idleStagingTrim=5/1.25MB keptTrim=2/0.50MB retDrain=3/0.25MB "
@@ -525,13 +527,15 @@ class TelemetryReportTests(unittest.TestCase):
             self.assertEqual(rep["phase_profile"]["compute_us_per_dispatch"], 500.0)
             self.assertEqual(rep["phase_profile"]["compute_subphase"]["tblUma"]["total_ms"], 200.0)
             self.assertEqual(rep["arena_refresh_telemetry"]["journal"]["ok"], 12)
-            self.assertEqual(rep["pso_prewarm"]["graphics_prewarm"]["stale"], 1)
+            self.assertEqual(rep["pso_pipeline_telemetry"]["hits"]["coalesced"], 3)
             rendered = format_console_report(rep)
             self.assertIn("CS_SUBPH :", rendered)
             self.assertIn("UMA_BUF  :", rendered)
             self.assertIn("ARENA_REF:", rendered)
             self.assertIn("RAW_DESC :", rendered)
-            self.assertIn("PREWARM  :", rendered)
+            self.assertIn("PSO      : warm=1 | serving=0 | load=19 | dedup=11 | miss=4 | coalesced=3", rendered)
+            self.assertIn("RECORD   : csTotal=1,000 | gfxDirect=11 | gfxIndirectChunks=3 | csIndirectChunks=0", rendered)
+            self.assertIn("RECORD   :", format_console_report({**rep, "pso_pipeline_telemetry": {}}))
             self.assertIn("gpuBusy=66.0%", rendered)
             self.assertIn("bindlessAttr(rel=3,unrel=5,unk=2,mis=10)", rendered)
             self.assertIn("summaryAttr(rel=7,unrel=11,unk=1)", rendered)

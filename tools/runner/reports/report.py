@@ -19,7 +19,7 @@ from validators.validate_run import (  # noqa: E402
     read_text,
 )
 
-RUN_STAGES = ("pc", "xbox-cold", "prewarm", "gfx-prewarm", "xbox-warm")
+RUN_STAGES = ("pc", "xbox-cold", "xbox-warm")
 FENCE = chr(96) * 3
 TICK = chr(96)
 
@@ -237,8 +237,6 @@ def generate_report(run_dir: Path, baseline_dir: Path | None = None) -> dict[str
                 "translated_3d_diag",
                 "recording_workload",
                 "a06_maint_pass",
-                "compute_prewarm",
-                "graphics_prewarm",
                 "pso_pipeline_telemetry",
                 "frame_stats_all",
                 "frame_stats_3d",

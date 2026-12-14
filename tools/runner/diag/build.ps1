@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 
 $resolvedRoot = $BoxPcXsRoot
 if (-not $resolvedRoot) { $resolvedRoot = $env:BOXPCXS_ROOT }
-if (-not $resolvedRoot) { $resolvedRoot = Join-Path $PSScriptRoot '..\..\boxpcxs' }
+if (-not $resolvedRoot) { $resolvedRoot = Join-Path $PSScriptRoot '..\..\..' }
 if (-not (Test-Path -LiteralPath $resolvedRoot -PathType Container)) {
     throw "BoxPCXS root not found: $resolvedRoot"
 }

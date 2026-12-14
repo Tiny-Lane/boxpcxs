@@ -22,3 +22,11 @@ $empty = Resolve-TargetEnvironment -EnvMap $null -Values $values
 if ($empty.Count -ne 0) {
     throw 'Missing env_map must not inject hardcoded target environment variables.'
 }
+
+$filtered = Resolve-TargetEnvironment -EnvMap ([pscustomobject]@{
+    mode = 'pc_compat_d3d12_menu_prewarm'
+    hook_log = 'TARGET_HOOK_LOG'
+}) -Values $values
+if ($filtered.Count -ne 1 -or $filtered.TARGET_HOOK_LOG -ne $values.hook_log) {
+    throw 'A retired destination must not be injected through env_map.'
+}

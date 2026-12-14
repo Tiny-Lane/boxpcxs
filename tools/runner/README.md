@@ -35,14 +35,14 @@ environment takes precedence. Set `PC_COMPAT_XCRDAPI_BCPACK_CACHE=0` to
 disable caching for a run. Passive playtests of mapped titles use the same
 launcher and manifest.
 
-## Profiles
+## Active demo profile defaults
 
-| Profile | Phase Profile | Shader Audit | XMem Audit | Trace | D3D12 Debug |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| `Release` | 0 | 0 | 0 | 0 | 0 |
-| `Performance` | 1 | 0 | 0 | 0 | 0 |
-| `Diagnostic` | 1 | 1 | 1 | 0 | 0 |
-| `Debug` | 1 | 1 | 1 | 0 | 1 |
+| Profile | Phase Profile | XMem Audit | Trace | D3D12 Debug |
+| --- | :---: | :---: | :---: | :---: |
+| `Release` | 0 | 0 | 0 | 0 |
+| `Performance` | 1 | 0 | 0 | 0 |
+| `Diagnostic` | 1 | 1 | 0 | 0 |
+| `Debug` | 1 | 1 | 0 | 1 |
 
 Mapped titles can collect frame telemetry during ordinary play. Set
 `PC_COMPAT_D3D12_PHASE_PROFILE=1` for CPU phase timings or
@@ -58,7 +58,7 @@ python -m unittest discover -s tests -v
 pwsh -NoProfile -File diag/build.ps1
 
 # Run an active demo benchmark / validation suite
-pwsh -NoProfile -File run.ps1 -Manifest ../xbox-voxel-demo-runner/runner-manifest.json -SkipHost -Mode uma-heavy-stress -Profile Performance
+pwsh -NoProfile -File run.ps1 -Manifest ../../../xbox-voxel-demo-runner/runner-manifest.json -SkipHost -Mode uma-heavy-stress -Profile Performance
 
 # Launch or play a mapped GDKX title from its runner-manifest.json
 pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action play
@@ -71,6 +71,7 @@ pwsh -NoProfile -File run.ps1 -Manifest path/to/runner-manifest.json -Action ana
 ```
 
 Only runtime-native PSO caches are supported. Use `-SkipHost` for a PC-only run. Only a successful host run establishes guest coverage.
+
 ### Isolated visual runtime check
 
 Run the read-only check against an explicit private component folder:
@@ -107,4 +108,4 @@ package, title hooks, or presets.
 - [Tiny-Lane/boxpcxs](https://github.com/Tiny-Lane/boxpcxs) -- generic C++20 Xbox Series X|S (Scarlett / GDKX) to Windows x64 runtime compatibility layer
 - [Tiny-Lane/xbox-voxel-demo](https://github.com/Tiny-Lane/xbox-voxel-demo) -- pure Windows/Xbox Scarlett deterministic 3D voxel workload and stress benchmark
 - [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner) -- declarative `runner-manifest.json` and cooperative `BoxPcXsTitleHooksV1` adapter for `xbox-voxel-demo`
-- [Tiny-Lane/vicebox](https://github.com/Tiny-Lane/vicebox) -- Americas (`game_scarlett_master.exe` v1.0.2.1) runtime hooks (`BoxPcXsTitleHooksV1`), WPF launcher GUI, and title manifest
+- [Tiny-Lane/vicebox](https://github.com/Tiny-Lane/vicebox) -- Americas (`game_scarlett_master.exe` v1.0.2.1) runtime hooks (`BoxPcXsTitleHooksV1`) and title manifest

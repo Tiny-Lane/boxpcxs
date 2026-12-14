@@ -297,9 +297,7 @@ if ($manifestKind -in @('passive_title', 'mapped_title')) {
     }
     $passiveMappedEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map') -Values $passiveValues
     foreach ($entry in $passiveMappedEnv.GetEnumerator()) {
-        if ($entry.Key -notin $retiredRunnerInputs) {
-            Set-Item -Path ("Env:" + $entry.Key) -Value ([string]$entry.Value)
-        }
+        Set-Item -Path ("Env:" + $entry.Key) -Value ([string]$entry.Value)
     }
 
     $snapshot = Save-RetiredRunnerInputs
@@ -470,9 +468,7 @@ function Invoke-SingleRun([int]$IterIndex) {
     }
     $mappedTargetEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map') -Values $targetValues
     foreach ($entry in $mappedTargetEnv.GetEnumerator()) {
-        if ($entry.Key -notin $retiredRunnerInputs) {
-            $runtimeEnv[$entry.Key] = [string]$entry.Value
-        }
+        $runtimeEnv[$entry.Key] = [string]$entry.Value
     }
     foreach ($kv in $runtimeEnv.GetEnumerator()) {
         Set-Item -Path ("Env:" + $kv.Key) -Value ([string]$kv.Value)
@@ -501,10 +497,8 @@ function Invoke-SingleRun([int]$IterIndex) {
         $hookLog = Join-Path $stageDir 'hook.txt'
         $hookEnv = Resolve-TargetEnvironment -EnvMap (Get-OptionalProp $cfg 'env_map') -Values @{ hook_log = $hookLog }
         foreach ($entry in $hookEnv.GetEnumerator()) {
-            if ($entry.Key -notin $retiredRunnerInputs) {
-                Set-Item -Path ("Env:" + $entry.Key) -Value ([string]$entry.Value)
-                $envSnapshot[$entry.Key] = [string]$entry.Value
-            }
+            Set-Item -Path ("Env:" + $entry.Key) -Value ([string]$entry.Value)
+            $envSnapshot[$entry.Key] = [string]$entry.Value
         }
         if ($ArchiveFromHost) {
             Get-ChildItem -LiteralPath $hostDir -Filter 'frame*.bmp' -File -ErrorAction SilentlyContinue | Remove-Item -Force

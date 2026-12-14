@@ -481,7 +481,7 @@ if (-not $CleanupOnly) {
         throw "Expected one layout manifest matching '$layoutGlob' in $gameRoot (found $($layout.Count))."
     }
     if (-not (Test-Path -LiteralPath $diag -PathType Leaf)) {
-        throw "Diagnostic runner not found: $diag (build via boxpcxs-runner/diag/build.ps1)."
+        throw "Diagnostic runner not found: $diag (build via tools/runner/diag/build.ps1)."
     }
     $reportDir = Split-Path -Parent $report
     if ($reportDir -and -not (Test-Path -LiteralPath $reportDir -PathType Container)) {
