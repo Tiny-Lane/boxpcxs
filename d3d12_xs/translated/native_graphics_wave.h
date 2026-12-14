@@ -12,7 +12,7 @@ struct PixelFlow {
     using Emitter=compute_detail::rdna::Emitter;
     using State=compute_detail::rdna::State;
     using Predicates=std::bitset<107>;
-    struct Arm { size_t end; State incoming; Predicates conditions; };
+    struct Arm { size_t end; State incoming; Predicates conditions; bool alternate=false; };
     std::vector<Arm> arms;
     std::map<size_t,size_t> latches;
     Predicates uniform;
@@ -89,12 +89,17 @@ struct PixelFlow {
 
     bool MaskOperation(Emitter& e, UINT op)
     {
-        const UINT a=op&255, b=(op>>8)&255, dst=(op>>16)&127;
-        const auto same=[&](UINT word){return word==126 || (e.IsPredicate(word) && uniform[word]);};
-        if (e.masked || dst>106 || (!loops.empty() && dst!=106) || e.state.pendingScalar[dst] ||
-            (e.waveSize==64 && e.state.pendingScalar[dst+1]) ||
-            !same(a) || !same(b) || !e.Instruction(op)) return false;
-        uniform.set(dst);
+        const UINT a=op&255, b=(op>>8)&255, dst=(op>>16)&127, kind=(op>>23)&127;
+        // A bitwise combination of lane predicates need not be uniform.
+        // Scalar consumers such as CBRANCH_VCCZ still require that proof.
+        // Never reinterpret an arbitrary SGPR by host wave lane number.
+        const auto mask=[&](UINT word){return word==126 || word==128 || word==193 || e.IsPredicate(word);};
+        if (!mask(a) || !mask(b) || dst>106 || (!loops.empty() && dst!=106) ||
+            e.state.pendingScalar[dst] || (e.waveSize==64 && e.state.pendingScalar[dst+1])) return false;
+        if ((kind|1u)==11 && (!e.state.scc || !e.state.uniformScc || !loops.empty())) return false;
+        const bool same=(a>=126 || uniform[a]) && (b>=126 || uniform[b]);
+        if (!e.Instruction(op) || !e.IsPredicate(dst)) return false;
+        uniform.set(dst,same);
         return true;
     }
 
@@ -108,15 +113,37 @@ struct PixelFlow {
         return true;
     }
 
-    bool Branch(Emitter& e, UINT op)
+    bool Branch(Emitter& e, UINT op, bool live)
     {
-        if (e.masked || !uniform[106] || !e.IsPredicate(106)) return false;
-        const bool nonzero=(op>>16)&1;
+        const UINT kind=op>>16;
+        const bool nonzero=kind&1, scalar=kind==0xbf84 || kind==0xbf85;
+        if (e.masked && (!live || (!scalar && kind!=0xbf82))) return false;
+        if (kind==0xbf82) {
+            // A jump immediately before the false edge starts the else arm.
+            // Lower it with the state at the original split, then merge it
+            // with the completed true arm at its own forward destination.
+            const size_t target=e.pc+(op&65535);
+            if (arms.empty() || arms.back().alternate || arms.back().end!=e.pc ||
+                target<=e.pc || target>=e.code.size()/4 || (op&0x8000) ||
+                (arms.size()>1 && target>arms[arms.size()-2].end) ||
+                (!loops.empty() && target>loops.back().end)) return false;
+            auto& arm=arms.back();
+            std::swap(arm.incoming,e.state);
+            std::swap(arm.conditions,uniform);
+            arm.end=target;
+            arm.alternate=true;
+            e.body+="}else{\n";
+            return true;
+        }
+        if (scalar) {
+            if (!loops.empty() || !e.state.scc || !e.state.uniformScc || (op&0x8000)) return false;
+        } else if (!uniform[106] || !e.IsPredicate(106)) return false;
         if (!(op&0x8000)) {
             const auto target=e.pc+(op&65535);
             if (arms.size()>=8 || target>=e.code.size()/4 || !Contains(target)) return false;
             arms.push_back({target,e.state,uniform});
-            e.body+=nonzero ? "if(!mask[106]){\n" : "if(mask[106]){\n";
+            if (scalar) e.body+=nonzero ? "if(!scc){\n" : "if(scc){\n";
+            else e.body+=nonzero ? "if(!mask[106]){\n" : "if(mask[106]){\n";
             return true;
         }
         if (loops.empty() || e.pc-1!=loops.back().end ||
@@ -152,24 +179,52 @@ struct PixelFlow {
 struct PixelExecution {
     using Emitter=compute_detail::rdna::Emitter;
     PixelFlow flow;
-    enum class Scope : uint8_t { Unknown, Covered, Quad, Selected, Surviving };
+    enum class Scope : uint8_t { Unknown, Covered, Quad, Selected, Surviving, LiveQuad };
     Scope scope=Scope::Covered, beforeSelect=Scope::Unknown;
     std::array<Scope,107> saved{};
     std::bitset<256> incoming, outstanding;
     std::array<uint8_t,256> age{};
     size_t join=0;
     std::unique_ptr<compute_detail::rdna::State> bypass;
-    bool selectedVcc=false;
+    PixelFlow::Predicates selectedPredicates;
+    bool selectedVote=false;
     // A scalar nonzero test of surviving lanes is wave-wide. An empty
     // branch is equivalent to per-lane discard only if its entire path
     // is side-effect free and the other arm exports under that same mask.
     UINT survivors=UINT_MAX;
+    UINT expanded=UINT_MAX;
+    bool quadInputs=false;
     size_t emptyPath=0;
-    bool nullPath=false, nullExport=false, discarded=false;
+    bool nullPath=false, nullExport=false, discarded=false, testSurvivors=false;
+
+    // The replacement for a wave-wide early out is valid only while
+    // the same shrinking set of lanes reaches every visible export.
+    bool Live() const
+    {
+        return (scope==Scope::Surviving || scope==Scope::LiveQuad) && !nullPath && emptyPath;
+    }
+
+    // The PS primitive mask follows the FSSM user-data SGPRs. VINTRP
+    // consumes it via M0, sometimes after the scheduler moves it through
+    // a temporary. It is not a numeric root constant or a descriptor.
+    bool InitParameter(Emitter& e, UINT flags)
+    {
+        const UINT reg=flags>>16;
+        if (reg>32 || e.state.s[reg]!=compute_detail::rdna::Unknown) return false;
+        e.state.s[reg]=compute_detail::rdna::PixelParameter;
+        return true;
+    }
+
+    bool LoadParameter(const Emitter& e, UINT src) const
+    {
+        return (!e.masked || Live()) && src<106 && !e.state.pendingScalar[src] &&
+               e.state.s[src]==compute_detail::rdna::PixelParameter;
+    }
 
     bool Begin(Emitter& e)
     {
         if ((join && e.pc>join) || (emptyPath && !nullPath && e.pc>=emptyPath)) return false;
+        if (survivors!=UINT_MAX && (Mask(e,survivors)!=Scope::Surviving || !e.masked)) return false;
         if (join && e.pc==join) {
             // EXECZ may have bypassed every scalar descriptor write.
             // No such identity can escape the arm on its own.
@@ -181,22 +236,46 @@ struct PixelExecution {
         return (outstanding&e.state.v).none() && flow.Begin(e);
     }
 
-    bool Select(Emitter& e, UINT op)
+    bool Select(Emitter& e, UINT op, bool save=false)
     {
-        if (scope==Scope::Selected || outstanding.any() || survivors!=UINT_MAX || flow.Open()) return false;
+        if (scope==Scope::Selected || outstanding.any() || discarded || flow.Open() ||
+            (survivors!=UINT_MAX && !Live())) return false;
         flow.uniform.reset();
         // VGPRs written on the selected edge become available to that
         // edge only. Restore the intersection once the old EXEC returns.
         incoming=e.state.v;
         beforeSelect=scope;
         scope=Scope::Selected;
-        return e.Vector(op) && e.valid && e.masked;
+        if (!save) return e.Vector(op) && e.valid && e.masked;
+        // AND_SAVEEXEC may use the same SGPR pair as source and
+        // destination. The shared emitter snapshots SRC0 first.
+        const UINT dst=(op>>16)&127;
+        if (dst>=106 || dst==survivors || e.state.pendingScalar[dst] ||
+            (e.waveSize==64 && e.state.pendingScalar[dst+1]) ||
+            !e.IsPredicate(op&255) || !e.Instruction(op) || !e.masked) return false;
+        saved[dst]=beforeSelect;
+        return e.valid;
     }
 
     Scope Mask(const Emitter& e, UINT src) const
     {
         if (src==126) return scope;
         return src<saved.size() && e.IsPredicate(src) ? saved[src] : Scope::Unknown;
+    }
+
+    void FinishSelection(Emitter& e)
+    {
+        e.state.v&=incoming;
+        e.state.uniform&=incoming;
+        // A skipped EXECZ arm does not define a predicate for sibling
+        // lanes, even when both paths had a mask in the same SGPR pair.
+        for (UINT i=0;i<selectedPredicates.size();++i) if (selectedPredicates[i]) {
+            e.state.s[i]=compute_detail::rdna::Unknown;
+            if (e.waveSize==64) e.state.s[i+1]=compute_detail::rdna::Unknown;
+            flow.uniform.reset(i);
+        }
+        selectedPredicates.reset();
+        selectedVote=false;
     }
 
     bool Move(Emitter& e, UINT op)
@@ -207,21 +286,19 @@ struct PixelExecution {
             (dst!=126 && (dst>=106 || (e.waveSize==64 && (dst&1))))) return false;
         const auto value=src==126 ? std::string("active") : e.Mask(src);
         if (dst==126) {
-            if (contents==Scope::Surviving && (src!=survivors || !emptyPath)) return false;
+            if (survivors!=UINT_MAX && (src!=survivors || !emptyPath || testSurvivors)) return false;
             if (scope==Scope::Selected) {
                 if (beforeSelect!=contents || outstanding.any()) return false;
-                e.state.v&=incoming;
-                e.state.uniform&=incoming;
-                e.masked=false;
-                if (selectedVcc) {
-                    e.state.s[106]=e.state.s[107]=compute_detail::rdna::Unknown;
-                    selectedVcc=false;
-                }
+                FinishSelection(e);
+                e.masked=contents==Scope::Surviving;
             }
             e.body+="active="+value+";\n";
             scope=contents;
+            if (scope==Scope::Covered) quadInputs=false;
         } else {
-            if (survivors!=UINT_MAX) return false;
+            if (dst==survivors || (survivors!=UINT_MAX && !Live()) ||
+                e.state.pendingScalar[dst] || (e.waveSize==64 && e.state.pendingScalar[dst+1]))
+                return false;
             e.DefinePredicate(dst);
             flow.uniform.reset(dst);
             saved[dst]=contents;
@@ -236,15 +313,36 @@ struct PixelExecution {
         const auto a=Mask(e,src), b=Mask(e,other);
         if (join || a==Scope::Unknown || b==Scope::Unknown || a==Scope::Selected ||
             b==Scope::Selected || !e.Instruction(op)) return false;
-        if (a==Scope::Surviving || b==Scope::Surviving) {
-            if (!emptyPath || nullPath || (src!=survivors && other!=survivors) ||
+        if (expanded!=UINT_MAX) {
+            // Only the fresh WQM result, intersected with the saved
+            // whole-quad scope, may resume helper execution.
+            if (!((src==expanded && b==beforeSelect) || (other==expanded && a==beforeSelect)) ||
+                src==other) return false;
+            expanded=UINT_MAX;
+            FinishSelection(e);
+            scope=Scope::LiveQuad;
+            return true;
+        }
+        if (survivors!=UINT_MAX) {
+            if (scope==Scope::LiveQuad || nullPath) {
+                if (!((src==126 && other==survivors) || (other==126 && src==survivors))) return false;
+                scope=Scope::Surviving;
+                return true;
+            }
+            if (!emptyPath || nullPath || testSurvivors || (src!=survivors && other!=survivors) ||
                 scope!=Scope::Selected) return false;
             // The remaining lanes did not run the CMPX-selected arm.
-            e.state.v&=incoming;
+            FinishSelection(e);
             scope=Scope::Surviving;
             return true;
         }
-        scope=(a==Scope::Covered || b==Scope::Covered) ? Scope::Covered : Scope::Quad;
+        const auto restored=(a==Scope::Covered || b==Scope::Covered) ? Scope::Covered : Scope::Quad;
+        if (scope==Scope::Selected) {
+            if (beforeSelect!=restored || outstanding.any()) return false;
+            FinishSelection(e);
+        }
+        scope=restored;
+        if (scope==Scope::Covered) quadInputs=false;
         e.masked=false;
         return e.valid;
     }
@@ -254,28 +352,62 @@ struct PixelExecution {
         // Every quad reaching this unguarded site contains at least one
         // covered lane. Pixel-shader QuadRead* includes its helper lanes.
         if (join || scope==Scope::Selected || survivors!=UINT_MAX) return false;
+        // A value computed only by covered lanes is not a definition
+        // for a helper. Re-entry after a kill currently requires WQM
+        // before any VGPR definition, including system inputs.
+        if (scope==Scope::Covered) quadInputs=e.state.v.none();
         scope=Scope::Quad;
-        e.body+="active=true;\n";
+        // S_WQM also replaces SCC with a nonzero test. An entering
+        // covered quad is nonempty, regardless of any prior comparison.
+        e.state.scc=e.state.uniformScc=true;
+        e.state.knownScc=1;
+        e.body+="active=true;scc=true;\n";
+        return true;
+    }
+
+    bool ExpandSurvivors(Emitter& e, UINT op)
+    {
+        const UINT dst=(op>>16)&127;
+        if (!quadInputs || expanded!=UINT_MAX || testSurvivors || !emptyPath || nullPath ||
+            scope!=Scope::Selected || (beforeSelect!=Scope::Quad && beforeSelect!=Scope::LiveQuad) ||
+            (op&255)!=survivors || dst==survivors || dst>=106 || e.state.pendingScalar[dst] ||
+            (e.waveSize==64 && ((dst&1) || e.state.pendingScalar[dst+1]))) return false;
+        // As in LARP quad_live, ask both axes before a host discard.
+        // Helpers can contribute derivatives but never keep a quad alive.
+        const auto live=e.Mask(survivors);
+        e.body+="{"+live+"="+live+"&&!IsHelperLane();uint own=uint("+live+");"
+                "uint xy=own|QuadReadAcrossX(own);"+e.Mask(dst)+"=(xy|QuadReadAcrossY(xy))!=0u;}\n";
+        e.DefinePredicate(dst);
+        flow.uniform.reset(dst);
+        saved[dst]=Scope::LiveQuad;
+        expanded=dst;
         return true;
     }
 
     bool Exclude(Emitter& e, UINT op)
     {
-        const UINT dst=(op>>16)&127;
-        if (scope!=Scope::Selected || join || outstanding.any() || survivors!=UINT_MAX ||
-            dst>=106 || Mask(e,op&255)!=Scope::Covered || ((op>>8)&255)!=126 ||
+        const UINT dst=(op>>16)&127, src=op&255;
+        if (scope!=Scope::Selected || join || outstanding.any() || selectedPredicates.any() ||
+            dst>=106 || e.state.pendingScalar[dst] || (e.waveSize==64 && e.state.pendingScalar[dst+1]) ||
+            (survivors==UINT_MAX ? Mask(e,src)!=Scope::Covered : src!=survivors || dst!=survivors) ||
+            ((op>>8)&255)!=126 ||
             !e.Instruction(op) || !e.IsPredicate(dst)) return false;
         survivors=dst;
         saved[dst]=Scope::Surviving;
+        testSurvivors=true;
         return true;
     }
 
     bool BranchNoSurvivors(const Emitter& e, UINT op)
     {
         const auto distance=static_cast<int16_t>(op);
-        if (survivors==UINT_MAX || emptyPath || distance<=0 ||
-            e.pc+static_cast<UINT>(distance)>=e.code.size()/4) return false;
-        emptyPath=e.pc+static_cast<UINT>(distance);
+        if (!testSurvivors || distance<=0) return false;
+        // Every exclusion must target the same terminal, side-effect
+        // free null export. A jump into its middle is not equivalent.
+        const size_t target=e.pc+static_cast<UINT>(distance);
+        if (target>=e.code.size()/4 || (emptyPath && emptyPath!=target)) return false;
+        emptyPath=target;
+        testSurvivors=false;
         return true;
     }
 
@@ -319,9 +451,52 @@ struct PixelExecution {
         return true;
     }
 
+    // Inside a nonempty EXECZ arm a uniform comparison is true for all
+    // selected lanes or none. A VCC branch around an exclusion can thus
+    // be evaluated locally: inactive lanes clear no bits in either case.
+    // Accept only monotone removal, a shared empty exit and a matching
+    // EXEC intersection. No selected values may escape via the bypass.
+    bool GuardDiscard(Emitter& e, UINT op)
+    {
+        const auto distance=static_cast<int16_t>(op);
+        if (beforeSelect!=Scope::Surviving || !join || distance<=0 || !emptyPath ||
+            !selectedVote || !flow.uniform[106] || !e.IsPredicate(106)) return false;
+        const auto target=e.pc+static_cast<UINT>(distance);
+        if (target>join) return false;
+        const bool wide=e.waveSize==64;
+        enum class Step { Remove, Test, Intersect, Done };
+        auto step=Step::Remove;
+        e.body+=((op>>16)&1) ? "if(!mask[106]){\n" : "if(mask[106]){\n";
+        while (e.pc<target) {
+            if (flow.latches.contains(e.pc)) return false;
+            const UINT word=e.Next(), src=word&255, other=(word>>8)&255;
+            if (!e.valid) return false;
+            if ((word>>16)==0xbf80) continue;
+            if (step==Step::Remove && (word>>23)==(wide ? 0x115u : 0x114u) &&
+                ((word>>16)&127)==survivors && src==survivors && other==126 &&
+                e.Instruction(word)) {
+                testSurvivors=true;
+                step=Step::Test;
+            } else if (step==Step::Test && word>>16==0xbf84 && BranchNoSurvivors(e,word)) {
+                step=Step::Intersect;
+            } else if (step==Step::Intersect && (word>>16)==(wide ? 0x87feu : 0x877eu) &&
+                ((src==126 && other==survivors) || (other==126 && src==survivors)) &&
+                e.Instruction(word)) step=Step::Done;
+            else return false;
+        }
+        e.body+="}\n";
+        // The fallthrough updated SCC whereas the taken edge kept its
+        // old wave-wide value. Neither one can be consumed as a scalar.
+        e.state.scc=e.state.uniformScc=false;
+        e.state.knownScc=-1;
+        selectedVote=false;
+        flow.uniform.reset();
+        return step==Step::Done && e.valid;
+    }
+
     bool SelectedLoad(Emitter& e, UINT op)
     {
-        if (!join || scope!=Scope::Selected || outstanding.any()) return false;
+        if ((!Live() && (!join || scope!=Scope::Selected)) || outstanding.any()) return false;
         if (op>>26==0x3d) {
             // S_LOAD_DWORDX4/X8 from a table names a view. No scalar
             // buffer fetch or external read may be speculated here.
@@ -329,8 +504,9 @@ struct PixelExecution {
             return (kind==2 || kind==3) && base<105 && e.state.s[base]<=compute_detail::rdna::Table &&
                    e.Instruction(op);
         }
-        if ((op&~0x00040f3au)!=0xf0001000) return false;
+        if ((op&~0x00040f3au)!=0xf0001000 && !(scope==Scope::LiveQuad && !(op&0x1000))) return false;
         // Mask the load itself. Inactive lanes may have no coordinate.
+        // Derivative sampling needs a separate quad-scope restore.
         e.body+="if(active){\n";
         if (!e.Instruction(op) || e.hasStore) return false;
         e.body+="}\n";
@@ -340,8 +516,9 @@ struct PixelExecution {
     bool Swizzle(Emitter& e, UINT op)
     {
         const UINT arg=e.Next(), src=arg&255, dst=arg>>24;
+        const auto whole=scope==Scope::Selected ? beforeSelect : scope;
         if (!e.valid || (arg&0xffff00) || outstanding[dst] || e.state.pendingBuffer[dst] ||
-            e.state.pendingScalar.any() || (scope==Scope::Selected ? beforeSelect : scope)!=Scope::Quad)
+            e.state.pendingScalar.any() || (whole!=Scope::Quad && whole!=Scope::LiveQuad))
             return false;
         // Bit 15 selects a two-bit source per corner. The alternate
         // AND/OR/XOR encoding is quad-local only if bits 2..4 survive.

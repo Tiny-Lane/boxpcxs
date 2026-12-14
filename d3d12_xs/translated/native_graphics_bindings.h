@@ -4,11 +4,49 @@
 
 namespace pc_compat::native_shader {
 
+// An NGG wave has eight system SGPRs before its user-data window.
+inline constexpr UINT kMeshUserBase=8;
+
+// A root SRV supplies a two-word address, not a table holding a four-word
+// buffer descriptor. LARP's Source::Built resolves it by user-data identity.
+// Check unused declarations too: no other parameter may own either word.
+inline bool RawRootSrvLayout(Bytes layout, UINT slot, UINT first, UINT reg) noexcept
+{
+    if (first>=31) return false;
+    bool found=false;
+    for (size_t at=0;at<layout.size();at+=20) {
+        std::array<UINT,5> entry{};
+        if (!compute_detail::ReadPod(layout,at,entry)) return false;
+        const auto [kind,offset,words,baseReg,user]=entry;
+        const UINT start=user&255;
+        if (kind==4) {
+            // Immediate sampler slots have their own numbering and no SGPRs.
+            if (offset || words || start) return false;
+            continue;
+        }
+        if (start>=32 || !words || words>32-start) return false;
+        if (kind==5 || kind==6) {
+            if (offset || words!=1 || baseReg || user!=start) return false;
+        } else {
+            if (kind!=0 && kind!=1 && kind!=3) return false;
+            if ((kind==0 && offset) || (kind==1 && (offset || words!=2)) ||
+                (kind==3 && (offset%8 || words!=1))) return false;
+            if ((user>>8)==slot) {
+                if (found || kind!=1 || start!=first || baseReg!=reg) return false;
+                found=true;
+                continue;
+            }
+        }
+        if (start<first+2 && first<start+words) return false;
+    }
+    return found;
+}
+
 // A graphics root is already present on the desktop stream. Retain its
 // logical registers and spaces, while resolving SMEM through physical
 // descriptor offsets. This path must never require the compute remap.
 inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, Stage stage,
-                             std::string& source, GraphicsSignature& signature)
+                             std::string& source, GraphicsSignature& signature, Bytes container)
 {
     using compute_detail::ContainsRange;
     using compute_detail::ReadPod;
@@ -16,69 +54,118 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
     const auto& program=emitter.program;
     const auto p=program.payload;
     const auto r=program.record;
-    if (!program.resources && psv.empty()) return true;
     UINT info=0, count=0, stride=0, ranges=0;
     uint64_t layout=0, used=0;
-    if (!ReadPod(psv,0,info) || info<36 || !ReadPod(psv,4ull+info,count) ||
-        psv[28]!=static_cast<UINT>(stage) || count!=program.resources ||
-        count>compute_detail::ImageProgram::maxViews) return false;
-    if (!count) return true;
-    if (!ReadPod(psv,8ull+info,stride) || stride!=24 || !ContainsRange(psv.size(),12ull+info,24ull*count) ||
-        !ReadPod(p,r+40,layout) || !ReadPod(p,r+48,used) || !ReadPod(p,r+56,ranges) || !ranges ||
-        !ContainsRange(p.size(),layout,20ull*ranges) || !ContainsRange(p.size(),used,20ull*count) ||
-        (layout<used+20ull*count && used<layout+20ull*ranges)) return false;
+    if (!psv.empty() && (!ReadPod(psv,0,info) || info<36 || !ReadPod(psv,4ull+info,count) ||
+        psv[28]!=static_cast<UINT>(stage))) return false;
+    if (count!=program.resources || count>compute_detail::ImageProgram::maxViews ||
+        !ReadPod(p,r+56,ranges)) return false;
+    if (!ranges) return !count;
     const size_t end=(program.code.data()-p.data())+program.code.size();
-    if (layout<end || used<end) return false;
-    // Implicit heap bases occupy SGPRs but have no PSV resource record.
+    if (!ReadPod(p,r+40,layout) || layout<end || !ContainsRange(p.size(),layout,20ull*ranges)) return false;
+    if (count && (!ReadPod(psv,8ull+info,stride) || stride!=24 ||
+        !ContainsRange(psv.size(),12ull+info,24ull*count) || !ReadPod(p,r+48,used) ||
+        used<end || !ContainsRange(p.size(),used,20ull*count) ||
+        (layout<used+20ull*count && used<layout+20ull*ranges))) return false;
+    const UINT userBase=stage==Stage::Mesh ? kMeshUserBase : 0u;
+    // The shared root can supply either implicit heap even when the stage
+    // has no PSV resources. Preserve the SGPR identity through moves.
+    // Check overlap with unused declarations in either layout order.
+    std::bitset<32> declared, heaps, rootSlots;
     for (UINT j=0;j<ranges;++j) {
         std::array<UINT,5> entry{};
         if (!ReadPod(p,layout+20ull*j,entry)) return false;
-        if (entry[0]!=6) continue;
-        // The root layout is shared by all stages. Declaring a sampler
-        // base on a vertex stage does not imply it performs a sample.
-        if (entry[4]>=32) return false;
-        const UINT user=entry[4]+(stage==Stage::Mesh ? 8u : 0u);
-        if (entry[1] || entry[2]!=1 || entry[3] ||
-            emitter.state.s[user]!=Unknown || emitter.out.heapRegisters[1]!=UINT_MAX) return false;
-        emitter.state.s[user]=SamplerHeap;
-        emitter.out.heapRegisters[1]=user;
+        const auto [kind,offset,words,reg,identity]=entry;
+        const UINT first=identity&255;
+        if (kind==4) {
+            if (offset || words || first) return false;
+            continue;
+        }
+        if (first>=32 || !words || words>32-first) return false;
+        if (kind!=5 && kind!=6) {
+            if (kind>3 || (identity>>8)>=rootSlots.size()) return false;
+            rootSlots.set(identity>>8);
+            for (UINT k=0;k<words;++k) declared.set(first+k);
+            continue;
+        }
+        const UINT user=first+userBase;
+        auto& base=emitter.out.heapRegisters[kind-5];
+        if (offset || words!=1 || reg || identity!=first || base!=UINT_MAX ||
+            emitter.state.s[user]!=Unknown) return false;
+        heaps.set(first);
+        emitter.state.s[user]=kind==5 ? ResourceHeap : SamplerHeap;
+        base=user;
+    }
+    if ((declared&heaps).any()) return false;
+    // VINTRP's primitive mask follows the entire user-data region, even
+    // when a root declaration is not consumed by this pixel program.
+    if (stage==Stage::Pixel) {
+        UINT flags=0;
+        if (!ReadPod(p,r+20,flags) || (flags>>16)>32 || ((declared|heaps)>>(flags>>16)).any())
+            return false;
     }
     std::bitset<compute_detail::ImageProgram::maxViews> consumed;
+    std::array<UINT,compute_detail::ImageProgram::maxViews> samplerOrdinals{};
+    auto& samplers=emitter.out.samplerBindings;
     for (UINT i=0; i<count; ++i) {
         std::array<UINT,5> binding{};
         if (!ReadPod(p,used+20ull*i,binding)) return false;
         const auto [type,offset,reg,step,identity]=binding;
         const UINT words=identity&255, slot=identity>>16, first=(identity>>8)&255;
-        if (slot>=32 || first>=32 || reg==UINT_MAX || offset%8 || offset/8>UINT16_MAX) return false;
+        const bool sampler=type==0x401;
+        if (slot>=(sampler ? 256u : 32u) || first>=32 || reg==UINT_MAX || offset%8 || offset/8>UINT16_MAX)
+            return false;
         // A matching register is insufficient: the layout and resource
         // tables must also agree on the slot, SGPR and dword address.
-        bool declared=false;
-        const bool constant=type==2;
+        const bool constant=type==2, rootSrv=type==0x100;
         UINT width=0;
-        for (UINT j=0;j<ranges;++j) {
-            std::array<UINT,5> entry{};
-            if (!ReadPod(p,layout+20ull*j,entry)) return false;
-            if (entry[0]!=(constant ? 0u : 3u) || entry[1]!=offset || entry[4]!=(identity>>8)) continue;
-            if (declared || !entry[2] || (!constant && entry[2]!=1) || entry[3]!=reg) return false;
-            width=entry[2];
-            declared=true;
+        if (sampler) {
+            // A static sampler has an independent ordinal and consumes
+            // no user SGPR. PRIV checks the complete declaration table.
+            if (offset || step || first || words!=4) return false;
+        } else if (rootSrv) {
+            // The used-resource width describes the assembled descriptor,
+            // not the two SGPRs or the length of the underlying resource.
+            if (words!=4 || offset || step!=1 ||
+                !RawRootSrvLayout(p.subspan(layout,20ull*ranges),slot,first,reg)) return false;
+        } else {
+            for (UINT j=0;j<ranges;++j) {
+                std::array<UINT,5> entry{};
+                if (!ReadPod(p,layout+20ull*j,entry)) return false;
+                if (entry[0]!=(constant ? 0u : 3u) || entry[1]!=offset || entry[4]!=(identity>>8)) continue;
+                if (width || !entry[2] || (!constant && entry[2]!=1) || entry[3]!=reg) return false;
+                width=entry[2];
+            }
+            if (!width) return false;
         }
-        if (!declared) return false;
         UINT match=UINT_MAX, space=0;
         View view;
         view.table=static_cast<uint8_t>(slot);
         view.ordinal=static_cast<uint16_t>(offset/8);
-        std::string storage;
         for (UINT j=0; j<count; ++j) {
             std::array<UINT,6> reflection{};
             if (!ReadPod(psv,12ull+info+24ull*j,reflection)) return false;
             const auto [kind,bank,lo,hi,shape,flags]=reflection;
+            // Check the full stage, including CBVs declared before or after
+            // the root SRV. The PSO also checks the complete guest root.
+            if (rootSrv && kind==2 && bank==translated_shader_cache::kNativeRootBoundSpace &&
+                lo<=slot && slot<=hi) return false;
             if (reg!=lo || lo!=hi || flags) continue;
-            if (constant && words==4 && !step && !offset && kind==2 && shape==13) {
+            if (sampler && kind==1 && shape==14) {
+                // The same register in multiple spaces is ambiguous
+                // here. The uniqueness check below applies to it too.
+            } else if (constant && words==4 && !step && !offset && kind==2 && shape==13) {
                 if (width>32-first) return false;
+            } else if (rootSrv && kind==4 && shape==11) {
+                view.kind=Kind::RootSrv;
+                view.stride=step;
             } else if (type==0x302 && words==4 && !step && kind==2 && shape==13) {
                 view.kind=Kind::Constants;
-                storage="ConstantBuffer<Constants> ";
+            } else if (type==0x300 && words==4 && step==4 && kind==3 && shape==10) {
+                // PSV has no numeric class. As in compute, UseView must
+                // resolve every use to the same typed or RAW handle.
+                view.kind=Kind::DwordSrv;
+                view.stride=step;
             } else if (type==0x300 && words==4 && ((step==1 && kind==4 && shape==11) ||
                        (step && !(step&3) && step<=D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES &&
                         kind==5 && shape==12))) {
@@ -87,19 +174,12 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
                 // RAW view, including its start, is checked at draw time.
                 view.kind=Kind::Structured;
                 view.stride=step;
-                storage="ByteAddressBuffer ";
             } else if (type==0x300 && words==8 && step==4 && kind==3) {
                 // The shape table is shared with MIMG, including array
                 // and volume distinctions. No typed-to-raw alias here.
                 for (const auto& image : compute_detail::imageShapes)
                     if (image.psv==shape) view.kind=image.srv;
-                switch (view.kind) {
-                case Kind::Texture1D: storage="Texture1D<float4> "; break;
-                case Kind::Texture2D: storage="Texture2D<float4> "; break;
-                case Kind::Texture3D: storage="Texture3D<float4> "; break;
-                case Kind::Texture2DArray: storage="Texture2DArray<float4> "; break;
-                default: return false;
-                }
+                if (view.kind==Kind::None || view.kind==Kind::TextureCube) return false;
             } else continue;
             if (match!=UINT_MAX || consumed[j]) return false;
             match=j;
@@ -107,7 +187,12 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
         }
         if (match==UINT_MAX) return false;
         consumed.set(match);
-        const UINT user=first+(stage==Stage::Mesh ? 8u : 0u);
+        if (sampler) {
+            samplerOrdinals[samplers.size()]=slot;
+            samplers.push_back({reg,space});
+            continue;
+        }
+        const UINT user=first+userBase;
         if (constant) {
             // Scalars in a cbuffer pack consecutively. Keep the original
             // parameter index separately from its HLSL register number.
@@ -126,16 +211,102 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
             source+="};\n";
             continue;
         }
-        auto& pointer=emitter.state.s[user];
-        const int tableId=Table-static_cast<int>(slot);
-        if (pointer!=Unknown && pointer!=tableId) return false;
         for (const auto& other : emitter.out.views)
             if (view.table==other.table && view.ordinal==other.ordinal) return false;
-        pointer=tableId;
-        signature.registers.push_back({reg,space});
         const auto id=emitter.out.views.size();
+        if (rootSrv) {
+            // Preserve only the low/high identities. No guest VA enters
+            // HLSL and the consuming instructions must prove each access.
+            if (emitter.state.s[user]!=Unknown || emitter.state.s[user+1]!=Unknown) return false;
+            emitter.state.s[user]=static_cast<int>(8*id);
+            emitter.state.s[user+1]=static_cast<int>(8*id+1);
+            // A root SRV has no descriptor length. Dynamic loads guard
+            // against a host-provided byte count for this exact root slot.
+            const auto suffix=to_string(slot);
+            source+="cbuffer RootBound"+suffix+":register(b"+suffix+",space"+
+                to_string(translated_shader_cache::kNativeRootBoundSpace)+"){uint rootBytes"+suffix+";};\n";
+        } else {
+            auto& pointer=emitter.state.s[user];
+            const int tableId=Table-static_cast<int>(slot);
+            if (pointer!=Unknown && pointer!=tableId) return false;
+            pointer=tableId;
+        }
+        signature.registers.push_back({reg,space});
         emitter.out.views.push_back(view);
-        source+=storage+"r"+to_string(id)+":register("+(view.kind==Kind::Constants ? "b" : "t")+
+    }
+    if (samplers.empty()) return true;
+    const auto params=static_cast<UINT>(rootSlots.count());
+    if ((rootSlots>>params).any()) return false;
+    return compute_detail::ResolveCompactSamplers(container,params,p.subspan(layout,20ull*ranges),
+                                                  {samplerOrdinals.data(),samplers.size()},samplers,stage);
+}
+
+// A host sampler is a distinct four-word state in first-use order. The
+// graphics root keeps the original logical registers. Bind the state to
+// one matching declaration and retain every referenced alias for the PSO.
+inline bool FinishStaticSamplers(const compute_detail::ImageProgram& resources,
+                                 std::string& source, GraphicsSignature& signature)
+{
+    const auto& bindings=resources.samplerBindings;
+    if (bindings.empty()) return resources.samplers.empty();
+    if (resources.samplers.empty() || resources.samplers.size()!=resources.samplerWords.size() ||
+        std::any_of(bindings.begin(),bindings.end(),[](const auto& b){return b.inlineState || !b.referenced;}))
+        return false;
+    std::bitset<compute_detail::ImageProgram::maxViews> claimed;
+    for (size_t i=0;i<resources.samplers.size();++i) {
+        const auto& spec=resources.samplers[i];
+        size_t j=0;
+        for (;j<bindings.size();++j) {
+            const auto& other=bindings[j].spec;
+            if (!claimed[j] && spec.filter==other.filter && spec.mipLodBias==other.mipLodBias &&
+                spec.maxAnisotropy==other.maxAnisotropy && spec.comparison==other.comparison &&
+                spec.border==other.border && spec.minLod==other.minLod && spec.maxLod==other.maxLod &&
+                std::equal(std::begin(spec.address),std::end(spec.address),other.address)) break;
+        }
+        if (j==bindings.size()) return false;
+        claimed.set(j);
+        const auto& key=bindings[j];
+        source+=(spec.filter&0x180)==0x80 ? "SamplerComparisonState " : "SamplerState ";
+        source+="samp"+std::to_string(i)+":register(s"+std::to_string(key.reg)+",space"+
+                std::to_string(key.space)+");\n";
+    }
+    signature.staticSamplers=bindings;
+    return true;
+}
+
+// FORMAT and unformatted loads can share the same FSSM/PSV declaration.
+// Emit the HLSL resource only after the instructions establish its access
+// class and channel count. The live descriptor is checked at draw time.
+inline bool FinishGraphicsBindings(const compute_detail::ImageProgram& resources,
+                                   std::string& source, GraphicsSignature& signature)
+{
+    using compute_detail::rdna::Kind;
+    using std::to_string;
+    if (resources.views.size()!=signature.registers.size() || !FinishStaticSamplers(resources,source,signature))
+        return false;
+    for (size_t id=0;id<resources.views.size();++id) {
+        const auto& view=resources.views[id];
+        const auto [reg,space]=signature.registers[id];
+        switch (view.kind) {
+        case Kind::Constants: source+="ConstantBuffer<Constants> "; break;
+        case Kind::RootSrv:
+        case Kind::Structured: source+="ByteAddressBuffer "; break;
+        case Kind::UintSrv:
+            if (view.floatChannels>4) return false;
+            if (!view.floatChannels) source+="Buffer<uint> ";
+            else {
+                source+="Buffer<float";
+                if (view.floatChannels>1) source+=to_string(view.floatChannels);
+                source+="> ";
+            }
+            break;
+        case Kind::Texture1D: source+="Texture1D<float4> "; break;
+        case Kind::Texture2D: source+="Texture2D<float4> "; break;
+        case Kind::Texture3D: source+="Texture3D<float4> "; break;
+        case Kind::Texture2DArray: source+="Texture2DArray<float4> "; break;
+        default: return false; // Includes a DWORD SRV with no proven access.
+        }
+        source+="r"+to_string(id)+":register("+(view.kind==Kind::Constants ? "b" : "t")+
                 to_string(reg)+",space"+to_string(space)+");\n";
     }
     return true;

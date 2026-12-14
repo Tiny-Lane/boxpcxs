@@ -102,8 +102,11 @@ using ResolveGraphicsTableFn = bool (*)(
     void* context, UINT64 titleHandle, ResolvedGraphicsTable& out) noexcept;
 using ResolveGraphicsTableExFn = bool (*)(
     void* context, const GraphicsTableResolveRequest& request, ResolvedGraphicsTable& out) noexcept;
+// For a native SRV, verify static reads and report the usable byte bound
+// of this exact backing. Synthesized roots use their existing view contract.
 using ResolveGraphicsRootVaFn = bool (*)(
     void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
+    const translated_shader_cache::NativeRootSrv* nativeSrv,
     scarlett_compute::ResolvedRootGpuVa& out) noexcept;
 using MakeBoundedGraphicsRootViewExFn = bool (*)(
     void* context, ID3D12DescriptorHeap* heap, D3D12_ROOT_PARAMETER_TYPE type,

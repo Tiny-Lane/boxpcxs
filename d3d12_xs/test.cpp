@@ -15,6 +15,8 @@
 #include "tests/fixtures/native_wave_ops_fixture.h"
 #include "tests/fixtures/native_wide_views_fixture.h"
 #include "tests/fixtures/native_graphics_fixture.h"
+#include "tests/fixtures/native_amplification_fixture.h"
+#include "tests/fixtures/native_graphics_packed_fixture.h"
 #include "translated/translated_root_indexed_views.h"
 
 #include <dxgi1_4.h>
@@ -1493,8 +1495,50 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         }
         pipeline.Reset();
     }
-    if (!pc_compat::test_fixtures::CheckNativeVaryings(device, create, root.Get(), bytes, createRoot, serialize)) return false;
+    if (!pc_compat::test_fixtures::CheckPackedVaryings(device,create,root.Get(),bytes)) return false;
     const auto greenPs = NativeGraphicsShader(false,true);
+    // Keep the guest stream ABI (MS tag 0x18). IA and empty tessellation
+    // stages are absent from a mesh pipeline, even with zero elements.
+    ComPtr<ID3D12Device> host;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 meshCaps{};
+    if (FAILED(root->GetDevice(IID_PPV_ARGS(&host)))) return false;
+    if (SUCCEEDED(host->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7,&meshCaps,sizeof(meshCaps))) &&
+        meshCaps.MeshShaderTier!=D3D12_MESH_SHADER_TIER_NOT_SUPPORTED) {
+        using namespace pc_compat::test_fixtures;
+        auto meshBytes=bytes;
+        const UINT tag=0x18;
+        std::memcpy(meshBytes.data()+0x10,&tag,sizeof(tag));
+        const D3D12_SHADER_BYTECODE ps{greenPs.data(),greenPs.size()};
+        const auto positionPS=NativeGraphicsShader(false,false,false,1,NativeLinkCase::PositionOnly);
+        for (auto mode:{MeshCase::Static,MeshCase::Dynamic,MeshCase::Duplicate,MeshCase::NoM0,
+                       MeshCase::NoIndices,MeshCase::NoPosition,MeshCase::NullOnly,MeshCase::Unbounded,
+                       MeshCase::PositionOnlyPS}) {
+            const bool gradient=mode==MeshCase::PositionOnlyPS;
+            const D3D12_SHADER_BYTECODE selected=gradient ?
+                D3D12_SHADER_BYTECODE{positionPS.data(),positionPS.size()} : ps;
+            std::memcpy(meshBytes.data()+0x30,&selected,sizeof(selected));
+            const auto shader=NativeMeshShader(false,mode);
+            const D3D12_SHADER_BYTECODE ms{shader.data(),shader.size()};
+            std::memcpy(meshBytes.data()+0x18,&ms,sizeof(ms));
+            std::vector<unsigned char> packed;
+            for (auto [begin,end]:{std::pair{0,0x40},std::pair{0x88,0x260},std::pair{0x278,0x2b0}})
+                packed.insert(packed.end(),meshBytes.begin()+begin,meshBytes.begin()+end);
+            const D3D12_PIPELINE_STATE_STREAM_DESC meshStream{packed.size(),packed.data()};
+            const auto status=create(device,&meshStream,IID_PPV_ARGS(&pipeline));
+            const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic || gradient;
+            if (valid ? (FAILED(status) || !pipeline || !CheckNativeColor(pipeline.Get(),root.Get(),
+                           gradient ? 0u : 0xff00ff00u,NativeLinkCase::Single,device,true)) :
+                        (status!=DXGI_ERROR_UNSUPPORTED || pipeline)) {
+                std::fprintf(stderr,"FAIL: mesh stream and readback %u hr=0x%08lX\n",UINT(mode),status);
+                return false;
+            }
+            pipeline.Reset();
+        }
+        std::memcpy(meshBytes.data()+0x30,&ps,sizeof(ps));
+        std::puts("PASS: guest DispatchMesh, position-only PS, static and bounded dynamic counts, 8x8 pixels and invalid exports");
+        if (!CheckNativeAmplification(device,create,meshBytes,root.Get())) return false;
+    } else std::puts("SKIP: mesh output readback requires MeshShaderTier support");
+    if (!pc_compat::test_fixtures::CheckNativeVaryings(device, create, root.Get(), bytes, createRoot, serialize)) return false;
     D3D12_INPUT_ELEMENT_DESC inputElement{"POSITION",0,DXGI_FORMAT_R32_FLOAT,
         0,0,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0};
     // A nonempty layout is equally invalid when it follows both stages.

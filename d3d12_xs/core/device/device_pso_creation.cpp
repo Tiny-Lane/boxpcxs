@@ -751,15 +751,16 @@ static_assert(static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2)
 // Both the descriptor and stream paths borrow host bytecode from this
 // request. Keep it alive through every driver attempt, including OOM retry.
 struct GraphicsStages {
-    native_shader::HostCode vertex, pixel;
-    native_shader::GraphicsSignature vertexIO, pixelIO;
+    ComPtr<ID3D12RootSignature> hostRoot;
+    native_shader::HostCode vertex, pixel, amplification;
+    native_shader::GraphicsSignature vertexIO, pixelIO, amplificationIO;
     std::shared_ptr<const translated_shader_cache::TranslatedGraphicsPlan> plan;
     UINT samples=1, sampleMask=UINT_MAX;
     bool mesh=false;
     UINT vsRows = UINT_MAX, psRows = UINT_MAX;
     bool desktop = false;
 
-    bool Translated() const noexcept { return vertex || pixel; }
+    bool Translated() const noexcept { return vertex || pixel || amplification; }
 
     HRESULT Prepare(UINT tag, D3D12_SHADER_BYTECODE& bc) noexcept
     {
@@ -779,18 +780,134 @@ struct GraphicsStages {
             return S_OK;
         }
         const bool ms = tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+        const bool task = tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS;
         const bool producer = ms || tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;
         if (desktop || info.format != ComputeBytecodeFormat::ScarlettNativeProgram ||
-            (!producer && tag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)) return DXGI_ERROR_UNSUPPORTED;
-        auto& host = producer ? vertex : pixel;
-        const auto stage = ms ? native_shader::Stage::Mesh :
+            (!producer && !task && tag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)) return DXGI_ERROR_UNSUPPORTED;
+        auto& host = task ? amplification : producer ? vertex : pixel;
+        const auto stage = task ? native_shader::Stage::Amplification : ms ? native_shader::Stage::Mesh :
                            producer ? native_shader::Stage::Vertex : native_shader::Stage::Pixel;
-        if (host || !native_shader::TranslateGraphics(bc, stage, host, producer ? vsRows : psRows,
-                                                      producer ? &vertexIO : &pixelIO))
+        UINT unused=0;
+        if (host || !native_shader::TranslateGraphics(bc, stage, host, task ? unused : producer ? vsRows : psRows,
+                                        task ? &amplificationIO : producer ? &vertexIO : &pixelIO))
             return DXGI_ERROR_UNSUPPORTED;
         if (producer) mesh=ms;
         bc = {host->data(), host->size()};
         return S_OK;
+    }
+
+    // A root SRV is just a VA. Preserve the original parameters, ranges,
+    // flags and samplers, then append lengths only for dynamically indexed
+    // roots. Never let an application CBV alias these host-only constants.
+    bool ExtendRoot(ScarlettDevice* device, ID3D12RootSignature* root,
+                    std::vector<translated_shader_cache::NativeRootSrv>& roots,
+                    translated_shader_cache::TranslatedGraphicsPlan& graphics)
+    {
+        const bool direct=translated_shader_cache::UsesDirectResourceHeap(graphics.featureMask);
+        const bool extendRoot=direct ||
+            std::any_of(roots.begin(),roots.end(),[](auto& r){return r.variableAddress;});
+        if (!extendRoot && vertexIO.staticSamplers.empty() && pixelIO.staticSamplers.empty()) return true;
+        const auto record=device_detail::LookupRootSignatureFastRecord(device,root);
+        const auto& rt=Runtime();
+        ComPtr<ID3D12VersionedRootSignatureDeserializer> decoder;
+        if (!record || !rt.createVersionedRootSignatureDeserializer || !rt.serializeRootSignature ||
+            FAILED(rt.createVersionedRootSignatureDeserializer(record->bytes.data(),record->bytes.size(),
+                                                               IID_PPV_ARGS(&decoder)))) return false;
+        auto desc=*decoder->GetUnconvertedRootSignatureDesc();
+        const auto extend=[&](auto& original) {
+            // PRIV describes the compiled stage. The same bytecode can be
+            // paired with a different guest root on a later PSO request.
+            const auto matches=[&](const auto& bindings,D3D12_SHADER_VISIBILITY visibility) {
+                for (const auto& use:bindings) {
+                    if (!use.referenced || use.inlineState) return false;
+                    const auto& spec=use.spec;
+                    bool found=false;
+                    for (UINT i=0;i<original.NumStaticSamplers;++i) {
+                        const auto& s=original.pStaticSamplers[i];
+                        if (s.ShaderRegister!=use.reg || s.RegisterSpace!=use.space ||
+                            (s.ShaderVisibility!=D3D12_SHADER_VISIBILITY_ALL &&
+                             s.ShaderVisibility!=visibility)) continue;
+                        if constexpr (requires { s.Flags; }) if (s.Flags!=0) return false;
+                        if (found || UINT(s.Filter)!=spec.filter || UINT(s.AddressU)!=spec.address[0] ||
+                            UINT(s.AddressV)!=spec.address[1] || UINT(s.AddressW)!=spec.address[2] ||
+                            s.MipLODBias!=spec.mipLodBias || s.MaxAnisotropy!=spec.maxAnisotropy ||
+                            UINT(s.BorderColor)!=spec.border || s.MinLOD!=spec.minLod || s.MaxLOD!=spec.maxLod ||
+                            ((spec.filter&0x180u)==0x80u && UINT(s.ComparisonFunc)!=spec.comparison)) return false;
+                        found=true;
+                    }
+                    if (!found) return false;
+                }
+                return true;
+            };
+            if (!matches(vertexIO.staticSamplers,mesh ? D3D12_SHADER_VISIBILITY_MESH :
+                         D3D12_SHADER_VISIBILITY_VERTEX) ||
+                !matches(pixelIO.staticSamplers,D3D12_SHADER_VISIBILITY_PIXEL)) return false;
+            if (!extendRoot) return true;
+            using Param=std::remove_cvref_t<decltype(original.pParameters[0])>;
+            if (!original.NumParameters || !original.pParameters) return false;
+            std::vector<Param> params(original.pParameters,original.pParameters+original.NumParameters);
+            UINT64 cost=0;
+            constexpr UINT space=translated_shader_cache::kNativeRootBoundSpace;
+            constexpr UINT metadata=translated_shader_cache::kSlotStridesRegister;
+            if (direct && !(original.Flags&D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED))
+                return false;
+            for (const auto& p:params) {
+                const auto type=p.ParameterType;
+                if (direct && type==D3D12_ROOT_PARAMETER_TYPE_SRV && p.Descriptor.RegisterSpace==space &&
+                    p.Descriptor.ShaderRegister==metadata) return false;
+                if (direct && type==D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+                    for (UINT i=0;i<p.DescriptorTable.NumDescriptorRanges;++i) {
+                        const auto& r=p.DescriptorTable.pDescriptorRanges[i];
+                        if (r.RangeType==D3D12_DESCRIPTOR_RANGE_TYPE_SRV && r.RegisterSpace==space &&
+                            metadata>=r.BaseShaderRegister && metadata-r.BaseShaderRegister<r.NumDescriptors)
+                            return false;
+                    }
+                cost+=type==D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ? 1u :
+                      type==D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ? p.Constants.Num32BitValues : 2u;
+                for (const auto& srv:roots) if (srv.variableAddress) {
+                    if (type==D3D12_ROOT_PARAMETER_TYPE_CBV && p.Descriptor.RegisterSpace==space &&
+                        p.Descriptor.ShaderRegister==srv.slot) return false;
+                    if (type==D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && p.Constants.RegisterSpace==space &&
+                        p.Constants.ShaderRegister==srv.slot) return false;
+                    if (type!=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+                    for (UINT i=0;i<p.DescriptorTable.NumDescriptorRanges;++i) {
+                        const auto& r=p.DescriptorTable.pDescriptorRanges[i];
+                        if (r.RangeType==D3D12_DESCRIPTOR_RANGE_TYPE_CBV && r.RegisterSpace==space &&
+                            srv.slot>=r.BaseShaderRegister && srv.slot-r.BaseShaderRegister<r.NumDescriptors)
+                            return false;
+                    }
+                }
+            }
+            for (auto& srv:roots) if (srv.variableAddress) {
+                if (++cost>64) return false;
+                srv.boundParameter=static_cast<UINT>(params.size());
+                Param param{};
+                param.ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                param.Constants={srv.slot,space,1};
+                params.push_back(param);
+            }
+            if (direct) {
+                if (cost>62) return false;
+                graphics.strides.slotStridesParamIndex=static_cast<UINT>(params.size());
+                Param param{};
+                param.ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+                param.Descriptor.ShaderRegister=metadata;
+                param.Descriptor.RegisterSpace=space;
+                params.push_back(param);
+            }
+            original.NumParameters=static_cast<UINT>(params.size());
+            original.pParameters=params.data();
+            ComPtr<ID3DBlob> blob;
+            return SUCCEEDED(rt.serializeRootSignature(&desc,&blob,nullptr)) &&
+                   SUCCEEDED(device->desktop->CreateRootSignature(0,blob->GetBufferPointer(),
+                             blob->GetBufferSize(),IID_PPV_ARGS(&hostRoot)));
+        };
+        switch (desc.Version) {
+        case D3D_ROOT_SIGNATURE_VERSION_1_0: return extend(desc.Desc_1_0);
+        case D3D_ROOT_SIGNATURE_VERSION_1_1: return extend(desc.Desc_1_1);
+        case D3D_ROOT_SIGNATURE_VERSION_1_2: return extend(desc.Desc_1_2);
+        default: return false;
+        }
     }
 
     // The C++ frontend uses the application's root signature. Publish
@@ -835,8 +952,26 @@ struct GraphicsStages {
             if (src.views.size()!=io.registers.size()) return false;
             for (size_t i=0;i<src.views.size();++i) {
                 const auto& v=src.views[i];
-                if (!entry || !entry->AcceptsDescriptorTable(v.table) || !visible(v.table)) return false;
                 const auto [reg,space]=io.registers[i];
+                if (v.kind==cache::NativeView::Kind::RootSrv) {
+                    // A root VA has no heap ordinal. Merge only after checking
+                    // register identity and visibility for each consuming stage.
+                    if (!entry || !entry->AcceptsRootSrv(v.table) || !visible(v.table) ||
+                        v.ordinal || v.stride!=1 || (!v.bytes && !v.variableAddress)) return false;
+                    const auto& param=entry->params[v.table];
+                    if (param.shaderRegister!=reg || param.registerSpace!=space) return false;
+                    auto& roots=layout->rootSrvs;
+                    auto it=std::find_if(roots.begin(),roots.end(),[&](auto& r){return r.slot==v.table;});
+                    if (it==roots.end()) {
+                        roots.push_back({v.table,reg,space,v.bytes,v.variableAddress});
+                        p->rootDescriptors.push_back({v.table,v.table,D3D12_ROOT_PARAMETER_TYPE_SRV,false});
+                    } else {
+                        it->bytes=(std::max)(it->bytes,v.bytes);
+                        it->variableAddress|=v.variableAddress;
+                    }
+                    continue;
+                }
+                if (!entry || !entry->AcceptsDescriptorTable(v.table) || !visible(v.table)) return false;
                 const bool cbv=v.kind==cache::NativeView::Kind::Constants;
                 const auto type=cbv ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                 UINT64 end=0;
@@ -861,7 +996,8 @@ struct GraphicsStages {
                 it->hasCbv|=cbv;
                 it->descriptors=(std::max)(it->descriptors,UINT(v.ordinal)+1);
                 it->accessFlags|=cbv ? kShaderTableAccessCbv :
-                    v.kind==cache::NativeView::Kind::Structured ? kShaderTableAccessBufferSrv :
+                    (v.kind==cache::NativeView::Kind::Structured || v.kind==cache::NativeView::Kind::UintSrv)
+                    ? kShaderTableAccessBufferSrv :
                     kShaderTableAccessTextureSrv;
                 auto& tables=p->rootDescriptors;
                 if (std::none_of(tables.begin(),tables.end(),[&](auto& t){return t.titleSlot==v.table;}))
@@ -871,12 +1007,17 @@ struct GraphicsStages {
                 if (!entry || !entry->Accepts32BitConstants(block.slot,block.count,0) ||
                     !visible(block.slot)) return false;
                 const auto& param=entry->params[block.slot];
-                if (param.num32BitValues!=block.count || param.constantRegister!=block.reg ||
-                    param.constantSpace!=block.space) return false;
+                if (param.num32BitValues!=block.count || param.shaderRegister!=block.reg ||
+                    param.registerSpace!=block.space) return false;
                 if (std::none_of(layout->constants.begin(),layout->constants.end(),
                     [&](auto& b){return b.slot==block.slot;})) layout->constants.push_back(block);
             }
             layout->samplers.insert(layout->samplers.end(),src.samplers.begin(),src.samplers.end());
+            if (io.directBufferRead || io.directTextureRead)
+                stage.featureMask|=cache::kFeatSlotStrides | cache::kFeatDirectHeap |
+                    cache::kFeatPreciseDirectHeapClass | cache::kFeatDirectResourceHeapRead;
+            if (io.directBufferRead) stage.featureMask|=cache::kFeatDirectResourceHeapBufferRead;
+            if (io.directTextureRead) stage.featureMask|=cache::kFeatDirectResourceHeapTextureRead;
             if (!src.samplers.empty()) stage.featureMask|=cache::kFeatDirectHeap|
                 cache::kFeatDirectSamplerHeap|cache::kFeatPreciseDirectHeapClass;
             p->featureMask|=stage.featureMask;
@@ -884,6 +1025,7 @@ struct GraphicsStages {
         };
         if (!include(vertexIO,mesh ? p->ms : p->vs,mesh ? cache::Stage::Mesh : cache::Stage::Vertex) ||
             (pixel && !include(pixelIO,p->ps,cache::Stage::Pixel))) return false;
+        if (!ExtendRoot(device,root,layout->rootSrvs,*p)) return false;
         p->nativeLayout=std::move(layout);
         plan=std::move(p);
         return true;
@@ -897,8 +1039,15 @@ struct GraphicsStages {
         if (!Translated()) return true;
         // A fetch maps ISG1 semantics to desktop IA inputs. The driver
         // checks their formats and names against the original input layout.
+        // The current task frontend exposes a group payload only. Its ABI
+        // must match the mesh stage regardless of stream subobject order.
+        if (amplification && (!mesh || !amplificationIO.payloadBytes || !amplificationIO.layout.views.empty() ||
+            !amplificationIO.layout.samplers.empty() || !amplificationIO.layout.constants.empty())) return false;
+        if (vertexIO.payloadBytes!=amplificationIO.payloadBytes) return false;
         if (!vertex || !root || inputs < vertexIO.inputElements || (!vertexIO.inputElements && inputs) ||
-            ((psRows != UINT_MAX || pixelIO.readsPosition) && vsRows != psRows)) return false;
+            (psRows != UINT_MAX &&
+                (vsRows!=psRows || vertexIO.varyingMasks!=pixelIO.varyingMasks ||
+                 vertexIO.halfRows!=pixelIO.halfRows || vertexIO.clipRows!=pixelIO.clipRows))) return false;
         if (!pixel) return !count && depth != DXGI_FORMAT_UNKNOWN;
         if (count > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT || (pixelIO.colorTargets >> count) ||
             (pixelIO.writesDepth && depth == DXGI_FORMAT_UNKNOWN)) return false;
@@ -1106,6 +1255,7 @@ bool TranslateScarlettPipelineStateStream(
     };
 
     size_t offset = 0u;
+    size_t rootOffset=SIZE_MAX;
     bool hasDepthStencilSubobject = false;
     bool hasDsOptions = false;
     ScarlettDepthStencilOptionsDesc dsOptions{};
@@ -1128,6 +1278,8 @@ bool TranslateScarlettPipelineStateStream(
 
         if (!layout.skip) {
             if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
+                if (rootOffset!=SIZE_MAX) return false;
+                rootOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign);
                 std::memcpy(&out.rootSignature, payloadPtr, sizeof(out.rootSignature));
                 if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS ||
@@ -1312,8 +1464,13 @@ bool TranslateScarlettPipelineStateStream(
     if (hasCache && !out.stages.Translated() &&
         !appendDesktop(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
                        &cache, sizeof(cache), alignof(D3D12_CACHED_PIPELINE_STATE))) return false;
-    return !out.desktopBytes.empty() && out.stages.Plan(
-        self,out.rootSignature,inputs,rts.NumRenderTargets,rts.RTFormats,dsvFormat);
+    if (out.desktopBytes.empty() || !out.stages.Plan(
+        self,out.rootSignature,inputs,rts.NumRenderTargets,rts.RTFormats,dsvFormat)) return false;
+    if (auto* host=out.stages.hostRoot.Get()) {
+        if (rootOffset==SIZE_MAX) return false;
+        std::memcpy(out.desktopBytes.data()+rootOffset,&host,sizeof(host));
+    }
+    return true;
 }
 
 // Preserve desktop descriptor callers' native COM identity. Guest graphics
@@ -1341,7 +1498,8 @@ HRESULT CreateHostPipeline(ScarlettDevice* self, const char* method, void* calle
     }
     if (!wrap) return hr;
     return pipeline_binding::GraphicsPipelineView::Create(
-        *self->pipelineRegistry, native.Get(), root, root, iid, out, renderFlags,stages.plan);
+        *self->pipelineRegistry, native.Get(), root, stages.hostRoot ? stages.hostRoot.Get() : root,
+        iid, out, renderFlags,stages.plan);
 }
 
 HRESULT CreateNativeScarlettPipelineStream(
@@ -1689,13 +1847,14 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
         pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(
             sanitizedDesc.BlendState, sanitizedDesc.RTVFormats, sanitizedDesc.NumRenderTargets);
         if (stages.Translated()) {
+            if (stages.hostRoot) sanitizedDesc.pRootSignature=stages.hostRoot.Get();
             sanitizedDesc.CachedPSO = {};
             renderFlags = ComputeScarlettPsoRenderFlags(sanitizedDesc.BlendState,
                 sanitizedDesc.RasterizerState, sanitizedDesc.DepthStencilState.DepthWriteMask);
         }
     }
     return CreateHostPipeline(self, "CreateGraphicsPipelineState", _ReturnAddress(),
-        riid, ppPipelineState, stages.Translated(), sanitizedDesc.pRootSignature, renderFlags,stages,
+        riid, ppPipelineState, stages.Translated(), pDesc ? pDesc->pRootSignature : nullptr, renderFlags,stages,
         [&](REFIID id, void** result) {
             return self->desktop->CreateGraphicsPipelineState(pDesc ? &sanitizedDesc : nullptr, id, result);
         });

@@ -124,7 +124,7 @@ public:
         UINT tableDescriptorCount = 0u;
         bool tableHasUnboundedRange = false;
         std::vector<DescriptorRangeInfo> ranges;
-        UINT constantRegister=0, constantSpace=0;
+        UINT shaderRegister=0, registerSpace=0;
         D3D12_SHADER_VISIBILITY visibility=D3D12_SHADER_VISIBILITY_ALL;
     };
 

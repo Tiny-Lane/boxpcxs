@@ -407,8 +407,13 @@ HRESULT RootSignatureCatalog::Register(
                 info.visibility = src.ShaderVisibility;
                 if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
                     info.num32BitValues = src.Constants.Num32BitValues;
-                    info.constantRegister = src.Constants.ShaderRegister;
-                    info.constantSpace = src.Constants.RegisterSpace;
+                    info.shaderRegister = src.Constants.ShaderRegister;
+                    info.registerSpace = src.Constants.RegisterSpace;
+                } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
+                           src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+                           src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+                    info.shaderRegister = src.Descriptor.ShaderRegister;
+                    info.registerSpace = src.Descriptor.RegisterSpace;
                 } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
                     info.numRanges = src.DescriptorTable.NumDescriptorRanges;
                     if (src.DescriptorTable.pDescriptorRanges && src.DescriptorTable.NumDescriptorRanges > 0u) {

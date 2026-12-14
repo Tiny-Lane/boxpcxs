@@ -40,11 +40,14 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
     switch (stage) {
     case Stage::Vertex: selected = 40; break;
     case Stage::Pixel: selected = 48; break;
+    // The hardware TS record is a compute launch followed by the
+    // task-specific payload size and indirect dispatch stride.
+    case Stage::Amplification: selected = 56; break;
     case Stage::Mesh: selected = 72; break;
     case Stage::Compute: selected = 96; break;
     default: return DXGI_ERROR_UNSUPPORTED;
     }
-    for (size_t i : {8, 16, 24, 32, 40, 48, 72, 96}) {
+    for (size_t i : {8, 16, 24, 32, 40, 48, 56, 72, 96}) {
         uint64_t offset = 0;
         if (!ReadPod(p, i, offset)) return DXGI_ERROR_UNSUPPORTED;
         if (i == selected) out.record = offset;
@@ -63,7 +66,9 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
         (ranges && !ContainsRange(p.size(), layout, ranges*20ull)) ||
         (out.resources && !ContainsRange(p.size(), used, out.resources*20ull)))
         return DXGI_ERROR_UNSUPPORTED;
-    if (stage==Stage::Mesh) {
+    if (stage==Stage::Amplification) {
+        if (start<r+156) return DXGI_ERROR_UNSUPPORTED;
+    } else if (stage==Stage::Mesh) {
         // The mesh record extends the vertex table with launch and
         // output limits. These are maxima, never the emitted counts.
         if (start<r+84+0x45c || lds>28672) return DXGI_ERROR_UNSUPPORTED;

@@ -1,5 +1,8 @@
 #include "native_graphics_bindings.h"
+#include "native_amplification.h"
 #include "native_graphics_mesh.h"
+#include "native_graphics_payload.h"
+#include "native_graphics_flow.h"
 #include "native_graphics_wave.h"
 
 #include <algorithm>
@@ -104,47 +107,30 @@ struct PixelExports {
     }
 };
 
-// A pending P1 result cannot be consumed as a completed value. Keep it
-// undefined until P2 for the same attribute and channel arrives.
-bool Interpolate(Emitter& e, const GraphicsLinkage& link, UINT op,
-                 std::array<UINT,256>& partial)
-{
-    const UINT dst=(op>>18)&255, src=op&255, step=(op>>16)&3;
-    const UINT slot=(op>>10)&63, chan=(op>>8)&3, pair=slot*4+chan+1;
-    if (slot>=link.rowCount || !(link.maskBySlot[slot]&(1u<<chan)) || e.state.pendingBuffer[dst])
-        return false;
-    const UINT row=link.rowBySlot[slot];
-    if (partial[dst]!=(step==1 ? pair : 0)) return false;
-    if (link.flat&(1u<<row)) {
-        if (step!=2 || src!=2) return false; // P0, the provoking vertex
-    } else {
-        if (step>1 || src!=step || e.state.v[src] || partial[src]) return false;
-        if (!step) {
-            partial[dst]=pair;
-            e.state.v.reset(dst);
-            return true;
-        }
-        partial[dst]=0;
-    }
-    e.Put(dst,"asuint(attr"+to_string(row)+"."+ "xyzw"[chan]+")");
-    return true;
-}
-
 // Graphics can share register ALU, descriptor SMEM and load operations.
 // Compute-only lane numbering, group barriers, EXEC control flow and stores
 // require different stage contracts and must never enter this straight line.
 bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
 {
     const UINT family=op>>26;
-    if (ps && ps->survivors!=UINT_MAX) {
+    if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join) {
         const bool wide=e.waveSize==64;
         if ((op>>16)==0xbf80) return true;
-        if ((op>>16)==0xbf84) return ps->BranchNoSurvivors(e,op);
         if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return ps->Intersect(e,op);
+        if (ps->expanded!=UINT_MAX) return false;
+        if ((op&0xff80ff00)==(wide ? 0xbe800a00u : 0xbe800900u))
+            return ps->ExpandSurvivors(e,op);
+        if ((op>>16)==0xbf88 && !ps->testSurvivors) return ps->BranchEmpty(e,op);
+        if (ps->scope==PixelExecution::Scope::Selected && !ps->testSurvivors &&
+            (op>>23)==(wide ? 0x115u : 0x114u)) return ps->Exclude(e,op);
+        if ((op>>16)==0xbf84) return ps->BranchNoSurvivors(e,op);
         if ((op>>8)==(wide ? 0xbefe04u : 0xbefe03u)) return ps->Move(e,op);
         return false;
     }
-    if (!(op>>31) || family==0x35 || op>>16==0xcc20) {
+    // VOP3P encodes operand selectors across both words. Its low bits
+    // are the destination and modifiers, never a compact source code.
+    if (family==0x33) return e.Vector(op);
+    if (!(op>>31) || family==0x35) {
         const UINT tag=op>>25;
         const UINT kind=family==0x35 ? (op>>16)&1023 : tag==63 ? 384+((op>>9)&255) :
                         tag==62 ? (op>>17)&255 : 256+tag;
@@ -160,7 +146,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
                 dest>=106 || e.state.pendingScalar[dest]) return false;
             if (ps) ps->saved[e.waveSize==64 ? dest&~1u : dest]=PixelExecution::Scope::Unknown;
         }
-        if ((kind>=0x360 && kind<=0x366) || kind==0x377 || kind==0x378) return false;
+        if ((kind>=0x360 && kind<=0x366 && kind!=0x364) || kind==0x377 || kind==0x378) return false;
         if (family!=0x35 && ((op&511)==233 || (op&511)==234 || (op&511)==250)) return false;
         if (kind<256 && (kind&16)) return ps && ps->Select(e,op);
         // An explicit predicate destination can clobber a saved EXEC.
@@ -176,10 +162,11 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
             }
             if (dst>106 || e.state.pendingScalar[dst] ||
                 (e.waveSize==64 && e.state.pendingScalar[dst+1])) return false;
-            if ((e.masked || !ps->flow.loops.empty()) && (dst!=106 || sdwa)) return false;
-            if (e.masked) {
-                if (!ps->join || kind>=256) return false;
-                ps->selectedVcc=true;
+            if (!ps->flow.loops.empty() && (dst!=106 || sdwa)) return false;
+            if (e.masked && !ps->Live()) {
+                if (!ps->join || kind>=256 || sdwa) return false;
+                ps->selectedPredicates.set(dst);
+                if (dst==106) ps->selectedVote=true; // VCMP already includes EXEC.
             }
             ps->flow.Compare(e,op,kind,dst);
             ps->saved[dst]=PixelExecution::Scope::Unknown;
@@ -188,23 +175,49 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
     }
     if (ps) {
         const bool wide=e.waveSize==64;
-        if ((op>>16)==(wide ? 0x87eau : 0x876au) ||
-            (!e.masked && (op>>23)==(wide ? 0x115u : 0x114u) && (op&255)==126)) {
-            const UINT dst=(op>>16)&127;
-            if (dst>=ps->saved.size()) return false;
-            ps->saved[dst]=PixelExecution::Scope::Unknown;
-            return ps->flow.MaskOperation(e,op);
+        const UINT scalar=(op>>23)&127, kind=scalar|1u;
+        if ((op>>30)==2 && (scalar&1)==UINT(wide) &&
+            (kind==11 || kind==15 || kind==17 || kind==19 || kind==21) &&
+            ((op>>16)&127)<=106 && !(e.masked && kind==21)) {
+            const UINT dst=(op>>16)&127,a=op&255,b=(op>>8)&255;
+            if (wide || dst==106 || a==126 || b==126 || e.IsPredicate(a) || e.IsPredicate(b)) {
+                if (e.masked && !ps->Live()) {
+                    if (!ps->join) return false;
+                    ps->selectedPredicates.set(dst);
+                    // XOR/OR can also set bits on unselected lanes.
+                    if (dst==106) ps->selectedVote=kind==15 && (a==126 || b==126);
+                }
+                ps->saved[dst]=PixelExecution::Scope::Unknown;
+                return ps->flow.MaskOperation(e,op);
+            }
         }
+        if ((op&0xff80ff00)==(wide ? 0xbe802400u : 0xbe803c00u))
+            return ps->Select(e,op,true);
+        if ((op>>16)>=0xbf00 && (op>>16)<=0xbf0b)
+            return (!e.masked || ps->Live()) && ps->flow.loops.empty() && e.Instruction(op);
         if ((op>>8)==(wide ? 0xbeea04u : 0xbeea03u)) {
             ps->saved[106]=PixelExecution::Scope::Unknown;
             return ps->flow.MoveVcc(e,op&255);
         }
-        if ((op>>17)==(0xbf86u>>1))
-            return !ps->outstanding.any() && ps->flow.Branch(e,op);
+        if (ps->join && (op>>17)==(0xbf86u>>1)) return ps->GuardDiscard(e,op);
+        if ((op>>16)==0xbf82 || (op>>18)==(0xbf84u>>2))
+            return !ps->outstanding.any() && ps->flow.Branch(e,op,ps->Live());
         // The latch checks the identity of every incoming SGPR. Keep
         // EXEC and the rasterizer's helper scope stable across this flow.
         if (!ps->flow.loops.empty() && family!=0x38 && family!=0x3c && family!=0x3d &&
             (op>>16)!=0xbf8c && (op>>16)!=0xbf80) return false;
+        if ((op&0xff80ff00)==0xbe800300) {
+            const UINT src=op&255, dst=(op>>16)&127;
+            if (dst==ps->survivors) return false;
+            if (!wide && src!=126 && dst<106 && e.IsPredicate(src)) {
+                ps->flow.uniform.set(dst,ps->flow.uniform[src]);
+                ps->saved[dst]=PixelExecution::Scope::Unknown;
+            }
+            if (ps->LoadParameter(e,src))
+                return dst<106 && !e.state.pendingScalar[dst] && e.Instruction(op);
+            // A scalar write to NULL only consumes its source (and literal).
+            if (dst==125) return !e.masked && e.Instruction(op);
+        }
         const bool allowScopeChange=!ps->flow.Open();
         if ((op>>16)==0xd8d4) return allowScopeChange && ps->Swizzle(e,op);
         if ((op>>16)==0xbf88) return allowScopeChange && ps->BranchEmpty(e,op);
@@ -214,16 +227,23 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return allowScopeChange && ps->Expand(e);
         if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return allowScopeChange && ps->Intersect(e,op);
         if ((op>>16)==0xbf8c && ps->outstanding.any()) ps->Wait(e,op);
-        if (e.masked && (op>>16)!=0xbf8c && (op>>16)!=0xbf80) return ps->SelectedLoad(e,op);
+        if (e.masked && (!ps->Live() || family==0x3c) && (op>>16)!=0xbf8c && (op>>16)!=0xbf80)
+            return ps->SelectedLoad(e,op);
         if (ps->outstanding.any() && family==0x3d) return false;
     }
-    if (family==0x3d || family==0x38 || (family==0x3c && ((op&0x1000) || (ps && !e.masked))) ||
+    if (family==0x3d || family==0x38 || family==0x3a ||
+        (!ps && (op>>8)==0xbefd03) || (op&0xff80ff00)==0xbe800b00 ||
+        ((op&0xff80ff00)==0xbe800400 && e.RootWordAt(op&255,0)) ||
+        ((op&0xff80ff00)==0xbe801d00 && e.RootWordAt((op>>16)&127,1)) ||
+        (family==0x3c && ((op&0x1000) || (ps && !e.masked))) ||
         ((op>>30)==2 && (op>>28)!=11 && ((op>>16)&127)<106 &&
-         (((op>>23)&127)==2 || ((op>>23)&127)==3 || ((op>>23)&127)==14 ||
+         (((op>>23)&127)==2 || ((op>>23)&127)==3 ||
+          (((op>>23)&127)>=6 && ((op>>23)&127)<=9) || ((op>>23)&127)==14 ||
           ((op>>23)&127)==16 || ((op>>23)&127)==30 || ((op>>23)&127)==32 ||
           ((op>>23)&127)==38 || ((op>>23)&127)==53)) ||
         (op>>16)==0xbf8c || (op>>16)==0xbfa0 || (op>>16)==0xbf80 ||
         ((op&0xff80ff00)==0xbe800300 && ((op>>16)&127)<106 && (op&255)!=126) ||
+        (op&0xff80ff00)==0xbe800700 || (op>>23)==0x16f || (op>>23)==0x170 || (op>>23)==0x175 ||
         (op>>23)==0x160)
         return e.Instruction(op) && !e.hasStore;
     return false;
@@ -232,19 +252,27 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
 bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::string& source,
            UINT& varyingRows, GraphicsSignature& signature)
 {
+    if (stage==Stage::Amplification) {
+        varyingRows=0;
+        return LowerAmplification(program,psv,source,signature);
+    }
     const bool mesh=stage==Stage::Mesh, vertex=stage==Stage::Vertex, pixel=stage==Stage::Pixel;
     GraphicsLinkage link;
     PixelExports outputs;
     PixelExecution execution;
     MeshExports geometry;
-    if (!link.Read(program.io,stage) ||
+    MeshPayload payload;
+    GraphicsWaveFlow waveFlow{stage};
+    if (!link.Read(program.io,stage,container) ||
         (pixel && (!outputs.Prepare(program,container) || !execution.flow.Prepare(program.code)))) return false;
     compute_detail::ImageProgram resources;
     Emitter e{program,resources};
+    e.graphicsStage=true;
     e.pixelShader=pixel;
     UINT flags=0;
     source=registerHelpers;
-    if (!ReadPod(program.payload,program.record+20,flags) || !GraphicsBindings(e,psv,stage,source,signature))
+    if (!ReadPod(program.payload,program.record+20,flags) ||
+        !GraphicsBindings(e,psv,stage,source,signature,container))
         return false;
     e.waveSize=(flags&32) ? 32 : 64;
     std::string args;
@@ -253,36 +281,73 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         e.Put(0,"id");
         e.Put(3,"instance");
     } else if (mesh) {
-        if (!geometry.Prepare(e,psv)) return false;
+        if (!geometry.Prepare(e,psv) || !payload.Prepare(e,psv,source,signature.payloadBytes)) return false;
     } else {
-        signature.readsPosition=(link.address&0xf00)!=0;
+        if (link.rows && !execution.InitParameter(e,flags)) return false;
         args=link.PixelInputs(e);
     }
-    bool ended=false, m0=false, dummy=false, position=false, fetched=false;
+    bool ended=false, m0=false, dummy=false, position=false, distance=false, fetched=false;
     std::array<UINT,256> partial{};
+    const auto partialPair=[&]() {
+        return std::any_of(partial.begin(),partial.end(),[](UINT i){return i!=0;});
+    };
     UINT written=0;
     while (e.pc<program.code.size()/4) {
+        // A P1/P2 pair is local to one basic block. An arm may reload
+        // the same M0 but cannot initialize it on just one incoming edge.
+        if (pixel && !execution.flow.arms.empty() && execution.flow.arms.back().end==e.pc &&
+            partialPair()) return false;
         if (pixel && !execution.Begin(e)) return false;
+        if (!pixel && !waveFlow.Begin(e)) return false;
+        if (mesh && !geometry.Observe(e,waveFlow)) return false;
         const UINT op=e.Next();
         if (!e.valid || e.body.size()>compute_detail::rdna::kMaxNativeSourceBytes) return false;
         if (execution.flow.Open() && (op==0xbf810000 || (op>>26)==0x3e ||
-            (op>>26)==0x32 || (op>>8)==0xbefc03)) return false;
-        if (pixel && (op>>17)==(0xbf86u>>1) &&
-            std::any_of(partial.begin(),partial.end(),[](UINT i){return i!=0;})) return false;
+            ((op>>8)==0xbefc03 && (!m0 || !execution.flow.loops.empty())))) return false;
+        if (pixel && ((op>>16)==0xbf82 || (op>>18)==(0xbf84u>>2)) && partialPair()) return false;
         if (ended) {
             if (op!=0xbf9f0000) return false;
             continue;
         }
+        if (!pixel) {
+            bool handled=false;
+            if (!waveFlow.Instruction(e,op,handled) || !e.valid) return false;
+            if (handled) continue;
+            if (mesh && (!payload.Instruction(e,op,handled) || !e.valid)) return false;
+            if (handled) continue;
+            if (mesh && (op==0xbf900009 || (op>>8)==0xbefc03 || (op>>23)==0x175 || (op>>26)==0x36 ||
+                (op>>16)==0xd765 || (op>>16)==0xd766 || (op&0xff80ffff)==0x9380ff03 ||
+                ((op&0xfe01ffff)==0x7e000505 && !e.state.v[5] &&
+                 !e.state.payloadLow[5] && !e.state.payloadHigh[5]))) {
+                if (!geometry.Instruction(e,op,waveFlow) || !e.valid) return false;
+                continue;
+            }
+        }
         if (op==0xbf810000) {
-            if (!execution.End(e,ended)) return false;
+            // A final vertex prefix may leave EXEC narrowed. The Mesh
+            // flow and export checks own its reconvergence and coverage.
+            if (mesh) ended=true;
+            else if (!execution.End(e,ended)) return false;
             continue;
         }
         if ((op&0xffffe000)==0xf8000000) {
             const UINT extra=e.Next(), slot=(op>>4)&63, mask=op&15;
+            if (mesh) {
+                if (!e.valid || !geometry.Export(e,link,op,extra,waveFlow)) return false;
+                continue;
+            }
             const UINT width=std::popcount(mask);
             if (!e.valid || (op&0x400) || !execution.Export(e,op)) return false;
             if (execution.nullPath) continue;
             if (!width || mask!=(1u<<width)-1) return false;
+            if (vertex && (slot==13 || slot>=32)) {
+                if (slot==32 && mask==15 && !link.rows && !dummy) {
+                    dummy=true;
+                    for (UINT i=0;i<4;++i) e.Read(256+((extra>>(8*i))&255),0);
+                    if (!e.valid) return false;
+                } else if (!link.ExportParameters(e,slot,mask,extra,written,distance,false)) return false;
+                continue;
+            }
             std::string value="uint"+to_string(width)+"(";
             for (UINT i=0;i<width;++i) {
                 if (i) value+=",";
@@ -291,20 +356,9 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             if (!e.valid) return false;
             value+=")";
             // Snapshot at EXP, before subsequent register writes.
-            if (mesh && !geometry.vertices) return false;
-            const auto output=mesh ? "if(lane<"+e.Bits(geometry.vertices)+")result[lane]." : std::string{};
-            if (!pixel && slot>=32 && width==4) {
-                if (slot==32 && !link.rows && !dummy) { dummy=true; continue; }
-                if (!link.maskBySlot[slot-32]) return false;
-                const auto row=link.rowBySlot[slot-32];
-                if (written&(1u<<row)) return false;
-                written|=1u<<row;
-                e.body+=output+"attr"+to_string(row)+"=asfloat("+value+");\n";
-            } else if (!pixel && slot==12 && width==4 && !position) {
+            if (!pixel && slot==12 && width==4 && !position) {
                 position=true;
-                e.body+=output+"pos=asfloat("+value+");\n";
-            } else if (mesh && slot==20 && width==1) {
-                if (!geometry.ExportIndices(e,value)) return false;
+                e.body+="pos=asfloat("+value+");\n";
             } else if (pixel && slot<8 && !outputs.widths[slot]) {
                 outputs.slots|=1u<<slot;
                 outputs.widths[slot]=width;
@@ -322,40 +376,72 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             continue;
         }
         if (pixel && link.rows && (op&0xffffff00)==0xbefc0300 && (op&255)<106) {
-            if (e.masked) return false;
+            if (!execution.LoadParameter(e,op&255)) return false;
             m0=true;
             continue;
         }
-        if (pixel && (op>>26)==0x32) {
-            if (e.masked || !m0 || !Interpolate(e,link,op,partial)) return false;
+        if (pixel && link.halfSlots && op==0xba800881) {
+            // Only an unconditional full-field S_SETREG_IMM32_B32 can
+            // change the static mode. No path-dependent write may cross
+            // a join, a saved EXEC region or a loop backedge.
+            if (e.masked || execution.flow.Open() || execution.join || execution.emptyPath ||
+                execution.survivors!=UINT_MAX || execution.scope==PixelExecution::Scope::Selected)
+                return false;
+            const UINT mode=e.Next();
+            if (!e.valid || (mode!=0 && mode!=3)) return false;
+            link.truncateHalf=mode==3;
+            link.usesTruncation|=link.truncateHalf;
             continue;
         }
-        if (!RegisterInstruction(e,op,pixel ? &execution : nullptr) &&
-            !(mesh && geometry.Instruction(e,op))) return false;
+        if (pixel && ((op>>26)==0x32 || (op>>16)==0xd742 || (op>>16)==0xd75a)) {
+            if (!execution.flow.loops.empty() || (e.masked && !execution.Live()) ||
+                !m0 || !link.Interpolate(e,op,partial)) return false;
+            continue;
+        }
+        if (!link.AllowsRounding(op) || !RegisterInstruction(e,op,pixel ? &execution : nullptr)) return false;
         if (!e.valid) return false;
         // P1 values are deliberately absent from the definite-assignment
         // set. A write to any such register breaks the pair.
         for (UINT i=0;i<partial.size();++i) if (partial[i] && e.state.v[i]) return false;
     }
-    if (!ended || execution.flow.Open() || e.accessed.count()!=resources.views.size() ||
-        std::any_of(partial.begin(),partial.end(),[](UINT i){return i!=0;})) return false;
+    if (!ended || execution.flow.Open() || waveFlow.Open() || e.accessed.count()!=resources.views.size() ||
+        partialPair()) return false;
     if (!resources.directSamplerSlots.empty()) {
         Bytes sfi;
         UINT features=0;
         if (!pixel || !translated_shader_cache::detail::FindDxbcChunk(container,"SFI0",sfi) ||
             !ReadPod(sfi,0,features) || !(features&0x04000000u)) return false;
     }
+    // Heap bases can be carried by shared stage prologues. A direct
+    // resource access additionally needs a validated runtime heap lease.
+    if (resources.directBufferRead || resources.directTextureRead) {
+        Bytes sfi;
+        UINT features=0;
+        if (!translated_shader_cache::detail::FindDxbcChunk(container,"SFI0",sfi) ||
+            !ReadPod(sfi,0,features) || !(features&0x02000000u)) return false;
+        signature.directBufferRead=resources.directBufferRead;
+        signature.directTextureRead=resources.directTextureRead;
+        compute_detail::rdna::AppendHeapHelpers(resources,source,translated_shader_cache::kNativeRootBoundSpace);
+        e.body.insert(0,"uint heapOffset[26];\n");
+    }
+    if (!FinishGraphicsBindings(resources,source,signature)) return false;
     signature.layout.views=std::move(resources.views);
     signature.layout.samplers=std::move(resources.directSamplerSlots);
     if (vertex) {
-        if (!position || written!=link.rows || fetched!=bool(link.fetchCount)) return false;
-        if (link.rows) args+=","+link.Parameters(true);
+        if (!position || written!=link.slots || fetched!=bool(link.fetchCount) ||
+            distance!=bool(link.clipMask)) return false;
         args+=",out float4 pos:SV_Position";
+        if (link.rows) args+=","+link.Parameters(true);
+        if (link.clipMask) args+=",out "+link.ClipDeclaration();
     } else if (mesh) {
-        if (!geometry.indices || !position || written!=link.rows) return false;
+        if (!payload.Finish() || !geometry.Finish(e,link)) return false;
     } else if (!outputs.Finish(args,e.body,signature)) return false;
     varyingRows=link.Key();
-    source+=mesh ? geometry.Entry(link) : "void main("+args+")";
+    signature.varyingMasks=link.channels;
+    signature.clipRows=link.clipRows;
+    signature.halfRows=link.halfRows;
+    if (link.usesTruncation) source+=GraphicsLinkage::truncateHelper;
+    source+=mesh ? geometry.Entry(link,signature.payloadBytes!=0) : "void main("+args+")";
     constexpr std::string_view opening="{uint s[106],v[256],m0;bool mask[108],active=true,scc;\n";
     const auto bytes=source.size()+opening.size()+e.body.size()+1;
     if (bytes>compute_detail::rdna::kMaxNativeSourceBytes) return false;
@@ -374,7 +460,8 @@ try {
     out.reset();
     varyingRows=UINT_MAX;
     if (signature) *signature={};
-    if (!bc.pShaderBytecode || (stage!=Stage::Vertex && stage!=Stage::Pixel && stage!=Stage::Mesh))
+    if (!bc.pShaderBytecode || (stage!=Stage::Vertex && stage!=Stage::Pixel &&
+                               stage!=Stage::Mesh && stage!=Stage::Amplification))
         return false;
     // Different streams routinely share a stage. A hash chooses a bucket,
     // but reuse requires equal stage and every byte of the guest container.
@@ -423,7 +510,8 @@ try {
     GraphicsSignature io{};
     const bool supported = SUCCEEDED(hr) && Lower(program,stage,container,chunks.psv0Chunk,source,rows,io);
     // Cache deterministic rejections, never compiler or allocation failures.
-    if (supported && FAILED(Compile(std::move(source), stage, !io.layout.samplers.empty(), code))) return false;
+    if (supported && FAILED(Compile(std::move(source), stage,
+        !io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead, code))) return false;
     if (bytes.size() + (code ? code->size() : 0) <= 8192) {
         Entry candidate{stage, std::string(bytes), code, rows, io};
         const std::lock_guard lock(bucket.mutex);

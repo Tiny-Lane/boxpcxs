@@ -9,16 +9,19 @@ namespace pc_compat::native_shader {
 // valid entries. An unknown allocation cannot use capacity as a substitute.
 struct MeshExports {
     UINT lanes=0, maxVertices=0, maxPrimitives=0, vertices=0, primitives=0;
-    bool indices=false;
+    bool indices=false, distance=false;
+    UINT localWords=0;
+    bool localWrites=false;
+    std::bitset<256> pendingLocal;
 
     bool Prepare(compute_detail::rdna::Emitter& e, Bytes psv)
     {
         using compute_detail::ReadPod;
         const auto io=e.program.io;
         std::array<uint16_t,4> limits{};
-        UINT clip=0, lds=0;
-        if (!ReadPod(io,0x448,limits) || !ReadPod(io,0x194,clip) || clip ||
-            !ReadPod(e.program.payload,e.program.record+76,lds) || lds) return false;
+        UINT lds=0;
+        if (!ReadPod(io,0x448,limits) ||
+            !ReadPod(e.program.payload,e.program.record+76,lds) || lds%4 || lds>28672) return false;
         lanes=limits[0];
         maxVertices=limits[1];
         maxPrimitives=limits[2];
@@ -33,22 +36,223 @@ struct MeshExports {
                 !ReadPod(psv,40,group) || group!=std::array<UINT,3>{lanes,1,1}) return false;
         }
         e.threads=lanes;
+        e.localWords=localWords=lds/4;
         return true;
     }
 
-    bool Instruction(compute_detail::rdna::Emitter& e, UINT op)
+    // Track the provenance of a logical group lane, and of the two
+    // counts packed into M0. An SGPR overwrite invalidates proofs that
+    // depended on its previous contents, even when the number is reused.
+    using Emitter=compute_detail::rdna::Emitter;
+    enum Tag { None, Wave, Low, Local, Lane, Selected, Shifted, Counts, Complement, Cull,
+               Masked, Positive };
+    struct Fact {
+        Tag tag=None;
+        UINT v=UINT_MAX,p=UINT_MAX,mask=UINT_MAX;
+        // Masked carries may-set bits and must-set bits. Positive
+        // instead carries an inclusive numeric upper bound and min=1.
+        UINT upper=UINT_MAX, required=0;
+    };
+    std::array<Fact,256> vg{};
+    std::array<Fact,128> sg{};
+    Fact allocation;
+    bool merged=true, uniform=true, allocated=false, broadcast=false, nullPos=false, nullPrim=false;
+    bool position=false;
+    UINT written=0;
+
+    template<class Flow> bool Observe(Emitter& e,Flow& flow)
     {
-        using std::to_string;
-        if (op==0xbf900009) { // S_SENDMSG GS_ALLOC_REQ
-            if (vertices || !e.state.m0 || (*e.state.m0&~0x7ff7ffu)) return false;
-            vertices=*e.state.m0 & 2047;
-            primitives=(*e.state.m0>>12)&2047;
-            if (!vertices || vertices>maxVertices || vertices>lanes ||
-                !primitives || primitives>maxPrimitives || primitives>lanes) return false;
-            e.body+="SetMeshOutputCounts("+to_string(vertices)+","+to_string(primitives)+");\n";
+        using compute_detail::ReadPod;
+        UINT op=0,arg=0;
+        if (!ReadPod(e.code,e.pc*4,op)) return false;
+        // An incoming value remains valid through a split only if neither
+        // path writes it. Never publish one arm's definition at the join.
+        // Packing within the proven singleton is local to that same arm.
+        const bool whole=flow.Full() && !flow.Open();
+        const auto scalar=[&](UINT dst,Fact value=Fact{}) {
+            if (!whole && value.tag!=None) {
+                const bool pack=value.tag==Shifted || value.tag==Counts;
+                if (!pack || flow.arms.size()!=1 || flow.arms.front().branch!=Flow::Branch::Exec)
+                    value={};
+            }
+            if (dst==3) merged=false;
+            const auto invalidate=[&](Fact& x) {
+                if (x.v==dst || x.p==dst || x.mask==dst) x={};
+            };
+            for (auto& x:sg) invalidate(x);
+            for (auto& x:vg) invalidate(x);
+            invalidate(allocation);
+            invalidate(value);
+            sg[dst]=value;
+        };
+        const UINT family=op>>26, dst=(op>>16)&127, a=op&255, b=(op>>8)&255;
+        // DS uses LGKM, not the VM counter. Allow independent adjacent
+        // reads, but do not publish any result ahead of its LGKM wait.
+        if ((op&0xffff3f00)==0xbf8c0000) pendingLocal.reset();
+        else if (pendingLocal.any() && family!=0x36) return false;
+        if (op==0xbf8a0000 && flow.Full() && !flow.Open()) localWrites=false;
+        if (family==0x36) {
+            if (!localWords || !ReadPod(e.code,e.pc*4+4,arg)) return false;
+            const UINT kind=(op>>18)&255, dest=arg>>24;
+            if (kind>=54 && kind<=56) {
+                const UINT width=kind==54 ? 1u : 2u;
+                if (localWrites || pendingLocal[arg&255] || dest+width>256) return false;
+                for (UINT i=dest;i<dest+width;++i) {
+                    if (pendingLocal[i] || e.state.pendingBuffer[i]) return false;
+                    pendingLocal.set(i);
+                    vg[i]={};
+                }
+            } else if (kind>=13 && kind<=15 && !pendingLocal.any()) {
+                // A subsequent cross-lane read needs a converged LDS
+                // barrier even when one guest wave spans two host waves.
+                localWrites=true;
+            } else return false;
+        } else if ((op&~0x000c0fffu)==0xdc308000) {
+            if (!ReadPod(e.code,e.pc*4+4,arg)) return false;
+            constexpr UINT widths[]{1,2,4,3};
+            const UINT start=arg>>24, end=start+widths[(op>>18)&3];
+            if (end>256) return false;
+            for (UINT i=start;i<end;++i) vg[i]={};
+        } else if (family==0x3d) {
+            const UINT k=(op>>18)&255, start=(op>>6)&127;
+            for (UINT i=0;i<(1u<<(k&7)) && start+i<128;++i) scalar(start+i);
+        } else if (family==0x38 || family==0x3a || family==0x3c) {
+            if (!ReadPod(e.code,e.pc*4+4,arg)) return false;
+            const UINT start=(arg>>8)&255;
+            for (UINT i=start;i<start+4 && i<256;++i) vg[i]={};
+        } else if (op>>30==2 && (op>>23)<0x17e) {
+            const auto left=a<128 ? sg[a] : Fact{}, right=b<128 ? sg[b] : Fact{};
+            Fact result;
+            UINT literal=0;
+            if ((a==255 || b==255) && op>>28!=11 &&
+                !ReadPod(e.code,e.pc*4+4,literal)) return false;
+            const auto imm=[&](UINT src,UINT& bits) {
+                if (src==255) { bits=literal; return true; }
+                return InlineBits(src,bits);
+            };
+            UINT bits=0;
+            if ((op&0xff80ffff)==0x9380ff03 && merged) {
+                if (!ReadPod(e.code,e.pc*4+4,arg) || arg!=0x40018) return false;
+                result.tag=Wave;
+                uniform=false;
+            } else if ((op>>23)==0x10e && (imm(b,bits) || imm(a,bits))) {
+                result.tag=Masked;
+                result.upper=bits;
+            } else if ((op>>23)==0x127 && imm(b,bits)) {
+                const UINT width=(bits>>16)&127;
+                result.tag=Masked;
+                result.upper=width>=32 ? UINT_MAX : (1u<<width)-1;
+            } else if ((op>>23)==0x102 && b==129 && left.tag==Masked && left.upper<UINT_MAX) {
+                result.tag=Positive;
+                result.upper=left.upper+1;
+            } else if ((op&0xff80ff00)==0xbe800300) result=left;
+            else if ((op>>23)==0x11e && b==140 && left.tag==Selected)
+                result={Shifted,UINT_MAX,left.v,left.mask};
+            else if ((op>>23)==0x110) {
+                const auto& v=left.tag==Selected ? left : right;
+                const auto& p=left.tag==Shifted ? left : right;
+                if (v.tag==Selected && p.tag==Shifted && v.mask==p.mask)
+                    result={Counts,v.v,p.p,v.mask};
+                else if (left.tag==Masked && imm(b,bits)) {
+                    result=left;
+                    result.upper|=bits;
+                    result.required|=bits;
+                }
+            } else if ((op>>23)==0x113 && (a==193 || b==193))
+                result={Complement,UINT_MAX,UINT_MAX,a==193 ? b : a};
+            scalar(dst,result);
+            if ((op>>23)==0x11f) {
+                if (dst==127) return false;
+                scalar(dst+1);
+            }
+        } else if (!(op>>31) || family==0x35 || family==0x33) {
+            // V_NOP has no destination. Its reserved VDST field must
+            // not invalidate an unrelated live lane ID (often v0).
+            if ((op&0xfe01fe00)==0x7e000000 || op>>16==0xd580) return true;
+            const bool ext=family==0x35 || family==0x33;
+            if (ext && !ReadPod(e.code,e.pc*4+4,arg)) return false;
+            const UINT d=ext ? op&255 : (op>>17)&255;
+            if ((op&0xfe01ff00)==0x7e000500) {
+                if (d>=106) return false;
+                if (a!=5 || e.state.v[5]) uniform=false;
+                scalar(d,(vg[a].tag==Selected || vg[a].tag==Positive) ? vg[a] : Fact{});
+            } else if (op>>25==62 || (family==0x35 && (op>>16)<0xd500)) {
+                // A comparison names the VGPR version at the compare,
+                // not a lane ID reconstructed later inside the branch.
+                flow.laneCompare=vg[((ext ? arg : op)>>9)&255].tag==Lane;
+                uniform=false;
+                if (ext && d<128) scalar(d);
+            } else {
+                const UINT x=arg&511,y=(arg>>9)&511,z=(arg>>18)&511;
+                Fact result;
+                UINT bits=0;
+                if ((op&0xfe01fe00)==0x7e000200 && InlineBits(op&511,bits) && bits && bits<=64)
+                    result={Positive,UINT_MAX,UINT_MAX,UINT_MAX,bits,bits};
+                if (op>>16==0xd765 && x==193 && y==128)
+                    result.tag=e.waveSize==32 ? Local : Low;
+                if (op>>16==0xd766 && x==193 && y>=256 && vg[y-256].tag==Low)
+                    result.tag=Local;
+                if ((op&0xffffff00)==0xd7460000 && x<106 && sg[x].tag==Wave &&
+                    y==(e.waveSize==64 ? 134u : 133u) && z>=256 && vg[z-256].tag==Local)
+                    result.tag=Lane;
+                if ((op&0xffffff00)==0xd5010000 && !(arg>>27) && x<106 && y==129 && z<106)
+                    result={Selected,x,UINT_MAX,z};
+                if (!whole) result={};
+                if (flow.NullPath() && (op&0xfe01ffff)==0x7e007081) result.tag=Cull;
+                vg[d]=result;
+            }
+        }
+        return true;
+    }
+
+    template<class Flow> bool Instruction(Emitter& e, UINT op, const Flow& flow)
+    {
+        if ((op>>26)==0x36) return e.LocalMemory(op) && e.valid;
+        if (op==0xbf900009) {
+            if (allocated || !e.state.hasM0) return false;
+            if (e.state.m0) {
+                if (!flow.Full() || e.guarded || (*e.state.m0&~0x7ff7ffu)) return false;
+                vertices=*e.state.m0&2047;
+                primitives=(*e.state.m0>>12)&2047;
+                if (!vertices || vertices>maxVertices || vertices>lanes ||
+                    !primitives || primitives>maxPrimitives || primitives>lanes) return false;
+            } else if (!flow.Full() || e.guarded || !uniform) {
+                if (!flow.First(flow.exec.lane) || sg[124].tag!=Counts) return false;
+                allocation=sg[124];
+                const auto& v=sg[allocation.v];
+                const auto& p=sg[allocation.p];
+                if (v.tag!=Positive || p.tag!=Positive || v.upper>maxVertices || v.upper>lanes ||
+                    p.upper>maxPrimitives || p.upper>lanes || !e.IsPredicate(allocation.mask))
+                    return false;
+                broadcast=true;
+            } else {
+                const auto& packed=sg[124];
+                if (packed.tag!=Masked || (packed.upper&~0x7ff7ffu) ||
+                    !(packed.required&2047) || !(packed.required>>12) ||
+                    (packed.upper&2047)>maxVertices || (packed.upper&2047)>lanes ||
+                    (packed.upper>>12)>maxPrimitives || (packed.upper>>12)>lanes) return false;
+            }
+            if (!broadcast && flow.Open()) return false;
+            allocated=true;
+            // One proven group lane writes both values together. Bit 31
+            // lies outside the verified 11+11-bit request. Accept its
+            // meaning only after validating the whole disabled export arm.
+            if (broadcast)
+                e.body+="if(active)meshRequest=m0|("+e.Mask(allocation.mask)+"?0x80000000u:0u);\n";
+            else e.body+="meshRequest=m0;\n";
             return true;
         }
-        if ((op&0xffffff00)==0xbefc0300 || (op>>23)==0x175)
+        if ((op&0xff80ffff)==0x9380ff03 && sg[(op>>16)&127].tag==Wave) {
+            const UINT dst=(op>>16)&127;
+            if (dst>=106 || e.state.pendingScalar[dst] || e.Next()!=0x40018) return false;
+            e.body+=e.S(dst)+"=lane/"+e.Bits(e.waveSize)+";scc="+e.S(dst)+"!=0u;\n";
+            e.state.s[dst]=compute_detail::rdna::Data;
+            e.state.scc=e.state.uniformScc=true;
+            e.state.knownScc=-1;
+            return e.valid;
+        }
+        if ((op&0xffffff00)==0xbefc0300 || (op>>23)==0x175 ||
+            ((op&0xff80ffff)==0x9380ff03 && !merged))
             return e.Instruction(op) && e.valid;
         if ((op>>16)==0xd765 || (op>>16)==0xd766) {
             // A constant mask counts prior guest lanes, even when the
@@ -69,31 +273,96 @@ struct MeshExports {
         return false;
     }
 
-    bool ExportIndices(compute_detail::rdna::Emitter& e, const std::string& packed)
+    template<class Flow> bool Export(Emitter& e,const GraphicsLinkage& link,UINT op,UINT extra,const Flow& flow)
     {
-        if (indices || !primitives) return false;
-        indices=true;
-        // Each ten-bit corner indexes this group's emitted vertices.
-        // Bit 31 requests culling. Keep culled indices in range too.
-        e.body+="if(lane<"+e.Bits(primitives)+"){uint word="+packed+
-                ";uint3 tri=uint3(word,word>>10,word>>20)&1023u;"
-                "primitive[lane].culled=(word>>31)!=0||any(tri>="+e.Bits(vertices)+");"
-                "corners[lane]=min(tri,"+e.Bits(vertices-1)+");}\n";
+        if (!allocated || (op&0x400u)) return false;
+        const UINT slot=(op>>4)&63, mask=op&15;
+        if (flow.NullPath()) {
+            // The out-of-range path allocates a placeholder and exports
+            // a disabled position plus a culled primitive. Prove both
+            // before normalizing that request to an empty meshlet.
+            if (!broadcast || allocation.tag!=Counts || flow.NullMask()!=allocation.mask) return false;
+            if (slot==12 && !mask && (op&0x800u) && !nullPos) {
+                nullPos=true;
+                return true;
+            }
+            if (slot!=20 || mask!=1 || !nullPos || nullPrim || vg[extra&255].tag!=Cull) return false;
+            e.Read(256+(extra&255),0);
+            if (!e.valid) return false;
+            nullPrim=true;
+            // The inverse predicate has its own lifetime after this
+            // point. Later comparisons may reuse the original SGPR.
+            for (UINT i=0;i<106;++i)
+                if (sg[i].tag==Complement && sg[i].mask==allocation.mask) {
+                    allocation.mask=i;
+                    return true;
+                }
+            return false;
+        }
+        const bool prim=slot==20;
+        if (broadcast) {
+            if (!nullPrim || allocation.tag!=Counts || flow.Filter()!=allocation.mask) return false;
+            const UINT count=prim ? allocation.p : allocation.v;
+            if (!flow.Prefix(flow.exec.lane,count)) {
+                // An immediate compare covers an SGPR count only when
+                // both values were proven to be the same exact number.
+                const auto& bound=sg[count];
+                if (bound.tag!=Positive || bound.required!=bound.upper || bound.upper>64 ||
+                    !flow.Prefix(flow.exec.lane,128+bound.upper)) return false;
+            }
+        } else if (!flow.Full() || flow.Open() || e.guarded) return false;
+        if (prim) {
+            if (indices || mask!=1) return false;
+            indices=true;
+            e.body+="if(active)meshTriangle="+e.Read(256+(extra&255),0)+";\n";
+            return e.valid;
+        }
+        if (slot!=12) return link.ExportParameters(e,slot,mask,extra,written,distance,true);
+        if (mask!=15 || position) return false;
+        position=true;
+        e.body+="if(active)meshVertex.pos=asfloat(uint4(";
+        for (UINT i=0;i<4;++i)
+            e.body+=(i ? "," : "")+e.Read(256+((extra>>(8*i))&255),0);
+        e.body+="));\n";
+        return e.valid;
+    }
+
+    bool Finish(Emitter& e,const GraphicsLinkage& link) const
+    {
+        if (!allocated || !position || !indices || written!=link.slots || e.guarded ||
+            pendingLocal.any() || localWords+UINT(broadcast)>28672/4 ||
+            distance!=bool(link.clipMask) ||
+            !e.targets.empty() || !e.loops.empty() || (broadcast && (!nullPrim || !nullPos))) return false;
+        // Keep the snapshots private. The sole allocating group lane
+        // broadcasts its request, and all threads call SetMeshOutputCounts
+        // once, after reconvergence and before the first host export.
+        e.body.insert(0,std::string("Vertex meshVertex;uint meshTriangle;")+
+            (broadcast ? "\n" : "uint meshRequest;\n"));
+        if (broadcast) e.body+="GroupMemoryBarrierWithGroupSync();\n";
+        e.body+="uint meshV=meshRequest&2047u,meshP=(meshRequest>>12)&2047u;\n";
+        if (broadcast) e.body+="if(meshRequest>>31){meshV=0u;meshP=0u;}\n";
+        e.body+="SetMeshOutputCounts(meshV,meshP);\n"
+                "if(lane<meshV)result[lane]=meshVertex;\n"
+                "if(lane<meshP){uint3 tri=uint3(meshTriangle,meshTriangle>>10,meshTriangle>>20)&1023u;"
+                "primitive[lane].culled=(meshTriangle>>31)!=0||any(tri>=meshV);"
+                "corners[lane]=min(tri,meshV-1u);}\n";
         return true;
     }
 
-    std::string Entry(const GraphicsLinkage& linkage) const
+    std::string Entry(const GraphicsLinkage& linkage,bool hasPayload=false) const
     {
         using std::to_string;
-        std::string text="struct Vertex{";
-        for (UINT pending=linkage.rows;pending;pending&=pending-1) {
-            const auto row=to_string(std::countr_zero(pending));
-            text+="float4 attr"+row+":TEXCOORD"+row+";";
-        }
-        text+="float4 pos:SV_Position;};struct Primitive{bool culled:SV_CullPrimitive;};\n";
+        std::string text=broadcast ? "groupshared uint meshRequest;\n" : "";
+        if (localWords) text+="groupshared uint lds["+to_string(localWords)+"];\n";
+        text+="struct Vertex{float4 pos:SV_Position;";
+        for (UINT pending=linkage.rows;pending;pending&=pending-1)
+            text+=linkage.Declaration(std::countr_zero(pending))+";";
+        if (linkage.clipMask) text+=linkage.ClipDeclaration()+";";
+        text+="};struct Primitive{bool culled:SV_CullPrimitive;};\n";
         text+="[outputtopology(\"triangle\")][numthreads("+to_string(lanes)+",1,1)]"
-              "void main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex,"
-              "out vertices Vertex result["+to_string(maxVertices)+"],"
+              "void main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex,";
+        if (hasPayload) text+="in payload Payload inputPayload,";
+        text+="out vertices Vertex result["+to_string(maxVertices)+"],"
               "out indices uint3 corners["+to_string(maxPrimitives)+"],"
               "out primitives Primitive primitive["+to_string(maxPrimitives)+"])";
         return text;

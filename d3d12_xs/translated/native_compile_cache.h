@@ -64,7 +64,11 @@ class NativeCompileCache {
         const wchar_t* target = nullptr;
         switch (key.stage) {
         case Stage::Vertex: target = key.heapIndexed ? L"vs_6_6" : L"vs_6_0"; break;
-        case Stage::Pixel: target = key.heapIndexed ? L"ps_6_6" : L"ps_6_0"; break;
+        case Stage::Pixel:
+            // Explicit barycentrics for two-step half interpolation need SM 6.1.
+            target = key.heapIndexed || key.source.find("IsHelperLane(")!=std::string::npos ? L"ps_6_6" :
+                key.source.find("SV_Barycentrics")!=std::string::npos ? L"ps_6_1" : L"ps_6_0";
+            break;
         case Stage::Compute: target = key.heapIndexed ? L"cs_6_6" : L"cs_6_0"; break;
         case Stage::Mesh: target = key.heapIndexed ? L"ms_6_6" : L"ms_6_5"; break;
         case Stage::Amplification: target = key.heapIndexed ? L"as_6_6" : L"as_6_5"; break;

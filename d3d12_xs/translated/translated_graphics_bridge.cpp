@@ -223,7 +223,8 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     const UINT effectiveRawLimit = (ctx.rawViewsBase != 0u)
         ? (plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (ctx.rawViewsBase - 1u))
         : plan.viewHeapLimit;
-    const bool needsViews=!plan.nativeLayout || !plan.nativeLayout->views.empty();
+    const bool needsViews=!plan.nativeLayout || !plan.nativeLayout->views.empty() ||
+                          cache::UsesDirectResourceHeap(plan.featureMask);
     if (!ctx.heapContentsReady || (needsViews && !viewCount) ||
         (!plan.nativeLayout && !effectiveSamplerCount) ||
         (plan.viewHeapLimit && plan.viewHeapLimit >= viewCount) ||
@@ -238,28 +239,86 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         if (externalMesh || plan.rootDescriptors.size()>kMaxRootParams ||
             (!layout->samplers.empty() && (!ctx.nativeSamplersReady || !samplerCount)))
             return Skip(counters.skipInvalidDraw,"native-graphics-layout",outReason);
+        UINT64 usedSlots=0;
         for (const auto& block:layout->constants) {
             UINT count=0,value=0;
-            if (block.slot>=kMaxRootParams || !ctx.constants ||
+            if (block.slot>=kMaxRootParams || (usedSlots & (UINT64{1}<<block.slot)) || !ctx.constants ||
                 !ctx.constants->TryGetPadded(block.slot,bindings.originalWords[block.slot],count) ||
                 count!=block.count)
                 return Skip(counters.skipInvalidDraw,"native-graphics-constants",outReason);
+            usedSlots|=UINT64{1}<<block.slot;
             for (UINT i=0;i<count;++i)
                 if (!ctx.constants->TryGetWrittenDword(block.slot,i,value))
                     return Skip(counters.skipInvalidDraw,"native-graphics-constant-hole",outReason);
         }
+        size_t srvCount=0;
         for (size_t i=0;i<plan.rootDescriptors.size();++i) {
-            const auto& table=plan.rootDescriptors[i];
-            const auto slot=table.titleSlot;
+            const auto& rd=plan.rootDescriptors[i];
+            const auto slot=rd.titleSlot;
+            if (slot>=kMaxRootParams || rd.desktopParamIndex!=slot || (usedSlots & (UINT64{1}<<slot)))
+                return Skip(counters.skipInvalidDraw,"native-graphics-root-slot",outReason);
+            usedSlots|=UINT64{1}<<slot;
+            // Keep the release prefix valid even for interleaved tables
+            // and root SRVs, including early rejection of a later slot.
+            bindings.rootResources[i]=nullptr;
+            if (!rd.boundedTable) {
+                if (rd.paramType!=D3D12_ROOT_PARAMETER_TYPE_SRV || slot>=ctx.rootDescriptors.size() ||
+                    !ctx.resolveRootVa)
+                    return Skip(counters.skipInvalidDraw,"native-graphics-root-type",outReason);
+                const auto& srvs=layout->rootSrvs;
+                const auto srv=std::find_if(srvs.begin(),srvs.end(),
+                    [slot](const auto& use){ return use.slot==slot; });
+                // A root SRV has no length field. Dynamic loads must have
+                // their own host constant, distinct from every guest slot.
+                if (srv==srvs.end() || (!srv->variableAddress && !srv->bytes) || srv->bytes%sizeof(UINT))
+                    return Skip(counters.skipInvalidDraw,"native-graphics-root-range",outReason);
+                if (srv->variableAddress) {
+                    const auto param=srv->boundParameter;
+                    if (param>=kMaxRootParams || (usedSlots & (UINT64{1}<<param)))
+                        return Skip(counters.skipInvalidDraw,"native-graphics-root-bound",outReason);
+                    usedSlots|=UINT64{1}<<param;
+                }
+                const auto& staged=ctx.rootDescriptors[slot];
+                if (!staged.bound || staged.type!=rd.paramType || !staged.titleVa)
+                    return Skip(counters.skipUnbackedRootVa,"native-graphics-unbound-srv",outReason);
+                ResolvedRootGpuVa root{};
+                if (!ctx.resolveRootVa(ctx.rootVaContext,staged.titleVa,rd.paramType,&*srv,root) ||
+                    !ValidRootVa(root,rd.paramType) || root.remainingBytes<srv->bytes ||
+                    root.gpuVirtualAddress%D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT ||
+                    root.remainingBytes>UINT_MAX || root.remainingBytes%sizeof(UINT) ||
+                    root.gpuVirtualAddress>UINT64_MAX-root.remainingBytes)
+                    return Skip(counters.skipUnbackedRootVa,"native-graphics-root-srv",outReason);
+                bindings.rootVas[i]=root.gpuVirtualAddress;
+                // The layout order is independent of the PSO descriptor list.
+                bindings.rootBytes[slot]=root.remainingBytes;
+                bindings.rootResources[i]=root.resource.Detach();
+                bindings.rootCount=i+1;
+                ++srvCount;
+                continue;
+            }
             ResolvedGraphicsTable resolved{};
-            if (!table.boundedTable || table.paramType!=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
-                table.desktopParamIndex!=slot || slot>=ctx.tables.size() || !ctx.tables[slot].bound ||
+            if (rd.paramType!=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
+                slot>=ctx.tables.size() || !ctx.tables[slot].bound ||
                 !ctx.resolveTableEx || !ctx.resolveTableEx(ctx.tableContext,
                     {slot,ctx.tables[slot].titleHandle},resolved) ||
                 resolved.isSampler || resolved.heap!=ctx.viewHeap || !resolved.gpu.ptr ||
                 !resolved.resolvedSpan || UINT64{resolved.heapIndex}+resolved.resolvedSpan>viewCount)
                 return Skip(counters.skipUnboundTable,"native-graphics-table",outReason);
             bindings.rootTables[i]=resolved.gpu;
+        }
+        if (srvCount!=layout->rootSrvs.size())
+            return Skip(counters.skipInvalidDraw,"native-graphics-root-count",outReason);
+        // Use the live heap metadata retained by the common graphics
+        // preparation path. Never bind a synthetic table for an absent heap.
+        if (cache::UsesDirectResourceHeap(plan.featureMask)) {
+            const UINT param=plan.strides.slotStridesParamIndex;
+            if (param>=kMaxRootParams || (usedSlots & (UINT64{1}<<param)) || !ctx.strideBufferVa ||
+                ctx.strideBufferVa%sizeof(UINT) || ctx.strideBufferBytes<kStrideBytes)
+                return Skip(counters.skipUnbackedRootVa,"native-graphics-strides",outReason);
+            if (cache::NeedsBindlessHeapUmaRefresh(plan.featureMask) && ctx.refreshBindlessHeapBuffers)
+                ctx.refreshBindlessHeapBuffers(ctx.bindlessHeapContext,ctx.viewHeap);
+            bindings.strideParams[0]=param;
+            bindings.strideVa=ctx.strideBufferVa;
         }
         return true;
     }
@@ -835,7 +894,7 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
             }
             return Skip(counters.skipUnbackedRootVa, "translated-unbound-root-desc", outReason);
         }
-        if (!staged.titleVa || !ctx.resolveRootVa(ctx.rootVaContext, staged.titleVa, rd.paramType, resolved) ||
+        if (!staged.titleVa || !ctx.resolveRootVa(ctx.rootVaContext, staged.titleVa, rd.paramType, nullptr, resolved) ||
             !ValidRootVa(resolved, rd.paramType)) {
             if (!staged.titleVa && tryBindNullBoundedRoot()) {
                 continue;
@@ -992,6 +1051,11 @@ void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexce
     if (const auto& layout=ctx.plan->nativeLayout) {
         for (const auto& block:layout->constants)
             list->SetGraphicsRoot32BitConstants(block.slot,block.count,bindings.originalWords[block.slot],0);
+        // The same PSO can see a shorter projection on the next draw, even
+        // when the GPU VA itself is unchanged. Always publish the live bound.
+        for (const auto& srv:layout->rootSrvs)
+            if (srv.variableAddress)
+                list->SetGraphicsRoot32BitConstant(srv.boundParameter,static_cast<UINT>(bindings.rootBytes[srv.slot]),0);
     }
     for (size_t i = 0; i < bindings.stageCount; ++i) {
         const auto& stage = bindings.stages[i];

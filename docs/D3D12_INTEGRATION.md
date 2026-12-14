@@ -482,7 +482,7 @@ targets, nontermination and incompatible views are negative cases.
 
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and
-resource tables for compute, vertex, pixel and mesh shaders. Both frontends
+resource tables for compute, vertex, pixel, amplification and mesh shaders. Both frontends
 and DXC share a 2 MiB generated source limit including declarations.
 Compute reports `source-size` separately from instruction failures.
 The compiler checks the independent 1 MiB DXIL limit and validates the
@@ -518,11 +518,35 @@ The bounded stage cache compares the full guest container and stage. It
 reuses successful translations and deterministic unsupported results.
 Linkage, root and target checks run for each PSO. The compiled blobs
 remain live across driver retries. A vertex-only
-pass requires a depth format and zero color targets. Mesh translation
-requires bounded output counts, vertex positions and triangle indices.
-Dynamic mesh allocation, unsupported resource shapes, native amplification
-programs and unhandled instructions still reject the native translation.
+pass requires a depth format and zero color targets.
 
+[Vertex and mesh control flow](../d3d12_xs/translated/native_graphics_flow.h)
+tracks saved EXEC scopes across forward branches. A wave-wide test needs a
+uniform predicate or a proven single participant. Mesh exports snapshot
+positions, parameters and triangles before register reuse. The translator
+proves allocation limits and write coverage before emitting a single
+converged `SetMeshOutputCounts`. An empty mesh requires evidence of both
+the disabled position and the culled primitive. Unbounded counts, missing
+exports and ambiguous merges fail translation.
+
+[Amplification](../d3d12_xs/translated/native_amplification.h) reads the
+native task record at directory offset 56. It tracks the payload store
+and indirect launch addresses separately. The supported launch is
+group-uniform and one-dimensional with no user resources. The
+[mesh consumer](../d3d12_xs/translated/native_graphics_payload.h)
+checks the complete load range and VM waits. The stream linker requires
+identical payload sizes even when MS precedes AS in the stream.
+
+VS and MS emit position in the first host register. PS reserves that
+register when consuming position or user parameters. A position-only
+PS can therefore use either producer with additional outputs. For user
+parameters, linkage checks the original rows, component masks, packed
+half channels and clip distance row. Two equally wide rows cannot trade
+clip and ordinary semantics. Explicit half interpolation uses shader
+model 6.1 barycentrics and the original vertex values. The primitive mask
+follows the pixel user SGPRs and keeps its identity through scalar moves.
+Pixel paths that re-enter whole-quad mode require a proven helper-lane
+state and restore live coverage before export.
 Vertex and pixel programs can read the first active lane when the source
 VGPR is provably uniform. SDWA integer-to-float conversion selects and
 extends the component, then scales the result before applying saturation.
@@ -535,7 +559,7 @@ pass. An EXECZ arm can load an image under its lane mask, but a descriptor
 defined only inside the arm cannot be used after the join.
 
 The graphics proxy retains a binding plan for shaders compiled against
-the original root. PSO creation matches stage visibility, register, space, type and table
+the guest root. PSO creation matches stage visibility, register, space, type and table
 ordinal against the root catalog. Draw recording checks live table leases,
 all required constant words and the selected sampler. Structured SRVs
 retain their DWORD-aligned guest stride. Recording requires a RAW view
@@ -545,6 +569,16 @@ index the sampler heap with a root word scaled by the descriptor size
 (16 bytes) when SFI0 declares the heap. The host uses implicit pixel
 derivatives for ordinary samples. Indirect commands that change root
 arguments require additional validation and are rejected on this path.
+
+Root SRVs keep the two user SGPRs symbolic. The buffer decoder validates
+the reconstructed byte stride, record count and format. Recording resolves
+the exact VA against registered resources, native uploads or readable UMA
+and retains the backing for the command list. Static accesses require a
+sufficient readable prefix. For dynamic accesses, both PSO entry points
+append a host constant with the live byte bound. Direct heap reads share
+the compute metadata helpers and bind the live stride SRV. These additions
+preserve the guest parameter order and static samplers. Register collisions
+or a cost above 64 DWORDs reject the extension.
 
 Run `scarlett_pipeline_stream` to validate real PSO creation, two uniform
 colors and an interpolated 8×8 gradient on the GPU. These checks unwrap
@@ -557,7 +591,11 @@ both without a descriptor heap and with indexed structured positions.
 An incompatible stride must fail even when the RAW byte range is identical.
 The suite also checks invalid export offsets,
 sparse rows, interleaved P1/P2 pairs, duplicate exports and mismatched
-signature rows. Title submission is checked separately.
+signature rows. Two direct typed SRVs in separate draws supply distinct
+colors and positions. The non-indexed vertex ID begins at zero for each
+draw even when the IA start vertex changes. On mesh-capable adapters the same guest queue checks
+fixed and bounded dynamic mesh counts, task payload reads, clipping and
+zero-child dispatch. Title submission is checked separately.
 
 Run the GPU case `wide_table_gpu_readback` for a synthetic compressed store,
 invalid zlib, unknown instruction, root mismatch, and two different values
@@ -565,6 +603,10 @@ written through the standard and extended device slots. The fixture also
 repeats the first input after the second to check reuse against GPU output.
 It also rewrites one heap slot across RAW and structured views, checks
 nonzero byte offsets and rejects an incorrect stride and a truncated UAV.
+Additional cases exercise SGPR and VGPR half operands, separately rounded
+MAC, branch-selected sampler heaps and static sampler aliases. A physical
+remap can equate static sampler states only with a complete compact PRIV
+table consistent with FSSM ordinals and PSV registers and spaces.
 
 Both GPU cases use the ordinary runtime build. Select the test executable
 and the case through `build.ps1 -Tests` and `-TestArgs`. The compute and

@@ -2467,19 +2467,24 @@ public:
     struct Entry {
         D3D12_GPU_VIRTUAL_ADDRESS begin = 0ull;
         D3D12_GPU_VIRTUAL_ADDRESS end = 0ull;
+        // Identity only: Unregister runs from the final native destruction
+        // callback. Take a strong proxy via owner before using its backing.
         ID3D12Resource* resource = nullptr;
+        std::shared_ptr<ScarlettResourceLazyHandle> owner;
     };
 
     NativeBufferGpuVaIndex() noexcept = default;
     NativeBufferGpuVaIndex(const NativeBufferGpuVaIndex&) = delete;
     NativeBufferGpuVaIndex& operator=(const NativeBufferGpuVaIndex&) = delete;
 
-    void Register(ID3D12Resource* resource, D3D12_GPU_VIRTUAL_ADDRESS gpuVa, UINT64 widthBytes) noexcept
+    void Register(ID3D12Resource* resource, D3D12_GPU_VIRTUAL_ADDRESS gpuVa, UINT64 widthBytes,
+                  const ScarlettResource* proxy = nullptr) noexcept
     {
         if (!resource || gpuVa == 0ull || widthBytes == 0ull || widthBytes > UINT64_MAX - gpuVa) {
             return;
         }
         const D3D12_GPU_VIRTUAL_ADDRESS end = gpuVa + widthBytes;
+        auto owner = proxy ? proxy->GetLazyHandle() : nullptr;
         AcquireSRWLockExclusive(&lock_);
         try {
             const auto oldIt = byResource_.find(resource);
@@ -2490,12 +2495,13 @@ public:
             auto pos = std::lower_bound(
                 entries_.begin(), entries_.end(), gpuVa,
                 [](const Entry& e, D3D12_GPU_VIRTUAL_ADDRESS addr) noexcept { return e.begin < addr; });
-            entries_.insert(pos, Entry{gpuVa, end, resource});
             byResource_[resource] = gpuVa;
-            count_.store(entries_.size(), std::memory_order_release);
+            entries_.insert(pos, Entry{gpuVa, end, resource, std::move(owner)});
         } catch (...) {
-            // Best-effort: keep index consistent on allocation failure.
+            // An unindexed entry could survive final native retirement.
+            byResource_.erase(resource);
         }
+        count_.store(entries_.size(), std::memory_order_release);
         ReleaseSRWLockExclusive(&lock_);
     }
 
@@ -2514,9 +2520,11 @@ public:
         ReleaseSRWLockExclusive(&lock_);
     }
 
-    [[nodiscard]] bool TryResolve(D3D12_GPU_VIRTUAL_ADDRESS gpuVa, UINT64& outRemainingBytes) const noexcept
+    [[nodiscard]] bool TryResolve(D3D12_GPU_VIRTUAL_ADDRESS gpuVa, UINT64& outRemainingBytes,
+                                  Entry* outEntry = nullptr) const noexcept
     {
         outRemainingBytes = 0ull;
+        if (outEntry) *outEntry = {};
         if (gpuVa == 0ull || count_.load(std::memory_order_acquire) == 0u) {
             return false;
         }
@@ -2529,6 +2537,7 @@ public:
             --it;
             if (gpuVa < it->end) {
                 outRemainingBytes = it->end - gpuVa;
+                if (outEntry) *outEntry = *it;
                 hit = true;
                 break;
             }

@@ -38,10 +38,16 @@ struct GraphicsSignature {
     translated_shader_cache::NativeGraphicsLayout layout;
     // Only needed while matching each physical view to the original root.
     std::vector<std::array<UINT,2>> registers;
+    std::vector<compute_detail::NativeStaticSampler> staticSamplers;
+    std::array<uint8_t,32> varyingMasks{};
+    // varyingMasks already retains the component count. Keep the row
+    // identity as well, since an ordinary parameter can be just as wide.
+    UINT clipRows=0, halfRows=0;
+    UINT payloadBytes=0;
+    bool directBufferRead=false, directTextureRead=false;
     UINT inputElements = 0;
     UINT colorTargets = 0;
     UINT uintTargets = 0, intTargets = 0;
-    bool readsPosition = false;
     bool writesDepth = false;
 };
 

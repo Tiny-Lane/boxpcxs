@@ -16,6 +16,7 @@
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_sync_diagnostics.h"
 #include "../hwrt/scarlett_hwrt.h"
+#include "../srv_backing/srv_backing_layout.h"
 #include "../translated/graphics_resource_access.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_runtime_helpers.h"
@@ -515,19 +516,69 @@ bool LookupGraphicsRootVaStableBase(
     return e.baseGpuVa != 0ull;
 }
 
+// Dynamic HLSL loads check an exclusive UINT byte limit. Never round a
+// partial DWORD up, nor wrap a buffer larger than the shader address space.
+constexpr UINT64 NativeRootSrvLimit(UINT64 bytes) noexcept
+{
+    return (std::min)(bytes, UINT64{UINT_MAX}) & ~UINT64{3};
+}
+static_assert(NativeRootSrvLimit(3ull) == 0ull);
+static_assert(NativeRootSrvLimit(0x100000001ull) == 0xfffffffcull);
+
+bool NativeRootSrvStorage(ID3D12Resource& native, const D3D12_RESOURCE_DESC& logical,
+                          UINT64 offset, UINT64& remaining) noexcept
+{
+    // A reserved VA alone is not proof of storage. Check both the guest's
+    // logical extent and the backing heap (including mapped tile families).
+    D3D12_HEAP_PROPERTIES heap{};
+    if (logical.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || offset >= logical.Width ||
+        (logical.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+        FAILED(GetBufferBackingHeapProperties(native, &heap, nullptr)) ||
+        heap.Type == D3D12_HEAP_TYPE_READBACK) return false;
+    remaining = NativeRootSrvLimit((std::min)(remaining, logical.Width - offset));
+    return remaining != 0ull;
+}
+
 bool DefaultResolveGraphicsRootVa(
-    void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
+    void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type, const cache::NativeRootSrv* nativeSrv,
     scarlett_compute::ResolvedRootGpuVa& out) noexcept
 try
 {
     out = {};
     auto* list = static_cast<ScarlettCommandList*>(context);
-    if (!list || titleVa < 0x10000ull) {
+    const UINT64 requiredSrvBytes = nativeSrv ? (std::max)(4u, nativeSrv->bytes) : 0u;
+    if (!list || titleVa < 0x10000ull || requiredSrvBytes > UINT64_MAX - titleVa ||
+        (requiredSrvBytes && type != D3D12_ROOT_PARAMETER_TYPE_SRV)) {
         return false;
     }
     const UINT64 alignBytes = (type == D3D12_ROOT_PARAMETER_TYPE_CBV)
         ? static_cast<UINT64>(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
-        : sizeof(UINT);
+        : nativeSrv ? D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT : sizeof(UINT);
+    if (nativeSrv && list->guestDevice) {
+        // Upload buffers expose desktop GPU VAs directly. They have no
+        // readable guest address and must never enter CPU UMA refresh.
+        const auto* device = reinterpret_cast<const ScarlettDevice*>(list->guestDevice.Get());
+        NativeBufferGpuVaIndex::Entry entry;
+        UINT64 remaining = 0ull;
+        if (device->lifecycleState &&
+            device->lifecycleState->nativeBufferGpuVas.TryResolve(titleVa, remaining, &entry)) {
+            if (!entry.owner || titleVa % alignBytes || remaining < requiredSrvBytes) return false;
+            auto owner = entry.owner->AcquireStrong();
+            if (!owner) return false;
+            auto binding = owner->SnapshotNativeBufferBinding();
+            if (!binding.native || binding.native.Get() != entry.resource || binding.origin ||
+                binding.native->GetGPUVirtualAddress() != entry.begin ||
+                !NativeRootSrvStorage(*binding.native.Get(), owner->ScarlettDesc(),
+                                      titleVa - entry.begin, remaining) ||
+                remaining < requiredSrvBytes ||
+                !list->computeRecording.RetainExternalObject(owner.Get())) return false;
+            out.resource = std::move(binding.native);
+            out.desc = out.resource->GetDesc();
+            out.gpuVirtualAddress = titleVa;
+            out.remainingBytes = remaining;
+            return true;
+        }
+    }
     // Allow short-tail (<256B) registered CBV lookups so
     // TryStageNativeRootCbv can stage and zero-pad
     // them to 256B; direct native CBV binding still enforces remaining >= 256B.
@@ -559,7 +610,10 @@ try
             D3D12_GPU_VIRTUAL_ADDRESS baseGpu = 0ull;
             bool resolvedFromStable = false;
             ComPtr<ID3D12Resource> resolvedNative;
-            if (canTryResolve && meta.hasNative && (bufferEpoch & 1ull) == 0ull) {
+            // A cached native resource alone does not retain the title
+            // registration used by a deferred refresh. Acquire its owner too.
+            if (canTryResolve && meta.hasNative && !(nativeSrv && meta.hasProxy) &&
+                (bufferEpoch & 1ull) == 0ull) {
                 const auto& stable = g_graphicsRootVaStableCache.entries[
                     GraphicsRootVaStableCache::SlotFor(registryId, lookupVa, type)];
                 if (stable.valid && stable.registryId == registryId &&
@@ -605,7 +659,7 @@ try
                 if (canTryResolve) {
                     pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
                     opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                    opts.includeProxy = !meta.hasNative;
+                    opts.includeProxy = !meta.hasNative || (nativeSrv && meta.hasProxy);
                     opts.includeNative = true;
                     if (list->resourceRegistry->ResolveAny(lookupVa, entry, opts)) {
                         pc_compat::ScarlettResource::MaterializeRegisteredBuffer(*list->resourceRegistry, lookupVa, entry);
@@ -615,6 +669,9 @@ try
                 if (!entry.native || entry.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
                     return false;
                 }
+                if (nativeSrv && (entry.token != meta.token ||
+                    (meta.hasProxy && (!entry.proxy ||
+                     !list->computeRecording.RetainExternalObject(entry.proxy.Get()))))) return false;
                 resolvedDesc = entry.desc;
                 if (resolvedDesc.Width == 0ull) {
                     resolvedDesc = entry.native->GetDesc();
@@ -668,13 +725,21 @@ try
                 // registration changed since the metadata pre-filter.
                 meta.baseAddress = entry.baseAddress;
                 meta.backingBytes = entry.backingBytes;
+                meta.scarlettDesc = entry.scarlettDesc;
                 meta.offset = entry.offset;
                 meta.token = entry.token;
                 meta.nativeBaseOffset = entry.nativeBaseOffset;
                 meta.isProjectedBuffer = entry.isProjectedBuffer;
             }
             const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpu + nativeOffset;
-            if (!baseGpu || gpuVa < baseGpu || (gpuVa % alignBytes) != 0ull) {
+            if (nativeSrv) {
+                if (!meta.backingBytes ||
+                    !NativeRootSrvStorage(*resolvedNative.Get(), meta.scarlettDesc, meta.offset, remaining))
+                    return false;
+                if (remaining > UINT64_MAX - gpuVa || remaining > UINT64_MAX - lookupVa) return false;
+            }
+            if (!baseGpu || gpuVa < baseGpu || (gpuVa % alignBytes) != 0ull ||
+                requiredSrvBytes > remaining || requiredSrvBytes > UINT64_MAX - gpuVa) {
                 return false;
             }
             out.resource = resolvedNative;
@@ -715,10 +780,17 @@ try
             }
             if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
                 ComPtr<ID3D12Device> devHold;
-                (void)RefreshUnwrappedUmaBufferRange(
+                // The original descriptor contains only an address. Refresh
+                // precisely the verified prefix without extending its window.
+                const auto refresh = RefreshUnwrappedUmaBufferRange(
                     MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
-                    out.resource.Get(), meta.baseAddress, meta.backingBytes, meta.offset, out.remainingBytes,
+                    out.resource.Get(), meta.baseAddress, meta.backingBytes, meta.offset,
+                    nativeSrv && !nativeSrv->variableAddress ? requiredSrvBytes : out.remainingBytes,
                     meta.token, meta.nativeBaseOffset, meta.isProjectedBuffer);
+                if (requiredSrvBytes && (refresh.status == UmaBufferRefreshStatus::Error ||
+                    refresh.status == UmaBufferRefreshStatus::SkippedInvalid ||
+                    refresh.status == UmaBufferRefreshStatus::SkippedReadbackHeap ||
+                    refresh.status == UmaBufferRefreshStatus::Disabled)) return false;
                 return true;
             }
             if (type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
@@ -737,12 +809,14 @@ try
         if (tryResolveRegistered(titleVa)) {
             return true;
         }
-        if (hasProjectedBinding) return false;
+        // A short or incompatible registered SRV is authoritative. Never
+        // replace it with a larger CPU alias or a separate UMA allocation.
+        if (hasProjectedBinding || (requiredSrvBytes && registryHadEntry)) return false;
         const UINT64 aliasVa = pc_compat::TranslateScarlettUmaAlias(titleVa);
         if (aliasVa >= 0x10000ull && aliasVa != titleVa && tryResolveRegistered(aliasVa)) {
             return true;
         }
-        if (hasProjectedBinding) return false;
+        if (hasProjectedBinding || (requiredSrvBytes && registryHadEntry)) return false;
     }
     if (list->computeRegistry) {
         ComPtr<ID3D12Device> devHold;
@@ -750,11 +824,23 @@ try
             // Only tag the UMA TLS cache with (registry, registryEpoch) when the
             // address is absent from resourceRegistry so stricter graphics CBV
             // sizing cannot shadow registered buffers for compute lookups.
-            if (!registryHadEntry && list->resourceRegistry) {
-                if (list->computeRegistry->UmaRootBuffers().ResolveWithBounds(
-                        list->resourceRegistry.get(), registryEpoch, dev, titleVa, type, 4ull, out)) {
-                    return true;
+            if (!registryHadEntry && (list->resourceRegistry || requiredSrvBytes)) {
+                // Bounds recovery can allocate scratch past a committed UMA
+                // tail. Recheck native pages even on a cached region hit:
+                // Win32 protection changes need not advance the XMem epoch.
+                if (requiredSrvBytes && !srv_backing::QueryUmaRangeStateFastCached(
+                        titleVa, static_cast<size_t>(requiredSrvBytes)).readable) return false;
+                if (!list->computeRegistry->UmaRootBuffers().ResolveWithBounds(
+                    list->resourceRegistry.get(), registryEpoch, dev, titleVa, type,
+                    requiredSrvBytes ? requiredSrvBytes : 4ull, out)) return false;
+                if (nativeSrv) {
+                    out.remainingBytes = NativeRootSrvLimit(out.remainingBytes);
+                    // A pooled allocation can span disjoint mappings. Only
+                    // expose a dynamic interval proven contiguous in full.
+                    if (nativeSrv->variableAddress && !srv_backing::QueryUmaRangeStateFastCached(
+                            titleVa, static_cast<size_t>(out.remainingBytes)).readable) return false;
                 }
+                return true;
             } else if (list->computeRegistry->UmaRootBuffers().Resolve(dev, titleVa, type, out)) {
                 return true;
             }
@@ -2728,18 +2814,21 @@ catch (...) {
     return {};
 }
 
-bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
+bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type, const cache::NativeRootSrv* nativeSrv,
                    scarlett_compute::ResolvedRootGpuVa& out) noexcept
 {
     auto& state = *static_cast<TranslatedResolvers*>(context);
     state.lastTitleVa = titleVa;
     const size_t transfersBefore = state.list.transferResources.size();
     g_lastRootVaRecordedGpuCopy = false;
-    const bool resolved = DefaultResolveGraphicsRootVa(&state.list, titleVa, type, out);
+    const bool resolved = DefaultResolveGraphicsRootVa(&state.list, titleVa, type, nativeSrv, out);
     if (g_lastRootVaRecordedGpuCopy || state.list.transferResources.size() > transfersBefore) {
         state.recordedUmaUploads = true;
     }
-    if (!resolved || !RetainResource(state.list, out.resource.Get())) {
+    // SetGraphicsRootShaderResourceView takes a bare VA. Hold its backing
+    // through retirement for both direct and indirect graphics commands.
+    if (!resolved || (nativeSrv && out.remainingBytes < (std::max)(4u, nativeSrv->bytes)) ||
+        !RetainResource(state.list, out.resource.Get())) {
         return false;
     }
     if (type == D3D12_ROOT_PARAMETER_TYPE_UAV && out.resource) {
@@ -3744,10 +3833,11 @@ const char* PrepareTranslatedGraphicsHeaps(
 {
     viewHeap = samplerHeap = fallbackSamplerHeap = nullptr;
     if (const auto& layout=plan.nativeLayout) {
-        if (layout->views.empty() && layout->samplers.empty()) return nullptr;
+        const bool views=!layout->views.empty() || cache::UsesDirectResourceHeap(plan.featureMask);
+        if (!views && layout->samplers.empty()) return nullptr;
         if (!list.descriptors) return "skip=descriptor-heaps-required";
         ResolveGraphicsDescriptorHeaps(list, viewHeap, samplerHeap);
-        if (!layout->views.empty() && !viewHeap) return "skip=view-heap-required";
+        if (views && !viewHeap) return "skip=view-heap-required";
         if (!layout->samplers.empty() && !samplerHeap) return "skip=sampler-heap-required";
         return nullptr;
     }

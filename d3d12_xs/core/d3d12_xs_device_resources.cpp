@@ -2411,7 +2411,7 @@ HRESULT MaterializeLazyUmaResource(
     }
     if (!ctx->isDefaultHeap && actualDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && life) {
         if (const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = created->GetGPUVirtualAddress(); gpuVa && actualDesc.Width) {
-            life->nativeBufferGpuVas.Register(created.Get(), gpuVa, actualDesc.Width);
+            life->nativeBufferGpuVas.Register(created.Get(), gpuVa, actualDesc.Width, &self);
         }
     }
     if (!placedInAliasPool && !ctx->isGpuOwnedAliasPool) {
@@ -4470,7 +4470,8 @@ HRESULT ScarlettDevice::WrapScarlettResource(ScarlettDevice* self, ID3D12Resourc
             const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = native->GetGPUVirtualAddress();
             const UINT64 width = native->GetDesc().Width;
             if (gpuVa != 0ull && width > 0ull) {
-                self->lifecycleState->nativeBufferGpuVas.Register(native, gpuVa, width);
+                self->lifecycleState->nativeBufferGpuVas.Register(native, gpuVa, width,
+                    pc_compat::ScarlettResource::TryFromResource(static_cast<ID3D12Resource*>(*out)));
             }
         }
     }
