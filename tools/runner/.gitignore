@@ -1,0 +1,13 @@
+results/
+build/
+**/build/
+__pycache__/
+*.pyc
+*.dll
+*.exe
+*.bmp
+*.pdb
+*.log
+*.obj
+*.ilk
+*.rsp

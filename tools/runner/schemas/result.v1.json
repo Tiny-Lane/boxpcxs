@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://boxpcxs.local/schemas/result.v1.json",
+  "title": "BoxPCXS Target Structured Result V1",
+  "type": "object",
+  "required": ["schema_version", "scenario", "status", "frames", "checks"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "scenario": { "type": "string" },
+    "target": { "type": "string", "enum": ["pc", "xbox"] },
+    "present": { "type": "boolean" },
+    "status": { "type": "string", "enum": ["completed", "failed"] },
+    "frames": { "type": "integer", "minimum": 0 },
+    "measured_frames": { "type": "integer", "minimum": 0 },
+    "dispatches": { "type": "integer", "minimum": 0 },
+    "presents": { "type": "integer", "minimum": 0 },
+    "resource_mode": {
+      "type": "object",
+      "properties": {
+        "uma_buffer": { "type": "boolean" },
+        "uma_texture": { "type": "boolean" },
+        "uma_color_rt": { "type": "boolean" },
+        "tiled": { "type": "boolean" }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "properties": {
+        "ray_errors": { "type": "integer", "minimum": 0 },
+        "reflection_errors": { "type": "integer", "minimum": 0 },
+        "dynamic_errors": { "type": "integer", "minimum": 0 },
+        "pattern_errors": { "type": "integer", "minimum": 0 },
+        "descriptor_errors": { "type": "integer", "minimum": 0 },
+        "cluster_errors": { "type": "integer", "minimum": 0 },
+        "ownership_errors": { "type": "integer", "minimum": 0 },
+        "lifecycle_errors": { "type": "integer", "minimum": 0 },
+        "hdr_alias_errors": { "type": "integer", "minimum": 0 },
+        "async_compute_errors": { "type": "integer", "minimum": 0 },
+        "indirect_errors": { "type": "integer", "minimum": 0 },
+        "non_sky_pixels": { "type": "integer", "minimum": 0 },
+        "total_checks": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": { "type": "integer", "minimum": 0 }
+    },
+    "workload": {
+      "type": "object",
+      "properties": {
+        "descriptor_churn": { "type": "boolean" },
+        "descriptor_slots": { "type": "integer", "minimum": 0 },
+        "descriptor_copies": { "type": "integer", "minimum": 0 },
+        "draw_calls": { "type": "integer", "minimum": 0 },
+        "async_compute": { "type": "boolean" },
+        "queue_handoffs": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "timing": {
+      "type": "object",
+      "properties": {
+        "median_ms": { "type": "number" },
+        "p95_ms": { "type": "number" },
+        "record_avg_ms": { "type": "number" },
+        "submit_avg_ms": { "type": "number" },
+        "present_avg_ms": { "type": "number" },
+        "update_avg_ms": { "type": "number" },
+        "compute_avg_ms": { "type": "number" },
+        "graphics_avg_ms": { "type": "number" },
+        "gpu_exec_avg_ms": { "type": "number" },
+        "queue_handoff_avg_ms": { "type": "number" }
+      },
+      "additionalProperties": { "type": "number" }
+    },
+    "artifacts": {
+      "type": "object",
+      "properties": {
+        "final_frame": { "type": "string" },
+        "frame_hash": { "type": "string" }
+      }
+    }
+  }
+}

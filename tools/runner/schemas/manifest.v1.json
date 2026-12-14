@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://boxpcxs.local/schemas/manifest.v1.json",
+  "title": "BoxPCXS Runner Manifest V1",
+  "type": "object",
+  "required": ["schema_version", "name"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": { "type": "string", "minLength": 1 },
+    "kind": { "type": "string", "enum": ["active_demo", "mapped_title", "passive_title"], "default": "active_demo" },
+    "env_map": {
+      "type": "object",
+      "description": "Maps effective runner option names to target environment variable names.",
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "executables": {
+      "type": "object",
+      "properties": {
+        "pc": { "type": "string" },
+        "xbox": { "type": "string" },
+        "hook_dll": { "type": "string" }
+      }
+    },
+    "mapped": {
+      "type": "object",
+      "description": "GDKX mapped-package launch configuration consumed by mapped/launch_mapped.ps1.",
+      "required": ["game_root", "target_exe"],
+      "properties": {
+        "game_root": { "type": "string", "minLength": 1 },
+        "layout_glob": { "type": "string", "minLength": 1 },
+        "target_exe": { "type": "string", "minLength": 1 },
+        "extra_entries": { "type": "array", "items": { "type": "string" } },
+        "archive_extensions": { "type": "array", "items": { "type": "string" } },
+        "subst_drive": { "type": "string", "pattern": "^[A-Za-z]:$" },
+        "package_id": { "type": "string" },
+        "title_hooks_dll": { "type": "string" },
+        "config_ini": { "type": "string" },
+        "default_pso_cache_dir": { "type": "string" },
+        "default_bcpack_cache_dir": { "type": "string" },
+        "work_dir": { "type": "string" },
+        "work_override_root": { "type": "string" },
+        "report_dir": { "type": "string" },
+        "play_sessions_dir": { "type": "string" },
+        "session_prefix": { "type": "string" },
+        "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 600000 },
+        "playable_timeout_ms": { "type": "integer", "minimum": 1, "maximum": 600000 },
+        "required_playable_dlls": { "type": "array", "items": { "type": "string" } },
+        "default_env": { "type": "object", "additionalProperties": { "type": "string" } },
+        "presets": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "require_console_profile": { "type": "string", "enum": ["XSS", "XSX", "Auto"] },
+              "require_upscaler_mode": { "type": "string", "enum": ["Auto", "Off", "FSR"] },
+              "lock_upscaler_off": { "type": "boolean" },
+              "pso_cache_dir": { "type": "string" },
+              "env": { "type": "object", "additionalProperties": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "passive": {
+      "type": "object",
+      "properties": {
+        "launch_script": { "type": "string" },
+        "launch_command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "launch_args": { "type": "array", "items": { "type": "string" } },
+        "scenario": { "type": "string" },
+        "window_title": { "type": "string" },
+        "window_class": { "type": "string" },
+        "working_dir": { "type": "string" },
+        "duration_seconds": { "type": "number", "minimum": 1 },
+        "default_console_profile": { "type": "string", "enum": ["XSS", "XSX", "Auto"] },
+        "default_upscaler_mode": { "type": "string", "enum": ["Auto", "Off", "FSR"] },
+        "env": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "build": {
+      "type": "object",
+      "properties": {
+        "command": { "type": "array", "items": { "type": "string" } },
+        "materials_command": { "type": "array", "items": { "type": "string" } },
+        "materials_dir": { "type": "string" }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "properties": {
+        "required_files": { "type": "array", "items": { "type": "string" } },
+        "default_runtime_bin": { "type": "string" }
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string" },
+        "api_probe": { "type": "string" },
+        "console_profile": { "type": "string", "enum": ["XSS", "XSX", "Auto"] },
+        "frames": { "type": "integer", "minimum": 1 },
+        "dispatches": { "type": "integer", "minimum": 1 },
+        "timeout_seconds": { "type": "integer", "minimum": 1 },
+        "duration_seconds": { "type": "number", "minimum": 1 },
+        "sample_ms": { "type": "integer", "minimum": 50 },
+        "out_root": { "type": "string" },
+        "env": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "modes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "api_probes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "validation": {
+      "type": "object",
+      "properties": {
+        "structured_result_file": { "type": "string" },
+        "require_frame_bmp": { "type": "boolean" },
+        "require_present": { "type": "boolean" },
+        "required_hook_patterns": { "type": "array", "items": { "type": "string" } },
+        "display_hook_pattern": { "type": "string" },
+        "streaming_hook_pattern": { "type": "string" },
+        "expected_scenario": { "type": "string" },
+        "expected_dispatches": { "type": "integer", "minimum": 0 },
+        "min_presents": { "type": "integer", "minimum": 0 },
+        "expected_checks": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "mapped_title" } }, "required": ["kind"] },
+      "then": { "required": ["mapped"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "active_demo" } } },
+      "then": { "required": ["executables"] }
+    }
+  ]
+}
