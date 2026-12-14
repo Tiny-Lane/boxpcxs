@@ -1644,8 +1644,10 @@ subsets of submission preparation time.
   owns library storage/fingerprinting; `translated/translated_pso_scheduler.cpp`
   owns async/sync scheduling, wait budgets, and `ExecutePsoBuildPhasesSync` /
   `AsyncPsoCompiler::SubmitPhased` (`Prepare -> TryLoad -> CompileAndStore ->
-  Publish`). The library and scheduling infrastructure do not imply support for
-  removed shader sources.
+  Publish`). Once DXC supplies the canonical Compute key, lookup, creation
+  and storage use the same host descriptor and fingerprint. A cache hit or
+  a store attempt suppresses a second store under the transient submission
+  key. Non-default flags or node masks go directly to the driver.
 - **Unified resource pools & lifetime**: `memory/scarlett_resource_pool_core.h`
   provides shared process-shutdown guards, COM sole-ownership checks,
   fence-and-keepAlive `ResourcePoolLeaseToken`, `PooledBufferRecycler`, and

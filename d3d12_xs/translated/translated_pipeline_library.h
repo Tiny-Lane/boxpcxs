@@ -492,37 +492,14 @@ void ClearPrimaryPsoTelemetryIf(
     PipelineLibraryTelemetry& outLib,
     PsoWorkerPoolTelemetry& outPool) noexcept;
 
-// Native payload and full descriptor identity, independent of the shader producer.
-struct PreparedComputePso {
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
-    std::shared_ptr<const TranslatedComputePlan> plan;
-    DxilBytecode dxil;
-    std::wstring cacheKey;
-    uint64_t descFingerprint = 0ull;
-    std::array<uint8_t, 32> sourceSha256{};
-
-    [[nodiscard]] D3D12_COMPUTE_PIPELINE_STATE_DESC MakeDesc() const noexcept
-    {
-        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = rootSignature.Get();
-        desc.CS = {dxil.data(), dxil.size()};
-        return desc;
-    }
-};
-
-HRESULT TryLoadPreparedComputePso(
-    TranslatedPipelineLibrary* library,
-    const PreparedComputePso& prepared,
-    Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso,
-    bool& outFromDedup) noexcept;
-HRESULT CompileAndStorePreparedComputePso(
+// Use the same validated host descriptor for lookup, creation and storage.
+// Only the resulting PSO outlives this call, even on an async worker.
+HRESULT CreateCachedComputePso(
     ID3D12Device* device,
-    TranslatedPipelineLibrary* library,
-    const PreparedComputePso& prepared,
-    bool storeToLibrary,
-    Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso,
-    uint64_t* outCompileUs = nullptr,
-    bool* outStoredToLibrary = nullptr) noexcept;
+    TranslatedPipelineLibrary& library,
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+    const std::wstring& cacheKey,
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso) noexcept;
 
 // Lightweight per-Present monotonic clock (ms) and 3D-frame counter for
 // hot-path PSO LRU stamping without per-draw GetTickCount64 syscalls.

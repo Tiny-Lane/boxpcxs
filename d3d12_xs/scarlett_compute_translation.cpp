@@ -101,7 +101,7 @@ try {
     }
 
     working.CachedPSO = {};
-    // The prepared descriptor represents only default flags and node mask.
+    // The unified key does not encode flags or a node mask.
     // Preserve non-default driver requests exactly on the direct path.
     HRESULT hr = S_FALSE;
     if (library && !translated.empty() && !working.NodeMask && !working.Flags) {
@@ -110,16 +110,9 @@ try {
         stage.dxil = translated;
         const StageSynthesisInput stages[]{{&stage, D3D12_SHADER_VISIBILITY_ALL}};
         const auto id = HostPipelineIdentity(registeredRoot.data(), registeredRoot.size(), stages);
-        PreparedComputePso prepared{};
-        prepared.rootSignature = working.pRootSignature;
-        prepared.dxil = translated;
-        prepared.cacheKey = BuildUnifiedComputePsoCacheKey(id, staticSamplers, working.pRootSignature, false);
-        prepared.descFingerprint = TranslatedPipelineLibrary::FingerprintComputeDesc(working);
+        const auto key = BuildUnifiedComputePsoCacheKey(id, staticSamplers, working.pRootSignature, false);
         ComPtr<ID3D12PipelineState> pso;
-        bool dedup = false;
-        hr = TryLoadPreparedComputePso(library, prepared, pso, dedup);
-        if (hr == S_FALSE)
-            hr = CompileAndStorePreparedComputePso(device, library, prepared, true, pso);
+        hr = CreateCachedComputePso(device, *library, working, key, pso);
         if (FAILED(hr) || !pso) return FAILED(hr) ? hr : E_FAIL;
         hr = pso->QueryInterface(iid, outPipelineState);
     } else {

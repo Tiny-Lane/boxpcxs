@@ -2565,88 +2565,46 @@ HRESULT AsyncPsoCompiler::Shutdown() noexcept
     return impl_->Shutdown();
 }
 
-// ---------------------------------------------------------------------------
-// Canonical 4-Phase Compute PSO Helpers & Unified Single-Entry Builder
-// ---------------------------------------------------------------------------
-
-HRESULT TryLoadPreparedComputePso(
-    TranslatedPipelineLibrary* library,
-    const PreparedComputePso& prepared,
-    ComPtr<ID3D12PipelineState>& outPso,
-    bool& outFromDedup) noexcept
-try
-{
-    outPso.Reset();
-    outFromDedup = false;
-    if (!library || FAILED(library->Status()) || prepared.cacheKey.empty() ||
-        !prepared.rootSignature || prepared.dxil.empty()) {
-        return S_FALSE;
-    }
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = prepared.MakeDesc();
-    const HRESULT hr = library->TryLoadComputeWithFingerprint(
-        prepared.cacheKey.c_str(), desc, prepared.descFingerprint,
-        IID_PPV_ARGS(outPso.GetAddressOf()), &outFromDedup);
-    if (SUCCEEDED(hr) && outPso) {
-        // A native job learns the canonical key only after DXC. A hit
-        // here must not be stored again under the transient submission key.
-        if (auto* outcome = pso_internal::g_activeCompileOutcome) {
-            outcome->resolvedFromCache = true;
-            outcome->resolvedFromDedup = outFromDedup;
-        }
-        return S_OK;
-    }
-    outPso.Reset();
-    outFromDedup = false;
-    return S_FALSE;
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
-}
-
-HRESULT CompileAndStorePreparedComputePso(
+HRESULT CreateCachedComputePso(
     ID3D12Device* device,
-    TranslatedPipelineLibrary* library,
-    const PreparedComputePso& prepared,
-    bool storeToLibrary,
-    ComPtr<ID3D12PipelineState>& outPso,
-    uint64_t* outCompileUs,
-    bool* outStoredToLibrary) noexcept
+    TranslatedPipelineLibrary& library,
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+    const std::wstring& cacheKey,
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso) noexcept
 try
 {
     outPso.Reset();
-    if (outCompileUs) {
-        *outCompileUs = 0ull;
-    }
-    if (outStoredToLibrary) {
-        *outStoredToLibrary = false;
-    }
-    if (!device || !prepared.rootSignature || prepared.dxil.empty()) {
+    if (!device || !desc.pRootSignature || !desc.CS.pShaderBytecode ||
+        !desc.CS.BytecodeLength || cacheKey.empty()) {
         return E_INVALIDARG;
     }
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = prepared.MakeDesc();
-    const auto compileBegin = Clock::now();
-    const HRESULT hr = device->CreateComputePipelineState(
-        &desc, IID_PPV_ARGS(outPso.GetAddressOf()));
-    const uint64_t compileUs = pso_internal::ElapsedUs(compileBegin);
-    if (outCompileUs) {
-        *outCompileUs = compileUs;
+
+    const auto fingerprint = TranslatedPipelineLibrary::FingerprintComputeDesc(desc);
+    if (SUCCEEDED(library.Status())) {
+        bool dedup = false;
+        const HRESULT loadHr = library.TryLoadComputeWithFingerprint(
+            cacheKey.c_str(), desc, fingerprint, IID_PPV_ARGS(outPso.GetAddressOf()), &dedup);
+        if (SUCCEEDED(loadHr) && outPso) {
+            if (auto* outcome = pso_internal::g_activeCompileOutcome) {
+                outcome->resolvedFromCache = true;
+                outcome->resolvedFromDedup = dedup;
+            }
+            return S_OK;
+        }
+        outPso.Reset();
     }
+
+    const HRESULT hr = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(outPso.GetAddressOf()));
     if (FAILED(hr) || !outPso) {
         outPso.Reset();
         return FAILED(hr) ? hr : E_FAIL;
     }
-    if (library && storeToLibrary && !prepared.cacheKey.empty()) {
-        const HRESULT storeHr = library->StorePipelineWithFingerprint(
-            prepared.cacheKey.c_str(), outPso.Get(), prepared.descFingerprint);
-        if (outStoredToLibrary) {
-            *outStoredToLibrary = SUCCEEDED(storeHr) && storeHr != S_FALSE;
-        }
-        if (pso_internal::g_activeCompileOutcome) {
-            pso_internal::g_activeCompileOutcome->storedLibrary = library;
-        }
+
+    // DXC established the canonical key. Even an optional store failure
+    // must not cause the scheduler to persist the transient source key.
+    (void)library.StorePipelineWithFingerprint(cacheKey.c_str(), outPso.Get(), fingerprint);
+    if (auto* outcome = pso_internal::g_activeCompileOutcome) {
+        outcome->storedLibrary = &library;
     }
     return S_OK;
 }
