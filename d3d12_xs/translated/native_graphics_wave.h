@@ -222,11 +222,14 @@ struct PixelFlow {
     using Emitter=compute_detail::rdna::Emitter;
     using State=compute_detail::rdna::State;
     using Predicates=std::bitset<107>;
+    using HalfMode=GraphicsLinkage::HalfMode;
+    HalfMode rounding=HalfMode::NearestEven;
     struct Arm {
         size_t end;
         State incoming;
         Predicates conditions;
         bool alternate=false, selected=false, localCompare=false;
+        HalfMode rounding=HalfMode::NearestEven;
     };
     std::vector<Arm> arms;
     std::map<size_t,size_t> latches;
@@ -388,12 +391,107 @@ struct PixelFlow {
         }
     }
 
+    // A bypass may leave a scalar load undefined but establish a
+    // vector guard that forces the following vote. Evaluate only the
+    // pure predicate region on this edge, with unknown SCC as both
+    // possibilities. Keep the ordinary decoder on the loaded edge.
+    bool ExtendGuard(const Emitter& e,Arm& arm)
+    {
+        if (arm.selected || arm.alternate || !loops.empty() || arms.size()>=8) return false;
+        auto& bypass=arm.incoming;
+        enum Truth { Either, Clear, Set };
+        std::array<Truth,107> masks{};
+        Predicates written;
+        bool missing=false, scoped=false;
+        const bool wide=e.waveSize==64;
+        const auto read=[&](UINT r) {
+            if (r==126 || r==193) return Set;
+            if (r==128) return Clear;
+            return r<=106 && written[r] ? masks[r] : Either;
+        };
+        const auto invert=[](Truth x){return x==Either ? Either : x==Set ? Clear : Set;};
+        // Never move a wait, memory access, EXEC change or export.
+        for (size_t pc=e.pc;pc<e.pc+16;++pc) {
+            UINT op=0;
+            if (!compute_detail::ReadPod(e.code,pc*4,op)) return false;
+            const UINT head=op>>16, a=op&255, b=(op>>8)&255;
+            if (head==0xbf86 || head==0xbf87) {
+                const auto end=pc+1+(op&65535);
+                if (!missing || (op&0x8000) || !written[106] ||
+                    masks[106]!=(head==0xbf87 ? Set : Clear) || (e.masked && !scoped) ||
+                    end>=e.code.size()/4 || (arms.size()>1 && end>arms[arms.size()-2].end))
+                    return false;
+                // This path goes directly to the vote target. Its
+                // temporary masks and SCC cannot be read after the join.
+                for (UINT reg=0;reg<=106;++reg) if (written[reg]) {
+                    arm.conditions.reset(reg);
+                    for (UINT i=reg;i<=reg+UINT(wide);++i) {
+                        bypass.s[i]=compute_detail::rdna::Unknown;
+                        bypass.wordWhen[i]=bypass.wholeMask[i]=0;
+                    }
+                }
+                bypass.scc=bypass.uniformScc=false;
+                bypass.knownScc=-1;
+                arm.end=end;
+                return true;
+            }
+            if (head>=0xbf00 && head<=0xbf0b) {
+                // The bypass may still own a nonnumeric descriptor or
+                // mask in this slot. It never needs to materialize it.
+                UINT ignored=0;
+                if (a>=106 || b<128 || b>208 || bypass.pendingScalar[a] ||
+                    bypass.s[a]==compute_detail::rdna::Data || bypass.Constant(a,0,ignored)) return false;
+                missing=true;
+                continue;
+            }
+            UINT dst=(op>>16)&127;
+            Truth value=Either;
+            if ((op&0xfffe0000u)==0x7d840000u || (op&0xfffe0000u)==0x7d8a0000u) {
+                const UINT src=(op>>9)&255;
+                UINT bits=0;
+                if (!bypass.v[src] || !bypass.zero[src] || bypass.PendingVector(src) ||
+                    !InlineBits(op&511,bits)) return false;
+                value=(!bits)==((op&0xfffe0000u)==0x7d840000u) ? Set : Clear;
+                dst=106;
+                scoped=true;
+            } else {
+                if (op>>30!=2 || ((op>>23)&1)!=UINT(wide)) return false;
+                const UINT kind=((op>>23)&127)|1u;
+                // Do not erase a dependency on a bypass-only load.
+                // All mask inputs must be constants, EXEC, or values
+                // established by this same pure region.
+                const auto ready=[&](UINT r) {
+                    return r==126 || r==128 || r==193 || (r<=106 && written[r]);
+                };
+                if (!ready(a) || !ready(b)) return false;
+                const auto x=read(a), y=read(b);
+                if (kind==11) value=x==y ? x : Either;
+                else if (kind==15 || kind==21) {
+                    const auto rhs=kind==21 ? invert(y) : y;
+                    value=x==Clear || rhs==Clear ? Clear : x==Set ? rhs : Either;
+                } else if (kind==17) value=x==Set || y==Set ? Set : x==Clear ? y : Either;
+                else if (kind==19) value=x==Set ? invert(y) : x==Clear ? y : Either;
+                else return false;
+                if (dst==106) scoped=(kind==15 && (a==126 || b==126)) || (kind==21 && a==126);
+            }
+            if (dst>106 || bypass.pendingScalar[dst] ||
+                (wide && ((dst&1) || bypass.pendingScalar[dst+1]))) return false;
+            written.set(dst);
+            masks[dst]=value;
+        }
+        return false;
+    }
+
     bool MergeArms(Emitter& e,bool selected)
     {
         while (!arms.empty() && Selected()==selected && e.pc>=arms.back().end) {
             if (e.pc!=arms.back().end || !Contains(e.pc)) return false;
             execVote=false;
+            if (!selected && ExtendGuard(e,arms.back())) break;
             e.state.Merge(arms.back().incoming);
+            // MODE is wave-wide. Only agreeing predecessors can
+            // authorize a rounded half operation after reconvergence.
+            if (rounding!=arms.back().rounding) rounding=HalfMode::Ambiguous;
             // A definition on just the executed arm is unavailable to
             // a later pixel predicate, regardless of its EXEC mask.
             e.state.conditional.reset();
@@ -508,8 +606,20 @@ struct PixelFlow {
             (arms.size()>1 && target>arms[arms.size()-2].end) ||
             (!loops.empty() && target>loops.back().end)) return false;
         auto& arm=arms.back();
+        // An alignment-only else has no definitions of its own.
+        // Keep the bypass as the incoming edge through the padding.
+        if (!arm.selected) {
+            size_t i=e.pc;
+            UINT pad=0;
+            while (i<target && compute_detail::ReadPod(e.code,i*4,pad) && pad==0xbf800000) ++i;
+            if (i==target) {
+                arm.end=target;
+                return true;
+            }
+        }
         std::swap(arm.incoming,e.state);
         std::swap(arm.conditions,uniform);
+        std::swap(arm.rounding,rounding);
         arm.end=target;
         arm.alternate=true;
         execVote=false;
@@ -549,7 +659,7 @@ struct PixelFlow {
         if (!(op&0x8000)) {
             const auto target=e.pc+(op&65535);
             if (arms.size()>=8 || target>=e.code.size()/4 || !Contains(target)) return false;
-            arms.push_back({target,e.state,uniform});
+            arms.push_back({target,e.state,uniform,false,false,false,rounding});
             if (scalar) e.body+=nonzero ? "if(!scc){\n" : "if(scc){\n";
             else e.body+=nonzero ? "if(!mask[106]){\n" : "if(mask[106]){\n";
             return true;
@@ -1849,7 +1959,7 @@ struct PixelExecution {
             for (UINT i=0;i<256;++i)
                 if (e.state.PendingVector(i)) e.quadSources.reset(i);
         }
-        flow.arms.push_back({target,e.state,flow.uniform,false,true,localCompare});
+        flow.arms.push_back({target,e.state,flow.uniform,false,true,localCompare,flow.rounding});
         flow.execVote=selectedVote=false;
         e.body+=((op>>16)&1) ? "if(active&&!" : "if(active&&";
         e.body+=scalar ? "scc){\n" : "mask[106]){\n";

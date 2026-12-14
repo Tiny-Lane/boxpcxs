@@ -156,6 +156,11 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         !(vector && ps->LiveSelection())) {
         const bool wide=e.waveSize==64;
         if ((op>>16)==0xbf80) return true;
+        // The empty-wave epilogue may still retire earlier memory
+        // operations before EXP_NULL. The live edge has already ended,
+        // so this wait cannot authorize any of its register reads.
+        if (ps->nullPath && !ps->nullExport && (op>>16)==0xbf8c)
+            return e.Instruction(op);
         if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return ps->Intersect(e,op);
         if (ps->expanded!=UINT_MAX) return false;
         if (ps->scope==PixelExecution::Scope::Empty || ps->scope==PixelExecution::Scope::ParentCoverage ||
@@ -217,9 +222,9 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             }
         }
         if (kind==0x360 || kind==0x361) {
-            // A shader can park descriptors in fixed VGPR lanes before
-            // reusing their SGPRs. The shared decoder only admits symbolic
-            // words here. A numeric exchange would depend on host packing.
+            // Descriptors and scalar snapshots in fixed VGPR lanes
+            // survive SGPR reuse. Keep the save and restore outside
+            // conditional HLSL scopes so the snapshot dominates its use.
             if (!ps || e.masked || ps->flow.Open() || ps->join || ps->outstanding.any())
                 return false;
             const UINT dst=op&255;
@@ -362,6 +367,20 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     if (ps) {
         const bool wide=e.waveSize==64;
         const UINT scalar=(op>>23)&127, kind=scalar|1u;
+        // XOR, ANDN2 and arithmetic shift have numeric DWORD forms.
+        // Dispatch before the Wave32 coverage path, but only for real
+        // scalar operands. In particular a saved EXEC is not a number.
+        if ((op>>23==0x112 || op>>23==0x114 || op>>23==0x122) &&
+            numeric(op&255) && numeric((op>>8)&255)) {
+            const UINT dst=(op>>16)&127, pair=wide ? dst&~1u : dst;
+            if (dst>=106 || e.state.pendingScalar[dst] || !ps->flow.loops.empty()) return false;
+            if (e.masked && !ps->Live()) return ps->SelectedWord(e,op,true);
+            if (pair==ps->survivors || pair==ps->localSave || pair==ps->expanded) return false;
+            ps->saved[pair]=PixelExecution::Scope::Unknown;
+            ps->liveParents.reset(pair);
+            ps->flow.uniform.reset(pair);
+            return e.Instruction(op);
+        }
         // Numeric CSELECT is distinct from a mask select, even when
         // the wave is 64 lanes wide. Never ballot a varying SCC here.
         if (op>>23==0x10a && ((op>>16)&127)<106 && (op&255)!=126 && ((op>>8)&255)!=126 &&
@@ -702,10 +721,11 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         // rounding direction. Require an explicit reset before using
         // another rounded half result after the first such join.
         if (modeEnd && e.pc>=modeEnd) {
-            link.halfMode=HalfMode::Ambiguous;
+            execution.flow.rounding=HalfMode::Ambiguous;
             modeEnd=0;
         }
         if (pixel && !execution.Begin(e)) return false;
+        if (pixel) link.halfMode=execution.flow.rounding;
         if (!pixel && !waveFlow.Begin(e)) return false;
         if (mesh && !geometry.Observe(e,waveFlow)) return false;
         const UINT op=e.Next();
@@ -756,7 +776,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             }
             const UINT width=std::popcount(mask);
             if (!e.valid || (op&0x400) || !execution.Export(e,op)) return false;
-            if (execution.nullPath) continue;
+            if (execution.nullPath) {
+                if (extra) return false;
+                continue;
+            }
             if (pixel && op==0xf8001890) {
                 // LARP's Target::Null carries no data. The live edge's
                 // discard is the complete observable result. Check both
@@ -814,7 +837,9 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         }
         if (pixel && link.halfSlots && (op==0xba800881 || op==0xbfa40000)) {
             const bool local=execution.scope==PixelExecution::Scope::Selected && execution.join;
-            if (execution.flow.Open() || (!local && (execution.join || !execution.parents.empty() ||
+            if (!execution.flow.loops.empty() || execution.flow.Selected() ||
+                (local && !execution.flow.Contains(execution.join)) ||
+                (!local && (execution.join || !execution.parents.empty() ||
                 (e.masked && !execution.Live())))) return false;
             // S_ROUND_MODE 0 also resets the half mode after a MODE write.
             const UINT mode=op==0xba800881 ? e.Next() : 0;
@@ -822,7 +847,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             const auto next=mode==3 ? HalfMode::TowardZero : HalfMode::NearestEven;
             if (local && next!=link.halfMode)
                 modeEnd=modeEnd ? std::min(modeEnd,execution.join) : execution.join;
-            link.halfMode=next;
+            execution.flow.rounding=next;
             e.usesTruncation|=next==HalfMode::TowardZero;
             continue;
         }

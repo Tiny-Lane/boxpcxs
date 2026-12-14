@@ -684,8 +684,20 @@ bool Emitter::Vector(UINT op)
             DefineVector(dst,false,true);
             return true;
         }
+        // In a straight-line pixel region every invocation can retain
+        // its own copy of the scalar. Use a fresh name on each write:
+        // neither SGPR reuse nor an adjacent lane may change the saved
+        // word. Only a fixed READLANE can consume this sparse VGPR.
+        if (pixelShader && a<106 && !state.pendingScalar[a] &&
+            (state.s[a]==Data || state.s[a]==Immediate || state.s[a]==Zero || state.s[a]==Aligned16)) {
+            const UINT id=temp++;
+            body+="uint pixelWord"+to_string(id)+"="+S(a)+";\n";
+            state.EditSpills()[key]=imageSpill+int(id);
+            DefineVector(dst,false,true);
+            return true;
+        }
         // Raster stages have no fixed mapping from guest lanes to host
-        // invocations. A static descriptor spill above needs no lane op.
+        // invocations for an arbitrary numeric exchange.
         if (graphicsStage) return false;
         std::string value;
         int imageWord=Unknown;
@@ -741,6 +753,13 @@ bool Emitter::Vector(UINT op)
             if (it==state.spills->end()) return false;
             knownZero=it->second==Zero;
             if (it->second>=imageSpill) {
+                // Pixel and compute use disjoint programs. In pixels
+                // this token always names a dominating scalar snapshot.
+                if (pixelShader) {
+                    state.s[dst]=Data;
+                    body+=S(dst)+"=pixelWord"+to_string(it->second-imageSpill)+";\n";
+                    return true;
+                }
                 if (!loops.empty() || expandedWords) return false;
                 imageWord=it->second;
             } else if (it->second!=Data && !knownZero) {

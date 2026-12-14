@@ -28,9 +28,11 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         InnerNarrow, InnerNarrowMissing, VoteCmp, VoteCmpOutside,
                         VotePartition, VotePartitionStale, SelectedMode, EscapedMode, ResetMode,
                         ParentVote, ParentVarying, InlineVote, EscapedInlineVote,
+                        GuardLoad, GuardBypass, GuardUnknown, GuardEscape,
                         ColdTaken, ColdBypass, ColdSecondEntry, ColdLiteral,
                         ArmPartition, ArmPartitionStale, ArmParent, ArmWrongParent,
-                        RotatedLoop, RotatedLiteral, SharedElseFirst, SharedElseSecond, SharedElseMissing };
+                        RotatedLoop, RotatedLiteral, SharedElseFirst, SharedElseSecond, SharedElseMissing,
+                        PixelSpill, PixelSpillMissing, PixelSpillClobbered, ModeAgree, ModeDisagree };
 
 // One PARAM carries a half3 and a half1. The third component ends a
 // dword early, so the following element starts in dword two. The same
@@ -74,6 +76,14 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         0x7d840cff,0x3c013c00,0xd5010006,242u|(128u<<9)|(106u<<18),
         0x7e0e02f2,0xffffffff,0xffffffff,0xbf810000
     };
+    if (!vertex && (mode==PackedCase::ModeAgree || mode==PackedCase::ModeDisagree)) {
+        // Both scalar edges must select RTZ before the first VINTRP P2.
+        // A reset on one predecessor makes the rounded result ambiguous.
+        const auto at=std::find(ps.begin(),ps.end(),0xba800881u);
+        if (at==ps.end()) return {};
+        ps.insert(at,{0xbf068080,0xbf850003,0xba800881,
+                      mode==PackedCase::ModeAgree ? 3u : 0u,0xbf820002});
+    }
     if (!vertex && (mode==PackedCase::SelectedMode || mode==PackedCase::EscapedMode ||
                     mode==PackedCase::ResetMode)) {
         // All visible red values exceed -1. Inside the selected arm P2
@@ -362,6 +372,17 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               0x87ea6a7e,run ? 0xbf860001u : 0xbf870001u,
                               run ? 0xbe820380u : 0xbe8203f2u,0x06081802,0xbefe040a});
     }
+    if (!vertex && mode>=PackedCase::PixelSpill && mode<=PackedCase::PixelSpillClobbered) {
+        // ASHR of a negative word replicates its sign. ANDN2 clears
+        // those bits and XOR reconstructs the exact bits of 1.0.
+        // Preserve 1.0 in lane 34 while s2 and lane 35 become zero.
+        // A stale SGPR alias or host wave32 shuffle changes the alpha.
+        ps.insert(ps.end()-3,{0xbe8203c1,0x91029f02,0x8a0202c1,0x8902f202,0xd761000c,0x00014402,
+                              0xbe820380,0xd761000c,0x00014602,
+                              mode==PackedCase::PixelSpillClobbered ? 0x7e180280u : 0xbf800000u,
+                              0xd7600002, mode==PackedCase::PixelSpillMissing ? 0x0001490cu : 0x0001450cu,
+                              0x7e0e0202});
+    }
     if (!vertex && mode>=PackedCase::SccSkip && mode<=PackedCase::SccEscaped) {
         // Only the selected columns see the comparison. An inherited
         // or overwritten zero restores red on either side of the split.
@@ -435,10 +456,23 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
             ps.insert(at,{0xbe8a047e,0xbe8c047e,0x7c2208ff,0x3e800000,
                           0x8a8a7e0a,0xbf840000u|delta,0x87fe0a0c});
             ps.insert(ps.end(),{0xbefe040a,0xf8001890,0u,0xbf810000});
+            if (mode==PackedCase::LiveMode) ps.insert(ps.end()-3,0xbf8c3f70u);
         } else {
             // A real join has two reaching rounding modes.
             ps.insert(at,{0xbf068080,0xbf840002});
         }
+    }
+    if (!vertex && mode>=PackedCase::GuardLoad && mode<=PackedCase::GuardEscape) {
+        // Only the loaded side defines s20. On the bypass v12==0
+        // forces the OR vote regardless of SCC. If the guard is
+        // missing or a temporary escapes, the join must fail closed.
+        ps.insert(ps.end()-3,{0x7e1a0304,
+                              mode==PackedCase::GuardUnknown ? 0x7e1802c1u : 0x7e180280u,
+                              0xbf068080,mode==PackedCase::GuardLoad ? 0xbf840004u : 0xbf850004u,
+                              0xbe940381,0x7e1802c1,0x7e080280,0xbf820001,0xbf800000,
+                              0x7d8418c1,0x8980c16a,0xbf068014,0x8582807e,
+                              0x88800002,0x87ea007e,0xbf870001,0x7e08030d});
+        if (mode==PackedCase::GuardEscape) ps.insert(ps.end()-3,0xbf068014u);
     }
     if (!vertex && (mode==PackedCase::RotatedLoop || mode==PackedCase::RotatedLiteral)) {
         // Three trips through the body, only two through the update.
@@ -497,7 +531,7 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         io[0x124/4]=1; io[0x134/4]=2; io[0x13c/4]=15; io[0x148/4]=2;
         auto* patch=io+0x14c/4;
         for (UINT i=1;i<8;++i) patch[101*i]=UINT_MAX;
-        patch[0]=bytes/4-(live ? 7 : cold ? 9 : 3);
+        patch[0]=bytes/4-(mode==PackedCase::LiveMode ? 8 : live ? 7 : cold ? 9 : 3);
         if (live || diamond) io[0x138/4]=0x50;
         patch[91]=0xf800180f; patch[92]=0x07060504;
         if (coverage) {
@@ -589,7 +623,8 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
         return true;
     }
     using Case=PackedCase;
-    for (auto mode:{Case::Gradient,Case::Clipped,Case::WidthMismatch,Case::ReadPadding,
+    for (auto mode:{Case::Gradient,Case::PixelSpill,Case::PixelSpillMissing,Case::PixelSpillClobbered,
+                   Case::ModeAgree,Case::ModeDisagree,Case::Clipped,Case::WidthMismatch,Case::ReadPadding,
                    Case::BadClipMask,Case::SwappedClipRow,Case::BadMode,Case::OtherHalfOp,
                    Case::LiveMode,Case::ConditionalMode,Case::Coverage,Case::MissingKill,
                    Case::NullColor,Case::NullDepth,Case::Complement,Case::MissingComplement,
@@ -616,6 +651,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::VoteCmp,Case::VoteCmpOutside,Case::VotePartition,Case::VotePartitionStale,
                    Case::SelectedMode,Case::EscapedMode,Case::ResetMode,Case::ParentVote,Case::ParentVarying,
                    Case::InlineVote,Case::EscapedInlineVote,
+                   Case::GuardLoad,Case::GuardBypass,Case::GuardUnknown,Case::GuardEscape,
                    Case::ColdTaken,Case::ColdBypass,Case::ColdSecondEntry,Case::ColdLiteral,
                    Case::ArmPartition,Case::ArmPartitionStale,Case::ArmParent,Case::ArmWrongParent,
                    Case::RotatedLoop,Case::RotatedLiteral,Case::SharedElseFirst,Case::SharedElseSecond,
@@ -632,8 +668,10 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                         mode==Case::DiamondFirst || mode==Case::DiamondSecond || mode==Case::DeepSelection ||
                         mode==Case::ConditionalKill || mode==Case::QuadVote ||
                         mode==Case::DelayedVote || mode==Case::DelayedInverseVote;
-        const bool valid=mode==Case::Gradient || mode==Case::Clipped || mode==Case::InlineVote || kill ||
+        const bool valid=mode==Case::Gradient || mode==Case::PixelSpill || mode==Case::ModeAgree ||
+                         mode==Case::Clipped || mode==Case::InlineVote || kill ||
                          mode==Case::SharedElseFirst || mode==Case::SharedElseSecond ||
+                         mode==Case::GuardLoad || mode==Case::GuardBypass ||
                          mode==Case::ColdTaken || mode==Case::ColdBypass || mode==Case::ArmPartition || mode==Case::ArmParent ||
                          mode==Case::RotatedLoop || mode==Case::SelectedMode || mode==Case::ResetMode || mode==Case::ParentVote ||
                          mode==Case::Coverage || mode==Case::Complement || mode==Case::DirectArm ||

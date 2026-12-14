@@ -717,12 +717,16 @@ rows cannot trade clip and ordinary semantics. Explicit half interpolation uses 
 model 6.1 barycentrics and the original vertex values. VS and MS transport
 two half components per DWORD in logical row order. PS extracts the bits
 at each vertex before interpolation and preserves raw bits for flat inputs.
-An EXECZ bypass can leave half rounding ambiguous after a MODE write.
+Scalar alternatives carry their own half rounding mode. A disagreement
+at a join or an EXECZ bypass can leave rounding ambiguous after a MODE write.
 A later rounded interpolation requires a known direction or an explicit
 reset. The primitive mask follows the pixel user SGPRs and keeps its
 identity through scalar moves. Fixed VGPR lanes can hold symbolic
-descriptor words across SGPR reuse. Numeric lane exchange still requires
-a proven guest lane mapping.
+descriptor words and straight-line scalar snapshots across SGPR reuse.
+Arbitrary numeric lane exchange still requires a proven guest lane mapping.
+For a pure mask calculation, a bypass can avoid reading an undefined
+scalar only when every possible comparison result forces the same
+outgoing branch. Temporary masks and SCC cannot escape that bypass.
 Pixel paths that re-enter whole-quad mode require a proven helper-lane
 state and restore live coverage before export. Between kills, a live quad
 may split into opposite predicated ALU arms using a fresh copy of its
