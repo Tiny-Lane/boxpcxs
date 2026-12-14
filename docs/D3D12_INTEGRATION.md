@@ -237,6 +237,10 @@ Releasing one wrapper leaves its siblings' native cache state usable. The
 last wrapper drains the shared state before a new owner can take over the same
 native identity.
 
+The [compute proxy](../d3d12_xs/core/device/device_pso_creation.cpp) retains the original descriptor from creation through final release. For an accepted asynchronous request, `GetComputeDesc` and `GetDevice` are available immediately. Methods requiring the native pipeline wait for publication and propagate compilation failures. Queue admission alone does not count as a successful driver creation. The shared worker pool has at most eight workers. Large HLSL inputs are compressed in memory until a worker verifies and compiles them. Producers wait at the 512 MiB queue limit. The explicit mask for node zero shares the implicit default on a single-node device.
+
+The [registry](../d3d12_xs/scarlett_compute_binding.h) keeps the submitted generation alive through recording. A recycled COM address cannot redirect a pending dispatch to a later PSO. The same-key GPU regression releases the first proxy, overwrites the caller's input and checks both direct and indirect writes through the remaining proxies.
+
 The shader inspector distinguishes desktop programs, Scarlett DXIL and
 XDAT directories containing XBCH native entries. The latter are classified
 without running the desktop LLVM reader. For direct Compute PSOs, the C++

@@ -10,6 +10,7 @@
 #include "../../../common/pc_compat_hash.h"
 #include "../../scarlett_resource_format_policy.h"
 #include "../../../common/sha256.h"
+#include "../../../third_party/libdeflate/include/libdeflate.h"
 #include "../../scarlett_sync_diagnostics.h"
 
 #include <array>
@@ -107,10 +108,10 @@ HRESULT ValidateGraphicsPsoExtensions(UINT count, const void* descriptors) noexc
 constexpr GUID kScarlettComputePsoProxyIid = {
     0x9e7b4f2au, 0x3d61u, 0x4c8eu, {0xa5u, 0x12u, 0x7bu, 0x90u, 0x4eu, 0x2cu, 0x11u, 0xd4u}};
 
-// Synchronous title-facing wrapper around an already-created desktop compute
-// PSO. Construction requires a non-null native PSO (WrapNativeComputePipelineForTitle
-// enforces this); every forwarded call delegates to that native PSO, and the
-// compute registry maps this distinct pointer back to it for recording.
+using ComputeRegistry = scarlett_compute::ComputePipelineRegistry;
+
+// The title can query the original descriptor as soon as preparation succeeds.
+// Calls requiring a real native PSO wait for the same result as Dispatch.
 // Must be 16-byte aligned with a 0x20-byte readable cache block at +0x10..+0x2F
 // because the title's inlined GDKX SetPipelineState executes aligned vmovaps
 // loads from [pPipelineState + 0x10] and [pPipelineState + 0x20].
@@ -121,11 +122,11 @@ using PsoDigest = std::array<uint8_t, 32>;
 constexpr size_t kPsoInternPruneInterval = 1024u;
 
 std::shared_ptr<const std::vector<uint8_t>> RetainPsoBytes(
-    const void* data, size_t size, const PsoDigest* matchedDigest = nullptr)
+    const void* data, size_t size)
 {
     if (!size) return {};
     if (!data) throw std::invalid_argument("null PSO bytes");
-    const PsoDigest digest = matchedDigest ? *matchedDigest : pc_compat::ComputeSha256Array(data, size);
+    const PsoDigest digest = pc_compat::ComputeSha256Array(data, size);
     struct DigestHash {
         size_t operator()(const PsoDigest& key) const noexcept
         {
@@ -149,9 +150,7 @@ std::shared_ptr<const std::vector<uint8_t>> RetainPsoBytes(
             it = shard.entries.erase(it);
             continue;
         }
-        // A pack match may hash just the DXBC container. GetComputeDesc
-        // returns all original bytes, including any padding after it.
-        if (held->size() == size && (!matchedDigest || std::memcmp(held->data(), data, size) == 0)) {
+        if (held->size() == size && std::memcmp(held->data(), data, size) == 0) {
             return held;
         }
         ++it;
@@ -173,16 +172,14 @@ std::shared_ptr<const std::vector<uint8_t>> RetainPsoBytes(
 class alignas(16) AsyncComputePsoIdentity final : public ID3D12PipelineState {
 public:
     explicit AsyncComputePsoIdentity(
-        ID3D12PipelineState* native,
-        std::weak_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> registry = {},
-        const D3D12_COMPUTE_PIPELINE_STATE_DESC* original = nullptr,
-        const PsoDigest* matchedShaderDigest = nullptr) noexcept
-        : native_(native), registry_(std::move(registry))
+        const std::shared_ptr<ComputeRegistry>& registry, ID3D12Device* device,
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC* original, ComputeRegistry::Entry& entry)
+        : native_(entry.pipeline), registry_(registry), device_(device)
     {
+        entry.registration = registration_;
         if (!original) return;
         try {
-            originalShader_ = RetainPsoBytes(original->CS.pShaderBytecode, original->CS.BytecodeLength,
-                                             matchedShaderDigest);
+            originalShader_ = RetainPsoBytes(original->CS.pShaderBytecode, original->CS.BytecodeLength);
             originalCache_ = RetainPsoBytes(original->CachedPSO.pCachedBlob, original->CachedPSO.CachedBlobSizeInBytes);
             originalRoot_ = original->pRootSignature;
             originalDesc_ = *original;
@@ -198,7 +195,20 @@ public:
 
     [[nodiscard]] ID3D12PipelineState* NativePipeline() const noexcept
     {
-        return native_.Get();
+        if (!pending_) return native_.Get();
+        return SUCCEEDED(pending_->Wait()) ? pending_->ready->pipeline.Get() : nullptr;
+    }
+
+    void SetPending(const std::shared_ptr<ComputeRegistry::Pending>& job) noexcept { pending_ = job; }
+
+    HRESULT DescriptorStatus() const noexcept { return originalDescStatus_; }
+
+    template<typename Call>
+    HRESULT WithNative(Call call) const noexcept
+    {
+        if (!pending_) return call(native_.Get());
+        const HRESULT hr = pending_->Wait();
+        return FAILED(hr) ? hr : call(pending_->ready->pipeline.Get());
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
@@ -234,31 +244,31 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* sz, void* d) override
     {
-        return native_->GetPrivateData(g, sz, d);
+        return WithNative([&](auto* pso) { return pso->GetPrivateData(g, sz, d); });
     }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT sz, const void* d) override
     {
-        return native_->SetPrivateData(g, sz, d);
+        return WithNative([&](auto* pso) { return pso->SetPrivateData(g, sz, d); });
     }
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override
     {
-        return native_->SetPrivateDataInterface(g, d);
+        return WithNative([&](auto* pso) { return pso->SetPrivateDataInterface(g, d); });
     }
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR n) override
     {
-        return native_->SetName(n);
+        return WithNative([&](auto* pso) { return pso->SetName(n); });
     }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppvDevice) override
     {
         if (!ppvDevice) return E_POINTER;
         *ppvDevice = nullptr;
-        return native_->GetDevice(riid, ppvDevice);
+        return device_->QueryInterface(riid, ppvDevice);
     }
     HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob** ppBlob) override
     {
         if (!ppBlob) return E_POINTER;
         *ppBlob = nullptr;
-        return native_->GetCachedBlob(ppBlob);
+        return WithNative([&](auto* pso) { return pso->GetCachedBlob(ppBlob); });
     }
 
     // GDKX 261000 ID3D12PipelineState Xbox extension slots (+0x48..+0x68):
@@ -338,6 +348,9 @@ private:
     alignas(16) const std::array<std::byte, 0x20> cacheStorage_{};
     ComPtr<ID3D12PipelineState> native_;
     std::weak_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> registry_;
+    std::shared_ptr<ComputeRegistry::Pending> pending_;
+    ComPtr<ID3D12Device> device_;
+    const std::shared_ptr<const void> registration_ = std::make_shared<char>();
     D3D12_COMPUTE_PIPELINE_STATE_DESC originalDesc_{};
     HRESULT originalDescStatus_ = E_NOTIMPL;
     ComPtr<ID3D12RootSignature> originalRoot_;
@@ -349,26 +362,180 @@ private:
 static_assert(alignof(AsyncComputePsoIdentity) >= 16u);
 static_assert(sizeof(AsyncComputePsoIdentity) >= 0x38u);
 
-HRESULT WrapNativeComputePipelineForTitle(
-    ID3D12PipelineState* nativePso,
-    REFIID iid,
-    void** out, const D3D12_COMPUTE_PIPELINE_STATE_DESC* original,
-    std::weak_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> registry) noexcept
+// Large guest programs expand into highly repetitive HLSL. Keep only
+// transient compressed bytes while queued. The identity always hashes
+// the exact source consumed by DXC, independent of its storage format.
+struct ComputeBuild {
+    static inline std::atomic<size_t> retained{0};
+    static constexpr size_t limit = 512ull << 20;
+    size_t bytes = 0, unpacked = 0;
+    compute_detail::NativeComputeOutput output;
+    const PsoDigest sourceDigest;
+
+    explicit ComputeBuild(compute_detail::NativeComputeOutput&& input)
+        : output(std::move(input)),
+          sourceDigest(ComputeSha256Array(output.source.data(), output.source.size()))
+    {
+        auto& text = output.source;
+        if (text.size() >= 32u * 1024u) {
+            std::unique_ptr<libdeflate_compressor, decltype(&libdeflate_free_compressor)>
+                encoder(libdeflate_alloc_compressor(1), libdeflate_free_compressor);
+            if (!encoder) throw std::bad_alloc();
+            std::string compressed(text.size() / 2, '\0');
+            const size_t n = libdeflate_deflate_compress(encoder.get(), text.data(), text.size(),
+                                                        compressed.data(), compressed.size());
+            if (n) {
+                unpacked = text.size();
+                text = std::string(compressed.data(), n);
+            }
+        }
+        // Backpressure never creates extra compilers on title threads.
+        bytes = text.capacity();
+        size_t used = retained.load(std::memory_order_relaxed);
+        for (;;) {
+            if (used && (bytes > limit || used > limit - bytes)) {
+                retained.wait(used, std::memory_order_relaxed);
+                used = retained.load(std::memory_order_relaxed);
+            } else if (retained.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) break;
+        }
+    }
+    ComputeBuild(const ComputeBuild&) = delete;
+    ~ComputeBuild() {
+        retained.fetch_sub(bytes, std::memory_order_relaxed);
+        retained.notify_all();
+    }
+
+    HRESULT Compile()
+    {
+        if (unpacked) {
+            std::unique_ptr<libdeflate_decompressor, decltype(&libdeflate_free_decompressor)>
+                decoder(libdeflate_alloc_decompressor(), libdeflate_free_decompressor);
+            if (!decoder) return E_OUTOFMEMORY;
+            std::string text(unpacked, '\0');
+            size_t consumed = 0;
+            if (libdeflate_deflate_decompress_ex(decoder.get(), output.source.data(), output.source.size(),
+                text.data(), text.size(), &consumed, nullptr) != LIBDEFLATE_SUCCESS ||
+                consumed != output.source.size() || ComputeSha256Array(text.data(), text.size()) != sourceDigest)
+                return E_FAIL;
+            output.source = std::move(text);
+        }
+        return compute_detail::CompileNativeCompute(output);
+    }
+};
+
+HRESULT QueueComputePipeline(
+    const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler,
+    const std::shared_ptr<ComputeBuild>& build,
+    const std::shared_ptr<ComputeRegistry::Entry>& entry,
+    ComPtr<ID3D12Device> device, ComputeTranslationResult tr)
 {
-    if (!out) {
-        return E_POINTER;
-    }
+    using namespace translated_shader_cache;
+    const auto& input = build->output;
+    // Coalesce only identical generated source, compiler profile, reflection
+    // features and serialized host root. The persistent key still uses DXIL.
+    const auto& root = *input.rootBytes;
+    char hex[129]{};
+    FormatHexLower(build->sourceDigest, hex);
+    FormatHexLower(ComputeSha256Array(root.data(), root.size()), hex + 64);
+    std::wstring key = input.plan ? L"indexed_cs_" : L"direct_cs_";
+    key += std::to_wstring(input.plan ? input.plan->cs.featureMask : 0u);
+    key.append(hex, hex + 128);
+
+    auto pending = std::make_shared<ComputeRegistry::Pending>();
+    pending->promote = [owner = std::weak_ptr(compiler), key]() noexcept {
+        if (auto pool = owner.lock())
+            (void)pool->PriorityPromoteAtLeast(key, PsoCompilePriority::High);
+    };
+    // This snapshot is independent of the proxy and never points back at
+    // pending. Each follower retains its own guest root and binding layout.
+    auto ready = std::make_shared<ComputeRegistry::Entry>(*entry);
+    entry->pending = pending;
+    entry->pendingTranslation = true;
+    PsoBuildPhaseCallbacks phases;
+    phases.compileAndStore = [device = std::move(device), build, ready, tr](
+        TranslatedPipelineLibrary* library, ComPtr<ID3D12PipelineState>& result) mutable -> HRESULT {
+        auto& output = build->output;
+        const HRESULT hr = build->Compile();
+        if (FAILED(hr)) return hr;
+        tr.inspection.psv0 = output.psv0;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = output.root ? output.root.Get() : ready->root.Get();
+        desc.CS = {output.code.data(), output.code.size()};
+        queue_sync_detail::ScopedNativePsoCompileActivity activity;
+        return CreateTranslatedComputePipelineState(device.Get(), desc, *output.rootBytes,
+            IID_PPV_ARGS(result.GetAddressOf()), tr, library, output.code);
+    };
+    phases.publish = [pending, ready, build](HRESULT hr, ComPtr<ID3D12PipelineState> pso, bool, bool) noexcept {
+        auto& output = build->output;
+        if (SUCCEEDED(hr) && !pso) hr = E_FAIL;
+        // Coalesced submissions did not run their own DXC. Recover the
+        // validated host reflection from the PSO produced by the leader.
+        if (SUCCEEDED(hr) && !output.psv0.parsed) {
+            UINT size = sizeof(output.psv0);
+            hr = pso->GetPrivateData(kScarlettComputePsv0PrivateDataGuid, &size, &output.psv0);
+            if (SUCCEEDED(hr) && (size != sizeof(output.psv0) || !output.psv0.parsed ||
+                output.psv0.threadGroupDimensions != output.group)) hr = DXGI_ERROR_UNSUPPORTED;
+        }
+        if (SUCCEEDED(hr)) {
+            ready->pipeline = std::move(pso);
+            ready->psv0 = output.psv0;
+            if (output.plan) output.plan->cs.psv0 = output.psv0;
+            ready->translatedPlan = std::move(output.plan);
+            pending->ready = ready;
+        }
+        pending->status = hr;
+        pending->done.store(true, std::memory_order_release);
+        pending->done.notify_all();
+    };
+    return compiler->SubmitPhased(std::move(key), std::move(phases));
+}
+
+HRESULT WrapComputePipeline(
+    ScarlettDevice* self, ID3D12PipelineState* nativePso, REFIID iid, void** out,
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC* original, const ComputeShaderInspection& inspection,
+    UINT slot, compute_detail::NativeComputeOutput* translated = nullptr,
+    const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler = {},
+    const std::shared_ptr<ComputeBuild>& build = {}, bool synthesizedRoot = false) noexcept
+try {
+    if (!out) return E_POINTER;
     *out = nullptr;
-    if (!nativePso) {
-        return E_INVALIDARG;
+    if (!self->computeRegistry || (!nativePso && !build)) return E_INVALIDARG;
+    auto entry = std::make_shared<ComputeRegistry::Entry>();
+    entry->root = original ? original->pRootSignature : nullptr;
+    entry->pipeline = nativePso;
+    entry->hasHash = inspection.hasHashChunk;
+    entry->shaderHash = inspection.shaderHash;
+    entry->format = inspection.format;
+    entry->disposition = inspection.disposition;
+    entry->guestThreadGroupDimensions = inspection.guestThreadGroupDimensions;
+    entry->creationSlot = slot;
+    entry->hasSynthesizedRoot = synthesizedRoot;
+    if (translated) {
+        entry->translatedRoot = translated->root;
+        entry->translatedPlan = std::move(translated->plan);
+        entry->psv0 = translated->psv0;
     }
-    auto* proxy = new (std::nothrow) AsyncComputePsoIdentity(nativePso, std::move(registry), original);
-    if (!proxy) {
-        return E_OUTOFMEMORY;
+    ComPtr<AsyncComputePsoIdentity> proxy;
+    proxy.Attach(new AsyncComputePsoIdentity(self->computeRegistry, self->desktop.Get(), original, *entry));
+    if (original && FAILED(proxy->DescriptorStatus())) return proxy->DescriptorStatus();
+    ComPtr<IUnknown> requested;
+    const HRESULT query = proxy->QueryInterface(iid, reinterpret_cast<void**>(requested.GetAddressOf()));
+    if (FAILED(query)) return query;
+    if (build) {
+        entry->translatedRoot = build->output.root;
+        const HRESULT queued = QueueComputePipeline(compiler, build, entry, self->desktop,
+                                                    {inspection, synthesizedRoot});
+        if (FAILED(queued)) return queued;
+        proxy->SetPending(entry->pending);
     }
-    const HRESULT hr = proxy->QueryInterface(iid, out);
-    proxy->Release();
-    return hr;
+    const HRESULT hr = self->computeRegistry->Register(proxy.Get(), entry);
+    if (FAILED(hr)) return hr;
+    *out = requested.Detach();
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (...) {
+    return E_FAIL;
 }
 
 // Shared host PSO creation for extended, deserialized and native compute inputs.
@@ -411,18 +578,37 @@ HRESULT TryCreateNativeComputeX(
     std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary> library;
     if (native) {
         try {
-            const auto status = compute_detail::TranslateNativeCompute(
+            auto status = compute_detail::PrepareNativeCompute(
                 self->desktop.Get(), {static_cast<const uint8_t*>(desc.CS.pShaderBytecode),
                                       desc.CS.BytecodeLength}, root, outTr.inspection, translated);
             if (FAILED(status)) {
                 if (rejection) *rejection = translated.rejection;
                 return status;
             }
+            const auto fast = device_detail::GetOrCreateDeviceFastStateShared(self);
+            hostDesc.Flags = device_detail::TranslateScarlettPipelineStateFlags(desc.Flags);
+            // On a single-node device the explicit first node and the
+            // implicit device node name the same host pipeline. Preserve
+            // the original mask in GetComputeDesc and all multi-node masks.
+            if (hostDesc.NodeMask == 1u && self->desktop->GetNodeCount() == 1u)
+                hostDesc.NodeMask = 0u;
+            if (fast && fast->psoState && sourceSlot == 0x1F0u && !hostDesc.NodeMask && !hostDesc.Flags) {
+                auto compiler = fast->psoState->EnsureTranslatedCompiler(self->desktop.Get(), &library);
+                if (compiler) {
+                    outTr.synthesizedRootSignature = bool(translated.root);
+                    auto build = std::make_shared<ComputeBuild>(std::move(translated));
+                    return WrapComputePipeline(self, nullptr, iid, out, &desc, outTr.inspection,
+                        sourceSlot, nullptr, compiler, build, outTr.synthesizedRootSignature);
+                }
+            }
+            status = compute_detail::CompileNativeCompute(translated);
+            if (FAILED(status)) {
+                if (rejection) *rejection = translated.rejection;
+                return status;
+            }
             if (translated.root) hostDesc.pRootSignature = translated.root.Get();
             hostDesc.CS = {translated.code.data(), translated.code.size()};
-            const auto fast = device_detail::GetOrCreateDeviceFastStateShared(self);
             if (fast && fast->psoState) library = fast->psoState->EnsureLibrary(self->desktop.Get());
-            hostDesc.Flags = device_detail::TranslateScarlettPipelineStateFlags(desc.Flags);
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         }
@@ -430,7 +616,7 @@ HRESULT TryCreateNativeComputeX(
     // Validate the exact serialized root sent to the driver. The registry
     // separately retains the caller root to verify it at recording time.
     const auto hostRoot = translated.rootBytes ? std::span<const uint8_t>(*translated.rootBytes) : root;
-    if (translated.plan) outTr.inspection.psv0 = translated.plan->cs.psv0;
+    if (native) outTr.inspection.psv0 = translated.psv0;
     else pc_compat::ParseComputeShaderPsv0Counts(hostDesc.CS, outTr.inspection.psv0);
 
     ComPtr<ID3D12PipelineState> nativePso;
@@ -447,17 +633,8 @@ HRESULT TryCreateNativeComputeX(
     if (!nativePso) return E_FAIL;
 
     if (translated.root) outTr.synthesizedRootSignature = true;
-    hr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out, &desc, self->computeRegistry);
-    if (FAILED(hr)) return hr;
-    if (!*out) return E_FAIL;
-    hr = ScarlettDevice::RegisterComputePipelineObject(
-        self, *out, desc.pRootSignature, false, outTr.synthesizedRootSignature,
-        &outTr.inspection, sourceSlot, translated.root.Get(), std::move(translated.plan), nativePso.Get());
-    if (FAILED(hr)) {
-        static_cast<IUnknown*>(*out)->Release();
-        *out = nullptr;
-    }
-    return hr;
+    return WrapComputePipeline(self, nativePso.Get(), iid, out, &desc, outTr.inspection,
+                               sourceSlot, &translated, {}, {}, outTr.synthesizedRootSignature);
 }
 
 bool SupportsPsoRenderTargetFormat(
@@ -1755,55 +1932,6 @@ void ScarlettDevice::FormatComputeHashHex(bool hasHash, const std::array<unsigne
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(hash.data()), hash.size()), out);
 }
 
-HRESULT ScarlettDevice::RegisterComputePipelineObject(
-    ScarlettDevice* self,
-    void* createdObj,
-    ID3D12RootSignature* root,
-    bool pendingTranslation,
-    bool hasSynthesizedRoot,
-    const pc_compat::ComputeShaderInspection* inspection,
-    UINT creationSlot,
-    ID3D12RootSignature* translatedRoot,
-    std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedComputePlan> translatedPlan,
-    ID3D12PipelineState* nativePipelineOverride,
-    bool unavailableTranslation) noexcept
-{
-    if (!self || !self->computeRegistry || !createdObj) {
-        return E_INVALIDARG;
-    }
-    ComPtr<ID3D12PipelineState> pso;
-    if (nativePipelineOverride) {
-        pso = nativePipelineOverride;
-    } else {
-        if (FAILED(static_cast<IUnknown*>(createdObj)->QueryInterface(IID_PPV_ARGS(pso.GetAddressOf()))) || !pso) {
-            return E_NOINTERFACE;
-        }
-        pso = UnwrapComputePipelineProxy(pso.Get());
-    }
-    try {
-        auto entry = std::make_shared<pc_compat::scarlett_compute::ComputePipelineRegistry::Entry>();
-        entry->pipeline = std::move(pso);
-        entry->root = root;
-        entry->translatedRoot = translatedRoot;
-        entry->translatedPlan = std::move(translatedPlan);
-        entry->pendingTranslation = pendingTranslation;
-        entry->unavailableTranslation = unavailableTranslation;
-        entry->dropOnly = unavailableTranslation;
-        entry->hasSynthesizedRoot = hasSynthesizedRoot;
-        entry->creationSlot = creationSlot;
-        if (inspection) {
-            entry->hasHash = inspection->hasHashChunk;
-            entry->shaderHash = inspection->shaderHash;
-            entry->format = inspection->format;
-            entry->disposition = inspection->disposition;
-            entry->guestThreadGroupDimensions = inspection->guestThreadGroupDimensions;
-        }
-        return self->computeRegistry->Register(createdObj, std::move(entry));
-    } catch (const std::bad_alloc&) {
-        return E_OUTOFMEMORY;
-    }
-}
-
 ID3D12PipelineState* ScarlettDevice::UnwrapComputePipelineProxy(ID3D12PipelineState* pipeline) noexcept
 {
     if (!pipeline) {
@@ -1875,20 +2003,12 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
                 effectiveDesc, IID_PPV_ARGS(nativePso.GetAddressOf()));
         });
     if (SUCCEEDED(hr) && nativePso) {
-        hr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out, desc, self->computeRegistry);
+        hr = WrapComputePipeline(self, nativePso.Get(), iid, out, desc, inspection, 0x58u);
     } else {
         if (out) *out = nullptr;
         if (SUCCEEDED(hr)) return E_FAIL;
     }
     if (SUCCEEDED(hr) && out && *out) {
-        hr = RegisterComputePipelineObject(
-            self, *out, desc ? desc->pRootSignature : nullptr, false, false, &inspection, 0x58u,
-            nullptr, {}, nativePso.Get());
-        if (FAILED(hr)) {
-            static_cast<IUnknown*>(*out)->Release();
-            *out = nullptr;
-            return hr;
-        }
         static std::atomic<UINT> s_create58Traces{0};
         const UINT seq = s_create58Traces.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (seq <= 256u && pc_compat::TraceEnabled()) {
@@ -1931,12 +2051,12 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineStateX(
         // its hash so concurrent creations can be matched to the caller.
         pc_compat::Trace(
             "[pc_compat] Scarlett compute pipeline 0x1F0 pso=%p root=%p size=%zu fmt=%u disp=%u "
-            "rs=%u rsBlob=%zu out=%p reject=%s word=%zd op=%08X hash=%s -> 0x%08lX",
+            "rs=%u rsBlob=%zu node=%u flags=0x%X out=%p reject=%s word=%zd op=%08X hash=%s -> 0x%08lX",
             *out, desc->pRootSignature, desc->CS.BytecodeLength,
             static_cast<UINT>(tr.inspection.format),
             static_cast<UINT>(tr.inspection.disposition),
             tr.synthesizedRootSignature ? 1u : 0u, rootBlobSize,
-            out, rejection.stage, static_cast<ptrdiff_t>(rejection.word), rejection.op,
+            desc->NodeMask, UINT(desc->Flags), out, rejection.stage, static_cast<ptrdiff_t>(rejection.word), rejection.op,
             hashHex, static_cast<DWORD>(hr));
     }
     return hr;

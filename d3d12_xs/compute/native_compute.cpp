@@ -9,10 +9,11 @@ namespace pc_compat::compute_detail {
 using native_shader::Bytes;
 using native_shader::HostCode;
 
-HRESULT TranslateNativeCompute(ID3D12Device* device, Bytes container, Bytes root,
-    ComputeShaderInspection& inspection, NativeComputeOutput& out)
-{
+HRESULT PrepareNativeCompute(ID3D12Device* device, Bytes container, Bytes root,
+    ComputeShaderInspection& inspection, NativeComputeOutput& out) noexcept
+try {
     namespace cache = translated_shader_cache;
+    out = {};
     const auto chunks=ParseDxbcContainer(container);
     const Bytes part = chunks.dxilChunk;
     out.rejection={"root"};
@@ -35,20 +36,14 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, Bytes container, Bytes root
         if (!indexed || !native_shader::SupportsTypedAtomic64(device,true)) return DXGI_ERROR_UNSUPPORTED;
         break;
     }
-    HostCode host;
-    out.rejection={"compile"};
-    const auto hr = native_shader::Compile(std::move(image.source), native_shader::Stage::Compute, indexed, host);
-    if (FAILED(hr)) return hr;
-    out.code = {host, *host};
+    out.rejection={"host-layout"};
     if (indexed) {
-        out.rejection={"host-layout"};
         auto plan = std::make_shared<cache::TranslatedComputePlan>();
         plan->nativeViews = std::move(image.views);
         plan->nativeSamplerSlots = std::move(image.directSamplerSlots);
         plan->threadGroupDimensions = image.group;
         plan->sourceSha256 = ComputeSha256Array(part.data(), part.size());
         cache::TranslatedShaderRecord stage{};
-        stage.dxil = out.code;
         stage.userData = std::move(image.inputs);
         stage.staticSamplers = std::move(image.samplers);
         stage.tableSpans = std::move(image.spans);
@@ -99,12 +94,44 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, Bytes container, Bytes root
             image.dynamicSampler ? &plan->samplerClassesParam : nullptr);
         if (FAILED(rootHr)) return rootHr;
         plan->cs = cache::MakeTranslatedStagePlan(stage, 0);
-        if (!plan->cs.psv0.parsed || plan->cs.psv0.threadGroupDimensions != image.group)
-            return DXGI_ERROR_UNSUPPORTED;
         out.plan = std::move(plan);
+    } else {
+        // The original root COM object belongs to the creation request.
+        // Pin its serialized form for the worker's signature validation.
+        out.rootBytes = std::make_shared<const std::vector<uint8_t>>(root.begin(), root.end());
     }
+    out.group = image.group;
+    out.source = std::move(image.source);
     inspection.guestThreadGroupDimensions = image.group;
     inspection.disposition = ComputeTranslationDisposition::TranslatedNativeCompute;
+    out.rejection={};
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (...) {
+    return E_FAIL;
+}
+
+HRESULT CompileNativeCompute(NativeComputeOutput& out) noexcept
+{
+    if (out.source.empty() || !out.rootBytes || out.rootBytes->empty() || !out.code.empty())
+        return E_INVALIDARG;
+    // A synthesized plan is also the SM 6.6 heap-indexed profile decision
+    // made during lowering. The original guest payload is no longer needed.
+    HostCode host;
+    out.rejection={"compile"};
+    const auto hr = native_shader::Compile(std::move(out.source), native_shader::Stage::Compute,
+                                           bool(out.plan), host);
+    if (FAILED(hr)) return hr;
+    if (!host || host->empty()) return E_FAIL;
+    out.rejection={"host-layout"};
+    ComputePsv0Counts counts{};
+    if (!translated_shader_cache::ParseShaderPsv0Counts(*host, counts,
+            out.plan ? out.plan->cs.featureMask : 0u) ||
+        counts.threadGroupDimensions != out.group) return DXGI_ERROR_UNSUPPORTED;
+    if (out.plan) out.plan->cs.psv0 = counts;
+    out.psv0 = counts;
+    out.code = {host, *host};
     out.rejection={};
     return S_OK;
 }

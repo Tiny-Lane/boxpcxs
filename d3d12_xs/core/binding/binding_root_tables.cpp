@@ -526,7 +526,7 @@ LookupCachedComputePipeline(
     std::shared_ptr<const Entry> hit;
     if (s_cache && s_cache->Lookup(hashInput, key, [&](const std::weak_ptr<const Entry>& wp) noexcept {
             auto sp = wp.lock();
-            if (sp && !sp->pendingTranslation) {
+            if (sp && !sp->pendingTranslation && !sp->registration.expired()) {
                 hit = std::move(sp);
                 return true;
             }

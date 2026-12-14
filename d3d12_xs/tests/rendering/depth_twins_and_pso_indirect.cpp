@@ -1,4 +1,5 @@
 #include "../integration/uma_coherency_common.h"
+#include "../../core/binding/compute_pso_demand.h"
 #include "c03_p05_barriers_state_oracles.h"
 
 #if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
@@ -293,6 +294,23 @@ int RunComputePsoPendingFailClosed()
                 return 2;
             }
             list->computeRegistry = computeReg;
+            // A recycled title address cannot redirect the recorded
+            // request. Finish its original job with a real failure on
+            // promotion, then exercise the unbacked entry separately.
+            auto old = std::make_shared<scarlett_compute::ComputePipelineRegistry::Entry>();
+            old->pendingTranslation = true;
+            old->pending = std::make_shared<scarlett_compute::ComputePipelineRegistry::Pending>();
+            unsigned promotions = 0;
+            old->pending->promote = [job = old->pending.get(), &promotions] {
+                ++promotions;
+                job->status = DXGI_ERROR_UNSUPPORTED;
+                job->done.store(true, std::memory_order_release);
+                job->done.notify_all();
+            };
+            list->computeRecording.BindComputePipeline(old, &dummyTitlePso);
+            if (ResolveDemandedComputePipeline(*list) != DXGI_ERROR_UNSUPPORTED ||
+                ResolveDemandedComputePipeline(*list) != DXGI_ERROR_UNSUPPORTED || promotions != 1u ||
+                computeReg->Find(&dummyTitlePso) != pendingEntry) return 1;
             list->computeRecording.BindComputePipeline(pendingEntry, &dummyTitlePso);
             using DispatchFn = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, UINT, UINT, UINT);
             const auto dispatch = std::bit_cast<DispatchFn>(vtable[0x70u / sizeof(FARPROC)]);

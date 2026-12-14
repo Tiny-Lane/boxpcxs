@@ -1395,6 +1395,27 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     return passed;
 }
 
+// Both desktop and translated compute proxies must return the caller's
+// shader and all six SDK default limits through the guest GetComputeDesc slot.
+bool CheckDefaultComputeDesc(ID3D12PipelineState* pipeline, ID3D12RootSignature* root,
+                             const std::vector<uint8_t>& shader, UINT nodeMask = 0u)
+{
+    using GetComputeDescX = HRESULT (STDMETHODCALLTYPE*)(ID3D12PipelineState*,
+        D3D12_COMPUTE_PIPELINE_STATE_DESC*, void*, UINT);
+    const auto* vtable = *reinterpret_cast<const FARPROC* const*>(pipeline);
+    const auto getComputeDesc = std::bit_cast<GetComputeDescX>(vtable[0x50 / sizeof(FARPROC)]);
+    std::array<UINT, 7> extension{};
+    std::fill(extension.begin() + 1, extension.end(), UINT_MAX);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC returned{};
+    return SUCCEEDED(getComputeDesc(pipeline, &returned, extension.data(), 1u)) &&
+        returned.pRootSignature == root && returned.CS.BytecodeLength == shader.size() &&
+        returned.CS.pShaderBytecode && !shader.empty() &&
+        std::memcmp(returned.CS.pShaderBytecode, shader.data(), shader.size()) == 0 &&
+        returned.Flags == D3D12_PIPELINE_STATE_FLAG_NONE && returned.NodeMask == nodeMask &&
+        !returned.CachedPSO.pCachedBlob && !returned.CachedPSO.CachedBlobSizeInBytes &&
+        extension == std::array<UINT, 7>{};
+}
+
 bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* rootBlob,
                                 PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serialize)
 {
@@ -1666,8 +1687,6 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, UINT, const void*, REFIID, void**);
     using CreateComputeX = HRESULT (STDMETHODCALLTYPE*)(void*,
         const D3D12_COMPUTE_PIPELINE_STATE_DESC*, UINT, const void*, REFIID, void**);
-    using GetComputeDescX = HRESULT (STDMETHODCALLTYPE*)(ID3D12PipelineState*,
-        D3D12_COMPUTE_PIPELINE_STATE_DESC*, void*, UINT);
     const auto createGraphicsX = std::bit_cast<CreateGraphicsX>(vtable[0x1E0 / sizeof(FARPROC)]);
     const auto createComputeX = std::bit_cast<CreateComputeX>(vtable[0x1F0 / sizeof(FARPROC)]);
     bool graphicsXPassed = false, computeXPassed = false;
@@ -1765,16 +1784,8 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         std::array<UINT, 7> extension{};
         const HRESULT defaultHr = createComputeX(device, &compute, 1u, extension.data(),
             IID_PPV_ARGS(pipeline.GetAddressOf()));
-        if (SUCCEEDED(defaultHr) && pipeline) {
-            const FARPROC* psoVtable = *reinterpret_cast<const FARPROC* const*>(pipeline.Get());
-            const auto getComputeDesc = std::bit_cast<GetComputeDescX>(psoVtable[0x50 / sizeof(FARPROC)]);
-            D3D12_COMPUTE_PIPELINE_STATE_DESC returned{};
-            extension[1] = UINT_MAX;
-            computeXPassed = SUCCEEDED(getComputeDesc(pipeline.Get(), &returned, extension.data(), 1u)) &&
-                returned.CS.BytecodeLength == compute.CS.BytecodeLength && returned.CS.pShaderBytecode &&
-                std::memcmp(returned.CS.pShaderBytecode, compute.CS.pShaderBytecode, compute.CS.BytecodeLength) == 0 &&
-                returned.pRootSignature == compute.pRootSignature && extension[1] == 0u;
-        }
+        computeXPassed = SUCCEEDED(defaultHr) && pipeline &&
+            CheckDefaultComputeDesc(pipeline.Get(), root.Get(), csBytes);
         pipeline.Reset();
         extension[1] = 1u;
         computeXPassed = computeXPassed &&
@@ -5914,6 +5925,20 @@ bool RunWideTableGpuReadback(TestRunState& s)
             std::fprintf(stderr, "FAIL: native store PSO hr=0x%08lX\n", hr);
             return false;
         }
+        if (i == 0) {
+            // Make GetCachedBlob the first consumer of a fresh native PSO.
+            // A host with single-PSO caching must return a completed result.
+            D3D12_FEATURE_DATA_SHADER_CACHE cache{};
+            if (!check(pso->GetCachedBlob(nullptr) == E_POINTER &&
+                       SUCCEEDED(desktop->CheckFeatureSupport(D3D12_FEATURE_SHADER_CACHE, &cache, sizeof(cache))),
+                       "query native compute PSO blob support")) return false;
+            if (cache.SupportFlags & D3D12_SHADER_CACHE_SUPPORT_SINGLE_PSO) {
+                ComPtr<ID3DBlob> blob;
+                if (!check(SUCCEEDED(pso->GetCachedBlob(&blob)) && blob &&
+                           blob->GetBufferPointer() && blob->GetBufferSize() != 0,
+                           "resolve native compute PSO through GetCachedBlob")) return false;
+            }
+        }
         if (!runDispatch(kRewriteSlot, value, false)) return false;
     }
     std::puts("PASS: native store DXIL, PSO and table UAV readback (X, standard, repeat)");
@@ -7130,8 +7155,34 @@ bool RunWideTableGpuReadback(TestRunState& s)
     uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_NONE;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
     if (!runDispatch(kRewriteSlot,typedValue,false,4)) return false;
-    if (!check(SUCCEEDED(createStore(typed(StoreMode::Typed))) && pso && rejectView(4,4),
-               "fixed single-channel store rejects a structured view")) return false;
+    ComPtr<ID3D12PipelineState> indirectPso;
+    {
+        // Three guest identities share a cold key. Drop the original requester
+        // before any wait, then overwrite caller storage while both users live.
+        const auto expected = typed(StoreMode::Typed);
+        auto callerBytes = expected;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root.Get();
+        desc.CS = {callerBytes.data(), callerBytes.size()};
+        const std::array<UINT, 7> defaults{};
+        const auto createPeer = [&](ComPtr<ID3D12PipelineState>& target, bool explicitDefaults) {
+            desc.NodeMask = explicitDefaults ? 1u : 0u;
+            return SUCCEEDED(createComputeX(titleDevice, &desc, explicitDefaults ? 1u : 0u,
+                explicitDefaults ? defaults.data() : nullptr, IID_PPV_ARGS(target.ReleaseAndGetAddressOf()))) && target;
+        };
+        ComPtr<ID3D12PipelineState> first;
+        if (!check(createPeer(first, false) && createPeer(pso, true) && createPeer(indirectPso, false) &&
+                   first.Get() != pso.Get() && first.Get() != indirectPso.Get() && pso.Get() != indirectPso.Get(),
+                   "create distinct native compute proxies for the same key")) return false;
+        first.Reset();
+        std::fill(callerBytes.begin(), callerBytes.end(), uint8_t{});
+        ComPtr<ID3D12Device> owner, nativeOwner;
+        if (!check(CheckDefaultComputeDesc(pso.Get(), root.Get(), expected, 1u) &&
+                   CheckDefaultComputeDesc(indirectPso.Get(), root.Get(), expected) &&
+                   SUCCEEDED(indirectPso->GetDevice(IID_PPV_ARGS(&owner))) && owner &&
+                   pc_compat::UnwrapScarlettNativeDevice(owner.Get(), nativeOwner) && nativeOwner.Get() == desktop,
+                   "surviving compute proxies retain guest bytecode, defaults and device")) return false;
+    }
     // A different destination for each dispatch detects stale data and
     // verifies that RAW byte zero is relative to the view's first element.
     uav.Format=DXGI_FORMAT_R32_TYPELESS;
@@ -7141,6 +7192,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
     if (!runDispatch(kRewriteSlot,typedValue,false,16)) return false;
     uav.Buffer.FirstElement=0;
+    if (!check(rejectView(4,4), "fixed single-channel store rejects a structured view")) return false;
     uav.Format=DXGI_FORMAT_R32_UINT;
     uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_NONE;
     uav.Buffer.StructureByteStride=0;
@@ -7149,6 +7201,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
     if (!runDispatch(kRewriteSlot,typedValue,false)) return false;
     std::puts("PASS: fixed R32_UINT and RAW stores, indexed RAW and structured view rejection");
 
+    // Consume the other proxy through ExecuteIndirect after the direct owner
+    // is released. Its first dispatch writes a different DWORD for readback.
+    pso = std::move(indirectPso);
     // The command signature carries just a dispatch. Changing the guest
     // root cannot implicitly provide a missing table or change its class.
     D3D12_INDIRECT_ARGUMENT_DESC dispatchArg{};
@@ -7208,6 +7263,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     if (!check(bindRoot() && recordIndirect(true,false)==E_FAIL,
                "reject an indirect UAV declared as SRV")) return false;
     std::puts("PASS: indirect physical root rebind, missing argument, view and descriptor class rejection");
+    std::puts("PASS: same-key compute proxies survive early release and direct/indirect GPU readback");
 
     // Keep the two UAV handles fixed. Only the root DWORD changes at
     // runtime, so specialization at PSO creation cannot select the output.

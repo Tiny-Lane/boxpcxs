@@ -558,7 +558,10 @@ inline TranslatedStagePlan MakeTranslatedStagePlan(TranslatedShaderRecord& recor
             std::move(record.userData), std::move(record.tableSpans),
             std::move(record.rootIndexedViews), std::move(record.halfViews),
             std::move(record.tlasBindings)};
-    ParseShaderPsv0Counts(record.dxil.Bytes(), plan.psv0, record.featureMask);
+    // Native compute can synthesize and validate the binding layout before
+    // assigning DXC work. Its worker fills PSV0 only from validated host code.
+    if (!record.dxil.empty())
+        ParseShaderPsv0Counts(record.dxil.Bytes(), plan.psv0, record.featureMask);
     return plan;
 }
 

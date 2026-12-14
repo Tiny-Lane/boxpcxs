@@ -2681,18 +2681,6 @@ struct ScarlettDevice {
         void* device, const ScarlettCommandListDesc* desc, ID3D12CommandAllocator* allocator,
         ID3D12PipelineState* initialState, REFIID iid, void** out);
     static void FormatComputeHashHex(bool hasHash, const std::array<unsigned char, 16>& hash, char (&out)[33]) noexcept;
-    static HRESULT RegisterComputePipelineObject(
-        ScarlettDevice* self,
-        void* createdObj,
-        ID3D12RootSignature* root,
-        bool pendingTranslation,
-        bool hasSynthesizedRoot,
-        const pc_compat::ComputeShaderInspection* inspection,
-        UINT creationSlot,
-        ID3D12RootSignature* translatedRoot = nullptr,
-        std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedComputePlan> translatedPlan = {},
-        ID3D12PipelineState* nativePipelineOverride = nullptr,
-        bool unavailableTranslation = false) noexcept;
     static ID3D12PipelineState* UnwrapComputePipelineProxy(ID3D12PipelineState* pipeline) noexcept;
     static bool TryUnwrapComputePageable(ID3D12Pageable* object, ID3D12Pageable*& outNative) noexcept;
     static HRESULT STDMETHODCALLTYPE CreateComputePipelineState(

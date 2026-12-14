@@ -3601,43 +3601,17 @@ std::shared_ptr<const ComputePipelineRegistry::Entry> ComputePipelineRegistry::F
     }
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = entries_.find(titlePipeline);
-    return it == entries_.end() ? nullptr : it->second;
+    if (it == entries_.end()) return {};
+    const auto& pending = it->second->pending;
+    if (pending && pending->done.load(std::memory_order_acquire) && pending->ready)
+        return pending->ready;
+    return it->second;
 }
 
 void ComputePipelineRegistry::Unregister(const void* titlePipeline) noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
     entries_.erase(titlePipeline);
-}
-
-HRESULT ComputePipelineRegistry::AttachTranslatedOverlay(
-    const void* titlePipeline,
-    ID3D12PipelineState* translatedPso,
-    ID3D12RootSignature* translatedRoot,
-    std::shared_ptr<const translated_shader_cache::TranslatedComputePlan> translatedPlan) noexcept
-{
-    if (!titlePipeline || !translatedPso || !translatedRoot || !translatedPlan) {
-        return E_INVALIDARG;
-    }
-    try {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto it = entries_.find(titlePipeline);
-        if (it == entries_.end() || !it->second ||
-            it->second->unavailableTranslation || it->second->dropOnly) {
-            return E_NOINTERFACE;
-        }
-        auto updated = std::make_shared<Entry>(*it->second);
-        updated->pipeline = translatedPso;
-        updated->translatedRoot = translatedRoot;
-        updated->translatedPlan = std::move(translatedPlan);
-        updated->pendingTranslation = false;
-        it->second = std::move(updated);
-        return S_OK;
-    } catch (const std::bad_alloc&) {
-        return E_OUTOFMEMORY;
-    } catch (...) {
-        return E_FAIL;
-    }
 }
 
 void ComputePipelineRegistry::Clear() noexcept

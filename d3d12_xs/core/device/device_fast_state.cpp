@@ -253,7 +253,7 @@ std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> NativeDevi
     std::lock_guard<std::mutex> lock(translatedCompilerMutex);
     if (translatedLib && !asyncPsoCompiler) {
         try {
-            asyncPsoCompiler = std::make_shared<translated_shader_cache::AsyncPsoCompiler>(translatedLib, 0u);
+            asyncPsoCompiler = std::make_shared<translated_shader_cache::AsyncPsoCompiler>(translatedLib, 0u, true);
             translated_shader_cache::RegisterPrimaryPsoTelemetry(translatedLib, asyncPsoCompiler);
         } catch (...) {
             return {};

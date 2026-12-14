@@ -57,14 +57,21 @@ struct NativeRejection {
 
 struct NativeComputeOutput {
     NativeRejection rejection;
+    // No spans into the guest container or the caller's root survive
+    // preparation. Only the worker owns the mutable plan until publication.
+    std::string source;
+    std::array<UINT, 3> group{};
+    ComputePsv0Counts psv0{};
     translated_shader_cache::DxilBytecode code;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
     std::shared_ptr<const std::vector<uint8_t>> rootBytes;
-    std::shared_ptr<const translated_shader_cache::TranslatedComputePlan> plan;
+    std::shared_ptr<translated_shader_cache::TranslatedComputePlan> plan;
 };
 
-HRESULT TranslateNativeCompute(ID3D12Device* device, std::span<const uint8_t> container,
-    std::span<const uint8_t> root, ComputeShaderInspection& inspection, NativeComputeOutput& out);
+HRESULT PrepareNativeCompute(ID3D12Device* device, std::span<const uint8_t> container,
+    std::span<const uint8_t> root, ComputeShaderInspection& inspection, NativeComputeOutput& out) noexcept;
+HRESULT CompileNativeCompute(NativeComputeOutput& out) noexcept;
+
 struct NativeTableRange {
     D3D12_DESCRIPTOR_RANGE_TYPE type;
     UINT space;

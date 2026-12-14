@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <functional>
 #include <map>
 #include <new>
 #include <memory>
@@ -356,11 +357,16 @@ private:
 
 class ComputePipelineRegistry {
 public:
+    struct Pending;
     struct Entry {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         Microsoft::WRL::ComPtr<ID3D12RootSignature> translatedRoot;
         std::shared_ptr<const translated_shader_cache::TranslatedComputePlan> translatedPlan;
+        // Only the title proxy owns this token. Recorded entries can outlive
+        // it, but cannot satisfy a new bind at a recycled COM address.
+        std::weak_ptr<const void> registration;
+        std::shared_ptr<Pending> pending;
         bool pendingTranslation = false;
         bool unavailableTranslation = false;
         bool dropOnly = false;
@@ -380,13 +386,23 @@ public:
     std::shared_ptr<const Entry> Find(const void* titlePipeline) const noexcept;
     void Unregister(const void* titlePipeline) noexcept;
 
-    // Atomically upgrades an existing registered compute pipeline entry with an
-    // asynchronously compiled or disk-cached translated DXIL PSO + root + plan.
-    HRESULT AttachTranslatedOverlay(
-        const void* titlePipeline,
-        ID3D12PipelineState* translatedPso,
-        ID3D12RootSignature* translatedRoot,
-        std::shared_ptr<const translated_shader_cache::TranslatedComputePlan> translatedPlan) noexcept;
+    // The job owns its terminal snapshot, never a pointer back to the
+    // registry or proxy. One writer publishes to all concurrent consumers.
+    struct Pending {
+        std::function<void()> promote;
+        std::shared_ptr<const Entry> ready;
+        HRESULT status = E_PENDING;
+        std::atomic<bool> done{false};
+
+        HRESULT Wait() const noexcept
+        {
+            if (!done.load(std::memory_order_acquire)) {
+                promote();
+                done.wait(false, std::memory_order_acquire);
+            }
+            return status;
+        }
+    };
 
     UmaRootBufferPool& UmaRootBuffers() noexcept { return umaRootBufferPool_; }
     const UmaRootBufferPool& UmaRootBuffers() const noexcept { return umaRootBufferPool_; }

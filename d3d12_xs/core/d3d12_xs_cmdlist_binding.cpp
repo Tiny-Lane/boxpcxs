@@ -3103,6 +3103,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         self->computeRecording.ActiveTitlePso() == titlePipeline &&
         self->computeRecording.ActivePso() != nullptr &&
         !self->computeRecording.ActivePso()->pendingTranslation &&
+        !self->computeRecording.ActivePso()->registration.expired() &&
         !pc_compat::TraceEnabled()) {
         const HRESULT streamHr = pipeline_binding::detail::ValidateVtableRecording(self->stream);
         if (FAILED(streamHr)) {
@@ -3681,22 +3682,24 @@ HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attempte
         return S_FALSE;
     }
 
-    // Another recording thread may have published the PSO while this list was bound.
-    const auto bindReady = [&]() noexcept {
-        auto latest = registry->Find(titlePso);
-        if (!latest || latest->pendingTranslation || !latest->pipeline ||
-            latest->dropOnly || latest->unavailableTranslation) {
-            return false;
-        }
-        recording.BindComputePipeline(latest, titlePso);
-        return true;
-    };
-    if (bindReady()) {
+    // Resolve the recorded generation, even if its proxy was released and
+    // the allocator reused the address before Dispatch or ExecuteIndirect.
+    if (active && active->pendingTranslation) {
+        const auto pending = active->pending;
+        if (!pending) return E_NOTIMPL;
+        if (attemptedLazyResolve) *attemptedLazyResolve = true;
+        const HRESULT hr = pending->Wait();
+        if (FAILED(hr)) return hr;
+        if (!pending->ready || !pending->ready->pipeline) return E_FAIL;
+        recording.BindComputePipeline(pending->ready, titlePso);
         return S_OK;
     }
-    // There is no deferred packaged-shader source. Only consume an already
-    // published native pipeline for this identity; never invent one at dispatch.
-    return active && active->pendingTranslation ? E_NOTIMPL : S_FALSE;
+    // Resolve a binding recorded with just the title identity.
+    auto latest = registry->Find(titlePso);
+    if (!latest || latest->pendingTranslation || !latest->pipeline ||
+        latest->dropOnly || latest->unavailableTranslation) return S_FALSE;
+    recording.BindComputePipeline(std::move(latest), titlePso);
+    return S_OK;
 }
 
 bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(

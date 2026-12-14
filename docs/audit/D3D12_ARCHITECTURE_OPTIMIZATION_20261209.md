@@ -82,15 +82,14 @@
 
 1. **`.psolib` 单库实例回退的冷热加载成本**：
    - **源码证据**：`translated_pipeline_library.cpp::ResolveConfiguredLibraryShardCount` 在自动模式下对小于 4 MiB、达到 768 MiB，或达到 256 MiB 且可用物理内存低于 16 GiB（含查询失败）的库回退到单实例。按名称散列的 128 个锁桶与 `TryLoad` 的共享库读锁仍存在；回退减少的是可供并行加载的原生库实例，不能据此认定所有 worker 在应用层串行。单实例内的驱动竞争须实测。
-   - **重开条件**：用现有 `PC_COMPAT_D3D12_PSOLIB_SHARDS` 在内存充足时比较 `1` 与 `2`，固定同一可执行文件、Pack、库快照和重放清单，各用独立进程恢复相同起点。分别测同工作量加载墙钟、cache 命中/重编译与峰值提交；热库比较不要混入冷编译。仅当差异超过 A/A 波动且确认为原生库加载瓶颈，再考虑独立小分片文件。普通非 stream Graphics 中，[构造库键](../../d3d12_xs/translated/translated_graphics_bridge.cpp#L1548)与[描述符指纹](../../d3d12_xs/translated/translated_pipeline_library.cpp#L1786)对同一 `desc` 重算 `HashGraphicsFixedState(desc, false)`；stream 路径不据此类推。先分离固定状态、字节码与其余准备开销，再分别验证同进程指纹和磁盘键在优化前后保持不变。`pso_pipeline_telemetry.stageUs.prep` 汇总 Compute/Graphics，不能证明哈希主导或据此承诺帧率收益。
-   - **Compute 路径的临时计时分配（待实测）**：[构建 phases](../../d3d12_xs/translated/translated_pso_scheduler.cpp) 在创建 `compileAndStore` 时先分配 `compileUsStorage`，仅检查和缓存命中也会分配；该值只传给同步的原生创建函数，然后立即复制给发布方已有的记录或日志。候选只把这份临时值改为栈变量，保留跨阶段使用的 `nativeCompileUs`、缓存键与失败语义。按相同目标清单分别测命中、仅检查与冷编译，对照实际调用和分配数量、既有计时与 A/A 波动；无稳定可复现收益不保留。
+   - **重开条件**：用现有 `PC_COMPAT_D3D12_PSOLIB_SHARDS` 在内存充足时比较 `1` 与 `2`，固定同一可执行文件、着色器输入、库快照和重放清单，各用独立进程恢复相同起点。分别测同工作量加载墙钟、cache 命中/重编译与峰值提交；热库比较不要混入冷编译。仅当差异超过 A/A 波动且确认为原生库加载瓶颈，再考虑独立小分片文件。普通非 stream Graphics 中，[构造库键](../../d3d12_xs/translated/translated_graphics_bridge.cpp#L1548)与[描述符指纹](../../d3d12_xs/translated/translated_pipeline_library.cpp#L1786)对同一 `desc` 重算 `HashGraphicsFixedState(desc, false)`；stream 路径不据此类推。先分离固定状态、字节码与其余准备开销，再分别验证同进程指纹和磁盘键在优化前后保持不变。`pso_pipeline_telemetry.stageUs.prep` 汇总 Compute/Graphics，不能证明哈希主导或据此承诺帧率收益。
 2. **HWRT 几何净化和跨批次 Scratch 成本。** 几何净化仍逐 build 获取 DEFAULT UAV 租约并转换状态。测量 BLAS 同一批次实际 scratch 桶内区间利用率、净化租约、原生分配和屏障次数。净化子分配须保留每次构建的真实输入区间及 GPU 写入顺序，以链式构建、更新和紧缩读回验收。
 
 ### 3.8 局内暂停与真实 3D 的提交、绑定及 GPU 供给
 
 [历史局内暂停时间线](../../../vicebox/runner/build/audit_followup_20261211/game/telemetry_timeline.jsonl) 的 `713.19–757.97s` 窗口中，3D 计数保持 493，但增加 728 次 Present（`16.26 FPS`）。每次 Present 平均约 84 次原生直接绘制、266 次原生 Compute、338.5 次描述符分配及 42 次延迟登记旧代次不匹配。该窗口关闭阶段计时；两端累计 3D GPU 活跃均为 `255.52ms / 27.4%`，不能拿来估算暂停本身的 GPU 开销。静止前端菜单与局内暂停的工作量不同，不可互作基线。历史插桩仅支持优先核查暂停期间的 Held 和 Bindless UMA（§3.1），不能与该窗口直接作性能对比。
 
-**下一次复测**：同一套 Release 可执行文件、DLL/XMem、Pack 和已预热库，用同一存档、镜头和输入顺序覆盖正常游玩、局内暂停、恢复游玩。运行器复用现有场景的 `pause_menu_check`（`passive/playtest.py --scenario <场景> --enable-pause-check --wait-compute-prewarm`）；无法自动到达同一暂停点时先补齐存档或输入，不用前端代替。先在无调试器、Trace/阶段计时/同步诊断全关下做 A/A，每个暂停窗口至少 15 秒、跨至少三个遥测区间且 3D 计数不变；游玩窗口至少 30 个真实 3D 帧，并核对每帧原生 Draw、Compute、两类 Indirect 与流式事件。之后仅加 `--phase-profile` 重跑同一路线，对照相邻快照增量：暂停按每 Present、游玩按每真实 3D 帧统计 `a03_submit_metrics.presentWaits.held`、`compute_subphase`（`udResolve/tblUma/bindlessUma/matDirty`）、`phase_profile_exec.mirrorSync`、描述符分配和 A06 子步骤。Held 生产者须在需要时另开短程同步诊断。性能变更只以不插桩的同工作量 Release A/B 验收，改善必须超过 A/A 波动；分位数使用窗口内逐帧样本，无逐帧样本只报告窗口均值，不能用累计分位数作差。
+**下一次复测**：同一套 Release 可执行文件、DLL/XMem、着色器输入和已预热库，用同一存档、镜头和输入顺序覆盖正常游玩、局内暂停、恢复游玩。运行器复用现有场景的 `pause_menu_check`（`passive/playtest.py --scenario <场景> --enable-pause-check`）；无法自动到达同一暂停点时先补齐存档或输入，不用前端代替。先在无调试器、Trace/阶段计时/同步诊断全关下做 A/A，每个暂停窗口至少 15 秒、跨至少三个遥测区间且 3D 计数不变；游玩窗口至少 30 个真实 3D 帧，并核对每帧原生 Draw、Compute、两类 Indirect 与流式事件。之后仅加 `--phase-profile` 重跑同一路线，对照相邻快照增量：暂停按每 Present、游玩按每真实 3D 帧统计 `a03_submit_metrics.presentWaits.held`、`compute_subphase`（`udResolve/tblUma/bindlessUma/matDirty`）、`phase_profile_exec.mirrorSync`、描述符分配和 A06 子步骤。Held 生产者须在需要时另开短程同步诊断。性能变更只以不插桩的同工作量 Release A/B 验收，改善必须超过 A/A 波动；分位数使用窗口内逐帧样本，无逐帧样本只报告窗口均值，不能用累计分位数作差。
 
 #### 3.8.1 [P0] 延迟写回与等待关键路径
 
