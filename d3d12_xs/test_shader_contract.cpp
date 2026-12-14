@@ -1361,7 +1361,7 @@ int main(int argc, char** argv)
                  part[index] = saved;
              }
              part[9] = 0;
-             return wrap(check(F::UnknownContainer), "unrelated directory matched native code");
+             return wrap(check(F::InvalidNativeDirectory), "unrelated directory matched native code");
          }},
         {"compute_view_bias_root_layout", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Compute view-bias root signature synthesis on WARP",

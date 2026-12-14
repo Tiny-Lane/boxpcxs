@@ -79,6 +79,16 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
         if (start<r+136 || !ReadPod(p,r+120,config) || lds>32768 ||
             ((config>>15)&511)!=(lds+511)/512) return DXGI_ERROR_UNSUPPORTED;
     }
+    // Tables may lie in io; only the four named spans must be disjoint.
+    // An empty table occupies no span.
+    const uint64_t layoutBytes = ranges*20ull, usedBytes = out.resources*20ull;
+    if ((r < start+size && start < r+84) ||
+        (ranges && r < layout+layoutBytes && layout < r+84) ||
+        (out.resources && r < used+usedBytes && used < r+84) ||
+        (ranges && start < layout+layoutBytes && layout < start+size) ||
+        (out.resources && start < used+usedBytes && used < start+size) ||
+        (ranges && out.resources && layout < used+usedBytes && used < layout+layoutBytes))
+        return DXGI_ERROR_UNSUPPORTED;
     out.payload = p;
     out.io = p.subspan(r+84, start-r-84);
     out.code = p.subspan(start, size);

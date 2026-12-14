@@ -24,11 +24,14 @@ ComputeBytecodeFormat InspectNativeDirectory(std::span<const uint8_t> part, Nati
         const size_t at = first + i * entryBytes;
         uint32_t kind = 0, offset = 0, size = 0;
         compute_detail::ReadPod(part, at, kind);
-        if (kind != 0x0du) continue;
         compute_detail::ReadPod(part, at + 4, offset);
         compute_detail::ReadPod(part, at + 8, size);
-        if (offset < first + count * entryBytes || size < 24 ||
-            !compute_detail::ContainsRange(part.size(), offset, size)) return invalid;
+        // All entries share the part-relative offset/size fields. Reject a
+        // range outside the part even for entries this reader does not
+        // consume; the XBCH size and header minimums remain native-only.
+        if (!compute_detail::ContainsRange(part.size(), offset, size)) return invalid;
+        if (kind != 0x0du) continue;
+        if (offset < first + count * entryBytes || size < 24) return invalid;
         const auto blob = part.subspan(offset, size);
         uint32_t version = 0;
         uint64_t packed = 0, unpacked = 0;
@@ -37,14 +40,14 @@ ComputeBytecodeFormat InspectNativeDirectory(std::span<const uint8_t> part, Nati
             !compute_detail::ReadPod(blob, 8, packed) || !packed || packed > size - 24 ||
             !compute_detail::ReadPod(blob, 16, unpacked) || !unpacked || unpacked > (16u << 20))
             return invalid;
-        // Compute has a single executable. Never silently pick one variant.
-        if (single) {
-            if (native || packed != size - 24) return invalid;
-            *single = {offset + 24ull, static_cast<size_t>(packed), static_cast<size_t>(unpacked)};
-        }
+        // Compute has a single executable. Never silently pick one variant,
+        // and reject a packed length that does not fill the entry, whether
+        // or not the caller requested the payload location.
+        if (native || packed != size - 24) return invalid;
+        if (single) *single = {offset + 24ull, static_cast<size_t>(packed), static_cast<size_t>(unpacked)};
         native = true;
     }
-    return native ? ComputeBytecodeFormat::ScarlettNativeProgram : ComputeBytecodeFormat::UnknownContainer;
+    return native ? ComputeBytecodeFormat::ScarlettNativeProgram : invalid;
 }
 
 } // namespace compute_detail

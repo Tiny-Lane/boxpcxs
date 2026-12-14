@@ -119,7 +119,12 @@ struct RootIndexedViewPlan {
 // Evaluates all stage.rootIndexedViews across active graphics stages using
 // getConstDword (matching the root constants marshaled into user data) and
 // groups sorted, deduplicated relative indices per tableSlot with zero heap
-// allocations.
+// allocations. getConstDword must return false for a dword that was never
+// written rather than zero-filling it; a written zero is bound, an unwritten
+// dword is ConstantUnbound. EvaluateRootIndexedDescriptorIndex intentionally
+// matches the wrapping byte-address calculation, so only its UINT32_MAX
+// sentinel is rejected here; range enforcement happens through the expanded
+// requiredSpan and the resolver/validator checks below.
 template <typename GetConstFn, typename GetTableHandleFn>
 [[nodiscard]] inline RootIndexedCollectStatus CollectRootIndexedViewPlan(
     const translated_shader_cache::TranslatedStagePlan* const* stages,
@@ -421,6 +426,15 @@ template <typename ResolveSpanFn, typename RetainTableFn, typename PrepareSource
     const UINT basePrepareSkipSpan =
         (std::min)(req.basePrepareSkipSpan, req.baseTableSpan);
     for (const uint32_t relIndex : req.relativeIndices) {
+        // Same per-index target bound ValidateResolvedRootIndexedTable
+        // enforces at the end, checked before any source view is prepared
+        // so an index outside the resolved span is never materialized.
+        if (relIndex >= candidate.resolvedSpan) {
+            if (outError) {
+                *outError = "translated-root-indexed-span-truncated";
+            }
+            return false;
+        }
         UINT64 sourceHandle = 0ull;
         if (!ComputeRootIndexedSourceHandle(req.titleHandle, relIndex, sourceHandle)) {
             if (outError) {
