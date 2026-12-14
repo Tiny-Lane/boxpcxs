@@ -633,6 +633,9 @@ bool Emitter::Vector(UINT op)
             DefineVector(dst,false,true);
             return true;
         }
+        // Raster stages have no fixed mapping from guest lanes to host
+        // invocations. A static descriptor spill above needs no lane op.
+        if (graphicsStage) return false;
         const auto value=ScalarWord(a);
         if (!valid) return false;
         // Data proves that this particular lane holds a runtime word.
@@ -661,6 +664,9 @@ bool Emitter::Vector(UINT op)
                 return true;
             }
         }
+        // In graphics only the symbolic restore above is independent of
+        // rasterizer occupancy and guest-to-host wave packing.
+        if (graphicsStage) return false;
         // Only the selected lane has been proven numeric for a sparse
         // VGPR. Never expose the whole register through Read or Lanes.
         const auto source=sparse ? V(a-256) : Read(a,0);

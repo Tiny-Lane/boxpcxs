@@ -400,6 +400,9 @@ struct Emitter {
     // After PS coverage shrinks, a value can still agree across the
     // entire remaining parent EXEC. It cannot be inferred in a sub-arm.
     bool pixelUniformScope = false;
+    // Pixel EXEC splits may only narrow a parent's predicate domain.
+    // Invalidate on every predicate definition, including nested arms.
+    std::bitset<107> pixelParentPredicates;
     // A selected branch can reconverge for an implicit gradient only
     // when every inactive corner retains defined spatial coordinates.
     size_t quadSplit = std::string::npos;
@@ -583,6 +586,7 @@ struct Emitter {
     }
     void DefinePredicate(UINT reg)
     {
+        if (pixelShader && reg<pixelParentPredicates.size()) pixelParentPredicates.reset(reg);
         if (state.codeFacts) {
             auto& facts=state.EditCodeFacts();
             facts.noCarry.reset(reg);

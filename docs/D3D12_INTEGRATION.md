@@ -688,12 +688,21 @@ rows cannot trade clip and ordinary semantics. Explicit half interpolation uses 
 model 6.1 barycentrics and the original vertex values. VS and MS transport
 two half components per DWORD in logical row order. PS extracts the bits
 at each vertex before interpolation and preserves raw bits for flat inputs.
-The primitive mask
-follows the pixel user SGPRs and keeps its identity through scalar moves.
+An EXECZ bypass can leave half rounding ambiguous after a MODE write.
+A later rounded interpolation requires a known direction or an explicit
+reset. The primitive mask follows the pixel user SGPRs and keeps its
+identity through scalar moves. Fixed VGPR lanes can hold symbolic
+descriptor words across SGPR reuse. Numeric lane exchange still requires
+a proven guest lane mapping.
 Pixel paths that re-enter whole-quad mode require a proven helper-lane
 state and restore live coverage before export. Between kills, a live quad
 may split into opposite predicated ALU arms using a fresh copy of its
 parent EXEC. Only words defined on both arms survive the restore.
+A parent vote remains uniform across that split only if no arm replaced
+its predicate. DPP16 moves support full row and bank masks with quad-local
+broadcasts and exchanges in whole-quad execution. They issue no LGKM
+request. Pixel BCNT and bit scans accept numeric words and preserve the
+guest SCC rules without converting a raster predicate to a host ballot.
 Vertex and pixel programs can read the first active lane when the source
 VGPR is provably uniform. A pixel CNDMASK retains uniformity only when both
 data operands and the selector are uniform in that EXEC domain. The proof
@@ -724,8 +733,10 @@ scalar loads and comparisons track the selected arm and its waits. Image
 atomics (typed 32-bit and paired 64-bit maximum) also execute in a
 Selected scope derived from Covered or Surviving lanes, including the
 predicated form without a join and the EXECZ arm, and in a proven
-Surviving scope. Quad and LiveQuad derived selections still reject
-writes. Definitions made inside the arm still cannot escape the join.
+Surviving scope. A selection inside LiveQuad may write an image only
+after AND_SAVEEXEC has excluded helpers using the current survivor
+mask. Complementing or restoring EXEC invalidates that proof. Definitions
+made inside the arm still cannot escape the join.
 A VCC test can cross independent instructions while its predicate stays
 valid. Killing pixels invalidates saved temporary parent masks so that
 a later restore cannot revive discarded pixels. Complementary

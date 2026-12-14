@@ -131,7 +131,8 @@ ScalarEffect ScalarWordEffect(UINT op)
 
 // Share register ALU and memory decoding across stages. Pixel UAV writes
 // require covered EXEC. Stage-specific flow owns votes and group barriers.
-bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
+bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
+                         const std::array<UINT,256>& partial)
 {
     const UINT family=op>>26;
     const auto numeric=[&](UINT src) {
@@ -214,7 +215,31 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
                 ps->liveParents.reset(pair);
             }
         }
-        if ((kind>=0x360 && kind<=0x366 && kind!=0x364) || kind==0x377 || kind==0x378) return false;
+        if (kind==0x360 || kind==0x361) {
+            // A shader can park descriptors in fixed VGPR lanes before
+            // reusing their SGPRs. The shared decoder only admits symbolic
+            // words here. A numeric exchange would depend on host packing.
+            if (!ps || e.masked || ps->flow.Open() || ps->join || ps->outstanding.any())
+                return false;
+            const UINT dst=op&255;
+            if (kind==0x361) {
+                // Barycentrics and unfinished VINTRP pairs live outside
+                // the numeric VGPR set. A lane write would clobber them.
+                if (dst<2 || partial[dst]) return false;
+            } else {
+                // P1 invalidates a previous spill before P2 publishes its
+                // numeric result through Put and clears the spill map.
+                UINT arg=0;
+                if (!ReadPod(e.code,e.pc*4,arg) || partial[arg&255]) return false;
+                const UINT pair=e.waveSize==64 ? dst&~1u : dst;
+                if (dst>=106 || pair==ps->survivors || pair==ps->expanded ||
+                    pair==ps->localSave || e.IsPredicate(pair)) return false;
+            }
+            return e.Vector(op);
+        }
+        if (kind==0x362 || kind==0x365 || kind==0x366 || kind==0x377 || kind==0x378) return false;
+        if (ps && family!=0x35 && kind==0x181 && (op&511)==250)
+            return ps->flow.loops.empty() && ps->Swizzle(e,op,true);
         if (family!=0x35 && ((op&511)==233 || (op&511)==234 || (op&511)==250)) return false;
         if (kind<256 && (kind&16)) return ps && ps->Select(e,op);
         // An explicit predicate destination can clobber a saved EXEC.
@@ -286,7 +311,10 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         if ((op>>30)==2 && (scalar&1)==UINT(wide) &&
             (kind==11 || kind==15 || kind==17 || kind==19 || kind==21) &&
             ((op>>16)&127)<=106 && (!(e.masked && kind==21) ||
-            (ps->Live() && ((op>>16)&127)==106 && (op&255)==126))) {
+            // EXEC & ~mask in a temporary SGPR describes inactive or
+            // helper lanes. It changes neither EXEC nor survivor coverage.
+            (ps->Live() && (op&255)==126 && ((op>>16)&127)!=ps->survivors &&
+             ((op>>16)&127)!=ps->localSave && ((op>>16)&127)!=ps->expanded))) {
             const UINT dst=(op>>16)&127,a=op&255,b=(op>>8)&255;
             if (wide || dst==106 || a==126 || b==126 || e.IsPredicate(a) || e.IsPredicate(b)) {
                 if (e.masked && !ps->Live()) {
@@ -320,6 +348,21 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         // EXEC and the rasterizer's helper scope stable across this flow.
         if (!ps->flow.loops.empty() && family!=0x38 && family!=0x3c && family!=0x3d &&
             (op>>16)!=0xbf8c && (op>>16)!=0xbf80) return false;
+        if (op>>23==0x17d && ((op>>8)&255)>=0x0d && ((op>>8)&255)<=0x18) {
+            // BCNT, FF and FLBIT share the compute SALU decoder. Only
+            // numeric words have a raster-independent bit pattern. Never
+            // form a host ballot for EXEC, VCC or a saved predicate.
+            const UINT sub=(op>>8)&255, src=op&255, dst=(op>>16)&127;
+            if (dst>=106 || !numeric(src)) return false;
+            if (!(sub&1) && src<106 && ((src&1) || !numeric(src+1))) return false;
+            if (e.masked && !ps->Live()) return ps->SelectedWord(e,op,sub<=0x10);
+            const UINT pair=wide ? dst&~1u : dst;
+            if (pair==ps->survivors || pair==ps->localSave || pair==ps->expanded) return false;
+            ps->saved[pair]=PixelExecution::Scope::Unknown;
+            ps->liveParents.reset(pair);
+            ps->flow.uniform.reset(pair);
+            return e.Instruction(op);
+        }
         if ((op&0xff80ff00)==0xbe800300) {
             const UINT src=op&255, dst=(op>>16)&127;
             if (dst==ps->survivors) return false;
@@ -578,7 +621,8 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         if (link.rows && !execution.InitParameter(e,flags)) return false;
         args=link.PixelInputs(e);
     }
-    size_t parameterEnd=0;
+    using HalfMode=GraphicsLinkage::HalfMode;
+    size_t parameterEnd=0, modeEnd=0;
     bool ended=false, dummy=false, position=false, distance=false, fetched=false;
     std::array<UINT,256> partial{};
     const auto partialPair=[&]() {
@@ -590,6 +634,13 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         // its sibling. Check before Begin consumes the join information.
         if (pixel && (execution.join==e.pc || (!execution.flow.arms.empty() &&
             execution.flow.arms.back().end==e.pc)) && partialPair()) return false;
+        // MODE is wave-wide. An EXECZ bypass may have kept the old
+        // rounding direction. Require an explicit reset before using
+        // another rounded half result after the first such join.
+        if (modeEnd && e.pc>=modeEnd) {
+            link.halfMode=HalfMode::Ambiguous;
+            modeEnd=0;
+        }
         if (pixel && !execution.Begin(e)) return false;
         if (!pixel && !waveFlow.Begin(e)) return false;
         if (mesh && !geometry.Observe(e,waveFlow)) return false;
@@ -697,17 +748,18 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             parameterEnd=std::max(parameterEnd,end);
             continue;
         }
-        if (pixel && link.halfSlots && (op==0xba800881 || (link.truncateHalf && op==0xbfa40000))) {
-            // The early empty edge terminates with EXP_NULL and cannot
-            // observe MODE. The surviving path still has a single mode
-            // until an actual split, EXECZ region or backedge.
-            if ((e.masked && !execution.Live()) || execution.flow.Open() || execution.join)
-                return false;
+        if (pixel && link.halfSlots && (op==0xba800881 || op==0xbfa40000)) {
+            const bool local=execution.scope==PixelExecution::Scope::Selected && execution.join;
+            if (execution.flow.Open() || (!local && (execution.join || !execution.parents.empty() ||
+                (e.masked && !execution.Live())))) return false;
             // S_ROUND_MODE 0 also resets the half mode after a MODE write.
             const UINT mode=op==0xba800881 ? e.Next() : 0;
             if (!e.valid || (mode!=0 && mode!=3)) return false;
-            link.truncateHalf=mode==3;
-            e.usesTruncation|=link.truncateHalf;
+            const auto next=mode==3 ? HalfMode::TowardZero : HalfMode::NearestEven;
+            if (local && next!=link.halfMode)
+                modeEnd=modeEnd ? std::min(modeEnd,execution.join) : execution.join;
+            link.halfMode=next;
+            e.usesTruncation|=next==HalfMode::TowardZero;
             continue;
         }
         if (pixel && ((op>>26)==0x32 || (op>>16)==0xd742 || (op>>16)==0xd75a)) {
@@ -722,7 +774,8 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         // write must not turn a later quad load into a side effect. Mesh
         // keeps the cumulative bit for its group-barrier validation.
         if (pixel) e.hasStore=false;
-        if (!link.AllowsRounding(op) || !RegisterInstruction(e,op,pixel ? &execution : nullptr)) return false;
+        if (!link.AllowsRounding(op) ||
+            !RegisterInstruction(e,op,pixel ? &execution : nullptr,partial)) return false;
         if (!e.valid) return false;
         // P1 values are deliberately absent from the definite-assignment
         // set. A write to any such register breaks the pair.

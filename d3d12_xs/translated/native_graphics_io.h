@@ -19,7 +19,9 @@ struct GraphicsLinkage {
 
     using Emitter=compute_detail::rdna::Emitter;
     UINT slots=0, halfSlots=0, packedSlots=0, halfRows=0, clipMask=0, clipRows=0;
-    bool barycentrics=false, truncateHalf=false;
+    bool barycentrics=false;
+    enum class HalfMode { NearestEven, TowardZero, Ambiguous };
+    HalfMode halfMode=HalfMode::NearestEven;
     UINT compactClip=0;
     std::array<uint8_t,rowCount> channels{};
     // One-based signature component per physical halfword. A zero is
@@ -351,7 +353,7 @@ struct GraphicsLinkage {
     // that produces a rounded half still needs its own MODE lowering.
     bool AllowsRounding(UINT op) const
     {
-        if (!truncateHalf) return true;
+        if (halfMode==HalfMode::NearestEven) return true;
         const UINT family=op>>26, tag=op>>25;
         if (family==0x33) return (op>>16)==0xcc20; // MIX_F32
         if ((op>>31) && family!=0x35) return true;
@@ -387,7 +389,9 @@ struct GraphicsLinkage {
         constexpr const char* scale[]{"","*2.0","*4.0","*0.5"};
         result+=scale[(arg>>27)&3];
         if (op&0x8000) result="saturate("+result+")";
-        result=(truncateHalf ? "halfTowardZero(asuint(" : "halfNearestEven(asuint(")+result+"))";
+        if (halfMode==HalfMode::Ambiguous) return false;
+        result=(halfMode==HalfMode::TowardZero ? "halfTowardZero(asuint(" : "halfNearestEven(asuint(")+
+               result+"))";
         const bool upper=(op&0x4000)!=0;
         if (upper) result="("+result+"<<16)";
         // Preserve the other half, including the entry barycentric VGPRs

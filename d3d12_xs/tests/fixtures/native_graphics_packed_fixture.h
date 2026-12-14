@@ -25,7 +25,8 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         Remainder, RemainderMissing, CrossingTaken, CrossingFallthrough, CrossingMissing,
                         DeepSelection, DeepMissing, DeepStale, DirectSave, DirectSaveMissing,
                         VoteSave, VoteOutside, ScheduledBypass, ScheduledWrong,
-                        InnerNarrow, InnerNarrowMissing, VoteCmp, VoteCmpOutside };
+                        InnerNarrow, InnerNarrowMissing, VoteCmp, VoteCmpOutside,
+                        VotePartition, VotePartitionStale, SelectedMode, EscapedMode, ResetMode };
 
 // One PARAM carries a half3 and a half1. The third component ends a
 // dword early, so the following element starts in dword two. The same
@@ -69,6 +70,19 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         0x7d840cff,0x3c013c00,0xd5010006,242u|(128u<<9)|(106u<<18),
         0x7e0e02f2,0xffffffff,0xffffffff,0xbf810000
     };
+    if (!vertex && (mode==PackedCase::SelectedMode || mode==PackedCase::EscapedMode ||
+                    mode==PackedCase::ResetMode)) {
+        // All visible red values exceed -1. Inside the selected arm P2
+        // must round to 0x3c01. Outside it the EXECZ bypass still carries
+        // RTZ unless S_ROUND_MODE explicitly resets both incoming modes.
+        const auto p2=std::find(ps.begin(),ps.end(),0xd75a4006u);
+        if (p2==ps.end() || p2-ps.begin()<2) return {};
+        const bool local=mode==PackedCase::SelectedMode;
+        const auto at=ps.insert(p2-2,{0xbe8a047e,0x7c2208ff,0xbf800000,
+                                     local ? 0xbf880004u : 0xbf880002u});
+        const auto restore=ps.insert(at+(local ? 8 : 6),0xbefe040au);
+        if (mode==PackedCase::ResetMode) ps.insert(restore+1,0xbfa40000u);
+    }
     const bool coverage=mode==PackedCase::Coverage || mode==PackedCase::MissingKill ||
                         mode==PackedCase::NullColor || mode==PackedCase::NullDepth;
     const bool quad=mode==PackedCase::QuadVote || mode==PackedCase::QuadRemove ||
@@ -128,6 +142,17 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               0x7e080280,0x7d840ef2,0x87ea6a7e,
                               mode==PackedCase::VoteSave ? 0xbf860004u : 0xbf860003u,
                               0xbe8c246a,0xbf880001,0x7e08030c,0xbefe040c,0xbefe040a});
+    }
+    if (!vertex && (mode==PackedCase::VotePartition || mode==PackedCase::VotePartitionStale)) {
+        // The vote selects every column with red > .25. Split these
+        // columns at .5 and restore red on both sides. The two EXECZ
+        // exits share the s12 parent restore, never the outer s10.
+        ps.insert(ps.end()-3,{0x7e180304,0xbe8a047e,0x7c2208ff,0x3e800000,0xbf88000f,
+                              0x7e080280,0x7d840ef2,0x87ea6a7e,0xbf86000b,
+                              0xbe8c246a,0xbf880008,0xbe8e047e,0x7c2218ff,0x3f000000,
+                              0xbf880001,0x7e08030c,0x8afe7e0e,0xbf880001,0x7e08030c,
+                              mode==PackedCase::VotePartitionStale ? 0xbefe040au : 0xbefe040cu,
+                              0xbefe040a});
     }
     if (!vertex && (mode==PackedCase::VoteCmp || mode==PackedCase::VoteCmpOutside)) {
         // An independent wait separates MOV EXEC from a literal CMPX.
@@ -510,7 +535,8 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::Remainder,Case::RemainderMissing,Case::DeepSelection,Case::DeepMissing,Case::DeepStale,
                    Case::DirectSave,Case::DirectSaveMissing,Case::VoteSave,Case::VoteOutside,
                    Case::ScheduledBypass,Case::ScheduledWrong,Case::InnerNarrow,Case::InnerNarrowMissing,
-                   Case::VoteCmp,Case::VoteCmpOutside}) {
+                   Case::VoteCmp,Case::VoteCmpOutside,Case::VotePartition,Case::VotePartitionStale,
+                   Case::SelectedMode,Case::EscapedMode,Case::ResetMode}) {
         const auto vs=PackedVaryingShader(true,mode), ps=PackedVaryingShader(false,mode);
         if (vs.empty() || ps.empty()) return false;
         const D3D12_SHADER_BYTECODE vertex{vs.data(),vs.size()}, pixel{ps.data(),ps.size()};
@@ -524,6 +550,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                         mode==Case::ConditionalKill || mode==Case::QuadVote ||
                         mode==Case::DelayedVote || mode==Case::DelayedInverseVote;
         const bool valid=mode==Case::Gradient || mode==Case::Clipped || kill ||
+                         mode==Case::SelectedMode || mode==Case::ResetMode ||
                          mode==Case::Coverage || mode==Case::Complement || mode==Case::DirectArm ||
                          mode==Case::LocalMask || mode==Case::ProducerClip || mode==Case::ProducerClipNegative ||
                          mode==Case::NestedBypass || mode==Case::SharedTail || mode==Case::SharedForward ||
@@ -534,7 +561,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                          mode==Case::SelectWord32 || mode==Case::SelectWord64 ||
                          mode==Case::InnerFirst || mode==Case::InnerSecond || mode==Case::Remainder ||
                          mode==Case::DirectSave || mode==Case::VoteSave || mode==Case::ScheduledBypass ||
-                         mode==Case::InnerNarrow || mode==Case::VoteCmp;
+                         mode==Case::InnerNarrow || mode==Case::VoteCmp || mode==Case::VotePartition;
         if (valid ? (FAILED(hr) || !pipeline || !(mode==Case::Coverage ?
                      CheckPackedCoverage(desktop.Get(),pipeline.Get(),root) :
                      CheckNativeColor(pipeline.Get(),root,mode==Case::Clipped || mode==Case::ProducerClipNegative ||

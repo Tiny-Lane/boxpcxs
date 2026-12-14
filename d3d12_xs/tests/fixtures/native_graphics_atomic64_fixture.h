@@ -9,7 +9,7 @@ namespace pc_compat::test_fixtures {
 // through its join. Both derive EXEC from Covered, so only covered
 // lanes selected by the compare may update the UAV. QuadSelected first
 // expands to whole quads and must remain rejected.
-enum class Atomic64Case { Predicated, ExecZ, QuadSelected };
+enum class Atomic64Case { Predicated, ExecZ, QuadSelected, SurvivorIntersection, QuadIntersection };
 
 // The VS and the PS export patch, descriptor prefix, atomic encoding
 // and GLC result encoding are reused from the straight-line
@@ -38,6 +38,16 @@ inline std::vector<uint8_t> NativeGraphicsAtomic64Shader(bool vertex, Atomic64Ca
         mov(8, 129), mov(9, 130), mov(10, 128), mov(11, 128),
         mov(12, 243) // v12 = -1.0f, the compare operand
     };
+    const bool intersect = mode == Atomic64Case::SurvivorIntersection || mode == Atomic64Case::QuadIntersection;
+    size_t emptyBranch = 0;
+    if (intersect) {
+        // Save Covered before WQM. The false 0 < -1 kill leaves all
+        // covered pixels alive. WQM(s12) includes their helper lanes.
+        ps.insert(ps.begin(), {0xbe8c047e, 0xbefe0a7e});
+        ps.insert(ps.end(), {0xbe90047e, 0x7c221880, 0x8a8c7e0c, 0xbf840000,
+                            0xbe920a0c, 0x87fe1210});
+        emptyBranch = ps.size() - 3;
+    }
     if (mode == Atomic64Case::QuadSelected) ps.push_back(0xbefe0a7e); // S_WQM_EXEC
     ps.push_back(0xbe90047e); // save EXEC in s16:s17
     // V_CMPX_GT_F32 EXEC, imm0, v12. Imm0 (0.0f) is greater than -1.0f
@@ -45,6 +55,12 @@ inline std::vector<uint8_t> NativeGraphicsAtomic64Shader(bool vertex, Atomic64Ca
     // wave; the readback still proves exactly one selected lane
     // receives the original GLC pair through the selected path.
     ps.push_back(0x7c281880);
+    if (intersect) {
+        // Both EXECZ edges share the same restore. Only s12 removes
+        // helpers. The otherwise identical saved quad s16 must fail.
+        ps.insert(ps.end(), {0xbf880004, mode == Atomic64Case::SurvivorIntersection ?
+                            0xbe94240cu : 0xbe942410u, 0xbf880002});
+    }
     if (mode == Atomic64Case::ExecZ) ps.push_back(0xbf880002); // skip atomic and its argument
     ps.insert(ps.end(), {
         0xf05c3308, 0x0000080a, // IMAGE_ATOMIC_MAX_X2, GLC, data v8/v9, coords v10/v11
@@ -54,6 +70,12 @@ inline std::vector<uint8_t> NativeGraphicsAtomic64Shader(bool vertex, Atomic64Ca
         0xffffffff, 0xffffffff, 0xbf810000
     });
 
+    if (intersect) ps.insert(ps.end()-10, 0x87fe0c7e); // narrow restored EXEC to surviving coverage before EXP
+    const auto exportWord = static_cast<UINT>(ps.size()) - 3;
+    if (intersect) {
+        ps[emptyBranch] |= static_cast<UINT>(ps.size() - emptyBranch - 1);
+        ps.insert(ps.end(), {0x87fe0c7e, 0xbefe040c, 0xf8001890, 0u, 0xbf810000});
+    }
     const auto& words = vertex ? vs : ps;
     std::vector<UINT> raw((16 + code) / 4 + words.size() + (vertex ? 0u : 10u));
     raw[0] = 0x4d535346; raw[1] = 0x101; raw[2] = static_cast<UINT>(raw.size() * 4 - 16);
@@ -72,7 +94,7 @@ inline std::vector<uint8_t> NativeGraphicsAtomic64Shader(bool vertex, Atomic64Ca
         io[0x148 / 4] = 2;
         auto* patches = io + 0x14c / 4;
         for (UINT i = 1; i < 8; ++i) patches[i * 101] = UINT_MAX;
-        patches[0] = static_cast<UINT>(ps.size()) - 3;
+        patches[0] = exportWord;
         patches[91] = 0xf800180f;
         patches[92] = 0x07060504;
     }
@@ -89,10 +111,10 @@ inline std::vector<uint8_t> NativeGraphicsAtomic64Shader(bool vertex, Atomic64Ca
     return AttachNativeFeatures(PackNativeShader(raw, 0), psv, 0x00408000u);
 }
 
-// Create the PSO through the guest stream ABI for each case. The two
-// Covered-derived cases must link and produce the ImageMax64 readback
+// Create the PSO through the guest stream ABI for each case. Helper-free
+// selections must link and produce the ImageMax64 readback
 // (counter pair (1, 2) and exactly one winning GLC pair in the color
-// output). The Quad-derived case must remain unsupported.
+// output). Quad-derived selections without a coverage intersection must fail.
 inline bool CheckNativeGraphicsAtomic64(void* device, auto create, ID3D12RootSignature* root,
                                         std::array<unsigned char, 0x2b0> bytes,
                                         auto createRoot, auto serialize)
@@ -125,7 +147,8 @@ inline bool CheckNativeGraphicsAtomic64(void* device, auto create, ID3D12RootSig
                           IID_PPV_ARGS(&counterRoot)))) return false;
     selectedRoot = counterRoot.Get();
 
-    for (auto mode : {Atomic64Case::Predicated, Atomic64Case::ExecZ, Atomic64Case::QuadSelected}) {
+    for (auto mode : {Atomic64Case::Predicated, Atomic64Case::ExecZ, Atomic64Case::QuadSelected,
+                      Atomic64Case::SurvivorIntersection, Atomic64Case::QuadIntersection}) {
         auto caseBytes = bytes;
         const auto vs = NativeGraphicsAtomic64Shader(true, mode);
         const auto ps = NativeGraphicsAtomic64Shader(false, mode);
@@ -138,7 +161,7 @@ inline bool CheckNativeGraphicsAtomic64(void* device, auto create, ID3D12RootSig
         const D3D12_PIPELINE_STATE_STREAM_DESC stream{caseBytes.size(), caseBytes.data()};
         ComPtr<ID3D12PipelineState> pipeline;
         const HRESULT hr = create(device, &stream, IID_PPV_ARGS(&pipeline));
-        const bool valid = mode != Atomic64Case::QuadSelected && atomic64;
+        const bool valid = mode != Atomic64Case::QuadSelected && mode != Atomic64Case::QuadIntersection && atomic64;
         if (valid ? (FAILED(hr) || !pipeline ||
                      !CheckNativeColor(pipeline.Get(), counterRoot.Get(), 0,
                                        NativeLinkCase::ImageMax64, device)) :
@@ -147,7 +170,7 @@ inline bool CheckNativeGraphicsAtomic64(void* device, auto create, ID3D12RootSig
             return false;
         }
     }
-    std::puts("PASS: predicated and EXECZ-selected PS 64-bit image maximum, quad-selected rejection");
+    std::puts("PASS: predicated, EXECZ and survivor-intersected PS 64-bit image maximum, quad rejection");
     return true;
 }
 
