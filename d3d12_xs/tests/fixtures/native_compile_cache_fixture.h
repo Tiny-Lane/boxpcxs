@@ -19,10 +19,10 @@ inline bool TestNativeCompileCache()
     NativeCompileCache cache;
     std::mutex gate;
     std::condition_variable wake;
-    unsigned calls = 0, active = 0, peak = 0;
+    unsigned calls = 0, active = 0, peak = 0, started = 0;
     bool release = false;
     const auto gated = [&](std::string_view source, std::wstring_view profile, auto& bytes) -> HRESULT {
-        if (profile != L"cs_6_6") return E_INVALIDARG;
+        if (profile != L"cs_6_6" || source.size() != 3 || source[1] != '\0') return E_INVALIDARG;
         std::unique_lock lock(gate);
         ++calls;
         if (++active > peak) peak = active;
@@ -30,32 +30,50 @@ inline bool TestNativeCompileCache()
         const bool done = wake.wait_for(lock, 5s, [&] { return release; });
         --active;
         if (!done) return E_ABORT;
-        bytes.push_back(static_cast<uint8_t>(source.front()));
-        return S_OK;
+        bytes.push_back(static_cast<uint8_t>(source.back()));
+        return source.front() == '!' ? E_ABORT : S_OK;
     };
-    // Twelve callers, nine keys. A backend retaining a four-way shard
-    // lock cannot admit the eight distinct, simultaneously blocked builds.
-    std::array<HostCode, 12> results;
-    std::array<HRESULT, 12> status{};
-    {
-        std::array<std::jthread, 12> threads;
+    // Exercise multiple waves of queued owners and same-key joins. Only
+    // bytes after the embedded NUL distinguish the successful programs.
+    constexpr size_t callers = 24, keys = 17;
+    std::array<HostCode, callers> results;
+    std::array<HRESULT, callers> status{};
+    const auto wave = [&](bool fail) {
+        calls = active = peak = started = 0;
+        release = false;
+        std::array<std::jthread, callers> threads;
         for (size_t i = 0; i < threads.size(); ++i) {
             threads[i] = std::jthread([&, i] {
-                status[i] = cache.Compile(std::to_string(i % 9), Stage::Compute, true, results[i], gated);
+                {
+                    std::lock_guard lock(gate);
+                    ++started;
+                    wake.notify_all();
+                }
+                std::string source = fail ? std::string("!\0x", 3)
+                    : std::string{'s', '\0', static_cast<char>('a' + i % keys)};
+                status[i] = cache.Compile(std::move(source), Stage::Compute, true, results[i], gated);
             });
         }
         std::unique_lock lock(gate);
-        wake.wait_for(lock, 5s, [&] { return active >= 8; });
+        const bool ready = wake.wait_for(lock, 5s, [&] {
+            return started == callers && active >= (fail ? 1u : 8u);
+        });
         release = true;
         lock.unlock();
         wake.notify_all();
-    }
-    if (calls != 9 || peak != 8) return false;
+        return ready; // jthread destruction joins all callers before the checks.
+    };
+    if (!wave(false) || calls != keys || peak != 8) return false;
     for (size_t i = 0; i < results.size(); ++i)
-        if (status[i] != S_OK || !results[i] || results[i] != results[i % 9] ||
-            results[i]->size() != 1 || results[i]->front() != '0' + i % 9) return false;
+        if (status[i] != S_OK || !results[i] || results[i] != results[i % keys] ||
+            results[i]->size() != 1 || results[i]->front() != 'a' + i % keys) return false;
 
     HostCode code = results.front();
+    // An arriving caller may retry after a failed owner leaves. No two
+    // owners may compile this key at once or publish its partial output.
+    if (!wave(true) || peak != 1) return false;
+    for (size_t i = 0; i < results.size(); ++i)
+        if (status[i] != E_ABORT || results[i]) return false;
     const auto retry = [&](auto compiler) {
         return cache.Compile("retry", Stage::Compute, false, code, compiler);
     };
@@ -70,11 +88,33 @@ inline bool TestNativeCompileCache()
         out.push_back(static_cast<uint8_t>(target == L"cs_6_0" ? 1 : target == L"ps_6_0" ? 2 : 3));
         return S_OK;
     };
+    if (cache.Compile(std::string("!\0x", 3), Stage::Compute, true, code, success) != S_OK ||
+        !code || code->front() != 3) return false;
     if (retry(success) != S_OK || !code || code->front() != 1) return false;
     const auto original = code;
-    if (cache.Compile("retry", Stage::Pixel, false, code, success) != S_OK || !code || code->front() != 2 ||
-        cache.Compile("retry", Stage::Compute, true, code, success) != S_OK || !code || code->front() != 3)
-        return false;
+    // Identical HLSL can require different DXC profiles. Neither a source
+    // hit nor a default compute profile may cover another stage.
+    struct Profile { Stage stage; bool heap; std::wstring_view target; };
+    constexpr Profile profiles[]{
+        {Stage::Vertex, false, L"vs_6_0"}, {Stage::Vertex, true, L"vs_6_6"},
+        {Stage::Pixel, false, L"ps_6_0"}, {Stage::Pixel, true, L"ps_6_6"},
+        {Stage::Compute, false, L"cs_6_0"}, {Stage::Compute, true, L"cs_6_6"},
+        {Stage::Mesh, false, L"ms_6_5"}, {Stage::Mesh, true, L"ms_6_6"},
+        {Stage::Amplification, false, L"as_6_5"}, {Stage::Amplification, true, L"as_6_6"}
+    };
+    for (const auto& profile : profiles) {
+        bool compiled = false;
+        const auto check = [&](auto, std::wstring_view target, auto& out) {
+            compiled = true;
+            if (target != profile.target) return E_INVALIDARG;
+            out.push_back(1);
+            return S_OK;
+        };
+        if (cache.Compile("profile", profile.stage, profile.heap, code, check) != S_OK ||
+            !compiled || !code || code->front() != 1) return false;
+    }
+    if (cache.Compile("profile", static_cast<Stage>(UINT_MAX), false, code, success) !=
+        DXGI_ERROR_UNSUPPORTED || code) return false;
     for (unsigned i = 0; i < 128; ++i)
         if (cache.Compile("evict" + std::to_string(i), Stage::Compute, false, code, success) != S_OK) return false;
     // A caller can retain an old object after its key has been evicted.

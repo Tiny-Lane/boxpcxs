@@ -3,6 +3,7 @@
 #include "../d3d12_xs_internal.h"
 #include "../../compute/rdna2_detile_cs.h"
 #include "../../scarlett_compute_translation.h"
+#include "../../translated/compute_shader_compiler.h"
 #include "../../translated/translated_pipeline_library.h"
 
 #include <array>
@@ -38,6 +39,8 @@ struct NativeDevicePsoState {
 
 private:
     std::mutex translatedCompilerMutex;
+    std::shared_ptr<translated_shader_cache::owned_cpp_compute::NativeCompilerModules> compilerModules =
+        translated_shader_cache::owned_cpp_compute::AcquireNativeCompilerModules();
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> translatedLib;
     std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> asyncPsoCompiler;
     bool libraryInitAttempted = false;

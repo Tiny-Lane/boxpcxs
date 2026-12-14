@@ -8,7 +8,39 @@ namespace pc_compat::native_shader {
 
 using Bytes = std::span<const uint8_t>;
 using HostCode = std::shared_ptr<const std::vector<uint8_t>>;
-enum class Stage : UINT { Pixel = 0, Vertex = 1, Compute = 5 };
+enum class Stage : UINT { Pixel = 0, Vertex = 1, Compute = 5, Mesh = 13, Amplification = 14 };
+
+// Stage-independent ALU and constant-buffer operations use the same
+// intrinsics regardless of where their input registers came from.
+inline constexpr char registerHelpers[] =
+    // Four 16-bit partial products avoid a shaderInt64 requirement.
+    "uint highProduct(uint a,uint b){uint al=a&65535u,ah=a>>16,bl=b&65535u,bh=b>>16;"
+    "uint m=ah*bl+((al*bl)>>16);return ah*bh+(m>>16)+(((m&65535u)+al*bh)>>16);}\n"
+    // f32tof16 permits truncation. GFX10's default is nearest even.
+    // Round the mantissa with the retained LSB, including subnormals.
+    // A NaN keeps its sign and upper payload bits and becomes quiet.
+    "uint halfNearestEven(uint x){uint s=(x>>16)&0x8000u,a=x&0x7fffffffu;"
+    "if(a>0x7f800000u)return s|0x7e00u|((a>>13)&511u);"
+    "if(a>=0x477ff000u)return s|0x7c00u;"
+    "if(a<=0x33000000u)return s;"
+    "uint m=a>=0x38800000u?a-0x38000000u:(a&0x7fffffu)|0x800000u;"
+    "uint n=a>=0x38800000u?13u:126u-(a>>23);"
+    "return s|((m+(1u<<(n-1u))-1u+((m>>n)&1u))>>n);}\n"
+    "uint permute(uint a,uint b,uint s){uint r=0;[unroll]for(uint i=0;i<32;i+=8){"
+    "uint k=(s>>i)&255u;uint p=k<8?((k<4?b:a)>>((k&3)*8)):"
+    "k<12?(0u-(((k<10?b:a)>>(15+16*(k&1)))&1u)):k==12?0u:255u;"
+    "r|=(p&255u)<<i;}return r;}\n"
+    "float legacyMul(float a,float b){return a==0||b==0?0.0:a*b;}\n"
+    "float median3(float a,float b,float c){return max(min(a,b),min(max(a,b),c));}\n"
+    "struct Constants{uint4 words[4096];};\n";
+
+struct GraphicsSignature {
+    UINT inputElements = 0;
+    UINT colorTargets = 0;
+    UINT uintTargets = 0, intTargets = 0;
+    bool readsPosition = false;
+    bool writesDepth = false;
+};
 
 // Offsets belong to the decompressed payload. Keep the allocation alive
 // until all stage metadata has been validated and consumed.
@@ -21,7 +53,8 @@ struct Program {
 
 HRESULT Unpack(Bytes part, Stage stage, Program& out);
 HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out);
-bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRow) noexcept;
+bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRows,
+                       GraphicsSignature* signature = nullptr) noexcept;
 
 // Inline operands are register bit patterns. A later instruction decides
 // whether to interpret those bits as an integer or a floating-point value.

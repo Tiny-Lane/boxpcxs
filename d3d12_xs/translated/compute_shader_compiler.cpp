@@ -100,53 +100,88 @@ struct VerifiedSdkFile final {
 
 struct PinnedSdkModule final {
     HMODULE handle = nullptr;
+    DxcCreateInstanceProc factory = nullptr;
     ~PinnedSdkModule() { if (handle) FreeLibrary(handle); }
     PinnedSdkModule() = default;
     PinnedSdkModule(const PinnedSdkModule&) = delete;
     PinnedSdkModule& operator=(const PinnedSdkModule&) = delete;
 
-    HRESULT Open(VerifiedSdkFile& file) noexcept
+    // Called under the module pair's init lock after verifying the file ID.
+    // A failed first load must leave no half-initialized module on retry.
+    HRESULT OpenVerified(const VerifiedSdkFile& file) noexcept
     {
-        const HRESULT hr = file.Verify();
-        if (hr != S_OK) return hr;
-        handle = LoadLibraryExW(file.path, nullptr,
+        if (handle) return S_OK;
+        HMODULE candidate = LoadLibraryExW(file.path, nullptr,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!handle) return LastErrorOrFail();
+        if (!candidate) return LastErrorOrFail();
 
         wchar_t loaded[MAX_PATH]{};
-        const auto count = GetModuleFileNameW(handle, loaded, MAX_PATH);
+        const auto count = GetModuleFileNameW(candidate, loaded, MAX_PATH);
         if (!count || count >= MAX_PATH ||
-            CompareStringOrdinal(loaded, -1, file.path, -1, TRUE) != CSTR_EQUAL)
+            CompareStringOrdinal(loaded, -1, file.path, -1, TRUE) != CSTR_EQUAL) {
+            FreeLibrary(candidate);
             return HRESULT_FROM_WIN32(ERROR_BAD_EXE_FORMAT);
+        }
+        factory = std::bit_cast<DxcCreateInstanceProc>(GetProcAddress(candidate, "DxcCreateInstance"));
+        if (!factory) {
+            FreeLibrary(candidate);
+            return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+        }
+        handle = candidate;
         return S_OK;
-    }
-
-    DxcCreateInstanceProc Factory() const noexcept
-    {
-        return std::bit_cast<DxcCreateInstanceProc>(
-            GetProcAddress(handle, "DxcCreateInstance"));
     }
 };
 
-struct ShaderValidationSdk final {
+} // namespace
+
+struct NativeCompilerModules final {
+    std::mutex init;
     PinnedSdkModule validatorModule, toolsModule;
+
+    HRESULT Open()
+    {
+        // Recheck both pinned identities per request, including warm loads.
+        static VerifiedSdkFile validation{kValidatorPath, kValidatorHash};
+        static VerifiedSdkFile tools{kCompilerPath, kCompilerHash};
+        HRESULT hr = validation.Verify();
+        if (hr != S_OK) return hr;
+        hr = tools.Verify();
+        if (hr != S_OK) return hr;
+
+        std::lock_guard lock(init);
+        hr = validatorModule.OpenVerified(validation);
+        return hr == S_OK ? toolsModule.OpenVerified(tools) : hr;
+    }
+};
+
+std::shared_ptr<NativeCompilerModules> AcquireNativeCompilerModules()
+{
+    // Only a weak owner is static. The last device/job releases the DLLs
+    // during normal teardown, never from a static HMODULE destructor.
+    static std::mutex mutex;
+    static std::weak_ptr<NativeCompilerModules> current;
+    std::lock_guard lock(mutex);
+    if (auto modules = current.lock()) return modules;
+    auto modules = std::make_shared<NativeCompilerModules>();
+    current = modules;
+    return modules;
+}
+
+namespace {
+
+struct ShaderValidationSdk final {
+    // Members destruct in reverse order. COM objects must die before modules.
+    const std::shared_ptr<NativeCompilerModules> modules = AcquireNativeCompilerModules();
     DxcCreateInstanceProc makeTools = nullptr;
     ComPtr<IDxcValidator> validator;
     ComPtr<IDxcUtils> utils;
 
-    HRESULT Open() noexcept
+    HRESULT Open()
     {
-        static VerifiedSdkFile validation{kValidatorPath, kValidatorHash};
-        static VerifiedSdkFile tools{kCompilerPath, kCompilerHash};
-        HRESULT hr = validatorModule.Open(validation);
+        HRESULT hr = modules->Open();
         if (hr != S_OK) return hr;
-        hr = toolsModule.Open(tools);
-        if (hr != S_OK) return hr;
-        const auto makeValidator = validatorModule.Factory();
-        makeTools = toolsModule.Factory();
-        if (!makeValidator || !makeTools) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-
-        hr = makeValidator(CLSID_DxcValidator, IID_PPV_ARGS(validator.GetAddressOf()));
+        makeTools = modules->toolsModule.factory;
+        hr = modules->validatorModule.factory(CLSID_DxcValidator, IID_PPV_ARGS(validator.GetAddressOf()));
         if (hr != S_OK || !validator) return FailureOrFail(hr);
         hr = makeTools(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()));
         return hr == S_OK && utils ? S_OK : FailureOrFail(hr);

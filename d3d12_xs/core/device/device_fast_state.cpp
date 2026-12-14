@@ -400,11 +400,14 @@ NativeDevicePsoState::~NativeDevicePsoState()
 
 void NativeDevicePsoState::Shutdown() noexcept
 {
+    // Unload after compiler shutdown, outside the device/registry locks.
+    decltype(compilerModules) modulesToRelease;
     std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> compilerToStop;
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> libToSave;
     {
         std::lock_guard<std::mutex> lock(translatedCompilerMutex);
         libraryInitAttempted = true;
+        modulesToRelease = std::move(compilerModules);
         compilerToStop = std::move(asyncPsoCompiler);
         libToSave = std::move(translatedLib);
     }

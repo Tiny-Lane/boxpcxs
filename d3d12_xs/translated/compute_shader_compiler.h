@@ -9,11 +9,17 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
 
 namespace pc_compat::translated_shader_cache::owned_cpp_compute {
+
+// A device holds an idle lease across batches. DLLs load lazily on first
+// compilation. Each job holds a lease until it releases all DXC interfaces.
+struct NativeCompilerModules;
+[[nodiscard]] std::shared_ptr<NativeCompilerModules> AcquireNativeCompilerModules();
 
 // Input must be generated from the checked instruction IR, never guest text.
 HRESULT CompileNativeSource(std::string_view source, const wchar_t* profile, std::vector<uint8_t>& dxil) noexcept;

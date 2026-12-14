@@ -2,6 +2,7 @@
 
 #include "native_program.h"
 
+#include <atomic>
 #include <compare>
 #include <condition_variable>
 #include <functional>
@@ -29,38 +30,46 @@ class NativeCompileCache {
         HostCode code;
         HRESULT status = E_FAIL;
         uint64_t lastUse = 0;
-        bool complete = false;
+        std::atomic<bool> complete{false};
     };
 
     static constexpr size_t kCapacity = 128;
     static constexpr unsigned kMaxCompilers = 8;
     std::mutex mutex_;
-    std::condition_variable changed_;
+    std::condition_variable compilerAvailable_, spaceAvailable_;
     std::map<Key, std::shared_ptr<Result>> entries_;
     uint64_t clock_ = 0;
     unsigned active_ = 0;
 
     // Queued and compiling keys are pinned. Never detach a live job to
     // admit a miss, since that would allow a second owner for the same key.
-    bool MakeRoom()
+    bool MakeRoom(decltype(entries_)::node_type& retired)
     {
         if (entries_.size() < kCapacity) return true;
         auto oldest = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (it->second->complete &&
+            if (it->second->complete.load(std::memory_order_relaxed) &&
                 (oldest == entries_.end() || it->second->lastUse < oldest->second->lastUse))
                 oldest = it;
         }
         if (oldest == entries_.end()) return false;
-        entries_.erase(oldest);
+        // Destruction of the source and host code happens outside the lock.
+        retired = entries_.extract(oldest);
         return true;
     }
 
     template<class Compiler>
     static HRESULT Build(const Key& key, Compiler& compiler, HostCode& code) noexcept
     try {
-        const auto target = key.stage == Stage::Vertex ? L"vs_6_0" : key.stage == Stage::Pixel ? L"ps_6_0" :
-                            key.heapIndexed ? L"cs_6_6" : L"cs_6_0";
+        const wchar_t* target = nullptr;
+        switch (key.stage) {
+        case Stage::Vertex: target = key.heapIndexed ? L"vs_6_6" : L"vs_6_0"; break;
+        case Stage::Pixel: target = key.heapIndexed ? L"ps_6_6" : L"ps_6_0"; break;
+        case Stage::Compute: target = key.heapIndexed ? L"cs_6_6" : L"cs_6_0"; break;
+        case Stage::Mesh: target = key.heapIndexed ? L"ms_6_6" : L"ms_6_5"; break;
+        case Stage::Amplification: target = key.heapIndexed ? L"as_6_6" : L"as_6_5"; break;
+        default: return DXGI_ERROR_UNSUPPORTED;
+        }
         auto candidate = std::make_shared<std::vector<uint8_t>>();
         const HRESULT hr = compiler(std::string_view(key.source), target, *candidate);
         if (FAILED(hr)) return hr;
@@ -79,19 +88,23 @@ public:
     {
         out.reset();
         Key key{std::hash<std::string>{}(source), stage, heapIndexed, std::move(source)};
+        decltype(entries_)::node_type retired;
         std::unique_lock lock(mutex_);
         for (;;) {
             if (const auto it = entries_.find(key); it != entries_.end()) {
                 // Retain this generation even if failure or eviction removes
-                // the key before this thread reacquires the cache lock.
+                // the key before this thread consumes its result.
                 const auto job = it->second;
-                changed_.wait(lock, [&] { return job->complete; });
                 job->lastUse = ++clock_;
+                lock.unlock();
+                // Only this key's owner can publish the immutable result.
+                // Duplicates need not reacquire the map lock to consume it.
+                job->complete.wait(false, std::memory_order_acquire);
                 out = job->code;
                 return job->status;
             }
-            if (MakeRoom()) break;
-            changed_.wait(lock);
+            if (MakeRoom(retired)) break;
+            spaceAvailable_.wait(lock);
         }
 
         // Publish the key before waiting for a compiler slot. Duplicates
@@ -99,9 +112,16 @@ public:
         const auto job = std::make_shared<Result>();
         const auto owner = entries_.emplace(std::move(key), job).first;
         const auto& request = owner->first;
-        changed_.wait(lock, [&] { return active_ < kMaxCompilers; });
+        if (active_ == kMaxCompilers && !retired.empty()) {
+            // A queued key must not pin the evicted HLSL/DXIL while waiting.
+            lock.unlock();
+            retired = {};
+            lock.lock();
+        }
+        compilerAvailable_.wait(lock, [&] { return active_ < kMaxCompilers; });
         ++active_;
         lock.unlock();
+        retired = {};
 
         // Map nodes stay stable until their own job completes. No cache
         // mutex spans SDK initialization, DXC execution or validation.
@@ -112,10 +132,15 @@ public:
         job->status = hr;
         job->code = out;
         job->lastUse = ++clock_;
-        job->complete = true;
-        if (FAILED(hr)) entries_.erase(owner);
+        job->complete.store(true, std::memory_order_release);
+        const bool full = entries_.size() == kCapacity;
+        if (FAILED(hr)) retired = entries_.extract(owner);
         lock.unlock();
-        changed_.notify_all();
+        compilerAvailable_.notify_one();
+        job->complete.notify_all();
+        // Only a cache entirely pinned by queued/running keys can have
+        // admission waiters. They must recheck for both hits and space.
+        if (full) spaceAvailable_.notify_all();
         return hr;
     }
 };
