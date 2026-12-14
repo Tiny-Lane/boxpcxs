@@ -1290,16 +1290,6 @@ struct AsyncPsoCompiler::Impl {
         return q.end();
     }
 
-    void NoteColdJobStartedLocked(const std::shared_ptr<Job>& job) noexcept
-    {
-        if (!job) {
-            return;
-        }
-        for (const auto& shaderKey : job->shaderKeys) {
-            ++executingShaderKeys[shaderKey];
-        }
-    }
-
     [[nodiscard]] bool CanStartHeavyColdLocked(bool isForeground) const noexcept
     {
         if (!ShouldThrottleSlowLocked() || alloc.coldWorkers <= 1u) {
@@ -1373,7 +1363,6 @@ struct AsyncPsoCompiler::Impl {
                 std::shared_ptr<Job> j = popFront(coldHighWaitQueue);
                 if (!j) j = popFront(coldHighQueue);
                 if (j) {
-                    NoteColdJobStartedLocked(j);
                     ++activeColdWorkers;
                     outCountedCold = true;
                     if (j->heavyOrSlow) {
@@ -1422,7 +1411,6 @@ struct AsyncPsoCompiler::Impl {
             auto j = std::move(*it);
             q.erase(it);
             j->queueId = QueueId::None;
-            NoteColdJobStartedLocked(j);
             return j;
         };
 
@@ -1430,7 +1418,6 @@ struct AsyncPsoCompiler::Impl {
         // by a draw/dispatch/indirect command; never let background/normal slow
         // throttling bypass them in favor of background prewarm.
         if (auto j = popFront(coldHighWaitQueue)) {
-            NoteColdJobStartedLocked(j);
             ++activeColdWorkers;
             outCountedCold = true;
             if (j->heavyOrSlow) { ++activeColdHeavyWorkers; outCountedHeavy = true; }
@@ -1554,13 +1541,6 @@ struct AsyncPsoCompiler::Impl {
                 wakeWorkers = stopping && job->inPhase1;
                 jobs.erase(it);
             }
-            for (const auto& shaderKey : job->shaderKeys) {
-                const auto kit = executingShaderKeys.find(shaderKey);
-                if (kit != executingShaderKeys.end() && --kit->second == 0u) {
-                    executingShaderKeys.erase(kit);
-                    wakeWorkers = true;
-                }
-            }
             pendingCompletions.swap(job->completions);
         }
         if (wakeWorkers) {
@@ -1615,6 +1595,14 @@ struct AsyncPsoCompiler::Impl {
                     job = TryPopForRoleLocked(
                         role, isPhase1, countedCold, countedColdBg, countedHeavy, blockedByMemory);
                     if (job) {
+                        // Only a worker claiming cold work owns stage reservations.
+                        // Hits, cancellations and coalesced followers also call
+                        // FinishJob but must never retire another worker's stages.
+                        if (countedCold) {
+                            for (const auto& shaderKey : job->shaderKeys) {
+                                ++executingShaderKeys[shaderKey];
+                            }
+                        }
                         if (job->enqueuedAt != Clock::time_point{}) {
                             queueWaitUs = pso_internal::ElapsedUs(job->enqueuedAt);
                         }
@@ -1848,9 +1836,15 @@ struct AsyncPsoCompiler::Impl {
                 if (countedCold && activeColdWorkers > 0u) --activeColdWorkers;
                 if (countedColdBg && activeColdBackgroundWorkers > 0u) --activeColdBackgroundWorkers;
                 if (countedHeavy && activeColdHeavyWorkers > 0u) --activeColdHeavyWorkers;
+                for (const auto& shaderKey : job->shaderKeys) {
+                    const auto it = executingShaderKeys.find(shaderKey);
+                    if (it != executingShaderKeys.end() && --it->second == 0u)
+                        executingShaderKeys.erase(it);
+                }
             }
-            FinishJob(job, hr, std::move(pso), fromCache, fromDedup);
+            // Publication can block. Wake workers as soon as stages are free.
             workChanged.notify_all();
+            FinishJob(job, hr, std::move(pso), fromCache, fromDedup);
         }
     }
 

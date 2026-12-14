@@ -3514,47 +3514,6 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
     {
         TempDirGuard tempDir;
         auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
-        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
-
-        std::mutex gm;
-        std::condition_variable gcv;
-        int gateStarted = 0;
-        bool gateRelease = false;
-        for (int g = 0; g < 2; ++g) {
-            PsoBuildPhaseCallbacks ph{};
-            ph.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
-                return S_FALSE;
-            };
-            ph.compileAndStore = [&, realPso](TranslatedPipelineLibrary*,
-                                              ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                {
-                    const std::lock_guard lock(gm);
-                    ++gateStarted;
-                }
-                gcv.notify_all();
-                std::unique_lock lock(gm);
-                gcv.wait_for(lock, std::chrono::seconds(5), [&] { return gateRelease; });
-                outPso = realPso;
-                return S_OK;
-            };
-            PsoBuildExecutionOptions opt{};
-            opt.priority = PsoCompilePriority::Normal;
-            if (FAILED(compiler->SubmitPhased(std::wstring(L"C_defer_gate_") + std::to_wstring(g),
-                                              std::move(ph), opt))) {
-                std::fprintf(stderr, "FAIL: deferral gate submit failed\n");
-                (void)compiler->Shutdown();
-                return false;
-            }
-        }
-        {
-            std::unique_lock lock(gm);
-            if (!gcv.wait_for(lock, std::chrono::seconds(5), [&] { return gateStarted == 2; })) {
-                std::fprintf(stderr, "FAIL: deferral gates did not start\n");
-                (void)compiler->Shutdown();
-                return false;
-            }
-        }
-
         struct DeferProbe {
             std::mutex m;
             std::condition_variable cv;
@@ -3564,7 +3523,8 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
             int published = 0;
             bool pubOk = true;
         };
-        DeferProbe probeA, probeB, probeC;
+        DeferProbe probeA, probeB, probeC, hit;
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
         auto submitProbe = [&](const wchar_t* key, const std::array<uint8_t, 32>& sha,
                                DeferProbe& probe) -> bool {
             PsoBuildPhaseCallbacks ph{};
@@ -3580,7 +3540,8 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
                 }
                 probe.cv.notify_all();
                 std::unique_lock lock(probe.m);
-                probe.cv.wait_for(lock, std::chrono::seconds(5), [&] { return probe.release; });
+                if (!probe.cv.wait_for(lock, std::chrono::seconds(10), [&] { return probe.release; }))
+                    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
                 outPso = realPso;
                 return S_OK;
             };
@@ -3606,15 +3567,30 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
         shaShared[0] = 0x5Au;
         std::array<uint8_t, 32> shaDisjoint{};
         shaDisjoint[0] = 0x7Au;
-        const bool submitted = submitProbe(L"C_defer_a", shaShared, probeA) &&
-                               submitProbe(L"C_defer_b", shaShared, probeB) &&
-                               submitProbe(L"C_defer_c", shaDisjoint, probeC);
-        {
-            const std::lock_guard lock(gm);
-            gateRelease = true;
+        // Hold A in its cold callback and finish a cache hit sharing A's stage.
+        // The hit owns no cold reservation. B must still yield to C.
+        bool ok = submitProbe(L"C_defer_a", shaShared, probeA) && waitStarted(probeA);
+        PsoBuildPhaseCallbacks cached{};
+        cached.tryLoad = [realPso](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out, bool&) {
+            out = realPso;
+            return S_OK;
+        };
+        cached.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool fromCache, bool) {
+            const std::lock_guard lock(hit.m);
+            hit.pubOk = hr == S_OK && built.Get() == realPso.Get() && fromCache;
+            ++hit.published;
+            hit.cv.notify_all();
+        };
+        PsoBuildExecutionOptions hitOptions{};
+        hitOptions.shaderKeys = {shaShared};
+        ok = ok && compiler->SubmitPhased(L"C_defer_hit", std::move(cached), hitOptions) == S_FALSE;
+        if (ok) {
+            std::unique_lock lock(hit.m);
+            ok = hit.cv.wait_for(lock, std::chrono::seconds(5), [&] { return hit.published == 1; }) &&
+                 hit.pubOk;
         }
-        gcv.notify_all();
-        bool ok = submitted && waitStarted(probeA) && waitStarted(probeC);
+        ok = ok && submitProbe(L"C_defer_b", shaShared, probeB) &&
+             submitProbe(L"C_defer_c", shaDisjoint, probeC) && waitStarted(probeC);
         {
             const std::lock_guard lock(probeB.m);
             ok = ok && !probeB.started;

@@ -239,6 +239,11 @@ native identity.
 
 The [compute proxy](../d3d12_xs/core/device/device_pso_creation.cpp) retains the original descriptor from creation through final release. For an accepted asynchronous request, `GetComputeDesc` and `GetDevice` are available immediately. Methods requiring the native pipeline wait for publication and propagate compilation failures. Queue admission alone does not count as a successful driver creation. The shared worker pool has at most eight workers. Native requests without preparation, cache lookup or rekeying enter the compile queue directly. When a promoted compile and pending loads compete for the same workers, the scheduler alternates between them and keeps the cold concurrency limit. Large HLSL inputs are compressed in memory until a worker verifies and compiles them. Producers wait at the 512 MiB queue limit. The explicit mask for node zero shares the implicit default on a single-node device.
 
+The worker that starts a cold compile owns the reservation for each supplied
+stage key until that compile ends. Cache hits, failures during preparation
+and coalesced followers cannot release another worker's reservation.
+Waiting workers can resume before the publication callback completes.
+
 The [registry](../d3d12_xs/scarlett_compute_binding.h) keeps the submitted generation alive through recording. A recycled COM address cannot redirect a pending dispatch to a later PSO. The same-key GPU regression releases the first proxy, overwrites the caller's input and checks both direct and indirect writes through the remaining proxies.
 
 The shader inspector distinguishes desktop programs, Scarlett DXIL and
