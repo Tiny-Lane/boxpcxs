@@ -69,22 +69,51 @@ struct MeshExports {
     size_t clipPc=0;
     UINT clipWords=0;
 
-    // Group barriers must execute outside every per-invocation guard.
-    // A single outer EXEC arm can be closed and reopened here. A scalar
-    // branch or loop could leave different guest waves at different PCs.
+    // Only EXEC intersections can be suspended for a group rendezvous.
+    // Scalar paths and loop iterations may differ between guest waves.
+    template<class Flow> static bool ExchangeScope(const Flow& flow)
+    {
+        if (!flow.Selected() || !flow.loops.empty() || flow.partition) return false;
+        for (const auto& arm:flow.arms)
+            if (arm.forward || (arm.branch!=Flow::Branch::Exec &&
+                                arm.branch!=Flow::Branch::Subset)) return false;
+        return true;
+    }
+
     template<class Flow> bool CanExchange(const Emitter& e,const Flow& flow) const
     {
         if ((e.waveSize!=32 && e.waveSize!=64) || primitiveEnd) return false;
         if (!flow.Full()) {
-            if (!e.masked || !flow.Selected() || flow.arms.size()!=1 || !flow.loops.empty() ||
-                flow.partition || flow.deferredBarrier || flow.narrowing || flow.restore ||
-                flow.alternate || flow.arms.front().forward ||
-                (flow.arms.front().branch!=Flow::Branch::Exec &&
-                 flow.arms.front().branch!=Flow::Branch::Subset)) return false;
+            if (!e.masked || !ExchangeScope(flow) || flow.deferredBarrier ||
+                flow.narrowing || flow.restore || flow.alternate) return false;
             // A parked scalar in this scope has a local HLSL declaration.
             for (const auto& save:flow.parked) if (save.depth) return false;
         } else if (e.masked || e.guarded || flow.Open()) return false;
         return true;
+    }
+
+    // An inactive child still has to execute its parent's MOV to EXEC.
+    // Record the number of entered guards per invocation as the braces
+    // close. Every path assigns the depth, including an empty outer wave.
+    // The innermost mask remains in active throughout the rendezvous.
+    bool nestedExchange=false;
+    void SuspendExchange(Emitter& e,size_t depth)
+    {
+        if (depth<=1) {
+            if (depth) e.body+="}\n";
+            return;
+        }
+        nestedExchange=true;
+        e.body+="meshDepth="+std::to_string(depth)+"u;\n";
+        while (depth)
+            e.body+="}else{meshDepth="+std::to_string(--depth)+"u;}\n";
+    }
+
+    static void ResumeExchange(Emitter& e,size_t depth)
+    {
+        for (size_t i=1;i<depth;++i)
+            e.body+="if(meshDepth>="+std::to_string(i)+"u){\n";
+        if (depth) e.body+="if(active){\n";
     }
 
     // Each site owns its words until shader retirement. Slow readers in
@@ -124,9 +153,9 @@ struct MeshExports {
         for (auto& age:e.state.pendingLocal) if (age && age<64) ++age;
         e.state.pendingLocal[dst]=1;
         UINT next=0;
-        if ((flow.Full() || e.pc<flow.arms.front().end) &&
+        if ((flow.Full() || e.pc<flow.arms.back().end) &&
             compute_detail::ReadPod(e.code,e.pc*4,next) && next>>16==0xd8d4) return true;
-        if (e.masked) e.body+="}\n";
+        SuspendExchange(e,flow.arms.size());
         for (UINT i=0;i<exchangeSources.size();++i)
             e.body+="meshExchange["+e.Bits(i*lanes)+"+lane]="+
                     (e.masked ? "active?"+e.V(exchangeSources[i])+":0u" : e.V(exchangeSources[i]))+";\n";
@@ -136,7 +165,7 @@ struct MeshExports {
         if (e.masked) e.body+="}\n";
         // Later runs may reuse the same rows only after all readers finish.
         e.body+="GroupMemoryBarrierWithGroupSync();\n";
-        if (e.masked) e.body+="if(active){\n";
+        ResumeExchange(e,flow.arms.size());
         exchangeSources.clear();
         exchangeReads.clear();
         return e.valid;
@@ -236,8 +265,7 @@ struct MeshExports {
             image={};
         }
         if (!PrimitiveGuard(e,flow,op)) return false;
-        const bool selected=e.waveSize==64 && flow.Selected() && flow.arms.size()==1 &&
-                            flow.loops.empty() && !flow.partition;
+        const bool selected=e.waveSize==64 && ExchangeScope(flow);
         if (!selected || maskDomain!=flow.exec.definition) zeroOutside.reset();
         maskDomain=flow.exec.definition;
         const auto confined=[&](UINT reg) {
@@ -576,11 +604,13 @@ struct MeshExports {
             const auto test=e.PredicateSource(src);
             std::string slot;
             if (!e.valid || !ReserveWaveWord(e,slot)) return false;
-            e.body+="}\nif((lane&"+e.Bits(e.waveSize-1)+")==0u)"+slot+"=0u;\n"
+            SuspendExchange(e,flow.arms.size());
+            e.body+="if((lane&"+e.Bits(e.waveSize-1)+")==0u)"+slot+"=0u;\n"
                     "GroupMemoryBarrierWithGroupSync();\n"
                     "if(active&&"+test+")InterlockedAdd("+slot+",1u);\n"
-                    "GroupMemoryBarrierWithGroupSync();\nif(active){\n"+
-                    e.S(dst)+"="+slot+";scc="+e.S(dst)+"!=0u;\n";
+                    "GroupMemoryBarrierWithGroupSync();\n";
+            ResumeExchange(e,flow.arms.size());
+            e.body+=e.S(dst)+"="+slot+";scc="+e.S(dst)+"!=0u;\n";
             e.state.s[dst]=compute_detail::rdna::Data;
             e.state.scc=e.state.uniformScc=true;
             e.state.knownScc=-1;
@@ -600,11 +630,13 @@ struct MeshExports {
                 // invocation publishes its word, and before any read.
                 std::string index;
                 if (!ReserveWaveWord(e,index)) return false;
-                e.body+="}\n"+first+index+"=~0u;\nGroupMemoryBarrierWithGroupSync();\n"
+                SuspendExchange(e,flow.arms.size());
+                e.body+=first+index+"=~0u;\nGroupMemoryBarrierWithGroupSync();\n"
                         "if(active)InterlockedMin("+index+",lane);\n"
                         "GroupMemoryBarrierWithGroupSync();\n"
                         "if(lane=="+index+")"+slot+"="+word+";\n"
-                        "GroupMemoryBarrierWithGroupSync();\nif(active){\n";
+                        "GroupMemoryBarrierWithGroupSync();\n";
+                ResumeExchange(e,flow.arms.size());
             } else {
                 e.body+=first+slot+"="+word+";\nGroupMemoryBarrierWithGroupSync();\n";
             }
@@ -828,6 +860,7 @@ struct MeshExports {
         // once, after reconvergence and before the first host export.
         e.body.insert(0,std::string("Vertex meshVertex;uint meshTriangle;")+
             (broadcast ? "\n" : "uint meshRequest;\n"));
+        if (nestedExchange) e.body.insert(0,"uint meshDepth;\n");
         if (checkExports)
             e.body.insert(0,"bool meshPosReady=false,meshPrimReady=false,meshAttrMissing=false;\n");
         if (broadcast) e.body+="GroupMemoryBarrierWithGroupSync();\n";

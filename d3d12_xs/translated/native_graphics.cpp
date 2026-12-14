@@ -201,7 +201,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         const UINT kind=family==0x35 ? (op>>16)&1023 : tag==63 ? 384+((op>>9)&255) :
                         tag==62 ? (op>>17)&255 : 256+tag;
         const bool selected=ps && e.masked && ps->scope==PixelExecution::Scope::Selected &&
-                            ps->join && !ps->flow.Selected() && ps->flow.loops.empty();
+                            ps->join && !ps->flow.Selected();
         if (kind==0x182) {
             // READFIRSTLANE on a proven uniform VGPR is independent of
             // guest wave width and rasterization. Never substitute the
@@ -210,7 +210,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             if (family==0x35 && !ReadPod(e.code,e.pc*4,source)) return false;
             source&=511;
             const UINT dest=family==0x35 ? op&255 : (op>>17)&255;
-            if ((ps && !ps->flow.loops.empty()) || source<256 || !e.state.v[source-256] ||
+            if (source<256 || !e.state.v[source-256] ||
                 e.state.PendingVector(source-256) || dest>=106 || e.state.pendingScalar[dest]) return false;
             const bool parent=e.state.uniform[source-256];
             if (selected) {
@@ -275,7 +275,9 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             }
             if (dst>106 || e.state.pendingScalar[dst] ||
                 (e.waveSize==64 && e.state.pendingScalar[dst+1])) return false;
-            if (!ps->flow.loops.empty() && (dst!=106 || sdwa)) return false;
+            if (!ps->flow.loops.empty() && dst!=106 &&
+                (dst==ps->localSave || dst==ps->survivors || dst==ps->expanded ||
+                 ps->Mask(e,dst)!=PixelExecution::Scope::Unknown)) return false;
             if (e.masked && !ps->Live()) {
                 // Without EXECZ both arms still execute the comparison.
                 // Its mask already includes active, and FinishSelection
@@ -283,13 +285,16 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 // Keep all saved EXEC identities out of the write set.
                 if (!ps->join && !ps->inlineRestore &&
                     (ps->scope!=PixelExecution::Scope::Selected || !ps->parents.empty() ||
-                     ps->survivors!=UINT_MAX || kind>=256)) return false;
+                     (ps->survivors!=UINT_MAX && !ps->LiveSelection()))) return false;
                 // VOP2 and VOP3B snapshot carry-in first. The shared
                 // decoder writes active && carry to the predicate and
                 // predicates the VGPR write separately. Neither output
                 // can prove a whole-wave vote in this selected arm.
                 if (kind>=256) {
-                    if (!ps->join || ps->scope!=PixelExecution::Scope::Selected) return false;
+                    // CMPX may have no EXECZ at all. A carry then runs
+                    // under the same lane predicate as an inline compare.
+                    // FinishSelection invalidates the output on restore.
+                    if (ps->scope!=PixelExecution::Scope::Selected) return false;
                     if (kind>=0x128 && kind<=0x12a) {
                         UINT mask=106;
                         if (family==0x35) {
@@ -364,6 +369,34 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         }
         return true;
     }
+    // An absolute guest VA is never available. Only preserve the
+    // code-relative pair while the original instruction positions survive.
+    const bool getPc=(op&0xff80ffffu)==0xbe801f00u;
+    const UINT salu=op>>23;
+    const bool add=salu==0x100 || salu==0x104;
+    const auto addressOperand=[&](UINT src) {
+        return src<106 && e.state.s[src]==(salu==0x100 ? compute_detail::rdna::CodeLow :
+                                                       compute_detail::rdna::CodeHigh);
+    };
+    // Mesh and vertex use the same SALU for ordinary pointer-offset
+    // math. In PS keep a selected numeric addition on its scoped path.
+    if (!ps && add) return (salu!=0x104 || e.state.uniformScc) && e.Instruction(op) && !e.reduces;
+    if (getPc || (add && (addressOperand(op&255) || addressOperand((op>>8)&255)))) {
+        const UINT dst=(op>>16)&127;
+        if (!e.schedule.tableStart || e.code.data()!=e.program.code.data() || dst>=106 ||
+            (getPc && ((dst&1) || dst>=105)) || (salu==0x104 && !e.state.uniformScc)) return false;
+        if (ps) {
+            if (ps->join || ps->flow.Open() || (e.masked && !ps->Live())) return false;
+            for (UINT i=dst;i<=dst+UINT(getPc);++i) {
+                const UINT pair=e.waveSize==64 ? i&~1u : i;
+                if (pair==ps->survivors || pair==ps->expanded || pair==ps->localSave) return false;
+                ps->saved[pair]=PixelExecution::Scope::Unknown;
+                ps->liveParents.reset(pair);
+                ps->flow.uniform.reset(pair);
+            }
+        }
+        return e.Instruction(op) && !e.reduces;
+    }
     if (op>>23==0x124) {
         // BFM takes numeric shift counts. A lane predicate must never
         // be materialized as an integer through a host wave ballot.
@@ -387,7 +420,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         if ((op>>23==0x112 || op>>23==0x114 || op>>23==0x122) &&
             numeric(op&255) && numeric((op>>8)&255)) {
             const UINT dst=(op>>16)&127, pair=wide ? dst&~1u : dst;
-            if (dst>=106 || e.state.pendingScalar[dst] || !ps->flow.loops.empty()) return false;
+            if (dst>=106 || e.state.pendingScalar[dst]) return false;
             if (e.masked && !ps->Live()) return ps->SelectedWord(e,op,true);
             if (pair==ps->survivors || pair==ps->localSave || pair==ps->expanded) return false;
             ps->saved[pair]=PixelExecution::Scope::Unknown;
@@ -399,7 +432,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         // the wave is 64 lanes wide. Never ballot a varying SCC here.
         if (op>>23==0x10a && ((op>>16)&127)<106 && (op&255)!=126 && ((op>>8)&255)!=126 &&
             !e.IsPredicate(op&255) && !e.IsPredicate((op>>8)&255)) {
-            if (!ps->flow.loops.empty() || !e.state.scc || !e.state.uniformScc) return false;
+            if (!e.state.scc || !e.state.uniformScc) return false;
             if (e.masked && !ps->Live()) return ps->SelectedScc(e) && ps->SelectedWord(e,op);
             return !e.state.pendingScalar[(op>>16)&127] && e.Instruction(op);
         }
@@ -413,6 +446,9 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
              ((op>>16)&127)!=ps->localSave && ((op>>16)&127)!=ps->expanded))) {
             const UINT dst=(op>>16)&127,a=op&255,b=(op>>8)&255;
             if (wide || dst==106 || a==126 || b==126 || e.IsPredicate(a) || e.IsPredicate(b)) {
+                if (!ps->flow.loops.empty() && dst!=106 &&
+                    (dst==ps->localSave || dst==ps->survivors || dst==ps->expanded ||
+                     ps->Mask(e,dst)!=PixelExecution::Scope::Unknown)) return false;
                 if (e.masked && !ps->Live()) {
                     if (!ps->join) return false;
                     ps->selectedPredicates.set(dst);
@@ -440,11 +476,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         if ((op>>16)==0xbf82 && (ps->join || (ps->Live() && e.pc==ps->emptyPath)))
             return ps->Alternate(e,op);
         if ((op>>16)==0xbf82 || (op>>18)==(0xbf84u>>2))
-            return ps->localSave==UINT_MAX && !ps->outstanding.any() && ps->flow.Branch(e,op,ps->Live());
-        // The latch checks the identity of every incoming SGPR. Keep
-        // EXEC and the rasterizer's helper scope stable across this flow.
-        if (!ps->flow.loops.empty() && !ps->flow.ScalarLoop() && family!=0x38 && family!=0x3c && family!=0x3d &&
-            (op>>16)!=0xbf8c && (op>>16)!=0xbf80) return false;
+            return ps->UniformBranch(e,op);
         if (op>>23==0x17d && ((op>>8)&255)>=0x0d && ((op>>8)&255)<=0x18) {
             // BCNT, FF and FLBIT share the compute SALU decoder. Only
             // numeric words have a raster-independent bit pattern. Never
@@ -494,7 +526,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         if ((op&0xff80ff00)==(wide ? 0xbe800400u : 0xbe800300u) &&
             ((op&255)==126 || ((op>>16)&127)==126)) return ps->Move(e,op);
         if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return allowScopeChange && ps->Expand(e);
-        if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return allowScopeChange && ps->Intersect(e,op);
+        if ((op>>16)==(wide ? 0x87feu : 0x877eu))
+            return (allowScopeChange || ps->survivors==UINT_MAX) && ps->Intersect(e,op);
         if ((op>>16)==0xbf8c && ps->outstanding.any()) ps->Wait(e,op);
         if (e.masked && (!ps->Live() || family==0x3c) && (op>>16)!=0xbf8c && (op>>16)!=0xbf80) {
             // Copies and carry chains may consume a selected numeric
@@ -512,6 +545,10 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     }
     // SampleImage validates explicit LOD and gradient forms for VS/MS.
     // SelectedLoad above owns the separate pixel-quad execution rules.
+    // The producer flow invalidates GLOBAL_LOAD destinations by their
+    // actual DWORD width. The shared load checks the pointer pair,
+    // alignment, complete range and vmcnt before exposing a result.
+    if (!ps && (op&~0x000c0fffu)==0xdc308000) return e.GlobalCodeLoad(op);
     if (family==0x3d || family==0x38 || family==0x3a ||
         (!ps && (op>>8)==0xbefd03) || ScalarWordEffect(op)!=ScalarEffect::None ||
         ((op&0xff80ff00)==0xbe800400 && e.RootWordAt(op&255,0)) ||
@@ -694,9 +731,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     GraphicsWaveFlow waveFlow{stage};
     compute_detail::ImageProgram resources;
     Emitter e{program,resources};
-    if (!link.Read(program.io,stage,container) ||
-        (pixel && (!outputs.Prepare(program,container) ||
-                   !execution.flow.Prepare(e.code,waveFlow.partitions)))) return false;
+    if (!link.Read(program.io,stage,container) || (pixel && !outputs.Prepare(program,container)) ||
+        !e.schedule.GraphicsTable(e.code) ||
+        (pixel && !execution.flow.Prepare(e.code,waveFlow.partitions))) return false;
+    if (e.schedule.tableStart) e.state.codeFacts=std::make_shared<compute_detail::rdna::CodeFacts>();
     // Keep the producer's guest export mapping independent of the PS.
     // Only the host declaration uses the consumer interpolation mode.
     signature.flatRows=pixel ? (link.flat & ~link.halfRows) : consumerFlatRows;
@@ -937,7 +975,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         signature.dynamicSampler=true;
         compute_detail::rdna::AppendValidationHelpers(resources,source,translated_shader_cache::kNativeRootBoundSpace);
     }
-    if (!FinishGraphicsBindings(e,source,signature)) return false;
+    if (!e.AppendCodeTable(source) || !FinishGraphicsBindings(e,source,signature)) return false;
     signature.layout.views=std::move(resources.views);
     signature.layout.samplers=std::move(resources.directSamplerSlots);
     if (vertex) link.PackOutputs(e.body,false);

@@ -367,9 +367,17 @@ The destination can overlap the address pair. Byte and aligned halfword
 loads extract a little-endian field and extend its sign only for signed
 operations. Each load advances the VM counter once, including a load
 of up to four words.
+Graphics stages locate the counted trailer on instruction boundaries
+before arranging control flow. Only an original GETPC position can
+establish a base. Scalar reads through a masked index need a DWORD-aligned
+upper bound and a carry proof. The last data word is addressable, while
+the terminator and alignment padding cannot satisfy a graphics read.
 Integer CMP and CMPX read both halves of 64-bit operands through the same
 pending-load checks. Only the high halves use signed ordering for I64.
 SDWA can select and extend either operand of a 32-bit integer comparison.
+For integer ALU results SDWA places the byte or halfword after evaluating
+the operands. PRESERVE requires a defined and ready destination. SEXT
+fills the bits above the field and clears those below it.
 ALIGNBIT and ALIGNBYTE read a pair of DWORDs and mask the shift in bits
 or bytes. A zero shift returns the low word.
 DPP8 and DPP16 ADD and OR read source zero within a 32-lane host wave.
@@ -431,6 +439,12 @@ of all physical ordinals in the same space, the same root slots and a
 relocated UAV. Dispatch still checks the entire table and write lease.
 Ambiguous keys, unrelated tables and holes cannot establish that identity.
 On this path, missing static sampler keys require validated inline state.
+An equal-width UAV table may describe a mixed physical table when all
+PRIV, FSSM and PSV entries agree at their exact offsets and an independent
+constant or sampler mapping establishes the slot. The public root never
+changes the type of a physical view. A joined four-word buffer descriptor
+retains every candidate across scalar branches. DWORD stores check each
+candidate's class and extent and write only the selected UAV.
 
 The synthesized root belongs to the host PSO. A different guest root
 at dispatch must supply every consumed table and constant DWORD.
@@ -487,7 +501,11 @@ resource kind to MIMG dimension and coordinate count for 1D, 2D, 3D,
 an explicit mip on SRVs and the selected mip on UAVs. Vertex and mesh
 sampling requires explicit level or gradient information. Pixel shaders
 can use rasterizer derivatives for bias and LOD queries. Cube coordinates
-use the same face-to-direction conversion across stages. Implicit compute samples
+use the same face-to-direction conversion across stages. Explicit cube
+gradients project the two face tangents onto the corresponding XYZ axes.
+For a biased sample under a divergent resource guard, evaluate spatial
+differences before the guard and scale both gradients by the lane's
+power-of-two LOD bias. Implicit compute samples
 compute gradients from neighboring guest lanes within a quad and exclude
 the array slice. Coordinates can occupy consecutive VGPRs or separately
 named VGPRs. A16 samples pack binary16 X and Y in one word. A table-backed,
@@ -552,9 +570,10 @@ Parked waves still participate in group barriers. Interior holes, pending
 loads and later writes to the guarded tail remain translation errors.
 
 A reflected compute shader can issue `S_BARRIER` for UAV traffic without
-allocating LDS. In this case only a common point outside guarded arms,
-runtime loops and early exits is translated. The group rendezvous does
-not retire pending scalar or vector loads.
+allocating LDS. The rendezvous must be common to all continuing waves.
+Outside a loop, waves branching directly to END can park at the host
+barrier. A bypass to any live instruction remains unsupported. Scalar
+and vector loads still require their own waits.
 
 The queue snapshots and clears the private UAV outside guest predication.
 The completion callback checks the snapshot before publishing guest
@@ -686,7 +705,9 @@ color attachments. Its discard, depth and UAV effects still execute.
 tracks saved EXEC scopes across forward branches. At a scalar loop header
 the entry and back edge must agree on every assumption used by the body.
 Translation repeats the loop analysis when merging edges loses a definition
-or a uniform value. A wave-wide test needs a
+or a uniform value. Each uniform break contributes its own register and
+wait state to the destination before subsequent loop writes. Only the
+stable iteration supplies exits. A wave-wide test needs a
 uniform predicate or a proven single participant. Complementary EXEC arms
 share the scalar memory scoreboard. A read-only descriptor loop can use
 the per-lane heap index when equality on one unchanged VGPR partitions
@@ -697,7 +718,9 @@ SGPR, uses the low five bits of the bit index and preserves SCC. It cannot
 use a saved lane mask as a numeric word. At a converged mesh read of the first
 lane, each guest wave publishes one DWORD per instruction site before a
 group barrier. These words and mesh allocation scratch share the 28 KiB
-budget with guest LDS and mesh DS_SWIZZLE exchanges. Independent
+budget with guest LDS and mesh DS_SWIZZLE exchanges. Nested EXEC guards
+record each thread's depth before a rendezvous and resume the same
+guards afterwards. Scalar branches cannot use this exchange. Independent
 swizzles share a group snapshot indexed by the guest thread number.
 Inactive sources contribute zero. The exchange requires converged
 barriers and consumers must observe the guest LGKM wait.
@@ -758,6 +781,10 @@ Pixel paths that re-enter whole-quad mode require a proven helper-lane
 state and restore live coverage before export. Between kills, a live quad
 may split into opposite predicated ALU arms using a fresh copy of its
 parent EXEC. Only words defined on both arms survive the restore.
+An EXECZ bypass supplies no active lanes to the selected partition.
+Its scalar state and pending reads still participate in the merge.
+Uniform alternatives can each restore covered execution from whole-quad
+mode. Both arms must agree at the join before the shader can export.
 A parent vote remains uniform across that split only if no arm replaced
 its predicate. DPP16 moves support full row and bank masks with quad-local
 broadcasts and exchanges in whole-quad execution. They issue no LGKM
@@ -780,7 +807,11 @@ SDWA integer-to-float conversion selects and
 extends the component, then scales the result before applying saturation.
 [Pixel control flow](../d3d12_xs/translated/native_graphics_wave.h)
 uses a scalar VCC test only when the comparison and mask operations
-prove that all active lanes agree. Forward branches intersect incoming
+prove that all active lanes agree. SCC and VCC loops use the same
+back-edge intersection for register definitions, descriptor alternatives
+and uniformity. READFIRSTLANE requires that proof on every trip.
+Pending VM reads may cross a latch if the header starts with a full VM
+wait. The exit path must retire them independently. Forward branches intersect incoming
 definitions. Acyclic regions with shared tails use common postdominators
 to order both paths before the join. Guards sharing an ELSE arm each
 enter it with their own register definitions. A comparison in a pair of

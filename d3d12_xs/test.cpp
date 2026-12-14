@@ -1520,6 +1520,50 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         }
         pipeline.Reset();
     }
+    // GETPC is relative to its own next word in each stage. Load a
+    // literal whose neighbour looks like a branch into the table.
+    for (UINT mode=0;mode<10;++mode) {
+        using pc_compat::test_fixtures::NativeLinkCase;
+        const UINT table[]{0xbf810000,2,0xbf82fffe,0x3f800000,0xbf810000,0xbf9f0000};
+        const auto stage=[&](bool vertex) {
+            if (vertex && mode>=8) {
+                // Offset 4 selects the final word. An eight-byte mask
+                // also admits a one-past index and cannot prove safety.
+                const UINT ops[]{0xbe881f00,0x8008ff08,64u,0x82098009,
+                    mode==8 ? 0xbe8c0384u : 0xbe8c0388u,mode==8 ? 0x870c840cu : 0x870c880cu,
+                    0x80080c08,0x82098009,0xf4000284,0xfa000000,0xbf8cc07f,0x7e16020a};
+                return NativeGraphicsShader(true,false,false,0,NativeLinkCase::Single,0,ops,table);
+            }
+            if (vertex) {
+                // A carry chain creates the VGPR pair for GLOBAL_LOAD.
+                // Read the final table word into clip W. Reject a
+                // nonzero high half, a one-past address and an early EXP.
+                const UINT ops[]{0xbe881f00,0x8008ff08,68u,0x82098009,mode==6 ? 0x7e180284u : 0x7e180280u,
+                    0xd70f020c,0x0000110c,0xd528020d,mode==5 ? 0x00081281u : 0x00081280u,
+                    0xdc308000,0x0b7d000c,mode==7 ? 0xbf800000u : 0xbf8c3f70u};
+                return NativeGraphicsShader(true,false,false,0,NativeLinkCase::Single,0,ops,table);
+            }
+            const UINT test=mode;
+            // Seven words after GETPC, three export/end words, then
+            // two header words and the first data DWORD.
+            const UINT ops[]{0xbe881f00,0x8008ff08,test==1 ? 56u : 52u,
+                test==2 ? 0x82098109u : 0x82098009u,0xf4000284,0xfa000000,
+                test==3 ? 0xbf800000u : 0xbf8cc07fu,0x7e0a020au};
+            return NativeGraphicsShader(false,false,false,0,NativeLinkCase::Single,0,ops,
+                std::span(table).first(test==4 ? 4u : std::size(table)));
+        };
+        const auto vs=stage(true), ps=stage(false);
+        put(0x18,D3D12_SHADER_BYTECODE{vs.data(),vs.size()});
+        put(0x30,D3D12_SHADER_BYTECODE{ps.data(),ps.size()});
+        const auto status=create(device,&stream,IID_PPV_ARGS(&pipeline));
+        if (mode!=0 && mode!=8 ? (status!=DXGI_ERROR_UNSUPPORTED || pipeline) :
+            (FAILED(status) || !pipeline ||
+             !pc_compat::test_fixtures::CheckNativeColor(pipeline.Get(),root.Get(),0xffffffffu))) {
+            std::fprintf(stderr,"FAIL: graphics PC-relative table mode=%u hr=0x%08lX\n",mode,status);
+            return false;
+        }
+        pipeline.Reset();
+    }
     const auto varyingVs = NativeGraphicsShader(true, false, false, 3);
     put(0x18, D3D12_SHADER_BYTECODE{varyingVs.data(), varyingVs.size()});
     for (UINT row : {2u, 3u}) {
