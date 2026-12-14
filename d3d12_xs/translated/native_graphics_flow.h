@@ -153,7 +153,7 @@ struct GraphicsWaveFlow {
     // two independent descriptor waterfalls.
     std::optional<size_t> pixelRestore;
 
-    // Detect natural SCC loops at instruction boundaries. An inline
+    // Detect natural SCC/VCC loops at instruction boundaries. An inline
     // literal or NSA extension can have the bit pattern of a back edge.
     bool LocateLoops(Bytes code)
     {
@@ -163,7 +163,8 @@ struct GraphicsWaveFlow {
         for (size_t i=0;i<words.size();) {
             const auto length=compute_detail::InstructionLength(words,i);
             if (!length || length>words.size()-i) return false;
-            if ((words[i]&0xfffe8000u)==0xbf848000u) {
+            if ((words[i]&0xfffe8000u)==0xbf848000u ||
+                (words[i]&0xfffe8000u)==0xbf868000u) {
                 const size_t back=65536u-(words[i]&65535u);
                 if (back>i+1 || !latches.emplace(i+1-back,i).second) return false;
             } else if ((words[i]&0xffff8000u)==0xbf898000u) {
@@ -213,12 +214,16 @@ struct GraphicsWaveFlow {
 
     bool Latch(Emitter& e,UINT op)
     {
-        if (loops.empty() || (op>>17)!=(0xbf84u>>1)) return false;
+        // A VCC latch needs the same whole-wave proof as a forward
+        // branch. The body can define VCC before its first use.
+        const bool vcc=(op>>16)==0xbf86 || (op>>16)==0xbf87;
+        if (loops.empty() || (!vcc && (op>>17)!=(0xbf84u>>1))) return false;
         auto& loop=loops.back();
         const auto& state=e.state;
         if (loop.edge+1!=e.pc || loop.header+65536u-(op&65535u)!=e.pc ||
             arms.size()!=loop.depth || exec!=loop.domain || narrowing || restore || alternate ||
-            !state.scc || !state.uniformScc || state.spills ||
+            state.spills ||
+            (vcc ? !UniformVote(e) : (!state.scc || !state.uniformScc)) ||
             (state.pendingScalar&~loop.incoming.pendingScalar).any() ||
             std::any_of(state.pendingBuffer.begin(),state.pendingBuffer.end(),
                         [](auto age){return age!=0;})) return false;
@@ -237,7 +242,7 @@ struct GraphicsWaveFlow {
         if (joined.s!=before.s || joined.literals!=before.literals ||
             joined.images!=before.images || joined.samplers!=before.samplers ||
             joined.v!=before.v || joined.uniform!=before.uniform || joined.packed!=before.packed ||
-            joined.zero!=before.zero || joined.payloadLow!=before.payloadLow ||
+            joined.zero!=before.zero || joined.aligned16!=before.aligned16 || joined.payloadLow!=before.payloadLow ||
             joined.payloadHigh!=before.payloadHigh || joined.hasM0!=before.hasM0 ||
             joined.m0!=before.m0 || joined.nonemptyExec!=before.nonemptyExec ||
             predicates!=loop.predicates || uniform!=loop.uniform) {
@@ -249,8 +254,11 @@ struct GraphicsWaveFlow {
             e.body.resize(loop.body);
         } else {
             const bool nonzero=(op>>16)&1;
-            if (state.knownScc==int(nonzero)) return false;
-            e.body+=nonzero ? "}while(scc);\n" : "}while(!scc);\n";
+            if (vcc) e.body+=nonzero ? "}while(mask[106]);\n" : "}while(!mask[106]);\n";
+            else {
+                if (state.knownScc==int(nonzero)) return false;
+                e.body+=nonzero ? "}while(scc);\n" : "}while(!scc);\n";
+            }
         }
         loops.pop_back();
         return true;
@@ -490,6 +498,13 @@ struct GraphicsWaveFlow {
         return true;
     }
 
+    bool UniformVote(const Emitter& e) const
+    {
+        return e.IsPredicate(106) && !e.state.pendingScalar[106] &&
+               (e.waveSize!=64 || !e.state.pendingScalar[107]) &&
+               ((Full() && masks[106].Scalar()) || (Selected() && ActiveUniform(masks[106])));
+    }
+
     bool Jump(Emitter& e, UINT op)
     {
         const UINT kind=op>>16, delta=op&65535;
@@ -528,9 +543,7 @@ struct GraphicsWaveFlow {
         }
         if (!delta || arms.size()>=16) return false;
         const bool crosses=!arms.empty() && target>arms.back().end;
-        if ((kind==0xbf86 || kind==0xbf87) && e.IsPredicate(106) &&
-            ((Full() && masks[106].Scalar()) ||
-             (Selected() && ActiveUniform(masks[106])))) {
+        if ((kind==0xbf86 || kind==0xbf87) && UniformVote(e)) {
             // A uniform VCC under full EXEC, or a scalar condition ANDed
             // with this exact EXEC, gives the whole-wave vote to every
             // participating lane. Empty waves bypass the enclosing arm.
@@ -995,6 +1008,8 @@ struct GraphicsWaveFlow {
                 (Open() || !Full() || e.masked)) return false;
             if (head==0xbf90 || head==0xbf8a) return false;
         }
+        // WAKEUP (BF83) occupies the gap between branch opcodes.
+        if (compute_detail::FallthroughSopp(op)) return e.Instruction(op);
         if (head>=0xbf82 && head<=0xbf89) return Jump(e,op);
         // Loop replay is local to registers and read-only resources.
         // Exports, allocation, LDS and rendezvous are owned by the

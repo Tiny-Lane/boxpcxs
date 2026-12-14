@@ -3,13 +3,20 @@
 namespace pc_compat::native_shader {
 
 // Facts that follow from a rejection predicate being false. An OR of
-// rejection tests implies every bound on the surviving path. Keep at
-// most the two distinct counts consumed by GS_ALLOC_REQ.
+// rejection tests implies every bound on the surviving path. A reject
+// predicate may also test registers beyond the two counts consumed by
+// GS_ALLOC_REQ, so retain up to four distinct registers; a register
+// beyond that simply has no proven bound and fails closed at allocation.
 struct MeshCountLimits {
     struct Limit { UINT reg=UINT_MAX, upper=UINT_MAX; bool positive=false; };
-    std::array<Limit,2> limits{};
+    std::array<Limit,4> limits{};
     bool Known() const { return limits[0].reg<106; }
-    bool Uses(UINT reg) const { return limits[0].reg==reg || limits[1].reg==reg; }
+    bool Uses(UINT reg) const
+    {
+        for (const auto& x:limits)
+            if (x.reg==reg) return true;
+        return false;
+    }
     UINT Upper(UINT reg) const
     {
         for (const auto& x:limits)
@@ -22,11 +29,16 @@ struct MeshCountLimits {
         auto result=*this;
         for (const auto& x:other.limits) {
             if (x.reg>=106) continue;
-            auto& dest=result.limits[result.limits[0].reg==x.reg ? 0 : 1];
-            if (dest.reg<106 && dest.reg!=x.reg) return {};
-            dest.reg=x.reg;
-            dest.upper=(std::min)(dest.upper,x.upper);
-            dest.positive|=x.positive;
+            Limit* dest=nullptr;
+            for (auto& slot:result.limits)
+                if (slot.reg==x.reg) { dest=&slot; break; }
+            if (!dest)
+                for (auto& slot:result.limits)
+                    if (slot.reg>=106) { dest=&slot; break; }
+            if (!dest) continue;
+            dest->reg=x.reg;
+            dest->upper=(std::min)(dest->upper,x.upper);
+            dest->positive|=x.positive;
         }
         return result;
     }

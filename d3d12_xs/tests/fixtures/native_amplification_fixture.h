@@ -7,7 +7,8 @@ namespace pc_compat::test_fixtures {
 enum class TaskCase {
     Render, Clip, NoChildren, MissingAs, BadStride, BadCarry, BadToken, MissingWord,
     PayloadMismatch, MissingWait, OutOfBounds, MultiWord, BadWideToken, WideOob,
-    SplitLaunch, OverlapLaunch, PartialLaunch, ShiftedLaunch
+    SplitLaunch, OverlapLaunch, PartialLaunch, ShiftedLaunch,
+    DuplicatePayload, ConflictPayload, OrDispatch, OrDispatchOob, DeadPayload
 };
 
 inline bool WideTaskPayload(TaskCase mode)
@@ -65,6 +66,16 @@ inline std::vector<uint8_t> NativeTaskShader(TaskCase mode)
         ops.insert(ops.end(),{0x7e040280,mode==TaskCase::PartialLaunch ? 0xdc708000u : 0xdc748000u,
                               0x007d0004,0xbf810000,0xbf9f0000});
     }
+    if (mode==TaskCase::DuplicatePayload || mode==TaskCase::ConflictPayload) {
+        // Store to payload[0] again, from either v8=1.f or v0=1u.
+        ops.insert(ops.begin()+31,{0xdc708000u,mode==TaskCase::DuplicatePayload ? 0x007d0806u : 0x007d0006u});
+    }
+    if (mode==TaskCase::OrDispatch || mode==TaskCase::OrDispatchOob) {
+        // Preserve (group.x & 3) | 1 or the invalid | 65536 before s5 is reused.
+        ops[26]=0x7e00020c;
+        if (mode==TaskCase::OrDispatch) ops.insert(ops.begin()+7,{0x870c8305u,0x880c810cu});
+        else ops.insert(ops.begin()+7,{0x870c8305u,0x880cff0cu,0x00010000u});
+    }
     if (mode==TaskCase::Clip) ops[27]=0x7e1002f3; // W=-1 clips every vertex
     if (mode==TaskCase::BadCarry) ops[14]=0x82058003;
     if (mode==TaskCase::BadToken) ops[22]=0x7e040200;
@@ -95,7 +106,7 @@ inline std::vector<uint8_t> NativePayloadMesh(TaskCase mode)
     // GLOBAL_LOAD_DWORDX4 +8 puts payload[2:5] in v[8:11]. Position
     // arithmetic overwrites v[8:10], leaving v11 as the exported clip W.
     const UINT wideLoad=mode==TaskCase::WideOob ? 0xdc388014u : 0xdc388008u;
-    const UINT ops[]{
+    std::vector<UINT> ops{
         0xbe82030b,0x87038f0a,0x8f828402,0x7e020202,0x7e040203,
         wide ? wideLoad : mode==TaskCase::OutOfBounds ? 0xdc308004u : 0xdc308000u,
         wide ? 0x087d0001u : 0x0b7d0001u,
@@ -106,18 +117,25 @@ inline std::vector<uint8_t> NativePayloadMesh(TaskCase mode)
         0xd54b0008,257u|(244u<<9)|(243u<<18),0xd54b0009,256u|(245u<<9)|(242u<<18),
         0x7e140280,0x7e0802ff,(1u<<10)|(2u<<20),0xf8000941,4,0xf80008cf,0x0b0a0908,0xbf810000
     };
-    std::vector<UINT> raw((16+code+sizeof(ops))/4);
-    raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+sizeof(ops);
+    if (mode==TaskCase::DeadPayload) {
+        // Supply W directly and remove all address calculation and loads.
+        // The declared AS/MS payload size must still match.
+        ops.erase(ops.begin(),ops.begin()+8);
+        ops.insert(ops.end()-7,0x7e1602f2);
+    }
+    const auto length=static_cast<UINT>(ops.size()*sizeof(UINT));
+    std::vector<UINT> raw((16+code+length)/4);
+    raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+length;
     auto* p=raw.data()+4;
     p[0]=6;
     std::fill(p+2,p+26,0xdeadbeefu);
     p[18]=record; p[19]=0;
     auto* r=p+record/4;
-    r[0]=code; r[2]=sizeof(ops); r[5]=8u<<16; r[20]=12;
+    r[0]=code; r[2]=length; r[5]=8u<<16; r[20]=12;
     auto* io=r+21;
     io[0x448/4]=4u|(3u<<16);
     io[0x44c/4]=1u|(8u<<16)|(2u<<24);
-    std::memcpy(p+code/4,ops,sizeof(ops));
+    std::memcpy(p+code/4,ops.data(),length);
     const UINT bytes=wide ? 32u : mode==TaskCase::PayloadMismatch ? 8u : 4u;
     const UINT psv[]{0x30565350,60,52,0,0,bytes,0x10003,0,UINT_MAX,0x200000d,0,0,4,1,1,0,0};
     return AttachComputePsv(PackNativeShader(raw,13),psv);
@@ -133,7 +151,8 @@ inline bool CheckNativeAmplification(void* device, auto create, std::array<unsig
                     Case::BadCarry,Case::BadToken,Case::MissingWord,Case::PayloadMismatch,
                     Case::MissingWait,Case::OutOfBounds,Case::MultiWord,Case::BadWideToken,
                     Case::WideOob,Case::SplitLaunch,Case::OverlapLaunch,Case::PartialLaunch,
-                    Case::ShiftedLaunch,Case::Render}) {
+                    Case::ShiftedLaunch,Case::DuplicatePayload,Case::ConflictPayload,
+                    Case::OrDispatch,Case::OrDispatchOob,Case::DeadPayload,Case::Render}) {
         const auto task=NativeTaskShader(mode), mesh=NativePayloadMesh(mode);
         if (task.empty() || mesh.empty()) return false;
         const D3D12_SHADER_BYTECODE as{task.data(),task.size()}, ms{mesh.data(),mesh.size()};
@@ -150,7 +169,8 @@ inline bool CheckNativeAmplification(void* device, auto create, std::array<unsig
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
         const auto hr=create(device,&stream,IID_PPV_ARGS(&pipeline));
         const bool covered=mode==Case::Render || mode==Case::MultiWord ||
-                           mode==Case::SplitLaunch || mode==Case::ShiftedLaunch;
+                           mode==Case::SplitLaunch || mode==Case::ShiftedLaunch ||
+                           mode==Case::DuplicatePayload || mode==Case::OrDispatch || mode==Case::DeadPayload;
         const bool valid=covered || mode==Case::Clip || mode==Case::NoChildren;
         const UINT color=covered ? 0xff00ff00u : 0xffff0000u;
         if (packed!=original || (valid ?

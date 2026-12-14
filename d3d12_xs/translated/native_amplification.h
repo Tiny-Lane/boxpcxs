@@ -95,17 +95,30 @@ inline bool LowerAmplification(const Program& program, Bytes psv, std::string& s
             if (addr==255 || data+width>256) return false;
             const auto lo=v[addr], hi=v[addr+1];
             // Store width and issue order are independent of record layout.
-            // Snapshot each source before its VGPR can be reused. Neither
-            // record tolerates overlapping writes, including identical ones.
+            // Snapshot each source before its VGPR can be reused. Launch
+            // words are covered exactly once; a payload word may repeat
+            // only the identical symbolic value (see below).
             std::span<Value> record;
+            bool payloadRecord=false;
             if (lo.tag==ArgsLo && hi.tag==ArgsHi) record=launch;
-            else if (lo.tag==PayloadLo && hi.tag==PayloadHi) record=payload;
+            else if (lo.tag==PayloadLo && hi.tag==PayloadHi) { record=payload; payloadRecord=true; }
             else return false;
             const UINT first=(lo.bits+offset)/4;
             if (first+width>record.size()) return false;
             for (UINT i=0;i<width;++i) {
-                if (record[first+i].tag!=Unknown || v[data+i].tag==Unknown) return false;
-                record[first+i]=v[data+i];
+                auto& slot=record[first+i];
+                const auto& stored=v[data+i];
+                if (stored.tag==Unknown) return false;
+                if (slot.tag!=Unknown) {
+                    // A repeated payload word is the same final memory
+                    // write only for the identical symbolic value; keep
+                    // the tighter proven bound. Launch words remain
+                    // covered exactly once.
+                    if (!payloadRecord || slot.tag!=stored.tag || slot.bits!=stored.bits) return false;
+                    slot.upper=(std::min)(slot.upper,stored.upper);
+                    continue;
+                }
+                slot=stored;
             }
             continue;
         }
@@ -168,11 +181,12 @@ inline bool LowerAmplification(const Program& program, Bytes psv, std::string& s
             uint64_t upper=UINT_MAX;
             switch (kind) {
             case 0x100: case 0x102: symbol="+"; upper=left+right; break;
-            case 0x101: case 0x103: symbol="-"; break;
+            case 0x101: case 0x103: symbol="-"; if (y.Is(0)) upper=left; break;
             case 0x126: symbol="*"; upper=left*right; break;
             case 0x10e: symbol="&"; upper=left<right ? left : right; break;
-            case 0x110: symbol="|"; break;
-            case 0x112: symbol="^"; break;
+            // x|y and x^y are each at most x+y over the integers.
+            case 0x110: symbol="|"; upper=left+right; break;
+            case 0x112: symbol="^"; upper=left+right; break;
             default: return false;
             }
             // Immutable temporaries preserve an earlier store across SGPR

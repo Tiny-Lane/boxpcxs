@@ -1271,7 +1271,7 @@ pc_compat::test_runner::CaseResult CheckRectListCoverage()
     list->RSSetScissorRects(1u, &rect);
     list->OMSetRenderTargets(1u, &rtv, FALSE, nullptr);
     list->ClearRenderTargetView(rtv, clear, 0u, nullptr);
-    list->DrawInstanced(6u, 1u, 0u, 0u);
+    list->DrawInstanced(9u, 1u, 0u, 0u);
     const auto barrier = fixture::TransitionBarrier(target.Get(),
         D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->ResourceBarrier(1u, &barrier);
@@ -1313,6 +1313,12 @@ pc_compat::test_runner::CaseResult CheckRectListCoverage()
     constexpr std::array<uint8_t, 4> empty{};
     ok = ok && pixel(3u, 8u) == empty && pixel(12u, 8u) == empty && pixel(26u, 5u) == empty &&
         pixel(23u, 10u) == std::array<uint8_t, 4>{winding, 255u, 191u, 255u};
+    // The middle primitive has unequal W and projects to (13,4), (13,12),
+    // (17.5,10). At x=15.5 the top edge is y=7+1/3. Check the centers
+    // on both sides so completing a fourth vertex cannot pass unnoticed.
+    ok = ok && pixel(15u, 6u) == empty &&
+        pixel(15u, 7u) == std::array<uint8_t, 4>{winding, 255u, 0u, 255u} &&
+        pixel(14u, 10u) == std::array<uint8_t, 4>{winding, 255u, 0u, 255u};
     constexpr D3D12_RANGE noWrites{};
     readback->Unmap(0u, &noWrites);
     return ok ? CaseResult::Pass() : CaseResult::Fail("RECTLIST coverage, winding or interpolation mismatch");
@@ -1392,7 +1398,7 @@ int main(int argc, char** argv)
              return wrap(CheckRectListPrimitiveIdSignature(), "rectlist PrimitiveID synthesis failed");
          }},
         {"rectlist_coverage", "gpu", nullptr, tr::kDepGpu, true, true, false,
-         "RECTLIST one-ULP coverage, winding, vertex payload and triangle fallback on WARP",
+         "RECTLIST one-ULP coverage, winding, vertex payload, oblique and unequal-W triangle fallback on WARP",
          [](const tr::CaseContext&) { return CheckRectListCoverage(); }},
         {"compute_resource_access", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "Compute UAV and resource-access classification",

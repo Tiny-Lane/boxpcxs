@@ -44,6 +44,7 @@ class ComputeSchedule {
     static bool Branch(UINT op)
     {
         const UINT tag=op>>16;
+        // Only actual branches carry a signed displacement.
         return tag==0xbf82 || (tag>=0xbf84 && tag<=0xbf89);
     }
 

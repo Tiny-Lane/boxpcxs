@@ -11,7 +11,6 @@ namespace pc_compat::native_shader {
 struct MeshPayload {
     using Emitter=compute_detail::rdna::Emitter;
     UINT bytes=0;
-    bool loaded=false;
 
     bool Prepare(Emitter& e, Bytes psv, std::string& source, UINT& payloadBytes)
     {
@@ -46,6 +45,8 @@ struct MeshPayload {
         if (e.state.s[hi]!=Unknown || e.state.s[lo]!=Unknown) return false;
         e.state.s[hi]=PayloadPackedHi;
         e.state.s[lo]=PayloadEncodedLo;
+        // The AS/MS contract includes the declared size, even when this
+        // entry never reads the payload. Validate every actual load below.
         payloadBytes=bytes;
         source+="struct Payload{uint words["+to_string(bytes/4)+"];};\n";
         return true;
@@ -120,7 +121,7 @@ struct MeshPayload {
             }
             e.body+=");\n";
             e.PublishLoad(target,width,name);
-            handled=loaded=true;
+            handled=true;
             return e.valid;
         } else return true;
         state.scc=state.uniformScc=false;
@@ -128,7 +129,6 @@ struct MeshPayload {
         return true;
     }
 
-    bool Finish() const { return !bytes || loaded; }
 };
 
 } // namespace pc_compat::native_shader

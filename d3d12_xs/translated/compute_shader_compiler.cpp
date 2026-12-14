@@ -10,14 +10,17 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <cwchar>
 #include <mutex>
 #include <new>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace pc_compat::translated_shader_cache::owned_cpp_compute {
 namespace {
@@ -25,14 +28,212 @@ namespace {
 using Microsoft::WRL::ComPtr;
 constexpr std::size_t kMaxDxilBytes = 1024u * 1024u;
 constexpr LONGLONG kMaxSdkFileBytes = 32LL * 1024LL * 1024LL;
-constexpr wchar_t kCompilerPath[] =
-    LR"(C:\Program Files (x86)\Windows Kits\10\bin\10.0.28000.0\x64\dxcompiler.dll)";
-constexpr wchar_t kValidatorPath[] =
-    LR"(C:\Program Files (x86)\Windows Kits\10\bin\10.0.28000.0\x64\dxil.dll)";
-constexpr std::string_view kCompilerHash =
-    "906501ce1df5540f7960b70da99a7eb76361d42e714605bb4ad15df8ff25152a";
-constexpr std::string_view kValidatorHash =
-    "6733bfe8829c830a04456ab77d96124c81d3a582e703d160743c83c4c1e9ad9d";
+// Keep trusted SDK pairs in descending preference order. Never select an
+// unregistered installation just because its directory sorts last.
+struct KnownSdkVersion final {
+    std::wstring_view version;
+    std::string_view compilerHash;
+    std::string_view validatorHash;
+};
+constexpr std::array<KnownSdkVersion, 1> kKnownSdkVersions{{
+    {L"10.0.28000.0",
+     "906501ce1df5540f7960b70da99a7eb76361d42e714605bb4ad15df8ff25152a",
+     "6733bfe8829c830a04456ab77d96124c81d3a582e703d160743c83c4c1e9ad9d"},
+}};
+
+struct ResolvedSdkPair final {
+    std::wstring compilerPath;
+    std::wstring validatorPath;
+    std::wstring version;
+    std::string_view compilerHash{};
+    std::string_view validatorHash{};
+    std::wstring_view source = L"unresolved";
+};
+
+const KnownSdkVersion* FindKnownSdkVersion(std::wstring_view version) noexcept
+{
+    if (version.empty()) return nullptr;
+    for (const auto& known : kKnownSdkVersions) {
+        if (known.version == version) return &known;
+    }
+    return nullptr;
+}
+
+std::wstring WidenAscii(std::string_view text)
+{
+    std::wstring out;
+    out.reserve(text.size());
+    for (const char c : text) out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+    return out;
+}
+
+std::wstring_view DisplayOr(std::wstring_view value, std::wstring_view fallback) noexcept
+{
+    return value.empty() ? fallback : value;
+}
+
+std::wstring JoinPath(std::wstring_view root, std::wstring_view tail)
+{
+    while (!root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.remove_suffix(1);
+    std::wstring out(root);
+    out.append(tail);
+    return out;
+}
+
+bool IsDirectoryPath(const std::wstring& path) noexcept
+{
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool IsExistingFile(const std::wstring& path) noexcept
+{
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::wstring ReadEnvironmentPath(const wchar_t* name)
+{
+    const DWORD required = GetEnvironmentVariableW(name, nullptr, 0u);
+    if (required == 0) return {};
+    std::wstring value(required, L'\0');
+    const DWORD length = GetEnvironmentVariableW(name, value.data(), required);
+    if (length == 0 || length >= required) return {};
+    value.resize(length);
+    return value;
+}
+
+// The version is recoverable only from a ...\<version>\x64\<file> layout.
+// Any other layout yields no version and therefore no trusted hash.
+std::wstring SdkVersionFromPath(std::wstring_view path)
+{
+    const auto fileSep = path.find_last_of(L"\\/");
+    if (fileSep == std::wstring_view::npos || fileSep == 0) return {};
+    const auto archPath = path.substr(0, fileSep);
+    const auto archSep = archPath.find_last_of(L"\\/");
+    if (archSep == std::wstring_view::npos || archSep == 0) return {};
+    const auto arch = archPath.substr(archSep + 1);
+    if (arch.size() != 3 || (arch[0] != L'x' && arch[0] != L'X') || arch[1] != L'6' ||
+        arch[2] != L'4')
+        return {};
+    const auto versionPath = archPath.substr(0, archSep);
+    const auto versionSep = versionPath.find_last_of(L"\\/");
+    const auto version = versionSep == std::wstring_view::npos
+                             ? versionPath
+                             : versionPath.substr(versionSep + 1);
+    return std::wstring(version);
+}
+
+// Read-only KitsRoot10 lookup following tools/Import-VsDevEnv.ps1. The
+// Reg* functions are resolved dynamically, as in d3d12_xs_runtime.cpp, so
+// this translation unit adds no advapi32 import to d3d12_xs.dll.
+std::wstring ReadKitsRoot10()
+{
+    // RegGetValue expands REG_EXPAND_SZ and guarantees termination.
+    using GetValue = decltype(&RegGetValueW);
+    GetValue get = nullptr;
+    for (const auto* module : {L"KernelBase.dll", L"advapi32.dll"}) {
+        if (const auto handle = GetModuleHandleW(module))
+            get = std::bit_cast<GetValue>(GetProcAddress(handle, "RegGetValueW"));
+        if (get) break;
+    }
+    if (!get) return {};
+    constexpr std::array<const wchar_t*, 2> roots{
+        L"SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots",
+        L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows Kits\\Installed Roots",
+    };
+    for (const wchar_t* subKey : roots) {
+        constexpr DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        DWORD bytes = 0;
+        if (get(HKEY_LOCAL_MACHINE, subKey, L"KitsRoot10", flags, nullptr, nullptr, &bytes) ||
+            bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t)) continue;
+        std::wstring root(bytes / sizeof(wchar_t), L'\0');
+        if (get(HKEY_LOCAL_MACHINE, subKey, L"KitsRoot10", flags, nullptr, root.data(), &bytes))
+            continue;
+        root.resize(std::wcslen(root.c_str()));
+        if (!root.empty() && IsDirectoryPath(root)) return root;
+    }
+    return {};
+}
+
+void LogResolvedSdkPair(const ResolvedSdkPair& pair) noexcept
+{
+    try {
+        std::wstring message = L"pc_compat DXC SDK resolved: source=";
+        message.append(pair.source);
+        message += L" version=";
+        message.append(DisplayOr(pair.version, L"<underivable>"));
+        message += L" compiler=";
+        message.append(DisplayOr(pair.compilerPath, L"<empty>"));
+        message += L" validator=";
+        message.append(DisplayOr(pair.validatorPath, L"<empty>"));
+        message += L" expectedCompilerHash=";
+        if (pair.compilerHash.empty()) {
+            message += L"<unregistered>";
+        } else {
+            message += WidenAscii(pair.compilerHash);
+        }
+        message += L" expectedValidatorHash=";
+        if (pair.validatorHash.empty()) {
+            message += L"<unregistered>";
+        } else {
+            message += WidenAscii(pair.validatorHash);
+        }
+        message.push_back(L'\n');
+        OutputDebugStringW(message.c_str());
+    } catch (...) {
+    }
+}
+
+ResolvedSdkPair ResolveSdkPair()
+{
+    const auto assignKnownHashes = [](ResolvedSdkPair& pair) {
+        if (const KnownSdkVersion* known = FindKnownSdkVersion(pair.version)) {
+            pair.compilerHash = known->compilerHash;
+            pair.validatorHash = known->validatorHash;
+        }
+    };
+
+    ResolvedSdkPair pair;
+    pair.compilerPath = ReadEnvironmentPath(L"PC_COMPAT_DXCOMPILER_DLL");
+    pair.validatorPath = ReadEnvironmentPath(L"PC_COMPAT_DXIL_DLL");
+    if (!pair.compilerPath.empty() || !pair.validatorPath.empty()) {
+        pair.source = L"environment PC_COMPAT_DXCOMPILER_DLL+PC_COMPAT_DXIL_DLL";
+        const std::wstring compilerVersion = SdkVersionFromPath(pair.compilerPath);
+        const std::wstring validatorVersion = SdkVersionFromPath(pair.validatorPath);
+        if (!compilerVersion.empty() && compilerVersion == validatorVersion) {
+            pair.version = compilerVersion;
+            assignKnownHashes(pair);
+        }
+        LogResolvedSdkPair(pair);
+        return pair;
+    }
+
+    // Probe only approved pairs. A registry root containing an unrelated
+    // SDK must not hide a verified installation in ProgramFiles(x86).
+    const auto resolveRoot = [&](const std::wstring& root, std::wstring_view source) {
+        if (root.empty()) return false;
+        for (const auto& known : kKnownSdkVersions) {
+            auto dir = JoinPath(root, L"\\bin\\");
+            dir.append(known.version).append(L"\\x64\\");
+            auto compiler = dir + L"dxcompiler.dll";
+            auto validator = dir + L"dxil.dll";
+            if (!IsExistingFile(compiler) || !IsExistingFile(validator)) continue;
+            pair = {std::move(compiler), std::move(validator), std::wstring(known.version),
+                    known.compilerHash, known.validatorHash, source};
+            return true;
+        }
+        return false;
+    };
+    if (!resolveRoot(ReadKitsRoot10(), L"KitsRoot10")) {
+        const auto base = ReadEnvironmentPath(L"ProgramFiles(x86)");
+        if (!base.empty()) resolveRoot(JoinPath(base, L"\\Windows Kits\\10"), L"ProgramFiles(x86)");
+    }
+    LogResolvedSdkPair(pair);
+    return pair;
+}
 
 HRESULT LastErrorOrFail() noexcept
 {
@@ -91,7 +292,24 @@ struct VerifiedSdkFile final {
         FormatHexLower(digest, hex);
         UnmapViewOfFile(bytes);
         CloseHandle(mapping);
-        if (expectedHash != hex) return HRESULT_FROM_WIN32(ERROR_INVALID_IMAGE_HASH);
+        if (expectedHash != hex) {
+            try {
+                std::wstring message = L"pc_compat DXC SDK hash mismatch: path=";
+                message += path ? path : L"<null>";
+                message += L" expected=";
+                if (expectedHash.empty()) {
+                    message += L"<unregistered>";
+                } else {
+                    message += WidenAscii(expectedHash);
+                }
+                message += L" actual=";
+                message += WidenAscii(std::string_view(hex));
+                message.push_back(L'\n');
+                OutputDebugStringW(message.c_str());
+            } catch (...) {
+            }
+            return HRESULT_FROM_WIN32(ERROR_INVALID_IMAGE_HASH);
+        }
         pinned = std::exchange(file,INVALID_HANDLE_VALUE);
         identity = id;
         return S_OK;
@@ -141,8 +359,14 @@ struct NativeCompilerModules final {
     HRESULT Open()
     {
         // Recheck both pinned identities per request, including warm loads.
-        static VerifiedSdkFile validation{kValidatorPath, kValidatorHash};
-        static VerifiedSdkFile tools{kCompilerPath, kCompilerHash};
+        static const ResolvedSdkPair resolved = ResolveSdkPair();
+        if (resolved.compilerPath.empty() || resolved.validatorPath.empty())
+            return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        if (resolved.compilerHash.empty() || resolved.validatorHash.empty())
+            return HRESULT_FROM_WIN32(ERROR_INVALID_IMAGE_HASH);
+        static VerifiedSdkFile validation{resolved.validatorPath.c_str(),
+            resolved.validatorHash};
+        static VerifiedSdkFile tools{resolved.compilerPath.c_str(), resolved.compilerHash};
         HRESULT hr = validation.Verify();
         if (hr != S_OK) return hr;
         hr = tools.Verify();

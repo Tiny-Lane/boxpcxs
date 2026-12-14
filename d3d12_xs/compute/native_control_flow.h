@@ -6,6 +6,22 @@
 
 namespace pc_compat::compute_detail {
 
+// Hardware scheduling and trace hints have no register effects. They
+// never retire pending memory operations or introduce a CFG edge, even
+// when the immediate has bit 15 set. MODE must still be the default.
+inline bool FallthroughSopp(UINT op)
+{
+    if ((op>>23)!=0x17f) return false;
+    switch ((op>>16)&127) {
+    case 3: case 19: case 36: // WAKEUP, ICACHE_INV, ROUND_MODE
+        return !(op&65535);
+    case 14: case 15: case 20: case 21: case 22: case 40: // Sleep, priority, counters, trace
+    case 33: case 34: case 35: // CLAUSE, WAIT_IDLE, WAITCNT_DEPCTR
+        return true;
+    default: return false;
+    }
+}
+
 // Decode the boundary before interpreting a word as control flow. As in
 // LARP gfx10::instruction, this only determines the extent of the encoding.
 // Lowering must still validate every opcode and consume exactly that extent.

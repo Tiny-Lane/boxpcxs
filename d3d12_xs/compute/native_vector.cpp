@@ -27,6 +27,35 @@ std::string Binary16(UINT kind, const std::string& x, const std::string& y)
     }
 }
 
+// DPP, SDWA and ordinary VOP2 apply the same 24-bit truncation
+// after operand selection. For a signed high product subtract one
+// copy of the opposite factor for each negative operand.
+std::string Product24(UINT kind, const std::string& a, const std::string& b)
+{
+    const bool sign=kind==0x109 || kind==0x10a || kind==0x142;
+    const auto factor=[&](const std::string& v) {
+        return sign ? "asuint(asint("+v+"<<8)>>8)" : "("+v+"&0xffffffu)";
+    };
+    const auto x=factor(a), y=factor(b);
+    if (kind==0x10a)
+        return "highProduct("+x+","+y+")-("+x+">>31?"+y+":0u)-("+y+">>31?"+x+":0u)";
+    if (kind==0x10c) return "highProduct("+x+","+y+")";
+    return x+"*"+y;
+}
+
+// Full destination, no clamp or output modifiers. Unary SDWA does
+// not have a second bank selector or a second subword selection.
+bool DecodeSdwa(UINT extra, bool single, UINT& a, UINT& b, UINT& select0, UINT& select1)
+{
+    if ((extra&0x7070ff00u)!=0x600 || ((extra>>16)&7)==7 ||
+        ((extra>>24)&7)==7 || (single && (extra>>24))) return false;
+    a=(extra&255)+((extra&0x800000) ? 0 : 256);
+    if (extra>>31) b-=256;
+    select0=(extra>>16)&15;
+    select1=(extra>>24)&15;
+    return a!=255 && (single || b!=255);
+}
+
 // SDWA selects a subword before the instruction interprets signedness.
 // Keep all shifts in range, including the whole-DWORD selection.
 std::string SelectedWord(std::string input, UINT selector)
@@ -249,7 +278,7 @@ bool Emitter::PermutedBinary(UINT op, UINT dst, UINT src)
     const UINT ext=Next(), ctrl=(ext>>8)&511, n=ctrl&15;
     const UINT tag=op>>25;
     const bool move=tag==63, floating=tag==3 || tag==4 || tag==5 || tag==6 || tag==7 || tag==8 ||
-                                     tag==15 || tag==16 || tag==31;
+                                     tag==15 || tag==16 || tag==31 || tag==43;
     const auto a=Read(256+(ext&255),0);
     const auto b=move ? std::string{} : Read(256+((op>>9)&255),0);
     std::string result, product;
@@ -281,6 +310,31 @@ bool Emitter::PermutedBinary(UINT op, UINT dst, UINT src)
     case 30: result="~("+b+"^value)"; break;
     case 38: result="value-"+b; break;
     case 39: result=b+"-value"; break;
+    case 9: case 10: case 11: case 12:
+        result=Product24(0x100+tag,"value",b);
+        break;
+    case 43: {
+        // Like the non-DPP fmac, the accumulator is the pre-instruction
+        // destination on this lane and the product is fused.
+        const auto acc=Read(256+dst,0);
+        if (!valid || state.HasSpill(dst)) return false;
+        result="asuint(mad(asfloat(value),asfloat("+b+"),asfloat("+acc+")))";
+        break;
+    }
+    case 47:
+        // CVT_PKRTZ truncates both halves toward zero, as below.
+        usesTruncation=true;
+        result="halfTowardZero(value)|(halfTowardZero("+b+")<<16)";
+        break;
+    case 54: {
+        // FMAC_F16 keeps the destination high half and rounds the low
+        // result once, as in HalfAlu for kind 0x136.
+        const auto acc=Read(256+dst,0);
+        if (!valid || state.HasSpill(dst)) return false;
+        result="halfNearestEven(asuint(mad(f16tof32(value&65535u),"
+               "f16tof32("+b+"&65535u),f16tof32("+acc+"&65535u))))|("+acc+"&0xffff0000u)";
+        break;
+    }
     case 15: case 16:
         result=std::string("asuint(")+(tag==15 ? "min" : "max")+"(asfloat(value),asfloat("+b+")))";
         break;
@@ -736,14 +790,22 @@ bool Emitter::Vector(UINT op)
         if (target>106 || (waveSize==64 && (target&1)) ||
             (extended && (clamp || (arg>>27) || (!carryIn && c))) ||
             (carryIn && !IsPredicate(mask))) return false;
-        const UINT rhs=extended ? b : 256+((op>>9)&255);
-        const UINT literal=a==255 || rhs==255 ? Next() : 0;
-        auto left=Read(a,literal), right=Read(rhs,literal);
+        UINT rhs=extended ? b : 256+((op>>9)&255);
+        // An SDWA carry form resolves both sources from its extra word,
+        // with the same destination and selection rules as the ordinary
+        // SDWA binary path, before the carry chain is applied.
+        const bool sdwaCarry=!extended && carryIn && a==249;
+        UINT carrySrc0=a, carrySelect0=6, carrySelect1=6;
+        if (sdwaCarry && !DecodeSdwa(Next(),false,carrySrc0,rhs,carrySelect0,carrySelect1))
+            return false;
+        const UINT literal=carrySrc0==255 || rhs==255 ? Next() : 0;
+        auto left=SelectedWord(Read(carrySrc0,literal),carrySelect0);
+        auto right=SelectedWord(Read(rhs,literal),carrySelect1);
         if (kind==0x12a || kind==0x319) std::swap(left,right);
         const bool add=kind==0x128 || kind==0x30f;
         CodeFacts::VectorWord address;
         CodeFacts::Carry outgoing;
-        if (codeFacts && add) {
+        if (codeFacts && add && !sdwaCarry) {
             // A checked low sum proves both its range and its carry.
             // A high sum needs two proven zero words and a clear carry.
             const auto addressTag=carryIn ? CodeHigh : CodeLow;
@@ -830,20 +892,22 @@ bool Emitter::Vector(UINT op)
     const bool selected=!extended && !compare && a==249;
     UINT select0=6, select1=6, source0=a, source1=extended ? b : 256+((op>>9)&255);
     if (selected) {
+        // The unary kinds below reach this path only with a full DWORD
+        // destination, as in the dedicated SDWA conversion paths above.
+        // Their cases use the selected source word computed from
+        // source0, never the unresolved SDWA marker in a.
         if (kind!=0x101 && kind!=0x103 && kind!=0x104 && kind!=0x105 && kind!=0x106 &&
-            kind!=0x107 && kind!=0x108 && kind!=0x109 && kind!=0x10b && kind!=0x10f &&
+            kind!=0x107 && kind!=0x108 && kind!=0x109 && kind!=0x10a && kind!=0x10b &&
+            kind!=0x10c && kind!=0x10f &&
             kind!=0x110 && kind!=0x111 && kind!=0x112 && kind!=0x113 && kind!=0x114 &&
             kind!=0x116 && kind!=0x118 && kind!=0x11a && kind!=0x11b && kind!=0x11c &&
             kind!=0x11d && kind!=0x11e && kind!=0x11f && kind!=0x125 && kind!=0x126 &&
-            kind!=0x127 && kind!=0x12b && kind!=0x1b7) return false;
-        const UINT extra=Next();
-        if ((extra&0x7070ff00u)!=0x600 || ((extra>>16)&7)==7 ||
-            ((extra>>24)&7)==7 || (single && (extra>>24))) return false;
-        source0=(extra&255)+((extra&0x800000) ? 0 : 256);
-        if (extra>>31) source1-=256;
-        if (source0==255 || (!single && source1==255)) return false;
-        select0=(extra>>16)&15;
-        select1=(extra>>24)&15;
+            kind!=0x127 && kind!=0x12b && kind!=0x12f && kind!=0x181 &&
+            kind!=0x1a0 && kind!=0x1a1 && kind!=0x1a2 && kind!=0x1a3 && kind!=0x1a4 &&
+            kind!=0x1a5 && kind!=0x1a7 && kind!=0x1aa && kind!=0x1ab && kind!=0x1ae &&
+            kind!=0x1b3 && kind!=0x1b5 && kind!=0x1b6 && kind!=0x1b7 && kind!=0x1b8 &&
+            kind!=0x1b9 && kind!=0x1ba && kind!=0x1bb) return false;
+        if (!DecodeSdwa(Next(),single,source0,source1,select0,select1)) return false;
     }
     const bool madLiteral=kind==0x120 || kind==0x121 || kind==0x12c || kind==0x12d;
     if (madLiteral && (extended || a==255)) return false;
@@ -1144,12 +1208,13 @@ bool Emitter::Vector(UINT op)
     if (kind==0x181) {
         if (clamp || scale || absMask || neg) return false;
         // A zero-filled word may be the other arm of a packed store.
-        const bool zero=a==128 || (a>=256 && state.zero[a-256]);
-        const auto bits=codeFacts ? PossibleBits(a,literal) : UINT_MAX;
-        Put(dst,first,zero || (a>=256 && state.packed[a-256]));
+        // SDWA resolves source0 and its selection before this move.
+        const bool zero=source0==128 || (source0>=256 && state.zero[source0-256]);
+        const auto bits=codeFacts ? SelectedBits(PossibleBits(source0,literal),select0) : UINT_MAX;
+        Put(dst,first,zero || ((select0&7)==6 && source0>=256 && state.packed[source0-256]));
         if (codeFacts) codeFacts->v[dst].bits=bits;
         state.zero.set(dst,zero);
-        if (!graphicsStage && a==128) state.activeZero.set(dst);
+        if (!graphicsStage && source0==128) state.activeZero.set(dst);
         if (uniformInputs) state.uniform.set(dst);
         return valid;
     }
@@ -1218,15 +1283,11 @@ bool Emitter::Vector(UINT op)
         Put(dst,sign ? "asuint("+expr+")" : expr,true);
         return valid;
     }
-    if (kind==0x109 || kind==0x10b || kind==0x142 || kind==0x143) {
+    if (kind==0x109 || kind==0x10a || kind==0x10b || kind==0x10c || kind==0x142 || kind==0x143) {
         if (clamp || absMask || neg || scale || (extended && kind<0x140 && c)) return false;
         // Only the factors are truncated to 24 bits. Keep the full
         // addend and wrap the multiply/add at the DWORD boundary.
-        const bool sign=kind==0x109 || kind==0x142;
-        const auto factor=[&](const std::string& v) {
-            return sign ? "asuint(asint("+v+"<<8)>>8)" : "("+v+"&0xffffffu)";
-        };
-        expr=factor(first)+"*"+factor(second);
+        expr=Product24(kind,first,second);
         if (kind>=0x140) expr+="+"+Read(c,literal);
         Put(dst,expr,true);
         return valid;

@@ -146,6 +146,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
     const bool vector=!(op>>31) || family==0x35;
     // A relative zero S_BRANCH falls through, preserving VCC and EXEC.
     if (ps && op==0xbf820000) return true;
+    // Scheduling hints preserve both pending wait ages and EXEC.
+    if (ps && compute_detail::FallthroughSopp(op)) return e.Instruction(op);
     // A child EXECZ target still belongs to its enclosing selection.
     // Its ANDN2 selects sibling lanes and must never discard coverage.
     if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join && ps->parents.empty() &&
@@ -695,13 +697,14 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             parameterEnd=std::max(parameterEnd,end);
             continue;
         }
-        if (pixel && link.halfSlots && op==0xba800881) {
+        if (pixel && link.halfSlots && (op==0xba800881 || (link.truncateHalf && op==0xbfa40000))) {
             // The early empty edge terminates with EXP_NULL and cannot
             // observe MODE. The surviving path still has a single mode
             // until an actual split, EXECZ region or backedge.
             if ((e.masked && !execution.Live()) || execution.flow.Open() || execution.join)
                 return false;
-            const UINT mode=e.Next();
+            // S_ROUND_MODE 0 also resets the half mode after a MODE write.
+            const UINT mode=op==0xba800881 ? e.Next() : 0;
             if (!e.valid || (mode!=0 && mode!=3)) return false;
             link.truncateHalf=mode==3;
             e.usesTruncation|=link.truncateHalf;
@@ -763,7 +766,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         if (link.rows) args+=","+link.Parameters(true);
         if (link.clipMask) args+=",out "+link.ClipDeclaration();
     } else if (mesh) {
-        if (!payload.Finish() || !geometry.Finish(e,link)) return false;
+        if (!geometry.Finish(e,link)) return false;
         signature.meshExportFaults=geometry.checkExports;
     } else if (!outputs.Finish(args,e.body,signature)) return false;
     varyingRows=link.Key();

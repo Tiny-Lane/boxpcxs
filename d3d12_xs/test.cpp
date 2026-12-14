@@ -27,6 +27,12 @@
 #include "tests/fixtures/native_dispatch_mesh_fixture.h"
 #include "tests/fixtures/native_root_index_gap_fixture.h"
 #include "tests/fixtures/native_stream_options_fixture.h"
+#include "tests/fixtures/native_scalar_sop1b_gap_fixture.h"
+#include "tests/fixtures/native_branch_sopp_gap_fixture.h"
+#include "tests/fixtures/native_vector_sdwa_unary_fixture.h"
+#include "tests/fixtures/native_heap_gather_fixture.h"
+#include "tests/fixtures/native_graphics_flow_gap_fixture.h"
+#include "tests/fixtures/native_graphics_sopp_fixture.h"
 #include "translated/translated_root_indexed_views.h"
 
 #include <dxgi1_4.h>
@@ -1508,6 +1514,33 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     if (!pc_compat::test_fixtures::CheckPackedVaryings(device,create,root.Get(),bytes)) return false;
     if (!pc_compat::test_fixtures::CheckNativeGraphicsAtomic64(device, create, root.Get(), bytes, createRoot, serialize)) return false;
     if (!pc_compat::test_fixtures::CheckNativeStreamOptions(device, create, root.Get())) return false;
+    if (!pc_compat::test_fixtures::CheckNativeGraphicsSopp(device, create, root.Get(), bytes)) return false;
+    {
+        using namespace pc_compat::test_fixtures;
+        // Keep the pixel bytecode alive through both valid and rejected PSOs.
+        const auto gapPs = NativeGraphicsShader(false, false);
+        put(0x30, D3D12_SHADER_BYTECODE{gapPs.data(), gapPs.size()});
+        for (auto mode : {GraphicsFlowGapCase::VccLoopNz, GraphicsFlowGapCase::VccLoopZ,
+                         GraphicsFlowGapCase::VccLoopNested}) {
+            const auto gapVs = NativeGraphicsFlowGapShader(mode);
+            put(0x18, D3D12_SHADER_BYTECODE{gapVs.data(), gapVs.size()});
+            const auto original = bytes;
+            const HRESULT status = create(device, &stream, IID_PPV_ARGS(&pipeline));
+            if (original != bytes || FAILED(status) || !pipeline ||
+                !CheckNativeColor(pipeline.Get(), root.Get(), 0xff0000ffu)) {
+                std::fprintf(stderr, "FAIL: backward VCC loop case %u hr=0x%08lX\n", unsigned(mode), status);
+                return false;
+            }
+            pipeline.Reset();
+        }
+        {
+            const auto gapVs = NativeGraphicsFlowGapShader(GraphicsFlowGapCase::VccLoopVarying);
+            put(0x18, D3D12_SHADER_BYTECODE{gapVs.data(), gapVs.size()});
+            if (create(device, &stream, IID_PPV_ARGS(&pipeline)) != DXGI_ERROR_UNSUPPORTED || pipeline)
+                return false;
+        }
+        put(0x18, D3D12_SHADER_BYTECODE{nativeVs.data(), nativeVs.size()});
+    }
     const auto greenPs = NativeGraphicsShader(false,true);
     {
         using namespace pc_compat::test_fixtures;
@@ -1548,6 +1581,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         for (auto mode:{MeshCase::Static,MeshCase::Dynamic,MeshCase::Duplicate,MeshCase::NoM0,
                        MeshCase::NoIndices,MeshCase::NoPosition,MeshCase::NullOnly,MeshCase::Unbounded,
                        MeshCase::GuardedCounts,MeshCase::LooseCounts,MeshCase::VaryingCounts,
+                       MeshCase::ExtraGuard,MeshCase::LooseExtraGuard,
                        MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS,
                        MeshCase::CheckedTail,MeshCase::MissingTail,MeshCase::Bitset,MeshCase::BitsetMask,
                        MeshCase::GuardedPrimitive,MeshCase::WrongPrimitiveGuard,MeshCase::EscapedPrimitive}) {
@@ -1565,7 +1599,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
             const auto status=create(device,&meshStream,IID_PPV_ARGS(&pipeline));
             const bool fault=mode==MeshCase::MissingTail;
             const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic || fault || mode==MeshCase::CheckedTail ||
-                             mode==MeshCase::GuardedCounts || mode==MeshCase::WaveTailCounts ||
+                             mode==MeshCase::GuardedCounts || mode==MeshCase::ExtraGuard || mode==MeshCase::WaveTailCounts ||
                              mode==MeshCase::Bitset || mode==MeshCase::GuardedPrimitive || gradient;
             if (valid ? (FAILED(status) || !pipeline || !CheckNativeColor(pipeline.Get(),root.Get(),
                            gradient ? 0u : fault ? 0xffff0000u : 0xff00ff00u,
@@ -6318,6 +6352,8 @@ bool RunWideTableGpuReadback(TestRunState& s)
     }
     if (!check(CheckNativeMipGather(createStore,sampleReadback,pixels.Get(),mapped,canaries.data()),
                "native explicit mip gathers, clamp")) return false;
+    if (!check(CheckNativeHeapGather(createStore,sampleReadback,pixels.Get(),mapped,canaries.data(),directImageSlot),
+               "native direct heap explicit mip gathers, clamp")) return false;
     const auto recordLayered = [&](ID3D12Resource* source, const D3D12_SHADER_RESOURCE_VIEW_DESC& srv,
                                    ID3D12Resource* target, const D3D12_UNORDERED_ACCESS_VIEW_DESC& uavDesc) {
         // Leave an unrelated valid SRV between the two accessed slots.
@@ -6625,6 +6661,16 @@ bool RunWideTableGpuReadback(TestRunState& s)
                "DPP FMAC accumulator snapshot")) return false;
     if (!check(CheckNativeBranchGap(rejectNative,checkPair,canaries[0]),
                "branch gap kinds remain rejected pending ISA evidence")) return false;
+    if (!check(CheckNativeSdwaUnary(rejectNative,checkPair,canaries[0]),
+               "SDWA unary forms")) return false;
+    if (!check(CheckNativeSdwaCarry(rejectNative,checkPair,canaries[0]),
+               "SDWA carry forms")) return false;
+    if (!check(CheckNativeSdwaMulHi(rejectNative,checkPair,canaries[0]),
+               "i24 high products and PKRTZ")) return false;
+    if (!check(CheckNativeDppExtra(rejectNative,checkPair,canaries[0]),
+               "DPP i24/FMAC/PKRTZ/FMAC_F16 forms")) return false;
+    if (!check(CheckNativeBranchSoppGap(rejectNative,checkPair,canaries[0]),
+               "SOPP fallthrough forms, canonical immediates and rejected kinds")) return false;
     if (!check(createStore(Wave32Predicates(false))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(Wave32Predicates(),canaries[0],20),
                "single-word wave32 predicates and adjacent SGPR preservation")) return false;
@@ -6921,6 +6967,8 @@ bool RunWideTableGpuReadback(TestRunState& s)
                "scalar unsigned subtract and borrow chain")) return false;
     if (!check(CheckNativeScalarSop1Gap(rejectNative,checkPair,canaries[0]),
                "SOP1 bcnt0, not64, brev64, flbit64, sext and abs")) return false;
+    if (!check(CheckNativeScalarSop1bGap(rejectNative,checkPair,canaries[0]),
+               "SOP1 cmov, ff0, quadmask, bitset64 and flbit i64")) return false;
     multi[2].Constants.Num32BitValues=4;
     if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
                SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),

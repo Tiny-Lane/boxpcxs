@@ -63,7 +63,9 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         0xba800881,mode==PackedCase::BadMode ? 1u : 3u,
         mode==PackedCase::OtherHalfOp ? 0x7e101507u : 0xbf800000u,
         0xd75a0006,5u|(257u<<9)|(263u<<18),
-        0xba800881,0,0xd75a4006,5u|(257u<<9)|(263u<<18),
+        // Exercise the one-word SOPP reset after the SOPK RTZ update.
+        mode==PackedCase::LiveMode ? 0xbfa40000u : 0xba800881u,
+        mode==PackedCase::LiveMode ? 0xbf800000u : 0u,0xd75a4006,5u|(257u<<9)|(263u<<18),
         0x7d840cff,0x3c013c00,0xd5010006,242u|(128u<<9)|(106u<<18),
         0x7e0e02f2,0xffffffff,0xffffffff,0xbf810000
     };

@@ -179,6 +179,7 @@ bool Emitter::OpenLoop(size_t target)
 bool Emitter::Branch(UINT op)
 {
     const UINT kind = (op>>16)&127;
+    if (FallthroughSopp(op)) return true;
     if (op&0x8000) {
         ResetVectorFacts();
         // Expand loops with a constant SCC and resolved joins. Each

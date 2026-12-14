@@ -119,7 +119,7 @@ These modes require both the XMem library and a native D3D12 device.
 
 - Run `d3d12_xs/test_sdk_abi.ps1` for the independent GDKX 261000 and shim compile-time checks. They exercise the selected COM slots, machine signatures and typed structures used by Device, command lists, Queue, Resource, Fence and descriptor heaps. Run the separate memory SDK check for mapping and Page Pool declarations. [D3D12 SDK check](../d3d12_xs/test_sdk_abi.ps1) · [Memory SDK check](../tools/test_memory_gdkx_abi.ps1)
 - Pair the SDK checks with real-GPU queue and resource tests. The title-facing Fence completion address is a CPU-readable cell. GDKX checks the public `GetGpuAddressX` signature at the same slot. The native queue, title publication and public GPU address each require their own coverage. [Fence implementation](../d3d12_xs/scarlett_fence.h) · [Queue test](../d3d12_xs/test_queue_sync.cpp)
-- The XGameRuntime build runs the platform SDK ABI tests, the typed GameUI dispatch fixture, GameSave persistence and storage-fault checks, and the smoke test. [XGameRuntime build](../xgameruntime/build.ps1) · [Module status](../STATUS_MATRIX.md)
+- The XGameRuntime build runs the platform SDK ABI tests, the typed GameUI dispatch fixture, GameSave persistence, multi-user isolation, registration lifetime and storage-fault checks, and the smoke test. [XGameRuntime build](../xgameruntime/build.ps1) · [Module status](../STATUS_MATRIX.md)
 
 The descriptor mirror determines whether a structured UAV has a separate counter from the resource supplied to `CreateUnorderedAccessView`. A zero counter offset is valid for a present counter. The Compute table scan treats writer coverage as incomplete when an actual counter could be written and tracks the primary buffer's range independently. [Microsoft D3D12 UAV counters](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters) · [Descriptor scan regression](../d3d12_xs/test_binding_uma_coherency.cpp)
 
@@ -593,6 +593,10 @@ Each completion releases one compiler slot. Failure wakes that key's waiters
 and removes the failed generation, so a later request can retry. The compute
 PSO lookup uses the actual host root and DXIL. The proxy retains the guest
 descriptor. New variants use the Windows SDK 10.0.28000.0 x64 DXC and validator.
+Resolution probes approved pairs under KitsRoot10 and then ProgramFiles(x86).
+Explicit PC_COMPAT_DXCOMPILER_DLL and PC_COMPAT_DXIL_DLL overrides must
+be supplied together under matching version/x64 directories. Both binaries
+must match their registered SHA-256 digests before loading.
 The first compile verifies both SDK file hashes and retains read handles
 without write or delete sharing until the runtime unloads. Later compiles
 check each file ID against its pinned handle. Devices and active jobs
@@ -1363,6 +1367,11 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   outside the cache lock. Failed creations can retry and teardown detaches
   pending entries for that device. This does not merge separate
   ExecuteIndirect calls or skip resource validation, barriers or refreshes.
+  Job reuse requires identical effective destination pitches. A walking
+  window uses the source byte offset directly and requires equal pitches.
+  The produced count is bounded by maxRecords after subtracting the record
+  base with saturation. Without a count input the full range is active.
+  Wide expansion reserves 17 output slots per active source record.
   Inactive counted records contribute no diagnostic cost. Source argument
   and count buffers stay unchanged. Scratch growth retains the current
   diagnostic counters, which initialize once per recording. Without the
@@ -1444,6 +1453,9 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   same-named `retrySuppressed` in `slot_memory_telemetry` is a separate
   counter).
 
+For direct compute builds the optional bvhHeaderBytes title callback identifies
+root-0 headers. Only 64- and 128-byte layouts enable completion tracking.
+Older providers without this field still support their original callbacks.
 BVH build completion status is published after the build's submission
 fence and is used for telemetry only; per-dispatch empty-BVH publication
 does not read it. `USER_BVH_EMPTY` is published when hardware ray tracing

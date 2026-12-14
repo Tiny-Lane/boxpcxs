@@ -13,7 +13,7 @@ namespace pc_compat::test_fixtures {
 enum class MeshCase { Static, Dynamic, Duplicate, NoM0, NoIndices, NoPosition, NullOnly, Unbounded,
                       PositionOnlyPS, GuardedCounts, LooseCounts, VaryingCounts, WaveTailCounts,
                       WaveTailMismatch, CheckedTail, MissingTail, Bitset, BitsetMask,
-                      GuardedPrimitive, WrongPrimitiveGuard, EscapedPrimitive };
+                      GuardedPrimitive, WrongPrimitiveGuard, EscapedPrimitive, ExtraGuard, LooseExtraGuard };
 inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=MeshCase::Static)
 {
     constexpr UINT record=112, code=record+84+0x45c;
@@ -56,7 +56,8 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
                            mode==MeshCase::EscapedPrimitive;
     const bool checked=guardedPrim || mode==MeshCase::CheckedTail || mode==MeshCase::MissingTail;
     const bool tail=mode==MeshCase::WaveTailCounts || mode==MeshCase::WaveTailMismatch || checked;
-    const bool guarded=mode==MeshCase::GuardedCounts || mode==MeshCase::LooseCounts ||
+    const bool extra=mode==MeshCase::ExtraGuard || mode==MeshCase::LooseExtraGuard;
+    const bool guarded=extra || mode==MeshCase::GuardedCounts || mode==MeshCase::LooseCounts ||
                        mode==MeshCase::VaryingCounts || tail;
     if (guarded) {
         // Two guest waves. Read the group base into s0, form the group
@@ -66,7 +67,7 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
         // (lane & 63)+65 and (lane & 63)+1. Referencing vertex 64
         // exercises the second wave. Retaining the wave bit instead
         // changes its counts to 129/65, leaving that vertex unwritten.
-        const UINT vertexLimit=tail ? 65u : mode==MeshCase::LooseCounts ? 4u : 3u;
+        const UINT vertexLimit=tail ? 65u : (mode==MeshCase::LooseCounts || mode==MeshCase::LooseExtraGuard) ? 4u : 3u;
         const UINT source=mode==MeshCase::WaveTailMismatch || checked ? 0x7e0c030cu :
                           tail ? 0x360c18bfu : 0x7e0c0200u;
         std::vector<UINT> program{
@@ -102,7 +103,11 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
             // fail statically even though dispatch group zero produces 3.
             0xbf068010,0x8582807e,
             0xbf080b10,
-            0x8584807e,0x88820402,0xbf068011,0x8584807e,0x88820402,
+            0x8584807e,0x88820402});
+        // A third predicate s11==0 must not displace either count bound.
+        if (extra) program.insert(program.end(),{0xbf06800b,0x8584807e,0x88820402});
+        program.insert(program.end(),{
+            0xbf068011,0x8584807e,0x88820402,
             0xbf088111,0x8584807e,0x88820402,
             // Materialize the predicate as a bit and re-select 1/1 on
             // rejection. The allocating group lane sends the packed M0.
@@ -262,7 +267,7 @@ inline bool UsesPixelSampler(NativeLinkCase link)
 // and replace the PS export slot with a color selected by the caller.
 inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool corrupt = false,
                                                  uint8_t row = 0, NativeLinkCase link = NativeLinkCase::Single,
-                                                 UINT polygonIa = 0)
+                                                 UINT polygonIa = 0, std::span<const UINT> beforeExport = {})
 {
     using Case = NativeLinkCase;
     // Both stages use the same two real typed slots and root constant.
@@ -774,7 +779,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             0xbe8e3a0e,0xbf89fff7,link==Case::PixelWrongRestore ? 0xbefe040eu : 0xbefe040cu,
             0xbf8c3f70,0x7e0c0d12,0x0e0c0cff,0x3e000000,0x87fe187e});
     }
-    const auto& words = vertex ? vs : ps;
+    auto& words = vertex ? vs : ps;
+    if (!beforeExport.empty()) words.insert(words.end()-3,beforeExport.begin(),beforeExport.end());
     std::vector<uint32_t> raw((16+code)/4 + words.size() +
                               (typedHeap || pixelPartition ? 15 : cbv || structured || rootSrv || counter ? 10 :
                                sample ? (UsesStaticSampler(link) ? 35 : nested ? 30 : 25) : 0));

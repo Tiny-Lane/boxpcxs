@@ -10,10 +10,13 @@ VertexOut VSMain(uint vertex : SV_VertexID)
 {
     // The first primitive has a one-ULP mismatch on the left edge. Its pixel
     // coverage is a rectangle. The second primitive has an oblique edge.
-    const float xs[6] = {-0.75, asfloat(0xbf3fffff), -0.25, 0.25, 0.375, 0.75};
+    // The third has aligned clip-space edges but unequal W, so completing
+    // a fourth vertex from those edges would add spurious coverage.
+    const float xs[9] = {-0.75, asfloat(0xbf3fffff), -0.25, 0.25, 0.375, 0.75,
+                         -0.1875, -0.1875, 0.1875};
     const bool top = (vertex % 3) == 0;
     VertexOut output;
-    output.position = float4(xs[vertex], top ? 0.5 : -0.5, 0.0, 1.0);
+    output.position = float4(xs[vertex], top ? 0.5 : -0.5, 0.0, vertex == 8 ? 2.0 : 1.0);
     output.tag = top ? 17 : 99;
     output.t = top ? 0.0 : 1.0;
     // A complete float row has no integer neighbor from which the geometry

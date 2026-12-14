@@ -369,9 +369,9 @@ bool Emitter::Instruction(UINT op)
         return true;
     }
     const UINT sop1=op&0xff80ff00;
-    if (sop1==0xbe801500 || sop1==0xbe801700 || sop1==0xbe801600) {
+    if (sop1==0xbe801500 || sop1==0xbe801700 || sop1==0xbe801600 || sop1==0xbe801800) {
         const UINT dst=(op>>16)&127, src=op&255;
-        if (dst>=106) return false;
+        if (dst>=106 || state.pendingScalar[dst]) return false;
         // HLSL numbers bits from the LSB. FLBIT numbers from the MSB
         // and leaves SCC unchanged, including the no-bit sentinel.
         // The B64 form applies the same numbering to the word pair,
@@ -381,6 +381,18 @@ bool Emitter::Instruction(UINT op)
             if (!ScalarPairWords(*this,src,lo,hi) || !valid) return false;
             body+=S(dst)+"=("+hi+")!=0u?31u-uint(firstbithigh("+hi+")):("+lo+
                   ")!=0u?32u+(31u-uint(firstbithigh("+lo+"))):~0u;\n";
+        } else if (sop1==0xbe801800) {
+            // S_FLBIT_I32_I64 is the signed pair form: scan for the
+            // first bit differing from the sign bit of the high word.
+            // XOR with the sign extension leaves that scan to the
+            // unsigned pair numbering above, with ~0u when every bit
+            // carries the sign.
+            std::string lo,hi;
+            if (!ScalarPairWords(*this,src,lo,hi) || !valid) return false;
+            body+="{uint srcLo="+lo+",srcHi="+hi+",signMask=(srcHi>>31)!=0u?~0u:0u;"+
+                  "uint differLo=srcLo^signMask,differHi=srcHi^signMask;"+S(dst)+
+                  "=differHi!=0u?31u-uint(firstbithigh(differHi)):differLo!=0u?"+
+                  "32u+(31u-uint(firstbithigh(differLo))):~0u;}\n";
         } else {
             const auto word=ScalarWord(src,src==255 ? Next() : 0);
             const auto value=sop1==0xbe801700 ? "asint("+word+")" : word;
@@ -390,14 +402,16 @@ bool Emitter::Instruction(UINT op)
         return valid;
     }
     if (sop1==0xbe800f00 || sop1==0xbe801300 || sop1==0xbe801000 || sop1==0xbe801400 ||
-        sop1==0xbe800d00 || sop1==0xbe800e00) {
+        sop1==0xbe800d00 || sop1==0xbe800e00 || sop1==0xbe801100 || sop1==0xbe801200) {
         const UINT dst=(op>>16)&127, src=op&255;
-        const bool wide=sop1==0xbe801000 || sop1==0xbe801400 || sop1==0xbe800e00;
+        const bool wide=sop1==0xbe801000 || sop1==0xbe801400 || sop1==0xbe800e00 ||
+            sop1==0xbe801200;
         const bool count=sop1==0xbe800f00 || sop1==0xbe801000;
+        const bool firstZero=sop1==0xbe801100 || sop1==0xbe801200;
         // BCNT0 counts the zero bits of the B32/B64 source. Like BCNT1
         // it publishes the nonzero test of its result in SCC.
         const bool countZero=sop1==0xbe800d00 || sop1==0xbe800e00;
-        if (dst>=106) return false;
+        if (dst>=106 || state.pendingScalar[dst]) return false;
         std::string lo,hi;
         if (!wide) {
             lo=ScalarWord(src,src==255 ? Next() : 0);
@@ -413,11 +427,16 @@ bool Emitter::Instruction(UINT op)
             state.scc=state.uniformScc=true;
             state.knownScc=-1;
         } else {
-            // FF1 on zero yields UINT_MAX and preserves SCC.
+            // FF1 on zero yields UINT_MAX and preserves SCC. FF0 is
+            // the same search on the complemented words, so an
+            // all-ones source yields UINT_MAX.
             body+=S(dst)+"=";
-            if (wide) body+="("+lo+")!=0u?uint(firstbitlow("+lo+")):("+hi+
-                ")!=0u?32u+uint(firstbitlow("+hi+")):~0u";
-            else body+="asuint(firstbitlow("+lo+"))";
+            if (wide) {
+                const auto scanLo=firstZero ? "~("+lo+")" : lo;
+                const auto scanHi=firstZero ? "~("+hi+")" : hi;
+                body+="("+scanLo+")!=0u?uint(firstbitlow("+scanLo+")):("+scanHi+
+                    ")!=0u?32u+uint(firstbitlow("+scanHi+")):~0u";
+            } else body+="asuint(firstbitlow("+(firstZero ? "~("+lo+")" : lo)+"))";
             body+=";\n";
         }
         state.s[dst]=Data;
@@ -547,6 +566,91 @@ bool Emitter::Instruction(UINT op)
         body+="scc="+target+";\n";
         state.scc=true;
         state.uniformScc=false;
+        state.knownScc=-1;
+        return valid;
+    }
+    if (sop1==0xbe801c00 || sop1==0xbe801e00) {
+        // S_BITSET{0,1}_B64 is the pair form of the B32 branch above:
+        // snapshot both destination words and the bit index before
+        // writing either word, mask the index to six bits, and
+        // preserve the prior SCC. The B32 root-word tag transition
+        // has no pair counterpart here, so such a destination fails
+        // in Read or loses its tag as Data.
+        const UINT dst=(op>>16)&127, src=op&255;
+        if ((dst&1) || dst>=106 || state.pendingScalar[dst] || state.pendingScalar[dst+1]) return false;
+        const auto beforeLo=Read(dst,0), beforeHi=Read(dst+1,0),
+            bit=Read(src,src==255 ? Next() : 0);
+        if (!valid) return false;
+        // Both sides of HLSL select can execute. Keep the shift in
+        // range even in the word which retains its original value.
+        body+="{uint oldLo="+beforeLo+",oldHi="+beforeHi+",index=("+bit+")&63u,"
+              "bitMask=1u<<(index&31u);";
+        const std::string apply=sop1==0xbe801e00 ? "|bitMask" : "&~bitMask";
+        body+=S(dst)+"=index<32u?oldLo"+apply+":oldLo;";
+        body+=S(dst+1)+"=index>=32u?oldHi"+apply+":oldHi;}\n";
+        state.s[dst]=state.s[dst+1]=Data;
+        return true;
+    }
+    if (sop1==0xbe800500 || sop1==0xbe800600) {
+        // S_CMOV keeps the old destination when SCC is clear and
+        // picks the source when SCC is set, preserving SCC itself.
+        // Snapshot the source and the old destination before any
+        // word is written, so a source or destination alias reads
+        // the pre-instruction value. Predicate destinations at
+        // 106/126 stay rejected, as in the S_NOT pair forms.
+        const UINT dst=(op>>16)&127, src=op&255;
+        const bool wide=sop1==0xbe800600;
+        if (wide ? ((dst&1) || dst>=106 || state.pendingScalar[dst] || state.pendingScalar[dst+1]) :
+                   (dst>=106 || state.pendingScalar[dst])) return false;
+        if (!UniformScc()) return false;
+        if (!wide) {
+            const auto word=ScalarWord(src,src==255 ? Next() : 0);
+            const auto oldWord=ScalarWord(dst,0);
+            if (!valid) return false;
+            body+="{uint srcWord="+word+",oldWord="+oldWord+";"+S(dst)+"=scc?srcWord:oldWord;}\n";
+            state.s[dst]=Data;
+        } else {
+            std::string srcLo,srcHi,oldLo,oldHi;
+            if (!ScalarPairWords(*this,src,srcLo,srcHi) ||
+                !ScalarPairWords(*this,dst,oldLo,oldHi) || !valid) return false;
+            body+="{uint cmovSrcLo="+srcLo+",cmovSrcHi="+srcHi+",cmovOldLo="+oldLo+
+                  ",cmovOldHi="+oldHi+";"+S(dst)+"=scc?cmovSrcLo:cmovOldLo;"+
+                  S(dst+1)+"=scc?cmovSrcHi:cmovOldHi;}\n";
+            state.s[dst]=state.s[dst+1]=Data;
+        }
+        return true;
+    }
+    if (sop1==0xbe802c00 || sop1==0xbe802d00) {
+        // S_QUADMASK packs the four-bit groups of its mask source
+        // into consecutive result bits and publishes result!=0 in
+        // SCC. The B64 form packs both source words into the low
+        // destination word and zeroes the high word. Unlike WQM
+        // the destination is data, so it keeps the S_NOT_B64 pair
+        // range, and the source uses the ballot-word helpers.
+        const UINT dst=(op>>16)&127, src=op&255;
+        const bool wide=sop1==0xbe802d00;
+        if (wide ? ((dst&1) || dst>=106 || state.pendingScalar[dst] || state.pendingScalar[dst+1]) :
+                   (dst>=106 || state.pendingScalar[dst])) return false;
+        std::string lo,hi;
+        if (!wide) {
+            lo=ScalarWord(src,src==255 ? Next() : 0);
+            if (!valid) return false;
+        } else if (!ScalarPairWords(*this,src,lo,hi)) return false;
+        std::string packed;
+        for (UINT half=0;half<(wide ? 2u : 1u);++half) {
+            const auto& word=half ? hi : lo;
+            for (UINT bit=0;bit<8;++bit) {
+                if (!packed.empty()) packed+="|";
+                packed+="((("+word+">>"+Bits(bit*4)+")&15u)!=0u?"+
+                    Bits(1u<<(half*8+bit))+":0u)";
+            }
+        }
+        body+=S(dst)+"="+packed+";\n";
+        if (wide) body+=S(dst+1)+"=0u;\n";
+        body+="scc="+S(dst)+"!=0u;\n";
+        state.s[dst]=Data;
+        if (wide) state.s[dst+1]=Data;
+        state.scc=state.uniformScc=true;
         state.knownScc=-1;
         return valid;
     }

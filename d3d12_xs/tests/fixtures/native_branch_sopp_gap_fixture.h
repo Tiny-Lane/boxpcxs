@@ -1,0 +1,81 @@
+#pragma once
+
+#include "native_compute_fixture.h"
+
+namespace pc_compat::test_fixtures {
+
+template<class Reject, class CheckPair>
+bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, UINT canary)
+{
+    // S_NOT sets SCC before the hint. CSELECT observes it afterward
+    // as the root constant 20, next to the unmodified table canary.
+    const auto program=[](UINT word) {
+        return TwoTableProgram({
+            0xf4200606,0xfa000000,0xbf8cc07f,0xbe960780,word,0x85198006,
+            0x7e000218,0x7e020219,0xe0740000,0x80040000
+        });
+    };
+    // Baseline forms accepted before this fixture: s_nop (kind 0) and
+    // s_inst_prefetch (kind 32, any immediate).
+    if (!checkPair(program(0xbf800000),canary,20u) ||
+        !checkPair(program(0xbfa0ffff),canary,20u)) return false;
+    // No-operand fallthrough forms, canonical zero immediate only:
+    // s_wakeup (3), s_icache_inv (19), and s_round_mode (36) at the
+    // default rounding the reference FloatMode starts from.
+    for (const UINT word : {0xbf830000u,0xbf930000u,0xbfa40000u})
+        if (!checkPair(program(word),canary,20u)) return false;
+    // Dropped scheduling, priority, performance and tracing hints.
+    // Their immediates are operands the reference discards, so a
+    // nonzero value (bit 15 set for s_sleep) must still fall through
+    // instead of being read as a backward branch delta: s_sleep (14),
+    // s_setprio (15), s_incperflevel (20), s_decperflevel (21),
+    // s_ttracedata (22), s_clause (33), s_wait_idle (34),
+    // s_waitcnt_depctr (35) and s_ttracedata_imm (40).
+    for (const UINT word : {0xbf8effffu,0xbf8f0003u,0xbf940001u,0xbf950001u,
+                            0xbf960001u,0xbfa10002u,0xbfa20000u,0xbfa30010u,0xbfa81234u})
+        if (!checkPair(program(word),canary,20u)) return false;
+    // The same fallthrough inside a scheduled backward loop:
+    // WaveLoopShader with s_wakeup and s_sleep inserted before the
+    // latch and its s_cbranch_scc1 delta widened by the two words.
+    // The loop atomically adds to both output words, so prime them
+    // with the (2, permuted) pair ScalarLoopShader stores in the
+    // main suite before running WaveLoopShader there.
+    {
+        const UINT high=static_cast<UINT>((static_cast<uint64_t>(canary)*canary)>>32);
+        const UINT permuted=(high&0xff000000u)|(canary&0x00ffffffu);
+        constexpr UINT waveStarts=2u*64u*64u*(15u*16u/2u);
+        if (!checkPair(ScalarLoopShader(),2u,permuted)) return false;
+        const auto loop=TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e020281,0x7e040300,
+            0xbe88047e,0xbf820001,
+            0x87fe080a,0xbe8a047e,0x7e2c0500,0x7e060216,
+            0xe0c80000,0x80040100,0xe0c80004,0x80040300,
+            0x4a0404ff,1024,0x7da604ff,2050,0x8a887e08,
+            0xbf830000,0xbf8e0001,0xbf850000u|(65536-16)
+        },9,1024);
+        if (!checkPair(loop,2u+2050u,permuted+waveStarts)) return false;
+    }
+    // Non-canonical immediates of the zero-only forms, a non-default
+    // s_round_mode (round16 bits 3:2 = 3, the reference example
+    // immediate 12), and s_denorm_mode (37), which stays rejected at
+    // every immediate until this emitter carries FP mode state.
+    for (const UINT word : {0xbf830001u,0xbf930001u,0xbfa4000cu,0xbfa50000u,0xbf810001u})
+        if (!reject(program(word))) return false;
+    // Forms with no provable host equivalent: s_setkill (11),
+    // s_sethalt (13), s_sendmsg (16, mesh allocation only),
+    // s_sendmsghalt (17), s_trap (18), the debug-signal conditional
+    // branches (23..26), s_endpgm_saved (27),
+    // s_endpgm_ordered_ps_done (30) and a mid-stream s_code_end (31,
+    // accepted only as the trailing marker handled by the caller).
+    for (const UINT word : {0xbf8b0000u,0xbf8d0000u,0xbf900009u,0xbf910000u,0xbf920000u,
+                            0xbf970001u,0xbf980001u,0xbf990001u,0xbf9a0001u,
+                            0xbf9b0000u,0xbf9e0000u,0xbf9f0000u})
+        if (!reject(program(word))) return false;
+    // Unnamed kinds in the reference SOPP table: 28, 29, 38, 39, the
+    // first kind past the table (41) and the top of the space (127).
+    for (const UINT word : {0xbf9c0000u,0xbf9d0000u,0xbfa60000u,0xbfa70000u,0xbfa90000u,0xbfff0000u})
+        if (!reject(program(word))) return false;
+    return true;
+}
+
+} // namespace pc_compat::test_fixtures

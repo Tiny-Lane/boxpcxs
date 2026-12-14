@@ -295,12 +295,17 @@ static void PublishImage(Emitter& e, UINT dst, UINT mask, bool d16, const std::s
 // Never construct a handle for an incompatible slot, including a cube
 // viewed as an array. SMEM snapshots the byte offset before any later SGPR
 // overwrite. A failed dimension, alignment or range check leaves zero.
-static std::string DirectRead(const ImageShape& shape, const std::string& offset,
-                              const std::string& result, const std::string& expression)
+static std::string DirectReadBegin(const ImageShape& shape, const std::string& offset)
 {
     return "[branch]if(textureTag("+offset+")=="+Emitter::Bits(shape.heapTag)+"){"+
         shape.texture+"<float4> directImage=ResourceDescriptorHeap[NonUniformResourceIndex("+
-        offset+">>5)];"+result+"=asuint("+expression+");}\n";
+        offset+">>5)];";
+}
+
+static std::string DirectRead(const ImageShape& shape, const std::string& offset,
+                              const std::string& result, const std::string& expression)
+{
+    return DirectReadBegin(shape,offset)+result+"=asuint("+expression+");}\n";
 }
 
 bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
@@ -335,8 +340,11 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         ss>102) return false;
     if (direct) {
         // Validate all eight words, including any clobber after SMEM.
-        // Explicit gather also needs the handle while setting up its taps.
-        if (explicitGather || !HeapImage(base)) return false;
+        // The checks above already restrict an explicit gather to a flat
+        // Texture2D, and the gather branch below requires one channel,
+        // a static sampler and CLAMP/BORDER addressing. Reuse that
+        // contract with the heap handle instead of the table handle.
+        if (!HeapImage(base)) return false;
     } else if (!Descriptor(base,8,shape.srv,index)) return false;
     const bool dynamicSampler=state.s[ss]==DynamicSampler;
     const bool rootSampler=state.s[ss]>=RootSampler && state.s[ss]<DynamicSampler;
@@ -439,6 +447,10 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     }
     if (shape.srv==Kind::TextureCube) coords="cubeDirection("+coords+")";
     std::string sample;
+    // MipGather emits its dimension and tap setup into the body. For a
+    // direct heap handle that setup must stay inside the tag guard below,
+    // where directImage is declared, so collect it separately there.
+    std::string gatherPrefix;
     // In a narrowed VS/MS wave only selected lanes have coordinates.
     // PS quad execution and compute's wave reads have their own guards.
     const size_t accessStart=body.size();
@@ -537,7 +549,8 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
             for (UINT axis=0;axis<2;++axis)
                 if (spec.address[axis]!=D3D12_TEXTURE_ADDRESS_MODE_CLAMP &&
                     spec.address[axis]!=D3D12_TEXTURE_ADDRESS_MODE_BORDER) return false;
-            sample=MipGather(texture,coords,operand(first+2),delta,source,spec,body);
+            sample=MipGather(texture,coords,operand(first+2),delta,source,spec,
+                             direct ? gatherPrefix : body);
         } else {
             constexpr const char* channels[]{"Red","Green","Blue","Alpha"};
             sample=texture+".Gather"+channels[source]+"("+sampler+","+coords+(offset ? ","+delta : "")+")";
@@ -546,7 +559,10 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     // Capture all coordinates before writing overlapping destination VGPRs.
     if (direct) {
         const auto heapAddress="heapOffset["+to_string(base/4)+"]";
-        body+="uint4 "+name+"=0u;"+DirectRead(shape,heapAddress,name,sample);
+        if (explicitGather)
+            body+="uint4 "+name+"=0u;"+DirectReadBegin(shape,heapAddress)+gatherPrefix+
+                  name+"=asuint("+sample+");}\n";
+        else body+="uint4 "+name+"=0u;"+DirectRead(shape,heapAddress,name,sample);
     } else body+="uint4 "+name+"=asuint("+sample+");\n";
     PublishImage(*this,dst,result,d16,name);
     if (dynamicSampler) {
